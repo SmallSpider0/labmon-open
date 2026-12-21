@@ -152,9 +152,9 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
         self.assertEqual(task["source_job_id"], "receipt-0")
         self.assertNotIn("slot-a", {s["id"] for s in FB.slots(F.conf())})
         current = next(s for s in FB.slots(F.conf()) if s["id"] == task["sid"])
-        attempt = FO._RecoverAttempt(self.slots[0], NOW - 300, False,
+        attempt = FO._RecoverAttempt(self.slots[0], NOW - 300, False, old_id="old-slot-a",
                                      policy={"targets": [*task["targets"], TARGET], "force_ack": False}, plan={"tier": 2})
-        self.assertEqual(FO._recover_upgrade(attempt, F.conf(), current, "receipt-0", NOW), task["id"])
+        self.assertEqual(FO._recover_upgrade(attempt, F.conf(), current, "receipt-0", NOW)["id"], task["id"])
         self.assertEqual(len(FG.load_state()["tasks"]), 1)
 
     def test_all_full_keeps_waiting(self):
@@ -510,8 +510,8 @@ class RecoveryGuardTest(_RecoveryFixture, SmallTest):
         with patch.object(self.cli, "roles", stopped):
             tr = self.recover()["slot-a"]
         self.assertEqual(tr["new_job_id"], "receipt-0")
-        row = self.jobs.pop("receipt-0")
         self._sync_stopped()
+        row = self.jobs.pop("receipt-0")
         FO.remove_stopped_server("slot-a", cfg=self.cfg, hosts=[], t=NOW)
         self.cfg = F.conf()
         node = FB.pool_nodes(self.cfg, BACKUP)[0]
@@ -537,6 +537,103 @@ class RecoveryGuardTest(_RecoveryFixture, SmallTest):
         self.assertFalse(FO.auto_recover_state()["detached"])
         self.assertEqual(FG.reserved_gpus_by_class(self.cfg), (0, 0))
         self.assertNotIn(tr["target_port"], FB.used_ports(self.cfg).get(node, set()))
+
+    def test_terminal_receipt_releases_attached_reservation_but_keeps_guard(self):
+        self._prepare_spare_batch()
+        roles = self.cli.roles
+        def stopped(jid):
+            return [{"status": "5"}, {"status": "3"}] if jid == "receipt-0" else roles(jid)
+        with patch.object(self.cli, "roles", stopped):
+            tr = self.recover()["slot-a"]
+            self._sync()
+            self.assertEqual(FG.reserved_gpus_by_class(self.cfg), (0, 1))
+            self.jobs.clear()
+            self._sync()
+        self.assertFalse(list(FO.pending_recover_submits(self.cfg)))
+        self.assertEqual(FG.reserved_gpus_by_class(self.cfg), (0, 0))
+        for node in FB.pool_nodes(self.cfg, BACKUP):
+            self.assertNotIn(tr["target_port"], FB.used_ports(self.cfg).get(node, set()))
+        FO._clear_recover_host("slot-a", online_at=NOW + 1)
+        self.assertTrue(FO._is_unresolved_submit(FO.auto_recover_state()["tried"]["slot-a"]))
+        self.assertFalse(FO._mark_recover_try("slot-a", NOW + 100, NOW + 500))
+        FO._forget_id("slot-a")
+        self.assertFalse(FO.auto_recover_state()["detached"])
+
+    def _legacy_registration(self, *, detached=False, mine=False):
+        tr = self._lost_fallback()
+        tr["target_job"] = tr.pop("job_name")
+        tr.pop("attempt_id")
+        tr.pop("target_gpus")
+        if mine:
+            self.hosts_file.write_text(CONFIG + '\n[[hosts]]\nid = "old"\nssh = "root@192.0.2.20"\n'
+                                       'platform_job = "old"\nplatform_pool = "other"\nreturned = "2026-01-01 00:00"\n')
+            with patch.object(FO, "person_of", return_value=("user-a", None)):
+                FO.adopt_unlisted("receipt-0", "admin", client=self.cli, t=NOW, pace=0, forget_fn=lambda _: None,
+                                  ssh_fn=self.ssh, clear_ovr=lambda *args, **kwargs: (True, ""))
+        else:
+            FO.register_unlisted_server("receipt-0", holder="user-a", client=self.cli, t=NOW,
+                                        pace=0, forget_fn=lambda _: None)
+        self.cfg = F.conf()
+        path = F.state_file("auto_recover.json")
+        save_json(path, {"detached" if detached else "tried": {"slot-a": tr}})
+        before = path.read_bytes()
+        self.assertEqual(FG.reserved_gpus_by_class(self.cfg), (0, 0))
+        self.assertEqual(path.read_bytes(), before)
+        return next(s for s in FB.slots(self.cfg) if s["pool"] == BACKUP)
+
+    def test_legacy_registration_handed_off_before_target_removal(self):
+        target = self._legacy_registration()
+        self.jobs.clear()
+        F._save_state({target["id"]: {"fails": 3, "since": NOW - 300, "down": "offline"}})
+        F.edit_state("platform.json", lambda d: d.update(stopped=[target["id"]], stopped_evidence={
+            target["id"]: {"identity_ok": True, "job_id": "receipt-0"}}))
+        FO.remove_stopped_server(target["id"], cfg=self.cfg, hosts=[], t=NOW)
+        self.assertEqual(FG.reserved_gpus_by_class(F.conf()), (0, 0))
+        tr = FO.auto_recover_state()["tried"]["slot-a"]
+        self.assertEqual((tr["new_sid"], tr["new_job_id"]), (target["id"], "receipt-0"))
+        self.assertTrue(FO._is_unresolved_submit(tr))
+
+    def test_sync_hands_off_legacy_registration_before_target_disappears(self):
+        target = self._legacy_registration(detached=True)
+        self.jobs.clear()
+        with patch.object(self.cli, "roles", return_value=[{"status": "5"}]):
+            self._sync()
+        self.assertFalse(FO.auto_recover_state()["detached"])
+        FO.C.remove_fleet_server(target["id"])
+        self.assertEqual(FG.reserved_gpus_by_class(F.conf()), (0, 0))
+
+    def test_tick_hands_off_only_bound_legacy_registration_on_primary(self):
+        target = self._legacy_registration()
+        def tick():
+            FO.auto_recover_tick(self.cfg, [], t=NOW, fast_only=True, pace=0)
+            return FO.auto_recover_state()["tried"]["slot-a"].get("new_sid")
+        with patch.object(lease, "primary", return_value=False):
+            self.assertIsNone(tick())
+        F.edit_state("boot.json", lambda b: b[target["id"]].update(holder="other"))
+        self.assertIsNone(tick())
+        self.assertEqual(FG.reserved_gpus_by_class(self.cfg), (0, 8))
+        F.edit_state("boot.json", lambda b: b[target["id"]].update(holder=target["holder"]))
+        self.assertEqual(tick(), target["id"])
+
+    def test_legacy_registration_handed_off_before_returning_mine(self):
+        target = self._legacy_registration(mine=True)
+        FO._mark_off(FO._host_edits(lambda: NOW), target, None, NOW)
+        self.assertNotIn(target["id"], {s["id"] for s in FB.slots(F.conf())})
+        self.assertEqual(FG.reserved_gpus_by_class(F.conf()), (0, 0))
+
+    def test_manual_return_hands_off_legacy_registration(self):
+        from labmon import api
+        target = self._legacy_registration(mine=True)
+        api.host("return", target["id"], at=NOW)
+        self.assertNotIn(target["id"], {s["id"] for s in FB.slots(F.conf())})
+        self.assertEqual(FG.reserved_gpus_by_class(F.conf()), (0, 0))
+
+    def test_legacy_pending_drop_hands_off_before_retry(self):
+        target = self._legacy_registration()
+        F.edit_state("boot.json", lambda b: FO._mark_dropped(
+            b, target, {"holder": target["holder"], "t": NOW}, None, pending=True))
+        self.assertTrue(FO.finish_drops())
+        self.assertEqual(FG.reserved_gpus_by_class(F.conf()), (0, 0))
 
     def test_legacy_target_job_handoff_before_and_after_removal(self):
         for remove in (False, True):
@@ -598,6 +695,41 @@ class RecoveryGuardTest(_RecoveryFixture, SmallTest):
             self.recover(("slot-a", "slot-b"))
         specs.assert_called_once_with(ORIGIN)
         self.assertEqual([v for k, v in self.events if k == "send"], [ORIGIN, ORIGIN])
+
+    def test_stopped_origin_continues_finish_history_before_return_quota(self):
+        self._single_origin()
+        self.rows[0]["quantityAvailable"] = 0
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        s = self.slots[0]
+        rows = [{"id": str(i), "taskName": s["job"], "poolName": ORIGIN, "runningCount": 0}
+                for i in range(251)]
+        pages, started = [], []
+        jobs = self.cli.jobs
+        def history(task_name="", *, pool_name="", page_num=1, page_size=P.JOB_PAGE_SIZE):
+            if task_name != s["job"]:
+                return jobs(task_name, pool_name=pool_name, page_num=page_num, page_size=page_size)
+            pages.append(page_num)
+            start = (page_num - 1) * page_size
+            return P.JobPage({"workManageVOList": rows[start:start + page_size], "total": len(rows)}, page_num, page_size)
+        with patch.object(self.cli, "jobs", history):
+            self.recover()
+            self.assertEqual(pages, [1, 2, 3, 4, 5])
+            self.assertFalse(FO.op().get("error"), FO.op())
+            task, = FG.load_state()["tasks"]
+            rec = task["recovery"]
+            self.assertFalse(rec["live_source"])
+            self.assertEqual(rec["original_job_id"], "old-slot-a")
+            self.assertEqual(rec["original_source"], FG.source_identity(s))
+            self.assertIn("slot-a", FO.auto_recover_state()["origin_checks"])
+            self.assertEqual(FG.grab_quota_usage(F.conf())["private"], 1)
+            self.rows[0]["quantityAvailable"] = 1
+            self.clock.advance(120)
+            FO.auto_grab_tick(F.conf(), [], client=self.cli, pace=0, start_fn=lambda *a, **kw: started.append(kw))
+        self.assertEqual(pages[5:], [1, 6])
+        self.assertFalse(FO.auto_recover_state()["origin_checks"])
+        self.assertNotIn("slot-a", {slot["id"] for slot in FB.slots(F.conf())})
+        self.assertEqual(FG.grab_quota_usage(F.conf())["private"], 0)
+        self.assertEqual([x["target_pool"] for x in started], [ORIGIN])
 
     def test_return_resumes_long_history_and_checks_replacement(self):
         self._live_fallback()
@@ -728,10 +860,13 @@ class RecoveryGuardTest(_RecoveryFixture, SmallTest):
         self.assertEqual(FG.load_state()["tasks"][0]["status"], "paused")
         self.assertFalse(self.events)
 
-    def _live_fallback(self):
+    def _single_origin(self):
         self.hosts_file.write_text(CONFIG.rsplit("[[fleet.servers]]", 1)[0].replace(
             "public_max = 8", f'private_pools = ["{ORIGIN}"]\nprivate_max = 1\npublic_max = 1'))
         self.cfg = F.conf()
+
+    def _live_fallback(self):
+        self._single_origin()
         self.active = True
         FO.set_recover_policy(self.cfg, SETTINGS, "admin")
         FO._mark_host_fault("slot-a", NOW - 300, NOW)

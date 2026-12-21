@@ -2219,6 +2219,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
         pending: dict[tuple[str | None, str | None], set[str]] = {}
         roles_by_id: dict[str, list[dict]] = {}
         old, sl = boot(), FB.slots(cfg)                 # 组内服务器加自用主机（自用的克隆配置给“我”开新的时用）
+        handoff_registered_fallbacks(sl, boots=old)
         hosts_now = {h["id"]: h for h in snapshot().get("hosts") or []}
         fleet_sts = F._load_state()
         down_s = float(cfg.get("auto_recover_min", 3)) * 60
@@ -2258,6 +2259,8 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
                 e.update(d, holder=s["holder"], job=j.get("taskName"), job_id=j.get("id"), src="平台核对", t=round(t))
             F.edit_state("boot.json", upd)
         running = P.unique_jobs([*running, *(j for j, _ in found.values())])
+        if found:
+            handoff_registered_fallbacks(s for s in sl if s["id"] in found)
         _release_stopped_fallbacks(cli, jobs, r.human, roles_by_id)
         r.step(f"对上 {len(found)} / {len(sl)} 台")
         _sync_clones(r, cli, sl, found, issues, t)
@@ -3851,6 +3854,7 @@ def _require_recovered(slots: Iterable[dict]) -> None:
 
 def _record_running(s: dict, new: dict, clone: dict, source: str, t: float, *, old_jid: str | None = None) -> dict | None:
     """新作业与待恢复标记同次落盘，保留到对应 worker 真正拉起。"""
+    handoff_registered_fallbacks([s])
     managed = C.is_fleet_worker_managed(s)
 
     def record(b: dict[str, Any]) -> dict | None:
@@ -4228,7 +4232,6 @@ class _RecoverAttempt:
     ret_id: str | None = None
     renew: dict | None = None
     old_id: str | None = None
-    followup: str | None = None
 
     @property
     def sid(self) -> str:
@@ -4495,7 +4498,7 @@ def _send_recovery(a: _RecoverAttempt, r: _Run, cfg: dict, cli: P.Client, now_fn
     raise _RecoverPoolFull(i18n.notice("recover_capacity"))
 
 
-def _recover_upgrade(a: _RecoverAttempt, cfg: dict, new: dict, jid: str, now: float) -> str:
+def _recover_upgrade(a: _RecoverAttempt, cfg: dict, new: dict, jid: str, now: float) -> dict:
     """回迁和人工抢卡共用创建事务及请求去重。只对这次新作业授予显式授权。"""
     if str((boot().get(new["id"]) or {}).get("job_id")) != jid:
         raise P.PlatformError(i18n.notice("recover_changed"))
@@ -4506,9 +4509,8 @@ def _recover_upgrade(a: _RecoverAttempt, cfg: dict, new: dict, jid: str, now: fl
         "request_id": f"recover-{new['id']}-{jid}",
     }, account=account, t=now, recovery={"sid": a.sid, "tier": a.plan["tier"], "job_id": jid,
                                         "live_source": a.live, "original_pool": a.s["pool"],
-                                        **({"original_job_id": a.old_id, "original_source": FG.source_identity(a.s)}
-                                           if a.live else {})})
-    return task["id"]
+                                        "original_job_id": a.old_id, "original_source": FG.source_identity(a.s)})
+    return task
 
 
 def _finish_recovery(
@@ -4530,6 +4532,7 @@ def _finish_recovery(
     current = F.conf() or cfg
     a.current_source(current)
     now = now_fn()
+    task = None
     if plan["tier"] == 1:
         marker = _record_running(s, nj, plan["c"], i18n.notice("recover_name"), now, old_jid=a.old_id)
         F.edit_state("auto_recover.json", lambda d: d["tried"][sid].update(phase="restoring", new_job_id=nj["id"]), strict=True)
@@ -4566,29 +4569,23 @@ def _finish_recovery(
                                        ssh_wait_s=ssh_wait_s, probe=probe, start_worker=start_worker, ovr=ovr)
         current = F.conf() or cfg
         LS.need(i18n.notice("recover_policy"))
-        a.followup = _recover_upgrade(a, current, new, str(nj["id"]), now_fn())
+        task = _recover_upgrade(a, current, new, str(nj["id"]), now_fn())
 
         def link_task(d: dict) -> None:
-            d["tried"][sid].update(followup_task_id=a.followup)
+            d["tried"][sid].update(followup_task_id=task["id"])
             d["tried"].pop(nsid, None)
 
         F.edit_state("auto_recover.json", link_task, strict=True)
         _mark_op_done_host(new["id"], now_fn())
-        # 只清理重新核实仍已停机的旧登记，异常路径不做逆向删除。
-        if not a.live:
-            src = a.current_source(current)
-            _, _, active, uncertain = _check_recover_slot(cli, src, FB.slots(current), boot().get(sid),
-                                                           require_complete=True, human=r.human)
-            if active or uncertain:
-                raise P.PlatformError(i18n.notice("recover_changed"))
-            LS.need(i18n.notice("recover_policy"))
-            _mark_off(hosts, a.current_source(F.conf() or current), None, now_fn())
-        note = i18n.notice("recover_link", pool=plan["pool"], task=a.followup)
+        note = i18n.notice("recover_link", pool=plan["pool"], task=task["id"])
     LS.need(i18n.notice("recover_name"))
+    # 新机服务已就绪，先结清提交。清旧与回迁共用游标，历史未查完时保留原登记。
+    _finish_recover_try(sid, a.since, ok=True, err=None, phase="succeeded", submit_sent=True, t=now_fn())
+    if task and not a.live:
+        a.current_source(current)
+        _retire_recovery_origin(current, cli, task, now_fn(), human=r.human, hosts=hosts)
     _srv(sid, ka=True)
     _mark_op_done_host(sid, now_fn())
-    if plan["tier"] == 1 or a.live or s.get("mine"):
-        _finish_recover_try(sid, a.since, ok=True, err=None, phase="succeeded", submit_sent=True, t=now_fn())
     return note
 
 
@@ -4922,10 +4919,13 @@ def _mark_off(hosts: dict, old: dict, oj: dict | None, t1: float, *, drop: bool 
     # _old_job 刚读的列表里这个池已没有这个名字在运行，存着的同名同池的行都是过时的
     gone = (lambda x: P.job_id(x) == P.job_id(oj)) if oj else (lambda x: x.get("name") == old["job"] and x.get("pool") == old["pool"])
     F.edit_state("platform.json", lambda d: d.get("running") is not None and d.update(running=[x for x in d["running"] if not gone(x)]))
-    if old.get("mine"):
-        hosts["return_mine"](sid)
-    elif drop:
+    if drop and not old.get("mine"):
         _drop(hosts, old, {"t": round(t1), "holder": old["holder"]}, oj)
+    else:
+        # 自用归还和换人、换节点都可能让当前作业绑定消失。
+        handoff_registered_fallbacks([old])
+        if old.get("mine"):
+            hosts["return_mine"](sid)
     _clear_host_probe_cache(sid)
     F._event("fleet_off", sid, f"{old['holder']}（{sid}）关机：" + (f"{_created(oj)} 创建的作业已停" if oj else "平台上已没有它的作业")
              + ("，自用主机已标成归还" if old.get("mine") else "，已从清单删掉登记" if drop else ""), t1, old["holder"])
@@ -4936,6 +4936,7 @@ def _drop(hosts: dict, s: dict, rec: dict, oj: dict | None = None) -> None:
     （rec 的关机时刻 t 与当时的使用人 holder，加端口、池与 ssh 目标：开新的时 fleetboot.back_port 沿用端口，fleetboot.ext_host 换算节点地址），
     开机参数留着当池的模板作业与新的人默认；再从主机清单删掉 [[fleet.servers]] 这一块（hosts["remove"]，即 config.remove_fleet_server）。
     先记 pending 再删、删成了才去掉：删块出错时这次报错，主看板下一轮 finish_drops 再删。"""
+    handoff_registered_fallbacks([s])
     F.edit_state("boot.json", lambda b: _mark_dropped(b, s, rec, oj, pending=True))
     hosts["remove"](s["id"])
     _forget_id(s["id"])
@@ -4995,7 +4996,9 @@ def finish_drops() -> list[str]:
     for sid in todo:
         if sid in reg:
             rec = bmap.get(sid) or {}
-            drop_rec = rec.get("dropped") if isinstance(rec.get("dropped"), dict) else {}
+            drop_rec = rec.get("dropped")
+            if not isinstance(drop_rec, dict) or not drop_pending(rec):
+                continue
             cur_s = reg[sid]
             # 防止同 SID 被重新登记为新生命周期后被旧 pending 误删（#1098）
             if (drop_rec.get("pool") and cur_s.get("pool") and drop_rec["pool"] != cur_s["pool"]) or (
@@ -5003,6 +5006,9 @@ def finish_drops() -> list[str]:
             ):
                 F.edit_state("boot.json", lambda b, k=sid: _unpend(b, k))
                 continue
+            # 旧版可能在写入待删标记后中断。仅同一登记可用标记前的作业详情补交接。
+            if all(drop_rec.get(k) == cur_s.get(k) for k in ("pool", "holder", "ssh", "port")):
+                handoff_registered_fallbacks([cur_s], boots={sid: {k: v for k, v in rec.items() if k != "dropped"}})
             C.remove_fleet_server(sid)
             out.append(f"{reg[sid].get('holder')}（{sid}）已关机，从清单删掉登记")
         _forget_id(sid)
@@ -5044,6 +5050,8 @@ def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[d
     nport = int((d.get("ports") or {}).get("22") or plan["port"])
     nsid = next((x["id"] for x in cfg["servers"] if x["ssh"] == node and int(x["port"]) == nport), None) or FB.sid_of(node, nport)
     fleet_ids, job = {x["id"] for x in cfg["servers"]}, plan["job"]
+    if nsid in fleet_ids and (not prev or nsid != prev["id"]):
+        handoff_registered_fallbacks(s for s in cfg["servers"] if s["id"] == nsid)
     if to_me:                                      # 换给自己 / 自用主机换节点：组内服务器里这台去掉，主机清单加一台自用主机
         if prev and not prev.get("mine") and prev["id"] in fleet_ids:
             hosts["remove"](prev["id"])
@@ -7180,15 +7188,13 @@ def _normalize_fallback(tr: dict) -> None:
 
 def _release_stopped_fallbacks(cli: P.Client, jobs: list[dict], human: Callable[[], None],
                                roles_by_id: dict[str, list[dict]]) -> None:
-    """只释放有回执且角色明确终态的孤立预留。查不到作业不能证明已停。"""
-    stopped = {}
-    for key, tr in auto_recover_state()["detached"].items():
+    """只释放有回执且角色明确终态的预留。查不到作业不能证明已停。"""
+    stopped = []
+    for key, tr in _fallback_intents(auto_recover_state()):
         jid = P.submitted_job_id({"id": tr.get("new_job_id")})
-        if not jid or not _pending_fallback(tr) or not tr.get("target_port"):
+        if not jid or not tr.get("target_port"):
             continue
-        intent = dict(tr)
-        _normalize_fallback(intent)
-        job = intent.get("job_name")
+        job = tr.get("job_name")
         if not job or (tr.get("attempt_id") and not _is_unique_attempt_job(job, tr["attempt_id"])):
             continue
         slot = {"job": job, "pool": tr["target_pool"], "port": tr["target_port"]}
@@ -7200,26 +7206,29 @@ def _release_stopped_fallbacks(cli: P.Client, jobs: list[dict], human: Callable[
         except (P.PlatformError, OSError):
             continue
         if ev.state == "terminal" and ev.source == "roles" and ev.identity_ok and ev.job_id == jid:
-            stopped[key] = tr
+            stopped.append((key, tr))
 
     def release(d: dict) -> None:
-        detached = d.get("detached") or {}
-        for key, tr in stopped.items():
-            if detached.get(key) == tr:
-                del detached[key]
+        for key, tr in list(_fallback_intents(d)):
+            if (key, tr) not in stopped:
+                continue
+            if (d.get("detached") or {}).get(key) is tr:
+                del d["detached"][key]
+            else:
+                # 保留跨池档位、回执和已发标记，源机上线也不能解除防重提熔断。
+                for name in ("target_pool", "target_port", "target_gpus"):
+                    tr.pop(name, None)
 
     if stopped and LS.primary():
         F.edit_state("auto_recover.json", release, strict=True)
 
 
 def _fallback_intents(d: dict) -> Iterator[tuple[str, dict]]:
-    for sid, tr in (d.get("tried") or {}).items():
-        if _pending_fallback(tr):
-            _normalize_fallback(tr)
-            yield sid, tr
-    for key, tr in (d.get("detached") or {}).items():
-        _normalize_fallback(tr)
-        yield key, tr
+    for bucket in ("tried", "detached"):
+        for key, tr in (d.get(bucket) or {}).items():
+            if _pending_fallback(tr):
+                _normalize_fallback(tr)
+                yield key, tr
 
 
 def _match_fallback(intents: Iterable[tuple[str, dict]], job: str, jid: str, pool: str,
@@ -7250,7 +7259,31 @@ def _handoff_fallback(sid: str, job: str, jid: str, pool: str, detail: dict) -> 
                 tr["target_gpus"] = gpus
 
     if F.state_file("auto_recover.json").exists():
+        LS.need(i18n.notice("recover_policy"))
         F.edit_state("auto_recover.json", bind, strict=True)
+
+
+def _registered_fallbacks(
+    slots: Iterable[dict], boots: dict, pending: list[tuple[str, dict]],
+) -> Iterator[tuple[str, str, dict, str | None]]:
+    """可靠登记按作业 ID 去重。丢回执时还要唯一匹配实际登记详情。"""
+    for slot in slots:
+        rec = boots.get(slot["id"]) or {}
+        jid, bound, _ = _bound_known_id(slot, rec)
+        if bound and jid:
+            match = (_match_fallback(pending, rec["job"], jid, rec["pool"], rec)
+                     if rec.get("job") and rec.get("pool") else None)
+            yield slot["id"], jid, rec, match[1]["attempt_id"] if match else None
+
+
+def handoff_registered_fallbacks(slots: Iterable[dict], *, boots: dict | None = None, ar: dict | None = None) -> None:
+    """主节点在巡检和登记变更前补齐旧版交接，写锁内再次核实意图。"""
+    pending = list(_fallback_intents(ar if ar is not None else auto_recover_state()))
+    if not pending:
+        return
+    for sid, jid, rec, attempt in _registered_fallbacks(slots, boots if boots is not None else boot(), pending):
+        if attempt:
+            _handoff_fallback(sid, rec["job"], jid, rec["pool"], rec)
 
 
 def pending_recover_submits(cfg: dict) -> Iterator[dict]:
@@ -7260,17 +7293,10 @@ def pending_recover_submits(cfg: dict) -> Iterator[dict]:
         return
     attempts: set[str] = set()
     jobs: set[str] = set()
-    boots = boot()
-    for slot in FB.slots(cfg):
-        rec = boots.get(slot["id"]) or {}
-        jid, bound, _ = _bound_known_id(slot, rec)
-        if bound and jid:
-            jobs.add(jid)
-            # 已在旧版本完成登记但未交接回执时，也只计登记本身。
-            if rec.get("job") and rec.get("pool"):
-                match = _match_fallback(pending, rec["job"], jid, rec["pool"], rec)
-                if match:
-                    attempts.add(match[1]["attempt_id"])
+    for _, jid, _, attempt in _registered_fallbacks(FB.slots(cfg), boot(), pending):
+        jobs.add(jid)
+        if attempt:
+            attempts.add(attempt)
     for sid, tr in pending:
         jid = str(tr.get("new_job_id") or "")
         attempt = tr.get("attempt_id") or sid
@@ -8016,6 +8042,7 @@ def _recover_tick_locked(cfg: dict | None, hosts: list[dict] | None, *, t: float
     slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
     ar = auto_recover_state()
     boots = boot()
+    handoff_registered_fallbacks(slots, boots=boots, ar=ar)
     cands = _recover_candidates(slots, hosts_by_id, fleet_sts, ar, boots, now, down_s, bool(cfg.get("auto_recover")), cfg=cfg)
     fast_ids = {s["id"] for _, s, enabled, fault in cands
                 if enabled and (fault or s["id"] in ar["retry"]) and _can_auto_restart(s, boots)}
@@ -8678,10 +8705,10 @@ def _grab_release_old_drain(old: dict | None, locked: bool, ovr: R.Override | No
 
 
 def _retire_recovery_origin(cfg: dict, cli: P.Client, task: dict, now: float, *,
-                            human: Callable[[], None] = lambda: None) -> bool:
+                            human: Callable[[], None] = lambda: None, hosts: _HostEdits | None = None) -> bool:
     """回迁选档前只清理已证实终态、无替代作业且身份未变的原登记。绝不发停机。"""
     recovery = task.get("recovery") or {}
-    if not recovery.get("live_source"):
+    if not recovery:
         return True
     sid = recovery["sid"]
     slots = FB.slots(cfg)
@@ -8723,7 +8750,7 @@ def _retire_recovery_origin(cfg: dict, cli: P.Client, task: dict, now: float, *,
                 or not FG.check_source_eligible(current, src)[0]):
             return False
         LS.need(i18n.notice("recover_policy"))
-        _mark_off(_host_edits(lambda: now), src, ev.row or {"id": jid}, now)
+        _mark_off(hosts or _host_edits(lambda: now), src, ev.row or {"id": jid}, now)
         if src.get("mine"):
             _clear_recover_host(sid)
     return True
@@ -8732,7 +8759,7 @@ def _retire_recovery_origin(cfg: dict, cli: P.Client, task: dict, now: float, *,
 def _refresh_recovery_origins(cfg: dict, cli: P.Client, tasks: list[dict], now: float, human: Callable[[], None]) -> dict:
     """在本轮配额快照之前释放已停原机。未确认的原池先跳过，其他档位仍可选。"""
     for task in tasks:
-        if not (task.get("recovery") or {}).get("live_source"):
+        if not task.get("recovery"):
             continue
         try:
             if _retire_recovery_origin(cfg, cli, task, now, human=human):
@@ -8762,7 +8789,7 @@ def _grab_submit_and_handoff(
         nonlocal sent_local
         current = F.conf() or cfg
         recovery = task.get("recovery") or {}
-        if recovery.get("live_source") and plan["pool"] == recovery["original_pool"]:
+        if recovery and plan["pool"] == recovery["original_pool"]:
             if not _retire_recovery_origin(current, cli, task, now_fn(), human=r.human):
                 raise _GrabSkipBusy(i18n.notice("recover_active"))
             current = F.conf() or current
