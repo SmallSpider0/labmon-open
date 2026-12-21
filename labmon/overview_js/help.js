@@ -514,7 +514,7 @@ const HELP_TIPS = {
   scm_recover: {
     get title() { return t("common.htip_t_scm_recover"); },
     get def() { return t("help.tip_scm_recover_def"); },
-    get pts() { return [t("help.tip_scm_recover_p1")]; },
+    get pts() { return [t("help.tip_scm_recover_p1"), t("help.tip_scm_recover_p2")]; },
     sec: "scm",
   },
   scm_grab: {

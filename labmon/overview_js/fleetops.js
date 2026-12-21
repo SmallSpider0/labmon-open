@@ -1918,6 +1918,10 @@ const RECOVER_PHASE_META = {
   upgrading:  {labelKey: "admin.rec_ph_upgrading",  descKey: "admin.rec_desc_upgrading",  cls: "b-ok",   tone: "ok"},
 };
 const RECOVER_FAIL_BACKOFF_MS = 15000;
+const RECOVER_POLL_MS = 12000;
+const RECOVER_ACTIVE_PHASES = new Set(["detecting", "preflight", "submitting", "submitted", "restoring", "watching", "backoff"]);
+const RECOVER_SPEC_HASH_RE = /^[0-9a-f]{24,64}$/i;
+const RECOVER_ANCHORS = new WeakMap();
 let RECOVER = {
   data: null,
   at: 0,
@@ -1931,6 +1935,7 @@ let RECOVER = {
   offset: 0,
 };
 let RECOVER_CLOCK = null;
+let RECOVER_FOLLOW = null;
 
 function recoverPhaseMeta(phase) {
   const k = String(phase || "");
@@ -1943,16 +1948,53 @@ function recoverView() {
   return RECOVER.data || fops().recover_view || null;
 }
 
-function recoverProgressOf(sid) {
-  if (!sid) return null;
+function recoverPoliciesLoaded() {
+  const rv = recoverView();
+  return !!(rv && rv.policies && typeof rv.policies === "object");
+}
+
+function recoverAnchorOf(obj, serverTime) {
+  if (!obj || typeof obj !== "object") return {serverTime: finiteNum(serverTime), atMs: 0, offset: 0};
+  const st = finiteNum(serverTime);
+  const prev = RECOVER_ANCHORS.get(obj);
+  if (prev && prev.serverTime === st) return prev;
+  const nowMs = Date.now();
+  const next = {serverTime: st, atMs: nowMs, offset: st != null ? st - nowMs / 1000 : 0};
+  RECOVER_ANCHORS.set(obj, next);
+  return next;
+}
+
+function recoverProgressSource() {
   const opRec = fops().auto_recover || {};
   const liveRec = RECOVER.data;
-  const opMap = opRec.progress;
-  const liveMap = liveRec?.progress;
   const opTs = finiteNum(opRec.server_time) ?? -1;
   const liveTs = finiteNum(liveRec?.server_time) ?? -1;
-  const chosen = liveRec && liveTs >= opTs ? (liveMap || opMap) : (opMap || liveMap);
-  return chosen ? (ownProp(chosen, sid) || null) : null;
+  const src = liveRec && liveRec.progress && liveTs >= opTs
+    ? liveRec
+    : (opRec.progress ? opRec : (liveRec || opRec));
+  const st = finiteNum(src?.server_time);
+  const anchor = src === liveRec && RECOVER.at
+    ? {serverTime: st, atMs: RECOVER.at, offset: RECOVER.offset}
+    : recoverAnchorOf(src, st);
+  return {
+    source: src,
+    progress: src?.progress || null,
+    serverTime: anchor.serverTime,
+    atMs: anchor.atMs,
+    offset: anchor.offset,
+  };
+}
+
+function recoverProgressEntry(sid) {
+  if (!sid) return null;
+  const src = recoverProgressSource();
+  const prog = src.progress ? (ownProp(src.progress, sid) || null) : null;
+  if (!prog) return null;
+  return {prog, serverTime: src.serverTime, atMs: src.atMs, offset: src.offset};
+}
+
+function recoverProgressOf(sid) {
+  return recoverProgressEntry(sid)?.prog || null;
 }
 
 function recoverPolicyOf(sid) {
@@ -1974,17 +2016,22 @@ function recoverFallbackEligible(x) {
   return {ok: true, reason: ""};
 }
 
-function recoverNowSec() {
-  if (LIVE && RECOVER.at) return Date.now() / 1000 + RECOVER.offset;
-  return finiteNum(recoverView()?.server_time) ?? finiteNum(fops().auto_recover?.server_time) ?? finiteNum(D.generated) ?? Date.now() / 1000;
+function recoverNowFor(entry) {
+  if (LIVE && entry?.atMs && entry.serverTime != null) return Date.now() / 1000 + entry.offset;
+  return entry?.serverTime ?? finiteNum(D.generated) ?? Date.now() / 1000;
 }
 
-function recoverRemainSec(prog) {
+function recoverNowSec() {
+  const src = recoverProgressSource();
+  return recoverNowFor(src);
+}
+
+function recoverRemainSec(prog, entry = null) {
   if (!prog) return 0;
   const raw = Math.max(0, Math.round(finiteNum(prog.remaining_s) || 0));
-  if (!raw || !LIVE || !RECOVER.at) return raw;
-  const base = finiteNum(recoverView()?.server_time) ?? finiteNum(fops().auto_recover?.server_time);
-  const elapsed = base != null ? Math.max(0, recoverNowSec() - base) : 0;
+  const e = entry || recoverProgressSource();
+  if (!raw || !LIVE || !e?.atMs || e.serverTime == null) return raw;
+  const elapsed = Math.max(0, recoverNowFor(e) - e.serverTime);
   return Math.max(0, Math.round(raw - elapsed));
 }
 
@@ -1997,12 +2044,13 @@ function recoverFmtSec(sec) {
   return t("admin.rec_dur_s", {s});
 }
 
-function recoverNextCheckText(prog) {
+function recoverNextCheckText(prog, entry = null) {
   const tAt = finiteNum(prog?.next_check_at);
   if (tAt == null) return "";
-  const now = recoverNowSec();
-  const diff = Math.round(tAt - now);
-  if (diff > 0 && diff < 3600) return t("admin.rec_next_in", {dur: recoverFmtSec(diff), ts: tsHM(tAt)});
+  const e = entry || recoverProgressSource();
+  const diff = Math.round(tAt - recoverNowFor(e));
+  if (diff <= 0) return t("admin.rec_next_due");
+  if (diff < 3600) return t("admin.rec_next_in", {dur: recoverFmtSec(diff)});
   return t("admin.rec_next_at", {ts: tsHM(tAt)});
 }
 
@@ -2044,11 +2092,12 @@ function recoverPolicySummary(sid) {
 
 function recoverProgressBar(x, {compact = false, inPolicy = false} = {}) {
   const sid = typeof x === "string" ? x : x?.id;
-  const prog = recoverProgressOf(sid);
+  const entry = recoverProgressEntry(sid);
+  const prog = entry?.prog;
   if (!prog) return "";
   const meta = recoverPhaseMeta(prog.phase);
-  const rem = recoverRemainSec(prog);
-  const nextTxt = recoverNextCheckText(prog);
+  const rem = recoverRemainSec(prog, entry);
+  const nextTxt = recoverNextCheckText(prog, entry);
   const tierTxt = recoverTierText(prog);
   const chunks = [];
   if (tierTxt) chunks.push(`<span class="chip rec-chip">${esc(tierTxt)}</span>`);
@@ -2062,6 +2111,9 @@ function recoverProgressBar(x, {compact = false, inPolicy = false} = {}) {
     const fHref = DH.grab("task:" + prog.followup_task_id);
     links.push(`<a class="lnk rec-lnk" href="${esc(fHref)}" data-drw="${esc(fHref)}">${esc(t("admin.rec_view_followup", {id: prog.followup_task_id}))}</a>`);
   }
+  if (LIVE && (RECOVER_ACTIVE_PHASES.has(prog.phase) || rem > 0 || finiteNum(prog.next_check_at) != null)) {
+    setTimeout(recoverClockSync, 0);
+  }
   const descHtml = !compact && meta.desc ? `<div class="sm rec-desc">${esc(meta.desc)}</div>` : "";
   const linksHtml = links.length ? `<span class="rec-bar-links">${links.join("")}</span>` : "";
   if (compact) {
@@ -2074,45 +2126,92 @@ function recoverProgressBar(x, {compact = false, inPolicy = false} = {}) {
     + `${descHtml}</div>`;
 }
 
+function recoverOnScope() {
+  const r = route();
+  if (r.kind === "hosts" || onFleetPage()) return true;
+  const dk = DKEY || "";
+  return dk.startsWith("recover:") || dk.startsWith("srv:") || dk.startsWith("host:");
+}
+
+function recoverHasActivePhase(src = recoverProgressSource()) {
+  const pm = src?.progress;
+  if (!pm || typeof pm !== "object") return false;
+  return Object.values(pm).some(p => p && RECOVER_ACTIVE_PHASES.has(p.phase));
+}
+
 function recoverClockStop() {
+  if (RECOVER_FOLLOW) RECOVER_FOLLOW();
   if (RECOVER_CLOCK) { clearInterval(RECOVER_CLOCK); RECOVER_CLOCK = null; }
 }
 
+function recoverTick() {
+  if (!LIVE || !recoverOnScope()) { recoverClockStop(); return; }
+  const src = recoverProgressSource();
+  const hasActive = recoverHasActivePhase(src);
+  const remEls = [...document.querySelectorAll("[data-rec-rem]")];
+  const nextEls = [...document.querySelectorAll("[data-rec-next]")];
+  if (!hasActive && !remEls.length && !nextEls.length) { recoverClockStop(); return; }
+  for (const el of remEls) {
+    const sid = el.getAttribute("data-rec-rem") || "";
+    const entry = recoverProgressEntry(sid);
+    const rem = entry ? recoverRemainSec(entry.prog, entry) : 0;
+    if (entry && rem > 0) {
+      el.hidden = false;
+      el.textContent = t("admin.rec_wait_rem", {dur: recoverFmtSec(rem)});
+    } else {
+      el.textContent = "";
+      el.hidden = true;
+    }
+  }
+  for (const el of nextEls) {
+    const sid = el.getAttribute("data-rec-next") || "";
+    const entry = recoverProgressEntry(sid);
+    if (entry) el.textContent = recoverNextCheckText(entry.prog, entry);
+  }
+  const canPoll = !!(ME?.admin && canOps() && !document.hidden && hasActive && Date.now() >= (RECOVER.retryAfter || 0));
+  if (!canPoll) {
+    if (RECOVER_FOLLOW) RECOVER_FOLLOW();
+    return;
+  }
+  if (!RECOVER_FOLLOW && typeof grabFollowClock === "function") RECOVER_FOLLOW = grabFollowClock();
+  const nowSec = recoverNowFor(src);
+  const anyDue = Object.values(src.progress || {}).some(p =>
+    p && RECOVER_ACTIVE_PHASES.has(p.phase)
+    && finiteNum(p.next_check_at) != null
+    && Math.round(p.next_check_at - nowSec) <= 0
+  );
+  const dueGo = RECOVER_FOLLOW ? RECOVER_FOLLOW(anyDue && !RECOVER.retryAfter, RECOVER.loading) : false;
+  const periodicGo = !RECOVER.at || Date.now() - RECOVER.at >= RECOVER_POLL_MS;
+  if (!RECOVER.loading && (dueGo || periodicGo)) recoverLoad(true);
+}
+
 function recoverClockSync() {
-  const open = LIVE && (!!DKEY?.startsWith("recover:") || onFleetPage());
-  const anyActive = Object.keys(recoverView()?.progress || fops().auto_recover?.progress || {}).length > 0;
-  if (!open || !anyActive) { recoverClockStop(); return; }
-  if (RECOVER_CLOCK) return;
-  RECOVER_CLOCK = setInterval(() => {
-    if (!LIVE || (!DKEY?.startsWith("recover:") && !onFleetPage())) { recoverClockStop(); return; }
-    for (const el of document.querySelectorAll("[data-rec-rem]")) {
-      const sid = el.getAttribute("data-rec-rem") || "";
-      const prog = recoverProgressOf(sid);
-      const rem = recoverRemainSec(prog);
-      if (prog && rem > 0) el.textContent = t("admin.rec_wait_rem", {dur: recoverFmtSec(rem)});
-    }
-    for (const el of document.querySelectorAll("[data-rec-next]")) {
-      const sid = el.getAttribute("data-rec-next") || "";
-      const prog = recoverProgressOf(sid);
-      if (prog) el.textContent = recoverNextCheckText(prog);
-    }
-  }, 1000);
+  const open = LIVE && recoverOnScope();
+  const src = recoverProgressSource();
+  const anyActive = recoverHasActivePhase(src);
+  const hasAny = anyActive || (!!src.progress && Object.keys(src.progress).length > 0);
+  if (!open || !hasAny) { recoverClockStop(); return; }
+  if (!RECOVER_CLOCK) {
+    RECOVER_CLOCK = setInterval(recoverTick, 1000);
+  }
 }
 
 function recoverApplyView(data) {
   if (!data || typeof data !== "object") return;
+  const nowMs = Date.now();
+  const st = finiteNum(data.server_time);
+  const offset = st != null ? st - nowMs / 1000 : 0;
   RECOVER.data = data;
-  RECOVER.at = Date.now();
+  RECOVER.at = nowMs;
   RECOVER.retryAfter = 0;
-  if (typeof data.server_time === "number" && Number.isFinite(data.server_time)) {
-    RECOVER.offset = data.server_time - Date.now() / 1000;
-  }
+  RECOVER.offset = offset;
+  RECOVER_ANCHORS.set(data, {serverTime: st, atMs: nowMs, offset});
 }
 
 async function recoverLoad(force = false) {
   if (!LIVE || !ME?.admin || RECOVER.loading) return;
   const nowMs = Date.now();
-  if (!force && ((RECOVER.retryAfter && nowMs < RECOVER.retryAfter) || (RECOVER.at && nowMs - RECOVER.at < 20000))) return;
+  if (!force && ((RECOVER.retryAfter && nowMs < RECOVER.retryAfter) || (RECOVER.at && nowMs - RECOVER.at < RECOVER_POLL_MS))) return;
   RECOVER.loading = true;
   let changed = false;
   try {
@@ -2132,6 +2231,18 @@ async function recoverLoad(force = false) {
   }
   if (changed) render(false);
   recoverClockSync();
+}
+
+function recoverTier1SpecLabel(pool, specId) {
+  const raw = String(specId || "").trim();
+  if (!raw) return t("admin.grab_spec_auto");
+  const resolved = String(specName(pool, raw) || "").trim();
+  if (resolved && resolved !== raw) return resolved;
+  const gSpecs = (typeof grabView === "function" ? grabView()?.pools?.[pool]?.specs : null) || [];
+  const gHit = gSpecs.find(s => String(s?.specificationId ?? s?.spec ?? "") === raw);
+  const gNm = String(gHit?.specificationName || gHit?.spec_name || "").trim();
+  if (gNm) return gNm;
+  return RECOVER_SPEC_HASH_RE.test(raw) ? t("admin.rec_t1_spec_orig") : raw;
 }
 
 function recoverTier1Of(sid, pol) {
@@ -2191,7 +2302,7 @@ function recoverPoolOptions(avail, selectedPool) {
 
 function recoverSpecOptions(specs, selectedSpec) {
   const list = specs || [];
-  const opts = [{value: "", label: t("admin.grab_spec_auto"), display: t("admin.grab_spec_auto")}];
+  const opts = [{value: "", label: t("admin.grab_spec_auto"), display: t("admin.rec_spec_auto")}];
   if (selectedSpec && !list.some(sp => sp.specificationId === selectedSpec)) {
     opts.push({value: selectedSpec, label: t("admin.grab_opt_unconfirmed", {val: selectedSpec}), display: selectedSpec});
   }
@@ -2258,7 +2369,7 @@ function recoverBuildPayload(dr) {
 
 function recoverSyncControls() {
   const dr = RECOVER.draft;
-  if (!dr) return;
+  if (!dr || !recoverPoliciesLoaded()) return;
   const chk = recoverCheckDraft(dr);
   const hint = document.querySelector("[data-recp-hint]");
   if (hint) { hint.textContent = chk.errs.join(fopsSemiSep()); hint.hidden = !chk.errs.length; }
@@ -2276,7 +2387,7 @@ function recoverSyncControls() {
 
 function recoverInput(el, evType) {
   const dr = RECOVER.draft;
-  if (!dr || RECOVER.saving || !canOps()) return;
+  if (!dr || !recoverPoliciesLoaded() || RECOVER.saving || !canOps()) return;
   const key = el.dataset?.recp || "";
   if (key === "wait_s") {
     dr.wait_s = el.value;
@@ -2298,7 +2409,7 @@ function recoverInput(el, evType) {
 
 function recoverMenuSelect(key, val) {
   const dr = RECOVER.draft;
-  if (!dr || RECOVER.saving || !canOps()) return;
+  if (!dr || !recoverPoliciesLoaded() || RECOVER.saving || !canOps()) return;
   const m = /^rec:(pool|spec):(\d+)$/.exec(key);
   if (!m) return;
   const kind = m[1], idx = Number(m[2]), fbIdx = idx + 1;
@@ -2318,6 +2429,12 @@ function recoverMenuSelect(key, val) {
 }
 
 function recoverAct(act, ds = {}) {
+  if (act === "retry") {
+    RECOVER.err = null;
+    RECOVER.retryAfter = 0;
+    return recoverLoad(true);
+  }
+  if (!recoverPoliciesLoaded()) return;
   const sid = RECOVER.sid || route().drw?.id || "";
   const dr = sid ? recoverEnsureDraft(sid) : null;
   if (!dr || RECOVER.saving) return;
@@ -2387,7 +2504,7 @@ function recoverAct(act, ds = {}) {
 
 async function recoverSave() {
   const dr = RECOVER.draft;
-  if (!dr || RECOVER.saving || !canOps() || D.server?.role === "standby") return;
+  if (!dr || !recoverPoliciesLoaded() || !recoverIsDirty(dr) || RECOVER.saving || !canOps() || D.server?.role === "standby") return;
   const chk = recoverCheckDraft(dr);
   if (chk.errs.length) {
     RECOVER.err = chk.errs.join(fopsSemiSep());
@@ -2420,36 +2537,38 @@ async function recoverSave() {
 }
 
 function recoverLeave() {
-  recoverClockStop();
   if (!RECOVER.saving) {
     RECOVER.draft = null;
     RECOVER.sid = "";
     RECOVER.err = null;
     RECOVER.msg = null;
   }
+  recoverClockSync();
 }
 
 function recoverDrawer(sid) {
   const F = D.fleet;
   if (!F || F.error || (LIVE && ME && !ME.admin)) return "";
-  if (LIVE && !RECOVER.at && !RECOVER.loading && Date.now() >= (RECOVER.retryAfter || 0)) {
+  const polReady = recoverPoliciesLoaded();
+  if (LIVE && !polReady && !RECOVER.loading && !RECOVER.err && Date.now() >= (RECOVER.retryAfter || 0)) {
     setTimeout(() => recoverLoad(false));
   }
   const x = srvById(sid);
   const elg = x ? recoverFallbackEligible(x) : {ok: false, reason: t("admin.rec_missing_srv")};
-  const dr = recoverEnsureDraft(sid);
+  const dr = polReady ? recoverEnsureDraft(sid) : null;
+  const t1 = dr ? dr.tier1 : recoverTier1Of(sid, null);
   const isStandby = D.server?.role === "standby";
   const canWrite = canOps() && !isStandby;
   const dis = !canWrite || RECOVER.saving ? " disabled" : "";
   const poolMap = new Map(grabKnownPools());
-  const t1Pool = dr.tier1.pool || "—";
-  const t1SpecTxt = dr.tier1.spec ? specName(dr.tier1.pool, dr.tier1.spec) : t("admin.grab_spec_auto");
-  const fb = dr.targets.slice(1);
-  const dirty = recoverIsDirty(dr);
-  const chk = recoverCheckDraft(dr);
+  const t1Pool = t1.pool || "—";
+  const t1SpecTxt = recoverTier1SpecLabel(t1.pool, t1.spec);
+  const fb = dr ? dr.targets.slice(1) : [];
+  const dirty = dr ? recoverIsDirty(dr) : false;
+  const chk = dr ? recoverCheckDraft(dr) : {errs: [], waitN: RECOVER_DEFAULT_WAIT_S, fb: []};
   const progHtml = recoverProgressBar(sid, {inPolicy: true});
   const sub = x ? `${x.holder} · ${sid}` : sid;
-  const canEnable = canWrite && (elg.ok || dr.enabled);
+  const canEnable = !!(dr && canWrite && (elg.ok || dr.enabled));
 
   const tier1Html = `<section class="ao-sec rec-t1">
     <div class="ao-sec-hd">
@@ -2462,7 +2581,7 @@ function recoverDrawer(sid) {
     ? `<div class="rk-need rec-elg-note" role="status">${esc(elg.reason)}</div>`
     : "";
 
-  const modeSeg = `<section class="ao-sec">
+  const modeSeg = dr ? `<section class="ao-sec">
     <div class="ao-sec-hd">
       <span class="sm"><b>${esc(t("admin.rec_mode_aria"))}</b></span>
       <div class="seg" role="group" aria-label="${esc(t("admin.rec_mode_aria"))}">
@@ -2471,10 +2590,10 @@ function recoverDrawer(sid) {
       </div>
     </div>
     ${elgNote}
-  </section>`;
+  </section>` : "";
 
   let fbBody = "";
-  if (dr.enabled) {
+  if (dr?.enabled) {
     const canAdd = fb.length < RECOVER_MAX_FALLBACK && recoverAvailablePools(dr).length > 0 && canWrite && elg.ok;
     const rowsHtml = fb.map((item, idx) => {
       const avail = recoverAvailablePools(dr, idx);
@@ -2498,7 +2617,7 @@ function recoverDrawer(sid) {
         id: `rec-spec-${idx}`,
         value: item.spec,
         active: true,
-        allLabel: t("admin.grab_spec_auto"),
+        allLabel: t("admin.rec_spec_auto"),
         prefix: t("admin.rec_tier_spec_lbl"),
         ariaLabel: t("admin.rec_tier_spec_aria", {n: idx + 2}),
         open: popIs(`menu:fm:rec:spec:${idx}`, ""),
@@ -2533,8 +2652,8 @@ function recoverDrawer(sid) {
     <section class="ao-sec" id="rec-wait-sec">
       <div class="rec-wait-hd">
         <label class="sm" for="rec-wait-s"><b>${esc(t("admin.rec_wait_lbl"))}</b></label>
-        ${helpTip("scm_recover")}
       </div>
+      <div class="sm mut">${esc(t("admin.rec_wait_hint"))}</div>
       <div class="rec-wait-row">
         <input id="rec-wait-s" class="fld-in ao-in" type="number" inputmode="numeric" min="0" max="${RECOVER_MAX_WAIT_S}" step="1" data-recp="wait_s" value="${esc(dr.wait_s ?? RECOVER_DEFAULT_WAIT_S)}" aria-invalid="${chk.errs.includes(t("admin.rec_wait_err"))}"${dis}>
         <div class="wqs">${presetsHtml}</div>
@@ -2550,6 +2669,12 @@ function recoverDrawer(sid) {
     ? `<section class="ao-sec" id="rec-progress-sec"><div class="ao-sec-hd"><b>${esc(t("admin.rec_sec_progress"))}</b></div>${progHtml}</section>`
     : "";
 
+  const loadBox = !polReady
+    ? (RECOVER.err && !RECOVER.loading
+      ? `<section class="ao-sec"><div class="rn-err" role="alert">${esc(RECOVER.err)}</div><div><button type="button" class="btn mini-btn" data-recp="retry">${esc(t("admin.rec_retry_btn"))}</button></div></section>`
+      : `<section class="ao-sec"><div class="sm mut" role="status">${esc(t("admin.rec_load_wait"))}</div></section>`)
+    : "";
+
   const footNote = isStandby
     ? `<span class="sm mut">${esc(t("admin.rec_ro_standby"))}</span>`
     : !canOps() ? opsNote() : "";
@@ -2557,21 +2682,21 @@ function recoverDrawer(sid) {
   setTimeout(recoverClockSync, 0);
   return dHead(`<span class="fav">${icon("shield")}</span>`, esc(t("admin.rec_drw_title")), esc(sub), "", helpTip("scm_recover"))
     + `<div class="db ao-body" id="fleet-recover-drawer">
-      ${RECOVER.loading && !RECOVER.data ? `<div class="sm mut">${esc(t("admin.rec_load_wait"))}</div>` : ""}
       ${tier1Html}
+      ${loadBox}
       ${modeSeg}
       ${fbBody}
       ${progressSec}
     </div>
     <footer class="dft ao-dft">
       <div class="rn-err" data-recp-hint role="status"${chk.errs.length ? "" : " hidden"}>${esc(chk.errs.join(fopsSemiSep()))}</div>
-      ${RECOVER.err ? `<div class="rn-err" role="alert">${esc(RECOVER.err)}</div>` : ""}
+      ${polReady && RECOVER.err ? `<div class="rn-err" role="alert">${esc(RECOVER.err)}</div>` : ""}
       ${RECOVER.msg ? `<div class="rn-state" role="status">${esc(RECOVER.msg)}</div>` : ""}
       <div class="ao-foot">
         ${footNote || `<span></span>`}
         <div class="ao-foot-acts">
-          ${canWrite ? `<button type="button" class="btn" data-recp="reset" ${!dirty || RECOVER.saving ? "disabled" : ""}>${esc(t("member.acct_sec_ops_reset_go"))}</button>
-          <button type="button" class="btn pri" data-recp="save" ${!dirty || chk.errs.length || RECOVER.saving ? "disabled" : ""}>${esc(RECOVER.saving ? t("common.saving") : t("admin.rec_save_btn"))}</button>` : ""}
+          ${canWrite ? `<button type="button" class="btn" data-recp="reset" ${!polReady || !dirty || RECOVER.saving ? "disabled" : ""}>${esc(t("member.acct_sec_ops_reset_go"))}</button>
+          <button type="button" class="btn pri" data-recp="save" ${!polReady || !dirty || chk.errs.length || RECOVER.saving ? "disabled" : ""}>${esc(RECOVER.saving ? t("common.saving") : t("admin.rec_save_btn"))}</button>` : ""}
           <button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button>
         </div>
       </div>
