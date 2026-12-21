@@ -39,7 +39,7 @@ labmon secret rm platform [--user 账号]    # 删掉（连同存着的平台登
 
 两种模式核对前都先等结果落地：最后一次采集后，快照早于采集请求（采集超时）、或拉起成了的主机状态还早于拉起（新 worker 还没写出第一份），就每 10 秒再带 `fresh` 采一次，最多等 2 分钟（`SETTLE_S`）；等不到照样核对，由核对报没过。
 
-服务核对通过且本次有 `labmon/` 或 `skills/` 改动时（纯文档、测试、工具变动不打扰），脚本会自动调用 `POST /api/deploy/tell` 经 `records.tell` 向所有未归档的活跃项目发一条简短部署提示（含目标 commit、最多 5 条提交摘要、是否重启看板/更新 worker/更新 skill 或 CLI；改动包含 `skills/lab-experiments/` 下文件时明确列出具体变更相对文件并提醒重读对应文件），让挂着 `labmon wait` 的实验会话及时知晓；支持 `--no-notify` 关闭或 `--tell <项目>` 定向通知，通知失败仅打警告、不影响已成功的部署退出码。
+服务核对通过且本次有 `labmon/` 或 `skills/` 改动时（纯文档、测试、工具变动不打扰），脚本会自动调用 `POST /api/deploy/tell` 经 `records.tell` 向所有未归档的活跃项目发一条简短部署提示（含目标 commit、最多 5 条提交摘要、是否重启看板/更新 worker/更新 skill 或 CLI）。不含 `skills/` 改动的广播标记为 `quiet=true`，在 `labmon wait` 中直接打印并继续等待而不触发退出码 1；含 `skills/` 改动时（`skills/lab-experiments/` 会列出具体变更相对文件并提醒重读）仍立即以退出码 1 唤醒。支持 `--no-notify` 关闭或 `--tell <项目>` 定向通知，通知失败仅打警告、不影响已成功的部署退出码。
 
 服务核对通过后（不论有没有新提交、带不带 `--no-notify`），脚本另调 `POST /api/report/deployed`，把拉代码之前已标为已修复的问题报告推进为已部署并告诉报告人，结论里多一行「问题报告」写推进了几份、还有几份待处理、其中超过 2 天几份；未分诊报告列出编号和挂起分钟数。超过 15 分钟退出 1，不影响本次会话通知。先执行 `labmon report triage` 再核对，或用 `--allow-pending-reports` 单独放行。已推进的回执不回退。接口失败只写一行、不改退出码（[api.md「问题报告」](api.md#问题报告)）。
 

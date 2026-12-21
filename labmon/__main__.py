@@ -972,7 +972,7 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
             time.sleep(back)
             back = min(back * 2, client.BACKOFF_MAX)
             continue
-        watch, new, st, done = res.get("watch"), res.get("new") or {}, res.get("jobs") or [], bool(res.get("done"))
+        watch, new, notes, st, done = res.get("watch"), res.get("new") or {}, res.get("notes") or {}, res.get("jobs") or [], bool(res.get("done"))
         if told:                                       # 这段断网过了门槛：连回来的这一轮叫醒会话，回头看有没有错过的事
             now = time.time()
             new = {"server_back": i18n.cli("wait_back", start=fmt_time(cast(float, down)), end=fmt_time(now), minutes=f'{(now - cast(float, down)) / 60:.0f}'), **new}
@@ -996,6 +996,14 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
         if jobs and first:
             shown_st = _print_wait_jobs(st, shown_st, first=True)
         first = False
+        if notes or new:
+            now_s = fmt_time(time.time())
+        else:
+            now_s = ""
+        if notes:
+            print(i18n.cli("wait_notes", time=now_s, count=len(notes)), flush=True)
+            for k, m in notes.items():
+                print(f"  - [{k}] {m}", flush=True)
         if not new and not done:
             commit = res.get("commit")
             changes = res.get("skill_changes")
@@ -1015,12 +1023,14 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
                 skill_drift_warned = res["commit"]
                 print(f"[labmon] {hint}", file=sys.stderr, flush=True)
         if new:
-            print(i18n.cli("wait_alerts", time=fmt_time(time.time()), count=len(new)), flush=True)
+            print(i18n.cli("wait_alerts", time=now_s, count=len(new)), flush=True)
             for k, m in new.items():
                 print(f"  - [{k}] {m}", flush=True)
         if jobs:
             shown_st = _print_wait_jobs(st, shown_st, done=done)
         if new or not done:                            # 有新告警照旧 1：告警已记成报过，退出码不能让人以为不用处理
+            if jobs and not done and new:
+                print(i18n.cli("wait_reattach_hint"), flush=True)
             return 1
         if any((x.get("drive_result") or {}).get("state") == "expired" for x in st):
             return 1

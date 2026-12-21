@@ -667,7 +667,7 @@ labmon url [项目 id] [--json] # 看板入口链接（每个入口一行）；�
 
 | 请求 | 回 |
 |---|---|
-| `POST /api/wait {"project", "jobs", "watch", "hold", "extra", "rid", "session", "wid", "take"}` | `{"new": {键: 文字}, "jobs": [{"name", "st", "text", "final"}], "watch", "done"}`（`waits.wait`） |
+| `POST /api/wait {"project", "jobs", "watch", "hold", "extra", "rid", "session", "wid", "take"}` | `{"new": {键: 文字}, "notes"?: {键: 文字}, "jobs": [{"name", "st", "text", "final"}], "watch", "done"}`（`waits.wait`；`notes` 为可选的非阻塞通知，仅非空时返回） |
 | `POST /api/project/<id>/check {"text", "probe"?}` | `{"rc", "out"（默认紧凑校验摘要：几台主机、几条清单通过校验；`probe=true` / `--probe` 打印各主机完整探针规格 JSON）, "err", "after"（同步状态那行之后的几行）}`；配置不对 400。普通用户看到的 `out` 里，没开给他的主机只有一行“没开给你用”，不列连接信息与探针规格 |
 | `POST /api/project/<id>/ack-no-work {"key"?}` | `{"ok": true, "key": "<已确认 key>"}`（`waits.ack_pending_no_work`）：仅项目主人或管理员可调（`project` + `own="path"`，非主人 403、未登记 404、备节点 409），`key` 留空默认匹配当前 `pending_no_work.key` 或快照中已升级的 `no_work:*`（非 `no_work:` 前缀返 400）。清除 `pending_no_work`、`escalated_pushed`（及 `escalated_blocked`）对应项并登记进 `reported`/`last`（不改 `wait_t`/`holder`），同一次 `no_work:<ts>` 不再反弹，下一轮新任务跑空仍正常提醒；同步剔除项目与全局快照中该条告警并清理响应缓存、唤醒刷新。另：存在已升级 `no_work:*` 时，`/overview.json` 的 `projects[]` 附带 `alert_items: [{"key", "msg", "wait_escalated"?}]` 供总览独立呈现与一键确认 |
 | `POST /api/project/init {"host", "name"}` | `{"rc", "out", "err"}`（`api.project_init`）：`host` 支持单台主机或共有算力池入口 `pool` / `pool:<id>`（经 `resolve_pool(..., who=who)` 解析并由 `via_candidates` 选在线健康机，SSH `255` 自动回退同池下一台）；按[个人目录规则](fleet.md#算力池)在 `<个人前缀>/projects/<name>` 建目录，含管理员。共享盘个人目录模式不改公共 `README.md`。单机和池入口均列出任务 `$LABMON_PUBLIC` 对应的[公共资源目录](worker.md#共享盘)。公共和个人独立机默认前缀为 `<data_root>/users/<小写账号>`。成员目录绑定冲突时普通用户收到 403，管理员收到 409 |
@@ -764,7 +764,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 
 ### `labmon wait` 的长轮询
 
-- `POST /api/wait` 可附带 `alt_hint` 字符串。客户端仅打印这一行并继续等待，提示不计入 `new`，不改变退出码。判定见[工作台](workbench.md)。
+- `POST /api/wait` 可附带 `alt_hint` 字符串与可选 `notes` 对象（`{键: 文字}`）。客户端收到 `notes` 时立即输出到 stdout 并继续等待（不计入 `new`、不触发退出码 1；若同轮 `done=True` 则先打印 `notes` 再按任务终态返回 0/4）；`notes` 对应的键照常在响应写出后经 `commit_delivery()` 记入 `reported`/`last` 并清理 `pending_no_work`，不重复投递、不留红框。归入 `notes` 的唯一判定（`waits.is_quiet_wake`）：不含 `skills/` 改动的 `page:deploy`、`page:report`（含升级前缺 `quiet` 字段的旧记录），以及 `--job` 盯跑仍有活跃 `running`/`queued` 任务时的遗留 `no_work:<起点>`；含 `skills/` 改动的 `page:deploy`、其余变更/呼叫类 `page:*` 及无活跃盯跑时的 `no_work:` 仍走 `new` 立即退出 1。当 `--job` 仍有未完成任务且因 `new` 以退出码 1 退出时，客户端在末尾追加重新挂载提示（`cli.wait_reattach_hint`）。`alt_hint` 同样仅打印一行并继续等待，判定见[工作台](workbench.md)。
 - 每轮先与看板上的配置同步，再 `POST /api/wait`：第一次 `hold=0`（马上列出等的任务此刻的状态），之后 `hold=25`。看板那边有新告警、或等的任务都有了结果就回，
   否则挂着，相关文件（项目快照、全局快照、`projects.json`、被等的别的项目的快照）变了、或离上次判过 30 秒时再判一次，最多挂 25 秒（小于 TX 上 nginx 的 60 秒超时）。
 - `--job` 批量输出：等待任务数 `≤ 5` 保持逐行打印；超过 5 个时，首轮与中间告警唤醒输出单行状态汇总（`X 排队、Y 运行、Z 成功…`）并仅逐行列出本轮状态变化或异常（`blocked`/`failed`/`missing`/`voided`）的任务；当单机或算力池共享并行车道窗口被不可自愈依赖（`failed`/`missing`/`cycle`）占满致 `0/par` 停摆时，后段被连带堵死的未跑任务亦判为 `blocked`；最终都有结果退出时，全成功只打汇总行，有非成功时打汇总并逐行列出全部非成功任务及日志位置。

@@ -137,9 +137,11 @@ def tell_sessions(commit: str, commits: Sequence[str] = (), files: Sequence[str]
         active_set = set(active)
         targets = [p for p in req if p in active_set]
         skipped = [p for p in req if p not in active_set]
-    text = tell_text(commit, list(commits), list(files), restart=restart, worker=worker)
+    file_list = list(files)
+    text = tell_text(commit, list(commits), file_list, restart=restart, worker=worker)
+    quiet = not has_skill(file_list)
     for pid in targets:
-        RC.tell(pid, "deploy", text, src="部署")
+        RC.tell(pid, "deploy", text, src="部署", quiet=quiet)
     msg = f"已通知 {len(targets)} 个活跃项目" + (f"（跳过 {len(skipped)} 个非活跃项目）" if skipped else "")
     return {"notified": targets, "skipped": skipped, "text": text, "msg": msg}
 

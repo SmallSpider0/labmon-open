@@ -185,7 +185,7 @@
 | `overview/hostcheck.json` | 看板宿主机体检状态与通知去重记录。 |
 | `overview/maint.json` | 计划维护窗口 `{until, by, t}`。 |
 | `overview/borrow.json` | 借用提醒与状态记忆。 |
-| `overview/tell.jsonl` | 页面改动发往实验会话的消息（留 7 天），每轮并入 `wake`。 |
+| `overview/tell.jsonl` | 页面改动发往实验会话的消息（留 7 天，可选布尔字段 `quiet`），每轮并入 `wake`。 |
 | `overview/ephemeral/<主机>.json` | 临时主机运行态（离线满 7 天连同曲线自动清理，保留 `usage` 表 30 天历史）。 |
 | `overview/ephemeral/users/<账号>.json` | 旧版个人 Colab 额度文件（主节点升级至 Schema v5 时自动无损迁入 `labmon.db` `colab_pools` 并改名为 `*.migrated`；备机只读回退）。 |
 | `overview/agent/<主机>.json` | 出站 HTTPS Agent 主机同步状态与两级哈希增量缓存。 |

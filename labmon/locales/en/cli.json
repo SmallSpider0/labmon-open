@@ -201,5 +201,7 @@
   "wait_back": "Dashboard reconnected. Offline from {start} to {end} ({minutes} min). Check labmon status and labmon check for missed events.",
   "wait_unknown": "[labmon] CLI version {version} is unknown to dashboard {server}. Continuing to wait. Run labmon update to match.",
   "wait_delay": "[labmon] Update unavailable. Continuing to wait: {reason}",
-  "wait_alerts": "[labmon] {time} New alerts: {count}"
+  "wait_alerts": "[labmon] {time} New alerts: {count}",
+  "wait_notes": "[labmon] {time} Notes: {count} (continuing to wait)",
+  "wait_reattach_hint": "[labmon] Hint: Watched jobs are still queued/running. Re-attach the original labmon wait command after handling the alerts above."
 }
