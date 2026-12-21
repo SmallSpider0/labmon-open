@@ -198,7 +198,7 @@ class HelpDocsRatchetTest(SmallTest):
     def test_tips(self):
         tips = self.help.split("const HELP_TIPS = {", 1)[1].split("\n};", 1)[0]
         entries = re.findall(r"^  (\w+): \{(.*?)^  \},", tips, re.M | re.S)
-        self.assertEqual(len(entries), 43)
+        self.assertEqual(len(entries), 44)
         self.assertEqual(len(entries), tips.count("get def()"))
         self.assertEqual(len(entries), tips.count("get pts()"))
         for key, block in entries:

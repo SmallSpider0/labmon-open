@@ -4,6 +4,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Callable, Mapping
 
+from .. import i18n
 from .. import lease as LS
 from .. import store as DB
 from .. import util
@@ -29,8 +30,9 @@ def _collect_budget_candidates(
     obs_rates_by_accel: dict[str, float],
     candidates: list[dict[str, Any]],
     ep_by_hid: dict[str, dict[str, Any]],
+    warn_candidates: list[dict[str, Any]] | None = None,
 ) -> None:
-    """批量汇总池内账本，分别处理首次止损与未确认的重试。"""
+    """批量汇总池内账本，分别收集 100% 止损、未确认重试与 80% 预警候选。"""
     def_tm, def_cu, _ = _pool_defaults_in_conn(conn, pid)
     prow_p = _provider_row(conn, pid)
     pstate_p = _json_loads_dict(prow_p[0]) if prow_p is not None else {}
@@ -101,8 +103,7 @@ def _collect_budget_candidates(
             continue
         cu_r = ev["cu_rate"]
         est_cu = float(ev["est_cu"] or 0.0)
-        margin = min(max_cu_f * 0.05, (cu_r * (60.0 / 3600.0)) if (cu_r is not None and cu_r > 0) else 0.0)
-        if est_cu >= max(0.0, max_cu_f - margin):
+        if est_cu >= max_cu_f:
             candidates.append({
                 "pool_id": pid, "attempt_id": aid_s, "job_id": jid,
                 "project": str(proj or ""), "jobs_name": str(qj or ""), "job_name": str(jname or ""),
@@ -110,6 +111,51 @@ def _collect_budget_candidates(
                 "submitted_by": str(sub or colab_pool_owner(pid) or ""),
                 "max_cu": max_cu_f, "est_cu": round(est_cu, 4), "cu_rate": cu_r, "retry": False,
             })
+        elif warn_candidates is not None and est_cu >= max_cu_f * 0.8 and not am.get("budget_warn_sent"):
+            warn_candidates.append({
+                "pool_id": pid, "attempt_id": aid_s, "job_id": jid,
+                "project": str(proj or ""), "jobs_name": str(qj or ""), "job_name": str(jname or ""),
+                "host_id": hid_s, "instance_id": str(iid or "") or None,
+                "submitted_by": str(sub or colab_pool_owner(pid) or ""),
+                "max_cu": max_cu_f, "est_cu": round(est_cu, 4), "cu_rate": cu_r,
+            })
+
+
+def _claim_budget_warn(cand: dict[str, Any], now: float) -> bool:
+    """原子标记单 attempt 80% 预算预警已发送，绝不干扰 running 状态。"""
+    aid, iid = cand["attempt_id"], cand["instance_id"]
+    with DB.colab_write_tx("CAS 登记 Colab 任务 max_cu 80% 预警") as conn:
+        ar = conn.execute(
+            "SELECT status, meta_json FROM colab_attempts "
+            "WHERE attempt_id = ? AND COALESCE(instance_id, '') = COALESCE(?, '')",
+            (aid, iid),
+        ).fetchone()
+        if ar is None or str(ar[0] or "") != "running":
+            return False
+        am = _json_loads_dict(ar[1])
+        if am.get("budget_warn_sent") or am.get("budget_stopped"):
+            return False
+        am["budget_warn_sent"] = True
+        am["budget_warn_at"] = round(now, 3)
+        am["budget_warn_est_cu"] = cand["est_cu"]
+        cur_u = conn.execute(
+            "UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ? AND status = 'running'",
+            (_json_dumps(am), aid),
+        )
+        if cur_u.rowcount != 1:
+            return False
+        DB.colab_bump_gen(conn)
+    return True
+
+
+def _notify_budget_warn(recipient: str, msg: str) -> None:
+    if not recipient:
+        return
+    try:
+        from .. import service as SV
+        SV.notify([msg], to=[recipient], cat="project_alert")
+    except Exception:  # noqa: BLE001 — 通知失败绝不阻断状态机
+        pass
 
 
 def _claim_budget_stop(cand: dict[str, Any], now: float) -> tuple[str, int, bool] | None:
@@ -204,7 +250,7 @@ def _dispatch_budget_stop(
     hid, iid = cand["host_id"], cand["instance_id"]
     reset_payload = {
         "pool_id": pid, "instance_id": iid, "lease_id": lid, "attempt_id": aid, "gen": reset_gen,
-        "release": False, "reason": f"max_cu 预算止损（{cand['est_cu']:.2f}/{cand['max_cu']:.2f} CU）", "who": "budget_watchdog",
+        "release": False, "reason": f"max_cu 单任务止损（{cand['est_cu']:.2f}/{cand['max_cu']:.2f} CU）", "who": "budget_watchdog",
     }
     ack_ok = False
     cleaned_now = False
@@ -242,24 +288,27 @@ def check_cu_budgets(
     dispatch_fn: Callable[..., dict[str, Any]] | None = None,
     stop_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Colab 池运行期 max_cu 预算保护看门狗（#1171 / P1-H / P1-I / P2-D）：
+    """Colab 池运行期 max_cu 单任务止损看门狗（#1171 / #1522）：
     - 按池批量 GROUP BY 汇总账本消除 N+1；批量刷新实例实测与同规格观测速率（复用 ephemeral.effective_cu_rate）；
-    - 首次预算止损仅从 running 原子迁移，绝不覆盖已有手工 stopping 的 --requeue/--release 意图；
-    - 区分 budget_stop_accepted（已受理）与 budget_stop_confirmed（已清理收敛），未收敛前持续重试。"""
+    - 仅消费显式 max_cu 或历史遗留 default_max_cu，绝不读取 min_balance_cu / member_cu_limit 软上限；
+    - 达 80%（未达 100%）时单 attempt 原子去重发一次双语预警，达 100% 才从 running 原子迁移并保卡停单，不补发预警；
+    - 首次止损绝不覆盖已有手工 stopping 的 --requeue/--release 意图；区分受理与完成收敛，未收敛前持续重试。"""
     if not LS.primary():
-        return {"ok": True, "skipped": "standby", "stopped": []}
+        return {"ok": True, "skipped": "standby", "stopped": [], "warned": []}
     ensure_migrated()
     now = util.now() if t is None else float(t)
     triggered: list[dict[str, Any]] = []
+    warned: list[dict[str, Any]] = []
     ep_by_hid, obs_rates_by_accel = _live_budget_rates(now)
 
     with DB.colab_read_conn() as conn:
         if conn is None:
-            return {"ok": True, "stopped": []}
+            return {"ok": True, "stopped": [], "warned": []}
         pids = [canonical_pool_id(pool_id)] if pool_id else [str(r[0]) for r in conn.execute("SELECT pool_id FROM colab_pools").fetchall()]
         candidates: list[dict[str, Any]] = []
+        warn_candidates: list[dict[str, Any]] = []
         for pid in pids:
-            _collect_budget_candidates(conn, pid, now, obs_rates_by_accel, candidates, ep_by_hid)
+            _collect_budget_candidates(conn, pid, now, obs_rates_by_accel, candidates, ep_by_hid, warn_candidates)
 
     for cand in candidates:
         pid = cand["pool_id"]
@@ -272,7 +321,7 @@ def check_cu_budgets(
             log_events([{
                 "kind": "budget", "host": pid, "project": cand["project"], "job": cand["job_name"],
                 "actor": "budget_watchdog",
-                "msg": f"Colab 池 {pid} 任务 {cand['job_name']} 估算消耗 {cand['est_cu']:.2f} CU 接近上限 max_cu={cand['max_cu']:.2f}，触发预算保护提前止损（保卡停单）",
+                "msg": f"Colab 池 {pid} 任务 {cand['job_name']} 估算消耗 {cand['est_cu']:.2f} CU 达到上限 max_cu={cand['max_cu']:.2f}，触发止损（尝试保存断点并保卡停单）",
             }], now)
 
         if not reset_gen:
@@ -284,4 +333,24 @@ def check_cu_budgets(
             triggered.append({**cand, "kill_ok": True, "stage": "cleaned" if cleaned_now else "accepted", "status": "killed" if cleaned_now else "stopping"})
         else:
             triggered.append({**cand, "kill_ok": False, "error": err_s})
-    return {"ok": True, "stopped": triggered}
+
+    for wc in warn_candidates:
+        if not _claim_budget_warn(wc, now):
+            continue
+        pid = wc["pool_id"]
+        msg = i18n.notice(
+            "budget_warn",
+            title="budget_warn_title",
+            pool=pid,
+            job=wc["job_name"],
+            est=f"{wc['est_cu']:.2f}",
+            max=f"{wc['max_cu']:.2f}",
+        )
+        _notify_budget_warn(wc["submitted_by"], msg)
+        log_events([{
+            "kind": "budget", "host": pid, "project": wc["project"], "job": wc["job_name"],
+            "actor": "budget_watchdog",
+            "msg": str(msg),
+        }], now)
+        warned.append(wc)
+    return {"ok": True, "stopped": triggered, "warned": warned}

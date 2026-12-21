@@ -70,7 +70,7 @@ Do not ask users to upload manually, copy folder IDs, or move artifacts by hand:
 ```bash
 labmon colab drive push colab:<owner> --project <id> ./src                                            # 1) Lightweight code & config only
 labmon queue new colab:<owner> colab.txt --project <id>                                                # 2) Create queue & submit
-labmon queue add colab:<owner> colab.txt --project <id> --json --line 'train_s0 | python3 train.py  # gpu=A100 high_mem=1 timeout_min=240 max_cu=25'
+labmon queue add colab:<owner> colab.txt --project <id> --json --line 'train_s0 | python3 train.py  # gpu=A100 high_mem=1 timeout_min=240'
 labmon wait -c monitor.toml --job train_s0                                                             # 3) Wait for compute & delivery
 labmon colab drive fetch colab:<owner> --project <id> --job <id> --attempt-id <attempt> --dst ./results  # 4) Run returned fetch_command
 ```
@@ -85,7 +85,7 @@ Read `effective_targets` from `labmon colab pools --json` and check `worker_vram
 
 #### Other trailing hints
 
-- `high_mem=1` requests high RAM; `timeout_min=` and `max_cu=` bound runtime and budget (one GPU per instance).
+- `high_mem=1` requests high RAM; `timeout_min=` bounds runtime (one GPU per instance). **Do not set `max_cu=` for routine jobs** — pool-level low-balance floor and 7-day per-member caps (soft limits that never stop running jobs) plus `timeout_min=` handle normal protection, and premature stop caps waste CU by killing runs near completion. Only pass `max_cu=` as a generous anomaly ceiling when the user explicitly sets a per-run budget cap (warns at 80%; tries to save checkpoints and stops at 100%, split evenly across shared-GPU jobs).
 - Auto-sync unpacks a single `.tar/.tar.gz/.tgz/.zip` safely (single top-level dir becomes `cwd`; confirmed missing dir starts empty). `pull=none` skips input pre-pull and checkpoint restore while still reusing files, uploading new checkpoints, and delivering outputs. `drive=none` disables sync entirely (takes precedence). `drive=<subdir>` is relative to your folder (no `none`, whitespace, commas, leading `/`, remote prefixes, `..`, or `\`).
 - **Large assets and warm-instance venvs**: keep datasets, base weights, and big archives out of `drive push --project` (≤ 50k files / 100 MiB); fetch/build them onto Drive inside a `# gpu=CPU pull=none` VM job. On warm instances, isolate deps with `python3 -m venv --system-site-packages .venv && . .venv/bin/activate && python -m pip install -r requirements.txt` reusing `PIP_CACHE_DIR=/tmp/labmon/pip-cache`; do not modify global Python.
 - **Delivery confirmation, checkpoints, and tail logs**: after completion, dual-side confirmation plus `pool_lease_reset` (exit → delivery verified → GPU `0 MiB` → lease wiped) returns instances to `warm_idle`. Normal uploads do not trigger rescue; during timed rescue (25m/30m), do not delete dirs, resubmit, or force-release. `labmon wait` waits for delivery (including full logs on failure/stop; exits 1 on timeout). Long jobs (> 30m) should write even-generation `.seq` checkpoints every 25m and update `$LABMON_CKPT_DIR/.sync_token`. `queue kill` keeps the warm instance (`--release` releases it); `queue log` shows 64 KiB / 1000 tail lines; emit `PHASE postprocess` (back to `PHASE running`) during postprocessing; `host_expiring:` fires at 22h.

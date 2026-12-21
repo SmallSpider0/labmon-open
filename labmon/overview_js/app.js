@@ -1355,6 +1355,7 @@ document.addEventListener("toggle", e => {
   const cf = e.target?.dataset?.cfold;
   if (cf) { const f = ST.get("cardOpen", {}); f[cf] = !!e.target.open; ST.set("cardOpen", f); }
   if (e.target?.dataset?.cedfold === "adv" && CED) CED.advOpen = !!e.target.open;
+  if (e.target?.dataset?.cedfold === "cu_guard" && CED) CED.cuGuardOpen = !!e.target.open;
 }, true);
 // 算力池多卡任务同组卡槽悬停联动高亮（#889，仅精确指针桌面端启用）
 let HI_GRP = "";

@@ -58,6 +58,8 @@
   "progress": "Job {job} is {minutes} min overdue with no progress updates. Check CPU usage and logs.",
   "unmonitored": "Unmonitored Colab instances: {count}. Connect them to the dashboard or run labmon colab stop.",
   "budget": "Colab credits are running low. Top up or stop nonessential instances.",
+  "budget_warn_title": "Colab job stop-cap warning",
+  "budget_warn": "Colab pool {pool}: job {job} has used about {est}/{max} CU (80%). It will only try to save checkpoints and stop at 100%.",
   "task": "{lane} jobs: {jobs}. Deadline: {at}. {action}",
   "task_unknown": "Running for at least 24 hours with no ETA. Check the latest checkpoint.",
   "task_long": "Exceeds the {hours} h lease limit. Split the job or verify it can resume from a checkpoint.",

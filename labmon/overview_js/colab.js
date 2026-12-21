@@ -2597,7 +2597,7 @@ function colabRacksSec(p, liveEntries, now) {
         const usedCu = estCu != null ? estCu : 0;
         const cuRatio = usedCu / maxCu;
         const cuRem = Math.max(0, maxCu - usedCu);
-        guardParts.push(`<span class="colab-guard-item${cuRatio >= 0.85 ? " is-warn" : ""}" ${tip(t("colab.rack_cu_budget_tip", {used: fmtCu(usedCu), max: fmtCu(maxCu), rem: fmtCu(cuRem)}))}>${t("colab.rack_cu_budget_lbl", {used: `<b>${fmtCu(usedCu)}`, max: `${fmtCu(maxCu)}</b>`})}</span>`);
+        guardParts.push(`<span class="colab-guard-item${cuRatio >= 0.8 ? " is-warn" : ""}" ${tip(t("colab.rack_cu_budget_tip", {used: fmtCu(usedCu), max: fmtCu(maxCu), rem: fmtCu(cuRem)}))}>${t("colab.rack_cu_budget_lbl", {used: `<b>${fmtCu(usedCu)}`, max: `${fmtCu(maxCu)}</b>`})}</span>`);
       }
       const tmMin = typeof wc?.timeout_min === "number" && Number.isFinite(wc.timeout_min) && wc.timeout_min > 0 ? wc.timeout_min : null;
       const elS = typeof wc?.elapsed_s === "number" && Number.isFinite(wc.elapsed_s)
@@ -4395,6 +4395,7 @@ function colabEditInit(pid, section = "") {
     busy: false,
     err: null,
     note: null,
+    cuGuardOpen: false,
     advOpen: false,
     pickQ: "",
     tokenOnce: null,
@@ -4631,6 +4632,24 @@ const COLAB_PACK_HINTS = {
 function colabPackHintHtml(k) {
   const key = COLAB_PACK_HINTS[/** @type {ColabPackPolicy} */ (k)];
   return key ? esc(t(key, {flag: "\0FLAG\0"})).replace("\0FLAG\0", "<code>excl=gpu</code>") : "";
+}
+
+/** @param {any} raw */
+function colabFmtCuLimit(raw) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? String(+(n.toFixed(2))) : String(raw ?? "").trim();
+}
+
+/** @param {any} f */
+function colabCuGuardSummary(f) {
+  const parts = [];
+  const floor = String(f.min_balance_cu ?? "").trim();
+  if (floor !== "" && Number(floor) > 0) parts.push(t("colab.cu_guard_sum_floor", {v: colabFmtCuLimit(floor)}));
+  const member = String(f.member_cu_limit ?? "").trim();
+  if (member !== "" && Number(member) > 0) parts.push(t("colab.cu_guard_sum_member", {v: colabFmtCuLimit(member)}));
+  const legacy = String(f.default_max_cu ?? "").trim();
+  if (legacy !== "" && Number(legacy) > 0) parts.push(t("colab.cu_guard_sum_legacy", {v: colabFmtCuLimit(legacy)}));
+  return parts.length ? parts.join(" · ") : t("colab.cu_guard_sum_none");
 }
 
 /** @param {any} f */
@@ -5000,11 +5019,34 @@ function colabEditDrawer(pid, section = "") {
   }
 
   const targets = colabConfiguredTargets(st.hostView, p);
+  const legacyCuStr = String(f.default_max_cu ?? "").trim();
+  const legacyCuHtml = legacyCuStr !== "" && Number(legacyCuStr) > 0
+    ? `<div class="colab-legacy-note sm" data-colab-legacy-cu="1">
+        <span class="mut">${esc(t("colab.cu_guard_legacy_note", {v: colabFmtCuLimit(legacyCuStr)}))}</span>
+        ${isOwner ? `<button type="button" class="btn mini-btn" data-ced="clear-legacy-max-cu"${dis}>${esc(t("colab.cu_guard_legacy_clear"))}</button>` : ""}
+      </div>`
+    : "";
+  const cuGuardSec = `<details class="dfold pl-adv" data-cedfold="cu_guard"${st.cuGuardOpen ? " open" : ""}>
+      <summary><b>${esc(t("colab.ed_cu_guard_title"))}</b>${helpTip("colab_cu_guard")}<span class="sm mut">${esc(colabCuGuardSummary(f))}</span></summary>
+      <div class="pl-adv-body colab-adv-body">
+        <div class="sm mut">${esc(t("colab.cu_guard_soft_note"))}</div>
+        <div class="colab-adv-num-grid is-two">
+          ${COLAB_CU_LIMITS.map(([key, labelKey, hintKey]) => `<label class="colab-num-field">
+            <span class="colab-field-lbl">${esc(t(labelKey))}</span>
+            ${isOwner ? `<input class="ain" type="number" min="0" step="any" data-cedf="${key}" value="${esc(f[key])}" placeholder="${esc(t("colab.ed_limit_ph"))}"${dis}>`
+              : `<b>${f[key] ? esc(f[key]) + " CU" : esc(t("colab.ed_unlimited"))}</b>`}
+            <span class="colab-field-hint">${esc(t(hintKey))}</span>
+          </label>`).join("")}
+        </div>
+        ${legacyCuHtml}
+      </div>
+    </details>`;
   const basicSec = `<section class="card"><div class="chd wrap"><b>${esc(t("colab.ed_basic_title"))}</b><code class="sm">${esc(pid)}</code></div>
     <div class="aform">
       <label>${esc(t("colab.ed_label_lbl"))}<input class="ain" data-cedf="label" value="${esc(f.label)}" maxlength="60" autocomplete="off"${dis}></label>
     </div>
     ${colabEditCapSec(st, p, isOwner, dis, now)}
+    ${cuGuardSec}
     <details class="dfold pl-adv" data-cedfold="adv"${st.advOpen ? " open" : ""}>
       <summary><b>${esc(t("colab.ed_adv_title"))}</b><span class="sm mut">${esc(colabAdvSummary(f))}</span></summary>
       <div class="pl-adv-body colab-adv-body">
@@ -5020,28 +5062,17 @@ function colabEditDrawer(pid, section = "") {
           <span id="ced-pack-hint" class="sm mut">${colabPackHintHtml(f.pack_policy)}</span>
         </div>
         <div class="colab-adv-sec colab-adv-nums">
-          <div class="colab-adv-num-grid">
+          <div class="colab-adv-num-grid is-two">
             <label class="colab-num-field">
               <span class="colab-field-lbl">${esc(t("colab.ed_timeout_lbl"))}</span>
               <input class="ain" type="number" min="1" max="1440" step="1" data-cedf="default_timeout_min" value="${esc(f.default_timeout_min)}" placeholder="${esc(t("colab.ed_timeout_ph"))}"${dis}>
               <span class="colab-field-hint">1–1440</span>
             </label>
             <label class="colab-num-field">
-              <span class="colab-field-lbl">${esc(t("colab.ed_max_cu_lbl"))}</span>
-              <input class="ain" type="number" min="0.1" max="100000" step="0.5" data-cedf="default_max_cu" value="${esc(f.default_max_cu)}" placeholder="${esc(t("colab.ed_max_cu_ph"))}"${dis}>
-              <span class="colab-field-hint">${esc(t("colab.ed_max_cu_hint"))}</span>
-            </label>
-            <label class="colab-num-field">
               <span class="colab-field-lbl">${esc(t("colab.ed_idle_lbl"))}</span>
               <input class="ain" type="number" min="0" max="3600" step="30" data-cedf="idle_release_s" value="${esc(f.idle_release_s)}" placeholder="${esc(t("colab.ed_idle_ph"))}"${dis}>
               <span class="colab-field-hint">${esc(t("colab.ed_idle_hint"))}</span>
             </label>
-            ${COLAB_CU_LIMITS.map(([key, labelKey, hintKey]) => `<label class="colab-num-field">
-              <span class="colab-field-lbl">${esc(t(labelKey))}</span>
-              ${isOwner ? `<input class="ain" type="number" min="0" step="any" data-cedf="${key}" value="${esc(f[key])}" placeholder="${esc(t("colab.ed_limit_ph"))}"${dis}>`
-                : `<b>${f[key] ? esc(f[key]) + " CU" : esc(t("colab.ed_unlimited"))}</b>`}
-              <span class="colab-field-hint">${esc(t(hintKey))}</span>
-            </label>`).join("")}
           </div>
         </div>
         <div class="colab-adv-sec colab-adv-toggles">
@@ -5270,9 +5301,6 @@ function colabValidateEditForm(st) {
   if (!/^\d+$/.test(toStr) || Number(toStr) < 1 || Number(toStr) > 1440) return {err: t("colab.val_timeout")};
   const idleStr = String(f.idle_release_s ?? "").trim();
   if (!/^\d+$/.test(idleStr) || Number(idleStr) < 0 || Number(idleStr) > 3600) return {err: t("colab.val_idle")};
-  const maxCuStr = String(f.default_max_cu ?? "").trim();
-  const maxCu = maxCuStr === "" ? null : Number(maxCuStr);
-  if (maxCu !== null && (!Number.isFinite(maxCu) || maxCu < 0.1 || maxCu > 100000)) return {err: t("colab.val_max_cu")};
 
   const gdStr = String(f.sub_grant_day ?? "").trim();
   const mcuStr = String(f.sub_monthly_cu ?? "").trim();
@@ -5310,7 +5338,6 @@ function colabValidateEditForm(st) {
   if (f.pack_policy !== orig.pack_policy) cfgPatch.pack_policy = f.pack_policy;
   if (Number(maxCStr) !== Number(orig.max_concurrent)) cfgPatch.max_concurrent = Number(maxCStr);
   if (Number(toStr) !== Number(orig.default_timeout_min)) cfgPatch.default_timeout_min = Number(toStr);
-  if (maxCuStr !== String(orig.default_max_cu ?? "").trim()) cfgPatch.default_max_cu = maxCu;
   if (Number(idleStr) !== Number(orig.idle_release_s)) cfgPatch.idle_release_s = Number(idleStr);
   if (!!f.require_drive_sync !== !!orig.require_drive_sync) cfgPatch.require_drive_sync = !!f.require_drive_sync;
 
@@ -5483,6 +5510,23 @@ async function colabEditAct(act, d = {}) {
       return colabSave(st);
     }
     if (canEditW) return colabSaveWeightsOnly(st);
+    return;
+  }
+  if (act === "clear-legacy-max-cu") {
+    if (!isOwner) return;
+    st.busy = true; render(false);
+    try {
+      await colabPost(colabPoolApi(st.pid, "/config"), {default_max_cu: null}, t("colab.act_clear_legacy_cu"));
+      f.default_max_cu = "";
+      st.origForm.default_max_cu = "";
+      st.note = t("colab.msg_legacy_cu_cleared");
+      if (CED === st) cmsg(st.note);
+      poll();
+    } catch (e) {
+      if (CED === st) st.err = colabFriendlyErr(/** @type {any} */ (e)?.message || e, t("colab.err_cfg_save"));
+    } finally {
+      if (CED === st) { st.busy = false; render(false); }
+    }
     return;
   }
   if (act === "public-policy" && d.v && Object.prototype.hasOwnProperty.call(COLAB_PUB_POLICY_LABELS, d.v)) {

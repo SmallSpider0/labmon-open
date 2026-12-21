@@ -3281,6 +3281,8 @@ body.more-open { overflow: hidden; }
 .colab-adv-sec + .colab-adv-sec { padding-top: 10px; border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent); }
 .colab-adv-sec-hd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .colab-adv-num-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; align-items: start; }
+.colab-adv-num-grid.is-two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.colab-legacy-note { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 7px 10px; border: 1px dashed var(--line); border-radius: 7px; background: var(--card); }
 .colab-num-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .colab-field-lbl { font-size: 12px; font-weight: 550; color: var(--fg); line-height: 1.35; }
 .colab-field-hint { font-size: 11px; color: var(--muted); line-height: 1.35; }
@@ -3573,7 +3575,7 @@ body.more-open { overflow: hidden; }
   .colab-solo-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .colab-solo-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .colab-adv-num-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .colab-adv-num-grid > .colab-num-field:last-child { grid-column: 1 / -1; }
+  .colab-adv-num-grid:not(.is-two) > .colab-num-field:last-child { grid-column: 1 / -1; }
   .colab-sync-btn { margin-left: 0; }
 }
 @media (max-width: 680px) {
@@ -3591,6 +3593,9 @@ body.more-open { overflow: hidden; }
   .ent-sw-list { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; padding-bottom: 1px; }
   .ent-sw-list::-webkit-scrollbar { display: none; }
   .ent-sw-item { flex: 0 0 auto; white-space: nowrap; }
+}
+@media (max-width: 520px) {
+  .colab-adv-num-grid, .colab-adv-num-grid.is-two { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 480px) {
   /* Colab 池 390px 手机端整体精修（#1377）：卡头换行、副行与横幅、水位条、热卡、抢卡 8 机型、历史图工具栏与表格防溢出 */
@@ -3621,7 +3626,7 @@ body.more-open { overflow: hidden; }
   .colab-gpu-name b { min-width: 0; font-size: 13px; }
   .colab-gpu-model { padding-left: 22px; }
   .colab-gpu-move .btn { width: 26px; min-height: 28px; }
-  .colab-adv-num-grid, .colab-grab-cfg { grid-template-columns: minmax(0, 1fr); }
+  .colab-adv-num-grid, .colab-adv-num-grid.is-two, .colab-grab-cfg { grid-template-columns: minmax(0, 1fr); }
   .colab-adv-num-grid > .colab-num-field:last-child, .colab-grab-cfg > .colab-num-field:last-child { grid-column: auto; }
   .colab-w-row { flex-wrap: wrap; gap: 6px 8px; }
   .colab-w-ctl { margin-left: auto; }
