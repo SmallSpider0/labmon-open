@@ -525,6 +525,9 @@ class LockDeadAlertTest(MediumTest):
         queued = risks()[0]
         self.assertIn(":j1:late:", queued["key"])
         self.assertIn("候选机最晚", queued["page"])
+        glob["fleet"] = {"ops": {"auto_renew": {"enabled_by_id": {"h1": True}, "force_renew_min": 30}}}
+        self.assertFalse(risks())
+        del glob["fleet"]
         h2["platform_kind"] = "none"
         self.assertFalse(risks())
         self.enterContext(mock.patch.object(C.PO, "claim_view", return_value={"live": {"h1", "h2"}, "returned": set()}))
