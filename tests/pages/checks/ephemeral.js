@@ -1811,22 +1811,23 @@ module.exports = function register(ctx) {
     CMemNew.RR = RR;
     const hMemNew = page(CMemNew, "#/colab");
     has(hMemNew, 'data-colab-checklist="member"', "新入池成员应展示成员上手清单");
-    has(hMemNew, "进度 2 / 3", "成员上手清单应保持极简 3 步");
-    has(hMemNew, "labmon colab drive-login", "成员第 3 步应说明首次需运行一次 drive-login");
-    has(hMemNew, "0600", "成员第 3 步应明确凭据 0600 留本机");
-    has(hMemNew, '<details class="dfold colab-lite-fold" data-colab-member-drive-login="colab:boss">', "成员提前 Drive 授权应默认折叠");
-    has(hMemNew, "想提前完成本机 Drive 授权？");
+    has(hMemNew, "进度 2 / 4", "成员上手清单应含全站一次的 Drive 授权独立步骤（共 4 步）");
+    has(hMemNew, "labmon colab drive-login", "成员上手清单应说明首次需运行一次 drive-login");
+    has(hMemNew, "0600", "成员上手清单应明确凭据 0600 留本机");
+    ok(!hMemNew.includes('data-colab-member-drive-login="colab:boss"'), "已升级为独立 Drive 授权步骤，不再重复展示折叠提前授权框");
+    has(hMemNew, 'data-colab-drive-auth-guide="1"', "成员独立 Drive 授权步骤应内嵌 2 步 SVG 示意图");
     has(hMemNew, 'data-copy="labmon colab drive-login"');
-    has(hMemNew, "高级 → 转至应用（不安全）→ 继续");
-    ok(!hMem.includes('data-colab-member-drive-login="colab:boss"'), "已跑过首单收起清单时不应展示提前 Drive 授权折叠框");
-    // 英文双语回归成员第 3 步与提前授权折叠
+    has(hMemNew, "完成本机 Google Drive 首次授权（全站仅需一次）");
+    ok(!hMem.includes('data-colab-drive-auth-guide="1"'), "已跑过首单收起清单时不应展示 Drive 授权引导");
+    // 英文双语回归成员授权步骤与 SVG 引导
     const CMemNewEn = mkCtx(ovSrc, structuredClone(memNewSnap), {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: {...amyMe, lang: "en", resolved_lang: "en"}});
     CMemNewEn.RR = RR;
     const hMemNewEn = page(CMemNewEn, "#/colab");
-    has(hMemNewEn, "Pre-authorize Google Drive locally?");
+    has(hMemNewEn, "Authorize Google Drive locally (once across all pools)");
     has(hMemNewEn, "labmon colab drive-login");
-    has(hMemNewEn, "Advanced → Go to app (unsafe) → Continue");
-    ok(!/[\u4e00-\u9fff]/.test(hMemNewEn.split('data-colab-member-drive-login="colab:boss"')[1].split("</details>")[0]), "英文折叠 Drive 授权提示不应混入中文");
+    has(hMemNewEn, "Advanced");
+    has(hMemNewEn, "Continue");
+    ok(!/[\u4e00-\u9fff]/.test(hMemNewEn.split('data-colab-drive-auth-guide="1"')[1].split("</svg>")[0]), "英文 Drive 授权引导与 SVG 示意图不应混入中文");
     has(hMemNew, 'data-colab-cli-note="1"', "未连接 CLI 时成员上手清单应展示轻提示");
     has(hMemNew, 'href="#/me/tokens"', "CLI 轻提示应指向令牌页");
     const CMemTok = mkCtx(ovSrc, structuredClone(memNewSnap), {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: {...amyMe, tokens: [{id: "t1", name: "cli", scopes: ["project"], until: null}]}});
@@ -1956,6 +1957,9 @@ module.exports = function register(ctx) {
             msg: u.endsWith("/sync") ? "已通知本机供给端立即同步余额与会话" : undefined,
           }),
         };
+      }
+      if (u === "api/me") {
+        return {ok: true, status: 200, json: async () => structuredClone(bossMe)};
       }
       if (u === "overview.json" || u.startsWith("overview.json?")) {
         return {ok: true, status: 200, json: async () => structuredClone(snap)};
@@ -2145,6 +2149,9 @@ module.exports = function register(ctx) {
           default_wait_h: body.default_wait_h === 0 ? null : body.default_wait_h,
         };
         return {ok: true, status: 200, json: async () => ({ok: true, settings: snap._colab_host["colab:boss"].grab.settings})};
+      }
+      if (u === "api/me") {
+        return {ok: true, status: 200, json: async () => structuredClone(bossMe)};
       }
       if (u === "overview.json" || u.startsWith("overview.json?")) {
         return {ok: true, status: 200, json: async () => structuredClone(snap)};
@@ -3113,6 +3120,9 @@ module.exports = function register(ctx) {
       if (u === "api/colab/pools/colab:boss/members/retry-share" && m === "POST") {
         return {ok: true, status: 200, json: async () => ({ok: true, state: "grant_pending"})};
       }
+      if (u === "api/me") {
+        return {ok: true, status: 200, json: async () => structuredClone(bossMe)};
+      }
       return {ok: true, status: 200, json: async () => structuredClone(snap)};
     };
 
@@ -4078,7 +4088,7 @@ module.exports = function register(ctx) {
     ok(!colabMain.includes("（412）") && !colabMain.includes("(412)") && !colabMain.includes("A100:hm"),
       "主卡抢卡进度区与冷却行不得展示裸 412 或 A100:hm");
 
-    // 4b. 新入池成员极简 3 步清单（未跑过首单展示，跑过首单自动收起）
+    // 4b. 新入池成员上手清单（含全站仅需一次的本机 Drive 授权步、SVG 示意图与防重复收起）
     const newMemPool = {
       ...structuredClone(ovSnap.colab_pools[2]),
       pool_id: "colab:carol", is_owner: false, members: ["carol", "zoe"],
@@ -4087,27 +4097,108 @@ module.exports = function register(ctx) {
       waiting: [], warm_cards: [],
       my_drive: {state: "shared", folder_id: "fld-zoe-1", webViewLink: "https://drive.google.com/drive/folders/fld-zoe-1"},
     };
+    const newMemPool2 = {
+      ...structuredClone(newMemPool),
+      pool_id: "colab:dave", label: "Dave 的池", members: ["dave", "zoe"],
+      member_stats: [{user: "dave", role: "owner", cu_total: 5, running: 0, queued: 0}, {user: "zoe", role: "member", cu_total: 0, running: 0, queued: 0}],
+      my_drive: {state: "shared", folder_id: "fld-zoe-2", webViewLink: "https://drive.google.com/drive/folders/fld-zoe-2"},
+    };
+    const memAuthPosts = [];
     const memSnap = {...structuredClone(zeroSnap), colab_pools: [newMemPool], colab_invitation_count: 0, _colab_invitations: []};
-    const CMemNew = mkCtx(ovSrc, structuredClone(memSnap), {hash: "#/colab", filename: "overview.js", fetch: async u => {
+    const CMemNew = mkCtx(ovSrc, structuredClone(memSnap), {hash: "#/colab", filename: "overview.js", fetch: async (u, o) => {
+      if (u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(memSnap)};
       if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: [newMemPool], invitations: []})};
+      if (u === "api/colab/drive-oauth-client") return {ok: true, status: 200, json: async () => ({configured: true, app_name: "LabDrive Demo", client_id_masked: "123456…789012", can_manage: false})};
+      if (u === "api/account/drive-auth" && o?.method === "POST") {
+        const body = JSON.parse(o.body || "{}");
+        memAuthPosts.push(body);
+        return {ok: true, status: 200, json: async () => ({ok: true, drive_auth_at: body.authorized ? 1735000000.5 : null})};
+      }
       return {ok: true, status: 200, json: async () => ({ok: true})};
-    }, me: newUserMe});
+    }, me: {...newUserMe, drive_auth_at: null}});
     CMemNew.RR = RR;
     page(CMemNew, "#/colab");
-    await new Promise(r => setTimeout(r, 20));
+    await run(CMemNew, "colabDriveOauthLoad(true)");
+    await new Promise(r => setTimeout(r, 30));
     const hMemNew = el(CMemNew, "view").innerHTML;
-    clean(hMemNew, "#1229 新入池成员 3 步清单");
+    clean(hMemNew, "#1229 新入池成员 4 步清单");
     has(hMemNew, 'data-colab-checklist="member"');
     has(hMemNew, "成员上手进度");
-    has(hMemNew, "进度 2 / 3");
+    has(hMemNew, "进度 2 / 4");
     has(hMemNew, "确认 Google 邮箱入池");
     has(hMemNew, "个人共享目录就绪");
+    has(hMemNew, "完成本机 Google Drive 首次授权（全站仅需一次）");
+    has(hMemNew, 'data-colab-drive-auth-guide="1"');
+    has(hMemNew, "LabDrive Demo");
+    has(hMemNew, "<svg class=\"colab-dauth-svg\"");
+    has(hMemNew, "var(--card)");
+    has(hMemNew, "var(--accent)");
+    has(hMemNew, "var(--bad)");
+    has(hMemNew, 'class="is-on-accent is-step"');
+    has(hMemNew, 'class="is-on-accent is-btn"');
+    has(hMemNew, 'class="is-on-fg is-step"');
+    has(hMemNew, 'class="is-warn"');
+    has(hMemNew, 'class="is-accent"');
+    has(hMemNew, 'class="is-go"');
+    has(hMemNew, 'data-cp-act="drive-auth-done"');
     has(hMemNew, "发给实验 AI 跑第一条实验");
+    ok(run(CMemNew, "colabDriveOauthAdminBar()") === "" && run(CMemNew, "colabDriveOauthTopBtn()") === "",
+      "普通成员读取脱敏应用名后绝不展示团队 OAuth 管理入口");
+    // 英文态 SVG 引导零中文残留
+    const hGuideEn = run(CMemNew, '(() => { const prev = ME; ME = {...ME, lang: "en", resolved_lang: "en"}; try { return colabDriveAuthGuideBox("LabDrive Demo"); } finally { ME = prev; } })()');
+    has(hGuideEn, "Advanced");
+    has(hGuideEn, "Go to LabDrive Demo (unsafe)");
+    has(hGuideEn, "Continue");
+    ok(!/[\u4e00-\u9fff]/.test(hGuideEn), "英文态授权引导与 2 步 SVG 示意图不得残留中文");
+    // 点击「我已在本机完成」写入 drive_auth_at 并收起示意图与按钮
+    await run(CMemNew, 'colabPoolAct("drive-auth-done")');
+    ok(memAuthPosts.length === 1 && memAuthPosts[0].authorized === true && Object.keys(memAuthPosts[0]).length === 1,
+      "我已在本机完成仅发送 {authorized: true}，绝不含凭据字段");
+    const hMemAuthed = el(CMemNew, "view").innerHTML;
+    has(hMemAuthed, "进度 3 / 4");
+    ok(!hMemAuthed.includes('data-colab-drive-auth-guide="1"'), "授权完成后必须收起 2 步 SVG 示意图");
+    ok(!hMemAuthed.includes('data-cp-act="drive-auth-done"'), "授权完成后必须收起「我已在本机完成」按钮");
+    // 加入第 2 个共享池时，已授权成员不重复要求配授权
+    run(CMemNew, `D.colab_pools = [${JSON.stringify(newMemPool2)}]; render(false);`);
+    const hPool2 = el(CMemNew, "view").innerHTML;
+    ok(!hPool2.includes('data-colab-drive-auth-guide="1"') && !hPool2.includes('data-colab-auth-copy='),
+      "已授权成员加入第 2 个共享池绝不重复要求配授权");
     // 跑过首单后自动收起
-    run(CMemNew, 'D.colab_pools[0].member_stats[1].cu_total = 1.2; render(false);');
+    run(CMemNew, `D.colab_pools = [${JSON.stringify(newMemPool)}]; D.colab_pools[0].member_stats[1].cu_total = 1.2; render(false);`);
     const hMemDone = el(CMemNew, "view").innerHTML;
-    ok(!hMemDone.includes('data-colab-checklist="member"'), "成员跑过首单后 3 步上手清单必须自动收起");
+    ok(!hMemDone.includes('data-colab-checklist="member"'), "成员跑过首单后上手清单必须自动收起");
     has(hMemDone, 'data-colab-mydrive="colab:carol"', "清单收起后保留极简目录状态条");
+    // 池主手动命令折叠区同样复用 colabDriveAuthGuideBox
+    const hOwnerManual = run(CMemNew, 'colabDriveManualFold("colab:boss", {ready: false, syncProtocol: 1, autoSyncReady: false})');
+    has(hOwnerManual, 'data-colab-drive-auth-guide="1"', "池主手动命令折叠区必须复用 colabDriveAuthGuideBox");
+
+    // 4b-1b. PR #1529 R2 回归：停留在 #/colab 且尚未完成 Drive 授权时，mePushRefreshIfDue 复用 30 秒节流拉取 /api/me，同步 ME.drive_auth_at 后自动打勾收起引导示意图
+    let pollMeCalls = 0;
+    const pollMeAuthed = {...newUserMe, drive_auth_at: 1735000123.5};
+    const CMemPoll = mkCtx(ovSrc, structuredClone(memSnap), {hash: "#/colab", filename: "overview.js", fetch: async u => {
+      if (u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(memSnap)};
+      if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: [newMemPool], invitations: []})};
+      if (u === "api/colab/drive-oauth-client") return {ok: true, status: 200, json: async () => ({configured: true, app_name: "LabDrive Demo", client_id_masked: "123456…789012", can_manage: false})};
+      if (u === "api/me") {
+        pollMeCalls += 1;
+        return {ok: true, status: 200, json: async () => structuredClone(pollMeAuthed)};
+      }
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }, me: {...newUserMe, drive_auth_at: null}});
+    CMemPoll.RR = RR;
+    page(CMemPoll, "#/colab");
+    has(el(CMemPoll, "view").innerHTML, 'data-colab-drive-auth-guide="1"');
+    const pollNowMs = 1796000000000;
+    run(CMemPoll, `ACC.load.me = false; ACC.at.me = ${pollNowMs - 10000};`);
+    ok(run(CMemPoll, `mePushRefreshIfDue(${pollNowMs})`) === false && pollMeCalls === 0, "#/colab 未满 30 秒不应重复拉 /api/me");
+    ok(run(CMemPoll, `mePushRefreshIfDue(${pollNowMs + 31000})`) === true, "#/colab 满 30 秒应触发 /api/me 刷新");
+    await new Promise(r => setTimeout(r, 20));
+    ok(pollMeCalls === 1, "#/colab 刷新应只请求 1 次 /api/me");
+    ok(run(CMemPoll, "ME.drive_auth_at") === 1735000123.5, "刷新后应同步 ME.drive_auth_at");
+    const hPollDone = el(CMemPoll, "view").innerHTML;
+    has(hPollDone, "进度 3 / 4");
+    ok(!hPollDone.includes('data-colab-drive-auth-guide="1"'), "同步到 drive_auth_at 后必须自动收起 2 步 SVG 示意图");
+    ok(run(CMemPoll, `mePushRefreshIfDue(${pollNowMs + 90000})`) === false && pollMeCalls === 1, "授权完成后不再重复轮询 /api/me");
 
     // 4b-2. 池内已入池但缺邮箱（needs_email）：复用就地内联 Google 邮箱表单，直接 POST api/account/google-email，不硬跳 #/me
     const needEmailPool = {
@@ -4164,6 +4255,8 @@ module.exports = function register(ctx) {
 
     // 6. 窄屏布局防空白 & 同排折叠项对齐：.colab-role-grid / .colab-role-card 严禁像素 flex-basis，且 .colab-role-links > details 统一 margin: 0
     const ovCss = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    has(ovCss, ".colab-dauth-svg text.is-on-accent { fill: #fff; }");
+    has(ovCss, ".colab-dauth-svg text.is-on-fg { fill: var(--card); }");
     has(ovCss, ".colab-role-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: stretch; }");
     has(ovCss, ".colab-role-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }");
     has(ovCss, ".colab-ob-extra { grid-column: 2 / -1;");

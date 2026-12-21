@@ -3513,6 +3513,24 @@ body.more-open { overflow: hidden; }
 .colab-manual-ol { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; line-height: 1.5; }
 .colab-manual-ol li { overflow-wrap: anywhere; }
 .colab-manual-ol code, .storage-note-cmd code { word-break: break-all; }
+.colab-dauth-cmd { margin-bottom: 8px; }
+.colab-dauth-guide { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--soft) 55%, var(--card)); min-width: 0; }
+.colab-dauth-guide.is-compact { padding: 8px 10px; }
+.colab-dauth-pts { margin: 0 0 8px; padding-left: 16px; display: flex; flex-direction: column; gap: 3px; line-height: 1.48; color: var(--fg); }
+.colab-dauth-pts li { overflow-wrap: anywhere; }
+.colab-dauth-pts code { font-size: 11px; }
+.colab-dauth-svg-wrap { width: 100%; max-width: 580px; }
+.colab-dauth-svg { display: block; width: 100%; height: auto; font-family: -apple-system, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif; }
+.colab-dauth-svg text.is-hdr { fill: var(--muted); font-size: 10.5px; font-weight: 600; }
+.colab-dauth-svg text.is-warn { fill: var(--bad); font-size: 11.5px; font-weight: 650; }
+.colab-dauth-svg text.is-back { fill: var(--muted); font-size: 10px; }
+.colab-dauth-svg text.is-muted { fill: var(--muted); font-size: 11px; }
+.colab-dauth-svg text.is-accent { fill: var(--accent); font-size: 11.2px; font-weight: 650; }
+.colab-dauth-svg text.is-go { fill: var(--accent); font-size: 10.8px; font-weight: 650; text-decoration: underline; }
+.colab-dauth-svg text.is-on-accent { fill: #fff; }
+.colab-dauth-svg text.is-on-fg { fill: var(--card); }
+.colab-dauth-svg text.is-btn { font-size: 11.2px; font-weight: 650; }
+.colab-dauth-svg text.is-step { font-size: 9.5px; font-weight: 700; }
 .colab-drive-setup-bar { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
 .colab-drive-setup-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
 .colab-manual-inline { padding-top: 4px; border-top: 1px solid var(--line); }

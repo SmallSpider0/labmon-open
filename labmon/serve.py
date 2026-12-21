@@ -2789,6 +2789,15 @@ class Handler(BaseHTTPRequestHandler):
         self.board.overview.wake.set()
         return self._json(200, result, cache="private, no-store")
 
+    def _api_drive_auth(self, act: str, body: dict, who: U.Ident) -> None:
+        if set(body) != {"authorized"} or not isinstance(body["authorized"], bool):
+            return self._json(400, {"error": "请仅提交 authorized 布尔值"})
+        try:
+            result = U.set_drive_auth(who, body["authorized"])
+        except ConfigError as x:
+            return self._json(409, {"error": str(x), "standby": True})
+        return self._json(200, result, cache="private, no-store")
+
     def _get_invitations(self, who, path):
         return self._json(200, {"invitations": CLP.invitations(who)}, cache="private, no-store")
 
@@ -5876,6 +5885,7 @@ ROUTES = [
     _R("POST", EPHEMERAL_STOP_PATH.pattern, ("project", U.ACCOUNT), own="ephemeral_stop", handler="_api_ephemeral_stop"),  # 临时主机单向远程停机（#288）
     _R("GET", r"/api/account/google-email", U.ACCOUNT, own="self", handler="_get_google_email"),
     _R("POST", r"/api/account/google-email", U.ACCOUNT, own="self", handler="_api_google_email"),
+    _R("POST", r"/api/account/drive-auth", ("project", U.ACCOUNT), own="self", handler="_api_drive_auth"),
     _R("GET", r"/api/colab/invitations", "read", own="self", handler="_get_invitations"),
     _R("GET", r"/api/colab/drive-oauth-client", "read", handler="_get_colab_drive_oauth_client"),                             # 团队桌面 Google Drive OAuth 客户端（#1239，默认脱敏，?for=cli 仅登录态按需返给 CLI）
     _R("POST", r"/api/colab/drive-oauth-client", "admin", admin=True, lan=True, handler="_api_colab_drive_oauth_client"),     # 管理员设置团队桌面 OAuth 客户端（#1239，仅内网管理员）

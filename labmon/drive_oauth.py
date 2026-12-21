@@ -32,6 +32,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from . import colab_cli as CC
 from . import colab_drive_sync as CDS
+from . import i18n
 from . import lease as LS
 from . import util
 from .state import load_json, state_root, write_atomic
@@ -63,11 +64,44 @@ INVALID_GRANT_GUIDE = (
 )
 
 
-def first_login_browser_hint(app_name: str = "") -> str:
-    """新成员首次浏览器授权未验证应用警告的一句统一中文引导（CLI、看板与 skill 同源口径）。"""
+def _cli_lang(lang: Optional[str] = None) -> str:
+    return lang if lang in i18n.SUPPORTED_LANGS else i18n.resolve_lang()
+
+
+def first_login_browser_hint(app_name: str = "", *, lang: Optional[str] = None) -> str:
+    """新成员首次浏览器授权未验证应用警告的中英双语统一安心引导（CLI、看板与 skill 同源口径）。"""
     nm = (app_name or "").strip()
+    if _cli_lang(lang) == "en":
+        target = nm or "app"
+        return (
+            "First-time Google Drive authorization guide:\n"
+            "  1. Why the warning: This self-hosted desktop OAuth app hasn't gone through Google commercial review, so \"unverified app\" is expected.\n"
+            "  2. Is it safe: Your token stays locally (mode 0600), is never uploaded to the dashboard, cannot be read by owners/admins, and can be revoked anytime in your Google Account permissions.\n"
+            f"  3. What to click: Verify the app name \"{target}\", then click \"Advanced → Go to {target} (unsafe) → Continue\" (first time only)."
+        )
     target = f"转至 {nm}（不安全）" if nm else "转至应用（不安全）"
-    return f"首次浏览器授权如出现 Google 未验证应用警告，点左下角「高级 → {target}→ 继续」即可，仅首次需要，后续长期免重复确认。"
+    label = nm or "应用"
+    return (
+        "首次 Google Drive 授权说明：\n"
+        "  1. 为什么弹警告：课题组自建桌面授权应用未走 Google 商业审核，弹出「未验证应用」属正常现象。\n"
+        "  2. 安不安全：授权凭据仅以 0600 权限存在你本机，绝不上传看板，池主和管理员均无法获取，随时可在 Google 账号权限页一键撤销。\n"
+        f"  3. 怎么点：核对应用名「{label}」后，点左下角「高级 → {target}→ 继续」（仅首次需要，后续长期免重复确认）。"
+    )
+
+
+def _default_board_auth_notifier(authorized: bool) -> None:
+    """静默回传账号级脱敏 Drive 授权布尔态至看板（绝不上传任何 token/凭据字段，失败不影响本地操作）。"""
+    if os.environ.get("LABMON_NO_KEYCHAIN") == "1" and not (os.environ.get("LABMON_CLIENT") or "").strip():
+        return
+    from . import client as CL
+    from .config import ConfigError
+    try:
+        # 复用 client 现有令牌与入口解析：宿主机无 client.toml 但已有本机令牌时照常走默认本机入口
+        if not CL.token():
+            return
+        CL.call("POST", "/api/account/drive-auth", {"authorized": bool(authorized)}, timeout=10, patience=0)
+    except (CL.Failed, CL.Unreachable, ConfigError, OSError):
+        return
 
 
 class DriveOAuthError(RuntimeError):
@@ -789,12 +823,25 @@ def drive_login_cli(
     client_path: Optional[Path] = None,
     token_path: Optional[Path] = None,
     board_fetcher: Optional[Callable[[], Optional[Mapping[str, Any]]]] = None,
+    notify_board_auth: Optional[Callable[[bool], Any]] = None,
+    prompt_enter: Optional[Callable[[str], Any]] = None,
+    lang: Optional[str] = None,
     open_browser: Optional[Callable[[str], Any]] = None,
     opener: Optional[urllib.request.OpenerDirector] = None,
     clock: Callable[[], float] = util.now,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     """`labmon colab drive-login` 统一 CLI 入口（纯 Python PKCE 本地回调，零外部同步依赖）。"""
+    resolved_lang = _cli_lang(lang)
+    is_en = resolved_lang == "en"
+    notifier = notify_board_auth or _default_board_auth_notifier
+
+    def _safe_notify(authorized: bool) -> None:
+        try:
+            notifier(bool(authorized))
+        except (OSError, RuntimeError):
+            pass
+
     ap = argparse.ArgumentParser(
         prog="labmon colab drive-login",
         description="纯 Python Google Drive OAuth 登录（仅申请 Drive 权限，凭据以 0600 保存在本机，绝不上传看板）",
@@ -809,9 +856,12 @@ def drive_login_cli(
 
     if a.logout:
         removed = clear_local_token(token_path=token_path)
+        _safe_notify(False)
         res = {"ok": True, "logged_out": True, "removed": removed, "token_path": str(local_token_path(token_path))}
         if a.json:
             print(json.dumps(res, ensure_ascii=False))
+        elif is_en:
+            print("[labmon] Cleared local Google Drive token." if removed else "[labmon] No local Google Drive token found.")
         else:
             print("[labmon] 已清除本机 Google Drive 授权凭据。" if removed else "[labmon] 本机当前无已保存的 Google Drive 授权凭据。")
         return 0
@@ -852,16 +902,45 @@ def drive_login_cli(
             print(f"[labmon] {exc}", file=sys.stderr)
         return 2
 
+    hint_text = first_login_browser_hint(client.get("app_name", ""), lang=resolved_lang)
+    should_prompt = (not a.no_browser) and (not a.json) and (prompt_enter is not None or (sys.stdin is not None and sys.stdin.isatty()))
+    hint_printed = False
+    if should_prompt:
+        src_lbl = ("local config" if source == "local" else "dashboard team config") if is_en else ("本机配置" if source == "local" else "看板团队配置")
+        if is_en:
+            print(f"[labmon] Starting Google Drive OAuth with {src_lbl} ({mask_client_id(client['client_id'])}).", flush=True)
+            prompt_msg = "[labmon] Press Enter to open the browser when ready... (Ctrl+C to cancel) "
+        else:
+            print(f"[labmon] 使用{src_lbl}的桌面 OAuth 客户端（{mask_client_id(client['client_id'])}）发起 Google Drive 授权。", flush=True)
+            prompt_msg = "[labmon] 看清楚后按回车打开浏览器...（Ctrl+C 取消）"
+        print(hint_text, flush=True)
+        hint_printed = True
+        try:
+            (prompt_enter or input)(prompt_msg)
+        except (KeyboardInterrupt, EOFError):
+            print("[labmon] Cancelled." if is_en else "\n[labmon] 已取消授权。", file=sys.stderr, flush=True)
+            return 130
+
     def _on_url(url: str, port: int) -> None:
         stream = sys.stderr if a.json else sys.stdout
-        src_lbl = "本机配置" if source == "local" else "看板团队配置"
-        print(f"[labmon] 使用{src_lbl}的桌面 OAuth 客户端（{mask_client_id(client['client_id'])}）发起 Google Drive 授权。", file=stream, flush=True)
-        print(f"[labmon] 提示：{first_login_browser_hint(client.get('app_name', ''))}", file=stream, flush=True)
+        if not hint_printed:
+            src_lbl = ("local config" if source == "local" else "dashboard team config") if is_en else ("本机配置" if source == "local" else "看板团队配置")
+            if is_en:
+                print(f"[labmon] Starting Google Drive OAuth with {src_lbl} ({mask_client_id(client['client_id'])}).", file=stream, flush=True)
+            else:
+                print(f"[labmon] 使用{src_lbl}的桌面 OAuth 客户端（{mask_client_id(client['client_id'])}）发起 Google Drive 授权。", file=stream, flush=True)
+            print(hint_text, file=stream, flush=True)
         if a.no_browser:
-            print(f"[labmon] 请在浏览器打开以下链接完成授权（远程终端可先做 SSH 端口转发 `ssh -L {port}:127.0.0.1:{port}`）：", file=stream, flush=True)
+            if is_en:
+                print(f"[labmon] Open this URL in your browser (use `ssh -L {port}:127.0.0.1:{port}` over SSH):", file=stream, flush=True)
+            else:
+                print(f"[labmon] 请在浏览器打开以下链接完成授权（远程终端可先做 SSH 端口转发 `ssh -L {port}:127.0.0.1:{port}`）：", file=stream, flush=True)
             print(url, file=stream, flush=True)
         else:
-            print("[labmon] 正在打开浏览器完成授权；若未自动弹出，请手动打开以下链接：", file=stream, flush=True)
+            if is_en:
+                print("[labmon] Opening browser; if it does not launch automatically, open this URL:", file=stream, flush=True)
+            else:
+                print("[labmon] 正在打开浏览器完成授权；若未自动弹出，请手动打开以下链接：", file=stream, flush=True)
             print(url, file=stream, flush=True)
 
     try:
@@ -884,8 +963,12 @@ def drive_login_cli(
             print(f"[labmon] {exc}", file=sys.stderr)
         return 1
 
+    _safe_notify(True)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
+    elif is_en:
+        print(f"[labmon] Google Drive authorized. Token saved to {res['token_path']} (mode 0600, never uploaded to the dashboard).")
+        print("[labmon] Next: pool owners run `labmon colab drive-setup --pool colab:<you>`; shared-pool members can run `labmon colab drive push/fetch/ls`.")
     else:
         print(f"[labmon] Google Drive 授权成功，凭据已保存至 {res['token_path']}（0600，绝不上传看板）。")
         print("[labmon] 下一步：池主运行 `labmon colab drive-setup --pool colab:<你的账号>`；共享池成员可直接运行 `labmon colab drive push/fetch/ls`。")

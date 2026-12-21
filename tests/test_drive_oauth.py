@@ -225,7 +225,7 @@ class DriveOAuthPkceCliTest(MediumTest):
         raw_dl.write_text(json.dumps({"installed": {"client_id": SAMPLE_CID, "client_secret": SAMPLE_SECRET}}), encoding="utf-8")
         seen: list[int] = []
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        with contextlib.redirect_stdout(buf), patch("sys.stdin", io.StringIO("")):
             rc = DO.drive_login_cli(
                 ["--client-file", str(raw_dl), "--timeout", "10"],
                 client_path=self.client_p,
@@ -381,6 +381,125 @@ class BoardDriveOAuthApiTest(MediumTest):
         st_d, _, cleared = _http_call(self.port, "DELETE", url, token=self.tok_admin)
         self.assertEqual(st_d, 200)
         self.assertFalse(cleared["configured"])
+
+    def test_drive_auth_api_auth_validation_lease_and_me(self) -> None:
+        from labmon import users as U
+        tok_read = fixtures.make_token("alice", "user", ("read",))
+        url = "/api/account/drive-auth"
+        # 未登录 401，仅 read 作用域 403
+        self.assertEqual(_http_call(self.port, "POST", url, body={"authorized": True})[0], 401)
+        self.assertEqual(_http_call(self.port, "POST", url, token=tok_read, body={"authorized": True})[0], 403)
+        # 拒绝非布尔与多余凭据字段
+        self.assertEqual(_http_call(self.port, "POST", url, token=self.tok_user, body={"authorized": "yes"})[0], 400)
+        self.assertEqual(_http_call(self.port, "POST", url, token=self.tok_user, body={"authorized": True, "refresh_token": "secret"})[0], 400)
+        # 先保存 google_email，验证写/清 drive_auth_at 不覆盖已有邮箱与 revision
+        U.set_google_email("alice", "alice@example.test")
+        # 备机返回 409 standby
+        with patch("labmon.lease.primary", return_value=False):
+            st_sb, _, b_sb = _http_call(self.port, "POST", url, token=self.tok_user, body={"authorized": True})
+        self.assertEqual(st_sb, 409)
+        self.assertTrue(b_sb.get("standby"))
+        # 主节点写入并随 GET /api/me 暴露
+        st_on, _, b_on = _http_call(self.port, "POST", url, token=self.tok_user, body={"authorized": True})
+        self.assertEqual(st_on, 200)
+        self.assertIsInstance(b_on["drive_auth_at"], float)
+        self.assertGreater(b_on["drive_auth_at"], 0)
+        st_me, _, me = _http_call(self.port, "GET", "/api/me", token=self.tok_user)
+        self.assertEqual(st_me, 200)
+        self.assertEqual(me["drive_auth_at"], b_on["drive_auth_at"])
+        self.assertEqual(U.get_google_email("alice")["google_email"], "alice@example.test")
+        self.assertEqual(U.get_google_email("alice")["revision"], 1)
+        # 清空
+        st_off, _, b_off = _http_call(self.port, "POST", url, token=self.tok_user, body={"authorized": False})
+        self.assertEqual(st_off, 200)
+        self.assertIsNone(b_off["drive_auth_at"])
+        self.assertIsNone(_http_call(self.port, "GET", "/api/me", token=self.tok_user)[2]["drive_auth_at"])
+        self.assertEqual(U.get_google_email("alice")["google_email"], "alice@example.test")
+
+    def test_drive_login_cli_enter_prompt_i18n_and_silent_notify(self) -> None:
+        tmp = fixtures.mkdtemp(self, prefix="labmon-dguide-")
+        cp, tp = tmp / "client.json", tmp / "token.json"
+        DO.save_local_client({"client_id": BOARD_CID, "client_secret": BOARD_SECRET, "app_name": "LabDrive"}, client_path=cp)
+        zh = DO.first_login_browser_hint("LabDrive", lang="zh-CN")
+        en = DO.first_login_browser_hint("LabDrive", lang="en")
+        for needle in ("为什么弹警告", "安不安全", "怎么点", "0600", "LabDrive", "高级 → 转至 LabDrive（不安全）→ 继续"):
+            self.assertIn(needle, zh)
+        for needle in ("Why the warning", "Is it safe", "What to click", "0600", "LabDrive", "Advanced → Go to LabDrive (unsafe) → Continue"):
+            self.assertIn(needle, en)
+
+        # Ctrl+C 取消：先展示说明、等回车、不打开浏览器
+        events: list[str] = []
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            rc_cancel = DO.drive_login_cli(
+                ["--timeout", "5"], client_path=cp, token_path=tp, lang="en",
+                prompt_enter=lambda msg: (_ for _ in ()).throw(KeyboardInterrupt()),
+                open_browser=lambda _u: events.append("browser"),
+            )
+        self.assertEqual(rc_cancel, 130)
+        self.assertEqual(events, [])
+        self.assertIn("Why the warning", buf.getvalue())
+
+        # 成功按回车后才打开浏览器，并仅向 /api/account/drive-auth 发送 {"authorized": true}（绝不含 token）
+        pkce = DriveOAuthPkceCliTest("run")
+        pkce.token_p = tp
+        seen_calls: list[tuple[str, str, dict | None]] = []
+
+        def _fake_board_call(method: str, path: str, body: dict | None = None, **kw):
+            seen_calls.append((method, path, body))
+            st, _, resp = _http_call(self.port, method, path, token=self.tok_admin, body=body)
+            self.assertEqual(st, 200)
+            return resp
+
+        with patch("labmon.client.call", side_effect=_fake_board_call):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc_ok = DO.drive_login_cli(
+                    ["--timeout", "10"], client_path=cp, token_path=tp, lang="zh-CN",
+                    prompt_enter=lambda _m: events.append("enter"),
+                    open_browser=lambda u: (events.append("browser"), pkce._make_browser_driver([])(u))[0],
+                    opener=pkce._make_exchange_opener(), clock=lambda: 3000.0, sleep=lambda _: None,
+                )
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(events, ["enter", "browser"])
+        self.assertEqual(seen_calls, [("POST", "/api/account/drive-auth", {"authorized": True})])
+        self.assertIsInstance(_http_call(self.port, "GET", "/api/me", token=self.tok_admin)[2]["drive_auth_at"], float)
+
+        # notify 异常静默跳过不影响 --logout 返回 0
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_out = DO.drive_login_cli(
+                ["--logout"], client_path=cp, token_path=tp,
+                notify_board_auth=lambda _v: (_ for _ in ()).throw(RuntimeError("offline")),
+            )
+        self.assertEqual(rc_out, 0)
+
+    def test_default_board_auth_notifier_without_client_toml(self) -> None:
+        from labmon import client as CL
+        cfg_dir = fixtures.mkdtemp(self, prefix="labmon-notoml-")
+        conf_p = cfg_dir / "client.toml"
+        tok_p = cfg_dir / "client.token"
+        self.assertFalse(conf_p.exists())
+        env = {"LABMON_CLIENT": str(conf_p), "LABMON_TOKEN": ""}
+        # 1. 无 client.toml 且无本机令牌：静默跳过，不发请求
+        with patch.dict(os.environ, env, clear=False), patch.object(CL, "call") as m_call:
+            os.environ.pop("LABMON_TOKEN", None)
+            DO._default_board_auth_notifier(True)
+            m_call.assert_not_called()
+        # 2. 无 client.toml 但有 client.token：沿用默认本机入口正常发送 POST /api/account/drive-auth
+        tok_p.write_text(self.tok_user + "\n", encoding="utf-8")
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(CL.dist, "version", return_value="test"), \
+             patch.object(CL.config, "lan_url", return_value=(f"http://127.0.0.1:{self.port}", None)):
+            os.environ.pop("LABMON_TOKEN", None)
+            DO._default_board_auth_notifier(True)
+        me_on = _http_call(self.port, "GET", "/api/me", token=self.tok_user)[2]
+        self.assertIsInstance(me_on["drive_auth_at"], float)
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(CL.dist, "version", return_value="test"), \
+             patch.object(CL.config, "lan_url", return_value=(f"http://127.0.0.1:{self.port}", None)):
+            os.environ.pop("LABMON_TOKEN", None)
+            DO._default_board_auth_notifier(False)
+        self.assertIsNone(_http_call(self.port, "GET", "/api/me", token=self.tok_user)[2]["drive_auth_at"])
 
 
 class PurePythonDriveOpsTest(MediumTest):
