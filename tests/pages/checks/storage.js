@@ -430,14 +430,52 @@ module.exports = function registerStorageChecks(ctx) {
     const dHtml = drw(C, "#/colab/edit/colab%3Aboss");
     clean(dHtml, "PR7b Colab 公共资源协作区");
     has(dHtml, 'data-colab-pub-sec="1"');
-    has(dHtml, 'data-ced="public-policy" data-v="submit"');
     has(dHtml, 'data-ced="public-policy" data-v="auto_append"');
+    has(dHtml, 'data-ced="public-policy" data-v="submit"');
     has(dHtml, 'data-ced="public-policy" data-v="owner_only"');
+    const iAuto = dHtml.indexOf('data-v="auto_append"');
+    const iSub = dHtml.indexOf('data-v="submit"');
+    const iOwn = dHtml.indexOf('data-v="owner_only"');
+    ok(iAuto >= 0 && iAuto < iSub && iSub < iOwn, "策略分段开关顺序应为 自动追加 / 审核发布 / 仅池主");
     has(dHtml, "datasets/orbit-v2");
+    has(dHtml, "datasets/ready-v1");
     has(dHtml, "weights/halo-7b");
     has(dHtml, "待审核");
+    has(dHtml, "已批准 · 待发");
+    has(dHtml, "批准");
     has(dHtml, "拒绝");
+    has(dHtml, "点「批准」后由在线供给端自动发布");
+    ok(!dHtml.includes("labmon colab drive publish colab:boss"), "供给端在线且就绪时不应提示本机 publish 命令");
+    const pubRowOf = (html, res) => (html.split('<div class="colab-pub-row" ').find(s => s.startsWith(`data-colab-pub-sub="${res}"`)) || "").split("</section>")[0];
+    const readyRow = pubRowOf(dHtml, "datasets/ready-v1");
+    ok(readyRow.includes('data-ced="pub-reject"') && !readyRow.includes('data-ced="pub-approve"'), "approved 条目应仅展示拒绝按钮");
     ok(!/<select\b/i.test(dHtml), "Colab 公共策略严禁使用原生 <select>");
+
+    // 供给端离线或未就绪时才显示本机 publish 命令兜底；缺省策略回退为 auto_append
+    run(C, '(() => { const p = D.colab_pools.find(x => x.pool_id === "colab:boss"); p.drive_public_ready = false; delete p.public_policy; })()');
+    const offHtml = drw(C, "#/colab/edit/colab%3Aboss");
+    has(offHtml, 'class="on" data-ced="public-policy" data-v="auto_append"');
+    has(offHtml, "labmon colab drive publish colab:boss");
+    run(C, '(() => { const p = D.colab_pools.find(x => x.pool_id === "colab:boss"); p.drive_public_ready = true; p.public_policy = "submit"; })()');
+
+    // 一键批准发送 {action: "approve", user, resource}，同轮乐观变为已批准 · 待发，新快照抵达后清除覆盖
+    await run(C, 'colabEditAct("pub-approve", {u: "amy", res: "datasets/orbit-v2"})');
+    const apvReq = sent.find(r => r.url.endsWith("/public") && r.body?.action === "approve");
+    ok(apvReq && JSON.stringify(apvReq.body) === JSON.stringify({action: "approve", user: "amy", resource: "datasets/orbit-v2"}),
+      `一键批准请求体不符：${JSON.stringify(apvReq)}`);
+    const afterApv = drw(C, "#/colab/edit/colab%3Aboss");
+    const orbitRow = pubRowOf(afterApv, "datasets/orbit-v2");
+    has(orbitRow, "已批准 · 待发");
+    ok(!orbitRow.includes('data-ced="pub-approve"'), "乐观批准后应隐藏批准按钮");
+
+    // 管理员（非池主）仅可切策略，不展示批准/拒绝按钮
+    const admMe = {name: "admin1", role: "admin", admin: true, ops: true, write: true, account: true, own: [], hosts: [], scopes: ["read", "project", "admin"], entry: "lan"};
+    const admCtx = mkCtx(ovSrc, SC, {hash: "#/colab", filename: "overview.js", me: admMe, fetch: fetchStub});
+    run(admCtx, 'poll = () => {}; D.colab_pools.find(x => x.pool_id === "colab:boss").is_owner = false;');
+    const admHtml = drw(admCtx, "#/colab/edit/colab%3Aboss");
+    has(admHtml, 'data-ced="public-policy"');
+    ok(!admHtml.includes('data-ced="pub-approve"') && !admHtml.includes('data-ced="pub-reject"'), "管理员非池主不得看到批准/拒绝按钮");
+    ok(!admHtml.includes("labmon colab drive publish"), "非池主不得看到本机 publish 命令提示");
 
     // 切换策略严格仅发送 {"public_policy": "auto_append"}，且轮询变化后自动清除乐观覆盖
     await run(C, 'colabEditAct("public-policy", {v: "auto_append"})');
@@ -445,9 +483,12 @@ module.exports = function registerStorageChecks(ctx) {
     ok(polReq && JSON.stringify(polReq.body) === JSON.stringify({public_policy: "auto_append"}),
       `切换公共策略应仅发送 {public_policy}，实际：${JSON.stringify(polReq)}`);
     run(C, 'D.colab_pools.find(x => x.pool_id === "colab:boss").public_policy = "owner_only";');
-    has(drw(C, "#/colab/edit/colab%3Aboss"), 'class="on" data-ced="public-policy" data-v="owner_only"');
+    const ownOnlyHtml = drw(C, "#/colab/edit/colab%3Aboss");
+    has(ownOnlyHtml, 'class="on" data-ced="public-policy" data-v="owner_only"');
+    ok(!ownOnlyHtml.includes("labmon colab drive publish"), "owner_only 模式不展示发布命令提示");
+    run(C, 'D.colab_pools.find(x => x.pool_id === "colab:boss").public_policy = "submit";');
 
-    // 拒绝投放后：同签名快照临时隐藏，轮询返回新列表后自动解除 publicDrop 冻结
+    // 拒绝投放后：同签名快照临时隐藏，轮询返回新列表后自动解除 publicDrop 与 publicApprove 冻结
     const rejBtn = drw(C, "#/colab/edit/colab%3Aboss").match(/data-ced="pub-reject"\s+data-u="([^"]+)"\s+data-res="([^"]+)"/);
     ok(!!rejBtn, "应存在待审投放拒绝按钮");
     await run(C, `colabEditAct("pub-reject", {u: ${JSON.stringify(rejBtn[1])}, res: ${JSON.stringify(rejBtn[2])}})`);
@@ -461,7 +502,7 @@ module.exports = function registerStorageChecks(ctx) {
     const refreshed = drw(C, "#/colab/edit/colab%3Aboss");
     has(refreshed, "datasets/fresh-v3");
     has(refreshed, `data-colab-pub-sub="${rejBtn[2]}"`);
-    ok(run(C, "CED.publicDrop === null"), "轮询返回新列表后必须清除 publicDrop 防止永久冻结");
+    ok(run(C, "CED.publicDrop === null && CED.publicApprove === null"), "轮询返回新列表后必须清除 publicDrop 与 publicApprove 防止永久冻结");
   });
 
   ta("overview", "R2 后续修复：命名默认域 DH.disk、按域 diskHeat 与带 nodeId 抽屉直达主动拉取", async () => {

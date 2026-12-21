@@ -6,11 +6,11 @@
 
 | 池级策略 | 成员投放后 |
 |---|---|
-| 成员提交 `submit`（默认） | 等池主确认 |
-| 自动追加 `auto_append` | 供给端在线且体检通过后，逐项发布待处理提交 |
-| 仅管理者 `owner_only` | 拒绝新投放，暂停已有成员提交的发布 |
+| 自动追加 `auto_append`（默认） | 供给端在线且体检通过后，逐项发布待处理提交 |
+| 审核发布 `submit` | 等池主在看板批准（或本机确认）后，由在线供给端自动发布 |
+| 仅池主 `owner_only` | 拒绝新投放，暂停已有成员提交的批准与发布 |
 
-池主用普通令牌执行 `labmon colab drive policy colab:bay auto_append`。管理员代改时先运行 `labmon login --admin`，再执行 `labmon colab drive policy colab:bay auto_append --admin`。切换到自动追加前先检查待发布列表。管理员代改策略不会取得发布权。
+池主用普通令牌执行 `labmon colab drive policy colab:bay submit`。管理员代改时先运行 `labmon login --admin`，再执行 `labmon colab drive policy colab:bay submit --admin`。管理员代改策略不会取得批准或发布权。
 
 ```bash
 labmon colab drive push colab:bay --public datasets/orbit-v2 ./orbit-v2
@@ -21,7 +21,7 @@ labmon colab drive ls colab:bay --public --category datasets --json
 
 `--public` 原样上传单文件或整个目录。请只选可共享的内容。池主上传直接发布，成员上传到本人 `users/<账号>/incoming/<分类>/<名称>`。成员可用 `withdraw colab:bay datasets/orbit-v2` 撤回，池主可用 `reject colab:bay datasets/orbit-v2 --from mira` 拒绝，均接在 `labmon colab drive` 后。撤回、拒绝、离池或换邮箱会取消未发布的提交，个人文件仍保留。
 
-发布时，池主在池根暂存新副本，校验归属、目录、权限和文件内容，再移入正式分类。无法确认个人所有权的共享云端硬盘不支持此操作。同名请换新版本名。复制、校验失败或终检明确拒绝时，供给端尝试回收本次暂存副本。池主可查看原因并重试 `publish`。若最后一步回包丢失，先用 `ls --public` 核对，勿重复上传或改写旧版本。只在正式列表出现后才能引用。
+发布时，池主在池根暂存新副本，校验归属、目录、权限和文件内容，再移入正式分类。审核发布模式下，池主在看板点「批准」后条目转为 `approved`，供给端在线且体检就绪时自动领取发布；供给端离线时也可在本机运行 `labmon colab drive publish` 手动发布 `pending`、`approved` 或 `failed` 项。无法确认个人所有权的共享云端硬盘不支持此操作。同名请换新版本名。复制、校验失败或终检明确拒绝时，供给端尝试回收本次暂存副本。池主可查看原因并重试批准或 `publish`。若最后一步回包丢失，先用 `ls --public` 核对，勿重复上传或改写旧版本。只在正式列表出现后才能引用。
 
 ```text
 demo|ls "$LABMON_PUBLIC/datasets/orbit-v2" # pull=none public=datasets/orbit-v2

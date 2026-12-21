@@ -1713,6 +1713,7 @@ pre.tail { background: var(--soft); border-radius: 6px; padding: 6px 8px; margin
 .dkp tr.link.is-hl > td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .stg-drw-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: 8px; }
 .colab-pub-seg button { white-space: nowrap; }
+@media (max-width: 480px) { .seg.form-seg.colab-pub-seg button { padding: 4px 6px; font-size: 12px; } }
 .colab-pub-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
 .colab-pub-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); }
 .colab-pub-info { min-width: 0; flex: 1; }

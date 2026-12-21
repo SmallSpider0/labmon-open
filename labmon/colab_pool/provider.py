@@ -26,9 +26,13 @@ from .pools import _POOL_SELECT, _pool_grab
 
 def public_assignment(pool, heartbeat):
     """心跳只提示一项。供给端实际开工时再向主节点领取互斥许可。"""
-    if pool and pool["public_policy"] == "auto_append" and heartbeat.get("drive_public_ready"):
+    if not pool or not heartbeat.get("drive_public_ready"):
+        return {}
+    mode = pool["public_policy"]
+    wanted = ("approved", "pending") if mode == "auto_append" else (("approved",) if mode == "submit" else ())
+    for target in wanted:
         for row in pool["public_submissions"]:
-            if row["state"] == "pending":
+            if row["state"] == target:
                 return {"public_assignment": dict(user=row["user"], resource=row["resource"])}
     return {}
 

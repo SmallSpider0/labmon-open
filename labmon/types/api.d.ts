@@ -500,6 +500,17 @@ export type ColabDriveShareState =
   | "revoke_failed"
   | "revoked";
 
+export type ColabPublicPolicy = "auto_append" | "submit" | "owner_only";
+export type ColabPublicSubmissionState = "pending" | "approved" | "copying" | "finalizing" | "failed" | "uncertain" | "published";
+
+export interface ColabPublicSubmission {
+  readonly user: string;
+  readonly resource: string;
+  readonly state: ColabPublicSubmissionState;
+  readonly updated_at?: number | null;
+  readonly error?: string | null;
+}
+
 export interface ColabDriveShareView {
   readonly state: ColabDriveShareState;
   readonly error_code: string | null;
@@ -569,6 +580,9 @@ export interface ColabPoolProviderInfo {
   readonly drive_setup_code?: string;
   readonly drive_checked_at?: number | null;
   readonly drive_share_protocol?: 0 | 1 | number;
+  readonly drive_public_protocol?: 0 | 1 | number;
+  readonly drive_public_ready?: boolean;
+  readonly drive_public_code?: string;
   readonly host_label?: string | null;
   readonly version?: string | null;
   readonly os?: string | null;
@@ -687,6 +701,9 @@ export interface ColabPoolItem {
   default_timeout_min?: number;
   default_max_cu?: number | null;
   idle_release_s?: number;
+  public_policy?: ColabPublicPolicy;
+  public_submissions?: readonly ColabPublicSubmission[];
+  public_drive?: Readonly<Record<string, unknown>> | null;
   require_drive_sync?: boolean | null;
   effective_require_drive_sync?: boolean;
   queues_count?: number;
@@ -720,6 +737,9 @@ export interface ColabPoolItem {
   drive_setup_code?: string;
   drive_checked_at?: number | null;
   drive_share_protocol?: 0 | 1 | number;
+  drive_public_protocol?: 0 | 1 | number;
+  drive_public_ready?: boolean;
+  drive_public_code?: string;
   my_drive?: ColabDriveShareView | null;
   provider_info?: ColabPoolProviderInfo | null;
   warm_cards_count?: number;
