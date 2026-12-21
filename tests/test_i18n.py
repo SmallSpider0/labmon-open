@@ -385,3 +385,32 @@ class EnglishApiSmokeTest(MediumTest):
         self.assertIn("reason_codes", gpv["target_checks"][0])
         for s in gpv["target_checks"][0]["reasons"] + gpv["risks"]:
             self.assertNotRegex(s, han)
+
+    def test_clean_proj_compute_strips_i18n_and_localizes_pool_alerts(self):
+        plain = dict(collect.alert("k1", "both", "纯文本"), pool_id="colab:alice")
+        self.assertNotIn("pool_alerts_i18n", serve._project_alert_summary([plain]))
+        pub = collect.alert("disk_low:h1:/d", "both", "低盘", i18n.notice("low", host="h1", mount="/d", free="1.0"))
+        prv = dict(collect.alert("disk_low:h2:/d", "both", "低盘", i18n.notice("low", host="h2", mount="/d", free="2.0")),
+                   pool_id="colab:alice")
+        summary = serve._project_alert_summary([pub, prv])
+        self.assertIn("pool_alerts_i18n", summary)
+        for res in (
+            users._clean_proj_compute(summary, my_colab_pools={"colab:alice"}),
+            users._clean_proj_compute(summary, my_colab_pools=set()),
+            users._clean_proj_compute(summary),
+        ):
+            self.assertNotIn("alert_msgs_i18n", res)
+            self.assertNotIn("pool_alerts_i18n", res)
+        zh_vis = users._clean_proj_compute(summary, my_colab_pools={"colab:alice"}, lang="zh-CN")
+        self.assertEqual(zh_vis["alerts"], 2)
+        en_vis = users._clean_proj_compute(summary, my_colab_pools={"colab:alice"}, lang="en")
+        self.assertNotIn("alert_msgs_i18n", en_vis)
+        self.assertNotIn("pool_alerts_i18n", en_vis)
+        self.assertEqual(len(en_vis["alert_msgs"]), 2)
+        for msg in en_vis["alert_msgs"]:
+            self.assertNotRegex(msg, r"[\u4e00-\u9fff]")
+        en_revoked = users._clean_proj_compute(summary, my_colab_pools=set(), lang="en")
+        self.assertEqual(en_revoked["alerts"], 1)
+        self.assertEqual(len(en_revoked["alert_msgs"]), 1)
+        self.assertNotIn("alert_msgs_i18n", en_revoked)
+        self.assertNotIn("pool_alerts_i18n", en_revoked)

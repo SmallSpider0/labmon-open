@@ -3566,7 +3566,8 @@ def _target_visible(target, pools, colab_pools):
 
 
 def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access | None = None,
-                        my_pools: set[str] | None = None, my_colab_pools: set[str] | None = None) -> dict:
+                        my_pools: set[str] | None = None, my_colab_pools: set[str] | None = None,
+                        lang: str = "zh-CN") -> dict:
     """先清除旧车道与算力摘要中的隐藏主机与未授权 Colab 池，再按成员权限裁剪池与静态主机（P1-9）。"""
     from . import colabpool as CLP
     blocked = acc.hidden if acc is not None else hidden
@@ -3575,16 +3576,17 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
     if blocked or mcp is not None:
         p = dict(p)
         pool_meta = p.pop("pool_alerts_i18n", {})
-        base_meta = list(p.get("alert_msgs_i18n") or ([None] * len(p.get("alert_msgs") or [])))
-        had_meta = "alert_msgs_i18n" in p or bool(pool_meta)
+        orig_msgs = p.get("alert_msgs") or []
+        raw_meta = p.pop("alert_msgs_i18n", None)
+        base_meta: list[Any] = list(raw_meta) if isinstance(raw_meta, list) else [None] * len(orig_msgs)
         for pool, (count, messages) in p.pop("pool_alerts", {}).items():
             if CLP.target_allowed(pool, mcp):
                 p["alerts"] += count
                 p["alert_msgs"] = (p["alert_msgs"] + messages)[:8]
-                if had_meta:
-                    add_m = list(pool_meta.get(pool) or ([None] * len(messages)))
-                    base_meta = (base_meta + add_m)[:8]
-        if had_meta:
+                pm = pool_meta.get(pool) if isinstance(pool_meta, dict) else None
+                add_m: list[Any] = list(pm) if isinstance(pm, list) else [None] * len(messages)
+                base_meta = (base_meta + add_m)[:8]
+        if any(base_meta):
             p["alert_msgs_i18n"] = base_meta
         for key in ("lanes", "quiet"):
             if isinstance(p.get(key), list):
@@ -3597,6 +3599,7 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
                              or ln["shared"] == DOMAIN or ln["shared"] in my_pools or CLP.is_colab_pool_id(ln["shared"]))
                     )
                 ]
+    p = _localize_project_alert(p, lang)
     c = p.get("compute")
     if not isinstance(c, dict):
         return p
@@ -5119,7 +5122,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
         if isinstance(h, dict) and str(h.get("id")) in vis_hosts
     ]
     if isinstance(snap.get("projects"), list):
-        out["projects"] = [_clean_proj_compute(p, hidden=hidden, my_colab_pools=my_colab_pools) for p in snap["projects"]
+        out["projects"] = [_clean_proj_compute(p, hidden=hidden, my_colab_pools=my_colab_pools, lang=who.lang) for p in snap["projects"]
                            if isinstance(p, dict) and p.get("id") in adm_projs]
     if isinstance(snap.get("archived"), list):
         out["archived"] = [a for a in snap["archived"] if isinstance(a, dict) and a.get("id") in adm_projs]
@@ -5248,26 +5251,23 @@ def _localize_host(h: dict, lang: str) -> dict:
     return out
 
 
+def _localize_project_alert(p: dict, lang: str) -> dict:
+    has_meta = "alert_msgs_i18n" in p or "pool_alerts_i18n" in p
+    if not has_meta:
+        return p
+    pc = dict(p)
+    metas = pc.pop("alert_msgs_i18n", None)
+    pc.pop("pool_alerts_i18n", None)
+    if lang != "zh-CN" and isinstance(metas, list) and isinstance(pc.get("alert_msgs"), list):
+        pc["alert_msgs"] = [
+            i18n.render_meta(metas[i] if i < len(metas) else None, lang, str(m))
+            for i, m in enumerate(pc["alert_msgs"])
+        ]
+    return pc
+
+
 def _localize_project_alerts(projects: list, lang: str) -> list:
-    out = []
-    for p in projects:
-        if not isinstance(p, dict):
-            out.append(p)
-            continue
-        has_meta = "alert_msgs_i18n" in p or "pool_alerts_i18n" in p
-        if not has_meta:
-            out.append(p)
-            continue
-        pc = dict(p)
-        metas = pc.pop("alert_msgs_i18n", None)
-        pc.pop("pool_alerts_i18n", None)
-        if lang != "zh-CN" and isinstance(metas, list) and isinstance(pc.get("alert_msgs"), list):
-            pc["alert_msgs"] = [
-                i18n.render_meta(metas[i] if i < len(metas) else None, lang, str(m))
-                for i, m in enumerate(pc["alert_msgs"])
-            ]
-        out.append(pc)
-    return out
+    return [_localize_project_alert(p, lang) if isinstance(p, dict) else p for p in projects]
 
 
 def _localize_view(out: dict, lang: str) -> dict:
@@ -5360,7 +5360,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     storage_hosts.update(h["id"] for h in raw_hosts or () if member_owner(h) == who.name.lower())
     out["hosts"] = [_clean_host(h, acc.projects, lite=lite, show_storage=h["id"] in storage_hosts, vis_hosts=acc.hosts, vis_pools=my_pool_ids, my_colab_pools=my_colab_pools,
                                 shared_views=shared_views, people=people, times=times[h["id"]]) for h in snap.get("hosts") or [] if str(h.get("id")) in vis_hosts]
-    out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids, my_colab_pools=my_colab_pools) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
+    out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids, my_colab_pools=my_colab_pools, lang=who.lang) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
     out["ephemeral_ended"] = _ended_view(snap, acc.projects, my_colab_pools=my_colab_pools)
     out["colors"] = {k: v for k, v in (snap.get("colors") or {}).items() if k in acc.projects}

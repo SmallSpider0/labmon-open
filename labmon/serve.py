@@ -924,7 +924,10 @@ def _project_alert_summary(alerts: list[dict]) -> dict:
         ]
     if private:
         summary["pool_alerts"] = {pool: (len(items), C.user_alerts(items)[:8]) for pool, items in private.items()}
-        summary["pool_alerts_i18n"] = {pool: [_alert_meta(a) for a in items[:8]] for pool, items in private.items()}
+        pool_i18n = {pool: [_alert_meta(a) for a in items[:8]] for pool, items in private.items()}
+        pool_i18n = {pool: ms for pool, ms in pool_i18n.items() if any(ms)}
+        if pool_i18n:
+            summary["pool_alerts_i18n"] = pool_i18n
     return summary
 
 
