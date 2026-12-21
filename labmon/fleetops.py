@@ -3100,9 +3100,45 @@ def _match_submitted_inventory(
     return None
 
 
+def _is_unique_attempt_job(job_name: Any, attempt_id: Any) -> bool:
+    """判断作业名是否携带本轮唯一尝试 ID 后缀（submit_job 与 run_grab_reconcile 唯一共用，#1503）。"""
+    return bool(attempt_id and job_name and str(job_name).endswith("-" + str(attempt_id)))
+
+
+def _submit_time_check(
+    row: dict,
+    *,
+    cli: Any,
+    submit_t: float | None,
+    strict: bool,
+    max_before_ts: float | None = None,
+    fallback_offset_s: float | None = None,
+    unique_name: bool = False,
+) -> tuple[bool, bool]:
+    """校验候选作业行是否满足提交时间窗（submit_job 与 run_grab_reconcile 唯一共用，#1503）。
+    返回 (是否通过时间窗, 是否命中唯一尝试名时钟偏差放行)：
+    - 存在基线最大创建时间 max_before_ts 且候选具备合法 createTime 时，早于 max_before_ts - 60 一律拒绝；
+    - 严格模式（strict=True）要求合法 createTime，并将 submit_t 经 platform.adjusted_submit_time
+      换算到平台时钟坐标系后比对 eff_submit_t - SUBMIT_CLOCK_SKEW_S：
+      非唯一同名作业早于该下界直接拒绝；本轮唯一尝试名（unique_name=True）放行并标记 skew_bypass=True，
+      由调用方在核验新 ID、精确名/池与端口后认领并记录时钟偏差。"""
+    cts = parse_time(row.get("createTime"))
+    if max_before_ts is not None and cts is not None and cts < max_before_ts - 60:
+        return False, False
+    if strict:
+        if cts is None:
+            return False, False
+        if submit_t is not None:
+            eff_submit_t = P.adjusted_submit_time(cli, submit_t, fallback_offset_s=fallback_offset_s)
+            if cts < eff_submit_t - SUBMIT_CLOCK_SKEW_S:
+                return (True, True) if unique_name else (False, False)
+    return True, False
+
+
 def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, wait_s: float, poll: float, *,
                old_jid: str | int | None = None, port: str | int | None = None,
                local_before: list[str] | None = None,
+               unique_name: bool = False,
                on_before_submit: Callable[[], None] | None = None,
                on_submitted: Callable[[str | None, float], None] | None = None,
                on_refused: Callable[[], None] | None = None) -> dict:
@@ -3183,16 +3219,17 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
     if on_submitted is not None:
         on_submitted(ret_id, submit_t)
 
+    allow_unique_skew = bool(unique_name and target_port is not None)
+    matched_via_list = False
+
+    def _time_check(row: dict, strict_mode: bool) -> tuple[bool, bool]:
+        return _submit_time_check(
+            row, cli=cli, submit_t=submit_t, strict=strict_mode,
+            max_before_ts=max_before_ts, unique_name=allow_unique_skew,
+        )
+
     def _in_time_window(row: dict, strict_mode: bool) -> bool:
-        cts = parse_time(row.get("createTime"))
-        if strict_mode:
-            if cts is None:
-                return False
-            if cts < submit_t - SUBMIT_CLOCK_SKEW_S:
-                return False
-        if max_before_ts is not None and cts is not None and cts < max_before_ts - 60:
-            return False
-        return True
+        return _time_check(row, strict_mode)[0]
 
     def _ensure_created(row: dict) -> dict:
         return row if row.get("createTime") else {**row, "createTime": fallback_created}
@@ -3217,7 +3254,7 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
         return _stop_if_new_running
 
     def _poll_by_ret_id() -> dict | None:
-        nonlocal ret_fb_noted
+        nonlocal ret_fb_noted, matched_via_list
         assert ret_id is not None
         roles_cache: dict[str, list[dict]] = {}
         role_rows: list[dict] = []
@@ -3280,14 +3317,18 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
             r.mark("run", note)
             log(f"提交确认 {key}（{name}）：{note}")
         # ret_id 回退列表匹配强制走严格时间窗（force_strict=True），绝不误认领基线外的前一天历史作业（#1150）
-        return _match_submitted_inventory(
+        hit = _match_submitted_inventory(
             r, cli, inv, name=name, pool=pool, before=before,
             before_complete=before_inv.history_complete, target_port=target_port,
             in_time_window=_in_time_window, before_fallback_used=before_inv.pool_fallback_used,
             roles_cache=roles_cache, force_strict=True,
         )
+        if hit is not None:
+            matched_via_list = True
+        return hit
 
     def _poll_new() -> dict | None:
+        nonlocal matched_via_list
         if ret_id is not None:
             return _poll_by_ret_id()
         roles_cache: dict[str, list[dict]] = {}
@@ -3297,12 +3338,15 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
         inv = _poll_query_inv(max_pages=2, stop_if=_make_stop_if_new_running(roles_cache))
         if inv is None:
             return None
-        return _match_submitted_inventory(
+        hit = _match_submitted_inventory(
             r, cli, inv, name=name, pool=pool, before=before,
             before_complete=before_inv.history_complete, target_port=target_port,
             in_time_window=_in_time_window, before_fallback_used=before_inv.pool_fallback_used,
             roles_cache=roles_cache,
         )
+        if hit is not None:
+            matched_via_list = True
+        return hit
 
     try:
         new = _until(_poll_new, "运行", wait_s, poll)
@@ -3310,6 +3354,13 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
         if last_transient and "还没运行" in str(exc):
             raise P.PlatformError(f"{exc}（期间提交确认查询遇瞬态异常：{last_transient[0]}）") from None
         raise
+    if matched_via_list and allow_unique_skew and _time_check(new, True)[1]:
+        cts = parse_time(new.get("createTime"))
+        eff_t = P.adjusted_submit_time(cli, submit_t)
+        skew_s = round((cts - eff_t) if cts is not None else 0.0)
+        note = f"检测到平台时钟偏差（{skew_s:+d}s），已凭唯一尝试名与端口核验认领新作业 {new.get('id')}"
+        r.mark("run", note)
+        log(f"提交确认 {key}（{name}）：{note}")
     _srv(key, up=True, job=new.get("id"))
     return new
 
@@ -7055,7 +7106,7 @@ def _grab_submit_and_handoff(
         if not quota["ok"]:
             raise _GrabPoolGone(quota["note"])
         outcome, cur_t = FG.mark_submitting(task_id, now=now_fn(), expected_attempt_id=att_id,
-                                            plan=plan, before_ids=before_ids)
+                                            plan=plan, before_ids=before_ids, clock_offset_s=P.clock_offset(cli))
         if outcome == "paused":
             raise _GrabPauseTask(cur_t.get("last_note") or "提交前收到暂停请求，已安全暂停，未向平台提交")
         if outcome == "expired":
@@ -7066,13 +7117,18 @@ def _grab_submit_and_handoff(
         mark_sent(True)
 
     def _on_submitted(ret_id: str | None, sub_t: float) -> None:
-        if ret_id is not None:
+        offset_s = P.clock_offset(cli)
+        if ret_id is not None or offset_s is not None:
             def _save_sub(x: dict[str, Any]) -> None:
                 a = x.get("attempt")
                 if isinstance(a, dict):
-                    a.update(new_job_id=str(ret_id), submit_at=round(sub_t))
-                    if not a.get("orig_new_job_id"):
-                        a["orig_new_job_id"] = str(ret_id)
+                    a["submit_at"] = round(sub_t)
+                    if offset_s is not None:
+                        a["clock_offset_s"] = offset_s
+                    if ret_id is not None:
+                        a["new_job_id"] = str(ret_id)
+                        if not a.get("orig_new_job_id"):
+                            a["orig_new_job_id"] = str(ret_id)
 
             FG.update_task(task_id, _save_sub, now=now_fn())
 
@@ -7086,10 +7142,13 @@ def _grab_submit_and_handoff(
             now=now_fn(),
         )
 
+    att_id = (task.get("attempt") or {}).get("id") if isinstance(task.get("attempt"), dict) else None
     try:
         nj = submit_job(
             r, cli, key, plan["c"], plan["job"], plan["pool"], wait_s, poll,
-            local_before=before_ids, port=plan["port"], on_before_submit=_on_before_submit,
+            local_before=before_ids, port=plan["port"],
+            unique_name=_is_unique_attempt_job(plan.get("job"), att_id),
+            on_before_submit=_on_before_submit,
             on_submitted=_on_submitted, on_refused=_on_refused,
         )
     except P.Refused as exc:
@@ -7098,6 +7157,13 @@ def _grab_submit_and_handoff(
         raise
     except Exception as exc:  # noqa: BLE001 — 提交意图已落盘，绝不自动重提
         if sent_local:
+            offset_s = P.clock_offset(cli)
+            if offset_s is not None:
+                FG.update_task(
+                    task_id,
+                    lambda x: (x.get("attempt") or {}).update(clock_offset_s=offset_s),
+                    now=now_fn(),
+                )
             raise _GrabNeedsReconcile(f"新作业提交结果未知或启动失败（旧机已保留）：{exc}") from None
         raise
 
@@ -7429,13 +7495,18 @@ def run_grab_reconcile(
             reconcile_pool = str(FG.task_active_target(task)["pool"])
             inv = P.job_inventory(cli, task_name=str(att["job_name"]), pool_name=reconcile_pool,
                                   max_pages=2, human=r.human, pool_fallback=True)
-            unique_name = bool(att.get("id") and str(att["job_name"]).endswith("-" + str(att["id"])))
+            unique_name = _is_unique_attempt_job(att.get("job_name"), att.get("id"))
+            saved_offset = att.get("clock_offset_s")
+            live_offset = P.clock_offset(cli)
+            if live_offset is not None:
+                att["clock_offset_s"] = live_offset
             before_set = set(att.get("before_ids") or [])
             before_max = _opt_ts(att.get("before_max_created"))
             sub_at = _opt_ts(att.get("submit_at"))
+            allow_unique_skew = bool(unique_name and want_port is not None)
             raw_cands = [x for x in inv.exact(task_name=str(att["job_name"]), pool_name=reconcile_pool)
                          if P.job_id(x) not in before_set]
-            verified: list[tuple[dict, list[dict] | None]] = []
+            verified: list[tuple[dict, list[dict] | None, bool]] = []
             unverified_n = 0
             for x in raw_cands:
                 cid = P.job_id(x)
@@ -7448,11 +7519,13 @@ def run_grab_reconcile(
                     # 缺失 createTime 无法排除历史同名作业，统一记未核实
                     unverified_n += 1
                     continue
-                if before_max is not None and cts < before_max - 60:
-                    continue
-                if sub_at is not None and cts < sub_at - SUBMIT_CLOCK_SKEW_S:
-                    if unique_name:
-                        # 本轮唯一名却早于时间窗，可能有时钟偏差，不能据此开放重提。
+                ok_time, skew_bypass = _submit_time_check(
+                    x, cli=cli, submit_t=sub_at, strict=True, max_before_ts=before_max,
+                    fallback_offset_s=saved_offset, unique_name=allow_unique_skew,
+                )
+                if not ok_time:
+                    if unique_name and not allow_unique_skew and (before_max is None or cts >= before_max - 60):
+                        # 本轮唯一名但缺少端口核验依据且早于时间窗，可能有时钟偏差，不能据此开放重提。
                         unverified_n += 1
                     continue
                 c_roles: list[dict] | None = None
@@ -7475,9 +7548,9 @@ def run_grab_reconcile(
                     if not P.roles_port_ok(c_roles, want_port):
                         unverified_n += 1
                         continue
-                verified.append((x, c_roles))
+                verified.append((x, c_roles, skew_bypass))
             if len(verified) == 1 and unverified_n == 0:
-                row0, roles0 = verified[0]
+                row0, roles0, skew0 = verified[0]
                 found_id = P.job_id(row0)
                 assert found_id is not None
                 att["new_job_id"] = found_id
@@ -7490,7 +7563,8 @@ def run_grab_reconcile(
                     new_state = "terminal"
                 else:
                     new_state = "unknown"
-                notes.append(f"定位到新作业 {found_id}：{new_state}")
+                skew_note = "（检测到平台时钟偏差，已凭唯一尝试名与端口核验认领）" if skew0 else ""
+                notes.append(f"定位到新作业 {found_id}：{new_state}{skew_note}")
             elif not verified and unverified_n == 0 and inv.history_complete:
                 if orig_jid:
                     # 平台曾返回候选 ID，角色与列表暂未查到时不标 absent/no_new_job，禁止开放 reset_waiting 造成重提

@@ -29,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -409,6 +410,63 @@ def drop_session(user: str) -> None:
 
 JOB_PAGE_SIZE = 50
 STOP_TIMEOUT = 90  # /workManage/stop 停多卡容器常耗时超过默认 30s，单处透传更宽裕超时而不改默认 30s
+CLOCK_OFFSET_MAX_S = 86400  # 允许校准的最大平台时钟偏差（±24h，过滤明显异常的 HTTP Date 头）
+
+
+def _valid_clock_offset(offset_s: Any) -> float | None:
+    if isinstance(offset_s, bool) or not isinstance(offset_s, (int, float)):
+        return None
+    val = float(offset_s)
+    if not math.isfinite(val) or abs(val) > CLOCK_OFFSET_MAX_S:
+        return None
+    return val
+
+
+def _header_date(headers: Any) -> str:
+    if headers is None:
+        return ""
+    get = getattr(headers, "get", None)
+    if callable(get):
+        raw = get("Date")
+        if raw is None and isinstance(headers, dict):
+            raw = next((v for k, v in headers.items() if str(k).lower() == "date"), None)
+        return str(raw or "").strip()
+    return ""
+
+
+def _parse_clock_offset(headers: Any, *, now: float | None = None) -> float | None:
+    """从 HTTP 响应头 Date 解析平台与本机时钟偏移（server_ts - local_ts，秒）；缺头、非法或超限返回 None。"""
+    raw = _header_date(headers)
+    if not raw:
+        return None
+    try:
+        dt = parsedate_to_datetime(raw)
+    except (ValueError, TypeError, OverflowError, IndexError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        server_ts = dt.timestamp()
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+    local_ts = board_now() if now is None else float(now)
+    return _valid_clock_offset(server_ts - local_ts)
+
+
+def clock_offset(cli: Any) -> float | None:
+    """读取客户端当前有效的平台时钟偏移（server_ts - local_ts，秒），缺省或非法返回 None。"""
+    return _valid_clock_offset(getattr(cli, "clock_offset_s", None))
+
+
+def adjusted_submit_time(cli: Any, local_t: float, fallback_offset_s: float | None = None) -> float:
+    """将本机提交时刻 local_t 换算到平台时钟坐标系（唯一实现，#1503）：
+    优先使用 cli.clock_offset_s（含 0.0），其次使用 fallback_offset_s，均不可用时原样返回 local_t。"""
+    offset = clock_offset(cli)
+    if offset is None:
+        offset = _valid_clock_offset(fallback_offset_s)
+    return float(local_t) if offset is None else float(local_t) + offset
 
 
 class JobPage(list[dict]):
@@ -738,17 +796,24 @@ class Client:
         self.timeout = timeout
         self.token: str | None = None
         self._retry_until = 0.0
+        self.clock_offset_s: float | None = None
         self.user_id: str | int | None = None
         self.http = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         self.http.addheaders = [("User-Agent", UA), ("Accept-Language", "zh-CN,zh;q=0.9")]
+
+    def _record_clock(self, headers: Any) -> None:
+        offset = _parse_clock_offset(headers)
+        if offset is not None:
+            self.clock_offset_s = offset
 
     def _open(self, req: str | urllib.request.Request, timeout: float) -> Any:
         left = math.ceil(self._retry_until - time.monotonic())
         if left > 0:
             raise TransientError("平台限流，请稍后重试", http_status=429, retry_after=left)
         try:
-            return self.http.open(req, timeout=timeout)
+            resp = self.http.open(req, timeout=timeout)
         except urllib.error.HTTPError as exc:
+            self._record_clock(exc.headers)
             code = exc.code
             if code == 401:
                 self.token = None
@@ -759,6 +824,8 @@ class Client:
                     self._retry_until = time.monotonic() + delay
                 raise TransientError(f"平台请求失败：{exc}", http_status=code, retry_after=delay) from None
             raise PlatformError(f"平台请求失败：{exc}", http_status=code) from None
+        self._record_clock(getattr(resp, "headers", None))
+        return resp
 
     def _get(self, url: str) -> str:
         try:

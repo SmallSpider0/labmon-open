@@ -1893,7 +1893,8 @@ def mark_running(
 
 
 def mark_submitting(task_id: str, *, now: float, expected_attempt_id: str | None = None,
-                    plan: dict | None = None, before_ids: list[str] | None = None) -> tuple[str, dict[str, Any]]:
+                    plan: dict | None = None, before_ids: list[str] | None = None,
+                    clock_offset_s: float | None = None) -> tuple[str, dict[str, Any]]:
     """发 cli.submit() 前在单次 grab.json 锁内原子校验暂停请求、截止时间与状态并持久化提交意图：
     - 若已收到 pause_requested：拒绝进入 submitting，原子落盘 paused 并复原未提交命中，返回 ('paused', task)；
     - 若任务已不在 running 或 attempt.id 不匹配：拒绝提交并返回 ('aborted', task)；
@@ -1935,6 +1936,8 @@ def mark_submitting(task_id: str, *, now: float, expected_attempt_id: str | None
                              target_spec=mt["spec"], job_name=plan["job"], port=plan["port"],
                              gpus=plan["gpus"], before_ids=before_ids)
             att_d.update(submit_sent=True, submit_at=ts, stage="submitting")
+            if clock_offset_s is not None:
+                att_d["clock_offset_s"] = clock_offset_s
             if not task.get("matched_target"):
                 act = task_active_target(task)
                 mt = {"pool": act["pool"], "spec": str(att_d.get("target_spec") or act["spec"] or ""), "tier": int(att_d.get("tier") or act["tier"])}
