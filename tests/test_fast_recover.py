@@ -696,14 +696,81 @@ class RecoveryGuardTest(_RecoveryFixture, SmallTest):
         specs.assert_called_once_with(ORIGIN)
         self.assertEqual([v for k, v in self.events if k == "send"], [ORIGIN, ORIGIN])
 
-    def test_stopped_origin_continues_finish_history_before_return_quota(self):
+    def _prepare_stopped_origin(self):
         self._single_origin()
         self.rows[0]["quantityAvailable"] = 0
         FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+
+    def _origin_roles(self, error):
+        roles = self.cli.roles
+        def lookup(jid):
+            if jid != "old-slot-a":
+                return roles(jid)
+            if error is not None:
+                raise error
+            return []
+        return patch.object(self.cli, "roles", side_effect=lookup)
+
+    def _resume_origin(self):
+        started = []
+        self.rows[0]["quantityAvailable"] = 1
+        self.clock.advance(120)
+        FO.auto_grab_tick(F.conf(), [], client=self.cli, pace=0, start_fn=lambda *a, **kw: started.append(kw))
+        self.assertEqual([x["target_pool"] for x in started], [ORIGIN])
+        self.assertEqual([v for k, v in self.events if k == "send"], [BACKUP])
+
+    def test_first_origin_lookup_failure_preserves_success_and_receipt(self):
+        for error in (TimeoutError("timeout"), P.AuthError("expired"), P.PlatformError("unavailable")):
+            with self.subTest(error=error):
+                self._init_board()
+                self._prepare_stopped_origin()
+                with self._origin_roles(error):
+                    tr = self.recover()["slot-a"]
+                self.assertEqual((tr["phase"], tr["ok"], tr["new_job_id"]), ("succeeded", True, "receipt-0"))
+                self.assertFalse(FO.op().get("error"), FO.op())
+                task, = FG.load_state()["tasks"]
+                self.assertEqual((task["id"], task["source_job_id"]), (tr["followup_task_id"], tr["new_job_id"]))
+                self.assertIn("slot-a", {slot["id"] for slot in FB.slots(F.conf())})
+                self.assertEqual(FG.grab_quota_usage(F.conf())["private"], 1)
+                self.assertEqual(FO.SESS["cli"] is None, isinstance(error, P.AuthError))
+                if isinstance(error, P.AuthError):
+                    self.assertEqual(FO._probe_state()["lost_why"], str(error))
+                with patch.dict(FO.SESS, cli=self.cli, at=NOW):
+                    self._resume_origin()
+                self.assertNotIn("slot-a", {slot["id"] for slot in FB.slots(F.conf())})
+                self.assertEqual(FG.grab_quota_usage(F.conf())["private"], 0)
+
+    def test_stopped_origin_continues_finish_history_before_return_quota(self):
+        self._check_origin_history(251)
+
+    def test_missing_origin_roles_use_complete_history(self):
+        for error in (P.PlatformError("missing", http_status=404), None):
+            for count in (1, 251):
+                with self.subTest(error=error, count=count):
+                    self._init_board()
+                    with self._origin_roles(error) as roles:
+                        self._check_origin_history(count)
+                    self.assertEqual(sum(c.args == ("old-slot-a",) for c in roles.call_args_list), 1 if count == 1 else 2)
+
+    def test_missing_origin_roles_block_conflict_and_replacement(self):
+        task = self._live_fallback()
+        s = self.slots[0]
+        row = {"id": "old-slot-a", "taskName": s["job"], "poolName": ORIGIN, "runningCount": 0}
+        self.jobs[row["id"]] = dict(row, status="5", taskStatus="UNKNOWN")
+        with self._origin_roles(None):
+            self.assertFalse(FO._retire_recovery_origin(F.conf(), self.cli, task, NOW))
+            self.jobs[row["id"]] = row
+            self.jobs["other"] = dict(row, id="other", runningCount=1, port=s["port"])
+            self.assertFalse(FO._retire_recovery_origin(F.conf(), self.cli, task, NOW))
+            self.assertEqual(FG.grab_quota_usage(F.conf())["private"], 1)
+
+    def _check_origin_history(self, count):
+        self._prepare_stopped_origin()
         s = self.slots[0]
         rows = [{"id": str(i), "taskName": s["job"], "poolName": ORIGIN, "runningCount": 0}
-                for i in range(251)]
-        pages, started = [], []
+                for i in range(count)]
+        rows[-1]["id"] = "old-slot-a"
+        pages = []
         jobs = self.cli.jobs
         def history(task_name="", *, pool_name="", page_num=1, page_size=P.JOB_PAGE_SIZE):
             if task_name != s["job"]:
@@ -713,23 +780,21 @@ class RecoveryGuardTest(_RecoveryFixture, SmallTest):
             return P.JobPage({"workManageVOList": rows[start:start + page_size], "total": len(rows)}, page_num, page_size)
         with patch.object(self.cli, "jobs", history):
             self.recover()
-            self.assertEqual(pages, [1, 2, 3, 4, 5])
+            self.assertEqual(pages, [1] if count == 1 else [1, 2, 3, 4, 5])
             self.assertFalse(FO.op().get("error"), FO.op())
             task, = FG.load_state()["tasks"]
             rec = task["recovery"]
             self.assertFalse(rec["live_source"])
             self.assertEqual(rec["original_job_id"], "old-slot-a")
             self.assertEqual(rec["original_source"], FG.source_identity(s))
-            self.assertIn("slot-a", FO.auto_recover_state()["origin_checks"])
-            self.assertEqual(FG.grab_quota_usage(F.conf())["private"], 1)
-            self.rows[0]["quantityAvailable"] = 1
-            self.clock.advance(120)
-            FO.auto_grab_tick(F.conf(), [], client=self.cli, pace=0, start_fn=lambda *a, **kw: started.append(kw))
-        self.assertEqual(pages[5:], [1, 6])
+            if count > 1:
+                self.assertIn("slot-a", FO.auto_recover_state()["origin_checks"])
+                self.assertEqual(FG.grab_quota_usage(F.conf())["private"], 1)
+                self._resume_origin()
+                self.assertEqual(pages[5:], [1, 6])
         self.assertFalse(FO.auto_recover_state()["origin_checks"])
         self.assertNotIn("slot-a", {slot["id"] for slot in FB.slots(F.conf())})
         self.assertEqual(FG.grab_quota_usage(F.conf())["private"], 0)
-        self.assertEqual([x["target_pool"] for x in started], [ORIGIN])
 
     def test_return_resumes_long_history_and_checks_replacement(self):
         self._live_fallback()

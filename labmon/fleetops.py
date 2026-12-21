@@ -4582,8 +4582,14 @@ def _finish_recovery(
     # 新机服务已就绪，先结清提交。清旧与回迁共用游标，历史未查完时保留原登记。
     _finish_recover_try(sid, a.since, ok=True, err=None, phase="succeeded", submit_sent=True, t=now_fn())
     if task and not a.live:
-        a.current_source(current)
-        _retire_recovery_origin(current, cli, task, now_fn(), human=r.human, hosts=hosts)
+        try:
+            a.current_source(current)
+            _retire_recovery_origin(current, cli, task, now_fn(), human=r.human, hosts=hosts)
+        except Exception as exc:  # noqa: BLE001
+            log(f"_retire_recovery_origin({sid}) {type(exc).__name__}: {exc}")
+            if isinstance(exc, P.AuthError):
+                logout(i18n.t("common.app_tip_expired_why", why=exc), mark_expired=True,
+                       lost_why=str(exc), t=now_fn(), expect_cli=cli)
     _srv(sid, ka=True)
     _mark_op_done_host(sid, now_fn())
     return note
@@ -7978,10 +7984,11 @@ def _check_recover_slot(cli: P.Client, s: dict, slots: list[dict],
             if not P.is_http_404(exc):
                 raise
             # 角色记录消失仍须完整列表排除同名重开，其他查询错误不能视为停机。
+            roles_by_id[known_id] = []
             ev = JobEvidence(state="unknown", job_id=known_id, identity_ok=False, reason=None, source="error")
         if ev.state == "active" and ev.identity_ok:
             return ev, True, True, False
-        if ev.state == "terminal" and ev.identity_ok:
+        if (ev.state == "terminal" and ev.identity_ok) or (require_complete and not roles_by_id[known_id]):
             _pace_next()
             inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=max_pages,
                                   human=human, pool_fallback=True, cursor=cursor)
