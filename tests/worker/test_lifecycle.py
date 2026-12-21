@@ -1183,7 +1183,7 @@ class QueueKillTest(UnitBase, LargeTest):
         q, j = self._start_job("j_stubborn", cmd)
         pid = j["pid"]
         try:
-            self.assertTrue(wait_until(lambda: child_pid_f.exists() and child_pid_f.read_text().strip(), 5))
+            self.assertTrue(wait_until(lambda: child_pid_f.exists() and child_pid_f.read_text().strip(), 10.0))
             self.assertTrue(child_pid_f.exists())
             cpid = int(child_pid_f.read_text().strip())
 
@@ -1202,7 +1202,7 @@ class QueueKillTest(UnitBase, LargeTest):
             self.assertIsNotNone(j["killing"]["t_kill"])
             self.assertTrue(self._wait_dead(pid), "SIGKILL 后主进程应立即退出")
             # 子进程也应随进程组一并终止
-            child_alive = not wait_until(lambda: not pid_alive(cpid), 3)
+            child_alive = not wait_until(lambda: not pid_alive(cpid), 10.0)
             self.assertFalse(child_alive, "进程组内的子进程也应被 SIGKILL 清理")
         finally:
             self._cleanup_pgrp(pid)

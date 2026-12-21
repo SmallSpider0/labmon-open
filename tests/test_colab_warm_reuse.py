@@ -1048,7 +1048,7 @@ class TestRedteamR2AndRealE2EClosures(LargeTest):
                 q = {"key": f"{root}:jobs.txt", "project": "demo", "root": str(root), "jobs": "jobs.txt", "jobs_path": str(root / "jobs.txt"), "env": str(root / "jobs.env"), "state": str(st), "logs": str(lg), "stop": "term", "par": 1}
                 cmd = f'{sys.executable} -c "import json, os; open({str(out_json)!r}, \'w\', encoding=\'utf-8\').write(json.dumps({{k: os.environ.get(k) for k in (\'LABMON_GPU_TYPE\', \'LABMON_VRAM_GIB\', \'LABMON_RAM_GIB\')}}))"'
                 self.assertIsNone(w.start(q, {"name": "j_t4", "cmd": cmd, "ngpu": 1, "est": {"ram": 0, "vram": 0, "cpus": 1}}, snap["cards"]))
-                self.assertTrue(wait_until(lambda: out_json.is_file() and out_json.stat().st_size > 0, 5.0))
+                self.assertTrue(wait_until(lambda: out_json.is_file() and out_json.stat().st_size > 0, 10.0))
                 env_out = json.loads(out_json.read_text(encoding="utf-8"))
                 self.assertEqual(env_out["LABMON_GPU_TYPE"], "Tesla T4")
                 self.assertEqual(env_out["LABMON_VRAM_GIB"], "15")
@@ -1486,7 +1486,7 @@ class TestRedteamR3SurgicalClosures(LargeTest):
                     mono_v[0] = 110.0
                     ag3._check_pool_deadlines()
                     from tests.worker.helpers import wait_until
-                    self.assertTrue(wait_until(lambda: ag3._warm_state == "warm_idle", 3.0))
+                    self.assertTrue(wait_until(lambda: ag3._warm_state == "warm_idle", 10.0))
                     raise LK.LinkError(504, "ack lost")
                 r_lost = CLP.dispatch_pool_lease_start("colab:alice", "labmon-pool-alice-pr3", jp3_id, t=now, dispatch_fn=_lose_ack)
                 self.assertTrue(r_lost.get("pending_reconcile"))

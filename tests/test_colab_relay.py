@@ -82,6 +82,14 @@ def _reap(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
+def _spawn_until_eof(tc: unittest.TestCase) -> subprocess.Popen:
+    """启动阻塞等 stdin EOF 的替身进程：父进程关闭写端即毫秒级退出，避免盲睡竞态。"""
+    proc = _spawn("import sys; sys.stdin.buffer.read()", stdin=subprocess.PIPE)
+    tc.addCleanup(_reap, proc)
+    tc.addCleanup(proc.stdin.close)
+    return proc
+
+
 class TestRemoteSourceReuse(LargeTest):
     def test_remote_source_is_labmon_ephemeral_code_not_a_copy(self):
         """远端只送 labmon_ephemeral 现成函数（按引用自动收齐）；colab_relay 里不再有采样、/proc、信号的平行实现。"""
@@ -240,14 +248,16 @@ class TestRemoteSourceReuse(LargeTest):
 class TestAttachRelayLoopParity(LargeTest):
     def test_attach_local_interrupt_beats_target_exit_in_same_round(self):
         """attach 与 relay 同序：同一轮里本机 Ctrl+C 与目标退出碰在一起时只脱离，不报终态、不释放（--unassign 也不）。"""
-        proc = _spawn("import time; time.sleep(0.3)")
-        self.addCleanup(_reap, proc)
+        proc = _spawn_until_eof(self)
         real = LE._is_target_alive
         fired = [False]
 
         def alive(pid, st, proc_root=None):
             ok = real(pid, st, proc_root=proc_root)
-            if pid == proc.pid and ok and not fired[0] and proc.poll() is not None:
+            if pid == proc.pid and ok and not fired[0]:
+                # 首轮存活核对后主动触发退出，确保与本机中断落在同一轮，不靠盲睡赌时序。
+                proc.stdin.close()
+                proc.wait(timeout=5)
                 ok = False
             if pid == proc.pid and not ok and not fired[0]:
                 fired[0] = True
@@ -766,11 +776,30 @@ class TestRelayEndToEndBoard(LargeTest):
 
     def test_natural_exit_reports_progress_done_and_releases_with_stop_vm(self):
         logp = self.td / "train.log"
-        proc = _spawn(f"import time\nopen({str(logp)!r}, 'a').write('PROGRESS 25/100\\n')\ntime.sleep(1.0)\n"
-                      f"open({str(logp)!r}, 'a').write('PROGRESS 100/100 done\\n')\ntime.sleep(0.2)")
+        # 首段进度落盘后阻塞等 stdin EOF，首轮探测完成后再写终段进度并退出，消除慢机竞态。
+        proc = _spawn(
+            f"import sys\nlog = open({str(logp)!r}, 'a')\nlog.write('PROGRESS 25/100\\n'); log.flush()\n"
+            f"print('ready', flush=True)\nsys.stdin.buffer.read()\n"
+            f"log.write('PROGRESS 100/100 done\\n'); log.flush()\n",
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
         self.addCleanup(_reap, proc)
+        self.addCleanup(proc.stdin.close)
+        self.addCleanup(proc.stdout.close)
+        self._expect_marker(proc, b"ready")
         calls: list = []
-        rc = self._relay(_local_kernel(calls, secret=os.environ["LABMON_TOKEN"], tc=self), pid=proc.pid, log_path=str(logp),
+        real = _local_kernel(calls, secret=os.environ["LABMON_TOKEN"], tc=self)
+        probed = [False]
+
+        def runner(argv, timeout, stdin_text=None):
+            res = real(argv, timeout, stdin_text)
+            if not probed[0] and stdin_text and "'relay_probe'" in stdin_text:
+                probed[0] = True
+                proc.stdin.close()
+                proc.wait(timeout=5)
+            return res
+
+        rc = self._relay(runner, pid=proc.pid, log_path=str(logp),
                          host_id="colab-relay-ok", instance_id="inst-ok", colab_config="/tmp/cfg.json", server="s-ok", stop_vm=True)
         self.assertEqual(rc, 0)
         self.assertEqual([c[0] for c in calls if "stop" in c[0]], [["colab", "--config", "/tmp/cfg.json", "stop", "-s", "s-ok"]])
@@ -878,8 +907,7 @@ class TestRelayEndToEndBoard(LargeTest):
         self.assertIn("远程停止", rec["release_reason"])
 
     def test_local_interrupt_during_probe_detaches_even_if_target_exited(self):
-        proc = _spawn("import time; time.sleep(0.5)")
-        self.addCleanup(_reap, proc)
+        proc = self._spawn_until_eof()
         calls: list = []
         real = _local_kernel(calls)
         n = [0]
@@ -888,6 +916,7 @@ class TestRelayEndToEndBoard(LargeTest):
             if stdin_text and "'relay_probe'" in stdin_text:
                 n[0] += 1
                 if n[0] == 2:                                      # 第二轮探测途中：目标已退出，本机按了 Ctrl+C
+                    proc.stdin.close()
                     proc.wait(timeout=5)
                     os.kill(os.getpid(), signal.SIGINT)
             return real(argv, timeout, stdin_text)
@@ -951,26 +980,29 @@ class TestRelayEndToEndBoard(LargeTest):
 
     def test_cli_to_board_auto_ttl_floor_and_explicit_override(self):
         """端到端上游集成：经 CLI.main 调真实 relay_cli 到临时看板，未传 --ttl 自动保底，显式传 --ttl 尊重用户值。"""
-        # 1) 未传 --ttl，调大 --interval 60 与 --probe-timeout 45 -> 自动保底 3*(60+45)+30 = 345
-        proc1 = _spawn("import time; time.sleep(0.5)")
-        self.addCleanup(_reap, proc1)
         real_runner = _local_kernel([])
-        with mock.patch.object(CR, "_default_runner", side_effect=real_runner), mock.patch("sys.stderr"):
-            rc1 = CLI.main(["colab", "relay", "--project", "proj-a", "--job", "exp-auto-ttl", "--pid", str(proc1.pid),
-                            "--host-id", "colab-auto-ttl", "--interval", "60", "--probe-timeout", "45"])
-        self.assertEqual(rc1, 0)
-        rec1 = EP.load_json(EP._file("colab-auto-ttl"), None)
-        self.assertEqual(rec1["ttl_s"], 345)
 
+        def _run_cli(host_id: str, job: str, extra: list[str]) -> dict:
+            proc = self._spawn_until_eof()
+
+            def finish_target(_sec: float) -> None:
+                # 首轮心跳完成后再关闭写端，避免慢机上子进程在首轮探针前提前退出。
+                if not proc.stdin.closed:
+                    proc.stdin.close()
+                    proc.wait(timeout=5)
+
+            with mock.patch.object(CR, "_default_runner", side_effect=real_runner), \
+                    mock.patch.object(CR.ColabRelay, "_wait", side_effect=finish_target), \
+                    mock.patch("sys.stderr"):
+                rc = CLI.main(["colab", "relay", "--project", "proj-a", "--job", job, "--pid", str(proc.pid),
+                               "--host-id", host_id, "--interval", "60", "--probe-timeout", "45", *extra])
+            self.assertEqual(rc, 0)
+            return EP.load_json(EP._file(host_id), None)
+
+        # 1) 未传 --ttl，调大 --interval 60 与 --probe-timeout 45 -> 自动保底 3*(60+45)+30 = 345
+        self.assertEqual(_run_cli("colab-auto-ttl", "exp-auto-ttl", [])["ttl_s"], 345)
         # 2) 显式传 --ttl 150 -> 尊重用户值 150
-        proc2 = _spawn("import time; time.sleep(0.5)")
-        self.addCleanup(_reap, proc2)
-        with mock.patch.object(CR, "_default_runner", side_effect=real_runner), mock.patch("sys.stderr"):
-            rc2 = CLI.main(["colab", "relay", "--project", "proj-a", "--job", "exp-explicit-ttl", "--pid", str(proc2.pid),
-                            "--host-id", "colab-explicit-ttl", "--interval", "60", "--probe-timeout", "45", "--ttl", "150"])
-        self.assertEqual(rc2, 0)
-        rec2 = EP.load_json(EP._file("colab-explicit-ttl"), None)
-        self.assertEqual(rec2["ttl_s"], 150)
+        self.assertEqual(_run_cli("colab-explicit-ttl", "exp-explicit-ttl", ["--ttl", "150"])["ttl_s"], 150)
 
     def test_boot_id_derivation_and_first_probe_only(self):
         """#817：detect_boot_id / boot_instance_id 规范化校验；仅首轮探测带回 boot_id；
@@ -1073,11 +1105,7 @@ class TestRelayEndToEndBoard(LargeTest):
         return run
 
     def _spawn_until_eof(self):
-        # 首次探测完成后关闭写端，让任务自然退出，不再轮询标记文件。
-        proc = _spawn("import sys; sys.stdin.buffer.read()", stdin=subprocess.PIPE)
-        self.addCleanup(_reap, proc)
-        self.addCleanup(proc.stdin.close)
-        return proc
+        return _spawn_until_eof(self)
 
     def _assert_reconnect_and_rerun(self, boot_a):
         from labmon import store as DB
