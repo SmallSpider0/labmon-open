@@ -122,3 +122,47 @@ class ColabPoolBillingAttributionTest(SmallTest):
         self.assertAlmostEqual(got[("pool_idle", "mem-a")], 0.0034, places=4)
         self.assertAlmostEqual(got[("pool_idle", "owner")], 0.0017, places=4)
         self.assertEqual(sum(int(round(r["cu"] * 10000)) for r in rows), 51)
+
+    def test_cooling_gap_between_members_and_window_split_invariance(self) -> None:
+        # A 占 [0, 600]，冷却空档 [600, 1800] 归 A；B 占 [1800, 2400]，冷却尾段 [2400, 3600] 归 B
+        self._add_lease("l-a", "mem-a", T0, T0 + 600, aid="att-a", rate=3.6)
+        self._add_att("att-a", "mem-a", T0, T0 + 600, rate=3.6)
+        self._add_lease("l-b", "mem-b", T0 + 1800, T0 + 2400, aid="att-b", rate=3.6)
+        self._add_att("att-b", "mem-b", T0 + 1800, T0 + 2400, rate=3.6)
+        rec = {"host_id": "vm-1", "instance_id": "inst-1", "colab_pool": self.pid, "billing_kind": "pool", "started_at": T0, "state": "online", "cu_rate": 3.6}
+        expected = {
+            ("pool_job", "mem-a"): 0.6,
+            ("pool_idle", "mem-a"): 1.2,
+            ("pool_job", "mem-b"): 0.6,
+            ("pool_idle", "mem-b"): 1.2,
+        }
+        full_rows = self._settle(T0, T0 + 3600, 3.6, [rec])
+        full = {(r["kind"], r["user"]): round(r["cu"], 4) for r in full_rows}
+        self.assertEqual(full, expected)
+        split_rows = self._settle(T0, T0 + 1200, 1.2, [rec]) + self._settle(T0 + 1200, T0 + 3600, 2.4, [rec])
+        split: dict[tuple[str, str], float] = {}
+        for r in split_rows:
+            k = (r["kind"], r["user"])
+            split[k] = round(split.get(k, 0.0) + r["cu"], 4)
+        self.assertEqual(split, full)
+
+    def test_prewarm_gap_belongs_to_owner_and_aggregates_repeated_user(self) -> None:
+        # 预热 [0, 300] 归 owner；A [300, 600]+空档 [600, 1200]；B [1200, 1500]+空档 [1500, 1800]；A [1800, 2100]+尾段 [2100, 3600]
+        self._add_att("att-a1", "mem-a", T0 + 300, T0 + 600, rate=3.6)
+        self._add_att("att-b1", "mem-b", T0 + 1200, T0 + 1500, rate=3.6)
+        self._add_att("att-a2", "mem-a", T0 + 1800, T0 + 2100, rate=3.6)
+        rec = {"host_id": "vm-1", "instance_id": "inst-1", "colab_pool": self.pid, "billing_kind": "pool", "started_at": T0, "state": "online", "cu_rate": 3.6}
+        rows = self._settle(T0, T0 + 3600, 3.6, [rec])
+        got: dict[tuple[str, str], float] = {}
+        for r in rows:
+            k = (r["kind"], r["user"])
+            got[k] = round(got.get(k, 0.0) + r["cu"], 4)
+        self.assertEqual(got, {
+            ("pool_idle", "owner"): 0.3,
+            ("pool_job", "mem-a"): 0.6,
+            ("pool_idle", "mem-a"): 2.1,
+            ("pool_job", "mem-b"): 0.3,
+            ("pool_idle", "mem-b"): 0.3,
+        })
+        idle_order = [r["user"] for r in rows if r["kind"] == "pool_idle"]
+        self.assertEqual(idle_order, ["owner", "mem-a", "mem-b"])

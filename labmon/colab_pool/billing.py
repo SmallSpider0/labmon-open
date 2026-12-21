@@ -440,13 +440,12 @@ def _add_remaining_instance_weights(
             for (ch, _), csp in window.covered.items():
                 if ch == hid_s:
                     cov_spans.extend(csp)
-        merged_cov = _merge_spans(cov_spans)
-        covered_s = sum(_overlap_s(r0, r1, ca, cb) for ca, cb in merged_cov)
-        rem_s = max(0.0, (r1 - r0) - covered_s)
+        rem_spans = _subtract_spans((r0, r1), cov_spans)
+        rem_s = sum(ge - gs for gs, ge in rem_spans)
         window.covered.setdefault(rkey, []).append((r0, r1))
         if rem_s <= 1.0:
             continue
-        # 若显式标记为池实例，或该同 (host_id, instance_id) 在本区间内承接过池任务/租约，其剩余在线尾段归入 pool_idle
+        # 若显式标记为池实例，或该同 (host_id, instance_id) 在本区间内承接过池任务/租约，其剩余在线时段归入 pool_idle
         is_pool_rec = (
             (r.get("billing_kind") == "pool")
             or (r.get("colab_pool") == pool_id and r.get("billing_kind") != "personal")
@@ -457,20 +456,27 @@ def _add_remaining_instance_weights(
         if rate_est is None:
             rate_est = window.lease_rates.get(rkey)
         eff_r = rate_est if rate_est is not None else 1.0
-        user_attr = (
-            _last_pool_instance_user_in_conn(conn, pool_id, hid_s, riid_s, t1, owner)
-            if is_pool_rec else owner
-        )
-        window.buckets.append({
-            "kind": "pool_idle" if is_pool_rec else "personal",
-            "user": user_attr,
-            "project": None if is_pool_rec else (str(r.get("project") or "") or None),
-            "job_name": None,
-            "attempt_id": None,
-            "host_id": hid_s,
-            "weight": (rem_s / 3600.0) * eff_r,
-            "rate_est": rate_est,
-        })
+        # 按每个剩余空闲子区间的起点分别确定当时的最后占用者，同用户按首次出现顺序聚合
+        if is_pool_rec:
+            rem_by_user: dict[str, float] = {}
+            for gs, ge in rem_spans:
+                u = _last_pool_instance_user_in_conn(conn, pool_id, hid_s, riid_s, gs, owner)
+                rem_by_user[u] = rem_by_user.get(u, 0.0) + (ge - gs)
+        else:
+            rem_by_user = {owner: rem_s}
+        for user_attr, user_s in rem_by_user.items():
+            if user_s <= 1.0:
+                continue
+            window.buckets.append({
+                "kind": "pool_idle" if is_pool_rec else "personal",
+                "user": user_attr,
+                "project": None if is_pool_rec else (str(r.get("project") or "") or None),
+                "job_name": None,
+                "attempt_id": None,
+                "host_id": hid_s,
+                "weight": (user_s / 3600.0) * eff_r,
+                "rate_est": rate_est,
+            })
 
 
 def _add_external_weights(owner: str, active_count: int | None, window: _CuWindow, t0: float, t1: float) -> None:
