@@ -27,6 +27,7 @@
   "wheel_http": "Dashboard refused the update package: HTTP {code}",
   "wheel_version": "Downloaded version differs from the dashboard response. Retry next round.",
   "install": "[labmon] Download the installer from Account and installation on the dashboard. Use git to update a checkout.",
+  "install_directory": "Cannot create the installation or temporary directory ({reason}). Set XDG_DATA_HOME=<writable directory> or run labmon update in an unrestricted terminal.",
   "install_error": "[labmon] Update failed: {reason}",
   "current": "[labmon] Already at dashboard version {version}.",
   "updated": "[labmon] Installed dashboard version {version}.",

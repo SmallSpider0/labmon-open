@@ -27,7 +27,6 @@ import socket
 import ssl
 import subprocess
 import sys
-import tempfile
 import time
 import tomllib
 import urllib.error
@@ -580,13 +579,14 @@ def install_update(expected: str | None = None, auto: bool = False, *, force_ski
         raise dist.Unavailable(i18n.cli("wheel_version"))
     if commit == dist.version():
         return commit, None
-    with tempfile.TemporaryDirectory() as d:
-        wheel_path = Path(d) / name
+    with dist.update_temp_dir() as d:
+        wheel_path = d / name
         wheel_path.write_bytes(data)
         try:
             got = dist.install_wheel(wheel_path, commit, force_skill=force_skill)
         except (OSError, subprocess.SubprocessError, dist.Unavailable) as e:
-            dist.note_failure(commit, e)
+            with contextlib.suppress(OSError):  # 数据目录不可写时保留原安装错误
+                dist.note_failure(commit, e)
             raise
     dist.clear_failure()
     return commit, got

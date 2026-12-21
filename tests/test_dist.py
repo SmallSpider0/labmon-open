@@ -35,6 +35,74 @@ name: lab-experiments
 """
 
 
+class UpdateTempTest(SmallTest):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home),
+                                     XDG_DATA_HOME=str(self.home), LABMON_LANG="zh-CN"))
+        self.root = self.home / "labmon"
+        self.commit = "a" * 40
+        self.name = "labmon-0.1.0+gaaaaaaa-py3-none-any.whl"
+
+    def test_default_temp_does_not_retry_body(self):
+        with patch.object(tempfile, "tempdir", str(self.home)), self.assertRaisesRegex(OSError, "probe"):
+            with dist.update_temp_dir() as tmp:
+                self.assertEqual(tmp.parent, self.home)
+                raise OSError("probe")
+        self.assertFalse(tmp.exists())
+        self.assertFalse(self.root.exists())
+
+    def test_win_access_denied_and_cleanup(self):
+        denied = PermissionError(errno.EACCES, "[WinError 5]")
+        denied.winerror = 5
+        make = tempfile.TemporaryDirectory
+
+        def create(**kwargs):
+            if "dir" not in kwargs:
+                raise denied
+            return make(**kwargs)
+
+        with patch.object(tempfile, "TemporaryDirectory", create), dist.update_temp_dir() as tmp:
+            self.assertEqual(tmp.parent, self.root / ".tmp")
+            (tmp / "probe").touch()
+        self.assertFalse(tmp.exists())
+
+    def test_bootstrap_child_temp(self):
+        blocked = self.home / "blocked"
+        blocked.touch()
+        calls = []
+
+        def run(args, *, env, **kwargs):
+            tmp = Path(env["TEMP"])
+            self.assertEqual({env[k] for k in ("TMP", "TEMP", "TMPDIR")}, {str(tmp)})
+            self.assertEqual(tmp.parent, self.root / ".tmp")
+            (tmp / args[2]).touch()
+            calls.append(args[2])
+            if args[2] == "pip":
+                self.assertEqual(Path(args[-1]).read_bytes(), b"wheel")
+                raise subprocess.CalledProcessError(1, args)
+
+        with (patch.object(tempfile, "tempdir", str(blocked)),
+              patch.object(dist, "wheel", return_value=(self.name, b"wheel", self.commit)),
+              patch.object(subprocess, "run", run), self.assertRaises(subprocess.CalledProcessError)):
+            dist.bootstrap_install(self.commit)
+        self.assertEqual(calls, ["venv", "pip"])
+        self.assertEqual(list((self.root / ".tmp").iterdir()), [])
+
+    def test_unwritable_data_root(self):
+        from labmon import client
+        self.root.touch()
+        with (patch.object(tempfile, "tempdir", str(self.root)),
+              self.assertRaisesRegex(dist.Unavailable, "XDG_DATA_HOME.*非受限终端.*labmon update")):
+            with dist.update_temp_dir():
+                self.fail("不应切换安装根目录")
+        with (patch.dict(os.environ, LABMON_LANG="en"),
+              patch.object(client, "_download_wheel", return_value=(self.name, b"wheel", self.commit)),
+              patch.object(dist, "version", return_value="dev"),
+              self.assertRaisesRegex(dist.Unavailable, "XDG_DATA_HOME.*unrestricted terminal")):
+            client.install_update()
+
+
 class GitEnvTest(LargeTest):
     def test_setup_ignores_inherited_git_env(self):
         """带着 GIT_DIR、GIT_WORK_TREE 跑整套测试（在 worktree 里 export 过）：建临时仓库的 git 不能改到那个仓库。诱饵是临时仓库，不拿真仓库试。"""

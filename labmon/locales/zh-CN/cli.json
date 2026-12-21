@@ -27,6 +27,7 @@
   "wheel_http": "看板拒绝发更新包：HTTP {code}",
   "wheel_version": "下载的版本与刚收到的看板版本不同，等下一轮再试",
   "install": "[labmon] 请先在看板的「我的 → 账号与安装」下载安装脚本。仓库里的版本用 git 更新。",
+  "install_directory": "无法创建安装目录或临时目录（{reason}）。请设置 XDG_DATA_HOME=<可写目录>，或在非受限终端运行 labmon update。",
   "install_error": "[labmon] 安装更新失败：{reason}",
   "current": "[labmon] 已是看板的版本（{version}）",
   "updated": "[labmon] 已安装看板的版本 {version}",

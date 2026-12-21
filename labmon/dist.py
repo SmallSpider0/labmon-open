@@ -40,6 +40,7 @@ from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, BinaryIO, Iterator, Literal, NamedTuple, cast, overload
 from urllib.parse import quote, unquote, urlsplit
 
+from . import i18n
 from .config import COMMIT_RE, ConfigError, _blocks, _set_keys, _toml_val, fmt_time, host_pair
 from .state import load_json, save_json, write_atomic
 from .worker import osutil
@@ -301,6 +302,22 @@ def _data_root() -> Path:
         base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
         return base / NAME
     return Path.home() / ".local/share" / NAME
+
+
+@contextlib.contextmanager
+def update_temp_dir() -> Iterator[Path]:
+    """仅创建失败时回退，安装或清理失败时保留原异常。"""
+    try:
+        directory = tempfile.TemporaryDirectory()
+    except OSError:
+        fallback = _data_root() / ".tmp"
+        try:
+            fallback.mkdir(parents=True, exist_ok=True)
+            directory = tempfile.TemporaryDirectory(dir=fallback)
+        except OSError as exc:
+            raise Unavailable(i18n.cli("install_directory", reason=_os_err(exc))) from exc
+    with directory as tmp:
+        yield Path(tmp).absolute()
 
 
 def _venv_root(pkg: Path) -> Path | None:
@@ -918,12 +935,16 @@ def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -
     home = Path.home()
     root = _data_root()
     versions = root / "versions"
-    versions.mkdir(parents=True, exist_ok=True)
     win = _is_win()
-    fixed = fixed_entry()
+    try:
+        versions.mkdir(parents=True, exist_ok=True)
+        fixed = fixed_entry()
+        fixed.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise Unavailable(i18n.cli("install_directory", reason=_os_err(exc))) from exc
     short_path = fixed if win else (home / ".local/bin" / NAME)
-    fixed.parent.mkdir(parents=True, exist_ok=True)
-    short_path.parent.mkdir(parents=True, exist_ok=True)
+    if not win:
+        short_path.parent.mkdir(parents=True, exist_ok=True)
     with _install_lock(root):
         if not win and fixed.exists() and not fixed.is_symlink():
             raise Unavailable(f"命令入口 {fixed} 已被占用，请先移开原文件")
@@ -936,8 +957,11 @@ def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -
                 shutil.rmtree(venv)
             try:
                 window: dict = osutil.no_window_kwargs()
-                subprocess.run([sys.executable, "-Im", "venv", str(venv)], check=True, **window)
-                subprocess.run([str(python), "-Im", "pip", "--isolated", "install", "--no-deps", "--no-index", str(wheel_path)], check=True, **window)
+                with update_temp_dir() as tmp:
+                    env = osutil.merge_env(os.environ, dict.fromkeys(("TMP", "TEMP", "TMPDIR"), str(tmp)))
+                    subprocess.run([sys.executable, "-Im", "venv", str(venv)], check=True, env=env, **window)
+                    subprocess.run([str(python), "-Im", "pip", "--isolated", "install", "--no-deps", "--no-index", str(wheel_path)],
+                                   check=True, env=env, **window)
                 actual = subprocess.check_output(
                     [str(python), "-Ic", "from labmon._build import COMMIT; print(COMMIT)"], text=True, **window
                 ).strip()
@@ -1843,8 +1867,8 @@ def bootstrap_install(commit: str, *, url: str = "", public_url: str = "", ca_fi
                       fixed_out: Path | None = None, source: str = "install") -> Installed:
     """跨平台一键引导安装入口（install.sh / install.ps1 共用）：复用 wheel + install_wheel + upsert_client_toml。"""
     whl_name, whl_bytes, built_commit = wheel(commit)
-    with tempfile.TemporaryDirectory() as td:
-        whl_path = Path(td) / whl_name
+    with update_temp_dir() as td:
+        whl_path = td / whl_name
         whl_path.write_bytes(whl_bytes)
         got = install_wheel(whl_path, built_commit)
     for note in got.notes:
