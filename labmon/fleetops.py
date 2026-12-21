@@ -13,7 +13,7 @@
 开保活（ka）：不碰平台，只 ssh 上去经 fleet.ka_start 开保活（与保活守护同一个脚本：GPU 上有别的进程不开，开后盯着让路）；续租停在最后一步时用它补。
 关机（off）、换人（swap）、开新的（open）走同一条流程（run_swap），开机参数按“人 × 池 × 端口”拼（见 fleetboot.py）：
 先核对（探旧服务器、在平台上找到旧作业、拼好新作业的配置、挑端口、数配额、逐项核对规格、挂载卷、镜像），有一项不对就什么都不动；
-停旧作业 → 停下就立即提交新作业（这段每几秒查一次，空档十几秒）→ 等运行 →
+停旧作业 → 高频确认停下后 0 休眠直发新作业（停前已采样基线，遇释放同步延迟容量拒绝在短窗内乐观重试）→ 等运行 →
 改主机清单（换人改 holder，开新的加一块；换给自己就把这台移成自用主机，自用主机换给别人就标成已归还）与开机参数
 → 等 ssh、开保活 → 给出连接信息。作业名缺省是使用人的名字，同名作业已在跑就加后缀（见 fleetboot.job_name）。
 换人沿用原来那台的端口；开新的挑空闲端口，这人在这个池上次关掉的那台的端口优先。关机后从主机清单删掉这一台的登记（#632），
@@ -152,6 +152,9 @@ SYNC_UNLISTED_DETAIL_LIMIT = 20                         # 单次核对最多只�
 RECOVER_WAIT_POOL_DELAYS_S = (120, 180, 300, 300, 300, 600)  # 公用池满卡只读候补间隔：2/3/5/5/5/10m（#1096）
 RECOVER_WAIT_POOL_MAX_S = 1800   # 公用池满卡候补最长等待时长（30 分钟，#1096）
 OP_GRACE_S = 240                 # 平台操作刚收尾或中途已发停/提请求后的交接宽限窗（4 分钟，覆盖容器重启与首次采集交接，#1150）
+FAST_STOP_POLL_S = 1.0           # 续租/换人/换节点停旧确认的高频单作业轮询间隔（秒，仅用于 stop_job，#1507）
+FAST_CAPACITY_RETRY_S = 4.0      # 停旧后 0 休眠直发遇平台池计数异步释放延迟导致明确容量拒绝的乐观重试短窗（秒，#1507）
+FAST_CAPACITY_RETRY_INTERVAL_S = 0.4  # 上述短窗内的乐观重试间隔（秒，#1507）
 _OP_GRACE_KINDS = frozenset({"renew", "recover", "swap", "move", "open", "grab"})
 _WAKE_HOOK: Callable[[], None] | None = None
 
@@ -3135,20 +3138,114 @@ def _submit_time_check(
     return True, False
 
 
+def _is_capacity_refusal(msg: str) -> bool:
+    """只在平台明确拒收本次提交后识别库存竞争/释放同步延迟，权限与配额错误绝不误判（submit_job 与 run_grab 唯一共用）。"""
+    msg = msg.casefold()
+    if any(word in msg for word in ("权限", "配额", "余额", "quota", "permission", "privilege", "balance")):
+        return False
+    return any(word in msg for word in (
+        "超出可用数量", "可用数量不足", "资源不足", "库存不足", "无可用", "已满", "capacity", "insufficient",
+    ))
+
+
+def _snapshot_before_submit(r: _Run, cli: P.Client, name: str, pool: str, *, max_pages: int = 2) -> P.JobInventory:
+    """提交新作业前的平台列表基线采样（submit_job、run_renew 与 run_swap 唯一共用，#1507）。
+    可在 stop_job 停旧前提前采集，将完整 JobInventory（含 rows、history_complete 与 pool_fallback_used）
+    原样传入 submit_job(before_inv=...)，消除停旧到交新之间的平台翻页空档且完整保留防误认领语义。"""
+    return P.job_inventory(cli, task_name=name, pool_name=pool, max_pages=max_pages,
+                           human=r.human, pool_fallback=True)
+
+
+def _prepare_submit_baseline(
+    before_inv: P.JobInventory, *, name: str, pool: str,
+    old_jid: str | int | None, target_port: str | None,
+) -> tuple[set[str], float | None]:
+    """从提交前基线提取已有作业 ID 集合（含 old_jid）与精确名池最新创建时间下界。"""
+    before = {jid for x in before_inv.rows if (jid := P.job_id(x)) is not None}
+    if old_jid not in (None, ""):
+        before.add(str(old_jid))
+    before_times = [ts for x in before_inv.exact(task_name=name, pool_name=pool)
+                    if (ts := parse_time(x.get("createTime"))) is not None]
+    max_before_ts = max(before_times) if before_times else None
+    if not before_inv.history_complete and not before_inv.rows and target_port is None:
+        raise _TruncatedJobs(name)
+    return before, max_before_ts
+
+
+def _send_submit_request(
+    r: _Run, cli: P.Client, key: str, c: dict, name: str, *,
+    on_before_submit: Callable[[], None] | None = None,
+    on_refused: Callable[[], None] | None = None,
+    retry_capacity_s: float = 0.0,
+    retry_interval_s: float = FAST_CAPACITY_RETRY_INTERVAL_S,
+) -> tuple[Any, float]:
+    """复核主备租约、落盘提交护栏并发送 cli.submit(c)（#1507）。
+    - 仅在启用极速衔接（retry_capacity_s > 0）且遇明确容量拒绝（P.Refused + _is_capacity_refusal）时，
+      于短窗内按短间隔乐观重试，每次重试前复核 LS.primary()；
+    - 严禁对 TransientError / AuthError / 超时或非容量 Refused 重试；
+    - 仅在最终确认未提交（Refused 或重试前失租中止）时撤回 submit_sent 并触发 on_refused。"""
+    if not LS.primary():
+        raise P.PlatformError(f"提交新作业中止：{LS.text()}")
+    submit_t = board_now()
+    if on_before_submit is not None:
+        on_before_submit()
+    _srv(key, submit_sent=True)
+
+    def _revert_guard() -> None:
+        _srv(key, submit_sent=False)
+        if on_refused is not None:
+            on_refused()
+
+    retry_win = max(0.0, float(retry_capacity_s))
+    interval = max(0.0, float(retry_interval_s))
+    step_for_cap = interval if interval > 0 else FAST_CAPACITY_RETRY_INTERVAL_S
+    max_retries = max(1, int(math.ceil(retry_win / step_for_cap))) if retry_win > 0 else 0
+    deadline = time.monotonic() + retry_win if retry_win > 0 else 0.0
+    retries = 0
+
+    while True:
+        try:
+            submit_resp = cli.submit(c)
+            return submit_resp, submit_t
+        except P.Refused as exc:
+            if retries >= max_retries or not _is_capacity_refusal(str(exc)):
+                _revert_guard()
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _revert_guard()
+                raise
+            retries += 1
+            if retries == 1:
+                note = f"停机刚完成，平台资源池计数尚未释放同步，短窗快速重试提交（{exc}）"
+                r.mark("run", note)
+                log(f"极速提交 {key}（{name}）：{note}")
+            if interval > 0:
+                time.sleep(min(interval, remaining))
+            if not LS.primary():
+                _revert_guard()
+                raise P.PlatformError(f"提交新作业中止：{LS.text()}")
+            submit_t = board_now()
+
+
 def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, wait_s: float, poll: float, *,
                old_jid: str | int | None = None, port: str | int | None = None,
                local_before: list[str] | None = None,
+               before_inv: P.JobInventory | None = None,
                unique_name: bool = False,
+               retry_capacity_s: float = 0.0,
+               retry_interval_s: float = FAST_CAPACITY_RETRY_INTERVAL_S,
                on_before_submit: Callable[[], None] | None = None,
                on_submitted: Callable[[str | None, float], None] | None = None,
                on_refused: Callable[[], None] | None = None) -> dict:
     """提交克隆配置 c、等新作业运行：
-    - 抢卡传入本地已知 ID，按不完整基线严格核实时间和端口；其他操作仍先查平台列表；
-    - 实际提交前复核主备租约（LS.primary），确保长耗时操作中途失去主租约后不再写平台；
+    - 续租/换人/换节点停旧前经 _snapshot_before_submit 预采并传入 before_inv，消除停旧后翻页空档；
+      抢卡传入本地已知 ID，按不完整基线严格核实时间和端口；其他操作现采平台列表；
+    - 实际提交经 _send_submit_request 复核主备租约、落盘防重提护栏，极速衔接模式（retry_capacity_s > 0）
+      仅对明确容量拒绝 P.Refused 在短窗内乐观重试；
     - 优先绑定 cli.submit(c) 返回的可验证新作业 ID（返回后立刻经 on_submitted 落盘防崩溃重提），
       若按 ret_id 未命中角色与列表（或角色缺端口映射无法证实身份），同轮自动回退至列表精确匹配，绝不锁死；
-    - 新候选非运行且非活跃时按需查 cli.roles 经 _job_failed 快速识别失败终态；
-    - 提交前可选触发 on_before_submit（供续租/自动拉起/自动抢卡落盘提交意图防重提）；平台明确没收（Refused）清回 submit_sent 并触发 on_refused 再抛。"""
+    - 新候选非运行且非活跃时按需查 cli.roles 经 _job_failed 快速识别失败终态。"""
     target_port = str(port) if port not in (None, "") else _clone_ssh_port(c)
     need_port_check = bool(target_port is not None and hasattr(cli, "roles"))
     skip_pool_filter = False
@@ -3156,8 +3253,18 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
     ret_fb_noted = False
     last_transient: list[str] = []
 
-    def _query_inv(*, max_pages: int = 2, stop_if: Callable[[list[dict]], bool] | None = None) -> P.JobInventory:
+    def _note_pool_fallback(inv: P.JobInventory) -> None:
         nonlocal skip_pool_filter, pool_fb_noted
+        if inv.pool_fallback_used and inv.history_complete and inv.exact(task_name=name, pool_name=pool):
+            skip_pool_filter = True
+            if not pool_fb_noted:
+                pool_fb_noted = True
+                note = "平台按资源池过滤列表为空，已回退按作业名查询并精确匹配"
+                r.mark("run", note)
+                log(f"提交确认 {key}（{name}）：{note}")
+
+    def _query_inv(*, max_pages: int = 2, stop_if: Callable[[list[dict]], bool] | None = None) -> P.JobInventory:
+        nonlocal skip_pool_filter
         if skip_pool_filter:
             fb = P.job_inventory(cli, task_name=name, pool_name="", max_pages=max_pages, human=r.human, stop_if=stop_if)
             # 若回退查询发生截断（跨池历史占满页），下轮恢复尝试带 poolName 查询
@@ -3169,13 +3276,7 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
             )
         inv = P.job_inventory(cli, task_name=name, pool_name=pool, max_pages=max_pages,
                               human=r.human, stop_if=stop_if, pool_fallback=True)
-        if inv.pool_fallback_used and inv.history_complete and inv.exact(task_name=name, pool_name=pool):
-            skip_pool_filter = True
-            if not pool_fb_noted:
-                pool_fb_noted = True
-                note = "平台按资源池过滤列表为空，已回退按作业名查询并精确匹配"
-                r.mark("run", note)
-                log(f"提交确认 {key}（{name}）：{note}")
+        _note_pool_fallback(inv)
         return inv
 
     def _poll_query_inv(*, max_pages: int = 2, stop_if: Callable[[list[dict]], bool] | None = None) -> P.JobInventory | None:
@@ -3189,30 +3290,22 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
             log(f"提交确认 {key}（{name}）瞬态波动：{exc}")
             return None
 
-    before_inv = (_query_inv(max_pages=2) if local_before is None else
-                  P.JobInventory([{"id": jid} for jid in local_before], history_complete=False, pages_read=0))
-    before = {jid for x in before_inv.rows if (jid := P.job_id(x)) is not None}
-    if old_jid not in (None, ""):
-        before.add(str(old_jid))
-    before_times = [ts for x in before_inv.exact(task_name=name, pool_name=pool)
-                    if (ts := parse_time(x.get("createTime"))) is not None]
-    max_before_ts = max(before_times) if before_times else None
-    if not before_inv.history_complete and not before_inv.rows and target_port is None:
-        raise _TruncatedJobs(name)
-    if not LS.primary():
-        raise P.PlatformError(f"提交新作业中止：{LS.text()}")
-    submit_t = board_now()
+    if before_inv is not None:
+        _note_pool_fallback(before_inv)
+    elif local_before is None:
+        before_inv = _snapshot_before_submit(r, cli, name, pool, max_pages=2)
+        _note_pool_fallback(before_inv)
+    else:
+        before_inv = P.JobInventory([{"id": jid} for jid in local_before], history_complete=False, pages_read=0)
+    before, max_before_ts = _prepare_submit_baseline(
+        before_inv, name=name, pool=pool, old_jid=old_jid, target_port=target_port,
+    )
+    submit_resp, submit_t = _send_submit_request(
+        r, cli, key, c, name,
+        on_before_submit=on_before_submit, on_refused=on_refused,
+        retry_capacity_s=retry_capacity_s, retry_interval_s=retry_interval_s,
+    )
     fallback_created = fmt_time(submit_t, year=True, sec=True)
-    if on_before_submit is not None:
-        on_before_submit()
-    _srv(key, submit_sent=True)
-    try:
-        submit_resp = cli.submit(c)
-    except P.Refused:
-        _srv(key, submit_sent=False)
-        if on_refused is not None:
-            on_refused()
-        raise
     ret_id = P.submitted_job_id(submit_resp)
     if ret_id in before:
         ret_id = None
@@ -3837,10 +3930,12 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
               probe: _Probe = _probe, probe_mine: _Probe = _probe_mine, ssh_fn: F.SSH | None = None, forget_fn: Callable[[dict], None] | None = None,
               start_worker: Callable[[str], tuple[int, str]] | None = None, ovr: R.Override | None = None, t: float | None = None,
               auto_mode: str | None = None, auto_end: int | None = None, auto_summary: str | None = None,
-              ignore_lw: bool = False, client_factory: Callable[[str], P.Client] | None = None) -> None:
+              ignore_lw: bool = False, client_factory: Callable[[str], P.Client] | None = None,
+              fast: float | None = None) -> None:
     """后台线程：批量续租，组内服务器与自用主机同一条流程。ack：页面上确认过“会中断在跑的实验”的服务器。
     auto_mode："gentle"（温和空闲自动续租）或 "force"（临期强续保卡），完成或失败后回写 auto_renew.json 按期熔断记录（绝不重试）。
     ignore_lw：仅对受管 SCM 常驻主机（C.is_scm_slot(s)，含自用主机与算力池升格常驻主机）跳过本地盘写入风险确认，仍严格拦截在跑任务与未识别占卡（#326/#908）。
+    fast：停旧确认阶段的高频单作业轮询间隔（缺省 min(poll, FAST_STOP_POLL_S)），新作业等待运行阶段仍用 poll。
     自用主机与借用中组内服务器的最后一步是等 ssh、拉起 worker、解除预备（不开保活：保活归 worker 管，借用状态保持不归还）。出错停在那一步，不往下做，也不自动重试。"""
     ssh_fn = ssh_fn or F.ssh
     forget_fn = forget_fn or F.forget
@@ -3852,10 +3947,12 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
         cli = login(r, cli, cfg, password=password, client_factory=client_factory)
         _require_recovered(srv[i] for i in ids)
         plan = _renew_plan(r, cli, ids, srv, probe, probe_mine, ack, ignore_lw)
+        stop_poll = min(poll, FAST_STOP_POLL_S) if fast is None else fast
         for s, j, c, stopped in plan:
             cur, sid, name = s, s["id"], s["job"]
             hid = C.fleet_host_id(s) or sid
             scm_slot = C.is_scm_slot(s)
+            before_inv: P.JobInventory | None = None
             if stopped:
                 quota_notes: list[str] = []
                 if _pool_limit(cfg, s["pool"])[1] is not None:
@@ -3867,13 +3964,18 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
                     R.begin(hid)                         # 停旧作业或重开前记下本地文件依赖，续租后据此决定放不放行
                 _srv(sid, stopped=True)
                 r.step("作业已被平台停掉，跳过" + (f"（{'；'.join(quota_notes)}）" if quota_notes else ""))
+                r.human()
             else:
-                stop_job(r, cli, sid, j, name, wait_s, poll, hid=hid if scm_slot else None, pool=s["pool"])
+                # 停旧前完成基线采样，停机终态确认后 0 休眠直发新作业，消除停旧到交新空档（#1507）
+                r.human()
+                before_inv = _snapshot_before_submit(r, cli, name, s["pool"])
+                stop_job(r, cli, sid, j, name, wait_s, stop_poll, hid=hid if scm_slot else None, pool=s["pool"])
                 r.step(f"{_created(j)} 创建的已停")
-            r.human()
             guard_token = secrets.token_hex(6)
             new = submit_job(
                 r, cli, sid, c, name, s["pool"], wait_s, poll, old_jid=P.job_id(j), port=s["port"],
+                before_inv=before_inv,
+                retry_capacity_s=0.0 if stopped else min(wait_s, FAST_CAPACITY_RETRY_S),
                 on_before_submit=lambda _sid=sid, _tok=guard_token: _mark_recover_submitting(
                     _sid, None, board_now() if t is None else t, source="renew", guard_token=_tok,
                 ),
@@ -4579,15 +4681,15 @@ def _reset_member_host(new: dict, conn: dict, kind: str, ovr_fn: _Clear, ovr_run
 
 def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str = "swap", person: str | None = None,
              pool: str | None = None, spec: str | None = None, gpus: int | None = None, ack: Container[str] = (), password: Callable[[str], str] = P.password,
-             pace: float = 3, poll: float = 20, fast: float = 6, wait_s: float = 900, ssh_poll: float = 30, ssh_wait_s: float = 900,
+             pace: float = 3, poll: float = 20, fast: float = FAST_STOP_POLL_S, wait_s: float = 900, ssh_poll: float = 30, ssh_wait_s: float = 900,
              probe: _Probe = _probe, probe_mine: _Probe = _probe_mine, ssh_fn: F.SSH | None = None, forget_fn: Callable[[dict], None] | None = None,
              tcp: _TCP | None = None, hosts: _HostEdits | None = None, t: float | None = None,
              account: str | None = None, clear_ovr: _Clear | None = None, client_factory: Callable[[str], P.Client] | None = None) -> None:
     """后台线程：关机（off）、换人（swap：同一个池，停旧作业后立刻开新的，沿用端口，可选换规格）、
     换节点（move：同人同池，停旧作业后立刻按新规格开新的，端口按现有规则挑）、开机（open：在一个池开新的，可选规格；关了机的已删掉登记，#632）。
     登录 → 核对（_old_job：探旧服务器、在平台上找到旧作业；_new_job：拼好新作业并逐项核对），有一项不对就什么都不动 →
-    停旧作业（stop_job，停旧到提交新之间每 fast 秒查一次，空档只有十几秒；停下就记关机或归还，_mark_off）→ 关机到此为止（删掉登记）；
-    提交新作业、等运行（submit_job）→ 登记新服务器（_adopt）→ 等 ssh、开保活 → 给出连接命令。出错停在那一步，不自动重试。
+    停旧前预采基线（swap/move）→ 停旧作业（stop_job，按 fast=1s 高频单作业确认终态；停下就记关机或归还，_mark_off）→ 关机到此为止（删掉登记）；
+    0 休眠直发新作业（遇释放同步延迟容量拒绝在短窗内乐观重试）、等运行（submit_job）→ 登记新服务器（_adopt）→ 等 ssh、开保活 → 给出连接命令。出错停在那一步，不自动重试。
     旧服务器可以是自用主机：worker 有任务在跑就拒绝（先在主机页暂停队列），停了作业后标成已归还；
     新的使用人是自己时（或自用主机换节点），开好的服务器接成自用主机（也先开保活，worker 由看板下一轮采集拉起），并清掉同 id 遗留的借用指令（guest、target=borrow 的 deadline）。
     关机时连不上、平台上也没有它运行中的作业：直接删掉登记。换人、换节点停了旧作业、新服务器还没登记上就出错时，旧的那台也删掉登记（_drop）。
@@ -4642,7 +4744,12 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
             plan = _new_job(r, cli, cfg, old, oj, prev, pool, cast(str, name), tcp, kind=kind, spec=spec, gpus=gpus)
             notes.append(plan["note"])
         r.step("；".join(notes))
+        before_inv: P.JobInventory | None = None
         if old:
+            if kind in ("swap", "move"):
+                # 停旧前提前采样新作业名/目标池基线，停机确认后 0 休眠直发新作业（#1507）
+                r.human()
+                before_inv = _snapshot_before_submit(r, cli, cast(dict, plan)["job"], cast(dict, plan)["pool"])
             stop_job(r, cli, key, cast(dict, oj), old["job"], wait_s, fast, pool=old["pool"])
             stopped = True
             _mark_off(hosts, old, oj, time.time() if t is None else t, drop=kind == "off")
@@ -4654,8 +4761,12 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
         else:
             r.human()
         # 关机分支已返回，开机、换人和换节点都已完成新作业核对。
-        nj = submit_job(r, cli, key, cast(dict, plan)["c"], cast(dict, plan)["job"], cast(dict, plan)["pool"], wait_s, poll,
-                        old_jid=P.job_id(oj) if oj else None, port=cast(dict, plan)["port"])
+        nj = submit_job(
+            r, cli, key, cast(dict, plan)["c"], cast(dict, plan)["job"], cast(dict, plan)["pool"], wait_s, poll,
+            old_jid=P.job_id(oj) if oj else None, port=cast(dict, plan)["port"],
+            before_inv=before_inv,
+            retry_capacity_s=min(wait_s, FAST_CAPACITY_RETRY_S) if (old and kind in ("swap", "move")) else 0.0,
+        )
         r.human()
         new, conn = _adopt(cli, cfg, kind, prev, roles, cast(dict, plan), nj, cast(str, name), {**hosts, **{k: track(hosts[k]) for k in ("holder", "add", "add_mine", "remove")}},
                            time.time() if t is None else t, to_me)
@@ -6581,16 +6692,6 @@ class _GrabSkipBusy(Exception):
     """源机正在运行实验且未授强停：正常跳过本轮等待空闲，不计错误不熔断。"""
 
 
-def _is_grab_capacity_refusal(msg: str) -> bool:
-    """只在平台明确拒收本次提交后识别库存竞争，权限与配额错误仍走退避。"""
-    msg = msg.casefold()
-    if any(word in msg for word in ("权限", "配额", "余额", "quota", "permission", "privilege", "balance")):
-        return False
-    return any(word in msg for word in (
-        "超出可用数量", "可用数量不足", "资源不足", "库存不足", "无可用", "已满", "capacity", "insufficient",
-    ))
-
-
 class _GrabPoolGone(Exception):
     """本地资源条件不满足或平台明确拒绝库存请求，退回守候，不计错误。"""
 
@@ -7152,7 +7253,7 @@ def _grab_submit_and_handoff(
             on_submitted=_on_submitted, on_refused=_on_refused,
         )
     except P.Refused as exc:
-        if not sent_local and _is_grab_capacity_refusal(str(exc)):
+        if not sent_local and _is_capacity_refusal(str(exc)):
             raise _GrabPoolGone("目标池空卡已被抢完，继续守候") from None
         raise
     except Exception as exc:  # noqa: BLE001 — 提交意图已落盘，绝不自动重提

@@ -1162,3 +1162,199 @@ class SubmitJobFallbackAndReconcileTest(SmallTest):
             assert g is not None
             self.assertEqual((g["phase"], g["allow_recover"], g["since"], g["until"]), ("handoff", False, t0 + 300, t0 + 300 + FO.OP_GRACE_S))
             self.assertIsNone(FO.host_op_grace("s1", now=t0 + 300 + FO.OP_GRACE_S, cur_op=FO.op()))
+
+
+class FastRenewSwapHandoffTest(SmallTest):
+    """Issue #1507：续租/换人/换节点停旧前预采基线、高频停机确认、0 休眠直发与释放同步乐观重试。"""
+
+    def setUp(self) -> None:
+        isolated(self, lan="on", primary=True, hosts_toml=NO_HOSTS)
+        self.now = C.parse_time("2026-11-06 10:00:00")
+        assert self.now is not None
+        self.enterContext(UT.freeze_clock(self.now))
+        self.enterContext(patch.object(FO, "notify"))
+        self.port = P.PORTS[0] + 1
+        self.clone = {
+            "taskName": "ALICE", "poolId": "p1", "machineAmount": 1, "envMap": {},
+            "cloneTaskRoleVOList": [{
+                "specificationId": "sp1", "allocatedQuantity": 1, "imageName": "reg/img:v1",
+                "cmd": "sleep infinity",
+                "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": str(self.port)}],
+            }],
+        }
+
+    def _make_handoff_cli(self, events: list[str], old_row: dict) -> object:
+        clone_cfg, port = self.clone, self.port
+        state = {"stopped": False, "submitted": ""}
+
+        class FakeCli:
+            def jobs(self, task_name: str = "", *, pool_name: str = "", page_num: int = 1, page_size: int = 50):
+                events.append(f"jobs:{task_name}:{pool_name}")
+                rows = [{"id": "j-new-1", "taskName": state["submitted"], "poolName": "pool-a",
+                         "runningCount": 1, "createTime": "2026-11-06 10:00:02"}, old_row] if state["submitted"] else [old_row]
+                return P.JobPage({"workManageVOList": rows, "total": len(rows)}, page_num=page_num)
+
+            def roles(self, jid):
+                events.append(f"roles:{jid}")
+                st = ("5" if state["stopped"] else "1") if jid == "j-old" else "1"
+                return [{"status": st, "ipAddress": "192.0.2.10", "portMap": {"22": port}}]
+
+            def clone(self, jid):
+                events.append(f"clone:{jid}")
+                return json.loads(json.dumps(clone_cfg))
+
+            def stop(self, jid):
+                events.append(f"stop:{jid}")
+                state["stopped"] = True
+
+            def submit(self, c):
+                events.append("submit")
+                state["submitted"] = str(c.get("taskName") or "")
+                return {"id": "j-new-1"}
+
+        return FakeCli()
+
+    def test_run_renew_zero_list_zero_human_and_fast_stop_poll(self) -> None:
+        cfg = {
+            "platform": "https://example.org", "platform_user": "u", "lease_days": 7,
+            "private_pools": ["pool-a"], "keepalive_cmd": "bash /x/ka.sh",
+            "servers": [{"id": "s1", "holder": "ALICE", "job": "ALICE", "ssh": "root@192.0.2.10", "port": self.port, "pool": "pool-a"}],
+        }
+        old_row = {"id": "j-old", "taskName": "ALICE", "poolName": "pool-a", "runningCount": 1, "createTime": "2026-11-01 08:00:00"}
+        save_json(F.state_file("op.json"), {"kind": "renew", "ids": ["s1"], "active": True, "servers": {"s1": {}},
+                                            "steps": [{"name": n, "state": "wait", "note": None} for n in ("登录", "核对", "停旧", "提交", "善后")]})
+        events: list[str] = []
+        until_polls: list[tuple[str, float]] = []
+        cli = self._make_handoff_cli(events, old_row)
+        with patch.object(FO._Run, "human", side_effect=lambda: events.append("human")), \
+             patch.object(FO, "_until", side_effect=lambda fn, w, ws, p: (until_polls.append((w, p)), _poll_fast(fn, w, ws, p))[1]), \
+             patch.object(F, "ka_start", return_value=("ok", "started")):
+            FO.run_renew(cfg, cli, ["s1"], pace=3, poll=20, ssh_poll=0,
+                         probe=lambda _: ("keepalive", ""), ssh_fn=lambda *a, **k: (0, "", ""), forget_fn=lambda _: None)
+        self.assertIsNone(FO.op().get("error"), FO.op())
+        i_stop, i_sub = events.index("stop:j-old"), events.index("submit")
+        self.assertEqual(events[i_stop + 1:i_sub], ["roles:j-old"])
+        self.assertIn("jobs:ALICE:pool-a", events[:i_stop])
+        self.assertIn(("停下", FO.FAST_STOP_POLL_S), until_polls)
+        self.assertIn(("运行", 20), until_polls)
+
+    def test_run_swap_and_move_zero_list_zero_human_and_pre_stop_baseline(self) -> None:
+        from labmon import fleetboot as FB
+        for kind, person, spec, want_job in (("swap", "BOB", None, "BOB"), ("move", None, "sp2", "ALICE")):
+            with self.subTest(kind=kind):
+                srv = {"id": f"20-{self.port}", "holder": "ALICE", "job": "ALICE", "ssh": "root@192.0.2.10", "port": self.port, "pool": "pool-a"}
+                cfg = {"platform": "https://example.org", "platform_user": "u", "lease_days": 7, "private_pools": ["pool-a"],
+                       "keepalive_cmd": "bash /x/ka.sh", "servers": [srv]}
+                old_row = {"id": "j-old", "taskName": "ALICE", "poolName": "pool-a", "runningCount": 1, "createTime": "2026-11-01 08:00:00"}
+                save_json(F.state_file("op.json"), {"kind": kind, "ids": [srv["id"]], "active": True, "servers": {srv["id"]: {}},
+                                                    "steps": [{"name": n, "state": "wait", "note": None} for n in ("登录", "核对", "停旧", "提交", "善后")]})
+                events: list[str] = []
+                until_polls: list[tuple[str, float]] = []
+                cli = self._make_handoff_cli(events, old_row)
+                hosts_stub = {"holder": Mock(), "add": Mock(), "remove": Mock(), "add_mine": Mock(), "return_mine": Mock()}
+                with patch.object(FO._Run, "human", side_effect=lambda: events.append("human")), \
+                     patch.object(FO, "_until", side_effect=lambda fn, w, ws, p: (until_polls.append((w, p)), _poll_fast(fn, w, ws, p))[1]), \
+                     patch.object(FB, "check", return_value=[{"item": "规格", "ok": True, "note": "sp2，可用"}]), \
+                     patch.object(F, "ka_start", return_value=("ok", "started")), \
+                     patch.object(FO, "person_of", return_value=("ADMIN", None)):
+                    FO.run_swap(cfg, cli, ids=[srv["id"]], kind=kind, person=person, spec=spec,
+                                pace=3, poll=20, ssh_poll=0, probe=lambda _: ("keepalive", ""),
+                                ssh_fn=lambda *a, **k: (0, "", ""), forget_fn=lambda _: None,
+                                tcp=lambda *_: False, hosts=hosts_stub, clear_ovr=lambda *a, **k: (True, ""))
+                self.assertIsNone(FO.op().get("error"), FO.op())
+                i_stop, i_sub = events.index("stop:j-old"), events.index("submit")
+                self.assertEqual(events[i_stop + 1:i_sub], ["roles:j-old"])
+                self.assertIn(f"jobs:{want_job}:pool-a", events[:i_stop])
+                self.assertIn(("停下", FO.FAST_STOP_POLL_S), until_polls)
+
+    def test_fast_submit_capacity_retry_and_hard_trip_invariants(self) -> None:
+        new_row = {"id": "j-retry-ok", "taskName": "ALICE", "poolName": "pool-a", "runningCount": 1, "createTime": "2026-11-06 10:00:02"}
+        base_inv = P.JobInventory(rows=[{"id": "j-old", "taskName": "ALICE", "poolName": "pool-a", "createTime": "2026-11-05 09:00:00"}],
+                                  history_complete=True, pages_read=1)
+        # 1) 首次明确容量拒绝 -> 短窗乐观重试成功：on_before_submit 1 次，on_refused 0 次
+        save_json(F.state_file("op.json"), {"kind": "renew", "ids": ["s1"], "servers": {"s1": {}}, "steps": [{"name": "提交", "state": "run", "note": None}]})
+        cli1, before_cb, refused_cb = Mock(), Mock(), Mock()
+        cli1.submit.side_effect = [P.Refused("资源规格容量已超出可用数量"), {"id": "j-retry-ok"}]
+        cli1.roles.return_value = [{"status": "1", "portMap": {"22": self.port}}]
+        cli1.jobs.return_value = P.JobPage({"workManageVOList": [new_row], "total": 1})
+        got = FO.submit_job(FO._Run(0), cli1, "s1", self.clone, "ALICE", "pool-a", wait_s=5, poll=0,
+                            old_jid="j-old", port=self.port, before_inv=base_inv, retry_capacity_s=0.8,
+                            retry_interval_s=0.0, on_before_submit=before_cb, on_refused=refused_cb)
+        self.assertEqual((got["id"], cli1.submit.call_count, before_cb.call_count, refused_cb.call_count), ("j-retry-ok", 2, 1, 0))
+        self.assertTrue(FO.op()["servers"]["s1"]["up"])
+        # 2) 持续容量拒绝超出短窗重试上限 -> 撤回 submit_sent 与 1 次 on_refused 后上抛 P.Refused
+        save_json(F.state_file("op.json"), {"kind": "renew", "ids": ["s1"], "servers": {"s1": {}}, "steps": [{"name": "提交", "state": "run", "note": None}]})
+        cli_ex, r_ex = Mock(), Mock()
+        cli_ex.submit.side_effect = P.Refused("资源不足")
+        with self.assertRaises(P.Refused):
+            FO.submit_job(FO._Run(0), cli_ex, "s1", self.clone, "ALICE", "pool-a", wait_s=5, poll=0,
+                          old_jid="j-old", port=self.port, before_inv=base_inv, retry_capacity_s=0.8,
+                          retry_interval_s=0.0, on_refused=r_ex)
+        self.assertEqual((cli_ex.submit.call_count, FO.op()["servers"]["s1"]["submit_sent"], r_ex.call_count), (3, False, 1))
+        # 3) 非容量 Refused 与 TransientError 绝不重试；TransientError 必须保留 submit_sent=True 硬熔断
+        for err, want_sent, want_ref in (
+            ([P.Refused("配额已满")], False, 1),
+            ([P.Refused("insufficient permissions")], False, 1),
+            ([P.TransientError("read timed out")], True, 0),
+            ([P.Refused("资源不足"), P.TransientError("connection reset")], True, 0),
+        ):
+            save_json(F.state_file("op.json"), {"kind": "renew", "ids": ["s1"], "servers": {"s1": {}}, "steps": [{"name": "提交", "state": "run", "note": None}]})
+            cli_e, r_cb = Mock(), Mock()
+            cli_e.submit.side_effect = err
+            with self.assertRaises(type(err[-1])):
+                FO.submit_job(FO._Run(0), cli_e, "s1", self.clone, "ALICE", "pool-a", wait_s=5, poll=0,
+                              old_jid="j-old", port=self.port, before_inv=base_inv, retry_capacity_s=0.8,
+                              retry_interval_s=0.0, on_refused=r_cb)
+            self.assertEqual((cli_e.submit.call_count, FO.op()["servers"]["s1"]["submit_sent"], r_cb.call_count),
+                             (len(err), want_sent, want_ref))
+        # 4) 重试前失去主租约：立即中止且撤回 submit_sent 与 on_refused（绝不残留假硬熔断）
+        save_json(F.state_file("op.json"), {"kind": "renew", "ids": ["s1"], "servers": {"s1": {}}, "steps": [{"name": "提交", "state": "run", "note": None}]})
+        cli_ls, r_ls = Mock(), Mock()
+        cli_ls.submit.side_effect = [P.Refused("资源不足"), {"id": "never"}]
+        with patch.object(LS, "primary", side_effect=[True, False]):
+            with self.assertRaisesRegex(P.PlatformError, "提交新作业中止"):
+                FO.submit_job(FO._Run(0), cli_ls, "s1", self.clone, "ALICE", "pool-a", wait_s=5, poll=0,
+                              old_jid="j-old", port=self.port, before_inv=base_inv, retry_capacity_s=0.8,
+                              retry_interval_s=0.0, on_refused=r_ls)
+        self.assertEqual((cli_ls.submit.call_count, FO.op()["servers"]["s1"]["submit_sent"], r_ls.call_count), (1, False, 1))
+
+    def test_pre_sampled_before_inv_preserves_max_before_ts_and_history_complete(self) -> None:
+        save_json(F.state_file("op.json"), {"kind": "renew", "ids": ["s1"], "servers": {"s1": {}}, "steps": [{"name": "提交", "state": "run", "note": None}]})
+        hist = {"id": "j-hist", "taskName": "ALICE", "poolName": "pool-a", "runningCount": 0,
+                "createTime": C.fmt_time(self.now - 100, year=True, sec=True)}
+        # 1) max_before_ts 下界（now - 100 - 60 = now - 160）：更早的 now - 180 候选即使在 submit_t - 300 内也必须拒绝
+        stale_cand = {"id": "j-stale", "taskName": "ALICE", "poolName": "pool-a", "runningCount": 1,
+                      "createTime": C.fmt_time(self.now - 180, year=True, sec=True)}
+        pre_full = P.JobInventory(rows=[hist], history_complete=True, pages_read=1, task_name="ALICE", pool_name="pool-a")
+        cli1 = Mock()
+        cli1.submit.return_value = None
+        cli1.jobs.return_value = P.JobPage({"workManageVOList": [stale_cand, hist], "total": 2})
+        cli1.roles.return_value = [{"status": "1", "portMap": {"22": self.port}}]
+        with self.assertRaisesRegex(P.PlatformError, "还没运行"):
+            FO.submit_job(FO._Run(0), cli1, "s1", self.clone, "ALICE", "pool-a", wait_s=0, poll=0,
+                          old_jid="j-old", port=self.port, before_inv=pre_full)
+        self.assertEqual(cli1.jobs.call_count, 1)  # 仅提交后轮询 1 次，提交前零翻页
+        # 2) history_complete=False 截断语义完整保留：缺 createTime 的运行诱饵在 strict 模式下被拒绝
+        notime = {"id": "j-notime", "taskName": "ALICE", "poolName": "pool-a", "runningCount": 1}
+        pre_trunc = P.JobInventory(rows=[hist], history_complete=False, pages_read=2, task_name="ALICE", pool_name="pool-a")
+        cli2 = Mock()
+        cli2.submit.return_value = None
+        cli2.jobs.return_value = P.JobPage({"workManageVOList": [notime, hist], "total": 2})
+        cli2.roles.return_value = [{"status": "1", "portMap": {"22": self.port}}]
+        with self.assertRaisesRegex(P.PlatformError, "还没运行"):
+            FO.submit_job(FO._Run(0), cli2, "s1", self.clone, "ALICE", "pool-a", wait_s=0, poll=0,
+                          old_jid="j-old", port=self.port, before_inv=pre_trunc)
+        # 3) 预采基线已命中 pool_fallback_used=True 时，提交后轮询直接复用 skip_pool_filter（不再按 pool-a 过滤）
+        pre_fb = P.JobInventory(rows=[hist], history_complete=True, pages_read=1,
+                                task_name="ALICE", pool_name="pool-a", pool_fallback_used=True)
+        fresh = {"id": "j-fresh", "taskName": "ALICE", "poolName": "pool-a", "runningCount": 1,
+                 "createTime": C.fmt_time(self.now + 2, year=True, sec=True)}
+        cli3 = Mock()
+        cli3.submit.return_value = None
+        cli3.jobs.return_value = P.JobPage({"workManageVOList": [fresh, hist], "total": 2})
+        cli3.roles.return_value = [{"status": "1", "portMap": {"22": self.port}}]
+        got = FO.submit_job(FO._Run(0), cli3, "s1", self.clone, "ALICE", "pool-a", wait_s=5, poll=0,
+                            old_jid="j-old", port=self.port, before_inv=pre_fb)
+        self.assertEqual(got["id"], "j-fresh")
+        self.assertEqual(cli3.jobs.call_count, 1)
+        self.assertFalse(cli3.jobs.call_args.kwargs.get("pool_name"))
