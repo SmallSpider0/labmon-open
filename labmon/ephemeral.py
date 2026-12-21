@@ -833,6 +833,8 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
         if DB.row_attempt_id(j):
             row["attempt_id"] = j["attempt_id"]
             row["t0"] = s0
+            if row["t1"] < s0:
+                row["t1"] = e1
         if not with_gpu and j.get("vram_peak") is not None:
             row["vram_peak"] = j["vram_peak"]
         if not with_host and j.get("ram_peak") is not None:
@@ -852,6 +854,15 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
             O._keep_usage(state_dir(), hid, rows, t, u2i, replace_keys=eff_keys)
         elif extra_replace:
             _drop_usage_rows(hid, extra_replace)
+
+
+def _settle_running_usage(rec: dict, running_jobs: list[dict], *, end_ts: float, reason: str, t: float) -> list[dict]:
+    """在剥离或改写终态前，将仍为 running 的任务按停机时刻结转为 failed 并写入 SQLite usage 表（复用 _record_usage）。"""
+    if not running_jobs:
+        return []
+    finalized = [dict(j, status="failed", end_ts=round(end_ts, 3), rc=-1, fail_reason=reason) for j in running_jobs]
+    _record_usage(rec, finalized, t, replace=True)
+    return finalized
 
 
 def _load_all_unlocked() -> list[dict]:
@@ -1861,16 +1872,21 @@ def sync_agent_state(
             elif still_running and released_raw is False:
                 down_reason = "临时主机退出时仍有任务未完成"
                 lost_jobs = [{"id": j["id"], "artifact_dir": j.get("artifact_dir")} for j in still_running]
-                jobs = [
-                    dict(j, status="failed", end_ts=down_at, rc=-1, fail_reason=down_reason)
-                    if j.get("status") == "running" else j
-                    for j in jobs
-                ]
+                usage_rec = dict(rec, gpus=gpus, accel=accel, cu_rate=cu_rate, mem=mem, jobs=jobs)
+                finalized = _settle_running_usage(usage_rec, still_running, end_ts=down_at, reason=down_reason, t=t)
+                fmap = {id(oj): fj for oj, fj in zip(still_running, finalized)}
+                jobs = [fmap.get(id(j), j) for j in jobs]
             else:
                 released = released_raw is not False
                 release_reason = release_reason_raw or ("已正常释放" if released else None)
                 if not released:
                     down_reason = release_reason_raw or "守护进程已退出（未释放计费实例）"
+                if still_running:
+                    usage_rec = dict(rec, gpus=gpus, accel=accel, cu_rate=cu_rate, mem=mem, jobs=jobs)
+                    _settle_running_usage(
+                        usage_rec, still_running, end_ts=down_at,
+                        reason=release_reason or down_reason or "临时主机已关闭", t=t,
+                    )
                 jobs = [j for j in jobs if j.get("status") != "running"]
 
         want_stop = bool(rec.get("want_stop")) and not closing
@@ -2053,6 +2069,8 @@ def _confirm_release_unlocked(hid: str, rec: dict, *, reason: str, t: float) -> 
     """在 ephemeral 锁内把已确认释放的实例落盘为已释放、清理运行态字段、吊销令牌并补记关闭事件。"""
     timing = _AgentTiming(rec, {}, True, 0, t)
     down_at = float(rec["down_at"]) if rec.get("state") == "down" and rec.get("down_at") is not None else t
+    running_jobs = [j for j in (rec.get("jobs") or []) if isinstance(j, dict) and j.get("status") == "running"]
+    _settle_running_usage(rec, running_jobs, end_ts=down_at, reason=reason, t=t)
     clean_jobs = [j for j in (rec.get("jobs") or []) if not (isinstance(j, dict) and j.get("status") == "running")]
     rec.update(
         state="down",
