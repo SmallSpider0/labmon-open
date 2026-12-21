@@ -125,6 +125,9 @@ def scan_import_graphs(root: Path = ROOT) -> tuple[set[Edge], set[Edge]]:
         mod_func: set[str] = set()
 
         def _walk(node: ast.AST, in_func: bool) -> None:
+            # import 是语句，表达式子树内不会再出现导入语句。
+            if isinstance(node, ast.expr):
+                return
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 hits = _resolve_import_node(node, pkg_parts=pkg_parts, known_mods=known_mods, mod=mod)
                 (mod_func if in_func else mod_top).update(hits)

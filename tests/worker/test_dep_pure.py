@@ -14,6 +14,7 @@ from labmon.worker import common as WC
 from labmon.worker import deps as WD
 from labmon.worker import ops as WOPS
 from labmon.worker import pure as P
+from tests import fixtures as FX
 from tests.scenario import World
 from tests.sizes import SmallTest
 
@@ -268,6 +269,7 @@ class DepsBoardWireRegressionTest(SmallTest):
     """线上 deps_board v:1 wire 格式与能力位 DEPS_BOARD_CAP / DEPS_ANY_CAP 逐字节回归。"""
 
     def test_deps_board_v1_wire_format_and_cap_unchanged(self):
+        FX.isolated(self)  # 账号库是否为空影响独立主机可见项目，不能依赖同片其他测试的状态。
         self.assertEqual(WC.DEPS_BOARD_CAP, "deps1")
         self.assertEqual(WC.DEPS_ANY_CAP, "deps2")
         now = 1700000100.0

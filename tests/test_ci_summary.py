@@ -76,28 +76,39 @@ def _write_json(path: Path, data: dict) -> Path:
     return path
 
 
+_STATIC_OK = dict.fromkeys(("flake8", "ruff", "pkg", "pyright", "checkjs"), "success")
+
+
+def _evaluate(**kwargs):
+    kwargs.setdefault("static_result", "success")
+    kwargs.setdefault("static_outcomes", _STATIC_OK)
+    if "large_gate_path" not in kwargs:
+        kwargs["large_gate_path"] = _write_json(kwargs["fast_gate_path"].with_name("large-gate.json"), {"tests_ok": True})
+    return CS.evaluate_and_summarize(**kwargs)
+
+
 class CiSummarySmallTest(SmallTest):
     """验证 tools/ci_summary.py 的门控标记、合并摘要、真实上游集成、失败拦截、零漏跑断言与测试/源码比统计。"""
 
     def test_write_fast_gate_strict_outcomes(self) -> None:
         cases = [
-            ("all_ok", "success", "success", "success", {"flake8_ok": True, "tests_ok": True, "sim_ok": True}),
-            ("flake8_fail", "failure", "skipped", "skipped", {"flake8_ok": False, "tests_ok": False, "sim_ok": False}),
-            ("tests_fail", "success", "failure", "skipped", {"flake8_ok": True, "tests_ok": False, "sim_ok": False}),
-            ("sim_fail", "success", "success", "failure", {"flake8_ok": True, "tests_ok": True, "sim_ok": False}),
-            ("cancelled", "success", "cancelled", "skipped", {"flake8_ok": True, "tests_ok": False, "sim_ok": False}),
+            ("all_ok", "success", "success", {"tests_ok": True, "sim_ok": True}),
+            ("both_skipped", "skipped", "skipped", {"tests_ok": False, "sim_ok": False}),
+            ("tests_fail", "failure", "skipped", {"tests_ok": False, "sim_ok": False}),
+            ("sim_fail", "success", "failure", {"tests_ok": True, "sim_ok": False}),
+            ("cancelled", "cancelled", "skipped", {"tests_ok": False, "sim_ok": False}),
         ]
         with tempfile.TemporaryDirectory() as td:
-            for name, flk, tst, sim, expected in cases:
+            for name, tst, sim, expected in cases:
                 with self.subTest(case=name):
                     out = Path(td) / f"{name}.json"
-                    got = CS.write_fast_gate(out, flake8_outcome=flk, tests_outcome=tst, sim_outcome=sim)
+                    got = CS.write_test_gate(out, tests=tst, sim=sim)
                     self.assertEqual(got, expected)
                     raw = out.read_bytes()
                     self.assertNotIn(b"\r\n", raw)
                     self.assertEqual(json.loads(raw.decode("utf-8")), expected)
 
-    def test_merge_and_summary_happy_path_and_matrix_isolation(self) -> None:
+    def test_merge_and_summary_happy_path_and_matrix_failure(self) -> None:
         fast_recs = [
             {"id": "tests.t1.T.test_s", "size": "small", "duration_s": 0.15, "status": "passed"},
             {"id": "tests.t2.T.test_m", "size": "medium", "duration_s": 2.40, "status": "passed"},
@@ -109,14 +120,25 @@ class CiSummarySmallTest(SmallTest):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             f_rep = _write_json(root / "fast.json", _make_report(filtered_out=2, records=fast_recs, duration_s=2.6))
-            f_gate = _write_json(root / "gate.json", {"flake8_ok": True, "tests_ok": True, "sim_ok": True})
+            f_gate = _write_json(root / "gate.json", {"tests_ok": True, "sim_ok": True})
             l_rep = _write_json(root / "large.json", _make_report(size_spec="large", filtered_out=2, records=large_recs, duration_s=5.5))
             summary_out = root / "summary.md"
 
-            # 即使其它 Python 版本在 matrix 中失败导致 fast_result='failure'，本版本自身产物全绿仍应通过
-            rc, md, errs = CS.evaluate_and_summarize(
+            # 任一矩阵失败时，即使当前版本产物全绿也不能放行。
+            for key in ("static_result", "fast_result", "large_result"):
+                for result in ("failure", "cancelled", "skipped", ""):
+                    states = dict(static_result="success", fast_result="success", large_result="success")
+                    states[key] = result
+                    with self.subTest(key=key, result=result):
+                        rc, md, errs = _evaluate(
+                            python_version="3.11", fast_report_path=f_rep, fast_gate_path=f_gate,
+                            large_report_path=l_rep, **states,
+                        )
+                        self.assertEqual(rc, 1)
+                        self.assertIn("状态异常", md)
+            rc, md, errs = _evaluate(
                 python_version="3.11",
-                fast_result="failure",
+                fast_result="success",
                 large_result="success",
                 fast_report_path=f_rep,
                 fast_gate_path=f_gate,
@@ -173,7 +195,7 @@ class CiSummarySmallTest(SmallTest):
                 targets=[str(mod_file)], size="large", include_unclassified=True, slowest=0,
                 report_path=l_path, verbosity=0, stream=io.StringIO(),
             )
-            CS.write_fast_gate(g_path, flake8_outcome="success", tests_outcome="success", sim_outcome="success")
+            CS.write_test_gate(g_path, tests="success", sim="success")
 
             self.assertEqual((rc_f, rc_l), (0, 0))
             self.assertEqual((f_rep["discovered_total"], f_rep["selected_total"], f_rep["filtered_out"], f_rep["total"]), (7, 3, 4, 3))
@@ -181,7 +203,7 @@ class CiSummarySmallTest(SmallTest):
             self.assertEqual((l_rep["discovered_total"], l_rep["selected_total"], l_rep["filtered_out"], l_rep["total"]), (7, 4, 3, 2))
             self.assertEqual(l_rep["skipped"], 1)
 
-            rc, md, errs = CS.evaluate_and_summarize(
+            rc, md, errs = _evaluate(
                 python_version="3.11", fast_result="success", large_result="success",
                 fast_report_path=f_path, fast_gate_path=g_path, large_report_path=l_path,
             )
@@ -193,7 +215,7 @@ class CiSummarySmallTest(SmallTest):
     def test_gate_failures_return_nonzero(self) -> None:
         base_fast = _make_report(filtered_out=1, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}])
         base_large = _make_report(size_spec="large", filtered_out=1, records=[{"id": "b.test_2", "size": "large", "duration_s": 0.5, "status": "passed"}])
-        base_gate = {"flake8_ok": True, "tests_ok": True, "sim_ok": True}
+        base_gate = {"tests_ok": True, "sim_ok": True}
         cases = [
             ("fast_cancelled", "cancelled", "success", base_fast, base_gate, base_large, "tests-fast 状态异常"),
             ("large_cancelled", "success", "cancelled", base_fast, base_gate, base_large, "tests-large 状态异常"),
@@ -202,10 +224,8 @@ class CiSummarySmallTest(SmallTest):
             ("missing_fast_report", "failure", "success", None, base_gate, base_large, "缺少 tests-fast 报告"),
             ("missing_large_report", "success", "failure", base_fast, base_gate, None, "缺少 tests-large 报告"),
             ("missing_gate", "failure", "success", base_fast, None, base_large, "缺少 tests-fast 门控标记"),
-            ("flake8_failed", "failure", "success", base_fast, {**base_gate, "flake8_ok": False}, base_large, "flake8 检查未通过"),
-            ("ruff_failed", "failure", "success", base_fast, {**base_gate, "ruff_ok": False}, base_large, "ruff 检查未通过"),
-            ("pkg_failed", "failure", "success", base_fast, {**base_gate, "pkg_ok": False}, base_large, "安装包导入校验未通过"),
-            ("pyright_failed", "failure", "success", base_fast, {**base_gate, "pyright_ok": False}, base_large, "pyright 零新增类型门禁未通过"),
+            ("fast_missing", "success", "success", base_fast, {"sim_ok": True}, base_large, "small,medium 测试步骤未通过"),
+            ("sim_missing", "success", "success", base_fast, {"tests_ok": True}, base_large, "sim（20 种子不变量模拟）未通过"),
             ("sim_failed", "failure", "success", base_fast, {**base_gate, "sim_ok": False}, base_large, "sim（20 种子不变量模拟）未通过"),
         ]
         with tempfile.TemporaryDirectory() as td:
@@ -215,7 +235,7 @@ class CiSummarySmallTest(SmallTest):
                     p_f = _write_json(sub / "f.json", frep) if frep is not None else sub / "missing_f.json"
                     p_g = _write_json(sub / "g.json", fgate) if fgate is not None else sub / "missing_g.json"
                     p_l = _write_json(sub / "l.json", lrep) if lrep is not None else sub / "missing_l.json"
-                    rc, md, errs = CS.evaluate_and_summarize(
+                    rc, md, errs = _evaluate(
                         python_version="3.12", fast_result=fr, large_result=lr,
                         fast_report_path=p_f, fast_gate_path=p_g, large_report_path=p_l,
                     )
@@ -242,9 +262,9 @@ class CiSummarySmallTest(SmallTest):
                 with self.subTest(case=name):
                     sub = Path(td) / name
                     p_f = _write_json(sub / "f.json", frep)
-                    p_g = _write_json(sub / "g.json", {"flake8_ok": True, "tests_ok": True, "sim_ok": True})
+                    p_g = _write_json(sub / "g.json", {"tests_ok": True, "sim_ok": True})
                     p_l = _write_json(sub / "l.json", lrep)
-                    rc, _md, errs = CS.evaluate_and_summarize(
+                    rc, _md, errs = _evaluate(
                         python_version="3.13", fast_result="success", large_result="success",
                         fast_report_path=p_f, fast_gate_path=p_g, large_report_path=p_l,
                     )
@@ -267,10 +287,10 @@ class CiSummarySmallTest(SmallTest):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             p_f = _write_json(root / "f.json", _make_report(filtered_out=1, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}]))
-            p_g = _write_json(root / "g.json", {"flake8_ok": True, "tests_ok": True, "sim_ok": True})
+            p_g = _write_json(root / "g.json", {"tests_ok": True, "sim_ok": True})
             p_l = _write_json(root / "l.json", _make_report(filtered_out=1, records=[{"id": "b.test_2", "size": "large", "duration_s": 0.2, "status": "passed"}]))
             with mock.patch.object(CS, "_run_git_numstat", return_value=("10\t0\tlabmon/x.py\n35\t0\ttests/test_x.py\n", None)):
-                rc, md, errs = CS.evaluate_and_summarize(
+                rc, md, errs = _evaluate(
                     python_version="3.11", fast_result="success", large_result="success",
                     fast_report_path=p_f, fast_gate_path=p_g, large_report_path=p_l, diff_base="abc123",
                 )
@@ -278,7 +298,7 @@ class CiSummarySmallTest(SmallTest):
             self.assertIn("3.50x", md)
             self.assertIn("比值超过 2x", md)
             with mock.patch.object(CS, "_run_git_numstat", return_value=(None, "bad revision")):
-                rc2, md2, errs2 = CS.evaluate_and_summarize(
+                rc2, md2, errs2 = _evaluate(
                     python_version="3.11", fast_result="success", large_result="success",
                     fast_report_path=p_f, fast_gate_path=p_g, large_report_path=p_l, diff_base="abc123",
                 )
@@ -311,11 +331,11 @@ class CiSummarySmallTest(SmallTest):
             root = Path(td)
             fast = _write_json(root / "fast.json", _make_report())
             large = _write_json(root / "large.json", _make_report(selected_ids=["c", "d"]))
-            gate = _write_json(root / "gate.json", {"flake8_ok": True, "sim_ok": True})
+            gate = _write_json(root / "gate.json", {"tests_ok": True, "sim_ok": True})
             for paths, expected in cases:
                 diff = "".join(f"0\t1\t{path}\n" for path in paths)
                 with self.subTest(paths=paths), mock.patch.object(CS, "_run_git_numstat", return_value=(diff, None)):
-                    rc, md, errors = CS.evaluate_and_summarize(
+                    rc, md, errors = _evaluate(
                         python_version="3.11", fast_result="success", large_result="success",
                         fast_report_path=fast, fast_gate_path=gate, large_report_path=large, diff_base="abc123",
                     )
@@ -330,10 +350,10 @@ class CiSummarySmallTest(SmallTest):
     def test_missing_git_skips_help_reminders(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.object(CS.subprocess, "run", side_effect=FileNotFoundError):
             root = Path(td)
-            rc, md, errors = CS.evaluate_and_summarize(
+            rc, md, errors = _evaluate(
                 python_version="3.11", fast_result="success", large_result="success", diff_base="abc123",
                 fast_report_path=_write_json(root / "fast.json", _make_report()),
-                fast_gate_path=_write_json(root / "gate.json", {"flake8_ok": True, "sim_ok": True}),
+                fast_gate_path=_write_json(root / "gate.json", {"tests_ok": True, "sim_ok": True}),
                 large_report_path=_write_json(root / "large.json", _make_report(selected_ids=["c", "d"])),
             )
             self.assertEqual((rc, errors), (0, []))
@@ -348,24 +368,22 @@ class CiSummarySmallTest(SmallTest):
             with contextlib.redirect_stdout(io.StringIO()):
                 rc_f = CS.main([
                     "write-fast-gate", "--output", str(gate_p),
-                    "--flake8-outcome", "success", "--ruff-outcome", "success",
-                    "--pkg-outcome", "success", "--pyright-outcome", "success",
                     "--tests-outcome", "success", "--sim-outcome", "success",
                 ])
                 rc_l = CS.main([
                     "write-large-gate", "--output", str(lgate_p),
-                    "--tests-outcome", "success", "--checkjs-outcome", "success",
+                    "--tests-outcome", "success",
                 ])
             self.assertEqual((rc_f, rc_l), (0, 0))
-            self.assertTrue(json.loads(gate_p.read_text(encoding="utf-8"))["pyright_ok"])
-            self.assertTrue(json.loads(lgate_p.read_text(encoding="utf-8"))["checkjs_ok"])
+            self.assertTrue(json.loads(gate_p.read_text(encoding="utf-8"))["sim_ok"])
+            self.assertTrue(json.loads(lgate_p.read_text(encoding="utf-8"))["tests_ok"])
 
             p_f = _write_json(root / "f.json", _make_report(filtered_out=1, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}]))
             p_l = _write_json(root / "l.json", _make_report(size_spec="large", filtered_out=1, records=[{"id": "b.test_2", "size": "large", "duration_s": 0.2, "status": "passed"}]))
-            rc_s, md_s, errs_s = CS.evaluate_and_summarize(
+            rc_s, md_s, errs_s = _evaluate(
                 python_version="3.11", fast_result="success", large_result="success",
                 fast_report_path=p_f, fast_gate_path=gate_p, large_report_path=p_l,
-                large_gate_path=lgate_p, require_type_gates=True,
+                large_gate_path=lgate_p,
             )
             self.assertEqual((rc_s, errs_s), (0, []))
             self.assertIn("pyright=PASS", md_s)
@@ -375,50 +393,77 @@ class CiSummarySmallTest(SmallTest):
         self.assertNotIn("pyright-trial", text)
         for needle in (
             "name: checks", "tests-fast:", "tests-large:", "  tests:", "  worker-py38:",
-            'python-version: ["3.11", "3.12", "3.13"]', "--size small,medium",
+            'python-version: ["3.11", "3.12", "3.13"]', "--size small,medium --workers 2",
             "ruff check labmon tools", "ruff check --target-version py38 --select F",
             "tools/check_installed_pkg.py", "pyright==1.1.414", "tools/type_gate.py pyright",
             "typescript@7.0.2", "tools/type_gate.py checkjs", "LABMON_REQUIRE_TSC",
-            "tools/ci_summary.py write-large-gate", "--large-gate", "--require-type-gates",
+            "tools/ci_summary.py write-large-gate", "--large-gate", "--static-outcomes", "LABMON_REQUIRE_PYRIGHT",
             "tools/py38_smoke.py", "tests/run.py sim --seeds 20 --steps 8",
             "--size large --include-unclassified --workers 2", "include-hidden-files: true",
-            "needs: [tests-fast, tests-large]", "tools/ci_summary.py summarize",
+            "needs: [static-gates, tests-fast, tests-large]", "tools/ci_summary.py summarize",
         ):
             self.assertIn(needle, text, f"checks.yml 缺少关键配置：{needle}")
 
-    def test_type_gates_block_failure_and_missing_when_required(self) -> None:
-        base_f = _make_report(filtered_out=1, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}])
-        base_l = _make_report(size_spec="large", filtered_out=1, records=[{"id": "b.test_2", "size": "large", "duration_s": 0.2, "status": "passed"}])
-        ok_fg = {"flake8_ok": True, "tests_ok": True, "sim_ok": True, "pyright_ok": True}
-        ok_lg = {"tests_ok": True, "checkjs_ok": True}
-        cases = [
-            ("pyright_fail", {**ok_fg, "pyright_ok": False}, ok_lg, True, "pyright 零新增类型门禁未通过"),
-            ("checkjs_fail", ok_fg, {**ok_lg, "checkjs_ok": False}, True, "前端 checkJs 零报错门禁未通过"),
-            ("large_tests_fail", ok_fg, {"tests_ok": False, "checkjs_ok": True}, True, "tests-large 的 large 测试步骤未通过"),
-            ("missing_pyright_req", {"flake8_ok": True, "tests_ok": True, "sim_ok": True}, ok_lg, True, "缺少必填的 pyright 门控标记"),
-            ("missing_checkjs_req", ok_fg, {"tests_ok": True}, True, "缺少必填的前端 checkJs 门控标记"),
-            ("missing_lgate_file", ok_fg, None, True, "缺少 tests-large 门控标记"),
-        ]
+        static, matrix = text.split("  tests-fast:")
+        self.assertIn("  static-gates:", static)
+        self.assertIn("toJSON(needs.static-gates.outputs)", matrix)
+        for cmd in ("tools/type_gate.py checkjs", "tools/type_gate.py pyright", "ruff check", "tools/check_installed_pkg.py", "-m flake8"):
+            self.assertIn(cmd, static)
+            self.assertNotIn(cmd, matrix)
+        self.assertIn("typescript@7.0.2", matrix)
+        self.assertEqual(matrix.count('python-version: ["3.11", "3.12", "3.13"]'), 3)
+
+    def test_summary_cli_requires_all_static_outcomes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            for name, fg, lg, req, expect in cases:
-                with self.subTest(case=name):
-                    sub = Path(td) / name
-                    pf = _write_json(sub / "f.json", base_f)
-                    pl = _write_json(sub / "l.json", base_l)
-                    pfg = _write_json(sub / "fg.json", fg)
-                    plg = _write_json(sub / "lg.json", lg) if lg is not None else sub / "missing_lg.json"
-                    rc, md, errs = CS.evaluate_and_summarize(
-                        python_version="3.11", fast_result="success", large_result="success",
-                        fast_report_path=pf, fast_gate_path=pfg, large_report_path=pl,
-                        large_gate_path=plg, require_type_gates=req,
-                    )
-                    self.assertEqual(rc, 1)
-                    self.assertIn("FAIL", md)
-                    self.assertTrue(any(expect in e for e in errs), f"未命中 {expect!r}：{errs}")
+            root = Path(td)
+            args = [
+                "summarize", "--python-version", "3.12",
+                "--static-result", "success", "--fast-result", "success", "--large-result", "success",
+                "--fast-report", str(_write_json(root / "fast", _make_report())),
+                "--large-report", str(_write_json(root / "large", _make_report(selected_ids=["c", "d"]))),
+                "--fast-gate", str(_write_json(root / "fg", {"tests_ok": True, "sim_ok": True})),
+                "--large-gate", str(_write_json(root / "lg", {"tests_ok": True})),
+            ]
+            for payload, expected in ((json.dumps(_STATIC_OK), 0), ("", 1), ("{}", 1), ("null", 1)):
+                out = io.StringIO()
+                with self.subTest(payload=payload), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(CS.main([*args, "--static-outcomes", payload]), expected)
+                    for key in ("flake8", "ruff", "pkg-install", "pyright", "checkJs"):
+                        self.assertIn(key + ("=FAIL" if expected else "=PASS"), out.getvalue())
+
+    def test_type_gates_block_failure_and_missing_when_required(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            args = dict(
+                python_version="3.13", fast_result="success", large_result="success",
+                fast_report_path=_write_json(root / "f.json", _make_report()),
+                large_report_path=_write_json(root / "l.json", _make_report(selected_ids=["c", "d"])),
+                fast_gate_path=_write_json(root / "fg.json", {"tests_ok": True, "sim_ok": True}),
+            )
+            for key, label in (
+                ("flake8", "flake8 检查"), ("ruff", "ruff 检查"), ("pkg", "安装包导入校验"),
+                ("pyright", "pyright 零新增类型门禁"), ("checkjs", "前端 checkJs 零报错门禁"),
+            ):
+                for result in ("failure", "skipped", "cancelled", None):
+                    outcomes = _STATIC_OK.copy()
+                    if result is None:
+                        del outcomes[key]
+                    else:
+                        outcomes[key] = result
+                    with self.subTest(key=key, result=result):
+                        rc, md, errs = _evaluate(**args, static_outcomes=outcomes)
+                        self.assertEqual(rc, 1)
+                        self.assertIn(label + "未通过", md)
+                        self.assertIn("FAIL", md)
+            for gate in (None, {}, {"tests_ok": False}, {"tests_ok": 1}):
+                path = root / "missing.json" if gate is None else _write_json(root / "lg.json", gate)
+                rc, md, errs = _evaluate(**args, large_gate_path=path)
+                self.assertEqual(rc, 1)
+                self.assertIn("缺少 tests-large 门控标记" if gate is None else "tests-large 的 large 测试步骤未通过", md)
 
     def test_parallel_shard_failures_block_ci_summary_gate(self) -> None:
         base_fast = _make_report(filtered_out=2, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}])
-        base_gate = {"flake8_ok": True, "tests_ok": True, "sim_ok": True}
+        base_gate = {"tests_ok": True, "sim_ok": True}
         # 使用真实上游 _aggregate_parallel_report 产出健康并行报告，再逐字段破坏验证
         shard_res = [
             test_runner._make_shard_result(
@@ -455,7 +500,7 @@ class CiSummarySmallTest(SmallTest):
                     p_f = _write_json(sub / "f.json", base_fast)
                     p_g = _write_json(sub / "g.json", base_gate)
                     p_l = _write_json(sub / "l.json", lrep)
-                    rc, md, errs = CS.evaluate_and_summarize(
+                    rc, md, errs = _evaluate(
                         python_version="3.11", fast_result="success", large_result="success",
                         fast_report_path=p_f, fast_gate_path=p_g, large_report_path=p_l,
                     )

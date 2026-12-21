@@ -263,6 +263,7 @@ class TestZipappStripSource(SmallTest):
 
 class TestZipappBundleFullAudit(MediumTest):
     """1c. 全包 20 文件校验：from_committed=False/True 一致性、py38 语法、定义与实测 Traceback 行号 100% 一致（#958）。"""
+    TEST_DEADLINE_S = 30.0
 
     def test_zipapp_all_entries_lineno_traceback_and_committed_path(self):
         W._ZIPAPP_CACHE.clear()

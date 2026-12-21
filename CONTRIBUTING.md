@@ -23,7 +23,7 @@
 
 ### 环境要求
 
-- **Python ≥ 3.11**（本机看板与测试用到内置 `tomllib`，无第三方运行时依赖；CI 在 Python `3.11` / `3.12` / `3.13` 上按尺寸并行运行 `tests-fast` + `tests-large` 并经 `tests` 汇总门控）
+- **Python ≥ 3.11**（本机看板与测试用到内置 `tomllib`，无第三方运行时依赖；CI 在 Python `3.11` / `3.12` / `3.13` 上并行运行 `tests-fast` 与 `tests-large`，由 `tests` 汇总两路测试及共用的 `static-gates`）
 - **Node.js**（`tests.test_pages` 在 node DOM 桩中渲染页面，CI 使用 Node 22；未安装 node 时页面测试组会跳过）
 - **`flake8`**（用于检查 F 类静态错误）
 - **Python 3.8 语法兼容**：若改动了服务器端脚本或共享底层模块（`labmon/labmon_worker.py`、`labmon/labmon_ephemeral.py`、`labmon/labmon_agent.py`、`labmon/worker/*.py`、`labmon/probe.py`、`labmon/state.py`），须保持 Python 3.8 标准库兼容（避开 `match`、导入时求值的 `list[str]` 注解、`str.removeprefix` 等 3.9+ 特性）
@@ -39,7 +39,7 @@ python3 -m pip install flake8
 python3 -m flake8 --select=F --max-line-length=200 labmon tools
 
 # 3. 离线测试与开 PR 前一键预检（tests/run.py 自动隔离 LABMON_STATE / 空 LABMON_HOSTS / 禁通知与钥匙串）
-python3 tests/run.py pre-pr                     # 提 PR / 推提交前一键预检（空白检查 + 全套棘轮 + flake8 + 类型门禁 + py38_smoke + 快测）
+python3 tests/run.py pre-pr                     # 提 PR / 推提交前一键预检（先查空白，再并行跑棘轮、flake8、类型和 py38_smoke，最后跑快测）
 python3 tests/run.py --size small,medium        # 日常快跑
 python3 tests/run.py --size all --slowest 20    # 全量离线回归
 python3 tests/run.py sim --seeds 20 --steps 8   # 确定性多机调度不变量模拟

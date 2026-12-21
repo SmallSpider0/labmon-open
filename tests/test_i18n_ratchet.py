@@ -3,6 +3,7 @@
 迁移后运行 python3.11 -m tests.test_i18n_ratchet --update 并核对差异。
 更新只下调已有文件的预算，删除已移除的文件。新文件一律从零开始。
 """
+import ast
 import json
 import re
 import sys
@@ -28,7 +29,6 @@ _SAFE_NOTICE_HELPERS = frozenset({
 
 
 def _has_zh_literal(node):
-    import ast
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return bool(HAN.search(node.value))
     if isinstance(node, ast.JoinedStr):
@@ -37,7 +37,6 @@ def _has_zh_literal(node):
 
 
 def _expr_has_raw_zh(node):
-    import ast
     if _has_zh_literal(node):
         return True
     if isinstance(node, ast.Call):
@@ -56,14 +55,13 @@ def _expr_has_raw_zh(node):
 
 
 def py_notice_zh_hits():
-    import ast
     counts = {}
     needles = (*_NOTICE_SINKS, *_NOTICE_CTORS, *_MSG_LISTS)
-    for path, rel in _repo_scan.iter_files(ROOT, "labmon", (".py",)):
-        text = path.read_text(encoding="utf-8")
+    for _, rel in _repo_scan.iter_files(ROOT, "labmon", (".py",)):
+        text = _repo_scan.read_text(ROOT, rel)
         if not any(tok in text for tok in needles):
             continue
-        tree = ast.parse(text, filename=rel)
+        tree = _repo_scan.parse_ast(ROOT, rel)
         hit = 0
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
