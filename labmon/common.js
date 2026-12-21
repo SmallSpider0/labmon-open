@@ -1686,6 +1686,33 @@ function colabExpireFor(c, nowSec) {
   }
   return c.pre_open !== false ? colabExpireInfo(c.expire_at, nowSec) : null;
 }
+// Colab CU 唯一格式化函数：0 显示 0.0，|v|>=1 保留 1 位小数，0<|v|<1 保留 2–4 位小数并去尾零（防短任务被抹成 0.0）
+/**
+ * @param {number | string | null | undefined} v
+ * @returns {string}
+ */
+function fmtCu(v) {
+  if (v == null || v === "") return "—";
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "—";
+  if (Math.abs(n) < 0.00005) return "0.0";
+  if (Math.abs(n) >= 1) return n.toFixed(1);
+  const s = n.toFixed(4);
+  if (Math.abs(Number(s)) >= 1) return Number(s).toFixed(1);
+  return s.replace(/(\.\d{2}\d*?)0+$/, "$1");
+}
+/**
+ * 悬停提示用的完整 4 位小数 CU 文本。
+ * @param {number | string | null | undefined} v
+ * @returns {string}
+ */
+function fmtCuFull(v) {
+  if (v == null || v === "") return "—";
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "—";
+  if (Math.abs(n) < 0.00005) return "0.0000";
+  return n.toFixed(4);
+}
 // 个人 Colab 额度摘要项（唯一实现，#364、#520）：总览摘要条与「我的 Colab」抽屉/子页共用，避免重复拼接
 function colabStatItems(c, nowSec) {
   if (!c) return [];

@@ -1720,7 +1720,8 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         self.assertAlmostEqual(led["by_kind"]["pool_idle"], 7.5, places=3)
         self.assertAlmostEqual(led["by_kind"]["external"], 0.0, places=3)
         self.assertAlmostEqual(led["by_user"]["bob"]["pool_job"], 2.5, places=3)
-        self.assertAlmostEqual(led["by_user"]["alice"]["pool_idle"], 7.5, places=3)
+        self.assertAlmostEqual(led["by_user"]["bob"]["pool_idle"], 7.5, places=3)
+        self.assertNotIn("alice", led["by_user"])
         # 关闭 vm-tail 并验证同 host_id 换新 instance_id 跑池主个人手动任务仍独立归 personal，不被旧实例区间吞并
         EP.push({"host_id": "vm-tail", "instance_id": "inst-1", "project": "proj-b", "closing": True, "released": True},
                 who="bob", who_role="user", t=T0 + 3600)
