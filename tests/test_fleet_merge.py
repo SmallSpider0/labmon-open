@@ -374,6 +374,80 @@ class MergeFastExecutionTest(MediumTest):
         start_w.assert_called_once_with("mine-2g")
         self.assertEqual({c.args[0] for c in hosts_stub["remove"].call_args_list}, set(ids))
 
+    def test_merge_keep_primary_record_when_keepalive_fails_after_adopt(self) -> None:
+        cfg, p1, p2 = _seed_merge_env(self.now)
+        ids = [f"10-{p1}", f"10-{p2}"]
+        self._init_op(ids)
+        events: list[str] = []
+        cli, _ = self._make_cli(p1, p2, events, submit_effects=[{"id": "j-new-2g"}])
+        hosts_stub = {"holder": Mock(), "add": Mock(), "remove": Mock(), "add_mine": Mock(), "return_mine": Mock()}
+        with patch.object(FO, "_until", side_effect=_poll_fast), \
+             patch.object(FB, "check", return_value=[{"item": "规格", "ok": True, "note": "Node-A，可用"}]) as chk_mock, \
+             patch.object(FO, "keepalive", side_effect=P.PlatformError("ssh timeout")), \
+             patch.object(FO, "person_of", return_value=("ADMIN", None)):
+            FO.run_merge(cfg, cli, ids=ids, pace=0, poll=0, fast=0, retry_interval_s=0.0, ssh_poll=0,
+                         probe=lambda _: ("keepalive", ""), ssh_fn=lambda *a, **k: (0, "", ""),
+                         forget_fn=lambda _: None, tcp=lambda *_: False, hosts=hosts_stub,
+                         clear_ovr=lambda *a, **k: (True, ""))
+        self.assertIn("ssh timeout", str(FO.op().get("error")))
+        chk_mock.assert_called_once()
+        self.assertEqual(chk_mock.call_args.kwargs.get("freed_gpus"), 2)
+        hosts_stub["remove"].assert_called_once_with(ids[1])
+        boot_rec = FO.boot()[ids[0]]
+        self.assertEqual(boot_rec["job_id"], "j-new-2g")
+        self.assertNotIn("dropped", boot_rec)
+
+    def test_swap_move_keep_host_record_when_keepalive_fails_after_adopt(self) -> None:
+        cfg, p1, _ = _seed_merge_env(self.now)
+        id1 = f"10-{p1}"
+        cfg["servers"] = [cfg["servers"][0]]
+        save_json(F.state_file("op.json"), {
+            "kind": "move", "ids": [id1], "active": True, "servers": {id1: {}},
+            "steps": [{"name": n, "state": "wait", "note": None} for n in ("登录", "核对", "停旧", "提交", "善后")],
+        })
+        events: list[str] = []
+        cli, _ = self._make_cli(p1, p1 + 1, events, submit_effects=[{"id": "j-new-move"}])
+        hosts_stub = {"holder": Mock(), "add": Mock(), "remove": Mock(), "add_mine": Mock(), "return_mine": Mock()}
+        with patch.object(FO, "_until", side_effect=_poll_fast), \
+             patch.object(FB, "check", return_value=[{"item": "规格", "ok": True, "note": "Node-A，可用"}]), \
+             patch.object(FO, "keepalive", side_effect=P.PlatformError("ssh timeout")), \
+             patch.object(FO, "person_of", return_value=("ADMIN", None)):
+            FO.run_swap(cfg, cli, ids=[id1], kind="move", spec="sp-node2", pace=0, poll=0, fast=0, ssh_poll=0,
+                        probe=lambda _: ("keepalive", ""), ssh_fn=lambda *a, **k: (0, "", ""),
+                        forget_fn=lambda _: None, tcp=lambda *_: False, hosts=hosts_stub,
+                        clear_ovr=lambda *a, **k: (True, ""))
+        self.assertIn("ssh timeout", str(FO.op().get("error")))
+        hosts_stub["remove"].assert_not_called()
+        boot_rec = FO.boot()[id1]
+        self.assertEqual(boot_rec["job_id"], "j-new-move")
+        self.assertNotIn("dropped", boot_rec)
+
+    def test_merge_aborts_before_stop_when_secondary_clone_mismatches(self) -> None:
+        cases = (
+            ("spec_mismatch", _make_clone("BOB", P.PORTS[0] + 2, "sp-node2", 1), "与目标节点"),
+            ("spec_missing", _make_clone("BOB", P.PORTS[0] + 2, "", 1), "缺少物理节点规格"),
+            ("pool_mismatch", {**_make_clone("BOB", P.PORTS[0] + 2, "sp-node1", 1), "poolId": "p2"}, "所属池"),
+        )
+        for label, bad_clone, want_msg in cases:
+            with self.subTest(case=label):
+                cfg, p1, p2 = _seed_merge_env(self.now)
+                ids = [f"10-{p1}", f"10-{p2}"]
+                self._init_op(ids)
+                events: list[str] = []
+                cli, payloads = self._make_cli(p1, p2, events, submit_effects=[{"id": "never"}])
+                orig_clone = cli.clone
+                cli.clone = lambda jid, _orig=orig_clone, _bc=bad_clone: copy.deepcopy(_bc) if jid == "j-2" else _orig(jid)
+                hosts_stub = {"holder": Mock(), "add": Mock(), "remove": Mock(), "add_mine": Mock(), "return_mine": Mock()}
+                with patch.object(FB, "check", side_effect=AssertionError("should abort before FB.check")), \
+                     patch.object(FO, "person_of", return_value=("ADMIN", None)):
+                    FO.run_merge(cfg, cli, ids=ids, pace=0, poll=0, fast=0, probe=lambda _: ("keepalive", ""),
+                                 ssh_fn=lambda *a, **k: (0, "", ""), forget_fn=lambda _: None,
+                                 tcp=lambda *_: False, hosts=hosts_stub, clear_ovr=lambda *a, **k: (True, ""))
+                self.assertIn(want_msg, str(FO.op().get("error")))
+                self.assertFalse(any(e.startswith(("stop:", "submit:")) for e in events))
+                self.assertEqual(payloads, [])
+                hosts_stub["remove"].assert_not_called()
+
 
 class MergeRoutesAndI18nTest(MediumTest):
     """HTTP 路由鉴权、备节点拦截与双语错误翻译。"""

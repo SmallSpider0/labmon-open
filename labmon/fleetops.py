@@ -4625,7 +4625,8 @@ def migrate_off(t: float | None = None) -> None:
 
 
 def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[dict], plan: dict, nj: dict, name: str, hosts: dict, t1: float, to_me: bool, *,
-           merged_from: Sequence[str] | None = None, target_gpus: int | None = None, fallback_reason: str | None = None) -> tuple[dict, dict]:
+           merged_from: Sequence[str] | None = None, target_gpus: int | None = None, fallback_reason: str | None = None,
+           on_adopted: Callable[[str], None] | None = None) -> tuple[dict, dict]:
     """新作业已在运行：读它的详情定下 ssh 目标与端口、这台的 id，改主机清单（换人改 holder，开新的加一块；换给自己就把这台移成自用主机），
     写开机参数，记 fleet_boot，连接信息写进 op.json。返回 (新服务器, 连接信息)。"""
     pl = plan["pool"]
@@ -4673,6 +4674,8 @@ def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[d
                  clone_t=round(t1), src={"swap": "换人", "move": "换节点", "open": "开机", "merge": "合并多卡"}[kind], t=round(t1))
         return previous
     previous = F.edit_state("boot.json", upd)
+    if on_adopted is not None:
+        on_adopted(nsid)
     if kind == "open":
         FG.refresh_source_job_id(dict(new, mine=to_me), P.job_id(nj), old_jid=previous, now=t1)
     if not to_me:
@@ -4759,7 +4762,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
     if name and kind != "off":
         name = FB.roster_name(F.registered_people(), name) or name
     r = _Run(pace)
-    stopped, touched = False, []                                               # 旧作业停了；_adopt 已改过主机清单（改 holder、加新的、删旧的）：出错时据此决定删不删旧登记
+    stopped, touched, adopted_sids = False, [], set()                          # 旧作业停了；_adopt 已改过主机清单或已完成 boot.json 接管（沿用同 id 同持有人时 touched 可能为空）
 
     def track(f: Callable[[Unpack[_Args]], _T]) -> Callable[[Unpack[_Args]], _T]:
         def g(*a: Unpack[_Args]) -> _T:
@@ -4818,8 +4821,11 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
             retry_capacity_s=min(wait_s, FAST_CAPACITY_RETRY_S) if (old and kind in ("swap", "move")) else 0.0,
         )
         r.human()
-        new, conn = _adopt(cli, cfg, kind, prev, roles, cast(dict, plan), nj, cast(str, name), {**hosts, **{k: track(hosts[k]) for k in ("holder", "add", "add_mine", "remove")}},
-                           time.time() if t is None else t, to_me)
+        new, conn = _adopt(
+            cli, cfg, kind, prev, roles, cast(dict, plan), nj, cast(str, name),
+            {**hosts, **{k: track(hosts[k]) for k in ("holder", "add", "add_mine", "remove")}},
+            time.time() if t is None else t, to_me, on_adopted=adopted_sids.add,
+        )
         r.step(f"{_created(nj)} 创建，{new['id']}" + ("（自用主机）" if conn["mine"] else ""))
         # 接成自用主机的用 fleetboot.mine 里那一项（与续租同口径）：它带着拉起 worker 用的那份 known_hosts。
         # forget 删掉里面这个 host:port 的旧条目（同一 ssh 与端口开回来时旧容器的密钥还在，accept-new 会拒连），
@@ -4848,7 +4854,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
         r.done(note)
         notify([i18n.notice("power", name=name, id=new['id'], action=i18n.notice("op_move" if kind == "move" else "op_open"), command=conn['cmd'])], cat="fleet_ops")
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面写明这一台此刻的状态
-        if stopped and not touched and kind in ("swap", "move") and not cast(dict, old).get("mine"):
+        if stopped and not touched and not adopted_sids and kind in ("swap", "move") and not cast(dict, old).get("mine"):
             try:                                     # 旧作业停了、主机清单还没被 _adopt 动过：旧的那台与关机一样删掉登记，要接着开就在池里「+ 开新的」（#632）
                 _drop(hosts, cast(dict, old), {"t": round(time.time() if t is None else t), "holder": cast(dict, old)["holder"]}, oj)  # pyright: ignore[reportUnboundVariable]  只有已获得旧作业并成功停机才会设置 stopped
             except Exception as y:  # noqa: BLE001 — 删登记没成只记下，原来的错照常报
@@ -5103,25 +5109,53 @@ def _merge_prepare_plan(
     """合并前拼装多卡 payload 与单卡保底 payload 并完成全量只读核验（不修改任何平台状态）。"""
     primary, primary_oj, _, _ = old_items[0]
     pool = str(primary["pool"])
-    r.human()
-    base = cli.clone(primary_oj["id"])
-    if not base or not P.clone_port_ok(base, primary["port"]):
-        raise P.PlatformError(f"克隆出的配置端口不是 22→{primary['port']}（作业 {primary_oj['id']}）；哪台都没动")
-    if FB.is_multi_role_clone(base):
-        raise P.PlatformError("暂不支持合并包含多个容器角色的作业")
-    live_spec = FB.summary(base).get("spec")
-    target_spec = str(live_spec or spec)
-    if live_spec and str(live_spec) != spec:
-        raise P.PlatformError(f"主选机平台规格（{live_spec}）与本地记录（{spec}）不一致，请先「与平台核对」；哪台都没动")
+    expected_pool_id = FB.pool_id_of(pool)
     boots = boot()
     old_jids: set[str] = set()
     total_gpus = 0
-    for s, oj, roles, _ in old_items:
+    freed_gpus = 0
+    base: dict | None = None
+    target_spec = spec
+    for idx, (s, oj, roles, _) in enumerate(old_items):
+        sid = str(s["id"])
+        oj_pool = oj.get("poolName")
+        if oj_pool and str(oj_pool) != pool:
+            raise P.PlatformError(f"{sid} 平台作业所在池（{oj_pool}）与目标池（{pool}）不一致，请先「与平台核对」；哪台都没动")
+        r.human()
+        c_live = cli.clone(oj["id"])
+        if not c_live or not P.clone_port_ok(c_live, s["port"]):
+            raise P.PlatformError(f"克隆出的配置端口不是 22→{s['port']}（作业 {oj['id']}）；哪台都没动")
+        if FB.is_multi_role_clone(c_live):
+            raise P.PlatformError("暂不支持合并包含多个容器角色的作业")
+        live_sum = FB.summary(c_live)
+        live_spec = str(live_sum.get("spec") or "").strip()
+        if not live_spec:
+            raise P.PlatformError(f"{sid} 平台克隆配置缺少物理节点规格（作业 {oj['id']}），请先「与平台核对」；哪台都没动")
+        if idx == 0:
+            if live_spec != spec:
+                raise P.PlatformError(f"主选机平台规格（{live_spec}）与本地记录（{spec}）不一致，请先「与平台核对」；哪台都没动")
+            target_spec = live_spec
+            base = c_live
+            if expected_pool_id in (None, ""):
+                expected_pool_id = live_sum.get("pool_id")
+        elif live_spec != target_spec:
+            raise P.PlatformError(f"{sid} 平台规格（{live_spec}）与目标节点（{target_spec}）不一致，请先「与平台核对」；哪台都没动")
+        live_pid = live_sum.get("pool_id")
+        if expected_pool_id not in (None, "") and (live_pid in (None, "") or str(live_pid) != str(expected_pool_id)):
+            raise P.PlatformError(
+                f"{sid} 平台克隆配置所属池（{live_pid or '缺失'}）与目标池 {pool}（{expected_pool_id}）不一致，请先「与平台核对」；哪台都没动"
+            )
         jid = P.job_id(oj)
         if jid:
             old_jids.add(jid)
         det = from_detail({"workTaskRoleVOList": roles}) if roles else None
-        total_gpus += int(_job_gpus(oj, detail=det, boot_rec=boots.get(s["id"])) or 1)
+        live_g = FB._pos_gpus(live_sum.get("gpus"))
+        g = int(_job_gpus(oj, detail=det, boot_rec=boots.get(sid), default=live_g or 1) or 1)
+        total_gpus += g
+        if live_spec == target_spec:
+            # 仅将已核实位于目标物理节点且所属池一致的源作业卡数计入 freed_gpus
+            freed_gpus += g
+    assert base is not None
     FB.parse_gpus(total_gpus)
     r.human()
     inv = P.job_inventory(cli, max_pages=3, human=r.human)
@@ -5144,7 +5178,7 @@ def _merge_prepare_plan(
     img, cmd, _ = FB.settings_of(pp)
     merge_c = FB.compose(base, job, img, cmd, port, spec=target_spec, gpus=total_gpus)
     single_c = FB.compose(base, job, img, cmd, port, spec=target_spec, gpus=1)
-    checks = FB.check(cli, merge_c, r.human, freed=True, freed_gpus=total_gpus)
+    checks = FB.check(cli, merge_c, r.human, freed=True, freed_gpus=freed_gpus)
     bad = [x for x in checks if x["ok"] is False]
     if bad:
         raise P.PlatformError("；".join(f"{x['item']}：{x['note']}" for x in bad) + "；哪台都没动")
@@ -5310,7 +5344,7 @@ def _merge_finalize(
     hosts: _HostEdits, t1: float, ssh_fn: F.SSH, forget_fn: Callable[[dict], None],
     ssh_poll: float, ssh_wait_s: float, probe: _Probe, ovr_fn: _Clear, ovr_run: _RunSSH | None,
     start_worker: Callable[[str], tuple[int, str]] | None, ovr: R.Override | None,
-    track: Callable[..., Any],
+    track: Callable[..., Any], adopted_sids: set[str], dropped_sids: set[str],
 ) -> None:
     """合并成功或单卡保底后的收尾：登记新机、摘除多余旧机、等 SSH 与开保活/拉起 worker、发双语通知。"""
     primary, _, primary_roles, _ = old_items[0]
@@ -5320,11 +5354,13 @@ def _merge_finalize(
     new, conn = _adopt(
         cli, cfg, "merge", primary, primary_roles, plan, nj, name, tracked_hosts, t1, to_me,
         merged_from=merged_from, target_gpus=target_gpus, fallback_reason=fallback_reason,
+        on_adopted=adopted_sids.add,
     )
     for s, oj, _, _ in old_items[1:]:
         sid = str(s["id"])
         if sid == new["id"] or s.get("mine"):
             continue
+        dropped_sids.add(sid)
         _drop(hosts, s, {"t": round(t1), "holder": s["holder"]}, oj)
     if fallback_reason:
         r.step(f"合并目标 {target_gpus} 卡因瞬间竞争被截胡，已自动抢回 {conn['gpus']} 张单卡保底（新机 {new['id']}，{_created(nj)} 创建）")
@@ -5387,6 +5423,8 @@ def run_merge(
     old_items: list[tuple[dict, dict, list[dict], str | None]] = []
     stopped_ids: set[str] = set()
     marked_off: set[str] = set()
+    adopted_sids: set[str] = set()
+    dropped_sids: set[str] = set()
     touched: list[object] = []
     name: str | None = person
 
@@ -5461,13 +5499,14 @@ def run_merge(
             hosts=hosts, t1=t1, ssh_fn=ssh_fn, forget_fn=forget_fn, ssh_poll=ssh_poll,
             ssh_wait_s=ssh_wait_s, probe=probe, ovr_fn=ovr_fn, ovr_run=ovr_run,
             start_worker=start_worker, ovr=ovr, track=track,
+            adopted_sids=adopted_sids, dropped_sids=dropped_sids,
         )
     except Exception as x:  # noqa: BLE001 — 停在出错步骤并安全善后已停旧机
         t_fail = board_now() if t is None else t
         if stopped_ids and not touched:
             for s, oj, _, _ in old_items:
                 sid = str(s["id"])
-                if sid not in stopped_ids:
+                if sid not in stopped_ids or sid in adopted_sids or sid in dropped_sids:
                     continue
                 try:
                     if s.get("mine"):

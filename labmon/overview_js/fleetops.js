@@ -741,7 +741,7 @@ const MERGE_ITEM_CODE_KEYS = {
   spec: "admin.fleet_merge_code_spec",
   ack: "admin.fleet_merge_code_ack",
 };
-const mergeGroupKey = g => `${g.pool}\u0000${g.spec}`;
+const mergeGroupKey = g => JSON.stringify([String(g?.pool ?? ""), String(g?.spec ?? "")]);
 const mergeBootOf = sid => (sid ? (fops().boot?.[sid] || D.fleet?.ops?.boot?.[sid] || null) : null);
 function mergeSlotSpec(x) {
   const raw = mergeBootOf(x?.id)?.spec;

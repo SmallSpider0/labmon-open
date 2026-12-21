@@ -4967,4 +4967,54 @@ function registerGuiSimplificationA(ctx) {
     has(doneEn, "Node spec", "英文节点标题");
     ok(!doneEn.includes("合并多卡") && !doneEn.includes("待合并机器") && !doneEn.includes("开始合并"), "英文模式不应残留新增中文文案");
   });
+
+  ta("overview", "合并多卡节点分组键不含 NUL 且在 HTML 属性编码往返后可准确切换（#1524）", async () => {
+    const unescAttr = s => s.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/\0/g, "\uFFFD");
+    const makeMultiGroupSnap = count => {
+      const snap = structuredClone(OV);
+      const fl = snap.fleet;
+      fl.ops.names.merge = "合并多卡";
+      const poolSpecs = [];
+      const baseBoot = structuredClone(fl.ops.boot["srv-d"]);
+      const baseSrv = structuredClone(fl.servers.find(x => x.id === "srv-d"));
+      for (let i = 0; i < count; i++) {
+        const sp = `sp-"${i}:a`;
+        poolSpecs.push({specificationId: sp, specificationName: `Node-${i}`, quantityAvailable: 1, specificationAmount: 4, isSchedule: 0, queueNum: 0});
+        for (let j = 0; j < 2; j++) {
+          const id = `srv-g${i}-${j}`;
+          fl.servers.push({...structuredClone(baseSrv), id, holder: j ? "PERSON5" : "PERSON3", port: 15170 + i * 10 + j, state: "keepalive", lw: null});
+          fl.ops.boot[id] = {...structuredClone(baseBoot), holder: j ? "PERSON5" : "PERSON3", job: j ? "PERSON5" : "PERSON3", spec: sp, ports: {"22": String(15170 + i * 10 + j)}, has_clone: true};
+        }
+      }
+      fl.ops.pools["pool-public"].specs = poolSpecs;
+      return snap;
+    };
+
+    // 2 组：分段胶囊 data-mgrp 属性往返切换
+    const C2 = mkCtx(ovSrc, makeMultiGroupSnap(2), {filename: "overview.js", me: ADMIN_ME, live: false});
+    C2.RR = RR;
+    page(C2, "#/hosts/scm/merge/pool%3Apool-public");
+    const h2 = el(C2, "drwp").innerHTML;
+    const mgrpVals = [...h2.matchAll(/data-mgrp="([^"]*)"/g)].map(m => unescAttr(m[1]));
+    ok(mgrpVals.length === 2, "2 组应渲染 2 个切换胶囊：" + JSON.stringify(mgrpVals));
+    ok(mgrpVals.every(v => !v.includes("\0") && !v.includes("\uFFFD")), "mergeGroupKey 不得包含 NUL 或替换符：" + JSON.stringify(mgrpVals));
+    const target2 = mgrpVals[1];
+    C2.targetKey = target2;
+    run(C2, "mergeSelectGroupKey(targetKey)");
+    ok(run(C2, "MPICK.pool") === "pool-public" && run(C2, "MPICK.spec") === 'sp-"1:a', "点击第 2 组胶囊后应精确切到对应节点：" + run(C2, "JSON.stringify({pool: MPICK.pool, spec: MPICK.spec})"));
+
+    // 5 组：filterMenu data-fmval 属性往返切换
+    const C5 = mkCtx(ovSrc, makeMultiGroupSnap(5), {filename: "overview.js", me: ADMIN_ME, live: false});
+    C5.RR = RR;
+    page(C5, "#/hosts/scm/merge/pool%3Apool-public");
+    run(C5, 'POP = {k: "menu:fm:merge:group", id: ""}; render(false)');
+    const h5 = el(C5, "drwp").innerHTML;
+    ok(!h5.includes("<select"), "多组切换不得使用原生 <select>");
+    const fmVals = [...h5.matchAll(/data-fmopt="merge:group" data-fmval="([^"]*)"/g)].map(m => unescAttr(m[1]));
+    ok(fmVals.length === 5, "5 组应渲染 5 个 filterMenu 选项：" + fmVals.length);
+    ok(fmVals.every(v => !v.includes("\0") && !v.includes("\uFFFD")), "filterMenu 分组键不得包含 NUL 或替换符");
+    C5.targetKey = fmVals[4];
+    run(C5, 'mergeMenuSelect("merge:group", targetKey)');
+    ok(run(C5, "MPICK.pool") === "pool-public" && run(C5, "MPICK.spec") === 'sp-"4:a', "filterMenu 选择第 5 组后应精确切到对应节点");
+  });
 }
