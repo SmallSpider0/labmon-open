@@ -881,6 +881,54 @@ class DurationTest(SmallTest):
         d = self.dur(hist[:5] + [self.rec("w_x", 1200.0, 30)], "new_x", 30)
         self.assertEqual(d["src"], "本项目近 5 个 实际/估时 ×4.00")
 
+    def test_scale_jump_across_ratio_tiers(self):
+        for name, fields in (("full", {"tag": "batch"}), ("trial_full", {}), ("full", {"root": "/demo", "queue": "list"})):
+            with self.subTest(name=name, fields=fields):
+                req = dict(name=name, project="demo", est_min=260, **fields)
+                rows = [self.rec(n, 50, 20, project="demo", gpu="A", conc=4, **fields) for n in ("trial_x", "trial_y")]
+                for model, cut in (("A", 312), ("B", 390)):
+                    d = self.m.duration(rows, req, model)
+                    self.assertEqual((d["min"], d["cut"], self.m.dur_c_ref(d)), (260, cut, 1))
+
+    def test_formal_samples_win_before_concurrency_and_borrow_checks(self):
+        req = dict(project="demo", name="full", tag="batch", est_min=260)
+        short = [self.rec(f"trial{i}", 92, 15, project="demo", tag="batch", conc=1) for i in range(5)]
+        normal = [self.rec(n, 250, 260, project="demo", tag="batch", conc=2) for n in ("first", "second")]
+        for rows in (normal[:1], normal, [dict(h, min=520) for h in normal]):
+            with self.subTest(n=len(rows), minutes=rows[0]["min"]):
+                d = self.m.duration(rows + short, req)
+                self.assertAlmostEqual(d["min"], rows[0]["min"])
+                self.assertEqual(self.m.dur_c_ref(d), 2)
+        # 细档全是短样本，仍可向下找到可比的项目历史。
+        coarse = [dict(h, tag="other", min=390) for h in normal]
+        self.assertEqual(self.m.duration(coarse + short, req)["min"], 390)
+
+    def test_extreme_ratios_bounded_after_evidence_checks(self):
+        rows = [self.rec(n, 600, 60, gpu="A") for n in ("first", "second")]
+        self.assertEqual(self.dur(rows[:1] * 2, "full", 60)["src"], "清单估时")
+        for name in ("full", "first"):
+            for model, cut in (("A", 360), ("B", 450)):
+                with self.subTest(name=name, model=model):
+                    d = self.dur(rows, name, 60, model=model)
+                    self.assertEqual((d["k"], d["min"], d["cut"]), (5, 300, cut))
+        # 同类中位数可信，异常最长一次只能把截止抬到估时的 5 倍。
+        mixed = [self.rec(f"full_s{i}", m, 60, gpu="A") for i, m in enumerate((60, 90, 600))]
+        d = self.dur(mixed, "full", 60, model="A")
+        self.assertEqual((d["min"], d["cut"], d["hist_max"]), (90, 300, 300))
+        scaled = self.m.sched.same_dur(mixed, {"name": "full"}, 60, 1, scale=2)
+        self.assertEqual((scaled["min"], scaled["cut"]), (180, 600))
+
+    def test_scale_boundary_and_same_class_trials(self):
+        # 恰好 120 分钟、3 倍时也保护。实测达到目标估时后保留真实的 3 倍低估。
+        trials = [self.rec(f"trial_s{i}", 100, 40, tag="batch") for i in range(2)]
+        req = dict(name="trial_s3", tag="batch", project=trials[0]["project"], est_min=120)
+        d = self.m.duration(trials, req)
+        self.assertEqual((d["min"], d["cut"]), (120, 144))
+        d = self.m.duration([dict(h, min=120) for h in trials], req)
+        self.assertEqual((d["min"], d["cut"]), (360, 432))
+        d = self.m.duration([self.rec("trial_s7", 240, 120, conc=2)] + [dict(h, conc=1) for h in trials], req)
+        self.assertEqual((d["min"], d["cut"], d["c_ref"]), (240, 288, 2))
+
     def test_other_model_ratio(self):
         # #139：同类在 A 型号上 5 次都 200 分钟（估 60），在 B 型号上以前按清单估时 60（4 小时的约定截止前照放）。
         # 借别的型号上同类的 实际/估时（速度不同，只借比值），截止按 × 1.5；同型号别的名字的比值排在它后面

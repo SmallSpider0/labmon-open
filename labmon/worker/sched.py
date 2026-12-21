@@ -2026,13 +2026,27 @@ def gpus_of(hs):
     return "、".join(sorted({h["gpu"] for h in hs if h.get("gpu")}))
 
 
+def _scale_rows(rows, e):
+    """在挑并发近邻前去掉跨尺度放大的样本，免得短任务占满窗口。实测已达到目标估时的低估仍可信。"""
+    if not e or e < _C.RATIO_SCALE_MIN_EST:
+        return rows
+    return [h for h in rows if not (h.get("est_min") and e >= h["est_min"] * _C.RATIO_SCALE_JUMP
+                                    and h["est_min"] < h["min"] < e)]
+
+
+def _est_dur(cls, e, margin=_C.CUT_EST_MARGIN, src="清单估时"):
+    """沿用清单分钟数，不带入未采信样本的参考并发度。"""
+    return with_cut({"min": e, "src": src, "k": None, "cls": cls, "same": False}, m=margin)
+
+
 def same_dur(hs, r, e, k, other=False, scale=None, src_model=None, model=None, host=None):
     """duration 的同类那一支（hs 是可用的记录）：同类近 HIST_N 次（按并行数挑）。这一个与记录都有估时就按 实际/估时 的中位数折算
     （估时与现在相同的优先），否则取实际用时的中位数；估时改过、旧比值又不在 RATIO_OK 里时也取实际用时（#134）。
     other：hs 是别的型号的记录（#139）——速度不同，只借比值（要这一个有估时）、不用实际用时，截止余量按 CUT_EST_MARGIN。
     scale：跨卡型速度比 speed_ratio(target/src)（#920）——先按同口径完成估时缩放/实际用时解释源卡历史，再乘 scale 并按 CUT_EST_MARGIN 取 cut。没有为 None。"""
     cls = _C.base_name(r["name"])
-    same = near([h for h in hs if _C.base_name(h.get("name") or "") == cls][-_C.RATIO_N:], k, _C.HIST_N)
+    rows = [h for h in hs if _C.base_name(h.get("name") or "") == cls][-_C.RATIO_N:]
+    same = near(_scale_rows(rows, e), k, _C.HIST_N)
     if not same:
         return None
     def _clamp_meta(rows, hmax):
@@ -2067,17 +2081,22 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None, model=None, h
         qs = [q for _, q in used]
         q = statistics.median(qs)
         if cur or trusted(q):
+            # 同型号同估时的中位数就是实测时长。短任务保留两小时内的实测中位数，不放宽离群最长值。
+            cap = max(_C.RATIO_CAP, _C.RATIO_SCALE_MIN_EST / e) if cur and not other and scale is None else _C.RATIO_CAP
+            q = min(q, cap)
+            hi = e * max(q, min(max(qs), _C.RATIO_CAP))
+            limit = "（倍率封顶）" if max(qs) > _C.RATIO_CAP else ""
             cr_used = _sample_c_ref([h for h, _ in used])
             if scale is not None:
                 sm = src_model or gpus_of(same)
                 m = e * q * scale
                 return with_cut({"min": m, "src": "由 %s 同类近 %d 次%s实际/估时 ×%.2f 按速度比 ×%.2f 换算" % (sm, len(qs), par, q, scale),
                                  "k": round(m / e, 3), "cls": cls, "same": False},
-                                e * max(qs) * scale, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(qs)), _C.CUT_EST_MARGIN, c_ref=cr_used)
+                                hi * scale, "%s 同类近 %d 次里最长按速度比换算%s" % (sm, len(qs), limit), _C.CUT_EST_MARGIN, c_ref=cr_used)
             pfx = "别的型号 %s 上" % gpus_of(same) if other else ""
-            meta = _clamp_meta([h for h, _ in used], e * max(qs))
+            meta = _clamp_meta([h for h, _ in used], hi)
             return with_cut({"min": e * q, "src": "%s同类近 %d 次%s 实际/估时 ×%.2f" % (pfx, len(qs), par, q), "k": round(q, 3), "cls": cls, "same": not other, **meta},
-                            e * max(qs), "%s同类近 %d 次里最长的" % (pfx, len(qs)), _C.CUT_EST_MARGIN if other else _C.DUR_MARGIN, c_ref=cr_used)
+                            hi, "%s同类近 %d 次里最长的%s" % (pfx, len(qs), limit), _C.CUT_EST_MARGIN if other else _C.DUR_MARGIN, c_ref=cr_used)
         off = q                                              # 当时的估时与实际差 3 倍以上（写错了）：不拿比值放大改过的估时，按实际用时（#134）
     if other:
         return None
@@ -2097,24 +2116,32 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None, model=None, h
 
 def ratio_dur(hs, r, e, k, ix, other=False):
     """duration 借别的名字的 实际/估时 那一支（#113/#962）：同 tag › 同名字前缀（GROUP_RE，同看板自动归组）› 同一清单 › 本项目，
-    各档取这一档最近 2×RATIO_N 个里按并行数挑的 RATIO_N 个（near 至少给 2 个），其中能借的（borrowable）至少 2 个才用；
-    比值取各条的中位数（不按时长加权：几条要跑几小时的不主导）。
+    从近 2×RATIO_N 条先筛尺度，再按并行数挑 RATIO_N 条。按原比值判断能否借用，封顶后取中位数。
+    细档混有短任务时优先采信留下的正式样本；只有短任务则继续找可比历史，找不到才按原估时。
     冷启动反方向冲突抑制（#962）：细粒度档已有 1 条完赛样本（或 >=2 条且全部 <1.0 被过滤）且与回退到的粗粒度比值方向冲突时，
     停用反向粗粒度倍率，将细粒度观测夹紧至 RATIO_OK 后向先验 1.0 等权收缩，同时 cut 守住不低于清单估时 e；
-    0 样本新清单回退「本项目」且比值 >1 时，若 e 显著跳变（>= RATIO_SCALE_MIN_EST、>= 3× 历史估时中位数且 > 历史实测中位数），
-    抑制盲目放大并退回清单估时。other：hs 是别的型号的记录（#139），截止余量按 CUT_EST_MARGIN。没有为 None。"""
+    other：hs 是别的型号的记录（#139），截止余量按 CUT_EST_MARGIN。没有为 None。"""
     pre = lambda n: (_C.GROUP_RE.match(n or "") or [None])[0]   # noqa: E731 — 名字前缀，没有 _ 或 - 的为 None
     rated, by = ix.tiers(hs)                      # hs 里有估时的行与按 tag、名字前缀、清单分好的组（HistIndex，#598）
     tiers = ([("同 tag %s " % r["tag"], ("tag", r["tag"]))] if r.get("tag") else []) \
         + ([("同前缀 %s " % pre(r["name"]), ("pre", pre(r["name"])))] if pre(r["name"]) else []) \
         + ([("同一清单", ("q", r["root"], r["queue"]))] if r.get("root") and r.get("queue") else []) \
         + [("本项目", None)]
-    sub, fine_seen = None, False
+    sub, fine_seen, guard = None, False, None
+    margin = _C.CUT_EST_MARGIN if other else _C.DUR_MARGIN
     for label, tk in tiers:
-        raw = near((rated if tk is None else by.get(tk, []))[-2 * _C.RATIO_N:], k, _C.RATIO_N, 2)
+        rows = (rated if tk is None else by.get(tk, []))[-2 * _C.RATIO_N:]
+        comparable = _scale_rows(rows, e)
+        jumped = len(comparable) < len(rows)
+        if jumped and tk is not None and len(rows) >= 2 and guard is None:
+            guard = label
+        raw = near(comparable, k, _C.RATIO_N, 2)
         pr = borrowable(raw)
-        if len(pr) >= 2:
-            q = statistics.median(h["min"] / h["est_min"] for h in pr)
+        if jumped and tk is None and len(pr) < 2 and fine_seen and guard is None:
+            # 新清单已有可比证据，项目档不足两条时仍按原规则核对偏差方向（#962）。
+            pr = borrowable(near(rows, k, _C.RATIO_N, 2))
+        if len(pr) >= 2 or (tk is not None and jumped and len(pr) == 1):
+            q = statistics.median(min(_C.RATIO_CAP, h["min"] / h["est_min"]) for h in pr)
             if sub is not None:
                 s_lab, s_rows, q_sub = sub
                 if (q > 1.0 + 1e-6 and q_sub <= 1.0 + 1e-6) or (q < 1.0 - 1e-6 and q_sub >= 1.0 - 1e-6):
@@ -2126,16 +2153,15 @@ def ratio_dur(hs, r, e, k, ix, other=False):
                          "k": round(q_eff, 3), "cls": _C.base_name(r["name"]), "same": False},
                         hi=e, why="冷启动保守下界（清单估时）", m=_C.CUT_EST_MARGIN, c_ref=_sample_c_ref(s_rows),
                     )
-            if tk is None and sub is None and not fine_seen and q > 1.0 + 1e-6 and e >= _C.RATIO_SCALE_MIN_EST:
-                est_med = statistics.median(h["est_min"] for h in pr)
-                act_med = statistics.median(h["min"] for h in pr)
-                if e >= est_med * _C.RATIO_SCALE_JUMP and e > act_med:
-                    return with_cut({"min": e, "src": "清单估时", "k": None, "cls": _C.base_name(r["name"]), "same": False},
-                                    m=_C.CUT_EST_MARGIN)
             return with_cut({"min": e * q, "src": "%s%s近 %d 个 实际/估时 ×%.2f" % ("别的型号 %s 上" % gpus_of(pr) if other else "", label, len(pr), q),
                              "k": round(q, 3), "cls": _C.base_name(r["name"]), "same": False},
-                            m=_C.CUT_EST_MARGIN if other else _C.DUR_MARGIN, c_ref=_sample_c_ref(pr))
-        if tk is not None and raw:
+                            m=margin, c_ref=_sample_c_ref(pr))
+        if tk is None:
+            if guard:
+                return _est_dur(_C.base_name(r["name"]), e, margin, guard + "短任务不放大清单估时")
+            if jumped and len(rows) >= 2:  # 本项目无可比样本，不再穿透到别的型号放大
+                return _est_dur(_C.base_name(r["name"]), e)
+        elif raw:
             if len(pr) == 1:
                 if sub is None:
                     sub = (label, pr, pr[0]["min"] / pr[0]["est_min"])
@@ -2233,7 +2259,7 @@ def duration(hist, r, model=None, k=1, run=None, deps=None, host=None):
     - 清单的 est_min。"""
     cls, proj, e = _C.base_name(r["name"]), r["project"], r.get("est_min")
     if _C.is_hold(r["name"]):
-        return with_cut({"min": e, "src": "清单估时", "k": None, "cls": cls, "same": False}) if e else None
+        return _est_dur(cls, e, _C.DUR_MARGIN) if e else None
     ix = hist_index(hist)
     if deps is not None:
         deps.add(("cls", proj, cls))
@@ -2292,7 +2318,7 @@ def duration(hist, r, model=None, k=1, run=None, deps=None, host=None):
         deps.add(("ok", proj))
     mine, other = ix.split(proj, model)
     d = same_dur(ix.cls(proj, cls, model, True), r, e, k, True) or ratio_dur(mine, r, e, k, ix) or ratio_dur(other, r, e, k, ix, True)
-    return d or with_cut({"min": e, "src": "清单估时", "k": None, "cls": cls, "same": False}, m=_C.CUT_EST_MARGIN)
+    return d or _est_dur(cls, e)
 
 
 def shrunk_text(e):
