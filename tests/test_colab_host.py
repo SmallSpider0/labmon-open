@@ -3332,3 +3332,227 @@ class UnnamedSessionsTest(MediumTest):
                 self.assertEqual(view["provider_status"], expected)
                 self.assertEqual(view["provider"]["sessions_error"], "网络瞬态抖动 · 404")
         self.assertTrue(d.reconcile_on_startup()["ok"])
+
+
+class ColabReleaseOfflineSyncTest(MediumTest):
+    """Issue #1515：供给侧确认停机/回收/消失后，即时退役在线临时 Agent 并放行归档与项目视图。"""
+
+    def _spawn_online_card(self, sname: str, *, t: float = T0) -> tuple[str, U.Ident, str, str, str]:
+        pid, alice, _ = _seed_pool_env(self)
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "j1 | python train.py", alice, t=t)
+        _seed_created_card(pid, sname, t=t)
+        CLP.handle_provider_heartbeat(
+            pid,
+            {"reconciled": True, "sessions_ok": True, "sample_id": "s-1", "sample_seq": 1, "observed_at": t + 5,
+             "sessions": [{"name": sname, "endpoint": "e1", "accel": "A100", "high_mem": True}]},
+            provider_id="p1", t=t + 5,
+        )
+        p1 = _poll_and_sync_online(pid, t + 6)[0]
+        return pid, alice, p1["payload"]["host_id"], p1["payload"]["instance_id"], p1["payload"]["attempt_id"]
+
+    def _archive_snaps(self, t: float) -> tuple[dict, dict]:
+        psnap = {"generated": t, "lanes": [{"unfinished": 0}], "no_work_since": t - 10}
+        glob = {"generated": t, "hosts": []}
+        return psnap, glob
+
+    def test_provider_stop_ack_retires_online_agent_and_unblocks_archive(self) -> None:
+        from labmon import fleetops as FO
+        pid, alice, hid, iid, aid = self._spawn_online_card("labmon-pool-alice-rel1")
+        wakes: list[int] = []
+        FO.set_wake_hook(lambda: wakes.append(1))
+        self.addCleanup(lambda: FO.clear_wake_hook())
+        # 仅距最后一次心跳 3 秒（远未到 ttl_s=180s），且未同步 managed_release/closing
+        t_hb = T0 + 10
+        EP.sync_agent_state(hid, status={"running": [{"name": "j1", "attempt_id": aid, "project": "proj-a", "t0": T0 + 6}]}, instance_id=iid, t=t_hb)
+        AG.sync(hid, {"status": {"running": []}, "clock": int(t_hb)}, instance_id=iid, t=t_hb)
+        psnap, glob = self._archive_snaps(t_hb + 3)
+        self.assertIn("还有在线临时主机", PJ.archive_block("proj-a", psnap, glob, t=t_hb + 3) or "")
+        # 进入 releasing（模拟空闲释放 idle_release_s 或手动释卡）并由供给侧确认 stop
+        with DB.colab_write_tx("置热卡为 releasing") as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
+            ps["grab"]["warm_cards"]["labmon-pool-alice-rel1"].update(state="releasing", stop_op_id="stop-rel-1")
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(ps), pid))
+        CLP.handle_provider_ack(
+            pid, {"op_id": "stop-rel-1", "op": "stop", "ok": True, "confirmed": True,
+                  "session_name": "labmon-pool-alice-rel1", "host_id": hid, "instance_id": iid},
+            provider_id="p1", t=t_hb + 3,
+        )
+        t_chk = t_hb + 3
+        rec = json.loads(EP._file(hid).read_text(encoding="utf-8"))
+        self.assertEqual((rec["state"], rec["released"], rec["closing"]), ("down", True, True))
+        self.assertFalse(any(j.get("status") == "running" for j in rec.get("jobs") or []))
+        self.assertIsNone(AG.token_info(hid))
+        self.assertFalse(AG._state_file(hid).exists())
+        self.assertEqual(EP.online_for_project("proj-a", t_chk), [])
+        self.assertIsNone(PJ.archive_block("proj-a", psnap, glob, t=t_chk))
+        ov_hosts, ov_ended = EP.overview_hosts([], {}, {}, t_chk)
+        self.assertFalse(any(h["id"] == hid for h in ov_hosts))
+        self.assertTrue(any(e["id"] == hid and e["released"] for e in ov_ended))
+        with mock.patch.object(CLP.util, "now", return_value=t_chk):
+            pool_v = CLP.overview_pools_for_user(alice)[0]
+        self.assertEqual((pool_v["warm_cards"], pool_v["manual_online"]), ([], []))
+        self.assertTrue(wakes)
+        # 迟到的旧实例心跳不得复活已释放实例
+        with self.assertRaises(EP.EphemeralError) as cm:
+            EP.sync_agent_state(hid, status={"running": []}, instance_id=iid, t=t_chk + 1)
+        self.assertEqual(cm.exception.code, 409)
+
+    def test_reclaimed_and_missing_session_retire_online_agent_immediately(self) -> None:
+        pid, _alice, hid, iid, _aid = self._spawn_online_card("labmon-pool-alice-rel2")
+        with DB.colab_write_tx("读取卡身份") as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
+            card = ps["grab"]["warm_cards"]["labmon-pool-alice-rel2"]
+            lop, cur_aid = card.get("vm_launch_op_id") or card.get("launch_op_id"), card.get("attempt_id")
+        # 保活确认 reclaimed 立刻退役仍在线的临时 Agent
+        CLP.handle_provider_ack(
+            pid, {"op_id": "ka-rec-1", "op": "keepalive", "status": "reclaimed",
+                  "session_name": "labmon-pool-alice-rel2", "instance_id": iid,
+                  "launch_op_id": lop, "attempt_id": cur_aid},
+            provider_id="p1", t=T0 + 9,
+        )
+        rec = json.loads(EP._file(hid).read_text(encoding="utf-8"))
+        self.assertEqual((rec["state"], rec["released"], rec["closing"]), ("down", True, True))
+        self.assertEqual(EP.online_for_project("proj-a", T0 + 9), [])
+        # 第二张热卡：在供给侧 sessions 列表消失满 2 次后立刻退役
+        CLP.queue_add(_ident("alice"), "proj-a", pid, "jobs.txt", ["j2 | python train2.py"], t=T0 + 10)
+        _seed_created_card(pid, "labmon-pool-alice-miss", t=T0 + 10)
+        CLP.handle_provider_heartbeat(
+            pid, {"reconciled": True, "sessions_ok": True, "sample_id": "s-2", "sample_seq": 2, "observed_at": T0 + 11,
+                  "sessions": [{"name": "labmon-pool-alice-miss", "endpoint": "e2", "accel": "A100", "high_mem": True}]},
+            provider_id="p1", t=T0 + 11,
+        )
+        p2 = _poll_and_sync_online(pid, T0 + 12)[0]
+        hid2, iid2 = p2["payload"]["host_id"], p2["payload"]["instance_id"]
+        self.assertEqual(len(EP.online_for_project("proj-a", T0 + 13)), 1)
+        for seq, ts in ((3, T0 + 14), (4, T0 + 16)):
+            CLP.handle_provider_heartbeat(
+                pid, {"reconciled": True, "sessions_ok": True, "sample_id": f"s-{seq}", "sample_seq": seq, "observed_at": ts, "sessions": []},
+                provider_id="p1", t=ts,
+            )
+        rec2 = json.loads(EP._file(hid2).read_text(encoding="utf-8"))
+        self.assertEqual((rec2["state"], rec2["released"], rec2["closing"]), ("down", True, True))
+        self.assertEqual(EP.online_for_project("proj-a", T0 + 16), [])
+        self.assertIsNone(AG.token_info(hid2))
+        self.assertNotEqual(iid2, iid)
+
+    def test_old_instance_release_never_clears_reused_host_or_other_pool(self) -> None:
+        pid, alice, hid, old_iid, _aid = self._spawn_online_card("labmon-pool-alice-reuse")
+        # 模拟同 host_id 已被新 instance_id 接替在线
+        new_iid = "inst-new-999"
+        new_tok, _ = EP.register_agent(
+            {"project": "proj-a", "host_id": hid, "instance_id": new_iid, "colab_pool": pid, "accel": "A100"},
+            who=alice.name, who_role="admin", t=T0 + 12,
+        )
+        AG.sync(hid, {"status": {"running": []}, "clock": int(T0 + 13)}, instance_id=new_iid, t=T0 + 13)
+        # 迟到的旧 instance_id 停止确认与补偿清理绝不误伤新实例
+        with DB.colab_write_tx("注入旧实例 cleanup") as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
+            CLP._queue_cleanup_in_tx(ps["grab"], hid, old_iid, T0 + 14)
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(ps), pid))
+        CLP.flush_pool_side_effects(pid, t=T0 + 14)
+        cur = json.loads(EP._file(hid).read_text(encoding="utf-8"))
+        self.assertEqual((cur["instance_id"], cur["state"], cur["released"]), (new_iid, "online", False))
+        self.assertIsNotNone(AG.auth({"Authorization": f"Bearer {new_tok['agent_token']}"}, t=T0 + 14))
+        self.assertTrue(AG._state_file(hid).exists())
+        self.assertEqual([r["instance_id"] for r in EP.online_for_project("proj-a", T0 + 14)], [new_iid])
+        # 跨池校验：其他池即使传入相同 (hid, new_iid) 也不得退役本池实例
+        self.assertFalse(EP.confirm_managed_release(hid, new_iid, pool_id="colab:bob", provider_stopped=True, t=T0 + 15))
+        self.assertEqual(json.loads(EP._file(hid).read_text(encoding="utf-8"))["state"], "online")
+
+    def test_direct_stop_preserves_running_job_usage_in_sqlite_and_summary(self) -> None:
+        pid, alice, hid, iid, aid = self._spawn_online_card("labmon-pool-alice-usage")
+        t_start = T0 + 6
+        t_stop = t_start + 1800
+        EP.sync_agent_state(
+            hid,
+            status={
+                "info": {"gpus": [{"i": 0, "uuid": "gpu-u0", "name": "A100", "util": 90, "used": 1000, "total": 40000}]},
+                "running": [{"name": "j1", "attempt_id": aid, "project": "proj-a", "gpus": ["gpu-u0"], "t0": t_start}],
+            },
+            meta={"accel": "A100", "cu_rate": 10.0},
+            instance_id=iid,
+            t=t_start + 2,
+        )
+        # 在线实例仍有 running 任务时被供给侧直接确认停机
+        self.assertTrue(EP.confirm_managed_release(hid, iid, pool_id=pid, provider_stopped=True, t=t_stop))
+        rec = json.loads(EP._file(hid).read_text(encoding="utf-8"))
+        self.assertEqual((rec["state"], rec["released"], rec["closing"]), ("down", True, True))
+        self.assertFalse(any(j.get("status") == "running" for j in rec.get("jobs") or []))
+        psnap, glob = self._archive_snaps(t_stop)
+        self.assertIsNone(PJ.archive_block("proj-a", psnap, glob, t=t_stop))
+        # 重复确认不得重复写 usage 行
+        self.assertFalse(EP.confirm_managed_release(hid, iid, pool_id=pid, provider_stopped=True, t=t_stop + 10))
+        rows = [r for _h, r in DB.query_usage(host=hid, ephemeral_only=True, ephemeral_queue=EP.EPHEMERAL_QUEUE)]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row["n"], row["p"], row["st"], row["attempt_id"]), ("j1", "proj-a", "failed", aid))
+        self.assertEqual((row["s"], row["t"]), (t_start, round(t_stop)))
+        self.assertGreaterEqual(row["t"], row["s"])
+        self.assertEqual(row["cu_rate"], 10.0)
+        # 实例变为 down 后 usage_summary 仍完整统计该段时长、卡时与 CU，且不重复计入
+        summ = EP.usage_summary(alice, days=7, now=t_stop + 60)
+        self.assertEqual((summ["total_hours"], summ["total_gpu_hours"], summ["total_cu"]), (0.5, 0.5, 5.0))
+        self.assertEqual((summ["jobs_failed"], summ["jobs_running"]), (1, 0))
+
+    def test_release_usage_no_dup_after_timeout_and_same_sec_boundary(self) -> None:
+        pid, alice, hid, iid, aid = self._spawn_online_card("labmon-pool-alice-dup")
+        t_start = T0 + 6
+        EP.sync_agent_state(
+            hid,
+            status={"running": [{"name": "j1", "attempt_id": aid, "project": "proj-a", "t0": t_start}]},
+            meta={"accel": "A100", "cu_rate": 6.0},
+            instance_id=iid,
+            t=t_start + 1,
+        )
+        # 先超时转 down 结转过一次，再确认停机不得重复写入 usage
+        EP.tick(t=t_start + 300)
+        self.assertTrue(EP.confirm_managed_release(hid, iid, pool_id=pid, provider_stopped=True, t=t_start + 320))
+        rows = [r for _h, r in DB.query_usage(host=hid, ephemeral_only=True, ephemeral_queue=EP.EPHEMERAL_QUEUE)]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["s"], rows[0]["t"]), (t_start, round(t_start + 300)))
+        # 同秒小数起点立即确认停机时，end_ts >= start_ts 不倒挂
+        hid2, iid2 = "colab-edge-sec", "inst-edge-sec"
+        t_edge = round(T0 + 10.4, 3)
+        EP.register_agent(
+            {"project": "proj-a", "host_id": hid2, "instance_id": iid2, "colab_pool": pid, "accel": "L4", "cu_rate": 4.0},
+            who=alice.name, who_role="admin", t=T0,
+        )
+        EP.sync_agent_state(
+            hid2,
+            status={"running": [{"name": "j-edge", "attempt_id": "att-edge", "project": "proj-a", "t0": t_edge}]},
+            instance_id=iid2,
+            t=t_edge,
+        )
+        self.assertTrue(EP.confirm_managed_release(hid2, iid2, pool_id=pid, provider_stopped=True, t=t_edge))
+        edge_rows = [r for _h, r in DB.query_usage(host=hid2, ephemeral_only=True, ephemeral_queue=EP.EPHEMERAL_QUEUE)]
+        self.assertEqual(len(edge_rows), 1)
+        self.assertGreaterEqual(edge_rows[0]["t"], edge_rows[0]["s"])
+
+    def test_sync_agent_closing_preserves_running_job_usage(self) -> None:
+        pid, alice, _hid, _iid, _aid = self._spawn_online_card("labmon-pool-alice-close")
+        for idx, rel_flag in enumerate((True, False)):
+            hid, iid = f"colab-cls-{idx}", f"inst-cls-{idx}"
+            t_s, t_e = T0 + 100 + idx * 4000, T0 + 1900 + idx * 4000
+            EP.register_agent(
+                {"project": "proj-a", "host_id": hid, "instance_id": iid, "accel": "L4", "cu_rate": 4.0},
+                who=alice.name, who_role="admin", t=t_s - 5,
+            )
+            EP.sync_agent_state(
+                hid,
+                status={"running": [{"name": f"jc-{idx}", "project": "proj-a", "t0": t_s}]},
+                instance_id=iid,
+                t=t_s,
+            )
+            EP.sync_agent_state(
+                hid,
+                status={"running": [{"name": f"jc-{idx}", "project": "proj-a", "t0": t_s}]},
+                meta={"closing": True, "released": rel_flag, "release_pending": False},
+                instance_id=iid,
+                t=t_e,
+            )
+            rows = [r for _h, r in DB.query_usage(host=hid, ephemeral_only=True, ephemeral_queue=EP.EPHEMERAL_QUEUE)]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0]["n"], rows[0]["st"], rows[0]["s"], rows[0]["t"]), (f"jc-{idx}", "failed", round(t_s), round(t_e)))
+        summ = EP.usage_summary(alice, days=7, now=T0 + 6000)
+        self.assertEqual((summ["total_hours"], summ["total_cu"], summ["jobs_failed"]), (1.0, 4.0, 2))
+        self.assertTrue(pid)

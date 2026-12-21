@@ -370,14 +370,19 @@ def flush_pool_side_effects(pool_id: str, *, t: float | None = None) -> dict[str
             continue
         stopped_at = rec.get("created_at", now)
         try:
+            confirmed = False
             if iid:
                 try:
                     # strict_read=True 区分「文件已不存在」与「读取/写入 IO 失败」，绝不吞读错误清补偿
-                    EP.confirm_managed_release(hid, iid, force_undrained=True, strict_read=True, t=stopped_at)
+                    confirmed = EP.confirm_managed_release(
+                        hid, iid, pool_id=pid, provider_stopped=True,
+                        force_undrained=True, strict_read=True, t=stopped_at,
+                    )
                 except EP.EphemeralError as ee:
                     if ee.code != 404:
                         raise
-            confirm_instance_stopped(hid, iid, strict_read=True, t=stopped_at)
+            if not confirmed:
+                confirm_instance_stopped(hid, iid, strict_read=True, t=stopped_at)
             AG.revoke_token(hid, instance_id=iid)
             done_clean_keys.add((hid, iid))
         except Exception:  # noqa: BLE001 — 收尾失败保留在 pending_cleanups，下轮重试杜绝永久占槽
