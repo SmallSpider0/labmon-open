@@ -444,6 +444,8 @@ function isRecoverHardTripped(tr) {
 }
 function autoRecoverStatusText(x) {
   if (!x) return "";
+  const prog = recoverProgressOf(x.id);
+  if (prog) return recoverProgressText(prog);
   const rec = fops().auto_recover || {}, id = x.id, now = D.generated || 0;
   const rt = rec.retry?.[id], tr = rec.tried?.[id], cd = rec.cooldown?.[id];
   const skipped = !!skipRecoverInfo(x), hardTripped = isRecoverHardTripped(tr);
@@ -1878,4 +1880,692 @@ function unlistedCard() {
   };
   return `<div class="card" id="fleet-unlisted"><div class="chd wrap"><b>${esc(t("admin.fops_unlisted_title"))}</b><span class="sm mut">${esc(t("admin.fops_unlisted_sub", {ts: pf?.t ? ts(pf.t) : "—", n: rows.length}))}</span></div>
     ${feedback}<div class="scroll"><table class="utbl"><tr><th>${esc(t("admin.fops_col_job"))}</th><th>${esc(t("admin.fops_col_pool"))}</th><th>${esc(t("admin.fops_unlisted_col_cfg"))}</th><th class="r">${esc(t("member.sh_col_action"))}</th></tr>${rows.map(tr).join("")}</table></div></div>`;
+}
+
+/* ---------- 平台故障自动拉起进度与独立策略抽屉（#1509） ---------- */
+
+const RECOVER_MAX_FALLBACK = 4;
+const RECOVER_DEFAULT_WAIT_S = 180;
+const RECOVER_MAX_WAIT_S = 1800;
+const RECOVER_WAIT_PRESETS = [
+  [0, "admin.rec_wait_now"],
+  [60, "admin.rec_wait_1m"],
+  [180, "admin.rec_wait_3m"],
+  [300, "admin.rec_wait_5m"],
+  [600, "admin.rec_wait_10m"],
+];
+const RECOVER_PHASE_META = {
+  detecting:  {labelKey: "admin.rec_ph_detecting",  descKey: "admin.rec_desc_detecting",  cls: "b-warn", tone: "warn"},
+  paused:     {labelKey: "admin.rec_ph_paused",     descKey: "admin.rec_desc_paused",     cls: "b-mute", tone: "mute"},
+  preflight:  {labelKey: "admin.rec_ph_preflight",  descKey: "admin.rec_desc_preflight",  cls: "b-warn", tone: "warn"},
+  submitting: {labelKey: "admin.rec_ph_submitting", descKey: "admin.rec_desc_submitting", cls: "b-warn", tone: "warn"},
+  submitted:  {labelKey: "admin.rec_ph_submitted",  descKey: "admin.rec_desc_submitted",  cls: "b-warn", tone: "warn"},
+  restoring:  {labelKey: "admin.rec_ph_restoring",  descKey: "admin.rec_desc_restoring",  cls: "b-warn", tone: "warn"},
+  uncertain:  {labelKey: "admin.rec_ph_uncertain",  descKey: "admin.rec_desc_uncertain",  cls: "b-bad",  tone: "bad"},
+  blocked:    {labelKey: "admin.rec_ph_blocked",    descKey: "admin.rec_desc_blocked",    cls: "b-bad",  tone: "bad"},
+  refused:    {labelKey: "admin.rec_ph_refused",    descKey: "admin.rec_desc_refused",    cls: "b-bad",  tone: "bad"},
+  succeeded:  {labelKey: "admin.rec_ph_succeeded",  descKey: "admin.rec_desc_succeeded",  cls: "b-ok",   tone: "ok"},
+  backoff:    {labelKey: "admin.rec_ph_backoff",    descKey: "admin.rec_desc_backoff",    cls: "b-warn", tone: "warn"},
+  watching:   {labelKey: "admin.rec_ph_watching",   descKey: "admin.rec_desc_watching",   cls: "b-warn", tone: "warn"},
+  upgrading:  {labelKey: "admin.rec_ph_upgrading",  descKey: "admin.rec_desc_upgrading",  cls: "b-ok",   tone: "ok"},
+};
+const RECOVER_FAIL_BACKOFF_MS = 15000;
+let RECOVER = {
+  data: null,
+  at: 0,
+  retryAfter: 0,
+  loading: false,
+  err: null,
+  msg: null,
+  saving: false,
+  draft: null,
+  sid: "",
+  offset: 0,
+};
+let RECOVER_CLOCK = null;
+
+function recoverPhaseMeta(phase) {
+  const k = String(phase || "");
+  const spec = ownProp(RECOVER_PHASE_META, k);
+  if (spec) return {phase: k, label: t(spec.labelKey), desc: t(spec.descKey), cls: spec.cls, tone: spec.tone};
+  return {phase: k, label: k || "—", desc: "", cls: "b-mute", tone: "mute"};
+}
+
+function recoverView() {
+  return RECOVER.data || fops().recover_view || null;
+}
+
+function recoverProgressOf(sid) {
+  if (!sid) return null;
+  const opRec = fops().auto_recover || {};
+  const liveRec = RECOVER.data;
+  const opMap = opRec.progress;
+  const liveMap = liveRec?.progress;
+  const opTs = finiteNum(opRec.server_time) ?? -1;
+  const liveTs = finiteNum(liveRec?.server_time) ?? -1;
+  const chosen = liveRec && liveTs >= opTs ? (liveMap || opMap) : (opMap || liveMap);
+  return chosen ? (ownProp(chosen, sid) || null) : null;
+}
+
+function recoverPolicyOf(sid) {
+  if (!sid) return null;
+  const pols = recoverView()?.policies;
+  return pols ? (ownProp(pols, sid) || null) : null;
+}
+
+function recoverFallbackEligible(x) {
+  if (!x) return {ok: false, reason: t("admin.grab_elg_not_found")};
+  if (borrowOf(x)) return {ok: false, reason: t("admin.rec_elg_borrowed")};
+  if (isPromotedSrv(x)) return {ok: false, reason: t("admin.rec_elg_promoted")};
+  const h = hostForSrv(x);
+  if (h?.pool_id) return {ok: false, reason: t("admin.rec_elg_pool_member")};
+  if (h?.caps) {
+    const sup = hostSupports(h, "platform_grab");
+    if (!sup.ok) return {ok: false, reason: sup.why || t("admin.grab_elg_unsupported")};
+  }
+  return {ok: true, reason: ""};
+}
+
+function recoverNowSec() {
+  if (LIVE && RECOVER.at) return Date.now() / 1000 + RECOVER.offset;
+  return finiteNum(recoverView()?.server_time) ?? finiteNum(fops().auto_recover?.server_time) ?? finiteNum(D.generated) ?? Date.now() / 1000;
+}
+
+function recoverRemainSec(prog) {
+  if (!prog) return 0;
+  const raw = Math.max(0, Math.round(finiteNum(prog.remaining_s) || 0));
+  if (!raw || !LIVE || !RECOVER.at) return raw;
+  const base = finiteNum(recoverView()?.server_time) ?? finiteNum(fops().auto_recover?.server_time);
+  const elapsed = base != null ? Math.max(0, recoverNowSec() - base) : 0;
+  return Math.max(0, Math.round(raw - elapsed));
+}
+
+function recoverFmtSec(sec) {
+  const s = Math.max(0, Math.round(sec));
+  if (s >= 60) {
+    const m = Math.floor(s / 60), r = s % 60;
+    return r ? t("admin.rec_dur_ms", {m, s: r}) : t("admin.rec_dur_m", {m});
+  }
+  return t("admin.rec_dur_s", {s});
+}
+
+function recoverNextCheckText(prog) {
+  const tAt = finiteNum(prog?.next_check_at);
+  if (tAt == null) return "";
+  const now = recoverNowSec();
+  const diff = Math.round(tAt - now);
+  if (diff > 0 && diff < 3600) return t("admin.rec_next_in", {dur: recoverFmtSec(diff), ts: tsHM(tAt)});
+  return t("admin.rec_next_at", {ts: tsHM(tAt)});
+}
+
+function recoverTierText(prog) {
+  const tier = finiteNum(prog?.tier);
+  if (tier == null || tier < 1) return "";
+  const n = Math.trunc(tier);
+  if (n === 1) return t("admin.rec_tier_primary");
+  if (prog?.phase === "upgrading") return t("admin.rec_tier_fallback", {tier: n});
+  return t("admin.rec_tier_hit", {tier: n});
+}
+
+function recoverProgressText(prog) {
+  if (!prog) return "";
+  const meta = recoverPhaseMeta(prog.phase);
+  const parts = [meta.label];
+  const tierTxt = recoverTierText(prog);
+  if (tierTxt) parts.push(tierTxt);
+  const rem = recoverRemainSec(prog);
+  if (rem > 0) parts.push(t("admin.rec_wait_rem", {dur: recoverFmtSec(rem)}));
+  const nextTxt = recoverNextCheckText(prog);
+  if (nextTxt) parts.push(nextTxt);
+  if (prog.followup_task_id) parts.push(t("admin.rec_view_followup", {id: prog.followup_task_id}));
+  if (prog.phase === "uncertain" && meta.desc) return `${meta.label} · ${meta.desc}`;
+  if (parts.length === 1 && meta.desc) parts.push(meta.desc);
+  return parts.join(" · ");
+}
+
+function recoverPolicySummary(sid) {
+  const pol = recoverPolicyOf(sid);
+  if (!pol || !pol.enabled) return t("admin.rec_pol_sum_off");
+  const n = Math.max(0, (Array.isArray(pol.targets) ? pol.targets.length : 1) - 1);
+  if (n <= 0) return t("admin.rec_pol_sum_off");
+  const ws = Math.max(0, Math.round(finiteNum(pol.wait_s) ?? RECOVER_DEFAULT_WAIT_S));
+  return ws === 0
+    ? t("admin.rec_pol_sum_on_now", {n})
+    : t("admin.rec_pol_sum_on", {n, wait: recoverFmtSec(ws)});
+}
+
+function recoverProgressBar(x, {compact = false, inPolicy = false} = {}) {
+  const sid = typeof x === "string" ? x : x?.id;
+  const prog = recoverProgressOf(sid);
+  if (!prog) return "";
+  const meta = recoverPhaseMeta(prog.phase);
+  const rem = recoverRemainSec(prog);
+  const nextTxt = recoverNextCheckText(prog);
+  const tierTxt = recoverTierText(prog);
+  const chunks = [];
+  if (tierTxt) chunks.push(`<span class="chip rec-chip">${esc(tierTxt)}</span>`);
+  if (rem > 0) chunks.push(`<span class="rec-meta-item" data-rec-rem="${esc(sid)}">${esc(t("admin.rec_wait_rem", {dur: recoverFmtSec(rem)}))}</span>`);
+  if (nextTxt) chunks.push(`<span class="rec-meta-item" data-rec-next="${esc(sid)}">${esc(nextTxt)}</span>`);
+  const links = [];
+  if (prog.new_sid && (inPolicy || prog.new_sid !== sid)) {
+    links.push(`<a class="lnk rec-lnk" href="${esc(DH.srv(prog.new_sid))}" data-drw="${esc(DH.srv(prog.new_sid))}">${esc(t("admin.rec_view_new_srv", {id: prog.new_sid}))}</a>`);
+  }
+  if (prog.followup_task_id) {
+    const fHref = DH.grab("task:" + prog.followup_task_id);
+    links.push(`<a class="lnk rec-lnk" href="${esc(fHref)}" data-drw="${esc(fHref)}">${esc(t("admin.rec_view_followup", {id: prog.followup_task_id}))}</a>`);
+  }
+  const descHtml = !compact && meta.desc ? `<div class="sm rec-desc">${esc(meta.desc)}</div>` : "";
+  const linksHtml = links.length ? `<span class="rec-bar-links">${links.join("")}</span>` : "";
+  if (compact) {
+    return `<div class="rec-bar compact tone-${esc(meta.tone)}" data-rec-bar="${esc(sid)}" data-rec-phase="${esc(meta.phase)}" ${tip(recoverProgressText(prog))}>`
+      + `<div class="rec-bar-top"><span class="badge ${meta.cls}">${esc(meta.label)}</span>${chunks.join("")}${linksHtml}</div>`
+      + `${prog.phase === "uncertain" ? `<div class="sm rec-desc">${esc(meta.desc)}</div>` : ""}</div>`;
+  }
+  return `<div class="rec-bar tone-${esc(meta.tone)}" data-rec-bar="${esc(sid)}" data-rec-phase="${esc(meta.phase)}">`
+    + `<div class="rec-bar-top"><span class="badge ${meta.cls}">${esc(meta.label)}</span>${chunks.join("")}${linksHtml}</div>`
+    + `${descHtml}</div>`;
+}
+
+function recoverClockStop() {
+  if (RECOVER_CLOCK) { clearInterval(RECOVER_CLOCK); RECOVER_CLOCK = null; }
+}
+
+function recoverClockSync() {
+  const open = LIVE && (!!DKEY?.startsWith("recover:") || onFleetPage());
+  const anyActive = Object.keys(recoverView()?.progress || fops().auto_recover?.progress || {}).length > 0;
+  if (!open || !anyActive) { recoverClockStop(); return; }
+  if (RECOVER_CLOCK) return;
+  RECOVER_CLOCK = setInterval(() => {
+    if (!LIVE || (!DKEY?.startsWith("recover:") && !onFleetPage())) { recoverClockStop(); return; }
+    for (const el of document.querySelectorAll("[data-rec-rem]")) {
+      const sid = el.getAttribute("data-rec-rem") || "";
+      const prog = recoverProgressOf(sid);
+      const rem = recoverRemainSec(prog);
+      if (prog && rem > 0) el.textContent = t("admin.rec_wait_rem", {dur: recoverFmtSec(rem)});
+    }
+    for (const el of document.querySelectorAll("[data-rec-next]")) {
+      const sid = el.getAttribute("data-rec-next") || "";
+      const prog = recoverProgressOf(sid);
+      if (prog) el.textContent = recoverNextCheckText(prog);
+    }
+  }, 1000);
+}
+
+function recoverApplyView(data) {
+  if (!data || typeof data !== "object") return;
+  RECOVER.data = data;
+  RECOVER.at = Date.now();
+  RECOVER.retryAfter = 0;
+  if (typeof data.server_time === "number" && Number.isFinite(data.server_time)) {
+    RECOVER.offset = data.server_time - Date.now() / 1000;
+  }
+}
+
+async function recoverLoad(force = false) {
+  if (!LIVE || !ME?.admin || RECOVER.loading) return;
+  const nowMs = Date.now();
+  if (!force && ((RECOVER.retryAfter && nowMs < RECOVER.retryAfter) || (RECOVER.at && nowMs - RECOVER.at < 20000))) return;
+  RECOVER.loading = true;
+  let changed = false;
+  try {
+    const r = await api("fleet/recover.json", {cache: "no-store"}, {retry: true});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    recoverApplyView(j);
+    RECOVER.err = null;
+    changed = true;
+  } catch (e) {
+    RECOVER.at = Date.now();
+    RECOVER.retryAfter = RECOVER.at + RECOVER_FAIL_BACKOFF_MS;
+    RECOVER.err = t("admin.rec_err_load", {err: e.message || e});
+    changed = true;
+  } finally {
+    RECOVER.loading = false;
+  }
+  if (changed) render(false);
+  recoverClockSync();
+}
+
+function recoverTier1Of(sid, pol) {
+  const x = srvById(sid);
+  const t1 = Array.isArray(pol?.targets) && pol.targets[0]?.pool ? pol.targets[0] : null;
+  if (t1) return {pool: String(t1.pool || "").trim(), spec: String(t1.spec || "").trim()};
+  const bSpec = String(fops().boot?.[sid]?.spec || "").trim();
+  return {pool: String(x?.pool || "").trim(), spec: bSpec};
+}
+
+function recoverEnsureDraft(sid) {
+  if (RECOVER.draft && RECOVER.sid === sid) return RECOVER.draft;
+  const pol = recoverPolicyOf(sid);
+  const t1 = recoverTier1Of(sid, pol);
+  const fb = (Array.isArray(pol?.targets) ? pol.targets.slice(1) : [])
+    .map(item => ({pool: String(item?.pool || "").trim(), spec: String(item?.spec || "").trim()}))
+    .filter(item => item.pool)
+    .slice(0, RECOVER_MAX_FALLBACK);
+  RECOVER.sid = sid;
+  RECOVER.err = null;
+  RECOVER.msg = null;
+  RECOVER.draft = {
+    sid,
+    enabled: !!pol?.enabled,
+    tier1: t1,
+    targets: [t1, ...fb],
+    wait_s: String(pol?.wait_s ?? RECOVER_DEFAULT_WAIT_S),
+    force_ack: !!pol?.force_ack,
+    savedFb: fb.map(item => ({...item})),
+  };
+  return RECOVER.draft;
+}
+
+function recoverAvailablePools(dr, excludeIdx = -1) {
+  const primary = dr?.tier1?.pool || "";
+  const used = new Set();
+  const fb = dr?.targets?.slice(1) || [];
+  fb.forEach((item, i) => {
+    if (i !== excludeIdx && item?.pool) used.add(item.pool);
+  });
+  return grabKnownPools().filter(([p]) => (!primary || p !== primary) && !used.has(p));
+}
+
+function recoverPoolOptions(avail, selectedPool) {
+  const opts = [];
+  if (selectedPool && !avail.some(([p]) => p === selectedPool)) {
+    opts.push({value: selectedPool, label: t("admin.grab_opt_unconfirmed", {val: selectedPool}), display: selectedPool});
+  }
+  for (const [p, info] of avail) {
+    const av = info.exhausted ? t("admin.grab_pool_exhausted") : info.avail_gpus != null ? t("admin.grab_pool_avail", {n: info.avail_gpus}) : t("admin.grab_pool_unknown");
+    const tpl = info.has_template ? t("admin.grab_pool_has_tpl") : t("admin.grab_pool_rebuild");
+    const scope = info.private ? t("admin.grab_pool_priv") : t("admin.grab_pool_pub");
+    opts.push({value: p, label: t("admin.grab_pool_opt", {pool: p, scope, av, tpl}), display: p});
+  }
+  return opts;
+}
+
+function recoverSpecOptions(specs, selectedSpec) {
+  const list = specs || [];
+  const opts = [{value: "", label: t("admin.grab_spec_auto"), display: t("admin.grab_spec_auto")}];
+  if (selectedSpec && !list.some(sp => sp.specificationId === selectedSpec)) {
+    opts.push({value: selectedSpec, label: t("admin.grab_opt_unconfirmed", {val: selectedSpec}), display: selectedSpec});
+  }
+  for (const sp of list) {
+    const nm = sp.specificationName || sp.specificationId;
+    const q = sp.queueNum != null ? t("admin.grab_spec_queue", {n: sp.queueNum}) : "";
+    opts.push({
+      value: sp.specificationId,
+      label: t("admin.grab_spec_opt", {name: nm, avail: sp.quantityAvailable ?? "—", total: sp.specificationAmount ?? "—", q}),
+      display: nm,
+    });
+  }
+  return opts;
+}
+
+function recoverCheckDraft(dr) {
+  const errs = [];
+  if (!dr) return {errs, waitN: RECOVER_DEFAULT_WAIT_S, fb: []};
+  if (!dr.enabled) return {errs, waitN: RECOVER_DEFAULT_WAIT_S, fb: []};
+  const fb = (dr.targets || []).slice(1);
+  if (!fb.length) errs.push(t("admin.rec_err_need_fb"));
+  if (fb.length > RECOVER_MAX_FALLBACK) errs.push(t("admin.rec_err_max_fb", {n: RECOVER_MAX_FALLBACK}));
+  const primary = String(dr.tier1?.pool || "").trim();
+  const seen = new Set();
+  for (const item of fb) {
+    const p = String(item?.pool || "").trim();
+    if (!p) { errs.push(t("admin.rec_err_need_fb")); break; }
+    if (primary && p === primary) { errs.push(t("admin.rec_err_has_primary", {pool: p})); break; }
+    if (seen.has(p)) { errs.push(t("admin.rec_err_dup_pool", {pool: p})); break; }
+    seen.add(p);
+  }
+  const rawW = String(dr.wait_s ?? "").trim();
+  const waitOk = /^\d+$/.test(rawW);
+  const waitN = waitOk ? Number(rawW) : -1;
+  if (!waitOk || waitN < 0 || waitN > RECOVER_MAX_WAIT_S) errs.push(t("admin.rec_wait_err"));
+  return {errs, waitN, fb};
+}
+
+function recoverIsDirty(dr) {
+  if (!dr) return false;
+  const pol = recoverPolicyOf(dr.sid);
+  const curEn = !!pol?.enabled;
+  if (!!dr.enabled !== curEn) return true;
+  if (!dr.enabled) return false;
+  const curW = Math.max(0, Math.round(finiteNum(pol?.wait_s) ?? RECOVER_DEFAULT_WAIT_S));
+  if (String(dr.wait_s ?? "").trim() !== String(curW)) return true;
+  if (!!dr.force_ack !== !!pol?.force_ack) return true;
+  const curFb = (Array.isArray(pol?.targets) ? pol.targets.slice(1) : []).map(x => `${x?.pool || ""}:${x?.spec || ""}`);
+  const drFb = (dr.targets || []).slice(1).map(x => `${x?.pool || ""}:${x?.spec || ""}`);
+  return curFb.length !== drFb.length || curFb.some((v, i) => v !== drFb[i]);
+}
+
+function recoverBuildPayload(dr) {
+  if (!dr.enabled) return {sid: dr.sid, enabled: false};
+  const chk = recoverCheckDraft(dr);
+  return {
+    sid: dr.sid,
+    enabled: true,
+    fallback_targets: dr.targets.slice(1).map(item => ({pool: item.pool, spec: item.spec || ""})),
+    wait_s: Math.trunc(chk.waitN),
+    force_ack: !!dr.force_ack,
+  };
+}
+
+function recoverSyncControls() {
+  const dr = RECOVER.draft;
+  if (!dr) return;
+  const chk = recoverCheckDraft(dr);
+  const hint = document.querySelector("[data-recp-hint]");
+  if (hint) { hint.textContent = chk.errs.join(fopsSemiSep()); hint.hidden = !chk.errs.length; }
+  const canWrite = canOps() && D.server?.role !== "standby";
+  const dirty = recoverIsDirty(dr);
+  document.querySelector('[data-recp="save"]')?.toggleAttribute("disabled", !canWrite || RECOVER.saving || !dirty || chk.errs.length > 0);
+  document.querySelector('[data-recp="reset"]')?.toggleAttribute("disabled", !canWrite || RECOVER.saving || !dirty);
+  const wInput = document.getElementById("rec-wait-s");
+  if (wInput) {
+    const rawW = String(dr.wait_s ?? "").trim();
+    const wInvalid = dr.enabled && (!/^\d+$/.test(rawW) || Number(rawW) < 0 || Number(rawW) > RECOVER_MAX_WAIT_S);
+    wInput.setAttribute("aria-invalid", String(wInvalid));
+  }
+}
+
+function recoverInput(el, evType) {
+  const dr = RECOVER.draft;
+  if (!dr || RECOVER.saving || !canOps()) return;
+  const key = el.dataset?.recp || "";
+  if (key === "wait_s") {
+    dr.wait_s = el.value;
+    RECOVER.msg = null;
+    RECOVER.err = null;
+    const raw = String(el.value || "").trim();
+    for (const btn of document.querySelectorAll('[data-recp="wait-preset"]')) {
+      btn.classList.toggle("on", /^\d+$/.test(raw) && Number(raw) === Number(btn.dataset.val));
+    }
+    return recoverSyncControls();
+  }
+  if (key === "force_ack" && evType === "change") {
+    dr.force_ack = !!el.checked;
+    RECOVER.msg = null;
+    RECOVER.err = null;
+    return recoverSyncControls();
+  }
+}
+
+function recoverMenuSelect(key, val) {
+  const dr = RECOVER.draft;
+  if (!dr || RECOVER.saving || !canOps()) return;
+  const m = /^rec:(pool|spec):(\d+)$/.exec(key);
+  if (!m) return;
+  const kind = m[1], idx = Number(m[2]), fbIdx = idx + 1;
+  if (!dr.targets[fbIdx]) return;
+  if (kind === "pool") {
+    if (dr.targets[fbIdx].pool !== val) {
+      dr.targets[fbIdx] = {pool: val, spec: ""};
+      dr.savedFb = dr.targets.slice(1).map(x => ({...x}));
+    }
+  } else {
+    dr.targets[fbIdx] = {...dr.targets[fbIdx], spec: val};
+    dr.savedFb = dr.targets.slice(1).map(x => ({...x}));
+  }
+  RECOVER.msg = null;
+  RECOVER.err = null;
+  render(false);
+}
+
+function recoverAct(act, ds = {}) {
+  const sid = RECOVER.sid || route().drw?.id || "";
+  const dr = sid ? recoverEnsureDraft(sid) : null;
+  if (!dr || RECOVER.saving) return;
+  if (act === "save") return recoverSave();
+  if (act === "reset") {
+    RECOVER.draft = null;
+    RECOVER.err = null;
+    RECOVER.msg = null;
+    recoverEnsureDraft(sid);
+    return render(false);
+  }
+  if (!canOps() || D.server?.role === "standby") return;
+  if (act === "mode") {
+    const on = ds.val === "on";
+    const elg = recoverFallbackEligible(srvById(sid));
+    if (on && !elg.ok) return;
+    dr.enabled = on;
+    if (on && dr.targets.length <= 1) {
+      const saved = (dr.savedFb || []).filter(item => item?.pool && item.pool !== dr.tier1.pool);
+      if (saved.length) {
+        dr.targets = [dr.tier1, ...saved.slice(0, RECOVER_MAX_FALLBACK)];
+      } else {
+        const avail = recoverAvailablePools(dr);
+        dr.targets = [dr.tier1, {pool: avail[0]?.[0] || "", spec: ""}];
+      }
+    }
+    RECOVER.msg = null;
+    RECOVER.err = null;
+    return render(false);
+  }
+  if (act === "wait-preset") {
+    dr.wait_s = String(ds.val ?? RECOVER_DEFAULT_WAIT_S);
+    RECOVER.msg = null;
+    RECOVER.err = null;
+    return render(false);
+  }
+  if (act === "tier-add") {
+    if (dr.targets.length - 1 >= RECOVER_MAX_FALLBACK) return;
+    const avail = recoverAvailablePools(dr);
+    if (!avail.length) return;
+    dr.targets.push({pool: avail[0][0], spec: ""});
+    dr.savedFb = dr.targets.slice(1).map(x => ({...x}));
+    RECOVER.msg = null;
+    RECOVER.err = null;
+    return render(false);
+  }
+  if (act === "tier-up" || act === "tier-down" || act === "tier-del") {
+    const idx = Number(ds.idx), fbIdx = idx + 1;
+    if (fbIdx < 1 || fbIdx >= dr.targets.length) return;
+    if (act === "tier-up" && fbIdx > 1) {
+      const tmp = dr.targets[fbIdx - 1];
+      dr.targets[fbIdx - 1] = dr.targets[fbIdx];
+      dr.targets[fbIdx] = tmp;
+    } else if (act === "tier-down" && fbIdx < dr.targets.length - 1) {
+      const tmp = dr.targets[fbIdx + 1];
+      dr.targets[fbIdx + 1] = dr.targets[fbIdx];
+      dr.targets[fbIdx] = tmp;
+    } else if (act === "tier-del" && dr.targets.length > 2) {
+      dr.targets.splice(fbIdx, 1);
+    }
+    dr.savedFb = dr.targets.slice(1).map(x => ({...x}));
+    RECOVER.msg = null;
+    RECOVER.err = null;
+    return render(false);
+  }
+}
+
+async function recoverSave() {
+  const dr = RECOVER.draft;
+  if (!dr || RECOVER.saving || !canOps() || D.server?.role === "standby") return;
+  const chk = recoverCheckDraft(dr);
+  if (chk.errs.length) {
+    RECOVER.err = chk.errs.join(fopsSemiSep());
+    return render(false);
+  }
+  const payload = recoverBuildPayload(dr);
+  RECOVER.saving = true;
+  RECOVER.err = null;
+  RECOVER.msg = null;
+  render(false);
+  try {
+    const r = await postJSON("fleet/recover/settings", payload);
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 409 && j?.standby) {
+      throw new Error(t("admin.rec_err_standby"));
+    }
+    if (!r.ok) {
+      throw new Error(j?.error || "HTTP " + r.status);
+    }
+    recoverApplyView(j);
+    RECOVER.draft = null;
+    recoverEnsureDraft(dr.sid);
+    RECOVER.msg = t(payload.enabled ? "admin.rec_saved_on" : "admin.rec_saved_off");
+  } catch (e) {
+    RECOVER.err = t("admin.rec_err_save", {err: e.message || e});
+  } finally {
+    RECOVER.saving = false;
+  }
+  render(false);
+}
+
+function recoverLeave() {
+  recoverClockStop();
+  if (!RECOVER.saving) {
+    RECOVER.draft = null;
+    RECOVER.sid = "";
+    RECOVER.err = null;
+    RECOVER.msg = null;
+  }
+}
+
+function recoverDrawer(sid) {
+  const F = D.fleet;
+  if (!F || F.error || (LIVE && ME && !ME.admin)) return "";
+  if (LIVE && !RECOVER.at && !RECOVER.loading && Date.now() >= (RECOVER.retryAfter || 0)) {
+    setTimeout(() => recoverLoad(false));
+  }
+  const x = srvById(sid);
+  const elg = x ? recoverFallbackEligible(x) : {ok: false, reason: t("admin.rec_missing_srv")};
+  const dr = recoverEnsureDraft(sid);
+  const isStandby = D.server?.role === "standby";
+  const canWrite = canOps() && !isStandby;
+  const dis = !canWrite || RECOVER.saving ? " disabled" : "";
+  const poolMap = new Map(grabKnownPools());
+  const t1Pool = dr.tier1.pool || "—";
+  const t1SpecTxt = dr.tier1.spec ? specName(dr.tier1.pool, dr.tier1.spec) : t("admin.grab_spec_auto");
+  const fb = dr.targets.slice(1);
+  const dirty = recoverIsDirty(dr);
+  const chk = recoverCheckDraft(dr);
+  const progHtml = recoverProgressBar(sid, {inPolicy: true});
+  const sub = x ? `${x.holder} · ${sid}` : sid;
+  const canEnable = canWrite && (elg.ok || dr.enabled);
+
+  const tier1Html = `<section class="ao-sec rec-t1">
+    <div class="ao-sec-hd">
+      <div class="rec-t1-hd"><span class="chip rec-chip">${esc(t("admin.rec_t1_badge"))}</span><b>${esc(t1Pool)}</b><span class="sm mut">· ${esc(t1SpecTxt)}</span></div>
+    </div>
+    <div class="sm mut">${esc(t("admin.rec_t1_note"))}</div>
+  </section>`;
+
+  const elgNote = !elg.ok
+    ? `<div class="rk-need rec-elg-note" role="status">${esc(elg.reason)}</div>`
+    : "";
+
+  const modeSeg = `<section class="ao-sec">
+    <div class="ao-sec-hd">
+      <span class="sm"><b>${esc(t("admin.rec_mode_aria"))}</b></span>
+      <div class="seg" role="group" aria-label="${esc(t("admin.rec_mode_aria"))}">
+        <button type="button" class="btn mini-btn${!dr.enabled ? " pri" : ""}" data-recp="mode" data-val="off" aria-pressed="${!dr.enabled}"${dis}>${esc(t("admin.rec_mode_off"))}</button>
+        <button type="button" class="btn mini-btn${dr.enabled ? " pri" : ""}" data-recp="mode" data-val="on" aria-pressed="${!!dr.enabled}"${!canEnable || !elg.ok || RECOVER.saving ? " disabled" : ""}>${esc(t("admin.rec_mode_on"))}</button>
+      </div>
+    </div>
+    ${elgNote}
+  </section>`;
+
+  let fbBody = "";
+  if (dr.enabled) {
+    const canAdd = fb.length < RECOVER_MAX_FALLBACK && recoverAvailablePools(dr).length > 0 && canWrite && elg.ok;
+    const rowsHtml = fb.map((item, idx) => {
+      const avail = recoverAvailablePools(dr, idx);
+      const pOpts = recoverPoolOptions(avail, item.pool);
+      const sOpts = recoverSpecOptions(poolMap.get(item.pool)?.specs || [], item.spec);
+      const pMenu = filterMenu({
+        key: `rec:pool:${idx}`,
+        id: `rec-pool-${idx}`,
+        value: item.pool,
+        active: !!item.pool,
+        allLabel: t("admin.rec_tier_pick_pool"),
+        prefix: t("admin.rec_tier_pool_lbl"),
+        ariaLabel: t("admin.rec_tier_pool_aria", {n: idx + 2}),
+        open: popIs(`menu:fm:rec:pool:${idx}`, ""),
+        options: pOpts,
+        attrs: dis ? "disabled" : "",
+        wrapCls: "rec-fm rec-fm-pool",
+      });
+      const sMenu = filterMenu({
+        key: `rec:spec:${idx}`,
+        id: `rec-spec-${idx}`,
+        value: item.spec,
+        active: true,
+        allLabel: t("admin.grab_spec_auto"),
+        prefix: t("admin.rec_tier_spec_lbl"),
+        ariaLabel: t("admin.rec_tier_spec_aria", {n: idx + 2}),
+        open: popIs(`menu:fm:rec:spec:${idx}`, ""),
+        options: sOpts,
+        attrs: dis ? "disabled" : "",
+        wrapCls: "rec-fm rec-fm-spec",
+      });
+      return `<div class="rec-tier-row" data-rec-tier="${idx}">
+        <span class="chip grab-tier-tag">${esc(t("admin.rec_tier_alt", {n: idx + 2}))}</span>
+        <div class="rec-tier-picks">${pMenu}${sMenu}</div>
+        <div class="grab-tier-acts">
+          <button type="button" class="btn mini-btn" data-recp="tier-up" data-idx="${idx}" ${idx === 0 || !canWrite || RECOVER.saving ? "disabled" : ""} ${tip(t("admin.grab_tier_up_tip"))}>↑</button>
+          <button type="button" class="btn mini-btn" data-recp="tier-down" data-idx="${idx}" ${idx === fb.length - 1 || !canWrite || RECOVER.saving ? "disabled" : ""} ${tip(t("admin.grab_tier_down_tip"))}>↓</button>
+          <button type="button" class="btn mini-btn danger" data-recp="tier-del" data-idx="${idx}" ${fb.length <= 1 || !canWrite || RECOVER.saving ? "disabled" : ""} ${tip(t("admin.rec_tier_del_tip"))}>×</button>
+        </div>
+      </div>`;
+    }).join("");
+
+    const rawW = String(dr.wait_s ?? "").trim();
+    const presetsHtml = RECOVER_WAIT_PRESETS.map(([sec, lblKey]) =>
+      `<button type="button" class="wq${/^\d+$/.test(rawW) && Number(rawW) === sec ? " on" : ""}" data-recp="wait-preset" data-val="${sec}"${dis}>${esc(t(lblKey))}</button>`
+    ).join("");
+
+    fbBody = `<section class="ao-sec" id="rec-fallback-tiers">
+      <div class="grab-tiers-hd">
+        <span class="sm"><b>${esc(t("admin.rec_tiers_hd"))}</b> (${fb.length}/${RECOVER_MAX_FALLBACK})</span>
+        <button type="button" class="btn mini-btn" data-recp="tier-add" ${canAdd && !RECOVER.saving ? "" : "disabled"} ${tip(fb.length >= RECOVER_MAX_FALLBACK ? t("admin.rec_tier_max_tip", {n: RECOVER_MAX_FALLBACK}) : t("admin.rec_tier_add"))}>${esc(t("admin.rec_tier_add"))}</button>
+      </div>
+      <div class="rec-tiers">${rowsHtml}</div>
+      ${fb.length < RECOVER_MAX_FALLBACK && !recoverAvailablePools(dr).length ? `<div class="sm mut">${esc(t("admin.rec_tier_all_used"))}</div>` : ""}
+    </section>
+    <section class="ao-sec" id="rec-wait-sec">
+      <div class="rec-wait-hd">
+        <label class="sm" for="rec-wait-s"><b>${esc(t("admin.rec_wait_lbl"))}</b></label>
+        ${helpTip("scm_recover")}
+      </div>
+      <div class="rec-wait-row">
+        <input id="rec-wait-s" class="fld-in ao-in" type="number" inputmode="numeric" min="0" max="${RECOVER_MAX_WAIT_S}" step="1" data-recp="wait_s" value="${esc(dr.wait_s ?? RECOVER_DEFAULT_WAIT_S)}" aria-invalid="${chk.errs.includes(t("admin.rec_wait_err"))}"${dis}>
+        <div class="wqs">${presetsHtml}</div>
+      </div>
+    </section>
+    <section class="ao-sec" id="rec-return-sec">
+      <div class="sm mut">${esc(t("admin.rec_return_note"))}</div>
+      <label class="pop-ck rec-force-ck"><input type="checkbox" id="rec-force-ack" data-recp="force_ack"${dr.force_ack ? " checked" : ""}${dis}> ${esc(t("admin.rec_force_ack"))}</label>
+    </section>`;
+  }
+
+  const progressSec = progHtml
+    ? `<section class="ao-sec" id="rec-progress-sec"><div class="ao-sec-hd"><b>${esc(t("admin.rec_sec_progress"))}</b></div>${progHtml}</section>`
+    : "";
+
+  const footNote = isStandby
+    ? `<span class="sm mut">${esc(t("admin.rec_ro_standby"))}</span>`
+    : !canOps() ? opsNote() : "";
+
+  setTimeout(recoverClockSync, 0);
+  return dHead(`<span class="fav">${icon("shield")}</span>`, esc(t("admin.rec_drw_title")), esc(sub), "", helpTip("scm_recover"))
+    + `<div class="db ao-body" id="fleet-recover-drawer">
+      ${RECOVER.loading && !RECOVER.data ? `<div class="sm mut">${esc(t("admin.rec_load_wait"))}</div>` : ""}
+      ${tier1Html}
+      ${modeSeg}
+      ${fbBody}
+      ${progressSec}
+    </div>
+    <footer class="dft ao-dft">
+      <div class="rn-err" data-recp-hint role="status"${chk.errs.length ? "" : " hidden"}>${esc(chk.errs.join(fopsSemiSep()))}</div>
+      ${RECOVER.err ? `<div class="rn-err" role="alert">${esc(RECOVER.err)}</div>` : ""}
+      ${RECOVER.msg ? `<div class="rn-state" role="status">${esc(RECOVER.msg)}</div>` : ""}
+      <div class="ao-foot">
+        ${footNote || `<span></span>`}
+        <div class="ao-foot-acts">
+          ${canWrite ? `<button type="button" class="btn" data-recp="reset" ${!dirty || RECOVER.saving ? "disabled" : ""}>${esc(t("member.acct_sec_ops_reset_go"))}</button>
+          <button type="button" class="btn pri" data-recp="save" ${!dirty || chk.errs.length || RECOVER.saving ? "disabled" : ""}>${esc(RECOVER.saving ? t("common.saving") : t("admin.rec_save_btn"))}</button>` : ""}
+          <button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button>
+        </div>
+      </div>
+    </footer>`;
 }

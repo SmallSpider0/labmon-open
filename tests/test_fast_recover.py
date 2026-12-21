@@ -1,0 +1,441 @@
+"""故障恢复全链路。平台和 SSH 只用内存，登记、租约、队列与 HTTP 路由走隔离实现。"""
+import json
+import os
+import threading
+from unittest.mock import patch
+
+from labmon import fleet as F, fleetboot as FB, fleetgrab as FG, fleetops as FO
+from labmon import i18n, lease, platform as P, serve, users, util
+from labmon.state import save_json
+from tests.fixtures import isolated, make_token, memory_request
+from tests.sizes import MediumTest, SmallTest
+from tests.test_fleetgrab import _clone
+
+NOW = 1_800_000_000
+ORIGIN = "pool-main"
+BACKUP = "pool-spare"
+TARGET = {"pool": BACKUP, "spec": "second"}
+SETTINGS = {"sid": "slot-a", "enabled": True, "fallback_targets": [TARGET]}
+CONFIG = """
+[fleet]
+platform = "https://example.invalid"
+platform_user = "tester"
+auto_recover = true
+public_max = 8
+""" + "".join(f"""
+[[fleet.servers]]
+id = "slot-{key}"
+holder = "user-{key}"
+ssh = "root@192.0.2.10"
+port = {16000 + idx}
+pool = "{ORIGIN}"
+""" for idx, key in enumerate("ab", 1))
+
+
+class _RecoveryFixture:
+    def setUp(self):
+        (isolated(self, lan="on", primary=True) / "hosts.toml").write_text(CONFIG)
+        self.clock = self.enterContext(util.freeze_clock(NOW))
+        self.cfg = F.conf()
+        self.slots = FB.slots(self.cfg)
+        self.events = []
+        self.jobs = {}
+        self.refused = set()
+        self.active = False
+        self.rows = [
+            {"poolName": pool, "poolId": pool, "host": f"192.0.2.{idx}", "specificationId": spec,
+             "quantityAvailable": 4, "specificationAmount": 4, "queueNum": 0, "isSchedule": 0}
+            for idx, (pool, spec) in enumerate(((ORIGIN, "first"), (BACKUP, "second"), ("pool-last", "third")), 10)]
+        save_json(F.state_file("pools.json"), {"t": NOW, "pools": {
+            r["poolName"]: {"id": r["poolId"], "hosts": [r["host"]], "specs": [r]} for r in self.rows}})
+        save_json(F.state_file("boot.json"), {s["id"]: {
+            "holder": s["holder"], "job": s["job"], "pool": ORIGIN, "job_id": "old-" + s["id"],
+            "ip": self.rows[0]["host"], "clone": _clone(s["job"], s["port"], ORIGIN, gpus=1, spec="first")
+        } for s in self.slots})
+        F._save_state({s["id"]: {"fails": 3, "since": NOW - 300, "down": "offline"} for s in self.slots})
+        self.cli = P.Client(self.cfg["platform"])
+        self.cli.call = self.platform
+        self.enterContext(patch.dict(FO.SESS, cli=self.cli, at=NOW, tried=True))
+        self.enterContext(patch.object(FO, "session", return_value={"logged_in": True, "state": "ok"}))
+        self.enterContext(patch.object(FO, "notify", lambda *args, **kwargs: None))
+
+    def platform(self, method, path, body=None):
+        if path.endswith("/addWorkTask"):
+            pool = body["poolId"]
+            self.events.append(("send", pool))
+            if pool in self.refused:
+                raise P.Refused("capacity")
+            jid = f"receipt-{len(self.jobs)}"
+            role = body["taskRoleAddDTOList"][0]
+            self.jobs[jid] = {"id": jid, "taskName": body["taskName"], "poolName": pool,
+                              "port": role["taskHostPortAddDTOList"][0]["hostPort"], "runningCount": 1}
+            return {"id": jid}
+        self.events.append(("read", path))
+        if path.endswith("/list"):
+            rows = [x for x in self.jobs.values() if x["taskName"] == body["taskName"]]
+            return {"workManageVOList": rows, "total": len(rows)}
+        if "/getWorkTaskInfo/" in path:
+            jid = path.split("/")[-1]
+            if jid in self.jobs:
+                row = self.jobs[jid]
+                ip = next(p["host"] for p in self.rows if p["poolName"] == row["poolName"])
+                role = {"status": "1", "portMap": {"22": row["port"]}, "ipAddress": ip, "gpuTotal": 1}
+            else:
+                old = next(s for s in self.slots if "old-" + s["id"] == jid)
+                role = {"status": "1" if self.active else "5", "portMap": {"22": old["port"]}}
+            return {"workTaskRoleVOList": [role]}
+        if path.endswith("/getResourcePool/1"):
+            return self.rows
+        self.fail(path)
+
+    def ssh(self, s, *_args, **_kw):
+        self.events.append(("ssh", s["id"]))
+        return 0, "", ""
+
+    def recover(self, ids=("slot-a",), **kw):
+        save_json(F.state_file("op.json"), {"kind": "recover", "active": True, "ids": ids, "servers": {},
+                  "steps": [{"name": n} for n in FO.steps_of("recover", self.cfg, list(ids))]})
+        FO.run_recover(self.cfg, self.cli, list(ids), pace=0, poll=0, wait_s=0, ssh_wait_s=0,
+                       ssh_fn=self.ssh, probe=lambda _: ("idle", ""), forget_fn=lambda _: None,
+                       down_since=NOW - 300, **kw)
+        return FO.auto_recover_state()["tried"]
+
+
+class RecoveryTest(_RecoveryFixture, SmallTest):
+    def test_batch_submits_all_before_poll_or_ssh(self):
+        with patch.object(FO._Run, "human", lambda _: self.events.append(("pause", ""))):
+            state = self.recover(("slot-a", "slot-b"))
+        self.assertEqual(self.events[:2], [("send", ORIGIN)] * 2)
+        self.assertTrue(all(x["ok"] for x in state.values()), FO.op())
+        self.assertEqual([x[1] for x in self.events if x[0] == "ssh"], ["slot-a", "slot-b"])
+        self.assertEqual(len({r["port"] for r in self.jobs.values()}), 2)
+        self.assertEqual(set(FO.op()["done_at"]), set(state))
+        self.assertFalse(FO.op()["active"])
+
+    def test_uncertain_after_send_never_retries_even_after_new_drop(self):
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        def timeout(c):
+            self.assertTrue(FO.auto_recover_state()["tried"]["slot-a"]["submit_sent"])
+            self.events.append(("send", c["poolId"]))
+            raise TimeoutError()
+        self.cli.submit = timeout
+        tr = self.recover()["slot-a"]
+        self.assertEqual((tr["phase"], tr["submit_sent"]), ("uncertain", True))
+        self.assertFalse(FO._mark_recover_try("slot-a", NOW + 100, NOW + 500))
+        self.recover()
+        self.assertEqual(self.events, [("send", ORIGIN)])
+        self.assertTrue(FO._is_unresolved_submit(FO.auto_recover_state()["tried"]["slot-a"]))
+
+    def test_failed_ssh_does_not_undo_other_receipt(self):
+        self.ssh = lambda s, *a, **kw: (255 if s["id"] == "slot-a" else 0, "", "")
+        tr = self.recover(("slot-a", "slot-b"))
+        self.assertTrue(FO._is_unresolved_submit(tr["slot-a"]), tr)
+        self.assertTrue(tr["slot-b"]["ok"])
+        self.assertEqual(FO.boot()["slot-b"]["job_id"], "receipt-1")
+        self.assertEqual(len(self.jobs), 2)
+
+    def test_full_then_fallback_and_idempotent_return(self):
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        self.refused.add(ORIGIN)
+        self.recover()
+        self.assertIsNone(FO.op().get("error"), FO.op())
+        task, = FG.load_state()["tasks"]
+        self.assertFalse(task["force_ack"])
+        self.assertTrue(task["continue_upgrade"])
+        self.assertIsNone(task["expires_at"])
+        self.assertEqual(task["targets"], [{"pool": ORIGIN, "spec": "first"}])
+        self.assertEqual(task["source_job_id"], "receipt-0")
+        self.assertNotIn("slot-a", {s["id"] for s in FB.slots(F.conf())})
+        current = next(s for s in FB.slots(F.conf()) if s["id"] == task["sid"])
+        attempt = FO._RecoverAttempt(self.slots[0], NOW - 300, False,
+                                     policy={"targets": [*task["targets"], TARGET], "force_ack": False}, plan={"tier": 2})
+        self.assertEqual(FO._recover_upgrade(attempt, F.conf(), current, "receipt-0", NOW), task["id"])
+        self.assertEqual(len(FG.load_state()["tasks"]), 1)
+
+    def test_all_full_keeps_waiting(self):
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        self.refused.update((ORIGIN, BACKUP))
+        for delay in (15, 30, 60, 60):
+            self.assertFalse(self.recover())
+            view = FO.recover_view(self.cfg)
+            st = view["progress"]["slot-a"]
+            self.assertEqual(st["phase"], "watching")
+            self.assertEqual(st["next_check_at"], view["server_time"] + delay)
+            self.clock.advance(1900)
+        self.assertFalse(self.jobs)
+
+    def test_timeout_only_uses_fallback_and_keeps_live_source(self):
+        self.active = True
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        FO._mark_host_fault("slot-a", NOW - 300, NOW)
+        FO._cool_recover("slot-b", NOW, 600, "")
+        launches = []
+        def capture(kind, cfg, **kw):
+            launches.append(kw)
+        for t in (NOW, NOW + 14, NOW + 165):
+            FO.auto_recover_tick(self.cfg, [], t=t, start_fn=capture)
+        self.assertEqual(FO.next_recover_due_at(NOW + 165), NOW + 180)
+        self.assertEqual(FO.recover_view(self.cfg, t=NOW + 165)["progress"]["slot-a"]["remaining_s"], 15)
+        self.assertFalse(launches)
+        FO.auto_recover_tick(self.cfg, [], t=NOW + 180, start_fn=capture)
+        self.assertEqual(launches[0]["live_sources"], {"slot-a"})
+        self.clock.advance(180)
+        self.recover(live_sources=launches[0]["live_sources"])
+        self.assertEqual([v for k, v in self.events if k == "send"], [BACKUP])
+        self.assertIn("slot-a", {s["id"] for s in FB.slots(F.conf())})
+        self.assertEqual(len(FG.load_state()["tasks"]), 1, FO.op())
+
+    def test_scheduler_and_lock(self):
+        self.active = True
+        for s in self.slots:
+            FO._mark_host_fault(s["id"], NOW - 300, NOW)
+        scheduler = serve._GrabScheduler(threading.Event(), now_fn=lambda: NOW, colab_due_fn=lambda _: None)
+        with FO._platform_slot():
+            scheduler.step()
+            self.assertFalse(self.events)
+        self.assertEqual(scheduler.step(), 15)
+        self.assertEqual(len(self.events), 2)
+        scheduler.step()
+        self.assertEqual(len(self.events), 2)
+
+    def test_admin_routes_public_ops_lease_and_errors(self):
+        admin = make_token()
+        for token in (make_token("reader", "user", ("read",)), make_token(scopes=("read",))):
+            self.assertEqual(memory_request("/fleet/recover.json", token)[0], 403)
+            self.assertEqual(memory_request("/fleet/recover/settings", token, body=SETTINGS)[0], 403)
+        self.assertEqual(memory_request("/fleet/recover.json", admin, entry="public")[0], 403)
+        users.set_public_ops("boss", True, "boss")
+        code, _, data = memory_request("/fleet/recover/settings", admin, body=SETTINGS, entry="public")
+        self.assertEqual(code, 200, data)
+        policy = json.loads(data)["policies"]["slot-a"]
+        self.assertEqual(policy["wait_s"], 180)
+        self.assertEqual(policy["targets"], [{"pool": ORIGIN, "spec": "first"}, TARGET])
+        self.assertEqual(json.loads(memory_request("/fleet/recover.json", admin)[2])["policies"]["slot-a"], policy)
+        for change in ({"wait_s": True}, {"wait_s": 1801}, {"fallback_targets": [TARGET, TARGET]},
+                       {"fallback_targets": [{"pool": ORIGIN}]}, {"force_ack": 1}, {"targets": []}):
+            code, _, data = memory_request("/fleet/recover/settings", admin, body={**SETTINGS, **change},
+                                           headers={"Accept-Language": "en"})
+            self.assertEqual(code, 400)
+            self.assertTrue(json.loads(data)["error"].isascii(), data)
+        with patch.object(lease, "primary", return_value=False):
+            self.assertEqual(memory_request("/fleet/recover/settings", admin, body=SETTINGS)[0], 409)
+            self.recover()
+            self.assertFalse(self.events)
+        self.assertNotEqual(i18n.notice("recover_full", label="test").render("en"), i18n.notice("recover_full", label="test"))
+
+    def test_batch_detects_terminal_and_rechecks_identity_before_sending(self):
+        for s in self.slots:
+            FO._mark_host_fault(s["id"], NOW - 300, NOW)
+        calls = []
+        FO.auto_recover_tick(self.cfg, [], t=NOW, start_fn=lambda *a, **kw: calls.append(kw),
+                             human=lambda: self.fail("故障轻巡检不应休眠"))
+        call, = calls
+        self.assertEqual(call["ids"], ["slot-a", "slot-b"])
+        self.assertEqual(call["down_since"], dict.fromkeys(call["ids"], NOW - 300))
+        boots = FO.boot()
+        boots["slot-a"]["job_id"] = "other-job"
+        save_json(F.state_file("boot.json"), boots)
+        tr = self.recover(call["ids"])
+        self.assertNotIn("slot-a", tr)
+        self.assertTrue(tr["slot-b"]["ok"])
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_lease_lost_between_intent_and_send(self):
+        mark = FO._mark_recover_submitting
+        def switch(*args, **kwargs):
+            mark(*args, **kwargs)
+            lease.set_marker(False, "测试切主")
+        with patch.object(FO, "_mark_recover_submitting", switch):
+            self.assertFalse(self.recover(("slot-a", "slot-b")))
+        self.assertFalse(self.events)
+
+    def test_lease_lost_after_receipt_preserves_guard(self):
+        submit = self.cli.submit
+        def switch(c):
+            receipt = submit(c)
+            lease.set_marker(False, "测试切主")
+            return receipt
+        self.cli.submit = switch
+        tr = self.recover(("slot-a", "slot-b"))
+        self.assertEqual(self.events, [("send", ORIGIN)])
+        self.assertTrue(FO._is_unresolved_submit(tr["slot-a"]))
+        self.assertEqual(tr["slot-a"]["new_job_id"], "receipt-0")
+        self.assertNotIn("slot-b", tr)
+
+    def test_multi_fallback_batch_preserves_order_ports_and_explicit_ack(self):
+        for sid in ("slot-a", "slot-b"):
+            FO.set_recover_policy(self.cfg, {**SETTINGS, "sid": sid, "force_ack": sid == "slot-a",
+                                            "fallback_targets": [TARGET, {"pool": "pool-last", "spec": "third"}]}, "admin")
+        self.refused.update((ORIGIN, BACKUP))
+        self.recover(("slot-a", "slot-b"))
+        self.assertEqual([p for k, p in self.events[:6] if k == "send"], [ORIGIN, BACKUP, "pool-last"] * 2)
+        self.assertEqual(len({r["port"] for r in self.jobs.values()}), 2)
+        view = FO.recover_view(F.conf())
+        tasks = FG.view(F.conf())["tasks"]
+        self.assertEqual(len(tasks), 2, FO.op())
+        for task in tasks:
+            self.assertEqual(task["targets"], [{"pool": ORIGIN, "spec": "first"}, TARGET])
+            self.assertEqual(task["force_ack"], task["recovery"]["sid"] == "slot-a")
+            progress = view["progress"][task["sid"]]
+            self.assertEqual((progress["tier"], progress["followup_task_id"]), (3, task["id"]))
+
+    def test_query_timeout_backs_off_whole_batch_and_respects_manual_op(self):
+        for s in self.slots:
+            FO._mark_host_fault(s["id"], NOW - 300, NOW)
+        def timeout(*args):
+            self.events.append(("timeout", ""))
+            raise P.TransientError("offline")
+        self.cli.roles = timeout
+        with FO._platform_slot():
+            save_json(F.state_file("op.json"), {"active": True, "pid": os.getpid(), "sync_op": True,
+                                                "kind": "swap", "ids": ["slot-a"]})
+            self.assertTrue(FO.op()["active"])
+            FO.auto_recover_tick(self.cfg, [], t=NOW)
+            self.assertFalse(self.events)
+        save_json(F.state_file("op.json"), {})
+        for offset in (0, 15, 30):
+            FO.auto_recover_tick(self.cfg, [], t=NOW + offset)
+        self.assertEqual(len(self.events), 1)
+        self.assertEqual(FO.next_recover_due_at(NOW), NOW + FO.RECOVER_ERR_COOL_S)
+
+    def test_non_capacity_refusal_and_disable_policy(self):
+        FO.set_recover_policy(self.cfg, {**SETTINGS, "wait_s": 0}, "admin")
+        def refuse(c):
+            self.events.append(("send", c["poolId"]))
+            raise P.Refused("invalid template")
+        self.cli.submit = refuse
+        tr = self.recover()["slot-a"]
+        self.assertEqual((tr["phase"], tr["submit_sent"]), ("refused", False))
+        self.assertEqual(self.events, [("send", ORIGIN)])
+        view = FO.set_recover_policy(self.cfg, {"sid": "slot-a", "enabled": False}, "admin")
+        self.assertFalse(view["policies"]["slot-a"]["enabled"])
+        self.assertTrue(view["enabled"])
+        self.assertNotIn("policies", FO.view()["auto_recover"])
+
+    def test_first_inspection_batches_stopped_jobs_before_fault_marker(self):
+        batches = []
+        FO.auto_recover_tick(self.cfg, [], t=NOW, start_fn=lambda kind, cfg, **kw: batches.append(kw["ids"]),
+                             human=lambda: self.fail("提交前不应休眠"))
+        self.assertEqual(batches, [["slot-a", "slot-b"]])
+
+    def test_interrupted_batch_releases_only_unsubmitted_slots(self):
+        for sid in ("slot-a", "slot-b"):
+            self.assertTrue(FO._mark_recover_try(sid, NOW - 300, NOW))
+        FO._mark_recover_submitting("slot-a", NOW - 300, NOW)
+        save_json(F.state_file("op.json"), {"active": True, "kind": "recover", "ids": ["slot-a", "slot-b"]})
+        with patch.object(lease, "primary", return_value=False):
+            self.assertFalse(FO.op()["active"])
+            self.assertEqual(len(FO.auto_recover_state()["tried"]), 2)
+        self.assertFalse(FO.op()["active"])
+        tr = FO.auto_recover_state()["tried"]
+        self.assertEqual(tr["slot-a"]["phase"], "uncertain")
+        self.assertTrue(FO._is_unresolved_submit(tr["slot-a"]))
+        self.assertNotIn("slot-b", tr)
+        self.assertFalse(FO._mark_recover_try("slot-a", NOW + 900, NOW + 1200))
+        self.assertTrue(FO._mark_recover_try("slot-b", NOW - 300, NOW + 1200))
+
+    def test_missing_roles_needs_complete_inventory_without_replacement(self):
+        def missing(_jid):
+            raise P.PlatformError("missing", http_status=404)
+        self.cli.roles = missing
+        s = self.slots[0]
+        self.jobs["replacement"] = {"id": "replacement", "taskName": s["job"], "poolName": ORIGIN, "runningCount": 1}
+        self.assertTrue(FO._check_recover_slot(self.cli, s, self.slots, FO.boot()[s["id"]])[2])
+        self.jobs.clear()
+        self.assertEqual(FO._check_recover_slot(self.cli, s, self.slots, FO.boot()[s["id"]])[1:], (False, False, False))
+
+    def test_failed_fallback_preserves_registered_pair_and_peer(self):
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        self.refused.add(ORIGIN)
+        self.ssh = lambda s, *_a, **_k: (255, "", "")
+        tr = self.recover()
+        sid = tr["slot-a"]["new_sid"]
+        self.assertTrue(FO._is_unresolved_submit(tr["slot-a"]))
+        self.assertTrue(FO._is_unresolved_submit(tr[sid]))
+        self.assertEqual({s["id"] for s in FB.slots(F.conf())}, {sid, "slot-a", "slot-b"})
+        self.assertEqual(FO.boot()[sid]["job_id"], "receipt-0")
+        self.assertFalse(FG.load_state()["tasks"])
+        FO._clear_recover_host("slot-a", online_at=NOW + 100)
+        self.assertFalse(FO._mark_recover_try("slot-a", NOW + 300, NOW + 600))
+        self.assertFalse(FO._mark_recover_try(sid, NOW + 300, NOW + 600))
+
+    def test_guard_blocks_grab_and_waiting_grab_takes_precedence(self):
+        task, _ = FG.create_task(self.cfg, {"mode": "migrate", "sid": "slot-a", "targets": [TARGET]},
+                                 account="admin", t=NOW)
+        FO._mark_host_fault("slot-a", NOW - 300, NOW)
+        launched = []
+        FO.auto_recover_tick(self.cfg, [], t=NOW, fast_only=True,
+                             start_fn=lambda kind, cfg, **kw: launched.append((kind, kw["task_id"])))
+        self.assertEqual(launched, [("grab", task["id"])])
+        FO.auto_recover_tick(self.cfg, [], t=NOW, fast_only=True, start_fn=lambda *_a, **_k: self.fail())
+        self.assertNotIn("slot-a", FO.auto_recover_state()["tried"])
+        FO._mark_recover_submitting("slot-a", NOW - 300, NOW)
+        with self.assertRaises(FO._GrabSkipBusy):
+            FO._grab_check_source_and_old_job(self.cfg, task, self.slots[0], now=NOW, confirmed_stopped=True,
+                                              probe=FO._probe, probe_mine=FO._probe)
+
+    def test_inventory_full_does_not_resubmit_until_capacity_returns(self):
+        self.refused.add(ORIGIN)
+        self.recover()
+        self.rows[0]["quantityAvailable"] = 0
+        self.refused.clear()
+        self.clock.advance(2000)
+        self.recover()
+        self.assertEqual([e for e in self.events if e[0] == "send"], [("send", ORIGIN)])
+        self.assertEqual(FO.recover_view(self.cfg)["progress"]["slot-a"]["phase"], "watching")
+        self.rows[0]["quantityAvailable"] = 1
+        self.clock.advance(60)
+        self.assertTrue(self.recover()["slot-a"]["ok"])
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_bilingual_failure_notification_and_unknown_sid(self):
+        boots = FO.boot()
+        boots["slot-a"]["clone"]["taskName"] = "changed"
+        save_json(F.state_file("boot.json"), boots)
+        sent = []
+        with patch.object(FO, "notify", lambda messages, **kw: sent.extend(messages)):
+            self.recover()
+        self.assertTrue(sent)
+        self.assertIn("模板", sent[0])
+        self.assertIn("template", sent[0].render("en"))
+        self.assertNotRegex(sent[0].render("en"), r"[一-龥]|\.\.")
+        self.assertEqual(memory_request("/fleet/recover/settings", make_token(), body={**SETTINGS, "sid": "gone"})[0], 404)
+        self.assertEqual(memory_request("/fleet/recover.json", None)[0], 401)
+
+
+class RecoveryThreadTest(_RecoveryFixture, MediumTest):
+    def test_start_reserves_batch_while_first_ssh_waits(self):
+        entered, release = threading.Event(), threading.Event()
+        def ssh(*args, **kw):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError()
+            return self.ssh(*args, **kw)
+
+        def launch(kind, cfg, **kw):
+            FO.start(kind, cfg, pace=0, wait_s=0, ssh_wait_s=0, ssh_fn=ssh, forget_fn=lambda _: None,
+                     probe=lambda _: ("idle", ""), **kw)
+
+        for s in self.slots:
+            FO._mark_host_fault(s["id"], NOW - 300, NOW)
+        FO.auto_recover_tick(self.cfg, [], t=NOW, start_fn=launch)
+        try:
+            self.assertTrue(entered.wait(3), FO.op())
+            self.assertTrue(FO.op()["active"])
+            self.assertEqual(len(self.jobs), 2)
+            tried = FO.auto_recover_state()["tried"]
+            self.assertEqual(tried["slot-a"]["phase"], "restoring")
+            self.assertEqual(tried["slot-b"]["phase"], "submitted")
+            with self.assertRaises(FO.TransientBusyError):
+                FO.start("sync", self.cfg)
+            with self.assertRaises(FG.GrabError):
+                FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+            FO.auto_recover_tick(self.cfg, [], t=NOW + 30, start_fn=lambda *a, **kw: self.fail())
+        finally:
+            release.set()
+            for worker in threading.enumerate():
+                if worker.name == "fleet-recover":
+                    worker.join(3)
+        self.assertFalse(FO.op()["active"])
+        self.assertEqual(set(FO.op()["done_at"]), {"slot-a", "slot-b"})
+        self.assertTrue(all(x["ok"] for x in FO.auto_recover_state()["tried"].values()))

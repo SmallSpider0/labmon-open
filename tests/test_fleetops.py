@@ -66,7 +66,7 @@ JSONTEXT = """{
 class FleetPlat:
     """模拟平台：作业有各自的端口与镜像；支持真实子串模糊匹配、poolName 过滤、多页分页元数据、roles 状态与提交返回 ID。"""
 
-    def __init__(self, page=50, lag=1, *, fuzzy_name=True, pool_filter=True, real_paging=None, submit_return_id=False):
+    def __init__(self, page=50, lag=1, *, fuzzy_name=True, pool_filter=True, real_paging=None, submit_return_id=False, memory=False):
         self.codes, self.tokens, self.calls, self.page, self.lag = {}, set(), [], page, lag
         self.fuzzy_name = fuzzy_name
         self.pool_filter = pool_filter
@@ -85,6 +85,9 @@ class FleetPlat:
             {"id": "jh", "taskName": "HH", "poolName": PUB, "createTime": "2026-10-20 09:00:00", "runningCount": 0, "port": "15003", "image": REG + "ubuntu:hh"},
             {"id": "j2", "taskName": "BB", "poolName": PUB, "createTime": "2026-11-03 09:00:00", "runningCount": 1, "port": "15002", "image": REG + "ubuntu:bb"},
         ]
+        if memory:
+            self.url = "https://example.invalid/"
+            return
         plat = self
 
         class H(BaseHTTPRequestHandler):

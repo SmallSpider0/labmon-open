@@ -2880,6 +2880,53 @@ def overview_grab() -> dict:
     return d
 
 
+def overview_recover() -> dict:
+    """故障侦测、全满守候和保底回迁。recover_view 供离线接口直接返回。"""
+    d = overview_grab()
+    fleet = d["fleet"]
+    ops = fleet["ops"]
+    servers = {s["id"]: s for s in fleet["servers"]}
+    servers["srv-e"]["platform_fault"]["t"] = NOW - 60
+    new = servers["srv-g"]
+    new.update(pool="pool-backup", public=True)
+    main = {"pool": "pool-public", "spec": "s2a"}
+    priority = {"pool": "pool-private", "spec": "s1"}
+    backup = {"pool": "pool-backup", "spec": "s3a"}
+    policies = {s["id"]: {"enabled": False, "wait_s": 180, "force_ack": False,
+                          "targets": [{"pool": s["pool"], "spec": ""}]} for s in fleet["servers"] + fleet["mine"]}
+    policies["srv-e"].update(enabled=True, targets=[main, priority, backup])
+    policies["srv-i"].update(enabled=True, wait_s=0, targets=[main, backup])
+    policies["srv-g"].update(targets=[backup])
+    grab = ops["grab_view"]
+    task = next(x for x in grab["tasks"] if x["id"] == "g_up10")
+    task.update(sid=new["id"], source_job=new["job"], source_port=new["port"], holder=new["holder"],
+                targets=[priority], target_spec="s1", parent_task_id=None, expires_at=None,
+                recovery={"sid": "srv-prior", "job_id": task["source_job_id"], "original_pool": priority["pool"],
+                          "tier": 2, "live_source": False}, last_note="已在 pool-backup 拉起，守候原池")
+    by_sid = ops["grab"]["by_sid"]
+    by_sid["srv-g"] = {**by_sid.pop("srv-e"), "targets": [priority], "parent_task_id": None}
+    grab["history"] = [x for x in grab["history"] if x["id"] != "g_done9"]
+    for sid, spec, jid in (("srv-e", main["spec"], "j_fault"), ("srv-g", backup["spec"], task["source_job_id"])):
+        server = servers[sid]
+        ops["boot"][sid] = {**ops["boot"]["srv-d"], "holder": server["holder"], "job": server["job"],
+                            "pool": server["pool"], "spec": spec, "job_id": jid, "clone_job": jid,
+                            "ports": {"22": str(server["port"])}, "gpu_uuids": [f"GPU-{sid}-0"]}
+        ops["platform"]["running"].append({"sid": sid, "id": jid, "name": server["job"], "pool": server["pool"]})
+    ops["platform"]["issues"] = ops["platform"]["issues"][1:]
+    base = {"remaining_s": 0, "tier": None, "new_sid": None, "followup_task_id": None}
+    progress = {
+        "srv-e": {**base, "phase": "detecting", "remaining_s": 120, "next_check_at": NOW + 15},
+        "srv-i": {**base, "phase": "watching", "next_check_at": NOW + 60},
+        "srv-g": {**base, "phase": "upgrading", "next_check_at": grab["next_check_at"],
+                  "tier": 2, "new_sid": "srv-g", "followup_task_id": task["id"]},
+    }
+    summary = {"enabled": True, "fault_recheck_s": 15, "server_time": NOW, "progress": progress}
+    ops["auto_recover"].update(summary, retry={"srv-i": {"kind": "pool_full", "pool_attempts": 5, "next_at": NOW + 60}},
+                               cooldown={k: {"until": progress[k]["next_check_at"]} for k in ("srv-e", "srv-i")})
+    ops["recover_view"] = {**summary, "policies": policies}
+    return d
+
+
 def colab_pool_series(pool_id: str, range_key: str = "24h", *, members=("boss", "amy", "bob"), now: float = NOW) -> dict:
     """构造 Colab 池 24h / 7d / 30d 离线合成历史趋势（#1173，用于页面测试与离线预览）。"""
     spec = {"24h": (24, 3600), "7d": (28, 6 * 3600), "30d": (30, 86400)}[range_key]
@@ -4397,6 +4444,7 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_profiles": overview_profiles,
          "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu,
          "overview_pool_timeline": overview_pool_timeline, "overview_pool_timeline_user": overview_pool_timeline_user,
+         "overview_recover": overview_recover,
          "overview_grab": overview_grab, "overview_member_colors": overview_member_colors, "project_member_colors": project_member_colors, "events_member_colors": project_events_member_colors,
          "overview_announcements": overview_announcements, "project_announcements": project_announcements,
          "overview_host_maint": overview_host_maint,

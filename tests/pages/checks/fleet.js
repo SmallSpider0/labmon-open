@@ -1190,12 +1190,12 @@ module.exports = function register(ctx) {
     run(OR2, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     const hFleet2 = el(OR2, "view").innerHTML;
     clean(hFleet2, "fleet recover status cards");
-    has(hFleet2, "公用池暂满，自动候补中（第 2/6 次", "候补主机卡片应展示公用池候补进度");
+    has(hFleet2, "公用池暂满，持续守候中（第 2 次", "候补主机卡片应展示公用池持续守候进度");
     has(hFleet2, "提交结果未确认，已自动停用（阻止重复开机）", "已发提交未知主机卡片应展示自动停用提示");
     const hDrwE2 = page(OR2, "#/hosts/scm/srv/srv-e");
     clean(hDrwE2, "fleet srv-e recover pool_full drawer");
     has(hDrwE2, "自动拉起", "详情抽屉应显示自动拉起状态行");
-    has(hDrwE2, "公用池暂满，自动候补中", "详情抽屉应展示候补原因");
+    has(hDrwE2, "公用池暂满，持续守候中", "详情抽屉应展示持续守候原因");
   });
 
   t("overview", "#750/#917 总览常驻平台登录态与自动续登胶囊（零手动验证码/补登弹窗、熔断与冷却提示、XSS 防护）", () => {
@@ -2168,6 +2168,7 @@ module.exports = function register(ctx) {
 
   registerStandaloneHosts(ctx, makeStandaloneHostsSetup(ctx));
   registerFleetGrab(ctx);
+  registerRecoverPolicy(ctx);
   registerGuiSimplificationA(ctx);
 
   ta("overview", "#455 算力池多用户调度权重可视化 GUI（抽屉实时调权、池卡片只读/管理份额条与调度卡加权）", async () => {
@@ -5064,5 +5065,155 @@ function registerGuiSimplificationA(ctx) {
     has(gHtml, "Pending cleanup task g_1", "pending_cleanup 与 unknown_free 并存时不得被误报为余量待查");
     has(gHtml, "Quota full (waiting)", "reason_codes=quota 应识别为配额满");
     has(gHtml, "Full (waiting)", "reason_codes=exhausted 应识别为满卡");
+  });
+}
+
+function registerRecoverPolicy(ctx) {
+  const {ok, ta, clean, has, ovSrc, mkCtx, J, run, ADMIN_ME, OWNER_ME, el, drw, page, accCtx} = ctx;
+
+  ta("overview", "#1509 平台故障自动拉起 13 态进度、保底回迁跳转与独立策略抽屉（中英双语、无 select）", async () => {
+    const SR = JSON.parse(JSON.stringify(J("overview_recover.json")));
+    const rv = SR.fleet.ops.recover_view;
+    const gv = SR.fleet.ops.grab_view;
+    const calls = [];
+    let nextResp = null;
+    const mkFetch = () => async (u, opts) => {
+      const url = String(u || "");
+      const method = (opts?.method || "GET").toUpperCase();
+      const body = opts?.body ? JSON.parse(opts.body) : null;
+      calls.push([url, method, body]);
+      if (url === "fleet/recover.json") return {ok: true, status: 200, headers: {get: () => null}, json: async () => rv};
+      if (url === "fleet/grab.json") return {ok: true, status: 200, headers: {get: () => null}, json: async () => gv};
+      if (url === "fleet/recover/settings" && method === "POST") {
+        if (nextResp) {
+          const r = nextResp;
+          nextResp = null;
+          return {ok: r.status < 400, status: r.status, headers: {get: () => null}, json: async () => r.body};
+        }
+        const cur = rv.policies[body.sid];
+        const t1 = cur.targets[0];
+        if (!body.enabled) {
+          rv.policies[body.sid] = {enabled: false, wait_s: cur.wait_s, force_ack: false, targets: [t1]};
+        } else {
+          rv.policies[body.sid] = {enabled: true, wait_s: body.wait_s, force_ack: !!body.force_ack, targets: [t1, ...body.fallback_targets]};
+        }
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => JSON.parse(JSON.stringify(rv))};
+      }
+      return {ok: false, status: 501, headers: {get: () => null}, json: async () => ({error: "unsupported"})};
+    };
+
+    const A = mkCtx(ovSrc, SR, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, fetch: mkFetch()});
+    // 1. 13 态映射完整覆盖（中英双语且英文无汉字残留）
+    const phases = ["detecting", "paused", "preflight", "submitting", "submitted", "restoring", "uncertain", "refused", "blocked", "watching", "backoff", "succeeded", "upgrading"];
+    for (const ph of phases) {
+      const mZh = run(A, `recoverPhaseMeta(${JSON.stringify(ph)})`);
+      ok(mZh && mZh.label && mZh.label !== ph && mZh.desc, `中文 13 态映射缺失或未翻译：${ph}`);
+    }
+
+    // 2. 3 台合成主机卡片进度展示（srv-e 侦测倒计时、srv-i 全满持续守候、srv-g 第 2 档保底已挂回迁）
+    const scmHtml = page(A, "#/hosts/scm");
+    clean(scmHtml, "#1509 scm 进度卡片");
+    has(scmHtml, "侦测中");
+    has(scmHtml, "等原池余 2 分钟");
+    has(scmHtml, "下次复查 15 秒 后");
+    has(scmHtml, "全满守候中");
+    ok(!scmHtml.includes("/6 次") && !scmHtml.includes("候补 30 分钟"), "不得再出现旧 6 次/30 分钟候补上限文案");
+    has(scmHtml, "保底已挂回迁");
+    has(scmHtml, "第 2 档保底");
+    has(scmHtml, "回迁任务 g_up10");
+    has(scmHtml, 'href="#/hosts/scm/grab/task%3Ag_up10"');
+
+    // 3. 主机详情抽屉：结构化进度条 + 策略配置直达按钮 + uncertain 硬熔断明确提醒
+    const srvEDrw = drw(A, "#/hosts/scm/srv/srv-e");
+    clean(srvEDrw, "#1509 srv-e 抽屉");
+    has(srvEDrw, 'href="#/hosts/scm/recover/srv-e"');
+    has(srvEDrw, "回退 2 档次要池");
+    has(srvEDrw, "策略配置");
+    run(A, 'D.fleet.ops.auto_recover.progress["srv-d"] = {phase: "uncertain", remaining_s: 0, next_check_at: null, tier: 1, new_sid: null, followup_task_id: null};');
+    const uncHtml = drw(A, "#/hosts/scm/srv/srv-d");
+    has(uncHtml, "结果未知已停用");
+    has(uncHtml, "请人工只读核对，绝不重提");
+    run(A, 'delete D.fleet.ops.auto_recover.progress["srv-d"];');
+
+    // 4. 一键跳转抢卡抽屉定位回迁任务 g_up10 并展示保底回迁徽标
+    const gDrw = drw(A, "#/hosts/scm/grab/task%3Ag_up10");
+    clean(gDrw, "#1509 抢卡回迁定位");
+    has(gDrw, 'class="grab-card focus" data-grab-id="g_up10"');
+    has(gDrw, "保底回迁");
+
+    // 5. 独立策略抽屉 #/hosts/scm/recover/srv-e：零 <select>、第 1 档固定、filterMenu 排除原池与已选池、调序、校验、保存与关闭
+    const recHtml = drw(A, "#/hosts/scm/recover/srv-e");
+    clean(recHtml, "#1509 srv-e 策略抽屉");
+    ok(!recHtml.includes("<select"), "故障恢复策略抽屉严禁出现原生 <select>");
+    has(recHtml, "第 1 档（固定）");
+    has(recHtml, "pool-public");
+    has(recHtml, 'class="seg"');
+    has(recHtml, 'data-help="scm_recover"');
+    has(recHtml, "允许首张回迁单强停保底机实验");
+    // 打开 filterMenu 验证选项已过滤原池 pool-public 与另一档已选池 pool-backup
+    run(A, 'POP = {k: "menu:fm:rec:pool:0", id: ""}; render(false);');
+    const fmHtml = el(A, "drwp").innerHTML;
+    ok(!fmHtml.includes("<select"), "打开 filterMenu 后仍不得出现原生 <select>");
+    ok(!fmHtml.includes('data-fmopt="rec:pool:0" data-fmval="pool-public"'), "备选池菜单须自动过滤原池 pool-public");
+    ok(!fmHtml.includes('data-fmopt="rec:pool:0" data-fmval="pool-backup"'), "备选池菜单须自动过滤其他档位已选池");
+    run(A, "POP = null;");
+    // 校验 wait_s 边界
+    run(A, 'recoverInput({dataset: {recp: "wait_s"}, value: "1801"}, "input");');
+    ok(run(A, 'recoverCheckDraft(RECOVER.draft).errs.length > 0'), "wait_s > 1800 须被拦截");
+    run(A, 'recoverInput({dataset: {recp: "wait_s"}, value: "12.5"}, "input");');
+    ok(run(A, 'recoverCheckDraft(RECOVER.draft).errs.length > 0'), "小数 wait_s 须被拦截");
+    // 调序 + 改 wait_s=300 + 勾 force_ack 并保存：验证 fallback_targets = targets.slice(1)
+    run(A, 'recoverAct("tier-down", {idx: "0"}); recoverAct("wait-preset", {val: "300"}); recoverInput({dataset: {recp: "force_ack"}, checked: true}, "change");');
+    await run(A, 'recoverSave()');
+    const saveOn = calls.filter(([u, m]) => u === "fleet/recover/settings" && m === "POST").at(-1);
+    ok(saveOn && saveOn[2].sid === "srv-e" && saveOn[2].enabled === true && saveOn[2].wait_s === 300 && saveOn[2].force_ack === true, "保存请求体应包含 sid/enabled/wait_s/force_ack");
+    ok(JSON.stringify(saveOn[2].fallback_targets) === JSON.stringify([{pool: "pool-backup", spec: "s3a"}, {pool: "pool-private", spec: "s1"}]), "fallback_targets 应严格等于 targets.slice(1) 且保留新顺序：" + JSON.stringify(saveOn[2].fallback_targets));
+    // 备节点 409 standby: true 与普通 400 错误提示
+    nextResp = {status: 409, body: {error: "standby", standby: true}};
+    run(A, 'recoverAct("mode", {val: "off"});');
+    await run(A, 'recoverSave()');
+    has(el(A, "drwp").innerHTML, "当前为备用看板，策略只读，请到主看板修改");
+    nextResp = {status: 400, body: {error: "备选池不存在"}};
+    await run(A, 'recoverSave()');
+    has(el(A, "drwp").innerHTML, "备选池不存在");
+    // 关闭回退只发送 {sid, enabled: false}
+    await run(A, 'recoverSave()');
+    const saveOff = calls.filter(([u, m]) => u === "fleet/recover/settings" && m === "POST").at(-1);
+    ok(JSON.stringify(saveOff[2]) === JSON.stringify({sid: "srv-e", enabled: false}), "关闭回退应仅发送 {sid, enabled: false}：" + JSON.stringify(saveOff[2]));
+
+    // 6. 不满足跨池准入（借用机）仅支持原地拉起，禁止启用回退
+    const SB = JSON.parse(JSON.stringify(J("overview_recover.json")));
+    const srvD = SB.fleet.servers.find(s => s.id === "srv-d");
+    srvD.borrow = {since: SB.generated - 600, until: SB.generated + 3600, for: ["proj-a"]};
+    const B = mkCtx(ovSrc, SB, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, fetch: mkFetch()});
+    const bDrw = drw(B, "#/hosts/scm/recover/srv-d");
+    has(bDrw, "借用中的服务器仅支持原地拉起");
+    ok(/data-recp="mode" data-val="on"[^>]*disabled/.test(bDrw), "借用机须禁用启用次要池回退按钮");
+
+    // 7. 英文模式：13 态 + 策略抽屉 + 回迁定位抽屉零中文泄露
+    const enMe = {...ADMIN_ME, lang: "en", resolved_lang: "en"};
+    const E = mkCtx(ovSrc, JSON.parse(JSON.stringify(J("overview_recover.json"))), {hash: "#/hosts/scm", filename: "overview.js", me: enMe, fetch: mkFetch()});
+    for (const ph of phases) {
+      const mEn = run(E, `recoverPhaseMeta(${JSON.stringify(ph)})`);
+      ok(mEn && mEn.label && !/[\u4e00-\u9fff]/.test(mEn.label + mEn.desc), `英文 13 态含汉字或缺失：${ph}`);
+    }
+    const enRecDrw = drw(E, "#/hosts/scm/recover/srv-e");
+    has(enRecDrw, "Auto-recover policy");
+    has(enRecDrw, "Tier 1 (fixed)");
+    has(enRecDrw, "Pool: ");
+    ok(!enRecDrw.includes("Fallback pool: "), "英文备选池前缀应精简为 Pool: 以避免宽屏截断");
+    ok(!enRecDrw.includes("<select"), "英文策略抽屉严禁出现原生 <select>");
+    ok(!/[\u4e00-\u9fff]/.test(enRecDrw.replace(/<[^>]+>/g, " ")), "英文策略抽屉可见文案不应含汉字残留");
+    const enGrab = drw(E, "#/hosts/scm/grab/task%3Ag_up10");
+    has(enGrab, "Fallback return");
+
+    // 8. 权限隔离：公网无 public_ops 管理员只读、普通用户不可打开
+    const pubMe = {...ADMIN_ME, entry: "public", ops: false};
+    const P = mkCtx(ovSrc, JSON.parse(JSON.stringify(J("overview_recover.json"))), {hash: "#/hosts/scm", filename: "overview.js", me: pubMe, fetch: mkFetch()});
+    const pubDrw = drw(P, "#/hosts/scm/recover/srv-e");
+    ok(!pubDrw.includes('data-recp="save"'), "公网只读管理员不得渲染保存策略按钮");
+    const U = accCtx(JSON.parse(JSON.stringify(J("overview_recover.json"))), OWNER_ME, "#/hosts/scm");
+    page(U, "#/hosts/scm/recover/srv-e");
+    ok(!run(U, "DKEY"), "普通用户直访 #/hosts/scm/recover/srv-e 不得打开抽屉");
   });
 }

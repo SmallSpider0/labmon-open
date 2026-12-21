@@ -5,15 +5,17 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import sys
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import NO_HOSTS, board, isolated, make_token, post_req, probe_out  # noqa: E402
+from fixtures import NO_HOSTS, isolated, make_token, memory_request, probe_out  # noqa: E402
 from test_fleetops import FleetPlat, PRIV, PUB, cfg as plat_fleet_cfg  # noqa: E402
 from tests.sizes import MediumTest  # noqa: E402
 
@@ -25,18 +27,6 @@ from labmon import platform as P  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon.records import records  # noqa: E402
 from labmon.state import save_json  # noqa: E402
-
-
-def _post(url: str, body: dict, token: str) -> tuple[int, dict]:
-    import urllib.error
-    import urllib.request
-    req = post_req(url, json.dumps(body).encode())
-    req.add_header("Authorization", f"Bearer {token}")
-    try:
-        with urllib.request.urlopen(req, timeout=10) as r:
-            return r.status, json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read())
 
 
 def _jwt_with_exp(exp: float) -> str:
@@ -66,9 +56,7 @@ class AutoRecoverTest(MediumTest):
     def setUp(self):
         self.d = isolated(self, lan="on", hosts_toml=NO_HOSTS).resolve()
         self.enterContext(mock.patch.dict(os.environ, {"LABMON_SECRETS": str(self.d / "secrets")}))
-        self.plat = FleetPlat(lag=0)
-        self.addCleanup(self.plat.srv.server_close)
-        self.addCleanup(self.plat.srv.shutdown)
+        self.plat = FleetPlat(lag=0, submit_return_id=True, memory=True)
         FO.SESS.update(cli=None, at=None, user=None, tried=True)
         self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, tried=False))
 
@@ -80,8 +68,13 @@ class AutoRecoverTest(MediumTest):
 
     def _login_sess(self, now: float, ttl_s: float = 40 * 3600) -> P.Client:
         cli = P.Client(self.plat.url)
-        code = cli.captcha()
-        cli.login("u", "pw", code)
+        def transport(req, timeout):
+            u = urlsplit(req.full_url)
+            query = {k: v[0] for k, v in parse_qs(u.query).items()}
+            result = self.plat.api(req.method, u.path.removeprefix("/api"), query,
+                                   json.loads(req.data) if req.data else None, req.headers)
+            return io.BytesIO(json.dumps(result).encode())
+        cli._open = transport
         tok = _jwt_with_exp(now + ttl_s)
         self.plat.tokens.add(tok)
         cli.token = tok
@@ -143,7 +136,7 @@ class AutoRecoverTest(MediumTest):
         self.assertEqual(self.plat.calls, [])
 
     def test_platform_still_running_enters_fast_recheck_and_respects_cooldown(self):
-        """开启自动拉起且有有效克隆时，首次确认作业仍在运行/排队标故障待修并走 60s 轻巡检，冷却期内不重查。"""
+        """开启自动拉起且有有效克隆时，首次确认作业仍在运行/排队标故障待修并走 15s 轻巡检，冷却期内不重查。"""
         now = 1_800_000_000.0
         cfg = self._cfg()
         self._login_sess(now)
@@ -160,12 +153,12 @@ class AutoRecoverTest(MediumTest):
         self.assertIn("a", ar["platform_fault"])
         self.assertEqual(ar["cooldown"]["a"]["until"], round(now + FO.FAULT_RECHECK_S))
 
-        # 60s 轻巡检冷却期内（30 秒后）不再查平台
+        # 15s 轻巡检冷却期内（10 秒后）不再查平台
         self.plat.calls.clear()
-        FO.auto_recover_tick(cfg, hosts=[], t=now + 30, start_fn=lambda *a, **kw: started.append((a, kw)))
+        FO.auto_recover_tick(cfg, hosts=[], t=now + 10, start_fn=lambda *a, **kw: started.append((a, kw)))
         self.assertEqual(self.plat.calls, [])
 
-        # 60s 到期且平台返回排队中（runningCount=0, status="pending"）同样视为活跃、不动平台
+        # 15s 到期且平台返回排队中（runningCount=0, status="pending"）同样视为活跃、不动平台
         self.plat.jobs[0]["runningCount"] = 0
         self.plat.jobs[0]["status"] = "pending"
         self.plat.calls.clear()
@@ -397,15 +390,13 @@ pool = "{PRIV}"
 """)
         with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hf)}):
             save_json(F.state_file("people.json"), {"AA": {}, "BB": {}})
-            srv = board(self, scopes=("admin",))
-            lan_url = f"http://127.0.0.1:{srv.server_address[1]}"
-            t_admin = os.environ["LABMON_TOKEN"]
-            t_member = make_token("amy", "user", ("read", "project"))
-            code1, _ = _post(f"{lan_url}/fleet/op/skip_recover", {"id": "a", "skip": True}, t_member)
-            self.assertEqual(code1, 403)
-            code2, body2 = _post(f"{lan_url}/fleet/op/skip_recover", {"id": "a", "skip": True}, t_admin)
-            self.assertEqual(code2, 200)
-            self.assertIn("a", body2["auto_recover"]["skip"])
+            path = "/fleet/op/skip_recover"
+            body = {"id": "a", "skip": True}
+            member = make_token("reader", "user", ("read", "project"))
+            self.assertEqual(memory_request(path, member, body=body)[0], 403)
+            code, _, data = memory_request(path, make_token(), body=body)
+            self.assertEqual(code, 200)
+            self.assertIn("a", json.loads(data)["auto_recover"]["skip"])
 
     def test_fleet_low_load_mem_limit_fallback_and_conf_validation(self):
         """顺带校验 _fleet_low_load 支持 mem.limit 与 mem_limit，以及 [fleet] 新配置边界校验。"""
@@ -515,7 +506,7 @@ pool = "{PRIV}"
         for i, delay in enumerate(FO.RECOVER_RETRY_DELAYS_S, 1):
             self._init_recover_op(cfg, "a")
             with mock.patch.object(FO, "notify"), \
-                 mock.patch.object(P, "job_inventory", side_effect=P.TransientError("502")), \
+                 mock.patch.object(FO.FB, "check", side_effect=P.TransientError("502")), \
                  mock.patch.object(FO.R, "begin") as r_begin:
                 FO.run_recover(cfg, cli, ["a"], pace=0, poll=0.01, t=cur, down_since=since)
             r_begin.assert_not_called()
@@ -527,7 +518,7 @@ pool = "{PRIV}"
         # 第 4 次仍瞬态失败 -> 耗尽预算转硬熔断
         self._init_recover_op(cfg, "a")
         with mock.patch.object(FO, "notify") as ntf, \
-             mock.patch.object(P, "job_inventory", side_effect=P.TransientError("502")):
+             mock.patch.object(FO.FB, "check", side_effect=P.TransientError("502")):
             FO.run_recover(cfg, cli, ["a"], pace=0, poll=0.01, t=cur, down_since=since)
         tr = FO.auto_recover_state()["tried"]["a"]
         self.assertIs(tr["ok"], False)
@@ -581,8 +572,8 @@ pool = "{PRIV}"
         self.assertIs(tr2["submit_sent"], False)
         self.assertEqual(tr2["phase"], "refused")
 
-    def test_public_pool_full_waits_dedupes_alert_and_recovers_or_times_out(self):
-        """公用池满卡时不提交、按 2/3/5/5/5/10m 候补并去重通知，出空卡立刻拉起，超 30 分钟转人工。"""
+    def test_public_pool_full_waits_dedupes_alert_and_recovers(self):
+        """明确容量拒收后持续守候，恢复空卡后自动拉起。"""
         now = 1_800_000_000.0
         cfg = self._cfg(public_max=4)
         cli = self._login_sess(now)
@@ -593,7 +584,8 @@ pool = "{PRIV}"
         b_boot = FO.boot()
         b_boot["b"]["clone"]["poolId"] = "p2"
         save_json(F.state_file("boot.json"), b_boot)
-        self.plat.avail["p2"] = 0
+        original = cli.submit
+        cli.submit = mock.Mock(side_effect=P.Refused("capacity"))
         since = round(now - 300)
         notified = []
         cur = now
@@ -610,23 +602,17 @@ pool = "{PRIV}"
         # 满卡候补通知按事件去重只发 1 次
         self.assertEqual(len(notified), 1)
         self.assertIn("自动候补中", notified[0][0])
-        # 超过 30 分钟仍满卡 -> 转人工硬失败
         self._init_recover_op(cfg, "b")
-        with mock.patch.object(FO, "notify", side_effect=lambda ms, **kw: notified.append(ms)):
-            FO.run_recover(cfg, cli, ["b"], pace=0, poll=0.01, t=now + FO.RECOVER_WAIT_POOL_MAX_S + 10, down_since=since)
-        tr = FO.auto_recover_state()["tried"]["b"]
-        self.assertIs(tr["ok"], False)
-        self.assertIs(tr["submit_sent"], False)
-        self.assertIn("候补超时", tr["err"])
-        # 另起新掉线事件：先满卡候补，空卡出现后立即拉起成功
-        save_json(F.state_file("auto_recover.json"), {})
+        FO.run_recover(cfg, cli, ["b"], pace=0, t=now + 1810, down_since=since)
+        self.assertEqual(FO.auto_recover_state()["retry"]["b"]["next_at"], now + 1870)
+        cli.submit = original
         self.plat.avail["p2"] = 1
         self._init_recover_op(cfg, "b")
         with mock.patch.object(FO, "notify"), \
              mock.patch.object(F, "ka_start", return_value=("ok", "started")):
             FO.run_recover(cfg, cli, ["b"], pace=0, poll=0.01, ssh_poll=0.01,
                            probe=lambda sid: ("keepalive", ""), ssh_fn=lambda s, cmd, timeout=60: (0, "", ""),
-                           forget_fn=lambda s: None, t=now + 4000, down_since=round(now + 3700))
+                           forget_fn=lambda s: None, t=now + 4000, down_since=since)
         self.assertIs(FO.auto_recover_state()["tried"]["b"]["ok"], True)
 
     def test_run_recover_triggers_wake_hook_after_releasing_op(self):

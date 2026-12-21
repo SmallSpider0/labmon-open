@@ -511,6 +511,12 @@ const HELP_TIPS = {
     get pts() { return [t("help.tip_scm_auto_p1"), t("help.tip_scm_auto_p2")]; },
     sec: "scm",
   },
+  scm_recover: {
+    get title() { return t("common.htip_t_scm_recover"); },
+    get def() { return t("help.tip_scm_recover_def"); },
+    get pts() { return [t("help.tip_scm_recover_p1")]; },
+    sec: "scm",
+  },
   scm_grab: {
     get title() { return t("common.htip_t_scm_grab"); },
     get def() { return t("help.tip_scm_grab_def"); },

@@ -68,6 +68,7 @@ let GRAB = {
   cfgMsg: null,
   edit: null,
   routeInit: null,
+  focusId: "",
 };
 let GWIZ = null;
 let GRAB_PV_SEQ = 0;
@@ -408,6 +409,7 @@ function grabLeave() {
   GRAB.pendingReload = false;
   grabClockStop();
   GRAB.routeInit = null;
+  GRAB.focusId = "";
   if (!GRAB.edit?.busy) GRAB.edit = null;
   GRAB.err = null;
   GRAB.msg = null;
@@ -1696,6 +1698,10 @@ function grabTaskCard(task, {isAttention = false, isHistory = false} = {}) {
   const upBadge = task.parent_task_id
     ? `<span class="badge b-ok" ${tip(t("admin.grab_card_up_tip", {id: task.parent_task_id}))}>${esc(t("admin.grab_card_up_badge"))}</span>`
     : "";
+  const recInfo = task.recovery && typeof task.recovery === "object" ? task.recovery : null;
+  const recBadge = recInfo
+    ? `<span class="badge b-ok" ${tip(t("admin.grab_card_recovery_tip", {sid: recInfo.sid || "—", tier: recInfo.tier || 2, pool: recInfo.original_pool || "—", live: recInfo.live_source ? t("admin.grab_card_recovery_live") : ""}))}>${esc(t("admin.grab_card_recovery_badge"))}</span>`
+    : "";
   const followupHtml = task.followup_task_id
     ? ` · <span class="sm">${t("admin.grab_card_followup", {id: `<code>${esc(task.followup_task_id)}</code>`})}</span>`
     : "";
@@ -1769,13 +1775,15 @@ function grabTaskCard(task, {isAttention = false, isHistory = false} = {}) {
 
   const noteTxt = (task.status === "waiting" && task.last_reason) ? task.last_reason : (task.last_note || task.last_reason || "");
   const userNoteHtml = task.note ? `<div class="sm grab-user-note">${esc(t("admin.grab_card_note", {note: task.note}))}</div>` : "";
-  return `<div class="grab-card${isAttention ? " att" : ""}${isHistory ? " hist" : ""}" data-grab-id="${esc(task.id)}">
+  const isFocus = !!GRAB.focusId && GRAB.focusId === task.id;
+  return `<div class="grab-card${isAttention ? " att" : ""}${isHistory ? " hist" : ""}${isFocus ? " focus" : ""}" data-grab-id="${esc(task.id)}">
     <div class="grab-hd">
       <div class="grab-hd-l">
         <span class="chip">${esc(modeTxt)}</span>
         <span class="chip grab-prio" ${tip(t("admin.grab_card_prio_tip"))}>P${prio}</span>
         <span class="badge ${stInfo.cls}">${esc(stInfo.label)}</span>
         ${upBadge}
+        ${recBadge}
         ${forceBadge}
       </div>
       <span class="sm mut nw"><code>${esc(task.id)}</code></span>
@@ -1793,7 +1801,9 @@ function grabDrawer(sub = "") {
   if (LIVE && !GRAB.at && !GRAB.loading && Date.now() >= (GRAB.retryAfter || 0)) setTimeout(() => grabLoad(false));
   if (sub && GRAB.routeInit !== sub) {
     GRAB.routeInit = sub;
-    if (canOps()) {
+    if (sub.startsWith("task:")) {
+      GRAB.focusId = sub.slice(5);
+    } else if (canOps()) {
       if (sub === "new") grabInitWizard({mode: "migrate"});
       else if (sub.startsWith("srv:")) {
         const sid = sub.slice(4);
@@ -1804,6 +1814,7 @@ function grabDrawer(sub = "") {
     }
   }
   const v = grabView() || {summary: {waiting: 0, running: 0, paused: 0, attention: 0}, settings: grabCurSettings(), tasks: [], history: []};
+  if (GRAB.focusId && (v.history || []).some(item => item.id === GRAB.focusId)) GRAB.histOpen = true;
   const allActive = grabSortTasks(v.tasks || []);
   const attList = allActive.filter(t => GRAB_ATT_SET.has(t.status));
   const queueList = allActive.filter(t => !GRAB_ATT_SET.has(t.status) && !GRAB_TERM_SET.has(t.status));

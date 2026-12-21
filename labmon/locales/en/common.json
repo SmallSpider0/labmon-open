@@ -1142,6 +1142,7 @@
   "htip_t_scm_ops": "Platform reconciliation",
   "htip_t_scm_borrow": "Borrowing and returning hosts",
   "htip_t_scm_auto": "Auto-ops triggers and safeguards",
+  "htip_t_scm_recover": "Primary wait threshold & fallback return",
   "htip_t_scm_grab": "How target-pool auto-grab works",
   "htip_t_host_maint": "Graceful host maintenance",
   "htip_t_acc_tokens": "When to create access tokens",

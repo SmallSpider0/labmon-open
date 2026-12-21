@@ -1301,6 +1301,14 @@ class _GrabScheduler:
         hosts = (snap or {}).get("hosts")
         return FO.auto_grab_tick(hosts=hosts, t=now)
 
+    @staticmethod
+    def _run_recover_tick(now: float) -> None:
+        snap = snapshot() or {}
+        if (snap.get("lan") or {}).get("ok", True):
+            messages = FO.auto_recover_tick(hosts=snap.get("hosts"), t=now, fast_only=True)
+            if messages:
+                notify(messages, cat="fleet_ops")
+
     def step(self) -> float:
         """执行单步判定与到期调度，返回下次建议等待秒数（无活跃任务返回 IDLE_WAIT_S）。"""
         if not LS.primary():
@@ -1308,6 +1316,7 @@ class _GrabScheduler:
         deadlines: list[float] = []
         with self._lock:
             for label, due_fn, tick_fn in (
+                (i18n.notice("recover_policy"), FO.next_recover_due_at, self._run_recover_tick),
                 ("SCM 目标池抢卡", self._scm_due_fn, self._scm_tick_fn),
                 ("Colab 池抢卡", self._colab_due_fn, self._colab_tick_fn),
             ):
@@ -3524,6 +3533,12 @@ class Handler(BaseHTTPRequestHandler):
     def _get_fleet_op(self, who: U.Ident, path: str) -> None:
         return self._json(200, FO.view())
 
+    def _get_fleet_recover(self, who: U.Ident, path: str) -> None:
+        return self._json(200, FO.recover_view(F.conf()), cache="private, no-cache")
+
+    def _post_fleet_recover(self, path: str, who: U.Ident) -> None:
+        return self._fleet_grab_call(who, lambda cfg, body: FO.set_recover_policy(cfg, body, who.name), wake=True)
+
     def _get_fleet_grab(self, who: U.Ident, path: str) -> None:
         return self._json(200, FG.view(), cache="private, no-cache", etag=True)
 
@@ -3811,7 +3826,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(404, {"error": "主机清单里没有 [fleet] 段"})
             out = fn(cfg, body)
         except FG.GrabError as x:
-            return self._json(x.code, {"error": str(x)})
+            return self._json(x.code, {"error": x.args[0] if isinstance(x.args[0], i18n.Notice) else str(x)})
         except (ConfigError, PF.PlatformError) as x:
             return self._json(409, {"error": str(x)})
         if wake:
@@ -6006,12 +6021,14 @@ ROUTES = [
     _R("GET", r"/p/[^/]+/collect/status\.json", "project", own="path", handler="_get_collect_status"),
     _R("GET", r"/p/.*", "read", own="path", handler="_get_project_page"),                           # 项目页：普通用户只看自己的项目（#167）
     _R("GET", r"/fleet/op\.json", "read", admin=True, handler="_get_fleet_op"),   # 平台操作进度只给管理员
+    _R("GET", r"/fleet/recover\.json", "admin", admin=True, ops=True, handler="_get_fleet_recover"),
     _R("GET", r"/fleet/grab\.json", "read", admin=True, handler="_get_fleet_grab"),  # 目标池自动抢卡队列与状态（#1098），只给管理员
     _R("GET", r"/fleet/pools\.json", "read", admin=True, handler="_get_fleet_pools"),   # 平台资源池余量只给管理员
     _R("GET", r"/fleet/plan\.json", "read", admin=True, handler="_get_fleet_plan"),   # 开机/换人/换节点向导预览只给管理员
     _R("GET", r"/fleet/person/.*\.json", "read", admin=True, handler="_get_fleet_person"),         # 人员详情只给管理员
     _R("GET", r"/fleet/[^/]+\.json", "read", own="fleet_srv", handler="_get_fleet_detail"),        # 服务器曲线：管理员全看，普通用户只看本人持有（#211）
     _R("GET", r"/fleet/.*", "read", admin=True, handler="_get_fleet_fallback"),                       # 兜底：其余组内路由只给管理员
+    _R("POST", r"/fleet/recover/settings", "admin", admin=True, ops=True, handler="_post_fleet_recover"),
     _R("POST", r"/fleet/grab/preview", "admin", admin=True, ops=True, handler="_post_fleet_grab_preview"),
     _R("POST", r"/fleet/grab/create", "admin", admin=True, ops=True, handler="_post_fleet_grab_create"),
     _R("POST", r"/fleet/grab/settings", "admin", admin=True, ops=True, handler="_post_fleet_grab_settings"),
