@@ -1546,21 +1546,20 @@ class LabmonAgent:
             cmd = [py, wpath, "run", "--host", hid, "--replace", "--daemon"]
         if p.get("standalone", True):
             cmd.append("--standalone")
+        pidf = os.path.join(wh, "hosts", hid, "worker.pid")
+
+        # 首次拉起也可能留有已退出进程的 PID。
+        previous = int(old_pid) if old_pid else _read_pid_file(pidf)
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False, **_no_window_kwargs())
         if r.returncode != 0:
             return {"ok": False, "rc": r.returncode, "out": r.stdout + r.stderr, "error": (r.stderr or r.stdout).strip()}
-        # 拉起核对（#686，与 workerctl.run_out("start") 的远端脚本同一口径）：新 worker 等旧的做完这一轮、退出后才写 worker.pid，
-        # 其间 ls 报“未运行”；有旧 worker 就等 pid 文件换成别的 PID，最多 START_WAIT_S 秒，再隔 START_CHECK_S 秒看 ls，“运行中”且不是旧 PID 才算成了
-        pidf = os.path.join(wh, "hosts", hid, "worker.pid")
-        for _ in range(START_WAIT_S if old_pid else 0):
-            try:
-                with open(pidf, encoding="utf-8") as f:
-                    now_pid = f.read().strip()
-            except OSError:
-                now_pid = ""
-            if now_pid and now_pid != old_pid:
+        # 与 workerctl.run_out("start") 同步：先等新 PID，再留足启动即崩的复核时间。
+        wait_s, step = (START_WAIT_S, 1) if old_pid else (min(START_WAIT_S, 15), 0.5)
+        for _ in range(int(wait_s / step)):
+            now_pid = _read_pid_file(pidf)
+            if now_pid and now_pid != previous:
                 break
-            time.sleep(1)
+            time.sleep(step)
         time.sleep(START_CHECK_S)
         r_chk = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15, shell=False, **_no_window_kwargs())
         out = (r_chk.stdout or "") + (r_chk.stderr or "")
