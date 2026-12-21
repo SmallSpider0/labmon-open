@@ -4,13 +4,14 @@ from __future__ import annotations
 import io
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Mapping, Sequence
 from unittest import mock
 
 from tests import run as runner
-from tests.sizes import SmallTest
+from tests.sizes import MediumTest, SmallTest
 
 
 def _touch_fake_exe(bin_dir: Path, name: str) -> Path:
@@ -127,28 +128,33 @@ class PrePrCheckSmallTest(SmallTest):
                     self.assertEqual(steps[0].commands, (["git", "diff", "--check"], ["git", "diff", "--cached", "--check"]))
                     self.assertIn("tests/test_help_docs_ratchet.py", steps[1].commands[0])
                     self.assertEqual(steps[2].commands[0][-4:], ["--select=F", "--max-line-length=200", "labmon", "tools"])
-                    self.assertEqual(steps[3].commands[0][-2:], [str((runner.ROOT / "tools" / "type_gate.py").resolve()), "all"])
+                    gate = str((runner.ROOT / "tools" / "type_gate.py").resolve())
+                    self.assertEqual([cmd[-2:] for cmd in steps[3].commands], [[gate, "pyright"], [gate, "checkjs"]])
                     self.assertEqual(steps[4].commands[0][1:], ["-IBS", str((runner.ROOT / "tools" / "py38_smoke.py").resolve())])
                     if label == "parallel_fast":
                         self.assertEqual(steps[5].commands[0][-2:], ["--workers", "4"])
+
+
+class PrePrExecutionTest(MediumTest):
+    """执行阶段会启动真实线程，所有外部命令均使用桩。"""
 
     def test_run_pre_pr_cli_short_circuits_on_failure_and_passes_when_green(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             home, _sys_bin, base_env = _setup_fake_toolchain(root)
             cases = [
-                ("all_green", [], None, 0, 7, "PASS: 全部 6 项门禁通过"),
-                ("fail_step2_ratchets", ["--ratchets-only"], 2, 1, 3, "在第 2/5 步中断"),
-                ("fail_step1_cached_diff", [], 1, 3, 2, "FAIL(rc=3)"),
+                ("all_green", [], None, 0, 8, "PASS: 全部 6 项门禁通过"),
+                ("fail_step2_ratchets", [], "--size", 1, 7, "已执行 5/6 项，1 项失败"),
+                ("fail_step1_cached_diff", [], "--cached", 3, 2, "FAIL(rc=3)"),
             ]
-            for label, argv, fail_call_idx, fail_rc, exp_calls, exp_text in cases:
+            for label, argv, fail_arg, fail_rc, exp_calls, exp_text in cases:
                 with self.subTest(case=label):
                     called: list[list[str]] = []
 
                     def _fake_runner(cmd: Sequence[str], *, cwd: Path, env: Mapping[str, str], stream: object) -> int:
                         called.append(list(cmd))
                         self.assertEqual(env.get("LABMON_REQUIRE_TSC"), "1")
-                        if fail_call_idx is not None and len(called) - 1 == fail_call_idx:
+                        if fail_arg in cmd:
                             return fail_rc
                         return 0
 
@@ -162,6 +168,28 @@ class PrePrCheckSmallTest(SmallTest):
             with mock.patch.object(runner, "run_pre_pr_cli", return_value=0) as m_cli:
                 self.assertEqual(runner.main(["pre-pr", "--ratchets-only"]), 0)
                 m_cli.assert_called_once_with(["--ratchets-only"], stream=None)
+
+    def test_parallel_commands_start_together_and_failures_print_in_order(self) -> None:
+        barrier = threading.Barrier(5, timeout=5)
+
+        def run(cmd, *, stream, **kwargs):
+            if cmd[0] == "git":
+                return 0
+            barrier.wait()
+            if cmd[-1] in ("pyright", "checkjs"):
+                stream.write(f"{cmd[-1]} 出错\n")
+                return 7 if cmd[-1] == "pyright" else 8
+            return 0
+
+        with tempfile.TemporaryDirectory() as td:
+            home, _, base = _setup_fake_toolchain(Path(td))
+            buf = io.StringIO()
+            rc = runner.run_pre_pr_cli(["--ratchets-only"], stream=buf, base_env=base, home_dir=home, cmd_runner=run)
+            self.assertEqual(rc, 7)
+            text = buf.getvalue()
+            self.assertLess(text.index("pyright 出错"), text.index("checkjs 出错"))
+            self.assertIn("rc=8", text)
+            self.assertIn("[PASS] 5/5", text)
 
     def test_missing_flake8_or_py38_reports_clear_error_without_silent_skip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -187,7 +215,7 @@ class PrePrCheckSmallTest(SmallTest):
                     self.assertEqual(rc, 2)
                     out = buf.getvalue()
                     self.assertIn(exp_err, out)
-                    self.assertIn(f"在第 {exp_step_no}/5 步中断", out)
+                    self.assertIn(f"[FAIL(rc=2)] {exp_step_no}/5", out)
 
 
 if __name__ == "__main__":

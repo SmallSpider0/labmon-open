@@ -20,6 +20,7 @@ import argparse
 import contextlib
 import dataclasses
 import importlib.util
+import io
 import json
 import os
 import re
@@ -32,6 +33,7 @@ import threading
 import time
 import unittest
 import unittest.util as _unittest_util
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -620,6 +622,17 @@ def load_timings(path: str | Path | None) -> dict[str, float]:
     return timings
 
 
+def _module_cost(module: str, count: int) -> float:
+    """缺历史耗时时按文件大小估算，多个类分摊同一模块，避免重复计权。"""
+    filename = getattr(sys.modules.get(module), "__file__", None)
+    try:
+        size = os.path.getsize(filename) if filename else 0
+    except OSError:
+        size = 0
+    # 一般用例约 2 KiB，保留按条数的基础权重，兼顾夹具多和参数化的模块。
+    return 0.025 * (1 + size / (2048 * count)) if size else 0.05
+
+
 def partition_cases(
     cases: Sequence[unittest.TestCase],
     workers: int,
@@ -631,18 +644,30 @@ def partition_cases(
         return []
     n_workers = max(1, int(workers))
     groups: dict[str, list[str]] = {}
+    modules: dict[str, str] = {}
+    small: set[str] = set()
+    counts_by_module: dict[str, int] = {}
     for case in cases:
         gk = _shard_group_key(case)
-        groups.setdefault(gk, []).append(_safe_test_id(case))
+        module = case.__class__.__module__
+        modules[gk] = module
+        counts_by_module[module] = counts_by_module.get(module, 0) + 1
+        tid = _safe_test_id(case)
+        groups.setdefault(gk, []).append(tid)
+        if test_size_of(case) == "small":
+            small.add(tid)
 
+    costs = {mod: _module_cost(mod, count) for mod, count in counts_by_module.items()}
     timing_map = timings or {}
     weighted: list[tuple[float, int, str, list[str]]] = []
     for gk in sorted(groups):
         ids = sorted(groups[gk])
-        if timing_map:
-            weight = sum(max(0.01, float(timing_map.get(tid, timing_map.get(gk, 0.05)))) for tid in ids)
-        else:
-            weight = float(len(ids))
+        # SmallTest 禁止子进程、线程与网络，冷启动时按普通用例的一半估算。
+        cost = costs[modules[gk]]
+        weight = 0.0
+        for tid in ids:
+            fallback = timing_map.get(gk, cost / 2 if tid in small else cost)
+            weight += max(0.01, float(timing_map.get(tid, fallback)))
         weighted.append((weight, len(ids), gk, ids))
 
     weighted.sort(key=lambda item: (-item[0], -item[1], item[2]))
@@ -1481,8 +1506,6 @@ def _execute_parallel_shards(
     worker_timeout: float,
 ) -> list[dict[str, Any]]:
     """在独立临时协调目录中并发运行全部分片，支持 failfast 立即取消与无锁 SIGINT/SIGTERM 清理。"""
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     cancel_event = threading.Event()
     procs_lock = threading.Lock()
     active_procs: dict[int, dict[str, Any]] = {}
@@ -1496,7 +1519,9 @@ def _execute_parallel_shards(
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
 
     try:
-        with tempfile.TemporaryDirectory(prefix="labmon-test-parallel-") as coord_tmp:
+        # macOS 的默认临时目录很深，分片再嵌套临时目录会超出 Unix 套接字路径上限。
+        base = "/tmp" if sys.platform == "darwin" else None
+        with tempfile.TemporaryDirectory(prefix="labmon-test-parallel-", dir=base) as coord_tmp:
             coord_root = Path(coord_tmp)
             pool = ThreadPoolExecutor(max_workers=len(shards))
             cancel_on_shutdown = False
@@ -1657,6 +1682,15 @@ def _write_utf8_lf(path: Path, text: str) -> None:
         fh.write(text)
 
 
+def _worker_count(value: str) -> int:
+    if value == "auto":
+        # 每个分片独立发现整个套件并可能持有 AST，限制内存与磁盘争用。
+        return min(2, os.cpu_count() or 1)
+    if not value.isdecimal() or int(value) < 1:
+        raise argparse.ArgumentTypeError("--workers 必须为正整数或 auto")
+    return int(value)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tests/run.py",
@@ -1705,9 +1739,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-j",
         "--workers",
-        type=int,
-        default=1,
-        help="并行分片 worker 进程数（默认 1 串行，>1 按稳定测试 ID 独立隔离并发）",
+        metavar="N|auto",
+        type=_worker_count,
+        help="分片进程数或 auto（按 CPU 数，最多 2）。默认全套 auto、指定目标 1，串行复现用 -j 1",
     )
     parser.add_argument(
         "--timings",
@@ -2008,9 +2042,10 @@ def build_pre_pr_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-j",
         "--workers",
-        type=int,
-        default=1,
-        help="可选：步骤 6 全量快测（small,medium）的并行分片进程数（默认 1）",
+        metavar="N|auto",
+        type=_worker_count,
+        default="auto",
+        help="快测分片进程数或 auto（默认按 CPU 数，最多 2）",
     )
     return parser
 
@@ -2027,7 +2062,7 @@ def build_pre_pr_steps(
     home_dir: Path | None = None,
     allow_py_flake8_module: bool = True,
 ) -> list[PrePrStep]:
-    """按「由快到慢、早失败省时间」拼装与 CI 对齐的开 PR 前本地预检步骤列表。"""
+    """按汇总展示顺序拼装开 PR 前的预检门禁。"""
     py = python_exe or sys.executable
     t_dir = (repo_root / "tests") if tests_dir is None else tests_dir
     run_py = str((t_dir / "run.py").resolve())
@@ -2091,8 +2126,8 @@ def build_pre_pr_steps(
     steps.append(
         PrePrStep(
             key="type-gate",
-            title="类型门禁（tools/type_gate.py all：pyright + checkJs）",
-            commands=([py, "-I", type_gate_py, "all"],),
+            title="类型门禁（pyright + checkJs）",
+            commands=tuple([py, "-I", type_gate_py, mode] for mode in ("pyright", "checkjs")),
         )
     )
 
@@ -2116,9 +2151,7 @@ def build_pre_pr_steps(
         )
 
     if not ratchets_only:
-        fast_cmd = [py, run_py, "--size", "small,medium", "--slowest", "10"]
-        if int(workers) > 1:
-            fast_cmd.extend(["--workers", str(int(workers))])
+        fast_cmd = [py, run_py, "--size", "small,medium", "--slowest", "10", "--workers", str(workers)]
         steps.append(
             PrePrStep(
                 key="fast-tests",
@@ -2181,13 +2214,49 @@ def _write_pre_pr_summary(
     headline = (
         f"全部 {total_steps} 项门禁通过"
         if ok
-        else f"在第 {len(records)}/{total_steps} 步中断"
+        else f"已执行 {len(records)}/{total_steps} 项，{sum(not row[2] for row in records)} 项失败"
     )
     out.write(f"\n[pre-pr] {verdict}: {headline}（总耗时 {total_elapsed:.2f}s）\n")
     for idx, title, passed, sec, rc in records:
         tag = "PASS" if passed else f"FAIL(rc={rc})"
         out.write(f"  [{tag}] {idx}/{total_steps} {title} — {sec:.2f}s\n")
     out.flush()
+
+
+def _run_parallel_gates(
+    steps: Sequence[PrePrStep], runner: Any, cwd: Path, env: Mapping[str, str], out: Any,
+) -> list[tuple[int, str, bool, float, int]]:
+    """只读门禁同时启动，按声明顺序输出，两个类型检查合为一个门禁。"""
+
+    def execute(cmd: list[str]) -> tuple[int, float, str]:
+        log = io.StringIO()
+        start = time.monotonic()
+        try:
+            rc = int(runner(cmd, cwd=cwd, env=env, stream=log))
+        except OSError as exc:
+            log.write(f"无法执行 {cmd[0]}：{exc}\n")
+            rc = 2
+        return (rc if rc >= 0 else 1), time.monotonic() - start, log.getvalue()
+
+    records = []
+    with ThreadPoolExecutor(max_workers=sum(len(s.commands) for s in steps)) as pool:
+        pending = [(step, [pool.submit(execute, cmd) for cmd in step.commands]) for step in steps]
+        for idx, (step, futures) in enumerate(pending, 2):
+            out.write(f"\n===> {step.title}\n")
+            rc, elapsed = 0, 0.0
+            if step.missing_error:
+                out.write(f"[pre-pr] 错误：{step.missing_error}\n")
+                rc = 2
+            for cmd, future in zip(step.commands, futures):
+                code, duration, log = future.result()
+                if len(futures) > 1:
+                    out.write(f"  {cmd[-1]}（rc={code}，{duration:.2f}s）\n")
+                out.write(log)
+                elapsed = max(elapsed, duration)
+                rc = rc or code
+            records.append((idx, step.title, not rc, elapsed, rc))
+            out.flush()
+    return records
 
 
 def run_pre_pr_cli(
@@ -2202,11 +2271,9 @@ def run_pre_pr_cli(
     allow_py_flake8_module: bool = True,
     cmd_runner: Any = None,
 ) -> int:
-    """执行 tests/run.py pre-pr [--ratchets-only] [targets ...] 子命令，任一步失败立即返回非零退出码。"""
+    """执行 tests/run.py pre-pr [--ratchets-only] [targets ...] 子命令，空白检查或并行门禁失败后不启动后续测试。"""
     parser = build_pre_pr_arg_parser()
     args = parser.parse_args(list(argv))
-    if args.workers <= 0:
-        parser.error("--workers 必须为正整数")
 
     out = sys.stdout if stream is None else stream
     runner_fn = _default_pre_pr_cmd_runner if cmd_runner is None else cmd_runner
@@ -2238,56 +2305,38 @@ def run_pre_pr_cli(
         total = len(steps)
         records: list[tuple[int, str, bool, float, int]] = []
 
-        for idx, step in enumerate(steps, start=1):
-            out.write(f"\n===> [{idx}/{total}] {step.title}\n")
-            out.flush()
-            step_t0 = time.monotonic()
-            if step.missing_error:
-                elapsed = time.monotonic() - step_t0
-                out.write(f"[pre-pr] 错误：{step.missing_error}\n")
+        # 第一道门禁包含两次有序的 git 检查。只读门禁全部结束后才启动快测与追加目标。
+        gates = [s for s in steps if s.key in {"ratchets", "flake8", "type-gate", "py38-smoke"}]
+        for idx, step in enumerate(steps, 1):
+            if step in gates:
+                if step is not gates[0]:
+                    continue
+                out.write("\n===> 并行检查棘轮、flake8、pyright、checkJs、Python 3.8 冒烟\n")
                 out.flush()
-                records.append((idx, step.title, False, elapsed, 2))
-                _write_pre_pr_summary(
-                    out,
-                    ok=False,
-                    total_steps=total,
-                    records=records,
-                    total_elapsed=time.monotonic() - t_start,
-                )
-                return 2
-
-            step_rc = 0
-            for cmd in step.commands:
-                rc = int(runner_fn(cmd, cwd=repo_root, env=env, stream=stream))
-                if rc != 0:
-                    step_rc = rc if rc > 0 else 1
-                    break
-            elapsed = time.monotonic() - step_t0
-            if step_rc != 0:
-                out.write(f"--- [{idx}/{total}] 失败：{step.title}（rc={step_rc}，耗时 {elapsed:.2f}s）\n")
+                records.extend(_run_parallel_gates(gates, runner_fn, repo_root, env, out))
+                rc = next((row[4] for row in records if not row[2]), 0)
+            else:
+                out.write(f"\n===> [{idx}/{total}] {step.title}\n")
                 out.flush()
-                records.append((idx, step.title, False, elapsed, step_rc))
-                _write_pre_pr_summary(
-                    out,
-                    ok=False,
-                    total_steps=total,
-                    records=records,
-                    total_elapsed=time.monotonic() - t_start,
-                )
-                return step_rc
-
-            out.write(f"--- [{idx}/{total}] 通过：{step.title}（{elapsed:.2f}s）\n")
-            out.flush()
-            records.append((idx, step.title, True, elapsed, 0))
+                start = time.monotonic()
+                rc = 0
+                for cmd in step.commands:
+                    rc = int(runner_fn(cmd, cwd=repo_root, env=env, stream=stream))
+                    if rc:
+                        rc = max(1, rc)
+                        break
+                records.append((idx, step.title, not rc, time.monotonic() - start, rc))
+            if rc:
+                break
 
     _write_pre_pr_summary(
         out,
-        ok=True,
+        ok=not rc,
         total_steps=total,
         records=records,
         total_elapsed=time.monotonic() - t_start,
     )
-    return 0
+    return rc
 
 
 def main(argv: Sequence[str] | None = None, *, stream: Any = None) -> int:
@@ -2302,8 +2351,6 @@ def main(argv: Sequence[str] | None = None, *, stream: Any = None) -> int:
         if not args._worker_report:
             parser.error("--_worker-manifest 必须同时提供 --_worker-report")
         return _run_worker_manifest(Path(args._worker_manifest), Path(args._worker_report))
-    if args.workers <= 0:
-        parser.error("--workers 必须为正整数")
     try:
         parse_size_spec(args.size)
     except ValueError as exc:
@@ -2319,7 +2366,7 @@ def main(argv: Sequence[str] | None = None, *, stream: Any = None) -> int:
         disable_resources=args.disable_resource,
         verbosity=verbosity,
         failfast=args.failfast,
-        workers=args.workers,
+        workers=args.workers or (1 if args.targets else _worker_count("auto")),
         timings_path=args.timings or None,
         worker_timeout=args.worker_timeout,
         stream=stream,

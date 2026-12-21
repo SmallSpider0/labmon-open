@@ -24,6 +24,7 @@ import os
 import re
 import sys
 import unittest
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -77,12 +78,19 @@ def _is_cached_path_expr(expr: str) -> bool:
     return ("queues" in expr) and (".json" in expr)
 
 
+@lru_cache(maxsize=1)
+def _metric_nodes(tree: ast.AST) -> tuple[ast.AST, ...]:
+    """同一文件的四项指标共用一次遍历，只保留当前文件的候选节点。"""
+    kinds = (ast.Import, ast.ImportFrom, ast.Call, ast.Subscript)
+    return tuple(node for node in ast.walk(tree) if isinstance(node, kinds))
+
+
 def count_time_sleep(tree: ast.AST) -> int:
     """统计 AST 中真实 time.sleep(...)（含模块别名与 *.time.sleep）及 from time import sleep 调用次数。"""
     mod_aliases: set[str] = set()
     sleep_aliases: set[str] = set()
     calls: list[ast.Call] = []
-    for node in ast.walk(tree):
+    for node in _metric_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "time":
@@ -171,7 +179,7 @@ def count_cached_write_text(tree: ast.AST) -> int:
     """按执行顺序递归遍历所有复合语句，统计对被缓存读 JSON 文件执行原地 .write_text(...) 的次数。"""
     has_wt = any(
         isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "write_text"
-        for n in ast.walk(tree)
+        for n in _metric_nodes(tree)
     )
     if not has_wt:
         return 0
@@ -301,7 +309,7 @@ def count_time_patch(tree: ast.AST) -> int:
     patch_aliases: set[str] = {"patch"}
     time_aliases: set[str] = {"time"}
     calls: list[ast.Call] = []
-    for node in ast.walk(tree):
+    for node in _metric_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "time":
@@ -360,7 +368,7 @@ def count_manual_env_state(tree: ast.AST) -> int:
     """统计 AST 中在 os.environ 上手动读写/保存/恢复 LABMON_STATE 或 LABMON_HOSTS 的次数。"""
     env_aliases: set[str] = set()
     candidates: list[ast.AST] = []
-    for node in ast.walk(tree):
+    for node in _metric_nodes(tree):
         if isinstance(node, ast.ImportFrom) and node.module == "os":
             for alias in node.names:
                 if alias.name == "environ":
@@ -508,7 +516,8 @@ def scan_suite_metrics(root: Path = ROOT) -> dict[str, Any]:
 
     for p, rel in SCAN.iter_files(root, "tests", (".py",)):
         src = SCAN.read_text(root, rel)
-        tree = SCAN.parse_ast(root, rel)
+        # 测试源码只在这里扫描一次，逐文件释放，避免长期持有整套测试的 AST。
+        tree = ast.parse(src, filename=rel)
 
         if "sleep" in src:
             c_sleep = count_time_sleep(tree)

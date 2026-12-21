@@ -23,6 +23,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import ROOT  # noqa: E402,F401
+from tests import _repo_scan  # noqa: E402
 from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 
 from labmon import push as P  # noqa: E402
@@ -1879,9 +1880,9 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
         """静态 AST 守卫：全仓 labmon/ 所有 notify(...) 调用必须显式传合法 cat=，且业务模块不得绕过 service.py 直调 push.one。"""
         pkg = ROOT / "labmon"
         allowed_dynamic_notify = {"serve.py", "fleet.py"}
-        for py in sorted(pkg.rglob("*.py")):
+        for py, path in _repo_scan.iter_files(ROOT, "labmon"):
             rel = py.relative_to(pkg).as_posix()
-            tree = ast.parse(py.read_text(encoding="utf-8"), filename=rel)
+            tree = _repo_scan.parse_ast(ROOT, path)
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Call):
                     continue

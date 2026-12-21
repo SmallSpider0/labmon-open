@@ -51,6 +51,33 @@ class ParallelPartitionSmallTest(SmallTest):
         a_ids = {runner._safe_test_id(_A("test_1")), runner._safe_test_id(_A("test_2"))}
         self.assertIn(a_ids, [set(s1[0]), set(s1[1])])
 
+    def test_worker_defaults_and_explicit_controls(self) -> None:
+        with mock.patch.object(os, "cpu_count", return_value=10), mock.patch.object(runner, "run_tests", return_value=(0, {})) as run:
+            for args, expected in (([], 2), (["--size", "small,medium"], 2), (["tests.test_pure"], 1),
+                                   (["--workers", "auto"], 2), (["-j", "1"], 1), (["-j", "6"], 6)):
+                runner.main(args)
+                self.assertEqual(run.call_args.kwargs["workers"], expected)
+            parser = runner.build_pre_pr_arg_parser()
+            self.assertEqual(parser.parse_args([]).workers, 2)
+            self.assertEqual(parser.parse_args(["-j", "auto"]).workers, 2)
+        with mock.patch.object(os, "cpu_count", return_value=None):
+            self.assertEqual(runner._worker_count("auto"), 1)
+
+    def test_partition_file_size_fallback_and_history_priority(self) -> None:
+        modules = {}
+        cases = []
+        for name in ("light_a", "light_b", "heavy"):
+            module = types.ModuleType(name)
+            module.__file__ = name + ".py"
+            modules[name] = module
+            cls = type("Case", (SmallTest,), {"__module__": name, "test_one": lambda self: None})
+            cases.append(cls("test_one"))
+        sizes = {"light_a.py": 1024, "light_b.py": 1024, "heavy.py": 32768}
+        with mock.patch.dict(runner.sys.modules, modules), mock.patch.object(os.path, "getsize", side_effect=sizes.get):
+            self.assertEqual(runner.partition_cases(cases, 2)[0], [cases[2].id()])
+            history = {case.id(): cost for case, cost in zip(cases, (1, 5, 1))}
+            self.assertEqual(runner.partition_cases(cases, 2, timings=history)[0], [cases[1].id()])
+
     def test_partition_keeps_module_fixture_together(self) -> None:
         fake_mod = types.ModuleType("_fake_mod_with_fixture")
         fake_mod.setUpModule = lambda: None  # type: ignore[attr-defined]
