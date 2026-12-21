@@ -2058,87 +2058,119 @@ function registerAccountActions(ctx) {
     ok(!dExtShare.includes('class="dfold ext-share-fold" data-extshare>'), "从共享入口打开时归属与共享成员应直接展开");
   });
 
-  t("auth", "#1184/#1216/#1239 aiOnboardPrompt 扩展支持 Colab 池主纯 Python Drive OAuth 接入与共享池成员自动发现且零明文令牌", () => {
+  t("auth", "#1184/#1216/#1239/#1520 aiOnboardPrompt 精简三段 Colab 提示词、按 cliReady 兜底且零明文令牌", () => {
     const A = accCtx(OV, ADMIN_ME);
-    const qaHint = run(A, "AI_QA_TOOL_HINT");
 
-    // 1. kind: "colab"（池主接入个人 Colab 供给端：纯 Python drive-login + drive-setup 一步到位）
-    const ownerPub = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab", poolId: "colab:alice", poolLabel: "Alice 池", poolRoot: "labmon_pool"})');
+    // 1. kind: "colab"（池主接入：5 行精简，细节回指 colab.md，按 cliReady 切换安装/CA 兜底）
+    const ownerReady = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab", poolId: "colab:alice", poolLabel: "Alice 池", poolRoot: "labmon_pool", cliReady: true})');
+    ok(ownerReady.split("\n").length <= 5, "colab 池主提示词应精简为 ≤ 5 行");
     for (const kw of [
       "https://board.example",
       "colab:alice",
       "Alice 池",
       "labmon update",
-      "google-colab-cli",
+      "labmon login",
+      "SKILL.md",
+      "colab.md",
+      "google-colab-cli >= 0.8.0",
+      "升级前征得我同意",
       "colab login",
-      "Google Drive",
-      "labmon_pool",
       "labmon colab drive-login",
-      "高级 → 转至应用（不安全）→ 继续",
       "labmon colab drive-setup --pool colab:alice --pool-root labmon_pool --json",
       "labmon colab host token --pool colab:alice --save",
       "0600",
       "labmon colab host install --pool colab:alice",
-      "labmon colab drive",
-      "push-out",
-      "--out-dir <租约out目录>",
-      "--log <日志路径>",
-      "LABMON_OUT_DIR",
-      "<base-dir>/output",
-      "--attempt-id <attempt_id>",
-      "effective_require_drive_sync",
-      "drive_sync_ready",
-      "labmon colab sync --scan-drive --pool-root labmon_pool",
-      "labmon colab host status --pool colab:alice",
-      "严禁要求我贴明文令牌",
-      qaHint,
+      "labmon colab host status --pool colab:alice --json",
+      "绝不要向我索要口令",
     ]) {
-      ok(ownerPub.includes(kw), "colab 池主提示词缺少关键内容：" + kw);
+      ok(ownerReady.includes(kw), "colab 池主提示词缺少关键内容：" + kw);
     }
-    ok(!ownerPub.includes("本地 CA 公钥证书"), "公网入口 colab 池主提示词不应提本地 CA");
+    ok(!ownerReady.includes("本地 CA 公钥证书"), "公网或 cliReady=true 池主提示词不应提本地 CA");
+    ok(!ownerReady.includes("高级 → 转至应用（不安全）→ 继续"), "重复的 Google 弹窗教程应收回 colab.md");
+    ok(!ownerReady.includes("push-out"), "应急 push-out 细节应收回 colab.md");
     for (const bad of ["Bearer ", "BEGIN PRIVATE KEY", "password=", "token=", "lmcp_"]) {
-      ok(!ownerPub.includes(bad), "colab 池主提示词绝不可含敏感字样：" + bad);
+      ok(!ownerReady.includes(bad), "colab 池主提示词绝不可含敏感字样：" + bad);
     }
-    const ownerLan = run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "colab", poolId: "colab:alice"})');
-    has(ownerLan, "本地 CA 公钥证书");
-    has(ownerLan, "labmon colab drive-login");
-    has(ownerLan, "labmon colab drive-setup --pool colab:alice --json");
-    has(ownerLan, "labmon colab host token --pool colab:alice --save");
-    has(ownerLan, "labmon colab drive push-out");
+    const ownerLanMissing = run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "colab", poolId: "colab:alice", cliReady: false})');
+    has(ownerLanMissing, "本地 CA 公钥证书");
+    has(ownerLanMissing, "labmon colab drive-setup --pool colab:alice --json");
+    has(ownerLanMissing, "labmon colab host token --pool colab:alice --save");
+    const ownerLanReady = run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "colab", poolId: "colab:alice", cliReady: true})');
+    ok(!ownerLanReady.includes("本地 CA 公钥证书"), "cliReady=true 时内网池主提示词不应重复塞 CA 教程");
 
-    // 2. kind: "colab_member"（共享池非池主成员：不含供给端安装，引导自动发现共享目录，删除过时「无需 Google 账号」）
-    const memDrive = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab_member", poolId: "colab:boss", poolLabel: "课题组 A100 池", member: "amy", poolRoot: "labmon_pool"})');
+    // 2. kind: "colab_member"（共享池成员：4 行精简，cliReady=true 不带 URL/CA，绝不泄露供给端命令）
+    const memReady = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab_member", poolId: "colab:boss", poolLabel: "课题组 A100 池", member: "amy", poolRoot: "labmon_pool", cliReady: true})');
+    ok(memReady.split("\n").length === 4, "colab_member 成员提示词应精简为 4 行");
     for (const kw of [
       "colab:boss",
       "课题组 A100 池",
       "无需安装 `google-colab-cli`",
-      "无需启动本机供给端",
-      "labmon update",
+      "启动本机供给端",
+      "SKILL.md",
+      "colab.md",
       "labmon colab pools --json",
       "my_drive",
-      "folder_id",
-      "labmon colab drive push colab:boss --project <proj> ./src",
-      "labmon colab drive fetch colab:boss --project <proj>",
-      "PIP_CACHE_DIR=/tmp/labmon/pip-cache",
-      "python3 -m venv --system-site-packages .venv",
-      "labmon colab drive pull --local --pool colab:boss --src projects/<proj>/<子目录> --dst ./results",
-      "labmon queue new colab:boss jobs.txt --project <proj>",
-      "labmon queue add colab:boss jobs.txt --project <proj>",
+      "drive push",
+      "queue",
+      "wait",
+      "drive fetch",
+      "labmon update",
+      "labmon login",
+      "labmon colab drive-login",
       "labmon_pool/users/amy/projects/<proj>/",
       "labmon_pool/shared/",
+      "绝不要向我索要口令",
     ]) {
-      ok(memDrive.includes(kw), "colab_member 成员提示词缺少关键内容：" + kw);
+      ok(memReady.includes(kw), "colab_member 成员提示词缺少关键内容：" + kw);
     }
-    ok(!memDrive.includes("无需 Google 账号"), "成员提示词绝不可再含过时「无需 Google 账号」说法");
-    ok(!memDrive.includes("drive pull --local --pool colab:boss --project"), "drive pull 绝不可出现不支持的 --project 参数");
+    ok(!memReady.includes("https://board.example"), "cliReady=true 时成员提示词应省略看板地址");
+    ok(!memReady.includes("PIP_CACHE_DIR"), "venv/PIP_CACHE_DIR 细节应收回 colab.md");
+    ok(!memReady.includes("无需 Google 账号"), "成员提示词绝不可再含过时「无需 Google 账号」说法");
     for (const leak of ["colab host token", "colab host install", "colab host status", "colab login", "lmcp_", "Bearer "]) {
-      ok(!memDrive.includes(leak), "colab_member 成员提示词绝不可透出池主供给端或凭据步骤：" + leak);
+      ok(!memReady.includes(leak), "colab_member 成员提示词绝不可透出池主供给端或凭据步骤：" + leak);
     }
-    // 未启用 Drive 同步时省略共享 Drive 目录说明，仍引导自动发现
-    const memNoDrive = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab_member", poolId: "colab:boss", member: "amy"})');
+    const memMissingLan = run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "colab_member", poolId: "colab:boss", member: "amy", cliReady: false})');
+    has(memMissingLan, "https://192.0.2.10:8443");
+    has(memMissingLan, "本地 CA 公钥证书");
+    ok(!memMissingLan.includes("看板（看板地址："), "地址措辞不应重复出现两次「看板」");
+    const memNoDrive = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab_member", poolId: "colab:boss", member: "amy", cliReady: true})');
     ok(!memNoDrive.includes("/users/amy/projects/"), "未配置 Drive 同步时成员提示词不应冗余展示 Drive 目录约定");
     ok(!memNoDrive.includes("无需 Google 账号"), "无 Drive 同步时也不应出现过时「无需 Google 账号」说法");
     has(memNoDrive, "labmon colab pools --json");
+
+    // 3. kind: "colab_drive_setup"（4 行精简，保留 upgrade / sync / default 意图并按 cliReady 切换）
+    const dsUp = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab_drive_setup", poolId: "colab:alice", poolRoot: "labmon_pool", upgradeRequired: true, cliReady: true})');
+    const dsSync = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab_drive_setup", poolId: "colab:alice", poolRoot: "labmon_pool", shareReady: true, autoSyncReady: false, cliReady: false})');
+    const dsDef = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab_drive_setup", poolId: "colab:alice", poolRoot: "labmon_pool", cliReady: true})');
+    for (const txt of [dsUp, dsSync, dsDef]) {
+      ok(txt.split("\n").length === 4, "colab_drive_setup 提示词应精简为 4 行");
+      ok(!txt.includes("高级 → 转至应用（不安全）→ 继续"), "重复弹窗教程应收回 colab.md");
+      has(txt, "labmon colab drive-login");
+      has(txt, "绝不要向我索要口令");
+    }
+    has(dsUp, "升级");
+    has(dsUp, "labmon colab host install --pool colab:alice");
+    has(dsSync, "补齐");
+    has(dsSync, "从上述地址安装");
+    has(dsSync, "labmon update");
+    const dsLanMissing = run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "colab_drive_setup", poolId: "colab:alice", poolRoot: "labmon_pool", cliReady: false})');
+    has(dsLanMissing, "本地 CA 公钥证书");
+    has(dsDef, "drive_share_ready");
+    has(dsDef, "drive_sync_ready");
+
+    // 4. 英文双语精简输出无中文残余且含 cliReady 分支
+    for (const [kind, extra] of [
+      ["colab", ""],
+      ["colab_member", ", poolRoot: 'labmon_pool'"],
+      ["colab_drive_setup", ", poolRoot: 'labmon_pool', upgradeRequired: true"],
+    ]) {
+      const enReady = run(A, `aiOnboardPrompt("https://board.example/", "public", {kind: "${kind}", poolId: "colab:alice", member: "amy", cliReady: true, lang: "en"${extra}})`);
+      const enMiss = run(A, `aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "${kind}", poolId: "colab:alice", member: "amy", cliReady: false, lang: "en"${extra}})`);
+      ok(!/[\u4e00-\u9fff]/.test(enReady) && !/[\u4e00-\u9fff]/.test(enMiss), `英文 ${kind} 提示词不应混入中文`);
+      ok(enReady.split("\n").length <= 5 && enMiss.split("\n").length <= 5, `英文 ${kind} 提示词应为 4–5 行`);
+      has(enReady, "labmon update");
+      has(enMiss, "labmon-ca.crt");
+    }
   });
 
   ta("auth", "#1216 账号页 Google 邮箱按需加载、保存同步、清空二次确认与跨账号缓存清理", async () => {

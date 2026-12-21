@@ -389,6 +389,13 @@ class PagesTest(LargeTest):
             defs = [name for name, src in js_sources.items() if re.search(rf"\bfunction\s+{fn}\s*\(", src)]
             self.assertEqual(defs, ["account.js"], f"{fn} 应仅在 overview_js/account.js 定义一次，实际：{defs}")
 
+        # 1b. activeCliTokens 与 hasActiveCliToken 全仓仅在 common.js 定义，且 home.js/colab.js 不重复手写过期过滤
+        for fn in ("activeCliTokens", "hasActiveCliToken"):
+            defs = [name for name, src in js_sources.items() if re.search(rf"\bfunction\s+{fn}\s*\(", src)]
+            self.assertEqual(defs, ["common.js"], f"{fn} 应仅在 common.js 定义一次，实际：{defs}")
+        for name in ("home.js", "colab.js"):
+            self.assertNotIn("tk.until == null", js_sources[name], f"{name} 不应手写令牌过期过滤")
+
         # 2. 统一存储展示组件（storageBar / storageTrendSvg / storageOverviewCard）在 storage.js 唯一定义，共享盘与 Google Drive 共用
         sto = js_sources["storage.js"]
         for fn in ("storageBar", "storageTrendSvg", "storageOverviewCard", "driveOwnerCard", "driveTab", "colabPoolDriveStrip"):
@@ -407,7 +414,7 @@ class PagesTest(LargeTest):
 
         # 4. docs/concepts.md 同步登记唯一实现
         concepts = Path(ROOT, "docs", "concepts.md").read_text(encoding="utf-8")
-        for tok in ("aiOnboardPrompt", "aiPromptBox", "storageBar", "storageTrendSvg", "storageOverviewCard", "driveOwnerCard", "driveTab", "colabPoolDriveStrip"):
+        for tok in ("aiOnboardPrompt", "aiPromptBox", "activeCliTokens", "hasActiveCliToken", "storageBar", "storageTrendSvg", "storageOverviewCard", "driveOwnerCard", "driveTab", "colabPoolDriveStrip"):
             self.assertIn(tok, concepts, f"docs/concepts.md 漏登记 {tok}")
 
     def _colab_view(self, base_snap):
