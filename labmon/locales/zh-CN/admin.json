@@ -1597,7 +1597,7 @@
   "rec_desc_succeeded": "新机已就绪并完成恢复",
   "rec_desc_backoff": "提交前遇临时故障，等待退避后自动重试",
   "rec_desc_watching": "候选池已满，每 15 秒复查一次",
-  "rec_desc_upgrading": "保底机已就绪，已自动挂回迁任务守候原池",
+  "rec_desc_upgrading": "保底机已就绪，正在等更优档位",
   "rec_wait_rem": "等原池余 {dur}",
   "rec_dur_ms": "{m} 分 {s} 秒",
   "rec_dur_m": "{m} 分钟",
@@ -1647,8 +1647,8 @@
   "rec_wait_5m": "5 分",
   "rec_wait_10m": "10 分",
   "rec_wait_err": "失联等待时间须为 0–1800 的整数秒",
-  "rec_return_note": "抢到次要池后，会自动挂一条回迁任务蹲回原池（有空卡时搬回）。",
-  "rec_force_ack": "搬回原池时允许强停保底机上的实验（默认关闭，等空闲再搬）",
+  "rec_return_note": "保底机就绪后，会自动等原池或更高优先级的备选池有空卡。默认等保底机空闲再迁移。",
+  "rec_force_ack": "允许首次迁往更优档位时强停保底机上的实验。后续迁移不继承此授权。",
   "rec_sec_progress": "当前恢复进度",
   "rec_save_btn": "保存策略",
   "rec_saved_on": "已保存回退策略",
@@ -1665,6 +1665,6 @@
   "rec_load_wait": "正在读取策略…",
   "rec_retry_btn": "重试",
   "grab_card_recovery_badge": "保底回迁",
-  "grab_card_recovery_tip": "源故障机 {sid}（第 {tier} 档保底已就绪），守候回迁原池 {pool}{live}",
+  "grab_card_recovery_tip": "源故障机 {sid}（第 {tier} 档保底已就绪），等待更优档位（原池 {pool}）{live}",
   "grab_card_recovery_live": "；原作业仍活跃，回迁前复核"
 }

@@ -1923,6 +1923,7 @@ const RECOVER_ACTIVE_PHASES = new Set(["detecting", "preflight", "submitting", "
 const RECOVER_SPEC_HASH_RE = /^[0-9a-f]{24,64}$/i;
 const RECOVER_ANCHORS = new WeakMap();
 let RECOVER = {
+  seq: 0,
   data: null,
   at: 0,
   retryAfter: 0,
@@ -2209,19 +2210,22 @@ function recoverApplyView(data) {
 }
 
 async function recoverLoad(force = false) {
-  if (!LIVE || !ME?.admin || RECOVER.loading) return;
+  if (!LIVE || !ME?.admin || RECOVER.loading || RECOVER.saving) return;
   const nowMs = Date.now();
   if (!force && ((RECOVER.retryAfter && nowMs < RECOVER.retryAfter) || (RECOVER.at && nowMs - RECOVER.at < RECOVER_POLL_MS))) return;
+  const seq = RECOVER.seq;
   RECOVER.loading = true;
   let changed = false;
   try {
     const r = await api("fleet/recover.json", {cache: "no-store"}, {retry: true});
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    if (seq !== RECOVER.seq) return;
     recoverApplyView(j);
     RECOVER.err = null;
     changed = true;
   } catch (e) {
+    if (seq !== RECOVER.seq) return;
     RECOVER.at = Date.now();
     RECOVER.retryAfter = RECOVER.at + RECOVER_FAIL_BACKOFF_MS;
     RECOVER.err = t("admin.rec_err_load", {err: e.message || e});
@@ -2511,6 +2515,7 @@ async function recoverSave() {
     return render(false);
   }
   const payload = recoverBuildPayload(dr);
+  RECOVER.seq++;
   RECOVER.saving = true;
   RECOVER.err = null;
   RECOVER.msg = null;

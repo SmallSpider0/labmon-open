@@ -5158,8 +5158,8 @@ function registerRecoverPolicy(ctx) {
     ok((recHtml.match(/data-help="scm_recover"/g) || []).length === 1, "策略抽屉应仅保留 1 处 scm_recover 问号");
     has(recHtml, "原节点失联等待（秒）");
     has(recHtml, "原池满卡直接切次要池；仅原节点迟迟未恢复时，等满此时间后切次要池先顶上");
-    has(recHtml, "抢到次要池后，会自动挂一条回迁任务蹲回原池（有空卡时搬回）。");
-    has(recHtml, "搬回原池时允许强停保底机上的实验（默认关闭，等空闲再搬）");
+    has(recHtml, "保底机就绪后，会自动等原池或更高优先级的备选池有空卡。默认等保底机空闲再迁移。");
+    has(recHtml, "允许首次迁往更优档位时强停保底机上的实验。后续迁移不继承此授权。");
     ok(!recHtml.includes("后续升级子单不继承强停授权"), "不应再暴露内部术语「后续升级子单不继承强停授权」");
     ok(!recHtml.includes("等待原池恢复阈值"), "不应再使用旧标签「等待原池恢复阈值」");
     // 打开 filterMenu 验证选项已过滤原池 pool-public 与另一档已选池 pool-backup
@@ -5215,8 +5215,8 @@ function registerRecoverPolicy(ctx) {
     has(enRecDrw, "Pool: ");
     has(enRecDrw, "Wait when primary node is unreachable (s)");
     has(enRecDrw, "Switches immediately if the primary pool is full; otherwise waits this long before launching a fallback.");
-    has(enRecDrw, "Once a fallback host launches, an automatic return task watches the primary pool and moves back when a GPU opens.");
-    has(enRecDrw, "Allow stopping fallback experiments when returning to the primary pool (off by default; waits until idle)");
+    has(enRecDrw, "Once the fallback host is ready, labmon watches the primary pool and higher-priority fallback pools for free GPUs. By default, it waits for the host to be idle before moving.");
+    has(enRecDrw, "Allow force-stopping experiments on the fallback host for the first move to a higher-priority tier. Later moves do not inherit this permission.");
     ok(!enRecDrw.includes("child upgrades never inherit force-stop"), "英文策略抽屉不应含内部术语 child upgrades never inherit force-stop");
     ok((enRecDrw.match(/data-help="scm_recover"/g) || []).length === 1, "英文策略抽屉应仅保留 1 处 scm_recover 问号");
     ok(!enRecDrw.includes("Fallback pool: "), "英文备选池前缀应精简为 Pool: 以避免宽屏截断");
@@ -5331,6 +5331,12 @@ function registerRecoverPolicy(ctx) {
       const url = String(u || "");
       const method = (opts?.method || "GET").toUpperCase();
       p1Calls.push([url, method, opts?.body ? JSON.parse(opts.body) : null]);
+      if (url === "fleet/recover/settings" && method === "POST") {
+        const saved = JSON.parse(JSON.stringify(realRv));
+        const {sid, wait_s} = JSON.parse(opts.body);
+        saved.policies[sid].wait_s = wait_s;
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => saved};
+      }
       if (url === "fleet/recover.json") {
         if (failGet) return {ok: false, status: 500, headers: {get: () => null}, json: async () => ({error: "后端暂不可用"})};
         if (resolveGet) await new Promise(res => { resolveGet = res; });
@@ -5352,6 +5358,16 @@ function registerRecoverPolicy(ctx) {
     ok(/data-recp="save"[^>]*disabled/.test(loadedDrw), "未修改时保存按钮应保持禁用");
     await run(L, "recoverSave()");
     ok(!p1Calls.some(([u, m]) => u === "fleet/recover/settings" && m === "POST"), "加载前或未修改不得误发 {enabled: false} 保存请求");
+    // 轮询先发出，保存先完成，最后才收到旧策略。
+    resolveGet = true;
+    const pendingGet = run(L, "recoverLoad(true)");
+    ok(typeof resolveGet === "function", "轮询请求应已发出");
+    await run(L, "RECOVER.draft.wait_s = '300'; recoverSave()");
+    ok(run(L, "RECOVER.data.policies['srv-e'].wait_s === 300"), "保存应先应用新策略");
+    resolveGet();
+    await pendingGet;
+    ok(run(L, "RECOVER.data.policies['srv-e'].wait_s === 300"), "旧轮询不得覆盖已保存的策略");
+    ok(run(L, "!RECOVER.loading && RECOVER.draft.wait_s === '300' && !recoverIsDirty(RECOVER.draft)"), "轮询结束后草稿应与新策略一致");
     // 失败场景展示明确错误与「重试」按钮
     failGet = true;
     const LF = mkCtx(ovSrc, JSON.parse(JSON.stringify(SP1)), {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, live: true, fetch: p1Fetch});
