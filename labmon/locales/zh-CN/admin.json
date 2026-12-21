@@ -535,7 +535,7 @@
   "scm_skip_by_paren": "（由 {by} 设置）",
   "scm_skip_badge_tip": "已标「本期不续」{tail}，换期自动清除",
   "scm_auto_renew_blocked": "暂未自动续租：{why}{tail}",
-  "scm_auto_renew_force_tail": "；将于到期前 {min} 分钟强续",
+  "scm_auto_renew_force_tail": "；若未空出将于到期前 {min} 分钟强续",
   "scm_skip_renew": "本期不续",
   "scm_resume_renew": "恢复自动续租",
   "scm_skip_renew_sub": "仅跳过本期自动续租与临期强续",

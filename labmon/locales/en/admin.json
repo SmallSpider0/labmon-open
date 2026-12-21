@@ -535,7 +535,7 @@
   "scm_skip_by_paren": " (set by {by})",
   "scm_skip_badge_tip": "Marked to skip this cycle{tail}; clears automatically next cycle",
   "scm_auto_renew_blocked": "Auto-renew paused: {why}{tail}",
-  "scm_auto_renew_force_tail": "; Urgent Renew in {min}m before expiry",
+  "scm_auto_renew_force_tail": "; if still busy, force-renews {min} min before expiry",
   "scm_skip_renew": "Skip this cycle",
   "scm_resume_renew": "Resume auto-renew",
   "scm_skip_renew_sub": "Skip auto-renew and Urgent Renew for this cycle only",

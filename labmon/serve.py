@@ -3531,7 +3531,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
     def _get_fleet_op(self, who: U.Ident, path: str) -> None:
-        return self._json(200, FO.view())
+        return self._json(200, FO.view(lang=self._lang))
 
     def _get_fleet_recover(self, who: U.Ident, path: str) -> None:
         return self._json(200, FO.recover_view(F.conf()), cache="private, no-cache")
@@ -3886,7 +3886,7 @@ class Handler(BaseHTTPRequestHandler):
             if not L.check(force=True)["ok"]:
                 raise FG.GrabError(OFFLINE, code=409)
             tid = str(body.get("id") or body.get("task_id") or "")
-            return {"grab": FO.start_grab_reconcile(cfg, tid, rev=body.get("rev"), account=who.name), "ops": FO.view(cfg)}
+            return {"grab": FO.start_grab_reconcile(cfg, tid, rev=body.get("rev"), account=who.name), "ops": FO.view(cfg, lang=self._lang)}
         return self._fleet_grab_call(who, _do)
 
     def _post_fleet_grab_resolve(self, path: str, who: U.Ident) -> None:
@@ -3895,7 +3895,7 @@ class Handler(BaseHTTPRequestHandler):
             if act == "retry_stop_old" and not L.check(force=True)["ok"]:
                 raise FG.GrabError(OFFLINE, code=409)
             tid = str(body.get("id") or body.get("task_id") or "")
-            return {"grab": FO.start_grab_resolve(cfg, tid, act, rev=body.get("rev"), account=who.name), "ops": FO.view(cfg)}
+            return {"grab": FO.start_grab_resolve(cfg, tid, act, rev=body.get("rev"), account=who.name), "ops": FO.view(cfg, lang=self._lang)}
         return self._fleet_grab_call(who, _do, wake=True)
 
     def _post_sched(self, path: str, who: U.Ident) -> None:
@@ -5146,7 +5146,7 @@ class Handler(BaseHTTPRequestHandler):
                 log(f"自动运维设置（{who.name}）：auto_relogin={saved['auto_relogin']}({saved['auto_relogin_lead_h']}h/{saved['auto_relogin_cool_min']}m), "
                     f"auto_renew={saved['auto_renew']}({saved['auto_renew_h']}h/{saved['force_warn_min']}m/{saved['force_renew_min']}m, ignore_mine_lw={saved['auto_renew_ignore_mine_lw']}), "
                     f"auto_recover={saved['auto_recover']}({saved['auto_recover_min']}m/{saved['auto_recover_cool_min']}m)")
-                return self._json(200, {**FO.view(), "config": saved})
+                return self._json(200, {**FO.view(lang=self._lang), "config": saved})
             cfg = F.conf()
             if not cfg:
                 return self._json(404, {"error": "主机清单里没有 [fleet] 段"})
@@ -5233,7 +5233,7 @@ class Handler(BaseHTTPRequestHandler):
                     FO.start("borrow", cfg, ids=[sid], until=until, projects=body.get("for") or None, light=bool(body.get("light")),
                              away=bool(body.get("away")), account=who.name)
                     log(f"借用：开始借 {sid}")
-                    return self._json(200, FO.view())
+                    return self._json(200, FO.view(lang=self._lang))
                 elif srv:                                    # 改约定：只改主机清单、补指令，很快
                     msg = B.begin(sid, until, body.get("for") or None, away=bool(body.get("away")), account=who.name)
                 else:
@@ -5252,7 +5252,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(409, {"error": str(x)})
         what = body.get("ids") or [str(body[k]) for k in ("id", "name", "dir") if body.get(k)]
         log(f"组内服务器平台操作：{act}" + (f" {'、'.join(what)}" if what else ""))
-        return self._json(200, FO.view())
+        return self._json(200, FO.view(lang=self._lang))
 
     def _renew(self, path: str) -> None:
         parts = [x for x in path.split("/") if x]

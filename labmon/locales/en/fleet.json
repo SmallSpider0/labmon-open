@@ -75,5 +75,14 @@
   "grab_risk_cleanup": "Pending cleanup task {id} ({status}) blocks new submissions in this pool class.",
   "grab_risk_tier": "Tier {tier} {pool}: {reasons}",
   "grab_risk_force": "Forced stop is authorized and may interrupt experiments after verification. Revoked if the source job changes or lacks binding.",
-  "grab_risk_no_force": "Existing experiments are not interrupted by default. Rounds are skipped while the source host is busy."
+  "grab_risk_no_force": "Existing experiments are not interrupted by default. Rounds are skipped while the source host is busy.",
+  "renew_list_2": "{a}, {b}",
+  "renew_list_3": "{a}, {b}, {c}",
+  "renew_blk_jobs": "Running jobs",
+  "renew_blk_jobs_list": "Running jobs ({names})",
+  "renew_blk_jobs_list_more": "Running jobs ({head}, …; {total} total)",
+  "renew_blk_jobs_late_one": "Running job {name} expected past expiry",
+  "renew_blk_jobs_late": "{total} running job(s), {late_n} expected past expiry ({late_names})",
+  "renew_blk_jobs_late_more": "{total} running job(s), {late_n} expected past expiry ({head}, …)",
+  "renew_blk_jobs_fit": "{total} running job(s) (expected to finish before expiry), will auto-renew once idle"
 }

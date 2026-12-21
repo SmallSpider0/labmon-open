@@ -607,6 +607,86 @@ class AutoRenewTest(MediumTest):
             v_m = FO.view(cfg, hosts=hosts, t=now)["auto_renew"]
             self.assertEqual(v_m["blocked"]["m1"], "worker 状态不可用")
 
+    def _blocked_jobs_case(self, jobs: list[str], res_entry: dict | None, *, end: float, now: float,
+                           extra_procs: list[dict] | None = None):
+        from labmon import users as U
+        cfg = self._cfg(auto_renew=True, auto_renew_h=24, force_warn_min=60, force_renew_min=30)
+        self._login_sess(now)
+        mine_slot = {"id": "m1", "label": "自用1", "holder": "ME", "ssh": "n3", "port": 2222,
+                     "pool": "priv", "job": "me1", "mine": True}
+        status = {"t": now, "running": [{"name": n} for n in jobs],
+                  "gpu_procs": list(extra_procs or []), "info": {"gpus": [{"i": 0, "procs": []}]}}
+        host = {"id": "m1", "lease_end": end, "worker_up": True, "status": status}
+        rst = {"res": {"m1": res_entry} if res_entry is not None else {}, "loss": {}}
+        with mock.patch.object(FO.FB, "slots", return_value=[mine_slot]), \
+             mock.patch.object(R, "state", return_value=rst):
+            v_zh = FO.view(cfg, hosts=[host], t=now)["auto_renew"]
+            v_en = FO.view(cfg, hosts=[host], t=now, lang="en")["auto_renew"]
+            snap = {"fleet": {"ops": FO.view(cfg, hosts=[host], t=now, keep_i18n=True)}}
+            v_proj_zh = U._localize_view(dict(snap), "zh-CN")["fleet"]["ops"]["auto_renew"]
+            v_proj_en = U._localize_view(dict(snap), "en")["fleet"]["ops"]["auto_renew"]
+        self.assertNotIn("blocked_i18n", v_zh)
+        self.assertNotIn("blocked_i18n", v_en)
+        self.assertNotIn("blocked_i18n", v_proj_zh)
+        self.assertNotIn("blocked_i18n", v_proj_en)
+        self.assertEqual(v_en["blocked"]["m1"], v_proj_en["blocked"]["m1"])
+        return v_zh["blocked"]["m1"], v_en["blocked"]["m1"]
+
+    def test_blocked_jobs_late_summary_and_truncation(self):
+        """#1535：存在预计跨期/打断任务时，区分在跑总数与跨期任务并按 3 项截断、去重及双语渲染。"""
+        now, end = 1_800_000_000.0, 1_800_000_000.0 + 10 * 3600
+        jobs16 = [f"j{i}" for i in range(1, 17)]
+        res1 = {"end": end, "deadline": end - 7200, "stage": "deadline", "state": "waiting",
+                "late": [{"name": "j7", "eta": end - 3600}], "interrupt": []}
+        zh1, en1 = self._blocked_jobs_case(jobs16, res1, end=end, now=now)
+        self.assertEqual(zh1, "当前在跑 16 个任务，其中 1 个预计超过到期（j7）")
+        self.assertEqual(en1, "16 running job(s), 1 expected past expiry (j7)")
+
+        res_single = {"end": end, "deadline": end - 7200, "stage": "deadline", "state": "waiting",
+                      "late": [{"name": "j1", "eta": end - 1800}], "interrupt": ["j1"]}
+        zh_s, en_s = self._blocked_jobs_case(["j1"], res_single, end=end, now=now)
+        self.assertEqual(zh_s, "在跑任务 j1 预计超过到期")
+        self.assertEqual(en_s, "Running job j1 expected past expiry")
+
+        res5 = {"end": end, "deadline": end - 7200, "stage": "draining", "state": "waiting",
+                "late": [{"name": f"j{i}", "eta": end - 1800} for i in (1, 2, 3, 4)],
+                "interrupt": ["j3", "j5"]}
+        zh5, en5 = self._blocked_jobs_case(jobs16, res5, end=end, now=now)
+        self.assertEqual(zh5, "当前在跑 16 个任务，其中 5 个预计超过到期（j1、j2、j3 等 5 个）")
+        self.assertEqual(en5, "16 running job(s), 5 expected past expiry (j1, j2, j3, …)")
+
+    def test_blocked_jobs_fit_and_fallback_truncation(self):
+        """#1535：正常排空且无跨期任务显示到期前完成；缺估算态/换期/外部进程/失效 late 按 ≤3 项截断回退。"""
+        now, end = 1_800_000_000.0, 1_800_000_000.0 + 10 * 3600
+        jobs16 = [f"j{i}" for i in range(1, 17)]
+        res_fit = {"end": end, "deadline": end - 7200, "stage": "deadline", "state": "waiting",
+                   "late": [], "interrupt": []}
+        zh_fit, en_fit = self._blocked_jobs_case(jobs16, res_fit, end=end, now=now)
+        self.assertEqual(zh_fit, "当前在跑 16 个任务（预计均在到期前完成），空出后自动续租")
+        self.assertEqual(en_fit, "16 running job(s) (expected to finish before expiry), will auto-renew once idle")
+
+        zh_none, en_none = self._blocked_jobs_case(jobs16, None, end=end, now=now)
+        self.assertEqual(zh_none, "在跑任务（j1、j2、j3 等 16 个）")
+        self.assertEqual(en_none, "Running jobs (j1, j2, j3, …; 16 total)")
+
+        zh_two, en_two = self._blocked_jobs_case(["j1", "j2"], None, end=end, now=now)
+        self.assertEqual(zh_two, "在跑任务（j1、j2）")
+        self.assertEqual(en_two, "Running jobs (j1, j2)")
+
+        res_stale = {**res_fit, "end": end - 86400}
+        zh_st, _ = self._blocked_jobs_case(jobs16, res_stale, end=end, now=now)
+        self.assertEqual(zh_st, "在跑任务（j1、j2、j3 等 16 个）")
+
+        zh_ext, _ = self._blocked_jobs_case(
+            jobs16, res_fit, end=end, now=now,
+            extra_procs=[{"owner": "other", "pid": 42, "comm": "python"}],
+        )
+        self.assertEqual(zh_ext, "在跑任务（j1、j2、j3 等 17 个）")
+
+        res_old_late = {**res_fit, "late": [{"name": "already_done", "eta": end - 1800}]}
+        zh_old, _ = self._blocked_jobs_case(jobs16, res_old_late, end=end, now=now)
+        self.assertEqual(zh_old, "在跑任务（j1、j2、j3 等 16 个）")
+
     def test_ignore_mine_lw_safety_boundary(self):
         """auto_renew_ignore_mine_lw=True 仅放行自用机 lw.risk；现场复核有在跑任务仍严格拦截；借用机与他人机完全不受影响。"""
         now = 1_800_000_000.0
