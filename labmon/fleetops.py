@@ -4263,10 +4263,10 @@ class _BatchSpecs:
     charged: dict[str, dict[str, int]] = field(default_factory=dict)
     probed: set[str] = field(default_factory=set)
 
-    def needs_detail(self, pool: str, spec: str | None) -> bool:
+    def needs_detail(self, pool: str, spec: str | None, *, allow_filled: bool = False) -> bool:
         if pool in self.probed:
             return False
-        if self.sources[pool] == "filled":
+        if not allow_filled and self.sources[pool] == "filled":
             return True
         rows = self.rows[pool]
         if not spec:
@@ -4277,7 +4277,10 @@ class _BatchSpecs:
                spec: str | None, *, remember: bool = False) -> list[dict] | None:
         """预算分配和实际选档用相同的证据要求。只有选档命中才共享粗列表或补全结果。"""
         if pool in self.rows:
-            return None if need > 1 and self.needs_detail(pool, spec) else self.rows[pool]
+            if not self.needs_detail(pool, spec, allow_filled=need == 1):
+                return self.rows[pool]
+            if need != 1:
+                return None
         specs = FB.grab_pool_specs(pool, pid, rows, now, need, spec, sources=self.sources if remember else None)
         if specs is not None and remember:
             self.rows[pool] = specs
@@ -7956,6 +7959,20 @@ def _match_active_fault_job(cli: P.Client, s: dict, slots: list[dict], active: l
     return hits == 1
 
 
+def _pace_after_first(human: Callable[[], None]) -> Callable[[], None]:
+    """整批共用一次首查豁免。只在实际发请求前调用。"""
+    first_call = True
+
+    def pace() -> None:
+        nonlocal first_call
+        if first_call:
+            first_call = False
+        else:
+            human()
+
+    return pace
+
+
 def _check_recover_slot(cli: P.Client, s: dict, slots: list[dict],
                         boot_rec: dict | None, *, require_complete: bool = False,
                         cursor: dict | None = None,
@@ -7967,19 +7984,11 @@ def _check_recover_slot(cli: P.Client, s: dict, slots: list[dict],
     known_id, id_bound, _ = _bound_known_id(s, boot_rec)
     max_pages = 5 if require_complete else 1
     ev: JobEvidence | None = None
-    first_call = True
-
-    def _pace_next() -> None:
-        nonlocal first_call
-        if first_call:
-            first_call = False
-        else:
-            human()
 
     if known_id is not None and id_bound:
         try:
             ev = _job_evidence(cli, s, boot_rec=boot_rec, roles_by_id=roles_by_id,
-                               human=_pace_next, raise_errors=True)
+                               human=human, raise_errors=True)
         except P.PlatformError as exc:
             if not P.is_http_404(exc):
                 raise
@@ -7989,11 +7998,11 @@ def _check_recover_slot(cli: P.Client, s: dict, slots: list[dict],
         if ev.state == "active" and ev.identity_ok:
             return ev, True, True, False
         if (ev.state == "terminal" and ev.identity_ok) or (require_complete and not roles_by_id[known_id]):
-            _pace_next()
+            human()
             inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=max_pages,
                                   human=human, pool_fallback=True, cursor=cursor)
             ev2 = _job_evidence(cli, s, boot_rec=boot_rec, inventory=inv, roles_by_id=roles_by_id,
-                                human=_pace_next, raise_errors=True,
+                                human=human, raise_errors=True,
                                 max_alt_roles=3 if not inv.history_complete else None)
             if ev2.state == "active" and ev2.identity_ok:
                 return ev2, True, True, False
@@ -8006,14 +8015,14 @@ def _check_recover_slot(cli: P.Client, s: dict, slots: list[dict],
             return ev, False, False, True
         ev = None
 
-    _pace_next()
+    human()
     inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=max_pages, human=human, pool_fallback=True)
     truncated = not inv.history_complete
     exact = inv.exact(task_name=s["job"], pool_name=s["pool"])
     active = [j for j in exact if _job_active(j)]
     has_unknown = any(_row_status_ambiguous(j) for j in exact)
     fault_confirmed = _match_active_fault_job(cli, s, slots, active, known_id if id_bound else None,
-                                              truncated, roles_by_id=roles_by_id, human=_pace_next)
+                                              truncated, roles_by_id=roles_by_id, human=human)
     return ev, fault_confirmed, bool(active or has_unknown), truncated or has_unknown
 
 
@@ -8060,7 +8069,7 @@ def _recover_tick_locked(cfg: dict | None, hosts: list[dict] | None, *, t: float
     sess = session(now, cfg)
     logged_in = bool(sess["logged_in"] and sess["state"] != "expired")
     cli = SESS.get("cli") if logged_in else None
-    human_fn = human if human is not None else _Run(pace).human
+    human_fn = _pace_after_first(human if human is not None else _Run(pace).human)
     out: list[str] = []
 
     def cool_session(sid: str) -> None:
@@ -8125,7 +8134,7 @@ def _recover_tick_locked(cfg: dict | None, hosts: list[dict] | None, *, t: float
                 return out
             try:
                 ev, fault_confirmed, has_active, truncated = _check_recover_slot(
-                    cur_cli, s, slots, boots.get(sid), human=(lambda: None) if can_restart else human_fn)
+                    cur_cli, s, slots, boots.get(sid), human=human_fn)
             except P.AuthError as x:
                 err = str(x)
                 logout(f"平台故障核对时登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now, expect_cli=cur_cli)
@@ -8175,8 +8184,7 @@ def _recover_tick_locked(cfg: dict | None, hosts: list[dict] | None, *, t: float
             break
         wait_grab = FG.grab_waiting_for(sid)
         if wait_grab is not None:
-            if batch or _try_grab_before_recover(cfg, s, wait_grab, cur_cli, now, start_fn=start_fn,
-                                                 human=(lambda: None) if fast else human_fn):
+            if batch or _try_grab_before_recover(cfg, s, wait_grab, cur_cli, now, start_fn=start_fn, human=human_fn):
                 break
         batch[sid] = round(since)
         labels[sid] = (s, label)
@@ -8726,8 +8734,17 @@ def _retire_recovery_origin(cfg: dict, cli: P.Client, task: dict, now: float, *,
     jid = recovery.get("original_job_id")
     rec = boot().get(sid)
     ar = auto_recover_state()
-    if (not jid or not FG.source_matches(original, origin) or _bound_known_id(origin, rec) != (jid, True, None)
-            or not FG.check_source_eligible(cfg, origin)[0] or _is_unresolved_submit(ar["tried"].get(sid))):
+    binding = _bound_known_id(origin, rec)
+    # 旧回迁单结清且冷备过期后可删。已有快照不能用当前登记覆盖。
+    legacy = "original_job_id" not in recovery and "original_source" not in recovery
+    if legacy:
+        jid = binding[0]
+        original = ar["policies"].get(sid) or FG.source_identity(origin)
+    if (not jid or binding != (jid, True, None) or not FG.source_matches(original, origin)
+            or (legacy and (task.get("holder") != origin["holder"] or recovery.get("original_pool") != origin["pool"]))):
+        log(f"_retire_recovery_origin({sid}) original_job_id/original_source: {binding[2] or i18n.notice('recover_changed')}")
+        return False
+    if not FG.check_source_eligible(cfg, origin)[0] or _is_unresolved_submit(ar["tried"].get(sid)):
         return False
     identity = {**_service_identity(origin, rec or {}), "task": task["id"], "owner": LS.ident()}
     saved = ar["origin_checks"].get(sid)
@@ -8765,16 +8782,20 @@ def _retire_recovery_origin(cfg: dict, cli: P.Client, task: dict, now: float, *,
 
 def _refresh_recovery_origins(cfg: dict, cli: P.Client, tasks: list[dict], now: float, human: Callable[[], None]) -> dict:
     """在本轮配额快照之前释放已停原机。未确认的原池先跳过，其他档位仍可选。"""
+    pace = _pace_after_first(human)
     for task in tasks:
         if not task.get("recovery"):
             continue
         try:
-            if _retire_recovery_origin(cfg, cli, task, now, human=human):
+            if _retire_recovery_origin(cfg, cli, task, now, human=pace):
                 cfg = F.conf() or cfg
                 continue
-        except P.Refused:
-            pass
+        except P.AuthError:
+            raise
+        except (P.PlatformError, OSError) as exc:
+            log(f"_retire_recovery_origin({task['recovery']['sid']}) {type(exc).__name__}: {exc}")
         task["_origin_busy"] = True
+    pace()  # 下一次请求是池列表。
     return cfg
 
 
@@ -9568,10 +9589,10 @@ def _try_grab_before_recover(
         with _platform_slot() as claimed:
             if not claimed or op().get("active") or not LS.primary():
                 return True
+            human()
             cfg = _refresh_recovery_origins(cfg, cli, [task], now, human)
             q_usage = FG.grab_quota_usage(cfg)
             boots = boot()
-            human()
             raw_rows = cli.pools()
             rows = raw_rows if isinstance(raw_rows, list) else []
             matched, _, _, _, auth_lost = _grab_probe_one(cfg, cli, rows, task, st_all, now, boots, q_usage, cache)

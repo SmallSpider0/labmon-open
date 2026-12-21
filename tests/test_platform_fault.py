@@ -322,7 +322,7 @@ class PlatformFaultTest(SmallTest):
         fleetops.set_host_fault("srv-a", False, cfg=self.cfg)
         self.assertIsNone(fleetops.host_fault("srv-a"))
 
-    def test_fault_recheck_public_first_batch_without_sleep(self):
+    def test_fault_recheck_public_first_batch_paces_requests(self):
         slots = [
             {"id": "srv-priv", "holder": "alice", "label": "srv-priv", "job": "job-priv", "pool": "pool-priv", "port": 15001},
             {"id": "srv-pub2", "holder": "bob", "label": "srv-pub2", "job": "job-pub2", "pool": "pool-pub", "port": 15002},
@@ -349,7 +349,7 @@ class PlatformFaultTest(SmallTest):
         fleetops.auto_recover_tick(self.cfg, hosts=[], t=self.now, start_fn=start, notify_fn=mock.Mock(), human=human)
         expected = [mock.call("jid-srv-pub1"), mock.call("jid-srv-pub2"), mock.call("jid-srv-priv")]
         self.assertEqual(self.cli.roles.call_args_list, expected)
-        human.assert_not_called()
+        self.assertEqual(human.call_count, 2)
         start.assert_not_called()
         st["jid-srv-priv"] = "5"
         self.cli.reset_mock()
@@ -361,7 +361,7 @@ class PlatformFaultTest(SmallTest):
             mock.call("job-priv", pool_name="pool-priv"),
             mock.call("job-priv"),
         ])
-        human.assert_not_called()
+        self.assertEqual(human.call_count, 4)
         start.assert_called_once_with("recover", self.cfg, ids=["srv-priv"], down_since=self.now - 900)
 
     def test_fault_recheck_round_robin_prevents_starvation(self):

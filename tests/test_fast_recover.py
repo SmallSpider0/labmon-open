@@ -198,7 +198,9 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
         with FO._platform_slot():
             scheduler.step()
             self.assertFalse(self.events)
-        self.assertEqual(scheduler.step(), 15)
+        with patch.object(FO._Run, "human") as human:
+            self.assertEqual(scheduler.step(), 15)
+        human.assert_called_once()
         self.assertEqual(len(self.events), 2)
         scheduler.step()
         self.assertEqual(len(self.events), 2)
@@ -233,7 +235,8 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
             FO._mark_host_fault(s["id"], NOW - 300, NOW)
         calls = []
         FO.auto_recover_tick(self.cfg, [], t=NOW, start_fn=lambda *a, **kw: calls.append(kw),
-                             human=lambda: self.fail("故障轻巡检不应休眠"))
+                             human=lambda: self.events.append(("pause", "")))
+        self.assertEqual([k for k, _ in self.events], ["read", "pause"] * 5 + ["read"])
         call, = calls
         self.assertEqual(call["ids"], ["slot-a", "slot-b"])
         self.assertEqual(call["down_since"], dict.fromkeys(call["ids"], NOW - 300))
@@ -320,7 +323,8 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
     def test_first_inspection_batches_stopped_jobs_before_fault_marker(self):
         batches = []
         FO.auto_recover_tick(self.cfg, [], t=NOW, start_fn=lambda kind, cfg, **kw: batches.append(kw["ids"]),
-                             human=lambda: self.fail("提交前不应休眠"))
+                             human=lambda: self.events.append(("pause", "")))
+        self.assertEqual([k for k, _ in self.events], ["read", "pause"] * 5 + ["read"])
         self.assertEqual(batches, [["slot-a", "slot-b"]])
 
     def test_interrupted_batch_releases_only_unsubmitted_slots(self):
@@ -369,7 +373,7 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
                                  account="admin", t=NOW)
         FO._mark_host_fault("slot-a", NOW - 300, NOW)
         launched = []
-        FO.auto_recover_tick(self.cfg, [], t=NOW, fast_only=True,
+        FO.auto_recover_tick(self.cfg, [], t=NOW, fast_only=True, pace=0,
                              start_fn=lambda kind, cfg, **kw: launched.append((kind, kw["task_id"])))
         self.assertEqual(launched, [("grab", task["id"])])
         FO.auto_recover_tick(self.cfg, [], t=NOW, fast_only=True, start_fn=lambda *_a, **_k: self.fail())
@@ -859,6 +863,32 @@ class RecoveryGuardTest(_RecoveryFixture, SmallTest):
             FO.set_recover_policy(self.cfg, {**SETTINGS, "sid": s["id"]}, "admin")
         self.rows[0]["quantityAvailable"] = 0
 
+    def test_single_fallback_rechecks_incomplete_shared_original_pool(self):
+        for age in (FB.GRAB_SPEC_TTL - 1, FB.GRAB_SPEC_TTL):
+            with self.subTest(age=age):
+                self._init_board(BACKUP.join(CONFIG.rsplit(ORIGIN, 1)))
+                b = self.slots[1]
+                clone = _clone(b["job"], b["port"], BACKUP, gpus=1, spec="second")
+                F.edit_state("boot.json", lambda d: d["slot-b"].update(pool=BACKUP, clone=clone))
+                detail = dict(self.rows[0], specificationId="spare", quantityAvailable=1)
+                self.rows.append(detail.copy())
+                FB.merge_pool_rows(self.rows, NOW)
+                FO.set_recover_policy(self.cfg, {**SETTINGS, "sid": "slot-b",
+                                                "fallback_targets": [{"pool": ORIGIN, "spec": "spare"}]}, "admin")
+                self.rows[0]["quantityAvailable"] = self.rows[1]["quantityAvailable"] = 0
+                self.rows[-1].pop("queueNum")
+                self.clock.set(NOW + age)
+                with patch.object(self.cli, "specs", return_value=[self.rows[0], detail]) as specs:
+                    self.recover(("slot-a", "slot-b"))
+                checked_at = FB.pools_info()["pools"][ORIGIN]["specs_at"]
+                if age == FB.GRAB_SPEC_TTL:
+                    specs.assert_called_once_with(ORIGIN)
+                    self.assertEqual(checked_at, NOW + age)
+                else:
+                    specs.assert_not_called()
+                    self.assertEqual(checked_at, NOW)
+                self.assertEqual([v for k, v in self.events if k == "send"], [ORIGIN], FO.op())
+
     def test_fallback_probe_tracks_pool_separately_from_unknown_job(self):
         self._prepare_spare_batch()
         self.jobs["outside"] = {"id": "outside", "taskName": "other", "poolName": ORIGIN,
@@ -938,6 +968,73 @@ class RecoveryGuardTest(_RecoveryFixture, SmallTest):
         self.assertTrue(self.recover(live_sources={"slot-a"})["slot-a"]["ok"], FO.op())
         task, = FG.load_state()["tasks"]
         return task
+
+    def test_return_paces_only_between_origin_requests_and_pools(self):
+        self.active = True
+        ids = [s["id"] for s in self.slots]
+        for sid in ids:
+            FO.set_recover_policy(self.cfg, {**SETTINGS, "sid": sid}, "admin")
+            FO._mark_host_fault(sid, NOW - 300, NOW)
+        self.recover(ids, live_sources=set(ids))
+        self.assertEqual(len(FG.load_state()["tasks"]), 2, FO.op())
+        self.events.clear()
+        self.clock.advance(120)
+        FO.auto_grab_tick(F.conf(), [], client=self.cli, human=lambda: self.events.append(("pause", "")),
+                          start_fn=lambda *a, **kw: self.fail())
+        self.assertEqual([k for k, _ in self.events], ["read", "pause", "read", "pause", "read"])
+        self.assertEqual({path.split("/")[-1] for _, path in self.events[:3:2]}, {"old-" + sid for sid in ids})
+        self.assertTrue(self.events[-1][1].endswith("/getResourcePool/1"))
+
+    def test_return_lookup_error_does_not_trip_manual_grab(self):
+        for error in (TimeoutError, P.TransientError, P.PlatformError, OSError, P.Refused):
+            with self.subTest(error=error):
+                self._init_board()
+                task = self._live_fallback()
+                self.hosts_file.write_text(self.hosts_file.read_text().replace("_max = 1", "_max = 2"))
+                manual, _ = FG.create_task(F.conf(), {"mode": "open", "holder": "user-c", "targets": [TARGET],
+                                                      "priority": 51}, t=NOW)
+                FG.edit_state(lambda d: d.update(error_streak=FG.MAX_ERR_STREAK - 1))
+                self.clock.advance(120)
+                started = []
+                with self._origin_roles(error("lookup")) as roles, patch.object(FO, "log") as log:
+                    FO.auto_grab_tick(F.conf(), [], client=self.cli, pace=0,
+                                      start_fn=lambda *a, **kw: started.append(kw["task_id"]))
+                roles.assert_any_call("old-slot-a")
+                self.assertEqual(started, [manual["id"]])
+                state = FG.load_state()
+                self.assertEqual(state["error_streak"], 0)
+                self.assertEqual({x["id"]: x["status"] for x in state["tasks"]},
+                                 {task["id"]: "waiting", manual["id"]: "running"})
+                self.assertIn("slot-a", str(log.call_args_list))
+
+    def test_return_auth_error_invalidates_session(self):
+        self._live_fallback()
+        self.clock.advance(120)
+        with self._origin_roles(P.AuthError("expired")), patch.object(self.cli, "pools") as pools:
+            FO.auto_grab_tick(F.conf(), [], client=self.cli, pace=0)
+        pools.assert_not_called()
+        self.assertIsNone(FO.SESS["cli"])
+        self.assertEqual(FG.load_state()["last_check"]["result"], "auth_failed")
+
+    def test_legacy_return_requires_bound_origin_before_cleanup(self):
+        self._live_fallback()
+        def legacy(d):
+            recovery = d["tasks"][0]["recovery"]
+            del recovery["original_job_id"], recovery["original_source"]
+        FG.edit_state(legacy)
+        self.active = False
+        F.edit_state("boot.json", lambda d: d["slot-a"].update(holder="other"))
+        self.clock.advance(120)
+        with patch.object(FO, "log") as log, patch.object(self.cli, "roles") as roles:
+            FO.auto_grab_tick(F.conf(), [], client=self.cli, human=lambda: self.fail(), start_fn=lambda *a, **kw: self.fail())
+        roles.assert_not_called()
+        self.assertIn("slot-a", {s["id"] for s in FB.slots(F.conf())})
+        F.edit_state("boot.json", lambda d: d["slot-a"].update(holder=self.slots[0]["holder"]))
+        with patch.object(self.cli, "roles", wraps=self.cli.roles) as roles:
+            self._resume_origin()
+        roles.assert_called_once_with("old-slot-a")
+        self.assertNotIn("slot-a", {s["id"] for s in FB.slots(F.conf())})
+        self.assertIn("slot-a", str(log.call_args_list))
 
     def test_return_rechecks_lease_after_callback_and_rolls_back(self):
         task = self._live_fallback()
@@ -1019,7 +1116,7 @@ class RecoveryGuardTest(_RecoveryFixture, SmallTest):
             return roles(jid)
         self.cli.roles = refused
         batches = []
-        FO.auto_recover_tick(self.cfg, [], t=NOW, start_fn=lambda *a, **kw: batches.append(kw["ids"]))
+        FO.auto_recover_tick(self.cfg, [], t=NOW, pace=0, start_fn=lambda *a, **kw: batches.append(kw["ids"]))
         self.assertEqual(batches, [["slot-a"]])
         self.assertEqual(set(FO.auto_recover_state()["cooldown"]), {"slot-b"})
 
@@ -1099,7 +1196,7 @@ class RecoveryThreadTest(_RecoveryFixture, MediumTest):
 
         for s in self.slots:
             FO._mark_host_fault(s["id"], NOW - 300, NOW)
-        FO.auto_recover_tick(self.cfg, [], t=NOW, start_fn=launch)
+        FO.auto_recover_tick(self.cfg, [], t=NOW, pace=0, start_fn=launch)
         try:
             self.assertTrue(entered.wait(3), FO.op())
             self.assertTrue(FO.op()["active"])

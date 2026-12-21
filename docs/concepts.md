@@ -299,7 +299,7 @@
 - `disk._normalize_public_resource` 对旧版 `index.json` 快照中 `envs` 下缺 `symlink` 字段、`b == 0` 且非文档/数据后缀的非目录非外链项按同盘软链保留并补 `symlink=True`：各 worker 升级并刷新全部旧版索引后可删。
 - 2027-03-01 历史未写 `platform_kind` 的旧升格入池 `hosts.toml` 兼容识别（`config._host_fleet_match_kind` 在未归还时按同 `(ssh, port)` 关联，`config.host_platform` 反查 `hosts.toml`）：存量已升格条目均补齐 `platform_kind = "scm"` 且同 `id` 后可删。
 - 2027-06-01 历史旧色板与中性灰 `#888780` 自动迁移兼容（`config.LEGACY_GRAY_COLOR` / `is_legacy_gray`、`config.LEGACY_PALETTE_MAP` / `migrate_palette_color`、`common.js:_LEGACY_PALETTE_MAP`）：存量 `colors.json` 与 `disk/state.json` 全部迁入新 24 色高对比色板并滚过冷备保留期后于 2027-06-01 后可删。
-- 旧跨池意图由 `_normalize_fallback` 从 `target_job` 还原作业名和尝试后缀。缺少 `target_gpus` 时按池类上限预留，`_match_fallback` 核实登记后只计实际占用。旧回迁单缺原作业绑定时保留原机待人工核对。旧未决意图和回迁任务均已善后、冷备过保留期后可删。
+- 旧跨池意图由 `_normalize_fallback` 从 `target_job` 还原作业名和尝试后缀。缺少 `target_gpus` 时按池类上限预留，`_match_fallback` 核实登记后只计实际占用。旧回迁单缺少两项原机快照时，`_retire_recovery_origin` 按原池、持有人和已有策略核对登记，用 `_bound_known_id` 核实作业。无法核实时保留原机。旧未决意图和回迁任务均已善后、冷备过保留期后可删。
 
 - 2027-06-01 历史 `auto_recover.json` 中缺少 `submit_sent` 字段的旧失败 `tried` 记录保守硬熔断兼容（`fleetops._is_submit_hard_tripped` 的 `"submit_sent" not in rec` 分支）：存量节点均写过新格式状态且旧记录滚出后于 2027-06-01 后可删。
 - 2027-06-01 历史单池 `grab.json` 任务缺少 `targets` 数组兼容归一化（`fleetgrab._normalize_task` 回退 `target_pool`/`target_spec` 补单元素 `targets`）：存量单池任务全部结束并滚出 `MAX_HISTORY=100` 后于 2027-06-01 后可删。
