@@ -2876,6 +2876,13 @@ def _reader(q: dict, hosts: list[dict]) -> str | None:
     return None
 
 
+def _clear_host_probe_cache(hid: str) -> None:
+    """主机归还/摘除/登记/复用 ID 成功后清理各项目残留的 last_probe_<hid>.json 与瞬态运行状态（#1505）。"""
+    from . import util
+    from .state import clear_host_probe_cache
+    clear_host_probe_cache(hid, now=util.now())
+
+
 @_hosts_edit
 def set_returned(hid: str, when: str | None) -> Path:
     """在用户级主机清单里给主机写上（when 为 None 时去掉）returned = "…"，只改这一行，其余原样保留。"""
@@ -2889,7 +2896,9 @@ def set_returned(hid: str, when: str | None) -> Path:
         if when is not None:
             at = next(i for i, l in enumerate(block) if re.match(r"\s*id\s*=", l)) + 1
             block.insert(at, f'returned = "{when}"   # 已归还：不再连接（labmon host restore {hid} 恢复）\n')
-        return _write_checked(p, "".join(lines[:s + 1] + block + lines[end:]), f"{hid} 标为已归还" if when is not None else f"{hid} 恢复使用", check=_check_hosts_toml)
+        out = _write_checked(p, "".join(lines[:s + 1] + block + lines[end:]), f"{hid} 标为已归还" if when is not None else f"{hid} 恢复使用", check=_check_hosts_toml)
+        _clear_host_probe_cache(hid)
+        return out
     raise ConfigError(f"{p} 里没有主机 {hid}（只能标记用户级主机清单里的主机）")
 
 
@@ -3075,7 +3084,9 @@ def add_fleet_server(sid: str, holder: str, ssh: str, port: int, pool: str, job:
         lines[-1] += "\n"
     before = ["\n"] if at and lines[at - 1].strip() else []
     after = ["\n"] if at < len(lines) and lines[at].strip() else []
-    return _write_checked(p, "".join(lines[:at] + before + new + after + lines[at:]), f"加了组内服务器 {holder}（{sid}）")
+    out = _write_checked(p, "".join(lines[:at] + before + new + after + lines[at:]), f"加了组内服务器 {holder}（{sid}）")
+    _clear_host_probe_cache(sid)
+    return out
 
 
 @_hosts_edit
@@ -3087,7 +3098,9 @@ def remove_fleet_server(sid: str) -> Path:
         if bid == sid:
             while s > 0 and not lines[s - 1].strip():
                 s -= 1
-            return _write_checked(p, "".join(lines[:s] + lines[end:]), f"从清单里删了组内服务器 {sid}")
+            out = _write_checked(p, "".join(lines[:s] + lines[end:]), f"从清单里删了组内服务器 {sid}")
+            _clear_host_probe_cache(sid)
+            return out
     raise ConfigError(f"{p} 的 [[fleet.servers]] 里没有 {sid}")
 
 
@@ -3126,7 +3139,9 @@ def add_host(entry: dict, why: str, *, allow_fleet_id: bool = False, pool_update
     row = {k: v for k, v in _sharing_update({}, entry).items() if v is not None}
     updated = _append_blocks(lines, "[[hosts]]", [row])
     p.parent.mkdir(parents=True, exist_ok=True)
-    return _write_host(p, updated, hid, why, pool_update)
+    out = _write_host(p, updated, hid, why, pool_update)
+    _clear_host_probe_cache(hid)
+    return out
 
 
 @_hosts_edit
@@ -3162,7 +3177,9 @@ def remove_host(hid: str, why: str) -> Path:
         while s > 0 and not lines[s - 1].strip():
             s -= 1
         lines = _drop_target_pause(lines[:s] + lines[end:], hid)
-        return _write_checked(p, "".join(lines), why, {"host": hid, "hosts": None}, check=_check_hosts_toml)
+        out = _write_checked(p, "".join(lines), why, {"host": hid, "hosts": None}, check=_check_hosts_toml)
+        _clear_host_probe_cache(hid)
+        return out
     raise ConfigError(f"主机清单里没有主机 {hid}")
 
 
@@ -3370,7 +3387,9 @@ def add_mine_host(hid: str, job: str, ssh: str, port: int, pool: str, label: str
                 if original := legacy_person(fleet):
                     start, end, _ = _blocks(updated, "[fleet]")[0]
                     updated[start + 1:end] = _set_keys(updated[start + 1:end], {"me": original})
-            return _write_checked(p, "".join(updated), f"{bid} 换给自己，恢复成自用主机"), cast(str, bid)
+            out = _write_checked(p, "".join(updated), f"{bid} 换给自己，恢复成自用主机")
+            _clear_host_probe_cache(cast(str, bid))
+            return out, cast(str, bid)
     if hid in fleet_server_ids:
         raise ConfigError(f"{p} 里主机 id {hid} 已被组内服务器占用")
     if any(str(x.get("id")) == hid for x in hosts):
@@ -3388,7 +3407,9 @@ def add_mine_host(hid: str, job: str, ssh: str, port: int, pool: str, label: str
     at = max(e for _, e, _ in _blocks(lines, "[[hosts]]"))
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
-    return _write_checked(p, "".join(lines[:at] + new + (["\n"] if at < len(lines) and lines[at].strip() else []) + lines[at:]), f"{hid} 换给自己，加成自用主机"), hid
+    out = _write_checked(p, "".join(lines[:at] + new + (["\n"] if at < len(lines) and lines[at].strip() else []) + lines[at:]), f"{hid} 换给自己，加成自用主机")
+    _clear_host_probe_cache(hid)
+    return out, hid
 
 
 # 页面上能改的项目配置（#122）：顶层键与 [alerts] 的阈值，(说法, 单位, 下限, 上限, 缺省)；整数的写成整数。

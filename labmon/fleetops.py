@@ -4491,6 +4491,11 @@ def _new_job(r: _Run, cli: P.Client, cfg: dict, old: dict | None, oj: dict | Non
             + (f"（{'；'.join(quota_notes)}）" if quota_notes else "")}
 
 
+def _clear_host_probe_cache(hid: str) -> None:
+    from .state import clear_host_probe_cache
+    clear_host_probe_cache(hid, now=UT.now())
+
+
 def _mark_off(hosts: dict, old: dict, oj: dict | None, t1: float, *, drop: bool = True) -> None:
     """旧作业已停（或平台上已没有它）：自用主机在主机清单里标成已归还（看板不再连它、不起 worker，之后可在别处开回来）；
     组内服务器关机（drop）时删掉登记（_drop，#632）；换人、换节点先留着登记（_adopt 要在原块上改 holder），新服务器没登记上就出错时 run_swap 再删。记 fleet_off。"""
@@ -4503,6 +4508,7 @@ def _mark_off(hosts: dict, old: dict, oj: dict | None, t1: float, *, drop: bool 
         hosts["return_mine"](sid)
     elif drop:
         _drop(hosts, old, {"t": round(t1), "holder": old["holder"]}, oj)
+    _clear_host_probe_cache(sid)
     F._event("fleet_off", sid, f"{old['holder']}（{sid}）关机：" + (f"{_created(oj)} 创建的作业已停" if oj else "平台上已没有它的作业")
              + ("，自用主机已标成归还" if old.get("mine") else "，已从清单删掉登记" if drop else ""), t1, old["holder"])
 
@@ -4527,6 +4533,7 @@ def _forget_id(sid: str) -> None:
             F.edit_state(name, lambda d: [v.pop(sid, None) for v in d.values() if isinstance(v, dict)])
     R.forget(sid)
     _clear_stopped(sid)
+    _clear_host_probe_cache(sid)
 
 
 def _mark_dropped(b: dict, s: dict, rec: dict, oj: dict | None = None, *, pending: bool) -> None:
@@ -4644,6 +4651,7 @@ def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[d
     if not to_me:
         F.sync_started(nsid, parse_time(nj.get("createTime")) or t1)
     _clear_stopped(nsid)
+    _clear_host_probe_cache(nsid)
     if kind == "move":
         was = f"，原节点 {prev['id']}" if prev and prev["id"] != nsid else ""
         msg = f"{name}（{nsid}）换节点：新作业 {_created(nj)} 创建{was}"
@@ -6919,6 +6927,7 @@ def _grab_register_new(
     if not to_me:
         F.sync_started(nsid, parse_time(nj.get("createTime")) or t1)
     _clear_stopped(nsid)
+    _clear_host_probe_cache(nsid)
     F._event("fleet_boot", nsid, f"{holder}（{nsid}）自动抢卡：新作业 {_created(nj)} 创建（{pl}，22→{nport}）", t1, holder)
     return new_srv
 

@@ -13,13 +13,17 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
 import json
+import logging
+import math
 import os
+import re
 import secrets
 import sys
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, OrderedDict as OrderedDictType, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, Optional, OrderedDict as OrderedDictType, Tuple, Union
 
 from .worker.pure import file_sig, parse_jsonl as parse_rows, read_jsonl_from as _read_jsonl_from  # noqa: F401 — 与 worker 共用唯一实现
 
@@ -363,3 +367,107 @@ def append_rows(path: Path, rows: List[_JsonRow], keep: Optional[float] = None, 
 def append_row(path: Path, row: _JsonRow, keep: Optional[float] = None, t: float = 0, slack: float = 86400) -> None:
     """续写一行（委托 append_rows）。"""
     append_rows(path, [row], keep=keep, t=t, slack=slack)
+
+
+HOST_TRANSIENT_KEYS = (
+    "fails", "since", "down", "last_ok",
+    "work_since", "gpu_idle", "gpu_idle_jobs",
+    "instance_id", "inst_since",
+    "postprocess_jobs", "postprocess_exempt", "postprocess_since", "postprocess_key",
+    "idle_since",
+)
+
+
+def last_probe_path(sd: Path, hid: str) -> Path:
+    """主机探针磁盘缓存唯一路径（last_probe_<hid>.json）。"""
+    return sd / f"last_probe_{re.sub(r'[^A-Za-z0-9_.-]', '_', hid)}.json"
+
+
+@contextmanager
+def project_state_lock(sd: Path) -> Iterator[None]:
+    """项目 .labmon/state.json 与 last_probe_*.json 的叶子锁（仅作最内层锁，严禁在其内再拿 HOSTS_LOCK / PJ._reg_locked）。"""
+    from .worker.osutil import file_lock
+    with _lock(sd / "state.json"), file_lock(sd / "state.lock"):
+        yield
+
+
+def valid_probe_ts(val: object) -> Optional[float]:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) and f > 0 else None
+
+
+def probe_cleared_map(state: object) -> Dict[str, float]:
+    raw = state.get("probe_cleared") if isinstance(state, Mapping) else None
+    if not isinstance(raw, Mapping):
+        return {}
+    out: Dict[str, float] = {}
+    for k, v in raw.items():
+        ts = valid_probe_ts(v)
+        if ts is not None:
+            out[str(k)] = ts
+    return out
+
+
+def clear_host_probe_cache(hid: str, *, now: float) -> int:
+    """清理所有已登记项目（含已归档项目）下主机 hid 的 last_probe_<hid>.json 僵尸缓存，
+    并安全重置各项目 state.json["hosts"][hid] 瞬态运行字段（保留历史统计/累计用量与其他主机状态，#1505）。
+    写入 probe_cleared[hid] 代际时间戳，防止并发采集把旧缓存或旧瞬态状态盖回磁盘。返回受影响的项目数。"""
+    target = str(hid or "").strip()
+    if not target:
+        return 0
+    root = state_root() / "projects"
+    if not root.is_dir():
+        return 0
+    ts = round(float(now), 3)
+    cleaned = 0
+    log = logging.getLogger(__name__)
+    for proj_dir in sorted(root.iterdir()):
+        if not proj_dir.is_dir():
+            continue
+        sd = proj_dir / "out" / ".labmon"
+        if not sd.is_dir():
+            continue
+        try:
+            with project_state_lock(sd):
+                lp = last_probe_path(sd, target)
+                lp_existed = lp.exists()
+                if lp_existed:
+                    lp.unlink(missing_ok=True)
+                sf = sd / "state.json"
+                sf_existed = sf.exists()
+                if not lp_existed and not sf_existed:
+                    continue
+                if sf_existed:
+                    try:
+                        raw_st = json.loads(sf.read_text(encoding="utf-8"))
+                    except ValueError as exc:
+                        log.warning("清理项目 %s 的主机 %s 状态跳过损坏 state.json（%s）", proj_dir.name, target, type(exc).__name__)
+                        if lp_existed:
+                            cleaned += 1
+                        continue
+                else:
+                    raw_st = {}
+                if not isinstance(raw_st, dict):
+                    if lp_existed:
+                        cleaned += 1
+                    continue
+                hosts = raw_st.get("hosts")
+                if isinstance(hosts, dict) and isinstance(hosts.get(target), dict):
+                    hs = hosts[target]
+                    for k in HOST_TRANSIENT_KEYS:
+                        hs.pop(k, None)
+                    if not hs:
+                        hosts.pop(target, None)
+                cleared = raw_st.setdefault("probe_cleared", {})
+                if not isinstance(cleared, dict):
+                    cleared = {}
+                    raw_st["probe_cleared"] = cleared
+                prev_ts = valid_probe_ts(cleared.get(target)) or 0.0
+                cleared[target] = max(prev_ts, ts)
+                save_json(sf, raw_st)
+                cleaned += 1
+        except OSError as exc:
+            log.warning("清理项目 %s 的主机 %s 探针缓存失败（%s）", proj_dir.name, target, type(exc).__name__)
+    return cleaned
