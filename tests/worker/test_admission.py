@@ -1782,6 +1782,41 @@ class AdmissionUnitTest(UnitBase, MediumTest):
         self.assertIsNone(self.block(self.req(est_min=100)))            # 同类实际 20 分钟 ×1.2 = 24 分钟
         self.assertIn("续租截止", self.m.ovr_text(self.w.ovr[0]))
 
+    def test_deadline_after_short_trials_and_repeated_underestimates(self):
+        now = self.hosts.freeze()
+        self.cards(40000)
+        for prefix, samples, est, left, dur, cut, blocked in (
+            ("trial", [(15, 92)] * 2, 260, 360, 260, 312, False),
+            ("trial", [(20, 50)] * 2, 260, 360, 260, 312, False),
+            ("trial", [(15, 92), (20, 50)], 260, 360, 260, 312, False),
+            ("trial", [(120, 240)] * 2, 120, 270, 240, 288, True),
+            ("full_s", [(10, 240)], 10, 180, 240, 288, True),
+        ):
+            with self.subTest(samples=samples):
+                q, = self.hosts.queues({"demo": [f"full|true # tag=batch est_min={est} vram=1"]})
+                Path(q["state"]).mkdir(parents=True, exist_ok=True)
+                self.w.hist = [usage_row(f"{prefix}{i}", "demo", now - actual * 60, now, tag="batch", est_min=old)
+                               for i, (old, actual) in enumerate(samples)]
+                self.w.ovr = [{"kind": "deadline", "at": now + left * 60}]
+                self.w.queue_durs([q])
+                job, = self.m.next_jobs(q)
+                r = self.w.prep(self.m.queue_req(q, job), now, {})
+                self.assertEqual((r["dur"], r["cut"]), (dur, cut))
+                self.assertEqual(bool(r["held"]), blocked)
+                pol = self.w.policy()
+                self.w.forecast([q], [r], {}, now, pol)
+                self.assertEqual(self.w.starts.get((q["key"], job["name"])), None if blocked else round(now), self.w.plan)
+                self.w.write_status([q], [], {}, pol, {}, now)
+                st, why = self.m.fit_status(self.w.p, self.w.host, now)
+                self.assertIsNone(why)
+                fit = self.m.FitHost(self.w.host, st, self.w.hist, {})
+                _, _, spec = fit.req(q, job["name"], job["cmd"], None)
+                self.assertEqual((spec["dur"], spec["cut"]), (dur, cut))
+                if blocked:
+                    self.assertIn("跑不完", r["held"][1])
+                else:
+                    self.assertIsNone(self.w.place(r, self.w.snapshot({}), launch=lambda *_: None))
+
     def test_long_wait_blocks_later_requests(self):
         # a 等了 31 分钟、卡上显存被占着放不下；b 本来放得下，也要让位（不管 b 是哪个项目、在跑的多少）
         qs = self.hosts.queues({"a": ["big|true   # vram=30"], "b": ["small|sleep 5   # vram=1"]})
