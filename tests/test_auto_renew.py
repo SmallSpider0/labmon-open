@@ -608,13 +608,13 @@ class AutoRenewTest(MediumTest):
             self.assertEqual(v_m["blocked"]["m1"], "worker 状态不可用")
 
     def _blocked_jobs_case(self, jobs: list[str], res_entry: dict | None, *, end: float, now: float,
-                           extra_procs: list[dict] | None = None):
+                           extra_procs: list[dict] | None = None, etas: dict | None = None):
         from labmon import users as U
         cfg = self._cfg(auto_renew=True, auto_renew_h=24, force_warn_min=60, force_renew_min=30)
         self._login_sess(now)
         mine_slot = {"id": "m1", "label": "自用1", "holder": "ME", "ssh": "n3", "port": 2222,
                      "pool": "priv", "job": "me1", "mine": True}
-        status = {"t": now, "running": [{"name": n} for n in jobs],
+        status = {"t": now, "running": [{"name": n, "prog": {"eta_ts": etas[n]} if etas and n in etas else {}} for n in jobs],
                   "gpu_procs": list(extra_procs or []), "info": {"gpus": [{"i": 0, "procs": []}]}}
         host = {"id": "m1", "lease_end": end, "worker_up": True, "status": status}
         rst = {"res": {"m1": res_entry} if res_entry is not None else {}, "loss": {}}
@@ -637,7 +637,7 @@ class AutoRenewTest(MediumTest):
         now, end = 1_800_000_000.0, 1_800_000_000.0 + 10 * 3600
         jobs16 = [f"j{i}" for i in range(1, 17)]
         res1 = {"end": end, "deadline": end - 7200, "stage": "deadline", "state": "waiting",
-                "late": [{"name": "j7", "eta": end - 3600}], "interrupt": []}
+                "late": [{"name": "j7", "eta": end + 3600}], "interrupt": []}
         zh1, en1 = self._blocked_jobs_case(jobs16, res1, end=end, now=now)
         self.assertEqual(zh1, "当前在跑 16 个任务，其中 1 个预计超过到期（j7）")
         self.assertEqual(en1, "16 running job(s), 1 expected past expiry (j7)")
@@ -649,11 +649,29 @@ class AutoRenewTest(MediumTest):
         self.assertEqual(en_s, "Running job j1 expected past expiry")
 
         res5 = {"end": end, "deadline": end - 7200, "stage": "draining", "state": "waiting",
-                "late": [{"name": f"j{i}", "eta": end - 1800} for i in (1, 2, 3, 4)],
+                "late": [{"name": f"j{i}", "eta": end + 1800} for i in (1, 2, 3, 4)],
                 "interrupt": ["j3", "j5"]}
         zh5, en5 = self._blocked_jobs_case(jobs16, res5, end=end, now=now)
         self.assertEqual(zh5, "当前在跑 16 个任务，其中 5 个预计超过到期（j1、j2、j3 等 5 个）")
         self.assertEqual(en5, "16 running job(s), 5 expected past expiry (j1, j2, j3, …)")
+
+    def test_blocked_jobs_drain_deadline_is_not_expiry(self):
+        now, end = 1_800_000_000.0, 1_800_036_000.0
+        etas = {"a": end - 3600, "b": end, "c": end + 1}
+        res = {"end": end, "deadline": end - 7200, "stage": "deadline", "state": "waiting",
+               "late": [{"name": n, "eta": eta} for n, eta in etas.items()], "interrupt": []}
+        zh, en = self._blocked_jobs_case(list(etas), res, end=end, now=now, etas=etas)
+        self.assertEqual(zh, "当前在跑 3 个任务，其中 1 个预计超过到期（c）")
+        self.assertEqual(en, "3 running job(s), 1 expected past expiry (c)")
+
+    def test_blocked_jobs_incomplete_eta_falls_back_to_names(self):
+        now, end = 1_800_000_000.0, 1_800_036_000.0
+        res = {"end": end, "deadline": end - 7200, "stage": "deadline", "state": "waiting",
+               "late": [], "interrupt": []}
+        for etas in ({"a": end - 9000}, {}, {"a": end - 9000, "b": now - 1}):
+            zh, en = self._blocked_jobs_case(["a", "b"], res, end=end, now=now, etas=etas)
+            self.assertEqual(zh, "在跑任务（a、b）")
+            self.assertEqual(en, "Running jobs (a, b)")
 
     def test_blocked_jobs_fit_and_fallback_truncation(self):
         """#1535：正常排空且无跨期任务显示到期前完成；缺估算态/换期/外部进程/失效 late 按 ≤3 项截断回退。"""
@@ -661,7 +679,7 @@ class AutoRenewTest(MediumTest):
         jobs16 = [f"j{i}" for i in range(1, 17)]
         res_fit = {"end": end, "deadline": end - 7200, "stage": "deadline", "state": "waiting",
                    "late": [], "interrupt": []}
-        zh_fit, en_fit = self._blocked_jobs_case(jobs16, res_fit, end=end, now=now)
+        zh_fit, en_fit = self._blocked_jobs_case(jobs16, res_fit, end=end, now=now, etas=dict.fromkeys(jobs16, end - 9000))
         self.assertEqual(zh_fit, "当前在跑 16 个任务（预计均在到期前完成），空出后自动续租")
         self.assertEqual(en_fit, "16 running job(s) (expected to finish before expiry), will auto-renew once idle")
 

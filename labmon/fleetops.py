@@ -6185,11 +6185,14 @@ def _running_jobs_block_why(work: list[dict], e: dict | None, *, hid: str, end: 
         if isinstance(p, dict)
     )
     if isinstance(res_entry, dict):
-        seen_late: dict[str, None] = {}
-        for item in res_entry.get("late") or ():
-            name = str(item.get("name") or "").strip() if isinstance(item, dict) else ""
-            if name:
-                seen_late.setdefault(name, None)
+        status = (e or {}).get("status") or {}
+        running = status.get("running") or []
+        etas = {j.get("name"): _opt_ts(R.eta_of(j)) for j in running}
+        # late 按排空截止统计，且估时已取整。优先用当前任务的原始估时核对租期。
+        estimates = {str(item.get("name") or "").strip(): _opt_ts(item.get("eta"))
+                     for item in res_entry.get("late") or () if isinstance(item, dict)}
+        estimates.update((name, eta) for name, eta in etas.items() if eta)
+        seen_late = {name: None for name, eta in estimates.items() if name and end and eta and eta > end}
         for item in res_entry.get("interrupt") or ():
             name = str(item or "").strip() if isinstance(item, str) else ""
             if name:
@@ -6209,6 +6212,8 @@ def _running_jobs_block_why(work: list[dict], e: dict | None, *, hid: str, end: 
                                      head=_job_names_head(active_late))
         elif (
             not has_ext_proc
+            and end and len(etas) == len(running) == total
+            and all(eta and (status.get("t") or 0) < eta < end for eta in etas.values())
             and res_entry.get("stage") in ("deadline", "draining", "grace_stop")
             and res_entry.get("state") == "waiting"
             and bool(res_entry.get("deadline"))
