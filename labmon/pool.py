@@ -30,7 +30,7 @@ from .records import tell
 from .state import load_json, read_rows_since, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP, ovr_text
 from .worker.keepalive import ka_card_stuck, ka_reclaim_vram
-from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, admission_info, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, same_list, shared_wait_tier, target_pause_hit, wait_state, waiting_gpu_n  # noqa: F401
+from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, admission_info, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, renew_resume, same_list, shared_wait_tier, target_pause_hit, wait_state, waiting_gpu_n  # noqa: F401
 
 if TYPE_CHECKING:
     _GpuSegment = tuple[float, float, str, float]  # 起止秒、成员键、等效卡数
@@ -1133,6 +1133,7 @@ class _PoolQueueIndex:
         self.skip_pn_nopk: set[tuple[str, str]] = set()
         self.skip_pkn: set[tuple[str, str, str]] = set()
         self.resume_rule: dict[tuple[str, str], dict] = {}
+        self.renewing: set[tuple[str, str]] = set()
         self.todo_held_seen: dict[tuple[str, str], list[str | None]] = {}
         self.pool_host_set = set(self.pool_hosts)
         self._scan_hosts(pid, by_host)
@@ -1197,6 +1198,8 @@ class _PoolQueueIndex:
                 if pk:
                     self.shared_pks.add(pk)
                 h_raw = ln.get("held")
+                if h_raw == "deadline" and renew_resume(st.get("overrides") or (), (e.get("renew") or {}).get("forecast_window")):
+                    self.renewing.add((p, pk))
                 if h_raw == "pool_pause":
                     # 同一车道有多个消费者，显示最早可能恢复的那台，单台仍须满足全部限制。
                     rule = target_pause_hit(st.get("overrides") or (), p, st.get("t"), pid)
@@ -1211,6 +1214,9 @@ class _PoolQueueIndex:
                         self.skip_pkn.add((p, pk, sn))
                     else:
                         self.skip_pn_nopk.add((p, sn))
+
+    def held_state(self, p: str, pk: str, held: str) -> str:
+        return "paused" if held == "deadline" and (p, pk) in self.renewing else wait_state({"held": held})
 
     def _pool_lane_held(self, p: str, pk: str, fallback: str | None = None) -> str | None:
         """汇总多消费者对同一共享清单的 held 状态：仅清单级 paused（共享状态目录哨兵文件）单点即全池生效；
@@ -1502,6 +1508,8 @@ def _shared_wait_item(index: _PoolQueueIndex, dk: _JobKey, cands: _Rows, plan_sh
         is_bl = True
     else:
         st_code = wait_state(rep)
+        if st_code == "lease" and (p, pk) in index.renewing:
+            st_code = "paused"
         why_txt = str(rep.get("why") or "")
         if rep_held == "pool_pause" and (p, pk) in index.resume_rule:
             why_txt = ovr_text(index.resume_rule[p, pk])
@@ -1562,7 +1570,7 @@ def _append_planned_jobs(index: _PoolQueueIndex, items: list[dict], seen_shared:
         has_wait = bool(pinfo.get("wait"))
         nofit_reason = None
         if held_v:
-            st_code = wait_state({"held": held_v})
+            st_code = index.held_state(p, pk, held_v)
             why_txt = _held_why(held_v, index.resume_rule.get((p, pk)))
             is_bl = False
         else:
@@ -1597,7 +1605,7 @@ def _append_planned_jobs(index: _PoolQueueIndex, items: list[dict], seen_shared:
             **({"nofit_reason": nofit_reason} if nofit_reason else {}),
             "why": why_txt,
             "since": None,
-            "start": None if (held_v and held_v != "pool_pause" or nofit_reason) else pinfo.get("t0"),
+            "start": None if (held_v and held_v != "pool_pause" and not (held_v == "deadline" and st_code == "paused") or nofit_reason) else pinfo.get("t0"),
             **({"hold": True} if (pinfo.get("hold") or is_hold(n)) else {}),
             **({"stuck": lane_stuck[(p, pk)]} if (p, pk) in lane_stuck else {}),
             "_ord": pinfo.get("order", 10**9),
@@ -1622,7 +1630,7 @@ def _append_todo_jobs(index: _PoolQueueIndex, items: list[dict], seen_shared: se
                 seen_shared.add(dk)
                 todo_seq += 1
                 if held_v:
-                    st_code = wait_state({"held": held_v})
+                    st_code = index.held_state(p, pk, held_v)
                     why_txt = _held_why(held_v, index.resume_rule.get((p, pk)))
                     is_bl = False
                 else:

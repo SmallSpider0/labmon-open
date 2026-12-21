@@ -3079,6 +3079,8 @@ class SchedMixin(_C.WorkerHomeMixin):
                "w": {str(k): float(v) for k, v in (d.get("weight") or {}).items()},
                "own": {str(k): str(v) for k, v in own.items() if v},
                "pw": pw}
+        if d.get("renew_window"):
+            out["renew_window"] = d["renew_window"]
         pool_raw = d.get("pool")
         if isinstance(pool_raw, str) and pool_raw.strip():
             out["pool"] = pool_raw.strip()

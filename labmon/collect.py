@@ -2136,6 +2136,8 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     if sv is not None:                               # 算力池共享队列（#581）：池内各台逐行认领，一条逻辑车道；预计时刻按各台 plan 合（在跑的取所在那台，积压只有推演机推）
         _apply_shared_view(q, lane, jobs, sv, cfg, work)
     else:
+        from . import overview as OV
+        OV.clean_renew_lane(lane, work["wst"].get(q["host"]) or {})
         wk_bd = (raw_in.get("worker") or {}).get("bad_deps")
         if not lane.get("paused") and wk_bd:
             work.setdefault("bad_deps", {})[q["id"]] = wk_bd

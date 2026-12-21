@@ -1217,6 +1217,10 @@ class _SimRunner:
                         self.sim_cacc.add(p, n, s0, e, cur_t)
             self._release_done(cur_t)
             self.prev_t = cur_t
+        if self.S.get("renew_resume") and cur_t >= self.S["renew_resume"]:
+            self.cut = self.S["cut"] = None
+            del self.S["renew_resume"]
+            self.smemo.clear()
         reg_c = self.S.get("_ext_reg")
         if reg_c and cur_t >= reg_c[0]:
             _apply_ext_reg(self.S, reg_c)
@@ -1346,7 +1350,7 @@ class _SimRunner:
         rp = S.get("_ext_reg")
         if rp and rp[4] and t < rp[0]:
             return None
-        t_mile = float(self.now + self.horizon)
+        t_mile = min(float(self.now + self.horizon), S.get("renew_resume", float("inf")))
         if rp and rp[0] > t:
             t_mile = min(t_mile, float(rp[0]))
         for cu in (self.cap_until or {}).values():
@@ -1618,6 +1622,7 @@ class _SimRunner:
         ev0 = [_rel_t1(y) for y in S["jobs"] if _rel_t1(y) is not None]
         ev0.extend(h["until"] for h in _CR.active(S["holds"], now).values())
         ev0.extend(self.resume.values())
+        ev0.append(S.get("renew_resume"))
         ev0 += [ev[0] for y in S["jobs"] for ev in (y.get("reclaim") or ()) if now < ev[0] < now + horizon]
         if S.get("_ext_reg") and now < S["_ext_reg"][0] < now + horizon:
             ev0.append(S["_ext_reg"][0])
@@ -1655,7 +1660,7 @@ class _SimRunner:
                     rs.append({"k": "ext_busy", "n": self.init_ext_n})
                 if self.init_unk_n > 0 and (waited or any((y.get("lane") or y["key"]) == k and y.get("est_end") for y in self.snap.get("jobs") or ())):
                     rs.append({"k": "unknown_run", "n": self.init_unk_n})
-                if self.cut and self.cut[0] and (k in self.r_cut or end_by.get(k, 0) > self.cut[0]):
+                if self.cut and not self.S.get("renew_resume") and self.cut[0] and (k in self.r_cut or end_by.get(k, 0) > self.cut[0]):
                     rs.append({"k": "host_cut", "n": 1, "at": int(round(self.cut[0]))})
                 if self.r_fair.get(k):
                     rs.append({"k": "fair_share", "n": self.r_fair[k]})
@@ -2381,6 +2386,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
             **({"model": model} if model else {}),
             **({"ext_n": ext_n} if ext_n else {}),
             **({"ext_reg": er_pub} if er_pub else {}),
+            **({"renew_resume": S["renew_resume"]} if S.get("renew_resume") else {}),
             **({"target_pause": S["target_pause"]} if S.get("target_pause") else {}),
             **({"cc": cc_map} if cc_map else {}),
             **({"cu": cu_map} if cu_map else {}),
@@ -2510,7 +2516,7 @@ class _RoomHost:
             if isinstance(ex, (list, tuple)) and len(ex) >= 2 and isinstance(ex[1], (list, tuple))
         ]
         self.repairs = dict(v.get("repairs") or {})  # 已发布的预约。at 每次探测只复制届时仍有效的部分
-        self.S = {"cards": card_rows,
+        self.S: dict = {"cards": card_rows,
                   "ngpus": v.get("ng"), "os": v.get("os"), "room": mem and mem[0], "margin": mem[1] if mem else 0.0, "limit": mem and mem[2],
                   "mem_anon": v.get("mem_anon"), "ram_shrink_off": v.get("ram_shrink_off"),
                   "cpu_cap": v.get("cap"), "cpu_room": v.get("cpu"), "jobs": [], "ext": ext_ours, "gp": [], "cpu": ocpu_v, "tags": dict(v.get("tags") or {}),
@@ -2521,6 +2527,7 @@ class _RoomHost:
                   "kept": bool(v.get("kept")), "guest": bool(v.get("kept") or v.get("guest")),
                   "ufull_init": {}, "sim_util_gate": True,
                   "cut": tuple(v["cut"]) if v.get("cut") else None, "brief": True, "gangs": {}, "gfirst": {}, "gholds": {}}
+        self.renew_resume = v.get("renew_resume")
         self.model = v.get("model")
         self.ext_reg = _norm_ext_reg(v.get("ext_reg"))
         self.ext_t = float(self.ext_reg[0]) if self.ext_reg else None
@@ -2638,6 +2645,8 @@ class _RoomHost:
     def times(self):
         """本机 plan 的各行释放、稳态回收与外部占用回归事件时刻：积压推演的事件。"""
         ts = [_rel_t1(y) for y in self.own if _rel_t1(y) is not None]
+        if self.renew_resume:
+            ts.append(self.renew_resume)
         ts.extend(h["until"] for h in self.repairs.values())
         ts += [ev[0] for y in self.own for ev in (y.get("reclaim") or ())]
         if self.ext_t is not None:
@@ -3578,7 +3587,14 @@ class _BacklogRunner:
                         own_act = [y for y in own_act if _rel_t1(y) is None or _rel_t1(y) > t]
             self.prev_t = t
         for h_id, V in self.H.items():
-            if V.ext_t is not None and t >= V.ext_t and V.apply_ext_reg(t):
+            changed = V.ext_t is not None and t >= V.ext_t and V.apply_ext_reg(t)
+            if V.renew_resume and t >= V.renew_resume:
+                V.S["cut"] = None
+                V.renew_resume = V._S_reg = None
+                V.ver += 1
+                V.memo.clear()
+                changed = True
+            if changed:
                 for rk in [rk for rk in self.rmemo if rk[0] == h_id]:
                     del self.rmemo[rk]
 
@@ -3933,6 +3949,8 @@ class _BacklogRunner:
                 if at > t:
                     t_mile = min(t_mile, at)
         for V in self.H.values():
+            if V.renew_resume:
+                t_mile = min(t_mile, V.renew_resume)
             if any(_rel_t1(y) is None or y.get("hold") or y.get("_uf_init") or "_cc_init" in y for y in V.jobs):
                 return None
             if any(y.get("_uf_init") or "_cc_init" in y for y in V.own if (y["t0"] is None or y["t0"] <= t) and (_rel_t1(y) is None or _rel_t1(y) > t)):
@@ -4292,7 +4310,7 @@ class _BacklogRunner:
                 unk_n = s["r_est"] + sum(self.H[h].unk_n for h in s["hosts"])
                 lend = end_by.get(k, 0)
                 cut_hs = [self.H[h].S["cut"][0] for h in s["hosts"]
-                          if self.H[h].S.get("cut") and self.H[h].S["cut"][0] and (h in s["r_cut"] or lend > self.H[h].S["cut"][0])]
+                          if not self.H[h].renew_resume and self.H[h].S.get("cut") and self.H[h].S["cut"][0] and (h in s["r_cut"] or lend > self.H[h].S["cut"][0])]
                 rs = []
                 if ext_n > 0 and waited:
                     rs.append({"k": "ext_busy", "n": ext_n})
@@ -4462,7 +4480,7 @@ class ForecastMixin:
         vok = not any(_C.hist_key(r, fk) in vb for fk in _S.vram_kinds(r)) and _S.vram_tail_ok(self.hist, r)
         return vok, (_S.vram_tail_min(self.hist, r) if vok else None)
 
-    def _sim_base(self, base, now, pol):
+    def _sim_base(self, base, now, pol, resume=None):
         """构造推演释放层快照副本（补 est_t1 与稳态回收事件，零改 base['jobs'] 真准入契约，#920）。"""
         mod, sjobs = self.model(), []
         for y in base["jobs"]:
@@ -4488,7 +4506,7 @@ class ForecastMixin:
                         if cr_sl is not None:
                             yj["_ps_cr"] = cr_sl
             sjobs.append(yj)
-        return dict(base, jobs=sjobs)
+        return dict(base, jobs=sjobs, **({"renew_resume": resume} if resume else {}))
 
     def _peer_room_fallback(self, h, v, now, pol):
         """为旧版未报 est_t1 的健康同伴机 shared_room 补齐在跑未知时长任务的推演释放时刻（不改原 dict，#920）。"""
@@ -5117,8 +5135,9 @@ class ForecastMixin:
         spare, g_whole, g_gpus = ctx["spare"], ctx["g_whole"], ctx["g_gpus"]
         peer_wait, peer_runs = ctx["peer_wait"], ctx["peer_runs"]
         hist_use, hist_cuse, stale_cap_cards, ext_prof = ctx["hist_use"], ctx["hist_cuse"], ctx["stale_cap_cards"], ctx["ext_prof"]
+        resume = _P.renew_resume(getattr(self, "ovr", ()), pol.get("renew_window"))
         held = {_C.lane_key(r) for r in wait if r["held"] for h in [self.override_hit(r, lasting=True)]
-                if h and not (h[0] == "deadline" and ((r.get("q") or {}).get("par") or 1) > 1)}
+                if h and not (h[0] == "deadline" and (resume or ((r.get("q") or {}).get("par") or 1) > 1))}
         base = self.snapshot(limits, gp=self.gp, now=now)
         ext_reg = _build_ext_reg(base, now, ext_prof, g_whole=bool(g_whole), cut=self.cutoff(), keep=self.keep(), other=self.other, owner_extra=g_gpus)
         g_whole_reg = bool(g_whole and ext_reg and ext_reg[4])
@@ -5130,7 +5149,7 @@ class ForecastMixin:
             if k in shq and n:
                 shq[k]["more"] = n
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
-        sim_base = self._sim_base(base, now, pol)
+        sim_base = self._sim_base(base, now, pol, resume)
         use = _S.usage(peer_runs, now, pol["hl"], hist_use, default_min=_C.DEFAULT_CHARGE_MIN)
         own_past = _live_runs(sim_base, now)
         cuse = _S.usage_cuse(list(peer_runs) + own_past, now, pol["hl"], hist_cuse, contended=False)
@@ -5195,7 +5214,7 @@ class ForecastMixin:
             local_ends, run_ends, bl_ext = new_local, new_run, next_bl_ext
             gangs = {gk: dict(g, local={x: first.get(x) if e is None else e for x, e in g["local"].items()}) for gk, g in gangs.items()}
             base = self.snapshot(limits, gp=self.gp, now=now)
-            sim_base = self._sim_base(base, now, pol)
+            sim_base = self._sim_base(base, now, pol, resume)
         for k, why in guest_stuck_lanes.items():
             stuck.setdefault(k, why)
         over = over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S

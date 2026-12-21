@@ -138,6 +138,44 @@ class TargetPauseTest(SmallTest):
         self.assertEqual(users.view(self.admin, snap)["target_pause"]["pool:lab"]["by"], "boss")
         self.assertIn("hidden-demo", w.ovr[0]["allow_projects"])
 
+    def test_renew_deadline_slot_and_shared_queue(self):
+        at, end = self.now + 10, self.now + 7200
+        sw, pm, fcfg, _ = overview._build_sched_ctx([], self.now)
+        snap = {"hosts": [{"id": "h1", "renew": {"forecast_window": [at, end]}}]}
+        _, put = overview._to_worker([], self.now, sw, snap, pool_map=pm, fcfg=fcfg)
+        w = self.worker("h1")
+        self.hs.sched("h1", put(self.hosts["h1"])["sched.json"])
+        w.ovr = [{"kind": "deadline", "at": at, "until": end + 43200}]
+        r = self.slot(w, "cold")
+        self.assertEqual(r["held"][0], "deadline")
+        w.forecast([], [r], {}, self.now, w.policy())
+        self.assertEqual(w.starts[(r["key"], r["name"])], end)
+        self.hs.share("pool:lab", "cold", ["row1|true # gpus=1 est_min=1", "row2|true # gpus=1 est_min=1"])
+        queues = w.registry()
+        _, reqs = w.requests(queues, False)
+        w.queue_durs(queues)
+        w.dep_state(queues, self.now, reqs)
+        for req in reqs:
+            w.prep(req, self.now, {})
+        w.forecast(queues, reqs, {}, self.now, w.policy())
+        lane = w.plan["lanes"][0]
+        self.assertFalse(lane.get("stuck"))
+        self.assertEqual(lane["jobs"][0]["t0"], end)
+        self.assertNotIn("host_cut", [r["k"] for r in lane.get("eta_reasons", [])])
+        self.assertEqual(w.override_hit(reqs[0])[0], "deadline")
+        reqs[0]["why"] = reqs[0]["held"][1]
+        w.write_status(queues, reqs, {}, w.policy(), {}, self.now)
+        st = json.loads(Path(w.p.status).read_text(encoding="utf-8"))
+        entry = fixtures.host_entry(self.hosts["h1"], st, now=self.now, pool_map=config.pools())
+        overview._annotate(entry, self.hosts["h1"], [], {}, {}, self.now)
+        entry.update(snap["hosts"][0])
+        overview.strip_renew_stuck([entry])
+        items = pool.pool_queue_all("lab", config.pools()["lab"], {"hosts": [entry], "generated": self.now})
+        self.assertEqual(len(items), 2)
+        for item in items:
+            self.assertNotEqual(item["state"], "lease")
+            self.assertGreaterEqual(item["start"], end)
+
     def test_forecast_slot_and_shared_queue(self):
         end = self.now + 301
         self.assertEqual(self.post("pool:lab", until=end)[0], 200)

@@ -55,7 +55,7 @@ from . import waits as WA
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
-from .worker.pure import target_pause_hit, target_pause_view
+from .worker.pure import renew_resume, target_pause_hit, target_pause_view
 from . import storage
 from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from . import i18n
@@ -996,6 +996,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     pw_by_pool = {pid: F.pool_person_weights(p.get("member_weights"), fcfg, members=p["members"], users_map=accounts)
                   for pid, p in (pool_map or {}).items() if p.get("member_weights")}
     caps = {str(e.get("id")): (e.get("status") or {}).get("caps") or () for e in (snap or {}).get("hosts") or []}
+    windows = {e.get("id"): (e.get("renew") or {}).get("forecast_window") for e in (snap or {}).get("hosts") or []}
     regs = (snap or {}).get("regs") or []
     borrow_st: list = []                  # 借用的要还状态（borrow.json）与项目可用范围：有借来的主机时才读，一轮一次
     scopes: dict = {}
@@ -1070,6 +1071,8 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
                     pw_eff = {k: round(v, 3) for k, v in eff.items() if abs(v - 1.0) >= 1e-9}
                     if pw_eff:
                         sh["person_weight"] = pw_eff
+        if windows.get(h["id"]):
+            sh["renew_window"] = windows[h["id"]]
         _worker_pauses(sh, h["id"], claim, allowed)
         _worker_sched_limits(h, sh, standalone=standalone, is_eph=is_eph)
         h_ver = [k for k in by_ver if k in h_jobs]
@@ -1645,6 +1648,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     _, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups, per_user=per_user,
                                                user_groups=user_notice_groups, host_active=host_active, regs=regs,
                                                reserved_colors=manual_cols, lan_ok=lan["ok"])
+    strip_renew_stuck(hosts)
     pm: dict = {}
     try:
         pm = pools()
@@ -1981,6 +1985,60 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
             "crank_n": crank_n, "pool_only": bool(sh.get("pool")), "projects": out,
             **({"_arch_comp": arch_comp} if arch_comp else {}),
             **({"_corrupt_pks": corrupt_pks} if corrupt_pks else {})}
+
+
+def _renew_cut(entry: dict) -> int | None:
+    window = (entry.get("renew") or {}).get("forecast_window")
+    if window and renew_resume((entry.get("status") or {}).get("overrides") or (), window):
+        return round(window[0])
+    return None
+
+
+def clean_renew_lane(lane: dict, entry: dict, *, deadlines: list[int] | None = None) -> None:
+    """旧 worker 全部升级后可删。只清理续租截止本身造成的推演结论，保留实际等待原因。"""
+    if not deadlines:
+        at = _renew_cut(entry)
+        if at is None:
+            return
+        deadlines = [at]
+    rs = lane.get("eta_reasons") or []
+    cuts = [r for r in rs if r.get("k") == "host_cut"]
+    if cuts and any(r.get("at") not in deadlines or r.get("n", 1) > len(deadlines) for r in cuts):
+        return
+    if cuts:
+        rest = [r for r in rs if r not in cuts]
+        if rest:
+            lane["eta_reasons"] = rest
+        else:
+            lane.pop("eta_reasons", None)
+    if not lane.get("stuck_dep") and re.fullmatch(
+            r"一直排不上，截止前跑不完|推演到 [0-9]+ 天后还没轮到（最后一次：截止前跑不完）", lane.get("stuck") or ""):
+        lane["stuck"] = None
+
+
+def strip_renew_stuck(hosts: list[dict]) -> None:
+    """在池等待表、共享车道与时间线汇总前统一处理，含由同伴代推的清单。"""
+    shared = {}
+    for e in hosts:
+        at = _renew_cut(e)
+        if at is None:
+            continue
+        st = e.get("status") or {}
+        for row in st.get("waiting") or ():
+            if row.get("held") == "deadline" and wait_state(row) == "lease":
+                row["state"] = "paused"
+        for q in st.get("shared_lists") or ():
+            if q.get("root") and q.get("jobs") and not q.get("drain"):
+                key = (q.get("pool"), q.get("project"), path_key(list_path(q["root"], q["jobs"])))
+                shared.setdefault(key, []).append(at)
+    for e in hosts:
+        for ln in ((e.get("status") or {}).get("plan") or {}).get("lanes") or ():
+            if not ln.get("stuck") and not ln.get("eta_reasons"):
+                continue
+            deadlines = None
+            if ln.get("shared") and ln.get("root") and ln.get("queue"):
+                deadlines = shared.get((ln["shared"], ln.get("project"), path_key(list_path(ln["root"], ln["queue"]))))
+            clean_renew_lane(ln, e, deadlines=deadlines)
 
 
 def is_paused_stuck_reason(reason: object, *, stuck_dep: object = None) -> bool:

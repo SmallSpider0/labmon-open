@@ -775,6 +775,9 @@ class _RenewRound:
         r.update(now_upd)
         st["res"][hid] = r
         e["renew"] = dict(r)
+        # 仅投影本轮有效策略。自动预备也可能发生在关闭自动续租的主机上。
+        if r.get("auto") and auto_en and not is_skipped and dl and end:
+            e["renew"]["forecast_window"] = [dl, end]
 
     def _reconcile_early_drain(self, r: dict, hid: str, end: float | None, dl: float | None, r_margin: float,
                                is_busy: bool, defer_idle_in_dl: bool, auto_en: bool, run: list[dict],

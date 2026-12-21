@@ -1580,6 +1580,15 @@ def cutoff(overrides):
     return (min(ds)[0], all(allow for _, allow in ds)) if ds else None
 
 
+def renew_resume(overrides, window):
+    """仅匹配本期自动续租的无目标截止。并存硬截止时保留原限制。"""
+    if not window:
+        return None
+    ds = [o for o in overrides if o.get("kind") == "deadline"]
+    if len(ds) == 1 and not ds[0].get("target") and ds[0].get("at") == window[0] and ds[0].get("until"):
+        return window[1]
+
+
 def cut_block(t, cut, minutes):
     """截止用的分钟数已含余量；恰好跑完允许，已到截止时刻不再启动。"""
     at, allow = cut
@@ -3379,6 +3388,8 @@ def wait_state(w):
     held = w.get("held")
     code = w.get("code") or ""
     why = str(w.get("why") or "")
+    if held == "deadline" and w.get("state") == "paused":
+        return "paused"
     if held == "deadline" or code == "cut" or "截止前跑不完" in why or "前跑不完" in why:
         return "lease"
     if held in ("pause", "pool_pause", "paused", "drain", "guest") or "已暂停" in why or "不放新任务" in why or "停止放行" in why:
