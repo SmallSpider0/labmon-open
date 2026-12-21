@@ -1205,7 +1205,7 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
     if not LS.primary():                          # 备用的看板服务不做平台操作、不登录平台（#163；同一账号只保留一个登录）
         raise P.PlatformError(f"{OP_NAMES.get(kind, kind)}没做：{LS.text()}")
     ids = list(dict.fromkeys(ids or []))
-    merge_info = _check_start(kind, cfg, ids, kw, account=account)
+    merge_info = _check_start(kind, cfg, ids, kw, account=account) if kind == "merge" else _check_start(kind, cfg, ids, kw)
     _restore()
     needs_plat = kind not in ("ka", "borrow")
     if needs_plat:                                # 需要访问平台的操作：先核配置
