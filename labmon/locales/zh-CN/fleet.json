@@ -75,5 +75,14 @@
   "grab_risk_cleanup": "同类资源池存在未善后任务 {id}（{status}），完成善后前将暂停新提交",
   "grab_risk_tier": "第 {tier} 档 {pool}：{reasons}",
   "grab_risk_force": "已开启强停授权，源作业核实后可中断实验。外部换作业或缺少绑定时撤销授权，等空闲再迁移",
-  "grab_risk_no_force": "默认不打断旧机在跑实验：若命中空位时旧机正在跑实验，将跳过本轮等待空闲"
+  "grab_risk_no_force": "默认不打断旧机在跑实验：若命中空位时旧机正在跑实验，将跳过本轮等待空闲",
+  "renew_list_2": "{a}、{b}",
+  "renew_list_3": "{a}、{b}、{c}",
+  "renew_blk_jobs": "在跑任务",
+  "renew_blk_jobs_list": "在跑任务（{names}）",
+  "renew_blk_jobs_list_more": "在跑任务（{head} 等 {total} 个）",
+  "renew_blk_jobs_late_one": "在跑任务 {name} 预计超过到期",
+  "renew_blk_jobs_late": "当前在跑 {total} 个任务，其中 {late_n} 个预计超过到期（{late_names}）",
+  "renew_blk_jobs_late_more": "当前在跑 {total} 个任务，其中 {late_n} 个预计超过到期（{head} 等 {late_n} 个）",
+  "renew_blk_jobs_fit": "当前在跑 {total} 个任务（预计均在到期前完成），空出后自动续租"
 }

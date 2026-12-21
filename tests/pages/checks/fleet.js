@@ -1562,15 +1562,15 @@ module.exports = function register(ctx) {
     run(OUX, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     const hFleet = el(OUX, "view").innerHTML;
     clean(hFleet, "fleet blocked line");
-    has(hFleet, "暂未自动续租：本地盘写入 4.2 GiB；将于到期前 30 分钟强续", "组内服务器卡片应展示暂未自动续租原因与强续时间");
-    if (m0) has(hFleet, "暂未自动续租：在跑任务（train）；将于到期前 30 分钟强续", "自用主机卡片应展示暂未自动续租原因");
+    has(hFleet, "暂未自动续租：本地盘写入 4.2 GiB；若未空出将于到期前 30 分钟强续", "组内服务器卡片应展示暂未自动续租原因与强续时间");
+    if (m0) has(hFleet, "暂未自动续租：在跑任务（train）；若未空出将于到期前 30 分钟强续", "自用主机卡片应展示暂未自动续租原因");
     if (s1) ok(!hFleet.includes("暂未自动续租：平台未登录"), "已标本期不续的主机卡片不应展示暂未自动续租提示");
 
     // 自用主机页概况条也应展示原因
     if (m0) {
       const hHost = page(OUX, `#/host/${encodeURIComponent(m0.id)}`);
       clean(hHost, "host strip blocked line");
-      has(hHost, "暂未自动续租：在跑任务（train）；将于到期前 30 分钟强续", "主机页概况条应展示暂未自动续租原因");
+      has(hHost, "暂未自动续租：在跑任务（train）；若未空出将于到期前 30 分钟强续", "主机页概况条应展示暂未自动续租原因");
     }
 
     // force_renew_min === 0 时不写强续尾巴
@@ -1578,6 +1578,13 @@ module.exports = function register(ctx) {
     const hNoForce = page(OUX, "#/hosts/scm");
     has(hNoForce, "暂未自动续租：本地盘写入 4.2 GiB", "force_renew_min 为 0 时仍应展示未触发原因");
     ok(!hNoForce.includes("将于到期前 0 分钟强续"), "force_renew_min 为 0 时不应出现强续尾巴");
+
+    // 英文视图 tail 与原因渲染
+    if (m0) {
+      run(OUX, `ME = {...ME, resolved_lang: "en"}; OPS = {...fops(), t: D.generated + 30, auto_renew: {...fops().auto_renew, force_renew_min: 30, blocked: {...fops().auto_renew.blocked, ${JSON.stringify(m0.id)}: "16 running job(s), 1 expected past expiry (j7)"}}};`);
+      const enTxt = run(OUX, `autoRenewBlockText(${JSON.stringify({id: m0.id, lease_end: m0.lease_end})})`);
+      has(enTxt, "Auto-renew paused: 16 running job(s), 1 expected past expiry (j7); if still busy, force-renews 30 min before expiry", "英文视图应展示自然英文阻断提示与强续尾句");
+    }
   });
 
   t("overview", "#437 算力池页可视化改版（全池水位条 + 实体 GPU 卡槽矩阵 + 共享队列统计 + 池外候选条 + 普通用户隐私隔离）", () => {

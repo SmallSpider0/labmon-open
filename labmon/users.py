@@ -5328,6 +5328,12 @@ def _localize_view(out: dict, lang: str, *, raw_hosts: Iterable[Mapping[str, Any
     if isinstance(out.get("hostcheck"), dict):
         from . import hostcheck as HC
         out["hostcheck"] = HC.localize_view(out["hostcheck"], lang)
+    fl = out.get("fleet")
+    if isinstance(fl, dict) and isinstance(fl.get("ops"), dict):
+        from . import fleetops as FO
+        new_ops = FO.localize_ops_view(fl["ops"], lang)
+        if new_ops is not fl["ops"]:
+            out["fleet"] = {**fl, "ops": new_ops}
     if lang != "en":
         return out
     if isinstance(out.get("hosts"), list):
