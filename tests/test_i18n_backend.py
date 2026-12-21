@@ -96,6 +96,38 @@ class ApiLanguageTest(MediumTest):
         self.assertEqual(results[0]["data"], results[1]["data"])
         self.assertIn("样例\t标题\tMine\tArchived", results[1]["out"])
 
+    def test_localize_host_preserves_win_maint_ready(self):
+        from labmon import caps as CP
+        han = r"[\u4e00-\u9fff]"
+        prof = CP.CAP_PROFILES["scm_self"]
+        ready_entry = {**prof.cfg, "id": "win-ready", "status": prof.runtime_status, "win_maint_ready": True}
+        not_ready_entry = {**prof.cfg, "id": "win-off", "status": prof.runtime_status, "win_maint_ready": False}
+        CP.attach_caps(ready_entry, prof.cfg)
+        CP.attach_caps(not_ready_entry, prof.cfg)
+        self.assertNotIn("win_maint_task", ready_entry["unsupported"])
+        self.assertIn("win_maint_task", not_ready_entry["unsupported"])
+        snap = {"generated": time.time(), "hosts": [ready_entry, not_ready_entry], "projects": []}
+        boss_en = users.Ident(name="boss", role="admin", scopes=users.ROLE_SCOPES["admin"], via="token", key="k-en", lang="en")
+        en_view = users.view(boss_en, snap)
+        by_id = {h["id"]: h for h in en_view["hosts"]}
+        self.assertNotIn("win_maint_ready", by_id["win-ready"])
+        self.assertNotIn("win_maint_task", by_id["win-ready"]["unsupported"])
+        self.assertIn("win_maint_task", by_id["win-off"]["unsupported"])
+        for h in by_id.values():
+            for why in h["unsupported"].values():
+                self.assertNotRegex(why, han)
+            for tg in h["tags"]:
+                self.assertNotRegex(tg["text"] + tg["tip"], han)
+        # 无 raw_host 的直接调用也不得翻转原有支持/不支持键集。
+        cleaned = users._clean_host(ready_entry, set(), admin=True)
+        self.assertNotIn("win_maint_task", users._localize_host(cleaned, "en")["unsupported"])
+        # 池授权撤销分支重算 caps 时同样保留原主机 win_maint_ready。
+        pooled = {**ready_entry, "id": "win-pool", "pool_id": "p1", "pool_label": "Pool 1"}
+        CP.attach_caps(pooled, {**prof.cfg, "id": "win-pool"}, pool_map={"p1": {"id": "p1", "hosts": ["win-pool"], "label": "Pool 1"}})
+        revoked = users._clean_host(pooled, set(), vis_pools=set())
+        self.assertNotIn("win_maint_task", revoked["unsupported"])
+        self.assertNotIn("win_maint_task", users._localize_host(revoked, "en")["unsupported"])
+
 
 class CliLanguageTest(SmallTest):
     def setUp(self):

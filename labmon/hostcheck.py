@@ -450,9 +450,20 @@ _AU_ZH_TO_KEY.update({"不自动更新": "hc_au_off", "自动安装（Windows �
 
 
 def localize_view(v: dict | None, lang: str) -> dict | None:
-    """将 hostcheck 视图中的系统文案（au.text、warn、err、updates.err）按请求语言本地化，不修改原字典。"""
-    if not isinstance(v, dict) or lang == "zh-CN":
+    """将 hostcheck 视图中的系统文案（au.text、warn、err、updates.err）按请求语言本地化，并剥离内部 *_i18n 元数据（不修改原字典）。"""
+    if not isinstance(v, dict):
         return v
+    if lang == "zh-CN":
+        upd = v.get("updates")
+        has_upd_meta = isinstance(upd, dict) and "err_i18n" in upd
+        if "warn_i18n" not in v and "err_i18n" not in v and not has_upd_meta:
+            return v
+        out = dict(v)
+        out.pop("warn_i18n", None)
+        out.pop("err_i18n", None)
+        if isinstance(upd, dict) and "err_i18n" in upd:
+            out["updates"] = {k: val for k, val in upd.items() if k != "err_i18n"}
+        return out
     out = dict(v)
     au = out.get("au")
     if isinstance(au, dict):
@@ -478,10 +489,10 @@ def localize_view(v: dict | None, lang: str) -> dict | None:
 
 
 # ---------------- 给页面与命令行 ----------------
-def view(t: float | None = None, *, lang: str = "zh-CN") -> dict | None:
+def view(t: float | None = None, *, lang: str = "zh-CN", keep_i18n: bool = False) -> dict | None:
     """全局快照的 hostcheck（工作台「看板服务」小卡）；不是 WSL 时 None（页面不出卡）。内存是 MiB，时刻是 epoch 秒。
     role：主（primary）/ 备用（standby），取服务租约（lease.view，#163）；没跑过租约是 None。warn：此刻成立的提醒（与推送同一句话，不受白天与一天一次的限制）。
-    maint：计划维护到何时（maint.until；不在维护为 None），期间不推。"""
+    maint：计划维护到何时（maint.until；不在维护为 None），期间不推。keep_i18n=True 仅用于共享快照，由 users.view / localize_view 在请求投影时统一剥离。"""
     if not enabled():
         return None
     st = load_json(_file(), {}) or {}
@@ -508,11 +519,7 @@ def view(t: float | None = None, *, lang: str = "zh-CN") -> dict | None:
            "lim": LIM, "day": list(DAY), "tick": TICK, "upd_every": UPD_EVERY}
     if lang != "zh-CN":
         return localize_view(res, lang)
-    res.pop("warn_i18n", None)
-    res.pop("err_i18n", None)
-    if isinstance(res.get("updates"), dict):
-        res["updates"].pop("err_i18n", None)
-    return res
+    return res if keep_i18n else localize_view(res, "zh-CN")
 
 
 def cli(t: float | None = None) -> int:

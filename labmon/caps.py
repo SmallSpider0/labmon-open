@@ -701,7 +701,8 @@ def host_tags(caps: HostCaps, *, runtime: HostRuntime | None = None,
 def attach_caps(entry: HostEntry | dict, src: Mapping[str, Any] | None = None, *,
                 pool_map: dict[str, dict] | None = None,
                 pool_label: str | None = None,
-                holder: str | None = None) -> HostCaps:
+                holder: str | None = None,
+                runtime: HostRuntime | None = None) -> HostCaps:
     """将唯一静态能力 caps 与服务端展示标签 tags 写入/刷新到快照主机条目（唯一实现，#690 U2）。
     - 传入 src（原始配置字典）时按 host_caps(src, pool_map=...) 推导；
     - src 为 None（如 borrow.check 变更 borrow 或 collect 补写 pool_id 后就地刷新）时按 entry 当前字段重新推导，
@@ -720,7 +721,7 @@ def attach_caps(entry: HostEntry | dict, src: Mapping[str, Any] | None = None, *
                 pl = hp.get("label")
     borrow = entry.get("borrow") if isinstance(entry.get("borrow"), dict) else None
     who = holder if holder is not None else (borrow.get("holder") if borrow else None)
-    rt = host_runtime(entry)
+    rt = host_runtime(entry) if runtime is None else runtime
     entry["caps"] = caps_to_dict(c)
     entry["tags"] = host_tags(c, runtime=rt, pool_label=pl, holder=who)
     entry["unsupported"] = host_unsupported(c, runtime=rt)

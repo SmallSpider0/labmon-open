@@ -1724,7 +1724,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
                           "totals": DB.clone_project_totals(active_totals.get(p["id"])) or DB.empty_project_totals()}
                          for p in projects],
             "archived": DB.attach_archived_totals(archived),     # 已归档的项目（projects.json，新的在前，附永久累计用量）：侧栏「已归档」与它的抽屉
-            "hostcheck": HC.view(t),                  # 看板服务所在机的体检（#166）：总览的「看板服务」小卡；不是 WSL 时 None
+            "hostcheck": HC.view(t, keep_i18n=True),    # 看板服务所在机的体检（#166）：保留 *_i18n 元数据，经 users.view 按请求语言渲染并剥离；不是 WSL 时 None
             "server": LS.view(t)}                     # 服务租约（#163）：这台是主还是备用；备用时不写快照，看板服务发页面时现填
     # 本轮共享盘更新与整份快照汇总完成后，再按最终 snap 统一协调项目色与人员色（活跃成员优先占前 12 主色并回写共享盘落盘，
     # 保证与 users.view() 首次即 100% 一致且下轮不跳色，#1251、#1266）

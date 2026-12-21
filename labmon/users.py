@@ -3259,7 +3259,7 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
         if any(pid and pid not in vis_pools for pid in pool_ids):
             for key in ("pool_id", "pool_label", "pool_exclusive"):
                 nh.pop(key, None)
-            CP.attach_caps(nh, pool_map={})
+            CP.attach_caps(nh, pool_map={}, runtime=CP.host_runtime(h))
     if not show_storage and CP.shared_home_of_entry(nh):
         _hide_shared_storage(nh)
     if lite and "series" in nh:
@@ -5225,7 +5225,7 @@ def _localize_health_why(h: dict, lang: str) -> None:
             h["health"] = {**hl, "why": i18n.t("notify.connection_error", lang, error=why[4:-1])}
 
 
-def _localize_host(h: dict, lang: str) -> dict:
+def _localize_host(h: dict, lang: str, *, raw_host: Mapping[str, Any] | None = None) -> dict:
     from . import caps as CP
     out = dict(h)
     raw_tags_v = out.get("tags")
@@ -5242,11 +5242,14 @@ def _localize_host(h: dict, lang: str) -> dict:
                 holder = txt[3:]
     if isinstance(out.get("caps"), dict) or "tags" in out or "unsupported" in out:
         ec = CP.caps_of_entry(out)
-        rt = CP.host_runtime(out)
+        rt = CP.host_runtime(raw_host if raw_host is not None else out)
         if "tags" in out:
             out["tags"] = CP.host_tags(ec, runtime=rt, pool_label=pl, holder=holder, lang=lang)
-        if "unsupported" in out:
-            out["unsupported"] = CP.host_unsupported(ec, runtime=rt, lang=lang)
+        if isinstance(out.get("unsupported"), dict) and out["unsupported"]:
+            orig_unsup = out["unsupported"]
+            tr_unsup = CP.host_unsupported(ec, runtime=rt, lang=lang)
+            # 保留原始快照的支持/不支持键集，只翻译已存在不支持项的原因，避免白名单裁剪后误改判定。
+            out["unsupported"] = {k: tr_unsup[k] if k in tr_unsup else v for k, v in orig_unsup.items()}
     _localize_health_why(out, lang)
     return out
 
@@ -5270,17 +5273,26 @@ def _localize_project_alerts(projects: list, lang: str) -> list:
     return [_localize_project_alert(p, lang) if isinstance(p, dict) else p for p in projects]
 
 
-def _localize_view(out: dict, lang: str) -> dict:
-    """按请求语言统一本地化总览视图的系统展示字段，不修改原快照对象。"""
+def _localize_view(out: dict, lang: str, *, raw_hosts: Iterable[Mapping[str, Any]] | None = None) -> dict:
+    """按请求语言统一本地化总览视图的系统展示字段，并剥离内部 *_i18n 元数据（不修改原快照对象）。"""
     if isinstance(out.get("projects"), list):
         out["projects"] = _localize_project_alerts(out["projects"], lang)
-    if lang != "en":
-        return out
-    if isinstance(out.get("hosts"), list):
-        out["hosts"] = [_localize_host(h, lang) if isinstance(h, dict) else h for h in out["hosts"]]
     if isinstance(out.get("hostcheck"), dict):
         from . import hostcheck as HC
         out["hostcheck"] = HC.localize_view(out["hostcheck"], lang)
+    if lang != "en":
+        return out
+    if isinstance(out.get("hosts"), list):
+        raw_by_id = {
+            str(rh["id"]): rh
+            for rh in (raw_hosts or ())
+            if isinstance(rh, Mapping) and rh.get("id") is not None
+        }
+        out["hosts"] = [
+            _localize_host(h, lang, raw_host=raw_by_id.get(str(h.get("id"))) if h.get("id") is not None else None)
+            if isinstance(h, dict) else h
+            for h in out["hosts"]
+        ]
     sv = out.get("server")
     if isinstance(sv, dict) and ("holder" in sv or "bad" in sv):
         from . import lease as LS
@@ -5339,7 +5351,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         out["person_colors"] = _build_person_colors(snap, vis_p, vis_a)
         _sync_view_disk_colors(out, out["person_colors"])
         out.update(announcements.announcements_view(who, util.now(), overview_data=out))
-        return _localize_view(out, who.lang)
+        return _localize_view(out, who.lang, raw_hosts=raw_hosts)
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
     assert acc is not None
     person, _ = person_of(who.name)
@@ -5415,7 +5427,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     out["person_colors"] = _build_person_colors(snap, vis_p, vis_a)
     _sync_view_disk_colors(out, out["person_colors"])
     out.update(announcements.announcements_view(who, util.now(), overview_data=out))
-    return _localize_view(out, who.lang)
+    return _localize_view(out, who.lang, raw_hosts=raw_hosts)
 
 
 def visible_ephemeral(who: Ident | None, snap: dict | None, project: str | None = None) -> list[dict]:

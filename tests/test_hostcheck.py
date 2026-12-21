@@ -461,6 +461,41 @@ class SnapshotTest(_HostcheckFixture, LargeTest):
         with mock.patch.dict(os.environ, {"LABMON_NO_HOSTCHECK": "1"}):
             self.assertIsNone(O.collect([], use_ssh=False)["hostcheck"])
 
+    def test_snapshot_keeps_i18n_and_view_strips_and_localizes(self):
+        from labmon import i18n, overview as O, users as U
+        self.tick(T0)
+        err = i18n.notice("hc_err_timeout", timeout=60)
+        self.win = {"error": err}
+        self.upd = {"error": err}
+        self.tick(T0 + 10, force_updates=True)
+        t2 = T0 + DAY_S + 20
+        self.tick(t2, force_updates=True)
+        plain = HC.view(t2)
+        self.assertNotIn("warn_i18n", plain)
+        self.assertNotIn("err_i18n", plain)
+        self.assertNotIn("err_i18n", plain["updates"])
+        kept = HC.view(t2, keep_i18n=True)
+        self.assertIn("win_err", kept["warn_i18n"])
+        self.assertIn("win", kept["err_i18n"])
+        self.assertIn("err_i18n", kept["updates"])
+        snap = O.collect([], use_ssh=False)
+        raw_hc = snap["hostcheck"]
+        self.assertIn("win_err", raw_hc["warn_i18n"])
+        self.assertIn("win", raw_hc["err_i18n"])
+        self.assertIn("err_i18n", raw_hc["updates"])
+        zh = U.view(U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "token", "k-zh", lang="zh-CN"), snap)["hostcheck"]
+        en = U.view(U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "token", "k-en", lang="en"), snap)["hostcheck"]
+        han = r"[\u4e00-\u9fff]"
+        for v in (zh, en):
+            self.assertNotIn("warn_i18n", v)
+            self.assertNotIn("err_i18n", v)
+            self.assertNotIn("err_i18n", v["updates"])
+        self.assertRegex(zh["warn"]["win_err"], han)
+        self.assertNotRegex(en["au"]["text"] + en["warn"]["win_err"] + en["err"]["win"] + en["updates"]["err"], han)
+        self.assertIn("win_err", raw_hc["warn_i18n"])
+        self.assertIn("win", raw_hc["err_i18n"])
+        self.assertIn("err_i18n", raw_hc["updates"])
+
 
 class HostcheckViewTest(_HostcheckFixture, SmallTest):
     def test_view_shape(self):
