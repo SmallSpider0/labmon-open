@@ -2770,9 +2770,11 @@ module.exports = function register(ctx) {
     ok(rImm?.kind === "immediate" && rImm?.targetAt === null && rImm?.text === "即将立即申请",
       "try_count=0 且后端返回当前时刻时应直出「即将立即申请」且无假倒计时：" + JSON.stringify(rImm));
     const immHtml = run(C, `colabGrabProgressSec({pool_id:"colab:boss", provider_online:true,
-      grab_progress:{next_check_at:${now}, tasks:[{id:"t-new",status:"waiting",try_count:0}]}}, ${now})`);
+      grab_progress:{next_check_at:${now}, targets:[{accel:"L4"},{accel:"A100"},{accel:"T4"}], tasks:[{id:"t-new",status:"waiting",try_count:0,targets:[{accel:"A100"}]}]}}, ${now})`);
     has(immHtml, 'data-cgrab-cd="0"', "首枪就绪也应挂到秒钟");
     has(immHtml, "data-cgrab-wait", "首枪就绪应补读概览");
+    has(immHtml, "池默认：L4 → A100 → T4", "标题栏灰标签应标明「池默认：」，避免与下方任务自定义档位混淆");
+    has(immHtml, "未指定机型的任务按此顺序试抢", "池默认标签应附带简洁说明 tooltip");
     const rNoWait = nextOf({
       targets: baseT, next_check_at: now + 300,
       tasks: [{id: "t-p", status: "paused", try_count: 1, next_retry_at: null}],

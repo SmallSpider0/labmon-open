@@ -22,10 +22,12 @@ from .leases import (
 from .pools import _POOL_SELECT
 from .model import (
     _pool_effective_targets, queued_targets,
-    GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _has_provider_baseline, _is_sample_after_provider_baseline,
-    _is_sample_before_provider_baseline, _mark_session_stopped_in_tx, _mem_watermark, _new_host_id_for_session,
+    GRAB_LAUNCH_GRACE_S, GRAB_TRANSIENT_TIER_COOL_S, GRAB_TRANSIENT_TIER_FAIL_THRESHOLD,
+    _ACCEL_CANON, _clear_tier_transient_streak, _has_provider_baseline, _is_sample_after_provider_baseline,
+    _is_sample_before_provider_baseline, _mapping_or_empty, _mark_session_stopped_in_tx, _mem_watermark, _new_host_id_for_session,
     _norm_provider_baseline, _persisted_provider_watermark, _queue_cancel_in_tx, _queue_cleanup_in_tx,
-    _record_session_cap, _same_sample_stream, _update_mem_watermark, is_managed_session_name, is_pool_owned_session,
+    _record_session_cap, _same_sample_stream, _update_mem_watermark, colab_tier_key,
+    is_managed_session_name, is_pool_owned_session, task_targets,
 )
 from .guard import delivery_deadline, supply_blocked, result_release_decision, enter_result_rescue
 from .provider import _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
@@ -738,8 +740,51 @@ def _inspect_orphaned_and_idle_cards_in_tx(
     return changed
 
 
-def _restore_waiting(conn, pid, task, grab, att, ts):
-    """确认未开卡后，用当前池配置替换旧申请的档位快照。"""
+def _record_reconcile_tier_failure(
+    task: dict[str, Any],
+    grab: dict[str, Any],
+    att: Mapping[str, Any],
+    allowed: Sequence[dict[str, Any]],
+    tk: str,
+    ts: int,
+) -> tuple[bool, str | None]:
+    """对账确认未开出会话后累计同档位超时/瞬态失败；多档位连续 2 次触发短冷却并顺延下一档。"""
+    fail_kind = str(att.get("failure_kind") or "").strip().lower()
+    if not fail_kind:
+        lr = str(task.get("last_reason") or "").strip().lower()
+        if lr.startswith("reconcile_"):
+            fail_kind = lr[len("reconcile_"):]
+    if not tk or fail_kind not in ("timeout", "transient"):
+        return False, None
+    streaks = grab.setdefault("tier_transient_streak", {})
+    cnt = int(streaks.get(tk) or 0) + 1
+    streaks[tk] = cnt
+    if cnt < GRAB_TRANSIENT_TIER_FAIL_THRESHOLD:
+        return False, None
+    _clear_tier_transient_streak(grab, tk)
+    choices = task_targets(task, allowed)
+    inelig = _mapping_or_empty(grab.get("ineligible_tiers"))
+    cool = _mapping_or_empty(grab.get("tier_cool"))
+    other_eligible = [
+        t for t in choices
+        if colab_tier_key(t) != tk and colab_tier_key(t) not in inelig
+    ]
+    if not other_eligible:
+        return False, None
+    grab.setdefault("tier_cool", {})[tk] = ts + GRAB_TRANSIENT_TIER_COOL_S
+    has_ready_other = any(
+        not (isinstance(cool.get(colab_tier_key(t)), (int, float)) and ts < float(cool[colab_tier_key(t)]))
+        for t in other_eligible
+    )
+    reason = str(att.get("failure_summary") or "").strip() or ("申请超时" if fail_kind == "timeout" else "网络瞬态抖动")
+    tail = "并顺延下一档" if has_ready_other else "，等待其余可用档位解冷后重试"
+    return True, f"档位 {tk} 连续超时/网络异常（{reason}），已暂避该档位 {GRAB_TRANSIENT_TIER_COOL_S} 秒{tail}"
+
+
+def _restore_waiting(conn, pid, task, grab, att, ts) -> bool:
+    """确认未开卡后，用当前池配置替换旧申请的档位快照；多档位同档连续超时/瞬态时短冷却该档。"""
+    att_target = att if (isinstance(att, Mapping) and att.get("accel")) else task.get("matched_target")
+    tk = colab_tier_key(att_target) if isinstance(att_target, Mapping) and att_target.get("accel") else ""
     task["status"] = "waiting"
     task.update(matched_target=None, next_retry_at=None)
     pool = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
@@ -748,6 +793,7 @@ def _restore_waiting(conn, pid, task, grab, att, ts):
         queued_targets(conn, pid, task["job_id"], allowed, task=task)
     else:
         task["targets"] = allowed
+    tier_cooled, cool_note = _record_reconcile_tier_failure(task, grab, att, allowed, tk, ts)
     task.pop("reconcile_op_id", None)
     task.pop("cancel_requested", None)
     task.pop("cancel_op_id", None)
@@ -756,7 +802,7 @@ def _restore_waiting(conn, pid, task, grab, att, ts):
     task["updated_at"] = ts
     task["last_err"] = None
     reason = att.get("failure_summary")
-    task["last_note"] = (f"上次{reason}，" if reason else "") + "已确认未开出会话，将自动重试"
+    task["last_note"] = cool_note or ((f"上次{reason}，" if reason else "") + "已确认未开出会话，将自动重试")
     if task.get("target_block_reason"):
         task["last_note"] = task["target_block_reason"]
     if isinstance(att, dict):
@@ -764,6 +810,7 @@ def _restore_waiting(conn, pid, task, grab, att, ts):
         att["refused"] = True
         att["reconciled_at"] = ts
         att["reconcile_found"] = False
+    return tier_cooled
 
 
 def _reconcile_task_with_sessions_in_tx(
@@ -887,14 +934,14 @@ def _reconcile_task_with_sessions_in_tx(
     # 完整可信快照确认不存在且非在途：先作废未领取的旧 new 指令，再安全重置回 waiting 并清理旧尝试取消标志
     if cur_att_op:
         _queue_cancel_in_tx(grab, cur_att_op)
-    _restore_waiting(conn, pid, task, grab, att, ts)
+    tier_cooled = _restore_waiting(conn, pid, task, grab, att, ts)
     events.append({
         "kind": "grab",
         "host": pid,
         "who": owner,
         "msg": f"Colab 池 {pid} 抢卡任务 {task['id']} 对账完成：未发现已开会话，已安全重置回守候",
     })
-    return {"action": "reset_waiting", "task_id": task["id"], "found": False}
+    return {"action": "reset_waiting", "task_id": task["id"], "found": False, **({"tier_cooled": True} if tier_cooled else {})}
 
 
 def _converge_allocated_session_in_tx(
@@ -913,8 +960,12 @@ def _converge_allocated_session_in_tx(
     """分配成功或对账发现已开卡后的统一收敛（切主冻结拦截 / 正常绑定 / 迟到分配转交 / 安全释卡，P1-N06/P2-N01）。"""
     ts = round(now)
     sname = str(card["session_name"])
-    # 直接回执与对账发现走同一入口，先确认探测成功再按新上限签租。
+    # 直接回执与对账发现走同一入口，先确认探测成功再按新上限签租，并清理对应档位瞬态失败计数。
     attempt = task.get("attempt") or {}
+    if card.get("accel"):
+        _clear_tier_transient_streak(grab, colab_tier_key(card))
+    if isinstance(attempt, Mapping) and attempt.get("accel"):
+        _clear_tier_transient_streak(grab, colab_tier_key(attempt))
     card["origin_op_id"] = attempt.get("op_id")
     probe = attempt.get("probe_from")
     if probe is not None and probe == grab.get("detected_cap") and not attempt.get("cap_reset"):

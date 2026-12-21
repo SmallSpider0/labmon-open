@@ -272,3 +272,87 @@ class ColabCliVersionTest(SmallTest):
             cli_py = pref / "bin" / "colab_py"
             cli_py.write_text(f"#!{py312}\n", encoding="utf-8")
             self.assertEqual(CC.probe_colab_cli_version(str(cli_py), allow_exec=False), (None, None))
+
+
+class ColabNewTimeoutAndEnvTest(SmallTest):
+    """#1561：区分 colab new 申请超时与网络瞬态抖动，并校验 CC.colab env 透传兼容性。"""
+
+    def test_classify_new_timeout_vs_transient(self) -> None:
+        timeout_cases = (
+            "TimeoutExpired: timed out after 90.0 seconds",
+            "Command '['colab', 'new', '--gpu', 'A100']' timed out after 90.0 seconds",
+            "[colab] Allocation request timed out",
+            "[colab] Allocation request for A100 timed out after 60s",
+            "requests.exceptions.ReadTimeout: Read timed out. (read timeout=30)",
+            "ConnectTimeout: failed",
+            "timeout",
+        )
+        for text in timeout_cases:
+            with self.subTest(timeout_text=text):
+                self.assertEqual(CC.classify_error(text, command="new"), "timeout")
+                self.assertEqual(CC.classify_error(text, command="create"), "timeout")
+        self.assertEqual(CC.diagnostic("timed out after 90 seconds", command="new"), "操作超时")
+
+        transient_cases = (
+            "SSLError: UNEXPECTED_EOF_WHILE_READING",
+            "SSLError: TLS handshake timed out",
+            "ProxyError: Cannot connect to proxy",
+            "HTTP 502 Bad Gateway",
+            "HTTP 503 Service Unavailable",
+            "HTTP 504 Gateway Timeout",
+        )
+        for text in transient_cases:
+            with self.subTest(transient_text=text):
+                self.assertEqual(CC.classify_error(text, command="new"), "transient")
+
+        # 非 new 命令保持既有 transient 口径；证书错保持 other
+        for cmd in ("sessions", "stop", "usage", ""):
+            self.assertEqual(CC.classify_error("timed out after 30.0 seconds", command=cmd), "transient")
+        self.assertEqual(CC.classify_error("SSL: CERTIFICATE VERIFY FAILED timeout", command="new"), "other")
+
+    def test_failure_summary_distinguishes_timeout_and_sanitizes(self) -> None:
+        s1 = CC.failure_summary("TimeoutExpired: Command '['colab', 'new']' timed out after 90.0 seconds token=sec", "timeout", command="new")
+        self.assertEqual(s1, "申请超时 · TimeoutExpired · 90s")
+        self.assertEqual(CC.failure_summary(s1), s1)
+        self.assertEqual(CC.failure_summary(s1, "timeout", command="new"), s1)
+
+        s2 = CC.failure_summary("requests.exceptions.ReadTimeout: HTTPSConnectionPool(host='x.example'): Read timed out. (read timeout=30)", command="new")
+        self.assertEqual(s2, "申请超时 · ReadTimeout · 30s")
+        self.assertNotIn("x.example", s2)
+
+        s3 = CC.failure_summary("[colab] Allocation request timed out after 60s token=abc", command="new")
+        self.assertEqual(s3, "申请超时 · 60s")
+        self.assertNotIn("abc", s3)
+
+        s4 = CC.failure_summary("SSLError: UNEXPECTED_EOF_WHILE_READING", "transient", command="new")
+        self.assertEqual(s4, "网络瞬态抖动 · SSLError · UNEXPECTED_EOF_WHILE_READING")
+        s5 = CC.failure_summary("requests.exceptions.ProxyError: HTTPSConnectionPool(host='p.example'): Cannot connect to proxy", command="new")
+        self.assertEqual(s5, "网络瞬态抖动 · ProxyError")
+        self.assertNotIn("p.example", s5)
+        self.assertEqual(CC.failure_summary("HTTP 503 Service Unavailable", command="new"), "网络瞬态抖动 · 503")
+        self.assertEqual(CC.failure_summary("timeout=500ms", "timeout", command="new"), "申请超时")
+
+    def test_colab_env_passthrough_and_legacy_runner_compat(self) -> None:
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        seen: list[dict[str, str]] = []
+
+        def env_runner(argv, timeout, stdin_text, *, env=None):
+            seen.append(dict(env or {}))
+            return 0, "ok", ""
+
+        with mock.patch.dict(CC.os.environ, {"LABMON_TOKEN": "secret", "KEEP_VAR": "1"}, clear=False):
+            CC.colab(env_runner, ["colab", "new"], 10, env={"COLAB_CLI_ASSIGN_RETRIES": "0"})
+            self.assertEqual(seen[-1]["COLAB_CLI_ASSIGN_RETRIES"], "0")
+            self.assertEqual(seen[-1]["KEEP_VAR"], "1")
+            self.assertNotIn("LABMON_TOKEN", seen[-1])
+
+            # 仅接受三参的旧 runner（含 *args）不抛 TypeError
+            legacy = lambda argv, timeout, stdin_text: (0, "ok", "")
+            varargs = lambda *args: (0, "ok", "")
+            self.assertEqual(CC.colab(legacy, ["colab", "new"], 10, env={"COLAB_CLI_ASSIGN_RETRIES": "0"})[0], 0)
+            self.assertEqual(CC.colab(varargs, ["colab", "new"], 10, env={"COLAB_CLI_ASSIGN_RETRIES": "0"})[0], 0)
+
+            with mock.patch.object(CC, "transport", return_value=(0, "ok", "")) as tr:
+                CC.colab(CC.transport, ["colab", "new"], 10, env={"COLAB_CLI_ASSIGN_RETRIES": "0"})
+                self.assertEqual(tr.call_args.kwargs["env"]["COLAB_CLI_ASSIGN_RETRIES"], "0")
+                self.assertEqual(tr.call_args.kwargs["env"]["KEEP_VAR"], "1")

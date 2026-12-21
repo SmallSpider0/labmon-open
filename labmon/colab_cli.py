@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import importlib.metadata
+import inspect
 import math
 import os
 import re
@@ -15,7 +16,7 @@ import threading
 import time
 import weakref
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Mapping, Optional, Sequence, Tuple, cast
 
 from .worker import osutil
 
@@ -32,10 +33,11 @@ _proxy_cache: tuple[float, dict[str, str]] = (0, {})
 _sessions_lock = threading.Lock()
 _sessions: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _last: dict[tuple[str, str], float] = {}
+_SECRET_ENV_KEYS = ("LABMON_TOKEN", "LABMON_AGENT_TOKEN", "LABMON_COLAB_HOST_TOKEN")
 _MESSAGES = {
     "session_cap": "账号并发会话已满", "capacity": "当前档位无卡", "limited": "请求限流", "ineligible": "机型不可用或订阅资格不足",
     "auth": "Google 登录已失效，请在本机重新运行 colab login",
-    "offline": "本机网络离线", "transient": "网络瞬态抖动", "reclaimed": "会话已回收或不存在",
+    "offline": "本机网络离线", "transient": "网络瞬态抖动", "timeout": "操作超时", "reclaimed": "会话已回收或不存在",
     "stop_identity": "停卡实例或启动身份不匹配", "stop_endpoint": "停卡端点不匹配",
     "stop_pending": "孤立会话仍有操作待核对", "stop_recovered": "连接已恢复，取消离线停卡",
     "stop_lease": "停卡租约与远端不符", "stop_changed": "领取释放权期间租约已变化",
@@ -500,6 +502,32 @@ _HTTP_CODE_RE = re.compile(
 )
 
 
+_NEW_TIMEOUT_RE = re.compile(
+    r"\btimeoutexpired\b|allocation request.{0,80}timed? ?out|timed? ?out after\b",
+)
+_TIMEOUT_DUR_RE = re.compile(
+    r"(?:timed?\s*out\s+after\s+(\d{1,4}(?:\.\d{1,2})?)\s*(?:s|sec(?:onds?)?)?(?!\s*(?:ms|m\b|min\b))\b"
+    r"|timeout\s*[:=]\s*(\d{1,4}(?:\.\d{1,2})?)\s*(?:s|sec(?:onds?)?)?(?!\s*(?:ms|m\b|min\b))\b)",
+    re.I,
+)
+_CERT_ERR_RE = re.compile(r"certificate[ _]verify[ _]failed|hostname mismatch|wrong.version.number")
+
+
+def _timeout_duration_mark(clean: str, kind: str) -> str | None:
+    """提取脱敏超时秒数标记（如 90s），避免回显任何命令或远端原文。"""
+    m = _TIMEOUT_DUR_RE.search(clean)
+    raw = (m.group(1) or m.group(2)) if m else None
+    if raw is not None:
+        val = float(raw)
+        if val > 0:
+            return f"{int(val)}s" if val.is_integer() else f"{val:g}s"
+    if kind == "timeout":
+        prev = re.search(r" · (\d{1,4}(?:\.\d{1,2})?s)(?=$| · )", clean)
+        if prev:
+            return prev.group(1)
+    return None
+
+
 def _map_http_code(code: str, command: str) -> str:
     if code == "412":
         return "capacity"
@@ -555,7 +583,13 @@ def classify_error(detail: str, *, command: str = "", http_code: object = None, 
         return "transient" if command == "sessions" else "reclaimed"
     if re.search(r"network is (?:unreachable|down)|offline|no route to host|name resolution|nodename nor servname|name or service not known|internet disconnected", s):
         return "offline"
-    if not re.search(r"certificate[ _]verify[ _]failed|hostname mismatch|wrong.version.number", s) and re.search(
+    if command in ("new", "create") and not _CERT_ERR_RE.search(s):
+        if _NEW_TIMEOUT_RE.search(s) or (
+            not re.search(r"ssl(?:eof)?|tls|handshake|proxyerror|cannot connect to proxy|tunnel connection failed", s)
+            and re.search(r"\b(?:timed? ?out|timeout|readtimeout|connecttimeout)\b", s)
+        ):
+            return "timeout"
+    if not _CERT_ERR_RE.search(s) and re.search(
             r"ssl eof|ssl(?:eof)?error|tls handshake|ssl handshake|maxretryerror|timed? ?out|connect failed|connection (?:reset|aborted)|unexpected[_ ]eof|eof occurred in violation of protocol|broken pipe|proxyerror|cannot connect to proxy|tunnel connection failed", s):
         return "transient"
     return "other"
@@ -567,6 +601,8 @@ def diagnostic(detail: str, *, command: str = "") -> str:
 
 def summary_kind(clean: str) -> str:
     """识别供给端已脱敏的固定诊断。"""
+    if clean.startswith("申请超时"):
+        return "timeout"
     return next((k for k, msg in _MESSAGES.items() if clean.startswith(msg)), "")
 
 
@@ -578,10 +614,13 @@ def failure_summary(detail: str, kind: str = "", *, command: str = "") -> str:
         kind = summary_kind(clean)
     if command and kind in ("", "reclaimed"):
         kind = classify_error(clean, command=command, error_kind=kind)
-    label = _MESSAGES.get(kind) or {
-        "lost": "未找到在途操作结果", "timeout": "操作超时", "config": "启动参数不完整",
-        "forbidden": "操作未获授权", "probe_error": "远端进程探测失败", "ambiguous": "存在未命名会话，无法确认释卡",
-    }.get(kind) or diagnostic(clean)
+    if kind == "timeout" and (command in ("new", "create") or clean.startswith("申请超时")):
+        label = "申请超时"
+    else:
+        label = _MESSAGES.get(kind) or {
+            "lost": "未找到在途操作结果", "config": "启动参数不完整",
+            "forbidden": "操作未获授权", "probe_error": "远端进程探测失败", "ambiguous": "存在未命名会话，无法确认释卡",
+        }.get(kind) or diagnostic(clean)
     for reason in ("仍存在于活跃列表中", "远端输出缺少结果标记", "远端输出不完整", "远端 JSON 解析失败",
                    "远端返回含敏感信息", "启动参数含敏感信息", "无法解析 colab usage 输出", "复核 sessions 失败"):
         if reason in clean:
@@ -592,6 +631,9 @@ def failure_summary(detail: str, kind: str = "", *, command: str = "") -> str:
         r"ConnectionError|UNEXPECTED_EOF_WHILE_READING|CERTIFICATE_VERIFY_FAILED|"
         r"400|401|403|404|410|412|429|500|502|503|504)\b", clean,
     )
+    dur_mark = _timeout_duration_mark(clean, kind)
+    if dur_mark:
+        marks.append(dur_mark)
     return " · ".join([label, *list(dict.fromkeys(marks))[-3:]])
 
 
@@ -661,7 +703,7 @@ def _system_proxy(*, deadline: float | None = None, clock=time.monotonic) -> dic
 def process_env(env: dict[str, str] | None = None, *, deadline: float | None = None,
                 managed: bool = False, board_hosts: Sequence[str] = ()) -> dict[str, str]:
     base = os.environ if env is None else env
-    result = {k: v for k, v in base.items() if k not in ("LABMON_TOKEN", "LABMON_AGENT_TOKEN", "LABMON_COLAB_HOST_TOKEN")}
+    result = {k: v for k, v in base.items() if k not in _SECRET_ENV_KEYS}
     snapshot = _system_proxy(deadline=deadline)
     if managed or _board_hosts:
         if sys.platform == "darwin" and (_proxy_known or snapshot):
@@ -794,16 +836,37 @@ def transport(argv: Sequence[str], timeout: float, stdin_text: str | None = None
 _IDEMPOTENT_COLAB_CMDS = frozenset({"sessions", "status", "usage", "ls", "stop"})
 
 
+def _runner_accepts_env(runner: Runner) -> bool:
+    """检查自定义测试 runner 是否接受 env 关键字参数，保持旧三参 runner 兼容。"""
+    try:
+        sig = inspect.signature(runner)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD or (
+            param.name == "env" and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        ):
+            return True
+    return False
+
+
 def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | None = None, *,
           entry: str = "", wait: Callable[[float], None] = time.sleep,
-          deadline: float | None = None, idempotent: bool = False) -> tuple[int, str, str]:
+          deadline: float | None = None, idempotent: bool = False,
+          env: Mapping[str, str] | None = None) -> tuple[int, str, str]:
     command = _subcommand(argv)
     if deadline is None:
         deadline = time.monotonic() + timeout
     if runner is transport:
+        merged_env = {**os.environ, **env} if env is not None else None
         invoke: Callable[[float | None], tuple[int, str, str]] = (
-            lambda rem: transport(argv, timeout if rem is None else min(timeout, rem), source, deadline=deadline)
+            lambda rem: transport(argv, timeout if rem is None else min(timeout, rem), source,
+                                  env=merged_env, deadline=deadline)
         )
+    elif env is not None and _runner_accepts_env(runner):
+        safe_env = {k: v for k, v in ({**os.environ, **env}).items() if k not in _SECRET_ENV_KEYS}
+        env_runner = cast(Callable[..., tuple[int, str, str]], runner)
+        invoke = lambda rem: env_runner(argv, timeout if rem is None else min(timeout, rem), source, env=safe_env)
     else:
         invoke = lambda rem: runner(argv, timeout if rem is None else min(timeout, rem), source)
     allow_retry = (

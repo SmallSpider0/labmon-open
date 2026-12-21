@@ -634,6 +634,8 @@
   "gp_title_default": "Auto-Grab progress",
   "gp_badge_recover": "Needs action",
   "gp_badge_active": "{n} active",
+  "gp_pool_default_targets": "Pool default: {targets}",
+  "gp_pool_default_targets_tip": "Jobs without a GPU hint try tiers in this order; jobs with a hint use the intersection with these tiers",
   "gp_cool_row": "Tier cooldown: {items}",
   "gp_cool_item": "{tier} ({rem} left, clears {at})",
   "gp_unfreeze": "Unfreeze",
