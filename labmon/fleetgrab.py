@@ -1091,7 +1091,7 @@ def preview_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
     }
 
 
-def create_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
+def create_task(cfg: dict, body: dict[str, Any], *, account: str | None = None, recovery: dict | None = None,
                 t: float | None = None, rng: random.Random | None = None) -> tuple[dict[str, Any], bool]:
     """创建一次性抢卡任务（支持多档位 targets 与 request_id 幂等去重；返回 (task, created)）。"""
     LS.need("创建自动抢卡任务")
@@ -1110,6 +1110,10 @@ def create_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
             check_duplicate=True, require_template=True,
             exclude_task_id=(existing["id"] if existing is not None else None),
         )
+        if recovery:
+            LS.need(i18n.notice("recover_policy"))
+            if spec["source_job_id"] != recovery["job_id"] or (existing and existing.get("recovery") != recovery):
+                raise GrabError(i18n.notice("recover_changed"))
         fp = _intent_fingerprint(spec)
         if existing is not None:
             if _intent_fingerprint(existing) == fp:
@@ -1158,6 +1162,9 @@ def create_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
             "warned": {},
             "attempt": None,
         }
+        if recovery:
+            task["recovery"] = recovery
+            task["last_note"] = i18n.notice("recover_link", pool=task["source_pool"], task=tid)
         st["tasks"].append(task)
         if not st.get("lease_owner"):
             st["lease_owner"] = owner
@@ -2175,6 +2182,8 @@ def _append_upgrade_child(
         "warned": {},
         "attempt": None,
     }
+    if parent.get("recovery"):
+        child["recovery"] = dict(parent["recovery"])
     st["tasks"].append(child)
     parent["followup_task_id"] = cid
     up_note = i18n.notice("grab_upgrade", tier=matched_tier, pool=cur_pool, route=better_route, id=cid)

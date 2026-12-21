@@ -1033,7 +1033,7 @@ export type FleetView =
   | {error: string; servers: readonly []; mine: readonly []}
   | {
       scope?: "self";
-      ops?: {boot?: Readonly<Record<string, {needs_ka?: boolean}>>} | null;
+      ops?: {boot?: Readonly<Record<string, {needs_ka?: boolean}>>; auto_recover?: RecoverSummary} | null;
       servers: readonly FleetServer[];
       mine: readonly FleetServer[];
       holders: readonly {holder: string; servers: readonly string[]}[];
@@ -1055,6 +1055,44 @@ export interface GrabTarget {
   spec: string;
 }
 
+/** POST /fleet/recover/settings 按台整项替换。第 1 档固定，启用时传 1–4 个备选池。 */
+export interface RecoverSettingsRequest {
+  sid: string;
+  enabled: boolean;
+  fallback_targets?: readonly {pool: string; spec?: string}[];
+  wait_s?: number; // 0–1800 的整数，默认 180
+  force_ack?: boolean; // 默认 false
+}
+
+export interface RecoverPolicy {
+  enabled: boolean;
+  wait_s: number;
+  force_ack: boolean;
+  targets: readonly GrabTarget[];
+}
+
+export interface RecoverProgress {
+  phase: "detecting" | "paused" | "preflight" | "submitting" | "submitted" | "restoring"
+    | "uncertain" | "blocked" | "refused" | "succeeded" | "backoff" | "watching" | "upgrading";
+  remaining_s: number;
+  next_check_at: number | null;
+  tier: number | null;
+  new_sid: string | null;
+  followup_task_id: string | null;
+}
+
+export interface RecoverSummary {
+  enabled: boolean;
+  fault_recheck_s: number;
+  server_time: number;
+  progress: Readonly<Record<string, RecoverProgress>>;
+}
+
+/** GET /fleet/recover.json 与 POST /fleet/recover/settings 成功时直接返回。 */
+export interface RecoverView extends RecoverSummary {
+  policies: Readonly<Record<string, RecoverPolicy>>;
+}
+
 export interface GrabSettings {
   interval_s: number;
   default_wait_h: number | null;
@@ -1066,6 +1104,9 @@ export interface ColabGrabSettings {
 }
 
 export interface GrabTask {
+  recovery?: {sid: string; tier: number; job_id: string; live_source: boolean; original_pool: string};
+  parent_task_id?: string | null;
+  followup_task_id?: string | null;
   id: string;
   rev: number;
   mode: "migrate" | "open";

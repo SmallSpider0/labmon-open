@@ -235,10 +235,10 @@ class PlatformFaultTest(SmallTest):
         self.assertIsNone(fleetops.host_fault("srv-b"))
 
         self.cli.reset_mock()
-        self.tick(self.now + 30, start)
+        self.tick(self.now + 5, start)
         self.assertEqual(self.cli.mock_calls, [mock.call.jobs("job-b", pool_name="pool-pub")])
         self.assertEqual(fleetops.host_fault("srv-b")["src"], "auto")
-        self.assertEqual(fleetops.auto_recover_state()["cooldown"]["srv-b"]["until"], self.now + 30 + cool_s)
+        self.assertEqual(fleetops.auto_recover_state()["cooldown"]["srv-b"]["until"], self.now + 5 + cool_s)
 
         self.cli.reset_mock()
         self.tick(self.now + fast_s - 1, start)
@@ -322,7 +322,7 @@ class PlatformFaultTest(SmallTest):
         fleetops.set_host_fault("srv-a", False, cfg=self.cfg)
         self.assertIsNone(fleetops.host_fault("srv-a"))
 
-    def test_fault_recheck_public_first_max_two_and_stop_on_recover(self):
+    def test_fault_recheck_public_first_batch_without_sleep(self):
         slots = [
             {"id": "srv-priv", "holder": "alice", "label": "srv-priv", "job": "job-priv", "pool": "pool-priv", "port": 15001},
             {"id": "srv-pub2", "holder": "bob", "label": "srv-pub2", "job": "job-pub2", "pool": "pool-pub", "port": 15002},
@@ -347,26 +347,25 @@ class PlatformFaultTest(SmallTest):
         self.cli.jobs.return_value = []
         human, start = mock.Mock(), mock.Mock()
         fleetops.auto_recover_tick(self.cfg, hosts=[], t=self.now, start_fn=start, notify_fn=mock.Mock(), human=human)
-        # 公用池优先且按失联起点排序（pub1 先于 pub2），单轮最多轻检 2 台，第 2 台前调 human()，跳过专用池
-        self.assertEqual(self.cli.roles.call_args_list, [mock.call("jid-srv-pub1"), mock.call("jid-srv-pub2")])
-        human.assert_called_once()
+        expected = [mock.call("jid-srv-pub1"), mock.call("jid-srv-pub2"), mock.call("jid-srv-priv")]
+        self.assertEqual(self.cli.roles.call_args_list, expected)
+        human.assert_not_called()
         start.assert_not_called()
-        # 第 2 轮轮转到未查过的 srv-priv，发现终态触发拉起时立刻跳出，不继续轻检第 2 台（仅 roles→jobs 补查之间调 1 次 human）
         st["jid-srv-priv"] = "5"
         self.cli.reset_mock()
         human.reset_mock()
         fleetops.auto_recover_tick(self.cfg, hosts=[], t=self.now + fleetops.FAULT_RECHECK_S,
                                    start_fn=start, notify_fn=mock.Mock(), human=human)
-        self.assertEqual(self.cli.roles.call_args_list, [mock.call("jid-srv-priv")])
+        self.assertEqual(self.cli.roles.call_args_list, expected)
         self.assertEqual(self.cli.jobs.call_args_list, [
             mock.call("job-priv", pool_name="pool-priv"),
             mock.call("job-priv"),
         ])
-        self.assertEqual(human.call_count, 2)  # roles→jobs 与 pool_fallback 回退各 1 次 human
+        human.assert_not_called()
         start.assert_called_once_with("recover", self.cfg, ids=["srv-priv"], down_since=self.now - 900)
 
     def test_fault_recheck_round_robin_prevents_starvation(self):
-        """#1096：3 台公用池故障机 + 1 台专用池故障机 + 1 台普通失联机每 61s 轮转，第 3 台与后续机永不饥饿。"""
+        """#1096：发现停机后同轮核对其余失联机，下一轮只复查仍在待修的主机。"""
         slots = [
             {"id": "pub1", "holder": "a", "label": "pub1", "job": "j-pub1", "pool": "pool-pub", "ssh": "root@192.0.2.1", "port": 15001},
             {"id": "pub2", "holder": "b", "label": "pub2", "job": "j-pub2", "pool": "pool-pub", "ssh": "root@192.0.2.1", "port": 15002},
@@ -391,16 +390,15 @@ class PlatformFaultTest(SmallTest):
         started, checked_seq = [], []
         for step in range(5):
             self.cli.roles.reset_mock()
-            fleetops.auto_recover_tick(self.cfg, hosts=[], t=self.now + step * 61,
+            fleetops.auto_recover_tick(self.cfg, hosts=[], t=self.now + step * fleetops.FAULT_RECHECK_S,
                                        start_fn=lambda k, c, **kw: started.append((step, kw["ids"])),
                                        notify_fn=mock.Mock(), human=mock.Mock())
             checked_seq.append([c.args[0] for c in self.cli.roles.call_args_list])
-        self.assertEqual(checked_seq[0], ["jid-pub1", "jid-pub2"])
-        self.assertEqual(checked_seq[1], ["jid-pub3"])
-        self.assertEqual(started, [(1, ["pub3"])])
-        self.assertEqual(checked_seq[2], ["jid-priv1"])
-        self.assertEqual(checked_seq[3], ["jid-norm1"])
-        self.assertEqual(checked_seq[4], ["jid-pub1", "jid-pub2"])
+        self.assertEqual(checked_seq[0], ["jid-pub1", "jid-pub2", "jid-pub3", "jid-priv1", "jid-norm1"])
+        self.assertEqual(started, [(0, ["pub3"])])
+        self.assertEqual(checked_seq[1], ["jid-pub1", "jid-pub2", "jid-norm1", "jid-priv1"])
+        self.assertIn("jid-priv1", checked_seq[2])
+        self.assertNotIn("jid-pub3", sum(checked_seq[1:], []))
         # 人工解除待修清除 checked 后立即回到最优先
         fleetops.set_host_fault("pub2", False, cfg=self.cfg)
         self.assertNotIn("pub2", fleetops.auto_recover_state()["checked"])

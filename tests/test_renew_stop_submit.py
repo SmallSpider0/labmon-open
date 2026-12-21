@@ -1078,7 +1078,8 @@ class SubmitJobFallbackAndReconcileTest(SmallTest):
             save_json(F.state_file("op.json"), {"kind": "recover", "ids": ["s1"], "active": True,
                                                 "servers": {"s1": {}}, "steps": [{"name": "核对", "state": "run"}]})
             FO._handle_recover_failure("s1", slot, "ALICE（s1）", round(t0 - 200), t0, exc, FO._Run(0),
-                                       submit_sent=False, refused=False, cli=None, hid="s1", created_renew=None)
+                                       submit_sent=False, refused=False, cli=None, hid="s1", created_renew=None, alerts=[])
+            FO._Run(0).done()  # 由整批统一关闭 op
             self.assertIsNone(FO.host_op_grace("s1", now=t0 + 120))
             online, fails, since = FO._host_down_info(slot, {}, {"s1": {"fails": 3, "since": t0 - 200, "down": True}}, now=t0 + 120)
             self.assertEqual((online, fails, since), (False, 3, t0 - 200))
@@ -1131,8 +1132,10 @@ class SubmitJobFallbackAndReconcileTest(SmallTest):
         # PR #1158 Codex P2：自动拉起等待 SSH/善后超过 OP_GRACE_S（>240s）后，done_at 须记录善后完成时刻而非 submit 时刻
         with UT.freeze_clock(self.now) as clk:
             t0 = self.now
-            srv = {"id": "s1", "holder": "ALICE", "job": "ALICE", "ssh": "root@192.0.2.10", "port": 22001, "pool": "pool-a"}
+            srv = {"id": "s1", "holder": "ALICE", "job": "ALICE", "ssh": "root@192.0.2.10", "port": 16001, "pool": "pool-a"}
             cfg = {"platform": "https://example.org", "platform_user": "u", "servers": [srv], "private_pools": ["pool-a"], "lease_days": 7}
+            self.clone["cloneTaskRoleVOList"][0]["cloneTaskHostPortDTOList"][0]["hostPort"] = srv["port"]
+            self.clone["cloneTaskRoleVOList"][0]["imageName"] = "test/image"
             save_json(F.state_file("boot.json"), {"s1": {"job_id": "j-old", "job": "ALICE", "pool": "pool-a", "clone": self.clone}})
             save_json(F.state_file("op.json"), {
                 "kind": "recover", "ids": ["s1"], "active": True, "servers": {"s1": {}},
@@ -1142,11 +1145,9 @@ class SubmitJobFallbackAndReconcileTest(SmallTest):
             cli = Mock()
             cli.submit.return_value = {"id": "j-new-long-1"}
             cli.jobs.side_effect = [
-                P.JobPage({"workManageVOList": [], "total": 0}),
-                P.JobPage({"workManageVOList": [], "total": 0}),
                 P.JobPage({"workManageVOList": [new_row], "total": 1}),
             ]
-            cli.roles.return_value = [{"status": "1", "portMap": {"22": 22001}}]
+            cli.roles.return_value = [{"status": "1", "portMap": {"22": 16001}}]
 
             def _slow_keepalive(*_a, **_kw) -> str:
                 clk.advance(300)
