@@ -4,6 +4,8 @@ from __future__ import annotations
 import io
 import json
 import tempfile
+import urllib.error
+from email.utils import formatdate
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -29,6 +31,156 @@ def _poll_fast(fn, what: str, wait_s: float, poll: float):
         if v:
             return v
     raise P.PlatformError(f"等了 {wait_s / 60:.0f} 分钟还没{what}")
+
+
+class SubmitClockTest(SmallTest):
+    """仅替换 HTTP 传输，沿真实列表、角色与抢卡状态读写路径验证时钟校准。"""
+
+    def setUp(self):
+        isolated(self, lan="off", primary=True, hosts_toml=NO_HOSTS)
+        self.now = 1_800_000_000
+        self.enterContext(UT.freeze_clock(self.now))
+        self.port = P.PORTS[0] + 7
+        self.cli = P.Client("https://example.invalid")
+        self.http = self.enterContext(patch.object(self.cli.http, "open"))
+        self.row = dict(id="fresh", taskName="sample", poolName="target", runningCount=1,
+                        createTime=C.fmt_time(self.now - 600, year=True, sec=True))
+
+    def _response(self, data=None, offset=None):
+        response = io.BytesIO(json.dumps({"code": 0, "data": data}).encode())
+        response.headers = {} if offset is None else {"Date": formatdate(self.now + offset, usegmt=True)}
+        return response
+
+    def _page(self, *rows, offset=None, total=None, pages=None, page_num=1):
+        data = dict(workManageVOList=rows, total=len(rows) if total is None else total)
+        if pages is not None:
+            data.update(pages=pages, pageNum=page_num)
+        return self._response(data, offset)
+
+    def _roles(self, status=1, delta=0):
+        return self._response(dict(workTaskRoleVOList=[dict(status=status, portMap={"22": self.port + delta})]))
+
+    def test_http_date_latest_valid_sample(self):
+        bad = self._response()
+        bad.headers["Date"] = "invalid"
+        error = urllib.error.HTTPError(self.cli.base, 503, "busy", self._response(offset=-600).headers, None)
+        self.http.side_effect = [self._response(), bad, self._response(offset=-600), self._response(offset=600),
+                                 self._response(), self._response(offset=-864000), error, self._response(offset=0)]
+        self.cli.jobs()
+        self.cli.submit({})
+        self.assertIsNone(self.cli.clock_offset_s)
+        self.assertEqual(P.adjusted_submit_time(self.cli, self.now), self.now)
+        self.cli._get(self.cli.base)
+        self.assertEqual(self.cli.clock_offset_s, -600)
+        self.cli.submit({})
+        self.assertEqual(self.cli.clock_offset_s, 600)
+        self.cli.jobs()
+        self.cli.jobs()
+        self.assertEqual(P.adjusted_submit_time(self.cli, self.now, -600), self.now + 600)
+        with self.assertRaises(P.TransientError):
+            self.cli.jobs()
+        self.assertEqual(self.cli.clock_offset_s, -600)
+        self.cli.jobs()
+        self.assertEqual(self.cli.clock_offset_s, 0)
+        self.assertEqual(P.adjusted_submit_time(self.cli, self.now, fallback_offset_s=-600), self.now)
+
+    def _submit(self, **kwargs):
+        name = self.row["taskName"]
+        return FO.submit_job(FO._Run(0), self.cli, "slot", {"taskName": name}, name, "target",
+                             wait_s=0, poll=0, port=self.port, **kwargs)
+
+    def test_same_name_uses_list_date_and_keeps_both_lower_bounds(self):
+        cases = (
+            (-600, 0, 900, True), (-600, 300, 900, True), (-600, 301, 900, False),
+            (-600, 180, 100, False), (600, 0, 900, True), (600, 360, 900, False), (None, 600, 900, False),
+        )
+        for offset, age, baseline_age, accept in cases:
+            with self.subTest(offset=offset, age=age, baseline_age=baseline_age):
+                self.cli.clock_offset_s = None
+                base_ts = self.now + (offset or 0)
+                old = dict(self.row, id="baseline", createTime=C.fmt_time(base_ts - baseline_age, year=True, sec=True))
+                older = dict(old, id="older")
+                row = dict(self.row, createTime=C.fmt_time(base_ts - age, year=True, sec=True))
+                b1 = self._page(old, total=120, pages=3, page_num=1)
+                b2 = self._page(older, total=120, pages=3, page_num=2)
+                p1 = self._page(row, old, offset=offset, total=121, pages=3, page_num=1)
+                p2 = self._page(older, offset=offset, total=121, pages=3, page_num=2)
+                self.http.side_effect = [b1, b2, self._response(), p1, *(
+                    [self._roles()] if accept else [p2, self._roles()]
+                )]
+                if accept:
+                    self.assertEqual(self._submit()["id"], "fresh")
+                else:
+                    with self.assertRaisesRegex(P.PlatformError, "还没运行"):
+                        self._submit()
+
+    def test_unique_name_without_date_requires_new_id_exact_slot_and_port(self):
+        self.row["taskName"] = "sample-round"
+        rows = [dict(self.row, id="known"), dict(self.row, id="other", poolName="elsewhere"),
+                dict(self.row, id="similar", taskName="sample-round-extra"), self.row]
+        for delta in (1, 0):
+            self.http.side_effect = [self._response(), self._page(*rows), self._roles(delta=delta)]
+            with patch.object(FO, "log") as log:
+                if delta:
+                    with self.assertRaisesRegex(P.PlatformError, "还没运行"):
+                        self._submit(local_before=["known"], unique_name=True)
+                    self.assertNotIn("时钟偏差", str(log.call_args_list))
+                else:
+                    result = self._submit(local_before=["known"], unique_name=True)
+                    self.assertEqual(result["id"], "fresh")
+                    self.assertIn("时钟偏差", str(log.call_args_list))
+
+    def test_grab_submit_saves_clock_offset_and_passes_unique_name(self):
+        cfg = dict(platform=self.cli.base, platform_user="sample", servers=[], private_pools=[], public_max=4)
+        att_id = "a_11223344"
+        job_name = f"sample-{att_id}"
+        plan = dict(job=job_name, pool="target", pool_id="p1", tier=1, port=self.port, gpus=1,
+                    spec="sp1", c={"taskName": job_name}, nodes=["192.0.2.10"])
+        row = dict(self.row, taskName=job_name)
+        for submit_offset, expect_offset in ((-540, -540.0), (None, None)):
+            with self.subTest(submit_offset=submit_offset):
+                self.cli.clock_offset_s = -600.0 if submit_offset is not None else None
+                task = dict(id="g1", rev=1, mode="open", status="running", holder="sample", target_pool="target",
+                            targets=[dict(pool="target", spec="sp1")], gpus=1,
+                            attempt=dict(id=att_id, submit_sent=False, refused=False, stage="preflight"))
+                save_json(F.state_file("grab.json"), dict(version=1, tasks=[task]))
+                self.http.side_effect = [self._response(offset=submit_offset), self._page(row), self._roles()]
+                with patch.object(FO, "_grab_resolve_new_endpoint", side_effect=RuntimeError("stop-after-submit")):
+                    with self.assertRaises(FO._GrabNeedsReconcile):
+                        FO._grab_submit_and_handoff(
+                            FO._Run(0), self.cli, cfg, task, None, plan, key="g1", account=None, wait_s=0, poll=0,
+                            ssh_fn=Mock(), forget_fn=Mock(), ssh_poll=0, ssh_wait_s=0, hosts={}, probe=Mock(),
+                            start_worker=None, ovr=None, now_fn=lambda: self.now, mark_sent=Mock(),
+                        )
+                saved_att = FG.load_state()["tasks"][0]["attempt"]
+                self.assertEqual(saved_att.get("clock_offset_s"), expect_offset)
+                self.assertEqual(saved_att["new_job_id"], "fresh")
+
+    def test_reconcile_live_saved_and_missing_date(self):
+        cfg = dict(platform=self.cli.base, platform_user="sample", servers=[], private_pools=[])
+        for live, saved, unique, status, expected in (
+            (-600, 600, False, 1, "active"), (None, -600, False, 5, "terminal"),
+            (None, None, True, 1, "active"), (None, None, True, 5, "terminal"),
+            (0, -600, False, 1, "absent"),
+        ):
+            with self.subTest(live=live, saved=saved, unique=unique, status=status):
+                cli = P.Client(self.cli.base)
+                name = "sample-round" if unique else "sample"
+                att = dict(id="round", job_name=name, before_ids=["known"], submit_at=self.now,
+                           clock_offset_s=saved, port=self.port)
+                task = dict(id="grab", mode="open", status="needs_reconcile", holder="sample",
+                            target_pool="target", targets=[dict(pool="target")], attempt=att)
+                save_json(F.state_file("grab.json"), dict(version=1, tasks=[task]))
+                row = dict(self.row, taskName=name, runningCount=int(status == 1))
+                page = self._page(dict(row, id="known"), row, offset=live)
+                with patch.object(cli.http, "open", side_effect=[page, self._roles(status)]):
+                    FO.run_grab_reconcile(cfg, cli, task["id"], pace=0)
+                checked = FG.load_state()["tasks"][0]
+                result = checked["attempt"]
+                self.assertEqual(result["reconcile_new_state"], expected)
+                self.assertEqual(result["reconcile_no_new_job"], expected == "absent")
+                self.assertEqual(result.get("new_job_id"), None if expected == "absent" else "fresh")
+                self.assertEqual("时钟偏差" in checked["last_note"], unique)
 
 
 class PlatformStopTimeoutAndSubmittedIdTest(SmallTest):
