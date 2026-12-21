@@ -2329,7 +2329,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
         F.state_dir().mkdir(parents=True, exist_ok=True)
         save_json(F.state_file("platform.json"), res)
         for sid in stopped:
-            _reset_recover_gate(sid, clear_fault=True, clear_unsubmitted_try=True, mark_wake=True, notify_wake=False)
+            _reset_recover_gate(sid, clear_fault=True, notify_wake=False)
         for sid, m in rec["changes"]:
             F._event("boot", sid, m, t)
         summary = "仅核对首页（统计可能不全）" if res["partial"] else "都对得上"
@@ -2555,6 +2555,7 @@ def _record_unlisted(sid: str, detail: dict, holder: str, job_name: str, jid: st
     try:
         _forget_id(sid)
         F.edit_state("platform.json", upd_plat)
+        _handoff_fallback(sid, job_name, jid, pool, detail)
     except Exception:
         def restore(b: dict[str, Any]) -> None:
             if b.get(sid) == added:
@@ -4254,7 +4255,7 @@ def _recover_inventory(cfg: dict, cli: P.Client, usage: dict, cache: dict) -> No
     """批内只查一份受控清单。与开机门禁共用活跃作业和未知卡数核算。"""
     inv = P.job_inventory(cli, max_pages=3, human=cache["human"])
     cache["rows"] = [dict(row) for row in cli.pools()]
-    cache.update(inventory=inv, resolved={}, probed=set(), charged={})
+    cache.update(inventory=inv, resolved={}, probed_jobs=set(), charged={}, specs={})
     usage.update(by_id={}, active_job_ids=set())
     for key in ("private", "public"):
         limit = cfg.get(key + "_max")
@@ -4263,7 +4264,7 @@ def _recover_inventory(cfg: dict, cli: P.Client, usage: dict, cache: dict) -> No
         if limit is not None and unknown and total < limit:
             resolved, missing = _resolve_unknown_job_gpus(cli, unknown, human=cache["human"])
             cache["resolved"].update(resolved)
-            cache["probed"].update(P.job_id(row) for row in unknown)
+            cache["probed_jobs"].update(P.job_id(row) for row in unknown)
             total = limit if missing else total + sum(n - 1 for n in resolved.values())
         usage[key] = total
         usage[key + "_max"] = limit
@@ -4308,19 +4309,28 @@ def _recover_original_available(a: _RecoverAttempt, cfg: dict, cli: P.Client, c:
     charged = cache["charged"].get("private" if private else "public", 0)
     try:
         _enforce_pool_quota(cli, cfg, pool, gpus, jobs=inv, action_name=s["job"],
-                            unlisted_gpus=cache["resolved"], probed_ids=cache["probed"],
+                            unlisted_gpus=cache["resolved"], probed_ids=cache["probed_jobs"],
                             reserved_gpus=reserved[0 if private else 1] + charged)
     except P.PlatformError:
         if not a.policy["enabled"]:
             raise
         return False
-    specs = FB.specs_from_pools(cache["rows"], c["poolId"])
-    if not specs:
-        extra = cache.setdefault("specs", {})
-        if pool not in extra:
-            extra[pool] = FB.fetch_pool_specs(cli, c["poolId"], pool_rows=cache["rows"], allow_pool_refetch=False)
-        specs = extra[pool]
-    return FB.check_spec(specs, a.policy["targets"][0]["spec"], gpus=gpus, strict=True, require_zero_queue=True)[0] is True
+    spec_id = a.policy["targets"][0]["spec"]
+    shared = cache["specs"]
+    if pool not in shared:
+        shared[pool] = FB.specs_from_pools(cache["rows"], c["poolId"])
+    details = cache.setdefault("extra_specs", {})
+    if pool not in details and not FB.strict_spec_complete(FB.spec_of(shared[pool], spec_id)):
+        specs = FB.fetch_pool_specs(cli, c["poolId"], pool_rows=cache["rows"], allow_pool_refetch=False)
+        # 同池另一规格触发补查时，已经扣过的余量不能随新快照回涨。
+        for sp in specs:
+            prev = FB.spec_of(shared[pool], sp.get("specificationId")) or {}
+            left = FB._opt_int(prev.get("quantityAvailable"))
+            available = FB._opt_int(sp.get("quantityAvailable"))
+            if left is not None and available is not None:
+                sp["quantityAvailable"] = min(left, available)
+        shared[pool] = details[pool] = specs
+    return FB.check_spec(shared[pool], spec_id, gpus=gpus, strict=True, require_zero_queue=True)[0] is True
 
 
 def _recover_plans(a: _RecoverAttempt, cfg: dict, cli: P.Client, now: float, usage: dict,
@@ -4524,7 +4534,8 @@ def _finish_recovery(
         # 只清理重新核实仍已停机的旧登记，异常路径不做逆向删除。
         if not a.live:
             src = a.current_source(current)
-            _, _, active, uncertain = _check_recover_slot(cli, src, FB.slots(current), boot().get(sid))
+            _, _, active, uncertain = _check_recover_slot(cli, src, FB.slots(current), boot().get(sid),
+                                                           require_complete=True, human=r.human)
             if active or uncertain:
                 raise P.PlatformError(i18n.notice("recover_changed"))
             LS.need(i18n.notice("recover_policy"))
@@ -4892,9 +4903,19 @@ def _forget_id(sid: str) -> None:
     """这台从清单删掉了（关机删登记、换人换节点换了 id）：本机按它的 id 记的平台操作状态一并去掉——自动续租与自动拉起的豁免、熔断、提醒与冷却，
     预备续租的进度（renew.json），上次平台核对里这台的 stopped 与提示（_clear_stopped，#640）。之后同一个 id 开回来（可能是别人、新作业）从头算，不沿用上一台的「本期不续」「不自动拉起」「预备续租」（#632）。
     使用记录（hours、series）、事件与审计不动；共享盘上这台目录下的临时指令与队列在开回来时清（run_swap 按 conn["reused"]）。"""
-    for name in ("auto_renew.json", "auto_recover.json"):
-        if F.state_file(name).exists():
-            F.edit_state(name, lambda d: [v.pop(sid, None) for v in d.values() if isinstance(v, dict)])
+    def forget(d: dict) -> None:
+        # 源机生命周期结束，目标池提交仍独立占卡和端口，不能跟随旧登记删除或绑定到复用的 ID。
+        tr = (d.get("tried") or {}).get(sid)
+        if tr and _pending_fallback(tr):
+            d.setdefault("detached", {})[tr.get("attempt_id") or sid] = tr
+        for key, records in d.items():
+            if key != "detached" and isinstance(records, dict):
+                records.pop(sid, None)
+
+    if F.state_file("auto_renew.json").exists():
+        F.edit_state("auto_renew.json", lambda d: [v.pop(sid, None) for v in d.values() if isinstance(v, dict)])
+    if F.state_file("auto_recover.json").exists():
+        F.edit_state("auto_recover.json", forget, strict=True)
     R.forget(sid)
     _clear_stopped(sid)
     _clear_host_probe_cache(sid)
@@ -6922,6 +6943,7 @@ def auto_recover_state() -> dict:
     st = load_json(F.state_file("auto_recover.json"), {})
     return {"lease_owner": st.get("lease_owner"), "paused": dict(st.get("paused") or {}),
             "policies": dict(st.get("policies") or {}), "skip": dict(st.get("skip") or {}),
+            "detached": dict(st.get("detached") or {}),
             "tried": dict(st.get("tried") or {}), "retry": dict(st.get("retry") or {}), "cooldown": dict(st.get("cooldown") or {}),
             "warned": dict(st.get("warned") or {}), "platform_fault": dict(st.get("platform_fault") or {}),
             "wake": dict(st.get("wake") or {}), "checked": dict(st.get("checked") or {})}
@@ -6938,18 +6960,16 @@ def _check_recover_owner(now: float, notify_fn: _Notify | None = None) -> None:
     """按租约身份冻结受影响的登记。独立保存暂停原因，不覆盖旧的提交证据。"""
     owner = LS.ident()
     ar = auto_recover_state()
-    if ar["lease_owner"] == owner and (not ar["paused"] or ar["paused"].keys() <= _recover_risks(ar)):
+    if ar["lease_owner"] == owner:
         return
 
     def check(d: dict) -> int:
-        previous = d.get("lease_owner")
-        risks = _recover_risks(d)
-        paused = d.setdefault("paused", {})
-        for sid in paused.keys() - risks:
-            paused.pop(sid)
-        d["lease_owner"] = owner
-        if not previous or previous == owner:
+        if d.get("lease_owner") == owner:
             return 0
+        # 旧冷备没有租约身份，按切主处理。空白初始化没有待冻结的登记。
+        risks = _recover_risks(d)
+        d["lease_owner"] = owner
+        paused = d.setdefault("paused", {})
         for sid in risks:
             paused[sid] = {"phase": "paused", "reason": "lease_changed", "t": round(now)}
         return len(risks)
@@ -7064,7 +7084,7 @@ def next_recover_due_at(now: float) -> float | None:
     ar = auto_recover_state()
     if any(_unsent_preflight(tr) for tr in ar["tried"].values()) and not op().get("active"):
         return now
-    if ar["lease_owner"] and ar["lease_owner"] != LS.ident() and _recover_risks(ar):
+    if _recover_risks(ar) and ar["lease_owner"] != LS.ident():
         return now
     pending = (ar["platform_fault"].keys() | ar["retry"].keys()) - ar["skip"].keys() - ar["tried"].keys() - ar["paused"].keys()
     if not pending:
@@ -7100,10 +7120,45 @@ def _is_unresolved_submit(rec: dict | None) -> bool:
     return bool(isinstance(rec, dict) and rec.get("ok") is not True and _is_submit_hard_tripped(rec))
 
 
+def _pending_fallback(tr: dict) -> bool:
+    """新机登记接管后，源机仍可能有服务恢复熔断，但不再预留第二份资源。"""
+    return bool(_is_unresolved_submit(tr) and (tr.get("tier") or 1) > 1 and tr.get("target_pool")
+                and not (tr.get("new_sid") and tr.get("new_job_id")))
+
+
+def _fallback_intents(d: dict) -> Iterator[tuple[str, dict]]:
+    for sid, tr in (d.get("tried") or {}).items():
+        if _pending_fallback(tr):
+            yield sid, tr
+    yield from (d.get("detached") or {}).items()
+
+
+def _handoff_fallback(sid: str, job: str, jid: str, pool: str, detail: dict) -> None:
+    """登记与纳管已核实作业详情。只认本次尝试的唯一名称、池和实际 SSH 端口。"""
+    port = (detail.get("ports") or {}).get("22")
+    gpus = FB._pos_gpus(detail.get("gpu"))
+
+    def bind(d: dict) -> None:
+        matches = [(key, tr) for key, tr in _fallback_intents(d)
+                   if tr.get("job_name") == job and _is_unique_attempt_job(job, tr.get("attempt_id"))
+                   and tr.get("target_pool") == pool and port and str(tr.get("target_port")) == str(port)
+                   and (not gpus or tr.get("target_gpus") in (None, gpus))
+                   and (not tr.get("new_job_id") or str(tr["new_job_id"]) == jid)]
+        if len(matches) != 1:
+            return
+        key, tr = matches[0]
+        if (d.get("detached") or {}).get(key) is tr:
+            del d["detached"][key]
+        else:
+            tr.update(new_job_id=jid, new_sid=sid)
+
+    if F.state_file("auto_recover.json").exists():
+        F.edit_state("auto_recover.json", bind, strict=True)
+
+
 def pending_recover_submits(cfg: dict) -> Iterator[dict]:
     """跨池在途预留的唯一来源。登记接管后由登记本身占卡和端口。"""
-    pending = [(sid, tr) for sid, tr in auto_recover_state()["tried"].items()
-               if _is_unresolved_submit(tr) and (tr.get("tier") or 1) > 1 and tr.get("target_pool")]
+    pending = list(_fallback_intents(auto_recover_state()))
     if not pending:
         return
     attempts: set[str] = set()
@@ -7158,13 +7213,13 @@ def _mark_host_fault(sid: str, since: float, t: float, *, manual: bool = False) 
     reason = "管理员标记" if manual else "SSH 持续失联，平台作业仍在运行或排队"
 
     def update(d: dict) -> bool:
-        d.setdefault("lease_owner", LS.ident())
         faults = d.setdefault("platform_fault", {})
         if sid in faults and not manual:
             return False
         faults[sid] = {"since": round(since), "t": round(t), "src": "manual" if manual else "auto", "reason": reason}
         return True
 
+    _check_recover_owner(t)
     if (manual or not host_fault(sid)) and F.edit_state("auto_recover.json", update):
         FG.notify_grab_wake()
         log_events([{"kind": "platform_fault", "host": sid, "msg": f"已标为平台故障待修（{reason}）"}])
@@ -7172,17 +7227,20 @@ def _mark_host_fault(sid: str, since: float, t: float, *, manual: bool = False) 
 
 def clear_host_fault(sid: str) -> None:
     """收到在线证据即解除待修，独立于自动拉起开关。"""
-    if host_fault(sid):
+    if host_fault(sid) and LS.primary():
+        _check_recover_owner(board_now())
         F.edit_state("auto_recover.json", lambda d: d.get("platform_fault", {}).pop(sid, None))
 
 
-def _reset_recover_gate(sid: str, *, clear_fault: bool = False, clear_unsubmitted_try: bool = True,
+def _reset_recover_gate(sid: str, *, clear_fault: bool = False, unfreeze: bool = False, clear_unsubmitted_try: bool = True,
                         mark_wake: bool = True, notify_wake: bool = True) -> bool:
     """人工核对确认停机、解除故障待修、取消「不自动拉起」豁免的唯一门禁清理入口（#1096）：
-    - 清 cooldown；按需清 platform_fault；
+    - 普通核对只清冷却和故障，人工解除才解冻切主暂停。
     - 仅清除确认未发送提交（not submit_sent）的已结束失败 tried 记录（绝不清除 submit_sent=True 或历史缺字段硬熔断）；
     - 对进行中的退避/候补记录保留累计次数防刷零，仅放行立即复检并按需触发唤醒。"""
     now = round(board_now())
+    if clear_fault:
+        _check_recover_owner(now)
 
     def f(d: dict[str, Any]) -> bool:
         changed = False
@@ -7192,7 +7250,7 @@ def _reset_recover_gate(sid: str, *, clear_fault: bool = False, clear_unsubmitte
         if sid in (d.get("checked") or {}):
             d["checked"].pop(sid, None)
             changed = True
-        if clear_fault and sid in (d.get("paused") or {}):
+        if unfreeze and sid in (d.get("paused") or {}):
             d["paused"].pop(sid)
             changed = True
         if clear_fault and sid in (d.get("platform_fault") or {}):
@@ -7239,7 +7297,7 @@ def set_host_fault(sid: str, marked: bool, *, cfg: dict) -> None:
         now = board_now()
         _mark_host_fault(sid, since or now, now, manual=True)
     else:
-        _reset_recover_gate(sid, clear_fault=True, clear_unsubmitted_try=True, mark_wake=True, notify_wake=True)
+        _reset_recover_gate(sid, clear_fault=True, unfreeze=True)
 
 
 def _same_down(rec: dict | None, since: float | None) -> bool:
@@ -7293,9 +7351,9 @@ def _mark_recover_submitting(sid: str, since: int | None, now: float, *,
     - source='renew' 发现已存在任何未决硬熔断（无论 recover 或前一次 renew）时保持原记录不覆盖，防第二次 Refused 误清第一次未决提交。"""
     ts = round(now)
     sub_ts = round(float(now), 3)
+    _check_recover_owner(now)
 
     def f(d: dict[str, Any]) -> None:
-        d.setdefault("lease_owner", LS.ident())
         tried = d.setdefault("tried", {})
         prev = tried.get(sid) if isinstance(tried.get(sid), dict) and tried.get(sid) else None
         if source == "recover" and (_is_unresolved_submit(prev) or sid in (d.get("skip") or {}) or sid in d.get("paused", {})):
@@ -7766,10 +7824,11 @@ def _check_recover_slot(cli: P.Client, s: dict, slots: list[dict],
                         boot_rec: dict | None, *, require_complete: bool = False,
                         human: Callable[[], None] = lambda: None) -> tuple[JobEvidence | None, bool, bool, bool]:
     """异常停机轻巡检单机核对：有可靠 known_id 时优先 1 次 cli.roles(known_id) 精准判定；
-    原作业终态后再查 1 页受控列表并统一交回 _job_evidence 复核（同时拦截角色终态 vs 列表同 ID 仍活跃冲突及人工新开替代活跃作业）；
+    原作业终态后统一交回 _job_evidence 复核替代作业。轻巡检查首页，退役前受控补页。
     返回 (ev, fault_confirmed, has_active, uncertain)。"""
     roles_by_id: dict[str, list[dict]] = {}
     known_id, id_bound, _ = _bound_known_id(s, boot_rec)
+    max_pages = 5 if require_complete else 1
     ev: JobEvidence | None = None
     first_call = True
 
@@ -7793,7 +7852,7 @@ def _check_recover_slot(cli: P.Client, s: dict, slots: list[dict],
             return ev, True, True, False
         if ev.state == "terminal" and ev.identity_ok:
             _pace_next()
-            inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=1, human=human, pool_fallback=True)
+            inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=max_pages, human=human, pool_fallback=True)
             ev2 = _job_evidence(cli, s, boot_rec=boot_rec, inventory=inv, roles_by_id=roles_by_id,
                                 human=_pace_next, raise_errors=True,
                                 max_alt_roles=3 if not inv.history_complete else None)
@@ -7809,7 +7868,7 @@ def _check_recover_slot(cli: P.Client, s: dict, slots: list[dict],
         ev = None
 
     _pace_next()
-    inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=1, human=human, pool_fallback=True)
+    inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=max_pages, human=human, pool_fallback=True)
     truncated = not inv.history_complete
     exact = inv.exact(task_name=s["job"], pool_name=s["pool"])
     active = [j for j in exact if _job_active(j)]
@@ -8512,7 +8571,8 @@ def _grab_release_old_drain(old: dict | None, locked: bool, ovr: R.Override | No
         log(f"抢卡回滚释放 {hid} drain 失败：{exc}")
 
 
-def _retire_recovery_origin(cfg: dict, cli: P.Client, task: dict, now: float) -> bool:
+def _retire_recovery_origin(cfg: dict, cli: P.Client, task: dict, now: float, *,
+                            human: Callable[[], None] = lambda: None) -> bool:
     """回迁选档前只清理已证实终态、无替代作业且身份未变的原登记。绝不发停机。"""
     recovery = task.get("recovery") or {}
     if not recovery.get("live_source"):
@@ -8528,7 +8588,7 @@ def _retire_recovery_origin(cfg: dict, cli: P.Client, task: dict, now: float) ->
     if (not jid or not FG.source_matches(original, origin) or _bound_known_id(origin, rec) != (jid, True, None)
             or not FG.check_source_eligible(cfg, origin)[0] or _is_unresolved_submit(auto_recover_state()["tried"].get(sid))):
         return False
-    ev, _, active, uncertain = _check_recover_slot(cli, origin, slots, rec, require_complete=True)
+    ev, _, active, uncertain = _check_recover_slot(cli, origin, slots, rec, require_complete=True, human=human)
     if active or uncertain or not ev or not ev.identity_ok or ev.state != "terminal" or ev.job_id != jid:
         return False
     with C.HOSTS_LOCK:
@@ -8545,13 +8605,13 @@ def _retire_recovery_origin(cfg: dict, cli: P.Client, task: dict, now: float) ->
     return True
 
 
-def _refresh_recovery_origins(cfg: dict, cli: P.Client, tasks: list[dict], now: float) -> dict:
+def _refresh_recovery_origins(cfg: dict, cli: P.Client, tasks: list[dict], now: float, human: Callable[[], None]) -> dict:
     """在本轮配额快照之前释放已停原机。未确认的原池先跳过，其他档位仍可选。"""
     for task in tasks:
         if not (task.get("recovery") or {}).get("live_source"):
             continue
         try:
-            if _retire_recovery_origin(cfg, cli, task, now):
+            if _retire_recovery_origin(cfg, cli, task, now, human=human):
                 cfg = F.conf() or cfg
                 continue
         except P.Refused:
@@ -8579,7 +8639,7 @@ def _grab_submit_and_handoff(
         current = F.conf() or cfg
         recovery = task.get("recovery") or {}
         if recovery.get("live_source") and plan["pool"] == recovery["original_pool"]:
-            if not _retire_recovery_origin(current, cli, task, now_fn()):
+            if not _retire_recovery_origin(current, cli, task, now_fn(), human=r.human):
                 raise _GrabSkipBusy(i18n.notice("recover_active"))
             current = F.conf() or current
         if old is not None:
@@ -9296,20 +9356,27 @@ def _grab_probe_one(cfg: dict, cli: P.Client, rows: list[dict], task: dict, stat
     reserved = FG.reserved_gpus_by_class(cfg, state=state, active_job_ids=usage["active_job_ids"])
     cool = dict(state.get("pool_cool") or {})
     timestamps = cache.setdefault("pool_probed_at", dict(state.get("pool_probed_at") or {}))
+    shared = cache.setdefault("specs", {})
     allowed = _grab_select_probe_pools(
         cfg, rows, [task], state, now=now, boots=boots, pool_cool=cool,
         q_usage=usage, res_pair=reserved, pool_probed_at=timestamps,
-        max_specs_probes=FG.MAX_SPECS_PROBES_PER_TICK,
+        max_specs_probes=FG.MAX_SPECS_PROBES_PER_TICK, cached_pools=shared,
     )
+    inspected = cache.setdefault("inspected_pools", [])
+    before = len(inspected)
     result = _grab_probe_task_tiers(
         cfg, cli, rows, task, state, now=now, next_at=None, boots=boots,
         pool_cool=cool, q_usage=usage, res_pair=reserved,
-        specs_cache=cache.setdefault("specs", {}), specs_err_pools=cache.setdefault("errors", {}),
-        inspected_pools=cache.setdefault("probed", []), extra_specs=cache.setdefault("extra_specs", {}),
+        specs_cache=shared, specs_err_pools=cache.setdefault("errors", {}),
+        inspected_pools=inspected, extra_specs=cache.setdefault("extra_specs", {}),
         extra_ids=cache.setdefault("extra_ids", {}), allowed_pools=allowed, pool_probed_at=timestamps,
     )
-    if cache["probed"] and LS.primary():
-        FG.edit_state(lambda d: d["pool_probed_at"].update({k: timestamps[k] for k in cache["probed"] if k in timestamps}))
+    if result[0] is not None:
+        # 直接命中也可能来自缓存补全。与精查结果共用同一份批内余量。
+        pool, _, _, specs = result[0]
+        shared[pool] = specs
+    if len(inspected) > before and LS.primary():
+        FG.edit_state(lambda d: d["pool_probed_at"].update({k: timestamps[k] for k in inspected[before:] if k in timestamps}))
     return result
 
 
@@ -9347,7 +9414,7 @@ def _try_grab_before_recover(
         with _platform_slot() as claimed:
             if not claimed or op().get("active") or not LS.primary():
                 return True
-            cfg = _refresh_recovery_origins(cfg, cli, [task], now)
+            cfg = _refresh_recovery_origins(cfg, cli, [task], now, human)
             q_usage = FG.grab_quota_usage(cfg)
             boots = boot()
             human()
@@ -9440,13 +9507,13 @@ def _grab_select_probe_pools(
     cfg: dict, rows: list[dict], tasks: list[dict[str, Any]], st: dict[str, Any],
     *, now: float, boots: dict, pool_cool: dict[str, Any],
     q_usage: Mapping[str, Any], res_pair: tuple[int, int],
-    pool_probed_at: dict[str, Any], max_specs_probes: int,
+    pool_probed_at: dict[str, Any], max_specs_probes: int, cached_pools: Iterable[str] = (),
 ) -> set[str]:
     """按池最近精查时间戳（LRU）分配本轮最多 max_specs_probes 个 specs() 精查池配额：
     未查过或最久未查的候选池优先，同时间戳按任务优先级与档位顺序打破平局，
     彻底避免 4–5 档任务后续档位与多任务池永久饥饿，且保持选档仍严格按高档优先。"""
     cand_pools: list[str] = []
-    seen: set[str] = set()
+    seen = set(cached_pools)
     for task in tasks:
         for tier, item in enumerate(FG.task_targets(task), 1):
             tpool = item["pool"]
@@ -9875,14 +9942,14 @@ def auto_grab_tick(
     try:
         return _auto_grab_tick_locked(
             cfg=cfg, hosts=hosts, t=t, client=client, start_fn=start_fn,
-            notify_fn=notify_fn, rng=rng,
+            notify_fn=notify_fn, rng=rng, human=human or _Run(pace).human,
         )
     finally:
         _GRAB_TICK_LOCK.release()
 
 
 def _auto_grab_tick_locked(
-    *,
+    *, human: Callable[[], None],
     cfg: dict | None = None, hosts: list[dict] | None = None, t: float | None = None,
     client: P.Client | None = None, start_fn: _Start | None = None,
     notify_fn: _Notify | None = None, rng: random.Random | None = None,
@@ -9940,7 +10007,7 @@ def _auto_grab_tick_locked(
         poll_settings_rev = int(st.get("settings_rev") or 0)
         next_at = FG.next_check_at(now, st["settings"])
         try:
-            cfg = _refresh_recovery_origins(cfg, cli, ready_cands, now)
+            cfg = _refresh_recovery_origins(cfg, cli, ready_cands, now, human)
             rows = cli.pools()
         except P.AuthError as exc:
             err = str(exc)

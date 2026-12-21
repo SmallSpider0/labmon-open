@@ -921,6 +921,27 @@ def infer_job_holder(job_name: str | None, known_people: Iterable[str] = ()) -> 
     return jn if P.NAME_RE.match(jn) else None
 
 
+def _spec_schedule(raw: object) -> bool | None:
+    """平台数字 0 表示不排队，布尔 false 才表示禁用。"""
+    if raw is False or (isinstance(raw, str) and raw.strip().lower() == "false"):
+        return False
+    if raw in (0, 1, True) or (isinstance(raw, str) and raw.strip().lower() in ("0", "1", "true")):
+        return True
+    return None
+
+
+def _strict_spec_fields(sp: dict) -> tuple[int | None, bool | None, int | None]:
+    """粗筛补查和严格校验共用余量、调度状态和排队数的解析规则。"""
+    queue = _opt_int(sp.get("queueNum"))
+    return (_opt_int(sp.get("quantityAvailable")), _spec_schedule(sp.get("isSchedule")),
+            queue if queue is not None and queue >= 0 else None)
+
+
+def strict_spec_complete(sp: dict | None) -> bool:
+    """粗列表信息是否足以执行零排队校验。"""
+    return sp is not None and None not in _strict_spec_fields(sp)
+
+
 def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, cached: bool = False,
                checked_at: float | None = None, gpus: int | None = None,
                freed_gpus: int | None = None, strict: bool = False,
@@ -950,18 +971,14 @@ def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, c
     sp_name = sp.get("specificationName") or spec_id
     avail = sp.get("quantityAvailable")
     amount = sp.get("specificationAmount")
-    avail_n, amount_n = _opt_int(avail), _opt_int(amount)
+    avail_n, schedule, q_n = _strict_spec_fields(sp)
+    amount_n = _opt_int(amount)
     if amount_n is not None and amount_n > 0 and need > amount_n:
         return False, i18n.t("fleet.spec_over_max", lang, name=sp_name, need=need, max=amount_n)
     freed_n = int(freed_gpus) if freed_gpus is not None else (1 if freed else 0)
     raw_sched = sp.get("isSchedule")
-    sched_disabled = raw_sched is False or (isinstance(raw_sched, str) and raw_sched.strip().lower() == "false")
-    sched_known_ok = (
-        raw_sched in (0, 1, True)
-        or (isinstance(raw_sched, str) and raw_sched.strip().lower() in ("0", "1", "true"))
-    )
+    sched_disabled = schedule is False
     raw_q = sp.get("queueNum")
-    q_n = _opt_int(raw_q)
     q = (i18n.t("fleet.spec_q_off", lang) if str(raw_sched) == "0" or sched_disabled
          else i18n.t("fleet.spec_q_num", lang, num=raw_q) if raw_q else "")
     when = i18n.t("fleet.spec_when_cached" if cached else "fleet.spec_when_live", lang)
@@ -970,9 +987,9 @@ def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, c
     if eff_strict and sched_disabled:
         return False, i18n.t("fleet.spec_disabled", lang, name=sp_name, q=q)
     if require_zero_queue:
-        if not sched_known_ok:
+        if schedule is None:
             return False, i18n.t("fleet.spec_bad_sched", lang, name=sp_name, raw=repr(raw_sched))
-        if q_n is None or q_n < 0:
+        if q_n is None:
             return False, i18n.t("fleet.spec_bad_q", lang, name=sp_name, raw=repr(raw_q))
         if q_n > 0:
             return False, i18n.t("fleet.spec_queued", lang, name=sp_name, num=q_n)

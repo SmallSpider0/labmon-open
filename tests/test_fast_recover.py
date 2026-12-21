@@ -406,6 +406,151 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
 
 
 class RecoveryGuardTest(_RecoveryFixture, SmallTest):
+    def test_legacy_backup_freezes_once_before_new_fault(self):
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        cold = FO.auto_recover_state()
+        self.assertFalse(cold["paused"])
+        FO._check_recover_owner(NOW)
+        self.assertFalse(FO.auto_recover_state()["paused"])
+        cold.pop("lease_owner")
+        save_json(F.state_file("auto_recover.json"), cold)
+        self.jobs["old"] = {"id": "old", "taskName": "previous-abcd", "poolName": BACKUP,
+                            "runningCount": 1, "gpuTotal": 1}
+        self.assertEqual(FO.next_recover_due_at(NOW), NOW)
+        FO._mark_host_fault("slot-b", NOW - 300, NOW)
+        self.recover()
+        self.assertFalse(self.events)
+        state = FO.auto_recover_state()
+        self.assertEqual(state["lease_owner"], lease.ident())
+        self.assertEqual(set(state["paused"]), {"slot-a"})
+        FO._check_recover_owner(NOW + 60)
+        self.assertEqual(FO.auto_recover_state()["paused"], state["paused"])
+
+    def _sync_stopped(self):
+        save_json(F.state_file("op.json"), {"kind": "sync", "active": True,
+                  "steps": [{"name": n} for n in FO.steps_of("sync", self.cfg, [])]})
+        with patch.object(FB, "read_pools", return_value={"pools": {}, "volumes": [], "images": {}}):
+            FO.run_sync(self.cfg, self.cli, pace=0, t=NOW)
+        self.assertIn("slot-a", FO.platform_state()["stopped"], FO.op())
+
+    def test_sync_clears_fault_but_only_manual_action_unfreezes(self):
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        for s in self.slots:
+            FO._mark_host_fault(s["id"], NOW - 300, NOW)
+        with patch.object(lease, "ident", return_value="successor"):
+            FO._check_recover_owner(NOW)
+            self._sync_stopped()
+            FO._check_recover_owner(NOW + 15)
+            state = FO.auto_recover_state()
+            self.assertFalse(state["platform_fault"])
+            self.assertEqual(set(state["paused"]), {"slot-a", "slot-b"})
+            self.recover()
+            self.assertFalse(self.jobs)
+            FO.set_host_fault("slot-a", False, cfg=self.cfg)
+            self.assertTrue(FO._mark_recover_try("slot-a", NOW - 300, NOW))
+
+    def _lost_fallback(self):
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        self.rows[0]["quantityAvailable"] = 0
+        submit = self.cli.submit
+        def lose_receipt(c):
+            submit(c)
+            raise TimeoutError()
+        with patch.object(self.cli, "submit", lose_receipt):
+            tr = self.recover()["slot-a"]
+        self.assertTrue(tr["submit_sent"])
+        self.assertFalse(tr.get("new_job_id"))
+        self._sync_stopped()
+        return tr
+
+    def test_dropping_source_keeps_unconfirmed_fallback(self):
+        tr = self._lost_fallback()
+        FO.remove_stopped_server("slot-a", cfg=self.cfg, hosts=[], t=NOW)
+        cfg = F.conf()
+        self.assertNotIn("slot-a", {s["id"] for s in FB.slots(cfg)})
+        FO._forget_id("slot-a")
+        self.assertEqual(FG.reserved_gpus_by_class(cfg), (0, 1))
+        nodes = FB.pool_nodes(cfg, BACKUP)
+        self.assertTrue(nodes)
+        for node in nodes:
+            self.assertIn(tr["target_port"], FB.used_ports(cfg)[node])
+        FO.register_unlisted_server("receipt-0", holder="user-a", client=self.cli, t=NOW,
+                                    pace=0, forget_fn=lambda _: None)
+        self.assertEqual(FG.reserved_gpus_by_class(F.conf()), (0, 0))
+        self.assertFalse(FO.auto_recover_state()["detached"])
+
+    def test_unlisted_registration_hands_over_lost_receipt(self):
+        tr = self._lost_fallback()
+        F.edit_state("auto_recover.json", lambda d: d["tried"].update(
+            other=dict(tr, target_port=tr["target_port"] + 1)))
+        FO.register_unlisted_server("receipt-0", holder="user-a", client=self.cli, t=NOW,
+                                    pace=0, forget_fn=lambda _: None)
+        tried = FO.auto_recover_state()["tried"]
+        self.assertFalse(tried["other"].get("new_job_id"))
+        self.assertEqual(tried["slot-a"].get("new_job_id"), "receipt-0")
+        F.edit_state("auto_recover.json", lambda d: d["tried"].pop("other"))
+        cfg = dict(F.conf(), private_pools=[ORIGIN], public_max=2)
+        self.assertEqual(FG.grab_quota_usage(cfg)["public"], 1)
+        self.assertEqual(FG.reserved_gpus_by_class(cfg), (0, 0))
+        self.assertTrue(FG.quota_preview_for_pool(cfg, BACKUP, mode="open", sid=None, source_pool=None,
+                                                  gpus=1, state=FG.load_state())["ok"])
+
+    def test_return_checks_replacement_on_second_history_page(self):
+        task = self._live_fallback()
+        self.active = False
+        s = self.slots[0]
+        rows = [{"id": str(i), "taskName": s["job"], "poolName": ORIGIN, "runningCount": 0}
+                for i in range(51)]
+        rows[-1].update(runningCount=1, port=s["port"])
+        self.jobs["50"] = rows[-1]
+        pages = []
+        def history(task_name, *, pool_name, page_num=1, page_size=P.JOB_PAGE_SIZE):
+            pages.append(page_num)
+            start = (page_num - 1) * page_size
+            return P.JobPage({"workManageVOList": rows[start:start + page_size], "total": 51}, page_num, page_size)
+        with patch.object(self.cli, "jobs", history):
+            self.assertFalse(FO._retire_recovery_origin(F.conf(), self.cli, task, NOW))
+            rows[-1]["runningCount"] = 0
+            self.assertTrue(FO._retire_recovery_origin(F.conf(), self.cli, task, NOW))
+        self.assertEqual(pages, [1, 2, 1, 2])
+        self.assertNotIn("slot-a", {s["id"] for s in FB.slots(F.conf())})
+
+    def test_original_missing_queue_fetches_detail_once_per_batch(self):
+        detail = dict(self.rows[0], quantityAvailable=3)
+        self.rows[0].pop("queueNum")
+        with patch.object(self.cli, "specs", return_value=[detail]) as specs:
+            self.recover(("slot-a", "slot-b"))
+        specs.assert_called_once_with(ORIGIN)
+        self.assertEqual([v for k, v in self.events if k == "send"], [ORIGIN, ORIGIN])
+
+    def _prepare_spare_batch(self):
+        for s in self.slots:
+            FO.set_recover_policy(self.cfg, {**SETTINGS, "sid": s["id"]}, "admin")
+        self.rows[0]["quantityAvailable"] = 0
+
+    def test_fallback_probe_tracks_pool_separately_from_unknown_job(self):
+        self._prepare_spare_batch()
+        self.jobs["outside"] = {"id": "outside", "taskName": "other", "poolName": ORIGIN,
+                                "runningCount": 1, "port": 16111}
+        detail = dict(self.rows[1])
+        self.rows[1].pop("queueNum")
+        self.clock.advance(FB.GRAB_SPEC_TTL)
+        with patch.object(self.cli, "specs", return_value=[detail]) as specs:
+            self.recover(("slot-a", "slot-b"))
+        specs.assert_called_once_with(BACKUP)
+        self.assertEqual(FG.load_state()["pool_probed_at"], {BACKUP: NOW + FB.GRAB_SPEC_TTL})
+        self.assertEqual([v for k, v in self.events if k == "send"], [BACKUP, BACKUP])
+
+    def test_cached_spec_without_id_charges_last_gpu_once(self):
+        self._prepare_spare_batch()
+        self.rows[1].pop("specificationId")
+        self.rows[1]["quantityAvailable"] = 1
+        with patch.object(self.cli, "specs", side_effect=AssertionError) as specs:
+            self.recover(("slot-a", "slot-b"))
+        specs.assert_not_called()
+        self.assertEqual([v for k, v in self.events if k == "send"], [BACKUP])
+        self.assertEqual(FO.auto_recover_state()["retry"]["slot-b"]["kind"], "pool_full")
+
     def test_cold_backup_with_policy_only_freezes_on_takeover(self):
         FO.set_recover_policy(self.cfg, SETTINGS, "admin")
         cold = FO.auto_recover_state()
@@ -514,7 +659,7 @@ class RecoveryGuardTest(_RecoveryFixture, SmallTest):
         started = []
         def tick():
             self.clock.advance(120)
-            FO.auto_grab_tick(F.conf(), [], client=self.cli, start_fn=lambda *a, **kw: started.append(kw))
+            FO.auto_grab_tick(F.conf(), [], client=self.cli, pace=0, start_fn=lambda *a, **kw: started.append(kw))
         tick()
         self.assertFalse(started)
         self.assertEqual(FG.grab_quota_usage(F.conf())["private"], 1)

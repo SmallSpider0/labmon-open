@@ -212,7 +212,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `progress[sid].remaining_s` | 等原节点恢复的剩余秒数，无需等待为 0 |
 | `progress[sid].next_check_at`、`tier`、`new_sid`、`followup_task_id` | 下次检查时间、命中档位（从 1 开始）、新机 ID、回迁任务 ID，无值时分别为 `null`。原机移除后在新机下查回迁，按任务 ID 对应 `/fleet/grab.json` 的 `tasks` 或 `history` |
 
-切主后先核对原池和所有备选池作业。重新保存该机策略或人工解除故障待修可解除暂停。已有未决提交仍禁止重发。`/fleet/op.json` 的 `auto_recover.tried[sid]` 记录目标池 `target_pool`、卡数 `target_gpus`、端口 `target_port`、作业名 `job_name`（原字段 `target_job` 同值）和尝试标识 `attempt_id`。
+切主或首次接管缺少租约身份的旧备份时，受影响的主机暂停自动恢复。「与平台核对」不解冻。核实原池和备选池的作业后，重新保存该机策略或人工解除故障待修可解除暂停。已有未决提交仍禁止重发。`/fleet/op.json` 的 `auto_recover.tried[sid]` 记录目标池 `target_pool`、卡数 `target_gpus`、端口 `target_port`、作业名 `job_name`（原字段 `target_job` 同值）和尝试标识 `attempt_id`。
 
 回迁任务附 `recovery`，含原 `sid`、保底档 `tier`、首次保底作业 `job_id`、保底时原作业是否活跃 `live_source` 和 `original_pool`。原作业当时活跃时另存 `original_job_id` 与原登记身份 `original_source`。选档前确认原作业已停且没有替代作业才清理原登记。失败返回 `{"error":"…"}`。400 表示参数或档位格式错误，401 未登录，403 无权，404 表示写入时找不到配置或主机，409 表示备节点、操作忙或当前状态不允许迁移。
 
