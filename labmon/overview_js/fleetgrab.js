@@ -1790,7 +1790,7 @@ function grabTaskCard(task, {isAttention = false, isHistory = false} = {}) {
     </div>
     <div class="grab-route">${routeTxt} <span class="sm mut">· ${esc(t("admin.grab_gpu_n", {n: task.gpus || 1}))} · ${esc(task.holder || "—")}</span></div>
     ${userNoteHtml}
-    <div class="sm mut grab-meta">${esc(timeMeta)}${noteTxt ? ` · ${esc(noteTxt)}` : ""}${followupHtml}${newSrvLink}</div>
+    <div class="sm mut grab-meta">${esc(timeMeta)}${noteTxt ? ` · ${esc(fleetNoteText(noteTxt))}` : ""}${followupHtml}${newSrvLink}</div>
     ${evidenceHtml}${actsHtml}${editBox}
   </div>`;
 }

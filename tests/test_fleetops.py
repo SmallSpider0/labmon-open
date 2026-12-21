@@ -1555,6 +1555,55 @@ class FleetOpsTest(_FleetPlatform, MediumTest):
         self.assertEqual(self.hosts, [("return_mine", "29")])
         self.assertNotIn("dropped", FO.boot().get("29", {}))
 
+    def test_off_mine_already_stopped_clears_waiting_and_renewal(self):
+        self.sync()
+        self.plat.jobs[3].update(runningCount=0, status="5")
+        save_json(F.state_file("auto_recover.json"), {"retry": {"29": {"kind": "pool_full"}},
+                  "platform_fault": {"29": {"t": 1}}, "cooldown": {"29": {"until": 100}}})
+        save_json(F.state_file("auto_renew.json"), {"skip": {"29": {}, "a": {}}})
+        op = self.renew(["29"], kind="off", code=None, probe_mine=lambda h: ("down", "offline"),
+                        hosts=FO._host_edits(time.time))
+        self.assertIsNone(op["error"], op)
+        self.assertIn("归还", op["steps"][-1]["note"])
+        self.assertIn("returned =", self.hf.read_text())
+        self.assertFalse(FB.mine(cfg(self.plat.url)))
+        self.assertNotIn("29", FO.recover_view(cfg(self.plat.url))["progress"])
+        self.assertNotIn("29", FO.auto_recover_state()["cooldown"])
+        self.assertEqual(FO.auto_renew_state()["skip"], {"a": {}})
+        self.assertNotIn("jx", {x["id"] for x in FO.platform_state()["running"]})
+        self.assertFalse(self.paths())
+
+    def test_off_mine_requires_down_and_complete_unambiguous_history(self):
+        self.sync()
+        old = self.plat.jobs[3]
+        old.update(runningCount=0, status="5")
+        for state, complete, status in (("idle", True, "5"), ("down", False, "5"), ("down", True, "unknown")):
+            with self.subTest(state=state, complete=complete, status=status):
+                inv = P.JobInventory([dict(old, status=status)], complete, 1)
+                with unittest.mock.patch.object(P, "job_inventory", return_value=inv):
+                    op = self.renew(["29"], kind="off", probe_mine=lambda h: (state, ""))
+                self.assertTrue(op["error"], op)
+                self.assertEqual(self.hosts, [])
+        self.assertFalse(self.paths())
+
+    def test_off_mine_rejects_list_and_role_disagreement(self):
+        self.sync()
+        old = self.plat.jobs[3]
+        for running, role in ((1, "5"), (0, "1")):
+            with self.subTest(running=running, role=role):
+                old.update(runningCount=running, roles=[{"status": role, "portMap": {"22": old["port"]}}])
+                op = self.renew(["29"], kind="off", probe_mine=lambda h: ("down", "offline"))
+                self.assertTrue(op["error"], op)
+                self.assertFalse(self.hosts)
+                self.assertFalse(self.paths())
+
+    def test_off_mine_without_binding_uses_complete_history(self):
+        self.plat.jobs.pop(3)
+        op = self.renew(["29"], kind="off", probe_mine=lambda h: ("down", "offline"))
+        self.assertIsNone(op["error"], op)
+        self.assertEqual(self.hosts, [("return_mine", "29")])
+        self.assertFalse(self.paths())
+
     def test_reopen_for_me_after_off(self):
         """自用主机关了再给自己开新的（11-09）：平台账号只写在已归还的自用主机上也能登录；上次核对存的运行中作业里删掉已停的 ALICE，
         作业名不加后缀；端口沿用已归还那台的 15155；新作业仍接成自用主机。"""

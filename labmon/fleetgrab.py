@@ -560,9 +560,16 @@ def task_priority(task: dict[str, Any]) -> int:
     return 50 if raw is None else int(raw)
 
 
-def task_sort_key(task: dict[str, Any]) -> tuple[int, float, str]:
-    """抢卡任务统一稳定排序键：(priority, created_at, id)（fleetgrab 与 colabpool 共用唯一实现）。"""
-    return (task_priority(task), float(task.get("created_at") or 0), str(task.get("id") or ""))
+def is_return_task(task: dict) -> bool:
+    """仅自动回迁且仍指向原池的任务享有回迁优先级。"""
+    origin = (task.get("recovery") or {}).get("original_pool")
+    return bool(origin and any(t["pool"] == origin for t in task_targets(task)))
+
+
+def task_sort_key(task: dict[str, Any]) -> tuple[bool, float, int, float, str]:
+    """SCM 列表和执行共用顺序。回迁先选，组内按源机忙退时间轮转，同组保留用户优先级。"""
+    return (not is_return_task(task), float(task.get("source_retry_at") or 0), task_priority(task),
+            float(task.get("created_at") or 0), str(task.get("id") or ""))
 
 
 def backoff_with_jitter(
@@ -583,7 +590,6 @@ def backoff_with_jitter(
 
 
 _task_priority = task_priority
-_task_sort_key = task_sort_key
 
 
 def _normalize_mode(raw: object) -> str:
@@ -1828,9 +1834,9 @@ def recover_orphaned_tasks(
 
 
 def sorted_waiting(st: dict[str, Any]) -> list[dict[str, Any]]:
-    """按 (priority, created_at, id) 稳定排序返回全部 waiting 任务。"""
+    """按 SCM 选单顺序返回全部 waiting 任务。"""
     items = [t for t in st.get("tasks") or [] if t.get("status") == "waiting"]
-    items.sort(key=_task_sort_key)
+    items.sort(key=task_sort_key)
     return items
 
 
@@ -2362,7 +2368,7 @@ def summary() -> dict[str, Any]:
             "corrupt": str(exc),
         }
     active = [x for x in st["tasks"] if x.get("status") not in TERMINAL_STATUSES]
-    active.sort(key=_task_sort_key)
+    active.sort(key=task_sort_key)
     counts = {
         "waiting": sum(1 for x in active if x.get("status") == "waiting"),
         "running": sum(1 for x in active if x.get("status") in ACTIVE_EXEC_STATUSES),
@@ -2409,7 +2415,7 @@ def view(cfg: dict | None = None, *, t: float | None = None) -> dict[str, Any]:
             cfg = None
     tasks_raw = list(st["tasks"])
     active = [x for x in tasks_raw if x.get("status") not in TERMINAL_STATUSES]
-    active.sort(key=_task_sort_key)
+    active.sort(key=task_sort_key)
     history = [x for x in tasks_raw if x.get("status") in TERMINAL_STATUSES]
     history.sort(key=lambda x: x.get("done_at") or x.get("updated_at") or x.get("created_at") or 0, reverse=True)
 

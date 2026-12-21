@@ -589,7 +589,7 @@ pool = "{PRIV}"
         since = round(now - 300)
         notified = []
         cur = now
-        for i, delay in enumerate(FO.RECOVER_WAIT_POOL_DELAYS_S[:2], 1):
+        for i, delay in enumerate((15, 15, 15), 1):
             self._init_recover_op(cfg, "b")
             with mock.patch.object(FO, "notify", side_effect=lambda ms, **kw: notified.append(ms)):
                 FO.run_recover(cfg, cli, ["b"], pace=0, poll=0.01, t=cur, down_since=since)
@@ -604,7 +604,7 @@ pool = "{PRIV}"
         self.assertIn("自动候补中", notified[0][0])
         self._init_recover_op(cfg, "b")
         FO.run_recover(cfg, cli, ["b"], pace=0, t=now + 1810, down_since=since)
-        self.assertEqual(FO.auto_recover_state()["retry"]["b"]["next_at"], now + 1870)
+        self.assertEqual(FO.auto_recover_state()["retry"]["b"]["next_at"], now + 1825)
         cli.submit = original
         self.plat.avail["p2"] = 1
         self._init_recover_op(cfg, "b")

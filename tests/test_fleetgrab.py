@@ -258,6 +258,23 @@ class GrabSchedulerClockTest(SmallTest):
         self.assertIn("已自动暂停 1 项", send.call_args.args[0][0])
         self.assertNotIn("private", str(send.call_args))
 
+    def test_both_schedulers_recover_before_grab(self):
+        import threading
+        calls = []
+        for name in ("probe_session", "session_notices", "auto_relogin_tick", "auto_renew_tick"):
+            self.enterContext(mock.patch.object(FO, name, return_value=[]))
+        self.enterContext(mock.patch.object(SV, "snapshot", return_value={}))
+        self.enterContext(mock.patch.object(FO, "next_recover_due_at", return_value=T0))
+        for name in ("auto_grab_tick", "auto_recover_tick"):
+            def capture(*args, tick=name, **kwargs):
+                calls.append(tick)
+                return []
+            self.enterContext(mock.patch.object(FO, name, side_effect=capture))
+        FO.auto_tick(cfg={"auto_recover": True})
+        SV._GrabScheduler(threading.Event(), now_fn=lambda: T0, scm_due_fn=lambda _: T0,
+                          colab_due_fn=lambda _: None).step()
+        self.assertEqual(calls, ["auto_recover_tick", "auto_grab_tick"] * 2)
+
     def test_auto_tick_resamples_after_relogin_unless_time_is_explicit(self):
         for name in ("probe_session", "session_notices", "auto_renew_tick", "auto_recover_tick"):
             self.enterContext(mock.patch.object(FO, name, return_value=[]))
@@ -915,6 +932,112 @@ class FleetGrabReviewRegressionsTest(_GrabBase):
                               notify_fn=lambda m, **kw: notes_st.extend(m), rng=random.Random(i), human=lambda: None)
         self.assertEqual(next(x for x in FG.load_state()["tasks"] if x["id"] == t_st["id"])["status"], "tripped")
         self.assertTrue(any("已自动暂停" in m and t_st["id"] in m for m in notes_st))
+
+
+class RecoveryPriorityTest(_GrabBase):
+    def setUp(self):
+        super().setUp()
+        self.cfg = dict(self._cfg(public_max=8, private_max=8), auto_recover=True)
+        self._login()
+        self.sid = "21-15152"
+        FO._check_recover_owner(T0)
+        self.starts = []
+        F._save_state({self.sid: {"fails": 3, "since": T0 - 300, "down": "offline"}})
+        FO._record_recover_backoff(self.sid, T0 - 300, T0 + 59, kind="pool_full", reason="full")
+
+    def tick(self, t=T0 + 60):
+        FO.auto_grab_tick(self.cfg, hosts=[], t=t, pace=0,
+                          start_fn=lambda *a, **kw: self.starts.append(kw))
+
+    def create(self, *pools, migrate=False):
+        spec = {"mode": "migrate", "sid": "22-15151"} if migrate else {"mode": "open", "holder": "BOB", "gpus": 2}
+        task, _ = FG.create_task(self.cfg, {**spec, "targets": [{"pool": p} for p in pools]}, t=T0, account="boss")
+        return task
+
+    def test_watching_yields_without_polling_or_charging_errors(self):
+        self.create(POOL_PRIV, migrate=True)
+        self.create(POOL_PRIV)
+        FG.edit_state(lambda st: [x.update(err_count=2) for x in st["tasks"]])
+        self.tick()
+        self.assertFalse(self.starts)
+        self.assertFalse(self.plat.calls)
+        st = FG.load_state()
+        self.assertGreater(st["next_check_at"], T0 + 60)
+        for task in st["tasks"]:
+            self.assertEqual((task["status"], task["err_count"]), ("waiting", 2))
+            self.assertIn("原池", task["last_reason"])
+
+    def test_fault_during_cooldown_skips_only_conflicting_tier(self):
+        self.create(POOL_PRIV, POOL_A, migrate=True)
+        FO._mark_host_fault(self.sid, T0 - 300, T0)
+        FO._cool_recover(self.sid, T0 + 59, 15, "fault")
+        F.edit_state("auto_recover.json", lambda d: d.pop("retry"))
+        self.tick()
+        self.assertEqual([(x["target_pool"], x["matched_tier"]) for x in self.starts], [(POOL_A, 2)])
+        self.assertEqual(len(self.plat.calls), 1)
+
+    def test_recovery_return_before_priority_zero_but_after_in_place_recovery(self):
+        self.create(POOL_PRIV)
+        FG.edit_state(lambda d: d["tasks"][0].update(priority=0))
+        task, _ = FG.create_task(self.cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_PRIV},
+                                 recovery={"sid": "retired", "original_pool": POOL_PRIV, "job_id": "j-alice"},
+                                 t=T0, account="boss")
+        self.tick()
+        self.assertFalse(self.starts)
+        self.assertEqual(FG.view(self.cfg)["tasks"][0]["id"], task["id"])
+        FO._clear_recover_host(self.sid)
+        self.tick(T0 + 120)
+        self.assertEqual([x["task_id"] for x in self.starts], [task["id"]])
+
+    def test_unrelated_poll_failure_does_not_trip_held_task(self):
+        held = self.create(POOL_PRIV)
+        self.create(POOL_A, migrate=True)
+        FG.edit_state(lambda d: d.update(error_streak=FG.MAX_ERR_STREAK - 1))
+        self.plat.fail["/submitWork/getResourcePool/1"] = "busy"
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.plat.calls), 1)
+        tasks = FG.load_state()["tasks"]
+        self.assertEqual([x["id"] for x in tasks if x["status"] == "waiting"], [held["id"]])
+        self.assertIn("原池", tasks[0]["last_reason"])
+        self.assertEqual(tasks[1]["status"], "tripped")
+
+    def test_preflight_blocks_until_recovered_or_hard_stopped(self):
+        self.create(POOL_PRIV)
+        save_json(F.state_file("auto_recover.json"), {})
+        self.assertTrue(FO._mark_recover_try(self.sid, T0 - 300, T0))
+        self.tick()
+        self.assertFalse(self.plat.calls)
+        self.assertFalse(self.starts)
+        FO._mark_recover_submitting(self.sid, T0 - 300, T0 + 61)
+        self.tick(T0 + 120)
+        self.assertEqual([x["target_pool"] for x in self.starts], [POOL_PRIV])
+
+    def test_source_down_shortcut_yields_without_polling(self):
+        task = self.create(POOL_PRIV, migrate=True)
+        ok = FO._try_grab_before_recover(self.cfg, self.cfg["servers"][0], task, FO.SESS["cli"], T0 + 60,
+                                          start_fn=lambda *a, **kw: self.fail())
+        self.assertFalse(ok)
+        self.assertFalse(self.plat.calls)
+
+    def test_released_slot_does_not_hold_pool(self):
+        for reason in ("skip", "online", "tried", "paused", "removed", "disabled"):
+            with self.subTest(reason=reason):
+                self.starts.clear()
+                save_json(F.state_file("grab.json"), {})
+                self.create(POOL_PRIV)
+                self.cfg["auto_recover"] = reason != "disabled"
+                slots = self.cfg["servers"]
+                if reason == "removed":
+                    self.cfg["servers"] = slots[:1]
+                save_json(F.state_file("auto_recover.json"), {
+                    "retry": {self.sid: {"kind": "pool_full", "since": T0 - 300}},
+                    reason: {self.sid: {"submit_sent": True, "since": T0 - 300}}})
+                F._save_state({self.sid: {"last": T0} if reason == "online" else
+                               {"fails": 3, "since": T0 - 300, "down": "offline"}})
+                self.tick()
+                self.assertEqual([x["target_pool"] for x in self.starts], [POOL_PRIV])
+                self.cfg["servers"] = slots
 
 
 class FleetGrabConflictAndCapsTest(_GrabBase):
