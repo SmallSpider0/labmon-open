@@ -93,9 +93,9 @@ Every job must print `PROGRESS k/N` advancing with real steps inside its code (a
 
 ## Long SCM jobs
 
+- **Default to 2–6 hour chunks for runs over 6–8 hours.** Split by epoch/step and chain rows with `after=`, passing checkpoints on the Shared Drive instead of submitting multi-day single jobs. Short chunks interleave with fair-share scheduling, avoid urgent-renewal cutoffs, and resume cleanly after faults or container resets.
 - Check remaining lease with `labmon host list --project <id>` before submitting. Set `est_min` to actual run time including checkpointing and teardown (queue wait is separate). Default lease is 7 days with urgent renewal 30 min early (max 167h 30m per lease); verify the host's actual policy and cutoff.
-- Split by stage with `after=` whenever possible, storing cross-stage outputs on the Shared Drive so container resets preserve them.
-- Otherwise write required state to a sibling temp file on the Shared Drive and atomically replace the checkpoint, keeping the previous valid checkpoint. Test restoring step, weights, and optimizer from a clean run on a small sample. Graceful stop does not substitute for a verified resumable checkpoint because local caches are wiped.
+- Only for truly indivisible long single-step jobs, check the remaining lease first and write required state to a sibling temp file on the Shared Drive before atomically replacing the checkpoint, keeping the previous valid checkpoint. Test restoring step, weights, and optimizer from a clean run on a small sample. Graceful stop does not substitute for a verified resumable checkpoint because local caches are wiped.
 
 ## Estimates: set by the session
 
