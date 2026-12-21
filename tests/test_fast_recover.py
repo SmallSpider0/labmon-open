@@ -34,9 +34,12 @@ pool = "{ORIGIN}"
 
 class _RecoveryFixture:
     def setUp(self):
-        self.hosts_file = isolated(self, lan="on", primary=True) / "hosts.toml"
-        self.hosts_file.write_text(CONFIG)
         self.clock = self.enterContext(util.freeze_clock(NOW))
+        self._init_board()
+
+    def _init_board(self, config=CONFIG):
+        self.hosts_file = isolated(self, lan="on", primary=True) / "hosts.toml"
+        self.hosts_file.write_text(config)
         self.cfg = F.conf()
         self.slots = FB.slots(self.cfg)
         self.events = []
@@ -426,11 +429,15 @@ class RecoveryGuardTest(_RecoveryFixture, SmallTest):
         FO._check_recover_owner(NOW + 60)
         self.assertEqual(FO.auto_recover_state()["paused"], state["paused"])
 
-    def _sync_stopped(self):
+    def _sync(self):
         save_json(F.state_file("op.json"), {"kind": "sync", "active": True,
                   "steps": [{"name": n} for n in FO.steps_of("sync", self.cfg, [])]})
         with patch.object(FB, "read_pools", return_value={"pools": {}, "volumes": [], "images": {}}):
             FO.run_sync(self.cfg, self.cli, pace=0, t=NOW)
+        self.assertFalse(FO.op().get("error"), FO.op())
+
+    def _sync_stopped(self):
+        self._sync()
         self.assertIn("slot-a", FO.platform_state()["stopped"], FO.op())
 
     def test_sync_clears_fault_but_only_manual_action_unfreezes(self):
@@ -495,6 +502,75 @@ class RecoveryGuardTest(_RecoveryFixture, SmallTest):
         self.assertTrue(FG.quota_preview_for_pool(cfg, BACKUP, mode="open", sid=None, source_pool=None,
                                                   gpus=1, state=FG.load_state())["ok"])
 
+    def test_detached_release_needs_bound_terminal_roles(self):
+        self._prepare_spare_batch()
+        roles = self.cli.roles
+        def stopped(jid):
+            return [{"status": "5"}] if jid == "receipt-0" else roles(jid)
+        with patch.object(self.cli, "roles", stopped):
+            tr = self.recover()["slot-a"]
+        self.assertEqual(tr["new_job_id"], "receipt-0")
+        row = self.jobs.pop("receipt-0")
+        self._sync_stopped()
+        FO.remove_stopped_server("slot-a", cfg=self.cfg, hosts=[], t=NOW)
+        self.cfg = F.conf()
+        node = FB.pool_nodes(self.cfg, BACKUP)[0]
+        for result in (TimeoutError(), [], [{"status": "6"}], [{"status": "5"}, {"status": "1"}],
+                       [{"status": "5", "portMap": {"22": tr["target_port"] + 1}}]):
+            def check(jid):
+                if jid != "receipt-0":
+                    return roles(jid)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            with patch.object(self.cli, "roles", check):
+                self._sync()
+            self.assertEqual(FG.reserved_gpus_by_class(self.cfg), (0, 1))
+            self.assertIn(tr["target_port"], FB.used_ports(self.cfg)[node])
+        with patch.object(self.cli, "roles", stopped):
+            self.jobs["receipt-0"] = row
+            self._sync()
+            self.assertEqual(FG.reserved_gpus_by_class(self.cfg), (0, 1))
+            self.jobs.clear()
+            self._sync()
+            self._sync()
+        self.assertFalse(FO.auto_recover_state()["detached"])
+        self.assertEqual(FG.reserved_gpus_by_class(self.cfg), (0, 0))
+        self.assertNotIn(tr["target_port"], FB.used_ports(self.cfg).get(node, set()))
+
+    def test_legacy_target_job_handoff_before_and_after_removal(self):
+        for remove in (False, True):
+            with self.subTest(remove=remove):
+                if remove:
+                    self._init_board()
+                tr = self._lost_fallback()
+                tr["target_job"] = tr.pop("job_name")
+                attempt = tr.pop("attempt_id")
+                tr.pop("target_gpus")
+                F.edit_state("auto_recover.json", lambda d: d["tried"].update({"slot-a": tr}))
+                if remove:
+                    FO.remove_stopped_server("slot-a", cfg=self.cfg, hosts=[], t=NOW)
+                cfg = dict(F.conf(), private_pools=[ORIGIN], public_max=2)
+                self.assertEqual(FG.reserved_gpus_by_class(cfg), (0, 2))
+                FO.register_unlisted_server("receipt-0", holder="user-a", client=self.cli, t=NOW,
+                                            pace=0, forget_fn=lambda _: None)
+                cfg = dict(F.conf(), private_pools=[ORIGIN], public_max=2)
+                self.assertEqual(FG.grab_quota_usage(cfg)["public"], 1)
+                self.assertEqual(FG.reserved_gpus_by_class(cfg), (0, 0))
+                self.assertTrue(FG.quota_preview_for_pool(cfg, BACKUP, mode="open", sid=None, source_pool=None,
+                                                          gpus=1, state=FG.load_state())["ok"])
+                self.assertFalse(FO.auto_recover_state()["detached"])
+                if not remove:
+                    bound = FO.auto_recover_state()["tried"]["slot-a"]
+                    self.assertEqual((bound["new_job_id"], bound["attempt_id"]), ("receipt-0", attempt))
+                # 已由旧版登记，未写交接回执。仍须核实登记详情，不能仅凭同名释放。
+                bucket = "detached" if remove else "tried"
+                save_json(F.state_file("auto_recover.json"), {bucket: {"slot-a": tr}})
+                self.assertEqual(FG.reserved_gpus_by_class(cfg), (0, 0))
+                tr["target_port"] += 1
+                save_json(F.state_file("auto_recover.json"), {bucket: {"slot-a": tr}})
+                self.assertEqual(FG.reserved_gpus_by_class(cfg), (0, 2))
+
     def test_return_checks_replacement_on_second_history_page(self):
         task = self._live_fallback()
         self.active = False
@@ -522,6 +598,64 @@ class RecoveryGuardTest(_RecoveryFixture, SmallTest):
             self.recover(("slot-a", "slot-b"))
         specs.assert_called_once_with(ORIGIN)
         self.assertEqual([v for k, v in self.events if k == "send"], [ORIGIN, ORIGIN])
+
+    def test_return_resumes_long_history_and_checks_replacement(self):
+        self._live_fallback()
+        self.active = False
+        s = self.slots[0]
+        rows = [{"id": str(i), "taskName": s["job"] + "-other", "poolName": ORIGIN, "runningCount": 0}
+                for i in range(251)]
+        rows[-1].update(taskName=s["job"], runningCount=1, port=s["port"])
+        self.jobs["250"] = rows[-1]
+        pages, started = [], []
+        def history(task_name="", *, pool_name="", page_num=1, page_size=P.JOB_PAGE_SIZE):
+            pages[-1].append(page_num)
+            start = (page_num - 1) * page_size
+            return P.JobPage({"workManageVOList": rows[start:start + page_size], "total": len(rows)}, page_num, page_size)
+        def tick():
+            pages.append([])
+            self.clock.advance(120)
+            FO.auto_grab_tick(F.conf(), [], client=self.cli, pace=0, start_fn=lambda *a, **kw: started.append(kw))
+            self.assertLessEqual(len(pages[-1]), 5)
+        with patch.object(self.cli, "jobs", history):
+            tick()
+            tick()
+            self.assertIn(6, pages[-1])
+            self.assertFalse(started)
+            self.assertEqual(FG.grab_quota_usage(F.conf())["private"], 1)
+            rows[-1]["runningCount"] = 0
+            tick()
+            rows[0] = dict(rows[-1], id="replacement", runningCount=1)
+            self.jobs["replacement"] = rows[0]
+            tick()
+            self.assertFalse(started)
+            self.assertEqual(pages[-1][0], 1)
+            rows[0]["runningCount"] = 0
+            tick()
+            tick()
+        self.assertNotIn("slot-a", {s["id"] for s in FB.slots(F.conf())})
+        self.assertEqual(FG.grab_quota_usage(F.conf())["private"], 0)
+        self.assertEqual([x["target_pool"] for x in started], [ORIGIN])
+
+    def test_filled_specs_upgrade_for_multi_and_original_keeps_batch_charge(self):
+        for original, queue, left in ((False, 1, 4), (True, 1, 4), (False, 0, 2), (True, 0, 1), (False, 0, 3), (True, 0, 2)):
+            with self.subTest(original=original, queue=queue, left=left):
+                self._init_board(BACKUP.join(CONFIG.rsplit(ORIGIN, 1)) if original else CONFIG)
+                b = self.slots[1]
+                need = 1 if original else 2
+                c = _clone(b["job"], b["port"], b["pool"], gpus=need, spec="second" if original else "first")
+                F.edit_state("boot.json", lambda d: d["slot-b"].update(pool=b["pool"], clone=c))
+                FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+                if not original:
+                    FO.set_recover_policy(self.cfg, {**SETTINGS, "sid": "slot-b"}, "admin")
+                self.rows[0]["quantityAvailable"] = 0
+                detail = dict(self.rows[1], quantityAvailable=left, queueNum=queue)
+                self.rows[1].pop("queueNum")
+                with patch.object(self.cli, "specs", return_value=[detail]) as specs:
+                    self.recover(("slot-a", "slot-b"))
+                specs.assert_called_once_with(BACKUP)
+                expected = 2 if queue == 0 and left >= need + 1 else 1
+                self.assertEqual([v for k, v in self.events if k == "send"], [BACKUP] * expected, FO.op())
 
     def _prepare_spare_batch(self):
         for s in self.slots:

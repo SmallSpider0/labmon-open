@@ -2258,6 +2258,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
                 e.update(d, holder=s["holder"], job=j.get("taskName"), job_id=j.get("id"), src="平台核对", t=round(t))
             F.edit_state("boot.json", upd)
         running = P.unique_jobs([*running, *(j for j, _ in found.values())])
+        _release_stopped_fallbacks(cli, jobs, r.human, roles_by_id)
         r.step(f"对上 {len(found)} / {len(sl)} 台")
         _sync_clones(r, cli, sl, found, issues, t)
         try:
@@ -4251,11 +4252,57 @@ class _RecoverAttempt:
         return src
 
 
+@dataclass
+class _BatchSpecs:
+    """同池跨档共享证据与余量。池类配额和每个规格的扣卡分开记。"""
+    rows: dict[str, list[dict]] = field(default_factory=dict)
+    sources: dict[str, str] = field(default_factory=dict)
+    charged: dict[str, dict[str, int]] = field(default_factory=dict)
+    probed: set[str] = field(default_factory=set)
+
+    def needs_detail(self, pool: str, spec: str | None) -> bool:
+        if pool in self.probed:
+            return False
+        if self.sources[pool] == "filled":
+            return True
+        rows = self.rows[pool]
+        if not spec:
+            return not rows or not all(map(FB.strict_spec_complete, rows))
+        return not FB.strict_spec_complete(FB.spec_of(rows, spec))
+
+    def direct(self, pool: str, pid: str | int, rows: list[dict], now: float, need: int,
+               spec: str | None, *, remember: bool = False) -> list[dict] | None:
+        """预算分配和实际选档用相同的证据要求。只有选档命中才共享粗列表或补全结果。"""
+        if pool in self.rows:
+            return None if need > 1 and self.needs_detail(pool, spec) else self.rows[pool]
+        specs = FB.grab_pool_specs(pool, pid, rows, now, need, spec, sources=self.sources if remember else None)
+        if specs is not None and remember:
+            self.rows[pool] = specs
+        return specs
+
+    def fetch(self, cli: P.Client, pool: str, pid: str | int | None, rows: list[dict]) -> list[dict]:
+        specs, source = FB.pool_specs_with_source(cli, pid, pool_rows=rows, allow_pool_refetch=False)
+        # 粗列表随提交扣过，只有新取回的详情需要重扣。
+        if source == "live" and pool in self.charged:
+            specs = [dict(sp) for sp in specs]
+            FB.charge_specs(specs, self.charged[pool])
+            for sp in specs:
+                previous = FB.spec_of(self.rows[pool], sp.get("specificationId")) or {}
+                left = FB._opt_int(previous.get("quantityAvailable"))
+                available = FB._opt_int(sp.get("quantityAvailable"))
+                if left is not None and available is not None:
+                    sp["quantityAvailable"] = min(left, available)
+        self.probed.add(pool)
+        self.rows[pool] = specs
+        self.sources[pool] = source
+        return specs
+
+
 def _recover_inventory(cfg: dict, cli: P.Client, usage: dict, cache: dict) -> None:
     """批内只查一份受控清单。与开机门禁共用活跃作业和未知卡数核算。"""
     inv = P.job_inventory(cli, max_pages=3, human=cache["human"])
     cache["rows"] = [dict(row) for row in cli.pools()]
-    cache.update(inventory=inv, resolved={}, probed_jobs=set(), charged={}, specs={})
+    cache.update(inventory=inv, resolved={}, probed_jobs=set(), charged={}, specs=_BatchSpecs())
     usage.update(by_id={}, active_job_ids=set())
     for key in ("private", "public"):
         limit = cfg.get(key + "_max")
@@ -4287,10 +4334,12 @@ def _charge_recovery(cfg: dict, plan: dict, usage: dict, cache: dict) -> None:
     """扣减本批剩余规格。跨池配额已由持久化意图预留，原池才需额外记账。"""
     if plan["tier"] == 1:
         _charge_recover_quota(cfg, plan["pool"], plan["gpus"], usage, cache)
-    for row in [*cache["rows"], *cache.get("specs", {}).get(plan["pool"], [])]:
-        if (str(row.get("poolId", plan["c"]["poolId"])) == str(plan["c"]["poolId"])
-                and str(row.get("specificationId")) == plan["spec"]):
-            row["quantityAvailable"] = max(0, (FB._opt_int(row.get("quantityAvailable")) or 0) - plan["gpus"])
+    shared: _BatchSpecs = cache["specs"]
+    pool, spec, n = plan["pool"], str(plan["spec"]), plan["gpus"]
+    charges = shared.charged.setdefault(pool, {})
+    charges[spec] = charges.get(spec, 0) + n
+    coarse = [r for r in cache["rows"] if str(r.get("poolId")) == str(plan["c"]["poolId"])]
+    FB.charge_specs(coarse + shared.rows[pool], {spec: n})
 
 
 def _recover_original_available(a: _RecoverAttempt, cfg: dict, cli: P.Client, c: dict, gpus: int,
@@ -4316,21 +4365,15 @@ def _recover_original_available(a: _RecoverAttempt, cfg: dict, cli: P.Client, c:
             raise
         return False
     spec_id = a.policy["targets"][0]["spec"]
-    shared = cache["specs"]
-    if pool not in shared:
-        shared[pool] = FB.specs_from_pools(cache["rows"], c["poolId"])
-    details = cache.setdefault("extra_specs", {})
-    if pool not in details and not FB.strict_spec_complete(FB.spec_of(shared[pool], spec_id)):
-        specs = FB.fetch_pool_specs(cli, c["poolId"], pool_rows=cache["rows"], allow_pool_refetch=False)
-        # 同池另一规格触发补查时，已经扣过的余量不能随新快照回涨。
-        for sp in specs:
-            prev = FB.spec_of(shared[pool], sp.get("specificationId")) or {}
-            left = FB._opt_int(prev.get("quantityAvailable"))
-            available = FB._opt_int(sp.get("quantityAvailable"))
-            if left is not None and available is not None:
-                sp["quantityAvailable"] = min(left, available)
-        shared[pool] = details[pool] = specs
-    return FB.check_spec(shared[pool], spec_id, gpus=gpus, strict=True, require_zero_queue=True)[0] is True
+    shared: _BatchSpecs = cache["specs"]
+    if pool not in shared.rows:
+        shared.rows[pool] = FB.specs_from_pools(cache["rows"], c["poolId"])
+        shared.sources[pool] = "coarse"
+    if shared.needs_detail(pool, spec_id):
+        specs = shared.fetch(cli, pool, c["poolId"], cache["rows"])
+        if shared.sources[pool] == "live":
+            cache.setdefault("extra_specs", {})[pool] = specs
+    return FB.check_spec(shared.rows[pool], spec_id, gpus=gpus, strict=True, require_zero_queue=True)[0] is True
 
 
 def _recover_plans(a: _RecoverAttempt, cfg: dict, cli: P.Client, now: float, usage: dict,
@@ -4907,6 +4950,7 @@ def _forget_id(sid: str) -> None:
         # 源机生命周期结束，目标池提交仍独立占卡和端口，不能跟随旧登记删除或绑定到复用的 ID。
         tr = (d.get("tried") or {}).get(sid)
         if tr and _pending_fallback(tr):
+            _normalize_fallback(tr)
             d.setdefault("detached", {})[tr.get("attempt_id") or sid] = tr
         for key, records in d.items():
             if key != "detached" and isinstance(records, dict):
@@ -6943,7 +6987,7 @@ def auto_recover_state() -> dict:
     st = load_json(F.state_file("auto_recover.json"), {})
     return {"lease_owner": st.get("lease_owner"), "paused": dict(st.get("paused") or {}),
             "policies": dict(st.get("policies") or {}), "skip": dict(st.get("skip") or {}),
-            "detached": dict(st.get("detached") or {}),
+            "detached": dict(st.get("detached") or {}), "origin_checks": dict(st.get("origin_checks") or {}),
             "tried": dict(st.get("tried") or {}), "retry": dict(st.get("retry") or {}), "cooldown": dict(st.get("cooldown") or {}),
             "warned": dict(st.get("warned") or {}), "platform_fault": dict(st.get("platform_fault") or {}),
             "wake": dict(st.get("wake") or {}), "checked": dict(st.get("checked") or {})}
@@ -7126,31 +7170,84 @@ def _pending_fallback(tr: dict) -> bool:
                 and not (tr.get("new_sid") and tr.get("new_job_id")))
 
 
+def _normalize_fallback(tr: dict) -> None:
+    """旧意图仅保存带八位随机后缀的 target_job。旧意图结清且冷备过期后可删。"""
+    if not tr.get("job_name") and tr.get("target_job"):
+        tr["job_name"] = tr.pop("target_job")
+        if not tr.get("attempt_id") and (match := re.fullmatch(r".+-([0-9a-f]{8})", tr["job_name"])):
+            tr["attempt_id"] = match[1]
+
+
+def _release_stopped_fallbacks(cli: P.Client, jobs: list[dict], human: Callable[[], None],
+                               roles_by_id: dict[str, list[dict]]) -> None:
+    """只释放有回执且角色明确终态的孤立预留。查不到作业不能证明已停。"""
+    stopped = {}
+    for key, tr in auto_recover_state()["detached"].items():
+        jid = P.submitted_job_id({"id": tr.get("new_job_id")})
+        if not jid or not _pending_fallback(tr) or not tr.get("target_port"):
+            continue
+        intent = dict(tr)
+        _normalize_fallback(intent)
+        job = intent.get("job_name")
+        if not job or (tr.get("attempt_id") and not _is_unique_attempt_job(job, tr["attempt_id"])):
+            continue
+        slot = {"job": job, "pool": tr["target_pool"], "port": tr["target_port"]}
+        try:
+            ev = _job_evidence(cli, slot, boot_rec={"job_id": jid}, inventory=jobs,
+                               human=human, roles_by_id=roles_by_id)
+        except P.AuthError:
+            raise
+        except (P.PlatformError, OSError):
+            continue
+        if ev.state == "terminal" and ev.source == "roles" and ev.identity_ok and ev.job_id == jid:
+            stopped[key] = tr
+
+    def release(d: dict) -> None:
+        detached = d.get("detached") or {}
+        for key, tr in stopped.items():
+            if detached.get(key) == tr:
+                del detached[key]
+
+    if stopped and LS.primary():
+        F.edit_state("auto_recover.json", release, strict=True)
+
+
 def _fallback_intents(d: dict) -> Iterator[tuple[str, dict]]:
     for sid, tr in (d.get("tried") or {}).items():
         if _pending_fallback(tr):
+            _normalize_fallback(tr)
             yield sid, tr
-    yield from (d.get("detached") or {}).items()
+    for key, tr in (d.get("detached") or {}).items():
+        _normalize_fallback(tr)
+        yield key, tr
+
+
+def _match_fallback(intents: Iterable[tuple[str, dict]], job: str, jid: str, pool: str,
+                    detail: dict) -> tuple[str, dict] | None:
+    """仅接受唯一尝试名、目标池、实际 SSH 端口和已知回执均相符的登记。"""
+    port = (detail.get("ports") or {}).get("22")
+    gpus = FB._pos_gpus(detail.get("gpu"))
+    matches = [(key, tr) for key, tr in intents
+               if tr.get("job_name") == job and _is_unique_attempt_job(job, tr.get("attempt_id"))
+               and tr.get("target_pool") == pool and port and str(tr.get("target_port")) == str(port)
+               and (not gpus or tr.get("target_gpus") in (None, gpus))
+               and (not tr.get("new_job_id") or str(tr["new_job_id"]) == jid)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _handoff_fallback(sid: str, job: str, jid: str, pool: str, detail: dict) -> None:
-    """登记与纳管已核实作业详情。只认本次尝试的唯一名称、池和实际 SSH 端口。"""
-    port = (detail.get("ports") or {}).get("22")
-    gpus = FB._pos_gpus(detail.get("gpu"))
-
+    """登记或纳管时把在途预留交给新登记。"""
     def bind(d: dict) -> None:
-        matches = [(key, tr) for key, tr in _fallback_intents(d)
-                   if tr.get("job_name") == job and _is_unique_attempt_job(job, tr.get("attempt_id"))
-                   and tr.get("target_pool") == pool and port and str(tr.get("target_port")) == str(port)
-                   and (not gpus or tr.get("target_gpus") in (None, gpus))
-                   and (not tr.get("new_job_id") or str(tr["new_job_id"]) == jid)]
-        if len(matches) != 1:
+        match = _match_fallback(_fallback_intents(d), job, jid, pool, detail)
+        if not match:
             return
-        key, tr = matches[0]
+        key, tr = match
         if (d.get("detached") or {}).get(key) is tr:
             del d["detached"][key]
         else:
             tr.update(new_job_id=jid, new_sid=sid)
+            if gpus := FB._pos_gpus(detail.get("gpu")):
+                tr["target_gpus"] = gpus
 
     if F.state_file("auto_recover.json").exists():
         F.edit_state("auto_recover.json", bind, strict=True)
@@ -7165,9 +7262,15 @@ def pending_recover_submits(cfg: dict) -> Iterator[dict]:
     jobs: set[str] = set()
     boots = boot()
     for slot in FB.slots(cfg):
-        jid, bound, _ = _bound_known_id(slot, boots.get(slot["id"]))
+        rec = boots.get(slot["id"]) or {}
+        jid, bound, _ = _bound_known_id(slot, rec)
         if bound and jid:
             jobs.add(jid)
+            # 已在旧版本完成登记但未交接回执时，也只计登记本身。
+            if rec.get("job") and rec.get("pool"):
+                match = _match_fallback(pending, rec["job"], jid, rec["pool"], rec)
+                if match:
+                    attempts.add(match[1]["attempt_id"])
     for sid, tr in pending:
         jid = str(tr.get("new_job_id") or "")
         attempt = tr.get("attempt_id") or sid
@@ -7517,6 +7620,7 @@ def _finish_recover_try(sid: str, since: int | None, *, ok: bool, err: str | Non
             rec_out["submit_t"] = round(float(board_now() if t is None else t), 3)
         if prev.get("source"):
             rec_out["source"] = prev["source"]
+        _normalize_fallback(prev)
         for k in ("tier", "live_source", "new_sid", "followup_task_id", "new_job_id", "clock_offset_s", "target_pool", "target_port",
                   "target_gpus", "job_name", "attempt_id"):
             if k in prev:
@@ -7822,6 +7926,7 @@ def _match_active_fault_job(cli: P.Client, s: dict, slots: list[dict], active: l
 
 def _check_recover_slot(cli: P.Client, s: dict, slots: list[dict],
                         boot_rec: dict | None, *, require_complete: bool = False,
+                        cursor: dict | None = None,
                         human: Callable[[], None] = lambda: None) -> tuple[JobEvidence | None, bool, bool, bool]:
     """异常停机轻巡检单机核对：有可靠 known_id 时优先 1 次 cli.roles(known_id) 精准判定；
     原作业终态后统一交回 _job_evidence 复核替代作业。轻巡检查首页，退役前受控补页。
@@ -7852,7 +7957,8 @@ def _check_recover_slot(cli: P.Client, s: dict, slots: list[dict],
             return ev, True, True, False
         if ev.state == "terminal" and ev.identity_ok:
             _pace_next()
-            inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=max_pages, human=human, pool_fallback=True)
+            inv = P.job_inventory(cli, task_name=s["job"], pool_name=s["pool"], max_pages=max_pages,
+                                  human=human, pool_fallback=True, cursor=cursor)
             ev2 = _job_evidence(cli, s, boot_rec=boot_rec, inventory=inv, roles_by_id=roles_by_id,
                                 human=_pace_next, raise_errors=True,
                                 max_alt_roles=3 if not inv.history_complete else None)
@@ -8585,10 +8691,28 @@ def _retire_recovery_origin(cfg: dict, cli: P.Client, task: dict, now: float, *,
     original = recovery.get("original_source") or {}
     jid = recovery.get("original_job_id")
     rec = boot().get(sid)
+    ar = auto_recover_state()
     if (not jid or not FG.source_matches(original, origin) or _bound_known_id(origin, rec) != (jid, True, None)
-            or not FG.check_source_eligible(cfg, origin)[0] or _is_unresolved_submit(auto_recover_state()["tried"].get(sid))):
+            or not FG.check_source_eligible(cfg, origin)[0] or _is_unresolved_submit(ar["tried"].get(sid))):
         return False
-    ev, _, active, uncertain = _check_recover_slot(cli, origin, slots, rec, require_complete=True, human=human)
+    identity = {**_service_identity(origin, rec or {}), "task": task["id"], "owner": LS.ident()}
+    saved = ar["origin_checks"].get(sid)
+    cursor = saved["cursor"] if saved and saved["identity"] == identity else {}
+    ev, _, active, uncertain = _check_recover_slot(cli, origin, slots, rec, require_complete=True,
+                                                   cursor=cursor, human=human)
+    if saved or cursor:
+        # 只留排重、核对同槽位和状态所需的字段，不能把整份平台响应写进恢复记录。
+        def checkpoint(d: dict) -> None:
+            checks = d.setdefault("origin_checks", {})
+            if not cursor or not ev or ev.job_id != jid or ev.source in ("conflict", "error", "roles_unknown") or not uncertain:
+                checks.pop(sid, None)
+                return
+            fields = ("id", "taskName", "poolName", "runningCount", "status", "taskStatus", *_ACTIVE_COUNT_KEYS)
+            cursor["rows"] = [{k: row[k] for k in fields if k in row} for row in cursor.get("rows", [])]
+            checks[sid] = {"identity": identity, "cursor": cursor}
+
+        LS.need(i18n.notice("recover_policy"))
+        F.edit_state("auto_recover.json", checkpoint, strict=True)
     if active or uncertain or not ev or not ev.identity_ok or ev.state != "terminal" or ev.job_id != jid:
         return False
     with C.HOSTS_LOCK:
@@ -9356,11 +9480,11 @@ def _grab_probe_one(cfg: dict, cli: P.Client, rows: list[dict], task: dict, stat
     reserved = FG.reserved_gpus_by_class(cfg, state=state, active_job_ids=usage["active_job_ids"])
     cool = dict(state.get("pool_cool") or {})
     timestamps = cache.setdefault("pool_probed_at", dict(state.get("pool_probed_at") or {}))
-    shared = cache.setdefault("specs", {})
+    shared: _BatchSpecs = cache.setdefault("specs", _BatchSpecs())
     allowed = _grab_select_probe_pools(
         cfg, rows, [task], state, now=now, boots=boots, pool_cool=cool,
         q_usage=usage, res_pair=reserved, pool_probed_at=timestamps,
-        max_specs_probes=FG.MAX_SPECS_PROBES_PER_TICK, cached_pools=shared,
+        max_specs_probes=FG.MAX_SPECS_PROBES_PER_TICK, specs_cache=shared,
     )
     inspected = cache.setdefault("inspected_pools", [])
     before = len(inspected)
@@ -9371,10 +9495,6 @@ def _grab_probe_one(cfg: dict, cli: P.Client, rows: list[dict], task: dict, stat
         inspected_pools=inspected, extra_specs=cache.setdefault("extra_specs", {}),
         extra_ids=cache.setdefault("extra_ids", {}), allowed_pools=allowed, pool_probed_at=timestamps,
     )
-    if result[0] is not None:
-        # 直接命中也可能来自缓存补全。与精查结果共用同一份批内余量。
-        pool, _, _, specs = result[0]
-        shared[pool] = specs
     if len(inspected) > before and LS.primary():
         FG.edit_state(lambda d: d["pool_probed_at"].update({k: timestamps[k] for k in inspected[before:] if k in timestamps}))
     return result
@@ -9507,13 +9627,13 @@ def _grab_select_probe_pools(
     cfg: dict, rows: list[dict], tasks: list[dict[str, Any]], st: dict[str, Any],
     *, now: float, boots: dict, pool_cool: dict[str, Any],
     q_usage: Mapping[str, Any], res_pair: tuple[int, int],
-    pool_probed_at: dict[str, Any], max_specs_probes: int, cached_pools: Iterable[str] = (),
+    pool_probed_at: dict[str, Any], max_specs_probes: int, specs_cache: _BatchSpecs,
 ) -> set[str]:
     """按池最近精查时间戳（LRU）分配本轮最多 max_specs_probes 个 specs() 精查池配额：
     未查过或最久未查的候选池优先，同时间戳按任务优先级与档位顺序打破平局，
     彻底避免 4–5 档任务后续档位与多任务池永久饥饿，且保持选档仍严格按高档优先。"""
     cand_pools: list[str] = []
-    seen = set(cached_pools)
+    seen: set[str] = set()
     for task in tasks:
         for tier, item in enumerate(FG.task_targets(task), 1):
             tpool = item["pool"]
@@ -9523,7 +9643,7 @@ def _grab_select_probe_pools(
                 cfg, rows, task, st, tier, item, now=now, boots=boots,
                 pool_cool=pool_cool, q_usage=q_usage, res_pair=res_pair,
             )
-            if pid is not None and FB.grab_pool_specs(
+            if pid is not None and specs_cache.direct(
                 tpool, pid, rows, now, int(task.get("gpus") or 1), item["spec"] or None,
             ) is None:
                 seen.add(tpool)
@@ -9540,7 +9660,7 @@ def _grab_select_probe_pools(
 def _grab_fetch_pool_specs(
     cli: P.Client, tpool: str, pid: str | int | None, rows: list[dict], *,
     now: float, next_at: int | None,
-    specs_cache: dict[str, list[dict]], specs_err_pools: dict[str, str],
+    specs_cache: _BatchSpecs, specs_err_pools: dict[str, str],
     inspected_pools: list[str], extra_specs: dict[str, list[dict]], extra_ids: dict[str, object],
     pool_probed_at: dict[str, Any] | None,
     expected_settings_rev: int | None = None,
@@ -9549,11 +9669,11 @@ def _grab_fetch_pool_specs(
     返回 (specs | None, err_msg | None, auth_lost)。"""
     if tpool in specs_err_pools:
         return None, specs_err_pools[tpool], False
-    if tpool in specs_cache:
-        return specs_cache[tpool], None, False
+    if tpool in specs_cache.probed:
+        return specs_cache.rows[tpool], None, False
     inspected_pools.append(tpool)
     try:
-        specs = FB.fetch_pool_specs(cli, pid, pool_rows=rows, allow_pool_refetch=False)
+        specs = specs_cache.fetch(cli, tpool, pid, rows)
     except P.AuthError as exc:
         err = str(exc)
         logout(f"抢卡规格核查时平台登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now, expect_cli=cli)
@@ -9571,8 +9691,7 @@ def _grab_fetch_pool_specs(
         return None, err, False
     if pool_probed_at is not None:
         pool_probed_at[tpool] = round(now, 3)
-    specs_cache[tpool] = specs
-    if FB._has_spec_id(specs) or specs == []:
+    if specs_cache.sources[tpool] == "live" or specs == []:
         extra_specs[tpool] = specs
         extra_ids[tpool] = pid
     return specs, None, False
@@ -9582,7 +9701,7 @@ def _grab_recheck_skipped_tiers(
     cli: P.Client, rows: list[dict], need_gpus: int,
     skipped_tiers: list[tuple[int, str, str | None, str | int | None]], *,
     now: float, next_at: int | None,
-    specs_cache: dict[str, list[dict]], specs_err_pools: dict[str, str],
+    specs_cache: _BatchSpecs, specs_err_pools: dict[str, str],
     inspected_pools: list[str], extra_specs: dict[str, list[dict]], extra_ids: dict[str, object],
     pool_probed_at: dict[str, Any] | None,
     expected_settings_rev: int | None = None,
@@ -9619,7 +9738,7 @@ def _grab_probe_task_tiers(
     cfg: dict, cli: P.Client, rows: list[dict], task: dict[str, Any], st: dict[str, Any],
     *, now: float, next_at: int | None, boots: dict, pool_cool: dict[str, Any],
     q_usage: Mapping[str, Any], res_pair: tuple[int, int],
-    specs_cache: dict[str, list[dict]], specs_err_pools: dict[str, str],
+    specs_cache: _BatchSpecs, specs_err_pools: dict[str, str],
     inspected_pools: list[str], extra_specs: dict[str, list[dict]], extra_ids: dict[str, object],
     max_specs_probes: int = FG.MAX_SPECS_PROBES_PER_TICK,
     allowed_pools: set[str] | None = None, pool_probed_at: dict[str, Any] | None = None,
@@ -9653,8 +9772,8 @@ def _grab_probe_task_tiers(
             spec_err = spec_err or specs_err_pools[tpool]
             tier_reasons[tier] = f"{prefix} 规格查询失败"
             continue
-        direct = None if tpool in specs_cache else FB.grab_pool_specs(tpool, pid, rows, now, need_gpus, tspec)
-        if tpool not in specs_cache and direct is None:
+        direct = specs_cache.direct(tpool, pid, rows, now, need_gpus, tspec, remember=True)
+        if direct is None:
             over_budget = (
                 (allowed_pools is not None and tpool not in allowed_pools)
                 or (max_specs_probes > 0 and len(inspected_pools) >= max_specs_probes)
@@ -9716,7 +9835,7 @@ def _grab_pick_from_pools(
     pool_probed_at = dict(st.get("pool_probed_at") or {})
     q_usage = FG.grab_quota_usage(cfg)
     res_pair = FG.reserved_gpus_by_class(cfg, state=st, active_job_ids=q_usage["active_job_ids"])
-    specs_cache: dict[str, list[dict]] = {}
+    specs_cache = _BatchSpecs()
     specs_err_pools: dict[str, str] = {}
     inspected_pools: list[str] = []
     extra_specs: dict[str, list[dict]] = {}
@@ -9735,7 +9854,7 @@ def _grab_pick_from_pools(
     allowed_pools = _grab_select_probe_pools(
         cfg, rows, eligible_tasks, st, now=now, boots=boots, pool_cool=pool_cool,
         q_usage=q_usage, res_pair=res_pair, pool_probed_at=pool_probed_at,
-        max_specs_probes=FG.MAX_SPECS_PROBES_PER_TICK,
+        max_specs_probes=FG.MAX_SPECS_PROBES_PER_TICK, specs_cache=specs_cache,
     )
 
     selected_task: dict[str, Any] | None = None
@@ -9829,7 +9948,7 @@ def _grab_pick_from_pools(
         return None, None, None, None, None, last_pool, "auth_failed", pool_cool, pool_probed_at, task_reasons, clean_probed_ids, True
 
     # 仅当确认整池无任何 1 卡零排队可用空位时才置池级冷却，绝不因单任务指定规格/大卡数不匹配误伤整池（#1108 红队 P2）
-    for tpool, sp_list in specs_cache.items():
+    for tpool, sp_list in specs_cache.rows.items():
         if tpool == selected_pool:
             continue
         any_free, _ = FB.pick_target_spec(sp_list, 1, prefer_spec=None, require_zero_queue=True)
@@ -9840,7 +9959,7 @@ def _grab_pick_from_pools(
     check_res = (
         "matched" if selected_task is not None
         else "spec_error" if had_spec_err
-        else "queue_or_unavail" if specs_cache
+        else "queue_or_unavail" if specs_cache.rows
         else "no_capacity"
     )
     return (

@@ -1040,10 +1040,12 @@ GRAB_SPEC_TTL = 300
 
 
 def grab_pool_specs(pool: str, pid: str | int | None, rows: list[dict], now: float,
-                    need: int, prefer: str | None) -> list[dict] | None:
+                    need: int, prefer: str | None, *, sources: dict[str, str] | None = None) -> list[dict] | None:
     """优先采用本轮明确可用的规格。仅单卡允许用同池近期核实的规格补缺，余量一律取本轮。"""
     specs = specs_from_pools(rows, pid)
     if specs and pick_target_spec(specs, need, prefer_spec=prefer)[0]:
+        if sources is not None:
+            sources[pool] = "coarse"
         return specs
     if need != 1 or pid in (None, "") or not rows:
         return None
@@ -1068,23 +1070,40 @@ def grab_pool_specs(pool: str, pid: str | int | None, rows: list[dict], now: flo
         # 已知的排队、禁用和余量变化优先于缓存。
         merged.append({**sp, **{k: row[k] for k in SPEC_FIELDS if row.get(k) not in (None, "")},
                        "quantityAvailable": row.get("quantityAvailable")})
-    return merged if pick_target_spec(merged, 1, prefer_spec=prefer)[0] else None
+    if not pick_target_spec(merged, 1, prefer_spec=prefer)[0]:
+        return None
+    if sources is not None:
+        sources[pool] = "filled"
+    return merged
+
+
+def charge_specs(specs: list[dict], charged: dict[str, int]) -> None:
+    """对同一池的规格快照按规格 ID 扣除本批已提交卡数。"""
+    for sp in specs:
+        n = charged.get(str(sp.get("specificationId")))
+        if n:
+            sp["quantityAvailable"] = max(0, (_opt_int(sp.get("quantityAvailable")) or 0) - n)
 
 
 def fetch_pool_specs(cli: P.Client, pool_id: str | int | None, human: Callable[[], None] = lambda: None, *,
                      pool_rows: list[dict] | None = None, allow_pool_refetch: bool = True) -> list[dict]:
-    """只读读取指定 pool_id 的实时规格列表（cli.specs 优先，缺少规格 ID 时优先用已有 pool_rows，否则按 allow_pool_refetch 回退 cli.pools；唯一实现，#1096/#1098）。"""
+    """只读查询指定池的实时规格。"""
+    return pool_specs_with_source(cli, pool_id, human, pool_rows=pool_rows, allow_pool_refetch=allow_pool_refetch)[0]
+
+
+def pool_specs_with_source(cli: P.Client, pool_id: str | int | None, human: Callable[[], None] = lambda: None, *,
+                           pool_rows: list[dict] | None = None, allow_pool_refetch: bool = True) -> tuple[list[dict], str]:
+    """精查缺少规格 ID 时优先用已有粗列表，保留证据来源以免重复扣卡。"""
     if pool_id in (None, ""):
-        return []
+        return [], "coarse"
     human()
     specs = cli.specs(pool_id)
-    if not _has_spec_id(specs):
-        if pool_rows is not None:
-            specs = specs_from_pools(pool_rows, pool_id) or specs
-        elif allow_pool_refetch:
-            human()
-            specs = specs_from_pools(cli.pools(), pool_id) or specs
-    return specs
+    if _has_spec_id(specs):
+        return specs, "live"
+    if pool_rows is None and allow_pool_refetch:
+        human()
+        pool_rows = cli.pools()
+    return specs_from_pools(pool_rows, pool_id) or specs, "coarse"
 
 
 def compose(base: dict, name: str, image: str | None, run_cmd: str | None, port: int,
