@@ -2118,6 +2118,38 @@ module.exports = function register(ctx) {
     ok(/\.my-cshare\s*\{[^}]*padding:\s*5px\s+8px/.test(mobCss), "窄屏须收紧「我的竞争期份额」卡内边距");
   });
 
+  ta("overview", "总览完工提醒「我知道了」按项目独立成行、权限显隐与双语（#1526）", async () => {
+    const nwPage = "实验已跑完，但当前未挂 labmon wait，AI 会话未收到，请回会话查看或续跑";
+    const S3 = clone(OV);
+    S3.projects[0].alerts = 1; S3.projects[0].alert_msgs = [nwPage];
+    S3.projects[0].alert_items = [{key: "no_work:100", msg: nwPage, wait_escalated: true}];
+    S3.projects[1].alerts = 1; S3.projects[1].alert_msgs = [nwPage];
+    S3.projects[1].alert_items = [{key: "no_work:200", msg: nwPage, wait_escalated: true}];
+    const C = accCtx(S3, {...ADMIN_ME, lang: "zh-CN", resolved_lang: "zh-CN"}, "#/");
+    const hZh = page(C, "#/");
+    ok((hZh.match(/data-ack-nw="1"/g) || []).length === 2, "同文案两项目须各自独立成行显示「我知道了」");
+    has(hZh, 'data-pid="proj-a" data-key="no_work:100">我知道了</button>');
+    has(hZh, 'data-pid="proj-b" data-key="no_work:200">我知道了</button>');
+    // 英文态渲染 Got it
+    run(C, 'ME.lang = "en"; ME.resolved_lang = "en";');
+    has(page(C, "#/"), 'data-pid="proj-a" data-key="no_work:100">Got it</button>');
+    // 仅拥有 proj-a 的普通用户只见 proj-a 的按钮
+    const Cown = accCtx(S3, {name: "amy", role: "user", admin: false, write: true, own: ["proj-a"], hosts: ["srv-a"], lang: "zh-CN", resolved_lang: "zh-CN"}, "#/");
+    const hOwn = page(Cown, "#/");
+    has(hOwn, 'data-pid="proj-a" data-key="no_work:100">我知道了</button>');
+    ok(!hOwn.includes('data-pid="proj-b" data-key="no_work:200"'), "无写权限项目不渲染按钮");
+    // 点击 proj-a 仅移除 proj-a，保留 proj-b
+    run(C, 'ME.lang = "zh-CN"; ME.resolved_lang = "zh-CN"; ACK_CALLS = []; fetch = async (u, o) => { ACK_CALLS.push([u, o.method, JSON.parse(o.body)]); return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({ok: true, key: "no_work:100"})}; };');
+    clickOn(C, "[data-ack-nw]", {ackNw: "1", pid: "proj-a", key: "no_work:100"}, "button");
+    await new Promise(r => setTimeout(r, 10));
+    const calls = run(C, "ACK_CALLS");
+    ok(calls.length >= 1 && calls[0][0] === "api/project/proj-a/ack-no-work" && calls[0][1] === "POST" && calls[0][2].key === "no_work:100",
+      "总览点击应调用 POST api/project/proj-a/ack-no-work：" + JSON.stringify(calls));
+    const hAfter = page(C, "#/");
+    ok(!hAfter.includes('data-key="no_work:100"'), "点击成功后移除 proj-a 告警");
+    has(hAfter, 'data-key="no_work:200"', "保留 proj-b 告警不被误伤");
+  });
+
   t("overview", "#859 算力池页与总览页统一 6 列排队表：池级去重、管理员/普通用户双视角、匿名他人排队零泄露、默认前 8 条折叠展开", () => {
     const mkPoolItems = (nExtra = 0) => [
       {kind: "queue", project: "proj-a", name: "pool_head_excl", root: "/data/me/proj-a/ps", queue: "jobs/s.txt", link: "proj-a",

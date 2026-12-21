@@ -332,8 +332,23 @@ function logPage(f) {
 /* ---------- 总览 ---------- */
 // 各项目看板的告警（失败、队列进程不在、GPU 空转等）：总览的告警数与列表都算上，每条带项目名。
 // 主机级的（磁盘余量、自定义检查）同机几个项目报的是同一句，只列一次、写上都有谁
-const projAlerts = () => { const by = new Map(); for (const p of D.projects) for (const m of p.alert_msgs || []) by.set(m, [...(by.get(m) || []), p]);
-  return [...by].map(([m, ps]) => ({ps, m})); };
+const projAlerts = () => {
+  const by = new Map();
+  const ackRows = [];
+  for (const p of D.projects) {
+    const msgs = p.alert_msgs || [];
+    const items = Array.isArray(p.alert_items) ? p.alert_items : [];
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i], it = items[i];
+      if (it && it.msg === m && canAckNoWorkAlert(it)) {
+        ackRows.push({ps: [p], m, ack: {pid: p.id, key: it.key, wait_escalated: true}});
+      } else {
+        by.set(m, [...(by.get(m) || []), p]);
+      }
+    }
+  }
+  return [...ackRows, ...[...by].map(([m, ps]) => ({ps, m}))];
+};
 // 页面上的项目名，后面带一个空格：配色点 + 标题（悬停 id）。几个项目时才写，always 总写（指令的对象）；plain 只要文字（悬停提示、受影响列表）
 // 普通用户此刻能用的主机：单独分配给这人的（ME.hosts），加上快照里给这人看的主机（所属共有池或本人项目有车道的，users.access 的 hosts）
 const myHosts = () => [...new Set([...(ME?.hosts || []), ...D.hosts.map(h => h.id)])];
@@ -349,7 +364,7 @@ const projName = (id, {always = false, plain = false} = {}) => {
     : id;
   return plain ? t + " " : `<span class="nw"><span class="dot" style="background:${color(id)}"></span> <span ${tip(id)}>${esc(t)}</span></span> `;
 };
-let AL_EXP = false;                // 总览告警超 5 条时默认折叠，点击展开/收起
+let AL_EXP = false, ACK_NW_ERR = "";  // 总览告警超 5 条时默认折叠，点击展开/收起；ACK_NW_ERR 记录最近一次确认收起失败提示
 // 统一主机 GPU 核心展示唯一实现（#415、#690 U3a、#789、#833、#889）：卡片模式（默认）与总览紧凑行（compact=true）共用同一显存汇总、利用率、MPS 分支、多卡逐卡微状态条、混合保活/排空留卡态与逐卡悬停文案
 function hostGpuBlock(h, gs, {compact = false, isEph = false, extraOut = null} = {}) {
   if (!gs.length) {
@@ -1153,7 +1168,11 @@ function homeKpiAlertData(selfView) {
     ...al.map(a => ({cat: "host", html: `⚠ ${esc(a)}`})),
     ...fal.map(a => ({cat: "fleet", html: `⚠ <a href="${fHref}">${esc(fLbl)}</a>：${esc(a)}`})),
     ...dal.map(a => ({cat: "disk", html: `⚠ <a href="#/disk">${esc(t("member.home_shared_drive"))}</a>：${esc(a)}`})),
-    ...pal.map(({ps, m}) => ({cat: "proj", html: `⚠ ${ps.map(p => `<a href="#/p/${encodeURIComponent(p.id)}">${esc(p.title || p.id)}</a>`).join("、")}：${esc(m)}`})),
+    ...pal.map(({ps, m, ack}) => {
+      const act = ack ? ackNoWorkBtnHtml(ack.pid, ack) : "";
+      const body = `⚠ ${ps.map(p => `<a href="#/p/${encodeURIComponent(p.id)}">${esc(p.title || p.id)}</a>`).join("、")}：${esc(m)}`;
+      return {cat: "proj", html: act ? `<span class="al-msg">${body}</span>${act}` : body, hasAct: !!act};
+    }),
   ];
   return {al, fal, dal, pal, poolErr, fLbl, fHref, items, na: items.length};
 }
@@ -1803,8 +1822,11 @@ function kpiAlertsDrawer(kd) {
   ];
   let body = kpiSumGrid(stats);
   if (alerts.na) {
-    const alRows = alerts.items.map(it => `<div class="kdrw-row kdrw-al">${it.html}</div>`).join("");
-    body += dSec(t("member.home_kpi_sec_all_alerts"), `<div class="kdrw-list">${alRows}</div>`, `<span class="badge b-bad tag-sm">${alerts.na}</span>`);
+    const alRows = alerts.items.map(it => `<div class="kdrw-row kdrw-al${it.hasAct ? " al-has-act" : ""}">${it.html}</div>`).join("");
+    const errRow = ACK_NW_ERR ? `<div class="rn-err al-ack-err" role="alert">${esc(ACK_NW_ERR)}</div>` : "";
+    body += dSec(t("member.home_kpi_sec_all_alerts"), `<div class="kdrw-list">${alRows}</div>${errRow}`, `<span class="badge b-bad tag-sm">${alerts.na}</span>`);
+  } else if (ACK_NW_ERR) {
+    body += `<div class="rn-err al-ack-err" role="alert">${esc(ACK_NW_ERR)}</div>`;
   }
   const hostRowsHtml = !allHosts.length
     ? `<div class="empty">${esc(selfView ? t("member.home_kpi_alerts_empty_self") : t("member.home_kpi_alerts_empty_adm"))}</div>`
@@ -1977,20 +1999,20 @@ function home(opts = {}) {
   const {allJobs, allw, waitMeta, alerts} = kd;
   let alertsHtml = "";
   if (alerts.na) {
-    const items = alerts.items.map(x => x.html);
-    const rows = items.map((html, i) => `<div class="al-it${i >= 5 ? " al-more" : i >= 3 ? " al-dsk" : ""}">${html}</div>`).join("");
+    const rows = alerts.items.map((x, i) => `<div class="al-it${x.hasAct ? " al-has-act" : ""}${i >= 5 ? " al-more" : i >= 3 ? " al-dsk" : ""}">${x.html}</div>`).join("");
     let toggle = "";
-    if (items.length > 3) {
-      const mobOnly = items.length <= 5 ? " mob-only" : "";
+    if (alerts.items.length > 3) {
+      const mobOnly = alerts.items.length <= 5 ? " mob-only" : "";
       const lbl = AL_EXP ? esc(t("member.home_al_collapse"))
-        : items.length > 5 ? `<span class="dsk">${esc(t("member.home_al_expand", {n: items.length - 5}))}</span><span class="mob">${esc(t("member.home_al_expand", {n: items.length - 3}))}</span>`
-        : esc(t("member.home_al_expand", {n: items.length - 3}));
+        : alerts.items.length > 5 ? `<span class="dsk">${esc(t("member.home_al_expand", {n: alerts.items.length - 5}))}</span><span class="mob">${esc(t("member.home_al_expand", {n: alerts.items.length - 3}))}</span>`
+        : esc(t("member.home_al_expand", {n: alerts.items.length - 3}));
       toggle = `<div class="al-tgl${mobOnly}"><button class="lnk sm" type="button" data-alexp aria-expanded="${AL_EXP}">${lbl}</button></div>`;
     }
     alertsHtml = `<div class="alerts${AL_EXP ? " al-open" : ""}" id="home-alerts">${rows}${toggle}</div>`;
   }
   const fleetOnly = (kd.selfView && D.fleet?.scope !== "self" ? [] : (D.fleet?.servers || [])).filter(x => !hostForSrv(x)?.platform_fault);
-  const baseSafetyHtml = alertsHtml + platformFaultNotes([...D.hosts, ...fleetOnly]) + homeReportNotice(kd.selfView);
+  const ackErrHtml = ACK_NW_ERR ? `<div class="rn-err al-ack-err" role="alert">${esc(ACK_NW_ERR)}</div>` : "";
+  const baseSafetyHtml = alertsHtml + ackErrHtml + platformFaultNotes([...D.hosts, ...fleetOnly]) + homeReportNotice(kd.selfView);
   if (intro && !D.hosts.length && !D.projects.length && !(D.pool?.pools?.length)) return baseSafetyHtml + intro;
   const prefs = homePrefs();
   const effHostMode = opts.hostMode === "card" || opts.hostMode === "compact" ? opts.hostMode : prefs.hostMode;

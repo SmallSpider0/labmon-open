@@ -1117,6 +1117,43 @@ const gpuBusy = (h, i) => (h?.busy || []).find(b => b.i === i) || null;
 // forUser 给用户的文字（显眼列、算告警数；page 是 both 给用户的那份，没有就是 msg），与 collect.user_alerts 同一口径；forAgent 只给实验会话的
 const forUser = al => al.filter(a => a.to !== "agent").map(a => a.page ?? a.msg);
 const forAgent = al => al.filter(a => a.to === "agent").map(a => a.msg);
+/**
+ * 判定一条告警是否为可一键确认收起的已升级 no_work:* 完工提醒（双页共用唯一判定）。
+ * @param {any} a
+ */
+const canAckNoWorkAlert = a => !!(
+  a && typeof a === "object"
+  && typeof a.key === "string" && a.key.startsWith("no_work:")
+  && a.wait_escalated === true
+);
+/**
+ * 返回相对看板根的接口前缀（独立项目页 `/p/<id>/` 为 `../../`，工作台首页为空串）。
+ */
+function apiRootPrefix() {
+  const p = typeof location !== "undefined" ? (location.pathname || "") : "";
+  return /(?:^|\/)(p\/[^/]+\/)(?:index\.html)?$/.test(p) ? "../../" : "";
+}
+/**
+ * 生成已升级 no_work:* 完工提醒右侧的「我知道了」小按钮 HTML（双页共用；无写权限或离线隐藏）。
+ * @param {string} pid
+ * @param {any} a
+ */
+function ackNoWorkBtnHtml(pid, a) {
+  if (!LIVE || !pid || !canWrite(pid) || !canAckNoWorkAlert(a)) return "";
+  return `<button type="button" class="btn mini-btn al-ack-btn" data-ack-nw="1" data-pid="${esc(pid)}" data-key="${esc(a.key)}">${esc(t("common.no_work_ack"))}</button>`;
+}
+/**
+ * 发起一键确认收起 no_work:* 完工提醒请求（双页共用，走 postJSON 带 JSON Content-Type）。
+ * @param {string} pid
+ * @param {string} key
+ */
+async function ackNoWorkRequest(pid, key) {
+  const url = `${apiRootPrefix()}api/project/${encodeURIComponent(pid)}/ack-no-work`;
+  const r = await postJSON(url, {key});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  return j;
+}
 // 告警栏：给用户的进红框；只给实验会话的收进紧跟着的一行「给实验会话的提示」，默认折叠（open 由页面记在本机设置里，details.agal 开合时存）
 /**
  * @param {any[]} al
@@ -5666,9 +5703,7 @@ function langPopToggle(btn) {
 }
 
 function langMeApiUrl() {
-  const p = location.pathname || "";
-  const m = /(?:^|\/)(p\/[^/]+\/)(?:index\.html)?$/.exec(p);
-  return (m ? "../../" : "") + "api/me/lang";
+  return apiRootPrefix() + "api/me/lang";
 }
 
 /** @param {boolean} [force] */

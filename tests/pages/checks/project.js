@@ -42,6 +42,39 @@ function registerProjectOverview(ctx) {
     const ag = h1.slice(h1.indexOf('<details class="agal'), h1.indexOf("</details>", h1.indexOf('<details class="agal')));
     ok(!ag.includes("项目跑空了"), "升级为 both 的告警不该重复进给会话折叠");
   });
+  ta("project", "完工提醒「我知道了」按钮双语、权限显隐与点击请求（#1526）", async () => {
+    const nwPage = "实验已跑完，但当前未挂 labmon wait，AI 会话未收到，请回会话查看或续跑";
+    const nwKey = "no_work:1793600000";
+    const snap = {
+      ...PJ,
+      alerts: [
+        {key: nwKey, to: "both", msg: "项目跑空了", page: nwPage, wait_escalated: true},
+        {key: "no_work:1793500000", to: "both", msg: "旧跑空未升级", page: "未升级跑空"},
+        {key: "disk:proj-a", to: "both", msg: "磁盘告警", page: "磁盘告警", wait_escalated: true},
+      ],
+    };
+    const Qadm = mkCtx(pgSrc, snap, {filename: "page.js", path: "/p/proj-a/", me: {...ADMIN_ME, own: [], lang: "zh-CN", resolved_lang: "zh-CN"}});
+    Qadm.EV0 = EVN; run(Qadm, "EV = EV0; render();");
+    const hZh = app(Qadm);
+    ok((hZh.match(/data-ack-nw="1"/g) || []).length === 1, "仅已升级 no_work:* 告警渲染「我知道了」按钮");
+    has(hZh, `data-pid="proj-a" data-key="${nwKey}">我知道了</button>`);
+    run(Qadm, 'ME.lang = "en"; ME.resolved_lang = "en"; rerender();');
+    has(app(Qadm), `data-pid="proj-a" data-key="${nwKey}">Got it</button>`);
+    run(Qadm, 'ME = {name: "bob", admin: false, write: true, own: ["proj-b"], lang: "zh-CN", resolved_lang: "zh-CN"}; rerender();');
+    ok(!app(Qadm).includes("data-ack-nw"), "非项目主人隐藏「我知道了」按钮");
+    const Qoff = mkCtx(pgSrc, snap, {filename: "page.js", protocol: "file:", path: "/p/proj-a/", me: {...ADMIN_ME, own: []}});
+    Qoff.EV0 = EVN; run(Qoff, "EV = EV0; render();");
+    ok(!app(Qoff).includes("data-ack-nw"), "离线预览隐藏「我知道了」按钮");
+    run(Qadm, 'ME = {name: "amy", admin: false, write: true, own: ["proj-a"], lang: "zh-CN", resolved_lang: "zh-CN"}; ACK_CALLS = []; fetch = async (u, o) => { ACK_CALLS.push([u, o.method, o.headers, JSON.parse(o.body)]); return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({ok: true, key: "no_work:1793600000"})}; }; rerender();');
+    const btn = {dataset: {ackNw: "1", pid: "proj-a", key: nwKey}, disabled: false, tagName: "BUTTON", matches: q => q === "[data-ack-nw]", closest: q => q.includes("[data-ack-nw]") ? btn : null};
+    fire(Qadm, "click", btn);
+    await new Promise(r => setTimeout(r, 10));
+    const calls = run(Qadm, "ACK_CALLS");
+    ok(calls.length >= 1 && calls[0][0] === "../../api/project/proj-a/ack-no-work" && calls[0][1] === "POST"
+      && calls[0][2]["Content-Type"] === "application/json" && calls[0][3].key === nwKey, "点击应带 JSON key POST ../../api/project/proj-a/ack-no-work：" + JSON.stringify(calls));
+    ok(!app(Qadm).includes(nwPage) && !app(Qadm).includes("data-ack-nw"), "成功后应乐观移除对应 no_work 告警");
+    has(app(Qadm), "未升级跑空");
+  });
   t("project", "GPU 利用率（#51/#259/#665）：大字是近 10 分钟的吃满程度（保活按 0），≥ 4 卡走多机摘要模式、≤ 3 卡逐卡显示；没有 worker 数据的卡退回探针此刻值", () => {
     const h = app(P), i0 = h.lastIndexOf('<div class="kpi"', h.indexOf("GPU 利用率 · ")), kpi = h.slice(i0, h.indexOf('<div class="kpi"', i0 + 1));
     has(kpi, "GPU 利用率 · 4 卡 · 整机"); has(kpi, '65<small>% 近 10 分钟 平均');               // (88.4 + 0 + 90 + 80) / 4：srv-b 没有 busy，按探针此刻值逐卡补进平均（#54 审查）

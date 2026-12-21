@@ -378,6 +378,17 @@ export interface ProjectTotals {
   by_gpu?: readonly {gpu: string; gpu_h: number}[];
 }
 
+export interface ProjectAlertItem {
+  key: string;
+  msg: string;
+  wait_escalated?: boolean;
+}
+
+export interface ProjectAckNoWorkResponse {
+  ok: boolean;
+  key: string;
+}
+
 export interface SchedFlag {
   until?: number | null;
   hosts?: readonly string[] | null;

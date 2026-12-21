@@ -206,6 +206,10 @@ body.mini .sfoot .nav { width: 52px; }
           background: color-mix(in srgb, var(--bad) 9%, var(--card)); padding: 6px 12px; }
 .alerts:has(.pop) { position: relative; z-index: 9; }
 .alerts > div { padding: 2px 0; overflow-wrap: anywhere; }
+.alerts > div:has(.al-ack-btn), .al-it.al-has-act, .kdrw-al.al-has-act { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.al-msg { min-width: 0; overflow-wrap: anywhere; }
+.al-ack-btn { flex: none; white-space: nowrap; margin-left: auto; }
+.al-ack-err { margin: 4px 0 8px; }
 .alerts:not(.al-open) .al-more { display: none; }
 .mob, .mob-only { display: none; }
 .al-tgl { margin-top: 2px; }
