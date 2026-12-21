@@ -2001,10 +2001,77 @@ def _is_release_confirmed(rec: Mapping[str, Any]) -> bool:
     return rec.get("state") == "down" and bool(rec.get("released"))
 
 
+def _read_release_rec(hid: str, *, strict_read: bool) -> dict | None:
+    fp = _file(hid)
+    if strict_read:
+        if not fp.exists():
+            return None
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"临时实例状态文件格式损坏：{fp.name}")
+        return raw
+    raw = load_json(fp, None)
+    return raw if isinstance(raw, dict) else None
+
+
+def _can_confirm_release(
+    rec: dict | None,
+    instance_id: str,
+    *,
+    pool_id: str | None,
+    provider_stopped: bool,
+    force_undrained: bool,
+) -> tuple[bool, str]:
+    """核对 (instance_id, pool_id) 并判定是否允许确认释放（供给侧停机确认支持收口仍为 online 或未确认 down 的托管实例）。"""
+    if not rec or not _is_agent_rec(rec) or rec.get("instance_id") != instance_id:
+        return False, ""
+    if pool_id is not None and rec.get("colab_pool") != pool_id:
+        return False, ""
+    st = rec.get("state")
+    if _is_release_confirmed(rec):
+        return False, ""
+    if provider_stopped:
+        if pool_id is None:
+            return False, ""
+        if st == "releasing":
+            drained = bool(rec.get("drained"))
+            if not drained and not force_undrained:
+                return False, ""
+            return True, "供给侧已确认停止实例" if drained else "供给侧已确认停止实例（增量历史未完全排空）"
+        if st in ("online", "down"):
+            return True, "供给侧已确认停止实例"
+        return False, ""
+    if not rec.get("managed_release") or st != "releasing":
+        return False, ""
+    drained = bool(rec.get("drained"))
+    if not drained and not force_undrained:
+        return False, ""
+    return True, "供给侧已确认停止实例" if drained else "供给侧已确认停止实例（增量历史未完全排空）"
+
+
 def _confirm_release_unlocked(hid: str, rec: dict, *, reason: str, t: float) -> None:
-    """在 ephemeral 锁内把 releasing 实例确认落盘为已释放、吊销令牌并补记关闭事件。"""
+    """在 ephemeral 锁内把已确认释放的实例落盘为已释放、清理运行态字段、吊销令牌并补记关闭事件。"""
     timing = _AgentTiming(rec, {}, True, 0, t)
-    rec.update(state="down", released=True, down_at=t, down_reason=None, release_reason=reason)
+    down_at = float(rec["down_at"]) if rec.get("state") == "down" and rec.get("down_at") is not None else t
+    clean_jobs = [j for j in (rec.get("jobs") or []) if not (isinstance(j, dict) and j.get("status") == "running")]
+    rec.update(
+        state="down",
+        closing=True,
+        released=True,
+        release_pending=False,
+        phase=None,
+        grace_until=None,
+        handover_until=None,
+        want_stop=False,
+        stop_by=None,
+        stop_at=None,
+        down_at=down_at,
+        down_reason=None,
+        release_reason=reason,
+        lost_jobs=[],
+        unmatched_running=[],
+        jobs=clean_jobs,
+    )
     save_json(_file(hid), rec)
     _revoke_closed_unlocked(hid, rec.get("instance_id"))
     _log_agent_sync(hid, rec["project"], rec, timing, t)
@@ -2014,37 +2081,43 @@ def confirm_managed_release(
     hid: str,
     instance_id: str,
     *,
+    pool_id: str | None = None,
+    provider_stopped: bool = False,
     force_undrained: bool = False,
     strict_read: bool = False,
     t: float | None = None,
 ) -> bool:
-    """供给侧确认对应会话 stop 成功后调用。在锁内核对实例，拒绝迟到或重复确认。
-    默认要求 drained=True；仅当 Agent 排空失败退出、供给侧已核实停止实例时可显式传 force_undrained=True 确认收尾。
+    """供给侧确认对应会话 stop/reclaimed/消失后调用。按 (host_id, instance_id[, pool_id]) 精确核对，拒绝迟到、跨实例或重复确认。
+    默认要求 managed_release 且 state=='releasing' 且 drained=True；
+    仅当 Agent 排空失败退出可传 force_undrained=True；托管池供给侧确认实例已停机时传 pool_id + provider_stopped=True，
+    可将仍为 online 或未确认 down 的同池同实例立即退役并唤醒工作台刷新。
     传 strict_read=True 时文件存在但读取/解析失败必须原样抛错（严禁被 load_json 吞成 False 误清补偿队列，P1-Q07）。"""
     from .util import now
     LS.need("确认托管临时机释卡")
     if not instance_id or not HOST_ID_RE.fullmatch(hid):
         return False
+    want_pool = str(pool_id).strip() or None if pool_id is not None else None
     t = now() if t is None else t
     with _locked():
-        fp = _file(hid)
-        if strict_read:
-            if not fp.exists():
-                return False
-            rec = json.loads(fp.read_text(encoding="utf-8"))
-            if not isinstance(rec, dict):
-                raise ValueError(f"临时实例状态文件格式损坏：{fp.name}")
-        else:
-            rec = load_json(fp, None)
-        if not rec or not _is_agent_rec(rec) or rec.get("instance_id") != instance_id or not rec.get("managed_release") or rec.get("state") != "releasing":
+        rec = _read_release_rec(hid, strict_read=strict_read)
+        ok, _ = _can_confirm_release(
+            rec, instance_id, pool_id=want_pool, provider_stopped=provider_stopped, force_undrained=force_undrained,
+        )
+        if not ok:
             return False
-        drained = bool(rec.get("drained"))
-        if not drained and not force_undrained:
-            return False
-        reason = "供给侧已确认停止实例" if drained else "供给侧已确认停止实例（增量历史未完全排空）"
-        _confirm_release_unlocked(hid, rec, reason=reason, t=t)
+    # 先在剥离 running 任务前结转池尝试与租约，保留 killed(143) 所需的末行日志与 strict_read 重试语义
     from . import colabpool as CLP
     CLP.confirm_instance_stopped(hid, instance_id, strict_read=strict_read, t=t)
+    with _locked():
+        rec = _read_release_rec(hid, strict_read=strict_read)
+        ok, reason = _can_confirm_release(
+            rec, instance_id, pool_id=want_pool, provider_stopped=provider_stopped, force_undrained=force_undrained,
+        )
+        if not ok or rec is None:
+            return False
+        _confirm_release_unlocked(hid, rec, reason=reason, t=t)
+    from . import fleetops as FO
+    FO.notify_overview_wake()
     return True
 
 
