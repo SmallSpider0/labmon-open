@@ -117,7 +117,7 @@ Check the Tags column of `labmon host list`; if no special tag applies, follow t
 | `Mac MPS` / `macOS` | Reserves 2 cores for the desktop by default; Apple Silicon is exclusive per job and exports `LABMON_ACCEL=mps`. Use `git worktree add --detach` or `cp -cR` for isolated copies. |
 | `TPU` / `CPU only` | `CPU only` runs `gpus=0` only; `TPU` selects its device per framework. Both obey `$LABMON_CPUS`. |
 
-*Add external hosts with `labmon host add <id> --ssh user@host` (zero private-key upload; authorizes the dashboard public key only) or `--transport agent`. Never read or upload a user's private key.*
+*Add external hosts with `labmon host add <id> --ssh user@host` (zero private-key upload; authorizes the dashboard public key only) or `--transport agent`. For personal machines not kept on 24/7, add `--quiet-offline` to mute offline/recovery push alerts (toggle later with `labmon host edit <id> --quiet-offline|--no-quiet-offline`). Never read or upload a user's private key.*
 
 ## Notifying the user
 

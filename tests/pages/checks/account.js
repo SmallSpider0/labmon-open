@@ -1562,7 +1562,7 @@ module.exports = function register(ctx) {
     }
     has(run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "host", scene: "personal"})'), "本地 CA 公钥证书");
     const persP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "personal"})');
-    has(persP, "不要让我一次性手填所有参数"); has(persP, "ext4"); has(persP, "--transport agent");
+    has(persP, "不要让我一次性手填所有参数"); has(persP, "ext4"); has(persP, "--transport agent"); has(persP, "--quiet-offline"); has(persP, "--ssh user@host");
     const tempP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "server_temp"})');
     has(tempP, "不要让我一次性手填所有参数"); has(tempP, "--until"); ok(!tempP.includes("--lease-until"), "外租到期参数应为 --until，不得写 --lease-until");
     const fixedP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "server_fixed"})');
@@ -1572,18 +1572,20 @@ module.exports = function register(ctx) {
     const setupP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "setup"})');
     has(setupP, qaHint);
 
-    // 2. 接入主机抽屉（#/ext/new）：2 个主选项（默认个人电脑，不显示子选项）、Colab 改为轻提示、无旧 6 场景残留、原有手动表单默认收起
+    // 2. 接入主机抽屉（#/ext/new）：2 个主选项（默认自用日常机，不显示子选项）、Colab 改为轻提示、无旧 6 场景残留、原有手动表单默认收起
     const extNew = drw(A, "#/ext/new");
     clean(extNew, "#754 #/ext/new AI 优先抽屉");
     has(extNew, "让 AI 帮你接入主机");
     ok(!extNew.includes("AI 优先") && !extNew.includes("让 AI 帮你接入主机（推荐）"), "#1234 接入主机抽屉不应再含 AI 优先绿药丸或多余（推荐）");
-    ok(!extNew.includes("ai-never"), "#1234 个人电脑直连模式不应误挂 SSH 私钥安全声明");
+    ok(!extNew.includes("ai-never"), "#1234 自用日常机默认直连模式不应误挂 SSH 私钥安全声明");
     has(extNew, "复制给 AI 的接入提示词");
     has(extNew, 'data-extseg="ai_group" data-val="personal"');
     has(extNew, 'data-extseg="ai_group" data-val="server"');
-    has(extNew, ">个人电脑<");
-    has(extNew, ">外部服务器<");
-    ok(!extNew.includes('data-extseg="ai_server_type"'), "默认选个人电脑时不应展示外部服务器子选项");
+    has(extNew, ">自用日常机<");
+    has(extNew, ">专用外部机<");
+    has(extNew, "客户端主动连");
+    has(extNew, "SSH");
+    ok(!extNew.includes('data-extseg="ai_server_type"'), "默认选自用日常机时不应展示专用外部机子选项");
     ok(!extNew.includes('data-extseg="ai_scene"'), "不应残留旧 ai_scene 分段属性");
     for (const oldLbl of ["自动识别", "免开 SSH（Agent）", "固定 / 外租独立机", "共享盘 / 算力池"]) {
       ok(!extNew.includes(oldLbl), "不应残留旧 6 选项文案：" + oldLbl);
@@ -1591,7 +1593,7 @@ module.exports = function register(ctx) {
     has(extNew, "Google Colab 临时算力会在实验会话里按需自动调用，无需在此接入");
     has(extNew, 'href="#/colab">前往 Colab 池</a>');
     has(extNew, "ext4");
-    ok(run(A, 'EXT.form.transport === "agent" && EXT.form.platform_kind === "none"'), "首次打开默认个人电脑场景时手动表单应同步初始化为 agent + none");
+    ok(run(A, 'EXT.form.transport === "agent" && EXT.form.platform_kind === "none"'), "首次打开默认自用日常机场景时手动表单应同步初始化为 agent + none");
     has(extNew, '<details class="dfold ext-manual-fold" data-extmanual>');
     ok(!extNew.includes('<details class="dfold ext-manual-fold" data-extmanual open>'), "新增接入主机时手动配置表单应默认收起");
     // 切换主选项到「外部服务器」：出现 2 个子选项且默认选中「临时租借（默认）」，提示词同步切为 server_temp 并联动手动表单
@@ -1977,7 +1979,7 @@ module.exports = function register(ctx) {
 };
 
 function registerAccountActions(ctx) {
-  const {ok, t, ta, clean, has, OV, OVU, run, ADMIN_ME, USER_ME, page, drw, el, OWNER_ME, USERS, accCtx, ovCtx} = ctx;
+  const {ok, t, ta, clean, has, J, OV, OVU, run, ADMIN_ME, USER_ME, page, drw, el, OWNER_ME, USERS, accCtx, ovCtx} = ctx;
   ta("auth", "管理员换主人、开主机走对应接口，普通用户可以试推", async () => {
     const U = accCtx(OVU, OWNER_ME, "#/me");
     run(U, `ACC.at.me = 1; SF = []; fetch = (u, o) => { if (o?.body) SF.push([u, JSON.parse(o.body)]);
@@ -2388,5 +2390,78 @@ function registerAccountActions(ctx) {
     // 中文模式保持原默认 Token 名
     run(E, 'ME.lang = "zh-CN"; ME.resolved_lang = "zh-CN";');
     ok(run(E, 'tokenDisplayName("命令行（lab-box）（管理员）") === "命令行（lab-box）（管理员）"'), "中文下保留原 Token 名");
+  });
+
+  ta("auth", "#1542：自用日常机/专用外部机双语场景、--quiet-offline 提示词、非常驻开机开关回显与保存及 mac-bob 灰点静默离线态", async () => {
+    const OVP = J("overview_profiles.json");
+    const zh = accCtx(OVP, ADMIN_ME, "#/ext/new");
+    const zhNew = drw(zh, "#/ext/new");
+    clean(zhNew, "#1542 zh #/ext/new");
+    ok(!zhNew.includes("<select"), "#1542 接入抽屉严禁原生 select");
+    has(zhNew, ">自用日常机<"); has(zhNew, ">专用外部机<");
+    has(zhNew, "推荐客户端主动连，也支持 SSH");
+    has(zhNew, "非常驻开机（离线不推送告警）");
+    has(zhNew, 'data-extf="quiet_offline"');
+    has(run(zh, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "personal"})'), "--quiet-offline");
+    has(run(zh, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "auto"})'), "--quiet-offline");
+    run(zh, 'extSegAct("ai_group", "server")');
+    const zhSrv = el(zh, "drwp").innerHTML;
+    has(zhSrv, "支持 SSH 公钥授权或客户端主动连");
+    has(zhSrv, "24 小时跑实验");
+
+    const enMe = {...ADMIN_ME, lang: "en", resolved_lang: "en"};
+    const en = accCtx(OVP, enMe, "#/ext/new");
+    const enNew = drw(en, "#/ext/new");
+    clean(enNew, "#1542 en #/ext/new");
+    ok(!enNew.includes("<select"), "#1542 en onboard drawer must not use select");
+    has(enNew, ">Daily personal<"); has(enNew, ">Dedicated server<");
+    has(enNew, "outbound agent (recommended) or SSH");
+    has(enNew, "Intermittent host (mute offline alerts)");
+    has(run(en, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "personal", lang: "en"})'), "--quiet-offline");
+    run(en, 'extSegAct("ai_group", "server")');
+    has(el(en, "drwp").innerHTML, "supports SSH public key or outbound agent");
+
+    // 编辑抽屉：mac-bob（quiet_offline: true）正确回显 checked 并以 PATCH 提交布尔值；非外部 SCM 主机隐藏开关
+    const zhBob = accCtx(OVP, ADMIN_ME, "#/ext/mac-bob");
+    run(zhBob, 'extLoad = async () => {};');
+    const bobEdit = drw(zhBob, "#/ext/mac-bob");
+    ok(!bobEdit.includes("<select"), "#1542 编辑抽屉严禁原生 select");
+    has(bobEdit, 'data-extf="quiet_offline" checked');
+    run(zhBob, 'SENT = []; fetch = async (u, o) => { const b = o?.body ? JSON.parse(o.body) : null; SENT.push([o?.method || "GET", u, b]); return {ok: true, status: 200, json: async () => ({ok: true, host: {...b, id: "mac-bob"}})}; }; collectNow = () => {};');
+    await run(zhBob, 'extAct("save")');
+    const sent1 = run(zhBob, "SENT").filter(x => x[0] === "PATCH");
+    ok(sent1.length === 1 && sent1[0][1].endsWith("api/hosts/external/mac-bob") && sent1[0][2].quiet_offline === true, "编辑保存应携带 quiet_offline:true：" + JSON.stringify(sent1));
+    run(zhBob, 'EXT.form.quiet_offline = false;');
+    await run(zhBob, 'extAct("save")');
+    const sent2 = run(zhBob, "SENT").filter(x => x[0] === "PATCH");
+    ok(sent2.length === 2 && sent2[1][2].quiet_offline === false, "取消勾选后编辑保存应携带 quiet_offline:false：" + JSON.stringify(sent2));
+    // 非外部主机（如共享盘池成员 / SCM）不可显示 quiet_offline 开关
+    const scmHost = OVP.hosts.find(h => h.unsupported && "quiet_offline" in h.unsupported);
+    ok(!!scmHost, "overview_profiles.json 应含带 unsupported.quiet_offline 的非外部主机");
+    const scmDrw = drw(zhBob, `#/ext/${scmHost.id}`);
+    ok(!scmDrw.includes('data-extf="quiet_offline"'), `非外部主机 ${scmHost.id} 编辑抽屉不应显示 quiet_offline 开关`);
+
+    // mac-bob 在线与离线微徽标 / 灰色离线态 / 零红点与零告警断言（中英文）
+    const onlineBobCard = run(zhBob, 'hostCard(D.hosts.find(x => x.id === "mac-bob"), {mode: "custom", where: "custom"})');
+    has(onlineBobCard, ">非常驻<");
+    const onlineBobDrw = drw(zhBob, "#/host-drw/mac-bob");
+    has(onlineBobDrw, ">非常驻<");
+    const offSnap = JSON.parse(JSON.stringify(OVP));
+    const bobOff = offSnap.hosts.find(x => x.id === "mac-bob");
+    Object.assign(bobOff, {error: "Connection refused", worker_up: false, status: null, health: {state: "down", fails: 4, since: offSnap.generated - 300, why: "Connection refused"}});
+    const ZOff = accCtx(offSnap, ADMIN_ME, "#/hosts/custom");
+    ok(run(ZOff, '(() => { const h = D.hosts.find(x => x.id === "mac-bob"); const s = hostState(h, D.generated); return s.code === "down" && s.cls === "b-mute" && s.dot === "var(--faint)" && s.tip.includes("非常驻开机 · 已静默离线告警"); })()'),
+      "mac-bob 离线应为灰色 b-mute + --faint 且悬停说明静默离线告警");
+    ok(run(ZOff, '(() => { const h = D.hosts.find(x => x.id === "mac-bob"); return hostDot(h) === "var(--faint)" && alertsOf(h).length === 0; })()'),
+      "mac-bob 离线不得亮红点或进告警列表");
+    const offCard = run(ZOff, 'hostCard(D.hosts.find(x => x.id === "mac-bob"), {mode: "custom", where: "custom"})');
+    ok(!offCard.includes("color:var(--bad)"), "mac-bob 离线卡片不得渲染红色错误字");
+    has(offCard, "非常驻开机 · 已静默离线告警");
+    const offDrw = drw(ZOff, "#/host-drw/mac-bob");
+    ok(!offDrw.includes("color:var(--bad)"), "mac-bob 离线详情抽屉不得渲染红色错误字");
+    has(offDrw, "非常驻开机 · 已静默离线告警");
+    const EOff = accCtx(offSnap, enMe, "#/hosts/custom");
+    has(run(EOff, 'hostState(D.hosts.find(x => x.id === "mac-bob"), D.generated).tip'), "Intermittent host · offline alerts muted");
+    has(run(EOff, 'hostCard(D.hosts.find(x => x.id === "mac-bob"), {mode: "custom", where: "custom"})'), ">Intermittent<");
   });
 }

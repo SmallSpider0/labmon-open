@@ -1685,8 +1685,7 @@ def is_external_host(h: Mapping[str, Any] | None) -> bool:
     """是否属于可经外部主机接口管理的非 SCM / 非借用 / 非自动接入组员主机（唯一判定）。"""
     if not h or h.get("borrow") or h.get("platform_job") or h.get("platform") or h.get("platform_pool") or h.get("platform_holder"):
         return False
-    c = CP.host_caps(h)
-    return c.source not in ("member", "guest", "ephemeral") and c.platform_ops != "scm" and c.home[0] == "local"
+    return CP.external_host_caps(CP.host_caps(h))
 
 
 def can_share_public_host(h: Mapping[str, Any]) -> bool:

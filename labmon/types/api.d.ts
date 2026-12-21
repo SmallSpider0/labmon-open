@@ -43,6 +43,8 @@ export interface HostMaintenance {
 }
 
 interface HostDisplay {
+  /** 机主或有管理权的管理员可设置。仅独立机静默掉线与恢复，仍记录离线状态。 */
+  quiet_offline?: boolean;
   id: string;
   label: string;
   pool_id?: string | null;

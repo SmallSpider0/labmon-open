@@ -727,6 +727,14 @@ def is_standalone(h: Mapping[str, Any] | None) -> bool:
     return False
 
 
+def host_quiet_offline(h: Mapping[str, Any] | None) -> bool:
+    """仅外部独立机可静默链路提醒，旧快照和未配置主机默认提醒。"""
+    if not h or h.get("quiet_offline") is not True:
+        return False
+    from .users import is_external_host
+    return is_external_host(h)
+
+
 def host_share(h: Mapping[str, Any] | None) -> str:
     """主机的共享分类（唯一实现）：pool（可入池）/ borrow（仅手动借用）/ private（仅自用）。
     缺省：SCM 集群共享盘且允许普通用户（share_host）的为 pool，其余（独立主机、外平台、自有机、本机回环）强制缺省 private。"""
@@ -876,7 +884,7 @@ def host_defaults(h: dict) -> dict:
     for k, pos in (("disk_warn_gb", False), ("disk_stop_gb", False), ("disk_quota_gb", True),
                    ("cpu_quota", True), ("mem_quota_gb", True), ("vram_quota_gb", True), ("mps_vram_gb", True)):
         _check_num(hid, k, h.get(k), positive=pos)
-    for k in ("allow_outside_root", "allow_shared_gpu"):
+    for k in ("allow_outside_root", "allow_shared_gpu", "quiet_offline"):
         if k in h and h[k] is not None and not isinstance(h[k], bool):
             raise ConfigError(f"主机 {hid} 的 {k} 要写 true 或 false，写的是 {h[k]!r}")
     if "owner" in h and h["owner"] is not None and (not isinstance(h["owner"], str) or not h["owner"].strip()):
@@ -919,6 +927,7 @@ def host_defaults(h: dict) -> dict:
     h["transport"] = tr
     h["platform_kind"] = pk
     h["standalone"] = standalone
+    h["quiet_offline"] = host_quiet_offline(h)
     h["share"] = sh
     h["ssh_key"] = sk
     if tr == "agent" and not h.get("worker"):
@@ -2804,6 +2813,8 @@ def _merge_host(base: dict, proj: dict) -> dict:
         for field in ("storage", "storage_id", "read_storage", "standalone", "data_root", "worker_home", "shared"):
             if field in proj:
                 raise ConfigError(f"主机 {base['id']} 的 {field} 已由存储域确定，请在 hosts.toml 中配置")
+    if "quiet_offline" in proj:
+        raise ConfigError("quiet_offline 只能在 hosts.toml 中配置")
     h = {**base, **proj}
     if "local_dir" in proj:
         try:

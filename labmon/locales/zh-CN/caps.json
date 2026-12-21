@@ -58,6 +58,7 @@
   "unsup_pool_join_agent": "出站 Agent 主机不可加入共有算力池",
   "unsup_pool_join_local": "本机盘主机不共享集群目录，不可加入共有算力池",
   "unsup_pool_join_member": "组员本人自动接入主机不可直接加入共有算力池，需先由管理员登记为常驻主机",
+  "unsup_quiet_offline": "仅独立外部主机支持离线静默",
   "unsup_pool_join_guest": "借来的主机不可加入共有算力池（同共享盘下会自动代领借用项目的池清单）",
   "unsup_pool_join_swap": "换人借用的主机不可加入共有算力池",
   "unsup_pause": "临时实例按时计费且未运行 worker，不支持暂停/优先临时指令（可直接停止实例）",

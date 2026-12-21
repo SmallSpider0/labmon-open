@@ -3331,7 +3331,7 @@ module.exports = function register(ctx) {
     has(hHome, "复制给 AI 自动接入本机", "应展示复制给 AI 自动接入本机主按钮");
     has(hHome, 'data-drw="#/ext/new"', "应提供直达接入主机抽屉链接");
     has(hHome, 'data-personal-hint-dismiss="home"', "应提供暂不提醒关闭按钮");
-    has(hHome, "目标机器是我的个人电脑", "复制提示词应复用 aiOnboardPrompt personal 场景");
+    has(hHome, "目标机器是我的自用日常机", "复制提示词应复用 aiOnboardPrompt personal 场景");
     const alIdx = hHome.indexOf('id="home-alerts"'), hintIdx = hHome.indexOf('data-personal-host-hint="home"');
     if (alIdx >= 0) ok(alIdx < hintIdx, "轻量建议条严禁抢占高优先告警位");
 

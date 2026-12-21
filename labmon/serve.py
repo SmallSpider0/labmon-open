@@ -1980,8 +1980,9 @@ class Handler(BaseHTTPRequestHandler):
         # 外部主机双入口（#114/#479）：管理员走 can_ops，且与普通用户一样经 need_external_host 拦截他人私有机
         if who.role == "admin" and not U.can_ops(who, self.entry):
             raise U.Denied(403, "管理员操作外部主机需在内网入口或开启公网平台操作（命令行需 admin 令牌）")
-        m = EXT_HOST_PATH.fullmatch(path) or EXT_HOST_ACT.fullmatch(path)
-        if m:
+        # 新增路由没有捕获组，其余外部主机路由的第一组均为主机 id。
+        m = r.path.fullmatch(path)
+        if m and m.lastindex:
             U.need_external_host(who, unquote(m[1]))
         return True
 
@@ -3916,7 +3917,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _edit_external_req(self, path: str, who: U.Ident) -> bool:
         """外部主机修改唯一入口（PUT / PATCH /api/hosts/external/<id> 共用，#481）。"""
-        em = EXT_HOST_PATH.fullmatch(path)
+        em = EXT_HOST_EDIT.fullmatch(path)
         if not em:
             return False
         body = self._body()
@@ -5741,6 +5742,7 @@ PROJECT_CONFIG_PATH = re.compile(r"/api/project/([^/]+)/config")
 PROJECT_READ_PATH = re.compile(r"/api/project/([^/]+)/(status|disk|records)")   # 实验会话的只读命令（#52）：labmon status、disk、records
 PROJECT_CHECK_PATH = re.compile(r"/api/project/([^/]+)/check")                  # 项目配置体检（#162）：POST
 PROJECT_ACK_NO_WORK_PATH = re.compile(r"/api/project/([^/]+)/ack-no-work")      # 确认收起已升级的 no_work:* 完工提醒：POST
+EXT_HOST_EDIT = re.compile(r"/api/hosts/(?:external/)?([^/]+)")  # PATCH 两种路径共用鉴权与写入
 EXT_HOST_PATH = re.compile(r"/api/hosts/external/([^/]+)")                      # 外部主机改/删（#114）：PUT / DELETE
 EXT_HOST_ACT = re.compile(r"/api/hosts/external/([^/]+)/(test|key|token)")      # 外部主机测试/密钥/Agent令牌（#114、#402）：POST
 EPHEMERAL_STOP_PATH = re.compile(r"/api/ephemeral/([^/]+)/stop")                # 临时主机心跳单向远程安全停止（#288）：POST
@@ -5955,9 +5957,9 @@ ROUTES = [
     _R("POST", r"/api/queue/kill", "project", own="queue", handler="_api_queue_kill"),
     _R("POST", r"/api/queue/retry", "project", own="queue", handler="_api_queue_retry"),
     _R("GET", r"/api/hosts/external/candidates", "read", handler="_get_external_candidates"),              # 外部主机共享/授权候选账号只读脱敏列表（#481，普通用户与管理员共用）
-    _R("POST", r"/api/hosts/external", "project", own="ext_host", handler="_api_hosts_external_add"),     # 外部主机双入口（#114）：管理员走 can_ops，普通用户限本人私有（上限 3 台）
+    _R("POST", r"/api/hosts(?:/external)?", "project", own="ext_host", handler="_api_hosts_external_add"),     # 外部主机双入口（#114）：管理员走 can_ops，普通用户限本人私有（上限 3 台）
     _R("PUT", EXT_HOST_PATH.pattern, "project", own="ext_host", handler="_put_external_host"),
-    _R("PATCH", EXT_HOST_PATH.pattern, "project", own="ext_host", handler="_patch_external_host"),
+    _R("PATCH", EXT_HOST_EDIT.pattern, "project", own="ext_host", handler="_patch_external_host"),
     _R("DELETE", EXT_HOST_PATH.pattern, "project", own="ext_host", handler="_delete_external_host"),
     _R("POST", EXT_HOST_ACT.pattern, "project", own="ext_host", handler="_api_hosts_external_act"),
     _R("POST", r"/api/override/target-(pause|resume)", "admin", admin=True, lan=True, handler="_api_target_override"),

@@ -1175,7 +1175,7 @@ function clientInstallCmd(base, os = "unix", opts = {}) {
   if (ca) cmd += ` --ca-file "${ca}"`;
   return cmd;
 }
-// 接入主机 AI 提示词选项定义（#690 U3b、#754）：精简为「个人电脑 / 外部服务器（临时租借 | 固定服务器）」，全站唯一真相源
+// 接入主机 AI 提示词选项定义（#690 U3b、#754、#1542）：按使用习惯分为「自用日常机 / 专用外部机（临时租借 | 固定服务器）」，全站唯一真相源
 const AI_HOST_GROUPS = [
   {id: "personal", get label() { return t("onboard.host_group_personal"); }},
   {id: "server", get label() { return t("onboard.host_group_server"); }},
@@ -1854,6 +1854,7 @@ function extDefaultForm(h = null) {
     mem_quota_gb: h?.mem_quota_gb != null ? String(h.mem_quota_gb) : "",
     vram_quota_gb: h?.vram_quota_gb != null ? String(h.vram_quota_gb) : "",
     mps_vram_gb: h?.mps_vram_gb != null ? String(h.mps_vram_gb) : "",
+    quiet_offline: !!h?.quiet_offline,
     allow_shared_gpu: !!h?.allow_shared_gpu,
     allow_outside_root: !!h?.allow_outside_root,
   };
@@ -2074,7 +2075,7 @@ function extInput(el, ev) {
   }
   EXT.formTouched = true;
   EXT.form[k] = el.type === "checkbox" ? !!el.checked : el.value;
-  if (ev === "change" && (k === "ssh_key" || k === "platform_kind" || k === "transport" || k === "allow_shared_gpu" || k === "allow_outside_root" || k === "data_root")) render(false);
+  if (ev === "change" && (k === "ssh_key" || k === "platform_kind" || k === "transport" || k === "quiet_offline" || k === "allow_shared_gpu" || k === "allow_outside_root" || k === "data_root")) render(false);
 }
 async function extAct(act, d = {}) {
   if (!EXT || EXT.busy) return;
@@ -2151,6 +2152,8 @@ async function extAct(act, d = {}) {
       }
     }
     const isAg = f.transport === "agent";
+    const snapH = !st.isNew ? (D.hosts || []).find(x => x.id === st.id) : null;
+    const canQuietOffline = st.isNew || !snapH || hostSupports(snapH, "quiet_offline").ok;
     const isPub = !!ME?.admin && f.host_mode === "public";
     const ownerVal = ME?.admin ? (isPub ? "" : (f.owner || ME.name || "").trim()) : (ME?.name || "");
     if (ME?.admin && !isPub && !ownerVal) {
@@ -2181,6 +2184,7 @@ async function extAct(act, d = {}) {
       mem_quota_gb: f.mem_quota_gb === "" ? null : Number(f.mem_quota_gb),
       vram_quota_gb: f.vram_quota_gb === "" ? null : Number(f.vram_quota_gb),
       mps_vram_gb: f.mps_vram_gb === "" ? null : Number(f.mps_vram_gb),
+      ...(canQuietOffline ? {quiet_offline: !!f.quiet_offline} : {}),
       allow_shared_gpu: !!f.allow_shared_gpu,
       allow_outside_root: !!f.allow_outside_root,
     };
@@ -2472,6 +2476,8 @@ function extHostDrawer(id, mode = "") {
   const st = EXT, f = st.form, isAg = f.transport === "agent", dis = st.busy || st.loading ? "disabled" : "";
   const isShareMode = st.mode === "share" && !st.isNew && f.host_mode === "personal";
   const can = LIVE && ME && (ME.admin ? canOps() : ME.write);
+  const snapH = !st.isNew ? (D.hosts || []).find(x => x.id === st.id) : null;
+  const canQuietOffline = st.isNew || !snapH || hostSupports(snapH, "quiet_offline").ok;
   const isPersonal = !ME?.admin || f.host_mode === "personal";
   const effOwner = isPersonal ? (f.owner || ME?.name || "") : "";
   const inp = (k, label, ph = "", extra = "", cls = "") => `<label${cls ? ` class="${cls}"` : ""}>${label}<input class="ain" data-extf="${k}" value="${esc(f[k] ?? "")}" placeholder="${esc(ph)}" autocomplete="off" ${extra} ${dis}></label>`;
@@ -2535,6 +2541,7 @@ function extHostDrawer(id, mode = "") {
         <button type="button" role="radio" aria-checked="${f.platform_kind === "none"}" class="${f.platform_kind === "none" ? "on" : ""}" data-extseg="platform_kind" data-val="none" ${dis}>${esc(t("member.acct_ext_pk_none"))}</button>
       </div><div class="sm mut">${esc(t(f.platform_kind === "other" ? "member.acct_ext_pk_other_desc" : "member.acct_ext_pk_none_desc"))}</div></div>
       ${f.platform_kind === "other" ? inp("lease_until", t("member.acct_ext_f_lease"), "2026-12-01 18:00", "", "ext-span") : ""}
+      ${canQuietOffline ? `<div class="field ext-span"><label class="pop-ck"><input type="checkbox" data-extf="quiet_offline" ${f.quiet_offline ? "checked" : ""} ${dis}> <span>${esc(t("member.acct_ext_quiet_lbl"))}</span></label><div class="sm mut">${esc(t("member.acct_ext_quiet_desc"))}</div></div>` : ""}
       ${isAg ? "" : `${inp("ssh", t(ME?.admin ? "member.acct_ext_f_ssh_adm" : "member.acct_ext_f_ssh_user"), "ubuntu@203.0.113.10")}
       ${inp("port", t("member.acct_ext_f_port"), "22", 'type="number" min="1" max="65535"')}
       ${ME?.admin ? `<div class="field ext-span"><span>${esc(t("member.acct_ext_f_key"))}</span><div class="seg form-seg" role="radiogroup" aria-label="${esc(t("member.acct_ext_f_key"))}">

@@ -610,6 +610,7 @@ function alertsOf(h) {
   const maintOff = !!(maintSt && HOST_MAINT_OFFLINE_STATES.has(maintSt.state));
   if (h.platform_fault || hl.state === "lan") {}                     // 本机不在内网：不是这台的问题，页顶统一说
   else if (hl.state === "renew" || (h.error && hostOpLabel(h)) || maintOff) {}  // 在途平台操作或主机维护执行/重启期间连不上是预期的，不报掉线告警
+  else if (h.quiet_offline && (hl.state === "down" || h.error)) {}  // 仅静默链路异常，继续检查磁盘等告警
   else if (hl.state === "down") add("user", t("common.core_al_down", {host: h.label, dur: dur(D.generated - hl.since), why: hl.why}));
   else if (h.error) add("user", t("common.core_al_err", {host: h.label, err: h.error}));
   else if (h.status_error) add("user", t("common.core_al_status_err", {host: h.label, err: h.status_error}));
