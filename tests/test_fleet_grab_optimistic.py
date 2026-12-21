@@ -162,7 +162,7 @@ class OptimisticGrabTest(SmallTest):
         task = self._poll()
         self.assertEqual(task["status"], "needs_reconcile")
         self.assertTrue(task["attempt"]["submit_sent"])
-        self.assertFalse(FO._is_grab_capacity_refusal("insufficient permissions"))
+        self.assertFalse(FO._is_capacity_refusal("insufficient permissions"))
 
     def test_grab_drain_does_not_create_renewal_or_replace_existing_one(self):
         end = self.now + 6 * 86400
