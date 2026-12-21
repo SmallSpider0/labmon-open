@@ -52,6 +52,7 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "pool_timeline": ("overview_pool_timeline", "project_shared", "records", "project_events"),     # #1081：总览共享清单时间线（物理行池预计、池待领泳道、去重队列数与受阻提示）
          "pool_backlog": ("overview_pool_backlog", "project_shared", "records", "project_events"),     # #1253：大积压共有算力池（260+ 多成员短任务 + 高排位 4 卡独占晚开跑任务，时间线视窗流式加载 + 等待表分页加载更多）
          "grab": ("overview_grab", "project", "records", "project_events"),     # #1098：目标池自动抢卡抽屉、待善后双机并存、熔断与卡片标记预览
+         "recover": ("overview_recover", "project", "records", "project_events"),     # #1509：平台故障自动拉起 15s 侦测、满卡守候、保底回迁与独立策略抽屉预览
          "merge": ("overview_merge", "project", "records", "project_events"),     # #1508：同物理节点多台单卡合并多卡抽屉预览
          "colab": ("overview_colab", "project_ephemeral", "records", "project_events"),     # #1173：统一 Colab 独立页（单人/3人多人池、趋势过滤、离池Drive残留、尾日志抽屉）预览
          "colab_invite": ("overview_colab_invite", "project_ephemeral", "records", "project_events"),     # #1216：Colab 邀请确认、接受填邮箱、三分区成员管理与分级 Drive 共享预览
@@ -627,6 +628,12 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         fdir = out / "fleet"
         fdir.mkdir(parents=True, exist_ok=True)
         (fdir / "grab.json").write_text(json.dumps(gv, ensure_ascii=False), encoding="utf-8")
+        rv = ((snap.get("fleet") or {}).get("ops") or {}).get("recover_view")
+        if rv is None:
+            ar = ((snap.get("fleet") or {}).get("ops") or {}).get("auto_recover") or {}
+            rv = {"enabled": bool(ar.get("enabled")), "fault_recheck_s": int(ar.get("fault_recheck_s") or 15),
+                  "server_time": snap.get("generated") or S.NOW, "progress": dict(ar.get("progress") or {}), "policies": {}}
+        (fdir / "recover.json").write_text(json.dumps(rv, ensure_ascii=False), encoding="utf-8")
     fill = (lambda f: f.write_text(C.fill(f.read_text(encoding="utf-8"), "ME", me), encoding="utf-8")) if me else (lambda f: None)
     C.write_page("overview.html", snap, out / "index.html", title="调度总览")
     fill(out / "index.html")
@@ -1074,8 +1081,59 @@ class Handler(SimpleHTTPRequestHandler):
                 return
         super().do_GET()
 
+    def _post_recover_settings(self, req: dict) -> None:
+        rec_path = Path(self.translate_path(self.prefix + "/fleet/recover.json"))
+        if not rec_path.is_file():
+            return self._send_json(404, {"error": "离线预览未初始化故障恢复策略"})
+        data = json.loads(rec_path.read_text(encoding="utf-8"))
+        sid = str(req.get("sid") or "").strip()
+        enabled = req.get("enabled")
+        if not sid or not isinstance(enabled, bool):
+            return self._send_json(400, {"error": "sid 与布尔 enabled 必填"})
+        policies = data.setdefault("policies", {})
+        cur = policies.get(sid)
+        if not isinstance(cur, dict):
+            return self._send_json(404, {"error": f"未找到主机 {sid} 的策略"})
+        t1 = (cur.get("targets") or [{}])[0]
+        primary_pool = str(t1.get("pool") or "")
+        if not enabled:
+            policies[sid] = {"enabled": False, "wait_s": int(cur.get("wait_s") if cur.get("wait_s") is not None else 180),
+                             "force_ack": False, "targets": [t1]}
+        else:
+            raw_fb = req.get("fallback_targets")
+            if not isinstance(raw_fb, list) or not (1 <= len(raw_fb) <= 4):
+                return self._send_json(400, {"error": "启用回退时须传 1–4 档备选池"})
+            seen = {primary_pool} if primary_pool else set()
+            fb = []
+            for item in raw_fb:
+                if not isinstance(item, dict):
+                    return self._send_json(400, {"error": "备选档位格式无效"})
+                pool = str(item.get("pool") or "").strip()
+                spec = str(item.get("spec") or "").strip()
+                if not pool or pool in seen:
+                    return self._send_json(400, {"error": f"备选池无效或重复：{pool}"})
+                seen.add(pool)
+                fb.append({"pool": pool, "spec": spec})
+            wait_s = req.get("wait_s", 180)
+            if isinstance(wait_s, bool) or not isinstance(wait_s, int) or not (0 <= wait_s <= 1800):
+                return self._send_json(400, {"error": "wait_s 须为 0–1800 的整数"})
+            force_ack = req.get("force_ack", False)
+            if not isinstance(force_ack, bool):
+                return self._send_json(400, {"error": "force_ack 须为布尔值"})
+            policies[sid] = {"enabled": True, "wait_s": wait_s, "force_ack": force_ack, "targets": [t1, *fb]}
+        rec_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        return self._send_json(200, data)
+
     def do_POST(self):
         u = urlsplit(self.path)
+        if u.path == self.prefix + "/fleet/recover/settings":
+            n = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(n) if n > 0 else b"{}"
+            try:
+                req = json.loads(raw.decode("utf-8") or "{}")
+            except ValueError:
+                req = {}
+            return self._post_recover_settings(req if isinstance(req, dict) else {})
         if u.path != self.prefix + "/fleet/merge/preview":
             self.send_response(501)
             self.end_headers()

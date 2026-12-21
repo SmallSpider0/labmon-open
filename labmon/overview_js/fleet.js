@@ -320,6 +320,11 @@ function mergeSrvMenuItem(x) {
   if (!canOps() || !x || typeof mergeCandidatesForSrv !== "function" || !mergeCandidatesForSrv(x)) return null;
   return {label: t("admin.fleet_merge_btn"), ico: "sliders", disabled: !!fops().op?.active, drw: DH.merge("srv:" + x.id), tip: t("admin.fleet_merge_menu_tip")};
 }
+function recoverSrvMenuItem(x) {
+  if (!canOps() || !x) return null;
+  if (!recoverFallbackEligible(x).ok && !recoverPolicyOf(x.id)?.enabled && !recoverProgressOf(x.id)) return null;
+  return {label: t("admin.rec_menu_open"), ico: "shield", drw: DH.recover(x.id), tip: t("admin.rec_menu_tip")};
+}
 // 服务器详情抽屉概况底栏（#1109 收敛为单排 ≤3 个一级位 + popMenu「更多 ▾」；危险操作与故障待修保持原二次确认浮窗）
 function srvBtns(x) {
   if (!canOps()) return opsNote();
@@ -341,7 +346,7 @@ function srvBtns(x) {
   };
   const offSub = {open: popIs("off", x.id), keep: false, body: () => offAsk(x), go: () => offGo(x)};
   const faultItem = platformFaultItem(x), faultSub = platformFaultSubPop(x);
-  const exemptItems = [...skipExemptionItems(x), faultItem].filter(Boolean);
+  const exemptItems = [...skipExemptionItems(x), recoverSrvMenuItem(x), faultItem].filter(Boolean);
   const grabItem = grabSrvMenuItem(x), mergeItem = mergeSrvMenuItem(x);
 
   if (isManagedScmSrv(x)) {
@@ -479,6 +484,7 @@ function fleetCard(x) {
   const lease = !x.lease_end ? "" : `<span ${tip(t("admin.fleet_lease_exp_tip", {ts: ts(x.lease_end)}))}>${leaseHtml(x.lease_end, t("common.exp_lease_pre"))}</span>`;
   const arBlk = !(selfView || (LIVE && ME && !ME.admin)) ? renewAlertMeta(hostForSrv(x), x).note : "";
   const rcNote = !selfView ? autoRecoverStatusText(x) : "";
+  const rcProg = !selfView ? recoverProgressBar(x, {compact: true}) : "";
   const U = fUtil(x), nh = holdCount(x.holder), h = DH.srv(x.id), mixKa = fleetMixedKaNote(gs, x.state);
   const addr = `${fNode(x.ssh)}:${x.port}`;
   const num = `<div class="fc-gpu">${fleetGpuTiles(gs, x.state)}
@@ -490,7 +496,7 @@ function fleetCard(x) {
       <div class="fc-st">${fBusy(x) || fBadge(x)}</div>${icon("chev")}</div>
     ${num}<div class="fc-what sm">${fWhat(x)}</div>
     ${arBlk ? `<div class="fc-ar sm" ${tip(arBlk)}>${esc(arBlk)}</div>` : ""}
-    ${rcNote ? `<div class="fc-ar sm" ${tip(rcNote)}>${esc(rcNote)}</div>` : ""}
+    ${rcProg || (rcNote ? `<div class="fc-ar sm" ${tip(rcNote)}>${esc(rcNote)}</div>` : "")}
     <div class="fc-hs">${hourStrip(x, false)}</div>
     <div class="fc-ft sm">${lease}${shownTags.join("")}</div></div>`;
 }
@@ -1636,6 +1642,7 @@ async function probeNow(id) {
 /* ---------- 详情抽屉：桌面从右侧滑出、窄屏从底部升起，背后的卡片墙不动。地址写在 hash 里
    （#/hosts/scm/srv/<id>、#/people/<名字>、#/hosts/scm/new/<池>、#/hosts/scm/auto、#/hosts/scm/renew，不记历史），Esc、点空白处、右上角 × 都能关 ---------- */
 const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n => "#/people/" + encodeURIComponent(n), new: p => "#/hosts/scm/new/" + encodeURIComponent(p), auto: () => "#/hosts/scm/auto",
+  recover: id => "#/hosts/scm/recover/" + encodeURIComponent(id),
   grab: (sub = "") => "#/hosts/scm/grab" + (sub ? "/" + encodeURIComponent(sub) : ""),
   renew: (id = "") => "#/hosts/scm/renew" + (id ? "/" + encodeURIComponent(id) : ""),
   merge: (sub = "") => "#/hosts/scm/merge" + (sub ? "/" + encodeURIComponent(sub) : ""),
@@ -1670,6 +1677,7 @@ function dBackLabel(hash) {
   if (d.k === "host") return D.hosts.find(x => x.id === d.id)?.label || d.id;
   if (d.k === "srv") return srvById(d.id)?.holder || d.id;
   if (d.k === "auto") return t("member.sh_db_auto");
+  if (d.k === "recover") return t("admin.rec_drw_title");
   if (d.k === "grab") return t("common.auto_grab");
   if (d.k === "renew") return t("member.sh_db_renew");
   if (d.k === "merge") return t("admin.fleet_merge_title");
@@ -2121,10 +2129,15 @@ function srvDrawer(id) {
   const e = selfView ? {} : fops().boot?.[id] || {}, wk = x.guard?.status === "worker";
   const arBlk = !selfView ? renewAlertMeta(hostForSrv(x), x).note : "";
   const rcNote = !selfView ? autoRecoverStatusText(x) : "";
+  const rcProg = !selfView ? recoverProgressBar(x) : "";
   const srvSk = [skipBadge(x), skipRecoverBadge(x)].filter(Boolean).join(" ");
   kv.push([esc(t("common.exp_lease_pre")), (x.lease_end ? `${leaseHtml(x.lease_end)} <span class="mut">${esc(t("admin.fleet_lease_exp_tip", {ts: ts(x.lease_end)}))}</span>` : "—") + (srvSk ? " " + srvSk : "")]);
   if (arBlk) kv.push([esc(t("admin.fleet_drw_k_auto_renew")), `<span style="color:var(--warn)">${esc(arBlk)}</span>`]);
-  if (rcNote) kv.push([esc(t("admin.fleet_drw_k_auto_recover")), `<span style="color:var(--warn)">${esc(rcNote)}</span>`]);
+  if (rcProg) kv.push([esc(t("admin.fleet_drw_k_auto_recover")), rcProg]);
+  else if (rcNote) kv.push([esc(t("admin.fleet_drw_k_auto_recover")), `<span style="color:var(--warn)">${esc(rcNote)}</span>`]);
+  if (!selfView) {
+    kv.push([esc(t("admin.rec_drw_k_policy")), `${esc(recoverPolicySummary(x.id))} <a class="lnk" href="${esc(DH.recover(x.id))}" data-drw="${esc(DH.recover(x.id))}">${esc(t("admin.rec_drw_btn"))}</a>`]);
+  }
   const grbInfo = !selfView ? grabTaskForSrv(x.id) : null;
   if (grbInfo) {
     const gst = GRAB_STATUS[grbInfo.status] || {label: grbInfo.status, cls: "b-mute"};

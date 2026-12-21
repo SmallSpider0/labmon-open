@@ -1539,6 +1539,7 @@ function checkUiPlainLanguage(ctx) {
       ["overview_colab_guard.json", ["#/colab", "#/colab/grab/colab%3Arescue", "#/colab/grab/colab%3Amemberoff"]],
       ["overview_colab_invite.json", ["#/", "#/colab", "#/colab/edit/colab%3Aboss", "#/me"]],
       ["overview_grab.json", ["#/hosts/scm", "#/hosts/scm/grab", "#/hosts/scm/grab/srv%3Asrv-g"]],
+      ["overview_recover.json", ["#/hosts/scm", "#/hosts/scm/recover/srv-e", "#/hosts/scm/grab/task%3Ag_up10"]],
       ["overview_profiles.json", ["#/", "#/hosts", "#/hosts/custom"]],
     ]) {
       const C = ovCtx(J(file), RR, routes[0]);

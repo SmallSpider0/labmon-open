@@ -1142,6 +1142,7 @@
   "htip_t_scm_ops": "「与平台核对」会做什么",
   "htip_t_scm_borrow": "借用组内服务器怎么用、怎么还",
   "htip_t_scm_auto": "自动运维的触发条件与安全边界",
+  "htip_t_scm_recover": "等待原池阈值与保底回迁",
   "htip_t_scm_grab": "目标池自动抢卡怎么工作",
   "htip_t_host_maint": "主机优雅维护",
   "htip_t_acc_tokens": "访问令牌什么时候需要手动创建",
