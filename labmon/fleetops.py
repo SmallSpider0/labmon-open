@@ -150,7 +150,7 @@ FAULT_RECHECK_S = FG.MIN_INTERVAL_S
 FAULT_RECHECK_MAX_PER_TICK = 8   # 单轮对已标 platform_fault 主机最多轻检台数（#1096）
 RECOVER_RETRY_DELAYS_S = (120, 300, 600)                # 提交前瞬态错误有限次退避：2m → 5m → 10m（#1096）
 SYNC_UNLISTED_DETAIL_LIMIT = 20                         # 单次核对最多只读补查未登记作业详情条数（防极端情况连刷，#1100）
-RECOVER_WAIT_POOL_DELAYS_S = (FAULT_RECHECK_S, 30, 60)
+RECOVER_WAIT_POOL_DELAYS_S = (FAULT_RECHECK_S,)
 RECOVER_FALLBACK_S = 180
 OP_GRACE_S = 240                 # 平台操作刚收尾或中途已发停/提请求后的交接宽限窗（4 分钟，覆盖容器重启与首次采集交接，#1150）
 FAST_STOP_POLL_S = 1.0           # 续租/换人/换节点停旧确认的高频单作业轮询间隔（秒，仅用于 stop_job，#1507）
@@ -4814,32 +4814,37 @@ def _old_job(r: _Run, cli: P.Client, kind: str, old: dict, ack: Container[str], 
     boot_rec = boot().get(oid) if oid else None
     roles_by_id: dict[str, list[dict]] = {}
     inv = P.job_inventory(cli, task_name=old["job"], pool_name=old["pool"], max_pages=2, human=r.human, pool_fallback=True)
-    active = [j for j in inv.exact(task_name=old["job"], pool_name=old["pool"]) if _job_active(j)]
+    mine_off = kind == "off" and old.get("mine")
+    exact = inv.exact(task_name=old["job"], pool_name=old["pool"])
+    active = [j for j in exact if _job_active(j)]
     if active:
         oj, roles, why, _ = _match_job(cli, active, old, r.human, roles_by_id=roles_by_id)
         if oj is not None:
+            if mine_off and _roles_state(roles)[0] == "terminal":
+                raise P.PlatformError(i18n.t("admin.fleet_off_conflict"))
             return oj, roles, st
         if inv.history_complete:
             raise P.PlatformError(f"{why}；什么都没动")
-    known_id, id_bound, _ = _bound_known_id(old, boot_rec)
+    known_id, id_bound, conflict = _bound_known_id(old, boot_rec)
+    if mine_off and conflict:
+        raise P.PlatformError(i18n.t("admin.fleet_off_conflict"))
+    terminal = False
     if known_id is not None and id_bound:
         ev = _job_evidence(cli, old, boot_rec=boot_rec, inventory=inv, roles_by_id=roles_by_id, human=r.human)
         if ev.state == "active" and ev.identity_ok and ev.row is not None:
+            if mine_off and _row_confirmed_stopped(ev.row):
+                raise P.PlatformError(i18n.t("admin.fleet_off_conflict"))
             if P.roles_port_ok(ev.roles, old["port"]):
                 return ev.row, ev.roles, st
             raise P.PlatformError(f"作业 {ev.job_id} 未核实端口映射 22→{old['port']}，拒绝停机；什么都没动")
-        if ev.state == "terminal" and ev.identity_ok:
-            if kind == "off" and st == "down" and not old.get("mine"):
-                return None, [], st
-            raise P.PlatformError(f"平台上没有运行中的 {old['job']}（{old['pool']}）；什么都没动"
-                                  + ("：连不上的服务器先点「关机」（平台上已没有它的作业时直接删掉登记），再在这个池点「+ 开新的」" if st == "down" and kind in ("swap", "move") else ""))
+        terminal = ev.state == "terminal" and ev.identity_ok
         if ev.source in ("conflict", "roles_unknown"):
             raise P.PlatformError(f"{ev.reason}；什么都没动")
     if not inv.history_complete:
         raise _TruncatedJobs(old["job"])
-    if any(_row_status_ambiguous(x) for x in inv.exact(task_name=old["job"], pool_name=old["pool"])):
+    if not terminal and any(_row_status_ambiguous(x) for x in exact):
         raise P.PlatformError(f"{old['job']} 存在未知或状态证据不足的列表行，暂缓判定已停；什么都没动")
-    if kind == "off" and st == "down" and not old.get("mine"):
+    if kind == "off" and st == "down":
         return None, [], st
     raise P.PlatformError(f"平台上没有运行中的 {old['job']}（{old['pool']}）；什么都没动"
                           + ("：连不上的服务器先点「关机」（平台上已没有它的作业时直接删掉登记），再在这个池点「+ 开新的」" if st == "down" and kind in ("swap", "move") else ""))
@@ -4935,7 +4940,10 @@ def _mark_off(hosts: dict, old: dict, oj: dict | None, t1: float, *, drop: bool 
         handoff_registered_fallbacks([old])
         if old.get("mine"):
             hosts["return_mine"](sid)
-    _clear_host_probe_cache(sid)
+        if drop:
+            _forget_id(sid)
+        else:
+            _clear_host_probe_cache(sid)
     F._event("fleet_off", sid, f"{old['holder']}（{sid}）关机：" + (f"{_created(oj)} 创建的作业已停" if oj else "平台上已没有它的作业")
              + ("，自用主机已标成归还" if old.get("mine") else "，已从清单删掉登记" if drop else ""), t1, old["holder"])
 
@@ -4953,7 +4961,7 @@ def _drop(hosts: dict, s: dict, rec: dict, oj: dict | None = None) -> None:
 
 
 def _forget_id(sid: str) -> None:
-    """这台从清单删掉了（关机删登记、换人换节点换了 id）：本机按它的 id 记的平台操作状态一并去掉——自动续租与自动拉起的豁免、熔断、提醒与冷却，
+    """这台已归还或从清单删掉了（关机删登记、换人换节点换了 id）：本机按它的 id 记的平台操作状态一并去掉——自动续租与自动拉起的豁免、熔断、提醒与冷却，
     预备续租的进度（renew.json），上次平台核对里这台的 stopped 与提示（_clear_stopped，#640）。之后同一个 id 开回来（可能是别人、新作业）从头算，不沿用上一台的「本期不续」「不自动拉起」「预备续租」（#632）。
     使用记录（hours、series）、事件与审计不动；共享盘上这台目录下的临时指令与队列在开回来时清（run_swap 按 conn["reused"]）。"""
     def forget(d: dict) -> None:
@@ -5196,9 +5204,9 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
         if old:
             oj, roles, st = _old_job(r, cli, kind, old, ack, probe, probe_mine)
             if oj is None:
-                r.step(f"连不上，平台上也没有运行中的 {old['job']}（{old['pool']}）")
+                r.step(f"{old['job']} ({old['pool']}) · {i18n.t('admin.fleet_off_absent')}")
                 _mark_off(hosts, old, None, time.time() if t is None else t)
-                r.done("平台上已没有它的作业，已从清单删掉登记")
+                r.done(i18n.t("admin.fleet_off_returned" if old.get("mine") else "admin.fleet_off_removed"))
                 return
             notes.append(f"{old['holder']}：{_created(oj)} 创建，现在{F.NAMES.get(st, '没探到')}")
         to_me = False
@@ -7140,6 +7148,15 @@ def recover_view(cfg: dict | None = None, *, t: float | None = None) -> dict:
             "server_time": now, "policies": policies, "progress": progress}
 
 
+def _pending_recover_ids(ar: dict, *, include_preflight: bool = False) -> set[str]:
+    """定时唤醒和抢卡让路共用，冷却只控制查询时间，不解除原池优先权。"""
+    pending = (ar["platform_fault"].keys() | ar["retry"].keys()) - ar["tried"].keys()
+    if include_preflight:
+        # 重启后未提交的准备记录由恢复巡检回收，在此之前普通单仍需让路。
+        pending.update(sid for sid, tr in ar["tried"].items() if _unsent_preflight(tr))
+    return pending - ar["skip"].keys() - ar["paused"].keys()
+
+
 def next_recover_due_at(now: float) -> float | None:
     """只唤醒故障和退避中的主机。普通失联仍随全站采集核对。"""
     ar = auto_recover_state()
@@ -7147,7 +7164,7 @@ def next_recover_due_at(now: float) -> float | None:
         return now
     if _recover_risks(ar) and ar["lease_owner"] != LS.ident():
         return now
-    pending = (ar["platform_fault"].keys() | ar["retry"].keys()) - ar["skip"].keys() - ar["tried"].keys() - ar["paused"].keys()
+    pending = _pending_recover_ids(ar)
     if not pending:
         return None
     cfg = F.conf()
@@ -7585,7 +7602,7 @@ def _unmark_recover_try(sid: str) -> None:
 def _record_recover_backoff(sid: str, since: int | None, now: float, *,
                             kind: Literal["transient", "pool_full"],
                             reason: str) -> tuple[bool, int, int, int, int]:
-    """瞬态错误有限退避。满卡降频至每分钟一次，持续守候。"""
+    """瞬态错误有限退避。满卡按故障复查间隔持续守候。"""
     ts = round(now)
     delays = RECOVER_WAIT_POOL_DELAYS_S if kind == "pool_full" else RECOVER_RETRY_DELAYS_S
     max_att = len(delays)
@@ -7826,6 +7843,44 @@ def _mark_recover_checked(sid: str, now: float) -> None:
     F.edit_state("auto_recover.json", lambda d: d.setdefault("checked", {}).__setitem__(sid, ts))
 
 
+def _recover_slots(slots: list[dict], grab: dict) -> Iterator[dict]:
+    """保底接管后由回迁单管理原机，不再同时为原机排一次原地拉起。"""
+    reserved = {x["recovery"]["sid"] for x in grab["tasks"] if x.get("recovery") and x["status"] not in FG.TERMINAL_STATUSES}
+    maintenance = C.maintenance_hosts()
+    for s in slots:
+        sid = s["id"]
+        if sid in reserved or sid in maintenance or C.fleet_host_id(s) in maintenance or FG.grab_active_for(sid, state=grab) is not None:
+            continue
+        yield s
+
+
+def recover_priority_pools(cfg: dict, *, now: float, grab: dict, boots: dict,
+                           active: tuple[list[dict], dict, dict] | None = None) -> set[str]:
+    """只读本轮原池占位。回迁接管、在线、已退役或无法自动拉起的槽位不占位。"""
+    if not cfg.get("auto_recover"):
+        return set()
+    pending = _pending_recover_ids(auto_recover_state(), include_preflight=True)
+    if not pending:
+        return set()
+    slots, hosts_by_id, fleet_sts = active or _active_slots(cfg)
+    pools: set[str] = set()
+    cur_op, renew_st = op(_recover_grab=False), R.state()
+    for s in _recover_slots([s for s in slots if s["id"] in pending], grab):
+        sid = s["id"]
+        rec = boots.get(sid) or {}
+        if (rec.get("dropped") or not s.get("job") or not _can_auto_restart(s, boots)
+                or _pending_service(s, rec) or _bound_known_id(s, rec)[2]):
+            continue
+        if _host_down_info(s, hosts_by_id, fleet_sts, now=now, cur_op=cur_op, renew_st=renew_st)[0]:
+            continue
+        try:
+            _check_recover_borrow_still_valid(s, now)
+        except P.PlatformError:
+            continue
+        pools.add(s["pool"])
+    return pools
+
+
 def _recover_candidates(slots: list[dict], hosts_by_id: dict, fleet_sts: dict, ar: dict,
                         boots: dict, now: float, down_s: float, auto_recover: bool,
                         cfg: dict | None = None) -> list[tuple[float, dict, bool, bool]]:
@@ -7837,13 +7892,8 @@ def _recover_candidates(slots: list[dict], hosts_by_id: dict, fleet_sts: dict, a
     raw_hm = load_json(O.state_dir() / "health.json", {})
     health_map: dict[str, dict] = raw_hm if isinstance(raw_hm, dict) else {}
     cands: list[tuple[tuple[float, int, float], float, dict, bool, bool]] = []
-    grab = FG.load_state(strict=False)
-    reserved = {x["recovery"]["sid"] for x in grab["tasks"] if x.get("recovery") and x["status"] not in FG.TERMINAL_STATUSES}
-    maintenance = C.maintenance_hosts()
-    for s in slots:
+    for s in _recover_slots(slots, FG.load_state(strict=False)):
         sid = s["id"]
-        if sid in reserved or sid in maintenance or C.fleet_host_id(s) in maintenance or FG.grab_active_for(sid, state=grab) is not None:
-            continue
         info = _host_down_info(s, hosts_by_id, fleet_sts, now=now, cur_op=cur_op, renew_st=renew_st, health_map=health_map)
         if info[0]:
             if any(sid in ar[k] for k in ("tried", "retry", "warned", "cooldown", "platform_fault", "wake", "checked")):
@@ -8775,8 +8825,6 @@ def _retire_recovery_origin(cfg: dict, cli: P.Client, task: dict, now: float, *,
             return False
         LS.need(i18n.notice("recover_policy"))
         _mark_off(hosts or _host_edits(lambda: now), src, ev.row or {"id": jid}, now)
-        if src.get("mine"):
-            _clear_recover_host(sid)
     return True
 
 
@@ -8827,6 +8875,8 @@ def _grab_submit_and_handoff(
             if not bound or jid != task.get("source_job_id"):
                 raise _GrabSkipBusy("源作业已变化，下轮重新核对")
         state = FG.load_state()
+        if plan["pool"] in recover_priority_pools(current, now=now_fn(), grab=state, boots=boot()):
+            raise _GrabPoolGone(i18n.t("admin.grab_recover_priority"))
         if FG.has_pending_cleanup(current, plan["pool"], state=state):
             raise _GrabPoolGone("同类池有待善后任务，继续守候")
         quota = FG.quota_preview_for_pool(
@@ -9573,6 +9623,10 @@ def _grab_owner_guard(now: float, notify_fn: _Notify | None = None) -> list[str]
     return []
 
 
+def _grab_all_tiers_held(task: dict, priority: set[str]) -> bool:
+    return bool(priority) and all(t["pool"] in priority for t in FG.task_targets(task))
+
+
 def _try_grab_before_recover(
     cfg: dict, s: dict, task: dict[str, Any], cli: P.Client, now: float, *,
     start_fn: _Start | None = None, human: Callable[[], None] = lambda: None,
@@ -9589,10 +9643,14 @@ def _try_grab_before_recover(
         with _platform_slot() as claimed:
             if not claimed or op().get("active") or not LS.primary():
                 return True
+            boots = boot()
+            priority = recover_priority_pools(cfg, now=now, grab=st_all, boots=boots)
+            if _grab_all_tiers_held(task, priority):
+                return False
+            st_all["_recover_pools"] = priority
             human()
             cfg = _refresh_recovery_origins(cfg, cli, [task], now, human)
             q_usage = FG.grab_quota_usage(cfg)
-            boots = boot()
             raw_rows = cli.pools()
             rows = raw_rows if isinstance(raw_rows, list) else []
             matched, _, _, _, auth_lost = _grab_probe_one(cfg, cli, rows, task, st_all, now, boots, q_usage, cache)
@@ -9647,6 +9705,8 @@ def _grab_tier_local_check(
     tpool = item["pool"]
     tspec = item["spec"] or None
     prefix = f"第{tier}档 {tpool}"
+    if tpool in st.get("_recover_pools", ()):
+        return None, i18n.t("admin.grab_recover_priority"), False
     if task.get("_origin_busy") and tpool == task["recovery"]["original_pool"]:
         return None, i18n.notice("recover_active"), True
     if FG.has_pending_cleanup(cfg, tpool, state=st) is not None:
@@ -10090,8 +10150,6 @@ def _grab_ready_cands(now: float) -> tuple[dict[str, Any], list[dict[str, Any]],
     if isinstance(nxt, (int, float)) and now < float(nxt):
         return None
     ready_cands = [x for x in waiting if now >= FG.retry_at(x)]
-    # 默认巡检间隔长于源机冷却。先让未试过的候选执行，再按忙退时间轮转，同组保留优先级。
-    ready_cands.sort(key=lambda x: x.get("source_retry_at") or 0)
     if not ready_cands:
         return None
     snap_revs = {x["id"]: int(x.get("rev") or 0) for x in ready_cands}
@@ -10180,6 +10238,22 @@ def _auto_grab_tick_locked(
 
         poll_settings_rev = int(st.get("settings_rev") or 0)
         next_at = FG.next_check_at(now, st["settings"])
+        priority = recover_priority_pools(cfg, now=now, grab=st, boots=boots, active=(slots_all, hosts_by_id, fleet_sts))
+        st["_recover_pools"] = priority
+        held = {x["id"] for x in ready_cands if _grab_all_tiers_held(x, priority)}
+        if held:
+            ready_cands = [x for x in ready_cands if x["id"] not in held]
+
+            def _yield_to_recovery(d: dict) -> None:
+                for x in d["tasks"]:
+                    if x["id"] in held and x["status"] == "waiting" and int(x.get("rev") or 0) == snap_revs[x["id"]]:
+                        x["last_reason"] = x["last_note"] = i18n.t("admin.grab_recover_priority")
+                if not ready_cands:
+                    FG.apply_poll_next_check(d, now, next_at=next_at, expected_settings_rev=poll_settings_rev)
+
+            FG.edit_state(_yield_to_recovery)
+            if not ready_cands:
+                return out
         try:
             cfg = _refresh_recovery_origins(cfg, cli, ready_cands, now, human)
             rows = cli.pools()
@@ -10204,7 +10278,7 @@ def _auto_grab_tick_locked(
                 d["last_check"] = {"t": round(now), "result": "error", "error": err}
                 if streak >= FG.MAX_ERR_STREAK:
                     for x in d["tasks"]:
-                        if x.get("status") == "waiting":
+                        if x.get("status") == "waiting" and not _grab_all_tiers_held(x, priority):
                             x["status"] = "tripped"
                             x["last_err"] = err
                             x["last_note"] = f"全局池巡检连续 {streak} 次失败，已自动暂停：{err}"
@@ -10286,7 +10360,7 @@ def _auto_grab_tick_locked(
 
 
 def auto_tick(snap: dict | None = None, *, cfg: dict | None = None, t: float | None = None) -> list[str]:
-    """主看板每轮全局采集后统一调一次：低频探活 → 自动续登 → 平台登录态节制告警 → 两段式自动续租 → 目标池抢卡 → 平台故障核对与拉起。"""
+    """主看板每轮全局采集后统一调一次：低频探活 → 自动续登 → 平台登录态节制告警 → 两段式自动续租 → 平台故障核对与拉起 → 目标池抢卡。"""
     if not LS.primary():
         return []
     if snap and not (snap.get("lan") or {}).get("ok", True):
@@ -10317,13 +10391,13 @@ def auto_tick(snap: dict | None = None, *, cfg: dict | None = None, t: float | N
     except Exception as x:  # noqa: BLE001
         log(f"自动续租调度出错：{x}")
     try:
-        auto_grab_tick(cfg, hosts=hosts, t=t)  # 独立巡检也调它，抢卡通知在内部统一发送，返回值仅供诊断。
-    except Exception as x:  # noqa: BLE001
-        log(f"目标池自动抢卡调度出错：{x}")
-    try:
         out += auto_recover_tick(cfg, hosts=hosts, t=t)
     except Exception as x:  # noqa: BLE001
         log(f"平台故障核对与拉起调度出错：{x}")
+    try:
+        auto_grab_tick(cfg, hosts=hosts, t=t)  # 独立巡检也调它，抢卡通知在内部统一发送，返回值仅供诊断。
+    except Exception as x:  # noqa: BLE001
+        log(f"目标池自动抢卡调度出错：{x}")
     return out
 
 

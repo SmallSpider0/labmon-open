@@ -7,6 +7,14 @@ let FPED = null;           // 添加组内人员的独立抽屉草稿
 let ADOPT_ST = null;       // 一键登记为组内服务器或纳管为自用主机后的最近回执 {id, kind, msg}
 const NAME_RE = /^[0-9A-Za-z_~-]{1,32}$/;      // 与 platform.py 一致
 const fopsListSep = () => (langResolved() === "en" ? ", " : "、");
+function fleetNoteText(note) {
+  if (!note || langResolved() !== "en") return note || "";
+  for (const key of ["admin.grab_recover_priority", "admin.fleet_off_absent", "admin.fleet_off_returned", "admin.fleet_off_removed", "admin.fleet_off_conflict"]) {
+    const zh = t(key, {}, {lang: "zh-CN"});
+    if (zh && note.includes(zh)) return note.split(zh).join(t(key));
+  }
+  return note;
+}
 const fopsSemiSep = () => (langResolved() === "en" ? "; " : "；");
 const onFleetPage = () => (route().kind === "hosts" && route().tab === "scm") || route().kind === "people";
 async function startOp(act, body, pop = false) {          // 直接发起平台操作（无有效会话时后端第一步自动无感登录，不再弹验证码）
@@ -688,7 +696,7 @@ function opProgress(op) {
       : `<div class="${cls}">${fbHead}${esc(t("admin.scm_op_conn_other", {holder: op.conn.holder, gpus: gpusParen}))}<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">${esc(t("common.copy"))}</button>${fromTxt}</div>`;
   }
   return `<div class="rn-note">${esc(head)}<span class="sm mut">${esc(t("admin.scm_op_started", {ts: ts(op.t0)}))}</span></div>
-    <div class="steps">${op.steps.map(x => `<span class="i ${x.state}">${RICON[x.state]}</span><span class="${x.state === "err" ? "err" : ""}">${esc(x.name)}</span><span class="sm mut">${esc(x.note || "")}</span>`).join("")}</div>`
+    <div class="steps">${op.steps.map(x => `<span class="i ${x.state}">${RICON[x.state]}</span><span class="${x.state === "err" ? "err" : ""}">${esc(x.name)}</span><span class="sm mut">${esc(fleetNoteText(x.note))}</span>`).join("")}</div>`
     + (op.server ? `<div class="rn-state${op.error ? " bad" : ""}">${esc(op.server)}</div>` : "")
     + (unlistedN ? `<div class="rn-state">${esc(t("admin.scm_op_unlisted_found", {n: unlistedN}))}</div>` : "")
     + connHtml

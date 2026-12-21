@@ -160,13 +160,13 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
     def test_all_full_keeps_waiting(self):
         FO.set_recover_policy(self.cfg, SETTINGS, "admin")
         self.refused.update((ORIGIN, BACKUP))
-        for delay in (15, 30, 60, 60):
+        for delay in (15,) * 5:
             self.assertFalse(self.recover())
             view = FO.recover_view(self.cfg)
             st = view["progress"]["slot-a"]
             self.assertEqual(st["phase"], "watching")
             self.assertEqual(st["next_check_at"], view["server_time"] + delay)
-            self.clock.advance(1900)
+            self.clock.advance(delay)
         self.assertFalse(self.jobs)
 
     def test_timeout_only_uses_fallback_and_keeps_live_source(self):

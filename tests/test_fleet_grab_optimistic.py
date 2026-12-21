@@ -126,6 +126,24 @@ class OptimisticGrabTest(SmallTest):
         self.assertEqual(checked["new_job_id"], "fresh")
         self.assertFalse(checked["reconcile_no_new_job"])
 
+    def test_fault_after_pool_snapshot_blocks_submit_without_charging_failure(self):
+        self.cfg.update(auto_recover=True, public_max=8)
+        self._create("open")
+        slot = dict(self.old, id="failed", pool="dest", job="failed", port=self.old["port"] + 1)
+        self.cfg["servers"].append(slot)
+        clone = FB.compose(self.clone, slot["job"], "example.invalid/test:demo", "bash",
+                           slot["port"], gpus=1, spec="42", pool_id="pool-test")
+        F.edit_state("boot.json", lambda d: d.update(failed={"clone": clone}))
+        def release():
+            FO._mark_host_fault("failed", self.now - 300, self.now)
+            return [self.row]
+        self.cli.pools.side_effect = release
+        task = self._poll()
+        self.cli.pools.assert_called_once()
+        self.cli.submit.assert_not_called()
+        self.assertEqual((task["status"], task["err_count"], task["attempt"]), ("waiting", 0, None))
+        self.assertIn("原池", task["last_reason"])
+
     def test_quota_rechecked_after_match(self):
         self._create("open")
         save_json(F.state_file("platform.json"), {"running": [dict(id="other", pool="dest", gpu=1)]})
