@@ -22,7 +22,12 @@ class TaskLeaseBoundaryTest(SmallTest):
             self.assertEqual(risk["kind"], "long")
             self.assertEqual(risk["cutoff_ts"], 100 + limit * 60)
             self.assertEqual(risk["limit_s"], limit * 60)
-            self.assertEqual(renew.task_lease_risk([window], 101, limit)["kind"], "late")
+            queued = renew.task_lease_risk([window], 101, limit)
+            if force:
+                self.assertIsNone(queued)
+            else:
+                self.assertEqual(queued["kind"], "late")
+            self.assertEqual(renew.task_lease_risk([window], 101, limit, elapsed_min=0)["kind"], "late")
             self.assertIsNone(renew.task_lease_risk([window], 101, 0))
 
     def test_shared_needs_every_candidate(self):
@@ -30,7 +35,9 @@ class TaskLeaseBoundaryTest(SmallTest):
         long = renew.TaskLease(7300, 604800, 0, 0)
         for other in [long, None]:
             self.assertIsNone(renew.task_lease_risk([short, other], 100, 90))
-        risk = renew.task_lease_risk([short, long], 100, 90, plan_start_ts=2000)
+        self.assertIsNone(renew.task_lease_risk([short, long], 100, 90, plan_start_ts=2000))
+        fixed = renew.TaskLease(3700, 86400, 0, 0)
+        risk = renew.task_lease_risk([fixed, long], 100, 90, plan_start_ts=2000)
         self.assertEqual(risk["kind"], "late")
         self.assertFalse(risk["force"])
         self.assertEqual(risk["cutoff_ts"], 7300)
@@ -88,7 +95,9 @@ class TaskLeaseFlowTest(MediumTest):
             self.assertNotIn("强续", page)
         self.ar["skip"] = {"node": {"lease_end": w.end - 604800}}
         self.board["fleet"]["ops"]["auto_renew"] = self.ar
-        self.assertIn("强续", self.collect_risks()[0]["page"])
+        self.assertFalse(self.collect_risks())
+        self.raw["current"] = [dict(name="train", alive=True, t0=self.t - 60)]
+        self.assertIn("强续窗口", self.collect_risks()[0]["page"])
         self.entry["lease_end"] -= 3600
         self.assertFalse(self.collect_risks())
 
@@ -105,9 +114,12 @@ class TaskLeaseFlowTest(MediumTest):
         lines += ["quick | true # est_min=120", "hold | true # est_min=12000", "short | true"]
         with mock.patch.object(queuectl, "_resolve_reg", return_value=target), mock.patch.object(queuectl, "_run_remote", return_value={}):
             res = queuectl.add_jobs(None, "demo", "node", "train.txt", lines, snap=self.board)
+            self.assertEqual([(w["kind"], w["count"]) for w in res["warnings"]], [("long", 6)])
+            self.ar["enabled_by_id"]["node"] = False
+            fixed = queuectl.add_jobs(None, "demo", "node", "train.txt", lines, snap=self.board)
         self.assertTrue(res["ok"])
         self.assertEqual(len(res["added"]), len(lines))
-        self.assertEqual([(w["kind"], w["count"]) for w in res["warnings"]], [("long", 6), ("late", 1)])
+        self.assertEqual([(w["kind"], w["count"]) for w in fixed["warnings"]], [("long", 6), ("late", 1)])
         argv = ["add", "node", "train.txt", "--project", "demo", "--line", lines[0]]
         for as_json in (False, True):
             with mock.patch.object(cli, "_call", return_value=res), mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
@@ -122,6 +134,7 @@ class TaskLeaseFlowTest(MediumTest):
                 self.assertNotIn("task5", err.getvalue())
 
     def test_discovered_list(self):
+        self.ar["enabled_by_id"]["node"] = False
         self.q.update(discover=True, jobs="*.txt")
         self.raw.update(discovered={"root": "/demo", "jobs": "train.txt"})
         probe = {"queues": {"lane:train": self.raw}, "t": self.t, "gpus": []}
@@ -134,8 +147,14 @@ class TaskLeaseFlowTest(MediumTest):
         self.raw["jobs"][0]["est_min"] = 30
         self.assertFalse(self.collect_risks())
         self.raw["worker"]["plan"] = {"train": {"t0": self.t + 2400, "t1": self.t + 4200}}
+        self.assertFalse(self.collect_risks())
+        waits.publish_snapshot(self.out, self.snap)
+        keys = waits.wait_check(self.cfg, self.out, waits.state_file(self.out))
+        self.assertFalse(any(k.startswith("task_lease:") for k in keys))
+        self.ar["enabled_by_id"]["node"] = False
+        self.raw["worker"]["plan"]["train"] = {"t0": self.t + 4200, "t1": self.t + 6000}
         self.assertIn("排队", self.collect_risks()[0]["page"])
-        self.raw["worker"] = {"dur": {"train": {"min": 90, "src": "同类近 3 次实际用时", "cut": 99999}}}
+        self.raw["worker"] = {"dur": {"train": {"min": 100, "src": "同类近 3 次实际用时", "cut": 99999}}}
         self.assertIn("同类", self.collect_risks()[0]["msg"])
         self.raw["worker"]["dur"]["train"]["src"] = "项目统计兜底"
         self.assertFalse(self.collect_risks())
@@ -234,6 +253,7 @@ class TaskLeaseFlowTest(MediumTest):
         self.assertFalse(waits.wait_check(self.cfg, self.out, sf))
 
     def test_expired_policy_and_pauses(self):
+        self.ar["enabled_by_id"]["node"] = False
         self.board["sched"] = {"projects": [{"id": "demo", "paused": {"hosts": None}}]}
         self.assertFalse(self.collect_risks())
         del self.board["sched"]
@@ -241,10 +261,12 @@ class TaskLeaseFlowTest(MediumTest):
         self.assertFalse(self.collect_risks())
         self.entry["status"]["overrides"] = []
         self.assertFalse(self.collect_risks(300))
+        self.ar["enabled_by_id"]["node"] = True
         del self.ar["force_renew_min"]
         self.assertIn("平台到期", self.collect_risks()[0]["page"])
 
     def test_same_period_and_six_hour_receipts(self):
+        self.ar["enabled_by_id"]["node"] = False
         first = self.collect_risks()
         self.entry["lease_end"] += 2
         self.raw["jobs"][0]["est_min"] += 10

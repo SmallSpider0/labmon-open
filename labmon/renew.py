@@ -119,9 +119,10 @@ def task_lease_risk(leases: Iterable[TaskLease | None], t: float, duration_min: 
     finish = None
     if math.isfinite(duration) and duration > elapsed:
         finish = eta_ts or (max(t, plan_start_ts or t) + duration - elapsed)
+        # 单条未超限时，排队任务可等任一候选机续租，在跑任务只看执行机本期截止。
         if duration > limit:
             kind = "long"
-        elif finish > cutoff:
+        elif finish > cutoff and (running or all(not w.force for w in valid)):
             kind = "late"
         else:
             return None
