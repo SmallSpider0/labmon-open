@@ -803,14 +803,14 @@ module.exports = function register(ctx) {
     const pvBad = {kind: "swap", pool: "pool-public", person: "PERSON5", job: "PERSON5", name: "PERSON5", spec: "s2b", orig_spec: "s2a", spec_name: "nodeB-1GPU",
       port: "15003", image: "registry.local/lab/ubuntu:base", image_src: "这人的设置", run_cmd: "sleep infinity", nodes: ["root@192.0.2.9", "root@192.0.2.10"],
       specs: OV.fleet.ops.pools["pool-public"].specs,
-      items: [{item: "作业名", ok: true, note: "PERSON5"}, {item: "端口", ok: true, note: "15003（沿用原端口）"}, {item: "镜像", ok: true, note: "img"},
-        {item: "配额", ok: true, note: "公用池开完 2 台"}, {item: "规格", ok: false, note: "nodeB-1GPU，上次核对时空 0 / 4"}]};
+      items: [{code: "job", item: "作业名", ok: true, note: "PERSON5"}, {code: "port", item: "端口", ok: true, note: "15003（沿用原端口）"}, {code: "image", item: "镜像", ok: true, note: "img"},
+        {code: "quota", item: "配额", ok: true, note: "公用池开完 2 台"}, {code: "spec", item: "规格", ok: false, note: "nodeB-1GPU，上次核对时空 0 / 4"}]};
     const sw = run(C, `FWIZ = {kind: "swap", sid: "srv-d", pool: "pool-public", person: "PERSON5", spec: "s2b", ack: true, newp: "", adv: true, pv: ${JSON.stringify(pvBad)}}; wizForm()`);
     has(sw, 'data-ws="s2a"'); has(sw, 'data-ws="s2b"'); has(sw, "原规格 · 空 2/4"); has(sw, "空 0/4");
     has(sw, "规格不对，改好才能开始"); has(sw, "<span>规格</span><span>nodeB-1GPU</span>");
     ok(/data-fop="wizgo" disabled/.test(sw), "无空位规格不该允许提交");
     // 换节点向导：无选人区、当前规格禁用标「当前」、未选目标规格提示先选、带本地盘风险确认、换节点标题与进度条
-    const mv0 = run(C, 'FWIZ = {kind: "move", sid: "srv-d", pool: "pool-public", person: "PERSON3", spec: null, ack: false, newp: "", adv: false, pv: {orig_spec: "s2a", specs: D.fleet.ops.pools["pool-public"].specs, items: [{item: "规格", ok: false, note: "要选目标规格"}]}}; wizForm()');
+    const mv0 = run(C, 'FWIZ = {kind: "move", sid: "srv-d", pool: "pool-public", person: "PERSON3", spec: null, ack: false, newp: "", adv: false, pv: {orig_spec: "s2a", specs: D.fleet.ops.pools["pool-public"].specs, items: [{code: "spec", item: "规格", ok: false, note: "要选目标规格"}]}}; wizForm()');
     has(mv0, "换到哪个节点（规格）？"); ok(!mv0.includes('data-wp='), "换节点不该出现选人按钮");
     ok(/data-ws="s2a" disabled/.test(mv0), "换节点里当前规格必须禁用"); has(mv0, "当前 · 空 2/4");
     has(mv0, "先选一个目标规格"); has(mv0, "换节点会清空"); has(mv0, "已和 PERSON3 说好，本地盘可以清空");
@@ -2336,11 +2336,11 @@ module.exports = function register(ctx) {
               {specificationId: "s2", specificationName: "node2-2GPU", quantityAvailable: 1, specificationAmount: 2, isSchedule: 0, queueNum: 0},
             ],
             items: [
-              {item: "作业名", ok: true, note: "ME-2"},
-              {item: "端口", ok: true, note: "15161"},
-              {item: "镜像", ok: true, note: "registry.local/lab/ubuntu:me"},
-              {item: "配额", ok: true, note: "专用池开完 3 / 4 台"},
-              {item: "规格", ok: okSpec, note: okSpec ? ("需要 " + gp + " 卡，上次核对时空 " + avail + " / 4") : ("需要 " + gp + " 卡，但上次核对时空 " + avail + " / 4")},
+              {code: "job", item: "作业名", ok: true, note: "ME-2"},
+              {code: "port", item: "端口", ok: true, note: "15161"},
+              {code: "image", item: "镜像", ok: true, note: "registry.local/lab/ubuntu:me"},
+              {code: "quota", item: "配额", ok: true, note: "专用池开完 3 / 4 台"},
+              {code: "spec", item: "规格", ok: okSpec, note: okSpec ? ("需要 " + gp + " 卡，上次核对时空 " + avail + " / 4") : ("需要 " + gp + " 卡，但上次核对时空 " + avail + " / 4")},
             ],
           })};
         }
@@ -2714,7 +2714,7 @@ module.exports = function register(ctx) {
     has(dOff, "点击「撤回常驻」", "不在算力池时的关机弹窗应指引在当前抽屉点击撤回常驻");
     ok(/data-fop="offgo"[^>]*disabled/.test(dOff), "已登记常驻的组内服务器在关机弹窗中应禁用确认关机按钮");
     // 换人/换节点向导同步拦截常驻主机并禁用提交
-    run(A, `FWIZ = {kind: "swap", sid: "srv-hosted", pool: "pool-public", person: "NEWBIE", spec: null, ack: false, newp: "", adv: false, pv: {items: [{item: "端口", ok: true, note: "15091"}]}}; render(false);`);
+    run(A, `FWIZ = {kind: "swap", sid: "srv-hosted", pool: "pool-public", person: "NEWBIE", spec: null, ack: false, newp: "", adv: false, pv: {items: [{code: "port", item: "端口", ok: true, note: "15091"}]}}; render(false);`);
     const dWiz = el(A, "drwp").innerHTML;
     has(dWiz, "点击「撤回常驻」撤回常驻登记，再换人");
     ok(/data-fop="wizgo"[^>]*disabled/.test(dWiz), "换人向导应禁用已登记常驻主机的提交按钮");
@@ -2925,7 +2925,7 @@ module.exports = function register(ctx) {
       POP = {k: "off", id: "srv-e", ack: true};
       const a = offAsk(x), g = offGo(x);
       POP = null;
-      FWIZ = {kind: "swap", sid: "srv-e", pool: x.pool, person: "NEWBIE", spec: null, pv: {items: [{item: "配额", ok: true, note: "可开"}]}, ack: true};
+      FWIZ = {kind: "swap", sid: "srv-e", pool: x.pool, person: "NEWBIE", spec: null, pv: {items: [{code: "quota", item: "配额", ok: true, note: "可开"}]}, ack: true};
       const w = wizForm();
       FWIZ = null;
       return [a, g, w];
@@ -3365,7 +3365,7 @@ function registerFleetGrab(ctx) {
       if (u === "fleet/grab/preview") {
         const tgts = Array.isArray(body?.targets) && body.targets.length ? body.targets : [{pool: body?.target_pool || "pool-private", spec: body?.target_spec || ""}];
         return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({
-          ok: true, can_create: true, block_reason: null,
+          ok: true, can_create: true, block_code: null, block_reason: null,
           template_source: "source_clone", template_ok: true,
           targets: tgts,
           target_checks: tgts.map((t, i) => ({
@@ -3374,6 +3374,7 @@ function registerFleetGrab(ctx) {
             free_gpus: i === 0 ? 0 : 1, exhausted: i === 0,
             quota: {ok: true, note: "公用池当前 4 卡，同类别扣旧 1 卡，净增后 4 卡"},
             ok: i > 0, reasons: i === 0 ? ["当前满卡（空 0 卡）"] : [],
+            reason_codes: i === 0 ? ["exhausted"] : [],
           })),
           quota: {ok: true, note: "公用池当前 4 卡，同类别扣旧 1 卡，净增后 4 卡"},
           risks: ["第 1 档 pool-private：当前满卡（空 0 卡）"],
@@ -5016,5 +5017,52 @@ function registerGuiSimplificationA(ctx) {
     C5.targetKey = fmVals[4];
     run(C5, 'mergeMenuSelect("merge:group", targetKey)');
     ok(run(C5, "MPICK.pool") === "pool-public" && run(C5, "MPICK.spec") === 'sp-"4:a', "filterMenu 选择第 5 组后应精确切到对应节点");
+  });
+
+  t("overview", "fleetops 与 fleetgrab 英文 preview 按 code / pending / reason_codes / block_code 判定", () => {
+    const enMe = {...ADMIN_ME, lang: "en", resolved_lang: "en"};
+    const E = mkCtx(ovSrc, OV, {hash: "#/hosts/scm", filename: "overview.js", me: enMe});
+    const pvEn = {
+      kind: "swap", pool: "pool-public", person: "PERSON5", job: "PERSON5", name: "PERSON5",
+      spec: "s2a", orig_spec: "s2a", spec_name: "nodeA-1GPU", port: "15003",
+      image: "registry.local/lab/ubuntu:base", image_src: "Saved for this person",
+      run_cmd: "sleep infinity", nodes: ["root@192.0.2.9"], checked_at: OV.generated,
+      specs: OV.fleet.ops.pools["pool-public"].specs,
+      items: [
+        {code: "job", item: "Job name", ok: true, note: "PERSON5"},
+        {code: "port", item: "Port", ok: true, note: "15003 (reusing previous port)"},
+        {code: "image", item: "Image", ok: null, pending: true, note: "Image not read yet; sync with platform first"},
+        {code: "quota", item: "Quota", ok: true, note: "Public pool after change: 2 GPU(s)"},
+        {code: "spec", item: "Spec", ok: null, note: "nodeA-1GPU: availability missing"},
+      ],
+    };
+    const wEn = run(E, `FWIZ = {kind: "swap", sid: "srv-d", pool: "pool-public", person: "PERSON5", spec: "s2a", ack: true, newp: "", adv: false, pv: ${JSON.stringify(pvEn)}}; wizForm()`);
+    has(wEn, "Port 15003 (reusing previous port)", "英文 preview 应按 code=port 取出端口说明");
+    has(wEn, "Public pool after change: 2 GPU(s)", "英文 preview 应按 code=quota 取出配额说明");
+    has(wEn, "Image not read yet; sync with platform first", "pending=true 应直接渲染后端说明");
+    has(wEn, "Spec not verified", "pending 缺失时应回退到未核对提示");
+    ok(!wEn.includes("Job name not verified"), "不应误把已通过项当未核对");
+    const wNoPerson = run(E, `FWIZ = {kind: "swap", sid: "srv-d", pool: "pool-public", person: "", spec: "s2a", ack: false, newp: "", adv: false, pv: {specs: D.fleet.ops.pools["pool-public"].specs, items: [{code: "job", item: "Job name", ok: false, note: "Job name required (preview)"}]}}; wizForm()`);
+    ok(!wNoPerson.includes("Job name required (preview)"), "未选人时应按 code=job 过滤作业名报错");
+    const wNoSpec = run(E, `FWIZ = {kind: "move", sid: "srv-d", pool: "pool-public", person: "PERSON3", spec: null, ack: false, newp: "", adv: false, pv: {orig_spec: "s2a", specs: D.fleet.ops.pools["pool-public"].specs, items: [{code: "spec", item: "Spec", ok: false, note: "Target spec required (preview)"}]}}; wizForm()`);
+    ok(!wNoSpec.includes("Target spec required (preview)"), "换节点未选规格时应按 code=spec 过滤规格报错");
+    run(E, "FWIZ = null");
+
+    const gHtml = run(E, `grabPreviewHtml({
+      pv: {
+        can_create: false,
+        block_code: "no_template",
+        block_reason: "",
+        target_checks: [
+          {tier: 1, pool: "pool-a", ok: false, template_ok: true, unknown_free: true, exhausted: false, quota: {ok: true}, reasons: ["Pending cleanup task g_1"], reason_codes: ["unknown_free", "pending_cleanup"]},
+          {tier: 2, pool: "pool-b", ok: false, template_ok: true, unknown_free: false, exhausted: false, quota: {ok: false}, reasons: ["Quota exceeded"], reason_codes: ["quota"]},
+          {tier: 3, pool: "pool-c", ok: false, template_ok: true, unknown_free: false, exhausted: false, quota: {ok: true}, reasons: ["Full now"], reason_codes: ["exhausted"]},
+        ],
+      },
+    })`);
+    has(gHtml, "No target pool has a usable launch template", "block_code=no_template 且无 block_reason 时应展示拦截提示");
+    has(gHtml, "Pending cleanup task g_1", "pending_cleanup 与 unknown_free 并存时不得被误报为余量待查");
+    has(gHtml, "Quota full (waiting)", "reason_codes=quota 应识别为配额满");
+    has(gHtml, "Full (waiting)", "reason_codes=exhausted 应识别为满卡");
   });
 }

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, Sequence, TypedDict, cast,
 
 from . import caps as CAP
 from . import fleet as F
+from . import i18n
 from . import platform as P
 from .config import active_hosts, all_hosts, fleet_host_id, fleet_server_for_host, fmt_dur, fmt_time, parse_time
 from .records import log_events
@@ -61,7 +62,8 @@ def image_of(e: dict) -> str | None:
     return ((c.get("cloneTaskRoleVOList") or [{}])[0]).get("imageName") or e.get("image")
 
 
-def worker_probe_state(e: dict | None, *, borrowed: bool = False, maintenance: bool = False, grab: bool = False) -> tuple[str | None, list[dict]]:
+def worker_probe_state(e: dict | None, *, borrowed: bool = False, maintenance: bool = False, grab: bool = False,
+                       lang: str = "zh-CN") -> tuple[str | None, list[dict]]:
     """自用主机与借用中组内服务器的平台操作口径状态与负载列表（fleetboot.mine、fleetview.view 与 fleetops._probe_mine 共用）：
     worker 的任务在跑（含只用 CPU 的）算 job、只有保活（含 p.ka）算 keepalive、没状态是 None。
     labmon 之外的非保活 GPU 进程：自用主机一律算 unknown；借用中组内服务器（borrowed=True）按容器内找不找得到 pid 区分——
@@ -95,7 +97,11 @@ def worker_probe_state(e: dict | None, *, borrowed: bool = False, maintenance: b
     for p in procs:
         if p.get("owner") == "other" and not p.get("ka"):
             k = _kind(p)
-            label = p.get("comm") or (f"宿主机 PID {p.get('hpid')}（容器里找不到）" if borrowed and k == "unknown" and p.get("hpid") is not None else "labmon 之外的进程")
+            label = p.get("comm") or (
+                i18n.t("fleet.probe_host_pid", lang, hpid=p.get("hpid"))
+                if borrowed and k == "unknown" and p.get("hpid") is not None
+                else i18n.t("fleet.probe_outside", lang)
+            )
             work.append({"kind": k, "label": label, "mb": p.get("mb")})
     return state, work
 
@@ -918,7 +924,7 @@ def infer_job_holder(job_name: str | None, known_people: Iterable[str] = ()) -> 
 def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, cached: bool = False,
                checked_at: float | None = None, gpus: int | None = None,
                freed_gpus: int | None = None, strict: bool = False,
-               require_zero_queue: bool = False) -> tuple[bool | None, str]:
+               require_zero_queue: bool = False, lang: str = "zh-CN") -> tuple[bool | None, str]:
     """核对规格在不在池里、单容器卡数是否超规格上限及有没有足够空位（fleetboot.check、preview、自动拉起与抢卡共用，#890/#1096/#1098）。
     freed：同池、同规格先停一台再开（缺省视为释放 1 卡；传入 freed_gpus 时按实际释放卡数计入）；改选别的规格、换节点或跨池抢卡时为 False。
     gpus：请求的单容器 GPU 卡数（默认 1）；为避免排队，要求 specificationAmount >= gpus 且 quantityAvailable + freed_n >= gpus。
@@ -932,21 +938,21 @@ def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, c
     eff_strict = strict or require_zero_queue
     if not specs:
         if cached:
-            msg = (f"上次查询（{fmt_time(checked_at)}）时该池暂无可用规格（可能已满）"
-                   if checked_at else "还没读过这个池的规格列表，先「与平台核对」或在「池余量」里点「刷新余量」")
+            msg = (i18n.t("fleet.spec_empty_at", lang, at=fmt_time(checked_at))
+                   if checked_at else i18n.t("fleet.spec_empty_never", lang))
             return (False if eff_strict else None), msg
-        return (False if eff_strict else None), "平台未返回该池的规格列表，没核对"
+        return (False if eff_strict else None), i18n.t("fleet.spec_empty_live", lang)
     if not _has_spec_id(specs):
-        return (False if eff_strict else None), "规格列表格式认不出，没核对"
+        return (False if eff_strict else None), i18n.t("fleet.spec_bad_format", lang)
     sp = spec_of(specs, spec_id)
     if sp is None:
-        return False, f"池里没有规格 {spec_id}"
+        return False, i18n.t("fleet.spec_missing", lang, id=spec_id)
     sp_name = sp.get("specificationName") or spec_id
     avail = sp.get("quantityAvailable")
     amount = sp.get("specificationAmount")
     avail_n, amount_n = _opt_int(avail), _opt_int(amount)
     if amount_n is not None and amount_n > 0 and need > amount_n:
-        return False, f"{sp_name}，请求 {need} 卡超过规格上限 {amount_n} 卡"
+        return False, i18n.t("fleet.spec_over_max", lang, name=sp_name, need=need, max=amount_n)
     freed_n = int(freed_gpus) if freed_gpus is not None else (1 if freed else 0)
     raw_sched = sp.get("isSchedule")
     sched_disabled = raw_sched is False or (isinstance(raw_sched, str) and raw_sched.strip().lower() == "false")
@@ -956,40 +962,41 @@ def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, c
     )
     raw_q = sp.get("queueNum")
     q_n = _opt_int(raw_q)
-    q = "；不可排队" if str(raw_sched) == "0" or sched_disabled else f"；排队 {raw_q}" if raw_q else ""
-    when = "上次核对时空" if cached else "空"
+    q = (i18n.t("fleet.spec_q_off", lang) if str(raw_sched) == "0" or sched_disabled
+         else i18n.t("fleet.spec_q_num", lang, num=raw_q) if raw_q else "")
+    when = i18n.t("fleet.spec_when_cached" if cached else "fleet.spec_when_live", lang)
     if eff_strict and avail_n is None:
-        return False, f"{sp_name}，缺少可用余量信息{q}"
+        return False, i18n.t("fleet.spec_no_avail", lang, name=sp_name, q=q)
     if eff_strict and sched_disabled:
-        return False, f"{sp_name}，规格不可调度{q}"
+        return False, i18n.t("fleet.spec_disabled", lang, name=sp_name, q=q)
     if require_zero_queue:
         if not sched_known_ok:
-            return False, f"{sp_name}，缺少或无法识别调度状态（isSchedule={raw_sched!r}）"
+            return False, i18n.t("fleet.spec_bad_sched", lang, name=sp_name, raw=repr(raw_sched))
         if q_n is None or q_n < 0:
-            return False, f"{sp_name}，缺少或无法识别排队人数（queueNum={raw_q!r}）"
+            return False, i18n.t("fleet.spec_bad_q", lang, name=sp_name, raw=repr(raw_q))
         if q_n > 0:
-            return False, f"{sp_name}，当前有 {q_n} 个作业排队中"
+            return False, i18n.t("fleet.spec_queued", lang, name=sp_name, num=q_n)
     ok = True if avail_n is None else (avail_n + freed_n) >= need
     if need == 1:
-        return ok, f"{sp_name}，{when} {avail} / {amount}{q}"
+        return ok, i18n.t("fleet.spec_ok_1", lang, name=sp_name, when=when, avail=avail, amount=amount, q=q)
     if ok:
-        return True, f"{sp_name}，需要 {need} 卡，{when} {avail} / {amount}{q}"
-    extra = f"（停旧释放 {freed_n} 卡后仍不足）" if freed_n > 0 else ""
-    return False, f"{sp_name}，需要 {need} 卡，但{when} {avail} / {amount}{extra}{q}"
+        return True, i18n.t("fleet.spec_ok_n", lang, name=sp_name, need=need, when=when, avail=avail, amount=amount, q=q)
+    extra = i18n.t("fleet.spec_low_extra", lang, freed=freed_n) if freed_n > 0 else ""
+    return False, i18n.t("fleet.spec_low_n", lang, name=sp_name, need=need, when=when, avail=avail, amount=amount, extra=extra, q=q)
 
 
 def pick_target_spec(specs: list[dict], need_gpus: int, *, prefer_spec: str | None = None,
-                     require_zero_queue: bool = True) -> tuple[dict | None, str]:
+                     require_zero_queue: bool = True, lang: str = "zh-CN") -> tuple[dict | None, str]:
     """在目标池实时规格列表中按严格空位与零排队规则挑选唯一规格（#1098）：
     - 指定 prefer_spec 时仅核对该规格；
     - 未指定时筛选全部满足 check_spec(strict=True, require_zero_queue=...) 的规格，
       按 (余量与申请卡数差值, 规格总卡数, specificationId) 稳定升序选出最贴合的一档。"""
     if prefer_spec:
         ok, note = check_spec(specs, prefer_spec, freed=False, gpus=need_gpus,
-                              strict=True, require_zero_queue=require_zero_queue)
+                              strict=True, require_zero_queue=require_zero_queue, lang=lang)
         return (spec_of(specs, prefer_spec), note) if ok is True else (None, note)
     if not specs or not _has_spec_id(specs):
-        return None, "目标池暂无可核实的规格列表"
+        return None, i18n.t("fleet.spec_pick_none", lang)
     cands: list[tuple[tuple[int, int, str], dict, str]] = []
     reasons: list[str] = []
     for sp in specs:
@@ -999,7 +1006,7 @@ def pick_target_spec(specs: list[dict], need_gpus: int, *, prefer_spec: str | No
         if sid in (None, ""):
             continue
         ok, note = check_spec(specs, str(sid), freed=False, gpus=need_gpus,
-                              strict=True, require_zero_queue=require_zero_queue)
+                              strict=True, require_zero_queue=require_zero_queue, lang=lang)
         if ok is True:
             avail_n = _opt_int(sp.get("quantityAvailable")) or need_gpus
             amt_n = _opt_int(sp.get("specificationAmount")) or 9999
@@ -1007,7 +1014,7 @@ def pick_target_spec(specs: list[dict], need_gpus: int, *, prefer_spec: str | No
         else:
             reasons.append(note)
     if not cands:
-        return None, reasons[0] if reasons else f"目标池没有满足 {need_gpus} 卡且零排队的可用规格"
+        return None, reasons[0] if reasons else i18n.t("fleet.spec_pick_nomatch", lang, need=need_gpus)
     cands.sort(key=lambda x: x[0])
     return cands[0][1], cands[0][2]
 
@@ -1169,15 +1176,16 @@ def tcp_cached(node: str, port: int, t: float | None = None, tcp: _Probe = tcp_o
 
 
 def pick_port(cfg: dict, nodes: list[str], used: dict[str, set[int]], prefer: int | None = None,
-              release: _Endpoints = (), tcp: _Probe | None = tcp_open, what: str = "原端口") -> tuple[int, str]:
+              release: _Endpoints = (), tcp: _Probe | None = tcp_open, what: str = "原端口",
+              *, lang: str = "zh-CN") -> tuple[int, str]:
     """挑端口，返回 (端口, 为什么选它)。prefer：优先的端口（接替的那台的“原端口”，或 back_port 给的“上次的端口”，说法由 what 给）；
     release：马上要停掉的 (节点, 端口)，不算占用。登记里没占的候选才向节点试连，最多 TCP_MAX 个；都占着就停下报错，不接着扫整段。
     “为什么”只在这里生成，向导预览与真操作（fleetops._new_job）同一句。"""
     lo, hi = cfg.get("port_range") or PORT_RANGE
     if not (P.PORTS[0] <= lo <= hi <= P.PORTS[1]):
-        raise P.PlatformError(f"[fleet] port_range 要在平台规定的 {P.PORTS[0]}–{P.PORTS[1]} 内：{lo}–{hi}")
+        raise P.PlatformError(i18n.t("fleet.port_range_bad", lang, min=P.PORTS[0], max=P.PORTS[1], lo=lo, hi=hi))
     if not nodes:
-        raise P.PlatformError("不知道这个池在哪台节点上：先与平台核对，或在主机清单里登记一台")
+        raise P.PlatformError(i18n.t("fleet.port_no_nodes", lang))
     rel = {(n, int(p)) for n, p in release}
     cands = ([int(prefer)] if prefer else []) + [p for p in range(lo, hi + 1) if p != prefer]
     tried = []
@@ -1187,14 +1195,17 @@ def pick_port(cfg: dict, nodes: list[str], used: dict[str, set[int]], prefer: in
         if any(p in used.get(n, set()) and (n, p) not in rel for n in nodes):
             continue
         if len(tried) >= TCP_MAX:
-            raise P.PlatformError(f"{'、'.join(nodes)} 上试了 {'、'.join(map(str, tried))} 都有东西在听（没登记的容器或别的服务），没再试："
-                                  f"先与平台核对，或在 [fleet] port_range 里换一段")
+            sep = ", " if lang == "en" else "、"
+            raise P.PlatformError(i18n.t("fleet.port_tcp_limit", lang, nodes=sep.join(nodes), tried=sep.join(map(str, tried))))
         tried.append(p)
         if tcp is not None and any((n, p) not in rel and tcp(n, p) for n in nodes):
             continue
-        low = f"{lo}–{hi} 里最小的空闲端口"
-        return p, (f"沿用{what}" if p == prefer else f"{what} {prefer} 被占，改用 {p}（{low}）" if prefer else low)
-    raise P.PlatformError(f"{'、'.join(nodes)} 上 {lo}–{hi} 都占满了：在 [fleet] port_range 里放宽")
+        low = i18n.t("fleet.port_lowest", lang, lo=lo, hi=hi)
+        return p, (i18n.t("fleet.port_keep", lang, what=what) if p == prefer
+                   else i18n.t("fleet.port_fallback", lang, what=what, prefer=prefer, port=p, low=low) if prefer
+                   else low)
+    sep = ", " if lang == "en" else "、"
+    raise P.PlatformError(i18n.t("fleet.port_full", lang, nodes=sep.join(nodes), lo=lo, hi=hi))
 
 
 def sid_of(node: str, port: str | int) -> str:
@@ -1423,16 +1434,17 @@ def read_pools(cli: P.Client, cfg: dict, human: Callable[[], None], t: float) ->
 
 
 # ---------- 给页面预览（不连平台） ----------
-def settings_of(pp: dict) -> tuple[str | None, str | None, str]:
+def settings_of(pp: dict, *, lang: str = "zh-CN") -> tuple[str | None, str | None, str]:
     """要提交的镜像、启动命令与来源：名单里这人的设置；不在名单里（新名字）或还没读到的，按新的人默认。"""
     if pp.get("image"):
-        return pp["image"], pp.get("run_cmd"), "这人的设置"
+        return pp["image"], pp.get("run_cmd"), i18n.t("fleet.src_person", lang)
     d = defaults()
-    return d["image"], d["run_cmd"], "新的人默认"
+    return d["image"], d["run_cmd"], i18n.t("fleet.src_default", lang)
 
 
 def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = None, pool: str | None = None,
-            tcp: _Probe = tcp_open, *, account: str | None = None, spec: str | None = None, gpus: str | int | None = None) -> dict:
+            tcp: _Probe = tcp_open, *, account: str | None = None, spec: str | None = None, gpus: str | int | None = None,
+            lang: str = "zh-CN") -> dict:
     """向导里的预览：要提交的参数、挑出的端口、可选规格与 GPU 卡数、本地能核对的各项（真正提交前还会连平台再核一次，端口也再探一次）。
     端口试连的结果按 tcp_cached 缓存：页面每改一下就取一次预览，不能每次都去连节点的 sshd。"""
     if kind not in ("open", "swap", "move"):
@@ -1475,50 +1487,52 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
     specs = ((info.get("pools") or {}).get(pool) or {}).get("specs") or []
     orig_spec = summary(base)["spec"] if base else None
     chosen_spec = spec if kind == "move" else (spec or orig_spec)
-    items = [{"item": "作业名", "ok": bool(P.NAME_RE.match(name)), "note": (job_n + (f"（{name} 已在用，加了后缀）" if job_n != name else "")) if name else "要选人"}]
+    job_note = (i18n.t("fleet.note_job_suffix", lang, job=job_n, name=name) if job_n != name else job_n) if name else i18n.t("fleet.note_pick_person", lang)
+    items = [{"code": "job", "item": i18n.t("fleet.item_job", lang), "ok": bool(P.NAME_RE.match(name)), "note": job_note}]
     out = {"kind": kind, "pool": pool, "private": is_private(cfg, pool), "person": name, "new_person": name not in ppl, "mine": mine,
            "job": job_n, "ref": ref_sid, "orig_spec": orig_spec, "specs": specs, "checked_at": info.get("t"), "items": items}
     if base is None:
-        items.append({"item": "模板作业", "ok": False, "note": "开机参数里没有这个池的克隆配置：先与平台核对"})
+        items.append({"code": "template", "item": i18n.t("fleet.item_template", lang), "ok": False, "note": i18n.t("fleet.note_no_template", lang)})
         return out
     nodes = pool_nodes(cfg, pool)
     release = [(cast(dict, old)["ssh"], cast(dict, old)["port"])] if stopping else []
     prefer = int(old["port"]) if old else back_port(cfg, pool, name)
     try:
-        port, why = pick_port(cfg, nodes, used_ports(cfg), prefer, release, lambda n, p: tcp_cached(n, p, tcp=tcp), what="原端口" if old else "上次的端口")
-        items.append({"item": "端口", "ok": True, "note": f"{port}（{why}）"})
+        what = i18n.t("fleet.port_prev" if old else "fleet.port_last", lang)
+        port, why = pick_port(cfg, nodes, used_ports(cfg), prefer, release, lambda n, p: tcp_cached(n, p, tcp=tcp), what=what, lang=lang)
+        items.append({"code": "port", "item": i18n.t("fleet.item_port", lang), "ok": True, "note": i18n.t("fleet.note_port", lang, port=port, why=why)})
     except P.PlatformError as x:
         port = None
-        items.append({"item": "端口", "ok": False, "note": str(x)})
-    img, cmd, src = settings_of(pp)
+        items.append({"code": "port", "item": i18n.t("fleet.item_port", lang), "ok": False, "note": str(x)})
+    img, cmd, src = settings_of(pp, lang=lang)
     orig_gpus = gpus_of_clone(base)
     c = compose(base, job_n or "?", img, cmd, port or 0, spec=chosen_spec, gpus=req_gpus if kind == "open" else None)
     same_spec = bool(orig_spec and chosen_spec == orig_spec)
     out.update(summary(c), spec=chosen_spec, spec_name=spec_name(specs, chosen_spec), orig_gpus=orig_gpus, nodes=nodes,
                sid=sid_of(nodes[0], port) if port and len(nodes) == 1 and same_spec else None, image_src=src, job=job_n)
     if kind == "move":
-        out["after"] = (f"换好后原自用主机 {cast(dict, old)['id']} 标成已归还，新节点接入自用（照抄现有自用主机，worker 自动拉起；原来的队列登记可到新主机页接上）" if mine
-                        else f"换好后按新节点与端口重新登记（删掉旧的 {cast(dict, old)['id']}），给出新的连接命令")
+        out["after"] = i18n.t("fleet.after_move_mine" if mine else "fleet.after_move_fleet", lang, id=cast(dict, old)["id"])
     elif mine and old and not old.get("mine"):
-        out["after"] = "开好后接入自用：主机清单里这台从组内服务器移到自用主机（照抄现有自用主机，worker 自动拉起、开保活）"
+        out["after"] = i18n.t("fleet.after_swap_to_mine", lang)
     elif mine and not old:
         # config.add_mine_host 遇到同一 ssh 与端口、已归还的自用主机就恢复那一块（端口沿用上次的、多半落回同一节点时）
         back = next((h["id"] for h in all_hosts() if h.get("returned") and port and int(h.get("port") or 0) == port and h.get("ssh") in nodes), None)
-        out["after"] = (f"开好后接入自用：恢复已归还的自用主机 {back}（落在同一 ssh 与端口），worker 自动拉起、开保活" if back
-                        else "开好后接入自用：主机清单加一台自用主机（照抄现有自用主机，worker 自动拉起、开保活）")
+        out["after"] = i18n.t("fleet.after_open_mine_back", lang, back=back) if back else i18n.t("fleet.after_open_mine_new", lang)
     elif mine and old:
-        out["after"] = "开好后接成你的自用主机，worker 自动拉起、开保活"
+        out["after"] = i18n.t("fleet.after_swap_mine_mine", lang)
     elif (old or {}).get("mine"):
-        out["after"] = f"开好后这台从 {cast(dict, old)['holder']} 的自用主机移到组内服务器，交给 {name or '？'}（自用主机 {cast(dict, old)['id']} 标成已归还）"
+        out["after"] = i18n.t("fleet.after_swap_from_mine", lang, holder=cast(dict, old)["holder"], name=name or "？", id=cast(dict, old)["id"])
     elif old and chosen_spec and orig_spec and not same_spec:
-        out["after"] = f"改选了规格，开好后若落到新节点会按新 id 重新登记、删掉旧的 {old['id']}"
+        out["after"] = i18n.t("fleet.after_swap_new_spec", lang, id=old["id"])
     known = info.get("images") or {}
     repo, tag = _repo_of(img or "")
     tags = next((v for k, v in known.items() if k == repo or repo.endswith("/" + k) or k.endswith("/" + repo)), None)
-    items.append({"item": "镜像", "ok": None if tags is None else any(x in (img, tag) for x in tags),
-                  "note": img if tags is None or any(x in (img, tag) for x in tags) else f"上次核对时仓库里没有 {tag}"})
+    items.append({"code": "image", "item": i18n.t("fleet.item_image", lang),
+                  "ok": None if tags is None else any(x in (img, tag) for x in tags),
+                  "note": img if tags is None or any(x in (img, tag) for x in tags) else i18n.t("fleet.note_img_missing", lang, tag=tag)})
     if pp.get("slots") and not pp.get("image"):       # 占着服务器、还没读到现有作业的：别默默用默认镜像
-        items[-1] = {"item": "镜像", "ok": None, "note": f"还没读到 {name} 现有作业的镜像，先「与平台核对」；现在会用默认的 {img}"}
+        items[-1] = {"code": "image", "item": i18n.t("fleet.item_image", lang), "ok": None, "pending": True,
+                     "note": i18n.t("fleet.note_img_pending", lang, name=name, img=img)}
     priv = is_private(cfg, pool)
     q = quota_usage(cfg)
     lim = q["private_max"] if priv else q["public_max"]
@@ -1526,14 +1540,17 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
     old_gpus = q["by_id"].get(old["id"], orig_gpus) if stopping and old else 0
     final_gpus = out.get("gpus") or 1
     after = max(0, used_gpus - old_gpus) + final_gpus
-    items.append({"item": "配额", "ok": lim is None or after <= lim,
-                  "note": f"{'专用' if priv else '公用'}池开完 {after} 卡" + (f"（上限 {lim} 卡）" if lim is not None else "")})
+    lim_txt = i18n.t("fleet.note_quota_lim", lang, lim=lim) if lim is not None else ""
+    items.append({"code": "quota", "item": i18n.t("fleet.item_quota", lang), "ok": lim is None or after <= lim,
+                  "note": i18n.t("fleet.note_quota", lang, kind=i18n.t("fleet.pool_private" if priv else "fleet.pool_public", lang),
+                                 after=after, lim=lim_txt)})
     if kind == "move" and not chosen_spec:
-        items.append({"item": "规格", "ok": False, "note": "要选目标规格"})
+        items.append({"code": "spec", "item": i18n.t("fleet.item_spec", lang), "ok": False, "note": i18n.t("fleet.note_spec_required", lang)})
     elif kind == "move" and orig_spec and same_spec:
-        items.append({"item": "规格", "ok": False, "note": f"与当前规格（{spec_name(specs, orig_spec)}）相同：原地重启请用「续租」"})
+        items.append({"code": "spec", "item": i18n.t("fleet.item_spec", lang), "ok": False,
+                      "note": i18n.t("fleet.note_spec_same", lang, spec=spec_name(specs, orig_spec))})
     elif chosen_spec:
         ok, note = check_spec(specs, chosen_spec, freed=bool(stopping and same_spec), cached=True, checked_at=info.get("t"),
-                              gpus=out.get("gpus"), freed_gpus=orig_gpus if (stopping and same_spec) else 0)
-        items.append({"item": "规格", "ok": ok, "note": note})
+                              gpus=out.get("gpus"), freed_gpus=orig_gpus if (stopping and same_spec) else 0, lang=lang)
+        items.append({"code": "spec", "item": i18n.t("fleet.item_spec", lang), "ok": ok, "note": note})
     return out

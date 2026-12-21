@@ -2046,7 +2046,7 @@ var memPref=null;
 function norm(v){return v==="zh-CN"||v==="en"||v==="auto"?v:"";}
 function readStore(k){try{var r=localStorage.getItem(k);if(!r)return"";try{var p=JSON.parse(r);return typeof p==="string"?norm(p):"";}catch(y){return norm(r);}}catch(x){return"";}}
 function writeOwn(p){memPref=p;try{localStorage.setItem(OWN_KEY,p);}catch(x){}}
-function sysLang(){var list=[];if(navigator){if(Array.isArray(navigator.languages))list=list.concat(navigator.languages);if(navigator.language)list.push(navigator.language);}for(var i=0;i<list.length;i++){var s=String(list[i]||"").trim().toLowerCase();if(s==="en"||s.indexOf("en-")===0)return"en";if(s==="zh"||s.indexOf("zh-")===0)return"zh-CN";}return"zh-CN";}
+function sysLang(){var list=[];if(navigator){if(Array.isArray(navigator.languages))list=list.concat(navigator.languages);if(navigator.language)list.push(navigator.language);}for(var i=0;i<list.length;i++){var s=String(list[i]||"").trim().replace(/_/g,"-").toLowerCase();if(s==="en"||s.indexOf("en-")===0)return"en";if(s==="zh"||s.indexOf("zh-")===0)return"zh-CN";}return"zh-CN";}
 function curPref(){if(memPref)return memPref;var own=readStore(OWN_KEY);if(own)return own;var b=readStore(BOARD_KEY);if(b)return b;return"auto";}
 function resolve(p){return p==="zh-CN"||p==="en"?p:sysLang();}
 function recOf(el){var r=orig.get(el);if(!r){r={};orig.set(el,r);}return r;}

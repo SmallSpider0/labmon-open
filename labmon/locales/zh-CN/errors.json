@@ -54,6 +54,8 @@
   "ann_fields": "请检查公告字段",
   "ann_rate": "公告推送间隔至少一分钟，请稍后再发",
   "standby": "这台看板服务是备用：要动东西到主那台做",
+  "standby_view": "这台看板服务是备用：页面上的数据可能不是最新的，要动东西到主看板做",
+  "standby_blocked": "{what}没做：{detail}",
   "collect": "当前为备用看板，暂不可采集",
   "standby_unknown": "这台看板服务是备用（租约不在这台手里）：要动东西到主那台做；确认没有别的看板服务在跑时 labmon server lease --take",
   "standby_bad": "这台看板服务是备用：{home} 下的租约文件写坏了（{reason}），两边都不自动抢；确认没有别的看板服务在跑后，在这台上 labmon server lease --take",

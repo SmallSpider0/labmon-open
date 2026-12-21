@@ -54,6 +54,8 @@
   "ann_fields": "Check the announcement fields.",
   "ann_rate": "Wait at least one minute between announcement pushes.",
   "standby": "This dashboard is on standby. Use the primary for changes.",
+  "standby_view": "This dashboard is on standby. Data shown here may be stale. Use the primary dashboard for changes.",
+  "standby_blocked": "{what} was skipped: {detail}",
   "collect": "Collection is unavailable on the standby dashboard.",
   "standby_unknown": "This dashboard is on standby. Use the primary for changes. Run labmon server lease --take only after confirming no other dashboard is running.",
   "standby_bad": "Standby. The lease file under {home} is corrupt ({reason}). Automatic takeover is disabled on both nodes. Confirm no other dashboard is running before running labmon server lease --take here.",

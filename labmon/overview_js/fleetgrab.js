@@ -811,7 +811,7 @@ function grabWizValidate({includePreview = true} = {}) {
   if (pChk.err) return pChk.err;
   const wChk = grabCheckWaitHours(W.wait_h, W.infinite);
   if (wChk.err) return wChk.err;
-  if (includePreview && W.pv && W.pv.can_create === false) {
+  if (includePreview && W.pv && (W.pv.can_create === false || !!W.pv.block_code)) {
     return W.pv.block_reason || t("admin.grab_err_no_template_all");
   }
   return "";
@@ -1359,21 +1359,27 @@ function grabPreviewHtml(W) {
   if (!W.pv) return "";
   const pv = W.pv, checks = Array.isArray(pv.target_checks) ? pv.target_checks : null;
   if (checks && checks.length) {
-    const blocked = pv.can_create === false;
+    const blocked = pv.can_create === false || !!pv.block_code;
     const anyReady = checks.some(c => c.ok);
     const colon = langResolved() === "en" ? ": " : "：";
     const rows = checks.map(tc => {
+      const codes = Array.isArray(tc.reason_codes) ? tc.reason_codes : null;
+      const hasCode = c => !!codes && codes.includes(c);
       let stateTxt = "", mark = "•", cls = "warn";
-      if (!tc.template_ok) {
+      if (!tc.template_ok || hasCode("no_template")) {
         mark = "✕"; cls = "err"; stateTxt = t("admin.grab_pv_no_tpl");
       } else if (tc.ok) {
         mark = "✓"; cls = "ok";
         const avTxt = tc.free_gpus != null ? t("admin.grab_pv_free_n", {n: tc.free_gpus}) : t("admin.grab_pv_free");
         stateTxt = t("admin.grab_pv_ready", {avail: avTxt});
-      } else if (tc.unknown_free && tc.quota?.ok !== false) {
+      } else if ((codes ? hasCode("unknown_free") : !!tc.unknown_free)
+        && !(codes ? hasCode("quota") : tc.quota?.ok === false)
+        && !hasCode("pending_cleanup")) {
         stateTxt = t("admin.grab_pv_unknown");
       } else {
-        const whyShort = tc.exhausted ? t("admin.grab_pv_full") : (!tc.quota?.ok ? t("admin.grab_pv_quota_full") : (tc.reasons?.[0] || t("admin.grab_pv_unavail")));
+        const whyShort = (codes ? hasCode("exhausted") : !!tc.exhausted) ? t("admin.grab_pv_full")
+          : (codes ? hasCode("quota") : !tc.quota?.ok) ? t("admin.grab_pv_quota_full")
+          : (tc.reasons?.[0] || t("admin.grab_pv_unavail"));
         stateTxt = t("admin.grab_pv_wait_why", {why: whyShort});
       }
       const spTxt = tc.resolved_spec_name ? ` · ${tc.resolved_spec_name}` : "";

@@ -16,7 +16,7 @@ import shlex
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, TypedDict
 
-from . import config as CF, storage
+from . import config as CF, i18n, storage
 
 SOURCES = ("hosts", "member", "guest", "ephemeral")
 LINKS = ("ssh", "agent", "push")
@@ -616,142 +616,84 @@ def host_runtime(entry: Mapping[str, Any] | None) -> HostRuntime:
     return HostRuntime(os=os_name, accel=accel, win_maint_ready=entry.get("win_maint_ready") is True)
 
 
+def _cap_notice(key: str, **params: object) -> i18n.Notice:
+    zh = i18n.t("caps." + key, "zh-CN", **params)
+    return i18n.Notice(zh, "caps." + key, params)
+
+
+def _cap_text(key: str, lang: str, **params: object) -> str:
+    return i18n.t("caps." + key, lang, **params)
+
+
 def host_tags(caps: HostCaps, *, runtime: HostRuntime | None = None,
-              pool_label: str | None = None, holder: str | None = None) -> list[dict]:
+              pool_label: str | None = None, holder: str | None = None,
+              lang: str = "zh-CN") -> list[dict]:
     """服务端一处生成展示标签（Q11）：固定顺序（归属 → 期限 → 盘 → 连通 → 系统），至多 4 个。
     常见默认“共享盘常驻自用机”（public、无池、无外租/截止/计费、共享盘、SSH、Linux+CUDA 或未知系统）返回空列表。"""
     tags: list[dict] = []
 
+    def _add(k: str, text_key: str, tip_key: str, **params: object) -> None:
+        tags.append({"k": k, "text": _cap_text(text_key, lang, **params), "tip": _cap_text(tip_key, lang, **params)})
+
     # 1. 归属（tenancy）
     if caps.pool:
         pl = (pool_label or caps.pool).strip()
-        tags.append({
-            "k": "tenancy",
-            "text": f"池·{pl}",
-            "tip": f"共有算力池「{pl}」成员，按池公平份额逐行认领共享清单",
-        })
+        _add("tenancy", "tag_pool", "tag_pool_tip", pool=pl)
     elif caps.tenancy == "borrowed":
         who = (holder or "").strip()
+        pad = _cap_text("tag_borrowed_who_pad", lang, who=who) if who else ""
         tags.append({
             "k": "tenancy",
-            "text": f"借自 {who}" if who else "借来",
-            "tip": f"借用{f' {who} ' if who else ''}的组内服务器，对方优先使用并在约定或对方租期前归还",
+            "text": _cap_text("tag_borrowed_who", lang, who=who) if who else _cap_text("tag_borrowed", lang),
+            "tip": _cap_text("tag_borrowed_tip", lang, who=pad),
         })
     elif caps.tenancy == "member_auto":
-        tags.append({
-            "k": "tenancy",
-            "text": "个人",
-            "tip": "组员本人自动接入的服务器，仅运行本人项目，看板不接管保活",
-        })
+        _add("tenancy", "tag_member_auto", "tag_member_auto_tip")
     elif caps.tenancy == "personal":
-        tags.append({
-            "k": "tenancy",
-            "text": "个人",
-            "tip": "个人私有主机，仅机主本人可见与使用",
-        })
+        _add("tenancy", "tag_personal", "tag_personal_tip")
     elif caps.tenancy == "owner_shared":
-        tags.append({
-            "k": "tenancy",
-            "text": "个人·共享",
-            "tip": "机主共享给指定成员的个人主机，机主任务优先，非机主受目录围栏约束",
-        })
+        _add("tenancy", "tag_owner_shared", "tag_owner_shared_tip")
     elif caps.tenancy == "colab_pool":
-        tags.append({
-            "k": "tenancy",
-            "text": "Colab 池",
-            "tip": "私人付费 Colab 池实例，仅池成员可见与使用，不计入组内公平份额与公开用量",
-        })
+        _add("tenancy", "tag_colab_pool", "tag_colab_pool_tip")
     elif caps.tenancy == "ephemeral":
-        tags.append({
-            "k": "tenancy",
-            "text": "临时实例",
-            "tip": "个人付费临时实例，不计入组内公平份额",
-        })
+        _add("tenancy", "tag_ephemeral", "tag_ephemeral_tip")
 
     # 2. 期限（lifetime）
     if caps.lifetime == "ttl" or caps.billing == "hourly":
-        tags.append({
-            "k": "lifetime",
-            "text": "限时计费",
-            "tip": "按时计费且有运行时长上限（如 24 小时），长任务请注意剩余时长与余额",
-        })
+        _add("lifetime", "tag_ttl", "tag_ttl_tip")
     elif caps.platform_ops == "remind":
-        tags.append({
-            "k": "lifetime",
-            "text": "外租限时" if caps.deadline else "外租",
-            "tip": (
-                "外平台租用主机，看板仅做租期提醒与到期前截止准入，不代操作平台续租；长任务请写 est_min"
-                if caps.deadline
-                else "外平台租用主机，看板仅做租期提醒，需前往外平台手动续租"
-            ),
-        })
+        _add(
+            "lifetime",
+            "tag_external_deadline" if caps.deadline else "tag_external",
+            "tag_external_deadline_tip" if caps.deadline else "tag_external_tip",
+        )
     elif caps.deadline:
-        tags.append({
-            "k": "lifetime",
-            "text": "限时归还",
-            "tip": "有借用约定或到期截止，长任务请写 est_min，到期前跑不完的不放行",
-        })
+        _add("lifetime", "tag_deadline", "tag_deadline_tip")
 
     # 3. 盘（disk）
     if caps.home[0] == "ephemeral":
-        tags.append({
-            "k": "disk",
-            "text": "临时盘",
-            "tip": "实例结束即清空本地盘，重要产物请及时写回云盘或取回",
-        })
+        _add("disk", "tag_disk_eph", "tag_disk_eph_tip")
     elif caps.home[0] == "local":
-        tags.append({
-            "k": "disk",
-            "text": "本机盘",
-            "tip": "独立工作盘，产物仅留在本机，不支持共享清单与跨主机文件互通",
-        })
+        _add("disk", "tag_disk_local", "tag_disk_local_tip")
 
     # 4. 连通（link）
     if caps.link == "agent":
-        tags.append({
-            "k": "link",
-            "text": "客户端直连",
-            "tip": "经本机客户端主动连接看板，无需开放 SSH 端口，队列与日志经看板转发",
-        })
+        _add("link", "tag_link_agent", "tag_link_agent_tip")
     elif caps.link == "push":
-        tags.append({
-            "k": "link",
-            "text": "主动上报",
-            "tip": "实例定期主动向看板上报状态，仅支持监控与远程停止",
-        })
+        _add("link", "tag_link_push", "tag_link_push_tip")
 
     # 5. 系统提示（sys，来自运行时特征）
     if runtime is not None:
         if runtime.os == "windows":
-            tags.append({
-                "k": "sys",
-                "text": "Windows",
-                "tip": "原生 Windows 主机，不启用 GPU 保活，清单按本机路径写法",
-            })
+            _add("sys", "tag_sys_win", "tag_sys_win_tip")
         elif runtime.os == "darwin" and runtime.accel == "mps":
-            tags.append({
-                "k": "sys",
-                "text": "Mac MPS",
-                "tip": "Apple Silicon 统一内存单卡互斥，不支持同卡多任务共享",
-            })
+            _add("sys", "tag_sys_mps", "tag_sys_mps_tip")
         elif runtime.os == "darwin":
-            tags.append({
-                "k": "sys",
-                "text": "macOS",
-                "tip": "macOS 主机，默认保留桌面 CPU 核",
-            })
+            _add("sys", "tag_sys_mac", "tag_sys_mac_tip")
         elif runtime.accel == "tpu":
-            tags.append({
-                "k": "sys",
-                "text": "TPU",
-                "tip": "TPU 加速实例",
-            })
+            _add("sys", "tag_sys_tpu", "tag_sys_tpu_tip")
         elif runtime.accel == "cpu":
-            tags.append({
-                "k": "sys",
-                "text": "纯 CPU",
-                "tip": "无独立 GPU，仅运行纯 CPU 任务（gpus=0）",
-            })
+            _add("sys", "tag_sys_cpu", "tag_sys_cpu_tip")
 
     return tags[:MAX_HOST_TAGS]
 
@@ -795,23 +737,23 @@ class FeatureSpec:
     check: Callable[[HostCaps, HostRuntime | None], tuple[bool, str]]
 
 
-def _need_worker(caps: HostCaps, msg: str) -> tuple[bool, str]:
-    return (True, "") if caps.runner == "worker" else (False, msg)
+def _need_worker(caps: HostCaps, key: str) -> tuple[bool, str]:
+    return (True, "") if caps.runner == "worker" else (False, _cap_notice(key))
 
 
 def _check_deps_cross_host(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.runner != "worker":
-        return False, "临时实例未运行 worker，暂不支持作为下游消费跨主机依赖（after=）；其运行/完成状态可作为上游被其他主机依赖"
+        return False, _cap_notice("unsup_deps_cross_eph")
     return True, ""
 
 
 def _check_gang_cross_host(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.runner != "worker" or caps.source == "ephemeral":
-        return False, "临时实例不支持跨主机成组起跑（gang=）"
+        return False, _cap_notice("unsup_gang_eph")
     if caps.home[0] != "shared":
-        return False, "本机盘主机不共享集群目录，不支持跨主机成组起跑（gang=）"
+        return False, _cap_notice("unsup_gang_local")
     if caps.pool is not None:
-        return False, "共有算力池清单不支持成组起跑（gang=）"
+        return False, _cap_notice("unsup_gang_pool")
     return True, ""
 
 
@@ -819,67 +761,65 @@ def _check_pool_claim(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, st
     if caps.claim:
         return True, ""
     if caps.source == "ephemeral":
-        return False, "临时实例不参与算力池与同盘域共享清单认领"
+        return False, _cap_notice("unsup_pool_claim_eph")
     if caps.link == "agent":
-        return False, "出站 Agent 主机不支持共享清单认领"
+        return False, _cap_notice("unsup_pool_claim_agent")
     if caps.source == "member":
-        return False, "组员本人自动接入主机仅运行本人项目，不认领共享清单"
-    return False, "本机盘主机不共享集群目录，不支持算力池与同盘域共享清单认领"
+        return False, _cap_notice("unsup_pool_claim_member")
+    return False, _cap_notice("unsup_pool_claim_local")
 
 
 def _check_pool_join(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.runner != "worker" or caps.source == "ephemeral":
-        return False, "临时实例不可加入共有算力池"
+        return False, _cap_notice("unsup_pool_join_eph")
     if caps.link == "agent":
-        return False, "出站 Agent 主机不可加入共有算力池"
+        return False, _cap_notice("unsup_pool_join_agent")
     if caps.home[0] != "shared":
-        return False, "本机盘主机不共享集群目录，不可加入共有算力池"
+        return False, _cap_notice("unsup_pool_join_local")
     if caps.source == "member":
-        return False, "组员本人自动接入主机不可直接加入共有算力池，需先由管理员登记为常驻主机"
+        return False, _cap_notice("unsup_pool_join_member")
     if caps.tenancy == "borrowed":
-        if caps.source == "guest":
-            return False, "借来的主机不可加入共有算力池（同共享盘下会自动代领借用项目的池清单）"
-        return False, "换人借用的主机不可加入共有算力池"
+        return False, _cap_notice("unsup_pool_join_guest" if caps.source == "guest" else "unsup_pool_join_swap")
     return True, ""
 
 
 def _check_pause(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.runner != "worker" or "override" not in caps.ops:
-        return False, "临时实例按时计费且未运行 worker，不支持暂停/优先临时指令（可直接停止实例）"
+        return False, _cap_notice("unsup_pause")
     return True, ""
 
 
 def _check_job_kill(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.runner != "worker" or "queue_kill" not in caps.ops:
-        return False, "临时实例当前仅支持停止整个实例，不支持单任务受控终止"
+        return False, _cap_notice("unsup_job_kill")
     return True, ""
 
 
 def _check_job_retry(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.runner != "worker" or "queue_retry" not in caps.ops:
-        return False, "临时实例未运行 worker 清单队列，不支持受控重跑"
+        return False, _cap_notice("unsup_job_retry")
     return True, ""
 
 
 def _check_job_log(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if "job_log" not in caps.ops:
-        return False, "主动上报临时实例仅在上报状态时附带末行日志，不支持在线拉取完整任务日志"
+        return False, _cap_notice("unsup_job_log")
     return True, ""
 
 
 def _check_deadline_admit(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.runner != "worker":
-        return False, "临时实例未运行 worker，仅提供到期提醒，不做自动截止准入"
+        return False, _cap_notice("unsup_deadline_worker")
     if not caps.deadline:
-        return False, "当前主机未配置到期截止时刻（如外租到期时间或借用约定），无需截止准入"
+        return False, _cap_notice("unsup_deadline_none")
     return True, ""
 
 
 def _check_fair_share(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.runner != "worker" or caps.tenancy in ("ephemeral", "colab_pool"):
-        return False, "临时实例为个人付费算力，不计入组内公平份额"
+        return False, _cap_notice("unsup_fair_eph")
     if caps.home[0] != "shared":
-        return False, "本机盘主机不共享集群用量历史，仅在本机内做公平份额调度"
+        return False, _cap_notice("unsup_fair_local")
     return True, ""
 
 
@@ -887,45 +827,45 @@ def _check_platform_renew(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool
     if caps.platform_ops == "scm":
         return True, ""
     if caps.platform_ops == "remind":
-        return False, "外平台租用主机仅做租期提醒，需前往对应外平台手动续租"
+        return False, _cap_notice("unsup_renew_remind")
     if caps.source == "ephemeral":
-        return False, "临时实例不支持平台续租，到期后需重新创建实例"
-    return False, "自有主机不归属 SCM 平台，无需平台续租与开关机"
+        return False, _cap_notice("unsup_renew_eph")
+    return False, _cap_notice("unsup_renew_owned")
 
 
 def _check_platform_grab(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.platform_ops != "scm" or caps.link != "ssh":
         if caps.platform_ops == "remind":
-            return False, "外平台租用主机不支持 SCM 目标池自动抢卡"
+            return False, _cap_notice("unsup_grab_remind")
         if caps.source == "ephemeral":
-            return False, "临时实例不支持 SCM 目标池自动抢卡"
-        return False, "仅 SCM 平台 SSH 主机支持目标池自动抢卡"
+            return False, _cap_notice("unsup_grab_eph")
+        return False, _cap_notice("unsup_grab_other")
     if caps.tenancy == "borrowed":
-        return False, "这台正在借用中，请先完成归还再创建跨池抢卡任务"
+        return False, _cap_notice("unsup_grab_borrowed")
     if caps.pool is not None:
-        return False, "共有算力池成员主机暂不支持跨池自动抢卡，请先移出算力池并撤回常驻登记"
+        return False, _cap_notice("unsup_grab_pool")
     return True, ""
 
 
 def _check_lease_remind(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.lifetime in ("leased", "ttl"):
         return True, ""
-    return False, "自有常驻主机无固定租期，不触发到期提醒"
+    return False, _cap_notice("unsup_lease_owned")
 
 
 def _check_keepalive(caps: HostCaps, rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.keepalive != "own":
         if caps.source == "member":
-            return False, "组员本人自动接入主机不接管 GPU 保活，避免干扰持有人自开保活"
+            return False, _cap_notice("unsup_ka_member")
         if caps.source == "ephemeral":
-            return False, "临时实例不使用集群 GPU 保活脚本（会话保活由客户端单独管理）"
+            return False, _cap_notice("unsup_ka_eph")
         if caps.home[0] == "local":
-            return False, "本机盘主机不依赖集群平台空闲回收机制，不启用 GPU 保活"
-        return False, "当前主机不启用 worker 自动 GPU 保活"
+            return False, _cap_notice("unsup_ka_local")
+        return False, _cap_notice("unsup_ka_other")
     if rt is not None and rt.os == "windows":
-        return False, "原生 Windows 主机不启用 GPU 保活脚本"
+        return False, _cap_notice("unsup_ka_win")
     if rt is not None and rt.accel == "mps":
-        return False, "Apple Silicon MPS 主机无 CUDA 保活机制"
+        return False, _cap_notice("unsup_ka_mps")
     return True, ""
 
 
@@ -933,65 +873,65 @@ def _check_disk_scan_shared(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bo
     if caps.disk_scan == "shared":
         return True, ""
     if caps.source == "guest":
-        return False, "借来的主机不扫描集群共享盘"
+        return False, _cap_notice("unsup_scan_shared_guest")
     if caps.source == "member":
-        return False, "组员本人自动接入主机不扫描全组共享盘"
+        return False, _cap_notice("unsup_scan_shared_member")
     if caps.disk_scan == "work":
-        return False, "本机盘主机仅扫描本机工作盘，不扫描集群共享盘"
-    return False, "临时实例不扫描集群共享盘"
+        return False, _cap_notice("unsup_scan_shared_work")
+    return False, _cap_notice("unsup_scan_shared_eph")
 
 
 def _check_disk_scan_work(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.disk_scan == "work":
         return True, ""
     if caps.source in ("guest", "member"):
-        return False, "共享盘主机不启用独立工作盘扫描与闸门"
+        return False, _cap_notice("unsup_scan_work_guest")
     if caps.disk_scan == "shared":
-        return False, "共享盘主机走集群共享盘与根盘新写入监控，不启用独立工作盘闸门"
-    return False, "临时实例不启用独立工作盘扫描"
+        return False, _cap_notice("unsup_scan_work_shared")
+    return False, _cap_notice("unsup_scan_work_eph")
 
 
 def _check_scratch_expire(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.source == "ephemeral" or caps.home[0] == "ephemeral":
-        return False, "临时实例生命周期结束后自动销毁，不启用过期单格临时目录定时回收"
+        return False, _cap_notice("unsup_scratch_eph")
     if caps.runner != "worker":
-        return False, "当前主机未运行 worker，不启用过期单格临时目录定时回收"
+        return False, _cap_notice("unsup_scratch_worker")
     if caps.home[0] != "local" or caps.disk_scan != "work":
-        return False, "共享盘主机不启用本机 .tmp/jobs 定时自动回收"
+        return False, _cap_notice("unsup_scratch_shared")
     return True, ""
 
 
 def _check_worker_ctrl(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.runner != "worker" or "worker_start" not in caps.ops:
-        return False, "临时实例未运行常驻 worker，不支持远程启停与限流 worker"
+        return False, _cap_notice("unsup_worker_ctrl")
     return True, ""
 
 
 def _check_fleet_usage(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.tenancy == "colab_pool":
-        return False, "Colab 池为私人付费算力，不进入组内公开使用记录（用量与按人拆账独立记在 Colab 池账本）"
+        return False, _cap_notice("unsup_usage_colab_pool")
     if caps.runner != "worker" or caps.tenancy == "ephemeral":
-        return False, "临时实例为个人付费算力，不进入组内使用记录（用量按规格单独记在「我的 Colab」）"
+        return False, _cap_notice("unsup_usage_eph")
     if caps.tenancy == "personal":
-        return False, "个人私有主机严格隔离，不进入组内公开使用记录，仅机主本人可见"
+        return False, _cap_notice("unsup_usage_personal")
     if caps.tenancy == "owner_shared":
-        return False, "个人共享主机归属机主个人，不进入组内公开使用记录，仅机主本人可见"
+        return False, _cap_notice("unsup_usage_owner_shared")
     if caps.tenancy == "member_auto":
-        return False, "组员自动接入主机由组内服务器探测单独记账，不按常规主机重复纳入"
+        return False, _cap_notice("unsup_usage_member")
     if caps.source == "guest":
-        return False, "同盘借用中服务器由组内服务器探测按借用方记账，不重复按常规主机记入"
+        return False, _cap_notice("unsup_usage_guest")
     return True, ""
 
 
 def _check_gpu_idle_tight(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.billing == "hourly":
         return True, ""
-    return False, "常驻主机不按小时/CU 计费，沿用项目默认 gpu_idle 门槛"
+    return False, _cap_notice("unsup_idle_tight")
 
 
 def _check_maintenance(c: HostCaps, rt: HostRuntime | None) -> tuple[bool, str]:
     if c.source != "hosts" or c.tenancy == "borrowed" or c.runner != "worker" or not {"fetch", "override"} <= c.ops:
-        return False, "仅支持可下发指令和回报状态的非借用常驻主机"
+        return False, _cap_notice("unsup_maint")
     return True, ""
 
 
@@ -999,26 +939,26 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
     "host_maint": FeatureSpec("主机维护", "预约截止并等待任务自然排空", _check_maintenance),
     "win_maint_task": FeatureSpec("Windows 自动更新", "本地看板宿主的独立维护任务",
         lambda c, rt: (True, "") if _check_maintenance(c, rt)[0] and c.tenancy == "public" and rt and rt.win_maint_ready
-        else (False, "需要已绑定且执行器在线的公共看板宿主")),
+        else (False, _cap_notice("unsup_win_maint"))),
     "shared_board": FeatureSpec(
         "共享主机看板", "在算力池页汇总多人共享的独立主机",
         lambda c, _rt: (True, "") if c.home[0] == "local" and c.tenancy in ("public", "owner_shared")
-        and not c.pool else (False, "仅适用于公共或已共享的独立主机"),
+        and not c.pool else (False, _cap_notice("unsup_shared_board")),
     ),
     "platform_fault": FeatureSpec(
         "平台故障待修",
         "记录 SCM 主机的故障待修状态，暂停普通掉线提醒",
-        lambda c, _rt: (True, "") if c.link == "ssh" and c.platform_ops == "scm" else (False, "仅支持 SCM SSH 主机"),
+        lambda c, _rt: (True, "") if c.link == "ssh" and c.platform_ops == "scm" else (False, _cap_notice("unsup_platform_fault")),
     ),
     "queue": FeatureSpec(
         "清单排队与多车道",
         "通过 worker 登记清单文件并按 par 并行调度",
-        lambda c, _rt: _need_worker(c, "临时实例未运行 worker，请通过客户端任务命令提交运行"),
+        lambda c, _rt: _need_worker(c, "unsup_queue"),
     ),
     "deps_local": FeatureSpec(
         "同机任务依赖（after=）",
         "在同一台主机上按 after= 依赖自动顺序放行",
-        lambda c, _rt: _need_worker(c, "当前仅支持客户端顺序执行，不支持 worker 依赖图（after=）"),
+        lambda c, _rt: _need_worker(c, "unsup_deps_local"),
     ),
     "deps_cross_host": FeatureSpec(
         "跨主机任务依赖（after=）",
@@ -1028,12 +968,12 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
     "needs_local": FeatureSpec(
         "本地依赖缓存（needs=）",
         "开跑前将大文件拷贝到本地盘并校验完整性",
-        lambda c, _rt: _need_worker(c, "临时实例无常驻本地缓存目录，不支持本地依赖（needs=）"),
+        lambda c, _rt: _need_worker(c, "unsup_needs_local"),
     ),
     "gang_local": FeatureSpec(
         "同机成组起跑（gang=）",
         "同机多任务按 gang= 预留资源并同步起跑",
-        lambda c, _rt: _need_worker(c, "临时实例不支持成组起跑（gang=）"),
+        lambda c, _rt: _need_worker(c, "unsup_gang_local_eph"),
     ),
     "gang_cross_host": FeatureSpec(
         "跨主机成组起跑（gang=）",
@@ -1058,7 +998,7 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
     "target_pause": FeatureSpec(
         "管理员暂停放行",
         "按主机或所属算力池暂停新任务，可指定放行项目",
-        lambda c, rt: (False, "临时实例不接收常驻主机调度设置") if c.source == "ephemeral" else _check_pause(c, rt),
+        lambda c, rt: (False, _cap_notice("unsup_target_pause_eph")) if c.source == "ephemeral" else _check_pause(c, rt),
     ),
     "crash_hold": FeatureSpec(
         "修复缓冲期",
@@ -1083,7 +1023,7 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
     "admit_resource": FeatureSpec(
         "显存 / 内存 / CPU 自动准入",
         "按历史用量估计与实时余量决定是否放行",
-        lambda c, _rt: _need_worker(c, "临时实例未运行 worker，不做显存/内存/CPU 自动准入记账"),
+        lambda c, _rt: _need_worker(c, "unsup_admit_resource"),
     ),
     "deadline_admit": FeatureSpec(
         "到期前截止准入",
@@ -1109,7 +1049,7 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "SCM 长任务提醒",
         "按周期租期提醒项目主人和实验会话核查任务断点",
         lambda c, _rt: (True, "") if c.platform_ops == "scm" and c.source == "hosts" and c.tenancy != "borrowed"
-        else (False, "仅适用于未借用的 SCM 常驻机"),
+        else (False, _cap_notice("unsup_task_lease")),
     ),
     "lease_remind": FeatureSpec(
         "租期 / 时长到期提醒",
@@ -1144,13 +1084,13 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
     "worker_alert": FeatureSpec(
         "worker 持续异常推送",
         "worker 异常、资源停止放行、GPU 采样失败或反复 OOM 时通知管理员或机主",
-        lambda c, rt: (False, "仅监控常驻主机的 worker") if c.source == "ephemeral" else _need_worker(c, "未运行 worker"),
+        lambda c, rt: (False, _cap_notice("unsup_worker_alert_eph")) if c.source == "ephemeral" else _need_worker(c, "unsup_worker_alert_noworker"),
     ),
     "compute_scope": FeatureSpec(
         "项目可用算力范围管控",
         "在项目「可用算力」中勾选或排除目标主机",
         lambda c, _rt: (
-            (False, "临时实例按项目临时启动，不通过项目可用算力范围开关控制")
+            (False, _cap_notice("unsup_compute_scope"))
             if (c.runner != "worker" or c.source == "ephemeral")
             else (True, "")
         ),
@@ -1166,12 +1106,12 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         lambda c, _rt: (
             (True, "")
             if c.runner == "worker"
-            else (False, "该临时实例为主动上报模式（Notebook track / attach），不经 worker 启动子进程，不自动注入 $LABMON_PROJ / $LABMON_PUBLIC / $LABMON_SHARED 与硬件自省环境变量；需统一队列与环境变量请改用 `labmon queue new colab:<池主> jobs.txt`")
+            else (False, _cap_notice("unsup_task_env"))
         ),
     ),
     "colab_drive_share": FeatureSpec(
         "Colab 池个人目录授权", "由池主供给端按实际授权范围执行",
-        lambda c, rt: (True, "") if c.tenancy == "colab_pool" else (False, "仅适用于 Colab 池"),
+        lambda c, rt: (True, "") if c.tenancy == "colab_pool" else (False, _cap_notice("unsup_colab_drive_share")),
     ),
     "colab_drive_public": FeatureSpec(
         "Colab 池公共资源", "按清单在本机复用本池只读缓存，需供给端和公共授权就绪",
@@ -1200,7 +1140,7 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         lambda c, _rt: (
             (True, "")
             if (c.tenancy == "colab_pool" and c.link == "agent" and COLAB_POOL_OPS.issubset(c.ops))
-            else (False, "仅 Colab 池托管临时 Agent 实例支持互信热卡连续复用（pool_lease_start / pool_lease_reset）")
+            else (False, _cap_notice("unsup_colab_warm_reuse"))
         ),
     ),
     "gpu_idle_tight": FeatureSpec(
@@ -1211,8 +1151,8 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
 }
 
 
-def supports(caps: HostCaps, feature: str, *, runtime: HostRuntime | None = None) -> tuple[bool, str]:
-    """查询能力 caps 是否支持功能 feature（唯一实现）：返回 (是否支持, 不支持时的自然中文原因)。
+def supports(caps: HostCaps, feature: str, *, runtime: HostRuntime | None = None, lang: str = "zh-CN") -> tuple[bool, str]:
+    """查询能力 caps 是否支持功能 feature（唯一实现）：返回 (是否支持, 不支持原因)。
     支持 FEATURE_NEEDS 登记项及动态操作键 `queue_ops:<op>`；未知功能名直接抛出 KeyError。"""
     if feature.startswith("queue_ops:"):
         op = feature.split(":", 1)[1].strip()
@@ -1220,23 +1160,27 @@ def supports(caps: HostCaps, feature: str, *, runtime: HostRuntime | None = None
             raise KeyError(f"空队列操作名：{feature!r}")
         if op in caps.ops:
             return True, ""
-        link_name = LINK_LABELS.get(caps.link, caps.link)
-        return False, f"当前连通方式（{link_name}）不支持远程操作 {op}"
+        link_name = _cap_text("link_" + caps.link, lang) if caps.link in LINK_LABELS else caps.link
+        return False, _cap_text("unsup_queue_op", lang, link=link_name, op=op)
     spec = FEATURE_NEEDS.get(feature)
     if spec is None:
         raise KeyError(f"未在 FEATURE_NEEDS 登记的功能：{feature!r}")
     ok, why = spec.check(caps, runtime)
     if ok:
         return True, ""
-    return False, why or f"当前主机不支持「{spec.label}」"
+    if not why:
+        return False, _cap_text("unsup_default", lang, label=spec.label)
+    if isinstance(why, i18n.Notice) and lang != "zh-CN":
+        return False, why.render(lang)
+    return False, str(why) if lang != "zh-CN" else why
 
 
-def host_features(caps: HostCaps, *, runtime: HostRuntime | None = None) -> list[dict]:
+def host_features(caps: HostCaps, *, runtime: HostRuntime | None = None, lang: str = "zh-CN") -> list[dict]:
     """按 FEATURE_NEEDS 顺序生成主机能力明细列表（唯一实现，#690 U4）：
     每项为 {key, label, desc, ok, why}，供主机详情「这台能做什么」、API 与集成测试复用。"""
     out: list[dict] = []
     for key, spec in FEATURE_NEEDS.items():
-        ok, why = supports(caps, key, runtime=runtime)
+        ok, why = supports(caps, key, runtime=runtime, lang=lang)
         out.append({
             "key": key,
             "label": spec.label,
@@ -1247,12 +1191,12 @@ def host_features(caps: HostCaps, *, runtime: HostRuntime | None = None) -> list
     return out
 
 
-def host_unsupported(caps: HostCaps, *, runtime: HostRuntime | None = None) -> dict[str, str]:
-    """仅返回不支持项的 {feature_key: 自然中文原因}（唯一实现，#690 U4）：
+def host_unsupported(caps: HostCaps, *, runtime: HostRuntime | None = None, lang: str = "zh-CN") -> dict[str, str]:
+    """仅返回不支持项的 {feature_key: 原因}（唯一实现，#690 U4）：
     随 attach_caps 写入快照主机条目（不含时间戳、零 ETag 抖动），前端结合 feature_meta() 还原完整能力清单与禁用提示。"""
     out: dict[str, str] = {}
     for key in FEATURE_NEEDS:
-        ok, why = supports(caps, key, runtime=runtime)
+        ok, why = supports(caps, key, runtime=runtime, lang=lang)
         if not ok:
             out[key] = why
     return out

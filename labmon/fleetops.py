@@ -263,6 +263,35 @@ OP_NAMES: dict[str | None, str] = {
     "move": "换节点", "open": "开机", "merge": "合并多卡", "borrow": "借来用", "recover": "自动拉起",
     "grab": "自动抢卡", "grab_reconcile": "抢卡核对", "grab_resolve": "抢卡善后",
 }
+_OP_NOTICE_KEYS: dict[str, str] = {
+    "sync": "op_sync", "renew": "op_renew", "ka": "op_ka_start", "off": "op_off", "swap": "op_swap",
+    "move": "op_move", "open": "op_open", "borrow": "op_borrow", "recover": "op_recover",
+    "grab": "op_grab", "grab_reconcile": "op_grab_reconcile", "grab_resolve": "op_grab_resolve",
+}
+_STEP_NOTICE_KEYS: dict[str, str] = {
+    "登录": "step_login", "读作业列表": "step_jobs", "核对各台": "step_check",
+    "补克隆配置": "step_clone", "读资源池与镜像": "step_pools", "汇总": "step_summary",
+    "探测并核对": "step_probe", "校验克隆配置": "step_validate", "停止旧作业": "step_stop_old",
+    "提交新作业、等运行": "step_submit", "等 ssh、开保活": "step_wait_ka", "等 ssh、拉起 worker": "step_wait_worker",
+}
+
+
+def op_name(kind: str | None, lang: str = "zh-CN") -> str:
+    """操作名唯一双语入口（OP_NAMES 为权威中文表，lang='en' 时走 notify 词典）。"""
+    key = _OP_NOTICE_KEYS.get(kind or "")
+    if not key:
+        return str(OP_NAMES.get(kind, kind or ""))
+    return i18n.notice(key) if lang == "zh-CN" else i18n.t("notify." + key, lang)
+
+
+def _step_notice(step_name: str) -> str:
+    if step_name in _STEP_NOTICE_KEYS:
+        return i18n.notice(_STEP_NOTICE_KEYS[step_name])
+    if "：" in step_name:
+        head, tail = step_name.split("：", 1)
+        if tail in _STEP_NOTICE_KEYS:
+            return i18n.notice("step_pair", name=head, step=i18n.notice(_STEP_NOTICE_KEYS[tail]))
+    return step_name
 
 
 def boot() -> dict:
@@ -3504,10 +3533,10 @@ def _note(kind: str, old: dict | None, name: str | None, x: dict) -> str:
             return "旧作业已停、合并新作业未提交成：已停旧机已安全归还或摘除登记，可在池里点「+ 开新的」补开。"
         # 已发停止请求或已停的操作必有旧服务器。
         if cast(dict, old).get("mine"):
-            return (f"你的自用主机 {cast(dict, old)['id']} 的作业已停、已标成归还"
-                    + (f"；{name} 的新作业还没提交：要接着开就在这个池点「+ 开新的」。" if kind in ("swap", "move") else "。"))
-        return (f"{cast(dict, old)['holder']} 的作业已停，这台从清单删掉登记（这次没删成的，看板下一轮自动再删）"
-                + ("；新作业还没登记上：要接着开就在这个池点「+ 开新的」。" if kind in ("swap", "move") else "。"))
+            key = "op_stopped_mine_more" if kind in ("swap", "move") else "op_stopped_mine"
+            return i18n.notice(key, id=cast(dict, old)["id"], name=name)
+        key = "op_stopped_fleet_more" if kind in ("swap", "move") else "op_stopped_fleet"
+        return i18n.notice(key, holder=cast(dict, old)["holder"])
     if x.get("stop_sent"):
         return i18n.notice("op_stopping", name=cast(dict, old)["label" if cast(dict, old).get("mine") else "holder"])
     return i18n.notice("op_none")
@@ -4041,16 +4070,16 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
                 r.step(note)
         cur = None
         key = {"force": "force_done", "gentle": "gentle_done"}.get(auto_mode or "", "renew_done")
-        notify([i18n.notice(key, hosts="、".join(done))], cat="fleet_ops")
+        notify([i18n.notice(key, hosts=i18n.notice_parts(done, separator="list_parts"))], cat="fleet_ops")
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面写明这一台此刻的状态
         note = _note("renew", cur, (cur["label"] if cur.get("mine") else cur["holder"]) if cur else None,
                      op().get("servers", {}).get(cur["id"], {}) if cur else {})
         rest = [srv[i]["holder"] for i in ids if srv[i]["holder"] not in done and srv[i].get("label") not in done
                 and (cur is None or i != cur["id"])]
         if done:
-            note = i18n.notice("renew_already", note=note, hosts="、".join(done))
+            note = i18n.notice("renew_already", note=note, hosts=i18n.notice_parts(done, separator="list_parts"))
         if cur and rest:
-            note = i18n.notice("renew_pending", note=note, hosts="、".join(rest))
+            note = i18n.notice("renew_pending", note=note, hosts=i18n.notice_parts(rest, separator="list_parts"))
         if auto_mode:
             t_fail = time.time() if t is None else t
             d_s = R.drain_margin_s(cfg)
@@ -4065,7 +4094,7 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
                             log(f"自动续租失败后解挂 {hid_f} idle_fast drain 异常：{ux}")
         steps = op().get("steps") or []
         r.fail(x, note)
-        step_name = steps[r.i]["name"] if r.i < len(steps) else "?"
+        step_name = _step_notice(steps[r.i]["name"]) if r.i < len(steps) else "?"
         notify([i18n.notice("renew_fail", step=step_name, reason=x, note=note)], cat="fleet_ops")
 
 
@@ -4201,7 +4230,7 @@ def _handle_recover_failure(sid: str, s: dict, label: str, down_since: int | Non
     note = _note("recover", s, s["label"] if s.get("mine") else s["holder"], srv_op)
     steps = op().get("steps") or []
     r.fail(exc, note)
-    step_name = steps[r.i]["name"] if r.i < len(steps) else "?"
+    step_name = _step_notice(steps[r.i]["name"]) if r.i < len(steps) else "?"
     err_msg = i18n.notice("recover_fail", label=label, step=step_name, reason=exc, note=note)
     log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": err_msg}])
     holder_err = i18n.notice("recover_fail_holder", label=label, step=step_name, reason=exc, note=note)
@@ -6150,10 +6179,10 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
         end, _, _, _, _ = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts, boots=boots, pool_map=pool_map)
         if end and 0 < end - now <= SESSION_NOTIFY_DUE_S:
             label = s["label"] if s.get("mine") else f"{s['holder']}（{s['id']}）"
-            due.append((end, f"{label} 约剩 {max(0.1, (end - now) / 3600):.1f} 小时"))
+            due.append((end, i18n.notice("login_due_item", label=label, hours=f"{max(0.1, (end - now) / 3600):.1f}")))
     due.sort(key=lambda x: x[0])
     extra = i18n.notice("login_extra", count=len(due)) if len(due) > 4 else ""
-    due_tail = i18n.notice("login_due", hosts="、".join(x[1] for x in due[:4]), extra=extra) if due else ""
+    due_tail = i18n.notice("login_due", hosts=i18n.notice_parts([x[1] for x in due[:4]], separator="list_parts"), extra=extra) if due else ""
     auto_label = i18n.notice("login_both" if auto_renew and auto_recover else
                              "login_restart" if auto_recover else "login_auto" if auto_renew else "login_ops")
 
@@ -6388,9 +6417,10 @@ def _renew_grace_stop(candidate: _Candidate, sid: str, hid: str, label: str, now
                     }
                     _save_grace_stop(ar, sid, hid, rec_gs)
                 if new_sent_names:
-                    bnd_tail = f"；未声明可中断的 {'、'.join(skip_bnd)} 保持运行不打断" if skip_bnd and not prev_jobs else ""
-                    act_lbl = "补发优雅停" if prev_jobs else "发优雅停"
-                    gmsg = f"{label} 续租前优雅停：已向可中断任务 {'、'.join(new_sent_names)} {act_lbl}（退出后干净重排，宽限清空将转温和续租）{bnd_tail}"
+                    bnd_tail = i18n.notice("renew_grace_skip", jobs=i18n.notice_parts(skip_bnd, separator="list_parts")) if skip_bnd and not prev_jobs else ""
+                    act_lbl = i18n.notice("renew_grace_act_retry" if prev_jobs else "renew_grace_act_first")
+                    gmsg = i18n.notice("renew_grace_stop", label=label, jobs=i18n.notice_parts(new_sent_names, separator="list_parts"),
+                                       action=act_lbl, skipped=bnd_tail)
                     log_events([{"kind": "auto_renew", "host": sid, "who": s.get("holder"), "msg": gmsg}])
                     out.append(gmsg)
                 elif skip_other:
@@ -8126,7 +8156,7 @@ def _grab_handle_failure(
                          s=old, notify_fn=notify_fn)
         return
     if isinstance(exc, _GrabNeedsReconcile) or submit_sent:
-        msg = str(exc) if isinstance(exc, _GrabNeedsReconcile) else f"提交后异常（旧机保留，已自动停用不再重提）：{exc}"
+        msg = str(exc) if isinstance(exc, _GrabNeedsReconcile) else i18n.notice("grab_submit_err", reason=exc)
         FG.update_task(task_id, lambda x: (
             x.update(status="needs_reconcile", last_err=msg, last_note=msg),
             (x.get("attempt") or {}).update(stage="needs_reconcile"),
@@ -9050,7 +9080,7 @@ def _grab_pick_from_pools(
                 expected_statuses=("waiting",), expected_rev=t_obj.get("rev"),
             )
             if tripped and out is not None:
-                out.append(f"自动抢卡任务 {tid} 连续 {cnt} 次出错已自动暂停：{rec['spec_err']}")
+                out.append(i18n.notice("grab_trip", id=tid, count=cnt, reason=rec["spec_err"]))
         elif not auth_lost_any:
             if rec["effective_probed"]:
                 clean_probed_ids.add(tid)
@@ -9137,7 +9167,7 @@ def _grab_launch_selected(
                     expected_statuses=("running",), expected_attempt_id=run_att_id,
                 )
                 if tripped:
-                    out.append(f"自动抢卡任务 {selected_task['id']} 连续 {cnt} 次出错已自动暂停：{exc}")
+                    out.append(i18n.notice("grab_trip", id=selected_task["id"], count=cnt, reason=exc))
         except Exception:  # noqa: BLE001
             pass
 

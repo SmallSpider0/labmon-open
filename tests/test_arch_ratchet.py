@@ -40,6 +40,7 @@ OVERVIEW_ALLOWED_CALLERS: frozenset[str] = frozenset({
 INFRA_MODS: frozenset[str] = frozenset({
     "labmon.util",
     "labmon.state",
+    "labmon.i18n",
     "labmon.store",
     "labmon.lease",
     "labmon.config",

@@ -896,6 +896,7 @@ def quota_preview_for_pool(
     q: Mapping[str, Any] | None = None,
     reserved_pair: tuple[int, int] | None = None,
     exclude_task_id: str | None = None,
+    lang: str = "zh-CN",
 ) -> dict[str, Any]:
     """按单个目标池类别独立核算净增配额（同池类别迁移扣旧，跨类别绝不扣旧；预览与巡检共用唯一实现）。"""
     usage: Mapping[str, Any] = grab_quota_usage(cfg) if q is None else q
@@ -914,6 +915,10 @@ def quota_preview_for_pool(
     )
     reserved = res_priv if tgt_priv else res_pub
     after = max(0, used - deduct) + reserved + int(gpus)
+    kind_lbl = i18n.t("fleet.pool_private" if tgt_priv else "fleet.pool_public", lang)
+    deduct_txt = i18n.t("fleet.grab_quota_deduct", lang, deduct=deduct) if deduct else ""
+    res_txt = i18n.t("fleet.grab_quota_reserved", lang, reserved=reserved) if reserved else ""
+    lim_txt = i18n.t("fleet.grab_quota_lim", lang, lim=lim) if lim is not None else ""
     return {
         "private": tgt_priv,
         "used": used,
@@ -923,13 +928,8 @@ def quota_preview_for_pool(
         "after": after,
         "limit": lim,
         "ok": lim is None or after <= lim,
-        "note": (
-            f"{'专用' if tgt_priv else '公用'}池当前 {used} 卡"
-            + (f"，同类别扣旧 {deduct} 卡" if deduct else "")
-            + (f"，在途预留 {reserved} 卡" if reserved else "")
-            + f"，净增后 {after} 卡"
-            + (f"（上限 {lim} 卡）" if lim is not None else "")
-        ),
+        "note": i18n.t("fleet.grab_quota_note", lang, kind=kind_lbl, used=used, deduct=deduct_txt,
+                       reserved=res_txt, after=after, lim=lim_txt),
     }
 
 
@@ -942,6 +942,7 @@ def _check_single_target_preview(
     checked_at: float | None,
     q: Mapping[str, Any],
     reserved_pair: tuple[int, int],
+    lang: str = "zh-CN",
 ) -> dict[str, Any]:
     """生成 preview_task 单档预检对象 target_checks[i]。"""
     pool = ev["pool"]
@@ -949,26 +950,33 @@ def _check_single_target_preview(
     specs = ev["specs"]
     avail_gpus, exhausted = FB.pool_avail_gpus(specs, checked_at)
     unknown_free = checked_at is None or (avail_gpus is None and not exhausted)
-    picked, sp_note = FB.pick_target_spec(specs, spec["gpus"], prefer_spec=sp_pref, require_zero_queue=True)
+    picked, sp_note = FB.pick_target_spec(specs, spec["gpus"], prefer_spec=sp_pref, require_zero_queue=True, lang=lang)
     resolved_spec = str(picked["specificationId"]) if picked is not None else sp_pref
     quota = quota_preview_for_pool(
         cfg, pool, mode=spec["mode"], sid=spec["sid"], source_pool=spec["source_pool"],
-        gpus=spec["gpus"], state=st, q=q, reserved_pair=reserved_pair,
+        gpus=spec["gpus"], state=st, q=q, reserved_pair=reserved_pair, lang=lang,
     )
     pending = has_pending_cleanup(cfg, pool, state=st)
     reasons: list[str] = []
+    reason_codes: list[str] = []
     if not ev["template_ok"]:
-        reasons.append(ev["template_error"] or "缺少可用开机模板")
+        reason_codes.append("no_template")
+        reasons.append(i18n.t("fleet.grab_reason_no_template", lang) if lang != "zh-CN" else (ev["template_error"] or i18n.t("fleet.grab_reason_no_template", lang)))
     if pending is not None:
-        reasons.append(f"同类池存在未善后任务 {pending['id']}（{pending['status']}）")
+        reason_codes.append("pending_cleanup")
+        reasons.append(i18n.t("fleet.grab_reason_cleanup", lang, id=pending["id"], status=pending["status"]))
     if not quota["ok"]:
-        reasons.append(f"配额暂满（{quota['note']}）")
+        reason_codes.append("quota")
+        reasons.append(i18n.t("fleet.grab_reason_quota", lang, note=quota["note"]))
     if unknown_free:
-        reasons.append("余量待查（创建后巡检核对）")
+        reason_codes.append("unknown_free")
+        reasons.append(i18n.t("fleet.grab_reason_unknown_free", lang))
     elif exhausted:
-        reasons.append("当前满卡（空 0 卡）")
+        reason_codes.append("exhausted")
+        reasons.append(i18n.t("fleet.grab_reason_full", lang))
     elif picked is None:
-        reasons.append(sp_note or "当前无满足零排队的兼容规格")
+        reason_codes.append("no_spec")
+        reasons.append(sp_note or i18n.t("fleet.grab_reason_no_spec", lang))
     tier_ok = bool(ev["template_ok"] and quota["ok"] and pending is None and not unknown_free and not exhausted and picked is not None)
     return {
         "tier": ev["tier"],
@@ -985,6 +993,7 @@ def _check_single_target_preview(
         "quota": quota,
         "ok": tier_ok,
         "reasons": reasons,
+        "reason_codes": reason_codes,
     }
 
 
@@ -1006,7 +1015,7 @@ def _resolve_preview_exclude_id(st: dict[str, Any], raw_id: str | None, body: di
 
 
 def preview_task(cfg: dict, body: dict[str, Any], *, account: str | None = None, t: float | None = None,
-                 exclude_task_id: str | None = None) -> dict[str, Any]:
+                 exclude_task_id: str | None = None, lang: str = "zh-CN") -> dict[str, Any]:
     """本地只读预览多档位抢卡计划、逐档模板/余量/净配额与风险提示（不连真平台）。"""
     now = board_now() if t is None else t
     st = load_state(strict=True)
@@ -1018,41 +1027,45 @@ def preview_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
     q = grab_quota_usage(cfg)
     reserved_pair = reserved_gpus_by_class(cfg, exclude_task_id=ex_tid, state=st, active_job_ids=q["active_job_ids"])
     target_checks = [
-        _check_single_target_preview(cfg, ev, spec, st, checked_at=checked_at, q=q, reserved_pair=reserved_pair)
+        _check_single_target_preview(cfg, ev, spec, st, checked_at=checked_at, q=q, reserved_pair=reserved_pair, lang=lang)
         for ev in spec["target_evals"]
     ]
     first_chk = target_checks[0]
     can_create = bool(spec["has_any_template"])
+    block_code = None if can_create else "no_template"
     block_reason = (
         None
         if can_create
-        else (first_chk["template_error"] if len(target_checks) == 1 else "全部目标资源池均缺少可用开机模板，无法创建守候任务")
+        else (
+            (i18n.t("fleet.grab_reason_no_template", lang) if lang != "zh-CN" else first_chk["template_error"])
+            if len(target_checks) == 1
+            else i18n.t("fleet.grab_block_all", lang)
+        )
     )
     risks: list[str] = []
+    sep = "; " if lang == "en" else "；"
     if not can_create and block_reason:
         risks.append(block_reason)
     elif len(target_checks) == 1:
         if first_chk["exhausted"]:
-            risks.append(f"目标池 {first_chk['pool']} 当前满卡（空 0 卡），创建后将进入守候队列，出现空位自动抢卡")
+            risks.append(i18n.t("fleet.grab_risk_full", lang, pool=first_chk["pool"]))
         if not first_chk["template_ok"]:
-            risks.append(first_chk["template_error"] or "缺少可用开机模板")
+            risks.append(i18n.t("fleet.grab_reason_no_template", lang) if lang != "zh-CN" else (first_chk["template_error"] or i18n.t("fleet.grab_reason_no_template", lang)))
         if not first_chk["quota"]["ok"]:
-            risks.append(f"按当前占用核算配额将超限（{first_chk['quota']['note']}）")
+            risks.append(i18n.t("fleet.grab_risk_quota", lang, note=first_chk["quota"]["note"]))
         pending = has_pending_cleanup(cfg, first_chk["pool"], state=st)
         if pending is not None:
-            risks.append(f"同类资源池存在未善后任务 {pending['id']}（{pending['status']}），完成善后前将暂停新提交")
+            risks.append(i18n.t("fleet.grab_risk_cleanup", lang, id=pending["id"], status=pending["status"]))
     else:
         for tc in target_checks:
             if tc["reasons"]:
-                risks.append(f"第 {tc['tier']} 档 {tc['pool']}：{'；'.join(tc['reasons'])}")
+                risks.append(i18n.t("fleet.grab_risk_tier", lang, tier=tc["tier"], pool=tc["pool"], reasons=sep.join(tc["reasons"])))
     if spec["mode"] == "migrate":
-        if spec["force_ack"]:
-            risks.append("已开启强停授权，源作业核实后可中断实验。外部换作业或缺少绑定时撤销授权，等空闲再迁移")
-        else:
-            risks.append("默认不打断旧机在跑实验：若命中空位时旧机正在跑实验，将跳过本轮等待空闲")
+        risks.append(i18n.t("fleet.grab_risk_force" if spec["force_ack"] else "fleet.grab_risk_no_force", lang))
     return {
         "ok": True,
         "can_create": can_create,
+        "block_code": block_code,
         "block_reason": block_reason,
         "server_time": round(now),
         "mode": spec["mode"],

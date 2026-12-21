@@ -4230,13 +4230,9 @@ def is_host_link_down(a: dict) -> bool:
 def host_down_alert(caps: HostCaps, hid: str, label: str, *, fails: int, since: float, err: str | None) -> dict:
     """按主机能力 caps.link 生成常驻主机统一 host_down:<主机> 告警（唯一实现，#690 U8 + S3 / #715）。"""
     at = fmt_time(since, date=False)
-    detail = f"：{err}" if err else ""
-    if caps.link == "agent":
-        msg = (f"{label}：客户端直连连续失联 {fails} 次（{at} 起{detail}）；"
-               "请检查目标机网络与本机 labmon-agent 服务状态")
-    else:
-        msg = (f"{label}：SSH 采集连续失败 {fails} 次（{at} 起{detail}）；"
-               "请检查主机连通、租期或是否触发 SSH 限流（勿频繁裸 ssh）")
+    detail = i18n.notice("host_down_detail", error=err) if err else ""
+    key = "host_down_agent" if caps.link == "agent" else "host_down_ssh"
+    msg = i18n.notice(key, label=label, fails=fails, at=at, detail=detail)
     return alert(f"host_down:{hid}", "user", msg)
 
 
@@ -4310,7 +4306,39 @@ def alert(key: str, to: str, msg: str, page: str | None = None) -> dict:
     写会话照着做的操作；page 给用户（看板页面）的那份，写人话，只在 to="both" 且两份不同时给，缺省页面上也用 msg。"""
     if to not in AUDIENCE:
         raise ValueError(f"告警 {key} 的受众写错了：{to}")
-    return {"key": key, "to": to, "msg": msg} | ({"page": page} if page is not None else {})
+    out: dict = {"key": key, "to": to, "msg": msg}
+    if page is not None:
+        out["page"] = page
+    meta: dict[str, object] = {}
+    if isinstance(msg, i18n.Notice) and (m := msg.to_meta()):
+        meta["msg"] = m
+    if isinstance(page, i18n.Notice) and (pm := page.to_meta()):
+        meta["page"] = pm
+    if meta:
+        out["_i18n"] = meta
+    return out
+
+
+def localize_alert(item: dict, lang: str) -> dict:
+    """按请求语言渲染单条项目告警并剥离内部 _i18n 元数据（不修改原字典）。"""
+    meta = item.get("_i18n")
+    out = {k: v for k, v in item.items() if k != "_i18n"} if "_i18n" in item else dict(item)
+    if lang != "zh-CN" and isinstance(meta, dict):
+        if "msg" in meta and isinstance(out.get("msg"), str):
+            out["msg"] = i18n.render_meta(meta["msg"], lang, out["msg"])
+        if "page" in meta and isinstance(out.get("page"), str):
+            out["page"] = i18n.render_meta(meta["page"], lang, out["page"])
+    return out
+
+
+def alert_display_text(item: dict, lang: str = "zh-CN") -> str:
+    """返回告警对页面/用户展示的文案（page 优先，缺省 msg），按 lang 渲染。"""
+    meta = item.get("_i18n") if isinstance(item.get("_i18n"), dict) else None
+    if "page" in item and item.get("page"):
+        raw = str(item["page"])
+        return i18n.render_meta(meta.get("page"), lang, raw) if meta else raw
+    raw = str(item.get("msg") or "")
+    return i18n.render_meta(meta.get("msg"), lang, raw) if meta else raw
 
 
 if TYPE_CHECKING:
