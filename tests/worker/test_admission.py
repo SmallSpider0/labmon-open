@@ -1976,8 +1976,14 @@ class AdmissionProcessTest(UnitBase, LargeTest):
         self.assertIsNone(self.place(r))                                         # 记 1 核：配额 5 − 在跑 3 核还够
         self.assertIsNotNone(self.place(dict(r, est=dict(r["est"], cpus=4))))    # 按手写的 4 核记就放不下（旧做法）
         del self.w.running["j"]
-        self.w.start(q, r, [])
-        self.assertTrue(wait_until(Path(q["state"], name + ".rc").exists), "任务没有写回退出码")
+        started = self.w.start(q, r, [])
+        self.assertIsNone(started, f"任务启动失败：{started!r}")
+        rc_path = Path(q["state"], name + ".rc")
+        log_path = Path(q["logs"], name + ".log")
+        self.assertTrue(
+            wait_until(rc_path.exists, timeout=20.0),
+            f"任务没有写回退出码；日志：{log_path.read_text(encoding='utf-8', errors='replace') if log_path.exists() else '<缺失>'}",
+        )
         self.assertEqual(Path(q["root"], "a.out").read_text().strip(), "4")
         self.assertIn("CPU 按实测记 1 核（清单 cpus=4", self.m.shrunk_text(r["est"]))
         # 用量行记下那次导出的核数（#99）：按配额封顶后的，cpu_shrink 按它认
