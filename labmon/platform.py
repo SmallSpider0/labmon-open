@@ -661,6 +661,7 @@ def _page_meta(page: list[dict], page_size: int) -> tuple[int | None, int | None
 def _job_inventory_once(cli: Any, *, task_name: str = "", pool_name: str = "",
                         max_pages: int = 2, page_size: int = JOB_PAGE_SIZE,
                         human: Callable[[], None] | None = None,
+                        cursor: dict | None = None,
                         stop_if: Callable[[list[dict]], bool] | None = None) -> tuple[JobInventory, bool]:
     limit = max(1, int(max_pages))
     eff_size = max(1, min(page_size, JOB_PAGE_SIZE))
@@ -674,7 +675,12 @@ def _job_inventory_once(cli: Any, *, task_name: str = "", pool_name: str = "",
     reached_end = False
     sent_pool = False
 
-    for page_num in range(1, limit + 1):
+    previous = dict(cursor or {})
+    if cursor is not None:
+        cursor.clear()
+    skipped = 0
+    for request in range(1, limit + 1):
+        page_num = request + skipped
         if page_num > 1 and human is not None:
             human()
         try:
@@ -707,6 +713,15 @@ def _job_inventory_once(cli: Any, *, task_name: str = "", pool_name: str = "",
             if not page:
                 anomaly = "首页为空但分页元数据指示仍有后续页"
                 break
+            # 跨轮始终重读首页。查询范围、首页顺序或总量变化时从头核验。
+            prefix = previous.get("rows") or []
+            if (prefix and previous.get("query") == [task_name, pool_name, page_size]
+                    and (total, pages) == (previous.get("total"), previous.get("pages"))
+                    and len(page) == eff_size and len(prefix) % eff_size == 0
+                    and list(map(job_id, prefix[:eff_size])) == list(map(job_id, page))):
+                skipped = len(prefix) // eff_size - 1
+                all_rows.extend(prefix[eff_size:])
+                seen_ids.update(str(r["id"]) for r in prefix)
             if stop_if is not None and stop_if(unique_jobs(all_rows)):
                 rows = unique_jobs(all_rows)
                 return JobInventory(rows=rows, history_complete=False, pages_read=1,
@@ -717,7 +732,8 @@ def _job_inventory_once(cli: Any, *, task_name: str = "", pool_name: str = "",
         if p_conflict or (p_resp_num is not None and p_resp_num != page_num):
             anomaly = "服务端返回重复或异常页码"
             break
-        if page and cur_ids and (cur_ids == prev_ids or (len(cur_ids) == len(page) and cur_ids <= seen_ids)):
+        if page and cur_ids and (cur_ids == prev_ids or (len(cur_ids) == len(page) and cur_ids <= seen_ids)
+                                 or (cursor is not None and cur_ids & seen_ids)):
             anomaly = "服务端翻页返回重复数据"
             break
         if total is not None and p_total is not None and p_total != total:
@@ -748,8 +764,11 @@ def _job_inventory_once(cli: Any, *, task_name: str = "", pool_name: str = "",
     complete = (
         reached_end
         and (total is None or len(rows) == total)
-        and (pages is None or pages_read >= pages)
+        and (pages is None or pages_read + skipped >= pages)
     )
+    if (cursor is not None and not reached_end and pages_read == limit
+            and len(seen_ids) == len(rows) == (pages_read + skipped) * eff_size):
+        cursor.update(query=[task_name, pool_name, page_size], rows=rows, total=total, pages=pages)
     reason = None if complete else f"历史记录超过单次读取上限（已读 {pages_read} 页）"
     return JobInventory(rows=rows, history_complete=complete, pages_read=pages_read,
                         total=total, reason=reason, task_name=task_name, pool_name=pool_name), sent_pool
@@ -759,28 +778,41 @@ def job_inventory(cli: Any, *, task_name: str = "", pool_name: str = "",
                   max_pages: int = 2, page_size: int = JOB_PAGE_SIZE,
                   human: Callable[[], None] | None = None,
                   stop_if: Callable[[list[dict]], bool] | None = None,
+                  cursor: dict | None = None,
                   pool_fallback: bool = False) -> JobInventory:
     """受控读取最多 max_pages 页作业并去重合并（唯一多页聚合入口）。
     防服务端重复返回首页或翻页期间元数据冲突；不把未读完的历史伪装成完整集合。
     stop_if：可选早停断言，每页合并去重后若返回 True 则不再继续翻页（保留 history_complete=False）。
+    cursor：回迁专用，续查已核验的整页，首页与按名回退也计入本轮预算。
     pool_fallback：当实际向服务端传了 pool_name 且返回无任何目标池行时，受控回退一次仅按 task_name 查询，
     保留 task_name / pool_name 范围由调用方经 exact() 在客户端严格精确过滤（防中文/括号 poolName 服务端过滤失效）。"""
-    inv, sent_pool = _job_inventory_once(
-        cli, task_name=task_name, pool_name=pool_name,
-        max_pages=max_pages, page_size=page_size, human=human, stop_if=stop_if,
-    )
+    if cursor is not None and cursor.get("fallback"):
+        inv, sent_pool = JobInventory([], False, 0), True
+    else:
+        inv, sent_pool = _job_inventory_once(
+            cli, task_name=task_name, pool_name=pool_name, cursor=cursor,
+            max_pages=max_pages, page_size=page_size, human=human, stop_if=stop_if,
+        )
     need_fb = (
         not any(r.get("poolName") == pool_name for r in inv.rows)
         or (inv.history_complete and not inv.exact(task_name=task_name, pool_name=pool_name))
     )
     if pool_fallback and sent_pool and task_name and pool_name and need_fb:
-        if human is not None:
+        if human is not None and inv.pages_read:
             human()
-        fb_pages = max(2, max_pages)
+        fb_pages = max(2, max_pages) if cursor is None else max_pages - inv.pages_read
+        if cursor is not None and fb_pages <= 1:
+            cursor.clear()
+            cursor["fallback"] = True
+            inv.history_complete = False
+            inv.reason = "待下一轮按作业名复核"
+            return inv
         fb, _ = _job_inventory_once(
-            cli, task_name=task_name, pool_name="",
+            cli, task_name=task_name, pool_name="", cursor=cursor,
             max_pages=fb_pages, page_size=page_size, human=human, stop_if=stop_if,
         )
+        if cursor:
+            cursor["fallback"] = True
         return JobInventory(
             rows=fb.rows, history_complete=fb.history_complete,
             pages_read=inv.pages_read + fb.pages_read, total=fb.total,

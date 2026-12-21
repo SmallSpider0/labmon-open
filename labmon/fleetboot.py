@@ -921,6 +921,27 @@ def infer_job_holder(job_name: str | None, known_people: Iterable[str] = ()) -> 
     return jn if P.NAME_RE.match(jn) else None
 
 
+def _spec_schedule(raw: object) -> bool | None:
+    """平台数字 0 表示不排队，布尔 false 才表示禁用。"""
+    if raw is False or (isinstance(raw, str) and raw.strip().lower() == "false"):
+        return False
+    if raw in (0, 1, True) or (isinstance(raw, str) and raw.strip().lower() in ("0", "1", "true")):
+        return True
+    return None
+
+
+def _strict_spec_fields(sp: dict) -> tuple[int | None, bool | None, int | None]:
+    """粗筛补查和严格校验共用余量、调度状态和排队数的解析规则。"""
+    queue = _opt_int(sp.get("queueNum"))
+    return (_opt_int(sp.get("quantityAvailable")), _spec_schedule(sp.get("isSchedule")),
+            queue if queue is not None and queue >= 0 else None)
+
+
+def strict_spec_complete(sp: dict | None) -> bool:
+    """粗列表信息是否足以执行零排队校验。"""
+    return sp is not None and None not in _strict_spec_fields(sp)
+
+
 def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, cached: bool = False,
                checked_at: float | None = None, gpus: int | None = None,
                freed_gpus: int | None = None, strict: bool = False,
@@ -950,18 +971,14 @@ def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, c
     sp_name = sp.get("specificationName") or spec_id
     avail = sp.get("quantityAvailable")
     amount = sp.get("specificationAmount")
-    avail_n, amount_n = _opt_int(avail), _opt_int(amount)
+    avail_n, schedule, q_n = _strict_spec_fields(sp)
+    amount_n = _opt_int(amount)
     if amount_n is not None and amount_n > 0 and need > amount_n:
         return False, i18n.t("fleet.spec_over_max", lang, name=sp_name, need=need, max=amount_n)
     freed_n = int(freed_gpus) if freed_gpus is not None else (1 if freed else 0)
     raw_sched = sp.get("isSchedule")
-    sched_disabled = raw_sched is False or (isinstance(raw_sched, str) and raw_sched.strip().lower() == "false")
-    sched_known_ok = (
-        raw_sched in (0, 1, True)
-        or (isinstance(raw_sched, str) and raw_sched.strip().lower() in ("0", "1", "true"))
-    )
+    sched_disabled = schedule is False
     raw_q = sp.get("queueNum")
-    q_n = _opt_int(raw_q)
     q = (i18n.t("fleet.spec_q_off", lang) if str(raw_sched) == "0" or sched_disabled
          else i18n.t("fleet.spec_q_num", lang, num=raw_q) if raw_q else "")
     when = i18n.t("fleet.spec_when_cached" if cached else "fleet.spec_when_live", lang)
@@ -970,9 +987,9 @@ def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, c
     if eff_strict and sched_disabled:
         return False, i18n.t("fleet.spec_disabled", lang, name=sp_name, q=q)
     if require_zero_queue:
-        if not sched_known_ok:
+        if schedule is None:
             return False, i18n.t("fleet.spec_bad_sched", lang, name=sp_name, raw=repr(raw_sched))
-        if q_n is None or q_n < 0:
+        if q_n is None:
             return False, i18n.t("fleet.spec_bad_q", lang, name=sp_name, raw=repr(raw_q))
         if q_n > 0:
             return False, i18n.t("fleet.spec_queued", lang, name=sp_name, num=q_n)
@@ -1023,10 +1040,12 @@ GRAB_SPEC_TTL = 300
 
 
 def grab_pool_specs(pool: str, pid: str | int | None, rows: list[dict], now: float,
-                    need: int, prefer: str | None) -> list[dict] | None:
+                    need: int, prefer: str | None, *, sources: dict[str, str] | None = None) -> list[dict] | None:
     """优先采用本轮明确可用的规格。仅单卡允许用同池近期核实的规格补缺，余量一律取本轮。"""
     specs = specs_from_pools(rows, pid)
     if specs and pick_target_spec(specs, need, prefer_spec=prefer)[0]:
+        if sources is not None:
+            sources[pool] = "coarse"
         return specs
     if need != 1 or pid in (None, "") or not rows:
         return None
@@ -1051,23 +1070,40 @@ def grab_pool_specs(pool: str, pid: str | int | None, rows: list[dict], now: flo
         # 已知的排队、禁用和余量变化优先于缓存。
         merged.append({**sp, **{k: row[k] for k in SPEC_FIELDS if row.get(k) not in (None, "")},
                        "quantityAvailable": row.get("quantityAvailable")})
-    return merged if pick_target_spec(merged, 1, prefer_spec=prefer)[0] else None
+    if not pick_target_spec(merged, 1, prefer_spec=prefer)[0]:
+        return None
+    if sources is not None:
+        sources[pool] = "filled"
+    return merged
+
+
+def charge_specs(specs: list[dict], charged: dict[str, int]) -> None:
+    """对同一池的规格快照按规格 ID 扣除本批已提交卡数。"""
+    for sp in specs:
+        n = charged.get(str(sp.get("specificationId")))
+        if n:
+            sp["quantityAvailable"] = max(0, (_opt_int(sp.get("quantityAvailable")) or 0) - n)
 
 
 def fetch_pool_specs(cli: P.Client, pool_id: str | int | None, human: Callable[[], None] = lambda: None, *,
                      pool_rows: list[dict] | None = None, allow_pool_refetch: bool = True) -> list[dict]:
-    """只读读取指定 pool_id 的实时规格列表（cli.specs 优先，缺少规格 ID 时优先用已有 pool_rows，否则按 allow_pool_refetch 回退 cli.pools；唯一实现，#1096/#1098）。"""
+    """只读查询指定池的实时规格。"""
+    return pool_specs_with_source(cli, pool_id, human, pool_rows=pool_rows, allow_pool_refetch=allow_pool_refetch)[0]
+
+
+def pool_specs_with_source(cli: P.Client, pool_id: str | int | None, human: Callable[[], None] = lambda: None, *,
+                           pool_rows: list[dict] | None = None, allow_pool_refetch: bool = True) -> tuple[list[dict], str]:
+    """精查缺少规格 ID 时优先用已有粗列表，保留证据来源以免重复扣卡。"""
     if pool_id in (None, ""):
-        return []
+        return [], "coarse"
     human()
     specs = cli.specs(pool_id)
-    if not _has_spec_id(specs):
-        if pool_rows is not None:
-            specs = specs_from_pools(pool_rows, pool_id) or specs
-        elif allow_pool_refetch:
-            human()
-            specs = specs_from_pools(cli.pools(), pool_id) or specs
-    return specs
+    if _has_spec_id(specs):
+        return specs, "live"
+    if pool_rows is None and allow_pool_refetch:
+        human()
+        pool_rows = cli.pools()
+    return specs_from_pools(pool_rows, pool_id) or specs, "coarse"
 
 
 def compose(base: dict, name: str, image: str | None, run_cmd: str | None, port: int,
@@ -1140,10 +1176,15 @@ def pool_nodes(cfg: dict, pool: str) -> list[str]:
 
 
 def used_ports(cfg: dict, extra: _Endpoints = ()) -> dict[str, set[int]]:
-    """各节点上已占的 ssh 端口：登记的服务器、自用主机，加上平台上没登记的运行中作业（extra：(节点, 端口)）。"""
+    """登记、平台未登记作业和跨池在途申请的端口。未确定落点时保留整个目标池。"""
+    from . import fleetops as FO
     out: dict[str, set[int]] = {}
     pairs = [(s["ssh"], s["port"]) for s in cfg["servers"]]
     pairs += [(h["ssh"], h["port"]) for h in active_hosts() if h.get("platform_job") and h.get("ssh") and h.get("port")]
+    for tr in FO.pending_recover_submits(cfg):
+        if tr.get("target_port"):
+            for node in pool_nodes(cfg, tr["target_pool"]) or ["*"]:
+                out.setdefault(node, set()).add(int(tr["target_port"]))
     for node, port in list(pairs) + list(extra):
         if node and port:
             out.setdefault(node, set()).add(int(port))
@@ -1192,7 +1233,7 @@ def pick_port(cfg: dict, nodes: list[str], used: dict[str, set[int]], prefer: in
     for p in cands:
         if not P.PORTS[0] <= p <= P.PORTS[1]:
             continue
-        if any(p in used.get(n, set()) and (n, p) not in rel for n in nodes):
+        if p in used.get("*", ()) or any(p in used.get(n, set()) and (n, p) not in rel for n in nodes):
             continue
         if len(tried) >= TCP_MAX:
             sep = ", " if lang == "en" else "、"

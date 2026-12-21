@@ -688,6 +688,9 @@ def host(sub: str, target: str, at: float | None = None, now: bool = False, *, w
             o.p("[labmon] " + B.request_return(target, now, ((e.get("status") or {}).get("running"))))
             return o.done(0)
         when = fmt_time(at or time.time(), year=True) if sub == "return" else None
+        if when and h and h.get("platform_job"):
+            from . import fleetboot as FB, fleetops as FO
+            FO.handoff_registered_fallbacks(s for s in FB.mine(F.conf()) if s["id"] == target)
         p = set_returned(target, when)
         if when is not None:
             from . import overview as O

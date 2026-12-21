@@ -208,10 +208,13 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `enabled`、`fault_recheck_s`、`server_time` | 全局自动拉起开关、故障巡检周期（15 秒）、服务端当前时间 |
 | `policies[sid]` | 含 `enabled`、`wait_s`、`force_ack` 和有序 `targets: [{pool,spec}]`。首项固定，回写时只发后续项 |
 | `progress[sid].phase` | `detecting` 侦测、`paused` 暂停、`preflight` 准备、`submitting` 提交中、`submitted` 已收回执、`restoring` 恢复服务、`uncertain` 待核对、`blocked` 阻断、`refused` 明确拒收、`succeeded` 成功、`backoff` 瞬态退避、`watching` 满卡守候、`upgrading` 已挂回迁。无进度时省略该主机 |
+| `progress[sid].reason` | 切主冻结时为 `lease_changed`，同时 `phase=paused`。其他情况省略。与 `/fleet/op.json` 的 `auto_recover.progress` 一致，不返回租约身份 |
 | `progress[sid].remaining_s` | 等原节点恢复的剩余秒数，无需等待为 0 |
 | `progress[sid].next_check_at`、`tier`、`new_sid`、`followup_task_id` | 下次检查时间、命中档位（从 1 开始）、新机 ID、回迁任务 ID，无值时分别为 `null`。原机移除后在新机下查回迁，按任务 ID 对应 `/fleet/grab.json` 的 `tasks` 或 `history` |
 
-回迁任务附 `recovery`，含原 `sid`、保底档 `tier`、首次保底作业 `job_id`、原作业是否仍活跃 `live_source` 和 `original_pool`。失败返回 `{"error":"…"}`。400 表示参数或档位格式错误，401 未登录，403 无权，404 表示写入时找不到配置或主机，409 表示备节点、操作忙或当前状态不允许迁移。
+切主或首次接管缺少租约身份的旧备份时，受影响的主机暂停自动恢复。「与平台核对」不解冻。核实原池和备选池的作业后，重新保存该机策略或人工解除故障待修可解除暂停。已有未决提交仍禁止重发。`/fleet/op.json` 的 `auto_recover.tried[sid]` 记录目标池 `target_pool`、卡数 `target_gpus`、端口 `target_port`、作业名 `job_name`（原字段 `target_job` 同值）和尝试标识 `attempt_id`。核实未登记的保底作业已停后，清除目标池、卡数和端口，保留原机防重提记录。
+
+回迁任务附 `recovery`，含原 `sid`、保底档 `tier`、首次保底作业 `job_id`、保底时原作业是否活跃 `live_source` 和 `original_pool`。新单记录原作业 `original_job_id` 和原登记身份 `original_source`。旧单缺少这两项时，先核对当前登记和已绑定作业。原机查询失败只暂缓该单回原池，登录失效除外。保底时原作业已停就立即核对，历史未查完则在后续选档前续查。确认原作业已停且没有同槽替代作业才清理原登记。失败返回 `{"error":"…"}`。400 表示参数或档位格式错误，401 未登录，403 无权，404 表示写入时找不到配置或主机，409 表示备节点、操作忙或当前状态不允许迁移。
 
 ### Colab 池物理租约与任务槽位
 
