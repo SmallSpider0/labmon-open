@@ -49,7 +49,7 @@ try:
 except ImportError:  # pragma: no cover — Windows 兼容回退
     fcntl = None  # type: ignore[assignment]
 
-AGENT_VERSION = "1"
+AGENT_VERSION = "2"
 DEFAULT_DATA_ROOT = "~/.local/share/labmon/work"
 DEFAULT_INTERVAL = 15
 POLL_TIMEOUT_S = 25
@@ -1658,60 +1658,27 @@ class LabmonAgent:
         wh = _expand(p.get("worker_home") or self.worker_home)
         os.makedirs(wh, exist_ok=True)
         fp = os.path.join(wh, "hist_reset.json")
+        wp = _load_worker_pure(self.worker_home, require="hist_reset_rule")
+        if wp is None:
+            self.ensure_bundle()
+            wp = _load_worker_pure(self.worker_home, require="hist_reset_rule")
+        if wp is None:
+            return {"ok": False, "rc": 2, "error": "请更新 worker 代码包后再重置历史"}
         now = round(time.time(), 3)
-        cutoff = now - 90 * 86400
-        proj = str(p.get("project") or "").strip()
-        tag = str(p["tag"]).strip() if isinstance(p.get("tag"), str) and p["tag"].strip() else None
-        raw_name = str(p["name"]).strip() if isinstance(p.get("name"), str) and p["name"].strip() else None
-        norm_name = re.sub(r"([_-](s|seed|rep)\d+)+$", "", raw_name) if raw_name else None
-        all_tags = p.get("all_tags") is True
-        if not proj:
-            return {"ok": False, "rc": 2, "error": "缺少 project"}
-        if all_tags and (tag or norm_name):
-            return {"ok": False, "rc": 2, "error": "all_tags 与 tag / name 互斥"}
-        if not all_tags and not tag and not norm_name:
-            return {"ok": False, "rc": 2, "error": "必须指定 tag、name 或 all_tags"}
+        rule = wp.hist_reset_rule(p, now)
+        if not rule:
+            return {"ok": False, "rc": 2, "error": "重置历史的项目、范围或 dur 参数无效"}
         with self._file_lock(fp + ".lock"):
-            rules = []
-            if os.path.exists(fp):
-                try:
-                    with open(fp, "r", encoding="utf-8") as fh:
-                        d = json.loads(fh.read() or "{}")
-                    if isinstance(d, dict) and isinstance(d.get("rules"), list):
-                        rules = d["rules"]
-                except (OSError, ValueError):
-                    rules = []
-            best = {}
-            for r in rules:
-                if not isinstance(r, dict):
-                    continue
-                rp = r.get("project")
-                if not isinstance(rp, str) or not rp.strip():
-                    continue
-                rtg = r.get("tag").strip() if isinstance(r.get("tag"), str) and r.get("tag").strip() else None
-                rnm = re.sub(r"([_-](s|seed|rep)\d+)+$", "", r.get("name").strip()) if isinstance(r.get("name"), str) and r.get("name").strip() else None
-                rat = r.get("all_tags") is True
-                if rat:
-                    if rtg or rnm:
-                        continue
-                elif not rtg and not rnm:
-                    continue
-                try:
-                    rt = float(r.get("t"))
-                except (TypeError, ValueError):
-                    continue
-                if rt < cutoff:
-                    continue
-                k = (rp.strip(), rtg, rnm, rat)
-                if k not in best or rt > best[k]:
-                    best[k] = rt
-            best[(proj, tag, norm_name, all_tags)] = now
-            out_rules = [
-                {"project": k[0], "tag": k[1], "name": k[2], **({"all_tags": True} if k[3] else {}), "t": best[k]}
-                for k in sorted(best, key=lambda x: (x[0], x[1] or "", x[2] or "", 1 if x[3] else 0))
-            ]
-            _write_atomic(fp, json.dumps({"rules": out_rules}, ensure_ascii=False))
-        return {"ok": True, "rc": 0, "data": {"ok": True, "t": now, "name": norm_name, "all_tags": all_tags, "count": len(out_rules)}, "out": "ok"}
+            try:
+                with open(fp, encoding="utf-8") as fh:
+                    d = json.load(fh)
+            except (FileNotFoundError, ValueError):
+                d = {}
+            rules = d.get("rules") if isinstance(d, dict) else None
+            out = wp.normalize_hist_resets((rules if isinstance(rules, list) else []) + [rule], now)
+            _write_atomic(fp, json.dumps({"rules": out}, ensure_ascii=False))
+        data = dict(rule, ok=True, count=len(out), all_tags=bool(rule.get("all_tags")))
+        return {"ok": True, "rc": 0, "data": data, "out": "ok"}
 
     def _op_clear_stopped(self, p: dict) -> dict:
         wh = _expand(p.get("worker_home") or self.worker_home)

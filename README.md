@@ -147,7 +147,7 @@ labmon/collect.py       项目页：跑探针 → 统一快照（hosts / lanes /
 labmon/page.html        项目页模板，样式和脚本在 page.css、page.js，离线导出为单文件
 labmon/overview.py      工作台的数据：读各主机 worker 的状态、连通与租期（health）、调度卡 sched_view、各卡被谁占着 occupancy；
                         写给各主机 worker 的 eta.json、sched.json 与 returned.json；渲染 overview.html
-labmon/worker_history.py  跨主机历史峰值与重置水印，供独立机转送和 Colab 拼卡准入共用
+labmon/worker_history.py  跨主机资源、时长历史与重置水印，供独立机转送和 Colab 拼卡准入共用
 labmon/overview.html    工作台模板，样式在 overview.css，离线导出为单文件
 labmon/overview_js/     工作台脚本。core 管路由和导航，app 处理渲染与事件，account 管账号与安装，colab 管 Colab 池独立页与全站任务尾日志抽屉
                         home 和 sched 展示总览、记录与调度，project 管项目，storage 管磁盘与主机详情

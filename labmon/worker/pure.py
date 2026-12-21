@@ -3532,6 +3532,64 @@ def base_name(name):
     return re.sub(r"([_-](s|seed|rep)\d+)+$", "", name)
 
 
+HIST_RESET_KEEP_S = 90 * 86400
+
+
+def hist_reset_rule(r, t):
+    """规整一条水印。全项目必须显式指定 all_tags，局部规则的 tag 和 name 取交集。"""
+    proj = r.get("project")
+    if not isinstance(proj, str) or not proj.strip() or not isinstance(r.get("dur", False), bool):
+        return None
+    proj = proj.strip()
+    tag = r.get("tag")
+    tag = tag.strip() if isinstance(tag, str) and tag.strip() else None
+    name = r.get("name")
+    name = base_name(name.strip()) if isinstance(name, str) and name.strip() else None
+    all_tags = r.get("all_tags") is True
+    if all_tags == bool(tag or name):
+        return None
+    rule = {"project": proj, "tag": tag, "name": name, "t": t}
+    if all_tags:
+        rule["all_tags"] = True
+    if r.get("dur") is True:
+        rule["dur"] = True
+    return rule
+
+
+def normalize_hist_resets(rules, now=None):
+    """同一范围保留最新的联合水印，以及比它更新的资源水印。旧 worker 取两者最大 t 仍得到正确资源边界。"""
+    cutoff = (time.time() if now is None else now) - HIST_RESET_KEEP_S
+    best = {}
+    for r in rules or ():
+        if not isinstance(r, dict):
+            continue
+        raw_t = r.get("t")
+        if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float, str)):
+            continue
+        try:
+            t = float(raw_t)
+        except ValueError:
+            continue
+        if t < cutoff:
+            continue
+        rule = hist_reset_rule(r, t)
+        if not rule:
+            continue
+        key = (rule["project"], rule["tag"] or "", rule["name"] or "", bool(rule.get("all_tags")))
+        group = best.setdefault(key, {})
+        dur = bool(rule.get("dur"))
+        if dur not in group or t > group[dur]["t"]:
+            group[dur] = rule
+    out = []
+    for key in sorted(best):
+        both, peak = best[key].get(True), best[key].get(False)
+        if both:
+            out.append(both)
+        if peak and (not both or peak["t"] > both["t"]):
+            out.append(peak)
+    return out
+
+
 def clamp_progress_eta(el_s, rem_s, hist_med_s, hist_max_s, hist_n, *, skew_confirmed=False, clean_progress_hist=False):
     """基于历史已完成实测分布校验线性进度外推剩余秒数，返回 (调整后剩余秒数, 是否夹逼)（#980）。"""
     if (not isinstance(hist_n, int) or hist_n < SKEW_MIN_SAMPLES or not hist_med_s or hist_med_s <= 0

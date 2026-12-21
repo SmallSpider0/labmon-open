@@ -20,8 +20,8 @@ labmon worker fit <主机> <ROOT> <JOBS> --list --project <id> # 评估整条清
 labmon worker rm <主机> <ROOT> <JOBS>                        # 按清单路径撤登记（同 worker_home 失联/已归还主机可由在用主机代办）
 labmon worker clean <主机|pool[:<id>]> [--project <id>] [--cache] [--scratch] [--dry-run] [--yes]
                                                              # 仅清理 <LABMON_LOCAL>/{cache,jobs} 自管缓存与已结束临时目录，默认 --dry-run，显式 --yes 才删
-labmon worker reset-hist <主机|pool|all> --project <id> (--tag T | --name N | --all-tags)
-                                                             # 写入轻量时间戳水印（<worker_home>/hist_reset.json），使此前资源峰值与 OOM 下限失效，不删 usage.jsonl
+labmon worker reset-hist <主机|pool[:<id>]|all> --project <id> (--tag T [--name N] | --name N | --all-tags) [--dur]
+                                                             # 默认仅重置资源峰值与 OOM 下限。旧耗时也已失真时加 --dur
 labmon worker stop <主机>                                    # 停 worker；在跑任务不受影响，下次启动时接管
 ```
 
@@ -43,7 +43,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，同共享�
 | `overrides.json` | 本机临时指令（配 `.lock` 锁） |
 | `limits.json` | 本机 `tag` 并发上限 |
 | `eta.json`、`sched.json`、`returned.json`、`hist_shared.json`、`deps_board.json` | 看板主节点下发的控制文件（SSH 走长连接 stdin 落盘，Agent 随 sync 响应原子下发）：在跑进度预计结束、调度设置与份额/认领/权限配置、已归还主机表、独立主机跨机裁剪历史（仅喂估时与时长）、跨盘依赖中转快照 |
-| `../hist_reset.json` | 位于 `worker_home` 根的历史峰值重置水印（90 天自动清理） |
+| `../hist_reset.json` | 位于 `worker_home` 根的资源与时长水印，保留 90 天 |
 | `stopped` | `labmon worker stop` 留下的停机标记：存在时看板不自动拉起 |
 
 容器本地盘由 labmon 管理的目录为 `/tmp/labmon/`（独立主机缺省 `<data_root>/.tmp/`），存放单格临时目录、项目缓存与单元申请交换文件。独立主机启用 `WorkDisk` 仅扫描 `<data_root>` 并开启 `disk_gate` 准入闸门（默认预警 `20 GiB`、停止线 `10 GiB` + `2 GiB` 滞回，触发时只拦新任务、不杀在跑任务）；独立模式下不扫同盘同行，跨主机 `after=`/`afterany=` 由看板中转 `deps_board.json` 放行与推演。WSL2 下若 `data_root` 位于 `/mnt/[a-z]/` 会提示性能风险。
@@ -220,6 +220,10 @@ worker 每轮（10 秒）现读主机容量与各任务 PSS 内存、核数、�
   - 按排序首个卡在资源上且等满 `wait_cap_min`（缺省 30 分钟）的请求成屏障，排其后的仅预计在屏障放行前跑完（`× 1.2` 余量）的已知估时任务可回填；被临时指令挡住的时段不计入等待。具备屏障资格（等满 `wait_cap_min`、非占位、非 `no_hold`）的靠前请求试放时，本轮尚未轮到的后排旧独占预约临时让路，遇非资源失败自动恢复；真正形成屏障时清除后排旧预约，消除空卡互锁。真放行与单机推演共用同一 `admit(..., holds=...)` 协调规则。
 
 ## 预计时长
+
+`reset-hist` 按项目和指定范围写入水印。`--name` 去掉种子或重复编号后匹配，同时给 `--tag` 和 `--name` 时取交集。`--all-tags` 包括该项目没有 tag 的任务。共享盘只写一次，独立机还会收到看板按项目权限裁剪的水印。
+
+加 `--dur` 后，下一轮估时、推演、回填、截止准入和 `fit` 忽略在水印之前结束的匹配样本。恰好在水印时刻或之后结束的样本、在跑进度与清单估时仍可用。之后再做普通重置，时长仍从上次 `--dur` 算起。两种重置都不改 `usage.jsonl`、永久用量、历史曲线或公平份额。旧 worker 只认资源水印，升级后才应用时长水印。旧 Agent 须更新并重启后才能用 `--dur`。
 
 任务预计时长（分钟）由 `duration` 统一计算，供推演、回填与截止准入共用，按顺序查找：
 

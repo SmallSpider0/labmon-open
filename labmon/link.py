@@ -471,7 +471,7 @@ class SSHLink(Link):
                 str(spec.get("project") or ""),
                 tag=spec.get("tag"),
                 name=spec.get("name"),
-                all_tags=bool(spec.get("all_tags")),
+                all_tags=bool(spec.get("all_tags")), dur=spec.get("dur", False),
                 ssh_fn=ssh_fn, timeout=limit,
             )
             r0 = rs[0] if rs else {"rc": 1, "out": "重置失败"}

@@ -4930,10 +4930,10 @@ class Handler(BaseHTTPRequestHandler):
             U.need_host_manage(who, host)
         may = lambda hid: U.may_host(who, hid)
         if sub == "reset-hist":
-            all_tags = bool(body.get("all_tags"))
+            all_tags, dur = bool(body.get("all_tags")), body.get("dur", False)
             r = A.reset_hist(host, body.get("project") or None, body.get("tag") or None, body.get("name") or None,
-                             all_tags=all_tags, may=may, who=who)
-            what = f"worker reset-hist {host} project={_str_field(body, 'project')} tag={_str_field(body, 'tag')} name={_str_field(body, 'name')} all_tags={all_tags}"
+                             all_tags=all_tags, dur=dur, may=may, who=who)
+            what = f"worker reset-hist {host} project={_str_field(body, 'project')} tag={_str_field(body, 'tag')} name={_str_field(body, 'name')} all_tags={all_tags} dur={dur}"
         else:
             r = A.worker(sub, host, args, body.get("gpus") or None, project=body.get("project") or None,
                          stop=body.get("stop") or None, own=who.role != "admin", lst=bool(body.get("list")),
@@ -5472,6 +5472,8 @@ def _worker_args(sub: str, body: dict) -> list[str]:
         for flag in ("cache", "scratch", "dry_run", "yes"):
             if body.get(flag) not in (None, False, True):
                 raise U.Denied(400, f"worker clean 的 {flag} 要是布尔值")
+    if "dur" in body and (sub != "reset-hist" or not isinstance(body["dur"], bool)):
+        raise U.Denied(400, "dur 只用于 worker reset-hist，必须是布尔值")
     if sub == "reset-hist":
         if body.get("all_tags") not in (None, False, True):
             raise U.Denied(400, "worker reset-hist 的 all_tags 要是布尔值")

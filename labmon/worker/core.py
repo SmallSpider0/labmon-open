@@ -137,7 +137,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self._vrel_ok = (None, {})            # 同类历史能不能让出显存的缓存 (hist_v, {(项目, tag, 去种子名): bool})
         self.gp_ok = False                    # 这一轮 sample 的 GPU 进程查询成功、各任务量完了（vram_release 只在这样的轮让出）
         self.hist_cache, self.hist, self.hist_v = {}, [], 0   # 各主机的用量记录（load_hist），hist_v 每次有变化加一
-        self.hist_reset_cache, self.hist_resets = {}, []      # 历史峰值水印（load_hist_resets，#300）
+        self.hist_reset_cache, self.hist_resets = {}, []      # 资源与时长水印（load_hist_resets）
         self.hinted, self.hint_v, self.hint_ix = set(), -1, None   # 已按跑完提前重扫过的用量行（disk_ends）、那时的 hist_v 与索引
         self.reload_hist()
         self._init_forecast()
@@ -196,7 +196,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def _init_forecast(self):
         self.qlists, self.durs, self.durs_key = {}, {}, None   # 各清单的 (fsig, [(名称, 资源提示)])、预计时长（queue_durs）
-        self.durk, self.durk_v = {}, None                     # (项目, 任务, 清单估时, tag, 清单 root, queue, 在跑同类的总长, 同卡任务数 k) → (索引编号, 用到的组, 版本, duration 的结果)（dur_k）
+        self.durk, self.durk_v = {}, None                     # (项目, 任务, 清单估时, tag, 清单 root, queue, 在跑同类的总长, 水印视图, 同卡任务数 k) → (索引编号, 用到的组, 版本, duration 的结果)（dur_k）
         self.durs_dep = (set(), set())                        # 上一次 queue_durs 用到的历史组（duration 的、estimate 的）：缓存键按它们的版本（#612）
         self.qest = {}                        # 队列 key → {任务: 资源估计（estimate）}（queue_durs 与预计时长一起算）
         self.plan, self.plan_key = {"t": 0, "lanes": []}, None   # 推演结果（forecast）与算它时的输入

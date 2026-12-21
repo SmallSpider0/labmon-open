@@ -1671,6 +1671,12 @@ def dispatch(hid: str, op: str, payload: dict | None = None, *, timeout: float =
         raise ValueError(f"禁止向非 Colab 池主机 {hid} 派发池租约动作：{op!r}")
     if not is_online(hid):
         return {"ok": False, "rc": 255, "out": "", "data": None, "error": f"Agent 主机 {hid} 当前离线，请确认目标机上的 labmon_agent 正在运行"}
+    if op == "reset_hist" and payload and payload.get("dur") is True:
+        # 旧 Agent 会忽略 dur 并覆盖普通水印，必须在派发前拦住。
+        meta = (_load_state(hid) or {}).get("meta") or {}
+        version = str(meta.get("agent_ver") or "")
+        if not version.isdecimal() or int(version) < 2:
+            return {"ok": False, "rc": 2, "error": "请更新并重启 Agent 后再用 --dur"}
     cid = secrets.token_hex(12)
     msg = {"cmd_id": cid, "op": op, "payload": payload or {}, "t": round(time.time(), 3)}
     pc = _PendingCmd(cmd_id=cid, op=op, payload=payload or {}, created=time.time(), done=threading.Event())
@@ -1848,14 +1854,19 @@ def override_one(h: dict, action: str, kind: str, target: str | None = None, *,
             "out": res.get("out") or res.get("error") or ""}
 
 
-def reset_hist(h: dict, project: str, *, tag: str | None = None, name: str | None = None, all_tags: bool = False) -> dict:
+def reset_hist(h: dict, project: str, *, tag: str | None = None, name: str | None = None,
+               all_tags: bool = False, dur: bool = False) -> dict:
     """供 workerctl.reset_hist 分发到 Agent 主机。"""
     hid = str(h["id"])
     payload = {"worker_home": h["worker_home"], "project": project, "tag": tag, "name": name}
     if all_tags:
         payload["all_tags"] = True
+    if dur is not False:
+        payload["dur"] = dur
     res = dispatch(hid, "reset_hist", payload, timeout=CMD_TIMEOUT_S)
     d = cast(dict, res.get("data")) if isinstance(res.get("data"), dict) else {}
+    if dur and res.get("ok") and d.get("dur") is not True:
+        res = {"rc": 2, "error": "Agent 未确认时长重置，请更新并重启 Agent 后重试 --dur"}
     return {
         "hosts": [hid], "via": hid, "home": h["worker_home"],
         "rc": int(res.get("rc", 0 if res.get("ok") else 1)),

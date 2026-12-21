@@ -156,7 +156,7 @@ class FitHost:
         e = _S.estimate(self.hist, r, live=self.live_cpu(), resets=self.resets)
         # 时长同真放行（queue_durs）：按此刻放一个新任务会遇到的同卡并行数（最空的那张卡，同 k_now；这次假设开的也算）与在跑同类的进度挑记录
         kn = _P.k_now(self.S["cards"], self.S["jobs"])
-        d = _S.duration(self.hist, r, self.model(), kn, self.runs(r))
+        d = _S.duration(self.hist, r, self.model(), kn, self.runs(r), resets=self.resets)
         return r, e, self.spec(r, e, d, q["gpus"] if q.get("_host") == self.host else None)
 
     def spec(self, r, e, d, allowed):
@@ -333,7 +333,7 @@ class FitHost:
         if gpu:
             c = cs[0]
             k = _P.k_now([c], S["jobs"])     # 与 worker 同口径：这台的型号、在跑同类按进度估的（eta.json）
-            d = _S.duration(self.hist, r, self.model(), k, self.runs(r))
+            d = _S.duration(self.hist, r, self.model(), k, self.runs(r), resets=self.resets)
             util = next(y["util"] for y in self.cards if y["uuid"] == c["uuid"])
             say = "卡 %s 可用 %.1f GiB，要 %.1f GiB（%s，含另留的 1 GiB）；近 10 分钟利用率 %s%s%s" % (
                 ",".join(str(y["i"]) for y in cs), free[c["uuid"]] / 1024, _S.need_mb(x["vram"]) / 1024, x["src"], "%d%%" % util if util is not None else "—",
@@ -425,7 +425,7 @@ def fit(p, names, project=None):
             where = "（清单里没找到这一行，按名字估；先把它追加到已登记的清单（比如占着卡的那条末尾）再问）"
             r = _Q.new_req("queue", None, proj, n)
             e = _S.estimate(hist, r, live=fh.live_cpu(), resets=resets)
-            d = _S.duration(hist, r, fh.model())
+            d = _S.duration(hist, r, fh.model(), resets=resets)
             x = fh.spec(r, e, d, None)
         say, why = fh.open(r, e, x, now, bool(row))
         print("%s：%s%s" % (n, "可以开车道并行：" + say if say else why if "→" in why else why + " → 排在已有车道后面", where))

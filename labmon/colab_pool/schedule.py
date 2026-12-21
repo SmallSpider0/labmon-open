@@ -69,7 +69,7 @@ def _continuous_minutes():
 def estimate_job(job, history):
     """显式估时优先，未声明时仅借用 worker 同项目同类成功历史。"""
     if not job.get("est_min") and history and history[0]:
-        d = WS.duration(history[0], dict(job["hints"], name=job["job_name"], project=job["project"]))
+        d = WS.duration(history[0], dict(job["hints"], name=job["job_name"], project=job["project"]), resets=history[1])
         if d and d.get("same"):
             job["est_min"] = d["min"]
     limit = _continuous_minutes()
