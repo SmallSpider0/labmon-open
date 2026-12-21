@@ -5307,6 +5307,13 @@ def _localize_project_alert(p: dict, lang: str) -> dict:
             i18n.render_meta(metas[i] if i < len(metas) else None, lang, str(m))
             for i, m in enumerate(pc["alert_msgs"])
         ]
+        if isinstance(pc.get("alert_items"), list):
+            pc["alert_items"] = [
+                {**it, "msg": i18n.render_meta(metas[i] if i < len(metas) else None, lang, str(it["msg"]))}
+                if isinstance(it, dict) and isinstance(it.get("msg"), str)
+                else it
+                for i, it in enumerate(pc["alert_items"])
+            ]
     return pc
 
 

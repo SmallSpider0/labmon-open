@@ -149,13 +149,21 @@ def _decode_meta(value: object) -> object:
     return value
 
 
-def render_meta(meta: object, lang: str, fallback: str) -> str:
-    """按快照落盘的精简 i18n 元数据渲染目标语言文案，失败或中文时回退原文。"""
-    if lang == "zh-CN" or not isinstance(meta, Mapping) or not isinstance(meta.get("k"), str):
-        return fallback
+def notice_from_meta(meta: object, fallback: str) -> Notice | None:
+    """从快照落盘的精简 i18n 元数据还原 Notice 对象，结构不合法时返回 None。"""
+    if not isinstance(meta, Mapping) or not isinstance(meta.get("k"), str) or not meta["k"]:
+        return None
     raw_p = meta.get("p")
     params = {str(k): _decode_meta(v) for k, v in raw_p.items()} if isinstance(raw_p, Mapping) else {}
-    return _lookup(meta["k"], lang, params, fallback)
+    return Notice(fallback, meta["k"], params)
+
+
+def render_meta(meta: object, lang: str, fallback: str) -> str:
+    """按快照落盘的精简 i18n 元数据渲染目标语言文案，失败或中文时回退原文。"""
+    if lang == "zh-CN":
+        return fallback
+    notice_obj = notice_from_meta(meta, fallback)
+    return notice_obj.render(lang) if notice_obj is not None else fallback
 
 
 def notice(key: str, *, title: str = "", title_params: Mapping[str, object] | None = None,
