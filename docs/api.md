@@ -476,14 +476,14 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 
 ## 账号接口（JSON，都过防跨站检查）
 
-页面 `ME`、`GET /api/me` 和 `POST /api/me/lang` 共用两个语言字段。
+页面 `ME`、`GET /api/me` 和 `POST /api/me/lang` 共用 `lang`、`resolved_lang` 两个语言字段；`GET /api/me` 另返回 `detected_lang`（`"zh-CN"`、`"en"` 或 `null`）。
 
 - `lang` 是账号偏好，取 `auto`、`zh-CN` 或 `en`。旧账号没有这个字段时按 `auto` 读取。
 - `resolved_lang` 是本次请求使用的语言，取 `zh-CN` 或 `en`。显式偏好优先。`auto` 按 `Accept-Language` 中的权重选择中文或英文，忽略零权重和无效项，同权按先后顺序。缺失或无匹配时用 `zh-CN`。例如请求头为 `en-US,zh;q=0.8` 时返回 `{"lang":"auto","resolved_lang":"en"}`。未登录时，`/login` 的 `D.resolved_lang` 也按请求头解析。
 - 常见错误、命令行回话和系统公告依次采用有效的 `X-Labmon-Lang`、已认证账号显式偏好、`Accept-Language` 和 `zh-CN`。身份尚未确认时跳过账号偏好。专用头只接受 `en` 或 `zh-CN`，其他值忽略。它只影响本次展示，不改变权限、账号偏好、`ME` 或推送语言。
 - 命令行在子命令前接受 `--lang en`、`--lang zh-CN` 或 `--lang auto`。省略或用 `auto` 时取 `LABMON_LANG`、`LC_ALL`、`LANG` 中首个非空值，`C`、`POSIX`、缺失或不支持的语言回退中文。每次请求和重试均发 `Accept-Language`，仅显式指定中英文时另发 `X-Labmon-Lang`。
-- 英文错误只翻译顶层 `error` 的已知整句与模板，未匹配的诊断保留原文。状态码、`ver`、`extra` 和备用节点的 `{"standby":true,"error":"…"}` 形状不变。命令提示可翻译 `usage`、`out` 和 `err`，不改 `rc`、`data`、枚举或日志。
-- 维护和暂停公告按请求生成标题与正文，标识、受众和有效期不变。总览与项目快照缓存区分语言，响应内容变化时 ETag 随之变化。手工公告与报告原文保留。后台通知只按接收人账号偏好分组，范围见[工作台](workbench.md)。
+- 英文错误只翻译顶层 `error` 的已知整句与模板，写操作 2xx 响应仅翻译顶层已知提示 `msg`（`ok_` 前缀或 `Notice`），未匹配的诊断与自由文本保留原文。状态码、`ver`、`extra` 和备用节点的 `{"standby":true,"error":"…"}` 形状不变。命令提示可翻译 `usage`、`out` 和 `err`，不改 `rc`、`data`、枚举或日志。
+- 维护和暂停公告按请求生成标题与正文，标识、受众和有效期不变。总览与项目快照缓存区分语言，响应内容变化时 ETag 随之变化。手工公告与报告原文保留。后台通知按接收人最终推送语言（显式偏好优先，`auto` 取最近同步的 `detected_lang`、未同步时兜底中文）分组，范围见[工作台](workbench.md)。
 - 登录或激活被锁定时回 `429`。设置码过期时，`400` 响应带 `setup_expired: true`。
 
 | 请求 | 回 |
@@ -491,8 +491,8 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 | `POST /api/login {"name", "password"}` | 种会话 Cookie，`{"name", "msg"}`；若口令未过但精确匹配该账号真实未过期设置码（锁内复核未锁定且 `setup` 未变更），回 `409 {"error", "need_setup": true}`（已过期回 `400 {"error", "setup_expired": true}`），不计错、不消耗码、不回传原文 |
 | `POST /api/setup {"name", "code", "password"}` | 用设置码设口令并登录，同上 |
 | `POST /api/logout` | 删掉这个会话、清 Cookie |
-| `GET /api/me` | `{"lang", "resolved_lang", "name", "role", "role_name", "scopes", "via", "entry", "entry_name", "admin", "ops", "write", "account", "avatar_v"（本人自定义头像版本哈希，未设为 `null`）, "fleet_person"（本账号绑定的组内人员名）, "commit"（在跑的代码是哪个提交）, "started"（服务启动时刻）, "ephemeral_urls"（可选海外推模式边缘入口列表，未配置时为 `[]`，不含任何凭据）}`；`pool_info[].user_root` 给出当前账号的默认个人前缀（含管理员），无个人前缀为 `null`。普通用户另有 `own`（项目 id）、`hosts`（获准使用的主机 id）、`pools`（所属有主机共有池的入口列表，如 `["pool"]` 或 `["pool:a100"]`）与 `pool_member`（是否为算力池成员）；浏览器会话另有 `sessions`、`tokens`、`token_scopes`、`scope_info`、`push`（打码的推送摘要，含当前静音类别 `mute`、按角色过滤的可选类别元数据 `cats`、实验会话主动推送规则 `session` 与实时命中/节假日状态 `session_status`） |
-| `POST /api/me/lang {"lang":"en"}` | 只保存本人偏好，返回 `{"lang":"en","resolved_lang":"en"}`。传 `{"lang":"auto"}` 恢复跟随浏览器。缺字段、值不合法或多余字段回 400，未登录回 401，令牌回 403，备用节点回 409。 |
+| `GET /api/me` | `{"lang", "resolved_lang", "detected_lang", "name", "role", "role_name", "scopes", "via", "entry", "entry_name", "admin", "ops", "write", "account", "avatar_v"（本人自定义头像版本哈希，未设为 `null`）, "fleet_person"（本账号绑定的组内人员名）, "commit"（在跑的代码是哪个提交）, "started"（服务启动时刻）, "ephemeral_urls"（可选海外推模式边缘入口列表，未配置时为 `[]`，不含任何凭据）}`；`pool_info[].user_root` 给出当前账号的默认个人前缀（含管理员），无个人前缀为 `null`。普通用户另有 `own`（项目 id）、`hosts`（获准使用的主机 id）、`pools`（所属有主机共有池的入口列表，如 `["pool"]` 或 `["pool:a100"]`）与 `pool_member`（是否为算力池成员）；浏览器会话另有 `sessions`、`tokens`、`token_scopes`、`scope_info`、`push`（打码的推送摘要，含结构化脱敏目标 `target_meta` `{kind, server, key_preview, topic_preview, encrypted, has_token}`、当前静音类别 `mute`、按角色过滤的可选类别元数据 `cats`、实验会话主动推送规则 `session` 与实时命中/节假日状态 `session_status`，其中 `session_status.holiday_status` 含 `warning_code`: `"expired"` / `"read_failed"` / `null`） |
+| `POST /api/me/lang {"lang"?, "detected_lang"?}` | 保存本人偏好 `lang`（`auto`、`zh-CN`、`en`）、前端同步的浏览器实际语言 `detected_lang`（仅接受 `"zh-CN"`/`"en"`），或两者同传；返回保存后的 `{"lang", "resolved_lang"}`。传 `{"lang":"auto"}` 恢复跟随浏览器（可同传 `detected_lang`）。空对象、多余字段或非法值回 400，未登录回 401，令牌回 403，备用节点回 409。 |
 | `POST /api/password {"old", "new"}` | 改口令：别的浏览器都要重新登录，这个不用；令牌不受影响 |
 | `POST /api/account/avatar {"data"}` | 上传或更新本人自定义头像（仅浏览器会话且过 `lease.need`）：`data` 为 Base64（可带 `data:...;base64,` 前缀，服务端忽略客户端 MIME）；纯标准库校验体积 ≤ `128 KiB`、魔数仅放行静态 PNG / JPEG / WebP、解析真实帧头强制 `1 <= w, h <= 512`（严拒 SVG/HTML/GIF/动图/截断图）；原子落盘到状态目录 `avatars/<sha256>.<ext>`（权限 `600`），返回 `{"avatar_v", "ext", "width", "height", "msg"}` |
 | `DELETE /api/account/avatar {}` | 清除本人自定义头像并恢复默认文字缩写（仅浏览器会话且过 `lease.need`）：同步删除磁盘文件并清空 `avatar_v`/`avatar_ext` |
@@ -616,7 +616,7 @@ url = "https://203.0.113.7/labmon/"        # 公网入口：零客户端证书�
 ### 令牌：`labmon login`
 
 ```bash
-labmon login                         # 问名字与口令（不回显），建一个 project 令牌存进 client.toml 旁边的 client.token（600）
+labmon login                         # 问名字与口令（不回显），建一个 project 令牌（默认名 CLI (<主机名>)）存进 client.toml 旁边的 client.token（600）
 labmon login --admin                 # 另建 1 小时的 admin 令牌存进 admin.token（不覆盖 client.token）
 labmon login --admin --never-expire  # 仅内网入口可用：签发长期有效（无限期）admin 令牌存进 admin.token（600），可随时在看板吊销
 labmon url [项目 id] [--json] # 看板入口链接（每个入口一行）；合并服务端 ephemeral_urls、本地公网入口与 board_urls.public 拼出 Colab LABMON_URL（board_urls.public_exact 为假且本地已有同主机带路径前缀公网入口时不拼残缺地址；连不上静默降级离线可用）
