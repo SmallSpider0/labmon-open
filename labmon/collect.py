@@ -4155,6 +4155,31 @@ def _project_work_state(cfg: dict, snap: dict, glob_snap: dict | None, t: float)
     return False, True
 
 
+def _wait_gone_page(item: dict, *, is_nw: bool) -> tuple[str, dict | None]:
+    """为 _wait_gone 升级生成展示文案 page 及其同步的 _i18n.page 元数据。"""
+    if is_nw:
+        prev_s = item.get("prev_no_work_since")
+        page = _prev_no_work_page(float(prev_s)) if isinstance(prev_s, (int, float)) else NO_WORK_UNATTACHED_PAGE
+        return page, page.to_meta() if isinstance(page, i18n.Notice) else None
+    raw_meta = item.get("_i18n")
+    meta_map = raw_meta if isinstance(raw_meta, dict) else {}
+    has_page = bool(item.get("page"))
+    base = item.get("page") if has_page else (item.get("msg") or "")
+    base_str = base if isinstance(base, str) else str(base)
+    src_meta = meta_map.get("page") if has_page else meta_map.get("msg")
+    if NO_WAIT_NOTE in base_str:
+        if isinstance(base, i18n.Notice) and (bm := base.to_meta()):
+            return base, bm
+        return base_str, src_meta if isinstance(src_meta, dict) else None
+    base_i18n: object = base if isinstance(base, i18n.Notice) else base_str
+    if not isinstance(base_i18n, i18n.Notice):
+        restored = i18n.notice_from_meta(src_meta, base_str)
+        if restored is not None:
+            base_i18n = restored
+    page = i18n.notice("wait", message=base_i18n, note=NO_WAIT_NOTE)
+    return page, page.to_meta()
+
+
 def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float, glob_snap: dict | None = None) -> None:
     """wait 活跃状态与未送达告警升级：
     1. 正常在跑无异常时不再产生红色未挂告警与定时手机推送，仅在快照写只读状态 wait_gone_since
@@ -4208,16 +4233,21 @@ def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float, glob_snap: dict |
         wkey = WT.alert_wait_key(a, snap, cycle_map)
         if all(WT.alert_delivered(st, k, t) for k in a.get("task_keys") or [wkey]):
             continue
-        if is_nw:
-            prev_s = a.get("prev_no_work_since")
-            page = _prev_no_work_page(float(prev_s)) if isinstance(prev_s, (int, float)) else NO_WORK_UNATTACHED_PAGE
-        else:
-            base = a.get("page") or a.get("msg") or ""
-            page = base if NO_WAIT_NOTE in base else i18n.notice("wait", message=base, note=NO_WAIT_NOTE)
+        page, page_meta = _wait_gone_page(a, is_nw=is_nw)
+        upd: dict = {**a, "page": page}
         if to == "agent":
-            snap["alerts"][i] = {**a, "to": "both", "page": page, "wait_escalated": True}
+            upd["to"] = "both"
+            upd["wait_escalated"] = True
+        meta = dict(a["_i18n"]) if isinstance(a.get("_i18n"), dict) else {}
+        if page_meta:
+            meta["page"] = page_meta
         else:
-            snap["alerts"][i] = {**a, "page": page}
+            meta.pop("page", None)
+        if meta:
+            upd["_i18n"] = meta
+        else:
+            upd.pop("_i18n", None)
+        snap["alerts"][i] = upd
 
 
 def is_host_link_down(a: dict) -> bool:

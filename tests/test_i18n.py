@@ -414,3 +414,82 @@ class EnglishApiSmokeTest(MediumTest):
         self.assertEqual(len(en_revoked["alert_msgs"]), 1)
         self.assertNotIn("alert_msgs_i18n", en_revoked)
         self.assertNotIn("pool_alerts_i18n", en_revoked)
+
+    def test_wait_gone_refreshes_i18n_page_and_alert_items(self):
+        from labmon import caps as CP, deploy as DP, projects as PJ, waits as WT
+        en_note = i18n.t("notify.wait_note", "en")
+        zh_note = str(collect.NO_WAIT_NOTE)
+        out = fixtures.mkdtemp(self)
+        now = 400000.0
+        sf = WT.state_file(out)
+        sf.parent.mkdir(parents=True, exist_ok=True)
+        sf.write_text(json.dumps({"reported": [], "last": {}, "t": now - 3600, "wait_t": now - 3600,
+                                  "holder": {"s": "s1", "a": "amy", "t0": now - 3600, "t": now - 3600}}))
+        caps = CP.host_caps(CP.CAP_PROFILES["scm_self"].cfg)
+        disk_al = collect.disk_low_alert(caps, "gpu1", "gpu1", "/work", "work", 1.2)
+        nw_al = collect.alert(f"no_work:{round(now - 30)}", "agent", "跑空了")
+        ag_al = collect.alert("disk_low:c1:/d", "agent", i18n.notice("cloud_low", host="c1", mount="/d", free="2.0", limit="5"))
+        snap = {"lanes": [], "jobs": [], "no_work_since": now - 30, "alerts": [disk_al, nw_al, ag_al]}
+        with mock.patch.dict(DP.RUNNING, {"started": 1000.0}):
+            collect._wait_gone({"id": "p1"}, snap, out, now)
+        # 落盘再读模拟真实快照序列化路径，并二次进入验证幂等性
+        state.save_json(out / "snapshot.json", {"generated": now, **snap})
+        reloaded = state.load_json(out / "snapshot.json", {})
+        with mock.patch.dict(DP.RUNNING, {"started": 1000.0}):
+            collect._wait_gone({"id": "p1"}, reloaded, out, now + 10)
+        self.assertEqual(reloaded["alerts"][0]["page"], snap["alerts"][0]["page"])
+        self.assertEqual(reloaded["alerts"][0]["_i18n"]["page"], snap["alerts"][0]["_i18n"]["page"])
+        self.assertEqual(reloaded["alerts"][2]["_i18n"]["msg"], ag_al["_i18n"]["msg"])
+        # 项目页英文/中文视图
+        proj = serve.Project.__new__(serve.Project)
+        proj.id, proj.out, proj.cfg = "p1", out, {"title": "p1"}
+        en_id = users.Ident(name="boss", role="admin", scopes=frozenset({"read"}), via="token", key="k-en", lang="en")
+        zh_id = users.Ident(name="boss", role="admin", scopes=frozenset({"read"}), via="token", key="k-zh", lang="zh-CN")
+        with mock.patch.object(PJ, "project_ids", return_value=["p1"]):
+            en_psnap = json.loads(serve._packed_raw(serve._proj_snap_entry(proj, viewer=en_id)[1]))
+            zh_psnap = json.loads(serve._packed_raw(serve._proj_snap_entry(proj, viewer=zh_id)[1]))
+        self.assertIn(en_note, en_psnap["alerts"][0]["page"])
+        self.assertIn(en_note, en_psnap["alerts"][2]["page"])
+        self.assertNotIn("The experiment session missed", en_psnap["alerts"][2]["msg"])
+        self.assertNotIn("missed", en_psnap["alerts"][1]["page"])
+        self.assertNotRegex(en_psnap["alerts"][0]["page"] + en_psnap["alerts"][1]["page"] + en_psnap["alerts"][2]["page"], r"[\u4e00-\u9fff]")
+        self.assertIn(zh_note, zh_psnap["alerts"][0]["page"])
+        self.assertEqual(zh_psnap["alerts"][1]["page"], str(collect.NO_WORK_UNATTACHED_PAGE))
+        # 总览视图（含 alert_items 一致性）
+        summary = {"id": "p1", "title": "p1", **serve._project_alert_summary(reloaded["alerts"])}
+        en_ov = users._localize_view({"projects": [summary]}, "en")["projects"][0]
+        zh_ov = users._localize_view({"projects": [summary]}, "zh-CN")["projects"][0]
+        self.assertNotIn("alert_msgs_i18n", en_ov)
+        self.assertNotIn("alert_msgs_i18n", zh_ov)
+        self.assertEqual([it["msg"] for it in en_ov["alert_items"]], en_ov["alert_msgs"])
+        self.assertEqual([it["msg"] for it in zh_ov["alert_items"]], zh_ov["alert_msgs"])
+        self.assertTrue(any(en_note in m for m in en_ov["alert_msgs"]))
+        self.assertTrue(any("Experiments finished while labmon wait was disconnected" in m for m in en_ov["alert_msgs"]))
+        self.assertTrue(all(not any("\u4e00" <= c <= "\u9fff" for c in m) for m in en_ov["alert_msgs"]))
+        self.assertTrue(any(zh_note in m for m in zh_ov["alert_msgs"]))
+        self.assertIn(str(collect.NO_WORK_UNATTACHED_PAGE), zh_ov["alert_msgs"])
+
+    def test_wait_gone_plain_and_restored_meta(self):
+        from labmon import deploy as DP, waits as WT
+        en_note = i18n.t("notify.wait_note", "en")
+        out = fixtures.mkdtemp(self)
+        now = 400000.0
+        sf = WT.state_file(out)
+        sf.parent.mkdir(parents=True, exist_ok=True)
+        sf.write_text(json.dumps({"reported": [], "last": {}, "t": now - 3600, "wait_t": now - 3600,
+                                  "holder": {"s": "s1", "a": "amy", "t0": now - 3600, "t": now - 3600}}))
+        plain = collect.alert("failed:j1", "both", "任务失败：j1")
+        # 模拟 JSON 反序列化后的普通 str page + _i18n.page（尚未经过 _wait_gone）
+        raw_page = str(i18n.notice("low", host="gpu2", mount="/d", free="0.5"))
+        deser = {"key": "disk_low:gpu2:/d", "to": "both", "msg": "低盘", "page": raw_page,
+                 "_i18n": {"page": i18n.notice("low", host="gpu2", mount="/d", free="0.5").to_meta()}}
+        snap = {"lanes": [], "jobs": [{"id": "j2", "status": "running"}], "alerts": [plain, deser]}
+        with mock.patch.dict(DP.RUNNING, {"started": 1000.0}):
+            collect._wait_gone({"id": "p2"}, snap, out, now)
+        en_plain = collect.localize_alert(snap["alerts"][0], "en")
+        en_deser = collect.localize_alert(snap["alerts"][1], "en")
+        self.assertEqual(en_plain["page"], f"任务失败：j1 ({en_note})")
+        self.assertIn("gpu2 /d: only 0.5 GiB free.", en_deser["page"])
+        self.assertIn(en_note, en_deser["page"])
+        self.assertEqual(collect.localize_alert(snap["alerts"][0], "zh-CN")["page"],
+                         f"任务失败：j1（{collect.NO_WAIT_NOTE}）")
