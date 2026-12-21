@@ -634,6 +634,8 @@
   "gp_title_default": "自动抢卡进度",
   "gp_badge_recover": "需恢复",
   "gp_badge_active": "{n} 项活跃",
+  "gp_pool_default_targets": "池默认：{targets}",
+  "gp_pool_default_targets_tip": "未指定机型的任务按此顺序试抢；任务单独指定机型时只按任务要求取交集",
   "gp_cool_row": "档位冷却：{items}",
   "gp_cool_item": "{tier}（剩 {rem}，{at} 解除）",
   "gp_unfreeze": "解除冻结",

@@ -771,6 +771,8 @@ MANAGED_SESSION_PREFIX = "labmon-pool-"
 GRAB_SUBMIT_TIMEOUT_S = 180.0
 GRAB_LAUNCH_GRACE_S = 240.0
 GRAB_412_COOL_S = 30
+GRAB_TRANSIENT_TIER_COOL_S = 90
+GRAB_TRANSIENT_TIER_FAIL_THRESHOLD = 2
 GRAB_429_BASE_S = 60.0
 GRAB_429_CAP_S = 900.0
 GRAB_MAX_TARGETS = 8
@@ -980,6 +982,17 @@ def _record_session_cap(grab: dict[str, Any], count: int | None, now: float) -> 
                 next_probe_at=now + _probe_delay(count) if count is not None else None)
 
 
+def _clear_tier_transient_streak(grab: dict[str, Any], tier_key: str | None = None) -> None:
+    """清理指定档位或全部档位的连续超时/瞬态失败计数，避免脏状态残留。"""
+    streak_map = grab.get("tier_transient_streak")
+    if not isinstance(streak_map, dict):
+        return
+    if tier_key:
+        streak_map.pop(tier_key, None)
+    else:
+        streak_map.clear()
+
+
 def _blank_colab_grab() -> dict[str, Any]:
     return {
         "schema": FG.SCHEMA_VERSION,
@@ -1000,6 +1013,7 @@ def _blank_colab_grab() -> dict[str, Any]:
         "next_check_at": None,
         "last_check": None,
         "tier_cool": {},
+        "tier_transient_streak": {},
         "ineligible_tiers": {},
         "rate_limit_until": None,
         "rate_limit_streak": 0,
@@ -1046,14 +1060,23 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
     st["next_check_at"] = raw.get("next_check_at")
     st["last_check"] = dict(raw["last_check"]) if isinstance(raw.get("last_check"), Mapping) else None
     st["tier_cool"] = dict(raw.get("tier_cool") or {}) if isinstance(raw.get("tier_cool"), Mapping) else {}
+    raw_tts = raw.get("tier_transient_streak")
+    st["tier_transient_streak"] = {
+        str(k): int(v)
+        for k, v in raw_tts.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0 and str(k).strip()
+    } if isinstance(raw_tts, Mapping) else {}
     st["ineligible_tiers"] = dict(raw.get("ineligible_tiers") or {}) if isinstance(raw.get("ineligible_tiers"), Mapping) else {}
-    # 旧固定档的冷却和资格限制仍有效。各池写回新键且旧申请全部结案后可删。
+    # 旧固定档的冷却、瞬态计数和资格限制仍有效。各池写回新键且旧申请全部结案后可删。
     for old, key in _FIXED_TIER_KEYS.items():
         until = st["tier_cool"].pop(old, None)
         if isinstance(until, (int, float)):
             st["tier_cool"][key] = max(until, st["tier_cool"].get(key, 0))
         if old in st["ineligible_tiers"]:
             st["ineligible_tiers"].setdefault(key, st["ineligible_tiers"].pop(old))
+        cnt = st["tier_transient_streak"].pop(old, None)
+        if isinstance(cnt, int) and cnt > 0:
+            st["tier_transient_streak"][key] = max(cnt, st["tier_transient_streak"].get(key, 0))
     st["rate_limit_until"] = raw.get("rate_limit_until")
     st["rate_limit_streak"] = int(raw.get("rate_limit_streak") or 0)
     st["error_streak"] = int(raw.get("error_streak") or 0)

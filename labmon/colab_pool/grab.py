@@ -33,7 +33,8 @@ from .leases import (
 from .model import (
     ColabPoolError, DEFAULT_IDLE_RELEASE_S, GRAB_412_COOL_S, GRAB_429_BASE_S, GRAB_429_CAP_S, GRAB_DEFAULT_SETTINGS,
     GRAB_STOP_ALERT_STREAK, GRAB_STOP_RETRY_BASE_S, GRAB_STOP_RETRY_CAP_S, GRAB_SUBMIT_TIMEOUT_S, _ACCEL_CANON,
-    _probe_delay, effective_cap, _record_session_cap, _ack_provider_baseline, _actor_name, _clean_str, _has_provider_baseline, _json_loads_dict,
+    _probe_delay, effective_cap, _record_session_cap, _ack_provider_baseline, _actor_name, _clean_str,
+    _clear_tier_transient_streak, _has_provider_baseline, _json_loads_dict,
     _mapping_or_empty, _mark_session_stopped_in_tx, _merge_provider_baseline, _new_host_id_for_session,
     _new_managed_session_name, _norm_colab_grab, _norm_provider_baseline, _notify_colab_grab,
     _pool_effective_targets, _provider_row, _provider_sample_baseline, _queue_cancel_in_tx,
@@ -229,6 +230,8 @@ def _apply_grab_failure(
     if isinstance(jid, int) and err_kind not in ("timeout", "lost", "transient"):
         # 在途期间可能调整过池或移过队列。仅在确认拒绝后替换本次申请快照。
         queued_targets(conn, reply.pid, jid, pool_targets, task=reply.task)
+    if err_kind in ("session_cap", "capacity", "ineligible", "limited") and tk:
+        _clear_tier_transient_streak(reply.grab, tk)
     if err_kind == "session_cap":
         _handle_session_cap(conn, reply, att, ts)
     elif err_kind == "capacity":
@@ -295,7 +298,8 @@ def _apply_grab_failure(
     elif err_kind in ("timeout", "lost", "transient"):
         reply.task["status"] = "needs_reconcile"
         reply.task["last_reason"] = f"reconcile_{err_kind}"
-        att["failure_summary"] = CC.failure_summary(detail, err_kind)
+        att["failure_kind"] = err_kind
+        att["failure_summary"] = CC.failure_summary(detail, err_kind, command="new")
         reply.task["last_err"] = None
         reply.task["last_note"] = f"分配回执异常（{att['failure_summary']}），正在核对会话"
         reply.task["updated_at"] = ts
@@ -1127,6 +1131,18 @@ def _guard_bindings(pid, grab, sessions):
     return bindings
 
 
+def _reschedule_after_reconcile(
+    grab: dict[str, Any], row: tuple[Any, ...], reconciled: Sequence[Mapping[str, Any]], now: float,
+) -> None:
+    """对账确认未开卡回到 waiting 后统一重排；触发档位暂避时立刻顺延下一可用档。"""
+    if any(r.get("action") == "reset_waiting" for r in reconciled):
+        _schedule_colab_next_check(
+            grab, _pool_effective_targets(row, grab), now,
+            force_recalc=True,
+            immediate_if_ready=any(r.get("tier_cooled") for r in reconciled),
+        )
+
+
 def handle_provider_heartbeat(
     pool_id: str,
     body: Mapping[str, Any],
@@ -1226,10 +1242,9 @@ def handle_provider_heartbeat(
                             events=events,
                         )
                         reconciled_results.append(r_out)
-                        if r_out.get("action") == "reset_waiting":
-                            _schedule_colab_next_check(grab, _pool_effective_targets(row, grab), now, force_recalc=True)
                         if r_out.get("action") not in ("kept_reconcile", "ignored_stale_reconcile"):
                             rec_changed = True
+                _reschedule_after_reconcile(grab, row, reconciled_results, now)
                 if sw_hb or sync_changed or rec_changed:
                     if hb_has_id:
                         _advance_sample_watermark_in_tx(
@@ -1778,8 +1793,7 @@ def handle_provider_ack(
                                 board_jobs=board_jobs,
                                 events=events,
                             ))
-                    if any(r.get("action") == "reset_waiting" for r in reconciled):
-                        _schedule_colab_next_check(grab, _pool_effective_targets(row, grab), now, force_recalc=True)
+                    _reschedule_after_reconcile(grab, row, reconciled, now)
                     detail = {"reconciled": reconciled, "sessions_ok": sessions_ok, "sessions_ambiguous": sessions_amb}
                     _record_processed_op(grab, op_id, "sessions", detail, ts)
                     if sw_ack or sync_changed or reconciled or op_id:
@@ -1980,6 +1994,7 @@ def update_colab_grab_settings(
         if "targets" in body:
             grab["targets"] = [] if body.get("targets") is None else normalize_colab_targets(body["targets"], strict=True)
             grab["ineligible_tiers"] = {}
+            _clear_tier_transient_streak(grab)
             _refresh_unsubmitted_task_targets(conn, pid, grab, _pool_effective_targets(row, grab), round(now))
         if body.get("clear_ineligible"):
             grab["ineligible_tiers"] = {}
@@ -2048,6 +2063,7 @@ def _apply_grab_try_now_in_tx(
     next_tier, _, skip_why = _select_next_colab_tier(eff_targets, grab, now)
     if next_tier is None and str(skip_why or "").startswith("cooling_until:"):
         grab["tier_cool"] = {}
+        _clear_tier_transient_streak(grab)
 
 
 def _sync_resume_control_gen(pid: str, now: float) -> None:

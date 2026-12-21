@@ -3914,7 +3914,7 @@ function colabGrabProgressSec(p, now) {
       <b>${esc(titleTxt)}</b>
       ${helpTip("colab_queue_grab")}
       <span class="badge ${badgeCls} tag-sm">${esc(badgeTxt)}</span>
-      <span class="badge b-mute tag-sm">${esc(targetTxt)}</span>
+      <span class="badge b-mute tag-sm" ${tip(t("colab.gp_pool_default_targets_tip"))}>${esc(t("colab.gp_pool_default_targets", {targets: targetTxt}))}</span>
       ${roHint}
       ${cdHtml}
       <span class="sp"></span>

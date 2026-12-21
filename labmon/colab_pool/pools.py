@@ -25,7 +25,8 @@ from .model import (
     COLAB_ACCEL_SPECS, _ACCEL_CANON, normalize_colab_grab_settings,
     DEFAULT_TIMEOUT_MIN, GPU_ORDER_MAX, LABEL_MAX, MAX_CONCURRENT_LIMIT, MAX_IDLE_RELEASE_S, MAX_TIMEOUT_MIN,
     USER_ID_RE, WARM_CARD_ACTIVE_STATES, _DENIED_MSG, _LEGACY_COLAB_KEYS, _MIGRATED_DIR_SIG, _MIGRATE_LOCK, _SHARED_PROVIDER_KEYS,
-    POOL_CU_LIMITS, _concurrency_summary, _record_session_cap, _actor_name, _canonical_user, _clean_str, _find_legacy_file, _finite_float, _is_valid_legacy_colab_dict,
+    POOL_CU_LIMITS, _concurrency_summary, _record_session_cap, _actor_name, _canonical_user, _clean_str,
+    _clear_tier_transient_streak, _find_legacy_file, _finite_float, _is_valid_legacy_colab_dict,
     _json_dumps, _json_loads_dict, _json_loads_list, _legacy_users_dir, _norm_colab_grab,
     _pool_effective_targets, _pool_requires_drive_sync_from_ps, _provider_row,
     _refresh_unsubmitted_task_targets, _save_grab_in_tx, _sync_pstate_drive_views, _write_provider_state_in_tx,
@@ -858,6 +859,7 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
                 if new_targets is not None:
                     grab["targets"] = new_targets
                 grab["ineligible_tiers"] = {}
+                _clear_tier_transient_streak(grab)
                 _refresh_unsubmitted_task_targets(conn, pid, grab, _pool_effective_targets(row_eff, grab), round(now))
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()

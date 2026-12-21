@@ -68,6 +68,7 @@ DEFAULT_KEEPALIVE_S = float(CLN.DEFAULT_KEEPALIVE_S)  # 5 分钟
 DEFAULT_CLI_VERSION_CHECK_S = 6 * 3600.0  # 6 小时低频巡检 google-colab-cli 版本
 DEFAULT_STOP_DEADLINE_S = 90.0
 DEFAULT_NEW_TIMEOUT_S = 90.0
+DEFAULT_NEW_REQUEST_TIMEOUT_S = "60"
 DEFAULT_FAIL_BACKOFF_BASE_S = 2.0
 DEFAULT_FAIL_BACKOFF_CAP_S = 30.0
 MAX_COMPLETED_OPS = 200
@@ -1230,7 +1231,8 @@ class ColabHostDaemon:
         op = clean_ack.get("op")
         if not clean_ack.get("ok") and op in ("new", "stop", "launch_worker", "sessions"):
             kind = str(clean_ack.get("error_kind") or "other")
-            clean_ack["error"] = CC.failure_summary(str(clean_ack.get("error") or ""), kind)
+            cmd_name = str(op) if op in ("new", "stop", "sessions") else ""
+            clean_ack["error"] = CC.failure_summary(str(clean_ack.get("error") or ""), kind, command=cmd_name)
             phase = "reconcile " if clean_ack.get("reconciled") or op == "sessions" else ""
             _host_log(f"{phase}{op} 失败 error_kind={kind}，{clean_ack['error']}")
         if str(clean_ack.get("op") or "") != "sessions":
@@ -1600,8 +1602,16 @@ class ColabHostDaemon:
         })
         _host_log(f"执行抢卡 new：op_id={op_id} accel={accel} high_mem={high_mem}")
         argv = build_colab_new_argv(self.colab_bin, sname, accel=accel, high_mem=high_mem, colab_config=self.colab_config)
+        # 关闭 google-colab-cli 内置盲退避重试，并把单次请求读超时压在 90s 强杀墙内，
+        # 避免重试退避或 120s 默认读超时吞掉 stderr 里的真实 ProxyError/ReadTimeout；尊重显式环境配置。
+        new_env = dict(os.environ)
+        new_env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")
+        new_env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", DEFAULT_NEW_REQUEST_TIMEOUT_S)
         try:
-            rc, out, err = CC.colab(self.runner, argv, DEFAULT_NEW_TIMEOUT_S, wait=self.sleep, idempotent=False)
+            rc, out, err = CC.colab(self.runner, argv, DEFAULT_NEW_TIMEOUT_S, wait=self.sleep, idempotent=False, env=new_env)
+        except subprocess.TimeoutExpired as exc:
+            to_s = f": timed out after {exc.timeout} seconds" if exc.timeout is not None else ""
+            rc, out, err = 1, "", f"TimeoutExpired{to_s}"
         except (OSError, subprocess.SubprocessError) as exc:
             rc, out, err = 1, "", str(exc)
         cur_v, lat_v = CC.extract_update_notice("\n".join(x for x in (out, err) if x))
@@ -1613,7 +1623,7 @@ class ColabHostDaemon:
             code_map = {"session_cap": 412, "capacity": 412, "limited": 429, "ineligible": 400}
             return {
                 "op_id": op_id, "op": "new", "ok": False, "session_name": sname,
-                "error": CC.failure_summary(combined, kind), "error_kind": kind,
+                "error": CC.failure_summary(combined, kind, command="new"), "error_kind": kind,
                 **({"http_code": code_map[kind]} if kind in code_map else {}),
             }
         self.state.note_managed_session(sname, {"managed": True, "origin_op_id": op_id, "adopted": False, "accel": accel, "high_mem": high_mem, "started_at": round(now, 3)})
