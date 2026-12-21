@@ -83,6 +83,52 @@ class ReserveTest(SmallTest):
         self.assertEqual(e["renew"]["state"], "ready")
         self.assertIn("不再等", e["renew"]["why"])
 
+    def test_legacy_renew_forecast(self):
+        from unittest import mock
+        from labmon import fleetboot, fleetops, overview
+        now = 1_800_000_000
+        end = now + 20000
+        at = end - 7200
+        self.enterContext(mock.patch.object(fleetboot, "slots", return_value=[{"id": "29"}]))
+        reason = "推演到 7 天后还没轮到（最后一次：截止前跑不完）"
+        for mode in ("auto", "skip", "off"):
+            o = dict(kind="deadline", at=at, until=end + R.EXTRA_S)
+            e = self.host([("long", end - 30)], end)
+            e["status"]["overrides"] = [o]
+            ar = {"skip": {"29": {"lease_end": end}}} if mode == "skip" else {}
+            cfg = dict(auto_renew=mode != "off", auto_renew_drain_h=2)
+            with mock.patch.object(R.F, "conf", return_value=cfg), mock.patch.object(fleetops, "auto_renew_state", return_value=ar):
+                R.check([e], {"29": {"platform": "https://example.invalid"}}, now, ovr=self.ovr)
+            lane = dict(stuck=reason, eta_reasons=[dict(k="host_cut", n=1, at=at), dict(k="fair_share", n=1)])
+            e["status"]["plan"] = dict(lanes=[lane])
+            overview.strip_renew_stuck([e])
+            self.assertEqual(lane["stuck"], None if mode == "auto" else reason, mode)
+            self.assertEqual(len(lane["eta_reasons"]), 1 if mode == "auto" else 2)
+            if mode == "auto":
+                self.assertTrue(e["renew"]["late"])
+                for target in ("borrow", "lease"):
+                    o["target"] = target
+                    hard = dict(stuck=reason)
+                    overview.clean_renew_lane(hard, e)
+                    self.assertEqual(hard["stuck"], reason)
+
+    def test_shared_renew_proxy_preserves_other_blocks(self):
+        from labmon import overview
+        q = dict(pool="demo", project="p", root="/tmp/demo", jobs="rows")
+        lane = dict(shared="demo", project="p", root=q["root"], queue=q["jobs"],
+                    stuck="推演到 7 天后还没轮到（最后一次：截止前跑不完）",
+                    eta_reasons=[dict(k="host_cut", at=100, n=2)])
+        lanes = [dict(lane), dict(lane, queue="other"), dict(lane, stuck="依赖失败", stuck_dep="row")]
+        hosts = [dict(status=dict(plan=dict(lanes=lanes)))]
+        for at in (100, 200):
+            hosts.append(dict(renew=dict(forecast_window=[at, at + 100]),
+                              status=dict(shared_lists=[q], overrides=[dict(kind="deadline", at=at, until=1000)])))
+        overview.strip_renew_stuck(hosts)
+        self.assertIsNone(lanes[0]["stuck"])
+        self.assertNotIn("eta_reasons", lanes[0])
+        self.assertEqual(lanes[1]["stuck"], lane["stuck"])
+        self.assertEqual(lanes[2]["stuck"], "依赖失败")
+
     def test_auto_reserve(self):
         t = time.time()
         cfg = {"29": {"platform": "http://x/"}}
