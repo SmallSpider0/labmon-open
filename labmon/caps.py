@@ -88,6 +88,7 @@ class _HostTraits(_HostId, storage.HostStorage, total=False):
     transport: str
     platform_kind: str
     standalone: bool
+    quiet_offline: bool
     share: str
     owner: str | None
     member_account: str | None
@@ -738,6 +739,11 @@ class FeatureSpec:
     check: Callable[[HostCaps, HostRuntime | None], tuple[bool, str]]
 
 
+def external_host_caps(c: HostCaps) -> bool:
+    """外部主机写接口与离线静默共用的能力条件。"""
+    return c.source == "hosts" and c.platform_ops != "scm" and c.home[0] == "local" and not c.pool
+
+
 def _need_worker(caps: HostCaps, key: str) -> tuple[bool, str]:
     return (True, "") if caps.runner == "worker" else (False, _cap_notice(key))
 
@@ -985,6 +991,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "共享清单逐行认领",
         "从算力池或同盘域（domain）共享队列自动逐行认领任务",
         _check_pool_claim,
+    ),
+    "quiet_offline": FeatureSpec(
+        "离线静默",
+        "保留离线状态，关闭掉线和恢复提醒",
+        lambda c, rt: (True, "") if external_host_caps(c) else (False, _cap_notice("unsup_quiet_offline")),
     ),
     "pool_join": FeatureSpec(
         "加入共有算力池",

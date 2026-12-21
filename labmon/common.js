@@ -1417,7 +1417,7 @@ function hostState(h, now) {
     return {code: "down", label: t("common.plat_fault_lbl"), cls: "b-mute", dot: "var(--faint)", detail: t("common.plat_fault_lbl"), tip: platformFaultText(h)};
   }
   if (!isEph && h?.error) {
-    return {code: "down", label: t("common.hst_down"), cls: "b-bad", dot: "var(--bad)", detail: t("common.hst_unreach"), tip: String(h.error)};
+    return {code: "down", label: t("common.hst_down"), cls: h.quiet_offline ? "b-mute" : "b-bad", dot: h.quiet_offline ? "var(--faint)" : "var(--bad)", detail: t("common.hst_unreach"), tip: String(h.error)};
   }
   if (!isEph && h?.worker_slow) {
     const ageTxt = h.age != null ? t("common.hst_wk_slow_age", {dur: dur(h.age)}) : "";

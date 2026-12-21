@@ -477,7 +477,7 @@ function hostRowCommon(h, now, st, isEph, noteCls) {
   const opL = hostOpLabel(h);
   const offInner = h.error && opL ? `<span class="mut" ${tip(hostOpTip(h))}>${esc(t("member.home_op_auto_recover", {op: opL}))}</span>`
     : h.platform_fault ? `<span class="mut">${platformFaultText(h)}</span>`
-    : h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>`
+    : h.error ? `<span style="color:${st.dot}">${esc(h.error)}</span>`
     : `<span class="mut">${esc(h.lan_off ? t("member.home_lan_off_paused") : t("member.home_wait_first_poll"))}</span>`;
   return {jobSum, metaTail, stNote, offInner};
 }

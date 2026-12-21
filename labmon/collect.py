@@ -46,7 +46,7 @@ from . import renew as R
 from . import store as DB
 from . import users as U
 from .caps import HostCaps, caps_of_entry, host_caps, supports
-from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, is_shared_host, parse_time, pick_color, pools, reg_key, sched, stale_limit, user_hosts, with_queues, worker_on
+from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, host_quiet_offline, is_shared_host, parse_time, pick_color, pools, reg_key, sched, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import worker_fresh
 from .health import LEASE_WARN_H, job_needs_gpu, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
@@ -1132,7 +1132,8 @@ def _hosts(
             if fault := FO.host_fault(sid, faults):
                 hd["platform_fault"] = fault
         if hs.get("down") and not bop and not show_grace and not hd.get("platform_fault"):
-            alerts.append(host_down_alert(hcaps, h["id"], h["label"], fails=hs["fails"], since=hs["since"], err=err))
+            if down := host_down_alert(hcaps, h, fails=hs["fails"], since=hs["since"], err=err):
+                alerts.append(down)
         if hcaps.platform_ops == "remind" and le is not None:
             exp_a = host_expiring_lease_alert(h["id"], h["label"], float(le), t)
             if exp_a is not None:
@@ -1234,7 +1235,7 @@ def _push_host_sample(h: dict, hcaps: HostCaps, p: dict | None, err: str | None,
 def _probe_host_card(h: dict, hcaps: HostCaps, p: dict | None, err: str | None, lent: dict, bop: dict | None,
                      owner_admin: bool, w_hosts: dict, pm: dict, cfg: dict) -> tuple[dict, float | None]:
     """先按本轮探针结果标注连通状态、借用、平台操作、租期与可见的池信息，再由调用方回退到上次采样。"""
-    hd: dict = {"id": h["id"], "label": h["label"], "ok": p is not None, "error": err, "borrow": lent.get(h["id"]) or h.get("borrow")}
+    hd: dict = {"id": h["id"], "label": h["label"], "ok": p is not None, "error": err, "quiet_offline": host_quiet_offline(h), "borrow": lent.get(h["id"]) or h.get("borrow")}
     if hcaps.source == "ephemeral":
         hd.update({
             "ephemeral": True,
@@ -4259,9 +4260,12 @@ def is_host_link_down(a: dict) -> bool:
     return (a.get("key") or "").startswith("host_down:") and a.get("to") == "user"
 
 
-def host_down_alert(caps: HostCaps, hid: str, label: str, *, fails: int, since: float, err: str | None) -> dict:
+def host_down_alert(caps: HostCaps, h: dict, *, fails: int, since: float, err: str | None) -> dict | None:
     """按主机能力 caps.link 生成常驻主机统一 host_down:<主机> 告警（唯一实现，#690 U8 + S3 / #715）。"""
+    if host_quiet_offline(h):
+        return None
     at = fmt_time(since, date=False)
+    hid, label = h["id"], h["label"]
     detail = i18n.notice("host_down_detail", error=err) if err else ""
     key = "host_down_agent" if caps.link == "agent" else "host_down_ssh"
     msg = i18n.notice(key, label=label, fails=fails, at=at, detail=detail)

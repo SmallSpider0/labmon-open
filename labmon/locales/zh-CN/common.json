@@ -1189,6 +1189,8 @@
   "feat_gang_cross_host_desc": "跨多台共享盘主机同步起跑与联动终止",
   "feat_pool_claim_label": "共享清单逐行认领",
   "feat_pool_claim_desc": "从算力池或同盘域（domain）共享队列自动逐行认领任务",
+  "feat_quiet_offline_label": "离线静默",
+  "feat_quiet_offline_desc": "保留离线状态，关闭掉线和恢复提醒",
   "feat_pool_join_label": "加入共有算力池",
   "feat_pool_join_desc": "作为常驻共享盘节点加入 [pools.*] 共有算力池",
   "feat_pause_label": "暂停 / 优先 / drain 临时指令",

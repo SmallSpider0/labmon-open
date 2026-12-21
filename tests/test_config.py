@@ -10,9 +10,77 @@ from tests.test_public_standalone_weights import _seed_env
 class SharedHostConfigTest(SmallTest):
     def setUp(self):
         self.root = isolated(self, lan="off")
-        self.boss, _, _ = _seed_env(self.root)
+        self.boss, self.alice, self.bob = _seed_env(self.root)
         self.enterContext(mock.patch.object(OV, "sync_sched_now"))
         self.enterContext(mock.patch.object(OV, "push_host_sched", return_value=(True, None)))
+
+    def test_quiet_offline_config_and_cli(self):
+        from labmon import __main__ as cli
+
+        self.assertFalse(CF.host_defaults(self.host())["quiet_offline"])
+        with self.assertRaises(CF.ConfigError):
+            CF.host_defaults(dict(self.host(), quiet_offline="false"))
+        with self.assertRaises(CF.ConfigError):
+            CF._merge_host(self.host(), {"quiet_offline": True})
+        for attrs in (dict(platform_kind="scm"), dict(standalone=False, share="pool")):
+            self.assertFalse(CF.host_quiet_offline(dict(self.host(), quiet_offline=True, **attrs)))
+        with mock.patch.object(cli, "_call", return_value={}) as call, mock.patch("builtins.print") as output:
+            for args, expected in ((["add", "desk", "--transport", "agent", "--quiet-offline"], True),
+                                   (["edit", "desk", "--no-quiet-offline"], False),
+                                   (["edit", "desk", "--quiet-offline"], True),
+                                   (["edit", "desk", "--label", "Desk"], None)):
+                self.assertEqual(cli.cmd_host(args), 0)
+                self.assertIs(call.call_args.args[2].get("quiet_offline"), expected)
+            call.return_value = {"hosts": [{"id": "desk", "quiet_offline": True}]}
+            self.assertEqual(cli.cmd_host(["ls"]), 0)
+            self.assertIn("离线静默", str(output.call_args_list))
+
+    def test_quiet_offline_host_routes(self):
+        handler = object.__new__(serve.Handler)
+        handler.server = mock.Mock(entry="lan")
+        handler._req_base_url = lambda: None
+        handler._json = mock.Mock()
+        self.enterContext(mock.patch.object(serve, "log"))
+
+        def request(method, path, data, status, user="alice"):
+            who = getattr(self, user)
+            route = handler._matched_route = serve.route_of(method, path)
+            self.assertEqual((route.scope, route.own), ("project", "ext_host"))
+            handler._body = lambda: data
+            handler._json.reset_mock()
+            try:
+                handler._own(route, path, who)
+            except U.Denied as exc:
+                self.assertEqual(exc.code, status)
+                return
+            if method == "POST":
+                handler._api(path[5:], who)
+            else:
+                getattr(handler, route.handler)(path, who)
+            code, raw = handler._json.call_args.args
+            self.assertEqual(code, status, (method, path, user))
+            return raw
+
+        base = "/api/hosts"
+        path = base + "/portable"
+        body = {"id": "portable", "transport": "agent", "quiet_offline": True}
+        request("POST", base, dict(body, quiet_offline=1), 400)
+        request("POST", base, dict(body, platform_kind="scm"), 400)
+        self.assertTrue(request("POST", base, body, 201)["host"]["quiet_offline"])
+        self.assertTrue(next(h for h in CF.user_hosts() if h["id"] == "portable")["quiet_offline"])
+        for who in ("bob", "boss"):
+            request("PATCH", path, {"quiet_offline": False}, 403, who)
+        request("PATCH", base + "/srv-pool", {"quiet_offline": True}, 409, "boss")
+        public = base + "/pub-sa"
+        with mock.patch.object(EH, "validate_target", side_effect=AssertionError):
+            self.assertTrue(request("PATCH", public, {"quiet_offline": True}, 200, "boss")["host"]["quiet_offline"])
+        for val in ("true", "", None, 0):
+            request("PATCH", path, {"quiet_offline": val}, 400)
+        self.assertTrue(request("PATCH", path, {"label": "Portable"}, 200)["host"]["quiet_offline"])
+        rows = api.hosts(self.alice)["hosts"]
+        self.assertTrue(next(h for h in rows if h["id"] == "portable")["quiet_offline"])
+        self.assertFalse(request("PATCH", path, {"quiet_offline": False}, 200)["host"]["quiet_offline"])
+        self.assertTrue(request("PATCH", base + "/external/portable", {"quiet_offline": True}, 200)["host"]["quiet_offline"])
 
     def host(self):
         return next(h for h in CF.user_hosts() if h["id"] == "pub-sa")

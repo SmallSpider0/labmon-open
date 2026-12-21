@@ -57,7 +57,7 @@ from .projects import archived_rows, registered
 from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
 from .worker.pure import renew_resume, target_pause_hit, target_pause_view
 from . import storage
-from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_quiet_offline, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from . import i18n
 from .i18n import Notice
 from .health import lease_notice, up_notice
@@ -1146,7 +1146,7 @@ def _host_entry(h: Mapping[str, Any], raw: str | dict | None, err: str | None, l
          "lan_off": lan_off, "worker_alive": None, "auto": h.get("worker") == "auto",
          "member_account": member_owner(h), "member_holder": h.get("member_holder"),
          "platform_kind": pk, "share": host_share(h), "standalone": standalone,
-         "host_kind": host_kind(h), "shared_count": len(host_shared_users(h, effective=True)),
+         "host_kind": host_kind(h), "quiet_offline": host_quiet_offline(h), "shared_count": len(host_shared_users(h, effective=True)),
          "owner": h.get("owner"), "data_root": h.get("data_root"), "worker_home": h.get("worker_home"),
          "borrow": dict(borrow) if isinstance(borrow, dict) else None,
          "lease_until": h.get("lease_until"), "lease_days": h.get("lease_days"),
@@ -2551,6 +2551,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
         if eff_days is not None and is_scm_managed:
             e["lease_days"] = eff_days  # 升格机可继承组内周期，任务提醒与下方到期时间同源
         is_priv = is_personal_host(c)
+        quiet = host_quiet_offline(c or e)
         had_down = bool(hs.get("down"))
         if e.get("lan_off"):
             pass
@@ -2570,18 +2571,18 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
                 hs["down"] = why
                 msg = host_down_event_msg(ecaps, label, hs["since"], why)
                 evs.append({"host": e["id"], "kind": "host_down", "msg": msg})
-                if not fault and not in_fleet and not is_priv:     # 组内服务器由 fleet.tick 统一报给管理员（#486），个人私有主机只走 per_host 给机主本人（#479）
+                if not quiet and not fault and not in_fleet and not is_priv:     # 组内服务器由 fleet.tick 统一报给管理员（#486），个人私有主机只走 per_host 给机主本人（#479）
                     out.append(msg)
-                if not fault and per_host is not None:
+                if not quiet and not fault and per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
         else:
             hs["last_ok"] = round(t, 3)
             if step == "up":
                 msg = up_notice(label, t - hs["since"])
                 evs.append({"host": e["id"], "kind": "host_up", "msg": msg})
-                if not in_fleet and not is_priv:
+                if not quiet and not in_fleet and not is_priv:
                     out.append(msg)
-                if per_host is not None:
+                if not quiet and per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
                 clear_relaunch(e["id"])
             ev = container_step(hs, started, label)

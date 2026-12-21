@@ -105,6 +105,38 @@ class AlertKeysUnificationTest(MediumTest):
         self.assertNotIn("探针连续失败", a_ag["msg"])
         self.assertNotIn("裸 ssh", a_ag["msg"])
 
+    def test_quiet_offline_keeps_history_and_link_state(self):
+        from labmon import config as CF, users as U
+
+        t = 1_795_010_000.0
+        h = CF.host_defaults(dict(id="desk", transport="agent", quiet_offline=True))
+        entry = O._host_entry(h, None, "timeout", False, None, self.d, t)
+        for row in (h, entry, U._clean_host(entry, set(), lite=True)):
+            self.assertIs(row["quiet_offline"], True)
+            self.assertTrue(CF.host_quiet_offline(row))
+        per_host = {}
+        with mock.patch.object(O, "log_events") as events:
+            for dt, state in ((0, "suspect"), (DOWN_S + 1, "down"), (DOWN_S + 2, "ok")):
+                if state == "ok":
+                    entry["error"] = None
+                self.assertEqual(O.health([entry], {"desk": h}, t + dt, per_host=per_host, fleet_ids=set()), [])
+                self.assertEqual(entry["health"]["state"], state)
+                if state == "down":
+                    self.assertTrue(load_json(state_dir() / "health.json", {})["desk"]["down"])
+        self.assertEqual(per_host, {})
+        self.assertEqual([e["kind"] for call in events.call_args_list for e in call.args[0]], ["host_down", "host_up"])
+
+    def test_quiet_offline_project_alerts(self):
+        from labmon import config as CF
+
+        h = CF._norm_host(dict(id="desk", transport="agent", quiet_offline=True))
+        cfg = self._proj_cfg([h])
+        glob = {"hosts": [{"id": "desk", "status": {"waiting": [{"project": cfg["id"], "name": "fit"}]}}]}
+        for dt in (0, DOWN_S + 1):
+            snap = C.build(cfg, {"desk": (None, "timeout")}, self.d / "out", {"ok": True}, glob, t=1_795_010_000.0 + dt)
+        self.assertFalse(snap["hosts"][0]["ok"])
+        self.assertNotIn("host_down:desk", {a["key"] for a in snap["alerts"]})
+
     def test_overview_health_agent_vs_ssh_down_reason(self):
         """overview.health 消费 host_caps(c).link 生成贴合连通方式的掉线原因与 host_down 事件正文。"""
         t0 = 1_795_010_000.0
@@ -292,7 +324,7 @@ class AlertKeysUnificationTest(MediumTest):
         t0 = 1_795_200_000.0
         gib = 1024 ** 3
         hosts = [
-            {"id": "st-1", "label": "独立机 1", "ssh": "u@192.0.2.10", "standalone": True, "platform_kind": "none",
+            {"id": "st-1", "label": "独立机 1", "quiet_offline": True, "ssh": "u@192.0.2.10", "standalone": True, "platform_kind": "none",
              "returned": None, "mounts": [{"path": "/work", "label": "工作盘", "min_gb": 20}], "checks": [], "shared": [], "worker_home": ""},
             {"id": "cl-1", "label": "集群机 1", "ssh": "u@192.0.2.11", "standalone": False, "platform_kind": "scm",
              "returned": None, "mounts": [{"path": "/data", "label": "共享盘", "min_gb": 50}], "checks": [], "shared": [], "worker_home": "/data/labmon"},
@@ -654,6 +686,10 @@ class FailureEventTest(MediumTest):
         WT.publish_snapshot(self.out, snap)
         self.failures = [a for a in snap["alerts"] if a["key"].startswith("failed:")]
         return self.failures[0]
+
+    def test_quiet_offline_keeps_online_failure(self):
+        self.host.update(standalone=True, platform_kind="none", quiet_offline=True)
+        self.assertEqual(self.publish()["job"], "task")
 
     def poll(self, **kwargs):
         result = WT.wait(self.pid, on_deliver=lambda _: None, **kwargs)

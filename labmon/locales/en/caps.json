@@ -58,6 +58,7 @@
   "unsup_pool_join_agent": "Outbound agent hosts cannot join a shared GPU Pool.",
   "unsup_pool_join_local": "Standalone hosts do not share cluster storage and cannot join a shared GPU Pool.",
   "unsup_pool_join_member": "Member-connected hosts must be registered as persistent hosts by an admin before joining a shared GPU Pool.",
+  "unsup_quiet_offline": "Only standalone external hosts support quiet offline mode",
   "unsup_pool_join_guest": "Borrowed hosts cannot join a shared GPU Pool (they automatically help claim borrowed project queues on the shared drive).",
   "unsup_pool_join_swap": "Reassigned borrowed hosts cannot join a shared GPU Pool.",
   "unsup_pause": "Hourly ephemeral instances without a worker do not support pause or priority overrides (stop the instance instead).",

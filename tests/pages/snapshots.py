@@ -18,7 +18,7 @@ import time
 
 from labmon import caps as CP, disk as DK
 from labmon.colab_pool.model import COLAB_ACCEL_SPECS
-from labmon.config import STALE_PAD_S, STALE_RUNS, cfg_spec, host_defaults, host_kind, host_platform, host_share, host_shared_users, host_transport, is_standalone, member_owner, stale_limit
+from labmon.config import STALE_PAD_S, STALE_RUNS, cfg_spec, host_defaults, host_kind, host_platform, host_quiet_offline, host_share, host_shared_users, host_transport, is_standalone, member_owner, stale_limit
 from labmon.fleet import local_writes
 from labmon import hostcheck as HC
 from labmon.overview import EVENT_CATS, EVENT_KINDS, gpu_busy
@@ -1804,7 +1804,7 @@ def overview_profiles() -> dict:
     hosts: list[dict] = []
     occ: dict[str, list[dict]] = {}
     for pname, prof in CP.CAP_PROFILES.items():
-        raw_cfg = dict(prof.cfg)
+        raw_cfg = dict(prof.cfg, quiet_offline=pname == "personal_agent_mac")
         rt_info = copy.deepcopy((prof.runtime_status or {}).get("info") or {})
         gpus_in = rt_info.get("gpus") or []
         gpus = []
@@ -1881,7 +1881,7 @@ def overview_profiles() -> dict:
                 "lan_off": False, "worker_alive": True, "worker_slow": False, "auto": True,
                 "member_auto": is_ma, "member_account": member_owner(cfg), "member_holder": cfg.get("member_holder"),
                 "platform_kind": pk, "share": host_share(cfg), "standalone": standalone,
-                "host_kind": host_kind(cfg), "shared_count": len(host_shared_users(cfg)),
+                "host_kind": host_kind(cfg), "quiet_offline": host_quiet_offline(cfg), "shared_count": len(host_shared_users(cfg)),
                 "owner": cfg.get("owner"), "data_root": cfg.get("data_root"), "worker_home": cfg.get("worker_home"),
                 "borrow": dict(cfg["borrow"]) if isinstance(cfg.get("borrow"), dict) else None,
                 "lease_until": cfg.get("lease_until"), "lease_days": cfg.get("lease_days"),

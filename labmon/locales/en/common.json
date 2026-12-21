@@ -1189,6 +1189,8 @@
   "feat_gang_cross_host_desc": "Launch together and stop together across Shared Drive hosts",
   "feat_pool_claim_label": "Shared queue claiming",
   "feat_pool_claim_desc": "Claim tasks line by line from a GPU Pool or same-disk domain queue",
+  "feat_quiet_offline_label": "Quiet offline mode",
+  "feat_quiet_offline_desc": "Keep offline status visible without disconnect or recovery alerts",
   "feat_pool_join_label": "Join shared GPU Pool",
   "feat_pool_join_desc": "Join a [pools.*] shared GPU Pool as a persistent Shared Drive node",
   "feat_pause_label": "Temporary pause / focus / drain",

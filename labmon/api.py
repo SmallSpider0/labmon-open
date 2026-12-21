@@ -31,7 +31,7 @@ from . import storage
 from . import users as U
 from . import workerctl as W
 from .caps import caps_of_entry, caps_to_dict, host_caps, host_runtime, host_tags, supports
-from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, default_weight_pool, fmt_dur, fmt_time, home_peers, host_kind, host_weight_fields, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, is_public_standalone, own_hosts, pool_host_id, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, set_target_pause, user_hosts, worker_on
+from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, default_weight_pool, fmt_dur, fmt_time, home_peers, host_kind, host_weight_fields, host_owner, host_platform, host_quiet_offline, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, is_public_standalone, own_hosts, pool_host_id, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, set_target_pause, user_hosts, worker_on
 from .health import lease_end as _lease_end
 from .probe import par_dead_dep_stall
 
@@ -538,7 +538,7 @@ def _configured_host_rows(who: U.Ident | None, act: list[dict], full: dict, pm: 
             "platform_kind": host_platform(h),
             "share": host_share(h),
             "standalone": hc.home[0] == "local",
-            "host_kind": host_kind(h),
+            "host_kind": host_kind(h), "quiet_offline": host_quiet_offline(h),
             "shared_count": len(host_shared_users(h, effective=True)),
             "ssh_key_mode": sk,
             "ssh_key_fp": fp,

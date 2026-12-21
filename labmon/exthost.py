@@ -35,7 +35,7 @@ from .config import (
     DISK_STOP_GB, DISK_WARN_GB, HOSTS_LOCK, LABEL_MAX, PLATFORM_KINDS,
     STANDALONE_DATA_ROOT, TRANSPORT_MODES, ConfigError, PoolWeightUpdate, active_hosts, add_host,
     check_member_weights, check_user_root_prefix, edit_host, effective_weights, ensure_not_maintaining, fmt_time, host_defaults, host_kind,
-    host_member_weights, host_owner, host_platform, host_shared_users, host_ssh_key, host_transport,
+    host_member_weights, host_owner, host_platform, host_quiet_offline, host_shared_users, host_ssh_key, host_transport,
     host_allows_user, host_users, host_weight_fields, host_weight_pool, is_personal_host, is_public_standalone, parse_time, pools,
     remove_host, server as server_conf, shell_path, user_hosts,
 )
@@ -261,11 +261,11 @@ def _norm_lease(raw: object) -> str | None:
     return fmt_time(ts, year=True)
 
 
-def _norm_bool_flag(data: dict, key: str, *, default: bool = False) -> bool:
+def _norm_bool_flag(data: dict, key: str, *, default: bool = False, strict: bool = False) -> bool:
     if key not in data:
         return default
     raw = data.get(key)
-    if raw is None or raw == "":
+    if not strict and (raw is None or raw == ""):
         return False
     if isinstance(raw, bool):
         return raw
@@ -500,7 +500,7 @@ def _norm_weight_policy(
 
 
 def _norm_fields(data: dict, who: U.Ident, *, entry_kind: str, existing: dict | None = None,
-                 sharing_only: bool = False) -> tuple[dict, PoolWeightUpdate | None]:
+                 patch_keys: set[str] | None = None) -> tuple[dict, PoolWeightUpdate | None]:
     """校验并规范化外部主机字段（新增与修改共用），返回 (entry, pool_mw_update)。"""
     _reject_private_key_upload(data)
     is_admin = who.role == "admin"
@@ -509,6 +509,9 @@ def _norm_fields(data: dict, who: U.Ident, *, entry_kind: str, existing: dict | 
         if not HOST_ID_RE.fullmatch(hid) or hid in RESERVED_IDS:
             raise U.Denied(400, "主机 id 要由小写字母、数字、- 或 _ 组成（1–32 位，字母或数字开头，不能用保留词）")
 
+    quiet = _norm_bool_flag(data, "quiet_offline", default=host_quiet_offline(existing), strict=True)
+    if existing and patch_keys and "quiet_offline" in patch_keys:
+        return {**existing, "quiet_offline": quiet or None}, None
     owner, users = _norm_owner_users(data, existing, who, is_admin)
     weight_pool, member_weights, pool_mw_update = _norm_weight_policy(data, existing, hid, owner, users, is_admin)
     if pool_mw_update is not None and (entry_kind != "lan" or not U.can_ops(who, entry_kind)):
@@ -517,7 +520,7 @@ def _norm_fields(data: dict, who: U.Ident, *, entry_kind: str, existing: dict | 
     policy = {}
     if "weight_pool" in data or "member_weights" in data or host_weight_pool(existing) or (existing or {}).get("member_weights"):
         policy = {"weight_pool": weight_pool, "member_weights": member_weights}
-    if sharing_only and existing:
+    if patch_keys and existing:
         if users and not U.can_share_public_host(existing):
             raise U.Denied(409, "这台主机不能开放给团队")
         return {**existing, "users": users or None, **policy}, pool_mw_update
@@ -579,6 +582,7 @@ def _norm_fields(data: dict, who: U.Ident, *, entry_kind: str, existing: dict | 
         "mem_quota_gb": mem_quota_gb,
         "vram_quota_gb": vram_quota_gb,
         "mps_vram_gb": mps_vram_gb,
+        "quiet_offline": quiet or None,
         "allow_shared_gpu": True if allow_shared_gpu else None,
         "allow_outside_root": True if allow_outside_root else None,
         **policy,
@@ -622,6 +626,7 @@ def _host_view(h: dict, key_info: dict | None = None) -> dict:
         "mem_quota_gb": d.get("mem_quota_gb"),
         "vram_quota_gb": d.get("vram_quota_gb"),
         "mps_vram_gb": d.get("mps_vram_gb"),
+        "quiet_offline": host_quiet_offline(d),
         "allow_shared_gpu": bool(d.get("allow_shared_gpu")),
         "allow_outside_root": bool(d.get("allow_outside_root")),
         "ssh_key_fp": info.get("fingerprint") if info else None,
@@ -897,10 +902,14 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, entry_kind: str = "", b
     weights_changed = False
     with HOSTS_LOCK:
         old = U.need_external_host(who, hid)
-        # 共享抽屉只写授权与权重，不重写连接参数或补发接入凭据。
+        # 只改提醒或公共机授权时，不重写连接参数，也不补发凭据。
         sharing_keys = {"users", "member_weights", "weight_pool"}
-        sharing_only = is_public_standalone(old) and bool(data) and data.keys() <= sharing_keys | {"force_stop_revoked"}
-        new, pool_mw_update = _norm_fields(data, who, entry_kind=entry_kind, existing=old, sharing_only=sharing_only)
+        patch_keys = None
+        if data.keys() == {"quiet_offline"}:
+            patch_keys = {"quiet_offline"}
+        elif is_public_standalone(old) and data and data.keys() <= sharing_keys | {"force_stop_revoked"}:
+            patch_keys = sharing_keys
+        new, pool_mw_update = _norm_fields(data, who, entry_kind=entry_kind, existing=old, patch_keys=patch_keys)
         old_ag = CP.host_caps(old).link == "agent"
         new_ag = new.get("transport") == "agent"
         old_managed = (not old_ag) and bool(old.get("ssh")) and host_ssh_key(old) == "managed"
@@ -919,12 +928,12 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, entry_kind: str = "", b
             or ((old.get("member_weights") or {}) != (new.get("member_weights") or {}))
         )
         key_info = None
-        if new_managed and not sharing_only:
+        if new_managed and patch_keys is None:
             try:
                 key_info = PF.ensure_ssh_key(new.get("owner"), hid)
             except PF.PlatformError as e:
                 raise U.Denied(409, str(e)) from e
-        updates = {k: v for k, v in new.items() if k != "id" and (not sharing_only or k in sharing_keys)}
+        updates = {k: v for k, v in new.items() if k != "id" and (patch_keys is None or k in patch_keys)}
         try:
             edit_host(hid, updates, f"{who.name} 修改了外部主机 {hid} 的配置", pool_update=pool_mw_update)
         except ConfigError as e:
@@ -941,7 +950,7 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, entry_kind: str = "", b
         if old_ag and not new_ag:
             AG.revoke_token(hid, who.name)
             AG.clear_host(hid)
-        elif new_ag and not sharing_only and (not old_ag or owner_changed or AG.token_info(hid) is None):
+        elif new_ag and patch_keys is None and (not old_ag or owner_changed or AG.token_info(hid) is None):
             # 切入 Agent 或变更归属时立即吊销旧令牌并颁发新令牌，防止旧持有人继续访问新主人配置
             agent_tok, agent_tok_info = AG.issue_token(hid, who.name)
     revoked_summary = None

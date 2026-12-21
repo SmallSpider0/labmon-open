@@ -21,8 +21,9 @@
     labmon wait    -c monitor.toml --job 任务 [--job 项目/任务 …]   同时等这些任务跑完（问看板）：都有结果时退出，全成功 0、其余 4；告警照常退出 1；超过 5 个任务时打汇总并仅列变动/异常项；
                                                             连不上看板不退出、连回来报 server_back；连着 1 小时连不上才以 server_unreachable 告警退出（1）
                                                             一个项目只让一个会话等：已有别的会话在等时拒绝（退出码 3）；--take 改由本会话等（那边下一轮退出）
-    labmon host list [--project <id>] [--json] | return <id> [--at 时间 | --now] | restore <id>  用户级主机清单（兼容别名 labmon hosts）：查看（含底部可用 Colab 池摘要，可按项目可用算力范围过滤）、标记已归还（借来的：跑完就还）、恢复在用（借来的：撤销跑完就还）；改的要 admin 令牌
-    labmon host add <id> --ssh user@host [--port 22] [--platform other|none] [--label 名称] [--until 到期] [--data-root 目录] [--disk-warn 20] [--disk-stop 10] [--disk-quota N]
+    labmon host list|ls [--project <id>] [--json] | return <id> [--at 时间 | --now] | restore <id>  用户级主机清单（兼容别名 labmon hosts）：查看（含底部可用 Colab 池摘要，可按项目可用算力范围过滤）、标记已归还（借来的：跑完就还）、恢复在用（借来的：撤销跑完就还）；改的要 admin 令牌
+    labmon host add <id> --ssh user@host [--port 22] [--platform other|none] [--label 名称] [--until 到期] [--data-root 目录] [--disk-warn 20] [--disk-stop 10] [--disk-quota N] [--quiet-offline]
+    labmon host edit <id> [--quiet-offline | --no-quiet-offline]
     labmon host edit|test|rm|key <id> [...]                 外部主机双入口：增删改查、连通测试与专用公钥查看/轮换（零私钥上传）
     labmon borrow [<组内服务器> [--until "明天 18:30"] [--for a1,b] [--away]]   借来给自己的项目跑（见 borrow.py；--away 对方说好约定前不用；要 admin 令牌）；不给参数列出在借的
     labmon borrow <自用主机> --until … [--from 名字]             换给自己借来的：记下约定还的时间（--until none 去掉）
@@ -228,6 +229,8 @@ def _cmd_host_list(rest: list[str]) -> int:
         table_rows.append((str(p["host_id"]), st_p, str(p.get("gpus_text") or "-"), p_tags))
     for h in hosts_list:
         st_parts = [str(h.get("state_text") or (f"已归还 {h['returned']}" if h.get("returned") else "在用"))]
+        if h.get("quiet_offline"):
+            st_parts.append("离线静默")
         if not h.get("returned"):
             st_parts.extend(part for part in (borrow_text(h.get("borrow")), lease_text(h)) if part)
         table_rows.append((
@@ -329,6 +332,8 @@ def _cmd_host_save(sub: str, rest: list[str]) -> int:
     ap.add_argument("--mem-quota", dest="mem_quota_gb", type=float, help="允许占用的内存上限 GiB（防卡顿）")
     ap.add_argument("--vram-quota", dest="vram_quota_gb", type=float, help="单卡显存上限 GiB（防卡顿）")
     ap.add_argument("--mps-vram", dest="mps_vram_gb", type=float, help="Apple Silicon 统一内存显存上限 GiB")
+    ap.add_argument("--quiet-offline", action=argparse.BooleanOptionalAction, default=None,
+                    help="独立主机掉线和恢复时不提醒，仍显示离线状态")
     ap.add_argument("--allow-shared-gpu", dest="allow_shared_gpu", action=argparse.BooleanOptionalAction, default=None,
                     help="检测到宿主机等外部活跃占卡时，允许按剩余显存共享放行而非默认整卡暂停（可用 --no-allow-shared-gpu 关闭）")
     ap.add_argument("--allow-outside-root", dest="allow_outside_root", action=argparse.BooleanOptionalAction, default=None,
@@ -351,7 +356,7 @@ def _cmd_host_save(sub: str, rest: list[str]) -> int:
             body["ssh"] = a.ssh
     for k in ("port", "label", "platform_kind", "ssh_key", "owner", "users", "lease_until", "data_root", "python",
               "disk_warn_gb", "disk_stop_gb", "disk_quota_gb", "cpu_quota", "mem_quota_gb", "vram_quota_gb",
-              "mps_vram_gb", "allow_shared_gpu", "allow_outside_root"):
+              "mps_vram_gb", "quiet_offline", "allow_shared_gpu", "allow_outside_root"):
         v = getattr(a, k)
         if v is not None:
             body[k] = v
@@ -496,7 +501,7 @@ def cmd_host(argv: list[str]) -> int:
     rest = argv[1:] if argv and not argv[0].startswith("-") else argv
     if sub == "maint":
         return _cmd_host_maint(rest)
-    if sub == "list":
+    if sub in ("list", "ls"):
         return _cmd_host_list(rest)
     if sub in ("return", "restore"):
         return _cmd_host_return(sub, rest)
