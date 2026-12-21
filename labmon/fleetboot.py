@@ -1140,10 +1140,15 @@ def pool_nodes(cfg: dict, pool: str) -> list[str]:
 
 
 def used_ports(cfg: dict, extra: _Endpoints = ()) -> dict[str, set[int]]:
-    """各节点上已占的 ssh 端口：登记的服务器、自用主机，加上平台上没登记的运行中作业（extra：(节点, 端口)）。"""
+    """登记、平台未登记作业和跨池在途申请的端口。未确定落点时保留整个目标池。"""
+    from . import fleetops as FO
     out: dict[str, set[int]] = {}
     pairs = [(s["ssh"], s["port"]) for s in cfg["servers"]]
     pairs += [(h["ssh"], h["port"]) for h in active_hosts() if h.get("platform_job") and h.get("ssh") and h.get("port")]
+    for tr in FO.pending_recover_submits(cfg):
+        if tr.get("target_port"):
+            for node in pool_nodes(cfg, tr["target_pool"]) or ["*"]:
+                out.setdefault(node, set()).add(int(tr["target_port"]))
     for node, port in list(pairs) + list(extra):
         if node and port:
             out.setdefault(node, set()).add(int(port))
@@ -1192,7 +1197,7 @@ def pick_port(cfg: dict, nodes: list[str], used: dict[str, set[int]], prefer: in
     for p in cands:
         if not P.PORTS[0] <= p <= P.PORTS[1]:
             continue
-        if any(p in used.get(n, set()) and (n, p) not in rel for n in nodes):
+        if p in used.get("*", ()) or any(p in used.get(n, set()) and (n, p) not in rel for n in nodes):
             continue
         if len(tried) >= TCP_MAX:
             sep = ", " if lang == "en" else "、"

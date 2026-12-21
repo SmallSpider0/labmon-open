@@ -1136,7 +1136,6 @@ class SubmitJobFallbackAndReconcileTest(SmallTest):
             cfg = {"platform": "https://example.org", "platform_user": "u", "servers": [srv], "private_pools": ["pool-a"], "lease_days": 7}
             self.clone["cloneTaskRoleVOList"][0]["cloneTaskHostPortDTOList"][0]["hostPort"] = srv["port"]
             self.clone["cloneTaskRoleVOList"][0]["imageName"] = "test/image"
-            save_json(F.state_file("boot.json"), {"s1": {"job_id": "j-old", "job": "ALICE", "pool": "pool-a", "clone": self.clone}})
             save_json(F.state_file("op.json"), {
                 "kind": "recover", "ids": ["s1"], "active": True, "servers": {"s1": {}},
                 "steps": [{"name": n, "state": "wait", "note": None} for n in ("登录", "校验", "提交", "等 ssh")],
@@ -1144,7 +1143,12 @@ class SubmitJobFallbackAndReconcileTest(SmallTest):
             new_row = {"id": "j-new-long-1", "taskName": "ALICE", "poolName": "pool-a", "runningCount": 1, "createTime": "2026-11-06 10:00:05"}
             cli = Mock()
             cli.submit.return_value = {"id": "j-new-long-1"}
+            self.clone["cloneTaskRoleVOList"][0]["specificationId"] = "first"
+            save_json(F.state_file("boot.json"), {"s1": {"job_id": "j-old", "job": srv["job"], "pool": srv["pool"], "clone": self.clone}})
+            cli.pools.return_value = [{"poolId": self.clone["poolId"], "specificationId": "first",
+                                      "quantityAvailable": 2, "isSchedule": 0, "queueNum": 0}]
             cli.jobs.side_effect = [
+                P.JobPage({"workManageVOList": [], "total": 0}),
                 P.JobPage({"workManageVOList": [new_row], "total": 1}),
             ]
             cli.roles.return_value = [{"status": "1", "portMap": {"22": 16001}}]
@@ -1312,7 +1316,7 @@ class FastRenewSwapHandoffTest(SmallTest):
         save_json(F.state_file("op.json"), {"kind": "renew", "ids": ["s1"], "servers": {"s1": {}}, "steps": [{"name": "提交", "state": "run", "note": None}]})
         cli_ls, r_ls = Mock(), Mock()
         cli_ls.submit.side_effect = [P.Refused("资源不足"), {"id": "never"}]
-        with patch.object(LS, "primary", side_effect=[True, False]):
+        with patch.object(LS, "primary", side_effect=[True, True, False]):
             with self.assertRaisesRegex(P.PlatformError, "提交新作业中止"):
                 FO.submit_job(FO._Run(0), cli_ls, "s1", self.clone, "ALICE", "pool-a", wait_s=5, poll=0,
                               old_jid="j-old", port=self.port, before_inv=base_inv, retry_capacity_s=0.8,

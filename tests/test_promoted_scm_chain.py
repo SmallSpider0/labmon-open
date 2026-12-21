@@ -452,7 +452,7 @@ pool = "{PUB}"
         self.assertEqual(started_workers, ["fsrv_old"])
         self.assertEqual(ka_calls, [])
 
-        # 为 fsrv_new 跑一次 run_recover（boot.json 已在步骤 1 写入有效 clone）
+        next(j for j in self.plat.jobs if j["id"] == FO.boot()["fsrv_new"]["job_id"]).update(runningCount=0, status="5")
         run("recover", "fsrv_new", t=now + 120, down_since=int(now + 100))
         self.assertIsNone(FO.op().get("error"), FO.op())
         self.assertEqual(started_workers, ["fsrv_new"])

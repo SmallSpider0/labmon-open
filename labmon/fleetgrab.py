@@ -1641,7 +1641,8 @@ def refresh_source_job_id(s: dict, new_jid: str | None, *, old_jid: str | None =
 def reserved_gpus_by_class(cfg: dict, *, exclude_task_id: str | None = None,
                            active_job_ids: Container[str] = (),
                            state: dict[str, Any] | None = None) -> tuple[int, int]:
-    """从 grab.json 派生当前尚未计入活跃作业列表的在途 GPU 预留 (private_reserved, public_reserved)。"""
+    """抢卡和跨池保底中尚未计入活跃作业的 GPU 预留（专用、公用）。"""
+    from . import fleetops as FO
     st = state if state is not None else load_state(strict=False)
     priv_r = pub_r = 0
     for task in st.get("tasks") or []:
@@ -1656,6 +1657,16 @@ def reserved_gpus_by_class(cfg: dict, *, exclude_task_id: str | None = None,
             continue
         gpus = int(task.get("gpus") or 1)
         if FB.is_private(cfg, task_active_target(task)["pool"]):
+            priv_r += gpus
+        else:
+            pub_r += gpus
+    for tr in FO.pending_recover_submits(cfg):
+        if str(tr.get("new_job_id") or "") in active_job_ids:
+            continue
+        private = FB.is_private(cfg, tr["target_pool"])
+        # 旧意图没有卡数，核对前按该类配额上限保留。
+        gpus = tr.get("target_gpus") or cfg.get("private_max" if private else "public_max") or 1
+        if private:
             priv_r += gpus
         else:
             pub_r += gpus

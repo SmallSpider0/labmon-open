@@ -34,7 +34,8 @@ pool = "{ORIGIN}"
 
 class _RecoveryFixture:
     def setUp(self):
-        (isolated(self, lan="on", primary=True) / "hosts.toml").write_text(CONFIG)
+        self.hosts_file = isolated(self, lan="on", primary=True) / "hosts.toml"
+        self.hosts_file.write_text(CONFIG)
         self.clock = self.enterContext(util.freeze_clock(NOW))
         self.cfg = F.conf()
         self.slots = FB.slots(self.cfg)
@@ -72,7 +73,7 @@ class _RecoveryFixture:
             return {"id": jid}
         self.events.append(("read", path))
         if path.endswith("/list"):
-            rows = [x for x in self.jobs.values() if x["taskName"] == body["taskName"]]
+            rows = [x for x in self.jobs.values() if not body.get("taskName") or x["taskName"] == body["taskName"]]
             return {"workManageVOList": rows, "total": len(rows)}
         if "/getWorkTaskInfo/" in path:
             jid = path.split("/")[-1]
@@ -105,7 +106,8 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
     def test_batch_submits_all_before_poll_or_ssh(self):
         with patch.object(FO._Run, "human", lambda _: self.events.append(("pause", ""))):
             state = self.recover(("slot-a", "slot-b"))
-        self.assertEqual(self.events[:2], [("send", ORIGIN)] * 2)
+        self.assertEqual([k for k, _ in self.events[:4]], ["read", "read", "send", "send"])
+        self.assertEqual([v for k, v in self.events if k == "send"], [ORIGIN] * 2)
         self.assertTrue(all(x["ok"] for x in state.values()), FO.op())
         self.assertEqual([x[1] for x in self.events if x[0] == "ssh"], ["slot-a", "slot-b"])
         self.assertEqual(len({r["port"] for r in self.jobs.values()}), 2)
@@ -123,7 +125,7 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
         self.assertEqual((tr["phase"], tr["submit_sent"]), ("uncertain", True))
         self.assertFalse(FO._mark_recover_try("slot-a", NOW + 100, NOW + 500))
         self.recover()
-        self.assertEqual(self.events, [("send", ORIGIN)])
+        self.assertEqual([v for k, v in self.events if k == "send"], [ORIGIN])
         self.assertTrue(FO._is_unresolved_submit(FO.auto_recover_state()["tried"]["slot-a"]))
 
     def test_failed_ssh_does_not_undo_other_receipt(self):
@@ -247,7 +249,7 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
             lease.set_marker(False, "测试切主")
         with patch.object(FO, "_mark_recover_submitting", switch):
             self.assertFalse(self.recover(("slot-a", "slot-b")))
-        self.assertFalse(self.events)
+        self.assertFalse(any(k == "send" for k, _ in self.events))
 
     def test_lease_lost_after_receipt_preserves_guard(self):
         submit = self.cli.submit
@@ -257,7 +259,7 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
             return receipt
         self.cli.submit = switch
         tr = self.recover(("slot-a", "slot-b"))
-        self.assertEqual(self.events, [("send", ORIGIN)])
+        self.assertEqual([v for k, v in self.events if k == "send"], [ORIGIN])
         self.assertTrue(FO._is_unresolved_submit(tr["slot-a"]))
         self.assertEqual(tr["slot-a"]["new_job_id"], "receipt-0")
         self.assertNotIn("slot-b", tr)
@@ -268,7 +270,7 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
                                             "fallback_targets": [TARGET, {"pool": "pool-last", "spec": "third"}]}, "admin")
         self.refused.update((ORIGIN, BACKUP))
         self.recover(("slot-a", "slot-b"))
-        self.assertEqual([p for k, p in self.events[:6] if k == "send"], [ORIGIN, BACKUP, "pool-last"] * 2)
+        self.assertEqual([p for k, p in self.events[:8] if k == "send"], [ORIGIN, BACKUP, "pool-last"] * 2)
         self.assertEqual(len({r["port"] for r in self.jobs.values()}), 2)
         view = FO.recover_view(F.conf())
         tasks = FG.view(F.conf())["tasks"]
@@ -306,7 +308,7 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
         self.cli.submit = refuse
         tr = self.recover()["slot-a"]
         self.assertEqual((tr["phase"], tr["submit_sent"]), ("refused", False))
-        self.assertEqual(self.events, [("send", ORIGIN)])
+        self.assertEqual([v for k, v in self.events if k == "send"], [ORIGIN])
         view = FO.set_recover_policy(self.cfg, {"sid": "slot-a", "enabled": False}, "admin")
         self.assertFalse(view["policies"]["slot-a"]["enabled"])
         self.assertTrue(view["enabled"])
@@ -401,6 +403,206 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
         self.assertNotRegex(sent[0].render("en"), r"[一-龥]|\.\.")
         self.assertEqual(memory_request("/fleet/recover/settings", make_token(), body={**SETTINGS, "sid": "gone"})[0], 404)
         self.assertEqual(memory_request("/fleet/recover.json", None)[0], 401)
+
+
+class RecoveryGuardTest(_RecoveryFixture, SmallTest):
+    def test_cold_backup_with_policy_only_freezes_on_takeover(self):
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        cold = FO.auto_recover_state()
+        self.assertEqual(cold["lease_owner"], lease.ident())
+        self.assertTrue(FO._mark_recover_try("slot-a", NOW - 300, NOW))
+        FO._mark_recover_submitting("slot-a", NOW - 300, NOW)
+        save_json(F.state_file("auto_recover.json"), cold)
+        alerts = []
+        with patch.object(lease, "ident", return_value="successor"):
+            for _ in range(2):
+                FO.auto_recover_tick(self.cfg, [], t=NOW, fast_only=True,
+                                     notify_fn=lambda ms, **kw: alerts.extend(ms))
+                self.assertFalse(FO._mark_recover_try("slot-a", NOW - 300, NOW))
+            self.assertFalse(self.recover())
+            self.assertFalse(self.events)
+            self.assertEqual(len(alerts), 1)
+            self.assertTrue(alerts[0].render("en").isascii())
+            for data in (FO.view()["auto_recover"], FO.recover_view(self.cfg)):
+                row = data["progress"]["slot-a"]
+                self.assertEqual((row["phase"], row["reason"]), ("paused", "lease_changed"))
+                self.assertNotIn("lease_owner", data)
+            FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+            self.assertTrue(FO._mark_recover_try("slot-a", NOW - 300, NOW))
+
+    def test_switch_keeps_unresolved_intent_after_manual_reset(self):
+        FO._mark_recover_try("slot-a", NOW - 300, NOW)
+        FO._mark_recover_submitting("slot-a", NOW - 300, NOW)
+        with patch.object(lease, "ident", return_value="successor"):
+            FO.auto_recover_tick(self.cfg, [], t=NOW, fast_only=True)
+            self.assertIn("slot-a", FO.auto_recover_state()["paused"])
+            FO._reset_recover_gate("slot-a", clear_fault=True)
+            self.assertFalse(FO._mark_recover_try("slot-a", NOW + 10, NOW + 500))
+            self.assertTrue(FO.auto_recover_state()["tried"]["slot-a"]["submit_sent"])
+
+    def test_waiting_grab_checks_owner_before_claim(self):
+        task, _ = FG.create_task(self.cfg, {"mode": "migrate", "sid": "slot-a", "targets": [TARGET]},
+                                 account="admin", t=NOW)
+        with patch.object(lease, "ident", return_value="successor"):
+            FO._try_grab_before_recover(self.cfg, self.slots[0], task, self.cli, NOW,
+                                        start_fn=lambda *a, **kw: self.fail())
+        self.assertEqual(FG.load_state()["tasks"][0]["status"], "paused")
+        self.assertFalse(self.events)
+
+    def _live_fallback(self):
+        self.hosts_file.write_text(CONFIG.rsplit("[[fleet.servers]]", 1)[0].replace(
+            "public_max = 8", f'private_pools = ["{ORIGIN}"]\nprivate_max = 1\npublic_max = 1'))
+        self.cfg = F.conf()
+        self.active = True
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        FO._mark_host_fault("slot-a", NOW - 300, NOW)
+        self.assertTrue(self.recover(live_sources={"slot-a"})["slot-a"]["ok"], FO.op())
+        task, = FG.load_state()["tasks"]
+        return task
+
+    def test_return_rechecks_lease_after_callback_and_rolls_back(self):
+        task = self._live_fallback()
+        self.active = False
+        mark = FG.mark_submitting
+        def switch(*args, **kw):
+            result = mark(*args, **kw)
+            lease.set_marker(False, "模拟失租")
+            return result
+        save_json(F.state_file("op.json"), {"kind": "grab", "servers": {}, "steps": []})
+        with patch.object(FG, "mark_submitting", side_effect=switch) as sent:
+            FO.run_grab(F.conf(), self.cli, task["id"], confirmed_stopped=True, pace=0, wait_s=0,
+                        pool_rows=self.rows, pool_specs=self.rows[:1], t=NOW)
+        sent.assert_called_once()
+        self.assertEqual([v for k, v in self.events if k == "send"], [BACKUP])
+        self.assertFalse(FO.op()["servers"][task["sid"]]["submit_sent"])
+        task, = FG.load_state()["tasks"]
+        self.assertFalse((task.get("attempt") or {}).get("submit_sent"))
+        self.assertNotIn(task["status"], ("submitting", "needs_reconcile"))
+
+    def test_unresolved_fallback_reserves_across_batches(self):
+        self.cfg.update(private_pools=[ORIGIN], public_max=1)
+        for s in self.slots:
+            FO.set_recover_policy(self.cfg, {**SETTINGS, "sid": s["id"]}, "admin")
+        self.rows[0]["quantityAvailable"] = 0
+        with patch.object(self.cli, "submit", side_effect=TimeoutError()) as submit:
+            tr = self.recover()["slot-a"]
+            self.assertEqual(tr["target_pool"], BACKUP)
+            self.assertEqual(tr["target_gpus"], 1)
+            self.assertIn(tr["attempt_id"], tr["job_name"])
+            self.assertTrue(tr["submit_sent"])
+            self.assertEqual(FG.reserved_gpus_by_class(self.cfg), (0, 1))
+            nodes = FB.pool_nodes(self.cfg, BACKUP)
+            port, _ = FB.pick_port(self.cfg, nodes, FB.used_ports(self.cfg), prefer=tr["target_port"], tcp=None)
+            self.assertNotEqual(port, tr["target_port"])
+            self.recover(("slot-b",))
+            submit.assert_called_once()
+        self.assertEqual(FO.auto_recover_state()["retry"]["slot-b"]["kind"], "pool_full")
+        tr["new_job_id"] = "pending"
+        save_json(F.state_file("auto_recover.json"), {"tried": {"slot-a": tr, "copy": tr}})
+        self.assertEqual(FG.reserved_gpus_by_class(self.cfg), (0, 1))
+        self.assertEqual(FG.reserved_gpus_by_class(self.cfg, active_job_ids={"pending"}), (0, 0))
+        F.edit_state("boot.json", lambda b: b.update(adopted={"job_id": "pending"}))
+        self.assertEqual(FG.reserved_gpus_by_class(self.cfg), (0, 1))
+        self.cfg["servers"].append(dict(self.slots[0], id="adopted", pool=BACKUP, job=tr["job_name"],
+                                        ssh=nodes[0], port=tr["target_port"]))
+        self.assertEqual(FG.reserved_gpus_by_class(self.cfg), (0, 0))
+        self.assertEqual(FG.grab_quota_usage(self.cfg)["public"], 1)
+        self.assertIn(tr["target_port"], FB.used_ports(self.cfg)[nodes[0]])
+
+    def test_return_cleans_terminal_origin_before_quota(self):
+        self._live_fallback()
+        started = []
+        def tick():
+            self.clock.advance(120)
+            FO.auto_grab_tick(F.conf(), [], client=self.cli, start_fn=lambda *a, **kw: started.append(kw))
+        tick()
+        self.assertFalse(started)
+        self.assertEqual(FG.grab_quota_usage(F.conf())["private"], 1)
+        self.active = False
+        self.jobs["replacement"] = {"id": "replacement", "taskName": self.slots[0]["job"], "poolName": ORIGIN,
+                                    "runningCount": 1, "port": self.slots[0]["port"]}
+        tick()
+        self.assertFalse(started)
+        self.assertIn("slot-a", {s["id"] for s in FB.slots(F.conf())})
+        self.jobs.pop("replacement")
+        tick()
+        self.assertNotIn("slot-a", {s["id"] for s in FB.slots(F.conf())})
+        self.assertEqual(FG.grab_quota_usage(F.conf())["private"], 0)
+        self.assertEqual([s["target_pool"] for s in started], [ORIGIN], FG.load_state())
+
+    def test_job_refusal_only_cools_one_candidate(self):
+        for s in self.slots:
+            FO._mark_host_fault(s["id"], NOW - 300, NOW)
+        roles = self.cli.roles
+        def refused(jid):
+            if jid == "old-slot-b":
+                raise P.Refused("denied")
+            return roles(jid)
+        self.cli.roles = refused
+        batches = []
+        FO.auto_recover_tick(self.cfg, [], t=NOW, start_fn=lambda *a, **kw: batches.append(kw["ids"]))
+        self.assertEqual(batches, [["slot-a"]])
+        self.assertEqual(set(FO.auto_recover_state()["cooldown"]), {"slot-b"})
+
+    def test_first_round_full_skips_queue_and_uses_spare(self):
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        self.rows[0].update(quantityAvailable=0, isSchedule=1)
+        self.assertFalse(self.recover(), FO.op())
+        self.assertEqual([v for k, v in self.events if k == "send"], [BACKUP])
+        self.assertEqual(len(FG.load_state()["tasks"]), 1)
+
+    def test_accepted_queue_is_not_a_refusal(self):
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        with patch.object(self.cli, "roles", return_value=[{"status": "6", "portMap": {"22": self.slots[0]["port"]}}]):
+            tr = self.recover()["slot-a"]
+        self.assertTrue(FO._is_unresolved_submit(tr))
+        self.assertEqual(tr["new_job_id"], "receipt-0")
+        self.recover()
+        self.assertEqual([v for k, v in self.events if k == "send"], [ORIGIN])
+
+    def test_live_source_missing_from_list_still_occupies_quota(self):
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        FO._mark_host_fault("slot-a", NOW - 300, NOW)
+        self.cfg["public_max"] = 1
+        self.assertFalse(self.recover(live_sources={"slot-a"}))
+        self.assertFalse(self.jobs)
+        self.assertEqual(FO.auto_recover_state()["retry"]["slot-a"]["kind"], "pool_full")
+
+    def test_first_round_accounts_for_external_job_and_batch_capacity(self):
+        self.cfg["public_max"] = 2
+        self.jobs["outside"] = {"id": "outside", "taskName": "other", "poolName": ORIGIN,
+                                "runningCount": 1, "gpuTotal": 2}
+        self.recover()
+        self.assertFalse(any(k == "send" for k, _ in self.events))
+        self.jobs.clear()
+        self.rows[0].update(quantityAvailable=1)
+        self.recover(("slot-a", "slot-b"))
+        self.assertEqual([v for k, v in self.events if k == "send"], [ORIGIN])
+        self.assertEqual(FO.auto_recover_state()["retry"]["slot-b"]["kind"], "pool_full")
+
+    def test_orphan_preflight_recovered_without_op(self):
+        FO._mark_recover_try("slot-a", NOW - 300, NOW)
+        FO._mark_recover_try("slot-b", NOW - 300, NOW)
+        FO._mark_recover_submitting("slot-b", NOW - 300, NOW)
+        with FO._platform_slot():
+            save_json(F.state_file("op.json"), {"active": True, "kind": "recover", "pid": os.getpid(),
+                                                "sync_op": True, "ids": ["slot-a"]})
+            FO.auto_recover_tick(self.cfg, [], t=NOW, fast_only=True)
+            self.assertIn("slot-a", FO.auto_recover_state()["tried"])
+        save_json(F.state_file("op.json"), {})
+        self.assertEqual(FO.next_recover_due_at(NOW), NOW)
+        FO.auto_recover_tick(self.cfg, [], t=NOW, fast_only=True)
+        self.assertEqual(set(FO.auto_recover_state()["tried"]), {"slot-b"})
+        self.assertTrue(FO._mark_recover_try("slot-a", NOW - 300, NOW))
+
+    def test_new_server_is_busy_until_its_own_completion(self):
+        with FO._platform_slot():
+            save_json(F.state_file("op.json"), {"kind": "recover", "active": True, "pid": os.getpid(),
+                      "sync_op": True, "ids": ["slot-a", "slot-b"], "extra_ids": ["new", "done"],
+                      "done_at": {"slot-a": NOW, "done": NOW}})
+            self.assertEqual(FO.busy(), {"slot-b": "recover", "new": "recover"})
+            FO._mark_op_done_host("new", NOW)
+            self.assertEqual(FO.busy(), {"slot-b": "recover"})
 
 
 class RecoveryThreadTest(_RecoveryFixture, MediumTest):

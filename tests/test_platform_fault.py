@@ -388,10 +388,15 @@ class PlatformFaultTest(SmallTest):
         self.cli.roles.side_effect = lambda jid: [{"status": st[jid], "portMap": {"22": ports[jid]}}]
         self.cli.jobs.return_value = []
         started, checked_seq = [], []
+        def launch(kind, cfg, **kw):
+            started.append((step, kw["ids"]))
+            for sid in kw["ids"]:
+                fleetops._mark_recover_submitting(sid, kw["down_since"], self.now)
+
         for step in range(5):
             self.cli.roles.reset_mock()
             fleetops.auto_recover_tick(self.cfg, hosts=[], t=self.now + step * fleetops.FAULT_RECHECK_S,
-                                       start_fn=lambda k, c, **kw: started.append((step, kw["ids"])),
+                                       start_fn=launch,
                                        notify_fn=mock.Mock(), human=mock.Mock())
             checked_seq.append([c.args[0] for c in self.cli.roles.call_args_list])
         self.assertEqual(checked_seq[0], ["jid-pub1", "jid-pub2", "jid-pub3", "jid-priv1", "jid-norm1"])

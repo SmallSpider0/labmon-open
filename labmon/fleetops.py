@@ -380,17 +380,22 @@ def op_view(kind: str, *, admin: bool = True, label_override: str | None = None)
     return {"kind": "maint", "label": "维护中"}
 
 
+def _busy_ids(o: dict) -> set[str]:
+    """主机登记和操作中新增的登记共用单机完成时刻。"""
+    if not o.get("active"):
+        return set()
+    done = o.get("done_at")
+    ids = {str(i) for key in ("ids", "extra_ids") for i in o.get(key) or [] if i}
+    return ids.difference(done) if isinstance(done, dict) else ids
+
+
 def busy_ops() -> dict[str, dict[str, str]]:
     """正在做平台操作的服务器（含自用主机）：{id: {"kind": 操作, "label": "<操作名>中"}}，没在做就空（op() 已把线程没了的标成停下）。
     批量操作中已单独完成并落盘 done_at 的主机立即退出忙态、转入单机独立交接宽限期，不被同批其他主机长等待遮蔽（#1150）。
     探测与保活守护（跳过它）、借用（不借）、掉线判定（工作台与项目采集共用，连不上是预期的）、自动预备续租（不预备）都问这一个。"""
     o = op()
-    if not o.get("active"):
-        return {}
-    raw_done_at = o.get("done_at")
-    done_at: dict[str, Any] = raw_done_at if isinstance(raw_done_at, dict) else {}
     info = op_view(str(o.get("kind") or ""), admin=True)
-    return {str(i): dict(info) for i in o.get("ids") or [] if i and str(i) not in done_at}
+    return {sid: dict(info) for sid in _busy_ids(o)}
 
 
 def busy() -> dict[str, str]:
@@ -3233,9 +3238,9 @@ def _send_submit_request(
     r: _Run, cli: P.Client, key: str, c: dict, name: str, *,
     on_before_submit: Callable[[], None] | None = None,
     on_refused: Callable[[], None] | None = None,
-    recheck_lease: bool = False,
     retry_capacity_s: float = 0.0,
     retry_interval_s: float = FAST_CAPACITY_RETRY_INTERVAL_S,
+    now_fn: Callable[[], float] = board_now,
 ) -> tuple[Any, float]:
     """复核主备租约、落盘提交护栏并发送 cli.submit(c)（#1507）。
     - 仅在启用极速衔接（retry_capacity_s > 0）且遇明确容量拒绝（P.Refused + _is_capacity_refusal）时，
@@ -3243,8 +3248,8 @@ def _send_submit_request(
     - 严禁对 TransientError / AuthError / 超时或非容量 Refused 重试；
     - 仅在最终确认未提交（Refused 或重试前失租中止）时撤回 submit_sent 并触发 on_refused。"""
     if not LS.primary():
-        raise P.PlatformError(f"提交新作业中止：{LS.text()}")
-    submit_t = board_now()
+        raise P.PlatformError(i18n.notice("submit_lost_lease"))
+    submit_t = now_fn()
     if on_before_submit is not None:
         on_before_submit()
     _srv(key, submit_sent=True)
@@ -3261,10 +3266,11 @@ def _send_submit_request(
     deadline = time.monotonic() + retry_win if retry_win > 0 else 0.0
     retries = 0
 
-    if recheck_lease and not LS.primary():
-        _revert_guard()
-        raise TransientBusyError(i18n.notice("recover_busy"))
     while True:
+        # 回调可能跨过多次平台查询和落盘。每次发单前都要重新确认主租约。
+        if not LS.primary():
+            _revert_guard()
+            raise TransientBusyError(i18n.notice("submit_lost_lease"))
         try:
             submit_resp = cli.submit(c)
             return submit_resp, submit_t
@@ -3283,10 +3289,7 @@ def _send_submit_request(
                 log(f"极速提交 {key}（{name}）：{note}")
             if interval > 0:
                 time.sleep(min(interval, remaining))
-            if not LS.primary():
-                _revert_guard()
-                raise P.PlatformError(f"提交新作业中止：{LS.text()}")
-            submit_t = board_now()
+            submit_t = now_fn()
 
 
 def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, wait_s: float, poll: float, *,
@@ -4215,6 +4218,8 @@ class _RecoverAttempt:
     policy: dict = field(default_factory=dict)
     plan: dict = field(default_factory=dict)
     before: set[str] = field(default_factory=set)
+    inventory: P.JobInventory | None = None
+    max_before_ts: float | None = None
     sent: bool = False
     refused: bool = False
     submitted: float = 0
@@ -4245,6 +4250,79 @@ class _RecoverAttempt:
         return src
 
 
+def _recover_inventory(cfg: dict, cli: P.Client, usage: dict, cache: dict) -> None:
+    """批内只查一份受控清单。与开机门禁共用活跃作业和未知卡数核算。"""
+    inv = P.job_inventory(cli, max_pages=3, human=cache["human"])
+    cache["rows"] = [dict(row) for row in cli.pools()]
+    cache.update(inventory=inv, resolved={}, probed=set(), charged={})
+    usage.update(by_id={}, active_job_ids=set())
+    for key in ("private", "public"):
+        limit = cfg.get(key + "_max")
+        total, counted, unknown = _pool_running_gpus(
+            inv, cfg, key == "private", return_unknown=True, include_local_online=not inv.history_complete)
+        if limit is not None and unknown and total < limit:
+            resolved, missing = _resolve_unknown_job_gpus(cli, unknown, human=cache["human"])
+            cache["resolved"].update(resolved)
+            cache["probed"].update(P.job_id(row) for row in unknown)
+            total = limit if missing else total + sum(n - 1 for n in resolved.values())
+        usage[key] = total
+        usage[key + "_max"] = limit
+        usage["active_job_ids"].update(counted)
+    # 已按角色确认存活的原作业即使没出现在清单中，也不能抵扣保底配额。
+    entries = boot()
+    for s in cache["live"]:
+        entry = entries.get(s["id"]) or {}
+        if _bound_known_id(s, entry)[0] not in usage["active_job_ids"]:
+            _charge_recover_quota(cfg, s["pool"], FB.gpus_of_clone(entry.get("clone") or {}), usage, cache)
+
+
+def _charge_recover_quota(cfg: dict, pool: str, gpus: int, usage: dict, cache: dict) -> None:
+    key = "private" if FB.is_private(cfg, pool) else "public"
+    usage[key] += gpus
+    cache["charged"][key] = cache["charged"].get(key, 0) + gpus
+
+
+def _charge_recovery(cfg: dict, plan: dict, usage: dict, cache: dict) -> None:
+    """扣减本批剩余规格。跨池配额已由持久化意图预留，原池才需额外记账。"""
+    if plan["tier"] == 1:
+        _charge_recover_quota(cfg, plan["pool"], plan["gpus"], usage, cache)
+    for row in [*cache["rows"], *cache.get("specs", {}).get(plan["pool"], [])]:
+        if (str(row.get("poolId", plan["c"]["poolId"])) == str(plan["c"]["poolId"])
+                and str(row.get("specificationId")) == plan["spec"]):
+            row["quantityAvailable"] = max(0, (FB._opt_int(row.get("quantityAvailable")) or 0) - plan["gpus"])
+
+
+def _recover_original_available(a: _RecoverAttempt, cfg: dict, cli: P.Client, c: dict, gpus: int,
+                                state: dict, usage: dict, cache: dict) -> bool:
+    """首轮与守候轮共用实时配额和零排队门禁。"""
+    s = a.s
+    pool = s["pool"]
+    inv = cache["inventory"]
+    if a.old_id in usage["active_job_ids"]:
+        raise TransientBusyError(i18n.notice("recover_active"))
+    others = [row for row in inv.exact(task_name=s["job"], pool_name=pool) if _job_active(row)]
+    if _check_alt_active(cli, s, others, cache["human"], {}, known_id=a.old_id):
+        raise TransientBusyError(i18n.notice("recover_active"))
+    private = FB.is_private(cfg, pool)
+    reserved = FG.reserved_gpus_by_class(cfg, state=state, active_job_ids=usage["active_job_ids"])
+    charged = cache["charged"].get("private" if private else "public", 0)
+    try:
+        _enforce_pool_quota(cli, cfg, pool, gpus, jobs=inv, action_name=s["job"],
+                            unlisted_gpus=cache["resolved"], probed_ids=cache["probed"],
+                            reserved_gpus=reserved[0 if private else 1] + charged)
+    except P.PlatformError:
+        if not a.policy["enabled"]:
+            raise
+        return False
+    specs = FB.specs_from_pools(cache["rows"], c["poolId"])
+    if not specs:
+        extra = cache.setdefault("specs", {})
+        if pool not in extra:
+            extra[pool] = FB.fetch_pool_specs(cli, c["poolId"], pool_rows=cache["rows"], allow_pool_refetch=False)
+        specs = extra[pool]
+    return FB.check_spec(specs, a.policy["targets"][0]["spec"], gpus=gpus, strict=True, require_zero_queue=True)[0] is True
+
+
 def _recover_plans(a: _RecoverAttempt, cfg: dict, cli: P.Client, now: float, usage: dict,
                    ports: set[int], cache: dict) -> Iterator[dict]:
     """原位优先。只有明确拒收、配额不足或原节点超时才会继续迭代。"""
@@ -4268,44 +4346,17 @@ def _recover_plans(a: _RecoverAttempt, cfg: dict, cli: P.Client, now: float, usa
     state = FG.load_state()
     if FG.grab_active_for(sid, state=state):
         raise TransientBusyError(i18n.notice("recover_busy"))
-    # 持续守候只在本轮明确有余量时重发；首轮确认停机直接提交。
-    waiting = (ar["retry"].get(sid) or {}).get("kind") == "pool_full"
-    available = not a.live
-    if available and waiting:
-        if "rows" not in cache:
-            cache["rows"] = cli.pools()
-        rows = cache["rows"]
-        specs = FB.specs_from_pools(rows, c.get("poolId"))
-        if specs:
-            available = FB.check_spec(specs, targets[0]["spec"], gpus=gpus, strict=True)[0] is True
-        else:
-            available = bool(_pool_capacity(rows, s["pool"], c.get("poolId"), gpus))
-    if available:
-        quota = FG.quota_preview_for_pool(cfg, s["pool"], mode="migrate", sid=sid, source_pool=s["pool"],
-                                          gpus=gpus, state=state, q=usage)
-        if quota["ok"] and not FG.has_pending_cleanup(cfg, s["pool"], state=state):
-            if any(x["id"] != sid and x.get("ssh") == s.get("ssh") and x["port"] == s["port"] for x in FB.slots(cfg)):
-                raise P.PlatformError(i18n.notice("recover_changed"))
-            yield {**targets[0], "tier": 1, "port": int(s["port"]), "job": s["job"], "c": c, "gpus": gpus}
+    if "rows" not in cache:
+        _recover_inventory(cfg, cli, usage, cache)
+    a.inventory = cache["inventory"]
+    rows = cache["rows"]
+    if not a.live and _recover_original_available(a, cfg, cli, c, gpus, state, usage, cache):
+        if any(x["id"] != sid and x.get("ssh") == s.get("ssh") and x["port"] == s["port"] for x in FB.slots(cfg)):
+            raise P.PlatformError(i18n.notice("recover_changed"))
+        yield {**targets[0], "tier": 1, "port": int(s["port"]), "job": s["job"], "c": c, "gpus": gpus}
     if (not a.policy["enabled"] or not FG.check_source_eligible(cfg, s)[0]
             or any(t.get("sid") == sid and t.get("status") not in FG.TERMINAL_STATUSES for t in state["tasks"])):
         return
-    # 同批只取一份池列表。复用抢卡逐档判定与跨池模板，避免每台单独翻页和试连端口。
-    hot: list[dict] = []
-    if "rows" not in cache:
-        info = FB.pools_info()
-        for target in targets[1:]:
-            pool = target["pool"]
-            meta = (info.get("pools") or {}).get(pool) or {}
-            age = now - (meta.get("specs_at") or info.get("t") or 0)
-            if not 0 <= age < FAULT_RECHECK_S or not FB.pick_target_spec(
-                    meta.get("specs") or [], gpus, prefer_spec=target["spec"] or None)[0]:
-                hot = []
-                break
-            hot.extend(dict(sp, poolName=pool, poolId=meta.get("id")) for sp in meta["specs"])
-        if not hot:
-            cache["rows"] = cli.pools()
-    rows = cache.get("rows", hot)
     offset = 1
     while offset < len(targets):
         task = {**FG.source_identity(s), "mode": "migrate", "source_job_id": a.old_id, "gpus": gpus,
@@ -4334,7 +4385,8 @@ def _send_recovery(a: _RecoverAttempt, r: _Run, cfg: dict, cli: P.Client, now_fn
     _require_recovered([s])
     _check_recover_borrow_still_valid(s, now_fn())
     a.before = _known_jobs() | cache.setdefault("receipts", set())
-    if _is_unresolved_submit(auto_recover_state()["tried"].get(sid)):
+    ar = auto_recover_state()
+    if sid in ar["paused"] or _is_unresolved_submit(ar["tried"].get(sid)):
         raise TransientBusyError(i18n.notice("recover_busy"))
 
     def before() -> None:
@@ -4353,19 +4405,25 @@ def _send_recovery(a: _RecoverAttempt, r: _Run, cfg: dict, cli: P.Client, now_fn
         a.sent = True
 
     def refused() -> None:
-        _mark_recover_refused(sid, a.since, now_fn())
+        _mark_recover_refused(sid, a.since, now_fn(), a.plan["attempt_id"])
         a.sent = False
         a.refused = True
 
     for plan in _recover_plans(a, cfg, cli, now_fn(), usage, ports, cache):
         a.plan = plan
+        assert a.inventory is not None
+        prior, a.max_before_ts = _prepare_submit_baseline(a.inventory, name=plan["job"], pool=plan["pool"],
+                                                          old_jid=a.old_id, target_port=str(plan["port"]))
+        a.before.update(prior)
+        if plan["tier"] == 1:
+            plan["attempt_id"] = secrets.token_hex(4)
         plan["live_source"] = a.live
         a.refused = False
         if plan["tier"] == 1 and C.is_scm_slot(s):
             a.renew = R.begin(a.hid)
         try:
             result, a.submitted = _send_submit_request(r, cli, sid, plan["c"], plan["job"],
-                                                        on_before_submit=before, on_refused=refused, recheck_lease=True)
+                                                        on_before_submit=before, on_refused=refused, now_fn=now_fn)
         except P.Refused as exc:
             if not a.refused or not _is_capacity_refusal(str(exc)):
                 raise
@@ -4394,7 +4452,9 @@ def _recover_upgrade(a: _RecoverAttempt, cfg: dict, new: dict, jid: str, now: fl
         "force_ack": a.policy["force_ack"], "continue_upgrade": True, "wait_h": 0,
         "request_id": f"recover-{new['id']}-{jid}",
     }, account=account, t=now, recovery={"sid": a.sid, "tier": a.plan["tier"], "job_id": jid,
-                                        "live_source": a.live, "original_pool": a.s["pool"]})
+                                        "live_source": a.live, "original_pool": a.s["pool"],
+                                        **({"original_job_id": a.old_id, "original_source": FG.source_identity(a.s)}
+                                           if a.live else {})})
     return task["id"]
 
 
@@ -4408,9 +4468,10 @@ def _finish_recovery(
     from . import overview as O
     s, sid, plan = a.s, a.sid, a.plan
     LS.need(i18n.notice("recover_policy"))
+    assert a.inventory is not None
     nj = _wait_submitted(r, cli, sid, plan["job"], plan["pool"], wait_s, poll,
-                         target_port=str(plan["port"]), before_inv=_local_baseline(a.before),
-                         before=a.before, max_before_ts=None, local=True, ret_id=a.ret_id, submit_t=a.submitted,
+                         target_port=str(plan["port"]), before_inv=a.inventory,
+                         before=a.before, max_before_ts=a.max_before_ts, local=True, ret_id=a.ret_id, submit_t=a.submitted,
                          unique_name=_is_unique_attempt_job(plan["job"], plan.get("attempt_id")))
     LS.need(i18n.notice("recover_policy"))
     current = F.conf() or cfg
@@ -4491,10 +4552,10 @@ def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password: Calla
     pending: list[tuple[int, _RecoverAttempt]] = []
     alerts: list[tuple[dict, str, str | None]] = []
     ports: set[int] = set()
-    cache: dict = {}
     srv = {x["id"]: x for x in FB.slots(cfg)}
     attempts = [_RecoverAttempt(srv[sid], down_since.get(sid) if isinstance(down_since, dict) else down_since,
                                 sid in (live_sources or ())) for sid in dict.fromkeys(ids)]
+    cache: dict = {"human": r.human, "live": [a.s for a in attempts if a.live]}
 
     def checked_ssh(s: dict, cmd: str, /, **kw: Any) -> tuple[int, str, str]:
         LS.need(i18n.notice("recover_name"))
@@ -4521,7 +4582,8 @@ def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password: Calla
             raise TransientBusyError(i18n.notice("recover_offline"))
         r.cli = cli
         r.mark("ok")
-        usage = FG.grab_quota_usage(cfg)
+        _check_recover_owner(now_fn())
+        usage: dict = {}
         backoff = False
         for idx, a in enumerate(attempts, 1):
             r.i = idx
@@ -4540,10 +4602,7 @@ def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password: Calla
                 r.mark("ok", i18n.notice("recover_skip"))
             if a.sent:
                 ports.add(a.plan["port"])
-                key = "private" if FB.is_private(cfg, a.plan["pool"]) else "public"
-                old_key = "private" if FB.is_private(cfg, a.s["pool"]) else "public"
-                deduct = usage["by_id"].get(a.sid, 0) if not a.live and key == old_key else 0
-                usage[key] += max(0, a.plan["gpus"] - (deduct or 0))
+                _charge_recovery(cfg, a.plan, usage, cache)
 
         if cache.get("rows") and LS.primary():
             try:
@@ -6861,10 +6920,46 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
 # ---------- 平台异常停机自动核对并重新开机保卡（#321/#1096） ----------
 def auto_recover_state() -> dict:
     st = load_json(F.state_file("auto_recover.json"), {})
-    return {"policies": dict(st.get("policies") or {}), "skip": dict(st.get("skip") or {}),
+    return {"lease_owner": st.get("lease_owner"), "paused": dict(st.get("paused") or {}),
+            "policies": dict(st.get("policies") or {}), "skip": dict(st.get("skip") or {}),
             "tried": dict(st.get("tried") or {}), "retry": dict(st.get("retry") or {}), "cooldown": dict(st.get("cooldown") or {}),
             "warned": dict(st.get("warned") or {}), "platform_fault": dict(st.get("platform_fault") or {}),
             "wake": dict(st.get("wake") or {}), "checked": dict(st.get("checked") or {})}
+
+
+def _recover_risks(d: dict) -> set[str]:
+    """冷备可能早于提交意图。仅有已启用的策略也需要先人工核对。"""
+    pending = {sid for sid, rec in (d.get("policies") or {}).items() if rec.get("enabled")}
+    pending.update(sid for sid, tr in (d.get("tried") or {}).items() if tr.get("ok") is not True)
+    return pending.union(d.get("platform_fault") or {}, d.get("retry") or {})
+
+
+def _check_recover_owner(now: float, notify_fn: _Notify | None = None) -> None:
+    """按租约身份冻结受影响的登记。独立保存暂停原因，不覆盖旧的提交证据。"""
+    owner = LS.ident()
+    ar = auto_recover_state()
+    if ar["lease_owner"] == owner and (not ar["paused"] or ar["paused"].keys() <= _recover_risks(ar)):
+        return
+
+    def check(d: dict) -> int:
+        previous = d.get("lease_owner")
+        risks = _recover_risks(d)
+        paused = d.setdefault("paused", {})
+        for sid in paused.keys() - risks:
+            paused.pop(sid)
+        d["lease_owner"] = owner
+        if not previous or previous == owner:
+            return 0
+        for sid in risks:
+            paused[sid] = {"phase": "paused", "reason": "lease_changed", "t": round(now)}
+        return len(risks)
+
+    LS.need(i18n.notice("recover_policy"))
+    count = F.edit_state("auto_recover.json", check, strict=True)
+    if count:
+        msg = i18n.notice("recover_switch", count=count)
+        log_events([{"kind": "auto_recover", "msg": msg}], now)
+        _grab_notify({}, msg, notify_fn=notify_fn)
 
 
 def _recover_policy(s: dict, ar: dict, boots: dict) -> dict:
@@ -6912,7 +7007,14 @@ def set_recover_policy(cfg: dict, body: dict, account: str) -> dict:
         rec = {**FG.source_identity(s), "enabled": enabled, "wait_s": wait, "force_ack": force,
                "fallback_targets": targets, "account": account}
         LS.need(i18n.notice("recover_policy"))
-        F.edit_state("auto_recover.json", lambda d: d.setdefault("policies", {}).__setitem__(sid, rec), strict=True)
+        _check_recover_owner(board_now())
+
+        def save(d: dict) -> None:
+            d.setdefault("policies", {})[sid] = rec
+            (d.get("paused") or {}).pop(sid, None)
+
+        LS.need(i18n.notice("recover_policy"))
+        F.edit_state("auto_recover.json", save, strict=True)
         log_events([{"kind": "auto_recover", "host": sid, "who": account,
                      "msg": i18n.notice("recover_saved", enabled=enabled, wait=wait, count=len(targets), force=force)}])
     FG.notify_grab_wake()
@@ -6926,21 +7028,23 @@ def recover_view(cfg: dict | None = None, *, t: float | None = None) -> dict:
     boots = boot()
     policies = {s["id"]: _recover_policy(s, ar, boots) for s in FB.slots(cfg) if s.get("pool")} if cfg else {}
     progress = {}
-    for sid in ar["platform_fault"].keys() | ar["retry"].keys() | ar["tried"].keys():
+    for sid in ar["platform_fault"].keys() | ar["retry"].keys() | ar["tried"].keys() | ar["paused"].keys():
         fault = ar["platform_fault"].get(sid) or {}
         retry = ar["retry"].get(sid) or {}
         tr = ar["tried"].get(sid) or {}
-        if tr.get("source") == "renew" and not fault and not retry:
+        if tr.get("source") == "renew" and not fault and not retry and sid not in ar["paused"]:
             continue
         policy = policies.get(sid) or {}
         phase = tr.get("phase") or ("watching" if retry.get("kind") == "pool_full" else "backoff" if retry else "detecting")
-        if not tr and (not (cfg or {}).get("auto_recover") or sid in ar["skip"] or sid not in policies):
+        if sid in ar["paused"] or (not tr and (not (cfg or {}).get("auto_recover") or sid in ar["skip"] or sid not in policies)):
             phase = "paused"
         remaining = max(0, math.ceil(fault["t"] + policy["wait_s"] - now)) if (
             phase == "detecting" and policy.get("enabled") and fault.get("t")) else 0
         next_at = (ar["cooldown"].get(sid) or {}).get("until") if not tr and phase != "paused" else None
         progress[sid] = {"phase": phase, "remaining_s": remaining, "next_check_at": next_at,
                          "tier": tr.get("tier"), "new_sid": tr.get("new_sid"), "followup_task_id": tr.get("followup_task_id")}
+        if sid in ar["paused"]:
+            progress[sid]["reason"] = ar["paused"][sid]["reason"]
     grab = FG.load_state(strict=False)
     for task in grab["tasks"]:
         recovery = task.get("recovery")
@@ -6958,7 +7062,11 @@ def recover_view(cfg: dict | None = None, *, t: float | None = None) -> dict:
 def next_recover_due_at(now: float) -> float | None:
     """只唤醒故障和退避中的主机。普通失联仍随全站采集核对。"""
     ar = auto_recover_state()
-    pending = (ar["platform_fault"].keys() | ar["retry"].keys()) - ar["skip"].keys() - ar["tried"].keys()
+    if any(_unsent_preflight(tr) for tr in ar["tried"].values()) and not op().get("active"):
+        return now
+    if ar["lease_owner"] and ar["lease_owner"] != LS.ident() and _recover_risks(ar):
+        return now
+    pending = (ar["platform_fault"].keys() | ar["retry"].keys()) - ar["skip"].keys() - ar["tried"].keys() - ar["paused"].keys()
     if not pending:
         return None
     cfg = F.conf()
@@ -6990,6 +7098,30 @@ def _is_unresolved_submit(rec: dict | None) -> bool:
     """判断 tried 记录是否属于尚未确认落地（ok 非 True）的已发提交硬熔断（唯一实现，#1150）：
     跨事件永久拦截自动拉起、自动续租（含临期强续）与借用归还暂缓，仅在确认新采样在线（online_at > submit_t）或人工善后后解除。"""
     return bool(isinstance(rec, dict) and rec.get("ok") is not True and _is_submit_hard_tripped(rec))
+
+
+def pending_recover_submits(cfg: dict) -> Iterator[dict]:
+    """跨池在途预留的唯一来源。登记接管后由登记本身占卡和端口。"""
+    pending = [(sid, tr) for sid, tr in auto_recover_state()["tried"].items()
+               if _is_unresolved_submit(tr) and (tr.get("tier") or 1) > 1 and tr.get("target_pool")]
+    if not pending:
+        return
+    attempts: set[str] = set()
+    jobs: set[str] = set()
+    boots = boot()
+    for slot in FB.slots(cfg):
+        jid, bound, _ = _bound_known_id(slot, boots.get(slot["id"]))
+        if bound and jid:
+            jobs.add(jid)
+    for sid, tr in pending:
+        jid = str(tr.get("new_job_id") or "")
+        attempt = tr.get("attempt_id") or sid
+        if attempt in attempts or jid in jobs:
+            continue
+        attempts.add(attempt)
+        if jid:
+            jobs.add(jid)
+        yield tr
 
 
 def _clear_renew_submit_guard(sid: str, *, guard_token: str | None = None, on_success: bool = False) -> None:
@@ -7026,6 +7158,7 @@ def _mark_host_fault(sid: str, since: float, t: float, *, manual: bool = False) 
     reason = "管理员标记" if manual else "SSH 持续失联，平台作业仍在运行或排队"
 
     def update(d: dict) -> bool:
+        d.setdefault("lease_owner", LS.ident())
         faults = d.setdefault("platform_fault", {})
         if sid in faults and not manual:
             return False
@@ -7058,6 +7191,9 @@ def _reset_recover_gate(sid: str, *, clear_fault: bool = False, clear_unsubmitte
             changed = True
         if sid in (d.get("checked") or {}):
             d["checked"].pop(sid, None)
+            changed = True
+        if clear_fault and sid in (d.get("paused") or {}):
+            d["paused"].pop(sid)
             changed = True
         if clear_fault and sid in (d.get("platform_fault") or {}):
             d["platform_fault"].pop(sid, None)
@@ -7136,7 +7272,11 @@ def _mark_recover_warned(sid: str, since: float, kind: str, now: float) -> None:
 
 def _mark_recover_try(sid: str, since: int, now: float, *, checked_job_id: str | None = None) -> bool:
     ts = round(now)
+    _check_recover_owner(now)
+
     def mark(d: dict) -> bool:
+        if sid in d.get("paused", {}):
+            return False
         tried = d.setdefault("tried", {})
         if sid in d.get("skip", {}) or _is_unresolved_submit(tried.get(sid)) or _same_down(tried.get(sid), since):
             return False
@@ -7155,9 +7295,10 @@ def _mark_recover_submitting(sid: str, since: int | None, now: float, *,
     sub_ts = round(float(now), 3)
 
     def f(d: dict[str, Any]) -> None:
+        d.setdefault("lease_owner", LS.ident())
         tried = d.setdefault("tried", {})
         prev = tried.get(sid) if isinstance(tried.get(sid), dict) and tried.get(sid) else None
-        if source == "recover" and (_is_unresolved_submit(prev) or sid in (d.get("skip") or {})):
+        if source == "recover" and (_is_unresolved_submit(prev) or sid in (d.get("skip") or {}) or sid in d.get("paused", {})):
             raise P.PlatformError(i18n.notice("recover_busy"))
         if source == "renew" and _is_unresolved_submit(prev):
             assert prev is not None
@@ -7182,8 +7323,9 @@ def _mark_recover_submitting(sid: str, since: int | None, now: float, *,
         if guard_token is not None:
             rec["guard_token"] = guard_token
         if plan:
-            rec.update(tier=plan["tier"], target_port=plan["port"], target_pool=plan["pool"], target_job=plan["job"],
-                       live_source=plan.get("live_source", False))
+            rec.update(tier=plan["tier"], target_port=plan["port"], target_pool=plan["pool"],
+                       target_gpus=FB.gpus_of_clone(plan["c"]), job_name=plan["job"],
+                       attempt_id=plan["attempt_id"], live_source=plan.get("live_source", False))
         tried[sid] = rec
         if plan and not plan.get("live_source"):
             (d.get("platform_fault") or {}).pop(sid, None)
@@ -7194,13 +7336,15 @@ def _mark_recover_submitting(sid: str, since: int | None, now: float, *,
     F.edit_state("auto_recover.json", f, strict=True)
 
 
-def _mark_recover_refused(sid: str, since: int | None, now: float) -> None:
-    """平台明确返回 P.Refused（确认未创建作业）时撤回 submit_sent=True 标记。"""
+def _mark_recover_refused(sid: str, since: int | None, now: float, attempt_id: str) -> None:
+    """明确拒收或发单前失租时，只撤回本次尝试。"""
     ts = round(now)
 
     def f(d: dict[str, Any]) -> None:
         tried = d.setdefault("tried", {})
-        prev = tried.get(sid) if isinstance(tried.get(sid), dict) else {}
+        prev = tried.get(sid) or {}
+        if prev.get("attempt_id") != attempt_id:
+            return
         tried[sid] = {
             "since": since if since is not None else prev.get("since"),
             "t": prev.get("t") or ts,
@@ -7212,18 +7356,22 @@ def _mark_recover_refused(sid: str, since: int | None, now: float) -> None:
             "err": prev.get("err"),
         }
 
-    F.edit_state("auto_recover.json", f)
+    F.edit_state("auto_recover.json", f, strict=True)
+
+
+def _unsent_preflight(tr: dict) -> bool:
+    return tr.get("phase") == "preflight" and tr.get("submit_sent") is False
 
 
 def _interrupt_recover_batch(st: dict) -> None:
     """重启中断仅收回准备中的占位。保留已提交的回执和熔断。"""
     def interrupt(d: dict) -> None:
         tried = d.get("tried") or {}
-        for sid in [*st.get("ids", []), *st.get("extra_ids", [])]:
-            tr = tried.get(sid) or {}
-            if tr.get("phase") == "preflight" and tr.get("submit_sent") is False:
+        interrupted = set(st.get("ids") or []) | set(st.get("extra_ids") or [])
+        for sid, tr in list(tried.items()):
+            if _unsent_preflight(tr) and (not st or sid in interrupted):
                 tried.pop(sid)
-            elif tr.get("source") == "recover" and tr.get("ok") is None and _is_unresolved_submit(tr):
+            elif sid in interrupted and tr.get("source") == "recover" and tr.get("ok") is None and _is_unresolved_submit(tr):
                 tr.update(ok=False, phase="uncertain", final=True, done_t=st.get("ended"),
                           err=i18n.notice("recover_interrupted"))
     F.edit_state("auto_recover.json", interrupt, strict=True)
@@ -7311,7 +7459,8 @@ def _finish_recover_try(sid: str, since: int | None, *, ok: bool, err: str | Non
             rec_out["submit_t"] = round(float(board_now() if t is None else t), 3)
         if prev.get("source"):
             rec_out["source"] = prev["source"]
-        for k in ("tier", "live_source", "new_sid", "followup_task_id", "new_job_id", "clock_offset_s", "target_pool", "target_port", "target_job"):
+        for k in ("tier", "live_source", "new_sid", "followup_task_id", "new_job_id", "clock_offset_s", "target_pool", "target_port",
+                  "target_gpus", "job_name", "attempt_id"):
             if k in prev:
                 rec_out[k] = prev[k]
         tried[sid] = rec_out
@@ -7421,10 +7570,7 @@ def _is_op_active_for(cur_op: dict | None, *ids: str) -> bool:
         return False
     if str(cur_op.get("kind") or "").strip() not in _OP_GRACE_KINDS:
         return False
-    raw_done_at = cur_op.get("done_at")
-    done_at_map = raw_done_at if isinstance(raw_done_at, dict) else {}
-    op_ids = {str(i) for key in ("ids", "extra_ids") for i in (cur_op.get(key) or []) if i}
-    return any(x and x in op_ids and x not in done_at_map for x in ids)
+    return not _busy_ids(cur_op).isdisjoint(ids)
 
 
 def _host_down_info(s: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, dict], *,
@@ -7507,7 +7653,7 @@ def _recover_candidates(slots: list[dict], hosts_by_id: dict, fleet_sts: dict, a
                 _clear_recover_host(sid, online_at=_host_last_ok(s, hosts_by_id, fleet_sts, health_map=health_map))
             continue
         since = _confirmed_down_since(info, now, down_s)
-        if since is None:
+        if since is None or sid in ar.get("paused", {}):
             continue
         if not s.get("job") or _pending_service(s, boots.get(sid, {})):
             continue
@@ -7576,7 +7722,7 @@ def recover_defer_borrow_return(sid: str, *, cfg: dict | None = None, t: float |
     if not _can_auto_restart(s, {sid: brec or {}}):
         return False
     ar = auto_recover_state() if ar is None else ar
-    if sid in (ar.get("skip") or {}):
+    if sid in (ar.get("skip") or {}) or sid in (ar.get("paused") or {}):
         return False
     tried_rec = (ar.get("tried") or {}).get(sid)
     if _is_unresolved_submit(tried_rec):
@@ -7617,7 +7763,7 @@ def _match_active_fault_job(cli: P.Client, s: dict, slots: list[dict], active: l
 
 
 def _check_recover_slot(cli: P.Client, s: dict, slots: list[dict],
-                        boot_rec: dict | None, *,
+                        boot_rec: dict | None, *, require_complete: bool = False,
                         human: Callable[[], None] = lambda: None) -> tuple[JobEvidence | None, bool, bool, bool]:
     """异常停机轻巡检单机核对：有可靠 known_id 时优先 1 次 cli.roles(known_id) 精准判定；
     原作业终态后再查 1 页受控列表并统一交回 _job_evidence 复核（同时拦截角色终态 vs 列表同 ID 仍活跃冲突及人工新开替代活跃作业）；
@@ -7654,7 +7800,7 @@ def _check_recover_slot(cli: P.Client, s: dict, slots: list[dict],
             if ev2.state == "active" and ev2.identity_ok:
                 return ev2, True, True, False
             if ev2.state == "terminal" and ev2.identity_ok:
-                return ev2, False, False, False
+                return ev2, False, False, require_complete and not inv.history_complete
             if ev2.source == "conflict":
                 return ev2, False, False, True
             return ev2, False, True, not inv.history_complete
@@ -7696,6 +7842,10 @@ def _recover_tick_locked(cfg: dict | None, hosts: list[dict] | None, *, t: float
     if op().get("active") or DP.restarting():
         return []
     now = board_now() if t is None else t
+    # 巡检锁覆盖写入 preflight 至 start 登记操作的窗口。未见活跃操作才可回收。
+    if any(_unsent_preflight(tr) for tr in auto_recover_state()["tried"].values()) and LS.primary():
+        _interrupt_recover_batch({})
+    _check_recover_owner(now, notify_fn)
     down_s = float(cfg.get("auto_recover_min", 3)) * 60
     cool_s = float(cfg.get("auto_recover_cool_min", 30)) * 60
     slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
@@ -7745,12 +7895,13 @@ def _recover_tick_locked(cfg: dict | None, hosts: list[dict] | None, *, t: float
     live_sources: set[str] = set()
     labels = {}
     fault_checked = 0
+    refused_one = False
     for since, s, restart_enabled, is_fault in cands:
         sid = s["id"]
         label = s["label"] if s.get("mine") else f"{s['holder']}（{sid}）"
         can_restart = restart_enabled and _can_auto_restart(s, boots)
         # 首台已确认停机时，同轮其余可拉起的失联机也进批，无需等下一次全站采集。
-        fast = sid in fast_ids or (bool(batch) and can_restart)
+        fast = sid in fast_ids or ((bool(batch) or refused_one) and can_restart)
         if fault_checked >= FAULT_RECHECK_MAX_PER_TICK:
             break
         if fault_checked and not fast:
@@ -7783,6 +7934,11 @@ def _recover_tick_locked(cfg: dict | None, hosts: list[dict] | None, *, t: float
                 if can_restart:
                     _warn_auth_lost(s, since, err)
                 return out
+            except P.Refused:
+                refused_one = True
+                _mark_recover_checked(sid, now)
+                _cool_recover(sid, now, RECOVER_ERR_COOL_S, i18n.notice("recover_lookup_refused"))
+                continue
             except (P.PlatformError, OSError) as x:
                 err = str(x)
                 _mark_recover_checked(sid, now)
@@ -8356,6 +8512,54 @@ def _grab_release_old_drain(old: dict | None, locked: bool, ovr: R.Override | No
         log(f"抢卡回滚释放 {hid} drain 失败：{exc}")
 
 
+def _retire_recovery_origin(cfg: dict, cli: P.Client, task: dict, now: float) -> bool:
+    """回迁选档前只清理已证实终态、无替代作业且身份未变的原登记。绝不发停机。"""
+    recovery = task.get("recovery") or {}
+    if not recovery.get("live_source"):
+        return True
+    sid = recovery["sid"]
+    slots = FB.slots(cfg)
+    origin = next((s for s in slots if s["id"] == sid), None)
+    if not origin:
+        return True
+    original = recovery.get("original_source") or {}
+    jid = recovery.get("original_job_id")
+    rec = boot().get(sid)
+    if (not jid or not FG.source_matches(original, origin) or _bound_known_id(origin, rec) != (jid, True, None)
+            or not FG.check_source_eligible(cfg, origin)[0] or _is_unresolved_submit(auto_recover_state()["tried"].get(sid))):
+        return False
+    ev, _, active, uncertain = _check_recover_slot(cli, origin, slots, rec, require_complete=True)
+    if active or uncertain or not ev or not ev.identity_ok or ev.state != "terminal" or ev.job_id != jid:
+        return False
+    with C.HOSTS_LOCK:
+        current = F.conf() or cfg
+        src = next((s for s in FB.slots(current) if s["id"] == sid), None)
+        if (not src or not FG.source_matches(original, src) or src["ssh"] != origin["ssh"]
+                or _bound_known_id(src, boot().get(sid)) != (jid, True, None)
+                or not FG.check_source_eligible(current, src)[0]):
+            return False
+        LS.need(i18n.notice("recover_policy"))
+        _mark_off(_host_edits(lambda: now), src, ev.row or {"id": jid}, now)
+        if src.get("mine"):
+            _clear_recover_host(sid)
+    return True
+
+
+def _refresh_recovery_origins(cfg: dict, cli: P.Client, tasks: list[dict], now: float) -> dict:
+    """在本轮配额快照之前释放已停原机。未确认的原池先跳过，其他档位仍可选。"""
+    for task in tasks:
+        if not (task.get("recovery") or {}).get("live_source"):
+            continue
+        try:
+            if _retire_recovery_origin(cfg, cli, task, now):
+                cfg = F.conf() or cfg
+                continue
+        except P.Refused:
+            pass
+        task["_origin_busy"] = True
+    return cfg
+
+
 def _grab_submit_and_handoff(
     r: _Run, cli: P.Client, cfg: dict, task: dict[str, Any], old: dict | None,
     plan: dict[str, Any], *, key: str, account: str | None, wait_s: float, poll: float,
@@ -8372,16 +8576,12 @@ def _grab_submit_and_handoff(
 
     def _on_before_submit() -> None:
         nonlocal sent_local
-        att_id = (task.get("attempt") or {}).get("id") if isinstance(task.get("attempt"), dict) else None
         current = F.conf() or cfg
         recovery = task.get("recovery") or {}
         if recovery.get("live_source") and plan["pool"] == recovery["original_pool"]:
-            slots = FB.slots(current)
-            origin = next((s for s in slots if s["id"] == recovery["sid"]), None)
-            if origin:
-                _, _, active, uncertain = _check_recover_slot(cli, origin, slots, boot().get(origin["id"]))
-                if active or uncertain:
-                    raise _GrabSkipBusy(i18n.notice("recover_active"))
+            if not _retire_recovery_origin(current, cli, task, now_fn()):
+                raise _GrabSkipBusy(i18n.notice("recover_active"))
+            current = F.conf() or current
         if old is not None:
             src = _grab_current_source(current, task, _GrabPauseTask)
             jid, bound, _ = _bound_known_id(src, boot().get(src["id"]))
@@ -8427,11 +8627,12 @@ def _grab_submit_and_handoff(
         nonlocal sent_local
         sent_local = False
         mark_sent(False)
-        FG.update_task(
-            task_id,
-            lambda x: (x.get("attempt") or {}).update(submit_sent=False, refused=True, stage="refused"),
-            now=now_fn(),
-        )
+        def revert(x: dict) -> None:
+            att = x.get("attempt") or {}
+            if att.get("id") == att_id:
+                att.update(submit_sent=False, refused=True, stage="refused")
+
+        FG.update_task(task_id, revert, now=now_fn())
 
     att_id = (task.get("attempt") or {}).get("id") if isinstance(task.get("attempt"), dict) else None
     try:
@@ -9112,28 +9313,54 @@ def _grab_probe_one(cfg: dict, cli: P.Client, rows: list[dict], task: dict, stat
     return result
 
 
+def _grab_owner_guard(now: float, notify_fn: _Notify | None = None) -> list[str]:
+    """两处认领入口共用切主暂停与告警。"""
+    try:
+        switched, affected = FG.check_lease_owner(LS.ident(), now)
+    except FG.GrabCorruptError as exc:
+        log(str(exc))
+        msg = i18n.notice("grab_corrupt")
+        _grab_notify({}, msg, notify_fn=notify_fn)
+        return [msg]
+    if switched:
+        msg = i18n.notice("grab_switch", count=len(affected))
+        log_events([{"kind": "grab", "msg": msg}], now)
+        _grab_notify({}, msg, notify_fn=notify_fn)
+        return [msg]
+
+    return []
+
+
 def _try_grab_before_recover(
     cfg: dict, s: dict, task: dict[str, Any], cli: P.Client, now: float, *,
     start_fn: _Start | None = None, human: Callable[[], None] = lambda: None,
 ) -> bool:
     """源机挂有 waiting 抢卡任务且突然停机时，复用统一逐档探测给目标池 1 次抢卡机会；全无卡/过期则立即返回 False 交还 auto_recover 原池保卡。"""
+    if not LS.primary() or _grab_owner_guard(now):
+        return True  # 本轮也不要再转交原池提交。
     if FG.is_expired(task, now) or now < FG.retry_at(task) or not FG.task_targets(task):
         return False
     st_all = FG.load_state(strict=False)
-    q_usage = FG.grab_quota_usage(cfg)
-    boots = boot()
     cache: dict = {}
     running_att_id: str | None = None
     try:
-        human()
-        raw_rows = cli.pools()
-        rows = raw_rows if isinstance(raw_rows, list) else []
-        matched, _, _, _, auth_lost = _grab_probe_one(cfg, cli, rows, task, st_all, now, boots, q_usage, cache)
-        if rows or cache.get("extra_specs"):
-            FB.merge_pool_rows(rows, now, extra_specs=cache["extra_specs"], extra_ids=cache["extra_ids"])
+        with _platform_slot() as claimed:
+            if not claimed or op().get("active") or not LS.primary():
+                return True
+            cfg = _refresh_recovery_origins(cfg, cli, [task], now)
+            q_usage = FG.grab_quota_usage(cfg)
+            boots = boot()
+            human()
+            raw_rows = cli.pools()
+            rows = raw_rows if isinstance(raw_rows, list) else []
+            matched, _, _, _, auth_lost = _grab_probe_one(cfg, cli, rows, task, st_all, now, boots, q_usage, cache)
+            if LS.primary() and (rows or cache.get("extra_specs")):
+                FB.merge_pool_rows(rows, now, extra_specs=cache["extra_specs"], extra_ids=cache["extra_ids"])
         if auth_lost or matched is None:
             return False
         tpool, spec_id, tier, specs = matched
+        if not LS.primary():
+            return True
         try:
             running_task = FG.mark_running(
                 task["id"], now=now, target_pool=tpool, target_spec=spec_id,
@@ -9178,6 +9405,8 @@ def _grab_tier_local_check(
     tpool = item["pool"]
     tspec = item["spec"] or None
     prefix = f"第{tier}档 {tpool}"
+    if task.get("_origin_busy") and tpool == task["recovery"]["original_pool"]:
+        return None, i18n.notice("recover_active"), True
     if FG.has_pending_cleanup(cfg, tpool, state=st) is not None:
         return None, f"{prefix} 同类池待善后", False
     pid = FB.pool_id_of(tpool, pool_rows=rows)
@@ -9667,18 +9896,8 @@ def _auto_grab_tick_locked(
     now = board_now() if t is None else t
     out: list[str] = []
 
-    try:
-        switched, affected = FG.check_lease_owner(LS.ident(), now)
-    except FG.GrabCorruptError as exc:
-        log(str(exc))
-        msg = i18n.notice("grab_corrupt")
-        _grab_notify({}, msg, notify_fn=notify_fn)
-        return [msg]
-    if switched:
-        msg = i18n.notice("grab_switch", count=len(affected))
-        log_events([{"kind": "grab", "msg": msg}], now)
-        _grab_notify({}, msg, notify_fn=notify_fn)
-        return [msg]
+    if blocked := _grab_owner_guard(now, notify_fn):
+        return blocked
 
     out += _recover_orphaned_grab(now, active_op=cur_op, notify_fn=notify_fn)
 
@@ -9721,6 +9940,7 @@ def _auto_grab_tick_locked(
         poll_settings_rev = int(st.get("settings_rev") or 0)
         next_at = FG.next_check_at(now, st["settings"])
         try:
+            cfg = _refresh_recovery_origins(cfg, cli, ready_cands, now)
             rows = cli.pools()
         except P.AuthError as exc:
             err = str(exc)
@@ -9814,7 +10034,7 @@ def _auto_grab_tick_locked(
 
         FG.edit_state(_save_poll)
 
-    if selected_task is not None and selected_pool is not None and selected_spec is not None:
+    if selected_task is not None and selected_pool is not None and selected_spec is not None and LS.primary():
         _grab_launch_selected(
             cfg, selected_task, selected_pool, selected_spec, selected_tier, selected_specs_list,
             rows if isinstance(rows, list) else [],
@@ -10118,7 +10338,8 @@ def view(cfg: dict | None = None, *, hosts: list[dict] | None = None, t: float |
                   "skip": ar["skip"], "tried": ar["tried"], "grace_stop": ar["grace_stop"], "blocked": blocked}
     rec = auto_recover_state()
     tried_view = {
-        sid: ({**tr, "hard_tripped": _is_submit_hard_tripped(tr)} if isinstance(tr, dict) else tr)
+        sid: ({**tr, **({"target_job": tr["job_name"]} if "job_name" in tr else {}),
+               "hard_tripped": _is_submit_hard_tripped(tr)} if isinstance(tr, dict) else tr)
         for sid, tr in rec["tried"].items()
     }
     auto_recover = {**recover_view(cfg, t=now), "down_min": (cfg or {}).get("auto_recover_min", 3),
