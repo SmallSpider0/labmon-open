@@ -458,7 +458,9 @@ function topline() {
   const feedback = offBadge(OFFLINE, t("member.page_offline_at", {at: tsNear(NOW)})) || (BUSY ? `<span class="sm mut">${esc(t("member.page_collecting"))}</span>` : "");
   const s = `<div class="top">${EMBED ? meta : `${title}${actions}<div class="project-meta">${update} ${meta}</div>
     <div class="project-feedback" role="status">${feedback}</div>`}</div>`;
-  return s + alertBox(D.alerts, SS.get("agal", false), {itemSuffix: pageAlertLogTailBtn}) + platformFaultNotes(D.hosts);
+  return s + alertBox(D.alerts, SS.get("agal", false), {itemSuffix: pageAlertSuffix})
+    + (ACK_NW_ERR ? `<div class="rn-err al-ack-err" role="alert">${esc(ACK_NW_ERR)}</div>` : "")
+    + platformFaultNotes(D.hosts);
 }
 
 // 判定当前登录浏览器用户是否为本项目主人（优先 D.owner 大小写无关匹配，其次普通用户 ME.own；管理员巡检无 owner 字段的快照保守返回 false）。
@@ -1114,6 +1116,27 @@ function pageJobLogTailBtn(j, l = null, opts = {}) {
     root: lane.root || j.root || "",
     artifact_dir: j.artifact_dir || "",
   }, opts);
+}
+function pageAlertSuffix(a) {
+  return [pageAlertLogTailBtn(a), ackNoWorkBtnHtml(D?.id || "", a)].filter(Boolean).join(" ");
+}
+let ACK_NW_ERR = "";
+async function ackNoWorkClick(btn) {
+  const pid = btn?.dataset?.pid || D?.id || "", key = btn?.dataset?.key || "";
+  if (!pid || !key || btn.disabled) return;
+  btn.disabled = true;
+  ACK_NW_ERR = "";
+  try {
+    await ackNoWorkRequest(pid, key);
+    if (Array.isArray(D?.alerts)) D.alerts = D.alerts.filter(a => !(a && a.key === key));
+    etagClear("snapshot.json");
+    rerender();
+    poll();
+  } catch (e) {
+    btn.disabled = false;
+    ACK_NW_ERR = e?.message || String(e);
+    rerender();
+  }
 }
 // 项目页顶部告警项关联具体任务时附直达日志图标按钮（失败 / 无进度 / 日志静默 / 核验告警，#1303）
 // 严格按 start_ts、attempt_id、laneId 与告警消息中的车道/重试目标消歧；候选不唯一时绝不盲选第一个。
@@ -2998,9 +3021,10 @@ document.addEventListener("click", e => {
     return;
   }
   if (FMENU && !e.target.closest?.(".fmw")) closeFilterMenu(false);
-  const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-gid],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-tlkey],[data-gsq],rect.j");
+  const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-gid],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-ack-nw],[data-tlkey],[data-gsq],rect.j");
   if (!t) { if (e.target.closest?.("#tlbox")) depHover(null); return; }      // 点时间线空白处：取消依赖高亮（触屏）
-  if (t.matches("[data-gsq]")) { e.preventDefault(); gsqClick(t.dataset.gsq); }      // 不让外面的 <details> 自己开合
+  if (t.matches("[data-ack-nw]")) { ackNoWorkClick(t); return; }
+  else if (t.matches("[data-gsq]")) { e.preventDefault(); gsqClick(t.dataset.gsq); }      // 不让外面的 <details> 自己开合
   else if (t.matches("[data-gid]")) selectGroupFilter(t.dataset.gid);
   else if (t.matches("[data-now]")) collectNow();
   else if (t.matches("[data-pool-jump]")) {

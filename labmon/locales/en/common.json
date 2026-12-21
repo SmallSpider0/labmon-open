@@ -446,6 +446,7 @@
   "btag_no_time": "No deadline",
   "btag_prefix": "Borrowing",
   "no_work": "Idle (no jobs)",
+  "no_work_ack": "Got it",
   "no_work_tip": "No queued or active jobs since {ts}. Not holding GPUs; add jobs to resume. Host alerts are silenced for this project while idle.",
   "wait_gone": "No wait",
   "wait_gone_tip": "No active labmon wait session (last seen {ts}). Normal runs stay quiet; completion and errors still push.",

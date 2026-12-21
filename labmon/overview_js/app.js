@@ -1075,6 +1075,8 @@ document.addEventListener("click", e => {
   const ps = e.target.closest?.("button[data-pop-seg]");
   if (ps && POP?.draft && !ps.disabled) { POP.draft[ps.dataset.popSeg] = ps.dataset.val; return render(false); }
   if (e.target.closest?.("[data-alexp]")) { AL_EXP = !AL_EXP; return render(false); }
+  const ackNw = e.target.closest?.("[data-ack-nw]");
+  if (ackNw) { if (!ackNw.disabled) ackNoWorkClick(ackNw); return; }
   const hpin = e.target.closest?.("button[data-hpin]");
   if (hpin) { e.preventDefault(); e.stopPropagation(); return toggleHomePin(hpin.dataset.hpin, hpin.dataset.pinId); }
   const hcm = e.target.closest?.("button[data-hcm]");
@@ -1302,6 +1304,35 @@ async function poll(signal, grabOnly = false) {
   if (typeof colabSyncInvitationsFromSnap === "function") colabSyncInvitationsFromSnap(colabInvCnt);
   const annChanged = JSON.stringify([D.announcements ?? null, D.announcements_all ?? null]) !== annSnap;
   if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.colab_pools ?? null) !== colabPools || invChanged || JSON.stringify(D.avatars ?? null) !== avatars || JSON.stringify(D.reports_summary ?? null) !== repSum || annChanged || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
+}
+async function ackNoWorkClick(btn) {
+  const pid = btn?.dataset?.pid || "", key = btn?.dataset?.key || "";
+  if (!pid || !key || btn.disabled) return;
+  btn.disabled = true;
+  ACK_NW_ERR = "";
+  try {
+    await ackNoWorkRequest(pid, key);
+    for (const p of D.projects || []) {
+      if (p.id !== pid) continue;
+      const items = Array.isArray(p.alert_items) ? p.alert_items : [];
+      const msgs = Array.isArray(p.alert_msgs) ? p.alert_msgs : [];
+      const idx = items.findIndex((it, i) => it && it.key === key && msgs[i] === it.msg);
+      if (idx >= 0) {
+        p.alert_items = items.filter((_, i) => i !== idx);
+        p.alert_msgs = msgs.filter((_, i) => i !== idx);
+        p.alerts = Math.max(0, (p.alerts || 0) - 1);
+      } else {
+        p.alert_items = items.filter(it => !(it && it.key === key));
+      }
+    }
+    etagClear("overview.json");
+    render(false);
+    poll();
+  } catch (e) {
+    btn.disabled = false;
+    ACK_NW_ERR = e?.message || String(e);
+    render(false);
+  }
 }
 // fresh：刚改了配置或状态（保活守护、共享盘归属、预备续租），跳过两次立即采集的最短间隔，免得拿回改之前的快照
 async function collectNow(fresh) {

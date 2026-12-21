@@ -1056,6 +1056,44 @@ class ServeOwnMatrixTest(MediumTest):
                 resp.read()
                 self.assertEqual(resp.status, want, (method, path))
 
+    def test_ack_no_work_permissions_csrf_standby_and_snapshot_sync(self) -> None:
+        from labmon import lease as LS
+        from labmon import waits as WT
+        nw_key = "no_work:1793600000"
+        out = PJ.out_dir("p-alice")
+        sf = WT.state_file(out)
+        sf.parent.mkdir(parents=True, exist_ok=True)
+        sf.write_text(json.dumps({
+            "reported": [], "last": {}, "wait_t": 1793590000.0,
+            "pending_no_work": {"key": nw_key, "since": 1793600000.0, "msg": "跑空"},
+            "escalated_pushed": {nw_key: 1793600100.0},
+        }), encoding="utf-8")
+        alert_obj = {"key": nw_key, "to": "both", "msg": "跑空", "page": "已跑完未挂", "wait_escalated": True}
+        (out / "snapshot.json").write_text(json.dumps({"generated": 1793600200.0, "hosts": [], "lanes": [], "alerts": [alert_obj]}), encoding="utf-8")
+        glob_path = state_dir() / "snapshot.json"
+        glob_snap = json.loads(glob_path.read_text(encoding="utf-8"))
+        glob_snap["projects"] = [{"id": "p-alice", "title": "Alice", **S._project_alert_summary([alert_obj])}]
+        glob_path.write_text(json.dumps(glob_snap), encoding="utf-8")
+        path = "/api/project/p-alice/ack-no-work"
+        st401, _, _ = _post_json(self.lan_port, path, {"key": nw_key})
+        st415, _, _ = _http_req(self.lan_port, path, method="POST", tok=self.toks["alice"], body=b"{}")
+        st_csrf, _, _ = _post_json(self.lan_port, path, {"key": nw_key}, tok=self.toks["alice"], headers={"Sec-Fetch-Site": "cross-site"})
+        st_bob, _, _ = _post_json(self.lan_port, path, {"key": nw_key}, tok=self.toks["bob"])
+        st_404, _, _ = _post_json(self.lan_port, "/api/project/no-such-proj/ack-no-work", {"key": nw_key}, tok=self.toks["admin"])
+        st_400, _, _ = _post_json(self.lan_port, path, {"key": "failed:j1"}, tok=self.toks["alice"])
+        self.assertEqual((st401, st415, st_csrf, st_bob, st_404, st_400), (401, 415, 403, 403, 404, 400))
+        with mock.patch.object(LS, "primary", return_value=False):
+            st_sb, _, raw_sb = _post_json(self.lan_port, path, {"key": nw_key}, tok=self.toks["alice"])
+        self.assertEqual((st_sb, json.loads(raw_sb).get("standby")), (409, True))
+        st_ok, _, raw_ok = _post_json(self.lan_port, path, {"key": nw_key}, tok=self.toks["alice"])
+        self.assertEqual((st_ok, json.loads(raw_ok)), (200, {"ok": True, "key": nw_key}))
+        self.assertEqual(json.loads((out / "snapshot.json").read_text(encoding="utf-8"))["alerts"], [])
+        gs_after = json.loads(glob_path.read_text(encoding="utf-8"))["projects"][0]
+        self.assertEqual((gs_after["alerts"], gs_after["alert_msgs"]), (0, []))
+        self.assertNotIn("alert_items", gs_after)
+        st_adm, _, raw_adm = _post_json(self.lan_port, path, {"key": nw_key}, tok=self.toks["admin"])
+        self.assertEqual((st_adm, json.loads(raw_adm)), (200, {"ok": True, "key": nw_key}))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -161,7 +161,7 @@ from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts
 from .records import (NotifyQuota, RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       events_sig, log_events, project_host_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
 from .service import log, notify, rotate_log
-from .state import cached_json, file_sig, snapshot, state_dir
+from .state import _lock as _state_lock, cached_json, file_sig, load_json, save_json, snapshot, state_dir
 from . import store as DB
 from .store import usage_sig
 from .util import now as _now
@@ -901,6 +901,15 @@ def _project_alert_summary(alerts: list[dict]) -> dict:
     visible = [a for a in public if not C.is_host_link_down(a)]
     visible.sort(key=lambda a: not a["key"].startswith("no_work:"))
     summary: dict = {"alerts": len(public), "alert_msgs": C.user_alerts(visible)[:8]}
+    if any(str(a.get("key") or "").startswith("no_work:") and a.get("wait_escalated") is True for a in visible):
+        summary["alert_items"] = [
+            {
+                "key": str(a.get("key") or ""),
+                "msg": a.get("page") or a["msg"],
+                **({"wait_escalated": True} if a.get("wait_escalated") is True else {}),
+            }
+            for a in visible[:8]
+        ]
     if private:
         summary["pool_alerts"] = {pool: (len(items), C.user_alerts(items)[:8]) for pool, items in private.items()}
     return summary
@@ -4785,6 +4794,55 @@ class Handler(BaseHTTPRequestHandler):
         if not delivered:
             send_resp(r)
 
+    def _sync_acked_no_work_overview(self, pid: str, out_dir: Path) -> None:
+        """确认收起 no_work:* 提醒后即时同步全局快照中对应项目的告警摘要并失效响应缓存。"""
+        proj_snap = load_json(out_dir / "snapshot.json", None)
+        glob_path = state_dir() / "snapshot.json"
+        if isinstance(proj_snap, dict) and isinstance(proj_snap.get("alerts"), list) and glob_path.is_file():
+            summary = _project_alert_summary(proj_snap["alerts"])
+            with _state_lock(glob_path):
+                glob_snap = load_json(glob_path, None)
+                projs = glob_snap.get("projects") if isinstance(glob_snap, dict) else None
+                if isinstance(glob_snap, dict) and isinstance(projs, list):
+                    changed = False
+                    for entry in projs:
+                        if isinstance(entry, dict) and entry.get("id") == pid:
+                            entry.pop("alert_items", None)
+                            entry.pop("pool_alerts", None)
+                            entry.update(summary)
+                            changed = True
+                    if changed:
+                        save_json(glob_path, glob_snap)
+        with _RESP_CACHE_LOCK:
+            _OVERVIEW_CACHE.clear()
+            _HTML_CACHE.clear()
+            _PROJ_SNAP_CACHE.clear()
+
+    def _api_project_ack_no_work(self, act: str, body: dict, who: U.Ident) -> None:
+        LS.need("确认完工提醒")
+        m = PROJECT_ACK_NO_WORK_PATH.fullmatch("/api/" + act)
+        if not m:
+            return self._json(404, {"error": f"不认识的动作 {act}"})
+        pid = unquote(m[1])
+        PJ.require(pid)
+        self.guard()
+        raw_key = body.get("key")
+        if raw_key is not None and not isinstance(raw_key, str):
+            raise U.Denied(400, "key 必须是字符串")
+        proj = self.board.projects.get(pid)
+        out_dir = proj.out if proj is not None else PJ.out_dir(pid)
+        try:
+            acked_key = WT.ack_pending_no_work(pid, out_dir, raw_key or "", who=who.name)
+        except ValueError as x:
+            raise U.Denied(400, str(x)) from x
+        if acked_key:
+            self._sync_acked_no_work_overview(pid, out_dir)
+            self.board.overview.wake.set()
+            if proj is not None:
+                proj.wake.set()
+            log(f"项目：{who.name} 确认了 {pid} 的完工提醒（{acked_key}）")
+        return self._json(200, {"ok": True, "key": acked_key})
+
     def _api_project_check(self, act: str, body: dict, who: U.Ident) -> None:
         m = PROJECT_CHECK_PATH.fullmatch("/api/" + act)
         if not m:
@@ -5610,6 +5668,7 @@ def live_snapshot() -> dict:
 PROJECT_CONFIG_PATH = re.compile(r"/api/project/([^/]+)/config")
 PROJECT_READ_PATH = re.compile(r"/api/project/([^/]+)/(status|disk|records)")   # 实验会话的只读命令（#52）：labmon status、disk、records
 PROJECT_CHECK_PATH = re.compile(r"/api/project/([^/]+)/check")                  # 项目配置体检（#162）：POST
+PROJECT_ACK_NO_WORK_PATH = re.compile(r"/api/project/([^/]+)/ack-no-work")      # 确认收起已升级的 no_work:* 完工提醒：POST
 EXT_HOST_PATH = re.compile(r"/api/hosts/external/([^/]+)")                      # 外部主机改/删（#114）：PUT / DELETE
 EXT_HOST_ACT = re.compile(r"/api/hosts/external/([^/]+)/(test|key|token)")      # 外部主机测试/密钥/Agent令牌（#114、#402）：POST
 EPHEMERAL_STOP_PATH = re.compile(r"/api/ephemeral/([^/]+)/stop")                # 临时主机心跳单向远程安全停止（#288）：POST
@@ -5839,6 +5898,7 @@ ROUTES = [
     _R("POST", r"/api/wait", "project", own="wait", handler="_api_wait"),                                 # labmon wait 的长轮询（waits.wait）
     _R("POST", r"/api/project/init", "project", own="init", handler="_api_project_init"),
     _R("POST", PROJECT_CHECK_PATH.pattern, "project", own="new", handler="_api_project_check"),
+    _R("POST", PROJECT_ACK_NO_WORK_PATH.pattern, "project", own="path", handler="_api_project_ack_no_work"),
     _R("GET", r"/api/projects", "read", handler="_get_api_projects"),
     _R("GET", r"/api/hosts", "read", handler="_get_api_hosts"),                                  # 普通用户只列这人能用的（Handler._get_api_hosts）
     _R("POST", r"/api/fleet/manage", "project", own="fleet_manage", handler="_api_fleet_manage"),   # 组员服务器一键切换接入调度 / 仅监控（#224）

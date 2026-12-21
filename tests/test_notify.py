@@ -2252,6 +2252,52 @@ class EncryptedAuditTest(_AuditFixture, LargeTest):
         self.assertEqual((sess_muted.get("reason_code"), sess_muted.get("reason_cat"), sess_muted.get("by_user"), sess_muted.get("project")),
                          ("cat_disabled", "session_action", "amy", "proj-a"))
 
+    def test_ack_pending_no_work_no_rebound_and_new_batch(self):
+        """#1526：ack_pending_no_work 清账与快照、不改 wait_t/holder，24h 内不反弹，新批次新时间戳仍正常提醒。"""
+        from labmon import collect as C
+        from labmon import deploy as DP
+        from labmon import serve as SV
+        from labmon import waits as WT
+        self.PJ.put_config("p-ack", 'title = "确认测试"\nid = "p-ack"\n', {}, None, owner="amy", by="test", ops=True)
+        out = self.PJ.out_dir("p-ack")
+        now = 400000.0
+        sf = WT.state_file(out)
+        sf.parent.mkdir(parents=True, exist_ok=True)
+        holder = {"s": "sess-1", "a": "amy", "t0": now - 3600, "t": now - 3600}
+        sf.write_text(json.dumps({"reported": [], "last": {}, "t": now - 3600, "wait_t": now - 3600, "holder": holder}))
+        nw1 = f"no_work:{round(now - 30)}"
+        nw2 = f"no_work:{round(now + 1800)}"
+        with mock.patch.dict(DP.RUNNING, {"started": 1000.0}), mock.patch.object(SV, "notify", return_value=threading.Thread()):
+            p = SV.Project("p-ack")
+            s1 = {"lanes": [], "jobs": [], "no_work_since": now - 30, "alerts": [C.alert(nw1, "agent", "跑空 1")]}
+            C._wait_gone({"id": "p-ack"}, s1, out, now)
+            self.assertEqual(p.push_owner(s1["alerts"], t=now), [C.NO_WORK_UNATTACHED_PAGE])
+            (out / "snapshot.json").write_text(json.dumps(s1))
+            pi1 = SV.Overview([p]).proj_info()[0]
+            self.assertEqual(pi1["alert_items"], [{"key": nw1, "msg": C.NO_WORK_UNATTACHED_PAGE, "wait_escalated": True}])
+            with self.assertRaises(ValueError):
+                WT.ack_pending_no_work("p-ack", out, "failed:j1", who="amy", t=now + 10)
+            self.assertEqual(WT.ack_pending_no_work("p-ack", out, "", who="amy", t=now + 10), nw1)
+            st = json.loads(sf.read_text())
+            self.assertNotIn("pending_no_work", st)
+            self.assertNotIn("escalated_pushed", st)
+            self.assertIn(nw1, st["reported"])
+            self.assertEqual((st["wait_t"], st["holder"]), (now - 3600, holder))
+            self.assertEqual(json.loads((out / "snapshot.json").read_text())["alerts"], [])
+            # 同一次 nw1 在 24h 内（含 7h 后超出 REWAKE_S）下一轮 _no_work + _wait_gone 不反弹、不重推
+            for dt in (60, 7 * 3600):
+                st_r = {}
+                s_r = {"lanes": [], "jobs": [], "alerts": []}
+                C._no_work({"id": "p-ack"}, s_r, {"hosts": []}, now - 30, now + dt, state=st_r)
+                C._wait_gone({"id": "p-ack"}, s_r, out, now + dt)
+                self.assertFalse(any(a.get("wait_escalated") for a in s_r["alerts"]))
+                self.assertEqual(p.push_owner(s_r["alerts"], t=now + dt), [])
+            # 新一批任务跑空产生新时间戳 nw2，仍正常升级并提醒
+            s2 = {"lanes": [], "jobs": [], "no_work_since": now + 1800, "alerts": [C.alert(nw2, "agent", "跑空 2")]}
+            C._wait_gone({"id": "p-ack"}, s2, out, now + 1860)
+            self.assertTrue(s2["alerts"][0].get("wait_escalated"))
+            self.assertEqual(p.push_owner(s2["alerts"], t=now + 1860), [C.NO_WORK_UNATTACHED_PAGE])
+
 
 if __name__ == "__main__":
     unittest.main()

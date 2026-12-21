@@ -311,6 +311,81 @@ def sync_collect_state(
     return st, active
 
 
+def ack_pending_no_work(
+    pid: str,
+    out: Path,
+    key: str = "",
+    *,
+    who: str = "",
+    t: float | None = None,
+) -> str:
+    """用户一键确认收起已升级的 no_work:* 完工提醒（唯一实现）。
+
+    在登记锁内：
+    - 仅接受 no_work:* 前缀（空串时自动匹配当前 pending_no_work.key 或 snapshot.json 中已升级的 no_work:*）；
+    - 清除 pending_no_work、escalated_pushed（及 escalated_blocked）中的对应 key；
+    - 登记进 reported 与 last（保证同一 key 在后续采集里 alert_delivered 为真不反弹，且不触碰 wait_t / holder）；
+    - 同步从 out/snapshot.json 的 alerts 中剔除该条告警以便前端刷新立刻不见。
+    返回实际确认的 key（空串表示无待确认项）。"""
+    del pid, who
+    req_key = (key or "").strip()
+    if req_key and not req_key.startswith("no_work:"):
+        raise ValueError("仅支持确认 no_work:* 完工提醒")
+    t = util.now() if t is None else t
+    sf = state_file(out)
+    snap_path = out / "snapshot.json"
+    with PJ._reg_locked():
+        st = load_json_strict(sf, {})
+        snap = load_json_strict(snap_path, None) if snap_path.is_file() else None
+        acked_key = req_key
+        if not acked_key:
+            pnw = st.get("pending_no_work")
+            pnw_key = str(pnw.get("key") or "") if isinstance(pnw, dict) else ""
+            if pnw_key.startswith("no_work:"):
+                acked_key = pnw_key
+            elif isinstance(snap, dict):
+                for a in snap.get("alerts") or ():
+                    if (
+                        isinstance(a, dict)
+                        and str(a.get("key") or "").startswith("no_work:")
+                        and a.get("wait_escalated") is True
+                    ):
+                        acked_key = str(a["key"])
+                        break
+        if not acked_key:
+            return ""
+        pnw = st.get("pending_no_work")
+        if not req_key or not isinstance(pnw, dict) or pnw.get("key") == acked_key:
+            st.pop("pending_no_work", None)
+        esc = st.get("escalated_pushed")
+        if isinstance(esc, dict):
+            esc.pop(acked_key, None)
+            if not esc:
+                st.pop("escalated_pushed", None)
+        blk = st.get("escalated_blocked")
+        if isinstance(blk, list) and acked_key in blk:
+            left = [k for k in blk if k != acked_key]
+            if left:
+                st["escalated_blocked"] = left
+            else:
+                st.pop("escalated_blocked", None)
+        rep = set(st.get("reported", []))
+        rep.add(acked_key)
+        st["reported"] = sorted(rep)
+        last = {
+            k: v for k, v in (st.get("last") or {}).items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and t - float(v) < REWAKE_S
+        }
+        last[acked_key] = float(t)
+        st["last"] = last
+        save_json(sf, st)
+        if isinstance(snap, dict) and isinstance(snap.get("alerts"), list):
+            kept = [a for a in snap["alerts"] if not (isinstance(a, dict) and a.get("key") == acked_key)]
+            if len(kept) != len(snap["alerts"]):
+                save_json(snap_path, {**snap, "alerts": kept})
+    return acked_key
+
+
 def load_escalated_pushed(st: Mapping[str, Any], t: float, keep_s: float) -> dict[str, float]:
     """读取 wait_state.json 中仍在 keep_s（PUSH_AGAIN_S）内已受理的升级与任务租期告警 {key: ts}（#1146）。"""
     raw = st.get("escalated_pushed")
