@@ -39,6 +39,7 @@ class StartTest(LargeTest):
                 # ka.sh 同一条连接写进去（#105）：内容换成固定的一句，不依赖本地 main 上有没有它（PR 合并前 CI 的 main 还没有）
                 with mock.patch.object(workerctl, "committed", lambda name: sent.append((name, real(name) if name == "labmon_worker.py" else "#!/bin/sh\n# 假 ka.sh\n"))
                                        or sent[-1][1]), \
+                        mock.patch.object(workerctl, "START_WAIT_S", 1), \
                         mock.patch.object(workerctl, "START_CHECK_S", 0.3):      # 假 python 的 run 立刻退出，不用等 3 秒
                     rc, out = workerctl.run_out("start", "here", [])
             self.assertEqual(rc, 3)
@@ -54,7 +55,7 @@ class StartTest(LargeTest):
                 if rel.startswith("worker/"):
                     self.assertEqual((d / "alice" / "labmon" / rel).read_text(), body)
 
-    def _handoff(self, d: Path, run_sh: str, *, check_s: float, wait_s: int) -> tuple[int, str, int]:
+    def _handoff(self, d: Path, run_sh: str, *, check_s: float, wait_s: int, first=False) -> tuple[int, str, int]:
         """#686：--replace 交接的假环境。旧 worker 是一个活着的 sleep，PID 写在 worker.pid；假 python 的 ls 按 pid 文件里的进程在不在报，
         run 在后台跑 run_sh（$0 是 pid 文件、$1 是 worker.log）。返回 (退出码, 输出, 旧 PID)，后台进程在用例结束时收掉。"""
         import base64
@@ -68,7 +69,10 @@ class StartTest(LargeTest):
         log.write_text("worker 启动 PID=1\n")
         old = subprocess.Popen(["sleep", "60"])
         self.addCleanup(lambda: (old.kill(), old.wait()))
-        pidf.write_text(str(old.pid))
+        if first:
+            run_sh = f"pid={old.pid}; {run_sh}"  # 延迟登记活进程，仍由用例清理
+        else:
+            pidf.write_text(str(old.pid))
 
         def kill_new():
             p = pidf.read_text().strip() if pidf.exists() else ""
@@ -101,6 +105,14 @@ class StartTest(LargeTest):
                 mock.patch.object(workerctl, "START_WAIT_S", wait_s):
             rc, out = workerctl.run_out("start", "here", [])
         return rc, out, old.pid
+
+    def test_first_start_delayed_pid(self):
+        no_git_env(self)
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, _ = self._handoff(Path(td).resolve(), 'sleep 4; echo "$pid" > "$0"',
+                                       check_s=3, wait_s=10, first=True)
+            self.assertEqual(rc, 0, out)
+            self.assertRegex(out, r"worker：运行中 PID \d+")
 
     def test_replace_handoff_gap_is_not_failure(self):
         """#686：--replace 时旧 worker 做完这一轮才退出、删掉 pid 文件，新 worker 等它消失后才写自己的 PID；
@@ -253,6 +265,7 @@ class CommittedTest(LargeTest):
             with mock.patch.object(workerctl, "HERE", pkg), \
                     mock.patch.object(workerctl, "host_conf", return_value=h), \
                     mock.patch.object(workerctl.LS, "need"), \
+                    mock.patch.object(workerctl, "START_WAIT_S", 1), \
                     mock.patch.object(workerctl, "START_CHECK_S", 0.05), \
                     mock.patch.object(workerctl, "ssh", lambda hh, cmd, stdin="", timeout=None: (ssh_calls.append(cmd), real_ssh(hh, cmd, stdin, timeout))[1]):
                 rc, out = workerctl.run_out("start", "here", [])
@@ -328,6 +341,7 @@ class CommittedTest(LargeTest):
             h_old = {"id": "here", "worker_home": str(wh_old), "python": str(py_old), "shared": []}
             with mock.patch.object(workerctl, "host_conf", return_value=h_old), \
                     mock.patch.object(workerctl.LS, "need"), \
+                    mock.patch.object(workerctl, "START_WAIT_S", 1), \
                     mock.patch.object(workerctl, "START_CHECK_S", 0.05), \
                     mock.patch.object(workerctl, "worker_bundle", return_value=("", [])):
                 rc, out = workerctl.run_out("start", "here", [], deploy="if_missing")
@@ -359,6 +373,7 @@ class CommittedTest(LargeTest):
         h_new = {"id": "here", "worker_home": str(wh_new), "python": str(py_new), "shared": []}
         with mock.patch.object(workerctl, "host_conf", return_value=h_new), \
                 mock.patch.object(workerctl.LS, "need"), \
+                mock.patch.object(workerctl, "START_WAIT_S", 1), \
                 mock.patch.object(workerctl, "START_CHECK_S", 0.05), \
                 mock.patch.object(workerctl, "worker_bundle", return_value=("", [])):
             rc2, out2 = workerctl.run_out("start", "here", [], deploy="if_missing")
