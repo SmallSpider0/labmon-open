@@ -1221,17 +1221,18 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     const driveSetupCmd = poolRoot
       ? `labmon colab drive-setup --pool ${pid} --pool-root ${poolRoot} --json`
       : `labmon colab drive-setup --pool ${pid} --json`;
+    const cliReady = opts?.cliReady === true;
     const isSyncOnly = !!opts?.shareReady && !opts?.autoSyncReady;
     const isUpgrade = !!opts?.upgradeRequired;
     const goalKey = isUpgrade ? "ai_ds_goal_upgrade" : isSyncOnly ? "ai_ds_goal_sync" : "ai_ds_goal_default";
-    const step2Key = isSyncOnly ? "ai_ds_step2_sync" : "ai_ds_step2_full";
-    const step3Key = isUpgrade ? "ai_ds_step3_upgrade" : isSyncOnly ? "ai_ds_step3_sync" : "ai_ds_step3_default";
+    const actKey = isUpgrade ? "ai_ds_act_upgrade" : isSyncOnly ? "ai_ds_act_sync" : "ai_ds_act_default";
+    const cliLine = cliReady
+      ? gt("ai_ds_step2_ready", {pid})
+      : gt("ai_ds_step2_missing", {pid, caPart});
     return [
       gt(goalKey, {pid, labelPart, urlPart}),
-      "",
-      gt("ai_ds_step1", {pid}),
-      gt(step2Key, {driveSetupCmd, qaHint}),
-      gt(step3Key, {pid, driveSetupCmd, rootShow}),
+      cliLine,
+      gt(actKey, {pid, driveSetupCmd, rootShow}),
       gt("ai_ds_step4"),
     ].join("\n");
   }
@@ -1241,18 +1242,19 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     const label = String(opts?.poolLabel || "").trim();
     const labelPart = label && label !== pid ? gt("ai_label_part", {label}) : "";
     const poolRoot = String(opts?.poolRoot || "").trim();
-    const rootShow = poolRoot || "labmon_pool";
     const driveSetupCmd = poolRoot
       ? `labmon colab drive-setup --pool ${pid} --pool-root ${poolRoot} --json`
       : `labmon colab drive-setup --pool ${pid} --json`;
+    const cliReady = opts?.cliReady === true;
+    const cliLine = cliReady
+      ? gt("ai_colab_cli_ready")
+      : gt("ai_colab_cli_missing", {caPart});
     return [
       gt("ai_colab_goal", {urlPart, pid, labelPart}),
-      "",
-      gt("ai_colab_step1", {caPart}),
-      gt("ai_colab_step2"),
-      gt("ai_colab_step3", {driveSetupCmd, pid, qaHint}),
-      gt("ai_colab_step4", {pid}),
-      gt("ai_colab_step5", {pid, rootShow}),
+      cliLine,
+      gt("ai_colab_steps", {driveSetupCmd, pid}),
+      gt("ai_colab_verify", {pid}),
+      gt("ai_colab_sec"),
     ].join("\n");
   }
 
@@ -1264,18 +1266,18 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     const poolRoot = String(opts?.poolRoot || "").trim();
     const hasDrive = typeof opts?.hasDrive === "boolean" ? opts.hasDrive : !!poolRoot;
     const rootShow = poolRoot || "labmon_pool";
-    const steps = [
-      gt("ai_cm_step1", {caPart}),
-      gt("ai_cm_step2", {pid}),
-      gt("ai_cm_step3", {pid, projectScope}),
-      gt(hasDrive || opts?.driveShareReady || opts?.autoSyncReady ? "ai_cm_step4_drive" : "ai_cm_step4_nodrive", {rootShow, member}),
-    ];
+    const cliReady = opts?.cliReady === true;
+    const driveHint = hasDrive || opts?.driveShareReady || opts?.autoSyncReady
+      ? gt("ai_cm_drive_on", {rootShow, member})
+      : gt("ai_cm_drive_off");
+    const cliLine = cliReady
+      ? gt("ai_cm_cli_ready")
+      : gt("ai_cm_cli_missing", {caPart});
     return [
-      gt("ai_cm_goal", {pid, labelPart, urlPart}),
-      "",
-      gt("ai_cm_boundary"),
-      "",
-      ...steps.map((s, i) => `${i + 1}. ${s}`),
+      gt("ai_cm_goal", {pid, labelPart, urlPart: cliReady ? "" : urlPart}),
+      gt("ai_cm_work", {driveHint}),
+      cliLine,
+      gt("ai_cm_sec"),
     ].join("\n");
   }
 

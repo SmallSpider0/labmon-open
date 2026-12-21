@@ -1712,12 +1712,15 @@ module.exports = function register(ctx) {
     has(hOff, "labmon colab host token --pool colab:boss --save");
     has(hOff, "labmon colab host install --pool colab:boss");
     has(hOff, "labmon colab host status --pool colab:boss");
-    has(hOff, "切单/释卡前要求确认 Google Drive 同步完成", "池主提示词应明确池端收尾同步保护开关");
-    has(hOff, "POST /api/colab/pools/colab:boss/config", "池主提示词应给出真实池配置接口");
-    has(hOff, "labmon colab drive push-out", "池主提示词应明确实验侧实际产物上传与同步确认");
-    has(hOff, "--out-dir", "池主提示词应显式传入租约 --out-dir");
-    has(hOff, "--log", "池主提示词应显式传入真实日志 --log");
-    has(hOff, "LABMON_OUT_DIR", "池主提示词应说明统一池 LABMON_OUT_DIR 目录布局");
+    has(hOff, 'data-colab-cli-note="1"', "未连接 CLI 时池主上手清单应展示轻提示");
+    const offOwnerPrompt = run(COff, 'colabOwnerOnboardPrompt("colab:boss", D.colab_pools[0])');
+    ok(offOwnerPrompt.split("\n").length <= 5, "池主提示词应精简为 ≤ 5 行");
+    has(offOwnerPrompt, "colab.md", "池主提示词应回指 colab.md");
+    ok(!offOwnerPrompt.includes("labmon colab drive push-out") && !offOwnerPrompt.includes("LABMON_OUT_DIR") && !offOwnerPrompt.includes("切单/释卡前要求确认 Google Drive 同步完成"),
+      "应急 push-out、目录布局与开关配置细节应收回 colab.md");
+    const COffTok = mkCtx(ovSrc, structuredClone(offSnap), {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: {...bossMe, tokens: [{id: "t1", name: "cli", scopes: ["admin"], until: null}]}});
+    COffTok.RR = RR;
+    ok(!page(COffTok, "#/colab").includes('data-colab-cli-note="1"'), "池主已有未过期 CLI 令牌时不应显示未连 CLI 提示");
     ok(!hOff.includes("lmcp_") && !hOff.includes("Bearer "), "池主 AI 引导卡绝不可含明文令牌");
     ok(hOff.indexOf('data-colab-onboard="colab:boss"') < hOff.indexOf('class="pool-ws-grid"'), "引导卡应位于主工作区网格上方，不破坏 54:46 双栏与 4 Tab 高度");
 
@@ -1763,10 +1766,51 @@ module.exports = function register(ctx) {
     const memPrompt = run(CMem, 'colabMemberOnboardPrompt(D.colab_pools[0])');
     ok(!memPrompt.includes("无需 Google 账号"), "成员提示词不应再含过时「无需 Google 账号」说法");
     has(memPrompt, "labmon colab pools --json", "成员提示词应引导 AI 自动发现共享目录");
-    has(memPrompt, "无需启动本机供给端", "成员提示词应明确无需启动本机供给端");
+    has(memPrompt, "启动本机供给端", "成员提示词应明确无需启动本机供给端");
     has(memPrompt, "users/amy/projects/<proj>/", "启用 Drive 同步的共享池成员提示词应附带双层目录说明");
     has(memPrompt, "/shared/");
     ok(!memPrompt.includes("colab host token") && !memPrompt.includes("colab host install"), "成员提示词绝不可含供给端安装命令");
+    // #1520 未连 CLI 时成员提示词默认走 cliReady=false 兜底；未收起的成员上手清单展示轻量提示，存在未过期令牌时隐藏
+    has(memPrompt, "从上述地址安装 CLI 与 skill", "无有效 CLI 令牌时提示词应带安装兜底");
+    const memNewSnap = structuredClone(memSnap);
+    memNewSnap.colab_pools[0].member_stats = [{user: "amy", role: "member", cu_total: 0, running: 0, queued: 0}];
+    memNewSnap.colab_pools[0].waiting = [];
+    memNewSnap.colab_pools[0].warm_cards = [];
+    memNewSnap.colab_pools[0].job_counts = {queued: 0, running: 0, done: 0, failed: 0};
+    memNewSnap.colab_pools[0].cu_summary = {total_cu: 0, by_user: {}, rows: []};
+    memNewSnap.colab_pools[0].my_drive = {state: "shared", folder_id: "f1"};
+    const CMemNew = mkCtx(ovSrc, memNewSnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: amyMe});
+    CMemNew.RR = RR;
+    const hMemNew = page(CMemNew, "#/colab");
+    has(hMemNew, 'data-colab-checklist="member"', "新入池成员应展示成员上手清单");
+    has(hMemNew, "进度 2 / 3", "成员上手清单应保持极简 3 步");
+    has(hMemNew, "labmon colab drive-login", "成员第 3 步应说明首次需运行一次 drive-login");
+    has(hMemNew, "0600", "成员第 3 步应明确凭据 0600 留本机");
+    has(hMemNew, '<details class="dfold colab-lite-fold" data-colab-member-drive-login="colab:boss">', "成员提前 Drive 授权应默认折叠");
+    has(hMemNew, "想提前完成本机 Drive 授权？");
+    has(hMemNew, 'data-copy="labmon colab drive-login"');
+    has(hMemNew, "高级 → 转至应用（不安全）→ 继续");
+    ok(!hMem.includes('data-colab-member-drive-login="colab:boss"'), "已跑过首单收起清单时不应展示提前 Drive 授权折叠框");
+    // 英文双语回归成员第 3 步与提前授权折叠
+    const CMemNewEn = mkCtx(ovSrc, structuredClone(memNewSnap), {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: {...amyMe, lang: "en", resolved_lang: "en"}});
+    CMemNewEn.RR = RR;
+    const hMemNewEn = page(CMemNewEn, "#/colab");
+    has(hMemNewEn, "Pre-authorize Google Drive locally?");
+    has(hMemNewEn, "labmon colab drive-login");
+    has(hMemNewEn, "Advanced → Go to app (unsafe) → Continue");
+    ok(!/[\u4e00-\u9fff]/.test(hMemNewEn.split('data-colab-member-drive-login="colab:boss"')[1].split("</details>")[0]), "英文折叠 Drive 授权提示不应混入中文");
+    has(hMemNew, 'data-colab-cli-note="1"', "未连接 CLI 时成员上手清单应展示轻提示");
+    has(hMemNew, 'href="#/me/tokens"', "CLI 轻提示应指向令牌页");
+    const CMemTok = mkCtx(ovSrc, structuredClone(memNewSnap), {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: {...amyMe, tokens: [{id: "t1", name: "cli", scopes: ["project"], until: null}]}});
+    CMemTok.RR = RR;
+    const hMemTok = page(CMemTok, "#/colab");
+    ok(!hMemTok.includes('data-colab-cli-note="1"'), "已有未过期 CLI 令牌时不应显示未连 CLI 提示");
+    const memPromptReady = run(CMemTok, 'colabMemberOnboardPrompt(D.colab_pools[0])');
+    ok(!memPromptReady.includes("从上述地址安装 CLI 与 skill"), "已有未过期 CLI 令牌时提示词应使用轻量兜底");
+    has(memPromptReady, "labmon update");
+    const CMemExp = mkCtx(ovSrc, structuredClone(memNewSnap), {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: {...amyMe, tokens: [{id: "t0", name: "old", scopes: ["project"], until: Math.floor(Date.now() / 1000) - 60}]}});
+    CMemExp.RR = RR;
+    has(page(CMemExp, "#/colab"), 'data-colab-cli-note="1"', "仅含已过期 CLI 令牌时仍应提示未连接 CLI");
     // #1184 审查 P2 回归：显式关闭 Drive 同步但保留历史 drive_summary（含 at/shared/by_user）与 pool_root 时，成员提示词绝不误导已启用同步
     const memPromptOff = run(CMem, 'colabMemberOnboardPrompt({...D.colab_pools[0], effective_require_drive_sync: false, require_drive_sync: false, pool_root: "labmon_pool", drive_summary: {at: D.generated - 60, shared: 1024, by_user: {amy: {bytes: 2048, in_pool: true}}, trash: 0}})');
     ok(!memPromptOff.includes("已启用 Google Drive 同步") && !memPromptOff.includes("共享 Drive 目录约定"),
@@ -1794,6 +1838,10 @@ module.exports = function register(ctx) {
     const hEmpty = page(CEmpty, "#/colab");
     clean(hEmpty, "#1184 空池态 #/colab");
     has(hEmpty, 'data-colab-onboard="colab:amy"');
+    has(hEmpty, 'data-colab-cli-note="1"', "未连接 CLI 时零池引导卡应展示轻提示");
+    const CEmptyTok = mkCtx(ovSrc, structuredClone(emptySnap), {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: {...amyMe, tokens: [{id: "t1", name: "cli", scopes: ["project"], until: null}]}});
+    CEmptyTok.RR = RR;
+    ok(!page(CEmptyTok, "#/colab").includes('data-colab-cli-note="1"'), "已有未过期 CLI 令牌时零池引导卡不应显示未连 CLI 提示");
     has(hEmpty, 'data-colab-role="member"');
     has(hEmpty, 'data-colab-role="owner"');
     has(hEmpty, "用别人共享的 Colab");
@@ -4549,10 +4597,11 @@ module.exports = function register(ctx) {
     ok(!hMem.includes("pip install -U google-colab-cli"), "非池主共享成员页面绝不可出现 CLI 升级命令");
     ok(run(CMem, `colabCliVersionMeta(${JSON.stringify(memPool)}) === null`), "非池主 colabCliVersionMeta 必须返回 null");
 
-    // 5. 池主接入提示词写明 >= 0.8.0 及升级方式
+    // 5. 池主接入提示词写明 >= 0.8.0 与升级前征得同意（具体升级命令收进 colab.md）
     const ownerPrompt = run(COld, 'colabOwnerOnboardPrompt("colab:alice", D.colab_pools[0])');
     has(ownerPrompt, ">= 0.8.0");
-    has(ownerPrompt, "pip install -U google-colab-cli");
+    has(ownerPrompt, "升级前征得我同意");
+    has(ownerPrompt, "colab.md");
   });
 
   t("overview", "#1283 在线实例卡片对齐结构、池主待升级黄色横幅、从未接入不误标、非池主隐藏升级黄标与清理旧 colab sync 文案", () => {

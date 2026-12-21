@@ -3390,6 +3390,8 @@ body.more-open { overflow: hidden; }
 .colab-onboard-box { margin: 8px 0 10px; padding: 10px 0 4px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); background: transparent; }
 .colab-onboard-box .account-ai-pre { background: var(--soft); border: 1px solid var(--line); }
 .colab-onboard-hd { margin-bottom: 6px; }
+.colab-cli-note { margin: 0 0 8px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); line-height: 1.45; }
+.colab-empty-guide > .colab-cli-note { margin-bottom: 12px; }
 .colab-ob-list { display: flex; flex-direction: column; }
 .colab-ob-step { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; align-items: start; gap: 6px 10px; padding: 7px 2px; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); min-width: 0; }
 .colab-ob-step:first-child { border-top: 0; }

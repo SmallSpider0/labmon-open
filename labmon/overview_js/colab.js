@@ -2804,13 +2804,16 @@ function colabPoolDriveMeta(p) {
  * @param {any} [p]
  */
 function colabOwnerOnboardPrompt(pid, p = null, opts = {}) {
-  const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
+  const me = (typeof ACC !== "undefined" && ACC.me) || ME;
+  const urls = guideBoardUrls(null, {me});
   const {poolRoot} = colabPoolDriveMeta(p);
+  const cliReady = typeof opts?.cliReady === "boolean" ? opts.cliReady : hasActiveCliToken(me);
   return aiOnboardPrompt(urls.primary, ME?.entry, {
     kind: "colab",
     poolId: pid,
     poolLabel: p?.label || "",
     poolRoot,
+    cliReady,
     hasCa: urls.hasCa,
     lanUrl: urls.lanUrl,
     publicUrl: urls.pubUrl,
@@ -2821,11 +2824,13 @@ function colabOwnerOnboardPrompt(pid, p = null, opts = {}) {
 /**
  * 共享池非池主成员的唯一 AI 使用提示词入口（复用 account.js:aiOnboardPrompt，零池主凭据/供给端命令）。
  * @param {any} p
- * @param {{lang?: string}} [opts]
+ * @param {{lang?: string, cliReady?: boolean}} [opts]
  */
 function colabMemberOnboardPrompt(p, opts = {}) {
-  const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
+  const me = (typeof ACC !== "undefined" && ACC.me) || ME;
+  const urls = guideBoardUrls(null, {me});
   const {poolRoot, hasDrive, driveShareReady, autoSyncReady} = colabPoolDriveMeta(p);
+  const cliReady = typeof opts?.cliReady === "boolean" ? opts.cliReady : hasActiveCliToken(me);
   return aiOnboardPrompt(urls.primary, ME?.entry, {
     kind: "colab_member",
     poolId: p?.pool_id || "",
@@ -2835,6 +2840,7 @@ function colabMemberOnboardPrompt(p, opts = {}) {
     hasDrive,
     driveShareReady,
     autoSyncReady,
+    cliReady,
     hasCa: urls.hasCa,
     lanUrl: urls.lanUrl,
     publicUrl: urls.pubUrl,
@@ -2846,12 +2852,14 @@ function colabMemberOnboardPrompt(p, opts = {}) {
  * 池主 Drive 体检与自动同步配置的唯一 AI 提示词入口（复用 account.js:aiOnboardPrompt）。
  * @param {string} pid
  * @param {any} [p]
- * @param {{lang?: string}} [opts]
+ * @param {{lang?: string, cliReady?: boolean}} [opts]
  */
 function colabOwnerDrivePrompt(pid, p = null, opts = {}) {
-  const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
+  const me = (typeof ACC !== "undefined" && ACC.me) || ME;
+  const urls = guideBoardUrls(null, {me});
   const {poolRoot, driveShareReady, autoSyncReady, setupMeta} = colabPoolDriveMeta(p);
   const up = colabProviderUpgradeState(p, setupMeta);
+  const cliReady = typeof opts?.cliReady === "boolean" ? opts.cliReady : hasActiveCliToken(me);
   return aiOnboardPrompt(urls.primary, ME?.entry, {
     kind: "colab_drive_setup",
     poolId: pid,
@@ -2860,11 +2868,20 @@ function colabOwnerDrivePrompt(pid, p = null, opts = {}) {
     shareReady: driveShareReady,
     autoSyncReady,
     upgradeRequired: up.needed,
+    cliReady,
     hasCa: urls.hasCa,
     lanUrl: urls.lanUrl,
     publicUrl: urls.pubUrl,
     lang: opts?.lang || langResolved(),
   });
+}
+
+/**
+ * 登录用户尚未连接 labmon CLI 时，在 Colab 零池引导与上手步骤卡片内渲染一行克制轻提示（已有未过期令牌则不渲染）。
+ */
+function colabCliHintLine() {
+  if (!LIVE || !ME?.account || hasActiveCliToken((typeof ACC !== "undefined" && ACC.me) || ME)) return "";
+  return `<div class="colab-cli-note sm mut" data-colab-cli-note="1">${esc(t("colab.cli_not_connected"))} <a class="lnk nw" href="#/me/tokens">${esc(t("member.home_ck_tok_go"))}</a></div>`;
 }
 
 /**
@@ -3415,6 +3432,7 @@ function colabEmptyGuide(pid, shellPool = null) {
       <span class="sp"></span>
       <span class="sm mut colab-empty-sub">${esc(t("colab.eg_sub"))}</span>
     </div>
+    ${colabCliHintLine()}
     <div class="colab-role-grid">
       <button type="button" class="colab-role-card${memOpen ? " is-active" : ""}" data-colab-role="member" data-cp-act="guide-role" data-role="member" aria-expanded="${memOpen}" aria-label="${esc(t("colab.eg_mem_aria"))}">
         <span class="colab-role-top">
@@ -3475,7 +3493,7 @@ function colabMultiPoolGhostCard(shellPool, mode) {
   const own = colabOwnerSteps(pid, shellPool, {isEmptyGuide: true});
   return `<section class="card colab-multi-ghost">
     <div class="colab-ghost-row"><b>${esc(t("colab.ghost_mine_title"))}</b></div>
-    <div class="colab-ghost-body" data-colab-shell-steps="${esc(pid)}">${colabRenderSteps(own.steps)}</div>
+    <div class="colab-ghost-body" data-colab-shell-steps="${esc(pid)}">${colabCliHintLine()}${colabRenderSteps(own.steps)}</div>
   </section>`;
 }
 
@@ -3500,6 +3518,7 @@ function colabOwnerChecklistSec(p, liveEntries, now) {
       <span class="sp"></span>
       <span class="sm mut">${esc(t("colab.ck_owner_hide"))}</span>
     </div>
+    ${colabCliHintLine()}
     ${colabRenderSteps(steps)}
   </div>`;
 }
@@ -3561,11 +3580,20 @@ function colabMemberChecklistSec(p, liveEntries) {
   const s3Acts = step3Ok
     ? ""
     : `<button type="button" class="btn ${step1Ok ? "pri " : ""}mini-btn" data-copy="${esc(colabMemberOnboardPrompt(p))}" data-colab-member-ai="${esc(pid)}">${esc(t("colab.ck_mem_ai_btn"))}</button>`;
+  const s3Extra = step3Ok
+    ? ""
+    : `<div class="colab-ob-extra"><details class="dfold colab-lite-fold" data-colab-member-drive-login="${esc(pid)}">
+        <summary class="sm mut">${esc(t("colab.ck_mem_dl_sum"))}</summary>
+        <div class="colab-lite-body">
+          <div class="storage-note-cmd"><code>labmon colab drive-login</code><button type="button" class="btn mini-btn" data-copy="labmon colab drive-login">${esc(t("colab.dman_copy_one"))}</button></div>
+          <div class="sm mut" style="margin-top:6px">${t("colab.man_oauth_warn", {path: `<b>${esc(t("colab.man_oauth_path"))}</b>`})}</div>
+        </div>
+      </details></div>`;
 
   const steps = [
     {n: 1, ok: step1Ok, title: t("colab.ck_mem_s1_t"), desc: esc(s1Desc), acts: "", extra: s1Extra},
     {n: 2, ok: step2Ok, title: t("colab.ck_mem_s2_t"), desc: esc(s2Desc), acts: s2Acts, extra: s2Extra},
-    {n: 3, ok: step3Ok, title: t("colab.ck_mem_s3_t"), desc: esc(s3Desc), acts: s3Acts},
+    {n: 3, ok: step3Ok, title: t("colab.ck_mem_s3_t"), desc: esc(s3Desc), acts: s3Acts, extra: s3Extra},
   ];
   return `<div class="colab-onboard-box" data-colab-checklist="member" data-colab-mydrive="${esc(pid)}" data-share-state="${esc(dm?.state || "")}">
     <div class="chd wrap colab-onboard-hd">
@@ -3573,6 +3601,7 @@ function colabMemberChecklistSec(p, liveEntries) {
       <span class="sp"></span>
       <span class="sm mut">${esc(t("colab.ck_mem_hide"))}</span>
     </div>
+    ${colabCliHintLine()}
     ${colabRenderSteps(steps)}
   </div>`;
 }

@@ -1897,8 +1897,7 @@ function homeChecklistState() {
   if (!LIVE || !ME || !ME.account || homeOnboardState().show) return hidden;
   const M = (typeof ACC !== "undefined" && ACC.me) || ME;
   const pushOk = isPushConfigured(M) === true;
-  const nowS = Date.now() / 1000;
-  const validToks = (Array.isArray(M?.tokens) ? M.tokens : []).filter(tk => tk && (tk.until == null || Number(tk.until) > nowS));
+  const validToks = activeCliTokens(M);
   const tokOk = validToks.length > 0;
   const projN = M.admin ? (D.projects || []).length : Math.max((D.projects || []).length, Array.isArray(M.own) ? M.own.length : 0);
   const projOk = projN > 0;

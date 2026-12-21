@@ -4782,6 +4782,26 @@ function isPushConfigured(me = null) {
 }
 
 /**
+ * 筛选当前用户未过期的 CLI 登录令牌（供首页上手清单与 Colab 引导共用）。
+ * @param {any} [me]
+ * @returns {any[]}
+ */
+function activeCliTokens(me = null) {
+  const m = me || (typeof ACC !== "undefined" && ACC?.me) || (typeof ME !== "undefined" ? ME : null);
+  const nowS = Date.now() / 1000;
+  return (Array.isArray(m?.tokens) ? m.tokens : []).filter(tk => tk && (tk.until == null || Number(tk.until) > nowS));
+}
+
+/**
+ * 统一判定当前用户是否存在未过期的 CLI 登录令牌（一个概念只有一处实现）。
+ * @param {any} [me]
+ * @returns {boolean}
+ */
+function hasActiveCliToken(me = null) {
+  return activeCliTokens(me).length > 0;
+}
+
+/**
  * 读取某引导场景是否处于「暂不提示」有效期内（经唯一 mkStore 读 localStorage，兼容无痕/禁用 storage）。
  * 传入 ttlMs > 0 时仅认可未过期的毫秒时间戳（旧永久标记 1 不拦自动恢复）；不传则维持原有永久语义。
  * @param {string} scene
