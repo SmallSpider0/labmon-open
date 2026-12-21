@@ -472,9 +472,9 @@ def wrote_note(w: dict | None, holder: str) -> str | None:
     留在对方机器上、我们拿不到，对方续租时清掉。归还的结果（finish）用它；不到 1 MiB 的不说。"""
     if not w or (w.get("b") or 0) < 2 ** 20:
         return None
-    top = "、".join(x[0] for x in (w.get("top") or [])[:3])
-    return (f"借用期间本地盘 labmon 目录之外新写了 {w['b'] / GIB:.1f} GiB（多半是我们的任务写的" + (f"：{top}" if top else "")
-            + f"），没动：留在 {holder} 那边，我们拿不到，对方续租时会清掉")
+    top = i18n.notice_parts([x[0] for x in (w.get("top") or [])[:3]], separator="list_parts")
+    top_tail = i18n.notice("borrow_wrote_top", items=top) if top else ""
+    return i18n.notice("borrow_wrote_note", gib=f"{w['b'] / GIB:.1f}", top=top_tail, holder=holder)
 
 
 def _return_queue_policy(s: dict) -> dict:
@@ -527,7 +527,7 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
     if stopped:
         ok, why = (clear_ovr or clear_overrides)(sid, home=h["worker_home"], skip={sid}, clear_queues=q_pol)
         if not ok:
-            ovr_note = f"共享盘上的临时指令暂未删成（{why}），下次接入或再借时清理"
+            ovr_note = i18n.notice("borrow_ovr_pending", reason=why)
         mb = 0
     else:
         # 一条 ssh：停 worker、删 overrides.json 并隔离借用方遗留队列与旧 sched.json；仅队列清理成功时把 stopped 标为 auto:borrow_return，
@@ -542,7 +542,7 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
                 raise ConfigError(f"连不上 {label(s)}，还没还（若作业已被平台停掉，先点「与平台核对」，确认不在运行后会自动按已停归还）：{err.strip()}")
             ok, why = (clear_ovr or clear_overrides)(sid, home=h["worker_home"], skip={sid}, clear_queues=q_pol)
             if not ok:
-                ovr_note = f"共享盘上的临时指令暂未删成（{why}），下次接入或再借时清理"
+                ovr_note = i18n.notice("borrow_ovr_pending", reason=why)
             mb, do_probe = 0, False
         else:
             mb = 0 if gone else next((int(x) for x in out.split() if x.isdigit()), 0)
@@ -559,7 +559,7 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
         if do_probe:
             (probe or FO._probe)(sid)
         why_gone = i18n.notice("borrow_off" if stopped else "borrow_new")
-        msg = i18n.notice("borrow_gone", id=sid, who=s["holder"], took=took, reason=why_gone, extra=f"；{ovr_note}" if ovr_note else "")
+        msg = i18n.notice("borrow_gone", id=sid, who=s["holder"], took=took, reason=why_gone, extra=ovr_note or "")
         _update(lambda st: st.setdefault(sid, {}).update(returning=None, done=round(time.time())))
         log_events([{"kind": "borrow_return", "host": sid, "who": s["holder"], "msg": msg}])
         return msg
@@ -572,7 +572,9 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
             (ssh or F.ssh)(s, f"({ka_cmd} stop) >/dev/null 2>&1")
         res, note = (ka or F.ka_start)(s, cfg, "借用归还")
     rc, out, err = (ssh or F.ssh)(s, f"{w} thaw --host {shlex.quote(sid)}")
-    wd = (next((x for x in out.splitlines() if x.startswith("看门狗：")), None) if rc == 0
+    wd_line = next((x for x in out.splitlines() if x.startswith("看门狗：")), None) if rc == 0 else None
+    wd = (i18n.notice("borrow_watchdog_ok", detail=wd_line.partition("：")[2]) if wd_line
+          else None if rc == 0
           else i18n.notice("borrow_watchdog", reason=(err or out).strip()[-160:]))
     (probe or FO._probe)(sid)
     # 保活是谁的（借来时就在、不是 labmon 开的：borrow.json 的 ka）与 worker 停不停得了（worker 状态的 keepalive.stuck）是两回事，各说各的（#102）
@@ -784,7 +786,8 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
         cat = "gpu" if has_gpu else "cpu_ram"
         who_s = "" if who in name else f" {who}"
         _say_cool(st, cat, t, "borrow_back", hid, b.get("holder"),
-            i18n.notice("borrow_other" if swap else "borrow_excess", name=name, who=who_s, details=("、" if swap else "；").join(back[:3]),
+            i18n.notice("borrow_other" if swap else "borrow_excess", name=name, who=who_s,
+                        details=i18n.notice_parts(back[:3], separator="list_parts" if swap else "parts"),
                         run=i18n.notice("borrow_continue") if run else ""),
             evs, msgs, push=has_gpu and busy)   # 我们在这台没任务在跑也没在排：只进记录，不推（#646）
     elif ws and not back:
@@ -799,11 +802,11 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
         st["tight"] = None
     seen = st.get("seen") or 0                   # 对方被挤到：我们的任务被 OOM 挤掉、内核杀了 labmon 之外的进程。这次借用的预留调高
     hits = [f"{v['name']} {v['why']}" for v in ws.get("voided") or [] if v.get("how") == "squeeze" and v["t"] > seen] \
-        + ([f"内核杀了 labmon 之外的进程（多半是 {who} 的）"] if (g.get("hit") or 0) > seen else [])
+        + ([i18n.notice("borrow_kernel_oom", who=who)] if (g.get("hit") or 0) > seen else [])
     if hits and not swap:
         st["seen"] = max([v["t"] for v in ws.get("voided") or [] if v.get("how") == "squeeze"] + [g.get("hit") or 0])
         st["bump"] = min(BUMP_MAX, round((st.get("bump") or 1.0) * BUMP_X ** len(hits), 2))
-        say(f"hit:{st['seen']}", "borrow_hit", i18n.notice("borrow_hit", name=name, who=who, hits='；'.join(hits[:3]), bump=f"{st['bump']:g}"))
+        say(f"hit:{st['seen']}", "borrow_hit", i18n.notice("borrow_hit", name=name, who=who, hits=i18n.notice_parts(hits[:3]), bump=f"{st['bump']:g}"))
     if st.get("returning") and ws and not run and not swap:
         try:
             done = finish_fn(hid, wrote=(ws.get("storage") or {}).get("wrote"), stuck=(ws.get("keepalive") or {}).get("stuck"),

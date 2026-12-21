@@ -30,6 +30,7 @@ from . import util
 from . import lease as LS
 from . import maint as MT
 from .config import MAINT_DEFAULTS, fmt_dur, fmt_time
+from .health import dur_notice
 from .records import log_events
 from .service import log, notify
 from .state import load_json, save_json, state_dir
@@ -136,9 +137,9 @@ def run_ps(script: str, timeout: int = 60) -> dict:
         r = subprocess.run([PS, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc],
                            capture_output=True, timeout=timeout, cwd=PS_CWD, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        return {"error": f"powershell.exe {timeout} 秒没跑完"}
+        return {"error": i18n.notice("hc_err_timeout", timeout=timeout)}
     except (OSError, subprocess.SubprocessError) as e:
-        return {"error": f"调不起 powershell.exe：{e}"}
+        return {"error": i18n.notice("hc_err_launch", reason=e)}
     out = r.stdout.decode("utf-8", "replace").replace("﻿", "").strip()
     try:
         d = json.loads(out.splitlines()[-1]) if out else None
@@ -147,7 +148,7 @@ def run_ps(script: str, timeout: int = 60) -> dict:
     if isinstance(d, dict):
         return d
     err = r.stderr.decode("utf-8", "replace").strip() or out
-    return {"error": f"powershell.exe 退出码 {r.returncode}：{err[-200:] or '没有输出'}"}
+    return {"error": i18n.notice("hc_err_exit", code=r.returncode, detail=err[-200:] or i18n.notice("hc_err_no_output"))}
 
 
 def read_win() -> dict:
@@ -171,13 +172,16 @@ def read_updates(t: float) -> _Updates:
     try:
         script = WU_SCRIPT.read_text(encoding="utf-8-sig")
     except OSError as e:
-        return {"list": None, "src": "search", "at": t, "err": f"找不到离线搜索的脚本 {WU_SCRIPT}：{e}"}
+        return {"list": None, "src": "search", "at": t, "err": i18n.notice("hc_err_wu_missing", path=WU_SCRIPT, reason=e)}
     d = run_ps("& {\n" + script + "\n}", timeout=180)                       # 包成脚本块：脚本开头的 param() 才合法
     if not d.get("error") and d.get("updates") is not None:
         return {"list": _upd_list(d["updates"]), "src": "search", "at": t, "err": None}
-    err = d.get("error") or "离线搜索没读出待装更新"
+    err: str = d.get("error") or i18n.notice("hc_err_wu_empty")
     if isinstance(task, dict):
-        err += f"；计划任务那份{'也出错：' + str(task['error']) if task.get('error') else '是 ' + fmt_time(task.get('t') or 0) + ' 的，已过期'}"
+        if task.get("error"):
+            err = i18n.notice("hc_err_task_err", err=err, detail=str(task["error"]))
+        else:
+            err = i18n.notice("hc_err_task_stale", err=err, at=fmt_time(task.get("t") or 0))
     return {"list": None, "src": "search", "at": t, "err": err}
 
 
@@ -241,10 +245,18 @@ def sample(st: dict, t: float, win: dict, wsl: _WSL, upd: _Updates | None) -> No
     st["t"] = t
     st["win_sample_at"] = t
     err = st.setdefault("err", {})
+    err_meta = st.setdefault("err_i18n", {})
     if win.get("error"):
-        err["win"] = str(win["error"])[:300]
+        raw_err = win["error"]
+        err["win"] = str(raw_err)[:300]
+        meta = raw_err.to_meta() if isinstance(raw_err, i18n.Notice) else None
+        if meta:
+            err_meta["win"] = meta
+        else:
+            err_meta.pop("win", None)
     else:
         err.pop("win", None)
+        err_meta.pop("win", None)
         p = win.get("pause_until")                                   # PowerShell 已换成 epoch 秒（Python 侧不解析时刻文字）；不是数当没暂停
         st["win"] = {**{k: win.get(k) for k in ("name", "boot", "boot_source", "reboot_wu", "reboot_cbs", "free_mb", "total_mb", "au_options", "no_auto")},
                      "pause_until": p if isinstance(p, (int, float)) and not isinstance(p, bool) else None}
@@ -266,7 +278,10 @@ def sample(st: dict, t: float, win: dict, wsl: _WSL, upd: _Updates | None) -> No
     if upd is not None:
         old = st.get("upd") or {}
         if upd["list"] is None:                            # 这次没读出：照列上一次的，另写原因
-            st["upd"] = {**old, "checked": t, "err": upd["err"]}
+            umeta = upd["err"].to_meta() if isinstance(upd["err"], i18n.Notice) else None
+            st["upd"] = {**old, "checked": t, "err": upd["err"], **({"err_i18n": umeta} if umeta else {})}
+            if not umeta:
+                st["upd"].pop("err_i18n", None)
         else:
             seen = old.get("seen") or {}
             st["upd"] = {"checked": t, "at": upd["at"], "src": upd["src"], "err": None, "list": upd["list"],
@@ -298,8 +313,7 @@ def _gib(mb: float) -> str:
 
 
 def _elapsed(seconds: float) -> i18n.Notice:
-    value, unit = fmt_dur(seconds).split()
-    return i18n.notice({"秒": "hc_sec", "分钟": "hc_min", "小时": "hc_hour", "天": "hc_day"}[unit], n=value)
+    return dur_notice(seconds)
 
 
 def judge(st: dict, t: float) -> dict[str, str]:
@@ -336,7 +350,18 @@ def judge(st: dict, t: float) -> dict[str, str]:
     if "tunnel" in s and t - s["tunnel"] > LIM["tunnel_s"]:
         out["tunnel"] = i18n.notice("hc_tunnel", unit=TUNNEL_UNIT, elapsed=_elapsed(t - s['tunnel']))
     if "win_err" in s and t - s["win_err"] > LIM["err_s"]:
-        e = (st.get("err") or {}).get("win") or u.get("err") or i18n.notice("hc_unknown")
+        err_map = st.get("err") or {}
+        meta_map = st.get("err_i18n") or {}
+        if err_map.get("win"):
+            raw_e = err_map["win"]
+            meta = meta_map.get("win")
+            e = i18n.Notice(str(raw_e), meta["k"], {str(k): i18n._decode_meta(v) for k, v in (meta.get("p") or {}).items()}) if isinstance(meta, dict) and isinstance(meta.get("k"), str) else raw_e
+        elif u.get("err"):
+            raw_e = u["err"]
+            meta = u.get("err_i18n")
+            e = i18n.Notice(str(raw_e), meta["k"], {str(k): i18n._decode_meta(v) for k, v in (meta.get("p") or {}).items()}) if isinstance(meta, dict) and isinstance(meta.get("k"), str) else raw_e
+        else:
+            e = i18n.notice("hc_unknown")
         out["win_err"] = i18n.notice("hc_read", host=who, elapsed=_elapsed(t - s['win_err']), reason=e)
     return out
 
@@ -389,6 +414,7 @@ def tick(t: float | None = None, maint_until: float | None = None, push: bool = 
         from .config import active_hosts
         st["before_days"] = next((h["maint_before_days"] for h in active_hosts() if h["maint_dashboard"]), None)
         st["warn"] = judge(st, t)
+        st["warn_i18n"] = {k: m for k, v in st["warn"].items() if isinstance(v, i18n.Notice) and (m := v.to_meta())}
         msgs = due(st, st["warn"], t, maint_until) if push else []
         save_json(_file(), st)
     if msgs:
@@ -409,11 +435,64 @@ def loop() -> None:
         time.sleep(TICK)
 
 
+def _au_text(no: object, au: object, lang: str = "zh-CN") -> str:
+    if no == 1:
+        return i18n.t("caps.hc_au_off", lang)
+    if au is not None:
+        if isinstance(au, int) and not isinstance(au, bool) and f"hc_au_{au}" in ("hc_au_2", "hc_au_3", "hc_au_4", "hc_au_5", "hc_au_7"):
+            return i18n.t(f"caps.hc_au_{au}", lang)
+        return f"AUOptions={au}"
+    return i18n.t("caps.hc_au_default", lang)
+
+
+_AU_ZH_TO_KEY = {v: f"hc_au_{k}" for k, v in AU_TEXT.items()}
+_AU_ZH_TO_KEY.update({"不自动更新": "hc_au_off", "自动安装（Windows 缺省）": "hc_au_default"})
+
+
+def localize_view(v: dict | None, lang: str) -> dict | None:
+    """将 hostcheck 视图中的系统文案（au.text、warn、err、updates.err）按请求语言本地化，并剥离内部 *_i18n 元数据（不修改原字典）。"""
+    if not isinstance(v, dict):
+        return v
+    if lang == "zh-CN":
+        upd = v.get("updates")
+        has_upd_meta = isinstance(upd, dict) and "err_i18n" in upd
+        if "warn_i18n" not in v and "err_i18n" not in v and not has_upd_meta:
+            return v
+        out = dict(v)
+        out.pop("warn_i18n", None)
+        out.pop("err_i18n", None)
+        if isinstance(upd, dict) and "err_i18n" in upd:
+            out["updates"] = {k: val for k, val in upd.items() if k != "err_i18n"}
+        return out
+    out = dict(v)
+    au = out.get("au")
+    if isinstance(au, dict):
+        key = _AU_ZH_TO_KEY.get(str(au.get("text") or ""))
+        if key:
+            out["au"] = {**au, "text": i18n.t("caps." + key, lang)}
+    warn = out.get("warn")
+    warn_meta = out.pop("warn_i18n", None)
+    if isinstance(warn, dict) and isinstance(warn_meta, dict):
+        out["warn"] = {k: i18n.render_meta(warn_meta.get(k), lang, str(val)) for k, val in warn.items()}
+    err = out.get("err")
+    err_meta = out.pop("err_i18n", None)
+    if isinstance(err, dict) and isinstance(err_meta, dict):
+        out["err"] = {k: i18n.render_meta(err_meta.get(k), lang, str(val)) for k, val in err.items()}
+    upd = out.get("updates")
+    if isinstance(upd, dict):
+        u_copy = dict(upd)
+        u_meta = u_copy.pop("err_i18n", None)
+        if u_copy.get("err") and u_meta:
+            u_copy["err"] = i18n.render_meta(u_meta, lang, str(u_copy["err"]))
+        out["updates"] = u_copy
+    return out
+
+
 # ---------------- 给页面与命令行 ----------------
-def view(t: float | None = None) -> dict | None:
+def view(t: float | None = None, *, lang: str = "zh-CN", keep_i18n: bool = False) -> dict | None:
     """全局快照的 hostcheck（工作台「看板服务」小卡）；不是 WSL 时 None（页面不出卡）。内存是 MiB，时刻是 epoch 秒。
     role：主（primary）/ 备用（standby），取服务租约（lease.view，#163）；没跑过租约是 None。warn：此刻成立的提醒（与推送同一句话，不受白天与一天一次的限制）。
-    maint：计划维护到何时（maint.until；不在维护为 None），期间不推。"""
+    maint：计划维护到何时（maint.until；不在维护为 None），期间不推。keep_i18n=True 仅用于共享快照，由 users.view / localize_view 在请求投影时统一剥离。"""
     if not enabled():
         return None
     st = load_json(_file(), {}) or {}
@@ -423,18 +502,24 @@ def view(t: float | None = None) -> dict | None:
     ul = None if u.get("list") is None else sorted(({**x, "since": seen.get(x["id"])} for x in u["list"]),
                                                     key=lambda x: (not x["sec"], x["since"] or 0))
     hits = oom.get("hits") or []
-    return {**risk(st, util.now() if t is None else t), "t": st.get("t"), "name": w.get("name"), "role": (LS.view(t) or {}).get("role"), "maint": MT.until(t),
-            "boot": w.get("boot"), "reboot": s.get("reboot"), "pause_until": w.get("pause_until"),
-            "au": None if not w else {"manual": manual_updates(w),
-                                      "text": "不自动更新" if no == 1 else AU_TEXT.get(au, f"AUOptions={au}") if au is not None else "自动安装（Windows 缺省）"},
-            "updates": {"list": ul, "src": u.get("src"), "at": u.get("at"), "checked": u.get("checked"), "err": u.get("err")},
-            "win_mem": {"free": w.get("free_mb"), "total": w.get("total_mb"), "since": s.get("win_mem")},
-            "wsl_mem": {"avail": wl.get("avail_mb"), "total": wl.get("total_mb"), "since": s.get("wsl_mem")},
-            "oom": {"n": sum(h[1] for h in hits), "last": hits[-1][0] if hits else None},
-            "rss": wl.get("rss_mb"),
-            "tunnel": {"state": wl.get("tunnel"), "since": s.get("tunnel"), "unit": TUNNEL_UNIT},
-            "err": {k: v for k, v in (st.get("err") or {}).items() if v},
-            "warn": st.get("warn") or {}, "lim": LIM, "day": list(DAY), "tick": TICK, "upd_every": UPD_EVERY}
+    res = {**risk(st, util.now() if t is None else t), "t": st.get("t"), "name": w.get("name"), "role": (LS.view(t) or {}).get("role"), "maint": MT.until(t),
+           "boot": w.get("boot"), "reboot": s.get("reboot"), "pause_until": w.get("pause_until"),
+           "au": None if not w else {"manual": manual_updates(w), "text": _au_text(no, au)},
+           "updates": {"list": ul, "src": u.get("src"), "at": u.get("at"), "checked": u.get("checked"), "err": u.get("err"),
+                       **({"err_i18n": u["err_i18n"]} if u.get("err_i18n") else {})},
+           "win_mem": {"free": w.get("free_mb"), "total": w.get("total_mb"), "since": s.get("win_mem")},
+           "wsl_mem": {"avail": wl.get("avail_mb"), "total": wl.get("total_mb"), "since": s.get("wsl_mem")},
+           "oom": {"n": sum(h[1] for h in hits), "last": hits[-1][0] if hits else None},
+           "rss": wl.get("rss_mb"),
+           "tunnel": {"state": wl.get("tunnel"), "since": s.get("tunnel"), "unit": TUNNEL_UNIT},
+           "err": {k: v for k, v in (st.get("err") or {}).items() if v},
+           **({"err_i18n": st["err_i18n"]} if st.get("err_i18n") else {}),
+           "warn": st.get("warn") or {},
+           **({"warn_i18n": st["warn_i18n"]} if st.get("warn_i18n") else {}),
+           "lim": LIM, "day": list(DAY), "tick": TICK, "upd_every": UPD_EVERY}
+    if lang != "zh-CN":
+        return localize_view(res, lang)
+    return res if keep_i18n else localize_view(res, "zh-CN")
 
 
 def cli(t: float | None = None) -> int:

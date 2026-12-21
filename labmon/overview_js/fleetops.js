@@ -617,12 +617,12 @@ function wizForm() {
     gpuHtml = `<div class="wz-pp"><div class="pg-row"><span class="k" ${tip(t("admin.scm_wiz_gpu_row_tip"))}>${esc(t("admin.fops_col_gpus"))}</span><div class="pchips">${ch.map(gpBtn).join("")}${inp}<span class="sm mut">${esc(meta)}</span></div></div></div>`;
   }
   const picked = move ? !!W.spec : !!W.person;
-  const items = (pv.items || []).filter(i => (W.person || i.item !== "作业名") && (!move || W.spec || i.item !== "规格"));
+  const items = (pv.items || []).filter(i => (W.person || i.code !== "job") && (!move || W.spec || i.code !== "spec"));
   const bad = items.filter(i => i.ok === false), unk = items.filter(i => i.ok === null);
   const busyMine = stopping && busyManagedScm(x), hostedDem = stopping && x && !x.mine ? fleetDemoteState(x.id) : null, busyHid = x ? (hostForSrv(x)?.id || x.id) : "";
   const risky = stopping && FRISKY(x) && !busyMine && !hostedDem;   // 自用与升格常驻主机上 labmon 之外的 GPU 进程、本地盘写得多也要勾
   const ready = picked && gpusValid && items.length && !bad.length && !W.busy && !(risky && !W.ack) && !busyMine && !hostedDem && !o.op?.active;
-  const it = k => items.find(i => i.item === k)?.note || "";
+  const it = k => items.find(i => i.code === k)?.note || "";
   const base = s => String(s || "—").split("/").pop();     // 镜像只写最后一段
   const who = move ? x.holder : W.person;
   const showGpus = pv.gpus || (isOpen && Number.isInteger(numGpus) ? numGpus : null);
@@ -634,8 +634,8 @@ function wizForm() {
     else if (items.length) chk = `<div class="wz-ok${unk.length ? " warn" : ""}"><span class="i ok">${unk.length ? "？" : "✓"}</span><span>${[`${esc(t("admin.fops_col_job_name"))} <b>${esc(pv.job || who)}</b>${pv.job && pv.job !== who ? `<span class="mut">${esc(t("admin.scm_wiz_chk_job_used", {who}))}</span>` : ""}`,
         pv.spec_name ? `${esc(t("admin.fops_col_spec"))} <b>${esc(pv.spec_name)}</b>${pv.orig_spec && pv.spec !== pv.orig_spec ? `<span class="mut">${esc(t("admin.scm_wiz_chk_new_spec"))}</span>` : ""}` : "",
         isOpen && showGpus ? `GPU <b>${esc(t("admin.fops_cards_n", {n: showGpus}))}</b>` : "",
-        esc(t("admin.scm_wiz_chk_port", {port: it("端口")})), `${esc(t("admin.fops_col_image"))} <code>${esc(base(pv.image))}</code> <span class="mut">${esc(pv.image_src || "")}</span>`, esc(it("配额"))].filter(Boolean).join(" · ")}
-        ${unk.length ? `<div class="sm" style="color:var(--warn)">${esc(unk.map(i => i.note.startsWith("还没") ? i.note : t("admin.scm_wiz_chk_unk", {item: i.item, when: pv.checked_at ? t("admin.scm_wiz_chk_when", {ts: ts(pv.checked_at)}) : t("admin.scm_wiz_chk_never")})).join(fopsSemiSep()))}</div>` : ""}</span></div>`;
+        esc(t("admin.scm_wiz_chk_port", {port: it("port")})), `${esc(t("admin.fops_col_image"))} <code>${esc(base(pv.image))}</code> <span class="mut">${esc(pv.image_src || "")}</span>`, esc(it("quota"))].filter(Boolean).join(" · ")}
+        ${unk.length ? `<div class="sm" style="color:var(--warn)">${esc(unk.map(i => i.pending === true ? i.note : t("admin.scm_wiz_chk_unk", {item: i.item, when: pv.checked_at ? t("admin.scm_wiz_chk_when", {ts: ts(pv.checked_at)}) : t("admin.scm_wiz_chk_never")})).join(fopsSemiSep()))}</div>` : ""}</span></div>`;
   }
   const nodes = pv.nodes || [];
   const kv = picked && pv.name ? [[t("admin.fops_col_job_name"), esc(pv.name)], ...(pv.spec_name || pv.spec ? [[t("admin.fops_col_spec"), esc(pv.spec_name || pv.spec)]] : []),

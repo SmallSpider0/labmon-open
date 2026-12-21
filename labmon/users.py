@@ -3259,7 +3259,7 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
         if any(pid and pid not in vis_pools for pid in pool_ids):
             for key in ("pool_id", "pool_label", "pool_exclusive"):
                 nh.pop(key, None)
-            CP.attach_caps(nh, pool_map={})
+            CP.attach_caps(nh, pool_map={}, runtime=CP.host_runtime(h))
     if not show_storage and CP.shared_home_of_entry(nh):
         _hide_shared_storage(nh)
     if lite and "series" in nh:
@@ -3566,7 +3566,8 @@ def _target_visible(target, pools, colab_pools):
 
 
 def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access | None = None,
-                        my_pools: set[str] | None = None, my_colab_pools: set[str] | None = None) -> dict:
+                        my_pools: set[str] | None = None, my_colab_pools: set[str] | None = None,
+                        lang: str = "zh-CN") -> dict:
     """先清除旧车道与算力摘要中的隐藏主机与未授权 Colab 池，再按成员权限裁剪池与静态主机（P1-9）。"""
     from . import colabpool as CLP
     blocked = acc.hidden if acc is not None else hidden
@@ -3574,10 +3575,19 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
 
     if blocked or mcp is not None:
         p = dict(p)
+        pool_meta = p.pop("pool_alerts_i18n", {})
+        orig_msgs = p.get("alert_msgs") or []
+        raw_meta = p.pop("alert_msgs_i18n", None)
+        base_meta: list[Any] = list(raw_meta) if isinstance(raw_meta, list) else [None] * len(orig_msgs)
         for pool, (count, messages) in p.pop("pool_alerts", {}).items():
             if CLP.target_allowed(pool, mcp):
                 p["alerts"] += count
                 p["alert_msgs"] = (p["alert_msgs"] + messages)[:8]
+                pm = pool_meta.get(pool) if isinstance(pool_meta, dict) else None
+                add_m: list[Any] = list(pm) if isinstance(pm, list) else [None] * len(messages)
+                base_meta = (base_meta + add_m)[:8]
+        if any(base_meta):
+            p["alert_msgs_i18n"] = base_meta
         for key in ("lanes", "quiet"):
             if isinstance(p.get(key), list):
                 p[key] = [
@@ -3589,6 +3599,7 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
                              or ln["shared"] == DOMAIN or ln["shared"] in my_pools or CLP.is_colab_pool_id(ln["shared"]))
                     )
                 ]
+    p = _localize_project_alert(p, lang)
     c = p.get("compute")
     if not isinstance(c, dict):
         return p
@@ -5111,7 +5122,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
         if isinstance(h, dict) and str(h.get("id")) in vis_hosts
     ]
     if isinstance(snap.get("projects"), list):
-        out["projects"] = [_clean_proj_compute(p, hidden=hidden, my_colab_pools=my_colab_pools) for p in snap["projects"]
+        out["projects"] = [_clean_proj_compute(p, hidden=hidden, my_colab_pools=my_colab_pools, lang=who.lang) for p in snap["projects"]
                            if isinstance(p, dict) and p.get("id") in adm_projs]
     if isinstance(snap.get("archived"), list):
         out["archived"] = [a for a in snap["archived"] if isinstance(a, dict) and a.get("id") in adm_projs]
@@ -5187,6 +5198,110 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     return out
 
 
+_DOWN_WHY_KEYS = ("expired_external", "expired", "platform_down", "platform_up", "agent_down", "push_down", "ssh_down")
+
+
+def _localize_health_why(h: dict, lang: str) -> None:
+    hl = h.get("health")
+    if not isinstance(hl, dict):
+        return
+    why = hl.get("why")
+    if not isinstance(why, str) or not why:
+        return
+    if hl.get("state") == "renew" and h.get("op_kind"):
+        kind = str(h["op_kind"])
+        if kind == "maint":
+            h["health"] = {**hl, "why": i18n.t("notify.op_maint_label", lang)}
+        else:
+            from . import fleetops as FO
+            h["health"] = {**hl, "why": i18n.t("notify.op_running", lang, op=FO.op_name(kind, lang))}
+        return
+    if hl.get("state") == "down":
+        for k in _DOWN_WHY_KEYS:
+            if why == i18n.t("notify." + k, "zh-CN"):
+                h["health"] = {**hl, "why": i18n.t("notify." + k, lang)}
+                return
+        if why.startswith("连不上（") and why.endswith("）"):
+            h["health"] = {**hl, "why": i18n.t("notify.connection_error", lang, error=why[4:-1])}
+
+
+def _localize_host(h: dict, lang: str, *, raw_host: Mapping[str, Any] | None = None) -> dict:
+    from . import caps as CP
+    out = dict(h)
+    raw_tags_v = out.get("tags")
+    raw_tags = raw_tags_v if isinstance(raw_tags_v, list) else []
+    pl = out.get("pool_label")
+    borrow = out.get("borrow") if isinstance(out.get("borrow"), dict) else None
+    holder = borrow.get("holder") if borrow else None
+    for tg in raw_tags:
+        if isinstance(tg, dict) and tg.get("k") == "tenancy":
+            txt = str(tg.get("text") or "")
+            if not pl and txt.startswith("池·"):
+                pl = txt[2:]
+            if not holder and txt.startswith("借自 "):
+                holder = txt[3:]
+    if isinstance(out.get("caps"), dict) or "tags" in out or "unsupported" in out:
+        ec = CP.caps_of_entry(out)
+        rt = CP.host_runtime(raw_host if raw_host is not None else out)
+        if "tags" in out:
+            out["tags"] = CP.host_tags(ec, runtime=rt, pool_label=pl, holder=holder, lang=lang)
+        if isinstance(out.get("unsupported"), dict) and out["unsupported"]:
+            orig_unsup = out["unsupported"]
+            tr_unsup = CP.host_unsupported(ec, runtime=rt, lang=lang)
+            # 保留原始快照的支持/不支持键集，只翻译已存在不支持项的原因，避免白名单裁剪后误改判定。
+            out["unsupported"] = {k: tr_unsup[k] if k in tr_unsup else v for k, v in orig_unsup.items()}
+    _localize_health_why(out, lang)
+    return out
+
+
+def _localize_project_alert(p: dict, lang: str) -> dict:
+    has_meta = "alert_msgs_i18n" in p or "pool_alerts_i18n" in p
+    if not has_meta:
+        return p
+    pc = dict(p)
+    metas = pc.pop("alert_msgs_i18n", None)
+    pc.pop("pool_alerts_i18n", None)
+    if lang != "zh-CN" and isinstance(metas, list) and isinstance(pc.get("alert_msgs"), list):
+        pc["alert_msgs"] = [
+            i18n.render_meta(metas[i] if i < len(metas) else None, lang, str(m))
+            for i, m in enumerate(pc["alert_msgs"])
+        ]
+    return pc
+
+
+def _localize_project_alerts(projects: list, lang: str) -> list:
+    return [_localize_project_alert(p, lang) if isinstance(p, dict) else p for p in projects]
+
+
+def _localize_view(out: dict, lang: str, *, raw_hosts: Iterable[Mapping[str, Any]] | None = None) -> dict:
+    """按请求语言统一本地化总览视图的系统展示字段，并剥离内部 *_i18n 元数据（不修改原快照对象）。"""
+    if isinstance(out.get("projects"), list):
+        out["projects"] = _localize_project_alerts(out["projects"], lang)
+    if isinstance(out.get("hostcheck"), dict):
+        from . import hostcheck as HC
+        out["hostcheck"] = HC.localize_view(out["hostcheck"], lang)
+    if lang != "en":
+        return out
+    if isinstance(out.get("hosts"), list):
+        raw_by_id = {
+            str(rh["id"]): rh
+            for rh in (raw_hosts or ())
+            if isinstance(rh, Mapping) and rh.get("id") is not None
+        }
+        out["hosts"] = [
+            _localize_host(h, lang, raw_host=raw_by_id.get(str(h.get("id"))) if h.get("id") is not None else None)
+            if isinstance(h, dict) else h
+            for h in out["hosts"]
+        ]
+    sv = out.get("server")
+    if isinstance(sv, dict) and ("holder" in sv or "bad" in sv):
+        from . import lease as LS
+        say = LS.text(cast(Any, sv), lang=lang)
+        if say:
+            out["server"] = {**sv, "say": say}
+    return out
+
+
 def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = False) -> dict:
     """看的人能看到的全局快照（#17、#211、#236、#442、#479、#528）：
     - lite=False（缺省）：返回完整权限投影（兼容既有单测、file:// 离线导出与 CLI）；
@@ -5236,7 +5351,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         out["person_colors"] = _build_person_colors(snap, vis_p, vis_a)
         _sync_view_disk_colors(out, out["person_colors"])
         out.update(announcements.announcements_view(who, util.now(), overview_data=out))
-        return out
+        return _localize_view(out, who.lang, raw_hosts=raw_hosts)
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
     assert acc is not None
     person, _ = person_of(who.name)
@@ -5257,7 +5372,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     storage_hosts.update(h["id"] for h in raw_hosts or () if member_owner(h) == who.name.lower())
     out["hosts"] = [_clean_host(h, acc.projects, lite=lite, show_storage=h["id"] in storage_hosts, vis_hosts=acc.hosts, vis_pools=my_pool_ids, my_colab_pools=my_colab_pools,
                                 shared_views=shared_views, people=people, times=times[h["id"]]) for h in snap.get("hosts") or [] if str(h.get("id")) in vis_hosts]
-    out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids, my_colab_pools=my_colab_pools) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
+    out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids, my_colab_pools=my_colab_pools, lang=who.lang) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
     out["ephemeral_ended"] = _ended_view(snap, acc.projects, my_colab_pools=my_colab_pools)
     out["colors"] = {k: v for k, v in (snap.get("colors") or {}).items() if k in acc.projects}
@@ -5287,7 +5402,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     else:
         out["occ"] = {}
     sv = snap.get("server")
-    out["server"] = {"role": sv.get("role"), "say": STANDBY_SAY if sv.get("role") == "standby" else ""} if isinstance(sv, dict) else None
+    standby_say = STANDBY_SAY if who.lang == "zh-CN" else i18n.t("errors.standby_view", who.lang)
+    out["server"] = {"role": sv.get("role"), "say": standby_say if sv.get("role") == "standby" else ""} if isinstance(sv, dict) else None
     if isinstance(snap.get("sched"), dict):
         out["sched"] = _clean_sched(snap.get("sched"), acc.projects, vis_hosts=acc.hosts, snap=snap, viewer_key=who.name.lower())
     out["disk"] = _view_disk(who, snap, acc.projects, acc=acc, person=person, lite=lite)
@@ -5311,7 +5427,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     out["person_colors"] = _build_person_colors(snap, vis_p, vis_a)
     _sync_view_disk_colors(out, out["person_colors"])
     out.update(announcements.announcements_view(who, util.now(), overview_data=out))
-    return out
+    return _localize_view(out, who.lang, raw_hosts=raw_hosts)
 
 
 def visible_ephemeral(who: Ident | None, snap: dict | None, project: str | None = None) -> list[dict]:

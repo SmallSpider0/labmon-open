@@ -288,15 +288,16 @@ def _tell_deployed(origs: dict[str, _Event], latest: dict[str, _Event]) -> None:
     by_user: dict[str, list[str]] = {}
     for rid, o in origs.items():
         iss = latest[rid].get("issue")
-        line = f"{rid}（{_report_title(o)[:40]}）" + (f"，#{iss}" if iss is not None else "")
+        issue_tail = i18n.notice("deployed_issue", issue=iss) if iss is not None else ""
+        line = i18n.notice("deployed_item", id=rid, subject=_report_title(o)[:40], issue=issue_tail)
         if o.get("project") in active:
             by_proj.setdefault(o["project"], []).append(line)
         if o.get("reporter"):
             by_user.setdefault(o["reporter"], []).append(line)
     for pid, lines in by_proj.items():
-        tell(pid, "report", f"问题报告的修复已部署上线：{'；'.join(lines)}。照常使用，仍有问题再用 labmon report 报", src="部署")
+        tell(pid, "report", i18n.notice("deployed_tell", reports=i18n.notice_parts(lines)), src="部署")
     for name, lines in by_user.items():
-        notify([i18n.notice("deployed", title="deployed_title", reports="；".join(lines))], to=[name], cat="project_alert")
+        notify([i18n.notice("deployed", title="deployed_title", reports=i18n.notice_parts(lines))], to=[name], cat="project_alert")
 
 
 def _collect_triage(events: Iterable[_Event]) -> dict[str, _Event]:

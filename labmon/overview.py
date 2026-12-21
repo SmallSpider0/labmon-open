@@ -57,10 +57,11 @@ from .projects import archived_rows, registered
 from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
 from .worker.pure import target_pause_hit, target_pause_view
 from . import storage
-from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_dur, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from . import i18n
 from .i18n import Notice
 from .health import lease_notice, up_notice
-from .health import ALERT_COOLDOWN_S, CollectionSample, alert_step, alert_summary, container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step, worker_alerts
+from .health import ALERT_COOLDOWN_S, CollectionSample, alert_step, alert_summary, container_step, dur_notice, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step, worker_alerts
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
 from .store import USAGE_KEEP_S
@@ -1397,7 +1398,7 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
     try:
         msgs, wake = B.check(hosts, t)                # 借来的主机：补齐指令、到点提醒、跑完归还；wake 给 labmon wait
     except Exception as x:  # noqa: BLE001
-        msgs, wake = [f"借用的检查出错：{x}"], []
+        msgs, wake = [i18n.notice("borrow_check_err", reason=x)], []
     ops_msgs += msgs
     disk_per_user: dict[str, list[str]] = {}
     try:
@@ -1424,7 +1425,7 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
         if cfg:
             F.record_mine(FB.usage_hosts(cfg, hosts), t, cfg)    # 自用主机与公共固定机的使用记录：样本取这一轮的 worker 状态（与组内服务器的小时行同一套）
     except Exception as x:  # noqa: BLE001
-        ops_msgs.append(f"自用主机的使用记录没记上：{x}")
+        ops_msgs.append(i18n.notice("mine_usage_err", reason=x))
     if groups is not None:
         groups.setdefault("host_lease", []).extend(host_msgs)
         groups.setdefault("fleet_ops", []).extend(ops_msgs)
@@ -1661,14 +1662,14 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         pool_data = {"error": str(ex), "pools": []}
     except Exception as ex:  # noqa: BLE001
         hosts, _ = strip_paused_stuck(hosts, sw=sw)
-        msg = f"共有算力池调度出错：{ex}"
+        msg = i18n.notice("pool_sched_err", reason=ex)
         notice_groups.setdefault("fleet_ops", []).append(msg)
         pool_data = {"error": str(ex), "pools": []}
     from . import hostmaint
     try:
         wake += hostmaint.tick(hosts, hcfg, t, lan_ok=lan["ok"] and use_ssh, pool_map=pm)
     except Exception as ex:  # noqa: BLE001 — 不影响其他主机与快照
-        notice_groups.setdefault("service", []).append(f"主机维护暂停推进（{type(ex).__name__}）")
+        notice_groups.setdefault("service", []).append(i18n.notice("host_maint_paused", err=type(ex).__name__))
     notices = [msg for group in notice_groups.values() for msg in group]
     # 启动探针仅供本轮维护核验，不写入页面快照，也不修改 Agent 原始状态。
     for entry in hosts:
@@ -1723,7 +1724,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
                           "totals": DB.clone_project_totals(active_totals.get(p["id"])) or DB.empty_project_totals()}
                          for p in projects],
             "archived": DB.attach_archived_totals(archived),     # 已归档的项目（projects.json，新的在前，附永久累计用量）：侧栏「已归档」与它的抽屉
-            "hostcheck": HC.view(t),                  # 看板服务所在机的体检（#166）：总览的「看板服务」小卡；不是 WSL 时 None
+            "hostcheck": HC.view(t, keep_i18n=True),    # 看板服务所在机的体检（#166）：保留 *_i18n 元数据，经 users.view 按请求语言渲染并剥离；不是 WSL 时 None
             "server": LS.view(t)}                     # 服务租约（#163）：这台是主还是备用；备用时不写快照，看板服务发页面时现填
     # 本轮共享盘更新与整份快照汇总完成后，再按最终 snap 统一协调项目色与人员色（活跃成员优先占前 12 主色并回写共享盘落盘，
     # 保证与 users.view() 首次即 100% 一致且下轮不跳色，#1251、#1266）
@@ -2252,7 +2253,7 @@ def _missing_file_notices(e: dict, c: dict, hs: dict, label: str, is_priv: bool,
     miss = {w["name"]: (w["why"], w.get("project")) for w in ((e.get("status") or {}).get("waiting") or []) if w.get("miss")}
     for n, (why, proj) in miss.items():               # 声明的依赖文件缺了：任务挡在队首不放行，通知一次
         if n not in hs.setdefault("miss", []):
-            msg = f"{label} 缺文件：{n} {why}"
+            msg = i18n.notice("missing_file", label=label, name=n, why=why)
             ev = {"host": e["id"], "kind": "missing", "msg": msg}
             if proj:
                 ev["project"] = proj
@@ -2302,7 +2303,9 @@ def _alert_sent(path: Path, owner: str | None, refs: list[tuple[str, str, float]
 
 def _alert_notice(path: Path, owner: str | None, kind: str, phase: str, recipients: tuple[str, ...],
                   items: list[tuple[str, float, str]]) -> AlertNotice:
-    msg = AlertNotice(alert_summary(kind, phase, [(hid, line) for hid, _, line in items]))
+    summary = alert_summary(kind, phase, [(hid, line) for hid, _, line in items])
+    msg = AlertNotice(str(summary), summary.key, summary.params, title_key=summary.title_key, title_params=summary.title_params)
+    msg.fallback_body, msg.fallback_title = summary.fallback_body, summary.fallback_title
     msg.hosts = tuple(hid for hid, _, _ in items)
     if recipients:
         msg.only = recipients
@@ -2340,7 +2343,7 @@ def collection_notices(kind: Literal["collect", "disk"], samples: dict[str, Coll
             event = alert_step(s, sample.bad, t, first_s=900, since=sample.since)
             if event:
                 key = event.phase, event.recipients
-                line = f"持续 {fmt_dur(t - event.since)}"
+                line = i18n.notice("alert_dur", elapsed=dur_notice(t - event.since))
                 batches.setdefault(key, []).append((label, event.since, line))
             if "since" not in s and ("recovered" not in s or t - s["recovered"] >= ALERT_COOLDOWN_S):
                 del st[label]
@@ -2466,7 +2469,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
         if bop:
             e["op_kind"], e["op_label"] = bop["kind"], bop["label"]
         if e.get("error") and bop:                       # 正在续租（或换人、关机）：连不上是预期的，不算掉线
-            e["health"] = {"state": "renew", "fails": 0, "since": None, "why": f"正在{FO.OP_NAMES.get(bop['kind'], bop['kind'])}"}
+            e["health"] = {"state": "renew", "fails": 0, "since": None, "why": i18n.notice("op_running", op=FO.op_name(bop["kind"]))}
             continue
         grace: dict | None = None
         if (track or e.get("error")) and not bop and not e.get("lan_off"):

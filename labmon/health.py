@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Mapping, TypedDict, cast
 
-from .i18n import notice
+from .i18n import Notice, notice, notice_parts
 from .config import fmt_dur, fmt_time, parse_time, relaunch_state, worker_on
 from .worker.keepalive import ka_card_stuck
 from .worker.pure import _fin
@@ -83,17 +83,23 @@ def alert_step(s: dict, bad: bool | None, t: float, *, first_s: float = 0, min_h
     return AlertEvent("escalate" if urgent else "first", s["since"])
 
 
-_WORKER_RULES = {
-    "slow": ("worker 状态停滞", dict(first_s=900, min_hits=2, escalate_s=3600)),
-    "missing": ("worker 不在", dict(first_s=600, escalate_s=3600)),
-    "relaunch": ("worker 自动拉起失败", dict(escalate_hits=2)),
-    "broken": ("worker 状态文件异常", dict(first_s=300, min_hits=3, escalate_s=1800)),
-    "ka_stuck": ("保活停不掉", dict(first_s=300, escalate_s=1800)),
-    "gate": ("内存闸门停止放行", dict(first_s=600, escalate_s=3600)),
-    "disk_gate": ("本地工作盘停止放行", dict(first_s=600, escalate_s=3600)),
-    "gpus_stale": ("GPU 采样失败", dict(first_s=600, escalate_s=3600)),
-    "oom": ("容器内存不足（OOM）", {}),
+_WORKER_RULES: dict[str, tuple[str, dict[str, Any]]] = {
+    "slow": ("alert_slow", dict(first_s=900, min_hits=2, escalate_s=3600)),
+    "missing": ("alert_missing", dict(first_s=600, escalate_s=3600)),
+    "relaunch": ("alert_relaunch", dict(escalate_hits=2)),
+    "broken": ("alert_broken", dict(first_s=300, min_hits=3, escalate_s=1800)),
+    "ka_stuck": ("alert_ka_stuck", dict(first_s=300, escalate_s=1800)),
+    "gate": ("alert_gate", dict(first_s=600, escalate_s=3600)),
+    "disk_gate": ("alert_disk_gate", dict(first_s=600, escalate_s=3600)),
+    "gpus_stale": ("alert_gpus_stale", dict(first_s=600, escalate_s=3600)),
+    "oom": ("alert_oom", {}),
 }
+
+
+def dur_notice(seconds: float) -> Notice:
+    """将 config.fmt_dur 的中文时长转为可按语言渲染的 Notice（health/overview/hostcheck 共用）。"""
+    value, unit = fmt_dur(seconds).split()
+    return notice({"秒": "hc_sec", "分钟": "hc_min", "小时": "hc_hour", "天": "hc_day"}[unit], n=value)
 
 
 _OOM_WINDOW = 1800
@@ -147,7 +153,7 @@ def _resource_hits(w: dict, e: dict, t: float) -> tuple[dict[str, bool], str]:
     if not info.get("gpus_stale") and "gpus" in info:
         w["has_gpu"] = bool(info["gpus"])
     kills, tasks = _oom_window(w, e, t)
-    detail = f"30 分钟内 OOM 杀进程 {kills} 次" if kills >= 2 else f"30 分钟内 OOM 中断 {tasks} 个任务"
+    detail = notice("alert_oom_kills", count=kills) if kills >= 2 else notice("alert_oom_tasks", count=tasks)
     return {
         "ka_stuck": affected,
         "gate": bool(waiting) and bool((st.get("gate") or {}).get("on")),
@@ -223,41 +229,53 @@ def worker_alerts(w: dict, e: dict, t: float, rec: dict, *, paused: bool) -> lis
     return out
 
 
-def _worker_detail(kind: str, ev: AlertEvent, e: dict, w: dict, t: float) -> str:
-    elapsed = fmt_dur(t - ev.since)
+def _worker_detail(kind: str, ev: AlertEvent, e: dict, w: dict, t: float) -> Notice:
+    elapsed = dur_notice(t - ev.since)
     if ev.phase == "recover":
-        return f"持续 {elapsed}"
+        return notice("alert_dur", elapsed=elapsed)
     if kind == "slow":
-        age = fmt_dur(e.get("age", t - ev.since))
-        return f"已 {age} 未更新状态"
+        age = dur_notice(e.get("age", t - ev.since))
+        return notice("alert_slow_age", age=age)
     if kind == "relaunch":
-        return f"连续失败 {w['failures']} 次，退出码 {w['rc']}"
+        return notice("alert_relaunch_fail", count=w["failures"], rc=w["rc"])
     if kind == "broken":
-        return f"已 {elapsed} 无法读取状态"
+        return notice("alert_broken_age", elapsed=elapsed)
     if kind == "missing":
-        return f"已 {elapsed} 无有效状态"
-    return f"持续 {elapsed}"
+        return notice("alert_missing_age", elapsed=elapsed)
+    return notice("alert_dur", elapsed=elapsed)
 
 
-def alert_summary(kind: str, phase: str, details: list[tuple[str, str]]) -> str:
-    """仅合并同收件人、同阶段的异常，处置建议只写一次。"""
-    titles = {"disk": "共享盘采集失败", "collect": "后台采集异常"}
-    title = titles[kind] if kind in titles else _WORKER_RULES[kind][0]
-    suffix = {"first": "", "escalate": "升级", "recover": "已恢复"}[phase]
-    unit = "项" if kind in titles else "台"
-    count = f"（{len(details)} {unit}）" if len(details) > 1 else ""
+def _alert_target(hid: str) -> str:
+    fixed = {"共享盘": "alert_target_shared_disk", "工作台": "alert_target_overview", "组内服务器": "alert_target_fleet"}
+    if hid in fixed:
+        return notice(fixed[hid])
+    if hid.startswith("项目 "):
+        return notice("alert_target_project", id=hid[3:])
+    return hid
+
+
+def alert_summary(kind: str, phase: str, details: list[tuple[str, str]], *, lang: str = "zh-CN") -> Notice:
+    """仅合并同收件人、同阶段的异常，处置建议只写一次。返回可按语言延迟渲染的 Notice。"""
+    title_key = {"disk": "alert_disk", "collect": "alert_collect"}.get(kind) or _WORKER_RULES[kind][0]
+    title = notice(title_key)
+    suffix = "" if phase == "first" else notice("alert_phase_" + phase)
+    unit = notice("alert_unit_item" if kind in ("disk", "collect") else "alert_unit_host")
+    count = notice("alert_count", count=len(details), unit=unit) if len(details) > 1 else ""
     by_detail: dict[str, list[str]] = {}
     for hid, line in details[:5]:
         by_detail.setdefault(line, []).append(hid)
-    lines = "；".join(f"{'、'.join(ids)} {line}" for line, ids in by_detail.items())
     if kind == "disk":
-        lines = details[0][1]
-    if len(details) > 5:
-        lines += f"；另有 {len(details) - 5} {unit}"
-    if phase != "recover":
-        lines += {"slow": "，进程仍在，看板未自动替换，请检查 worker.log",
-                  "missing": "，请检查 worker", "broken": "，请检查 status.json"}.get(kind, "")
-    return f"{title}{suffix}{count}：{lines}"
+        lines: str = details[0][1]
+    else:
+        groups: list[str] = [
+            notice("alert_group", ids=notice_parts([_alert_target(i) for i in ids], separator="list_parts"), line=line)
+            for line, ids in by_detail.items()
+        ]
+        lines = notice_parts(groups)
+    more: str = notice("alert_more", count=len(details) - 5, unit=unit) if len(details) > 5 else ""
+    tip: str = notice("alert_tip_" + kind) if phase != "recover" and kind in ("slow", "missing", "broken") else ""
+    msg = notice("alert_summary", heading=title, suffix=suffix, count=count, lines=lines, more=more, tip=tip)
+    return msg if lang == "zh-CN" else Notice(msg.render(lang), msg.key, msg.params)
 
 
 class LinkState(TypedDict, total=False):

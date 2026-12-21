@@ -15,7 +15,75 @@ from tests.sizes import SmallTest
 
 ROOT = Path(__file__).resolve().parents[1]
 BUDGET = ROOT / "tests/i18n_budget.json"
+PY_BUDGET = ROOT / "tests/py_i18n_budget.json"
 HAN = re.compile(r"[\u4e00-\u9fff]")
+_NOTICE_SINKS = frozenset({"notify", "_grab_notify", "AlertNotice"})
+_NOTICE_CTORS = frozenset({"notice", "notice_parts"})
+_MSG_LISTS = frozenset({"ops_msgs", "host_msgs", "auto_msgs"})
+_SAFE_NOTICE_HELPERS = frozenset({
+    "dur_notice", "op_name", "_step_notice", "alert_summary",
+    "down_notice", "up_notice", "lease_notice", "host_down_why",
+    "host_down_event_msg", "batch_notice", "standby_notice",
+})
+
+
+def _has_zh_literal(node):
+    import ast
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return bool(HAN.search(node.value))
+    if isinstance(node, ast.JoinedStr):
+        return any(isinstance(v, ast.Constant) and isinstance(v.value, str) and HAN.search(v.value) for v in node.values)
+    return False
+
+
+def _expr_has_raw_zh(node):
+    import ast
+    if _has_zh_literal(node):
+        return True
+    if isinstance(node, ast.Call):
+        fn = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        if fn in _NOTICE_CTORS or fn in ("Notice", "t", "_error_notice"):
+            return any(_expr_has_raw_zh(kw.value) for kw in node.keywords)
+        if fn in _SAFE_NOTICE_HELPERS:
+            return False
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return any(_expr_has_raw_zh(e) for e in node.elts)
+    if isinstance(node, ast.IfExp):
+        return _expr_has_raw_zh(node.body) or _expr_has_raw_zh(node.orelse)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _expr_has_raw_zh(node.left) or _expr_has_raw_zh(node.right)
+    return False
+
+
+def py_notice_zh_hits():
+    import ast
+    counts = {}
+    needles = (*_NOTICE_SINKS, *_NOTICE_CTORS, *_MSG_LISTS)
+    for path, rel in _repo_scan.iter_files(ROOT, "labmon", (".py",)):
+        text = path.read_text(encoding="utf-8")
+        if not any(tok in text for tok in needles):
+            continue
+        tree = ast.parse(text, filename=rel)
+        hit = 0
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            if fn in _NOTICE_SINKS:
+                if node.args and _expr_has_raw_zh(node.args[0]):
+                    hit += 1
+                if any(kw.arg == "holder_msg" and _expr_has_raw_zh(kw.value) for kw in node.keywords):
+                    hit += 1
+            elif fn in _NOTICE_CTORS:
+                if any(_expr_has_raw_zh(kw.value) for kw in node.keywords):
+                    hit += 1
+            elif fn in ("append", "extend") and isinstance(node.func, ast.Attribute):
+                val = node.func.value
+                if isinstance(val, ast.Name) and val.id in _MSG_LISTS and node.args and _expr_has_raw_zh(node.args[0]):
+                    hit += 1
+        if hit:
+            counts[rel] = hit
+    return counts
 
 
 def chinese_lines():
@@ -46,6 +114,9 @@ def dictionaries(lang):
 
 
 class I18nRatchetTest(SmallTest):
+    # 全仓 .py AST 扫描在负载下可能超过 SmallTest 默认 2s 截止时间，与 ArchRatchetTest 对齐。
+    TEST_DEADLINE_S = 15.0
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -106,6 +177,24 @@ class I18nRatchetTest(SmallTest):
 
     def test_no_new_hardcoded_chinese(self):
         check_budget()
+
+    def test_no_raw_chinese_in_notices_and_push(self):
+        limits = json.loads(PY_BUDGET.read_text(encoding="utf-8")) if PY_BUDGET.exists() else {}
+        counts = py_notice_zh_hits()
+        errors = [
+            f"{rel} 存在 {n} 处裸中文 notify/notice 参数，上限 {limits.get(rel, 0)}"
+            for rel, n in counts.items() if n > limits.get(rel, 0)
+        ]
+        self.assertEqual(errors, [])
+
+    def test_english_notify_entries_render_without_han(self):
+        en = self.words["en"]["notify"]
+        for key, value in en.items():
+            params = {name: "item" for name in i18n.PLACEHOLDER.findall(value)}
+            rendered = i18n.t("notify." + key, "en", **params)
+            self.assertTrue(rendered.strip(), key)
+            self.assertNotRegex(rendered, i18n.PLACEHOLDER, key)
+            self.assertNotRegex(rendered, HAN, key)
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--update"]:

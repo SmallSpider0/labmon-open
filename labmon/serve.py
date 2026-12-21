@@ -461,6 +461,8 @@ def _proj_snap_entry(
         if isinstance(parsed, dict):
             if viewer is not None:
                 parsed = CLP.filter_project_snapshot_for_viewer(parsed, viewer)
+                if isinstance(parsed.get("alerts"), list):
+                    parsed["alerts"] = [C.localize_alert(a, viewer.lang) if isinstance(a, dict) else a for a in parsed["alerts"]]
                 parsed.pop("announcements_all", None)
                 parsed.update(AN.announcements_view(viewer, _now()))
                 out_raw = json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -888,6 +890,13 @@ def start_migrate() -> threading.Thread | None:
     return th
 
 
+def _alert_meta(item: dict) -> dict | None:
+    raw = item.get("_i18n")
+    if not isinstance(raw, dict):
+        return None
+    return raw.get("page") if item.get("page") else raw.get("msg")
+
+
 def _project_alert_summary(alerts: list[dict]) -> dict:
     """池告警按池单列，等查看者权限确定后再合入摘要，避免撤权后从纯文本泄露。"""
     public, private = [], {}
@@ -900,7 +909,10 @@ def _project_alert_summary(alerts: list[dict]) -> dict:
             public.append(item)
     visible = [a for a in public if not C.is_host_link_down(a)]
     visible.sort(key=lambda a: not a["key"].startswith("no_work:"))
-    summary: dict = {"alerts": len(public), "alert_msgs": C.user_alerts(visible)[:8]}
+    top = visible[:8]
+    summary: dict = {"alerts": len(public), "alert_msgs": C.user_alerts(top)}
+    if any(_alert_meta(a) for a in top):
+        summary["alert_msgs_i18n"] = [_alert_meta(a) for a in top]
     if any(str(a.get("key") or "").startswith("no_work:") and a.get("wait_escalated") is True for a in visible):
         summary["alert_items"] = [
             {
@@ -908,10 +920,14 @@ def _project_alert_summary(alerts: list[dict]) -> dict:
                 "msg": a.get("page") or a["msg"],
                 **({"wait_escalated": True} if a.get("wait_escalated") is True else {}),
             }
-            for a in visible[:8]
+            for a in top
         ]
     if private:
         summary["pool_alerts"] = {pool: (len(items), C.user_alerts(items)[:8]) for pool, items in private.items()}
+        pool_i18n = {pool: [_alert_meta(a) for a in items[:8]] for pool, items in private.items()}
+        pool_i18n = {pool: ms for pool, ms in pool_i18n.items() if any(ms)}
+        if pool_i18n:
+            summary["pool_alerts_i18n"] = pool_i18n
     return summary
 
 
@@ -3512,7 +3528,7 @@ class Handler(BaseHTTPRequestHandler):
             if not cfg:
                 return self._send(404, "{}", "application/json")
             out = FB.preview(cfg, q.get("kind", "open"), q.get("sid") or None, q.get("person"), q.get("pool"),
-                             account=who.name, spec=q.get("spec") or None, gpus=q.get("gpus") or None)
+                             account=who.name, spec=q.get("spec") or None, gpus=q.get("gpus") or None, lang=self._lang)
         except (ConfigError, PF.PlatformError) as x:
             return self._json(409, {"error": str(x)})
         return self._json(200, out)
@@ -3794,7 +3810,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, out)
 
     def _post_fleet_grab_preview(self, path: str, who: U.Ident) -> None:
-        return self._fleet_grab_call(who, lambda cfg, body: FG.preview_task(cfg, body, account=who.name))
+        return self._fleet_grab_call(who, lambda cfg, body: FG.preview_task(cfg, body, account=who.name, lang=self._lang))
 
     def _post_fleet_grab_create(self, path: str, who: U.Ident) -> None:
         def _do(cfg: dict, body: dict) -> dict:

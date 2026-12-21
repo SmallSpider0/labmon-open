@@ -296,6 +296,7 @@ declare global {
   function helpRefreshMountedIntros(lang?: Language): void;
   function icon(name: string): string;
   function langNormPref(raw: unknown): MeLangReq["lang"];
+  function langSystemMatch(): {lang: Language; raw: string} | null;
   function langSystemResolve(): Language | null;
   function langPref(): MeLangReq["lang"];
   function langResolved(pref?: unknown): Language;

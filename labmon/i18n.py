@@ -40,7 +40,7 @@ def resolve_lang(pref: str = "auto", accept_language: str | None = None, env_lan
         accept_language = env_lang.split(".", 1)[0].split("@", 1)[0].replace("_", "-")
     best, weight = SUPPORTED_LANGS[0], 0.0
     for item in accept_language.split(","):
-        match = _LANGUAGE.fullmatch(item.strip())
+        match = _LANGUAGE.fullmatch(item.strip().replace("_", "-"))
         if match:
             q = float(match[2] or "1")
             lang = _BY_PRIMARY.get(match[1].lower())
@@ -124,6 +124,38 @@ class Notice(str):
 
     def title(self, lang: str) -> str:
         return _lookup(self.title_key, lang, self.title_params, self.fallback_title)
+
+    def to_meta(self) -> dict[str, object] | None:
+        if not self.key:
+            return None
+        return {"k": self.key, "p": {k: _encode_meta(v) for k, v in self.params.items()}}
+
+
+def _encode_meta(value: object) -> object:
+    if isinstance(value, Notice) and value.key:
+        return {"__n__": value.key, "p": {k: _encode_meta(v) for k, v in value.params.items()}, "f": value.fallback_body}
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return str(value) if isinstance(value, Notice) else value
+    if isinstance(value, (list, tuple)):
+        return [_encode_meta(v) for v in value]
+    return str(value)
+
+
+def _decode_meta(value: object) -> object:
+    if isinstance(value, dict) and isinstance(value.get("__n__"), str):
+        raw_p = value.get("p")
+        params = {str(k): _decode_meta(v) for k, v in raw_p.items()} if isinstance(raw_p, Mapping) else {}
+        return Notice(str(value.get("f") or ""), value["__n__"], params)
+    return value
+
+
+def render_meta(meta: object, lang: str, fallback: str) -> str:
+    """按快照落盘的精简 i18n 元数据渲染目标语言文案，失败或中文时回退原文。"""
+    if lang == "zh-CN" or not isinstance(meta, Mapping) or not isinstance(meta.get("k"), str):
+        return fallback
+    raw_p = meta.get("p")
+    params = {str(k): _decode_meta(v) for k, v in raw_p.items()} if isinstance(raw_p, Mapping) else {}
+    return _lookup(meta["k"], lang, params, fallback)
 
 
 def notice(key: str, *, title: str = "", title_params: Mapping[str, object] | None = None,

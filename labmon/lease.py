@@ -174,7 +174,7 @@ def flag() -> bool | None:
     return st["role"] == "primary" if st.get("role") else None
 
 
-def view(t: float | None = None) -> LeaseView | None:
+def view(t: float | None = None, *, lang: str = "zh-CN") -> LeaseView | None:
     """页面与 /api 用的主备情况（全局快照的 server）：role（primary / standby）、id（这台）、holder（主是谁）、renew（最后续约）、
     until（最晚何时这台能接管）、bad（租约文件写坏了的原因）、home（哪个 worker_home）、say（备用时页面横幅那句，text）；时刻都换成本机时钟。没跑过租约是 None。"""
     st = _load()
@@ -188,30 +188,33 @@ def view(t: float | None = None) -> LeaseView | None:
                        renew=r["renew"] + skew if r.get("renew") is not None else None,
                        until=r["renew"] + r.get("ttl", TTL) + skew if r.get("renew") is not None and not r.get("bad") else None)
             break
-    out["say"] = text(out)
+    out["say"] = text(out, lang=lang)
     return out
 
 
-def text(v: LeaseView | None = None) -> str:
+def text(v: LeaseView | None = None, *, lang: str = "zh-CN") -> str:
     """备用时的那句话（页面横幅、写请求的 409、命令行的拒绝同一句）。"""
     v = view() if v is None else v
     if not v or v["role"] != "standby":
         return ""
     from .service import standby_notice
     if v.get("bad"):
-        return standby_notice("standby_bad", home=v["home"], reason=v["bad"])
-    if v.get("holder"):
+        msg = standby_notice("standby_bad", home=v["home"], reason=v["bad"])
+    elif v.get("holder"):
         if TYPE_CHECKING:
             # 租约有效且有持有人时，view 同时给出续约和接管时刻。
             assert v["renew"] is not None and v["until"] is not None
-        return standby_notice("standby_holder", holder=v["holder"], renew=fmt_time(v["renew"]), until=fmt_time(v["until"]))
-    return standby_notice("standby_unknown")
+        msg = standby_notice("standby_holder", holder=v["holder"], renew=fmt_time(v["renew"]), until=fmt_time(v["until"]))
+    else:
+        msg = standby_notice("standby_unknown")
+    return msg if lang == "zh-CN" else msg.render(lang)
 
 
 def need(what: str = "这件事") -> None:
     """改东西之前的门：备用时报 ConfigError（命令行打印、看板回 409）。"""
     if not primary():
-        raise ConfigError(f"{what}没做：{text()}")
+        from .service import standby_notice
+        raise ConfigError(standby_notice("standby_blocked", what=what, detail=text()))
 
 
 # ---------------- 远端那一段 ----------------
@@ -336,8 +339,9 @@ def decide(readings: Mapping[str, Sequence[LeaseReading | None]], hs: list[str],
         st.update(id=me, primary=on, role=role, observed=t if on and got == len(hs) else None, t=round(t), homes=seen, since=st.get("since") if was == role else round(t))
         save_json(_file(), st)
     if was != role and (was or role == "standby"):     # 第一次跑租约就是主（升级后、新装）不算一件事
+        from . import i18n
         v = view(t)
-        msg = (f"这台看板服务（{me}）成为主：开始采集、续约" if role == "primary" else text(v))
+        msg = (i18n.notice("server_primary", id=me) if role == "primary" else text(v))
         log_events([{"kind": "server", "msg": msg}], t)
         from .service import log, notify            # service 在 notify 里延迟 import 本模块，这里同样延迟
         log(msg)

@@ -21,6 +21,12 @@ class LanguageTest(SmallTest):
             ("en;q=bad,en;q=1.1, *", "zh-CN"),
             ("fr,english,zh-Hans", "zh-CN"),
             ("zh-Hans,en", "zh-CN"),
+            ("zh-HK", "zh-CN"),
+            ("zh-Hans-HK", "zh-CN"),
+            ("zh_HK", "zh-CN"),
+            ("en-HK", "en"),
+            ("en_GB,zh_CN;q=0.8", "en"),
+            ("zh_HK;q=0.9,en_US;q=0.8", "zh-CN"),
             ("", "zh-CN"),
         ]:
             self.assertEqual(i18n.resolve_lang("auto", header), expected, header)
@@ -277,3 +283,134 @@ class LanguageAssetsTest(MediumTest):
         self.assertIn(r"Example\u003c/script>/*__PY:sample__*/null", script)
         for tpl in pages:
             self.assertIn(script, collect.render_page(tpl, {}))
+
+
+class SplitNoticeTest(SmallTest):
+    def test_split_notice_bilingual_matrix(self):
+        from labmon import push as P
+        self.assertEqual(P.split_notice("主机掉线：已离线 5 分钟"), ("主机掉线", "已离线 5 分钟"))
+        self.assertEqual(P.split_notice("Host offline: unreachable since 12:34", lang="en"), ("Host offline", "unreachable since 12:34"))
+        self.assertEqual(P.split_notice("Check https://example.org/a", lang="en"), ("labmon", "Check https://example.org/a"))
+        self.assertEqual(P.split_notice("Job finished at 12:34", lang="en"), ("labmon", "Job finished at 12:34"))
+        self.assertEqual(P.split_notice("A" * (P.TITLE_MAX + 1) + ": detail", lang="en"),
+                         ("labmon", "A" * (P.TITLE_MAX + 1) + ": detail"))
+        truncated_en = P.body("x" * (P.BODY_MAX + 50), lang="en")
+        self.assertTrue(truncated_en.endswith(P.MORE_EN))
+        self.assertTrue(P.body("中" * (P.BODY_MAX + 50), lang="zh-CN").endswith(P.MORE))
+
+
+class EnglishApiSmokeTest(MediumTest):
+    def setUp(self):
+        fixtures.isolated(self, primary=True, reset_overview=True)
+        self.enterContext(mock.patch.object(serve, "log"))
+        self.admin = fixtures.make_token()
+        self.headers = {"Accept-Language": "en-US"}
+
+    def test_me_overview_and_project_snapshot_in_english(self):
+        from labmon import caps as CP, fleet as F, hostcheck as HC, projects as PJ
+        prof = CP.CAP_PROFILES["leased_other"]
+        h = dict(prof.cfg)
+        CP.attach_caps(h, prof.cfg)
+        h["health"] = {"state": "renew", "fails": 0, "since": None, "why": "正在续租"}
+        h["op_kind"] = "renew"
+        al = collect.alert("disk_low:rent-a:/data", "both", "低盘", i18n.notice("low", host="rent-a", mount="/data", free="1.2"))
+        state.save_json(state.state_dir() / "snapshot.json", {
+            "generated": time.time(), "hosts": [h],
+            "projects": [{"id": "p1", "title": "p1", "alerts": 1, "alert_msgs": [str(al["page"])],
+                          "alert_msgs_i18n": [al["_i18n"]["page"]]}],
+            "server": {"role": "standby", "id": "s2", "since": 1, "holder": "s1",
+                       "renew": 100.0, "until": 700.0, "bad": None, "home": "/d", "say": "备用"},
+            "hostcheck": {"au": {"manual": True, "text": "不自动更新"}, "warn": {}, "err": {},
+                          "updates": {"list": [], "src": "task", "at": 1, "checked": 1, "err": None}},
+        })
+        code, _, raw = fixtures.memory_request("/api/me", self.admin, headers=self.headers)
+        self.assertEqual(code, 200)
+        me = json.loads(raw)
+        self.assertEqual(me["resolved_lang"], "en")
+        code, _, raw = fixtures.memory_request("/overview.json", self.admin, headers=self.headers)
+        self.assertEqual(code, 200)
+        ov = json.loads(raw)
+        han = r"[\u4e00-\u9fff]"
+        for tg in ov["hosts"][0]["tags"]:
+            self.assertNotRegex(tg["text"] + tg["tip"], han)
+        for why in ov["hosts"][0]["unsupported"].values():
+            self.assertNotRegex(why, han)
+        self.assertNotRegex(ov["hosts"][0]["health"]["why"], han)
+        self.assertNotRegex(ov["server"]["say"], han)
+        self.assertNotRegex(ov["hostcheck"]["au"]["text"], han)
+        if ov["projects"]:
+            self.assertNotRegex(ov["projects"][0]["alert_msgs"][0], han)
+            self.assertNotIn("alert_msgs_i18n", ov["projects"][0])
+        # 验证管理范围包含 p1 时项目告警摘要也会被渲染为英文且剥离元数据
+        adm_view = users.view(users.Ident(name="boss", role="admin", scopes=frozenset({"read"}), via="token", key="k-admin", lang="en"),
+                              json.loads((state.state_dir() / "snapshot.json").read_text("utf-8")))
+        self.assertNotRegex(adm_view["projects"][0]["alert_msgs"][0], han) if adm_view["projects"] else None
+        p_snap_in = state.load_json(state.state_dir() / "snapshot.json", {})
+        loc_proj = users._localize_view({"projects": p_snap_in["projects"]}, "en")["projects"][0]
+        self.assertNotRegex(loc_proj["alert_msgs"][0], han)
+        self.assertNotIn("alert_msgs_i18n", loc_proj)
+        self.assertNotIn("warn_i18n", ov["hostcheck"])
+        self.assertIsNotNone(HC.localize_view(ov["hostcheck"], "en"))
+        p_out = fixtures.mkdtemp(self)
+        state.save_json(p_out / "snapshot.json", {"generated": 1, "alerts": [al], "jobs": [], "lanes": [], "hosts": []})
+        proj = serve.Project.__new__(serve.Project)
+        proj.id, proj.out, proj.cfg = "p1", p_out, {"title": "p1"}
+        with mock.patch.object(PJ, "project_ids", return_value=["p1"]):
+            entry = serve._proj_snap_entry(proj, viewer=users.Ident(name="boss", role="admin", scopes=frozenset({"read"}), via="token", key="k-admin", lang="en"))
+        psnap = json.loads(serve._packed_raw(entry[1]))
+        self.assertNotIn("_i18n", psnap["alerts"][0])
+        self.assertNotRegex(psnap["alerts"][0]["page"], han)
+        self.assertIsNotNone(F)
+
+    def test_fleetboot_and_fleetgrab_preview_in_english(self):
+        from labmon import fleetboot as FB, fleetgrab as FG
+        han = r"[\u4e00-\u9fff]"
+        cfg = {"platform": "http://example.invalid/", "user": "u", "pools": ["pub"], "private_pools": [],
+               "public_max": 4, "private_max": 2, "port_range": [15151, 15155],
+               "servers": [{"id": "n1", "holder": "alice", "pool": "pub", "ssh": "u@192.0.2.1", "port": 15151, "job": "alice"}],
+               "interval": 600}
+        base = {"poolName": "pub", "poolId": 1, "cloneTaskRoleVOList": [{"specificationId": "s1", "specificationName": "1xA100", "imageName": "reg/a:1", "resourceCount": 1}]}
+        state.save_json(state.state_dir() / "fleet/boot.json", {"old": {"pool": "pub", "clone": base}})
+        state.save_json(state.state_dir() / "fleet/pools.json", {"t": 100.0, "pools": {"pub": {"id": 1, "specs": [{"specificationId": "s1", "specificationName": "1xA100", "quantityAvailable": 2, "specificationAmount": 4, "isSchedule": 1, "queueNum": 0}]}}, "images": {}})
+        state.save_json(state.state_dir() / "fleet/grab.json", {"version": 1, "tasks": [], "settings": {"interval_s": 60, "default_wait_h": 48}, "settings_rev": 1})
+        with mock.patch.object(FB, "person_of", return_value=("alice", None)), mock.patch.object(FB, "quota_usage", return_value={"public": 1, "private": 0, "public_max": 4, "private_max": 2, "by_id": {}}):
+            pv = FB.preview(cfg, "open", person="alice", pool="pub", tcp=lambda n, p: False, account="boss", lang="en")
+        self.assertTrue(all("code" in it for it in pv["items"]))
+        self.assertNotRegex(pv["image_src"], han)
+        for it in pv["items"]:
+            self.assertNotRegex(it["item"] + " " + it["note"], han)
+        with mock.patch.object(FG, "grab_quota_usage", return_value={"public": 1, "private": 0, "public_max": 4, "private_max": 2, "by_id": {}, "active_job_ids": set()}):
+            gpv = FG.preview_task(cfg, {"mode": "open", "person": "bob", "targets": [{"pool": "pub", "spec": "s1"}], "gpus": 1}, account="boss", lang="en")
+        self.assertNotRegex(gpv["quota"]["note"], han)
+        self.assertIn("reason_codes", gpv["target_checks"][0])
+        for s in gpv["target_checks"][0]["reasons"] + gpv["risks"]:
+            self.assertNotRegex(s, han)
+
+    def test_clean_proj_compute_strips_i18n_and_localizes_pool_alerts(self):
+        plain = dict(collect.alert("k1", "both", "纯文本"), pool_id="colab:alice")
+        self.assertNotIn("pool_alerts_i18n", serve._project_alert_summary([plain]))
+        pub = collect.alert("disk_low:h1:/d", "both", "低盘", i18n.notice("low", host="h1", mount="/d", free="1.0"))
+        prv = dict(collect.alert("disk_low:h2:/d", "both", "低盘", i18n.notice("low", host="h2", mount="/d", free="2.0")),
+                   pool_id="colab:alice")
+        summary = serve._project_alert_summary([pub, prv])
+        self.assertIn("pool_alerts_i18n", summary)
+        for res in (
+            users._clean_proj_compute(summary, my_colab_pools={"colab:alice"}),
+            users._clean_proj_compute(summary, my_colab_pools=set()),
+            users._clean_proj_compute(summary),
+        ):
+            self.assertNotIn("alert_msgs_i18n", res)
+            self.assertNotIn("pool_alerts_i18n", res)
+        zh_vis = users._clean_proj_compute(summary, my_colab_pools={"colab:alice"}, lang="zh-CN")
+        self.assertEqual(zh_vis["alerts"], 2)
+        en_vis = users._clean_proj_compute(summary, my_colab_pools={"colab:alice"}, lang="en")
+        self.assertNotIn("alert_msgs_i18n", en_vis)
+        self.assertNotIn("pool_alerts_i18n", en_vis)
+        self.assertEqual(len(en_vis["alert_msgs"]), 2)
+        for msg in en_vis["alert_msgs"]:
+            self.assertNotRegex(msg, r"[\u4e00-\u9fff]")
+        en_revoked = users._clean_proj_compute(summary, my_colab_pools=set(), lang="en")
+        self.assertEqual(en_revoked["alerts"], 1)
+        self.assertEqual(len(en_revoked["alert_msgs"]), 1)
+        self.assertNotIn("alert_msgs_i18n", en_revoked)
+        self.assertNotIn("pool_alerts_i18n", en_revoked)

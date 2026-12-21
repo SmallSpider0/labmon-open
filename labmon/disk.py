@@ -1687,12 +1687,12 @@ def _alerts(v: DB.JsonRow, t: float, per_user: dict[str, list[str]] | None = Non
     df, free = v["df"], v["df"]["free"]
     cur: dict[str, tuple[str, bool]] = {}
     if free < v["warn_gb"] * GIB:
-        cur["low"] = (f"共享盘告急：只剩 {free / GIB:.0f} GiB（低于 {v['warn_gb']} GiB）", True)
+        cur["low"] = (notice("disk_low_alert", free=f"{free / GIB:.0f}", limit=v["warn_gb"]), True)
     if v["eta"] is not None and v["eta"] < v["soon_days"] and free < SOON_FREE * df["total"]:
-        cur["soon"] = (f"共享盘将满：按近 24 小时速度约 {v['eta']} 天占满（剩 {free / GIB:.0f} GiB）", True)
+        cur["soon"] = (notice("disk_soon_alert", days=v["eta"], free=f"{free / GIB:.0f}"), True)
     prefix = f"[{v['domain_id']}] " if v.get("domain_id") not in (None, LEGACY_DOMAIN) else ""
     if prefix:
-        cur = {k: (prefix + m, n) for k, (m, n) in cur.items()}
+        cur = {k: (notice("prefixed_notice", prefix=prefix, msg=m), n) for k, (m, n) in cur.items()}
     for o in v["owners"]:
         title = {"name": o["name"], "prefix": prefix}
         if _burst(o["d24"], v):

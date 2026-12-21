@@ -1298,7 +1298,7 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
         try:
             a = analyze(parse(raw), cfg)
         except Exception as x:  # noqa: BLE001 — 解析出错当作这次没探到，不影响别的服务器
-            err = f"探针输出解析不了：{x}"
+            err = notice("probe_parse_err", reason=x)
     sc = a.pop("scan", None) if a else None
     # sc 只会从非空样本取出。
     if sc and cast(dict, a)["started"] and cast(dict, a).get("root"):      # 顺带扫了路径（scan_due）：存下，不进样本
@@ -1931,7 +1931,12 @@ def lease_notices(cfg: dict, sts: dict, t: float, per_user: dict[str, list[str]]
         ends.append((st if st is not None else {}, end))
     out = []
     for grp in lease_due(ends, t, MERGE_S):
-        msg = "租期将到：" + "、".join(f"{srv[i]['holder']} 剩 {(ends[i][1] - t) / 3600:.0f} 小时（{fmt_time(ends[i][1])}）" for i in grp)
+        from . import i18n
+        items: list[str] = [
+            i18n.notice("fleet_lease_item", holder=srv[i]["holder"], hours=f"{(ends[i][1] - t) / 3600:.0f}", at=fmt_time(ends[i][1]))
+            for i in grp
+        ]
+        msg = i18n.notice("fleet_lease_due", items=i18n.notice_parts(items, separator="list_parts"))
         for i in grp:
             _event("lease", srv[i]["id"], msg, t, srv[i]["holder"])
             if per_user is not None:

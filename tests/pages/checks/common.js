@@ -2579,4 +2579,39 @@ function registerSvgAndFilterMenu(ctx) {
     has(bVerify, 'data-lt-host="pool:p1"', "含冒号 lane.id 的 verify 告警应精确命中共享池车道");
     has(bVerify, 'data-lt-job="ver_j"', "verify 告警应保留正确任务名 ver_j");
   });
+
+  t("common", "langSystemMatch / langDescText 与 intro sysLang 归一化及命中标签展示", () => {
+    const fs = require("fs"), path = require("path"), vm = require("vm");
+    const C = mkCtx(ovSrc, OV, {filename: "overview.js", me: ADMIN_ME});
+    const probe = (langs, language, pref, eff) => {
+      C.navigator.languages = langs;
+      C.navigator.language = language;
+      return run(C, `({m: langSystemMatch(), r: langSystemResolve(), d: langDescText(${JSON.stringify(pref)}, ${JSON.stringify(eff)})})`);
+    };
+    const enHk = probe(["en-HK", "zh-CN"], "zh-CN", "auto", "en");
+    ok(enHk.m?.lang === "en" && enHk.m?.raw === "en-HK" && enHk.r === "en", "en-HK 应命中英文并保留原始标签");
+    run(C, 'ME.lang = "auto"; ME.resolved_lang = "en";');
+    ok(run(C, 'langDescText("auto", "en")') === "Language: System (en-HK → EN)", "英文跟随系统悬停提示应带命中标签");
+    const enUs = probe(["fr-FR", "en_US"], "fr-FR", "auto", "en");
+    ok(enUs.m?.lang === "en" && enUs.m?.raw === "en_US" && enUs.r === "en", "en_US 应经 _→- 归一化命中英文并保留原始标签");
+    ok(enUs.d === "Language: System (en_US → EN)", "en_US 悬停提示应保留原始标签");
+    const zhHk = probe(["zh_HK"], "zh_HK", "auto", "zh-CN");
+    ok(zhHk.m?.lang === "zh-CN" && zhHk.m?.raw === "zh_HK" && zhHk.r === "zh-CN", "zh_HK 应经 _→- 归一化命中中文");
+    run(C, 'ME.lang = "auto"; ME.resolved_lang = "zh-CN";');
+    ok(run(C, 'langDescText("auto", "zh-CN")') === "语言：跟随系统（zh_HK → 中文）", "中文跟随系统悬停提示应带命中标签");
+    const miss = probe(["fr-FR"], "de-DE", "auto", "zh-CN");
+    ok(miss.m === null && miss.r === null && miss.d === "语言：跟随系统（中文）", "无命中时应保持原简短提示");
+    const mismatch = probe(["en-HK"], "en-HK", "auto", "zh-CN");
+    ok(mismatch.d === "语言：跟随系统（中文）", "命中结果与传入生效语言不一致时不应拼接矛盾标签");
+    run(C, 'ME.lang = "en"; ME.resolved_lang = "en";');
+    ok(run(C, 'langDescText("en", "en")') === "Language: EN", "显式选择语言不应拼接系统命中标签");
+
+    const intro = fs.readFileSync(path.join(__dirname, "../../../docs/intro.html"), "utf8");
+    const sysLine = intro.match(/function sysLang\(\)\{[^\n]+\}/);
+    ok(!!sysLine, "docs/intro.html 应包含 sysLang 函数");
+    const runIntroSys = (languages, language) => vm.runInNewContext(`${sysLine[0]}; sysLang();`, {navigator: {languages, language}});
+    ok(runIntroSys(["en_HK"], "en_HK") === "en", "intro sysLang 应支持 en_HK 下划线归一化");
+    ok(runIntroSys(["zh_HK"], "zh_HK") === "zh-CN", "intro sysLang 应支持 zh_HK 下划线归一化");
+    ok(runIntroSys(["fr-FR"], "de-DE") === "zh-CN", "intro sysLang 无命中时应回退中文");
+  });
 }

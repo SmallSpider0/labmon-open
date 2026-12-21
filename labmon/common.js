@@ -5500,8 +5500,8 @@ function langNormPref(raw) {
   return raw === "zh-CN" || raw === "en" || raw === "auto" ? raw : "auto";
 }
 
-/** @returns {"zh-CN" | "en" | null} */
-function langSystemResolve() {
+/** @returns {{lang: "zh-CN" | "en", raw: string} | null} */
+function langSystemMatch() {
   const nav = typeof navigator !== "undefined" ? navigator : null;
   if (!nav) return null;
   const list = [];
@@ -5509,12 +5509,18 @@ function langSystemResolve() {
   if (typeof nav.language === "string" && nav.language) list.push(nav.language);
   for (const item of list) {
     if (typeof item !== "string") continue;
-    const low = item.trim().toLowerCase();
-    if (!low) continue;
-    if (low === "en" || low.startsWith("en-")) return "en";
-    if (low === "zh" || low.startsWith("zh-")) return "zh-CN";
+    const raw = item.trim();
+    if (!raw) continue;
+    const norm = raw.replace(/_/g, "-").toLowerCase();
+    if (norm === "en" || norm.startsWith("en-")) return {lang: "en", raw};
+    if (norm === "zh" || norm.startsWith("zh-")) return {lang: "zh-CN", raw};
   }
   return null;
+}
+
+/** @returns {"zh-CN" | "en" | null} */
+function langSystemResolve() {
+  return langSystemMatch()?.lang ?? null;
 }
 
 /** @returns {"auto" | "zh-CN" | "en"} */
@@ -5604,9 +5610,13 @@ function langBind(fn) {
  */
 function langDescText(pref, eff) {
   const activeLbl = eff === "en" ? "EN" : (I18N?.["zh-CN"]?.common?.lang_zh || "ZH");
-  const modeLbl = pref === "auto" ? t("common.lang_auto") : activeLbl;
-  if (pref === "auto") return t("common.lang_effective", {mode: modeLbl, active: activeLbl});
-  return t("common.lang_current", {mode: modeLbl});
+  const modeLbl = pref === "auto" ? t("common.lang_auto", undefined, {lang: eff}) : activeLbl;
+  if (pref === "auto") {
+    const matched = langSystemMatch();
+    const active = matched && matched.lang === eff ? `${matched.raw} → ${activeLbl}` : activeLbl;
+    return t("common.lang_effective", {mode: modeLbl, active}, {lang: eff});
+  }
+  return t("common.lang_current", {mode: modeLbl}, {lang: eff});
 }
 
 /**
