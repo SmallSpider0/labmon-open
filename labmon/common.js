@@ -3432,8 +3432,14 @@ function unacctPaused(h, g) {
     return (uu && s === uu) || (idx && s === idx);
   });
 }
+// 汇总时分别保留进程不可见和驱动不报显存的提示，避免一张卡覆盖另一张。
+function gpuUnsplitBadges(infos, hiddenLabel) {
+  const shared = infos.find(u => u.kind === "card_only");
+  return (infos.some(u => u.isUnknown) ? `<span class="badge b-mute">${esc(hiddenLabel)}</span>` : "")
+    + (shared ? `<span class="badge b-mute" ${tip(shared.tip)}>${esc(shared.badge)}</span>` : "");
+}
 function gpuUnacctInfo(h, g) {
-  const empty = {kind: "", paused: false, mb: 0, barMb: 0, busy: false, active: false, isExternal: false, isUnknown: false, isUnavailable: false,
+  const empty = {kind: "", paused: false, mb: 0, barMb: 0, busy: false, active: false, isExternal: false, isUnknown: false, isUnsplit: false, isUnavailable: false,
                  short: "", badge: "", badgeCls: "", segBg: "", segCls: "", segLabel: "", barBg: "", tip: "", line: ""};
   if (!g || typeof g !== "object") return empty;
   const rawKind = typeof g.unacct_kind === "string" ? g.unacct_kind : "";
@@ -3446,23 +3452,25 @@ function gpuUnacctInfo(h, g) {
   const why = typeof g.unacct_why === "string" ? g.unacct_why : "";
   const gib = mb > 0 ? _fmtGib1(mb) : "";
   // 兼容旧快照缺省 unacct_kind：仅当无明确 kind 时，按原规则把 paused / busy / >=512MiB 归为 external
-  const kind = rawKind === "unknown" || rawKind === "unavailable" || rawKind === "external"
+  const kind = rawKind === "card_only" || rawKind === "unknown" || rawKind === "unavailable" || rawKind === "external"
     ? rawKind
     : ((paused || busy || mb >= UNACCT_VRAM_MIN_MB) ? "external" : "");
   // barMb 供显存条绘制：若存在物理已用读数则严格钳制到 usedMb，保留 mb 给提示文案说明历史差额（如 unavailable 维持暂停时物理显存已回落）
   const barMb = mb > 0
     ? (usedMb != null ? Math.min(mb, usedMb) : mb)
-    : ((kind === "unknown" || kind === "unavailable") && usedMb != null ? usedMb : 0);
-  if (kind === "unknown") {
-    const base = why || t("common.vram_unacct_base");
-    const line = gib ? t("common.vram_unacct_line", {base, gib}) : base;
-    const tipTxt = t("common.vram_unacct_tip", {base, gib: gib ? t("common.vram_unacct_gib", {gib}) : ""});
+    : ((kind === "card_only" || kind === "unknown" || kind === "unavailable") && usedMb != null ? usedMb : 0);
+  if (kind === "unknown" || kind === "card_only") {
+    const shared = kind === "card_only";
+    const badge = t(shared ? "common.vram_card_only" : "common.vram_proc_hidden");
+    const base = shared ? t("common.vram_card_only_tip") : why || t("common.vram_unacct_base");
+    const line = !shared && gib ? t("common.vram_unacct_line", {base, gib}) : base;
+    const tipTxt = shared ? base : t("common.vram_unacct_tip", {base, gib: gib ? t("common.vram_unacct_gib", {gib}) : ""});
     return {
       kind, paused: false, mb, barMb, busy: false, active: true,
-      isExternal: false, isUnknown: true, isUnavailable: false,
-      short: gib ? t("common.vram_unacct_short", {gib}) : t("common.vram_proc_hidden"),
-      badge: t("common.vram_proc_hidden"), badgeCls: "b-mute",
-      segBg: "var(--vram-unknown)", segCls: "hatch-soft", segLabel: t("common.vram_unattr"),
+      isExternal: false, isUnknown: !shared, isUnsplit: true, isUnavailable: false,
+      short: !shared && gib ? t("common.vram_unacct_short", {gib}) : badge,
+      badge, badgeCls: "b-mute",
+      segBg: "var(--vram-unknown)", segCls: "hatch-soft", segLabel: shared ? badge : t("common.vram_unattr"),
       barBg: "", tip: tipTxt, line,
     };
   }
@@ -3472,7 +3480,7 @@ function gpuUnacctInfo(h, g) {
     const tipTxt = line + (gib ? t("common.vram_qfail_tip_gib", {gib}) : "");
     return {
       kind, paused, mb, barMb, busy: false, active: true,
-      isExternal: false, isUnknown: false, isUnavailable: true,
+      isExternal: false, isUnknown: false, isUnsplit: false, isUnavailable: true,
       short: t(paused ? "common.vram_qfail_short_p" : "common.vram_qfail_short"),
       badge: t(paused ? "common.vram_qfail_badge_p" : "common.vram_qfail_short"), badgeCls: "b-mute",
       segBg: "var(--vram-unavail)", segCls: "hatch-soft", segLabel: t("common.vram_qfail_short"),
@@ -3492,7 +3500,7 @@ function gpuUnacctInfo(h, g) {
       : t("common.vram_ext_b_tip", {gib: gib ? t("common.vram_ext_gib", {gib}) : "", sh: busy ? t("common.vram_ext_sh_tip") : ""});
     return {
       kind, paused, mb, barMb, busy, active: !!(paused || busy || mb >= UNACCT_VRAM_MIN_MB),
-      isExternal: true, isUnknown: false, isUnavailable: false,
+      isExternal: true, isUnknown: false, isUnsplit: false, isUnavailable: false,
       short: paused ? t("common.vram_ext_short") : (mb >= UNACCT_VRAM_MIN_MB ? t("common.vram_ext_short_g", {gib}) : ""),
       badge: paused ? t("common.vram_ext_badge") : "", badgeCls: paused ? "b-warn" : "",
       segBg: "var(--warn)", segCls: "hatch", segLabel: t("common.vram_ext_short"),
@@ -3602,7 +3610,7 @@ function hostGpuCards(h, opts = {}) {
         detailLines = [`${otherNames.length ? t("common.gcell_who_busy", {names: otherNames.join(listSep)}) : t("common.gcell_other_busy")}${xNote}`];
         if (maxEta) detailLines.push(t("common.gcell_eta_line", {ts: tsNear(maxEta)}));
       }
-      if (uInfo.isUnknown && uInfo.line) detailLines.push(uInfo.line);
+      if (uInfo.isUnsplit && uInfo.line) detailLines.push(uInfo.line);
       else if (uInfo.isUnavailable && uInfo.line) detailLines.push(uInfo.line);
       if (holdNote) detailLines.push(t("common.gcell_hold_line", {note: holdNote}));
     } else if (exts.length || otherJobP.length || orphanJobP.length || otherP.length || unacct || ownerPaused || kaStuckCard) {
@@ -3681,12 +3689,12 @@ function hostGpuCards(h, opts = {}) {
       state = "ka";
       label = t("common.keepalive");
       bg = "var(--ok)";
-      detailLines = [uInfo.isUnknown || uInfo.isUnavailable ? uInfo.line : t("common.gcell_free_ka_tip")];
+      detailLines = [uInfo.isUnsplit || uInfo.isUnavailable ? uInfo.line : t("common.gcell_free_ka_tip")];
     } else {
       state = "free";
       label = t("common.gcell_free");
       bg = "var(--ok)";
-      detailLines = [uInfo.isUnknown || uInfo.isUnavailable ? uInfo.line : t("common.gcell_free_tip")];
+      detailLines = [uInfo.isUnsplit || uInfo.isUnavailable ? uInfo.line : t("common.gcell_free_tip")];
     }
     return {
       i: idx, uuid: uu, name: g.name || "", backend: g.backend || "", g,

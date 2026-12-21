@@ -873,7 +873,12 @@ function poolVramState(h, eh) {
     let cardOther = 0;
     const jobProcs = mine.filter(p => p.owner === "job" || p.owner === "other_job");
     const nonJobMb = mine.filter(p => p.owner !== "job" && p.owner !== "other_job").reduce((a, p) => a + Math.max(0, Number(p.mb || 0)), 0);
-    if (jobProcs.length) {
+    const estimated = finiteNum(g.vram_est_mb);
+    if (estimated != null) {
+      const j = cardRuns.find(j => j.use?.vram_by?.[g.uuid] === estimated);
+      if (j && !isOtherJob(j) && visibleProject(j.project)) cardProj.set(j.project, estimated);
+      else cardOther += estimated;
+    } else if (jobProcs.length) {
       for (const p of jobProcs) {
         const mb = Math.max(0, Number(p.mb || 0));
         if (!(mb > 0)) continue;
@@ -921,7 +926,7 @@ function poolVramState(h, eh) {
           cardOther += mb;
         }
       }
-    } else if (cardRuns.length && !uInfo.isUnknown && !uInfo.isUnavailable) {
+    } else if (cardRuns.length && !uInfo.isUnsplit && !uInfo.isUnavailable) {
       // gpu_procs 缺失或未采到任务进程时，仅在显存归属可核实时按逐卡 use.vram_by（无则按 use.vram / 卡数；缺省均分）分摊扣除外部/保活后的已用显存
       const avail = Math.max(0, effUsed - nonJobMb - (uInfo.isExternal ? gUnacct : 0));
       if (avail > 0) {
@@ -952,7 +957,7 @@ function poolVramState(h, eh) {
     for (const [pid, mb] of cardProj.entries()) byProj.set(pid, (byProj.get(pid) || 0) + mb * scale);
     otherMb += cardOther * scale;
     const remMb = Math.max(0, effUsed - jobCap);
-    if (uInfo.isUnknown) unknownMb += remMb;
+    if (uInfo.isUnsplit || estimated != null) unknownMb += remMb;
     else if (uInfo.isUnavailable) unavailMb += remMb;
     else extMb += remMb;
     totMb += gTot;

@@ -638,7 +638,7 @@ module.exports = function register(ctx) {
     has(ph, "外部占卡");
     has(tips(ph), "外部（如宿主机）占卡暂停放行");
   });
-  t("overview", "逐卡显存归属三态对照：unknown/unavailable 中性展示、external 保留警告与 null 显存不写 0（#1443 PR 3b）", () => {
+  t("overview", "逐卡显存归属对照：unknown/unavailable 中性展示、external 保留警告与 null 显存不写 0（#1443 PR 3b）", () => {
     const S = JSON.parse(JSON.stringify(OV));
     const mkHost = (id, g, roomUnacct, jobs = [], done = []) => {
       const h = JSON.parse(JSON.stringify(OV.hosts[0]));
@@ -653,6 +653,7 @@ module.exports = function register(ctx) {
       use: {vram: null, vram_peak: null, ram: 2.0, ram_peak: 2.5, cores: 1.5, nproc: 1}};
     S.hosts.push(
       mkHost("wsl-unknown", {i: 0, uuid: "U0", name: "RTX 4090", used: 12800, total: 24576, util: 72, unacct_kind: "unknown", unacct_mb: 12800, unacct_busy: false, unacct_why: "有运行任务，当前环境无法获取完整的逐进程显存"}, [], [unkJob], [{name: "wsl_eval_s0", project: "proj-a", rc: "0", min: 10, t0: NOW - 1200, t1: NOW - 600, root: "/w/proj-a", queue: "jobs.txt", vram_peak: null}]),
+      mkHost("wsl-shared", {i: 0, uuid: "U0", name: "GPU", used: 11216, total: 24576, util: 70, unacct_kind: "card_only", unacct_mb: 11216}, [], [unkJob, {...unkJob, name: "second", pid: 4101}]),
       mkHost("wsl-external", {i: 0, uuid: "E0", name: "RTX 4090", used: 6400, total: 24576, util: 35, unacct_kind: "external", unacct_mb: 6400, unacct_busy: true, unacct_why: "外部未归因显存 6.2 GiB"}, ["E0"]),
       mkHost("wsl-unavail", [
         {i: 0, uuid: "A0", name: "RTX 4090", used: 8192, total: 24576, util: 10, unacct_kind: "unavailable", unacct_mb: 0, unacct_busy: false, unacct_why: "GPU 进程查询失败"},
@@ -660,6 +661,24 @@ module.exports = function register(ctx) {
       ], ["A1"]),
     );
     const C = ovCtx(S, RR);
+    const mixed = run(C, 'gpuUnsplitBadges(["unknown", "card_only"].map(unacct_kind => gpuUnacctInfo(null, {unacct_kind})), t("member.home_proc_hidden"))');
+    has(mixed, "仅整卡显存"); has(mixed, "进程不可见");
+    const shared = page(C, "#/host/wsl-shared");
+    has(run(C, 'hostNowSec(D.hosts.find(h => h.id === "wsl-shared"))'), "仅整卡显存");
+    const solo = run(C, `(() => {
+      const h = JSON.parse(JSON.stringify(D.hosts.find(h => h.id === "wsl-unknown")));
+      h.status.info.gpus = [{uuid: "U0", used: 11216, total: 24576, vram_est_mb: 10416}];
+      h.status.running[0].use.vram_by = {U0: 10416};
+      h.status.gpu_procs = [{uuid: "U0", owner: "job", mb: 0}];
+      return poolVramState({online: true}, h);
+    })()`);
+    ok(solo.extMb === 0 && solo.unknownMb === 800, "独用估算和桌面基线不计外占");
+    has(shared, "仅整卡显存"); has(shared, "同卡多任务无法拆分逐任务显存");
+    ok(!shared.includes("进程不可见") && !shared.includes("外部占卡"), "拼卡只显示整卡提示");
+    const en = ovCtx(S, RR);
+    run(en, 'ME = {...ME, lang: "en", resolved_lang: "en"}');
+    const english = page(en, "#/host/wsl-shared");
+    has(english, "Card VRAM only"); has(english, "scheduling uses remaining card VRAM");
     const hpU = page(C, "#/host/wsl-unknown");
     clean(hpU, "unknown 主机页");
     has(hpU, "var(--vram-unknown)"); has(hpU, "hatch-soft"); has(hpU, "进程不可见"); has(hpU, "未归属");
@@ -725,6 +744,8 @@ module.exports = function register(ctx) {
     const kpiU = run(PC, "(() => { const m = {}; kpiMemCard(m, D.hosts[0].gpus.map(g => ({...g, host: D.hosts[0]})), {multi: false, gpuSum: false, gname: g => 'GPU' + g.index, dot: (_, s) => s, runN: 1}); return m.mem.body; })()");
     has(kpiU, "未核实归属进程"); has(kpiU, "var(--vram-unknown)");
     ok(!kpiU.includes("PID null") && !kpiU.includes("外部占卡"), "KPI 显存详情不应显示 PID null 或外部占卡");
+    const phShared = run(PC, 'D.hosts[0].gpus[0].unacct_kind = "card_only"; resourcesCard()');
+    has(phShared, "仅整卡显存"); has(tips(phShared), "按整卡剩余显存正常调度");
     // 4 台以上主机折叠汇总：仅 unknown 不算告警，external 暂停才计入告警台数
     const PS4 = JSON.parse(JSON.stringify(PJ));
     while (PS4.hosts.length < 4) PS4.hosts.push({...JSON.parse(JSON.stringify(PS4.hosts[0])), id: "h-extra-" + PS4.hosts.length, label: "H" + PS4.hosts.length, ok: true, stale: false, mounts: [], gpus: [{index: 0, uuid: "UX", name: "RTX 4090", util: 10, mem_used: 4000, mem_total: 24576, unacct_kind: "unknown", unacct_mb: 4000, unacct_paused: true}]});

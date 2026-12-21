@@ -113,6 +113,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.gate, self.failcnt, self.ovr, self.seen = False, None, [], set()
         self.failcnt_oom, self.failcnt_t, self.failcnt_pend, self.failcnt_peak, self.failcnt_last_fc = None, None, 0, None, None
         self._prev_started = None             # 上一份状态的容器/主机启动时刻（用于区分同容器停机 OOM 与容器重建计数归零，#873）
+        self._idle_vram = {}                 # 每卡最近一次空闲显存（MiB）
         self.uwin = {}                        # 卡 UUID → 近 UTIL_WIN_S 秒的 (时刻, 利用率)：「在用时多高」，保活在的那几轮不记（util10，fit 用）
         self.bwin = {}                        # 卡 UUID → 近 BUSY_WIN_S 秒的 (时刻, 利用率, 占卡率)：「吃满程度」，只有保活的那几轮记 0（gpu_busy，页面用，#51）
         self.bka = {}                         # 卡 UUID → 这一轮只有保活时保活顶出来的原值（gpu_busy 的 ka）
@@ -1935,7 +1936,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         prev_unacct = self.other.get("unacct") or {}
         prev_busy = {u for u, v in prev_unacct.items() if v.get("busy")}
         bindings = _M.gpu_bindings(jobs, mine, procs, gp)
-        unacct = _M.unacct_vram(gpus, gp, bindings=bindings, prev_busy=prev_busy, apps_ok=apps_ok, previous=prev_unacct)
+        unacct = _M.unacct_vram(gpus, gp, bindings=bindings, prev_busy=prev_busy, apps_ok=apps_ok, previous=prev_unacct,
+                                 idle=self._idle_vram)
         # 保守预留仍含物理差额。只有已确认的外部用量能进入任务干扰与历史。
         reserved = dict(ovram)
         observed_gp = gp if apps_ok else []
@@ -1946,6 +1948,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             u = unacct.get(uu)
             g["unacct_kind"] = (u or {}).get("kind", "")
             if not u:
+                continue
+            if "estimate" in u:
+                g["vram_est_mb"] = u["estimate"]
+                if self.guest():
+                    # 借用机仍保留物理占用保护，查询失败时沿用，不能记成外部活跃。
+                    reserved[uu] = u["deduct"] = g["used"]
                 continue
             g["unacct_why"] = u["why"]
             if u["deduct"] > 0:
