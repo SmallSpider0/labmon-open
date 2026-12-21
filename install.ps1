@@ -55,8 +55,20 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     throw "[labmon] 未检测到 git。请先安装 Git for Windows 后重试。"
 }
 
-$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("labmon-install-" + [System.Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
+# 克隆前还不能导入 dist，回退位置与 dist._data_root() 保持一致。
+$TmpName = "labmon-install-" + [System.Guid]::NewGuid().ToString("N")
+try {
+    $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) $TmpName
+    New-Item -ItemType Directory -Path $TmpDir | Out-Null
+} catch {
+    try {
+        $DataHome = if ($env:XDG_DATA_HOME) { $env:XDG_DATA_HOME } elseif ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME "AppData\Local" }
+        $TmpDir = Join-Path $DataHome "labmon\.tmp\$TmpName"
+        $TmpDir = (New-Item -ItemType Directory -Force -Path $TmpDir).FullName
+    } catch {
+        throw "[labmon] 无法创建临时目录。请设置 XDG_DATA_HOME=<可写目录>，或在非受限终端重新运行安装脚本。"
+    }
+}
 $SrcDir = Join-Path $TmpDir "repo"
 $ArgsJson = Join-Path $TmpDir "args.json"
 $FixedOut = Join-Path $TmpDir "fixed_bin"
