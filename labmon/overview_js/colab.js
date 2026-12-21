@@ -737,13 +737,12 @@ function colabEffectiveCap(p) {
 }
 
 /**
- * 统一生成 Colab 池并发模式与探测现状大白话摘要（主卡、编辑抽屉与只读详情共用唯一实现）。
+ * 统一生成 Colab 池自动探测并发摘要（主卡、编辑抽屉与只读详情共用唯一实现）。
  * 严格使用空值判断区分 detected_cap === 0 与 null/undefined。
  * @param {any} p
  * @param {number} [now]
  */
 function colabConcurrencySummary(p, now = (D?.generated || Date.now() / 1000)) {
-  const mode = p?.concurrency_mode === "auto" ? "auto" : "manual";
   const maxC = Math.max(1, Math.round(Number(p?.max_concurrent || 1)));
   const effCap = colabEffectiveCap(p);
   const hasDetected = p?.detected_cap !== null && p?.detected_cap !== undefined
@@ -763,48 +762,29 @@ function colabConcurrencySummary(p, now = (D?.generated || Date.now() / 1000)) {
   const atSuffix = detectedAt !== null ? t("colab.cap_confirmed_at", {ts: tsNear(detectedAt)}) : "";
   if (hasDetected && detected === 0) {
     return {
-      mode, maxC, effCap, detected: 0, hasDetected: true, detectedAt, nextProbeAt, probeHint,
+      maxC, effCap, detected: 0, hasDetected: true, detectedAt, nextProbeAt, probeHint,
       tone: "warn",
       badge: t("colab.cap_full_badge"),
       text: t("colab.cap_full_text"),
       tip: t("colab.cap_full_tip", {at: atSuffix}),
     };
   }
-  if (mode === "auto") {
-    if (!hasDetected) {
-      return {
-        mode, maxC, effCap, detected: null, hasDetected: false, detectedAt, nextProbeAt, probeHint: "",
-        tone: "mute",
-        badge: t("colab.cap_auto_badge"),
-        text: t("colab.cap_auto_text", {max: maxC}),
-        tip: t("colab.cap_auto_tip", {max: maxC}),
-      };
-    }
-    const text = t("colab.cap_auto_det_text", {det: detected, probe: probeHint ? ` · ${probeHint}` : ""});
+  if (!hasDetected) {
     return {
-      mode, maxC, effCap, detected, hasDetected: true, detectedAt, nextProbeAt, probeHint,
-      tone: detected < maxC ? "acc" : "ok",
-      badge: t("colab.cap_auto_det_badge", {det: detected}),
-      text,
-      tip: t("colab.cap_auto_det_tip", {max: maxC, det: detected, at: atSuffix, probe: probeHint ? `${t("colab.sep_semi")}${probeHint}` : ""}),
+      maxC, effCap, detected: null, hasDetected: false, detectedAt, nextProbeAt, probeHint: "",
+      tone: "mute",
+      badge: t("colab.cap_auto_badge"),
+      text: t("colab.cap_auto_text", {max: maxC}),
+      tip: t("colab.cap_auto_tip", {max: maxC}),
     };
   }
-  if (hasDetected && detected !== null && detected > 0 && detected < maxC) {
-    const text = t("colab.cap_manual_det_text", {max: maxC, det: detected});
-    return {
-      mode, maxC, effCap, detected, hasDetected: true, detectedAt, nextProbeAt, probeHint,
-      tone: "warn",
-      badge: t("colab.cap_manual_badge", {max: maxC}),
-      text,
-      tip: t("colab.cap_manual_det_tip", {max: maxC, det: detected, at: atSuffix, probe: probeHint ? t("colab.paren_sp", {text: probeHint}) : ""}),
-    };
-  }
+  const text = t("colab.cap_auto_det_text", {det: detected, probe: probeHint ? ` · ${probeHint}` : ""});
   return {
-    mode, maxC, effCap, detected, hasDetected, detectedAt, nextProbeAt, probeHint: "",
-    tone: "mute",
-    badge: t("colab.cap_manual_badge", {max: maxC}),
-    text: t("colab.cap_manual_text", {max: maxC}),
-    tip: t("colab.cap_manual_tip", {max: maxC}),
+    maxC, effCap, detected, hasDetected: true, detectedAt, nextProbeAt, probeHint,
+    tone: detected < maxC ? "acc" : "ok",
+    badge: t("colab.cap_auto_det_badge", {det: detected}),
+    text,
+    tip: t("colab.cap_auto_det_tip", {max: maxC, det: detected, at: atSuffix, probe: probeHint ? `${t("colab.sep_semi")}${probeHint}` : ""}),
   };
 }
 
@@ -1659,7 +1639,6 @@ function colabPoolsList() {
     is_owner: true,
     member_weights: {[owner]: 1},
     member_cu_7d: {[owner]: 0},
-    concurrency_mode: "manual",
     max_concurrent: Math.max(1, ephHosts.filter(h => h.worker_up).length || 1),
     effective_cap: Math.max(1, ephHosts.filter(h => h.worker_up).length || 1),
     detected_cap: null,
@@ -2988,7 +2967,6 @@ function colabDriveManualFold(pid, ds, opts = {}) {
 /** 与后端 labmon/colab_pool/model.py 对齐的 Colab 池默认策略常量（仅作离线/合成快照缺 has_custom_config 时的兜底比对）。 */
 const COLAB_POOL_DEFAULTS = {
   pack_policy: "pool",
-  concurrency_mode: "auto",
   max_concurrent: 5,
   default_timeout_min: 360,
   idle_release_s: 300,
@@ -3052,7 +3030,6 @@ function colabPoolIsUsable(p) {
   const cleanLabel = String(p.label || "").trim();
   const hasManualCfg = p.has_custom_config === true
     || (p.pack_policy && p.pack_policy !== COLAB_POOL_DEFAULTS.pack_policy)
-    || (typeof p.concurrency_mode === "string" && p.concurrency_mode !== COLAB_POOL_DEFAULTS.concurrency_mode)
     || (typeof p.max_concurrent === "number" && p.max_concurrent !== COLAB_POOL_DEFAULTS.max_concurrent)
     || (typeof p.default_timeout_min === "number" && p.default_timeout_min !== COLAB_POOL_DEFAULTS.default_timeout_min)
     || (typeof p.idle_release_s === "number" && p.idle_release_s !== COLAB_POOL_DEFAULTS.idle_release_s)
@@ -4331,7 +4308,7 @@ function colabEditInit(pid, section = "") {
   const p = existing || {
     pool_id: pid, owner: pid.replace(/^colab:/, ""), label: t("colab.default_pool_label", {owner: pid.replace(/^colab:/, "")}),
     members: [pid.replace(/^colab:/, "")], is_owner: true,
-    concurrency_mode: "auto", max_concurrent: 5, effective_cap: 5,
+    max_concurrent: 5, effective_cap: 5,
     detected_cap: null, detected_cap_at: null, next_probe_at: null,
     default_timeout_min: 360, default_max_cu: null, idle_release_s: 300, require_drive_sync: false,
     subscription: null, expire_at: null, pre_open: true, provider_online: false, provider_info: null,
@@ -4355,12 +4332,10 @@ function colabEditInit(pid, section = "") {
   const sub = p.subscription || {};
   const effDriveSync = colabPoolRequiresDriveSync(p);
   const rawExpStr = typeof p.expire_at === "string" && /^\d{4}-\d{2}-\d{2}$/.test(p.expire_at.trim()) ? p.expire_at.trim() : "";
-  const initMode = p.concurrency_mode === "auto" ? "auto" : "manual";
   const initForm = {
     label: String(p.label || ""),
-    concurrency_mode: initMode,
     pack_policy: p.pack_policy ?? COLAB_POOL_DEFAULTS.pack_policy,
-    max_concurrent: String(p.max_concurrent ?? (initMode === "auto" ? 5 : 1)),
+    max_concurrent: String(p.max_concurrent ?? 5),
     default_timeout_min: String(p.default_timeout_min ?? 360),
     min_balance_cu: String(p.min_balance_cu ?? ""),
     member_cu_limit: String(p.member_cu_limit ?? ""),
@@ -4736,7 +4711,7 @@ function colabValidateWeights(st, members) {
 }
 
 /**
- * 渲染编辑抽屉基础配置内的并发上限区块：池主可切换自动探测/手动封顶并配置上限，非池主仅只读展示并发摘要。
+ * 渲染编辑抽屉基础配置内的安全并发上限区块：池主可设置上限，非池主仅只读展示并发摘要。
  * @param {any} st
  * @param {any} p
  * @param {boolean} isOwner
@@ -4746,7 +4721,6 @@ function colabValidateWeights(st, members) {
 function colabEditCapSec(st, p, isOwner, dis, now) {
   const f = st.form, orig = st.origForm;
   const capInfo = colabConcurrencySummary(p || {
-    concurrency_mode: f.concurrency_mode,
     max_concurrent: Number(f.max_concurrent || 1),
     effective_cap: Number(f.max_concurrent || 1),
     detected_cap: null,
@@ -4757,30 +4731,20 @@ function colabEditCapSec(st, p, isOwner, dis, now) {
       <div class="sm mut">${esc(capInfo.text)}</div>
     </div>`;
   }
-  const isAuto = f.concurrency_mode === "auto";
-  const capLbl = isAuto ? t("colab.cap_lbl_auto") : t("colab.cap_lbl_manual");
-  const capDesc = isAuto
-    ? t("colab.cap_desc_auto")
-    : t("colab.cap_desc_manual");
-  const capDirty = f.concurrency_mode !== orig.concurrency_mode
-    || String(f.max_concurrent ?? "").trim() !== String(orig.max_concurrent ?? "").trim();
+  const capDirty = String(f.max_concurrent ?? "").trim() !== String(orig.max_concurrent ?? "").trim();
   const probeLine = capInfo.hasDetected
     ? `<div class="colab-cap-probe sm${capInfo.tone === "warn" ? " is-warn" : ""}" data-colab-cap-probe="1">
         <span>${esc(capInfo.text)}</span>${capDirty ? `<span class="mut">${esc(t("colab.cap_probe_dirty"))}</span>` : ""}
       </div>`
     : "";
   return `<div class="colab-cap-sec" data-colab-cap-edit="1">
-    <div class="colab-cap-hd"><b class="sm">${esc(t("colab.cap_edit_title"))}</b>${helpTip("colab_policy")}<span class="sm mut">${esc(t("colab.cap_edit_keep"))}</span></div>
-    <div class="colab-cap-seg" role="radiogroup" aria-label="${esc(t("colab.cap_mode_aria"))}">
-      <button type="button" class="btn colab-cap-opt${isAuto ? " on" : ""}" role="radio" aria-checked="${isAuto}" data-ced="cap-mode" data-v="auto"${dis}>${esc(t("colab.cap_mode_auto"))}</button>
-      <button type="button" class="btn colab-cap-opt${!isAuto ? " on" : ""}" role="radio" aria-checked="${!isAuto}" data-ced="cap-mode" data-v="manual"${dis}>${esc(t("colab.cap_mode_manual"))}</button>
-    </div>
+    <div class="colab-cap-hd"><b class="sm">${esc(t("colab.cap_ro_title"))}</b>${helpTip("colab_policy")}</div>
     <div class="colab-cap-row">
       <label class="colab-cap-in-lbl">
-        <span data-colab-cap-lbl="1">${esc(capLbl)}</span>
+        <span data-colab-cap-lbl="1">${esc(t("colab.cap_lbl_auto"))}</span>
         <input class="ain num" type="number" min="1" max="16" step="1" data-cedf="max_concurrent" value="${esc(f.max_concurrent)}"${dis}>
       </label>
-      <div class="colab-cap-desc sm mut">${esc(capDesc)}</div>
+      <div class="colab-cap-desc sm mut">${esc(t("colab.cap_desc_auto"))}</div>
     </div>
     ${probeLine}
   </div>`;
@@ -5253,8 +5217,6 @@ function colabValidateEditForm(st) {
   const f = st.form, orig = st.origForm;
   const labelStr = String(f.label || "").trim();
   if (labelStr.length > 60) return {err: t("colab.val_label_len")};
-  const capMode = f.concurrency_mode === "auto" ? "auto" : (f.concurrency_mode === "manual" ? "manual" : "");
-  if (!capMode) return {err: t("colab.val_cap_mode")};
   const maxCStr = String(f.max_concurrent ?? "").trim();
   if (!/^\d+$/.test(maxCStr) || Number(maxCStr) < 1 || Number(maxCStr) > 16) return {err: t("colab.val_max_c")};
   const toStr = String(f.default_timeout_min ?? "").trim();
@@ -5299,7 +5261,6 @@ function colabValidateEditForm(st) {
   }
   if (labelStr !== String(orig.label || "").trim()) cfgPatch.label = labelStr;
   if (f.pack_policy !== orig.pack_policy) cfgPatch.pack_policy = f.pack_policy;
-  if (capMode !== orig.concurrency_mode) cfgPatch.concurrency_mode = capMode;
   if (Number(maxCStr) !== Number(orig.max_concurrent)) cfgPatch.max_concurrent = Number(maxCStr);
   if (Number(toStr) !== Number(orig.default_timeout_min)) cfgPatch.default_timeout_min = Number(toStr);
   if (maxCuStr !== String(orig.default_max_cu ?? "").trim()) cfgPatch.default_max_cu = maxCu;
@@ -5443,11 +5404,6 @@ async function colabEditAct(act, d = {}) {
     }
     render(false);
     return;
-  }
-  if (act === "cap-mode" && (d.v === "auto" || d.v === "manual")) {
-    if (!LIVE || !isOwner) return;
-    f.concurrency_mode = d.v;
-    return render(false);
   }
   if (act === "pack_policy" && d.v && Object.prototype.hasOwnProperty.call(COLAB_PACK_LABELS, d.v)) {
     if (!LIVE || !isOwner) return;

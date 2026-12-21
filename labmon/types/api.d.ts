@@ -433,7 +433,6 @@ export interface ArchivedProject {
 
 export type ColabRankReason = "direct" | "fair" | "fifo" | "starvation_guard";
 export type ColabEtaState = "estimated" | "waiting_grab" | "blocked";
-export type ColabConcurrencyMode = "auto" | "manual";
 export type ColabGrabReason = "session_cap" | "capacity_412" | "limited_429" | "ineligible_400" | string;
 export type ColabProviderStatus = "online" | "stale" | "offline" | "reconciling";
 export type ColabSupplyAlert = "rescuing" | "release_unconfirmed" | "offline" | "stale" | "reconciling";
@@ -676,7 +675,8 @@ export interface ColabPoolItem {
   has_custom_config?: boolean;
   member_weights?: Readonly<Record<string, number>>;
   member_cu_7d?: Readonly<Record<string, number>>;
-  concurrency_mode?: ColabConcurrencyMode;
+  /** 已统一自动探测，固定 "auto" 仅保留只读兼容。 */
+  concurrency_mode?: "auto";
   max_concurrent?: number;
   effective_cap?: number;
   detected_cap?: number | null;

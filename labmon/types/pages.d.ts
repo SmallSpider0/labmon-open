@@ -139,7 +139,6 @@ declare global {
   function colabRankTip(x: any, now: number): string;
   function colabEffectiveCap(p: any): number;
   function colabConcurrencySummary(p: any, now?: number): {
-    mode: "auto" | "manual";
     maxC: number;
     effCap: number;
     detected: number | null;

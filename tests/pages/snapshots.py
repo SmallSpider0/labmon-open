@@ -3293,7 +3293,7 @@ def overview_colab():
             "is_owner": False,
             "member_weights": {"amy": 1.0},
             "member_cu_7d": {"amy": 0.0},
-            "concurrency_mode": "manual",
+            "concurrency_mode": "auto",
             "max_concurrent": 1,
             "effective_cap": 1,
             "detected_cap": None,

@@ -221,15 +221,15 @@ worker 启动、失败用量和重启接管共用尝试编号，带编号的用�
 
 池主在「自动抢卡」保存时向 `POST /api/colab/pools/colab:<owner>/grab/settings` 一起提交 `targets`、`interval_s` 和 `default_wait_h`。目标按顺位排列，最多 8 档。`supports_high_mem=true` 时型号与 `high_mem` 组合不能重复。L4、v5e1、v6e1 为固定高内存（`fixed_high_mem=true`），无需开关，仍满足高内存任务。旧请求和旧池顺位统一按 `high_mem=false` 读取和保存，同型号只保留首次顺位。显式档位优先，已投递的申请保留原规格供对账。`targets: null` 解除覆盖后先读池的 `gpu_order` 与 `high_mem`。恢复系统默认时，看板先通过 `/config` 清除已有回退值，再解除覆盖，回到普通 T4。
 
-池主通过 `POST /api/colab/pools/colab:<owner>/config` 设置并发，例如 `{"concurrency_mode":"auto","max_concurrent":5}`。两项可单独提交，省略的字段保持原值。成功返回 `{"ok":true,"pool":{…}}`，非法值回 400。非池主改并发回 403，管理员代改权重的权限不含并发。实际切换模式或更改上限时清空探测记录，旧申请的迟到回执不能恢复旧上限。缩容不抢占已运行任务。
+池主通过 `POST /api/colab/pools/colab:<owner>/config` 设置安全并发上限，例如 `{"max_concurrent":5}`。成功返回 `{"ok":true,"pool":{…}}`，非法值回 400。`concurrency_mode` 已废弃（传 `"manual"` 或其他非 `"auto"` 值回 400，省略或传 `"auto"` 等价）。非池主改并发回 403，管理员代改权重的权限不含并发。实际更改上限时清空探测记录，旧申请的迟到回执不能恢复旧上限。缩容不抢占已运行任务。
 
 `GET /api/colab/pools` 的 `pools[]`、`GET /api/colab/pools/colab:<owner>` 的 `pool`、配置成功返回的 `pool`（池主）及 `/overview.json` 的 `colab_pools[]` 在池对象顶层提供同一组字段。成员可读摘要。
 
 | 字段 | 类型和使用方式 |
 |---|---|
-| `concurrency_mode` | `auto` 自动探测或 `manual` 手动封顶。新池和虚拟池默认自动，未保存模式的存量池按手动运行 |
-| `max_concurrent` | 1–16 的整数，拒绝布尔值、浮点数和字符串。新池默认 5。自动模式的安全上限或手动模式的固定上限，编辑时回填此值 |
-| `effective_cap` | 当前签租和现卡排队预估使用的整数上限。自动模式有正数探测值时取配置与探测值中的较小者，其余情况取配置值 |
+| `concurrency_mode` | 固定为 `"auto"`（仅保留只读兼容，已移除手动封顶） |
+| `max_concurrent` | 1–16 的整数，拒绝布尔值、浮点数和字符串。默认 5。自动探测的安全并发上限，编辑时回填此值 |
+| `effective_cap` | 当前签租和现卡排队预估使用的整数上限。有正数探测值时取配置与探测值中的较小者，其余情况取配置值 |
 | `detected_cap` | 整数或 `null`。正数表示当前估计可并发的卡数，0 表示首张也被拒，可能有池外会话占用。`null` 表示尚无记录 |
 | `detected_cap_at`、`next_probe_at` | Unix 秒或 `null`。分别为最近确认探测值的时刻、最早可再试的时刻。后者还受安全上限、排队需求和供给端状态约束 |
 
@@ -237,7 +237,7 @@ worker 启动、失败用量和重启接管共用尝试编号，带编号的用�
 
 | 供给端失败回执 | 调度与前端状态 |
 |---|---|
-| `error_kind=session_cap`，可带 412 | 账号并发会话已满，`last_reason=session_cap`。以已占槽数 k（排除在途申请）记录探测值，不冷却型号。两种模式都暂停超额申请，撤销未领取指令并保留排队任务，已投递的等待回执或对账。k 为 0 时暂停新申请 60 秒，保留正数签租上限 |
+| `error_kind=session_cap`，可带 412 | 账号并发会话已满，`last_reason=session_cap`。以已占槽数 k（排除在途申请）记录探测值，不冷却型号。暂停超额申请，撤销未领取指令并保留排队任务，已投递的等待回执或对账。k 为 0 时暂停新申请 60 秒，保留正数签租上限 |
 | `error_kind=capacity` 或无会话限制证据的 412 | `last_reason=capacity_412`。仅该型号与高内存组合默认冷却 30 秒，立即顺延下一合法档位，全冷却时等最早解冷 |
 | `error_kind=limited` 或 429 | `last_reason=limited_429`。全池按 60 至 900 秒带抖动指数退避，见 `rate_limit_until`。与档位冷却一样不修改探测值 |
 

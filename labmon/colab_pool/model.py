@@ -31,7 +31,6 @@ COLAB_POOL_PREFIX = "colab:"
 USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 COLAB_POOL_RE = re.compile(r"^colab:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 DEFAULT_MAX_CONCURRENT = 5
-DEFAULT_CONCURRENCY_MODE = "auto"
 PACK_POLICIES = ("pool", "same_user", "off")
 DEFAULT_PACK_POLICY = PACK_POLICIES[0]
 MAX_VM_SLOTS = 32  # 防失控安全护栏，正常并发按显存、RAM、CPU、GPU 利用率和清单 par 放行
@@ -951,13 +950,12 @@ def effective_cap(configured: int, grab: Mapping[str, Any], *, new_at: float | N
     if detected is None:
         return configured
     if new_at is not None:
-        # 手动模式也尊重账号拒绝，但不限制现卡签租。零卡短冷却只阻止 new。
-        # 回补尚在途的槽位不能当作已开卡的证据，已有探测也不能重复签发。
+        # 零卡短冷却只阻止 new。回补尚在途的槽位不能当作已开卡的证据，已有探测也不能重复签发。
         ready = new_at >= grab["next_probe_at"] and not any(
             t.get("status") in INFLIGHT_GRAB_STATES for t in grab.get("tasks", ())
         )
         return min(configured, detected + int(ready))
-    if grab.get("concurrency_mode") == "manual" or detected == 0:
+    if detected == 0:
         return configured
     return min(configured, detected)
 
@@ -965,7 +963,8 @@ def effective_cap(configured: int, grab: Mapping[str, Any], *, new_at: float | N
 def _concurrency_summary(configured: int, grab: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "pack_policy": grab.get("pack_policy", DEFAULT_PACK_POLICY),
-        "concurrency_mode": grab["concurrency_mode"], "max_concurrent": configured,
+        # 已统一自动探测，固定输出 "auto" 仅作只读兼容。
+        "concurrency_mode": "auto", "max_concurrent": configured,
         "effective_cap": effective_cap(configured, grab),
         "detected_cap": grab.get("detected_cap"), "detected_cap_at": grab.get("detected_cap_at"),
         "next_probe_at": grab.get("next_probe_at"),
@@ -984,7 +983,7 @@ def _record_session_cap(grab: dict[str, Any], count: int | None, now: float) -> 
 def _blank_colab_grab() -> dict[str, Any]:
     return {
         "schema": FG.SCHEMA_VERSION,
-        "concurrency_mode": "manual",
+        "concurrency_mode": "auto",
         "pack_policy": DEFAULT_PACK_POLICY,
         "rev": 0,
         "settings_rev": 0,
@@ -1025,8 +1024,8 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
         return st
     policy = raw.get("pack_policy", DEFAULT_PACK_POLICY)
     st["pack_policy"] = policy if policy in PACK_POLICIES else "off"
-    # 存量池缺模式时保留原手动上限，全部存量池显式保存模式后可删。
-    st["concurrency_mode"] = raw.get("concurrency_mode", st["concurrency_mode"])
+    # 历史落盘池可能存有 concurrency_mode="manual" 或缺失，加载时统一规范为 "auto"；所有存量库写回后可删。
+    st["concurrency_mode"] = "auto"
     for key in ("detected_cap", "detected_cap_at", "next_probe_at"):
         st[key] = raw.get(key)
     st["rev"] = int(raw.get("rev") or 0)
