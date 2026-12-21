@@ -5122,7 +5122,7 @@ function registerRecoverPolicy(ctx) {
     clean(scmHtml, "#1509 scm 进度卡片");
     has(scmHtml, "侦测中");
     has(scmHtml, "等原池余 2 分钟");
-    has(scmHtml, "下次复查 15 秒 后");
+    has(scmHtml, "15 秒后复查");
     has(scmHtml, "全满守候中");
     ok(!scmHtml.includes("/6 次") && !scmHtml.includes("候补 30 分钟"), "不得再出现旧 6 次/30 分钟候补上限文案");
     has(scmHtml, "保底已挂回迁");
@@ -5155,8 +5155,13 @@ function registerRecoverPolicy(ctx) {
     has(recHtml, "第 1 档（固定）");
     has(recHtml, "pool-public");
     has(recHtml, 'class="seg"');
-    has(recHtml, 'data-help="scm_recover"');
-    has(recHtml, "允许首张回迁单强停保底机实验");
+    ok((recHtml.match(/data-help="scm_recover"/g) || []).length === 1, "策略抽屉应仅保留 1 处 scm_recover 问号");
+    has(recHtml, "原节点失联等待（秒）");
+    has(recHtml, "原池满卡直接切次要池；仅原节点迟迟未恢复时，等满此时间后切次要池先顶上");
+    has(recHtml, "保底机就绪后，会自动等原池或更高优先级的备选池有空卡。默认等保底机空闲再迁移。");
+    has(recHtml, "允许首次迁往更优档位时强停保底机上的实验。后续迁移不继承此授权。");
+    ok(!recHtml.includes("后续升级子单不继承强停授权"), "不应再暴露内部术语「后续升级子单不继承强停授权」");
+    ok(!recHtml.includes("等待原池恢复阈值"), "不应再使用旧标签「等待原池恢复阈值」");
     // 打开 filterMenu 验证选项已过滤原池 pool-public 与另一档已选池 pool-backup
     run(A, 'POP = {k: "menu:fm:rec:pool:0", id: ""}; render(false);');
     const fmHtml = el(A, "drwp").innerHTML;
@@ -5208,13 +5213,171 @@ function registerRecoverPolicy(ctx) {
     has(enRecDrw, "Auto-recover policy");
     has(enRecDrw, "Tier 1 (fixed)");
     has(enRecDrw, "Pool: ");
+    has(enRecDrw, "Wait when primary node is unreachable (s)");
+    has(enRecDrw, "Switches immediately if the primary pool is full; otherwise waits this long before launching a fallback.");
+    has(enRecDrw, "Once the fallback host is ready, labmon watches the primary pool and higher-priority fallback pools for free GPUs. By default, it waits for the host to be idle before moving.");
+    has(enRecDrw, "Allow force-stopping experiments on the fallback host for the first move to a higher-priority tier. Later moves do not inherit this permission.");
+    ok(!enRecDrw.includes("child upgrades never inherit force-stop"), "英文策略抽屉不应含内部术语 child upgrades never inherit force-stop");
+    ok((enRecDrw.match(/data-help="scm_recover"/g) || []).length === 1, "英文策略抽屉应仅保留 1 处 scm_recover 问号");
     ok(!enRecDrw.includes("Fallback pool: "), "英文备选池前缀应精简为 Pool: 以避免宽屏截断");
     ok(!enRecDrw.includes("<select"), "英文策略抽屉严禁出现原生 <select>");
     ok(!/[\u4e00-\u9fff]/.test(enRecDrw.replace(/<[^>]+>/g, " ")), "英文策略抽屉可见文案不应含汉字残留");
+    const enScm = page(E, "#/hosts/scm");
+    has(enScm, "Recheck in 15s");
     const enGrab = drw(E, "#/hosts/scm/grab/task%3Ag_up10");
     has(enGrab, "Fallback return");
 
-    // 8. 权限隔离：公网无 public_ops 管理员只读、普通用户不可打开
+    // 8. #1536 打磨与红队补漏：秒级倒计时归零态 + 同一响应时间锚点（P2-3）+ 活跃期节流刷新 + 离开清理
+    const recCalls = [];
+    let liveRv = JSON.parse(JSON.stringify(SR.fleet.ops.recover_view));
+    const S_CD = JSON.parse(JSON.stringify(J("overview_recover.json")));
+    const fakeBaseNow = S_CD.generated;
+    const CD_FETCH = async (u) => {
+      if (String(u || "") === "fleet/recover.json") {
+        recCalls.push(u);
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => JSON.parse(JSON.stringify(liveRv))};
+      }
+      return {ok: false, status: 501, headers: {get: () => null}, json: async () => ({error: "unsupported"})};
+    };
+    const C = mkCtx(ovSrc, S_CD, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, live: true, fetch: CD_FETCH});
+    // 模拟未打开策略抽屉（RECOVER.at === 0）且响应带 server_time：remaining_s 与 next_check_at 严格随同一响应时钟推进
+    run(C, `
+      RECOVER.data = null; RECOVER.at = 0; RECOVER.offset = 0;
+      const _origNow = Date.now;
+      globalThis.__t = ${fakeBaseNow * 1000};
+      Date.now = () => globalThis.__t;
+      D.fleet.ops.auto_recover.server_time = ${fakeBaseNow};
+      D.fleet.ops.auto_recover.progress["srv-e"] = {phase: "detecting", remaining_s: 65, next_check_at: ${fakeBaseNow + 12}, tier: 1, new_sid: null, followup_task_id: null};
+      render(false);
+      globalThis.__t1_next = recoverNextCheckText(recoverProgressEntry("srv-e").prog, recoverProgressEntry("srv-e"));
+      globalThis.__t1_rem = recoverRemainSec(recoverProgressEntry("srv-e").prog, recoverProgressEntry("srv-e"));
+      globalThis.__t += 5000;
+      globalThis.__t2_next = recoverNextCheckText(recoverProgressEntry("srv-e").prog, recoverProgressEntry("srv-e"));
+      globalThis.__t2_rem = recoverRemainSec(recoverProgressEntry("srv-e").prog, recoverProgressEntry("srv-e"));
+      globalThis.__t += 8000;
+      globalThis.__t3_next = recoverNextCheckText(recoverProgressEntry("srv-e").prog, recoverProgressEntry("srv-e"));
+      Date.now = _origNow;
+    `);
+    ok(run(C, "globalThis.__t1_next") === "12 秒后复查", "倒计时 >0 应为「12 秒后复查」，实得：" + run(C, "globalThis.__t1_next"));
+    ok(run(C, "globalThis.__t1_rem") === 65, "锚点初始 remaining_s 应为 65");
+    ok(run(C, "globalThis.__t2_next") === "7 秒后复查", "推进 5s 后未开抽屉也应准确递减为「7 秒后复查」，实得：" + run(C, "globalThis.__t2_next"));
+    ok(run(C, "globalThis.__t2_rem") === 60, "推进 5s 后 remaining_s 应递减为 60");
+    ok(run(C, "globalThis.__t3_next") === "正在复查…", "倒计时归零后应切换为「正在复查…」，实得：" + run(C, "globalThis.__t3_next"));
+    // 英文归零态
+    const C_EN = mkCtx(ovSrc, JSON.parse(JSON.stringify(J("overview_recover.json"))), {hash: "#/hosts/scm", filename: "overview.js", me: enMe, live: true, fetch: CD_FETCH});
+    ok(run(C_EN, `recoverNextCheckText({next_check_at: D.generated})`) === "Rechecking…", "英文归零态应为 Rechecking…");
+    ok(run(C_EN, `recoverNextCheckText({next_check_at: D.generated + 65})`) === "Recheck in 1m 5s", "英文 >60s 应为 Recheck in 1m 5s");
+    // 活跃期 ticker：触发 GET /fleet/recover.json；离开 #/hosts 自动停止
+    run(C, `
+      globalThis.__ivs = [];
+      globalThis.__cleared = [];
+      globalThis.__origSI = setInterval; globalThis.__origCI = clearInterval; globalThis.__origNow = Date.now;
+      let __id = 1;
+      setInterval = (fn) => { const id = __id++; __ivs.push({id, fn}); return id; };
+      clearInterval = (id) => { __cleared.push(id); };
+      Date.now = () => ${fakeBaseNow * 1000};
+      RECOVER_CLOCK = null; RECOVER.at = 0; RECOVER.loading = false; RECOVER.retryAfter = 0;
+      location.hash = "#/hosts/scm";
+      recoverClockSync();
+      globalThis.__clockOn = !!RECOVER_CLOCK;
+    `);
+    ok(run(C, "globalThis.__clockOn") === true, "活跃期在 #/hosts/scm 应启动 RECOVER_CLOCK");
+    await run(C, `RECOVER_CLOCK && __ivs.at(-1).fn()`);
+    ok(recCalls.length >= 1, "活跃期 RECOVER_CLOCK 首次无缓存应拉取 fleet/recover.json");
+    run(C, `location.hash = "#/projects"; DKEY = null; recoverClockSync(); globalThis.__clockOff = !RECOVER_CLOCK; setInterval = __origSI; clearInterval = __origCI; Date.now = __origNow;`);
+    ok(run(C, "globalThis.__clockOff") === true, "离开 #/hosts 作用域后应自动清理 RECOVER_CLOCK");
+
+    // 9. 第 1 档 32 位哈希规格 ID 映射为可读规格名（含 spec_name 兜底 & 未映射不露哈希）
+    const SH = JSON.parse(JSON.stringify(J("overview_recover.json")));
+    const fakeHash = "0ac62d146c801a146fb0d3cf89b20d8c";
+    const unknownHash = "deadbeefdeadbeefdeadbeefdeadbeef";
+    SH.fleet.ops.pools["pool-public"].specs.push({specificationId: fakeHash, specificationName: "node08-8GPUs-A6000", quantityAvailable: 1, specificationAmount: 8});
+    SH.fleet.ops.recover_view.policies["srv-e"].targets[0].spec = fakeHash;
+    const H = mkCtx(ovSrc, SH, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, fetch: mkFetch()});
+    const hDrw = drw(H, "#/hosts/scm/recover/srv-e");
+    has(hDrw, "node08-8GPUs-A6000");
+    ok(!hDrw.includes(fakeHash), "第 1 档不应直接暴露 32 位规格哈希");
+    SH.fleet.ops.pools["pool-public"].specs.pop();
+    SH.fleet.ops.pools["pool-public"].specs.push({specificationId: fakeHash, spec_name: "node09-4GPUs-L40S"});
+    const H2 = mkCtx(ovSrc, SH, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, fetch: mkFetch()});
+    has(drw(H2, "#/hosts/scm/recover/srv-e"), "node09-4GPUs-L40S");
+    SH.fleet.ops.recover_view.policies["srv-e"].targets[0].spec = unknownHash;
+    const H3 = mkCtx(ovSrc, SH, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, fetch: mkFetch()});
+    const h3Drw = drw(H3, "#/hosts/scm/recover/srv-e");
+    ok(!h3Drw.includes(unknownHash), "映射表中不存在的 32 位规格哈希也不应裸露在页面上");
+    has(h3Drw, "原规格");
+
+    // 9b. 备选档未选规格时，按钮展示短文案「自动选择」/「Auto match」，不把长括号说明塞进按钮导致截断
+    const SA = JSON.parse(JSON.stringify(J("overview_recover.json")));
+    SA.fleet.ops.recover_view.policies["srv-e"].targets[1].spec = "";
+    const AZ = mkCtx(ovSrc, SA, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, fetch: mkFetch()});
+    const azDrw = drw(AZ, "#/hosts/scm/recover/srv-e");
+    const azSpecBtn = (azDrw.match(/<button[^>]*id="rec-spec-0"[^>]*>[\s\S]*?<\/button>/) || [""])[0];
+    has(azSpecBtn, "自动选择");
+    ok(!azSpecBtn.includes("按最贴近卡数"), "中文规格按钮不得塞入长括号说明");
+    const AE = mkCtx(ovSrc, JSON.parse(JSON.stringify(SA)), {hash: "#/hosts/scm", filename: "overview.js", me: enMe, fetch: mkFetch()});
+    const aeDrw = drw(AE, "#/hosts/scm/recover/srv-e");
+    const aeSpecBtn = (aeDrw.match(/<button[^>]*id="rec-spec-0"[^>]*>[\s\S]*?<\/button>/) || [""])[0];
+    has(aeSpecBtn, "Auto match");
+    ok(!aeSpecBtn.includes("closest GPU count"), "英文规格按钮不得塞入长括号说明");
+
+    // 10. 红队 P1-7：不预注入 recover_view 时首次异步打开已启保底主机，加载期间禁止保存；返回后完整回显且 dirty=false；失败显示重试
+    const SP1 = JSON.parse(JSON.stringify(J("overview_recover.json")));
+    const realRv = JSON.parse(JSON.stringify(SP1.fleet.ops.recover_view));
+    delete SP1.fleet.ops.recover_view;
+    let resolveGet = null, failGet = false;
+    const p1Calls = [];
+    const p1Fetch = async (u, opts) => {
+      const url = String(u || "");
+      const method = (opts?.method || "GET").toUpperCase();
+      p1Calls.push([url, method, opts?.body ? JSON.parse(opts.body) : null]);
+      if (url === "fleet/recover/settings" && method === "POST") {
+        const saved = JSON.parse(JSON.stringify(realRv));
+        const {sid, wait_s} = JSON.parse(opts.body);
+        saved.policies[sid].wait_s = wait_s;
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => saved};
+      }
+      if (url === "fleet/recover.json") {
+        if (failGet) return {ok: false, status: 500, headers: {get: () => null}, json: async () => ({error: "后端暂不可用"})};
+        if (resolveGet) await new Promise(res => { resolveGet = res; });
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => JSON.parse(JSON.stringify(realRv))};
+      }
+      return {ok: false, status: 501, headers: {get: () => null}, json: async () => ({error: "unsupported"})};
+    };
+    const L = mkCtx(ovSrc, SP1, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, live: true, fetch: p1Fetch});
+    const loadingDrw = drw(L, "#/hosts/scm/recover/srv-e");
+    has(loadingDrw, "正在读取策略…");
+    ok(!run(L, "RECOVER.draft"), "GET /fleet/recover.json 未返回前不得提前构造默认关闭草稿");
+    ok(/data-recp="save"[^>]*disabled/.test(loadingDrw), "策略加载完成前必须禁用保存按钮");
+    await run(L, "recoverLoad(true)");
+    const loadedDrw = drw(L, "#/hosts/scm/recover/srv-e");
+    ok(run(L, "RECOVER.draft?.enabled === true"), "GET 返回后应回显 enabled=true");
+    ok(run(L, "RECOVER.draft?.targets?.length === 3"), "GET 返回后应回显完整 3 档（含 2 档备选）");
+    ok(run(L, "RECOVER.draft?.wait_s === '180' && RECOVER.draft?.force_ack === false"), "GET 返回后应回显 wait_s 与 force_ack");
+    ok(run(L, "recoverIsDirty(RECOVER.draft) === false"), "刚加载真实策略后 dirty 必须为 false");
+    ok(/data-recp="save"[^>]*disabled/.test(loadedDrw), "未修改时保存按钮应保持禁用");
+    await run(L, "recoverSave()");
+    ok(!p1Calls.some(([u, m]) => u === "fleet/recover/settings" && m === "POST"), "加载前或未修改不得误发 {enabled: false} 保存请求");
+    // 轮询先发出，保存先完成，最后才收到旧策略。
+    resolveGet = true;
+    const pendingGet = run(L, "recoverLoad(true)");
+    ok(typeof resolveGet === "function", "轮询请求应已发出");
+    await run(L, "RECOVER.draft.wait_s = '300'; recoverSave()");
+    ok(run(L, "RECOVER.data.policies['srv-e'].wait_s === 300"), "保存应先应用新策略");
+    resolveGet();
+    await pendingGet;
+    ok(run(L, "RECOVER.data.policies['srv-e'].wait_s === 300"), "旧轮询不得覆盖已保存的策略");
+    ok(run(L, "!RECOVER.loading && RECOVER.draft.wait_s === '300' && !recoverIsDirty(RECOVER.draft)"), "轮询结束后草稿应与新策略一致");
+    // 失败场景展示明确错误与「重试」按钮
+    failGet = true;
+    const LF = mkCtx(ovSrc, JSON.parse(JSON.stringify(SP1)), {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, live: true, fetch: p1Fetch});
+    await run(LF, "recoverLoad(true)");
+    const failDrw = drw(LF, "#/hosts/scm/recover/srv-e");
+    has(failDrw, "后端暂不可用");
+    has(failDrw, 'data-recp="retry"');
+    has(failDrw, "重试");
+
+    // 11. 权限隔离：公网无 public_ops 管理员只读、普通用户不可打开
     const pubMe = {...ADMIN_ME, entry: "public", ops: false};
     const P = mkCtx(ovSrc, JSON.parse(JSON.stringify(J("overview_recover.json"))), {hash: "#/hosts/scm", filename: "overview.js", me: pubMe, fetch: mkFetch()});
     const pubDrw = drw(P, "#/hosts/scm/recover/srv-e");

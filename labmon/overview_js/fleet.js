@@ -303,7 +303,10 @@ function fleetGpuTiles(gs, st) {
 // 换人、关机；能不能动看 x.state（平台操作口径，与 fleetops._probe_mine 同一个），红框、勾选都在 goRenew、offAsk、wizForm 里。
 // 借来用、续租、关机点了先在按钮旁弹出确认；换人、开机步骤多，是抽屉里的向导
 const poolSpecs = p => fops().pools?.[p]?.specs || [];
-const specName = (p, id) => poolSpecs(p).find(s => s.specificationId === id)?.specificationName || id || "";
+const specName = (p, id) => {
+  const hit = poolSpecs(p).find(s => s.specificationId === id);
+  return hit?.specificationName || hit?.spec_name || id || "";
+};
 // 服务器抽屉内「挂自动抢卡 / 查看抢卡任务」菜单项（复用 fleetgrab.js 唯一资格判定 grabSourceEligibility）
 function grabSrvMenuItem(x) {
   if (!canOps() || !x || typeof grabSourceEligibility !== "function") return null;

@@ -1315,6 +1315,7 @@ async function poll(signal, grabOnly = false) {
   if (!grabOnly) {
     mePushRefreshIfDue();
     grabPollIfDue();
+    recoverClockSync();
   }
   if (unchanged) {
     if (OFFLINE !== was || PENDING) render(false);
