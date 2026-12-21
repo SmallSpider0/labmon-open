@@ -9,7 +9,7 @@ from .. import colab_drive_sync as DS, store as DB, util
 from . import drive_plan, sharing
 from .model import ColabPoolError, _actor_name, _json_loads_dict, _provider_row, canonical_pool_id, colab_pool_owner
 
-POLICIES = ("submit", "auto_append", "owner_only")
+POLICIES = ("auto_append", "submit", "owner_only")
 CONFLICT = "正式资源已存在或正在发布，请使用新版本名"
 ERRORS = {
     "conflict": CONFLICT,
@@ -85,10 +85,20 @@ def _submit(conn, pid, user, resource, mode, body, now):
     return dict(state="pending", public_policy=mode)
 
 
+def _approve(conn, pid, user, resource, mode, row, now):
+    info = _binding(conn, pid, user, mode)
+    if info["is_owner"] or not row or row["binding"] != info["binding"] or row["state"] not in ("pending", "failed"):
+        raise ColabPoolError(409, "提交不存在、已失效或当前状态不可批准")
+    conn.execute("""UPDATE colab_public_submissions SET state='approved',error=NULL,updated_at=?
+                    WHERE pool_id=? AND user=? AND resource=?""", (now, pid, user, resource))
+    return dict(state="approved")
+
+
 def _begin(conn, pid, user, resource, mode, publisher, row, now):
     info = _binding(conn, pid, user, mode)
-    if publisher != "owner" and (mode != "auto_append" or info["is_owner"]):
-        raise ColabPoolError(403, "当前策略不允许自动发布")
+    if publisher != "owner":
+        if info["is_owner"] or mode == "owner_only" or (mode == "submit" and (not row or row["state"] != "approved")):
+            raise ColabPoolError(403, "当前策略不允许自动发布")
     if conn.execute("""SELECT 1 FROM colab_public_submissions WHERE pool_id=?
                        AND state IN ('copying','finalizing')""", (pid,)).fetchone():
         raise ColabPoolError(409, "本池已有发布进行中，请稍后重试")
@@ -98,9 +108,10 @@ def _begin(conn, pid, user, resource, mode, publisher, row, now):
         conn.execute("""INSERT INTO colab_public_submissions(pool_id,user,resource,binding,state,updated_at)
                         VALUES(?,?,?,?,'pending',?)""", (pid, user, resource, info["binding"], now))
     elif (not row or row["binding"] != info["binding"] or
-          row["state"] != "pending" and not (row["state"] == "failed" and publisher == "owner")):
+          row["state"] not in ("pending", "approved") and not (row["state"] == "failed" and publisher == "owner")):
         raise ColabPoolError(409, "提交不存在或已失效")
-    claim = secrets.token_hex(16)
+    prefix = "own:" if publisher == "owner" else ("apv:" if row and row["state"] == "approved" else "auto:")
+    claim = prefix + secrets.token_hex(16)
     conn.execute("""UPDATE colab_public_submissions SET claim=?,publisher=?,state='copying',updated_at=?,error=NULL
                     WHERE pool_id=? AND user=? AND resource=?""", (claim, publisher, now, pid, user, resource))
     owner = colab_pool_owner(pid)
@@ -116,14 +127,18 @@ def _finish(conn, key, row, mode, publisher, body, now):
     state, target, error = row["state"], row["target_id"], None
     if action == "commit" and state == "copying":
         info = _binding(conn, pid, user, mode)
-        if info["binding"] != row["binding"] or publisher != "owner" and mode != "auto_append":
+        claim = str(row["claim"] or "")
+        allowed = (publisher == "owner"
+                   or mode == "auto_append" and claim.startswith(("auto:", "apv:"))
+                   or mode == "submit" and claim.startswith("apv:"))
+        if info["binding"] != row["binding"] or not allowed:
             raise ColabPoolError(409, "目录授权或发布策略已变化")
         state, target = "finalizing", _file_id(body, "target_id")
         if target == row["source_id"]:
             raise ColabPoolError(409, "正式副本不能沿用投放文件")
         # 名称从这一刻起保留。即使移动回执丢失，也不能让其他同名项阻塞后续队列。
         conn.execute("""UPDATE colab_public_submissions SET state='failed',error=?,updated_at=?
-                        WHERE pool_id=? AND resource=? AND state='pending'""", (CONFLICT, now, pid, resource))
+                        WHERE pool_id=? AND resource=? AND state IN ('pending','approved')""", (CONFLICT, now, pid, resource))
     elif action == "done" and state in ("finalizing", "uncertain") and target == body.get("target_id"):
         state = "published"
     elif action == "fail" and state in ("copying", "finalizing"):
@@ -181,15 +196,17 @@ def run(pool_id, body, *, who=None, provider_id=None):
         raw = cur.fetchone()
         row = dict(zip((c[0] for c in cur.description), raw)) if raw else None
         if action in ("withdraw", "reject"):
-            if not row or row["state"] not in ("pending", "failed", "copying"):
+            if not row or row["state"] not in ("pending", "approved", "failed", "copying"):
                 raise ColabPoolError(409, "没有可撤回或拒绝的提交")
             conn.execute("DELETE FROM colab_public_submissions WHERE pool_id=? AND user=? AND resource=?", key)
             out = dict(state="withdrawn" if action == "withdraw" else "rejected")
-        elif action in ("prepare", "submit", "begin"):
+        elif action in ("approve", "prepare", "submit", "begin"):
             if conn.execute("""SELECT 1 FROM colab_public_submissions WHERE pool_id=? AND resource=?
                                AND state IN ('published','finalizing','uncertain')""", (pid, resource)).fetchone():
                 raise ColabPoolError(409, CONFLICT)
-            if action == "begin":
+            if action == "approve":
+                out = _approve(conn, pid, user, resource, mode, row, now)
+            elif action == "begin":
                 out = _begin(conn, pid, user, resource, mode, publisher, row, now)
             elif row:
                 raise ColabPoolError(409, "已有同名提交，请先撤回或使用新版本名")

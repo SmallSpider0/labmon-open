@@ -3044,6 +3044,7 @@ def overview_colab():
             "public_policy": "submit",
             "public_submissions": [
                 {"user": "amy", "resource": "datasets/orbit-v2", "state": "pending", "updated_at": NOW - 1800, "error": None},
+                {"user": "amy", "resource": "datasets/ready-v1", "state": "approved", "updated_at": NOW - 900, "error": None},
                 {"user": "bob", "resource": "weights/halo-7b", "state": "failed", "updated_at": NOW - 3600, "error": "校验失败"},
             ],
             "require_drive_sync": None,
@@ -3079,12 +3080,16 @@ def overview_colab():
                 "online": True, "reconciled": True, "last_seen": NOW - 12, "configured": True, "guard_version": 1, "sessions_complete": True,
                 "drive_scope_level": "full", "drive_share_ready": True, "drive_setup_code": "ready",
                 "drive_checked_at": NOW - 12, "drive_share_protocol": 1,
+                "drive_public_protocol": 1, "drive_public_ready": True, "drive_public_code": "ready",
             },
             "drive_scope_level": "full",
             "drive_share_ready": True,
             "drive_setup_code": "ready",
             "drive_checked_at": NOW - 12,
             "drive_share_protocol": 1,
+            "drive_public_protocol": 1,
+            "drive_public_ready": True,
+            "drive_public_code": "ready",
             "warm_cards_count": 1,
             "warm_cards": [
                 {

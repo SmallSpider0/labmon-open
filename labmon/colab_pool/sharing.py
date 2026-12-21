@@ -170,7 +170,7 @@ def _target(conn, pid, user, email, now, accepted, leaving, scope, folder=None):
         # 退池或换号与旧代次提交失效同事务，保留已取得最终许可的名称。
         if scope == "personal":
             conn.execute("""DELETE FROM colab_public_submissions WHERE pool_id=? AND user=?
-                            AND state IN ('pending','failed','copying')""", (pid, user))
+                            AND state IN ('pending','approved','failed','copying')""", (pid, user))
     if accepted or leaving:
         r["accepted_invite"] = accepted
     r["desired_email"] = email

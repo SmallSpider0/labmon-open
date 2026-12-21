@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from labmon import agent, client, colab_drive as CD, colab_drive_sync as DS, colab_host, colab_public
 from labmon import colabpool as pool, ephemeral, lease, users
-from labmon.colab_pool import contributions
+from labmon.colab_pool import contributions, provider
 from tests import fixtures
 from tests.sizes import MediumTest
 from tests.test_colab_drive import FakeDriveState, _make_drive_opener
@@ -160,8 +160,8 @@ class PublicTest(MediumTest):
             self.assertEqual(self.cli("bay", "submissions")["public_policy"], "owner_only")
 
     def test_policy_routes(self):
-        self.assertEqual(self.cli("mira", "submissions")["public_policy"], "submit")
-        self.cli("mira", "policy", "auto_append", ok=False)
+        self.assertEqual(self.cli("mira", "submissions")["public_policy"], "auto_append")
+        self.cli("mira", "policy", "submit", ok=False)
         with self.assertRaises(pool.ColabPoolError):
             pool.update_pool_config(self.pid, {"public_policy": "bad"}, who="bay")
         self.cli("admin1", "policy", "owner_only")
@@ -339,6 +339,7 @@ class PublicTest(MediumTest):
         self.assertFalse(self.fake.children_named(self.dest, "orbit-v2"))
 
     def test_policy_changed_before_commit_and_member_cannot_impersonate_provider(self):
+        self.cli("bay", "policy", "submit")
         self.push()
         base = dict(resource=self.asset, user="mira")
         for actor in ("mira", "admin1"):
@@ -356,6 +357,105 @@ class PublicTest(MediumTest):
         with self.assertRaises(pool.ColabPoolError):
             colab_public.publish(self.host.sharing.client, post, self.asset, "mira")
         self.assertFalse(self.fake.children_named(self.dest, "orbit-v2"))
+        self.assertFalse(self.staged())
+
+    def test_approve_in_submit_mode_triggers_provider_publish(self):
+        self.cli("bay", "policy", "submit")
+        self.push()
+        code, resp = self.host.send_heartbeat(sessions=[])
+        self.assertEqual(code, 200)
+        self.assertNotIn("public_assignment", resp)
+        res = self.call("bay", f"/api/colab/pools/{self.pid}/public",
+                        dict(action="approve", user="mira", resource=self.asset))
+        self.assertEqual(res["state"], "approved")
+        self.assertEqual(self.pending()[0]["state"], "approved")
+        pview = pool.get_pool(self.pid, default_if_missing=True)
+        self.assertEqual(provider.public_assignment(pview, {"drive_public_ready": False}), {})
+        self.host.send_heartbeat(sessions=[])
+        self.host._public_thread.join(5)
+        self.assertFalse(self.pending())
+        self.assertEqual(self.cli("mira", "ls", "--public")["entries"][0]["name"], self.asset)
+
+    def test_approve_permissions_and_state_cleanup(self):
+        self.join("rowan")
+        self.cli("bay", "policy", "submit")
+        self.push()
+        req = dict(action="approve", user="mira", resource=self.asset)
+        for actor in ("admin1", "rowan", "mira"):
+            with self.assertRaises(client.Failed) as err:
+                self.call(actor, f"/api/colab/pools/{self.pid}/public", req)
+            self.assertEqual(err.exception.code, 403)
+        with self.assertRaises(pool.ColabPoolError) as err:
+            contributions.run(self.pid, req, provider_id="local")
+        self.assertEqual(err.exception.code, 403)
+        with self.assertRaises(pool.ColabPoolError):
+            contributions.run(self.pid, dict(action="approve", user="bay", resource=self.asset), who="bay")
+        self.cli("bay", "policy", "owner_only")
+        with self.assertRaises(pool.ColabPoolError) as err:
+            contributions.run(self.pid, req, who="bay")
+        self.assertEqual(err.exception.code, 403)
+        self.cli("bay", "policy", "submit")
+        self.assertEqual(contributions.run(self.pid, req, who="bay")["state"], "approved")
+        self.cli("mira", "withdraw", self.asset)
+        self.assertFalse(self.pending())
+        self.asset = "datasets/orbit-v3"
+        self.push()
+        contributions.run(self.pid, dict(req, resource=self.asset), who="bay")
+        self.cli("bay", "reject", self.asset, "--from", "mira")
+        self.assertFalse(self.pending())
+        self.asset = "datasets/orbit-v4"
+        self.push()
+        contributions.run(self.pid, dict(req, resource=self.asset), who="bay")
+        users.set_google_email("mira", "other@example.org")
+        self.assertFalse(self.pending())
+
+    def test_approve_failed_item_priority_and_cli_publish(self):
+        self.join("rowan")
+        self.push()
+        self.fake.copy_error = True
+        self.host.send_heartbeat(sessions=[])
+        self.host._public_thread.join(5)
+        self.assertEqual(self.pending()[0]["state"], "failed")
+        self.fake.copy_error = False
+        self.asset = "datasets/orbit-v3"
+        self.push("rowan")
+        apv = contributions.run(self.pid, dict(action="approve", user="mira", resource="datasets/orbit-v2"), who="bay")
+        self.assertEqual(apv["state"], "approved")
+        pview = pool.get_pool(self.pid, default_if_missing=True)
+        self.assertEqual(provider.public_assignment(pview, {"drive_public_ready": True}),
+                         {"public_assignment": dict(user="mira", resource="datasets/orbit-v2")})
+        self.assertEqual(provider.public_assignment({**pview, "public_policy": "owner_only"}, {"drive_public_ready": True}), {})
+        res = self.cli("bay", "publish", "datasets/orbit-v2", "--from", "mira")
+        self.assertEqual(res["path"], "$LABMON_PUBLIC/datasets/orbit-v2")
+
+    def test_approved_claim_commit_rules_and_competing_conflict(self):
+        self.join("rowan")
+        self.push()
+        self.push("rowan")
+        contributions.run(self.pid, dict(action="approve", user="mira", resource=self.asset), who="bay")
+        contributions.run(self.pid, dict(action="approve", user="rowan", resource=self.asset), who="bay")
+
+        def to_submit(body):
+            if body["action"] == "commit":
+                pool.update_pool_config(self.pid, dict(public_policy="submit"), who="bay")
+            return contributions.run(self.pid, body, provider_id="local")
+
+        out = colab_public.publish(self.host.sharing.client, to_submit, self.asset, "mira")
+        self.assertEqual(out["state"], "published")
+        row, = self.pending()
+        self.assertEqual((row["user"], row["state"]), ("rowan", "failed"))
+        self.asset = "datasets/orbit-v4"
+        self.push()
+        contributions.run(self.pid, dict(action="approve", user="mira", resource=self.asset), who="bay")
+
+        def to_owner_only(body):
+            if body["action"] == "commit":
+                pool.update_pool_config(self.pid, dict(public_policy="owner_only"), who="bay")
+            return contributions.run(self.pid, body, provider_id="local")
+
+        with self.assertRaises(pool.ColabPoolError) as err:
+            colab_public.publish(self.host.sharing.client, to_owner_only, self.asset, "mira")
+        self.assertEqual(err.exception.code, 403)
         self.assertFalse(self.staged())
 
     def test_single_file_failed_verification(self):

@@ -4462,16 +4462,17 @@ function colabInviteLockedBadges(st) {
 
 /** @type {Record<ColabPackPolicy, string>} */
 /** @type {Record<string, string>} */
-const COLAB_PUB_POLICY_LABELS = {submit: "colab.pub_pol_submit", auto_append: "colab.pub_pol_auto_append", owner_only: "colab.pub_pol_owner_only"};
+const COLAB_PUB_POLICY_LABELS = {auto_append: "colab.pub_pol_auto_append", submit: "colab.pub_pol_submit", owner_only: "colab.pub_pol_owner_only"};
 /** @type {Record<string, string>} */
 const COLAB_PUB_POLICY_HINTS = {
-  submit: "colab.pub_hint_submit",
   auto_append: "colab.pub_hint_auto_append",
+  submit: "colab.pub_hint_submit",
   owner_only: "colab.pub_hint_owner_only",
 };
 /** @type {Record<string, [string, string]>} */
 const COLAB_PUB_STATE_META = {
   pending: ["colab.pub_st_pending", "b-acc"],
+  approved: ["colab.pub_st_approved", "b-ok"],
   copying: ["colab.pub_st_copying", "b-acc"],
   finalizing: ["colab.pub_st_finalizing", "b-acc"],
   failed: ["colab.pub_st_failed", "b-bad"],
@@ -4496,21 +4497,25 @@ function colabPubSubsSig(list) {
  * @param {boolean} canEditPolicy
  */
 function colabPublicSec(st, p, owner, isOwner, canEditPolicy) {
-  const srvPolicyRaw = String(p?.public_policy || "submit");
+  const srvPolicyRaw = String(p?.public_policy || "auto_append");
   if (st?.publicPolicyOverride && srvPolicyRaw !== st.publicPolicyOverride.snapVal) {
     st.publicPolicyOverride = null;
   }
   const curPolicyRaw = String(st?.publicPolicyOverride?.value || srvPolicyRaw);
-  const curPolicy = Object.prototype.hasOwnProperty.call(COLAB_PUB_POLICY_LABELS, curPolicyRaw) ? curPolicyRaw : "submit";
+  const curPolicy = Object.prototype.hasOwnProperty.call(COLAB_PUB_POLICY_LABELS, curPolicyRaw) ? curPolicyRaw : "auto_append";
   const rawSubs = Array.isArray(p?.public_submissions) ? p.public_submissions : [];
   const curSig = colabPubSubsSig(rawSubs);
   if (st?.publicDrop && curSig !== st.publicDrop.snapSig) {
     st.publicDrop = null;
   }
+  if (st?.publicApprove && curSig !== st.publicApprove.snapSig) {
+    st.publicApprove = null;
+  }
   const dropSet = st?.publicDrop ? new Set(st.publicDrop.keys) : null;
-  const subs = dropSet
-    ? rawSubs.filter((/** @type {any} */ r) => !dropSet.has(`${String(r?.user || "").toLowerCase()}\0${String(r?.resource || "")}`))
-    : rawSubs;
+  const apvSet = st?.publicApprove ? new Set(st.publicApprove.keys) : null;
+  const subs = rawSubs
+    .filter((/** @type {any} */ r) => !dropSet || !dropSet.has(`${String(r?.user || "").toLowerCase()}\0${String(r?.resource || "")}`))
+    .map((/** @type {any} */ r) => (apvSet && apvSet.has(`${String(r?.user || "").toLowerCase()}\0${String(r?.resource || "")}`) ? {...r, state: "approved", error: null} : r));
   const shouldShow = isOwner || canEditPolicy || subs.length > 0 || p?.public_policy != null || !!p?.public_drive;
   if (!shouldShow) return "";
   const dis = !LIVE || !canEditPolicy || st.busy || !!st.pubBusy ? " disabled" : "";
@@ -4529,25 +4534,33 @@ function colabPublicSec(st, p, owner, isOwner, canEditPolicy) {
     const stKey = String(row?.state || "pending");
     const hit = COLAB_PUB_STATE_META[stKey];
     const [stLbl, stCls] = hit ? [t(hit[0]), hit[1]] : [stKey, "b-mute"];
-    const canDrop = stKey === "pending" || stKey === "failed" || stKey === "copying";
-    let actHtml = "";
+    const canApprove = (stKey === "pending" || stKey === "failed") && isOwner && LIVE;
+    const canDrop = stKey === "pending" || stKey === "approved" || stKey === "failed" || stKey === "copying";
+    const busyDis = st.busy || st.pubBusy ? " disabled" : "";
+    const acts = [];
+    if (canApprove) {
+      const apvDis = st.busy || st.pubBusy || curPolicy === "owner_only" ? " disabled" : "";
+      const apvTip = curPolicy === "owner_only" ? ` ${tip(t("colab.pub_hint_owner_only"))}` : "";
+      acts.push(`<button type="button" class="btn pri mini-btn" data-ced="pub-approve" data-u="${esc(u)}" data-res="${esc(res)}"${apvDis}${apvTip}>${esc(t("colab.pub_approve_btn"))}</button>`);
+    }
     if (canDrop && isOwner && LIVE) {
-      actHtml = colabConfirmBtn(
+      acts.push(colabConfirmBtn(
         JSON.stringify(["pub-reject", st.pid, u, res]),
-        `data-ced="pub-reject" data-u="${esc(u)}" data-res="${esc(res)}"${st.busy || st.pubBusy ? " disabled" : ""}`,
+        `data-ced="pub-reject" data-u="${esc(u)}" data-res="${esc(res)}"${busyDis}`,
         t("colab.pub_reject_btn"),
         t("colab.pub_reject_impact", {user: u, res}),
         "btn mini-btn dz",
-      );
+      ));
     } else if (canDrop && !isOwner && meLow && u.toLowerCase() === meLow && LIVE) {
-      actHtml = colabConfirmBtn(
+      acts.push(colabConfirmBtn(
         JSON.stringify(["pub-withdraw", st.pid, res]),
-        `data-ced="pub-withdraw" data-res="${esc(res)}"${st.busy || st.pubBusy ? " disabled" : ""}`,
+        `data-ced="pub-withdraw" data-res="${esc(res)}"${busyDis}`,
         t("colab.pub_withdraw_btn"),
         t("colab.pub_withdraw_impact", {res}),
         "btn mini-btn",
-      );
+      ));
     }
+    const actHtml = acts.join("");
     return `<div class="colab-pub-row" data-colab-pub-sub="${esc(res)}">
       <div class="colab-pub-info">
         <div class="colab-pub-top"><code class="sm">${esc(res)}</code><span class="badge ${stCls} tag-sm">${esc(stLbl)}</span></div>
@@ -4557,8 +4570,12 @@ function colabPublicSec(st, p, owner, isOwner, canEditPolicy) {
     </div>`;
   }).join("");
   const subEmpty = `<div class="sm mut">${esc(t("colab.pub_empty"))}</div>`;
-  const ownerPubTip = isOwner && subs.some((/** @type {any} */ x) => x?.state === "pending" || x?.state === "failed")
-    ? `<div class="sm mut" style="margin-top:6px">${t("colab.pub_owner_tip", {cmd: `<code>labmon colab drive publish ${esc(st.pid)}</code>`})}</div>`
+  const hasWaitingPub = subs.some((/** @type {any} */ x) => x?.state === "pending" || x?.state === "approved" || x?.state === "failed");
+  const pubProviderReady = p?.provider_online === true && p?.drive_public_ready === true;
+  const ownerPubTip = isOwner && curPolicy !== "owner_only" && hasWaitingPub
+    ? `<div class="sm mut" style="margin-top:6px">${pubProviderReady
+        ? esc(t("colab.pub_owner_tip_online"))
+        : t("colab.pub_owner_tip_offline", {cmd: `<code>labmon colab drive publish ${esc(st.pid)}</code>`})}</div>`
     : "";
   return `<section class="card" data-colab-pub-sec="1">
     <div class="chd wrap"><b>${esc(t("colab.pub_sec_title"))}</b>${subs.length ? `<span class="badge b-acc tag-sm num">${subs.length}</span>` : ""}</div>
@@ -5443,7 +5460,7 @@ async function colabEditAct(act, d = {}) {
     st.pubBusy = true; render(false);
     try {
       await colabPost(colabPoolApi(st.pid, "/public-policy"), {public_policy: d.v}, t("colab.act_pub_policy"));
-      st.publicPolicyOverride = {value: d.v, snapVal: String(p?.public_policy || "submit")};
+      st.publicPolicyOverride = {value: d.v, snapVal: String(p?.public_policy || "auto_append")};
       st.note = t("colab.msg_pub_policy_set", {label: t(COLAB_PUB_POLICY_LABELS[d.v])});
       if (CED === st) cmsg(st.note);
       poll();
@@ -5469,6 +5486,25 @@ async function colabEditAct(act, d = {}) {
       poll();
     } catch (e) {
       if (CED === st) st.err = colabFriendlyErr(/** @type {any} */ (e)?.message || e, t("colab.err_pub_withdraw"));
+    } finally {
+      if (CED === st) { st.pubBusy = false; render(false); }
+    }
+    return;
+  }
+  if (act === "pub-approve" && d.res && d.u) {
+    if (!isOwner || st.pubBusy) return;
+    const res = String(d.res), u = String(d.u);
+    st.pubBusy = true; render(false);
+    try {
+      await colabPost(colabPoolApi(st.pid, "/public"), {action: "approve", user: u, resource: res}, t("colab.act_pub_approve"));
+      const rawSubs = Array.isArray(p?.public_submissions) ? p.public_submissions : [];
+      const prevKeys = st.publicApprove && st.publicApprove.snapSig === colabPubSubsSig(rawSubs) ? st.publicApprove.keys : [];
+      st.publicApprove = {keys: [...new Set([...prevKeys, `${u.toLowerCase()}\0${res}`])], snapSig: colabPubSubsSig(rawSubs)};
+      st.note = t("colab.msg_pub_approved", {user: u, res});
+      if (CED === st) cmsg(st.note);
+      poll();
+    } catch (e) {
+      if (CED === st) st.err = colabFriendlyErr(/** @type {any} */ (e)?.message || e, t("colab.err_pub_approve"));
     } finally {
       if (CED === st) { st.pubBusy = false; render(false); }
     }
