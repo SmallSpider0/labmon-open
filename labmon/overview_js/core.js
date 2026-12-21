@@ -83,6 +83,7 @@ function parseDrw(h) {
   if (h === "#/hosts/scm/auto") return {drw: {k: "auto", id: ""}, fallback: {kind: "hosts", tab: "scm"}};
   if ((d = h.match(/^#\/hosts\/scm\/grab(?:\/(.+))?$/))) return {drw: {k: "grab", id: d[1] ? dec(d[1]) : ""}, fallback: {kind: "hosts", tab: "scm"}};
   if ((d = h.match(/^#\/hosts\/scm\/renew(?:\/(.+))?$/))) return {drw: {k: "renew", id: d[1] ? dec(d[1]) : ""}, fallback: {kind: "hosts", tab: "scm"}};
+  if ((d = h.match(/^#\/hosts\/scm\/merge(?:\/(.+))?$/))) return {drw: {k: "merge", id: d[1] ? dec(d[1]) : ""}, fallback: {kind: "hosts", tab: "scm"}};
   if ((d = h.match(/^#\/hosts\/scm\/srv\/(.+)$/))) return {drw: {k: "srv", id: dec(d[1])}, fallback: {kind: "hosts", tab: "scm"}};
   if ((d = h.match(/^#\/hosts\/scm\/new\/(.+)$/))) return {drw: {k: "new", id: dec(d[1])}, fallback: {kind: "hosts", tab: "scm"}};
   if ((d = h.match(/^#\/disk-drw\/([^/]+)\/([^/]+)(?:\/([^/]+))?$/))) return {drw: {k: "disk", id: dec(d[2]), domain: dec(d[1]), nodeId: d[3] ? dec(d[3]) : ""}, fallback: {kind: "disk"}};

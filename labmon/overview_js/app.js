@@ -96,7 +96,7 @@ function homeSessionPill() {
   const errHtml = !barOn && FERR ? `<span class="rn-err" role="alert">${esc(FERR)}</span>` : "";
   return `<span class="psess${cls}" id="home-psess"><span class="psess-txt" ${tip(tips.join("\n"))}>${esc(txt)}</span>${act}${errHtml}</span>`;
 }
-const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "offpick", "offgo", "wiz", "wizgo", "ka", "bgo", "bretgo", "bkeep", "reconnect", "skiprenew", "skiprecover", "pools-refresh", "adopt-go"]);
+const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "mergego", "offpick", "offgo", "wiz", "wizgo", "ka", "bgo", "bretgo", "bkeep", "reconnect", "skiprenew", "skiprecover", "pools-refresh", "adopt-go"]);
 const noNet = (e, el) => flashTip(e, t("common.app_no_net_flash"), el);
 // 项目页用 iframe 嵌入：每个项目一个，切走时只隐藏，回来不重新加载、状态不丢。FRAME 是正显示的那个项目
 let FRAME = null;
@@ -308,7 +308,7 @@ function canOpenDrawer(r) {
   if (k === "srv") return !LIVE || ME?.admin ? !!(D.fleet && !D.fleet.error) : !!(D.fleet && !D.fleet.error && srvById(r.drw.id));
   if (k === "disk") return !!(D.disk?.df || D.disk?.domains?.length) && (!LIVE || !!ME?.admin || (r.drw.id === ME?.fleet_person || r.drw.id === ME?.name || r.drw.id === "公共" || !!diskOf(r.drw.id)));
   if (k === "person") return (!LIVE || ME?.admin) && (!!(D.fleet && !D.fleet.error) || !!ME?.scopes.includes("admin"));
-  if (k === "auto" || k === "grab" || k === "renew" || k === "new") return (!LIVE || ME?.admin) && !!(D.fleet && !D.fleet.error);
+  if (k === "auto" || k === "grab" || k === "renew" || k === "merge" || k === "new") return (!LIVE || ME?.admin) && !!(D.fleet && !D.fleet.error);
   return false;
 }
 function drawer(r) {
@@ -320,6 +320,7 @@ function drawer(r) {
     const k = DKEY, prevSec = pane.dataset.section || "", back = pane.contains(document.activeElement) || document.activeElement === document.body;
     if (k.startsWith("person:") || k.startsWith("disk:")) { FPED = null; FDK = {}; }
     if (k.startsWith("renew:")) renewLeave();
+    if (k.startsWith("merge:")) mergeLeave();
     if (k === "auto:") autoOpsLeave();
     if (k.startsWith("grab:")) grabLeave();
     if (k.startsWith("ext:") || EXT) extLeave();
@@ -345,6 +346,7 @@ function drawer(r) {
   const key = d.k === "colabedit" && d.section ? `${d.k}:${d.id}:${d.section}` : d.k === "disk" ? `disk:${d.domain || ""}:${d.id}:${d.nodeId || ""}` : `${d.k}:${d.id}`;
   if (DKEY && DKEY !== key && (DKEY.startsWith("person:") || DKEY.startsWith("disk:"))) { FDK = {}; if (FPED && !FPED.isNew) FPED = null; }
   if (DKEY?.startsWith("renew:") && d.k !== "renew") renewLeave();     // 切到别的抽屉也算离开续租
+  if (DKEY?.startsWith("merge:") && d.k !== "merge") mergeLeave();
   if (DKEY === "auto:" && d.k !== "auto") autoOpsLeave();
   const keepDraft = d.k === "help" && DSTACK.length > 0;                // 从表单抽屉去看帮助时不丢草稿，点返回继续填写（#769）
   if (!keepDraft && DKEY?.startsWith("grab:") && d.k !== "grab") grabLeave();
@@ -355,7 +357,7 @@ function drawer(r) {
   if (!keepDraft && ((DKEY?.startsWith("logtail:") && (d.k !== "logtail" || DKEY !== key)) || (WLT && d.k !== "logtail"))) logTailLeave();
   if (!keepDraft && DKEY === "arch:" && d.k !== "arch") archLeave();
   if (!keepDraft && (DKEY === "announce:" || ANN_DRW) && d.k !== "announce") announceLeave();
-  const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "grab" ? grabDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
+  const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "merge" ? mergeDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "grab" ? grabDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
     : d.k === "arch" ? archDrawer() : d.k === "announce" ? announceDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colaboauth" ? colabDriveOauthDrawer() : d.k === "colabedit" ? colabEditDrawer(d.id, d.section) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "shared" ? sharedDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "disk" ? diskDrawer(d) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   el.dataset.dk = d.k;
   const section = d.section || "";
@@ -448,6 +450,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if (d.hcm === "tl" || d.hcm === "task-list") return homeCustomAct(d.hcm, {on: t.checked});
   if ("avfile" in d) { const f = t.files?.[0]; t.value = ""; if (f) avatarPickFile(f); return; }
   if ("coauthFile" in d) { const f = t.files?.[0]; t.value = ""; if (f) colabDriveOauthPickFile(f); return; }
+  if (d.msel || d.mack || "mfb" in d) return mergeInput(t, d);
   const sel = d.rsel, ack = d.rack;
   if (!RPICK || (!sel && !ack) || RPICK.busy) return;      // 提交中不改（同 renewDrawer 的 lock）
   const set = sel ? RPICK.sel : RPICK.ack, id = sel || ack;
@@ -817,6 +820,10 @@ document.addEventListener("click", e => {
       if (STG_CLEAN_DRAFT) STG_CLEAN_DRAFT.replacement = val;
       return render("keep");
     }
+    if (key === "merge:person" || key === "merge:group") {
+      FFOCUS = trig;
+      return mergeMenuSelect(key, val);
+    }
     if (key.startsWith("dkown:")) {
       FFOCUS = trig;
       return diskSet({dir: key.slice(6), owner: val || null});
@@ -1144,6 +1151,8 @@ document.addEventListener("click", e => {
     const d = fo.dataset, body = d.id || d.kind || d.pool || d.name || d.place ? {ids: d.id ? [d.id] : undefined, kind: d.kind, pool: d.pool, name: d.name, place: d.place} : undefined;
     fo.disabled = true; fopAct(d.fop, body); return;
   }
+  const mgr = e.target.closest?.("[data-mgrp]");
+  if (mgr && !mgr.disabled) { mergeSelectGroupKey(mgr.dataset.mgrp); return; }
   const gr = e.target.closest?.("[data-grab]");
   if (gr && LANOFF() && ["wiz-submit", "cfg-save", "edit-save", "pause", "resume", "cancel", "reconcile", "resolve", "pause-all", "resume-all", "refresh"].includes(gr.dataset.grab)) {
     return noNet(e, gr);

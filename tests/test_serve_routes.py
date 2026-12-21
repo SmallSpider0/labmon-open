@@ -152,6 +152,8 @@ class ServeRoutesTableSmallTest(SmallTest):
     def test_non_api_and_rest_routes_policies(self) -> None:
         cases = [
             ("POST", "/fleet/pools/refresh", "read", True, False, None, False),
+            ("POST", "/fleet/merge/preview", "admin", True, False, None, True),
+            ("POST", "/fleet/op/merge", "admin", True, False, None, True),
             ("POST", "/fleet/op/dismiss", "admin", True, False, None, True),
             ("POST", "/fleet/probe/s-alice", "admin", True, False, None, True),
             ("POST", "/renew/h1/cancel", "admin", True, False, None, True),

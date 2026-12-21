@@ -316,6 +316,10 @@ function grabSrvMenuItem(x) {
   }
   return {label: t("admin.fleet_grab_add"), ico: "zap", drw: DH.grab("srv:" + x.id), tip: t("admin.fleet_grab_add_tip")};
 }
+function mergeSrvMenuItem(x) {
+  if (!canOps() || !x || typeof mergeCandidatesForSrv !== "function" || !mergeCandidatesForSrv(x)) return null;
+  return {label: t("admin.fleet_merge_btn"), ico: "sliders", disabled: !!fops().op?.active, drw: DH.merge("srv:" + x.id), tip: t("admin.fleet_merge_menu_tip")};
+}
 // 服务器详情抽屉概况底栏（#1109 收敛为单排 ≤3 个一级位 + popMenu「更多 ▾」；危险操作与故障待修保持原二次确认浮窗）
 function srvBtns(x) {
   if (!canOps()) return opsNote();
@@ -338,7 +342,7 @@ function srvBtns(x) {
   const offSub = {open: popIs("off", x.id), keep: false, body: () => offAsk(x), go: () => offGo(x)};
   const faultItem = platformFaultItem(x), faultSub = platformFaultSubPop(x);
   const exemptItems = [...skipExemptionItems(x), faultItem].filter(Boolean);
-  const grabItem = grabSrvMenuItem(x);
+  const grabItem = grabSrvMenuItem(x), mergeItem = mergeSrvMenuItem(x);
 
   if (isManagedScmSrv(x)) {
     const h = hostForSrv(x);
@@ -346,7 +350,7 @@ function srvBtns(x) {
       : (x.state !== "down" ? goRenew(x) : "");
     const menuItems = [
       {group: t("admin.fleet_grp_change")},
-      swapItem, moveItem, grabItem,
+      swapItem, moveItem, mergeItem, grabItem,
       {group: t("admin.fleet_grp_exempt")},
       ...exemptItems,
       {sep: true},
@@ -380,7 +384,7 @@ function srvBtns(x) {
   const rmItem = removeStoppedItem(x, "drw"), rmSub = removeStoppedSubPop(x, "drw");
   const menuItems = [
     {group: t("admin.fleet_grp_change_ops")},
-    renSpec?.item || null, kaItem, swapItem, moveItem, grabItem,
+    renSpec?.item || null, kaItem, swapItem, moveItem, mergeItem, grabItem,
     {group: t("admin.fleet_grp_exempt")},
     ...exemptItems,
     {sep: true},
@@ -519,7 +523,10 @@ function poolGroup([p, priv]) {
         <span class="plus">+</span><b>${esc(t("member.sh_db_new"))}</b><span class="sm mut">${esc(sub)}</span></button>`;
     }
   }
-  return `<div class="pg"><div class="pg-hd"><b>${esc(p || t("admin.fleet_pool_unnamed"))}</b><span class="chip">${esc(kindLbl)}</span><span class="sm mut">${head}</span></div>
+  const mergeBtn = p && canOps() && typeof mergeGroupsForPool === "function" && mergeGroupsForPool(p).length
+    ? `<span class="sp"></span><button type="button" class="btn mini-btn" data-drw="${esc(DH.merge("pool:" + p))}" ${op?.active ? "disabled" : ""} ${tip(t("admin.fleet_merge_btn_tip"))}>${esc(t("admin.fleet_merge_btn"))}</button>`
+    : "";
+  return `<div class="pg"><div class="pg-hd"><b>${esc(p || t("admin.fleet_pool_unnamed"))}</b><span class="chip">${esc(kindLbl)}</span><span class="sm mut">${head}</span>${mergeBtn}</div>
     <div class="fwall">${poolMembers(p).map(fleetCard).join("")}${add}</div></div>`;
 }
 // 独立主机元数据缓存（LIVE 下按需读 GET /api/hosts 补齐管理员可见的 users 与连接配置，供 hostDrawer「细节」与编辑抽屉使用）
@@ -1553,8 +1560,9 @@ function hostsScmTab() {
       tip: t("admin.fleet_sum_share_tip", {other: other || t("admin.fleet_sum_other_ok"), sh: sh.map(x => x.holder).join(sepC) || "—", free: FREE_H, freeList: free.map(x => x.holder).join(sepC) || "—", vram: 100 * F.share.vram, util: F.share.util, cpu: 100 * F.share.cpu, mem: 100 * F.share.mem})},
     {k: esc(t(due.length ? "admin.fleet_sum_next_exp" : "admin.host_sum_earliest_exp")), v: lease ? `${leaseHtml(lease.lease_end)} · ${esc(lease.holder)}` : "—", tip: lease ? `${lease.holder} ${t("admin.fleet_lease_exp_tip", {ts: ts(lease.lease_end)})}${due.length ? `\n${t("admin.fleet_due_soon_tip", {list: due.map(x => x.holder).join(sepC)})}` : ""}` : t(due.length ? "admin.fleet_sum_no_other_lease" : "admin.fleet_sum_no_started")},
   ]) + fleetAlertBox(al) + platformFaultNotes(all);
-  const ph = P.h && (P.sid && srvById(P.sid) ? DH.srv(P.sid) : !P.sid && P.pool ? DH.new(P.pool) : null);   // 面板在哪个抽屉里；批量续租、核对不在抽屉里，放在页面上
-  if (ph && !(r.drw && DH[r.drw.k](r.drw.id) === ph)) s += opStrip(P, ph);
+  const isMergeOp = o.op?.kind === "merge" && !!P.h && !P.sid && !P.pool;
+  const ph = isMergeOp ? DH.merge() : P.h && (P.sid && srvById(P.sid) ? DH.srv(P.sid) : !P.sid && P.pool ? DH.new(P.pool) : null);   // 面板在哪个抽屉里；批量续租、核对不在抽屉里，放在页面上
+  if (ph && !(r.drw && DH[r.drw.k](r.drw.id) === ph) && !(isMergeOp && r.drw?.k === "merge")) s += opStrip(P, ph);
   if (P.h && !ph) s += `<div class="card" id="fpanel">${P.h}</div>`;
   if (FERR && !P.h && !r.drw) s += `<div class="rn-err" style="margin:12px 0 0">${esc(FERR)}</div>`;
   s += `<div class="card"><div class="chd wrap"><b>${esc(t("common.core_htab_scm"))}</b>${helpTip("scm_ops")}${syncLine()}<span class="sp"></span>
@@ -1587,10 +1595,11 @@ function peoplePage() {
   const F = D.fleet;
   if (!F) return `<div class="card empty">${esc(t("admin.people_no_fleet"))}</div>` + peopleTab();
   if (F.error) return fleetAlertBox(fleetAlerts(true, false)) + peopleTab();
-  const r = route(), P = fPanel();
-  const ph = P.h && (P.sid && srvById(P.sid) ? DH.srv(P.sid) : !P.sid && P.pool ? DH.new(P.pool) : null);
+  const r = route(), o = fops(), P = fPanel();
+  const isMergeOp = o.op?.kind === "merge" && !!P.h && !P.sid && !P.pool;
+  const ph = isMergeOp ? DH.merge() : P.h && (P.sid && srvById(P.sid) ? DH.srv(P.sid) : !P.sid && P.pool ? DH.new(P.pool) : null);
   let s = fleetAlertBox(fleetAlerts(true, false), true, true);
-  if (ph && !(r.drw && DH[r.drw.k](r.drw.id) === ph)) s += opStrip(P, ph);
+  if (ph && !(r.drw && DH[r.drw.k](r.drw.id) === ph) && !(isMergeOp && r.drw?.k === "merge")) s += opStrip(P, ph);
   if (P.h && !ph) s += `<div class="card" id="fpanel">${P.h}</div>`;
   if (FERR && !P.h && !r.drw) s += `<div class="rn-err" style="margin:12px 0 0">${esc(FERR)}</div>`;
   return s + peopleTab();
@@ -1629,6 +1638,7 @@ async function probeNow(id) {
 const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n => "#/people/" + encodeURIComponent(n), new: p => "#/hosts/scm/new/" + encodeURIComponent(p), auto: () => "#/hosts/scm/auto",
   grab: (sub = "") => "#/hosts/scm/grab" + (sub ? "/" + encodeURIComponent(sub) : ""),
   renew: (id = "") => "#/hosts/scm/renew" + (id ? "/" + encodeURIComponent(id) : ""),
+  merge: (sub = "") => "#/hosts/scm/merge" + (sub ? "/" + encodeURIComponent(sub) : ""),
             proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", newproj: () => "#/project/new", homeCustom: () => "#/home/custom",
             kpi: id => "#/kpi/" + encodeURIComponent(id),
             colabEdit: (id, section = "") => "#/colab/edit/" + encodeURIComponent(id) + (section ? "/" + encodeURIComponent(section) : ""),
@@ -1662,6 +1672,7 @@ function dBackLabel(hash) {
   if (d.k === "auto") return t("member.sh_db_auto");
   if (d.k === "grab") return t("common.auto_grab");
   if (d.k === "renew") return t("member.sh_db_renew");
+  if (d.k === "merge") return t("admin.fleet_merge_title");
   if (d.k === "new") return t("member.sh_db_new");
   if (d.k === "colabedit") return t(d.section === "members" ? "member.sh_db_colab_members" : "common.settings");
   if (d.k === "colaboauth") return t("member.sh_db_colab_oauth");

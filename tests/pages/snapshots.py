@@ -454,7 +454,7 @@ def _fleet(mine_host: dict) -> dict:
                                  "stopped_evidence": {"srv-i": {"source": "roles", "confirmed_at": NOW - 600, "job_id": "j_stopped_i", "identity_ok": True}},
                                  "issues": ["PERSON4 的作业在平台上找不到", "PERSON8（srv-i）：平台上没有运行中的 PERSON8（pool-public）"], "changes": []},
                     "op": None, "session": {"logged_in": True, "at": NOW - 86400, "until": NOW + 86400, "state": "ok", "auto_relogin": True, "relogin_state": "ok", "backoff": None, "probe_t": NOW - 3600, "probe_err": None, "lost_at": None, "lost_why": None},
-                    "names": {"sync": "与平台核对", "renew": "续租", "ka": "开保活", "off": "关机", "swap": "换人", "move": "换节点", "open": "开机", "borrow": "借来用", "recover": "自动拉起",
+                    "names": {"sync": "与平台核对", "renew": "续租", "ka": "开保活", "off": "关机", "swap": "换人", "move": "换节点", "open": "开机", "merge": "合并多卡", "borrow": "借来用", "recover": "自动拉起",
                               "grab": "自动抢卡", "grab_reconcile": "抢卡核对", "grab_resolve": "抢卡善后"},
                     "guard": {"idle_min": 60, "watch_min": 5},
                     "auto_renew": {"enabled": False, "pool_enabled": True, "window_h": 24, "drain_h": 2,
@@ -4358,6 +4358,34 @@ def project_vram_unacct() -> dict:
     return d
 
 
+def overview_merge() -> dict:
+    """同物理节点多卡合并离线预览快照（#1508）：含 pool-public 下 s2a 节点 3 台可合并在跑机器。"""
+    d = overview()
+    fl = d["fleet"]
+    pub_pool = fl["ops"]["pools"]["pool-public"]
+    pub_pool["specs"] = [
+        {"specificationId": "s2a", "specificationName": "Node-A", "quantityAvailable": 1, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0},
+        {"specificationId": "s2b", "specificationName": "Node-B", "quantityAvailable": 0, "specificationAmount": 2, "isSchedule": 0, "queueNum": 0},
+    ]
+    base_boot = copy.deepcopy(fl["ops"]["boot"]["srv-d"])
+    extra_srvs = [
+        _server("srv-m1", "PERSON3", "keepalive", pool="pool-public", public=True, port=15171, ssh="root@192.0.2.9",
+                lease_end=NOW + 4 * 86400, guard={"on": False, "status": "off", "since": None}, reserve=None),
+        _server("srv-m2", "PERSON5", "job", pool="pool-public", public=True, port=15172, ssh="root@192.0.2.9",
+                lease_end=NOW + 5 * 86400, guard={"on": False, "status": "off", "since": None}, reserve=None),
+    ]
+    fl["servers"].extend(extra_srvs)
+    for srv in extra_srvs:
+        sid = srv["id"]
+        fl["ops"]["boot"][sid] = {**copy.deepcopy(base_boot), "holder": srv["holder"], "job": srv["holder"], "spec": "s2a",
+                                  "ports": {"22": str(srv["port"])}, "gpu_uuids": [f"GPU-{sid}-0"], "has_clone": True}
+    if "PERSON3" in fl["ops"]["people"]:
+        fl["ops"]["people"]["PERSON3"]["slots"].append("srv-m1")
+    if "PERSON5" in fl["ops"]["people"]:
+        fl["ops"]["people"]["PERSON5"]["slots"].append("srv-m2")
+    return d
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
@@ -4372,4 +4400,5 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_grab": overview_grab, "overview_member_colors": overview_member_colors, "project_member_colors": project_member_colors, "events_member_colors": project_events_member_colors,
          "overview_announcements": overview_announcements, "project_announcements": project_announcements,
          "overview_host_maint": overview_host_maint,
+         "overview_merge": overview_merge,
          "overview_vram_unacct": overview_vram_unacct, "project_vram_unacct": project_vram_unacct}

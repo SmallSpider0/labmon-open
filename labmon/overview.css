@@ -1122,6 +1122,16 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .rp-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .rp-w { color: var(--warn); margin-top: 3px; overflow-wrap: anywhere; }
 .rp-ack { display: block; margin-top: 4px; }
+.mg-sum { font-size: 12.5px; color: var(--muted); }
+.mg-sum b { color: var(--fg); }
+.mg-sum.bad { color: var(--bad); }
+.mg-opt { display: flex; flex-direction: column; gap: 10px; }
+.mg-holder-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.mg-holder-k { font-size: 12.5px; color: var(--muted); min-width: 72px; }
+.mg-fb { border-left: 3px solid var(--warn); background: color-mix(in srgb, var(--warn) 10%, var(--card)); }
+.mg-fb-head { margin-bottom: 4px; color: var(--warn); }
+.mg-warn-list { margin: 6px 0 0; padding-left: 18px; color: var(--warn); font-size: 12px; }
+.mg-warn-list li { margin-top: 3px; }
 .dft { flex: none; padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); background: var(--card); border-top: 1px solid var(--line); }
 .dft > .rn:first-child { margin-top: 0; }
 .dft .pop { top: auto; bottom: calc(100% + 6px); }

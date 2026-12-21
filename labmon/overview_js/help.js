@@ -198,6 +198,7 @@ const HELP_SECTIONS = [
           items: [
             t("help.sec_scm_b1_1"),
             t("help.sec_scm_b1_2"),
+            t("help.sec_scm_b1_3"),
           ],
         },
         {

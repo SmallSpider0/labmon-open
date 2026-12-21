@@ -87,7 +87,7 @@ EVENT_KINDS = {
     "fleet_down": ("掉线", "bad", "link"), "fleet_up": ("恢复", "ok", "link"), "fleet_unknown": ("未识别", "warn", "link"),
     "missing": ("缺文件", "bad", "link"), "lan": ("内网", "mute", "link"),
     "op_start": ("开始", "mute", "op"), "op_done": ("完成", "ok", "op"), "op_fail": ("停下", "bad", "op"), "login": ("登录", "mute", "op"),
-    "renew": ("续租", "warn", "op"), "fleet_renew": ("续租", "ok", "op"), "fleet_off": ("关机", "warn", "op"), "fleet_boot": ("开机", "ok", "op"),
+    "renew": ("续租", "warn", "op"), "fleet_renew": ("续租", "ok", "op"), "fleet_off": ("关机", "warn", "op"), "fleet_boot": ("开机", "ok", "op"), "fleet_merge": ("合并", "ok", "op"),
     "auto_renew": ("自动续租", "ok", "op"), "auto_force_renew": ("临期强续", "warn", "op"),
     "auto_recover": ("自动拉起", "warn", "op"),
     "boot": ("开机参数", "mute", "op"),

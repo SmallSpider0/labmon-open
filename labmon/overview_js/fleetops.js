@@ -279,6 +279,10 @@ async function fopAct(act, body) {
         if (RPICK === R) await startOp("renew", {ids, ack}, "renew");
       } finally { R.busy = false; }
     }
+    else if (act === "mergego" && MPICK && !MPICK.busy) {
+      await mergeStart();
+      return;
+    }
     else if (act === "offpick") popToggle("off", body.ids[0]);
     else if (act === "offgo") { await dismissDone(); await startOp("off", {ids: [POP.id], ack: POP.ack ? [POP.id] : []}, true); }
     else if (act === "ka") await startOp("ka", body);
@@ -489,7 +493,10 @@ function fPanel(x) {
   const o = fops(), op = o.op, one = ids => (ids || []).length === 1 ? ids[0] : null;
   let h = "", sid = null, pool = null;
   if (op?.steps && (!x || (((op.ids || []).includes(x.id) && !(op.error && ["renew", "ka"].includes(op.kind) && !renewOpFailedFor(op, x.id))) || op.conn?.sid === x.id))) {
-    h = opProgress(op); sid = [op.conn?.sid, one(op.ids)].find(i => i && srvById(i)) || null; pool = sid ? null : op.pool;
+    const isMerge = op.kind === "merge";
+    h = opProgress(op);
+    sid = isMerge ? null : ([op.conn?.sid, one(op.ids)].find(i => i && srvById(i)) || null);
+    pool = isMerge || sid ? null : op.pool;
   } else if (FWIZ && (!x || FWIZ.sid === x.id)) { h = wizForm(); sid = FWIZ.sid; pool = FWIZ.pool; }
   if (h && FERR && !x) h += `<div class="rn-err">${esc(FERR)}</div>`;
   return {h, sid, pool};
@@ -653,19 +660,36 @@ function wizForm() {
     ${W.err ? `<div class="rn-err">${esc(W.err)}</div>` : ""}`;
 }
 function opProgress(op) {
+  const mergeTail = op.kind === "merge"
+    ? (op.conn?.holder || op.person
+      ? t("admin.fleet_merge_op_tail", {holder: op.conn?.holder || op.person, n: op.conn?.gpus || op.gpus || 0})
+      : op.gpus ? t("admin.fleet_merge_op_tail_gpus", {n: op.gpus}) : "")
+    : "";
   const what = opName(op.kind) + (op.person && ["swap", "open"].includes(op.kind)
     ? (op.kind === "swap" ? t("admin.scm_op_swap_tail", {person: op.person}) : t("admin.scm_op_open_tail", {person: op.person, gpus: op.gpus > 1 ? ` · ${t("admin.fops_cards_n", {n: op.gpus})}` : ""}))
-    : op.kind === "move" && (op.spec_name || op.spec) ? t("admin.scm_op_move_tail", {spec: op.spec_name || op.spec}) : "");
+    : op.kind === "move" && (op.spec_name || op.spec) ? t("admin.scm_op_move_tail", {spec: op.spec_name || op.spec}) : mergeTail);
   const head = op.active ? t("admin.scm_op_active", {what}) : op.error ? t("admin.scm_op_error", {what}) : t("admin.scm_op_done", {what});
   const unlistedN = op.kind === "sync" && !op.active && !op.error
     ? (fops().platform?.running || []).filter(r => !r.sid && unlistedEligibility(r).ok).length : 0;
   const gpusParen = op.conn?.gpus > 1 ? t("admin.scm_op_gpus_paren", {n: op.conn.gpus}) : "";
+  let connHtml = "";
+  if (op.conn && !op.active && !op.error) {
+    const fb = !!op.conn.fallback_single_used;
+    const fromTxt = Array.isArray(op.conn.merged_from) && op.conn.merged_from.length
+      ? ` · ${esc(t("admin.fleet_merge_from_note", {ids: op.conn.merged_from.join(fopsListSep())}))}` : "";
+    const fbHead = fb
+      ? `<div class="mg-fb-head"><b>⚠ ${esc(t("admin.fleet_merge_fallback_banner", {target: op.conn.target_gpus || op.gpus || 2}))}</b>${op.conn.fallback_reason ? ` <span class="sm">${esc(t("admin.fleet_merge_fallback_reason", {reason: op.conn.fallback_reason}))}</span>` : ""}</div>`
+      : "";
+    const cls = fb ? "rn-state warn mg-fb" : "rn-state";
+    connHtml = op.conn.mine
+      ? `<div class="${cls}">${fbHead}${esc(t("admin.scm_op_conn_mine", {holder: op.conn.holder, gpus: gpusParen}))}<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">${esc(t("common.copy"))}</button> · <a href="${esc(DH.host(op.conn.sid))}" data-drw="${esc(DH.host(op.conn.sid))}">${esc(t("admin.fops_conn_host_details"))}</a>${esc(t("admin.scm_op_conn_mine_tail"))}${fromTxt}${adoptHint(op.conn.sid)}</div>`
+      : `<div class="${cls}">${fbHead}${esc(t("admin.scm_op_conn_other", {holder: op.conn.holder, gpus: gpusParen}))}<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">${esc(t("common.copy"))}</button>${fromTxt}</div>`;
+  }
   return `<div class="rn-note">${esc(head)}<span class="sm mut">${esc(t("admin.scm_op_started", {ts: ts(op.t0)}))}</span></div>
     <div class="steps">${op.steps.map(x => `<span class="i ${x.state}">${RICON[x.state]}</span><span class="${x.state === "err" ? "err" : ""}">${esc(x.name)}</span><span class="sm mut">${esc(x.note || "")}</span>`).join("")}</div>`
     + (op.server ? `<div class="rn-state${op.error ? " bad" : ""}">${esc(op.server)}</div>` : "")
     + (unlistedN ? `<div class="rn-state">${esc(t("admin.scm_op_unlisted_found", {n: unlistedN}))}</div>` : "")
-    + (op.conn && !op.active && !op.error ? op.conn.mine ? `<div class="rn-state">${esc(t("admin.scm_op_conn_mine", {holder: op.conn.holder, gpus: gpusParen}))}<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">${esc(t("common.copy"))}</button> · <a href="${esc(DH.host(op.conn.sid))}" data-drw="${esc(DH.host(op.conn.sid))}">${esc(t("admin.fops_conn_host_details"))}</a>${esc(t("admin.scm_op_conn_mine_tail"))}${adoptHint(op.conn.sid)}</div>`
-      : `<div class="rn-state">${esc(t("admin.scm_op_conn_other", {holder: op.conn.holder, gpus: gpusParen}))}<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">${esc(t("common.copy"))}</button></div>` : "")
+    + connHtml
     + (op.active ? "" : `<div class="rn">${fopBtn("dismiss", esc(t("member.acct_got_it")))}</div>`);
 }
 // 续租这一台要注意的（批量续租的抽屉与续租一台的弹窗共用）；local：带上本地文件会丢的一句（弹窗里自用主机改用 lossNote 的明细）；
@@ -705,6 +729,316 @@ function renewDrawer(id) {
   return dHead(`<span class="fav">${icon("hourglass")}</span>`, esc(t("common.renew")), esc(t("admin.scm_rn_drawer_sub")))
     + `<div class="db">${op?.steps && op.kind === "renew" ? `<div class="card">${opProgress(op)}</div>` : ""}
       ${dSec(esc(t("admin.fops_col_servers")), sv.map(row).join("") || `<div class="empty">${esc(t("admin.scm_rn_empty"))}</div>`, `<span class="sm mut">${esc(t("admin.scm_rn_sec_hint", {min: D.fleet.interval / 60 | 0}))}</span>`)}</div>
+    <footer class="dft">${foot}${fErr()}</footer>`;
+}
+// ---------- 同物理节点多台单卡一键极速合并为多卡（#1508） ----------
+let MPICK = null, MSEQ = 0;
+const MERGE_ITEM_CODE_KEYS = {
+  scope: "admin.fleet_merge_code_scope",
+  job: "admin.fleet_merge_code_job",
+  port: "admin.fleet_merge_code_port",
+  quota: "admin.fleet_merge_code_quota",
+  spec: "admin.fleet_merge_code_spec",
+  ack: "admin.fleet_merge_code_ack",
+};
+const mergeGroupKey = g => JSON.stringify([String(g?.pool ?? ""), String(g?.spec ?? "")]);
+const mergeBootOf = sid => (sid ? (fops().boot?.[sid] || D.fleet?.ops?.boot?.[sid] || null) : null);
+function mergeSlotSpec(x) {
+  const raw = mergeBootOf(x?.id)?.spec;
+  const s = raw == null ? "" : String(raw).trim();
+  return s || null;
+}
+function mergeServerGpus(x) {
+  const n = Number(x?.gpus || mergeBootOf(x?.id)?.gpu || 1);
+  return Number.isFinite(n) && n >= 1 ? Math.trunc(n) : 1;
+}
+function mergeEligibleSrv(x) {
+  if (!x || !x.pool || x.platform_stopped || x.state === "down") return false;
+  if (borrowOf(x) || isPromotedSrv(x) || needsKa(x)) return false;
+  if (typeof grabTaskForSrv === "function" && grabTaskForSrv(x.id)) return false;
+  return !!(mergeSlotSpec(x) && mergeBootOf(x.id)?.has_clone);
+}
+function mergeGroupsForPool(pool) {
+  if (!pool) return [];
+  const bySpec = new Map();
+  for (const x of [...(D.fleet?.servers || []), ...(D.fleet?.mine || [])]) {
+    if (x.pool !== pool || !mergeEligibleSrv(x)) continue;
+    const sp = mergeSlotSpec(x);
+    if (!bySpec.has(sp)) bySpec.set(sp, []);
+    bySpec.get(sp).push(x);
+  }
+  const specs = poolSpecs(pool), out = [];
+  for (const [spec, list] of bySpec.entries()) {
+    if (list.length < 2) continue;
+    list.sort((a, b) => byName(a.holder, b.holder) || byName(a.id, b.id));
+    const spObj = specs.find(s => s.specificationId === spec) || null;
+    const maxRaw = spObj?.specificationAmount != null ? Number(spObj.specificationAmount) : null;
+    out.push({
+      pool, spec,
+      specName: spObj?.specificationName || spec,
+      maxGpus: maxRaw != null && Number.isFinite(maxRaw) && maxRaw > 0 ? Math.trunc(maxRaw) : null,
+      members: list,
+    });
+  }
+  return out.sort((a, b) => byName(a.specName, b.specName) || byName(a.spec, b.spec));
+}
+function mergeEligibleGroups() {
+  return fPools().flatMap(([p]) => mergeGroupsForPool(p));
+}
+function mergeCandidatesForSrv(x) {
+  if (!mergeEligibleSrv(x)) return null;
+  const sp = mergeSlotSpec(x);
+  return mergeGroupsForPool(x.pool).find(g => g.spec === sp) || null;
+}
+function mergeLeave() { MPICK = null; MSEQ += 1; }
+function mergeSelectedIds(M, g) {
+  return (g?.members || []).filter(x => M.ids.has(x.id)).map(x => x.id);
+}
+function mergePickGroup(sub, groups) {
+  if (!groups.length) return null;
+  const raw = String(sub || "");
+  if (raw.startsWith("srv:")) {
+    const sid = raw.slice(4), hit = groups.find(g => g.members.some(x => x.id === sid));
+    if (hit) return hit;
+  }
+  if (raw.startsWith("pool:")) {
+    const pool = raw.slice(5), hit = groups.find(g => g.pool === pool);
+    if (hit) return hit;
+  }
+  if (raw) {
+    const hit = groups.find(g => g.members.some(x => x.id === raw)) || groups.find(g => g.pool === raw);
+    if (hit) return hit;
+  }
+  return groups[0];
+}
+function mergeEnsureDraft(sub, groups) {
+  const key = DH.merge(sub);
+  if (MPICK?.key === key) {
+    const cur = groups.find(g => g.pool === MPICK.pool && g.spec === MPICK.spec);
+    if (cur) return cur;
+  }
+  const g = mergePickGroup(sub, groups);
+  MPICK = {
+    key,
+    scopePool: String(sub || "").startsWith("pool:") ? String(sub).slice(5) : "",
+    pool: g?.pool || "",
+    spec: g?.spec || "",
+    ids: new Set((g?.members || []).map(x => x.id)),
+    person: "",
+    fallbackSingle: true,
+    ack: new Set(),
+    pv: null,
+    err: null,
+    busy: false,
+    pvBusy: false,
+  };
+  if (LIVE && g && MPICK.ids.size >= 2 && canOps()) {
+    const snap = MPICK;
+    setTimeout(() => { if (MPICK === snap) mergePreview(); });
+  }
+  return g;
+}
+function mergeSelectGroupKey(gk) {
+  const M = MPICK;
+  if (!M || M.busy) return;
+  const g = mergeEligibleGroups().find(x => mergeGroupKey(x) === gk);
+  if (!g) return;
+  M.pool = g.pool; M.spec = g.spec;
+  M.ids = new Set(g.members.map(x => x.id));
+  M.ack = new Set(); M.pv = null; M.err = null;
+  if (LIVE && canOps()) mergePreview();
+  else render(false);
+}
+function mergeMenuSelect(key, val) {
+  const M = MPICK;
+  if (!M || M.busy) return;
+  if (key === "merge:group") return mergeSelectGroupKey(val);
+  M.person = val;
+  if (LIVE && M.ids.size >= 2 && canOps()) mergePreview();
+  else render(false);
+}
+function mergeInput(el, d) {
+  const M = MPICK;
+  if (!M || M.busy) return;
+  if (d.msel) {
+    el.checked ? M.ids.add(d.msel) : M.ids.delete(d.msel);
+    if (!el.checked) M.ack.delete(d.msel);
+  } else if (d.mack) {
+    el.checked ? M.ack.add(d.mack) : M.ack.delete(d.mack);
+  } else if ("mfb" in d) {
+    M.fallbackSingle = !!el.checked;
+  }
+  if (LIVE && M.ids.size >= 2 && canOps()) mergePreview();
+  else {
+    if (M.ids.size < 2) { M.pv = null; M.err = null; M.pvBusy = false; MSEQ += 1; }
+    render(false);
+  }
+}
+async function mergePreview() {
+  const M = MPICK;
+  if (!M) return;
+  const g = mergeEligibleGroups().find(x => x.pool === M.pool && x.spec === M.spec);
+  const ids = mergeSelectedIds(M, g);
+  if (ids.length < 2) {
+    MSEQ += 1; M.pv = null; M.err = null; M.pvBusy = false;
+    return render(false);
+  }
+  const n = ++MSEQ;
+  M.pvBusy = true; M.err = null;
+  render(false);
+  const body = {ids, fallback_single: !!M.fallbackSingle, ack: ids.filter(id => M.ack.has(id))};
+  if (M.person) body.person = M.person;
+  try {
+    const r = await postJSON("fleet/merge/preview", body);
+    const j = await r.json().catch(() => null);
+    if (n !== MSEQ || MPICK !== M) return;
+    if (!r.ok) throw new Error((j && j.error) || "HTTP " + r.status);
+    if (!j || typeof j !== "object") throw new Error("HTTP " + r.status);
+    M.pv = j; M.err = null;
+  } catch (e) {
+    if (n !== MSEQ || MPICK !== M) return;
+    M.pv = null; M.err = t("admin.fleet_merge_preview_err", {err: e.message || e});
+  }
+  M.pvBusy = false;
+  render(false);
+}
+function mergeGate(M, g) {
+  const ids = mergeSelectedIds(M, g);
+  const selSrvs = (g?.members || []).filter(x => M.ids.has(x.id));
+  const totalGpus = selSrvs.reduce((s, x) => s + mergeServerGpus(x), 0);
+  const overMax = !!(g?.maxGpus && totalGpus > g.maxGpus);
+  const pv = M.pv && Array.isArray(M.pv.ids) && M.pv.ids.join("\u0000") === ids.join("\u0000") ? M.pv : null;
+  const srcById = Object.fromEntries((pv?.sources || []).map(s => [s.id, s]));
+  const unackedLocal = selSrvs.filter(x => {
+    const src = srcById[x.id];
+    return src ? (src.need_ack && !M.ack.has(x.id)) : (FRISKY(x) && !M.ack.has(x.id));
+  });
+  const blockedLocal = selSrvs.some(x => srcById[x.id] ? !!srcById[x.id].blocked : busyManagedScm(x));
+  const opBusy = !!fops().op?.active;
+  let why = "";
+  if (LANOFF()) why = t("admin.fleet_merge_why_offline");
+  else if (opBusy) why = t("admin.fleet_merge_why_busy");
+  else if (ids.length < 2) why = t("admin.fleet_merge_why_min2");
+  else if (overMax) why = t("admin.fleet_merge_why_over");
+  else if (M.pvBusy) why = t("admin.fleet_merge_why_checking");
+  else if (M.err) why = t("admin.fleet_merge_why_err");
+  else if (blockedLocal) why = t("admin.fleet_merge_why_blocked");
+  else if (unackedLocal.length || (pv && (pv.unacked_ids || []).length)) why = t("admin.fleet_merge_why_ack");
+  else if (pv && pv.can_merge === false) why = pv.block_reason || t("admin.fleet_merge_why_blocked");
+  else if (LIVE && !pv) why = t("admin.fleet_merge_why_checking");
+  return {ids, selSrvs, totalGpus, overMax, pv, srcById, ready: !why && !M.busy, why};
+}
+async function mergeStart() {
+  const M = MPICK;
+  if (!M || M.busy || !canOps()) return;
+  const g = mergeEligibleGroups().find(x => x.pool === M.pool && x.spec === M.spec);
+  const gate = mergeGate(M, g);
+  if (!gate.ready) return;
+  M.busy = true; FERR = null;
+  render(false);
+  try {
+    await dismissDone();
+    if (MPICK !== M) return;
+    const body = {ids: gate.ids, ack: gate.ids.filter(id => M.ack.has(id)), fallback_single: !!M.fallbackSingle};
+    if (M.person) body.person = M.person;
+    await startOp("merge", body, "merge");
+  } finally {
+    if (MPICK === M) M.busy = false;
+  }
+  render(false);
+}
+function mergeSourceRow(x, src, on, lock, M) {
+  const nm = x.mine ? x.label : x.holder, gpus = src?.gpus || mergeServerGpus(x);
+  const blocked = src ? !!src.blocked : busyManagedScm(x);
+  const needAck = src ? !!src.need_ack : (FRISKY(x) && !blocked);
+  const riskTxt = src?.risk || (needAck ? t("admin.fleet_merge_ack_fallback", {holder: nm, id: x.id}) : "");
+  const ackHtml = on && needAck && !blocked
+    ? `<label class="sm rp-ack"><input type="checkbox" data-mack="${esc(x.id)}" ${M.ack.has(x.id) ? "checked" : ""} ${lock ? "disabled" : ""}> ${esc(src?.risk ? t("admin.fleet_merge_ack_fallback", {holder: nm, id: x.id}) : ackText(x).replace(/<[^>]+>/g, ""))}</label>`
+    : "";
+  const warnHtml = blocked && riskTxt
+    ? `<div class="rn-err sm">${esc(riskTxt)}</div>`
+    : needAck && riskTxt ? `<div class="sm rp-w">${esc(riskTxt)}</div>` : "";
+  return `<div class="rp-row"><input type="checkbox" data-msel="${esc(x.id)}" ${on ? "checked" : ""} ${lock ? "disabled" : ""} aria-label="${esc(t("admin.fleet_merge_row_aria", {name: nm}))}">
+    <div class="rp-m"><div class="rp-h"><b>${esc(nm)}</b><span class="sm mut">${esc(x.id)} · ${esc(t("admin.fleet_merge_row_gpus", {n: gpus}))}</span>${fState(x)}<span class="sp"></span><span class="sm nw mut">${esc(fNode(x.ssh))}:${esc(x.port)}</span></div>
+    ${on ? warnHtml + ackHtml : ""}</div></div>`;
+}
+function mergeChecksHtml(M, gate) {
+  if (gate.ids.length < 2) return `<div class="sm mut">${esc(t("admin.fleet_merge_pick_two"))}</div>`;
+  if (gate.overMax && !gate.pv) return `<div class="rn-err">${esc(t("admin.fleet_merge_over_max", {gpus: gate.totalGpus, max: gate.pv?.spec_max_gpus || ""}))}</div>`;
+  if (M.pvBusy && !gate.pv) return `<div class="sm mut">${esc(t("admin.fleet_merge_checking"))}</div>`;
+  if (M.err) return `<div class="rn-err" role="alert">${esc(M.err)}</div>`;
+  if (!gate.pv) return "";
+  const items = gate.pv.items || [];
+  const rows = items.map(it => {
+    const lblKey = MERGE_ITEM_CODE_KEYS[it.code];
+    const lbl = lblKey ? t(lblKey) : (it.item || it.code || "");
+    const st = it.ok === false ? "err" : it.ok === null ? "wait" : "ok";
+    const ic = it.ok === false ? "✕" : it.ok === null ? "？" : "✓";
+    return `<span class="i ${st}">${ic}</span><span class="${it.ok === false ? "err" : ""}">${esc(lbl)}</span><span class="sm ${it.ok === false ? "err" : "mut"}">${esc(it.note || "")}</span>`;
+  }).join("");
+  const warns = (gate.pv.warnings || []).length
+    ? `<ul class="mg-warn-list">${gate.pv.warnings.map(w => `<li>${esc(w)}</li>`).join("")}</ul>` : "";
+  const after = gate.pv.after ? `<div class="rn-state">${esc(gate.pv.after)}</div>` : "";
+  return `${rows ? `<div class="steps">${rows}</div>` : ""}${warns}${after}`;
+}
+function mergeDrawer(sub) {
+  const op = fops().op, ops = canOps(), groups = mergeEligibleGroups();
+  const opHtml = op?.steps && op.kind === "merge" ? `<div class="card">${opProgress(op)}</div>` : "";
+  const g = mergeEnsureDraft(sub, groups), M = MPICK;
+  if (!ops) {
+    return dHead(`<span class="fav">${icon("sliders")}</span>`, esc(t("admin.fleet_merge_title")), esc(t("admin.fleet_merge_sub")))
+      + `<div class="db">${opHtml}<div class="card empty">${esc(t("admin.fleet_merge_ops_only"))}</div></div>`
+      + `<footer class="dft"><div class="rn"><button class="btn" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
+  }
+  if (!g) {
+    const emptyCard = opHtml ? "" : `<div class="card empty"><b>${esc(t("admin.fleet_merge_empty_title"))}</b><div class="sm mut" style="margin-top:4px">${esc(t("admin.fleet_merge_empty_desc"))}</div></div>`;
+    return dHead(`<span class="fav">${icon("sliders")}</span>`, esc(t("admin.fleet_merge_title")), esc(t("admin.fleet_merge_sub")))
+      + `<div class="db">${opHtml}${emptyCard}</div>`
+      + `<footer class="dft"><div class="rn"><button class="btn" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
+  }
+  const poolGroups = M.scopePool ? groups.filter(x => x.pool === M.scopePool) : groups;
+  const switcherList = poolGroups.length >= 2 ? poolGroups : groups.length >= 2 ? groups : [];
+  let switchHtml = "";
+  if (switcherList.length >= 2) {
+    const curKey = mergeGroupKey(g);
+    if (switcherList.length <= 4) {
+      switchHtml = `<div class="wz-pp"><div class="pg-row"><span class="k">${esc(t("admin.fleet_merge_node_lbl"))}</span><div class="pchips">${switcherList.map(it => {
+        const k = mergeGroupKey(it), lbl = t("admin.fleet_merge_node_opt", {spec: it.specName, pool: it.pool, n: it.members.length});
+        return `<button type="button" class="pchip${k === curKey ? " on" : ""}" data-mgrp="${esc(k)}" ${M.busy ? "disabled" : ""}><span class="pc-t"><b>${esc(lbl)}</b></span></button>`;
+      }).join("")}</div></div></div>`;
+    } else {
+      switchHtml = `<div class="mg-holder-row"><span class="mg-holder-k">${esc(t("admin.fleet_merge_node_lbl"))}</span>${filterMenu({
+        key: "merge:group",
+        value: curKey,
+        active: true,
+        open: popIs("menu:fm:merge:group", ""),
+        options: switcherList.map(it => ({value: mergeGroupKey(it), label: t("admin.fleet_merge_node_opt", {spec: it.specName, pool: it.pool, n: it.members.length})})),
+      })}</div>`;
+    }
+  }
+  const lock = M.busy || !!op?.active, gate = mergeGate(M, g);
+  const sumTxt = g.maxGpus
+    ? t("admin.fleet_merge_target_cap", {gpus: gate.totalGpus, spec: g.specName, max: g.maxGpus})
+    : t("admin.fleet_merge_target_sum", {gpus: gate.totalGpus, spec: g.specName});
+  const sumHtml = `<div class="mg-sum${gate.overMax ? " bad" : ""}"><b>${esc(sumTxt)}</b>${gate.overMax ? ` · ${esc(t("admin.fleet_merge_over_max", {gpus: gate.totalGpus, max: g.maxGpus}))}` : ""}</div>`;
+  const names = [...new Set([...Object.keys(fops().people || {}), ...g.members.map(x => x.holder), ...(ME?.fleet_person ? [ME.fleet_person] : [])])].sort(byName);
+  const personOpts = [{value: "", label: t("admin.fleet_merge_holder_default")}, ...names.map(n => ({value: n, label: n}))];
+  const optsHtml = `<div class="mg-opt"><div class="mg-holder-row"><span class="mg-holder-k">${esc(t("admin.fleet_merge_holder_lbl"))}</span>${filterMenu({
+    key: "merge:person",
+    value: M.person,
+    active: !!M.person,
+    allLabel: t("admin.fleet_merge_holder_default"),
+    open: popIs("menu:fm:merge:person", ""),
+    options: personOpts,
+  })}<span class="sm mut">${esc(t("admin.fleet_merge_holder_hint"))}</span></div>
+    <label class="pop-ck"><input type="checkbox" data-mfb ${M.fallbackSingle ? "checked" : ""} ${lock ? "disabled" : ""}> ${esc(t("admin.fleet_merge_fallback_ck"))}</label></div>`;
+  const foot = `<div class="rn"><button type="button" class="btn pri" data-fop="mergego" ${gate.ready && !M.busy ? "" : "disabled"}>${esc(M.busy ? t("admin.fleet_merge_go_busy") : t("admin.fleet_merge_go_btn"))}</button>
+    <button type="button" class="btn" data-dclose>${esc(t("common.cancel"))}</button>${gate.why ? `<span class="sm" style="color:${gate.ids.length < 2 || M.pvBusy ? "var(--muted)" : "var(--warn)"}">${esc(gate.why)}</span>` : ""}</div>`;
+  return dHead(`<span class="fav">${icon("sliders")}</span>`, esc(t("admin.fleet_merge_title")), esc(`${g.pool} · ${g.specName}`))
+    + `<div class="db">${opHtml}${switchHtml}
+      ${dSec(esc(t("admin.fleet_merge_sec_sources")), sumHtml + g.members.map(x => mergeSourceRow(x, gate.srcById[x.id], M.ids.has(x.id), lock, M)).join(""))}
+      ${dSec(esc(t("admin.fleet_merge_sec_opts")), optsHtml)}
+      ${dSec(esc(t("admin.fleet_merge_sec_check")), mergeChecksHtml(M, gate))}</div>
     <footer class="dft">${foot}${fErr()}</footer>`;
 }
 // 人员：名单里一人一张小卡（看板账号、占着的服务器、近 30 天用量）；点卡片打开这人的详情抽屉，分配一台、改设置都在抽屉里（#15：卡上不放没文字的图标）
