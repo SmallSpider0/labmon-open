@@ -3026,8 +3026,8 @@ class ColabSeriesBoundaryTest(MediumTest):
             cands: list[dict[str, Any]] = []
             _collect_budget_candidates(conn, "colab:alice", now, {}, cands, {})
             self.assertEqual(cands, [])
-        # 3) 已确认 live 单价（11.5）优先于同规格实测（10.0）；账本实测已扣 19.9 CU 高于时间估算时取 max 并触发止损
-        with DB.colab_write_tx("写入 stored_live 与账本已扣 CU") as conn:
+        # 3) 已确认 live 单价（11.5）优先于同规格实测（10.0）；账本 19.9 CU 仅预警不早停，满 20.0 CU 才止损
+        with DB.colab_write_tx("写入 stored_live") as conn:
             am = json.loads(conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (a_live,)).fetchone()[0])
             am.update({"cu_rate": 11.5, "cu_rate_source": "live"})
             conn.execute("UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?", (json.dumps(am), a_live))
@@ -3035,16 +3035,14 @@ class ColabSeriesBoundaryTest(MediumTest):
             assert conn is not None
             wcs_sl = {w["host_id"]: w for w in CLP._pool_warm_cards_preview(conn, "colab:alice", grab, now=now, ep_by_hid={}, obs_rates_by_accel={"A100": 10.0})}
         self.assertEqual((wcs_sl["vm-live"]["cu_rate"], wcs_sl["vm-live"]["est_cu"]), (11.5, 11.5))
-        with DB.colab_write_tx("写入高于时间估算的账本已扣 CU") as conn:
-            conn.execute(
-                "INSERT INTO colab_cu_ledger(pool_id, t0, t1, kind, user, project, job_name, attempt_id, host_id, cu, weight, rate_est, estimated, meta_json) "
-                "VALUES ('colab:alice', ?, ?, 'pool_job', 'alice', 'proj-a', 'j_live', ?, 'vm-live', 19.9, 1.0, NULL, 0, '{}')",
-                (T0, now, a_live),
-            )
-        with DB.colab_read_conn() as conn:
-            assert conn is not None
-            cands_led: list[dict[str, Any]] = []
-            _collect_budget_candidates(conn, "colab:alice", now, {}, cands_led, {})
-            wcs_led = {w["host_id"]: w for w in CLP._pool_warm_cards_preview(conn, "colab:alice", grab, now=now, ep_by_hid={}, obs_rates_by_accel={})}
-        self.assertEqual((cands_led[0]["attempt_id"], cands_led[0]["est_cu"]), (a_live, 19.9))
-        self.assertEqual(wcs_led["vm-live"]["est_cu"], 19.9)
+        sql_led = "INSERT INTO colab_cu_ledger(pool_id, t0, t1, kind, user, project, job_name, attempt_id, host_id, cu, weight, rate_est, estimated, meta_json) VALUES ('colab:alice', ?, ?, 'pool_job', 'alice', 'proj-a', 'j_live', ?, 'vm-live', ?, 1.0, NULL, 0, '{}')"
+        for add_cu, exp_est, hit_stop in ((19.9, 19.9, False), (0.1, 20.0, True)):
+            with DB.colab_write_tx("写入账本 CU") as conn:
+                conn.execute(sql_led, (T0, now, a_live, add_cu))
+            with DB.colab_read_conn() as conn:
+                assert conn is not None
+                cands_i, warns_i = [], []
+                _collect_budget_candidates(conn, "colab:alice", now, {}, cands_i, {}, warns_i)
+                wcs_i = {w["host_id"]: w for w in CLP._pool_warm_cards_preview(conn, "colab:alice", grab, now=now, ep_by_hid={}, obs_rates_by_accel={})}
+            self.assertEqual((len(cands_i), len(warns_i), wcs_i["vm-live"]["est_cu"]), (int(hit_stop), int(not hit_stop), exp_est))
+            self.assertEqual((cands_i or warns_i)[0]["attempt_id"], a_live)

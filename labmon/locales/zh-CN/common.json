@@ -1134,6 +1134,7 @@
   "htip_t_colab_queue_grab": "抢卡策略",
   "htip_t_colab_guard": "供给端防休眠与离线停机保护",
   "htip_t_colab_policy": "同卡并行与释卡",
+  "htip_t_colab_cu_guard": "CU 额度与保护",
   "htip_t_colab_cu": "Colab 额度、共享池与按人拆账",
   "htip_t_colab_drive": "Google Drive 两区空间与回收站",
   "htip_t_colab_instances": "Colab 实例、近期历史与释卡",

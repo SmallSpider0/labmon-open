@@ -511,6 +511,19 @@ class ColabFairScheduleTest(MediumTest):
         self.assertEqual(len(tick["dispatched"]), 1)
         self.assertEqual(self.overview()["waiting"][0]["user"], "bob")
 
+    def test_soft_limits_never_stop_running_job(self):
+        self.charge()
+        self.add(True, "keep | echo ok")
+        att = CP.record_attempt_start(self.pid, "proj-a", "jobs.txt", "keep", host_id="live-vm", instance_id="inst-1", cu_rate=12.0, t=self.now)
+        EP.save_colab("alice", {"balance": 1.0, "updated": self.now}, t=self.now)
+        CP.update_pool_config(self.pid, {"min_balance_cu": 10.0, "member_cu_limit": 1.0}, who=self.owner)
+        wd = CP.check_cu_budgets(self.pid, t=self.now + 7200)
+        self.assertEqual(wd["stopped"], [])
+        self.assertEqual(wd["warned"], [])
+        with DB.colab_read_conn() as conn:
+            st = conn.execute("SELECT status FROM colab_attempts WHERE attempt_id = ?", (att["attempt_id"],)).fetchone()[0]
+        self.assertEqual(st, "running")
+
     def test_idle_old_tier_requires_grab(self) -> None:
         CP.handle_provider_heartbeat(self.pid, {**_sample(self.now), "reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
         _register_online_pool_card("labmon-pool-old", "old", accel="T4", high_mem=False, now=self.now)

@@ -58,6 +58,8 @@
   "progress": "任务 {job} 已超出预计 {minutes} 分钟，未检测到有效进度",
   "unmonitored": "Colab 多出 {count} 台未纳管，请补挂监控或停掉",
   "budget": "Colab 额度告急，去充值或停掉不急的实例",
+  "budget_warn_title": "Colab 单任务止损预警",
+  "budget_warn": "Colab 池 {pool} 任务 {job} 估算消耗 {est}/{max} CU（已达 80%）。达到 100% 才会尝试保存断点并停单。",
   "task": "{lane} 任务 {jobs}，截止 {at}。{action}",
   "task_unknown": "已运行至少 24 小时，结束时间未知，请核查最新断点。",
   "task_long": "超过单期上限 {hours} 小时，请拆分任务或确认能从断点续跑。",

@@ -457,6 +457,13 @@ const HELP_TIPS = {
     sec: "standalone",
     deep: "colab",
   },
+  colab_cu_guard: {
+    get title() { return t("common.htip_t_colab_cu_guard"); },
+    get def() { return t("help.tip_colab_cu_guard_def"); },
+    get pts() { return [t("help.tip_colab_cu_guard_p1"), t("help.tip_colab_cu_guard_p2"), t("help.tip_colab_cu_guard_p3")]; },
+    sec: "standalone",
+    deep: "colab",
+  },
   colab_cu: {
     get title() { return t("common.htip_t_colab_cu"); },
     get def() { return t("help.tip_colab_cu_def"); },

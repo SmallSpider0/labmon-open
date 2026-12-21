@@ -1134,6 +1134,7 @@
   "htip_t_colab_queue_grab": "Auto-Grab policy",
   "htip_t_colab_guard": "Provider keep-awake and offline guard",
   "htip_t_colab_policy": "Concurrency and release",
+  "htip_t_colab_cu_guard": "CU limits & protection",
   "htip_t_colab_cu": "Colab CU and member billing",
   "htip_t_colab_drive": "Drive quota zones and trash",
   "htip_t_colab_instances": "Runtimes, history, and release",

@@ -1985,7 +1985,8 @@ module.exports = function register(ctx) {
 
     // 2. 运行中热卡单价与预算/超时保护余量 + 空闲热卡 warm_idle 经 popMenu「更多 ▾」-> subPops -> popConfirm 二次确认 + 池头「更多 ▾」收纳「立即同步余额与会话」
     has(hOwner, "约 <b>11.8</b> CU/h", "运行中热卡应直接展示估算单价 CU/h");
-    has(hOwner, "预算 <b>17.6/30.0</b> CU", "运行中热卡应直接展示 CU 预算保护余量");
+    has(hOwner, "单任务止损 <b>17.6/30.0</b> CU", "运行中热卡应直接展示单任务止损余量");
+    has(hOwner, "按拼卡并发数平摊估算，达到 80% 先预警，达到 100% 时先尝试保存断点再停单", "单任务止损悬停提示应说明平摊与 80%/100% 机制");
     has(hOwner, "时长 <b>90/360</b> 分", "运行中热卡应直接展示单任务超时保护余量");
     has(hOwner, 'data-popmenu="colab-warm-more"', "warm_idle 空闲热卡应通过 popMenu「更多 ▾」收纳红字危险操作");
     ok(!hOwner.includes("立即释卡（省 CU）"), "初始未展开菜单时不应在空闲热卡行尾直接平铺红字「立即释卡（省 CU）」按钮");
@@ -2049,18 +2050,32 @@ module.exports = function register(ctx) {
     ok(!onlyCancelHtml.includes('class="btn mini-btn dz"'), "即使仅含危险动作也不得平铺红字按钮");
     has(onlyCancelHtml, 'data-popmenu="colab-grab-more"', "危险动作必须收进 popMenu 更多菜单");
 
-    // 3. 编辑抽屉「高级策略」三区块分层排版（3 列数字短标签 + 2 列现代 toggle 开关行，消除旧长标签孤字换行）
+    // 3. 编辑抽屉：「CU 额度与保护」独立折叠区 + 「高级策略」仅留纯调度参数 + 移除 default_max_cu 输入框
     run(C, 'nav("#/colab/edit/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 15));
     const hEdit = el(C, "drwp").innerHTML;
-    clean(hEdit, "#1190 编辑抽屉高级策略分层");
-    has(hEdit, 'class="colab-adv-num-grid"', "高级策略应采用 3 列等宽数字网格");
+    clean(hEdit, "#1190/#1522 编辑抽屉 CU 保护与高级策略分层");
+    has(hEdit, 'data-cedfold="cu_guard"', "应存在独立「CU 额度与保护」折叠区");
+    has(hEdit, 'data-help="colab_cu_guard"', "「CU 额度与保护」折叠标题应带问号说明");
+    has(hEdit, "历史止损 30 CU", "存在历史 default_max_cu 时应在折叠摘要提示");
+    has(hEdit, "历史单任务止损上限：30 CU（不再建议按池统一设置）", "存在历史 default_max_cu 时应展示只读提示");
+    has(hEdit, 'data-ced="clear-legacy-max-cu"', "池主应看到历史止损上限一键清除按钮");
+    ok(!hEdit.includes('data-cedf="default_max_cu"'), "GUI 必须移除 default_max_cu 输入框");
+    ok(hEdit.indexOf('data-colab-cap-edit="1"') < hEdit.indexOf('data-cedfold="cu_guard"')
+      && hEdit.indexOf('data-cedfold="cu_guard"') < hEdit.indexOf('data-cedfold="adv"'),
+      "「CU 额度与保护」应位于并发上限下方、高级策略上方");
+    const advPart = hEdit.slice(hEdit.indexOf('data-cedfold="adv"'));
+    ok(!/data-cedf="(min_balance_cu|member_cu_limit)"/.test(advPart), "高级策略不得再包含 CU 限额输入框");
+    has(hEdit, 'class="colab-adv-num-grid is-two"', "双输入框分区应采用 2 列等宽网格");
     has(hEdit, "单任务超时（分）", "超时数字框应使用短单行标签");
-    has(hEdit, "CU 预算上限", "CU 预算框应使用短单行标签");
     has(hEdit, "热卡空闲释卡（秒）", "热卡空闲释卡框应使用短单行标签");
     ok(!hEdit.includes("默认单任务超时（1–1440 分钟）") && !hEdit.includes("热卡空闲自动释卡时长（0–3600 秒"), "应彻底清除旧长标签防孤字换行");
     has(hEdit, 'class="colab-switch"', "高级策略开关应采用现代 pill toggle 开关");
     has(hEdit, 'class="colab-eff-targets sm"', "当前生效抢卡档位应对齐展示");
+    await run(C, 'colabEditAct("clear-legacy-max-cu")');
+    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/config" && b?.default_max_cu === null), "清除按钮应提交 default_max_cu: null");
+    const hEditCleared = el(C, "drwp").innerHTML;
+    ok(!hEditCleared.includes('data-colab-legacy-cu="1"') && !hEditCleared.includes("历史止损 30 CU"), "清除后历史提示条与摘要应立即消失");
 
     // 4. 抢卡抽屉：调频保存、近期申请记录与「取消本次申请」popMenu -> subPops -> popConfirm
     run(C, 'nav("#/colab/grab/colab%3Aboss")');
@@ -2853,8 +2868,10 @@ module.exports = function register(ctx) {
     const hMemDrw = el(CM, "drwp").innerHTML;
     clean(hMemDrw, "#1211 普通成员只读并发抽屉");
     has(hMemDrw, "低余额保护线（CU）");
-    has(hMemDrw, "成员 CU 上限（CU）");
-    ok(!/data-cedf="(min_balance_cu|member_cu_limit)"/.test(hMemDrw), "成员只读预算限制");
+    has(hMemDrw, "单成员 7 天限额（CU）");
+    has(hMemDrw, "软上限：仅暂停新单，不强停在跑实验。");
+    ok(!/data-cedf="(min_balance_cu|member_cu_limit|default_max_cu)"/.test(hMemDrw), "成员只读预算限制且无 default_max_cu 输入框");
+    ok(!hMemDrw.includes('data-ced="clear-legacy-max-cu"'), "成员不可清除池主历史止损上限");
     ok(!hMemDrw.includes('data-ced="pack_policy"') && !hMemDrw.includes('data-cedf="pack_policy"'), "成员只能查看拼卡策略");
     has(hMemDrw, 'data-colab-cap-ro="1"', "普通成员应只读展示并发摘要");
     ok(!hMemDrw.includes('data-ced="cap-mode"') && !hMemDrw.includes('data-cedf="max_concurrent"'),

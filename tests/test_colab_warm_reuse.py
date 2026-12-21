@@ -596,15 +596,16 @@ class TestServerWarmReuseCuBudgetKillAndLog(MediumTest):
                 "colab:alice", "proj-a", "jobs.txt", "j2",
                 host_id="h-cu-2", instance_id="i-cu-2", cu_rate=12.0, t=now + 10,
             )
-        # 运行 29.5 分钟（12 CU/h * 29.5/60 = 5.9 CU >= 6.0 - 0.2 提前止损线）：看门狗自动触发保卡止损
+        # 运行满 30 分钟（12 CU/h * 30/60 = 6.0 CU >= max_cu=6.0）：达到 100% 才触发保卡止损
         dispatched = []
-        FX.Clock(fixed=now + 29.5 * 60).install(self)
+        FX.Clock(fixed=now + 30.0 * 60).install(self)
         wd = CLP.check_cu_budgets(
             "colab:alice",
-            t=now + 29.5 * 60,
+            t=now + 30.0 * 60,
             dispatch_fn=lambda hid, op, p: (dispatched.append((hid, op, p)) or {"ok": True, "data": {"stage": "cleaned", "warm_state": "warm_idle"}}),
         )
         self.assertEqual(len(wd["stopped"]), 1)
+        self.assertEqual(wd["warned"], [])
         self.assertEqual(dispatched[0][1], "pool_lease_reset")
         self.assertFalse(dispatched[0][2]["release"])
         # 任务 1 结束完成最终对账并释放预留后，任务 2 立刻放行
@@ -1675,6 +1676,40 @@ class TestRedteamR3SurgicalClosures(LargeTest):
         self.assertGreater(float(am.get("provisional_cu") or 0.0), 5.5)
         self.assertAlmostEqual(reserved, float(am["provisional_cu"]), places=3)
         self.assertFalse(ok_next, "预算止损收尾后未结清暂估 CU 必须保留，10.0 - ~6.06 < 6.0 应拒绝第二单防超订")
+
+    def test_max_cu_warn_80_no_early_stop_95_and_skip_warn_on_direct_100(self):
+        from unittest import mock
+        from labmon import i18n as _i18n
+        now = 1796390000.0
+        _, alice, _, _, _ = _setup_pool_env(self, now=now)
+        CLP.update_pool_config("colab:alice", {"max_concurrent": 2}, who=alice, t=now)
+        CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
+        CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["jw|echo 1 # max_cu=6", "jd|echo 2 # max_cu=6"], t=now)
+        CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "jw", host_id="hw-1", instance_id="iw-1", cu_rate=12.0, t=now)
+        notices = []
+        with mock.patch("labmon.service.notify", side_effect=lambda msgs, **kw: notices.append((msgs, kw))):
+            # 24m = 4.8 CU (80%)：发一次双语预警，不改 running
+            wd80 = CLP.check_cu_budgets("colab:alice", t=now + 24.0 * 60)
+            self.assertEqual((wd80["stopped"], len(wd80["warned"]), len(notices)), ([], 1, 1))
+            self.assertEqual((notices[0][1]["to"], notices[0][1]["cat"]), ([alice.name], "project_alert"))
+            msg = notices[0][0][0]
+            self.assertIsInstance(msg, _i18n.Notice)
+            self.assertIn("80%", msg.render("en"))
+            self.assertIn("100%", msg.render("zh-CN"))
+            # 28.5m = 5.7 CU (95%)：不早停也不重复预警
+            wd95 = CLP.check_cu_budgets("colab:alice", t=now + 28.5 * 60)
+            self.assertEqual((wd95["stopped"], wd95["warned"], len(notices)), ([], [], 1))
+            # 30m = 6.0 CU (100%)：停单且不补发预警
+            wd100 = CLP.check_cu_budgets("colab:alice", t=now + 30.0 * 60, dispatch_fn=lambda *_: {"ok": True, "data": {"stage": "cleaned"}})
+            self.assertEqual((len(wd100["stopped"]), wd100["warned"], len(notices)), (1, [], 1))
+            # 新单直接跳到 105%：直接止损，绝不补发 80% 预警
+            jd_att = CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "jd", host_id="hw-2", instance_id="iw-2", cu_rate=12.0, t=now + 31.0 * 60)
+            wd_jump = CLP.check_cu_budgets("colab:alice", t=now + 62.5 * 60, dispatch_fn=lambda *_: {"ok": True, "data": {"stage": "cleaned"}})
+            self.assertIn(jd_att["attempt_id"], [s["attempt_id"] for s in wd_jump["stopped"]])
+            self.assertEqual((wd_jump["warned"], len(notices)), ([], 1))
+            with DB.colab_read_conn() as conn:
+                jd_meta = json.loads(conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (jd_att["attempt_id"],)).fetchone()[0])
+            self.assertFalse(jd_meta.get("budget_warn_sent"))
 
 
 if __name__ == "__main__":

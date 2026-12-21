@@ -253,10 +253,10 @@ module.exports = function register(ctx) {
     has(homeHtml, 'data-help="home_hosts"', "总览页主机卡片应包含 home_hosts 微提示");
     has(homeHtml, 'data-help="home_tl"', "总览页任务卡应包含 home_tl 微提示");
 
-    // #1229：全部 10 项 Colab 问号指引均能正常点开浮层并关联深读图文（colab）
+    // #1229/#1522：全部 11 项 Colab 问号指引均能正常点开浮层并关联深读图文（colab）
     const colabKeys = [
       "colab_overview", "colab_invite_drive", "colab_auto_sync", "colab_queue_grab",
-      "colab_guard", "colab_policy", "colab_cu", "colab_drive", "colab_instances", "colab_usage",
+      "colab_guard", "colab_policy", "colab_cu_guard", "colab_cu", "colab_drive", "colab_instances", "colab_usage",
     ];
     for (const ck of colabKeys) {
       run(C, `(() => {
