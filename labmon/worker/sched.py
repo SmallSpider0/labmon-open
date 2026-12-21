@@ -2877,7 +2877,7 @@ class SchedMixin(_C.WorkerHomeMixin):
     def _dur_info(self, r, k, *, for_share=False):
         """在跑与单元估时。公平份额对在跑任务的预记始终取完整历史。"""
         if r.get("kind", "queue") == "queue":
-            return self.dur_k(r, for_share=for_share)(k)
+            return (self.dur_k(r, for_share=True) if for_share else self.dur_k(r))(k)
         return duration(self.hist, r, self.model(), k, host=self.host,
                         resets=None if for_share else getattr(self, "hist_resets", None))
 
