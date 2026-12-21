@@ -565,6 +565,11 @@ export interface AccountGoogleEmailResp {
   readonly affected_pools?: number;
 }
 
+export interface AccountDriveAuthResp {
+  readonly ok: boolean;
+  readonly drive_auth_at: number | null;
+}
+
 export interface ColabCliVersionInfo {
   readonly version?: string | null;
   readonly latest?: string | null;
@@ -965,6 +970,7 @@ export interface MeResp extends MeLangResp {
   pool_member: boolean;
   avatar_v: string | null;
   ssh_setup: boolean;
+  drive_auth_at: number | null;
   fleet_person: string | null;
   commit: string | null;
   started: number | null;

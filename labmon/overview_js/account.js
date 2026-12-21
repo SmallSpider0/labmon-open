@@ -185,6 +185,11 @@ function syncMyPush(p) {
   if (ME) ME = {...ME, push: p, push_configured: configured};
   if (ACC.me) ACC.me = {...ACC.me, push: p, push_configured: configured};
 }
+function syncMyDriveAuth(ts) {
+  const val = typeof ts === "number" && Number.isFinite(ts) && ts > 0 ? ts : null;
+  if (ME) ME = {...ME, drive_auth_at: val};
+  if (ACC.me) ACC.me = {...ACC.me, drive_auth_at: val};
+}
 function syncMyAvatar(v) {
   const val = v || null;
   if (ME) ME = {...ME, avatar_v: val};

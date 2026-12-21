@@ -313,13 +313,53 @@ def get_google_email(name: str) -> dict:
     return dict(ok=True, google_email=row[0] if row else None, revision=row[1] if row else 0)
 
 
+def _clean_drive_auth_at(raw: object) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if math.isfinite(val) and val > 0:
+            return round(val, 3)
+    return None
+
+
+def get_drive_auth_at(name: str) -> float | None:
+    """只读读取账号级脱敏 Google Drive 首次授权完成时间戳（与 google_email 同源，绝不存任何凭据）。"""
+    with DB.colab_read_conn() as conn:
+        if conn is None or not DB._has_table(conn, "account_google") or not DB.has_account_drive_auth(conn):
+            return None
+        row = conn.execute("SELECT drive_auth_at FROM account_google WHERE user=?", (name,)).fetchone()
+    return _clean_drive_auth_at(row[0]) if row else None
+
+
+def set_drive_auth(who, authorized: bool) -> dict:
+    """写入或清空本人账号级脱敏 Google Drive 首次授权完成时间戳（受主节点租约保护，绝不接受凭据字段）。"""
+    from . import util
+    if not isinstance(authorized, bool):
+        raise Denied(400, "authorized 须为布尔值")
+    LS.need("更新 Google Drive 授权状态")
+    with _edit(write=False) as d:
+        name = _key(d["users"], who if isinstance(who, str) else who.name)
+        if not name:
+            raise Denied(403, "账号已失效")
+        now = round(float(util.now()), 3)
+        ts = now if authorized else None
+        with DB.colab_write_tx("更新本人 Google Drive 授权状态") as conn:
+            conn.execute(
+                """INSERT INTO account_google(user, google_email, revision, updated_at, drive_auth_at)
+                   VALUES (?, NULL, 0, ?, ?)
+                   ON CONFLICT(user) DO UPDATE SET
+                   drive_auth_at=excluded.drive_auth_at, updated_at=excluded.updated_at""",
+                (name, now, ts),
+            )
+    return {"ok": True, "drive_auth_at": ts}
+
+
 def _save_google_email(conn, name, email, now):
     from .colab_pool.sharing import set_share_target_in_tx
     row = conn.execute("SELECT google_email, revision FROM account_google WHERE user=?", (name,)).fetchone()
     old, revision = row or (None, 0)
     if email == old:
         return dict(ok=True, google_email=email, revision=revision, affected_pools=0)
-    conn.execute("""INSERT INTO account_google VALUES (?,?,?,?) ON CONFLICT(user) DO UPDATE SET
+    conn.execute("""INSERT INTO account_google(user, google_email, revision, updated_at) VALUES (?,?,?,?) ON CONFLICT(user) DO UPDATE SET
                     google_email=excluded.google_email, revision=excluded.revision, updated_at=excluded.updated_at""",
                  (name, email, revision+1, now))
     pools = conn.execute("SELECT pool_id FROM colab_pool_members WHERE LOWER(user)=? AND role='member'", (name.lower(),)).fetchall()
@@ -961,6 +1001,7 @@ def me(who: Ident, entry: str, accept_language: str = "") -> dict:
            "entry": entry, "entry_name": ENTRIES.get(entry, entry), "admin": who.role == "admin",
            "ops": can_ops(who, entry), "write": "project" in who.scopes, "account": ACCOUNT in who.scopes,
            "avatar_v": u.get("avatar_v"), "ssh_setup": ssh_setup,
+           "drive_auth_at": get_drive_auth_at(who.name),
            "detected_lang": u.get("detected_lang") if u.get("detected_lang") in i18n.SUPPORTED_LANGS else None,
            **i18n.language_fields(u.get("lang"), accept_language)}
     if who.role != "admin":                           # 普通用户：自己的项目与能用的主机（#167；页面上按项目判能不能改，canWrite(pid)）

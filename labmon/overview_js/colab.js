@@ -2877,6 +2877,103 @@ function colabOwnerDrivePrompt(pid, p = null, opts = {}) {
   });
 }
 
+/** 截取 SVG 线框内短应用名（完整名称已在上方安心说明中展示，防止窄框溢出）。 @param {string} appName */
+function _colabShortAppName(appName) {
+  const s = String(appName || "").trim();
+  if (!s) return t("colab.dauth_app_fallback");
+  return s.length > 14 ? `${s.slice(0, 13)}…` : s;
+}
+
+/**
+ * Google Drive 首次授权安心说明与纯 SVG 2 步线框示意图（全站唯一组件，池主手动折叠与成员清单共用）。
+ * @param {string} [appName]
+ * @param {{compact?: boolean}} [opts]
+ */
+function colabDriveAuthGuideBox(appName = "", opts = {}) {
+  const fullApp = String(appName || "").trim() || t("colab.dauth_app_fallback");
+  const shortApp = _colabShortAppName(appName);
+  const goShort = t("colab.dauth_svg_go", {app: shortApp});
+  const goFull = t("colab.dauth_svg_go", {app: fullApp});
+  const advLabel = t("colab.dauth_svg_adv");
+  const contLabel = t("colab.dauth_svg_cont");
+  const svgHtml = `<svg class="colab-dauth-svg" viewBox="0 0 560 162" role="img" aria-label="${esc(t("colab.dauth_svg_aria", {app: fullApp}))}">
+    <g transform="translate(4,6)">
+      <rect x="0" y="0" width="248" height="150" rx="10" fill="var(--card)" stroke="var(--line)" stroke-width="1.2"/>
+      <text x="12" y="18" class="is-hdr">${esc(t("colab.dauth_svg_s1"))}</text>
+      <path d="M22,34 L31,50 L13,50 Z" fill="none" stroke="var(--bad)" stroke-width="1.8" stroke-linejoin="round"/>
+      <line x1="22" y1="39.5" x2="22" y2="44.5" stroke="var(--bad)" stroke-width="1.6" stroke-linecap="round"/>
+      <circle cx="22" cy="47.5" r="1" fill="var(--bad)"/>
+      <text x="38" y="47" class="is-warn">${esc(t("colab.dauth_svg_warn"))}</text>
+      <rect x="14" y="62" width="196" height="6" rx="3" fill="var(--line)"/>
+      <rect x="14" y="74" width="164" height="6" rx="3" fill="var(--line)"/>
+      <rect x="14" y="86" width="128" height="6" rx="3" fill="var(--line)"/>
+      <rect x="144" y="114" width="90" height="22" rx="5" fill="var(--soft)" stroke="var(--line)" stroke-width="1"/>
+      <text x="189" y="129" text-anchor="middle" class="is-back">${esc(t("colab.dauth_svg_back"))}</text>
+      <rect x="12" y="112" width="80" height="26" rx="6" fill="var(--card)" stroke="var(--accent)" stroke-width="1.8" stroke-dasharray="4 2"/>
+      <text x="52" y="129" text-anchor="middle" class="is-accent">${esc(advLabel)}</text>
+      <circle cx="92" cy="112" r="8" fill="var(--accent)"/>
+      <text x="92" y="115.5" text-anchor="middle" class="is-on-accent is-step">1</text>
+    </g>
+    <path d="M258,81 L294,81 M288,76 L295,81 L288,86" fill="none" stroke="var(--muted)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <g transform="translate(302,6)">
+      <rect x="0" y="0" width="254" height="150" rx="10" fill="var(--card)" stroke="var(--line)" stroke-width="1.2"/>
+      <text x="12" y="18" class="is-hdr">${esc(t("colab.dauth_svg_s2"))}</text>
+      <text x="14" y="42" class="is-muted">${esc(advLabel)} ▾</text>
+      <line x1="14" y1="50" x2="240" y2="50" stroke="var(--line)" stroke-width="1"/>
+      <rect x="12" y="62" width="228" height="30" rx="6" fill="var(--soft)" stroke="var(--accent)" stroke-width="1.8"/>
+      <text x="20" y="81" class="is-go">${esc(goShort)}</text>
+      <circle cx="240" cy="62" r="8" fill="var(--accent)"/>
+      <text x="240" y="65.5" text-anchor="middle" class="is-on-accent is-step">2</text>
+      <path d="M198,96 L198,110 M194,106 L198,111 L202,106" fill="none" stroke="var(--muted)" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="14" y="116" width="112" height="6" rx="3" fill="var(--line)"/>
+      <rect x="14" y="128" width="82" height="6" rx="3" fill="var(--line)"/>
+      <rect x="156" y="114" width="84" height="24" rx="5" fill="var(--accent)"/>
+      <text x="198" y="130" text-anchor="middle" class="is-on-accent is-btn">${esc(contLabel)}</text>
+      <circle cx="240" cy="114" r="8" fill="var(--fg)"/>
+      <text x="240" y="117.5" text-anchor="middle" class="is-on-fg is-step">3</text>
+    </g>
+  </svg>`;
+  const cls = opts.compact ? "colab-dauth-guide is-compact" : "colab-dauth-guide";
+  return `<div class="${cls}" data-colab-drive-auth-guide="1">
+    <ul class="colab-dauth-pts sm">
+      <li><b>${esc(t("colab.dauth_p1_k"))}</b>${esc(t("colab.dauth_p1_v"))}</li>
+      <li><b>${esc(t("colab.dauth_p2_k"))}</b>${t("colab.dauth_p2_v", {mode: "<code>0600</code>"})}</li>
+      <li><b>${esc(t("colab.dauth_p3_k"))}</b>${t("colab.dauth_p3_v", {app: `<b>${esc(fullApp)}</b>`, adv: `<b>${esc(advLabel)}</b>`, go: `<b>${esc(goFull)}</b>`, cont: `<b>${esc(contLabel)}</b>`})}</li>
+    </ul>
+    <div class="colab-dauth-svg-wrap">${svgHtml}</div>
+  </div>`;
+}
+
+/** 判断当前账号是否已完成全站一次性 Google Drive 授权（唯一来源：服务端脱敏时间戳 ME.drive_auth_at）。 */
+function colabDriveAuthDone() {
+  const v = ME?.drive_auth_at;
+  return typeof v === "number" && Number.isFinite(v) && v > 0;
+}
+
+/** 标记或清空当前账号脱敏 Drive 授权状态（POST /api/account/drive-auth，绝不上传任何凭据字段）。 @param {boolean} authorized */
+async function colabDriveAuthMark(authorized) {
+  if (!LIVE || (!ME?.account && !ME?.write)) return false;
+  if (COLAB_LIVE.busyKey === "drive-auth") return false;
+  COLAB_LIVE.busyKey = "drive-auth";
+  render(false);
+  try {
+    const r = await postJSON("api/account/drive-auth", {authorized: !!authorized});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || t("colab.err_action_http", {desc: t("colab.ck_mem_auth_done_btn"), status: r.status}));
+    if (typeof syncMyDriveAuth === "function") syncMyDriveAuth(j.drive_auth_at);
+    else if (ME) ME = {...ME, drive_auth_at: j.drive_auth_at ?? null};
+    if (j.drive_auth_at) cmsg(t("colab.ck_mem_auth_marked"));
+    poll();
+    return true;
+  } catch (e) {
+    cmsg(t("colab.msg_op_failed", {msg: colabFriendlyErr(e?.message || e)}));
+    return false;
+  } finally {
+    if (COLAB_LIVE.busyKey === "drive-auth") COLAB_LIVE.busyKey = null;
+    render(false);
+  }
+}
+
 /**
  * 登录用户尚未连接 labmon CLI 时，在 Colab 零池引导与上手步骤卡片内渲染一行克制轻提示（已有未过期令牌则不渲染）。
  */
@@ -2917,7 +3014,7 @@ function colabOwnerManualFold(pid, opts = {}) {
         <li><code>${esc(manualSteps[3])}</code> <span class="mut">${esc(t("colab.man_step4"))}</span></li>
         <li><code>${esc(manualSteps[4])}</code> <span class="mut">${t("colab.man_step5", {cmd: `<code>labmon colab host status --pool ${esc(pid)} --json</code>`})}</span></li>
       </ol>
-      <div class="sm mut" style="margin-top:6px">${t("colab.man_oauth_warn", {path: `<b>${esc(t("colab.man_oauth_path"))}</b>`})}</div>
+      <div style="margin-top:8px">${colabDriveAuthGuideBox(colabDriveOauthAppName(), {compact: true})}</div>
       ${debugLine}
       ${opts.extraHtml || ""}
     </div>
@@ -2976,9 +3073,12 @@ function colabDriveManualFold(pid, ds, opts = {}) {
         <button type="button" class="btn mini-btn" data-copy="${esc(allCmd)}">${esc(t("colab.man_copy_all"))}</button>
       </div>
       <ol class="colab-manual-ol sm">${steps.map(s => `<li><code>${esc(s.cmd)}</code> <span class="mut">${esc(s.note)}</span></li>`).join("")}</ol>`;
+  const guideHtml = ds?.upgradeRequired
+    ? ""
+    : `<div style="margin-top:8px">${colabDriveAuthGuideBox(colabDriveOauthAppName(), {compact: true})}</div>`;
   return `<details class="${cls}">
     <summary class="sm mut">${esc(opts.summary || t("colab.man_summary"))}</summary>
-    <div class="colab-manual-body">${bodyHtml}</div>
+    <div class="colab-manual-body">${bodyHtml}${guideHtml}</div>
   </details>`;
 }
 
@@ -3525,7 +3625,7 @@ function colabOwnerChecklistSec(p, liveEntries, now) {
 }
 
 /**
- * 新入池成员极简 3 步上手清单（跑过首单且目录正常后自动收起，复用就地 Google 邮箱表单与唯一步骤渲染器）。
+ * 新入池成员上手清单（含全站仅需一次的本机 Drive 授权步，跑过首单且目录正常后自动收起）。
  * @param {any} p
  * @param {Array<{host: any, wc: any, id: string}>} liveEntries
  */
@@ -3534,6 +3634,7 @@ function colabMemberChecklistSec(p, liveEntries) {
   const myDrive = colabMyDriveOf(p);
   const dm = myDrive ? colabDriveShareMeta(myDrive) : null;
   const hasAct = colabMemberHasActivity(p, liveEntries);
+  const hasAnyAct = hasAct || colabPoolsList().some(q => q && q.pool_id !== p.pool_id && colabMemberHasActivity(q, []));
   // 跑过首单且无待补邮箱/授权失败，自动收起
   if (hasAct && (!dm || (!dm.needsEmail && dm.state !== "grant_failed"))) return "";
   // 老快照或未登录状态下若既无 myDrive 又已有池用量且无法定位当前用户，避免误弹
@@ -3541,9 +3642,11 @@ function colabMemberChecklistSec(p, liveEntries) {
 
   const step1Ok = !dm || !dm.needsEmail;
   const step2Ok = dm?.state === "shared";
-  const step3Ok = hasAct;
-  if (step1Ok && step2Ok && step3Ok) return "";
-  const doneN = [step1Ok, step2Ok, step3Ok].filter(Boolean).length;
+  const driveAuthOk = colabDriveAuthDone();
+  const showAuthStep = !hasAnyAct || !driveAuthOk;
+  const step3Ok = driveAuthOk;
+  const step4Ok = hasAct;
+  if (step1Ok && step2Ok && (!showAuthStep || step3Ok) && step4Ok) return "";
   const pid = p.pool_id;
   const needFixEmail = dm?.state === "grant_failed" && dm?.errorCode === "recipient_invalid";
   if ((!step1Ok || needFixEmail) && LIVE && ME?.account && typeof accLoad === "function" && (!ACC.at?.googleEmail || ACC.googleEmailUser !== ME.name)) {
@@ -3575,30 +3678,39 @@ function colabMemberChecklistSec(p, liveEntries) {
       s2Desc = dm.reason ? t("colab.ck_mem_s2_other_r", {text: dm.text, reason: dm.reason}) : t("colab.ck_mem_s2_other", {text: dm.text});
     }
   }
-  const s3Desc = step3Ok
+  const canMarkAuth = LIVE && (!!ME?.account || !!ME?.write);
+  const authBusy = COLAB_LIVE.busyKey === "drive-auth";
+  const authStep = {
+    n: 3,
+    ok: step3Ok,
+    title: t("colab.ck_mem_auth_t"),
+    desc: esc(step3Ok ? t("colab.ck_mem_auth_ok") : t("colab.ck_mem_auth_todo")),
+    acts: step3Ok
+      ? ""
+      : `<button type="button" class="btn mini-btn" data-copy="labmon colab drive-login" data-colab-auth-copy="${esc(pid)}">${esc(t("colab.ck_mem_auth_copy"))}</button>`
+        + (canMarkAuth ? `<button type="button" class="btn mini-btn" data-cp-act="drive-auth-done"${authBusy ? " disabled" : ""}>${esc(t("colab.ck_mem_auth_done_btn"))}</button>` : ""),
+    extra: step3Ok
+      ? ""
+      : `<div class="colab-ob-extra"><div class="storage-note-cmd colab-dauth-cmd"><code>labmon colab drive-login</code></div>${colabDriveAuthGuideBox(colabDriveOauthAppName())}</div>`,
+  };
+  const aiStepN = showAuthStep ? 4 : 3;
+  const sAiDesc = step4Ok
     ? t("colab.ck_mem_s3_ok")
     : t("colab.ck_mem_s3_todo");
-  const s3Acts = step3Ok
+  const sAiActs = step4Ok
     ? ""
-    : `<button type="button" class="btn ${step1Ok ? "pri " : ""}mini-btn" data-copy="${esc(colabMemberOnboardPrompt(p))}" data-colab-member-ai="${esc(pid)}">${esc(t("colab.ck_mem_ai_btn"))}</button>`;
-  const s3Extra = step3Ok
-    ? ""
-    : `<div class="colab-ob-extra"><details class="dfold colab-lite-fold" data-colab-member-drive-login="${esc(pid)}">
-        <summary class="sm mut">${esc(t("colab.ck_mem_dl_sum"))}</summary>
-        <div class="colab-lite-body">
-          <div class="storage-note-cmd"><code>labmon colab drive-login</code><button type="button" class="btn mini-btn" data-copy="labmon colab drive-login">${esc(t("colab.dman_copy_one"))}</button></div>
-          <div class="sm mut" style="margin-top:6px">${t("colab.man_oauth_warn", {path: `<b>${esc(t("colab.man_oauth_path"))}</b>`})}</div>
-        </div>
-      </details></div>`;
+    : `<button type="button" class="btn ${step1Ok && (!showAuthStep || step3Ok) ? "pri " : ""}mini-btn" data-copy="${esc(colabMemberOnboardPrompt(p))}" data-colab-member-ai="${esc(pid)}">${esc(t("colab.ck_mem_ai_btn"))}</button>`;
 
   const steps = [
     {n: 1, ok: step1Ok, title: t("colab.ck_mem_s1_t"), desc: esc(s1Desc), acts: "", extra: s1Extra},
     {n: 2, ok: step2Ok, title: t("colab.ck_mem_s2_t"), desc: esc(s2Desc), acts: s2Acts, extra: s2Extra},
-    {n: 3, ok: step3Ok, title: t("colab.ck_mem_s3_t"), desc: esc(s3Desc), acts: s3Acts, extra: s3Extra},
+    ...(showAuthStep ? [authStep] : []),
+    {n: aiStepN, ok: step4Ok, title: t("colab.ck_mem_s3_t"), desc: esc(sAiDesc), acts: sAiActs},
   ];
+  const doneN = steps.filter(s => s.ok).length;
   return `<div class="colab-onboard-box" data-colab-checklist="member" data-colab-mydrive="${esc(pid)}" data-share-state="${esc(dm?.state || "")}">
     <div class="chd wrap colab-onboard-hd">
-      <b>${esc(t("colab.ck_mem_title"))}</b>${helpTip("colab_invite_drive")}<span class="sm mut num">${esc(t("colab.ck_progress", {done: doneN, total: 3}))}</span>
+      <b>${esc(t("colab.ck_mem_title"))}</b>${helpTip("colab_invite_drive")}<span class="sm mut num">${esc(t("colab.ck_progress", {done: doneN, total: steps.length}))}</span>
       <span class="sp"></span>
       <span class="sm mut">${esc(t("colab.ck_mem_hide"))}</span>
     </div>
@@ -6232,6 +6344,9 @@ async function colabPoolAct(act, d = {}) {
   if (act === "ge-save") {
     return colabGuideEmailSave(String(d.geKey || "guide"));
   }
+  if (act === "drive-auth-done") {
+    return colabDriveAuthMark(true);
+  }
   if (act.startsWith("oauth-")) return colabDriveOauthAct(act, d);
   if (!LIVE) return;
   const pid = d.cpid || "";
@@ -6419,7 +6534,7 @@ function colabDriveOauthLeave() {
 
 /** @param {boolean} [force] */
 async function colabDriveOauthLoad(force = false) {
-  if (!LIVE || ME?.role !== "admin") return;
+  if (!LIVE || !ME?.name) return;
   const user = ME?.name || null;
   if (COLAB_OAUTH.user !== user) {
     colabDriveOauthReset();
@@ -6435,7 +6550,7 @@ async function colabDriveOauthLoad(force = false) {
     if (COLAB_OAUTH.reqId !== reqId || ME?.name !== user) return;
     if (r.status === 404) {
       // 静态离线预览或旧版看板无该接口时静默退回未配置/只读摘要，绝不裸吐原始 HTTP 404
-      COLAB_OAUTH.data = D?._colab_drive_oauth_client || {configured: false, can_manage: ME?.entry !== "public"};
+      COLAB_OAUTH.data = D?._colab_drive_oauth_client || {configured: false, can_manage: ME?.role === "admin" && ME?.entry !== "public"};
       COLAB_OAUTH.loaded = true;
       COLAB_OAUTH.err = null;
       return;
@@ -6518,6 +6633,28 @@ function colabDriveOauthPickFile(file) {
     colabDriveOauthFormError(t("colab.err_oauth_read"));
   };
   reader.readAsText(file, "utf-8");
+}
+
+/**
+ * 解析脱敏的团队 Google Drive OAuth 应用名（所有已登录成员可读，绝不暴露 secret）。
+ * 仅在需要展示授权引导框时按需拉取一次并复用 COLAB_OAUTH 缓存。
+ * @returns {string}
+ */
+function colabDriveOauthAppName() {
+  if (!LIVE) {
+    return String(D?._colab_drive_oauth_client?.app_name || D?._drive_oauth_app_name || "").trim();
+  }
+  if (!ME?.name) return "";
+  if (COLAB_OAUTH.user !== ME.name) {
+    colabDriveOauthReset();
+    COLAB_OAUTH.user = ME.name;
+  }
+  if (!COLAB_OAUTH.loaded && !COLAB_OAUTH.loading && !COLAB_OAUTH.err) {
+    setTimeout(() => colabDriveOauthLoad(false), 0);
+  }
+  return COLAB_OAUTH.loaded && typeof COLAB_OAUTH.data?.app_name === "string"
+    ? COLAB_OAUTH.data.app_name.trim()
+    : "";
 }
 
 /**

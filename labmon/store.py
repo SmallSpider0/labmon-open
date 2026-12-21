@@ -91,7 +91,7 @@ class StoreStats(TypedDict):
     rows: dict[str, int]
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 _ACTIVE_VM_INDEX = "CREATE INDEX IF NOT EXISTS idx_colab_attempts_vm_active ON colab_attempts(host_id, instance_id) WHERE status IN ('running', 'stopping')"
 UNKNOWN_GPU_LABEL = "未知型号"
 _TOTALS_EPS = 1e-12              # 微量副卡型与归零判定阈值，防吞掉微量混卡贡献（#1131）
@@ -708,6 +708,7 @@ _SCHEMA_STEPS = {
         """CREATE UNIQUE INDEX IF NOT EXISTS idx_public_name ON colab_public_submissions(pool_id,resource)
             WHERE state IN ('finalizing','uncertain','published')""",
     ),
+    11: (),
 }
 
 
@@ -717,6 +718,10 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
 
 def has_queue_gpu(conn: sqlite3.Connection) -> bool:
     return any(r[1] == "default_gpu" for r in conn.execute("PRAGMA table_info(colab_queues)"))
+
+
+def has_account_drive_auth(conn: sqlite3.Connection) -> bool:
+    return any(str(r[1]) == "drive_auth_at" for r in conn.execute("PRAGMA table_info(account_google)"))
 
 
 def _has_usage_settled(conn: sqlite3.Connection) -> bool:
@@ -1470,6 +1475,8 @@ def _upgrade_schema(conn: sqlite3.Connection) -> bool:
         if not has_queue_gpu(conn):
             conn.execute("ALTER TABLE colab_queues ADD COLUMN default_gpu TEXT")
         _migrate_colab_hints_v7(conn)
+    if version < 11 <= target and _has_table(conn, "account_google") and not has_account_drive_auth(conn):
+        conn.execute("ALTER TABLE account_google ADD COLUMN drive_auth_at REAL")
     if version == 5 and target >= 6 and _has_table(conn, "colab_attempts"):
         conn.execute(_ACTIVE_VM_INDEX)
     if version < 3 <= target:

@@ -236,6 +236,22 @@ class SchemaUpgradeTest(MediumTest):
             self.assertEqual(db.execute("SELECT invite_id FROM colab_pool_invites").fetchall(), [("i",)])
             self.assertEqual(db.execute("SELECT user FROM account_google").fetchall(), [])
 
+    def test_v10_account_google_upgrades_drive_auth_at(self):
+        with mock.patch.object(DB, "SCHEMA_VERSION", 10):
+            with DB.colab_write_tx("构造 v10 账号邮箱表") as db:
+                db.execute("INSERT INTO account_google(user, google_email, revision, updated_at) VALUES ('alice', 'alice@example.test', 2, 100.0)")
+                self.assertFalse(DB.has_account_drive_auth(db))
+        DB.close_all()
+        with mock.patch("labmon.lease.primary", return_value=False):
+            self.assertIsNone(U.get_drive_auth_at("alice"))
+            self.assertEqual(_schema_state(self.path)[0], "10")
+        with DB.colab_write_tx("升级至 v11") as db:
+            self.assertTrue(DB.has_account_drive_auth(db))
+            self.assertEqual(db.execute("SELECT google_email, revision, drive_auth_at FROM account_google WHERE user='alice'").fetchone(),
+                             ("alice@example.test", 2, None))
+            db.execute("UPDATE account_google SET drive_auth_at=1234.5 WHERE user='alice'")
+        self.assertEqual(U.get_drive_auth_at("alice"), 1234.5)
+
     def test_v6_colab_queue_readonly_then_upgrade(self):
         from labmon import colabpool as pools
         with mock.patch.object(DB, "SCHEMA_VERSION", 6):

@@ -269,6 +269,11 @@ declare global {
   function colabDriveOauthInput(el: HTMLInputElement | HTMLTextAreaElement): void;
   function colabDriveOauthPickFile(file: File): void;
   function colabDriveOauthAdminBar(): string;
+  function colabDriveOauthAppName(): string;
+  function colabDriveAuthDone(): boolean;
+  function colabDriveAuthMark(authorized: boolean): Promise<boolean>;
+  function colabDriveAuthGuideBox(appName?: string, opts?: {compact?: boolean}): string;
+  function syncMyDriveAuth(ts: number | null): void;
   function axisFmtSec(s: number): string;
   function grabIntervalSnapSec(raw: number): number;
   function grabIntervalStepSec(val: number, dir: number, big: boolean): number;
