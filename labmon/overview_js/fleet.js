@@ -1186,7 +1186,8 @@ function hostDrawer(id) {
   const stExtra = [
     st.detail && st.detail !== st.label && !(h.worker_up && /^(?:运行|Running)\s+\d+/i.test(st.detail)) ? esc(st.detail) : "",
     h.worker_up ? esc(t(isEph ? "member.sh_hd_run_n" : "member.sh_hd_run_wait_n", {run: run.length, wait: wait.length})) : "",
-    !isEph && h.error && opL ? esc(t("member.sh_hd_op_unreach")) : h.platform_fault ? platformFaultText(h) : !isEph && h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>` : "",
+    !isEph && h.error && opL ? esc(t("member.sh_hd_op_unreach")) : h.platform_fault ? platformFaultText(h) : !isEph && h.error ? `<span style="color:${h.quiet_offline ? "var(--muted)" : "var(--bad)"}">${esc(h.error)}</span>` : "",
+    !isEph && h.error && !opL && h.quiet_offline ? esc(t("common.hst_quiet_offline_tip")) : "",
   ].filter(Boolean).join(" · ");
   const tagsHtml = hostTags(h, {now});
   const ex = expiryOf(h, now);
@@ -1223,8 +1224,10 @@ function hostDrawer(id) {
     ownerVal = isLoc ? hostSharingSummary(h, meta) || esc(t("member.sh_hd_lab_pub")) : esc(t("member.sh_hd_lab_cluster"));
   }
 
+  const quietBadge = !isEph && h.quiet_offline && !h.error
+    ? ` <span class="badge b-mute tag-sm" ${tip(t("common.hst_quiet_offline_on_tip"))}>${esc(t("common.hst_quiet_offline_badge"))}</span>` : "";
   const kv = [
-    [esc(t("member.sh_hd_k_state")), `${hostStateBadge(h, now)}${!isEph && hostMaintBadge(h, now, {compact: true}) ? ` ${hostMaintBadge(h, now, {compact: true})}` : ""}${stExtra ? ` <span class="sm mut">· ${stExtra}</span>` : ""}`],
+    [esc(t("member.sh_hd_k_state")), `${hostStateBadge(h, now)}${quietBadge}${!isEph && hostMaintBadge(h, now, {compact: true}) ? ` ${hostMaintBadge(h, now, {compact: true})}` : ""}${stExtra ? ` <span class="sm mut">· ${stExtra}</span>` : ""}`],
     [esc(t("member.sh_hd_k_tags")), tagsHtml || `<span class="mut">${esc(t("member.sh_hd_shared_perm"))}</span>`],
     [esc(t("member.sh_hd_k_expiry")), expiryVal],
     [esc(t("member.sh_hd_k_disk")), diskVal],

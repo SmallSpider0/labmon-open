@@ -477,7 +477,7 @@ function hostRowCommon(h, now, st, isEph, noteCls) {
   const opL = hostOpLabel(h);
   const offInner = h.error && opL ? `<span class="mut" ${tip(hostOpTip(h))}>${esc(t("member.home_op_auto_recover", {op: opL}))}</span>`
     : h.platform_fault ? `<span class="mut">${platformFaultText(h)}</span>`
-    : h.error ? `<span style="color:${st.dot}">${esc(h.error)}</span>`
+    : h.error ? `<span style="color:${h.quiet_offline ? "var(--muted)" : "var(--bad)"}">${esc(h.error)}</span>${h.quiet_offline ? `<span class="mut"> · ${esc(t("common.hst_quiet_offline_tip"))}</span>` : ""}`
     : `<span class="mut">${esc(h.lan_off ? t("member.home_lan_off_paused") : t("member.home_wait_first_poll"))}</span>`;
   return {jobSum, metaTail, stNote, offInner};
 }
@@ -505,7 +505,7 @@ function hostCard(h, opts = {}) {
     const ownerTxt = c.tenancy === "personal" || c.tenancy === "owner_shared"
       ? t("member.home_owner_lbl", {name: h.owner || t("member.home_owner_self"), shared: c.tenancy === "owner_shared" ? t("member.home_shared_paren") : ""})
       : t("member.home_shared_host");
-    customExtra = `<div class="hc-custom-meta sm mut"><span>${esc(linkTxt)}</span><span>·</span><span>${esc(ownerTxt)}</span></div>`;
+    customExtra = `<div class="hc-custom-meta sm mut"><span>${esc(linkTxt)}</span><span>·</span><span>${esc(ownerTxt)}</span>${h.quiet_offline ? `<span>·</span><span ${tip(t("common.hst_quiet_offline_on_tip"))}>${esc(t("common.hst_quiet_offline_badge"))}</span>` : ""}</div>`;
   }
   let body = "";
   if (isPage) {

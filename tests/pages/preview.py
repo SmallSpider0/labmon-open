@@ -19,13 +19,14 @@ import functools
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import sys
 import tempfile
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 for p in (ROOT, ROOT / "tests"):
@@ -154,18 +155,18 @@ def _preview_ext_hosts(ident) -> list[dict]:
     """构造离线预览 /api/hosts.json 的示例独立主机元数据（#481、#775）。"""
     ext_demo = [
         {"id": "pub-fixed", "label": "实验室公共 4090", "standalone": True, "transport": "agent",
-         "platform_kind": "none", "share": "private", "owner": "", "host_kind": "public", "shared_count": 2,
+         "platform_kind": "none", "share": "private", "owner": "", "host_kind": "public", "quiet_offline": False, "shared_count": 2,
          "users": ["amy", "bob"] if ident.role == "admin" else [],
          "user_activity": {"amy": {"running": 1, "queued": 2, "queues": 1}} if ident.role == "admin" else None,
          "data_root": "/data/labmon", "cpu_quota": 16, "mem_quota_gb": 64, "vram_quota_gb": 24},
         {"id": "amy-mac", "label": "Amy 的 Mac Studio", "standalone": True, "transport": "agent",
-         "platform_kind": "none", "share": "private", "owner": "amy", "host_kind": "owner_shared", "shared_count": 1,
+         "platform_kind": "none", "share": "private", "owner": "amy", "host_kind": "owner_shared", "quiet_offline": True, "shared_count": 1,
          "users": ["amy", "bob"] if ident.name == "amy" else [],
          "user_activity": {"bob": {"running": 1, "queued": 1, "queues": 1}} if ident.name == "amy" else None,
          "data_root": "~/.local/share/labmon/work", "cpu_quota": 10, "mps_vram_gb": 48},
         {"id": "boss-box", "label": "Boss 的私有机", "standalone": True, "transport": "ssh",
          "ssh": "boss@192.0.2.88", "platform_kind": "none", "share": "private", "owner": "boss",
-         "host_kind": "personal", "shared_count": 0, "users": ["boss"] if ident.name == "boss" else [],
+         "host_kind": "personal", "quiet_offline": True, "shared_count": 0, "users": ["boss"] if ident.name == "boss" else [],
          "data_root": "~/.local/share/labmon/work", "ssh_key_mode": "managed", "ssh_key_fp": "SHA256:demo"},
     ]
     if ident.name == "amy":
@@ -396,6 +397,22 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
     (out / "api" / "hosts" / "external" / "candidates.json").write_text(
         json.dumps(U.share_candidates(), ensure_ascii=False), encoding="utf-8")
     (out / "api" / "hosts.json").write_text(json.dumps({"hosts": _preview_ext_hosts(ident), "pools": [], "missing": False}, ensure_ascii=False), encoding="utf-8")
+    if kind == "profiles" and ident.role == "admin":
+        # 管理员预览视角补齐一台与 /api/hosts 一致的离线非常驻独立机（mac-bob 为普通成员未共享机，admin 视图会过滤）
+        import copy as _cp
+        hosts_out = snap.setdefault("hosts", [])
+        if not any(isinstance(h, dict) and h.get("id") == "boss-box" for h in hosts_out):
+            tmpl = next((h for h in (raw_snap.get("hosts") or []) if isinstance(h, dict) and h.get("id") == "mac-bob"), None)
+            if tmpl is not None:
+                boss_h = _cp.deepcopy(tmpl)
+                boss_h.update({
+                    "id": "boss-box", "label": "Boss 的私有机", "transport": "ssh",
+                    "owner": ident.name, "host_kind": "personal", "shared_count": 0,
+                    "quiet_offline": True, "error": "Connection refused",
+                    "worker_up": False, "worker_alive": False, "status": None,
+                    "health": {"state": "down", "fails": 4, "since": snap["generated"] - 300, "why": "Connection refused"},
+                })
+                hosts_out.append(S._with_caps(boss_h))
     av_dir = out / "api" / "avatar"
     av_dir.mkdir(exist_ok=True)
     for av_name in set(((snap.get("avatars") or {}).get("users") or {})) | {"boss", "amy", "bob", "carol"}:
@@ -1124,8 +1141,92 @@ class Handler(SimpleHTTPRequestHandler):
         rec_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         return self._send_json(200, data)
 
+    def _read_json_body(self) -> dict | None:
+        n = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(n) if n > 0 else b"{}"
+        try:
+            req = json.loads(raw.decode("utf-8") or "{}")
+        except ValueError:
+            return None
+        return req if isinstance(req, dict) else None
+
+    def _sync_preview_overview_quiet(self, hid: str, quiet: bool) -> None:
+        ov_path = Path(self.translate_path(self.prefix + "/overview.json"))
+        if not ov_path.is_file():
+            return
+        snap = json.loads(ov_path.read_text(encoding="utf-8"))
+        changed = False
+        for h in snap.get("hosts") or []:
+            if isinstance(h, dict) and h.get("id") == hid:
+                h["quiet_offline"] = quiet
+                changed = True
+        if changed:
+            ov_path.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+
+    def _preview_save_host(self, req: dict, *, hid: str | None = None) -> None:
+        hosts_path = Path(self.translate_path(self.prefix + "/api/hosts.json"))
+        if not hosts_path.is_file():
+            return self._send_json(404, {"error": "离线预览未初始化独立主机清单"})
+        data = json.loads(hosts_path.read_text(encoding="utf-8"))
+        rows = data.setdefault("hosts", [])
+        if "quiet_offline" in req and not isinstance(req.get("quiet_offline"), bool):
+            return self._send_json(400, {"error": "quiet_offline 须为布尔值"})
+        if hid is None:
+            new_id = str(req.get("id") or "").strip().lower()
+            if not new_id:
+                return self._send_json(400, {"error": "缺少主机 id"})
+            if any(isinstance(r, dict) and r.get("id") == new_id for r in rows):
+                return self._send_json(409, {"error": f"主机 {new_id} 已存在"})
+            host = {
+                "id": new_id,
+                "label": str(req.get("label") or new_id).strip() or new_id,
+                "standalone": True,
+                "transport": "agent" if req.get("transport") == "agent" else "ssh",
+                "platform_kind": str(req.get("platform_kind") or "none"),
+                "share": "private",
+                "owner": str(req.get("owner") or ""),
+                "host_kind": "personal" if req.get("owner") else "public",
+                "quiet_offline": bool(req.get("quiet_offline", False)),
+                "users": list(req.get("users") or []),
+                "data_root": str(req.get("data_root") or "~/.local/share/labmon/work"),
+                "ssh": str(req.get("ssh") or "") if req.get("transport") != "agent" else None,
+                "port": req.get("port") if req.get("transport") != "agent" else None,
+            }
+            rows.append(host)
+        else:
+            host = next((r for r in rows if isinstance(r, dict) and r.get("id") == hid), None)
+            if host is None:
+                return self._send_json(404, {"error": f"未找到主机 {hid}"})
+            for k in ("label", "transport", "platform_kind", "owner", "data_root", "ssh", "port", "users",
+                      "lease_until", "python", "disk_warn_gb", "disk_stop_gb", "disk_quota_gb",
+                      "cpu_quota", "mem_quota_gb", "vram_quota_gb", "mps_vram_gb", "allow_shared_gpu", "allow_outside_root"):
+                if k in req:
+                    host[k] = req[k]
+            if "quiet_offline" in req:
+                host["quiet_offline"] = req["quiet_offline"]
+        hosts_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        self._sync_preview_overview_quiet(host["id"], bool(host.get("quiet_offline")))
+        return self._send_json(200, {"ok": True, "host": host, "msg": "已保存（离线预览模拟）"})
+
+    def do_PATCH(self):
+        u = urlsplit(self.path)
+        m = re.fullmatch(re.escape(self.prefix) + r"/api/hosts/(?:external/)?([^/]+)", u.path)
+        if not m:
+            self.send_response(501)
+            self.end_headers()
+            return
+        req = self._read_json_body()
+        if req is None:
+            return self._send_json(400, {"error": "无效 JSON"})
+        return self._preview_save_host(req, hid=unquote(m[1]))
+
     def do_POST(self):
         u = urlsplit(self.path)
+        if u.path in (self.prefix + "/api/hosts", self.prefix + "/api/hosts/external"):
+            req = self._read_json_body()
+            if req is None:
+                return self._send_json(400, {"error": "无效 JSON"})
+            return self._preview_save_host(req)
         if u.path == self.prefix + "/fleet/recover/settings":
             n = int(self.headers.get("Content-Length") or "0")
             raw = self.rfile.read(n) if n > 0 else b"{}"
