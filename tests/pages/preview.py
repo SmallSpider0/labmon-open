@@ -52,6 +52,7 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "pool_timeline": ("overview_pool_timeline", "project_shared", "records", "project_events"),     # #1081：总览共享清单时间线（物理行池预计、池待领泳道、去重队列数与受阻提示）
          "pool_backlog": ("overview_pool_backlog", "project_shared", "records", "project_events"),     # #1253：大积压共有算力池（260+ 多成员短任务 + 高排位 4 卡独占晚开跑任务，时间线视窗流式加载 + 等待表分页加载更多）
          "grab": ("overview_grab", "project", "records", "project_events"),     # #1098：目标池自动抢卡抽屉、待善后双机并存、熔断与卡片标记预览
+         "merge": ("overview_merge", "project", "records", "project_events"),     # #1508：同物理节点多台单卡合并多卡抽屉预览
          "colab": ("overview_colab", "project_ephemeral", "records", "project_events"),     # #1173：统一 Colab 独立页（单人/3人多人池、趋势过滤、离池Drive残留、尾日志抽屉）预览
          "colab_invite": ("overview_colab_invite", "project_ephemeral", "records", "project_events"),     # #1216：Colab 邀请确认、接受填邮箱、三分区成员管理与分级 Drive 共享预览
          "colab_auto_sync": ("overview_colab_auto_sync", "project_colab_auto_sync", "records", "project_events"),     # #1219：Colab 池自动三段 Drive 同步、排队阻塞、热卡多阶段与项目页本人 AI 优先取回入口预览
@@ -1072,6 +1073,76 @@ class Handler(SimpleHTTPRequestHandler):
                 self.wfile.write(body)
                 return
         super().do_GET()
+
+    def do_POST(self):
+        u = urlsplit(self.path)
+        if u.path != self.prefix + "/fleet/merge/preview":
+            self.send_response(501)
+            self.end_headers()
+            return
+        n = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(n) if n > 0 else b"{}"
+        try:
+            req = json.loads(raw.decode("utf-8") or "{}")
+        except ValueError:
+            req = {}
+        ov_path = Path(self.translate_path(self.prefix + "/overview.json"))
+        snap = json.loads(ov_path.read_text(encoding="utf-8")) if ov_path.is_file() else {}
+        fl = snap.get("fleet") or {}
+        srvs = {s["id"]: s for s in [*(fl.get("servers") or []), *(fl.get("mine") or [])]}
+        ids = [str(x) for x in (req.get("ids") or []) if str(x) in srvs]
+        ack = {str(x) for x in (req.get("ack") or [])}
+        fb = bool(req.get("fallback_single", True))
+        if len(ids) < 2:
+            body = json.dumps({"error": "合并多卡至少需要选择 2 台服务器"}, ensure_ascii=False).encode("utf-8")
+            self.send_response(409)
+        else:
+            sel = [srvs[i] for i in ids]
+            holder = str(req.get("person") or sel[0]["holder"])
+            gpus = sum(max(1, int(s.get("gpus") or 1)) for s in sel)
+            sources = []
+            need_ack_ids, unacked_ids = [], []
+            for s in sel:
+                need = s.get("state") in ("job", "unknown") or bool((s.get("lw") or {}).get("risk"))
+                acked = (not need) or (s["id"] in ack)
+                if need:
+                    need_ack_ids.append(s["id"])
+                    if not acked:
+                        unacked_ids.append(s["id"])
+                sources.append({"id": s["id"], "holder": s["holder"], "label": s.get("label") or s["holder"],
+                                "job": s.get("job") or s["holder"], "port": int(s.get("port") or 22), "mine": bool(s.get("mine")),
+                                "gpus": max(1, int(s.get("gpus") or 1)), "state": s.get("state"), "work": "",
+                                "lw": s.get("lw"), "blocked": False, "need_ack": need, "acked": acked,
+                                "risk": ("在跑实验或本地盘有写入，合并将停止并清空" if need else None)})
+            items = [
+                {"code": "scope", "item": "合并范围", "ok": True, "note": f"{len(sel)} 台同节点单机（Node-A）→ {gpus} 卡"},
+                {"code": "job", "item": "作业名", "ok": True, "note": holder},
+                {"code": "port", "item": "端口", "ok": True, "note": f"{sel[0].get('port', 15151)}（沿用原端口）"},
+                {"code": "quota", "item": "配额", "ok": True, "note": "净增 0 卡（预览合成数据）"},
+                {"code": "spec", "item": "规格", "ok": gpus <= 4, "note": "Node-A 单节点上限 4 卡"},
+            ]
+            if unacked_ids:
+                items.append({"code": "ack", "item": "运行态确认", "ok": False, "note": f"{'、'.join(unacked_ids)} 需要勾选确认"})
+            elif need_ack_ids:
+                items.append({"code": "ack", "item": "运行态确认", "ok": True, "note": f"已确认 {'、'.join(need_ack_ids)}"})
+            bad = [x for x in items if x["ok"] is False]
+            out = {
+                "ok": True, "ids": ids, "pool": sel[0].get("pool"), "private": False, "spec": "s2a", "spec_name": "Node-A",
+                "spec_max_gpus": 4, "gpus": gpus, "holder": holder, "person": holder, "job": holder, "to_me": False, "mine": False,
+                "port": int(sel[0].get("port") or 15151), "port_why": "沿用原端口", "nodes": ["root@192.0.2.9"],
+                "image": "registry.local/lab/ubuntu:base", "image_src": "这人的设置", "run_cmd": "sleep infinity",
+                "fallback_single": fb, "sources": sources, "need_ack_ids": need_ack_ids, "unacked_ids": unacked_ids,
+                "need_ack": bool(need_ack_ids), "items": items,
+                "warnings": ["离线预览合成结果：停旧后 0 休眠直发多卡，实际执行需连接看板与内网平台。"],
+                "can_merge": not bad, "block_reason": (f"{bad[0]['item']}：{bad[0]['note']}" if bad else None),
+                "after": f"合并完成后保留 1 台 {gpus} 卡组内服务器（归属 {holder}）", "checked_at": snap.get("generated"),
+            }
+            body = json.dumps(out, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def translate_path(self, path):
         p = urlsplit(path).path

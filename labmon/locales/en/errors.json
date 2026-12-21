@@ -158,5 +158,14 @@
   "ok_sched_pause_none": "{id} is not paused globally.",
   "ok_sched_focus_none": "{id} is not prioritized globally.",
   "ok_sched_pause_rm": "Removed global pause for {id}. Takes effect in about 1 minute.",
-  "ok_sched_focus_rm": "Removed global priority for {id}. Takes effect in about 1 minute."
+  "ok_sched_focus_rm": "Removed global priority for {id}. Takes effect in about 1 minute.",
+  "merge_min_hosts": "Select at least 2 servers to merge GPUs.",
+  "merge_diff_pool": "Selected servers must belong to the same resource pool.",
+  "merge_missing_spec": "{items}: missing physical node spec. Run Sync with platform first.",
+  "merge_diff_spec": "Selected servers are not on the same physical node spec and cannot be merged.",
+  "merge_missing_clone": "Selected servers are missing cloned boot configs. Run Sync with platform first.",
+  "merge_multi_role": "Merging multi-role jobs is not supported.",
+  "merge_over_spec": "Merging requires {gpus} GPUs, exceeding the per-node limit of {limit} for spec {label}.",
+  "merge_grab_locked": "{id} has an active or pending Auto-Grab task ({task}, {status}). Resolve it before merging GPUs.",
+  "merge_need_ack": "{items} require confirmation before merging due to active work or risk."
 }

@@ -1114,6 +1114,78 @@ export interface GrabEditRequest {
   settings_rev?: number;
 }
 
+export interface FleetMergeSource {
+  id: string;
+  holder: string;
+  label: string;
+  job: string;
+  port: number;
+  mine: boolean;
+  gpus: number;
+  state: string | null;
+  work: string;
+  lw: Record<string, unknown> | null;
+  blocked: boolean;
+  need_ack: boolean;
+  acked: boolean;
+  risk: string | null;
+}
+
+export interface FleetMergeItem {
+  code: string;
+  item: string;
+  ok: boolean | null;
+  note: string;
+}
+
+export interface FleetMergePreview {
+  ok: boolean;
+  ids: readonly string[];
+  pool: string;
+  private: boolean;
+  spec: string;
+  spec_name: string;
+  spec_max_gpus: number | null;
+  gpus: number;
+  holder: string;
+  person: string;
+  job: string;
+  to_me: boolean;
+  mine: boolean;
+  port: number | null;
+  port_why: string;
+  nodes: readonly string[];
+  image: string;
+  image_src: string;
+  run_cmd: string;
+  fallback_single: boolean;
+  sources: readonly FleetMergeSource[];
+  need_ack_ids: readonly string[];
+  unacked_ids: readonly string[];
+  need_ack: boolean;
+  items: readonly FleetMergeItem[];
+  warnings: readonly string[];
+  can_merge: boolean;
+  block_reason: string | null;
+  after: string;
+  checked_at: number | null;
+}
+
+export interface FleetOpConn {
+  sid: string;
+  holder: string;
+  cmd: string;
+  image?: string;
+  spec?: string;
+  gpus?: number;
+  mine?: boolean;
+  reused?: boolean;
+  merged_from?: readonly string[];
+  target_gpus?: number;
+  fallback_single_used?: boolean;
+  fallback_reason?: string | null;
+}
+
 export interface GrabEditResp {
   task: GrabTask;
   settings: GrabSettings;

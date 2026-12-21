@@ -4809,4 +4809,162 @@ function registerGuiSimplificationA(ctx) {
     page(A, "#/");
     ok(run(A, 'Object.keys(PHKG).length === 0'), "离开算力池页切回首页应清理 PHKG 句柄");
   });
+
+  ta("overview", "同物理节点合并多卡：入口显隐、预览门控、发起合并、单卡保底与英文渲染（#1508）", async () => {
+    // 1. 默认快照仅有 1 台可合并机器（srv-d）：不露入口，零噪音
+    const emptyCtx = accCtx(OV, ADMIN_ME);
+    const scmEmpty = page(emptyCtx, "#/hosts/scm");
+    ok(!scmEmpty.includes("合并多卡"), "无同节点 ≥2 台可合并机器时分组头不应出现合并多卡入口");
+    const drwEmpty = run(emptyCtx, '(() => { POP = {k: "menu:srv-more", id: "srv-d"}; const s = srvDrawer("srv-d"); POP = null; return s; })()');
+    ok(!drwEmpty.includes("合并多卡"), "无同节点可合并机器时单机菜单不应出现合并多卡");
+
+    // 2. 构造同 pool-public + 同节点 s2a 的 3 台可合并机器（含 1 台在跑需确认）
+    const makeMergeSnap = () => {
+      const snap = structuredClone(OV);
+      const fl = snap.fleet;
+      fl.ops.names.merge = "合并多卡";
+      fl.ops.pools["pool-public"].specs = [
+        {specificationId: "s2a", specificationName: "Node-A", quantityAvailable: 1, specificationAmount: 4, isSchedule: 0, queueNum: 0},
+      ];
+      const baseBoot = structuredClone(fl.ops.boot["srv-d"]);
+      const m1 = {...structuredClone(fl.servers.find(x => x.id === "srv-d")), id: "srv-m1", holder: "PERSON3", port: 15171, state: "keepalive", lw: null};
+      const m2 = {...structuredClone(fl.servers.find(x => x.id === "srv-d")), id: "srv-m2", holder: "PERSON5", port: 15172, state: "job", lw: null};
+      fl.servers.push(m1, m2);
+      fl.ops.boot["srv-m1"] = {...structuredClone(baseBoot), holder: "PERSON3", job: "PERSON3", spec: "s2a", ports: {"22": "15171"}, has_clone: true};
+      fl.ops.boot["srv-m2"] = {...structuredClone(baseBoot), holder: "PERSON5", job: "PERSON5", spec: "s2a", ports: {"22": "15172"}, has_clone: true};
+      return snap;
+    };
+
+    const snap = makeMergeSnap();
+    const pub = accCtx(snap, {...ADMIN_ME, entry: "public", ops: false});
+    ok(!page(pub, "#/hosts/scm").includes("合并多卡"), "无平台操作权限时不应露出合并多卡入口");
+    const pubDrw = run(pub, '(() => { POP = {k: "menu:srv-more", id: "srv-m1"}; const s = srvDrawer("srv-m1"); POP = null; return s; })()');
+    ok(!pubDrw.includes("合并多卡"), "无平台操作权限时单机菜单不应露出合并多卡");
+
+    const calls = [];
+    let blockedMode = false;
+    const mkPreview = req => {
+      const ids = req.ids || [];
+      const ack = new Set(req.ack || []);
+      const needAck = ids.filter(i => i === "srv-m2");
+      const unacked = needAck.filter(i => !ack.has(i));
+      const sources = ids.map(id => ({
+        id, holder: id === "srv-m2" ? "PERSON5" : "PERSON3", label: id, job: id, port: 15170, mine: false, gpus: 1,
+        state: id === "srv-m2" ? "job" : "keepalive", work: "", lw: null,
+        blocked: blockedMode && id === "srv-m2",
+        need_ack: !blockedMode && id === "srv-m2",
+        acked: !blockedMode && (id !== "srv-m2" || ack.has(id)),
+        risk: id === "srv-m2" ? (blockedMode ? "worker running: pause queue first" : "running job will be stopped") : null,
+      }));
+      const items = [
+        {code: "scope", item: "合并范围", ok: true, note: `${ids.length} -> ${ids.length} GPUs`},
+        {code: "port", item: "端口", ok: true, note: "15171"},
+        {code: "quota", item: "配额", ok: true, note: "+0"},
+        {code: "spec", item: "规格", ok: true, note: "Node-A"},
+      ];
+      if (blockedMode) items.push({code: "ack", item: "运行态确认", ok: false, note: "srv-m2 blocked"});
+      else if (unacked.length) items.push({code: "ack", item: "运行态确认", ok: false, note: "srv-m2 ack needed"});
+      return {
+        ok: true, ids, pool: "pool-public", private: false, spec: "s2a", spec_name: "Node-A", spec_max_gpus: 4,
+        gpus: ids.length, holder: req.person || "PERSON3", person: req.person || "PERSON3", job: req.person || "PERSON3",
+        to_me: false, mine: false, port: 15171, port_why: "keep", nodes: ["root@192.0.2.9"],
+        image: "reg/img:v1", image_src: "cfg", run_cmd: "sleep infinity", fallback_single: !!req.fallback_single,
+        sources, need_ack_ids: blockedMode ? [] : needAck, unacked_ids: blockedMode ? [] : unacked,
+        need_ack: !blockedMode && !!needAck.length, items, warnings: ["Concurrent stop"], can_merge: !blockedMode && !unacked.length,
+        block_reason: blockedMode ? "worker running" : (unacked.length ? "need ack" : null),
+        after: "1 merged host retained", checked_at: snap.generated,
+      };
+    };
+    const fetch = async (url, opts) => {
+      const body = opts?.body ? JSON.parse(opts.body) : {};
+      calls.push([url, body]);
+      if (url === "fleet/merge/preview") return {ok: true, status: 200, json: async () => mkPreview(body)};
+      if (url === "fleet/op/merge") {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            t: snap.generated + 10,
+            op: {
+              kind: "merge", active: true, ids: body.ids, person: body.person || "PERSON3", gpus: body.ids.length,
+              t0: snap.generated + 10,
+              steps: [
+                {name: "登录", state: "ok"}, {name: "探测并核对", state: "ok"},
+                {name: "并发停止旧作业", state: "run"}, {name: "提交合并作业", state: "wait"}, {name: "等 ssh、开保活", state: "wait"},
+              ],
+            },
+          }),
+        };
+      }
+      return {ok: true, status: 200, json: async () => ({})};
+    };
+    const C = mkCtx(ovSrc, snap, {filename: "overview.js", me: ADMIN_ME, live: true, fetch});
+    C.RR = RR;
+    C.setTimeout = (fn, ms) => { if (!ms || ms <= 0) Promise.resolve().then(fn); return 0; };
+    const scm = page(C, "#/hosts/scm");
+    clean(scm, "合并多卡入口页");
+    has(scm, 'data-drw="#/hosts/scm/merge/pool%3Apool-public"', "分组头露出合并多卡入口");
+    has(scm, 'data-drw="#/hosts/scm/renew"', "顶栏仍保留续租按钮");
+    const drwM1 = run(C, '(() => { POP = {k: "menu:srv-more", id: "srv-m1"}; const s = srvDrawer("srv-m1"); POP = null; return s; })()');
+    has(drwM1, 'data-drw="#/hosts/scm/merge/srv%3Asrv-m1"', "符合条件的单机抽屉菜单露出合并多卡");
+
+    // 3. 打开独立抽屉，验证无原生 select、预览门控与风险勾选
+    page(C, "#/hosts/scm/merge/srv%3Asrv-m1");
+    await new Promise(r => setTimeout(r, 20));
+    let html = el(C, "drwp").innerHTML;
+    clean(html, "合并多卡抽屉");
+    ok(!html.includes("<select"), "合并多卡抽屉不得使用原生 <select>");
+    has(html, 'data-fmenu="merge:person"', "持有人选择应复用 filterMenu");
+    has(html, 'data-mfb checked', "默认开启单卡保底");
+    has(html, 'data-fop="mergego" disabled', "未勾风险确认前开始合并按钮应禁用");
+    ok(calls.some(c => c[0] === "fleet/merge/preview"), "打开抽屉应自动调用预览接口");
+
+    // 勾选 srv-d（如有本地盘风险）与 srv-m2 风险确认后才放行
+    run(C, 'mergeInput({checked: true}, {mack: "srv-d"}); mergeInput({checked: true}, {mack: "srv-m2"});');
+    await new Promise(r => setTimeout(r, 20));
+    html = el(C, "drwp").innerHTML;
+    ok(!html.includes('data-fop="mergego" disabled'), "全部风险确认后应启用开始合并按钮");
+
+    // 4. blocked=true 时即使勾选 ack 也禁用
+    blockedMode = true;
+    await run(C, 'mergePreview()');
+    html = el(C, "drwp").innerHTML;
+    has(html, 'data-fop="mergego" disabled', "sources[].blocked=true 时必须禁用提交");
+    blockedMode = false;
+
+    // 5. 超规格上限禁用提示
+    run(C, 'D.fleet.ops.pools["pool-public"].specs[0].specificationAmount = 2; render(false)');
+    has(el(C, "drwp").innerHTML, "已超规格上限（3 / 2 张）", "超出单节点上限应显示红字提示");
+    has(el(C, "drwp").innerHTML, 'data-fop="mergego" disabled', "超上限应禁用提交");
+    run(C, 'D.fleet.ops.pools["pool-public"].specs[0].specificationAmount = 4;');
+
+    // 6. 选定持有人并点击发起合并
+    run(C, 'mergeMenuSelect("merge:person", "PERSON3")');
+    await new Promise(r => setTimeout(r, 20));
+    await run(C, 'fopAct("mergego")');
+    const goCall = calls.find(c => c[0] === "fleet/op/merge");
+    ok(!!goCall && goCall[1].fallback_single === true && goCall[1].person === "PERSON3" && goCall[1].ids.length === 3,
+      "发起合并参数错误：" + JSON.stringify(goCall));
+    has(el(C, "drwp").innerHTML, "并发停止旧作业", "发起后无缝复用 5 步进度条");
+
+    // 7. 单卡保底完成态醒目提醒（中文 + 英文）
+    run(C, `OPS = {t: D.generated + 20, op: {
+      kind: "merge", active: false, error: null, person: "PERSON3", gpus: 3, ids: ["srv-d", "srv-m1", "srv-m2"], t0: D.generated + 10,
+      steps: [{name: "登录", state: "ok"}, {name: "探测并核对", state: "ok"}, {name: "并发停止旧作业", state: "ok"}, {name: "提交合并作业", state: "ok"}, {name: "等 ssh、开保活", state: "ok"}],
+      conn: {sid: "srv-new", holder: "PERSON3", cmd: "ssh -p 15171 root@192.0.2.9", gpus: 1, target_gpus: 3, mine: false, merged_from: ["srv-d", "srv-m1", "srv-m2"], fallback_single_used: true, fallback_reason: "insufficient GPUs"},
+    }}; render(false);`);
+    const doneZh = el(C, "drwp").innerHTML;
+    clean(doneZh, "单卡保底完成态中文");
+    has(doneZh, "目标 3 卡竞争被拒，已自动抢回 1 卡保底", "应醒目提示单卡保底");
+    has(doneZh, "ssh -p 15171 root@192.0.2.9", "应展示保底新连接命令");
+    has(doneZh, "合并自：srv-d、srv-m1、srv-m2", "应展示来源旧机列表");
+
+    run(C, 'ME.lang = "en"; ME.resolved_lang = "en"; render(false);');
+    const doneEn = el(C, "drwp").innerHTML;
+    clean(doneEn, "单卡保底完成态英文");
+    has(doneEn, "Merge GPUs", "英文标题");
+    has(doneEn, "Target 3 GPU(s) refused; fell back to 1 GPU automatically", "英文保底提醒");
+    has(doneEn, "Pre-flight checks", "英文核对标题");
+    has(doneEn, "Node spec", "英文节点标题");
+    ok(!doneEn.includes("合并多卡") && !doneEn.includes("待合并机器") && !doneEn.includes("开始合并"), "英文模式不应残留新增中文文案");
+  });
 }

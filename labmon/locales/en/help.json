@@ -60,6 +60,7 @@
   "sec_scm_b1_h": "Checks & platform actions",
   "sec_scm_b1_1": "Use More ▾ → Reconcile with platform to refresh jobs. Entries confirmed stopped on the platform no longer count toward quota and can be removed from the alert bar or details menu.",
   "sec_scm_b1_2": "“+ Launch new” counts quota by GPU count. Full pools show a quick “Full · set up Auto-Grab” button at the end.",
+  "sec_scm_b1_3": "When 2+ eligible running hosts share the same pool and node spec, click “Merge GPUs” on the pool header or under More ▾ to stop them concurrently and submit one multi-GPU job (1-GPU fallback on refusal is on by default).",
   "sec_scm_b2_h": "Keepalive, borrow & auto-ops",
   "sec_scm_b2_1": "From LAN, pause new dispatches with labmon pool pause pool:lab --minutes 30. Add --allow proj-a to allow one project, or labmon pool resume pool:lab to resume early.",
   "sec_scm_b2_2": "Coordinate with the owner before borrowing or touching a host with active experiments. Keepalive yields per GPU.",

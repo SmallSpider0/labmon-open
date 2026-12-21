@@ -158,5 +158,14 @@
   "ok_sched_pause_none": "{id} 本来就没有暂停（所有主机的）",
   "ok_sched_focus_none": "{id} 本来就没有优先（所有主机的）",
   "ok_sched_pause_rm": "撤销 {id} 的暂停：所有主机约 1 分钟内生效",
-  "ok_sched_focus_rm": "撤销 {id} 的优先：所有主机约 1 分钟内生效"
+  "ok_sched_focus_rm": "撤销 {id} 的优先：所有主机约 1 分钟内生效",
+  "merge_min_hosts": "合并多卡至少需要选择 2 台服务器",
+  "merge_diff_pool": "只能合并同一资源池内的服务器",
+  "merge_missing_spec": "{items} 缺少物理节点规格信息，请先执行「与平台核对」",
+  "merge_diff_spec": "所选服务器不在同一物理节点规格，无法合并为多卡机",
+  "merge_missing_clone": "所选服务器缺少克隆配置，请先执行「与平台核对」",
+  "merge_multi_role": "暂不支持合并包含多个容器角色的作业",
+  "merge_over_spec": "合并后需要 {gpus} 卡，超过规格 {label} 单节点上限 {limit} 卡",
+  "merge_grab_locked": "{id} 正在执行自动抢卡或待善后（任务 {task}，状态 {status}），请先完成抢卡或善后再合并多卡",
+  "merge_need_ack": "{items} 存在运行中或风险状态，需要勾选确认后才能合并"
 }

@@ -3748,6 +3748,34 @@ class Handler(BaseHTTPRequestHandler):
     def _post_fleet_op(self, path: str, who: U.Ident) -> None:
         return self._fleet_op(path[len("/fleet/op/"):], who)
 
+    def _post_fleet_merge_preview(self, path: str, who: U.Ident) -> None:
+        body = self._body()
+        if body is None:
+            return
+        ids = body.get("ids")
+        if not isinstance(ids, list):
+            return self._json(400, {"error": "ids 要是字符串列表"})
+        ack = body.get("ack")
+        if ack is not None and not isinstance(ack, list):
+            return self._json(400, {"error": "ack 要是字符串列表"})
+        fb = body.get("fallback_single", True)
+        if not isinstance(fb, bool):
+            return self._json(400, {"error": "fallback_single 须为布尔值 true/false"})
+        try:
+            cfg = F.conf()
+            if not cfg:
+                return self._json(404, {"error": "主机清单里没有 [fleet] 段"})
+            out = FO.merge_preview(
+                cfg, [str(x) for x in ids],
+                person=body.get("person"),
+                fallback_single=fb,
+                ack=[str(x) for x in (ack or [])],
+                account=who.name,
+            )
+        except (ConfigError, PF.PlatformError) as x:
+            return self._json(409, {"error": str(x)})
+        return self._json(200, out)
+
     def _fleet_grab_call(self, who: U.Ident, fn: Callable[[dict, dict], dict], *, wake: bool = False) -> None:
         body = self._body()
         if body is None:
@@ -5111,10 +5139,14 @@ class Handler(BaseHTTPRequestHandler):
                 kw = {}
                 if act != "sync":
                     kw["ids"] = [str(x) for x in body.get("ids") or []]
-                if act in ("renew", "off", "swap", "move"):  # 页面上确认过“会中断在跑的实验”的服务器
+                if act in ("renew", "off", "swap", "move", "merge"):  # 页面上确认过“会中断在跑的实验”的服务器
                     kw["ack"] = [str(x) for x in body.get("ack") or []]
-                if act in ("swap", "open"):                # 新的使用人（镜像与启动命令按这人的设置）
+                if act in ("swap", "open", "merge"):       # 新的使用人（合并多卡可省，默认主选机/本人自用机持有人）
                     kw["person"] = body.get("person")
+                if act == "merge" and "fallback_single" in body:
+                    if not isinstance(body.get("fallback_single"), bool):
+                        return self._json(400, {"error": "fallback_single 须为布尔值 true/false"})
+                    kw["fallback_single"] = body["fallback_single"]
                 if act in ("swap", "move", "open"):        # 规格（物理节点）：换人、开机可省（沿用原规格），换节点必选
                     kw["spec"] = body.get("spec")
                 if act == "open":
@@ -5965,6 +5997,8 @@ ROUTES = [
     _R("POST", r"/fleet/grab/reconcile", "admin", admin=True, ops=True, handler="_post_fleet_grab_reconcile"),
     _R("POST", r"/fleet/grab/resolve", "admin", admin=True, ops=True, handler="_post_fleet_grab_resolve"),
     _R("POST", r"/fleet/pools/refresh", "read", admin=True, handler="_post_fleet_pools_refresh"),     # 只读刷新平台资源池余量（#328）：内网管理员含 read 令牌可调，公网另核 can_ops
+    _R("POST", r"/fleet/merge/preview", "admin", admin=True, ops=True, handler="_post_fleet_merge_preview"),
+    _R("POST", r"/fleet/op/merge", "admin", admin=True, ops=True, handler="_post_fleet_op"),
     _R("POST", r"/fleet/op/platform_fault", "admin", admin=True, lan=True, ops=True, handler="_post_fleet_op"),
     _R("POST", r"/fleet/op/remove", "admin", admin=True, ops=True, handler="_post_fleet_op"),
     _R("POST", r"/fleet/op/.*", "admin", admin=True, ops=True, handler="_post_fleet_op"),
