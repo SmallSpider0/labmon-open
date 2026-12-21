@@ -55,7 +55,7 @@ from . import waits as WA
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
-from .worker.pure import renew_resume, target_pause_hit, target_pause_view
+from .worker.pure import normalize_hist_resets, renew_resume, target_pause_hit, target_pause_view
 from . import storage
 from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_quiet_offline, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from . import i18n
@@ -66,7 +66,6 @@ from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
 from .store import USAGE_KEEP_S
 from .service import log
-from .worker.common import normalize_hist_resets
 from .worker_history import load_board_hist_resets, resource_history
 from .worker.pure import CRASH_PREFIX, DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, consumes, crash_views, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, same_list, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
 from .workerctl import run_out, ssh
@@ -745,16 +744,16 @@ def _host_owner_projects(h: dict) -> list[str] | None:
     return sorted(_projects_for_accounts({owner}))
 
 
-def save_board_hist_reset(project: str, tag: str | None, name: str | None, t: float, *, all_tags: bool = False) -> list[dict]:
-    """写入/更新看板本机历史峰值水印副本（与 worker_home/hist_reset.json 同口径去重与 90 天清理，#300/#784）。"""
-    cur = load_board_hist_resets(now=t)
-    rule = {"project": project, "tag": None if all_tags else tag, "name": None if all_tags else name, "t": t}
-    if all_tags:
-        rule["all_tags"] = True
-    cur.append(rule)
-    out = normalize_hist_resets(cur, now=t)
-    save_json(state_dir() / "hist_reset.json", {"rules": out})
-    return out
+def save_board_hist_reset(project: str, tag: str | None, name: str | None, t: float, *,
+                          all_tags: bool = False, dur: bool = False) -> list[dict]:
+    """与远端共用合并规则，避免并发请求相互覆盖。"""
+    path = state_dir() / "hist_reset.json"
+    with _state_lock(path):
+        cur = load_board_hist_resets(now=t)
+        cur.append(dict(project=project, tag=tag, name=name, t=t, all_tags=all_tags, dur=dur))
+        out = normalize_hist_resets(cur, now=t)
+        save_json(path, {"rules": out})
+        return out
 
 
 def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = None, *,
@@ -763,7 +762,7 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
     只筛选该机已登记队列所属项目（尚无登记时取当前活跃项目）；若该机归属普通用户，强制按其名下项目过滤，绝不泄露他人项目历史。
     按 (project, tag, base_name, gpu) 每类留最近 RATIO_N 条、整份封顶 HIST_SHARED_MAX 条；仅含估时与峰值所需字段。
     挑哪几行走增量索引（_hist_pick、store.usage_index 的 "hist"，#609）：用量表只插入时只读新行，项目过滤每次按本机 target_pids 现做。
-    同步透传仅属 target_pids 的历史峰值水印 resets（#300），确保离线独立主机上线后同样尊重最新水印。"""
+    同步透传仅属 target_pids 的资源与时长水印 resets（#300），确保离线独立主机上线后同样尊重最新水印。"""
     c = host_caps(h)
     if c.runner != "worker" or c.home[0] == "shared":
         return None

@@ -22,7 +22,7 @@ When `labmon wait` exits with code 1, **re-attach `wait` with the exact same com
 - `failed:<job>`: inspect exit code and tail logs with `labmon status`:
   - **OOM kill**: the worker automatically raises the estimate for this class. Once you confirm it is not a code bug, run `labmon queue retry` without altering `vram=` or changing `tag`.
   - **Instant crash after renewal/container reset missing `$LABMON_CACHE`**: add `needs=` or idempotent rebuild at the start of the command per [lists.md](lists.md#where-files-go), then `queue retry`.
-  - **Code shrank but stale peak history blocks placement**: write a watermark with `labmon worker reset-hist <host|pool|all> --project <id> (--tag <tag> | --name <prefix> | --all-tags)` (keeps `usage.jsonl`).
+  - **任务瘦身后仍被旧峰值拦住**。用 `labmon worker reset-hist <host|pool|all> --project <id> (--tag <tag> [--name <prefix>] | --name <prefix> | --all-tags)` 重置资源峰值与 OOM 下限。旧耗时也影响估时或截止准入时加 `--dur`。仅需重置整个项目时才用 `--all-tags`。两种重置都保留 `usage.jsonl`、历史曲线和公平份额。
   - **Colab ephemeral failure**: check where outputs were written (Google Drive survives release; container local disk is wiped on teardown) and decide whether to sync back before releasing.
 - `cpu_low:<source>:<class>`: under-provisioned cores. Raise `cpus=` on queued jobs in this class and confirm code respects `$LABMON_CPUS`; if single-threaded is intended, setting `OMP_NUM_THREADS=1` suppresses the alert.
 - `cpu_high:<source>:<class>`: declared `cpus=` far exceeds usage. The worker converges automatically; to free cores immediately, lower `cpus=` on queued rows (no need to split train-then-CPU-summary rows).

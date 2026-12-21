@@ -1622,7 +1622,7 @@ class GpuCpuReserveTest(LargeTest):
 
 
 class HistResetTest(UnitBase, SmallTest):
-    """历史峰值水印（#300）：显式过滤水印之前的资源峰值与 OOM 下限，不删 usage.jsonl，不影响 share.use 与 duration。"""
+    """历史水印默认只重置资源峰值与 OOM 下限，显式指定 dur 才重置时长。"""
 
     def test_reset_filters_ram_vram_cores_and_oom_floor(self):
         t_reset = 2000.0
@@ -1763,6 +1763,94 @@ class HistResetTest(UnitBase, SmallTest):
         fh = self.m.FitHost("t", st, self.w.hist, {}, resets=self.w.hist_resets)
         _, e_fit, _ = fh.req(q, "train_s1", "true  # ram=18 vram=8 tag=heavy est_min=30", "pa")
         self.assertEqual(e_fit["ram"], 18.0)
+
+    def test_dur_hot_reload_forecast_deadline_and_fit(self):
+        w, now = self.w, self.hosts.freeze()
+        self.cards(40000)
+        cmd = "true # ram=2 vram=2 tag=batch est_min=10"
+        q, = self.hosts.queues({"sample": ["step_s1|" + cmd]}, "demo")
+        Path(q["state"]).mkdir(parents=True, exist_ok=True)
+        self.hosts.usage(w.host, [usage_row("step_s0", "demo", now - 5500, now - 100, gpu="A", tag="batch",
+                                           cards=1, c_spans=[[now - 400, now - 100]], ram_peak=8)])
+        path = Path(w.p.usage)
+        original = path.read_bytes()
+        w.reload_hist()
+        share = w.share_pair(now, self.m.POLICY)
+        self.assertGreater(share[0]["demo"], share[1]["demo"])
+        self.assertGreater(share[1]["demo"], 0)
+        rule = {"project": "demo", "tag": "batch", "t": now}
+        peer = self.hosts.worker("peer")
+        st = {"t": now, "info": w.info, "room": {"gpus": {"GPU-a": 40000.0}, "ram": 60, "margin": 8, "cpu_cap": 8, "cpu": 8},
+              "running": [], "gpu_procs": [], "limits": {}, "overrides": []}
+        for reset, minutes in ((rule, 90), (dict(rule, dur=True), 10)):
+            write_atomic(Path(self.m.hist_reset_path()), json.dumps({"rules": [reset]}))
+            w.reload_hist()
+            w.queue_durs([q])
+            req, est, spec = self.m.FitHost(w.host, st, w.hist, {}, resets=w.hist_resets).req(q, "step_s1", cmd, "demo")
+            self.assertEqual((est["ram"], spec["dur"]), (2, minutes))
+            self.assertEqual(w.req_dur(req), minutes)
+            self.assertEqual(w.dur_k(req)(1)["min"], minutes)
+            peer.reload_hist()
+            self.assertEqual(peer.req_dur(dict(req, kind="slot")), minutes)
+            cached = w.durs
+            w.queue_durs([q])
+            self.assertIs(w.durs, cached)
+            w.ovr = [{"kind": "deadline", "at": now + 1800}]
+            self.assertEqual(bool(w.override_hit(req)), minutes == 90)
+            w.ovr = []
+            w.forecast([q], [w.prep(req, now, {})], {}, now, self.m.POLICY)
+            job = w.plan["lanes"][0]["jobs"][0]
+            self.assertEqual(job["t1"] - job["t0"], minutes * 60)
+            self.assertEqual(w.share_pair(now, self.m.POLICY), share)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_dur_and_peak_watermarks_merge_in_either_order(self):
+        scope = dict(project="demo", tag="batch", name="step_s2")
+        rules = [dict(scope, t=100, dur=True), dict(scope, t=200, dur=False), dict(scope, t=50, dur=True)]
+        hist = self.m.common.HistRows([usage_row("step_s0", "demo", 0, 99, tag="batch")])
+        req = dict(scope, est_min=10)
+        for order in (rules, list(reversed(rules))):
+            rs = self.m.normalize_hist_resets(order, now=300)
+            self.assertEqual(self.m.normalize_hist_resets(rs, now=300), rs)
+            self.assertEqual(self.m.duration(hist, req, resets=rs)["min"], 10)
+        hist.add([usage_row("step_s1", "demo", 0, 100, tag="batch", ram_peak=12)])
+        self.assertEqual(self.m.duration(hist, req, resets=rs)["min"], hist[-1]["min"])
+        self.assertEqual(self.m.estimate(hist, dict(req, ram=3), resets=rs)["ram"], 3)
+        self.assertTrue(self.m.duration(hist, req, resets=[dict(scope, name="step", t=201)])["same"])
+
+    def test_dur_all_tags_speed_fallback_and_running_share(self):
+        w, now = self.w, self.hosts.freeze()
+        self.cards(40000)
+        w.hist = [usage_row(n, "demo", now - 3700, now - 100, gpu=g, cards=1, min=m)
+                  for n in ("step_s0", "other") for g, m in (("A", 90), ("B", 45))]
+        j = dict(key="job", name="step_s1", project="demo", kind="queue", gpus=["GPU-a"], t0=now - 60,
+                 est_min=10, use={}, est={"ram": 1, "vram": 2, "cpus": 1})
+        w.running["job"] = j
+        share = w.share_pair(now, self.m.POLICY, contended=True)
+        self.assertEqual(self.m.speed_ratio(w.hist, "A", "B"), 2)
+        self.assertEqual(w.run_end(j, now), now - 60 + 90 * 60)
+        rs = w.hist_resets = [dict(project="demo", all_tags=True, dur=True, t=now)]
+        self.assertIsNone(self.m.speed_ratio(w.hist, "A", "B", resets=rs))
+        self.assertEqual(self.m.fallback_run_dur(w.hist, "demo", resets=rs), self.m.common.FALLBACK_RUN_MIN)
+        self.assertEqual(w.run_end(j, now), now - 60 + 10 * 60)
+        self.assertEqual(w.share_pair(now, self.m.POLICY, contended=True), share)
+
+    def test_shared_dur_and_newer_local_peak_have_distinct_boundaries(self):
+        now = self.hosts.freeze(1000000.0)
+        shared = Path(self.m.HOME) / "hosts" / self.w.host / "hist_shared.json"
+        scope = dict(project="demo", name="step", tag="batch")
+        rows = [usage_row("step_s0", "demo", now - 700, now - 100, tag="batch"),
+                usage_row("step_s1", "demo", now - 360, now - 60, tag="batch", ram_peak=18),
+                usage_row("step_s2", "extra", now - 900, now - 120, tag="batch")]
+        write_atomic(shared, json.dumps(dict(rows=rows, resets=[dict(scope, dur=True, t=now - 80)])))
+        write_atomic(Path(self.m.hist_reset_path()), json.dumps(dict(rules=[dict(scope, t=now)])))
+        self.w.standalone = True
+        self.w.reload_hist()
+        hist, rs = self.w.hist, self.w.hist_resets
+        self.assertEqual(self.m.duration(hist, scope, resets=rs)["min"], 5)
+        self.assertEqual(self.m.duration(hist, dict(scope, project="extra"), resets=rs)["min"], 13)
+        self.assertEqual(self.m.estimate(hist, dict(scope, ram=2), resets=rs)["ram"], 2)
+        self.assertEqual(self.w.share_pair(now, self.m.POLICY), ({}, {}))
 
     def test_standalone_merges_hist_shared_resets(self):
         # 独立主机合并本地 hist_reset.json 与看板下发的 hist_shared.json["resets"]

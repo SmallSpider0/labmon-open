@@ -1799,6 +1799,7 @@ def _main_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tag", help=i18n.cli("tag"))
     ap.add_argument("--name", help=i18n.cli("job_name"))
     ap.add_argument("--all-tags", dest="all_tags", action="store_true", help=i18n.cli("all_tags"))
+    ap.add_argument("--dur", action="store_true", help=i18n.cli("reset_dur"))
     ap.add_argument("--stop", help=i18n.cli("stop"))
     ap.add_argument("--par", type=int, help=i18n.cli("par", limit=PAR_MAX))
     ap.add_argument("--list", action="store_true", help=i18n.cli("list"))
@@ -1892,6 +1893,7 @@ def _cmd_worker(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
         return client.run("POST", "/api/worker/reset-hist", {
             "host": a.target, "args": [], "project": a.project, "tag": a.tag, "name": a.name,
             **({"all_tags": True} if a.all_tags else {}),
+            **({"dur": True} if a.dur else {}),
         }, ap=ap)
     if a.sub == "fit" and not a.rest:
         ap.error(i18n.cli("worker_fit"))
@@ -1910,6 +1912,8 @@ def _cmd_worker(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
 def _run_main_command(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
     """执行共用主解析器的命令，先校验跨命令选项。"""
     configs = a.config or ["monitor.toml"]
+    if a.dur and (a.cmd, a.sub) != ("worker", "reset-hist"):
+        ap.error(i18n.cli("worker_hist"))
     if (a.job or a.take) and a.cmd != "wait":
         ap.error(i18n.cli("wait_options"))
     if a.probe and a.cmd != "check":

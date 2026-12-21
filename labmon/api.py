@@ -1207,20 +1207,23 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
 
 
 def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str | None = None, *,
-               all_tags: bool = False, may: _May | None = None, who: U.Ident | None = None) -> dict:
-    """labmon worker reset-hist <主机|pool|pool:<id>|all> --project <项目> (--tag <tag> | --name <任务名或前缀> | --all-tags)（#300/#784）：
-    向目标主机所在的 worker_home 写入轻量历史峰值水印（绝不删 usage.jsonl、不影响时间线与 share.use），
-    同一共享盘只写一次，同步记入看板本机副本与操作日志并返回中文回执。"""
+               all_tags: bool = False, dur: bool = False, may: _May | None = None, who: U.Ident | None = None) -> dict:
+    """labmon worker reset-hist <主机|pool|pool:<id>|all> --project <项目> (--tag <tag> | --name <任务名或前缀> | --all-tags) [--dur]（#300/#784）：
+    向目标主机所在的 worker_home 写入资源水印，显式指定 dur 时同时重置时长统计，
+    同一共享盘只写一次，同步记入看板本机副本与操作日志并返回回执。"""
     o = Out()
     proj = (project or "").strip()
     tg = (tag or "").strip() or None
     nm = (name or "").strip() or None
     all_tags = bool(all_tags)
     if not hid or not proj:
-        return usage("用法：labmon worker reset-hist <主机|pool|all> --project <项目 id> (--tag <tag> | --name <任务名或前缀> | --all-tags)")
+        return usage("用法：labmon worker reset-hist <主机|pool|all> --project <项目 id> (--tag <tag> | --name <任务名或前缀> | --all-tags) [--dur]")
+    if not isinstance(dur, bool):
+        return usage("worker reset-hist 的 dur 必须是布尔值")
     if all_tags and (tg or nm):
         return usage("worker reset-hist 的 --all-tags 与 --tag / --name 互斥，请勿同时指定")
-    if not all_tags and not tg and not nm:
+    norm_name = base_name(nm) if nm else None
+    if not all_tags and not tg and not norm_name:
         return usage("worker reset-hist 需要指定 --tag、--name 或 --all-tags（防止误清全项目历史）")
     if bad := unknown_project(proj, require=True):
         o.err(f"[labmon] {bad}")
@@ -1257,35 +1260,39 @@ def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str 
                 return o.done(2)
             U.need_host_project(who, hid, proj, host_cfg=hc)
             targets = [hc]
-        res = W.reset_hist(targets, proj, tag=tg, name=nm, all_tags=all_tags)
+        res = W.reset_hist(targets, proj, tag=tg, name=nm, all_tags=all_tags, dur=dur)
     except ConfigError as e:
         o.err(f"[labmon] {e}")
         return o.done(3)
-    norm_name = base_name(nm) if nm else None
-    scope = "全部 tag" if all_tags else "、".join(([f"tag={tg}"] if tg else []) + ([f"任务前缀={norm_name}"] if norm_name else []))
+    lang = who.lang if who else "zh-CN"
+    sep = ", " if lang == "en" else "、"
+    scope = i18n.t("cli.reset_all", lang) if all_tags else sep.join(
+        ([f"tag={tg}"] if tg else []) + ([i18n.t("cli.reset_name", lang, name=norm_name)] if norm_name else []))
     ok_hosts, latest_t, rc = [], None, 0
     for r in res:
-        hlist = "、".join(r["hosts"])
+        hlist = sep.join(r["hosts"])
         if r["rc"] == 0:
             ok_hosts.extend(r["hosts"])
             if r.get("t") is not None:
                 latest_t = max(latest_t, float(r["t"])) if latest_t is not None else float(r["t"])
-            when = fmt_time(r["t"], year=True) if r.get("t") else "此刻"
-            o.p(f"[labmon] 已为项目 {proj}（{scope}）写入历史峰值水印（{when}），覆盖主机：{hlist}（经 {r['via']} 写入 {r['home'].rstrip('/')}/hist_reset.json）")
+            when = fmt_time(r["t"], year=True) if r.get("t") else i18n.t("cli.reset_now", lang)
+            o.p("[labmon] " + i18n.t("cli.reply_reset_saved", lang, project=proj, label=scope, when=when,
+                                     items=hlist, via=r["via"], home=r["home"].rstrip("/")))
         else:
             rc |= r["rc"] or 1
-            detail = (r.get("out") or "").strip() or f"退出码 {r['rc']}"
-            o.err(f"[labmon] 写入历史峰值水印失败（主机：{hlist}，经 {r['via']}）：{detail}")
+            detail = (r.get("out") or "").strip() or f"rc={r['rc']}"
+            o.err("[labmon] " + i18n.t("cli.reply_reset_failed", lang, items=hlist, via=r["via"], reason=detail))
     if ok_hosts:
         from . import overview as O
         wt = latest_t or time.time()
-        O.save_board_hist_reset(proj, tg, norm_name, wt, all_tags=all_tags)
+        O.save_board_hist_reset(proj, tg, norm_name, wt, all_tags=all_tags, dur=dur)
         who_s = f"（{who.name}）" if who and getattr(who, "name", None) else ""
+        action = "重置资源峰值与时长统计" if dur else "重置历史峰值水印"
         log_events([{
             "kind": "worker", "project": proj, "hosts": ok_hosts,
-            "msg": f"重置历史峰值水印{who_s}：项目 {proj}（{scope}），覆盖 {'、'.join(ok_hosts)}",
+            "msg": f"{action}{who_s}：项目 {proj}（{scope}），覆盖 {'、'.join(ok_hosts)}",
         }])
-        o.p("[labmon] 旧资源峰值（ram/vram/cores）与 OOM 下限将在 worker 下一轮 tick 失效；usage.jsonl、时间线、公平份额与时长统计不受影响。")
+        o.p("[labmon] " + i18n.t("cli.reply_reset_dur" if dur else "cli.reply_reset_peak", lang))
     return o.done(rc)
 
 

@@ -767,8 +767,8 @@ class BacklogForecastTest(UnitBase, LargeTest):
         self.shared(["s1|true   # vram=10 est_min=30", "s2|true   # vram=10 est_min=30"], par=2)
         orig = type(self.w).dur_k
 
-        def dur_k(w, r, deps=None):
-            f = orig(w, r, deps)
+        def dur_k(w, r, deps=None, *, for_share=False):
+            f = orig(w, r, deps, for_share=for_share)
             return (lambda k: dict(f(k), min=30 * k)) if r["name"] in ("s1", "s2") else f
         with mock.patch.object(type(self.w), "dur_k", dur_k):
             for _ in range(3):

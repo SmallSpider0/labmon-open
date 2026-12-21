@@ -1,4 +1,4 @@
-"""看板侧跨主机资源历史。worker 下发与托管池准入共用增量索引和水印。"""
+"""看板侧跨主机资源与时长历史。worker 下发与托管池准入共用增量索引和水印。"""
 from __future__ import annotations
 
 import heapq
@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING, Iterator
 from . import store as DB
 from .state import load_json, state_dir
 from .store import USAGE_KEEP_S
-from .worker.common import RATIO_N, normalize_hist_resets
-from .worker.pure import base_name
+from .worker.common import RATIO_N
+from .worker.pure import base_name, normalize_hist_resets
 
 if TYPE_CHECKING:
     _HistKey = tuple[str | None, str | None, str, str | None]
@@ -20,7 +20,7 @@ HIST_SHARED_MAX = 300                # 转送给独立主机 hist_shared.json �
 
 
 def load_board_hist_resets(now: float | None = None) -> list[dict]:
-    """读取看板本机保存的历史峰值水印副本（供独立主机 _hist_payload 透传兜底，#300）。"""
+    """读取看板本机保存的资源与时长水印副本（供独立主机 _hist_payload 透传兜底，#300）。"""
     raw = load_json(state_dir() / "hist_reset.json", {})
     rules = raw.get("rules") if isinstance(raw, dict) else []
     return normalize_hist_resets(rules, now=now)

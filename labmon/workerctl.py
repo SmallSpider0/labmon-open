@@ -24,6 +24,7 @@ import ast
 import base64
 import bisect
 from functools import partial
+import inspect
 import io
 import json
 import re
@@ -45,6 +46,7 @@ from . import link as LK
 from .config import DOMAIN, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_entry, is_other_private_host, is_pool_id, is_shared_host, pool_home, public_resource_root, resolve_pool, shell_path, user_hosts
 from .disk import DEFAULT_WORKER_HOME_DIR, PUBLIC_RES_DIRS
 from .state import snapshot
+from .worker import pure as WP
 
 # worker 门面按导出表动态绑定 common.queue_stop_path。
 from .worker import queue_stop_path  # pyright: ignore[reportGeneralTypeIssues]
@@ -1064,90 +1066,54 @@ def clear_overrides(hid: str, *, home: str | None = None, borrow_only: bool = Fa
 CHANGE = ("start", "stop", "add", "rm", "limit")     # 改 worker 的子命令（备用时不做）
 
 
-def _reset_hist_cmd(home: str, project: str, tag: str | None = None, name: str | None = None, *, all_tags: bool = False) -> str:
-    """在远端用 Python 3.8+ 原子更新 <worker_home>/hist_reset.json（#300/#784）：
-    在 hist_reset.json.lock 锁内读改写，name 按 base_name 归一化，按 (project, tag, name, all_tags) 去重只留最新 t（取远端服务器时钟），
-    清理超过 90 天的旧规则，原子替换后输出单行 JSON 回执。"""
-    spec = {"home": home.rstrip("/"), "project": project, "tag": tag or None, "name": name or None, "all_tags": bool(all_tags)}
+def _reset_hist_cmd(home: str, project: str, tag: str | None = None, name: str | None = None, *,
+                    all_tags: bool = False, dur: bool = False) -> str:
+    """随 SSH 命令带上同一份规则函数，旧 worker 目录也能写新水印。"""
+    spec = {"home": home.rstrip("/"), "project": project, "tag": tag, "name": name, "all_tags": all_tags, "dur": dur}
     code = (
         "import fcntl, json, os, re, sys, time\n"
+        f"HIST_RESET_KEEP_S = {WP.HIST_RESET_KEEP_S}\n"
+        f"{inspect.getsource(WP.base_name)}\n"
+        f"{inspect.getsource(WP.hist_reset_rule)}\n"
+        f"{inspect.getsource(WP.normalize_hist_resets)}\n"
         "cfg = json.loads(sys.argv[1])\n"
         "home = os.path.expanduser(cfg['home'])\n"
         "os.makedirs(home, exist_ok=True)\n"
         "p = os.path.join(home, 'hist_reset.json')\n"
-        "now = round(time.time(), 3)\n"
-        "cutoff = now - 90 * 86400\n"
-        "proj = cfg['project'].strip()\n"
-        "tag = cfg['tag'].strip() if isinstance(cfg['tag'], str) and cfg['tag'].strip() else None\n"
-        "raw_name = cfg['name'].strip() if isinstance(cfg['name'], str) and cfg['name'].strip() else None\n"
-        "norm_name = re.sub(r'([_-](s|seed|rep)\\d+)+$', '', raw_name) if raw_name else None\n"
-        "all_tags = cfg.get('all_tags') is True\n"
-        "if not proj or (all_tags and (tag or norm_name)) or (not all_tags and not tag and not norm_name):\n"
-        "    sys.stderr.write('invalid reset_hist spec\\n')\n"
-        "    sys.exit(2)\n"
-        "with open(p + '.lock', 'w') as lk:\n"
+        "with open(p + '.lock', 'a+') as lk:\n"
+        "    fcntl.flock(lk, fcntl.LOCK_EX)\n"
+        "    now = round(time.time(), 3)\n"
+        "    rule = hist_reset_rule(cfg, now)\n"
+        "    if not rule:\n"
+        "        sys.exit('水印参数无效')\n"
         "    try:\n"
-        "        fcntl.flock(lk, fcntl.LOCK_EX)\n"
-        "    except OSError:\n"
-        "        pass\n"
-        "    rules = []\n"
-        "    if os.path.exists(p):\n"
-        "        try:\n"
-        "            d = json.loads(open(p).read() or '{}')\n"
-        "            if isinstance(d, dict) and isinstance(d.get('rules'), list):\n"
-        "                rules = d['rules']\n"
-        "        except (OSError, ValueError):\n"
-        "            rules = []\n"
-        "    best = {}\n"
-        "    for r in rules:\n"
-        "        if not isinstance(r, dict):\n"
-        "            continue\n"
-        "        rp = r.get('project')\n"
-        "        if not isinstance(rp, str) or not rp.strip():\n"
-        "            continue\n"
-        "        rtg = r.get('tag').strip() if isinstance(r.get('tag'), str) and r.get('tag').strip() else None\n"
-        "        rnm = re.sub(r'([_-](s|seed|rep)\\d+)+$', '', r.get('name').strip()) if isinstance(r.get('name'), str) and r.get('name').strip() else None\n"
-        "        rat = r.get('all_tags') is True\n"
-        "        if rat:\n"
-        "            if rtg or rnm:\n"
-        "                continue\n"
-        "        elif not rtg and not rnm:\n"
-        "            continue\n"
-        "        try:\n"
-        "            rt = float(r.get('t'))\n"
-        "        except (TypeError, ValueError):\n"
-        "            continue\n"
-        "        if rt < cutoff:\n"
-        "            continue\n"
-        "        k = (rp.strip(), rtg, rnm, rat)\n"
-        "        if k not in best or rt > best[k]:\n"
-        "            best[k] = rt\n"
-        "    best[(proj, tag, norm_name, all_tags)] = now\n"
-        "    out_rules = [{'project': k[0], 'tag': k[1], 'name': k[2], **({'all_tags': True} if k[3] else {}), 't': best[k]}\n"
-        "                 for k in sorted(best, key=lambda x: (x[0], x[1] or '', x[2] or '', 1 if x[3] else 0))]\n"
+        "        with open(p, encoding='utf-8') as f:\n"
+        "            d = json.load(f)\n"
+        "    except (FileNotFoundError, ValueError):\n"
+        "        d = {}\n"
+        "    rules = d.get('rules') if isinstance(d, dict) else None\n"
+        "    out = normalize_hist_resets((rules if isinstance(rules, list) else []) + [rule], now)\n"
         "    tmp = '%s.tmp.%d' % (p, os.getpid())\n"
-        "    with open(tmp, 'w') as f:\n"
-        "        f.write(json.dumps({'rules': out_rules}, ensure_ascii=False))\n"
+        "    with open(tmp, 'w', encoding='utf-8') as f:\n"
+        "        json.dump({'rules': out}, f, ensure_ascii=False)\n"
         "    os.replace(tmp, p)\n"
-        "print(json.dumps({'ok': True, 't': now, 'name': norm_name, 'all_tags': all_tags, 'count': len(out_rules)}, ensure_ascii=False))\n"
+        "print(json.dumps(dict(rule, ok=True, count=len(out), all_tags=cfg['all_tags'])))\n"
     )
     return f"{shlex.quote(code)} {shlex.quote(json.dumps(spec, ensure_ascii=False))}"
 
 
 def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name: str | None = None,
-               all_tags: bool = False, ssh_fn: _RunSSH | None = None, timeout: float | None = None) -> list[dict]:
-    """向目标主机所在的 worker_home 原子写入历史峰值水印（#300/#784）：
+               all_tags: bool = False, dur: bool = False, ssh_fn: _RunSSH | None = None, timeout: float | None = None) -> list[dict]:
+    """向目标主机所在的 worker_home 原子写入历史重置水印（#300/#784）：
     - 按 config.home_key 分组去重，同一共享盘只写一次；独立主机各自独立写入；
     - 组内优先挑全局快照里在线且 worker 运行中的主机，SSH 不可达（rc == 255）顺延试下一台；
     - 返回每组结果 [{"hosts": [...], "via": str, "home": str, "rc": int, "t": float|None, "name": str|None, "out": str}]。"""
-    LS.need("重置历史峰值水印")
+    LS.need("重置历史水印")
     all_tags = bool(all_tags)
     tg = tag.strip() if isinstance(tag, str) and tag.strip() else None
     nm = name.strip() if isinstance(name, str) and name.strip() else None
-    if all_tags and (tg or nm):
-        raise ValueError("reset_hist 的 all_tags 与 tag / name 互斥")
-    if not all_tags and not tg and not nm:
-        raise ValueError("reset_hist 必须指定 tag、name 或 all_tags")
+    if not WP.hist_reset_rule(dict(project=project, tag=tg, name=nm, all_tags=all_tags, dur=dur), 0):
+        raise ValueError("reset_hist 的项目、范围或 dur 参数无效")
     run = ssh_fn or _timed_ssh(timeout)
     snap_hosts = {str(e.get("id")): e for e in (snapshot() or {}).get("hosts") or []}
     groups: dict[tuple, list[dict]] = {}
@@ -1168,12 +1134,12 @@ def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name:
         for cand in ordered:
             via_id = str(cand["id"])
             if ssh_fn is None and LK.link_for(cand).kind == "agent":
-                r = AG.reset_hist(cand, project, tag=tg, name=nm, all_tags=all_tags)
+                r = AG.reset_hist(cand, project, tag=tg, name=nm, all_tags=all_tags, dur=dur)
                 rc, wt, wname, out = r["rc"], r["t"], r["name"], r["out"]
                 if rc == 0 or rc != 255:
                     break
                 continue
-            cmd = f"{shlex.quote(cand['python'])} -c {_reset_hist_cmd(cand['worker_home'], project, tg, nm, all_tags=all_tags)}"
+            cmd = f"{shlex.quote(cand['python'])} -c {_reset_hist_cmd(cand['worker_home'], project, tg, nm, all_tags=all_tags, dur=dur)}"
             rc, out = run(cand, cmd)
             if rc == 0:
                 for ln in reversed((out or "").splitlines()):

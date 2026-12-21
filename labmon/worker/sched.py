@@ -215,8 +215,8 @@ def vram_kinds(r):
     return (["tag_name", "tag"] if r.get("tag") else []) + ["name"]
 
 
-def _vram_tail_done(hist, r):
-    ix = hist_index(hist)
+def _vram_tail_done(hist, r, resets=None):
+    ix = hist_index(hist, resets, dur=True)
     for kind in vram_kinds(r):
         rows = [h for h in ix.rows(_C.hist_key(r, kind)) if h.get("v_back") is not None][-_C.VRAM_REL_HIST:]
         if rows:
@@ -230,9 +230,9 @@ def vram_tail_ok(hist, r):
     return _vram_tail_done(hist, r) is not None
 
 
-def vram_tail_min(hist, r):
+def vram_tail_min(hist, r, resets=None):
     """满足 vram_tail_ok 时的保守纯 CPU 尾段下界（分钟，#920）。"""
-    done = _vram_tail_done(hist, r)
+    done = _vram_tail_done(hist, r, resets)
     if not done:
         return None
     ts = [float(h["v_tail"]) for h in done if _num_ok(h.get("v_tail"))]
@@ -1520,7 +1520,7 @@ def live_cpu_rows(running, cap, cards=()):
 
 
 _IXN = itertools.count(1)   # HistIndex 的编号：缓存键认“换了一份索引”（id 会被复用）
-_HIDX = {}           # 用量历史的索引缓存（hist_index）：{(id(hist), id(resets)): (签名, hist, resets, HistIndex)}
+_HIDX = {}           # 用量历史的索引缓存（hist_index）：{(id(hist), id(resets), 时长): (签名, hist, resets, HistIndex)}
 _HIDX_MAX = 8        # 最多留几份（几台 Worker、fit 各一份历史；多了丢最早的）
 
 
@@ -1666,10 +1666,11 @@ def _hsig(hist):
     return (len(hist), id(hist[0]) if hist else None, id(hist[-1]) if hist else None)
 
 
-def hist_index(hist, resets=None):
+def hist_index(hist, resets=None, *, dur=False):
     """hist（再按 resets 的水印过滤，同 hist_after_reset）的 HistIndex，同一份历史与水印只建一次（#598）。
     hist 是 HistRows（load_hist 的结果）时按它的 log 只把新行（同样按水印过滤）归并进去，整份重建过、落后太多批或水印变了才重建（#612）。"""
-    k = (id(hist), id(resets) if resets else 0)
+    # 无水印时共用原索引。有水印时分开缓存，避免普通重置把时长样本也过滤掉。
+    k = (id(hist), id(resets) if resets else 0, dur and bool(resets))
     c = _HIDX.get(k)
     rsig = _hsig(resets) if resets else None
     rows_v = isinstance(hist, _C.HistRows)
@@ -1681,31 +1682,31 @@ def hist_index(hist, resets=None):
         new = hist.since(ix.v, ix.base)
         if new is not None:
             if new:
-                ix.add(hist_after_reset(new, resets) if resets else new, hist.v)
+                ix.add(hist_after_reset(new, resets, dur=dur) if resets else new, hist.v)
             return ix
     if len(_HIDX) >= _HIDX_MAX:
         _HIDX.pop(next(iter(_HIDX)))
-    ix = HistIndex(hist_after_reset(hist, resets) if resets else hist, *((hist.v, hist.base) if rows_v else (0, None)))
+    ix = HistIndex(hist_after_reset(hist, resets, dur=dur) if resets else hist, *((hist.v, hist.base) if rows_v else (0, None)))
     _HIDX[k] = (sig, hist, resets or None, ix)
     return ix
 
 
-def hist_after_reset(rows, resets):
-    """按历史峰值水印（hist_reset.json，#300/#784）过滤早于匹配水印的记录（estimate 与 cpu_hist_rows 唯一实现）：
+def hist_after_reset(rows, resets, *, dur=False):
+    """按历史水印过滤旧样本，资源读全部规则，时长只读 dur=True 的规则：
     - 匹配口径：rule["project"] == h 的项目（同 hist_key）；
       - 若 rule.get("all_tags") is True（且 tag/name 为空），匹配该项目所有记录（含无 tag 与任意 tag）；
       - 否则若 rule["tag"] 非空则 h.get("tag") == rule["tag"]，若 rule["name"] 非空则 base_name(h.get("name") or "") == rule["name"]
         （未标 all_tags 且 tag 与 name 全空规则跳过）；
     - 记录结束时刻（t1，兼容 e）严格早于任意匹配水印的 t 时过滤；t1 >= t 的新记录保留；
-    - 绝不影响 usage.jsonl、share.use 与 duration。"""
+    - 仅过滤估算输入，不改原始用量行。"""
     if not rows or not resets:
         return rows
-    valid = [
-        r for r in resets
-        if isinstance(r, dict) and r.get("project") and r.get("t") is not None
-        and ((r.get("all_tags") is True and not r.get("tag") and not r.get("name"))
-             or (not r.get("all_tags") and (r.get("tag") or r.get("name"))))
-    ]
+    valid = []
+    for r in resets:
+        if isinstance(r, dict) and r.get("t") is not None and (not dur or r.get("dur") is True):
+            rule = _P.hist_reset_rule(r, r["t"])
+            if rule:
+                valid.append(rule)
     if not valid:
         return rows
     out = []
@@ -2180,9 +2181,9 @@ def ratio_dur(hs, r, e, k, ix, other=False):
     return None
 
 
-def speed_ratio(hist, target_model, src_model):
+def speed_ratio(hist, target_model, src_model, resets=None):
     """跨卡型相对速度比 target/src（#920，委托 HistIndex 缓存）。"""
-    return hist_index(hist).speed_ratio(target_model, src_model)
+    return hist_index(hist, resets, dur=True).speed_ratio(target_model, src_model)
 
 
 def dur_tier(d):
@@ -2206,10 +2207,10 @@ def dur_tier(d):
     return 2
 
 
-def fallback_run_dur(hist, project, host=None, model=None, pol=None):
+def fallback_run_dur(hist, project, host=None, model=None, pol=None, resets=None):
     """推演释放层无估时/无历史在跑任务的分层统计寿命（分钟，#920，不改真准入 run_end）：
     同项目近期中位数（优先同型号）› 同人近期中位数 › 同主机近期中位数 › 全池近期中位数 › FALLBACK_RUN_MIN。"""
-    ix = hist_index(hist)
+    ix = hist_index(hist, resets, dur=True)
     pick = lambda rows: [h["min"] for h in rows if not _C.is_hold(h.get("name")) and (h.get("min") or 0) > 0][-20:]
     if project:
         prows = ix.ok.get(project) or ()
@@ -2236,12 +2237,12 @@ def fallback_run_dur(hist, project, host=None, model=None, pol=None):
     return float(statistics.median(am)) if am else float(_C.FALLBACK_RUN_MIN)
 
 
-def fallback_run_end(j, now, hist, host=None, model=None, pol=None, sus=0.0):
+def fallback_run_end(j, now, hist, host=None, model=None, pol=None, sus=0.0, resets=None):
     """推演释放层为非占位、t1 is None 在跑任务计算统计释放时刻（#920）：
     未超统计寿命取 t0 + sus + 寿命，已超时复用 pure.overrun_left 外推；占位任务返回 None。"""
     if not isinstance(j, dict) or j.get("hold") or _C.is_hold(j.get("name")):
         return None
-    d_min = fallback_run_dur(hist, j.get("project"), host=host, model=model, pol=pol)
+    d_min = fallback_run_dur(hist, j.get("project"), host=host, model=model, pol=pol, resets=resets)
     t0 = j.get("t0")
     if not _num_ok(t0):
         return now + d_min * 60.0
@@ -2252,7 +2253,7 @@ def fallback_run_end(j, now, hist, host=None, model=None, pol=None, sus=0.0):
     return now + _C.overrun_left(max(0.0, now - float(t0) - sus_v))
 
 
-def duration(hist, r, model=None, k=1, run=None, deps=None, host=None):
+def duration(hist, r, model=None, k=1, run=None, deps=None, host=None, resets=None):
     """任务要跑多久（分钟，中间值）：看板的预计时间与截止前的准入共用这一处。r 是请求（项目、名字、est_min，有的再带 tag、清单 root + queue）。依次看：
     - 同型号的同类（项目 + 去掉种子编号的名字）跑成功过的（same_dur）；
     - 同型号（含全池汇聚）同类在跑按日志进度估的总时长（run）；
@@ -2263,7 +2264,7 @@ def duration(hist, r, model=None, k=1, run=None, deps=None, host=None):
     cls, proj, e = _C.base_name(r["name"]), r["project"], r.get("est_min")
     if _C.is_hold(r["name"]):
         return _est_dur(cls, e, _C.DUR_MARGIN) if e else None
-    ix = hist_index(hist)
+    ix = hist_index(hist, resets, dur=True)
     if deps is not None:
         deps.add(("cls", proj, cls))
     d = same_dur(ix.cls(proj, cls, model), r, e, k, model=model, host=host)
@@ -2568,6 +2569,7 @@ def override_reason(overrides, r, now, kinds, dur=(None, None), block=None, fore
 
 
 class SchedMixin(_C.WorkerHomeMixin):
+    host: str
     ovr: list
 
     def local_cards(self):
@@ -2872,6 +2874,13 @@ class SchedMixin(_C.WorkerHomeMixin):
         """这台的 GPU 型号（时长只认同型号的记录）；看不到卡为 None。"""
         return _P.gpu_model(self.info)
 
+    def _dur_info(self, r, k, *, for_share=False):
+        """在跑与单元估时。公平份额对在跑任务的预记始终取完整历史。"""
+        if r.get("kind", "queue") == "queue":
+            return (self.dur_k(r, for_share=True) if for_share else self.dur_k(r))(k)
+        return duration(self.hist, r, self.model(), k, host=self.host,
+                        resets=None if for_share else getattr(self, "hist_resets", None))
+
     def req_dur(self, r, k=None, src=False, cut=False):
         """请求或运行中任务的预计时长（分钟，duration；估不出为 None）：清单任务取 queue_durs 算好的（按 k_now），单元现算（k 为 1）；
         给了 k（同卡并行数，运行中任务自己的 k_of）时按它挑同类记录，清单任务经 dur_k（与推演同一个缓存）。
@@ -2884,12 +2893,10 @@ class SchedMixin(_C.WorkerHomeMixin):
         if k is None and r.get("gang") and r.get("kind", "queue") == "queue":
             d = self.gang_dur(r, f)
             return (d, "成组 %s 里最长的成员" % r["gang"]) if src else d
-        if r.get("kind", "queue") != "queue":
-            d = duration(self.hist, r, self.model(), 1 if k is None else k, host=self.host)
-        elif k is None:
+        if k is None and r.get("kind", "queue") == "queue":
             d = self.durs.get(_C.lane_key(r), {}).get(r["name"])
         else:
-            d = self.dur_k(r)(k)
+            d = self._dur_info(r, 1 if k is None else k)
         why = cut_source(d) if cut else d and d.get("src")
         d = d and d[f]
         if _C.is_hold(r["name"]) and r.get("project") and _DP.dep_keys(r):
@@ -2934,7 +2941,7 @@ class SchedMixin(_C.WorkerHomeMixin):
         live_sig = tuple(sorted((x.get("project") or "", x.get("tag") or "", _C.base_name(x["name"]), x["give"], cpu_from_peak(x["cores_peak"])) for x in live))
         # 历史只认本机排队行与在跑任务用到的那几组（上一次算时记下的 durs_dep）有没有新行（#612）：别的项目、别的同类跑完一行不重算、不触发重推
         rs = getattr(self, "hist_resets", None)
-        ixd, ixe = hist_index(self.hist), hist_index(self.hist, rs)
+        ixd, ixe = hist_index(self.hist, rs, dur=True), hist_index(self.hist, rs)
         dd, de = self.durs_dep
         key = ((ixd.uid, ixd.ver(dd), ixe.uid, ixe.ver(de)), self.model(), tuple(sorted((k, c[0]) for k, c in lists.items())), kn,
                tuple(sorted((k, tuple(v)) for k, v in runs.items())), tuple(sorted((k, self.running[k]["name"], c) for k, c in rk.items())), live_sig)
@@ -2999,16 +3006,17 @@ class SchedMixin(_C.WorkerHomeMixin):
                         out.setdefault((j.get("project"), _C.base_name(j["name"])), []).append((j["name"], m, pm) if with_model else (j["name"], m))
         return out
 
-    def dur_k(self, r, deps=None):
+    def dur_k(self, r, deps=None, *, for_share=False):
         """清单里一个任务在同卡有 k 条 labmon 任务（含自己）时的预计时长，支持按目标机型号 model 查表（#920）。"""
         q = r.get("q") or {}
         x = {"name": r["name"], "project": r.get("project"), "est_min": r.get("est_min"), "tag": r.get("tag"),
              "ngpu": r.get("ngpu", 1), "root": r.get("root") or q.get("root"), "queue": r.get("queue") or q.get("jobs")}
         bn = _C.base_name(x["name"])
         run = [(m, rm) for n, m, rm in self.run_tot(with_model=True).get((x["project"], bn), []) if n != x["name"]]
-        ck = (x["project"], x["name"], x["est_min"], x["tag"], x["ngpu"], x["root"], x["queue"], tuple(run))
-
-        ix = hist_index(self.hist)
+        rs = None if for_share else getattr(self, "hist_resets", None)
+        # 在跑预记与推演会交替查同一行，分开存放完整历史和水印后的结果。
+        ck = (x["project"], x["name"], x["est_min"], x["tag"], x["ngpu"], x["root"], x["queue"], tuple(run), bool(rs))
+        ix = hist_index(self.hist, rs, dur=True)
 
         def f(k, model=None):
             k = conc_key(k)
@@ -3017,7 +3025,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             c = self.durk.get(ck + (k, m_eff, h_eff))
             if c is None or c[0] != ix.uid or ix.ver(c[1]) != c[2]:   # 用到的组有了新行才重算（#612）
                 dp = set()
-                d = duration(self.hist, x, m_eff, k, run, deps=dp, host=h_eff)
+                d = duration(self.hist, x, m_eff, k, run, deps=dp, host=h_eff, resets=rs)
                 c = self.durk[ck + (k, m_eff, h_eff)] = (ix.uid, dp, ix.ver(dp), d)
             if deps is not None:
                 deps.update(c[1])
@@ -3050,17 +3058,17 @@ class SchedMixin(_C.WorkerHomeMixin):
     def _gpu_ok(self, j, di):
         return _C.mixed_gpu_clamp_ok(self.info.get("gpus"), j.get("gpus"), j.get("ngpu"), di.get("hist_gpu"), bool(di.get("hist_cpu")))
 
-    def run_end(self, j, now):
+    def run_end(self, j, now, *, for_share=False):
         """运行中任务的预计结束：优先看板 eta.json（未标 verified 时经 pure.clamp_progress_eta 按同类稳定历史兜底夹逼，#980），否则开始+挂起+估时。"""
         hold = _C.is_hold(j["name"])
         ek = "%s|%s" % (j.get("project"), j["name"])
         e = None if hold else self.eta.get(ek)
         k_val = self.k_of(j)
-        d = self.req_dur(j, k_val)
+        di = None if hold else self._dur_info(j, k_val, for_share=for_share)
+        d = self.req_dur(j, k_val) if hold else di and di["min"]
         sus = _M.job_sus(j, now)
         if e and self.eta_t >= j["t0"]:
             if ek not in (getattr(self, "eta_verified", None) or ()) and e > now:
-                di = self.dur_k(j)(k_val) if j.get("kind", "queue") == "queue" else duration(self.hist, j, self.model(), k_val, host=self.host)
                 if di and di.get("same") and (di.get("hist_n") or 0) >= _C.SKEW_MIN_SAMPLES and self._gpu_ok(j, di):
                     cr, hit = _C.clamp_progress_eta(max(0.0, now - j["t0"] - sus), e - now, di["min"] * 60.0, (di.get("hist_max") or di["min"]) * 60.0, di["hist_n"])
                     if hit:
@@ -3332,7 +3340,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             if _C.is_hold(j["name"]):
                 continue
             cards = shares[id(j)]
-            end = self.run_end(j, now)
+            end = self.run_end(j, now, for_share=True)
             if end is None:
                 end = now + _C.DEFAULT_CHARGE_MIN * 60.0 if cards > 0 else now
             out.append(run_row(j, cards, round(end), now))
@@ -3496,7 +3504,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             if j.get("io_sus") or _C.is_hold(j["name"]):
                 continue
             d = duration(self.hist, {"name": j["name"], "project": j.get("project"), "est_min": j.get("est_min"), "kind": j.get("kind", "queue")}, self.model(),
-                         self.k_of(j))          # 按它自己的同卡并行数比：挤着跑的不和单跑的记录比（#86）
+                         self.k_of(j), resets=getattr(self, "hist_resets", None))  # 按它自己的同卡并行数比：挤着跑的不和单跑的记录比（#86）
             if not d or not d["same"] or now - j["t0"] < _C.SLOW_RATIO * d["min"] * 60:
                 continue
             j["io_sus"] = round(now)

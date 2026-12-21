@@ -4441,7 +4441,7 @@ class ForecastMixin:
                 lk = (r.get("q") or {}).get("key") or r.get("key")
                 d_j = (getattr(self, "durs", None) or {}).get(lk, {}).get(r["name"])
             else:
-                d_j = _S.duration(getattr(self, "hist", ()), r, self.model(), 1)
+                d_j = _S.duration(getattr(self, "hist", ()), r, self.model(), 1, resets=getattr(self, "hist_resets", None))
             cr = _S.dur_c_ref(d_j)
         return dict(self.job_spec(r["name"], r, r["est"], r["dur"], cut=r.get("cut"), c_ref=cr if cr is not None else 1.0), key=r["key"], project=r["project"],
                     **({"shared": r["q"]["shared"]} if (r.get("q") or {}).get("shared") else {}),
@@ -4478,7 +4478,7 @@ class ForecastMixin:
             return False, None
         vb = getattr(self, "vback_keys", ()) or ()
         vok = not any(_C.hist_key(r, fk) in vb for fk in _S.vram_kinds(r)) and _S.vram_tail_ok(self.hist, r)
-        return vok, (_S.vram_tail_min(self.hist, r) if vok else None)
+        return vok, (_S.vram_tail_min(self.hist, r, resets=getattr(self, "hist_resets", None)) if vok else None)
 
     def _sim_base(self, base, now, pol, resume=None):
         """构造推演释放层快照副本（补 est_t1 与稳态回收事件，零改 base['jobs'] 真准入契约，#920）。"""
@@ -4487,7 +4487,7 @@ class ForecastMixin:
             yj, jraw = dict(y), self.running.get(y["key"]) or y
             if not yj.get("hold") and not _C.is_hold(yj.get("name")):
                 if yj.get("t1") is None:
-                    et = _S.fallback_run_end(yj, now, self.hist, host=self.host, model=mod, pol=pol, sus=_M.job_sus(jraw, now))
+                    et = _S.fallback_run_end(yj, now, self.hist, host=self.host, model=mod, pol=pol, sus=_M.job_sus(jraw, now), resets=getattr(self, "hist_resets", None))
                     if et is not None:
                         yj["est_t1"], yj["est_end"] = et, True
                 vok, tmin = self._vtail_info(yj)
@@ -4502,7 +4502,7 @@ class ForecastMixin:
                     if jraw.get("kind", "queue") == "queue":
                         yj["durk"] = self.dur_k(jraw)
                     else:
-                        cr_sl = _ps_cr_of(lambda kk: _S.duration(self.hist, jraw, mod, kk), None, mod, {})
+                        cr_sl = _ps_cr_of(lambda kk: _S.duration(self.hist, jraw, mod, kk, resets=getattr(self, "hist_resets", None)), None, mod, {})
                         if cr_sl is not None:
                             yj["_ps_cr"] = cr_sl
             sjobs.append(yj)
@@ -4519,7 +4519,7 @@ class ForecastMixin:
         pm = v.get("model") or _P.gpu_model((self.peer_st.get(h) or {}).get("info") or {})
         for idx, r in _P.decode_room_jobs(v.get("jobs"), nrun):
             if r["t1"] is None and not r["hold"]:
-                t_est = _S.fallback_run_end(r, now, self.hist, host=h, model=pm, pol=pol)
+                t_est = _S.fallback_run_end(r, now, self.hist, host=h, model=pm, pol=pol, resets=getattr(self, "hist_resets", None))
                 if t_est is not None:
                     et[str(idx)] = int(round(t_est))
         if not et:
@@ -4959,7 +4959,7 @@ class ForecastMixin:
                                 pend_c = cand_et[0]
                             if pend_c is None:
                                 pm = pr_rm.get("model") or _P.gpu_model(peer_info)
-                                pend_c = _S.fallback_run_end(pj, now, self.hist, host=c[3], model=pm, pol=pol)
+                                pend_c = _S.fallback_run_end(pj, now, self.hist, host=c[3], model=pm, pol=pol, resets=getattr(self, "hist_resets", None))
                             if pend_c is not None:
                                 est_c = True
             ext.append((q["project"], c[0], pend_c, ec, est_c) if est_c else ((q["project"], c[0], pend_c) if ec is None else (q["project"], c[0], pend_c, ec)))
