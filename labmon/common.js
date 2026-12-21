@@ -455,9 +455,32 @@ const isMemberHost = h => hostCaps(h).source === "member";
 /** @type {{k: string, label: string, desc: string}[]} */
 const FEATURE_META = /*__PY:feature_meta__*/[];
 const FEATURE_META_MAP = Object.fromEntries(FEATURE_META.map(x => [x.k, x]));
+/** @param {string} key @param {string} [lang] @returns {boolean} */
+function hasI18nKey(key, lang) {
+  if (typeof key !== "string") return false;
+  const dot = key.indexOf(".");
+  if (dot <= 0 || dot >= key.length - 1) return false;
+  const ns = key.slice(0, dot);
+  const name = key.slice(dot + 1);
+  if (!LANG_NS_RE.test(ns) || !I18N) return false;
+  const cur = lang === "en" || lang === "zh-CN" ? lang : langResolved();
+  return !!((typeof I18N[cur]?.[ns]?.[name] === "string" && I18N[cur][ns][name])
+    || (typeof I18N["zh-CN"]?.[ns]?.[name] === "string" && I18N["zh-CN"][ns][name]));
+}
+/** @param {{k: string, label: string, desc: string}} m */
+function featureMetaLocal(m) {
+  if (!m) return {k: "", label: "", desc: ""};
+  const lk = "common.feat_" + m.k + "_label";
+  const dk = "common.feat_" + m.k + "_desc";
+  return {
+    ...m,
+    label: hasI18nKey(lk) ? t(lk) : (m.label || m.k),
+    desc: hasI18nKey(dk) ? t(dk) : (m.desc || ""),
+  };
+}
 /** @param {Pick<HostEntry, "unsupported">} h @param {string} feature */
 function hostSupports(h, feature) {
-  const meta = FEATURE_META_MAP[feature] || {k: feature, label: feature, desc: ""};
+  const meta = featureMetaLocal(FEATURE_META_MAP[feature] || {k: feature, label: feature, desc: ""});
   const un = h && typeof h === "object" && h.unsupported && typeof h.unsupported === "object" ? h.unsupported : null;
   if (un && Object.prototype.hasOwnProperty.call(un, feature)) {
     return {ok: false, why: String(un[feature] || t("common.feat_unsupported", {label: meta.label})), label: meta.label, desc: meta.desc};
@@ -466,7 +489,8 @@ function hostSupports(h, feature) {
 }
 function hostFeatures(h) {
   const un = h && typeof h === "object" && h.unsupported && typeof h.unsupported === "object" ? h.unsupported : {};
-  return FEATURE_META.map(m => {
+  return FEATURE_META.map(raw => {
+    const m = featureMetaLocal(raw);
     const no = Object.prototype.hasOwnProperty.call(un, m.k);
     return {key: m.k, label: m.label, desc: m.desc, ok: !no, why: no ? String(un[m.k] || t("common.feat_unsupported", {label: m.label})) : ""};
   });
@@ -2829,7 +2853,13 @@ const REPORT_KIND_KEYS = {bug: ["common.rep_bug", "bad"], friction: ["common.rep
 const REPORT_TRIAGE_DEF = /*__PY:report_triage__*/null;
 const REPORT_TRIAGE_META = Object.fromEntries((REPORT_TRIAGE_DEF?.statuses || []).map(([k, lab, tone]) => [k, [lab, tone]]));
 const reportKindMeta = k => { const m = REPORT_KIND_KEYS[k]; return m ? [t(m[0]), m[1]] : null; };
-const reportTriageMeta = st => REPORT_TRIAGE_META[st] || null;
+const reportTriageLabel = st => {
+  const k = "common.rt_" + st;
+  return hasI18nKey(k) ? t(k) : (REPORT_TRIAGE_META[st]?.[0] || st || "");
+};
+const reportTriagePendingLabel = () => hasI18nKey("common.rt_pending") ? t("common.rt_pending") : (REPORT_TRIAGE_DEF?.pending || "");
+const reportTriageEntries = () => (REPORT_TRIAGE_DEF?.statuses || []).map(([k, , tone]) => [k, reportTriageLabel(k), tone]);
+const reportTriageMeta = st => { const m = REPORT_TRIAGE_META[st]; return m ? [reportTriageLabel(st), m[1]] : null; };
 const reportKindBadge = k => { const m = reportKindMeta(k); return m ? `<span class="badge b-${m[1]}">${esc(m[0])}</span>` : ""; };
 // 推送类别与投递结果（#812，唯一实现）：类别元数据只在 push.ALL_CATS 定义，出页面时由 collect._py_consts 注入；
 // 设置页开关、记录页「推送」分类与 #/me/push 最近 5 条推送共用同一份中文映射与色标口径
@@ -2874,10 +2904,71 @@ function waitCapsules(w, {anon = false} = {}) {
   }
   return out.join("");
 }
-const pushCatLabel = id => PUSH_CAT_MAP[id]?.label || id || t("common.push_uncat");
+const pushCatLabel = (id, fallback = "") => {
+  if (!id) return t("common.push_uncat");
+  const k = "common.pcat_" + id + "_label";
+  return hasI18nKey(k) ? t(k) : (fallback || PUSH_CAT_MAP[id]?.label || id);
+};
+const pushCatDesc = (id, fallback = "") => {
+  if (!id) return "";
+  const k = "common.pcat_" + id + "_desc";
+  return hasI18nKey(k) ? t(k) : (fallback || PUSH_CAT_MAP[id]?.desc || "");
+};
+const pushCatLocal = c => c ? {...c, label: pushCatLabel(c.id, c.label || ""), desc: pushCatDesc(c.id, c.desc || "")} : c;
 const pushCatsFor = (isAdmin, {includeExtra = false} = {}) =>
-  (PUSH_CATS_DEF || []).filter(c => (isAdmin || !c.admin) && (includeExtra || c.configurable));
+  (PUSH_CATS_DEF || []).filter(c => (isAdmin || !c.admin) && (includeExtra || c.configurable)).map(pushCatLocal);
 const pushCatBadge = id => `<span class="badge b-ncat" data-ncat="${esc(id || "")}">${esc(pushCatLabel(id))}</span>`;
+/** @param {any} P @returns {string} */
+function pushTargetText(P) {
+  if (!P || !P.set) return "";
+  const m = P.target_meta;
+  if (m && typeof m === "object" && (m.kind === "bark" || m.kind === "ntfy")) {
+    const srv = String(m.server || "").trim();
+    if (m.kind === "bark") {
+      const enc = t(m.encrypted ? "common.ptarget_enc_on" : "common.ptarget_enc_off");
+      return t("common.ptarget_bark", {server: srv, key_preview: m.key_preview || "—", enc});
+    }
+    const tok = m.has_token ? t("common.ptarget_tok_on") : "";
+    return t("common.ptarget_ntfy", {server: srv, topic_preview: m.topic_preview || "—", tok});
+  }
+  return String(P.target || "");
+}
+/** @param {string} k @returns {[string, string, string]} */
+function eventKindMeta(k) {
+  const base = (typeof D !== "undefined" && D?.event_kinds?.[k]) || [k, "mute", "queue"];
+  const dk = "common.evk_" + k;
+  return hasI18nKey(dk) ? [t(dk), base[1], base[2]] : base;
+}
+/** @param {string} k @param {string} [fallback] @returns {string} */
+function eventCatLabel(k, fallback = "") {
+  const dk = "common.ecat_" + k;
+  return hasI18nKey(dk) ? t(dk) : (fallback || (typeof D !== "undefined" && D?.event_cats?.find?.(x => x[0] === k)?.[1]) || k);
+}
+/** @param {string} k @param {string} [fallback] @returns {string} */
+function fleetOpLabel(k, fallback = "") {
+  const dk = "common.fop_" + k;
+  return hasI18nKey(dk) ? t(dk) : (fallback || k || "");
+}
+/** @param {string} name @param {Record<string, string>} [names] @returns {string} */
+function fleetOpLabelByName(name, names) {
+  const raw = String(name || "").trim();
+  if (!raw) return "";
+  if (hasI18nKey("common.fop_" + raw)) return t("common.fop_" + raw);
+  const zh = I18N?.["zh-CN"]?.common;
+  if (zh) {
+    for (const key of Object.keys(zh)) {
+      if (key.startsWith("fop_") && zh[key] === raw) {
+        return fleetOpLabel(key.slice(4), raw);
+      }
+    }
+  }
+  if (names) {
+    for (const [k, v] of Object.entries(names)) {
+      if (v === raw) return fleetOpLabel(k, raw);
+    }
+  }
+  return raw;
+}
 const NOTIFY_CHAN_LABEL = {bark: "Bark", ntfy: "ntfy"};
 const notifyResLabel = k => (k === "sent" || k === "suppressed" || k === "failed") ? t("common.nres_" + k) : String(k || "");
 const notifyResEntries = () => ["sent", "suppressed", "failed"].map(k => [k, t("common.nres_" + k)]);
@@ -2893,9 +2984,39 @@ function notifyResultMeta(e) {
   }
   return [t("common.nres_failed"), "bad"];
 }
+function notifySummaryText(e) {
+  const [resLab] = notifyResultMeta(e);
+  const by = e?.by_user || e?.by || "";
+  const to = e?.to || "";
+  if (e?.kind === "session_notify") {
+    if (by && to && by !== to) return t("common.nsum_sess_pair", {res: resLab, by, to});
+    if (to) return t("common.nsum_sess_to", {res: resLab, to});
+    return t("common.nsum_sess", {res: resLab});
+  }
+  const cat = pushCatLabel(notifyCategoryOf(e));
+  return to ? t("common.nsum_sys_to", {cat, res: resLab, to}) : t("common.nsum_sys", {cat, res: resLab});
+}
+function notifyReasonText(e) {
+  const rawCode = e?.reason_code || (e?.code === "muted" ? "cat_disabled" : e?.code === "no_push" ? "no_push" : e?.code || "");
+  if (langResolved() !== "en" && (e?.reason || e?.error)) return String(e.reason || e.error);
+  if (rawCode === "cat_disabled" || rawCode === "muted") {
+    const rcat = e?.reason_cat || notifyCategoryOf(e);
+    return rcat ? t("common.nwhy_cat_disabled", {cat: pushCatLabel(rcat)}) : t("common.nwhy_muted");
+  }
+  if (rawCode === "no_push") return t("common.nwhy_no_push");
+  if (rawCode === "cooldown") return t("common.nwhy_cooldown");
+  if (rawCode === "quota_day") return t("common.nwhy_quota_day");
+  if (rawCode === "disabled") return t("common.nwhy_sess_disabled");
+  if (rawCode === "project_not_allowed") {
+    return e?.project ? t("common.nwhy_proj_denied", {project: e.project}) : t("common.nwhy_proj_denied_gen");
+  }
+  if (rawCode === "outside_window") return t("common.nwhy_outside_window");
+  if (rawCode === "send_failed") return String(e?.error || t("common.nwhy_send_failed"));
+  return String(e?.reason || e?.error || "");
+}
 function reportTriageHtml(tr, {showPending = false} = {}) {
   const m = tr && reportTriageMeta(tr.status);
-  if (!m) return showPending ? `<span class="badge b-mute">${esc(REPORT_TRIAGE_DEF?.pending || "")}</span>` : "";
+  if (!m) return showPending ? `<span class="badge b-mute">${esc(reportTriagePendingLabel())}</span>` : "";
   const who = [tr.by ? esc(tr.by) : "", tr.t ? ts(tr.t) : ""].filter(Boolean).join(" · ");
   return `<span class="badge b-${m[1]}">${esc(m[0])}</span>`
     + (tr.issue != null ? `<span class="rr-ti">#${esc(tr.issue)}</span>` : "")
@@ -5285,6 +5406,7 @@ let LANG_ON_CHANGE = null;
 /** @type {{btn: HTMLElement, variant: "side" | "more" | "login"} | null} */
 let LANG_POP = null;
 let LANG_INITED = false;
+let LANG_DETECTED_SYNCED = "";
 
 /**
  * @param {unknown} raw
@@ -5543,6 +5665,29 @@ function langPopToggle(btn) {
   langPopOpen(btn);
 }
 
+function langMeApiUrl() {
+  const p = location.pathname || "";
+  const m = /(?:^|\/)(p\/[^/]+\/)(?:index\.html)?$/.exec(p);
+  return (m ? "../../" : "") + "api/me/lang";
+}
+
+/** @param {boolean} [force] */
+function langSyncDetected(force = false) {
+  if (!LIVE || typeof ME === "undefined" || !ME || ME.via !== "session") return;
+  if (ME.lang !== "auto") return;
+  const eff = langResolved("auto");
+  if (eff !== "zh-CN" && eff !== "en") return;
+  if (ME.detected_lang === eff) { LANG_DETECTED_SYNCED = eff; return; }
+  if (!force && LANG_DETECTED_SYNCED === eff) return;
+  LANG_DETECTED_SYNCED = eff;
+  postJSON(langMeApiUrl(), {detected_lang: eff}).then(r => {
+    if (!r?.ok) { if (LANG_DETECTED_SYNCED === eff) LANG_DETECTED_SYNCED = ""; return; }
+    if (typeof ME !== "undefined" && ME && ME.lang === "auto") ME.detected_lang = eff;
+  }).catch(() => {
+    if (LANG_DETECTED_SYNCED === eff) LANG_DETECTED_SYNCED = "";
+  });
+}
+
 /**
  * @param {unknown} pref
  * @returns {"zh-CN" | "en"}
@@ -5558,16 +5703,21 @@ function setLangPref(pref) {
   langSyncDom();
   langSyncBtns();
   if (LIVE && typeof ME !== "undefined" && ME && ME.via === "session") {
-    const p = location.pathname || "";
-    const m = /(?:^|\/)(p\/[^/]+\/)(?:index\.html)?$/.exec(p);
-    const url = (m ? "../../" : "") + "api/me/lang";
-    postJSON(url, {lang: next}).then(async r => {
-      if (!r?.ok) return;
-      const body = await r.json().catch(() => null);
-      if (langPref() === next && (body?.resolved_lang === "zh-CN" || body?.resolved_lang === "en") && ME) {
-        ME.resolved_lang = body.resolved_lang;
+    const payload = next === "auto" ? {lang: next, detected_lang: eff} : {lang: next};
+    if (next === "auto") LANG_DETECTED_SYNCED = eff;
+    postJSON(langMeApiUrl(), payload).then(async r => {
+      if (!r?.ok) {
+        if (next === "auto" && LANG_DETECTED_SYNCED === eff) LANG_DETECTED_SYNCED = "";
+        return;
       }
-    }).catch(() => {});
+      const body = await r.json().catch(() => null);
+      if (langPref() === next && ME) {
+        if (body?.resolved_lang === "zh-CN" || body?.resolved_lang === "en") ME.resolved_lang = body.resolved_lang;
+        if (next === "auto") ME.detected_lang = eff;
+      }
+    }).catch(() => {
+      if (next === "auto" && LANG_DETECTED_SYNCED === eff) LANG_DETECTED_SYNCED = "";
+    });
   }
   if (typeof themeSyncUi === "function") themeSyncUi();
   LANG_ON_CHANGE?.(next, eff);
@@ -5581,6 +5731,17 @@ function langInit() {
     if (LANG_STO.get(LANG_STORAGE_KEY, null) !== ME.lang) LANG_STO.set(LANG_STORAGE_KEY, ME.lang);
   }
   langSyncDom();
+  langSyncDetected();
+  window.addEventListener("languagechange", () => {
+    if (langPref() !== "auto") return;
+    const eff = langResolved("auto");
+    if (typeof ME !== "undefined" && ME && typeof ME === "object") ME.resolved_lang = eff;
+    langSyncDom();
+    langSyncBtns();
+    langSyncDetected();
+    if (typeof themeSyncUi === "function") themeSyncUi();
+    LANG_ON_CHANGE?.("auto", eff);
+  });
   window.addEventListener("storage", e => {
     if (!e || (e.key !== null && e.key !== LANG_STORAGE_KEY)) return;
     const synced = langNormPref(LANG_STO.get(LANG_STORAGE_KEY, "auto"));

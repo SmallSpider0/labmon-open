@@ -46,13 +46,59 @@ class LanguageTest(SmallTest):
             self.assertEqual(set(domains), {"common", "auth", "member", "disk", "colab", "onboard", "admin", "help"})
             self.assertTrue({"notify", "errors", "cli"}.isdisjoint(domains))
         data = {"Alice": {"lang": "en", "role": "user"}, "old": {}, "auto": {"lang": "auto"},
+                "det_en": {"lang": "auto", "detected_lang": "en"},
+                "det_zh": {"lang": "auto", "detected_lang": "zh-CN"},
+                "det_bad": {"lang": "auto", "detected_lang": "fr"},
+                "cn_det": {"lang": "zh-CN", "detected_lang": "en"},
                 "bad": {"lang": ["en"]}, "cn": {"lang": "zh-CN"}}
-        names = ["aLiCe", "old", "auto", "bad", "cn", "missing"]
+        names = ["aLiCe", "old", "auto", "det_en", "det_zh", "det_bad", "cn_det", "bad", "cn", "missing"]
         with mock.patch.object(users, "_read", return_value={"users": data}) as read, \
                 mock.patch.dict(os.environ, {"LANG": "en_US", "LC_ALL": "en_GB", "LABMON_LANG": "en"}):
-            self.assertEqual(users.notify_langs(names), {"aLiCe": "en", **dict.fromkeys(names[1:], "zh-CN")})
+            self.assertEqual(users.notify_langs(names), {
+                "aLiCe": "en", "det_en": "en",
+                **{k: "zh-CN" for k in ("old", "auto", "det_zh", "det_bad", "cn_det", "bad", "cn", "missing")},
+            })
             read.assert_called_once_with()
             self.assertEqual(users.account("alice"), {"name": "Alice", "role": "user"})
+
+    def test_localize_response_ok_msg_and_passthrough(self):
+        self.assertEqual(i18n.localize_response(200, {"msg": "已退出"}, "en"), {"msg": "Signed out."})
+        self.assertEqual(i18n.localize_response(200, {"msg": "已退出"}, "zh-CN"), {"msg": "已退出"})
+        tok_msg = "建好了令牌「CLI (dev host)」：原文只显示这一次，现在复制"
+        self.assertEqual(
+            i18n.localize_response(200, {"msg": tok_msg, "name": "已退出"}, "en"),
+            {"msg": 'Created token "CLI (dev host)". Copy it now; it will not be shown again.', "name": "已退出"},
+        )
+        self.assertEqual(
+            i18n.localize_response(200, {"msg": "推上来了 p1：没有改动"}, "en"),
+            {"msg": "Pushed p1: no changes."},
+        )
+        self.assertEqual(
+            i18n.localize_response(200, {"msg": "管理员（boss） 12-01 10:00：请检查日志"}, "en"),
+            {"msg": "管理员（boss） 12-01 10:00：请检查日志"},
+        )
+        notice = i18n.Notice(
+            "存好了：推到 Bark https://api.day.app，设备 key abc…yz，推送加密；点「测试推送」看手机收不收得到",
+            "errors.ok_push_saved",
+            {"target": i18n.Notice(
+                "Bark https://api.day.app，设备 key abc…yz，推送加密",
+                "errors.ok_target_bark",
+                {"server": "https://api.day.app", "key_preview": "abc…yz",
+                 "enc": i18n.Notice("，推送加密", "errors.ok_target_enc_on")},
+            )},
+        )
+        self.assertEqual(
+            i18n.localize_response(200, {"msg": notice}, "en"),
+            {"msg": "Saved: sending to Bark https://api.day.app, device key abc…yz, encrypted. Use Test push to verify delivery."},
+        )
+        self.assertEqual(
+            i18n.localize_response(400, {"error": "请只提交 lang 或 detected_lang 字段"}, "en"),
+            {"error": "Submit only the lang or detected_lang field."},
+        )
+        self.assertEqual(
+            i18n.localize_response(400, {"error": "detected_lang 只接受 zh-CN、en"}, "en"),
+            {"error": "detected_lang must be zh-CN or en."},
+        )
 
     def test_render_and_cache(self):
         self.assertEqual(i18n.t("auth.password_short", "en", min=8), "Use at least 8 characters.")
@@ -135,7 +181,40 @@ class LanguageAccountTest(MediumTest):
             self.request({"lang": value}, 400)
         self.request({}, 400)
         self.request({"name": "boss", "lang": "en"}, 400)
+        for bad_det in ("", "EN", "en-US", "fr", None, True, 0, []):
+            err = self.request({"detected_lang": bad_det}, 400)
+            self.assertEqual(err["error"], "detected_lang must be zh-CN or en.")
         self.assertEqual(self.request()["lang"], "auto")
+        self.assertIsNone(self.request()["detected_lang"])
+
+    def test_detected_lang_sync_and_me_field(self):
+        self.assertIsNone(self.request()["detected_lang"])
+        fields = self.request({"detected_lang": "en"})
+        self.assertEqual(fields, {"lang": "auto", "resolved_lang": "en"})
+        me = self.request()
+        self.assertEqual((me["lang"], me["detected_lang"]), ("auto", "en"))
+        self.assertEqual(users.notify_langs(["member"])["member"], "en")
+        self.request({"lang": "zh-CN"})
+        me = self.request()
+        self.assertEqual((me["lang"], me["detected_lang"]), ("zh-CN", "en"))
+        self.assertEqual(users.notify_langs(["member"])["member"], "zh-CN")
+        self.request({"lang": "auto", "detected_lang": "zh-CN"})
+        me = self.request()
+        self.assertEqual((me["lang"], me["detected_lang"]), ("auto", "zh-CN"))
+        self.assertEqual(users.notify_langs(["member"])["member"], "zh-CN")
+
+    def test_http_200_write_msg_localized_in_english(self):
+        status, _, raw = fixtures.memory_request(
+            "/api/tokens/add", None, headers=self.headers, body={"name": "CLI (lab-box)", "scopes": ["project"]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            json.loads(raw)["msg"],
+            'Created token "CLI (lab-box)". Copy it now; it will not be shown again.',
+        )
+        status, _, raw = fixtures.memory_request("/api/push", None, headers=self.headers, body={"push": None})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["msg"], "Push notifications removed. You will no longer receive dashboard alerts.")
 
     def test_standby_and_revocation(self):
         lease.set_marker(False, "测试备用节点")

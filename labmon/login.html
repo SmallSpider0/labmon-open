@@ -131,7 +131,9 @@ const field = (id, lab, attrs) => `<label for="${id}">${esc(lab)}</label><input 
 const entryLabel = () => {
   const stdLan = I18N?.["zh-CN"]?.auth?.entry_lan;
   const stdPub = I18N?.["zh-CN"]?.auth?.entry_public;
-  if (!D.entry_name || D.entry_name === stdLan || D.entry_name === stdPub) {
+  const stdLanEn = I18N?.en?.auth?.entry_lan;
+  const stdPubEn = I18N?.en?.auth?.entry_public;
+  if (!D.entry_name || D.entry_name === stdLan || D.entry_name === stdPub || D.entry_name === stdLanEn || D.entry_name === stdPubEn) {
     return t(D.entry === "public" ? "auth.entry_public" : "auth.entry_lan");
   }
   return D.entry_name;

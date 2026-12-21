@@ -107,20 +107,34 @@ def _receipt(sent: _Receipt | None, names: list[str]) -> None:
 _Rendered = tuple[tuple[str, str], ...]
 
 
-def standby_notice(key: str, **params: object) -> i18n.Notice:
-    """主备切换推送、页面横幅与写请求拒绝共用同一条租约消息。"""
-    name = "errors." + key
+def _error_notice(msg_key: str, **params: object) -> i18n.Notice:
+    name = "errors." + msg_key
     return i18n.Notice(i18n.t(name, "zh-CN", **params), name, params)
 
 
+def _push_target_notice(conf: P.PushConfig) -> i18n.Notice:
+    """复用 push.target_meta 生成可延迟翻译的打码推送目标描述，保持 push.py 纯标准库。"""
+    m = P.target_meta(conf)
+    if m["kind"] == "bark":
+        enc = _error_notice("ok_target_enc_on" if m["encrypted"] else "ok_target_enc_off")
+        return _error_notice("ok_target_bark", server=m["server"], key_preview=m["key_preview"], enc=enc)
+    tok = _error_notice("ok_target_tok_on") if m["has_token"] else ""
+    return _error_notice("ok_target_ntfy", server=m["server"], topic=m["topic_preview"], tok=tok)
+
+
+def standby_notice(key: str, **params: object) -> i18n.Notice:
+    """主备切换推送、页面横幅与写请求拒绝共用同一条租约消息。"""
+    return _error_notice(key, **params)
+
+
 def _render(msgs: list[str], lang: str) -> _Rendered:
-    """以实际发出的标题、正文去重。旧消息仍按全角冒号拆分。"""
+    """以实际发出的标题、正文去重。旧消息按中英文冒号拆分。"""
     pairs = {}
     for msg in msgs:
         if isinstance(msg, i18n.Notice) and msg.key:
             title, content = msg.title(lang), P.body(msg.render(lang), lang=lang)
         else:
-            title, content = P.split_notice(P.body(msg, lang=lang))
+            title, content = P.split_notice(msg, lang=lang)
         if content:
             pairs[title, content] = None
     return tuple(pairs)
@@ -155,13 +169,7 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
     if not valid:
         return None
     from . import users
-    if to is None:
-        if (only is None or "" in only) and _popup(list(dict.fromkeys(P.body(m) for m in valid))):
-            _receipt(sent, [""])
-            _receipt(handled, [""])
-        names = users.admins()
-    else:
-        names = to
+    names = users.admins() if to is None else to
     allowed = None if only is None else {n.lower() for n in only}
     recipients: dict[str, str] = {}
     for raw in names:
@@ -169,11 +177,15 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
         if low and low not in recipients and (allowed is None or low in allowed):
             acc = users.account(raw)
             recipients[low] = acc["name"] if acc else low
-    if not recipients:
-        return None
-    langs = users.notify_langs(recipients.values())
+    langs = users.notify_langs(recipients.values()) if recipients else {}
+    if to is None and (only is None or "" in only):
+        # 本机弹窗只有一份，管理员语言不一致时沿用中文。
+        popup_lang = "en" if langs and set(langs.values()) == {"en"} else "zh-CN"
+        if _popup(valid, popup_lang):
+            _receipt(sent, [""])
+            _receipt(handled, [""])
     rendered: dict[str, _Rendered] = {}
-    by_key: dict[tuple[tuple[str, str, str], _Rendered], tuple[list[str], P.PushConfig]] = {}
+    targets = []
     for n in recipients.values():
         lang = langs[n]
         if lang not in rendered:
@@ -192,30 +204,23 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
                     _audit_notify(n, cat, result="suppressed", code=P.NO_PUSH_CODE, reason=P.NO_PUSH_REASON,
                                   title=title, text=content)
             continue
-        if not P.enabled(c, cat):
-            why = f"已关闭「{P.CAT_LABELS[cat]}」推送类别"
-            for title, content in batch:
-                _audit_notify(n, cat, result="suppressed", channel=c["push"], code="muted", reason=why, title=title, text=content)
-            continue
-        if batch:
-            by_key.setdefault((P.identity(c), batch), ([], c))[0].append(n)
-    if not by_key:
+        if batch and not _muted(n, c, cat, batch):
+            targets.append((n, c, lang, batch))
+    if not targets:
         if to is not None:
             _receipt(handled, list(recipients))
         return None
-    targets = [(tuple(ns), c, batch) for (_, batch), (ns, c) in by_key.items()]
     th = threading.Thread(target=_deliver, args=(targets, cat, sent), name="labmon-push")
     th.start()
     return th
 
 
-def _popup(msgs: list[str]) -> bool:
+def _popup(msgs: list[str], lang: str = "zh-CN") -> bool:
     """弹 macOS 系统通知（不在 macOS 上什么都不做）。"""
     if os.uname().sysname != "Darwin":
         return False
     ok = True
-    for m in msgs:
-        title, content = P.split_notice(m)
+    for title, content in _render(msgs, lang):
         script = (f"display notification {json.dumps(content, ensure_ascii=False)} "
                   f"with title {json.dumps(title, ensure_ascii=False)} sound name \"Glass\"")
         if subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10).returncode:
@@ -256,26 +261,37 @@ def _audit_notify(to_user: str, category: str, *, result: str, channel: str | No
 def _push_all(targets: list[tuple[str | tuple[str, ...], P.PushConfig]], msgs: list[str], cat: str, sent: _Receipt | None = None) -> None:
     """兼容直接发送旧消息的调用方。"""
     cat = P.require_cat(cat)
-    batch = _render(msgs, "zh-CN")
-    _deliver([((n,) if isinstance(n, str) else n, c, batch) for n, c in targets], cat, sent)
+    from . import users
+    pairs = [(n, c) for group, c in targets for n in ((group,) if isinstance(group, str) else group)]
+    langs = users.notify_langs(n for n, _ in pairs)
+    batches = {lang: _render(msgs, lang) for lang in set(langs.values())}
+    _deliver([(n, c, langs[n], batches[langs[n]]) for n, c in pairs
+              if not _muted(n, c, cat, batches[langs[n]])], cat, sent)
 
 
-def _deliver(targets: list[tuple[tuple[str, ...], P.PushConfig, _Rendered]], cat: str, sent: _Receipt | None) -> None:
-    """逐端点、逐批次发送，审计和回执仍按账号登记。"""
-    for names, conf, batch in targets:
+def _muted(name: str, conf: P.PushConfig, cat: str, batch: _Rendered) -> bool:
+    if P.enabled(conf, cat):
+        return False
+    for title, content in batch:
+        _audit_notify(name, cat, result="suppressed", channel=conf["push"], code="muted",
+                      reason=P.muted_reason(cat), title=title, text=content)
+    return True
+
+
+def _deliver(targets: list[tuple[str, P.PushConfig, str, _Rendered]], cat: str, sent: _Receipt | None) -> None:
+    """同一端点按实际内容去重，加密外层提示也随语言变化。"""
+    groups: dict[tuple[tuple[str, str, str], _Rendered, str], tuple[list[str], P.PushConfig, str]] = {}
+    for name, conf, lang, batch in targets:
+        key = (P.identity(conf), batch, lang if conf.get("encrypt_key") else "")
+        groups.setdefault(key, ([], conf, lang))[0].append(name)
+    for (_, batch, _), (names, conf, lang) in groups.items():
         who_say = "/".join(names)
         ch = conf["push"]
         for title, content in batch:
             m = f"{title}：{content}" if title != "labmon" else content
             what = f"{P.KINDS[ch]}，{cat}，{who_say}"
-            if not P.enabled(conf, cat):
-                why = f"已关闭「{P.CAT_LABELS[cat]}」推送类别"
-                log(f"推送静音跳过（{what}）：{m[:40]}")
-                for nm in names:
-                    _audit_notify(nm, cat, result="suppressed", channel=ch, code="muted", reason=why, title=title, text=content)
-                continue
             try:
-                P.one(conf, content, title=title)
+                P.one(conf, content, title=title, lang=lang)
             except P.ERRORS as e:
                 error = P.personal_error(e) if conf.get("personal") else P.err(e)
                 log(f"推送失败（{what}）：{error}；消息：{m[:80]}")
@@ -322,7 +338,7 @@ def _personal_push(conf: P.PushConfig) -> P.PushConfig:
     return P.personal(conf, _trusted_servers(conf["push"]))
 
 
-def push_view(name: str, *, admin: bool = False, now: float | None = None, include_quota: bool = True) -> dict:
+def push_view(name: str, *, admin: bool = False, now: float | None = None, include_quota: bool = True, lang: str = "zh-CN") -> dict:
     """「我的账号」的推送一节：{set 填了没有, target 打码的目标（push.target）, kind, server, encrypted / token 有没有,
     mute 静音类别, cats 可选类别, session 实验会话主动推送规则, session_status 实时命中状态与节假日表状态,
     session_quota 24h 会话推送已用量与上限（include_quota=True 时）, error 写坏了的原因}；密钥不出。"""
@@ -337,13 +353,13 @@ def push_view(name: str, *, admin: bool = False, now: float | None = None, inclu
         c = user_push(name)
     except ConfigError as e:
         st = P.allow_session(None, None, now=now, holiday_file=hfile)
-        return {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st, "error": str(e), **extra}
+        return {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st, "error": i18n.error_text(str(e), lang), **extra}
     if not c:
         st = P.allow_session(None, None, now=now, holiday_file=hfile)
         return {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st, **extra}
     sess = c.get("session") if c.get("session") is not None else P.default_session()
     st = P.allow_session(c, None, now=now, holiday_file=hfile)
-    return {"set": True, "target": P.target(c), "kind": c["push"], "server": c["server"],
+    return {"set": True, "target": P.target(c), "target_meta": P.target_meta(c), "kind": c["push"], "server": c["server"],
             "encrypted": bool(c.get("encrypt_key")), "token": bool(c.get("token")),
             "mute": list(c.get("mute") or []), "cats": cats,
             "session": sess, "session_status": st, **extra}
@@ -356,7 +372,7 @@ def set_user_push(name: str, form: dict | None) -> str:
     f = user_push_file(name)
     if not form or ("push" in form and form.get("push") in (None, "")):
         f.unlink(missing_ok=True)
-        return "删掉了你的推送：看板不再推给你"
+        return _error_notice("ok_push_removed")
     if "push" not in form and ("mute" in form or "session" in form):
         cur = user_push(name)
         if not cur:
@@ -375,8 +391,8 @@ def set_user_push(name: str, form: dict | None) -> str:
         f.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(f, P.dump(cast(P.PushConfig, c)), mode=0o600)
         if "session" in form and "mute" not in form:
-            return "已保存实验会话主动推送规则"
-        return "已更新推送类别偏好；点「测试推送」看手机收不收得到"
+            return _error_notice("ok_push_session_saved")
+        return _error_notice("ok_push_mute_saved")
     try:
         prev_cur = user_push(name)
     except ConfigError:
@@ -410,7 +426,7 @@ def set_user_push(name: str, form: dict | None) -> str:
         raise ConfigError(str(e)) from None
     f.parent.mkdir(parents=True, exist_ok=True)
     write_atomic(f, P.dump(c), mode=0o600)
-    return f"存好了：推到 {P.target(c)}；点「测试推送」看手机收不收得到"
+    return _error_notice("ok_push_saved", target=_push_target_notice(c))
 
 
 def send_session_push(who: _Sender, project: str, message: str, *, title: str | None = None, now: float | None = None) -> _SessionPush:
@@ -457,7 +473,7 @@ def send_session_push(who: _Sender, project: str, message: str, *, title: str | 
                                  title=push_title, text=message, now=now)
         raise
     try:
-        P.one(cast(P.PushConfig, conf), message, title=push_title)
+        P.one(cast(P.PushConfig, conf), message, title=push_title, lang=U.notify_langs([target_user])[target_user])
     except P.ERRORS as e:
         err_msg = P.personal_error(e)
         log(f"会话推送失败（{target_user} / {project}）：{err_msg}")
@@ -476,7 +492,11 @@ def send_session_push(who: _Sender, project: str, message: str, *, title: str | 
             "to": target_user, "project": project, "out": f"[labmon] 已推给 {target_user}（{project}）\n"}
 
 
-def user_push_test(name: str) -> str:
+def _test_notice() -> i18n.Notice:
+    return i18n.notice("test", title="test_title", at=fmt_time(time.time(), sec=True))
+
+
+def user_push_test(name: str, *, lang: str | None = None) -> str:
     """POST /api/push/test：同步推一条试推给这人自己（不弹窗），按 category=test 记审计；没填、写错、推不出去抛 ConfigError。"""
     if os.environ.get("LABMON_NO_NOTIFY"):
         raise ConfigError("看板设着 LABMON_NO_NOTIFY，推送都不发")
@@ -484,10 +504,11 @@ def user_push_test(name: str) -> str:
     if not c:
         raise ConfigError("还没填推送：先在上面填好、保存")
     from . import users
-    test = i18n.notice("test", title="test_title", at=fmt_time(time.time(), sec=True))
-    title, msg = _render([test], users.notify_langs([name])[name])[0]
+    if lang not in i18n.SUPPORTED_LANGS:
+        lang = users.notify_langs([name])[name]
+    title, msg = _render([_test_notice()], lang)[0]
     try:
-        P.one(c, msg, title=title)
+        P.one(c, msg, title=title, lang=lang)
     except P.ERRORS as e:
         err_msg = P.personal_error(e)
         _audit_notify(name, "test", result="failed", channel=c["push"], code="send_failed",
@@ -495,7 +516,7 @@ def user_push_test(name: str) -> str:
         raise ConfigError(f"没发出去：{err_msg}") from None
     _audit_notify(name, "test", result="sent", channel=c["push"], code="ok",
                   title=title, text=msg)
-    return f"已推到 {P.target(c)}，看手机有没有收到"
+    return _error_notice("ok_push_tested", target=_push_target_notice(c))
 
 
 def notify_test(text: str | None = None, user: str | None = None) -> int:
@@ -504,9 +525,9 @@ def notify_test(text: str | None = None, user: str | None = None) -> int:
     if os.environ.get("LABMON_NO_NOTIFY"):
         print("[labmon] 设着 LABMON_NO_NOTIFY，弹窗与推送都不发")
         return 1
+    from . import users
     target_user = (user or "").strip()
     if not target_user:
-        from . import users
         admins = users.admins()
         if len(admins) == 1:
             target_user = admins[0]
@@ -530,12 +551,16 @@ def notify_test(text: str | None = None, user: str | None = None) -> int:
         return 1
     if path.stat().st_mode & 0o077:
         print(f"[labmon] {path} 别人也能读，里面有推送密钥：chmod 600 {path}")
-    msg = text or f"labmon 试推：手机推送已连通（{fmt_time(time.time(), sec=True)}）"
-    title, content = P.split_notice(msg)
-    _popup([msg])
+    msg = text or _test_notice()
+    lang = users.notify_langs([target_user])[target_user]
+    rendered = _render([msg], lang)
+    if not rendered:
+        return 1
+    title, content = rendered[0]
+    _popup([msg], lang)
     print(f"[labmon] 推给 {target_user}（{P.target(conf)}）")
     try:
-        P.one(conf, content, title=title)
+        P.one(conf, content, title=title, lang=lang)
     except P.ERRORS as e:
         _audit_notify(target_user, "test", result="failed", channel=conf["push"], code="send_failed",
                       error=P.personal_error(e), title=title, text=content)

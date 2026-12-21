@@ -3217,5 +3217,16 @@
   "sh_work_meta": "显存 {vram} GiB · {n} 个 GPU 进程",
   "sh_work_owner_tip": "按工作目录与命令行里的共享盘路径归人（与「共享盘」同一张归属表）；对不上就算这台的使用人",
   "sh_yield_to": "让位：{who}",
-  "sh_you": "你"
+  "sh_you": "你",
+  "acct_sess_st_no_push": "未配置个人推送通道",
+  "acct_sess_st_muted": "已关闭「{cat}」推送类别",
+  "acct_sess_st_disabled": "实验会话主动推送默认关闭（可在「我的账号 → 推送」开启）",
+  "acct_sess_st_proj_denied": "当前项目不在实验会话推送白名单中",
+  "acct_sess_st_holiday": "今日为中国法定节假日（全天允许）",
+  "acct_sess_st_ok": "命中当前允许推送时段",
+  "acct_sess_st_no_windows": "未配置任何允许推送时段",
+  "acct_sess_st_outside_next": "当前不在允许推送时段内（下次窗口：{next}）",
+  "acct_sess_st_outside": "当前不在允许推送时段内",
+  "acct_sess_hol_expired": "{year} 年中国法定节假日表尚未配置，当前已平滑退化为普通星期判断",
+  "acct_sess_hol_read_failed": "本地节假日覆写表读取失败，已回退内置表"
 }

@@ -916,6 +916,7 @@ export interface MeLangResp extends MeLangReq {
 }
 
 export interface MeResp extends MeLangResp {
+  detected_lang?: Language | null;
   name: string;
   role: "admin" | "user";
   role_name: string;
@@ -943,6 +944,14 @@ export interface MeResp extends MeLangResp {
   push?: {
     set: boolean;
     target?: string;
+    target_meta?: {
+      kind: "bark" | "ntfy";
+      server: string;
+      key_preview: string;
+      topic_preview: string;
+      encrypted: boolean;
+      has_token: boolean;
+    };
     kind?: "bark" | "ntfy";
     server?: string;
     encrypted?: boolean;

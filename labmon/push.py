@@ -65,6 +65,7 @@ class _HolidayStatus(TypedDict):
     source: Literal["override", "builtin", "expired"]
     expired: bool
     warning: str | None
+    warning_code: Literal["expired", "read_failed"] | None
 
 
 class SessionDecision(TypedDict):
@@ -87,6 +88,7 @@ MORE = "…（详见看板）"
 MORE_EN = "… (See dashboard)"
 # 加密推送的外层正文（#702）：只有手机上 Bark 的通知扩展没解开（被系统杀掉、崩溃、超时）时才显示，不含内容；
 # 不带它时 bark-server 填的是 Empty Message，看着像空推送
+SEALED_EN = "New notification. Open the dashboard to view it."
 SEALED = "有新通知（手机未解开加密内容），打开看板查看"
 TITLE_MAX = 36
 # 推送事件类别唯一实现（#352、#370）：按真实存在的 service.notify / 主动推送调用点归类，(id, 名称, 说明, 仅管理员可见)
@@ -356,6 +358,7 @@ def _holiday_status(year: int, table: dict[int, dict[str, frozenset[str]]], ov_y
         "source": "override" if year in ov_years else ("builtin" if covered else "expired"),
         "expired": not covered,
         "warning": warning,
+        "warning_code": "expired" if not covered else ("read_failed" if err_msg else None),
     }
 
 
@@ -411,6 +414,10 @@ def _next_window(dt: datetime, windows: list[_Window], *, cn_holidays: bool, tab
     return None, None
 
 
+def muted_reason(cat: str) -> str:
+    return f"已关闭「{CAT_LABELS[cat]}」推送类别"
+
+
 def allow_session(conf: PushConfig | None, project: str | None = None, now: float | None = None, *, holiday_file: Path | None = None) -> SessionDecision:
     """实验会话主动推送唯一判定函数（#370）：统一处理通道、session_action 类别、项目白名单、跨午夜时段与中国法定节假日/调休。
     project=None 时仅校验全局开关与当前时段（供 push_view 实时状态条复用）。"""
@@ -438,7 +445,7 @@ def allow_session(conf: PushConfig | None, project: str | None = None, now: floa
     if not conf:
         return _res(False, NO_PUSH_CODE, NO_PUSH_REASON)
     if not enabled(conf, "session_action"):
-        return _res(False, "muted", "已关闭「实验会话请求操作」推送类别")
+        return _res(False, "muted", muted_reason("session_action"))
     projs = sess.get("projects") or []
     if not projs:
         return _res(False, "disabled", "实验会话主动推送默认关闭（可在「我的账号 → 推送」开启）")
@@ -617,12 +624,22 @@ def identity(conf: PushConfig) -> tuple[str, str, str]:
     return conf["push"], conf["server"], cast(Mapping[Literal["key", "topic"], str], conf)[key]
 
 
+def target_meta(conf: PushConfig) -> dict:
+    """展示用目标，不返回密钥、完整主题或令牌。"""
+    key = conf.get("key") or ""
+    topic = conf.get("topic") or ""
+    return {"kind": conf["push"], "server": conf["server"],
+            "key_preview": (key[:3] if len(key) > 3 else "") + "…" + (key[-2:] if len(key) > 6 else "") if key else "",
+            "topic_preview": (topic[:3] if len(topic) > 3 else "") + "…" if topic else "",
+            "encrypted": bool(conf.get("encrypt_key")), "has_token": bool(conf.get("token"))}
+
+
 def target(conf: PushConfig) -> str:
     """推到哪（命令行打印用，密钥打码）。"""
-    if conf["push"] == "bark":
-        k = conf["key"]
-        return f"Bark {conf['server']}，设备 key {k[:3]}…{k[-2:] if len(k) > 6 else ''}" + ("，推送加密" if conf.get("encrypt_key") else "，未加密")
-    return f"ntfy {conf['server']}，主题 {conf['topic'][:3]}…" + ("，带访问令牌" if conf.get("token") else "")
+    m = target_meta(conf)
+    if m["kind"] == "bark":
+        return f"Bark {m['server']}，设备 key {m['key_preview']}" + ("，推送加密" if m["encrypted"] else "，未加密")
+    return f"ntfy {m['server']}，主题 {m['topic_preview']}" + ("，带访问令牌" if m["has_token"] else "")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -659,25 +676,25 @@ def body(msg: object, *, lang: str = "zh-CN") -> str:
     return s[:cut].rstrip() + more
 
 
-def split_notice(msg: str, default_title: str = "labmon") -> tuple[str, str]:
+def split_notice(msg: str, default_title: str = "labmon", *, lang: str = "zh-CN") -> tuple[str, str]:
     """把一条通知拆成 (锁屏标题, 正文)（#808，唯一实现）：
-    仅按首个中文全角冒号「：」拆分（不拆 ASCII 冒号，避免误切时刻与 URL）；
+    英文冒号后须有空格，避免误切时刻与 URL。
     前半段单行且长度在 1..TITLE_MAX、后半段非空时作为标题与正文，否则回退 (default_title, 正文)。"""
-    s = body(msg)
+    s = body(msg, lang=lang)
     if not s:
         return default_title, ""
-    if "：" in s:
-        head, _, tail = s.partition("：")
+    if sep := re.search("：|: ", s):
+        head, tail = s[:sep.start()], s[sep.end():]
         head, tail = head.strip(), tail.strip()
         if 1 <= len(head) <= TITLE_MAX and "\n" not in head and tail:
             return head, tail
     return default_title, s
 
 
-def one(conf: PushConfig, msg: str, title: str = "labmon") -> None:
+def one(conf: PushConfig, msg: str, title: str = "labmon", *, lang: str = "zh-CN") -> None:
     """推一条（同步，超时 TIMEOUT_S）；正文经 body 处理，空的抛 ValueError、不发。
     失败抛 OSError、ValueError 或 subprocess.SubprocessError，由调用方记下（err 给一句短的）。"""
-    msg = body(msg)
+    msg = body(msg, lang=lang)
     if not msg:
         raise ValueError("正文是空的，没推")
     if conf["push"] == "bark":
@@ -686,7 +703,7 @@ def one(conf: PushConfig, msg: str, title: str = "labmon") -> None:
             iv = secrets.token_hex(8)         # 16 位，每条随机，随请求带上
             ct = _aes_cbc(cast(str, conf["encrypt_key"]), iv, json.dumps(fields, ensure_ascii=False).encode())
             req = urllib.request.Request(f"{conf['server']}/{urllib.parse.quote(conf['key'], safe='')}",
-                                         urllib.parse.urlencode({"ciphertext": ct, "iv": iv, "title": "labmon", "body": SEALED}).encode(),
+                                         urllib.parse.urlencode({"ciphertext": ct, "iv": iv, "title": "labmon", "body": SEALED_EN if lang == "en" else SEALED}).encode(),
                                          {"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
         else:
             req = urllib.request.Request(f"{conf['server']}/push", json.dumps({"device_key": conf["key"], **fields}, ensure_ascii=False).encode(),

@@ -66,10 +66,11 @@ WORKER_ACTS = ("start", "stop", "status", "add", "rm", "limit", "fit", "clean", 
 
 
 def set_me_lang(who: U.Ident, body: dict, accept_language: str) -> dict[str, str]:
-    """只收语言偏好，目标账号取自请求身份。"""
-    if body.keys() != {"lang"}:
-        raise U.Denied(400, "请只提交 lang 字段")
-    return i18n.language_fields(U.set_lang(who, body["lang"]), accept_language)
+    """只收语言偏好与可选检测语言，目标账号取自请求身份。"""
+    if not body or body.keys() - {"lang", "detected_lang"}:
+        raise U.Denied(400, "请只提交 lang 或 detected_lang 字段")
+    pref = U.set_lang(who, body.get("lang", ...), detected_lang=body.get("detected_lang", ...))
+    return i18n.language_fields(pref, accept_language)
 
 
 class Out:

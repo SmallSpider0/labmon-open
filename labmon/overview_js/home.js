@@ -149,7 +149,7 @@ function logPage(f) {
   if (f.host && !hosts.some(x => x[0] === f.host)) hosts.push([f.host, f.host]);         // 已不在清单里的服务器
   const hostLabel = id => hosts.find(x => x[0] === id)?.[1] || id;
   const catList = (D.event_cats || []).filter(([k]) => !L.cats || (L.cats[k] || 0) > 0 || k === f.cat);
-  const catLabel = k => (D.event_cats || []).find(x => x[0] === k)?.[1] || k;
+  const catLabel = k => eventCatLabel(k);
   const catMenu = filterMenu({
     key: "lg:cat",
     prefix: t("member.home_log_cat_prefix"),
@@ -157,7 +157,7 @@ function logPage(f) {
     value: f.cat || "",
     options: [
       {value: "", label: t("member.home_log_cat_all")},
-      ...catList.map(([k, nm]) => ({value: k, label: nm, count: L.cats ? (L.cats[k] || 0) : null})),
+      ...catList.map(([k, nm]) => ({value: k, label: eventCatLabel(k, nm), count: L.cats ? (L.cats[k] || 0) : null})),
     ],
     open: popIs("menu:fm:lg:cat", ""),
     ariaLabel: t("member.home_log_cat_aria"),
@@ -1912,7 +1912,7 @@ function homeChecklistState() {
     pushOk, tokOk, projOk,
     validTokN: validToks.length, projN, doneN,
     scene, ttlMs, dismissLabel,
-    pushTarget: String(M?.push?.target || ""),
+    pushTarget: pushTargetText(M?.push),
   };
 }
 function homeChecklistCard() {
