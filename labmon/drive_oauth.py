@@ -95,9 +95,10 @@ def _default_board_auth_notifier(authorized: bool) -> None:
         return
     from . import client as CL
     from .config import ConfigError
-    if not CL.conf_file().is_file():
-        return
     try:
+        # 复用 client 现有令牌与入口解析：宿主机无 client.toml 但已有本机令牌时照常走默认本机入口
+        if not CL.token():
+            return
         CL.call("POST", "/api/account/drive-auth", {"authorized": bool(authorized)}, timeout=10, patience=0)
     except (CL.Failed, CL.Unreachable, ConfigError, OSError):
         return

@@ -2950,6 +2950,13 @@ function colabDriveAuthDone() {
   return typeof v === "number" && Number.isFinite(v) && v > 0;
 }
 
+/** 判断当前 `#/colab` 是否处于尚未完成 Drive 授权、需随 `mePushRefreshIfDue` 定时同步 `ME.drive_auth_at` 的引导态。 */
+function colabDriveAuthRefreshNeeded() {
+  if (!LIVE || !ME?.account || colabDriveAuthDone()) return false;
+  if (typeof colabPoolsList === "function" && colabPoolsList().length > 0) return true;
+  return COLAB_GUIDE_ROLE === "owner" || COLAB_GUIDE_ROLE === "member";
+}
+
 /** 标记或清空当前账号脱敏 Drive 授权状态（POST /api/account/drive-auth，绝不上传任何凭据字段）。 @param {boolean} authorized */
 async function colabDriveAuthMark(authorized) {
   if (!LIVE || (!ME?.account && !ME?.write)) return false;

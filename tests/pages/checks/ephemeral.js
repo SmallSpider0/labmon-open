@@ -1958,6 +1958,9 @@ module.exports = function register(ctx) {
           }),
         };
       }
+      if (u === "api/me") {
+        return {ok: true, status: 200, json: async () => structuredClone(bossMe)};
+      }
       if (u === "overview.json" || u.startsWith("overview.json?")) {
         return {ok: true, status: 200, json: async () => structuredClone(snap)};
       }
@@ -2146,6 +2149,9 @@ module.exports = function register(ctx) {
           default_wait_h: body.default_wait_h === 0 ? null : body.default_wait_h,
         };
         return {ok: true, status: 200, json: async () => ({ok: true, settings: snap._colab_host["colab:boss"].grab.settings})};
+      }
+      if (u === "api/me") {
+        return {ok: true, status: 200, json: async () => structuredClone(bossMe)};
       }
       if (u === "overview.json" || u.startsWith("overview.json?")) {
         return {ok: true, status: 200, json: async () => structuredClone(snap)};
@@ -3113,6 +3119,9 @@ module.exports = function register(ctx) {
       }
       if (u === "api/colab/pools/colab:boss/members/retry-share" && m === "POST") {
         return {ok: true, status: 200, json: async () => ({ok: true, state: "grant_pending"})};
+      }
+      if (u === "api/me") {
+        return {ok: true, status: 200, json: async () => structuredClone(bossMe)};
       }
       return {ok: true, status: 200, json: async () => structuredClone(snap)};
     };
@@ -4162,6 +4171,34 @@ module.exports = function register(ctx) {
     // 池主手动命令折叠区同样复用 colabDriveAuthGuideBox
     const hOwnerManual = run(CMemNew, 'colabDriveManualFold("colab:boss", {ready: false, syncProtocol: 1, autoSyncReady: false})');
     has(hOwnerManual, 'data-colab-drive-auth-guide="1"', "池主手动命令折叠区必须复用 colabDriveAuthGuideBox");
+
+    // 4b-1b. PR #1529 R2 回归：停留在 #/colab 且尚未完成 Drive 授权时，mePushRefreshIfDue 复用 30 秒节流拉取 /api/me，同步 ME.drive_auth_at 后自动打勾收起引导示意图
+    let pollMeCalls = 0;
+    const pollMeAuthed = {...newUserMe, drive_auth_at: 1735000123.5};
+    const CMemPoll = mkCtx(ovSrc, structuredClone(memSnap), {hash: "#/colab", filename: "overview.js", fetch: async u => {
+      if (u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(memSnap)};
+      if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: [newMemPool], invitations: []})};
+      if (u === "api/colab/drive-oauth-client") return {ok: true, status: 200, json: async () => ({configured: true, app_name: "LabDrive Demo", client_id_masked: "123456…789012", can_manage: false})};
+      if (u === "api/me") {
+        pollMeCalls += 1;
+        return {ok: true, status: 200, json: async () => structuredClone(pollMeAuthed)};
+      }
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }, me: {...newUserMe, drive_auth_at: null}});
+    CMemPoll.RR = RR;
+    page(CMemPoll, "#/colab");
+    has(el(CMemPoll, "view").innerHTML, 'data-colab-drive-auth-guide="1"');
+    const pollNowMs = 1796000000000;
+    run(CMemPoll, `ACC.load.me = false; ACC.at.me = ${pollNowMs - 10000};`);
+    ok(run(CMemPoll, `mePushRefreshIfDue(${pollNowMs})`) === false && pollMeCalls === 0, "#/colab 未满 30 秒不应重复拉 /api/me");
+    ok(run(CMemPoll, `mePushRefreshIfDue(${pollNowMs + 31000})`) === true, "#/colab 满 30 秒应触发 /api/me 刷新");
+    await new Promise(r => setTimeout(r, 20));
+    ok(pollMeCalls === 1, "#/colab 刷新应只请求 1 次 /api/me");
+    ok(run(CMemPoll, "ME.drive_auth_at") === 1735000123.5, "刷新后应同步 ME.drive_auth_at");
+    const hPollDone = el(CMemPoll, "view").innerHTML;
+    has(hPollDone, "进度 3 / 4");
+    ok(!hPollDone.includes('data-colab-drive-auth-guide="1"'), "同步到 drive_auth_at 后必须自动收起 2 步 SVG 示意图");
+    ok(run(CMemPoll, `mePushRefreshIfDue(${pollNowMs + 90000})`) === false && pollMeCalls === 1, "授权完成后不再重复轮询 /api/me");
 
     // 4b-2. 池内已入池但缺邮箱（needs_email）：复用就地内联 Google 邮箱表单，直接 POST api/account/google-email，不硬跳 #/me
     const needEmailPool = {

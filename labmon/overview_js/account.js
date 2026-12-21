@@ -776,9 +776,10 @@ function mePushRefreshIfDue(nowMs = Date.now()) {
   const r = route();
   const onPush = r.kind === "me" && r.tab === "push";
   const onOnboard = r.kind === "home" && typeof showHomeOnboard === "function" && showHomeOnboard();
-  if (!onPush && !onOnboard) return false;
+  const onColabGuide = r.kind === "colab" && typeof colabDriveAuthRefreshNeeded === "function" && colabDriveAuthRefreshNeeded();
+  if (!onPush && !onOnboard && !onColabGuide) return false;
   const last = ACC.at.me || 0;
-  if (onOnboard) {
+  if (onOnboard || onColabGuide) {
     if (last && nowMs - last < ME_ONBOARD_POLL_MS) return false;
     accLoad("me");
     return true;

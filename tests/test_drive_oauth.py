@@ -473,6 +473,34 @@ class BoardDriveOAuthApiTest(MediumTest):
             )
         self.assertEqual(rc_out, 0)
 
+    def test_default_board_auth_notifier_without_client_toml(self) -> None:
+        from labmon import client as CL
+        cfg_dir = fixtures.mkdtemp(self, prefix="labmon-notoml-")
+        conf_p = cfg_dir / "client.toml"
+        tok_p = cfg_dir / "client.token"
+        self.assertFalse(conf_p.exists())
+        env = {"LABMON_CLIENT": str(conf_p), "LABMON_TOKEN": ""}
+        # 1. 无 client.toml 且无本机令牌：静默跳过，不发请求
+        with patch.dict(os.environ, env, clear=False), patch.object(CL, "call") as m_call:
+            os.environ.pop("LABMON_TOKEN", None)
+            DO._default_board_auth_notifier(True)
+            m_call.assert_not_called()
+        # 2. 无 client.toml 但有 client.token：沿用默认本机入口正常发送 POST /api/account/drive-auth
+        tok_p.write_text(self.tok_user + "\n", encoding="utf-8")
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(CL.dist, "version", return_value="test"), \
+             patch.object(CL.config, "lan_url", return_value=(f"http://127.0.0.1:{self.port}", None)):
+            os.environ.pop("LABMON_TOKEN", None)
+            DO._default_board_auth_notifier(True)
+        me_on = _http_call(self.port, "GET", "/api/me", token=self.tok_user)[2]
+        self.assertIsInstance(me_on["drive_auth_at"], float)
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(CL.dist, "version", return_value="test"), \
+             patch.object(CL.config, "lan_url", return_value=(f"http://127.0.0.1:{self.port}", None)):
+            os.environ.pop("LABMON_TOKEN", None)
+            DO._default_board_auth_notifier(False)
+        self.assertIsNone(_http_call(self.port, "GET", "/api/me", token=self.tok_user)[2]["drive_auth_at"])
+
 
 class PurePythonDriveOpsTest(MediumTest):
     def setUp(self) -> None:
