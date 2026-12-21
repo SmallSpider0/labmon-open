@@ -1355,8 +1355,9 @@ class SlotLifecycle(_SlotFixture, MediumTest):
             self.change_card(lambda db, state, vm: state.update(lease_frozen=False))
             self.inspect_at(42)
         self.worker_result("second", "b", 10, 46)
+        # 首槽退出后物理租约已移交仍在占卡的 member，重算空转归属 member（#1516）
         self.assert_bill({("pool_job", self.owner.name, self.aid): 37, ("pool_job", self.member.name, "second"): 74,
-                          ("pool_idle", self.owner.name, None): 189}, 0, .97)
+                          ("pool_idle", self.member.name, None): 189}, 0, .97)
 
     def test_billing_worker_first(self):
         self.check_replay("early")

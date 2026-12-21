@@ -249,6 +249,77 @@ def _add_job_weights(
             bucket["weight"] += (seconds / 3600.0) * rate
 
 
+def _subtract_spans(span: tuple[float, float], busy: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    """从单个区间 [a, b] 中扣除一组占用区间，返回剩余非空子区间列表。"""
+    a, b = span
+    if b <= a:
+        return []
+    cur = a
+    out: list[tuple[float, float]] = []
+    for ba, bb in _merge_spans(busy):
+        if bb <= cur:
+            continue
+        if ba >= b:
+            break
+        if ba > cur:
+            out.append((cur, min(ba, b)))
+        cur = max(cur, bb)
+        if cur >= b:
+            break
+    if cur < b:
+        out.append((cur, b))
+    return out
+
+
+def _lease_user(att_sub: object, holder: object, owner: str) -> str:
+    """租约归属用户唯一口径：优先绑定尝试的 submitted_by，其次租约 holder，缺失才兜底 owner。"""
+    return str(att_sub or "").strip() or str(holder or "").strip() or owner
+
+
+def _last_pool_instance_user_in_conn(
+    conn: sqlite3.Connection,
+    pool_id: str,
+    host_id: str,
+    instance_id: str,
+    t1: float,
+    owner: str,
+) -> str:
+    """查询指定 (pool_id, host_id, instance_id) 在 <= t1 范围内最后占用热卡的用户（不跨 instance_id 串人）。"""
+    if instance_id:
+        inst_att_sql, inst_lease_sql, inst_params = "instance_id = ?", "l.instance_id = ?", (instance_id,)
+    else:
+        inst_att_sql = "(instance_id IS NULL OR instance_id = '')"
+        inst_lease_sql = "(l.instance_id IS NULL OR l.instance_id = '')"
+        inst_params = ()
+    att_row = conn.execute(
+        f"SELECT attempt_id, submitted_by, CASE WHEN end_ts IS NULL OR end_ts > ? THEN ? ELSE end_ts END AS eff_end "
+        f"FROM colab_attempts WHERE pool_id = ? AND host_id = ? AND {inst_att_sql} AND start_ts <= ? "
+        f"ORDER BY eff_end DESC, start_ts DESC, rowid DESC LIMIT 1",
+        (t1, t1, pool_id, host_id, *inst_params, t1),
+    ).fetchone()
+    lease_row = conn.execute(
+        f"SELECT l.attempt_id, l.holder, a.submitted_by, l.acquired_at "
+        f"FROM colab_leases l LEFT JOIN colab_attempts a ON a.attempt_id = l.attempt_id "
+        f"WHERE l.pool_id = ? AND l.host_id = ? AND {inst_lease_sql} AND l.acquired_at <= ? "
+        f"ORDER BY CASE WHEN l.released_at IS NULL OR l.released_at > ? THEN ? ELSE l.released_at END DESC, "
+        f"l.acquired_at DESC, l.rowid DESC LIMIT 1",
+        (pool_id, host_id, *inst_params, t1, t1, t1),
+    ).fetchone()
+    if att_row is None and lease_row is None:
+        return owner
+    if att_row is None:
+        return _lease_user(lease_row[2], lease_row[1], owner)
+    att_id, att_sub, att_end = att_row
+    if lease_row is not None:
+        l_aid, l_holder, l_att_sub, l_acq = lease_row
+        # 若租约在最近尝试结束后才新开（或同刻新开无 attempt 的准备租约），归属给该新租约用户
+        if float(l_acq) > float(att_end) or (float(l_acq) == float(att_end) and l_aid is None):
+            return _lease_user(l_att_sub, l_holder, owner)
+        if not str(att_sub or "").strip() and l_aid and l_aid == att_id:
+            return _lease_user("", l_holder, owner)
+    return str(att_sub or "").strip() or owner
+
+
 def _add_idle_weights(
     conn: sqlite3.Connection,
     pool_id: str,
@@ -258,12 +329,15 @@ def _add_idle_weights(
     window: _CuWindow,
 ) -> None:
     lease_rows = conn.execute(
-        "SELECT host_id, instance_id, acquired_at, released_at, expires_at, meta_json FROM colab_leases "
-        "WHERE pool_id = ? AND acquired_at < ? AND (released_at IS NULL OR released_at > ?)",
+        "SELECT l.host_id, l.instance_id, l.acquired_at, l.released_at, l.expires_at, "
+        "l.holder, a.submitted_by, l.meta_json "
+        "FROM colab_leases l LEFT JOIN colab_attempts a ON a.attempt_id = l.attempt_id "
+        "WHERE l.pool_id = ? AND l.acquired_at < ? AND (l.released_at IS NULL OR l.released_at > ?) "
+        "ORDER BY l.acquired_at ASC, l.rowid ASC",
         (pool_id, t1, t0),
     ).fetchall()
-    lease_spans_by_inst: dict[tuple[str, str], list[tuple[float, float]]] = {}
-    for lhid, liid, acq, rel, exp_at, lmjson in lease_rows:
+    lease_entries_by_inst: dict[tuple[str, str], list[tuple[float, float, str, float | None]]] = {}
+    for lhid, liid, acq, rel, exp_at, lholder, att_sub, lmjson in lease_rows:
         hid_s = str(lhid)
         liid_s = str(liid or "")
         lkey = (hid_s, liid_s)
@@ -283,36 +357,48 @@ def _add_idle_weights(
         )
         if still_active_at_t1:
             window.online.add(lkey)
-        lease_spans_by_inst.setdefault(lkey, []).append((ls0, ls1))
         window.covered.setdefault(lkey, []).append((ls0, ls1))
         lmeta = _json_loads_dict(lmjson)
         lr = lmeta.get("cu_rate")
-        if isinstance(lr, (int, float)) and not isinstance(lr, bool) and lr > 0:
-            window.lease_rates[lkey] = float(lr)
+        lr_f = float(lr) if isinstance(lr, (int, float)) and not isinstance(lr, bool) and lr > 0 else None
+        if lr_f is not None:
+            window.lease_rates[lkey] = lr_f
+        user_attr = _lease_user(att_sub, lholder, owner)
+        lease_entries_by_inst.setdefault(lkey, []).append((ls0, ls1, user_attr, lr_f))
 
-    for lkey, lspans in lease_spans_by_inst.items():
-        hid_s, liid_s = lkey
-        merged_lease = _merge_spans(lspans)
-        merged_job = window.job_spans.get(lkey, [])
-        total_lease_s = sum(b - a for a, b in merged_lease)
-        busy_s = sum(_overlap_s(la, lb, ja, jb) for la, lb in merged_lease for ja, jb in merged_job)
-        idle_s = max(0.0, total_lease_s - busy_s)
-        if idle_s > 1.0:
-            rate_est = window.lease_rates.get(lkey) or window.rates.get(lkey)
+    for lkey, lentries in lease_entries_by_inst.items():
+        hid_s, _ = lkey
+        claimed: list[tuple[float, float]] = list(window.job_spans.get(lkey, []))
+        idle_by_user: dict[str, list[Any]] = {}
+        for ls0, ls1, user_attr, lr_f in sorted(lentries, key=lambda x: (x[0], x[1])):
+            idle_segs = _subtract_spans((ls0, ls1), claimed)
+            claimed.append((ls0, ls1))
+            seg_s = sum(b - a for a, b in idle_segs)
+            if seg_s <= 0.0:
+                continue
+            rate_est = lr_f if lr_f is not None else (window.lease_rates.get(lkey) or window.rates.get(lkey))
             eff_r = rate_est if rate_est is not None else 1.0
-            window.buckets.append({
-                "kind": "pool_idle",
-                "user": owner,
-                "project": None,
-                "job_name": None,
-                "attempt_id": None,
-                "host_id": hid_s,
-                "weight": (idle_s / 3600.0) * eff_r,
-                "rate_est": rate_est,
-            })
+            acc = idle_by_user.setdefault(user_attr, [0.0, 0.0, None])
+            acc[0] += seg_s
+            acc[1] += (seg_s / 3600.0) * eff_r
+            if rate_est is not None:
+                acc[2] = rate_est
+        for u, (idle_s, w_sum, r_est) in idle_by_user.items():
+            if idle_s > 1.0:
+                window.buckets.append({
+                    "kind": "pool_idle",
+                    "user": u,
+                    "project": None,
+                    "job_name": None,
+                    "attempt_id": None,
+                    "host_id": hid_s,
+                    "weight": w_sum,
+                    "rate_est": r_est,
+                })
 
 
 def _add_remaining_instance_weights(
+    conn: sqlite3.Connection,
     pool_id: str,
     owner: str,
     active_recs: Sequence[Mapping[str, Any]],
@@ -354,13 +440,12 @@ def _add_remaining_instance_weights(
             for (ch, _), csp in window.covered.items():
                 if ch == hid_s:
                     cov_spans.extend(csp)
-        merged_cov = _merge_spans(cov_spans)
-        covered_s = sum(_overlap_s(r0, r1, ca, cb) for ca, cb in merged_cov)
-        rem_s = max(0.0, (r1 - r0) - covered_s)
+        rem_spans = _subtract_spans((r0, r1), cov_spans)
+        rem_s = sum(ge - gs for gs, ge in rem_spans)
         window.covered.setdefault(rkey, []).append((r0, r1))
         if rem_s <= 1.0:
             continue
-        # 若显式标记为池实例，或该同 (host_id, instance_id) 在本区间内承接过池任务/租约，其剩余在线尾段归入 pool_idle
+        # 若显式标记为池实例，或该同 (host_id, instance_id) 在本区间内承接过池任务/租约，其剩余在线时段归入 pool_idle
         is_pool_rec = (
             (r.get("billing_kind") == "pool")
             or (r.get("colab_pool") == pool_id and r.get("billing_kind") != "personal")
@@ -371,16 +456,27 @@ def _add_remaining_instance_weights(
         if rate_est is None:
             rate_est = window.lease_rates.get(rkey)
         eff_r = rate_est if rate_est is not None else 1.0
-        window.buckets.append({
-            "kind": "pool_idle" if is_pool_rec else "personal",
-            "user": owner,
-            "project": None if is_pool_rec else (str(r.get("project") or "") or None),
-            "job_name": None,
-            "attempt_id": None,
-            "host_id": hid_s,
-            "weight": (rem_s / 3600.0) * eff_r,
-            "rate_est": rate_est,
-        })
+        # 按每个剩余空闲子区间的起点分别确定当时的最后占用者，同用户按首次出现顺序聚合
+        if is_pool_rec:
+            rem_by_user: dict[str, float] = {}
+            for gs, ge in rem_spans:
+                u = _last_pool_instance_user_in_conn(conn, pool_id, hid_s, riid_s, gs, owner)
+                rem_by_user[u] = rem_by_user.get(u, 0.0) + (ge - gs)
+        else:
+            rem_by_user = {owner: rem_s}
+        for user_attr, user_s in rem_by_user.items():
+            if user_s <= 1.0:
+                continue
+            window.buckets.append({
+                "kind": "pool_idle" if is_pool_rec else "personal",
+                "user": user_attr,
+                "project": None if is_pool_rec else (str(r.get("project") or "") or None),
+                "job_name": None,
+                "attempt_id": None,
+                "host_id": hid_s,
+                "weight": (user_s / 3600.0) * eff_r,
+                "rate_est": rate_est,
+            })
 
 
 def _add_external_weights(owner: str, active_count: int | None, window: _CuWindow, t0: float, t1: float) -> None:
@@ -500,11 +596,11 @@ def _settle_cu_delta_in_tx(
     # 1. 收集区间内池内任务尝试（pool_job）：速率、占用区间与已认领集合统一按 (host_id, instance_id) 区分
     _add_job_weights(conn, pool_id, owner, t0, t1, active_recs, window)
 
-    # 2. 收集区间内池租约空转部分（pool_idle）：按 (host_id, instance_id) 合并租约区间并减去同实例 pool_job 并集时长
+    # 2. 收集区间内池租约空转部分（pool_idle）：按 (host_id, instance_id) 扣除同实例 pool_job 并集时长，并归属各自租约提交者
     _add_idle_weights(conn, pool_id, owner, t0, t1, window)
 
-    # 3. 收集区间内池主手动实例或租约释放后仍在线的受管池实例残余时段（按 (host_id, instance_id) 区间去重）
-    _add_remaining_instance_weights(pool_id, owner, active_recs, t0, t1, window)
+    # 3. 收集区间内池主手动实例或租约释放后仍在线的受管池实例残余时段（按 (host_id, instance_id) 去重，池实例冷却尾段归最后占用者）
+    _add_remaining_instance_weights(conn, pool_id, owner, active_recs, t0, t1, window)
 
     # 4. 外部手工会话残差（external，只读保护）：仅比对 t1 时刻在线受控实例数，避免区间内先后运行多机掩盖外部会话
     _add_external_weights(owner, active_count, window, t0, t1)

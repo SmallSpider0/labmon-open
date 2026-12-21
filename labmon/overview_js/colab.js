@@ -894,9 +894,9 @@ function colabDeadlineHtml(x) {
   if (x.lifetime_warning) parts.push(`<span class="warn">${esc(x.lifetime_warning)}</span>`);
   if (x.est_switch_ts) parts.push(`<span class="warn">${esc(t("colab.ddl_est_switch", {ts: ts(x.est_switch_ts)}))}</span>`);
   if (x.est_cu != null && !x.budget_block_reason) {
-    const cost = t("colab.ddl_est_cu", {cu: g1(x.est_cu)});
+    const cost = t("colab.ddl_est_cu", {cu: fmtCu(x.est_cu)});
     parts.push(x.budget_ddl && x.available_cu != null
-      ? `<span class="bad">${esc(t("colab.ddl_budget_low", {cost, avail: g1(x.available_cu)}))}</span>`
+      ? `<span class="bad">${esc(t("colab.ddl_budget_low", {cost, avail: fmtCu(x.available_cu)}))}</span>`
       : `<span class="mut">${cost}</span>`);
   }
   return parts.length ? `<span class="colab-deadline">${parts.join("")}</span>` : "";
@@ -969,7 +969,7 @@ function colabRankTip(x, now) {
   if (hasCu || hasW) {
     const whoPrefix = isOtherJob(x) ? (otherPersonName(x) ? `${otherPersonName(x)}` : t("colab.rank_tip_other")) : (x.user || t("colab.rank_tip_submitter"));
     const bits = [];
-    if (hasCu) bits.push(t("colab.rank_tip_cu7d", {cu: g1(x.member_cu_7d)}));
+    if (hasCu) bits.push(t("colab.rank_tip_cu7d", {cu: fmtCu(x.member_cu_7d)}));
     if (hasW) bits.push(t("colab.rank_tip_weight", {w: colabWeightText(x.member_weight)}));
     lines.push(t("colab.rank_tip_who", {who: whoPrefix, bits: bits.join(" · ")}));
   }
@@ -1922,10 +1922,10 @@ function colabHistUsageSvg(p, ser, st) {
     idAttr: "data-cpid",
     poolId: p.pool_id,
     withTips: false,
-    soloTipFn: (head, focused, v) => `${head}\n${v <= 0.005 ? t("colab.hist_tip_no_usage", {who: focused.label}) : t("colab.hist_tip_who_cu", {who: focused.label, cu: g1(v)})}\n${t("colab.hist_tip_cum", {rng: rngLbl, cu: g1(focused.tot)})}`,
+    soloTipFn: (head, focused, v) => `${head}\n${v <= 0.005 ? t("colab.hist_tip_no_usage", {who: focused.label}) : t("colab.hist_tip_who_cu", {who: focused.label, cu: fmtCu(v)})}\n${t("colab.hist_tip_cum", {rng: rngLbl, cu: fmtCu(focused.tot)})}`,
     stackTipFn: (head, tot, parts) => {
       if (tot <= 0.005) return `${head}\n${t("colab.hist_tip_stack_empty")}`;
-      return `${t("colab.hist_tip_stack_tot", {head, cu: g1(tot)})}\n${parts.map(x => `· ${t("colab.hist_tip_who_cu", {who: x.label, cu: g1(x.v)})}`).join("\n")}`;
+      return `${t("colab.hist_tip_stack_tot", {head, cu: fmtCu(tot)})}\n${parts.map(x => `· ${t("colab.hist_tip_who_cu", {who: x.label, cu: fmtCu(x.v)})}`).join("\n")}`;
     },
   });
 }
@@ -1984,14 +1984,14 @@ function colabHistLineSvg(p, ser, st) {
       const head = poolHistRangeTip(tsArr[i], bucketS, st.range === "24h" ? "24h" : "7d", endCap);
       const v = rawVals[i];
       if (v == null) return `${head}\n${t("colab.hist_tip_empty_bucket")}`;
-      if (tab === "cu") return `${head}\n${t("colab.hist_tip_cu", {cu: g1(v)})}`;
+      if (tab === "cu") return `${head}\n${t("colab.hist_tip_cu", {cu: fmtCu(v)})}`;
       if (tab === "gpu") return `${head}\n${t("colab.hist_tip_gpu", {pct: g1(v)})}`;
       return `${head}\n${t("colab.hist_tip_vram", {pct: g1(v)})}`;
     },
   };
   let footL = "";
   if (tab === "cu" && sum.cu) {
-    footL = t("colab.hist_foot_cu_tot", {val: `<b class="num">${g1(sum.cu.total)}</b>`}) + (sum.cu.peak != null ? t("colab.hist_foot_cu_peak", {val: `<b class="num">${g1(sum.cu.peak)}</b>`}) : "");
+    footL = t("colab.hist_foot_cu_tot", {val: `<b class="num">${fmtCu(sum.cu.total)}</b>`}) + (sum.cu.peak != null ? t("colab.hist_foot_cu_peak", {val: `<b class="num">${fmtCu(sum.cu.peak)}</b>`}) : "");
   } else if (tab === "gpu" && sum.gpu?.avg != null) {
     footL = t("colab.hist_foot_avg_peak", {avg: `<b class="num">${g1(sum.gpu.avg)}%</b>`, peak: `<b class="num">${g1(sum.gpu.peak)}%</b>`});
   } else if (tab === "vram" && sum.vram?.avg_pct != null) {
@@ -2158,7 +2158,7 @@ function colabMemberSec(p, liveEntries) {
       <div class="colab-solo-grid sm">
         <div class="colab-solo-cell"><span class="mut">${esc(t("colab.mem_solo_cards"))}</span><b class="num">${esc(t("colab.mem_solo_cards_val", {used: liveEntries.length, cap: effCap}))}</b></div>
         <div class="colab-solo-cell"><span class="mut">${esc(t("colab.mem_solo_run_q"))}</span><b class="num">${runN} / ${qN}</b></div>
-        <div class="colab-solo-cell"><span class="mut">${esc(t("colab.mem_solo_cu"))}</span><b class="num">${g1(cuTot)}</b></div>
+        <div class="colab-solo-cell"><span class="mut">${esc(t("colab.mem_solo_cu"))}</span><b class="num" ${tip(`${fmtCuFull(cuTot)} CU`)}>${fmtCu(cuTot)}</b></div>
       </div>
     </div>`;
   }
@@ -2172,19 +2172,19 @@ function colabMemberSec(p, liveEntries) {
     const col = poolMemColor(m.user, idx);
     const roleTag = m.role === "owner" ? `<span class="badge b-mute tag-sm">${esc(t("colab.role_owner"))}</span>` : "";
     const wTag = hasCustomW
-      ? `<span class="badge b-ok tag-sm num" ${tip(t("colab.mem_w_tip", {w: colabWeightText(mw), cu: g1(cu7d)}))}>×${colabWeightText(mw)}</span>`
+      ? `<span class="badge b-ok tag-sm num" ${tip(t("colab.mem_w_tip", {w: colabWeightText(mw), cu: fmtCu(cu7d)}))}>×${colabWeightText(mw)}</span>`
       : "";
     const bar = segBar([{w: totCu > 0 ? Math.max(cu > 0 ? 3 : 0, 100 * cu / totCu) : 0, bg: col}], {cls: "bar xs pm-bar"});
     const actTxt = [m.running ? t("colab.mem_act_run", {n: m.running}) : "", m.queued ? t("colab.mem_act_q", {n: m.queued}) : ""].filter(Boolean).join(" · ") || t("colab.mem_act_idle");
-    const rowTip = t("colab.mem_row_tip", {user: m.user, cu: g1(cu), cu7d: g1(cu7d), w: colabWeightText(mw)});
+    const rowTip = t("colab.mem_row_tip", {user: m.user, cu: fmtCuFull(cu), cu7d: fmtCu(cu7d), w: colabWeightText(mw)});
     return `<div class="pm-row" ${tip(rowTip)}>
       <div class="pm-who"><i class="dot" style="background:${col}"></i><span class="pm-nm">${esc(m.user)}</span>${roleTag}${wTag}</div>
       <div class="pm-bar-wrap">${bar}</div>
-      <div class="pm-stat sm num"><b class="nw">${g1(cu)} CU${totCu > 0 ? ` (${sharePct}%)` : ""}</b><span class="mut nw">${esc(actTxt)}</span></div>
+      <div class="pm-stat sm num"><b class="nw">${fmtCu(cu)} CU${totCu > 0 ? ` (${sharePct}%)` : ""}</b><span class="mut nw">${esc(actTxt)}</span></div>
     </div>`;
   }).join("");
   return `<div class="pm-sec">
-    <div class="pm-hd"><span class="sub" style="margin:0">${esc(t("colab.mem_shared_title", {n: stats.length}))}</span><span class="sp"></span><span class="sm mut num">${esc(t("colab.mem_shared_tot", {cu: g1(totCu)}))}</span></div>
+    <div class="pm-hd"><span class="sub" style="margin:0">${esc(t("colab.mem_shared_title", {n: stats.length}))}</span><span class="sp"></span><span class="sm mut num" ${tip(`${fmtCuFull(totCu)} CU`)}>${esc(t("colab.mem_shared_tot", {cu: fmtCu(totCu)}))}</span></div>
     <div class="pm-list">${rows}</div>
   </div>`;
 }
@@ -2237,7 +2237,7 @@ function colabCompactResBars(p, liveEntries, now) {
   const cuLow = bal != null && (bal < 10 || (rate && bal / rate < 24));
   const cuExpTxt = nextLot?.exp_date ? t("colab.res_exp_date", {date: nextLot.exp_date}) : (exp ? exp.text : "");
   const cuShort = bal != null
-    ? `${g1(bal)} CU${rate ? ` · ${g1(rate)}/h` : ""}${stale ? t("colab.res_stale") : (cuExpTxt ? ` · ${cuExpTxt}` : "")}`
+    ? `${fmtCu(bal)} CU${rate ? ` · ${fmtCu(rate)}/h` : ""}${stale ? t("colab.res_stale") : (cuExpTxt ? ` · ${cuExpTxt}` : "")}`
     : t("colab.res_unsynced");
   const unsyncedCuTip = !p.is_owner
     ? t("colab.res_unsynced_tip_mem")
@@ -2250,8 +2250,8 @@ function colabCompactResBars(p, liveEntries, now) {
       ? t("colab.res_unsynced_html_legacy", {cmd: "<code>labmon colab sync</code>"})
       : esc(p.provider_online ? t("colab.res_unsynced_html_on") : t("colab.res_unsynced_html_off"));
   const cuTipParts = [
-    bal != null ? t("colab.res_cu_tip_bal", {cu: g1(bal)}) : unsyncedCuTip,
-    rate ? t("colab.res_cu_tip_rate", {rate: g1(rate)}) : "",
+    bal != null ? t("colab.res_cu_tip_bal", {cu: fmtCu(bal)}) : unsyncedCuTip,
+    rate ? t("colab.res_cu_tip_rate", {rate: fmtCu(rate)}) : "",
     stale ? stale.tip : "",
     exp ? exp.text : "",
   ].filter(Boolean);
@@ -2368,9 +2368,9 @@ function colabEndedCuMeta(e) {
   if (s > 0 && d > s) {
     const span = d - s;
     const est = rate * span / 3600;
-    return {text: t("colab.ended_cu_est", {cu: g1(est)}), tip: t("colab.ended_cu_est_tip", {rate: g1(rate), dur: dur(span)})};
+    return {text: t("colab.ended_cu_est", {cu: fmtCu(est)}), tip: t("colab.ended_cu_est_tip", {rate: fmtCu(rate), dur: dur(span)})};
   }
-  return {text: t("colab.ended_cu_rate", {rate: g1(rate)}), tip: t("colab.ended_cu_rate_tip")};
+  return {text: t("colab.ended_cu_rate", {rate: fmtCu(rate)}), tip: t("colab.ended_cu_rate_tip")};
 }
 
 /**
@@ -2562,7 +2562,7 @@ function colabRacksSec(p, liveEntries, now) {
     const cuRate = typeof wc?.cu_rate === "number" && Number.isFinite(wc.cu_rate) && wc.cu_rate > 0
       ? wc.cu_rate
       : (typeof h?.cu_rate === "number" && Number.isFinite(h.cu_rate) && h.cu_rate > 0 ? h.cu_rate : null);
-    if (cuRate != null) guardParts.push(`<span class="colab-guard-item">${t("colab.rack_cu_rate", {rate: `<b>${g1(cuRate)}</b>`})}</span>`);
+    if (cuRate != null) guardParts.push(`<span class="colab-guard-item">${t("colab.rack_cu_rate", {rate: `<b>${fmtCu(cuRate)}</b>`})}</span>`);
     if (isManaged && p.is_owner) {
       const provHasGuard = typeof p?.provider_info?.guard_version === "number"
         && Number.isFinite(p.provider_info.guard_version)
@@ -2597,7 +2597,7 @@ function colabRacksSec(p, liveEntries, now) {
         const usedCu = estCu != null ? estCu : 0;
         const cuRatio = usedCu / maxCu;
         const cuRem = Math.max(0, maxCu - usedCu);
-        guardParts.push(`<span class="colab-guard-item${cuRatio >= 0.85 ? " is-warn" : ""}" ${tip(t("colab.rack_cu_budget_tip", {used: g1(usedCu), max: g1(maxCu), rem: g1(cuRem)}))}>${t("colab.rack_cu_budget_lbl", {used: `<b>${g1(usedCu)}`, max: `${g1(maxCu)}</b>`})}</span>`);
+        guardParts.push(`<span class="colab-guard-item${cuRatio >= 0.85 ? " is-warn" : ""}" ${tip(t("colab.rack_cu_budget_tip", {used: fmtCu(usedCu), max: fmtCu(maxCu), rem: fmtCu(cuRem)}))}>${t("colab.rack_cu_budget_lbl", {used: `<b>${fmtCu(usedCu)}`, max: `${fmtCu(maxCu)}</b>`})}</span>`);
       }
       const tmMin = typeof wc?.timeout_min === "number" && Number.isFinite(wc.timeout_min) && wc.timeout_min > 0 ? wc.timeout_min : null;
       const elS = typeof wc?.elapsed_s === "number" && Number.isFinite(wc.elapsed_s)
@@ -2700,9 +2700,10 @@ function colabCuFoldSec(p, now) {
       <td class="sm nw" data-label="${esc(t("colab.cu_col_member"))}"><b>${esc(r.user || "—")}</b></td>
       <td class="sm" data-label="${esc(t("colab.cu_col_job"))}">${r.project ? `<b>${esc(r.project)}</b>` : "—"}${r.job_name ? ` / <span class="mono">${esc(r.job_name)}</span>` : ""}</td>
       <td class="sm nw" data-label="${esc(t("colab.cu_col_kind"))}"><span class="badge b-mute tag-sm">${esc(kindLabel(r.kind))}</span></td>
-      <td class="r sm num nw" data-label="${esc(t("colab.cu_col_cu"))}">${g1(r.cu)} CU</td>
+      <td class="r sm num nw" data-label="${esc(t("colab.cu_col_cu"))}" ${tip(`${fmtCuFull(r.cu)} CU`)}>${fmtCu(r.cu)} CU</td>
     </tr>`).join("");
-    tblHtml = `<div class="sub" style="margin-top:${isOwner ? "10px" : "2px"}">${esc(t("colab.cu_tbl_sum", {title: colabIsShared(p) ? t("colab.cu_tbl_shared") : t("colab.cu_tbl_solo"), cu: g1(ledger.total_cu || 0)}))}</div>
+    const totCuVal = ledger.total_cu || 0;
+    tblHtml = `<div class="sub" style="margin-top:${isOwner ? "10px" : "2px"}" ${tip(`${fmtCuFull(totCuVal)} CU`)}>${esc(t("colab.cu_tbl_sum", {title: colabIsShared(p) ? t("colab.cu_tbl_shared") : t("colab.cu_tbl_solo"), cu: fmtCu(totCuVal)}))}</div>
       <div class="scroll"><table class="colab-ledger-tbl"><tr><th>${esc(t("colab.cu_col_time"))}</th><th>${esc(t("colab.cu_col_member"))}</th><th>${esc(t("colab.cu_col_job"))}</th><th>${esc(t("colab.cu_col_kind"))}</th><th class="r">${esc(t("colab.cu_col_cu"))}</th></tr>${trs}</table></div>`;
   } else {
     tblHtml = `<div class="sm mut" style="margin-top:${isOwner ? "8px" : "2px"}">${esc(t("colab.cu_tbl_empty"))}</div>`;
@@ -4201,7 +4202,7 @@ function colabMultiSwitcher(realPools, activeId, tab, hostsById, now = (D?.gener
   const headHtml = `<b>${esc(t("colab.sw_head_cnt", {n: realPools.length}))}</b>${helpTip("colab_overview")}`
     + `<span class="mut">·</span><span>${t("colab.sw_head_active", {used: `<b>${totSlots}`, max: `${totMax}</b>`})}</span>`
     + `<span class="mut">·</span><span>${t("colab.sw_head_q", {n: `<b>${totQ}</b>`})}</span>`
-    + `<span class="mut">·</span><span>${t("colab.sw_head_bal", {cu: `<b>${g1(totBal)}</b>`})}</span>`;
+    + `<span class="mut">·</span><span>${t("colab.sw_head_bal", {cu: `<b>${fmtCu(totBal)}</b>`})}</span>`;
   const supplyShort = {
     rescuing: t("colab.supply_rescuing_lbl"),
     release_unconfirmed: t("colab.supply_rel_unconf_lbl"),
@@ -4219,7 +4220,7 @@ function colabMultiSwitcher(realPools, activeId, tab, hostsById, now = (D?.gener
     const qN = p.waiting_total ?? p.job_counts?.queued ?? 0;
     const sm = colabSupplyMeta(p, now);
     const hasBal = typeof p.balance === "number" && Number.isFinite(p.balance);
-    const balTxt = hasBal ? `${p.balance >= 10 ? Math.round(p.balance) : g1(p.balance)} CU` : "";
+    const balTxt = hasBal ? `${p.balance >= 10 ? Math.round(p.balance) : fmtCu(p.balance)} CU` : "";
     /** @type {"ok"|"warn"|"bad"|"off"|"acc"} */
     let dot = "ok";
     if (sm.level === "bad" || (p.grab_attention && !p.grab_attention.paused_only)) dot = "bad";
@@ -4234,7 +4235,7 @@ function colabMultiSwitcher(realPools, activeId, tab, hostsById, now = (D?.gener
       meta = [busy, balTxt].filter(Boolean).join(" · ") || t("colab.mem_act_idle");
     }
     const lbl = p.label || p.pool_id;
-    const tipParts = [sm.kind !== "ok" ? sm.label : "", t("colab.sw_head_active", {used: liveN, max: effCap}), t("colab.sw_head_q", {n: qN}), hasBal ? t("colab.sw_tip_bal", {cu: g1(p.balance)}) : ""].filter(Boolean);
+    const tipParts = [sm.kind !== "ok" ? sm.label : "", t("colab.sw_head_active", {used: liveN, max: effCap}), t("colab.sw_head_q", {n: qN}), hasBal ? t("colab.sw_tip_bal", {cu: fmtCu(p.balance)}) : ""].filter(Boolean);
     return {
       id: p.pool_id,
       label: lbl,
@@ -4698,7 +4699,7 @@ function colabWeightSec(st, p, owner, isOwner, canEditWeights) {
     return `<div class="colab-w-row">
       <div class="colab-w-who">
         <span class="colab-w-nm"><i class="dot" style="background:${col}"></i><b>${esc(r.user)}</b>${roleTag}</span>
-        <span class="colab-w-cu sm mut num">${esc(t("colab.w_cu7d", {cu: g1(r.cu7d)}))}</span>
+        <span class="colab-w-cu sm mut num">${esc(t("colab.w_cu7d", {cu: fmtCu(r.cu7d)}))}</span>
       </div>
       <div class="colab-w-ctl">
         <span class="colab-w-pct sm mut num" data-cedw-pct="${esc(r.user)}">${pct}%</span>

@@ -1080,6 +1080,34 @@ module.exports = function register(ctx) {
     has(hColab, "按人按笔自动拆账明细", "多人共享池底部应提供按人拆账明细表");
     has(hColab, 'class="colab-ledger-tbl"', "拆账表必须使用独立 colab-ledger-tbl 防移动端复写共享盘列标签");
     has(hColab, 'data-label="分摊 CU"', "拆账表单元格应带 data-label 供窄屏展示真实列名");
+    // #1516：唯一 fmtCu / fmtCuFull 智能小额精度与拆账明细汇总一致性
+    for (const [expr, want, msg] of [
+      ['fmtCu(0)', "0.0", "0 显示 0.0"],
+      ['fmtCu(555.12)', "555.1", ">=1 保留 1 位小数"],
+      ['fmtCu(0.99999)', "1.0", "进位至 1 时保持 1 位小数"],
+      ['fmtCu(0.11)', "0.11", "0.11 保留 2 位"],
+      ['fmtCu(0.1)', "0.10", "0.1 保留至少 2 位"],
+      ['fmtCu(0.0915)', "0.0915", "0.0915 保留 4 位"],
+      ['fmtCu(0.0134)', "0.0134", "0.0134 保留 4 位"],
+      ['fmtCu(0.0051)', "0.0051", "0.0051 不可抹为 0.0"],
+      ['fmtCu(0.005)', "0.005", "小额去掉无意义尾零"],
+      ['fmtCuFull(0.0051)', "0.0051", "悬停完整 4 位精度"],
+    ]) ok(run(C, expr) === want, `${msg}: got ${run(C, expr)}`);
+    const hMicroCu = run(C, `colabCuFoldSec({
+      pool_id: "colab:micro", is_owner: false, members: ["boss", "amy"],
+      cu_summary: {
+        total_cu: 0.0051,
+        rows: [
+          {id: 1, t0: D.generated - 60, t1: D.generated, kind: "pool_job", user: "amy", project: "p1", job_name: "j1", cu: 0.0017},
+          {id: 2, t0: D.generated - 60, t1: D.generated, kind: "pool_idle", user: "amy", project: null, job_name: null, cu: 0.0034},
+        ],
+      },
+    }, D.generated)`);
+    has(hMicroCu, "0.0051 CU", "小额 CU 汇总行应保留 4 位精度");
+    has(hMicroCu, "0.0017 CU", "小额 CU 明细行不可抹成 0.0");
+    has(hMicroCu, "0.0034 CU", "热卡待命小额明细应保留 4 位精度");
+    has(hMicroCu, 'data-tip="0.0051 CU"', "汇总行悬停应给出完整 4 位 CU");
+    has(hMicroCu, 'data-tip="0.0017 CU"', "明细行悬停应给出完整 4 位 CU");
     has(hAllColab, "热卡待命", "warm_idle 热卡应展示热卡待命");
     ok(!hAllColab.includes('data-hid="colab-l4-idle" data-managed="1"'), "warm_idle 热卡不可提供可点释卡或停单保卡");
     ok(!hAllColab.includes("1 位搭档") && !hAllColab.includes("2 人池"), "绝不可写死 1 位搭档或 2 人池");
