@@ -906,15 +906,19 @@ class DurationTest(SmallTest):
     def test_extreme_ratios_bounded_after_evidence_checks(self):
         rows = [self.rec(n, 600, 60, gpu="A") for n in ("first", "second")]
         self.assertEqual(self.dur(rows[:1] * 2, "full", 60)["src"], "清单估时")
-        for name in ("full", "first"):
-            for model, cut in (("A", 360), ("B", 450)):
-                with self.subTest(name=name, model=model):
-                    d = self.dur(rows, name, 60, model=model)
-                    self.assertEqual((d["k"], d["min"], d["cut"]), (5, 300, cut))
-        # 同类中位数可信，异常最长一次只能把截止抬到估时的 5 倍。
+        for name, model, expected in (("full", "A", (5, 300, 360)), ("full", "B", (5, 300, 450)),
+                                      ("first", "B", (5, 300, 450)), ("first", "A", (10, 600, 720))):
+            with self.subTest(name=name, model=model):
+                d = self.dur(rows, name, 60, model=model)
+                self.assertEqual((d["k"], d["min"], d["cut"]), expected)
+        # 同型号同估时保留最长实测，改估时或换卡型才限制折算倍率。
         mixed = [self.rec(f"full_s{i}", m, 60, gpu="A") for i, m in enumerate((60, 90, 600))]
         d = self.dur(mixed, "full", 60, model="A")
-        self.assertEqual((d["min"], d["cut"], d["hist_max"]), (90, 300, 300))
+        self.assertEqual((d["min"], d["cut"], d["hist_max"]), (90, 600, 600))
+        self.assertNotIn("倍率封顶", d["cut_src"])
+        changed = self.dur(mixed, "full", 80, model="A")
+        self.assertEqual((changed["min"], changed["cut"], changed["hist_max"]), (120, 400, 400))
+        self.assertIn("倍率封顶", changed["cut_src"])
         scaled = self.m.sched.same_dur(mixed, {"name": "full"}, 60, 1, scale=2)
         self.assertEqual((scaled["min"], scaled["cut"]), (180, 600))
 

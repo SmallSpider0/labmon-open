@@ -2081,11 +2081,14 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None, model=None, h
         qs = [q for _, q in used]
         q = statistics.median(qs)
         if cur or trusted(q):
-            # 同型号同估时的中位数就是实测时长。短任务保留两小时内的实测中位数，不放宽离群最长值。
-            cap = max(_C.RATIO_CAP, _C.RATIO_SCALE_MIN_EST / e) if cur and not other and scale is None else _C.RATIO_CAP
-            q = min(q, cap)
-            hi = e * max(q, min(max(qs), _C.RATIO_CAP))
-            limit = "（倍率封顶）" if max(qs) > _C.RATIO_CAP else ""
+            # 同型号同估时直接采用实测中位数和最长值，只有外推才限制倍率。
+            peak = max(qs)
+            limit = ""
+            if (not cur or other or scale is not None) and peak > _C.RATIO_CAP:
+                q = min(q, _C.RATIO_CAP)
+                peak = _C.RATIO_CAP
+                limit = "（倍率封顶）"
+            hi = e * peak
             cr_used = _sample_c_ref([h for h, _ in used])
             if scale is not None:
                 sm = src_model or gpus_of(same)

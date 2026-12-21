@@ -1785,16 +1785,17 @@ class AdmissionUnitTest(UnitBase, MediumTest):
     def test_deadline_after_short_trials_and_repeated_underestimates(self):
         now = self.hosts.freeze()
         self.cards(40000)
-        for samples, est, left, dur, cut, blocked in (
-            ([(15, 92)] * 2, 260, 360, 260, 312, False),
-            ([(20, 50)] * 2, 260, 360, 260, 312, False),
-            ([(15, 92), (20, 50)], 260, 360, 260, 312, False),
-            ([(120, 240)] * 2, 120, 270, 240, 288, True),
+        for prefix, samples, est, left, dur, cut, blocked in (
+            ("trial", [(15, 92)] * 2, 260, 360, 260, 312, False),
+            ("trial", [(20, 50)] * 2, 260, 360, 260, 312, False),
+            ("trial", [(15, 92), (20, 50)], 260, 360, 260, 312, False),
+            ("trial", [(120, 240)] * 2, 120, 270, 240, 288, True),
+            ("full_s", [(10, 240)], 10, 180, 240, 288, True),
         ):
             with self.subTest(samples=samples):
                 q, = self.hosts.queues({"demo": [f"full|true # tag=batch est_min={est} vram=1"]})
                 Path(q["state"]).mkdir(parents=True, exist_ok=True)
-                self.w.hist = [usage_row(f"trial{i}", "demo", now - actual * 60, now, tag="batch", est_min=old)
+                self.w.hist = [usage_row(f"{prefix}{i}", "demo", now - actual * 60, now, tag="batch", est_min=old)
                                for i, (old, actual) in enumerate(samples)]
                 self.w.ovr = [{"kind": "deadline", "at": now + left * 60}]
                 self.w.queue_durs([q])
