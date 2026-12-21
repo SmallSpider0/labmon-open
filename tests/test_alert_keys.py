@@ -1684,9 +1684,12 @@ class FailureEventTest(MediumTest):
             PR.queue_gpu_queue(self.q)
 
     def test_reused_inode_without_birthtime_after_retry(self):
+        from types import SimpleNamespace
+
         marker = self.disk_queue()
         state = marker.parent
         real_stat = PR.os.stat
+        marker_ino = 100
 
         def stat(path, *args, **kwargs):
             result = real_stat(path, *args, **kwargs)
@@ -1694,11 +1697,19 @@ class FailureEventTest(MediumTest):
                 fields = list(result)
                 fields[1] = 17
                 return PR.os.stat_result(fields)
+            if str(path) == str(marker):
+                # 用仅含 POSIX 字段的命名空间剥离 st_birthtime（macOS 的 stat_result 描述符仍返回 None）
+                return SimpleNamespace(
+                    st_mode=result.st_mode, st_ino=marker_ino, st_dev=result.st_dev, st_nlink=result.st_nlink,
+                    st_uid=result.st_uid, st_gid=result.st_gid, st_size=result.st_size,
+                    st_atime=result.st_atime, st_mtime=result.st_mtime, st_ctime=result.st_ctime,
+                    st_atime_ns=result.st_atime_ns, st_mtime_ns=result.st_mtime_ns, st_ctime_ns=result.st_ctime_ns,
+                )
             return result
 
         cfg = dict(self.q, project=self.pid, names=["task"])
         with mock.patch.object(PR.os, "stat", side_effect=stat):
-            for mark in (100, 999, 999):
+            for marker_ino, mark in enumerate((100, 999, 999), start=101):
                 state.mkdir(exist_ok=True)
                 marker.touch()
                 PR.os.utime(marker, (mark, mark))
