@@ -342,3 +342,99 @@ platform_pool = "pool-a"
         self.assertEqual(snap["hosts"][0]["last_ok"], self.now - 180)
         self.assertFalse(any(a["key"].startswith("no_work:") for a in snap["alerts"]))
         self.assertNotIn("pending_no_work", load_json(WT.state_file(self.out), {}))
+
+
+def _sync_gather(items: dict, fn, *_args):
+    return {"ok": True, "since": None}, {k: fn(v) for k, v in items.items()}
+
+
+class ProbeCacheRaceRegressionTest(SmallTest):
+    def setUp(self):
+        self.d = isolated(self).resolve()
+        self.now = time.time()
+        save_json(state_dir() / "snapshot.json", {"generated": self.now, "hosts": [], "regs": []})
+
+    def test_clear_during_gather_rejects_inflight_probe_and_prevents_resurrection(self):
+        _write_hosts_toml(self.d / "hosts.toml", """
+[[hosts]]
+id = "demo-01"
+ssh = "198.51.100.10"
+port = 15151
+""")
+        out = _write_proj("demo-inflight", "demo-01")
+        lp = C._last_probe_path(out / ".labmon", "demo-01")
+        save_json(lp, _stale_queue_probe(self.now - 300))
+        save_json(out / ".labmon" / "state.json", {"hosts": {"demo-01": {"fails": 2, "last_ok": self.now - 300}}})
+        cfg = PJ.load_cfg("demo-inflight")
+
+        def _fake_probe(_cfg, _host):
+            # 模拟 gather 探测期间发生归还/复用 ID 清理，随后在途旧探针才返回
+            ST.clear_host_probe_cache("demo-01", now=self.now)
+            return _stale_queue_probe(self.now - 300, pid=4321), None
+
+        with mock.patch.object(C.L, "gather", side_effect=_sync_gather), \
+                mock.patch.object(C, "run_probe", side_effect=_fake_probe):
+            snap = C.collect(cfg, out_dir=out, use_ssh=True, write_html=False)
+        self.assertFalse(lp.exists())
+        self.assertFalse(snap["hosts"][0]["ok"])
+        self.assertFalse(snap["hosts"][0].get("stale"))
+        self.assertIsNone(snap["hosts"][0].get("last_ok"))
+        self.assertTrue(snap["lanes"][0]["missing"])
+        self.assertFalse(any(a["key"].startswith(("lock_dead:", "no_work:", "host_down:")) for a in snap["alerts"]))
+        st = load_json(out / ".labmon" / "state.json", {})
+        self.assertEqual(st["probe_cleared"]["demo-01"], round(self.now, 3))
+        self.assertNotIn("demo-01", st.get("hosts") or {})
+
+    def test_no_work_key_does_not_regress_when_latest_host_goes_stale(self):
+        _write_hosts_toml(self.d / "hosts.toml", """
+[[hosts]]
+id = "h1"
+ssh = "198.51.100.11"
+port = 15151
+
+[[hosts]]
+id = "h2"
+ssh = "198.51.100.12"
+port = 15152
+""")
+        pdir = PJ.root() / "demo-two"
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "monitor.toml").write_text(
+            'title = "demo-two"\ninterval = 120\n'
+            '[[queues]]\nid = "q1"\nhost = "h1"\nroot = "/data/d"\njobs = "jobs/q1.txt"\n'
+            '[[queues]]\nid = "q2"\nhost = "h2"\nroot = "/data/d"\njobs = "jobs/q2.txt"\n',
+            encoding="utf-8",
+        )
+        out = PJ.out_dir("demo-two")
+        (out / ".labmon").mkdir(parents=True, exist_ok=True)
+        save_json(WT.state_file(out), {"wait_t": self.now - 10, "reported": [], "last": {}})
+        t1, t2 = round(self.now - 600), round(self.now - 300)
+
+        def _done_probe(qid: str, jname: str, end_ts: float) -> dict:
+            return {
+                "t": self.now - 10, "host": qid,
+                "queues": {qid: {"jobs": [{"name": jname, "cmd": "python e.py"}], "marks": {f"{jname}.done": end_ts},
+                                 "log_tail": [], "lock_alive": False, "current": [], "activity": end_ts}},
+                "gpu": [], "mounts": [], "checks": [],
+            }
+
+        cfg = PJ.load_cfg("demo-two")
+        # 第 1 轮：两台主机均新鲜确认完工，产出 no_work:t2
+        with mock.patch.object(C.L, "gather", side_effect=_sync_gather), \
+                mock.patch.object(C, "run_probe", side_effect=lambda _c, h: (
+                    _done_probe("q1", "j1", t1) if h["id"] == "h1" else _done_probe("q2", "j2", t2), None
+                )):
+            s1 = C.collect(cfg, out_dir=out, use_ssh=True, write_html=False)
+        self.assertEqual(s1["no_work_since"], t2)
+        self.assertEqual([a["key"] for a in s1["alerts"] if a["key"].startswith("no_work:")], [f"no_work:{t2}"])
+        # 第 2 轮：较晚完工的 h2 短暂失联并回退同代缓存，no_work key 须保持 t2 不回退为 t1
+        with mock.patch.object(C.L, "gather", side_effect=_sync_gather), \
+                mock.patch.object(C, "run_probe", side_effect=lambda _c, h: (
+                    (_done_probe("q1", "j1", t1), None) if h["id"] == "h1" else (None, "短暂抖动")
+                )):
+            s2 = C.collect(cfg, out_dir=out, use_ssh=True, write_html=False)
+        h_map = {h["id"]: h for h in s2["hosts"]}
+        self.assertTrue(h_map["h2"]["stale"])
+        self.assertEqual(s2["no_work_since"], t2)
+        self.assertEqual([a["key"] for a in s2["alerts"] if a["key"].startswith("no_work:")], [f"no_work:{t2}"])
+        self.assertEqual(load_json(WT.state_file(out), {})["pending_no_work"]["key"], f"no_work:{t2}")
