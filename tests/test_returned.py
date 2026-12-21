@@ -411,6 +411,54 @@ class WaitGoneTest(IdleCheckTest):
         C._wait_gone(cfg, s3, self.d / "out", t2 + 60)
         self.assertEqual(s3["alerts"], [])
 
+    def test_job_wait_clears_leftover_no_work_nonblocking(self):
+        """#1563：--job 有活跃/排队任务时遗留 pending_no_work/no_work 归入 notes、commit_delivery 清红框不 exit 1；无活跃任务或普通 wait 仍唤醒。"""
+        from labmon import projects as PJ, waits as WT
+        now = time.time()
+        cfg_file = self.d / "out.toml"
+        cfg_file.write_text('id = "out"\ntitle = "测试项目"\n')
+        PJ.put_config("out", cfg_file.read_text(), {})
+        out_dir = PJ.out_dir("out")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        sf = WT.state_file(out_dir)
+        nw_key = f"no_work:{round(now - 20)}"
+        st_init = {"wait_t": now - WT.WAIT_ALERT_GRACE_S - 60, "reported": [], "last": {},
+                   "pending_no_work": {"key": nw_key, "since": now - 20, "msg": "上一批跑完"}}
+        sf.parent.mkdir(parents=True, exist_ok=True)
+        sf.write_text(json.dumps(st_init))
+        # 1) --job 有 running 任务且 snapshot.alerts 尚未补入 pending_no_work：直接经 waits.wait 归入 notes 并清 pending_no_work
+        snap_run = {"generated": now, "hosts": [{"id": "h", "label": "h"}],
+                    "lanes": [{"id": "q1", "host": "h", "unfinished": 1, "paused": None}],
+                    "jobs": [{"id": "j2", "lane": "q1", "status": "running"}], "no_work_since": None, "alerts": []}
+        (out_dir / "snapshot.json").write_text(json.dumps(snap_run))
+        delivered = []
+        res = WT.wait("out", ["j2"], hold=0, on_deliver=delivered.append)
+        self.assertEqual(res["new"], {})
+        self.assertIn(nw_key, res.get("notes", {}))
+        self.assertIn("已确认上一批跑空提醒", res["notes"][nw_key])
+        self.assertNotIn("pending_no_work", json.loads(sf.read_text()))
+        # 后续 collect 不再产生红框，再次 wait 也不重复
+        s_next = {**snap_run, "alerts": []}
+        C._wait_gone({"id": "out"}, s_next, out_dir, now + 30)
+        self.assertEqual(s_next["alerts"], [])
+        self.assertIsNone(WT.wait("out", ["j2"], hold=0).get("notes"))
+
+        # 2) 非 --job 模式，或 --job 中已无 running/queued 任务（如 blocked）：no_work 仍走 new 立即唤醒
+        nw2 = f"no_work:{round(now - 10)}"
+        snap_blk = {**snap_run, "lanes": [{"id": "q1", "host": "h", "unfinished": 1, "paused": None, "dep": "failed", "waiting": "依赖失败"}],
+                    "jobs": [{"id": "j3", "lane": "q1", "status": "queued"}],
+                    "alerts": [C.alert(nw2, "agent", "上一批跑完")]}
+        (out_dir / "snapshot.json").write_text(json.dumps(snap_blk))
+        res_blk = WT.wait("out", ["j3"], hold=0)
+        self.assertIn(nw2, res_blk["new"])
+        self.assertIsNone(res_blk.get("notes"))
+
+        nw3 = f"no_work:{round(now - 5)}"
+        (out_dir / "snapshot.json").write_text(json.dumps({**snap_run, "alerts": [C.alert(nw3, "agent", "项目跑空")]}))
+        res_plain = WT.wait("out", None, hold=0)
+        self.assertIn(nw3, res_plain["new"])
+        self.assertIsNone(res_plain.get("notes"))
+
     def test_paused_placeholder_hold_and_partial_host_pause(self):
         """P1-4：排除 worker paused 占位行与人工 hold 任务；全局暂停且 no_work_since 非空时不误升级旧失败但仍兜底 no_work；部分暂停保活。"""
         from labmon import waits as WT

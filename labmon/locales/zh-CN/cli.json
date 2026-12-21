@@ -201,5 +201,7 @@
   "wait_back": "看板服务又连上了：{start} 到 {end} 连不上（{minutes} 分钟）。这期间出现又消失的告警不会再报，用 labmon status、labmon check 看看有没有错过的事（任务失败、借到卡、页面上的改动）",
   "wait_unknown": "[labmon] 看板认不出这个命令行的版本（{version}，看板在跑 {server}）：照常等；要与看板一致就跑 labmon update",
   "wait_delay": "[labmon] 暂时更新不了，继续等待：{reason}",
-  "wait_alerts": "[labmon] {time} 新告警 {count} 条"
+  "wait_alerts": "[labmon] {time} 新告警 {count} 条",
+  "wait_notes": "[labmon] {time} 通知 {count} 条（继续等待）",
+  "wait_reattach_hint": "[labmon] 提示：盯跑的任务仍在排队/运行，处理上述告警后请重新挂载原 labmon wait 命令。"
 }

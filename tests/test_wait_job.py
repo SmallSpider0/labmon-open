@@ -390,6 +390,69 @@ class CmdWaitJobTest(_Base, LargeTest):
         self.assertNotIn("新告警", text)                                         # 作废只在任务那段写一次，也不先单独唤醒
         self.assertIn("  - x：作废：", text)
 
+    def test_nonblocking_deploy_and_report_notes_end_to_end(self):
+        # 真实上游链路：deploy.tell_sessions -> records.tell/told -> overview wake -> waits._wait -> commit_delivery -> __main__._wait_poll
+        from labmon import deploy as DP, records as RC
+        now = time.time()
+        self.put([job("x", "a", "running")])
+        DP.tell_sessions("abc1234", ["abc1234 fix: cli"], ["labmon/__main__.py"], restart=False, projects=["p1"])
+        RC.tell("p1", "report", "问题报告的修复已部署上线：R-01", t=now - 1, src="部署", quiet=True)
+        save_json(state_dir() / "snapshot.json", {"generated": now, "wake": RC.told(now)})
+        rc, text = self.run_wait(["x"], [lambda: self.put([job("x", "a", "done", end_ts=time.time())])])
+        self.assertEqual(rc, 0)
+        self.assertIn("通知 2 条（继续等待）", text)
+        self.assertIn("abc1234", text)
+        self.assertIn("R-01", text)
+        self.assertNotIn("新告警", text)
+        self.assertEqual(text.count("page:deploy:p1:"), 1)
+        self.assertEqual(text.count("page:report:p1:"), 1)
+        st = json.loads(W.state_file(self.out).read_text())
+        self.assertTrue(any(k.startswith("page:deploy:p1:") for k in st["reported"]))
+        self.assertTrue(any(k.startswith("page:report:p1:") for k in st["reported"]))
+
+    def test_plain_wait_nonblocking_deploy_and_blocking_skill_or_admin(self):
+        # 默认全项目 wait：纯信息部署不打断；含 skills/ 的部署与 page:admin 仍立即 exit 1
+        from labmon import deploy as DP, records as RC
+        now = time.time()
+        self.put([job("x", "a", "running")])
+        DP.tell_sessions("abc1234", ["abc1234 fix: serve"], ["labmon/serve.py"], restart=True, projects=["p1"])
+        save_json(state_dir() / "snapshot.json", {"generated": now, "wake": RC.told(now)})
+
+        def push_skill():
+            DP.tell_sessions("def5678", ["def5678 feat: skill"], ["skills/lab-experiments/SKILL.md"], restart=False, projects=["p1"])
+            save_json(state_dir() / "snapshot.json", {"generated": time.time(), "wake": RC.told()})
+
+        rc, text = self.run_wait([], [push_skill])
+        self.assertEqual(rc, 1)
+        self.assertIn("通知 1 条（继续等待）", text)
+        self.assertIn("abc1234", text)
+        self.assertIn("新告警 1 条", text)
+        self.assertIn("def5678", text)
+        self.assertNotIn("盯跑的任务仍在排队/运行", text)
+
+        RC.tell("p1", "admin", "请核对队列", t=time.time() + 1, src="管理员（boss）")
+        save_json(state_dir() / "snapshot.json", {"generated": time.time() + 2, "wake": RC.told(time.time() + 2)})
+        rc2, text2 = self.run_wait([], [])
+        self.assertEqual(rc2, 1)
+        self.assertIn("page:admin:p1:", text2)
+
+    def test_legacy_tell_without_quiet_flag_compat(self):
+        # 兼容升级前未带 quiet 字段的旧 wake：report 与无 skill 部署进 notes；含 skill 部署进 new
+        now = time.time()
+        sf = self.d / "w_legacy.json"
+        wakes = [
+            {"key": "page:report:p1:1", "projects": ["p1"], "msg": "部署 10:00：报告已上线"},
+            {"key": "page:deploy:p1:2", "projects": ["p1"], "msg": "部署 10:01：看板已部署到 abc1234（已重启看板）"},
+            {"key": "page:deploy:p1:3", "projects": ["p1"], "msg": "部署 10:02：看板已部署到 def5678（已更新 skill）"},
+            {"key": "page:config:p1:4", "projects": ["p1"], "msg": "看板页面上 10:03：改了配置"},
+        ]
+        save_json(self.ov, {"generated": now, "wake": wakes})
+        self.put([job("x", "a", "running")])
+        notes = {}
+        new = W.wait_check(self.cfg, self.out, sf, self.ov, out_notes=notes)
+        self.assertEqual(set(notes), {"page:report:p1:1", "page:deploy:p1:2"})
+        self.assertEqual(set(new), {"page:deploy:p1:3", "page:config:p1:4"})
+
 
 class CmdWaitClientTest(_Base, LargeTest):
     """已打桩看板调用的命令行用例，仍会经版本与会话识别调用 git 或 ps。"""
@@ -732,6 +795,33 @@ class CmdWaitClientTest(_Base, LargeTest):
         self.assertIn("等的任务都有结果了（6 个）：5 成功、1 失败", out_bad)
         self.assertIn("  - j6：失败；日志 h:/l/j6.log", out_bad)
         self.assertNotIn("  - j1：", out_bad)
+
+    def test_notes_before_done_and_reattach_hint_locales(self):
+        from labmon import i18n
+        cfg = str(self.d / "m.toml")
+        # 1) 同轮 notes + done=True：先打 notes 再按终态返回 0 / JOB_BAD_RC
+        p_ok = {"done": True, "notes": {"page:report:p1:1": "报告已上线"}, "jobs": [{"name": "x", "st": "done", "text": "成功"}]}
+        with mock.patch.object(M, "_sync", return_value={"act": "same"}), mock.patch.object(M.client, "call", return_value=p_ok), \
+             contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(M.cmd_wait(cfg, ["x"]), 0)
+        out_ok = buf.getvalue()
+        self.assertLess(out_ok.index("报告已上线"), out_ok.index("等的任务都有结果了"))
+        p_bad = {"done": True, "notes": {"page:deploy:p1:2": "看板已部署"}, "jobs": [{"name": "x", "st": "failed", "text": "失败"}]}
+        with mock.patch.object(M, "_sync", return_value={"act": "same"}), mock.patch.object(M.client, "call", return_value=p_bad), \
+             contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(M.cmd_wait(cfg, ["x"]), M.JOB_BAD_RC)
+        self.assertLess(buf.getvalue().index("看板已部署"), buf.getvalue().index("等的任务都有结果了"))
+        # 2) --job 且 not done 遇真告警 exit 1：末尾含中英双语重挂提示
+        p_alert = {"done": False, "new": {"failed:z": "z 失败"}, "jobs": [{"name": "x", "st": "running", "text": "在 h 上跑"}]}
+        for lang, want in (("zh-CN", "请重新挂载原 labmon wait 命令"), ("en", "Re-attach the original labmon wait command")):
+            tok = i18n.CLI_PREF.set(lang)
+            try:
+                with mock.patch.object(M, "_sync", return_value={"act": "same"}), mock.patch.object(M.client, "call", return_value=p_alert), \
+                     contextlib.redirect_stdout(io.StringIO()) as buf:
+                    self.assertEqual(M.cmd_wait(cfg, ["x"]), 1)
+                self.assertIn(want, buf.getvalue().strip().splitlines()[-1])
+            finally:
+                i18n.CLI_PREF.reset(tok)
 
 
 class CollectLogsDirTest(LargeTest):

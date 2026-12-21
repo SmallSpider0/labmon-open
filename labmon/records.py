@@ -295,7 +295,7 @@ def _tell_deployed(origs: dict[str, _Event], latest: dict[str, _Event]) -> None:
         if o.get("reporter"):
             by_user.setdefault(o["reporter"], []).append(line)
     for pid, lines in by_proj.items():
-        tell(pid, "report", i18n.notice("deployed_tell", reports=i18n.notice_parts(lines)), src="部署")
+        tell(pid, "report", i18n.notice("deployed_tell", reports=i18n.notice_parts(lines)), src="部署", quiet=True)
     for name, lines in by_user.items():
         notify([i18n.notice("deployed", title="deployed_title", reports=i18n.notice_parts(lines))], to=[name], cat="project_alert")
 
@@ -976,20 +976,30 @@ def _tell_file() -> Path:
     return state_dir() / "tell.jsonl"
 
 
-def tell(project: str, what: str, text: str, t: float | None = None, src: str = "看板页面上") -> str:
+def tell(project: str, what: str, text: str, t: float | None = None, src: str = "看板页面上", *, quiet: bool | None = None) -> str:
     """页面上的改动告诉这个项目的实验会话（#121）：记一行到状态目录的 tell.jsonl（保留 TELL_KEEP_S），told 每轮并进全局快照的 wake，
     labmon wait 报一次、labmon check 也列出。what 是改动的种类（move、rm、restore、pause、resume、config…，进 wake 的 key）；
-    text 写做了什么、要接着用怎么办。返回落盘的那句（「<src> MM-DD HH:MM：text」；src 缺省「看板页面上」，看板升级时的迁移另写）。命令行做的一般不经这里（会话自己做的，或在终端里另有记录）；改借用约定例外（借不借由用户定、会话不知道，borrow._tell_retime 的 src 写命令行，#127）。"""
+    text 写做了什么、要接着用怎么办；quiet 为布尔值时透传给 wake（True 为纯信息通知、不打断 labmon wait，#1563）。
+    返回落盘的那句（「<src> MM-DD HH:MM：text」；src 缺省「看板页面上」，看板升级时的迁移另写）。命令行做的一般不经这里（会话自己做的，或在终端里另有记录）；改借用约定例外（借不借由用户定、会话不知道，borrow._tell_retime 的 src 写命令行，#127）。"""
     from .config import fmt_time                  # config 在顶层 import 本模块（log_events），这里延迟 import 免得成环
     t = time.time() if t is None else t
     msg = f"{src} {fmt_time(t)}：{text}"
-    append_row(_tell_file(), {"t": round(t, 3), "what": what, "project": project, "msg": msg}, TELL_KEEP_S, t)
+    row: _Event = {"t": round(t, 3), "what": what, "project": project, "msg": msg}
+    if quiet is not None:
+        row["quiet"] = bool(quiet)
+    append_row(_tell_file(), row, TELL_KEEP_S, t)
     return msg
 
 
 def told(t: float | None = None) -> list[_Event]:
-    """TELL_KEEP_S 内页面上的改动，给全局快照的 wake：{key "page:<what>:<项目>:<毫秒>", projects [项目], msg}。
+    """TELL_KEEP_S 内页面上的改动，给全局快照的 wake：{key "page:<what>:<项目>:<毫秒>", projects [项目], msg, quiet?}。
     不带 host：搬走、移除后那台可能已不在项目快照里，按主机定向会漏掉。"""
     t = time.time() if t is None else t
-    return [{"key": f"page:{r['what']}:{r['project']}:{int(r['t'] * 1000)}", "projects": [r["project"]], "msg": r["msg"]}
-            for r in _cached_rows(_tell_file()) if r.get("t") and t - r["t"] <= TELL_KEEP_S and r.get("project") and r.get("what")]
+    out: list[_Event] = []
+    for r in _cached_rows(_tell_file()):
+        if r.get("t") and t - r["t"] <= TELL_KEEP_S and r.get("project") and r.get("what"):
+            ev: _Event = {"key": f"page:{r['what']}:{r['project']}:{int(r['t'] * 1000)}", "projects": [r["project"]], "msg": r["msg"]}
+            if isinstance(r.get("quiet"), bool):
+                ev["quiet"] = r["quiet"]
+            out.append(ev)
+    return out

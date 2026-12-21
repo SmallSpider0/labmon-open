@@ -81,6 +81,7 @@ class WatchState(TypedDict):
 
 class WaitResult(TypedDict):
     new: _Alerts
+    notes: NotRequired[_Alerts]
     jobs: list[_NamedJob]
     watch: WatchState | None
     done: bool
@@ -512,12 +513,46 @@ def _wake_live(w: DB.JsonRow) -> bool:
     return not w["key"].startswith(CRASH_PREFIX) or w["until"] > util.now()
 
 
-def _wakes(pid: str, hosts: set[str] | None, overview: Path | None = None) -> _Alerts:
-    """全局快照 wake 里给这个项目的 {key: msg}。projects：只报给这些项目（None 为都报）；host：只报给项目快照里有这台主机的项目（要还、已还、对方在用），
+_SKILL_DEPLOY_MARKS = ("已更新 skill", "skill 已更新", "请重读对应文件")
+
+
+def is_quiet_wake(key: str, *, msg: str = "", quiet: bool | None = None, job_active: bool = False) -> bool:
+    """判定唤醒消息是否属于非阻塞纯信息通知（归入 notes，不触发 exit 1）。唯一实现（#1563）。
+    - --job 盯跑仍有活跃 running/queued 任务时（job_active=True），遗留 no_work:* 归入 notes 并照常记已读清红框；
+    - 显式携带布尔值 quiet 时优先按上游标记判定（deploy.tell_sessions / records._tell_deployed）；
+    - 兼容升级前未带 quiet 的旧 page:report: 与不含 skill 更新提示的旧 page:deploy:；
+    - 含 skills/ 改动的 page:deploy:、其他 page:* 与无活跃盯跑时的 no_work:* 一律返回 False，立即 exit 1 唤醒。"""
+    if key.startswith("no_work:"):
+        return bool(job_active)
+    if isinstance(quiet, bool):
+        return quiet
+    if key.startswith("page:report:"):
+        return True
+    if key.startswith("page:deploy:"):
+        return not any(mark in msg for mark in _SKILL_DEPLOY_MARKS)
+    return False
+
+
+def _quiet_note_text(key: str, msg: str) -> str:
+    if key.startswith("no_work:"):
+        return f"已确认上一批跑空提醒（当前任务仍在排队/运行）：{msg}"
+    return msg
+
+
+def _wake_entries(pid: str, hosts: set[str] | None, overview: Path | None = None) -> dict[str, tuple[str, bool | None]]:
+    """全局快照 wake 里给这个项目的 {key: (msg, quiet)}。projects：只报给这些项目（None 为都报）；host：只报给项目快照里有这台主机的项目（要还、已还、对方在用），
     hosts 为 None 时只取不带 host 的。overview：测试换一份全局快照用。"""
-    return {w["key"]: w["msg"] for w in ((load_json(overview, None) if overview else snapshot()) or {}).get("wake") or []
-            if (w.get("projects") is None or pid in w["projects"]) and (not w.get("host") or w["host"] in (hosts or ()))
-            and _wake_live(w)}
+    out: dict[str, tuple[str, bool | None]] = {}
+    for w in ((load_json(overview, None) if overview else snapshot()) or {}).get("wake") or []:
+        if (w.get("projects") is None or pid in w["projects"]) and (not w.get("host") or w["host"] in (hosts or ())) and _wake_live(w):
+            q = w.get("quiet")
+            out[w["key"]] = (w["msg"], q if isinstance(q, bool) else None)
+    return out
+
+
+def _wakes(pid: str, hosts: set[str] | None, overview: Path | None = None) -> _Alerts:
+    """全局快照 wake 里给这个项目的 {key: msg}（复用 _wake_entries）。"""
+    return {k: msg for k, (msg, _) in _wake_entries(pid, hosts, overview).items()}
 
 
 def check_told(cfg: DB.JsonRow, sf: Path, overview: Path | None = None, *, remember: bool = True) -> list[str]:
@@ -637,12 +672,16 @@ def wait_check(
     *,
     commit: bool = True,
     out_current: set[str] | None = None,
+    out_notes: _Alerts | None = None,
+    job_active: bool = False,
     viewer: str | None = None,
 ) -> _Alerts:
-    """读一次快照，返回新告警 {key: msg}（只报给会话看的：to 为 agent、both 的；报过的消失后 REWAKE_S 内再出现不再报，_new_alerts）。快照太旧（采集停了）也算一条告警。
+    """读一次快照，返回需立刻唤醒的新告警 {key: msg}（只报给会话看的：to 为 agent、both 的；报过的消失后 REWAKE_S 内再出现不再报，_new_alerts）。
+    非阻塞纯信息通知（is_quiet_wake：无 skills/ 的 page:deploy、page:report，以及 --job 活跃盯跑时的遗留 no_work:*）写入 out_notes（若提供），
+    仍照常纳入记账与 pending_no_work 清理；快照太旧（采集停了）也算一条告警。
     全局快照的 wake（借到卡、到了约定时间、对方在用、已归还、独占任务作废、依赖死锁 cycle）里与本项目有关的也当告警报。overview：测试换一份全局快照用。
     extra：另外要一起报的 {key: msg}（wait --job 的被等项目采集停了/死锁 JobWatch.stale；客户端同步配置的冲突、推不上），同样只报一次。
-    commit=False 时新告警暂不写入 reported，由调用方在响应写出成功后再调 commit_delivery 提交（#1146）。"""
+    commit=False 时新告警与 notes 暂不写入 reported，由调用方在响应写出成功后再调 commit_delivery 提交（#1146）。"""
     pid = cfg["id"]
     gone = PJ.archived_msg(pid)
     if gone:                                          # 已归档：每次都报、不记账（会话再跑 wait 也立刻知道），不报 collector_stale
@@ -658,12 +697,28 @@ def wait_check(
         if a.get("to") != "user" and _dep_cycle_lid(a, cycle_lids) is None
         and _wake_live(a)
     }   # 只给用户的（常驻主机 host_down:）不叫醒会话，labmon status 照列（#88、#715）；与 cycle_lanes 同一车道的 dep:...:cycle 精确归一到 cycle_wake_key 去重
+    if job_active:
+        pnw = load_json_strict(sf, {}).get("pending_no_work")
+        if isinstance(pnw, Mapping):
+            pnw_key = str(pnw.get("key") or "")
+            pnw_since = pnw.get("since")
+            if pnw_key.startswith("no_work:") and pnw_key not in current:
+                fb = (
+                    f"上一批实验于 {fmt_time(float(pnw_since))} 跑完"
+                    if isinstance(pnw_since, (int, float)) and not isinstance(pnw_since, bool)
+                    else "上一批实验已跑完"
+                )
+                current[pnw_key] = str(pnw.get("msg") or fb)
     if viewer:
         from .colab_pool.drive_plan import delivery_alerts
         current.update(delivery_alerts(pid, viewer))
     current.update(cycle_lanes)
     hosts = {h["id"] for h in (snap or {}).get("hosts", [])}     # 本项目的主机（与 serve.proj_events 同一口径）：登记所在的都算，车道跑完收起了也算（#117）
-    current.update(_wakes(pid, hosts, overview))
+    wake_entries = _wake_entries(pid, hosts, overview)
+    wake_quiet: dict[str, bool | None] = {}
+    for k, (msg, q) in wake_entries.items():
+        current[k] = msg
+        wake_quiet[k] = q
     current.update(extra or {})
     stale = collector_stale(cfg, snap, out)
     if stale:
@@ -674,13 +729,20 @@ def wait_check(
         current.update(dict.fromkeys(keys, current[keys[0]]))
     if out_current is not None:
         out_current.update(current)
-    new = {k: current[k] for k in _new_alerts(sf, current, commit=commit, snap=snap, stored_lanes=stored_lanes)}
+    all_new = {k: current[k] for k in _new_alerts(sf, current, commit=commit, snap=snap, stored_lanes=stored_lanes)}
     for keys in batches:
-        fresh = [k for k in keys if k in new]
+        fresh = [k for k in keys if k in all_new]
         if fresh:
             for k in fresh[1:]:
-                del new[k]
-            new[fresh[0]] = batch_notice(new[fresh[0]], keys, fresh)
+                del all_new[k]
+            all_new[fresh[0]] = batch_notice(all_new[fresh[0]], keys, fresh)
+    new: _Alerts = {}
+    for k, m in all_new.items():
+        if is_quiet_wake(k, msg=m, quiet=wake_quiet.get(k), job_active=job_active):
+            if out_notes is not None:
+                out_notes[k] = _quiet_note_text(k, m)
+        else:
+            new[k] = m
     return new
 
 
@@ -1901,16 +1963,22 @@ def _wait(pid: str, names: list[str], watch: Mapping[str, Any] | None, hold: flo
                         with _RID_LOCK:
                             _ACTIVE[pid] = _ACTIVE.get(pid, 0) + 1
                         active = True
+                    done = bool(st) and all(x["final"] for x in st.values())
+                    job_active = bool(w) and not done and any(x["st"] in ("running", "queued") for x in st.values())
+                    notes: _Alerts = {}
                     raw_new = wait_check(
                         cfg, out, sf, overview, {**(w.stale if w else {}), **extra},
-                        commit=not defer_commit, out_current=cur_keys, viewer=who,
+                        commit=not defer_commit, out_current=cur_keys, out_notes=notes,
+                        job_active=job_active, viewer=who,
                     )
                     new = {k: m for k, m in raw_new.items() if k not in w.void_keys} if w else raw_new     # 等的任务的 void: 只在任务那段写
-                    done = bool(st) and all(x["final"] for x in st.values())
-                    if new or done or mono_now >= mono_end:
-                        pending = [k for k in raw_new if k != "archived"] if (defer_commit and raw_new) else []
+                    all_pending = [k for k in (*raw_new, *notes) if k != "archived"]
+                    if new or notes or done or mono_now >= mono_end:
+                        pending = all_pending if (defer_commit and all_pending) else []
                         res: WaitResult = {"new": new, "jobs": [{"name": w.name(k), **x} for k, x in st.items()] if w else [],
                                            "watch": w.state() if w else None, "done": done}
+                        if notes:
+                            res["notes"] = notes
                         if defer_commit and (pending or rid) and committing is not None:
                             with _RID_LOCK:
                                 _COMMITTING[pid] = _COMMITTING.get(pid, 0) + 1
@@ -1919,8 +1987,8 @@ def _wait(pid: str, names: list[str], watch: Mapping[str, Any] | None, hold: flo
                             with _RID_LOCK:
                                 _RIDS[rid] = (util.now(), res)
                         return res, pending, cur_keys, sf
-                if defer_commit and raw_new:
-                    commit_delivery(pid, sf, [k for k in raw_new if k != "archived"], cur_keys)
+                if defer_commit and all_pending:
+                    commit_delivery(pid, sf, all_pending, cur_keys)
             nap.wait(min(1.0, max(0.0, mono_end - mono_now)))
     finally:
         if active:

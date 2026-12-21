@@ -4,7 +4,7 @@
 
 Shared workflow and rules live in [SKILL.md](SKILL.md). Only the way each client attaches `labmon wait` differs:
 
-When you receive a long-queue idle-GPU hint, keep `wait` running. Check the environment and data on the target host or pool first; if it is ready and worth switching, confirm the original job is still queued, cancel it cleanly, and only then resubmit. Otherwise ignore the hint and keep waiting.
+When you receive a long-queue idle-GPU hint or non-blocking notes (informational `deploy`/`report` broadcasts or a leftover `no_work:` while watched jobs are still running/queued), keep `wait` running. For idle-GPU hints, check the environment and data on the target host or pool first; if it is ready and worth switching, confirm the original job is still queued, cancel it cleanly, and only then resubmit. Otherwise ignore the hint and keep waiting.
 
 ## Antigravity
 

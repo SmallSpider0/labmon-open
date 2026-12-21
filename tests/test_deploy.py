@@ -1801,6 +1801,45 @@ class TellSkillTest(SmallTest):
         self.assertEqual(other, "看板已部署到 fedcba9（已更新 skill）")
         self.assertNotIn("请重读对应文件", other)
 
+    def test_tell_sessions_sets_quiet_by_skill_presence(self):
+        from fixtures import isolated, register
+        from labmon import deploy as LD, projects as PJ, records as RC, waits as WT
+
+        tmp_dir = isolated(self, lan="on", primary=True)
+        cfg_file = tmp_dir / "p-q.toml"
+        cfg_file.write_text('id = "p-q"\ntitle = "项目 p-q"\n')
+        register(cfg_file)
+        cfg = PJ.load_cfg("p-q")
+        out = PJ.out_dir("p-q")
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "snapshot.json").write_text(json.dumps({"generated": time.time(), "alerts": [], "hosts": []}))
+        sf = WT.state_file(out)
+        ov = tmp_dir / "ov.json"
+
+        # 仅改 CLI / serve：quiet=True -> 进 notes、wait_check 返回 {}
+        LD.tell_sessions("1111111", ["1111111 fix: cli"], ["labmon/__main__.py", "labmon/serve.py"], projects=["p-q"])
+        wakes1 = RC.told()
+        self.assertTrue(wakes1[0].get("quiet"))
+        ov.write_text(json.dumps({"generated": time.time(), "wake": wakes1}))
+        notes = {}
+        self.assertEqual(WT.wait_check(cfg, out, sf, overview=ov, out_notes=notes), {})
+        self.assertEqual(len(notes), 1)
+        self.assertIn("1111111", next(iter(notes.values())))
+        # 第二轮不重复
+        notes2 = {}
+        self.assertEqual(WT.wait_check(cfg, out, sf, overview=ov, out_notes=notes2), {})
+        self.assertEqual(notes2, {})
+
+        # 含 skills/other-skill/ 改动：quiet=False -> 仍走 new 立即唤醒
+        LD.tell_sessions("2222222", ["2222222 feat: skill"], ["skills/other-skill/README.md"], projects=["p-q"])
+        wakes2 = RC.told()
+        skill_wake = next(w for w in wakes2 if "2222222" in w["msg"])
+        self.assertIs(skill_wake.get("quiet"), False)
+        ov.write_text(json.dumps({"generated": time.time(), "wake": wakes2}))
+        got = WT.wait_check(cfg, out, sf, overview=ov)
+        self.assertEqual(len(got), 1)
+        self.assertIn("2222222", next(iter(got.values())))
+
 
 class DiagTest(MediumTest):
     """#536：deploy.diag() 与 /proc 解析、缓存汇总、大文件扫描及脱敏边界单测。"""

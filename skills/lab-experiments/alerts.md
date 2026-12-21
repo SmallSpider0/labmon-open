@@ -11,6 +11,7 @@ When `labmon wait` exits with code 1, **re-attach `wait` with the exact same com
 ## Changes made on the dashboard
 
 - `page:…`: a maintainer updated project state on the dashboard.
+  - `deploy` without `skills/` changes and `report` receipts print as non-blocking notes without exiting `wait`; `deploy` with `skills/` changes still exits 1 so you re-read the updated skill files;
   - `compute`: rerun `labmon host list --project <id>` to re-check allowed compute;
   - `move`: register new lists on the target host; `rm`/`restore`: re-register as needed; `pause`: wait for resume without altering lists;
   - `config`: `wait` already pulled the updated `monitor.toml` locally — commit it with your project instead of reverting.
@@ -88,7 +89,7 @@ When `labmon wait` exits with code 1, **re-attach `wait` with the exact same com
 
 - `dep_blocked:<project>:<upstream-host>:<upstream-job>`: upstream is stuck while another usable host sits idle. Move the upstream into a shared list (`domain` or `pool[:<id>]`) using the suggested command; if it will clear shortly or data transfer is prohibitive, leave it and explain why to the user.
 - `par:<project>:<lane>:<current-par>`: window is full while hosts still have room. Raise parallelism with the suggested `labmon queue par` command.
-- `no_work:<start>`: queue finished with nothing left pending (if no `labmon wait` session is attached and unacknowledged, the dashboard immediately escalates to the project owner, as with other unacknowledged session alerts).
+- `no_work:<start>`: queue finished with nothing left pending (if no `labmon wait` session is attached and unacknowledged, the dashboard immediately escalates to the project owner, as with other unacknowledged session alerts). When re-attaching `labmon wait --job` while watched jobs are still running/queued, a leftover `no_work:<start>` prints as a non-blocking note and clears automatically without exiting 1.
 
 ## Dashboard itself
 
