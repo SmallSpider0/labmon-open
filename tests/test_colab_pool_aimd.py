@@ -93,12 +93,21 @@ class ColabConcurrencyTest(MediumTest):
         self.assertEqual((p["effective_cap"], p["detected_cap"], p["next_probe_at"]), (2, 2, T0 + 5404))
         self.assertFalse(self.tick(3605))
 
-    def test_legacy_manual_permissions_reset_and_stale_ack(self):
+    def test_legacy_manual_normalizes_to_auto_and_rejects_manual_write(self):
         self.assertEqual((self.pool()["concurrency_mode"], self.pool()["max_concurrent"]), ("auto", 5))
-        with DB.colab_write_tx("模拟旧池缺少模式") as conn:
-            conn.execute("UPDATE colab_pools SET provider_state='{}', max_concurrent=3 WHERE pool_id=?", (self.pid,))
-        self.assertEqual((self.pool()["concurrency_mode"], self.pool()["effective_cap"]), ("manual", 3))
-        for mode in ("AUTO", None, False, 1, {}):
+        raw_ps = '{"grab":{"concurrency_mode":"manual","detected_cap":1,"detected_cap_at":' + str(T0) + ',"next_probe_at":' + str(T0 + 1800) + '}}'
+        with DB.colab_write_tx("模拟旧池默认上限但存量手动模式") as conn:
+            conn.execute("UPDATE colab_pools SET provider_state=?, max_concurrent=5 WHERE pool_id=?", (raw_ps, self.pid))
+        p_def = self.pool()
+        self.assertEqual((p_def["concurrency_mode"], p_def["effective_cap"], p_def["has_custom_config"]), ("auto", 1, False))
+        for ps_json in ('{}', raw_ps):
+            with DB.colab_write_tx("模拟旧池缺失或存量手动模式") as conn:
+                conn.execute("UPDATE colab_pools SET provider_state=?, max_concurrent=3 WHERE pool_id=?", (ps_json, self.pid))
+            p = self.pool()
+            self.assertEqual(p["concurrency_mode"], "auto")
+            self.assertEqual(p["effective_cap"], 1 if ps_json == raw_ps else 3)
+            self.assertTrue(p["has_custom_config"])
+        for mode in ("manual", "AUTO", None, False, 1, {}):
             with self.assertRaises(CP.ColabPoolError) as cm:
                 self.config(concurrency_mode=mode)
             self.assertEqual(cm.exception.code, 400)
@@ -107,14 +116,20 @@ class ColabConcurrencyTest(MediumTest):
                 self.config(max_concurrent=cap)
         for who in (_ident("boss", "admin"), _ident("bob")):
             with self.assertRaises(CP.ColabPoolError) as cm:
+                CP.update_pool_config(self.pid, {"max_concurrent": 4}, who=who)
+            self.assertEqual(cm.exception.code, 403)
+            with self.assertRaises(CP.ColabPoolError) as cm:
                 CP.update_pool_config(self.pid, {"concurrency_mode": "auto"}, who=who)
             self.assertEqual(cm.exception.code, 403)
+        # 传 "auto" 为兼容空操作，不误清空既有探测记录；修改 max_concurrent 才清空并阻断旧回执
+        self.assertEqual(self.config(concurrency_mode="auto")["detected_cap"], 1)
+        self.assertEqual(self.pool()["effective_cap"], 1)
+        with DB.colab_write_tx("复位探测记录") as conn:
+            conn.execute("UPDATE colab_pools SET provider_state='{}', max_concurrent=3 WHERE pool_id=?", (self.pid,))
         self.start()
         self.ack(self.tick(0)[0], 1, http_code=412, error="session limit exceeded")
-        self.assertEqual((self.pool()["detected_cap"], self.pool()["effective_cap"]), (1, 3))
+        self.assertEqual((self.pool()["detected_cap"], self.pool()["effective_cap"]), (1, 1))
         self.assertFalse(self.tick(2))
-        self.assertIsNone(self.config(concurrency_mode="auto")["detected_cap"])
-        self.ack(self.tick(3)[0], 4, error_kind="session_cap")
         self.assertEqual(self.config(max_concurrent=3)["effective_cap"], 1)
         self.assertIsNone(self.config(max_concurrent=16)["next_probe_at"])
         old = self.tick(5)[0]

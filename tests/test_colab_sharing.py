@@ -452,7 +452,6 @@ class SharingTest(MediumTest):
         self.assertFalse(next(p for p in pool.overview_pools_for_user(delta_id) if p["pool_id"] == "colab:delta")["has_custom_config"])
 
         cases = [
-            ({"concurrency_mode": "manual"}, {"concurrency_mode": "auto"}),
             ({"max_concurrent": 1}, {"max_concurrent": 5}),
             ({"default_timeout_min": 60}, {"default_timeout_min": 360}),
             ({"idle_release_s": 0}, {"idle_release_s": 300}),

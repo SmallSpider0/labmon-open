@@ -21,7 +21,7 @@ from . import contributions, sharing
 from .guard import guard_view, provider_health
 from .model import (
     _POOL_SELECT,
-    DEFAULT_PACK_POLICY, PACK_POLICIES, DEFAULT_CONCURRENCY_MODE, GRAB_DEFAULT_SETTINGS, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
+    DEFAULT_PACK_POLICY, PACK_POLICIES, GRAB_DEFAULT_SETTINGS, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
     COLAB_ACCEL_SPECS, _ACCEL_CANON, normalize_colab_grab_settings,
     DEFAULT_TIMEOUT_MIN, GPU_ORDER_MAX, LABEL_MAX, MAX_CONCURRENT_LIMIT, MAX_IDLE_RELEASE_S, MAX_TIMEOUT_MIN,
     USER_ID_RE, WARM_CARD_ACTIVE_STATES, _DENIED_MSG, _LEGACY_COLAB_KEYS, _MIGRATED_DIR_SIG, _MIGRATE_LOCK, _SHARED_PROVIDER_KEYS,
@@ -65,7 +65,7 @@ def _rename_migrated_file(path: Path, expected_stat: tuple[int, int, int]) -> bo
 
 
 def _new_pool_state() -> dict[str, Any]:
-    return {"grab": {"concurrency_mode": DEFAULT_CONCURRENCY_MODE}}
+    return {"grab": {"concurrency_mode": "auto"}}
 
 
 def _ensure_pool_row_in_tx(conn: sqlite3.Connection, owner: str, *, label: str | None = None, t: float) -> str:
@@ -373,7 +373,7 @@ def _pool_has_custom_config(
     clean_label = str(label or "").strip()
     if clean_label and clean_label != default_label:
         return True
-    if grab.get("concurrency_mode") != DEFAULT_CONCURRENCY_MODE or grab.get("pack_policy") != DEFAULT_PACK_POLICY:
+    if grab.get("pack_policy") != DEFAULT_PACK_POLICY:
         return True
     if int(max_c) != DEFAULT_MAX_CONCURRENT:
         return True
@@ -768,8 +768,8 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
         updates["label"] = lbl or f"{_canonical_user(owner)} 的 Colab 池"
     if "pack_policy" in body and body["pack_policy"] not in PACK_POLICIES:
         raise ColabPoolError(400, "pack_policy 须为 pool、same_user 或 off")
-    if "concurrency_mode" in body and body["concurrency_mode"] not in ("auto", "manual"):
-        raise ColabPoolError(400, "concurrency_mode 须为 auto 或 manual")
+    if "concurrency_mode" in body and body["concurrency_mode"] != "auto":
+        raise ColabPoolError(400, "concurrency_mode 已废弃，Colab 池统一自动探测，请仅配置 max_concurrent")
     if "max_concurrent" in body:
         mc = body["max_concurrent"]
         if isinstance(mc, bool) or not isinstance(mc, int) or mc < 1 or mc > MAX_CONCURRENT_LIMIT:
@@ -819,13 +819,11 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
         if delegated and _provider_row(conn, pid) is None:
             raise ColabPoolError(403, _DENIED_MSG)
         _ensure_pool_row_in_tx(conn, owner, t=now)
-        if "pack_policy" in body or "concurrency_mode" in body or "max_concurrent" in updates:
+        if "pack_policy" in body or "max_concurrent" in updates:
             current = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
             ps, grab = _pool_grab(current)
-            mode = body.get("concurrency_mode", grab["concurrency_mode"])
-            cap_changed = mode != grab["concurrency_mode"] or updates.get("max_concurrent", current[3]) != current[3]
+            cap_changed = updates.get("max_concurrent", current[3]) != current[3]
             if cap_changed:
-                grab["concurrency_mode"] = mode
                 _record_session_cap(grab, None, now)
                 for task in grab["tasks"]:
                     if task.get("status") in INFLIGHT_GRAB_STATES and task.get("attempt"):
