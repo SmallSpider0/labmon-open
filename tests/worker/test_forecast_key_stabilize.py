@@ -1,4 +1,4 @@
-"""推演缓存键防抖稳定性单测（#1595）：微波动命中 FORECAST_EVERY 节流，实质变化当轮重算。"""
+"""推演缓存键防抖稳定性单测（#1595）：小幅变化复用，连续估计合并，硬事件立即重算。"""
 import json
 import os
 import sys
@@ -110,10 +110,11 @@ class ForecastKeyStabilizeTest(UnitBase, SmallTest):
         self.w.forecast([], [], {}, self.now + 20, self.pol)
         self.assertEqual(self.w.plan["t"], t0)
 
-        # prog_min 漂移 >= 5 分钟立刻重算
+        # prog_min 漂移达到 5 分钟，等到软刷新窗口
         self.w.durs_key = base_dk[:4] + (((("pa", "j"), (("j1", 35, "A100"),)),),) + base_dk[5:]
         self.w.forecast([], [], {}, self.now + 40, self.pol)
-        self.assertEqual(self.w.plan["t"], self.now + 40)
+        self.assertEqual(self.w.plan["t"], t0)
+        self.assertEqual(self.w.forecast_diag["reason"], "soft_throttled")
 
         # 新增 run_tot 任务或历史版本变化立刻重算
         self.w.durs_key = base_dk[:4] + (((("pa", "j"), (("j1", 35, "A100"), ("j2", 20, "A100"))),),) + base_dk[5:]
@@ -137,13 +138,14 @@ class ForecastKeyStabilizeTest(UnitBase, SmallTest):
             self.w.forecast([], [], {}, self.now + 20, self.pol)
         self.assertEqual(self.w.plan["t"], t0)
 
-        # 跳变 >= 2.0 GiB 立刻重算
+        # 跳变达到 2 GiB，合并软变化
         j1["use"]["ram"] = 12.1
         with patch.object(self.w, "live_ram_peaks", return_value={"pa|n|j1": 11.9}):
             self.w.forecast([], [], {}, self.now + 40, self.pol)
-        self.assertEqual(self.w.plan["t"], self.now + 40)
+        self.assertEqual(self.w.plan["t"], t0)
+        self.assertEqual(self.w.forecast_diag["reason"], "soft_throttled")
 
-        # live_ram 新键出现立刻重算；OOM 冷却（ram_off）立刻重算
+        # live_ram 新键到窗口重算；OOM 冷却（ram_off）立刻重算
         with patch.object(self.w, "live_ram_peaks", return_value={"pa|n|j1": 11.9, "pa|n|j2": 1.0}):
             self.w.forecast([], [], {}, self.now + 60, self.pol)
         self.assertEqual(self.w.plan["t"], self.now + 60)
@@ -159,7 +161,7 @@ class ForecastKeyStabilizeTest(UnitBase, SmallTest):
         self.assertNotEqual(self.m.room_key(dict(base, ram_hint={"0": ["提示值", 12.0]})), rk0)
 
     def test_hist_share_short_jobs_suppressed_and_window_evicts(self):
-        # 非池独立机（hosts=None）：同盘其他主机连续完成短任务不击穿缓存，累计 >= 0.1 卡·时立刻重算
+        # 非池独立机（hosts=None）：同盘其他主机连续完成短任务不击穿缓存，累计达到 0.1 卡·时进入软刷新
         pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "alice", "pb": "bob"}, "pw": {}}
         self.w.hist = [usage_row("init", "pa", self.now - 3600, self.now - 3000, host="h0", cards=1.0)]
         self.w.forecast([], [], {}, self.now, pol)
@@ -172,10 +174,11 @@ class ForecastKeyStabilizeTest(UnitBase, SmallTest):
             self.w.forecast([], [], {}, self.now + 10 + i * 10, pol)
             self.assertEqual(self.w.plan["t"], t0)
 
-        # 再完成 1 个 300s 任务（pb 常规累计达到 0.033 + 0.083 = 0.116 >= 0.1 卡·时）立刻重算
+        # 再完成 1 个 300s 任务（pb 常规累计达到 0.033 + 0.083 = 0.116 卡·时）触发软变化
         self.w.hist = list(self.w.hist) + [usage_row("big", "pb", self.now - 300, self.now, host="h9", cards=1.0)]
         self.w.forecast([], [], {}, self.now + 40, pol)
-        self.assertEqual(self.w.plan["t"], self.now + 40)
+        self.assertEqual(self.w.plan["t"], t0)
+        self.assertEqual(self.w.forecast_diag["reason"], "soft_throttled")
 
         # DecayAcc 30 天滑窗淘汰扣减 raw_h 与 late_h
         acc = self.m.DecayAcc(86400.0, self.now, 30 * 86400)
@@ -193,19 +196,22 @@ class ForecastKeyStabilizeTest(UnitBase, SmallTest):
         self.w.forecast([], [], {}, self.now, self.pol)
         t0, k0, anch0 = self.w.plan["t"], self.w.plan_key, self.w._plan_anchors
 
-        # 对端任务 ETA 漂 120s 命中缓存；漂 300s 立刻重算
+        # 对端任务 ETA 漂 120s 命中缓存；漂 300s 等到软刷新窗口
         self.w.peer_ends["p2"][("pb", "p1")] = self.now + 3720
         self.w.forecast([], [], {}, self.now + 20, self.pol)
         self.assertEqual(self.w.plan["t"], t0)
         self.w.peer_ends["p2"][("pb", "p1")] = self.now + 3900
         self.w.forecast([], [], {}, self.now + 40, self.pol)
-        self.assertEqual(self.w.plan["t"], self.now + 40)
+        self.assertEqual(self.w.plan["t"], t0)
+        self.assertEqual(self.w.forecast_diag["reason"], "soft_throttled")
 
+        self.w.forecast([], [], {}, self.now + 60, self.pol)
+        self.assertEqual(self.w.plan["t"], self.now + 60)
         # 超时中止必须同时回滚 plan_key 与 _plan_anchors
         k_ok, anch_ok = self.w.plan_key, self.w._plan_anchors
         self.w.peer_ends["p2"][("pb", "p1")] = self.now + 7200
         with patch.object(self.m.common, "FORECAST_BUDGET_S", 0):
-            self.w.forecast([], [], {}, self.now + 60, self.pol)
+            self.w.forecast([], [], {}, self.now + 120, self.pol)
         self.assertTrue(self.w.forecast_diag["aborted"])
         self.assertEqual(self.w.forecast_diag["changed"], ["peer_ends"])
         self.assertEqual(self.w.plan_key, k_ok)
@@ -227,7 +233,8 @@ class ForecastDiagTest(UnitBase, SmallTest):
 
     def test_key_hit_duration_and_periodic(self):
         cold = self._run(0)
-        self.assertEqual(len(self.w.plan_key), 43)
+        self.assertIn("pool_holds", self.w.plan_key)
+        self.assertNotIn("spare", self.w.plan_key)
         self.assertEqual((cold["reason"], cold["periodic"], cold["prev_age_s"]), ("cold", False, None))
         self.assertEqual((cold["passes"], cold["jobs"]), (1, 1))
         first = self.w.plan
@@ -238,14 +245,22 @@ class ForecastDiagTest(UnitBase, SmallTest):
         for field in ("main_ms", "eta_hi_ms", "par_hints_ms", "passes"):
             self.assertEqual(hit[field], 0)
         self.req_a["dur"] += 1
-        changed = self._run(10)
+        self.assertEqual(self._run(9)["reason"], "hit")
+        self.req_a["dur"] += 4
+        anchors = self.w._plan_anchors
+        for offset in (10, 59):
+            diag = self._run(offset)
+            self.assertEqual((diag["reason"], diag["changed"], diag["passes"]), ("soft_throttled", ["wait.dur"], 0))
+            self.assertIs(self.w.plan, first)
+            self.assertIs(self.w._plan_anchors, anchors)
+        changed = self._run(60)
         self.assertEqual((changed["reason"], changed["changed"], changed["time_only"]), ("changed", ["wait.dur"], 1))
         period = self.m.FORECAST_EVERY
-        refresh = self._run(10 + period)
+        refresh = self._run(60 + period)
         self.assertEqual((refresh["reason"], refresh["changed"], refresh["periodic"], refresh["prev_age_s"]),
                          ("periodic", [], True, period))
-        self.req_a["dur"] += 1
-        self.assertEqual(self._run(10 + 2 * period)["changed"], ["wait.dur"])
+        self.req_a["dur"] += 5
+        self.assertEqual(self._run(60 + 2 * period)["changed"], ["wait.dur"])
 
     def test_status_peer_age_and_privacy(self):
         from labmon import users
@@ -267,6 +282,67 @@ class ForecastDiagTest(UnitBase, SmallTest):
         for admin in (False, True):
             cleaned = users._clean_host({"id": "host-a", "status": status}, set(), admin=admin)
             self.assertNotIn("forecast_diag", cleaned["status"])
+
+    def test_queue_progress_and_derived_wait_duration_share_deadband(self):
+        w = self.w
+        qs = self.hosts.queues({"queue-a": ["job_s2|true # vram=1 est_min=10"]}, "proj-a")
+        _, requests = w.requests(qs, False)
+        peer = dict(name="job_s1", project="proj-a")
+        w.peer_st = {"host-b": dict(info=gpu_info("host-b"), running=[peer])}
+        for offset, minutes, reason in ((0, 34, "cold"), (10, 35, "hit"), (30, 38, "hit"),
+                                        (59, 39, "soft_throttled"), (60, 39, "changed")):
+            peer["prog_min"] = minutes
+            w.queue_durs(qs)
+            r = w.prep(requests[0], self.now + offset, {})
+            self.assertEqual(r["dur"], minutes)
+            w.forecast(qs, [r], {}, self.now + offset, self.m.POLICY)
+            self.assertEqual(w.forecast_diag["reason"], reason)
+        self.assertCountEqual(w.forecast_diag["changed"], ["durs", "wait.dur"])
+
+    def test_share_anchor_and_competition_members(self):
+        self._run(0)
+        start = self.now - 120
+        for t, share, reason in ((1, 0.304, "changed"), (2, 0.306, "hit"), (3, 0.34, "hit"),
+                                 (4, 0.36, "soft_throttled"), (5, 0, "changed"), (6, 0.001, "changed")):
+            self.w.peer = [("proj-b", share, start, self.now + 180)]
+            self.assertEqual(self._run(t)["reason"], reason)
+        self.w.peer = [("proj-c", 0.001, start, self.now + 180)]
+        self.assertEqual(self._run(7)["reason"], "changed")
+
+    def test_hard_events_override_pending_soft_change(self):
+        w = self.w
+        self._run(0)
+        self.req_a["dur"] += 10
+        self.assertEqual(self._run(1)["reason"], "soft_throttled")
+        w.peer_st = {"host-b": {"pool_holds": [["list-a", "job-b"]]}}
+        self.assertIn("pool_holds", self._run(2)["changed"])
+        w.peer_st["host-b"]["pool_holds"].clear()
+        self.assertEqual(self._run(3)["changed"], ["pool_holds"])
+        for t, state in enumerate(("pending", "failed", "done"), 4):
+            w.dep_idx[("proj-a", "job-b")] = state
+            self.assertIn("dep_idx", self._run(t)["changed"])
+            self.assertEqual(w.plan["t"], self.now + t)
+        w.running["run-a"] = running_entry("job-c", "proj-a", ["GPU-host-a-0"], t0=self.now, key="run-a")
+        self.assertIn("running", self._run(7)["changed"])
+        w.running.clear()
+        self.assertIn("running", self._run(8)["changed"])
+
+    def test_local_fit_and_real_admission_use_exact_free(self):
+        w = self.w
+        self.req_a = self.req(name="job-a", project="proj-a", ngpu=1, vram=10, est_min=10)
+        need = self.m.need_mb(self.req_a["est"]["vram"])
+        self.cards(need)
+        self._run(0)
+        self.req_a["dur"] += 6
+        self.assertEqual(self._run(1)["reason"], "soft_throttled")
+        for t, free, fits in ((2, need - 1, False), (3, need, True)):
+            self.cards(free)
+            calls = []
+            w.place(self.req_a, w.snapshot({}), launch=lambda r, cs: calls.append(cs))
+            self.assertEqual(bool(calls), fits)
+            self.assertIn("fit", self._run(t)["changed"])
+            self.assertEqual(w.plan["t"], self.now + t)
+            self.assertFalse(w.excl_hold or w.gang_hold)
 
     def test_future_drift(self):
         def job(n, t, cards, **kw):

@@ -180,7 +180,7 @@ class RoomProtocolTest(UnitBase, SmallTest):
         w.info = gpu_info("t")
         qs = [dict(key="q%d" % i, project="p", shared="pool", state=str(self.d), root=str(self.d),
                    jobs="%d.txt" % i) for i in range(20)]
-        peer = {"take": True}
+        peer = {"take": True, "more": 1}
         w.shared_peers = lambda q: {"peer": peer}
         w.peer_st = {"peer": dict(shared_room=self.view)}
         pol = dict(m.POLICY, pool="pool", claim=[{"pool": "pool", "projects": None}])
@@ -198,6 +198,70 @@ class RoomProtocolTest(UnitBase, SmallTest):
         before = plan_key()
         peer["more"] = 2
         after = plan_key()
-        self.assertEqual(m.forecast._plan_changes(before, after), ["peer_more"])
+        self.assertEqual(before, after)
         self.view["mem"] = [10, 20, 30]
         self.assertEqual(m.forecast._plan_changes(after, plan_key()), ["peer_room.mem"])
+
+    def test_room_deadbands_across_bucket_edges(self):
+        view = self.view
+        view.update(mem=[100, 8, 128], cpu=16, job_util={"0": 52})
+        view["cards"][0][2] = 32768
+        self.raw[:2] = [999960, 1000560]
+        anchors = {}
+        key = self.m.room_key(view, anchors=anchors)
+        view.update(mem=[99.99, 8, 128], cpu=15.99, job_util={"0": 53})
+        view["cards"][0][2] -= 1
+        self.raw[:2] = [999959, 1000559]
+        self.assertEqual(self.m.room_key(view, anchors, {}), key)
+        view["job_util"]["0"] = 62
+        self.assertNotEqual(self.m.room_key(view, anchors, {}), key)
+
+    def test_peer_fit_uses_pending_queue_and_ignores_hints(self):
+        w, m = self.w, self.m
+        w.info = gpu_info("host-a")
+        q, = self.hosts.queues({"queue-a": ["job-a|true # vram=10 ram=8 cpus=2 est_min=10"]}, "proj-a")
+        q["shared"] = "pool"
+        Path(q["state"]).mkdir(parents=True, exist_ok=True)
+        w.queue_durs([q])
+        peer = {"take": True, "more": 1}
+        w.shared_peers = lambda lane: {"host-b": peer}
+        pol = dict(m.POLICY, pool="pool", claim=[dict(pool="pool", projects=None)])
+        need = m.need_mb(w.qest[q["key"]]["job-a"]["vram"])
+        view = m.shared_room(self.snap, [], self.now, nrun=0)
+        view.update(mem=[100, 8, 128], cpu=16)
+        view["cards"] = [[0, 40960, need, ""]]
+        w.peer_st = {"host-b": dict(shared_room=view)}
+
+        def run(offset):
+            w.forecast([q], [], {}, self.now + offset, pol)
+            return w.forecast_diag
+
+        run(0)
+        peer["more"] = 2
+        w.spare_cards = lambda cards, now: [123]
+        view.update(mem=[99.99, 8, 128], cpu=15.99)
+        self.assertEqual(run(1)["reason"], "hit")
+        view["cards"][0][2] -= 1
+        self.assertIn("fit", run(2)["changed"])
+        view["cards"][0][2] += 1
+        self.assertIn("fit", run(3)["changed"])
+        view["mem"][0] = 16
+        self.assertEqual(run(4)["reason"], "soft_throttled")
+        view["mem"][0] -= 0.01
+        self.assertIn("fit", run(5)["changed"])
+        view["mem"][0] = 100
+        self.assertIn("fit", run(6)["changed"])
+        view["cpu"] = 1.99
+        self.assertIn("fit", run(7)["changed"])
+        view["cpu"] = 2
+        self.assertIn("fit", run(8)["changed"])
+        view["cut"] = [self.now + 3600, False]
+        self.assertEqual(run(9)["reason"], "changed")
+        view["cut"][0] -= 1
+        self.assertEqual(run(10)["reason"], "changed")
+        current = Path(q["state"]) / "current"
+        for attempt in (1, 2):
+            current.write_text("job-a 123 2025-01-01 00:00:00 host-b a%d\n" % attempt, encoding="utf-8")
+            self.assertIn("shared.claims", run(10 + attempt)["changed"])
+        q["drain"] = True
+        self.assertIn("queues", run(13)["changed"])

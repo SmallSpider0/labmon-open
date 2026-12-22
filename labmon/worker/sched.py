@@ -1401,9 +1401,14 @@ def shared_claim_fresh(who, ct0, now, peer_st=None, sc_set=None, gone=(), self_h
     return True
 
 
-def peer_runs_plan_key(peer_runs):
-    """同伴在跑非占位 GPU 任务的离散身份多重集签名（供 plan_key 竞争结束即时刷新且零打穿，#877）：
-    仅取 (project, round(cards, 2), round(t0 / 60))，排除滚动预计结束与增长中的 c_spans。"""
+PEER_SHARE_PLAN_STEP = 0.05  # 推演瞬时卡份额的独立死区，单位为卡
+
+
+def peer_runs_plan_key(peer_runs, prev=()):
+    """按项目、起跑时刻和同组顺序对齐正份额。沿用已发布份额作锚，零份额直接退出竞争。"""
+    anchors = {}
+    for project, share, start in prev:
+        anchors.setdefault((project, start), []).append(share)
     items = []
     for row in peer_runs or ():
         if not (isinstance(row, (list, tuple)) and len(row) >= 3):
@@ -1411,10 +1416,17 @@ def peer_runs_plan_key(peer_runs):
         p, cards, t0 = row[0], row[1], row[2]
         if not p or not isinstance(cards, (int, float)) or isinstance(cards, bool) or cards <= 0:
             continue
-        t0_m = round(float(t0) / 60) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None
-        items.append((str(p), round(float(cards), 2), t0_m))
-    items.sort()
-    return tuple(items)
+        start = round(float(t0)) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None
+        items.append((str(p), float(cards), start))
+    out = []
+    for p, cards, start in sorted(items, reverse=True):
+        group = anchors.get((p, start))
+        if group:
+            old = group.pop()
+            if abs(cards - old) < PEER_SHARE_PLAN_STEP - 1e-9:
+                cards = old
+        out.append((p, cards, start))
+    return tuple(sorted(out))
 
 
 def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None, cuse=None, contended=None, holds=None):

@@ -54,9 +54,12 @@ def _check_budget():
         raise _ForecastTimeout
 
 
+FORECAST_SOFT_MIN_S = 60         # 连续估计变化距上次发布至少等一分钟
 ETA_PLAN_STEP_S = 300.0          # 在跑任务/同伴任务预计结束入 plan_key 的死区步长（秒，5 分钟，#1595）
 RUN_TOT_PLAN_STEP_M = 5.0        # run_tot 按进度估总时长入 plan_key 的死区步长（分钟，#1595）
 RAM_PLAN_STEP_GB = 2.0           # live_ram 与在跑 acct.ram 入 plan_key 的死区步长（GiB，#1595）
+CPU_PLAN_STEP = 0.5              # 可用核数
+VRAM_PLAN_STEP_MB = 64           # 卡上空闲显存
 HIST_SHARE_PLAN_STEP_H = 0.1     # 历史份额累计卡·时入 plan_key 的死区步长（卡·时，6 卡·分，#1595）
 
 
@@ -72,6 +75,23 @@ def _deadband_item(prev, key, val, step, fresh=False, omit_zero=False):
             return 0, (0.0, 0)
     tok = int(math.floor(v / step))
     return tok, (v, tok)
+
+
+def _plan_sample(prev, anchors, key, val, step):
+    """无状态调用按最近档取值。推演用上次发布的样本作锚。"""
+    if val is None:
+        return None
+    if anchors is None:
+        return round(val / step)
+    token, anchors[key] = _deadband_item(prev, key, val, step)
+    return token
+
+
+def _capacity_key(base, prev, anchors):
+    return (_plan_sample(prev, anchors, "mem", base["room"], RAM_PLAN_STEP_GB),
+            _plan_sample(prev, anchors, "cpu", base["cpu_room"], CPU_PLAN_STEP),
+            tuple((c["uuid"], _plan_sample(prev, anchors, ("free", c["uuid"]), c["free"], VRAM_PLAN_STEP_MB))
+                  for c in base["cards"]))
 
 
 def _deadband_map(prev, items, step, fresh=False, omit_zero=False):
@@ -157,23 +177,135 @@ def _shared_changes(old, new):
         hosts = {row[0]: row[1:] for row in prev}
         if tuple(hosts) != tuple(row[0] for row in peers):
             yield "shared.peers"
-        for h, take, more, room in peers:
+        for h, take, room in peers:
             if h not in hosts:
                 continue
-            old_take, old_more, old_room = hosts[h]
+            old_take, old_room = hosts[h]
             if old_take != take:
                 yield "peer_take"
-            if old_more != more:
-                yield "peer_more"
             if h in seen or old_room == room:
                 continue
             seen.add(h)
             left, right = json.loads(old_room or "{}"), json.loads(room or "{}")
-            for field in ("mem", "mem_hi", "cards", "jobs", "live_cards", "priv", "plan_runs", "ram_hint"):
+            for field in ("mem", "cpu", "mem_hi", "cards", "jobs", "job_util", "live_cards", "priv", "plan_runs", "ram_hint"):
                 if left.pop(field, _UNSET) != right.pop(field, _UNSET):
                     yield "peer_room." + field
             if left != right or not old_room or not room:
                 yield "peer_room"
+
+
+def _pool_reservations(worker, peers):
+    """初始预约和缓存键共用同一组规范任务标识。"""
+    for host in [worker.host] + [h for h in peers if h != worker.host]:
+        holds = worker.pool_holds if host == worker.host else worker.peer_st[host].get("pool_holds")
+        for item in holds or ():
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                yield host, (str(item[0]), str(item[1]))
+
+
+def _room_events(raw):
+    """只在同伴摘要变化时比较离散事件，保留任务身份、卡归属、门控和依赖。"""
+    if not raw:
+        return None
+    v = json.loads(raw)
+    for field in ("job_util", "live_cards", "plan_runs", "reclaim", "ps_d0", "ps_cr", "ps_k", "ram_hint", "est_t1", "cu"):
+        v.pop(field, None)
+    if v.get("mem"):
+        v["mem"][0] = None
+    v["cpu"] = v.get("cpu") is not None
+    for card in v["cards"]:
+        card[2] = None
+    v["jobs"] = [(i, {k: val for k, val in zip(_P.ROOM_JOB, row) if k not in ("t0", "t1", "vram", "ram", "cpu")})
+                 for i, row in v["jobs"]]
+    for lane in v.get("priv", ()):
+        lane[2] = lane[6] = None
+        for job in lane[-1]:
+            job[2:5] = [None] * 3
+            job[7:9] = [None] * 2
+            job[10] = {k: val for k, val in (job[10] or {}).items() if k in ("g", "d", "da", "nm")}
+    if v.get("ext_reg"):
+        v["ext_reg"] = v["ext_reg"][4:]
+    return v
+
+
+def _share_members(rows):
+    return Counter((p, t) for p, _, t in rows)
+
+
+def _shared_events(rows):
+    rooms = {}
+    lanes = []
+    for k, fc, proxy, claims, peers in rows:
+        for h, _, raw in peers:
+            if h not in rooms:
+                rooms[h] = _room_events(raw)
+        lanes.append((k, fc, proxy, [claim[:-1] for claim in claims], [(h, take) for h, take, _ in peers]))
+    return lanes, rooms
+
+
+def _hard_part(name, value):
+    """默认按硬事件处理。混合分量只取离散部分，提示不进键。"""
+    if name in ("live_ram", "hist_share", "ext_profile", "capacity"):
+        return None
+    if name == "wait":
+        return [r[:3] + r[5:] for r in value]
+    if name == "running":
+        return [r[:2] + r[3:] for r in value]
+    if name == "unacct":
+        return [r[:1] + r[2:] for r in value]
+    if name == "eta":
+        return [r[:-1] for r in value]
+    if name == "peer_ends":
+        return value[0], [k for k, _ in value[1]]
+    if name == "durs" and value and len(value) >= 5:
+        return value[:3], [(g, [r[0] for r in rows]) for g, rows in value[4]]
+    if name == "peer_share":
+        return _share_members(value)
+    if name == "backlog_share" and value:
+        return value[0], _share_members(value[1]), value[-1]
+    if name == "shared":
+        return _shared_events(value)
+    return value
+
+
+def _pending_specs(lanes):
+    """沿用已展开的待排清单，按资源规格去重。命中路径不重读清单、不保留估时闭包。"""
+    specs = {}
+    for lane in lanes:
+        if lane["kind"] != "queue":
+            continue
+        for job in lane["jobs"]:
+            _check_budget()
+            x = dict(job, key=lane["key"], project=lane["project"], allowed=lane["allowed"], shared=lane.get("shared"))
+            for field in SPEC_ID[1:]:
+                x.pop(field, None)
+            specs.setdefault(spec_key(x), x)
+    return list(specs.values())
+
+
+def _fit_key(worker, base, specs, speers, now):
+    """只比较能否放下。每次探测独占预约副本，绝不写回真实留卡表。"""
+    def fits(x, snap):
+        probe = dict(snap, holds=dict(snap["holds"]), gholds=dict(snap["gholds"]), gfirst={}, brief=True)
+        cards, _, _ = _S.place(x, probe, now)
+        # 成组成员放得下时只记最早可放时刻，仍需等其余成员。
+        return cards is not None or bool(probe["gfirst"])
+
+    result, hosts = [], {}
+    for x in specs:
+        _check_budget()
+        result.append(fits(x, base))
+        for h in sorted(speers.get(x["key"], {})):
+            if h == worker.host:
+                continue
+            if h not in hosts:
+                view = worker.peer_st[h].get("shared_room")
+                if not view:
+                    continue
+                room = _RoomHost(view, drop_book=True)
+                hosts[h] = room.at(now)
+            result.append(fits(x, hosts[h]))
+    return tuple(result)
 
 
 def _plan_changes(old, new):
@@ -187,11 +319,11 @@ def _plan_changes(old, new):
         if name == "shared":
             parts = list(dict.fromkeys(_shared_changes(prev, value)))
         elif name == "wait" and [r[:2] for r in prev] == [r[:2] for r in value]:
-            parts = ["wait." + field for i, field in enumerate(("held", "dur", "est"), 2)
+            parts = ["wait." + field for i, field in enumerate(("held", "dur", "est", "dep", "spec"), 2)
                      if any(a[i] != b[i] for a, b in zip(prev, value))]
         elif name == "peer_share":
             # 签名按卡数优先排序，换卡可使同项目各行换序。
-            if Counter((p, t) for p, _, t in prev) == Counter((p, t) for p, _, t in value):
+            if _share_members(prev) == _share_members(value):
                 parts = ["peer_share.cards"]
         changed.extend(parts or [name])
     return changed
@@ -237,12 +369,14 @@ def _forecast_diag(worker, old, key, plan, now, marks, aborted):
     # 命中直接返回，定时重算即使值相等也会换成新键。
     if old is None:
         reason = "cold"
+    elif marks.get("soft"):
+        reason = "soft_throttled"
     elif periodic:
         reason = "periodic"
     else:
         reason = "hit" if old is key else "changed"
     versions = [st["t"] for st in worker.peer_st.values() if st.get("t")]
-    if reason == "hit" or aborted:
+    if reason in ("hit", "soft_throttled") or aborted:
         # 沿用已发布版本，命中路径不遍历排期。
         n = (worker.forecast_diag or {}).get("jobs", 0)
         stats = dict(jobs=n, common_jobs=n, moved_host=0, moved_gpu=0, time_only=0, first_diverge=None)
@@ -292,7 +426,7 @@ def _bounded_forecast(fn):
             marks["end"] = _time.monotonic()
         finally:
             _forecast_start.reset(token)
-        self.forecast_diag = _forecast_diag(self, saved["plan_key"], key, plan, now, marks, aborted)
+        self.forecast_diag = _forecast_diag(self, saved["plan_key"], marks.get("soft", key), plan, now, marks, aborted)
     return run
 
 
@@ -2635,21 +2769,30 @@ def _room_count(v, key):
     return n if _iint(n) and n >= 0 else None
 
 
-def room_key(v):
-    """shared_room 粗化签名（按分/256 MB/整数与 10 分外部回归取粗，防抖动打穿 plan_key）。"""
+def room_key(v, prev=None, anchors=None):
+    """容量和时间相对上次发布的锚点防抖。截止和门控保留原值。"""
     if not v:
         return None
+
+    def stable(k, val, step):
+        return _plan_sample(prev, anchors, k, val, step)
+
     m = lambda t: None if t is None else round(t / 60)
     rows = []
     for n, y in _P.decode_room_jobs(v.get("jobs")):
-        y.update(t0=m(y["t0"]), t1=m(y["t1"]), vram=[round(x / 256) for x in y["vram"]], ram=round(y["ram"]), cpu=round(y["cpu"]))
+        y.update(t0=stable(("start", n), y["t0"], 60), t1=stable(("end", n), y["t1"], 60),
+                 vram=[round(x / 256) for x in y["vram"]], ram=round(y["ram"]), cpu=round(y["cpu"]))
         rows.append((n, _P.encode_room_job(y)))
     pr = [(r[0], round(r[1], 3), m(r[2]), m(r[3])) for r in v.get("plan_runs") or ()]
-    cards = [[c[0], c[1], round(c[2] / 64), c[3]] for c in v.get("cards") or ()]
+    cards = [[c[0], c[1], stable(("free", c[0]), c[2], VRAM_PLAN_STEP_MB), c[3]] for c in v.get("cards") or ()]
     base = {k: val for k, val in v.items() if k not in ("mem_anon", "est_t1", "cards", "job_util", "reclaim", "ps_d0", "ps_cr", "ext_reg", "priv", "cu", "keep", "hw", "ocpu")}
     extra = {}
+    if v.get("mem"):
+        base["mem"] = [stable("mem", v["mem"][0], RAM_PLAN_STEP_GB)] + list(v["mem"][1:])
+    if "cpu" in v:
+        base["cpu"] = stable("cpu", v["cpu"], CPU_PLAN_STEP)
     if isinstance(v.get("live_cards"), dict):
-        base["live_cards"] = {k: round(n, 2) for k, n in v["live_cards"].items() if _fin(n)}
+        base["live_cards"] = {k: stable(("share", k), n, _S.PEER_SHARE_PLAN_STEP) for k, n in v["live_cards"].items() if _fin(n)}
     if isinstance(v.get("cu"), dict):
         extra["cu"] = {k: m(val) for k, val in v["cu"].items() if _fin(val)}
     if isinstance(v.get("keep"), dict):
@@ -2687,7 +2830,7 @@ def room_key(v):
         if pcr:
             extra["ps_cr"] = pcr
     if isinstance(v.get("job_util"), dict):
-        extra["job_util"] = {k: round(float(val) / 5) for k, val in v["job_util"].items() if _fin(val)}
+        extra["job_util"] = {k: stable(("util", k), val, 10) for k, val in v["job_util"].items() if _fin(val)}
     if isinstance(v.get("reclaim"), dict):
         extra["reclaim"] = {k: [[m(e[0]), e[1], round(float(e[2]))] + ([m(e[3])] if len(e) >= 4 and _fin(e[3]) else [])
                                 for e in evs if isinstance(e, (list, tuple)) and len(e) >= 3 and _fin(e[0]) and _fin(e[2])]
@@ -2699,7 +2842,7 @@ def room_key(v):
         extra["mem_hi"] = float(anon) / float(lim) >= _C.RAM_SHRINK_STOP - 1e-9
     if "ram_hint" in v and isinstance(v["ram_hint"], dict):
         extra["ram_hint"] = {k: [x[0], round(x[1] / 2)] for k, x in v["ram_hint"].items()}
-    return json.dumps(dict(base, cards=cards, jobs=rows, cut=v.get("cut") and [m(v["cut"][0]), v["cut"][1]], **extra), sort_keys=True)
+    return json.dumps(dict(base, cards=cards, jobs=rows, **extra), sort_keys=True)
 
 
 class _RoomHost:
@@ -4825,12 +4968,8 @@ class ForecastMixin:
         views = {h: self._peer_room_fallback(h, self.peer_st[h].get("shared_room"), now, pol) for h in peers}
         views[self.host] = view
         init_holds = {}
-        for h_k, phs in [(self.host, getattr(self, "pool_holds", None))] + [
-            (h, (self.peer_st.get(h) or {}).get("pool_holds")) for h in views if h != self.host
-        ]:
-            for item in phs or ():
-                if isinstance(item, (list, tuple)) and len(item) == 2:
-                    init_holds.setdefault((str(item[0]), str(item[1])), []).append(h_k)
+        for h_k, item in _pool_reservations(self, views):
+            init_holds.setdefault(item, []).append(h_k)
         lists = []
         for k, x in shl.items():
             v = shq[k]
@@ -5011,7 +5150,8 @@ class ForecastMixin:
             rtok, ranch = _deadband_item(acct_prev, k, self.acct(j, now=now)["ram"], RAM_PLAN_STEP_GB, fresh=fresh)
             acct_next[k] = ranch
             run_rows.append((k, j["name"], rtok, bool(_S.ram_job_oom_locked(j, mem_now)),
-                             bool(j.get("vrel")), (j.get("use") or {}).get("v_off") is not None))
+                             bool(j.get("vrel")), (j.get("use") or {}).get("v_off") is not None,
+                             j["t0"], tuple(j["gpus"]), j.get("excl")))
         live_ram_key, live_ram_next = _deadband_map(
             None if pa is None else pa.get("live_ram"),
             sorted((k, float(v)) for k, v in live_ram.items()),
@@ -5024,13 +5164,22 @@ class ForecastMixin:
             None if pa is None else pa.get("eta"), fresh=fresh,
         )
         durs_key, durs_next = _durs_plan_key(self.durs_key, None if pa is None else pa.get("run_tot"), fresh=fresh)
+        wait_next = {}
+
+        def wait_dur(r):
+            if not r.get("dur"):
+                return r.get("dur")
+            k = (r["key"], r["name"])
+            return _plan_sample((pa or {}).get("wait"), wait_next, k, r["dur"], RUN_TOT_PLAN_STEP_M)
+
         key = {
-            "wait": tuple(sorted((r["key"], r["name"], bool(r["held"]), r.get("dur") and round(r["dur"], 1),
-                                  tuple((r.get("est") or {}).get(x) for x in ("vram", "ram", "cpus"))) for r in wait)),
+            "wait": tuple(sorted((r["key"], r["name"], bool(r["held"]), wait_dur(r),
+                                  tuple((r.get("est") or {}).get(x) for x in ("vram", "ram", "cpus", "util")), bool(r.get("dep")),
+                                  (r.get("ngpu"), r.get("excl"), r.get("share_gpu"), r.get("tag"))) for r in wait)),
             "running": tuple(run_rows),
             "live_ram": live_ram_key,
             "ram_off": ram_off,
-            "queues": tuple(q["key"] for q in queues),
+            "queues": tuple((q["key"], q.get("drain"), q.get("sleeping"), q.get("par"), tuple(q.get("gpus") or ())) for q in queues),
             "durs": durs_key,
             "overrides": json.dumps(self.ovr, sort_keys=True),
             "eta": eta_key,
@@ -5066,13 +5215,13 @@ class ForecastMixin:
             )
         gpar_empty_cards = frozenset(self.idle_gpu_cards(min_cards=2)) if gpar_empty_lanes else frozenset()
         gpar_ext_busy = frozenset(self._ext_busy_uuids()) if gpar_empty_lanes else frozenset()
-        spare = self.spare_cards(cards, now)
         lvl = {q["key"]: self.par_level(q["key"], now) for q in queues if (q.get("par") or 1) > 1}
         g_whole, g_gpus, _ = self.guest_stuck(now)
         peer_wait = self.peer_wait_projs(pol)
         contended_now = self.is_contended(now, pol, [r for r in wait if not r.get("held") and not r.get("dep")])
         peer_runs, hist_use, hist_cuse = self.share_parts(now, pol)
-        peer_runs_key = _S.peer_runs_plan_key(peer_runs)
+        previous = {} if fresh else self.plan_key or {}
+        peer_runs_key = _S.peer_runs_plan_key(peer_runs, previous.get("peer_share", ()))
         h0_key, h0_next = _hist_share_plan_key(getattr(self, "hacc", None), None if pa is None else pa.get("h0"), fresh=fresh)
         h1_key, h1_next = _hist_share_plan_key(getattr(self, "hcacc", None), None if pa is None else pa.get("h1"), fresh=fresh)
         hist_share_key = (h0_key, h1_key)
@@ -5086,7 +5235,8 @@ class ForecastMixin:
                 bh = getattr(self, "_bl_hacc", None)
                 bh0_key, bh0_next = _hist_share_plan_key(bh[0] if bh else None, None if pa is None else pa.get("bh0"), fresh=fresh)
                 bh1_key, bh1_next = _hist_share_plan_key(bh[1] if bh else None, None if pa is None else pa.get("bh1"), fresh=fresh)
-                bl_extra_key = (tuple(extra_h), _S.peer_runs_plan_key(bp_r), bh0_key, bh1_key,
+                old_bl = previous.get("backlog_share")
+                bl_extra_key = (tuple(extra_h), _S.peer_runs_plan_key(bp_r, old_bl[1] if old_bl else ()), bh0_key, bh1_key,
                                 tuple(sorted(self.peer_wait_projs(bl_pol0))))
         stale_cap_cards = self._forecast_stale_cap_cards(now, shut, throttled)
         ext_prof = self.ext_reg_profile(now) if hasattr(self, "ext_reg_profile") else None
@@ -5099,7 +5249,7 @@ class ForecastMixin:
         ka_stuck_u = frozenset(g["uuid"] for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("uuid") and _K.ka_card_stuck(ks_cur, g.get("i")))
         ext_cpu_busy = bool(getattr(self, "cpu_n", 0) >= 2 and float((self.other.get("cpu") or 0.0)) > _C.VOID_CPU)
         # 同一台同伴机可能消费多条清单，每次构造 plan_key 只解码一次。
-        room_keys = {}
+        room_keys, room_next = {}, {}
         claim_prev = None if pa is None else pa.get("claims")
         claim_next = {}
         peer_st = self.peer_st
@@ -5107,7 +5257,8 @@ class ForecastMixin:
 
         def peer_key_for(h):
             if h not in room_keys:
-                room_keys[h] = room_key(peer_st[h].get("shared_room"))
+                room_next[h] = {}
+                room_keys[h] = room_key(peer_st[h].get("shared_room"), (pa or {}).get("rooms", {}).get(h), room_next[h])
             return room_keys[h]
 
         def claim_end_tok(qk, c):
@@ -5130,7 +5281,7 @@ class ForecastMixin:
             "gpar_empty_cards": gpar_empty_cards,
             "gpar_ext_busy": gpar_ext_busy,
             "cards": tuple(cards or ()),
-            "spare": tuple(spare),
+            "pool_holds": tuple(sorted(_pool_reservations(self, peer_st))),
             "par_level": tuple(sorted(lvl.items())),
             "guest_whole": bool(g_whole),
             "guest_gpus": frozenset(g_gpus),
@@ -5149,16 +5300,16 @@ class ForecastMixin:
             "ext_profile": ext_prof_key,
             "shared": tuple((q["key"], fchs.get(backlog_group(q["shared"], q["project"])),
                              (_P.file_sig(q["jobs_path"]), _P.file_sig(q["state"])) if q.get("_proxy") else None,
-                             tuple(sorted((c[0], c[3], claim_end_tok(q["key"], c)) for c in _Q.claims(q))),
-                             tuple(sorted((h, bool(x.get("take")), x.get("more"), peer_key_for(h))
+                             tuple(sorted((c[0], c[3], c[4], claim_end_tok(q["key"], c)) for c in _Q.claims(q))),
+                             tuple(sorted((h, bool(x.get("take")), peer_key_for(h))
                                           for h, x in speers[q["key"]].items() if h != self.host)) if fchs.get(backlog_group(q["shared"], q["project"])) == self.host else ())
                             for q in all_sh_qs),
         })
         anchors = {"peer_ends": peer_ends_prev, "acct_ram": acct_next, "live_ram": live_ram_next,
                    "eta": eta_next, "run_tot": durs_next, "h0": h0_next, "h1": h1_next,
-                   "bh0": bh0_next, "bh1": bh1_next, "claims": claim_next}
+                   "bh0": bh0_next, "bh1": bh1_next, "claims": claim_next, "rooms": room_next, "wait": wait_next}
         ctx = {"fchs": fchs, "proxy_qs": proxy_qs, "speers": speers, "cards": cards, "shut": shut,
-               "throttled": throttled, "gpar_empty_lanes": gpar_empty_lanes, "spare": spare, "lvl": lvl,
+               "throttled": throttled, "gpar_empty_lanes": gpar_empty_lanes, "lvl": lvl,
                "g_whole": g_whole, "g_gpus": g_gpus, "peer_wait": peer_wait,
                "peer_runs": peer_runs, "hist_use": hist_use, "hist_cuse": hist_cuse,
                "stale_cap_cards": stale_cap_cards, "ext_prof": ext_prof, "anchors": anchors}
@@ -5415,24 +5566,40 @@ class ForecastMixin:
         marks["periodic"] = self.plan_key is not None and now - self.plan["t"] >= _C.FORECAST_EVERY
         fresh = self.plan_key is None or marks["periodic"]
         key, ctx = self._forecast_plan_key(queues, wait, now, pol, dd, base_ends, live_ram, fresh=fresh)
-        if key == self.plan_key and not fresh:
-            return
+        base = self.snapshot(limits, gp=self.gp, now=now)
+        prev = {} if fresh else self._plan_anchors
+        key["capacity"] = _capacity_key(base, prev.get("capacity"), ctx["anchors"].setdefault("capacity", {}))
+        key["limits"] = (base["cpu_cap"], base["limit"], tuple(sorted(base["tags"].items())))
+        requests = [self.as_job(r) for r in sorted(wait, key=lambda x: x["key"]) if r.get("est")]
+        previous = self.plan_key
+        if not fresh and previous is not None:
+            specs = self._plan_anchors["pending"]
+            key["fit"] = _fit_key(self, base, requests + specs, ctx["speers"], now)
+            if key == self.plan_key:
+                return
+            if now - self.plan["t"] < FORECAST_SOFT_MIN_S and all(
+                    _hard_part(k, v) == _hard_part(k, previous[k]) for k, v in key.items() if v != previous[k]):
+                marks["soft"] = key
+                return
+        if fresh:
+            key["fit"] = previous["fit"] if previous else ()
         marks["main"] = _time.monotonic()
         self.plan_key = key
         self._plan_anchors = ctx["anchors"]
         speers, cards, shut, throttled = ctx["speers"], ctx["cards"], ctx["shut"], ctx["throttled"]
-        spare, g_whole, g_gpus = ctx["spare"], ctx["g_whole"], ctx["g_gpus"]
+        g_whole, g_gpus = ctx["g_whole"], ctx["g_gpus"]
         peer_wait, peer_runs = ctx["peer_wait"], ctx["peer_runs"]
         hist_use, hist_cuse, stale_cap_cards, ext_prof = ctx["hist_use"], ctx["hist_cuse"], ctx["stale_cap_cards"], ctx["ext_prof"]
         resume = _P.renew_resume(getattr(self, "ovr", ()), pol.get("renew_window"))
         held = {_C.lane_key(r) for r in wait if r["held"] for h in [self.override_hit(r, lasting=True)]
                 if h and not (h[0] == "deadline" and (resume or ((r.get("q") or {}).get("par") or 1) > 1))}
-        base = self.snapshot(limits, gp=self.gp, now=now)
         ext_reg = _build_ext_reg(base, now, ext_prof, g_whole=bool(g_whole), cut=self.cutoff(), keep=self.keep(), other=self.other, owner_extra=g_gpus)
         g_whole_reg = bool(g_whole and ext_reg and ext_reg[4])
         card_cap, card_cap_until = self._forecast_card_caps(base, cards, shut, throttled, stale_cap_cards, now)
         qs, shl, shq, full, info, guest_stuck_lanes, reg_lanes = self._forecast_collect_queues(queues, wait, now, pol, held, ctx, g_whole_reg)
-        more = self.par_more({k: q for k, q in full.items() if k not in shq or shq[k]["take"]}, dict(base, gp=list(self.gp)), now, spare,
+        specs = self._plan_anchors["pending"] = _pending_specs(qs + list(shl.values()))
+        key["fit"] = _fit_key(self, base, requests + specs, speers, now)
+        more = self.par_more({k: q for k, q in full.items() if k not in shq or shq[k]["take"]}, dict(base, gp=list(self.gp)), now, self.spare_cards(cards, now),
                              bool(shut and throttled)) if full else {}
         for k, n in more.items():
             if k in shq and n:
