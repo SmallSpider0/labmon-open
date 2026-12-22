@@ -134,3 +134,52 @@ class DriveRevokeTest(MediumTest):
         del self.drive.items[self.fid]
         self.assertEqual(self.execute("drive_grant")["error_code"], "binding_conflict")
         self.assertTrue(all(method == "GET" for method, _, _ in self.drive.requests))
+
+    def test_legacy_typo_email_revoke_allowed(self):
+        self.payload["google_email"] = "beta@gamil.com"
+        self.drive.permissions["key"]["emailAddress"] = "beta@gamil.com"
+        ack = self.execute()
+        self.assertTrue(ack["ok"], ack)
+        self.assertFalse(self.drive.permissions)
+
+    def test_classify_non_google_account_vs_policy(self):
+        from labmon import colab_drive_setup as CDSU
+        from labmon.colab_pool import sharing
+
+        non_google_cases = [
+            (400, {"error": {"code": 400, "message": "Bad Request. User message: \"Since there is no Google account associated with this email address, you must check the Notify people box.\"", "errors": [{"reason": "invalidSharingRequest"}]}}),
+            (403, {"error": {"code": 403, "message": "Cannot share with non-Google account.", "errors": [{"reason": "cannotShareWithNonGoogleAccount"}]}}),
+            (403, {"error": {"code": 403, "message": "The user does not have a Google account.", "errors": [{"reason": "forbidden"}]}}),
+            (400, {"error": {"code": 400, "message": "Invalid email", "errors": [{"reason": "invalidSharingRequest"}]}}),
+        ]
+        policy_cases = [
+            (403, {"error": {"code": 403, "message": "Sharing outside your organization is restricted.", "errors": [{"reason": "domainPolicy"}]}}),
+            (403, {"error": {"code": 403, "message": "Forbidden", "errors": [{"reason": "sharingOutOfDomainNotAllowed"}]}}),
+            (403, {"error": {"code": 403, "message": "Forbidden", "errors": [{"reason": "cannotShareExternally"}]}}),
+            (400, {"error": {"code": 400, "message": "Sharing outside your organization is not allowed", "errors": [{"reason": "invalidSharingRequest"}]}}),
+            (403, {}),
+        ]
+        for status, payload in non_google_cases:
+            err = sync.DriveSyncError(f"Drive API POST HTTP {status}: {json.dumps(payload)}", status=status)
+            self.assertEqual(CDSU.classify(err), "recipient_invalid", (status, payload))
+        for status, payload in policy_cases:
+            err = sync.DriveSyncError(f"Drive API POST HTTP {status}: {json.dumps(payload)}", status=status)
+            self.assertEqual(CDSU.classify(err), "policy", (status, payload))
+        self.assertNotIn("recipient_invalid", sharing.RETRYABLE_ERRORS)
+        self.assertNotIn("policy", sharing.RETRYABLE_ERRORS)
+
+    def test_grant_non_google_403_not_uncertain_and_no_retry(self):
+        from labmon.colab_pool import sharing
+
+        body = json.dumps({"error": {"code": 403, "message": "No Google account associated with this email address", "errors": [{"reason": "invalidSharingRequest"}]}}).encode()
+        self.drive.faults.insert(0, lambda method, url, *_: (403, body, {}) if method == "POST" and "/permissions" in url else None)
+        self.drive.permissions.clear()
+        self.drive.items[self.fid]["trashed"] = False
+        ack = self.execute("drive_grant")
+        self.assertFalse(ack["ok"])
+        self.assertEqual(ack["error_code"], "recipient_invalid")
+        self.assertNotIn("uncertain", ack)
+        post_reqs = [r for r in self.drive.requests if r[0] == "POST" and "/permissions" in r[1]]
+        self.assertEqual(len(post_reqs), 1)
+        with store.colab_read_conn() as conn:
+            self.assertEqual(sharing._one(conn, "pool_id=? AND user=?", (self.pid, "beta"))["state"], "revoking")

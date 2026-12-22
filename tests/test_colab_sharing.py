@@ -169,6 +169,42 @@ class SharingTest(MediumTest):
             self.assertEqual(serve.route_of("POST", path).scope, users.ACCOUNT)
         self.assertEqual(serve.route_of("GET", "/api/account/google-email").scope, users.ACCOUNT)
 
+    def test_email_typo_validation_and_history_recovery(self):
+        from labmon import i18n
+        typos = (
+            "gamil.com", "gmial.com", "gmal.com", "gmai.com", "gmail.con",
+            "gmail.co", "gmail.cm", "gnail.com", "gmaill.com", "gmail.om",
+            "gamil.con", "gimail.com",
+        )
+        for dom in typos:
+            raw = f" User@{dom.upper()} "
+            with self.assertRaises(users.Denied) as cm:
+                users.normalize_google_email(raw)
+            self.assertIn(dom, cm.exception.msg)
+            self.assertIn("gmail.com", cm.exception.msg)
+            self.assertIn(dom, i18n.error_text(cm.exception.msg, "en"))
+        for ok_addr in ("a@gmail.com", "a@example.edu.cn", "a@company.com", "a@googlemail.com"):
+            self.assertEqual(users.normalize_google_email(ok_addr), ok_addr)
+        # 接受邀请与账号设置共用唯一校验并透传拼错提示
+        iid = self.invite("beta")
+        with self.assertRaises(pool.ColabPoolError) as cm:
+            pool.accept_invite(self.pid, iid, who="beta", google_email="beta@gamil.com")
+        self.assertIn("gamil.com", str(cm.exception))
+        with self.assertRaises(users.Denied) as cm:
+            users.set_google_email("beta", "beta@gmail.con")
+        self.assertIn("gmail.con", cm.exception.msg)
+        # 历史库已落盘拼错邮箱仍可读取并修改回合法邮箱
+        with store.colab_write_tx("模拟历史拼错邮箱") as conn:
+            conn.execute(
+                "INSERT INTO account_google(user, google_email, revision, updated_at) VALUES (?,?,?,?)",
+                ("beta", "beta@gamil.com", 1, 100.0),
+            )
+        self.assertEqual(users.get_google_email("beta")["google_email"], "beta@gamil.com")
+        self.assertEqual(users.normalize_google_email("beta@gamil.com", check_typo=False), "beta@gamil.com")
+        saved = users.set_google_email("beta", "beta@gmail.com")
+        self.assertEqual(saved["google_email"], "beta@gmail.com")
+        self.assertEqual(users.get_google_email("beta")["google_email"], "beta@gmail.com")
+
     def test_delete_and_recreate(self):
         self.join()
         self.ack(self.poll()[0])

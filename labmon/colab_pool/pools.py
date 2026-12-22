@@ -940,8 +940,8 @@ def accept_invite(pool_id, invite_id, *, who, google_email=None, t=None):
                     google_email = row[0] if row else None
                 try:
                     email = U.normalize_google_email(google_email)
-                except U.Denied:
-                    email = None
+                except U.Denied as exc:
+                    raise ColabPoolError(400, exc.msg) from None
                 if not email:
                     raise ColabPoolError(400, "请填写有效的 Google 邮箱")
                 U._save_google_email(conn, name, email, now)

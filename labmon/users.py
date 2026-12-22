@@ -291,8 +291,17 @@ def account_uid(name: str) -> str:
         return data["users"][key].setdefault("uid", secrets.token_hex(16))
 
 
-def normalize_google_email(value: object) -> str | None:
-    """只检查单个收件地址的格式，不猜测 Google 账号归属。"""
+# 常见 Gmail 域名拼写错误集合（仅拦截新写入/修改保存，不阻断合法 gmail.com 或学校/企业 Workspace 域名）
+GMAIL_TYPO_DOMAINS = frozenset({
+    "gamil.com", "gmial.com", "gmal.com", "gmai.com", "gmali.com",
+    "gmail.con", "gmail.co", "gmail.cm", "gmail.om", "gmail.cmo", "gmail.ocm",
+    "gnail.com", "gmaill.com", "gamil.con", "gmial.con", "gimail.com",
+    "gemail.com", "gmsil.com", "gmaul.com", "gamil.co",
+})
+
+
+def normalize_google_email(value: object, *, check_typo: bool = True) -> str | None:
+    """检查单个收件地址格式，不猜测 Google 账号归属；check_typo=True 时拦截常见 Gmail 拼错域名。"""
     if value is None or value == "":
         return None
     if isinstance(value, str) and not re.search(r"[\x00-\x1f\x7f]", value):
@@ -302,7 +311,10 @@ def normalize_google_email(value: object) -> str | None:
         label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
         if (len(addr) <= 254 and len(local) <= 64 and re.fullmatch(atom + r"(?:\." + atom + ")*", local)
                 and re.fullmatch(label + r"(?:\." + label + ")+", domain) and not domain.split(".")[-1].isdigit()):
-            return local + "@" + domain.lower()
+            norm_domain = domain.lower()
+            if check_typo and norm_domain in GMAIL_TYPO_DOMAINS:
+                raise Denied(400, f"邮箱域名「{norm_domain}」疑似拼写错误，请确认是否为 gmail.com")
+            return local + "@" + norm_domain
     raise Denied(400, "请填写有效的 Google 邮箱")
 
 

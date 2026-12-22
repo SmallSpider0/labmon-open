@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 
 from . import colab_drive as CD
 from . import colab_drive_sync as DS
@@ -46,6 +47,54 @@ def scan_binding(root):
     return matches[0] if len(matches) == 1 else None
 
 
+_POLICY_REASONS = frozenset({
+    "domainpolicy",
+    "sharingoutofdomainnotallowed",
+    "sharingoutsidedomainnotallowed",
+    "cannotshareexternally",
+    "externalsharingdisabled",
+    "domainpolicyrestriction",
+})
+_POLICY_MARKERS = (
+    "domain policy",
+    "domainpolicy",
+    "sharingoutofdomainnotallowed",
+    "sharingoutsidedomainnotallowed",
+    "cannotshareexternally",
+    "externalsharingdisabled",
+    "outside your organization",
+    "outside the organization",
+)
+_NON_GOOGLE_REASONS = frozenset({
+    "cannotsharewithnongoogleaccount",
+    "invalidsharingrequest",
+    "invalidemail",
+    "emailaddressnotfound",
+})
+_NON_GOOGLE_MARKERS = (
+    "no google account",
+    "does not have a google account",
+    "not associated with a google account",
+    "not a valid google account",
+    "non-google account",
+    "cannot share with non-google",
+    "cannot share with this email",
+    "sendnotificationemail",
+    "notify people",
+)
+
+
+def _classify_http_4xx(status, text):
+    """区分 Drive 共享 HTTP 400/403 中的组织策略限制（policy）与非 Google 账号/无效邮箱（recipient_invalid）。"""
+    low = (text or "").lower()
+    reasons = {m.group(1) for m in re.finditer(r'"reason"\s*:\s*"([a-z0-9_]+)"', low)}
+    if (reasons & _POLICY_REASONS) or any(k in low for k in _POLICY_MARKERS):
+        return "policy"
+    if (reasons & _NON_GOOGLE_REASONS) or any(k in low for k in _NON_GOOGLE_MARKERS):
+        return "recipient_invalid"
+    return "policy" if status == 403 else "recipient_invalid"
+
+
 def classify(exc):
     if isinstance(exc, DO.DriveOAuthError):
         if exc.code in _HINT:
@@ -58,10 +107,8 @@ def classify(exc):
             return exc.kind
         if exc.status == 401:
             return "login_required"
-        if exc.status == 403:
-            return "policy"
-        if exc.status == 400:
-            return "recipient_invalid"
+        if exc.status in (400, 403):
+            return _classify_http_4xx(exc.status, str(exc))
         if exc.status == 404:
             return "binding_conflict"
     return "unknown"
@@ -204,7 +251,7 @@ class DriveSetup:
         try:
             from .users import normalize_google_email
             user = DS.validate_ident(payload["user"])
-            email = normalize_google_email(payload["google_email"])
+            email = normalize_google_email(payload["google_email"], check_typo=False)
             if not email or op not in ("drive_grant", "drive_revoke") or payload.get("scope", "personal") not in ("personal", "public"):
                 _fail("policy")
             grant = op == "drive_grant"
