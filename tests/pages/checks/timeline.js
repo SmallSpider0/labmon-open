@@ -1259,5 +1259,26 @@ module.exports = function register(ctx) {
     ok(res.n3 === 2 && res.k3.a === 0 && res.k3.b === 1 && res.k3.d === 1, `冲突时仅冲突任务 d 复用空闲道 1，a/b 不跳：${JSON.stringify(res)}`);
     ok(res.n4 === 3 && res.k4.a === 0 && res.k4.b === 1 && res.k4.e === 2, `与道 0/1 均冲突时仅 e 新开道 2，a/b 不跳：${JSON.stringify(res)}`);
     ok(res.nd === 2 && res.dupK[0] === 0 && res.dupK[1] === 1, `重复 key 应按出现序号错道：${JSON.stringify(res)}`);
+    // R1 性能回归：20,000 条顺序不重叠任务在无粘性与粘性模式下均应走近线性快路径（无 O(n²) 退化）
+    const perf = run(O, `(() => {
+      const N = 20000;
+      const items = Array.from({length: N}, (_, i) => ({key: "seq_" + i, t0: i * 10, t1: i * 10 + 8, st: "done"}));
+      const tA = Date.now();
+      const nPlain = tlPack(items);
+      const msPlain = Date.now() - tA;
+      const prev = new Map();
+      for (let i = 0; i < N; i++) prev.set("seq_" + i, 0);
+      const itemsS = Array.from({length: N}, (_, i) => ({key: "seq_" + i, t0: i * 10, t1: i * 10 + 8, st: "done"}));
+      const tB = Date.now();
+      const nSticky = tlPack(itemsS, {prevTracks: prev});
+      const msSticky = Date.now() - tB;
+      // 中段插空正确性校验：轨道 0 有 [0,10], [20,30]，新任务 [12,18] 应二分插入而不开新道，[15,25] 应冲突改道
+      const mid = [{key: "m0", t0: 0, t1: 10}, {key: "m1", t0: 20, t1: 30}, {key: "fit", t0: 12, t1: 18}, {key: "hit", t0: 15, t1: 25}];
+      const nMid = tlPack(mid, {prevTracks: new Map([["m0", 0], ["m1", 0]])});
+      return {nPlain, msPlain, nSticky, msSticky, nMid, kFit: mid[2].k, kHit: mid[3].k};
+    })()`);
+    ok(perf.nPlain === 1 && perf.msPlain < 400, `无粘性 20k 顺序任务应为 1 道且近线性耗时：${JSON.stringify(perf)}`);
+    ok(perf.nSticky === 1 && perf.msSticky < 400, `粘性 20k 顺序任务应为 1 道且近线性耗时：${JSON.stringify(perf)}`);
+    ok(perf.nMid === 2 && perf.kFit === 0 && perf.kHit === 1, `粘性二分插空判定错误：${JSON.stringify(perf)}`);
   });
 };

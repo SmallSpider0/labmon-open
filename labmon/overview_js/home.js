@@ -3871,7 +3871,38 @@ function buildFarHorizonRow(xs, lay, now, layOpt) {
   const outLay = anyOverlap ? tlRowLayout(Math.max(lay.total || 1, maxTrack + 1), layOpt)
     : nearTasks.length ? tlRowLayout(Math.max(1, maxTrack + 1), layOpt)
     : tlRowLayout(1, layOpt);
-  return {nearTasks, aggs, lay: outLay, hasFar: true};
+  // 轨道封顶（outLay.over）时，把落入末轨或超封顶轨的远景聚合块交回 nearTasks 参与统一 tlOverflow 溢出聚合，
+  // 绝不硬压到末轨覆盖仍在运行的近景任务或截获悬停（#1625 R1）
+  const freeAggs = [], mergedNear = [...nearTasks];
+  for (const agg of aggs) {
+    if (agg.track >= 0 && outLay.over && agg.track >= outLay.n - 1) {
+      const raw = {st: "plan", t0: agg.t0, t1: agg.t1, _farAgg: agg, p: agg.groups.length === 1 && !agg.groups[0].anon && !agg.keys[0].startsWith("__person__:") ? agg.keys[0] : null};
+      mergedNear.push(makeTimelineTask({
+        key: `far:${agg.t0}:${agg.t1}:${agg.count}`,
+        id: tlFarLabel(agg),
+        project: raw.p,
+        lane: "",
+        host: "",
+        name: tlFarLabel(agg),
+        state: "queued",
+        plannedStart: agg.t0,
+        plannedEnd: agg.t1,
+        source: "occ",
+        generatedAt: now,
+        k: outLay.n - 1,
+        item: raw,
+      }));
+    } else {
+      freeAggs.push(agg);
+    }
+  }
+  return {nearTasks: mergedNear, aggs: freeAggs, lay: outLay, hasFar: true};
+}
+function tlFarLabel(agg) {
+  const single = agg.groups.length === 1, dom = agg.groups[0];
+  return single
+    ? t("member.home_tl_far_lbl_one", {who: dom.label, n: agg.count, dur: dur(agg.busyDur)})
+    : t("member.home_tl_far_lbl", {n: agg.count, dur: dur(agg.busyDur)});
 }
 function tlFarTip(agg) {
   const lines = [
@@ -3902,6 +3933,32 @@ function tlFarLineSvg(farLine, y, hh, c) {
   }
   return s;
 }
+function tlFarOneSvg(agg, xa, yy, w, bh, activeFocus) {
+  const single = agg.groups.length === 1, dom = agg.groups[0];
+  const fill = single ? dom.color : "var(--muted)";
+  const stroke = single ? dom.color : "var(--muted)";
+  let segs = "";
+  const stripW = Math.max(0, w - 2), stripY = yy + bh - Math.min(3.5, Math.max(2, bh * 0.24));
+  const stripH = Math.min(3, Math.max(1.5, bh * 0.22));
+  if (stripW >= 3) {
+    let sx = xa + 1;
+    for (let i = 0; i < agg.groups.length; i++) {
+      const g = agg.groups[i];
+      const sw = i === agg.groups.length - 1 ? Math.max(0, xa + 1 + stripW - sx) : Math.max(1, stripW * g.dur / agg.totalDur);
+      if (sw > 0) segs += `<rect x="${sx.toFixed(1)}" y="${stripY.toFixed(1)}" width="${sw.toFixed(1)}" height="${stripH.toFixed(1)}" rx=".8" fill="${g.color}" fill-opacity=".9" style="pointer-events:none"/>`;
+      sx += sw;
+    }
+  }
+  const lbl = tlFarLabel(agg);
+  const txt = w >= 42 && bh >= 10
+    ? `<text x="${xa + 5}" y="${yy + Math.max(8, (bh - stripH) / 2 + 3.5)}" style="font-size:9.5px;pointer-events:none;fill:var(--fg)">${esc(fit(lbl, w - 10))}</text>` : "";
+  const hasHit = activeFocus && agg.keys.includes(activeFocus);
+  const cls = `tl-occ tl-far-block${activeFocus ? (hasHit ? " tl-hit" : " tl-dim") : ""}`;
+  const focusAttr = single ? `data-tlk="${esc(agg.keys[0])}"` : `data-tlks="${esc(JSON.stringify(agg.keys))}"`;
+  return `<g class="${cls}" data-tl-far="1" ${focusAttr}>`
+    + `<rect x="${xa}" y="${yy}" width="${w}" height="${bh}" rx="3" fill="${fill}" fill-opacity="${single ? ".14" : ".10"}" stroke="${stroke}" stroke-opacity=".72" stroke-width="1" stroke-dasharray="4 2" ${tip(tlFarTip(agg))}/>`
+    + segs + txt + `</g>`;
+}
 function tlFarBarsSvg(aggs, lay, y, hh, c, activeFocus) {
   if (!aggs?.length) return "";
   const n = Math.max(1, lay.n || 1), pad = lay.pad ?? 2;
@@ -3913,34 +3970,8 @@ function tlFarBarsSvg(aggs, lay, y, hh, c, activeFocus) {
     const xa = c.cl(agg.t0), xb = c.cl(agg.t1), w = Math.max(4, xb - xa);
     const useFull = agg.track < 0;
     const bh = useFull ? Math.max(12, Math.min(20, hh - 4)) : Math.max(6, th - gap);
-    const yy = useFull ? (y + (hh - bh) / 2) : (y + pad / 2 + Math.min(n - 1, agg.track) * th + gap / 2);
-    const single = agg.groups.length === 1;
-    const dom = agg.groups[0];
-    const fill = single ? dom.color : "var(--muted)";
-    const stroke = single ? dom.color : "var(--muted)";
-    let segs = "";
-    const stripW = Math.max(0, w - 2), stripY = yy + bh - Math.min(3.5, Math.max(2, bh * 0.24));
-    const stripH = Math.min(3, Math.max(1.5, bh * 0.22));
-    if (stripW >= 3) {
-      let sx = xa + 1;
-      for (let i = 0; i < agg.groups.length; i++) {
-        const g = agg.groups[i];
-        const sw = i === agg.groups.length - 1 ? Math.max(0, xa + 1 + stripW - sx) : Math.max(1, stripW * g.dur / agg.totalDur);
-        if (sw > 0) segs += `<rect x="${sx.toFixed(1)}" y="${stripY.toFixed(1)}" width="${sw.toFixed(1)}" height="${stripH.toFixed(1)}" rx=".8" fill="${g.color}" fill-opacity=".9" style="pointer-events:none"/>`;
-        sx += sw;
-      }
-    }
-    const lbl = single
-      ? t("member.home_tl_far_lbl_one", {who: dom.label, n: agg.count, dur: dur(agg.busyDur)})
-      : t("member.home_tl_far_lbl", {n: agg.count, dur: dur(agg.busyDur)});
-    const txt = w >= 42 && bh >= 10
-      ? `<text x="${xa + 5}" y="${yy + Math.max(8, (bh - stripH) / 2 + 3.5)}" style="font-size:9.5px;pointer-events:none;fill:var(--fg)">${esc(fit(lbl, w - 10))}</text>` : "";
-    const hasHit = activeFocus && agg.keys.includes(activeFocus);
-    const cls = `tl-occ tl-far-block${activeFocus ? (hasHit ? " tl-hit" : " tl-dim") : ""}`;
-    const focusAttr = single ? `data-tlk="${esc(agg.keys[0])}"` : `data-tlks="${esc(JSON.stringify(agg.keys))}"`;
-    s += `<g class="${cls}" data-tl-far="1" ${focusAttr}>`
-      + `<rect x="${xa}" y="${yy}" width="${w}" height="${bh}" rx="3" fill="${fill}" fill-opacity="${single ? ".14" : ".10"}" stroke="${stroke}" stroke-opacity=".72" stroke-width="1" stroke-dasharray="4 2" ${tip(tlFarTip(agg))}/>`
-      + segs + txt + `</g>`;
+    const yy = useFull ? (y + (hh - bh) / 2) : (y + pad / 2 + agg.track * th + gap / 2);
+    s += tlFarOneSvg(agg, xa, yy, w, bh, activeFocus);
   }
   return s;
 }
@@ -3964,8 +3995,9 @@ function poolWaitRow(p, view, y, hh, c, farLine = "") {
   s += tlFarLineSvg(farLine, y, hh, c);
   s += occBars(nearTasks, y, hh, c, {rowKey: `pool:${p.id}`, layout: lay, color: proj => proj ? color(proj) : "var(--faint)",
     isSelf: isSelfOcc, focusKey: tlLegendKey, activeFocus: af,
-    label: x => x.other || !x.p ? otherJobLabel(x) : (x.n || ""),
-    text: x => (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
+    drawFar: (agg, bar, focus) => tlFarOneSvg(agg, bar.x, bar.y, bar.width, bar.height, focus),
+    label: x => x._farAgg ? tlFarLabel(x._farAgg) : (x.other || !x.p ? otherJobLabel(x) : (x.n || "")),
+    text: x => x._farAgg ? tlFarTip(x._farAgg) : (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
       + `\n${t("member.home_tl_pool_wait_bar_tip", {time: occTimeText(x, D.generated), gpu: poolWaitGpuDesc(x)})}`
       + (occEstNote(x) ? ` · ${occEstNote(x)}` : "")});
   s += tlFarBarsSvg(aggs, lay, y, hh, c, af);
@@ -3998,8 +4030,9 @@ function cardRow(h, g, view, y, hh, c, farLine = "") {
   }
   s += occBars(nearTasks, y, hh, c, {rowKey: g ? `card:${h.id}:${g.i}` : `cpu:${h.id}`, layout: lay, color: p => p ? color(p) : "var(--faint)",
     isSelf: isSelfOcc, focusKey: tlLegendKey, activeFocus: af,
-    label: x => x.other || !x.p ? otherJobLabel(x) : (x.n || ""),
-    text: x => (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
+    drawFar: (agg, bar, focus) => tlFarOneSvg(agg, bar.x, bar.y, bar.width, bar.height, focus),
+    label: x => x._farAgg ? tlFarLabel(x._farAgg) : (x.other || !x.p ? otherJobLabel(x) : (x.n || "")),
+    text: x => x._farAgg ? tlFarTip(x._farAgg) : (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
       + `\n${occState(x)} · ${occTimeText(x, D.generated)}· ${x.g?.length ? t("member.home_tl_cards_join", {list: x.g.join(",")}) : t("member.home_tl_cpu_only")}`
       + (x.after ? t("member.home_tl_wait_after", {after: afterText(x.after)}) : "")});
   s += tlFarBarsSvg(aggs, lay, y, hh, c, af);

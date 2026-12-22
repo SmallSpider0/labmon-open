@@ -1839,36 +1839,41 @@ function explainLaneGap(input) {
   }
   return hist;
 }
-// 纯数据分段展示计划（把 segNonIvEvents 软截止段内非区间等待事件优先等归因规则彻底移出 laneRow SVG 绘制，#1625）
+// 纯数据分段展示计划（把 segNonIvEvents 软截止段内非区间等待事件优先等归因规则彻底移出 laneRow SVG 绘制，#1625）：
+// 数据层保留全部未覆盖分段与其候选解释 event，视口层再按当前裁剪宽度选取最宽可见未覆盖分段放标签（#1625 R1）。
 function buildGapVisualPlan(g) {
   const top1 = g.why?.[0] || null;
-  if (g.now || g.future) return {mode: "single", item: top1, segments: [], widest: null};
+  if (g.now || g.future) return {mode: "single", item: top1, segments: []};
   const segs = gapSegs(g);
-  if (!segs.length) return {mode: "single", item: top1, segments: [], widest: null};
+  if (!segs.length) return {mode: "single", item: top1, segments: []};
   const fb = (g.why || []).find(x => !(x.t0 != null && x.t1 != null && x.t1 > x.t0) && !["restart", "renew", "eph_down"].includes(x.k)) || null;
-  const usedEv = new Set();
-  let widest = null;
   const segments = [];
   for (const seg of segs) {
     if (!seg.item) {
-      if (!widest || (seg.t1 - seg.t0) > (widest.t1 - widest.t0)) widest = {t0: seg.t0, t1: seg.t1, event: null};
-      segments.push({t0: seg.t0, t1: seg.t1, item: null, isSoft: false, events: [], label: "", tipItems: []});
+      const event = segNonIvEvents(g, seg.t0, seg.t1, Infinity)[0] || fb;
+      segments.push({t0: seg.t0, t1: seg.t1, item: null, isSoft: false, events: [], label: "", tipItems: [], event});
       continue;
     }
     const k = seg.item.k, isSoft = !!(seg.item.soft || k === "deadline_soft");
     const segEvs = isSoft ? segNonIvEvents(g, seg.t0, seg.t1, seg.item.p) : [];
-    if (segEvs.length) usedEv.add(segEvs[0]);
     const label = segEvs.length ? segEvs[0].short : seg.item.short;
     const tipSeen = new Set();
     const tipItems = [...segEvs, seg.item].filter(x => !tipSeen.has(x.text) && tipSeen.add(x.text));
-    segments.push({t0: seg.t0, t1: seg.t1, item: seg.item, isSoft, events: segEvs, label, tipItems});
+    segments.push({t0: seg.t0, t1: seg.t1, item: seg.item, isSoft, events: segEvs, label, tipItems, event: null});
   }
-  if (widest) {
-    const gapEv = segNonIvEvents(g, widest.t0, widest.t1, Infinity)[0] || fb;
-    if (!gapEv || !usedEv.has(gapEv)) widest.event = gapEv || null;
-    else widest = null;
+  return {mode: "segments", item: top1, segments};
+}
+function pickVisibleWidestGap(plan, c, xa, xb, usedEv) {
+  let best = null;
+  for (const seg of plan.segments) {
+    if (seg.item) continue;
+    const sx0 = Math.max(xa, c.cl(seg.t0)), sx1 = Math.min(xb, c.cl(seg.t1)), sw = sx1 - sx0;
+    if (sw <= 0) continue;
+    if (!best || sw > best.sw) best = {sx0, sx1, sw, event: seg.event || null};
   }
-  return {mode: "segments", item: top1, segments, widest};
+  if (!best || best.sw <= 34) return null;
+  if (best.event && usedEv.has(best.event)) return null;
+  return best;
 }
 function gapSegs(g) {
   const ivs = g.why.filter(x => x.t0 != null && x.t1 != null && x.t1 > x.t0 && x.t0 < g.b && x.t1 > g.a);
@@ -2643,10 +2648,12 @@ function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx) {
     if (plan.mode === "single") {
       if (gw > 34) s += drawPill(xa, xb, plan.item ? plan.item.short : t("member.page_gap_unknown"), !!plan.item);
     } else {
+      const usedEv = new Set();
       for (const seg of plan.segments) {
         if (!seg.item) continue;
-        const sx0 = c.cl(seg.t0), sx1 = c.cl(seg.t1), sw = sx1 - sx0;
-        if (sx1 <= xa || sx0 >= xb) continue;
+        const sx0 = Math.max(xa, c.cl(seg.t0)), sx1 = Math.min(xb, c.cl(seg.t1)), sw = sx1 - sx0;
+        if (sx1 <= xa || sx0 >= xb || sw <= 0) continue;
+        if (seg.events.length) usedEv.add(seg.events[0]);
         const k = seg.item.k;
         const col = k === "down" ? "var(--bad)" : k === "ephoff" || k === "nospan" ? "var(--faint)" : k === "ret" ? "var(--accent)" : "var(--warn)";
         const dash = k === "deadline_soft" ? ` stroke-dasharray="3 2"` : "";
@@ -2658,11 +2665,9 @@ function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx) {
         const segTip = `${t("member.page_gap_head", {t0: ts(seg.t0), t1: ts(seg.t1), dur: dur(seg.t1 - seg.t0)})}\n${tipLines.join("\n")}`;
         s += `<rect x="${sx0}" y="${y + 4}" width="${Math.max(4, sw)}" height="${h - 8}" fill="transparent" ${tip(segTip)}/>`;
       }
-      if (plan.widest) {
-        const sx0 = c.cl(plan.widest.t0), sx1 = c.cl(plan.widest.t1);
-        if (sx1 - sx0 > 34) {
-          s += drawPill(sx0, sx1, plan.widest.event ? plan.widest.event.short : t("member.page_gap_unknown"), !!plan.widest.event);
-        }
+      const widest = pickVisibleWidestGap(plan, c, xa, xb, usedEv);
+      if (widest) {
+        s += drawPill(widest.sx0, widest.sx1, widest.event ? widest.event.short : t("member.page_gap_unknown"), !!widest.event);
       }
     }
   }

@@ -2855,7 +2855,7 @@ function registerProjectPushBanner1479(ctx) {
 }
 
 function registerProjectP22Attribution1625(ctx) {
-  const {ok, t, has, clone, H, PJ, EVN, pjCtx, run} = ctx;
+  const {ok, t, has, clone, H, PJ, EVN, pjCtx, run, el} = ctx;
   t("project", "#1625 三层事件归因纯函数、buildGapVisualPlan、两层缓存与粘性 parPack", () => {
     const base = clone(PJ);
     const now = base.generated;
@@ -2939,6 +2939,30 @@ function registerProjectP22Attribution1625(ctx) {
       return {k1: p1.k.get("sticky_l\\0j1"), k2: p2.k.get("sticky_l\\0j1"), kEarly: p2.k.get("sticky_l\\0j0")};
     })()`);
     ok(stickyRes.k1 === 0 && stickyRes.k2 === 0 && stickyRes.kEarly === 1, `parPack 跨刷新应保留 j1 原分道 0：${JSON.stringify(stickyRes)}`);
+
+    // R1 回归：历史空档被掉线区间切分后，放大查看非全局最长未覆盖片段时，仍须按当前视口宽度显示等待原因标签
+    const Z = clone(PJ);
+    const z0 = now - 10000;
+    const zl = Z.lanes.find(x => !x.shared && !x.away && !x.eph_spec) || Z.lanes[0];
+    Z.jobs = [
+      {id: "z_prev", lane: zl.id, host: zl.host, group: null, status: "done", start_ts: z0 - 600, end_ts: z0},
+      {id: "z_next", lane: zl.id, host: zl.host, group: null, status: "done", start_ts: now, end_ts: now + 600},
+    ];
+    Z.attempts = [];
+    const ZEV = {
+      events: {
+        [zl.host]: [
+          {t: z0 + 2000, kind: "host_down", msg: "掉线"},
+          {t: z0 + 4000, kind: "host_up", msg: "恢复"},
+          {t: z0 + 1000, kind: "wait", root: zl.root, queue: zl.queue, name: "z_next", why: "显存不够"},
+        ],
+      },
+      occ: {}, colors: {}, person_colors: {},
+    };
+    const AZ = pjCtx(Z, ZEV);
+    run(AZ, `TL.v = {a: ${-10000}, b: ${-8200}}; drawTimeline();`);
+    const zSvg = el(AZ, "tlbox").innerHTML;
+    has(zSvg, "等待：显存不够", `放大查看较短未覆盖片段 [0,1800] 时仍应显示等待原因标签：${zSvg.slice(0, 800)}`);
   });
 }
 

@@ -4226,5 +4226,29 @@ module.exports = function register(ctx) {
     const CN = accCtx(TNoFar, ADMIN_ME, "#/");
     page(CN, "#/");
     ok(!el(CN, "tlctl").innerHTML.includes("data-tl-far-mode"), "无 >12h 未来预测时不应展示远景切换控件");
+
+    // R1 回归：6 条近景在跑任务跨过 +12h 并与远景聚合块重叠（触发 6 轨封顶）时，
+    // 远景块不得硬压末轨覆盖在跑任务，而须进入统一 tl-more 溢出聚合且悬停双含
+    const TC = clone(OV);
+    const tcNow = TC.generated;
+    TC.occ = {
+      "srv-a": [
+        ...Array.from({length: 6}, (_, i) => ({
+          p: "proj-a", n: `near_cap_${i}`, lane: "l" + i,
+          t0: tcNow - 1800 + i * 10, t1: tcNow + 15 * H, g: [0], st: "run",
+        })),
+        {p: "proj-b", n: "far_cap_1", lane: "lf", t0: tcNow + 13 * H, t1: tcNow + 14 * H, g: [0], st: "plan"},
+      ],
+    };
+    const CC = accCtx(TC, ADMIN_ME, "#/");
+    page(CC, "#/");
+    run(CC, `TL.cfg.set("tl", "week"); TL.v = null; drawTimeline();`);
+    const capSvg = el(CC, "tlbox").innerHTML;
+    const capTip = tips(capSvg);
+    ok(!capSvg.includes('data-tl-far="1"'), `6 轨封顶冲突时远景块不得单独覆盖末轨在跑任务：${capSvg.slice(0, 600)}`);
+    has(capSvg, 'class="tl-more"', "6 轨封顶冲突时应与末轨近景任务走统一 tl-more 溢出聚合");
+    has(capTip, "near_cap_5", "统一溢出聚合悬停应保留末轨近景在跑任务");
+    has(capTip, "1 项 · 约 60 分钟", "统一溢出聚合悬停应保留远景聚合摘要");
+    has(el(CC, "tlkey").innerHTML, "远景聚合", "溢出聚合包含远景块时图例仍应显示远景聚合");
   });
 };
