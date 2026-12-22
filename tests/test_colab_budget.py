@@ -634,7 +634,7 @@ class DriveQuotaTest(MediumTest):
             rc = EP.drive_cleanup_cli(auth_provider=self._make_provider())
         self.assertEqual(rc, 0, err.getvalue())
         self.assertEqual(calls, [("empty_trash",)])
-        sync_m.assert_called_once_with(colab_bin=None)
+        sync_m.assert_called_once_with(colab_bin=None, colab_auth=None)
         self.assertIn("已清空 Google Drive 回收站", out.getvalue())
 
         _, cls_bad = self._fake_client({}, trash_ok=False)
