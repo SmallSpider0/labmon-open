@@ -1,5 +1,6 @@
 """用合成采样验证逐卡守恒、竞争记账和接管。"""
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -36,6 +37,57 @@ class GpuSeconds(UnitBase, SmallTest):
         self.assertEqual(pair(), [2, 0])
         self.a.update(excl="host", gpus=[])
         self.assertEqual(pair(), [2, 0])
+
+    def test_sample_full_before_accounting(self):
+        w, j = self.w, self.a
+        w.running = {"a": j}
+        j.update(kind="slot", id="aa", pid=80001)
+        j["est"].update(vram=4, util=40)
+        procs = {j["pid"]: dict(comm="py", state="R", ppid=1, sid=j["pid"], ticks=0, hpid=j["pid"])}
+        w.uwin["GPU-a"] = [(self.t - 10, 92), (self.t, 92)]
+        with patch.object(self.m, "scan_procs", return_value=procs), patch.dict(os.environ, LABMON_GPU_APPS="80001:4096:GPU-a"):
+            for util, full, seconds in ((92, True, 10), (76, True, 20), (60, False, 24)):
+                os.environ["LABMON_GPUS"] = "GPU-a:36864:40960:%d" % util
+                self.hosts.advance(10)
+                w.sample([])
+                self.assertEqual("GPU-a" in w.ufull, full)
+                self.assertEqual(j["use"]["gpu_s"], seconds)
+                self.assertEqual(w.job_cards(j), 1.0 if full else 0.4)
+                w.local_cards()
+                self.assertEqual("GPU-a" in w.ufull, full)
+
+    def test_external_process_exempts_only_its_card(self):
+        w = self.w
+        self.a["est"].update(vram=4, util=30)
+        self.b["est"]["vram"] = 4
+        self.b.update(gpus=["GPU-a", "GPU-b"], ngpu=2)
+        w.ufull = {"GPU-a", "GPU-b"}
+        w.gp = [dict(uuid="GPU-a", owner="other", mb=0)]
+        self.assertEqual(w.job_cards(self.a), 0.3)
+        self.assertEqual(w.live_cards()[id(self.b)], 1.1)
+        self.assertEqual(w.gpu_sample(self.t)[id(self.b)], 1.1)
+        w.gp[0]["ka"] = True
+        self.assertEqual(w.job_cards(self.b), 1.7)
+        w.ext = {"old": dict(name="old", ext=True, gpus=["GPU-a"])}
+        self.assertEqual(w.job_cards(self.b), 1.1)
+
+    def test_snapshot_uses_window_and_excludes_shared_measurements(self):
+        w = self.w
+        self.a["est"].update(vram=4, util=60)
+        self.b["est"]["vram"] = 4
+        self.b["use"].update(util_mean=95, with_gpu=["aa"])
+        w.uwin["GPU-a"] = [(self.t - dt, 90) for dt in (20, 10, 0)]
+        w.local_cards()
+        snap = w.snapshot({}, now=self.t)
+        a, b = snap["jobs"]
+        self.assertEqual(a["util"], 60)
+        self.assertNotIn("util", b)
+        self.assertAlmostEqual(a["cards"], 2 / 3)
+        self.assertAlmostEqual(b["cards"], 1 / 3)
+        room = self.m.shared_room(snap, snap["jobs"], self.t, nrun=2)
+        self.assertAlmostEqual(self.m._RoomHost(room).own[0]["cards"], 2 / 3)
+        room.pop("live_cards")
+        self.assertEqual(self.m._RoomHost(room).own[0]["cards"], 0.6)
 
     def test_join_between_samples(self):
         w = self.w
@@ -262,13 +314,13 @@ class BoardSeconds(UnitBase, MediumTest):
         j["use"]["util_mean"] = 40
         self.w.running = {"task": j}
         self.w.gpu_sample(now)
-        self.assertEqual(store.running_job_totals(dict(j, cards=0), self.w.info, now)[0][2], 0.25)
+        self.assertEqual(store.running_job_totals(dict(j, cards=0), self.w.info, now)[0][2], 0.4)
         rec = self.w.usage_rec(j, "0", None, False)
         rec["cards"] = 1
         overview._keep_usage(state, "h", [rec], now, {"GPU-a": 0})
         row = store.query_usage(host="h")[0][1]
-        self.assertEqual(store.usage_row_totals(row)[0][2], 0.25)
-        self.assertEqual(collect.gpu_mine("p", ["h"], {}, now)["card_s"], 900)
+        self.assertEqual(store.usage_row_totals(row)[0][2], 0.4)
+        self.assertEqual(collect.gpu_mine("p", ["h"], {}, now)["card_s"], 1440)
         live = dict(j, t0=now - 2 * collect.MINE_WIN_S, gpu_s=1800, cards=0)
         snap = {"hosts": [{"id": "other", "status": {"running": [live]}}]}
         self.assertEqual(collect.gpu_mine("p", ["other"], snap, now)["card_s"], 900)

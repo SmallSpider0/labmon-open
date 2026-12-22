@@ -129,7 +129,7 @@
   "tip_pool_mode_def": "Exclusive pools queue via pool entry only; open pools also take direct queues.",
   "tip_pool_mode_p1": "Hosts claim rows one by one; par limits total running rows across the pool.",
   "tip_pool_mode_p2": "Multi-GPU jobs run on one physical host and never span hosts.",
-  "tip_pool_weight_def": "Shares GPUs by weight (default 1); pool counts own hosts by VRAM share, no borrows.",
+  "tip_pool_weight_def": "Splits GPUs by weight (default 1); pool uses max VRAM/compute share, no borrows.",
   "tip_pool_weight_p1": "Weight 2 targets twice the GPU-hrs of weight 1 without interrupting running jobs.",
   "tip_pool_weight_p2": "Shared hosts sync pool weights by default; pick host-only to override.",
   "tip_pool_edit_def": "Fixed hosts in a pool share a schedule dir; exclusive pools queue via pool entry.",

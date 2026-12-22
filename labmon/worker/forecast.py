@@ -713,7 +713,7 @@ def _fluid_probe_host(S_base, persist_jobs, sample_x, t, max_par, *, model=None,
     hw_v = hw_vram
     if hw_v is None and S_p.get("cards"):
         hw_v = min((c.get("hw_total") or c.get("total") or 0.0) for c in S_p["cards"]) / 1024.0
-    cards_job = 0.0 if sample_x.get("hold") else _S.card_share(ng, sample_x.get("vram") or 0.0, sample_x.get("excl"), hw_v, _S.snap_ngpus(S_p))
+    cards_job = 0.0 if sample_x.get("hold") else _S.card_share(ng, sample_x.get("vram") or 0.0, sample_x.get("excl"), hw_v, _S.snap_ngpus(S_p), sample_x.get("util"))
     placed = []
     for _ in range(lim):
         xr, _, _ = _apply_sim_gates(sample_x, S_p, t, card_cap=card_cap, cap_until=cap_until, cap_init_lanes=cap_init_lanes)
@@ -2210,7 +2210,7 @@ def _unpack_priv(h_id, priv, V, now):
                     "cpu_src": "提示值" if "C" in fl else "历史", "tag": tg, "dur": du_f,
                     "durk": _make_pk_durk(du_f, cu_f, opt["pk"], c_ref=cr_f) if (not hd and du_f is not None and isinstance(opt.get("pk"), dict)) else None,
                     "cut": cu_f, "hold": hd, "deps": fd(opt.get("d")), "deps_any": fd(opt.get("da")), "gang": opt.get("g"),
-                    "cards": 0.0 if hd else _S.card_share(ng, vr, ex, V.hw_vram, ng_h),
+                    "cards": 0.0 if hd else _S.card_share(ng, vr, ex, V.hw_vram, ng_h, opt.get("u")),
                     **({"util": float(opt["u"])} if _fin(opt.get("u")) and float(opt["u"]) > 0 else {}),
                     **({"c_ref": cr_f} if cr_f is not None else {}),
                     **({"v_tail": float(opt["vt"])} if _fin(opt.get("vt")) and float(opt["vt"]) > 0 else {}),
@@ -2600,7 +2600,7 @@ class _RoomHost:
             elif not _fin(n_cards):
                 vr_l = y["vram"]
                 vr = sum(vr_l) / (1024.0 * len(gs)) if gs and isinstance(vr_l, list) else 0.0
-                n_cards = _S.card_share(y["ngpu"], vr, y.get("excl"), self.hw_vram, _S.snap_ngpus(self.S))
+                n_cards = _S.card_share(y["ngpu"], vr, y.get("excl"), self.hw_vram, _S.snap_ngpus(self.S), jv)
             self.own.append(dict(y, key="_room%d" % n, lane=None, project=pr_y if isinstance(pr_y, str) and pr_y else None,
                                  gpus=gs, vram=dict(zip(gs, y["vram"])), hold=bool(y["hold"]),
                                  use=u_y, cards=n_cards, **extra_y))
@@ -3631,7 +3631,7 @@ class _BacklogRunner:
                 if _CR.take(holds, x, t):
                     self.H[hid].memo.clear()
         self.prev_hold.pop((best["lkey"], i), None)
-        cards_on = 0.0 if r["hold"] else _S.card_share(r["ngpu"], r["vram"], r["excl"], V.hw_vram, _S.snap_ngpus(S))
+        cards_on = 0.0 if r["hold"] else _S.card_share(r["ngpu"], r["vram"], r["excl"], V.hw_vram, _S.snap_ngpus(S), r.get("util"))
         yj = dict(_S.acct_job(dict(x, cards=cards_on), cs, t, t1, S["cpu_cap"], _S.snap_ngpus(S)),
                   **({"cap_new": True} if x.get("cap_new") else {}),
                   **_ps_job_meta(r, c_ref=x.get("c_ref") if x.get("c_ref") is not None else r.get("c_ref")))
@@ -4937,7 +4937,7 @@ class ForecastMixin:
                             if vr is None:
                                 vr = pj.get("vram")
                             if _fin(vr) or pj.get("excl") or not ng:
-                                ec = _P.host_cards(peer_info, ng, vr if _fin(vr) else 0.0, pj.get("excl"))
+                                ec = _P.host_cards(peer_info, ng, vr if _fin(vr) else 0.0, pj.get("excl"), _P.job_util(pj))
                         if pend_c is None:
                             pr_rm = pst.get("shared_room") or {}
                             pr_et = pr_rm.get("est_t1") if isinstance(pr_rm.get("est_t1"), dict) else {}

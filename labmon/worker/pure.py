@@ -1427,14 +1427,36 @@ def effective_excl(ngpu, excl=None, share_gpu=False):
     return "gpu" if (ngpu is not None and int(ngpu) >= 2) else None
 
 
-def card_share(ngpu, vram, excl, card, ncards):
-    """未放行任务的预记卡数（旧状态也用它回退）：独占卡算整卡，独占整机算这台全部的卡，同卡并行的按显存估计值（GiB）
-    占卡总显存（card，GiB；不知道卡显存或未写 vram= 导致 vram<=0 时算整卡，#889）的比例；不用卡的为 0。"""
-    if excl == "host":
-        return float(max(ngpu, ncards))
+def solo_gpu(use):
+    """同卡只见过保活时，整卡利用率仍可作为单跑样本。"""
+    return all(x == "GPU 保活" for x in use.get("with_gpu") or ())
+
+
+def _positive_util(value):
+    return min(100.0, float(value)) if value is not None and _fin(value) and value > 0 else None
+
+
+def job_util(j):
+    """单跑算力百分比。推演值、历史估计优先，实测须排除同卡干扰。"""
+    known = _positive_util(j.get("util")) or _positive_util((j.get("est") or {}).get("util"))
+    if known is not None:
+        return known
+    u = j.get("use") or {}
+    measured = _positive_util(u.get("util_mean"))
+    if measured is not None and (u.get("conc") or 1.0) <= 1.05 and solo_gpu(u):
+        return measured
+    return None
+
+
+def card_share(ngpu, vram, excl, card, ncards, util=None):
+    """待放行和旧状态按显存与算力的较大占比预记。缺显存估值仍记整卡（#889）。"""
+    if excl == "host":  # 即使未绑定 GPU，整机独占仍挡住全部卡。
+        return float(ncards)
     if not ngpu:
         return 0.0
-    return float(ngpu) if excl == "gpu" or not card or not vram or vram <= 0 else ngpu * min(1.0, vram / card)
+    if excl == "gpu" or not card or not vram or vram <= 0:
+        return float(ngpu)
+    return ngpu * max(min(1.0, vram / card), (_positive_util(util) or 0.0) / 100.0)
 
 
 def allocated_cards(j, all_cards):
@@ -1445,9 +1467,35 @@ def allocated_cards(j, all_cards):
     return (all_cards or cards) if j.get("excl") == "host" else cards
 
 
-def gpu_shares(jobs, gpus):
+def _split_card(rows, full, live):
+    """逐卡先给未知任务分剩余算力，再按主资源权重分摊。"""
+    shared = sum(not exclusive for _, _, _, exclusive in rows)
+    residual = 0.0
+    if full:
+        unknown = sum(u is None and not exclusive for _, _, u, exclusive in rows)
+        if unknown:
+            cap = min(100.0, max(0.0, float(live))) if _fin(live) else 100.0
+            known = sum(u or 0.0 for _, _, u, _ in rows)
+            residual = max(0.0, cap - known) / unknown
+    weights, total = [], 0.0
+    for key, vram, util, exclusive in rows:
+        w = 1.0 if exclusive else max(vram, (util or residual) / 100.0)
+        if not w:
+            w = 1.0 / shared
+        weights.append((key, w))
+        total += w
+    scale = total if full or shared < len(rows) else max(1.0, total)
+    for key, w in weights:
+        yield key, w / scale
+
+
+def gpu_shares(jobs, gpus, *, full=None, live_util=None):
     """以任务对象 id 为键，逐卡分摊后合计。估值用 GiB，实测与卡容量用 MiB。"""
-    totals = {g["uuid"]: g.get("total") or 0 for g in gpus}
+    totals, saturated = {}, set(full or ())
+    for g in gpus:
+        totals[g["uuid"]] = g.get("total") or 0
+        if g.get("unacct_busy") or g.get("unacct_kind") == "external":
+            saturated.discard(g["uuid"])
     by_card, out = {}, {}
     for j in jobs:
         key, u = id(j), j.get("use") or {}
@@ -1455,24 +1503,21 @@ def gpu_shares(jobs, gpus):
         allocated = allocated_cards(j, totals)
         if not allocated:
             continue
-        ex = j.get("excl")
         cards = j.get("gpus") or ()
         est = ((j.get("est") or {}).get("vram") or 0) * 1024
         vb = u.get("vram_by") or {}
         if not vb and cards and est <= 0:
             est = (u.get("vram") or 0) / len(cards)
-        exclusive = ex in ("gpu", "host")
+        exclusive = j.get("excl") in ("gpu", "host")
+        util = None if exclusive else job_util(j)
         for card in allocated:
-            total = totals.get(card)
+            total = totals.get(card, 0)
             mb = est if est > 0 else vb.get(card, 0)
-            share = mb / total if mb > 0 and total else 0.0
-            by_card.setdefault(card, []).append((key, 1.0 if exclusive else share, not exclusive))
-    for rows in by_card.values():
-        k = sum(shared for _, _, shared in rows)
-        weights = [(key, n or 1.0 / k) for key, n, _ in rows]
-        scale = max(1.0, sum(n for _, n in weights))
-        for key, n in weights:
-            out[key] += n / scale
+            share = mb / total if mb > 0 and total > 0 else 0.0
+            by_card.setdefault(card, []).append((key, share, util, exclusive))
+    for card, rows in by_card.items():
+        for key, share in _split_card(rows, card in saturated, (live_util or {}).get(card)):
+            out[key] += share
     return out
 
 
@@ -1502,9 +1547,9 @@ def k_now(cards, jobs):
     return min((1 + sum(c["uuid"] in (j.get("gpus") or ()) for j in jobs if not is_hold(j["name"])) for c in cards), default=1)
 
 
-def host_cards(info, ngpu, vram_gib, excl):
+def host_cards(info, ngpu, vram_gib, excl, util=None):
     gs = info.get("gpus") or []
-    return card_share(ngpu, vram_gib, excl, min((g.get("total") or 0) for g in gs) / 1024 if gs else None, len(gs))
+    return card_share(ngpu, vram_gib, excl, min((g.get("total") or 0) for g in gs) / 1024 if gs else None, len(gs), util)
 
 
 def _fin(v):
@@ -1543,15 +1588,15 @@ def job_spec(info, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
         h = normalize_hold(n, h)
     share_gpu = bool(h.get("share_gpu") or h.get("excl") == "none")
     excl = effective_excl(h["ngpu"], h.get("excl"), share_gpu)
-    u_val = est.get("util") if h["ngpu"] > 0 else None
+    u_val = _positive_util(est.get("util")) if h["ngpu"] > 0 else None
     cr_val = _norm_cr_spec(c_ref) if h["ngpu"] > 0 else None
     return {"name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,
             "share_gpu": share_gpu, "cpus": 0 if hold else est["cpus"], "cpu_src": est["cpu_src"],
             "tag": h["tag"], "dur": dur, "durk": durk, "cut": dur and dur * DUR_MARGIN if cut is None else cut, "hold": hold, "deps": h["deps"], "deps_any": h["deps_any"], "gang": h.get("gang"),
-            **({"util": u_val} if _fin(u_val) and u_val > 0 else {}),
+            **({"util": u_val} if u_val is not None else {}),
             **({"c_ref": cr_val} if cr_val is not None else {}),
             **({"v_tail": v_tail} if (not excl and h["ngpu"] == 1 and _fin(v_tail)) else {}),
-            "cards": 0.0 if hold else host_cards(info, h["ngpu"], est["vram"], excl)}
+            "cards": 0.0 if hold else host_cards(info, h["ngpu"], est["vram"], excl, u_val)}
 
 
 def fits_before(t, dur_min, until, m=DUR_MARGIN):

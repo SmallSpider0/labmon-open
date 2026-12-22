@@ -3362,13 +3362,13 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
         self.assertEqual(round(sum(P._alloc_rounded_gpus({"a": 1 / 3, "b": 1 / 3, "c": 1 / 3}).values()), 2), 1.0)
         self.assertEqual(P._alloc_rounded_gpus({"a": 0.25, "b": 0.25}), {"a": 0.25, "b": 0.25})
 
-    def _run_vram_share_pool(self, t_now, gpus, raw_jobs, *, extra_hosts=(), extra_entries=(), extra_owners=None, share=None):
+    def _run_vram_share_pool(self, t_now, gpus, raw_jobs, *, extra_hosts=(), extra_entries=(), extra_owners=None, share=None, full=None, live_util=None):
         """经真实 worker.pure.gpu_shares 计算 running[].cards，走 P.tick 校验口径。"""
         from labmon.worker.pure import gpu_shares
         um = {"amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}
         pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"],
                      "members": ["amy", "bob"], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
-        shares = gpu_shares(raw_jobs, gpus)
+        shares = gpu_shares(raw_jobs, gpus, full=full, live_util=live_util)
         runs = [{**j, "cards": shares[id(j)]} for j in raw_jobs]
         st = {"t": t_now, "shared_scope": {"p1": None}, "info": {"gpus": gpus},
               "running": runs, "waiting": [], "todo": [], "plan": {"lanes": []}}
@@ -3417,6 +3417,39 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
         assert sv is not None
         sv_cards = {x["id"]: x["cards"] for x in sv["projects"]}
         self.assertEqual((sv_cards["p-amy"], sv_cards["p-bob"]), (by_u["amy"], by_u["bob"]))
+
+    def test_user_stats_drf_full_card_and_residual_aligns_with_sched_view(self):
+        """#1568：小显存高算力任务经 gpu_shares(full=..., live_util=...) 后，池页与调度卡口径一致。"""
+        from labmon import overview as O
+        t_now = 1795131550.0
+        gpus = [{"i": 0, "uuid": "G0", "name": "GPU", "total": 40960}]
+        hcfg = {"id": "h1", "label": "h1", "ssh": "root@192.0.2.10", "worker_home": "/data/w", "share": "pool"}
+        pm = {"p1": {"id": "p1", "hosts": ["h1"], "member_weights": {}}}
+        # 单人小显存满载卡守恒为 1.0
+        p_solo, st_solo = self._run_vram_share_pool(
+            t_now, gpus, [{"project": "p-amy", "name": "s", "gpus": ["G0"], "est": {"vram": 4, "util": 95}}],
+            full={"G0"}, live_util={"G0": 95.0})
+        self.assertEqual({r["user"]: r["gpus"] for r in p_solo["user_stats"]}["amy"], 1.0)
+        # 多人满载卡：Amy 小显存未知算力吃剩余 65%，Bob 大显存已知 30%，按主瓶颈 0.65 / 0.6 归一
+        p_mix, st_mix = self._run_vram_share_pool(
+            t_now, gpus, [
+                {"project": "p-amy", "name": "a", "gpus": ["G0"], "est": {"vram": 4}},
+                {"project": "p-bob", "name": "b", "gpus": ["G0"], "est": {"vram": 24, "util": 30}},
+            ], full={"G0"}, live_util={"G0": 95.0})
+        by_u = {r["user"]: r["gpus"] for r in p_mix["user_stats"]}
+        self.assertEqual((by_u["amy"], by_u["bob"]), (0.52, 0.48))
+        for st, want in ((st_solo, {"p-amy": 1.0}), (st_mix, {"p-amy": 0.52, "p-bob": 0.48})):
+            st["share"] = {"pool": "p1", "half_life_h": 24.0, "wait_cap_min": 30.0, "contended": len(want) > 1,
+                           "use": {k: 1.0 for k in want}, "cuse": {k: 1.0 for k in want}, "weight": {},
+                           "run": [[j["project"], j["cards"], t_now - 60, t_now + 60, []] for j in st["running"]]}
+            with tempfile.TemporaryDirectory() as td:
+                he = O._host_entry(hcfg, {"status": st, "worker_alive": True}, None, False, None, Path(td), t_now, pool_map=pm)
+                he["worker_up"] = True
+                sv = O.sched_view([he], [{"id": k} for k in want], t_now,
+                                  sw={"weight": {}, "pause": {}, "focus": {}},
+                                  people={"p-amy": "Amy", "p-bob": "Bob"}, pool_map=pm)
+            assert sv is not None
+            self.assertEqual({x["id"]: x["cards"] for x in sv["projects"]}, want)
 
     def test_user_stats_fallback_without_cards_and_excludes_borrowed_host(self):
         """#1565：老快照缺 cards 经 gpu_shares 回退并过滤失效 UUID 与 hold/ext/sus_on/vrel；借用机不计入池占卡与 puse。"""

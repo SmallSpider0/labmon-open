@@ -2462,7 +2462,7 @@ function registerProjectPlanCols(ctx) {
     has(uCard, "CPU 680 核·时 · 12 个任务");
     const tt = tips(h);
     ok(!raw(tt), "累计用量悬停中的卡型名必须转义");
-    ok(tt.includes("共 12 次任务") && tt.includes("同步累计") && tt.includes("拼卡按显存占比"), "悬停应展示任务数、统计起点与口径");
+    ok(tt.includes("共 12 次任务") && tt.includes("同步累计") && tt.includes("拼卡按显存与算力主瓶颈"), "悬停应展示任务数、统计起点与口径");
     // 点击弹出详情抽屉（#1135：口径收进标题栏 ?，顶部改放 .kpop-ov 概览格 + 多卡型占比条，去除顶部 projTotalsTip 文本墙与底部重复汇总指标）
     fire(A, "click", {closest: s => s === "[data-kpi]" ? {dataset: {kpi: "usage"}, isConnected: true, focus() {}} : null});
     const bd = el(A, "kpi-modal-bd").innerHTML; clean(bd, "累计用量详情抽屉");
@@ -2473,7 +2473,7 @@ function registerProjectPlanCols(ctx) {
     ok(!bd.includes("口径：永久累计") && !bd.includes('class="kpop-note"'), "累计用量抽屉顶部不再复读整段 projTotalsTip 文本墙");
     has(el(A, "kpi-modal-help").innerHTML, 'class="kpop-help"', "累计用量抽屉标题栏应渲染 ? 口径按钮");
     const uHelp = tips(el(A, "kpi-modal-help").innerHTML);
-    ok(uHelp.includes("永久累计") && uHelp.includes("显存占比") && uHelp.includes("等分") && uHelp.includes("每卡合计最多一份") && uHelp.includes("不按峰值伪造"), "累计用量 ? 口径应涵盖永久累计、拼卡占比与不伪造 CPU");
+    ok(uHelp.includes("永久累计") && uHelp.includes("显存与算力主瓶颈") && uHelp.includes("满载无外部占用合计记一份") && uHelp.includes("等分") && uHelp.includes("每卡合计最多一份") && uHelp.includes("不按峰值伪造"), "累计用量 ? 口径应涵盖永久累计、DRF 主瓶颈占比、满载守恒与不伪造 CPU");
     ok(!bd.includes("9 卡·时"), "非法非字符串 gpu 键应被安全忽略且不抛异常");
     ok(!raw(bd), "详情抽屉中的卡型名必须转义");
 

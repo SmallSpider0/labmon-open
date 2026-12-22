@@ -1846,7 +1846,7 @@ def estimate(hist, r, live=None, resets=None, deps=None):
             out["src"] = "提示值（清单 vram=%g GiB 显著高于%s %.1f GiB，无自身实测前保守估算）" % (rv, "同 tag 历史" if vkind == "tag" else "同名历史", hv)
             vsrc, v_util = None, None
         else:
-            solo = [h["gpu_util"] for h in vhs if h.get("gpu_util") is not None and not [x for x in h.get("with_gpu") or [] if x != "GPU 保活"]]
+            solo = [h["gpu_util"] for h in vhs if h.get("gpu_util") is not None and _P.solo_gpu(h)]
             out["vram"], out["src"] = hv, vsrc
             v_util = round(sum(solo) / len(solo)) if solo else None
     elif rpeak and not rv and not any(
@@ -2572,6 +2572,13 @@ class SchedMixin(_C.WorkerHomeMixin):
     host: str
     ovr: list
 
+    def refresh_ufull(self, gpus, now):
+        """采样结算与加行共用同一窗口和滞回状态，重复刷新不改变结论。"""
+        self._live_util = getattr(self, "util10")(now)
+        self.ufull = {g["uuid"] for g in gpus if card_util_full(
+            (), g["uuid"], live_util=self._live_util.get(g["uuid"]), was_full=g["uuid"] in self.ufull)}
+        return self._live_util
+
     def local_cards(self):
         """并行清单往上加行能往哪几张卡放（#43）：(卡号列表, None)，或 (None, 不加的原因)。与 fit 同一条规则（gpu_slack）：容器在限流不加；
         吃满了的卡（util_full：近 10 分钟利用率到 UTIL_FULL 算满，降到 UTIL_FULL_CLEAR 以下才算不满，#579）、利用率低于 UTIL_LOW 而上面在跑的被 CPU 卡住的卡（先加核）
@@ -2579,9 +2586,9 @@ class SchedMixin(_C.WorkerHomeMixin):
         都按它，滞回状态 self.ufull 同一份。
         同一组利用率重复调结论不变（滞回对同一输入幂等），一轮里调几次都一致。"""
         now = _C.time.time()
-        u10, gs = self.util10(now), self.info.get("gpus") or []
+        gs = self.info.get("gpus") or []
+        u10 = self.refresh_ufull(gs, now)
         cards = [{"i": g["i"], "uuid": g["uuid"], "util": u10.get(g["uuid"]), "backend": g.get("backend")} for g in gs]
-        self.ufull = {c["uuid"] for c in cards if card_util_full((), c["uuid"], live_util=c["util"], was_full=c["uuid"] in self.ufull)}
         sl = gpu_slack(cards, list(self.running.values()), self.throttle(now), _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")),
                           hist=self.hist, env_of=self.qenv, resets=getattr(self, "hist_resets", None))
         if sl["throttle"] is not None:
@@ -2773,14 +2780,12 @@ class SchedMixin(_C.WorkerHomeMixin):
         for j in self.running.values():
             a, vb = self.acct(j, detail=True, now=now), (j.get("use") or {}).get("vram_by") or {}
             ju = j.get("use") or {}
-            j_util = (j.get("est") or {}).get("util")
-            if j_util is None and (ju.get("conc") or 1.0) <= 1.05:
-                j_util = ju.get("util_mean")
+            j_util = _P.job_util(j)
             jobs.append({"key": j["key"], "lane": _C.lane_key(j), "project": j.get("project"), "name": j["name"], "t0": j["t0"], "t1": self.run_end(j, now),
                          "gpus": j["gpus"], "vram": a["vram"], "ram": a["ram"], "cpu": a["cpu"], "excl": j.get("excl"), "tag": j.get("tag"),
                          "ram_src": (j.get("est") or {}).get("ram_src"), "ram_shrunk": a["ram_shrunk"],
                          **({"ram_no_shrink": True} if ram_job_oom_locked(j, m) else {}),
-                         **({"util": float(j_util)} if _num_ok(j_util) and j_util > 0 else {}),
+                         **({"util": j_util} if j_util is not None else {}),
                          **({"vrel": j["vrel"]} if j.get("vrel") else {}),
                          "hold": _C.is_hold(j["name"]), "ngpu": j.get("ngpu", 1), "use": ju, "cards": shares[id(j)], "gang": j.get("gang"),
                          "c_spans": [list(s) for s in (ju.get("c_spans") or ())]})
@@ -3185,17 +3190,25 @@ class SchedMixin(_C.WorkerHomeMixin):
                 out["cpu_quota"] = cq
         return out
 
-    def cards(self, ngpu, vram_gib, excl):
+    def cards(self, ngpu, vram_gib, excl, util=None):
         """这台主机上一个任务占几张卡（card_share；卡的总显存取这台最小的那张）。"""
-        return _P.host_cards(self.info, ngpu, vram_gib, excl)
+        return _P.host_cards(self.info, ngpu, vram_gib, excl, util)
 
-    def live_cards(self):
-        return _P.gpu_shares(getattr(self, "running", {}).values(), getattr(self, "info", {}).get("gpus") or ())
+    def live_cards(self, jobs=None):
+        """可见外部进程与旧队列也占算力，不能把整卡负载归给本机任务。保活除外。"""
+        if jobs is None:
+            jobs = getattr(self, "running", {}).values()
+        full = getattr(self, "ufull", None)
+        if full:
+            gp = (g for g in getattr(self, "gp", ()) if not g.get("ka"))
+            full = full - _P.ext_busy_cards({"gp": gp, "ext": getattr(self, "ext", {}).values()})
+        gpus = getattr(self, "info", {}).get("gpus") or ()
+        return _P.gpu_shares(jobs, gpus, full=full, live_util=getattr(self, "_live_util", None))
 
     def job_cards(self, j):
         """运行中的任务与同卡任务一起分摊。"""
         jobs = getattr(self, "running", {}).values()
-        return _P.gpu_shares(jobs if any(o is j for o in jobs) else [j], getattr(self, "info", {}).get("gpus") or ())[id(j)]
+        return self.live_cards(jobs if any(o is j for o in jobs) else [j])[id(j)]
 
     def peer_every(self, pol=None):
         """跨主机状态重读周期（秒，#797）：共有算力池成员收紧至 PEER_EVERY_POOL（15s），池外维持 PEER_EVERY（60s）。"""

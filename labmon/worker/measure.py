@@ -10,7 +10,7 @@ import sys
 from . import common as _C
 from . import osutil as _OS
 from . import queue as _Q
-from .pure import UNVERIFIED_VRAM, allocated_cards, file_sig, gpu_shares, mem_unevictable, proc_tree
+from .pure import UNVERIFIED_VRAM, allocated_cards, file_sig, mem_unevictable, proc_tree
 
 _PROC_RSS = {}   # 无 /proc 时 scan_procs 顺带缓存的 {pid: rss_bytes}，供 mem_of 回退读取（不二次起 ps）
 _RANK_OOM_RE = re.compile(
@@ -1306,9 +1306,9 @@ class MeasureMixin:
         return out
 
     def gpu_sample(self, t, jobs=None, only=None):
-        """同一轮先量完全部任务，再按本轮显存、挂起状态统一分摊，避免受遍历顺序影响。"""
+        """同一轮先量完全部任务，再按显存、算力与挂起状态统一分摊。"""
         jobs = self.running.values() if jobs is None else jobs
-        shares = gpu_shares(jobs, self.info.get("gpus") or ())
+        shares = self.live_cards(jobs)
         for j in jobs if only is None else only:
             u = j.setdefault("use", {})
             u.update(gpu_s=gpu_seconds(j, t, shares[id(j)]), gpu_t=max(t, u.get("gpu_t", t)))

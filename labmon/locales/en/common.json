@@ -948,7 +948,7 @@
   "gpu_model_unk": "Unknown GPU",
   "usage_unit_gpu": "GPU·h",
   "usage_unit_cpu": "CPU·h",
-  "usage_note": "Cumulative totals include running jobs and persist past detail retention. Shared GPUs split by VRAM share (equal if unknown, capped at 1 card).",
+  "usage_note": "Cumulative totals include running jobs and persist past detail retention. Shared GPUs split by max VRAM/compute share (normalized to 1 if full without external load, equal if unknown, capped at 1 card).",
   "usage_empty": "Cumulative usage: none",
   "usage_gpu_only": "Total: {gh} GPU·h ({n} job(s); CPU·h pending new jobs)",
   "usage_both": "Total: {gh} GPU·h · {ch} CPU·h ({n} job(s))",
