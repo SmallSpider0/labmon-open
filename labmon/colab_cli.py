@@ -494,12 +494,61 @@ NO_SESSIONS_RE = re.compile(
 )
 
 
+_HTTP_CODES = "400|401|403|404|410|412|429|500|502|503|504"
 _HTTP_CODE_RE = re.compile(
-    r"\b(?:http(?:/[0-9.]+)?|status(?:[\s:=]+code)?|error)\s*[:=#]?\s*(400|410|412|429|502|503|504)\b"
-    r"|\bcode\s*[:=#]\s*(400|410|412|429|502|503|504)\b"
-    r"|\b(400|410|412|429|502|503|504)\s+(?:bad request|gone|precondition|too many|bad gateway|service unavailable|gateway timeout)\b"
-    r"|^\s*(400|410|412|429|502|503|504)\s*$"
+    rf"\b(?:http(?:/[0-9.]+)?|status(?:[\s:=]+code)?|error)\s*[:=#]?\s*({_HTTP_CODES})\b"
+    rf"|\bcode\s*[:=#]\s*({_HTTP_CODES})\b"
+    rf"|\bfailed to issue request\s+(?:get|post|put|patch|delete|head|options)\s+\S+:\s*({_HTTP_CODES})\b"
+    rf"|\b({_HTTP_CODES})\s+(?:bad request|unauthorized|forbidden|not found|gone|precondition|too many|internal server error|bad gateway|service unavailable|gateway timeout)\b"
+    rf"|^\s*({_HTTP_CODES})\s*$"
 )
+_HTTP_REASON_CODES = (
+    ("bad request", "400"),
+    ("unauthorized", "401"),
+    ("public api access denied", "403"),
+    ("tunnel api access denied", "403"),
+    ("forbidden", "403"),
+    ("not found", "404"),
+    ("gone", "410"),
+    ("precondition failed", "412"),
+    ("too many requests", "429"),
+    ("internal server error", "500"),
+    ("bad gateway", "502"),
+    ("service unavailable", "503"),
+    ("gateway timeout", "504"),
+)
+_HTTP_REASON_MAP = dict(_HTTP_REASON_CODES)
+_HTTP_ANCHOR_RE = (
+    r"(?:\bfailed to issue request\s+(?:get|post|put|patch|delete|head|options)\s+\S+:\s*"
+    r"|\bcolabrequesterror\s*:\s*"
+    r"|\bhttp(?:/[0-9.]+)?(?:\s+(?:status(?:\s+code)?|error|response))?\s*[:=-]\s*"
+    r"|\bhttp(?:/[0-9.]+)?\s+"
+    r"|\bstatus(?:\s+code)?\s*[:=-]\s*)"
+)
+_HTTP_ANCHORED_REASON_RE = re.compile(
+    _HTTP_ANCHOR_RE
+    + r"(" + "|".join(re.escape(p) for p, _ in _HTTP_REASON_CODES) + r")"
+    + r"(?=\s*(?:$|[:.,;(\[]|\s[-–—]\s))",
+    re.M,
+)
+_HTTP_SPECIFIC_REASON_RE = re.compile(
+    r"\b(public api access denied|tunnel api access denied|precondition failed|too many requests|"
+    r"internal server error|bad gateway|service unavailable|gateway timeout)\b"
+)
+
+
+def _extract_http_code(low: str) -> str:
+    """从已转小写且去回溯帧的错误文本中提取 HTTP 状态码（数字码或受锚定/高特异性 reason phrase）。"""
+    m = _HTTP_CODE_RE.search(low)
+    if m:
+        return next(filter(None, m.groups()))
+    ma = _HTTP_ANCHORED_REASON_RE.search(low)
+    if ma:
+        return _HTTP_REASON_MAP[ma.group(1)]
+    ms = _HTTP_SPECIFIC_REASON_RE.search(low)
+    if ms:
+        return _HTTP_REASON_MAP[ms.group(1)]
+    return ""
 
 
 _NEW_TIMEOUT_RE = re.compile(
@@ -533,22 +582,25 @@ def _map_http_code(code: str, command: str) -> str:
         return "capacity"
     if code == "410":
         return "reclaimed"
+    if code in ("401", "403"):
+        return "auth"
     if code == "400":
         return "ineligible" if command in ("", "new", "create", "exec") else "other"
+    if code == "404":
+        return "transient" if command == "sessions" else "other"
     return "transient"
 
 
 def classify_error(detail: str, *, command: str = "", http_code: object = None, error_kind: str = "") -> str:
     """统一解析本机 CLI 与供给端回执。只有明确会话限制才能把普通 412 升为账号拒绝。"""
     s = strip_traceback_frames(detail).lower()
-    m = _HTTP_CODE_RE.search(s)
-    code = str(http_code or (next(filter(None, m.groups())) if m else ""))
+    code = str(http_code or _extract_http_code(s))
     kind = error_kind.strip().lower()
     if code == "429" or kind in ("limited", "rate_limit", "rate_limit_429"):
         return "limited"
     auth = re.search(r"not authenticated|please run [`'\"]?colab login|invalid_grant|oauth.{0,40}expired|authentication required", s)
     if command == "sessions":
-        if auth or kind == "auth":
+        if auth or kind == "auth" or code in ("401", "403"):
             return "auth"
         # 旧 CLI 可能以非零退出码报告空列表，交给列表解析器确认，不能重试。
         if NO_SESSIONS_RE.fullmatch(s):
@@ -560,7 +612,7 @@ def classify_error(detail: str, *, command: str = "", http_code: object = None, 
         r"maximum number of (?:active |concurrent )?sessions|session limit exceeded)\b", " ".join(s.split()),
     )):
         return "session_cap"
-    if code in ("412", "400", "410", "502", "503", "504"):
+    if code in ("400", "401", "403", "410", "412", "500", "502", "503", "504"):
         return _map_http_code(code, command)
     if kind == "capacity_412":
         return "capacity"
@@ -629,8 +681,11 @@ def failure_summary(detail: str, kind: str = "", *, command: str = "") -> str:
     marks = re.findall(
         r"\b(?:SSLError|SSLEOFError|ProxyError|MaxRetryError|HTTPStatusError|TimeoutExpired|ReadTimeout|ConnectTimeout|"
         r"ConnectionError|UNEXPECTED_EOF_WHILE_READING|CERTIFICATE_VERIFY_FAILED|"
-        r"400|401|403|404|410|412|429|500|502|503|504)\b", clean,
+        rf"{_HTTP_CODES})\b", clean,
     )
+    http_code = _extract_http_code(clean.lower())
+    if http_code and http_code not in marks:
+        marks.append(http_code)
     dur_mark = _timeout_duration_mark(clean, kind)
     if dur_mark:
         marks.append(dur_mark)

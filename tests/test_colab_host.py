@@ -3711,3 +3711,40 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
         self._seed_streaks(pid, {"T4:std": 1})
         CLP.update_pool_config(pid, {"gpu_order": ["L4", "T4"]}, who=alice, t=T0 + 39)
         self.assertEqual(self._read_streaks(pid), {})
+
+    def test_bare_service_unavailable_reconciles_and_cools_without_tripping(self) -> None:
+        pid, alice, _ = self._setup_pool([{"accel": "A100", "high_mem": False}, {"accel": "L4", "high_mem": False}])
+        raw = "ColabRequestError: Failed to issue request POST https://colab.example/tun/m/assign?nbh=sec: Service Unavailable"
+        err_kind = CC.classify_error(raw, command="new")
+        self.assertEqual(err_kind, "transient")
+        rng = random.Random(13)
+
+        op1 = CLP.colab_grab_tick(pid, t=T0, rng=rng)["pools"][pid]["dispatched"][0]["op_id"]
+        res1 = CLP.handle_grab_new_result(pid, op1, {"ok": False, "error_kind": "other", "error": raw}, t=T0 + 2)
+        self.assertEqual(res1["action"], "needs_reconcile")
+        self.assertNotEqual(res1["action"], "tripped")
+        CLP.handle_provider_heartbeat(
+            pid, {**_sample(T0 + 5), "reconciled": True, "sessions_ok": True, "sessions": []},
+            provider_id="p1", t=T0 + 5,
+        )
+        v1 = CLP.get_pool_host_view(pid, who=alice, t=T0 + 5)["grab"]
+        self.assertEqual(v1["tasks"][0]["status"], "waiting")
+        self.assertIn("网络瞬态抖动 · 503", v1["tasks"][0]["last_note"])
+        self.assertNotIn("colab.example", v1["tasks"][0]["last_note"])
+
+        AG.provider_record_heartbeat(pid, {**_sample(T0 + 185), "reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 185)
+        op2 = CLP.colab_grab_tick(pid, t=T0 + 185, rng=rng)["pools"][pid]["dispatched"][0]["op_id"]
+        res2 = CLP.handle_grab_new_result(pid, op2, {"ok": False, "error_kind": err_kind, "error": raw}, t=T0 + 187)
+        self.assertEqual(res2["action"], "needs_reconcile")
+        hb2 = CLP.handle_provider_heartbeat(
+            pid, {**_sample(T0 + 190), "reconciled": True, "sessions_ok": True, "sessions": []},
+            provider_id="p1", t=T0 + 190,
+        )
+        self.assertTrue(hb2["reconciled"][0]["tier_cooled"])
+        self.assertEqual([(d["accel"]) for d in hb2["tick"]["dispatched"]], ["L4"])
+        v2 = CLP.get_pool_host_view(pid, who=alice, t=T0 + 190)["grab"]
+        self.assertEqual(v2["tier_cool"]["A100:std"], round(T0 + 190) + 90)
+        self.assertEqual(v2["tasks"][0]["status"], "submitting")
+        self.assertEqual(v2["tasks"][0]["err_count"], 0)
+        self.assertIn("L4", v2["tasks"][0]["last_note"])
+        self.assertNotIn("colab.example", v2["tasks"][0]["last_note"])
