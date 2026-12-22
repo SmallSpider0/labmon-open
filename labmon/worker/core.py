@@ -24,6 +24,7 @@ from . import keepalive as _K
 from . import deps as _DP
 from . import sched as _S
 from . import forecast as _FC
+from . import plan_view as _PV
 from . import cli as _CLI
 
 
@@ -200,6 +201,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.durk, self.durk_v = {}, None                     # (项目, 任务, 清单估时, tag, 清单 root, queue, 在跑同类的总长, 水印视图, 同卡任务数 k) → (索引编号, 用到的组, 版本, duration 的结果)（dur_k）
         self.durs_dep = (set(), set())                        # 上一次 queue_durs 用到的历史组（duration 的、estimate 的）：缓存键按它们的版本（#612）
         self.qest = {}                        # 队列 key → {任务: 资源估计（estimate）}（queue_durs 与预计时长一起算）
+        self.plan_meta, self.plan_index, self.plan_peers = None, [], {}
         self.forecast_diag = None  # 最近一次推演诊断，独立于可复用的计划
         self.plan, self.plan_key, self._plan_anchors = {"t": 0, "lanes": []}, None, None   # 推演结果（forecast）、缓存键与防抖锚点
         self.starts = {}                      # (请求 key, 任务) → 推演里预计何时开始（forecast 算，写进等待列表）
@@ -1530,6 +1532,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             with open(self.p.status, encoding="utf-8") as f:
                 old = json.load(f)
             og = old.get
+            epoch = _d(og("plan_meta")).get("planner_epoch")
+            if type(epoch) is int:
+                self._prev_plan_epoch = epoch
             self._prev_status_t = float(og("t")) if _f(og("t")) else None
             self._prev_status_mono = float(og("mono_t")) if _f(og("mono_t")) else None
             self._prev_boot_id = og("boot_id") if isinstance(og("boot_id"), str) and og("boot_id") else None
@@ -3240,6 +3245,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                              "rsig": list(v["rsig"]) if v.get("rsig") else None, "sleep": bool(v.get("sleep"))}
                          for k, v in sorted(self.reg_idle.items())},   # 跑空登记的空置起点与休眠签名（#164；重启接管时找回）
             **({"forecast_diag": self.forecast_diag} if self.forecast_diag else {}),
+            "plan_meta": _PV.status_meta(self),
+            **({"plan_peers": self.plan_peers} if self.plan_peers else {}),
+            **({"plan_index": self.plan_index} if self.plan_index else {}),
             "plan": _FC.status_plan(self),                    # 推演（forecast）：各队列与单元每个任务的预计开始、结束、用哪几张卡
             "todo": self.todo,                    # 还会跑的任务（list_state）：别的主机的依赖按它认谁还会跑、排在谁后面
             # 依赖等的、哪里都找不到的任务与起算时刻（dep_block；接管时找回，取整往前不往后）；只写本机直连依赖自己计的，同伴转来的远端多跳缺失不写（dep_state，#870 防回声）

@@ -19,6 +19,7 @@ backup 备份（#163），含 read；reports 总控的等待：读问题报告�
 from __future__ import annotations
 
 import base64
+from . import plan_view as PV
 from .worker.osutil import file_lock
 import hashlib
 import hmac
@@ -48,7 +49,7 @@ from . import util
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, release_user_session_notifies, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
-from .worker.forecast import _rel_t1
+from .worker.pure import _rel_t1
 from .worker.pure import CRASH_PREFIX, DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, target_pause_view, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import qslug  # noqa: F401 — 与 worker 共用队列 slug 唯一实现
 
@@ -4880,9 +4881,14 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
     visible = {k: v for k, v in raw.items() if (k in slots if is_pool_id(k) else str(k) in hosts)}
     if meta is not None:
         from . import overview as OV
-        summaries = {h["id"]: summary for h in snap.get("hosts") or []
-                     if h.get("id") in visible and not is_pool_id(h["id"])
-                     and (summary := OV.occ_meta(h, visible[h["id"]]))}
+        entries = PV.hosts(snap.get("hosts") or [])
+        summaries: dict = {h["id"]: summary for h in entries
+                           if h.get("id") in visible and not is_pool_id(h["id"])
+                           and (summary := OV.occ_meta(h, visible[h["id"]]))}
+        versions = {v for h in entries if h.get("id") in summaries
+                    and (v := PV.version(h.get("status") or {}))}
+        if versions:
+            summaries["plan_version"] = next(iter(versions)) if len(versions) == 1 else PV.protocol.digest(sorted(versions))
         if summaries:
             meta["occ_meta"] = summaries
     if detail is None:

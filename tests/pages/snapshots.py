@@ -2625,6 +2625,7 @@ def overview_pool_backlog() -> dict:
     """#1253：大积压共有算力池合成场景（260+ 多成员短任务 + 排位靠前的 4 卡独占晚开跑任务，覆盖 0~30h 推演视界，零真实隐私）。"""
     from labmon import overview as OV
     from labmon import pool as PO
+    from tests import fixtures
 
     d = copy.deepcopy(overview_pool_timeline())
     # 确保两台池成员机各具 4 张 GPU，便于展示 4 卡独占与多成员短任务混跑
@@ -2670,6 +2671,7 @@ def overview_pool_backlog() -> dict:
         {"name": "vip_late_4gpu", "t0": NOW + 15 * H, "t1": NOW + 18 * H,
          "host": "srv-a", "gpus": [0, 1, 2, 3], "gpu_n": 4, "excl": "host"},
     ]
+    fixtures.avoid_pool_host_overlap(short_b_jobs + short_m_jobs, vip_jobs)
     far_pool_jobs = [
         {"name": "pool_far_2gpu", "t0": NOW + 26 * H, "t1": NOW + 29 * H,
          "host": None, "gpus": [], "gpu_n": 2},

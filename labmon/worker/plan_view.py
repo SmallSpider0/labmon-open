@@ -1,0 +1,312 @@
+"""worker 与看板共用的计划协议。先定整份计划，再按物理机投影，不做调度。"""
+from . import common as C
+from . import pure as P
+
+
+def digest(value):
+    return P.sync_content_hash(value)[:24]
+
+
+def metadata(host, planner, inputs, now, previous, reason=None):
+    """时间戳给轮次定下界，同一时刻重新求解也要递增。"""
+    epoch = max(int(now * 1000000), previous + 1)
+    component = digest(sorted(inputs))
+    return dict(component_id=component, planner_host=planner, planner_epoch=epoch,
+                plan_version=digest([component, planner, host, epoch, inputs]),
+                input_versions=inputs, computed_at=now, horizon_end=now + C.FORECAST_S,
+                complete=not reason, stale_reason=reason)
+
+
+def status_meta(worker):
+    diag = worker.forecast_diag or {}
+    meta = getattr(worker, "plan_meta", None)
+    if not meta:
+        return metadata(worker.host, None, {worker.host: 0}, 0, getattr(worker, "_prev_plan_epoch", 0),
+                        "budget" if diag.get("aborted") else "unavailable")
+    if diag.get("aborted"):
+        return dict(meta, complete=False, stale_reason="budget")
+    if diag.get("reason") in ("hit", "soft_throttled") and not meta.get("stale_reason"):
+        return dict(meta, stale_reason=diag["reason"])
+    return meta
+
+
+def pack_peer(view, result):
+    """按私有车道序号、原行号回传联合堆结果。零时长的折叠段仍只记一次。"""
+    rows, blocked = [], {}
+    for key, job in result.items():
+        if key[0] == "stuck":
+            blocked[str(key[1])] = job
+            continue
+        pi, oi = key[1:3] if key[0] == "z" else key
+        row = [pi, oi, round(job["t0"]), job["t1"] and round(job["t1"]), job["gpus"]]
+        if key[0] == "z" or job.get("excl"):
+            row.extend([key[3] if key[0] == "z" else 1, job.get("excl")])
+        rows.append(row)
+    return dict(key=view["priv_key"], rows=rows, blocked=blocked)
+
+
+def _matches(st, peer):
+    fixed = peer.get("fixed") or peer.get("gang")
+    return ((not fixed or fixed == (st.get("plan_meta") or {}).get("plan_version"))
+            and (not peer.get("key") or peer["key"] == (st.get("shared_room") or {}).get("priv_key")))
+
+
+def _private(st, peer):
+    """原行号仅对同一批有序任务有效。顺序不符时整机略去，不借本地推演补洞。"""
+    if not peer:
+        return None
+    if not _matches(st, peer):
+        return None
+    if peer.get("fixed"):
+        return [ln for ln in _lanes(st) if not ln.get("shared")]
+    index = st.get("plan_index") or []
+    if peer.get("key") and (not index or peer["key"] != digest(index)):
+        return None
+    lanes = [dict(info, jobs=[], stuck=peer["blocked"].get(str(i)), stuck_dep=None)
+             for i, (info, _) in enumerate(index)] if peer.get("key") else []
+    for pi, oi, start, end, cards, *span in peer.get("rows", ()):
+        if not 0 <= pi < len(index) or not 0 <= oi < len(index[pi][1]):
+            return None
+        for name in index[pi][1][oi:oi + (span[0] if span else 1)]:
+            job = dict(name=name, t0=start, t1=end, gpus=cards)
+            if span and span[1]:
+                job["excl"] = span[1]
+            lanes[pi]["jobs"].append(job)
+    if peer.get("gang"):
+        lanes.extend(ln for ln in _lanes(st) if not ln.get("shared")
+                     and any(j.get("gang") for j in ln.get("jobs") or ()))
+    return lanes
+
+
+def _lanes(st):
+    plan = st.get("plan")
+    return (plan.get("lanes") or ()) if isinstance(plan, dict) else ()
+
+
+def backlog_group(sid, project):
+    """积压推演分组键（唯一实现，#671）：池按池 id，域按 'domain/<项目>'。"""
+    return "%s/%s" % (sid, project) if sid == P.DOMAIN else sid
+
+
+def topology(sts, grp=None, published=False):
+    """选主和读计划共用消费关系。读侧还认旧 worker 及跨池代理已经发布的车道。"""
+    all_grp, edges = dict(grp or {}), {g: set() for g in (grp or ())}
+    def _add(pid, proj, h):
+        if P.is_source(pid) and (pid != P.DOMAIN or proj):
+            g = backlog_group(pid, proj)
+            all_grp.setdefault(g, (pid, proj if pid == P.DOMAIN else None))
+            edges.setdefault(g, set()).add(h)
+    for h, st in (sts or {}).items():
+        if not isinstance(st, dict) or (not published and C.SHARED_CAP not in (st.get("caps") or ())):
+            continue
+        if published:
+            for lane in _lanes(st):
+                if isinstance(lane, dict) and lane.get("shared"):
+                    _add(lane["shared"], lane.get("project"), h)
+        sc = st.get("shared_scope")
+        if isinstance(sc, dict):
+            for pid, ps in sc.items():
+                if pid == P.DOMAIN:
+                    for pr in (ps or ()):
+                        _add(pid, pr, h)
+                elif P.consumes(st, pid):
+                    _add(pid, None, h)
+        for x in st.get("shared_lists") or ():
+            if isinstance(x, dict) and not x.get("drain"):
+                _add(x.get("pool"), x.get("project"), h)
+        for pid in st.get("shared_pools") or ():
+            if pid != P.DOMAIN and P.consumes(st, pid):
+                _add(pid, None, h)
+    return all_grp, edges
+
+
+def _components(states, homes):
+    edges = {}
+    for h, st in states.items():
+        home = homes.get(h) or ""
+        edges[("host", h)] = {h}
+        meta = st.get("plan_meta") or {}
+        if meta.get("component_id"):
+            edge = edges.setdefault(("component", home, meta["component_id"]), set())
+            edge.add(h)
+            edge.update(k for k in meta.get("input_versions") or () if k in states and (homes.get(k) or "") == home)
+    for group, hosts in topology(states, published=True)[1].items():
+        for h in hosts:
+            edges.setdefault(("source", homes.get(h) or "", group), set()).add(h)
+    return P.shared_components(edges)
+
+
+def _candidate(h, st, members, now, offline):
+    plan = st.get("plan") or {}
+    meta = st.get("plan_meta") or {}
+    versioned = bool(meta.get("plan_version"))
+    claims = any(x.get("fc") and not x.get("drain") for x in st.get("shared_lists") or ()) or any(
+        ln.get("fc") for ln in _lanes(st))
+    shared = any(ln.get("shared") and (ln.get("stuck") or any(not j.get("run") for j in ln.get("jobs") or ()))
+                 for ln in _lanes(st))
+    if not versioned:
+        # 旧状态全部退出快照后可删。无时间的旧副本用计划内容区分。
+        at = P._num(plan.get("t")) or P._num(st.get("t")) or 0
+        meta = metadata(h, h, {k: P._num(v.get("t")) or 0 for k, v in members.items()}, at, 0)
+        meta.update(plan_version=digest([h, plan]), stale_reason="legacy", complete="over" not in plan)
+    at = P._num(meta.get("computed_at")) or 0
+    inputs = meta.get("input_versions") or {}
+    peers = st.get("plan_peers") or {}
+    if (any(k not in members or k in offline or (versioned and P._fin(t) and at - t > C.STATUS_STALE_S)
+            for k, t in inputs.items()) or
+            any(k not in members or k in offline or not _matches(members[k], row) for k, row in peers.items())):
+        meta = dict(meta, complete=False, stale_reason="peer_stale")
+    fresh = (not at or now - at <= 2 * C.FORECAST_EVERY) and meta.get("stale_reason") != "peer_stale"
+    if P._fin(meta.get("horizon_end")) and meta["horizon_end"] < now:
+        fresh = False
+    authority = meta.get("planner_host") == h if versioned else claims
+    waiting = not versioned and any(P._fin(w.get("start")) for w in st.get("waiting") or ())
+    rank = (authority, fresh, bool(meta.get("complete")), versioned, shared and not versioned, waiting,
+            P._num(meta.get("planner_epoch")) or 0, at, h)
+    if not fresh and meta.get("stale_reason") != "peer_stale":
+        meta = dict(meta, stale_reason="stale")
+    elif fresh and not authority and (versioned or len(members) > 1):
+        meta = dict(meta, complete=False, stale_reason="no_fc")
+    return rank, meta
+
+
+def _key(ln, job):
+    root, queue = ln.get("root"), ln.get("queue")
+    path = P.path_key(P.list_path(root, queue)) if root and queue else (root, queue)
+    return ln.get("project"), path, job.get("name")
+
+
+def _project_member(st, leader, own, meta, live, private=None):
+    plan = leader.get("plan") or {}
+    lanes = []
+    if own:
+        lanes.extend(_lanes(st))
+    else:
+        lanes.extend(private or ())
+        queues = {_key(ln, {}): i for i, ln in enumerate(lanes) if ln.get("queue")}
+        for ln in _lanes(st):
+            jobs = [j for j in ln.get("jobs") or () if j.get("run")]
+            if not jobs:
+                continue
+            i = queues.get(_key(ln, {})) if not ln.get("shared") else None
+            if i is None:
+                lanes.append(dict({k: ln[k] for k in ("project", "root", "queue", "kind", "shared") if k in ln}, jobs=jobs))
+            elif lanes[i] is not ln:
+                lanes[i] = dict(lanes[i], jobs=jobs + lanes[i]["jobs"])
+    if live or isinstance(st.get("running"), list):
+        current = {_key(j, j): j for j in st.get("running") or ()}
+        for i, ln in enumerate(lanes):
+            jobs = []
+            for j in ln.get("jobs") or ():
+                if j.get("run"):
+                    key = _key(ln, j)
+                    if key not in current and isinstance(st.get("running"), list):
+                        continue
+                    if current.get(key, {}).get("excl"):
+                        j = dict(j, excl=current[key]["excl"])
+                elif live and _key(ln, j) in (live if ln.get("shared") else current):
+                    continue
+                jobs.append(j)
+            lanes[i] = dict(ln, jobs=jobs)
+    out = dict(st, plan=dict(plan, lanes=lanes), plan_meta=meta)
+    if st.get("waiting") and not (own and not lanes and not st.get("plan_meta")):
+        starts = {_key(ln, j): j.get("t0")
+                  for ln in lanes for j in ln.get("jobs") or () if not j.get("run")}
+        out["waiting"] = [dict(w, start=starts.get(_key(w, w)))
+                          for w in st["waiting"]]
+    return out
+
+
+def _conflict(projected):
+    """检查同机半开区间。允许普通拼卡，整机或整卡独占不能与另一行相交。"""
+    intervals = []
+    def add(job, target, idx):
+        start, end = job.get("t0"), P._rel_t1(job)
+        if not P._fin(start) or not P._fin(end) or end <= start or job.get("hold") or P.is_hold(job.get("name")):
+            return
+        cards = [i if type(i) is int else idx[i] for i in job.get("gpus") or () if type(i) is int or i in idx]
+        intervals.append((start, end, target, cards, job.get("excl")))
+
+    for h, st in projected.items():
+        idx = {g["uuid"]: g["i"] for g in (st.get("info") or {}).get("gpus") or () if "uuid" in g and "i" in g}
+        live = {_key(j, j): j for j in st.get("running") or ()}
+        for ln in _lanes(st):
+            for job in ln.get("jobs") or ():
+                if job.get("run"):
+                    actual = live.pop(_key(ln, job), None)
+                    if actual:
+                        job = dict(job, **actual)
+                add(job, job.get("host") or h, idx)
+        for job in live.values():
+            add(job, h, idx)
+    if not any(x[-1] for x in intervals):
+        return False
+    occupied, exclusive = {}, {}
+    for start, end, h, cards, mode in sorted(intervals, key=lambda x: x[0]):
+        for i in [None] + cards:
+            slot = h, i
+            locked = mode == "host" if i is None else mode in ("gpu", "host")
+            if (occupied if locked else exclusive).get(slot, 0) > start:
+                return True
+            occupied[slot] = max(occupied.get(slot, 0), end)
+            if locked:
+                exclusive[slot] = end
+    return False
+
+
+def _project_component(members, winner, meta, offline):
+    leader = members[winner]
+    peers = leader.get("plan_peers") or {}
+    private = {h: _private(members[h], rows) for h, rows in peers.items() if h in members and h not in offline}
+    if any(private.get(h) is None for h in peers):
+        meta = dict(meta, complete=False, stale_reason="peer_stale")
+    live = {_key(j, j) for st in members.values() for j in st.get("running") or ()}
+    projected = {h: _project_member(st, leader, h == winner, meta, live, private.get(h))
+                 for h, st in members.items()}
+    if (len(members) > 1 or leader.get("plan_meta")) and _conflict(projected):
+        # 拒绝整份冲突排期，保留真实占用和待办，不从落选版本找替代行。
+        meta = dict(meta, complete=False, stale_reason="conflict")
+        projected = {h: _project_member(st, leader, False, meta, live) for h, st in members.items()}
+    return projected
+
+
+def project(states, homes=None, offline=()):
+    """一次选择一个发布者。只投影同源未来行，各机真实运行行保留在原机。"""
+    result = {}
+    for _, hosts in _components(states, homes or {}):
+        members = {h: states[h] for h in hosts}
+        now = max(P._num(st.get("t")) or 0 for st in members.values())
+        candidates = [h for h, st in members.items() if isinstance(st.get("plan"), dict)]
+        if not candidates:
+            result.update(members)
+            continue
+        online = [h for h in candidates if h not in offline]
+        ranked = {h: _candidate(h, members[h], members, now, offline) for h in online or candidates}
+        winner = max(ranked, key=lambda h: ranked[h][0])
+        meta = ranked[winner][1]
+        result.update(_project_component(members, winner, meta, offline))
+    return result
+
+
+def shared_rows(states):
+    """按版本和共享清单索引落点。todo 的归属主机只决定依赖拓扑，不决定预测来源。"""
+    out = {}
+    for h, st in states.items():
+        version = (st.get("plan_meta") or {}).get("plan_version")
+        for ln in _lanes(st):
+            if not ln.get("shared") or not ln.get("root") or not ln.get("queue"):
+                continue
+            key = (version, ln["shared"], P.path_key(P.list_path(ln["root"], ln["queue"])))
+            rows = out.setdefault(key, {})
+            for job in ln.get("jobs") or ():
+                k = ln.get("project"), job["name"]
+                if job.get("run") or k not in rows:
+                    rows[k] = h, job
+    return out
+
+
+def lane_rows(shared, st, ln):
+    if not (ln.get("shared") and ln.get("root") and ln.get("queue")):
+        return {}
+    version = (st.get("plan_meta") or {}).get("plan_version")
+    return shared.get((version, ln["shared"], P.path_key(P.list_path(ln["root"], ln["queue"]))), {})

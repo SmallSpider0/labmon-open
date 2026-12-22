@@ -158,6 +158,8 @@
     - `info` / `throttle` / `storage` / `disk_gate`：`info.mem`（`limit`/`used`/`anon`/`peak`/`failcnt`/`oom_kill`）、`info.disk`、`info.rootfs`（含 `shm`/`shm_total`）、`info.press`（`thr`/`psi`/`nfs`/`disk`）、`throttle`（超核与限流持续时间）、`storage`（本地盘扫描）；独立主机另带 `standalone: true` 与 `disk_gate`。
     - `keepalive` / `kafight` / `ka_stop` / `ka_stop_gpus` / `gpu_procs` / `watchdogs`：保活与看门狗状态（详见 [worker.md「保活」](worker.md#保活)）。
     - `plan`：推演计划；`/overview.json` 轻量化视图仅下发汇总 `end`、在跑行、可选 `eta_reasons` / `eta_hi` 与 `over`（超预算标志），完整逐行计划留在 `snapshot.json`。
+    - `plan_meta` 为只读版本元数据。`component_id` 是排序后成员集合的摘要，`planner_host` 为推演机标识或 `null`，`planner_epoch` 为递增整数代次，`input_versions` 为各输入主机到快照秒数的映射。`plan_version` 由分量、推演机、发布机、代次与输入版本计算。`computed_at` 和 `horizon_end` 为计算时刻和视界终点，单位秒。`complete` 表示本轮完整，`stale_reason` 正常为 `null`，其余取 `hit`、`soft_throttled`、`budget`、`unavailable`、`no_fc`、`peer_stale`，读侧另可标 `legacy`、`stale`、`conflict`。
+    - worker 内部可选 `plan_index` 存私有车道信息和有序行名，`shared_room.priv_key` 仅存其摘要。`plan_peers` 按同伴记录摘要、阻塞原因和紧凑行 `[车道序号, 行序号, 开始秒, 结束秒, 卡号列表, 折叠行数?, 独占方式?]`，或引用固定预订的版本。看板投影后移除这两张表，主机接口不透传原始版本元数据。
     - 跨主机成组另写 `hosts/<主机>/gang.json`；跨不同 `worker_home` 依赖中转由看板写 `hosts/<主机>/deps_board.json`（超过 900s 未更新走 fail-closed）；每 5 分钟压力与外部占用采样写入 `hosts/<主机>/press.jsonl`（留 14 天）。
 - **其他顶层字段**：
   - `lan`：内网连通检查结果。

@@ -83,6 +83,7 @@ def _setup_backlog_cluster(case, *, n_short: int = 260) -> tuple[Path, dict, dic
         {"name": "vip_4gpu_late", "t0": NOW + 15 * H, "t1": NOW + 18 * H,
          "host": "srv-a", "gpus": [0, 1, 2, 3], "gpu_n": 4, "excl": "host"},
     ]
+    fixtures.avoid_pool_host_overlap(short_jobs, vip_jobs)
     far_pool = [{"name": "pool_far_2gpu", "t0": NOW + 26 * H, "t1": NOW + 29 * H, "host": None, "gpus": [], "gpu_n": 2}]
     sl = [
         {"pool": "a100", "fc": True, "project": "p-alice", "root": "/data/alice/p", "jobs": "jobs/vip.txt", "empty": False},

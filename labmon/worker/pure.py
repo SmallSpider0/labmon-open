@@ -2183,6 +2183,29 @@ def parse_deps_board(raw, now, *, stale_s=DEPS_BOARD_STALE_S, max_stale_s=DEP_ST
     return {"valid": True, "t": bt, "age": age, "stale": stale, "expired": expired, "jobs": jobs_out, "lanes": lanes_out}
 
 
+def _rel_t1(y):
+    """推演资源释放时刻：优先真实 t1，无真实 t1 时取有限的推演统计兜底 est_t1（#920）。"""
+    t1 = y.get("t1")
+    if t1 is not None:
+        return t1
+    et = y.get("est_t1")
+    return float(et) if _fin(et) else None
+
+
+def forecast_ends(st, skew=0.0):
+    """从选定的计划提取依赖结束时刻，按发布机时钟校正一次。"""
+    plan_ends = {}
+    if isinstance(st.get("plan"), dict):
+        for ln in st["plan"].get("lanes") or ():
+            pp = _ne_str(ln.get("project")) if isinstance(ln, dict) else None
+            for pj in (ln.get("jobs") or ()) if pp else ():
+                nm = _ne_str(pj.get("name")) if isinstance(pj, dict) else None
+                if nm:
+                    t1_v = _num(pj.get("t1"))
+                    plan_ends[(pp, nm)] = (t1_v - skew) if t1_v is not None else None
+    return plan_ends
+
+
 def peer_dep_view(status, now, *, dep_last=None, stopped=False, skew_s=0.0, age=None, stale_s=STALE_S, dep_stale_s=DEP_STALE_S):
     """提取单机跨主机依赖视图（todo 宽限与 plan 新鲜度唯一实现）。"""
     now_v = None if stopped else _num(now)
@@ -2210,15 +2233,7 @@ def peer_dep_view(status, now, *, dep_last=None, stopped=False, skew_s=0.0, age=
     if age_v > float(dep_stale_s) or (not from_st and not todo):
         return None
     fresh = age_v <= float(stale_s)
-    plan_ends = {}
-    if from_st and fresh and isinstance(st.get("plan"), dict):
-        for ln in st["plan"].get("lanes") or ():
-            pp = _ne_str(ln.get("project")) if isinstance(ln, dict) else None
-            for pj in (ln.get("jobs") or ()) if pp else ():
-                nm = _ne_str(pj.get("name")) if isinstance(pj, dict) else None
-                if nm:
-                    t1_v = _num(pj.get("t1"))
-                    plan_ends[(pp, nm)] = (t1_v - skew) if t1_v is not None else None
+    plan_ends = forecast_ends(st, skew) if from_st and fresh else {}
     return {
         "age": age_v, "st_t": st_t, "fresh": fresh, "stale": not fresh, "todo": todo,
         "caps": {x for x in (src.get("caps") or ()) if isinstance(x, str)},

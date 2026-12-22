@@ -30,6 +30,7 @@ import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NotRequired, Sequence, TypedDict, cast, overload
 
+from . import plan_view as PV
 from . import agent as AG
 from . import caps as CP
 from . import disk as DK
@@ -1652,7 +1653,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
             "regs": (glob_snap or {}).get("regs") or [],
             "pool_map": all_pm,
             "all_hosts": all_hs,
-            "wst": {e["id"]: e for e in (glob_snap or {}).get("hosts") or [] if e.get("id")}}   # 工作台快照里各台（共享车道按池内各台的状态合，_shared_view）
+            "wst": PV.by_host({e["id"]: e for e in (glob_snap or {}).get("hosts") or [] if e.get("id")})}   # 工作台快照里各台（共享车道按池内各台的状态合，_shared_view）
     stale_hosts = {h["id"] for h in snap["hosts"] if h.get("stale")}
     specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t, stale_hosts=stale_hosts)
     work["lane_host"] = {q["id"]: q.get("host") for q in specs}
@@ -2138,7 +2139,9 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         _apply_shared_view(q, lane, jobs, sv, cfg, work)
     else:
         from . import overview as OV
-        OV.clean_renew_lane(lane, work["wst"].get(q["host"]) or {})
+        entry = work["wst"].get(q["host"]) or {}
+        _private_plan(lane, jobs, entry, cfg["id"])
+        OV.clean_renew_lane(lane, entry)
         wk_bd = (raw_in.get("worker") or {}).get("bad_deps")
         if not lane.get("paused") and wk_bd:
             work.setdefault("bad_deps", {})[q["id"]] = wk_bd
@@ -2161,7 +2164,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
             alerts.append(alert(f"verify:{cfg['id']}:{q['id']}:{j['id']}", "agent",
                                 f"共享清单 {q.get('jobs')} 的 {j['id']} 上次中断、退出结果未知（{where}），不会自动重跑：先核对它的输出，"
                                 f"要重跑执行 labmon queue retry {q['host']} {q.get('jobs')} --project {cfg['id']} --job {j['id']}"))
-    _queued_times(jobs, plans, t, cfg["id"], lane.get("par") or 1, exact=sv is not None)
+    _queued_times(jobs, plans, t, cfg["id"], lane.get("par") or 1, exact=sv is not None or bool(lane.get("plan_version")))
     snap["jobs"].extend(jobs)
     work["running"] |= {f"{q['id']}/{j['id']}" for j in jobs if j["status"] == "running"}
     unfinished = summarize_lane_jobs(lane, jobs, ngpu_by_idx=ngpu_by_idx, plans=plans)
@@ -2308,6 +2311,27 @@ def _shared_lock_dead_suppressed(
     return False
 
 
+def _private_plan(lane: dict, jobs: list[dict], entry: dict, project: str) -> None:
+    """有全局版本时替换探针自带的私有预测，缺行也不能回退到另一轮。"""
+    st = entry.get("status") or {}
+    version = PV.version(st)
+    if not version or not lane.get("root") or not lane.get("queue") or lane.get("returned"):
+        return
+    lane["plan_version"] = version
+    matches = [ln for ln in (st.get("plan") or {}).get("lanes") or ()
+               if not ln.get("shared") and ln.get("project") == project and ln.get("root")
+               and same_list({"root": ln["root"], "jobs": ln.get("queue")}, lane["root"], lane["queue"])]
+    plans = {j["name"]: j for ln in matches for j in ln.get("jobs") or ()}
+    for field in ("stuck", "eta_hi", "eta_reasons"):
+        lane.pop(field, None)
+        for ln in matches:
+            if ln.get(field):
+                lane[field] = ln[field]
+    for job in jobs:
+        if job["status"] in ("running", "queued"):
+            job["plan"] = plans.get(job["id"])
+
+
 def _apply_shared_view(q: dict, lane: dict, jobs: list[dict], sv: dict, cfg: dict, work: dict) -> None:
     """把池内合并的等待与推演结果写回共享车道和各任务。"""
     from . import overview as OV
@@ -2317,6 +2341,8 @@ def _apply_shared_view(q: dict, lane: dict, jobs: list[dict], sv: dict, cfg: dic
                 waiting=None if paused else sv["waiting"], dep=None if paused else sv["dep"],
                 head=None if paused else sv["head"], bad={} if paused else sv["bad"],
                 cpu_wait=None if paused else sv["cpu_wait"], stuck=stuck_val, consumers=sv["consumers"])
+    if sv.get("plan_version"):
+        lane["plan_version"] = sv["plan_version"]
     if sv.get("consumer_spans"):
         lane["consumer_spans"] = sv["consumer_spans"]
     if not paused and sv.get("eta_reasons"):
@@ -2733,8 +2759,9 @@ def _par_hint(q: dict, lane: dict, cfg: dict, work: dict, alerts: list[dict], wh
     # 只读出这条提示的那台：本机清单是登记它的主机；共享清单是这个池、本项目这条的积压推演机（shared_lists 的 fc）。
     # 别的主机上同路径的清单（独立主机目录可以相同）、别的项目、别的池的提示不套到这条上
     st = lambda e: (e.get("status") or {}) if e.get("worker_up") and not e.get("error") else {}       # worker 不在、读失败的不算
-    srcs = [st(work["wst"].get(q["host"]) or {})] if not pid else [
-        st(e) for _, e in sorted(work["wst"].items())
+    projected = PV.by_host(work["wst"])
+    srcs = [st(projected.get(q["host"]) or {})] if not pid else [
+        st(e) for _, e in sorted(projected.items())
         if any(x.get("fc") and x.get("pool") == pid and x.get("project") == cfg["id"] and same_list(x, root, jobs) for x in st(e).get("shared_lists") or ())
         or any(ln.get("fc") and ln.get("shared") == pid and ln.get("project") == cfg["id"] and ln.get("root")
                and same_list({"root": ln["root"], "jobs": ln.get("queue")}, root, jobs)
@@ -2761,13 +2788,14 @@ def _par_hint(q: dict, lane: dict, cfg: dict, work: dict, alerts: list[dict], wh
 def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None, project: str | None = None,
                  pool_map: dict[str, dict] | None = None, all_hosts: list[dict] | None = None) -> dict:
     """算力池共享车道（#581）按领这个池的各台（池内成员与同共享盘借来的主机，#671）的 worker 状态（工作台快照，没过期、pure.consumes 认它在领这个池的）合出来的：
-    plans {任务: 推演里的那一条}：在跑的取认领它的那台（run 条），没认领的取积压推演机推的那一条（状态晚一轮时两台都推了的取开始最早的）；
+    plans {任务: 推演里的那一条}：在跑的取认领它的那台（run 条），没认领的只取连通分量选定版本；
     waiting / dep / head / bad / cpu_wait 统一经 probe.aggregate_lane_waiting(..., shared=True) 确定性规约（隔离单机 held，#869）、
     stuck 推演里排不上的原因、par（shared_lists 的）；
     consumers / consumer_spans 经 pool.shared_consumer_view 复用 pool.claim_sources / worker.pure.consumes 算出的真实消费主机列表及 [since, returned] 参与窗口（含同池/同盘已归还主机，#875）；
     up 有没有一台在管：池内成员在领这个池（consumes）、worker 进程在的（config.worker_on：新鲜或慢）就算，共享登记是全池的，
     刚切到共享还没列进 shared_lists、或 worker 慢状态没跟上时照样有人接（#614）；按这条的项目问 consumes（状态 shared_scope）：借来只领别的项目的、来源已撤只收尾的不算；推演与等待原因只取状态新鲜的。
     认领行冻结不按这一轮哪台读到了状态判（探针一轮出错、刚出池都会读不到），按 pool.frozen_claim（与 queue retry --force 同一门槛）。"""
+    wst = PV.by_host(wst)
     pid = q["reg_shared"]
     proj = q.get("project") or project
     plans: dict = {}
@@ -2778,16 +2806,16 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
     out = {"plans": plans, "waiting": None, "dep": None, "head": None, "bad": {}, "cycles": [], "bad_deps": {},
            "win_deadlock": False, "active_wait": False, "cpu_wait": None, "stuck": None, "par": None, "up": False, "fresh_up": False,
            "consumers": consumers, "consumer_spans": consumer_spans, "eta_reasons": [], "eta_hi": None}
-    seen_hids: set[str] = set()
     reg_h = CP.norm_shared_home_path(q.get("reg_home"))
     cons_homes: set[str] = {reg_h} if reg_h else set()
-    has_fc = False
 
     for hid, e in sorted(wst.items()):
         st = e.get("status") or {}
         if not worker_on(e) or e.get("error") or not consumes(st, pid):
             continue
         eh = CP.shared_home_of_entry(e)
+        if reg_h and eh and reg_h != eh:
+            continue
         if eh:
             cons_homes.add(eh)
         sl = next((x for x in st.get("shared_lists") or [] if same_list(x, q.get("root"), q.get("jobs"))), None)
@@ -2797,54 +2825,34 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
                 out["fresh_up"] = True
         if sl is None or not e.get("worker_up"):
             continue
-        seen_hids.add(hid)
         out["par"] = out["par"] or sl.get("par")
-        if sl.get("fc"):
-            has_fc = True
-        for ln in (st.get("plan") or {}).get("lanes") or []:
-            if not (ln.get("root") and same_list({"root": ln["root"], "jobs": ln.get("queue")}, q.get("root"), q.get("jobs"))):
-                continue
-            if ln.get("stuck") and sl.get("fc"):
-                out["stuck"] = ln["stuck"]
-            if ln.get("eta_reasons") and sl.get("fc"):
-                out["eta_reasons"] = clean_eta_reasons(ln["eta_reasons"])
-            if ln.get("eta_hi") is not None and sl.get("fc"):
-                eh_s = clean_eta_hi(ln.get("eta_hi"))
-                if eh_s is not None:
-                    out["eta_hi"] = eh_s
-            for j in ln.get("jobs") or []:
-                o = plans.get(j["name"])
-                if o is None or (j.get("run") and not o.get("run")) or (not o.get("run") and not j.get("run") and j["t0"] < o["t0"]):
-                    plans[j["name"]] = j
         for w in st.get("waiting") or []:
             if w.get("root") and same_list({"root": w["root"], "jobs": w.get("queue")}, q.get("root"), q.get("jobs")):
                 wait_items.append(w)
-    if not has_fc:
-        for hid, e in sorted(wst.items()):
-            if hid in seen_hids or not worker_on(e) or not e.get("worker_up") or e.get("error"):
+    for hid, e in sorted(wst.items()):
+        if not e.get("worker_up") or e.get("error"):
+            continue
+        st = e.get("status") or {}
+        if cons_homes and CP.shared_home_of_entry(e) not in cons_homes:
+            continue
+        for ln in (st.get("plan") or {}).get("lanes") or ():
+            legacy = not ln.get("shared") and consumes(st, pid, proj) and any(
+                x.get("fc") and x.get("pool", pid) == pid and same_list(x, q.get("root"), q.get("jobs"))
+                for x in st.get("shared_lists") or ())
+            if not ((ln.get("shared") == pid or legacy) and proj in (None, ln.get("project")) and ln.get("root")
+                    and same_list({"root": ln["root"], "jobs": ln.get("queue")}, q.get("root"), q.get("jobs"))):
                 continue
-            eh = CP.shared_home_of_entry(e)
-            if cons_homes and eh not in cons_homes:
-                continue
-            st = e.get("status") or {}
-            for ln in (st.get("plan") or {}).get("lanes") or []:
-                if not (ln.get("fc") and ln.get("shared") == pid and q.get("project") in (None, ln.get("project"))
-                        and ln.get("root") and same_list({"root": ln["root"], "jobs": ln.get("queue")}, q.get("root"), q.get("jobs"))):
-                    continue
-                if ln.get("stuck"):
-                    out["stuck"] = ln["stuck"]
-                if ln.get("eta_reasons"):
-                    out["eta_reasons"] = clean_eta_reasons(ln["eta_reasons"])
-                if ln.get("eta_hi") is not None:
-                    eh_s = clean_eta_hi(ln.get("eta_hi"))
-                    if eh_s is not None:
-                        out["eta_hi"] = eh_s
-                for j in ln.get("jobs") or []:
-                    if j.get("run"):
-                        continue
-                    o = plans.get(j["name"])
-                    if o is None or (not o.get("run") and j["t0"] < o["t0"]):
-                        plans[j["name"]] = j
+            if version := PV.version(st):
+                out["plan_version"] = version
+            if ln.get("stuck"):
+                out["stuck"] = ln["stuck"]
+            if ln.get("eta_reasons"):
+                out["eta_reasons"] = clean_eta_reasons(ln["eta_reasons"])
+            if ln.get("eta_hi") is not None:
+                out["eta_hi"] = clean_eta_hi(ln.get("eta_hi"))
+            for j in ln.get("jobs") or ():
+                if j.get("run") or j["name"] not in plans:
+                    plans[j["name"]] = j
     agg = aggregate_lane_waiting(wait_items, shared=True)
     out.update(waiting=agg["wait"], dep=agg["dep"], head=agg["head"], bad=agg["bad"], cycles=agg["cycles"],
                bad_deps=agg["bad_deps"], win_deadlock=agg["win_deadlock"], active_wait=agg["active_wait"], cpu_wait=agg["cpu"])
@@ -2861,15 +2869,15 @@ def _queued_times(jobs: list[dict], plans: dict, t: float, pid: str, par: int = 
     取它们这一轮的结束与它自己的开始里最晚的，往前拉时不留推演的旧结束（#86）；等别的车道、别的项目的，或等的在这条车道上已跑完
     （同名的可能在别处重跑，还会跑的盖过以前的结果，见 Worker.dep_state），这里不知道那边这一轮的结束，仍取 max(推演的结束, 开始)。不归 worker 管的队列没有推演，排队的不写预计时间。
     并行清单（par>1，或运行中调小了 par、在跑的还不止一行，#147）不对齐：几格怎么接、谁等谁只有 worker 的推演（simulate 的窗口）算得对，
-    看板照搬推演的时刻，只把该开始还没开始的从现在算（结束跟着挪）。推演按看板每轮写的 eta.json 重算，落后的至多一轮采集。
-    算力池共享车道（exact，#581）同并行清单照搬：在跑的在认领它的那台，积压只在积压推演机的推演里排了一次（已按全池 par 等别处在跑的行），不再按单机串行接一遍。"""
+    看板照搬推演的时刻，仅旧探针单独展示时把该开始还没开始的从现在算（结束跟着挪）。推演按看板每轮写的 eta.json 重算，落后的至多一轮采集。
+    有权威版本的车道（exact）直接使用原始时刻。共享车道在跑的在认领它的那台，积压只在积压推演机的推演里排了一次（已按全池 par 等别处在跑的行），不再按单机串行接一遍。"""
     run = [j for j in jobs if j["status"] == "running"]
     queued = sorted((j for j in jobs if j["status"] == "queued" and plans.get(j["id"])), key=lambda j: plans[j["id"]]["t0"])
     if par > 1 or len(run) > 1 or exact:
         for j in queued:
             pl = plans[j["id"]]
-            j["plan_start_ts"] = s = max(pl["t0"], t)
-            j["eta_ts"] = pl["t1"] and (max(pl["t1"], s) if j["hold"] and pl.get("deps") else pl["t1"] + s - pl["t0"])
+            j["plan_start_ts"] = s = pl["t0"] if exact else max(pl["t0"], t)
+            j["eta_ts"] = pl["t1"] if exact else pl["t1"] and (max(pl["t1"], s) if j["hold"] and pl.get("deps") else pl["t1"] + s - pl["t0"])
             if pl.get("after"):
                 j["after"] = pl["after"]
         return

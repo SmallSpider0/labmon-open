@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Callable
 
 from . import caps as CP
+from . import plan_view as PV
 from .config import ConfigError, active_hosts, is_admin_private_host, is_other_private_host, is_personal_host, pool_host_id, pools
 from . import projects as PJ
 from .worker.common import GUEST_STUCK_S
@@ -78,6 +79,7 @@ def dep_chain_wakes(hosts: list[dict], t: float, *,
     - 下游穿透：沿全集群未暂停车道的 todo[].deps 与串行顺序 BFS 收集受阻下游任务；
     - 仅当集群存在上游项目有权使用的其他可达、非受阻主机有空闲卡或完全空闲（经 _host_allows_project 校验 compute_scope）时发出，key 按 dep_blocked:<项目>:<上游主机>:<上游任务> 去重；
     - 提示把上游拆进共享清单（queue move）：空闲主机属于独占算力池的写池入口，同一共享盘的写域入口 domain（#671），独立主机写那台。"""
+    hosts = PV.hosts(hosts)
     label = {e["id"]: e.get("label") or e["id"] for e in hosts}
     pm, _, _, pool_target = _pool_maps(hosts, pool_map)
     blocked_up: dict[tuple[str, str], dict] = {}

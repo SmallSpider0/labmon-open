@@ -536,7 +536,7 @@ class DepPureEFGTest(SmallTest):
         overview._carry_dep_last(e_exp, prev_exp, now)
         self.assertIn("dep_last", e_ok)
         self.assertNotIn("dep_last", e_exp)
-        # 2) board_deps_snapshot：5s 容差临界、多机 pending 选最新并补全缺失 eta
+        # 2) board_deps_snapshot：5s 容差临界，独立主机同名待办按最新归属，不借另一分量的预计结束
         snap = {
             "generated": now,
             "hosts": [
@@ -556,7 +556,7 @@ class DepPureEFGTest(SmallTest):
         with mock.patch.object(waits.DB, "query_usage", return_value=usage), mock.patch.object(waits.PJ, "registered", return_value=[]):
             bd = waits.board_deps_snapshot(snap, ephemeral_recs=[], projects={"pa"}, t=now)
         self.assertEqual(bd["jobs"][("pa", "shared_p")]["host"], "h_new")
-        self.assertEqual(bd["jobs"][("pa", "shared_p")]["eta"], now + 300.0)
+        self.assertIsNone(bd["jobs"][("pa", "shared_p")]["eta"])
         self.assertEqual(bd["jobs"][("pa", "tol_eq")]["st"], "pending")
         self.assertEqual(bd["jobs"][("pa", "tol_gt")]["st"], "done")
 

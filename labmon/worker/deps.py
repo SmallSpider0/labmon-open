@@ -5,6 +5,7 @@ import os
 
 from . import common as _C
 from . import pure as _P
+from . import plan_view as _PV
 from . import queue as _Q
 
 def gang_file(host):
@@ -756,44 +757,41 @@ class DepsMixin(_C.WorkerHomeMixin):
         还在排/在跑的认 dep_where 归属在别的主机上的有效主机 plan（peer_ends）或看板中转的 dep_board_ends（非陈旧），不被已停机或旧主机的残留 plan 污染（#166、#731）。"""
         ends = {k: 0 for k, v in self.dep_idx.items() if v == "done"}
         board_ends = getattr(self, "dep_board_ends", None) or {}
+        states = _PV.project(self.peer_st)
+        selected = {h: _P.forecast_ends(st) for h, st in states.items() if st.get("plan_meta")}
         for k, (host, _, _) in self.dep_where.items():
-            if host is not None and k in self.peer_ends.get(host, ()):
-                ends[k] = self.peer_ends[host][k]
-            elif host is not None and k in board_ends:
+            pe = selected.get(host, self.peer_ends.get(host, {}))
+            if host is not None and k in pe:
+                ends[k] = pe[k]
+            elif host is not None and host not in selected and k in board_ends:
                 ends[k] = board_ends[k]
-        # 算力池共享清单还没认领的行（#581）：各成员的 todo 都列着，dep_where 取到的那台（状态最新的）不一定推它，只有积压推演机推，取那台 plan 里的。
-        # 本机消费这条清单时按本机这一轮选的（shq 的 fch）；池外主机按各成员状态 shared_lists 里报 fc 的那台（独立审计 N4：以前随 dep_where 选到的成员来回变）
-        fch = self.backlog_hosts()
+        shared = _PV.shared_rows(states)
+        publishers = self.backlog_hosts(states)
         for ln in self.todo + [x[3] for x in self.peer_todo]:
             if not (ln.get("shared") and ln.get("root") and ln.get("queue")):
                 continue
-            for h in fch.get(_P.path_key(_P.list_path(ln["root"], ln["queue"]))) or ():
-                pe = self.peer_ends.get(h) if h != self.host else None
-                for n in ln["jobs"] if pe else ():
-                    if (ln["project"], n) in pe:
-                        ends.setdefault((ln["project"], n), pe[(ln["project"], n)])
+            hosts = publishers.get(_P.path_key(_P.list_path(ln["root"], ln["queue"])))
+            if not hosts or hosts[0] == self.host:
+                continue
+            rows = _PV.lane_rows(shared, states[hosts[0]], ln)
+            for name in ln["jobs"] if rows else ():
+                k = (ln["project"], name)
+                if k in rows and k not in ends:
+                    ends[k] = rows[k][1].get("t1")
         return ends
 
-    def backlog_hosts(self):
-        """各算力池共享清单的积压推演机 {清单路径键（path_key）: [主机…]}（#581，dep_base_ends 取还没认领的行的预计结束用）：
-        本机消费的取本机这一轮选的（shq 的 fch，本机是推演机时它的行在本机推演里，不另取）；
-        别的取 peers 读到的各成员状态 shared_lists 里报 fc 的（状态晚一轮时可能有两台，按主机 id 排，先取到的为准）。"""
+    def backlog_hosts(self, states=None):
+        """每条共享清单只认同一分量选定的发布者。本机正在联合求解的队列不读旧预测。"""
+        states = _PV.project(self.peer_st) if states is None else states
         out = {}
-        for s in (getattr(self, "shq", None) or {}).values():
-            if s.get("pk") and s.get("fch"):
-                out[s["pk"]] = [s["fch"]]
-        mine = set(out)
-        for h, st in sorted(self.peer_st.items()):
-            for x in st.get("shared_lists") or []:
-                if x.get("fc") and x.get("root") and x.get("jobs"):
-                    k = _P.path_key(_P.list_path(x["root"], x["jobs"]))
-                    if k not in mine and h not in out.get(k, ()):
-                        out.setdefault(k, []).append(h)
+        for h, st in states.items():
             for ln in (st.get("plan") or {}).get("lanes") or ():
-                if isinstance(ln, dict) and ln.get("fc") and ln.get("proxy") and ln.get("root") and ln.get("queue"):
-                    k = _P.path_key(_P.list_path(ln["root"], ln["queue"]))
-                    if k not in mine and h not in out.get(k, ()):
-                        out.setdefault(k, []).append(h)
+                if (ln.get("shared") and ln.get("root") and ln.get("queue")
+                        and (ln.get("fc") or any(not j.get("run") for j in ln.get("jobs") or ()))):
+                    out[_P.path_key(_P.list_path(ln["root"], ln["queue"]))] = [h]
+        for s in (getattr(self, "shq", None) or {}).values():
+            if s.get("pk") and s.get("fch") == self.host:
+                out[s["pk"]] = [self.host]
         return out
 
     def dep_waiting(self, project, h):
