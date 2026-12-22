@@ -417,7 +417,7 @@ def _bounded_forecast(fn):
                     setattr(self, k, v)
             marks["end"] = _time.monotonic()
             elapsed = marks["end"] - start
-            self.plan = dict(self.plan, over=round(elapsed))
+            self.plan = dict(self.plan, over=round(elapsed), **({"reuse": "budget"} if self.plan["t"] else {}))
             if self.noted.get("_fc_budget") != key:
                 action = "沿用上次排期" if self.plan["t"] else "暂无可用排期"
                 self.wlog("推演用了 %.1f 秒，超过预算 %g 秒，已中止本轮，%s" % (elapsed, _C.FORECAST_BUDGET_S, action))
@@ -4846,7 +4846,7 @@ class ForecastMixin:
             yj, jraw = dict(y), self.running.get(y["key"]) or y
             if not yj.get("hold") and not _C.is_hold(yj.get("name")):
                 if yj.get("t1") is None:
-                    et = _S.fallback_run_end(yj, now, self.hist, host=self.host, model=mod, pol=pol, sus=_M.job_sus(jraw, now), resets=getattr(self, "hist_resets", None))
+                    et = _S.fallback_run_end(yj, now, self.hist, host=self.host, model=mod, pol=pol, sus=_M.job_sus(jraw, now), resets=getattr(self, "hist_resets", None), marks=yj)
                     if et is not None:
                         yj["est_t1"], yj["est_end"] = et, True
                 vok, tmin = self._vtail_info(yj)
@@ -5088,6 +5088,15 @@ class ForecastMixin:
         if not hints:
             return {}
         o2 = rerun({k: h["n"] for k, h in hints.items()})
+        # 仅记录本机重推当场多放的单卡行。看板再核原计划占卡与并行窗口。
+        idx = {g["uuid"]: g["i"] for g in getattr(self, "info", {}).get("gpus") or ()}
+        starts = {}
+        for e in o2:
+            k = e.get("lane")
+            if k in hints and k not in shq and e["t0"] == now and len(e["gpus"]) == 1 and e.get("t1"):
+                u = e["gpus"][0]
+                if u in idx:
+                    starts.setdefault(k, []).append([idx[u], round(e["t1"])])
         dd = getattr(self, "dead_deps", None) or ()
         for k, h in list(hints.items()):
             fq = full[k]
@@ -5098,6 +5107,8 @@ class ForecastMixin:
                 del hints[k]
                 continue
             h.update({"from": a and round(a), "to": b and round(b)})
+            if a and b and k in starts:
+                h["extra"] = starts[k]
         return hints
 
     def _comp_fc_info(self, queues, pol):
@@ -5845,7 +5856,8 @@ class ForecastMixin:
             x = {"name": e["name"], "t0": round(e["t0"]), "t1": e["t1"] and round(e["t1"]),
                  "gpus": [u if _iint(u) else idx.get(u) for u in e["gpus"]],
                  **({"run": True} if e.get("run") else {"after": e["after"]} if e.get("after") else {}),
-                 **({"est_end": True} if e.get("run") and e.get("est_end") else {}),
+                 **({"est_end": True, "est_t1": round(e["est_t1"])} if e.get("est_end") and _fin(e.get("est_t1")) else {}),
+                 **({"est_overrun": True} if e.get("est_overrun") else {}),
                  **({"host": e["host"]} if e.get("host") else {}),
                  **({"gpu_n": e["gpu_n"]} if not e.get("run") and e.get("gpu_n") is not None else {}),
                  **({"excl": e["excl"]} if not e.get("run") and e.get("excl") else {}),

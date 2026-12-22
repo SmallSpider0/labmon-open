@@ -22,7 +22,7 @@ class RoomProtocolTest(UnitBase, SmallTest):
         w.info = gpu_info("peer", 2)
         w.running["r"] = dict(running_entry("r", "p", ["GPU-peer-1", "GPU-peer-0"], t0=self.now - 10,
                                             excl="gpu", key="r"), tag="hi")
-        w.run_end = lambda j, t: self.now + 600
+        w.run_end = lambda j, t, **kw: self.now + 600
         self.peer = w
         self.snap = self.m.sim_snapshot(w.snapshot({}, now=self.now), None)
         self.view = self.m.shared_room(self.snap, self.snap["jobs"], self.now, nrun=1)

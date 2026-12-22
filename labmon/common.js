@@ -2396,17 +2396,22 @@ function projectColorDot(color) {
 const TL_RUN_STROKE = 1.3;
 const TL_SELF_RUN_STROKE = 1.5;
 const TL_BAR_GAP = 3;
-// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed / stopped；hold 占位任务画斜纹；other 为 true 时画无归属中性灰斜纹，为成员名字符串时自动取成员稳定色实色绘制；frac 运行中填色到哪；a 附加属性（class、提示）；self 为 true 时对正常态任务条施加本人轻量结构强调（左端满饱和 3px 实色竖杠 + 更清晰轮廓，不降他人透明度，#1255）
-function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {boolean | string} */ (false), self = false) {
+// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed / stopped；hold 占位任务画斜纹；other 为 true 时画无归属中性灰斜纹，为成员名字符串时自动取成员稳定色实色绘制；frac 运行中填色到哪；a 附加属性（class、提示）；self 为 true 时对正常态任务条施加本人轻量结构强调（左端满饱和 3px 实色竖杠 + 更清晰轮廓，不降他人透明度，#1255）；estKind 为 overrun / rough 时区分超预计外推与历史粗估边界（#1619）
+function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {boolean | string} */ (false), self = false, estKind = "") {
   if (hold) return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" stroke="${st === "running" ? "var(--fg)" : "var(--muted)"}"
     stroke-width="${st === "running" ? TL_RUN_STROKE : 1}" stroke-dasharray="${st === "queued" || st === "pool_plan" ? "3 2" : "none"}" ${a}/>`;
+  const est = (st === "running" || st === "queued" || st === "pool_plan") && (estKind === "overrun" || estKind === "rough") ? estKind : "";
+  const over = est === "overrun", rough = est === "rough";
+  const ea = est ? ` data-est-kind="${est}"` : "";
+  const tailW = over && w >= 8 ? Math.min(8, w * 0.28) : 0;
+  const tailFade = tailW > 0 ? `<rect x="${x + w - tailW}" y="${y}" width="${tailW}" height="${h}" rx="2" fill="var(--warn)" fill-opacity=".16" style="pointer-events:none"/>` : "";
   if (other === true) {
     if (st === "running") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".10"/>
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)"/>
-      <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="url(#hatch-run)"/>
-      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--fg)" stroke-opacity=".72" stroke-width="${TL_RUN_STROKE}" ${a}/>`;
-    if (st === "queued" || st === "pool_plan") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".06"/>
-      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" fill-opacity=".78" stroke="var(--muted)" stroke-opacity=".75" stroke-width="1" stroke-dasharray="3 2" ${a}/>`;
+      <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="url(#hatch-run)"/>${tailFade}
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="${over ? "var(--warn)" : "var(--fg)"}" stroke-opacity="${over ? ".92" : rough ? ".62" : ".72"}" stroke-width="${TL_RUN_STROKE}"${est ? ` stroke-dasharray="${over ? "3 2" : "4 2"}"` : ""}${ea} ${a}/>`;
+    if (st === "queued" || st === "pool_plan") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".06"/>${tailFade}
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" fill-opacity=".78" stroke="${over ? "var(--warn)" : "var(--muted)"}" stroke-opacity="${over ? ".92" : rough ? ".62" : ".75"}" stroke-width="1" stroke-dasharray="${over ? "3 2" : rough ? "2 2" : "3 2"}"${ea} ${a}/>`;
     return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".16"/>
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" stroke="var(--muted)" stroke-opacity=".55" stroke-width="1" ${a}/>`;
   }
@@ -2429,11 +2434,11 @@ function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {bo
   const srx = sw > 0 ? Math.min(1.5, sw / 2) : 0;
   const selfBar = sw > 0 ? `<rect class="tl-self-bar" x="${x}" y="${y}" width="${sw}" height="${h}" rx="${srx}" fill="${c}" style="pointer-events:none"/>` : "";
   const selfGap = sw >= 2.5 && w >= 6 ? `<rect class="tl-self-gap" x="${x + sw}" y="${y + 1}" width="1" height="${Math.max(1, h - 2)}" fill="var(--card)" fill-opacity=".68" style="pointer-events:none"/>` : "";
-  if (st === "running") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${self ? ".34" : ".28"}"/>
-    <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="${c}"/>${selfBar}${selfGap}
-    <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--fg)" stroke-width="${self ? TL_SELF_RUN_STROKE : TL_RUN_STROKE}" ${a}/>`;
-  if (st === "pool_plan") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${self ? ".22" : ".14"}" stroke="${c}" stroke-opacity="${self ? ".95" : ".8"}"${self ? ` stroke-width="1.2"` : ""} stroke-dasharray="3 2" ${a}/>${selfBar}`;
-  if (st === "queued") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${self ? 0.28 : 0.2}" stroke="${c}" stroke-opacity="${self ? ".9" : ".55"}"${self ? ` stroke-width="1.2"` : ""} ${a}/>${selfBar}`;
+  if (st === "running") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${est ? ".18" : (self ? ".34" : ".28")}"/>
+    <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="${c}"/>${tailFade}${selfBar}${selfGap}
+    <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="${over ? "var(--warn)" : "var(--fg)"}"${rough ? ` stroke-opacity=".68"` : ""}${est ? ` stroke-dasharray="${over ? "3 2" : "4 2"}"` : ""} stroke-width="${self ? TL_SELF_RUN_STROKE : TL_RUN_STROKE}"${ea} ${a}/>`;
+  if (st === "pool_plan") return `${tailFade}<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${rough ? (self ? ".18" : ".11") : (self ? ".22" : ".14")}" stroke="${over ? "var(--warn)" : c}" stroke-opacity="${over ? ".92" : rough ? (self ? ".8" : ".6") : (self ? ".95" : ".8")}"${self ? ` stroke-width="1.2"` : ""} stroke-dasharray="${rough ? "2 2" : "3 2"}"${ea} ${a}/>${selfBar}`;
+  if (st === "queued") return `${tailFade}<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${rough ? (self ? ".2" : ".13") : (self ? 0.28 : 0.2)}" stroke="${over ? "var(--warn)" : c}" stroke-opacity="${over ? ".92" : rough ? (self ? ".78" : ".5") : (self ? ".9" : ".55")}"${self ? ` stroke-width="1.2"` : ""}${est ? ` stroke-dasharray="${over ? "3 2" : "2 2"}"` : ""}${ea} ${a}/>${selfBar}`;
   return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="0.85"${self ? ` stroke="var(--fg)" stroke-opacity=".45" stroke-width="1.1"` : ""} ${a}/>${selfBar}${selfGap}`;
 }
 // 重叠的条分到几道（先开始的先占道；同起点按结束时间与名字稳定排序），各条写上道号 k；返回道数。按全部任务调用，道号不随视图平移跳动（#143）
@@ -2927,13 +2932,30 @@ function tlMoreBar(xa, y, w, h, lines) {
 // 同一行里重叠的分道（先 tlPack + tlRowLayout）。o.color(项目)、o.text(条) 悬停、o.label(条) 条上的字（放不下省略中间）、o.pre(条) 可选的前缀（原样留着）
 const OCC_BAR = {done: "done", failed: "failed", stop: "stopped", run: "running", plan: "queued"};
 const OCC_ST_KEYS = {done: "common.occ_st_done", failed: "common.occ_st_failed", stop: "common.occ_st_stop", run: "common.occ_st_run", plan: "common.occ_st_plan"};
+// 估时可信度枚举（#1619）：仅读后端透传的 est_kind，绝不按时长/空白/计划年龄反推；准备阶段保留 ph，匿名无 t1 的 rough 不暗示已有估计释放时刻
+const estKindOf = x => {
+  if (!x || (x.st !== "run" && x.st !== "plan")) return "";
+  if (x.st === "run" && x.ph) {
+    const ph = ephemeralPhase({phase: x.ph});
+    if (ph && ph.key !== "running") return "";
+  }
+  const k = x.est_kind === "overrun" || x.est_kind === "rough" ? x.est_kind : "";
+  if (k === "rough" && x.st === "run" && (x.other || "t1" in x) && !(typeof x.t1 === "number" && Number.isFinite(x.t1))) return "";
+  return k;
+};
+const occEstNote = x => {
+  const k = estKindOf(x);
+  return k ? t(k === "overrun" ? "common.occ_est_overrun" : "common.occ_est_rough") : "";
+};
 const occState = x => {
   const ph = x.st === "run" && x.ph ? ephemeralPhase({phase: x.ph}) : null;
   if (ph && ph.key !== "running") return t("common.occ_st_phase", {ph: ph.label});
-  if (x.st === "run" && (x.other || "t1" in x) && !(typeof x.t1 === "number" && Number.isFinite(x.t1))) return t("common.occ_st_run_no_eta");
-  if (x.st === "plan" && x.pool_plan) return t("common.occ_st_pool_plan");
-  const k = OCC_ST_KEYS[x.st];
-  return k ? t(k) : x.st;
+  const base = (x.st === "run" && (x.other || "t1" in x) && !(typeof x.t1 === "number" && Number.isFinite(x.t1)))
+    ? t("common.occ_st_run_no_eta")
+    : (x.st === "plan" && x.pool_plan) ? t("common.occ_st_pool_plan")
+    : (OCC_ST_KEYS[x.st] ? t(OCC_ST_KEYS[x.st]) : x.st);
+  const note = occEstNote(x);
+  return note ? `${base} · ${note}` : base;
 };
 // 名字列表去重截断（超过上限只保留前 max 项并标注总数，afterText 与等待原因共用）
 function clipNames(names, max = 3, unit = t("common.clip_unit_dep")) {
@@ -3126,6 +3148,8 @@ const occItems = (c, pre = "", selfCol = null) => [
   ["occ_run", t("common.occ_leg_run", {pre}), tlSw(jobBar("running", false, 0, 1, 22, 10, c, .45)), t("common.occ_leg_run_tip", {pre})],
   ["occ_plan", t("common.occ_leg_plan", {pre}), tlSw(jobBar("queued", false, 0, 1, 22, 10, c)), t("common.occ_leg_plan_tip", {pre})],
   ["occ_pool_plan", t("common.occ_leg_pool", {pre}), tlSw(jobBar("pool_plan", false, 0, 1, 22, 10, c)), t("common.occ_leg_pool_tip", {pre})],
+  ["occ_est_overrun", t("common.occ_leg_overrun", {pre}), tlSw(jobBar("running", false, 0, 1, 22, 10, c, .45, "", false, false, "overrun")), t("common.occ_leg_overrun_tip", {pre})],
+  ["occ_est_rough", t("common.occ_leg_rough", {pre}), tlSw(jobBar("running", false, 0, 1, 22, 10, c, .45, "", false, false, "rough")), t("common.occ_leg_rough_tip", {pre})],
   ["occ_failed", t("common.occ_leg_failed", {pre}), tlSw(jobBar("failed", false, 0, 1, 22, 10, "var(--bad)"))],
   ["occ_stop", t("common.occ_leg_stop", {pre}), tlSw(jobBar("stopped", false, 0, 1, 22, 10, "var(--warn)"))]];
 function occBars(items, y, h, c, o) {
@@ -3139,9 +3163,11 @@ function occBars(items, y, h, c, o) {
     const endT = occEnd(x, now), isPoolPlan = x.st === "plan" && !!x.pool_plan;
     const isOther = !!(x.other || !x.p), anonHatch = isOther && !otherPersonName(x);
     const isSelf = !anonHatch && hasSelf && !!o.isSelf(x);
+    const estKind = estKindOf(x);
     if (c.vwin(x.t0, endT)) {
       c.seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + x.st);
       if (isSelf) c.seen.add("occ_self");
+      if (estKind) c.seen.add("occ_est_" + estKind);
     }
   };
   const drawOne = (x, k) => {
@@ -3153,11 +3179,12 @@ function occBars(items, y, h, c, o) {
     const anonHatch = isOther && !otherPerson;
     const isSelf = !anonHatch && hasSelf && !!o.isSelf(x);
     const st = isPoolPlan ? "pool_plan" : (OCC_BAR[x.st] || "done");
+    const estKind = estKindOf(x);
     occSeen(x);
     const barCol = x.st === "failed" ? "var(--bad)" : x.st === "stop" ? "var(--warn)"
       : isOther ? (otherPerson ? personColor(otherPerson) : "var(--muted)") : o.color(x.p);
     let r = jobBar(st, false, xa, yy, w, bh, barCol,
-      st === "running" ? (c.cl(now) - xa) / w : 0, tip(o.text(x)), anonHatch, isSelf);
+      st === "running" ? (c.cl(now) - xa) / w : 0, tip(o.text(x)), anonHatch, isSelf, estKind);
     if (w > 56 && th >= 11.5) {
       const alertBar = !anonHatch && (st === "failed" || st === "stopped");
       const padL = alertBar ? 6 : isSelf ? 7 : 4;

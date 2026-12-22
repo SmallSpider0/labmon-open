@@ -4009,4 +4009,89 @@ module.exports = function register(ctx) {
     has(hRead, "data-home-checklist");
     has(hRead, "已接入 1 个项目");
   });
+
+  t("overview", "#1619 总览时间线估时可信度、超时外推、计划年龄与 par 受限空卡提示", async () => {
+    const T = clone(ctx.J("overview_timeline_trust.json"));
+    const TNow = T.generated;
+    const A = accCtx(T, ADMIN_ME, "#/");
+    const ah = page(A, "#/");
+    clean(ah, "#1619 管理员信任时间线");
+    const atl = el(A, "tlbox").innerHTML;
+    const ameta = el(A, "tlmeta").innerHTML;
+    const akey = el(A, "tlkey").innerHTML;
+    has(atl, 'data-est-kind="overrun"', "超时任务应绘制 overrun 边界");
+    has(atl, 'data-est-kind="rough"', "历史粗估任务应绘制 rough 边界");
+    has(tips(atl), "已超预计，结束时间不确定", "overrun 悬停应说明结束时间不确定");
+    has(tips(atl), "暂按历史估计释放", "rough 悬停应说明暂按历史估计释放");
+    has(atl, 'data-tl-gap="par_limited"', "par 受限主机应绘制未来淡色区间");
+    has(atl, 'data-host="srv-a"', "par 受限区间应归属 srv-a");
+    has(ameta, "推演超时，沿用旧计划", "reuse=budget 应展示沿用旧计划提示");
+    has(ameta, "5 分钟前", "reuse=budget 应展示计划年龄");
+    has(ameta, "par=1", "par 受限主机应在时间线提示条展示 par=1");
+    has(ameta, "至少 1 张", "par 受限说明不得把全部空卡归因于 par");
+    has(tips(ameta), "不代表全机上限", "悬停说明应明确 par 非全机上限");
+    has(akey, "超预计", "图例应按需出现超预计样例");
+    has(akey, "历史粗估", "图例应按需出现历史粗估样例");
+    has(akey, "par 受限空卡", "图例应按需出现 par 受限空卡样例");
+    // 英文模式切换验证
+    run(A, 'ME = {...ME, lang: "en", resolved_lang: "en"}; drawTimeline();');
+    const emeta = el(A, "tlmeta").innerHTML;
+    has(emeta, "forecast timed out, reusing prior plan", "英文模式应展示 reuse=budget 英文文案");
+    has(emeta, "par=1 limits ≥1 idle GPU", "英文模式应展示 par_limited 英文文案");
+    has(tips(el(A, "tlbox").innerHTML), "Overrun — end time uncertain", "英文模式应展示 overrun 英文悬停");
+    run(A, 'ME = {...ME, lang: "zh-CN", resolved_lang: "zh-CN"}; drawTimeline();');
+    // 仅 plan_t 较旧（无 reuse=budget）只提示年龄，不误报超时沿用
+    const TOld = clone(T);
+    TOld.occ_meta = {"srv-b": {plan_t: TNow - 1800}};
+    const AO = accCtx(TOld, ADMIN_ME, "#/");
+    page(AO, "#/");
+    const ometa = el(AO, "tlmeta").innerHTML;
+    has(ometa, "计划已过", "计划较旧应提示计划年龄");
+    ok(!ometa.includes("推演超时") && !ometa.includes("沿用旧计划"), "无 reuse=budget 不得凭年龄误报超时沿用");
+    // 平移到过去视窗时 gap 提示按当前视窗与未来交集隐藏
+    run(A, `TL.v = {a: -20 * 3600, b: -10 * 3600}; drawTimeline();`);
+    ok(!el(A, "tlmeta").innerHTML.includes("par=1"), "完全移至过去视窗后应隐藏 par 受限提示");
+    // 普通成员视角隔离 + 匿名行无 t1 与准备阶段 ph 边界
+    const TU = clone(T);
+    TU.hosts = [TU.hosts[0]];
+    TU.occ = {"srv-a": [
+      ...TU.occ["srv-a"],
+      {other: true, person: "队友乙", p: null, n: "他人占用", t0: TNow - 600, g: [1], st: "run", est_kind: "overrun"},
+      {other: true, person: "队友丙", p: null, n: "他人占用", t0: TNow - 300, g: [1], st: "run", est_kind: "rough"},
+      {p: "proj-a", n: "prep_job", t0: TNow - 120, t1: TNow + 300, g: [1], st: "run", ph: "staging", est_kind: "overrun"},
+    ]};
+    TU.occ_meta = {"srv-a": T.occ_meta["srv-a"]};
+    const UME = {...ADMIN_ME, name: "alice", admin: false, role: "user", own: ["proj-a"], hosts: ["srv-a"], pools: []};
+    const U = accCtx(TU, UME, "#/");
+    page(U, "#/");
+    const utips = tips(el(U, "tlbox").innerHTML);
+    has(utips, "在跑（暂无预计结束） · 已超预计，结束时间不确定", "匿名缺 t1 的 overrun 仍标明结束不确定且不补造 t1");
+    ok(!utips.includes("在跑（暂无预计结束） · 暂按历史估计释放"), "匿名缺 t1 的 rough 不得暗示已有估计释放时刻");
+    has(utips, "暂不推演结束，画到现在", "准备阶段应保留 ph 且不被 est_kind 覆盖");
+    ok(!el(U, "tlmeta").innerHTML.includes("srv-b"), "普通成员视角不得泄露无权主机 srv-b 摘要");
+    // OCC_FULL / OCC_PLAN 透传与切换快照/用户时清理旧摘要
+    run(U, `OCC_FULL.occ = {"srv-a": []}; OCC_FULL.meta = {"srv-a": {plan_t: ${TNow - 2400}, reuse: "budget"}}; OCC_FULL.dataGen = ${TNow}; OCC_FULL.metaOwner = "u:alice"; drawTimeline();`);
+    has(el(U, "tlmeta").innerHTML, "推演超时，沿用旧计划", "OCC_FULL 同代次同用户应透传 occ_meta");
+    run(U, `D = {...D, generated: ${TNow + 60}, occ_meta: undefined}; drawTimeline();`);
+    ok(!el(U, "tlmeta").innerHTML.includes("推演超时"), "快照 generated 推进后不得沿用旧 occ_meta");
+    run(U, `D = {...D, generated: ${TNow}}; ME = {...ME, name: "bob"}; drawTimeline();`);
+    ok(!el(U, "tlmeta").innerHTML.includes("推演超时"), "切换用户后不得沿用前一用户的 occ_meta");
+    // OCC_PLAN 同代次拉取保留 occ_meta
+    const TP = clone(T);
+    TP.occ_days = 2; TP.occ_plan_more = true; TP.occ_plan_until = TNow + 12 * 3600; TP.occ_meta = undefined;
+    const CP = accCtx(TP, ADMIN_ME, "#/");
+    run(CP, `etagFetch = async () => ({notModified: false, body: {occ: {}, occ_meta: {"srv-b": {plan_t: ${TNow - 300}, reuse: "budget"}}, generated: D.generated, plan_only: true, plan_from: D.generated + 12 * 3600, plan_until: D.generated + 36 * 3600, plan_more: false}});`);
+    await run(CP, `loadOverviewOccPlan(36)`);
+    page(CP, "#/");
+    has(el(CP, "tlmeta").innerHTML, "推演超时，沿用旧计划", "OCC_PLAN 流式拉取应保留同代次 occ_meta");
+    // 旧快照缺 est_kind / occ_meta 时零报错、零额外占位与图例
+    const Old = clone(OV);
+    delete Old.occ_meta;
+    const C0 = accCtx(Old, ADMIN_ME, "#/");
+    page(C0, "#/");
+    ok(!el(C0, "tlmeta").innerHTML, "旧快照缺 occ_meta 时 #tlmeta 应为空");
+    ok(!el(C0, "tlbox").innerHTML.includes("data-est-kind="), "旧快照不得误标 est_kind");
+    ok(!el(C0, "tlbox").innerHTML.includes("data-tl-gap="), "旧快照不得误标 par_limited");
+    ok(!el(C0, "tlkey").innerHTML.includes("超预计") && !el(C0, "tlkey").innerHTML.includes("历史粗估") && !el(C0, "tlkey").innerHTML.includes("par 受限空卡"), "旧快照不得多出信任图例");
+  });
 };

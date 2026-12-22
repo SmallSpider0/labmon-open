@@ -1754,7 +1754,7 @@ class EtaP0HeteroAndFallbackTest(UnitBase, MediumTest):
         ln = next(x for x in w1.plan["lanes"] if x.get("queue") == "jobs/q.txt")
         by_n = {x["name"]: x for x in ln["jobs"]}
         self.assertIsNone(by_n["unk_run"]["t1"])
-        self.assertTrue(by_n["unk_run"].get("est_end"))
+        self.assertEqual((by_n["unk_run"].get("est_end"), by_n["unk_run"]["est_t1"]), (True, round(now + 1800)))
         self.assertIn("next_j", by_n)
         self.assertEqual(by_n["next_j"]["t0"], round(now + 1800))
         self.assertEqual(by_n["next_j"]["t1"], round(now + 3000))
@@ -2260,7 +2260,7 @@ class Issue921BarrierAndEffFreeTest(UnitBase, MediumTest):
             "est_min": 40.0, "use": {"vram_by": {"GPU-0": 24000.0}},
             "q": {"key": "qs", "root": str(self.d), "jobs": "s.txt", "state": str(self.d), "logs": str(self.d), "project": "pb", "stop": "boundary"},
         }
-        w.run_end = lambda j, t: now + 1800.0
+        w.run_end = lambda j, t, **kw: now + 1800.0
         snap = w.snapshot({}, now=now)
         self.assertAlmostEqual(snap["cards"][0]["free"], 48340.0, places=2)
         sim = self.m.sim_snapshot(snap, None)
@@ -2330,7 +2330,7 @@ class Issue921BarrierAndEffFreeTest(UnitBase, MediumTest):
             "est_min": 20.0, "use": {},
             "q": {"key": "qb", "root": str(self.d), "jobs": "b.txt", "state": str(self.d), "logs": str(self.d), "project": "pb", "stop": "boundary"},
         }
-        w.run_end = lambda j, t: now + 1200.0
+        w.run_end = lambda j, t, **kw: now + 1200.0
         s_unseen = w.snapshot({}, now=now)
         sim_unseen = self.m.sim_snapshot(s_unseen, None)
         self.assertAlmostEqual(self.m.card_free(sim_unseen)["GPU-0"], self.m.card_free(s_unseen)["GPU-0"], places=2)
@@ -2359,7 +2359,7 @@ class Issue921BarrierAndEffFreeTest(UnitBase, MediumTest):
                     "est_min": 30.0, "use": {"vram_by": {"GPU-%s-0" % w.host: 12500.0}},
                     "q": {"key": "qb", "root": str(self.d), "jobs": "b.txt", "state": str(self.d), "logs": str(self.d), "project": "pb", "stop": "boundary"},
                 }
-            w.run_end = lambda j, t, es=end_s: now + (600.0 if j["name"] == "bg_0" else es)
+            w.run_end = lambda j, t, es=end_s, **kw: now + (600.0 if j["name"] == "bg_0" else es)
 
         s1, s2 = w1.snapshot({}, now=now), w2.snapshot({}, now=now)
         sim1, sim2 = self.m.sim_snapshot(s1, None), self.m.sim_snapshot(s2, None)
@@ -2590,7 +2590,7 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase, MediumTest):
         w1.running["r1"] = {"key": "r1", "kind": "queue", "project": "pa", "name": "vt_s3", "t0": now - 600, "gpus": ["G-h1-0"], "ngpu": 1,
                             "est": {"vram": 40.0, "ram": 8.0, "cpus": 8, "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值", "util": 95.0},
                             "use": {"vram_by": {"G-h1-0": 10000.0}, "pk0": now - 60, "pks": [[now - 10, 2.0]], "cores": 2.0, "t": now}}
-        w1.run_end = lambda j, t: now + 3600.0
+        w1.run_end = lambda j, t, **kw: now + 3600.0
         s1 = w1._sim_base(w1.snapshot({}, now=now), now, self.m.POLICY)
         S1 = dict(self.m.sim_snapshot(s1, None), ufull=set(w1.ufull))
         v1 = self.m.shared_room(S1, S1["jobs"], now, nrun=len(S1["jobs"]), model="A6000")

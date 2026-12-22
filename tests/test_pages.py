@@ -1762,6 +1762,28 @@ class PreviewTest(SmallTest):
                     from labmon import store as _store
                     _store.close_all()
 
+    def test_build_trust_admin_and_user_privacy(self):
+        """#1619：preview.py --kind trust 支持管理员与普通用户双视角，透传 est_kind 与 occ_meta 且普通用户不泄露无权主机。"""
+        for who in ("admin", "user"):
+            with self.subTest(who), tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d + "/st"}):
+                try:
+                    out = Path(d, "site")
+                    preview.build(out, "trust", preview.accounts(who))
+                    ov = json.loads(Path(out, "overview.json").read_text(encoding="utf-8"))
+                    meta = ov.get("occ_meta") or {}
+                    self.assertIn("srv-a", meta)
+                    self.assertEqual((meta["srv-a"].get("gap") or {}).get("kind"), "par_limited")
+                    self.assertTrue(any(r.get("est_kind") == "rough" for r in (ov.get("occ") or {}).get("srv-a") or []))
+                    if who == "admin":
+                        self.assertEqual((meta.get("srv-b") or {}).get("reuse"), "budget")
+                        self.assertTrue(any(r.get("est_kind") == "overrun" for r in (ov.get("occ") or {}).get("srv-b") or []))
+                    else:
+                        self.assertNotIn("srv-b", meta)
+                        self.assertNotIn("srv-b", ov.get("occ") or {})
+                finally:
+                    from labmon import store as _store
+                    _store.close_all()
+
     def test_build_announcements_all_accounts(self):
         """#1291：preview.py --kind announcements 在 admin/public/user/empty 四种账号下均可构建且严格裁剪 target_pause、范围与管理列表。"""
         for who in preview.AS:

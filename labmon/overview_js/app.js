@@ -1274,6 +1274,7 @@ async function poll(signal, grabOnly = false) {
   const colabInvCnt = typeof D.colab_invitation_count === "number" ? D.colab_invitation_count : null;
   const repSum = JSON.stringify(D.reports_summary ?? null);
   const annSnap = JSON.stringify([D.announcements ?? null, D.announcements_all ?? null]);
+  const occMetaSnap = JSON.stringify(D.occ_meta ?? null);
   const drawerProgress = colabDrawerProgress();
   let unchanged = false;
   const deadline = grabOnly ? grabReadDeadline() : null;
@@ -1329,7 +1330,8 @@ async function poll(signal, grabOnly = false) {
   const invChanged = nextInvCnt !== colabInvCnt;
   if (typeof colabSyncInvitationsFromSnap === "function") colabSyncInvitationsFromSnap(colabInvCnt);
   const annChanged = JSON.stringify([D.announcements ?? null, D.announcements_all ?? null]) !== annSnap;
-  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.colab_pools ?? null) !== colabPools || invChanged || JSON.stringify(D.avatars ?? null) !== avatars || JSON.stringify(D.reports_summary ?? null) !== repSum || annChanged || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
+  const occMetaChanged = JSON.stringify(D.occ_meta ?? null) !== occMetaSnap;
+  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.colab_pools ?? null) !== colabPools || invChanged || JSON.stringify(D.avatars ?? null) !== avatars || JSON.stringify(D.reports_summary ?? null) !== repSum || annChanged || occMetaChanged || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
 }
 async function ackNoWorkClick(btn) {
   const pid = btn?.dataset?.pid || "", key = btn?.dataset?.key || "";

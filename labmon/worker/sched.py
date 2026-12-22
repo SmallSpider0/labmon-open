@@ -2262,7 +2262,7 @@ def fallback_run_dur(hist, project, host=None, model=None, pol=None, resets=None
     return float(statistics.median(am)) if am else float(_C.FALLBACK_RUN_MIN)
 
 
-def fallback_run_end(j, now, hist, host=None, model=None, pol=None, sus=0.0, resets=None):
+def fallback_run_end(j, now, hist, host=None, model=None, pol=None, sus=0.0, resets=None, marks=None):
     """推演释放层为非占位、t1 is None 在跑任务计算统计释放时刻（#920）：
     未超统计寿命取 t0 + sus + 寿命，已超时复用 pure.overrun_left 外推；占位任务返回 None。"""
     if not isinstance(j, dict) or j.get("hold") or _C.is_hold(j.get("name")):
@@ -2275,6 +2275,8 @@ def fallback_run_end(j, now, hist, host=None, model=None, pol=None, sus=0.0, res
     end = float(t0) + sus_v + d_min * 60.0
     if end > now:
         return end
+    if marks is not None:
+        marks["est_overrun"] = True
     return now + _C.overrun_left(max(0.0, now - float(t0) - sus_v))
 
 
@@ -2806,7 +2808,8 @@ class SchedMixin(_C.WorkerHomeMixin):
             a, vb = self.acct(j, detail=True, now=now), (j.get("use") or {}).get("vram_by") or {}
             ju = j.get("use") or {}
             j_util = _P.job_util(j)
-            jobs.append({"key": j["key"], "lane": _C.lane_key(j), "project": j.get("project"), "name": j["name"], "t0": j["t0"], "t1": self.run_end(j, now),
+            marks = {}
+            jobs.append({"key": j["key"], "lane": _C.lane_key(j), "project": j.get("project"), "name": j["name"], "t0": j["t0"], "t1": self.run_end(j, now, marks=marks), **marks,
                          "gpus": j["gpus"], "vram": a["vram"], "ram": a["ram"], "cpu": a["cpu"], "excl": j.get("excl"), "tag": j.get("tag"),
                          "ram_src": (j.get("est") or {}).get("ram_src"), "ram_shrunk": a["ram_shrunk"],
                          **({"ram_no_shrink": True} if ram_job_oom_locked(j, m) else {}),
@@ -3088,7 +3091,7 @@ class SchedMixin(_C.WorkerHomeMixin):
     def _gpu_ok(self, j, di):
         return _C.mixed_gpu_clamp_ok(self.info.get("gpus"), j.get("gpus"), j.get("ngpu"), di.get("hist_gpu"), bool(di.get("hist_cpu")))
 
-    def run_end(self, j, now, *, for_share=False):
+    def run_end(self, j, now, *, for_share=False, marks=None):
         """运行中任务的预计结束：优先看板 eta.json（未标 verified 时经 pure.clamp_progress_eta 按同类稳定历史兜底夹逼，#980），否则开始+挂起+估时。"""
         hold = _C.is_hold(j["name"])
         ek = "%s|%s" % (j.get("project"), j["name"])
@@ -3108,6 +3111,8 @@ class SchedMixin(_C.WorkerHomeMixin):
             end = j["t0"] + sus + d * 60 if d is not None else None
         if end is None or end > now:
             return end
+        if marks is not None and not hold:
+            marks["est_overrun"] = True
         return now if hold and _DP.dep_keys(j) else now + _C.overrun_left(max(0.0, now - j["t0"] - sus))
 
     # ---- 调度设置与公平份额 ----

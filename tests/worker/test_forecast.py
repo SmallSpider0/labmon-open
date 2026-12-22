@@ -68,7 +68,7 @@ class ForecastDeadlineTest(UnitBase, MediumTest):
                 self.assertEqual(diag["main_ms"], 1000 * (self.m.FORECAST_BUDGET_S + 1))
                 self.assertEqual((diag["elapsed_ms"], diag["eta_hi_ms"], diag["par_hints_ms"]), (diag["main_ms"], 0, 0))
                 self.assertEqual((diag["passes"], diag["first_diverge"]), (1, None))
-                self.assertEqual(w.plan, dict(previous, over=self.m.FORECAST_BUDGET_S + 1))
+                self.assertEqual(w.plan, dict(previous, over=self.m.FORECAST_BUDGET_S + 1, reuse="budget"))
                 self.assertEqual((w.plan_key, w.ends, w.starts, w.shv, w.shq, w.gang_eta, w.blin), state)
                 w.write_status([q], [], {}, pol, {}, now)
                 self.assertEqual(json.loads(Path(w.p.status).read_text())["plan"]["t"], previous["t"])
@@ -141,6 +141,21 @@ class ForecastTest(UnitBase, SmallTest):
         jobs = list(self.w.running.values()) + [hold]
         self.assertEqual(self.m.card_conc(j, ["GPU-a", "GPU-b"], jobs), 3.0)    # 卡 0 上 5 条、卡 1 上只有自己
         self.assertEqual(self.m.card_conc({"name": "new"}, ["GPU-a"], jobs), 6.0)
+
+    def test_rolling_estimate_marks_only_expired_jobs(self):
+        now = self.hosts.now()
+        self.cards(40000)
+        j = {"key": "job-a", "name": "job-a", "project": "proj-a", "t0": now - 660,
+             "est_min": 10, "gpus": ["GPU-a"], "use": {}, "kind": "slot",
+             "est": {"ram": 1.0, "vram": 2.0, "cpus": 1}, "tag": None}
+        self.w.running = {j["key"]: j}
+        for minutes, expired in ((10, True), (21, False)):
+            j["est_min"] = minutes
+            snap = self.w.snapshot({}, now=now)
+            lane, = self.w.plan_lanes(snap["jobs"], [], {}, {"job-a": {}}, {})
+            row, = lane["jobs"]
+            self.assertEqual(row["t1"], round(now + 600))
+            self.assertEqual(bool(row.get("est_overrun")), expired)
 
     def test_io_does_not_change_admission(self):
         # io= 只记录（期 3 才可能用）：同样的请求带不带 io=，放不放（place）、放行顺序与排位（admit）、推演（forecast 的 plan）都一样
@@ -1546,7 +1561,13 @@ class PoolContentionForecastTest(UnitBase, MediumTest):
         self.w.plan_key = None
         self.w.forecast([qp], [], {}, now20, self.m.POLICY)
         ln_p = next(ln for ln in self.w.plan["lanes"] if ln["project"] == "pp")
-        self.assertIsNotNone(ln_p.get("more"), ln_p)
+        from labmon import overview as OV
+        self.assertEqual(ln_p["more"]["extra"][0][0], 1, ln_p)
+        host = {"status": {"info": self.w.info, "plan": self.w.plan}}
+        rows = [{"p": ln_p["project"], "n": j["name"], "st": "run" if j.get("run") else "plan",
+                 "g": j["gpus"], "t0": j["t0"], "t1": j["t1"]} for j in ln_p["jobs"]]
+        gap = OV.occ_meta(host, rows)["gap"]
+        self.assertEqual((gap["kind"], gap["idle"], gap["par"]), ("par_limited", 1, 1))
         self.assertLess(ln_p["more"]["to"], ln_p["more"]["from"] - 60 * 60)
 
     def test_uwin_stale_card_cap_co_resident_and_same_lane_recent_exit(self):
@@ -1940,7 +1961,7 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase, SmallTest):
         w.running["r0"] = {"key": "r0", "kind": "queue", "project": "pa", "name": "r_s3", "t0": t0, "gpus": ["G0"], "ngpu": 1,
                            "est": {"vram": 15.0, "ram": 4.0, "cpus": 2, "src": "实测", "ram_src": "实测", "cpu_src": "实测", "util": 60.0},
                            "use": {"vram_by": {"G0": 15000.0}, "t": t0}}
-        w.run_end = lambda j, t: t0 + 3600.0
+        w.run_end = lambda j, t, **kw: t0 + 3600.0
         w.queue_durs([q_loc, q_sh])
         req_co = self.m.queue_req(q_loc, dict(w.qlists[q_loc["key"]][1][0][1], name="co", cmd="true"))
         w.prep(req_co, t0, {})
@@ -1974,7 +1995,7 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase, SmallTest):
         w.running["r0"] = {"key": "r0", "kind": "queue", "project": "pa", "name": "r_s3", "t0": t0, "gpus": ["G0"], "ngpu": 1,
                            "est": {"vram": 15.0, "ram": 4.0, "cpus": 2, "src": "实测", "ram_src": "实测", "cpu_src": "实测", "util": 60.0},
                            "use": {"vram_by": {"G0": 15000.0}, "t": t0}}
-        w.run_end = lambda j, t: t0 + 3600.0
+        w.run_end = lambda j, t, **kw: t0 + 3600.0
         w.queue_durs([q_loc, q_sh])
         req_co = self.m.queue_req(q_loc, dict(w.qlists[q_loc["key"]][1][0][1], name="co_s2", cmd="true"))
         w.prep(req_co, t0, {})
@@ -1992,7 +2013,7 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase, SmallTest):
         w.running["r1"] = {"key": "r1", "kind": "queue", "project": "pb", "name": "peer10", "t0": t0, "gpus": ["G0"], "ngpu": 1,
                            "est": {"vram": 10.0, "ram": 4.0, "cpus": 2, "src": "实测", "ram_src": "实测", "cpu_src": "实测", "util": 60.0},
                            "use": {"vram_by": {"G0": 10000.0}, "t": t0}}
-        w.run_end = lambda j, t: t0 + (3600.0 if j["name"] == "r_s3" else 600.0)
+        w.run_end = lambda j, t, **kw: t0 + (3600.0 if j["name"] == "r_s3" else 600.0)
         w.forecast([q_sh], [], {}, t0, self.m.POLICY)
         self.assertAlmostEqual((w.ends[("pa", "r_s3")] - t0) / 60, 51.67, places=1)
         o_bl2, _ = self.m.backlog_sched(t0, [
@@ -2034,7 +2055,7 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase, SmallTest):
         w.running["r0"] = {"key": "r0", "kind": "queue", "project": "pa", "name": "r_run", "t0": t0, "gpus": ["G0"], "ngpu": 1,
                            "est": {"vram": 10.0, "ram": 4.0, "cpus": 2, "src": "实测", "ram_src": "实测", "cpu_src": "实测", "util": 60.0},
                            "use": {"vram_by": {"G0": 10000.0}, "t": t0}}
-        w.run_end = lambda j, t: t0 + 3600.0
+        w.run_end = lambda j, t, **kw: t0 + 3600.0
         w.queue_durs([q_loc, q_sh])
         req_dep = self.m.queue_req(q_loc, dict(w.qlists[q_loc["key"]][1][0][1], name="j_dep", cmd="true"))
         w.prep(req_dep, t0, {})

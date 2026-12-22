@@ -21,7 +21,7 @@ from labmon.colab_pool.model import COLAB_ACCEL_SPECS
 from labmon.config import STALE_PAD_S, STALE_RUNS, cfg_spec, host_defaults, host_kind, host_platform, host_quiet_offline, host_share, host_shared_users, host_transport, is_standalone, member_owner, stale_limit
 from labmon.fleet import local_writes
 from labmon import hostcheck as HC
-from labmon.overview import EVENT_CATS, EVENT_KINDS, gpu_busy
+from labmon.overview import EVENT_CATS, EVENT_KINDS, gpu_busy, occ_meta
 from labmon.users import Access, Ident, view
 
 BAD = "<i id=x>&\"'<!--<script>alert(1)</script>"
@@ -1434,6 +1434,32 @@ def project_par10() -> dict:
                               "remaining_min": 25 + i, "eta_ts": NOW + 1500 + i * 60}
                              if st == "running" else {"plan_start_ts": NOW - 600 + i * 60, "eta_ts": NOW + 2400 + i * 60}),
                           "dur_min": 50})
+    return d
+
+
+def overview_timeline_trust() -> dict:
+    """双卡机并行受限、统计释放和另一台机超时后沿用旧计划。"""
+    d = overview()
+    a, b = d["hosts"][:2]
+    st = a["status"]
+    lane = st["plan"]["lanes"][0]
+    lane["more"] = {"par": 1, "n": 2, "left": 2, "hosts": {a["id"]: 1},
+                    "from": NOW + 7 * H, "to": NOW + 5 * H, "extra": [[1, NOW + 2 * H]]}
+    run = lane["jobs"][0]
+    run.update(t1=None, est_t1=NOW + 3 * H, est_end=True)
+    st["running"] = [j for j in st["running"] if not j.get("gpus") or j["name"] == run["name"]]
+    job = next(j for j in st["running"] if j["name"] == run["name"])
+    job.pop("prog", None)
+    job["est_min"] = None
+    plan = b["status"]["plan"]
+    plan.update(t=NOW - 300, reuse="budget", over=31)
+    late = plan["lanes"][0]["jobs"][0]
+    late.update(t1=NOW + 360, est_overrun=True)
+    b["status"]["running"][0]["est_min"] = 30
+    for h, j, kind in ((a, run, "rough"), (b, late, "overrun")):
+        row = next(r for r in d["occ"][h["id"]] if r["n"] == j["name"])
+        row.update(t1=j.get("est_t1") or j["t1"], est_kind=kind)
+    d["occ_meta"] = {h["id"]: occ_meta(h, d["occ"][h["id"]]) for h in (a, b)}
     return d
 
 
@@ -4288,7 +4314,7 @@ def project_announcements() -> dict:
 
 def overview_host_maint() -> dict:
     """#1369：主机优雅维护全状态（待重启风险、已预约、排空中、熔断态、共享主机与看板服务体检）离线合成快照。"""
-    from labmon import caps as CP, disk as DK
+    from labmon import caps as CP
 
     d = copy.deepcopy(overview())
     base = copy.deepcopy(d["hosts"][0])
@@ -4453,6 +4479,6 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_recover": overview_recover,
          "overview_grab": overview_grab, "overview_member_colors": overview_member_colors, "project_member_colors": project_member_colors, "events_member_colors": project_events_member_colors,
          "overview_announcements": overview_announcements, "project_announcements": project_announcements,
-         "overview_host_maint": overview_host_maint,
+         "overview_host_maint": overview_host_maint, "overview_timeline_trust": overview_timeline_trust,
          "overview_merge": overview_merge,
          "overview_vram_unacct": overview_vram_unacct, "project_vram_unacct": project_vram_unacct}

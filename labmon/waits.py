@@ -1331,7 +1331,7 @@ def _overlay_ephemeral(
                 if jst == "running":
                     ph = EP.job_phase(j, phase)
                     if EP.is_running_phase(ph):
-                        eta_v = EP._job_eta(j, prog, pid, t, phase=ph)
+                        eta_v, _ = EP._job_eta(j, prog, pid, t, phase=ph)
                 elif cur and cur["st"] == "pending" and cur.get("host") == hid:
                     eta_v = cur.get("eta")
                 dep: _Dependency = {
