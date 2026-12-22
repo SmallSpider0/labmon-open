@@ -5,8 +5,8 @@ declare global {
   let ME: MeResp | null;
   let D: Partial<Pick<OverviewSnap | ProjectSnap, "generated" | "hosts"> & Pick<OverviewSnap, "regs" | "person_colors">> & Record<string, any>;
   let EV: ProjectEvents & Record<string, any>;
-  let OCC_FULL: {occ: any; days: number; gen: any; inflight: number; req: number; reqGen: any; prom: any; err: any; errGen: any; planComplete?: boolean; person_colors?: Readonly<Record<string, string>> | null};
-  let OCC_PLAN: {chunks: any[]; untilH: number; until: number; more: boolean; end: any; gen: any; dataGen: any; inflightH: number; req: number; reqGen: any; prom: any; err: any; errGen: any; merged: any; mergedBase: any; mergedKey: string; person_colors?: Readonly<Record<string, string>> | null};
+  let OCC_FULL: {occ: any; days: number; gen: any; dataGen: any; lastAt: number; inflight: number; req: number; reqGen: any; prom: any; err: any; errGen: any; planComplete?: boolean; person_colors?: Readonly<Record<string, string>> | null};
+  let OCC_PLAN: {chunks: any[]; untilH: number; until: number; more: boolean; end: any; gen: any; dataGen: any; lastAt: number; lastView: {occ: any; gen: any; untilH: number; until: number; more: boolean} | null; syncingGen: any; inflightH: number; req: number; reqGen: any; prom: any; err: any; errGen: any; merged: any; mergedBase: any; mergedKey: string; person_colors?: Readonly<Record<string, string>> | null};
 
   // 工作台脚本提供的自动刷新互斥状态与跨脚本共用助手，其他页面由 typeof 守卫。
   const SWB: Map<string, {timer?: number; post?: boolean}>;

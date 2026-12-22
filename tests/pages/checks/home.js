@@ -3356,6 +3356,200 @@ module.exports = function register(ctx) {
       "连续翻到底应严格呈现新代次 1..261 完整无漏列表：" + JSON.stringify(p2End));
   });
 
+  t("overview", "#1618 总览时间线禁跨 generated 代次拼接：防双份任务、防窗口缺口、切换保留旧视窗与失败展示旧计划年龄", async () => {
+    const mkSnap = (gen, jobHost) => {
+      const S = clone(OV);
+      S.generated = gen;
+      S.occ_days = 2;
+      S.occ_plan_until = gen + 12 * H;
+      S.occ_plan_more = true;
+      S.occ_plan_end = gen + 48 * H;
+      const g0 = [{i: 0, uuid: "GPU-a0", total: 24576, used: 0}];
+      const g1 = [{i: 0, uuid: "GPU-b0", total: 24576, used: 0}];
+      S.hosts = [
+        {...clone(OV.hosts[0]), id: "host-a", label: "host-a", status: {info: {gpus: g0}, running: [], waiting: []}},
+        {...clone(OV.hosts[0]), id: "host-b", label: "host-b", status: {info: {gpus: g1}, running: [], waiting: []}},
+      ];
+      S.pool = {pools: []};
+      S.occ = {
+        "host-a": jobHost === "host-a" ? [{p: "proj-a", n: "job_x", t0: gen + 10 * H, t1: gen + 11 * H, g: [0], st: "plan"}] : [],
+        "host-b": jobHost === "host-b" ? [{p: "proj-a", n: "job_x", t0: gen + 13 * H, t1: gen + 14 * H, g: [0], st: "plan"}] : [],
+      };
+      return S;
+    };
+    const countJobX = C => run(C, `({
+      a: occOf("host-a").filter(x => x.n === "job_x").length,
+      b: occOf("host-b").filter(x => x.n === "job_x").length,
+      cov: occCoveredPlanH(),
+      hint: occStatusHint(),
+      gen: occDisplayedGen(),
+    })`);
+
+    const resetOccMock = C => run(C, `occClearPlanState({bumpReq: true}); OCC_FULL.req++; OCC_FULL.inflight = 0; OCC_FULL.prom = null;`);
+
+    // 1) 首屏 generated=1000（job_x 在 host-a）+ 首段 plan_only 返回 generated=1015（job_x 在 host-b）：
+    //    在整窗重拉返回前保留 1000 旧视窗且绝不双份，重拉成功后原子切至 1015（job_x 仅在 host-b）
+    const C1 = accCtx(mkSnap(1000, "host-a"), ADMIN_ME, "#/");
+    resetOccMock(C1);
+    run(C1, `
+      globalThis.__CALLS = [];
+      globalThis.__RESOLVE_FULL = null;
+      etagFetch = url => {
+        globalThis.__CALLS.push(url);
+        if (url.includes("plan_only=1")) {
+          return Promise.resolve({
+            notModified: false,
+            body: {
+              occ: {"host-b": [{p: "proj-a", n: "job_x", t0: 1015 + 13 * 3600, t1: 1015 + 14 * 3600, g: [0], st: "plan"}]},
+              generated: 1015, plan_only: true, plan_from: 1015 + 12 * 3600, plan_until: 1015 + 36 * 3600,
+              plan_more: false, plan_end: 1015 + 48 * 3600,
+            },
+          });
+        }
+        return new Promise(res => { globalThis.__RESOLVE_FULL = res; });
+      };
+      TL.cfg.set("tl", "day"); TL.v = null; render(true);
+      globalThis.__P1 = OCC_PLAN.prom || loadOverviewOccPlan(36);
+    `);
+    await new Promise(r => setTimeout(r, 0));
+    await new Promise(r => setTimeout(r, 0));
+    const mid1 = countJobX(C1);
+    ok(mid1.a === 1 && mid1.b === 0, "重拉未完成前须保留旧视窗 1000 且绝不出现两份 job_x：" + JSON.stringify(mid1));
+    ok(mid1.cov === 12, "重拉未完成前覆盖范围不得提前推进：" + JSON.stringify(mid1));
+    has(mid1.hint, "同步新快照中，暂显旧计划…", "代次切换中须展示克制的同步提示：" + mid1.hint);
+    ok(run(C1, `globalThis.__CALLS.some(u => u.includes("api/overview/occ.json?days=2"))`),
+      "首次分段检测到代次变化后须整视窗重拉同代次全量快照：" + JSON.stringify(run(C1, "globalThis.__CALLS")));
+    run(C1, `globalThis.__RESOLVE_FULL({
+      notModified: false,
+      body: {
+        occ: {"host-a": [], "host-b": [{p: "proj-a", n: "job_x", t0: 1015 + 13 * 3600, t1: 1015 + 14 * 3600, g: [0], st: "plan"}]},
+        days: 2, generated: 1015, plan_more: false, plan_end: 1015 + 48 * 3600,
+      },
+    })`);
+    await run(C1, `globalThis.__P1`);
+    const end1 = countJobX(C1);
+    ok(end1.a === 0 && end1.b === 1 && end1.cov === Infinity && end1.gen === 1015,
+      "重拉完成后须原子切换到 1015（job_x 仅在 host-b，覆盖全量无缺口）：" + JSON.stringify(end1));
+
+    // 2) 切换重拉失败：保留完整旧视窗 1000、覆盖范围不推进、中英双语均展示旧计划年龄/时间
+    const C2 = accCtx(mkSnap(1000, "host-a"), ADMIN_ME, "#/");
+    resetOccMock(C2);
+    run(C2, `
+      etagFetch = async url => {
+        if (url.includes("plan_only=1")) {
+          return {
+            notModified: false,
+            body: {
+              occ: {"host-b": [{p: "proj-a", n: "job_x", t0: 1015 + 13 * 3600, t1: 1015 + 14 * 3600, g: [0], st: "plan"}]},
+              generated: 1015, plan_only: true, plan_from: 1015 + 12 * 3600, plan_until: 1015 + 36 * 3600,
+              plan_more: false, plan_end: 1015 + 48 * 3600,
+            },
+          };
+        }
+        throw new Error("boom");
+      };
+      TL.cfg.set("tl", "day"); TL.v = null; render(true);
+    `);
+    await run(C2, `OCC_PLAN.prom || loadOverviewOccPlan(36, {force: true})`);
+    const fail2 = countJobX(C2);
+    ok(fail2.a === 1 && fail2.b === 0 && fail2.cov === 12,
+      "重拉失败须完整保留旧视窗 1000 且不推进覆盖范围：" + JSON.stringify(fail2));
+    has(fail2.hint, "未来排队取不到，沿用", "重拉失败须展示沿用旧计划提示：" + fail2.hint);
+    const enHint2 = run(C2, `(() => { setLangPref("en"); const h = occStatusHint(); setLangPref("zh-CN"); return h; })()`);
+    has(enHint2, "Failed to load forecast; showing plan from", "英文失败提示须标出旧计划：" + enHint2);
+
+    // 3) 已有 1000 的 12..36 分段后轮询推进 D.generated=1060（job_x 迁至 host-b），拉取 1060 失败期间：
+    //    绝不混拼 1060 D.occ 与 1000 chunks，保留完整 1000 旧视窗并标出 1 分钟前（en: 1m ago）
+    const C3 = accCtx(mkSnap(1000, "host-a"), ADMIN_ME, "#/");
+    resetOccMock(C3);
+    run(C3, `
+      globalThis.__FAIL = false;
+      etagFetch = async url => {
+        if (globalThis.__FAIL) throw new Error("offline");
+        return {
+          notModified: false,
+          body: {
+            occ: {"host-a": [{p: "proj-a", n: "far_1000", t0: 1000 + 20 * 3600, t1: 1000 + 22 * 3600, g: [0], st: "plan"}]},
+            generated: 1000, plan_only: true, plan_from: 1000 + 12 * 3600, plan_until: 1000 + 36 * 3600,
+            plan_more: true, plan_end: 1000 + 80 * 3600,
+          },
+        };
+      };
+      TL.cfg.set("tl", "day"); TL.v = null; render(true);
+    `);
+    await run(C3, `OCC_PLAN.prom || loadOverviewOccPlan(36, {force: true})`);
+    run(C3, `occSource()`);
+    run(C3, `globalThis.__FAIL = true; D = ${JSON.stringify(mkSnap(1060, "host-b"))};`);
+    await run(C3, `loadOverviewOccPlan(36, {force: true})`);
+    const stale3 = run(C3, `({
+      a: occOf("host-a").map(x => x.n),
+      b: occOf("host-b").map(x => x.n),
+      cov: occCoveredPlanH(),
+      hint: occStatusHint(),
+      enHint: (() => { setLangPref("en"); const h = occStatusHint(); setLangPref("zh-CN"); return h; })(),
+    })`);
+    ok(stale3.a.includes("job_x") && stale3.a.includes("far_1000") && stale3.b.length === 0,
+      "轮询推进后刷新失败须完整保留 1000 旧视窗（绝不混拼 1060）：" + JSON.stringify(stale3));
+    ok(stale3.cov === 12, "新代次未就绪前覆盖范围应维持 12h：" + JSON.stringify(stale3));
+    has(stale3.hint, "1 分钟前", "中文失败提示须标明旧计划年龄 1 分钟前：" + stale3.hint);
+    has(stale3.enHint, "1m ago", "英文失败提示须标明旧计划年龄 1m ago：" + stale3.enHint);
+
+    // 4) 续拉 appendMode 遇代次漂移（1000 -> 1015）、缺口 (>1s)、空 generated 与异常空 304 均不得跨代拼接或推进 untilH
+    const C4 = accCtx(mkSnap(1000, "host-a"), ADMIN_ME, "#/");
+    resetOccMock(C4);
+    run(C4, `
+      globalThis.__MODE = "ok1";
+      globalThis.__CALLS = [];
+      etagFetch = async url => {
+        globalThis.__CALLS.push(url);
+        if (globalThis.__MODE === "ok1") {
+          return {notModified: false, body: {occ: {}, generated: 1000, plan_only: true, plan_from: 1000 + 12 * 3600, plan_until: 1000 + 36 * 3600, plan_more: true, plan_end: 1000 + 96 * 3600}};
+        }
+        if (globalThis.__MODE === "empty304") return {notModified: true, body: {}};
+        if (globalThis.__MODE === "nogen") return {notModified: false, body: {occ: {}, plan_only: true, plan_from: 1000 + 36 * 3600, plan_until: 1000 + 84 * 3600, plan_more: true}};
+        if (globalThis.__MODE === "drift") {
+          if (url.includes("plan_only=1")) return {notModified: false, body: {occ: {"host-b": [{p: "proj-a", n: "job_x", t0: 1015 + 40 * 3600, t1: 1015 + 41 * 3600, g: [0], st: "plan"}]}, generated: 1015, plan_only: true, plan_from: 1015 + 36 * 3600, plan_until: 1015 + 84 * 3600, plan_more: false}};
+          return {notModified: false, body: {occ: {"host-a": [], "host-b": [{p: "proj-a", n: "job_x", t0: 1015 + 40 * 3600, t1: 1015 + 41 * 3600, g: [0], st: "plan"}]}, days: 2, generated: 1015, plan_more: false}};
+        }
+        throw new Error("unexpected");
+      };
+      TL.cfg.set("tl", "day"); TL.v = null; render(true);
+    `);
+    await run(C4, `OCC_PLAN.prom || loadOverviewOccPlan(36, {force: true})`);
+    run(C4, `globalThis.__MODE = "empty304"`);
+    await run(C4, `loadOverviewOccPlan(84, {force: true})`);
+    ok(run(C4, `OCC_PLAN.untilH === 36`), "异常空 304 不得提前推进 untilH");
+    run(C4, `globalThis.__MODE = "nogen"`);
+    await run(C4, `loadOverviewOccPlan(84, {force: true})`);
+    ok(run(C4, `OCC_PLAN.untilH === 36 && OCC_PLAN.chunks.length === 1`), "缺 generated 的分段响应不得拼接或推进 untilH");
+    run(C4, `globalThis.__MODE = "drift"`);
+    await run(C4, `loadOverviewOccPlan(84, {force: true})`);
+    const end4 = countJobX(C4);
+    ok(end4.a === 0 && end4.b === 1 && end4.cov === Infinity && end4.gen === 1015,
+      "续拉代次漂移须整窗重拉并原子切换至 1015：" + JSON.stringify(end4));
+    // 缺口 >1s 与服务端回退代次防护
+    const C5 = accCtx(mkSnap(1000, "host-a"), ADMIN_ME, "#/");
+    resetOccMock(C5);
+    run(C5, `
+      globalThis.__CALLS = [];
+      etagFetch = async url => {
+        globalThis.__CALLS.push(url);
+        if (url.includes("plan_only=1")) {
+          return {notModified: false, body: {occ: {}, generated: 1000, plan_only: true, plan_from: 1000 + 12 * 3600 + 15, plan_until: 1000 + 36 * 3600, plan_more: false}};
+        }
+        return {notModified: false, body: {occ: {"host-a": [{p: "proj-a", n: "gap_fixed", t0: 1000 + 12 * 3600 + 5, t1: 1000 + 14 * 3600, g: [0], st: "plan"}]}, days: 2, generated: 1000, plan_more: false}};
+      };
+      TL.cfg.set("tl", "day"); TL.v = null; render(true);
+    `);
+    await run(C5, `OCC_PLAN.prom || loadOverviewOccPlan(36, {force: true})`);
+    ok(run(C5, `globalThis.__CALLS.some(u => u.includes("days=2")) && occOf("host-a").some(x => x.n === "gap_fixed")`),
+      "分段起点存在 15s 缺口时须整窗重拉填平缺口");
+    run(C5, `etagFetch = async () => ({notModified: false, body: {occ: {"host-b": [{p: "proj-a", n: "old_bad", t0: 990 + 2 * 3600, t1: 990 + 3 * 3600, g: [0], st: "plan"}]}, days: 2, generated: 990, plan_more: false}});`);
+    await run(C5, `loadOverviewOcc(2, {force: true})`);
+    ok(run(C5, `OCC_FULL.dataGen === 1000 && !occOf("host-b").some(x => x.n === "old_bad")`),
+      "服务端回退至更老代次 990 时绝不得覆写已持有的 1000 快照");
+  });
+
   t("overview", "#1259 未接个人本机轻量引导条：0 台个人机普通用户可见、暂不提醒持久化隐藏、拥有个人机/管理员/只读/离线不展示、零算力新用户首屏与空态不重复堆叠", () => {
     ok(defs(ovSrc, "personalHostHintBanner").length === 1 && defs(ovSrc, "hasOwnPersonalHost").length === 1,
       "personalHostHintBanner 与 hasOwnPersonalHost 应仅定义一次");
