@@ -152,6 +152,7 @@ class DecayAcc:
     def __init__(self, hl, t0, window=None):
         self.hl, self.k, self.t0, self.s, self.late = hl, math.log(2) / hl, t0, {}, []
         self.window, self.q, self.cnt, self.max_b = window, [], {}, 0.0
+        self.raw_h, self.late_h = {}, 0.0
 
     def _w(self, n, a, b):
         return n * (math.exp(self.k * (b - self.t0)) - math.exp(self.k * (a - self.t0))) if b > a else 0.0
@@ -161,17 +162,22 @@ class DecayAcc:
             return
         if b > self.max_b:
             self.max_b = float(b)
+        gh = n * (b - a) / 3600.0 if b > a else 0.0
         if b > now:
             self.late.append((p, n, a, b))
+            if gh > 0.0:
+                self.late_h += gh
             return
         self.s[p] = self.s.get(p, 0.0) + self._w(n, a, b)
         self.cnt[p] = self.cnt.get(p, 0) + 1
+        if gh > 0.0:
+            self.raw_h[p] = self.raw_h.get(p, 0.0) + gh
         if self.window is not None:
             heapq.heappush(self.q, (b, p, n, a))
 
     def sig(self):
-        """份额历史变更的结构化离散签名（供 plan_key 防漏刷新且不因衰减打穿缓存，#877）。"""
-        return (tuple(sorted(self.cnt.items())), round(self.max_b), len(self.late))
+        """份额历史变更的累计卡·时签名（免疫半衰期衰减，供 plan_key 套死区防短任务打穿，#877/#1595）。"""
+        return (tuple(sorted((p, round(v, 4)) for p, v in self.raw_h.items() if v > 0.0)), round(self.late_h, 4))
 
     def value(self, t):
         if self.window is not None:
@@ -180,9 +186,16 @@ class DecayAcc:
                 b, p, n, a = heapq.heappop(self.q)
                 self.s[p] -= self._w(n, a, b)
                 self.cnt[p] -= 1
+                gh = n * (b - a) / 3600.0 if b > a else 0.0
+                if gh > 0.0:
+                    self.raw_h[p] = max(0.0, self.raw_h.get(p, 0.0) - gh)
                 if not self.cnt[p]:
                     del self.s[p], self.cnt[p]
+                    self.raw_h.pop(p, None)
+            n_late = len(self.late)
             self.late = [x for x in self.late if x[3] > cut]
+            if len(self.late) != n_late:
+                self.late_h = sum(n * (b - a) / 3600.0 for _, n, a, b in self.late if b > a)
         if self.k * (t - self.t0) > 50:
             f = math.exp(-self.k * (t - self.t0))
             self.s, self.t0 = {p: v * f for p, v in self.s.items()}, t
