@@ -835,3 +835,28 @@ class PurePythonDriveOpsTest(MediumTest):
                 tail = re.split(r"[；;|）)），,]", m.group(3))[0]
                 for flag in re.findall(r"--[a-z][a-z0-9-]*", tail):
                     self.assertIn(flag, known_flags[sub], f"{rel} 中的 `labmon colab {sub}` 使用了不支持的参数 {flag}")
+
+    def test_oauth_opener_for_env_uses_win32_registry_and_isolates_host_env(self) -> None:
+        from labmon import colab_cli as CC
+
+        def _proxies(opener: urllib.request.OpenerDirector) -> dict[str, str]:
+            found = [h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
+            return dict(found[0].proxies) if found else {}
+
+        dirty = {"HTTP_PROXY": "http://host.example:9999", "HTTPS_PROXY": "http://host.example:9999"}
+        with patch.dict(os.environ, dirty, clear=False), \
+             patch.object(urllib.request, "getproxies", side_effect=AssertionError("不应穿透宿主机 getproxies")), \
+             patch.object(CC, "_platform", return_value="win32"), \
+             patch.object(CC, "_proxy_cache", (0, {})), \
+             patch.object(CC, "_proxy_known", False):
+            with patch.object(urllib.request, "getproxies_registry", return_value={}, create=True):
+                self.assertEqual(_proxies(DO._default_opener(env={})), {})
+            CC._proxy_cache = (0, {})
+            socks_only = {"http": "socks4://tunnel.example:1080", "https": "socks4://tunnel.example:1080"}
+            with patch.object(urllib.request, "getproxies_registry", return_value=socks_only, create=True):
+                self.assertEqual(_proxies(DO._default_opener(env={})), {})
+            CC._proxy_cache = (0, {})
+            reg = {"http": "http://reg.example:7890", "https": "http://reg.example:7890"}
+            with patch.object(urllib.request, "getproxies_registry", return_value=reg, create=True):
+                self.assertEqual(_proxies(DO._default_opener(env={})), reg)
+        self.assertEqual(_proxies(DO.oauth_opener_for_env({})), {})

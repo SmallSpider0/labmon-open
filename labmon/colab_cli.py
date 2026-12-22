@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import weakref
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence, Tuple, cast
@@ -724,9 +725,65 @@ def configure_managed_proxy(hosts: Sequence[str]) -> None:
     invalidate_proxy_cache()
 
 
+def _is_socks_proxy_url(url: str) -> bool:
+    return bool(re.match(r"^socks[0-9a-z]*://", url, re.I))
+
+
+def _win_proxy_override() -> str:
+    try:
+        import winreg
+    except ImportError:
+        return ""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            raw, _ = winreg.QueryValueEx(key, "ProxyOverride")
+    except OSError:
+        return ""
+    if not isinstance(raw, str):
+        return ""
+    items = [
+        item.removeprefix("*") if item.startswith("*.") else item
+        for part in raw.split(";")
+        if (item := part.strip()) and item.lower() != "<local>"
+    ]
+    return ",".join(dict.fromkeys(items))
+
+
+def _parse_win_proxy_registry(raw: Mapping[str, Any], override: str = "") -> dict[str, str]:
+    """解析 Windows 注册表代理；拦截 stdlib 误塞进 http/https 的 socks*:// 改映射到 ALL_PROXY。"""
+    low = {k.lower(): str(v).strip() for k, v in raw.items() if isinstance(k, str) and v}
+    result: dict[str, str] = {}
+    socks_url = ""
+    for key, var in (("http", "HTTP_PROXY"), ("https", "HTTPS_PROXY")):
+        val = low.get(key, "")
+        if not val:
+            continue
+        if _is_socks_proxy_url(val):
+            if not socks_url:
+                socks_url = val
+        else:
+            result[var] = val
+    raw_socks = low.get("socks", "")
+    if raw_socks:
+        result["ALL_PROXY"] = raw_socks
+    elif socks_url:
+        result["ALL_PROXY"] = socks_url
+    if result and override:
+        result["NO_PROXY"] = override
+    return result
+
+
+def _platform() -> str:
+    return sys.platform
+
+
 def _system_proxy(*, deadline: float | None = None, clock=time.monotonic) -> dict[str, str]:
     global _proxy_cache, _proxy_known
-    if sys.platform != "darwin":
+    plat = _platform()
+    if plat not in ("darwin", "win32"):
         return {}
     if deadline is not None:
         left = deadline - time.monotonic()
@@ -740,16 +797,32 @@ def _system_proxy(*, deadline: float | None = None, clock=time.monotonic) -> dic
     try:
         now = clock()
         if now >= _proxy_cache[0]:
-            sc_to = 2.0 if deadline is None else min(2.0, deadline - now)
-            if sc_to <= 0:
-                return _proxy_cache[1]
-            try:
-                output = subprocess.check_output(["/usr/sbin/scutil", "--proxy"], timeout=sc_to, text=True,
-                                                 stderr=subprocess.DEVNULL, env={})
-                proxy = parse_proxy(output)
-                _proxy_known = True
-            except (OSError, subprocess.SubprocessError):
-                proxy = _proxy_cache[1]
+            if plat == "darwin":
+                sc_to = 2.0 if deadline is None else min(2.0, deadline - now)
+                if sc_to <= 0:
+                    return _proxy_cache[1]
+                try:
+                    output = subprocess.check_output(["/usr/sbin/scutil", "--proxy"], timeout=sc_to, text=True,
+                                                     stderr=subprocess.DEVNULL, env={})
+                    proxy = parse_proxy(output)
+                    _proxy_known = True
+                except (OSError, subprocess.SubprocessError):
+                    proxy = _proxy_cache[1]
+            else:
+                getter = getattr(urllib.request, "getproxies_registry", None)
+                if callable(getter):
+                    try:
+                        raw = getter()
+                        if isinstance(raw, Mapping):
+                            override = _win_proxy_override() if raw else ""
+                            proxy = _parse_win_proxy_registry(raw, override)
+                            _proxy_known = True
+                        else:
+                            proxy = _proxy_cache[1]
+                    except OSError:
+                        proxy = _proxy_cache[1]
+                else:
+                    proxy = _proxy_cache[1]
             _proxy_cache = (now + PROXY_TTL, proxy)
         return _proxy_cache[1]
     finally:
@@ -762,7 +835,7 @@ def process_env(env: dict[str, str] | None = None, *, deadline: float | None = N
     result = {k: v for k, v in base.items() if k not in _SECRET_ENV_KEYS}
     snapshot = _system_proxy(deadline=deadline)
     if managed or _board_hosts:
-        if sys.platform == "darwin" and (_proxy_known or snapshot):
+        if _platform() in ("darwin", "win32") and (_proxy_known or snapshot):
             for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
                 result.pop(name, None)
                 result.pop(name.lower(), None)

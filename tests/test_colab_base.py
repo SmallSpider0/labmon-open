@@ -61,6 +61,65 @@ class AdapterTest(SmallTest):
         CC._proxy_cache = (0, {})
         self.assertNotIn("HTTPS_PROXY", CC.process_env({}))
 
+    def test_win32_registry_proxy_and_override(self):
+        import sys
+        import types
+        import urllib.request
+
+        class _Key:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        fake_winreg = types.SimpleNamespace(
+            HKEY_CURRENT_USER=1,
+            OpenKey=lambda *_a: _Key(),
+            QueryValueEx=lambda _k, name: ("localhost;*.internal;<local>;127.0.0.1;*.internal", 1) if name == "ProxyOverride" else ("", 1),
+        )
+        reg = {"http": "http://proxy.example:7890", "https": "http://proxy.example:7890"}
+        self.enterContext(mock.patch.object(CC, "_platform", return_value="win32"))
+        self.enterContext(mock.patch.object(CC, "_proxy_cache", (0, {})))
+        self.enterContext(mock.patch.object(CC, "_proxy_known", False))
+        self.enterContext(mock.patch.dict(sys.modules, {"winreg": fake_winreg}))
+        with mock.patch.object(urllib.request, "getproxies_registry", return_value=reg, create=True):
+            env = CC.process_env({"http_proxy": "explicit"}, managed=True, board_hosts=["board.example"])
+        self.assertEqual(env["HTTP_PROXY"], "http://proxy.example:7890")
+        self.assertEqual(env["HTTPS_PROXY"], "http://proxy.example:7890")
+        self.assertNotIn("http_proxy", env)
+        self.assertEqual(env["NO_PROXY"], "localhost,.internal,127.0.0.1,board.example")
+        self.assertEqual(env["no_proxy"], env["NO_PROXY"])
+        self.assertTrue(CC._proxy_known)
+
+    def test_win32_socks_only_and_disable_clears_stale(self):
+        import urllib.request
+
+        socks_reg = {
+            "http": "socks4://tunnel.example:1080",
+            "https": "socks4://tunnel.example:1080",
+            "ftp": "socks4://tunnel.example:1080",
+        }
+        old_env = {"HTTP_PROXY": "http://old.example:80", "https_proxy": "http://old.example:80", "ALL_PROXY": "socks5://old.example:1080"}
+        self.enterContext(mock.patch.object(CC, "_platform", return_value="win32"))
+        self.enterContext(mock.patch.object(CC, "_proxy_cache", (0, {})))
+        self.enterContext(mock.patch.object(CC, "_proxy_known", False))
+        with mock.patch.object(urllib.request, "getproxies_registry", side_effect=[socks_reg, {}], create=True):
+            env1 = CC.process_env(old_env, managed=True)
+            self.assertNotIn("HTTP_PROXY", env1)
+            self.assertNotIn("HTTPS_PROXY", env1)
+            self.assertEqual(env1["ALL_PROXY"], "socks4://tunnel.example:1080")
+            CC._proxy_cache = (0, CC._proxy_cache[1])
+            env2 = CC.process_env(old_env, managed=True)
+            for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+                self.assertNotIn(name, env2)
+        CC._proxy_cache = (0, {})
+        CC._proxy_known = False
+        with mock.patch.object(urllib.request, "getproxies_registry", side_effect=OSError("denied"), create=True):
+            env3 = CC.process_env(old_env, managed=True)
+            self.assertEqual(env3["HTTP_PROXY"], "http://old.example:80")
+            self.assertFalse(CC._proxy_known)
+
     def test_install_python_order(self):
         with mock.patch.object(dist, "wheel", return_value=("demo.whl", b"", "a" * 40)):
             _, script = dist.install_sh("https://board.example", None, True, None)
