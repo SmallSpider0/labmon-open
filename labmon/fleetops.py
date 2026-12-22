@@ -53,6 +53,7 @@ from . import fleetboot as FB
 from . import fleetgrab as FG
 from . import lease as LS
 from . import platform as P
+from . import projects as PJ
 from . import renew as R
 from . import util as UT
 from .config import active_hosts, fmt_time, parse_time
@@ -5253,6 +5254,13 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
             time.time() if t is None else t, to_me, on_adopted=adopted_sids.add,
         )
         r.step(f"{_created(nj)} 创建，{new['id']}" + ("（自用主机）" if conn["mine"] else ""))
+        if old and conn.get("mine"):
+            synced_pids = _sync_mine_compute_host(
+                cfg, old, new["id"], by="平台操作", reason="换节点" if kind == "move" else "换人",
+                now=board_now() if t is None else t,
+            )
+            if synced_pids:
+                r.step(f"已同步更新项目可用算力：{'、'.join(synced_pids)}")
         # 接成自用主机的用 fleetboot.mine 里那一项（与续租同口径）：它带着拉起 worker 用的那份 known_hosts。
         # forget 删掉里面这个 host:port 的旧条目（同一 ssh 与端口开回来时旧容器的密钥还在，accept-new 会拒连），
         # 等 ssh 的那次连接把新密钥记回那份（#109：记进状态目录的话，worker 复用长连接不核对，实验会话裸 ssh 被拒）
@@ -5788,6 +5796,14 @@ def _merge_finalize(
             continue
         dropped_sids.add(sid)
         _drop(hosts, s, {"t": round(t1), "holder": s["holder"]}, oj)
+    if conn.get("mine"):
+        synced_pids: list[str] = []
+        for s, _, _, _ in old_items:
+            for pid in _sync_mine_compute_host(cfg, s, new["id"], by="平台操作", reason="合并多卡", now=t1):
+                if pid not in synced_pids:
+                    synced_pids.append(pid)
+        if synced_pids:
+            r.step(f"已同步更新项目可用算力：{'、'.join(synced_pids)}")
     if fallback_reason:
         r.step(f"合并目标 {target_gpus} 卡因瞬间竞争被截胡，已自动抢回 {conn['gpus']} 张单卡保底（新机 {new['id']}，{_created(nj)} 创建）")
     else:
@@ -8579,6 +8595,34 @@ def _host_edits(now_fn: Callable[[], float]) -> _HostEdits:
     }
 
 
+def _is_same_mine_holder(old: Mapping[str, Any] | None, new_srv: Mapping[str, Any] | None) -> bool:
+    """仅同持有人自用受管机允许自动替换项目可用算力中的旧主机 ID。"""
+    if not old or not new_srv or not old.get("mine") or not new_srv.get("mine"):
+        return False
+    old_h = str(old.get("holder") or "").strip()
+    new_h = str(new_srv.get("holder") or "").strip()
+    return bool(old_h and new_h and old_h.casefold() == new_h.casefold())
+
+
+def _sync_mine_compute_host(
+    cfg: dict, old: Mapping[str, Any] | None, new_id: str | None, *,
+    by: str, reason: str, now: float,
+) -> list[str]:
+    """旧自用受管机确认退役且新机已就绪后，幂等同步项目可用算力范围（异常仅记日志不阻断闭环）。"""
+    nid = str(new_id or "").strip()
+    oid = str((old or {}).get("id") or "").strip()
+    if not old or not old.get("mine") or not oid or not nid or oid == nid:
+        return []
+    new_srv = next((s for s in FB.slots(F.conf() or cfg) if s["id"] == nid), None)
+    if not _is_same_mine_holder(old, new_srv):
+        return []
+    try:
+        return PJ.replace_compute_host(oid, str(cast(dict, new_srv)["id"]), by=by, reason=reason, t=now)
+    except Exception as exc:  # noqa: BLE001 — 同步失败不阻断已完成停旧/登记的平台闭环
+        log(f"同步项目可用算力 {oid} -> {nid} 失败：{type(exc).__name__}: {exc}")
+        return []
+
+
 def _grab_register_new(
     cfg: dict, task: dict[str, Any], plan: dict, nj: dict, ep: dict[str, Any],
     hosts: _HostEdits, to_me: bool, t1: float,
@@ -8913,6 +8957,7 @@ def _retire_recovery_origin(cfg: dict, cli: P.Client, task: dict, now: float, *,
             return False
         LS.need(i18n.notice("recover_policy"))
         _mark_off(hosts or _host_edits(lambda: now), src, ev.row or {"id": jid}, now)
+        _sync_mine_compute_host(current, src, task.get("sid"), by="自动拉起", reason="跨池恢复迁移", now=now)
     return True
 
 
@@ -9262,6 +9307,9 @@ def run_grab(
                 r, cli, cfg, task, old, str(nj["id"]), hosts=hosts, probe=probe, probe_mine=probe_mine,
                 wait_s=wait_s, poll=poll, now_fn=now_fn, ovr=ovr, stop_old_worker=stop_old_worker,
             )
+            synced_pids = _sync_mine_compute_host(cfg, old, new_srv["id"], by="自动抢卡", reason="跨池迁移", now=now_fn())
+            if synced_pids:
+                r.step(f"已同步更新项目可用算力：{'、'.join(synced_pids)}")
 
         done_t = now_fn()
         hit_tag = i18n.notice("grab_hit", tier=plan['tier'], pool=plan['pool']) if len(FG.task_targets(task)) > 1 else ""
@@ -9549,6 +9597,9 @@ def run_grab_resolve(
                 raise P.PlatformError("旧作业仍在运行，已保留登记")
             LS.need("清理旧机登记")
             _mark_off(hosts, _grab_current_source(cfg, task, P.PlatformError), {"id": task["source_job_id"]}, now_fn(), drop=True)
+            synced_pids = _sync_mine_compute_host(cfg, old, att.get("new_sid"), by="自动抢卡", reason="跨池迁移善后", now=now_fn())
+            if synced_pids:
+                r.step(f"已同步更新项目可用算力：{'、'.join(synced_pids)}")
             _, _, up_note = FG.complete_task_and_maybe_upgrade(
                 cfg, task_id, now=now_fn(), done_note="已完成旧机登记清理并闭环",
                 attempt_patch={"old_retired": True}, allow_upgrade=(status == "cleanup_failed"),
@@ -9568,6 +9619,9 @@ def run_grab_resolve(
             err_msg = str(exc)
             FG.update_task(task_id, lambda x: x.update(last_err=err_msg, last_note=err_msg), now=now_fn())
             raise
+        synced_pids = _sync_mine_compute_host(cfg, old, att.get("new_sid"), by="自动抢卡", reason="跨池迁移善后", now=now_fn())
+        if synced_pids:
+            r.step(f"已同步更新项目可用算力：{'、'.join(synced_pids)}")
         _, _, up_note = FG.complete_task_and_maybe_upgrade(
             cfg, task_id, now=now_fn(), done_note="人工善后已停止旧机并清理登记",
             attempt_patch={"old_stopped": True, "old_retired": True}, clear_err=True, allow_upgrade=True,
