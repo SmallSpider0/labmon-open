@@ -1749,7 +1749,7 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
         with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://host.example:9999", "HTTPS_PROXY": "http://host.example:9999"}, clear=False), \
              mock.patch.object(urllib.request, "getproxies", side_effect=AssertionError("不应穿透宿主机 getproxies")), \
              mock.patch.object(DO, "oauth_opener_for_env", side_effect=_spy), \
-             mock.patch.object(CC.sys, "platform", "win32"), \
+             mock.patch.object(CC, "_platform", return_value="win32"), \
              mock.patch.object(CC, "_proxy_cache", (0, {})), \
              mock.patch.object(CC, "_proxy_known", False):
             with mock.patch.object(urllib.request, "getproxies_registry", return_value={}, create=True):

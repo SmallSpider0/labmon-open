@@ -776,9 +776,14 @@ def _parse_win_proxy_registry(raw: Mapping[str, Any], override: str = "") -> dic
     return result
 
 
+def _platform() -> str:
+    return sys.platform
+
+
 def _system_proxy(*, deadline: float | None = None, clock=time.monotonic) -> dict[str, str]:
     global _proxy_cache, _proxy_known
-    if sys.platform not in ("darwin", "win32"):
+    plat = _platform()
+    if plat not in ("darwin", "win32"):
         return {}
     if deadline is not None:
         left = deadline - time.monotonic()
@@ -792,7 +797,7 @@ def _system_proxy(*, deadline: float | None = None, clock=time.monotonic) -> dic
     try:
         now = clock()
         if now >= _proxy_cache[0]:
-            if sys.platform == "darwin":
+            if plat == "darwin":
                 sc_to = 2.0 if deadline is None else min(2.0, deadline - now)
                 if sc_to <= 0:
                     return _proxy_cache[1]
@@ -830,7 +835,7 @@ def process_env(env: dict[str, str] | None = None, *, deadline: float | None = N
     result = {k: v for k, v in base.items() if k not in _SECRET_ENV_KEYS}
     snapshot = _system_proxy(deadline=deadline)
     if managed or _board_hosts:
-        if sys.platform in ("darwin", "win32") and (_proxy_known or snapshot):
+        if _platform() in ("darwin", "win32") and (_proxy_known or snapshot):
             for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
                 result.pop(name, None)
                 result.pop(name.lower(), None)

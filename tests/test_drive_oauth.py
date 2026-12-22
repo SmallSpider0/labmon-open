@@ -846,7 +846,7 @@ class PurePythonDriveOpsTest(MediumTest):
         dirty = {"HTTP_PROXY": "http://host.example:9999", "HTTPS_PROXY": "http://host.example:9999"}
         with patch.dict(os.environ, dirty, clear=False), \
              patch.object(urllib.request, "getproxies", side_effect=AssertionError("不应穿透宿主机 getproxies")), \
-             patch.object(CC.sys, "platform", "win32"), \
+             patch.object(CC, "_platform", return_value="win32"), \
              patch.object(CC, "_proxy_cache", (0, {})), \
              patch.object(CC, "_proxy_known", False):
             with patch.object(urllib.request, "getproxies_registry", return_value={}, create=True):

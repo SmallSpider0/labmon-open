@@ -79,7 +79,7 @@ class AdapterTest(SmallTest):
             QueryValueEx=lambda _k, name: ("localhost;*.internal;<local>;127.0.0.1;*.internal", 1) if name == "ProxyOverride" else ("", 1),
         )
         reg = {"http": "http://proxy.example:7890", "https": "http://proxy.example:7890"}
-        self.enterContext(mock.patch.object(CC.sys, "platform", "win32"))
+        self.enterContext(mock.patch.object(CC, "_platform", return_value="win32"))
         self.enterContext(mock.patch.object(CC, "_proxy_cache", (0, {})))
         self.enterContext(mock.patch.object(CC, "_proxy_known", False))
         self.enterContext(mock.patch.dict(sys.modules, {"winreg": fake_winreg}))
@@ -101,7 +101,7 @@ class AdapterTest(SmallTest):
             "ftp": "socks4://tunnel.example:1080",
         }
         old_env = {"HTTP_PROXY": "http://old.example:80", "https_proxy": "http://old.example:80", "ALL_PROXY": "socks5://old.example:1080"}
-        self.enterContext(mock.patch.object(CC.sys, "platform", "win32"))
+        self.enterContext(mock.patch.object(CC, "_platform", return_value="win32"))
         self.enterContext(mock.patch.object(CC, "_proxy_cache", (0, {})))
         self.enterContext(mock.patch.object(CC, "_proxy_known", False))
         with mock.patch.object(urllib.request, "getproxies_registry", side_effect=[socks_reg, {}], create=True):
