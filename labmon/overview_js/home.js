@@ -2597,12 +2597,34 @@ const tkMore = (k, f, cols, what, link = "") => !f.hid ? "" : `<tr class="m-empt
 const isCpuOcc = x => !x.g || !x.g.length;
 const OCC_PLAN_STEPS_H = [36, 84, 168];
 let TLH = null, TL_POOL = "";
-let OCC_FULL = {occ: null, days: 0, gen: null, inflight: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null, planComplete: false, person_colors: null};
+let OCC_FULL = {occ: null, days: 0, gen: null, dataGen: null, lastAt: 0, inflight: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null, planComplete: false, person_colors: null};
 let OCC_PLAN = {
   chunks: [], untilH: 0, until: 0, more: false, end: null, gen: null, dataGen: null,
+  lastAt: 0, lastView: null, syncingGen: null,
   inflightH: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null,
   merged: null, mergedBase: null, mergedKey: "", person_colors: null,
 };
+function occClearPlanState({keepLastView = false, bumpReq = true} = {}) {
+  if (bumpReq) OCC_PLAN.req++;
+  OCC_PLAN.chunks = [];
+  OCC_PLAN.untilH = 0;
+  OCC_PLAN.until = 0;
+  OCC_PLAN.more = false;
+  OCC_PLAN.end = null;
+  OCC_PLAN.gen = null;
+  OCC_PLAN.dataGen = null;
+  OCC_PLAN.syncingGen = null;
+  OCC_PLAN.inflightH = 0;
+  OCC_PLAN.reqGen = null;
+  OCC_PLAN.prom = null;
+  OCC_PLAN.err = null;
+  OCC_PLAN.errGen = null;
+  OCC_PLAN.merged = null;
+  OCC_PLAN.mergedBase = null;
+  OCC_PLAN.mergedKey = "";
+  OCC_PLAN.person_colors = null;
+  if (!keepLastView) OCC_PLAN.lastView = null;
+}
 function occNeedDays() {
   const base = D.occ_days;
   if (base == null || base >= 7) return base || 7;
@@ -2619,16 +2641,51 @@ function occBasePlanHours() {
   if (pu == null || gen == null) return Infinity;
   return Math.max(1, Math.round((pu - gen) / 3600));
 }
+function occFullMatchesGen(gen = D.generated) {
+  if (!OCC_FULL.occ) return false;
+  if (OCC_FULL.dataGen != null) {
+    if (OCC_FULL.dataGen === gen || OCC_FULL.gen === gen) return true;
+    const dg = finiteNum(OCC_FULL.dataGen), tg = finiteNum(gen);
+    return dg != null && tg != null && dg > tg;
+  }
+  return OCC_FULL.gen === gen;
+}
+function occPlanAligned(srcGen) {
+  if (!OCC_PLAN.chunks.length) return false;
+  if (OCC_PLAN.dataGen != null && srcGen != null) return OCC_PLAN.dataGen === srcGen;
+  // 兼容未显式填写 dataGen 的历史注入态
+  return OCC_PLAN.dataGen == null && OCC_PLAN.gen === srcGen;
+}
 function occUsingFull() {
   const base = D.occ_days;
-  return base != null && base < 7 && !!OCC_FULL.occ && OCC_FULL.days > base
-    && (OCC_FULL.gen === D.generated || occNeedDays() > base);
+  if (base == null || base >= 7 || !OCC_FULL.occ) return false;
+  if (!(OCC_FULL.days > base || OCC_FULL.planComplete)) return false;
+  if (occFullMatchesGen(D.generated)) return true;
+  if (occNeedDays() > base && OCC_FULL.days > base) return true;
+  if (OCC_FULL.planComplete && occNeedPlanH() > occBasePlanHours()) return true;
+  return false;
+}
+function occCurrentBase() {
+  if (occUsingFull()) {
+    return {
+      occ: OCC_FULL.occ,
+      gen: OCC_FULL.dataGen ?? OCC_FULL.gen ?? null,
+      fromFull: true,
+      planComplete: !!OCC_FULL.planComplete,
+    };
+  }
+  return {
+    occ: D.occ || {},
+    gen: D.generated ?? null,
+    fromFull: false,
+    planComplete: false,
+  };
 }
 function occCoveredPlanH() {
   const baseH = occBasePlanHours();
   if (!Number.isFinite(baseH)) return Infinity;
-  if (OCC_FULL.occ && OCC_FULL.planComplete && (OCC_FULL.gen === D.generated || occUsingFull())) return Infinity;
-  if (OCC_PLAN.gen === D.generated && OCC_PLAN.untilH > baseH) {
+  if (OCC_FULL.occ && OCC_FULL.planComplete && occFullMatchesGen(D.generated)) return Infinity;
+  if (occPlanAligned(D.generated) && OCC_PLAN.untilH > baseH) {
     return OCC_PLAN.more ? OCC_PLAN.untilH : Infinity;
   }
   return baseH;
@@ -2666,9 +2723,12 @@ function occNeedPlanH(range = null) {
   if (!step || (planEnd != null && now + step * 3600 >= planEnd)) return Infinity;
   return step;
 }
-function occMergePlan(baseOcc) {
+function occMergePlan(baseOcc, baseGen = null) {
   if (!OCC_PLAN.chunks.length) return baseOcc;
-  const mKey = `${OCC_PLAN.gen}|${OCC_PLAN.chunks.length}|${OCC_PLAN.until}`;
+  const effBaseGen = baseGen ?? D.generated ?? null;
+  // 兜底防御：严禁把不同 generated 代次的 baseOcc 与未来分段拼接
+  if (OCC_PLAN.dataGen != null && effBaseGen != null && OCC_PLAN.dataGen !== effBaseGen) return baseOcc;
+  const mKey = `${OCC_PLAN.dataGen ?? OCC_PLAN.gen}|${effBaseGen}|${OCC_PLAN.chunks.length}|${OCC_PLAN.until}`;
   if (OCC_PLAN.merged && OCC_PLAN.mergedBase === baseOcc && OCC_PLAN.mergedKey === mKey) return OCC_PLAN.merged;
   let minFrom = Infinity, maxUntil = -Infinity;
   for (const ch of OCC_PLAN.chunks) {
@@ -2682,7 +2742,7 @@ function occMergePlan(baseOcc) {
     const baseList = baseOcc[hid] || [];
     const kept = [];
     for (const x of baseList) {
-      // 跨代次刷新期间，baseOcc 中落入已有分段 [minFrom, maxUntil) 的普通 plan 条也会与旧分段重叠，统一跳过避免双份分道抖动
+      // 同代次下 baseOcc 中落入已有分段 [minFrom, maxUntil) 的 plan 条（含首屏 pinned 保底）跳过，避免双份
       if (x && x.st === "plan" && typeof x.t0 === "number" && x.t0 >= minFrom && x.t0 < maxUntil) continue;
       kept.push(x);
     }
@@ -2698,15 +2758,80 @@ function occMergePlan(baseOcc) {
   return out;
 }
 function occSource() {
-  let src = D.occ || {};
-  if (occUsingFull()) {
-    src = OCC_FULL.occ;
-    if (OCC_FULL.planComplete) return src;
+  const base = occCurrentBase();
+  if (base.fromFull && base.planComplete) return base.occ;
+  if (occPlanAligned(base.gen)) {
+    const merged = occMergePlan(base.occ, base.gen);
+    if (merged && OCC_PLAN.dataGen != null) {
+      const lv = OCC_PLAN.lastView;
+      if (!lv || lv.occ !== merged || lv.gen !== OCC_PLAN.dataGen || lv.untilH !== OCC_PLAN.untilH) {
+        OCC_PLAN.lastView = {occ: merged, gen: OCC_PLAN.dataGen, untilH: OCC_PLAN.untilH, until: OCC_PLAN.until, more: OCC_PLAN.more};
+      }
+    }
+    return merged;
   }
-  if (OCC_PLAN.chunks.length && (OCC_PLAN.gen === D.generated || occNeedPlanH() > occBasePlanHours())) {
-    return occMergePlan(src);
+  // 跨代次刷新或失败期间绝不混拼两代：若当前视窗需要更远未来且存在完整旧视图，则保留完整旧视图
+  if (occNeedPlanH() > occBasePlanHours() && OCC_PLAN.lastView?.occ && !base.fromFull) {
+    return OCC_PLAN.lastView.occ;
   }
-  return src;
+  return base.occ;
+}
+function occDisplayedGen() {
+  const base = occCurrentBase();
+  if (base.fromFull && base.planComplete) return base.gen;
+  if (occPlanAligned(base.gen)) return OCC_PLAN.dataGen ?? OCC_PLAN.gen ?? base.gen;
+  if (occNeedPlanH() > occBasePlanHours() && OCC_PLAN.lastView?.occ && !base.fromFull) {
+    return OCC_PLAN.lastView.gen ?? null;
+  }
+  return base.gen;
+}
+function occStaleAgeText(oldGen) {
+  const oGen = finiteNum(oldGen);
+  if (oGen == null) return "";
+  const dGen = finiteNum(D.generated);
+  if (dGen != null && dGen > oGen) {
+    return t("member.home_tl_stale_age", {age: dur(dGen - oGen), ts: tsNear(oGen)});
+  }
+  return t("member.home_tl_stale_at", {ts: tsNear(oGen)});
+}
+function occStatusHint() {
+  const baseDays = D.occ_days || 7;
+  const needDays = occNeedDays();
+  const needHist = needDays > baseDays;
+  const needFar = occNeedPlanH() > occBasePlanHours();
+  const fullPending = OCC_FULL.inflight > 0;
+  const planPending = OCC_PLAN.inflightH > 0;
+  const dispGen = occDisplayedGen();
+  const showingStale = dispGen != null && D.generated != null && dispGen !== D.generated;
+  if (fullPending && needHist && !OCC_FULL.occ) {
+    return `<span class="sm mut">${esc(t("member.home_tl_loading_7d"))}</span>`;
+  }
+  const syncingNew = (planPending && OCC_PLAN.syncingGen != null)
+    || (planPending && showingStale)
+    || (fullPending && OCC_FULL.planComplete && needFar && showingStale);
+  if (syncingNew) {
+    return `<span class="sm mut">${esc(t("member.home_tl_syncing_plan"))}</span>`;
+  }
+  if (planPending && !OCC_PLAN.chunks.length && !OCC_PLAN.lastView && !(OCC_FULL.occ && OCC_FULL.planComplete)) {
+    return `<span class="sm mut">${esc(t("member.home_tl_loading_plan"))}</span>`;
+  }
+  if (OCC_FULL.err && needHist && (!OCC_FULL.occ || OCC_FULL.days < needDays)) {
+    return `<span class="sm mut">${esc(t("member.home_tl_err_7d"))}</span>`;
+  }
+  const planFailed = needFar && (
+    (OCC_PLAN.err && occNeedPlanH() > occCoveredPlanH())
+    || (OCC_FULL.err && OCC_FULL.planComplete && !occFullMatchesGen(D.generated))
+  );
+  if (planFailed) {
+    const staleTxt = occStaleAgeText(dispGen);
+    const msg = staleTxt ? t("member.home_tl_err_plan_stale", {stale: staleTxt}) : t("member.home_tl_err_plan");
+    return `<span class="sm mut">${esc(msg)}</span>`;
+  }
+  if (showingStale && (needFar || needHist)) {
+    const staleTxt = occStaleAgeText(dispGen);
+    if (staleTxt) return `<span class="sm mut">${esc(staleTxt)}</span>`;
+  }
+  return "";
 }
 const occOf = hid => occSource()[hid] || [];
 function loadOverviewOcc(days = 7, {force = false} = {}) {
@@ -2725,35 +2850,40 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
       const res = await etagFetch(`api/overview/occ.json?days=${reqDays}`, key, {retry: true});
       if (seq !== OCC_FULL.req) return false;
       if (res.notModified) {
+        if (!OCC_FULL.occ || OCC_FULL.days < reqDays) {
+          etagClear(key);
+          OCC_FULL.err = t("member.home_tl_err_304_empty");
+          OCC_FULL.errGen = gen;
+          return false;
+        }
         OCC_FULL.gen = gen;
+        OCC_FULL.lastAt = Date.now();
         OCC_FULL.err = null;
         OCC_FULL.errGen = null;
         return hadHint;
       }
-      OCC_FULL.occ = res.body?.occ || {};
-      OCC_FULL.person_colors = res.body?.person_colors || null;
-      OCC_FULL.days = res.body?.days || reqDays;
-      OCC_FULL.planComplete = res.body?.plan_more === false;
-      OCC_FULL.gen = gen;
+      const body = res.body || {};
+      const hasRespGen = body.generated != null;
+      const respGen = hasRespGen ? body.generated : null;
+      const respNum = finiteNum(respGen), dNum = finiteNum(gen);
+      // 异常回退防护：服务端返回比当前 D.generated 更老的快照时，绝不覆写较新缓存或伪造成当前代次
+      if (respNum != null && dNum != null && respNum < dNum) {
+        OCC_FULL.err = t("member.home_tl_err_plan_gen");
+        OCC_FULL.errGen = gen;
+        return false;
+      }
+      OCC_FULL.occ = body.occ || {};
+      OCC_FULL.person_colors = body.person_colors || null;
+      OCC_FULL.days = body.days || reqDays;
+      OCC_FULL.planComplete = body.plan_more === false;
+      OCC_FULL.dataGen = respGen;
+      OCC_FULL.gen = hasRespGen ? respGen : gen;
+      OCC_FULL.lastAt = Date.now();
       OCC_FULL.err = null;
       OCC_FULL.errGen = null;
       if (OCC_FULL.planComplete) {
         // 完整快照已覆盖全量未来推演：清空旧分段并递增 req，作废在途 OCC_PLAN 避免回写污染
-        OCC_PLAN.req++;
-        OCC_PLAN.chunks = [];
-        OCC_PLAN.untilH = 0;
-        OCC_PLAN.until = 0;
-        OCC_PLAN.more = false;
-        OCC_PLAN.gen = null;
-        OCC_PLAN.dataGen = null;
-        OCC_PLAN.inflightH = 0;
-        OCC_PLAN.reqGen = null;
-        OCC_PLAN.prom = null;
-        OCC_PLAN.err = null;
-        OCC_PLAN.errGen = null;
-        OCC_PLAN.merged = null;
-        OCC_PLAN.mergedBase = null;
-        OCC_PLAN.mergedKey = "";
+        occClearPlanState({keepLastView: false, bumpReq: true});
       } else {
         OCC_PLAN.merged = null;
       }
@@ -2777,7 +2907,8 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
   const reqH = Number.isFinite(targetH) ? Math.max(baseH + 1, Math.ceil(targetH)) : Infinity;
   const gen = D.generated;
   if (!force && OCC_PLAN.prom && OCC_PLAN.inflightH >= reqH && OCC_PLAN.reqGen === gen) return OCC_PLAN.prom;
-  const sameGen = OCC_PLAN.gen === gen && OCC_PLAN.chunks.length > 0 && OCC_PLAN.untilH > baseH;
+  const base = occCurrentBase();
+  const sameGen = occPlanAligned(base.gen) && OCC_PLAN.untilH > baseH;
   const fromH = sameGen ? OCC_PLAN.untilH : baseH;
   if (sameGen && fromH >= reqH) return Promise.resolve(false);
   const mkQs = (fh, uh) => Number.isFinite(uh)
@@ -2785,56 +2916,91 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
     : `plan_only=1&plan_from_h=${fh}`;
   const qs = mkQs(fromH, reqH);
   const key = `occ-plan:${fromH}:${Number.isFinite(reqH) ? reqH : "all"}`;
-  if (!sameGen) etagClear(key);
+  if (!sameGen || fromH >= OCC_PLAN.untilH) etagClear(key);
   const seq = ++OCC_PLAN.req;
-  const hadHint = !OCC_PLAN.chunks.length || !!OCC_PLAN.err;
+  const expectedGen = sameGen ? (OCC_PLAN.dataGen ?? base.gen) : base.gen;
+  const needDays = Math.max(1, Math.min(7, Math.ceil(occNeedDays() || D.occ_days || 2)));
   OCC_PLAN.inflightH = reqH;
   OCC_PLAN.reqGen = gen;
+  OCC_PLAN.syncingGen = null;
+  const syncWholeSnapshot = async driftGen => {
+    OCC_PLAN.syncingGen = driftGen ?? null;
+    if (TLH) drawTimeline();
+    const fullDays = Math.max(needDays, OCC_FULL.occ && OCC_FULL.planComplete ? OCC_FULL.days : 0);
+    const fullOk = await loadOverviewOcc(fullDays, {force: true});
+    if (seq !== OCC_PLAN.req) return fullOk;
+    // 未获得覆盖全量的原子快照（失败/异常 304/回退/仍未全量）：保留完整旧视窗，不推进覆盖范围
+    OCC_PLAN.err = OCC_FULL.err || t("member.home_tl_err_plan_gen");
+    OCC_PLAN.errGen = gen;
+    return false;
+  };
   const p = (async () => {
     try {
       const res = await etagFetch(`api/overview/occ.json?${qs}`, key, {retry: true});
       if (seq !== OCC_PLAN.req) return false;
       if (res.notModified) {
-        // 若当前尚未推进至 reqH（含异常空缓存 304），仍推进 untilH 避免 drawTimeline 立刻重拉并卡住加载提示
-        if (OCC_PLAN.untilH < reqH) {
-          OCC_PLAN.untilH = reqH;
-          if (!Number.isFinite(reqH)) OCC_PLAN.more = false;
-          else if (!OCC_PLAN.chunks.length) OCC_PLAN.more = true;
+        // 仅在已有同代次真实覆盖数据时才视作有效 304；异常空缓存绝不提前推进 untilH 或伪造覆盖范围
+        if (sameGen && OCC_PLAN.chunks.length > 0 && OCC_PLAN.untilH >= reqH && OCC_PLAN.dataGen === gen) {
+          const hadErr = !!OCC_PLAN.err;
+          OCC_PLAN.err = null;
+          OCC_PLAN.errGen = null;
+          OCC_PLAN.lastAt = Date.now();
+          return hadErr;
         }
-        OCC_PLAN.gen = gen;
-        OCC_PLAN.err = null;
-        OCC_PLAN.errGen = null;
-        return hadHint;
+        etagClear(key);
+        OCC_PLAN.err = t("member.home_tl_err_304_empty");
+        OCC_PLAN.errGen = gen;
+        return true;
       }
-      let body = res.body || {};
-      let effFromH = fromH;
-      let appendMode = sameGen;
+      const body = res.body || {};
       const respGen = body.generated ?? null;
-      // 跨代次防护：增量续拉若服务端快照已推进，绝不将新代次后段拼到旧代次前段，直接从 baseH 重拉单一完整代次
-      if (appendMode && respGen != null && OCC_PLAN.dataGen != null && respGen !== OCC_PLAN.dataGen) {
-        const fullKey = `occ-plan:${baseH}:${Number.isFinite(reqH) ? reqH : "all"}`;
-        etagClear(fullKey);
-        const r2 = await etagFetch(`api/overview/occ.json?${mkQs(baseH, reqH)}`, fullKey, {retry: true});
-        if (seq !== OCC_PLAN.req) return false;
-        body = r2.body || {};
-        effFromH = baseH;
-        appendMode = false;
+      // 严格校验响应 generated：无论首次拉取还是续拉，缺代次或代次不一致一律禁止与旧视图拼接
+      if (expectedGen != null && respGen == null) {
+        OCC_PLAN.err = t("member.home_tl_err_plan_gen");
+        OCC_PLAN.errGen = gen;
+        return false;
       }
-      const effGen = body.generated ?? respGen ?? gen;
-      const chunkFrom = finiteNum(body.plan_from) ?? ((finiteNum(effGen) ?? finiteNum(D.generated) ?? 0) + effFromH * 3600);
-      const chunkUntil = finiteNum(body.plan_until) ?? Infinity;
+      if (expectedGen != null && respGen !== expectedGen) {
+        return await syncWholeSnapshot(respGen);
+      }
+      const effGen = respGen ?? expectedGen;
+      const effGenNum = finiteNum(effGen);
+      const chunkFrom = finiteNum(body.plan_from) ?? ((effGenNum ?? finiteNum(D.generated) ?? 0) + fromH * 3600);
+      const baseUntil = !base.fromFull ? finiteNum(D.occ_plan_until) : null;
+      // 缺口防护：若返回分段起点与已有上界之间存在 >1s 缺口，不拼接也不推进覆盖范围，改为整视窗重拉
+      if ((sameGen && Number.isFinite(OCC_PLAN.until) && chunkFrom > OCC_PLAN.until + 1)
+          || (!sameGen && baseUntil != null && chunkFrom > baseUntil + 1)) {
+        return await syncWholeSnapshot(respGen);
+      }
+      const hasMore = !!body.plan_more;
+      const chunkUntil = finiteNum(body.plan_until) ?? (hasMore ? NaN : Infinity);
+      if (hasMore && !Number.isFinite(chunkUntil)) {
+        OCC_PLAN.err = t("member.home_tl_err_plan_gen");
+        OCC_PLAN.errGen = gen;
+        return false;
+      }
+      const nextUntilH = hasMore
+        ? (effGenNum != null ? Math.floor((chunkUntil - effGenNum) / 3600) : reqH)
+        : Infinity;
+      if (hasMore && nextUntilH <= fromH) {
+        OCC_PLAN.err = t("member.home_tl_err_plan_gen");
+        OCC_PLAN.errGen = gen;
+        return false;
+      }
       const chunk = {from: chunkFrom, until: chunkUntil, occ: body.occ || {}};
-      OCC_PLAN.chunks = appendMode ? [...OCC_PLAN.chunks, chunk] : [chunk];
-      OCC_PLAN.person_colors = appendMode
+      OCC_PLAN.chunks = sameGen ? [...OCC_PLAN.chunks, chunk] : [chunk];
+      OCC_PLAN.person_colors = sameGen
         ? {...(OCC_PLAN.person_colors || {}), ...(body.person_colors || {})}
         : (body.person_colors || null);
-      OCC_PLAN.more = !!body.plan_more;
-      OCC_PLAN.untilH = OCC_PLAN.more && Number.isFinite(reqH) ? reqH : Infinity;
-      OCC_PLAN.until = OCC_PLAN.more ? chunkUntil : Infinity;
+      OCC_PLAN.more = hasMore;
+      OCC_PLAN.untilH = nextUntilH;
+      OCC_PLAN.until = hasMore ? chunkUntil : Infinity;
       const pe = finiteNum(body.plan_end);
-      if (pe != null) OCC_PLAN.end = pe;
-      OCC_PLAN.gen = gen;
+      OCC_PLAN.end = pe != null ? pe : (sameGen ? OCC_PLAN.end : null);
+      OCC_PLAN.gen = effGen;
       OCC_PLAN.dataGen = effGen;
+      OCC_PLAN.lastAt = Date.now();
+      OCC_PLAN.syncingGen = null;
       OCC_PLAN.err = null;
       OCC_PLAN.errGen = null;
       OCC_PLAN.merged = null;
@@ -2846,7 +3012,11 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
       }
       return false;
     } finally {
-      if (seq === OCC_PLAN.req) { OCC_PLAN.inflightH = 0; OCC_PLAN.prom = null; }
+      if (seq === OCC_PLAN.req) {
+        OCC_PLAN.inflightH = 0;
+        OCC_PLAN.prom = null;
+        OCC_PLAN.syncingGen = null;
+      }
     }
   })();
   OCC_PLAN.prom = p;
@@ -2856,20 +3026,23 @@ function ensureOverviewOcc(range = null) {
   if (!LIVE || !TLH) return;     // 拖着往前或往后看超出首屏覆盖窗时立刻按需拉取（#650/#1253），不等松手
   const gen = D.generated;
   const base = D.occ_days;
+  const baseH = occBasePlanHours();
+  const needH = Number.isFinite(baseH) ? occNeedPlanH(range) : baseH;
+  const needFar = Number.isFinite(baseH) && needH > baseH;
   if (base != null && base < 7) {
     const need = occNeedDays();
-    if (need > base
-        && !(OCC_FULL.occ && OCC_FULL.days >= need && OCC_FULL.gen === gen)
+    const refreshFullComplete = !!(OCC_FULL.occ && OCC_FULL.planComplete && (needFar || need > base) && !occFullMatchesGen(gen));
+    const wantDays = refreshFullComplete ? Math.max(need, OCC_FULL.days) : need;
+    if ((need > base || refreshFullComplete)
+        && !(OCC_FULL.occ && OCC_FULL.days >= wantDays && occFullMatchesGen(gen))
         && !(OCC_FULL.err && OCC_FULL.errGen === gen)
-        && !(OCC_FULL.prom && OCC_FULL.inflight >= need && OCC_FULL.reqGen === gen)) {
-      loadOverviewOcc(need).then(changed => {
+        && !(OCC_FULL.prom && OCC_FULL.inflight >= wantDays && OCC_FULL.reqGen === gen)) {
+      loadOverviewOcc(wantDays).then(changed => {
         if ((changed || OCC_FULL.err) && TLH) drawTimeline();     // 拖着时也马上画上（#650）
       });
     }
   }
-  const baseH = occBasePlanHours();
-  if (Number.isFinite(baseH)) {
-    const needH = occNeedPlanH(range);
+  if (Number.isFinite(baseH) && !(OCC_FULL.occ && OCC_FULL.planComplete)) {
     if (needH > occCoveredPlanH()
         && !(OCC_PLAN.err && OCC_PLAN.errGen === gen)
         && !(OCC_PLAN.prom && OCC_PLAN.inflightH >= needH && OCC_PLAN.reqGen === gen)) {
@@ -3117,10 +3290,7 @@ function drawTimeline() {
         : `<button type="button" class="lnk sm" data-tlidle aria-pressed="false">${esc(t("member.home_tl_idle_hide_btn", {n: idleCount}))}</button>`)
       : TLH.showHost && canHideIdle && hideIdle && hiddenIdle > 0
       ? `<span class="sm mut">${esc(t("member.home_tl_idle_hidden_note", {n: hiddenIdle}))}</span>` : "";
-    const occHint = OCC_FULL.inflight > 0 && !OCC_FULL.occ ? `<span class="sm mut">${esc(t("member.home_tl_loading_7d"))}</span>`
-      : OCC_PLAN.inflightH > 0 && !OCC_PLAN.chunks.length && !(OCC_FULL.occ && OCC_FULL.planComplete) ? `<span class="sm mut">${esc(t("member.home_tl_loading_plan"))}</span>`
-      : OCC_FULL.err && !OCC_FULL.occ && occNeedDays() > (D.occ_days || 7) ? `<span class="sm mut">${esc(t("member.home_tl_err_7d"))}</span>`
-      : OCC_PLAN.err && occNeedPlanH() > occCoveredPlanH() ? `<span class="sm mut">${esc(t("member.home_tl_err_plan"))}</span>` : "";
+    const occHint = occStatusHint();
     const h = pflt + idleBtn + occHint;
     if (ctl._tlh !== h) ctl.innerHTML = ctl._tlh = h;     // 拖着时每帧都画：没变不写
   }

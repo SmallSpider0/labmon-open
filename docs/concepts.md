@@ -124,7 +124,7 @@
 | 112 | 依赖链空等唤醒 | `depchain.dep_chain_wakes`（`_host_allows_project`、`_pool_maps`；`overview` 每轮调） |
 | 113 | 工作台在跑任务预计结束 | `etaOf`（overview_js/home.js） |
 | 114 | 超时任务剩余时长兜底估计 | `worker.pure.overrun_left`（`OVER_FRAC`、`OVER_MIN_S`，worker `run_end` 与看板 `collect._job_times` / `_segment_eta` 共用） |
-| 115 | 各卡与纯 CPU 占用时间线归并及视窗流式加载 | `overview._keep_usage`、`overview.occupancy`、`overview._pool_occupancy`、`pool.timeline_plan`、`users._overview_occ`、`users.clean_occ`、`users.view_occ`；前端 `OCC_FULL` / `OCC_PLAN` / `occSource` / `loadOverviewOcc` / `loadOverviewOccPlan` / `ensureOverviewOcc`（overview_js/home.js） |
+| 115 | 各卡与纯 CPU 占用时间线归并及视窗流式加载 | `overview._keep_usage`、`overview.occupancy`、`overview._pool_occupancy`、`pool.timeline_plan`、`users._overview_occ`、`users.clean_occ`、`users.view_occ`；前端 `OCC_FULL` / `OCC_PLAN` / `occClearPlanState` / `occFullMatchesGen` / `occPlanAligned` / `occCurrentBase` / `occSource` / `occDisplayedGen` / `occStaleAgeText` / `occStatusHint` / `loadOverviewOcc` / `loadOverviewOccPlan` / `ensureOverviewOcc`（overview_js/home.js） |
 | 116 | 工作台用量记录查询与独立机历史转送索引 | `store.keep_usage` / `query_usage` / `has_usage` / `drop_usage_rows` / `usage_index` / `usage_index_drop` / `usage_rows_by_id`；`overview._hist_payload` 与 `worker_history.resource_history`（`_hist_pick`、`_hist_add`、`_hist_prune`、`HIST_ROW_KEYS`）；`collect._attempts` |
 | 117 | 等待原因结构化字段 | `worker.queue.check_needs` / `need_mounts` / `local_need` / `local_deps`、`Worker.missing` / `scan_local`、`renew.loss_of` |
 | 118 | 容量单位常量 | `worker.pure.GIB`（`config.GIB` 与 worker 共用）；页面 `GIB`（common.js） |
@@ -429,7 +429,7 @@
 112. **依赖链空等唤醒**：上游推演卡在依赖（`stuck_dep`）致下游空等且集群存在项目可用空闲机时，发 `dep_blocked:` 仅唤醒实验会话，建议拆分至共享清单（池或同盘域 `domain`）由空闲机认领。
 113. **工作台在跑任务预计结束**：按「项目看板进度估算 → plan run 条 → worker 队列 `dur` → 清单估时」顺序回退取值。
 114. **超时任务剩余时长兜底估计**：超估时或无有效进度时按「已用 × 20%，至少 10 分钟」兜底，worker `run_end` 与看板 `collect` 共用 `overrun_left`。
-115. **各卡与纯 CPU 占用时间线归并及视窗流式加载**：合并本机历史用量、实时 `status.running`、`status.plan` 排队预测与算力池共享清单全量预计块（`overview._pool_occupancy`、`pool.timeline_plan` 取消 120 条硬上限，输出推演视界内全部有效时段；共享积压推演输出目标机物理卡号直接落入对应主机卡行或 `CPU` 行，仅缺目标或卡号时兜底进池待领行），经 `users._overview_occ` / `users.clean_occ` 统一可见性与脱敏；HTTP 首屏轻量视图按未来 12 小时视窗 + 等待表首屏保底（`pinned`）下发并附 `occ_plan_until`/`occ_plan_more`/`occ_plan_end`，更远未来经 `/api/overview/occ.json?plan_only=1&plan_from_h=...&plan_until_h=...` 按严格互斥整小时视窗流式拉取并在前端 `OCC_PLAN` 合并缓存（零条数天花板）。总览与主机页在卡行下动态追加纯 CPU 行，项目页缺省仅取 GPU 占卡。
+115. **各卡与纯 CPU 占用时间线归并及视窗流式加载**：合并本机历史用量、实时 `status.running`、`status.plan` 排队预测与算力池共享清单全量预计块（`overview._pool_occupancy`、`pool.timeline_plan` 取消 120 条硬上限，输出推演视界内全部有效时段；共享积压推演输出目标机物理卡号直接落入对应主机卡行或 `CPU` 行，仅缺目标或卡号时兜底进池待领行），经 `users._overview_occ` / `users.clean_occ` 统一可见性与脱敏；HTTP 首屏轻量视图按未来 12 小时视窗 + 等待表首屏保底（`pinned`）下发并附 `occ_plan_until`/`occ_plan_more`/`occ_plan_end`，更远未来经 `/api/overview/occ.json?plan_only=1&plan_from_h=...&plan_until_h=...` 按严格互斥整小时视窗流式拉取并在前端 `OCC_PLAN` 合并缓存（零条数天花板）。前端严格校验 `generated` 代次一致性与分段连续性，绝不跨代次拼接或提前推进覆盖范围；遇代次推进或缺口时保留完整旧视窗并重拉同代次全量快照原子切换，失败时继续展示旧视窗并标明计划时间/年龄。总览与主机页在卡行下动态追加纯 CPU 行，项目页缺省仅取 GPU 占卡。
 116. **工作台用量记录查询与独立机历史转送索引**：统一读写内置 SQLite `usage` 表（保留 30 天）；独立机历史转送在表上维护增量索引 `usage_index`，只扫新增行并按保留期定期淘汰，结果与全扫严格等价。
 117. **等待原因结构化字段**：`miss` 标记放行前缺少且无法补齐的文件。`worker.queue.local_need` 按真实路径匹配最深的本地临时目录或共享挂载点，同根按共享盘处理，`local_deps` 只汇总现有本地文件及其补法。`renew.loss_of` 读取 `local.jobs` 的 `heal` 和 `how` 判断续租风险。
 118. **容量单位常量**：全仓统一 `GIB = 2**30`（GiB），用于磁盘、内存与挂载点换算。
