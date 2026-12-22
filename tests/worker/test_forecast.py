@@ -81,6 +81,26 @@ class ForecastDeadlineTest(UnitBase, MediumTest):
 class ForecastTest(UnitBase, SmallTest):
     """推演写进状态的 plan（forecast）：运行中的单元是 run 条，等待中的单元排在它后面、after 写着等谁，放不下的写原因；输入没变不重算。"""
 
+    def test_previous_physical_card_only_affects_forecast(self):
+        now = self.hosts.freeze(1_700_000_000.0)
+        self.cards(40000, 40000)
+        r = self.req(project="proj-a", name="job-a", ngpu=1, vram=20, est_min=10)
+        w = self.w
+        w.forecast([], [r], {}, now, self.m.POLICY)
+        self.assertEqual(w.plan["lanes"][0]["jobs"][0]["gpus"], [0])
+        self.cards(39999, 40000)
+        # 限额变化触发重算。显存相差 1 MiB 时推演沿用原卡，实时准入仍选空闲更多的卡。
+        w.forecast([], [r], {"tags": {"tag-a": 1}}, now + 1, self.m.POLICY)
+        self.assertEqual(w.plan["t"], now + 1)
+        self.assertEqual(w.forecast_diag["moved_gpu"], 0)
+        self.assertEqual(w.plan["lanes"][0]["jobs"][0]["gpus"], [0])
+        cs, _, _ = self.m.place(w.as_job(r), w.snapshot({}, now=now + 1), now + 1)
+        self.assertEqual([c["i"] for c in cs], [1])
+        self.cards(20000, 40000)
+        w.forecast([], [r], {}, now + 2, self.m.POLICY)
+        self.assertEqual(w.forecast_diag["moved_gpu"], 1)
+        self.assertEqual(w.plan["lanes"][0]["jobs"][0]["gpus"], [1])
+
     def test_dominant_share_from_history_to_forecast(self):
         now = self.hosts.now()
         self.cards(40960, total=40960)
@@ -274,6 +294,27 @@ class SimulateTest(MediumTest):
         S = self.snap(cards, running, kw.pop("tags", None), kw.pop("room", None), kw.pop("cpu_room", None))
         out, stuck = self.m.simulate(self.now, S, queues, kw.pop("focus", set()), **kw)
         return {e["name"]: ((e["t0"] - self.now) / 60, e["t1"] and (e["t1"] - self.now) / 60, e["gpus"], e["after"]) for e in out}, stuck
+
+    def test_previous_card_must_not_double_duration(self):
+        cards = [(0, "B", 40000), (1, "A", 40000)]
+        ref = {("proj-a", "job-a"): (None, (1,), self.now)}
+        for prev in (None, ref):
+            job = self.job("job-a", dur=10, durk=lambda k: {"min": 10 * k})
+            q = self.q("queue-a", [job], project="proj-a")
+            out, stuck = self.run_(cards, [self.ran("queue-b", "job-b", 60, 1)], [q], prev_place=prev)
+            self.assertFalse(stuck)
+            self.assertEqual(out["job-a"][:3], (0, 10, ["B"]))
+
+    def test_single_host_release_and_expiry(self):
+        cards = [(0, "card-a", 40000), (1, "card-b", 40000)]
+        active = dict(self.ran("queue-b", "job-b", 1, 40000), gpus=["card-a"], vram={"card-a": 40000}, t1=self.now + 1)
+        q = self.q("queue-a", [self.job("job-a", vram=30)], project="proj-a")
+        for host, age, expected in ((None, 0, "card-a"), (None, 31, "card-b"), ("host-b", 0, "card-b")):
+            ref = {("proj-a", "job-a"): (host, (0,), self.now - age)}
+            out, stuck = self.run_(cards, [active], [q], prev_place=ref)
+            self.assertFalse(stuck)
+            self.assertEqual(out["job-a"][2], [expected])
+            self.assertEqual(out["job-a"][0] * 60, int(expected == "card-a"))
 
     def test_cross_project_and_order(self):
         # b 的 b1 占着卡还要跑 60 分钟；a 的 a1 等显存，b1 跑完才轮到；b2 比 a2 先等，先排

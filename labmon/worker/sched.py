@@ -1065,7 +1065,7 @@ def place(x, S, t, pre=None):
     return None, why_of(S, "gang_hold", gang=x["gang"], at=_C.now_str(until)[5:16]), False
 
 
-def pick_cards(cands, ngpu, key_fn, tier_fn=None):
+def pick_cards(cands, ngpu, key_fn, tier_fn=None, *, sim_prefer=None):
     """从满足条件的候选卡中选出 ngpu 张卡（唯一实现，#889）：
     - ngpu == 2 且存在同优层级（tier_fn）的相邻偶对 (2k, 2k+1) 时优先选偶对（4 卡机优先 (0,1)/(2,3)，兼容 2/4/8 卡）；
     - 任意 ngpu >= 2 最终均按物理序号 c["i"] 升序返回，保证 CUDA_VISIBLE_DEVICES 物理卡序稳定不漂移。"""
@@ -1074,10 +1074,10 @@ def pick_cards(cands, ngpu, key_fn, tier_fn=None):
         return []
     ranked = sorted(cands, key=lambda c: (key_fn(c), c["i"]))
     picked = ranked[:n]
+    pairs = []
     if n == 2 and len(ranked) >= 2:
         by_i = {c["i"]: c for c in cands}
         base_tiers = sorted(tier_fn(c) for c in picked) if tier_fn else None
-        pairs = []
         for idx in sorted(by_i):
             if idx % 2 == 0 and (idx + 1) in by_i:
                 c0, c1 = by_i[idx], by_i[idx + 1]
@@ -1085,6 +1085,14 @@ def pick_cards(cands, ngpu, key_fn, tier_fn=None):
                     pairs.append((c0, c1))
         if pairs:
             picked = list(min(pairs, key=lambda p: (sorted((key_fn(p[0]), key_fn(p[1]))), p[0]["i"])))
+    if sim_prefer:
+        # 推演只在整组仍合法、偶对与预约层级不降、空闲显存近似相等时沿用原卡。
+        indices, margin, no_slower = sim_prefer
+        old = [c for c in ranked if c["i"] in indices]
+        if len(old) == n and (not pairs or any({a["i"], b["i"]} == set(indices) for a, b in pairs)):
+            keys = zip(map(key_fn, old), sorted(map(key_fn, picked)))
+            if all(a[:-1] == b[:-1] and abs(a[-1] - b[-1]) <= margin for a, b in keys) and no_slower(old, picked):
+                picked = old
     return sorted(picked, key=lambda c: c["i"])
 
 
@@ -1142,7 +1150,8 @@ def _place_pick_excl_gpu(x, S, t, mine, all_jobs, unacct_info, flex_note, kept, 
         S["holds"].pop(x["key"], None)
         S["flex"] = flex_note
         return pick_cards(empty, x["ngpu"], lambda c: (c["uuid"] not in keep, c["keep"], -free[c["uuid"]]),
-                          tier_fn=lambda c: (c["uuid"] not in keep, c["keep"])), None, False
+                          tier_fn=lambda c: (c["uuid"] not in keep, c["keep"]),
+                          sim_prefer=x.get("_sim_prefer") if S.get("sim_util_gate") else None), None, False
     if len(cand) < x["ngpu"]:
         S["holds"].pop(x["key"], None)
         theirs = sorted({n for c in mine for n in occ[c["uuid"]][1]})
@@ -1186,7 +1195,8 @@ def _place_pick_shared_gpu(x, S, mine, jobs, allowed_cards, blocked, mps_busy, e
         ok = [c for c in mine if free[c["uuid"]] >= card_need(x, c)]
     if len(ok) >= x["ngpu"]:
         S["flex"] = flex_note
-        return pick_cards(ok, x["ngpu"], lambda c: (-free[c["uuid"]],)), None, False
+        return pick_cards(ok, x["ngpu"], lambda c: (-free[c["uuid"]],),
+                          sim_prefer=x.get("_sim_prefer") if S.get("sim_util_gate") else None), None, False
     if ufull_u and ug != "prefer" and sum(1 for c in mine if free[c["uuid"]] >= card_need(x, c)) >= x["ngpu"]:
         return None, w("card_cap"), True
     if not S["cards"]:                        # 不是资源等待，不成屏障：不然 30 分钟后连不用卡的任务也让位

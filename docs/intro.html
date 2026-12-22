@@ -1576,7 +1576,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     </div></details>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 210" role="img" aria-label="共享清单登记在池伪主机的 shared 目录；主机 A、B 在清单锁里逐行认领，全池同时最多 par 行；还没认领的积压每个池只由一台积压推演机按各台报的容量、用准入规则一起推一次（最早放得下的领下一行）；认领主机失联时任务冻结，项目方核对结果后可用 queue retry --force 重跑，回执异常时停止重发并核对清单，也可用 queue rm --force 作废并移除" data-i18n-attr="svg25_1_a">
+        <svg viewBox="0 0 760 210" role="img" aria-label="共享清单登记在池伪主机的 shared 目录；主机 A、B 在清单锁里逐行认领，全池同时最多 par 行；还没认领的积压每个池只由一台积压推演机按各台报的容量、用准入规则一起推一次，条件相近时沿用原预计位置；认领主机失联时任务冻结，项目方核对结果后可用 queue retry --force 重跑，回执异常时停止重发并核对清单，也可用 queue rm --force 作废并移除" data-i18n-attr="svg25_1_a">
           <defs>
             <marker id="ash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
@@ -1591,7 +1591,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="s" x="304" y="72" data-i18n="svg25_5">核对没被领走、全池未满 par</text>
           <rect class="node" x="292" y="100" width="190" height="56" rx="6"/>
           <text class="t" x="304" y="122" data-i18n="svg25_6">主机 B · 积压推演机</text>
-          <text class="s" x="304" y="142" data-i18n="svg25_7">合并容量，谁先空出来谁领</text>
+          <text class="s" x="304" y="142" data-i18n="svg25_7">条件相近时沿用预计位置</text>
           <path class="edge" d="M216,62 H288" marker-end="url(#ash)"/>
           <path class="edge" d="M216,124 H288" marker-end="url(#ash)"/>
           <rect class="band" x="520" y="30" width="224" height="126" rx="6"/>
@@ -1603,7 +1603,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="s" x="16" y="186" data-i18n="svg25_13">清单放在本人项目目录，池内主机共享登记。负载和租期只算本机在跑的任务，借用机按借用项目认领。</text>
         </svg>
       </div>
-      <figcaption data-i18n="a_pool_8">图中清单最多同时跑两行，两台各领一行就已满额。预计落机仅供参考，真正开跑时才确定由谁执行。</figcaption>
+      <figcaption data-i18n="a_pool_8">图中清单最多同时跑两行，两台各领一行就已满额。开跑时间相近时，推演优先沿用原主机和卡。实际位置在开跑时确定。</figcaption>
     </figure>
   </div>
 
