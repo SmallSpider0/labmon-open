@@ -1097,7 +1097,7 @@ def _live_worker_todos(
     """解析各 worker 主机（含临时 Agent 统一 worker）的实时 todo / plan / 新鲜度（瞬断或读状态失败沿用 dep_last / prev_snap 中 DEP_STALE_S 内的 todo）。"""
     live_worker: dict[str, _LiveWorker] = {}
     fresh_worker_todos: dict[str, tuple[float, set[_JobKey]]] = {}
-    projected = PV.hosts(snap_hosts)
+    projected = PV.hosts(snap_hosts, skews)
     shared = PV.protocol.shared_rows({e["id"]: e["status"] for e in projected if e.get("status")})
     for e in projected:
         caps = CP.caps_of_entry(e)

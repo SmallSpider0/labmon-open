@@ -56,7 +56,7 @@ from . import waits as WA
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
-from .worker.pure import normalize_hist_resets, renew_resume, target_pause_hit, target_pause_view
+from .worker.pure import normalize_hist_resets, plan_skew, renew_resume, target_pause_hit, target_pause_view
 from . import storage
 from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_quiet_offline, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from . import i18n
@@ -3010,6 +3010,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                    for ln in plan_lanes for j in ln.get("jobs") or [] if j.get("run")}
         has_live_running = isinstance(st.get("running"), list)
         live_running = st.get("running") or []
+        skew = PV.clock_skew(h)
         seen_run: set[tuple] = set()
         now = st.get("t") or time.time()
         for j in live_running:
@@ -3028,7 +3029,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                 t0 = now
             t1, marks = _occ_run_end(j, planned.get(key, {}), t0, now)
             rows.append({"p": j.get("project"), "n": j["name"], "lane": names.get((h["id"], j.get("root"), j.get("queue"))),
-                         "t0": t0, "t1": t1, "g": g, "st": "run", **marks})
+                         "t0": t0 - skew, "t1": t1 - skew, "g": g, "st": "run", **marks})
         for ln in plan_lanes:
             if ln.get("project") == skip:
                 continue
@@ -3051,7 +3052,8 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                 if not g:
                     if raw_g or not include_cpu or is_hold(j.get("name")):
                         continue
-                rows.append({"p": ln.get("project"), "n": j["name"], "lane": lab, "t0": j["t0"], "t1": end, "g": g, "st": "run" if j.get("run") else "plan",
+                offset = plan_skew(j, skew)
+                rows.append({"p": ln.get("project"), "n": j["name"], "lane": lab, "t0": j["t0"] - offset, "t1": end - offset, "g": g, "st": "run" if j.get("run") else "plan",
                              **_occ_est(j), **({"after": j["after"]} if j.get("after") else {})})
         out[h["id"]] = rows
     if pools:

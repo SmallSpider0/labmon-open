@@ -178,7 +178,7 @@ class PlanPublicationTest(UnitBase, SmallTest):
         self.assertEqual((old["plan_version"], old["stale_reason"], old["complete"]), (first["plan_version"], "budget", False))
         self.assertGreater(publish(now + 201)["planner_epoch"], first["planner_epoch"])
 
-    def test_joint_peer_private_rows(self):
+    def joint_peer(self, gang=False):
         w, now = self.w, self.hosts.freeze(T)
         peer = self.hosts.worker("node-b")
         pol = dict(self.m.POLICY, pool="pool", claim=[dict(pool="pool", projects=None)])
@@ -194,10 +194,33 @@ class PlanPublicationTest(UnitBase, SmallTest):
             peer.forecast([q], [req], {}, now, pol)
             peer.write_status([q], [], {}, pol, {}, now)
             pst = json.loads(Path(peer.p.status).read_text())
+            if gang:
+                pst["shared_room"]["nkeep"] = 1
             w.peer_st = {peer.host: pst}
             w.ovr = [dict(kind="focus", target="proj")]
             w.forecast([q], [], {}, now, pol)
             w.write_status([q], [], {}, pol, {}, now)
+        return peer, pst, q, pol
+
+    def test_gang_reference_invalidates_cache(self):
+        w = self.w
+        peer, pst, q, pol = self.joint_peer(gang=True)
+        self.assertEqual(w.plan_peers[peer.host]["gang"], pst["plan_meta"]["plan_version"])
+        with patch.object(self.m.pure, "backlog_host", return_value=w.host):
+            pst["plan_meta"]["plan_version"] = "next"
+            w.forecast([q], [], {}, T + 1, pol)
+            self.assertEqual(w.forecast_diag["changed"], ["plan_refs"])
+            self.assertEqual(w.plan_peers[peer.host]["gang"], "next")
+            w.forecast([q], [], {}, T + 2, pol)
+            self.assertEqual(w.forecast_diag["reason"], "hit")
+
+    def test_joint_peer_private_rows(self):
+        w = self.w
+        peer, pst, q, pol = self.joint_peer()
+        with patch.object(self.m.pure, "backlog_host", return_value=w.host):
+            pst["plan_meta"]["plan_version"] = "next"
+            w.forecast([q], [], {}, T + 1, pol)
+            self.assertEqual(w.forecast_diag["reason"], "hit")
         st = json.loads(Path(w.p.status).read_text())
         self.assertEqual(st["plan_meta"]["component_id"], plan_view.protocol.digest(sorted([w.host, peer.host])))
         self.assertGreater(st["plan_meta"]["planner_epoch"], pst["plan_meta"]["planner_epoch"])
@@ -222,3 +245,89 @@ class PlanPublicationTest(UnitBase, SmallTest):
         w.dep_where = {("proj", "extra"): ("node-a", 0, None)}
         w.dep_board_ends = {("proj", "extra"): T + 120}
         self.assertEqual(w.dep_base_ends(), {("proj", "first"): T + 240})
+
+    def test_fixed_peer_periodic_refresh_invalidates_only_publisher(self):
+        w, now = self.w, self.hosts.freeze(T)
+        peer = self.hosts.worker("node-b")
+        pol = dict(self.m.POLICY, pool="pool", claim=[dict(pool="pool", projects=None)])
+        w.info, peer.info = gpu_info(w.host), gpu_info(peer.host, total_mb=40000)
+        req = peer.prep(self.m.new_req("slot", "slot", "local", "private", id="1", pid=1,
+                                      ngpu=1, vram=30, est_min=10, t=now), now, {})
+
+        def publish(worker, other, t):
+            worker.forecast([], [req] if worker is peer else [], {}, t, pol)
+            worker.write_status([], [], {}, pol, {}, t)
+            st = json.loads(Path(worker.p.status).read_text())
+            other.peer_st = {worker.host: st}
+            return st
+
+        with patch.object(self.m.pure, "backlog_host", return_value=w.host):
+            publish(w, peer, now)
+            first = publish(peer, w, now)
+            later = now + self.m.FORECAST_EVERY
+            old = publish(w, peer, later - 1)
+            self.assertEqual(old["plan_peers"][peer.host]["fixed"], first["plan_meta"]["plan_version"])
+            new = publish(peer, w, later)
+            self.assertEqual(peer.forecast_diag["reason"], "periodic")
+            self.assertNotEqual(first["plan_meta"]["plan_version"], new["plan_meta"]["plan_version"])
+            updated = publish(w, peer, later)
+            self.assertEqual(w.forecast_diag["reason"], "changed")
+            self.assertEqual(updated["plan_peers"][peer.host]["fixed"], new["plan_meta"]["plan_version"])
+            st = plan_view.protocol.project({w.host: updated, peer.host: new})[peer.host]
+            self.assertTrue(st["plan_meta"]["complete"])
+            self.assertEqual(st["plan"]["lanes"][0]["jobs"][0]["name"], "private")
+            for worker, other in ((peer, w), (w, peer), (peer, w)):
+                publish(worker, other, later + 1)
+                self.assertEqual(worker.forecast_diag["reason"], "hit")
+
+
+class PlanClockTest(SmallTest):
+    def test_joint_and_native_clocks(self):
+        for target_skew in (0, -30, 30):
+            with self.subTest(target_skew=target_skew):
+                self.check_clocks(target_skew)
+
+    def check_clocks(self, target_skew):
+        a, b = entry("node-a", 2, []), entry("node-b", 1, [], fc=False)
+        a["clock_skew"], b["clock_skew"] = 60, target_skew
+        st = b["status"]
+        lane = dict(project="proj", root="/sample", queue="local")
+        index = [[lane, ["private"]]]
+        key = plan_view.protocol.digest(index)
+        run = dict(name="live", run=True, excl="gpu", gpus=[0], t0=T - 120 + target_skew, t1=T + 60 + target_skew)
+        st.update(plan_index=index, shared_room=dict(priv_key=key), running=[dict(lane, **run)],
+                  todo=[dict(lane, jobs=["private", "live"])], t=T + target_skew)
+        st["plan"]["lanes"] = [dict(lane, jobs=[run])]
+        a["status"]["plan_peers"] = {"node-b": dict(key=key, blocked={}, rows=[[0, 0, T + 120, T + 180, [0]]])}
+        self.check_ends([a, b], target_skew)
+        # 实测偏差也可能只来自依赖快照的时钟表。
+        raw = [dict(e) for e in (a, b)]
+        for e in raw:
+            e.pop("clock_skew")
+        live, _ = waits._live_worker_todos(raw, {}, {}, {"node-a": 60, "node-b": target_skew}, set(), t=T)
+        self.assertEqual(live["node-b"]["plan_ends"][("proj", "private")], T + 120)
+        a["status"]["plan_peers"]["node-b"] = dict(fixed=st["plan_meta"]["plan_version"])
+        st["plan"]["lanes"][0]["jobs"].append(dict(name="private", gpus=[0], t0=T + 60 + target_skew,
+                                                   t1=T + 120 + target_skew))
+        self.check_ends([a, b], target_skew)
+
+    def check_ends(self, entries, skew):
+        expected = {("proj", "private"): T + 120, ("proj", "live"): T + 60}
+        selected = plan_view.hosts(entries)
+        jobs = [dict(id="private", status="queued")]
+        collect._private_plan(dict(root="/sample", queue="local"), jobs, selected[1], "proj")
+        collect._queued_times(jobs, {"private": jobs[0]["plan"]}, T, "proj", exact=True)
+        self.assertEqual((jobs[0]["plan_start_ts"], jobs[0]["eta_ts"]), (T + 60, T + 120))
+        view = waits.peer_dep_view(selected[1]["status"], T, skew_s=skew)
+        self.assertEqual(view["plan_ends"], expected)
+        for hosts in (entries, selected):
+            live, _ = waits._live_worker_todos(hosts, {}, {}, {"node-a": 60, "node-b": skew}, set(), t=T)
+            self.assertEqual(live["node-b"]["plan_ends"], expected)
+            snap = dict(hosts=hosts, generated=T)
+            deps = waits.board_deps_snapshot(snap, t=T, since_t=T - 600)
+            payload = overview._deps_board_payload(dict(id="node-c", worker_home="/other"), deps, [], T,
+                                                   dict(snap, regs=[dict(host="node-c", queues=[QUEUE])]), allowed={"proj"})
+            self.assertEqual(payload["jobs"]["proj"]["private"]["e"], T + 120)
+            occ = overview.occupancy(hosts, [], T - 300)["node-b"]
+            self.assertEqual({j["n"]: (j["t0"], j["t1"]) for j in occ},
+                             {"live": (T - 120, T + 60), "private": (T + 60, T + 120)})

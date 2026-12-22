@@ -5762,6 +5762,9 @@ def _forecast_plan_key(fc):
         "ram_off": ram_off,
         "queues": fc.events["queues"],
         "component": fc.events["component"],
+        # 只复核上次实际引用的版本。被引用方不订阅发布机的每轮更新。
+        "plan_refs": tuple((h, fc.hosts.get(h, {}).get("version"))
+                           for h, _ in (fc.previous or {}).get("plan_refs", ())),
         "durs": durs_key,
         "overrides": json.dumps(fc.overrides, sort_keys=True),
         "eta": eta_key,
@@ -6039,7 +6042,7 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
     peers = {h: {k: st[k] for k in ("shared_room", "pool_holds", "disk_gate", "gate", "overrides", "t") if k in st}
              for h, st in w.peer_st.items()}
     epoch = (getattr(w, "plan_meta", None) or {}).get("planner_epoch", getattr(w, "_prev_plan_epoch", 0))
-    for h in ctx["members"]:
+    for h in set(ctx["members"]).union(*ctx["speers"].values()):
         if h != w.host:
             meta = w.peer_st[h].get("plan_meta") or {}
             peers[h]["version"] = meta.get("plan_version")
@@ -6099,7 +6102,7 @@ def solve_forecast(fc, marks=None):
         return {}
     result = _ForecastRun(fc).forecast(fc, marks)
     _check_budget()
-    return dict(result, plan_key=fc.key, _plan_anchors=fc.next_anchors)
+    return dict(result, _plan_anchors=fc.next_anchors)
 
 
 class _ForecastRun(ForecastMixin):
@@ -6260,19 +6263,25 @@ class _ForecastRun(ForecastMixin):
             index = [[info[q["key"]], [r["name"] for r in q["jobs"]]] for q in _priv_lanes(qs)]
             self.shv["priv_key"] = _PV.digest(index)
         peers = {h: _PV.pack_peer(fc.views[h], rows) for h, rows in getattr(self, "peer_out", {}).items()}
+        # 求解后才知道哪些车道引用原机版本。暂缺版本也记录，首次发布时立即重算。
+        refs = []
         if planner == fc.host:
-            # 没有待领积压时各机不争用资源，只引用已冻结的私有版本。
             for h in inputs:
-                version = fc.hosts[h].get("version")
-                if h == fc.host or not version:
+                if h == fc.host:
                     continue
                 if not self.blin[0]:
-                    peers[h] = {"fixed": version}
+                    kind = "fixed"
                 elif (fc.views.get(h) or {}).get("nkeep"):
-                    # 成组车道以冻结的原机预订参与联合推演。
-                    peers.setdefault(h, {})["gang"] = version
+                    kind = "gang"
+                else:
+                    continue
+                version = fc.hosts[h].get("version")
+                refs.append((h, version))
+                if version:
+                    peers.setdefault(h, {})[kind] = version
         reason = "budget" if over else "no_fc" if not planner else None
         if not reason and any(not v or fc.as_of - v > _C.STATUS_STALE_S for v in inputs.values()):
             reason = "peer_stale"
         meta = _PV.metadata(fc.host, planner, inputs, fc.as_of, fc.hosts[fc.host]["epoch"], reason)
-        return dict(plan_meta=meta, plan_index=index, plan_peers=peers)
+        return dict(plan_meta=meta, plan_index=index, plan_peers=peers,
+                    plan_key=_FrozenDict(fc.key, plan_refs=tuple(refs)))

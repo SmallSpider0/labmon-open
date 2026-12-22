@@ -2192,6 +2192,11 @@ def _rel_t1(y):
     return float(et) if _fin(et) else None
 
 
+def plan_skew(job, host_skew):
+    """联合私有预测在投影时已按推演机校时，其他行仍用原机时钟。"""
+    return 0 if job.get("clock_source") == "planner" else host_skew
+
+
 def forecast_ends(st, skew=0.0):
     """从选定的计划提取依赖结束时刻，按发布机时钟校正一次。"""
     plan_ends = {}
@@ -2202,7 +2207,7 @@ def forecast_ends(st, skew=0.0):
                 nm = _ne_str(pj.get("name")) if isinstance(pj, dict) else None
                 if nm:
                     t1_v = _num(pj.get("t1"))
-                    plan_ends[(pp, nm)] = (t1_v - skew) if t1_v is not None else None
+                    plan_ends[(pp, nm)] = t1_v - plan_skew(pj, skew) if t1_v is not None else None
     return plan_ends
 
 

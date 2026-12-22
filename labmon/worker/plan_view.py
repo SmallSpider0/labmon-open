@@ -51,7 +51,7 @@ def _matches(st, peer):
             and (not peer.get("key") or peer["key"] == (st.get("shared_room") or {}).get("priv_key")))
 
 
-def _private(st, peer):
+def _private(st, peer, skew):
     """原行号仅对同一批有序任务有效。顺序不符时整机略去，不借本地推演补洞。"""
     if not peer:
         return None
@@ -68,7 +68,9 @@ def _private(st, peer):
         if not 0 <= pi < len(index) or not 0 <= oi < len(index[pi][1]):
             return None
         for name in index[pi][1][oi:oi + (span[0] if span else 1)]:
-            job = dict(name=name, t0=start, t1=end, gpus=cards)
+            # 只有联合堆解出的行用发布机时钟。看板投影时就换算，原机运行和成组预订不经此处。
+            job = dict(name=name, t0=start - skew, t1=end - skew if end else end, gpus=cards,
+                       clock_source="planner")
             if span and span[1]:
                 job["excl"] = span[1]
             lanes[pi]["jobs"].append(job)
@@ -217,15 +219,15 @@ def _project_member(st, leader, own, meta, live, private=None):
     return out
 
 
-def _conflict(projected):
+def _conflict(projected, skews):
     """检查同机半开区间。允许普通拼卡，整机或整卡独占不能与另一行相交。"""
     intervals = []
-    def add(job, target, idx):
+    def add(job, target, idx, skew):
         start, end = job.get("t0"), P._rel_t1(job)
         if not P._fin(start) or not P._fin(end) or end <= start or job.get("hold") or P.is_hold(job.get("name")):
             return
         cards = [i if type(i) is int else idx[i] for i in job.get("gpus") or () if type(i) is int or i in idx]
-        intervals.append((start, end, target, cards, job.get("excl")))
+        intervals.append((start - skew, end - skew, target, cards, job.get("excl")))
 
     for h, st in projected.items():
         idx = {g["uuid"]: g["i"] for g in (st.get("info") or {}).get("gpus") or () if "uuid" in g and "i" in g}
@@ -236,9 +238,9 @@ def _conflict(projected):
                     actual = live.pop(_key(ln, job), None)
                     if actual:
                         job = dict(job, **actual)
-                add(job, job.get("host") or h, idx)
+                add(job, job.get("host") or h, idx, P.plan_skew(job, skews.get(h, 0)))
         for job in live.values():
-            add(job, h, idx)
+            add(job, h, idx, skews.get(h, 0))
     if not any(x[-1] for x in intervals):
         return False
     occupied, exclusive = {}, {}
@@ -254,23 +256,24 @@ def _conflict(projected):
     return False
 
 
-def _project_component(members, winner, meta, offline):
+def _project_component(members, winner, meta, offline, skews):
     leader = members[winner]
     peers = leader.get("plan_peers") or {}
-    private = {h: _private(members[h], rows) for h, rows in peers.items() if h in members and h not in offline}
+    private = {h: _private(members[h], rows, skews.get(winner, 0))
+               for h, rows in peers.items() if h in members and h not in offline}
     if any(private.get(h) is None for h in peers):
         meta = dict(meta, complete=False, stale_reason="peer_stale")
     live = {_key(j, j) for st in members.values() for j in st.get("running") or ()}
     projected = {h: _project_member(st, leader, h == winner, meta, live, private.get(h))
                  for h, st in members.items()}
-    if (len(members) > 1 or leader.get("plan_meta")) and _conflict(projected):
+    if (len(members) > 1 or leader.get("plan_meta")) and _conflict(projected, skews):
         # 拒绝整份冲突排期，保留真实占用和待办，不从落选版本找替代行。
         meta = dict(meta, complete=False, stale_reason="conflict")
         projected = {h: _project_member(st, leader, False, meta, live) for h, st in members.items()}
     return projected
 
 
-def project(states, homes=None, offline=()):
+def project(states, homes=None, offline=(), skews=None):
     """一次选择一个发布者。只投影同源未来行，各机真实运行行保留在原机。"""
     result = {}
     for _, hosts in _components(states, homes or {}):
@@ -284,7 +287,7 @@ def project(states, homes=None, offline=()):
         ranked = {h: _candidate(h, members[h], members, now, offline) for h in online or candidates}
         winner = max(ranked, key=lambda h: ranked[h][0])
         meta = ranked[winner][1]
-        result.update(_project_component(members, winner, meta, offline))
+        result.update(_project_component(members, winner, meta, offline, skews or {}))
     return result
 
 
