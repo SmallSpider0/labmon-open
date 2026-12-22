@@ -110,17 +110,17 @@ def _review_status(data: dict[str, Any], overdue: bool) -> str:
     head = data.get("headRefOid") or ""
     reviews = [r for r in data.get("reviews") or []
                if head and _by_bot(r) and (r.get("commit") or {}).get("oid") == head]
-    receipt = None
     for comment in reversed(data.get("comments") or []):
         if not _by_bot(comment):
             continue
         body = comment.get("body") or ""
         state = parse_codex_review_state(body, head)
         if state is None:
-            if receipt is None and "codex-review-receipt" in body:
-                if any(head.startswith(sha) for sha in re.findall(r"\b[0-9a-f]{7,40}\b", body)):
-                    flagged = re.search(r'has_(?:any|unresolved)_findings"?\s*[:=]\s*true', body, re.I)
-                    receipt = "codex_findings" if flagged else "ready_to_merge"
+            if "codex-review-receipt" in body and any(head.startswith(sha) for sha in re.findall(r"\b[0-9a-f]{7,40}\b", body)):
+                if reviews:
+                    return "codex_findings"
+                flagged = re.search(r'has_(?:any|unresolved)_findings"?\s*[:=]\s*true', body, re.I)
+                return "codex_findings" if flagged else "ready_to_merge"
             continue
         status = state.get("status")
         if status == "completed":
@@ -134,8 +134,6 @@ def _review_status(data: dict[str, Any], overdue: bool) -> str:
         return "codex_timeout" if overdue else "codex_running"
     if reviews:
         return "codex_findings"
-    if receipt:
-        return receipt
     reaction = _latest_reaction(data)
     if reaction == "THUMBS_UP":
         return "ready_to_merge"
