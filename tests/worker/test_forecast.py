@@ -306,10 +306,10 @@ class SimulateTest(MediumTest):
                      "cpus": 1, "cpu_src": "缺省 1 核", "cards": vram / 40}, **kw)
 
     def test_parallel_queue_window(self):
-        # #147：par=3 的队列在推演里同时排 3 行，第 4 行等前面有一行跑完；串行（不写 par）照旧一次一行
+        # #147：par=3 的队列在推演里同卡每分钟加一行，最多并发 3 行，第 4 行等前面有一行跑完；串行（不写 par）照旧一次一行
         jobs = [self.job("p%d" % i, vram=1.0, dur=10) for i in range(1, 5)]
         out, _ = self.run_([(0, "A", 40000.0)], [], [dict(self.q("a", jobs), par=3)])
-        self.assertEqual(sorted(out[n][0] for n in ("p1", "p2", "p3", "p4")), [0.0, 0.0, 0.0, 10.0])
+        self.assertEqual(sorted(out[n][0] for n in ("p1", "p2", "p3", "p4")), [0.0, 1.0, 2.0, 10.0])
         out, _ = self.run_([(0, "A", 40000.0)], [], [self.q("a", [dict(j) for j in jobs])])
         self.assertEqual([out[n][0] for n in ("p1", "p2", "p3", "p4")], [0.0, 10.0, 20.0, 30.0])
         # 开始时同一车道已有 2 行在跑（快照 jobs 的 lane）：只再排 1 行
@@ -1550,7 +1550,7 @@ class PoolContentionForecastTest(UnitBase, MediumTest):
     def test_card_cap_releases_after_heavy_other_lane_exits(self):
         # 修复 1（旧代码必失败）：异车道重任务 b0（+10m 结束）令 GPU-a 记 card_cap=1，
         # 另一条并行车道 qa(par=4, par_lvl=0, 4 行×60m, 2G) 在 b0 在场期间不得加行，
-        # 一旦 b0 在 +10m 退出，qa 后续行立即并行上卡（总完工 70m），绝不外推 7 天永久串行（240m）。
+        # 一旦 b0 在 +10m 退出，qa 后续行逐分钟加到满并发（总完工 72m），绝不外推 7 天永久串行（240m）。
         now = 1_700_000_000.0
         snap1 = self._snap(now, [self._run_job("qb|b0", "qb", "b0", now - 600, now + 600)])
         qa = {"key": "qa", "kind": "queue", "project": "pa", "allowed": None, "par": 4, "par_lvl": 0,
@@ -1558,21 +1558,21 @@ class PoolContentionForecastTest(UnitBase, MediumTest):
         out1, stuck1 = self.m.simulate(now, snap1, [qa], set(), card_cap={"GPU-a": 1})
         self.assertEqual(stuck1, {})
         got1 = [(e["name"], round((e["t0"] - now) / 60), round((e["t1"] - now) / 60)) for e in out1]
-        self.assertEqual(got1, [("a1", 0, 60), ("a2", 10, 70), ("a3", 10, 70), ("a4", 10, 70)])
+        self.assertEqual(got1, [("a1", 0, 60), ("a2", 10, 70), ("a3", 11, 71), ("a4", 12, 72)])
 
-        # 显存也被重任务占满（35G）：b0 +10m 退出后 a1..a4 全部在 +10m 同刻并发上卡
+        # 显存也被重任务占满（35G）：b0 +10m 退出后 a1..a4 从 +10m 开始逐分钟加行
         snap2 = self._snap(now, [self._run_job("qb|b0", "qb", "b0", now - 600, now + 600, vram_mb=35840.0)])
         qa2 = dict(qa, jobs=[self._job("a%d" % i, 60.0, 8.0) for i in range(1, 5)])
         out2, stuck2 = self.m.simulate(now, snap2, [qa2], set(), card_cap={"GPU-a": 1})
         self.assertEqual(stuck2, {})
         got2 = [(e["name"], round((e["t0"] - now) / 60), round((e["t1"] - now) / 60)) for e in out2]
-        self.assertEqual(got2, [("a1", 10, 70), ("a2", 10, 70), ("a3", 10, 70), ("a4", 10, 70)])
+        self.assertEqual(got2, [("a1", 10, 70), ("a2", 11, 71), ("a3", 12, 72), ("a4", 13, 73)])
 
     def test_card_cap_multi_initial_jobs_and_same_lane_retention(self):
         # 多初始任务先后退出边界（b0 +10m、b1 +30m，card_cap=2）：
         # t=0 卡上已有 b0+b1，qa 第一行 a1 可上（共 3 行），a2 被 card_cap=2 拦截；
         # t=10m b0 退完但初始任务 b1 仍在场（卡上 b1+a1=2），绝不提前放空，a2 仍被拦截；
-        # t=30m b1 退完、所有初始吃满任务清空（多车道混跑），解除 card_cap，a2..a4 立即同刻并发上卡。
+        # t=30m b1 退完、所有初始吃满任务清空（多车道混跑），解除 card_cap，a2..a4 逐分钟加行。
         now = 1_700_000_000.0
         snap_m = self._snap(now, [
             self._run_job("qb|b0", "qb", "b0", now - 600, now + 600),
@@ -1582,16 +1582,16 @@ class PoolContentionForecastTest(UnitBase, MediumTest):
               "since": now, "jobs": [self._job("a%d" % i, 60.0, 2.0) for i in range(1, 5)]}
         out_m, _ = self.m.simulate(now, snap_m, [qa], set(), card_cap={"GPU-a": 2})
         got_m = {e["name"]: round((e["t0"] - now) / 60) for e in out_m}
-        self.assertEqual(got_m, {"a1": 0, "a2": 30, "a3": 30, "a4": 30})
+        self.assertEqual(got_m, {"a1": 0, "a2": 30, "a3": 31, "a4": 32})
 
         # 单车道自吃满保底（#308/#579）：GPU-a 上仅 qa 自己跑 2 行吃满（card_cap=2），+10m 全退后：
         # qa 自己后续行仍按 card_cap=2 分批并行（10..70m 与 70..130m），不回归；
-        # 另一无关车道 qd(par=4) 与新建独立车道 cap_new=True 均自动解除封顶、在 +10m 并发上卡。
+        # 另一无关车道 qd(par=4) 与新建独立车道 cap_new=True 均自动解除封顶，qd 仍受加行间隔约束。
         snap_s = self._snap(now, [
             self._run_job("qa|a0", "qa", "a0", now - 600, now + 600, project="pa"),
             self._run_job("qa|a0b", "qa", "a0b", now - 600, now + 600, project="pa"),
         ])
-        out_s, _ = self.m.simulate(now, snap_s, [qa], set(), card_cap={"GPU-a": 2})
+        out_s, _ = self.m.simulate(now, snap_s, [dict(qa, par_lvl=2)], set(), card_cap={"GPU-a": 2})
         got_s = sorted(round((e["t0"] - now) / 60) for e in out_s)
         self.assertEqual(got_s, [10, 10, 70, 70])
 
@@ -1601,9 +1601,9 @@ class PoolContentionForecastTest(UnitBase, MediumTest):
                 "since": now + 1, "jobs": [self._job("n1", 60.0, 2.0)]}
         out_o, _ = self.m.simulate(now, snap_s, [qd, qnew], set(), card_cap={"GPU-a": 2})
         t0_o = {e["name"]: round((e["t0"] - now) / 60) for e in out_o}
-        # t=0 时 qa 初始 2 行仍在场：d1（首行）可上，d2..d4 与 n1（cap_new）均被 card_cap=2 拦截；t=10m 清空后全部同刻并发上卡
+        # t=0 时 qa 初始 2 行仍在场：d1（首行）可上，d2..d4 与 n1（cap_new）均被 card_cap=2 拦截；t=10m 清空后 d2、n1 同时上卡
         self.assertEqual(t0_o["d1"], 0)
-        self.assertEqual((t0_o["d2"], t0_o["d3"], t0_o["d4"], t0_o["n1"]), (10, 10, 10, 10))
+        self.assertEqual((t0_o["d2"], t0_o["d3"], t0_o["d4"], t0_o["n1"]), (10, 11, 12, 10))
 
     def test_uwin_stale_card_cap_transient_window_and_rerun(self):
         # 唯一函数 uwin_stale_card_cap 单元测试 + Worker.forecast 端到端验证（含 rerun 调 par 提示）
@@ -1646,7 +1646,7 @@ class PoolContentionForecastTest(UnitBase, MediumTest):
             self.w.prep(r, now, {})
         self.w.forecast([q], reqs, {}, now, self.m.POLICY)
         starts_stale = {n: round((self.w.starts[(self.m.run_key(q, n), n)] - now) / 60) for n in ("a1", "a2", "a3")}
-        self.assertEqual(starts_stale, {"a1": 10, "a2": 10, "a3": 10})
+        self.assertEqual(starts_stale, {"a1": 10, "a2": 11, "a3": 12})
         k_stale = self.w.plan_key
         # 新轻任务继续采低利用样本（均值 18% < 85%，整体 uwin 均值仍维持 >=85% 处于 ufull 滞回带内）→ 维持残影态，plan_key 零打穿
         now15 = self.hosts.advance(15.0)
@@ -1748,7 +1748,7 @@ class PoolContentionForecastTest(UnitBase, MediumTest):
         ends_no_local = sorted(round((self.w.starts[(self.m.run_key(q, n), n)] - now) / 60) for n in ("a2", "a3", "a4", "a5"))
         self.assertEqual(ends_no_local, [10, 70, 130, 190])
 
-        # 场景 1（异车道共卡重任务 b0 在本机刚退出，且使用 HistRows 验证逆序扫描 + 提前 break）：+10m 全并发，绝不 250m 串行
+        # 场景 1（异车道共卡重任务 b0 在本机刚退出，且使用 HistRows 验证逆序扫描 + 提前 break）：+10m 开始加行，绝不 250m 串行
         hr = self.m.HistRows([
             usage_row("old_run", "pb", now - 7200, now - 3600, host=self.w.host, gpus=["GPU-a"], cards=1.0),
             usage_row("b0", "pb", now - 600, now - 30, host=self.w.host, gpus=["GPU-a"], cards=1.0),
@@ -1756,15 +1756,15 @@ class PoolContentionForecastTest(UnitBase, MediumTest):
         self.w.hist = hr
         self.w.forecast([q], reqs, {}, now + 1, self.m.POLICY)
         starts_co = {n: round((self.w.starts[(self.m.run_key(q, n), n)] - now) / 60) for n in ("a2", "a3", "a4", "a5")}
-        self.assertEqual(starts_co, {"a2": 10, "a3": 10, "a4": 10, "a5": 10})
+        self.assertEqual(starts_co, {"a2": 10, "a3": 11, "a4": 12, "a5": 13})
 
-        # 场景 2（同车道 2 行刚退 1 行 a0，退出后 3 拍 45%）：同样识别滑窗残影，在 +10m 并发释放而非降成 card_cap=1 串行
+        # 场景 2（同车道 2 行刚退 1 行 a0，退出后 3 拍 45%）：同样识别滑窗残影，从 +10m 开始逐分钟加行
         self.w.uwin = {"GPU-a": [(now - 300 + i * 20, 99.0) for i in range(14)] + [(now - 20, 45.0), (now - 10, 45.0), (now - 5, 45.0)]}
         self.w.hist = self.m.HistRows([usage_row("a0", "pa", now - 1200, now - 30, host=self.w.host, gpus=["GPU-a"], cards=0.5)])
         self.w.plan_key = None
         self.w.forecast([q], reqs, {}, now + 2, self.m.POLICY)
         starts_same = {n: round((self.w.starts[(self.m.run_key(q, n), n)] - now) / 60) for n in ("a2", "a3", "a4", "a5")}
-        self.assertEqual(starts_same, {"a2": 10, "a3": 10, "a4": 10, "a5": 10})
+        self.assertEqual(starts_same, {"a2": 10, "a3": 11, "a4": 12, "a5": 13})
 
     def test_shared_ext_cards_matches_same_list_and_vram_fallback(self):
         # #877 预审 P2 回归（459e72c 必失败）：

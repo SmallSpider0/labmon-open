@@ -2406,9 +2406,9 @@ class ParallelListTest(UnitBase, LargeTest):
         out, stuck = self.m.simulate(now, snap, [q], set())
         self.assertEqual(stuck, {})
         by_name = {e["name"]: e for e in out}
-        # g0 要跑 60 分钟，但在 gpar_until（+600s）处自动唤醒并立即按 par=4 放行 g1、g2、g3，绝不外推成串行
-        for n in ("g1", "g2", "g3"):
-            self.assertEqual(round(by_name[n]["t0"] - now), 600, by_name)
+        # g0 要跑 60 分钟，但在 gpar_until（+600s）处自动唤醒，按观察窗逐分钟加到 par=4
+        for i, n in enumerate(("g1", "g2", "g3")):
+            self.assertEqual(round(by_name[n]["t0"] - now), 600 + i * self.m.PAR_STEP_S, by_name)
         self.assertEqual(round(by_name["g4"]["t0"] - now), 3600, by_name)
 
     def test_forecast_cfs_throttle_does_not_extrapolate_full_queue(self):
@@ -2431,9 +2431,9 @@ class ParallelListTest(UnitBase, LargeTest):
                 mock.patch.object(self.w, "local_cards", lambda now=None: (None, "容器被配额限流：先减线程，不在这台多开车道")):
             self.w.forecast(qs, reqs, {}, now, self.m.POLICY)
         plan = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}
-        # 瞬态 CFS 限流在 +600s 解除，g1/g2/g3 于 +600s 同步开跑，41 行总完工约 11h（远小于按 wpar=1 外推的 41h）
-        for n in ("g1", "g2", "g3"):
-            self.assertEqual(round(plan[n]["t0"] - now), self.m.GPAR_TRANSIENT_S, plan[n])
+        # 瞬态 CFS 限流在 +600s 解除，g1/g2/g3 从 +600s 起逐分钟加行，41 行总完工约 11h（远小于按 wpar=1 外推的 41h）
+        for i, n in enumerate(("g1", "g2", "g3")):
+            self.assertEqual(round(plan[n]["t0"] - now), self.m.GPAR_TRANSIENT_S + i * self.m.PAR_STEP_S, plan[n])
         max_end = max(j["t1"] for j in plan.values())
         self.assertLess(max_end - now, 13 * 3600, f"瞬态限流不应把 41 行外推至 {((max_end - now) / 3600):.1f}h")
 
@@ -2466,10 +2466,10 @@ class ParallelListTest(UnitBase, LargeTest):
             self.w.prep(r, now, {})
         self.w.forecast(qs, reqs, {}, now, self.m.POLICY)
         pb_plan = {j["name"]: j for ln in self.w.plan["lanes"] if ln.get("project") == "pb" for j in ln["jobs"]}
-        # a0/a1 在 +600s 跑完腾出 2 个槽位，b1/b2 立即于 +600s 同步开跑拉升至 3 路并行
+        # a0/a1 在 +600s 跑完腾出 2 个槽位，b1/b2 从 +600s 起间隔一分钟加到 3 路并行
         self.assertEqual(round(pb_plan["b1"]["t0"] - now), 600, pb_plan)
-        self.assertEqual(round(pb_plan["b2"]["t0"] - now), 600, pb_plan)
-        # b0 在 +3600s 跑完腾出 1 格，b3 于 +3600s 开跑；b1/b2 在 +4200s 跑完，b4 于 +4200s 开跑
+        self.assertEqual(round(pb_plan["b2"]["t0"] - now), 600 + self.m.PAR_STEP_S, pb_plan)
+        # b0 在 +3600s 跑完腾出 1 格，b3 于 +3600s 开跑；b1 在 +4200s 跑完，b4 于 +4200s 开跑
         self.assertEqual(round(pb_plan["b3"]["t0"] - now), 3600, pb_plan)
         self.assertEqual(round(pb_plan["b4"]["t0"] - now), 4200, pb_plan)
         # 总完工约 2.17h（远小于旧 gpar=1 串行外推的 5h）

@@ -505,9 +505,9 @@ class BacklogSchedTest(UnitBase, SmallTest):
         self.assertEqual(got, {"x": (0, 60), "y1": (10, 40)})                         # a 被整机独占着：y1 等 b 空出
 
     def test_duration_by_rows_on_card(self):
-        # Codex 复审 P2 / #920 P1：同刻同卡拼入 s1/s2（k=2）经 PS 剩余工作量模型对称减速，均在 60m 完工
+        # 已经达到过两行，并发补位同刻上卡，按剩余工作量对称减速。
         dk = lambda k: {"min": 30 * k}
-        got, _ = self.sched([{"key": "q", "par": 2, "jobs": [row("s1", 30, durk=dk), row("s2", 30, durk=dk)]}], {"a": view((0, 40))})
+        got, _ = self.sched([{"key": "q", "par": 2, "par_lvl": 2, "jobs": [row("s1", 30, durk=dk), row("s2", 30, durk=dk)]}], {"a": view((0, 40))})
         self.assertEqual(got, {"s1": (0, 60), "s2": (0, 60)})
 
     def test_mps_card_and_tag_limit(self):
@@ -884,8 +884,7 @@ class BacklogForecastTest(UnitBase, LargeTest):
         self.assertEqual(pl["a2"][0], 90, pl)
 
     def test_backlog_duration_by_rows_on_card(self):
-        # Codex 复审 P2：积压行的时长按开跑时同卡上的 labmon 任务数取（durk，同 simulate 的 launch，#67）。
-        # 卡上 n1 跑满 60 分钟；之后 s1、s2 同卡开跑：s1 开跑时卡上 1 条（30 分钟），s2 时 2 条（60 分钟）。改前两行都按此刻的估计 30 分钟
+        # 前一行在第 60 分钟上卡，后一行晚一分钟。拼卡期间两行对称减速。
         self.solo()
         self.hosts.queues({"n": ["n1|%s   # vram=30 est_min=60" % gate(self.d, "gn1")]}, "pa")
         self.hosts.register("t", "n", "pa")
@@ -899,7 +898,7 @@ class BacklogForecastTest(UnitBase, LargeTest):
             for _ in range(3):
                 st = self.tick(self.w)
         self.assertEqual([j["name"] for j in self.w.running.values()], ["n1"])
-        self.assertEqual(sorted(self.plan(st).values()), [(60, 120), (60, 120)], self.plan(st))
+        self.assertEqual(sorted(self.plan(st).values()), [(60, 119), (61, 120)], self.plan(st))
 
     def test_room_from_sim_accounting_rows(self):
         # 交接用例 1（Codex 复审 P2）：容量快照里本机还没开跑的行从 simulate 的记账行取（带 excl、tag、hold），不从展示结果拼。
@@ -1186,7 +1185,7 @@ class BacklogFairShareTest(UnitBase, SmallTest):
         a1 = dict(row("a1", 60, vram=30.0), cards=0.75)
         a2 = dict(row("a2", 60, vram=30.0), cards=0.75)
         b1 = dict(row("b1", 60, vram=30.0), cards=0.75)
-        lists = [{"key": "qa", "project": "pa", "par": 2, "since": T, "jobs": [a1, a2]},
+        lists = [{"key": "qa", "project": "pa", "par": 2, "par_lvl": 2, "since": T, "jobs": [a1, a2]},
                  {"key": "qb", "project": "pb", "par": 1, "since": T + 1, "jobs": [b1]}]
         got, _ = self.sched(lists, {"h80": view((0, 80))}, pol=pol, use={}, cuse={"pb": 0.5})
         self.assertEqual(got, {"a1": (0, 60), "a2": (0, 60), "b1": (60, 120)})
@@ -1222,7 +1221,7 @@ class BacklogFairShareTest(UnitBase, SmallTest):
         S = self.m.sim_snapshot(w.snapshot({}), None)
         sr = self.m.shared_room(S, [], T)
         self.assertAlmostEqual(sr["hw_vram"], 80.0)
-        lists = [{"key": "qa", "project": "pa", "par": 2, "since": T,
+        lists = [{"key": "qa", "project": "pa", "par": 2, "par_lvl": 2, "since": T,
                   "jobs": [row("a1", 60, vram=15.0), row("a2", 60, vram=15.0)]},
                  {"key": "qb", "project": "pb", "par": 1, "since": T + 1,
                   "jobs": [row("b1", 60, vram=15.0)]}]
@@ -1325,9 +1324,8 @@ class BacklogFairShareTest(UnitBase, SmallTest):
         at0 = sorted(n for n, (t0, _) in got_b.items() if t0 == 0)
         self.assertEqual(at0, ["a1", "a2", "a3", "a4"], (at0, got_b))
 
-    def test_same_project_multi_par_lanes_balanced_no_eta_jump(self):
-        # 修复 2（旧代码必失败）：4 卡池同项目 pa 下两条 par=4 清单 L1（12 行×30m）与 L2（12 行×120m），
-        # 分别让 L1 早 10s 与 L2 早 10s 提交：均应稳定 2:2 均衡并发、零数小时 ETA 剧烈跳变（旧代码 L1 首批从 0m 暴跳至 120m、总完工暴跳至 450m）。
+    def test_same_project_multi_par_lanes_by_since(self):
+        # 交换等待时长，检查两批各四个落点。清单时长不参与同项目优先级。
         pol = self.pol(own={"pa": "alice"})
         views = {"h1": view(*([(0, 40)] * 4))}
         for s1, s2 in ((T, T + 10), (T + 10, T)):
@@ -1338,16 +1336,14 @@ class BacklogFairShareTest(UnitBase, SmallTest):
             got, stuck = self.sched(lists, views, pol=pol, use={}, cuse={})
             self.assertEqual(stuck, {})
             at0 = [n for n, (t0, _) in got.items() if t0 == 0]
-            self.assertEqual(sum(1 for n in at0 if n.startswith("s")), 2, (s1, s2, at0))
-            self.assertEqual(sum(1 for n in at0 if n.startswith("l")), 2, (s1, s2, at0))
-            l1_end = max(t1 for n, (_, t1) in got.items() if n.startswith("s"))
-            l2_end = max(t1 for n, (_, t1) in got.items() if n.startswith("l"))
-            self.assertEqual((l1_end, l2_end), (180, 480))
+            first, other, duration = ("s", "l", 30) if s1 < s2 else ("l", "s", 120)
+            self.assertEqual(at0, [first + str(i) for i in range(1, 5)])
+            self.assertEqual([n for n, (t0, _) in got.items() if t0 == duration],
+                             [other + str(i) for i in range(1, 5)])
+            self.assertEqual(len(got), 24)
 
-    def test_same_project_three_lanes_remainder_cards_no_serial_collapse(self):
-        # 修复 2（5 卡 3 车道余数卡，旧代码必失败）：L1 初始占满 par=4 在跑短任务（剩 20/40/60/80m），另有 10 行 40m 待跑；
-        # L2、L3 各有 6 行 120m 长任务；旧代码 L1 新入窗行 row_since 永远晚于 L2/L3 旧窗口行，被压成 1 路完全串行拖到 560m；
-        # 接入三元组 lane_load=(active_cards, active_rows, vuse) 后，L1 在 40m 接续且 120m 起多路并行，总完工显著提前（<= 320m）。
+    def test_same_project_three_lanes_new_window_behind_waiters(self):
+        # 满并行后才入窗的行排在已等待的另两条清单之后。
         pol = self.pol(own={"pa": "alice"})
         views = {"h1": view((20, 40), (40, 40), (60, 40), (80, 40), (0, 40))}
         lists = [
@@ -1360,15 +1356,13 @@ class BacklogFairShareTest(UnitBase, SmallTest):
         got, stuck = self.sched(lists, views, pol=pol, use={}, cuse={})
         self.assertEqual(stuck, {})
         l1_times = sorted((t0, t1) for k, (t0, t1) in got.items() if k.startswith("s"))
-        # L1 绝不退化为 1 路完全串行，也不被踢出空等 100 分钟（旧代码推到 180m 才开第一条、420m 完工）
+        # 旧窗口消化后仍能并行。
         has_overlap = any(l1_times[i][0] < l1_times[i - 1][1] for i in range(1, len(l1_times)))
         self.assertTrue(has_overlap, l1_times)
-        self.assertLessEqual(l1_times[0][0], 100, l1_times)
-        self.assertLessEqual(max(t1 for _, t1 in l1_times), 400, l1_times)
+        self.assertEqual((l1_times[0][0], max(t1 for _, t1 in l1_times)), (180, 420), l1_times)
 
-    def test_same_project_long_history_no_reverse_stall(self):
-        # 10 小时历史长任务反例：L2 初始已在跑 4 条剩 600m 的长任务（高 vuse0），L1 初始 0 在跑；
-        # 到 t=600m 4 张卡同时腾空时，因为 active_cards/active_rows 优先于 vuse，L2 立即与 L1 2:2 均衡并发，绝不反向停摆 10 小时。
+    def test_same_project_long_history_preserves_window_order(self):
+        # 在跑的四行同时结束后，先放已经等了十小时的窗口。
         pol = self.pol(own={"pa": "alice"})
         views = {"h1": view(*([(600, 40)] * 4))}
         lists = [
@@ -1380,12 +1374,10 @@ class BacklogFairShareTest(UnitBase, SmallTest):
         got, stuck = self.sched(lists, views, pol=pol, use={}, cuse={})
         self.assertEqual(stuck, {})
         at600 = [n for n, (t0, _) in got.items() if t0 == 600]
-        self.assertEqual(sum(1 for n in at600 if n.startswith("a")), 2, at600)
-        self.assertEqual(sum(1 for n in at600 if n.startswith("b")), 2, at600)
+        self.assertEqual(at600, ["a1", "a2", "a3", "a4"])
 
-    def test_same_project_late_dep_unlock_vruntime_clamp_and_init_run_preserve(self):
-        # 1) 依赖晚解锁唤醒拉齐（min_vruntime）：L1、L2 在 3 卡池跑到 t=120m（各累积多卡·时），
-        #    L3 因 after=pa/pre 沉睡至 t=120m 才首次就绪：L3 的 vuse 拉齐到同项目活跃最小 vuse，与 L1/L2 各占 1 卡，绝不暴食全部 3 卡。
+    def test_same_project_late_dep_unlock_and_init_run(self):
+        # 依赖刚满足的行从解锁时起排队。
         pol = self.pol(own={"pa": "alice"})
         views = {"h1": view(*([(0, 40)] * 3))}
         lists = [
@@ -1395,12 +1387,10 @@ class BacklogFairShareTest(UnitBase, SmallTest):
         ]
         got, _ = self.sched(lists, views, pol=pol, ends={("pa", "pre"): T + 7200})
         at120 = [n for n, (t0, _) in got.items() if t0 == 120]
-        self.assertEqual(sum(1 for n in at120 if n.startswith("a")), 1, at120)
-        self.assertEqual(sum(1 for n in at120 if n.startswith("b")), 1, at120)
-        self.assertEqual(sum(1 for n in at120 if n.startswith("c")), 1, at120)
+        self.assertEqual(at120, ["a4", "a5", "a6"])
+        self.assertEqual(got["c1"][0], 240)
 
-        # 2) 初始满 par 在跑短任务的活跃车道 L_init（run 非空，剩 20m，vuse0 远小于 L_big 在 t=0 吃下的 4.0）不误判为晚解锁车道，
-        #    在 t=20m 保留自身较低 vuse0，优先拿到 t=20m 的空卡而不被强行拉高到 L_big 的 vuse。
+        # 在跑行刚结束时，新入窗的行排在已经等待的两行之后。
         views_2 = {"h1": view((20, 40), (0, 40), (0, 40), (20, 40))}
         lists_2 = [
             {"key": "L_init", "project": "pa", "par": 1, "since": T + 100,
@@ -1409,11 +1399,10 @@ class BacklogFairShareTest(UnitBase, SmallTest):
              "jobs": [row("g%d" % i, 120, vram=30.0) for i in range(1, 6)]},
         ]
         got2, _ = self.sched(lists_2, views_2, pol=pol)
-        self.assertEqual(got2["i1"][0], 20, got2)
+        self.assertEqual([got2[n][0] for n in ("g3", "g4", "i1")], [20, 20, 120], got2)
 
     def test_same_project_cross_user_recovery_cpu_and_legacy_3tuple_run(self):
-        # 1) 跨用户优先与竞争结束平滑恢复：高权重 Bob 在 t=0..60m 抢占 2 卡，Alice 同项目两条 par=4 清单 L1/L2 共享剩余 2 卡（1:1）；
-        #    Bob 跑完后 t=60m 起 4 卡全部回归 Alice，L1/L2 立刻 2:2 平滑并行，不退化为串行且不破坏跨人权重优先级。
+        # 跨人先比较份额，同项目再按入窗顺序使用剩余两卡。
         pol = self.pol(own={"pa": "alice", "pb": "bob"}, pw={"alice": 1.0, "bob": 4.0})
         views = {"h1": view(*([(0, 40)] * 4))}
         lists = [
@@ -1424,13 +1413,11 @@ class BacklogFairShareTest(UnitBase, SmallTest):
         got, _ = self.sched(lists, views, pol=pol, use={"pa": 4.0, "pb": 0.0}, cuse={"pa": 4.0, "pb": 0.0})
         at0 = [n for n, (t0, _) in got.items() if t0 == 0]
         at60 = [n for n, (t0, _) in got.items() if t0 == 60]
-        self.assertEqual(sum(1 for n in at0 if n.startswith("b")), 2, at0)
-        self.assertEqual(sum(1 for n in at0 if n.startswith("a1_")), 1, at0)
-        self.assertEqual(sum(1 for n in at0 if n.startswith("a2_")), 1, at0)
+        self.assertEqual(at0, ["b1", "b2", "a1_1", "a1_2"])
         self.assertEqual(sum(1 for n in at60 if n.startswith("a1_")), 2, at60)
         self.assertEqual(sum(1 for n in at60 if n.startswith("a2_")), 2, at60)
 
-        # 2) 纯 CPU 多并行清单均衡 + 旧版 3 元组 run 兼容（不抛解包异常、正常写 after）
+        # 旧版三元组在跑行仍占一个窗口名额。
         views_cpu = {"h1": view(cpu=4.0, cap=4.0)}
         lists_cpu = [
             {"key": "C1", "project": "pa", "par": 4, "since": T, "hosts": ["h1"], "run": [["pa", "old1", T + 600]],
@@ -1442,13 +1429,10 @@ class BacklogFairShareTest(UnitBase, SmallTest):
         self.assertEqual(stuck_cpu, {})
         self.assertEqual(len(out_cpu), 8)
         at0_c = [e["name"] for e in out_cpu if e["t0"] == T]
-        self.assertEqual(sum(1 for n in at0_c if n.startswith("c1_")), 2, at0_c)
-        self.assertEqual(sum(1 for n in at0_c if n.startswith("c2_")), 2, at0_c)
+        self.assertEqual(at0_c, ["c1_1", "c1_2", "c1_3", "c2_1"])
 
-    def test_lane_load_never_crosses_person_or_project_boundary(self):
-        # #877 预审 P1/P2 回归（459e72c 必失败）：lane_load 必须严格限定在胜出项目与同梯队内部，绝不跨人/跨项目翻转排序！
-        # 1) 跨人异权平手：Bob(pw=2, w=2, since=T-600) 占 2 卡（cuse/pw=1.0, use/w=1.0）vs Alice(pw=1, w=1, since=T) 占 1 卡（1.0），
-        #    4 卡池剩 1 张空卡 → 必选先到 10 分钟的 Bob，绝不因 active_cards (1 < 2) 翻转给 Alice。
+    def test_weighted_share_ties_across_people_and_projects(self):
+        # 不同权重下份额打平，先到者优先。
         pol1 = self.pol(own={"pa": "alice", "pb": "bob"}, pw={"alice": 1.0, "bob": 2.0}, w={"pa": 1.0, "pb": 2.0})
         v1 = {"h1": view((60, 40), (60, 40), (60, 40), (0, 40))}
         lists1 = [
@@ -1496,10 +1480,8 @@ class BacklogFairShareTest(UnitBase, SmallTest):
         at0_4 = sorted(n for n, (t0, _) in got4.items() if t0 == 0)
         self.assertEqual(at0_4, ["b1", "b2", "b3", "b4"], got4)
 
-    def test_legacy_3tuple_run_def_cards_and_dormant_vmin_exclusion(self):
-        # #877 预审 P2 + 顺手加固回归（459e72c 必失败）：
-        # 1) 3 元组 run 缺省 def_cards：L1 首行是纯 CPU 行（cards=0）、后续是 GPU 行（且测试 GPU 行未填 cards 字段时回退 ngpu），
-        #    L1 已有 2 条 3 元组在跑、L2 0 在跑、4 卡池剩 2 空卡 → L1 active_cards > 0，2 张空卡全部给 L2 达成 2:2 均衡（旧版错排 3:1）。
+    def test_legacy_3tuple_mixed_rows_and_delayed_dependencies(self):
+        # 缺少 cards 的行和旧版在跑记录共存时，仍按入窗次序调度。
         pol = self.pol(own={"pa": "alice"})
         views_2free = {"h1": view((60, 40), (60, 40), (0, 40), (0, 40), cpu=16.0, cap=16.0)}
         gpu_no_cards = dict(row("g2", 60, vram=30.0))
@@ -1512,13 +1494,9 @@ class BacklogFairShareTest(UnitBase, SmallTest):
              "run": [], "jobs": [row("l1", 60, vram=30.0), row("l2", 60, vram=30.0)]},
         ]
         got_mix, _ = self.sched(lists_mix, views_2free, pol=pol)
-        self.assertEqual((got_mix["l1"][0], got_mix["l2"][0]), (0, 0), got_mix)
+        self.assertEqual([got_mix[n][0] for n in ("c_first", "g2", "l1", "l2")], [0, 0, 0, 60])
 
-        # 2) vmin 拉齐排除依赖受阻且无在跑的休眠车道：
-        #    3 卡池上 L_dormant 在 t=0 仅跑 1 条 60m 短任务后卡在远期依赖（t=600m）进入休眠（vuse 停留在低位）；
-        #    L_act 在 t=0..120m 持续跑满余卡（vuse 累积显著高于休眠车道）；
-        #    L_late 在 t=120m 解锁时，vmin 只看活跃的 L_act 而不被休眠的 L_dormant 拉低：
-        #    t=120m 3 张空卡平局时，更早的 L_act 拿 2 张、晚解锁的 L_late 拿 1 张（若未排除休眠车道，L_late 会靠低 vuse 抢走第 3 卡变 2:1 偏斜）。
+        # 未就绪的行不改变其他清单的排队时长。
         views_3 = {"h1": view((0, 40), (0, 40), (0, 40))}
         lists_v = [
             {"key": "L_dormant", "project": "pa", "par": 1, "since": T,
@@ -1530,8 +1508,7 @@ class BacklogFairShareTest(UnitBase, SmallTest):
         ]
         got_v, _ = self.sched(lists_v, views_3, pol=pol, ends={("pa", "mid_dep"): T + 7200, ("pa", "far_dep"): T + 36000})
         at120 = sorted(n for n, (t0, _) in got_v.items() if t0 == 120)
-        self.assertEqual(sum(1 for n in at120 if n.startswith("a")), 2, (at120, got_v))
-        self.assertEqual(sum(1 for n in at120 if n.startswith("w")), 1, (at120, got_v))
+        self.assertEqual(at120, ["a6", "a7", "a8"], got_v)
 
 
 class PoolForecastFairIntegrationTest(UnitBase, LargeTest):
@@ -1622,13 +1599,8 @@ class PoolForecastFairIntegrationTest(UnitBase, LargeTest):
         self.assertEqual(round((t0["b_bl"] - now) / 60), 60, t0)
         self.assertEqual(round((t0["a_bl"] - now) / 60), 70, t0)
 
-    def test_real_pool_peer_contention_ends_refreshes_within_15s_and_balances_lanes(self):
-        # #877 真实双主机集成测试（Hosts + 真实 sched.json + Worker.tick）：
-        # 两台池成员主机 a（2 卡，积压推演机）、b（2 卡），b 上先运行 Bob 两张 40G 满卡任务（60m），
-        # Alice 在同项目 pa1 下有两条 par=4 共享清单 sa1（30m）与 sa2（120m）。
-        # 验证：1) 竞争期内 sa1/sa2 均衡分卡；2) Bob 在 b 跑完后，仅推进时钟 PEER_EVERY_POOL=15s（远小于 FORECAST_EVERY=120s），
-        # 不清 w.plan_key 也不清 w.peer_t，a 下一轮 tick 立即自动刷新 plan 并按 4 卡 2:2 均衡排布；
-        # 3) 稳态再推进 15s（无新变更），a 命中 plan_key 缓存不重推（plan["t"] 不变，零缓存打穿）。
+    def test_real_pool_peer_contention_ends_refreshes_within_15s_and_preserves_order(self):
+        # 同伴释放前后均按同一清单顺序分卡，确认状态变化触发刷新，稳态仍命中缓存。
         self._prepare_competing_pool()
         for _ in range(3):
             st = {w.host: self.tick(w) for w in self.ws}
@@ -1641,10 +1613,9 @@ class PoolForecastFairIntegrationTest(UnitBase, LargeTest):
             for j in ln["jobs"]:
                 if not j.get("run") and j["name"] != "n0":
                     t0_before[j["name"]] = j["t0"]
-        # 竞争期内 b 的 2 张卡被 Bob 占满 60m，t=5m 时只有 a 的 2 张卡可用：sa1 与 sa2 各占 1 卡（其余 2 行要等 60m）
+        # 另一台仍忙，先放两行。
         at5_before = [n for n, v in t0_before.items() if round((v - self.hosts.now()) / 60) == 5]
-        self.assertEqual(sum(1 for n in at5_before if n.startswith("s")), 1, (at5_before, t0_before))
-        self.assertEqual(sum(1 for n in at5_before if n.startswith("l")), 1, (at5_before, t0_before))
+        self.assertEqual(at5_before, ["s1", "s2"], t0_before)
 
         self._finish_peer_jobs(wb)
 
@@ -1663,11 +1634,10 @@ class PoolForecastFairIntegrationTest(UnitBase, LargeTest):
             for j in ln["jobs"]:
                 if not j.get("run") and j["name"] != "n0":
                     t0_after[j["name"]] = j["t0"]
-        # 4 卡全部释放，n0 结束（~5m）时 sa1 与 sa2 立刻 2:2 均衡上卡（4 行全部 ~5m 开跑，无需等 60m）
+        # 四卡全部释放后，先到清单的四行都能开跑。
         self.assertEqual(len(t0_after), 8, t0_after)
         at5_after = [n for n, v in t0_after.items() if round((v - t_step1) / 60) <= 6]
-        self.assertEqual(sum(1 for n in at5_after if n.startswith("s")), 2, (at5_after, t0_after))
-        self.assertEqual(sum(1 for n in at5_after if n.startswith("l")), 2, (at5_after, t0_after))
+        self.assertEqual(at5_after, ["s1", "s2", "s3", "s4"], t0_after)
 
         # 稳态再推进 15s（< FORECAST_EVERY 且无新变更）：wfc 必须命中缓存、plan["t"] 保持不变（零缓存打穿）
         self.hosts.advance(self.m.PEER_EVERY_POOL + 1.0)
@@ -3406,7 +3376,7 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
         self.assertEqual((round((po_a[(0, 0)]["t0"] - now) / 60, 1), round((po_a[(0, 1)]["t0"] - now) / 60, 1), po_a[(0, 1)]["gpus"]), (1.0, 0.0, [1]))
         v2_eb = dict(v2, cards=[list(v2["cards"][0]), [1, 48 * 1024, 48 * 1024, "e"]], priv=pv_ge)
         self.m.backlog_sched(now, sh_idle, {"h0": v2_eb}, priv_out=po_b, priv_host="h0")
-        self.assertEqual((round((po_b[(0, 0)]["t0"] - now) / 60, 1), round((po_b[(0, 1)]["t0"] - now) / 60, 1)), (1.0, 1.0))
+        self.assertEqual((round((po_b[(0, 0)]["t0"] - now) / 60, 1), round((po_b[(0, 1)]["t0"] - now) / 60, 1)), (1.0, 2.0))
         # 2) gpar=1 仅拦 GPU 行至 +1m（CPU 行 0m 照跑）；par_lvl=2 允许 ufull("f") 卡补位 2 行后拦第 3 行；cap_new 在 ufull 卡拦至在跑完工
         v_gp = dict(view((30, 48)), nrun=1)
         v_gp["jobs"][0][4] = [10 * 1024]

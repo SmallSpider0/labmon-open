@@ -214,7 +214,7 @@ def acct_job(x, cs, t, t1, cap, cards=()):
     excl = _P.effective_excl(x["ngpu"], x.get("excl"), x.get("share_gpu"))
     d = {"key": x["key"], "lane": x.get("lane") or x["key"], "name": x["name"], "project": x["project"], "t0": t, "t1": t1, "gpus": [c["uuid"] for c in cs],
          "vram": {c["uuid"]: x["vram"] * 1024 for c in cs}, "ram": x["ram"], "cpu": float(cpu_give(x["cpus"], cap, x["ngpu"], cards)),
-         "excl": excl, "tag": x["tag"], "hold": x["hold"], "ngpu": x["ngpu"], "use": {}, "cards": x["cards"]}
+         "excl": excl, "tag": x["tag"], "hold": x["hold"], "ngpu": x["ngpu"], "use": {}, "cards": x.get("cards", x["ngpu"])}
     u = x.get("util")
     if not x["hold"] and x["ngpu"] > 0 and _num_ok(u) and u > 0:
         d["util"] = float(u)
@@ -755,15 +755,15 @@ def gpu_dyn_reserve(S, reqs, t, check=None):
     磁盘/内存闸门、本地依赖未就绪等），不满足返回 None。"""
     if not reqs or S["cpu_cap"] is None or S["cpu_room"] is None or snap_ngpus(S) <= 0 or not S["cards"]:
         return 0.0
-    cands = [r for r in reqs if not (r.get("hold") or _C.is_hold(r.get("name"))) and job_ngpu(r) > 0]
+    cands = [r for r in reqs if not _is_hold_req(r) and job_ngpu(r) > 0]
     if not cands:
         return 0.0
     gpu_used = sum(j["cpu"] for j in S["jobs"] if not j["hold"] and job_ngpu(j) > 0)
     max_want = max(0.0, S["cpu_room"] - gpu_used)
     if max_want <= 1e-6:
         return 0.0
-    S_probe = dict(S, jobs=list(S["jobs"]), holds=dict(S["holds"]), gholds=dict(S.get("gholds") or {}),
-                   gfirst={}, cpu_cap=None, cpu_room=None, brief=True, gpu_cpu_dyn=0.0)
+    S_probe = probe_snapshot(S, jobs=list(S["jobs"]), par_t=dict(S.get("par_t") or {}),
+                             par_hi=dict(S.get("par_hi") or {}), cpu_cap=None, cpu_room=None, brief=True, gpu_cpu_dyn=0.0)
     want = 0.0
     for r in cands:
         if check is not None:
@@ -787,7 +787,7 @@ def gpu_dyn_reserve(S, reqs, t, check=None):
         if cs is None:
             continue
         want += float(n)
-        S_probe["jobs"].append(acct_job(x, cs, t, None, S["cpu_cap"], snap_ngpus(S)))
+        S_probe["jobs"].append(apply_charge(x, S=S_probe, cs=cs, t=t))
         if want >= max_want - 1e-6:
             return max_want
     return min(want, max_want)
@@ -1439,6 +1439,130 @@ def peer_runs_plan_key(peer_runs, prev=()):
     return tuple(sorted(out))
 
 
+def candidate_order(reqs, focus, pol, use, cuse=None, repair=None):
+    """同一份额下只排一次。修复窗优先，其次按 fair_key，完全平手保留入窗次序。"""
+    tot = person_use(pol, use if cuse is None else cuse)
+    ranked = [(r, fair_key(r, focus, pol, use, tot)) for r in reqs]
+    ranked.sort(key=(lambda pair: (not repair(pair[0]), pair[1])) if repair else lambda pair: pair[1])
+    return ranked
+
+
+def eligible_hosts(hosts, need, count, *, tie=None, repair=None, explain=False):
+    """在可用主机中筛卡数、按装箱顺序试放。fit 还需逐机解释卡数不足。"""
+    if need and not explain:
+        hosts = [h for h in hosts if not _P.card_fit_rank(count(h), need)[0]]
+    if len(hosts) < 2:
+        return hosts
+
+    def rank(h):
+        return (not repair(h) if repair else False, _P.card_fit_rank(count(h), need), tie(h) if tie else 0)
+    return sorted(hosts, key=rank)
+
+
+def select_placement(hosts, probe):
+    """按序试放到第一个可行位置，失败由各快照撤销试探状态。"""
+    for h in hosts:
+        got = probe(h)
+        if got is not None:
+            return got
+    return None
+
+
+def probe_snapshot(S, **updates) -> dict:
+    """只隔离试放会修改的预约表，任务与卡按需由调用方提供。"""
+    return dict(S, holds=dict(S["holds"]), gholds=dict(S.get("gholds") or {}), gfirst={}, **updates)
+
+
+def evaluate_candidate(x, S, t, pre=None, *, probe=False, dyn=None):
+    """试放仅隔离 place 会写的预约表。动态让核只对当前候选生效。"""
+    if probe:
+        S = probe_snapshot(S)
+    if dyn is None:
+        return place(x, S, t, pre)
+    old = S.get("gpu_cpu_dyn")
+    S["gpu_cpu_dyn"] = dyn
+    try:
+        return place(x, S, t, pre)
+    finally:
+        if old is None:
+            S.pop("gpu_cpu_dyn", None)
+        else:
+            S["gpu_cpu_dyn"] = old
+
+
+def _barrier_due(r, now, pol):
+    return now - r["since"] >= pol["cap"] and not r.get("no_hold") and not _is_hold_req(r)
+
+
+def reserve_barrier(r, now, pol, blocked, current):
+    """只为本轮首个等满上限且因资源受阻的请求建屏障。"""
+    return blocked and current is None and _barrier_due(r, now, pol)
+
+
+def barrier_blocks(r, now, until):
+    return not _is_hold_req(r) and not fits_before(now, r.get("dur"), until)
+
+
+def needs_reservation(r, now, pol):
+    """独占请求可以提前留卡，只有等满上限才能拦住其他卡上的回填。"""
+    return _barrier_due(r, now, pol) or (not r.get("no_hold") and not _is_hold_req(r) and
+            _P.effective_excl(r.get("ngpu"), r.get("excl"), r.get("share_gpu")) in ("gpu", "host"))
+
+
+def pool_reservation(waits, holders):
+    """只在能承接的主机间选一个排空点，返回主机和预计等待秒数。"""
+    h = _P.pool_hold_pick(waits, holders, _C.POOL_HOLD_HYST_S, _C.POOL_HOLD_BUCKET_S)
+    return h, waits[h][1] if h is not None and waits[h][0] == 0 else None
+
+
+def par_level(hi, lane, now):
+    n, t = hi.get(lane, (0, 0))
+    return n if now - t <= _C.PAR_REFILL_S else 0
+
+
+def note_parallel(hi, steps, lane, now, n, added):
+    """补位刷新高水位，只有提高并行数才重开观察窗。"""
+    level = par_level(hi, lane, now)
+    if added and n > level:
+        steps[lane] = now
+    if n and n >= level:
+        hi[lane] = (n, now)
+
+
+def ramp_wait(n, level, last, now):
+    """首行与补位免等。观察窗内仍可由调用方限定落到纯空卡。"""
+    if not n or n < level or last is None:
+        return 0
+    return max(0, last + _C.PAR_STEP_S - now)
+
+
+def apply_charge(x, use=None, cuse=None, *, S=None, cs=None, t=None, end=None, cards=None):
+    """提交一次资源或份额记账。admit 在回调确认后才扣份额，推演按落机记资源。"""
+    if use is not None and x.get("project"):
+        p = x["project"]
+        ch = x.get("charge") or 0.0
+        if cards is not None:
+            ch = charge_hours(cards, None if end is None else max(0.0, (end - t) / 60.0))
+        use[p] = use.get(p, 0.0) + ch
+        if cuse is not None:
+            cuse[p] = cuse.get(p, 0.0) + ch
+    if S is None:
+        return x
+    job = acct_job(x, cs, t, end, S["cpu_cap"], snap_ngpus(S))
+    if cards is not None:
+        job["cards"] = cards
+    if x.get("cap_new"):
+        job["cap_new"] = True
+    if (x.get("par") or 1) > 1:
+        lane = job["lane"]
+        n = 1 + sum(1 for y in S["jobs"] if (y.get("lane") or y["key"]) == lane and (y.get("t0") is None or y["t0"] <= t))
+        hi = S.setdefault("par_hi", {})
+        if lane not in hi and x.get("par_lvl"):
+            hi[lane] = (x["par_lvl"], t)
+        note_parallel(hi, S.setdefault("par_t", {}), lane, t, n, True)
+    return job
+
+
 def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None, cuse=None, contended=None, holds=None):
     """一轮放行的规则（tick 真放行、simulate 推演与 FitHost.queue_block 共用，规则只在这一处）。"""
     use, left, barrier, until, out = dict(use), list(reqs), None, False, []
@@ -1457,18 +1581,13 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             charge_c = bool(contended)
     bpos = None                                    # 屏障的排位：推出 until 后记进去
     has_owner_prio = bool(pol.get("owner_projects"))
-    keys = None                                    # 各请求的 fair_key 排序键：只在用量变化（放行、成组留资源）时重算
+    ranked = None
     while left:
-        if keys is None:
-            tot = person_use(pol, cuse_map)
-            keys = [fair_key(x, focus, pol, use, tot) for x in left]
-        if repairs:
-            ranked = keys
-            i = min(range(len(left)), key=lambda n: (not _CR.match(repairs, left[n], now), ranked[n]))
-        else:
-            i = min(range(len(left)), key=keys.__getitem__)
-        r = left.pop(i)
-        not_owner, puse, not_focus, ratio, _ = keys.pop(i)
+        if ranked is None:
+            repair = (lambda r: _CR.match(repairs, r, now)) if repairs else None
+            ranked = iter(candidate_order(left, focus, pol, use, cuse_map, repair))
+        r, (not_owner, puse, not_focus, ratio, _) = next(ranked)
+        left.remove(r)
         pk = (pol.get("own") or {}).get(r["project"])
         pw = _person_weight(pol, pk)
         pos = {"n": len(out) + 1, "puse": round(puse, 3), "focus": not not_focus, "ratio": round(ratio, 3)}
@@ -1481,7 +1600,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             if until is False:
                 until = shadow(barrier)            # 后面有请求才推（推演里只排屏障一个时不再往下推）
                 bpos["until"] = until and round(until)
-            if not fits_before(now, r.get("dur"), until):
+            if barrier_blocks(r, now, until):
                 out.append((r, "让位：%s 的 %s 已等 %d 分钟（等了 %d 分钟以上的不再被越过%s）" % (
                     barrier["project"], barrier["name"], (now - barrier["since"]) / 60, pol["cap"] / 60,
                     "；它预计 %s 能放行，这之前跑得完的才放" % _C.now_str(until)[5:16] if until else ""),
@@ -1489,7 +1608,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
                 continue
             r["_bar_until"] = until
         mine = pending.pop(r["key"], None) if pending else None
-        can_bar = not barrier and now - r["since"] >= pol["cap"] and not r.get("no_hold") and not hold(r)
+        can_bar = not barrier and _barrier_due(r, now, pol)
         defer = pending if can_bar else {}
         if mine and pending and not can_bar:
             cards = set(mine["cards"])
@@ -1512,11 +1631,8 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
         if res is SKIP:
             continue
         if res is None or r.get("code") == "gang_hold":
-            ch = r.get("charge") or 0.0
-            use[r["project"]] = use.get(r["project"], 0.0) + ch
-            if charge_c:
-                cuse_map[r["project"]] = cuse_map.get(r["project"], 0.0) + ch
-            keys = None
+            apply_charge(r, use, cuse_map if charge_c else None)
+            ranked = None
         if res is None:
             if repairs:  # 启动阶段失败也会返回 None，只有确认启动才会从 holds 取走预约
                 repairs = _CR.active(holds, now)
@@ -1528,7 +1644,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             pos["hold_host"] = r["no_hold"]
             if is_res and r.get("code") != "pool_hold_other":
                 why = "%s；已由主机 %s 预约排空%s，本机不陪等" % (why, r["no_hold"], r.get("hold_eta") or "")
-        if is_res and can_bar:
+        if reserve_barrier(r, now, pol, is_res, barrier):
             for hk in pending:
                 holds.pop(hk, None)
             pending.clear()

@@ -284,16 +284,15 @@ class FitHost:
         src_s = e["src" if gpu else "ram_src"]
         hint = _S.is_hint_src(src_s)
         free = _S.card_free(S)
-        scratch = lambda: dict(S, holds=dict(S["holds"]), gholds=dict(S["gholds"]))   # place 会在留卡、成组留资源里记这一行：判断用副本，不改快照
-        S0 = scratch()
-        full = _S.place(dict(x), S0, t)
+        S0 = _S.probe_snapshot(S)
+        full = _S.evaluate_candidate(x, S0, t)
         if full[0] is None and (S0["code"] or "").startswith("nofit"):    # labmon 全停也放不下（nofit）：这台跑不了，排在已有车道后面也不会跑（#94）
             self.last_nofit = True
             return None, full[1] + " → 这台跑不了"
         sel = _S.solo_cards(S, x, hint, [c["i"] for c in S["cards"] if (x["allowed"] is None or c["i"] in x["allowed"])
                                          and c["uuid"] not in self.slack["bound"]] if gpu else None, self.solo)
         if gpu:
-            cs, why, _ = _S.place(dict(x, allowed=sel), scratch(), t)
+            cs, why, _ = _S.evaluate_candidate(dict(x, allowed=sel), S, t, probe=True)
             solo = [self.solo[u] for u in (c["uuid"] for c in (full[0] or [])) if u in self.solo]
             if cs is None and solo and not hint:
                 return None, "这次已把没有实测的 %s 分到卡 %s → 不与它同卡" % ("、".join(solo), ",".join(str(c["i"]) for c in full[0] if c["uuid"] in self.solo))
@@ -340,7 +339,7 @@ class FitHost:
                 "；它单跑时利用率约 %d%%" % e["util"] if e["util"] is not None else "", "；同卡 %d 条时约要 %.0f 分钟（%s）" % (k, d["min"], d["src"]) if d else "")
         else:
             say = "不用 GPU，内存要 %.0f GiB（%s）、%d 核（%s）" % (rneed, rsrc, need, csrc)
-        S["jobs"].append(_S.acct_job(x, cs, t, None, S["cpu_cap"], _S.snap_ngpus(S)))
+        S["jobs"].append(_S.apply_charge(x, S=S, cs=cs, t=t))
         _CR.take(S["holds"], x, t)
         self.lanes.append((r["name"], [y["i"] for y in cs]))
         if hint:                                          # 没有实测的不与别的同卡（同一次 fit 后面分的也算）
@@ -529,16 +528,17 @@ def fit_list(p, root, jobs, project, hosts):
     while left:
         n, c, _ = left[0]
         ng_need = _Q.job_of(n, c)["ngpu"]
-        done = False
-        for fh in sorted(fhs, key=lambda f: (_P.card_fit_rank(len(f.cards), ng_need), len(f.lanes), f.other["running"] + f.other["queued"], f.other["until"] or 0.0, fhs.index(f))):
+        ordered = _S.eligible_hosts(fhs, ng_need, lambda f: len(f.cards), explain=True,
+                                    tie=lambda f: (len(f.lanes), f.other["running"] + f.other["queued"], f.other["until"] or 0.0))
+
+        def probe(fh):
             r, e, x = fh.req(q, n, c, None)
             say, why = fh.open(r, e, x, now)
             if say:
                 fh.say.append("  %s ← 卡 %s：%s" % (n, ",".join(map(str, fh.lanes[-1][1])), say) if x["ngpu"] else "  %s（不用 GPU）：%s" % (n, say))
-                done = True
-                break
+                return fh
             fh.why = "%s：%s" % (n, why)
-        if not done:
+        if _S.select_placement(ordered, probe) is None:
             break
         left.pop(0)
     for fh in fhs:

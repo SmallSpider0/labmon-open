@@ -163,6 +163,129 @@ class SimAdmitParityMatrixTest(SmallTest):
         cls._td.cleanup()
         super().tearDownClass()
 
+    def _dispatch(self, lanes, snaps, pol, **kw):
+        views = {h: self.m.shared_room(s, s["jobs"], NOW, nrun=len(s["jobs"])) for h, s in snaps.items()}
+        runner = self.m.forecast._BacklogRunner(NOW, lanes, views, pol=pol, **kw)
+        runner._tick(NOW, lambda t: None)
+        return runner
+
+    def _admit(self, lanes, snap, pol, *, shadow=lambda r: None, **kw):
+        reqs = [dict(x, key=q["key"], since=q["since"]) for q in lanes for x in q["jobs"]]
+        ran = []
+
+        def launch(r):
+            cs, why, res = self.m.place(r, snap, NOW)
+            if cs is None:
+                return why, res
+            ran.append(r["name"])
+            snap["jobs"].append(self.m.acct_job(r, cs, NOW, NOW + r["dur"] * 60, snap["cpu_cap"], len(snap["cards"])))
+
+        waiting = self.m.admit(reqs, kw.get("focus", set()), pol, kw.get("use", {}), NOW, launch, shadow,
+                               cuse=kw.get("cuse"), holds=snap["holds"])
+        return ran, waiting
+
+    def test_host_filter_and_failed_probe_keep_state(self):
+        pool = {"h0": 1, "h1": 4, "h2": 2, "h3": 2}
+        hosts = self.m.eligible_hosts(list(pool), 2, pool.get)
+        self.assertEqual(hosts, ["h2", "h3", "h1"])
+        snap = _snap([_card()], jobs=[_run_job("busy", ["G0"])])
+        before = copy.deepcopy(snap)
+        cards, _, res = self.m.evaluate_candidate(_spec("first", excl="gpu"), snap, NOW, probe=True, dyn=2)
+        self.assertIsNone(cards)
+        self.assertTrue(res)
+        self.assertEqual(snap, before)
+
+    def test_first_dispatch_stable_fair_order(self):
+        pol = dict(self.m.POLICY, own={"p": "u", "q": "u", "r": "v"}, pw={"u": 2}, w={"p": 3})
+        for age, focus, debt, first in [(90, set(), 2, "early"), (10, set(), 2, "early"), (0, set(), 2, "late"),
+                                        (90, {"q"}, 2, "focus"), (90, {"q"}, 8, "light")]:
+            with self.subTest(age=age, focus=focus, debt=debt):
+                kw = dict(focus=focus, use={"p": 3, "q": 2}, cuse={"p": debt, "r": 2})
+                lanes = [dict(key=k, project=p, since=NOW - a, hosts=["h0", "h1"], par=2,
+                              run=[(p, "active", NOW + 600, 1)] if k == "z" else [],
+                              jobs=[_spec(n, project=p, vram=20)])
+                         for k, p, a, n in [("z", "p", age, "early"), ("a", "p", 10, "late"),
+                                            ("b", "q", 100, "focus"), ("c", "r", 100, "light")]]
+                ran, _ = self._admit(lanes, _snap([_card()]), pol, **kw)
+                runner = self._dispatch(lanes, {"h0": _snap([_card()]), "h1": _snap([_card()])}, pol, **kw)
+                self.assertEqual(ran, [first])
+                self.assertEqual(runner.out[0]["name"], ran[0])
+
+    def test_first_dispatch_wait_cap_backfill_and_tag(self):
+        pol = dict(self.m.POLICY, cap=600)
+        for age, tag, dur, ok in [(599, None, 60, True), (600, None, 60, False),
+                                  (600, None, 25, True), (600, "full", 60, True)]:
+            with self.subTest(age=age, tag=tag, dur=dur):
+                snap = _snap([_card()], jobs=[_run_job("busy", ["G0"], tag="full")], tags={"full": 1})
+                lanes = [dict(key=x["key"], project=x["project"], since=NOW - a, hosts=["h"], jobs=[x])
+                         for x, a in [(_spec("head", vram=20, tag=tag), age), (_spec("tail", dur=dur), 1)]]
+                ran, waiting = self._admit(lanes, copy.deepcopy(snap), pol, shadow=lambda r: NOW + 1800)
+                self.assertEqual(bool(waiting[0][2].get("barrier")), age >= 600 and not tag)
+                self.assertEqual(ran, ["tail"] if ok else [])
+                runner = self._dispatch(lanes, {"h": snap}, pol)
+                self.assertEqual([e["name"] for e in runner.out], ran)
+
+    def test_unknown_shadow_does_not_waive_wait_cap(self):
+        pol = dict(self.m.POLICY, cap=600)
+        snap = _snap([_card()], jobs=[_run_job("busy", ["G0"])])
+        lanes = [dict(key=x["key"], project=x["project"], since=NOW - a, hosts=["h"], jobs=[x])
+                 for x, a in [(_spec("head", vram=20), 600), (_spec("tail", dur=60), 1)]]
+        ran, waiting = self._admit(lanes, copy.deepcopy(snap), pol)
+        self.assertTrue(waiting[0][2]["barrier"])
+        self.assertEqual(ran, [])
+        runner = self._dispatch(lanes, {"h": snap}, pol, horizon=300)
+        self.assertEqual(runner.out, [])
+
+    def test_first_dispatch_exclusive_card_keeps_other_card_available(self):
+        pol = dict(self.m.POLICY, cap=600)
+        snap = _snap([_card(), _card(1)], jobs=[_run_job("busy", ["G0"]), _run_job("busy2", ["G1"])])
+        lanes = [dict(key=x["key"], project=x["project"], since=NOW - a, hosts=["h"], jobs=[x])
+                 for x, a in [(_spec("exclusive", excl="gpu"), 10), (_spec("tail", dur=60), 1)]]
+        live = copy.deepcopy(snap)
+        ran, waiting = self._admit(lanes, live, pol)
+        self.assertFalse(waiting[0][2].get("barrier"))
+        self.assertEqual(live["holds"]["q:exclusive"]["cards"], ["G0"])
+        self.assertEqual(ran, ["tail"])
+        runner = self._dispatch(lanes, {"h": snap}, pol)
+        self.assertEqual([(e["name"], e["gpus"]) for e in runner.out], [(ran[0], [1])])
+
+    def test_parallel_launch_step_per_host_and_empty_card(self):
+        for count, hosts, level, delay in [(1, 1, 0, 60), (2, 1, 0, 0), (1, 2, 0, 0), (1, 1, 2, 0)]:
+            with self.subTest(cards=count, hosts=hosts, level=level):
+                snap = _snap([_card(i) for i in range(count)])
+                views = {str(i): self.m.shared_room(snap, [], NOW) for i in range(hosts)}
+                q = dict(key="lane", kind="queue", since=NOW, par=2, par_lvl=level, allowed=None, project="pa",
+                         hosts=list(views), jobs=[_spec("one"), _spec("two")])
+                out, stuck = self.m.backlog_sched(NOW, [q], views)
+                self.assertEqual(stuck, {})
+                self.assertEqual([e["t0"] for e in out], [NOW, NOW + delay])
+                if hosts == 1:
+                    sim, stuck = self.m.simulate(NOW, snap, [q], set())
+                    self.assertEqual([e["t0"] for e in sim], [e["t0"] for e in out])
+
+    def test_dependency_unlock_inside_observation_window(self):
+        # 第二行晚入窗，仍应在第一行的观察窗到期时醒来。
+        snap = _snap([_card()])
+        lane = dict(key="lane", project="pa", hosts=["h"], par=2, kind="queue", since=NOW, allowed=None,
+                    jobs=[_spec("one"), _spec("two", deps=["gate"])])
+        ends = {("pa", "gate"): NOW + 15}
+        sim, _ = self.m.simulate(NOW, snap, [lane], set(), ends=ends)
+        shared, _ = self.m.backlog_sched(NOW, [lane], {"h": self.m.shared_room(snap, [], NOW)}, ends=ends)
+        self.assertEqual([[e["t0"] - NOW for e in out] for out in (sim, shared)], [[0, 60], [0, 60]])
+
+    def test_running_lane_keeps_only_remaining_observation_window(self):
+        active = dict(_run_job("active", ["G0"], t0=NOW - 15), lane="lane")
+        snap = dict(_snap([_card()], jobs=[active]), par_t={"lane": NOW - 15})
+        orig = copy.deepcopy(snap)
+        q = dict(key="lane", kind="queue", project="pa", since=NOW, par=2, par_lvl=1, allowed=None,
+                 hosts=["h"], run=[("pa", "active", active["t1"])], jobs=[_spec("next")])
+        view = self.m.shared_room(snap, snap["jobs"], NOW, nrun=1)
+        sim, _ = self.m.simulate(NOW, snap, [q], set())
+        shared, _ = self.m.backlog_sched(NOW, [q], {"h": view})
+        self.assertEqual([e["t0"] for e in sim], [NOW + 45])
+        self.assertEqual([e["t0"] for e in shared], [NOW + 45])
+        self.assertEqual(snap, orig)
+
     def test_vram_hist_other_and_keep_no_ghost_admit_or_false_nofit(self):
         # 1) 卡 24 GiB、外部 other=10 GiB（free=14 GiB）、历史估 vram=20 GiB：真放行拒放，推演不得因 total 缩水幽灵放行
         s_other = _snap([_card(0, total=24576, other=10240, free=14336)])
@@ -805,6 +928,34 @@ class SimAdmitMultiHostParityTest(MediumTest):
         w1.assign_pool_holds([r], {"tags": {}}, NOW, pol)
         self.assertEqual(r.get("no_hold"), "h2")
 
+    def test_pool_holder_and_backfill_match_live_assignment(self):
+        w = self.hosts.worker("h1")
+        w.info = _host_info("h1", 1, total_mb=24576.0, free_mb=24000.0, mem_gb=128.0, cpu=16.0)
+        q = self.hosts.share("domain", "lane", ["head|true   # exclusive=gpu vram=4 est_min=20"], "pa")
+        pol = dict(self.m.POLICY, claim=[{"pool": "domain", "projects": ["pa"]}])
+        self.hosts.sched("h1", pol)
+        _, reqs = w.requests([q], False, pol=pol)
+        head = reqs[0]
+        w.prep(head, NOW, {"tags": {}})
+        head["since"] = NOW - 10
+        snaps = {h: _snap([_card()], jobs=[_run_job("busy" + h, ["G0"], t1=NOW + wait)])
+                 for h, wait in [("h1", 1800), ("h2", 600)]}
+        views = {h: self.m.shared_room(s, s["jobs"], NOW, nrun=1) for h, s in snaps.items()}
+        self.hosts.status("h2", caps=list(self.m.CAPS), shared_pools=["domain"], shared_scope={"domain": ["pa"]},
+                          shared_room=views["h2"], info=_host_info("h2", 1), gpu_procs=[], external=[], overrides=[])
+        w.peers(NOW, every=0)
+        with mock.patch.object(w, "snapshot", return_value=copy.deepcopy(snaps["h1"])):
+            w.assign_pool_holds([head], {"tags": {}}, NOW, pol)
+        self.assertEqual(head.get("no_hold"), "h2")
+        x = _spec("head", excl="gpu", dur=20, vram=4)
+        tail = _spec("tail", dur=60)
+        lanes = [dict(key=r["key"], project="pa", since=NOW - age, hosts=list(views), jobs=[r])
+                 for r, age in [(x, 10), (tail, 1)]]
+        runner = self.m.forecast._BacklogRunner(NOW, lanes, views, pol=pol)
+        runner._tick(NOW, lambda t: None)
+        self.assertEqual(runner.prev_hold[(x["key"], 0)], [head["no_hold"]])
+        self.assertEqual([(e["name"], e["host"]) for e in runner.out], [("tail", "h1")])
+
     def test_disk_gate_and_mem_gate_clear_shared_take_and_refresh_plan_key(self):
         w = self.hosts.worker("h1")
         w.info = _host_info("h1", 1, total_mb=24576.0, free_mb=24576.0, mem_gb=128.0, cpu=16.0)
@@ -978,7 +1129,8 @@ class SimplificationWhitelistRatchetTest(SmallTest):
             self.assertTrue(isinstance(desc, str) and len(desc.strip()) >= 8)
 
         # 白名单绝不能混入已收口的 ① 类真实准入核心（防倒退）
-        forbidden = {"vram", "ram", "cpu", "ext_busy", "ext_theirs", "effective_excl", "owner_default", "card_cap"}
+        forbidden = {"vram", "ram", "cpu", "ext_busy", "ext_theirs", "effective_excl", "owner_default", "card_cap",
+                     "par_step_cooldown", "io_throttle_advisory", "candidate_order", "pool_hold", "wait_cap"}
         self.assertEqual(set(keys) & forbidden, set())
 
         # 与 docs/worker.md「推演 vs 真放行刻意简化边界」表格 1:1 双向同步

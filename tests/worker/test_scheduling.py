@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -995,8 +996,8 @@ class GpuCpuReserveTest(LargeTest):
         (root / "logs").mkdir()
         q = {"key": "q", "root": str(root), "jobs": "jobs/q.txt", "jobs_path": str(root / "jobs" / "q.txt"),
              "state": str(root / "state"), "logs": str(root / "logs"), "env": None, "project": "pa", "gpus": None, "stop": "term", "par": 1}
-        base_nice = os.nice(0)
-        py_cmd = "%s -c 'import os; print(os.environ[\"LABMON_CPUS\"], os.nice(0))'" % sys.executable
+        base_nice = os.getpriority(os.PRIO_PROCESS, 0)
+        py_cmd = "%s -c 'import os; print(os.environ[\"LABMON_CPUS\"], os.getpriority(os.PRIO_PROCESS, 0))'" % sys.executable
 
         def run_one(name, gpus_info, ngpu=0, cpus=16):
             w.info = {"gpus": gpus_info, "cpu_quota": 17.0, "mem": {"limit": 100.0, "anon": 5.0}}
@@ -1012,9 +1013,17 @@ class GpuCpuReserveTest(LargeTest):
 
         gpu_list = [{"i": 0, "uuid": "GPU-a", "name": "fake", "total": 46068.0, "free": 45000.0}]
         # GPU 主机 + 纯 CPU 16 核 -> 封顶 15 核、nice +10
-        cpus_gpu_host, nice_gpu_host = run_one("cpu_on_gpu", gpu_list, ngpu=0, cpus=16)
+        with mock.patch("subprocess.Popen", wraps=subprocess.Popen) as launched:
+            cpus_gpu_host, nice_gpu_host = run_one("cpu_on_gpu", gpu_list, ngpu=0, cpus=16)
         self.assertEqual(cpus_gpu_host, 15)
-        self.assertGreaterEqual(nice_gpu_host, min(19, base_nice + self.m.CPU_ONLY_NICE))
+        try:
+            os.nice(0)
+        except PermissionError:
+            # 沙箱禁止设置进程优先级，核对实际启动命令及拒绝后的执行结果。
+            self.assertTrue(any("nice -n %d bash" % self.m.CPU_ONLY_NICE in str(c.args[0]) for c in launched.call_args_list))
+            self.assertEqual(nice_gpu_host, base_nice)
+        else:
+            self.assertGreaterEqual(nice_gpu_host, min(19, base_nice + self.m.CPU_ONLY_NICE))
         # GPU 主机 + GPU 任务 16 核 -> 不封顶、不降 nice
         cpus_gpu_job, nice_gpu_job = run_one("gpu_on_gpu", gpu_list, ngpu=1, cpus=16)
         self.assertEqual(cpus_gpu_job, 16)
@@ -1110,7 +1119,7 @@ class GpuCpuReserveTest(LargeTest):
             S["jobs"][0]["lane"] = "qg"
             S["jobs"][1]["lane"] = "qc"
             q_gpu = {
-                "key": "qg", "kind": "queue", "project": "pg", "allowed": None, "since": self.now, "par": 3,
+                "key": "qg", "kind": "queue", "project": "pg", "allowed": None, "since": self.now, "par": 3, "par_lvl": 3,
                 "jobs": [
                     dict(self.job("g2", ngpu=1, cpus=2, vram=8.0, dur=60.0), project="pg"),
                     dict(self.job("g3", ngpu=1, cpus=2, vram=8.0, dur=60.0), project="pg"),
@@ -1273,7 +1282,7 @@ class GpuCpuReserveTest(LargeTest):
         # 2) simulate 推演同样不死锁：g2/g3 在 t=now 放行，c2 排在 t+3600
         q_cpu = {"key": "qc", "kind": "queue", "project": "pc", "allowed": None, "since": old_since, "par": 2,
                  "jobs": [dict(self.job("c2", ngpu=0, cpus=7, dur=120.0), project="pc")]}
-        q_gpu = {"key": "qg", "kind": "queue", "project": "pg", "allowed": None, "since": self.now, "par": 3,
+        q_gpu = {"key": "qg", "kind": "queue", "project": "pg", "allowed": None, "since": self.now, "par": 3, "par_lvl": 3,
                  "jobs": [dict(self.job("g2", ngpu=1, cpus=2, vram=8.0, dur=60.0), project="pg"),
                           dict(self.job("g3", ngpu=1, cpus=2, vram=8.0, dur=60.0), project="pg")]}
         out, stuck = self.m.simulate(self.now, S, [q_cpu, q_gpu], set(), use={"pg": 10.0, "pc": 0.0})
@@ -1356,6 +1365,7 @@ class GpuCpuReserveTest(LargeTest):
              mock.patch.object(self.m, "cpu_quota", return_value=12.0), \
              mock.patch.object(os, "sched_getaffinity", create=True, return_value=set(range(16))), \
              mock.patch.object(os, "sched_setaffinity", create=True, side_effect=fake_setaff), \
+             mock.patch.object(self.m, "pstart", return_value=None), \
              mock.patch("subprocess.Popen", side_effect=fake_popen):
             self.assertIsNone(w.start(q, mk_job("c1", 4), []))
             self.assertIsNone(w.start(q, mk_job("c2", 4), []))
@@ -1433,6 +1443,7 @@ class GpuCpuReserveTest(LargeTest):
              mock.patch.object(self.m, "cpu_quota", return_value=8.0), \
              mock.patch.object(os, "sched_getaffinity", create=True, return_value=set(range(16))), \
              mock.patch.object(os, "sched_setaffinity", create=True), \
+             mock.patch.object(self.m, "pstart", return_value=None), \
              mock.patch("subprocess.Popen", side_effect=fake_popen):
             self.assertIsNone(w.start(q, mk_job("g1", 4, ngpu=1), [{"i": 0, "uuid": "GPU-a"}]))
             self.assertIsNone(w.start(q, mk_job("z1", 0, ngpu=0), []))
@@ -1506,6 +1517,7 @@ class GpuCpuReserveTest(LargeTest):
              mock.patch.object(self.m, "cpu_quota", return_value=8.0), \
              mock.patch.object(os, "sched_getaffinity", create=True, return_value=set(range(16))), \
              mock.patch.object(os, "sched_setaffinity", create=True, side_effect=PermissionError("denied")), \
+             mock.patch.object(self.m, "pstart", return_value=None), \
              mock.patch("subprocess.Popen", side_effect=fake_popen):
             self.assertIsNone(w.start(q, job, []))
         self.assertTrue(preexec_ran[0])

@@ -1125,17 +1125,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def par_level(self, k, now):
         """这条清单（队列 key）近 PAR_REFILL_S 同时跑到过的行数（#176）：在跑的少于它时再放一行是补位（跑完空出的格），不是往上加；过期了为 0。"""
-        n, t = self.par_hi.get(k, (0, 0))
-        return n if now - t <= _C.PAR_REFILL_S else 0
+        return _S.par_level(self.par_hi, k, now)
 
     def par_note(self, k, now, add=0):
         """记下这条清单此刻同时跑着几行（#176）：不少于 par_level 的刷新它（达到过、这时还跑着这么多）。add=1 是 launch 刚放的那行（还没进 running）：
         超过 par_level 的是往上加，加行门槛的间隔（par_t）从它算；补位不动 par_t。一轮开头收尾之前（settle）、接管一行（adopt）也调，重启后在跑的行数就是达到过的。"""
-        n, lv = len(self.lane(k)) + add, self.par_level(k, now)
-        if add and n > lv:
-            self.par_t[k] = now
-        if n and n >= lv:
-            self.par_hi[k] = (n, now)
+        _S.note_parallel(self.par_hi, self.par_t, k, now, len(self.lane(k)) + add, add)
 
     def _ext_busy_uuids(self, gp=None):
         """此刻被外部进程/外部显存/外部不可停保活/卡住保活/旧队列占用的 GPU UUID 集合（整包委托唯一 pure.ext_busy_cards，#889）。"""
@@ -1199,13 +1194,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return None, why
         if ng_need <= 0:                          # 不用卡的行：只看限流（CPU 记账另由 place 管），不等利用率
             return None, None
-        if n < self.par_level(k, now):            # 补位：有这条清单能用的、没吃满的卡就只放它们，没有（卡都吃满）不限（同推演的 allowed 与 gpar）
+        level = self.par_level(k, now)
+        if n < level:            # 补位：有这条清单能用的、没吃满的卡就只放它们，没有（卡都吃满）不限（同推演的 allowed 与 gpar）
             return (cards if cards and [i for i in cards if allowed is None or i in allowed] else None), None
         if dry and n > actual_n:                  # 只读探测已往上模拟加过一行：纯空卡够则继续按纯空卡探测，否则等 PAR_STEP_S
             if can_empty:
                 return avail_empty, None
             return None, "这条清单本轮已往上加行，需等利用率窗口稳定后再加（并行 par=%d）" % (r["q"].get("par") or 1)
-        left = _C.PAR_STEP_S - (now - self.par_t.get(k, 0))
+        left = _S.ramp_wait(n, level, self.par_t.get(k), now)
         if left > 0:
             if can_empty:
                 return avail_empty, None          # 纯空卡免 PAR_STEP_S 爬坡，仅限落入纯空卡不拼忙卡（#889）
@@ -2349,21 +2345,22 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if not isinstance(sr, dict):
                 continue
             p_ng = int(sr.get("ng") if sr.get("ng") is not None else len(sr.get("cards") or ()))
-            if p_ng < ng_need or p_ng >= my_ng:
+            if p_ng >= my_ng:
                 continue
             if not _FC.host_can_hold(pst, pool_id, q.get("project"), list_pk, r.get("name"),
                                      now=now, dur_min=self.req_dur(r, cut=True)):
                 continue
-            cands.append((_P.card_fit_rank(p_ng, ng_need), h, pst))
-        cands.sort(key=lambda it: (it[0], it[1]))
-        for _, h, pst in cands:
+            cands.append((p_ng, h, pst))
+
+        def probe(item):
+            _, h, pst = item
             pt = pst.get("t") if isinstance(pst.get("t"), (int, float)) else now
             if now - pt > _C.STATUS_STALE_S:
-                continue
+                return None
             s_peer = _FC.room_run_snap(pst, pt)
             if _FC.host_ready_wait(s_peer, x, pt) == (0, 0.0):
                 return "池内少卡机 %s 此刻有空卡可接，优先由少卡机认领（%d 秒内未领则本机兜底）" % (h, int(_P.ANTI_FRAG_WAIT_S))
-        return None
+        return _S.select_placement(_S.eligible_hosts(cands, ng_need, lambda it: it[0]), probe)
 
     def place(self, r, S, launch=None):
         """真放行：按快照 S 调准入核心 place；能放就放（launch）并返回 None，否则返回 (等待原因, 是否卡在资源上)。
@@ -2396,13 +2393,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         # 反碎片让步必须在触发 stage_bg 拷依赖与修改 S["holds"] 之前无副作用探测并裁决，防白拷本地盘或误删预约（#889）
         af_why = self._anti_frag_yield(r, x, now_t)
         if af_why:
-            S_probe = dict(S, holds=dict(S["holds"]), gholds=dict(S["gholds"]), gfirst=dict(S["gfirst"]))
-            cards_probe, _, _ = _S.place(x, S_probe, now_t, lambda: pre(dry=True))
+            cards_probe, _, _ = _S.evaluate_candidate(x, S, now_t, lambda: pre(dry=True), probe=True)
             if cards_probe is not None:
                 r["code"] = None
                 return af_why, False
 
-        cards, why, res = _S.place(x, S, now_t, pre)
+        cards, why, res = _S.evaluate_candidate(x, S, now_t, pre)
         r["code"] = S["code"]
         r["flex"] = S.get("flex")
         if cards is None:
@@ -2436,8 +2432,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         被选主机中途掉线、满盘（disk_gate）、开内存闸门、drain/pause 或遇外部进程时自动切到次快主机。"""
         cands_reqs = [r for r in admit_reqs
                       if r.get("kind") == "queue" and (r.get("q") or {}).get("shared") and not r.get("stall")
-                      and (_P.effective_excl(r.get("ngpu"), r.get("excl"), r.get("share_gpu")) in ("gpu", "host")
-                           or now - r["since"] >= pol["cap"] or r["key"] in self.excl_hold)]
+                      and (_S.needs_reservation(r, now, pol) or r["key"] in self.excl_hold)]
         if not cands_reqs:
             return
         me_ok = not (self.disk_gate or {}).get("on") and not self.gate
@@ -2491,11 +2486,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     cands[h] = w_h
                 if pk_pair and (pk_pair[0], pk_pair[1]) in peer_holds_map[h]:
                     cur_holders.append(h)
-            holder = _P.pool_hold_pick(cands, cur_holders, _C.POOL_HOLD_HYST_S, _C.POOL_HOLD_BUCKET_S)
+            holder, wait = _S.pool_reservation(cands, cur_holders)
             if holder is not None and holder != self.host:
                 r["no_hold"] = holder
-                hk, hv = cands[holder]
-                r["hold_eta"] = "（预计约 %d 分钟后腾空）" % max(1, round(hv / 60)) if hk == 0 and hv > 0 else ""
+                r["hold_eta"] = "（预计约 %d 分钟后腾空）" % max(1, round(wait / 60)) if wait else ""
 
     def tick(self, queues, first):
         """一轮：收尾跑完的、读指令与设置 → 收集各队列队首与单元申请 → 采样、补全请求 → 保活与 GPU 现状 → 按 admit 放行 → 推演 → 记等待 → 扫本地与共享盘 → 写状态。"""
