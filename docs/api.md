@@ -223,7 +223,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 调度按公平排位先拼符合档位的在跑 VM，再用空卡，仍有需求才申请新卡。同卡并行受清单 `par=` 和实时余量限制，每追加一项须等全员确认在跑，32 项仅作失控保护。仅单 GPU 任务可拼，任一任务缺少正显存声明和有效同类历史，或写了 `excl=gpu|host`（亦可写 `exclusive=`），均独占。来源为 Agent 的新鲜 worker 状态，GPU 利用率须低于 90%，仅刚启动、显存全空且尚无进程样本时允许缺少利用率。可用显存扣除各任务尚未实占的预留后至少为新任务显存加 1 GiB。RAM 同样扣未实占预留并留出 worker 安全余量，CPU 按核数记账。冻结、停机、重置、抢救或租约未核实时不追加。
 
-并发上限按物理 VM 计数。热卡摘要保留单任务字段，另有 `slots`、`reserved_vram_gb`、`reserved_ram_gb`、`reserved_cpus`。空卡的 `slots` 为空。每项含 `attempt_id`、`job_id`、`owner`、`state`、`started_at`、`vram_gb`、`ram_gb`、`cpus` 和 `excl`。可见任务另有 `project`、`jobs_name`、`job_name`。拼卡时按实例和尝试关联实占 `used_vram_gb` 及进度 `progress`（当前步、总步数），缺采样为 `null`。普通成员在等待队列、热卡、槽位、抢卡任务和历史中均看不到其他任务的编号、尝试和项目，也看不到池主专属的同步阶段与交付凭据。
+并发上限按物理 VM 计数。热卡摘要保留单任务字段，另有 `slots`、`reserved_vram_gb`、`reserved_ram_gb`、`reserved_cpus`。空卡的 `slots` 为空。每项含 `attempt_id`、`job_id`、`owner`、`state`、`started_at`、`vram_gb`、`ram_gb`、`cpus` 和 `excl`。可见任务另有 `project`、`jobs_name`、`job_name`。拼卡时按实例和尝试关联实占 `used_vram_gb` 及进度 `progress`（当前步、总步数），缺采样为 `null`。普通成员在等待队列、热卡、槽位、抢卡任务和历史中均看不到其他任务的编号、尝试、项目、队列与失败说明，也看不到池主专属的同步阶段与交付凭据，但可见纯硬件机型顺位（`targets` / `accel`）。已加入该池的管理员可像算力池一样查看同池任务详情，但仍剥离池主供给端内部字段。
 
 同一实例以 `submitted_by` 和 `project` 分隔执行目录 `/tmp/labmon/workspaces/<用户>/<项目>/work`。同项目同用户共享代码、输入和缓存，同源 Drive 输入只拉一次，断点独立恢复。`LABMON_PROJ` 与 `LABMON_WORK_DIR` 均指向工作区根，解压只有一个顶层目录时命令的 `PWD` 进入该子目录。再次上传不刷新已有输入。依赖检查、补齐、执行和写回共用工作区的 `.cache`（`LABMON_CACHE`）与独立队列根下的 `.scratch`（`LABMON_SCRATCH`，成功后删除）。协议 `work_dir` 仍指向 `leases/<attempt_id>/work`，存独立清单、环境、日志与退出记录。输出和断点各用本次的 `LABMON_OUT_DIR` 和 `LABMON_CKPT_DIR`。自动交付只收输出目录和日志。从受理到交付确认均计入引用，最后一项清理时回收共享区。保卡撤任务登记，复用前按 worker 文件锁清除旧版无署名无期限排空。释卡才整机排空，停止中的实例拒绝预约与投递。
 
@@ -247,7 +247,7 @@ worker 启动、失败用量和重启接管共用尝试编号，带编号的用�
 - 只解析真实行尾 `#` 注释，顺位为行尾机型 > 队列默认 > 池默认。新建、追加和移入时忽略机型大小写并按首次出现去重。候选之间用英文逗号，不留空格。未知机型、空项或混入 CPU 返回 400。纯 CPU（`gpu=CPU` 或 `gpus=0`）不继承 GPU 顺位，池未列 CPU 时可开普通 CPU。继承 CPU 默认值时显式要求正卡数会报错。清单保留原文，执行时补齐默认值。重试按原文重算。
 - `vram=` 接受非负十进制数，可带 `G` 或 `GiB`，单位均为 GiB。未指定卡数时 `vram=0` 表示纯 CPU。正数按 worker 的 `need_mb(vram) = (vram + 1) × 1024` 筛选，须不超过 `accel_specs[机型].worker_vram_mib`。T4、L4、A100 的保守容量分别为 15、22、39 GiB，可申报上限为 14、21、38 GiB。标称 `vram_gb` 仅供展示，`vram=20` 可用 L4，`vram=24G` 会跳过 L4。
 - 机型、显存和 `high_mem=1` 同时生效。同型号按池内内存档顺序，遇 412 跳过冷却档。领取、热卡复用、拼卡和启动前均按当前允许档位复核。缩池不打断已运行任务。已领取申请保留原规格对账，迟到的禁用实例自动释卡，原任务继续排队。
-- 追加和跨队列移动回执的 `target_blocks` 只列无交集任务及原因，空对象表示没有选卡阻塞。池主与本人可在 `waiting[]` 查看 `targets`、`target_block_reason` 和 `why`。阻塞时 `eta_state=blocked`，其他任务可继续。开放匹配档位后自动重算。
+- 追加和跨队列移动回执的 `target_blocks` 只列无交集任务及原因，空对象表示没有选卡阻塞。`waiting[]` 的纯硬件 `targets` 与 `accel` 对同池成员公开（避免前端回退成池默认顺位）；`target_block_reason`、详细 `why` 与其他实验隐私字段仅池主、本人及已加入该池的管理员可见。阻塞时 `eta_state=blocked`，其他任务可继续。开放匹配档位后自动重算。
 
 `GET /api/colab/pools/colab:<owner>/host` 向池主和成员返回只读 `accel_specs`，按型号索引。每项含 `type`、可选的 `model`、`vram_gb` 与可选的 `vram_label`、系统内存 `ram_gb` 和 `high_ram_gb`（未单列的容量为 `null`）、参考消耗 `cu_label` 与 `cu_level`（1–4，0 表示未知）。参考消耗不参与计费。A100 条长按 40 GB，实际以分配为准。
 
@@ -286,7 +286,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 - 成员上限适用于每个人，含池主。按 `member_cu_7d` 达到上限时仅暂停此人的新单，滑动窗口用量回落后恢复。两项均为软上限，绝不终止已在跑的任务。
 - 单任务显式 `max_cu=`（或历史遗留 `default_max_cu`）按拼卡并发数平摊估算：达到 80% 时单 attempt 原子去重向提交者发一次双语预警（`project_alert`），达到 100% 才触发保存断点并停单（无提前早停边距，直接达 100% 不再补发预警）。
 
-池列表的 `pools[]`、详情的 `pool` 和 `/overview.json` 的 `colab_pools[]` 均返回以下字段。单人池同构，虚拟默认池权重为 1、消耗为 0。普通成员可见全池顺位与预估，其他提交者的 `project`、`queue`、`name` 置空，热卡、抢卡和账本摘要同步隐藏对应名称。
+池列表的 `pools[]`、详情的 `pool` 和 `/overview.json` 的 `colab_pools[]` 均返回以下字段。单人池同构，虚拟默认池权重为 1、消耗为 0。普通成员可见全池顺位、纯硬件 `targets`/`accel` 与预估，其他提交者的 `project`、`queue`、`name` 置空，热卡、抢卡和账本摘要同步隐藏对应名称；已加入该池的管理员可见同池任务详情（仍不含池主供给端私有字段）。
 
 | 字段 | 类型与含义 |
 |---|---|

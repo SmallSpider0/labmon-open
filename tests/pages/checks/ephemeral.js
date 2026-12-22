@@ -2792,6 +2792,19 @@ module.exports = function register(ctx) {
     has(idleCoolHtml, "池默认：L4 → A100", "无活跃任务仅剩冷却时显示过滤不可用档位后的池默认顺位");
     ok(run(C, 'colabGrabTargetsText(_colabEffectiveTargets([{accel:"T4"}], {"T4:std":true}))') === "T4",
       "全部档位不可用时应回退原列表，不返回空串掩盖配置");
+    // 单档 matched_target 直接显示机型（无「命中」或「顺位 1」），多档显示「顺位 N · 机型」
+    const singleMatchTxt = run(C, '_colabTaskTargetsText({targets:[{accel:"A100"}], matched_target:{accel:"A100", tier:1}}, [{accel:"L4"},{accel:"A100"}], null, {useMatched:true})');
+    ok(singleMatchTxt === "A100" && !singleMatchTxt.includes("命中") && !singleMatchTxt.includes("顺位"),
+      "单档 matched_target 应直接显示 A100：" + singleMatchTxt);
+    const multiMatchTxt = run(C, '_colabTaskTargetsText({targets:[{accel:"L4"},{accel:"A100"}], matched_target:{accel:"A100", tier:2}}, [{accel:"L4"}], null, {useMatched:true})');
+    ok(multiMatchTxt === "顺位 2 · A100" && !multiMatchTxt.includes("命中"),
+      "多档 matched_target 应显示顺位 2 · A100：" + multiMatchTxt);
+    const matchHtml = run(C, `colabGrabProgressSec({pool_id:"colab:boss", provider_online:true,
+      grab_progress:{next_check_at:${now + 30}, targets:[{accel:"L4"},{accel:"A100"}],
+        tasks:[{id:"t-s",status:"submitting",try_count:1,targets:[{accel:"A100"}],matched_target:{accel:"A100",tier:1}},
+               {id:"t-m",status:"submitting",try_count:1,targets:[{accel:"L4"},{accel:"A100"}],matched_target:{accel:"A100",tier:2}}]}}, ${now})`);
+    ok(!matchHtml.includes("命中 #") && matchHtml.includes(">顺位 2 · A100<") && matchHtml.includes(">A100<"),
+      "抢卡进度行应去掉命中前缀并区分单档与多档顺位文案");
     // 显式空交集 targets: [] 表示无匹配档位（已阻塞），绝不能回退为池默认
     const emptyIntGp = {
       next_check_at: now + 30, targets: [{accel: "L4"}, {accel: "A100"}],

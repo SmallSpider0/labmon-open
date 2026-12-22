@@ -207,7 +207,7 @@
   "rank_tip_sync_block": "Sync blocked: {text}",
   "rank_tip_sync_prep": "Sync stage: preparing inputs and checkpoints",
   "rank_tip_why": "Status: {why}",
-  "targets_matched_tier": "Matched #{tier} · ",
+  "targets_matched_tier": "Tier {tier} · ",
   "targets_hm_sp": " (High-RAM)",
   "targets_hm": "(High-RAM)",
   "targets_default": "Default order",
