@@ -2521,6 +2521,9 @@ def project_multigpu() -> dict:
 def overview_pool_timeline() -> dict:
     """#1081：总览时间线共享清单未来排队块（物理行 pool_plan + 池待领泳道）、多机共享清单去重计数与 stuck 提示（管理员视角）。"""
     d = copy.deepcopy(overview_shared())
+    for proj in d["projects"]:
+        if proj.get("id") == "proj-a":
+            proj["owner"] = "boss"
     d["hosts"][0]["pool_id"] = "shared"
     d["hosts"][0]["pool_label"] = "共有池"
     d["hosts"][0]["status"]["queues"] = []
@@ -2558,6 +2561,9 @@ def overview_pool_timeline() -> dict:
 def overview_pool_timeline_user() -> dict:
     """#1081：普通用户视角的总览共享清单时间线（他人池预计匿名斜纹、shared_lists 仅本人但队列数取池级去重、他人 stuck 零泄露）。"""
     d = copy.deepcopy(overview_pool_timeline())
+    for proj in d["projects"]:
+        if proj.get("id") == "proj-a":
+            proj["owner"] = "amy"
     d["hosts"][0]["status"]["shared_lists"] = []
     d["hosts"][1]["status"]["shared_lists"] = []
     d["pool"]["pools"][0]["queue"]["items"] = [

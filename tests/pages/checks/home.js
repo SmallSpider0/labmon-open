@@ -142,7 +142,7 @@ module.exports = function register(ctx) {
     const h = page(O, "#/");
     has(h, `#1 <span class="badge b-warn">屏障</span>`, "alpha_train_s2");
     has(h, `<td class="sm nw num" data-label="预计开跑" >${run(O, `ts(${NOW + 3 * H})`)}</td>`, "预计开跑");
-    has(h, 'data-tip="推演里排不上：推演到 7 天后还没轮到"', "beta_eval_s1");
+    has(h, 'data-tip="排期超出推演窗：推演到 7 天后还没轮到"', "beta_eval_s1");
     has(h, 'data-tip="被临时指令挡住的不推演"', "beta_eval_s2");
     has(h, "被旧 gpu_queue 占着", "队列受阻");
     const w = run(O, `(() => { const h = D.hosts[0]; const ws = h.status.waiting.map(w => ({...w, h})); return [rankTip(ws[1], ws), rankTip(ws[2], ws), rankTip(ws[3], ws), rankTip({...ws[2], since: null}, ws), rankTip(ws[4], ws)]; })()`);
