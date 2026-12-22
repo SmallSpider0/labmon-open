@@ -2326,6 +2326,43 @@ function registerProjectPoolGap875(ctx) {
     ok(ddCyc === "依赖成环：job_a、job_b", "cycle 死依赖标签不对：" + ddCyc);
     const ddWin = run(A5, `deadDepWhy({id: "ps/jobs/s.txt", dep: "cycle", win_deadlock: true}).short`);
     ok(ddWin === "并行窗口依赖死锁", "win_deadlock 标签不对：" + ddWin);
+
+    // 6. R1 P2 回归：历史空档完全落在 deadline_soft 内且存在更高优先级 wait（如显存不够）时，主标签保留具体等待原因，段级悬停同时含等待与软限流说明；硬停摆仍压过 wait
+    const {ctx: A6} = mkShared(
+      ["srv-a"],
+      [
+        {id: "j1", lane: "ps/jobs/s.txt", group: null, status: "done", host: "srv-a", start_ts: NOW - 6 * H, end_ts: NOW - 5 * H, est_min: 60},
+        {id: "j2", lane: "ps/jobs/s.txt", group: null, status: "done", host: "srv-a", start_ts: NOW - 2 * H, end_ts: NOW - H, est_min: 60},
+      ],
+      {unfinished: 0},
+      {"srv-a": [
+        {t: NOW - 6 * H, kind: "override", host: "srv-a", msg: "临时指令：续租截止", act: "add", okind: "deadline", target: null, until: NOW + 4 * H, at: NOW - H},
+        {t: NOW - 3.5 * H, kind: "wait", host: "srv-a", project: "proj-a", root: "/data/me/proj-a/ps", queue: "jobs/s.txt", name: "j2", why: "显存不够"},
+      ]}
+    );
+    run(A6, `TL.v = {a: ${-6 * H}, b: ${H}}; drawTimeline()`);
+    const tl6 = el(A6, "tlbox").innerHTML;
+    has(tl6, ">等待：显存不够<", "软限流区间内存在具体 wait 时主标签应保留等待原因而非续租限制：" + tl6);
+    ok(!tl6.includes(">srv-a 续租限制<"), "具体 wait 应压过软限流标签：" + tl6);
+    has(tips(tl6), "显存不够", "段级悬停应含具体 wait 原因");
+    has(tips(tl6), "srv-a 续租限制", "段级悬停应同时保留软限流说明");
+    // 硬停摆（drain，p=4）仍应压过同段 wait（p=5）
+    run(A6, `EV.events["srv-a"] = [
+      {t: ${NOW - 5 * H}, kind: "override", host: "srv-a", msg: "临时指令：drain 主机", act: "add", okind: "drain", target: null, until: ${NOW - 2 * H}},
+      {t: ${NOW - 3.5 * H}, kind: "wait", host: "srv-a", project: "proj-a", root: "/data/me/proj-a/ps", queue: "jobs/s.txt", name: "j2", why: "显存不够"},
+    ]; drawTimeline()`);
+    const tl6h = el(A6, "tlbox").innerHTML;
+    has(tl6h, ">srv-a 已停止放行<", "硬停摆区间仍应压过 wait 事件：" + tl6h);
+    ok(!tl6h.includes(">等待：显存不够<"), "硬停摆区间不应被 wait 事件替换标签：" + tl6h);
+    // 软限流段（[NOW-5H, NOW-3H]）与未覆盖段（[NOW-3H, NOW-2H]）：wait 仅发生在未覆盖段时，软限流段仍保留「维护限制」且未覆盖段显示 wait
+    run(A6, `EV.events["srv-a"] = [
+      {t: ${NOW - 5 * H}, kind: "override", host: "srv-a", msg: "维护截止", act: "add", okind: "deadline", target: "maint-1", until: ${NOW - 3 * H}, at: ${NOW - 2.5 * H}},
+      {t: ${NOW - 2.5 * H}, kind: "wait", host: "srv-a", project: "proj-a", root: "/data/me/proj-a/ps", queue: "jobs/s.txt", name: "j2", why: "等卡"},
+    ]; TL.v = {a: ${-6 * H}, b: ${H}}; drawTimeline()`);
+    const tl6s = el(A6, "tlbox").innerHTML;
+    has(tl6s, "srv-a 维护限制", "wait 不在软限流段内时软限流段应保留自身标签：" + tl6s);
+    has(tl6s, "等待：等卡", "未覆盖段仍应显示落在该段的 wait 原因：" + tl6s);
+    clean(tl6s, "#1613 R1 P2 软限流与 wait 优先级分段");
   });
 
 }

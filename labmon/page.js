@@ -1645,19 +1645,28 @@ function gapSegs(g) {
   }
   return segs;
 }
-// 还原服务端 wait 桶聚合的紧凑秒偏移 dt（向后兼容旧 n 字段），精确计算落入 [lo, hi] 的 (次数, 最新时刻)
+function segNonIvEvents(g, s0, s1, maxP) {
+  const clamp = v => Math.max(g.a, Math.min(g.b, v));
+  return g.why.filter(x => {
+    if ((x.t0 != null && x.t1 != null && x.t1 > x.t0) || ["restart", "renew", "eph_down"].includes(x.k)) return false;
+    if (x.p >= maxP) return false;
+    const e0 = clamp(x.first ?? x.t ?? g.a), e1 = clamp(x.t ?? x.first ?? g.b);
+    return e0 <= s1 && e1 >= s0;
+  });
+}
+// 还原服务端 wait 桶聚合的紧凑秒偏移 dt（向后兼容旧 n 字段），精确计算落入 [lo, hi] 的 (次数, 最新时刻, 最早时刻)
 function waitHitsIn(e, lo, hi) {
   if (Array.isArray(e.dt) && e.dt.length) {
-    let n = 0, latest = -Infinity;
+    let n = 0, latest = -Infinity, earliest = Infinity;
     for (const d of e.dt) {
       if (typeof d !== "number" || !Number.isFinite(d) || d < 0) continue;
       const ti = e.t - d;
-      if (ti >= lo && ti <= hi) { n++; if (ti > latest) latest = ti; }
+      if (ti >= lo && ti <= hi) { n++; if (ti > latest) latest = ti; if (ti < earliest) earliest = ti; }
     }
-    return n ? [n, latest] : null;
+    return n ? [n, latest, earliest] : null;
   }
   if (e.t < lo || e.t > hi) return null;
-  return [Number.isFinite(e.n) && e.n > 1 ? e.n : 1, e.t];
+  return [Number.isFinite(e.n) && e.n > 1 ? e.n : 1, e.t, e.t];
 }
 // 车道上相邻两次运行之间超过 10 分钟的空档，找能解释它的事件；当前尾部空档（opts.now）优先后端权威阻塞态，历史事件只留悬停详情
 function gapWhy(l, a, b, hb, hbCache, opts) {
@@ -1686,10 +1695,10 @@ function gapWhy(l, a, b, hb, hbCache, opts) {
         } else if (e.kind === "wait") {
           const hit = waitHitsIn(e, lo, b);
           if (!hit) continue;
-          const [cnt, latest] = hit;
+          const [cnt, latest, earliest] = hit;
           const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
-          if (prev) { prev.t = Math.max(prev.t, latest); prev.n += cnt; prev.hosts.add(hid); }
-          else waits.set(key, {t: latest, name: e.name || "", why, n: cnt, hosts: new Set([hid])});
+          if (prev) { prev.t = Math.max(prev.t, latest); prev.first = Math.min(prev.first, earliest); prev.n += cnt; prev.hosts.add(hid); }
+          else waits.set(key, {t: latest, first: earliest, name: e.name || "", why, n: cnt, hosts: new Set([hid])});
         }
       }
     }
@@ -1700,7 +1709,7 @@ function gapWhy(l, a, b, hb, hbCache, opts) {
     for (const w of waits.values()) {
       const hs = [...w.hosts].map(id => hostShort(hostOf(id)));
       const meta = [clipNames(hs, 3, t("member.page_unit_host")), w.n > 1 ? t("member.page_gap_wait_cnt", {n: w.n}) : ""].filter(Boolean).join(" · ");
-      out.push({p: 5, t: w.t, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (meta ? t("member.page_paren", {text: meta}) : "")});
+      out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (meta ? t("member.page_paren", {text: meta}) : "")});
     }
   } else {
     for (const e of evs(l.host)) {
@@ -1709,14 +1718,14 @@ function gapWhy(l, a, b, hb, hbCache, opts) {
       else if (e.kind === "wait") {
         const hit = waitHitsIn(e, lo, b);
         if (!hit) continue;
-        const [cnt, latest] = hit;
+        const [cnt, latest, earliest] = hit;
         const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
-        if (prev) { prev.t = Math.max(prev.t, latest); prev.n += cnt; }
-        else waits.set(key, {t: latest, name: e.name || "", why, n: cnt});
+        if (prev) { prev.t = Math.max(prev.t, latest); prev.first = Math.min(prev.first, earliest); prev.n += cnt; }
+        else waits.set(key, {t: latest, first: earliest, name: e.name || "", why, n: cnt});
       }
     }
     for (const w of waits.values()) {
-      out.push({p: 5, t: w.t, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (w.n > 1 ? t("member.page_paren", {text: t("member.page_gap_wait_cnt", {n: w.n})}) : "")});
+      out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (w.n > 1 ? t("member.page_paren", {text: t("member.page_gap_wait_cnt", {n: w.n})}) : "")});
     }
   }
   const fa = rowAtt(l, l.host, "lane").filter(x => x.t1 > a && x.t0 < b);
@@ -2360,25 +2369,35 @@ function laneRow(l, hb, y, h, c, {js, th, bh, bars, over}, runIdx) {
       if (gw > 34) s += drawPill(xa, xb, top1 ? top1.short : t("member.page_gap_unknown"), !!top1);
     } else {
       const fb = g.why.find(x => !(x.t0 != null && x.t1 != null && x.t1 > x.t0) && !["restart", "renew", "eph_down"].includes(x.k));
+      const usedEv = new Set();
       let widestGap = null;
       for (const seg of segs) {
         const sx0 = c.cl(seg.t0), sx1 = c.cl(seg.t1), sw = sx1 - sx0;
         if (sx1 <= xa || sx0 >= xb) continue;
         if (!seg.item) {
-          if (!widestGap || sw > widestGap.sw) widestGap = {sx0, sx1, sw};
+          if (!widestGap || sw > widestGap.sw) widestGap = {sx0, sx1, sw, t0: seg.t0, t1: seg.t1};
           continue;
         }
-        const k = seg.item.k;
+        const k = seg.item.k, isSoft = !!(seg.item.soft || k === "deadline_soft");
+        const segEvs = isSoft ? segNonIvEvents(g, seg.t0, seg.t1, seg.item.p) : [];
+        if (segEvs.length) usedEv.add(segEvs[0]);
+        const lab = segEvs.length ? segEvs[0].short : seg.item.short;
         const col = k === "down" ? "var(--bad)" : k === "ephoff" || k === "nospan" ? "var(--faint)" : k === "ret" ? "var(--accent)" : "var(--warn)";
         const dash = k === "deadline_soft" ? ` stroke-dasharray="3 2"` : "";
         s += `<line x1="${sx0}" x2="${sx1}" y1="${y + h / 2}" y2="${y + h / 2}" stroke="${col}" stroke-width="${k === "deadline_soft" ? 1.5 : 2}" stroke-opacity=".85"${dash} style="pointer-events:none"/>`;
-        s += sw > 34 ? drawPill(sx0, sx1, seg.item.short, true)
+        s += sw > 34 ? drawPill(sx0, sx1, lab, true)
           : `<rect class="gap-mk" x="${(sx0 + sx1) / 2 - 2}" y="${y + h / 2 - 3}" width="4" height="6" rx="1" fill="${col}" stroke="var(--card)" stroke-width="1" style="pointer-events:none"/>`;
-        const segTip = `${t("member.page_gap_head", {t0: ts(seg.t0), t1: ts(seg.t1), dur: dur(seg.t1 - seg.t0)})}\n${seg.item.text}`;
+        const tipSeen = new Set(), tipItems = [...segEvs, seg.item].filter(x => !tipSeen.has(x.text) && tipSeen.add(x.text));
+        const tipLines = tipItems.slice(0, GAP_TIP_MAX).map(x => x.text);
+        if (tipItems.length > GAP_TIP_MAX) tipLines.push(t("member.page_gap_more", {n: tipItems.length - GAP_TIP_MAX}));
+        const segTip = `${t("member.page_gap_head", {t0: ts(seg.t0), t1: ts(seg.t1), dur: dur(seg.t1 - seg.t0)})}\n${tipLines.join("\n")}`;
         s += `<rect x="${sx0}" y="${y + 4}" width="${Math.max(4, sw)}" height="${h - 8}" fill="transparent" ${tip(segTip)}/>`;
       }
       if (widestGap && widestGap.sw > 34) {
-        s += drawPill(widestGap.sx0, widestGap.sx1, fb ? fb.short : t("member.page_gap_unknown"), !!fb);
+        const gapEv = segNonIvEvents(g, widestGap.t0, widestGap.t1, Infinity)[0] || fb;
+        if (!gapEv || !usedEv.has(gapEv)) {
+          s += drawPill(widestGap.sx0, widestGap.sx1, gapEv ? gapEv.short : t("member.page_gap_unknown"), !!gapEv);
+        }
       }
     }
   }
