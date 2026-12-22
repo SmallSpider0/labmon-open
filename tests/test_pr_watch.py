@@ -99,12 +99,43 @@ class ReviewTest(SmallTest):
     def test_receipt(self):
         flagged = comment(f'<!-- codex-review-receipt {HEAD} "has_any_findings":true -->')
         self.assertEqual(evaluate(comments=[flagged])["status"], "codex_findings")
-        for sha, expected in ((HEAD[:7], "ready_to_merge"), (HEAD, "ready_to_merge"),
-                              (HEAD[:6], "codex_waiting"), (HEAD[:7] + "f", "codex_waiting")):
+        for sha, expected, with_running in ((HEAD[:7], "ready_to_merge", "ready_to_merge"),
+                                            (HEAD, "ready_to_merge", "ready_to_merge"),
+                                            (HEAD[:6], "codex_waiting", "codex_running"),
+                                            (HEAD[:7] + "f", "codex_waiting", "codex_running")):
             comments = [comment(f"<!-- codex-review-receipt {sha} -->")]
             self.assertEqual(evaluate(comments=comments, reviews=[opinion("bbbbbbb")])["status"], expected)
             self.assertEqual(evaluate(comments=comments, reviews=[opinion(body="")])["status"], "codex_findings")
-            self.assertEqual(evaluate(comments=[comment(marker("running"))] + comments)["status"], "codex_running")
+            self.assertEqual(evaluate(comments=[comment(marker("running"))] + comments)["status"], with_running)
+
+    def test_receipt_ordering(self):
+        clean = comment(f"<!-- codex-review-receipt {HEAD} -->")
+        short = comment(f"<!-- codex-review-receipt {HEAD[:7]} -->")
+        flagged = comment(f'<!-- codex-review-receipt {HEAD} "has_unresolved_findings":true -->')
+        bad_sha = comment(f"<!-- codex-review-receipt {HEAD[:7]}f -->")
+        for old_state in ("running", "failed"):
+            # 较新的有效回执覆盖更早未更新的 running/failed 汇总，且不受 overdue 影响
+            self.assertEqual(evaluate(0, comments=[comment(marker(old_state)), clean])["status"], "ready_to_merge")
+            self.assertEqual(evaluate(0, comments=[comment(marker(old_state)), short])["status"], "ready_to_merge")
+            self.assertEqual(evaluate(0, comments=[comment(marker(old_state)), flagged])["status"], "codex_findings")
+        # 命中当前提交回执时仍保留 bot review 优先判 codex_findings（旧提交 review 不干扰）
+        self.assertEqual(evaluate(comments=[comment(marker("running")), clean], reviews=[opinion(body="")])["status"], "codex_findings")
+        self.assertEqual(evaluate(comments=[comment(marker("running")), clean], reviews=[opinion("bbbbbbb")])["status"], "ready_to_merge")
+        # 非 bot 回执、短于 7 位或不匹配提交的回执不能覆盖旧 running
+        self.assertEqual(evaluate(1, comments=[comment(marker("running")), bad_sha])["status"], "codex_running")
+        self.assertEqual(evaluate(0, comments=[comment(marker("running")), bad_sha])["status"], "codex_timeout")
+        self.assertEqual(evaluate(1, comments=[comment(marker("running")), comment(clean["body"], "其他")])["status"], "codex_running")
+        # 忽略回执后更晚出现的非 bot running 注释
+        self.assertEqual(evaluate(comments=[comment(marker("running")), clean, comment(marker("running"), "其他")])["status"], "ready_to_merge")
+        # 更新的 state 评论仍优先于更早的回执
+        for old_receipt in (clean, flagged):
+            self.assertEqual(evaluate(1, comments=[old_receipt, comment(marker("running"))])["status"], "codex_running")
+            self.assertEqual(evaluate(0, comments=[old_receipt, comment(marker("running"))])["status"], "codex_timeout")
+            self.assertEqual(evaluate(comments=[old_receipt, comment(marker("failed"))])["status"], "codex_failed")
+        self.assertEqual(evaluate(comments=[clean, comment(marker(has_any_findings=True))])["status"], "codex_findings")
+        self.assertEqual(evaluate(comments=[flagged, comment(marker())])["status"], "ready_to_merge")
+        self.assertEqual(evaluate(comments=[comment(marker(has_any_findings=True)), clean])["status"], "ready_to_merge")
+        self.assertEqual(evaluate(comments=[comment(marker()), flagged])["status"], "codex_findings")
 
 
 OLD = "2026-01-01T00:00:00Z"
