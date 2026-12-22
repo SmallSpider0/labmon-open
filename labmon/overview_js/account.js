@@ -2714,7 +2714,7 @@ function googleEmailSec(M) {
   const loadErr = ACC.loadError.googleEmail
     ? `<div class="rn-err">${esc(ACC.loadError.googleEmail)} <button type="button" class="lnk" data-acc="gemail-reload">${esc(t("member.acct_retry"))}</button></div>` : "";
   return dSec(t("member.acct_ge_title"), `<div class="row wrap account-push account-gemail">${valHtml}${editPop}${rmPop}</div>
-    <div class="sm mut" style="margin-top:6px">${esc(t("member.acct_ge_desc"))}</div>${loadErr}${accLine("gemail")}`, helpTip("colab_drive"));
+    <div class="sm mut" style="margin-top:6px">${esc(t("member.acct_ge_desc"))}</div>${loadErr}${accLine("gemail")}`, helpTip("colab_invite_drive"));
 }
 function mePage(tab, r = null) {
   if (!LIVE || !ME) return `<div class="card"><div class="empty">${esc(t("member.acct_me_offline"))}</div></div>`;

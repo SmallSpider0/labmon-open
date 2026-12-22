@@ -23,7 +23,7 @@ from .leases import (
 from .pools import _POOL_SELECT
 from .model import (
     _pool_effective_targets, queued_targets,
-    GRAB_LAUNCH_GRACE_S, GRAB_TRANSIENT_TIER_COOL_S, GRAB_TRANSIENT_TIER_FAIL_THRESHOLD,
+    GRAB_503_COOL_S, GRAB_LAUNCH_GRACE_S, GRAB_TRANSIENT_TIER_COOL_S, GRAB_TRANSIENT_TIER_FAIL_THRESHOLD,
     _ACCEL_CANON, _clear_tier_transient_streak, _has_provider_baseline, _is_sample_after_provider_baseline,
     _is_sample_before_provider_baseline, _mapping_or_empty, _mark_session_stopped_in_tx, _mem_watermark, _new_host_id_for_session,
     _norm_provider_baseline, _persisted_provider_watermark, _queue_cancel_in_tx, _queue_cleanup_in_tx,
@@ -773,20 +773,21 @@ def _record_reconcile_tier_failure(
         t for t in choices
         if colab_tier_key(t) != tk and colab_tier_key(t) not in inelig
     ]
-    grab.setdefault("tier_cool", {})[tk] = ts + GRAB_TRANSIENT_TIER_COOL_S
+    cool_s = GRAB_503_COOL_S if is_503 else GRAB_TRANSIENT_TIER_COOL_S
+    grab.setdefault("tier_cool", {})[tk] = ts + cool_s
     reason = str(att.get("failure_summary") or "").strip() or ("申请超时" if fail_kind == "timeout" else "网络瞬态抖动")
     if not other_eligible:
         if is_503:
-            return True, f"档位 {tk} 暂不可用（HTTP 503），已暂避 {GRAB_TRANSIENT_TIER_COOL_S} 秒后重试"
-        return True, f"档位 {tk} 连续超时/网络异常（{reason}），已暂避 {GRAB_TRANSIENT_TIER_COOL_S} 秒后重试"
+            return True, f"档位 {tk} 暂不可用（HTTP 503），已暂避 {cool_s} 秒后重试"
+        return True, f"档位 {tk} 连续超时/网络异常（{reason}），已暂避 {cool_s} 秒后重试"
     has_ready_other = any(
         not (isinstance(cool.get(colab_tier_key(t)), (int, float)) and ts < float(cool[colab_tier_key(t)]))
         for t in other_eligible
     )
     tail = "并顺延下一档" if has_ready_other else "，等待其余可用档位解冷后重试"
     if is_503:
-        return True, f"档位 {tk} 暂不可用（HTTP 503），已暂避 {GRAB_TRANSIENT_TIER_COOL_S} 秒{tail}"
-    return True, f"档位 {tk} 连续超时/网络异常（{reason}），已暂避该档位 {GRAB_TRANSIENT_TIER_COOL_S} 秒{tail}"
+        return True, f"档位 {tk} 暂不可用（HTTP 503），已暂避 {cool_s} 秒{tail}"
+    return True, f"档位 {tk} 连续超时/网络异常（{reason}），已暂避该档位 {cool_s} 秒{tail}"
 
 
 def _restore_waiting(conn, pid, task, grab, att, ts) -> bool:

@@ -2291,8 +2291,8 @@ module.exports = function register(ctx) {
       tier_cool: {"A100:hm": now + 360, "L4:std": now + 200},
       tasks: [{id: "t-any", status: "waiting", next_retry_at: null, targets: baseTargets}],
     });
-    ok(rCoolAll?.targetAt === now + 200,
-      "全部候选档位均在冷却时应取最早解冷时刻 now+200：" + JSON.stringify(rCoolAll));
+    ok(rCoolAll?.targetAt === now + 200 && rCoolAll?.kind === "tier" && rCoolAll?.label === "档位冷却中",
+      "全部候选档位均在冷却时应取最早解冷时刻 now+200 并标「档位冷却中」：" + JSON.stringify(rCoolAll));
 
     const assertNoBadNum = (res, tag) => {
       if (res == null) return;
@@ -2310,7 +2310,7 @@ module.exports = function register(ctx) {
       tasks: [{id: "t-ic", status: "waiting", next_retry_at: null, targets: baseTargets}],
     });
     assertNoBadNum(rIneligCool, "ineligible+cool");
-    ok(rIneligCool?.targetAt === now + 300,
+    ok(rIneligCool?.targetAt === now + 300 && rIneligCool?.kind === "tier" && rIneligCool?.label === "档位冷却中",
       "L4:std 不可用且 A100:hm 冷却至 now+300 时必须跳过不可用档位并等待 now+300：" + JSON.stringify(rIneligCool));
 
     // 8. 全部候选档位 ineligible：过滤掉无效 waiting 任务，不产生 Infinity/NaN，安全回落到 null / rlAt / coolVals
@@ -2421,8 +2421,8 @@ module.exports = function register(ctx) {
       tier_cool: {"A100:hm": now + 30, "L4:std": now + 45},
       tasks: [{id: "t1", status: "waiting", next_retry_at: null, expires_at: null}],
     })}, ${now})`);
-    ok(rCool30?.targetAt === now + 30 && rCool30?.label === "下次试抢",
-      "全档 412 冷却对齐 30s 时下次试抢应严格等于 now+30：" + JSON.stringify(rCool30));
+    ok(rCool30?.targetAt === now + 30 && rCool30?.kind === "tier" && rCool30?.label === "档位冷却中",
+      "全档 412 冷却对齐 30s 时应标「档位冷却中」且目标时刻严格等于 now+30：" + JSON.stringify(rCool30));
     const rRl = run(C, `colabGrabNextInfo(${JSON.stringify({
       targets: baseTargets,
       next_check_at: now + 30,
@@ -2773,8 +2773,49 @@ module.exports = function register(ctx) {
       grab_progress:{next_check_at:${now}, targets:[{accel:"L4"},{accel:"A100"},{accel:"T4"}], tasks:[{id:"t-new",status:"waiting",try_count:0,targets:[{accel:"A100"}]}]}}, ${now})`);
     has(immHtml, 'data-cgrab-cd="0"', "首枪就绪也应挂到秒钟");
     has(immHtml, "data-cgrab-wait", "首枪就绪应补读概览");
-    has(immHtml, "池默认：L4 → A100 → T4", "标题栏灰标签应标明「池默认：」，避免与下方任务自定义档位混淆");
-    has(immHtml, "未指定机型的任务按此顺序试抢", "池默认标签应附带简洁说明 tooltip");
+    const immBadgeM = immHtml.match(/data-help="colab_grab_progress"[\s\S]*?<span class="badge b-mute tag-sm"([^>]*)>([^<]*)<\/span>/);
+    ok(immBadgeM && immBadgeM[2] === "A100", "单任务指定 A100 时顶栏灰胶囊文字应直接显示 A100：" + (immBadgeM && immBadgeM[2]));
+    ok(immBadgeM && immBadgeM[1].includes("池默认：L4 → A100 → T4"), "单任务顺位与池默认不同时 tooltip 应注明池默认顺序");
+    has(immHtml, 'data-help="colab_grab_progress"', "主卡自动抢卡进度应挂载 colab_grab_progress");
+    const multiHtml = run(C, `colabGrabProgressSec({pool_id:"colab:boss", provider_online:true,
+      grab_progress:{next_check_at:${now + 30}, tier_cool:{"A100:std":${now + 30},"L4:std":${now + 45}}, ineligible_tiers:{"T4:std":true},
+        targets:[{accel:"L4"},{accel:"A100"},{accel:"T4"}],
+        tasks:[{id:"t1",status:"waiting",try_count:1,targets:[{accel:"A100"},{accel:"T4"}]},{id:"t2",status:"waiting",try_count:1,targets:[{accel:"L4"}]}]}}, ${now})`);
+    has(multiHtml, ">多顺位<", "多任务不同顺位时顶栏灰胶囊应显示「多顺位」");
+    has(multiHtml, "各任务分别指定机型", "多顺位 tooltip 应提示各任务分别指定机型");
+    has(multiHtml, "档位冷却中", "全可用档位冷却时倒计时标签应显示「档位冷却中」");
+    has(multiHtml, 'data-cgrab-kind="tier"', "档位冷却倒计时应透出 data-cgrab-kind=tier");
+    has(multiHtml, "data-cgrab-wait", "有活跃待抢任务的档位冷却倒计时仍应挂 data-cgrab-wait 到期补读");
+    const idleCoolHtml = run(C, `colabGrabProgressSec({pool_id:"colab:boss", provider_online:true,
+      grab_progress:{ineligible_tiers:{"T4:std":true}, tier_cool:{"L4:std":${now + 30}},
+        targets:[{accel:"L4"},{accel:"A100"},{accel:"T4"}], tasks:[]}}, ${now})`);
+    has(idleCoolHtml, "池默认：L4 → A100", "无活跃任务仅剩冷却时显示过滤不可用档位后的池默认顺位");
+    ok(run(C, 'colabGrabTargetsText(_colabEffectiveTargets([{accel:"T4"}], {"T4:std":true}))') === "T4",
+      "全部档位不可用时应回退原列表，不返回空串掩盖配置");
+    // 显式空交集 targets: [] 表示无匹配档位（已阻塞），绝不能回退为池默认
+    const emptyIntGp = {
+      next_check_at: now + 30, targets: [{accel: "L4"}, {accel: "A100"}],
+      tasks: [{id: "t-blk", job_name: "blk-job", status: "waiting", try_count: 1, targets: []}],
+    };
+    const emptyIntHtml = run(C, `colabGrabProgressSec({pool_id:"colab:boss", provider_online:true, grab_progress:${JSON.stringify(emptyIntGp)}}, ${now})`);
+    const emptyBadgeM = emptyIntHtml.match(/data-help="colab_grab_progress"[\s\S]*?<span class="badge b-mute tag-sm"([^>]*)>([^<]*)<\/span>/);
+    ok(emptyBadgeM && emptyBadgeM[2] === "无匹配档位", "targets:[] 时顶栏灰胶囊应显示「无匹配档位」：" + (emptyBadgeM && emptyBadgeM[2]));
+    ok(emptyBadgeM && emptyBadgeM[1].includes("不在当前池允许范围内") && !emptyBadgeM[1].includes("当前实际抢卡顺位"),
+      "targets:[] 时顶栏 tooltip 应说明已阻塞而非声称当前实际抢卡顺位");
+    has(emptyIntHtml, "无匹配档位", "主卡任务行 targets:[] 应显示「无匹配档位」");
+    ok(!emptyIntHtml.includes(">L4 → A100<"), "主卡任务行 targets:[] 不得回退成池默认 L4 → A100");
+    ok(run(C, `colabGrabNextInfo(${JSON.stringify(emptyIntGp)}, ${now}, {provider_online:true})`) === null,
+      "仅含 targets:[] 阻塞任务时 colabGrabNextInfo 应跳过而不借池默认算出假倒计时");
+    const emptyDrw = run(C, `(() => {
+      const prev = CGRAB;
+      CGRAB = {pid: "colab:boss", loading: false, busy: false, err: null, note: null, cfg: {targets: [{accel:"L4"}], interval_s: "30", default_wait_h: "0"},
+        data: {is_owner: true, targets: [{accel:"L4"}, {accel:"A100"}], grab: {tasks: [{id: "t-blk", job_name: "blk-job", status: "waiting", try_count: 1, targets: []}], history: []}}};
+      const h = colabGrabDrawer("colab:boss");
+      CGRAB = prev;
+      return h;
+    })()`);
+    has(emptyDrw, "无匹配档位", "抢卡抽屉任务行 targets:[] 应显示「无匹配档位」");
+    ok(!emptyDrw.includes("L4 → A100 · 第 1 次尝试"), "抢卡抽屉任务行 targets:[] 不得回退成池默认顺位");
     const rNoWait = nextOf({
       targets: baseT, next_check_at: now + 300,
       tasks: [{id: "t-p", status: "paused", try_count: 1, next_retry_at: null}],
@@ -3646,18 +3687,20 @@ module.exports = function register(ctx) {
     has(hEdit, "不用 AI，手动命令与令牌管理");
     ok(!hEdit.includes("SSH 私钥"), "Colab 编辑抽屉不应出现无关的 SSH 私钥免责声明");
     has(hEdit, 'data-help="colab_guard"');
-    has(hEdit, 'data-help="colab_auto_sync"');
+    has(hEdit, 'data-help="colab_cap"');
     has(hEdit, 'data-help="colab_policy"');
     const provPart = hEdit.slice(hEdit.indexOf('data-colab-prov-sec="1"'));
+    const provHd = provPart.slice(0, provPart.indexOf("</div>"));
+    ok(!provHd.includes('data-help="colab_auto_sync"'), "本机供给端标题不得再重复挂载 colab_auto_sync");
     ok(provPart.indexOf("复制给 AI 自动处理") < provPart.indexOf("不用 AI，手动命令与令牌管理"),
       "编辑抽屉供给端与 Drive 体检区必须将 AI 提示词主按钮放在手动命令折叠框之前");
-    // 成员与邀请抽屉保留成员邀请与排队权重问号提示
+    // 成员与邀请抽屉保留成员邀请与独立权重问号提示
     run(COwn, 'nav("#/colab/edit/colab%3Aboss/members")');
     await new Promise(r => setTimeout(r, 20));
     const hMemDrw = el(COwn, "drwp").innerHTML;
     clean(hMemDrw, "#1229/#1426 池主成员抽屉");
     has(hMemDrw, 'data-help="colab_invite_drive"');
-    has(hMemDrw, 'data-help="colab_queue_grab"');
+    has(hMemDrw, 'data-help="colab_weights"');
     // 抢卡抽屉名实一致：机型与巡检 + 当前抢卡任务 + 近期抢卡记录
     run(COwn, 'nav("#/colab/grab/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 20));

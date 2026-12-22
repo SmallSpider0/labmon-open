@@ -1804,7 +1804,7 @@ function kpiWorkDrawer(kd) {
   const foot = canJumpTasks
     ? `<div class="dft kdrw-ft"><span class="sm mut">${esc(t("member.home_kpi_work_ft_hint"))}</span><div class="kdrw-ft-acts"><button type="button" class="btn pri mini-btn" data-hjump="hmod-tasks">${esc(t("member.home_kpi_jump_tasks"))}</button></div></div>`
     : `<div class="dft kdrw-ft"><span class="sm mut">${esc(t("member.home_kpi_work_ft_empty"))}</span></div>`;
-  return dHead(`<span class="hico">${icon("list")}</span>`, title, t("member.home_kpi_work_sub", {run: jobs.length, q: waitTotal}), "", helpTip("home_tl"))
+  return dHead(`<span class="hico">${icon("list")}</span>`, title, t("member.home_kpi_work_sub", {run: jobs.length, q: waitTotal}), "", helpTip("sched"))
     + `<div class="db">${body}</div>` + foot;
 }
 
