@@ -1484,7 +1484,7 @@ class SharedScaleTest(UnitBase, LargeTest):
         cnt = {"sim": 0, "bn": 0, "heap": 0, "place": 0, "bs": 0, "hint": 0, "hsim": 0, "hbs": 0}
         hm = next((m for m in (self.m.pure, self.m.forecast) if getattr(m, "heapq", None)), None)   # #671 PR2 之前没有事件堆
         real_sim, real_bn, real_pl = self.m.forecast.simulate, self.m.common.base_name, self.m.sched.place
-        real_bs, real_ph = self.m.forecast.backlog_sched, getattr(type(self.w), "par_hints", None)   # #671 PR3 之前没有调 par 提示
+        real_bs, real_ph = self.m.forecast.backlog_sched, self.m.forecast._ForecastRun.par_hints
 
         def counted(f, k, inner=None):
             def g(*a, **kw):
@@ -1500,7 +1500,7 @@ class SharedScaleTest(UnitBase, LargeTest):
                 return real_ph(*a, **kw)
             finally:
                 cnt["_done"] = cnt["hint"]
-        ph = contextlib.nullcontext() if real_ph is None else mock.patch.object(type(self.w), "par_hints", hint)
+        ph = mock.patch.object(self.m.forecast._ForecastRun, "par_hints", hint)
         real_hq = hm and hm.heapq
         hq = contextlib.nullcontext() if hm is None else mock.patch.object(hm, "heapq", mock.Mock(
             wraps=real_hq, heappush=counted(real_hq.heappush, "heap"), heappop=counted(real_hq.heappop, "heap"), heapify=counted(real_hq.heapify, "heap")))
@@ -2344,7 +2344,7 @@ class ParallelListTest(UnitBase, LargeTest):
         self.w.uwin = {"GPU-a": [(now - i, 95) for i in range(5)]}
         self.assertEqual(self.w.par_gate(r, now), (None, None))                      # 卡吃满也补回 3 行（不往上加）
         with mock.patch.object(self.w, "throttle", lambda t: {"since": t}), \
-                mock.patch.object(self.w, "local_cards", lambda: (None, "容器在限流：先减线程，不在这台多开车道")):
+                mock.patch.object(self.w, "local_cards", lambda now=None: (None, "容器在限流：先减线程，不在这台多开车道")):
             self.assertIn("限流", self.w.par_gate(r, now)[1])                        # 限流：补位也不补，记的行数降到此刻的 2
         self.assertIn("不再给这条清单加行", self.w.par_gate(r, now + self.m.PAR_STEP_S)[1])
         self.assertEqual(self.w.par_level(q["key"], now), 2)
@@ -2428,7 +2428,7 @@ class ParallelListTest(UnitBase, LargeTest):
         for r in reqs:
             self.w.prep(r, now, {})
         with mock.patch.object(self.w, "throttle", lambda t: {"since": t - 120, "for": 120, "thr": 35.0, "alert": False, "over": [], "other": None}), \
-                mock.patch.object(self.w, "local_cards", lambda: (None, "容器被配额限流：先减线程，不在这台多开车道")):
+                mock.patch.object(self.w, "local_cards", lambda now=None: (None, "容器被配额限流：先减线程，不在这台多开车道")):
             self.w.forecast(qs, reqs, {}, now, self.m.POLICY)
         plan = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}
         # 瞬态 CFS 限流在 +600s 解除，g1/g2/g3 于 +600s 同步开跑，41 行总完工约 11h（远小于按 wpar=1 外推的 41h）

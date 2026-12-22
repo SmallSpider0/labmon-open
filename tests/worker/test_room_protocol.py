@@ -186,7 +186,8 @@ class RoomProtocolTest(UnitBase, SmallTest):
         pol = dict(m.POLICY, pool="pool", claim=[{"pool": "pool", "projects": None}])
 
         def plan_key():
-            return w._forecast_plan_key(qs, [], self.now, pol, {}, {}, {})[0]
+            fc = m.forecast.build_forecast_input(w, qs, [], {}, self.now, pol)
+            return fc.key
 
         with patch.object(m.pure, "decode_room_job", wraps=m.pure.decode_room_job) as decode:
             first = plan_key()
@@ -215,6 +216,29 @@ class RoomProtocolTest(UnitBase, SmallTest):
         self.assertEqual(self.m.room_key(view, anchors, {}), key)
         view["job_util"]["0"] = 62
         self.assertNotEqual(self.m.room_key(view, anchors, {}), key)
+
+    def test_peer_room_and_take_are_frozen_before_solving(self):
+        w, m = self.w, self.m
+        w.info = gpu_info("host-a")
+        q, = self.hosts.queues({"queue-a": ["job-a|true # vram=10 ram=8 cpus=2 est_min=10"]}, "proj-a")
+        q["shared"] = "pool"
+        Path(q["state"]).mkdir(parents=True, exist_ok=True)
+        w.queue_durs([q])
+        view = m.shared_room(self.snap, [], self.now, nrun=0)
+        view.update(mem=[100, 8, 128], cpu=16, cards=[[0, 40960, 40960, ""]])
+        peer = {"take": True}
+        w.shared_peers = lambda lane: {"host-b": peer}
+        w.peer_st = {"host-b": dict(shared_room=view)}
+        pol = dict(m.POLICY, pool="pool", claim=[dict(pool="pool", projects=None)])
+        for g in w.info["gpus"]:
+            g["free"] = 0
+        data = m.forecast.build_forecast_input(w, [q], [], {}, self.now, pol)
+        peer["take"] = False
+        view["cards"].clear()
+        w.peer_st.clear()
+        self.assertEqual(m.forecast._forecast_plan_key(data), (data.key, data.next_anchors))
+        result = m.forecast.solve_forecast(data)
+        self.assertEqual(result["plan"]["lanes"][0]["jobs"][0]["host"], "host-b")
 
     def test_peer_fit_uses_pending_queue_and_ignores_hints(self):
         w, m = self.w, self.m

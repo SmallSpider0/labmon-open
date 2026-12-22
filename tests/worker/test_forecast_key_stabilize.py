@@ -189,7 +189,7 @@ class ForecastKeyStabilizeTest(UnitBase, SmallTest):
         acc.value(self.now + 31 * 86400)
         self.assertEqual(acc.sig(), ((), 0.0))
 
-    def test_peer_ends_and_timeout_rollback(self):
+    def test_peer_ends_and_timeout_discard(self):
         self.w.dep_idx = {("pb", "p1"): "pending"}
         self.w.dep_where = {("pb", "p1"): ("p2", 0.0, None)}
         self.w.peer_ends = {"p2": {("pb", "p1"): self.now + 3600}}
@@ -207,7 +207,7 @@ class ForecastKeyStabilizeTest(UnitBase, SmallTest):
 
         self.w.forecast([], [], {}, self.now + 60, self.pol)
         self.assertEqual(self.w.plan["t"], self.now + 60)
-        # 超时中止必须同时回滚 plan_key 与 _plan_anchors
+        # 超时不发布本轮的 plan_key 与 _plan_anchors
         k_ok, anch_ok = self.w.plan_key, self.w._plan_anchors
         self.w.peer_ends["p2"][("pb", "p1")] = self.now + 7200
         with patch.object(self.m.common, "FORECAST_BUDGET_S", 0):

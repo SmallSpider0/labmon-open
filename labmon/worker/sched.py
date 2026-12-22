@@ -2616,13 +2616,13 @@ class SchedMixin(_C.WorkerHomeMixin):
             (), g["uuid"], live_util=self._live_util.get(g["uuid"]), was_full=g["uuid"] in self.ufull)}
         return self._live_util
 
-    def local_cards(self):
+    def local_cards(self, now=None):
         """并行清单往上加行能往哪几张卡放（#43）：(卡号列表, None)，或 (None, 不加的原因)。与 fit 同一条规则（gpu_slack）：容器在限流不加；
         吃满了的卡（util_full：近 10 分钟利用率到 UTIL_FULL 算满，降到 UTIL_FULL_CLEAR 以下才算不满，#579）、利用率低于 UTIL_LOW 而上面在跑的被 CPU 卡住的卡（先加核）
         与 Apple Silicon MPS 逻辑卡（默认单卡互斥）不放；还没有利用率样本的卡照放。加行门槛（par_gate）、推演的 card_cap 与调 par 提示的空卡（forecast.spare_cards）
         都按它，滞回状态 self.ufull 同一份。
         同一组利用率重复调结论不变（滞回对同一输入幂等），一轮里调几次都一致。"""
-        now = _C.time.time()
+        now = _C.time.time() if now is None else now
         gs = self.info.get("gpus") or []
         u10 = self.refresh_ufull(gs, now)
         cards = [{"i": g["i"], "uuid": g["uuid"], "util": u10.get(g["uuid"]), "backend": g.get("backend")} for g in gs]
@@ -2924,7 +2924,7 @@ class SchedMixin(_C.WorkerHomeMixin):
         return duration(self.hist, r, self.model(), k, host=self.host,
                         resets=None if for_share else getattr(self, "hist_resets", None))
 
-    def req_dur(self, r, k=None, src=False, cut=False):
+    def req_dur(self, r, k=None, src=False, cut=False, *, now=None):
         """请求或运行中任务的预计时长（分钟，duration；估不出为 None）：清单任务取 queue_durs 算好的（按 k_now），单元现算（k 为 1）；
         给了 k（同卡并行数，运行中任务自己的 k_of）时按它挑同类记录，清单任务经 dur_k（与推演同一个缓存）。
         写了依赖的占位任务从开始（还没开始的按现在）到 dep_end 给的放行时刻，ends 用上一次推演汇的。
@@ -2943,7 +2943,7 @@ class SchedMixin(_C.WorkerHomeMixin):
         why = cut_source(d) if cut else d and d.get("src")
         d = d and d[f]
         if _C.is_hold(r["name"]) and r.get("project") and _DP.dep_keys(r):
-            t0 = r.get("t0") or _C.time.time()
+            t0 = r.get("t0") or (_C.time.time() if now is None else now)
             e = _DP.dep_end(_DP.dep_keys(r), t0, self.ends, self.dead)
             d, why = None if e is None else (e - t0) / 60 * (_C.DUR_MARGIN if cut else 1), "等依赖放行"
         return (d, why) if src else d
@@ -3074,6 +3074,7 @@ class SchedMixin(_C.WorkerHomeMixin):
                 deps.update(c[1])
             return c[3]
         f._has_model = True
+        f._est_min = x["est_min"]
         pre = (_C.GROUP_RE.match(x["name"] or "") or [None])[0]
         cls_k = bn if ((x["project"], bn) in ix.ok_cls or run) else None
         est_k = None if x["est_min"] is None else round(float(x["est_min"]), 4)
