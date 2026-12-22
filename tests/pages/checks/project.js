@@ -2094,7 +2094,7 @@ function registerProjectPoolGap875(ctx) {
     ok(!whyBrw.some(x => /全池|掉线/.test(x.short || "")), "在线借用机在 lane.consumers 中时不应误标全池掉线：" + JSON.stringify(whyBrw));
     ok(whyBrw.some(x => x.short === "等待：借用机等卡"), "应聚合尚未认领过任务的借用机 wait 原因：" + JSON.stringify(whyBrw));
 
-    // 7. Codex P2-1：按 returned 时刻保留历史空档中的消费机，归还前的历史空档不因单机掉线误标全池掉线
+    // 7. Codex P2-1：按 returned 时刻保留历史空档中的消费机，归还前的历史空档不因单机掉线误标整池停摆；归还后仅剩 srv-a 时显示主机名（#1613）
     const dRet = clone(d);
     dRet.hosts.find(h => h.id === "srv-b").returned = NOW - 1.3 * H;
     const evRet = {colors: ev.colors, occ: {}, events: {
@@ -2103,8 +2103,8 @@ function registerProjectPoolGap875(ctx) {
     }};
     const AR = pjCtx(dRet, evRet);
     const whyRet = run(AR, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
-    ok(whyRet.length === 1 && whyRet[0].short === "全池掉线" && whyRet[0].t0 === NOW - 1.3 * H && whyRet[0].t1 === NOW - 1.0 * H,
-      "srv-b 归还前在线，仅归还后的 [NOW-1.3H, NOW-1.0H] 应标全池掉线：" + JSON.stringify(whyRet));
+    ok(whyRet.length === 1 && whyRet[0].short === "srv-a 掉线" && whyRet[0].t0 === NOW - 1.3 * H && whyRet[0].t1 === NOW - 1.0 * H,
+      "srv-b 归还前在线，仅归还后的 [NOW-1.3H, NOW-1.0H] 单消费机应标 srv-a 掉线：" + JSON.stringify(whyRet));
     const dRetAfter = clone(d);
     dRetAfter.hosts.find(h => h.id === "srv-b").returned = NOW - 10 * 60;
     const AR2 = pjCtx(dRetAfter, evRet);
@@ -2138,7 +2138,7 @@ function registerProjectPoolGap875(ctx) {
     const whyEx = run(AEx, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
     ok(whyEx.length === 1 && whyEx[0].short === "全池掉线", "已出池历史认领机不应阻塞有效消费机全掉线的归因：" + JSON.stringify(whyEx));
 
-    // 10. Codex 第2轮 P2-2：按 borrow.since 裁剪借用机参与区间（空档结束后才借入不抹掉历史全池掉线；空档中段借入仅借入前标全池掉线；全员未借入空活跃护栏不误判）
+    // 10. Codex 第2轮 P2-2：按 borrow.since 裁剪借用机参与区间；仅剩 srv-a 时显示主机名（#1613）
     const dJoinAfter = clone(dBrw);
     dJoinAfter.hosts.find(h => h.id === "srv-ext").borrow = {holder: "组员丙", since: NOW - 30 * 60, until: NOW + 2 * H};
     const evOnlyADown = {colors: ev.colors, occ: {}, events: {
@@ -2147,32 +2147,185 @@ function registerProjectPoolGap875(ctx) {
     }};
     const AJA = pjCtx(dJoinAfter, evOnlyADown);
     const whyJA = run(AJA, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
-    ok(whyJA.length === 1 && whyJA[0].short === "全池掉线" && whyJA[0].t0 === NOW - 1.8 * H && whyJA[0].t1 === NOW - 1.2 * H,
-      "空档结束后才借入的借用机不应抹掉历史全池掉线：" + JSON.stringify(whyJA));
+    ok(whyJA.length === 1 && whyJA[0].short === "srv-a 掉线" && whyJA[0].t0 === NOW - 1.8 * H && whyJA[0].t1 === NOW - 1.2 * H,
+      "空档结束后才借入的借用机不应抹掉历史 srv-a 掉线：" + JSON.stringify(whyJA));
 
     const dJoinMid = clone(dBrw);
     dJoinMid.hosts.find(h => h.id === "srv-ext").borrow = {holder: "组员丙", since: NOW - 1.5 * H, until: NOW + 2 * H};
     const AJM = pjCtx(dJoinMid, evOnlyADown);
     const whyJM = run(AJM, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
-    ok(whyJM.length === 1 && whyJM[0].short === "全池掉线" && whyJM[0].t0 === NOW - 1.8 * H && whyJM[0].t1 === NOW - 1.5 * H,
-      "空档中段借入的借用机仅应保留借入前的全池掉线区间：" + JSON.stringify(whyJM));
+    ok(whyJM.length === 1 && whyJM[0].short === "srv-a 掉线" && whyJM[0].t0 === NOW - 1.8 * H && whyJM[0].t1 === NOW - 1.5 * H,
+      "空档中段借入的借用机仅应保留借入前的 srv-a 掉线区间：" + JSON.stringify(whyJM));
 
     const dAllFuture = clone(dBrw);
     dAllFuture.lanes.find(l => l.id === sl).consumers = ["srv-ext"];
     dAllFuture.hosts.find(h => h.id === "srv-ext").borrow = {holder: "组员丙", since: NOW - 30 * 60, until: NOW + 2 * H};
     const AAF = pjCtx(dAllFuture, evOnlyADown);
     const whyAF = run(AAF, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
-    ok(!whyAF.some(x => /全池|掉线/.test(x.short || "")), "空活跃护栏：时段内无已借入消费机时绝不误标全池掉线：" + JSON.stringify(whyAF));
+    ok(!whyAF.some(x => /全池|掉线/.test(x.short || "")), "空活跃护栏：时段内无已借入消费机时绝不误标掉线：" + JSON.stringify(whyAF));
 
-    // 11. 独立兜底审查 P2-1：已归还借用机不在 D.hosts 时，通过后端下发的 lane.consumer_spans 仍能精确按 [since, returned) 裁剪历史空档
+    // 11. 独立兜底审查 P2-1：已归还借用机不在 D.hosts 时，通过后端下发的 lane.consumer_spans 仍能精确按 [since, returned) 裁剪历史空档；归还后单机显示主机名（#1613）
     const dSpan = clone(d);
     const spLane = dSpan.lanes.find(l => l.id === sl);
     spLane.consumers = ["srv-a", "srv-ret-ghost"];
     spLane.consumer_spans = {"srv-ret-ghost": [NOW - 5 * H, NOW - 1.3 * H]};
     const ASp = pjCtx(dSpan, evRet);
     const whySp = run(ASp, `gapWhy(D.lanes.find(l => l.id === "${sl}"), ${NOW - 2 * H}, ${NOW - 50 * 60}, hostBands("pool"))`);
-    ok(whySp.length === 1 && whySp[0].short === "全池掉线" && whySp[0].t0 === NOW - 1.3 * H && whySp[0].t1 === NOW - 1.0 * H,
-      "不在 D.hosts 中的已归还借用机经 consumer_spans 应精准在归还前不误标、归还后标全池掉线：" + JSON.stringify(whySp));
+    ok(whySp.length === 1 && whySp[0].short === "srv-a 掉线" && whySp[0].t0 === NOW - 1.3 * H && whySp[0].t1 === NOW - 1.0 * H,
+      "不在 D.hosts 中的已归还借用机经 consumer_spans 应精准在归还前不误标、归还后标 srv-a 掉线：" + JSON.stringify(whySp));
+  });
+
+  t("project", "#1613 尾部空档优先后端阻塞态、软截止不计停摆、单机显示主机名与历史空档分段归因", () => {
+    const mkShared = (consumers, jobs, lanePatch, events, hostsExtra = []) => {
+      const d = J("project_shared.json"), sl = "ps/jobs/s.txt";
+      d.hosts = d.hosts.filter(h => h.id === "pool" || consumers.includes(h.id) || hostsExtra.some(x => x.id === h.id));
+      for (const h of d.hosts) {
+        if (h.id === "srv-a" || h.id === "srv-b") {
+          delete h.borrow;
+          h.pool_id = "shared";
+          h.pool_label = "共有算力池";
+          h.caps = {source: "hosts", link: "ssh", ops: [], runner: "worker", home: ["shared", ""], disk_scan: "shared", claim: true, lifetime: "owned", deadline: false, billing: "none", platform_ops: "none", tenancy: "public", keepalive: "none", pool: "shared"};
+        }
+      }
+      d.hosts.push(...hostsExtra);
+      const ln = d.lanes.find(l => l.id === sl);
+      Object.assign(ln, {consumers, unfinished: 1, dep: null, paused: null, waiting: null, stuck: null, bad: {}, head: null, managed: true}, lanePatch);
+      d.jobs = jobs;
+      d.attempts = [];
+      return {ctx: pjCtx(d, {colors: EVN.colors, occ: {}, events}), sl};
+    };
+
+    // 1. 20 小时前 60 秒即撤销的无目标截止 + 当前 lane.dep='failed' 尾部空档 → 主标签必须显示前置任务失败
+    const {ctx: A1, sl: sl1} = mkShared(
+      ["srv-a"],
+      [
+        {id: "pilot_job", lane: "ps/jobs/s.txt", group: null, status: "failed", host: "srv-a", start_ts: NOW - 21 * H, end_ts: NOW - 20 * H, est_min: 60},
+        {id: "eval_job", lane: "ps/jobs/s.txt", group: null, status: "queued", deps: [["proj-a", "pilot_job"]], wait: [["proj-a", "pilot_job"]]},
+      ],
+      {dep: "failed", head: "eval_job", bad: {eval_job: "failed"}, waiting: "等的 pilot_job 跑失败了，不会放行"},
+      {"srv-a": [
+        {t: NOW - 20 * H, kind: "override", host: "srv-a", msg: "临时指令：截止", act: "add", okind: "deadline", target: null, until: NOW - 8 * H},
+        {t: NOW - 20 * H + 60, kind: "override", host: "srv-a", msg: "撤销临时指令：deadline", act: "rm", okind: "deadline", target: null},
+      ]}
+    );
+    run(A1, `TL.v = {a: ${-22 * H}, b: ${H}}; drawTimeline()`);
+    const g1 = run(A1, `laneGaps(D.lanes.find(l => l.id === "${sl1}"), jobsOf("${sl1}"), hostBands("pool"))`).find(g => g.now);
+    ok(g1 && g1.why[0].short === "前置任务 pilot_job 失败", "当前尾部空档应优先显示前置任务失败：" + JSON.stringify(g1));
+    ok(g1.why.some(x => x.k === "deadline_soft" && x.noAt && x.text.includes("不计入整池停摆")), "无 at 的历史截止应仅作为参考留在悬停详情中：" + JSON.stringify(g1.why));
+    const tl1 = el(A1, "tlbox").innerHTML;
+    has(tl1, "前置任务 pilot_job 失败", "时间线 SVG 主标签应显示前置任务失败");
+    ok(!tl1.includes("全池截止"), "时间线不应再误显全池截止");
+    clean(tl1, "#1613 尾部死依赖时间线");
+
+    // 2. 当前尾部空档优先级：暂停 > waiting/stuck > 全员停止放行 > 等待调度；历史短截止不劫持
+    const {ctx: A2, sl: sl2} = mkShared(
+      ["srv-a"],
+      [
+        {id: "j_done", lane: "ps/jobs/s.txt", group: null, status: "done", host: "srv-a", start_ts: NOW - 4 * H, end_ts: NOW - 3 * H, est_min: 60},
+        {id: "j_q", lane: "ps/jobs/s.txt", group: null, status: "queued"},
+      ],
+      {paused: "人工暂停检查"},
+      {"srv-a": [
+        {t: NOW - 2 * H, kind: "override", host: "srv-a", msg: "临时指令：续租截止", act: "add", okind: "deadline", target: null, until: NOW + H, at: NOW - 1.5 * H},
+        {t: NOW - 2 * H + 60, kind: "override", host: "srv-a", msg: "撤销临时指令：deadline", act: "rm", okind: "deadline", target: null},
+      ]}
+    );
+    const g2 = run(A2, `laneGaps(D.lanes.find(l => l.id === "${sl2}"), jobsOf("${sl2}"), hostBands("pool"))`).find(g => g.now);
+    ok(g2.why[0].short === "已暂停：人工暂停检查", "暂停应压过历史截止：" + JSON.stringify(g2.why));
+    run(A2, `Object.assign(D.lanes.find(l => l.id === "${sl2}"), {paused: null, waiting: "显存不够", stuck: "预计超 7 天"})`);
+    const g2w = run(A2, `laneGaps(D.lanes.find(l => l.id === "${sl2}"), jobsOf("${sl2}"), hostBands("pool"))`).find(g => g.now);
+    ok(g2w.why[0].short === "等待：显存不够", "waiting 应压过历史截止：" + JSON.stringify(g2w.why));
+    run(A2, `Object.assign(D.lanes.find(l => l.id === "${sl2}"), {waiting: null, stuck: null})`);
+    const g2u = run(A2, `laneGaps(D.lanes.find(l => l.id === "${sl2}"), jobsOf("${sl2}"), hostBands("pool"))`).find(g => g.now);
+    ok(g2u.why[0].short === "等待调度", "无明确阻塞且非当前停机时应回退为等待调度而非历史截止：" + JSON.stringify(g2u.why));
+
+    // 3. 未到 o.at 的自动续租/维护截止不计入 POOL_OUTAGE_K 整池停摆集；单机分别显示主机名；双机到点后才显示全池暂停放行
+    const {ctx: A3, sl: sl3} = mkShared(
+      ["srv-a"],
+      [
+        {id: "j_done", lane: "ps/jobs/s.txt", group: null, status: "done", host: "srv-a", start_ts: NOW - 4 * H, end_ts: NOW - 3 * H, est_min: 60},
+        {id: "j_q", lane: "ps/jobs/s.txt", group: null, status: "queued"},
+      ],
+      {},
+      {"srv-a": [{t: NOW - 2 * H, kind: "override", host: "srv-a", msg: "临时指令：续租截止", act: "add", okind: "deadline", target: null, until: NOW + 12 * H, at: NOW + 2 * H}]}
+    );
+    const hbSoft = run(A3, 'hostBands("srv-a")');
+    ok(!hbSoft.iv.some(x => x.k === "deadline") && hbSoft.iv.some(x => x.k === "deadline_soft" && x.short === "续租限制"),
+      "未到 o.at 的自动续租截止应画 deadline_soft（续租限制）而非 hard deadline：" + JSON.stringify(hbSoft.iv));
+    ok(run(A3, `sharedPoolOutages(["srv-a"], ${NOW - 3 * H}, ${NOW}, D.lanes.find(l => l.id === "${sl3}"))`).length === 0,
+      "未到 o.at 的软截止绝不计入 POOL_OUTAGE_K");
+    const softRes = run(A3, `sharedSoftLimits(["srv-a"], ${NOW - 3 * H}, ${NOW}, D.lanes.find(l => l.id === "${sl3}"))`);
+    ok(softRes.length === 1 && softRes[0].short === "srv-a 续租限制", "单消费机软限流应显示主机名：" + JSON.stringify(softRes));
+    const g3 = run(A3, `laneGaps(D.lanes.find(l => l.id === "${sl3}"), jobsOf("${sl3}"), hostBands("pool"))`).find(g => g.now);
+    ok(g3.why[0].short === "等待调度", "未到 o.at 时尾部空档不应误标停止放行：" + JSON.stringify(g3.why));
+
+    // 到点后：单消费机显示「srv-a 已停止放行」；borrow 显示「srv-a 已到归还时间」；双消费机均到点才显示「全池暂停放行」
+    run(A3, `EV.events["srv-a"] = [{t: ${NOW - 2 * H}, kind: "override", host: "srv-a", msg: "临时指令：续租截止", act: "add", okind: "deadline", target: null, until: ${NOW + 12 * H}, at: ${NOW - H}}]`);
+    const g3h = run(A3, `laneGaps(D.lanes.find(l => l.id === "${sl3}"), jobsOf("${sl3}"), hostBands("pool"))`).find(g => g.now);
+    ok(g3h.why[0].short === "srv-a 已停止放行", "单消费机到点后应显示 srv-a 已停止放行：" + JSON.stringify(g3h.why));
+    run(A3, `EV.events["srv-a"] = [{t: ${NOW - 2 * H}, kind: "override", host: "srv-a", msg: "临时指令：约定归还", act: "add", okind: "deadline", target: "borrow", until: ${NOW + 12 * H}, at: ${NOW - H}}]`);
+    const g3b = run(A3, `laneGaps(D.lanes.find(l => l.id === "${sl3}"), jobsOf("${sl3}"), hostBands("pool"))`).find(g => g.now);
+    ok(g3b.why[0].short === "srv-a 已到归还时间", "单消费机到归还点应显示 srv-a 已到归还时间：" + JSON.stringify(g3b.why));
+
+    const {ctx: A3m, sl: sl3m} = mkShared(
+      ["srv-a", "srv-b"],
+      [
+        {id: "j_done", lane: "ps/jobs/s.txt", group: null, status: "done", host: "srv-a", start_ts: NOW - 4 * H, end_ts: NOW - 3 * H, est_min: 60},
+        {id: "j_q", lane: "ps/jobs/s.txt", group: null, status: "queued"},
+      ],
+      {},
+      {
+        "srv-a": [{t: NOW - 2 * H, kind: "override", host: "srv-a", msg: "临时指令：续租截止", act: "add", okind: "deadline", target: null, until: NOW + 12 * H, at: NOW - H}],
+        "srv-b": [{t: NOW - 2 * H, kind: "override", host: "srv-b", msg: "临时指令：续租截止", act: "add", okind: "deadline", target: null, until: NOW + 12 * H, at: NOW - 0.5 * H}],
+      }
+    );
+    const outM = run(A3m, `sharedPoolOutages(["srv-a", "srv-b"], ${NOW - 3 * H}, ${NOW}, D.lanes.find(l => l.id === "${sl3m}"))`);
+    ok(outM.length === 1 && outM[0].short === "全池暂停放行" && outM[0].t0 === NOW - 0.5 * H && outM[0].t1 === NOW,
+      "双消费机均到点后才显示全池暂停放行且边界精确：" + JSON.stringify(outM));
+
+    // 4. 历史空档分段归因：20 小时历史空档内仅 60 秒短事件 → 空间不足只留小标与悬停，其余时段标原因未记录
+    const {ctx: A4} = mkShared(
+      ["srv-a", "srv-b"],
+      [
+        {id: "j1", lane: "ps/jobs/s.txt", group: null, status: "done", host: "srv-a", start_ts: NOW - 22 * H, end_ts: NOW - 21 * H, est_min: 60},
+        {id: "j2", lane: "ps/jobs/s.txt", group: null, status: "done", host: "srv-a", start_ts: NOW - H, end_ts: NOW - 0.5 * H, est_min: 30},
+      ],
+      {unfinished: 0},
+      {
+        "srv-a": [{t: NOW - 20 * H, kind: "override", host: "srv-a", msg: "临时指令：drain 主机", act: "add", okind: "drain", target: null, until: NOW - 20 * H + 60}],
+        "srv-b": [{t: NOW - 20 * H, kind: "override", host: "srv-b", msg: "临时指令：drain 主机", act: "add", okind: "drain", target: null, until: NOW - 20 * H + 60}],
+      }
+    );
+    run(A4, `TL.v = {a: ${-23 * H}, b: ${H}}; drawTimeline()`);
+    const tl4 = el(A4, "tlbox").innerHTML;
+    has(tl4, 'class="gap-mk"', "短时历史事件空间不足时应留轻量标记");
+    has(tl4, "原因未记录", "其余未覆盖的历史空档应标原因未记录而不被短事件代表");
+    ok(!tl4.includes(">全池drain<"), "60 秒历史事件不应撑出覆盖 20 小时的标签");
+    has(tips(tl4), "全池drain", "短时历史事件悬停详情仍应保留");
+    clean(tl4, "#1613 历史空档分段归因");
+
+    // 5. 维护截止软/硬分段 + missing/cycle/win_deadlock 死依赖标签 + 宽历史空档多段独立标签
+    const {ctx: A5} = mkShared(
+      ["srv-a"],
+      [
+        {id: "j1", lane: "ps/jobs/s.txt", group: null, status: "done", host: "srv-a", start_ts: NOW - 6 * H, end_ts: NOW - 5 * H, est_min: 60},
+        {id: "j2", lane: "ps/jobs/s.txt", group: null, status: "done", host: "srv-a", start_ts: NOW - H, end_ts: NOW - 0.5 * H, est_min: 30},
+      ],
+      {unfinished: 0},
+      {"srv-a": [
+        {t: NOW - 5 * H, kind: "override", host: "srv-a", msg: "维护截止", act: "add", okind: "deadline", target: "maint-1", until: NOW - H, at: NOW - 3 * H},
+      ]}
+    );
+    run(A5, `TL.v = {a: ${-6 * H}, b: ${H}}; drawTimeline()`);
+    const tl5 = el(A5, "tlbox").innerHTML;
+    has(tl5, "srv-a 维护限制", "到点前时段应单独显示维护限制");
+    has(tl5, "srv-a 已到维护截止", "到点后时段应单独显示维护截止");
+    const ddMiss = run(A5, `deadDepWhy({id: "ps/jobs/s.txt", dep: "missing", waiting: "找不到等的 ghost_job（清单未登记）"}).short`);
+    ok(ddMiss === "前置任务 ghost_job 缺失", "missing 死依赖标签不对：" + ddMiss);
+    const ddCyc = run(A5, `deadDepWhy({id: "ps/jobs/s.txt", dep: "cycle", cycles: ["job_a", "job_b"]}).short`);
+    ok(ddCyc === "依赖成环：job_a、job_b", "cycle 死依赖标签不对：" + ddCyc);
+    const ddWin = run(A5, `deadDepWhy({id: "ps/jobs/s.txt", dep: "cycle", win_deadlock: true}).short`);
+    ok(ddWin === "并行窗口依赖死锁", "win_deadlock 标签不对：" + ddWin);
   });
 
 }

@@ -2840,7 +2840,7 @@ class SharedConsumerPageTest(SharedConsumerBase, LargeTest):
         from labmon import collect as CL
         snap, _, _, out_dir = self._build_consumer_snapshot()
         t_now, h_sec, ret_at = self.t_now, self.h_sec, self.ret_at
-        # 直接把真实 collect.build() 产出的 snap 渲染进 page.html，在 node DOM 桩中验证已归还借用机归还前不误标全池掉线、归还后精准归因
+        # 直接把真实 collect.build() 产出的 snap 渲染进 page.html，在 node DOM 桩中验证已归还借用机归还前不误标整池掉线、归还后仅剩 h1 时显示主机名（#1613）
         snap["generated"] = t_now
         page_html = CL.render_page("page.html", snap)
         pg_js = re.search(r"<script>([\s\S]*)</script>", page_html).group(1)
@@ -2875,7 +2875,7 @@ class SharedConsumerPageTest(SharedConsumerBase, LargeTest):
         )
         why = json.loads(out)
         self.assertEqual(len(why), 1, why)
-        self.assertEqual(why[0]["short"], "全池掉线", why)
+        self.assertEqual(why[0]["short"], "h1 掉线", why)
         self.assertAlmostEqual(why[0]["t0"], ret_at, places=1)
         self.assertAlmostEqual(why[0]["t1"], t_now - 1.0 * h_sec, places=1)
 
