@@ -1154,6 +1154,7 @@
   "htip_t_colab_drive": "Drive quota zones and trash",
   "htip_t_colab_instances": "Runtimes, history, and release",
   "htip_t_colab_usage": "Colab trends and CU usage",
+  "htip_t_colab_timeline": "Pool timeline & card deadline",
   "htip_t_scm_ops": "Platform reconciliation",
   "htip_t_scm_borrow": "Borrowing and returning hosts",
   "htip_t_scm_auto": "Auto-ops triggers and safeguards",

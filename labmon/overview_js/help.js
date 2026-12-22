@@ -521,6 +521,13 @@ const HELP_TIPS = {
     sec: "standalone",
     deep: "colab",
   },
+  colab_timeline: {
+    get title() { return t("common.htip_t_colab_timeline"); },
+    get def() { return t("help.tip_colab_timeline_def"); },
+    get pts() { return [t("help.tip_colab_timeline_p1"), t("help.tip_colab_timeline_p2")]; },
+    sec: "standalone",
+    deep: "colab",
+  },
   scm_ops: {
     get title() { return t("common.htip_t_scm_ops"); },
     get def() { return t("help.tip_scm_ops_def"); },

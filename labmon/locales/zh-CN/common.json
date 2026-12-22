@@ -1154,6 +1154,7 @@
   "htip_t_colab_drive": "Google Drive 两区空间与回收站",
   "htip_t_colab_instances": "Colab 实例、近期历史与释卡",
   "htip_t_colab_usage": "Colab 趋势与按人 CU 用量怎么算",
+  "htip_t_colab_timeline": "池内时间线与收尾红线",
   "htip_t_scm_ops": "「与平台核对」会做什么",
   "htip_t_scm_borrow": "借用组内服务器怎么用、怎么还",
   "htip_t_scm_auto": "自动运维的触发条件与安全边界",

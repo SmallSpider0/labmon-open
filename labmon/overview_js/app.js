@@ -1418,6 +1418,7 @@ let LAST_VP = homeViewportKind();
 window.addEventListener("resize", () => {
   if (HTIP) helpTipPlace();
   syncTopHeight(); frameFit(); tlResize();
+  if (typeof colabTimelineResize === "function") colabTimelineResize();
   const vp = homeViewportKind();
   if (vp !== LAST_VP) {
     LAST_VP = vp;
