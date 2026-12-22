@@ -225,6 +225,27 @@ class HostUpdateTest(MediumTest):
             self.wait_install()
             update.assert_called_once_with(NEW, auto=True, source=mock.ANY)
 
+    def test_public_thread_alive_defers_update(self):
+        """#1584：公共资源发布线程存活（尚未拿到 _work_gate）时 _update_idle 返回 False，避免被热更新腰斩。"""
+        d = self.daemon
+        started = threading.Event()
+        release = threading.Event()
+
+        def hold():
+            started.set()
+            release.wait(5)
+
+        th = threading.Thread(target=hold, name="colab-public-test", daemon=True)
+        d._public_thread = th
+        th.start()
+        try:
+            self.assertTrue(started.wait(5))
+            self.assertFalse(d._update_idle())
+        finally:
+            release.set()
+            th.join(5)
+        self.assertTrue(d._update_idle())
+
     def test_autosync_finishing_defers_update_without_starvation(self):
         d = self.daemon
         job = dict(

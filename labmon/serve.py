@@ -110,7 +110,7 @@ import traceback
 import zlib
 from collections import Counter, OrderedDict
 from collections.abc import Callable
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Literal, NamedTuple, Protocol, Sequence, TypeVar, TypedDict, cast, overload
@@ -4956,11 +4956,13 @@ class Handler(BaseHTTPRequestHandler):
                              all_tags=all_tags, dur=dur, may=may, who=who)
             what = f"worker reset-hist {host} project={_str_field(body, 'project')} tag={_str_field(body, 'tag')} name={_str_field(body, 'name')} all_tags={all_tags} dur={dur}"
         else:
-            r = A.worker(sub, host, args, body.get("gpus") or None, project=body.get("project") or None,
-                         stop=body.get("stop") or None, own=who.role != "admin", lst=bool(body.get("list")),
-                         may=may, who=who, par=body.get("par"),
-                         cache=bool(body.get("cache")), scratch=bool(body.get("scratch")),
-                         dry_run=bool(body.get("dry_run")), yes=bool(body.get("yes")))
+            op_ctx = DP.track_worker_op(host, sub) if sub in ("start", "stop") else nullcontext()
+            with op_ctx:
+                r = A.worker(sub, host, args, body.get("gpus") or None, project=body.get("project") or None,
+                             stop=body.get("stop") or None, own=who.role != "admin", lst=bool(body.get("list")),
+                             may=may, who=who, par=body.get("par"),
+                             cache=bool(body.get("cache")), scratch=bool(body.get("scratch")),
+                             dry_run=bool(body.get("dry_run")), yes=bool(body.get("yes")))
             what = f"worker {sub} {host} {' '.join(args)}"
             if sub in ("add", "rm", "start", "stop", "limit") and r.get("rc") == 0:
                 self.board.overview.wake_dirty()

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import ctypes
 import gc
 import heapq
@@ -22,7 +23,7 @@ import threading
 import time
 from pathlib import Path
 from types import FrameType
-from typing import Callable, Sequence, cast
+from typing import Callable, Iterator, Sequence, cast
 
 from . import service as S
 
@@ -48,6 +49,8 @@ RUNNING: dict = {"commit": None, "started": None}
 RESTART: dict = {"at": None}     # 部署后安排了重启的时刻（_claim 记）：这之后平台操作不再开始（restarting）
 RESTART_HOLD_S = 120             # 安排了这么久还没重启（服务管理没照做）就不再挡平台操作
 _LOCK = threading.Lock()
+_WORKER_OPS_LOCK = threading.Lock()
+_WORKER_OPS: dict[tuple[str, str], int] = {}
 
 
 class Refused(Exception):
@@ -194,9 +197,43 @@ def tracebacks(text: str) -> list[str]:
 
 
 # ---------- 服务端 ----------
+@contextlib.contextmanager
+def track_worker_op(host: str, act: str) -> Iterator[None]:
+    """登记在途同步 worker start/stop（#1584），防止部署热重启腰斩推包或启停过程。"""
+    key = (str(host or "—"), f"worker-{act}")
+    with _WORKER_OPS_LOCK:
+        _WORKER_OPS[key] = _WORKER_OPS.get(key, 0) + 1
+    try:
+        yield
+    finally:
+        with _WORKER_OPS_LOCK:
+            left = _WORKER_OPS.get(key, 0) - 1
+            if left > 0:
+                _WORKER_OPS[key] = left
+            else:
+                _WORKER_OPS.pop(key, None)
+
+
+def _worker_ops_busy() -> dict[str, str]:
+    with _WORKER_OPS_LOCK:
+        if not _WORKER_OPS:
+            return {}
+        out: dict[str, str] = {}
+        for host, kind in _WORKER_OPS:
+            out[host] = f"{out[host]}、{kind}" if host in out else kind
+        return out
+
+
 def busy() -> dict:
     from . import fleetops
-    return fleetops.busy()
+    ops = fleetops.busy()
+    wops = _worker_ops_busy()
+    if not wops:
+        return ops
+    merged = dict(ops)
+    for k, v in wops.items():
+        merged[k] = f"{merged[k]}、{v}" if k in merged else v
+    return merged
 
 
 def status() -> dict:
@@ -765,13 +802,19 @@ def restarting() -> bool:
 
 
 def _claim() -> dict[str, str | None]:
-    """在 op.json 的锁里（与 fleetops.start 开新操作互斥）：平台操作没在做就记下要重启，返回空；在做就返回 {服务器: 操作}。"""
+    """在 op.json 的锁里（与 fleetops.start 开新操作互斥）：平台操作与在途 worker 启停都没在做就记下要重启，返回空；在做就返回 {服务器: 操作}。"""
     from . import fleet as F
     from . import fleetops as FO
 
     def f(st: dict) -> dict[str, str | None]:
+        b: dict[str, str | None] = {}
         if st.get("active") and FO._live(st):
-            return {i: st.get("kind") for i in st.get("ids") or []} or {"—": st.get("kind")}
+            b = {i: st.get("kind") for i in st.get("ids") or []} or {"—": st.get("kind")}
+        for k, v in _worker_ops_busy().items():
+            prev = b.get(k)
+            b[k] = f"{prev}、{v}" if prev else v
+        if b:
+            return b
         RESTART["at"] = time.time()
         return {}
     return F.edit_state("op.json", f)

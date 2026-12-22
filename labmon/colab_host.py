@@ -899,6 +899,7 @@ class ColabHostDaemon:
         return (self.reconciled and not self.stop_ev.is_set() and not self.recovery.pending.is_set()
                 and not self._background_jobs and not self._drive_busy.locked() and self._drive_queue.empty()
                 and not (self._offline_check and self._offline_check.is_alive())
+                and not (self._public_thread and self._public_thread.is_alive())
                 and not self.auto_sync.has_pending_work(locked=sync_locked) and not self.state.inflight_items()
                 and not self.state.pending_ack_items() and not self.state.pending_ack_items(drive=True))
 
