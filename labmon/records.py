@@ -635,9 +635,9 @@ PROJECT_TIMELINE_FIELDS = frozenset({
     "host", "hosts", "project", "projects", "okind", "target", "reporter", "who", "to", "pool_id", "colab_pool",
     "ephemeral", "same_inst", "instance_id", "started",
     "act", "until", "at", "glob", "now",
-    "root", "queue", "name", "why", "n",
+    "root", "queue", "name", "why", "dt",
 })
-# 与 page.js GAP_S=600 对齐：任意真实空档 [a, b]（宽 > 600s）叠加 a-120s 窗口必 > 720s，保留每桶首末两条即可保证零漏命中
+# 与 page.js GAP_S=600 对齐：每 10 分钟桶仅保留 1 条代表记录，桶内条数 > 1 时附相对末时刻 t 的紧凑偏移 dt，确保任意窗口精确等价
 WAIT_BUCKET_S = 600
 _WAIT_LIST_RE = re.compile(r"(等(?:的)?\s*)([^，；：\n（()）]+?)(?=\s*(?:跑完|跑失败|已失败|没跑|（|\(|；|$))")
 _WAIT_RUN_RE = re.compile(r"([^、，；：\s（()）]+(?:、[^、，；：\s（()）]+){3,})")
@@ -678,9 +678,17 @@ def _slim_timeline_event(e: _Event) -> _Event:
     return out
 
 
+def _wait_offsets(ts: list[float], last_t: float) -> list[int | float]:
+    out: list[int | float] = []
+    for ti in sorted(ts, reverse=True):
+        d = round(max(0.0, last_t - ti), 3)
+        out.append(int(d) if d.is_integer() else d)
+    return out
+
+
 def _aggregate_wait_events(items: list[_Event], *, bucket_s: int = WAIT_BUCKET_S) -> list[_Event]:
     """按 (root, queue, name, norm_why, 权限字段, 时间桶) 聚合高频 wait 事件：
-    每桶保留最早与最晚两条边界（累计总次数 n），确保任意 > GAP_S 的空档区间都命中且 max(t)/总次数等价，并保持同秒原序。"""
+    每桶仅留末条代表记录，条数 > 1 时附相对 t 的非负秒偏移列表 dt，确保任意空档区间次数与最新时刻 100% 等价并保持同秒原序。"""
     indexed: list[tuple[int, _Event]] = []
     groups: dict[tuple, list] = {}
     why_memo: dict[str, str] = {}
@@ -689,8 +697,15 @@ def _aggregate_wait_events(items: list[_Event], *, bucket_s: int = WAIT_BUCKET_S
             indexed.append((idx, e))
             continue
         et = float(e["t"])
-        raw_n = e.get("n")
-        cnt = raw_n if type(raw_n) is int and raw_n > 0 else 1
+        raw_dt = e.get("dt")
+        if isinstance(raw_dt, list) and raw_dt:
+            ev_ts = [et - float(d) for d in raw_dt if isinstance(d, (int, float)) and not isinstance(d, bool) and d >= 0]
+            if not ev_ts:
+                ev_ts = [et]
+        else:
+            raw_n = e.get("n")
+            cnt = raw_n if type(raw_n) is int and raw_n > 0 else 1
+            ev_ts = [et] * cnt
         raw_hosts = e.get("hosts")
         hosts_key = tuple(sorted(str(x) for x in raw_hosts)) if isinstance(raw_hosts, list) else ()
         raw_why = e.get("why") or e.get("msg") or ""
@@ -712,32 +727,19 @@ def _aggregate_wait_events(items: list[_Event], *, bucket_s: int = WAIT_BUCKET_S
         )
         g = groups.get(key)
         if g is None:
-            groups[key] = [idx, e, et, idx, e, et, cnt]
+            groups[key] = [idx, e, et, ev_ts]
         else:
-            if et < g[2]:
+            if et >= g[2]:
                 g[0], g[1], g[2] = idx, e, et
-            if et >= g[5]:
-                g[3], g[4], g[5] = idx, e, et
-            g[6] += cnt
-    for f_idx, first_ev, first_t, l_idx, last_ev, last_t, total_n in groups.values():
-        if total_n <= 1 or last_t <= first_t:
-            row = _copy_event(last_ev)
-            if total_n > 1:
-                row["n"] = total_n
-            else:
-                row.pop("n", None)
-            indexed.append((l_idx, row))
+            g[3].extend(ev_ts)
+    for l_idx, last_ev, last_t, ev_ts in groups.values():
+        row = _copy_event(last_ev)
+        row.pop("n", None)
+        if len(ev_ts) > 1:
+            row["dt"] = _wait_offsets(ev_ts, last_t)
         else:
-            f_row = _copy_event(first_ev)
-            f_row.pop("n", None)
-            l_row = _copy_event(last_ev)
-            tail_n = total_n - 1
-            if tail_n > 1:
-                l_row["n"] = tail_n
-            else:
-                l_row.pop("n", None)
-            indexed.append((f_idx, f_row))
-            indexed.append((l_idx, l_row))
+            row.pop("dt", None)
+        indexed.append((l_idx, row))
     indexed.sort(key=lambda pair: pair[0])
     return [ev for _, ev in indexed]
 

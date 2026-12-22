@@ -354,18 +354,24 @@ class RecordsCacheAndBucketTest(_RecordsState, MediumTest):
         for e in by_host["h1"]:
             self.assertNotIn("detail", e)
         waits_b0 = [e for e in by_host["h1"] if e["kind"] == "wait" and e["t"] < base + 600]
-        self.assertEqual([(e["t"], e.get("n", 1)) for e in waits_b0], [(base + 60, 1), (base + 540, 5)])
+        self.assertEqual(len(waits_b0), 1)
+        self.assertEqual(waits_b0[0]["t"], base + 540)
+        self.assertEqual(waits_b0[0]["dt"], [0, 240, 300, 360, 420, 480])
+        self.assertNotIn("n", waits_b0[0])
         self.assertNotIn("msg", waits_b0[0])
         self.assertEqual(waits_b0[0]["why"], why_long)
-        # 模拟 gapWhy 区间查询：左边界、右边界与整桶均命中，且整桶 max(t)/总次数与原始完全一致
+        waits_b1 = [e for e in by_host["h1"] if e["kind"] == "wait" and e["t"] >= base + 600]
+        self.assertEqual([(e["t"], "dt" in e, "n" in e) for e in waits_b1], [(base + 660, False, False)])
+        # 模拟 gapWhy 区间查询（含部分落桶边界）：次数与最新时刻与原始 6 条事件 100% 等价
         for a, b, want_t, want_n in (
-            (base + 200, base + 800, base + 540, 5),   # 左端 a-120=base+80 落在首末之间，命中末边界
-            (base - 600, base + 100, base + 60, 1),    # 右端落在桶内，命中首边界
-            (base - 100, base + 700, base + 540, 6),   # 整桶覆盖，总次数与最新时刻精确相等
+            (base + 420, base + 1100, base + 540, 2),   # 查询 [base+300, base+1100]，精确命中 300/540
+            (base + 0, base + 320, base + 300, 5),      # 查询 [base-120, base+320]，精确命中 60..300
+            (base + 250, base + 280, base + 240, 2),    # 查询 [base+130, base+280]，精确命中 180/240
+            (base - 100, base + 700, base + 540, 6),    # 整桶覆盖，精确命中全部 6 条
         ):
-            hits = [e for e in waits_b0 if a - 120 <= e["t"] <= b]
-            self.assertEqual(max(e["t"] for e in hits), want_t)
-            self.assertEqual(sum(e.get("n", 1) for e in hits), want_n)
+            hits = [waits_b0[0]["t"] - d for d in waits_b0[0]["dt"] if a - 120 <= waits_b0[0]["t"] - d <= b]
+            self.assertEqual(max(hits), want_t)
+            self.assertEqual(len(hits), want_n)
 
     def _write_project_events(self, t0):
         ev_file = ST.state_dir() / "events.jsonl"

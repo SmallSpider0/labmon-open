@@ -858,9 +858,15 @@ export interface ProjectSnap {
   announcements?: readonly AnnouncementItem[];
 }
 
+export interface ProjectEvent extends Record<string, unknown> {
+  dt?: readonly number[];
+  n?: number;
+  glob?: boolean;
+}
+
 export interface ProjectEvents {
-  events: Readonly<Record<string, readonly Record<string, unknown>[]>>;
-  global_events?: readonly Record<string, unknown>[];
+  events: Readonly<Record<string, readonly ProjectEvent[]>>;
+  global_events?: readonly ProjectEvent[];
   occ: Readonly<Record<string, readonly Record<string, unknown>[]>>;
   colors: Readonly<Record<string, string>>;
   person_colors?: Readonly<Record<string, string>>;

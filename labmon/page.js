@@ -1507,9 +1507,23 @@ function sharedPoolOutages(hosts, a, b, l, hbCache) {
   return segs.map(s => ({k: s.k, p: s.p, t0: s.t0, t1: s.t1, short: s.short,
     text: t("member.page_out_text", {t0: ts(s.t0), t1: ts(s.t1), short: s.short, n: s.n, parts: s.parts.join(t("member.page_list_sep"))})}));
 }
+// 还原服务端 wait 桶聚合的紧凑秒偏移 dt（向后兼容旧 n 字段），精确计算落入 [lo, hi] 的 (次数, 最新时刻)
+function waitHitsIn(e, lo, hi) {
+  if (Array.isArray(e.dt) && e.dt.length) {
+    let n = 0, latest = -Infinity;
+    for (const d of e.dt) {
+      if (typeof d !== "number" || !Number.isFinite(d) || d < 0) continue;
+      const ti = e.t - d;
+      if (ti >= lo && ti <= hi) { n++; if (ti > latest) latest = ti; }
+    }
+    return n ? [n, latest] : null;
+  }
+  if (e.t < lo || e.t > hi) return null;
+  return [Number.isFinite(e.n) && e.n > 1 ? e.n : 1, e.t];
+}
 // 车道上相邻两次运行之间超过 10 分钟的空档，找能解释它的事件；重复的等待原因按内容去重并保留最新时刻
 function gapWhy(l, a, b, hb, hbCache) {
-  const out = [], waits = new Map(), mine = e => e.root && e.root === l.root && e.queue === l.queue;
+  const out = [], waits = new Map(), mine = e => e.root && e.root === l.root && e.queue === l.queue, lo = a - 120;
   for (const x of hb.iv) if (x.t0 < b && x.t1 > a) out.push(x);
   for (const x of hb.ticks) if (x.short && x.t >= a - 60 && x.t <= b) out.push(x);
   if (isEphLane(l) && !out.some(x => x.k === "down" || x.k === "ephoff")) {
@@ -1524,15 +1538,17 @@ function gapWhy(l, a, b, hb, hbCache) {
     let qend = null;
     for (const hid of evHosts) {
       for (const e of evs(hid)) {
-        if (!mine(e) || e.t < a - 120 || e.t > b) continue;
-        if (e.kind === "qend") {
+        if (!mine(e) || e.t < lo) continue;
+        if (e.kind === "qend" && e.t <= b) {
           if (!qend) qend = {t: e.t, hosts: new Set([hid])};
           else { qend.t = Math.min(qend.t, e.t); qend.hosts.add(hid); }
         } else if (e.kind === "wait") {
-          const cnt = Number.isFinite(e.n) && e.n > 1 ? e.n : 1;
+          const hit = waitHitsIn(e, lo, b);
+          if (!hit) continue;
+          const [cnt, latest] = hit;
           const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
-          if (prev) { prev.t = Math.max(prev.t, e.t); prev.n += cnt; prev.hosts.add(hid); }
-          else waits.set(key, {t: e.t, name: e.name || "", why, n: cnt, hosts: new Set([hid])});
+          if (prev) { prev.t = Math.max(prev.t, latest); prev.n += cnt; prev.hosts.add(hid); }
+          else waits.set(key, {t: latest, name: e.name || "", why, n: cnt, hosts: new Set([hid])});
         }
       }
     }
@@ -1547,13 +1563,15 @@ function gapWhy(l, a, b, hb, hbCache) {
     }
   } else {
     for (const e of evs(l.host)) {
-      if (!mine(e) || e.t < a - 120 || e.t > b) continue;
-      if (e.kind === "qend") out.push({p: 6, t: e.t, short: t("member.page_gap_qend"), text: t("member.page_gap_qend_one", {at: ts(e.t)})});
+      if (!mine(e) || e.t < lo) continue;
+      if (e.kind === "qend" && e.t <= b) out.push({p: 6, t: e.t, short: t("member.page_gap_qend"), text: t("member.page_gap_qend_one", {at: ts(e.t)})});
       else if (e.kind === "wait") {
-        const cnt = Number.isFinite(e.n) && e.n > 1 ? e.n : 1;
+        const hit = waitHitsIn(e, lo, b);
+        if (!hit) continue;
+        const [cnt, latest] = hit;
         const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
-        if (prev) { prev.t = Math.max(prev.t, e.t); prev.n += cnt; }
-        else waits.set(key, {t: e.t, name: e.name || "", why, n: cnt});
+        if (prev) { prev.t = Math.max(prev.t, latest); prev.n += cnt; }
+        else waits.set(key, {t: latest, name: e.name || "", why, n: cnt});
       }
     }
     for (const w of waits.values()) {
