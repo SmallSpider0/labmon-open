@@ -501,7 +501,7 @@ _HTTP_CODE_RE = re.compile(
     rf"|\bcode\s*[:=#]\s*({_HTTP_CODES})\b"
     rf"|\bfailed to issue request\s+(?:get|post|put|patch|delete|head|options)\s+\S+:\s*({_HTTP_CODES})\b"
     rf"|\b({_HTTP_CODES})\s+(?:bad request|unauthorized|forbidden|not found|gone|precondition|too many|internal server error|bad gateway|service unavailable|gateway timeout)\b"
-    rf"|^\s*({_HTTP_CODES})\s*$"
+    rf"|(?:^| · )\s*({_HTTP_CODES})\s*(?=$| · )"
 )
 _HTTP_REASON_CODES = (
     ("bad request", "400"),
@@ -552,6 +552,20 @@ def _extract_http_code(low: str) -> str:
     return ""
 
 
+def extract_http_code(detail: str = "", *, http_code: object = None) -> str:
+    """规范化提取 HTTP 状态码（优先有效显式 http_code，兜底从去回溯帧文本解析；唯一入口）。"""
+    if http_code is not None and not isinstance(http_code, bool):
+        raw = str(http_code).strip()
+        if raw.isdecimal() and 100 <= int(raw) <= 599:
+            return raw
+        parsed = _extract_http_code(raw.lower()) if raw else ""
+        if parsed:
+            return parsed
+    if not detail:
+        return ""
+    return _extract_http_code(strip_traceback_frames(detail).lower())
+
+
 _NEW_TIMEOUT_RE = re.compile(
     r"\btimeoutexpired\b|allocation request.{0,80}timed? ?out|timed? ?out after\b",
 )
@@ -595,7 +609,7 @@ def _map_http_code(code: str, command: str) -> str:
 def classify_error(detail: str, *, command: str = "", http_code: object = None, error_kind: str = "") -> str:
     """统一解析本机 CLI 与供给端回执。只有明确会话限制才能把普通 412 升为账号拒绝。"""
     s = strip_traceback_frames(detail).lower()
-    code = str(http_code or _extract_http_code(s))
+    code = extract_http_code(s, http_code=http_code)
     kind = error_kind.strip().lower()
     if code == "429" or kind in ("limited", "rate_limit", "rate_limit_429"):
         return "limited"
@@ -660,14 +674,14 @@ def summary_kind(clean: str) -> str:
     return next((k for k, msg in _MESSAGES.items() if clean.startswith(msg)), "")
 
 
-def failure_summary(detail: str, kind: str = "", *, command: str = "") -> str:
+def failure_summary(detail: str, kind: str = "", *, command: str = "", http_code: object = None) -> str:
     """只输出固定诊断、已知异常名与错误码，避免回显 URL、命令、凭据或远端原文。"""
     clean = strip_traceback_frames(detail)
     # 看板再次脱敏供给端已经归类的短因时，保留固定诊断，绝不透传原文。
     if not kind:
         kind = summary_kind(clean)
     if command and kind in ("", "reclaimed"):
-        kind = classify_error(clean, command=command, error_kind=kind)
+        kind = classify_error(clean, command=command, http_code=http_code, error_kind=kind)
     if kind == "timeout" and (command in ("new", "create") or clean.startswith("申请超时")):
         label = "申请超时"
     else:
@@ -685,9 +699,9 @@ def failure_summary(detail: str, kind: str = "", *, command: str = "") -> str:
         r"ConnectionError|UNEXPECTED_EOF_WHILE_READING|CERTIFICATE_VERIFY_FAILED|"
         rf"{_HTTP_CODES})\b", clean,
     )
-    http_code = _extract_http_code(clean.lower())
-    if http_code and http_code not in marks:
-        marks.append(http_code)
+    norm_code = extract_http_code(clean, http_code=http_code)
+    if norm_code and norm_code not in marks:
+        marks.append(norm_code)
     dur_mark = _timeout_duration_mark(clean, kind)
     if dur_mark:
         marks.append(dur_mark)

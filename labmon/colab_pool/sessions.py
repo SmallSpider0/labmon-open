@@ -6,6 +6,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from .. import colab_cli as CC
 from .. import lease as LS
 from ..state import load_json
 from . import drive_plan as DP
@@ -748,7 +749,7 @@ def _record_reconcile_tier_failure(
     tk: str,
     ts: int,
 ) -> tuple[bool, str | None]:
-    """对账确认未开出会话后累计同档位超时/瞬态失败；连续 2 次触发短冷却，多档位顺延下一档。"""
+    """对账确认未开出会话后累计同档位超时/瞬态失败；HTTP 503 单次即暂避，其余连续 2 次触发短冷却。"""
     fail_kind = str(att.get("failure_kind") or "").strip().lower()
     if not fail_kind:
         lr = str(task.get("last_reason") or "").strip().lower()
@@ -756,11 +757,14 @@ def _record_reconcile_tier_failure(
             fail_kind = lr[len("reconcile_"):]
     if not tk or fail_kind not in ("timeout", "transient"):
         return False, None
-    streaks = grab.setdefault("tier_transient_streak", {})
-    cnt = int(streaks.get(tk) or 0) + 1
-    streaks[tk] = cnt
-    if cnt < GRAB_TRANSIENT_TIER_FAIL_THRESHOLD:
-        return False, None
+    http_code = CC.extract_http_code(str(att.get("failure_summary") or ""), http_code=att.get("failure_http_code"))
+    is_503 = http_code == "503"
+    if not is_503:
+        streaks = grab.setdefault("tier_transient_streak", {})
+        cnt = int(streaks.get(tk) or 0) + 1
+        streaks[tk] = cnt
+        if cnt < GRAB_TRANSIENT_TIER_FAIL_THRESHOLD:
+            return False, None
     _clear_tier_transient_streak(grab, tk)
     choices = task_targets(task, allowed)
     inelig = _mapping_or_empty(grab.get("ineligible_tiers"))
@@ -772,12 +776,16 @@ def _record_reconcile_tier_failure(
     grab.setdefault("tier_cool", {})[tk] = ts + GRAB_TRANSIENT_TIER_COOL_S
     reason = str(att.get("failure_summary") or "").strip() or ("申请超时" if fail_kind == "timeout" else "网络瞬态抖动")
     if not other_eligible:
+        if is_503:
+            return True, f"档位 {tk} 暂不可用（HTTP 503），已暂避 {GRAB_TRANSIENT_TIER_COOL_S} 秒后重试"
         return True, f"档位 {tk} 连续超时/网络异常（{reason}），已暂避 {GRAB_TRANSIENT_TIER_COOL_S} 秒后重试"
     has_ready_other = any(
         not (isinstance(cool.get(colab_tier_key(t)), (int, float)) and ts < float(cool[colab_tier_key(t)]))
         for t in other_eligible
     )
     tail = "并顺延下一档" if has_ready_other else "，等待其余可用档位解冷后重试"
+    if is_503:
+        return True, f"档位 {tk} 暂不可用（HTTP 503），已暂避 {GRAB_TRANSIENT_TIER_COOL_S} 秒{tail}"
     return True, f"档位 {tk} 连续超时/网络异常（{reason}），已暂避该档位 {GRAB_TRANSIENT_TIER_COOL_S} 秒{tail}"
 
 

@@ -453,3 +453,24 @@ class ColabHttpReasonPhraseTest(SmallTest):
         cap_raw = "ColabRequestError: Failed to issue request POST https://c.example/x: Precondition Failed: too many active sessions"
         self.assertEqual(CC.classify_error(cap_raw, command="new"), "session_cap")
         self.assertEqual(CC.failure_summary(cap_raw, command="new"), "账号并发会话已满 · 412")
+
+    def test_extract_http_code_and_failure_summary_explicit_code(self) -> None:
+        self.assertEqual(CC.extract_http_code("upstream error", http_code=503), "503")
+        self.assertEqual(CC.extract_http_code("upstream error", http_code=" 503 "), "503")
+        self.assertEqual(CC.extract_http_code("HTTP 503", http_code=0), "503")
+        self.assertEqual(CC.extract_http_code("Service Unavailable", http_code=False), "503")
+        self.assertEqual(CC.extract_http_code("网络瞬态抖动 · 503"), "503")
+        self.assertEqual(CC.extract_http_code("网络瞬态抖动 · HTTPStatusError · 503 · 60s"), "503")
+        self.assertEqual(CC.extract_http_code("网络瞬态抖动 · 502"), "502")
+        self.assertEqual(CC.extract_http_code("连接 port 503 超时 503s"), "")
+        self.assertEqual(
+            CC.failure_summary("upstream error", "transient", command="new", http_code=503),
+            "网络瞬态抖动 · 503",
+        )
+        self.assertEqual(
+            CC.failure_summary("upstream error", command="new", http_code="503"),
+            "网络瞬态抖动 · 503",
+        )
+        # Traceback 框内的 503 不得误提取
+        trace = "Traceback (most recent call last):\n  print('HTTP 503')\nRuntimeError: local boom"
+        self.assertEqual(CC.extract_http_code(trace), "")

@@ -3802,37 +3802,122 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
         raw = "ColabRequestError: Failed to issue request POST https://colab.example/tun/m/assign?nbh=sec: Service Unavailable"
         err_kind = CC.classify_error(raw, command="new")
         self.assertEqual(err_kind, "transient")
-        rng = random.Random(13)
+        self._seed_streaks(pid, {"A100:std": 1})
 
-        op1 = CLP.colab_grab_tick(pid, t=T0, rng=rng)["pools"][pid]["dispatched"][0]["op_id"]
+        op1 = CLP.colab_grab_tick(pid, t=T0, rng=random.Random(13))["pools"][pid]["dispatched"][0]["op_id"]
         res1 = CLP.handle_grab_new_result(pid, op1, {"ok": False, "error_kind": "other", "error": raw}, t=T0 + 2)
         self.assertEqual(res1["action"], "needs_reconcile")
         self.assertNotEqual(res1["action"], "tripped")
-        CLP.handle_provider_heartbeat(
+        with DB.colab_read_conn() as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (pid,)).fetchone()[0])
+        self.assertEqual(ps["grab"]["tasks"][0]["attempt"]["failure_http_code"], "503")
+        hb1 = CLP.handle_provider_heartbeat(
             pid, {**_sample(T0 + 5), "reconciled": True, "sessions_ok": True, "sessions": []},
             provider_id="p1", t=T0 + 5,
         )
+        self.assertTrue(hb1["reconciled"][0]["tier_cooled"])
+        self.assertEqual([d["accel"] for d in hb1["tick"]["dispatched"]], ["L4"])
         v1 = CLP.get_pool_host_view(pid, who=alice, t=T0 + 5)["grab"]
-        self.assertEqual(v1["tasks"][0]["status"], "waiting")
-        self.assertIn("网络瞬态抖动 · 503", v1["tasks"][0]["last_note"])
+        self.assertEqual(v1["tier_cool"]["A100:std"], round(T0 + 5) + 90)
+        self.assertEqual(v1["tasks"][0]["status"], "submitting")
+        self.assertEqual(v1["tasks"][0]["err_count"], 0)
+        self.assertEqual(self._read_streaks(pid), {})
+        self.assertIn("L4", v1["tasks"][0]["last_note"])
         self.assertNotIn("colab.example", v1["tasks"][0]["last_note"])
 
+    def test_single_tier_503_cools_immediately_and_multi_tier_waits_if_other_cooling(self) -> None:
+        # 单档位第 1 次 503 对账确认未开卡即暂避 90s 并对齐解冷时刻
+        pid1, alice1, _ = self._setup_pool([{"accel": "A100", "high_mem": False}])
+        op1 = CLP.colab_grab_tick(pid1, t=T0, rng=random.Random(21))["pools"][pid1]["dispatched"][0]["op_id"]
+        self._fail_and_reconcile(pid1, op1, T0 + 2, T0 + 5, "transient", "HTTP 503")
+        v1 = CLP.get_pool_host_view(pid1, who=alice1, t=T0 + 5)["grab"]
+        self.assertEqual(v1["tier_cool"]["A100:std"], round(T0 + 5) + 90)
+        self.assertEqual(v1["next_check_at"], round(T0 + 5) + 90)
+        self.assertIn("HTTP 503", v1["tasks"][0]["last_note"])
+        self.assertIn("已暂避 90 秒后重试", v1["tasks"][0]["last_note"])
+        self.assertNotIn("顺延下一档", v1["tasks"][0]["last_note"])
+        # 多档位其余可用档位均在冷却中时，提示等待其余可用档位解冷
+        pid2, alice2, _ = self._setup_pool([{"accel": "A100", "high_mem": False}, {"accel": "L4", "high_mem": False}])
+        with DB.colab_write_tx("预设 L4 冷却") as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (pid2,)).fetchone()[0])
+            ps["grab"]["tier_cool"] = {"L4:std": round(T0 + 50)}
+            conn.execute("UPDATE colab_pools SET provider_state=? WHERE pool_id=?", (json.dumps(ps), pid2))
+        op2 = CLP.colab_grab_tick(pid2, t=T0, rng=random.Random(22))["pools"][pid2]["dispatched"][0]["op_id"]
+        self._fail_and_reconcile(pid2, op2, T0 + 2, T0 + 5, "transient", "HTTP 503")
+        v2 = CLP.get_pool_host_view(pid2, who=alice2, t=T0 + 5)["grab"]
+        self.assertEqual(v2["tier_cool"]["A100:std"], round(T0 + 5) + 90)
+        self.assertEqual(v2["next_check_at"], round(T0 + 50))
+        self.assertIn("等待其余可用档位解冷后重试", v2["tasks"][0]["last_note"])
+
+    def test_503_via_http_code_only_and_legacy_summary_fallback(self) -> None:
+        # result.http_code=503 但 detail 不含 "503" 仍识别并单次冷却（via sessions ACK 验证 cool_note 与 next_check_at）
+        pid1, alice1, _ = self._setup_pool([{"accel": "A100", "high_mem": False}, {"accel": "L4", "high_mem": False}])
+        op1 = CLP.colab_grab_tick(pid1, t=T0, rng=random.Random(23))["pools"][pid1]["dispatched"][0]["op_id"]
+        f1 = CLP.handle_grab_new_result(
+            pid1, op1, {"ok": False, "error_kind": "transient", "http_code": 503, "error": "upstream overloaded"}, t=T0 + 2,
+        )
+        CLP.handle_provider_ack(
+            pid1,
+            {"op_id": f1["reconcile_op_id"], "op": "sessions", "ok": True, "sessions": [],
+             "sample_id": "s-503-code", "observed_at": T0 + 5, "sample_seq": int(T0 + 5)},
+            provider_id="p1", t=T0 + 5,
+        )
+        v1 = CLP.get_pool_host_view(pid1, who=alice1, t=T0 + 5)["grab"]
+        self.assertEqual(v1["tier_cool"]["A100:std"], round(T0 + 5) + 90)
+        self.assertEqual(v1["next_check_at"], round(T0 + 5))
+        self.assertIn("档位 A100:std 暂不可用（HTTP 503），已暂避 90 秒并顺延下一档", v1["tasks"][0]["last_note"])
+        # 兼容历史落盘 att（无 failure_http_code，仅 failure_summary 含 503）
+        pid2, alice2, _ = self._setup_pool([{"accel": "A100", "high_mem": False}, {"accel": "L4", "high_mem": False}])
+        op2 = CLP.colab_grab_tick(pid2, t=T0, rng=random.Random(24))["pools"][pid2]["dispatched"][0]["op_id"]
+        f2 = CLP.handle_grab_new_result(pid2, op2, {"ok": False, "error_kind": "transient", "error": "SSLError"}, t=T0 + 2)
+        with DB.colab_write_tx("模拟历史 att") as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (pid2,)).fetchone()[0])
+            att = ps["grab"]["tasks"][0]["attempt"]
+            att.pop("failure_http_code", None)
+            att["failure_summary"] = "网络瞬态抖动 · 503"
+            conn.execute("UPDATE colab_pools SET provider_state=? WHERE pool_id=?", (json.dumps(ps), pid2))
+        CLP.handle_provider_ack(
+            pid2,
+            {"op_id": f2["reconcile_op_id"], "op": "sessions", "ok": True, "sessions": [],
+             "sample_id": "s-503-legacy", "observed_at": T0 + 5, "sample_seq": int(T0 + 5)},
+            provider_id="p1", t=T0 + 5,
+        )
+        v2 = CLP.get_pool_host_view(pid2, who=alice2, t=T0 + 5)["grab"]
+        self.assertEqual(v2["tier_cool"]["A100:std"], round(T0 + 5) + 90)
+        self.assertIn("HTTP 503", v2["tasks"][0]["last_note"])
+
+    def test_non_503_transient_still_requires_two_reconciles(self) -> None:
+        pid, alice, _ = self._setup_pool([{"accel": "A100", "high_mem": False}, {"accel": "L4", "high_mem": False}])
+        rng = random.Random(25)
+        op1 = CLP.colab_grab_tick(pid, t=T0, rng=rng)["pools"][pid]["dispatched"][0]["op_id"]
+        f1 = CLP.handle_grab_new_result(
+            pid, op1, {"ok": False, "error_kind": "transient", "http_code": 502, "error": "Bad Gateway"}, t=T0 + 2,
+        )
+        CLP.handle_provider_ack(
+            pid,
+            {"op_id": f1["reconcile_op_id"], "op": "sessions", "ok": True, "sessions": [],
+             "sample_id": "s-502-1", "observed_at": T0 + 5, "sample_seq": int(T0 + 5)},
+            provider_id="p1", t=T0 + 5,
+        )
+        v1 = CLP.get_pool_host_view(pid, who=alice, t=T0 + 5)["grab"]
+        self.assertNotIn("A100:std", v1["tier_cool"])
+        self.assertEqual(self._read_streaks(pid), {"A100:std": 1})
+        # 第二次 502 才触发 90s 冷却并顺延 L4
         AG.provider_record_heartbeat(pid, {**_sample(T0 + 185), "reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 185)
         op2 = CLP.colab_grab_tick(pid, t=T0 + 185, rng=rng)["pools"][pid]["dispatched"][0]["op_id"]
-        res2 = CLP.handle_grab_new_result(pid, op2, {"ok": False, "error_kind": err_kind, "error": raw}, t=T0 + 187)
-        self.assertEqual(res2["action"], "needs_reconcile")
-        hb2 = CLP.handle_provider_heartbeat(
-            pid, {**_sample(T0 + 190), "reconciled": True, "sessions_ok": True, "sessions": []},
+        f2 = CLP.handle_grab_new_result(
+            pid, op2, {"ok": False, "error_kind": "transient", "http_code": 502, "error": "Bad Gateway"}, t=T0 + 187,
+        )
+        CLP.handle_provider_ack(
+            pid,
+            {"op_id": f2["reconcile_op_id"], "op": "sessions", "ok": True, "sessions": [],
+             "sample_id": "s-502-2", "observed_at": T0 + 190, "sample_seq": int(T0 + 190)},
             provider_id="p1", t=T0 + 190,
         )
-        self.assertTrue(hb2["reconciled"][0]["tier_cooled"])
-        self.assertEqual([(d["accel"]) for d in hb2["tick"]["dispatched"]], ["L4"])
         v2 = CLP.get_pool_host_view(pid, who=alice, t=T0 + 190)["grab"]
         self.assertEqual(v2["tier_cool"]["A100:std"], round(T0 + 190) + 90)
-        self.assertEqual(v2["tasks"][0]["status"], "submitting")
-        self.assertEqual(v2["tasks"][0]["err_count"], 0)
-        self.assertIn("L4", v2["tasks"][0]["last_note"])
-        self.assertNotIn("colab.example", v2["tasks"][0]["last_note"])
+        self.assertIn("连续超时/网络异常", v2["tasks"][0]["last_note"])
+        self.assertEqual(self._read_streaks(pid), {})
 
 
 class ColabHostAuthPassthroughTest(MediumTest):
