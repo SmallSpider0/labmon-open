@@ -44,9 +44,9 @@ const laneState = l => ({
   paused: () => t("member.page_lane_paused", {why: l.paused}),
   holding: () => D.jobs.some(j => j.lane === l.id && j.suspended) ? t("member.page_lane_suspended") : t("member.page_lane_holding"),
   alive: () => t("member.page_lane_alive", {pid: l.pid}),
-  waiting: () => t("member.page_lane_waiting", {why: l.waiting}) + (l.stuck ? t("member.page_lane_stuck_turn", {why: l.stuck}) : ""),
+  waiting: () => t("member.page_lane_waiting", {why: l.waiting}) + (l.stuck ? t(isHorizonStuckReason(l.stuck) ? "member.page_lane_horizon_turn" : "member.page_lane_stuck_turn", {why: l.stuck}) : ""),
   unstarted: () => t("member.page_lane_unstarted"),
-  managed: () => t("member.page_lane_managed") + (l.stuck ? t("member.page_lane_stuck_done", {why: l.stuck}) : ""),
+  managed: () => t("member.page_lane_managed") + (l.stuck ? t(isHorizonStuckReason(l.stuck) ? "member.page_lane_horizon_done" : "member.page_lane_stuck_done", {why: l.stuck}) : ""),
   gone: () => t("member.page_lane_gone"),
   done: () => t("member.page_lane_done")})[laneKind(l)]();
 let GROUPS = Object.fromEntries((D?.groups || []).map(g => [g.id, g]));

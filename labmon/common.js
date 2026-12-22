@@ -1945,6 +1945,24 @@ const laneName = (lane, hosts) => {
   const h = hosts.find(x => x.id === lane.host);
   return (lane.pool || h?.pool || hosts.filter(x => !x.pool).length > 1 ? hostShort(h || (lane.pool ? {pool: true} : {id: lane.host})) + " " : "") + laneLabel(lane);
 };
+/**
+ * 判断一条推演 stuck 是否仅表示「排期超出 N 天推演窗、右侧未画完」（非阻塞故障）。
+ * 带「（最后一次：…）」尾注时仅放行常规容量拥塞原因，放不下/截止前跑不完/未知原因仍按真阻塞告警。
+ * @param {unknown} reason
+ * @param {unknown} [stuckDep]
+ * @returns {boolean}
+ */
+function isHorizonStuckReason(reason, stuckDep = null) {
+  if (stuckDep || typeof reason !== "string") return false;
+  // 匹配 worker/forecast.py 视界截断协议文案：「推演到 N 天后还没轮到（可选：最后一次：…）」
+  const m = /^\u63a8\u6f14\u5230 \d+ \u5929\u540e\u8fd8\u6ca1\u8f6e\u5230(?:\uff08\u6700\u540e\u4e00\u6b21\uff1a(.+)\uff09)?$/.exec(reason.trim());
+  if (!m) return false;
+  const tail = m[1];
+  if (!tail) return true;
+  // 尾注白名单：显存不够 / 没有可用显存够 / 内存不够 / CPU 不够 / 卡算力已吃满 / 并行清单的门槛此刻不给加要卡的行 /
+  // 容器在限流 / 等独占整机的任务 / 独占整机：等 / 独占：等 / MPS 逻辑卡被占用 / tag .+ 已到上限
+  return /^(?:\u663e\u5b58\u4e0d\u591f|\u6ca1\u6709\u53ef\u7528\u663e\u5b58\u591f|\u5185\u5b58\u4e0d\u591f|CPU \u4e0d\u591f|\u5361\u7b97\u529b\u5df2\u5403\u6ee1|\u5e76\u884c\u6e05\u5355\u7684\u95e8\u69db\u6b64\u523b\u4e0d\u7ed9\u52a0\u8981\u5361\u7684\u884c|\u5bb9\u5668\u5728\u9650\u6d41|\u7b49\u72ec\u5360\u6574\u673a\u7684\u4efb\u52a1|\u72ec\u5360\u6574\u673a\uff1a\u7b49|\u72ec\u5360\uff1a\u7b49|MPS \u903b\u8f91\u5361\u88ab\u5360\u7528|tag .+ \u5df2\u5230\u4e0a\u9650)/.test(tail);
+}
 // 按估计字宽截断（中文约 12px，其余约 6.6px），超出加省略号。mid 时头尾各留一半、省略中间（任务名能区分的种子、变体常在结尾）；
 // mid 是字符串时它是原样留着的前缀（如“⏸ ”、项目名），后面的再省略中间
 const charW = c => c.charCodeAt(0) > 0x2e80 ? 12 : 6.6;

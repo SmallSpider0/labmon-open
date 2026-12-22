@@ -2451,17 +2451,20 @@ function isLaneIndefinitelyPaused(project, hostId, shared, root, queue, allHosts
   return targets.size > 0 && [...targets].every(hid => pausedHosts.has(hid));
 }
 // 汇总当前可见范围内推演排不上的车道与池等待受阻原因（按共享清单/车道去重；匿名项不泄露他人原始原因；剔除主动无期限 pause 导致的假受阻）
-function collectTimelineStuck(hs, pools = []) {
+// 登录态总览页（selfOnly=true）复用 isSelfProject 仅汇总本人及无主项目；单机页与离线快照保持原范围
+function collectTimelineStuck(hs, pools = [], opts = {}) {
+  const selfOnly = !!opts.selfOnly;
   const seen = new Set(), items = [];
   const allHosts = D.hosts || hs || [];
-  const add = (key, label, reason) => {
+  const add = (key, label, reason, horizon) => {
     if (!reason || seen.has(key)) return;
     seen.add(key);
-    items.push({label, reason, tipLine: `${label}：${reason}`});
+    items.push({label, reason, horizon: !!horizon, tipLine: `${label}：${reason}`});
   };
   for (const h of hs || []) {
     for (const l of planLanes(h)) {
       if (l.other || !l.project) continue;
+      if (selfOnly && !isSelfProject(l.project)) continue;
       const reason = l.stuck ? String(l.stuck)
         : (typeof l.stuck_dep === "string" && l.stuck_dep) ? l.stuck_dep
         : l.stuck_dep ? t("member.home_stuck_dep_fallback") : "";
@@ -2472,26 +2475,34 @@ function collectTimelineStuck(hs, pools = []) {
         ? `sh|${l.shared}|${l.project}|${lk}|${reason}`
         : `h|${h.id}|${l.project}|${lk || l.kind || ""}|${reason}`;
       const label = `${projName(l.project, {always: true, plain: true})}${laneName(laneOf(h, l), hs)}`;
-      add(key, label, reason);
+      add(key, label, reason, isHorizonStuckReason(reason, l.stuck_dep));
     }
   }
   for (const p of pools || []) {
     for (const x of p?.queue?.items || []) {
       if (x.other || !x.project || x.start || !x.stuck) continue;
+      if (selfOnly && !isSelfProject(x.project)) continue;
       const reason = String(x.stuck);
       if (isPausedStuckReason(reason, null) && isLaneIndefinitelyPaused(x.project, "", p.id || "", x.root, x.queue, allHosts)) continue;
       const lk = normQueueListKey(x.root, x.queue);
       const key = `sh|${p.id}|${x.project}|${lk}|${reason}`;
       const label = `${projName(x.project, {always: true, plain: true})}（${p.label || p.id}）`;
-      add(key, label, reason);
+      add(key, label, reason, isHorizonStuckReason(reason, null));
     }
   }
   return items;
 }
-function tlStuckBarHtml(items) {
+const splitTimelineStuck = items => ({
+  warn: items.filter(x => !x.horizon),
+  horizon: items.filter(x => x.horizon),
+});
+function tlStuckBarHtml(items, opts = {}) {
   if (!items.length) return "";
   const shown = items.slice(0, 2).map(x => `${esc(x.label)}（${esc(x.reason)}）`).join("；");
   const tail = items.length > 2 ? t("member.home_tl_stuck_more", {n: items.length}) : "";
+  if (opts.horizon) {
+    return `<span class="tl-stuck-txt">${t("member.home_tl_horizon_bar", {items: shown, tail: esc(tail)})}</span>`;
+  }
   return `<span class="tl-stuck-ico" aria-hidden="true">⚠</span><span class="tl-stuck-txt">${t("member.home_tl_stuck_bar", {items: shown, tail: esc(tail)})}</span>`;
 }
 // 总览时间线可见主机与「隐藏空闲卡」唯一判定（tasksCard「显示 ▾」与 drawTimeline 共用，按池筛选后保持完全一致）
@@ -2529,7 +2540,7 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
   // 全部跑完：推演里最晚的结束；排到租期之后的主机标红，推演里排不上的车道单独写
   const end = Math.max(0, ...hs.map(h => planEnd(h))), late = hs.filter(h => h.lease_end && planEnd(h, true) > h.lease_end), prep = hs.some(h => planPrep(h));
   const visPoolsAll = showHost ? (D.pool?.pools || []) : [];
-  const stuckItems = collectTimelineStuck(hs, visPoolsAll);
+  const {warn: stuckWarn, horizon: stuckHorizon} = splitTimelineStuck(collectTimelineStuck(hs, visPoolsAll, {selfOnly: !!(showHost && LIVE && ME)}));
   const queueTip = t("member.home_tk_queue_tip", {qn, empty: qe ? t("member.home_tk_queue_empty_tip", {qe}) : ""});
   const lateHosts = late.map(hostShort).join("、");
   const endTip = prep ? t("member.home_tk_end_prep", {prep: prepEnd(), late: late.length ? t("member.home_tk_late_paren", {hosts: lateHosts}) : ""})
@@ -2541,7 +2552,8 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
     !showHost && prep ? `<span style="${late.length ? "color:var(--bad)" : ""}">${esc(t("member.home_tk_end_prep", {prep: prepEnd(), late: late.length ? t("member.home_tk_late_paren", {hosts: lateHosts}) : ""}))}</span>`
       : !showHost && end > D.generated ? `<span style="${late.length ? "color:var(--bad)" : ""}" ${late.length ? tip(t("member.home_tk_late_tip", {hosts: lateHosts})) : ""}>${esc(t("member.home_tk_end_eta", {ts: ts(end), late: late.length ? t("member.home_tk_late_short") : ""}))}</span>`
       : showHost && late.length ? `<span style="color:var(--bad)" ${tip(t("member.home_tk_late_tip", {hosts: lateHosts}))}>${esc(t("member.home_tk_late_badge"))}</span>` : "",
-    stuckItems.length ? `<span style="color:var(--warn)" ${tip(stuckItems.map(x => x.tipLine).join("\n"))}>${esc(t("member.home_tk_stuck_cnt", {n: stuckItems.length}))}</span>` : "",
+    stuckWarn.length ? `<span style="color:var(--warn)" ${tip(stuckWarn.map(x => x.tipLine).join("\n"))}>${esc(t("member.home_tk_stuck_cnt", {n: stuckWarn.length}))}</span>` : "",
+    stuckHorizon.length ? `<span class="mut" ${tip(stuckHorizon.map(x => x.tipLine).join("\n"))}>${esc(t("member.home_tk_horizon_cnt", {n: stuckHorizon.length}))}</span>` : "",
   ].filter(Boolean).join(" · ");
   const hasPoolTl = showHost && visPoolsAll.some(p => p?.host_id && occOf(p.host_id).length > 0);
   const hasTl = hasPoolTl || hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted));
@@ -2555,7 +2567,7 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
     canHideIdle ? {sep: true} : null,
     canHideIdle ? {label: t("member.home_tk_hide_idle"), checked: hideIdle, attrs: "data-tlidle", tip: t("member.home_tk_hide_idle_tip")} : null,
   ]) : "";
-  const tlHtml = TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="tl-stuck sm" id="tlstuck" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : "";
+  const tlHtml = TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="tl-stuck sm" id="tlstuck" data-own></div><div class="tl-stuck is-horizon sm" id="tlhorizon" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : "";
   const listHtml = listOpen
     ? `${jobsTable(jobs, showHost, hs.length > 1)}${(allw.length || waitTotal > 0) ? `<div class="sub">${esc(t("member.home_tk_waiting_sub"))}</div>${waitingTable(allw, showHost, {fold: hs.length > 1, waitMeta})}` : ""}`
     : (!TLH ? `<div class="empty">${esc(t("member.home_tk_no_tl"))}</div>` : "");
@@ -3083,19 +3095,27 @@ function drawTimeline() {
     if (ctl._tlh !== h) ctl.innerHTML = ctl._tlh = h;     // 拖着时每帧都画：没变不写
   }
   const stuckEl = document.getElementById("tlstuck");
-  if (stuckEl) {
+  const horizonEl = document.getElementById("tlhorizon");
+  if (stuckEl || horizonEl) {
     const stuckPools = TLH.showHost
       ? (D.pool?.pools || []).filter(p => !showPoolFilter || !TL_POOL || (TL_POOL !== "__other__" && p.id === TL_POOL))
       : [];
-    const stuckItems = collectTimelineStuck(visHs, stuckPools);
-    const sh = tlStuckBarHtml(stuckItems);
-    const stTip = stuckItems.map(x => x.tipLine).join("\n");
-    if (stuckEl._tlh !== sh || stuckEl._tlt !== stTip) {
-      stuckEl.innerHTML = stuckEl._tlh = sh;
-      stuckEl._tlt = stTip;
-      if (stTip) stuckEl.setAttribute("data-tip", stTip);
-      else stuckEl.removeAttribute("data-tip");
-    }
+    const {warn: stuckWarn, horizon: stuckHorizon} = splitTimelineStuck(
+      collectTimelineStuck(visHs, stuckPools, {selfOnly: !!(TLH.showHost && LIVE && ME)}),
+    );
+    const syncBar = (el, list, horizon) => {
+      if (!el) return;
+      const sh = tlStuckBarHtml(list, {horizon});
+      const stTip = list.map(x => x.tipLine).join("\n");
+      if (el._tlh !== sh || el._tlt !== stTip) {
+        el.innerHTML = el._tlh = sh;
+        el._tlt = stTip;
+        if (stTip) el.setAttribute("data-tip", stTip);
+        else el.removeAttribute("data-tip");
+      }
+    };
+    syncBar(stuckEl, stuckWarn, false);
+    syncBar(horizonEl, stuckHorizon, true);
   }
   const marks = [...new Map(D.projects.flatMap(p => p.markers || []).map(m => [m.label + m.ts, m])).values()];
   const hasOmittedCpu = visHs.some(h => h.occ_cpu_omitted) && !OCC_FULL.occ && LIVE;
@@ -3779,7 +3799,7 @@ function waitingTable(w, showHost, foldOrOpts = false) {
       ? [sm.why, staleNote].filter(Boolean).join("\n")
       : [bdTip, (x.why && (!bdLine || !x.why.includes("让位："))) ? x.why : (!bdTip ? sm.why : ""), stuck ? t("member.home_wait_plan_prefix", {stuck}) : "", staleNote].filter(Boolean).join("\n");
     const stCell = `<td${bdLine ? "" : ' class="nw"'} ${stWhy ? tip(stWhy) : ""}><span class="nw"><span class="badge b-${sm.tone}">${esc(sm.label)}</span>${x.stale ? ` <span class="badge b-mute">${esc(t("member.home_wait_stale_badge"))}</span>` : ""}</span>${bdLine ? `<div class="sm mut w-behind">${esc(bdLine)}</div>` : ""}</td>`;
-    const etaTip = x.start ? "" : anon ? tip(t("member.home_wait_no_eta_anon")) : tip(x.held ? t("member.home_wait_blocked_ovr_tip") : t("member.home_wait_unsched_tip", {stuck: stuck ? "：" + stuck : ""}));
+    const etaTip = x.start ? "" : anon ? tip(t("member.home_wait_no_eta_anon")) : tip(x.held ? t("member.home_wait_blocked_ovr_tip") : stuck && isHorizonStuckReason(stuck, null) ? t("member.home_wait_horizon_tip", {stuck}) : t("member.home_wait_unsched_tip", {stuck: stuck ? "：" + stuck : ""}));
     const rawEtaCell = isColab && typeof colabWaitingEtaCell === "function"
       ? colabWaitingEtaCell(x, D.generated || Date.now() / 1000)
       : `<td class="sm nw num" data-label="${lblEstStart}" ${etaTip}>${x.start ? (x.start <= D.generated + 60 ? esc(t("member.home_wait_soon")) : ts(x.start)) : `<span class="mut">—</span>`}</td>`;

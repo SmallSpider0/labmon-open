@@ -950,4 +950,87 @@ module.exports = function register(ctx) {
     ok(!el(C4b, "tlstuck").innerHTML, "pool-b 未暂停但 pool-a 已全员暂停时，pool-a 假黄条应完全清除");
     ok(!el(C4b, "view").innerHTML.includes("条排不上"), "pool-a 假 stuck 清除后不应再显示 N 条排不上");
   });
+  t("timeline", "#1600 管理员总览时间线受阻提示仅汇总本人与无主项目，单机页与离线快照保持原范围", () => {
+    const D0 = clone(J("overview_pool_timeline.json"));
+    for (const h of D0.hosts) {
+      for (const ln of h.status?.plan?.lanes || []) { ln.stuck = null; ln.stuck_dep = null; }
+    }
+    for (const p of D0.pool?.pools || []) {
+      if (p.queue?.items) p.queue.items = [];
+    }
+    D0.projects = [{id: "proj-mine", title: "MINE", owner: "boss", color: "#2266aa", lanes: [], markers: [], alerts: 0}];
+    D0.hosts[0].status.plan.lanes.push(
+      {root: "/data/me/proj-mine", queue: "jobs/mine.txt", project: "proj-mine", kind: "queue",
+       jobs: [], stuck: "mine_agg 等的 mine_prev 跑失败了", stuck_dep: "mine_agg"},
+      {root: "/data/other/proj-other", queue: "jobs/other.txt", project: "proj-other", kind: "queue",
+       shared: "shared", jobs: [], stuck: "other_agg 等的 other_prev 跑失败了", stuck_dep: "other_agg"},
+      {root: "/data/other/proj-other", queue: "jobs/other7.txt", project: "proj-other", kind: "queue",
+       shared: "shared", jobs: [], stuck: "推演到 7 天后还没轮到", stuck_dep: null},
+    );
+    if (D0.pool?.pools?.[0]?.queue) {
+      D0.pool.pools[0].queue.items = [
+        {project: "proj-other", root: "/data/other/proj-other", queue: "jobs/other_pool.txt",
+         stuck: "other_pool_job 等的 bad_dep 跑失败了", start: null},
+      ];
+    }
+    const C = ovCtx(D0, RR, "#/");
+    run(C, "render(true); drawTimeline()");
+    const vh = el(C, "view").innerHTML, sh = el(C, "tlstuck").innerHTML, hh = el(C, "tlhorizon").innerHTML;
+    has(vh, "1 条排不上", "登录态总览仅计入本人项目死依赖");
+    has(sh, "jobs/mine.txt", "本人项目死依赖应显示在黄条中");
+    ok(!sh.includes("proj-other") && !sh.includes("other_pool_job") && !vh.includes("超出推演窗"), "管理员总览不应汇总他人项目死依赖或 7 天截断");
+    ok(!hh, "他人项目 7 天截断不应出现在管理员总览柔和条中");
+    const CH = ovCtx(D0, RR, "#/host/" + D0.hosts[0].id);
+    run(CH, "render(true); drawTimeline()");
+    has(el(CH, "tlstuck").innerHTML, "jobs/other.txt", "单机详情页仍应保留该机他人死依赖供排障");
+    has(el(CH, "tlhorizon").innerHTML, "jobs/other7.txt", "单机详情页仍应保留该机 7 天截断提示");
+    const CO = mkCtx(ovSrc, D0, {hash: "#/", protocol: "file:", filename: "overview.js"});
+    CO.RR = RR; CO.RTAB = "done";
+    run(CO, 'recs = q => ({rows: RR, gen: D.generated, more: true}); render(true); drawTimeline();');
+    has(el(CO, "tlstuck").innerHTML, "jobs/other.txt", "离线快照无登录态应保持原范围");
+  });
+  t("timeline", "#1600 7 天推演上限截断与真实阻塞分离（中性样式/无感叹号/不计入排不上；放不下与截止前跑不完仍告警）", () => {
+    const D0 = clone(J("overview_pool_timeline.json"));
+    for (const h of D0.hosts) {
+      for (const ln of h.status?.plan?.lanes || []) { ln.stuck = null; ln.stuck_dep = null; }
+    }
+    for (const p of D0.pool?.pools || []) {
+      if (p.queue?.items) p.queue.items = [];
+    }
+    const h0 = D0.hosts[0];
+    // 仅存在纯 7 天截断 + 常规容量拥塞尾注截断
+    h0.status.plan.lanes.push(
+      {root: "/data/me/proj-a/h1", queue: "jobs/h1.txt", project: "proj-a", kind: "queue",
+       jobs: [], stuck: "推演到 7 天后还没轮到", stuck_dep: null},
+      {root: "/data/me/proj-a/h2", queue: "jobs/h2.txt", project: "proj-a", kind: "queue",
+       shared: "shared", jobs: [], stuck: "推演到 7 天后还没轮到（最后一次：显存不够）", stuck_dep: null},
+    );
+    const C1 = ovCtx(D0, RR, "#/");
+    run(C1, "render(true); drawTimeline()");
+    ok(!el(C1, "tlstuck").innerHTML, "纯 7 天截断不应渲染黄色 ⚠ 警告条");
+    ok(!el(C1, "view").innerHTML.includes("条排不上"), "纯 7 天截断不应计入 N 条排不上");
+    has(el(C1, "view").innerHTML, "2 条超出推演窗", "顶栏应以中性计数展示超推演窗条数");
+    has(el(C1, "tlhorizon").innerHTML, "部分未来排队超出推演窗", "柔和条应展示超推演窗文案");
+    ok(!el(C1, "tlhorizon").innerHTML.includes("⚠"), "超推演窗柔和条不应带 ⚠ 感叹号");
+    // 混入真实阻塞：放不下、截止前跑不完均保持警告
+    h0.status.plan.lanes.push(
+      {root: "/data/me/proj-a/cut", queue: "jobs/cut.txt", project: "proj-a", kind: "queue",
+       shared: "shared", jobs: [], stuck: "推演到 7 天后还没轮到（最后一次：截止前跑不完）", stuck_dep: null},
+      {root: "/data/me/proj-a/nf", queue: "jobs/nf.txt", project: "proj-a", kind: "queue",
+       shared: "shared", jobs: [], stuck: "推演到 7 天后还没轮到（最后一次：放不下（要的比卡的显存还大））", stuck_dep: null},
+    );
+    const C2 = ovCtx(D0, RR, "#/");
+    run(C2, "render(true); drawTimeline()");
+    has(el(C2, "view").innerHTML, "2 条排不上", "截止前跑不完与放不下仍应计入真阻塞警告数");
+    has(el(C2, "view").innerHTML, "2 条超出推演窗", "超推演窗计数与真阻塞计数应互不干扰");
+    has(el(C2, "tlstuck").innerHTML, "⚠", "有真阻塞时黄条仍带 ⚠");
+    ok(!el(C2, "tlstuck").innerHTML.includes("jobs/h1.txt"), "黄条不应混入纯 7 天截断项");
+    has(el(C2, "tlhorizon").innerHTML, "jobs/h1.txt", "柔和条应保留纯 7 天截断项");
+    // 项目页 laneState 同步区分超推演窗与推演不出
+    const PJ0 = pjCtx(clone(PJ), EVN);
+    const sH = run(PJ0, 'laneState({kind: "queue", managed: true, unfinished: 1, waiting: "排队中", stuck: "推演到 7 天后还没轮到"})');
+    const sF = run(PJ0, 'laneState({kind: "queue", managed: true, unfinished: 1, waiting: "排队中", stuck: "dep_x 跑失败了"})');
+    has(sH, "排期超出推演窗：推演到 7 天后还没轮到", "项目页对 7 天截断应使用中性文案");
+    has(sF, "推演不出何时轮到：dep_x 跑失败了", "项目页对真阻塞保留原警告文案");
+  });
 };
