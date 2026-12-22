@@ -176,6 +176,15 @@ declare global {
   function syncPoolQueueMore(pid: string): void;
   function loadPoolQueueMore(pid: string, opts?: {foldKey?: string; sync?: boolean}): Promise<boolean>;
   const POOL_Q_MORE: Record<string, any>;
+  const POOL_FOLDS: Set<string>;
+  const PSER_PREWARM_DELAY_MS: number;
+  function wStep(w: number, d: number): number | undefined;
+  function wtxt(w: number): string;
+  function recNote(f: Record<string, any>, n: number): string;
+  function recSlice(f: Record<string, any>, n: number, empty?: string, o?: Record<string, any>): string;
+  function colabWeightCommit(user: string, raw: string): void;
+  function colabWeightCancel(): void;
+  function loadColabQueueMore(pid: string, opts?: {foldKey?: string; sync?: boolean}): Promise<boolean>;
   type ColabPackPolicy = "pool" | "same_user" | "off";
   interface ColabAccelSpec {
     type: "CPU" | "GPU" | "TPU";
@@ -223,6 +232,7 @@ declare global {
     cpus: number;
     excl?: "gpu" | "host" | null;
     progress?: [number, number] | null;
+    started_at?: number | null;
   }
   function colabPoolDriveSec(pool: any, opts?: any): string;
   function colabEditWeightInput(el: HTMLInputElement, rerender?: boolean): void;

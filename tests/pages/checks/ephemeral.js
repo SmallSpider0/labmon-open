@@ -1120,7 +1120,7 @@ module.exports = function register(ctx) {
     has(hColab, 'class="colab-cu-strip');
     ok(!hColab.includes("实时水位与额度"), "已统一为「实时资源水位」");
     const folds = hColab.match(/class="dfold pool-racks-fold/g) || [];
-    ok(folds.length === 2, `池卡底部两处折叠区应统一使用 pool-racks-fold，实得 ${folds.length}`);
+    ok(folds.length === 3, `池卡底部三处折叠区（实例、CU 拆账、池事件）应统一使用 pool-racks-fold，实得 ${folds.length}`);
     const hDrive1173 = page(C, "#/disk/drive");
     has(hDrive1173, "检测到已离池成员残留目录", "共享盘 Drive 页应识别离池残留目录");
     has(hDrive1173, "28.0 GiB", "应正确将 shared 字节换算为 GiB");
@@ -2556,9 +2556,27 @@ module.exports = function register(ctx) {
     const hEdit = el(C, "drwp").innerHTML;
     clean(hEdit, "#1207 多人池成员与权重抽屉");
     has(hEdit, 'data-colab-weights="1"', "多人池成员抽屉必须展示成员调度权重区块");
-    has(hEdit, 'data-cedw="boss" value="2"', "应回显 boss 权重 2");
-    has(hEdit, 'data-cedw="amy" value="1"', "应回显 amy 默认权重 1");
-    has(hEdit, 'data-cedw="bob" value="0.5"', "应回显 bob 权重 0.5");
+    has(hEdit, 'data-ced="pwe" data-u="boss"', "应渲染 boss 步进胶囊");
+    has(hEdit, ">×2</button>", "应回显 boss 权重 ×2");
+    has(hEdit, 'data-ced="pwe" data-u="amy"', "应渲染 amy 步进胶囊");
+    has(hEdit, ">×1</button>", "应回显 amy 默认权重 ×1");
+    has(hEdit, 'data-ced="pwe" data-u="bob"', "应渲染 bob 步进胶囊");
+    has(hEdit, ">×0.5</button>", "应回显 bob 权重 ×0.5");
+    has(hEdit, 'data-ced="pwd" data-u="amy"', "应提供 − 步进按钮");
+    has(hEdit, 'data-ced="pwu" data-u="amy"', "应提供 + 步进按钮");
+    // 步进调整：点 + 把 amy 从 1 调至 1.5，再点 − 退回 1
+    run(C, 'colabEditAct("pwu", {u: "amy"})');
+    ok(run(C, 'CED.form.weights.amy') === "1.5", "点 + 应将 amy 权重步进至 1.5");
+    run(C, 'colabEditAct("pwd", {u: "amy"})');
+    ok(run(C, 'CED.form.weights.amy') === "1", "点 − 应将 amy 权重步进回 1");
+    // 点数值进入内联编辑，非法输入拦截，合法输入回车提交
+    run(C, 'colabEditAct("pwe", {u: "amy"})');
+    has(el(C, "drwp").innerHTML, 'data-cedwin="amy"', "点击 ×w 应展开内联输入框");
+    run(C, 'colabWeightCommit("amy", "0")');
+    ok(run(C, 'Boolean(CED.err && CED.err.includes("权重")) && CED.form.editW === null'), "内联非法权重 0 必须拦截报错");
+    run(C, 'CED.err = null; colabEditAct("pwe", {u: "amy"}); colabWeightCommit("amy", "×2.5")');
+    ok(run(C, 'CED.form.weights.amy === "2.5"'), "内联输入合法值应支持前缀 × 并写回草稿");
+    run(C, 'CED.form.weights.amy = "1";');
     has(hEdit, "近 7 天 12.4 CU", "应展示近 7 天窗口 CU（12.4），不得混用累计 cu_total（42.5）");
     has(hEdit, "近 7 天 6.8 CU");
     has(hEdit, "近 7 天 1.5 CU");
@@ -2589,7 +2607,8 @@ module.exports = function register(ctx) {
     const resetCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
     ok(!!resetCall && JSON.stringify(resetCall[1]) === JSON.stringify({member_weights: {}}),
       "恢复均分保存应提交 member_weights: {}：" + JSON.stringify(resetCall));
-    // 均分态实时输入联动：未失焦 input 时即同步更新图例标签（amy×2）、加权徽标与解除「恢复均分」按钮禁用；改回 1 后恢复禁用
+    // 均分态实时输入联动：未失焦 input 时即同步预览图例标签（amy×2）、加权徽标与解除「恢复均分」按钮禁用；Escape 取消不污染正式草稿
+    run(C, 'CED.form.editW = {user: "amy", val: "1"}');
     const eqSync = run(C, `(() => {
       const box = {innerHTML: ""}, badge = {textContent: "均分", className: "badge b-mute"}, reset = {disabled: true, setAttribute(){}}, pcts = {};
       const origQs = document.querySelector;
@@ -2602,17 +2621,22 @@ module.exports = function register(ctx) {
         return origQs.call(document, sel);
       };
       try {
-        colabEditWeightInput({dataset: {cedw: "amy"}, value: "2"}, false);
-        const s1 = {bar: box.innerHTML, badge: badge.textContent, dis: reset.disabled};
-        colabEditWeightInput({dataset: {cedw: "amy"}, value: "1"}, false);
-        const s2 = {bar: box.innerHTML, badge: badge.textContent, dis: reset.disabled};
-        return {s1, s2};
+        colabEditWeightInput({dataset: {cedwin: "amy"}, value: "2"}, false);
+        const s1 = {bar: box.innerHTML, badge: badge.textContent, dis: reset.disabled, formal: CED.form.weights.amy};
+        colabEditWeightInput({dataset: {cedwin: "amy"}, value: "1"}, false);
+        const s2 = {bar: box.innerHTML, badge: badge.textContent, dis: reset.disabled, formal: CED.form.weights.amy};
+        colabEditWeightInput({dataset: {cedwin: "amy"}, value: "4"}, false);
+        colabWeightCancel();
+        const afterCancel = {editW: CED.form.editW, formal: CED.form.weights.amy};
+        return {s1, s2, afterCancel};
       } finally { document.querySelector = origQs; }
     })()`);
-    ok(eqSync.s1.bar.includes("<b>amy</b>") && eqSync.s1.bar.includes("×2") && eqSync.s1.badge === "加权分配" && eqSync.s1.dis === false,
-      "实时输入权重为 2 时应同步更新份额条图例标签、加权徽标并启用恢复均分按钮：" + JSON.stringify(eqSync.s1));
+    ok(eqSync.s1.bar.includes("<b>amy</b>") && eqSync.s1.bar.includes("×2") && eqSync.s1.badge === "加权分配" && eqSync.s1.dis === false && eqSync.s1.formal === "1",
+      "实时输入权重为 2 时应仅预览更新份额条/徽标/按钮，不改写正式草稿：" + JSON.stringify(eqSync.s1));
     ok(eqSync.s2.bar.includes("×1") && eqSync.s2.badge === "均分" && eqSync.s2.dis === true,
       "全部改回 1 时应恢复均分徽标并重新禁用恢复均分按钮：" + JSON.stringify(eqSync.s2));
+    ok(eqSync.afterCancel.editW === null && eqSync.afterCancel.formal === "1",
+      "按 Escape 取消内联编辑后必须保留原正式权重：" + JSON.stringify(eqSync.afterCancel));
 
     // 3. 单人池隐藏成员权重区块（零打扰）
     const soloSnap = JSON.parse(JSON.stringify(snap));
@@ -5749,5 +5773,211 @@ module.exports = function register(ctx) {
     has(barsEn, "2.0/32.0G");
     has(barsEn, "1.5/10.0 cores");
     ok(!/[\u4e00-\u9fff]/.test(barsEn), "英文模式水位条不应含裸中文：" + barsEn);
+  });
+
+  ta("overview", "#1646 Colab 池对齐常规算力池可观测性与排障能力（colab_invite 活跃共享拼卡场景）", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab_invite.json")));
+    if (snap._colab_host) delete snap._colab_host["colab:boss"];
+    const calls = [];
+    let ledgerCalls = 0;
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+    const fakeFetch = async (u, o) => {
+      calls.push(u);
+      if (u.startsWith("api/colab/pools/colab:boss/series")) {
+        return {ok: true, status: 304, headers: {get: () => '"etag-1"'}, json: async () => ({})};
+      }
+      if (u.startsWith("api/colab/pools/colab:boss/ledger")) {
+        ledgerCalls += 1;
+        const rows = Array.from({length: 50}, (_, i) => ({
+          id: 100 + i + (ledgerCalls > 1 ? 1000 : 0), t0: snap.generated - 3600 * (i + 2), t1: snap.generated - 3600 * (i + 1),
+          kind: i === 0 ? "pool_idle" : "pool_job", user: i % 2 ? "amy" : "boss",
+          project: i === 0 ? null : "proj-a", job_name: i === 0 ? null : `job_${i}`,
+          cu: ledgerCalls > 1 ? 2.0 : 1.25, rate_est: 2.5, estimated: i === 0,
+        }));
+        return {ok: true, status: 200, json: async () => ({
+          pool_id: "colab:boss", total_cu: ledgerCalls > 1 ? 100.0 : 62.5,
+          by_kind: {pool_job: ledgerCalls > 1 ? 98.0 : 61.25, pool_idle: ledgerCalls > 1 ? 2.0 : 1.25, personal: 0, external: 0}, rows,
+        })};
+      }
+      if (u.startsWith("api/colab/pools/colab:boss/queue")) {
+        const m = u.match(/offset=(\d+)&limit=(\d+)/);
+        const off = Number(m?.[1] || 0);
+        return {ok: true, status: 200, json: async () => ({
+          items: [{job_id: 900 + off, pool_rank: off + 1, name: `paged_job_${off + 1}`, project: "proj-a", queue: "colab.txt", user: "boss", status: "queued", eta_state: "waiting_grab", wait_s: 120}],
+          total: 55, offset: off, limit: 50, has_more: off + 1 < 55,
+        })};
+      }
+      if (u === "api/colab/pools/colab:boss/host") {
+        return {ok: true, status: 200, json: async () => ({
+          ok: true, pool_id: "colab:boss", is_owner: true,
+          provider: {online: true, reconciled: true, configured: true, host_label: "mac-studio", os: "macOS", version: "1.2.3", age_s: 12, last_reconciled_at: snap.generated - 30},
+          targets: [{accel: "A100", high_mem: true}],
+          grab: {settings: {interval_s: 30, default_wait_h: null}, error_streak: 2, rate_limit_streak: 1, last_check: {t: snap.generated - 10, accel: "A100", tier: 1}, tasks: [], history: []},
+        })};
+      }
+      if (u === "api/colab/pools/colab:boss/members") {
+        const md = structuredClone(snap._colab_members["colab:boss"]);
+        md.active[1].public_share = {state: "shared", error_code: null, can_retry: false};
+        return {ok: true, status: 200, json: async () => md};
+      }
+      if (u.startsWith("records.json")) {
+        return {ok: true, status: 200, json: async () => ({rows: [{t: snap.generated - 60, kind: "colab_grab", host: "colab:boss", msg: "已分配 A100 实例"}], more: false})};
+      }
+      return {ok: true, status: 200, json: async () => structuredClone(snap)};
+    };
+
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", fetch: fakeFetch, me: bossMe});
+    // 1. 顶部 4 段并发条图例、公平参照（#1 / .due / .pm-over / 超额 / 待补 / 7天限额 / 空闲成员折叠）与单人池不虚构超额
+    const h = page(C, "#/colab/mine/colab%3Aboss");
+    clean(h, "#1646 colab_invite 共享拼卡池主视图");
+    has(h, 'class="pbar-leg colab-slim-leg');
+    has(h, "运行 ");
+    has(h, "待命 ");
+    has(h, "申请 ");
+    has(h, "手工 ");
+    has(h, 'class="due pm-due"');
+    has(h, "pm-over");
+    has(h, "超额");
+    has(h, "待补");
+    has(h, "colab-pm-row");
+    has(h, "7天 12.4/50.0 CU");
+    has(h, 'class="dfold pool-idle-mems" data-pfold="colab-idle:colab:boss"');
+    has(h, "claire");
+    has(h, "#1");
+    ok(!h.includes("timeline"), "PR B 不应提前渲染 #1647 timeline");
+
+    const soloSnap = structuredClone(snap);
+    soloSnap.colab_pools[0].members = ["boss"];
+    soloSnap.colab_pools[0].shared = false;
+    soloSnap.colab_pools[0].member_stats = [{user: "boss", role: "owner", cu_total: 10, cu_7d: 5, weight: 1, due_share: 1, actual_share: 1, fair_rank: null, fair_state: "ok", running: 1, queued: 0}];
+    const CSolo = mkCtx(ovSrc, soloSnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe});
+    const hSolo = page(CSolo, "#/colab/mine/colab%3Aboss");
+    ok(!hSolo.includes(">超额<") && !hSolo.includes("fair-rk"), "单人池不得虚构超额态或公平顺位");
+
+    // 2. 历史趋势图：新 Tab（CPU/内存）、CU/占卡时长切换、peak_ts / cu.avg 与 CPU 缺上限退化无 NaN/null%
+    has(h, 'data-ch-tab="cpu"');
+    has(h, 'data-ch-tab="mem"');
+    has(h, 'data-ch-metric="cu"');
+    has(h, 'data-ch-metric="gpu_h"');
+    run(C, 'colabHistAct("metric", "colab:boss", "gpu_h")');
+    const hGh = el(C, "view").innerHTML;
+    clean(hGh, "#1646 成员占卡时长");
+    has(hGh, "卡时");
+    run(C, 'colabHistAct("tab", "colab:boss", "cu")');
+    has(el(C, "view").innerHTML, "均值 ", "CU 趋势底栏应展示 cu.avg");
+    run(C, 'colabHistAct("tab", "colab:boss", "cpu")');
+    const hCpu = el(C, "view").innerHTML;
+    clean(hCpu, "#1646 CPU 历史曲线");
+    has(hCpu, "核");
+    run(C, 'colabHistAct("tab", "colab:boss", "mem")');
+    const hMem = el(C, "view").innerHTML;
+    clean(hMem, "#1646 内存历史曲线");
+    has(hMem, "G");
+    // CPU 缺上限 cpu_pct 为 null 时退化显示核数，严禁出现 NaN/null%
+    const nullCpuSnap = structuredClone(snap);
+    const ser24 = nullCpuSnap._colab_series["colab:boss"]["24h"];
+    ser24.metrics.cpu_pct = ser24.metrics.cpu_pct.map(() => null);
+    ser24.summary.cpu.avg_pct = null;
+    ser24.summary.cpu.peak_pct = null;
+    const CCpuNull = mkCtx(ovSrc, nullCpuSnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe});
+    page(CCpuNull, "#/colab/mine/colab%3Aboss");
+    run(CCpuNull, 'colabHistAct("tab", "colab:boss", "cpu")');
+    const hCpuNull = el(CCpuNull, "view").innerHTML;
+    clean(hCpuNull, "#1646 CPU null 退化");
+    ok(!hCpuNull.includes("null%") && !hCpuNull.includes("NaN"), "CPU 缺上限时严禁出现 null% 或 NaN");
+    has(hCpuNull, "均值 ");
+    has(hCpuNull, "核");
+
+    // 3. 在线卡 hostDrawer 下钻（仅 D.hosts 有权项）、拼卡槽 owner/cpus/ram_gb/运行时长、.pslot 悬停与整卡底栏保留
+    has(h, 'data-drw="#/host-drw/colab-a100-hot"', "在 D.hosts 中的在线热卡应支持下钻");
+    has(h, 'data-drw="#/host-drw/colab-demo-pack"', "拼卡主机应支持下钻");
+    ok(!h.includes('data-drw="#/host-drw/colab-l4-idle"'), "不在 D.hosts 中的热卡不得提供死链下钻");
+    has(h, "提交：amy");
+    has(h, "提交：boss");
+    has(h, "3.0 核");
+    has(h, "8.0 G 内存");
+    has(h, "已跑 ");
+    has(h, "同卡拼跑 2 项");
+    has(h, "已约 24.0 GiB 显存 · 16.0 G 内存 · 6.0 核");
+    ok(!h.includes("已约 预留"), "拼卡底栏不得出现「已约 预留」重复文案");
+
+    // 4. 池级审计事件折叠区与直达链接
+    has(h, 'data-cfold="colab-events:colab:boss"');
+    has(h, 'href="#/log?host=colab%3Aboss"');
+    has(h, "池事件");
+
+    // 5. CU 账本分类空烧汇总、时长/估算单价列、时间窗切换与加载更多解除 30 条硬截断
+    has(h, 'data-colab-cu-kinds="colab:boss"');
+    has(h, "空烧 5.0 CU");
+    has(h, "时长");
+    has(h, "估算单价");
+    has(h, 'data-cp-act="cu-win"');
+    await run(C, 'loadColabLedger("colab:boss", {win: "7d", limit: 50})');
+    const hLed = el(C, "view").innerHTML;
+    clean(hLed, "#1646 CU 账本加载后");
+    ok((hLed.match(/data-label="估算单价"/g) || []).length === 50, "应解除前 30 条硬截断，渲染全部 50 条");
+    has(hLed, 'data-cp-act="cu-more"');
+    has(hLed, "2.5/h");
+    has(hLed, "估");
+    // 快照更新时若 CU 账本折叠区已展开，应按当前时间窗与已选 limit 静默重拉刷新，不卡旧值
+    run(C, 'const f = ST.get("cardOpen", {}); f["colab-cu:colab:boss"] = true; ST.set("cardOpen", f); D.generated += 60; colabCuFoldSec(D.colab_pools[0], D.generated);');
+    await new Promise(r => setTimeout(r, 25));
+    ok(ledgerCalls >= 2, "快照更新后应自动静默重拉已展开的 CU 账本");
+    const hLedRef = el(C, "view").innerHTML;
+    has(hLedRef, "100.0 CU", "静默重拉后应更新账本总额，不卡在旧值 62.5");
+    ok(run(C, 'COLAB_LEDGER["colab:boss"].win === "7d" && COLAB_LEDGER["colab:boss"].limit === 50'), "静默刷新应保留当前时间窗与已加载条数");
+
+    // 6. 排队分页加载更多
+    const qSnap = structuredClone(snap);
+    qSnap.colab_pools[0].waiting_total = 55;
+    const CQ = mkCtx(ovSrc, qSnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", fetch: fakeFetch, me: bossMe});
+    const hQ = page(CQ, "#/colab/mine/colab%3Aboss");
+    has(hQ, 'data-pqmore="colab:boss"', "排队超过当前展示条数时应显示加载更多按钮");
+    await run(CQ, 'loadColabQueueMore("colab:boss", {foldKey: "cpq:colab:boss"})');
+    ok(calls.some(u => u.startsWith("api/colab/pools/colab:boss/queue?offset=")), "应请求 Colab 池排队分页接口");
+
+    // 7. 成员管理 public_share 胶囊 & 供给端诊断（有报错突出显示，无报错保持克制）
+    run(C, 'nav("#/colab/edit/colab%3Aboss/members")');
+    await new Promise(r => setTimeout(r, 25));
+    const hMemDrw = el(C, "drwp").innerHTML;
+    clean(hMemDrw, "#1646 成员管理 public_share");
+    has(hMemDrw, 'data-colab-pub-share="amy"');
+    has(hMemDrw, "公共：已共享");
+    run(C, 'nav("#/colab/grab/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 25));
+    const hGrabDrw = el(C, "drwp").innerHTML;
+    clean(hGrabDrw, "#1646 抢卡抽屉供给端诊断");
+    has(hGrabDrw, "mac-studio");
+    has(hGrabDrw, "macOS");
+    has(hGrabDrw, "版本 1.2.3");
+    has(hGrabDrw, "上次对账 ");
+    has(hGrabDrw, "连续报错 2 次");
+    has(hGrabDrw, "连续限流 1 次");
+    has(hGrabDrw, "最近巡检 ", "应按后端真实 last_check.t 结构渲染最近巡检时间");
+    const calmDiag = run(C, 'colabProviderDiagHtml({host_label: "mini", version: "1.2.3", age_s: 5}, {error_streak: 0, rate_limit_streak: 0, last_check: {t: D.generated - 30, accel: "L4", tier: 1}}, D.generated, true)');
+    ok(!calmDiag.includes("连续报错") && !calmDiag.includes("连续限流"), "无报错时不渲染告警角标");
+    has(calmDiag, "最近巡检 ");
+
+    // 8. 非池主成员紧凑个人态势条
+    const amySnap = structuredClone(snap);
+    amySnap.colab_pools[0].is_owner = false;
+    const CAmy = mkCtx(ovSrc, amySnap, {hash: "#/colab/shared/colab%3Aboss", filename: "overview.js", me: {name: "amy", role: "user", account: true, admin: false, write: true, own: ["proj-a"], hosts: [], pools: ["colab:boss"], scopes: ["read", "project"]}});
+    const hAmy = page(CAmy, "#/colab/shared/colab%3Aboss");
+    clean(hAmy, "#1646 非池主成员紧凑个人态势条");
+    has(hAmy, 'data-colab-me-strip="colab:boss"');
+    has(hAmy, "活跃 / 排队");
+    has(hAmy, "近 7 天 CU");
+    has(hAmy, "公平顺位");
+    has(hAmy, "最快开跑");
+
+    // 9. 英文模式零裸中文
+    const CEn = mkCtx(ovSrc, snap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: {...bossMe, lang: "en", resolved_lang: "en"}});
+    const hEn = page(CEn, "#/colab/mine/colab%3Aboss");
+    const enStrip = hEn.replace(/Boss 共享池|Boss 精简授权池|Boss 旧版供给端池|Carol 协作共享池|Frank 缺邮箱池|Grace 共享异常池|拼卡示例|研究项目 [AB]|实验 [AB]|主项目|训练示例/g, "");
+    ok(!enStrip.includes("运行 ") && !enStrip.includes("超额") && !enStrip.includes("待补") && !enStrip.includes("池事件") && !enStrip.includes("估算单价") && !enStrip.includes("提交："), "英文模式不应残留 #1646 新增裸中文");
+    has(hEn, "GPU-hours");
+    has(hEn, "Memory");
+    has(hEn, "Pool events");
+    has(hEn, "Idle burn");
   });
 };

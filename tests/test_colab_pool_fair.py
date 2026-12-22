@@ -60,6 +60,22 @@ class ColabFairScheduleTest(MediumTest):
         EP.save_colab("alice", {"balance": 94, "active": 2, "updated": t}, t=t)
         CP.update_pool_config(self.pid, {"max_concurrent": 1}, who=self.owner)
 
+    def test_grab_last_check_contract(self):
+        pstate = CP.get_provider_state(self.owner.name)
+        grab = dict(pstate.get("grab") or {})
+        grab["last_check"] = {"t": self.now - 25, "dispatched": "op-1", "tier": 1, "accel": "L4"}
+        pstate["grab"] = grab
+        with DB.colab_write_tx("写入模拟 last_check 契约") as conn:
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(pstate), self.pid))
+        hv = CP.get_pool_host_view(self.pid, who=self.owner, t=self.now)["grab"]["last_check"]
+        ov = self.overview(self.owner)["grab_progress"]["last_check"]
+        for payload in (hv, ov):
+            self.assertIsInstance(payload, dict)
+            self.assertEqual(payload["t"], self.now - 25)
+            self.assertEqual(payload["accel"], "L4")
+            self.assertEqual(payload["tier"], 1)
+            self.assertNotIn("at", payload)
+
     def test_queue_pages_share_preview_and_permissions(self):
         self.add(True, *(f"batch_{i} | echo ok" for i in range(53)))
         path = f"/api/colab/pools/{self.pid}/queue"

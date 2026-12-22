@@ -401,6 +401,10 @@ document.addEventListener("focusout", e => {
     const u = e.target.dataset.plwin, val = e.target.value;
     setTimeout(() => { if (PM?.form?.editW?.user === u) poolWCommit(u, val); }, 0);
   }
+  if (e.target?.dataset?.cedwin && CED?.form?.editW?.user === e.target.dataset.cedwin.toLowerCase()) {
+    const u = e.target.dataset.cedwin, val = e.target.value;
+    setTimeout(() => { if (CED?.form?.editW?.user === u.toLowerCase()) colabWeightCommit(u, val); }, 0);
+  }
   if (e.target?.dataset?.extwin && EXT?.form?.editW?.user === e.target.dataset.extwin) {
     const u = e.target.dataset.extwin, val = e.target.value;
     setTimeout(() => { if (EXT?.form?.editW?.user === u) extWCommit(u, val); }, 0);
@@ -487,7 +491,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.plf && e.target.type !== "checkbox") poolInput(e.target, "input");
   if (e.target.dataset?.annf && e.target.type !== "checkbox") announceInput(e.target, "input");
   if (e.target.dataset?.cedf && e.target.type !== "checkbox") colabEditInput(e.target);
-  if (e.target.dataset?.cedw) colabEditWeightInput(e.target, false);
+  if (e.target.dataset?.cedwin && CED?.form?.editW?.user === e.target.dataset.cedwin.toLowerCase()) colabEditWeightInput(e.target, false);
   if (e.target.dataset?.cgrabf) colabGrabInput(e.target);
   if (e.target.dataset?.colabGeIn) colabGuideEmailInput(e.target);
   if (e.target.dataset?.coauth) colabDriveOauthInput(e.target);
@@ -625,6 +629,10 @@ document.addEventListener("keydown", e => {
     if (e.key === "Enter") { e.preventDefault(); return poolWCommit(e.target.dataset.plwin, e.target.value); }
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return poolWCancel(); }
   }
+  if (e.target.dataset?.cedwin) {
+    if (e.key === "Enter") { e.preventDefault(); return colabWeightCommit(e.target.dataset.cedwin, e.target.value); }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return colabWeightCancel(); }
+  }
   if (e.target.dataset?.extwin) {
     if (e.key === "Enter") { e.preventDefault(); return extWCommit(e.target.dataset.extwin, e.target.value); }
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return extWCancel(); }
@@ -706,6 +714,8 @@ document.addEventListener("click", e => {
   if (chTab) return colabHistAct("tab", chTab.dataset.cpid, chTab.dataset.chTab);
   const chRng = e.target.closest?.("[data-ch-range]");
   if (chRng) return colabHistAct("range", chRng.dataset.cpid, chRng.dataset.chRange);
+  const chMet = e.target.closest?.("[data-ch-metric]");
+  if (chMet) return colabHistAct("metric", chMet.dataset.cpid, chMet.dataset.chMetric);
   const chFoc = e.target.closest?.("[data-ch-focus]");
   if (chFoc) return colabHistAct("focus", chFoc.dataset.cpid, chFoc.dataset.chFocus);
   const chRetry = e.target.closest?.("[data-ch-retry]");
@@ -1150,7 +1160,12 @@ document.addEventListener("click", e => {
   const tko = e.target.closest?.("[data-tkopen]");
   if (tko) { const f = ST.get("cardOpen", {}), k = "tk:" + tko.dataset.tkopen; f[k] = !f[k]; ST.set("cardOpen", f); return render(false); }   // 总览任务卡折起的行（#605）
   const pqm = e.target.closest?.("[data-pqmore]");
-  if (pqm) { loadPoolQueueMore(pqm.dataset.pqmore, {foldKey: pqm.dataset.pqkey || ""}); return; }   // 共有池等待表按需分页加载更多（#1253）
+  if (pqm) {
+    const pqId = pqm.dataset.pqmore || "";
+    if (pqId.startsWith("colab:")) loadColabQueueMore(pqId, {foldKey: pqm.dataset.pqkey || ""});
+    else loadPoolQueueMore(pqId, {foldKey: pqm.dataset.pqkey || ""});
+    return;
+  }   // 共有池与 Colab 池等待表按需分页加载更多（#1253/#1646）
   const plb = e.target.closest?.("[data-pl]");
   if (plb) { if (!plb.disabled) poolAct(plb.dataset.pl, plb.dataset); return; }
   const dm = e.target.closest?.("[data-dem]");
@@ -1414,7 +1429,14 @@ document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" &
 document.addEventListener("toggle", e => {
   if (e.target?.matches?.("details.help-deep")) helpDeepOnToggle(e.target);
   const cf = e.target?.dataset?.cfold;
-  if (cf) { const f = ST.get("cardOpen", {}); f[cf] = !!e.target.open; ST.set("cardOpen", f); }
+  if (cf) {
+    const f = ST.get("cardOpen", {});
+    const nextOpen = !!e.target.open;
+    if (!!f[cf] === nextOpen) return;
+    f[cf] = nextOpen;
+    ST.set("cardOpen", f);
+    if (nextOpen && (cf.startsWith("colab-events:") || cf.startsWith("colab-cu:"))) render(false);
+  }
   if (e.target?.dataset?.cedfold === "adv" && CED) CED.advOpen = !!e.target.open;
   if (e.target?.dataset?.cedfold === "cu_guard" && CED) CED.cuGuardOpen = !!e.target.open;
 }, true);

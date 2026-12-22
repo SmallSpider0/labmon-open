@@ -4664,7 +4664,7 @@ function waitingTable(w, showHost, foldOrOpts = false) {
     let truncRow = "";
     if (tr && moreN > 0) {
       if (LIVE && tr.canLoadMore) {
-        const nextN = Math.min(POOL_Q_PAGE, moreN);
+        const nextN = Math.min(tr.pageSize || POOL_Q_PAGE, moreN);
         const poolLink = flat ? "" : ` · <a href="#/pool">${esc(t("member.home_ob_view_pool"))}</a>`;
         const body = tr.loading
           ? esc(t("member.home_wait_loading_more", {label: tr.label, shown: tr.shown, total: tr.total}))
