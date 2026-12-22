@@ -13,11 +13,14 @@ from labmon import agent as AG
 from labmon import api as A
 from labmon import client as CL
 from labmon import colabpool as CLP
+from labmon.colab_pool import sharing as colab_sharing
+from labmon import colab_drive_sync as colab_drive_sync
 from labmon import config as CF
 from labmon import ephemeral as EP
 from labmon import projects as PJ
 from labmon import queuectl as QCTL
 from labmon import serve as SV
+from labmon import store as DB
 from labmon import users as U
 from labmon.state import write_atomic
 from tests.fixtures import join_colab_pool
@@ -75,11 +78,15 @@ class ColabPoolsFormatSmallTest(SmallTest):
         self.assertIn("labmon hosts", main_skill)
 
     def test_storage_and_project_init(self):
-        pool = dict(pool_id="colab:orion", drive_sync_ready=True, my_drive=dict(state="shared"))
+        pool = dict(pool_id="colab:orion", drive_sync_ready=True, my_drive=dict(state="shared"),
+                    drive_public_protocol=1, drive_public_ready=True, drive_public_code="ready")
         for enabled, state, text in ((True, "shared", "Drive 自动同步"), (False, "shared", "未启用同步"),
                                      (True, "revoked", "同步未就绪")):
             pool.update(effective_require_drive_sync=enabled, my_drive=dict(state=state))
-            self.assertEqual(A.colab_pool_summary(pool)["storage_text"], "临时盘 · " + text)
+            summary = A.colab_pool_summary(pool)
+            self.assertEqual(summary["storage_text"], "临时盘 · " + text)
+            for k in ("drive_public_protocol", "drive_public_ready", "drive_public_code"):
+                self.assertEqual(summary[k], pool[k])
             self.assertIn(text, A.format_colab_pools([pool], section=True))
         err = A.project_init("colab:orion", "atlas")["err"]
         for hint in ("labmon colab pools --json", "labmon colab drive push", "VM 热盘", "$LABMON_OUT_DIR"):
@@ -302,3 +309,58 @@ class ColabPoolsCliIntegrationTest(MediumTest):
         self.assertEqual(rc_m, 0)
         self.assertIn("colab:alice", out_m)
         self.assertNotIn("没有用户级主机清单", out_m)
+
+    def test_hosts_colab_drive_status_and_no_links_leak(self) -> None:
+        root = {"shared_id": "pub-root-1", "shared_category_ids": {c: f"pub-{c}" for c in colab_drive_sync.SYNC_ASSETS}}
+        with DB.colab_write_tx("写入 Drive 共享与公共目录夹具") as conn:
+            colab_sharing.bind_root(conn, "colab:alice", root, T0)
+            for user, fid in (("alice", "fid-owner-123456"), ("bob", "fid-member-123456")):
+                conn.execute(
+                    "INSERT OR REPLACE INTO colab_drive_shares"
+                    "(pool_id,user,binding_id,desired_email,granted_email,folder_id,web_view_link,permission_id,state,updated_at)"
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    ("colab:alice", user, f"bind-{user}", f"{user}@example.org", f"{user}@example.org",
+                     fid, f"https://drive.google.com/drive/folders/{fid}", f"perm-{user}", "shared", T0),
+                )
+        AG.provider_record_heartbeat(
+            "colab:alice",
+            {
+                "sessions": [], "sessions_ok": True, "reconciled": True, "boot_id": "boot-a",
+                "drive_share_protocol": 1, "drive_scope_level": "full", "drive_share_ready": True,
+                "drive_setup_code": "ready", "sync_protocol": 1, "drive_sync_ready": True,
+                "drive_public_protocol": 1, "drive_public_ready": True, "drive_public_code": "ready",
+                "drive_checked_at": T0, "public_binding": root,
+            },
+            provider_id="prov-a", t=T0,
+        )
+        for tok in (self.tok_alice, self.tok_bob):
+            st, body = _http_json(self.port, "GET", "/api/hosts", token=tok)
+            self.assertEqual(st, 200)
+            cp = next(p for p in body["colab_pools"] if p["pool_id"] == "colab:alice")
+            self.assertEqual(cp["storage_text"], "临时盘 · Drive 自动同步")
+            self.assertEqual(cp["my_drive"], {"state": "shared", "error_code": None, "can_retry": False})
+            self.assertTrue(set(colab_sharing.FIELDS).issubset(cp))
+            self.assertEqual((cp["drive_public_protocol"], cp["drive_public_ready"], cp["drive_public_code"]), (1, True, "ready"))
+            dumped = json.dumps(cp, ensure_ascii=False)
+            for forbidden in ("folder_id", "webViewLink", "public_drive", "drive.google.com", "fid-owner-123456", "fid-member-123456"):
+                self.assertNotIn(forbidden, dumped)
+            rc, out, _ = _run_cli(["host", "list"], port=self.port, token=tok)
+            self.assertEqual(rc, 0)
+            self.assertIn("临时盘 · Drive 自动同步", out)
+            self.assertNotIn("临时盘 · 同步未就绪", out)
+            rc_j, out_j, _ = _run_cli(["host", "list", "--json"], port=self.port, token=tok)
+            self.assertEqual(rc_j, 0)
+            cp_j = next(p for p in json.loads(out_j)["colab_pools"] if p["pool_id"] == "colab:alice")
+            self.assertEqual(cp_j["storage_text"], "临时盘 · Drive 自动同步")
+            for forbidden in ("folder_id", "webViewLink", "public_drive"):
+                self.assertNotIn(forbidden, json.dumps(cp_j, ensure_ascii=False))
+
+        with DB.colab_write_tx("撤销成员 Drive 共享") as conn:
+            conn.execute("UPDATE colab_drive_shares SET state='revoked' WHERE pool_id=? AND user=?", ("colab:alice", "bob"))
+        st_r, body_r = _http_json(self.port, "GET", "/api/hosts", token=self.tok_bob)
+        self.assertEqual(st_r, 200)
+        cp_r = next(p for p in body_r["colab_pools"] if p["pool_id"] == "colab:alice")
+        self.assertEqual(cp_r["storage_text"], "临时盘 · 同步未就绪")
+        rc_r, out_r, _ = _run_cli(["host", "list"], port=self.port, token=self.tok_bob)
+        self.assertEqual(rc_r, 0)
+        self.assertIn("临时盘 · 同步未就绪", out_r)
