@@ -312,14 +312,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if h:
                 _S.place(h["x"], self.snapshot(limits, gpus, apps, reclaim_ka=True), _C.time.time())
 
-    def override_hit(self, r, kinds=None, lasting=False):
+    def override_hit(self, r, kinds=None, lasting=False, *, now=None, pol=None):
         """挡住这个请求的临时指令：(指令种类, 原因)，没有为 None。看板据种类把车道标成暂停（drain 另报给同机各项目）。
         kinds 只看这几种（list_state 标清单暂停只看 pause、drain）。截止（续租、约定归还）不挡占位任务：它不占资源，
         续租、归还打断它也只是重开后接着等（推演里同样不挡，place 先放占位任务再看截止）。
         lasting：只看持久的挡法（截止、drain、pause、借来的主机只给别的项目用），跳过对方此刻超出预留（guest_block）：
         推演（forecast 排除哪些队列）用它，限时目标暂停交给解除事件，此刻才有的原因推演不模拟（#25）；真放行看全部。"""
         if not kinds:
-            hit = _P.project_hit(self.allowed_projects(), r.get("project"))
+            hit = _P.project_hit(self.allowed_projects(pol), r.get("project"))
             if hit:
                 return hit
         ovr = getattr(self, "ovr", ()) or ()
@@ -329,7 +329,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if (not kinds or "deadline" in kinds) and not _C.is_hold(r.get("name")) and any(o["kind"] == "deadline" and o.get("at") for o in ovr):
             dur = self.req_dur(r, src=True, cut=True)
         block = self.guest_block() if not lasting and (not kinds or "guest" in kinds) and self.guest() else None
-        return _S.override_reason(ovr, r, _C.time.time(), kinds, dur, block, forecast=lasting)
+        return _S.override_reason(ovr, r, _C.time.time() if now is None else now, kinds, dur, block, forecast=lasting)
 
     def _arm_kill(self, j, requeue, actor, now, kind, *, mono_now=None):
         """登记终止/清理宽限状态（全仓唯一构造入口，stop_job/void_job/begin_kill 共用），供 poll_kills 在 KILL_GRACE_S 后自动升级 SIGKILL（#889/#1171）。"""
@@ -3246,7 +3246,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                              "rsig": list(v["rsig"]) if v.get("rsig") else None, "sleep": bool(v.get("sleep"))}
                          for k, v in sorted(self.reg_idle.items())},   # 跑空登记的空置起点与休眠签名（#164；重启接管时找回）
             **({"forecast_diag": self.forecast_diag} if self.forecast_diag else {}),
-            "plan": self.plan,                    # 推演（forecast）：各队列与单元每个任务的预计开始、结束、用哪几张卡
+            "plan": _FC.status_plan(self),                    # 推演（forecast）：各队列与单元每个任务的预计开始、结束、用哪几张卡
             "todo": self.todo,                    # 还会跑的任务（list_state）：别的主机的依赖按它认谁还会跑、排在谁后面
             # 依赖等的、哪里都找不到的任务与起算时刻（dep_block；接管时找回，取整往前不往后）；只写本机直连依赖自己计的，同伴转来的远端多跳缺失不写（dep_state，#870 防回声）
             "dep_miss": [[p, n, int(t)] for (p, n), t in sorted(self.dep_miss.items()) if (p, n) not in self.dep_miss_far],

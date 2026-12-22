@@ -1326,13 +1326,13 @@ class KeepaliveMixin:
                        "对方回到预留以内，%d 分钟后恢复放行" % (_C.GUEST_QUIET_S / 60), what=list(over.values()))
         self.back = over
 
-    def guest_block(self):
+    def guest_block(self, now=None):
         """借来的主机上整台不放新任务的原因（对方的内存或 CPU 超出预留、或回到预留以内还不到 GUEST_QUIET_S）；没有为 None。"""
         hit = [k for k in ("ram", "cpu") if k in self.back_last]
         if not hit:
             return None
         return "借来的主机：" + "；".join(self.back.get(k) or "对方的%s %d 分钟前超出预留" % (
-            {"ram": "内存", "cpu": "CPU"}[k], (_C.time.time() - self.back_last[k]) / 60) for k in hit) + "，暂不放行"
+            {"ram": "内存", "cpu": "CPU"}[k], ((_C.time.time() if now is None else now) - self.back_last[k]) / 60) for k in hit) + "，暂不放行"
 
     def guest_stuck(self, now=None):
         """借来的主机持续受阻判定（#333）：某项超出预留（含冷却期）持续满 GUEST_STUCK_S 才算持续受阻，过滤短抖动。
@@ -1343,7 +1343,7 @@ class KeepaliveMixin:
         whole_keys = [k for k in ("ram", "cpu") if k in self.back_last and k in self.back_since and t - self.back_since[k] >= _C.GUEST_STUCK_S]
         stuck_gpus = {u for u in self.back_last if u not in ("ram", "cpu") and u in self.back_since and t - self.back_since[u] >= _C.GUEST_STUCK_S}
         ts = [self.back_since[k] for k in whole_keys] + [self.back_since[u] for u in stuck_gpus]
-        whole_why = (self.guest_block() or "借来的主机：对方持续超出预留，暂不放行") if whole_keys else None
+        whole_why = (self.guest_block(t) or "借来的主机：对方持续超出预留，暂不放行") if whole_keys else None
         return whole_why, stuck_gpus, (min(ts) if ts else None)
 
     def guest_tight(self, t):

@@ -339,7 +339,7 @@ class MultiGpuRuntimeCoreTest(_FourGpuBase, MediumTest):
         # 其他项目卡 0 超核触发 CFS throttle，但本清单未超核且卡 1-3 纯空 → 不连坐锁死纯空卡
         th_other = {"since": now - 120, "for": 120, "thr": 40.0, "alert": False, "over": [{"project": "pb", "name": "other_cpu", "cores": 12.0, "give": 4}]}
         with mock.patch.object(self.w, "throttle", lambda t: th_other), \
-                mock.patch.object(self.w, "local_cards", lambda: (None, "容器在限流：先减线程，不在这台多开车道")):
+                mock.patch.object(self.w, "local_cards", lambda now=None: (None, "容器在限流：先减线程，不在这台多开车道")):
             self.assertEqual(self.w.par_gate(r2, now), ([1, 2, 3], None))
             # 若正是本清单 g1 自己超核触发限流 → 仍拦截本清单加行防自我放大
             th_self = dict(th_other, over=[{"project": "pa", "name": "g1", "cores": 12.0, "give": 4}])
@@ -916,7 +916,7 @@ class PreReviewSweepRegressionTest(UnitBase, SmallTest):
         self.w.par_t[q["key"]] = now - (self.m.PAR_STEP_S + 100)
         self.w.running["ht|j1"] = {"key": "ht|j1", "kind": "queue", "q": q, "project": "pa", "name": "j1", "t0": now - 200, "gpus": ["GPU-r0"], "pid": 1}
         r2 = self.m.queue_req(q, self.m.job_of("j2", "x   # vram=40"))
-        with mock.patch.object(self.w, "local_cards", lambda: ([0, 1], None)):
+        with mock.patch.object(self.w, "local_cards", lambda now=None: ([0, 1], None)):
             cards_ok, why_ok = self.w.par_gate(r2, now)
         self.assertIsNone(why_ok)
         self.assertIn(0, cards_ok, "非限流非爬坡时绝不可裁掉可放的 80G 忙卡 GPU 0")
@@ -927,7 +927,7 @@ class PreReviewSweepRegressionTest(UnitBase, SmallTest):
         for th_bad in (th_unattr, th_ext):
             self.assertFalse(WP.cfs_exempt_lane(th_bad, "pa", {"j1"}))
             with mock.patch.object(self.w, "throttle", lambda t, _th=th_bad: _th), \
-                    mock.patch.object(self.w, "local_cards", lambda: (None, "容器在限流：先减线程，不在这台多开车道")):
+                    mock.patch.object(self.w, "local_cards", lambda now=None: (None, "容器在限流：先减线程，不在这台多开车道")):
                 self.assertIn("限流", self.w.par_gate(r2, now)[1])
 
         # 1c：推演对齐——① 纯 CPU par=4 队列在 CFS 限流下即使有空 GPU 卡也绝不豁免；② 2 卡机（GPU 0 忙、GPU 1 空）par=4 限流期不往忙卡 GPU 0 叠塞 g2
@@ -947,7 +947,7 @@ class PreReviewSweepRegressionTest(UnitBase, SmallTest):
         self.w.plan_key = None
         th_other = {"since": now - 120, "for": 120, "thr": 40.0, "alert": False, "over": [{"project": "pb", "name": "other_x", "cores": 12.0, "give": 4}], "other": 0.0}
         with mock.patch.object(self.w, "throttle", lambda t: th_other), \
-                mock.patch.object(self.w, "local_cards", lambda: (None, "容器在限流：先减线程，不在这台多开车道")):
+                mock.patch.object(self.w, "local_cards", lambda now=None: (None, "容器在限流：先减线程，不在这台多开车道")):
             self.w.forecast([q_cpu, q_gpu], [], {}, now, self.m.POLICY)
         by_lane = {(ln["root"], ln["queue"]): {j["name"]: j for j in ln["jobs"]} for ln in self.w.plan["lanes"]}
         # 纯 CPU c1 不得在此刻立刻放行（须等 GPAR_TRANSIENT_S 恢复窗）
@@ -1254,7 +1254,7 @@ class PreReviewSweepRegressionTest(UnitBase, SmallTest):
         th_other = {"since": now - 120, "for": 120, "thr": 40.0, "alert": False,
                     "over": [{"project": "pb", "name": "other_x", "cores": 12.0, "give": 4}], "other": 0.0}
         with mock.patch.object(self.w, "throttle", lambda t: th_other), \
-                mock.patch.object(self.w, "local_cards", lambda: (None, "容器在限流：先减线程，不在这台多开车道")):
+                mock.patch.object(self.w, "local_cards", lambda now=None: (None, "容器在限流：先减线程，不在这台多开车道")):
             # 1) 推演路径：两条清单竞争唯一纯空卡 GPU 1，仅能有 1 条立刻落 GPU 1，另一条必须被拦截至 GPAR_TRANSIENT_S 后
             self.w.forecast([q1, q2], [], {}, now, self.m.POLICY)
             by_lane = {(ln["root"], ln["queue"]): {j["name"]: j for j in ln["jobs"]} for ln in self.w.plan["lanes"]}
@@ -1380,7 +1380,7 @@ class PreReviewSweepRegressionTest(UnitBase, SmallTest):
         th_box = [{"since": now - 120, "for": 120, "thr": 40.0, "alert": False,
                    "over": [{"project": "pb", "name": "other_x", "cores": 12.0, "give": 4}], "other": 0.0}]
         with mock.patch.object(self.w, "throttle", lambda t: th_box[0]), \
-                mock.patch.object(self.w, "local_cards", lambda: (None, "容器在限流：先减线程，不在这台多开车道")):
+                mock.patch.object(self.w, "local_cards", lambda now=None: (None, "容器在限流：先减线程，不在这台多开车道")):
             # 第 1 轮（别项超核）：允许借纯空卡 GPU 1，j1 在 t=now 开跑
             self.w.forecast([q], [], {}, now, self.m.POLICY)
             j1_a = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
@@ -1432,7 +1432,7 @@ class PreReviewSweepRegressionTest(UnitBase, SmallTest):
                     "over": [{"project": "pb", "name": "other_x", "cores": 12.0, "give": 4}], "other": 0.0}
         r_j1 = self.m.queue_req(q, self.m.job_of("j1", "x   # vram=10 est_min=30"))
         with mock.patch.object(self.w, "throttle", lambda t: th_other), \
-                mock.patch.object(self.w, "local_cards", lambda: (None, "容器在限流：先减线程，不在这台多开车道")):
+                mock.patch.object(self.w, "local_cards", lambda now=None: (None, "容器在限流：先减线程，不在这台多开车道")):
             # 1) 初始无外部进程：真放行与推演一致放行至纯空 GPU 1
             self.assertEqual(self.w.par_gate(r_j1, now), ([1], None))
             self.w.forecast([q], [], {}, now, self.m.POLICY)
@@ -1624,7 +1624,7 @@ class PreReviewSweepRegressionTest(UnitBase, SmallTest):
         th_other = {"since": now - 120, "for": 120, "thr": 40.0, "alert": False,
                     "over": [{"project": "pb", "name": "other_x", "cores": 12.0, "give": 4}], "other": 0.0}
         with mock.patch.object(self.w, "throttle", lambda t: th_other), \
-                mock.patch.object(self.w, "local_cards", lambda: (None, "容器在限流：先减线程，不在这台多开车道")):
+                mock.patch.object(self.w, "local_cards", lambda now=None: (None, "容器在限流：先减线程，不在这台多开车道")):
             # 1) 真实 next_jobs + par_gate：返回 [cpu1, cpu2, gpu1]（3 格），仅 gpu1 获纯空 GPU 1 放行，cpu1/cpu2 仍被限流拦截
             next_rows = self.m.next_jobs(q, {"j0"})
             self.assertEqual([j["name"] for j in next_rows], ["cpu1", "cpu2", "gpu1"])

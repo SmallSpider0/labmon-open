@@ -68,14 +68,99 @@ class ForecastDeadlineTest(UnitBase, MediumTest):
                 self.assertEqual(diag["main_ms"], 1000 * (self.m.FORECAST_BUDGET_S + 1))
                 self.assertEqual((diag["elapsed_ms"], diag["eta_hi_ms"], diag["par_hints_ms"]), (diag["main_ms"], 0, 0))
                 self.assertEqual((diag["passes"], diag["first_diverge"]), (1, None))
-                self.assertEqual(w.plan, dict(previous, over=self.m.FORECAST_BUDGET_S + 1, reuse="budget"))
+                self.assertIs(w.plan, previous)
                 self.assertEqual((w.plan_key, w.ends, w.starts, w.shv, w.shq, w.gang_eta, w.blin), state)
                 w.write_status([q], [], {}, pol, {}, now)
-                self.assertEqual(json.loads(Path(w.p.status).read_text())["plan"]["t"], previous["t"])
+                self.assertEqual(json.loads(Path(w.p.status).read_text())["plan"],
+                                 dict(previous, over=self.m.FORECAST_BUDGET_S + 1, reuse="budget"))
             w.forecast([q], [], {}, now, pol)
             self.assertNotIn("over", w.plan)
             self.assertEqual(w.plan["t"], now)
         self.assertIn("超过预算", Path(w.p.log).read_text())
+
+
+class ForecastInputTest(UnitBase, SmallTest):
+    def setUp(self):
+        super().setUp()
+        self.now = self.hosts.freeze(1_700_000_000.0)
+        self.cards(40000, 40000)
+        self.pol = dict(self.m.POLICY, pool="pool", pool_hosts=[self.w.host], claim=[dict(pool="pool", projects=None)])
+        self.q, = self.hosts.queues({"lane": ["job-a|true # vram=10 est_min=30", "job-b|true # vram=10 est_min=20 after=job-a"]}, "proj-a")
+        self.q["shared"] = "pool"
+        Path(self.q["state"]).mkdir(parents=True, exist_ok=True)
+        self.w.queue_durs([self.q])
+        self.fc = self.m.forecast
+
+    def test_key_and_solve_only_use_captured_state(self):
+        w, fc, q = self.w, self.fc, self.q
+        req = self.req(project="proj-b", name="job-c", ngpu=1, vram=8, est_min=12)
+        with mock.patch.object(self.m.queue, "claims", wraps=self.m.queue.claims) as claims:
+            data = fc.build_forecast_input(w, [q], [req], {}, self.now, self.pol)
+            claims.assert_called_once()
+        with self.assertRaises(AttributeError):
+            data.as_of = 0
+        with self.assertRaises(TypeError):
+            data.hosts[w.host]["cards"][0]["free"] = 0
+        with self.assertRaises(TypeError):
+            data.queues[1][q["key"]]["jobs"].clear()
+        w.info["gpus"].clear()
+        w.qlists.clear()
+        w.durs.clear()
+        w.durk.clear()
+        w.ovr.append({"kind": "pause"})
+        w.dep_idx["proj-a", "job-a"] = "failed"
+        w.pool_holds.append(("lane", "job-b"))
+        req["est"]["vram"] = 1000
+        self.pol["pool_hosts"].clear()
+        Path(q["jobs_path"]).write_text("")
+        (Path(q["state"]) / "job-a.done").touch()
+        q["drain"] = True
+        err = AssertionError("求解期间回读外部状态")
+        with mock.patch("builtins.open", side_effect=err), mock.patch("os.listdir", side_effect=err), \
+                mock.patch("os.stat", side_effect=err), \
+                mock.patch.object(self.m.sched, "duration", side_effect=err):
+            self.assertEqual(fc._forecast_plan_key(data), (data.key, data.next_anchors))
+            first = fc.solve_forecast(data)
+            self.hosts.advance(86400)
+            self.assertEqual(first, fc.solve_forecast(data))
+        self.assertEqual(first["plan_key"]["pool_holds"], ())
+        self.assertEqual(first["plan"]["t"], self.now)
+        self.assertEqual({j["name"] for lane in first["plan"]["lanes"] for j in lane["jobs"]}, {"job-a", "job-b", "job-c"})
+        self.assertFalse(w.durk)
+
+    def test_failure_at_assembly_never_publishes_intermediates(self):
+        w, fc = self.w, self.fc
+        w.forecast([self.q], [], {}, self.now, self.pol)
+        saved = vars(w).copy()
+        before = json.dumps(w.plan, sort_keys=True)
+        now = self.now + self.m.FORECAST_EVERY
+        def fail(*args, **kwargs):
+            for k, v in saved.items():
+                self.assertIs(vars(w)[k], v, k)
+            raise RuntimeError("装配中断")
+        with mock.patch.object(fc._ForecastRun, "plan_lanes", fail), self.assertRaisesRegex(RuntimeError, "装配中断"):
+            w.forecast([self.q], [], {}, now, self.pol)
+        self.assertEqual(vars(w), saved)
+        with mock.patch.object(fc._ForecastRun, "plan_lanes", side_effect=fc._ForecastTimeout):
+            w.forecast([self.q], [], {}, now, self.pol)
+        self.assertTrue(w.forecast_diag["aborted"])
+        self.assertEqual(vars(w).keys(), saved.keys())
+        for k, v in saved.items():
+            if k != "forecast_diag":
+                self.assertIs(vars(w)[k], v, k)
+        self.assertEqual(json.dumps(w.plan, sort_keys=True), before)
+        self.assertEqual(fc._forecast_start.get(), math.inf)
+
+    def test_reuse_skips_queue_and_previous_placement_expansion(self):
+        w, fc = self.w, self.fc
+        w.forecast([self.q], [], {}, self.now, self.pol)
+        with mock.patch.object(self.m.queue, "rows_left", side_effect=AssertionError), \
+                mock.patch.object(fc, "_prev_place", side_effect=AssertionError):
+            w.forecast([self.q], [], {}, self.now + 1, self.pol)
+            self.assertEqual(w.forecast_diag["reason"], "hit")
+            w.info["gpus"][0]["free"] -= 512
+            w.forecast([self.q], [], {}, self.now + 2, self.pol)
+            self.assertEqual(w.forecast_diag["reason"], "soft_throttled")
 
 
 class ForecastTest(UnitBase, SmallTest):
@@ -2694,18 +2779,20 @@ class EtaP2cSimulateFluidTest(UnitBase, MediumTest):
 
         def run_hom(en):
             w.durk.clear()
-            w.plan_key = None
-            cnt, fh = [0], [0]
+            w.plan_key, cnt, fh = None, [0], [0]
             with mock.patch.object(cmod, "base_name", side_effect=lambda x: (cnt.__setitem__(0, cnt[0] + 1), orig_bn(x))[1]), \
                     mock.patch.object(fmod["_P"], "fluid_plan", side_effect=lambda *a, **kw: (fh.__setitem__(0, fh[0] + 1), orig_fp(*a, **kw))[1]), \
+                    mock.patch.object(fmod["_S"], "place", wraps=fmod["_S"].place) as place, \
                     mock.patch.dict(fmod, {"FLUID_ENABLED": en}):
                 w.forecast([qh], reqs, {}, now, self.m.POLICY)
-            return cnt[0], fh[0]
+            return cnt[0], fh[0], place.call_count
 
-        n_off, _ = run_hom(False)
-        n_on, fh_on = run_hom(True)
+        n_off, _, place_off = run_hom(False)
+        n_on, fh_on, place_on = run_hom(True)
         self.assertGreaterEqual(fh_on, 1)
-        self.assertLess(n_on, n_off)
+        # 采集时固化并发曲线。两条求解路径均无需再查同类名，另核实流体减少实际放置次数。
+        self.assertEqual(n_on, n_off)
+        self.assertLess(place_on, place_off)
         dk_pk = fmod["_make_pk_durk"](15.0, 18.0, {"2": 1.5})
         self.assertEqual(fmod["_fluid_dk_sig"]({"durk": dk_pk}), getattr(dk_pk, "_fluid_ck"))
 

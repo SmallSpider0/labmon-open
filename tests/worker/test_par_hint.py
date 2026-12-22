@@ -132,11 +132,12 @@ class LocalParHintTest(UnitBase, LargeTest):
         self.hosts.usage("t", [usage_row("b_old", "pa", now - 9000, now - 1800, tag="bt", ram_peak=1.0, vram_peak=9000.0, gpus=["GPU-a"])])
         self.w.reload_hist()
         self.lst(1, n=4, extra=" tag=bt")
-        calls, orig = [], self.w.par_more
-        self.w.par_more = lambda *a: (calls.append(a), orig(*a))[1]
-        st = self.tick()
+        orig = self.w.par_more
+        solver = self.m.forecast._ForecastRun
+        with mock.patch.object(solver, "par_more", autospec=True, side_effect=solver.par_more) as calls:
+            st = self.tick()
         self.assertEqual(len(st["running"]), 1)
-        full, S0, t, spare, hot = calls[-1]
+        _, full, S0, t, spare, hot = calls.call_args.args
         k, = full
         self.assertGreater(orig(full, S0, t, spare, hot)[k], 0)
         ub = next(g["uuid"] for g in self.w.info["gpus"] if g["uuid"] not in S0["jobs"][0]["gpus"])
