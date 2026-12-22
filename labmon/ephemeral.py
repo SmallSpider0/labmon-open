@@ -4636,6 +4636,7 @@ _COLAB_RATE_RE = re.compile(
 )
 _COLAB_RATE_UNIT_RE = re.compile(r"(?<![0-9,.])" + _COLAB_NUM + r"\s*(?:compute\s+units?|cu)\s*/\s*(?:hr|hour|h)\b", re.IGNORECASE)
 _COLAB_ACTIVE_RE = re.compile(r"(?:^|\n)\s*active\s+assignments(?:\s*\([^)]*\))?\s*[:=]?\s*([0-9]+)(?=$|\s)", re.IGNORECASE)
+# 兼容匹配旧版/历史 google-colab-cli 的 colab login 报错文本
 _COLAB_AUTH_ERR_RE = re.compile(
     r"not\s+logged\s+in|login\s+required|please\s+run\s+.*colab\s+login|oauth|unauthorized|unauthenticated|no\s+credentials|credentials\s+not\s+found|invalid_grant",
     re.IGNORECASE,
@@ -4661,7 +4662,7 @@ def find_colab_bin(explicit: str | None = None) -> str:
     raise FileNotFoundError(
         "未找到 google-colab-cli（colab 命令）。请在本机安装并登录：\n"
         "  pip install google-colab-cli   # 或 pipx install google-colab-cli\n"
-        "  colab login\n"
+        "  colab usage\n"
         "若已安装在其他路径，可用 --colab-bin /path/to/colab 指定。"
     )
 
@@ -5091,6 +5092,7 @@ def read_drive_quota(
 def drive_cleanup_cli(
     *,
     colab_bin: str | None = None,
+    colab_auth: str | None = None,
     auth_provider: Any = None,
     opener: Any = None,
     timeout: float = DRIVE_CLEANUP_TIMEOUT_S,
@@ -5117,7 +5119,7 @@ def drive_cleanup_cli(
         print(f"[labmon] 清空 Google Drive 回收站失败：{provider.redact(str(exc))}", file=sys.stderr)
         return 3
     print("[labmon] 已清空 Google Drive 回收站，正在同步最新额度…")
-    return sync_colab_usage(colab_bin=colab_bin)
+    return sync_colab_usage(colab_bin=colab_bin, colab_auth=colab_auth)
 
 
 def colab_subscription_cli(
@@ -5166,7 +5168,8 @@ def colab_subscription_cli(
     return 0
 
 
-def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None = None, dry_run: bool = False,
+def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None = None, colab_auth: str | None = None,
+                     dry_run: bool = False,
                      after_stop: bool = False, quiet_drive: bool = False,
                      scan_drive: bool = False, pool_root: str | None = None,
                      pool_members: Iterable[str] | None = None) -> int:
@@ -5180,7 +5183,11 @@ def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None =
     except FileNotFoundError as e:
         print(f"[labmon] {e}", file=sys.stderr)
         return 3
-    usage_argv = CR.build_colab_argv(exe, "usage", colab_config=colab_config)
+    try:
+        usage_argv = CR.build_colab_argv(exe, "usage", colab_config=colab_config, colab_auth=colab_auth)
+    except ValueError as e:
+        print(f"[labmon] 参数无效：{e}", file=sys.stderr)
+        return 2
     try:
         proc = CC.run(usage_argv, timeout=30, deadline=time.monotonic() + CC.READ_DEADLINE_S)
     except (OSError, subprocess.SubprocessError) as e:
@@ -5192,7 +5199,7 @@ def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None =
         if _COLAB_AUTH_ERR_RE.search(clean_out):
             print(
                 "[labmon] 本机 google-colab-cli 尚未登录 Google 账号或登录已过期。\n"
-                "请先在本机终端执行 `colab login` 完成 OAuth 登录后重试（看板绝不托管个人 Google 凭据）。",
+                "请先在本机终端执行 `colab usage` 完成 OAuth 登录后重试（看板绝不托管个人 Google 凭据）。",
                 file=sys.stderr,
             )
             return 3
@@ -5202,7 +5209,7 @@ def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None =
     if not parsed:
         if _COLAB_AUTH_ERR_RE.search(clean_out):
             print(
-                "[labmon] 本机 google-colab-cli 尚未登录 Google 账号。请先执行 `colab login` 登录后重试。",
+                "[labmon] 本机 google-colab-cli 尚未登录 Google 账号。请先执行 `colab usage` 登录后重试。",
                 file=sys.stderr,
             )
             return 3
@@ -5269,7 +5276,7 @@ def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None =
         if after_stop:
             print(
                 f"[labmon] 提示：还有 {active} 台活跃 Colab 实例，看板仅在线 {online_count} 台；"
-                "多出来的若不是别的会话在用，按各自的会话逐个执行 labmon colab stop [--colab-config <PATH>] -s <会话> 止损"
+                "多出来的若不是别的会话在用，按各自的会话逐个执行 labmon colab stop [--colab-config <PATH>] [--colab-auth <oauth2|adc>] -s <会话> 止损"
             )
         else:
             print(
@@ -5286,18 +5293,23 @@ class PeriodicSync:
     首次在启动后一个间隔（launch 上线时已同步过一次）。"""
 
     def __init__(self, colab_bin: str | None, *, colab_config: str | None = None,
+                 colab_auth: str | None = None,
                  every: float = COLAB_SYNC_EVERY_S, clock: Callable[[], float] = time.monotonic) -> None:
-        self.colab_bin, self.colab_config, self.every, self.clock = colab_bin, colab_config, float(every), clock
+        self.colab_bin, self.colab_config, self.colab_auth, self.every, self.clock = (
+            colab_bin, colab_config, colab_auth, float(every), clock,
+        )
         self.next = clock() + self.every
 
     def tick(self) -> bool:
         if self.clock() < self.next:
             return False
         self.next = self.clock() + self.every
+        kw: dict[str, Any] = {"colab_bin": self.colab_bin, "quiet_drive": True}
         if self.colab_config is not None:
-            sync_colab_usage(colab_bin=self.colab_bin, colab_config=self.colab_config, quiet_drive=True)
-        else:
-            sync_colab_usage(colab_bin=self.colab_bin, quiet_drive=True)
+            kw["colab_config"] = self.colab_config
+        if self.colab_auth is not None:
+            kw["colab_auth"] = self.colab_auth
+        sync_colab_usage(**kw)
         return True
 
 

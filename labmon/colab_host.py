@@ -1,7 +1,7 @@
 """Colab 池供给侧本机常驻守护 `labmon colab host`（唯一实现，#1170）。
 
 核心架构红线：
-- Google OAuth 凭据（`colab login` 与 Google Drive `refresh_token`）永不离开供给侧池主本机；
+- Google OAuth 凭据（`colab usage` 与 Google Drive `refresh_token`）永不离开供给侧池主本机；
 - 守护通过出站 HTTPS 长轮询接入看板（支持多入口自动切流、免公网暴露），仅使用专用受限 Provider 令牌（`lmcp_`）；
 - 本地持久化控制代次 `control_gen`、在途 `op_id` 与近期幂等结果；进程重启后先只读核对 `colab sessions` 再接新单；
 - 完整供给闭环：领单 `colab new` → 走 #1168 安全通道下发 `EphemeralAgent` zipapp 启动实例 → 定期同步 `colab usage`
@@ -200,8 +200,9 @@ def build_colab_new_argv(
     accel: str = "T4",
     high_mem: bool = False,
     colab_config: str | None = None,
+    colab_auth: str | None = None,
 ) -> list[str]:
-    """按 google-colab-cli 0.8.0 参数规范构造 `colab [--config P] new -s <name> [--gpu|--tpu] [--high-mem]`。"""
+    """按 google-colab-cli 0.8.0 参数规范构造 `colab [--config P] [--auth A] new -s <name> [--gpu|--tpu] [--high-mem]`。"""
     extra: list[str] = []
     acc_clean = str(accel or "CPU").strip()
     acc_up = acc_clean.upper()
@@ -211,7 +212,8 @@ def build_colab_new_argv(
         extra.extend(["--tpu", acc_up])
     if high_mem and acc_up not in SINGLE_SHAPE_ACCELS:
         extra.append("--high-mem")
-    return CR.build_colab_argv(colab_bin, "new", colab_config=colab_config, server=session_name, extra_args=extra)
+    return CR.build_colab_argv(colab_bin, "new", colab_config=colab_config, colab_auth=colab_auth,
+                               server=session_name, extra_args=extra)
 
 
 def list_colab_sessions(
@@ -219,6 +221,7 @@ def list_colab_sessions(
     colab_bin: str,
     *,
     colab_config: str | None = None,
+    colab_auth: str | None = None,
     timeout: float = 30.0,
     deadline: float | None = None,
     wait: Callable[[float], None] = time.sleep,
@@ -226,7 +229,7 @@ def list_colab_sessions(
 ) -> tuple[list[dict[str, Any]], str | None, str]:
     """只读列出本账号全部活跃 Colab 会话（在 deadline 预算内对 SSLError/transient 瞬断做有界重试）。
     返回 (sessions, error_or_none, error_kind)。"""
-    argv = CR.build_colab_argv(colab_bin, "sessions", colab_config=colab_config)
+    argv = CR.build_colab_argv(colab_bin, "sessions", colab_config=colab_config, colab_auth=colab_auth)
     eff_deadline = deadline if deadline is not None else (time.monotonic() + CC.READ_DEADLINE_S)
     try:
         rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=eff_deadline, idempotent=True)
@@ -251,13 +254,14 @@ def read_colab_usage(
     colab_bin: str,
     *,
     colab_config: str | None = None,
+    colab_auth: str | None = None,
     timeout: float = 30.0,
     deadline: float | None = None,
     wait: Callable[[float], None] = time.sleep,
     on_notice: Callable[[str | None, str | None], None] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, str]:
     """只读调用 `colab usage` 并解析 CU 余额/速率/活跃数（剥离 0.8.0 更新提示并支持 transient 有界重试）。"""
-    argv = CR.build_colab_argv(colab_bin, "usage", colab_config=colab_config)
+    argv = CR.build_colab_argv(colab_bin, "usage", colab_config=colab_config, colab_auth=colab_auth)
     eff_deadline = deadline if deadline is not None else (time.monotonic() + CC.READ_DEADLINE_S)
     try:
         rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=eff_deadline, idempotent=True)
@@ -286,6 +290,7 @@ def stop_colab_session(
     session_name: str,
     *,
     colab_config: str | None = None,
+    colab_auth: str | None = None,
     timeout: float = 60.0,
     deadline: float | None = None,
     wait: Callable[[float], None] = time.sleep,
@@ -301,7 +306,7 @@ def stop_colab_session(
     # 给第二阶段留出复核窗口，两阶段各自的锁等待、子进程与退避都计入总预算。
     left = max(0.0, eff_deadline - time.monotonic())
     stop_deadline = eff_deadline - min(30.0, left / 3) if verify_sessions else eff_deadline
-    argv = CR.build_colab_argv(colab_bin, "stop", colab_config=colab_config, server=session_name)
+    argv = CR.build_colab_argv(colab_bin, "stop", colab_config=colab_config, colab_auth=colab_auth, server=session_name)
     try:
         rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=stop_deadline, idempotent=True)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -321,7 +326,7 @@ def stop_colab_session(
     if not verify_sessions:
         return {"ok": True, "confirmed": False, "session_name": session_name}
     sessions, ls_err, ls_kind = list_colab_sessions(
-        runner, colab_bin, colab_config=colab_config, timeout=min(30.0, timeout), deadline=eff_deadline, wait=wait,
+        runner, colab_bin, colab_config=colab_config, colab_auth=colab_auth, timeout=min(30.0, timeout), deadline=eff_deadline, wait=wait,
         on_notice=on_notice,
     )
     if ls_err is not None:
@@ -798,6 +803,7 @@ class ColabHostDaemon:
         servers: Sequence[Mapping[str, Any]] | None = None,
         colab_bin: str | None = None,
         colab_config: str | None = None,
+        colab_auth: str | None = None,
         pool_root: str | None = None,
         state_path: Path | None = None,
         poll_timeout_s: float = DEFAULT_POLL_TIMEOUT_S,
@@ -815,6 +821,7 @@ class ColabHostDaemon:
         self.pool_id = CLP.canonical_pool_id(pool_id)
         self.colab_bin = colab_bin or "colab"
         self.colab_config = colab_config
+        self.colab_auth = CR.normalize_colab_auth(colab_auth)
         self.pool_root = pool_root
         self.poll_timeout_s = max(0.0, float(poll_timeout_s))
         self.heartbeat_s = max(0.05, float(heartbeat_s))
@@ -998,7 +1005,7 @@ class ColabHostDaemon:
     def _sample_sessions(self) -> tuple[list[dict[str, Any]], str | None, str, str, int, float]:
         """采集一次 `colab sessions` 并在采集瞬间固化 (sample_id, sample_seq, observed_at)（清单 3 / P0-V03）。"""
         raw_s, ls_err, ls_kind = list_colab_sessions(
-            self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep,
+            self.runner, self.colab_bin, colab_config=self.colab_config, colab_auth=self.colab_auth, wait=self.sleep,
             on_notice=self._note_cli_update_notice,
         )
         ok = ls_err is None and not _has_ambiguous_sessions(raw_s)
@@ -1124,7 +1131,7 @@ class ColabHostDaemon:
             self._update_cli_version(version=cur, latest=lat, checked=False)
 
     def _refresh_cli_version(self, *, force: bool = False, allow_exec: bool = True) -> dict[str, Any] | None:
-        """低频检测本机 google-colab-cli 版本（恢复对账仅读零子进程元数据，常规低频统计允许回退 --version）。"""
+        """低频检测本机 google-colab-cli 版本（恢复对账仅读零子进程元数据，常规低频统计允许回退 version）。"""
         now = self.clock()
         with self._stats_lock:
             due = force or self._last_cli_version_check <= 0 or (now - self._last_cli_version_check) >= self.cli_version_check_s
@@ -1145,7 +1152,7 @@ class ColabHostDaemon:
         due = force or self._last_usage_sync <= 0 or (now - self._last_usage_sync) >= self.usage_sync_s
         if due:
             usage, _err, _kind = read_colab_usage(
-                self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep,
+                self.runner, self.colab_bin, colab_config=self.colab_config, colab_auth=self.colab_auth, wait=self.sleep,
                 on_notice=self._note_cli_update_notice,
             )
             usage_sampled_at = round(float(self.clock()), 3) if usage else None
@@ -1475,7 +1482,7 @@ class ColabHostDaemon:
                             chk = CR.exec_remote(
                                 self.runner, self.colab_bin, "launch_check",
                                 {"pid": valid_pid, "starttime": eff_st, "log": log_p},
-                                colab_config=self.colab_config, server=sname, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep,
+                                colab_config=self.colab_config, colab_auth=self.colab_auth, server=sname, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep,
                             )
                             alive_remote = bool(chk.get("alive") or chk.get("online"))
                             online_remote = bool(chk.get("online"))
@@ -1601,7 +1608,8 @@ class ColabHostDaemon:
             "started_at": round(now, 3), "control_gen": control_gen,
         })
         _host_log(f"执行抢卡 new：op_id={op_id} accel={accel} high_mem={high_mem}")
-        argv = build_colab_new_argv(self.colab_bin, sname, accel=accel, high_mem=high_mem, colab_config=self.colab_config)
+        argv = build_colab_new_argv(self.colab_bin, sname, accel=accel, high_mem=high_mem,
+                                    colab_config=self.colab_config, colab_auth=self.colab_auth)
         # 关闭 google-colab-cli 内置盲退避重试，并把单次请求读超时压在 90s 强杀墙内，
         # 避免重试退避或 120s 默认读超时吞掉 stderr 里的真实 ProxyError/ReadTimeout；尊重显式环境配置。
         new_env = dict(os.environ)
@@ -1659,7 +1667,8 @@ class ColabHostDaemon:
         name = str(payload.get("session_name") or "")
         with CC.session_guard(self.colab_config, name):
             if payload.get("guard_version"):
-                sessions, err, _ = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
+                sessions, err, _ = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config,
+                                                       colab_auth=self.colab_auth, wait=self.sleep)
                 remote = next((s for s in sessions if s["name"] == name), {})
                 local = self.state.managed_sessions().get(name, {})
                 endpoint = local.get("endpoint") or payload.get("endpoint")
@@ -1796,7 +1805,7 @@ class ColabHostDaemon:
         try:
             started = CR.exec_remote(
                 self.runner, self.colab_bin, "launch_detached", remote_args,
-                colab_config=self.colab_config, server=sname, timeout=CLN.SPAWN_TIMEOUT_S, wait=self.sleep,
+                colab_config=self.colab_config, colab_auth=self.colab_auth, server=sname, timeout=CLN.SPAWN_TIMEOUT_S, wait=self.sleep,
             )
         except CR.ProbeError:
             return {"op_id": op_id, "op": "launch_worker", "ok": False, "session_name": sname, "host_id": hid,
@@ -1836,7 +1845,7 @@ class ColabHostDaemon:
         if deadline is not None:
             deadline = min(deadline, time.monotonic() + CLN.CHECK_TIMEOUT_S)
         reply = CR.exec_remote(self.runner, self.colab_bin, "guard_status", args, colab_config=self.colab_config,
-                               server=name, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep, deadline=deadline)
+                               colab_auth=self.colab_auth, server=name, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep, deadline=deadline)
         if reply.get("error") == "租约已切换":
             raise CR.ProbeError("租约已切换", "stop_changed")
         if (reply.get("instance_id") != local.get("instance_id") or not reply.get("instance_id")
@@ -1892,7 +1901,7 @@ class ColabHostDaemon:
         if not self._vm_status(name, current, takeover=True).get("accepted"):
             return
         CD.sync_remote_push_out(**data, auth_provider=provider, colab_config=self.colab_config,
-                                colab_bin=self.colab_bin, server=name, runner=self.runner, timeout=90)
+                                colab_auth=self.colab_auth, colab_bin=self.colab_bin, server=name, runner=self.runner, timeout=90)
 
     def _stop_identity(self, name, local, payload, endpoint):
         """物理启动编号在复用期间不变。启动回执丢失时，托管表可能只剩开卡凭证。"""
@@ -1928,7 +1937,7 @@ class ColabHostDaemon:
 
             def check_session():
                 live, err, kind = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config,
-                                                      deadline=deadline, wait=self.sleep)
+                                                      colab_auth=self.colab_auth, deadline=deadline, wait=self.sleep)
                 if err:
                     return failed(kind or "other", retry=True, detail=err)
                 if _has_ambiguous_sessions(live):
@@ -1988,7 +1997,7 @@ class ColabHostDaemon:
             if generation is not None and not self._still_offline(generation):
                 return failed("stop_recovered")
             return stop_colab_session(self.runner, self.colab_bin, sname, colab_config=self.colab_config,
-                                      expected_endpoint=endpoint, adopted=_has_adoption(local, payload),
+                                      colab_auth=self.colab_auth, expected_endpoint=endpoint, adopted=_has_adoption(local, payload),
                                       deadline=deadline, wait=self.sleep, on_notice=self._note_cli_update_notice)
 
     def _still_offline(self, generation):
@@ -2127,6 +2136,7 @@ class ColabHostDaemon:
                 auth_provider=provider,
                 colab_bin=self.colab_bin,
                 colab_config=self.colab_config,
+                colab_auth=self.colab_auth,
                 server=sname,
                 runner=self.runner,
             )
@@ -2180,7 +2190,7 @@ class ColabHostDaemon:
             }
         elif op == "usage":
             usage, err, kind = read_colab_usage(
-                self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep,
+                self.runner, self.colab_bin, colab_config=self.colab_config, colab_auth=self.colab_auth, wait=self.sleep,
                 on_notice=self._note_cli_update_notice,
             )
             sampled_at = round(float(self.clock()), 3)
@@ -2219,7 +2229,7 @@ class ColabHostDaemon:
             ack = self._keepalive_one(op_id, payload)
         elif op == "adopt_check":
             sessions, err, kind = list_colab_sessions(
-                self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep,
+                self.runner, self.colab_bin, colab_config=self.colab_config, colab_auth=self.colab_auth, wait=self.sleep,
                 on_notice=self._note_cli_update_notice,
             )
             sname = str(payload.get("session_name") or "").strip()
@@ -2271,7 +2281,7 @@ class ColabHostDaemon:
         try:
             res = CR.exec_remote(
                 self.runner, self.colab_bin, "launch_check", check,
-                colab_config=self.colab_config, server=sname, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep,
+                colab_config=self.colab_config, colab_auth=self.colab_auth, server=sname, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep,
             )
         except CR.ProbeError as exc:
             if exc.kind == "reclaimed":
@@ -2418,7 +2428,8 @@ class ColabHostDaemon:
             return None, None, {}
         if rec.get("guard_version"):
             if sessions is None:
-                sessions, err, _ = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
+                sessions, err, _ = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config,
+                                                       colab_auth=self.colab_auth, wait=self.sleep)
                 if err or _has_ambiguous_sessions(sessions):
                     return None, None, {}
             if not rec.get("endpoint") or not any(s["name"] == name and s.get("endpoint") == rec["endpoint"] for s in sessions):
@@ -2458,7 +2469,7 @@ class ColabHostDaemon:
             chk = CR.exec_remote(
                 self.runner, self.colab_bin, "launch_check",
                 {"pid": valid_pid, "starttime": eff_st, "log": log_p},
-                colab_config=self.colab_config, server=sname, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep,
+                colab_config=self.colab_config, colab_auth=self.colab_auth, server=sname, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep,
             )
         except CR.ProbeError as exc:
             if exc.kind == "reclaimed":
@@ -2651,6 +2662,7 @@ def build_host_run_args(
     token_file: Path,
     colab_bin: str | None = None,
     colab_config: str | None = None,
+    colab_auth: str | None = None,
     pool_root: str | None = None,
     ca: str | None = None,
     python_exe: str | None = None,
@@ -2668,6 +2680,9 @@ def build_host_run_args(
         args.extend(["--colab-bin", str(colab_bin)])
     if colab_config:
         args.extend(["--colab-config", str(colab_config)])
+    auth = CR.normalize_colab_auth(colab_auth)
+    if auth:
+        args.extend(["--colab-auth", auth])
     if offline_stop_s != 1500:
         args.extend(["--offline-stop-s", str(offline_stop_s)])
     if pool_root:
@@ -2742,6 +2757,7 @@ def install_service(
     ca: str | None = None,
     colab_bin: str | None = None,
     colab_config: str | None = None,
+    colab_auth: str | None = None,
     pool_root: str | None = None,
     offline_stop_s: int = 1500,
     manager: str | None = None,
@@ -2757,7 +2773,7 @@ def install_service(
     mgr = info["manager"]
     args = build_host_run_args(
         pool_id=pid, urls=urls, token_file=tok_path, colab_bin=colab_bin,
-        colab_config=colab_config, pool_root=pool_root,
+        colab_config=colab_config, colab_auth=colab_auth, pool_root=pool_root,
         ca=ca, offline_stop_s=offline_stop_s,
     )
     if mgr == "schtasks":
@@ -2954,6 +2970,8 @@ def host_cli(argv: list[str]) -> int:
         p.add_argument("--ca", default=None, help="内网私有 CA 证书路径（缺省读 client.toml）")
         p.add_argument("--colab-bin", default=None, help="google-colab-cli 路径（默认自动查找）")
         p.add_argument("--colab-config", default=None, help="透传给 `colab --config <PATH>`")
+        p.add_argument("--colab-auth", type=CR.normalize_colab_auth, default=None, metavar="{oauth2,adc}",
+                       help="指定 google-colab-cli 认证方式（oauth2 或 adc，透传给 `colab --auth <MODE>`）")
         p.add_argument("--pool-root", default=None, help="共享池 Drive 根目录（如 labmon_pool）")
 
         p.add_argument("--offline-stop-s", type=int, default=1500, help="看板失联多久后开始空闲止损（秒）")
@@ -3057,7 +3075,7 @@ def _host_action(a: argparse.Namespace, pid: str) -> int:
             inst_urls = list(a.url) if a.url else []
             res = install_service(
                 pool_id=pid, urls=inst_urls, token=tok, ca=ca,
-                colab_bin=a.colab_bin, colab_config=a.colab_config,
+                colab_bin=a.colab_bin, colab_config=a.colab_config, colab_auth=a.colab_auth,
                 pool_root=a.pool_root, offline_stop_s=a.offline_stop_s,
             )
         except (ValueError, RuntimeError, OSError) as exc:
@@ -3081,7 +3099,7 @@ def _host_action(a: argparse.Namespace, pid: str) -> int:
             return 3
         daemon = ColabHostDaemon(
             pool_id=pid, urls=urls, token=tok, ca=ca, servers=srvs or None, offline_stop_s=a.offline_stop_s,
-            colab_bin=exe, colab_config=a.colab_config,
+            colab_bin=exe, colab_config=a.colab_config, colab_auth=a.colab_auth,
             pool_root=a.pool_root,
         )
         if dist._is_win() and os.environ.get(HW.SUPERVISED) == "1":

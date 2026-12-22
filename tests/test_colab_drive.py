@@ -1789,3 +1789,24 @@ class Py38RuntimeAndStubTest(LargeTest):
             self.assertEqual(p2.returncode, 0, p2.stderr)
             self.assertEqual(hashlib.sha256(script_path.read_bytes()).hexdigest(), sha)
             self.assertNotIn("ya29.secret-stub", p2.stdout + p2.stderr)
+
+    def test_remote_drive_helpers_and_cli_passthrough_colab_auth(self) -> None:
+        prov = mock.Mock()
+        prov.run_with_auth.side_effect = lambda fn, **_kw: fn({"access_token": "tok"})
+        prov.redact.side_effect = lambda s: s
+        seen_auth: list[str | None] = []
+
+        def fake_exec(_run, _exe, _build, **kw):
+            seen_auth.append(kw.get("colab_auth"))
+            return {"ok": True}
+
+        with mock.patch.object(CD.EP, "find_colab_bin", return_value="colab"), \
+                mock.patch.object(CD.CR, "exec_source_with_env", side_effect=fake_exec):
+            CD.sync_remote_pull(auth_provider=prov, remote_spec="p/in", colab_auth="ADC", server="s1")
+            CD.sync_remote_push_ckpt(auth_provider=prov, ckpt_src_dir="/c", ckpt_remote_spec="p/ck", colab_auth="oauth2", server="s1")
+            CD.sync_remote_push_out(auth_provider=prov, dest_remote_spec="p/out", colab_auth="adc", server="s1")
+            CD.run_remote_drive_action("prepare", {"automatic": True}, auth_provider=prov, colab_auth="adc",
+                                       server="s1", managed_check=lambda _a: True)
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(CD.drive_cli(["push-out", "--dst-remote", "p/out", "--colab-auth", "ADC"], auth_provider=prov), 0)
+        self.assertEqual(seen_auth, ["ADC", "oauth2", "adc", "adc", "adc", "adc"])

@@ -75,7 +75,7 @@
   "ai_colab_goal": "Connect my personal Colab Provider to `{pid}`{labelPart}{urlPart}.",
   "ai_colab_cli_ready": "If `labmon` is missing or outdated, install or run `labmon update`, then pause for me to run `labmon login`.",
   "ai_colab_cli_missing": "If `labmon` is missing or signed out, install the CLI and skill from the URL above{caPart}, then pause for me to run `labmon login`.",
-  "ai_colab_steps": "Per `SKILL.md` and `colab.md` in `lab-experiments`: (1) check `google-colab-cli >= 0.8.0` (ask before upgrading; pause for `colab login`); (2) pause for `labmon colab drive-login` and run `{driveSetupCmd}`; (3) run `labmon colab host token --pool {pid} --save` (`0600`; do not read/print).",
+  "ai_colab_steps": "Per `SKILL.md` and `colab.md` in `lab-experiments`: (1) check `google-colab-cli >= 0.8.0` (ask before upgrading; pause for `colab usage`); (2) pause for `labmon colab drive-login` and run `{driveSetupCmd}`; (3) run `labmon colab host token --pool {pid} --save` (`0600`; do not read/print).",
   "ai_colab_verify": "Run `labmon colab host install --pool {pid}`, then verify with `labmon colab host status --pool {pid} --json`.",
   "ai_colab_sec": "Never ask for passwords, setup codes, Provider tokens, Google credentials, or private keys.",
   "ai_cm_goal": "Use shared Colab pool `{pid}`{labelPart} on demand for my current topic project{urlPart}.",

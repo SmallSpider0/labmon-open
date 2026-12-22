@@ -2379,7 +2379,7 @@ class HostMaintenancePageTest(LargeTest):
             "const out=kinds.map(k=>[k,run(O,`aiOnboardPrompt('https://board.example','public',{kind:'${k}',poolId:'pool-1',poolLabel:'Demo Pool',member:'amy',poolRoot:'/drive/root',hasDrive:true,lang:'en'})`)]);\n"
             "const cmEn=run(O,`colabMemberOnboardPrompt({pool_id:'pool-1',label:'Demo Pool',drive_root:'/drive/root',drive_share_ready:true,drive_sync_ready:true},{lang:'en'})`);\n"
             "const bad=out.filter(([,s])=>/[\\u4e00-\\u9fff]/.test(s)||keyRe.test(s)||!s).map(([k])=>k);\n"
-            "const leaks=['colab host token','colab host install','colab host status','colab login','lmcp_','Bearer '].filter(w=>cmEn.includes(w));\n"
+            "const leaks=['colab host token','colab host install','colab host status','colab login','colab usage','lmcp_','Bearer '].filter(w=>cmEn.includes(w));\n"
             "console.log(JSON.stringify({globalZh:run(O,'langResolved()')==='zh-CN',bad,leaks,cmClean:!/[\\u4e00-\\u9fff]/.test(cmEn)&&cmEn.includes('pool-1')}));\n"
         )
         p = self._run_maint_node(js, {"ov": ov, "ovData": S.overview()})

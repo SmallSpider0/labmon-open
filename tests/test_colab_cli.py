@@ -178,7 +178,7 @@ class ColabCliVersionTest(SmallTest):
             cli.write_text(f"#!{py3}\n", encoding="utf-8")
             self.assertEqual(CC.probe_colab_cli_version(str(cli), allow_exec=False), ("0.8.2", None))
 
-            # 3) 入口解释器名不含版本且无 pyvenv.cfg，但前缀下存在多个 python* 目录 -> 歧义返回 None 并回退 --version
+            # 3) 入口解释器名不含版本且无 pyvenv.cfg，但前缀下存在多个 python* 目录 -> 歧义返回 None 并回退 version
             py_plain = pref / "bin" / "python_plain"
             py_plain.write_text("", encoding="utf-8")
             cli.write_text(f"#!{py_plain}\n", encoding="utf-8")
@@ -186,6 +186,7 @@ class ColabCliVersionTest(SmallTest):
             with mock.patch.object(CC, "transport", return_value=(0, "colab 0.8.2\n", "")) as tr:
                 self.assertEqual(CC.probe_colab_cli_version(str(cli), allow_exec=True), ("0.8.2", None))
                 tr.assert_called_once()
+                self.assertEqual(tr.call_args.args[0], [str(cli), "version"])
 
             # 4) pyvenv.cfg 标明 version = 3.12.4 时可无歧义定位 0.8.2
             (pref / "pyvenv.cfg").write_text("version = 3.12.4\n", encoding="utf-8")
@@ -226,11 +227,12 @@ class ColabCliVersionTest(SmallTest):
             link_cli = local_pref / "bin" / "colab"
             link_cli.symlink_to(target_cli)
 
-            # 1) 目标 venv 无 dist-info（如 editable）时绝不串读 local_pref 的 0.7.5，回退 --version
+            # 1) 目标 venv 无 dist-info（如 editable）时绝不串读 local_pref 的 0.7.5，回退 version
             self.assertEqual(CC.probe_colab_cli_version(str(link_cli), allow_exec=False), (None, None))
             with mock.patch.object(CC, "transport", return_value=(0, "colab 0.8.2\n", "")) as tr:
                 self.assertEqual(CC.probe_colab_cli_version(str(link_cli), allow_exec=True), ("0.8.2", None))
                 tr.assert_called_once()
+                self.assertEqual(tr.call_args.args[0], [str(link_cli), "version"])
 
             # 2) 目标 venv 装有 0.8.2 时精准返回 0.8.2
             good_meta = venv / "lib" / "python3.12" / "site-packages" / "google_colab_cli-0.8.2.dist-info" / "METADATA"
@@ -239,7 +241,7 @@ class ColabCliVersionTest(SmallTest):
             self.assertEqual(CC.probe_colab_cli_version(str(link_cli), allow_exec=False), ("0.8.2", None))
 
     def test_non_explicit_env_shell_binary_and_dist_packages_conflict_fail_closed(self) -> None:
-        """#1193 复核阻塞 1/3 + dist-packages 冲突：env/shell/二进制入口与双目录冲突均严格 fail-closed 回退 --version。"""
+        """#1193 复核阻塞 1/3 + dist-packages 冲突：env/shell/二进制入口与双目录冲突均严格 fail-closed 回退 version。"""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             pref = root / "pref"
@@ -262,6 +264,7 @@ class ColabCliVersionTest(SmallTest):
                 with mock.patch.object(CC, "transport", return_value=(0, "colab 0.8.2\n", "")) as tr:
                     self.assertEqual(CC.probe_colab_cli_version(str(cli_env), allow_exec=True), ("0.8.2", None))
                     tr.assert_called_once()
+                    self.assertEqual(tr.call_args.args[0], [str(cli_env), "version"])
 
             # lib/python3/dist-packages 与 lib/python3.12/site-packages 版本冲突时 fail-closed 返回 None
             m_dist = pref / "lib" / "python3" / "dist-packages" / "google_colab_cli-0.7.8.dist-info" / "METADATA"
@@ -356,6 +359,25 @@ class ColabNewTimeoutAndEnvTest(SmallTest):
                 CC.colab(CC.transport, ["colab", "new"], 10, env={"COLAB_CLI_ASSIGN_RETRIES": "0"})
                 self.assertEqual(tr.call_args.kwargs["env"]["COLAB_CLI_ASSIGN_RETRIES"], "0")
                 self.assertEqual(tr.call_args.kwargs["env"]["KEEP_VAR"], "1")
+
+    def test_global_auth_option_keeps_subcommand_session_and_retry(self) -> None:
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        self.enterContext(mock.patch.object(CC, "_last", {}))
+        cases = (
+            (["colab", "--auth", "adc", "usage"], ("", "usage")),
+            (["colab", "--config", "/c.json", "--auth", "adc", "exec", "-s", "s1"], ("/c.json", "exec")),
+            (["colab", "--auth", "oauth2", "--config", "/c.json", "stop", "-s", "s2"], ("/c.json", "stop")),
+            (["colab", "--auth=adc", "--config=/d.json", "sessions"], ("/d.json", "sessions")),
+        )
+        for argv, want in cases:
+            self.assertEqual(CC._split_global_opts(argv), want)
+            self.assertEqual(CC._subcommand(argv), want[1])
+            self.assertEqual(CC._session(argv)[0], want[0])
+        runner = mock.Mock(side_effect=[(1, "", "HTTP 429"), (0, "Current balance: 10", "")])
+        rc, out, _ = CC.colab(runner, ["colab", "--config", "/c.json", "--auth", "adc", "usage"],
+                              30, wait=lambda _: None, idempotent=True)
+        self.assertEqual((rc, runner.call_count), (0, 2))
+        self.assertIn("Current balance: 10", out)
 
 
 class ColabHttpReasonPhraseTest(SmallTest):

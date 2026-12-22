@@ -109,7 +109,7 @@ class TestRemoteEntries(LargeTest):
 
     def test_split_matches_parser_for_every_valued_option(self):
         """审查 P2：launch 自己的每个带值选项（含 --server、--session 别名）后面的值都不会被当成远端子命令。"""
-        for opt in ("-s", "--session", "--server", "--colab-config", "--colab-bin", "--client", "--log", "--cwd", "--wait"):
+        for opt in ("-s", "--session", "--server", "--colab-config", "--colab-auth", "--colab-bin", "--client", "--log", "--cwd", "--wait"):
             self.assertEqual(CL.split_launch_argv([opt, "attach", "attach", "--project", "p"]), ([opt, "attach"], "attach", ["--project", "p"]), opt)
             self.assertEqual(CL.split_launch_argv([opt, "worker", "worker", "--project", "p"]), ([opt, "worker"], "worker", ["--project", "p"]), opt)
         self.assertEqual(CL.split_launch_argv(["--server=attach", "worker", "x"]), (["--server=attach"], "worker", ["x"]))
@@ -196,7 +196,7 @@ class TestKeepaliveAndStop(SmallTest):
             rc = CL.stop_cli(colab_config="/tmp/c.json", server="s1", runner=_kernel(calls))
         self.assertEqual(rc, 0)
         self.assertEqual(calls[0][0], ["colab", "--config", "/tmp/c.json", "stop", "-s", "s1"])
-        sync.assert_called_once_with(colab_bin="colab", colab_config="/tmp/c.json", after_stop=True)
+        sync.assert_called_once_with(colab_bin="colab", colab_config="/tmp/c.json", colab_auth=None, after_stop=True)
         with mock.patch.object(EP, "sync_colab_usage", return_value=0), redirect_stderr(io.StringIO()) as e:
             rc = CL.stop_cli(runner=_kernel([], fail=lambda a, s: True))
         self.assertEqual(rc, 3)
@@ -207,8 +207,19 @@ class TestKeepaliveAndStop(SmallTest):
             self.assertEqual(CLI.main(["colab", "keepalive", "--pid", "5", "-s", "s1", "--project", "p", "--host-id", "h", "--every", "120"]), 0)
         self.assertEqual((m.call_args.kwargs["pid"], m.call_args.kwargs["server"], m.call_args.kwargs["every"]), (5, "s1", 120.0))
         with mock.patch.object(CL, "stop_cli", return_value=0) as m:
-            self.assertEqual(CLI.main(["colab", "stop", "--colab-config", "/c.json"]), 0)
-        self.assertEqual(m.call_args.kwargs["colab_config"], "/c.json")
+            self.assertEqual(CLI.main(["colab", "stop", "--colab-config", "/c.json", "--colab-auth", "ADC"]), 0)
+        self.assertEqual((m.call_args.kwargs["colab_config"], m.call_args.kwargs["colab_auth"]), ("/c.json", "adc"))
+        with mock.patch.object(CL, "keepalive_cli", return_value=0) as m:
+            self.assertEqual(CLI.main(["colab", "keepalive", "--pid", "5", "--colab-auth", "adc"]), 0)
+        self.assertEqual(m.call_args.kwargs["colab_auth"], "adc")
+        calls: list = []
+        with mock.patch.object(EP, "sync_colab_usage", return_value=0) as sync, redirect_stdout(io.StringIO()):
+            self.assertEqual(CL.stop_cli(colab_config="/tmp/c.json", colab_auth="ADC", server="s1", runner=_kernel(calls)), 0)
+        self.assertEqual(calls[-1][0], ["colab", "--config", "/tmp/c.json", "--auth", "adc", "stop", "-s", "s1"])
+        sync.assert_called_once_with(colab_bin="colab", colab_config="/tmp/c.json", colab_auth="adc", after_stop=True)
+        self.assertEqual(CL.colab_flags("/tmp/c.json", "s1", "adc"), " --colab-config /tmp/c.json --colab-auth adc -s s1")
+        self.assertEqual(CL.stop_cli(colab_auth="bad"), 2)
+        self.assertEqual(CL.keepalive_cli(pid=5, colab_auth="bad"), 2)
         self.assertEqual(CL.split_launch_argv(["-s", "worker", "worker", "--project", "p"]), (["-s", "worker"], "worker", ["--project", "p"]))
         self.assertEqual(CL.split_launch_argv(["--wait", "9", "--", "python", "run"]), (["--wait", "9"], None, ["python", "run"]))
 

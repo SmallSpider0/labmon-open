@@ -2813,7 +2813,7 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
 
         def fake_runner(argv: list[str], _to: float, _si: str | None) -> tuple[int, str, str]:
             sub = argv[1]
-            if sub == "--version":
+            if sub == "version":
                 return (0, "colab 0.7.5\n", "") if mode["step"] == "old" else (0, "colab 0.8.1\n", "")
             if sub == "sessions":
                 banner = "A new version of Colab CLI is available: 0.8.1 -> 0.8.2\n" if mode["step"] == "banner" else ""
@@ -2953,7 +2953,7 @@ class UnnamedSessionsTest(MediumTest):
             return 0, "".join(f"[{name}] {ep} | Hardware: T4\n" for name, ep in self.live), ""
         if argv[1] == "usage":
             return 0, "Current balance: 90 CU\n", ""
-        if argv[1] == "--version":
+        if argv[1] == "version":
             return 0, "colab 0.8.1", ""
         self.calls.append(argv)
         self.assertIn(self.name, argv)
@@ -3748,3 +3748,76 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
         self.assertEqual(v2["tasks"][0]["err_count"], 0)
         self.assertIn("L4", v2["tasks"][0]["last_note"])
         self.assertNotIn("colab.example", v2["tasks"][0]["last_note"])
+
+
+class ColabHostAuthPassthroughTest(MediumTest):
+    """#1570：colab_host 全链路（CLI、守护、服务启动参数）透传 --colab-auth。"""
+
+    def test_host_helpers_and_daemon_passthrough_auth(self) -> None:
+        self.assertEqual(
+            CH.build_colab_new_argv("colab", "labmon-pool-a-1", accel="T4", colab_config="/c.json", colab_auth="ADC"),
+            ["colab", "--config", "/c.json", "--auth", "adc", "new", "-s", "labmon-pool-a-1", "--gpu", "T4"],
+        )
+        seen: list[list[str]] = []
+
+        def runner(argv: list[str], _to: float, _si: str | None) -> tuple[int, str, str]:
+            seen.append(list(argv))
+            sub = CC._subcommand(argv)
+            if sub == "sessions":
+                return 0, EMPTY + "\n", ""
+            if sub == "usage":
+                return 0, "Current balance: 80.00 CU\nUsage rate: 0.00 CU/hr\nActive assignments: 0\n", ""
+            if sub == "stop":
+                return 0, "[colab] Session terminated.\n", ""
+            return 0, '{"ok": true}', ""
+
+        CH.list_colab_sessions(runner, "colab", colab_auth="ADC", wait=lambda _: None)
+        CH.read_colab_usage(runner, "colab", colab_auth="adc", wait=lambda _: None)
+        CH.stop_colab_session(runner, "colab", "labmon-pool-a-1", colab_auth="adc", wait=lambda _: None)
+        self.assertEqual([a[:4] for a in seen], [
+            ["colab", "--auth", "adc", "sessions"],
+            ["colab", "--auth", "adc", "usage"],
+            ["colab", "--auth", "adc", "stop"],
+            ["colab", "--auth", "adc", "sessions"],
+        ])
+        seen.clear()
+        pid, _alice, tok = _seed_pool_env(self)
+        daemon = CH.ColabHostDaemon(
+            pool_id=pid, urls=["https://b.local"], token=tok, colab_config="/c.json", colab_auth="ADC",
+            runner=runner, requester=lambda *_a: (200, {"ok": True}), sleep=lambda _: None,
+        )
+        self.assertEqual(daemon.colab_auth, "adc")
+        daemon._sample_sessions()
+        daemon.handle_command({"op_id": "op-u1", "op": "usage", "payload": {}})
+        self.assertEqual(seen[0], ["colab", "--config", "/c.json", "--auth", "adc", "sessions"])
+        self.assertEqual(seen[1], ["colab", "--config", "/c.json", "--auth", "adc", "usage"])
+        with mock.patch.object(CH.CD, "run_remote_drive_action", return_value={"ok": True}) as m_drv:
+            daemon.state.note_managed_session("labmon-pool-alice-1", {"managed": True, "origin_op_id": "o1"})
+            daemon._exec_drive_sync("op-d1", {"session_name": "labmon-pool-alice-1", "action": "push_out", "args": {}})
+        self.assertEqual(m_drv.call_args.kwargs["colab_auth"], "adc")
+        seen.clear()
+        with mock.patch.object(CH.CR, "exec_remote", return_value={"alive": True}) as m_ex:
+            daemon._keepalive_one("op-k1", {"session_name": "labmon-pool-alice-1", "remote_pid": 42})
+            daemon._probe_inflight_launch_worker("op-l1", {"session_name": "labmon-pool-alice-1", "remote_pid": 42})
+        self.assertEqual([c.kwargs["colab_auth"] for c in m_ex.call_args_list], ["adc", "adc"])
+
+    def test_host_cli_and_service_args_persist_auth(self) -> None:
+        args = CH.build_host_run_args(pool_id="colab:alice", urls=["https://b.local"], token_file=Path("/t.tok"), colab_auth="ADC")
+        self.assertEqual(args[-2:], ["--colab-auth", "adc"])
+        plist = plistlib.loads(CH.build_launchd_plist("colab:alice", args, Path("/h.log")))
+        self.assertEqual(plist["ProgramArguments"][-2:], ["--colab-auth", "adc"])
+        unit = CH.build_systemd_unit("colab:alice", args, Path("/h.log"))
+        self.assertIn("--colab-auth adc", unit)
+        with mock.patch.object(CH, "install_service", return_value={"ok": True, "manager": "launchd", "config_path": "p", "log": "l"}) as m_inst:
+            self.assertEqual(CH.host_cli(["install", "--pool", "colab:alice", "--url", "https://b.local",
+                                          "--token", "lmcp_syn", "--colab-auth", "ADC"]), 0)
+        self.assertEqual(m_inst.call_args.kwargs["colab_auth"], "adc")
+        with mock.patch.object(CH.EP, "find_colab_bin", return_value="colab"), \
+                mock.patch.object(CH.CC, "configure_managed_proxy"), \
+                mock.patch.object(CH, "ColabHostDaemon") as m_cls:
+            m_cls.return_value.run_forever.return_value = 0
+            self.assertEqual(CH.host_cli(["run", "--pool", "colab:alice", "--url", "https://b.local",
+                                          "--token", "lmcp_syn", "--colab-auth", "adc", "--once"]), 0)
+        self.assertEqual(m_cls.call_args.kwargs["colab_auth"], "adc")
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+            CH.host_cli(["install", "--pool", "colab:alice", "--colab-auth", "bad"])

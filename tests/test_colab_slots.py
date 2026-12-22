@@ -1591,7 +1591,7 @@ class SlotLifecycle(_SlotFixture, MediumTest):
     def verify_provider_stop(self, payload, aid, gen):
         from labmon import colab_host
         from unittest.mock import Mock
-        daemon = Mock(colab_config=None)
+        daemon = Mock(colab_config=None, colab_auth=None)
         daemon.state.managed_sessions.return_value = {self.hid: dict(endpoint="demo", guard_version=1)}
         daemon._vm_status.return_value = dict(attempt_id=aid, lease_gen=gen, lease_id=self.lid, release_claimed=True)
         live = [dict(name=self.hid, endpoint="demo")]

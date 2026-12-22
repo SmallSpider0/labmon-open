@@ -40,24 +40,29 @@ if TYPE_CHECKING:
         cancel_unsynced: bool
 
 
-def colab_flags(colab_config: str | None, server: str | None) -> str:
+def colab_flags(colab_config: str | None, server: str | None, colab_auth: str | None = None) -> str:
     """提示里要带的 colab 会话参数（多实例时各写各的），已按 shell 转义。"""
     out = ""
     if colab_config:
         out += " --colab-config " + shlex.quote(colab_config)
+    auth = CR.normalize_colab_auth(colab_auth)
+    if auth:
+        out += " --colab-auth " + shlex.quote(auth)
     if server:
         out += " -s " + shlex.quote(server)
     return out
 
 
-def stop_hint(colab_config: str | None, server: str | None) -> str:
-    return "labmon colab stop" + colab_flags(colab_config, server)
+def stop_hint(colab_config: str | None, server: str | None, colab_auth: str | None = None) -> str:
+    return "labmon colab stop" + colab_flags(colab_config, server, colab_auth)
 
 
 def add_colab_args(ap: argparse.ArgumentParser) -> None:
     """keepalive、stop、relay 和 drive 共用的会话参数。"""
     ap.add_argument("--colab-bin", default=None, help="指定 google-colab-cli 可执行文件路径（默认按 PATH → ~/.local/bin/colab 查找）")
     ap.add_argument("--colab-config", default=None, help="透传给 `colab --config <PATH>`（多实例状态文件隔离）")
+    ap.add_argument("--colab-auth", type=CR.normalize_colab_auth, default=None, metavar="{oauth2,adc}",
+                    help="指定 google-colab-cli 认证方式（oauth2 或 adc，透传给 `colab --auth <MODE>`）")
     ap.add_argument("-s", "--session", "--server", dest="server", default=None, help="透传给 `colab exec/stop -s <SESSION>`（多实例会话隔离）")
 
 
@@ -289,6 +294,7 @@ def keepalive_cli(
     max_fails: int = KEEPALIVE_MAX_FAILS,
     colab_bin: str | None = None,
     colab_config: str | None = None,
+    colab_auth: str | None = None,
     server: str | None = None,
     runner: CR.Runner | None = None,
     sleep: Sleep = time.sleep,
@@ -303,20 +309,26 @@ def keepalive_cli(
         print("[labmon] --max-fails 至少 1", file=sys.stderr)
         return 2
     try:
+        auth = CR.normalize_colab_auth(colab_auth)
+    except ValueError as e:
+        print("[labmon] 参数无效：{}".format(e), file=sys.stderr)
+        return 2
+    try:
         exe = EP.find_colab_bin(colab_bin)
     except FileNotFoundError as e:
         print("[labmon] {}".format(e), file=sys.stderr)
         return 3
     run = CR._default_runner if runner is None else runner
     every = max(MIN_KEEPALIVE_S, float(every))
-    hint = stop_hint(colab_config, server)
+    hint = stop_hint(colab_config, server, auth)
     check: dict[str, Any] = {"pid": pid, "starttime": None}
     fails, first = 0, True
-    syncer = EP.PeriodicSync(exe, colab_config=colab_config, clock=clock)
+    syncer = EP.PeriodicSync(exe, colab_config=colab_config, colab_auth=auth, clock=clock)
     try:
         while True:
             try:
-                res = CR.exec_remote(run, exe, "launch_check", check, timeout=CHECK_TIMEOUT_S, colab_config=colab_config, server=server)
+                res = CR.exec_remote(run, exe, "launch_check", check, timeout=CHECK_TIMEOUT_S,
+                                     colab_config=colab_config, colab_auth=auth, server=server)
             except CR.ProbeError as e:
                 if e.kind == "offline":
                     print("[labmon] 本机离线，等待网络恢复", file=sys.stderr)
@@ -352,12 +364,17 @@ def keepalive_cli(
         return 130
 
 
-def stop_cli(*, colab_bin: str | None = None, colab_config: str | None = None, server: str | None = None,
-             host_id: str | None = None, instance_id: str | None = None,
+def stop_cli(*, colab_bin: str | None = None, colab_config: str | None = None, colab_auth: str | None = None,
+             server: str | None = None, host_id: str | None = None, instance_id: str | None = None,
              runner: CR.Runner | None = None) -> int:
     """`labmon colab stop`：本机 colab stop，再核对活跃数并同步看板；若提供 host_id 与 instance_id，停止成功后给出核实确认清理命令。退出码：0 已停且同步完成；2 参数不完整；3 colab stop 或同步没成。"""
     if bool(host_id) != bool(instance_id):
         print("[labmon] --host-id 与 --instance-id 必须成对提供，用于按实例确认释卡。", file=sys.stderr)
+        return 2
+    try:
+        auth = CR.normalize_colab_auth(colab_auth)
+    except ValueError as e:
+        print("[labmon] 参数无效：{}".format(e), file=sys.stderr)
         return 2
     try:
         exe = EP.find_colab_bin(colab_bin)
@@ -365,13 +382,13 @@ def stop_cli(*, colab_bin: str | None = None, colab_config: str | None = None, s
         print("[labmon] {}".format(e), file=sys.stderr)
         return 3
     run = CR._default_runner if runner is None else runner
-    argv = CR.build_colab_argv(exe, "stop", colab_config=colab_config, server=server)
+    argv = CR.build_colab_argv(exe, "stop", colab_config=colab_config, colab_auth=auth, server=server)
     try:
         rc, out, err = CC.colab(run, argv, STOP_TIMEOUT_S, deadline=time.monotonic() + STOP_TIMEOUT_S, idempotent=True)
     except (OSError, CR.subprocess.SubprocessError) as e:
         rc, out, err = -1, "", str(e)
     if rc == 0:
-        print("[labmon] 已执行 colab stop{}".format(colab_flags(colab_config, server)))
+        print("[labmon] 已执行 colab stop{}".format(colab_flags(colab_config, server, auth)))
     else:
         msg = CC.diagnostic(err or out)
         print("[labmon] colab stop 返回 {}：{}".format(rc, msg or "无输出"), file=sys.stderr)
@@ -381,7 +398,7 @@ def stop_cli(*, colab_bin: str | None = None, colab_config: str | None = None, s
             f"核实对应会话已停后执行：`labmon colab cleanup {host_id} --confirm-released --instance-id {instance_id}`",
             file=sys.stderr,
         )
-    synced = EP.sync_colab_usage(colab_bin=exe, colab_config=colab_config, after_stop=True)
+    synced = EP.sync_colab_usage(colab_bin=exe, colab_config=colab_config, colab_auth=auth, after_stop=True)
     return 0 if rc == 0 and synced == 0 else 3
 
 

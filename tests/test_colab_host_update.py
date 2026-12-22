@@ -305,6 +305,13 @@ class HostUpdateTest(MediumTest):
         self.installed.return_value = False
         args = host.build_host_run_args(pool_id=self.daemon.pool_id, urls=[], token_file=self.root / "demo.token")
         self.assertEqual(args[1:4], ["-u", "-m", "labmon"])
+        self.assertNotIn("--colab-auth", args)
+        auth_args = host.build_host_run_args(
+            pool_id=self.daemon.pool_id, urls=[], token_file=self.root / "demo.token", colab_auth="ADC",
+        )
+        self.assertEqual(auth_args[-2:], ["--colab-auth", "adc"])
+        self.assertEqual(plistlib.loads(host.build_launchd_plist(self.daemon.pool_id, auth_args, self.root / "log"))["ProgramArguments"], auth_args)
+        self.assertIn("--colab-auth adc", host.build_systemd_unit(self.daemon.pool_id, auth_args, self.root / "log"))
 
     def test_provider_heartbeat_headers(self):
         response = io.BytesIO(b'{"ok":true}')

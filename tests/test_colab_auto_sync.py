@@ -582,7 +582,7 @@ class PoolFlow(MediumTest):
         root, prev, old, origin = reservation or self.reserve_on_vm(cancel)
         script = root / "guard.py"
         local = dict(instance_id=prev["instance_id"], launch_op_id=prev["vm_launch_op_id"])
-        host = SimpleNamespace(colab_bin="", runner=None, colab_config=None, sleep=None)
+        host = SimpleNamespace(colab_bin="", runner=None, colab_config=None, colab_auth=None, sleep=None)
         host.state = SimpleNamespace(managed_sessions=lambda: {self.name: local},
                                      note_managed_session=lambda name, fields: local.update(fields))
         host._vm_status = ColabHostDaemon._vm_status.__get__(host)
@@ -2239,3 +2239,22 @@ class ManagedSession(MediumTest):
         ag.stop()
         with ag._lease_cv:
             ag._lease_cv.notify_all()
+
+    def test_auto_sync_transfer_passthrough_colab_auth(self):
+        from labmon.colab_auto_sync import AutoSync
+        host = SimpleNamespace(
+            colab_bin="colab", colab_config="/c.json", colab_auth="adc", pool_id="colab:alpha",
+            runner=None, stop_ev=SimpleNamespace(is_set=lambda: False), reconciled=True,
+            sharing=SimpleNamespace(runtime=(self.provider, dict(pool_root="labmon_pool", quota_project="",
+                                    users_id=self.host.sharing.users_id, root_folder_id=self.host.sharing.folder_id,
+                                    identity="id")), report={}),
+        )
+        engine = AutoSync(host)
+        self.addCleanup(engine.pool.shutdown)
+        job = dict(self.job, deadline=time.monotonic() + 120, drive_stage="preparing")
+        engine.current[self.name] = job
+        with patch.object(DS.DriveV3Client, "_request_json", return_value={"user": {"permissionId": "id"}}), \
+                patch.object(CD, "drive_identity", return_value="id"), \
+                patch.object(CD, "run_remote_drive_action", return_value={"ok": True}) as m_run:
+            engine._transfer(job, "prepare")
+        self.assertEqual(m_run.call_args.kwargs["colab_auth"], "adc")

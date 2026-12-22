@@ -36,7 +36,7 @@ _last: dict[tuple[str, str], float] = {}
 _SECRET_ENV_KEYS = ("LABMON_TOKEN", "LABMON_AGENT_TOKEN", "LABMON_COLAB_HOST_TOKEN")
 _MESSAGES = {
     "session_cap": "账号并发会话已满", "capacity": "当前档位无卡", "limited": "请求限流", "ineligible": "机型不可用或订阅资格不足",
-    "auth": "Google 登录已失效，请在本机重新运行 colab login",
+    "auth": "Google 登录已失效，请在本机重新运行 colab usage",
     "offline": "本机网络离线", "transient": "网络瞬态抖动", "timeout": "操作超时", "reclaimed": "会话已回收或不存在",
     "stop_identity": "停卡实例或启动身份不匹配", "stop_endpoint": "停卡端点不匹配",
     "stop_pending": "孤立会话仍有操作待核对", "stop_recovered": "连接已恢复，取消离线停卡",
@@ -426,7 +426,7 @@ def probe_colab_cli_version(
         if resolved is None:
             return None, None
         exe = str(resolved)
-    argv = [exe, "--version"]
+    argv = [exe, "version"]
     try:
         rc, out, err = transport(argv, timeout) if use_real_env else runner(argv, timeout, None)
     except (OSError, subprocess.SubprocessError):
@@ -598,6 +598,7 @@ def classify_error(detail: str, *, command: str = "", http_code: object = None, 
     kind = error_kind.strip().lower()
     if code == "429" or kind in ("limited", "rate_limit", "rate_limit_429"):
         return "limited"
+    # 兼容匹配旧版/历史 google-colab-cli 的 colab login 报错文本
     auth = re.search(r"not authenticated|please run [`'\"]?colab login|invalid_grant|oauth.{0,40}expired|authentication required", s)
     if command == "sessions":
         if auth or kind == "auth" or code in ("401", "403"):
@@ -775,14 +776,34 @@ def process_env(env: dict[str, str] | None = None, *, deadline: float | None = N
     return result
 
 
+def _split_global_opts(argv: Sequence[str]) -> tuple[str, str]:
+    """跳过子命令前的全局带值选项（--config / --auth），返回 (config, subcommand)。"""
+    config = ""
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("--config", "--auth") and i + 1 < len(argv):
+            if tok == "--config":
+                config = argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--config="):
+            config = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok.startswith("--auth="):
+            i += 1
+            continue
+        return config, tok
+    return config, ""
+
+
 def _subcommand(argv: Sequence[str]) -> str:
-    if len(argv) >= 4 and argv[1] == "--config":
-        return argv[3]
-    return argv[1] if len(argv) >= 2 else ""
+    return _split_global_opts(argv)[1]
 
 
 def _session(argv: Sequence[str]) -> tuple[str, str]:
-    config = argv[2] if len(argv) >= 3 and argv[1] == "--config" else ""
+    config = _split_global_opts(argv)[0]
     return (config, argv[argv.index("-s") + 1] if "-s" in argv else "")
 
 

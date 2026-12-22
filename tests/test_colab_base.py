@@ -479,14 +479,14 @@ class ReleaseTest(MediumTest):
         q = {"env": "env"}
         self.assertEqual(worker._queue_attempt_id(q, {"attempt_id": "old"}), "old")
         self.assertEqual(worker._queue_attempt_id(q, {}), "new")
-        # T22: PeriodicSync 透传 colab_config
-        seen: list[str | None] = []
-        with mock.patch.object(EP, "sync_colab_usage", side_effect=lambda **kw: seen.append(kw.get("colab_config")) or 0):
+        # T22: PeriodicSync 透传 colab_config 与 colab_auth
+        seen: list[tuple[str | None, str | None]] = []
+        with mock.patch.object(EP, "sync_colab_usage", side_effect=lambda **kw: seen.append((kw.get("colab_config"), kw.get("colab_auth"))) or 0):
             now = [100.0]
-            ps = EP.PeriodicSync("colab", colab_config="/tmp/custom.json", every=10.0, clock=lambda: now[0])
+            ps = EP.PeriodicSync("colab", colab_config="/tmp/custom.json", colab_auth="adc", every=10.0, clock=lambda: now[0])
             now[0] = 111.0
             self.assertTrue(ps.tick())
-            self.assertEqual(seen, ["/tmp/custom.json"])
+            self.assertEqual(seen, [("/tmp/custom.json", "adc")])
 
     def test_sqlite_same_batch_drift_collision_and_5tuple_replace(self):
         t = 1800004000.0

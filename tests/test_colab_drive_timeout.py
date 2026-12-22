@@ -114,7 +114,7 @@ class DriveBudget(SmallTest):
             access_token="tok-valid-1", expires_at=3200, scope="https://www.googleapis.com/auth/drive"))
         config = dict(self.payload, quota_project="", root_folder_id=self.payload["pool_folder_id"],
                       identity=hashlib.sha256(b"owner").hexdigest())
-        host = SimpleNamespace(colab_config=None, colab_bin="colab", pool_id=job["pool_id"], reconciled=True,
+        host = SimpleNamespace(colab_config=None, colab_auth=None, colab_bin="colab", pool_id=job["pool_id"], reconciled=True,
                                runner=runner, state=Mock(), stop_ev=Mock(),
                                sharing=SimpleNamespace(runtime=(provider, config)))
         host.stop_ev.is_set.return_value = False

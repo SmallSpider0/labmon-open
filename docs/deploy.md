@@ -466,7 +466,7 @@ python -m labmon.labmon_agent install --url 'https://<看板地址>' --host '<�
 
 ## Colab 池供给侧本机常驻守护（`labmon colab host`）
 
-为保持 Google OAuth 凭据（`colab login` 与本机 Google Drive OAuth）绝不离开池主本机，Colab 池采用**池主本机常驻守护 + 出站 HTTPS 长轮询**模式（无需暴露公网端口，支持内网/公网多看板入口自动切主）：
+为保持 Google OAuth 凭据（`colab usage` 与本机 Google Drive OAuth）绝不离开池主本机，Colab 池采用**池主本机常驻守护 + 出站 HTTPS 长轮询**模式（无需暴露公网端口，支持内网/公网多看板入口自动切主）：
 
 1. **颁发并保存受限供给侧令牌（仅池主，文件仅当前用户可读）**：
    ```bash
@@ -478,12 +478,14 @@ python -m labmon.labmon_agent install --url 'https://<看板地址>' --host '<�
    labmon colab host install --pool colab:<你的账号> \
      [--url https://内网看板 --url https://公网看板] \
      [--pool-root labmon_pool] \
+     [--colab-auth oauth2|adc] \
      [--offline-stop-s 1500]
    ```
    - **macOS**：写入 `~/Library/LaunchAgents/com.labmon.colab-host.<slug>.plist`，直接运行守护进程（不再永久外包 `caffeinate -s`）；守护内部仅在存在活跃托管会话或在途动作期间按需拉起 `/usr/bin/caffeinate -i -s -w <守护PID>`，确认无活跃卡后立即回收；安装重载 `launchctl bootstrap` 遇 exit 5/EIO 短暂竞态自动按 0.25/0.5/1/2 秒重试并核对已加载；守护按 5 秒缓存动态刷新系统代理并将看板入口并入 `NO_PROXY`；日志在 `~/Library/Logs/labmon-colab-host-<slug>.log`。
    - **Linux / WSL**：写入 `~/.config/systemd/user/labmon-colab-host-<slug>.service`（开机自启需开启 `loginctl enable-linger`）；日志在 `<状态根>/colab-host-<slug>.log`。
    - **原生 Windows** 使用当前用户的 `pythonw.exe` 和 `schtasks` 注册 `labmon-colab-host-<slug>`，立即启动，以后在该用户登录时无窗口自启。重复安装会停止本池旧任务并替换配置。启动器和日志在 `~/.local/state/labmon/colab_host/<slug>.pyw` 与同目录的 `<slug>.log`。若登录环境找不到 Colab，请在安装时传 `--colab-bin` 绝对路径。
    - 看板安装版支持[空闲自动升级与旧服务迁移](colab-pool.md)。
+   - **仅配 ADC 时**：安装或前台运行时追加 `--colab-auth adc`（透传给 `colab --auth adc` 并写入 launchd / systemd / Windows 服务启动参数，重启后自动保留；未传时走上游默认）。
    - **半断网止损参数**：`--offline-stop-s`（默认 `1500` 秒，即 25 分钟，`run` 与 `install` 均支持）控制看板连续不可达且 Google 仍可达时，本机守护进入自主止损的等待阈值（空闲且结果安全立即停卡，运行中任务等待完成或满 3600 秒硬上限进入结果保护）；本机彻底离线后由 VM 独立看门狗（`colab_vm_guard.py`）接力兜底释放。
    - **Drive 授权与参数边界**：`google-colab-cli` 只负责 Colab 算力运行时，Google Drive 全部能力（池目录共享/撤权、远端 VM 全自动三段同步与池空间摘要）统一走纯 Python `labmon colab drive-login`（两级桌面 OAuth Client ID：优先本机 `~/.config/labmon/drive_oauth_client.json`，缺失则自动拉取管理员在看板 `#/colab` 配置的团队桌面 OAuth 客户端，个人 `refresh_token` 仅以 `0600` 保存在 `~/.config/labmon/drive_oauth.json`，绝不上传看板、绝不下发 VM）+ `labmon colab drive-setup --pool colab:<你的账号>` 一步到位；`--pool-root` 指定共享池 Drive 根目录（默认 `labmon_pool`）。若旧端需手动兼容收尾保护，也可在看板 `#/colab` 本池「编辑」→「高级策略」勾选「切单/释卡前要求确认 Google Drive 同步完成」（或调用 `POST /api/colab/pools/colab:<你的账号>/config` 传入 `{"require_drive_sync": true}`）；仅应急补传时使用 `labmon colab drive push-out`（统一池租约 `LABMON_OUT_DIR` 是与 `work/` 平级的 `out/` 而非默认 `<base-dir>/output`，须显式传 `--out-dir <租约out目录>`、`--log <日志路径>`、`--ckpt-dir <租约ckpt目录>`、`--run-id <instance_id>` 与 `--attempt-id <attempt_id>`）。
    - 托管命令仅传 `--token-file` 路径。令牌文件在 POSIX 使用 `0600`，Windows 用 `icacls` 限当前用户访问，任务 XML 和启动器均不含令牌。

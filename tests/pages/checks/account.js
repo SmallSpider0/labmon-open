@@ -2076,7 +2076,7 @@ function registerAccountActions(ctx) {
       "colab.md",
       "google-colab-cli >= 0.8.0",
       "升级前征得我同意",
-      "colab login",
+      "colab usage",
       "labmon colab drive-login",
       "labmon colab drive-setup --pool colab:alice --pool-root labmon_pool --json",
       "labmon colab host token --pool colab:alice --save",
@@ -2128,7 +2128,7 @@ function registerAccountActions(ctx) {
     ok(!memReady.includes("https://board.example"), "cliReady=true 时成员提示词应省略看板地址");
     ok(!memReady.includes("PIP_CACHE_DIR"), "venv/PIP_CACHE_DIR 细节应收回 colab.md");
     ok(!memReady.includes("无需 Google 账号"), "成员提示词绝不可再含过时「无需 Google 账号」说法");
-    for (const leak of ["colab host token", "colab host install", "colab host status", "colab login", "lmcp_", "Bearer "]) {
+    for (const leak of ["colab host token", "colab host install", "colab host status", "colab login", "colab usage", "lmcp_", "Bearer "]) {
       ok(!memReady.includes(leak), "colab_member 成员提示词绝不可透出池主供给端或凭据步骤：" + leak);
     }
     const memMissingLan = run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "colab_member", poolId: "colab:boss", member: "amy", cliReady: false})');

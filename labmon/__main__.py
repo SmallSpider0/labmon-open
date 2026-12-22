@@ -1285,6 +1285,8 @@ def cmd_colab(argv: list[str]) -> int:
     sp = sub.add_parser("sync", help="调用本机 `colab usage` 解析剩余 CU / 消耗速率 / 活跃数并同步到看板")
     sp.add_argument("--colab-bin", default=None, help="指定 google-colab-cli 可执行文件路径（默认按 PATH → ~/.local/bin/colab 查找）")
     sp.add_argument("--colab-config", default=None, help="指定 google-colab-cli 配置文件路径（透传给 `colab --config`）")
+    sp.add_argument("--colab-auth", type=CR.normalize_colab_auth, default=None, metavar="{oauth2,adc}",
+                    help="指定 google-colab-cli 认证方式（oauth2 或 adc，透传给 `colab --auth <MODE>`）")
     sp.add_argument("--dry-run", action="store_true", help="仅打印解析结果，不向看板推送")
     sp.add_argument("--scan-drive", action="store_true", help="强制触发一次 Google Drive 占用分布脱敏扫描（忽略 64 MiB 变动与冷却门槛）")
     sp.add_argument("--pool-root", default=None, help="可选：共享池 Drive 根目录，沿用本次文件列表附带按人 + 共用资产空间汇总")
@@ -1296,6 +1298,8 @@ def cmd_colab(argv: list[str]) -> int:
     subp.add_argument("--clear", action="store_true", help="清除月度订阅配置，回退原批次账/手动到期日模式")
     dcp = sub.add_parser("drive-cleanup", help="在本机经纯 Python Drive v3 清空 Google Drive 回收站并同步最新额度（看板不存个人凭据）")
     dcp.add_argument("--colab-bin", default=None, help="指定 google-colab-cli 可执行文件路径（清空后自动同步用）")
+    dcp.add_argument("--colab-auth", type=CR.normalize_colab_auth, default=None, metavar="{oauth2,adc}",
+                     help="指定 google-colab-cli 认证方式（oauth2 或 adc，清空后自动同步用）")
     cp = sub.add_parser("cleanup", help="清理已结束（已释放或已离线）的临时主机看板记录，保留 30 天用量历史")
     cp.add_argument("host_id", nargs="?", default=None, help="要清理的临时主机标识（省略时需指定 --project 或 --all）")
     cp.add_argument("--project", default=None, help="仅清理指定项目下已结束的临时主机")
@@ -1319,19 +1323,19 @@ def cmd_colab(argv: list[str]) -> int:
     if a.sub == "sync":
         members = [m.strip() for m in (a.pool_members or "").split(",") if m.strip()] if a.pool_members else None
         return EP.sync_colab_usage(
-            colab_bin=a.colab_bin, colab_config=a.colab_config, dry_run=a.dry_run,
+            colab_bin=a.colab_bin, colab_config=a.colab_config, colab_auth=a.colab_auth, dry_run=a.dry_run,
             scan_drive=a.scan_drive,
             pool_root=a.pool_root, pool_members=members,
         )
     if a.sub == "subscription":
         return EP.colab_subscription_cli(grant_day=a.grant_day, monthly_cu=a.monthly_cu, start_date=a.start_date, clear=a.clear)
     if a.sub == "drive-cleanup":
-        return EP.drive_cleanup_cli(colab_bin=a.colab_bin)
+        return EP.drive_cleanup_cli(colab_bin=a.colab_bin, colab_auth=a.colab_auth)
     if a.sub == "keepalive":
         return CL.keepalive_cli(pid=a.pid, project=a.project, host_id=a.host_id, every=a.every, max_fails=a.max_fails,
-                                colab_bin=a.colab_bin, colab_config=a.colab_config, server=a.server)
+                                colab_bin=a.colab_bin, colab_config=a.colab_config, colab_auth=a.colab_auth, server=a.server)
     if a.sub == "stop":
-        return CL.stop_cli(colab_bin=a.colab_bin, colab_config=a.colab_config, server=a.server,
+        return CL.stop_cli(colab_bin=a.colab_bin, colab_config=a.colab_config, colab_auth=a.colab_auth, server=a.server,
                            host_id=a.host_id, instance_id=a.instance_id)
     if a.sub == "cleanup":
         return EP.cleanup_cli(host_id=a.host_id, project=a.project, all_ended=a.all_ended,
@@ -1357,6 +1361,7 @@ def cmd_colab(argv: list[str]) -> int:
             phase=a.phase,
             colab_bin=a.colab_bin,
             colab_config=a.colab_config,
+            colab_auth=a.colab_auth,
             server=a.server,
             stop_vm=a.stop_vm,
             probe_timeout=a.probe_timeout,
