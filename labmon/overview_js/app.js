@@ -685,9 +685,11 @@ document.addEventListener("click", e => {
   if (e.target.closest?.("[data-tlidle]")) { ST.set("tlIdle", !ST.get("tlIdle", true)); if (POP?.k === "menu:home-tasks-disp") popClose(); return render(false); }
   const tp = e.target.closest?.("[data-tlpool]");
   if (tp) { TL_POOL = tp.dataset.tlpool || ""; render(false); if (PENDING) drawTimeline(); return; }
+  const tf = e.target.closest?.("[data-tl-far-mode]");
+  if (tf) { TL_FAR = tf.dataset.tlFarMode === "detail" ? "detail" : "agg"; drawTimeline(); return; }
   const tlf = e.target.closest?.("#tllegend [data-tlf], [data-tlf]");
   if (tlf) return tlToggleFocus(tlf.dataset.tlf || "");
-  if (TL_FOCUS.locked && !e.target.closest?.("#tllegend, #tlbar, #tlctl, #tlkey, .popw, #htip, [data-tlidle], [data-tlpool], [data-hact]")) {
+  if (TL_FOCUS.locked && !e.target.closest?.("#tllegend, #tlbar, #tlctl, #tlkey, .popw, #htip, [data-tlidle], [data-tlpool], [data-tl-far-mode], [data-hact]")) {
     tlClearFocus();
   }
   const phTab = e.target.closest?.("[data-ph-tab]");
@@ -1373,7 +1375,7 @@ async function collectNow(fresh) {
     return;
   }
   return triggerAsyncCollect(fresh, () => render(false), signal => {
-    OCC_FULL.errGen = null; OCC_PLAN.errGen = null; DISK_DET.errGen = null;
+    TIMELINE_STORE.error.fullGen = null; TIMELINE_STORE.error.planGen = null; DISK_DET.errGen = null;
     for (const v of Object.values(POOL_Q_MORE)) { v.err = null; v.syncErrGen = null; }
     for (const v of Object.values(HSER)) v.errGen = null;
     for (const v of Object.values(PSER)) v.errGen = null;

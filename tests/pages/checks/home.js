@@ -1426,7 +1426,7 @@ module.exports = function register(ctx) {
     await flushTimers();
     const occCalls2 = calls.filter(([u]) => u === "api/overview/occ.json?days=7");
     ok(occCalls2.length === 2 && occCalls2[1][1] === '"occ-v1"', "新 generated 应携 ETag 校验 7 天 occ：" + JSON.stringify(occCalls2));
-    ok(run(C, "OCC_FULL.gen === D.generated"), "304 后 OCC_FULL.gen 应推进至最新 D.generated");
+    ok(run(C, "TIMELINE_STORE.history.gen === D.generated"), "304 后 TIMELINE_STORE.history.gen 应推进至最新 D.generated");
     run(C, "drawTimeline()");
     await flushTimers();
     ok(calls.filter(([u]) => u === "api/overview/occ.json?days=7").length === 2, "已同步的 generated 不应重复请求 occ");
@@ -3323,10 +3323,10 @@ module.exports = function register(ctx) {
       const src = occSource();
       const rng = tlRange();
       drawTimeline();
-      return {ok: !!src && rng.t1 > rng.t0, hasInflight: OCC_PLAN.inflightH > 0 || OCC_PLAN.gen === D.generated};
+      return {ok: !!src && rng.t1 > rng.t0, hasInflight: TIMELINE_STORE.inFlight.planH > 0 || TIMELINE_STORE.forecast.gen === D.generated};
     })()`);
     ok(p1Res.ok, "跨代次未拖动近景模式调用 occSource/tlRange/drawTimeline 绝不得发生 RangeError 栈溢出");
-    await run(C, `OCC_PLAN.prom || Promise.resolve()`);
+    await run(C, `TIMELINE_STORE.inFlight.planProm || Promise.resolve()`);
     const p1Fresh = run(C, `occOf("srv-a").some(x => x.n === "far_g_" + D.generated)`);
     ok(p1Fresh, "跨代次刷新后应异步拉回并替换最新代次的未来推演分段");
 
@@ -3385,7 +3385,7 @@ module.exports = function register(ctx) {
       gen: occDisplayedGen(),
     })`);
 
-    const resetOccMock = C => run(C, `occClearPlanState({bumpReq: true}); OCC_FULL.req++; OCC_FULL.inflight = 0; OCC_FULL.prom = null;`);
+    const resetOccMock = C => run(C, `tlStoreResetPlan({bumpReq: true}); TIMELINE_STORE.inFlight.fullReq++; TIMELINE_STORE.inFlight.fullDays = 0; TIMELINE_STORE.inFlight.fullProm = null;`);
 
     // 1) 首屏 generated=1000（job_x 在 host-a）+ 首段 plan_only 返回 generated=1015（job_x 在 host-b）：
     //    在整窗重拉返回前保留 1000 旧视窗且绝不双份，重拉成功后原子切至 1015（job_x 仅在 host-b）
@@ -3409,7 +3409,7 @@ module.exports = function register(ctx) {
         return new Promise(res => { globalThis.__RESOLVE_FULL = res; });
       };
       TL.cfg.set("tl", "day"); TL.v = null; render(true);
-      globalThis.__P1 = OCC_PLAN.prom || loadOverviewOccPlan(36);
+      globalThis.__P1 = TIMELINE_STORE.inFlight.planProm || loadOverviewOccPlan(36);
     `);
     await new Promise(r => setTimeout(r, 0));
     await new Promise(r => setTimeout(r, 0));
@@ -3450,7 +3450,7 @@ module.exports = function register(ctx) {
       };
       TL.cfg.set("tl", "day"); TL.v = null; render(true);
     `);
-    await run(C2, `OCC_PLAN.prom || loadOverviewOccPlan(36, {force: true})`);
+    await run(C2, `TIMELINE_STORE.inFlight.planProm || loadOverviewOccPlan(36, {force: true})`);
     const fail2 = countJobX(C2);
     ok(fail2.a === 1 && fail2.b === 0 && fail2.cov === 12,
       "重拉失败须完整保留旧视窗 1000 且不推进覆盖范围：" + JSON.stringify(fail2));
@@ -3477,7 +3477,7 @@ module.exports = function register(ctx) {
       };
       TL.cfg.set("tl", "day"); TL.v = null; render(true);
     `);
-    await run(C3, `OCC_PLAN.prom || loadOverviewOccPlan(36, {force: true})`);
+    await run(C3, `TIMELINE_STORE.inFlight.planProm || loadOverviewOccPlan(36, {force: true})`);
     run(C3, `occSource()`);
     run(C3, `globalThis.__FAIL = true; D = ${JSON.stringify(mkSnap(1060, "host-b"))};`);
     await run(C3, `loadOverviewOccPlan(36, {force: true})`);
@@ -3515,13 +3515,13 @@ module.exports = function register(ctx) {
       };
       TL.cfg.set("tl", "day"); TL.v = null; render(true);
     `);
-    await run(C4, `OCC_PLAN.prom || loadOverviewOccPlan(36, {force: true})`);
+    await run(C4, `TIMELINE_STORE.inFlight.planProm || loadOverviewOccPlan(36, {force: true})`);
     run(C4, `globalThis.__MODE = "empty304"`);
     await run(C4, `loadOverviewOccPlan(84, {force: true})`);
-    ok(run(C4, `OCC_PLAN.untilH === 36`), "异常空 304 不得提前推进 untilH");
+    ok(run(C4, `TIMELINE_STORE.forecast.untilH === 36`), "异常空 304 不得提前推进 untilH");
     run(C4, `globalThis.__MODE = "nogen"`);
     await run(C4, `loadOverviewOccPlan(84, {force: true})`);
-    ok(run(C4, `OCC_PLAN.untilH === 36 && OCC_PLAN.chunks.length === 1`), "缺 generated 的分段响应不得拼接或推进 untilH");
+    ok(run(C4, `TIMELINE_STORE.forecast.untilH === 36 && TIMELINE_STORE.forecast.chunks.length === 1`), "缺 generated 的分段响应不得拼接或推进 untilH");
     run(C4, `globalThis.__MODE = "drift"`);
     await run(C4, `loadOverviewOccPlan(84, {force: true})`);
     const end4 = countJobX(C4);
@@ -3541,12 +3541,12 @@ module.exports = function register(ctx) {
       };
       TL.cfg.set("tl", "day"); TL.v = null; render(true);
     `);
-    await run(C5, `OCC_PLAN.prom || loadOverviewOccPlan(36, {force: true})`);
+    await run(C5, `TIMELINE_STORE.inFlight.planProm || loadOverviewOccPlan(36, {force: true})`);
     ok(run(C5, `globalThis.__CALLS.some(u => u.includes("days=2")) && occOf("host-a").some(x => x.n === "gap_fixed")`),
       "分段起点存在 15s 缺口时须整窗重拉填平缺口");
     run(C5, `etagFetch = async () => ({notModified: false, body: {occ: {"host-b": [{p: "proj-a", n: "old_bad", t0: 990 + 2 * 3600, t1: 990 + 3 * 3600, g: [0], st: "plan"}]}, days: 2, generated: 990, plan_more: false}});`);
     await run(C5, `loadOverviewOcc(2, {force: true})`);
-    ok(run(C5, `OCC_FULL.dataGen === 1000 && !occOf("host-b").some(x => x.n === "old_bad")`),
+    ok(run(C5, `TIMELINE_STORE.history.dataGen === 1000 && !occOf("host-b").some(x => x.n === "old_bad")`),
       "服务端回退至更老代次 990 时绝不得覆写已持有的 1000 快照");
   });
 
@@ -4069,21 +4069,21 @@ module.exports = function register(ctx) {
     ok(!utips.includes("在跑（暂无预计结束） · 暂按历史估计释放"), "匿名缺 t1 的 rough 不得暗示已有估计释放时刻");
     has(utips, "暂不推演结束，画到现在", "准备阶段应保留 ph 且不被 est_kind 覆盖");
     ok(!el(U, "tlmeta").innerHTML.includes("srv-b"), "普通成员视角不得泄露无权主机 srv-b 摘要");
-    // OCC_FULL / OCC_PLAN 透传与切换快照/用户时清理旧摘要
-    run(U, `OCC_FULL.occ = {"srv-a": []}; OCC_FULL.meta = {"srv-a": {plan_t: ${TNow - 2400}, reuse: "budget"}}; OCC_FULL.dataGen = ${TNow}; OCC_FULL.metaOwner = "u:alice"; drawTimeline();`);
-    has(el(U, "tlmeta").innerHTML, "推演超时，沿用旧计划", "OCC_FULL 同代次同用户应透传 occ_meta");
+    // TIMELINE_STORE fullMeta / planMeta 透传与切换快照/用户时清理旧摘要
+    run(U, `TIMELINE_STORE.fullOcc = {"srv-a": []}; TIMELINE_STORE.fullMeta = {"srv-a": {plan_t: ${TNow - 2400}, reuse: "budget"}}; TIMELINE_STORE.history.dataGen = ${TNow}; TIMELINE_STORE.metaOwner = "u:alice"; drawTimeline();`);
+    has(el(U, "tlmeta").innerHTML, "推演超时，沿用旧计划", "TIMELINE_STORE 同代次同用户应透传 occ_meta");
     run(U, `D = {...D, generated: ${TNow + 60}, occ_meta: undefined}; drawTimeline();`);
     ok(!el(U, "tlmeta").innerHTML.includes("推演超时"), "快照 generated 推进后不得沿用旧 occ_meta");
     run(U, `D = {...D, generated: ${TNow}}; ME = {...ME, name: "bob"}; drawTimeline();`);
     ok(!el(U, "tlmeta").innerHTML.includes("推演超时"), "切换用户后不得沿用前一用户的 occ_meta");
-    // OCC_PLAN 同代次拉取保留 occ_meta
+    // TIMELINE_STORE 流式拉取保留 occ_meta
     const TP = clone(T);
     TP.occ_days = 2; TP.occ_plan_more = true; TP.occ_plan_until = TNow + 12 * 3600; TP.occ_meta = undefined;
     const CP = accCtx(TP, ADMIN_ME, "#/");
     run(CP, `etagFetch = async () => ({notModified: false, body: {occ: {}, occ_meta: {"srv-b": {plan_t: ${TNow - 300}, reuse: "budget"}}, generated: D.generated, plan_only: true, plan_from: D.generated + 12 * 3600, plan_until: D.generated + 36 * 3600, plan_more: false}});`);
     await run(CP, `loadOverviewOccPlan(36)`);
     page(CP, "#/");
-    has(el(CP, "tlmeta").innerHTML, "推演超时，沿用旧计划", "OCC_PLAN 流式拉取应保留同代次 occ_meta");
+    has(el(CP, "tlmeta").innerHTML, "推演超时，沿用旧计划", "TIMELINE_STORE 流式拉取应保留同代次 occ_meta");
     // 旧快照缺 est_kind / occ_meta 时零报错、零额外占位与图例
     const Old = clone(OV);
     delete Old.occ_meta;
@@ -4116,5 +4116,115 @@ module.exports = function register(ctx) {
     has(tl, 'data-est-kind="overrun"', "overrun 渲染应无回归");
     has(tl, 'data-est-kind="rough"', "rough 渲染应无回归");
     has(tl, 'data-tl-gap="par_limited"', "par_limited 渲染应无回归");
+  });
+  t("home", "#1625 TimelineStore 分层增量复用、plan_version 原子替换、单次 GPU 索引与远景 12h+ 分级聚合", async () => {
+    // 1) TimelineStore：已完成历史按稳定键/uid 增量复用对象引用、运行态独立刷新、GPU 1 未变行复用缓存
+    const S1 = clone(OV);
+    const t0 = S1.generated;
+    S1.occ_days = 2; S1.occ_plan_until = t0 + 12 * H; S1.occ_plan_more = true; S1.occ_meta = {plan_version: "pv-1"};
+    S1.occ = {
+      "srv-a": [
+        {uid: "hist-1", p: "proj-a", n: "done_u1", lane: "l1", t0: t0 - 7200, t1: t0 - 3600, g: [0], st: "done"},
+        {uid: "run-1", p: "proj-a", n: "run_g0", lane: "l1", t0: t0 - 1200, t1: t0 + 1800, g: [0], st: "run"},
+        {uid: "run-2", p: "proj-b", n: "run_g1", lane: "l2", t0: t0 - 900, t1: t0 + 2400, g: [1], st: "run"},
+      ],
+    };
+    const C = accCtx(S1, ADMIN_ME, "#/");
+    page(C, "#/");
+    const reuse = run(C, `(() => {
+      const hRef1 = occOf("srv-a").find(x => x.uid === "hist-1");
+      const r1 = occRows(occOf("srv-a"), "srv-a");
+      const g1Arr1 = r1.card(1).xs;
+      const rev1 = TIMELINE_STORE.revision;
+      // 模拟轮询：返回全新数组和对象，hist-1 与 run-2 不变，仅 run-1 更新 ETA
+      const next = {
+        ...D,
+        occ: {
+          "srv-a": [
+            {uid: "hist-1", p: "proj-a", n: "done_u1", lane: "l1", t0: D.generated - 7200, t1: D.generated - 3600, g: [0], st: "done"},
+            {uid: "run-1", p: "proj-a", n: "run_g0", lane: "l1", t0: D.generated - 1200, t1: D.generated + 2100, g: [0], st: "run"},
+            {uid: "run-2", p: "proj-b", n: "run_g1", lane: "l2", t0: D.generated - 900, t1: D.generated + 2400, g: [1], st: "run"},
+          ],
+        },
+      };
+      D = next;
+      const hRef2 = occOf("srv-a").find(x => x.uid === "hist-1");
+      const run1 = occOf("srv-a").find(x => x.uid === "run-1");
+      const r2 = occRows(occOf("srv-a"), "srv-a");
+      const g1Arr2 = r2.card(1).xs;
+      const prevVis = TIMELINE_STORE.visibilityVersion;
+      ME = {...ME, name: "bob", admin: false, own: []};
+      tlStoreSyncOwner();
+      return {
+        sameHist: hRef1 === hRef2,
+        runUpdated: run1.t1 === D.generated + 2100,
+        sameG1Row: g1Arr1 === g1Arr2,
+        revBumped: TIMELINE_STORE.revision > rev1,
+        visBumped: TIMELINE_STORE.visibilityVersion > prevVis,
+        cleared: TIMELINE_STORE.history.byKey.size === 0,
+      };
+    })()`);
+    ok(reuse.sameHist, "相同 uid 已完成历史应增量复用对象引用");
+    ok(reuse.runUpdated, "运行中任务应随实时快照刷新");
+    ok(reuse.sameG1Row, "未变化的 GPU 1 行应直接复用行缓存对象");
+    ok(reuse.revBumped && reuse.visBumped && reuse.cleared, `revision 与切换用户 visibilityVersion 清理异常：${JSON.stringify(reuse)}`);
+
+    // 2) plan_version 漂移禁止跨版本拼接并触发全量原子替换
+    const CV = accCtx(clone(S1), ADMIN_ME, "#/");
+    run(CV, `
+      globalThis.__VCALLS = [];
+      etagFetch = async url => {
+        globalThis.__VCALLS.push(url);
+        if (url.includes("plan_only=1&plan_from_h=12")) {
+          return {notModified: false, body: {occ: {"srv-a": [{p: "proj-a", n: "v1_far", t0: D.generated + 14 * 3600, t1: D.generated + 16 * 3600, g: [0], st: "plan"}]}, occ_meta: {plan_version: "pv-1"}, generated: D.generated, plan_only: true, plan_from: D.generated + 12 * 3600, plan_until: D.generated + 36 * 3600, plan_more: true}};
+        }
+        if (url.includes("plan_only=1&plan_from_h=36")) {
+          return {notModified: false, body: {occ: {"srv-a": [{p: "proj-a", n: "v2_only", t0: D.generated + 40 * 3600, t1: D.generated + 42 * 3600, g: [0], st: "plan"}]}, occ_meta: {plan_version: "pv-2"}, generated: D.generated, plan_only: true, plan_from: D.generated + 36 * 3600, plan_until: D.generated + 84 * 3600, plan_more: false}};
+        }
+        return {notModified: false, body: {occ: {"srv-a": [{p: "proj-a", n: "v2_full", t0: D.generated + 14 * 3600, t1: D.generated + 16 * 3600, g: [0], st: "plan"}]}, occ_meta: {plan_version: "pv-2"}, days: 2, generated: D.generated, plan_more: false}};
+      };
+    `);
+    await run(CV, `loadOverviewOccPlan(36)`);
+    ok(run(CV, `TIMELINE_STORE.forecast.planVersion === "pv-1" && occOf("srv-a").some(x => x.n === "v1_far")`), "pv-1 分段应正常载入");
+    await run(CV, `loadOverviewOccPlan(84)`);
+    const vRes = run(CV, `({
+      calls: globalThis.__VCALLS,
+      names: occOf("srv-a").map(x => x.n),
+      pVer: TIMELINE_STORE.forecast.planVersion,
+    })`);
+    ok(vRes.calls.some(u => u.includes("days=2")) && vRes.pVer === "pv-2" && vRes.names.includes("v2_full") && !vRes.names.includes("v1_far"),
+      `plan_version 漂移须整窗原子替换且禁混拼 pv-1/pv-2：${JSON.stringify(vRes)}`);
+
+    // 3) 远景 > 12h 默认聚合与一键展开明细（复用含远景任务的 overview_timeline_trust）
+    const T = clone(ctx.J("overview_timeline_trust.json"));
+    const CF = accCtx(T, ADMIN_ME, "#/");
+    page(CF, "#/");
+    run(CF, `TL.cfg.set("tl", "week"); TL.v = null; drawTimeline();`);
+    const ctlAgg = el(CF, "tlctl").innerHTML;
+    const svgAgg = el(CF, "tlbox").innerHTML;
+    const keyAgg = el(CF, "tlkey").innerHTML;
+    has(ctlAgg, 'class="seg tl-far-seg"', "存在 >12h 预测时 #tlctl 应展示远景聚合切换分段");
+    has(ctlAgg, 'data-tl-far-mode="agg"', "切换控件应含远景聚合项");
+    has(ctlAgg, 'data-tl-far-mode="detail"', "切换控件应含展开明细项");
+    has(svgAgg, 'data-tl-far="1"', "默认应将 >12h 未来预测渲染为远景聚合占位块");
+    ok(!svgAgg.includes("far_alpha_1"), "默认聚合态不应把远景任务画成单条具体落卡");
+    has(svgAgg, "data-tlks=", "多项目远景聚合块应带 data-tlks 支持图例聚焦");
+    has(tips(svgAgg), "仅供参考", "远景聚合块悬停应包含不确定性提示");
+    has(keyAgg, "远景聚合", "视野含远景聚合块时图例应出现「远景聚合」");
+    // 切换展开明细后恢复逐条预测条
+    clickOn(CF, "[data-tl-far-mode]", {tlFarMode: "detail"});
+    const svgDet = el(CF, "tlbox").innerHTML;
+    has(svgDet, "far_alpha_1", "切到展开明细后应恢复具体远景预测条");
+    ok(!svgDet.includes('data-tl-far="1"'), "展开明细态不应再渲染远景聚合占位块");
+    // 英文模式文案验证并切回聚合
+    run(CF, `ME = {...ME, lang: "en", resolved_lang: "en"}; TL_FAR = "agg"; drawTimeline();`);
+    has(el(CF, "tlctl").innerHTML, "Far grouped", "英文模式应显示 Far grouped");
+    has(el(CF, "tlctl").innerHTML, "Show jobs", "英文模式应显示 Show jobs");
+    // 无 >12h 预测时隐藏远景切换控件
+    const TNoFar = clone(OV);
+    TNoFar.occ = {"srv-a": [{p: "proj-a", n: "near_only", t0: TNoFar.generated + 600, t1: TNoFar.generated + 3600, g: [0], st: "plan"}]};
+    const CN = accCtx(TNoFar, ADMIN_ME, "#/");
+    page(CN, "#/");
+    ok(!el(CN, "tlctl").innerHTML.includes("data-tl-far-mode"), "无 >12h 未来预测时不应展示远景切换控件");
   });
 };

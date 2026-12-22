@@ -2762,7 +2762,7 @@ function _parentPersonColor(s) {
 function _ensurePersonFallbackCache() {
   const dRef = typeof D !== "undefined" ? D : null;
   const evRef = typeof EV !== "undefined" ? EV : null;
-  const occRef = typeof OCC_FULL !== "undefined" ? OCC_FULL?.occ || null : null;
+  const occRef = typeof TIMELINE_STORE !== "undefined" ? TIMELINE_STORE?.fullOcc || null : null;
   const pcRef = dRef?.person_colors || null;
   const dkRef = dRef?.disk?.colors || null;
   if (_PERSON_FB_CACHE.d === dRef && _PERSON_FB_CACHE.ev === evRef && _PERSON_FB_CACHE.occ === occRef
@@ -2785,7 +2785,7 @@ function _ensurePersonFallbackCache() {
     }
   };
   addExisting(pcRef);
-  if (typeof OCC_FULL !== "undefined") addExisting(OCC_FULL?.person_colors);
+  if (typeof TIMELINE_STORE !== "undefined") addExisting(TIMELINE_STORE?.fullColors || TIMELINE_STORE?.person_colors);
   addExisting(evRef?.person_colors);
   addExisting(dkRef);
   if (dRef && typeof dRef === "object") {
@@ -2881,8 +2881,14 @@ function knownPersonColor(name) {
   const s = typeof name === "string" ? name.trim() : String(name || "").trim();
   if (!s) return null;
   if (typeof D !== "undefined" && D?.person_colors?.[s]) return D.person_colors[s];
-  if (typeof OCC_FULL !== "undefined" && OCC_FULL?.person_colors?.[s]) return OCC_FULL.person_colors[s];
-  if (typeof OCC_PLAN !== "undefined" && OCC_PLAN?.person_colors?.[s]) return OCC_PLAN.person_colors[s];
+  if (typeof TIMELINE_STORE !== "undefined") {
+    const fc = TIMELINE_STORE?.fullColors;
+    if (fc?.[s]) return fc[s];
+    const pc = TIMELINE_STORE?.forecast?.person_colors;
+    if (pc?.[s]) return pc[s];
+    const sc = TIMELINE_STORE?.person_colors;
+    if (sc?.[s]) return sc[s];
+  }
   if (typeof EV !== "undefined" && EV?.person_colors?.[s]) return EV.person_colors[s];
   const pCol = _parentPersonColor(s);
   if (pCol) return pCol;
@@ -2974,19 +2980,83 @@ function behindDesc(pos, projNameFn = null) {
   }
   return until != null ? t("common.occ_behind_until", {who, ts: tsHM(until)}) : who;
 }
-function tlPack(items) {
-  const ends = [], now = TL?.cfg?.now?.() ?? D?.generated ?? 0;
+/**
+ * 稳定分道（#143、#1624、#1625）：向后兼容 tlPack(items) 返回道数并写入 x.k。
+ * 可选传入 {prevTracks, outTracks, keyOf, stickyMax}：优先将相同稳定 key 的任务放回上一版视觉分道
+ * （无时间冲突即复用原道），仅冲突或新增任务分配新道，并把本轮映射写入 outTracks 供下轮复用。
+ * @param {any[]} items
+ * @param {{prevTracks?: Map<string, number> | Record<string, number> | null; outTracks?: Map<string, number> | null; keyOf?: (x: any) => string; stickyMax?: number}} [opts]
+ * @returns {number}
+ */
+function tlPack(items, opts = {}) {
+  const now = TL?.cfg?.now?.() ?? D?.generated ?? 0;
+  const keyFn = typeof opts?.keyOf === "function"
+    ? opts.keyOf
+    : x => String(x?.key ?? x?.id ?? x?.name ?? x?.n ?? "");
   const spans = new Map(items.map(x => [x, tlTaskRange(x, now)]));
   const t0Of = x => spans.get(x)?.t0 ?? 0;
   const t1Of = x => spans.get(x)?.t1 ?? occEnd(x, now);
-  const ord = [...items].sort((a, b) => (t0Of(a) - t0Of(b)) || (t1Of(a) - t1Of(b)) || String(a.key ?? a.id ?? a.name ?? a.n ?? "").localeCompare(String(b.key ?? b.id ?? b.name ?? b.n ?? "")));
+  const ord = [...items].sort((a, b) => (t0Of(a) - t0Of(b)) || (t1Of(a) - t1Of(b)) || keyFn(a).localeCompare(keyFn(b)));
+  // 为同 key 的重复项追加出现序号，避免无 uid 匿名任务彼此争抢同一个首选分道
+  const keySeen = new Map();
+  const keys = new Map();
   for (const x of ord) {
-    const t0 = t0Of(x), t1 = t1Of(x);
-    let k = ends.findIndex(e => e <= t0 + 1);
-    if (k < 0) { k = ends.length; ends.push(0); }
-    ends[k] = t1; x.k = k;
+    const base = keyFn(x);
+    const seq = keySeen.get(base) || 0;
+    keySeen.set(base, seq + 1);
+    keys.set(x, seq === 0 ? base : `${base}\0#${seq}`);
   }
-  return Math.max(1, ends.length);
+  const prev = opts?.prevTracks || null;
+  const prevGet = prev
+    ? (prev instanceof Map ? k => prev.get(k) : k => Object.prototype.hasOwnProperty.call(prev, k) ? prev[k] : undefined)
+    : null;
+  const stickyMax = typeof opts?.stickyMax === "number" && Number.isFinite(opts.stickyMax) && opts.stickyMax > 0
+    ? Math.floor(opts.stickyMax)
+    : 10;
+  /** @type {Array<Array<[number, number]>>} */
+  const tracks = [];
+  const fits = (k, t0, t1) => {
+    const ivs = tracks[k];
+    if (!ivs) return true;
+    for (let i = 0; i < ivs.length; i++) {
+      if (ivs[i][1] > t0 + 1 && t1 > ivs[i][0] + 1) return false;
+    }
+    return true;
+  };
+  const place = (k, t0, t1) => {
+    while (tracks.length <= k) tracks.push([]);
+    tracks[k].push([t0, t1]);
+  };
+  const placed = new Set();
+  if (prevGet) {
+    for (const x of ord) {
+      const pk = prevGet(keys.get(x));
+      if (typeof pk !== "number" || !Number.isInteger(pk) || pk < 0 || pk >= stickyMax) continue;
+      const t0 = t0Of(x), t1 = t1Of(x);
+      if (fits(pk, t0, t1)) {
+        place(pk, t0, t1);
+        x.k = pk;
+        placed.add(x);
+      }
+    }
+  }
+  for (const x of ord) {
+    if (placed.has(x)) continue;
+    const t0 = t0Of(x), t1 = t1Of(x);
+    let k = -1;
+    for (let i = 0; i < tracks.length; i++) {
+      if (fits(i, t0, t1)) { k = i; break; }
+    }
+    if (k < 0) k = tracks.length;
+    place(k, t0, t1);
+    x.k = k;
+  }
+  const out = opts?.outTracks;
+  if (out instanceof Map) {
+    out.clear();
+    for (const x of ord) out.set(keys.get(x), x.k);
+  }
+  return Math.max(1, tracks.length);
 }
 // 单行道数与行高布局（#178、#1624）：totalN 是全量分道数；cap 是该行上限（不超过整行高度 maxH 按 minStep 放得下的道数）。
 // 1..hi 道用舒适步长（base + step*(n-1)，封顶 softH）；超 hi 道压细到 minStep（如 9px/12px），总高封顶 maxH。totalN > cap 时 over=true，多出来的在最后一道经 tlOverflow 聚合，不叠在同一位置

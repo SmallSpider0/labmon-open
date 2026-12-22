@@ -2854,6 +2854,94 @@ function registerProjectPushBanner1479(ctx) {
   });
 }
 
+function registerProjectP22Attribution1625(ctx) {
+  const {ok, t, has, clone, H, PJ, EVN, pjCtx, run} = ctx;
+  t("project", "#1625 三层事件归因纯函数、buildGapVisualPlan、两层缓存与粘性 parPack", () => {
+    const base = clone(PJ);
+    const now = base.generated;
+    const A = pjCtx(base, EVN);
+    const pureRes = run(A, `(() => {
+      const t0 = ${now - 7200}, tMid = ${now - 3600}, t1 = ${now};
+      // ① 主机事件区间纯函数：软截止与硬停摆分离
+      const hb = buildHostEventBands({
+        events: [{t: t0, kind: "override", act: "add", okind: "deadline", target: "maint-1", at: tMid, until: t1, msg: "维护截止"}],
+        host: {id: "h1", label: "h1"},
+        spans: [[t0 - 100, t1 + 100]],
+        now: t1,
+      });
+      // ② 消费机可用性纯函数：参与窗口与单机主机名语义
+      const hbMap = new Map([["h1", hb]]);
+      const hMap = new Map([["h1", {id: "h1", label: "node-1"}]]);
+      const avSoft = computeConsumerAvailability({
+        lane: {shared: "p1", consumer_spans: {h1: [t0, t1]}},
+        hosts: ["h1"],
+        getHostBands: id => hbMap.get(id),
+        a: t0, b: t1, hostById: hMap, kindSet: SOFT_LIMIT_K, soft: true,
+      });
+      const avHard = computeConsumerAvailability({
+        lane: {shared: "p1", consumer_spans: {h1: [t0, t1]}},
+        hosts: ["h1"],
+        getHostBands: id => hbMap.get(id),
+        a: t0, b: t1, hostById: hMap, kindSet: POOL_OUTAGE_K, soft: false,
+      });
+      // ③ 车道阻塞解释 + 分段计划：g.now 后端权威优先 & 软截止段内等待事件优先
+      const curWhy = explainLaneGap({
+        lane: {id: "l1", host: "h1", waiting: "等显存", managed: true},
+        a: t0, b: t1, nowFlag: true, hostBands: hb, histOutages: avHard.segments,
+      });
+      const gapObj = {
+        a: t0, b: t1, now: false,
+        why: [
+          {k: "deadline_soft", p: 5.2, soft: true, t0, t1: tMid, short: "维护软截止", text: "软截止"},
+          {k: "deadline", p: 4, t0: tMid, t1, short: "维护截止", text: "硬截止"},
+          {p: 5, t: t0 + 600, first: t0 + 300, short: "等待：显存不够", text: "显存不够"},
+        ],
+      };
+      const plan = buildGapVisualPlan(gapObj);
+      return {
+        softIv: hb.iv.filter(x => x.k === "deadline_soft").length,
+        hardIv: hb.iv.filter(x => x.k === "deadline").length,
+        avSoft: avSoft.segments.length,
+        avHard: avHard.segments.length,
+        avHardShort: avHard.segments[0]?.short || "",
+        curTop: curWhy[0]?.k,
+        segLabels: plan.segments.filter(s => s.item).map(s => s.label),
+      };
+    })()`);
+    ok(pureRes.softIv === 1 && pureRes.hardIv === 1, `① 软硬截止须分离：${JSON.stringify(pureRes)}`);
+    ok(pureRes.avSoft === 1 && pureRes.avHard === 1 && pureRes.avHardShort.includes("h1"), `② 单消费机可用性语义错误：${JSON.stringify(pureRes)}`);
+    ok(pureRes.curTop === "cur_wait", `③ g.now 应优先后端权威 waiting：${JSON.stringify(pureRes)}`);
+    ok(pureRes.segLabels[0] === "等待：显存不够" && pureRes.segLabels[1] === "维护截止",
+      `③ 软截止段内应优先非区间等待事件、硬停摆段保持硬截止：${JSON.stringify(pureRes)}`);
+
+    // 两层缓存验证：平移缩放仅重算视口层（vpRev 增、dataRev 不变）；改 EV 或换 D 才增 dataRev
+    run(A, "drawTimeline()");
+    const s0 = run(A, "tlGetCacheStats()");
+    run(A, `TL.v = {a: ${-4 * H}, b: ${4 * H}}; drawTimeline()`);
+    const s1 = run(A, "tlGetCacheStats()");
+    ok(s1.dataRev === s0.dataRev && s1.dataHits > s0.dataHits, `平移缩放不得重算数据层：s0=${JSON.stringify(s0)} s1=${JSON.stringify(s1)}`);
+    ok(s1.vpRev > s0.vpRev, `平移缩放应重算视口层：s0=${JSON.stringify(s0)} s1=${JSON.stringify(s1)}`);
+    run(A, "drawTimeline()");
+    const s2 = run(A, "tlGetCacheStats()");
+    ok(s2.dataRev === s1.dataRev && s2.vpRev === s1.vpRev, `相同数据与视口应双层命中：s1=${JSON.stringify(s1)} s2=${JSON.stringify(s2)}`);
+    run(A, `EV.events["${base.hosts[0].id}"] = [...(EV.events["${base.hosts[0].id}"] || []), {t: ${now - 600}, kind: "override", act: "add", okind: "drain", msg: "x"}]; drawTimeline()`);
+    const s3 = run(A, "tlGetCacheStats()");
+    ok(s3.dataRev > s2.dataRev, `EV 变更必须失效数据层：s2=${JSON.stringify(s2)} s3=${JSON.stringify(s3)}`);
+
+    // parPack 跨刷新粘性：新增早到任务不得挤走已有任务轨道
+    const stickyRes = run(A, `(() => {
+      const l = {id: "sticky_l", host: "${base.hosts[0].id}"};
+      const j1 = {id: "j1", lane: "sticky_l", host: l.host, status: "running", start_ts: ${now - 1000}, eta_ts: ${now + 1000}};
+      const p1 = parPack(l, [j1]);
+      D = {...D, generated: ${now + 1}};
+      const jEarly = {id: "j0", lane: "sticky_l", host: l.host, status: "done", start_ts: ${now - 2000}, end_ts: ${now - 500}};
+      const p2 = parPack(l, [jEarly, j1]);
+      return {k1: p1.k.get("sticky_l\\0j1"), k2: p2.k.get("sticky_l\\0j1"), kEarly: p2.k.get("sticky_l\\0j0")};
+    })()`);
+    ok(stickyRes.k1 === 0 && stickyRes.k2 === 0 && stickyRes.kEarly === 1, `parPack 跨刷新应保留 j1 原分道 0：${JSON.stringify(stickyRes)}`);
+  });
+}
+
 module.exports = function register(ctx) {
   P = undefined;
   registerProjectOverview(ctx);
@@ -2877,4 +2965,5 @@ module.exports = function register(ctx) {
   registerProjectMultiGpuAndDepBtn(ctx);
   registerProjectBottleneck920(ctx);
   registerProjectPushBanner1479(ctx);
+  registerProjectP22Attribution1625(ctx);
 };

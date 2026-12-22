@@ -1220,4 +1220,44 @@ module.exports = function register(ctx) {
     ok(gP.rowKey === "r" && gP.tracks === 2 && gP.byKeySize === 2 && gP.bars.every(b => b.showLabel && !b.cluster), "统一布局字段完整");
     ok(gP.bars[1].y - (gP.bars[0].y + gP.bars[0].h) - 1.5 >= 1.5 - 0.01, "统一布局多道净空应 >= 1.5px");
   });
+  t("timeline", "#1625 tlPack 视觉分道粘性：微扰与早到新任务不跳道、仅冲突新开道且向后兼容", () => {
+    const O = ovCtx(clone(OV), RR); page(O, "#/");
+    const res = run(O, `(() => {
+      const mk = (k, t0, t1, extra = {}) => ({key: k, t0, t1, st: "plan", ...extra});
+      // 向后兼容：不传 opts 时按起点贪心分道并返回数字道数
+      const plain = [mk("a", 100, 300), mk("b", 120, 280)];
+      const plainN = tlPack(plain);
+      const t1 = [mk("a", 100, 300), mk("b", 120, 280)];
+      const mem = new Map();
+      const n1 = tlPack(t1, {outTracks: mem});
+      // 早到新任务 n + 任务 b 轻微 ETA 扰动：a/b 须保原道 0/1，仅 n 落道 2
+      const t2 = [mk("n", 80, 150), mk("a", 100, 305), mk("b", 120, 290)];
+      const mem2 = new Map();
+      const n2 = tlPack(t2, {prevTracks: mem, outTracks: mem2});
+      // 冲突场景：d 原在道 0，但此时与先排定的 a(道 0) 冲突，b 已结束不挡道 1，仅 d 改落道 1，a/b 保持原道
+      const t3 = [mk("a", 100, 300), mk("b", 120, 180), mk("d", 200, 400)];
+      const prev3 = new Map([["a", 0], ["b", 1], ["d", 0]]);
+      const n3 = tlPack(t3, {prevTracks: prev3});
+      // 三重重叠冲突：e 与道 0/1 都冲突，仅 e 开新道 2，a/b 不跳
+      const t4 = [mk("a", 100, 300), mk("b", 120, 280), mk("e", 200, 400)];
+      const n4 = tlPack(t4, {prevTracks: new Map([["a", 0], ["b", 1], ["e", 0]])});
+      // 重复 key 匿名任务互不崩溃且不重叠
+      const dups = [mk("anon", 100, 200), mk("anon", 110, 210)];
+      const nd = tlPack(dups, {prevTracks: new Map([["anon", 0]])});
+      return {
+        plainN, plainK: plain.map(x => x.k),
+        n1, k1: Object.fromEntries(t1.map(x => [x.key, x.k])),
+        n2, k2: Object.fromEntries(t2.map(x => [x.key, x.k])), mem2Size: mem2.size,
+        n3, k3: Object.fromEntries(t3.map(x => [x.key, x.k])),
+        n4, k4: Object.fromEntries(t4.map(x => [x.key, x.k])),
+        nd, dupK: dups.map(x => x.k),
+      };
+    })()`);
+    ok(res.plainN === 2 && res.plainK[0] === 0 && res.plainK[1] === 1, `默认 tlPack 行为应不变：${JSON.stringify(res)}`);
+    ok(res.n1 === 2 && res.k1.a === 0 && res.k1.b === 1, `初始分道应为 a:0 b:1：${JSON.stringify(res)}`);
+    ok(res.n2 === 3 && res.k2.a === 0 && res.k2.b === 1 && res.k2.n === 2 && res.mem2Size === 3, `早到新任务与微扰时 a/b 必须保原道，n 落新道：${JSON.stringify(res)}`);
+    ok(res.n3 === 2 && res.k3.a === 0 && res.k3.b === 1 && res.k3.d === 1, `冲突时仅冲突任务 d 复用空闲道 1，a/b 不跳：${JSON.stringify(res)}`);
+    ok(res.n4 === 3 && res.k4.a === 0 && res.k4.b === 1 && res.k4.e === 2, `与道 0/1 均冲突时仅 e 新开道 2，a/b 不跳：${JSON.stringify(res)}`);
+    ok(res.nd === 2 && res.dupK[0] === 0 && res.dupK[1] === 1, `重复 key 应按出现序号错道：${JSON.stringify(res)}`);
+  });
 };
