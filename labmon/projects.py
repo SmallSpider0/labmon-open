@@ -554,6 +554,86 @@ def check_compute_target(pid: str, target: str, *, who: Actor | None = None, hos
     return None
 
 
+def _write_compute_change(
+    pid: str,
+    m: dict,
+    new_val: list[str] | None,
+    *,
+    msg: str,
+    tell_text: str,
+    src: str = "看板页面上",
+    t: float | None = None,
+) -> None:
+    """在持 HOSTS_LOCK 与 _reg_locked() 下写回 meta.json.compute、记 config 审计并通知实验会话（唯一写盘入口）。"""
+    nm = dict(m)
+    if new_val is None:
+        nm.pop("compute", None)
+    else:
+        nm["compute"] = new_val
+    save_json(root() / pid / "meta.json", nm)
+    log_events([{"kind": "config", "project": pid, "msg": msg}], t=t)
+    tell(pid, "compute", tell_text, t=t, src=src)
+
+
+def replace_compute_host(
+    old_id: str,
+    new_id: str,
+    *,
+    by: str = "自动抢卡",
+    reason: str = "跨池迁移",
+    t: float | None = None,
+) -> list[str]:
+    """自用受管机换机退役后，幂等将各在用项目显式 compute 列表中的 old_id 替换为 new_id。
+    跳过已归档项目（已停采且无活跃 wait 会话，保留归档冻结配置，避免无意义唤醒）与 compute 为 null/空的项目；
+    按首次出现保序去重，并经 _scope_actor / _actor_can_host 核实新机对项目归属人可见。"""
+    old_s, new_s = str(old_id or "").strip(), str(new_id or "").strip()
+    if not old_s or not new_s or old_s == new_s or _is_pool_ref(old_s) or _is_pool_ref(new_s):
+        return []
+    from . import lease as LS
+    from . import pool as PO
+    if not LS.primary():
+        return []
+    changed: list[str] = []
+    with HOSTS_LOCK, _reg_locked():
+        hs = active_hosts()
+        new_h = next((h for h in hs if isinstance(h, dict) and str(h.get("id") or "") == new_s and not h.get("returned")), None)
+        if new_h is None or CP.caps_of_entry(new_h).source == "ephemeral" or _is_direct_borrow(new_h):
+            return []
+        try:
+            pm = pools()
+        except ConfigError:
+            pm = {}
+        if PO.exclusive_pool(new_s, pm):
+            return []
+        for pid in project_ids():
+            if not (root() / pid / "meta.json").is_file():
+                continue
+            m = meta(pid)
+            raw_c = m.get("compute")
+            if not isinstance(raw_c, list) or not raw_c:
+                continue
+            old_list = compute(pid)
+            if not old_list or old_s not in old_list:
+                continue
+            if not _actor_can_host(new_h, _scope_actor(pid)):
+                continue
+            new_list: list[str] = []
+            seen: set[str] = set()
+            for item in old_list:
+                key = new_s if item == old_s else item
+                if key not in seen:
+                    seen.add(key)
+                    new_list.append(key)
+            msg = f"{by} 因{reason}自动将项目 {pid} 的可用算力中的 {old_s} 替换为 {new_s}"
+            tell_text = (
+                f"因{reason}，已自动将项目 {pid} 可用算力中的 {old_s} 替换为 {new_s}。"
+                f"请核对原主机 {old_s} 上中断的任务，并运行 labmon host list --project {pid} 确认新主机 {new_s} 后重新派单"
+            )
+            _write_compute_change(pid, m, new_list, msg=msg, tell_text=tell_text, src=by, t=t)
+            changed.append(pid)
+    return changed
+
+
 def set_compute(pid: str, items: list[str] | None, by: str, *, who: Actor | None = None, check_owner: _Check | None = None) -> str:
     """设置项目可用算力范围（POST /project/compute，#357）：
     items 为 None 表示切回「不限」（移除 meta.json 的 compute 键）；为 list[str] 表示显式范围（仅存静态主机 id 与 pool:<id>）。
@@ -568,7 +648,6 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who: Actor | None
     with HOSTS_LOCK, _reg_locked():
         if check_owner is not None:
             check_owner()
-        f = root() / pid / "meta.json"
         if not cfg_file(pid).is_file():
             raise ConfigError(f"看板上没有项目 {pid}")
         m = meta(pid)
@@ -680,13 +759,6 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who: Actor | None
         if old == new_val:
             return f"项目 {pid} 的可用算力范围没有改动"
 
-        nm = dict(m)
-        if new_val is None:
-            nm.pop("compute", None)
-        else:
-            nm["compute"] = new_val
-        save_json(f, nm)
-
         if new_val is None:
             summary = "不限（继承账号全部可用主机、共有算力池与命中本项目的借用机）"
         elif new_val:
@@ -694,10 +766,16 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who: Actor | None
         else:
             summary = "未勾选任何静态主机或算力池（仅自动关联命中本项目的借用机）"
         msg = f"{by} 更新了项目 {pid} 的可用算力范围：{summary}"
-        log_events([{"kind": "config", "project": pid, "msg": msg}])
-        tell(pid, "compute",
-             f"{msg}。后续排任务前请先运行 labmon host list --project {pid} 核对当前可用主机、算力池与借用机；"
-             f"已有登记不受影响，新登记超出范围的主机或算力池将被拒绝")
+        _write_compute_change(
+            pid,
+            m,
+            new_val,
+            msg=msg,
+            tell_text=(
+                f"{msg}。后续排任务前请先运行 labmon host list --project {pid} 核对当前可用主机、算力池与借用机；"
+                f"已有登记不受影响，新登记超出范围的主机或算力池将被拒绝"
+            ),
+        )
         return msg
 
 
