@@ -23,6 +23,7 @@ from .state import (
     cached_rows as _cached_rows,
     state_dir,
 )
+from .util import now as _now
 
 
 _Event = DB.JsonRow
@@ -970,10 +971,26 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
 
 
 TELL_KEEP_S = 7 * 86400
+_TELL_LOCK = threading.Lock()
+_LAST_TELL_MS = 0
+_LAST_TELL_FILE: Path | None = None
 
 
 def _tell_file() -> Path:
     return state_dir() / "tell.jsonl"
+
+
+def _next_tell_t(path: Path) -> float:
+    """为默认时间戳的 tell 生成进程内毫秒单调递增的 t，避免同毫秒连续写入撞 page:<what>:<project>:<ms> key。"""
+    global _LAST_TELL_FILE, _LAST_TELL_MS
+    now_ms = round(_now() * 1000)
+    with _TELL_LOCK:
+        # 切换 state_dir（如测试隔离目录）时重置起点，避免前序真实时间影响后续固定时钟测试。
+        last = _LAST_TELL_MS if path == _LAST_TELL_FILE else 0
+        ms = max(now_ms, last + 1)
+        _LAST_TELL_FILE = path
+        _LAST_TELL_MS = ms
+    return ms / 1000.0
 
 
 def tell(project: str, what: str, text: str, t: float | None = None, src: str = "看板页面上", *, quiet: bool | None = None) -> str:
@@ -982,23 +999,24 @@ def tell(project: str, what: str, text: str, t: float | None = None, src: str = 
     text 写做了什么、要接着用怎么办；quiet 为布尔值时透传给 wake（True 为纯信息通知、不打断 labmon wait，#1563）。
     返回落盘的那句（「<src> MM-DD HH:MM：text」；src 缺省「看板页面上」，看板升级时的迁移另写）。命令行做的一般不经这里（会话自己做的，或在终端里另有记录）；改借用约定例外（借不借由用户定、会话不知道，borrow._tell_retime 的 src 写命令行，#127）。"""
     from .config import fmt_time                  # config 在顶层 import 本模块（log_events），这里延迟 import 免得成环
-    t = time.time() if t is None else t
+    path = _tell_file()
+    t = _next_tell_t(path) if t is None else t
     msg = f"{src} {fmt_time(t)}：{text}"
     row: _Event = {"t": round(t, 3), "what": what, "project": project, "msg": msg}
     if quiet is not None:
         row["quiet"] = bool(quiet)
-    append_row(_tell_file(), row, TELL_KEEP_S, t)
+    append_row(path, row, TELL_KEEP_S, t)
     return msg
 
 
 def told(t: float | None = None) -> list[_Event]:
     """TELL_KEEP_S 内页面上的改动，给全局快照的 wake：{key "page:<what>:<项目>:<毫秒>", projects [项目], msg, quiet?}。
     不带 host：搬走、移除后那台可能已不在项目快照里，按主机定向会漏掉。"""
-    t = time.time() if t is None else t
+    t = _now() if t is None else t
     out: list[_Event] = []
     for r in _cached_rows(_tell_file()):
         if r.get("t") and t - r["t"] <= TELL_KEEP_S and r.get("project") and r.get("what"):
-            ev: _Event = {"key": f"page:{r['what']}:{r['project']}:{int(r['t'] * 1000)}", "projects": [r["project"]], "msg": r["msg"]}
+            ev: _Event = {"key": f"page:{r['what']}:{r['project']}:{int(round(r['t'] * 1000))}", "projects": [r["project"]], "msg": r["msg"]}
             if isinstance(r.get("quiet"), bool):
                 ev["quiet"] = r["quiet"]
             out.append(ev)
