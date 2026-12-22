@@ -2580,6 +2580,102 @@ worker_home = "/data/lab/labmon"
         self.assertEqual((by_st["stale_direct_job"]["host"], by_st["stale_direct_job"]["stale"], by_st["stale_direct_job"]["pool_rank"]),
                          ("h1", True, 1))
 
+    def _borrow_rank_ctx(self, now):
+        self._write_open_pool()
+        pm, mk_entry = self._queue_entry_builder(now)
+        sh_a = {"root": "/data/alice/pa", "jobs": "jobs/a.txt", "project": "pa", "pool": "a100", "par": 1, "empty": False, "take": True}
+        sh_b = {"root": "/data/bob/pb", "jobs": "jobs/b.txt", "project": "pb", "pool": "a100", "par": 1, "empty": False, "take": True}
+        regs = [{"host": "pool:a100", "queues": [
+            {"root": "/data/alice/pa", "jobs": "jobs/a.txt", "project": "pa", "shared": "a100"},
+            {"root": "/data/bob/pb", "jobs": "jobs/b.txt", "project": "pb", "shared": "a100"},
+        ]}]
+
+        def mk_st(t_val, scope, *, waiting=(), overrides=(), lists=(sh_a, sh_b)):
+            return {
+                "t": t_val, "info": {"gpus": [{"i": 0, "uuid": "G0"}]},
+                "shared_pools": ["a100"], "shared_scope": {"a100": scope},
+                "shared_lists": list(lists), "todo": [], "running": [], "external": [],
+                "gpu_procs": [], "waiting": list(waiting), "overrides": list(overrides),
+                "plan": {"t": t_val, "lanes": []},
+            }
+
+        return pm, mk_entry, regs, mk_st
+
+    def test_pool_borrow_early_report_does_not_jump_rank(self):
+        """#1596：池外借用代领机率先上报局部 pos.n=1 而正式池机慢半拍未上报时，不顶到全池 #1，也不伪造屏障/est_host。"""
+        now = 1_760_000_000.0
+        pm, mk_entry, regs, mk_st = self._borrow_rank_ctx(now)
+        w_p1 = {"kind": "queue", "project": "pb", "name": "pool_j1", "root": "/data/bob/pb", "queue": "jobs/b.txt",
+                "shared": "a100", "gpu_n": 1, "code": "vram", "why": "显存不够", "since": now - 300, "pos": {"n": 1, "barrier": False}}
+        w_p2 = {"kind": "queue", "project": "pb", "name": "pool_j2", "root": "/data/bob/pb", "queue": "jobs/b.txt",
+                "shared": "a100", "gpu_n": 1, "code": "vram", "why": "显存不够", "since": now - 200, "pos": {"n": 2, "barrier": False}}
+        w_brw = {"kind": "queue", "project": "pa", "name": "borrow_j1", "root": "/data/alice/pa", "queue": "jobs/a.txt",
+                 "shared": "a100", "gpu_n": 1, "code": "vram", "why": "借用机显存不够", "since": now - 10, "start": now + 60,
+                 "pos": {"n": 1, "barrier": True, "hold_host": "b_aid"}}
+        e_h1 = mk_entry("h1", mk_st(now, None, waiting=[w_p1, w_p2]))
+        e_h2 = mk_entry("h2", mk_st(now, None))
+        e_brw = mk_entry("b_aid", mk_st(now, ["pa"], waiting=[w_brw], lists=(w_brw,)))
+        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {}}):
+            res_early = P.tick([e_h1, e_h2, e_brw], regs, now, lan_ok=True, pool_map=pm)
+        items_early = res_early["pools"][0]["queue"]["items"]
+        self.assertEqual([x["name"] for x in items_early], ["pool_j1", "pool_j2", "borrow_j1"])
+        bj_early = items_early[2]
+        self.assertEqual((bj_early["pool_rank"], bj_early["pos"], bj_early["est_host"], bj_early["state"]), (3, None, None, "vram"))
+        # 正式池机刷新赶上后：以正式池机排位为准，顺位稳定在 #3，无屏障或 est_host 污染
+        w_pool_a = {**w_brw, "why": "正式机显存不够", "pos": {"n": 3, "barrier": False}}
+        e_h1_sync = mk_entry("h1", mk_st(now, None, waiting=[w_p1, w_p2, w_pool_a]))
+        snap_sync = {"hosts": [e_h1_sync, e_h2, e_brw], "regs": regs, "generated": now}
+        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {}}):
+            res_sync = P.tick([e_h1_sync, e_h2, e_brw], regs, now, lan_ok=True, pool_map=pm)
+        items_sync = res_sync["pools"][0]["queue"]["items"]
+        self.assertEqual([x["name"] for x in items_sync], ["pool_j1", "pool_j2", "borrow_j1"])
+        bj_sync = items_sync[2]
+        self.assertEqual((bj_sync["pool_rank"], bj_sync["pos"], bj_sync["est_host"], bj_sync["why"]),
+                         (3, {"n": 3, "barrier": False}, None, "正式机显存不够"))
+        self.assertEqual([x["name"] for x in P.pool_queue_all("a100", pm["a100"], snap_sync)], ["pool_j1", "pool_j2", "borrow_j1"])
+
+    def test_pool_borrow_does_not_override_member_tiers(self):
+        """#1596：正式池成员机处于无 pos（tier 1）、dep='wait'（tier 2）、pool_hold_other 或无屏障时，借用机不得压过正式成员机。"""
+        now = 1_760_000_000.0
+        pm, mk_entry, regs, mk_st = self._borrow_rank_ctx(now)
+        base_a = {"kind": "queue", "project": "pa", "root": "/data/alice/pa", "queue": "jobs/a.txt", "shared": "a100", "gpu_n": 1}
+        w_m1 = {**base_a, "name": "t1_job", "code": "vram", "why": "正式机等待", "since": now - 100, "pos": None}
+        w_b1 = {**base_a, "name": "t1_job", "code": "vram", "why": "借用机等待", "since": now - 50, "pos": {"n": 1, "barrier": False}}
+        w_m2 = {**base_a, "name": "t2_job", "dep": "wait", "why": "等待前置依赖", "since": now - 100, "pos": None}
+        w_b2 = {**base_a, "name": "t2_job", "code": "vram", "why": "借用机等待", "since": now - 50, "pos": {"n": 1, "barrier": False}}
+        w_m3 = {**base_a, "name": "t3_hold", "code": "pool_hold_other", "why": "由主机 h2 预约排空", "since": now - 100, "pos": {"n": 14, "barrier": False}}
+        w_b3 = {**base_a, "name": "t3_hold", "code": "vram", "why": "借用机等待", "since": now - 50, "pos": {"n": 1, "barrier": True, "hold_host": "b_aid"}}
+        e_h1 = mk_entry("h1", mk_st(now, None, waiting=[w_m1, w_m2, w_m3]))
+        e_h2 = mk_entry("h2", mk_st(now, None))
+        e_brw = mk_entry("b_aid", mk_st(now, ["pa"], waiting=[w_b1, w_b2, w_b3]))
+        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {}}):
+            res = P.tick([e_h1, e_h2, e_brw], regs, now, lan_ok=True, pool_map=pm)
+        by_n = {x["name"]: x for x in res["pools"][0]["queue"]["items"]}
+        self.assertEqual((by_n["t1_job"]["pos"], by_n["t1_job"]["why"]), (None, "正式机等待"))
+        self.assertEqual((by_n["t2_job"]["state"], by_n["t2_job"]["pos"]), ("dep", None))
+        self.assertEqual((by_n["t3_hold"]["pos"], by_n["t3_hold"]["est_host"], by_n["t3_hold"]["why"]),
+                         ({"n": 14, "barrier": False}, None, "由主机 h2 预约排空"))
+
+    def test_pool_borrow_fallback_when_no_active_member(self):
+        """#1596：全池无在线正式成员机或正式成员机全员 drain 时回退保留借用机排位；仍有任一非 drain 正式成员在线时不信借用机 pos。"""
+        now = 1_760_000_000.0
+        pm, mk_entry, regs, mk_st = self._borrow_rank_ctx(now)
+        w_brw = {"kind": "queue", "project": "pa", "name": "borrow_j1", "root": "/data/alice/pa", "queue": "jobs/a.txt",
+                 "shared": "a100", "gpu_n": 1, "code": "vram", "why": "借用机显存不够", "since": now - 10, "pos": {"n": 1, "barrier": False}}
+        e_brw = mk_entry("b_aid", mk_st(now, ["pa"], waiting=[w_brw]))
+        drain_ovr = [{"kind": "drain", "until": now + 3600}]
+        cases = (
+            ("all_offline", [mk_entry("h1", mk_st(now - 3600, None)), mk_entry("h2", mk_st(now - 3600, None)), e_brw], {"n": 1, "barrier": False}),
+            ("all_drain", [mk_entry("h1", mk_st(now, None, overrides=drain_ovr)), mk_entry("h2", mk_st(now, None, overrides=drain_ovr)), e_brw], {"n": 1, "barrier": False}),
+            ("one_active", [mk_entry("h1", mk_st(now, None, overrides=drain_ovr)), mk_entry("h2", mk_st(now, None)), e_brw], None),
+        )
+        for label, entries, want_pos in cases:
+            with self.subTest(label):
+                with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {}}):
+                    res = P.tick(entries, regs, now, lan_ok=True, pool_map=pm)
+                item = res["pools"][0]["queue"]["items"][0]
+                self.assertEqual((item["name"], item["pos"], item["pool_rank"]), ("borrow_j1", want_pos, 1))
+
 
 class SharedConsumerBase(PoolWeightsBase):
     """#875：项目事件和页面掉线归因共用 collect.build 生成的借用机快照。"""

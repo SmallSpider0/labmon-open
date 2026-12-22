@@ -1456,19 +1456,37 @@ def _pool_waiting(index: _PoolQueueIndex, by_host: _Hosts, ordered_consumers: _R
     return shared_cands, direct_items
 
 
+def _has_active_pool_member(index: _PoolQueueIndex, hviews: list[dict] | None, now: float | None) -> bool:
+    """是否存在至少一台在线、未归还、非 drain 且正在消费本池的正式成员机。"""
+    now_ts = float(now) if now is not None else util.now()
+    inactive = {
+        str(hv.get("id") or "")
+        for hv in (hviews or ())
+        if isinstance(hv, dict) and (hv.get("drain") or hv.get("returned"))
+    }
+    return any(
+        hid in index.pool_host_set and hid not in inactive and not _has_override(st, "drain", now_ts)
+        for hid, st in index.consumers
+    )
+
+
 def _shared_wait_item(index: _PoolQueueIndex, dk: _JobKey, cands: _Rows, plan_shared: _Plan,
-                      lane_stuck: _Stuck, _classify_gpu_nofit: _Classifier) -> dict:
+                      lane_stuck: _Stuck, _classify_gpu_nofit: _Classifier,
+                      *, has_active_member: bool = False) -> dict:
     p, pk, n = dk
 
-    def _cand_key(pair: tuple[str, dict]) -> tuple[int, int, int, int, int, int, float, str]:
+    def _cand_key(pair: tuple[str, dict]) -> tuple[int, int, int, int, int, int, int, float, str]:
         ch, cw = pair
+        tier = shared_wait_tier(cw)
+        is_mem = ch in index.pool_host_set
         pos = cw.get("pos") if isinstance(cw.get("pos"), dict) else None
         st_t = _num_or_none(cw.get("start"))
         return (
-            shared_wait_tier(cw),
+            0 if tier <= 2 else 1,
+            0 if is_mem else 1,
+            tier,
             0 if cw.get("code") != "pool_hold_other" else 1,
             0 if pos and pos.get("barrier") else 1,
-            0 if ch in index.pool_host_set else 1,
             0 if ch in index.fc_hosts else 1,
             pos.get("n", 10**9) if pos else 10**9,
             st_t if st_t is not None else 1e18,
@@ -1490,7 +1508,10 @@ def _shared_wait_item(index: _PoolQueueIndex, dk: _JobKey, cands: _Rows, plan_sh
         and (p, pk) in index.todo_held_seen
         and index._pool_lane_held(p, pk) is None
     )
-    pos_v = None if local_only_held else (dict(rep["pos"]) if isinstance(rep.get("pos"), dict) else None)
+    # 池外借用代领机不含 pool/pool_hosts 且常受 shared_scope 限制，其 pos 仅是单机局部排位；
+    # 池内仍有活跃正式成员机时丢弃借用机 pos，避免局部 #1 插队或伪造全池屏障/预约排空。
+    pos_untrusted = (rep_h not in index.pool_host_set) and has_active_member
+    pos_v = None if (local_only_held or pos_untrusted) else (dict(rep["pos"]) if isinstance(rep.get("pos"), dict) else None)
     est_host = pinfo.get("est_host")
     if not est_host and not local_only_held and rep.get("code") != "pool_hold_other":
         if (pos_v and pos_v.get("barrier")) or rep.get("code") in ("xhost_wait", "xgpu_wait"):
@@ -1664,8 +1685,8 @@ def _append_todo_jobs(index: _PoolQueueIndex, items: list[dict], seen_shared: se
 
 
 def _rank_pool_items(items: list[dict], *, limit: int | None = POOL_QUEUE_ITEMS_MAX) -> tuple[list[dict], int]:
-    # 6. 统一 4 档稳定排序：已排位（屏障优先 → pos.n）→ 积压有推演时刻 → 其余积压/等待 → 阻塞/异常/暂停
-    def _sort_key(x: dict) -> tuple[float, float, float, _Tie] | tuple[int, int, float, float, _Tie] | tuple[int, int, int, float, float, _Tie]:
+    # 6. 统一 4 档稳定排序：已排位（屏障优先 → pos.n）→ 有预计时刻的待认领项 → 其余等待/积压 → 阻塞/异常/暂停
+    def _sort_key(x: dict) -> tuple[float, float, float, float, _Tie] | tuple[int, int, float, float, _Tie] | tuple[int, int, int, float, float, _Tie]:
         stc = x.get("state") or "other"
         pos = x.get("pos") if isinstance(x.get("pos"), dict) else None
         st_t = x["start"] if isinstance(x.get("start"), (int, float)) else 1e18
@@ -1676,9 +1697,9 @@ def _rank_pool_items(items: list[dict], *, limit: int | None = POOL_QUEUE_ITEMS_
             return (3, _WAIT_BLOCKED_PRIO.get(stc, 9), sn_t, ord_v, tie)
         if pos is not None:
             return (0, 0 if pos.get("barrier") else 1, pos.get("n", 10**9), st_t, sn_t, tie)
-        if x.get("backlog") and st_t < 1e18:
-            return (1, st_t, ord_v, tie)
-        return (2, st_t, ord_v, tie)
+        if st_t < 1e18:
+            return (1, st_t, sn_t, ord_v, tie)
+        return (2, st_t, sn_t, ord_v, tie)
 
     items.sort(key=_sort_key)
     total_n = len(items)
@@ -1737,11 +1758,13 @@ def _collect_pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], re
     shared_cands, direct_items = _pool_waiting(index, by_host, ordered_consumers)
 
     # 每组共享等待项只保留一行，再依次补齐推演和待办中的积压。
+    has_active_member = _has_active_pool_member(index, hviews, now)
     items: list[dict] = []
     seen_shared: set[tuple[str, str, str]] = set()
     for dk, cands in shared_cands.items():
         seen_shared.add(dk)
-        items.append(_shared_wait_item(index, dk, cands, plan_shared, lane_stuck, classify))
+        items.append(_shared_wait_item(index, dk, cands, plan_shared, lane_stuck, classify,
+                                       has_active_member=has_active_member))
     _append_planned_jobs(index, items, seen_shared, plan_shared, lane_stuck, classify)
     _append_todo_jobs(index, items, seen_shared, ordered_consumers, lane_stuck, plan_seq)
     items.extend(direct_items)
