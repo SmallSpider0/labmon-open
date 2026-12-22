@@ -73,6 +73,9 @@ DEFAULT_FAIL_BACKOFF_BASE_S = 2.0
 DEFAULT_FAIL_BACKOFF_CAP_S = 30.0
 DELIVERY_PROBE_BACKOFF_S = (30.0, 60.0, 120.0, 300.0)
 AUTO_DELIVERY_SKIP_S = 120.0
+DEFAULT_STATS_BACKOFF_BASE_S = 60.0
+DEFAULT_STATS_BACKOFF_CAP_S = 900.0
+_ACK_BOARD_DOWN_CODES = frozenset({0, 409, 429, 502, 503, 504})
 MAX_COMPLETED_OPS = 200
 GPU_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items() if spec["type"] == "GPU")
 TPU_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items() if spec["type"] == "TPU")
@@ -874,6 +877,9 @@ class ColabHostDaemon:
         self._stats_wake = threading.Event()
         self._delivery_lock = threading.Lock()
         self._delivery_check_state: dict[str, tuple[tuple[Any, ...], int, float]] = {}
+        self._stats_force = False
+        self._stats_fail_streak = 0
+        self._stats_next_due = 0.0
         self._cli_version_info: dict[str, Any] | None = self.state.colab_cli()
         self._last_cli_version_check = 0.0
         self._pool_members: list[str] = [CLP.colab_pool_owner(self.pool_id) or ""]
@@ -1149,11 +1155,44 @@ class ColabHostDaemon:
             return self._update_cli_version(version=ver, latest=lat, checked=True)
         return self._cli_version_snapshot()
 
+    def _request_stats_refresh(self) -> None:
+        """标记强制异步刷新 usage 与 Drive 配额并清零失败退避，立即唤醒独立统计线程。"""
+        with self._stats_lock:
+            self._stats_force = True
+            self._stats_fail_streak = 0
+            self._stats_next_due = 0.0
+        self._stats_wake.set()
+
+    def _stats_due_unlocked(self, now: float) -> bool:
+        """判断统计采集是否到期（调用方须持 _stats_lock）。"""
+        if self._stats_force:
+            return True
+        if self._stats_next_due > 0.0:
+            return now >= self._stats_next_due
+        return self._last_usage_sync <= 0 or (now - self._last_usage_sync) >= self.usage_sync_s
+
+    def _stats_wait_timeout(self) -> float:
+        """计算 _stats_loop 下一轮等待时长：有强制刷新且已对账时立即执行，失败退避期内按剩余退避等待。"""
+        base_wake_s = max(1.0, min(self.usage_sync_s, 60.0))
+        with self._stats_lock:
+            if self.reconciled and self._stats_force:
+                return 0.0
+            if self._stats_next_due > 0.0:
+                rem = self._stats_next_due - self.clock()
+                if rem > 0.0:
+                    return min(DEFAULT_STATS_BACKOFF_CAP_S, max(0.05, rem))
+                return 0.0 if self.reconciled else base_wake_s
+        return base_wake_s
+
     def _refresh_usage_and_drive_cache(self, *, force: bool = False, usage_only: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """独立低频统计采集：采集 usage 与 Drive 池空间摘要写入缓存，绝不阻塞常规周期心跳线程（P1-N04/P2-01）。"""
         self._refresh_cli_version(force=False, allow_exec=not usage_only)
         now = self.clock()
-        due = force or self._last_usage_sync <= 0 or (now - self._last_usage_sync) >= self.usage_sync_s
+        with self._stats_lock:
+            is_force = force or (not usage_only and self._stats_force)
+            due = is_force or self._stats_due_unlocked(now)
+            if not usage_only and self._stats_force:
+                self._stats_force = False
         if due:
             usage, _err, _kind = read_colab_usage(
                 self.runner, self.colab_bin, colab_config=self.colab_config, colab_auth=self.colab_auth, wait=self.sleep,
@@ -1161,10 +1200,13 @@ class ColabHostDaemon:
             )
             usage_sampled_at = round(float(self.clock()), 3) if usage else None
             drive_sum: dict[str, Any] | None = None
+            drive_attempted = False
+            drive_ok = False
             runtime = self.sharing.runtime
             binding = runtime[1] if runtime else None
             eff_pool_root = self.pool_root or (binding and binding["pool_root"])
             if not usage_only and eff_pool_root and (self.drive_auth is not None or CD.has_local_drive_auth()):
+                drive_attempted = True
                 try:
                     with self._stats_lock:
                         members_snap = list(self._pool_members)
@@ -1189,8 +1231,11 @@ class ColabHostDaemon:
                                 if detail or fitted.get("scan") is None:
                                     quota["scan"] = detail or None
                                 drive_sum["_quota"] = quota
+                            drive_ok = True
                 except Exception:  # noqa: BLE001 — Drive 统计失败绝不阻断 CU 同步与守护主循环
                     pass
+            stats_ok = bool(usage) and (not drive_attempted or drive_ok)
+            backoff_log: tuple[int, float] | None = None
             with self._stats_lock:
                 if usage:
                     self._pending_usage = dict(usage)
@@ -1199,6 +1244,19 @@ class ColabHostDaemon:
                 if not usage_only:
                     self._pending_drive_summary = dict(drive_sum) if drive_sum else None
                     self._pending_drive_gen += 1
+                if stats_ok:
+                    self._stats_fail_streak = 0
+                    self._stats_next_due = 0.0
+                elif not self._stats_force:
+                    self._stats_fail_streak += 1
+                    delay = min(
+                        DEFAULT_STATS_BACKOFF_CAP_S,
+                        DEFAULT_STATS_BACKOFF_BASE_S * (2 ** min(self._stats_fail_streak - 1, 4)),
+                    )
+                    self._stats_next_due = self.clock() + delay
+                    backoff_log = (self._stats_fail_streak, delay)
+            if backoff_log is not None:
+                _host_log(f"统计刷新失败（streak={backoff_log[0]}），{backoff_log[1]:g}s 后重试")
         return self._read_cached_usage_and_drive()
 
     def _read_cached_usage_and_drive_with_gen(
@@ -1223,8 +1281,9 @@ class ColabHostDaemon:
         """兼容入口：force=True 同步刷新缓存，常规调用走缓存并在到期时异步唤醒统计线程。"""
         if force:
             return self._refresh_usage_and_drive_cache(force=True)
-        now = self.clock()
-        if self._last_usage_sync <= 0 or (now - self._last_usage_sync) >= self.usage_sync_s:
+        with self._stats_lock:
+            due = self._stats_due_unlocked(self.clock())
+        if due:
             self._stats_wake.set()
         return self._read_cached_usage_and_drive()
 
@@ -1274,9 +1333,11 @@ class ColabHostDaemon:
                 self.state.clear_pending_ack(op_id)
                 if code == 200:
                     sent += 1
-            else:
-                _host_log(f"回执补发失败（op={ack.get('op')} code={code}）")
+            elif code in _ACK_BOARD_DOWN_CODES:
+                _host_log(f"回执补发失败（op={ack.get('op')} op_id={op_id} code={code}），看板暂不可用，暂停本轮补发")
                 break
+            else:
+                _host_log(f"回执补发失败（op={ack.get('op')} op_id={op_id} code={code}），保留待重试并继续补发其余回执")
         return sent
 
     def _publish_next(self, job):
@@ -1323,9 +1384,8 @@ class ColabHostDaemon:
         if include_usage:
             self._refresh_usage_and_drive_cache(force=True, usage_only=reconciling)
         else:
-            now_u = self.clock()
             with self._stats_lock:
-                usage_due = self._last_usage_sync <= 0 or (now_u - self._last_usage_sync) >= self.usage_sync_s
+                usage_due = self._stats_due_unlocked(self.clock())
             if usage_due:
                 self._stats_wake.set()
         with self._hb_lock:
@@ -1655,12 +1715,13 @@ class ColabHostDaemon:
         # 有未命名会话时先送明确回执，再用原采样上报，避免本次操作被当作未决。
         if unnamed_session_count(sessions):
             return dict(res, _sample=(sessions, sid, sseq, obs_at))
-        # 分配成功后采集 usage 并立刻随心跳上报驱动池账本（P2-01）
+        # 分配成功后立即快发会话态心跳，并异步唤醒统计线程刷新 usage 与 Drive 配额（避免阻塞主轮询线程）
+        self._request_stats_refresh()
         self.send_heartbeat(
             sessions=sessions if ls_err is None else [],
             sessions_ok=(ls_err is None),
             sessions_error=ls_err,
-            include_usage=True,
+            include_usage=False,
             sample_id=sid,
             sample_seq=sseq,
             observed_at=obs_at,
@@ -2138,9 +2199,10 @@ class ColabHostDaemon:
             if unnamed_session_count(res.get("sessions") or []):
                 return dict(res, op_id=op_id, op="stop", host_id=hid, instance_id=iid,
                             _sample=(res["sessions"], sid, sseq, obs_at))
-            # 停卡确认后采集最新 usage 并立刻随心跳上报结算账本（采样时刻即时固化，P0-V03/P2-01）
+            # 停卡确认后立即快发会话态心跳，并异步唤醒统计线程刷新 usage 与 Drive 配额（避免阻塞主轮询线程）
+            self._request_stats_refresh()
             self.send_heartbeat(
-                sessions=res.get("sessions"), sessions_ok=True, include_usage=True,
+                sessions=res.get("sessions"), sessions_ok=True, include_usage=False,
                 sample_id=sid, sample_seq=sseq, observed_at=obs_at,
             )
         return {"op_id": op_id, "op": "stop", "host_id": hid, "instance_id": iid, **res}
@@ -2281,8 +2343,9 @@ class ColabHostDaemon:
         sample = ack.pop("_sample", None)
         self._deliver_ack(op_id, ack, record_completed=True)
         if sample:
+            self._request_stats_refresh()
             self.send_heartbeat(sessions=sample[0], sample_id=sample[1], sample_seq=sample[2],
-                                observed_at=sample[3], include_usage=True)
+                                observed_at=sample[3], include_usage=False)
         return ack
 
     def _keepalive_one(self, op_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -2574,9 +2637,10 @@ class ColabHostDaemon:
 
     def _stats_loop(self) -> None:
         """点 8（P1-N04）：独立后台低频统计线程，异步刷新 usage 与 Drive 空间缓存，绝不拖慢周期心跳。"""
-        wake_s = max(1.0, min(self.usage_sync_s, 60.0))
         while not self.stop_ev.is_set():
-            self._stats_wake.wait(timeout=wake_s)
+            wake_s = self._stats_wait_timeout()
+            if wake_s > 0.0:
+                self._stats_wake.wait(timeout=wake_s)
             self._stats_wake.clear()
             if self.stop_ev.is_set():
                 break

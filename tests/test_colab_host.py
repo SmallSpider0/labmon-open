@@ -1202,7 +1202,7 @@ class ColabHostRedteamRegressionTest(MediumTest):
         CLP.update_colab_grab_settings(pid, {"unfreeze": True}, who=alice, t=T0 + 12)
         self.assertFalse(CLP.get_pool_host_view(pid, who=alice, t=T0 + 12)["grab"]["lease_frozen"])
 
-        # P2-01 new 成功与 stop 确认后 usage 真正随心跳发给看板
+        # #1582：new 成功后立刻快发会话态心跳并异步唤醒统计线程（不阻塞主轮询线程），统计线程刷出 usage 后随下拍心跳送达看板
         hb_usages: list[dict] = []
         def fake_req(base, method, path, body, timeout):
             if path == "/api/colab/provider/heartbeat" and isinstance(body, dict) and body.get("usage"):
@@ -1223,6 +1223,10 @@ class ColabHostRedteamRegressionTest(MediumTest):
         )
         ack = d.handle_command({"op_id": "op-u1", "op": "new", "control_gen": 1, "payload": {"session_name": "labmon-pool-alice-u1", "accel": "T4"}})
         self.assertTrue(ack["ok"])
+        self.assertEqual(hb_usages, [])
+        self.assertTrue(d._stats_force and d._stats_wake.is_set())
+        d._refresh_usage_and_drive_cache(force=False)
+        self.assertEqual(d.send_heartbeat(include_usage=False)[0], 200)
         self.assertEqual(hb_usages[-1]["balance"], 77.5)
 
         # P2-06 持续 502 时 run_forever 走指数退避而非忙等
@@ -3821,3 +3825,208 @@ class ColabHostAuthPassthroughTest(MediumTest):
         self.assertEqual(m_cls.call_args.kwargs["colab_auth"], "adc")
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
             CH.host_cli(["install", "--pool", "colab:alice", "--colab-auth", "bad"])
+
+
+class ColabHostWeaknetPolishTest(SmallTest):
+    """Issue #1582：解耦开/关卡后慢统计阻塞、_stats_loop 指数退避与 _flush_pending_acks 解单条 500 队头阻塞。"""
+
+    def _make_daemon(self, tmp_path: Path, *, requester=None, runner=None, clock=None, drive_auth=None, pool_root: str | None = None) -> CH.ColabHostDaemon:
+        return CH.ColabHostDaemon(
+            pool_id="colab:alice",
+            urls=["https://board.local"],
+            token="lmcp_synthetic",
+            pool_root=pool_root,
+            drive_auth=drive_auth,
+            state_path=tmp_path / "state.json",
+            runner=runner or (lambda *_a: (0, "", "")),
+            requester=requester or (lambda *_a: (200, {"ok": True})),
+            clock=clock or (lambda: T0),
+            sleep=lambda _: None,
+        )
+
+    def test_exec_new_and_stop_do_not_block_on_slow_usage(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            hb_bodies: list[dict[str, Any]] = []
+            def req(_b: str, _m: str, path: str, body: dict[str, Any] | None, _to: float) -> tuple[int, dict[str, Any]]:
+                if path.endswith("/heartbeat"):
+                    hb_bodies.append(dict(body or {}))
+                return 200, {"ok": True}
+            def runner(argv: list[str], _to: float, _si: str | None, **_kw: Any) -> tuple[int, str, str]:
+                if "new" in argv:
+                    return 0, "[colab] Created session.\n", ""
+                if "stop" in argv:
+                    return 0, "[colab] Session terminated.\n", ""
+                if "sessions" in argv:
+                    if len(hb_bodies) == 0:
+                        return 0, "[labmon-pool-alice-a1] ep-1 | Hardware: T4 | Shape: STANDARD | Variant: GPU\n", ""
+                    return 0, EMPTY + "\n", ""
+                return 0, "", ""
+            d = self._make_daemon(Path(td), requester=req, runner=runner)
+            d.reconciled = True
+            d._stats_fail_streak = 3
+            d._stats_next_due = T0 + 240.0
+            with mock.patch.object(CC, "MIN_INTERVAL", 0), \
+                 mock.patch.object(CH, "read_colab_usage", side_effect=AssertionError("main thread must not read usage")), \
+                 mock.patch.object(EP, "read_drive_quota", side_effect=AssertionError("main thread must not read drive")):
+                ack_new = d._exec_new("new-1", {"session_name": "labmon-pool-alice-a1", "accel": "T4"}, 1)
+                self.assertTrue(ack_new["ok"])
+                self.assertTrue(d._stats_force and d._stats_wake.is_set())
+                self.assertEqual((d._stats_fail_streak, d._stats_next_due), (0, 0.0))
+                self.assertEqual(d._stats_wait_timeout(), 0.0)
+                d._stats_wake.clear()
+                d._stats_force = False
+                d._stats_fail_streak = 2
+                d._stats_next_due = T0 + 120.0
+                ack_stop = d._exec_stop("stop-1", {"session_name": "labmon-pool-alice-a1", "origin_op_id": "new-1"}, 2)
+                self.assertTrue(ack_stop["confirmed"])
+                self.assertTrue(d._stats_force and d._stats_wake.is_set())
+                self.assertEqual((d._stats_fail_streak, d._stats_next_due), (0, 0.0))
+            self.assertEqual(len(hb_bodies), 2)
+            self.assertTrue(all("usage" not in b for b in hb_bodies))
+
+    def test_handle_command_unnamed_sample_refreshes_stats_async(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            hb_bodies: list[dict[str, Any]] = []
+            def req(_b: str, _m: str, path: str, body: dict[str, Any] | None, _to: float) -> tuple[int, dict[str, Any]]:
+                if path.endswith("/heartbeat"):
+                    hb_bodies.append(dict(body or {}))
+                return 200, {"ok": True}
+            d = self._make_daemon(Path(td), requester=req)
+            d.reconciled = True
+            fake_ack = {"op_id": "op-u1", "op": "new", "ok": True, "_sample": ([], "s-1", 1, T0)}
+            with mock.patch.object(d, "_exec_new", return_value=fake_ack), \
+                 mock.patch.object(CH, "read_colab_usage", side_effect=AssertionError("must be async")), \
+                 mock.patch.object(EP, "read_drive_quota", side_effect=AssertionError("must be async")):
+                d.handle_command({"op_id": "op-u1", "op": "new", "payload": {"session_name": "labmon-pool-alice-x1"}})
+            self.assertTrue(d._stats_force and d._stats_wake.is_set())
+            self.assertEqual(len(hb_bodies), 1)
+            self.assertNotIn("usage", hb_bodies[0])
+
+    def test_stats_backoff_progression_and_reset(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            now = [T0]
+            calls = [0]
+            def fail_usage(*_a: Any, **_kw: Any) -> tuple[None, str, str]:
+                calls[0] += 1
+                return None, "timeout", "timeout"
+            d = self._make_daemon(Path(td), clock=lambda: now[0])
+            d.reconciled = True
+            delays: list[float] = []
+            with mock.patch.object(CH, "read_colab_usage", side_effect=fail_usage):
+                for _ in range(6):
+                    d._refresh_usage_and_drive_cache(force=False)
+                    delays.append(d._stats_next_due - now[0])
+                    self.assertEqual(d._stats_wait_timeout(), delays[-1])
+                    d._stats_wake.clear()
+                    self.assertEqual(d.send_heartbeat(sessions=[], include_usage=False)[0], 200)
+                    self.assertFalse(d._stats_wake.is_set())
+                    prev_calls = calls[0]
+                    d._refresh_usage_and_drive_cache(force=False)
+                    self.assertEqual(calls[0], prev_calls)
+                    now[0] = d._stats_next_due
+            self.assertEqual(delays, [60.0, 120.0, 240.0, 480.0, 900.0, 900.0])
+            d._request_stats_refresh()
+            self.assertEqual((d._stats_fail_streak, d._stats_next_due, d._stats_force), (0, 0.0, True))
+            self.assertEqual(d._stats_wait_timeout(), 0.0)
+            with mock.patch.object(CH, "read_colab_usage", return_value=({"balance": 12.0}, None, "ok")):
+                d._refresh_usage_and_drive_cache(force=False)
+            self.assertEqual((d._stats_fail_streak, d._stats_next_due, d._stats_force), (0, 0.0, False))
+            self.assertEqual(d._pending_usage, {"balance": 12.0})
+
+    def test_stats_backoff_on_drive_failure_and_concurrent_force(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            d = self._make_daemon(Path(td), pool_root="labmon-pool", drive_auth=mock.Mock())
+            with mock.patch.object(CH, "read_colab_usage", return_value=({"balance": 9.0}, None, "ok")), \
+                 mock.patch.object(EP, "read_drive_quota", side_effect=OSError("drive down")):
+                d._refresh_usage_and_drive_cache(force=True)
+            self.assertEqual(d._pending_usage, {"balance": 9.0})
+            self.assertEqual((d._stats_fail_streak, d._stats_next_due), (1, T0 + 60.0))
+
+            d._stats_fail_streak = 0
+            d._stats_next_due = 0.0
+            def slow_fail_then_force(*_a: Any, **_kw: Any) -> tuple[None, str, str]:
+                d._request_stats_refresh()
+                return None, "timeout", "timeout"
+            with mock.patch.object(CH, "read_colab_usage", side_effect=slow_fail_then_force):
+                d._refresh_usage_and_drive_cache(force=False, usage_only=True)
+            self.assertEqual((d._stats_fail_streak, d._stats_next_due, d._stats_force), (0, 0.0, True))
+
+    def test_drive_failure_retries_at_backoff_even_after_usage_saved(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            now = [T0]
+            usage_calls = [0]
+            drive_calls = [0]
+            def ok_usage(*_a: Any, **_kw: Any) -> tuple[dict[str, float], None, str]:
+                usage_calls[0] += 1
+                return {"balance": 9.0}, None, "ok"
+            def flaky_drive(*_a: Any, **_kw: Any) -> dict[str, Any]:
+                drive_calls[0] += 1
+                if drive_calls[0] == 1:
+                    raise OSError("drive down")
+                return {"total_gb": 100.0, "scan": {"pool_summary": {"shared": 10, "by_user": {}, "trash": 0}}}
+            d = self._make_daemon(
+                Path(td), pool_root="labmon-pool", drive_auth=mock.Mock(), clock=lambda: now[0],
+                requester=lambda *_a: (200, {"ok": True, "usage_saved": True, "drive_saved": True}),
+            )
+            d.reconciled = True
+            with mock.patch.object(CH, "read_colab_usage", side_effect=ok_usage), \
+                 mock.patch.object(EP, "read_drive_quota", side_effect=flaky_drive):
+                d._refresh_usage_and_drive_cache(force=False)
+                self.assertEqual((usage_calls[0], drive_calls[0], d._stats_next_due), (1, 1, T0 + 60.0))
+                self.assertEqual(d.send_heartbeat(sessions=[], include_usage=False)[0], 200)
+                self.assertEqual(d._last_usage_sync, T0)
+                now[0] = T0 + 30.0
+                d._stats_wake.clear()
+                self.assertEqual(d._stats_wait_timeout(), 30.0)
+                self.assertEqual(d.send_heartbeat(sessions=[], include_usage=False)[0], 200)
+                self.assertFalse(d._stats_wake.is_set())
+                d._refresh_usage_and_drive_cache(force=False)
+                self.assertEqual((usage_calls[0], drive_calls[0]), (1, 1))
+                now[0] = T0 + 60.0
+                self.assertEqual(d._stats_wait_timeout(), 0.0)
+                self.assertEqual(d.send_heartbeat(sessions=[], include_usage=False)[0], 200)
+                self.assertTrue(d._stats_wake.is_set())
+                d._refresh_usage_and_drive_cache(force=False)
+                self.assertEqual((usage_calls[0], drive_calls[0]), (2, 2))
+                self.assertEqual((d._stats_fail_streak, d._stats_next_due), (0, 0.0))
+                self.assertIsNotNone(d._pending_drive_summary)
+                self.assertEqual(d.send_heartbeat(sessions=[], include_usage=False)[0], 200)
+                now[0] = T0 + 120.0
+                d._refresh_usage_and_drive_cache(force=False)
+                self.assertEqual((usage_calls[0], drive_calls[0]), (2, 2))
+
+    def test_flush_pending_acks_skips_500_but_breaks_on_board_down(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            codes = {"op-1": 500, "op-2": 200, "op-3": 503, "op-4": 200}
+            seen: list[str] = []
+            def req(_b: str, _m: str, path: str, body: dict[str, Any] | None, _to: float) -> tuple[int, dict[str, Any]]:
+                if path == "/api/colab/provider/ack":
+                    op_id = str((body or {}).get("op_id") or "")
+                    seen.append(op_id)
+                    return codes[op_id], {}
+                raise AssertionError(f"unexpected path: {path}")
+            d = self._make_daemon(Path(td), requester=req)
+            d.reconciled = True
+            for op_id in ("op-1", "op-2", "op-3", "op-4"):
+                d.state.queue_pending_ack(op_id, {"op_id": op_id, "op": "new", "ok": True}, now=T0)
+            sent = d._flush_pending_acks()
+            self.assertEqual(sent, 1)
+            self.assertEqual(seen, ["op-1", "op-2", "op-3"])
+            self.assertEqual([k for k, _ in d.state.pending_ack_items()], ["op-1", "op-3", "op-4"])
+            # 仍有未确认 ACK 时 poll_once 保持门禁，不拉取新指令防重开卡
+            seen.clear()
+            codes["op-1"] = 0
+            self.assertEqual(d.poll_once(), [])
+            self.assertEqual(seen, ["op-1"])
