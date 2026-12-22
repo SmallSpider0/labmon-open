@@ -1460,6 +1460,18 @@ def overview_timeline_trust() -> dict:
         row = next(r for r in d["occ"][h["id"]] if r["n"] == j["name"])
         row.update(t1=j.get("est_t1") or j["t1"], est_kind=kind)
     d["occ_meta"] = {h["id"]: occ_meta(h, d["occ"][h["id"]]) for h in (a, b)}
+    d["occ"][a["id"]] += [
+        {"p": "proj-a", "n": "far_alpha_1", "lane": "车道 1", "t0": NOW + 14 * H, "t1": NOW + 17 * H, "g": [0], "st": "plan"},
+        {"p": "proj-b", "n": "far_beta_1", "lane": "车道 2", "t0": NOW + 17 * H, "t1": NOW + 20 * H, "g": [0], "st": "plan"},
+        {"p": "proj-a", "n": "far_alpha_2", "lane": "车道 1", "t0": NOW + 20 * H, "t1": NOW + 22 * H, "g": [0], "st": "plan"},
+        {"p": "proj-b", "n": "far_beta_2", "lane": "车道 2", "t0": NOW + 15 * H, "t1": NOW + 18 * H, "g": [1], "st": "plan", "est_kind": "rough"},
+        {"p": "proj-a", "n": "far_alpha_3", "lane": "车道 1", "t0": NOW + 25 * H, "t1": NOW + 29 * H, "g": [1], "st": "plan", "pool_plan": True},
+    ]
+    d["occ"][b["id"]] += [
+        {"p": "proj-b", "n": "far_b_1", "lane": "车道 1", "t0": NOW + 16 * H, "t1": NOW + 19 * H, "g": [0], "st": "plan"},
+        {"p": "proj-b", "n": "far_b_2", "lane": "车道 1", "t0": NOW + 19 * H, "t1": NOW + 23 * H, "g": [0], "st": "plan"},
+        {"p": "proj-a", "n": "far_b_3", "lane": "车道 2", "t0": NOW + 27 * H, "t1": NOW + 30 * H, "g": [0], "st": "plan"},
+    ]
     return d
 
 

@@ -2479,8 +2479,8 @@ function makeTimelineTask(raw) {
 /** @param {any} x @param {{rowKey?: string; host?: string; generatedAt?: number | null; track?: number}} [opts] @returns {TimelineTask} */
 function occToTimelineTask(x, opts = {}) {
   const isPlan = x?.st === "plan";
-  const isDone = x?.st === "done" || x?.st === "failed" || x?.st === "stop";
   const isRun = x?.st === "run";
+  const isDone = !isPlan && !isRun;
   const isPoolPlan = isPlan && !!x?.pool_plan;
   const state = isPoolPlan ? "pool_plan" : (OCC_BAR[x?.st] || "done");
   const project = (x?.other || !x?.p) ? null : String(x.p);
@@ -2762,7 +2762,7 @@ function _parentPersonColor(s) {
 function _ensurePersonFallbackCache() {
   const dRef = typeof D !== "undefined" ? D : null;
   const evRef = typeof EV !== "undefined" ? EV : null;
-  const occRef = typeof OCC_FULL !== "undefined" ? OCC_FULL?.occ || null : null;
+  const occRef = typeof TIMELINE_STORE !== "undefined" ? TIMELINE_STORE?.fullOcc || null : null;
   const pcRef = dRef?.person_colors || null;
   const dkRef = dRef?.disk?.colors || null;
   if (_PERSON_FB_CACHE.d === dRef && _PERSON_FB_CACHE.ev === evRef && _PERSON_FB_CACHE.occ === occRef
@@ -2785,7 +2785,7 @@ function _ensurePersonFallbackCache() {
     }
   };
   addExisting(pcRef);
-  if (typeof OCC_FULL !== "undefined") addExisting(OCC_FULL?.person_colors);
+  if (typeof TIMELINE_STORE !== "undefined") addExisting(TIMELINE_STORE?.fullColors || TIMELINE_STORE?.person_colors);
   addExisting(evRef?.person_colors);
   addExisting(dkRef);
   if (dRef && typeof dRef === "object") {
@@ -2881,8 +2881,14 @@ function knownPersonColor(name) {
   const s = typeof name === "string" ? name.trim() : String(name || "").trim();
   if (!s) return null;
   if (typeof D !== "undefined" && D?.person_colors?.[s]) return D.person_colors[s];
-  if (typeof OCC_FULL !== "undefined" && OCC_FULL?.person_colors?.[s]) return OCC_FULL.person_colors[s];
-  if (typeof OCC_PLAN !== "undefined" && OCC_PLAN?.person_colors?.[s]) return OCC_PLAN.person_colors[s];
+  if (typeof TIMELINE_STORE !== "undefined") {
+    const fc = TIMELINE_STORE?.fullColors;
+    if (fc?.[s]) return fc[s];
+    const pc = TIMELINE_STORE?.forecast?.person_colors;
+    if (pc?.[s]) return pc[s];
+    const sc = TIMELINE_STORE?.person_colors;
+    if (sc?.[s]) return sc[s];
+  }
   if (typeof EV !== "undefined" && EV?.person_colors?.[s]) return EV.person_colors[s];
   const pCol = _parentPersonColor(s);
   if (pCol) return pCol;
@@ -2974,19 +2980,115 @@ function behindDesc(pos, projNameFn = null) {
   }
   return until != null ? t("common.occ_behind_until", {who, ts: tsHM(until)}) : who;
 }
-function tlPack(items) {
-  const ends = [], now = TL?.cfg?.now?.() ?? D?.generated ?? 0;
+/**
+ * 稳定分道（#143、#1624、#1625）：向后兼容 tlPack(items) 返回道数并写入 x.k。
+ * 可选传入 {prevTracks, outTracks, keyOf, stickyMax}：优先将相同稳定 key 的任务放回上一版视觉分道
+ * （无时间冲突即复用原道），仅冲突或新增任务分配新道，并把本轮映射写入 outTracks 供下轮复用。
+ * @param {any[]} items
+ * @param {{prevTracks?: Map<string, number> | Record<string, number> | null; outTracks?: Map<string, number> | null; keyOf?: (x: any) => string; stickyMax?: number}} [opts]
+ * @returns {number}
+ */
+function tlPack(items, opts = {}) {
+  const now = TL?.cfg?.now?.() ?? D?.generated ?? 0;
+  const keyFn = typeof opts?.keyOf === "function"
+    ? opts.keyOf
+    : x => String(x?.key ?? x?.id ?? x?.name ?? x?.n ?? "");
   const spans = new Map(items.map(x => [x, tlTaskRange(x, now)]));
   const t0Of = x => spans.get(x)?.t0 ?? 0;
   const t1Of = x => spans.get(x)?.t1 ?? occEnd(x, now);
-  const ord = [...items].sort((a, b) => (t0Of(a) - t0Of(b)) || (t1Of(a) - t1Of(b)) || String(a.key ?? a.id ?? a.name ?? a.n ?? "").localeCompare(String(b.key ?? b.id ?? b.name ?? b.n ?? "")));
-  for (const x of ord) {
-    const t0 = t0Of(x), t1 = t1Of(x);
-    let k = ends.findIndex(e => e <= t0 + 1);
-    if (k < 0) { k = ends.length; ends.push(0); }
-    ends[k] = t1; x.k = k;
+  const ord = [...items].sort((a, b) => (t0Of(a) - t0Of(b)) || (t1Of(a) - t1Of(b)) || keyFn(a).localeCompare(keyFn(b)));
+  const prev = opts?.prevTracks || null;
+  const prevGet = prev
+    ? (prev instanceof Map ? k => prev.get(k) : k => Object.prototype.hasOwnProperty.call(prev, k) ? prev[k] : undefined)
+    : null;
+  const out = opts?.outTracks;
+  const assignKeys = () => {
+    const keySeen = new Map(), keys = new Map();
+    for (const x of ord) {
+      const base = keyFn(x), seq = keySeen.get(base) || 0;
+      keySeen.set(base, seq + 1);
+      keys.set(x, seq === 0 ? base : `${base}\0#${seq}`);
+    }
+    return keys;
+  };
+  // 无粘性参数时走 O(1) 末端追踪快路径，避免顺序长集合退化为 O(n²)（#1625 R1）
+  if (!prevGet) {
+    const ends = [];
+    for (const x of ord) {
+      const t0 = t0Of(x), t1 = t1Of(x);
+      let k = ends.findIndex(e => e <= t0 + 1);
+      if (k < 0) { k = ends.length; ends.push(0); }
+      ends[k] = t1;
+      x.k = k;
+    }
+    if (out instanceof Map) {
+      const keys = assignKeys();
+      out.clear();
+      for (const x of ord) out.set(keys.get(x), x.k);
+    }
+    return Math.max(1, ends.length);
   }
-  return Math.max(1, ends.length);
+  // 粘性路径：每条轨道维护有序不重叠区间数组；尾部快路径 O(1)，中段二分查找 O(log m)
+  const keys = assignKeys();
+  const stickyMax = typeof opts?.stickyMax === "number" && Number.isFinite(opts.stickyMax) && opts.stickyMax > 0
+    ? Math.floor(opts.stickyMax)
+    : 10;
+  /** @type {Array<Array<[number, number]>>} */
+  const tracks = [];
+  const lowerBound = (ivs, t0) => {
+    let lo = 0, hi = ivs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (ivs[mid][0] < t0) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  const findSlot = (k, t0, t1) => {
+    const ivs = tracks[k];
+    if (!ivs || !ivs.length) return 0;
+    const last = ivs[ivs.length - 1];
+    if (last[1] <= t0 + 1) return ivs.length;
+    const idx = lowerBound(ivs, t0);
+    if (idx > 0 && ivs[idx - 1][1] > t0 + 1) return -1;
+    if (idx < ivs.length && t1 > ivs[idx][0] + 1) return -1;
+    return idx;
+  };
+  const place = (k, t0, t1, idx) => {
+    while (tracks.length <= k) tracks.push([]);
+    const ivs = tracks[k];
+    if (idx >= ivs.length) ivs.push([t0, t1]);
+    else ivs.splice(idx, 0, [t0, t1]);
+  };
+  const placed = new Set();
+  for (const x of ord) {
+    const pk = prevGet(keys.get(x));
+    if (typeof pk !== "number" || !Number.isInteger(pk) || pk < 0 || pk >= stickyMax) continue;
+    const t0 = t0Of(x), t1 = t1Of(x);
+    const idx = findSlot(pk, t0, t1);
+    if (idx >= 0) {
+      place(pk, t0, t1, idx);
+      x.k = pk;
+      placed.add(x);
+    }
+  }
+  for (const x of ord) {
+    if (placed.has(x)) continue;
+    const t0 = t0Of(x), t1 = t1Of(x);
+    let k = -1, idx = 0;
+    for (let i = 0; i < tracks.length; i++) {
+      const slot = findSlot(i, t0, t1);
+      if (slot >= 0) { k = i; idx = slot; break; }
+    }
+    if (k < 0) { k = tracks.length; idx = 0; }
+    place(k, t0, t1, idx);
+    x.k = k;
+  }
+  if (out instanceof Map) {
+    out.clear();
+    for (const x of ord) out.set(keys.get(x), x.k);
+  }
+  return Math.max(1, tracks.length);
 }
 // 单行道数与行高布局（#178、#1624）：totalN 是全量分道数；cap 是该行上限（不超过整行高度 maxH 按 minStep 放得下的道数）。
 // 1..hi 道用舒适步长（base + step*(n-1)，封顶 softH）；超 hi 道压细到 minStep（如 9px/12px），总高封顶 maxH。totalN > cap 时 over=true，多出来的在最后一道经 tlOverflow 聚合，不叠在同一位置
@@ -3344,6 +3446,10 @@ function occBars(items, y, h, c, o) {
   const activeFocus = o.activeFocus || null;
   const occSeen = task => {
     const raw = task.item ?? task, rng = tlTaskRange(task, now);
+    if (raw?._farAgg) {
+      if (rng.t0 != null && rng.t1 != null && c.vwin(rng.t0, rng.t1)) c.seen.add("occ_far");
+      return;
+    }
     const isPoolPlan = task.state === "pool_plan";
     const isOther = !task.project || !!raw.other;
     const anonHatch = isOther && !otherPersonName(raw);
@@ -3356,6 +3462,10 @@ function occBars(items, y, h, c, o) {
   };
   const drawOne = bar => {
     const task = bar.item, raw = task.item ?? task;
+    if (raw?._farAgg && typeof o.drawFar === "function") {
+      occSeen(task);
+      return o.drawFar(raw._farAgg, bar, activeFocus);
+    }
     const isOther = !task.project || !!raw.other;
     const otherPerson = isOther ? otherPersonName(raw) : "";
     const anonHatch = isOther && !otherPerson;
@@ -3385,6 +3495,16 @@ function occBars(items, y, h, c, o) {
     for (const task of bar.members) occSeen(task);
     const lines = bar.members.map(task => {
       const raw = task.item ?? task;
+      if (raw?._farAgg) {
+        const fa = raw._farAgg;
+        return t("common.occ_more_item", {
+          pre: "",
+          lbl: o.label(raw),
+          st: occState(raw),
+          t0: tsHM(fa.t0),
+          t1: tsHM(fa.t1),
+        });
+      }
       const t0 = task.start ?? task.plannedStart, rawT1 = task.actualEnd ?? task.estimatedEnd ?? task.plannedEnd;
       return t("common.occ_more_item", {
         pre: o.pre ? o.pre(raw) : task.project ? task.project + " " : "",
@@ -3396,7 +3516,10 @@ function occBars(items, y, h, c, o) {
     });
     const mb = tlMoreBar(bar.x, bar.y, bar.width, bar.height, lines);
     if (hasFocus) {
-      const fks = [...new Set(bar.members.map(task => String(o.focusKey(task.item ?? task) || "")).filter(Boolean))];
+      const fks = [...new Set(bar.members.flatMap(task => {
+        const raw = task.item ?? task;
+        return raw?._farAgg?.keys?.length ? raw._farAgg.keys : [String(o.focusKey(raw) || "")];
+      }).filter(Boolean))];
       const cls = `tl-occ tl-occ-more${activeFocus ? (fks.includes(activeFocus) ? " tl-hit" : " tl-dim") : ""}`;
       s += `<g class="${cls}" data-tlks="${esc(JSON.stringify(fks))}">${mb}</g>`;
     } else s += mb;

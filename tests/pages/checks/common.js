@@ -333,13 +333,13 @@ module.exports = function register(ctx) {
     // 1) MEMBER_PALETTE 为 24 色高对比无重复纯彩（前 12 黄金主色 + 12 扩展区分色）
     const pal = run(O, "MEMBER_PALETTE");
     ok(Array.isArray(pal) && pal.length === 24 && new Set(pal.map(c => c.toUpperCase())).size === 24, "MEMBER_PALETTE 应为 24 个互异纯彩色：" + JSON.stringify(pal));
-    // 2) 优先消费 D.person_colors / OCC_FULL.person_colors / EV.person_colors
+    // 2) 优先消费 D.person_colors / TIMELINE_STORE.person_colors / EV.person_colors
     const S1 = clone(OVU);
     S1.person_colors = {AA1: "#2E7DD1", BB2: "#E06D2B", CC3: "#7C5CE0", DD4: "#169C72", EE5: "#D44A86"};
     const C1 = mkCtx(ovSrc, S1, {filename: "overview.js", me: USER_ME});
     ok(run(C1, `personColor("AA1") === "#2E7DD1" && personColor("EE5") === "#D44A86"`), "personColor 应优先消费 D.person_colors");
-    run(C1, `OCC_FULL.person_colors = {Hist9: "#C78A16"};`);
-    ok(run(C1, `personColor("Hist9") === "#C78A16"`), "personColor 应消费按需 OCC_FULL.person_colors");
+    run(C1, `TIMELINE_STORE.fullColors = {Hist9: "#C78A16"};`);
+    ok(run(C1, `personColor("Hist9") === "#C78A16"`), "personColor 应消费按需 TIMELINE_STORE.fullColors");
     const P1 = pjCtx(PJ, {events: {}, occ: {}, colors: {}, person_colors: {Bob: "#B84A39", Dave: "#0C8FA8"}});
     ok(run(P1, `personColor("Bob") === "#B84A39" && personColor("Dave") === "#0C8FA8"`), "项目页 personColor 应优先消费 EV.person_colors");
     // 3) 无 person_colors 旧快照下：多组 5 名短名成员零撞色（含快照收集与单点动态探测两种路径）

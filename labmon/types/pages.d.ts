@@ -5,8 +5,54 @@ declare global {
   let ME: MeResp | null;
   let D: Partial<Pick<OverviewSnap | ProjectSnap, "generated" | "hosts"> & Pick<OverviewSnap, "regs" | "person_colors">> & Record<string, any>;
   let EV: ProjectEvents & Record<string, any>;
-  let OCC_FULL: {occ: any; meta?: Record<string, any> | null; metaOwner?: string; days: number; gen: any; dataGen: any; lastAt: number; inflight: number; req: number; reqGen: any; prom: any; err: any; errGen: any; planComplete?: boolean; person_colors?: Readonly<Record<string, string>> | null};
-  let OCC_PLAN: {chunks: any[]; untilH: number; until: number; more: boolean; end: any; gen: any; dataGen: any; meta?: Record<string, any> | null; metaOwner?: string; lastAt: number; lastView: {occ: any; gen: any; untilH: number; until: number; more: boolean} | null; syncingGen: any; inflightH: number; req: number; reqGen: any; prom: any; err: any; errGen: any; merged: any; mergedBase: any; mergedKey: string; person_colors?: Readonly<Record<string, string>> | null};
+  interface TimelineStoreHistoryLayer {
+    byHost: Record<string, any[]>;
+    byKey: Map<string, any>;
+    days: number;
+    gen: any;
+    dataGen: any;
+    lastAt: number;
+  }
+  interface TimelineStoreRunningLayer {
+    byHost: Record<string, any[]>;
+    gen: any;
+    lastAt: number;
+  }
+  interface TimelineStoreForecastLayer {
+    chunks: any[];
+    untilH: number;
+    until: number;
+    more: boolean;
+    end: any;
+    gen: any;
+    dataGen: any;
+    planVersion: any;
+    planComplete: boolean;
+    lastAt: number;
+    lastView: {occ: any; gen: any; planVersion: any; untilH: number; until: number; more: boolean; meta?: Record<string, any> | null; metaOwner?: string} | null;
+    person_colors: Readonly<Record<string, string>> | null;
+  }
+  interface TimelineStore {
+    revision: number;
+    visibilityVersion: number;
+    history: TimelineStoreHistoryLayer;
+    running: TimelineStoreRunningLayer;
+    forecast: TimelineStoreForecastLayer;
+    fullOcc: Record<string, any[]> | null;
+    fullMeta: Record<string, any> | null;
+    fullColors: Readonly<Record<string, string>> | null;
+    planMeta: Record<string, any> | null;
+    metaOwner: string;
+    coverage: {baseDays: number; fullDays: number; basePlanH: number; untilH: number; until: number; more: boolean; end: any; planComplete: boolean};
+    inFlight: {fullDays: number; fullReq: number; fullReqGen: any; fullProm: any; planH: number; planReq: number; planReqGen: any; planProm: any; syncingGen: any};
+    error: {full: any; fullGen: any; plan: any; planGen: any};
+    person_colors: Readonly<Record<string, string>> | null;
+    rowCache: Map<string, any>;
+    poolRowCache: Map<string, any>;
+    _view: {key: string; baseOcc: any; baseSnap: any[]; occ: Record<string, any[]>; hostRefs: Record<string, any[]>} | null;
+  }
+  let TIMELINE_STORE: TimelineStore;
+  let TL_FAR: "agg" | "detail";
   type TimelineTaskState = "done" | "running" | "queued" | "pool_plan" | "failed" | "stopped";
   interface TimelineTask {
     key: string;
@@ -130,7 +176,6 @@ declare global {
   function syncPoolQueueMore(pid: string): void;
   function loadPoolQueueMore(pid: string, opts?: {foldKey?: string; sync?: boolean}): Promise<boolean>;
   const POOL_Q_MORE: Record<string, any>;
-  let OCC_PLAN: any;
   type ColabPackPolicy = "pool" | "same_user" | "off";
   interface ColabAccelSpec {
     type: "CPU" | "GPU" | "TPU";

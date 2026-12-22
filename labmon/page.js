@@ -1350,11 +1350,100 @@ const AUTO_RET_S = 900;      // 到了约定时间，borrow.check 在之后那�
 function ovrOf(e) {
   return e.act ? {act: e.act, okind: e.okind, target: e.target || null, until: e.until, at: e.at, glob: !!e.glob} : null;
 }
-// 一台主机的事件带：区间（掉线、drain、暂停、续租截止、没在采集）与时刻（换容器、续租）；worker 启动对用户没意义，不画（记录页里有）
-function hostBands(hid) {
-  const iv = [], ticks = [], E = evs(hid);
-  const h = (D.hosts || []).find(x => x.id === hid);
-  const isEph = !!(h && isEphemeralHost(h)) || E.some(ev => !!ev["ephemeral"]);
+// 项目页两层缓存与跨刷新分道记忆（#1625）：
+// 1) PG_DATA_CACHE（数据变化层）：仅在快照/事件/语言/视图模式变化时重建，平移与缩放直接命中；
+// 2) PG_VP_CACHE（视口变化层）：缓存像素坐标、tlBuildRowLayout 聚合簇与裁剪结果，仅随 dataRev 或视口几何重算；
+// 3) PG_TRACK_MEM：跨快照刷新记忆稳定任务键对应的视觉分道，供 tlPack 粘性复用。
+const PG_TRACK_MEM = new Map();
+const PG_CACHE_STATS = {dataRev: 0, vpRev: 0, dataHits: 0, vpHits: 0};
+let PG_DATA_CACHE = null;
+let PG_VP_CACHE = {key: "", rows: new Map()};
+function pgEvSig(ev) {
+  if (!ev || typeof ev !== "object") return [];
+  const snap = [];
+  const glob = Array.isArray(ev.global_events) ? ev.global_events : null;
+  snap.push(["__g", glob, glob ? glob.length : -1, glob && glob.length ? glob[0] : null, glob && glob.length ? glob[glob.length - 1] : null]);
+  const evsMap = ev.events || {};
+  for (const k of Object.keys(evsMap).sort()) {
+    const arr = evsMap[k];
+    if (!Array.isArray(arr)) continue;
+    snap.push(["e:" + k, arr, arr.length, arr.length ? arr[0] : null, arr.length ? arr[arr.length - 1] : null]);
+  }
+  const occMap = ev.occ || {};
+  for (const k of Object.keys(occMap).sort()) {
+    const arr = occMap[k];
+    if (!Array.isArray(arr)) continue;
+    snap.push(["o:" + k, arr, arr.length, arr.length ? arr[0] : null, arr.length ? arr[arr.length - 1] : null]);
+  }
+  return snap;
+}
+function pgEvSigSame(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i][0] !== b[i][0] || a[i][1] !== b[i][1] || a[i][2] !== b[i][2] || a[i][3] !== b[i][3] || a[i][4] !== b[i][4]) return false;
+  }
+  return true;
+}
+function pgLaneSig(d) {
+  const ls = d?.lanes || [];
+  let s = `${ls.length}`;
+  for (let i = 0; i < ls.length; i++) {
+    const l = ls[i];
+    s += `|${l.id}:${l.host || ""}:${l.away || ""}:${l.paused || ""}:${l.waiting || ""}:${l.stuck || ""}:${l.dep || ""}:${l.alive ? 1 : 0}:${l.managed ? 1 : 0}:${l.unfinished || 0}`;
+  }
+  return s;
+}
+function ensurePgDataCache() {
+  const mode = typeof tlMode === "function" ? tlMode() : "lane";
+  const lang = typeof langResolved === "function" ? langResolved() : "zh-CN";
+  const evSig = pgEvSig(EV);
+  const laneSig = pgLaneSig(D);
+  const jLen = D?.jobs?.length || 0, lLen = D?.lanes?.length || 0, aLen = D?.attempts?.length || 0;
+  const spLen = D?.spans?.length || 0, spTail = spLen ? (D.spans[spLen - 1]?.[1] ?? 0) : 0;
+  if (PG_DATA_CACHE && PG_DATA_CACHE.dRef === D && PG_DATA_CACHE.evRef === EV && PG_DATA_CACHE.now === NOW
+      && PG_DATA_CACHE.mode === mode && PG_DATA_CACHE.lang === lang && pgEvSigSame(PG_DATA_CACHE.evSig, evSig)
+      && PG_DATA_CACHE.laneSig === laneSig
+      && PG_DATA_CACHE.jLen === jLen && PG_DATA_CACHE.lLen === lLen && PG_DATA_CACHE.aLen === aLen
+      && PG_DATA_CACHE.spLen === spLen && PG_DATA_CACHE.spTail === spTail) {
+    PG_CACHE_STATS.dataHits++;
+    return PG_DATA_CACHE;
+  }
+  PG_CACHE_STATS.dataRev++;
+  const hostById = new Map((D?.hosts || []).map(h => [h.id, h]));
+  const edges = depEdges(D);
+  const runEtaIdx = buildRunEtaIndex();
+  PG_DATA_CACHE = {
+    rev: PG_CACHE_STATS.dataRev,
+    dRef: D, evRef: EV, now: NOW, mode, lang, evSig, laneSig, jLen, lLen, aLen, spLen, spTail,
+    hostById,
+    edges,
+    runEtaIdx,
+    hostBands: new Map(),
+    tasksByLaneHost: new Map(),
+    packsByLaneHost: new Map(),
+    gapsByLane: new Map(),
+    gapPlans: new WeakMap(),
+  };
+  PG_VP_CACHE = {key: "", rows: new Map()};
+  return PG_DATA_CACHE;
+}
+function ensurePgVpCache(c, dataRev) {
+  const key = `${dataRev}|${c.t0}|${c.t1}|${c.vt0}|${c.vt1}|${c.L}|${c.PW}`;
+  if (PG_VP_CACHE.key === key) {
+    PG_CACHE_STATS.vpHits++;
+    return PG_VP_CACHE;
+  }
+  PG_CACHE_STATS.vpRev++;
+  PG_VP_CACHE = {key, rows: new Map()};
+  return PG_VP_CACHE;
+}
+const tlGetCacheStats = () => ({...PG_CACHE_STATS});
+
+// ① 主机事件区间纯数据函数（无 DOM/SVG、无全局 D/EV/NOW 耦合，#1625）：
+// 还原掉线、临时主机空窗、暂停/恢复、drain、软/硬截止、借用归还合并与未采集区间，严格分离 deadline_soft 与硬停摆。
+function buildHostEventBands({events, host = null, spans = [], now = 0, returningEta = null}) {
+  const iv = [], ticks = [], E = Array.isArray(events) ? events : [];
+  const isEph = !!(host && isEphemeralHost(host)) || E.some(ev => !!ev["ephemeral"]);
   const isSameEphUp = (d, u) => {
     if (u.same_inst != null) return !!u.same_inst;
     if (d.instance_id && u.instance_id) return d.instance_id === u.instance_id;
@@ -1397,19 +1486,19 @@ function hostBands(hid) {
   }
   if (down) {
     if (isEph) {
-      const upT = h && h.ok && h.started_at ? Math.min(NOW, h.started_at) : 0;
-      const endT = upT > down.t ? upT : NOW;
+      const upT = host && host.ok && host.started_at ? Math.min(now, host.started_at) : 0;
+      const endT = upT > down.t ? upT : now;
       ticks.push({k: "eph_down", t: down.t, p: 2, short: t("member.page_ev_eph_down"), text: `${ts(down.t)} ${down.msg}`});
       pushEphOff(down.t, endT, upT > down.t
         ? t("member.page_ev_ephoff_new", {t0: ts(down.t), t1: ts(upT)})
         : t("member.page_ev_ephoff_since_lost", {t0: ts(down.t), msg: down.msg}));
     } else {
-      iv.push({k: "down", t0: down.t, t1: NOW, p: 0, short: t("member.page_ev_down"), text: t("member.page_ev_down_since", {t0: ts(down.t), msg: down.msg})});
+      iv.push({k: "down", t0: down.t, t1: now, p: 0, short: t("member.page_ev_down"), text: t("member.page_ev_down_since", {t0: ts(down.t), msg: down.msg})});
     }
   }
   if (closed) {
-    const upT = h && h.ok && h.started_at ? Math.min(NOW, h.started_at) : 0;
-    const endT = upT > closed.t ? upT : NOW;
+    const upT = host && host.ok && host.started_at ? Math.min(now, host.started_at) : 0;
+    const endT = upT > closed.t ? upT : now;
     pushEphOff(closed.t, endT, upT > closed.t
       ? t("member.page_ev_ephoff_rng_msg", {t0: ts(closed.t), t1: ts(upT), msg: closed.msg})
       : t("member.page_ev_ephoff_since_msg", {t0: ts(closed.t), msg: closed.msg}));
@@ -1453,35 +1542,46 @@ function hostBands(hid) {
       : {k: o.okind, t0: e.t, until: o.until, p: 4, borrow: false,
           short: o.okind === "drain" ? "drain" : o.okind === "pause" ? t("member.page_ev_pause_tgt", {tgt: o.target || ""}) : o.okind, text: `${ts(e.t)} ${e.msg}`};
   }
-  for (const a of Object.values(open)) emitOverride(a, NOW, true);
-  // 借来的主机上要还时下的 drain：点「跑完就还」「现在停」的（要还的事件带 act、now：borrow.request_return），或到了约定时间
-  // borrow.check 自己下的（不记要还的事件：约定归还那段开始后 AUTO_RET_S 内起的 drain）。单独画，还没还的画到正在跑的预计跑完（那时自动归还）；
-  // 与它重叠的约定归还那段并进这一条（#103：两条从同一时刻起、画在同一位置，标签叠在一起读不出），悬停两件事都写
-  const hb = D.hosts.find(h => h.id === hid)?.borrow, who = hb?.holder || t("member.page_other_owner");
+  for (const a of Object.values(open)) emitOverride(a, now, true);
+  // 借来的主机上要还时下的 drain：与约定归还区间重叠时合并为一条，避免标签叠字（#103）
+  const hb = host?.borrow, who = hb?.holder || t("member.page_other_owner");
   const dls = iv.filter(x => x.borrow), meets = (a, b) => a.t0 <= b.t1 && b.t0 <= a.t1;
   for (const x of iv.filter(x => x.k === "drain")) {
     const ask = E.find(e => e.kind === "borrow" && e.act === "return" && e.t >= x.t0 - 5 && e.t <= x.t0 + 120);
     const auto = !ask && dls.find(d => x.t0 >= d.t0 - 5 && x.t0 <= d.t0 + AUTO_RET_S);
     if (!ask && !auto) continue;
-    const now = !!ask?.now, end = x.open && hb?.returning ? Math.max(NOW, ...D.lanes.filter(l => l.host === hid).flatMap(l => jobsOf(l.id))
-      .filter(j => j.status === "running" && j.eta_ts).map(j => j.eta_ts)) : null;
-    const retHead = auto ? t("member.page_ev_ret_auto", {at: ts(x.t0)}) : t(now ? "member.page_ev_ret_stop_ask" : "member.page_ev_ret_drain_ask", {at: ts(x.t0)});
-    const retTail = end && end > NOW ? "\n" + t("member.page_ev_ret_eta", {at: ts(end)}) : x.open ? "" : "\n" + t(E.some(e => e.kind === "borrow_return" && e.t === x.t1) ? "member.page_ev_ret_done" : "member.page_ev_ret_end", {at: ts(x.t1)});
-    Object.assign(x, {k: "ret", t1: end ?? x.t1, short: t(now ? "member.page_ev_ret_stop" : "member.page_ev_ret_drain"),
-      text: retHead + t(now ? "member.page_ev_ret_stop_body" : "member.page_ev_ret_drain_body", {who}) + retTail});
+    const isNow = !!ask?.now;
+    const end = x.open && hb?.returning && returningEta != null ? Math.max(now, returningEta) : null;
+    const retHead = auto ? t("member.page_ev_ret_auto", {at: ts(x.t0)}) : t(isNow ? "member.page_ev_ret_stop_ask" : "member.page_ev_ret_drain_ask", {at: ts(x.t0)});
+    const retTail = end && end > now ? "\n" + t("member.page_ev_ret_eta", {at: ts(end)}) : x.open ? "" : "\n" + t(E.some(e => e.kind === "borrow_return" && e.t === x.t1) ? "member.page_ev_ret_done" : "member.page_ev_ret_end", {at: ts(x.t1)});
+    Object.assign(x, {k: "ret", t1: end ?? x.t1, short: t(isNow ? "member.page_ev_ret_stop" : "member.page_ev_ret_drain"),
+      text: retHead + t(isNow ? "member.page_ev_ret_stop_body" : "member.page_ev_ret_drain_body", {who}) + retTail});
     const d = dls.find(d => !d.merged && meets(d, x));
     if (!d) continue;
     d.merged = true;
-    const first = d.t0 <= x.t0 + AUTO_RET_S;          // 到点才要还（或点的就在约定时刻前后）：先写约定归还
+    const first = d.t0 <= x.t0 + AUTO_RET_S;
     Object.assign(x, {t0: Math.min(x.t0, d.t0), t1: Math.max(x.t1, d.t1), short: first ? t("member.page_ev_ret_merge_first", {short: x.short}) : t("member.page_ev_ret_merge_later", {short: x.short, hm: tsHM(d.t0)}),
       text: t("member.page_ev_ret_merge_text", {at: ts(d.t0), who}) + "\n" + x.text});
   }
   iv.splice(0, iv.length, ...iv.filter(x => !x.merged));
-  const sp = D.spans || [];
+  const sp = spans || [];
   for (let i = 1; i < sp.length; i++) if (sp[i][0] - sp[i - 1][1] > GAP_S)
     iv.push({k: "nospan", t0: sp[i - 1][1], t1: sp[i][0], p: 1, short: t("member.page_ev_nospan"), text: t("member.page_ev_nospan_tip", {t0: ts(sp[i - 1][1]), t1: ts(sp[i][0])})});
   for (const x of iv) if (x.k !== "ret") x.text = x.text.replace(/^(\S+ \S+)( 临时指令)/, (s, a, b) => `${a} → ${ts(x.t1)}${b}`);
   return {iv, ticks};
+}
+function hostBands(hid) {
+  const dc = ensurePgDataCache();
+  let hit = dc.hostBands.get(hid);
+  if (hit) return hit;
+  const host = dc.hostById.get(hid) || null;
+  const returningEta = host?.borrow?.returning
+    ? Math.max(NOW, ...(D.lanes || []).filter(l => l.host === hid).flatMap(l => jobsOf(l.id))
+      .filter(j => j.status === "running" && j.eta_ts).map(j => j.eta_ts))
+    : null;
+  hit = buildHostEventBands({events: evs(hid), host, spans: D.spans || [], now: NOW, returningEta});
+  dc.hostBands.set(hid, hit);
+  return hit;
 }
 // 精简等待/依赖单条原因中的长前置任务名列表与过长补充说明（复用 common.js 的 clipNames）
 const GAP_TIP_MAX = 5;
@@ -1508,45 +1608,34 @@ function gapTip(g) {
 const POOL_OUTAGE_K = new Set(["down", "ephoff", "drain", "pause", "deadline", "ret"]);
 const SOFT_LIMIT_K = new Set(["deadline_soft"]);
 const DEAD_DEPS = new Set(["cycle", "failed", "missing"]);   // 与 worker.pure.DEAD_DEPS 同值
-function singleOutageShort(hid, item) {
-  const hn = hostShort(hostOf(hid));
-  if (item.k === "deadline") {
-    if (item.borrow) return t("member.page_out_host_borrow_due", {host: hn});
-    if (item.lease) return t("member.page_out_host_lease_due", {host: hn});
-    if (item.maint) return t("member.page_out_host_maint_due", {host: hn});
-    return t("member.page_out_host_stopped", {host: hn});
-  }
-  if (item.k === "drain") return t("member.page_out_host_stopped", {host: hn});
-  return t("member.page_out_host_any", {host: hn, kind: item.short});
-}
-function sharedBandSweep(hosts, a, b, l, hbCache, kindSet, soft = false) {
-  if (!hosts.length || b <= a) return [];
-  const getHb = id => {
-    if (hbCache?.has(id)) return hbCache.get(id);
-    const r = hostBands(id);
-    hbCache?.set(id, r);
-    return r;
-  };
+// ② 消费机可用性纯数据函数（无 DOM/SVG、无全局耦合，#875/#1613/#1625）：
+// 计算各消费机参与窗口与停摆/软限流全员交集；软截止（deadline_soft）绝不进入 POOL_OUTAGE_K，单消费机命中保留主机名语义。
+function computeConsumerAvailability({lane, hosts, getHostBands, a, b, hostById = new Map(), kindSet = POOL_OUTAGE_K, soft = false}) {
+  if (!hosts?.length || b <= a) return {windows: {}, segments: []};
+  const getH = id => hostById.get(id) || {id, label: id};
   const perHost = new Map(), joinAt = new Map(), leaveAt = new Map(), ptSet = new Set([a, b]);
+  const windows = {};
   for (const id of hosts) {
-    const h = hostOf(id);
-    const sp = l.consumer_spans?.[id];
+    const h = getH(id);
+    const sp = lane?.consumer_spans?.[id];
     const bs = sp?.[0] ?? h.borrow?.since;
     const jt = typeof bs === "number" && Number.isFinite(bs) ? bs : -Infinity;
     const r = sp?.[1] ?? (h.returned ?? h.borrow?.returned);
     const lt = typeof r === "number" && Number.isFinite(r) ? r : r ? -Infinity : Infinity;
     joinAt.set(id, jt);
     leaveAt.set(id, lt);
+    windows[id] = [jt, lt];
     if (jt > a && jt < b) ptSet.add(jt);
     if (lt > a && lt < b) ptSet.add(lt);
-    const raw = getHb(id).iv.filter(x => kindSet.has(x.k) && x.t0 < b && x.t1 > a)
+    const bands = getHostBands(id) || {iv: []};
+    const raw = (bands.iv || []).filter(x => kindSet.has(x.k) && x.t0 < b && x.t1 > a)
       .map(x => ({t0: Math.max(a, x.t0), t1: Math.min(b, x.t1), k: x.k, p: x.p, short: x.short, borrow: x.borrow, lease: x.lease, maint: x.maint, noAt: x.noAt}))
       .sort((x, y) => (x.t0 - y.t0) || (x.p - y.p));
     perHost.set(id, raw);
     for (const x of raw) { ptSet.add(x.t0); ptSet.add(x.t1); }
   }
   const pts = [...ptSet].sort((x, y) => x - y);
-  const scope = t(l.shared === DOMAIN_ID ? "member.page_out_scope_dom" : "member.page_out_scope_pool");
+  const scope = t(lane?.shared === DOMAIN_ID ? "member.page_out_scope_dom" : "member.page_out_scope_pool");
   const kLab = {down: t("member.page_ev_down"), ephoff: t("member.page_out_no_inst"), drain: "drain", pause: t("member.page_out_pause"), deadline: t("member.page_out_deadline"), ret: t("member.page_out_ret"), deadline_soft: t("member.page_out_soft")};
   const segs = [];
   for (let i = 0; i + 1 < pts.length; i++) {
@@ -1563,43 +1652,64 @@ function sharedBandSweep(hosts, a, b, l, hbCache, kindSet, soft = false) {
       hits.push([id, best]);
       ks.add(best.k);
       p = Math.min(p, best.p);
-      parts.push(`${hostShort(hostOf(id))} ${best.short}`);
+      parts.push(`${hostShort(getH(id))} ${best.short}`);
     }
     if (!okAll) continue;
     const k = soft ? "deadline_soft" : ks.size === 1 ? [...ks][0] : "down";
     const noAt = soft && hits.every(([, h]) => !!h.noAt);
     const short = live.length === 1
-      ? singleOutageShort(hits[0][0], hits[0][1])
+      ? singleOutageShort(hits[0][0], hits[0][1], hostById)
       : t("member.page_out_short", {scope, kind: ks.size === 1 ? (kLab[k] || t("member.page_out_down")) : t("member.page_out_down")});
     const sig = `${k}\0${short}\0${live.length}\0${noAt ? 1 : 0}\0${parts.join("\0")}`;
     const prev = segs[segs.length - 1];
-    if (prev && prev.t1 === s0 && prev.sig === sig) {
-      prev.t1 = s1;
-    } else {
-      segs.push({k, p, soft, noAt, t0: s0, t1: s1, short, sig, n: live.length, parts});
-    }
+    if (prev && prev.t1 === s0 && prev.sig === sig) prev.t1 = s1;
+    else segs.push({k, p, soft, noAt, t0: s0, t1: s1, short, sig, n: live.length, parts});
   }
-  return segs.map(s => ({k: s.k, p: s.p, ...(s.soft ? {soft: true} : {}), ...(s.noAt ? {noAt: true} : {}), t0: s.t0, t1: s.t1, short: s.short,
+  const segments = segs.map(s => ({k: s.k, p: s.p, ...(s.soft ? {soft: true} : {}), ...(s.noAt ? {noAt: true} : {}), t0: s.t0, t1: s.t1, short: s.short,
     text: s.n === 1
       ? t(s.soft ? (s.noAt ? "member.page_out_text_one" : "member.page_out_soft_text_one") : "member.page_out_text_one", {t0: ts(s.t0), t1: ts(s.t1), short: s.short})
         + (s.noAt ? `\n${t("member.page_ev_deadline_noat_tip")}` : "")
       : t(s.soft ? "member.page_out_soft_text" : "member.page_out_text", {t0: ts(s.t0), t1: ts(s.t1), short: s.short, n: s.n, parts: s.parts.join(t("member.page_list_sep"))})}));
+  return {windows, segments};
+}
+function singleOutageShort(hid, item, hostById = null) {
+  const hn = hostShort(hostById?.get(hid) || hostOf(hid));
+  if (item.k === "deadline") {
+    if (item.borrow) return t("member.page_out_host_borrow_due", {host: hn});
+    if (item.lease) return t("member.page_out_host_lease_due", {host: hn});
+    if (item.maint) return t("member.page_out_host_maint_due", {host: hn});
+    return t("member.page_out_host_stopped", {host: hn});
+  }
+  if (item.k === "drain") return t("member.page_out_host_stopped", {host: hn});
+  return t("member.page_out_host_any", {host: hn, kind: item.short});
+}
+function sharedBandSweep(hosts, a, b, l, hbCache, kindSet, soft = false) {
+  const dc = ensurePgDataCache();
+  const getHb = id => {
+    if (hbCache?.has(id)) return hbCache.get(id);
+    const r = hostBands(id);
+    hbCache?.set(id, r);
+    return r;
+  };
+  return computeConsumerAvailability({lane: l, hosts, getHostBands: getHb, a, b, hostById: dc.hostById, kindSet, soft}).segments;
 }
 const sharedPoolOutages = (hosts, a, b, l, hbCache) => sharedBandSweep(hosts, a, b, l, hbCache, POOL_OUTAGE_K, false);
 const sharedSoftLimits = (hosts, a, b, l, hbCache) => sharedBandSweep(hosts, a, b, l, hbCache, SOFT_LIMIT_K, true);
-function deadDepJobs(l, kind) {
+function deadDepJobs(l, kind, ctx = null) {
   const names = [], add = s => { const x = String(s || "").trim(); if (x && !names.includes(x)) names.push(x); };
+  const allJobs = ctx?.allJobs || D?.jobs || [];
+  const projId = ctx?.projectId ?? D?.id;
   const badSet = new Set(Object.keys(l.bad || {}));
   if (l.head) badSet.add(l.head);
-  const blocked = jobsOf(l.id).filter(j => badSet.has(j.id));
+  const blocked = (ctx?.laneJobs || jobsOf(l.id)).filter(j => badSet.has(j.id));
   for (const j of blocked) {
     const edges = Array.isArray(j.wait) && j.wait.length ? j.wait : Array.isArray(j.deps) ? j.deps : [];
     for (const d of edges) {
       if (!Array.isArray(d) || d.length < 2 || d[2] === "any") continue;
       const [proj, nm] = d;
-      if (proj !== D.id) continue;
-      if (kind === "failed" && D.jobs.some(x => x.id === nm && x.status === "failed")) add(nm);
-      else if (kind === "missing" && !D.jobs.some(x => x.id === nm)) add(nm);
+      if (proj !== projId) continue;
+      if (kind === "failed" && allJobs.some(x => x.id === nm && x.status === "failed")) add(nm);
+      else if (kind === "missing" && !allJobs.some(x => x.id === nm)) add(nm);
     }
   }
   if (!names.length && l.waiting) {
@@ -1612,15 +1722,15 @@ function deadDepJobs(l, kind) {
   }
   return names;
 }
-function deadDepWhy(l) {
+function deadDepWhy(l, ctx = null) {
   const dep = l.dep, text = l.waiting ? clipWaitWhy(l.waiting) : "";
   if (dep === "failed") {
-    const ups = deadDepJobs(l, "failed");
+    const ups = deadDepJobs(l, "failed", ctx);
     const short = ups.length ? t("member.page_gap_dep_failed_job", {job: clipNames(ups, 2)}) : t("member.page_gap_dep_failed");
     return {k: "dep_failed", p: -1, short, text: text || short};
   }
   if (dep === "missing") {
-    const ups = deadDepJobs(l, "missing");
+    const ups = deadDepJobs(l, "missing", ctx);
     const short = ups.length ? t("member.page_gap_dep_missing_job", {job: clipNames(ups, 2)}) : t("member.page_gap_dep_missing");
     return {k: "dep_missing", p: -1, short, text: text || short};
   }
@@ -1630,9 +1740,10 @@ function deadDepWhy(l) {
     : t("member.page_gap_dep_cycle");
   return {k: "dep_cycle", p: -1, short, text: text || short};
 }
-// 当前尾部空档（g.now）权威归因顺序：DEAD_DEPS → 暂停 → waiting/stuck → 全部有效消费机停止放行 → 等待调度/原因未记录
-function currentGapWhy(l, a, b, hb, histOutages) {
-  if (l.dep && DEAD_DEPS.has(l.dep)) return deadDepWhy(l);
+// ③ 车道阻塞解释纯数据管线（无 DOM/SVG、无全局耦合，#1613/#1625）：
+// 严格分离当前等待（explainCurrentWait）、历史事件解释（explainHistoricalGap）与分段渲染计划（buildGapVisualPlan）。
+function explainCurrentWait(l, a, b, hb, histOutages, ctx = {}) {
+  if (l.dep && DEAD_DEPS.has(l.dep)) return deadDepWhy(l, ctx);
   if (l.paused) {
     const pw = clipWaitWhy(l.paused), txt = t("member.page_lane_paused", {why: pw});
     return {k: "cur_paused", p: -0.5, short: txt, text: txt};
@@ -1645,18 +1756,124 @@ function currentGapWhy(l, a, b, hb, histOutages) {
       : sw;
     return {k: "cur_wait", p: -0.2, short, text};
   }
-  const activePool = l.shared ? histOutages.filter(x => !x.soft && x.t1 >= b) : [];
+  const activePool = l.shared ? (histOutages || []).filter(x => !x.soft && x.t1 >= b) : [];
   if (activePool.length) {
     const best = [...activePool].sort((x, y) => (x.p - y.p) || (y.t1 - x.t1))[0];
     return {...best, p: -0.1};
   }
-  const activeHost = hb.iv.filter(x => POOL_OUTAGE_K.has(x.k) && x.t0 < b && x.t1 >= b)
+  const activeHost = (hb?.iv || []).filter(x => POOL_OUTAGE_K.has(x.k) && x.t0 < b && x.t1 >= b)
     .sort((x, y) => (x.p - y.p) || (y.t1 - x.t1))[0];
   if (activeHost) return {...activeHost, p: -0.1};
   if (l.alive || l.managed) {
     return {k: "cur_sched", p: 10, short: t("member.page_gap_wait_sched"), text: t("member.page_gap_wait_sched_tip")};
   }
   return {k: "cur_unknown", p: 10, short: t("member.page_gap_unknown"), text: t("member.page_gap_no_why_cur")};
+}
+const currentGapWhy = (l, a, b, hb, histOutages) => explainCurrentWait(l, a, b, hb, histOutages);
+function explainHistoricalGap({lane, a, b, hostBands: hb, histOutages = [], softLimits = [], eventsByHost = {}, eventHosts = [], failedAttempts = [], isEph = false, hostById = new Map()}) {
+  const out = [], waits = new Map(), mine = e => e.root && e.root === lane.root && e.queue === lane.queue, lo = a - 120;
+  const getE = id => eventsByHost[id] || [];
+  const getH = id => hostById.get(id) || {id, label: id};
+  for (const x of hb?.iv || []) if (x.t0 < b && x.t1 > a) out.push(x);
+  for (const x of hb?.ticks || []) if (x.short && x.t >= a - 60 && x.t <= b) out.push(x);
+  if (isEph && !out.some(x => x.k === "down" || x.k === "ephoff")) {
+    const up = getE(lane.host).find(e => e.kind === "host_up" && e.t > a && e.t <= b + 60 && (e.same_inst === false || (e.same_inst == null && /(?:新实例上线|已注册)/.test(e.msg || ""))));
+    if (up) out.push({k: "ephoff", p: 1.5, t: up.t, short: t("member.page_ev_ephoff"), text: t("member.page_gap_eph_up", {at: ts(up.t), msg: up.msg})});
+  }
+  if (lane.shared) {
+    for (const x of histOutages) out.push(x);
+    for (const x of softLimits) out.push(x);
+    let qend = null;
+    for (const hid of eventHosts) {
+      for (const e of getE(hid)) {
+        if (!mine(e) || e.t < lo) continue;
+        if (e.kind === "qend" && e.t <= b) {
+          if (!qend) qend = {t: e.t, hosts: new Set([hid])};
+          else { qend.t = Math.min(qend.t, e.t); qend.hosts.add(hid); }
+        } else if (e.kind === "wait") {
+          const hit = waitHitsIn(e, lo, b);
+          if (!hit) continue;
+          const [cnt, latest, earliest] = hit;
+          const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
+          if (prev) { prev.t = Math.max(prev.t, latest); prev.first = Math.min(prev.first, earliest); prev.n += cnt; prev.hosts.add(hid); }
+          else waits.set(key, {t: latest, first: earliest, name: e.name || "", why, n: cnt, hosts: new Set([hid])});
+        }
+      }
+    }
+    if (qend) {
+      const hs = [...qend.hosts].map(id => hostShort(getH(id)));
+      out.push({p: 6, t: qend.t, short: t("member.page_gap_qend"), text: t("member.page_gap_qend_shared", {at: ts(qend.t), hosts: clipNames(hs, 3, t("member.page_unit_host"))})});
+    }
+    for (const w of waits.values()) {
+      const hs = [...w.hosts].map(id => hostShort(getH(id)));
+      const meta = [clipNames(hs, 3, t("member.page_unit_host")), w.n > 1 ? t("member.page_gap_wait_cnt", {n: w.n}) : ""].filter(Boolean).join(" · ");
+      out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (meta ? t("member.page_paren", {text: meta}) : "")});
+    }
+  } else {
+    for (const e of getE(lane.host)) {
+      if (!mine(e) || e.t < lo) continue;
+      if (e.kind === "qend" && e.t <= b) out.push({p: 6, t: e.t, short: t("member.page_gap_qend"), text: t("member.page_gap_qend_one", {at: ts(e.t)})});
+      else if (e.kind === "wait") {
+        const hit = waitHitsIn(e, lo, b);
+        if (!hit) continue;
+        const [cnt, latest, earliest] = hit;
+        const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
+        if (prev) { prev.t = Math.max(prev.t, latest); prev.first = Math.min(prev.first, earliest); prev.n += cnt; }
+        else waits.set(key, {t: latest, first: earliest, name: e.name || "", why, n: cnt});
+      }
+    }
+    for (const w of waits.values()) {
+      out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (w.n > 1 ? t("member.page_paren", {text: t("member.page_gap_wait_cnt", {n: w.n})}) : "")});
+    }
+  }
+  const fa = (failedAttempts || []).filter(x => x.t1 > a && x.t0 < b);
+  if (fa.length) out.push({p: 5.5, t: Math.max(...fa.map(x => x.t1 || 0)), short: t("member.page_gap_fail_short", {n: fa.length}), text: t("member.page_gap_fail_text", {n: fa.length, list: [...new Set(fa.map(x => x.name))].slice(0, 4).join(t("member.page_list_sep")) + (fa.length > 4 ? t("member.page_etc") : "")})});
+  const seen = new Set();
+  return out.sort((x, y) => (x.p - y.p) || ((y.t ?? y.t1 ?? 0) - (x.t ?? x.t1 ?? 0))).filter(x => !seen.has(x.text) && seen.add(x.text));
+}
+function explainLaneGap(input) {
+  const hist = explainHistoricalGap(input);
+  if (input.nowFlag) {
+    const cur = explainCurrentWait(input.lane, input.a, input.b, input.hostBands, input.histOutages);
+    return [cur, ...hist.filter(x => x.text !== cur.text)];
+  }
+  return hist;
+}
+// 纯数据分段展示计划（把 segNonIvEvents 软截止段内非区间等待事件优先等归因规则彻底移出 laneRow SVG 绘制，#1625）：
+// 数据层保留全部未覆盖分段与其候选解释 event，视口层再按当前裁剪宽度选取最宽可见未覆盖分段放标签（#1625 R1）。
+function buildGapVisualPlan(g) {
+  const top1 = g.why?.[0] || null;
+  if (g.now || g.future) return {mode: "single", item: top1, segments: []};
+  const segs = gapSegs(g);
+  if (!segs.length) return {mode: "single", item: top1, segments: []};
+  const fb = (g.why || []).find(x => !(x.t0 != null && x.t1 != null && x.t1 > x.t0) && !["restart", "renew", "eph_down"].includes(x.k)) || null;
+  const segments = [];
+  for (const seg of segs) {
+    if (!seg.item) {
+      const event = segNonIvEvents(g, seg.t0, seg.t1, Infinity)[0] || fb;
+      segments.push({t0: seg.t0, t1: seg.t1, item: null, isSoft: false, events: [], label: "", tipItems: [], event});
+      continue;
+    }
+    const k = seg.item.k, isSoft = !!(seg.item.soft || k === "deadline_soft");
+    const segEvs = isSoft ? segNonIvEvents(g, seg.t0, seg.t1, seg.item.p) : [];
+    const label = segEvs.length ? segEvs[0].short : seg.item.short;
+    const tipSeen = new Set();
+    const tipItems = [...segEvs, seg.item].filter(x => !tipSeen.has(x.text) && tipSeen.add(x.text));
+    segments.push({t0: seg.t0, t1: seg.t1, item: seg.item, isSoft, events: segEvs, label, tipItems, event: null});
+  }
+  return {mode: "segments", item: top1, segments};
+}
+function pickVisibleWidestGap(plan, c, xa, xb, usedEv) {
+  let best = null;
+  for (const seg of plan.segments) {
+    if (seg.item) continue;
+    const sx0 = Math.max(xa, c.cl(seg.t0)), sx1 = Math.min(xb, c.cl(seg.t1)), sw = sx1 - sx0;
+    if (sw <= 0) continue;
+    if (!best || sw > best.sw) best = {sx0, sx1, sw, event: seg.event || null};
+  }
+  if (!best || best.sw <= 34) return null;
+  if (best.event && usedEv.has(best.event)) return null;
+  return best;
 }
 function gapSegs(g) {
   const ivs = g.why.filter(x => x.t0 != null && x.t1 != null && x.t1 > x.t0 && x.t0 < g.b && x.t1 > g.a);
@@ -1700,77 +1917,34 @@ function waitHitsIn(e, lo, hi) {
   if (e.t < lo || e.t > hi) return null;
   return [Number.isFinite(e.n) && e.n > 1 ? e.n : 1, e.t, e.t];
 }
-// 车道上相邻两次运行之间超过 10 分钟的空档，找能解释它的事件；当前尾部空档（opts.now）优先后端权威阻塞态，历史事件只留悬停详情
+// 车道上相邻两次运行之间超过 10 分钟的空档，找能解释它的事件；委托三层纯数据管线（#1613/#1625）
 function gapWhy(l, a, b, hb, hbCache, opts) {
-  const out = [], waits = new Map(), mine = e => e.root && e.root === l.root && e.queue === l.queue, lo = a - 120;
-  for (const x of hb.iv) if (x.t0 < b && x.t1 > a) out.push(x);
-  for (const x of hb.ticks) if (x.short && x.t >= a - 60 && x.t <= b) out.push(x);
-  if (isEphLane(l) && !out.some(x => x.k === "down" || x.k === "ephoff")) {
-    const up = evs(l.host).find(e => e.kind === "host_up" && e.t > a && e.t <= b + 60 && (e.same_inst === false || (e.same_inst == null && /(?:新实例上线|已注册)/.test(e.msg || ""))));
-    if (up) out.push({k: "ephoff", p: 1.5, t: up.t, short: t("member.page_ev_ephoff"), text: t("member.page_gap_eph_up", {at: ts(up.t), msg: up.msg})});
-  }
-  let histOutages = [];
+  const dc = ensurePgDataCache();
+  let histOutages = [], softLimits = [], eventHosts = [];
+  const eventsByHost = {};
   if (l.shared) {
     const outHosts = sharedOutageHosts(l);
     histOutages = sharedPoolOutages(outHosts, a, b, l, hbCache);
-    for (const x of histOutages) out.push(x);
-    for (const x of sharedSoftLimits(outHosts, a, b, l, hbCache)) out.push(x);
+    softLimits = sharedSoftLimits(outHosts, a, b, l, hbCache);
     const evBase = sharedEventHosts(l);
-    const evHosts = evBase.length ? evBase : Object.keys(EV.events || {}).filter(id => !isPoolId(id) && id !== DOMAIN_ID);
-    let qend = null;
-    for (const hid of evHosts) {
-      for (const e of evs(hid)) {
-        if (!mine(e) || e.t < lo) continue;
-        if (e.kind === "qend" && e.t <= b) {
-          if (!qend) qend = {t: e.t, hosts: new Set([hid])};
-          else { qend.t = Math.min(qend.t, e.t); qend.hosts.add(hid); }
-        } else if (e.kind === "wait") {
-          const hit = waitHitsIn(e, lo, b);
-          if (!hit) continue;
-          const [cnt, latest, earliest] = hit;
-          const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
-          if (prev) { prev.t = Math.max(prev.t, latest); prev.first = Math.min(prev.first, earliest); prev.n += cnt; prev.hosts.add(hid); }
-          else waits.set(key, {t: latest, first: earliest, name: e.name || "", why, n: cnt, hosts: new Set([hid])});
-        }
-      }
-    }
-    if (qend) {
-      const hs = [...qend.hosts].map(id => hostShort(hostOf(id)));
-      out.push({p: 6, t: qend.t, short: t("member.page_gap_qend"), text: t("member.page_gap_qend_shared", {at: ts(qend.t), hosts: clipNames(hs, 3, t("member.page_unit_host"))})});
-    }
-    for (const w of waits.values()) {
-      const hs = [...w.hosts].map(id => hostShort(hostOf(id)));
-      const meta = [clipNames(hs, 3, t("member.page_unit_host")), w.n > 1 ? t("member.page_gap_wait_cnt", {n: w.n}) : ""].filter(Boolean).join(" · ");
-      out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (meta ? t("member.page_paren", {text: meta}) : "")});
-    }
-  } else {
-    for (const e of evs(l.host)) {
-      if (!mine(e) || e.t < lo) continue;
-      if (e.kind === "qend" && e.t <= b) out.push({p: 6, t: e.t, short: t("member.page_gap_qend"), text: t("member.page_gap_qend_one", {at: ts(e.t)})});
-      else if (e.kind === "wait") {
-        const hit = waitHitsIn(e, lo, b);
-        if (!hit) continue;
-        const [cnt, latest, earliest] = hit;
-        const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
-        if (prev) { prev.t = Math.max(prev.t, latest); prev.first = Math.min(prev.first, earliest); prev.n += cnt; }
-        else waits.set(key, {t: latest, first: earliest, name: e.name || "", why, n: cnt});
-      }
-    }
-    for (const w of waits.values()) {
-      out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (w.n > 1 ? t("member.page_paren", {text: t("member.page_gap_wait_cnt", {n: w.n})}) : "")});
-    }
+    eventHosts = evBase.length ? evBase : Object.keys(EV.events || {}).filter(id => !isPoolId(id) && id !== DOMAIN_ID);
+    for (const hid of eventHosts) eventsByHost[hid] = evs(hid);
+  } else if (l.host) {
+    eventsByHost[l.host] = evs(l.host);
   }
-  const fa = rowAtt(l, l.host, "lane").filter(x => x.t1 > a && x.t0 < b);
-  if (fa.length) out.push({p: 5.5, t: Math.max(...fa.map(x => x.t1 || 0)), short: t("member.page_gap_fail_short", {n: fa.length}), text: t("member.page_gap_fail_text", {n: fa.length, list: [...new Set(fa.map(x => x.name))].slice(0, 4).join(t("member.page_list_sep")) + (fa.length > 4 ? t("member.page_etc") : "")})});
-  const seen = new Set();
-  const hist = out.sort((x, y) => (x.p - y.p) || ((y.t ?? y.t1 ?? 0) - (x.t ?? x.t1 ?? 0))).filter(x => !seen.has(x.text) && seen.add(x.text));
-  if (opts?.now) {
-    const cur = currentGapWhy(l, a, b, hb, histOutages);
-    return [cur, ...hist.filter(x => x.text !== cur.text)];
-  }
-  return hist;
+  return explainLaneGap({
+    lane: l, a, b, nowFlag: !!opts?.now,
+    hostBands: hb, histOutages, softLimits,
+    eventsByHost, eventHosts,
+    failedAttempts: rowAtt(l, l.host, "lane"),
+    isEph: isEphLane(l), hostById: dc.hostById,
+  });
 }
 function laneGaps(l, js, hb) {
+  const dc = ensurePgDataCache();
+  const cKey = `${l.id}\0${l.away || l.host || ""}`;
+  let cached = dc.gapsByLane.get(cKey);
+  if (cached) return cached;
   const run = [...js.filter(j => j.status !== "queued" && j.start_ts).map(j => [j.start_ts, j.status === "running" ? NOW : j.end_ts || NOW]),
     ...rowAtt(l, l.host, "lane").map(x => [x.t0, x.t1])].sort((x, y) => x[0] - y[0]);
   const gaps = [];
@@ -1782,14 +1956,23 @@ function laneGaps(l, js, hb) {
   // 还有排队任务、却没有在跑的：从上一个结束到现在也是空档（多半正在等）
   if (end != null && l.unfinished && !js.some(j => j.status === "running") && NOW - end > GAP_S) gaps.push([end, NOW, true]);
   const hbCache = l.shared && gaps.length ? new Map() : null;
-  const out = gaps.map(([a, b, now]) => ({a, b, now: !!now, why: gapWhy(l, a, b, hb, hbCache, {now: !!now})}));
+  const out = gaps.map(([a, b, now]) => {
+    const g = {a, b, now: !!now, why: gapWhy(l, a, b, hb, hbCache, {now: !!now})};
+    dc.gapPlans.set(g, buildGapVisualPlan(g));
+    return g;
+  });
   // 往后的空档：worker 推演里排队任务要等别的任务跑完才轮到（after），从前一个预计结束（或现在）到它的预计开始
   let prev = Math.max(NOW, ...js.filter(j => j.status === "running" && j.eta_ts).map(j => j.eta_ts));
   for (const j of js.filter(j => j.status === "queued" && j.plan_start_ts).sort((a, b) => a.plan_start_ts - b.plan_start_ts)) {
-    if (j.plan_start_ts - prev > GAP_S) out.push({a: prev, b: j.plan_start_ts, future: true, why: [{p: 5, short: j.after ? afterShort(j.after) : t("member.page_gap_wait_res"),
-      text: t("member.page_gap_turn_text", {at: ts(j.plan_start_ts), job: j.id, why: j.after ? t("member.page_gap_wait_after", {list: afterText(j.after, D.id)}) : t("member.page_gap_wait_host")})}]});
+    if (j.plan_start_ts - prev > GAP_S) {
+      const g = {a: prev, b: j.plan_start_ts, future: true, why: [{p: 5, short: j.after ? afterShort(j.after) : t("member.page_gap_wait_res"),
+        text: t("member.page_gap_turn_text", {at: ts(j.plan_start_ts), job: j.id, why: j.after ? t("member.page_gap_wait_after", {list: afterText(j.after, D.id)}) : t("member.page_gap_wait_host")})}]};
+      dc.gapPlans.set(g, buildGapVisualPlan(g));
+      out.push(g);
+    }
     prev = Math.max(prev, j.eta_ts || j.plan_start_ts);
   }
+  dc.gapsByLane.set(cKey, out);
   return out;
 }
 // worker 推演里“等谁跑完才轮到”（[[项目, 任务]]）：本项目的写任务名，别的项目写“项目 的 任务”；空档上的短标签别的项目写“让位 项目”
@@ -1837,6 +2020,7 @@ const OC_LAST = new Map(), OC_LK = new Map();     // 「别的项目」行拖动
 const occKey = x => `${x.p}\0${x.lane || ""}\0${x.n}\0${x.t0}\0${x.t1}`;
 function ocPack(hid, visOc) {
   if (!TL.lk) {
+    // 非拖动时按当前可见任务紧凑分道（#247：松手后收紧回可见道数），拖动锁期间走 OC_LK 防跳
     const n = visOc.length ? tlPack(visOc) : 1;
     OC_LAST.set(hid, {n, ks: new Map(visOc.map(x => [occKey(x), {k: x.k, t0: x.t0, t1: x.t1}]))});
     return tlRowLayout(n, OCC_OTHER_LAY);
@@ -1913,7 +2097,8 @@ function drawTimeline() {
   TLH = {};
   if (!TL.lk) OC_LK.clear();
   tlBind(box); tlFrame();
-  const edges = depEdges();
+  const dc = ensurePgDataCache();
+  const edges = dc.edges;
   DEPH.ch = depChain(DEPH.id, edges); box.classList.toggle("dh", !!DEPH.ch);     // 悬停着的那格的上下游：重画时照样高亮（laneRow、depLines 读 DEPH.ch）
   const depShow = LS.get("tldep", true);
   box.classList.toggle("nodep", !depShow);
@@ -1934,7 +2119,7 @@ function drawTimeline() {
   // 车道名右边用计划项配色的圆点标出这段时间里它跑的计划项：图上不止一个计划项时才画（只有一个时标题旁已列出）
   const gsOf = l => laneGroups(rowJobs(l, l.away || l.host).filter(j => win(jobT0(j), barT1(j))));
   const multi = tlLockFlag("multi", new Set(shown.flatMap(([, vis]) => vis.flatMap(gsOf))).size > 1);
-  const pks = new Map(), runIdx = buildRunEtaIndex();
+  const pks = new Map(), runIdx = dc.runEtaIdx;
   // 每台主机一组：表头一行（主机名、利用率、事件），同机别的项目占了卡时一行，下面是这台的车道
   for (const [h, vis] of shown) {
     const hb = hostBands(h.id), allOc = (EV.occ?.[h.id] || []).map(x => ({...x}));
@@ -2046,7 +2231,7 @@ function timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning,
 // 同一格的几条依赖共用最后那根竖干、自然成束
 const DEPH = {id: null, ch: null, pos: null, edges: null};      // 高亮的是哪一格、它的上下游，以及当前时间线的块/折线几何（depLines 填，depAvoid 读）
 const JTAP = {id: null, t: 0};          // 触屏点任务条：第一次高亮，再点才跳到任务明细（tapTwice）
-const depEdges = () => D.jobs.flatMap(j => (j.deps || []).filter(([p]) => p === D.id).map(([, n]) => [n, j.id]));
+const depEdges = (d = D) => (d?.jobs || []).flatMap(j => (j.deps || []).filter(([p]) => p === d.id).map(([, n]) => [n, j.id]));
 const depNext = es => { const m = new Map(); for (const [a, b] of es) (m.get(a) || m.set(a, []).get(a)).push(b); return m; };
 // 一格的整条上下游（只沿依赖，车道顺序不算）：它自己、祖先与子孙；没有上下游的给 null（不淡出别的）
 function depChain(id, edges) {
@@ -2296,15 +2481,34 @@ const PAR_LAY = {base: 24, step: 14, hi: 4, softH: 66, maxH: 126, pad: 6, minSte
 // 分道按「原车道 + 任务名」认：已关闭实例按规格归成一行时，几台实例里可能有同名任务（#674）
 const parKey = j => j.lane + "\0" + j.id;
 function parPack(l, js) {
-  const k = new Map();
-  const xs = js.map(j => jobToTimelineTask(j, {host: l.away || l.host})).filter(task => {
+  const dc = ensurePgDataCache();
+  const hid = l.away || l.host || "";
+  const cKey = `${l.id}\0${hid}`;
+  const hit = dc.packsByLaneHost.get(cKey);
+  if (hit) return hit;
+  const xs = laneTasksOf(l, js, hid).filter(task => {
     const r = tlTaskRange(task, NOW);
     return r.t0 != null && r.t1 != null;
   });
-  const total = xs.length ? tlPack(xs) : 1;
-  const lay = tlRowLayout(total, PAR_LAY);
+  const prevTracks = PG_TRACK_MEM.get(cKey) || null;
+  const nextTracks = new Map();
+  const total = xs.length ? tlPack(xs, {prevTracks, outTracks: nextTracks, keyOf: task => parKey(task.item)}) : 1;
+  PG_TRACK_MEM.set(cKey, nextTracks);
+  const k = new Map();
   xs.forEach(task => k.set(parKey(task.item), task.k));
-  return {...lay, k};
+  const res = {...tlRowLayout(total, PAR_LAY), k, tracksByKey: nextTracks};
+  dc.packsByLaneHost.set(cKey, res);
+  return res;
+}
+function laneTasksOf(l, js, hid = l.away || l.host || "") {
+  const dc = ensurePgDataCache();
+  const cKey = `${l.id}\0${hid}`;
+  let list = dc.tasksByLaneHost.get(cKey);
+  if (!list) {
+    list = (js || []).map(j => jobToTimelineTask(j, {host: hid}));
+    dc.tasksByLaneHost.set(cKey, list);
+  }
+  return list;
 }
 const jobSeenKey = j => j.hold ? "hold" : j.status === "failed" ? (j.killed ? "killed" : "failed") : j.status;
 // 汇总在跑任务预计结束时间，用于检测排队任务 after 指向的运行任务 ETA 是否晚于推演排队起点（仅提示，不本地重排程，#1614）
@@ -2382,17 +2586,25 @@ function laneLab(l, gs, y, h, c, pk) {
   for (const j of js) { const e0 = barT1(j); if (e0 != null && e0 > c.t1 && j.status !== "done" && jobT0(j) != null) beyond = Math.max(beyond || 0, e0); }
   return beyond ? s + `<text x="${c.W - c.R + 6}" y="${y + h / 2 + 4}" style="fill:var(--fg)">→ ${ts(beyond)}</text>` : s;
 }
-// 依赖线消费统一布局输出的真实子轨/聚合簇矩形坐标（#1624）：独立条保留未横向截短端点 x0/x1，聚合簇锚定到簇矩形；带外也算几何以保证跨带与整图一致
+// 依赖线消费视口层缓存的统一布局矩形坐标（#1624/#1625）：平移缩放只重算视口层，数据层（任务规范化、轨道与事件区间）保持命中
 function laneMeasure(l, js, pk, y, h, c, used, visible) {
   const r = c.nrow = (c.nrow || 0) + 1, pos = c.pos ||= Object.create(null);
   const hid = l.away || l.host;
-  const tasks = js.map(j => jobToTimelineTask(j, {host: hid}));
-  const rowLay = tlBuildRowLayout({
-    rowKey: `lane:${hid}:${l.id}`,
-    tasks,
-    y, h, layout: pk, c, now: NOW,
-    trackOf: task => pk.n === 1 ? 0 : (pk.k.get(parKey(task.item)) || 0),
-  });
+  const dc = ensurePgDataCache();
+  const vpc = ensurePgVpCache(c, dc.rev);
+  const rowKey = `lane:${hid}:${l.id}`;
+  const vpKey = `${rowKey}|${y}|${h}|${pk.n}|${pk.over ? 1 : 0}`;
+  let rowLay = vpc.rows.get(vpKey);
+  if (!rowLay) {
+    const tasks = laneTasksOf(l, js, hid);
+    rowLay = tlBuildRowLayout({
+      rowKey,
+      tasks,
+      y, h, layout: pk, c, now: NOW,
+      trackOf: task => pk.n === 1 ? 0 : (pk.k.get(parKey(task.item)) || 0),
+    });
+    vpc.rows.set(vpKey, rowLay);
+  }
   for (const bar of rowLay.bars) {
     for (const task of bar.members) {
       const j = task.item, {t0, t1} = tlTaskRange(task, NOW);
@@ -2418,12 +2630,13 @@ function laneMeasure(l, js, pk, y, h, c, used, visible) {
 }
 function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx) {
   let s = "";
-  // 空档：当前尾部/未来空档居中显示主因；历史空档按区间边界分段归因，短事件空间不足只留标记与悬停
+  const dc = ensurePgDataCache();
+  // 空档只消费 buildGapVisualPlan 产出的纯数据计划，不在 SVG 绘制阶段做归因推理（#1625）
   for (const g of l.away || l.eph_spec || isSharedWait(l) ? [] : laneGaps(l, js, hb)) {     // 已关闭实例的归组车道、物理机共享认领行与待认领行不画车道空档
     if (!c.win(g.a, g.b)) continue;
-    const xa = c.cl(g.a), xb = c.cl(g.b), gw = xb - xa, top1 = g.why[0];
+    const xa = c.cl(g.a), xb = c.cl(g.b), gw = xb - xa;
     if (c.vwin(g.a, g.b)) c.seen.add("gap");
-    const segs = !g.now && !g.future ? gapSegs(g) : [];
+    const plan = dc.gapPlans.get(g) || buildGapVisualPlan(g);
     const drawPill = (sx0, sx1, lab, muted = true) => {
       const sw = sx1 - sx0;
       const lbl = fit(lab, Math.min(sw - 10, 220)), tw = Math.min(sw - 6, [...lbl].reduce((a, ch) => a + (ch.charCodeAt(0) > 0x2e80 ? 10.5 : 5.8), 0) + 8);
@@ -2432,39 +2645,29 @@ function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx) {
     };
     s += `<line x1="${xa}" x2="${xb}" y1="${y + h / 2}" y2="${y + h / 2}" stroke="var(--faint)" stroke-dasharray="2 3"/>`;
     s += `<rect x="${xa}" y="${y + 4}" width="${Math.max(4, gw)}" height="${h - 8}" fill="transparent" ${tip(gapTip(g))}/>`;
-    if (!segs.length) {
-      if (gw > 34) s += drawPill(xa, xb, top1 ? top1.short : t("member.page_gap_unknown"), !!top1);
+    if (plan.mode === "single") {
+      if (gw > 34) s += drawPill(xa, xb, plan.item ? plan.item.short : t("member.page_gap_unknown"), !!plan.item);
     } else {
-      const fb = g.why.find(x => !(x.t0 != null && x.t1 != null && x.t1 > x.t0) && !["restart", "renew", "eph_down"].includes(x.k));
       const usedEv = new Set();
-      let widestGap = null;
-      for (const seg of segs) {
-        const sx0 = c.cl(seg.t0), sx1 = c.cl(seg.t1), sw = sx1 - sx0;
-        if (sx1 <= xa || sx0 >= xb) continue;
-        if (!seg.item) {
-          if (!widestGap || sw > widestGap.sw) widestGap = {sx0, sx1, sw, t0: seg.t0, t1: seg.t1};
-          continue;
-        }
-        const k = seg.item.k, isSoft = !!(seg.item.soft || k === "deadline_soft");
-        const segEvs = isSoft ? segNonIvEvents(g, seg.t0, seg.t1, seg.item.p) : [];
-        if (segEvs.length) usedEv.add(segEvs[0]);
-        const lab = segEvs.length ? segEvs[0].short : seg.item.short;
+      for (const seg of plan.segments) {
+        if (!seg.item) continue;
+        const sx0 = Math.max(xa, c.cl(seg.t0)), sx1 = Math.min(xb, c.cl(seg.t1)), sw = sx1 - sx0;
+        if (sx1 <= xa || sx0 >= xb || sw <= 0) continue;
+        if (seg.events.length) usedEv.add(seg.events[0]);
+        const k = seg.item.k;
         const col = k === "down" ? "var(--bad)" : k === "ephoff" || k === "nospan" ? "var(--faint)" : k === "ret" ? "var(--accent)" : "var(--warn)";
         const dash = k === "deadline_soft" ? ` stroke-dasharray="3 2"` : "";
         s += `<line x1="${sx0}" x2="${sx1}" y1="${y + h / 2}" y2="${y + h / 2}" stroke="${col}" stroke-width="${k === "deadline_soft" ? 1.5 : 2}" stroke-opacity=".85"${dash} style="pointer-events:none"/>`;
-        s += sw > 34 ? drawPill(sx0, sx1, lab, true)
+        s += sw > 34 ? drawPill(sx0, sx1, seg.label, true)
           : `<rect class="gap-mk" x="${(sx0 + sx1) / 2 - 2}" y="${y + h / 2 - 3}" width="4" height="6" rx="1" fill="${col}" stroke="var(--card)" stroke-width="1" style="pointer-events:none"/>`;
-        const tipSeen = new Set(), tipItems = [...segEvs, seg.item].filter(x => !tipSeen.has(x.text) && tipSeen.add(x.text));
-        const tipLines = tipItems.slice(0, GAP_TIP_MAX).map(x => x.text);
-        if (tipItems.length > GAP_TIP_MAX) tipLines.push(t("member.page_gap_more", {n: tipItems.length - GAP_TIP_MAX}));
+        const tipLines = seg.tipItems.slice(0, GAP_TIP_MAX).map(x => x.text);
+        if (seg.tipItems.length > GAP_TIP_MAX) tipLines.push(t("member.page_gap_more", {n: seg.tipItems.length - GAP_TIP_MAX}));
         const segTip = `${t("member.page_gap_head", {t0: ts(seg.t0), t1: ts(seg.t1), dur: dur(seg.t1 - seg.t0)})}\n${tipLines.join("\n")}`;
         s += `<rect x="${sx0}" y="${y + 4}" width="${Math.max(4, sw)}" height="${h - 8}" fill="transparent" ${tip(segTip)}/>`;
       }
-      if (widestGap && widestGap.sw > 34) {
-        const gapEv = segNonIvEvents(g, widestGap.t0, widestGap.t1, Infinity)[0] || fb;
-        if (!gapEv || !usedEv.has(gapEv)) {
-          s += drawPill(widestGap.sx0, widestGap.sx1, gapEv ? gapEv.short : t("member.page_gap_unknown"), !!gapEv);
-        }
+      const widest = pickVisibleWidestGap(plan, c, xa, xb, usedEv);
+      if (widest) {
+        s += drawPill(widest.sx0, widest.sx1, widest.event ? widest.event.short : t("member.page_gap_unknown"), !!widest.event);
       }
     }
   }

@@ -1547,11 +1547,11 @@ const C=mkCtx(fs.readFileSync(p.ovJs,'utf8'), {...p.ov, occ_days:2, occ_plan_mor
 run(C, 'TL.cfg.set("tl","day"); TL.v=null; render(true);');
 const resolvers=[];
 C.__mock=(url)=>new Promise(r=>{if(url.includes('plan_only=1')) resolvers.push(r);});
-run(C, 'etagFetch=(url)=>__mock(url); OCC_FULL.inflight=0; OCC_PLAN.inflightH=36; OCC_PLAN.chunks=[]; drawTimeline();');
+run(C, 'etagFetch=(url)=>__mock(url); TIMELINE_STORE.inFlight.fullDays=0; TIMELINE_STORE.inFlight.planH=36; TIMELINE_STORE.forecast.chunks=[]; drawTimeline();');
 const hintNoCache=C.document.getElementById('tlctl').innerHTML;
-run(C, 'OCC_PLAN.chunks=[{from:D.generated+12*3600,until:D.generated+36*3600,occ:{}}]; drawTimeline();');
+run(C, 'TIMELINE_STORE.forecast.chunks=[{from:D.generated+12*3600,until:D.generated+36*3600,occ:{}}]; drawTimeline();');
 const hintWithCache=C.document.getElementById('tlctl').innerHTML;
-run(C, 'OCC_PLAN.chunks=[]; OCC_PLAN.inflightH=0; OCC_PLAN.prom=null; OCC_PLAN.reqGen=null; OCC_PLAN.gen=null; globalThis.__p=loadOverviewOccPlan(36, {force:true}); drawTimeline();');
+run(C, 'TIMELINE_STORE.forecast.chunks=[]; TIMELINE_STORE.inFlight.planH=0; TIMELINE_STORE.inFlight.planProm=null; TIMELINE_STORE.inFlight.planReqGen=null; TIMELINE_STORE.forecast.gen=null; globalThis.__p=loadOverviewOccPlan(36, {force:true}); drawTimeline();');
 const hintInflight=C.document.getElementById('tlctl').innerHTML;
 (async()=>{
   const last=resolvers.at(-1); last({notModified:true, body:{}});
@@ -1559,8 +1559,8 @@ const hintInflight=C.document.getElementById('tlctl').innerHTML;
   const hintAfter304=C.document.getElementById('tlctl').innerHTML;
   const g1=p.ov.generated, item=(t0,n,d=7200)=>({p:'p1',n,lane:'l1',t0,t1:t0+d,g:[0],st:'plan'});
   C.__baseOcc={'srv-a':[item(g1+12*3600+60,'dup_a'), item(g1+11*3600,'early_a',3600)]};
-  run(C, `OCC_PLAN.gen=${g1}; OCC_PLAN.until=${g1+36*3600}; OCC_PLAN.merged=null; OCC_PLAN.chunks=[{from:${g1+12*3600},until:${g1+36*3600},occ:{'srv-a':[${JSON.stringify(item(g1+12*3600+60,'dup_a'))}]}}];`);
-  const merged=run(C, 'occMergePlan(__baseOcc)["srv-a"]');
+  run(C, `TIMELINE_STORE.forecast.gen=${g1}; TIMELINE_STORE.forecast.dataGen=${g1}; TIMELINE_STORE.forecast.until=${g1+36*3600}; TIMELINE_STORE._view=null; TIMELINE_STORE.forecast.chunks=[{from:${g1+12*3600},until:${g1+36*3600},occ:{'srv-a':[${JSON.stringify(item(g1+12*3600+60,'dup_a'))}]}}];`);
+  const merged=run(C, `tlStoreMaterialize(__baseOcc, ${g1}, {useChunks:true})["srv-a"]`);
   const lanes=run(C, `tlPack(${JSON.stringify(merged)})`);
   const etaCellHasNum=run(C, 'jobsTable(D.hosts.flatMap(h=>(h.status?.running||[]).map(j=>({...j,h}))), false)').includes('<td class="sm num"');
   console.log(JSON.stringify({hintNoCache,hintWithCache,hintInflight,hintAfter304,dup:merged.filter(x=>x.n==='dup_a').length,early:merged.filter(x=>x.n==='early_a').length,lanes,etaCellHasNum}));
@@ -1577,7 +1577,7 @@ const hintInflight=C.document.getElementById('tlctl').innerHTML;
         self.assertTrue(res["etaCellHasNum"])
 
     def test_overview_occ_full_plan_complete(self):
-        """#1602 OCC_FULL.planComplete=true 跨代次刷新不并发拉 OCC_PLAN，并作废旧 OCC_PLAN 请求。"""
+        """#1602 TIMELINE_STORE.forecast.planComplete=true 跨代次刷新不并发拉 plan_only，并作废旧请求。"""
         from tests.pages import snapshots as SN
         js = """
 const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');
@@ -1588,14 +1588,14 @@ run(C, 'TL.cfg.set("tl","week"); TL.v=null; render(true);');
 const calls=[]; let resolveFull=null;
 C.__mock=(url)=>{calls.push(url); return new Promise(r=>{if(url.includes('days=7')) resolveFull=r;});};
 const item={p:'p1',n:'full_p',lane:'l1',t0:g1+13*3600,t1:g1+15*3600,g:[0],st:'plan'};
-run(C, `etagFetch=(url)=>__mock(url); OCC_FULL.occ={'srv-a':[${JSON.stringify(item)}]}; OCC_FULL.days=7; OCC_FULL.planComplete=true; OCC_FULL.gen=${g1}; OCC_PLAN.chunks=[{from:${g1+12*3600},until:${g1+36*3600},occ:{}}]; D={...D, generated:${g2}, occ_plan_until:${g2+12*3600}}; ensureOverviewOcc();`);
+run(C, `etagFetch=(url)=>__mock(url); TIMELINE_STORE.fullOcc={'srv-a':[${JSON.stringify(item)}]}; TIMELINE_STORE.history.days=7; TIMELINE_STORE.forecast.planComplete=true; TIMELINE_STORE.history.gen=${g1}; TIMELINE_STORE.forecast.chunks=[{from:${g1+12*3600},until:${g1+36*3600},occ:{}}]; D={...D, generated:${g2}, occ_plan_until:${g2+12*3600}}; ensureOverviewOcc();`);
 const crossSrcHasFull=run(C, 'occSource()["srv-a"].some(x=>x.n==="full_p")');
-run(C, `OCC_PLAN.chunks=[{from:${g2+12*3600},until:${g2+36*3600},occ:{}}]; OCC_PLAN.inflightH=36; OCC_PLAN.req=5;`);
-const planReq=run(C, 'OCC_PLAN.req');
+run(C, `TIMELINE_STORE.forecast.chunks=[{from:${g2+12*3600},until:${g2+36*3600},occ:{}}]; TIMELINE_STORE.inFlight.planH=36; TIMELINE_STORE.inFlight.planReq=5;`);
+const planReq=run(C, 'TIMELINE_STORE.inFlight.planReq');
 (async()=>{
   resolveFull({notModified:false, body:{occ:{'srv-a':[]}, days:7, plan_more:false}});
   await new Promise(r=>setTimeout(r,0));
-  const cleared=run(C, '({req:OCC_PLAN.req, chunks:OCC_PLAN.chunks.length, inflightH:OCC_PLAN.inflightH, merged:OCC_PLAN.merged})');
+  const cleared=run(C, '({req:TIMELINE_STORE.inFlight.planReq, chunks:TIMELINE_STORE.forecast.chunks.length, inflightH:TIMELINE_STORE.inFlight.planH, view:TIMELINE_STORE._view})');
   console.log(JSON.stringify({calls, crossSrcHasFull, planReq, cleared}));
 })();
 """
@@ -1606,7 +1606,8 @@ const planReq=run(C, 'OCC_PLAN.req');
         self.assertEqual(len([u for u in res["calls"] if "days=7" in u]), 1)
         self.assertTrue(res["crossSrcHasFull"])
         self.assertEqual((res["cleared"]["chunks"], res["cleared"]["inflightH"]), (0, 0))
-        self.assertIsNone(res["cleared"]["merged"])
+        view = res["cleared"]["view"]
+        self.assertTrue(view is None or (view["baseOcc"] == {"srv-a": []} and view["key"].split("|")[3] == "0"))
         self.assertGreater(res["cleared"]["req"], res["planReq"])
 
     def test_tlshow_preserves_defs_and_settop_morphs(self):
