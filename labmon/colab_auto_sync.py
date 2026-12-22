@@ -437,7 +437,8 @@ class AutoSync:
             if not self._authorized(job):
                 raise ValueError("同步授权到期")
             result = CD.run_remote_drive_action(action, args, auth_provider=provider, server=job["session_name"],
-                                                runner=host.runner, colab_config=host.colab_config, timeout=timeout,
+                                                runner=host.runner, colab_config=host.colab_config,
+                                                colab_auth=host.colab_auth, timeout=timeout,
                                                 colab_bin=host.colab_bin, managed_check=authorized, on_step=log)
             if log:
                 log("done")

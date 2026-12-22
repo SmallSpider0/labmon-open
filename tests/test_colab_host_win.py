@@ -61,8 +61,17 @@ class WindowsHostTest(MediumTest):
                 self.task["state"] = 4 if action == "/Run" else 3
         return subprocess.CompletedProcess(argv, rc, out, "")
 
-    def install(self):
-        return host.install_service(pool_id=self.pool, urls=[], token=self.token, colab_bin="D:/合成 CLI/colab.exe")
+    def install(self, *, colab_auth=None):
+        return host.install_service(
+            pool_id=self.pool, urls=[], token=self.token,
+            colab_bin="D:/合成 CLI/colab.exe", colab_auth=colab_auth,
+        )
+
+    def test_install_persists_colab_auth_in_launcher_args(self):
+        self.install(colab_auth="ADC")
+        args = win._args(self.script)
+        idx = args.index("--colab-auth")
+        self.assertEqual(args[idx:idx + 2], ["--colab-auth", "adc"])
 
     def test_cli_lifecycle_and_reinstall(self):
         self.assertFalse(host.service_status(self.pool)["installed"])

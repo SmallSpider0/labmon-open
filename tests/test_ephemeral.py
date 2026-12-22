@@ -2241,7 +2241,8 @@ class EphemeralSyncCliTest(_EphemeralSelfService, LargeTest):
         with mock.patch("sys.stderr", err_buf):
             rc = EP.sync_colab_usage(colab_bin=str(fake_auth_err))
         self.assertNotEqual(rc, 0)
-        self.assertIn("colab login", err_buf.getvalue())
+        self.assertEqual(err_buf.getvalue().count("colab usage"), 1)
+        self.assertIn("colab usage", err_buf.getvalue())
 
 
 class EphemeralLocalCliTest(LargeTest):
@@ -5278,6 +5279,25 @@ class TestC5ThinClientProcesses(_ThinClientState, LargeTest):
         self.assertTrue(sent[-1]["closing"])
         self.assertEqual(sent[-1]["jobs"][0]["status"], "failed")
         self.assertEqual(len(unassigned), 1)
+
+    def test_sync_colab_usage_and_cli_passthrough_auth(self):
+        """#1570：colab sync 与 drive-cleanup 透传 --colab-auth，非法值返回退出码 2。"""
+        from labmon import __main__ as CLI
+        proc = subprocess.CompletedProcess(["colab"], 0, stdout="Current balance: 10 CU\nUsage rate: 0 CU/hr\nActive assignments: 0\n", stderr="")
+        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
+                mock.patch.object(EP, "read_drive_quota", return_value=None), \
+                mock.patch.object(EP.CC, "run", return_value=proc) as m_run, \
+                mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(EP.sync_colab_usage(colab_config="/c.json", colab_auth="ADC", dry_run=True), 0)
+        self.assertEqual(m_run.call_args.args[0], ["colab", "--config", "/c.json", "--auth", "adc", "usage"])
+        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(EP.sync_colab_usage(colab_auth="bad"), 2)
+        with mock.patch.object(EP, "sync_colab_usage", return_value=0) as m_sync:
+            self.assertEqual(CLI.main(["colab", "sync", "--colab-auth", "ADC", "--dry-run"]), 0)
+        self.assertEqual(m_sync.call_args.kwargs["colab_auth"], "adc")
+        with mock.patch.object(EP, "drive_cleanup_cli", return_value=0) as m_dc:
+            self.assertEqual(CLI.main(["colab", "drive-cleanup", "--colab-auth", "ADC"]), 0)
+        self.assertEqual(m_dc.call_args.kwargs["colab_auth"], "adc")
 
 
 if __name__ == "__main__":

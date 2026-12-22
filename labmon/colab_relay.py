@@ -1,7 +1,7 @@
 """本机侧 Colab 中继上报 `labmon colab relay`（#577）：给只在内网、没有公网或边缘入口的看板用。
 
 这里只做“本机拉取 + 经内网上报”这一层：
-- 每轮在本机跑一次 `colab [--config P] exec [-s S] --timeout T`，经 stdin 把 labmon_ephemeral 里现成的函数
+- 每轮在本机跑一次 `colab [--config P] [--auth A] exec [-s S] --timeout T`，经 stdin 把 labmon_ephemeral 里现成的函数
   （relay_probe 及其用到的采样、进程核对、日志增量读取）送进远端 kernel 跑一遍，取回一份 JSON；
 - 取回的结果交给 labmon_ephemeral.EphemeralTracker：采样经注入的 _RemoteSampler，日志经 _LogTailer 按行解析，
   payload、滑窗与峰值、心跳重试、远程 stop、收尾与释放理由都只在 EphemeralTracker 一处；
@@ -213,18 +213,39 @@ def build_remote_py_source(entry: str, args: dict[str, Any]) -> str:
     ) % (_BEGIN_MARK, _END_MARK, ascii(remote_source((entry,))), ascii(entry), ascii(json.dumps(args, ensure_ascii=True)))
 
 
+COLAB_AUTH_MODES = ("oauth2", "adc")
+
+
+def normalize_colab_auth(colab_auth: str | None) -> str | None:
+    """校验并归一化 --colab-auth 取值（唯一实现）；None/空串表示不传走上游默认。"""
+    if colab_auth is None:
+        return None
+    if not isinstance(colab_auth, str):
+        raise ValueError(f"--colab-auth 必须为字符串：{colab_auth!r}")
+    norm = colab_auth.strip().lower()
+    if not norm:
+        return None
+    if norm not in COLAB_AUTH_MODES:
+        raise ValueError(f"不支持的 --colab-auth 取值：{colab_auth!r}（仅支持 oauth2 或 adc）")
+    return norm
+
+
 def build_colab_argv(
     colab_bin: str,
     subcmd: str,
     *,
     colab_config: str | None = None,
+    colab_auth: str | None = None,
     server: str | None = None,
     extra_args: Sequence[str] | None = None,
 ) -> list[str]:
-    """google-colab-cli 的参数：--config 是全局选项放子命令前，-s 是子命令选项放子命令后；不经 shell。"""
+    """google-colab-cli 的参数：--config 与 --auth 是全局选项放子命令前，-s 是子命令选项放子命令后；不经 shell。"""
     argv = [colab_bin]
     if colab_config:
         argv.extend(["--config", colab_config])
+    auth = normalize_colab_auth(colab_auth)
+    if auth:
+        argv.extend(["--auth", auth])
     argv.append(subcmd)
     if server:
         argv.extend(["-s", server])
@@ -274,6 +295,7 @@ def exec_source_with_env(
     env: dict[str, str] | None = None,
     entry: str = "",
     colab_config: str | None = None,
+    colab_auth: str | None = None,
     server: str | None = None,
     timeout: float = DEFAULT_PROBE_TIMEOUT,
     idle_timeout: float | None = None,
@@ -287,6 +309,7 @@ def exec_source_with_env(
     - 上传后在远端读后即删，若执行异常或回包丢失则在 finally 补删远端临时文件；
     - 校验远端标记 JSON 绝不回显任何 *_TOKEN 字段值。
     """
+    auth = normalize_colab_auth(colab_auth)
     drive = entry == "drive_sync"
     deadline = deadline if deadline is not None else time.monotonic() + timeout + (0 if drive else 5)
     work_until = deadline - (ENV_CLEANUP_RESERVE_S if drive and env else 0)
@@ -297,7 +320,7 @@ def exec_source_with_env(
         if idle_timeout is not None:
             limit = min(limit, idle_timeout)
         seconds = str(max(1, math.floor(limit))) if drive else f"{limit:g}"
-        return build_colab_argv(colab_bin, "exec", colab_config=colab_config, server=server,
+        return build_colab_argv(colab_bin, "exec", colab_config=colab_config, colab_auth=auth, server=server,
                                 extra_args=["--timeout", seconds])
 
     def checked_source(argv):
@@ -316,7 +339,7 @@ def exec_source_with_env(
             if remote_path and env:
                 if on_step:
                     on_step("upload")
-                upload = build_colab_argv(colab_bin, "upload", colab_config=colab_config, server=server)
+                upload = build_colab_argv(colab_bin, "upload", colab_config=colab_config, colab_auth=auth, server=server)
                 _upload_env(runner, [*upload, remote_path], env, min(20, timeout, work_until - time.monotonic()))
             if drive:
                 # 上传后按总剩余时间重算 VM 和外层进程的预算。
@@ -368,12 +391,13 @@ def exec_remote(
     args: dict[str, Any],
     *,
     colab_config: str | None = None,
+    colab_auth: str | None = None,
     server: str | None = None,
     timeout: float = DEFAULT_PROBE_TIMEOUT,
     wait: Callable[[float], None] = time.sleep,
     deadline: float | None = None,
 ) -> dict[str, Any]:
-    """经一次短 `colab [--config P] exec [-s S] --timeout T` 在远端跑 labmon_ephemeral 的 entry(args)，取回 JSON（relay 与 launch 共用，#675）。"""
+    """经一次短 `colab [--config P] [--auth A] exec [-s S] --timeout T` 在远端跑 labmon_ephemeral 的 entry(args)，取回 JSON（relay 与 launch 共用，#675）。"""
     env = None
     call_args = args
     if entry == "launch_detached":
@@ -393,6 +417,7 @@ def exec_remote(
         env=env,
         entry="" if args.get("claim") or args.get("limit") or args.get("drive_action") == "failed" else entry,
         colab_config=colab_config,
+        colab_auth=colab_auth,
         server=server,
         timeout=timeout,
         wait=wait,
@@ -472,6 +497,7 @@ class ColabRelay:
         *,
         colab_bin: str = "colab",
         colab_config: str | None = None,
+        colab_auth: str | None = None,
         server: str | None = None,
         pid: int | None = None,
         log_path: str | None = None,
@@ -488,6 +514,7 @@ class ColabRelay:
             raise ValueError("--max-probe-fails 必须为非负整数")
         self.colab_bin = colab_bin
         self.colab_config = colab_config
+        self.colab_auth = normalize_colab_auth(colab_auth)
         self.server = server
         self.pid = pid
         self.log_path = log_path
@@ -501,13 +528,13 @@ class ColabRelay:
         self.tailer = LE._LogTailer(log_path) if log_path else None
         self.wake = threading.Event()
         self.local_sig = 0
-        self.sync = EP.PeriodicSync(colab_bin, colab_config=colab_config)     # 中继不跑 keepalive，余额同样每 15 分钟顺带同步（#700）
+        self.sync = EP.PeriodicSync(colab_bin, colab_config=colab_config, colab_auth=self.colab_auth)     # 中继不跑 keepalive，余额同样每 15 分钟顺带同步（#700）
 
     # ---- colab exec 一层 ----
     def call_remote(self, entry: str, args: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
         eff = self.probe_timeout if timeout is None else max(1.0, float(timeout))
-        return exec_remote(self._runner, self.colab_bin, entry, args, colab_config=self.colab_config, server=self.server,
-                           timeout=eff, wait=self._backoff)
+        return exec_remote(self._runner, self.colab_bin, entry, args, colab_config=self.colab_config,
+                           colab_auth=self.colab_auth, server=self.server, timeout=eff, wait=self._backoff)
 
     def _backoff(self, delay: float) -> None:
         self._wait(delay)
@@ -525,8 +552,9 @@ class ColabRelay:
         return self.call_remote("relay_probe", args, timeout=timeout)
 
     def release_vm(self) -> None:
-        """释放远端实例：本机 colab [--config P] stop [-s S]（EphemeralTracker 的 releaser）。"""
-        argv = build_colab_argv(self.colab_bin, "stop", colab_config=self.colab_config, server=self.server)
+        """释放远端实例：本机 colab [--config P] [--auth A] stop [-s S]（EphemeralTracker 的 releaser）。"""
+        argv = build_colab_argv(self.colab_bin, "stop", colab_config=self.colab_config,
+                                colab_auth=self.colab_auth, server=self.server)
         try:
             rc, out, err = CC.colab(self._runner, argv, max(30.0, self.probe_timeout),
                                     deadline=time.monotonic() + max(30.0, self.probe_timeout), idempotent=True)
@@ -740,6 +768,7 @@ def relay_cli(
     phase: str | None = None,
     colab_bin: str | None = None,
     colab_config: str | None = None,
+    colab_auth: str | None = None,
     server: str | None = None,
     stop_vm: bool = False,
     probe_timeout: float = DEFAULT_PROBE_TIMEOUT,
@@ -755,7 +784,7 @@ def relay_cli(
     try:
         parsed_gpus = LE._parse_gpus(gpus)
         relay = ColabRelay(
-            colab_bin=exe, colab_config=colab_config, server=server, pid=pid, log_path=log_path,
+            colab_bin=exe, colab_config=colab_config, colab_auth=colab_auth, server=server, pid=pid, log_path=log_path,
             drive_root=drive_root, interval=interval, grace_s=grace_s, probe_timeout=probe_timeout,
             max_probe_fails=max_probe_fails, runner=runner,
         )

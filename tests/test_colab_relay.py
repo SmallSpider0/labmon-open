@@ -20,7 +20,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 import fixtures as FX  # noqa: E402
-from sizes import LargeTest, MediumTest  # noqa: E402
+from sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 
 from labmon import __main__ as CLI  # noqa: E402
 from labmon import client  # noqa: E402
@@ -1226,6 +1226,65 @@ class TestRelayEndToEndBoard(LargeTest):
             0,
         )
         self.assertEqual(EP.load_json(EP._file("colab-override"), None)["instance_id"], "manual-id-99")
+
+
+class TestColabAuthPassthrough(SmallTest):
+    def test_normalize_and_build_colab_argv_auth(self):
+        self.assertIsNone(CR.normalize_colab_auth(None))
+        self.assertIsNone(CR.normalize_colab_auth(""))
+        self.assertIsNone(CR.normalize_colab_auth("   "))
+        self.assertEqual(CR.normalize_colab_auth("ADC"), "adc")
+        self.assertEqual(CR.normalize_colab_auth(" oauth2 "), "oauth2")
+        for bad in ("service_account", "token", 123):
+            with self.assertRaises(ValueError):
+                CR.normalize_colab_auth(bad)  # type: ignore[arg-type]
+        self.assertEqual(
+            CR.build_colab_argv("/usr/local/bin/colab", "usage", colab_auth="ADC"),
+            ["/usr/local/bin/colab", "--auth", "adc", "usage"],
+        )
+        self.assertEqual(
+            CR.build_colab_argv("colab", "exec", colab_config="/tmp/c.json", colab_auth="adc", server="s1", extra_args=["--timeout", "9"]),
+            ["colab", "--config", "/tmp/c.json", "--auth", "adc", "exec", "-s", "s1", "--timeout", "9"],
+        )
+        self.assertEqual(
+            CR.build_colab_argv("colab", "stop", colab_config="/tmp/c.json", colab_auth="", server="s1"),
+            ["colab", "--config", "/tmp/c.json", "stop", "-s", "s1"],
+        )
+
+    def test_exec_source_relay_and_cli_passthrough_auth(self):
+        self.enterContext(mock.patch.object(CR.CC, "MIN_INTERVAL", 0))
+        self.enterContext(mock.patch.object(CR.CC, "_last", {}))
+        seen: list[list[str]] = []
+
+        def fake_runner(argv, _timeout, _stdin):
+            seen.append(list(argv))
+            if "upload" in argv:
+                return 0, "", ""
+            return 0, _wrap_json({"ok": True}), ""
+
+        CR.exec_source_with_env(
+            fake_runner, "colab", lambda _p: "print(1)", env={"LABMON_AGENT_TOKEN": "tok"},
+            colab_config="/c.json", colab_auth="ADC", server="s1", timeout=10,
+        )
+        self.assertEqual(seen[0][:6], ["colab", "--config", "/c.json", "--auth", "adc", "upload"])
+        self.assertEqual(seen[1][:6], ["colab", "--config", "/c.json", "--auth", "adc", "exec"])
+        seen.clear()
+        CR.exec_remote(fake_runner, "colab", "relay_probe", {"first": True}, colab_auth="adc", server="s1")
+        self.assertEqual(seen[0][:4], ["colab", "--auth", "adc", "exec"])
+        seen.clear()
+        relay = CR.ColabRelay(colab_bin="colab", colab_config="/c.json", colab_auth="ADC", server="s1", runner=fake_runner)
+        self.assertEqual(relay.sync.colab_auth, "adc")
+        relay.call_remote("relay_probe", {"first": True})
+        relay.release_vm()
+        self.assertEqual(seen[0][:6], ["colab", "--config", "/c.json", "--auth", "adc", "exec"])
+        self.assertEqual(seen[1], ["colab", "--config", "/c.json", "--auth", "adc", "stop", "-s", "s1"])
+        with mock.patch.object(CR, "relay_cli", return_value=0) as m:
+            self.assertEqual(CLI.main(["colab", "relay", "--project", "p", "--job", "j", "--colab-auth", "ADC"]), 0)
+        self.assertEqual(m.call_args.kwargs["colab_auth"], "adc")
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+            CLI.main(["colab", "relay", "--project", "p", "--job", "j", "--colab-auth", "invalid"])
+        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), mock.patch("sys.stderr"):
+            self.assertEqual(CR.relay_cli(project="p", job="j", colab_auth="invalid"), 2)
 
 
 if __name__ == "__main__":

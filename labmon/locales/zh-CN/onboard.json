@@ -75,7 +75,7 @@
   "ai_colab_goal": "接入 `{pid}`{labelPart}{urlPart}的个人 Colab 供给端。",
   "ai_colab_cli_ready": "若本机未装或版本旧，先运行 `labmon update` 或安装，并停下来让我本人运行 `labmon login`。",
   "ai_colab_cli_missing": "若未装或未登录 `labmon`，先从上述地址安装 CLI 与 skill{caPart}，并停下来让我本人运行 `labmon login`。",
-  "ai_colab_steps": "按 `lab-experiments` skill（`SKILL.md`、`colab.md`）执行：① 检查 `google-colab-cli >= 0.8.0`（升级前征得我同意，让我本人 `colab login`）；② 让我本人 `labmon colab drive-login` 并跑 `{driveSetupCmd}`；③ `labmon colab host token --pool {pid} --save`（`0600` 落盘，勿读勿打印）。",
+  "ai_colab_steps": "按 `lab-experiments` skill（`SKILL.md`、`colab.md`）执行：① 检查 `google-colab-cli >= 0.8.0`（升级前征得我同意，让我本人 `colab usage`）；② 让我本人 `labmon colab drive-login` 并跑 `{driveSetupCmd}`；③ `labmon colab host token --pool {pid} --save`（`0600` 落盘，勿读勿打印）。",
   "ai_colab_verify": "运行 `labmon colab host install --pool {pid}`，再用 `labmon colab host status --pool {pid} --json` 核验在线与 Drive 状态。",
   "ai_colab_sec": "绝不要向我索要口令、设置码、供给端令牌、Google 密码或任何私钥。",
   "ai_cm_goal": "在当前课题项目按需使用共享 Colab 池 `{pid}`{labelPart}跑实验{urlPart}。",

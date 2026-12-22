@@ -3011,7 +3011,7 @@ function colabOwnerManualFold(pid, opts = {}) {
     <summary class="sm mut">${esc(opts.summary || t("colab.man_summary"))}</summary>
     <div class="colab-manual-body">
       <div class="row wrap" style="justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px">
-        <span class="sm mut">${t("colab.man_intro_cli", {min: "<code>google-colab-cli &gt;= 0.8.0</code>", cmd: "<code>pip install -U google-colab-cli</code>", login: "<code>colab login</code>"})}</span>
+        <span class="sm mut">${t("colab.man_intro_cli", {min: "<code>google-colab-cli &gt;= 0.8.0</code>", cmd: "<code>pip install -U google-colab-cli</code>", login: "<code>colab usage</code>"})}</span>
         <button type="button" class="btn mini-btn" data-copy="${esc(manualCmdAll)}">${esc(t("colab.man_copy_all"))}</button>
       </div>
       <ol class="colab-manual-ol sm">
