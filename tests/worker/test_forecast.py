@@ -2682,7 +2682,7 @@ class EtaP2cSimulateFluidTest(UnitBase, MediumTest):
                                "gpus": ["G1"], "ngpu": 1, "est": {"vram": 30.0, "ram": 2.0, "cpus": 2.0, "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值"},
                                "est_min": 15.0, "use": {}, "q": q, "excl": None, "tag": None, "hold": False}}
         w.plan_key = None
-        fp_mod = w.forecast.__globals__["_P"]
+        fp_mod = self.m.pure
         orig_fp = fp_mod.fluid_plan
         fl_hits = [0]
         def spy_fp(*a, **kw):
@@ -2750,8 +2750,8 @@ class EtaP2cSimulateFluidTest(UnitBase, MediumTest):
         w.queue_durs(ls_q)
         views = {f"h{i}": {"cards": [[0, 48 * 1024.0, 48 * 1024.0, ""]], "ng": 1, "cap": 64.0, "cpu": 64.0,
                            "mem": [256.0, 8.0, 256.0], "tags": {}, "os": "linux", "jobs": [], "nrun": 0, "model": "A100"} for i in range(2)}
-        fmod = w.forecast.__globals__
-        cmod, orig_bn, orig_fp = fmod["_C"], fmod["_C"].base_name, fmod["_P"].fluid_plan
+        fmod = self.m.forecast
+        cmod, orig_bn, orig_fp = self.m.common, self.m.common.base_name, self.m.pure.fluid_plan
 
         def run_hetero(en):
             w.durk.clear()
@@ -2765,8 +2765,8 @@ class EtaP2cSimulateFluidTest(UnitBase, MediumTest):
                     jbs.append(dict(j, dur=d1["min"], cut=d1["cut"], durk=dk, vram=16.0, src="历史", ram=2.0, ram_src="历史", cpus=1.0, cpu_src="历史", hold=False, cards=16.0 / 48.0))
                 ls.append({"key": q["key"], "project": q["project"], "par": 1, "since": now - 18000, "run": [], "hosts": ["h0", "h1"], "jobs": jbs})
             cnt = [0]
-            with mock.patch.object(cmod, "base_name", side_effect=lambda x: (cnt.__setitem__(0, cnt[0] + 1), orig_bn(x))[1]), mock.patch.dict(fmod, {"FLUID_ENABLED": en}):
-                fmod["backlog_sched"](now, ls, views, pol=self.m.POLICY, use={}, cuse={})
+            with mock.patch.object(cmod, "base_name", side_effect=lambda x: (cnt.__setitem__(0, cnt[0] + 1), orig_bn(x))[1]), mock.patch.object(fmod, "FLUID_ENABLED", en):
+                fmod.backlog_sched(now, ls, views, pol=self.m.POLICY, use={}, cuse={})
             return cnt[0]
 
         self.assertLessEqual(run_hetero(True), run_hetero(False))
@@ -2781,9 +2781,9 @@ class EtaP2cSimulateFluidTest(UnitBase, MediumTest):
             w.durk.clear()
             w.plan_key, cnt, fh = None, [0], [0]
             with mock.patch.object(cmod, "base_name", side_effect=lambda x: (cnt.__setitem__(0, cnt[0] + 1), orig_bn(x))[1]), \
-                    mock.patch.object(fmod["_P"], "fluid_plan", side_effect=lambda *a, **kw: (fh.__setitem__(0, fh[0] + 1), orig_fp(*a, **kw))[1]), \
-                    mock.patch.object(fmod["_S"], "place", wraps=fmod["_S"].place) as place, \
-                    mock.patch.dict(fmod, {"FLUID_ENABLED": en}):
+                    mock.patch.object(self.m.pure, "fluid_plan", side_effect=lambda *a, **kw: (fh.__setitem__(0, fh[0] + 1), orig_fp(*a, **kw))[1]), \
+                    mock.patch.object(self.m.sched, "place", wraps=self.m.sched.place) as place, \
+                    mock.patch.object(fmod, "FLUID_ENABLED", en):
                 w.forecast([qh], reqs, {}, now, self.m.POLICY)
             return cnt[0], fh[0], place.call_count
 
@@ -2793,8 +2793,8 @@ class EtaP2cSimulateFluidTest(UnitBase, MediumTest):
         # 采集时固化并发曲线。两条求解路径均无需再查同类名，另核实流体减少实际放置次数。
         self.assertEqual(n_on, n_off)
         self.assertLess(place_on, place_off)
-        dk_pk = fmod["_make_pk_durk"](15.0, 18.0, {"2": 1.5})
-        self.assertEqual(fmod["_fluid_dk_sig"]({"durk": dk_pk}), getattr(dk_pk, "_fluid_ck"))
+        dk_pk = fmod._make_pk_durk(15.0, 18.0, {"2": 1.5})
+        self.assertEqual(fmod._fluid_dk_sig({"durk": dk_pk}), getattr(dk_pk, "_fluid_ck"))
 
     def test_simulate_single_host_extreme_debt_fluid_matches_des(self):
         # 单机双卡 2 用户×400×10m par=8，use/cuse 0 vs 100 -> 移除 4 小时硬反超后，DES 与流体均完整排完且 p2 在 p1 跑完后（2000m）启动

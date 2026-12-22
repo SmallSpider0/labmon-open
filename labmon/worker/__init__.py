@@ -17,6 +17,7 @@ from . import keepalive
 from . import deps
 from . import sched
 from . import forecast
+from . import forecast_base, forecast_rate, forecast_room, forecast_engine, forecast_pool, forecast_input, forecast_result
 from . import core
 from . import fit
 from . import cli
@@ -38,13 +39,13 @@ _EXPORTS = (
     (cli, ['clean_local', 'format_status', 'main', 'slot_main']),
 )
 
-_OWNER = {"time": common}
+_OWNER = {"time": (common,)}
 __all__ = []
 time = common.time
 
 for _mod, _names in _EXPORTS:
     for _name in _names:
-        _OWNER[_name] = _mod
+        _OWNER[_name] = (_mod,)
         globals()[_name] = getattr(_mod, _name)
         __all__.append(_name)
 
@@ -53,16 +54,21 @@ class _Facade(types.ModuleType):
     """将包级属性覆盖/恢复同步到归属子模块（支持测试打桩与 Clock 注入）。"""
 
     def __setattr__(self, name, value):
-        owner = self.__dict__.get("_OWNER", {}).get(name)
-        if owner is not None:
+        for owner in self.__dict__.get("_OWNER", {}).get(name, ()):
             setattr(owner, name, value)
         super().__setattr__(name, value)
 
     def __delattr__(self, name):
-        owner = self.__dict__.get("_OWNER", {}).get(name)
-        if owner is not None and hasattr(owner, name):
-            delattr(owner, name)
+        for owner in self.__dict__.get("_OWNER", {}).get(name, ()):
+            if hasattr(owner, name):
+                delattr(owner, name)
         super().__delattr__(name)
 
 
+# 推演各层用显式导入。通过旧入口替换时钟、开关或函数时，同步所有引用该名字的层。
+_forecast_parts = (forecast_base, forecast_rate, forecast_room, forecast_engine, forecast_pool,
+                   forecast_input, forecast_result)
+forecast._OWNER = {name: tuple(part for part in _forecast_parts if name in vars(part))
+                   for name in vars(forecast) if not name.startswith("__")}
+forecast.__class__ = _Facade
 sys.modules[__name__].__class__ = _Facade
