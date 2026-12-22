@@ -37,6 +37,7 @@ for p in (ROOT, ROOT / "tests"):
 KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "evil": ("overview_evil", "project_evil", "records_evil", "project_events_evil"),
          "sparse": ("overview_sparse", "project_sparse", "records", "project_events"),
+         "trust": ("overview_timeline_trust", "project", "records", "project_events"),
          "dense": ("overview_dense", "project_dense", "records", "project_events"),
          "many": ("overview_dense", "project_many", "records", "project_events"),
          "overdue": ("overview", "project_overdue", "records", "project_events_overdue"),

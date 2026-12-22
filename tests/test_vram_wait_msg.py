@@ -33,7 +33,7 @@ class VramWaitMsgTest(SmallTest):
         w.keep_left = lambda i, u: 0.0
         w.allow_shared_gpu = lambda: False
         w._mem_bounds = lambda: (100.0, 8.0)
-        w.run_end = lambda j, now=None: None
+        w.run_end = lambda j, now=None, **kw: None
         w.job_cards = lambda j: 0.25
         w.ram_shrink_off_reason = lambda t=None: None
         w.guest = lambda: False

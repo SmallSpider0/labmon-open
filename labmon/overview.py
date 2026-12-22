@@ -67,6 +67,7 @@ from .state import _lock as _state_lock, append_row, load_json, parse_rows, read
 from .store import USAGE_KEEP_S
 from .service import log
 from .worker_history import load_board_hist_resets, resource_history
+from .worker.forecast import _rel_t1
 from .worker.pure import CRASH_PREFIX, DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, consumes, crash_views, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, same_list, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
 from .workerctl import run_out, ssh
 
@@ -2874,6 +2875,104 @@ def _keep_usage(
         DK.keep_public_refs(hid, rows, t)
 
 
+def _occ_est(job: dict) -> dict:
+    """只传估时来源标记，不把推演内部信息带进时间线。"""
+    if job.get("est_overrun") is True:
+        return {"est_kind": "overrun"}
+    if job.get("est_end") is True or _fin(job.get("est_t1")):
+        return {"est_kind": "rough"}
+    return {}
+
+
+def _occ_run_end(j: dict, planned: dict, t0: float, now: float) -> tuple[float, dict]:
+    """统计释放只用于时间线。没有推演记录时按实时任务的估时顺序回退。"""
+    minimum = max(now, t0 + 60)
+    if not EP.is_running_phase(j.get("phase")):
+        return minimum, {"ph": j["phase"]}
+    # 沿用旧计划时同名任务可能已经重跑。
+    if _fin(planned.get("t0")) and abs(planned["t0"] - t0) > 1:
+        planned = {}
+    pt1 = _rel_t1(planned)
+    prog = j.get("prog") or {}
+    # 项目页已把滚动外推写回 worker 时，计划终点仍在未来。
+    over = prog.get("overrun_min")
+    marks = {"est_kind": "overrun"} if over is not None and _fin(over) and over > 0 else _occ_est(planned)
+    if pt1 is not None and _fin(pt1) and pt1 > t0:
+        if pt1 < now:
+            return minimum, marks or {"est_kind": "overrun"}
+        return pt1, marks
+    dur = j.get("dur") if j.get("dur") is not None else j.get("est_min")
+    for end in (prog.get("eta_ts"), j.get("eta"), j.get("t1"), t0 + dur * 60 if dur is not None and _fin(dur) else None):
+        if end is not None and _fin(end) and end > t0:
+            return (end, marks or _occ_est(j)) if end >= now else (minimum, {"est_kind": "overrun"})
+    return minimum, {"est_kind": "rough"}
+
+
+def _par_gap(st: dict, rows: list, start: float) -> dict | None:
+    """只在调高并行数的重推确实用上原计划空卡时说明，止于首个占卡变化。"""
+    cards = {g["i"] for g in (st.get("info") or {}).get("gpus") or []}
+    if len(cards) < 2:
+        return None
+    candidates = []
+    for lane in st["plan"].get("lanes") or ():
+        more = lane.get("more") or {}
+        if lane.get("shared") or lane.get("stuck") or not isinstance(more, dict) or not isinstance(more.get("extra"), list):
+            continue
+        par = more.get("par")
+        if not (type(par) is int and 0 < par < len(cards) and _fin(more.get("n")) and more["n"] > par
+                and _fin(more.get("from")) and _fin(more.get("to")) and more["from"] > more["to"]):
+            continue
+        jobs = lane.get("jobs") or []
+        running = [j for j in jobs if j.get("run") and j.get("gpus")]
+        if len(running) != par or not any(not j.get("run") and j.get("gpus") and _fin(j.get("t0")) and j["t0"] > start for j in jobs):
+            continue
+        candidates.append((par, more["extra"], {(lane.get("project"), j.get("name")) for j in running}))
+    if not candidates:
+        return None
+    busy, active = set(), set()
+    end = float("inf")
+    for r in rows:
+        if r.get("st") not in ("run", "plan") or not r.get("g"):
+            continue
+        if not _fin(r.get("t1")) or not _fin(r.get("t0")):
+            return None
+        if r["t0"] <= start < r["t1"]:
+            busy.update(r["g"])
+            if r["st"] == "run":
+                active.add((r.get("p"), r.get("n")))
+            end = min(end, r["t1"])
+        elif r["t0"] > start:
+            end = min(end, r["t0"])
+    if not busy or not busy < cards:
+        return None
+    for par, extra, jobs_at_start in candidates:
+        if not jobs_at_start <= active:
+            continue
+        for pair in extra:
+            if not isinstance(pair, list) or len(pair) != 2:
+                continue
+            card, until = pair
+            if type(card) is int and card in cards - busy and _fin(until) and until > start:
+                return {"kind": "par_limited", "t0": start, "t1": min(end, until), "par": par,
+                        "cards": len(cards), "idle": len(cards - busy)}
+    return None
+
+
+def occ_meta(host: dict, rows: list) -> dict:
+    """可见物理机的计划摘要。仅从已记录的推演生成白名单值。"""
+    st = host.get("status") or {}
+    plan = st.get("plan") or {}
+    t = plan.get("t")
+    if t is None or not _fin(t) or t <= 0:
+        return {}
+    meta = {"plan_t": t}
+    if plan.get("reuse") == "budget":
+        meta["reuse"] = "budget"
+    if gap := _par_gap(st, rows, t):
+        meta["gap"] = gap
+    return meta
+
+
 def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str | None = None, *, cpu: bool | None = None) -> dict:
     """各主机各卡（及非占位纯 CPU 任务）被谁占着（时间线用）：已跑的经 SQLite usage 的 (host, t) 索引逐台取窗口内的行（_keep_usage 存的），
     在跑的优先取实时 status.running（预计结束优先复用 status.plan 对应条目，无估时兜底至当前或起跑+60s，#305），
@@ -2904,12 +3003,8 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                 g = []
             rows.append({"p": r.get("p"), "n": r["n"], "lane": names.get((h["id"], r.get("root"), r.get("queue"))), "t0": r["s"], "t1": r["t"], "g": g, "st": r["st"]})
         plan_lanes = (st.get("plan") or {}).get("lanes", [])
-        # 先从 plan 索引各在跑条目的预计结束 t1，供实时 status.running 复用（#305）
-        plan_run_t1: dict[tuple, float] = {}
-        for ln in plan_lanes:
-            for j in ln.get("jobs") or []:
-                if j.get("run") and j.get("t1") is not None:
-                    plan_run_t1[(ln.get("project"), ln.get("root"), ln.get("queue"), j.get("name"))] = j["t1"]
+        planned = {(ln.get("project"), ln.get("root"), ln.get("queue"), j.get("name")): j
+                   for ln in plan_lanes for j in ln.get("jobs") or [] if j.get("run")}
         has_live_running = isinstance(st.get("running"), list)
         live_running = st.get("running") or []
         seen_run: set[tuple] = set()
@@ -2928,31 +3023,9 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
             t0 = j.get("t0")
             if t0 is None:
                 t0 = now
-            pt1 = plan_run_t1.get(key)
-            prep = not EP.is_running_phase(j.get("phase"))    # 临时主机准备阶段（#576）：不外推结束，只画到现在
-            if prep:
-                t1 = max(now, t0 + 60)
-            elif pt1 is not None and pt1 > t0:
-                t1 = pt1
-            else:
-                prog_eta = (j.get("prog") or {}).get("eta_ts")
-                eta = j.get("eta")
-                jt1 = j.get("t1")
-                dur = j.get("dur") if j.get("dur") is not None else j.get("est_min")
-                if prog_eta is not None and prog_eta > t0:
-                    t1 = prog_eta
-                elif eta is not None and eta > t0:
-                    t1 = eta
-                elif jt1 is not None and jt1 > t0:
-                    t1 = jt1
-                elif dur is not None and dur > 0:
-                    t1 = t0 + dur * 60
-                else:
-                    t1 = max(now, t0 + 60)
-            if t1 < now:
-                t1 = max(now, t0 + 60)
+            t1, marks = _occ_run_end(j, planned.get(key, {}), t0, now)
             rows.append({"p": j.get("project"), "n": j["name"], "lane": names.get((h["id"], j.get("root"), j.get("queue"))),
-                         "t0": t0, "t1": t1, "g": g, "st": "run", **({"ph": j["phase"]} if prep else {})})
+                         "t0": t0, "t1": t1, "g": g, "st": "run", **marks})
         for ln in plan_lanes:
             if ln.get("project") == skip:
                 continue
@@ -2967,14 +3040,16 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                     if skip is None and ln["shared"] != DOMAIN and is_source(ln["shared"]):
                         pools.add(ln["shared"])
                     continue
-                if not j.get("t1"):
+                end = _rel_t1(j)
+                if not _fin(end) or not end:
                     continue
                 raw_g = j.get("gpus") or []
                 g = [i for i in raw_g if i is not None]
                 if not g:
                     if raw_g or not include_cpu or is_hold(j.get("name")):
                         continue
-                rows.append({"p": ln.get("project"), "n": j["name"], "lane": lab, "t0": j["t0"], "t1": j["t1"], "g": g, "st": "run" if j.get("run") else "plan", **({"after": j["after"]} if j.get("after") else {})})
+                rows.append({"p": ln.get("project"), "n": j["name"], "lane": lab, "t0": j["t0"], "t1": end, "g": g, "st": "run" if j.get("run") else "plan",
+                             **_occ_est(j), **({"after": j["after"]} if j.get("after") else {})})
         out[h["id"]] = rows
     if pools:
         _pool_occupancy(out, hosts, pools, names, include_cpu)
@@ -2998,7 +3073,7 @@ def _pool_occupancy(out, hosts, pools, names, include_cpu):
                            and len(set(g)) == len(g))
             placed = hid in cards and (cpu or valid_cards)
             row = {"p": p, "n": n, "lane": names.get((slot, v["root"], v["queue"])),
-                   "t0": v["t0"], "t1": v["t1"], "g": g if placed else [], "st": "plan", "pool_plan": True}
+                   "t0": v["t0"], "t1": v["t1"], "g": g if placed else [], "st": "plan", "pool_plan": True, **_occ_est(v)}
             if not placed and count is not None:
                 row["gpu_n"] = count
             out.setdefault(hid if placed else slot, []).append(row)

@@ -1367,6 +1367,7 @@ def _pool_queue_plan(index: _PoolQueueIndex, by_host: _Hosts) -> tuple[_Rows, _P
                     "t1": _num_or_none(j.get("t1")),
                     "gpus": j.get("gpus"),
                     "est_host": str(j["host"]) if j.get("host") else None,
+                    **({"est_end": True} if j.get("est_end") is True else {}),
                     "gpu_n": waiting_gpu_n(j),
                     "excl": j.get("excl"),
                     "hold": U.job_is_hold(j),

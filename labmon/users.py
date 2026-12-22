@@ -48,6 +48,7 @@ from . import util
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, release_user_session_notifies, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
+from .worker.forecast import _rel_t1
 from .worker.pure import CRASH_PREFIX, DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, target_pause_view, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import qslug  # noqa: F401 — 与 worker 共用队列 slug 唯一实现
 
@@ -2202,7 +2203,7 @@ class _RunTimes:
                 continue
             for job in lane.get("jobs") or ():
                 if isinstance(job, dict) and job.get("run"):
-                    plan.setdefault(job.get("name"), job.get("t1"))
+                    plan.setdefault(job.get("name"), _rel_t1(job))
         for q in st.get("queues") or ():
             if isinstance(q, dict):
                 durations.setdefault((q.get("root"), q.get("jobs")), q.get("dur"))
@@ -2349,6 +2350,8 @@ def _clean_dependencies(row: dict, own: set) -> dict:
 def _clean_plan_lane(ln: dict, own: set, *, people=None, hid=None, vis_hosts=None, vis_pools=None, barriers=None) -> dict:
     """本人项目推演车道清洗每条 job 的 after 字段、eta_reasons 与 eta_hi，防止泄露同机他人任务名或非白名单字段。"""
     out = _clean_dependencies(ln, own)
+    if isinstance(out.get("more"), dict) and "extra" in out["more"]:
+        out["more"] = {k: v for k, v in out["more"].items() if k != "extra"}
     jobs = ln.get("jobs")
     if isinstance(jobs, list):
         out["jobs"] = [_clean_waiting_row(j, own, people=people, hid=hid, vis_hosts=vis_hosts,
@@ -3520,6 +3523,8 @@ def clean_occ(occ: dict | None, own_projects, *, since: float | None = None, peo
             if not isinstance(r, dict):
                 continue
             st = r.get("st")
+            if "est_kind" in r and (st not in ("run", "plan") or r["est_kind"] not in ("rough", "overrun")):
+                r = {k: v for k, v in r.items() if k != "est_kind"}
             t0 = r.get("t0")
             t1 = r.get("t1")
             is_plan = (st == "plan")
@@ -3556,7 +3561,7 @@ def clean_occ(occ: dict | None, own_projects, *, since: float | None = None, peo
                 cleaned.append(item)
             else:
                 timing = (times or {}).get(hid)
-                eta = timing.occ(r) if timing and r.get("st") == "run" else r.get("t1")
+                eta = timing.occ(r) if timing and st == "run" else r.get("t1")
                 item = {
                     "person": people.person(r.get("p"), hid) if people else None,
                     "p": None,
@@ -3566,6 +3571,7 @@ def clean_occ(occ: dict | None, own_projects, *, since: float | None = None, peo
                     **({"t1": eta} if _fin(eta) else {}),
                     "g": list(r.get("g") or []),
                     "st": r.get("st"),
+                    **({"est_kind": r["est_kind"]} if "est_kind" in r else {}),
                     **({"pool_plan": True} if r.get("pool_plan") else {}),
                     **({"gpu_n": r["gpu_n"]} if r.get("pool_plan") and type(r.get("gpu_n")) is int else {}),
                     "other": True,
@@ -4872,6 +4878,13 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
     slots = {p["host_id"] for p in (snap.get("pool") or {}).get("pools") or []
              if is_pool_id(p.get("host_id")) and (detail is not None or p.get("id") in (pools or ()))}
     visible = {k: v for k, v in raw.items() if (k in slots if is_pool_id(k) else str(k) in hosts)}
+    if meta is not None:
+        from . import overview as OV
+        summaries = {h["id"]: summary for h in snap.get("hosts") or []
+                     if h.get("id") in visible and not is_pool_id(h["id"])
+                     and (summary := OV.occ_meta(h, visible[h["id"]]))}
+        if summaries:
+            meta["occ_meta"] = summaries
     if detail is None:
         people = people or _ProjectPeople(snap, pools)
         if times is None:
@@ -4930,6 +4943,7 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
     _collect_occ_people(cleaned, vis_people)
     res: dict = {
         "occ": cleaned,
+        **({"occ_meta": meta["occ_meta"]} if "occ_meta" in meta else {}),
         "generated": snap.get("generated"),
         "plan_more": bool(meta.get("plan_more")),
         "plan_end": meta.get("plan_end"),
@@ -5214,7 +5228,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     exclude_projs = _admin_private_projects(snap, adm_projs, detail_hosts)
     pool_view = pool_module.summary(snap.get("pool"), who)
 
-    out = {k: v for k, v in snap.items() if k not in ("access", "host_notices", "notice_groups")}
+    out = {k: v for k, v in snap.items() if k not in ("access", "host_notices", "notice_groups", "occ_meta")}
     out["target_pause"] = _pause_view(snap, vis_hosts)
     if av_map:
         out["avatars"] = av_map
@@ -5257,6 +5271,8 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
             snap, adm_projs, vis_hosts, occ_since, detail=detail_hosts, exclude=exclude_projs,
             plan_until=occ_plan_until, pin_plans=pin_plans, meta=occ_meta,
         )
+        if "occ_meta" in occ_meta:
+            out["occ_meta"] = occ_meta["occ_meta"]
         if lite:
             out["occ_days"] = VIEW_LITE_OCC_DAYS
             out["occ_plan_until"] = occ_plan_until
@@ -5513,6 +5529,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
             snap, acc.projects, acc.hosts, occ_since, pools=u_pools, people=people, times=times,
             plan_until=occ_plan_until, pin_plans=pin_plans, meta=occ_meta,
         )
+        if "occ_meta" in occ_meta:
+            out["occ_meta"] = occ_meta["occ_meta"]
         if lite:
             out["occ_days"] = VIEW_LITE_OCC_DAYS
             out["occ_plan_until"] = occ_plan_until

@@ -3675,6 +3675,59 @@ class CollaborationViewTest(UsersBase, SmallTest):
         return {"hosts": [h], "generated": T0, "occ": O.occupancy([h], [], T0 - 3600),
                 "projects": [{"id": "secret-id", "title": "secret-title", "owner": "bob"}]}
 
+    def test_occ_estimates_and_plan_evidence_are_anonymous(self):
+        job = {**self.job, "gpus": ["gpu-a"]}
+        lane = {**job, "jobs": [
+            {"name": job["name"], "run": True, "t0": job["t0"], "t1": T0 + 600, "est_overrun": True, "gpus": [0]},
+            {"name": "job-b", "t0": T0 + 600, "t1": T0 + 1200, "est_end": True, "gpus": [0]},
+        ], "more": {"par": 1, "n": 2, "from": T0 + 1200, "to": T0 + 600,
+                    "extra": [[1, T0 + 480]], "hosts": {"host-hidden": 1}}}
+        plan = {"t": T0 - 120, "over": 31, "reuse": "budget", "lanes": [lane]}
+        snap = self.snapshot({"running": [job], "plan": plan,
+                              "info": {"gpus": [{"i": 0, "uuid": "gpu-a"}, {"i": 1, "uuid": "gpu-b"}]}})
+        snap["hosts"].append({**snap["hosts"][0], "id": "host-hidden"})
+        snap["occ"]["host-hidden"] = snap["occ"]["node"]
+        expected = {"node": {"plan_t": T0 - 120, "reuse": "budget",
+                            "gap": {"kind": "par_limited", "par": 1, "cards": 2, "idle": 1,
+                                    "t0": T0 - 120, "t1": T0 + 480}}}
+        for v in (U.view(self.who, snap, self.acc, lite=True), U.view_occ(self.who, snap, acc=self.acc),
+                  U.view_occ(self.who, snap, acc=self.acc, plan_only=True)):
+            self.assertEqual(v["occ_meta"], expected)
+            rows = v["occ"]["node"]
+            self.assertEqual([r["est_kind"] for r in rows], ["rough"] if v.get("plan_only") else ["overrun", "rough"])
+            self.assertTrue(all(r["other"] and r["p"] is None and r["lane"] is None for r in rows))
+            for private in ("host-hidden", "secret-", "job-b", '"extra": [['):
+                self.assertNotIn(private, json.dumps(v))
+
+    def test_occ_rejects_unverified_gap_and_arbitrary_fields(self):
+        from labmon import overview as O
+        from tests.pages import snapshots
+        raw = snapshots.overview_timeline_trust()
+        h = raw["hosts"][0]
+        rows = raw["occ"][h["id"]]
+        plan = h["status"]["plan"]
+        lane = plan["lanes"][0]
+        self.assertEqual(O.occ_meta(h, rows)["gap"]["kind"], "par_limited")
+        for more in ({}, {"n": 1}, {"to": lane["more"]["from"]}, {"extra": [[0, snapshots.NOW + 60]]}):
+            changed = {**lane, "more": {**lane["more"], **more} if more else {}}
+            st = {**h["status"], "plan": {**plan, "over": 31, "reuse": "queue-a", "lanes": [changed]}}
+            self.assertEqual(O.occ_meta({"status": st}, rows), {"plan_t": plan["t"]})
+        for t in (None, 0, True, float("nan")):
+            self.assertEqual(O.occ_meta({"status": {"plan": {"t": t, "reuse": "budget"}}}, []), {})
+        dirty = {"node": [{"st": "plan", "p": "proj-a", "est_kind": "queue-a"}]}
+        for own in (set(), {"proj-a"}):
+            self.assertNotIn("est_kind", U.clean_occ(dirty, own)["node"][0])
+
+    def test_occ_statistical_release_keeps_real_end_unknown(self):
+        job = {**self.job, "est_min": None}
+        run = {"name": job["name"], "t0": job["t0"], "t1": None, "run": True, "est_end": True, "est_t1": T0 + 900}
+        snap = self.snapshot({"running": [job], "plan": {"lanes": [{**job, "jobs": [run]}]}})
+        v = U.view_occ(self.who, snap, acc=self.acc)
+        self.assertNotIn("occ_meta", v)
+        row, = v["occ"]["node"]
+        self.assertEqual((row["est_kind"], row["t1"]), ("rough", T0 + 900))
+        self.assertIsNone(run["t1"])
+
     def test_display_eta_matches_occ_and_plan(self):
         j = self.job
         lane = {**j, "jobs": [{"name": j["name"], "run": True, "t0": j["t0"], "t1": T0 + 900}]}

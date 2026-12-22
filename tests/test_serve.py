@@ -503,6 +503,19 @@ class ProjectConfigTest(_ProjectConfigFixture, SmallTest):
         self.assertEqual((m["date"], m["ts"]), ("11-17", K.parse_time("11-17")))
         self.assertIsNotNone(m["ts"])
 
+    def test_overrun_echo_reaches_timeline(self):
+        proj = Project("pc")
+        proj.snapshot = lambda: {"jobs": [{"id": "job-a", "status": "running", "eta_ts": 1600, "overrun_min": 2}],
+                                 "lanes": [], "alerts": []}
+        projects = Overview([proj]).proj_info()
+        prog, _ = O._to_worker(projects, 1000, {})
+        job = {"name": "job-a", "project": proj.id, "t0": 400, "gpus": []}
+        host = {"id": "host-a", "status": {"running": [job], "external": [], "waiting": [], "t": 1000,
+                "plan": {"t": 990, "lanes": [{"project": proj.id, "jobs": [{**job, "t1": 1600, "run": True}]}]}}}
+        O._annotate(host, {"id": "host-a"}, projects, prog, {}, 1000)
+        row, = O.occupancy([host], projects, 0)["host-a"]
+        self.assertEqual((row["t1"], row["est_kind"]), (1600, "overrun"))
+
     def test_proj_info_groups(self):
         # 「管理」抽屉的计划项进度：各组几个任务、跑完几个；没归进任何组的（占位任务不算）
         proj = Project("pc")

@@ -2653,19 +2653,19 @@ def ttl_end(started_at: float | None, *, max_hours: float = MAX_RUN_HOURS) -> fl
     return round(s + mh * 3600.0, 3)
 
 
-def _job_eta(j: dict, prog_map: dict, pid: str, t: float, *, phase: str | None = None) -> float:
+def _job_eta(j: dict, prog_map: dict, pid: str, t: float, *, phase: str | None = None) -> tuple[float, dict]:
     """为总览时间线计算临时主机上运行中任务的预计结束时刻；非 running 阶段（#576）不推演结束，占用条只画到现在。"""
     s0 = float(j.get("start_ts") or t)
     if not is_running_phase(phase):
-        return max(t, s0)
+        return max(t, s0), {}
     pj = prog_map.get((pid, j["id"]))
     if pj and pj.get("eta_ts"):
-        return float(pj["eta_ts"])
+        return float(pj["eta_ts"]), {}
     est = j.get("est_min")
     if est is not None and est > 0:
         el = max(0.0, t - s0)
-        return s0 + est * 60.0 if est * 60.0 >= el else t + overrun_left(el)
-    return max(t + 600.0, s0 + 600.0)
+        return (s0 + est * 60.0, {}) if est * 60.0 >= el else (t + overrun_left(el), {"est_overrun": True})
+    return max(t + 600.0, s0 + 600.0), {"est_end": True}
 
 
 def _done_rows(rec: Mapping[str, Any], proj_ids: set[str]) -> list[dict]:
@@ -2807,7 +2807,7 @@ def _push_status(rec: dict, hid: str, pid: str, started_at: float | None, eff_ph
         if j["status"] == "running":
             jph = job_phase(j, eff_phase)
             prep = prep or not is_running_phase(jph)
-            eta_ts = _job_eta(j, prog, pid, t, phase=jph)
+            eta_ts, marks = _job_eta(j, prog, pid, t, phase=jph)
             pj = prog.get((pid, j["id"]))
             g_uuids = [i2u.get(gi) or f"ephemeral-{hid}-gpu-{gi}" for gi in j.get("gpus") or []]
             sh_host, sh_gpu = _legacy_shared_flags(j, clean_jobs, rec["last_seen"])
@@ -2832,7 +2832,7 @@ def _push_status(rec: dict, hid: str, pid: str, started_at: float | None, eff_ph
             plan_jobs.append({
                 **({"attempt_id": j["attempt_id"]} if DB.row_attempt_id(j) else {}),
                 "name": j["id"], "t0": round(j.get("start_ts") or rec["last_seen"]),
-                "t1": round(eta_ts), "gpus": list(j.get("gpus") or []), "run": True,
+                "t1": round(eta_ts), **marks, "gpus": list(j.get("gpus") or []), "run": True,
             })
     st = {
         "t": rec["last_seen"], "pid": 0, "host": hid, "ephemeral": True,
