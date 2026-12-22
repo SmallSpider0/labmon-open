@@ -3779,7 +3779,7 @@ function waitingTable(w, showHost, foldOrOpts = false) {
       ? [sm.why, staleNote].filter(Boolean).join("\n")
       : [bdTip, (x.why && (!bdLine || !x.why.includes("让位："))) ? x.why : (!bdTip ? sm.why : ""), stuck ? t("member.home_wait_plan_prefix", {stuck}) : "", staleNote].filter(Boolean).join("\n");
     const stCell = `<td${bdLine ? "" : ' class="nw"'} ${stWhy ? tip(stWhy) : ""}><span class="nw"><span class="badge b-${sm.tone}">${esc(sm.label)}</span>${x.stale ? ` <span class="badge b-mute">${esc(t("member.home_wait_stale_badge"))}</span>` : ""}</span>${bdLine ? `<div class="sm mut w-behind">${esc(bdLine)}</div>` : ""}</td>`;
-    const etaTip = x.start ? "" : anon ? tip(t("member.home_wait_no_eta_anon")) : tip(x.pos || x.dep || x.backlog ? t("member.home_wait_unsched_tip", {stuck: stuck ? "：" + stuck : ""}) : t("member.home_wait_blocked_ovr_tip"));
+    const etaTip = x.start ? "" : anon ? tip(t("member.home_wait_no_eta_anon")) : tip(x.held ? t("member.home_wait_blocked_ovr_tip") : t("member.home_wait_unsched_tip", {stuck: stuck ? "：" + stuck : ""}));
     const rawEtaCell = isColab && typeof colabWaitingEtaCell === "function"
       ? colabWaitingEtaCell(x, D.generated || Date.now() / 1000)
       : `<td class="sm nw num" data-label="${lblEstStart}" ${etaTip}>${x.start ? (x.start <= D.generated + 60 ? esc(t("member.home_wait_soon")) : ts(x.start)) : `<span class="mut">—</span>`}</td>`;
