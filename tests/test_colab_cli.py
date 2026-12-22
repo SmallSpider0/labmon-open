@@ -356,3 +356,78 @@ class ColabNewTimeoutAndEnvTest(SmallTest):
                 CC.colab(CC.transport, ["colab", "new"], 10, env={"COLAB_CLI_ASSIGN_RETRIES": "0"})
                 self.assertEqual(tr.call_args.kwargs["env"]["COLAB_CLI_ASSIGN_RETRIES"], "0")
                 self.assertEqual(tr.call_args.kwargs["env"]["KEEP_VAR"], "1")
+
+
+class ColabHttpReasonPhraseTest(SmallTest):
+    """#1573：识别 google-colab-cli 裸 HTTP reason phrase 与扩展数字码，严防误伤普通文本。"""
+
+    def test_classify_bare_reason_phrases_and_command_matrix(self) -> None:
+        prefix = "ColabRequestError: Failed to issue request POST https://colab.example/tun/m/assign?nbh=sec: "
+        cases = (
+            ("Service Unavailable", "new", "transient", "503"),
+            ("Bad Gateway", "usage", "transient", "502"),
+            ("Gateway Timeout", "new", "transient", "504"),
+            ("Internal Server Error", "exec", "transient", "500"),
+            ("Too Many Requests", "new", "limited", "429"),
+            ("Precondition Failed", "new", "capacity", "412"),
+            ("Unauthorized", "sessions", "auth", "401"),
+            ("Unauthorized", "usage", "auth", "401"),
+            ("Forbidden", "new", "auth", "403"),
+            ("Forbidden", "sessions", "auth", "403"),
+            ("Public API access denied", "new", "auth", "403"),
+            ("Tunnel API access denied", "usage", "auth", "403"),
+            ("Gone", "exec", "reclaimed", "410"),
+            ("Gone", "sessions", "transient", "410"),
+            ("Bad Request", "new", "ineligible", "400"),
+            ("Bad Request", "create", "ineligible", "400"),
+            ("Bad Request", "exec", "ineligible", "400"),
+            ("Bad Request", "usage", "other", "400"),
+            ("Not Found", "sessions", "transient", "404"),
+            ("Not Found", "usage", "other", "404"),
+        )
+        for reason, cmd, exp_kind, exp_code in cases:
+            with self.subTest(reason=reason, cmd=cmd):
+                raw = prefix + reason
+                self.assertEqual(CC.classify_error(raw, command=cmd), exp_kind)
+                summ = CC.failure_summary(raw, exp_kind, command=cmd)
+                self.assertIn(exp_code, summ)
+                self.assertNotIn("colab.example", summ)
+                self.assertNotIn("nbh=sec", summ)
+                self.assertNotIn(reason, summ)
+
+    def test_numeric_codes_high_specificity_and_negative_controls(self) -> None:
+        # 扩展数字码与 URL 含端口场景
+        for raw, cmd, exp_kind, exp_code in (
+            ("HTTP 500 Internal Server Error", "new", "transient", "500"),
+            ("HTTP 401 Unauthorized", "sessions", "auth", "401"),
+            ("HTTP 403 Forbidden", "usage", "auth", "403"),
+            ("status=404", "sessions", "transient", "404"),
+            ("ColabRequestError: Failed to issue request GET https://h.example:8443/x: 503", "new", "transient", "503"),
+            ("Service Unavailable", "new", "transient", "503"),
+            ("Bad Gateway", "sessions", "transient", "502"),
+            ("Gateway Timeout", "new", "transient", "504"),
+            ("Public API access denied", "usage", "auth", "403"),
+            ("Tunnel API access denied", "new", "auth", "403"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(CC.classify_error(raw, command=cmd), exp_kind)
+                self.assertTrue(CC.failure_summary(raw, command=cmd).endswith(f"· {exp_code}"))
+
+        # 普通业务文本反例绝不误判或伪造 HTTP 码
+        for neg in (
+            "config file not found",
+            "all retries are gone",
+            "unauthorized user note in profile",
+            "forbidden character in project name",
+            "bad request payload in local validator",
+            "HTTP error: unauthorized user note",
+            "status: not found in local cache",
+        ):
+            with self.subTest(neg=neg):
+                self.assertEqual(CC.classify_error(neg, command="new"), "other")
+                self.assertEqual(CC.failure_summary(neg, command="new"), "调用失败")
+
+        # 带 session_cap 文案的 412 reason phrase 仍升为 session_cap
+        cap_raw = "ColabRequestError: Failed to issue request POST https://c.example/x: Precondition Failed: too many active sessions"
+        self.assertEqual(CC.classify_error(cap_raw, command="new"), "session_cap")
+        self.assertEqual(CC.failure_summary(cap_raw, command="new"), "账号并发会话已满 · 412")
