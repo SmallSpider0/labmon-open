@@ -2205,6 +2205,7 @@ function colabPoolLiveEntries(p, hostsById) {
         started_at: mo.started_at,
         worker_up: true,
         status: null,
+        metrics: mo.metrics ?? null,
       },
       wc: null,
       id: hid,
@@ -2214,19 +2215,63 @@ function colabPoolLiveEntries(p, hostsById) {
 }
 
 /**
- * 提取主机实时内存（limit 优先）与 CPU（cpu_used + cpu_quota/nproc 优先，兼容 cpu.used/cpu.total）。
+ * 提取主机实时物理资源水位（显存 MiB、内存 GiB、CPU 核数）。
+ * 优先读取 host.status.info；host 缺失或尚无有效硬件数据时，回退读取 fallback.metrics（warm_cards / manual_online 脱敏水位）。
+ * 严格区分真实零值 0 与 null/undefined，不把 0 误判为空也不把 null 伪造为 0。
  * @param {any} h
+ * @param {any} [fallback]
+ * @returns {{mUsed: number | null, mTot: number | null, cUsed: number | null, cTot: number | null, gpus: Array<{used: number | null, total: number | null, util: number | null, name?: string}>}}
  */
-function colabHostMetrics(h) {
+function colabHostMetrics(h, fallback = null) {
+  /** @param {any} v @returns {number | null} */
+  const num = v => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  /** @param {any} v @returns {number | null} */
+  const pos = v => { const n = num(v); return n !== null && n > 0 ? n : null; };
+  /** @param {any} raw @param {boolean} keepName */
+  const normGpus = (raw, keepName) => (Array.isArray(raw) ? raw : [])
+    .filter(g => g && typeof g === "object")
+    .map(g => {
+      const uRaw = num(g.util);
+      const util = uRaw !== null && uRaw <= 100 ? uRaw : null;
+      /** @type {{used: number | null, total: number | null, util: number | null, name?: string}} */
+      const row = {used: num(g.used), total: pos(g.total) ?? num(g.total), util};
+      if (keepName && typeof g.name === "string" && g.name) row.name = g.name;
+      return row;
+    })
+    .filter(g => (g.total !== null && g.total > 0) || g.used !== null || g.util !== null);
+  /** @param {number | null} mUsed @param {number | null} mTot @param {number | null} cUsed @param {number | null} cTot @param {Array<{used: number | null, total: number | null, util: number | null, name?: string}>} gpus */
+  const pack = (mUsed, mTot, cUsed, cTot, gpus) => (
+    gpus.length > 0 || cUsed !== null || cTot !== null || mUsed !== null || mTot !== null
+      ? {mUsed, mTot, cUsed, cTot, gpus}
+      : null
+  );
+
   const info = h?.status?.info || null;
-  const mem = info?.mem || null;
-  const mTot = mem ? Number(mem.limit ?? mem.total ?? 0) : 0;
-  const mUsed = mem ? Number(mem.used ?? 0) : 0;
-  const cpuObj = info?.cpu || null;
-  const cUsed = info?.cpu_used != null ? Number(info.cpu_used) : (cpuObj?.used != null ? Number(cpuObj.used) : null);
-  const cTot = Number(info?.cpu_quota ?? info?.nproc ?? cpuObj?.total ?? 0);
-  const gpus = Array.isArray(info?.gpus) ? info.gpus : [];
-  return {mUsed, mTot, cUsed, cTot, gpus};
+  if (info && typeof info === "object") {
+    const mem = info.mem && typeof info.mem === "object" ? info.mem : null;
+    const cpuObj = info.cpu && typeof info.cpu === "object" ? info.cpu : null;
+    const res = pack(
+      num(mem?.used),
+      pos(mem?.limit) ?? pos(mem?.total),
+      num(info.cpu_used) ?? num(cpuObj?.used),
+      pos(info.cpu_quota) ?? pos(info.nproc) ?? pos(cpuObj?.total),
+      normGpus(info.gpus, true),
+    );
+    if (res) return res;
+  }
+
+  const fb = fallback?.metrics || null;
+  if (fb && typeof fb === "object") {
+    const res = pack(
+      num(fb.mem_used),
+      pos(fb.mem_total),
+      num(fb.cpu_used),
+      pos(fb.cpu_total),
+      normGpus(fb.gpus, false),
+    );
+    if (res) return res;
+  }
+  return {mUsed: null, mTot: null, cUsed: null, cTot: null, gpus: []};
 }
 
 /**
@@ -2289,34 +2334,42 @@ function colabMemberSec(p, liveEntries) {
  * @param {number} now
  */
 function colabCompactResBars(p, liveEntries, now) {
-  let vUsed = 0, vTot = 0, mUsed = 0, mTot = 0, cUsed = 0, cTot = 0, hasCpuUsed = false, hasGpuInst = false;
+  let vUsed = 0, vTot = 0, mUsed = 0, mTot = 0, cUsed = 0, cTot = 0;
+  let hasVramUsed = false, hasMemUsed = false, hasCpuUsed = false, hasGpuInst = false;
   /** @type {number[]} */
   const uVals = [];
   for (const item of liveEntries) {
-    const hm = colabHostMetrics(item.host);
-    if (hm.gpus.length > 0 || (item.wc?.accel && String(item.wc.accel).toUpperCase() !== "CPU")) hasGpuInst = true;
+    const hm = colabHostMetrics(item.host, item.wc || item.host);
+    const accel = item.wc?.accel || item.host?.accel;
+    if (hm.gpus.length > 0 || (accel && String(accel).toUpperCase() !== "CPU")) hasGpuInst = true;
     for (const g of hm.gpus) {
-      vUsed += Number(g.used || 0);
-      vTot += Number(g.total || 0);
+      if (g.total !== null && g.total > 0) vTot += g.total;
+      if (g.used !== null) {
+        hasVramUsed = true;
+        vUsed += g.used;
+      }
       if (typeof g.util === "number" && Number.isFinite(g.util)) uVals.push(Math.max(0, Math.min(100, g.util)));
     }
-    if (hm.cTot > 0) {
+    if (hm.cTot !== null && hm.cTot > 0) {
       cTot += hm.cTot;
-      if (hm.cUsed != null && Number.isFinite(hm.cUsed)) {
+      if (hm.cUsed !== null) {
         hasCpuUsed = true;
-        cUsed += Math.max(0, hm.cUsed);
+        cUsed += hm.cUsed;
       }
     }
-    if (hm.mTot > 0) {
-      mUsed += hm.mUsed;
+    if (hm.mTot !== null && hm.mTot > 0) {
       mTot += hm.mTot;
+      if (hm.mUsed !== null) {
+        hasMemUsed = true;
+        mUsed += hm.mUsed;
+      }
     }
   }
   const hasInst = liveEntries.length > 0;
   const tone = v => v == null ? "" : v >= 95 ? " bad" : v >= 85 ? " warn" : "";
-  const vPct = vTot > 0 ? Math.min(100, Math.round(100 * vUsed / vTot)) : 0;
+  const vPct = vTot > 0 && hasVramUsed ? Math.min(100, Math.round(100 * vUsed / vTot)) : null;
   const cPct = cTot > 0 && hasCpuUsed ? Math.min(100, Math.round(100 * cUsed / cTot)) : null;
-  const mPct = mTot > 0 ? Math.min(100, Math.round(100 * mUsed / mTot)) : 0;
+  const mPct = mTot > 0 && hasMemUsed ? Math.min(100, Math.round(100 * mUsed / mTot)) : null;
   const uAvg = uVals.length ? Math.round(uVals.reduce((a, b) => a + b, 0) / uVals.length) : null;
   const utilChip = uAvg != null ? `<span class="pres-chip${tone(uAvg)}">${t("colab.res_util_chip", {pct: `<b class="num">${uAvg}%</b>`})}</span>` : "";
   const bal = typeof p.balance === "number" && Number.isFinite(p.balance) ? p.balance : null;
@@ -2351,7 +2404,9 @@ function colabCompactResBars(p, liveEntries, now) {
   /** @type {Array<{label: string, barHtml?: string, valCls?: string, valHtml?: string, msgHtml?: string}>} */
   const rows = [];
   if (hasInst && vTot > 0) {
-    rows.push({label: t("colab.res_lbl_vram"), barHtml: segBar([{w: vPct, bg: "#7C4DFF"}], {cls: "bar pres-bar"}), valCls: `num${tone(vPct)}`, valHtml: `${mb2g(vUsed)}/${mb2g(vTot)}G<b>${vPct}%</b>`});
+    rows.push(hasVramUsed
+      ? {label: t("colab.res_lbl_vram"), barHtml: segBar([{w: vPct ?? 0, bg: "#7C4DFF"}], {cls: "bar pres-bar"}), valCls: `num${tone(vPct)}`, valHtml: `${mb2g(vUsed)}/${mb2g(vTot)}G<b>${vPct}%</b>`}
+      : {label: t("colab.res_lbl_vram"), barHtml: `<div class="bar pres-bar empty-bar"></div>`, valCls: "sm mut num", valHtml: `—/${mb2g(vTot)}G`});
   } else {
     rows.push({label: t("colab.res_lbl_vram"), msgHtml: `<span class="sm mut">${esc(!hasInst ? t("colab.res_vram_none") : (hasGpuInst ? t("colab.res_vram_wait") : t("colab.res_vram_cpu")))}</span>`});
   }
@@ -2363,7 +2418,9 @@ function colabCompactResBars(p, liveEntries, now) {
     rows.push({label: "CPU", msgHtml: `<span class="sm mut">${esc(hasInst ? t("colab.res_cpu_wait") : t("colab.res_cpu_none"))}</span>`});
   }
   if (hasInst && mTot > 0) {
-    rows.push({label: t("colab.res_lbl_mem"), barHtml: segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar pres-bar"}), valCls: `num${tone(mPct)}`, valHtml: `${g1(mUsed)}/${g1(mTot)}G<b>${mPct}%</b>`});
+    rows.push(hasMemUsed
+      ? {label: t("colab.res_lbl_mem"), barHtml: segBar([{w: mPct ?? 0, bg: "var(--warn)"}], {cls: "bar pres-bar"}), valCls: `num${tone(mPct)}`, valHtml: `${g1(mUsed)}/${g1(mTot)}G<b>${mPct}%</b>`}
+      : {label: t("colab.res_lbl_mem"), barHtml: `<div class="bar pres-bar empty-bar"></div>`, valCls: "sm mut num", valHtml: `—/${g1(mTot)}G`});
   } else {
     rows.push({label: t("colab.res_lbl_mem"), msgHtml: `<span class="sm mut">${esc(hasInst ? t("colab.res_mem_wait") : t("colab.res_mem_none"))}</span>`});
   }
@@ -2550,8 +2607,9 @@ function colabRacksSec(p, liveEntries, now) {
     const curJ = wc?.slots?.length
       ? (!shared && wc.attempt_id && js.find(j => j.attempt_id === wc.attempt_id)) || null
       : js[0] || null;
-    const hm = colabHostMetrics(h);
+    const hm = colabHostMetrics(h, wc || h);
     const gpus = hm.gpus;
+    const accel = wc?.accel || h?.accel;
     const specTxt = [wc?.accel || h?.accel || h?.spec || (gpus[0]?.name ? gpuModelSummary([gpus[0].name]) : "Colab"), (wc?.high_mem || h?.high_mem) ? t("colab.rack_hm") : ""].filter(Boolean).join(" · ");
     const reuseBadge = shared ? `<span class="badge b-acc tag-sm num">${esc(t("colab.rack_parallel", {n: wc.slots.length}))}</span>` : reuseN > 1 ? `<span class="badge b-ok tag-sm num">${esc(t("colab.rack_reused", {n: reuseN}))}</span>` : "";
     const dStage = p.is_owner && typeof colabDriveStageMeta === "function" ? colabDriveStageMeta(wc?.drive_stage) : null;
@@ -2593,28 +2651,30 @@ function colabRacksSec(p, liveEntries, now) {
     const activeJobLabel = shared ? t("colab.rack_shared_lbl") : wcIdle ? "" : (qProj && qJob ? `${qProj}/${qJob}` : (!isManaged && curJ ? `${curJ.project || ""}/${curJ.name || t("colab.ended_task_fallback")}` : ""));
     const slotHtml = gpus.length
       ? `<div class="pslots c2">${gpus.map((g, i) => {
-          const uPct = g.util != null ? Math.max(0, Math.min(100, Number(g.util))) : 0;
-          const vPct = g.total > 0 ? Math.max(0, Math.min(100, 100 * Number(g.used || 0) / Number(g.total))) : 0;
+          const uPct = g.util !== null ? Math.max(0, Math.min(100, g.util)) : 0;
+          const hasTotal = g.total !== null && g.total > 0;
+          const vPct = hasTotal && g.used !== null ? Math.max(0, Math.min(100, 100 * g.used / g.total)) : 0;
+          const vTxt = hasTotal ? `${g.used !== null ? Math.round(g.used / 1024) : "—"}/${Math.round(g.total / 1024)}G` : "—";
           const lbl = activeJobLabel || (wcIdle ? t("colab.rack_st_warm_idle") : t("colab.mem_act_idle"));
           const isBusy = !!activeJobLabel;
           const bg = isBusy ? color(qProj || curJ?.project) : "var(--ok)";
           return `<div class="pslot ${isBusy ? "run" : "free"}"${isBusy ? ` style="--sc:${bg}"` : ""}>
             <div class="ps-top"><span class="ps-id num">#${i}</span><span class="ps-nm">${esc(lbl)}</span></div>
             <div class="ps-bars">
-              <div class="ps-brow"><span class="ps-blbl">${esc(t("colab.rack_bar_compute"))}</span>${segBar([{w: uPct, bg}], {cls: "bar ps-bar ps-bar-u"})}<span class="ps-bval num">${g.util != null ? `${Math.round(uPct)}%` : "—"}</span></div>
-              <div class="ps-brow"><span class="ps-blbl">${esc(t("colab.rack_bar_vram"))}</span>${segBar([{w: vPct, bg, op: 0.52}], {cls: "bar ps-bar"})}<span class="ps-bval num">${g.total ? `${Math.round((g.used || 0) / 1024)}/${Math.round(g.total / 1024)}G` : "—"}</span></div>
+              <div class="ps-brow"><span class="ps-blbl">${esc(t("colab.rack_bar_compute"))}</span>${segBar([{w: uPct, bg}], {cls: "bar ps-bar ps-bar-u"})}<span class="ps-bval num">${g.util !== null ? `${Math.round(uPct)}%` : "—"}</span></div>
+              <div class="ps-brow"><span class="ps-blbl">${esc(t("colab.rack_bar_vram"))}</span>${segBar([{w: vPct, bg, op: 0.52}], {cls: "bar ps-bar"})}<span class="ps-bval num">${vTxt}</span></div>
             </div>
           </div>`;
         }).join("")}</div>`
-      : `<div class="prc-empty sm mut">${activeJobLabel ? esc(t("colab.rack_empty_run", {lbl: activeJobLabel})) : (wc?.accel && String(wc.accel).toUpperCase() !== "CPU" ? esc(t("colab.rack_empty_warm", {accel: wc.accel, st: wc.state === "warm_idle" ? t("colab.rack_empty_standby") : t("colab.rack_empty_wait_host")})) : esc(t("colab.rack_empty_cpu")))}</div>`;
+      : `<div class="prc-empty sm mut">${activeJobLabel ? esc(t("colab.rack_empty_run", {lbl: activeJobLabel})) : (accel && String(accel).toUpperCase() !== "CPU" ? esc(t("colab.rack_empty_warm", {accel, st: wc?.state === "warm_idle" ? t("colab.rack_empty_standby") : t("colab.rack_empty_wait_host")})) : esc(t("colab.rack_empty_cpu")))}</div>`;
     const resRows = [];
-    if (hm.cTot > 0) {
-      const cPct = hm.cUsed != null ? Math.min(100, 100 * hm.cUsed / hm.cTot) : 0;
-      resRows.push(`<div class="prc-cpu-row"><span class="prc-cpu-lbl">CPU</span>${segBar([{w: cPct, bg: "var(--ok)"}], {cls: "bar prc-cpu-bar"})}<span class="prc-cpu-val num">${hm.cUsed != null ? g1(hm.cUsed) : "—"}/${g1(hm.cTot)}${esc(t("colab.res_cpu_unit"))}</span></div>`);
+    if (hm.cTot !== null && hm.cTot > 0) {
+      const cPct = hm.cUsed !== null ? Math.min(100, 100 * hm.cUsed / hm.cTot) : 0;
+      resRows.push(`<div class="prc-cpu-row"><span class="prc-cpu-lbl">CPU</span>${segBar([{w: cPct, bg: "var(--ok)"}], {cls: "bar prc-cpu-bar"})}<span class="prc-cpu-val num">${hm.cUsed !== null ? g1(hm.cUsed) : "—"}/${g1(hm.cTot)}${esc(t("colab.res_cpu_unit"))}</span></div>`);
     }
-    if (hm.mTot > 0) {
-      const mPct = Math.min(100, 100 * hm.mUsed / hm.mTot);
-      resRows.push(`<div class="prc-cpu-row"><span class="prc-cpu-lbl">${esc(t("colab.res_lbl_mem"))}</span>${segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar prc-cpu-bar"})}<span class="prc-cpu-val num">${g1(hm.mUsed)}/${g1(hm.mTot)} G</span></div>`);
+    if (hm.mTot !== null && hm.mTot > 0) {
+      const mPct = hm.mUsed !== null ? Math.min(100, 100 * hm.mUsed / hm.mTot) : 0;
+      resRows.push(`<div class="prc-cpu-row"><span class="prc-cpu-lbl">${esc(t("colab.res_lbl_mem"))}</span>${segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar prc-cpu-bar"})}<span class="prc-cpu-val num">${hm.mUsed !== null ? g1(hm.mUsed) : "—"}/${g1(hm.mTot)} G</span></div>`);
     }
     const {ltBtn, stopKeepBtn, canPoolKill, relBtn: taskRelease} = colabRackActions(p, hid,
       {qProj, qJobs, qJob, qAid, isManaged, wcActive, curJ, h, shared});
