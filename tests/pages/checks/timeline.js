@@ -1179,4 +1179,45 @@ module.exports = function register(ctx) {
     has(sH, "排期超出推演窗：推演到 7 天后还没轮到", "项目页对 7 天截断应使用中性文案");
     has(sF, "推演不出何时轮到：dep_x 跑失败了", "项目页对真阻塞保留原警告文案");
   });
+  t("timeline", "#1624 TimelineTask adapter 语义分离与 tlBuildRowLayout 统一几何输出", () => {
+    const P = pjCtx(clone(PJ), EVN);
+    const pt = run(P, `(() => {
+      const doneJ = {id: "same_n", lane: "l1", host: "srv-a", status: "done", start_ts: ${NOW - 3600}, end_ts: ${NOW - 1800}, deps: [["proj-a", "up1"]], after: [["proj-b", "ot1"]]};
+      const doneJ2 = {...doneJ, lane: "l2", host: "srv-b"};
+      const runJ = {id: "rj", lane: "l1", host: "srv-b", status: "running", start_ts: ${NOW - 600}, eta_ts: ${NOW + 1200}, est_kind: "overrun"};
+      const qJ = {id: "qj", lane: "l1", status: "queued", plan_start_ts: ${NOW + 1800}, eta_ts: ${NOW + 3000}, deps: [["proj-a", "rj"]], after: [["proj-a", "rj"]]};
+      return {d1: jobToTimelineTask(doneJ), d2: jobToTimelineTask(doneJ2), r: jobToTimelineTask(runJ), q: jobToTimelineTask(qJ)};
+    })()`);
+    ok(pt.d1.source === "project_job" && pt.d1.key !== pt.d2.key, "同名不同车道任务应生成不同稳定组合 key");
+    ok(pt.d1.actualEnd === NOW - 1800 && pt.d1.estimatedEnd === null && pt.d1.plannedEnd === null, "done 应只填 actualEnd");
+    ok(pt.d1.dependencies.length === 1 && pt.d1.after.length === 1 && pt.d1.dependencies[0][1] === "up1" && pt.d1.after[0][1] === "ot1", "deps 与 after 应分离");
+    ok(pt.d1.lane === "l1" && pt.d1.host === "srv-a" && pt.d1.generatedAt === NOW, "应保留 lane/host/generatedAt");
+    ok(pt.r.estimatedEnd === NOW + 1200 && pt.r.actualEnd === null && pt.r.estKind === "overrun", "running 应只填 estimatedEnd 并透传 estKind");
+    ok(pt.q.plannedStart === NOW + 1800 && pt.q.plannedEnd === NOW + 3000 && pt.q.start === null && pt.q.actualEnd === null, "queued 应只填 plannedStart/plannedEnd");
+    const O = ovCtx(clone(OV), RR); page(O, "#/");
+    const ot = run(O, `(() => ({
+      done: occToTimelineTask({p: "proj-a", n: "o1", lane: "la", t0: ${NOW - 3600}, t1: ${NOW - 1800}, g: [0], st: "done"}, {rowKey: "card:srv-a:0", host: "srv-a"}),
+      run: occToTimelineTask({other: true, p: null, n: "anon", t0: ${NOW - 600}, t1: ${NOW + 600}, g: [0], st: "run", est_kind: "rough"}, {rowKey: "card:srv-a:0", host: "srv-a"}),
+      pool: occToTimelineTask({p: "proj-a", n: "p1", t0: ${NOW + 600}, t1: ${NOW + 1800}, g: [], st: "plan", pool_plan: true, after: [["proj-a", "o1"]]}, {rowKey: "pool:pl1", host: "pl1"}),
+    }))()`);
+    ok(ot.done.source === "occ" && ot.done.actualEnd === NOW - 1800 && ot.done.estimatedEnd === null && ot.done.generatedAt === NOW, "occ done 转换正确");
+    ok(ot.run.project === null && ot.run.estimatedEnd === NOW + 600 && ot.run.estKind === "rough", "occ 匿名 run 转换正确");
+    ok(ot.pool.state === "pool_plan" && ot.pool.plannedStart === NOW + 600 && ot.pool.plannedEnd === NOW + 1800 && ot.pool.dependencies.length === 0 && ot.pool.after.length === 1, "occ pool_plan 转换并分离 deps/after");
+    // 两页共享 tlBuildRowLayout 在相同布局参数下产出的几何完全一致，且无描边粘连
+    const expr = `(() => {
+      const t0 = ${NOW - 3600}, t1 = ${NOW + 3600};
+      const c = {t0, t1, vt0: t0, vt1: t1, L: 100, PW: 800, W: 900, X: t => 100 + 800 * (t - t0) / (t1 - t0), cl: t => Math.max(100, Math.min(900, 100 + 800 * (t - t0) / (t1 - t0))), win: (a, b) => b > t0 && a < t1, vwin: (a, b) => b > t0 && a < t1};
+      const items = [
+        occToTimelineTask({p: "proj-a", n: "g0", t0: ${NOW - 1800}, t1: ${NOW + 1800}, g: [0], st: "run"}, {rowKey: "r", host: "srv-a", track: 0}),
+        occToTimelineTask({p: "proj-b", n: "g1", t0: ${NOW - 1200}, t1: ${NOW + 2400}, g: [0], st: "run"}, {rowKey: "r", host: "srv-a", track: 1}),
+      ];
+      const lay = tlRowLayout(2, OCC_CARD_LAY);
+      const out = tlBuildRowLayout({rowKey: "r", tasks: items, y: 20, h: lay.h, layout: lay, c, now: ${NOW}});
+      return {rowKey: out.rowKey, height: out.height, tracks: out.tracks, byKeySize: out.byKey.size, bars: out.bars.map(b => ({track: b.track, x: b.x, y: b.y, w: b.width, h: b.height, showLabel: b.showLabel, cluster: b.cluster}))};
+    })()`;
+    const gP = run(P, expr), gO = run(O, expr);
+    ok(JSON.stringify(gP) === JSON.stringify(gO), `两页公共布局输出应完全一致：P=${JSON.stringify(gP)} O=${JSON.stringify(gO)}`);
+    ok(gP.rowKey === "r" && gP.tracks === 2 && gP.byKeySize === 2 && gP.bars.every(b => b.showLabel && !b.cluster), "统一布局字段完整");
+    ok(gP.bars[1].y - (gP.bars[0].y + gP.bars[0].h) - 1.5 >= 1.5 - 0.01, "统一布局多道净空应 >= 1.5px");
+  });
 };

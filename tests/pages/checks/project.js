@@ -357,6 +357,75 @@ function registerProjectDepLines(ctx) {
     ok(res.r2[0] < 400 && res.r2[1] < 300, `右侧上下都被挡应切到左上，实际 ${JSON.stringify(res.r2)}`);
     ok(res.r3[0] >= 4 && res.r3[0] + 220 <= 1196 && res.r3[1] >= 4 && res.r3[1] + 80 <= 796, `贴边时应不越界，实际 ${JSON.stringify(res.r3)}`);
   });
+  t("project", "#1624 depLines 同车道跨子轨、跨车道子轨及聚合簇真实矩形精确锚定", () => {
+    const D1 = clone(PJ);
+    const l0 = D1.lanes[0], l1 = D1.lanes[1];
+    l0.par = 4; l1.par = 4;
+    D1.jobs = [
+      // l0 前段 4 道并发：sub_0(道0) .. sub_3(道3)
+      {id: "sub_0", lane: l0.id, group: "alpha_", status: "done", hold: false, start_ts: NOW - 4 * H, end_ts: NOW - 3 * H},
+      {id: "sub_1", lane: l0.id, group: "alpha_", status: "done", hold: false, start_ts: NOW - 4 * H + 60, end_ts: NOW - 2.5 * H},
+      {id: "sub_2", lane: l0.id, group: "alpha_", status: "done", hold: false, start_ts: NOW - 4 * H + 120, end_ts: NOW - 2.5 * H},
+      {id: "sub_3", lane: l0.id, group: "alpha_", status: "done", hold: false, start_ts: NOW - 4 * H + 180, end_ts: NOW - 2.5 * H},
+      // l0 后段 4 道并发：t_0(道0) 依赖 sub_3(道3)，t_3(道3) 依赖 sub_0(道0)（同车道跨子轨上下行）
+      {id: "t_0", lane: l0.id, group: "alpha_", status: "running", hold: false, start_ts: NOW - 2 * H, eta_ts: NOW + H, deps: [[D1.id, "sub_3"]]},
+      {id: "t_1", lane: l0.id, group: "alpha_", status: "running", hold: false, start_ts: NOW - 2 * H + 60, eta_ts: NOW + H},
+      {id: "t_2", lane: l0.id, group: "alpha_", status: "running", hold: false, start_ts: NOW - 2 * H + 120, eta_ts: NOW + H},
+      {id: "t_3", lane: l0.id, group: "alpha_", status: "running", hold: false, start_ts: NOW - 2 * H + 180, eta_ts: NOW + H, deps: [[D1.id, "sub_0"]]},
+      // l1 3 道并发：c_2(道2) 依赖 l0 的 sub_0(道0)（跨逻辑行指向第 2 道）
+      {id: "c_0", lane: l1.id, group: "alpha_", status: "queued", hold: false, plan_start_ts: NOW - H, eta_ts: NOW + H},
+      {id: "c_1", lane: l1.id, group: "alpha_", status: "queued", hold: false, plan_start_ts: NOW - H + 60, eta_ts: NOW + H},
+      {id: "c_2", lane: l1.id, group: "alpha_", status: "queued", hold: false, plan_start_ts: NOW - H + 120, eta_ts: NOW + H, deps: [[D1.id, "sub_0"]]},
+    ];
+    const A = pjCtx(D1, EVN);
+    run(A, `TL.v = {a: ${-5 * H}, b: ${2 * H}}; drawTimeline()`);
+    const tl = el(A, "tlbox").innerHTML;
+    clean(tl, "跨子轨依赖连线");
+    const rectOf = id => {
+      const m = tl.match(new RegExp(`data-j="${id}">[\\s\\S]*?<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"[^>]*class="j"`));
+      ok(m, "缺少任务条 " + id);
+      return {x: +m[1], y: +m[2], w: +m[3], h: +m[4], cy: +m[2] + +m[4] / 2};
+    };
+    const edgeOf = (a, b) => {
+      const m = tl.match(new RegExp(`<g class="dl([^"]*)" data-a="${a}" data-b="${b}"><path d="([^"]+)"/><path class="ar" d="([^"]+)"/></g>`));
+      ok(m, `缺少依赖连线 ${a} -> ${b}`);
+      const sy = Number((m[2].match(/^M[^,]+,([^HV]+)/) || [])[1]);
+      const ey = Number((m[2].match(/V([^V]+)$/) || [])[1]);
+      return {cls: m[1].trim().split(" "), sy, ey};
+    };
+    const rSub0 = rectOf("sub_0"), rSub3 = rectOf("sub_3"), rT0 = rectOf("t_0"), rT3 = rectOf("t_3"), rC2 = rectOf("c_2");
+    const posT3 = run(A, "DEPH.pos.t_3");
+    ok(rT3.y > rSub0.y + 20 && rT0.y < rSub3.y - 20 && rC2.y > run(A, "DEPH.pos.c_0.yt") + 20, "用例应确实分布在多子轨上");
+    const eDown = edgeOf("sub_0", "t_3");
+    const eUp = edgeOf("sub_3", "t_0");
+    const eCross = edgeOf("sub_0", "c_2");
+    ok(eDown.cls.includes("k") && eUp.cls.includes("k") && eCross.cls.includes("k"), "同车道跨子轨与跨车道依赖应标为关键边 k");
+    ok(Math.abs(eDown.sy - rSub0.cy) < 0.05 && Math.abs(eDown.ey - rT3.y) < 0.05, `下行跨子轨箭头应精准命中 t_3 顶边：edge=${JSON.stringify(eDown)} target=${JSON.stringify(rT3)}`);
+    ok(Math.abs(eUp.sy - rSub3.cy) < 0.05 && Math.abs(eUp.ey - (rT0.y + rT0.h)) < 0.05, `上行跨子轨箭头应精准命中 t_0 底边：edge=${JSON.stringify(eUp)} target=${JSON.stringify(rT0)}`);
+    ok(Math.abs(eCross.sy - rSub0.cy) < 0.05 && Math.abs(eCross.ey - rC2.y) < 0.05, `跨行箭头应精准命中 c_2 第 2 子轨顶边：edge=${JSON.stringify(eCross)} target=${JSON.stringify(rC2)}`);
+    ok(Math.abs(eDown.ey - posT3.rowYt) > 10 && Math.abs(eDown.ey - (posT3.rowYt + posT3.rowYb) / 2) > 10, "终点不得退化到整行默认顶边或中线");
+    // 像素碰撞聚合：不同簇间连线锚定簇矩形；同簇内不画自指箭头但保留逻辑依赖链
+    const D2 = clone(PJ);
+    const al0 = D2.lanes[0], al1 = D2.lanes[1];
+    D2.jobs = [
+      {id: "cl_a0", lane: al0.id, group: "alpha_", status: "done", hold: false, start_ts: NOW - 10 * H, end_ts: NOW - 10 * H + 120},
+      {id: "cl_a1", lane: al0.id, group: "alpha_", status: "done", hold: false, start_ts: NOW - 10 * H + 150, end_ts: NOW - 10 * H + 270, deps: [[D2.id, "cl_a0"]]},
+      {id: "cl_b0", lane: al1.id, group: "alpha_", status: "done", hold: false, start_ts: NOW - 2 * H, end_ts: NOW - 2 * H + 120, deps: [[D2.id, "cl_a0"]]},
+      {id: "cl_b1", lane: al1.id, group: "alpha_", status: "done", hold: false, start_ts: NOW - 2 * H + 150, end_ts: NOW - 2 * H + 270},
+    ];
+    const A2 = pjCtx(D2, EVN);
+    run(A2, `TL.v = {a: ${-85 * H}, b: ${85 * H}}; drawTimeline()`);
+    const tl2 = el(A2, "tlbox").innerHTML;
+    clean(tl2, "聚合簇依赖连线");
+    ok(!tl2.includes('data-a="cl_a0" data-b="cl_a1"'), "同一聚合簇内不应绘制自指箭头");
+    ok(run(A2, "depChain('cl_a0').has('cl_a1')"), "同簇内逻辑依赖链仍应保留");
+    const posA0 = run(A2, "DEPH.pos.cl_a0"), posA1 = run(A2, "DEPH.pos.cl_a1"), posB0 = run(A2, "DEPH.pos.cl_b0");
+    ok(posA0.cluster && posA1.cluster && posA0.barKey === posA1.barKey && posB0.cluster && posA0.barKey !== posB0.barKey, "两端应分别聚合成独立簇");
+    const eCl = tl2.match(/<g class="dl[^"]*" data-a="cl_a0" data-b="cl_b0"><path d="([^"]+)"/);
+    ok(eCl, "跨不同聚合簇的依赖边应保留");
+    const [, sxC, syC] = eCl[1].match(/^M([^,]+),([^HV]+)/);
+    ok(Math.abs(+sxC - posA0.x1) < 0.05 && Math.abs(+syC - posA0.y) < 0.05, "跨簇连线起点应锚定所属簇矩形右沿中心");
+  });
 }
 
 function registerProjectDepTips(ctx) {

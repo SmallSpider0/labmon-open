@@ -240,6 +240,38 @@ const jobT1 = j => j.status === "done" || j.status === "failed" ? j.end_ts : j.e
 // 只给时间线画占用条用：临时主机准备阶段（#576）不推演 eta_ts，在跑的条画到“现在”、不消失；明细表的“结束 / 预计”仍用 jobT1，保持未知
 const barT1 = j => jobT1(j) ?? (j.status === "running" ? NOW : null);
 const jobT0 = j => j.status === "queued" ? j.plan_start_ts : j.start_ts ?? (j.end_ts && j.est_min ? j.end_ts - j.est_min * 60 : null);
+// 项目页快照条目 → 统一 TimelineTask 薄适配器（#1624）：显式分离 actualEnd/estimatedEnd/plannedStart/plannedEnd、deps/after 与 lane/host
+function jobToTimelineTask(j, opts = {}) {
+  const isQ = j.status === "queued";
+  const isDone = j.status === "done" || j.status === "failed";
+  const isRun = j.status === "running";
+  const state = j.status === "failed" && j.killed ? "stopped" : (j.status || "done");
+  const lane = String(j.lane || "");
+  const host = String(j.host || opts.host || "");
+  const id = String(j.id || "");
+  const estKind = estKindOf({st: isRun ? "run" : isQ ? "plan" : j.status, est_kind: j.est_kind, ph: j.phase});
+  return makeTimelineTask({
+    key: `${D?.id || ""}\0${lane}\0${id}\0${host}`,
+    id,
+    project: D?.id || null,
+    lane,
+    host,
+    name: id,
+    state,
+    start: isQ ? null : jobT0(j),
+    actualEnd: isDone ? tlNum(j.end_ts) : null,
+    estimatedEnd: isRun ? tlNum(j.eta_ts) : null,
+    plannedStart: isQ ? tlNum(j.plan_start_ts) : null,
+    plannedEnd: isQ ? tlNum(j.eta_ts) : null,
+    gpus: j.gpus,
+    dependencies: j.deps,
+    after: j.after,
+    estKind,
+    source: "project_job",
+    generatedAt: opts.generatedAt !== undefined ? opts.generatedAt : D?.generated,
+    item: j,
+  });
+}
 const jobFrac = j => j.progress ? j.progress[0] / j.progress[1] : j.dur_min ? Math.min(1, j.elapsed_min / j.dur_min) : 0;
 // 时间线上运行中的条写的百分比：现在线在条上的位置（开始 → 预计结束），与填色同一口径。步数进度只是当前这段的（多段任务、开头加载不打进度时与它差得远），写在悬停里。
 // 没有进度行也没有估时的（collect 写的 eta_source “无估时”，预计结束就是现在）不算百分比，条上写“无估时”
@@ -1926,7 +1958,7 @@ function drawTimeline() {
       const js = rowJobs(l, l.away || l.host, mode), pk = parPack(l, js);
       pks.set(l, pk);
       rows.push({key: `lane:${l.away || l.host}:${l.id}`, h: pk.h,
-        measure: (y, hh, c, visible) => laneMeasure(js, pk, y, hh, c, used, visible),
+        measure: (y, hh, c, visible) => laneMeasure(l, js, pk, y, hh, c, used, visible),
         draw: (y, hh, c, layout) => laneRow(l, hb, y, hh, c, layout, runIdx),
         lab: (y, hh, c) => laneLab(l, multi ? gsOf(l) : [], y, hh, c, pk)});
     });
@@ -2033,38 +2065,51 @@ function depVia(g, a, b) {
   while (st.length) { const x = st.pop(); if (x === b) return true; for (const y of g.get(x) || []) if (!seen.has(y)) { seen.add(y); st.push(y); } }
   return false;
 }
-// 一条依赖折线的顶点与末端方向（depRoute 画线与 depAvoid 避让共用）。mid：同一行、中间隔着别的格
+// 一条依赖折线的顶点与末端方向（depRoute 画线与 depAvoid 避让共用）。mid：同一子轨、中间隔着别的格（#1624）
 function depPts(A, B, mid) {
-  if (A.r === B.r && !mid) return {pts: [[A.x1, A.y], [B.x0, B.y]], right: true};     // 同一行紧挨着：直连，箭头朝右
-  const up = A.r === B.r || B.y < A.y, sx = A.x1 + 3, ex = Math.max(sx, Math.min(B.x0 + 4, (B.x0 + B.x1) / 2));
-  const cy = A.r === B.r ? A.yb + 1 : up ? B.yb + 1 : B.yt - 1, ey = up ? B.yb - 3 : B.yt + 3;     // cy：行缝；ey：那格的下沿或上沿
+  const sameTrack = A.r === B.r && (A.track ?? 0) === (B.track ?? 0);
+  if (sameTrack && !mid) return {pts: [[A.x1, A.y], [B.x0, B.y]], right: true};     // 同一子轨紧挨着：直连，箭头朝右
+  const up = sameTrack || B.y < A.y, sx = A.x1 + 3;
+  const rawEx = Math.min(B.x0 + 4, (B.x0 + B.x1) / 2);
+  const ex = (A.cluster || B.cluster) && B.x0 < A.x1 ? rawEx : Math.max(sx, rawEx);
+  // 缝隙中心：子轨之间最小净空为 TL_BAR_GAP(3px)，箭头高 3px 精准停在目标子轨/簇矩形边缘，不被条本体遮挡或穿入邻轨
+  const cy = sameTrack ? A.yb + 1.5 : up ? B.yb + 1.5 : B.yt - 1.5;
+  const ey = up ? B.yb : B.yt;
   return {pts: [[A.x1, A.y], [sx, A.y], [sx, cy], [ex, cy], [ex, ey]], up};
 }
 // 一条线怎么走：[折线, 箭头]
 function depRoute(A, B, g) {
   if (g.right) return [`M${A.x1},${A.y}H${B.x0}`, `M${B.x0 - 4},${B.y - 3}L${B.x0},${B.y}L${B.x0 - 4},${B.y + 3}Z`];
-  const [, [sx], , [ex, cy], [, ey]] = g.pts, k = g.up ? 4 : -4;
-  return [`M${A.x1},${A.y}H${sx}V${cy}H${ex}V${ey}`, `M${ex - 3},${ey + k}L${ex},${ey}L${ex + 3},${ey + k}Z`];
+  const [, [sx], , [ex, cy], [, ey]] = g.pts, k = g.up ? 3 : -3;
+  return [`M${A.x1},${A.y}H${sx}V${cy}H${ex}V${ey}`, `M${ex - 2.5},${ey + k}L${ex},${ey}L${ex + 2.5},${ey + k}Z`];
 }
 function depLines(c, band, edges) {
   const P = c.pos || {}, key = new Set();
   DEPH.pos = P; DEPH.edges = [];
-  const E = edges.filter(([a, b]) => P[a] && P[b] && P[b].x0 >= P[a].x1 - 2 && !key.has(a + "\n" + b) && key.add(a + "\n" + b));
+  const E = edges.filter(([a, b]) => P[a] && P[b]
+    && !(P[a].cluster && P[b].cluster && P[a].barKey === P[b].barKey)
+    && (P[b].rawX0 ?? P[b].x0) >= (P[a].rawX1 ?? P[a].x1) - 2
+    && !key.has(a + "\n" + b) && key.add(a + "\n" + b));
   if (!E.length) return "";
   if (E.some(([a, b]) => P[a].vis && P[b].vis)) c.seen.add("dep");
   const rows = {};
-  for (const [id, p] of Object.entries(P)) (rows[p.r] ||= []).push([p.x0, id]);
-  const lane = Object.values(rows).flatMap(xs => xs.sort((u, v) => u[0] - v[0]).slice(1).map((x, i) => [xs[i][1], x[1]]));     // 车道顺序：同一行相邻的两格
+  for (const [id, p] of Object.entries(P)) {
+    const rk = `${p.r}\0${p.track ?? 0}`;
+    (rows[rk] ||= []).push([p.x0, id]);
+  }
+  const lane = Object.values(rows).flatMap(xs => xs.sort((u, v) => u[0] - v[0]).slice(1).map((x, i) => [xs[i][1], x[1]]));     // 车道顺序：同一子轨相邻的两格
   const gE = depNext(E), gEL = depNext([...E, ...lane]);
   let s = "";
   for (const [a, b] of E) {
     const A = P[a], B = P[b];
-    const mid = A.r === B.r && rows[A.r].some(([x]) => x > A.x0 && x < B.x0);      // 同一行、中间隔着别的格：走这一行下沿的行缝
+    const sameTrack = A.r === B.r && (A.track ?? 0) === (B.track ?? 0);
+    const rk = `${A.r}\0${A.track ?? 0}`;
+    const mid = sameTrack && rows[rk].some(([x, id]) => id !== a && id !== b && P[id].barKey !== A.barKey && P[id].barKey !== B.barKey && x > A.x0 + 1e-3 && x < B.x0 - 1e-3);      // 同一子轨、中间隔着别的格：走这一子轨下沿缝隙
     const route = depPts(A, B, mid);
     // 折线从 A 中心高度出发，箭头停在 B 边缘。两端中心、行缝及箭头都在带外同侧才跳过。
     if (band && ((B.y < band[0] && route.pts.every(([, y]) => y + 4 < band[0]))
       || (B.y > band[1] && route.pts.every(([, y]) => y - 4 > band[1])))) continue;
-    const t = depVia(gE, a, b), k = A.r !== B.r && !depVia(gEL, a, b);
+    const t = depVia(gE, a, b), k = !sameTrack && !depVia(gEL, a, b);
     const [d, ar] = depRoute(A, B, route);
     DEPH.edges.push({a, b, t, pts: route.pts});
     s += `<g class="dl${k ? " k" : ""}${t ? " t" : ""}${depOn(DEPH.ch, a, b, t) ? " on" : ""}" data-a="${esc(a)}" data-b="${esc(b)}"><path d="${d}"/><path class="ar" d="${ar}"/></g>`;
@@ -2211,8 +2256,9 @@ function othersLab(host, vis, all, y, h, c) {
 }
 function othersRow(host, oc, lay, y, h, c) {
   const isOth = ocOth;
+  const tasks = oc.map(x => occToTimelineTask(x, {rowKey: `occ:${host.id}`, host: host.id, generatedAt: NOW, track: x.k}));
   const s = `<rect x="${c.L}" y="${y + h / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
-  return s + occBars(oc, y, h, c, {layout: lay, color: p => (p && EV.colors?.[p]) || "var(--faint)",
+  return s + occBars(tasks, y, h, c, {rowKey: `occ:${host.id}`, layout: lay, color: p => (p && EV.colors?.[p]) || "var(--faint)",
     label: x => isOth(x) ? otherJobLabel(x) : x.n,
     pre: x => (isOth(x) ? "" : x.p + " ") + (x.g?.length ? "" : "[CPU] "),
     text: x => (isOth(x) ? otherJobLabel(x) : `${x.p}${x.lane ? " " + x.lane : ""} · ${x.n}`) + `\n${occState(x)} · ${occTimeText(x, NOW)}· ${x.g?.length ? t("member.page_tl_gpus", {gpus: x.g.join(",")}) : t("member.page_tl_cpu_only")}`
@@ -2246,15 +2292,18 @@ const laneTail = (l, two) => l.shared && l.away ? ""
 // par 仅用于车道标签与调度提示，不再决定是否跳过分道（即使 par=1 出现多条并发任务也诚实分道展示）。
 // 4–5 道 66px，超 4 道步长 12px（条高 9px、几何间距 3px，扣 1.3px 运行描边净空 1.7px）且条上不写字；
 // 仍超 10 道上限时多出来的在最后一道经 tlOverflow 合成「+N 个」聚合条。
-const PAR_LAY = {base: 24, step: 14, hi: 4, softH: 66, maxH: 126, pad: 6, minStep: 12, barGap: TL_BAR_GAP};
+const PAR_LAY = {base: 24, step: 14, hi: 4, softH: 66, maxH: 126, pad: 6, minStep: 12, cap: 10, barGap: TL_BAR_GAP, singleGap: 0, barGapX: TL_BAR_GAP_X, minLabelW: 56, minLabelTh: 13};
 // 分道按「原车道 + 任务名」认：已关闭实例按规格归成一行时，几台实例里可能有同名任务（#674）
 const parKey = j => j.lane + "\0" + j.id;
 function parPack(l, js) {
   const k = new Map();
-  const xs = js.map(j => ({id: parKey(j), t0: jobT0(j), t1: barT1(j)})).filter(x => x.t0 != null && x.t1 != null);
+  const xs = js.map(j => jobToTimelineTask(j, {host: l.away || l.host})).filter(task => {
+    const r = tlTaskRange(task, NOW);
+    return r.t0 != null && r.t1 != null;
+  });
   const total = xs.length ? tlPack(xs) : 1;
-  const lay = tlRowLayout(total, {...PAR_LAY, cap: 10});
-  xs.forEach(x => k.set(x.id, x.k));
+  const lay = tlRowLayout(total, PAR_LAY);
+  xs.forEach(task => k.set(parKey(task.item), task.k));
   return {...lay, k};
 }
 const jobSeenKey = j => j.hold ? "hold" : j.status === "failed" ? (j.killed ? "killed" : "failed") : j.status;
@@ -2333,23 +2382,41 @@ function laneLab(l, gs, y, h, c, pk) {
   for (const j of js) { const e0 = barT1(j); if (e0 != null && e0 > c.t1 && j.status !== "done" && jobT0(j) != null) beyond = Math.max(beyond || 0, e0); }
   return beyond ? s + `<text x="${c.W - c.R + 6}" y="${y + h / 2 + 4}" style="fill:var(--fg)">→ ${ts(beyond)}</text>` : s;
 }
-// 依赖线用未横向截短的端点；溢出簇的每一格都落在最后一道。带外不分簇、不拼提示。
-function laneMeasure(js, pk, y, h, c, used, visible) {
+// 依赖线消费统一布局输出的真实子轨/聚合簇矩形坐标（#1624）：独立条保留未横向截短端点 x0/x1，聚合簇锚定到簇矩形；带外也算几何以保证跨带与整图一致
+function laneMeasure(l, js, pk, y, h, c, used, visible) {
   const r = c.nrow = (c.nrow || 0) + 1, pos = c.pos ||= Object.create(null);
-  const th = (h - 6) / pk.n, gap = pk.n > 1 ? TL_BAR_GAP : 0, bh = Math.max(4, th - gap);
-  const bars = [], over = [];
-  for (const j of js) {
-    const t0 = jobT0(j), t1 = barT1(j);
-    if (!c.win(t0, t1)) continue;
-    if (t1 > c.vt0 && t0 < c.vt1) used.add(j.group);
-    const k = pk.n === 1 ? 0 : Math.min(pk.n - 1, pk.k.get(parKey(j)) || 0), yy = y + 3 + th * k + gap / 2;
-    const vis = c.vwin(t0, t1);
-    pos[j.id] = {x0: c.X(t0), x1: c.X(t1), y: yy + bh / 2, yt: y, yb: y + h, r, vis};
-    if (visible) (pk.over && k === pk.n - 1 ? over : bars).push({j, k, t0, t1, yy, vis});
+  const hid = l.away || l.host;
+  const tasks = js.map(j => jobToTimelineTask(j, {host: hid}));
+  const rowLay = tlBuildRowLayout({
+    rowKey: `lane:${hid}:${l.id}`,
+    tasks,
+    y, h, layout: pk, c, now: NOW,
+    trackOf: task => pk.n === 1 ? 0 : (pk.k.get(parKey(task.item)) || 0),
+  });
+  for (const bar of rowLay.bars) {
+    for (const task of bar.members) {
+      const j = task.item, {t0, t1} = tlTaskRange(task, NOW);
+      if (t0 == null || t1 == null) continue;
+      if (t1 > c.vt0 && t0 < c.vt1) used.add(j.group);
+      const rawX0 = c.X(t0), rawX1 = c.X(t1);
+      pos[j.id] = {
+        x0: bar.cluster ? bar.x : rawX0,
+        x1: bar.cluster ? bar.x + bar.width : rawX1,
+        rawX0, rawX1,
+        y: bar.y + bar.height / 2,
+        yt: bar.y, yb: bar.y + bar.height,
+        rowYt: y, rowYb: y + h,
+        r, track: bar.track,
+        barKey: bar.key,
+        cluster: bar.cluster,
+        vis: c.vwin(t0, t1),
+        bx: bar.x, bx1: bar.x + bar.width,
+      };
+    }
   }
-  return {js, th, bh, bars, over};
+  return {js, rowLay, visible};
 }
-function laneRow(l, hb, y, h, c, {js, th, bh, bars, over}, runIdx) {
+function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx) {
   let s = "";
   // 空档：当前尾部/未来空档居中显示主因；历史空档按区间边界分段归因，短事件空间不足只留标记与悬停
   for (const g of l.away || l.eph_spec || isSharedWait(l) ? [] : laneGaps(l, js, hb)) {     // 已关闭实例的归组车道、物理机共享认领行与待认领行不画车道空档
@@ -2401,8 +2468,10 @@ function laneRow(l, hb, y, h, c, {js, th, bh, bars, over}, runIdx) {
       }
     }
   }
-  const drawJob = ({j, t0: a0, t1: e0, yy, vis}) => {
-    const xa = c.X(Math.max(a0, c.t0)), xe = c.X(Math.min(e0, c.t1)), w = Math.max(1.5, xe - xa - 1.5);
+  const drawJob = bar => {
+    const task = bar.item, j = task.item;
+    const {t0: a0, t1: e0} = tlTaskRange(task, NOW);
+    const xa = bar.x, yy = bar.y, w = bar.width, bh = bar.height;
     const col = j.status === "failed" ? (j.killed ? "var(--warn)" : "var(--bad)") : gcolor(j.group);
     const jHostGpus = hostOf(j.host || l.host)?.gpus || [];
     const jGpuTxt = (j.gpus?.length || (j.gpu_n != null && j.gpu_n !== 1)) ? gpuIndexText(j, jHostGpus) : "";
@@ -2420,11 +2489,11 @@ function laneRow(l, hb, y, h, c, {js, th, bh, bars, over}, runIdx) {
       + (l.eph_spec ? "\n" + t("member.page_job_eph_inst", {inst: l.inst.get(j.lane) || j.lane}) : "")
       + (j.artifact_dir ? "\n" + t("member.page_job_art", {dir: j.artifact_dir}) : "")
       + (j.last_line ? "\n" + j.last_line.slice(0, 90) : "");
-    if (vis) c.seen.add(jobSeenKey(j));
+    if (bar.vis) c.seen.add(jobSeenKey(j));
     const barSt = j.status === "failed" && j.killed ? "stopped" : j.status;
     // 运行中的填色到“现在”：条从开始画到预计结束，条上的百分比也是现在线在条上的位置（runFrac）；按步数比例会因启动、加载那段没有步数、多段任务只报当前这段而对不上（Issue #33），步数进度写在悬停里
     let out = `<g class="jg${DEPH.ch?.has(j.id) ? " on" : ""}" data-j="${esc(j.id)}">` + jobBar(barSt, j.hold, xa, yy, w, bh, col, j.status === "running" ? (c.cl(NOW) - xa) / w : 0, `class="j" data-id="${esc(j.id)}" ${tip(tt)}`);
-    if (w > 56 && th >= 13) {     // 超 4 道压细后不写字，悬停照给完整信息（#178）
+    if (bar.showLabel) {     // 超 4 道压细后不写字，悬停照给完整信息（#178）
       // 占位任务的斜纹已表明暂停，只加 ⏸；挂起的是在跑的任务被 SIGSTOP，写明；失败/被终止加 ✕/⊘ 避开左侧强调边
       const lab = barName(j) + (stale ? ` · ${t("member.page_job_after_stale_tag")}` : j.status !== "running" || j.hold || j.suspended ? "" : j.overrun_min ? " · " + t("member.page_overrun") : j.eta_source === "无估时" ? " · " + t("member.page_no_est") : jPrep(j) ? ` · ${jPrep(j).label}` : ` · ${Math.round(runFrac(j) * 100)}%`);
       const padL = !j.hold && j.status === "failed" ? 6 : 5;
@@ -2433,31 +2502,18 @@ function laneRow(l, hb, y, h, c, {js, th, bh, bars, over}, runIdx) {
     }
     return out + "</g>";
   };
-  const byTrack = new Map();
-  for (const bar of bars) {
-    let list = byTrack.get(bar.k);
-    if (!list) byTrack.set(bar.k, list = []);
-    list.push(bar);
-  }
-  if (over.length) {
-    const ok = over[0].k;
-    let list = byTrack.get(ok);
-    if (!list) byTrack.set(ok, list = []);
-    list.push(...over);
-  }
-  for (const laneItems of byTrack.values()) {
-    for (const m of tlOverflow(laneItems, c, 1.5)) {
-      if (m.items.length === 1) s += drawJob(m.items[0]);
-      else {
-        const w = Math.max(1.5, m.xe - m.xa);
-        for (const it of m.items) if (it.vis) c.seen.add(jobSeenKey(it.j));
-        s += tlMoreBar(m.xa, m.items[0].yy, w, bh, m.items.map(it => {
-          const stale = afterStaleInfo(it.j, runIdx);
-          const sfx = stale ? ` · ${t("member.page_job_after_stale_tag")}` : "";
-          return `${it.j.id}${t("member.page_paren", {text: `${stOf(it.j)[0]} · ${ts(it.t0)}→${ts(it.t1)}${sfx}`})}`;
-        }));
-      }
+  for (const bar of rowLay.bars) {
+    if (!bar.cluster) { s += drawJob(bar); continue; }
+    for (const task of bar.members) {
+      const {t0, t1} = tlTaskRange(task, NOW);
+      if (t0 != null && t1 != null && c.vwin(t0, t1)) c.seen.add(jobSeenKey(task.item));
     }
+    s += tlMoreBar(bar.x, bar.y, bar.width, bar.height, bar.members.map(task => {
+      const j = task.item, {t0, t1} = tlTaskRange(task, NOW);
+      const stale = afterStaleInfo(j, runIdx);
+      const sfx = stale ? ` · ${t("member.page_job_after_stale_tag")}` : "";
+      return `${j.id}${t("member.page_paren", {text: `${stOf(j)[0]} · ${ts(t0)}→${ts(t1)}${sfx}`})}`;
+    }));
   }
   // 失败的尝试（后来重跑成功的也留着）：车道底部细红条＋圆标，横向相距不到 14px 的合成一个标
   const fa = rowAtt(l, l.away || l.host).filter(x => c.win(x.t0, x.t1)).sort((a, b) => a.t0 - b.t0), cs = [];

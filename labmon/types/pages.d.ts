@@ -7,6 +7,53 @@ declare global {
   let EV: ProjectEvents & Record<string, any>;
   let OCC_FULL: {occ: any; meta?: Record<string, any> | null; metaOwner?: string; days: number; gen: any; dataGen: any; lastAt: number; inflight: number; req: number; reqGen: any; prom: any; err: any; errGen: any; planComplete?: boolean; person_colors?: Readonly<Record<string, string>> | null};
   let OCC_PLAN: {chunks: any[]; untilH: number; until: number; more: boolean; end: any; gen: any; dataGen: any; meta?: Record<string, any> | null; metaOwner?: string; lastAt: number; lastView: {occ: any; gen: any; untilH: number; until: number; more: boolean} | null; syncingGen: any; inflightH: number; req: number; reqGen: any; prom: any; err: any; errGen: any; merged: any; mergedBase: any; mergedKey: string; person_colors?: Readonly<Record<string, string>> | null};
+  type TimelineTaskState = "done" | "running" | "queued" | "pool_plan" | "failed" | "stopped";
+  interface TimelineTask {
+    key: string;
+    id: string;
+    project: string | null;
+    lane: string;
+    host: string;
+    name: string;
+    state: TimelineTaskState;
+    start: number | null;
+    actualEnd: number | null;
+    estimatedEnd: number | null;
+    plannedStart: number | null;
+    plannedEnd: number | null;
+    gpus: number[];
+    dependencies: Array<[string, string]>;
+    after: Array<[string | null, string | null]>;
+    estKind: "" | "overrun" | "rough";
+    source: "project_job" | "occ";
+    generatedAt: number | null;
+    k?: number;
+    item?: any;
+  }
+  interface TimelineBarLayout {
+    key: string;
+    track: number;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    showLabel: boolean;
+    members: TimelineTask[];
+    item: TimelineTask | null;
+    cluster: boolean;
+    vis: boolean;
+    rawX0: number;
+    rawX1: number;
+  }
+  interface TimelineRowLayout {
+    rowKey: string;
+    height: number;
+    tracks: number;
+    trackH: number;
+    barH: number;
+    bars: TimelineBarLayout[];
+    byKey: Map<string, TimelineBarLayout>;
+  }
 
   // 工作台脚本提供的自动刷新互斥状态与跨脚本共用助手，其他页面由 typeof 守卫。
   const SWB: Map<string, {timer?: number; post?: boolean}>;
