@@ -16,6 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Collection, NamedTuple, cast
 
+from . import plan_view as PV
 from . import caps as CP
 from . import config as CF
 from . import disk as DK
@@ -904,6 +905,7 @@ def _pool_drain_stats(
     合并 (1) 池内在线未归还成员主机的非 proxy、非 prep 推演车道（含本机直投与本机在跑，排除他池未认领积压）
     与 (2) 经 _PoolQueueIndex + _pool_queue_plan 收集的完整未截断本池共享清单积压推演（含他人未认领共享队列与同盘代理推演机），
     向上取整严格晚于 t；仅作明细抽屉整体拥挤度参考，零泄露他人项目或任务明细。"""
+    by_host = PV.by_host(by_host)
     online_ids = {str(h["id"]) for h in hviews if h.get("online") and not h.get("returned")}
     max_t1: float | None = None
     drain_prep = False
@@ -1324,28 +1326,19 @@ def _pool_gpu_classifier(index: _PoolQueueIndex, by_host: _Hosts, hviews: list[d
 
 
 def _pool_queue_plan(index: _PoolQueueIndex, by_host: _Hosts) -> tuple[_Rows, _Plan, _Stuck, int]:
-    # 2. 收集积压推演 plan 信息（优先积压推演机 fc，其次跨池/同盘域代理 fc，最后其余消费者）
+    # 选版已完成。所有消费者仍提供真实等待信息，代理只读同盘的已选车道。
     plan_shared: dict[tuple[str, str, str], dict] = {}
     lane_stuck: dict[tuple[str, str], str] = {}
-    ordered_consumers = sorted(index.consumers, key=lambda x: (0 if x[0] in index.fc_hosts else 1, x[0]))
-    if not index.fc_hosts:
-        cons_ids = {hid for hid, _ in index.consumers}
-        cons_homes = {eh for hid in cons_ids for eh in (CP.shared_home_of_entry(by_host.get(hid)),) if eh}
-        proxies: list[tuple[str, dict]] = []
-        for hid in sorted(by_host):
-            if hid in cons_ids:
-                continue
-            e = by_host.get(hid) or {}
-            st = e.get("status")
-            if e.get("error") or not e.get("worker_up") or not isinstance(st, dict):
-                continue
-            eh = CP.shared_home_of_entry(e)
-            if cons_homes and eh not in cons_homes:
-                continue
-            if any(isinstance(ln, dict) and ln.get("fc") and ln.get("proxy") and ln.get("shared") == index.pid
-                   for ln in (st.get("plan") or {}).get("lanes") or ()):
-                proxies.append((hid, st))
-        ordered_consumers = proxies + ordered_consumers
+    by_host = PV.by_host(by_host)
+    ordered_consumers = sorted((h, by_host[h]["status"]) for h, _ in index.consumers)
+    cons_ids = {hid for hid, _ in ordered_consumers}
+    homes = {home for hid in cons_ids if (home := CP.shared_home_of_entry(by_host.get(hid)))}
+    for hid, e in sorted(by_host.items()):
+        st = e.get("status") or {}
+        if hid in cons_ids or e.get("error") or not e.get("worker_up") or (homes and CP.shared_home_of_entry(e) not in homes):
+            continue
+        if any(ln.get("proxy") and ln.get("shared") == index.pid for ln in (st.get("plan") or {}).get("lanes") or ()):
+            ordered_consumers.append((hid, st))
     plan_seq = 0
     for hid, st in ordered_consumers:
         for ln in (st.get("plan") or {}).get("lanes") or []:
@@ -1364,6 +1357,7 @@ def _pool_queue_plan(index: _PoolQueueIndex, by_host: _Hosts) -> tuple[_Rows, _P
                     continue
                 plan_seq += 1
                 plan_shared[dk] = {
+                    "plan_version": PV.version(st),
                     "t0": _num_or_none(j.get("t0")),
                     "t1": _num_or_none(j.get("t1")),
                     "gpus": j.get("gpus"),
@@ -1382,6 +1376,7 @@ def _pool_queue_plan(index: _PoolQueueIndex, by_host: _Hosts) -> tuple[_Rows, _P
 
 def timeline_plan(pid: str, by_host: _Hosts):
     """与池队列共用选主、去重和已认领过滤，按预计开跑时刻输出 worker 推演视界内全部有效时段（#1253 取消 120 条硬上限，视图层按时间视窗流式下发）。"""
+    by_host = PV.by_host(by_host)
     index = _PoolQueueIndex(pid, {}, [], by_host)
     _, plan, _, _ = _pool_queue_plan(index, by_host)
     rows = [
@@ -1451,6 +1446,7 @@ def _pool_waiting(index: _PoolQueueIndex, by_host: _Hosts, ordered_consumers: _R
                     "why": str(w.get("why") or ""),
                     "since": _num_or_none(w.get("since")),
                     "start": _num_or_none(w.get("start")),
+                    **({"plan_version": v} if (v := PV.version(st)) else {}),
                     **({"hold": True} if U.job_is_hold(w) else {}),
                     **({"stale": True} if not online_ok else {}),
                 }
@@ -1477,12 +1473,11 @@ def _shared_wait_item(index: _PoolQueueIndex, dk: _JobKey, cands: _Rows, plan_sh
                       *, has_active_member: bool = False) -> dict:
     p, pk, n = dk
 
-    def _cand_key(pair: tuple[str, dict]) -> tuple[int, int, int, int, int, int, int, float, str]:
+    def _cand_key(pair: tuple[str, dict]) -> tuple[int, int, int, int, int, int, int, str]:
         ch, cw = pair
         tier = shared_wait_tier(cw)
         is_mem = ch in index.pool_host_set
         pos = cw.get("pos") if isinstance(cw.get("pos"), dict) else None
-        st_t = _num_or_none(cw.get("start"))
         return (
             0 if tier <= 2 else 1,
             0 if is_mem else 1,
@@ -1491,7 +1486,6 @@ def _shared_wait_item(index: _PoolQueueIndex, dk: _JobKey, cands: _Rows, plan_sh
             0 if pos and pos.get("barrier") else 1,
             0 if ch in index.fc_hosts else 1,
             pos.get("n", 10**9) if pos else 10**9,
-            st_t if st_t is not None else 1e18,
             ch,
         )
 
@@ -1501,8 +1495,7 @@ def _shared_wait_item(index: _PoolQueueIndex, dk: _JobKey, cands: _Rows, plan_sh
     active_cands = [pair for pair in cands if shared_wait_tier(pair[1]) <= 1] or cands
     sinces = [v for _, cw in active_cands if (v := _num_or_none(cw.get("since"))) is not None]
     since_v = min(sinces) if sinces else None
-    starts = [v for _, cw in active_cands if (v := _num_or_none(cw.get("start"))) is not None]
-    start_v = pinfo.get("t0") if pinfo.get("t0") is not None else (min(starts) if starts else None)
+    start_v = pinfo.get("t0", _num_or_none(rep.get("start")))
     # 单机/局部指令（pause / drain / guest / deadline）不得在池内仍有其他未受阻活跃消费者时误提升为全池暂停
     rep_held = rep.get("held")
     local_only_held = (
@@ -1576,6 +1569,7 @@ def _shared_wait_item(index: _PoolQueueIndex, dk: _JobKey, cands: _Rows, plan_sh
         "why": why_txt,
         "since": None if local_only_held else since_v,
         "start": start_v,
+        **({"plan_version": pinfo["plan_version"]} if pinfo.get("plan_version") else {}),
         **({"hold": True} if U.job_is_hold(rep) else {}),
         **({"stuck": lane_stuck[(p, pk)]} if (p, pk) in lane_stuck else {}),
         "_ord": pinfo.get("order", 10**9),
@@ -1628,6 +1622,7 @@ def _append_planned_jobs(index: _PoolQueueIndex, items: list[dict], seen_shared:
             **({"nofit_reason": nofit_reason} if nofit_reason else {}),
             "why": why_txt,
             "since": None,
+            "plan_version": pinfo["plan_version"],
             "start": None if (held_v and held_v != "pool_pause" and not (held_v == "deadline" and st_code == "paused") or nofit_reason) else pinfo.get("t0"),
             **({"hold": True} if (pinfo.get("hold") or is_hold(n)) else {}),
             **({"stuck": lane_stuck[(p, pk)]} if (p, pk) in lane_stuck else {}),
@@ -1753,6 +1748,7 @@ def pool_queue_all(pid: str, pcfg: dict, snap: dict) -> list[dict]:
 def _collect_pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dict], *,
                               hviews: list[dict] | None = None, now: float | None = None) -> list[dict]:
     """收集共有算力池 pid 的完整未截断、已去重排队项（供 _pool_queue_items 与 _pool_user_stats 共用）。"""
+    by_host = PV.by_host(by_host)
     index = _PoolQueueIndex(pid, pcfg, regs, by_host)
     index.known_links = _pool_known_links(by_host)
     classify = _pool_gpu_classifier(index, by_host, hviews, now)
@@ -2514,7 +2510,7 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
     这里只做两件事：记可能认领共享清单的主机的连续失联（claim_view 冻结认领行用；池与同盘域 domain 都要，没配池也记）、
     出全局快照 snap["pool"] = {pools: [...]}（主机水位、份额、共享队列统计）。未配置任何池时快照返回 None。"""
     all_h = {str(h["id"]): h for h in CF.all_hosts()}
-    by_host = {e["id"]: e for e in hosts if CP.caps_of_entry(e).source != "ephemeral"}
+    by_host = PV.by_host({e["id"]: e for e in hosts if CP.caps_of_entry(e).source != "ephemeral"})
     pm_err = None
     if pool_map is None:
         try:

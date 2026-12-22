@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
+from . import plan_view as PV
 from .i18n import notice
 from . import caps as CP
 from . import deploy as DP
@@ -91,6 +92,7 @@ class _LiveWorker(TypedDict):
     age: float
     st_t: float
     stale: bool
+    plan_version: NotRequired[str]
     plan_ends: dict[_JobKey, float | None]
     todo: list[DB.JsonRow]
     home: tuple[str, str]
@@ -99,6 +101,7 @@ class _LiveWorker(TypedDict):
 
 
 class _Dependency(TypedDict):
+    plan_version: NotRequired[str]
     attempt_id: NotRequired[str]
     st: Literal["pending", "done", "failed"]
     host: str
@@ -1094,7 +1097,9 @@ def _live_worker_todos(
     """解析各 worker 主机（含临时 Agent 统一 worker）的实时 todo / plan / 新鲜度（瞬断或读状态失败沿用 dep_last / prev_snap 中 DEP_STALE_S 内的 todo）。"""
     live_worker: dict[str, _LiveWorker] = {}
     fresh_worker_todos: dict[str, tuple[float, set[_JobKey]]] = {}
-    for e in snap_hosts:
+    projected = PV.hosts(snap_hosts, skews)
+    shared = PV.protocol.shared_rows({e["id"]: e["status"] for e in projected if e.get("status")})
+    for e in projected:
         caps = CP.caps_of_entry(e)
         if caps.runner != "worker":
             continue
@@ -1120,7 +1125,8 @@ def _live_worker_todos(
                         base_clk = float(pe.get("clock") or prev_gen or t)
                         base_age = max(0.0, base_clk - float(pst["t"]))
                     delta = max(0.0, t - prev_gen) if prev_gen > 0 else 0.0
-                    view = peer_dep_view(pst, t, skew_s=host_skew, age=base_age + delta, stale_s=STALE_S, dep_stale_s=DEP_STALE_S)
+                    # 失联只沿用上轮待办归属，旧排期不能补到本轮。
+                    view = peer_dep_view(dict(pst, plan=None), t, skew_s=host_skew, age=base_age + delta, stale_s=STALE_S, dep_stale_s=DEP_STALE_S)
                 else:
                     view = peer_dep_view(None, t, dep_last=pe.get("dep_last"), skew_s=host_skew, stale_s=STALE_S, dep_stale_s=DEP_STALE_S)
         if view is None:
@@ -1136,6 +1142,16 @@ def _live_worker_todos(
             "shared_roots": shared_mounts(e.get("shared")) or ([e["data_root"]] if e.get("data_root") else []),
         }
         if view["fresh"]:
+            if st and (version := PV.version(st)):
+                live_worker[hid]["plan_version"] = version
+                for ln in view["todo"]:
+                    rows = PV.protocol.lane_rows(shared, st, ln)
+                    for name in ln["jobs"] if rows else ():
+                        key = ln["project"], name
+                        if key in rows:
+                            source, row = rows[key]
+                            end = row.get("t1")
+                            view["plan_ends"][key] = end - skews.get(source, 0.0) if end is not None else None
             tkeys = {(str(ln["project"]), str(n)) for ln in view["todo"] for n in ln.get("jobs") or [] if n}
             fresh_worker_todos[hid] = (view["st_t"], tkeys)
     return live_worker, fresh_worker_todos
@@ -1440,11 +1456,9 @@ def _overlay_worker_todo(
                     eta_v = float(pj["eta_ts"])
                 elif k in plan_ends and plan_ends[k] is not None:
                     eta_v = float(plan_ends[k])
-                # 若同任务已在另一台更新鲜的 worker 上 pending，保留更新鲜者的归属，只补全缺失的 eta
+                # 所有共享副本已投影同一落点，只按新鲜度选一次拓扑归属。
                 cand_p = (hid, lw["age"])
                 if pick_newer_pending(worker_pending.get(k), cand_p) is not cand_p:
-                    if cur and cur["st"] == "pending" and cur.get("eta") is None and eta_v is not None:
-                        cur["eta"] = eta_v
                     continue
                 worker_pending[k] = cand_p
                 dep: _Dependency = {
@@ -1457,6 +1471,8 @@ def _overlay_worker_todo(
                     "st_t": st_t if is_stale else None,
                     "from_snap": True,
                 }
+                if "plan_version" in lw:
+                    dep["plan_version"] = lw["plan_version"]
                 if cur and cur["st"] == "pending" and cur.get("host") == hid and "attempt_id" in cur:
                     dep["attempt_id"] = cur["attempt_id"]
                 jobs_out[k] = dep

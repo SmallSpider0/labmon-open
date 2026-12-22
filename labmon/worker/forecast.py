@@ -15,7 +15,9 @@ from . import crash as _CR
 from . import keepalive as _K
 from . import measure as _M
 from . import pure as _P
-from .pure import _fin, _norm_cr_spec
+from . import plan_view as _PV
+from .plan_view import backlog_group
+from .pure import _fin, _norm_cr_spec, _rel_t1
 from . import queue as _Q
 from . import deps as _DP
 from . import sched as _S
@@ -713,15 +715,6 @@ def _util_gate_mode(r, jobs):
 
 def _iint(v):
     return isinstance(v, int) and not isinstance(v, bool)
-
-
-def _rel_t1(y):
-    """推演资源释放时刻：优先真实 t1，无真实 t1 时取有限的推演统计兜底 est_t1（#920）。"""
-    t1 = y.get("t1")
-    if t1 is not None:
-        return t1
-    et = y.get("est_t1")
-    return float(et) if _fin(et) else None
 
 
 def _call_durk(fn, k, model=None):
@@ -2700,6 +2693,8 @@ def _apply_priv_out(out, stuck, pne, po, i_to_u):
             continue
         seen.add((pi, oi))
         ne = dict(e, t0=pe["t0"], t1=pe["t1"], gpus=gu(pe))
+        if pe.get("excl"):
+            ne["excl"] = pe["excl"]
         if pe.get("after"):
             ne["after"] = faf(pe["after"])
         elif pe["t0"] > e["t0"]:
@@ -2711,7 +2706,7 @@ def _apply_priv_out(out, stuck, pne, po, i_to_u):
                 pe = gpe(pi, oi)
                 if pe is not None:
                     kept.append({"key": _Q.run_key(qp, r["name"]), "lane": lk, "name": r["name"], "project": qp["project"],
-                                 "t0": pe["t0"], "t1": pe["t1"], "gpus": gu(pe), **({"after": faf(pe["after"])} if pe.get("after") else {})})
+                                 "t0": pe["t0"], "t1": pe["t1"], "gpus": gu(pe), "excl": pe.get("excl"), **({"after": faf(pe["after"])} if pe.get("after") else {})})
         if ("stuck", pi) in po:
             stuck[lk] = rnm(po[("stuck", pi)])
         else:
@@ -2886,6 +2881,8 @@ def room_key(v, prev=None, anchors=None):
     if _fin(v.get("ocpu")) and float(v["ocpu"]) > _C.VOID_CPU:
         extra["ocpu"] = True
     if isinstance(v.get("priv"), list):
+        if v.get("priv_key"):
+            extra["priv_key"] = v["priv_key"]
         limit = _room_count(v, "nrun")
         if limit is None:
             limit = _room_count(v, "nkeep")
@@ -3427,7 +3424,7 @@ class _BacklogRunner:
 
     def __init__(self, now, lists, views, ends=None, dead=(), horizon=None, on_dep=None, pol=None, focus=None,
                  use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None,
-                 reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None):
+                 reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None):
         self.now, self.lists, self.views, self.dead = now, lists, views, dead
         self.prev_place = prev_place or {}
         self.horizon = _C.FORECAST_S if horizon is None else horizon
@@ -3438,7 +3435,12 @@ class _BacklogRunner:
         self.sim_cacc = _S.DecayAcc(self.pol["hl"], now) if self.cuse0 is not None else None
         self.pwait = set(peer_wait or ())
         self.live_ram, self.reasons, self.live_out = live_ram, reasons, live_out
-        self.use_priv, self.priv_out, self.priv_host = use_priv, priv_out, priv_host
+        self.use_priv, self.priv_host = use_priv, priv_host
+        self.private = {priv_host: priv_out} if priv_out is not None and priv_host else {}
+        if peer_out is not None:
+            for h, view in views.items():
+                if h != priv_host and view and view.get("priv_key"):
+                    self.private[h] = peer_out.setdefault(h, {})
         self.ends, self.out = dict(ends or {}), []
         self.active_peer = []
         self.active_sim = []
@@ -3888,7 +3890,7 @@ class _BacklogRunner:
     def _keep_going(self, cur_t):
         if any(any(i not in s["dead_i"] for i in s["left"]) for s in self.st if not s["L"].get("_priv")):
             return True
-        if self.priv_out is not None and self.priv_host and any(self._hl(s) for s in self.st if s["L"].get("_priv") and s["L"]["hosts"] == [self.priv_host]):
+        if any(self._hl(s) for s in self.st if s["L"].get("_priv") and s["L"]["hosts"][0] in self.private):
             return True
         if any((x[2] is None or x[2] > cur_t) for s in self.st if not s["L"].get("_priv") for x in s["run"]) and any(self._hl(s) for s in self.st if s["L"].get("_priv")):
             return True
@@ -4109,12 +4111,12 @@ class _BacklogRunner:
                   "gpus": [c["i"] for c in cs], "host": h_id, "gpu_n": 0 if r["hold"] else r["ngpu"], "excl": r["excl"], "after": gone[:3]}
             yj["_out"] = eo
             self.out.append(eo)
-        elif self.priv_out is not None and h_id == self.priv_host:
+        elif h_id in self.private:
             gone = [[y["project"], y["name"]] for y in V.jobs + V.own if y.get("project") and not y.get("hold") and _rel_t1(y) == t] if t > best["since"] else []
-            pe = {"project": L["project"], "name": r["name"], "t0": t, "t1": t1, "gpus": [c["i"] for c in cs], "after": gone[:3]}
+            pe = {"project": L["project"], "name": r["name"], "excl": r["excl"], "t0": t, "t1": t1, "gpus": [c["i"] for c in cs], "after": gone[:3]}
             yj["_out"] = pe
             oi_p = r.get("_orig_i", i)
-            self.priv_out[("z", L["_priv_pi"], oi_p, r["_zsp"]) if r.get("_zsp", 1) > 1 else (L["_priv_pi"], oi_p)] = pe
+            self.private[h_id][("z", L["_priv_pi"], oi_p, r["_zsp"]) if r.get("_zsp", 1) > 1 else (L["_priv_pi"], oi_p)] = pe
         self.ends[(L["project"], r["name"])] = t1
         if t1 is None and s["never"] is None:
             s["never"] = r
@@ -4598,8 +4600,8 @@ class _BacklogRunner:
                     self.out.append({"key": _Q.run_key(L_l, nm), "lane": lid, "name": nm, "project": L_l["project"],
                                      "t0": t0_j, "t1": t1_j, "gpus": [c["i"] for c in cs], "host": h_id, "gpu_n": r_j["ngpu"],
                                      "excl": r_j["excl"], "after": []})
-                elif self.priv_out is not None and h_id == self.priv_host:
-                    self.priv_out[(L_l["_priv_pi"], oi)] = {"project": L_l["project"], "name": nm, "t0": t0_j, "t1": t1_j,
+                elif h_id in self.private:
+                    self.private[h_id][(L_l["_priv_pi"], oi)] = {"project": L_l["project"], "name": nm, "excl": r_j["excl"], "t0": t0_j, "t1": t1_j,
                                                             "gpus": [c["i"] for c in cs], "after": []}
                 self.ends[(L_l["project"], nm)] = t1_j
                 if L_l["project"] and c_on > 0 and t1_j > t0_j:
@@ -4628,10 +4630,10 @@ class _BacklogRunner:
                           "gpus": [c["i"] for c in cs], "host": h_id, "gpu_n": r_j["ngpu"], "excl": r_j["excl"], "after": []}
                     yj["_out"] = eo
                     self.out.append(eo)
-                elif self.priv_out is not None and h_id == self.priv_host:
-                    pe = {"project": L_l["project"], "name": nm, "t0": t0_j, "t1": t1_j, "gpus": [c["i"] for c in cs], "after": []}
+                elif h_id in self.private:
+                    pe = {"project": L_l["project"], "name": nm, "excl": r_j["excl"], "t0": t0_j, "t1": t1_j, "gpus": [c["i"] for c in cs], "after": []}
                     yj["_out"] = pe
-                    self.priv_out[(L_l["_priv_pi"], oi)] = pe
+                    self.private[h_id][(L_l["_priv_pi"], oi)] = pe
                 self.ends[(L_l["project"], nm)] = t1_j
                 rref = [L_l["project"], nm, t1_j, h_id, False]
                 yj["_run_ref"] = rref
@@ -4690,7 +4692,7 @@ class _BacklogRunner:
             for vh_a, rts_a in _P.fluid_assign_init_pq(pm_l, fl_par_map[lid], ret_by_lane.get(lid) or ()).items():
                 init_pq_by_vh.setdefault(vh_a, {})[lid] = rts_a
         st_by_k = {s["L"]["key"]: s for s in self.st}
-        remote_priv = {lk for lk in fl_info if st_by_k[lk]["L"].get("_priv") and not (self.priv_out is not None and st_by_k[lk]["L"]["hosts"] == [self.priv_host])}
+        remote_priv = {lk for lk in fl_info if st_by_k[lk]["L"].get("_priv") and st_by_k[lk]["L"]["hosts"][0] not in self.private}
         per_dom_res, tot_emitted = {}, 0
         for vh in sorted(host_t0):
             cnt_h = {lid: ch[vh] for lid, ch in plan["counts"].items() if vh in ch and ch[vh] > 0}
@@ -4717,7 +4719,7 @@ class _BacklogRunner:
         for s in self.st:
             is_p = bool(s["L"].get("_priv"))
             if is_p:
-                if not (self.priv_out is not None and self.priv_host and s["L"]["hosts"] == [self.priv_host] and (self._hl(s) or s["dead_blocked"] is not None)):
+                if not (s["L"]["hosts"][0] in self.private and (self._hl(s) or s["dead_blocked"] is not None)):
                     continue
                 self._refill_priv(s, 1)
             elif not s["left"]:
@@ -4734,7 +4736,7 @@ class _BacklogRunner:
                                ext_unk=(not is_p and any(x[2] is None for x in s["run"]) and len(s["left"]) == len(L["jobs"])),
                                gang_why=g_why, fallback=fallback)
             if is_p:
-                self.priv_out[("stuck", L["_priv_pi"])] = sw
+                self.private[L["hosts"][0]][("stuck", L["_priv_pi"])] = sw
             else:
                 stuck[k] = sw
         if self.reasons is not None:
@@ -4777,12 +4779,12 @@ class _BacklogRunner:
 
 
 def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=None,
-                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None):
+                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None):
     """算力池共享清单与私有队列统一堆多机推演（详述见 docs/scheduler.md）。"""
     return _BacklogRunner(now, lists, views, ends=ends, dead=dead, horizon=horizon, on_dep=on_dep, pol=pol, focus=focus,
                           use=use, cuse=cuse, peer_runs=peer_runs, peer_wait=peer_wait, dead_deps=dead_deps,
                           live_ram=live_ram, reasons=reasons, init_holds=init_holds,
-                          live_out=live_out, use_priv=use_priv, priv_out=priv_out, priv_host=priv_host, prev_place=prev_place).run()
+                          live_out=live_out, use_priv=use_priv, priv_out=priv_out, priv_host=priv_host, prev_place=prev_place, peer_out=peer_out).run()
 
 
 def backlog_next(now, q, view):
@@ -4811,11 +4813,6 @@ def lane_end(out, k, n):
     return None if len(ts) < n or None in ts else max(ts)
 
 
-def backlog_group(sid, project):
-    """积压推演分组键（唯一实现，#671）：池按池 id，域按 'domain/<项目>'。"""
-    return "%s/%s" % (sid, project) if sid == _P.DOMAIN else sid
-
-
 def pool_cands(sts, pid, project=None):
     """来源 pid 的积压推演机候选 {主机: (最早 next 或 None, 是否报 fc)}（池优先 whole 成员，域按项目，#671）。"""
     live = {h: st for h, st in sts.items() if _P.consumes(st, pid, project) and _C.SHARED_CAP in (st.get("caps") or ())}
@@ -4830,29 +4827,7 @@ def pool_cands(sts, pid, project=None):
 
 def comp_fc(sts, grp=None, hyst=_C.SHQ_FC_HYST_S):
     """跨池/域连通分量选主（#920）。"""
-    all_grp, edges = dict(grp or {}), {g: set() for g in (grp or ())}
-    def _add(pid, proj, h):
-        if _P.is_source(pid) and (pid != _P.DOMAIN or proj):
-            g = backlog_group(pid, proj)
-            all_grp.setdefault(g, (pid, proj if pid == _P.DOMAIN else None))
-            edges.setdefault(g, set()).add(h)
-    for h, st in (sts or {}).items():
-        if not isinstance(st, dict) or _C.SHARED_CAP not in (st.get("caps") or ()):
-            continue
-        sc = st.get("shared_scope")
-        if isinstance(sc, dict):
-            for pid, ps in sc.items():
-                if pid == _P.DOMAIN:
-                    for pr in (ps or ()):
-                        _add(pid, pr, h)
-                elif _P.consumes(st, pid):
-                    _add(pid, None, h)
-        for x in st.get("shared_lists") or ():
-            if isinstance(x, dict) and not x.get("drain"):
-                _add(x.get("pool"), x.get("project"), h)
-        for pid in st.get("shared_pools") or ():
-            if pid != _P.DOMAIN and _P.consumes(st, pid):
-                _add(pid, None, h)
+    all_grp, edges = _PV.topology(sts, grp)
     comps, fchs = _P.shared_components(edges), {}
     for c_gs, _ in comps:
         if len(c_gs) == 1:
@@ -5076,10 +5051,11 @@ class ForecastMixin:
         self.blin = (lists, views, dict(ends), bl_kw)   # 这一遍积压推演的输入：调 par 提示照原样换掉 par 再推一次（par_hints）
         self._bl_wait = wait
         self._bl_priv_refs = priv_refs
+        self.peer_out = {}
         if not lists:
             return [], {}
         bl_live = {} if live_out is not None else None
-        res = backlog_sched(now, lists, views, ends, self.dead, on_dep=on_dep, reasons=reasons, live_out=bl_live, priv_out=priv_out, priv_host=self.host, prev_place=prev_place, **bl_kw)
+        res = backlog_sched(now, lists, views, ends, self.dead, on_dep=on_dep, reasons=reasons, live_out=bl_live, priv_out=priv_out, priv_host=self.host, prev_place=prev_place, peer_out=self.peer_out, **bl_kw)
         if bl_live:
             for kk, adj in bl_live.items():
                 if len(kk) == 2 and kk[0] == self.host and 0 <= kk[1] < len(own_map):
@@ -5661,7 +5637,9 @@ def _backlog_share(worker, now, pol, speers) -> Optional[dict]:
 def _forecast_samples(worker, queues, wait, now, pol):
     """采集主机门控、共享清单与份额。每份认领同时用于比较和排除已认领行。"""
     running = worker.running
-    fchs, all_grp, _ = worker._comp_fc_info(queues, pol)
+    fchs, all_grp, comps = worker._comp_fc_info(queues, pol)
+    groups, members = next(((gs, hs) for gs, hs in comps if worker.host in hs), ([], [worker.host]))
+    planner = fchs.get(groups[0]) if groups else worker.host
     proxy_qs = worker._proxy_shared_queues(queues, fchs, all_grp, pol)
     all_sh_qs = [q for q in queues if q.get("shared")] + proxy_qs
     speers = {q["key"]: worker.shared_peers(q) for q in all_sh_qs}
@@ -5703,6 +5681,7 @@ def _forecast_samples(worker, queues, wait, now, pol):
                     (_P.file_sig(q["jobs_path"]), _P.file_sig(q["state"])) if q.get("_proxy") else None)
                    for q in all_sh_qs)
     events = {
+        "component": (planner, tuple(members)),
         "queues": tuple((q["key"], q.get("drain"), q.get("sleeping"), q.get("par"), tuple(q.get("gpus") or ())) for q in queues),
         "todo": json.dumps(worker.todo),
         "ka": frozenset(worker.other["ka"]),
@@ -5727,7 +5706,7 @@ def _forecast_samples(worker, queues, wait, now, pol):
         "stale_cap_cards": stale_cap_cards,
         "ext_profile": ext_prof_key,
     }
-    ctx = {"fchs": fchs, "proxy_qs": proxy_qs, "speers": speers, "cards": cards, "shut": shut,
+    ctx = {"members": members, "fchs": fchs, "proxy_qs": proxy_qs, "speers": speers, "cards": cards, "shut": shut,
            "throttled": throttled, "gpar_empty_lanes": gpar_empty_lanes, "lvl": lvl,
            "g_whole": g_whole, "g_gpus": g_gpus, "stale_cap_cards": stale_cap_cards, "ext_prof": ext_prof,
            "claims": claims, "disk_gate": events["disk_gate"], "gate": events["gate"]}
@@ -5782,6 +5761,10 @@ def _forecast_plan_key(fc):
         "live_ram": live_ram_key,
         "ram_off": ram_off,
         "queues": fc.events["queues"],
+        "component": fc.events["component"],
+        # 只复核上次实际引用的版本。被引用方不订阅发布机的每轮更新。
+        "plan_refs": tuple((h, fc.hosts.get(h, {}).get("version"))
+                           for h, _ in (fc.previous or {}).get("plan_refs", ())),
         "durs": durs_key,
         "overrides": json.dumps(fc.overrides, sort_keys=True),
         "eta": eta_key,
@@ -6056,11 +6039,18 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
     resume = _P.renew_resume(w.ovr, pol.get("renew_window"))
     reg = _build_ext_reg(base, now, ctx["ext_prof"], g_whole=bool(ctx["g_whole"]), cut=w.cutoff(),
                          keep=w.keep(), other=w.other, owner_extra=ctx["g_gpus"])
-    peers = {h: {k: st[k] for k in ("shared_room", "pool_holds", "disk_gate", "gate", "overrides") if k in st}
+    peers = {h: {k: st[k] for k in ("shared_room", "pool_holds", "disk_gate", "gate", "overrides", "t") if k in st}
              for h, st in w.peer_st.items()}
+    epoch = (getattr(w, "plan_meta", None) or {}).get("planner_epoch", getattr(w, "_prev_plan_epoch", 0))
+    for h in set(ctx["members"]).union(*ctx["speers"].values()):
+        if h != w.host:
+            meta = w.peer_st[h].get("plan_meta") or {}
+            peers[h]["version"] = meta.get("plan_version")
+            if type(meta.get("planner_epoch")) is int:
+                epoch = max(epoch, meta["planner_epoch"])
     caps = w._forecast_card_caps(base, ctx["cards"], ctx["shut"], ctx["throttled"], ctx["stale_cap_cards"], now)
     # 满载标记仅供共享房间编码。本机模拟由 caps 控制宽限期。
-    peers[w.host] = dict(base, model=w.model(), room_full=w.ufull, pool_holds=w.pool_holds,
+    peers[w.host] = dict(base, epoch=epoch, model=w.model(), room_full=w.ufull, pool_holds=w.pool_holds,
                          reg=reg, caps=caps, spare=w.spare_cards(ctx["cards"], now))
     deps = dict(ends=w.dep_base_ends(), peer_ends=w.peer_ends, index=w.dep_idx, dead=w.dead, blocked=dd,
                 stale=frozenset(getattr(w, "dep_board_stale", None) or ()),
@@ -6112,7 +6102,7 @@ def solve_forecast(fc, marks=None):
         return {}
     result = _ForecastRun(fc).forecast(fc, marks)
     _check_budget()
-    return dict(result, plan_key=fc.key, _plan_anchors=fc.next_anchors)
+    return dict(result, _plan_anchors=fc.next_anchors)
 
 
 class _ForecastRun(ForecastMixin):
@@ -6258,6 +6248,40 @@ class _ForecastRun(ForecastMixin):
         plan = {"t": now, "lanes": lanes}
         if over:
             plan["over"] = round(_time.monotonic() - t_go)
-        return dict(plan=plan, ends=ends_out, shv=self.shv, blin=self.blin, gang_eta=first,
+        publication = self._publication(fc, qs, info, over)
+        return dict(plan=plan, ends=ends_out, shv=self.shv, blin=self.blin, gang_eta=first, **publication,
                     starts={(e["key"], e["name"]): round(e["t0"]) for e in out},
                     shq={k: v for k, v in shq.items() if not v.get("_proxy")})
+
+    def _publication(self, fc, qs, info, over):
+        """只发布最后一次联合求解。索引独立于匿名压缩行，不改变旧版容量协议。"""
+        planner, members = fc.events["component"]
+        inputs = {h: fc.as_of if h == fc.host else fc.hosts[h].get("t") or 0
+                  for h in sorted(set(members).union(fc.views))}
+        index = []
+        if self.shv and self.shv.get("priv"):
+            index = [[info[q["key"]], [r["name"] for r in q["jobs"]]] for q in _priv_lanes(qs)]
+            self.shv["priv_key"] = _PV.digest(index)
+        peers = {h: _PV.pack_peer(fc.views[h], rows) for h, rows in getattr(self, "peer_out", {}).items()}
+        # 求解后才知道哪些车道引用原机版本。暂缺版本也记录，首次发布时立即重算。
+        refs = []
+        if planner == fc.host:
+            for h in inputs:
+                if h == fc.host:
+                    continue
+                if not self.blin[0]:
+                    kind = "fixed"
+                elif (fc.views.get(h) or {}).get("nkeep"):
+                    kind = "gang"
+                else:
+                    continue
+                version = fc.hosts[h].get("version")
+                refs.append((h, version))
+                if version:
+                    peers.setdefault(h, {})[kind] = version
+        reason = "budget" if over else "no_fc" if not planner else None
+        if not reason and any(not v or fc.as_of - v > _C.STATUS_STALE_S for v in inputs.values()):
+            reason = "peer_stale"
+        meta = _PV.metadata(fc.host, planner, inputs, fc.as_of, fc.hosts[fc.host]["epoch"], reason)
+        return dict(plan_meta=meta, plan_index=index, plan_peers=peers,
+                    plan_key=_FrozenDict(fc.key, plan_refs=tuple(refs)))

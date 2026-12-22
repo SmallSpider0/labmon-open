@@ -3692,6 +3692,7 @@ class CollaborationViewTest(UsersBase, SmallTest):
                                     "t0": T0 - 120, "t1": T0 + 480}}}
         for v in (U.view(self.who, snap, self.acc, lite=True), U.view_occ(self.who, snap, acc=self.acc),
                   U.view_occ(self.who, snap, acc=self.acc, plan_only=True)):
+            self.assertRegex(v["occ_meta"].pop("plan_version"), r"^[0-9a-f]{24}$")
             self.assertEqual(v["occ_meta"], expected)
             rows = v["occ"]["node"]
             self.assertEqual([r["est_kind"] for r in rows], ["rough"] if v.get("plan_only") else ["overrun", "rough"])

@@ -253,13 +253,17 @@ class BoardDepsHelpersTest(SmallTest):
                 {"id": "other_pend", "status": "done", "end_ts": T0},
             ]},
         ]
-        live_worker = {
-            "colab-ag": {"age": 2.0, "st_t": T0 - 2.0, "stale": False, "plan_ends": {}, "todo": [], "home": homes["colab-ag"], "deps_typed": True},
-            "srv-a": {"age": 5.0, "st_t": T0 - 5.0, "stale": False, "plan_ends": {}, "home": homes["srv-a"], "deps_typed": True,
-                      "todo": [{"project": "pa", "root": "/shared/r", "queue": "q.txt", "shared": True, "jobs": ["x"], "deps": {}}]},
-            "srv-b": {"age": 15.0, "st_t": T0 - 15.0, "stale": False, "plan_ends": {("pa", "x"): T0 + 300.0}, "home": homes["srv-b"], "deps_typed": True,
-                      "todo": [{"project": "pa", "root": "/shared/r", "queue": "q.txt", "shared": True, "jobs": ["x", "y"], "deps": {"y": [["pa", "x"]]}}]},
-        }
+        # 拓扑归属与预测来源不同，从未选版的真实主机快照开始核对。
+        shared = dict(project="pa", root="/shared/r", queue="q.txt", shared="pool")
+        entries = []
+        for hid, age, names, deps in (("srv-a", 5, ["x"], {}), ("srv-b", 15, ["x", "y"], {"y": [["pa", "x"]]})):
+            jobs = [dict(name="x", t0=T0, t1=T0 + 300.0)] if deps else []
+            st = dict(t=T0 - age, shared_pools=["pool"], caps=[WA.DEPS_ANY_CAP],
+                      todo=[dict(shared, jobs=names, deps=deps)], plan=dict(t=T0 - age, lanes=[dict(shared, jobs=jobs)]))
+            entries.append(FX.host_entry(dict(id=hid, worker_home=homes[hid][1]), st, now=T0))
+        live_worker, _ = WA._live_worker_todos(entries, {}, homes, {}, set(), t=T0)
+        live_worker["colab-ag"] = {"age": 2.0, "st_t": T0 - 2.0, "stale": False, "plan_ends": {}, "todo": [],
+                                   "home": homes["colab-ag"], "deps_typed": True}
         WA._overlay_ephemeral(jobs_out, eph_recs, live_worker, {"pa"}, {}, homes, t=T0)
         self.assertNotIn(("pa", "ag_j"), jobs_out)
         self.assertEqual((jobs_out[("pa", "keep_done")]["st"], jobs_out[("pa", "flip_pend")]["st"], jobs_out[("pa", "other_pend")]["st"]), ("done", "pending", "pending"))
@@ -349,6 +353,7 @@ class BoardDepsSnapshotAndPayloadTest(MediumTest):
         bd = WA.board_deps_snapshot(cur_snap, prev_snap=prev_snap, ephemeral_recs=[], t=T0, since_t=T0 - OV.USAGE_KEEP_S, host_homes=homes)
         self.assertEqual((bd["jobs"][("pa", "step1")]["st"], bd["jobs"][("pa", "step1")]["host"]), ("pending", "srv-a"))
         self.assertIsNone(bd["jobs"][("pa", "step1")]["st_t"])
+        self.assertIsNone(bd["jobs"][("pa", "step1")]["eta"])
 
         bd_s = WA.board_deps_snapshot(cur_snap, prev_snap=prev_snap, ephemeral_recs=[], t=T0 + 240, since_t=T0 - OV.USAGE_KEEP_S, host_homes=homes)
         self.assertEqual(bd_s["jobs"][("pa", "step1")]["st"], "pending")

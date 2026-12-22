@@ -1259,3 +1259,11 @@ def join_colab_pool(pid, name, *, who, t=None):
     invite = colabpool.add_member(pid, name, who=who, t=t)
     colabpool.accept_invite(pid, invite["invite_id"], who=name, google_email=name+"@example.org", t=t)
     return colabpool.get_pool(pid, for_viewer=who)
+
+
+def avoid_pool_host_overlap(short_jobs, vip_jobs):
+    """双机池的短任务避开整机独占窗口，保留原时段和卡号。"""
+    for job in short_jobs:
+        for window in vip_jobs:
+            if job["host"] == window["host"] and job["t0"] < window["t1"] and window["t0"] < job["t1"]:
+                job["host"] = next(x["host"] for x in vip_jobs if x["host"] != window["host"])

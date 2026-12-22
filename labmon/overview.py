@@ -31,6 +31,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, NotRequired, Protocol, Sequence, TypedDict, cast
 
+from . import plan_view as PV
 from . import agent as AG
 from . import borrow as B
 from . import caps as CP
@@ -55,7 +56,7 @@ from . import waits as WA
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
-from .worker.pure import normalize_hist_resets, renew_resume, target_pause_hit, target_pause_view
+from .worker.pure import normalize_hist_resets, plan_skew, renew_resume, target_pause_hit, target_pause_view
 from . import storage
 from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_quiet_offline, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from . import i18n
@@ -67,7 +68,7 @@ from .state import _lock as _state_lock, append_row, load_json, parse_rows, read
 from .store import USAGE_KEEP_S
 from .service import log
 from .worker_history import load_board_hist_resets, resource_history
-from .worker.forecast import _rel_t1
+from .worker.pure import _rel_t1
 from .worker.pure import CRASH_PREFIX, DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, consumes, crash_views, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, same_list, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
 from .workerctl import run_out, ssh
 
@@ -1632,6 +1633,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         if board := PO.shared_board(h, e, t, context=stats_ctx, pool_map=pm_init):
             e["shared_board"] = board
         hosts.append(e)
+    hosts = PV.hosts(hosts)
     eph_regs: list[dict] = []
     eph_hosts, eph_ended = EP.overview_hosts(projects, prog, colors, t, put_fn=put, out_regs=eph_regs)     # 在线的是主机；刚结束的只留记录（#677/#739）
     per_host: dict[str, list[str]] = {}
@@ -2980,6 +2982,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
     占位任务（is_hold）不画；skip：不给这个项目的（cpu 缺省随 skip is None；项目页经 serve.proj_events 传 cpu=True 以对称显示其他项目的纯 CPU 任务，#244）。
     返回 {主机: [{p 项目, n 任务, lane 车道名, t0, t1, g [卡序号，纯 CPU 为空列表], st done/failed/stop/run/plan, after}]}；
     总览另含 pool_plan 预计块，未定位的按池伪主机分组。车道名取项目看板登记的标签，单元申请没有。"""
+    hosts = PV.hosts(hosts)
     pools = set()
     include_cpu = (skip is None) if cpu is None else cpu
     names = {(ln.get("host"), ln.get("root"), ln.get("queue")): ln.get("label") for p in projects for ln in p.get("lanes") or []}
@@ -3007,6 +3010,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                    for ln in plan_lanes for j in ln.get("jobs") or [] if j.get("run")}
         has_live_running = isinstance(st.get("running"), list)
         live_running = st.get("running") or []
+        skew = PV.clock_skew(h)
         seen_run: set[tuple] = set()
         now = st.get("t") or time.time()
         for j in live_running:
@@ -3025,7 +3029,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                 t0 = now
             t1, marks = _occ_run_end(j, planned.get(key, {}), t0, now)
             rows.append({"p": j.get("project"), "n": j["name"], "lane": names.get((h["id"], j.get("root"), j.get("queue"))),
-                         "t0": t0, "t1": t1, "g": g, "st": "run", **marks})
+                         "t0": t0 - skew, "t1": t1 - skew, "g": g, "st": "run", **marks})
         for ln in plan_lanes:
             if ln.get("project") == skip:
                 continue
@@ -3037,7 +3041,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                 if j.get("run") and has_live_running:
                     continue
                 if pool_backlog(ln, j.get("run")):
-                    if skip is None and ln["shared"] != DOMAIN and is_source(ln["shared"]):
+                    if skip is None and is_source(ln["shared"]):
                         pools.add(ln["shared"])
                     continue
                 end = _rel_t1(j)
@@ -3048,7 +3052,8 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                 if not g:
                     if raw_g or not include_cpu or is_hold(j.get("name")):
                         continue
-                rows.append({"p": ln.get("project"), "n": j["name"], "lane": lab, "t0": j["t0"], "t1": end, "g": g, "st": "run" if j.get("run") else "plan",
+                offset = plan_skew(j, skew)
+                rows.append({"p": ln.get("project"), "n": j["name"], "lane": lab, "t0": j["t0"] - offset, "t1": end - offset, "g": g, "st": "run" if j.get("run") else "plan",
                              **_occ_est(j), **({"after": j["after"]} if j.get("after") else {})})
         out[h["id"]] = rows
     if pools:
