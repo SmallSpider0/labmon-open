@@ -1,12 +1,22 @@
 /* ---------- Colab 独立一级页（#/colab）、全站任务实时日志抽屉、编辑 Colab 池抽屉与抢卡恢复抽屉（#1173） ---------- */
 // 1:1 复刻最新版算力池 .card.pool-card 视觉与 #1167 趋势交互：单人池（1 人）vs 多人共享池（≥2 人，不设人数上限）
 
-/** @type {Record<string, {data: any, busy: boolean, err: string | null, at: number}>} */
-const COLAB_SER = {};          // key: `${pid}:${range}` -> {data, busy, err, at}
-/** @type {Record<string, {tab: string, range: string, focus: string | null}>} */
-const COLAB_HIST_UI = {};      // pid -> {tab, range, focus}
+/** @type {Record<string, {data: any, busy: boolean, err: string | null, at: number, seq?: number}>} */
+const COLAB_SER = {};          // key: `${pid}:${range}` -> {data, busy, err, at, seq}
+let COLAB_SER_SEQ = 0;
+/** @type {Record<string, any>} */
+const COLAB_SER_PREWARM = {};  // pid -> prewarm timer id
+/** @type {Record<string, {tab: string, range: string, focus: string | null, metric: "cu" | "gpu_h"}>} */
+const COLAB_HIST_UI = {};      // pid -> {tab, range, focus, metric}
 /** @type {Record<string, "live" | "history">} */
 const COLAB_RACKS_TAB = {};    // pid -> 实例折叠区当前视图（"live" | "history"）
+const COLAB_LEDGER_PAGE = 50;
+const COLAB_LEDGER_MAX = 1000;
+/** @type {Record<string, {win: "24h" | "7d" | "30d" | "all", limit: number, data: any | null, busy: boolean, err: string | null, reqId: number, loaded: boolean}>} */
+const COLAB_LEDGER = {};       // pid -> 账本分页与时间窗状态
+const COLAB_Q_PAGE = 50;
+/** @type {Record<string, {items: any[], fullFromZero: boolean, snapGen: any, total: number, hasMore: boolean, wantCount: number, loading: boolean, err: string | null, req: number, prom: Promise<boolean> | null, syncErrGen: any}>} */
+const COLAB_Q_MORE = Object.create(null);
 /** @type {string | null} */
 let CMSG = null;
 /** @type {any} */
@@ -246,9 +256,12 @@ function colabClearSensitive() {
   COLAB_GE_INLINE.touched = {};
   if (typeof CED !== "undefined" && CED) colabEditLeave();
   if (typeof CGRAB !== "undefined" && CGRAB) colabGrabLeave();
-  for (const k of Object.keys(COLAB_SER)) delete COLAB_SER[k];
+  for (const k of Object.keys(COLAB_SER_PREWARM)) { clearTimeout(COLAB_SER_PREWARM[k]); delete COLAB_SER_PREWARM[k]; }
+  for (const k of Object.keys(COLAB_SER)) { delete COLAB_SER[k]; if (typeof etagClear === "function") etagClear(`cser:${k}`); }
   for (const k of Object.keys(COLAB_HIST_UI)) delete COLAB_HIST_UI[k];
   for (const k of Object.keys(COLAB_RACKS_TAB)) delete COLAB_RACKS_TAB[k];
+  for (const k of Object.keys(COLAB_LEDGER)) delete COLAB_LEDGER[k];
+  for (const k of Object.keys(COLAB_Q_MORE)) delete COLAB_Q_MORE[k];
   if (POP && (POP.k === "colab-inv-accept" || POP.k === "colab")) popClose();
 }
 
@@ -258,11 +271,17 @@ function colabClearPoolCache(pid) {
   delete COLAB_LIVE.myDriveByPool[pid];
   if (typeof CED !== "undefined" && CED && CED.pid === pid) colabEditLeave();
   if (typeof CGRAB !== "undefined" && CGRAB && CGRAB.pid === pid) colabGrabLeave();
+  if (COLAB_SER_PREWARM[pid]) { clearTimeout(COLAB_SER_PREWARM[pid]); delete COLAB_SER_PREWARM[pid]; }
   for (const key of Object.keys(COLAB_SER)) {
-    if (key.slice(0, key.lastIndexOf(":")) === pid) delete COLAB_SER[key];
+    if (key.slice(0, key.lastIndexOf(":")) === pid) {
+      delete COLAB_SER[key];
+      if (typeof etagClear === "function") etagClear(`cser:${key}`);
+    }
   }
   delete COLAB_HIST_UI[pid];
   delete COLAB_RACKS_TAB[pid];
+  delete COLAB_LEDGER[pid];
+  delete COLAB_Q_MORE[pid];
 }
 
 /** 读取 `/overview.json` 快照中的待接受邀请数（未提供时返回 null）。 */
@@ -1863,10 +1882,19 @@ function colabPruneAccess() {
   for (const key of Object.keys(COLAB_SER)) {
     if (!colabPoolVisible(key.slice(0, key.lastIndexOf(":")))) delete COLAB_SER[key];
   }
+  for (const key of Object.keys(COLAB_SER)) {
+    if (!colabPoolVisible(key.slice(0, key.lastIndexOf(":")))) {
+      delete COLAB_SER[key];
+      if (typeof etagClear === "function") etagClear(`cser:${key}`);
+    }
+  }
   for (const pid of Object.keys(COLAB_HIST_UI)) {
     if (colabPoolVisible(pid)) continue;
+    if (COLAB_SER_PREWARM[pid]) { clearTimeout(COLAB_SER_PREWARM[pid]); delete COLAB_SER_PREWARM[pid]; }
     delete COLAB_HIST_UI[pid];
-  delete COLAB_RACKS_TAB[pid];
+    delete COLAB_RACKS_TAB[pid];
+    delete COLAB_LEDGER[pid];
+    delete COLAB_Q_MORE[pid];
     for (const key of Object.keys(PHKG)) if (key.startsWith(`ch:${pid}:`)) delete PHKG[key];
   }
 }
@@ -1876,9 +1904,10 @@ function colabHistState(p) {
   const pid = p.pool_id;
   const shared = colabIsShared(p);
   const defTab = shared ? "usage" : "cu";
-  if (!COLAB_HIST_UI[pid]) COLAB_HIST_UI[pid] = {tab: defTab, range: "24h", focus: null};
+  if (!COLAB_HIST_UI[pid]) COLAB_HIST_UI[pid] = {tab: defTab, range: "24h", focus: null, metric: "cu"};
   const st = COLAB_HIST_UI[pid];
   if (!shared && st.tab === "usage") st.tab = "cu";
+  if (st.metric !== "gpu_h") st.metric = "cu";
   return st;
 }
 function colabHistClear(resetFocus = false) {
@@ -1900,35 +1929,54 @@ function colabSeriesData(pid, range) {
   return e ? {data: e.data, busy: !!e.busy, err: e.err} : {data: null, busy: false, err: null};
 }
 /**
+ * 24h 曲线就绪后静默预热 7d（对齐 sched.js:schedulePoolSeriesPrewarm）。
+ * @param {string} pid
+ */
+function scheduleColabSeriesPrewarm(pid) {
+  if (!LIVE || !pid || D?._colab_series?.[pid]?.["7d"]) return;
+  const k7 = `${pid}:7d`, cur7 = COLAB_SER[k7];
+  if (cur7 && (cur7.busy || (cur7.data && Date.now() - cur7.at < 60000))) return;
+  if (COLAB_SER_PREWARM[pid]) clearTimeout(COLAB_SER_PREWARM[pid]);
+  const delay = typeof PSER_PREWARM_DELAY_MS === "number" ? PSER_PREWARM_DELAY_MS : 180;
+  COLAB_SER_PREWARM[pid] = setTimeout(() => {
+    delete COLAB_SER_PREWARM[pid];
+    if (!LIVE || route().kind !== "colab" || !colabPoolVisible(pid)) return;
+    ensureColabSeries(pid, "7d", false, {silent: true});
+  }, delay);
+}
+/**
  * @param {string} pid
  * @param {string} range
  * @param {boolean} [force]
+ * @param {{silent?: boolean}} [opts]
  */
-function ensureColabSeries(pid, range, force = false) {
+function ensureColabSeries(pid, range, force = false, opts = {}) {
   if (D?._colab_series?.[pid]?.[range]) return;
   if (!LIVE) return;
-  const key = `${pid}:${range}`, now = Date.now(), cur = COLAB_SER[key];
+  const key = `${pid}:${range}`, etagKey = `cser:${key}`, now = Date.now(), cur = COLAB_SER[key];
   if (!force && cur) {
     if (cur.busy) return;
     if (cur.data && now - cur.at < 60000) return;
     if (cur.err && now - cur.at < 15000) return;
   }
-  const request = {data: cur?.data || null, busy: true, err: null, at: now};
+  if (!cur?.data || force) etagClear(etagKey);
+  const prevData = cur?.data || null;
+  const seq = ++COLAB_SER_SEQ;
+  const request = {data: prevData, busy: true, err: null, at: now, seq};
   COLAB_SER[key] = request;
   const url = `${colabPoolApi(pid, "/series")}?range=${encodeURIComponent(range)}`;
-  api(url, {cache: "no-store"}).then(async r => {
-    const j = await r.json().catch(() => ({}));
+  etagFetch(url, etagKey, {retry: true}).then(res => {
     if (COLAB_SER[key] !== request) return;
-    if (!r.ok) {
-      if (r.status === 403) request.data = null;
-      throw new Error(j.error || `HTTP ${r.status}`);
-    }
-    COLAB_SER[key] = {data: j, busy: false, err: null, at: Date.now()};
-    if (route().kind === "colab") render(false);
+    COLAB_SER[key] = {data: res.notModified ? prevData : (res.body || null), busy: false, err: null, at: Date.now(), seq};
+    if (route().kind === "colab" && !opts.silent) render(false);
+    if (range === "24h" && !opts.silent) scheduleColabSeriesPrewarm(pid);
   }).catch(e => {
     if (COLAB_SER[key] !== request) return;
-    COLAB_SER[key] = {data: request.data, busy: false, err: colabFriendlyErr(e?.message || e, t("colab.err_load_series")), at: Date.now()};
-    if (route().kind === "colab") render(false);
+    const msg = String(e?.message || e || "");
+    const is403 = /\b403\b/.test(msg);
+    if (is403) etagClear(etagKey);
+    COLAB_SER[key] = {data: is403 ? null : prevData, busy: false, err: colabFriendlyErr(msg, t("colab.err_load_series")), at: Date.now(), seq};
+    if (route().kind === "colab" && !opts.silent) render(false);
   });
 }
 /**
@@ -1941,13 +1989,16 @@ function colabHistAct(act, pid, val) {
   if (!p) return;
   const st = colabHistState(p);
   if (act === "tab") {
-    if (!["usage", "cu", "gpu", "vram"].includes(val)) return;
+    if (!["usage", "cu", "gpu", "vram", "cpu", "mem"].includes(val)) return;
     if (!colabIsShared(p) && val === "usage") return;
     st.tab = val;
   } else if (act === "range") {
     if (!["24h", "7d", "30d"].includes(val)) return;
     st.range = val;
     ensureColabSeries(pid, val);
+  } else if (act === "metric") {
+    if (val !== "cu" && val !== "gpu_h") return;
+    st.metric = val;
   } else if (act === "focus") {
     st.focus = !val || st.focus === val ? null : val;
   } else if (act === "retry") {
@@ -1965,21 +2016,36 @@ function colabHistCovOpts() {
 }
 
 /**
- * Colab 池趋势图：多人成员占用堆叠/单成员独看（复用 sched.js 唯一 poolHistStackedChart，严守 #1162 SVG 双门禁）。
+ * 成员占用指标分段开关（CU / 占卡时长，对齐 sched.js:poolHistUsageCtrl）。
+ * @param {any} p
+ * @param {{metric: "cu" | "gpu_h"}} st
+ */
+function colabHistUsageCtrl(p, st) {
+  const btns = [["cu", t("colab.hist_metric_cu")], ["gpu_h", t("colab.hist_metric_gpu_h")]].map(([k, lbl]) =>
+    `<button type="button" class="${st.metric === k ? "on" : ""}" aria-pressed="${st.metric === k}" data-ch-metric="${k}" data-cpid="${esc(p.pool_id)}">${esc(lbl)}</button>`
+  ).join("");
+  return `<div class="ph-u-ctrl"><div class="seg colab-hist-mseg" role="group" aria-label="${esc(t("colab.hist_metric_aria"))}">${btns}</div></div>`;
+}
+
+/**
+ * Colab 池趋势图：多人成员占用堆叠/单成员独看（复用 sched.js 唯一 poolHistStackedChart，支持 CU / 占卡时长切换）。
  * @param {any} p
  * @param {any} ser
- * @param {{tab: string, range: string, focus: string | null}} st
+ * @param {{tab: string, range: string, focus: string | null, metric: "cu" | "gpu_h"}} st
  */
 function colabHistUsageSvg(p, ser, st) {
   const tsArr = Array.isArray(ser.ts) ? ser.ts : [];
   const n = tsArr.length;
   const rawMems = Array.isArray(ser.members) ? ser.members : [];
   const curMemSet = new Set((p.members || []).map(x => String(x).toLowerCase()));
+  const met = st.metric === "gpu_h" ? "gpu_h" : "cu";
+  const isGh = met === "gpu_h";
+  const ctrlHtml = colabHistUsageCtrl(p, st);
   /** @type {Array<{key: string, label: string, vals: number[], tot: number, color: string, fill: string, hatch: boolean}>} */
   const series = [];
   rawMems.forEach((m, idx) => {
-    const vals = Array.isArray(m.cu) ? m.cu : [];
-    const tot = Number(m.total_cu) || 0;
+    const vals = Array.isArray(m[met]) ? m[met] : [];
+    const tot = Number(isGh ? m.total_gpu_h : m.total_cu) || 0;
     const key = String(m.key || m.label || "");
     const inPool = m.in_pool !== undefined ? !!m.in_pool : curMemSet.has(key.toLowerCase());
     if (tot <= 0 && !vals.some(v => v > 0) && !inPool) return;
@@ -1991,11 +2057,12 @@ function colabHistUsageSvg(p, ser, st) {
   if (!n || !series.length || !hasAnyData) {
     if (st.focus && !series.some(sr => sr.key === st.focus)) st.focus = null;
     return {
-      svg: `<div class="ph-empty sm mut">${esc(t("colab.hist_empty_usage", {rng: rngLbl}))}</div>`,
-      foot: `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">${esc(poolHistCovText(ser.covered_buckets, n, st.range, colabHistCovOpts()))}</span></div>`,
+      svg: `<div class="ph-empty sm mut">${esc(t(isGh ? "colab.hist_empty_usage_gh" : "colab.hist_empty_usage", {rng: rngLbl}))}</div>`,
+      foot: `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">${esc(poolHistCovText(ser.covered_buckets, n, st.range, colabHistCovOpts()))}</span><span class="sp"></span>${ctrlHtml}</div>`,
     };
   }
   if (st.focus && !series.some(sr => sr.key === st.focus)) st.focus = null;
+  const ghUnit = t("colab.hist_unit_gh");
   return poolHistStackedChart({
     tsArr,
     series,
@@ -2005,29 +2072,34 @@ function colabHistUsageSvg(p, ser, st) {
     tickFmt: poolHistTickFmt,
     bucketS: Number(ser.bucket_s || (st.range === "30d" ? 86400 : st.range === "7d" ? 21600 : 3600)),
     endCap: typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null,
-    soloMinMax: 0.2,
+    soloMinMax: isGh ? 0.5 : 0.2,
     stackMinMax: 1,
-    grpPrefix: `ch:${p.pool_id}:${st.range}:usage`,
+    grpPrefix: `ch:${p.pool_id}:${st.range}:usage:${met}`,
     ariaTitle: p.label,
-    yLabelFmt: v => `${Number.isInteger(v) ? v : g1(v)} CU`,
-    totUnit: "CU",
+    yLabelFmt: v => isGh ? `${Number.isInteger(v) ? v : g1(v)}h` : `${Number.isInteger(v) ? v : g1(v)} CU`,
+    totUnit: isGh ? ghUnit : "CU",
     focusAttr: "data-ch-focus",
     idAttr: "data-cpid",
     poolId: p.pool_id,
     withTips: false,
-    soloTipFn: (head, focused, v) => `${head}\n${v <= 0.005 ? t("colab.hist_tip_no_usage", {who: focused.label}) : t("colab.hist_tip_who_cu", {who: focused.label, cu: fmtCu(v)})}\n${t("colab.hist_tip_cum", {rng: rngLbl, cu: fmtCu(focused.tot)})}`,
+    footRightHtml: ctrlHtml,
+    soloTipFn: (head, focused, v) => isGh
+      ? `${head}\n${v <= 0.005 ? t("colab.hist_tip_no_usage", {who: focused.label}) : t("colab.hist_tip_who_gh", {who: focused.label, gh: g1(v)})}\n${t("colab.hist_tip_cum_gh", {rng: rngLbl, gh: g1(focused.tot)})}`
+      : `${head}\n${v <= 0.005 ? t("colab.hist_tip_no_usage", {who: focused.label}) : t("colab.hist_tip_who_cu", {who: focused.label, cu: fmtCu(v)})}\n${t("colab.hist_tip_cum", {rng: rngLbl, cu: fmtCu(focused.tot)})}`,
     stackTipFn: (head, tot, parts) => {
-      if (tot <= 0.005) return `${head}\n${t("colab.hist_tip_stack_empty")}`;
+      if (tot <= 0.005) return `${head}\n${t(isGh ? "colab.hist_tip_stack_empty_gh" : "colab.hist_tip_stack_empty")}`;
+      if (isGh) return `${t("colab.hist_tip_stack_tot_gh", {head, gh: g1(tot)})}\n${parts.map(x => `· ${t("colab.hist_tip_who_gh", {who: x.label, gh: g1(x.v)})}`).join("\n")}`;
       return `${t("colab.hist_tip_stack_tot", {head, cu: fmtCu(tot)})}\n${parts.map(x => `· ${t("colab.hist_tip_who_cu", {who: x.label, cu: fmtCu(x.v)})}`).join("\n")}`;
     },
   });
 }
 
 /**
- * Colab 池单维折线图（CU 消耗 / GPU / 显存），复用 sched.js 的 poolHistLinePaths 与 poolHistChartHtml。
+ * Colab 池单维趋势图（CU 消耗 / GPU / 显存 / CPU / 内存），复用 sched.js 的 poolHistLinePaths 与 poolHistChartHtml。
+ * CPU 缺核数上限导致 cpu_pct 为 null 时优雅退化绘制绝对核数，严禁出现 NaN / null%。
  * @param {any} p
  * @param {any} ser
- * @param {{tab: string, range: string, focus: string | null}} st
+ * @param {{tab: string, range: string, focus: string | null, metric?: string}} st
  */
 function colabHistLineSvg(p, ser, st) {
   const PW = 500, PH = 160;
@@ -2036,18 +2108,26 @@ function colabHistLineSvg(p, ser, st) {
   const rngLbl = st.range === "30d" ? t("colab.hist_rng_30d") : st.range === "7d" ? t("colab.hist_rng_7d") : t("colab.hist_rng_24h");
   if (!n) return {svg: `<div class="ph-empty sm mut">${esc(t("colab.hist_empty_hist"))}</div>`, foot: `<div class="ph-foot sm mut"><span class="ph-stat">${esc(t("colab.hist_empty_hist"))}</span></div>`};
   const m = ser.metrics || {}, sum = ser.summary || {}, tab = st.tab;
-  const rawVals = tab === "cu" ? (m.cu || []) : tab === "gpu" ? (m.gpu || []) : (m.vram_pct || []);
-  const validVals = rawVals.filter(v => typeof v === "number" && Number.isFinite(v));
+  const isFin = v => typeof v === "number" && Number.isFinite(v);
+  const cpuPctArr = Array.isArray(m.cpu_pct) ? m.cpu_pct : [];
+  const cpuUsedArr = Array.isArray(m.cpu_used) ? m.cpu_used : [];
+  const cpuAllHavePct = cpuPctArr.some(isFin) && !cpuUsedArr.some((v, i) => isFin(v) && !isFin(cpuPctArr[i]));
+  const rawVals = tab === "cu" ? (m.cu || [])
+    : tab === "gpu" ? (m.gpu || [])
+    : tab === "vram" ? (m.vram_pct || [])
+    : tab === "cpu" ? (cpuAllHavePct ? cpuPctArr : cpuUsedArr)
+    : (m.mem_pct || []);
+  const validVals = rawVals.filter(isFin);
   if (!validVals.length) {
     return {
       svg: `<div class="ph-empty sm mut">${esc(t("colab.hist_empty_dim", {rng: rngLbl}))}</div>`,
       foot: `<div class="ph-foot sm mut"><span class="ph-stat">${esc(poolHistCovText(ser.covered_buckets, n, st.range, colabHistCovOpts()))}</span></div>`,
     };
   }
-  const isPct = tab !== "cu", isBar = tab === "cu";
+  const isPct = tab !== "cu" && (tab !== "cpu" || cpuAllHavePct), isBar = tab === "cu";
   const rawMax = Math.max(...validVals);
-  const yMax = isPct ? (rawMax > 100 ? poolHistNiceMax(rawMax, 100) : 100) : poolHistNiceMax(rawMax, 0.5);
-  const stroke = tab === "cu" ? "var(--accent)" : tab === "gpu" ? "var(--ok)" : "#7C4DFF";
+  const yMax = isPct ? (rawMax > 100 ? poolHistNiceMax(rawMax, 100) : 100) : poolHistNiceMax(rawMax, tab === "cpu" ? 4 : 0.5);
+  const stroke = tab === "cu" ? "var(--accent)" : tab === "gpu" ? "var(--ok)" : tab === "vram" ? "#7C4DFF" : tab === "cpu" ? "var(--ok)" : "var(--warn)";
   const X = i => +(isBar ? PW * (i + 0.5) / n : (n > 1 ? PW * i / (n - 1) : PW / 2)).toFixed(1);
   const Y = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
   const xPct = i => +(isBar ? 100 * (i + 0.5) / n : (n > 1 ? 100 * i / (n - 1) : 50)).toFixed(2);
@@ -2057,42 +2137,73 @@ function colabHistLineSvg(p, ser, st) {
     : poolHistLinePaths(rawVals, n, X, Y, xPct, yPct, PH, stroke);
   const barW = Math.max(1.6, Math.min(68 / Math.max(1, n), 12)).toFixed(2);
   const barsHtml = isBar ? rawVals.map((v, i) => {
-    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return "";
+    if (!isFin(v) || v <= 0) return "";
     const hPct = Math.max(0, Math.min(100, 100 * v / yMax)).toFixed(2);
     return `<i class="ph-bar" style="left:${xPct(i)}%;width:${barW}%;height:${hPct}%;background:${stroke}" aria-hidden="true"></i>`;
   }).join("") : "";
+  const coreS = t("colab.hist_unit_core_short");
   const yTicks = isPct && yMax === 100 ? [100, 50, 0] : [yMax, +(yMax / 2).toFixed(1), 0];
-  const yLabels = yTicks.map(v => isPct ? `${v}%` : `${Number.isInteger(v) ? v : g1(v)} CU`);
+  const yLabels = yTicks.map(v => isPct ? `${v}%` : tab === "cpu" ? `${v}${coreS}` : `${Number.isInteger(v) ? v : g1(v)} CU`);
   const gridHtml = yTicks.map(v => `<line x1="0" x2="${PW}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-dasharray="${v === 0 ? "" : "3 3"}" stroke-width="1" vector-effect="non-scaling-stroke"/>`).join("");
+  const ref90 = tab === "mem" && yMax >= 90
+    ? `<line x1="0" x2="${PW}" y1="${Y(90)}" y2="${Y(90)}" stroke="var(--bad)" stroke-dasharray="3 3" stroke-width="1" opacity=".55" vector-effect="non-scaling-stroke"/>` : "";
   const xTickIdxs = n <= 1 ? [0] : [0, Math.round((n - 1) * 0.25), Math.round((n - 1) * 0.5), Math.round((n - 1) * 0.75), n - 1];
   const xLabels = [...new Set(xTickIdxs)].map(ix => poolHistTickFmt(tsArr[ix], st.range));
   const grp = `ch:${p.pool_id}:${st.range}:${tab}`;
   const bucketS = Number(ser.bucket_s || (st.range === "30d" ? 86400 : st.range === "7d" ? 21600 : 3600));
-  const endCap = typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null;
+  const endCap = isFin(ser.end) ? ser.end : null;
   PHKG[grp] = {
     n, bar: isBar, xOf: i => X(i), xPct: i => xPct(i),
-    yPct: i => { const v = rawVals[i]; return typeof v === "number" && Number.isFinite(v) ? yPct(v) : null; },
+    yPct: i => { const v = rawVals[i]; return isFin(v) ? yPct(v) : null; },
     at: i => {
       if (i < 0 || i >= n) return "";
       const head = poolHistRangeTip(tsArr[i], bucketS, st.range === "24h" ? "24h" : "7d", endCap);
       const v = rawVals[i];
-      if (v == null) return `${head}\n${t("colab.hist_tip_empty_bucket")}`;
+      if (!isFin(v)) return `${head}\n${t("colab.hist_tip_empty_bucket")}`;
       if (tab === "cu") return `${head}\n${t("colab.hist_tip_cu", {cu: fmtCu(v)})}`;
       if (tab === "gpu") return `${head}\n${t("colab.hist_tip_gpu", {pct: g1(v)})}`;
-      return `${head}\n${t("colab.hist_tip_vram", {pct: g1(v)})}`;
+      if (tab === "vram") return `${head}\n${t("colab.hist_tip_vram", {pct: g1(v)})}`;
+      if (tab === "cpu") {
+        const cu = m.cpu_used?.[i], ct = m.cpu_total?.[i], cp = m.cpu_pct?.[i];
+        return `${head}\n${t("colab.hist_tip_cpu", {used: isFin(cu) ? g1(cu) : "—", tot: isFin(ct) ? ` / ${g1(ct)}` : "", pct: isFin(cp) ? (langResolved() === "en" ? ` (${g1(cp)}%)` : `（${g1(cp)}%）`) : ""})}`;
+      }
+      const mu = m.mem_used?.[i], mt = m.mem_total?.[i];
+      return `${head}\n${isFin(mu) && isFin(mt) ? t("colab.hist_tip_mem_pair", {used: g1(mu), tot: g1(mt), pct: g1(v)}) : t("colab.hist_tip_mem_pct", {pct: g1(v)})}`;
     },
   };
+  const pkTsFmt = ts => isFin(ts) && ts > 0 ? t("colab.hist_foot_peak_ts", {ts: poolHistTickFmt(ts, st.range)}) : "";
   let footL = "";
   if (tab === "cu" && sum.cu) {
-    footL = t("colab.hist_foot_cu_tot", {val: `<b class="num">${fmtCu(sum.cu.total)}</b>`}) + (sum.cu.peak != null ? t("colab.hist_foot_cu_peak", {val: `<b class="num">${fmtCu(sum.cu.peak)}</b>`}) : "");
-  } else if (tab === "gpu" && sum.gpu?.avg != null) {
-    footL = t("colab.hist_foot_avg_peak", {avg: `<b class="num">${g1(sum.gpu.avg)}%</b>`, peak: `<b class="num">${g1(sum.gpu.peak)}%</b>`});
-  } else if (tab === "vram" && sum.vram?.avg_pct != null) {
-    footL = t("colab.hist_foot_avg_peak", {avg: `<b class="num">${g1(sum.vram.avg_pct)}%</b>`, peak: `<b class="num">${g1(sum.vram.peak_pct)}%</b>`});
+    footL = t("colab.hist_foot_cu_tot", {val: `<b class="num">${fmtCu(sum.cu.total)}</b>`})
+      + (isFin(sum.cu.avg) ? t("colab.hist_foot_cu_avg", {val: `<b class="num">${fmtCu(sum.cu.avg)}</b>`}) : "")
+      + (isFin(sum.cu.peak) ? t("colab.hist_foot_cu_peak", {val: `<b class="num">${fmtCu(sum.cu.peak)}</b>`}) + esc(pkTsFmt(sum.cu.peak_ts)) : "");
+  } else if (tab === "gpu" && isFin(sum.gpu?.avg)) {
+    footL = t("colab.hist_foot_avg_peak", {avg: `<b class="num">${g1(sum.gpu.avg)}%</b>`, peak: `<b class="num">${isFin(sum.gpu.peak) ? g1(sum.gpu.peak) : "—"}%</b>`}) + esc(pkTsFmt(sum.gpu.peak_ts));
+  } else if (tab === "vram" && isFin(sum.vram?.avg_pct)) {
+    footL = t("colab.hist_foot_avg_peak", {avg: `<b class="num">${g1(sum.vram.avg_pct)}%</b>`, peak: `<b class="num">${isFin(sum.vram.peak_pct) ? g1(sum.vram.peak_pct) : "—"}%</b>`}) + esc(pkTsFmt(sum.vram.peak_ts));
+  } else if (tab === "cpu" && isFin(sum.cpu?.avg_used)) {
+    const pkPct = sum.cpu.peak_pct, pkPctTs = sum.cpu.peak_pct_ts ?? sum.cpu.peak_ts, pkPctUsed = sum.cpu.peak_pct_used ?? sum.cpu.peak_abs ?? sum.cpu.peak_used;
+    const pkUsed = sum.cpu.peak_used ?? sum.cpu.peak_abs, pkUsedTs = sum.cpu.peak_used_ts ?? sum.cpu.peak_ts;
+    if (cpuAllHavePct && isFin(sum.cpu.avg_pct) && isFin(pkPct)) {
+      footL = t("colab.hist_foot_cpu_pct", {
+        avg: `<b class="num">${g1(sum.cpu.avg_pct)}</b>`, avg_u: g1(sum.cpu.avg_used),
+        peak: `<b class="num">${g1(pkPct)}</b>`, pk_u: isFin(pkPctUsed) ? g1(pkPctUsed) : "—",
+        unit: esc(coreS), ts: esc(pkTsFmt(pkPctTs)),
+      });
+    } else if (isFin(pkUsed)) {
+      footL = t("colab.hist_foot_cpu_abs", {
+        avg: `<b class="num">${g1(sum.cpu.avg_used)}</b>`, peak: `<b class="num">${g1(pkUsed)}</b>`,
+        unit: esc(t("colab.hist_unit_core")), ts: esc(pkTsFmt(pkUsedTs)),
+      });
+    }
+  } else if (tab === "mem" && isFin(sum.mem?.avg_pct)) {
+    const pkUsed = sum.mem.peak_used ?? sum.mem.peak_abs, pkTot = sum.mem.peak_total;
+    const absExt = isFin(pkUsed) && isFin(pkTot) ? esc(t("colab.hist_foot_mem_abs", {used: g1(pkUsed), tot: g1(pkTot)})) : "";
+    footL = t("colab.hist_foot_avg_peak", {avg: `<b class="num">${g1(sum.mem.avg_pct)}%</b>`, peak: `<b class="num">${isFin(sum.mem.peak_pct) ? g1(sum.mem.peak_pct) : "—"}%</b>`}) + absExt + esc(pkTsFmt(sum.mem.peak_ts));
   }
   const foot = `<div class="ph-foot sm mut"><span class="ph-stat">${footL || esc(t("colab.hist_foot_no_sum"))}</span><span class="sp"></span><span class="ph-cov num">${esc(poolHistCovText(ser.covered_buckets, n, st.range, colabHistCovOpts()))}</span></div>`;
   const svgHtml = `<svg class="ph-svg" viewBox="0 0 ${PW} ${PH}" preserveAspectRatio="none" data-phg="${esc(grp)}" role="img" aria-label="${esc(t("colab.hist_svg_aria", {label: p.label}))}">
-    ${gridHtml}
+    ${gridHtml}${ref90}
     ${areaPaths.map(d => `<path d="${d}" fill="${stroke}" fill-opacity="0.16" stroke="none"/>`).join("")}
     ${linePaths.map(d => `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`).join("")}
     <line class="ph-xh" x1="0" x2="0" y1="0" y2="${PH}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="2 2" vector-effect="non-scaling-stroke" visibility="hidden"/>
@@ -2111,8 +2222,8 @@ function colabHistPanel(p) {
   ensureColabSeries(p.pool_id, st.range);
   const {data: ser, busy, err} = colabSeriesData(p.pool_id, st.range);
   const tabs = shared
-    ? [["usage", t("colab.hist_tab_usage")], ["cu", t("colab.hist_tab_cu")], ["gpu", t("colab.hist_tab_gpu")], ["vram", t("colab.hist_tab_vram")]]
-    : [["cu", t("colab.hist_tab_cu")], ["gpu", t("colab.hist_tab_gpu")], ["vram", t("colab.hist_tab_vram")]];
+    ? [["usage", t("colab.hist_tab_usage")], ["cu", t("colab.hist_tab_cu")], ["gpu", t("colab.hist_tab_gpu")], ["vram", t("colab.hist_tab_vram")], ["cpu", t("colab.hist_tab_cpu")], ["mem", t("colab.hist_tab_mem")]]
+    : [["cu", t("colab.hist_tab_cu")], ["gpu", t("colab.hist_tab_gpu")], ["vram", t("colab.hist_tab_vram")], ["cpu", t("colab.hist_tab_cpu")], ["mem", t("colab.hist_tab_mem")]];
   const tabBtns = tabs.map(([k, lbl]) =>
     `<button type="button" class="ph-tab${st.tab === k ? " on" : ""}" role="tab" aria-selected="${st.tab === k}" data-ch-tab="${k}" data-cpid="${esc(p.pool_id)}">${esc(lbl)}</button>`
   ).join("");
@@ -2132,7 +2243,9 @@ function colabHistPanel(p) {
       : err ? `${esc(t("colab.hist_load_err", {err}))}<button type="button" class="btn mini-btn" style="margin-left:6px" data-ch-retry="1" data-cpid="${esc(p.pool_id)}">${esc(t("colab.hist_retry"))}</button>`
       : esc(LIVE ? t("colab.hist_preparing") : t("colab.hist_offline_empty"));
     bodyHtml = `<div class="ph-svg-wrap"><div class="ph-empty sm mut">${emptyMsg}</div></div>`;
-    footHtml = `<div class="ph-foot sm mut"><span class="ph-stat">${busy ? esc(t("colab.hist_loading_short")) : ""}</span></div>`;
+    footHtml = st.tab === "usage"
+      ? `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">${busy ? esc(t("colab.hist_loading_short")) : ""}</span><span class="sp"></span>${colabHistUsageCtrl(p, st)}</div>`
+      : `<div class="ph-foot sm mut"><span class="ph-stat">${busy ? esc(t("colab.hist_loading_short")) : ""}</span></div>`;
   }
   return `<div class="pool-hist-panel colab-hist-panel" data-ch-pool="${esc(p.pool_id)}">
     <div class="ph-hd">
@@ -2275,11 +2388,65 @@ function colabHostMetrics(h, fallback = null) {
 }
 
 /**
- * 54:46 左栏上方 .pm-sec（单人池精简态势；多人池每人一行 CU 占比条与占卡/排队，不限人数）。
+ * 共享池非池主成员的紧凑个人态势条（我的活跃/排队、近 7 天 CU vs 限额、公平顺位/状态、最快预计开跑）。
+ * @param {any} p
+ * @param {any[]} stats
+ * @param {Array<{host: any, wc: any, id: string}>} liveEntries
+ * @param {number} now
+ */
+function colabMyPoolStrip(p, stats, liveEntries, now) {
+  if (p.is_owner || !ME?.name) return "";
+  const meLow = String(ME.name).toLowerCase();
+  const meStat = stats.find(m => String(m.user || "").toLowerCase() === meLow) || null;
+  const myWaitRows = (Array.isArray(p.waiting) ? p.waiting : []).filter(w =>
+    w && (w.is_mine || (w.user && String(w.user).toLowerCase() === meLow))
+  );
+  const runN = meStat ? Number(meStat.running || 0) : liveEntries.filter(x =>
+    (x.wc?.slots || []).some(s => String(s?.owner || "").toLowerCase() === meLow)
+  ).length;
+  const qN = meStat ? Number(meStat.queued || 0) : myWaitRows.length;
+  const cu7d = meStat && typeof meStat.cu_7d === "number" ? meStat.cu_7d : colabMemberLookup(p.member_cu_7d, ME.name, 0);
+  const lim = typeof p.member_cu_limit === "number" && Number.isFinite(p.member_cu_limit) && p.member_cu_limit > 0 ? p.member_cu_limit : null;
+  const limTone = lim ? (cu7d >= lim ? " bad" : cu7d >= lim * 0.8 ? " warn" : "") : "";
+  const cuTxt = lim ? `${fmtCu(cu7d)}/${fmtCu(lim)}` : `${fmtCu(cu7d)} CU`;
+  const hasRank = meStat && typeof meStat.fair_rank === "number" && Number.isFinite(meStat.fair_rank);
+  const fState = meStat?.fair_state || "ok";
+  const stLbl = fState === "over" ? t("colab.mem_fair_over") : fState === "under" ? t("colab.mem_fair_under") : t("colab.mem_fair_ok");
+  const stCls = fState === "over" ? "b-warn" : fState === "under" ? "b-ok" : "b-mute";
+  const totCu7d = stats.reduce((a, x) => a + Number(x.cu_7d ?? colabMemberLookup(p.member_cu_7d, x.user, 0)), 0);
+  const fairHtml = hasRank
+    ? `<b class="num">#${meStat.fair_rank}</b>${totCu7d > 0 ? ` <span class="badge ${stCls} tag-sm">${esc(stLbl)}</span>` : ""}`
+    : `<span class="mut">—</span>`;
+  let etaTxt = t("colab.mem_me_eta_none");
+  if (myWaitRows.length) {
+    const estStarts = myWaitRows.map(w => w.est_start_ts).filter(v => typeof v === "number" && Number.isFinite(v));
+    if (estStarts.length) {
+      const soonest = Math.min(...estStarts);
+      const sameDay = new Date(soonest * 1000).toDateString() === new Date(now * 1000).toDateString();
+      etaTxt = soonest <= now + 60 ? t("colab.mem_me_eta_soon") : (sameDay ? tsHM(soonest) : ts(soonest));
+    } else if (myWaitRows.some(w => w.eta_state === "waiting_grab")) {
+      etaTxt = t("colab.mem_me_eta_grab");
+    } else {
+      etaTxt = "—";
+    }
+  }
+  return `<div class="colab-me-strip" data-colab-me-strip="${esc(p.pool_id)}">
+    <div class="colab-solo-grid colab-me-grid sm">
+      <div class="colab-solo-cell"><span class="mut">${esc(t("colab.mem_me_cards_q"))}</span><b class="num">${runN} / ${qN}</b></div>
+      <div class="colab-solo-cell"><span class="mut">${esc(t("colab.mem_me_cu7d"))}</span><b class="num${limTone}">${esc(cuTxt)}</b></div>
+      <div class="colab-solo-cell"><span class="mut">${esc(t("colab.mem_me_fair"))}</span><span class="colab-me-fair">${fairHtml}</span></div>
+      <div class="colab-solo-cell"><span class="mut">${esc(t("colab.mem_me_eta"))}</span><b class="num">${esc(etaTxt)}</b></div>
+    </div>
+  </div>`;
+}
+
+/**
+ * 54:46 左栏上方 .pm-sec（单人池精简态势；多人池复用常规池公平顺位、应得竖线 .due、超额斜纹 .pm-over、7 天限额与空闲成员折叠）。
  * @param {any} p
  * @param {Array<{host: any, wc: any, id: string}>} liveEntries
+ * @param {number} [now]
  */
-function colabMemberSec(p, liveEntries) {
+function colabMemberSec(p, liveEntries, now = (D?.generated || Date.now() / 1000)) {
   const shared = colabIsShared(p);
   const stats = Array.isArray(p.member_stats) && p.member_stats.length
     ? p.member_stats
@@ -2300,30 +2467,111 @@ function colabMemberSec(p, liveEntries) {
       </div>
     </div>`;
   }
+  const meLow = String(ME?.name || "").toLowerCase();
+  const memberView = !p.is_owner;
   const totCu = stats.reduce((a, x) => a + (Number(x.cu_total) || 0), 0);
-  const rows = stats.map((m, idx) => {
+  const cu7dOf = m => (typeof m.cu_7d === "number" && Number.isFinite(m.cu_7d) ? m.cu_7d : colabMemberLookup(p.member_cu_7d, m.user, 0));
+  const wOf = m => (typeof m.weight === "number" && Number.isFinite(m.weight) && m.weight > 0 ? m.weight : colabMemberLookup(p.member_weights, m.user, 1));
+  const totCu7d = stats.reduce((a, x) => a + cu7dOf(x), 0);
+  const hasFair = stats.some(m => typeof m.due_share === "number" && Number.isFinite(m.due_share));
+  const useFairBar = hasFair && totCu7d > 0;
+  const poolCuLim = typeof p.member_cu_limit === "number" && Number.isFinite(p.member_cu_limit) && p.member_cu_limit > 0 ? p.member_cu_limit : null;
+  const isRowActive = m => {
     const cu = Number(m.cu_total) || 0;
-    const cu7d = colabMemberLookup(p.member_cu_7d, m.user, 0);
-    const mw = colabMemberLookup(p.member_weights, m.user, 1);
+    const cu7d = cu7dOf(m);
+    const mw = wOf(m);
+    const isSelf = !!meLow && String(m.user || "").toLowerCase() === meLow;
+    return Number(m.running || 0) > 0 || Number(m.queued || 0) > 0 || cu7d > 0 || cu > 0 || Math.abs(mw - 1) >= 1e-6 || (memberView && isSelf);
+  };
+  const anyActive = stats.some(isRowActive);
+  const activeStats = stats.filter(m => isRowActive(m) || (memberView && !!meLow && String(m.user || "").toLowerCase() === meLow && anyActive));
+  const idleStats = stats.filter(m => !activeStats.includes(m));
+  const renderRow = (m, idx) => {
+    const cu = Number(m.cu_total) || 0;
+    const cu7d = cu7dOf(m);
+    const mw = wOf(m);
     const hasCustomW = Math.abs(mw - 1) >= 1e-6;
-    const sharePct = totCu > 0 ? Math.round(100 * cu / totCu) : 0;
+    const isSelf = !!meLow && String(m.user || "").toLowerCase() === meLow;
     const col = poolMemColor(m.user, idx);
     const roleTag = m.role === "owner" ? `<span class="badge b-mute tag-sm">${esc(t("colab.role_owner"))}</span>` : "";
+    const meTag = isSelf ? `<span class="badge b-ok pm-me">${esc(t("member.sh_you"))}</span>` : "";
+    const rk = typeof m.fair_rank === "number" && Number.isFinite(m.fair_rank) ? m.fair_rank : null;
+    const rkTag = rk != null
+      ? `<span class="badge ${rk === 1 ? "b-ok" : "b-mute"} num fair-rk pm-rk" ${tip(t("colab.mem_rk_tip", {rk, cu: fmtCu(cu7d), w: colabWeightText(mw)}))}>#${rk}</span>`
+      : "";
     const wTag = hasCustomW
       ? `<span class="badge b-ok tag-sm num" ${tip(t("colab.mem_w_tip", {w: colabWeightText(mw), cu: fmtCu(cu7d)}))}>×${colabWeightText(mw)}</span>`
       : "";
-    const bar = segBar([{w: totCu > 0 ? Math.max(cu > 0 ? 3 : 0, 100 * cu / totCu) : 0, bg: col}], {cls: "bar xs pm-bar"});
+    const dueShare = typeof m.due_share === "number" && Number.isFinite(m.due_share) ? m.due_share : null;
+    const actShare = typeof m.actual_share === "number" && Number.isFinite(m.actual_share) ? m.actual_share : null;
+    const duePct = dueShare != null ? Math.max(0, Math.min(100, 100 * dueShare)) : 0;
+    const actPct = actShare != null ? Math.max(0, Math.min(100, 100 * actShare)) : (totCu > 0 ? Math.max(0, Math.min(100, 100 * cu / totCu)) : 0);
+    let barHtml = "";
+    if (useFairBar && dueShare != null) {
+      const inQ = Math.min(actPct, duePct);
+      const overQ = Math.max(0, actPct - duePct);
+      const bSegs = [];
+      if (inQ > 0) bSegs.push({w: Math.max(inQ, 1.5), bg: col});
+      if (overQ > 0) bSegs.push({w: overQ, bg: col, cls: "pm-over"});
+      const marks = duePct > 0 ? `<b class="due pm-due" style="left:${duePct.toFixed(1)}%"></b>` : "";
+      barHtml = segBar(bSegs, {cls: "bar xs pm-bar", marks});
+    } else {
+      barHtml = segBar([{w: totCu > 0 ? Math.max(cu > 0 ? 3 : 0, 100 * cu / totCu) : 0, bg: col}], {cls: "bar xs pm-bar"});
+    }
+    let devBadge = "";
+    if (useFairBar && dueShare != null && actShare != null) {
+      const dueInt = Math.round(duePct), actInt = Math.round(actPct);
+      if (m.fair_state === "over") {
+        devBadge = `<span class="badge b-warn pm-dev" ${tip(t("colab.mem_fair_over_tip", {act: actInt, due: dueInt}))}>${esc(t("colab.mem_fair_over"))}</span>`;
+      } else if (m.fair_state === "under") {
+        devBadge = `<span class="badge b-ok pm-dev" ${tip(t("colab.mem_fair_under_tip", {act: actInt, due: dueInt}))}>${esc(t("colab.mem_fair_under"))}</span>`;
+      } else if (cu7d > 0) {
+        devBadge = `<span class="badge b-mute pm-dev" ${tip(t("colab.mem_fair_ok_tip", {act: actInt, due: dueInt}))}>${esc(t("colab.mem_fair_ok"))}</span>`;
+      }
+    }
+    const memLim = typeof m.member_cu_limit === "number" && Number.isFinite(m.member_cu_limit) && m.member_cu_limit > 0 ? m.member_cu_limit : poolCuLim;
+    const limTone = memLim ? (cu7d >= memLim ? " is-bad" : cu7d >= memLim * 0.8 ? " is-warn" : "") : "";
+    const limHtml = memLim && cu7d > 0
+      ? `<span class="colab-mem-lim sm num${limTone}" ${tip(t("colab.mem_cu_lim_tip", {used: fmtCu(cu7d), lim: fmtCu(memLim)}))}>${esc(t("colab.mem_cu_lim", {used: fmtCu(cu7d), lim: fmtCu(memLim)}))}</span>`
+      : "";
+    const sharePct = useFairBar ? Math.round(actPct) : (totCu > 0 ? Math.round(100 * cu / totCu) : 0);
     const actTxt = [m.running ? t("colab.mem_act_run", {n: m.running}) : "", m.queued ? t("colab.mem_act_q", {n: m.queued}) : ""].filter(Boolean).join(" · ") || t("colab.mem_act_idle");
-    const rowTip = t("colab.mem_row_tip", {user: m.user, cu: fmtCuFull(cu), cu7d: fmtCu(cu7d), w: colabWeightText(mw)});
-    return `<div class="pm-row" ${tip(rowTip)}>
-      <div class="pm-who"><i class="dot" style="background:${col}"></i><span class="pm-nm">${esc(m.user)}</span>${roleTag}${wTag}</div>
-      <div class="pm-bar-wrap">${bar}</div>
-      <div class="pm-stat sm num"><b class="nw">${fmtCu(cu)} CU${totCu > 0 ? ` (${sharePct}%)` : ""}</b><span class="mut nw">${esc(actTxt)}</span></div>
+    const rowTip = hasFair && dueShare != null
+      ? t("colab.mem_row_tip_fair", {user: m.user, cu: fmtCuFull(cu), cu7d: fmtCu(cu7d), due: Math.round(duePct), act: Math.round(actPct), w: colabWeightText(mw)})
+      : t("colab.mem_row_tip", {user: m.user, cu: fmtCuFull(cu), cu7d: fmtCu(cu7d), w: colabWeightText(mw)});
+    const metaHtml = limHtml || devBadge ? `<div class="colab-pm-meta sm num">${limHtml}${devBadge}</div>` : "";
+    return `<div class="pm-row colab-pm-row${isSelf ? " is-self" : ""}"${isSelf ? ` style="--pc:${esc(col)}"` : ""} ${tip(rowTip)}>
+      <div class="colab-pm-top">
+        <div class="pm-who colab-pm-who"><i class="dot" style="background:${col}"></i>${rkTag}<span class="pm-nm colab-pm-nm">${esc(m.user)}</span>${meTag}${roleTag}${wTag}</div>
+        <div class="pm-stat colab-pm-val sm num"><b class="nw">${fmtCu(cu)} CU${(useFairBar || totCu > 0) ? ` (${sharePct}%)` : ""}</b><span class="mut nw">${esc(actTxt)}</span></div>
+      </div>
+      <div class="colab-pm-bot">
+        <div class="pm-bar-wrap colab-pm-bar">${barHtml}</div>
+        ${metaHtml}
+      </div>
     </div>`;
-  }).join("");
+  };
+  const activeHtml = activeStats.length
+    ? `<div class="pm-list">${activeStats.map((m, i) => renderRow(m, i)).join("")}</div>`
+    : `<div class="pm-idle-note sm mut">${esc(t("colab.mem_act_idle"))}</div>`;
+  let idleHtml = "";
+  if (idleStats.length) {
+    const fKey = `colab-idle:${p.pool_id}`;
+    const openAttr = POOL_FOLDS.has(fKey) ? " open" : "";
+    const sumLbl = activeStats.length ? t("colab.mem_idle_sum", {n: idleStats.length}) : t("colab.mem_idle_all", {n: idleStats.length});
+    const chips = idleStats.map((m, i) => {
+      const col = poolMemColor(m.user, activeStats.length + i);
+      const rk = typeof m.fair_rank === "number" && Number.isFinite(m.fair_rank) ? m.fair_rank : null;
+      const rkChip = rk != null ? ` <span class="badge ${rk === 1 ? "b-ok" : "b-mute"} num fair-rk">#${rk}</span>` : "";
+      return `<span class="pm-ichip" ${tip(t("colab.mem_row_tip", {user: m.user, cu: fmtCuFull(0), cu7d: fmtCu(cu7dOf(m)), w: colabWeightText(wOf(m))}))}><i class="dot" style="background:${col}"></i>${esc(m.user)}${rkChip}</span>`;
+    }).join("");
+    idleHtml = `<details class="dfold pool-idle-mems" data-pfold="${esc(fKey)}"${openAttr}><summary class="sm mut">${esc(sumLbl)}</summary><div class="pm-ichips">${chips}</div></details>`;
+  }
+  const meStripHtml = memberView ? colabMyPoolStrip(p, stats, liveEntries, now) : "";
   return `<div class="pm-sec">
+    ${meStripHtml}
     <div class="pm-hd"><span class="sub" style="margin:0">${esc(t("colab.mem_shared_title", {n: stats.length}))}</span><span class="sp"></span><span class="sm mut num" ${tip(`${fmtCuFull(totCu)} CU`)}>${esc(t("colab.mem_shared_tot", {cu: fmtCu(totCu)}))}</span></div>
-    <div class="pm-list">${rows}</div>
+    ${activeHtml}${idleHtml}
   </div>`;
 }
 
@@ -2461,23 +2709,53 @@ function colabRackActions(p, hid, task) {
   return {ltBtn, stopKeepBtn, relBtn, canPoolKill};
 }
 
-/** @param {any} p @param {string} hid @param {ColabSlot[]} slots */
-function colabRackSlots(p, hid, slots) {
+/** @param {any} wc */
+function colabReservedParts(wc) {
+  const numPos = v => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null);
+  const slots = Array.isArray(wc?.slots) ? wc.slots : [];
+  const sumField = key => {
+    let s = 0, any = false;
+    for (const sl of slots) {
+      const v = numPos(sl?.[key]);
+      if (v != null) { s += v; any = true; }
+    }
+    return any ? s : null;
+  };
+  const vram = numPos(wc?.reserved_vram_gb) ?? sumField("vram_gb");
+  const ram = numPos(wc?.reserved_ram_gb) ?? sumField("ram_gb");
+  const cpus = numPos(wc?.reserved_cpus) ?? sumField("cpus");
+  const parts = [];
+  if (vram != null) parts.push(t("colab.rack_rsv_vram_gb", {gb: g1(vram)}));
+  if (ram != null) parts.push(t("colab.rack_slot_ram_rsv", {n: g1(ram)}));
+  if (cpus != null) parts.push(t("colab.rack_slot_cpu_rsv", {n: g1(cpus)}));
+  return parts;
+}
+
+/** @param {any} p @param {string} hid @param {ColabSlot[]} slots @param {number} [now] */
+function colabRackSlots(p, hid, slots, now = (D?.generated || Date.now() / 1000)) {
   return `<div class="colab-slots">${slots.map(s => {
     const visible = s.project && s.job_name && s.attempt_id;
     const title = visible ? `${s.project}/${s.job_name}` : t("colab.rack_slot_other");
     const mem = s.used_vram_gb != null ? t("colab.rack_slot_vram_used", {gb: g1(s.used_vram_gb)}) : t("colab.rack_slot_vram_rsv", {gb: g1(s.vram_gb)});
     const state = s.state === "start_pending" ? t("colab.rack_slot_starting") : s.state === "running" ? t("colab.rack_slot_running") : t("colab.rack_slot_finishing");
     const prog = visible && s.progress ? ` · ${s.progress[0]}/${s.progress[1]}` : "";
-    const actions = visible && colabRackActions(p, hid, {
+    const metaParts = [state + prog, mem];
+    if (s.owner) metaParts.push(t("colab.rack_slot_owner", {owner: s.owner}));
+    if (typeof s.cpus === "number" && Number.isFinite(s.cpus) && s.cpus > 0) metaParts.push(t("colab.rack_slot_cpu_rsv", {n: g1(s.cpus)}));
+    if (typeof s.ram_gb === "number" && Number.isFinite(s.ram_gb) && s.ram_gb > 0) metaParts.push(t("colab.rack_slot_ram_rsv", {n: g1(s.ram_gb)}));
+    if (typeof s.started_at === "number" && Number.isFinite(s.started_at) && s.started_at > 0 && now > s.started_at) {
+      metaParts.push(t("colab.rack_slot_ran", {dur: dur(now - s.started_at)}));
+    }
+    const actions = visible ? colabRackActions(p, hid, {
       isManaged: true, shared: true, wcActive: s.state === "running",
       qProj: s.project, qJobs: s.jobs_name, qJob: s.job_name, qAid: s.attempt_id,
-    });
+    }) : null;
+    const actBtns = actions ? `${actions.ltBtn}${actions.stopKeepBtn}` : "";
     return `<div class="colab-slot"><div class="colab-slot-info">
         <b title="${esc(title)}">${esc(title)}</b>
-        <span class="sm mut num">${esc(state + prog)} · ${esc(mem)}</span>
+        <span class="sm mut num">${esc(metaParts.join(" · "))}</span>
         ${visible ? colabDeadlineHtml(s) : ""}
-      </div>${actions ? `<span class="prc-acts">${actions.ltBtn}${actions.stopKeepBtn}</span>` : ""}</div>`;
+      </div>${actBtns ? `<span class="prc-acts">${actBtns}</span>` : ""}</div>`;
   }).join("")}</div>`;
 }
 
@@ -2649,6 +2927,16 @@ function colabRacksSec(p, liveEntries, now) {
     const qUser = wcIdle ? "" : (wc?.submitted_by || wc?.current_user || "");
     const qAid = wcIdle ? "" : (wc?.attempt_id || curJ?.attempt_id || "");
     const activeJobLabel = shared ? t("colab.rack_shared_lbl") : wcIdle ? "" : (qProj && qJob ? `${qProj}/${qJob}` : (!isManaged && curJ ? `${curJ.project || ""}/${curJ.name || t("colab.ended_task_fallback")}` : ""));
+    const rsvParts = shared ? colabReservedParts(wc) : [];
+    const pslotTip = shared
+      ? [
+          t("colab.rack_pslot_shared_tip", {
+            n: wc.slots.length,
+            items: wc.slots.map(s => (s.project && s.job_name ? `${s.project}/${s.job_name}${s.owner ? ` (${s.owner})` : ""}` : (s.owner || t("colab.rack_slot_other")))).join(t("colab.sep_comma")),
+          }),
+          rsvParts.length ? t("colab.rack_pslot_rsv_tip", {parts: rsvParts.join(" · ")}) : "",
+        ].filter(Boolean).join("\n")
+      : "";
     const slotHtml = gpus.length
       ? `<div class="pslots c2">${gpus.map((g, i) => {
           const uPct = g.util !== null ? Math.max(0, Math.min(100, g.util)) : 0;
@@ -2658,7 +2946,7 @@ function colabRacksSec(p, liveEntries, now) {
           const lbl = activeJobLabel || (wcIdle ? t("colab.rack_st_warm_idle") : t("colab.mem_act_idle"));
           const isBusy = !!activeJobLabel;
           const bg = isBusy ? color(qProj || curJ?.project) : "var(--ok)";
-          return `<div class="pslot ${isBusy ? "run" : "free"}"${isBusy ? ` style="--sc:${bg}"` : ""}>
+          return `<div class="pslot ${isBusy ? "run" : "free"}"${isBusy ? ` style="--sc:${bg}"` : ""}${pslotTip ? ` ${tip(pslotTip)}` : ""}>
             <div class="ps-top"><span class="ps-id num">#${i}</span><span class="ps-nm">${esc(lbl)}</span></div>
             <div class="ps-bars">
               <div class="ps-brow"><span class="ps-blbl">${esc(t("colab.rack_bar_compute"))}</span>${segBar([{w: uPct, bg}], {cls: "bar ps-bar ps-bar-u"})}<span class="ps-bval num">${g.util !== null ? `${Math.round(uPct)}%` : "—"}</span></div>
@@ -2773,15 +3061,25 @@ function colabRacksSec(p, liveEntries, now) {
     const guardHtml = guardParts.length ? `<div class="colab-card-guard sm num">${guardParts.join('<span class="mut">·</span>')}</div>` : "";
     const cardDrHtml = typeof colabDriveResultHtml === "function" && curJ?.drive_result ? colabDriveResultHtml(curJ, {compact: true}) : "";
     const dotBg = (isRescuing || isDriveExpired) ? "var(--bad)" : (h ? hostDot(h) : (wc?.state === "releasing" || wc?.state === "draining_release" ? "var(--warn)" : "var(--ok)"));
-    const ftLeftTxt = qUser ? t("colab.rack_user_lbl", {user: qUser}) : hid;
+    const canOpenHost = !!(h && Array.isArray(D.hosts) && D.hosts.includes(h));
+    const dhHost = canOpenHost ? DH.host(hid) : "";
+    const hdAttrs = canOpenHost
+      ? ` class="prc-hd link" data-drw="${esc(dhHost)}" tabindex="0" role="button" aria-label="${esc(t("colab.rack_open_host_aria", {label}))}"`
+      : ` class="prc-hd"`;
+    const ftLeftTxt = shared
+      ? (rsvParts.length ? t("colab.rack_shared_rsv_lbl", {parts: rsvParts.join(" · ")}) : t("colab.rack_shared_ft_fallback", {hid}))
+      : (qUser ? t("colab.rack_user_lbl", {user: qUser}) : hid);
+    const ftActs = shared
+      ? (canOpenHost ? `<a class="sm colab-host-det" href="${esc(dhHost)}" data-drw="${esc(dhHost)}">${esc(t("colab.rack_detail_link"))}</a>` : "")
+      : `${ltBtn}${stopKeepBtn}${relBtn}`;
     cards.push(`<div class="prc">
-      <div class="prc-hd"><span class="prc-title"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm" title="${esc(label)}">${esc(label)}</b></span><span class="prc-meta"><span class="prc-sp num">${esc(specTxt)}</span>${reuseBadge}${stBadge}</span></div>
+      <div${hdAttrs}><span class="prc-title"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm" title="${esc(label)}">${esc(label)}</b></span><span class="prc-meta"><span class="prc-sp num">${esc(specTxt)}</span>${reuseBadge}${stBadge}</span></div>
       ${slotHtml}
-      ${shared ? colabRackSlots(p, hid, wc.slots) : ""}
+      ${shared ? colabRackSlots(p, hid, wc.slots, now) : ""}
       ${resRows.length ? `<div class="prc-cpu">${resRows.join("")}</div>` : ""}
       ${guardHtml}
       ${cardDrHtml}
-      ${shared ? "" : `<div class="prc-ft"><span class="prc-ft-l sm mut" title="${esc(ftLeftTxt)}">${esc(ftLeftTxt)}</span><span class="prc-acts">${ltBtn}${stopKeepBtn}${relBtn}</span></div>`}
+      <div class="prc-ft"><span class="prc-ft-l sm mut" title="${esc(ftLeftTxt)}">${esc(ftLeftTxt)}</span>${ftActs ? `<span class="prc-acts">${ftActs}</span>` : ""}</div>
     </div>`);
   }
   const sm = colabSupplyMeta(p, now);
@@ -2832,36 +3130,152 @@ function colabKillStageLabel(stage) {
   return k ? t(k) : String(stage || t("colab.kill_default"));
 }
 
+const COLAB_LEDGER_WINS = [
+  ["24h", 86400, "colab.cu_win_24h"],
+  ["7d", 7 * 86400, "colab.cu_win_7d"],
+  ["30d", 30 * 86400, "colab.cu_win_30d"],
+  ["all", 0, "colab.cu_win_all"],
+];
+/** @param {string} pid */
+function colabLedgerState(pid) {
+  if (!COLAB_LEDGER[pid]) {
+    COLAB_LEDGER[pid] = {win: "all", limit: COLAB_LEDGER_PAGE, data: null, busy: false, err: null, reqId: 0, loaded: false};
+  }
+  return COLAB_LEDGER[pid];
+}
 /**
- * 底部第 3 块之二：默认折叠「CU 额度批次与扣费明细」（池主展示 90 天 FIFO 批次 + 拆账表；非池主仅展示脱敏拆账表）。
+ * 按时间窗与条数拉取 Colab 池 CU 账本（GET /api/colab/pools/<pid>/ledger）。
+ * @param {string} pid
+ * @param {{win?: "24h" | "7d" | "30d" | "all", limit?: number}} [opts]
+ */
+async function loadColabLedger(pid, opts = {}) {
+  if (!LIVE || !pid) return;
+  const st = colabLedgerState(pid);
+  const win = opts.win || st.win;
+  const limit = Math.max(1, Math.min(COLAB_LEDGER_MAX, Number(opts.limit ?? st.limit) || COLAB_LEDGER_PAGE));
+  st.win = win;
+  st.limit = limit;
+  const reqId = ++st.reqId;
+  st.busy = true;
+  st.err = null;
+  render(false);
+  const meta = COLAB_LEDGER_WINS.find(x => x[0] === win);
+  const winSec = meta ? Number(meta[1]) : 0;
+  const now = D.generated || Date.now() / 1000;
+  const qs = new URLSearchParams({limit: String(limit)});
+  if (winSec > 0) qs.set("since", String(Math.floor(now - winSec)));
+  try {
+    const r = await api(`${colabPoolApi(pid, "/ledger")}?${qs.toString()}`, {cache: "no-store"});
+    const j = await r.json().catch(() => ({}));
+    if (COLAB_LEDGER[pid] !== st || st.reqId !== reqId) return;
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    st.data = j;
+    st.loaded = true;
+    st.err = null;
+  } catch (e) {
+    if (COLAB_LEDGER[pid] !== st || st.reqId !== reqId) return;
+    st.err = colabFriendlyErr(e?.message || e, t("colab.cu_load_err", {err: ""}).replace(/[()（）]/g, "").trim());
+  } finally {
+    if (COLAB_LEDGER[pid] === st && st.reqId === reqId) {
+      st.busy = false;
+      render(false);
+    }
+  }
+}
+
+/**
+ * 底部第 3 块之二：默认折叠「CU 额度批次与扣费明细」（池主展示 90 天 FIFO 批次 + 拆账表；支持分类空烧汇总、时间窗与分页加载更多）。
  * @param {any} p
  * @param {number} now
  */
 function colabCuFoldSec(p, now) {
   const isOwner = !!p.is_owner;
+  const pid = p.pool_id;
   const lots = isOwner && Array.isArray(p.lots) ? p.lots : [];
   const lotsHtml = isOwner
     ? (lots.length ? colabLotsHtml({lots, subscription: p.subscription, showSingle: true}, now) : `<div class="sm mut">${esc(t("colab.cu_lots_empty"))}</div>`)
     : "";
-  const ledger = p.cu_summary || {};
+  const st = COLAB_LEDGER[pid] || null;
+  const curWin = st?.win || "all";
+  const ledger = st?.data || D?._colab_ledger?.[pid] || p.cu_summary || {};
   const rows = Array.isArray(ledger.rows) ? ledger.rows : [];
-  const kindLabel = k => ({pool_job: t("colab.cu_kind_pool_job"), pool_idle: t("colab.cu_kind_pool_idle"), personal: t("colab.cu_kind_personal"), external: t("colab.cu_kind_external")})[k] || k || "—";
+  const kindMeta = {
+    pool_job: {lbl: t("colab.cu_kind_pool_job"), bg: "var(--accent)", badge: "b-mute"},
+    pool_idle: {lbl: t("colab.cu_kind_pool_idle"), bg: "var(--warn)", badge: "b-warn"},
+    personal: {lbl: t("colab.cu_kind_personal"), bg: "var(--ok)", badge: "b-mute"},
+    external: {lbl: t("colab.cu_kind_external"), bg: "var(--muted)", badge: "b-mute"},
+  };
+  const kindInfo = k => kindMeta[k] || {lbl: k || "—", bg: "var(--muted)", badge: "b-mute"};
+  const totCuVal = Number(ledger.total_cu || 0);
+  let byKind = ledger.by_kind && typeof ledger.by_kind === "object" ? ledger.by_kind : null;
+  if (!byKind && rows.length) {
+    byKind = {pool_job: 0, pool_idle: 0, personal: 0, external: 0};
+    for (const r of rows) {
+      if (r?.kind && Object.prototype.hasOwnProperty.call(byKind, r.kind)) byKind[r.kind] += Number(r.cu || 0);
+    }
+  }
+  const winSeg = `<div class="seg colab-cu-win" role="group" aria-label="${esc(t("colab.cu_win_aria"))}">${COLAB_LEDGER_WINS.map(([k, , lblKey]) =>
+    `<button type="button" class="${curWin === k ? "on" : ""}" aria-pressed="${curWin === k}" data-cp-act="cu-win" data-cpid="${esc(pid)}" data-win="${k}"${!LIVE ? " disabled" : ""}>${esc(t(String(lblKey)))}</button>`
+  ).join("")}</div>`;
+  let kindBarHtml = "";
+  if (byKind) {
+    const order = ["pool_job", "pool_idle", "personal", "external"];
+    const sumKind = order.reduce((a, k) => a + Math.max(0, Number(byKind[k] || 0)), 0);
+    const denom = Math.max(totCuVal, sumKind);
+    const segs = denom > 0
+      ? order.filter(k => Number(byKind[k] || 0) > 0).map(k => ({w: 100 * Number(byKind[k]) / denom, bg: kindInfo(k).bg, tip: t("colab.cu_kind_item", {lbl: kindInfo(k).lbl, cu: fmtCu(byKind[k])})}))
+      : [];
+    const idleCu = Math.max(0, Number(byKind.pool_idle || 0));
+    const idlePct = denom > 0 ? Math.round(1000 * idleCu / denom) / 10 : 0;
+    const idleCls = idlePct >= 30 ? "b-bad" : idlePct >= 15 ? "b-warn" : "b-mute";
+    const chips = order.filter(k => k !== "pool_idle" && (Number(byKind[k] || 0) > 0 || k === "pool_job")).map(k =>
+      `<span class="colab-cu-kchip sm num"><i class="dot" style="background:${kindInfo(k).bg}"></i>${esc(t("colab.cu_kind_item", {lbl: kindInfo(k).lbl, cu: fmtCu(byKind[k] || 0)}))}</span>`
+    );
+    if (idleCu > 0 || denom > 0) {
+      chips.push(`<span class="badge ${idleCls} tag-sm num">${esc(t("colab.cu_idle_sum", {cu: fmtCu(idleCu), pct: idlePct}))}</span>`);
+    }
+    kindBarHtml = `<div class="colab-cu-kinds" data-colab-cu-kinds="${esc(pid)}">
+      ${segs.length ? segBar(segs, {cls: "bar xs colab-cu-kbar"}) : ""}
+      <div class="colab-cu-kleg">${chips.join("")}</div>
+    </div>`;
+  }
+  const headRow = `<div class="colab-cu-hd" style="margin-top:${isOwner ? "10px" : "2px"}">
+    <div class="sub" style="margin:0" ${tip(`${fmtCuFull(totCuVal)} CU`)}>${esc(t("colab.cu_tbl_sum", {title: colabIsShared(p) ? t("colab.cu_tbl_shared") : t("colab.cu_tbl_solo"), cu: fmtCu(totCuVal)}))}</div>
+    <span class="sp"></span>
+    ${winSeg}
+  </div>`;
+  const errLine = st?.err ? `<div class="rn-err sm" style="margin-top:6px">${esc(t("colab.cu_load_err", {err: st.err}))}</div>` : "";
+  const loadingLine = st?.busy && !rows.length ? `<div class="sm mut" style="margin-top:6px">${esc(t("colab.cu_loading"))}</div>` : "";
   let tblHtml = "";
   if (rows.length) {
-    const trs = rows.slice(0, 30).map(r => `<tr>
+    const trs = rows.map(r => {
+      const span = typeof r.t0 === "number" && typeof r.t1 === "number" && r.t1 > r.t0 ? dur(r.t1 - r.t0) : "—";
+      const rateVal = typeof r.rate_est === "number" && Number.isFinite(r.rate_est) && r.rate_est > 0 ? t("colab.cu_rate_val", {rate: fmtCu(r.rate_est)}) : "—";
+      const ki = kindInfo(r.kind);
+      const estMark = r.estimated ? ` <span class="mut colab-cu-est" ${tip(t("colab.cu_est_tip", {cu: fmtCuFull(r.cu)}))}>${esc(t("colab.cu_est_mark"))}</span>` : "";
+      return `<tr>
       <td class="sm nw num" data-label="${esc(t("colab.cu_col_time"))}">${tsNear(r.t1 || r.t0)}</td>
+      <td class="sm nw num" data-label="${esc(t("colab.cu_col_dur"))}">${esc(span)}</td>
       <td class="sm nw" data-label="${esc(t("colab.cu_col_member"))}"><b>${esc(r.user || "—")}</b></td>
       <td class="sm" data-label="${esc(t("colab.cu_col_job"))}">${r.project ? `<b>${esc(r.project)}</b>` : "—"}${r.job_name ? ` / <span class="mono">${esc(r.job_name)}</span>` : ""}</td>
-      <td class="sm nw" data-label="${esc(t("colab.cu_col_kind"))}"><span class="badge b-mute tag-sm">${esc(kindLabel(r.kind))}</span></td>
-      <td class="r sm num nw" data-label="${esc(t("colab.cu_col_cu"))}" ${tip(`${fmtCuFull(r.cu)} CU`)}>${fmtCu(r.cu)} CU</td>
-    </tr>`).join("");
-    const totCuVal = ledger.total_cu || 0;
-    tblHtml = `<div class="sub" style="margin-top:${isOwner ? "10px" : "2px"}" ${tip(`${fmtCuFull(totCuVal)} CU`)}>${esc(t("colab.cu_tbl_sum", {title: colabIsShared(p) ? t("colab.cu_tbl_shared") : t("colab.cu_tbl_solo"), cu: fmtCu(totCuVal)}))}</div>
-      <div class="scroll"><table class="colab-ledger-tbl"><tr><th>${esc(t("colab.cu_col_time"))}</th><th>${esc(t("colab.cu_col_member"))}</th><th>${esc(t("colab.cu_col_job"))}</th><th>${esc(t("colab.cu_col_kind"))}</th><th class="r">${esc(t("colab.cu_col_cu"))}</th></tr>${trs}</table></div>`;
-  } else {
-    tblHtml = `<div class="sm mut" style="margin-top:${isOwner ? "8px" : "2px"}">${esc(t("colab.cu_tbl_empty"))}</div>`;
+      <td class="sm nw" data-label="${esc(t("colab.cu_col_kind"))}"><span class="badge ${ki.badge} tag-sm">${esc(ki.lbl)}</span></td>
+      <td class="r sm num nw" data-label="${esc(t("colab.cu_col_rate"))}">${esc(rateVal)}</td>
+      <td class="r sm num nw" data-label="${esc(t("colab.cu_col_cu"))}" ${tip(`${fmtCuFull(r.cu)} CU`)}>${fmtCu(r.cu)} CU${estMark}</td>
+    </tr>`;
+    }).join("");
+    const canMore = LIVE && (
+      st?.loaded
+        ? rows.length >= st.limit && st.limit < COLAB_LEDGER_MAX
+        : rows.length >= 30
+    );
+    const moreBtn = canMore
+      ? `<div class="colab-cu-more"><button type="button" class="lnk sm" data-cp-act="cu-more" data-cpid="${esc(pid)}"${st?.busy ? " disabled" : ""}>${esc(st?.busy ? t("colab.cu_loading") : t("colab.cu_load_more", {shown: rows.length}))}</button></div>`
+      : "";
+    tblHtml = `<div class="scroll"><table class="colab-ledger-tbl"><tr><th>${esc(t("colab.cu_col_time"))}</th><th>${esc(t("colab.cu_col_dur"))}</th><th>${esc(t("colab.cu_col_member"))}</th><th>${esc(t("colab.cu_col_job"))}</th><th>${esc(t("colab.cu_col_kind"))}</th><th class="r">${esc(t("colab.cu_col_rate"))}</th><th class="r">${esc(t("colab.cu_col_cu"))}</th></tr>${trs}</table></div>${moreBtn}`;
+  } else if (!st?.busy) {
+    tblHtml = `<div class="sm mut" style="margin-top:6px">${esc(curWin !== "all" ? t("colab.cu_empty_win") : t("colab.cu_tbl_empty"))}</div>`;
   }
-  const fKey = `colab-cu:${p.pool_id}`;
+  const fKey = `colab-cu:${pid}`;
   const isOpen = !!ST.get("cardOpen", {})[fKey];
   const titleTxt = isOwner ? t("colab.cu_fold_owner") : t("colab.cu_fold_mem");
   const sumNote = isOwner
@@ -2874,18 +3288,162 @@ function colabCuFoldSec(p, now) {
     title: titleTxt,
     metaHtml: `<span class="sm mut num">${esc(sumNote)}</span>`,
     bodyCls: "pool-racks-body colab-cu-body",
-    bodyHtml: `${lotsHtml}${tblHtml}`,
+    bodyHtml: `${lotsHtml}${headRow}${kindBarHtml}${errLine}${loadingLine}${tblHtml}`,
   });
 }
 
 /**
- * 渲染 Colab 池排队与抢卡中区块（复用 waitingTable 并附加置顶 / 取消 / 日志动作）。
+ * 底部第 4 块：默认折叠「池事件」（复用 recSlice 按 host=pool_id 懒加载审计事件，并附直达 #/log?host=<pid> 链接）。
+ * @param {any} p
+ */
+function colabEventsFoldSec(p) {
+  const pid = p.pool_id;
+  const fKey = `colab-events:${pid}`;
+  const isOpen = !!ST.get("cardOpen", {})[fKey];
+  const logHref = `#/log?host=${encodeURIComponent(pid)}`;
+  const note = isOpen ? "" : recNote({host: pid}, 8);
+  const body = isOpen
+    ? recSlice({host: pid}, 8, t("colab.ev_empty"), {hideHost: true, moreHref: logHref, moreLabel: t("colab.ev_all_link")})
+    : `<div class="sm mut"><a href="${esc(logHref)}">${esc(t("colab.ev_all_link"))}</a></div>`;
+  return poolFoldSec({
+    cls: "colab-events-fold",
+    attrs: ` data-cfold="${esc(fKey)}"`,
+    open: isOpen,
+    title: t("colab.ev_fold_title"),
+    metaHtml: `${note ? `<span class="sm mut num">${esc(note)}</span>` : ""}<a class="sm colab-ev-lnk" href="${esc(logHref)}">${esc(t("colab.ev_all_link"))}</a>`,
+    bodyHtml: body,
+  });
+}
+
+/**
+ * 解析 Colab 池排队分页视图（首屏沿用 p.waiting，加载更多经 /api/colab/pools/<pid>/queue 增量追加或跨代次重建）。
+ * @param {any} p
+ */
+function colabQueueView(p) {
+  const baseItems = Array.isArray(p?.waiting) ? p.waiting : [];
+  const rawTotal = Number(p?.waiting_total ?? p?.job_counts?.queued);
+  const baseTotal = Number.isFinite(rawTotal) && rawTotal > baseItems.length ? rawTotal : baseItems.length;
+  const baseTrunc = baseTotal > baseItems.length;
+  const pid = p?.pool_id;
+  const st = pid ? COLAB_Q_MORE[pid] : null;
+  if (!st) return {items: baseItems, total: baseTotal, hasMore: baseTrunc, loading: false, err: null};
+  const gen = D.generated;
+  if (!baseTrunc && !st.loading && !st.fullFromZero) {
+    delete COLAB_Q_MORE[pid];
+    return {items: baseItems, total: baseTotal, hasMore: false, loading: false, err: null};
+  }
+  const items = st.fullFromZero ? st.items : (st.items.length ? [...baseItems, ...st.items] : baseItems);
+  const total = Math.max(st.total || baseTotal, baseTotal, items.length);
+  const hasMore = items.length < total && st.hasMore !== false;
+  if (LIVE && st.snapGen !== gen && st.wantCount > baseItems.length && !st.loading && st.syncErrGen !== gen) {
+    Promise.resolve().then(() => loadColabQueueMore(pid, {sync: true}));
+  }
+  return {items, total, hasMore, loading: !!st.loading, err: st.err || null};
+}
+
+/** @param {string} pid @param {{foldKey?: string, sync?: boolean}} [opts] */
+function loadColabQueueMore(pid, {foldKey = "", sync = false} = {}) {
+  if (!LIVE || !pid) return Promise.resolve(false);
+  const p = colabPoolsList().find(x => x && x.pool_id === pid);
+  if (!p) return Promise.resolve(false);
+  const baseItems = Array.isArray(p.waiting) ? p.waiting : [];
+  const baseLen = baseItems.length;
+  const gen = D.generated;
+  let st = COLAB_Q_MORE[pid];
+  if (!st) {
+    st = COLAB_Q_MORE[pid] = {
+      items: [], fullFromZero: false, snapGen: gen,
+      total: Number(p.waiting_total ?? p.job_counts?.queued) || baseLen, hasMore: true,
+      wantCount: baseLen, loading: false, err: null, req: 0, prom: null, syncErrGen: null,
+    };
+  }
+  if (foldKey && !sync) {
+    const f = ST.get("cardOpen", {});
+    f["tk:" + foldKey] = true;
+    ST.set("cardOpen", f);
+  }
+  if (st.loading && st.prom && (sync || st.snapGen === gen)) return st.prom;
+  const seq = ++st.req;
+  st.loading = true;
+  st.err = null;
+  if (!sync) render(false);
+  const prom = (async () => {
+    try {
+      const curShown = st.items.length ? (st.fullFromZero ? st.items.length : baseLen + st.items.length) : baseLen;
+      const targetCount = sync
+        ? Math.max(baseLen + COLAB_Q_PAGE, st.wantCount || baseLen + COLAB_Q_PAGE)
+        : Math.max(st.wantCount || baseLen, curShown + COLAB_Q_PAGE);
+      if (!sync) st.wantCount = targetCount;
+      const fetchJson = async (off, lim) => {
+        const r = await api(`${colabPoolApi(pid, "/queue")}?offset=${off}&limit=${lim}`, {cache: "no-store"});
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+        return j;
+      };
+      if (!sync && (st.fullFromZero || st.snapGen === gen)) {
+        const body = await fetchJson(curShown, COLAB_Q_PAGE);
+        if (COLAB_Q_MORE[pid] !== st || seq !== st.req) return false;
+        const got = Array.isArray(body.items) ? body.items : [];
+        const seen = new Set((st.fullFromZero ? st.items : [...baseItems, ...st.items]).map(it => it?.job_id ?? `${it?.project}:${it?.name}:${it?.pool_rank}`));
+        const next = [];
+        for (const row of got) {
+          const k = row?.job_id ?? `${row?.project}:${row?.name}:${row?.pool_rank}`;
+          if (!seen.has(k)) { seen.add(k); next.push(row); }
+        }
+        if (next.length) st.items = [...st.items, ...next];
+        if (Number.isFinite(Number(body.total))) st.total = Number(body.total);
+        st.hasMore = !!body.has_more;
+        st.snapGen = gen;
+        st.syncErrGen = null;
+        return true;
+      }
+      const collected = [];
+      let off = 0, total = Number(p.waiting_total ?? p.job_counts?.queued) || baseLen, hasMore = false;
+      while (collected.length < targetCount) {
+        const lim = Math.min(200, targetCount - collected.length);
+        const body = await fetchJson(off, lim);
+        if (COLAB_Q_MORE[pid] !== st || seq !== st.req) return false;
+        const got = Array.isArray(body.items) ? body.items : [];
+        collected.push(...got);
+        if (Number.isFinite(Number(body.total))) total = Number(body.total);
+        hasMore = !!body.has_more;
+        if (!got.length || !hasMore) break;
+        off += got.length;
+      }
+      st.items = collected;
+      st.fullFromZero = true;
+      st.total = total;
+      st.hasMore = hasMore;
+      st.snapGen = gen;
+      st.syncErrGen = null;
+      return true;
+    } catch (e) {
+      if (COLAB_Q_MORE[pid] === st && seq === st.req) {
+        st.err = colabFriendlyErr(e?.message || e, t("member.home_pq_retry_err"));
+        if (sync) st.syncErrGen = gen;
+      }
+      return false;
+    } finally {
+      if (COLAB_Q_MORE[pid] === st && seq === st.req) {
+        st.loading = false;
+        st.prom = null;
+        render(false);
+      }
+    }
+  })();
+  st.prom = prom;
+  return prom;
+}
+
+/**
+ * 渲染 Colab 池排队与抢卡中区块（复用 waitingTable 并支持分页加载更多及置顶 / 取消 / 日志动作）。
  * @param {any} p
  * @param {Map<string, any>} hostsById
  */
 function colabQueueSec(p, hostsById) {
-  const items = Array.isArray(p.waiting) ? p.waiting : [];
-  const total = p.waiting_total ?? p.job_counts?.queued ?? items.length;
+  const qv = colabQueueView(p);
+  const items = qv.items;
+  const total = qv.total;
   if (!items.length) {
     return `<div class="pq-empty colab-queue-empty sm mut">${esc(total ? t("colab.q_empty_n", {n: total}) : t("colab.q_empty"))}</div>`;
   }
@@ -2906,7 +3464,9 @@ function colabQueueSec(p, hostsById) {
       is_pool_owner: !!p.is_owner,
     };
   });
-  const qMeta = total > items.length ? {truncatedPools: [{id: p.pool_id, label: p.label, shown: items.length, total}]} : null;
+  const qMeta = qv.hasMore || total > items.length
+    ? {truncatedPools: [{id: p.pool_id, label: p.label, shown: items.length, total, canLoadMore: LIVE, loading: qv.loading, err: qv.err, pageSize: COLAB_Q_PAGE}]}
+    : null;
   const launchingN = items.filter(x => x.status === "launching").length;
   const cntTxt = launchingN ? t("colab.q_cnt_launch", {total, launch: launchingN}) : t("colab.q_cnt", {total});
   return `<div class="pq-sec">
@@ -4370,7 +4930,15 @@ function colabPoolCard(p, hostsById, now) {
   if (warmIdleSlots > 0) segs.push({w: 100 * warmIdleSlots / barDenom, bg: "var(--ok)", op: 0.65, tip: t("colab.pc_seg_warm", {n: warmIdleSlots})});
   if (grabSub > 0) segs.push({w: 100 * grabSub / barDenom, bg: "var(--warn)", tip: t("colab.pc_seg_sub", {n: grabSub})});
   if (extCnt > 0) segs.push({w: 100 * extCnt / barDenom, bg: "var(--muted)", cls: "hatch", tip: t("colab.pc_seg_ext", {n: extCnt})});
-  const slimBarHtml = `<div class="pool-slim-bar">${segBar(segs, {cls: "bar sm"})}</div>`;
+  const slimLeg = `<div class="pbar-leg colab-slim-leg sm mut">
+    <span class="${runSlots ? "" : "is-zero"}"><i class="dot" style="background:var(--accent)"></i>${esc(t("colab.pc_leg_run", {n: runSlots}))}</span>
+    <span class="${warmIdleSlots ? "" : "is-zero"}"><i class="dot" style="background:var(--ok);opacity:.72"></i>${esc(t("colab.pc_leg_warm", {n: warmIdleSlots}))}</span>
+    <span class="${grabSub ? "" : "is-zero"}"><i class="dot" style="background:var(--warn)"></i>${esc(t("colab.pc_leg_sub", {n: grabSub}))}</span>
+    <span class="${extCnt ? "" : "is-zero"}"><i class="dot hatch" style="background:var(--muted)"></i>${esc(t("colab.pc_leg_ext", {n: extCnt}))}</span>
+    <span class="sp"></span>
+    <span class="num">${esc(t("colab.pc_leg_cap", {cap: effCap}))}</span>
+  </div>`;
+  const slimBarHtml = `<div class="pool-slim-bar">${segBar(segs, {cls: "bar sm"})}${slimLeg}</div>`;
 
   const modeTxt = shared ? t("colab.pc_mode_shared", {n: p.members.length}) : t("colab.pc_mode_solo");
   const driveSetup = colabDriveSetupMeta(p);
@@ -4438,12 +5006,13 @@ function colabPoolCard(p, hostsById, now) {
   // 自动抢卡进度直显面板（无活跃抢卡/冷却/冻结时不渲染，零空噪声）
   const grabPanelHtml = colabGrabProgressSec(p, now);
 
-  const leftBodyHtml = colabMemberSec(p, liveEntries) + colabCompactResBars(p, liveEntries, now);
+  const leftBodyHtml = colabMemberSec(p, liveEntries, now) + colabCompactResBars(p, liveEntries, now);
   const rightHistHtml = colabHistPanel(p);
   const bottomHtml = colabQueueSec(p, hostsById)
     + colabRacksSec(p, liveEntries, now)
     + colabPoolDriveStrip(p)
-    + colabCuFoldSec(p, now);
+    + colabCuFoldSec(p, now)
+    + colabEventsFoldSec(p);
 
   return `<div class="card pool-card colab-pool-card" data-colab-pool="${esc(p.pool_id)}">
     <div class="pool-top">
@@ -4669,6 +5238,7 @@ function colabEditInit(pid, section = "") {
     idle_release_s: String(p.idle_release_s ?? 300),
     require_drive_sync: effDriveSync,
     weights: initWeights,
+    editW: null,
     expire_at: rawExpStr,
     sub_grant_day: sub.grant_day != null ? String(sub.grant_day) : "",
     sub_monthly_cu: sub.monthly_cu != null ? String(sub.monthly_cu) : "",
@@ -5011,6 +5581,13 @@ function colabWeightSec(st, p, owner, isOwner, canEditWeights) {
     const col = poolMemColor(r.user, idx);
     const pct = totW > 0 ? Math.round(100 * r.weight / totW) : 0;
     const roleTag = r.isOwner ? `<span class="badge b-mute tag-sm">${esc(t("colab.role_owner"))}</span>` : "";
+    const low = r.user.toLowerCase();
+    const editing = st.form?.editW?.user === low;
+    const dnTo = wStep(r.weight, -1), upTo = wStep(r.weight, 1);
+    const mid = editing
+      ? `<input type="text" inputmode="decimal" class="num win" data-cedwin="${esc(r.user)}" value="${esc(st.form.editW.val)}" aria-label="${esc(t("colab.w_input_aria", {user: r.user}))}" autocomplete="off">`
+      : `<button type="button" class="num wval" data-ced="pwe" data-u="${esc(r.user)}" aria-label="${esc(t("colab.w_edit_aria", {user: r.user}))}"${wDis} ${tip(t("member.sh_weight_edit_tip"))}>×${wtxt(r.weight)}</button>`;
+    const cap = `<span class="flag wcap pw-cap"><button type="button" class="btn wb" data-ced="pwd" data-u="${esc(r.user)}" aria-label="${esc(t("colab.w_step_down"))}"${!LIVE || !canEditWeights || st.busy || dnTo == null ? " disabled" : ""} ${tip(dnTo == null ? t("colab.w_step_min") : t("member.sh_weight_to", {what: t("colab.w_step_down"), to: wtxt(dnTo)}))}>−</button>${mid}<button type="button" class="btn wb" data-ced="pwu" data-u="${esc(r.user)}" aria-label="${esc(t("colab.w_step_up"))}"${!LIVE || !canEditWeights || st.busy || upTo == null ? " disabled" : ""} ${tip(upTo == null ? t("colab.w_step_max") : t("member.sh_weight_to", {what: t("colab.w_step_up"), to: wtxt(upTo)}))}>+</button></span>`;
     return `<div class="colab-w-row">
       <div class="colab-w-who">
         <span class="colab-w-nm"><i class="dot" style="background:${col}"></i><b>${esc(r.user)}</b>${roleTag}</span>
@@ -5018,7 +5595,7 @@ function colabWeightSec(st, p, owner, isOwner, canEditWeights) {
       </div>
       <div class="colab-w-ctl">
         <span class="colab-w-pct sm mut num" data-cedw-pct="${esc(r.user)}">${pct}%</span>
-        <input class="ain colab-w-in num" type="number" min="0.001" max="1000" step="any" data-cedw="${esc(r.user)}" value="${esc(r.raw)}" placeholder="1" aria-label="${esc(t("colab.w_input_aria", {user: r.user}))}"${wDis}>
+        ${cap}
       </div>
     </div>`;
   }).join("");
@@ -5174,6 +5751,7 @@ function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
       ? `<span class="colab-mem-email mono sm">${esc(m.google_email)}</span>`
       : (isOwnRow ? "" : `<span class="sm mut">${esc(t("colab.mem_no_email"))}</span>`);
     let shareHtml = "";
+    let pubShareHtml = "";
     let retryBtn = "";
     if (!isOwnRow && m.drive_share) {
       const dm = colabDriveShareMeta(m.drive_share);
@@ -5182,6 +5760,10 @@ function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
       if (isOwner && dm.canRetry) {
         retryBtn = `<button type="button" class="btn mini-btn" data-ced="retry-share" data-u="${esc(u)}"${!canWrite || rowBusy ? " disabled" : ""}>${esc(rowBusy ? t("colab.mem_processing") : t("colab.mem_retry_share"))}</button>`;
       }
+    }
+    if (!isOwnRow && m.public_share) {
+      const pm = colabDriveShareMeta(m.public_share);
+      pubShareHtml = `<span class="badge b-${pm.level} tag-sm" data-colab-pub-share="${esc(u)}"${pm.reason || pm.text ? ` ${tip(pm.reason || pm.text)}` : ""}>${esc(t("colab.mem_pub_share_pfx", {badge: pm.badge}))}</span>`;
     }
     const rmBtn = !isOwnRow && isOwner
       ? colabConfirmBtn(
@@ -5194,7 +5776,7 @@ function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
       : "";
     return `<div class="colab-mem-row" data-colab-active-member="${esc(u)}">
       <div class="colab-mem-info">
-        <div class="colab-mem-top"><b>${esc(u)}</b>${isOwnRow ? `<span class="badge b-mute tag-sm">${esc(t("colab.role_owner"))}</span>` : ""}${emailTxt}${shareHtml}</div>
+        <div class="colab-mem-top"><b>${esc(u)}</b>${isOwnRow ? `<span class="badge b-mute tag-sm">${esc(t("colab.role_owner"))}</span>` : ""}${emailTxt}${shareHtml}${pubShareHtml}</div>
       </div>
       ${retryBtn || rmBtn ? `<div class="colab-mem-acts">${retryBtn}${rmBtn}</div>` : ""}
     </div>`;
@@ -5439,8 +6021,10 @@ function colabEditDrawer(pid, section = "") {
       <ol class="colab-manual-ol sm">${steps.map(s => `<li><code>${esc(s.cmd)}</code> <span class="mut">${esc(s.note)}</span></li>`).join("")}</ol>
     </div>`;
   })() : "";
+  const provDiag = colabProviderDiagHtml(st.hostView?.provider || p?.provider_info, st.hostView?.grab || null, now, isOwner);
   const provSec = isOwner ? `<section class="card" data-colab-prov-sec="1"><div class="chd wrap"><b>${esc(t("colab.ed_prov_title"))}</b>${helpTip("colab_guard")}<span class="badge ${provBadgeCls}">${esc(provMeta.label)}</span>${provDriveMeta.known ? `<span class="badge b-${provDriveMeta.level} tag-sm">${esc(provDriveMeta.badge)}</span>` : ""}</div>
     <div class="sm mut">${esc(t("colab.ed_prov_desc"))}</div>
+    ${provDiag}
     ${provDriveMeta.known ? `<div class="sm ${provDriveMeta.ready ? "mut" : "colab-exp-warn"}" style="margin-top:4px">${esc(provDriveMeta.label)}</div>` : ""}
     ${provMeta.sessionHint ? `<div class="sm mut">${esc(provMeta.sessionHint)}</div>` : ""}
     ${provMeta.upgradeHint ? `<div class="rn-state sm colab-supply-hint">${esc(provMeta.upgradeHint)}</div>` : ""}
@@ -5504,17 +6088,52 @@ function colabEditInput(el) {
   }
 }
 /**
- * 成员权重输入处理：input 时仅更新草稿与实时占比、份额条图例、均分徽标及恢复均分按钮（不重绘防失焦），change 时完整同步。
+ * 供给端元信息与连续报错/限流轻量诊断行（仅池主看主机/系统/版本，无报错时保持安静不喧宾夺主）。
+ * @param {any} prov
+ * @param {any} grab
+ * @param {number} now
+ * @param {boolean} isOwner
+ */
+function colabProviderDiagHtml(prov, grab, now, isOwner) {
+  const parts = [];
+  if (isOwner && prov && typeof prov === "object") {
+    if (prov.host_label) parts.push(esc(t("colab.prov_diag_host", {host: prov.host_label})));
+    if (prov.os) parts.push(esc(String(prov.os)));
+    if (prov.version) parts.push(esc(t("colab.prov_diag_ver", {ver: prov.version})));
+    if (typeof prov.age_s === "number" && Number.isFinite(prov.age_s) && prov.age_s >= 0) {
+      parts.push(esc(t("colab.prov_diag_hb", {age: dur(Math.round(prov.age_s))})));
+    }
+    if (typeof prov.last_reconciled_at === "number" && Number.isFinite(prov.last_reconciled_at) && prov.last_reconciled_at > 0) {
+      parts.push(esc(t("colab.prov_diag_rec", {ts: tsNear(prov.last_reconciled_at)})));
+    }
+  }
+  const lcTs = typeof grab?.last_check === "number" ? grab.last_check : (typeof grab?.last_check?.at === "number" ? grab.last_check.at : null);
+  if (lcTs && Number.isFinite(lcTs) && lcTs > 0 && lcTs <= now + 86400) {
+    parts.push(esc(t("colab.prov_diag_check", {ts: tsNear(lcTs)})));
+  }
+  const errN = Number(grab?.error_streak || 0);
+  const rlN = Number(grab?.rate_limit_streak || 0);
+  const badges = [];
+  if (errN > 0) badges.push(`<span class="badge b-bad tag-sm num">${esc(t("colab.prov_diag_err", {n: errN}))}</span>`);
+  if (rlN > 0) badges.push(`<span class="badge b-warn tag-sm num">${esc(t("colab.prov_diag_rl", {n: rlN}))}</span>`);
+  if (!parts.length && !badges.length) return "";
+  return `<div class="colab-prov-diag sm mut num" data-colab-prov-diag="1">${parts.length ? `<span>${parts.join(" · ")}</span>` : ""}${badges.join("")}</div>`;
+}
+
+/**
+ * 成员权重输入处理：input 时仅更新草稿与实时占比、份额条图例、均分徽标及恢复均分按钮（不重绘防失焦）。
  * @param {HTMLInputElement} el
  * @param {boolean} [rerender]
  */
 function colabEditWeightInput(el, rerender = false) {
   if (!CED || CED.busy) return;
-  const user = el.dataset.cedw;
+  const user = el.dataset.cedwin || el.dataset.cedw;
   if (!user) return;
   CED.err = null;
+  const low = user.toLowerCase();
+  if (CED.form.editW?.user === low) CED.form.editW.val = el.value;
   if (!CED.form.weights || typeof CED.form.weights !== "object") CED.form.weights = {};
-  CED.form.weights[user.toLowerCase()] = el.value;
+  CED.form.weights[low] = el.value;
   if (rerender) {
     render(false);
     return;
@@ -5539,6 +6158,32 @@ function colabEditWeightInput(el, rerender = false) {
     resetEl.disabled = !LIVE || CED.busy || !anyCustom;
     resetEl.setAttribute("data-tip", anyCustom ? t("colab.w_reset_tip_on") : t("colab.w_reset_tip_off"));
   }
+}
+function colabWeightCancel() {
+  if (!CED?.form?.editW) return;
+  CED.form.editW = null;
+  render(false);
+}
+/** @param {string} user @param {string} raw */
+function colabWeightCommit(user, raw) {
+  const low = String(user || "").toLowerCase();
+  if (!CED?.form?.editW || CED.form.editW.user !== low) return;
+  CED.form.editW = null;
+  const s = String(raw ?? "").trim().replace(/^[×xX]\s*/, "");
+  if (!s) return render(false);
+  const v = Number(s);
+  if (!Number.isFinite(v) || v <= 0 || v > 1000) {
+    CED.err = t("colab.w_err_range_short");
+    return render(false);
+  }
+  const rounded = +(v.toFixed(3));
+  if (rounded <= 0) {
+    CED.err = t("colab.w_err_round", {m: user});
+    return render(false);
+  }
+  CED.err = null;
+  CED.form.weights[low] = String(rounded);
+  render(false);
 }
 /**
  * 邀请成员选择器交互：仅更新 CED.inviteDraft（严禁写入正式成员或权重表）。
@@ -5784,6 +6429,28 @@ async function colabEditAct(act, d = {}) {
     f.sub_monthly_cu = String(d.cu);
     return render(false);
   }
+  if (act === "pwe" && d.u) {
+    if (!LIVE || !canEditW) return;
+    const low = String(d.u).toLowerCase();
+    const curRaw = Number(f.weights?.[low] ?? 1);
+    const cur = Number.isFinite(curRaw) && curRaw > 0 ? curRaw : 1;
+    f.editW = {user: low, val: wtxt(cur)};
+    render(false);
+    const escU = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(d.u) : d.u;
+    const inp = /** @type {HTMLInputElement | null} */ (document.querySelector?.(`input[data-cedwin="${escU}"]`) || null);
+    if (inp) { inp.focus?.(); inp.select?.(); }
+    return;
+  }
+  if ((act === "pwd" || act === "pwu") && d.u) {
+    if (!LIVE || !canEditW) return;
+    const low = String(d.u).toLowerCase();
+    const curRaw = Number(f.weights?.[low] ?? 1);
+    const cur = Number.isFinite(curRaw) && curRaw > 0 ? curRaw : 1;
+    f.editW = null;
+    const to = wStep(cur, act === "pwd" ? -1 : 1);
+    if (to != null) f.weights[low] = String(to);
+    return render(false);
+  }
   if (act === "w-reset") {
     if (!LIVE || !canEditW) return;
     const owner = st.owner || st.pid.replace(/^colab:/, "");
@@ -5791,6 +6458,7 @@ async function colabEditAct(act, d = {}) {
     /** @type {Record<string, string>} */
     const nextW = {};
     for (const m of members) nextW[m.toLowerCase()] = "1";
+    f.editW = null;
     f.weights = nextW;
     return render(false);
   }
@@ -6446,9 +7114,13 @@ function colabGrabDrawer(pid) {
     </div>`;
   }).join("") : `<div class="sm mut">${esc(t("colab.gd_hist_empty"))}</div>`;
 
+  const grabProvDiag = colabProviderDiagHtml(provObj || pSnap?.provider_info, grab, now, isOwner);
+  const grabProvSec = grabProvDiag
+    ? `<section class="card"><div class="chd wrap"><b>${esc(t("colab.gd_prov_title"))}</b></div>${grabProvDiag}</section>`
+    : "";
   if (LIVE) setTimeout(colabGrabClockSync, 0);
   return dHead(`<span class="fav">${icon("zap")}</span>`, esc(t("colab.gd_title", {pid})), esc(t("colab.gd_subtitle")), "", helpTip("colab_queue_grab"))
-    + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${st.note ? `<div class="rn-state">${esc(st.note)}</div>` : ""}${supplyBanner}${frozenBar}${cfgSec}<section class="card"><div class="chd"><b>${esc(t("colab.gd_tasks_title"))}</b></div>${rows}</section><section class="card"><div class="chd"><b>${esc(t("colab.gd_hist_title"))}</b></div><div class="colab-grab-hist">${histHtml}</div></section></div>`
+    + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${st.note ? `<div class="rn-state">${esc(st.note)}</div>` : ""}${supplyBanner}${frozenBar}${grabProvSec}${cfgSec}<section class="card"><div class="chd"><b>${esc(t("colab.gd_tasks_title"))}</b></div>${rows}</section><section class="card"><div class="chd"><b>${esc(t("colab.gd_hist_title"))}</b></div><div class="colab-grab-hist">${histHtml}</div></section></div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
 }
 
@@ -6494,6 +7166,19 @@ async function colabPoolAct(act, d = {}) {
   if (act === "racks-tab" && d.cpid) {
     COLAB_RACKS_TAB[String(d.cpid)] = d.tab === "history" ? "history" : "live";
     render(false);
+    return;
+  }
+  if (act === "cu-win" && d.cpid && d.win) {
+    if (["24h", "7d", "30d", "all"].includes(d.win)) {
+      loadColabLedger(String(d.cpid), {win: /** @type {"24h" | "7d" | "30d" | "all"} */ (d.win), limit: COLAB_LEDGER_PAGE});
+    }
+    return;
+  }
+  if (act === "cu-more" && d.cpid) {
+    const pid = String(d.cpid);
+    const cur = colabLedgerState(pid);
+    const nextLim = cur.loaded ? Math.min(COLAB_LEDGER_MAX, cur.limit + COLAB_LEDGER_PAGE) : 100;
+    loadColabLedger(pid, {win: cur.win, limit: nextLim});
     return;
   }
   if (act === "guide-role") {
