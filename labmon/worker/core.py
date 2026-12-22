@@ -200,7 +200,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.durk, self.durk_v = {}, None                     # (项目, 任务, 清单估时, tag, 清单 root, queue, 在跑同类的总长, 水印视图, 同卡任务数 k) → (索引编号, 用到的组, 版本, duration 的结果)（dur_k）
         self.durs_dep = (set(), set())                        # 上一次 queue_durs 用到的历史组（duration 的、estimate 的）：缓存键按它们的版本（#612）
         self.qest = {}                        # 队列 key → {任务: 资源估计（estimate）}（queue_durs 与预计时长一起算）
-        self.plan, self.plan_key = {"t": 0, "lanes": []}, None   # 推演结果（forecast）与算它时的输入
+        self.plan, self.plan_key, self._plan_anchors = {"t": 0, "lanes": []}, None, None   # 推演结果（forecast）、缓存键与防抖锚点
         self.starts = {}                      # (请求 key, 任务) → 推演里预计何时开始（forecast 算，写进等待列表）
         self.ends = {}                        # (项目, 任务) → 预计结束（forecast 汇的，依赖查它，见 dep_end）
         self.dep_idx, self.dead = {}, set()   # 各任务的状态 {(项目, 任务): pending|done|failed|stale}（dep_state）、其中可触发 afterany 的失败集
