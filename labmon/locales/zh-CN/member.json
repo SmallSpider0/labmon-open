@@ -371,7 +371,7 @@
   "home_kpi_quota_tip_has": "竞争保底约 {floor} 卡，当前在用 {used} 卡",
   "home_kpi_quota_tip_wait": "份额数据待刷新",
   "home_kpi_quota_tip_miss": "（另有 {n} 个池份额待刷新）",
-  "home_kpi_quota_tip_tail": "，池闲可突发用满 {total} 卡{lease}\n点击查看配额明细",
+  "home_kpi_quota_tip_tail": "，池闲可突发用满 {total} 卡{lease}\n仅计各池主机，按显存占比折算（独占记 1 卡），不含借用机\n点击查看配额明细",
   "home_kpi_quota_tip_lease": "\n另有 {n} 台本人带租期主机",
   "home_kpi_my_alerts_ok": "可用主机与项目均正常",
   "home_kpi_my_alerts_tip_on": "当前有 {n} 条与你相关的告警\n点击查看明细",

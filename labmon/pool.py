@@ -30,7 +30,7 @@ from .records import tell
 from .state import load_json, read_rows_since, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP, ovr_text
 from .worker.keepalive import ka_card_stuck, ka_reclaim_vram
-from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, admission_info, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, renew_resume, same_list, shared_wait_tier, target_pause_hit, wait_state, waiting_gpu_n  # noqa: F401
+from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, admission_info, consumes, gpu_shares, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, renew_resume, same_list, shared_wait_tier, target_pause_hit, wait_state, waiting_gpu_n  # noqa: F401
 
 if TYPE_CHECKING:
     _GpuSegment = tuple[float, float, str, float]  # 起止秒、成员键、等效卡数
@@ -1884,7 +1884,7 @@ def _norm_weight_num(w: float) -> int | float:
 
 
 def _alloc_rounded_gpus(raw_map: dict[str, float], *, decimals: int = 2) -> dict[str, float]:
-    """按最大余额法分配已封顶的占卡合计，实时份额保留两位，历史曲线保留一位。"""
+    """按最大余额法将各成员原始占卡舍入至指定小数位（实时份额两位、历史曲线一位），保持总和等于真实 raw 合计且不放大未满卡。"""
     scale = 10 ** decimals
     tot_units = round(math.fsum(max(0.0, v) for v in raw_map.values()) * scale)
     floors: dict[str, int] = {}
@@ -2060,7 +2060,7 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
     """按单池在线主机 running 与本池去重排队列表 raw_items 聚合每位成员的实时统计（唯一实现，#1120/#1151）：
     返回 (user_stats, active_w, total_w, contended, crank_n, hl_h)。
     - 复用 fleet.account_person / legacy_person / share_key / scope_gpu_active_projects / fair_rank_state，确保人员归属、配色键、单池 GPU 活跃竞争者、竞争态与顺位与 overview.sched_view 1:1 同源；
-    - 严格限定单池在线主机物理卡 UUID 集合，过滤失效 UUID 与占位任务（U.job_is_hold），同卡多人分摊经最大余额法保总量守恒。"""
+    - 占卡统一复用 worker.pure.gpu_shares：优先汇总同池在线主机 status.running[].cards，缺 cards 字段的老快照过滤失效 UUID 后回退调用 gpu_shares（缺显存容量时自动等分），跳过 hold/ext/sus_on/vrel，经 _alloc_rounded_gpus 按真实合计舍入两位小数（不放大未满卡）。"""
     from . import fleet as F
 
     pid = pcfg.get("id")  # 独立机的 share 不带池 ID，严格匹配 None。
@@ -2175,34 +2175,51 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
     for st in pool_sts:
         info_obj = st.get("info")
         gs_obj = info_obj.get("gpus") if isinstance(info_obj, dict) else None
-        gs = gs_obj if isinstance(gs_obj, list) else []
-        all_uuids = [str(g["uuid"]) for g in gs if isinstance(g, dict) and g.get("uuid") is not None]
+        gs = [g for g in (gs_obj if isinstance(gs_obj, list) else ()) if isinstance(g, dict) and g.get("uuid") is not None]
+        all_uuids = [str(g["uuid"]) for g in gs]
         valid_uuids = set(all_uuids)
-        card_users: dict[str, set[str]] = {}
         runs_obj = st.get("running")
+        host_runs: list[tuple[dict, tuple[str, str, str, bool] | None]] = []
         for j in (runs_obj if isinstance(runs_obj, list) else ()):
             if not isinstance(j, dict) or U.job_is_hold(j):
                 continue
             proj = j.get("project")
             info = _proj_member_info(proj)
+            if info is not None:
+                _count_job(info, str(proj), "running")
+            host_runs.append((j, info))
+        if not host_runs:
+            continue
+        need_fb = any(
+            info is not None and ((c := _num_or_none(j.get("cards"))) is None or c < 0.0)
+            for j, info in host_runs
+        )
+        fb_shares: dict[int, float] = {}
+        if need_fb:
+            fb_jobs: list[dict] = []
+            fb_ids: list[int] = []
+            for j, _ in host_runs:
+                fb_ids.append(id(j))
+                u_clean = j["use"] if isinstance(j.get("use"), dict) else {}
+                if j.get("excl") == "host" and all_uuids:
+                    fb_jobs.append({**j, "use": u_clean})
+                else:
+                    jg_obj = j.get("gpus")
+                    jg_list = jg_obj if isinstance(jg_obj, list) else []
+                    j_uuids = [str(u) for u in jg_list if u is not None and str(u) in valid_uuids]
+                    fb_jobs.append({**j, "gpus": j_uuids, "use": u_clean})
+            raw_fb = gpu_shares(fb_jobs, gs)
+            fb_shares = {orig_id: raw_fb.get(id(fj), 0.0) for orig_id, fj in zip(fb_ids, fb_jobs)}
+        for j, info in host_runs:
             if info is None:
                 continue
-            _count_job(info, str(proj), "running")
-            if j.get("excl") == "host" and all_uuids:
-                j_uuids = all_uuids
-            else:
-                jg_obj = j.get("gpus")
-                jg_list = jg_obj if isinstance(jg_obj, list) else []
-                j_uuids = [str(u) for u in jg_list if u is not None and str(u) in valid_uuids]
-            if j_uuids:
-                for uu in j_uuids:
-                    card_users.setdefault(uu, set()).add(info[0])
-        for u_set in card_users.values():
-            if not u_set:
+            u_obj = j.get("use")
+            if j.get("ext") or (u_obj.get("sus_on") if isinstance(u_obj, dict) else None) or j.get("vrel"):
                 continue
-            share_g = 1.0 / len(u_set)
-            for u in u_set:
-                raw_gpus[u] = raw_gpus.get(u, 0.0) + share_g
+            raw_c = _num_or_none(j.get("cards"))
+            share_g = raw_c if raw_c is not None and raw_c >= 0.0 else fb_shares.get(id(j), 0.0)
+            if share_g > 0.0:
+                raw_gpus[info[0]] = raw_gpus.get(info[0], 0.0) + share_g
 
     for item in raw_items:
         if not isinstance(item, dict) or U.job_is_hold(item):
