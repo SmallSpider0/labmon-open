@@ -128,13 +128,13 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
   2. **事实核实**：总控先在看板「记录 → 问题报告」或经接口 `/records.json?cat=report`（可带 `q=<编号>`，用管理员账号的 `client.token`，不用 `admin.token`；项目只读命令 `labmon records` 不含问题报告）取脱敏必要上下文，分诊子代理只读查相关代码与文档，核验前提与现象是否成立、是否已修复。
   3. **范围门槛裁决**：逐条对照「沟通与主动推进」的范围门槛与效率优先红线（labmon 只负责算力调度、监控、告警与权限；不接代码同步、环境管理、源码快照/哈希、版本服务或池内实验依赖编排）。
   4. **五态裁决输出**：
-     - `ACCEPT_AUTO`：确认属实 bug、第 1 档文档纠错或明确范围内的低风险小修 → 总控脱敏开单（必要时打 `from-experiment` 标签）并按[`AGENTS.md`「怎么开发」](../AGENTS.md#怎么开发)自动派工推进；
-     - `ACCEPT_NEED_APPROVAL`：有价值但属第 3–4 档新功能、新配置、改已有用法或边界灰度项 → 不自动开工，脱敏整理摘要/建单后等维护者拍板；
+     - `ACCEPT_AUTO`：确认属实的 bug、使用摩擦、文档/文案纠错，以及不含[「必须等」](#事先同意的事与要等维护者的事)项的第 1–3 档改进（如新增非破坏性可选参数、补明提示、体验优化等可“按推荐先做”项）→ 总控脱敏开单（必要时打 `from-experiment` 标签）、登记看板回执 `accepted --issue N`，直接按[`AGENTS.md`「怎么开发」](../AGENTS.md#怎么开发)与推荐方案自动派工推进（PR 正文列出“按推荐先做的决定”，合并部署后统一汇报），不再停等维护者逐项拍板；
+     - `ACCEPT_NEED_APPROVAL`：仅限包含[「必须等」](#事先同意的事与要等维护者的事)项的报告（改变/破坏维护者既有用法、新增需维护者手配的配置、真平台/借卡/超例外动他人机/删生产数据/权限安全边界、第 4 档重大方向或页面大改版取舍）→ 不自动开工，脱敏整理摘要/建单后等维护者拍板；
      - `DUPLICATE`：与已有 Issue/PR 或近期已处理项重复 → 不建新单，有新证据时脱敏追加到原单；
      - `OUT_OF_SCOPE`（或 `WONTFIX`）：超出职责边界或已明确不做 → 不建公开单（外部 Issue 则礼貌说明边界后关闭），私有留痕并一行简报维护者；
      - `NEED_INFO`：现象模糊或缺少复现/关键证据 → 挂起待补充，不急于建单或派工。
   - 看板报告的分诊结果同时写两处（#657、#782）：看板处置回执给报告人看，`labmon report triage <编号…> <状态> [--issue N] [--note "一句话"]`（未指定令牌时自动查找 `client.toml` 同目录的 `reports.token`，一次可标多份；页面「记录 → 问题报告」的「处置」同效）；本地私有台账只留内部关联与理由，经 `python3 -I tools/issue_watch.py triage add` 写入 `$LABMON_STATE/issue_watch/triage.jsonl`（不入库、不公开）。五态对应的回执：
-    - `ACCEPT_AUTO` → `accepted`，`--issue` 写新开的公开单号；
+    - `ACCEPT_AUTO` → `accepted`，`--issue` 写新开的公开单号（随即自动派工推进）；
     - `ACCEPT_NEED_APPROVAL` → 已建单的写 `accepted` 带单号；只等拍板、还没建单的先不写（看板上仍是待处理），拍板后补；
     - `DUPLICATE` → `duplicate`，`--issue` 写原单号（原单修好时跟着推进）；
     - `OUT_OF_SCOPE` / `WONTFIX` → `out_of_scope` / `wontfix`；`NEED_INFO` → `need_info`，`--note` 写缺什么。
