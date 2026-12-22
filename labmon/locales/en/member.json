@@ -1792,6 +1792,8 @@
   "page_job_hold_guess": "rough estimate",
   "page_job_gpu_slot": "GPUs: {gpus}",
   "page_job_wait_after": "Waits for {list}",
+  "page_job_after_stale": "Forecast pending update: {list} ETA {eta} is later than planned start {start}",
+  "page_job_after_stale_tag": "Forecast stale",
   "page_job_deps": "Depends on {list}",
   "page_job_prog": "Progress {cur}/{tot}",
   "page_job_est": "Est {dur}",

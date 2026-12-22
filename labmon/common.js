@@ -2392,15 +2392,19 @@ function projectColorDot(color) {
   const safe = /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(c) || /^var\(--[a-z0-9-]+\)$/i.test(c) ? c : "";
   return safe ? `<span class="pcol-dot" style="background:${esc(safe)}" ${tip(t("common.pcol_tip"))} aria-hidden="true"></span>` : "";
 }
+// 任务条描边与多道净空常量（#1614）：SVG 居中描边上下各占 sw/2，多道几何间距需留足 >= max 描边 + 净空
+const TL_RUN_STROKE = 1.3;
+const TL_SELF_RUN_STROKE = 1.5;
+const TL_BAR_GAP = 3;
 // 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed / stopped；hold 占位任务画斜纹；other 为 true 时画无归属中性灰斜纹，为成员名字符串时自动取成员稳定色实色绘制；frac 运行中填色到哪；a 附加属性（class、提示）；self 为 true 时对正常态任务条施加本人轻量结构强调（左端满饱和 3px 实色竖杠 + 更清晰轮廓，不降他人透明度，#1255）
 function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {boolean | string} */ (false), self = false) {
   if (hold) return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" stroke="${st === "running" ? "var(--fg)" : "var(--muted)"}"
-    stroke-width="${st === "running" ? 1.3 : 1}" stroke-dasharray="${st === "queued" || st === "pool_plan" ? "3 2" : "none"}" ${a}/>`;
+    stroke-width="${st === "running" ? TL_RUN_STROKE : 1}" stroke-dasharray="${st === "queued" || st === "pool_plan" ? "3 2" : "none"}" ${a}/>`;
   if (other === true) {
     if (st === "running") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".10"/>
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)"/>
       <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="url(#hatch-run)"/>
-      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--fg)" stroke-opacity=".72" stroke-width="1.3" ${a}/>`;
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--fg)" stroke-opacity=".72" stroke-width="${TL_RUN_STROKE}" ${a}/>`;
     if (st === "queued" || st === "pool_plan") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".06"/>
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" fill-opacity=".78" stroke="var(--muted)" stroke-opacity=".75" stroke-width="1" stroke-dasharray="3 2" ${a}/>`;
     return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".16"/>
@@ -2427,7 +2431,7 @@ function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {bo
   const selfGap = sw >= 2.5 && w >= 6 ? `<rect class="tl-self-gap" x="${x + sw}" y="${y + 1}" width="1" height="${Math.max(1, h - 2)}" fill="var(--card)" fill-opacity=".68" style="pointer-events:none"/>` : "";
   if (st === "running") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${self ? ".34" : ".28"}"/>
     <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="${c}"/>${selfBar}${selfGap}
-    <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--fg)" stroke-width="${self ? 1.5 : 1.3}" ${a}/>`;
+    <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--fg)" stroke-width="${self ? TL_SELF_RUN_STROKE : TL_RUN_STROKE}" ${a}/>`;
   if (st === "pool_plan") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${self ? ".22" : ".14"}" stroke="${c}" stroke-opacity="${self ? ".95" : ".8"}"${self ? ` stroke-width="1.2"` : ""} stroke-dasharray="3 2" ${a}/>${selfBar}`;
   if (st === "queued") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${self ? 0.28 : 0.2}" stroke="${c}" stroke-opacity="${self ? ".9" : ".55"}"${self ? ` stroke-width="1.2"` : ""} ${a}/>${selfBar}`;
   return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="0.85"${self ? ` stroke="var(--fg)" stroke-opacity=".45" stroke-width="1.1"` : ""} ${a}/>${selfBar}${selfGap}`;
@@ -2880,19 +2884,19 @@ function tlPack(items) {
   return Math.max(1, ends.length);
 }
 // 单行道数与行高布局（#178）：totalN 是全量分道数；cap 是该行上限（不超过整行高度 maxH 按 minStep 放得下的道数）。
-// 1..hi 道用舒适步长（base + step*(n-1)，封顶 softH）；超 hi 道压细到 minStep（如 8px），总高封顶 maxH。totalN > cap 时 over=true，多出来的在最后一道经 tlOverflow 聚合，不叠在同一位置
-const OCC_CARD_LAY = {base: 15, step: 10, hi: 3, softH: 32, maxH: 44, pad: 2, minStep: 7, cap: 6};
-const OCC_OTHER_LAY = {base: 16, step: 10, hi: 4, softH: 44, maxH: 52, pad: 2, minStep: 8, cap: 6};
+// 1..hi 道用舒适步长（base + step*(n-1)，封顶 softH）；超 hi 道压细到 minStep（如 9px/12px），总高封顶 maxH。totalN > cap 时 over=true，多出来的在最后一道经 tlOverflow 聚合，不叠在同一位置
+const OCC_CARD_LAY = {base: 15, step: 11, hi: 3, softH: 37, maxH: 56, pad: 2, minStep: 9, cap: 6, barGap: TL_BAR_GAP};
+const OCC_OTHER_LAY = {base: 16, step: 11, hi: 4, softH: 49, maxH: 56, pad: 2, minStep: 9, cap: 6, barGap: TL_BAR_GAP};
 function tlRowLayout(totalN, o) {
   const pad = o.pad ?? 4, ms = o.minStep || 8, hi = o.hi || 4;
   const cap = Math.max(1, Math.min(o.cap || 6, Math.floor((o.maxH - pad) / ms)));
   const n = Math.max(1, Math.min(totalN || 1, cap)), over = cap >= 2 && totalN > cap;
   const soft = o.softH ?? (o.base + o.step * (hi - 1));
   const h = n <= hi ? Math.min(soft, o.base + o.step * (n - 1)) : Math.min(o.maxH, Math.max(soft, pad + ms * n));
-  return {n, total: Math.max(1, totalN || 1), cap, over, h, pad};
+  return {n, total: Math.max(1, totalN || 1), cap, over, h, pad, barGap: o.barGap};
 }
-// 溢出到最后一道（k >= cap - 1）的可见条按像素区间合并成互不相交的簇：单条照常画，多条合成「+N 个」聚合条（tlMoreBar），任何时候不重叠（#178）
-function tlOverflow(items, c, gap = 1) {
+// 同轨像素碰撞聚合（#178、#1614）：按当前缩放把可见条转成像素盒 [xa, xe]，间距小于 minGap 的合并成「+N 个」聚合条（tlMoreBar），缩放放大后自动展开独立任务
+function tlOverflow(items, c, gap = 1, minGap = gap) {
   const xs = items.map(x => {
     const xa = c.cl(x.t0), xe = Math.max(xa + 1.5, c.cl(occEnd(x)) - gap);
     return {x, xa, xe};
@@ -2900,7 +2904,7 @@ function tlOverflow(items, c, gap = 1) {
   const cs = [];
   for (const it of xs) {
     const m = cs[cs.length - 1];
-    if (m && it.xa < m.xe + 1) { m.xe = Math.max(m.xe, it.xe); m.items.push(it.x); }
+    if (m && it.xa < m.xe + minGap - 1e-3) { m.xe = Math.max(m.xe, it.xe); m.items.push(it.x); }
     else cs.push({xa: it.xa, xe: it.xe, items: [it.x]});
   }
   return cs;
@@ -3126,22 +3130,30 @@ const occItems = (c, pre = "", selfCol = null) => [
   ["occ_stop", t("common.occ_leg_stop", {pre}), tlSw(jobBar("stopped", false, 0, 1, 22, 10, "var(--warn)"))]];
 function occBars(items, y, h, c, o) {
   const lay = o.layout || {n: Math.max(1, ...items.map(x => (x.k || 0) + 1)), over: false};
-  const pad = lay.pad ?? 4, th = (h - pad) / lay.n, bh = Math.max(4, th - 1), now = TL.cfg.now();
+  const pad = lay.pad ?? 4, th = (h - pad) / lay.n;
+  const gap = lay.n > 1 ? (lay.barGap ?? TL_BAR_GAP) : 1;
+  const bh = Math.max(4, th - gap), now = TL.cfg.now();
   const hasSelf = typeof o.isSelf === "function", hasFocus = typeof o.focusKey === "function";
   const activeFocus = o.activeFocus || null;
+  const occSeen = x => {
+    const endT = occEnd(x, now), isPoolPlan = x.st === "plan" && !!x.pool_plan;
+    const isOther = !!(x.other || !x.p), anonHatch = isOther && !otherPersonName(x);
+    const isSelf = !anonHatch && hasSelf && !!o.isSelf(x);
+    if (c.vwin(x.t0, endT)) {
+      c.seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + x.st);
+      if (isSelf) c.seen.add("occ_self");
+    }
+  };
   const drawOne = (x, k) => {
     const endT = occEnd(x, now);
-    const xa = c.cl(x.t0), w = Math.max(1.5, c.cl(endT) - xa - 1), yy = y + pad / 2 + k * th;
+    const xa = c.cl(x.t0), w = Math.max(1.5, c.cl(endT) - xa - 1), yy = y + pad / 2 + k * th + gap / 2;
     const isPoolPlan = x.st === "plan" && !!x.pool_plan;
     const isOther = !!(x.other || !x.p);
     const otherPerson = isOther ? otherPersonName(x) : "";
     const anonHatch = isOther && !otherPerson;
     const isSelf = !anonHatch && hasSelf && !!o.isSelf(x);
     const st = isPoolPlan ? "pool_plan" : (OCC_BAR[x.st] || "done");
-    if (c.vwin(x.t0, endT)) {
-      c.seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + x.st);
-      if (isSelf) c.seen.add("occ_self");
-    }
+    occSeen(x);
     const barCol = x.st === "failed" ? "var(--bad)" : x.st === "stop" ? "var(--warn)"
       : isOther ? (otherPerson ? personColor(otherPerson) : "var(--muted)") : o.color(x.p);
     let r = jobBar(st, false, xa, yy, w, bh, barCol,
@@ -3160,17 +3172,20 @@ function occBars(items, y, h, c, o) {
     return `<g class="${cls}" data-tlk="${esc(fk)}">${r}</g>`;
   };
   let s = "";
-  const over = [];
+  const byLane = new Map();
   for (const x of items) {
     if (!c.win(x.t0, occEnd(x, now))) continue;
-    if (lay.over && x.k >= lay.n - 1) over.push(x);
-    else s += drawOne(x, x.k || 0);
+    const k = lay.over && x.k >= lay.n - 1 ? lay.n - 1 : (x.k || 0);
+    let list = byLane.get(k);
+    if (!list) byLane.set(k, list = []);
+    list.push(x);
   }
-  if (over.length) {
-    const yy = y + pad / 2 + (lay.n - 1) * th;
-    for (const m of tlOverflow(over, c, 1)) {
-      if (m.items.length === 1) s += drawOne(m.items[0], lay.n - 1);
+  for (const [k, laneItems] of byLane) {
+    const yy = y + pad / 2 + k * th + gap / 2;
+    for (const m of tlOverflow(laneItems, c, 1)) {
+      if (m.items.length === 1) s += drawOne(m.items[0], k);
       else {
+        for (const x of m.items) occSeen(x);
         const mb = tlMoreBar(m.xa, yy, Math.max(1.5, m.xe - m.xa), bh,
           m.items.map(x => t("common.occ_more_item", {pre: o.pre ? o.pre(x) : x.p ? x.p + " " : "", lbl: o.label(x), st: occState(x), t0: tsHM(x.t0), t1: typeof x.t1 === "number" && Number.isFinite(x.t1) ? tsHM(x.t1) : t("common.occ_now")})));
         if (hasFocus) {

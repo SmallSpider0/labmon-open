@@ -176,29 +176,49 @@ module.exports = function register(ctx) {
     const tl = el(A, "tlbox").innerHTML; clean(tl, "窄屏时间线"); has(tl, 'viewBox="0 0 343 ');
     const f = fitOf(A, DEND); ok(f.w <= 2 * H && near(f.now, 1 / 3), JSON.stringify(f));
   });
-  t("timeline", "#178 并行车道 par=10 重叠 7 层不重叠、超 4 道压细不写字；超上限最后一道合成「+N 个」聚合条", () => {
+  t("timeline", "#178/#1614 并行车道 7 道留足描边净空、par=6 诚实分 8 道、超 10 道最后一道合成「+N 个」聚合条", () => {
     const A = pjCtx(J("project_par10.json"), EVN);
     run(A, `TL.v = {a: ${-2 * H}, b: ${2 * H}}; drawTimeline()`);
     const tl = el(A, "tlbox").innerHTML; clean(tl, "par10 时间线");
-    // 提取 p10_r0..r6 的主矩形（class="j"）的 y 与 height，验证 7 层互不重叠且无条内文字
-    const rects = id => {
-      const m = tl.match(new RegExp(`<g class="jg[^"]*" data-j="${id}">([\\s\\S]*?)</g>`));
+    // 提取 p10_r0..r6 的主矩形（class="j"）的 y 与 height，验证 7 层步长 >= 12px、条高 >= 9px、扣 1.3px 运行描边净空 >= 1.5px 且无条内文字
+    const rects = (html, id) => {
+      const m = html.match(new RegExp(`<g class="jg[^"]*" data-j="${id}">([\\s\\S]*?)</g>`));
       ok(m, "缺少任务条 " + id);
       const r = m[1].match(/<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"[^>]*class="j"/);
       ok(r, "缺少主矩形 " + id);
       return {x: +r[1], y: +r[2], w: +r[3], h: +r[4], hasText: m[1].includes("<text ")};
     };
-    const rs = Array.from({length: 7}, (_, i) => rects(`p10_r${i}`)).sort((a, b) => a.y - b.y);
-    for (let i = 1; i < rs.length; i++) ok(rs[i - 1].y + rs[i - 1].h <= rs[i].y + 0.01, `p10 第 ${i} 层与前一层重叠：${JSON.stringify(rs)}`);
+    const rs = Array.from({length: 7}, (_, i) => rects(tl, `p10_r${i}`)).sort((a, b) => a.y - b.y);
+    for (let i = 1; i < rs.length; i++) {
+      const step = rs[i].y - rs[i - 1].y, gap = rs[i].y - (rs[i - 1].y + rs[i - 1].h), clear = gap - 1.3;
+      ok(step >= 12 - 0.01 && rs[i].h >= 9 - 0.01 && clear >= 1.5 - 0.01,
+         `p10 第 ${i} 层净空不足：step=${step}, h=${rs[i].h}, gap=${gap}, clear=${clear}`);
+    }
     ok(rs.every(r => !r.hasText), "超过 4 道时条上不该写字：" + JSON.stringify(rs));
     const pk10 = run(A, 'parPack(D.lanes.find(x => x.id === "par/jobs/p10.txt"), rowJobs(D.lanes.find(x => x.id === "par/jobs/p10.txt"), "srv-a"))');
-    ok(pk10.n === 7 && pk10.h <= 86 && !pk10.over, "par=10 7 层应分 7 道且行高 <= 86：" + JSON.stringify(pk10));
-    // par=6 但重叠 8 层：前 5 道正常画，第 6 道合成 +3 个聚合条，悬停列明细
+    ok(pk10.n === 7 && pk10.h === 90 && !pk10.over, "par=10 7 层应分 7 道且行高 90px：" + JSON.stringify(pk10));
+    // par=6 但实际重叠 8 层：不再因 par 强行聚合，诚实分 8 道（行高 102px）
     const pk6 = run(A, 'parPack(D.lanes.find(x => x.id === "par/jobs/p6.txt"), rowJobs(D.lanes.find(x => x.id === "par/jobs/p6.txt"), "srv-a"))');
-    ok(pk6.n === 6 && pk6.over && pk6.h <= 86, "par=6 8 层应封顶 6 道并触发聚合：" + JSON.stringify(pk6));
-    has(tl, 'class="tl-more"', "缺少溢出聚合条");
-    has(tl, 'class="tl-more-bg"', "溢出聚合条 +N 个文字应配圆角底衬提升对比度（#760）");
-    has(tl, ">+3 个</text>", "聚合条应标 +3 个");
+    ok(pk6.n === 8 && pk6.h === 102 && !pk6.over, "par=6 实际 8 层重叠应诚实分 8 道且行高 102px：" + JSON.stringify(pk6));
+    const rs6 = Array.from({length: 8}, (_, i) => rects(tl, `p6_j${i}`)).sort((a, b) => a.y - b.y);
+    for (let i = 1; i < rs6.length; i++) ok(rs6[i].y - (rs6[i - 1].y + rs6[i - 1].h) - 1.3 >= 1.5 - 0.01, `p6 第 ${i} 层扣描边净空不足`);
+    // 超过 10 层上限（12 层重叠）：前 9 道正常画，第 10 道合成 +3 个聚合条，行高 126px
+    const N12 = J("project_par10.json");
+    N12.lanes.push({...N12.lanes[0], id: "par/jobs/p12.txt", label: "车道 5", root: "/data/me/proj-a/par", queue: "jobs/p12.txt",
+      alive: true, paused: null, held: null, waiting: null, stuck: null, par: 10, running_n: 10, total: 12, done: 0, failed: 0, unfinished: 12, eta_ts: NOW + 3600});
+    for (let i = 0; i < 12; i++) {
+      N12.jobs.push({id: `p12_j${i}`, est_min: 50, status: "running", lane: "par/jobs/p12.txt", hold: false, group: "alpha_",
+        start_ts: NOW - 1500 + i * 30, elapsed_min: 25, speed: [], eta_source: "清单估时", remaining_min: 25, eta_ts: NOW + 1500 + i * 30, dur_min: 50});
+    }
+    N12.jobs.push({id: "after_p12_j9", est_min: 10, status: "queued", lane: N12.lanes[0].id, hold: false, group: "alpha_",
+      plan_start_ts: NOW + 1860, eta_ts: NOW + 2460, dur_min: 10, deps: [[N12.id, "p12_j9"]]});
+    const A12 = pjCtx(N12, EVN); run(A12, `TL.v = {a: ${-2 * H}, b: ${2 * H}}; drawTimeline()`);
+    const tl12 = el(A12, "tlbox").innerHTML; clean(tl12, "12 层并发时间线");
+    const pk12 = run(A12, 'parPack(D.lanes.find(x => x.id === "par/jobs/p12.txt"), rowJobs(D.lanes.find(x => x.id === "par/jobs/p12.txt"), "srv-a"))');
+    ok(pk12.n === 10 && pk12.over && pk12.h === 126, "12 层并发应封顶 10 道（126px）并触发聚合：" + JSON.stringify(pk12));
+    has(tl12, 'class="tl-more"', "缺少溢出聚合条");
+    has(tl12, 'class="tl-more-bg"', "溢出聚合条 +N 个文字应配圆角底衬提升对比度（#760）");
+    has(tl12, ">+3 个</text>", "聚合条应标 +3 个");
     // 验证 tlMoreBar 底衬样式与窄条不画文字/底衬
     const mbWide = run(A, 'tlMoreBar(10, 20, 80, 12, ["a", "b", "c"])');
     has(mbWide, 'class="tl-more-bg"', "宽聚合条应渲染底衬");
@@ -206,18 +226,144 @@ module.exports = function register(ctx) {
     has(mbWide, 'pointer-events:none', "底衬不阻挡悬停提示");
     const mbNarrow = run(A, 'tlMoreBar(10, 20, 16, 12, ["a", "b", "c"])');
     ok(!mbNarrow.includes("tl-more-bg") && !mbNarrow.includes("<text"), "窄聚合条不画文字也不画底衬：" + mbNarrow);
-    const tp = tips(tl);
+    const tp = tips(tl12);
     has(tp, "另有 3 个重叠任务", "聚合条悬停应列明细");
-    for (const id of ["p6_j5", "p6_j6", "p6_j7"]) has(tp, id, "聚合条悬停应包含 " + id);
+    for (const id of ["p12_j9", "p12_j10", "p12_j11"]) has(tp, id, "聚合条悬停应包含 " + id);
     // 聚合簇内先结束的任务被另一车道后继依赖时，保留真实端点坐标，依赖连线不丢失
-    const Ndep = J("project_par10.json");
-    Ndep.jobs.push({id: "after_p6_j5", est_min: 10, status: "queued", lane: Ndep.lanes[0].id, hold: false, group: "alpha_",
-      plan_start_ts: NOW + 1860, eta_ts: NOW + 2460, dur_min: 10, deps: [[Ndep.id, "p6_j5"]]});
-    const Adep = pjCtx(Ndep, EVN); run(Adep, `TL.v = {a: ${-2 * H}, b: ${2 * H}}; drawTimeline()`);
-    has(el(Adep, "tlbox").innerHTML, 'data-a="p6_j5" data-b="after_p6_j5"', "聚合簇内任务的依赖连线不该丢失");
+    has(tl12, 'data-a="p12_j9" data-b="after_p12_j9"', "聚合簇内任务的依赖连线不该丢失");
     // 窄屏渲染不漏 NaN/undefined
     el(A, "tlbox").clientWidth = 343; run(A, "drawTimeline()");
     clean(el(A, "tlbox").innerHTML, "窄屏 par10 时间线");
+  });
+  t("timeline", "#1614 par=1 并发重叠不跳过分道、宽窗口普通轨道像素碰撞聚合与半开区间裁剪", () => {
+    // 1. par=1 但实际有 3 条并发运行任务：诚实分 3 道且扣 1.3px 描边净空 >= 1.5px
+    const NP = clone(PJ);
+    const l0 = NP.lanes[0];
+    l0.par = 1;
+    NP.jobs = [
+      {id: "solo_r0", lane: l0.id, group: "alpha_", status: "running", hold: false, start_ts: NOW - 1800, elapsed_min: 30, eta_ts: NOW + 1800, dur_min: 60},
+      {id: "solo_r1", lane: l0.id, group: "alpha_", status: "running", hold: false, start_ts: NOW - 1200, elapsed_min: 20, eta_ts: NOW + 2400, dur_min: 60},
+      {id: "solo_r2", lane: l0.id, group: "alpha_", status: "running", hold: false, start_ts: NOW - 600, elapsed_min: 10, eta_ts: NOW + 3000, dur_min: 60},
+    ];
+    const ANP = pjCtx(NP, EVN);
+    run(ANP, `TL.v = {a: ${-2 * H}, b: ${2 * H}}; drawTimeline()`);
+    const pkNp = run(ANP, `parPack(D.lanes[0], rowJobs(D.lanes[0], D.lanes[0].host))`);
+    ok(pkNp.n === 3 && !pkNp.over, "par=1 出现 3 条并发任务应诚实分 3 道：" + JSON.stringify(pkNp));
+    const npHtml = el(ANP, "tlbox").innerHTML; clean(npHtml, "par=1 并发");
+    const npBoxes = ["solo_r0", "solo_r1", "solo_r2"].map(id => {
+      const m = npHtml.match(new RegExp(`data-j="${id}">[\\s\\S]*?<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"[^>]*class="j"`));
+      ok(m, "缺少 " + id);
+      return {y: +m[2], h: +m[4]};
+    }).sort((a, b) => a.y - b.y);
+    for (let i = 1; i < npBoxes.length; i++) ok(npBoxes[i].y - (npBoxes[i - 1].y + npBoxes[i - 1].h) - 1.3 >= 1.5 - 0.01, "par=1 并发子道净空不足");
+    // 2. 170h 宽时间窗下普通轨道高密度短任务聚合成簇，无 SVG 矩形相交；放大到近景后自动展开
+    const DW = clone(PJ);
+    const wl = DW.lanes[0];
+    wl.par = 1;
+    DW.jobs = Array.from({length: 20}, (_, i) => ({
+      id: `short_${i}`, lane: wl.id, group: "alpha_", status: "done", hold: false,
+      start_ts: NOW - 10 * H + i * 180, end_ts: NOW - 10 * H + i * 180 + 120, actual_min: 2, dur_min: 2,
+    }));
+    const ADW = pjCtx(DW, EVN);
+    run(ADW, `TL.v = {a: ${-85 * H}, b: ${85 * H}}; drawTimeline()`);
+    const dwHtml = el(ADW, "tlbox").innerHTML; clean(dwHtml, "170h 宽窗口短任务");
+    has(dwHtml, 'class="tl-more"', "170h 宽窗下普通轨道高密度短任务应聚合成簇");
+    const dwTips = tips(dwHtml);
+    has(dwTips, "short_0", "聚合条悬停应保留成员名");
+    has(dwTips, "完成", "聚合条悬停应保留成员状态");
+    const dwRects = [...dwHtml.matchAll(/<rect\b[^>]*>/g)]
+      .filter(m => /class="(?:j|tl-more)"/.test(m[0]))
+      .map(m => {
+        const g = a => +(m[0].match(new RegExp(`\\b${a}="([^"]+)"`)) || [])[1];
+        const x = g("x"), y = g("y"), w = g("width"), h = g("height");
+        return {x0: x, x1: x + w, y0: y, y1: y + h};
+      });
+    ok(dwRects.length >= 1, "应至少渲染一个任务条或聚合条");
+    for (let i = 0; i < dwRects.length; i++) {
+      for (let j = i + 1; j < dwRects.length; j++) {
+        const a = dwRects[i], b = dwRects[j];
+        const hit = a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+        ok(!hit, `170h 宽窗口出现重叠矩形：${JSON.stringify([a, b])}`);
+      }
+    }
+    run(ADW, `TL.v = {a: ${-10.5 * H}, b: ${-8.5 * H}}; drawTimeline()`);
+    const dwNear = el(ADW, "tlbox").innerHTML;
+    ok(!dwNear.includes('class="tl-more"'), "放大到近景后短任务应展开为独立条");
+    for (const id of ["short_0", "short_19"]) has(dwNear, `data-id="${id}"`, "近景应独立渲染 " + id);
+    // 3. 左边界恰好结束（t1 === c.t0）的任务按半开区间 [t0, t1) 剔除，不产生幽灵条或撞上紧接其后的任务
+    const DE = clone(PJ);
+    const el0 = DE.lanes[0];
+    el0.par = 1;
+    DE.jobs = [
+      {id: "edge_left_end", lane: el0.id, group: "alpha_", status: "done", hold: false, start_ts: NOW - 3 * H, end_ts: NOW - H, actual_min: 120},
+      {id: "edge_start_now", lane: el0.id, group: "alpha_", status: "running", hold: false, start_ts: NOW - H, elapsed_min: 60, eta_ts: NOW + H, dur_min: 120},
+      {id: "edge_right_start", lane: el0.id, group: "alpha_", status: "queued", hold: false, plan_start_ts: NOW + H, eta_ts: NOW + 2 * H, dur_min: 60},
+    ];
+    const ADE = pjCtx(DE, EVN);
+    run(ADE, `TL.v = {a: ${-H}, b: ${H}}; drawTimeline()`);
+    const edgeHtml = el(ADE, "tlbox").innerHTML; clean(edgeHtml, "半开区间边界");
+    ok(!edgeHtml.includes('data-id="edge_left_end"'), "左边界刚结束（t1 == c.t0）的任务不应被画出");
+    ok(!edgeHtml.includes('data-id="edge_right_start"'), "右边界刚起始（t0 == c.t1）的任务不应被画出");
+    has(edgeHtml, 'data-id="edge_start_now"', "窗口内的任务应正常画出");
+    ok(!edgeHtml.includes('class="tl-more"'), "左边界剔除后不应与紧接任务发生伪碰撞");
+  });
+  t("timeline", "#1614 after 指向运行任务 ETA 晚于排队起点时标出「推演待更新」，且不本地重排程", () => {
+    const DSt = clone(PJ);
+    const l0 = DSt.lanes[0];
+    const runEta = NOW + 2 * H, planStart = NOW + H;
+    DSt.jobs = [
+      {id: "dep_run_a", lane: l0.id, group: "alpha_", status: "running", hold: false, start_ts: NOW - H, elapsed_min: 60, eta_ts: runEta, dur_min: 180},
+      {id: "wait_stale_b", lane: l0.id, group: "alpha_", status: "queued", hold: false, plan_start_ts: planStart, eta_ts: NOW + 3 * H, dur_min: 120,
+       after: [[DSt.id, "dep_run_a"]], deps: [[DSt.id, "dep_run_a"]]},
+      {id: "wait_ok_c", lane: l0.id, group: "alpha_", status: "queued", hold: false, plan_start_ts: NOW + 3 * H, eta_ts: NOW + 4 * H, dur_min: 60,
+       after: [[DSt.id, "dep_run_a"]], deps: [[DSt.id, "dep_run_a"]]},
+      {id: "dep_no_eta", lane: l0.id, group: "alpha_", status: "running", hold: false, start_ts: NOW - 600, elapsed_min: 10, eta_ts: null},
+      {id: "wait_no_eta_d", lane: l0.id, group: "alpha_", status: "queued", hold: false, plan_start_ts: NOW + 600, eta_ts: NOW + 2400, dur_min: 30,
+       after: [[DSt.id, "dep_no_eta"]]},
+    ];
+    const A = pjCtx(DSt, EVN);
+    run(A, `TL.v = {a: ${-2 * H}, b: ${5 * H}}; drawTimeline()`);
+    const tl = el(A, "tlbox").innerHTML; clean(tl, "after 倒挂时间线");
+    const mB = tl.match(/data-j="wait_stale_b">([\s\S]*?)<\/g>/);
+    const mC = tl.match(/data-j="wait_ok_c">([\s\S]*?)<\/g>/);
+    const mD = tl.match(/data-j="wait_no_eta_d">([\s\S]*?)<\/g>/);
+    ok(mB && mC && mD, "缺少待检任务条");
+    has(tips(mB[1]), "推演待更新", "after 倒挂任务悬停应标出「推演待更新」");
+    has(mB[1], "推演待更新", "宽条上也应轻提示「推演待更新」");
+    ok(!tips(mC[1]).includes("推演待更新"), "排队起点晚于运行 ETA 时不应误报");
+    ok(!tips(mD[1]).includes("推演待更新"), "前置运行任务无 eta_ts 时不应误报");
+    ok(run(A, 'D.jobs.find(j => j.id === "wait_stale_b").plan_start_ts') === planStart, "前端不得擅自改写 plan_start_ts");
+    // 明细表同样复用 afterStaleInfo 标出「推演待更新」
+    const jdet = run(A, 'jobDetailsBody("all", "", "")');
+    const rowB = jdet.match(/id="job-wait_stale_b"[\s\S]*?<\/tr>/);
+    ok(rowB, "明细表缺少 wait_stale_b");
+    has(rowB[0], "推演待更新", "明细表应标注「推演待更新」");
+  });
+  t("timeline", "#1614 总览 occBars 多道运行条扣描边无微交叠，且普通轨道宽窗高密度短任务聚合成簇", () => {
+    const D0 = clone(OV);
+    D0.occ["srv-a"] = [
+      {p: "proj-a", n: "ov_r0", lane: "车道 1", t0: NOW - 1800, t1: NOW + 1800, g: [0], st: "run"},
+      {p: "proj-b", n: "ov_r1", lane: "车道 2", t0: NOW - 1200, t1: NOW + 2400, g: [0], st: "run"},
+    ];
+    const O = ovCtx(D0, RR); page(O, "#/");
+    run(O, `TL.v = {a: ${-2 * H}, b: ${2 * H}}; drawTimeline()`);
+    const otl = el(O, "tlbox").innerHTML; clean(otl, "总览双道运行条");
+    const boxOf = name => {
+      const m = otl.match(new RegExp(`<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"[^>]*data-tip="[^"]*${name}`));
+      ok(m, "找不到 " + name);
+      return {y: +m[2], h: +m[4]};
+    };
+    const b0 = boxOf("ov_r0"), b1 = boxOf("ov_r1"), [top, bot] = b0.y < b1.y ? [b0, b1] : [b1, b0];
+    ok(bot.y - (top.y + top.h) - 1.5 >= 1.5 - 0.01, `总览双道扣 1.5px 本人描边净空不足：${JSON.stringify([top, bot])}`);
+    // 普通轨道宽窗（170h）下短任务不重叠、聚合成簇
+    D0.occ["srv-a"] = Array.from({length: 15}, (_, i) => ({
+      p: "proj-a", n: `ov_s${i}`, lane: "车道 1", t0: NOW - 10 * H + i * 180, t1: NOW - 10 * H + i * 180 + 120, g: [0], st: "done",
+    }));
+    const O2 = ovCtx(D0, RR); page(O2, "#/");
+    run(O2, `TL.v = {a: ${-85 * H}, b: ${85 * H}}; drawTimeline()`);
+    const o2 = el(O2, "tlbox").innerHTML; clean(o2, "总览 170h 宽窗短任务");
+    has(o2, 'class="tl-more"', "总览普通轨道宽窗下高密度短任务应聚合成簇");
+    has(tips(o2), "ov_s0", "总览聚合条悬停应保留成员名");
   });
   t("timeline", "#178 占用行（工作台卡行与项目页同机别的项目）共用防叠与聚合，超 6 道合成「+N 个」", () => {
     const mkOcc = n => Array.from({length: n}, (_, i) => ({p: "proj-b", n: `occ_${i}`, lane: "车道 1", t0: NOW - 1800 + i * 30, t1: NOW + 1800 + i * 30, g: [0], st: "run"}));
