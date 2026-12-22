@@ -418,10 +418,27 @@ const COLAB_GRAB_STATUS = {
 const COLAB_GRAB_TERM = new Set(["done", "cancelled", "failed", "expired"]);
 const COLAB_GRAB_NOCANCEL = new Set(["submitting", "running", "handoff", "needs_reconcile", "cleanup_failed"]);
 
-/** @param {string} st */
-function colabGrabStatusMeta(st) {
+/** @param {string} st @param {any} [task] */
+function colabGrabStatusMeta(st, task = null) {
+  if (st === "needs_reconcile" && task?.reconciling_quiet) {
+    return {label: t("colab.grab_st_reconciling_quiet"), cls: "b-acc"};
+  }
   const hit = COLAB_GRAB_STATUS[String(st || "")];
   return hit ? {label: t(hit.key), cls: hit.cls} : {label: String(st || t("colab.share_unknown_badge")), cls: "b-mute"};
+}
+
+/** 唯一判定单条抢卡任务是否需人工关注（排除在线 60s 内例行自动核对中）。 @param {any} task */
+function colabGrabTaskNeedsAttention(task) {
+  const st = String(task?.status || "");
+  if (st === "tripped" || st === "cleanup_failed") return true;
+  return st === "needs_reconcile" && !task?.reconciling_quiet;
+}
+
+/** 唯一判定抢卡进度摘要是否存在需人工关注的待核对实例（兼容旧快照回退）。 @param {any} gp @param {any[]} tasks */
+function _colabHasReconcileAttention(gp, tasks) {
+  if (typeof gp?.has_reconcile_attention === "boolean") return gp.has_reconcile_attention;
+  if (tasks.some(t => t && t.status === "needs_reconcile" && !t.reconciling_quiet)) return true;
+  return !!gp?.has_reconcile_block && !tasks.some(t => t && t.status === "needs_reconcile" && t.reconciling_quiet);
 }
 
 // Colab 自动抢卡失败/等待原因唯一中文映射（主卡进度区与抢卡抽屉共用）
@@ -1069,6 +1086,7 @@ function colabGrabProgressOf(p) {
     const rl = typeof gp.rate_limit_until === "number" && Number.isFinite(gp.rate_limit_until) ? gp.rate_limit_until : null;
     const leaseFrozen = !!(gp.lease_frozen ?? p?.lease_frozen);
     const hasReconcileBlock = !!gp.has_reconcile_block || tasks.some(t => t && t.status === "needs_reconcile");
+    const hasReconcileAttention = _colabHasReconcileAttention(gp, tasks);
     const active = !!gp.active || leaseFrozen || hasReconcileBlock || tasks.length > 0 || rl != null || Object.keys(tierCool).length > 0;
     return {
       active,
@@ -1076,6 +1094,7 @@ function colabGrabProgressOf(p) {
       provider_frozen: provFrozen,
       provider_status: provStatus,
       has_reconcile_block: hasReconcileBlock,
+      has_reconcile_attention: hasReconcileAttention,
       settings: gp.settings || {...COLAB_GRAB_DEFAULT_SETTINGS},
       targets: Array.isArray(gp.targets) ? gp.targets : [],
       next_check_at: typeof gp.next_check_at === "number" && Number.isFinite(gp.next_check_at) ? gp.next_check_at : null,
@@ -1098,6 +1117,7 @@ function colabGrabProgressOf(p) {
     provider_frozen: provFrozen,
     provider_status: provStatus,
     has_reconcile_block: !!att?.needs_reconcile,
+    has_reconcile_attention: !!att?.needs_reconcile,
     settings: {...COLAB_GRAB_DEFAULT_SETTINGS},
     targets: (Array.isArray(p?.gpu_order) ? p.gpu_order : []).map(a => ({accel: a, high_mem: !!p?.high_mem})),
     next_check_at: null,
@@ -1343,7 +1363,10 @@ function colabGrabNextInfo(gp, now, pool = null) {
   const tasks = Array.isArray(gp.tasks) ? gp.tasks : [];
   const hasReconcileBlock = !!gp.has_reconcile_block || tasks.some(t => t && t.status === "needs_reconcile");
   if (hasReconcileBlock) {
-    return {targetAt: null, label: t("colab.gnext_reconcile_lbl"), text: t("colab.gnext_reconcile_txt"), kind: "reconcile"};
+    if (_colabHasReconcileAttention(gp, tasks)) {
+      return {targetAt: null, label: t("colab.gnext_reconcile_lbl"), text: t("colab.gnext_reconcile_txt"), kind: "reconcile"};
+    }
+    return {targetAt: null, label: t("colab.supply_reconciling_badge"), text: t("colab.gnext_reconciling_txt"), kind: "reconciling"};
   }
   const rlAt = colabGrabInRateLimit(gp, now) ? Number(gp.rate_limit_until) : null;
   const tierCool = gp.tier_cool && typeof gp.tier_cool === "object" ? gp.tier_cool : {};
@@ -3833,15 +3856,22 @@ function colabGrabProgressSec(p, now) {
   const canWriteGrab = isOwner && LIVE && ME?.write !== false;
   const busy = !!COLAB_GRAB_BUSY[p.pool_id];
   const nextInfo = colabGrabNextInfo(gp, now, p);
-  const hasAtt = !!(att && !att.paused_only) || gp.lease_frozen || gp.has_reconcile_block;
+  const hasAtt = !!(att && !att.paused_only) || gp.lease_frozen || gp.has_reconcile_attention;
   const hasSessionCap = (gp.tasks || []).some(t => t && t.last_reason === "session_cap");
-  const hasWarn = hasAtt || inRateLimit || hasSessionCap || (gp.tasks || []).some(t => ["tripped", "needs_reconcile", "cleanup_failed"].includes(t.status));
-  const titleTxt = colabGrabAttTitle(att) || (gp.lease_frozen ? t("colab.supply_lease_frozen_title") : (gp.has_reconcile_block ? t("colab.gp_title_reconcile") : (inRateLimit ? t("colab.gp_title_rl") : t("colab.gp_title_default"))));
-  const badgeCls = att?.tripped || gp.lease_frozen || gp.has_reconcile_block || (gp.tasks || []).some(task => ["tripped", "needs_reconcile", "cleanup_failed"].includes(task.status))
+  const hasTaskAtt = (gp.tasks || []).some(colabGrabTaskNeedsAttention);
+  const hasWarn = hasAtt || inRateLimit || hasSessionCap || hasTaskAtt;
+  const titleTxt = colabGrabAttTitle(att) || (
+    gp.lease_frozen ? t("colab.supply_lease_frozen_title")
+      : gp.has_reconcile_attention ? t("colab.gp_title_reconcile")
+      : gp.has_reconcile_block ? t("colab.supply_reconciling_lbl")
+      : (inRateLimit ? t("colab.gp_title_rl") : t("colab.gp_title_default"))
+  );
+  const badgeCls = att?.tripped || gp.lease_frozen || gp.has_reconcile_attention || hasTaskAtt
     ? "b-bad" : (inRateLimit || hasSessionCap ? "b-warn" : "b-acc");
   const badgeTxt = gp.lease_frozen ? t("colab.supply_lease_frozen_lbl")
     : att?.tripped ? t("colab.gp_badge_recover")
-    : (gp.has_reconcile_block || att?.needs_reconcile) ? t("colab.gnext_reconcile_lbl")
+    : (gp.has_reconcile_attention || att?.needs_reconcile) ? t("colab.gnext_reconcile_lbl")
+    : gp.has_reconcile_block ? t("colab.supply_reconciling_badge")
     : inRateLimit ? t("colab.cd_lbl_rl")
     : (hasSessionCap ? t("colab.grab_rsn_session_cap") : t("colab.gp_badge_active", {n: gp.tasks.length || 1}));
   const targetTxt = colabGrabTargetsText(gp.targets);
@@ -3873,7 +3903,7 @@ function colabGrabProgressSec(p, now) {
   };
 
   const taskRows = (gp.tasks || []).map(task => {
-    const stMeta = colabGrabStatusMeta(task.status);
+    const stMeta = colabGrabStatusMeta(task.status, task);
     const reasonMeta = colabGrabReasonMeta(task.last_reason);
     const reasonTag = reasonMeta && task.last_reason === "session_cap"
       ? `<span class="badge ${reasonMeta.cls} tag-sm">${esc(reasonMeta.label)}</span>`
@@ -6238,12 +6268,12 @@ function colabGrabDrawer(pid) {
     now,
   };
   const rows = tasks.length ? tasks.map(task => {
-    const stMeta = colabGrabStatusMeta(task.status);
+    const stMeta = colabGrabStatusMeta(task.status, task);
     const reasonMeta = colabGrabReasonMeta(task.last_reason);
     const reasonTag = reasonMeta && task.last_reason === "session_cap"
       ? `<span class="badge ${reasonMeta.cls} tag-sm">${esc(reasonMeta.label)}</span>`
       : "";
-    const att = ["tripped", "needs_reconcile", "cleanup_failed"].includes(task.status);
+    const att = colabGrabTaskNeedsAttention(task);
     const acts = colabGrabActionBtns(pid, task, actCtx, "drawer");
     const noteTxt = colabFriendlyErr(task.last_err || task.last_note || task.reason || (reasonMeta ? reasonMeta.note : ""), "");
     const tryN = Math.max(Number(task.try_count || 0), Number(task.err_count || 0) + (task.attempt ? 1 : 0));

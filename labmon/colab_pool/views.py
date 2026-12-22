@@ -28,7 +28,7 @@ from .model import (
     card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
-    is_pool_owned_session, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
+    is_pool_owned_session, is_quiet_reconciling_task, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
 )
 from .pools import (
     _POOL_SELECT, can_manage_weights, _is_member_in_conn, ensure_migrated, is_owner, list_pools_for_user, need_pool_member, pool_host_summary,
@@ -1378,13 +1378,20 @@ def _grab_progress_view(
     grab: Mapping[str, Any],
     targets: Sequence[Mapping[str, Any]],
     now: float,
+    *,
+    provider_online: bool = False,
 ) -> dict[str, Any]:
     """生成 #/colab 主卡直显的脱敏自动抢卡进度摘要（池主与共享成员均可见，零内部术语与凭据）。"""
     raw_tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, Mapping)]
     active_raw = [x for x in raw_tasks if x.get("status") not in FG.TERMINAL_STATUSES]
-    has_reconcile_block = any(x.get("status") == "needs_reconcile" for x in active_raw)
-    history_cnt = sum(1 for x in raw_tasks if x.get("status") in FG.TERMINAL_STATUSES)
     frozen = bool(grab.get("lease_frozen"))
+    has_reconcile_block = any(x.get("status") == "needs_reconcile" for x in active_raw)
+    has_reconcile_attention = any(
+        x.get("status") == "needs_reconcile"
+        and not is_quiet_reconciling_task(x, now=now, provider_online=provider_online, lease_frozen=frozen)
+        for x in active_raw
+    )
+    history_cnt = sum(1 for x in raw_tasks if x.get("status") in FG.TERMINAL_STATUSES)
     rl_until = grab.get("rate_limit_until")
     rl_val = float(rl_until) if isinstance(rl_until, (int, float)) and not isinstance(rl_until, bool) and float(rl_until) > now else None
     tier_cool: dict[str, float] = {}
@@ -1429,6 +1436,7 @@ def _grab_progress_view(
             "last_note": t.get("last_note"),
             "updated_at": t.get("updated_at"),
             "submit_sent": sent,
+            "reconciling_quiet": is_quiet_reconciling_task(t, now=now, provider_online=provider_online, lease_frozen=frozen),
         })
     last_chk = grab.get("last_check") if isinstance(grab.get("last_check"), Mapping) else None
     is_active = bool(tasks_out or frozen or rl_val is not None or tier_cool or has_reconcile_block)
@@ -1436,6 +1444,7 @@ def _grab_progress_view(
         "active": is_active,
         "lease_frozen": frozen,
         "has_reconcile_block": has_reconcile_block,
+        "has_reconcile_attention": has_reconcile_attention,
         "settings": normalize_colab_grab_settings(grab.get("settings")),
         "targets": eff_targets,
         "next_check_at": nxt_val,
@@ -1453,12 +1462,22 @@ def _grab_progress_view(
     }
 
 
-def _grab_attention_view(grab: Mapping[str, Any]) -> dict[str, Any] | None:
+def _grab_attention_view(
+    grab: Mapping[str, Any],
+    *,
+    now: float | None = None,
+    provider_online: bool = False,
+) -> dict[str, Any] | None:
     """提炼需人工关注的抢卡暂停/切主冻结/待核对状态（无内部术语），正常态返回 None。"""
+    cur_now = util.now() if now is None else float(now)
     raw_tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, Mapping)]
-    att_tasks = [x for x in raw_tasks if x.get("status") in FG.ATTENTION_STATUSES]
-    paused_tasks = [x for x in raw_tasks if x.get("status") == "paused"]
     frozen = bool(grab.get("lease_frozen"))
+    att_tasks = [
+        x for x in raw_tasks
+        if x.get("status") in FG.ATTENTION_STATUSES
+        and not is_quiet_reconciling_task(x, now=cur_now, provider_online=provider_online, lease_frozen=frozen)
+    ]
+    paused_tasks = [x for x in raw_tasks if x.get("status") == "paused"]
     tasks = att_tasks + paused_tasks
     if not tasks and not frozen:
         return None
@@ -2050,8 +2069,9 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 _hide_other_jobs(warm_cards, grab, who.name)
             _card_admission(conn, p, raw_ps, warm_cards, now)
             grab["tasks"] = _ordered_intents(grab["tasks"], waiting)
-            grab_att = _grab_attention_view(grab)
-            grab_prog = _grab_progress_view(grab, eff_targets, now)
+            prov_on = bool(hsum["provider_online"])
+            grab_att = _grab_attention_view(grab, now=now, provider_online=prov_on)
+            grab_prog = _grab_progress_view(grab, eff_targets, now, provider_online=prov_on)
             member_stats = _pool_member_stats(p["members"], p["owner"], p.get("cu_summary"), queued_by_user, warm_cards)
             # 合并活跃热卡与归属本池/池主的在线手工实例（按 host_id 去重），并与已结束手工实例最大结束时刻对齐 colab_sync_stale
             live_hids: set[str] = set()
@@ -2224,7 +2244,13 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         for s in sessions
         if isinstance(s, Mapping) and str(s.get("name") or "") not in ("", "?") and not is_pool_owned_session(s.get("name"), grab, pool_id=pid)
     ]
-    active_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") not in FG.TERMINAL_STATUSES]
+    prov_on = bool(summary["provider_online"])
+    frozen = bool(grab.get("lease_frozen"))
+    active_tasks = [
+        {**copy.deepcopy(x), "reconciling_quiet": is_quiet_reconciling_task(x, now=now, provider_online=prov_on, lease_frozen=frozen)}
+        for x in grab["tasks"]
+        if x.get("status") not in FG.TERMINAL_STATUSES
+    ]
     history_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") in FG.TERMINAL_STATUSES]
     history_tasks.sort(key=lambda x: x.get("done_at") or x.get("updated_at") or 0, reverse=True)
     keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "drive_available", *sharing.FIELDS]

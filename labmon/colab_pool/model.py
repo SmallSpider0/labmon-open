@@ -769,6 +769,7 @@ SINGLE_SHAPE_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items
 _ACCEL_CANON: dict[str, str] = {x.lower(): x for x in VALID_COLAB_ACCELS}
 MANAGED_SESSION_PREFIX = "labmon-pool-"
 GRAB_SUBMIT_TIMEOUT_S = 180.0
+GRAB_RECONCILE_ATTENTION_GRACE_S = 60
 GRAB_LAUNCH_GRACE_S = 240.0
 GRAB_412_COOL_S = 30
 GRAB_TRANSIENT_TIER_COOL_S = 90
@@ -991,6 +992,37 @@ def _clear_tier_transient_streak(grab: dict[str, Any], tier_key: str | None = No
         streak_map.pop(tier_key, None)
     else:
         streak_map.clear()
+
+
+def grab_reconcile_overdue(task: Mapping[str, Any], *, now: float) -> bool:
+    """判断 needs_reconcile 任务是否已超过宽限窗或缺少有效 reconcile_at（保守视为超时）。"""
+    if task.get("status") != "needs_reconcile":
+        return False
+    att = task.get("attempt")
+    rec_at = att.get("reconcile_at") if isinstance(att, Mapping) else None
+    if not isinstance(rec_at, (int, float)) or isinstance(rec_at, bool):
+        return True
+    rec_f = float(rec_at)
+    if not math.isfinite(rec_f) or rec_f <= 0:
+        return True
+    age = float(now) - rec_f
+    return age < -1.0 or age >= GRAB_RECONCILE_ATTENTION_GRACE_S
+
+
+def is_quiet_reconciling_task(
+    task: Mapping[str, Any],
+    *,
+    now: float,
+    provider_online: bool = False,
+    lease_frozen: bool = False,
+) -> bool:
+    """在线且未冻结、仅处常规 needs_reconcile 且未满宽限窗时视为正常自动核对中。"""
+    return (
+        not lease_frozen
+        and bool(provider_online)
+        and task.get("status") == "needs_reconcile"
+        and not grab_reconcile_overdue(task, now=now)
+    )
 
 
 def _blank_colab_grab() -> dict[str, Any]:

@@ -32,7 +32,8 @@ from .leases import (
 )
 from .model import (
     ColabPoolError, DEFAULT_IDLE_RELEASE_S, GRAB_412_COOL_S, GRAB_429_BASE_S, GRAB_429_CAP_S, GRAB_DEFAULT_SETTINGS,
-    GRAB_STOP_ALERT_STREAK, GRAB_STOP_RETRY_BASE_S, GRAB_STOP_RETRY_CAP_S, GRAB_SUBMIT_TIMEOUT_S, _ACCEL_CANON,
+    GRAB_RECONCILE_ATTENTION_GRACE_S, GRAB_STOP_ALERT_STREAK, GRAB_STOP_RETRY_BASE_S, GRAB_STOP_RETRY_CAP_S, GRAB_SUBMIT_TIMEOUT_S, _ACCEL_CANON,
+    grab_reconcile_overdue,
     _probe_delay, effective_cap, _record_session_cap, _ack_provider_baseline, _actor_name, _clean_str,
     _clear_tier_transient_streak, _has_provider_baseline, _json_loads_dict,
     _mapping_or_empty, _mark_session_stopped_in_tx, _merge_provider_baseline, _new_host_id_for_session,
@@ -300,6 +301,8 @@ def _apply_grab_failure(
         reply.task["last_reason"] = f"reconcile_{err_kind}"
         att["failure_kind"] = err_kind
         att["failure_summary"] = CC.failure_summary(detail, err_kind, command="new")
+        att["reconcile_at"] = round(reply.now, 3)
+        reply.task.pop("reconcile_warned", None)
         reply.task["last_err"] = None
         reply.task["last_note"] = f"分配回执异常（{att['failure_summary']}），正在核对会话"
         reply.task["updated_at"] = ts
@@ -313,10 +316,12 @@ def _apply_grab_failure(
             {"pool_id": reply.pid, "reason": "reconcile", "task_id": reply.task["id"], "attempt_op_id": reply.op_id},
             rec_op, reply.now,
         )
-        reply.events.append({
-            "kind": "grab", "host": reply.pid, "who": reply.owner,
-            "msg": f"Colab 池 {reply.pid} 抢卡任务 {reply.task['id']} 回执丢失/异常，已冻结为 needs_reconcile 等待只读对账",
-        })
+        # 例行瞬态/超时对账不再每轮刷 events；仅回执丢失异常保留审计日志
+        if err_kind == "lost":
+            reply.events.append({
+                "kind": "grab", "host": reply.pid, "who": reply.owner,
+                "msg": f"Colab 池 {reply.pid} 抢卡任务 {reply.task['id']} 回执丢失，已冻结为 needs_reconcile 等待只读对账",
+            })
         reply.out.update(action="needs_reconcile", reconcile_op_id=rec_op)
     else:
         att["submit_sent"] = False
@@ -447,7 +452,16 @@ def handle_grab_new_result(
     return out
 
 
-def _expire_pending_grabs(pid: str, grab: dict[str, Any], now: float, ts: int, prov_online: bool) -> bool:
+def _expire_pending_grabs(
+    pid: str,
+    grab: dict[str, Any],
+    now: float,
+    ts: int,
+    prov_online: bool,
+    *,
+    events: list[dict[str, Any]] | None = None,
+    owner: str = "",
+) -> bool:
     changed = False
     for gt in grab["tasks"]:
         if gt.get("status") == "submitting":
@@ -459,7 +473,16 @@ def _expire_pending_grabs(pid: str, grab: dict[str, Any], now: float, ts: int, p
                 gt["last_note"] = "等待分配回执超时，已冻结待只读核对 sessions（绝不重开）"
                 gt["updated_at"] = ts
                 gt["rev"] = int(gt.get("rev") or 0) + 1
+                gt.pop("reconcile_warned", None)
+                att_d = gt["attempt"] if isinstance(gt.get("attempt"), dict) else gt.setdefault("attempt", {})
+                att_d["stage"] = "needs_reconcile"
+                att_d["reconcile_at"] = round(now, 3)
                 changed = True
+                if events is not None:
+                    events.append({
+                        "kind": "grab", "host": pid, "who": owner,
+                        "msg": f"Colab 池 {pid} 抢卡任务 {gt['id']} 等待分配回执超时，已冻结为 needs_reconcile 等待只读核对",
+                    })
                 if prov_online:
                     rec_op = f"rec-{secrets.token_hex(6)}"
                     gt["reconcile_op_id"] = rec_op
@@ -469,6 +492,15 @@ def _expire_pending_grabs(pid: str, grab: dict[str, Any], now: float, ts: int, p
                         {"pool_id": pid, "reason": "timeout_reconcile", "task_id": gt["id"], "attempt_op_id": att.get("op_id")},
                         rec_op, now,
                     )
+        elif gt.get("status") == "needs_reconcile":
+            if not gt.get("reconcile_warned") and not grab.get("lease_frozen") and grab_reconcile_overdue(gt, now=now):
+                gt["reconcile_warned"] = True
+                changed = True
+                if events is not None:
+                    events.append({
+                        "kind": "grab", "host": pid, "who": owner,
+                        "msg": f"Colab 池 {pid} 抢卡任务 {gt['id']} 滞留待核对已满 {GRAB_RECONCILE_ATTENTION_GRACE_S} 秒，需人工关注或等待供给端核对",
+                    })
         elif gt.get("status") in FG.EDITABLE_STATUSES and FG.is_expired(gt, now):
             att = _mapping_or_empty(gt.get("attempt"))
             if not (att.get("submit_sent") and not att.get("refused")):
@@ -604,7 +636,7 @@ def _tick_pool_timeouts_and_absorb_in_tx(
         )
         if sync_changed:
             changed = True
-    if _expire_pending_grabs(pid, grab, now, ts, prov_online):
+    if _expire_pending_grabs(pid, grab, now, ts, prov_online, events=events, owner=owner):
         changed = True
     if _expire_stale_leases_in_tx(conn, pid, now, grab=grab):
         changed = True
@@ -2177,8 +2209,10 @@ def control_colab_grab_task(
             rec_op = f"rec-{secrets.token_hex(6)}"
             if st in ("submitting", "paused"):
                 task["status"] = "needs_reconcile"
-                if isinstance(att, dict):
-                    att["stage"] = "needs_reconcile"
+                task.pop("reconcile_warned", None)
+                att_ref = att if isinstance(att, dict) else task.setdefault("attempt", {})
+                att_ref["stage"] = "needs_reconcile"
+                att_ref["reconcile_at"] = round(now, 3)
             task["reconcile_op_id"] = rec_op
             grab["control_gen"] = int(grab.get("control_gen") or 0) + 1
             _queue_outbox_in_tx(

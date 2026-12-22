@@ -748,7 +748,7 @@ def _record_reconcile_tier_failure(
     tk: str,
     ts: int,
 ) -> tuple[bool, str | None]:
-    """对账确认未开出会话后累计同档位超时/瞬态失败；多档位连续 2 次触发短冷却并顺延下一档。"""
+    """对账确认未开出会话后累计同档位超时/瞬态失败；连续 2 次触发短冷却，多档位顺延下一档。"""
     fail_kind = str(att.get("failure_kind") or "").strip().lower()
     if not fail_kind:
         lr = str(task.get("last_reason") or "").strip().lower()
@@ -769,20 +769,20 @@ def _record_reconcile_tier_failure(
         t for t in choices
         if colab_tier_key(t) != tk and colab_tier_key(t) not in inelig
     ]
-    if not other_eligible:
-        return False, None
     grab.setdefault("tier_cool", {})[tk] = ts + GRAB_TRANSIENT_TIER_COOL_S
+    reason = str(att.get("failure_summary") or "").strip() or ("申请超时" if fail_kind == "timeout" else "网络瞬态抖动")
+    if not other_eligible:
+        return True, f"档位 {tk} 连续超时/网络异常（{reason}），已暂避 {GRAB_TRANSIENT_TIER_COOL_S} 秒后重试"
     has_ready_other = any(
         not (isinstance(cool.get(colab_tier_key(t)), (int, float)) and ts < float(cool[colab_tier_key(t)]))
         for t in other_eligible
     )
-    reason = str(att.get("failure_summary") or "").strip() or ("申请超时" if fail_kind == "timeout" else "网络瞬态抖动")
     tail = "并顺延下一档" if has_ready_other else "，等待其余可用档位解冷后重试"
     return True, f"档位 {tk} 连续超时/网络异常（{reason}），已暂避该档位 {GRAB_TRANSIENT_TIER_COOL_S} 秒{tail}"
 
 
 def _restore_waiting(conn, pid, task, grab, att, ts) -> bool:
-    """确认未开卡后，用当前池配置替换旧申请的档位快照；多档位同档连续超时/瞬态时短冷却该档。"""
+    """确认未开卡后，用当前池配置替换旧申请的档位快照；同档连续超时/瞬态时短冷却该档。"""
     att_target = att if (isinstance(att, Mapping) and att.get("accel")) else task.get("matched_target")
     tk = colab_tier_key(att_target) if isinstance(att_target, Mapping) and att_target.get("accel") else ""
     task["status"] = "waiting"
@@ -795,6 +795,7 @@ def _restore_waiting(conn, pid, task, grab, att, ts) -> bool:
         task["targets"] = allowed
     tier_cooled, cool_note = _record_reconcile_tier_failure(task, grab, att, allowed, tk, ts)
     task.pop("reconcile_op_id", None)
+    task.pop("reconcile_warned", None)
     task.pop("cancel_requested", None)
     task.pop("cancel_op_id", None)
     task.pop("absorbed_by_session", None)
@@ -888,12 +889,17 @@ def _reconcile_task_with_sessions_in_tx(
             card_init["created_prov_base"] = cur_base
         card = grab.setdefault("warm_cards", {}).setdefault(sname, card_init)
         task.pop("reconcile_op_id", None)
+        task.pop("reconcile_warned", None)
         return _converge_allocated_session_in_tx(
             conn, pid, owner, task, grab, card, now, board_jobs=board_jobs, events=events, reconciled=True,
         )
 
     # 若供给侧仍在执行该笔 new（inflight_ops 含 cur_att_op），绝不可用空列表解除冻结
     if cur_att_op and cur_att_op in inflight_ops:
+        if task.get("status") != "needs_reconcile":
+            task.pop("reconcile_warned", None)
+            att_ref = task.setdefault("attempt", {}) if not isinstance(task.get("attempt"), dict) else task["attempt"]
+            att_ref.setdefault("reconcile_at", round(now, 3))
         task["status"] = "needs_reconcile"
         task["updated_at"] = ts
         task["rev"] = int(task.get("rev") or 0) + 1
@@ -902,6 +908,10 @@ def _reconcile_task_with_sessions_in_tx(
 
     if not fresh_ok:
         if fresh_why in ("sessions_query_failed", "ambiguous_orphan_sessions"):
+            if task.get("status") != "needs_reconcile":
+                task.pop("reconcile_warned", None)
+                att_ref = task.setdefault("attempt", {}) if not isinstance(task.get("attempt"), dict) else task["attempt"]
+                att_ref.setdefault("reconcile_at", round(now, 3))
             task["status"] = "needs_reconcile"
             task["updated_at"] = ts
             task["rev"] = int(task.get("rev") or 0) + 1
@@ -934,13 +944,18 @@ def _reconcile_task_with_sessions_in_tx(
     # 完整可信快照确认不存在且非在途：先作废未领取的旧 new 指令，再安全重置回 waiting 并清理旧尝试取消标志
     if cur_att_op:
         _queue_cancel_in_tx(grab, cur_att_op)
+    was_warned = bool(task.get("reconcile_warned"))
+    prev_reason = str(task.get("last_reason") or "")
+    fail_kind = str(att.get("failure_kind") or "").strip().lower()
     tier_cooled = _restore_waiting(conn, pid, task, grab, att, ts)
-    events.append({
-        "kind": "grab",
-        "host": pid,
-        "who": owner,
-        "msg": f"Colab 池 {pid} 抢卡任务 {task['id']} 对账完成：未发现已开会话，已安全重置回守候",
-    })
+    # 例行瞬态/超时对账确认未开卡不再刷 events；仅滞留告警过、回执丢失或提交超时恢复保留审计日志
+    if was_warned or fail_kind == "lost" or prev_reason == "submit_timeout":
+        events.append({
+            "kind": "grab",
+            "host": pid,
+            "who": owner,
+            "msg": f"Colab 池 {pid} 抢卡任务 {task['id']} 对账完成：未发现已开会话，已安全重置回守候",
+        })
     return {"action": "reset_waiting", "task_id": task["id"], "found": False, **({"tier_cooled": True} if tier_cooled else {})}
 
 

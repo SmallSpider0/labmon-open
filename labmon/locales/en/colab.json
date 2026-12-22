@@ -66,6 +66,7 @@
   "grab_st_paused": "Paused",
   "grab_st_tripped": "Auto-paused",
   "grab_st_needs_reconcile": "Check runtime",
+  "grab_st_reconciling_quiet": "Checking session",
   "grab_st_cleanup_failed": "Cleanup check",
   "grab_st_handoff": "Handing off",
   "grab_st_done": "Done",
