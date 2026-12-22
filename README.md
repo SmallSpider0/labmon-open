@@ -183,7 +183,7 @@ labmon/ephemeral.py     Colab 与临时实例服务端汇聚（临时 Agent 注�
 labmon/colabpool.py     统一 Colab 池兼容入口，保留原有导入路径
 labmon/colab_pool/      池模型与邀请确认制成员管理、SQLite v9 原生队列与 Drive 自动共享/撤权（sharing.py）、自动同步计划与交付投影（drive_plan.py / sync.py）、公平排位与现卡推演、并发自适应探测、供给健康与结果抢救（guard.py）、按物理实例拆账与预算、抢卡、热卡租约与任务槽位、看板投影（模块索引见 docs/concepts.md 第 227–234、236 条）
 labmon/queuectl.py      统一队列 CLI（labmon queue new/ls/add/rm/move/par/kill/retry/log）与项目目录围栏校验
-labmon/worker/          服务器端队列执行器子包（只用 Python 3.8 标准库、不 import 本包）：pure（看板与 worker 共用的纯函数与常量）/ osutil（跨平台薄 OS 适配）/ ops（SSH 与 Agent 共用的唯一远端队列操作）/ common / queue / disk / measure / keepalive / deps / sched / forecast / core / fit / cli
+labmon/worker/          队列执行器（仅用 Python 3.8 标准库，不依赖看板）：pure（看板与 worker 共用的纯函数与常量）/ osutil（跨平台薄 OS 适配）/ ops（SSH 与 Agent 共用的唯一远端队列操作）/ common / queue / disk / measure / keepalive / deps / sched / forecast（入口）/ forecast_* / core / fit / cli
 labmon/workerctl.py     在看板服务那台上部署、拉起、停止 worker，登记队列，下临时指令（每条命令一次 ssh，复用看板的连接）
 labmon/renew.py         平台主机预备续租、自动续租与续租后的恢复放行
 labmon/depchain.py      下游依赖链空等的提醒（dep_blocked:）：上游滞留在受阻车道、项目能用的别的主机空着时，建议拆进共享清单（池或同盘域 domain）

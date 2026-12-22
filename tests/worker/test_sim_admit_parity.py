@@ -149,20 +149,7 @@ def _assert_t_now_parity(tc, m, snap, spec, *, now=NOW, expect_real_ok=False,
     return cs_real, s_real.get("code"), out_sim
 
 
-class SimAdmitParityMatrixTest(SmallTest):
-    """覆盖全边界场景的 t = now 推演 vs 真放行一致性不变量矩阵。"""
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls._td = tempfile.TemporaryDirectory()
-        cls.m = worker_module(Path(cls._td.name))
-
-    @classmethod
-    def tearDownClass(cls):
-        cls._td.cleanup()
-        super().tearDownClass()
-
+class FirstDispatchMixin:
     def _dispatch(self, lanes, snaps, pol, **kw):
         views = {h: self.m.shared_room(s, s["jobs"], NOW, nrun=len(s["jobs"])) for h, s in snaps.items()}
         runner = self.m.forecast._BacklogRunner(NOW, lanes, views, pol=pol, **kw)
@@ -183,6 +170,21 @@ class SimAdmitParityMatrixTest(SmallTest):
         waiting = self.m.admit(reqs, kw.get("focus", set()), pol, kw.get("use", {}), NOW, launch, shadow,
                                cuse=kw.get("cuse"), holds=snap["holds"])
         return ran, waiting
+
+
+class SimAdmitParityMatrixTest(FirstDispatchMixin, SmallTest):
+    """覆盖全边界场景的 t = now 推演 vs 真放行一致性不变量矩阵。"""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._td = tempfile.TemporaryDirectory()
+        cls.m = worker_module(Path(cls._td.name))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._td.cleanup()
+        super().tearDownClass()
 
     def test_host_filter_and_failed_probe_keep_state(self):
         pool = {"h0": 1, "h1": 4, "h2": 2, "h3": 2}
