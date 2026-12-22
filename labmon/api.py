@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     def cpu_line(st: dict) -> str | None: ...
     def ka_lines(st: dict) -> list[str]: ...
     def unacct_lines(st: dict) -> list[str]: ...
-    def format_status(st: dict, *, up: bool, projects: set[str], now: float | None) -> str: ...
+    def format_status(st: dict, *, up: bool, projects: set[str] | None, now: float | None) -> str: ...
 else:
     from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
 
@@ -734,8 +734,8 @@ def _filter_override_out(text: str, target: str) -> str:
     return "生效中：" + ("；".join(kept) or "无")
 
 
-def _worker_status_text(hid: str, snap: dict | None, projects: set[str], now: float | None = None) -> str:
-    """普通用户查看具体单机 `labmon worker status <主机>` 的脱敏视图（#444）：
+def _worker_status_text(hid: str, snap: dict | None, projects: set[str] | None, now: float | None = None) -> str:
+    """单机 `labmon worker status <主机>` 快照视图，projects=None 保留全部项目明细（#444）：
     从全局快照取状态并复用唯一实现 `worker.cli.format_status(..., projects=projects)`。"""
     snap = snap or {}
     e = next((x for x in snap.get("hosts") or [] if str(x.get("id")) == str(hid) and caps_of_entry(x).runner == "worker"), None)
@@ -1157,9 +1157,22 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             if sub in ("start", "stop", "limit") and who is not None and hc_any is not None and not U.can_manage_host(who, hc_any):
                 return {"rc": 2, "out": "",
                         "err": f"[labmon] 主机 {hid} 是他人的个人主机，仅归机主本人独占管理\n"}
-            if sub == "status" and (own or non_owner_personal):
-                projs = (U.access(who).projects if own else U.admin_projects(who)) if who else set()
-                out = _worker_status_text(hid, snapshot(), projs)
+            # 临时机先核对当前实例与可见范围，再按角色展示快照。
+            eph = EP.active_agent_host(hid) if sub == "status" and who is not None and hc_any is None else None
+            if sub == "status" and (own or non_owner_personal or eph is not None):
+                snap = snapshot()
+                if eph is not None and who is not None:
+                    entries = [h for h in (snap or {}).get("hosts") or [] if h.get("id") == hid
+                               and h.get("instance_id") == eph.get("instance_id") and caps_of_entry(h).source == "ephemeral"]
+                    projs, visible, _, _, _ = U._view_scope(who, {"hosts": entries})
+                    if hid not in visible or not U._ephemeral_member(who, eph):
+                        return {"rc": 2, "out": "", "err": "[labmon] 没有可查看的临时主机状态\n"}
+                    if who.role == "admin":
+                        projs = None
+                    snap = {"hosts": entries}
+                else:
+                    projs = (U.access(who, snap).projects if own else U.admin_projects(who)) if who else set()
+                out = _worker_status_text(hid, snap, projs)
                 extra = home_text(hid, may, who=who)
                 if extra:
                     out = out.rstrip("\n") + "\n" + extra

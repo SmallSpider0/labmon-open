@@ -8,7 +8,7 @@ import threading
 import time
 from unittest.mock import patch
 
-from labmon import agent, labmon_agent, colab_vm_guard as guard, colabpool as pool, ephemeral, overview, store
+from labmon import agent, api, labmon_agent, colab_vm_guard as guard, colabpool as pool, ephemeral, overview, projects, store, users
 from labmon.colab_pool import attempts, billing, grab, leases, model, sessions, views
 from labmon.state import write_atomic
 from labmon.worker import common, osutil
@@ -177,6 +177,173 @@ class _SlotFixture:
             sessions._sync_warm_cards_from_sessions(state, [], self.now+80+seq, conn=db,
                 sample_key=f"missing-{seq}", observed_at=self.now+seq, sample_seq=seq, boot_id="boot")
         self.assertFalse(state["warm_cards"])
+
+
+class SlotVisibility(_SlotFixture, MediumTest):
+    def snapshot(self, actor, project):
+        if project == "proj-b":
+            self.append_slot()
+        else:
+            projects.put_config(project, f'id = "{project}"\ntitle = "{project}"\n', {}, None, owner=actor.name)
+            fixtures.join_colab_pool(self.pid, actor.name, who=self.owner, t=self.now)
+            args = actor, project, self.pid, "jobs.txt"
+            pool.queue_new(*args, t=self.now)
+            job = pool.queue_add(*args, ["adminjob|echo ok # vram=4 cpus=2 ram=3 max_cu=5"], t=self.now)
+            self.append_slot(job["job_ids"]["adminjob"])
+        rows = [dict(project="proj-a", name="secret-job", cmd="secret-cmd", root="/secret-path", log="secret-log",
+                     attempt_id=self.aid, pid=122, t0=self.now), dict(project=project, name="mine", attempt_id="second", pid=123, t0=self.now)]
+        self.sample_room(running=rows)
+        ps = [dict(id=r["project"]) for r in rows]
+        hosts, _ = ephemeral.overview_hosts(ps, {}, {}, self.now)
+        occ = [dict(p=r["project"], n=r["name"], st="run", t0=self.now) for r in rows]
+        return dict(hosts=hosts, projects=ps, occ={self.hid: occ}, regs=[dict(host=self.hid, queues=rows)])
+
+    def check_view(self, actor, project, snap):
+        for lite in (False, True):
+            data = users.view(actor, snap, lite=lite)
+            host, = data["hosts"]
+            other, mine = host["status"]["running"]
+            self.assertIsNone(host["project"])
+            self.assertTrue(other["other"])
+            self.assertEqual((mine["project"], mine["name"]), (project, "mine"))
+            self.assertEqual([r["p"] for r in data["occ"][self.hid]], [None, project])
+            self.assertEqual([r["project"] for r in data["regs"][0]["queues"]], [project])
+            for key in ("hosts", "occ", "regs", "proj_meta", "colors"):
+                self.assertNotRegex(json.dumps(data.get(key)), r"proj-a\b|secret-")
+        occ = users.view_occ(actor, snap)["occ"][self.hid]
+        self.assertEqual([r["p"] for r in occ], [None, project])
+        self.assertEqual(occ[0]["n"], "他人占用")
+        row, = api._ephemeral_host_rows(actor, snap, project)
+        self.assertIsNone(row["project"])
+        with patch.object(leases, "slot_projects", wraps=leases.slot_projects) as lookup:
+            visible, = users.visible_ephemeral(actor, snap, project)
+            lookup.assert_called_once_with(self.pid, self.hid, self.iid)
+        self.assertNotRegex(json.dumps(visible), r"proj-a\b|secret-")
+        self.assertEqual(users.visible_ephemeral(actor, snap, "proj-a"), [])
+        self.assertEqual(snap["hosts"][0]["project"], "proj-a")
+
+    def test_secondary_and_unassigned(self):
+        snap = self.snapshot(self.member, "proj-b")
+        self.check_view(self.member, "proj-b", snap)
+        self.assertIn(self.hid, users.access(self.third, snap).hidden)
+        self.assertEqual(users.visible_ephemeral(self.third, snap), [])
+        for key in ("hosts", "regs", "occ"):
+            self.assertFalse(users.view(self.third, snap)[key])
+        h = snap["hosts"][0]
+        self.assertTrue(users.can_host_project(self.member, h, "proj-b"))
+        self.assertFalse(users.can_host_project(self.member, h, "proj-a"))
+        with self.assertRaises(users.Denied) as denied:
+            users.need_host_project(self.member, self.hid, "proj-a", host_cfg=h)
+        self.assertNotIn("proj-a", str(denied.exception))
+        with patch.object(ephemeral, "active_agent_host", return_value=h):
+            self.assertTrue(users.may_host(self.member, self.hid))
+            self.assertIsNone(projects.check_compute_target("proj-b", self.hid, who=self.member))
+        self.assertFalse(users.can_manage_host(self.member, h))
+        self.assertFalse(users.can_manage_host(self.owner, h))
+        self.assertNotIn("proj-b", json.dumps(users.view(self.owner, snap)["hosts"]))
+        with patch.object(pool, "user_pool_ids", return_value=set()):
+            self.assertEqual(users.visible_ephemeral(self.member, snap), [])
+            self.assertIn(self.hid, users.access(self.member, snap).hidden)
+            self.assertFalse(users.can_host_project(self.member, h, "proj-b"))
+
+    def test_whole_host_operations(self):
+        from labmon import serve
+        from unittest.mock import Mock
+        self.snapshot(self.member, "proj-b")
+        cfg = ephemeral.active_agent_host(self.hid, t=self.now)
+        self.assertEqual(overview._host_allowed_projects(cfg), {"proj-a", "proj-b"})
+        handler = Mock()
+        handler._body.return_value = dict(host=self.hid, target=self.hid)
+        with patch.object(ephemeral, "active_agent_host", return_value=cfg):
+            for actor in (self.owner, self.member):
+                for sub in ("stop", "limit"):
+                    with self.assertRaises(users.Denied):
+                        serve.Handler._own_worker_ctrl(handler, None, f"/api/worker/{sub}", actor)
+                with self.assertRaises(users.Denied):
+                    serve.Handler._own_drain(handler, None, "/api/override/drain", actor)
+                with self.assertRaises(users.Denied):
+                    serve.Handler._own_ephemeral_stop(handler, None, f"/api/ephemeral/{self.hid}/stop", actor)
+
+    def test_single_project_without_pool(self):
+        h = dict(id=self.hid, ephemeral=True, project="proj-a", instance_id=self.iid)
+        snap = dict(hosts=[h, dict(id="ordinary")])
+        admin = users.Ident("boss", "admin", frozenset({"admin"}), "session", "test")
+        with patch.object(leases, "slot_projects") as lookup:
+            self.assertTrue(users.can_manage_host(self.owner, h))
+            self.assertTrue(users.can_host_project(admin, h, "proj-a"))
+            self.assertFalse(users.can_host_project(admin, h, "proj-b"))
+            self.assertTrue(users.visible_ephemeral(self.owner, snap))
+            self.assertFalse(users.visible_ephemeral(self.member, snap))
+            self.assertIn(self.hid, users.access(self.owner, snap).hosts)
+            lookup.assert_not_called()
+
+    def test_member_worker_status(self):
+        snap = self.snapshot(self.member, "proj-b")
+        cfg = ephemeral.active_agent_host(self.hid, t=self.now)
+        with patch.object(ephemeral, "active_agent_host", return_value=cfg), patch.object(api, "snapshot", return_value=snap), \
+                patch.object(api.W, "run_out") as remote:
+            result = api.worker("status", self.hid, [], who=self.member, own=True)
+            self.assertEqual(result["rc"], 0)
+            self.assertIn("mine", result["out"])
+            self.assertNotRegex(result["out"], r"proj-a\b|secret-")
+            self.assertNotEqual(api.worker("status", self.hid, [], who=self.third, own=True)["rc"], 0)
+            remote.assert_not_called()
+
+    def test_admin_details_on_visible_slots(self):
+        admin = users.Ident("boss", "admin", frozenset({"admin"}), "session", "test")
+        snap = self.snapshot(admin, "proj-adm")
+        for lite in (False, True):
+            data = users.view(admin, snap, lite=lite)
+            host, = data["hosts"]
+            self.assertEqual(host["project"], "proj-a")
+            self.assertEqual([r["name"] for r in host["status"]["running"]], ["secret-job", "mine"])
+            self.assertEqual([r["p"] for r in data["occ"][self.hid]], ["proj-a", "proj-adm"])
+            self.assertEqual([r["project"] for r in data["regs"][0]["queues"]], ["proj-a", "proj-adm"])
+        self.assertEqual(users.view_occ(admin, snap)["occ"][self.hid][0]["n"], "secret-job")
+        visible, = users.visible_ephemeral(admin, snap, "proj-adm")
+        self.assertEqual(visible["project"], "proj-a")
+        self.assertEqual(visible["status"]["running"][0]["name"], "secret-job")
+        h = snap["hosts"][0]
+        self.assertTrue(users.can_manage_host(admin, h))
+        self.assertTrue(users.can_host_project(admin, h, "proj-adm"))
+        self.assertTrue(users.can_host_project(admin, h, "proj-a"))
+        self.assertIn(self.hid, users._admin_detail_hosts(admin, snap, {self.hid}))
+        with patch.object(ephemeral, "active_agent_host", return_value=h):
+            users.need_host_manage(admin, self.hid)
+        cfg = ephemeral.active_agent_host(self.hid, t=self.now)
+        with patch.object(ephemeral, "active_agent_host", return_value=cfg), patch.object(api, "snapshot", return_value=snap), \
+                patch.object(api.W, "run_out") as remote:
+            result = api.worker("status", self.hid, [], who=admin)
+            remote.assert_not_called()
+            self.assertEqual(result["rc"], 0)
+            self.assertIn("mine", result["out"])
+            self.assertIn("secret-job", result["out"])
+            with patch.object(leases, "slot_projects", return_value={"proj-a"}):
+                self.assertFalse(users.visible_ephemeral(admin, snap))
+                self.assertFalse(users.view(admin, snap)["hosts"])
+                self.assertNotEqual(api.worker("status", self.hid, [], who=admin)["rc"], 0)
+            with patch.object(pool, "user_pool_ids", return_value=set()):
+                self.assertFalse(users.visible_ephemeral(admin, snap))
+                self.assertFalse(users.can_host_project(admin, h, "proj-a"))
+                self.assertFalse(users.can_host_project(admin, h, "proj-adm"))
+                self.assertTrue(users.can_manage_host(admin, h))
+                self.assertFalse(users.view(admin, snap)["hosts"])
+                self.assertNotEqual(api.worker("status", self.hid, [], who=admin)["rc"], 0)
+            remote.assert_not_called()
+
+    def test_empty_slots_override_single_binding(self):
+        snap = self.snapshot(self.member, "proj-b")
+        h = snap["hosts"][0]
+        with patch.object(leases, "slot_projects", return_value=set()):
+            self.assertFalse(users.visible_ephemeral(self.owner, snap))
+            self.assertIn(self.hid, users.access(self.owner, snap).hidden)
+            self.assertFalse(users.can_host_project(self.owner, h, "proj-a"))
+            self.assertFalse(users.can_manage_host(self.owner, h))
+            self.assertEqual(overview._host_allowed_projects(h), set())
+        with patch.object(leases, "slot_projects", return_value=None):
+            self.assertTrue(users.can_host_project(self.owner, h, "proj-a"))
+            self.assertFalse(users.can_host_project(self.member, h, "proj-b"))
+            self.assertFalse(users.visible_ephemeral(self.member, snap))
 
 
 class Packing(_SlotFixture, MediumTest):

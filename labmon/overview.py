@@ -709,13 +709,7 @@ def _host_allowed_projects(h: dict) -> set[str] | None:
     - 其他非独立公共主机（集群机、借用机）：返回 None（不限）。"""
     c = host_caps(h)
     if c.source == "ephemeral":
-        if h.get("colab_pool"):
-            from .colab_pool.leases import slot_projects
-            slots = slot_projects(h["colab_pool"], h.get("id"), h.get("instance_id"))
-            if slots is not None:
-                return slots
-        pid = h.get("project")
-        return {str(pid)} if pid else set()
+        return U.ephemeral_projects(h)
     if is_personal_host(h):
         owner = host_owner(h)
         if c.source == "member":
