@@ -701,7 +701,7 @@ module.exports = function register(ctx) {
     const mHtml = drw(C, "#/p/proj-a/manage");
     has(mHtml, "累计用量"); has(mHtml, "142.5 卡·时 / 680 核·时");
     const mTip = tips(mHtml);
-    ok(mTip.includes("NVIDIA A100 100.5 卡·时") && mTip.includes("RTX 4090 42 卡·时") && mTip.includes("拼卡按显存占比"), "管理抽屉悬停应含卡型拆分与拼卡口径");
+    ok(mTip.includes("NVIDIA A100 100.5 卡·时") && mTip.includes("RTX 4090 42 卡·时") && mTip.includes("拼卡按显存与算力主瓶颈"), "管理抽屉悬停应含卡型拆分与拼卡口径");
     const aHtml = drw(C, "#/archived");
     has(aHtml, "累计用量"); has(aHtml, "36.2 卡·时");
     ok(!aHtml.includes("36.2 卡·时 / 0 核·时"), "尚未采到实测 CPU 核·时的历史项目不应误导输出 0 核·时");

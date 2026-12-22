@@ -371,7 +371,7 @@
   "home_kpi_quota_tip_has": "Contended floor ~{floor} GPUs, {used} in use",
   "home_kpi_quota_tip_wait": "Share data refreshing",
   "home_kpi_quota_tip_miss": " ({n} more pools refreshing)",
-  "home_kpi_quota_tip_tail": ", burst up to {total} when idle{lease}\nPool hosts only, by VRAM share (1 GPU if exclusive); excludes borrowed hosts\nClick for quota details",
+  "home_kpi_quota_tip_tail": ", burst up to {total} when idle{lease}\nPool hosts only, by max VRAM/compute share (1 GPU if exclusive or full); excludes borrowed hosts\nClick for quota details",
   "home_kpi_quota_tip_lease": "\nPlus {n} personal leased hosts",
   "home_kpi_my_alerts_ok": "All hosts and projects healthy",
   "home_kpi_my_alerts_tip_on": "{n} alerts affecting you\nClick for details",
