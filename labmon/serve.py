@@ -3258,6 +3258,8 @@ class Handler(BaseHTTPRequestHandler):
                 missing_snap = True
                 return None
             vis_lkey, ver = _vis_cache_parts(u, snap_sig)
+            if range_key is not None and Path(hid).name == hid:
+                ver = (ver, file_sig(f.parent / "series" / f"{hid}.jsonl"), DB.usage_rev())
             return (vis_lkey, hid, range_key), ver
 
         def _build(u: U.Ident) -> _Packed | None:
@@ -3308,9 +3310,7 @@ class Handler(BaseHTTPRequestHandler):
                     ser_sigs = tuple((hid, file_sig(sdir / f"{hid}.jsonl")) for hid in cfg_hs)
             except ConfigError:
                 ser_sigs = ()
-            dbp = DB.db_path()
-            db_sigs = (file_sig(dbp), file_sig(Path(str(dbp) + "-wal")))
-            return (vis_lkey, pid, range_key), (vis_ver, ser_sigs, db_sigs)
+            return (vis_lkey, pid, range_key), (vis_ver, ser_sigs, DB.usage_rev())
 
         def _build(u: U.Ident) -> _Packed | None:
             data = U.view_pool_series(u, snapshot(), pid, range_key=range_key)

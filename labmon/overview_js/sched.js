@@ -698,14 +698,19 @@ function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "
 
 // 算力池可视化辅助（#437、#548、#662、#889、#1120）：视角判定、人色统一、逐卡归属（复用 common.js 唯一 hostGpuCards）、双视角卡位条/排行条/资源水位摘要与机架卡
 const POOL_FOLDS = new Set();
-// 算力池历史用量曲线按需缓存与 UI 状态（#1153）：key 为 `${pid}:${range}`，带单调序号防并发切范围乱序
+// 算力池历史用量曲线按需缓存与 UI 状态（#1153、#1634）：key 为 `${pid}:${range}`，带单调序号防并发切范围乱序
 const PSER = {};
 let PSER_SEQ = 0;
+let PSER_PREWARM_TIMER = null;
+let PSER_SKIP_ENSURE = "";
+const PSER_MIN_REFRESH_MS = 15000;
+const PSER_PREWARM_DELAY_MS = 800;
 const PHIST_UI = {};
 const PHKG = {};
 function poolHistClear(resetFocus = false) {
   for (const k of Object.keys(PHKG)) delete PHKG[k];
   if (resetFocus) {
+    if (PSER_PREWARM_TIMER) { clearTimeout(PSER_PREWARM_TIMER); PSER_PREWARM_TIMER = null; }
     for (const st of Object.values(PHIST_UI)) st.focus = null;
   }
 }
@@ -732,47 +737,128 @@ function poolSeriesData(pid, range) {
   const c = PSER[pid + ":" + range];
   return {data: c?.data || null, busy: !!c?.busy, err: c?.err || null};
 }
-function ensurePoolSeries(pid, range) {
-  if (!LIVE || !pid || (range !== "24h" && range !== "7d")) return;
-  if (D?._pool_series?.[pid]?.[range]) return;
+function poolHistVisiblePid(cr = route()) {
+  if (!cr || cr.kind !== "pool") return "";
+  const {shared, tab} = poolPageState(cr);
+  if (tab === "shared") {
+    const cur = shared.length ? pickEntityItem(shared, cr.item, h => h.id) : null;
+    return cur ? "host:" + cur.id : "";
+  }
+  const ps = D.pool?.pools || [];
+  if (D.pool?.error || !ps.length) return "";
+  const cur = pickEntityItem(ps, cr.item, p => p.id);
+  return cur ? cur.id : "";
+}
+function poolSeriesNeedFetch(pid, range, opts = {}) {
+  if (!LIVE || !pid || (range !== "24h" && range !== "7d")) return false;
+  if (!opts.force && D?._pool_series?.[pid]?.[range]) return false;
   const k = pid + ":" + range, c = PSER[k], gen = D.generated;
-  if (c && (c.busy || c.gen === gen || (c.err && c.errGen === gen))) return;
-  setTimeout(() => loadPoolSeries(pid, range));
+  if (!opts.force && PSER_SKIP_ENSURE === k) return false;
+  if (c && c.busy && !opts.force) return false;
+  if (opts.force) return true;
+  if (!c) return true;
+  if (c.gen === gen) return false;
+  if (c.err && c.errGen === gen) return false;
+  // 已有缓存时对未显式强制的后台刷新做最小间隔与快照推进差节流，防跨 D.generated 连续重拉风暴
+  if (c.data && typeof c.gen === "number" && typeof gen === "number") {
+    const gapS = range === "7d" ? 300 : 60;
+    if (Math.abs(gen - c.gen) < gapS && c.fetchedAt && (Date.now() - c.fetchedAt) < PSER_MIN_REFRESH_MS) return false;
+  }
+  return true;
+}
+function schedulePoolSeriesPrewarm(pid) {
+  if (!LIVE || !pid || document.hidden) return;
+  if (D?._pool_series?.[pid]?.["7d"]) return;
+  const k7 = pid + ":7d", c7 = PSER[k7];
+  if (c7 && (c7.data || c7.busy || c7.gen === D.generated || (c7.err && c7.errGen === D.generated))) return;
+  if (PSER_PREWARM_TIMER) clearTimeout(PSER_PREWARM_TIMER);
+  const targetGen = D.generated;
+  PSER_PREWARM_TIMER = setTimeout(() => {
+    PSER_PREWARM_TIMER = null;
+    if (!LIVE || document.hidden || D.generated !== targetGen) return;
+    if (poolHistVisiblePid() !== pid || poolHistState(pid).range !== "24h") return;
+    const cur7 = PSER[k7];
+    if (cur7 && (cur7.data || cur7.busy || cur7.gen === D.generated || (cur7.err && cur7.errGen === D.generated))) return;
+    loadPoolSeries(pid, "7d", {silent: true});
+  }, PSER_PREWARM_DELAY_MS);
+}
+function ensurePoolSeries(pid, range, opts = {}) {
+  if (!poolSeriesNeedFetch(pid, range, opts)) return false;
+  const k = pid + ":" + range, cur = PSER[k];
+  const seq = ++PSER_SEQ;
+  PSER[k] = {
+    data: cur?.data || null,
+    gen: cur?.gen ?? null,
+    busy: true,
+    err: null,
+    errGen: null,
+    seq,
+    fetchedAt: cur?.fetchedAt || 0,
+  };
+  setTimeout(() => loadPoolSeries(pid, range, {seq, force: !!opts.force}));
+  return true;
 }
 async function loadPoolSeries(pid, range, opts = {}) {
   if (!LIVE || !pid || (range !== "24h" && range !== "7d")) return;
   const k = pid + ":" + range, gen = D.generated, cur = PSER[k];
-  if (!opts.force && cur && (cur.busy || cur.gen === gen || (cur.err && cur.errGen === gen))) return;
-  const seq = ++PSER_SEQ;
+  let seq;
+  if (opts.seq != null) {
+    if (cur?.seq !== opts.seq) return;
+    seq = opts.seq;
+  } else {
+    if (!opts.force && !poolSeriesNeedFetch(pid, range)) return;
+    seq = ++PSER_SEQ;
+  }
   const etagKey = "pser:" + k;
   if (!cur?.data || opts.force) etagClear(etagKey);
   const prevData = cur?.data || null;
-  PSER[k] = {data: prevData, gen: cur?.gen ?? null, busy: true, err: null, errGen: null, seq};
-  let changed = false;
+  const prevFetchedAt = cur?.fetchedAt || 0;
+  PSER[k] = {data: prevData, gen: cur?.gen ?? null, busy: true, err: null, errGen: null, seq, fetchedAt: prevFetchedAt};
+  let changed = false, wasOk = false, wasNotModified = false, dataGen = gen;
   try {
     const target = pid.startsWith("host:") ? "host/" + encodeURIComponent(pid.slice(5)) : "pool/" + encodeURIComponent(pid);
     const res = await etagFetch(`api/${target}/series.json?range=${encodeURIComponent(range)}`, etagKey, {retry: true});
     if (PSER[k]?.seq !== seq) return;
+    const nowMs = Date.now();
+    wasOk = true;
     if (res.notModified) {
-      PSER[k] = {data: prevData, gen, busy: false, err: null, errGen: null, seq};
+      wasNotModified = true;
+      PSER[k] = {data: prevData, gen, busy: false, err: null, errGen: null, seq, fetchedAt: nowMs};
       changed = true;
     } else {
-      PSER[k] = {data: res.body || null, gen, busy: false, err: null, errGen: null, seq};
+      const body = res.body || null;
+      const respGen = typeof body?.generated === "number" && Number.isFinite(body.generated) ? body.generated : gen;
+      dataGen = typeof gen === "number" ? Math.max(gen, respGen) : respGen;
+      PSER[k] = {data: body, gen: dataGen, busy: false, err: null, errGen: null, seq, fetchedAt: nowMs};
       changed = true;
     }
   } catch (e) {
     if (PSER[k]?.seq !== seq) return;
-    PSER[k] = {data: prevData, gen: cur?.gen ?? null, busy: false, err: e.message || String(e), errGen: gen, seq};
+    PSER[k] = {data: prevData, gen: cur?.gen ?? null, busy: false, err: e.message || String(e), errGen: gen, seq, fetchedAt: prevFetchedAt};
     changed = true;
   }
-  const cr = route();
-  const onPoolRange = cr.kind === "pool" && poolHistState(pid).range === range;
+  const onPoolRange = poolHistVisiblePid() === pid && poolHistState(pid).range === range;
   if (D.generated !== gen) {
-    if (onPoolRange) ensurePoolSeries(pid, range);
-    if (changed && onPoolRange) render(false);
+    // 刚拿回 200 新数据且差值不大时先立即渲染，不盲目二次全量重拉；仅在 304 确认过期或差值很大时补拉
+    const gapS = range === "7d" ? 300 : 60;
+    const staleDelta = typeof dataGen === "number" && typeof D.generated === "number" ? Math.abs(D.generated - dataGen) : gapS;
+    const shouldRefetch = wasOk && onPoolRange && !opts.silent && (
+      (wasNotModified && staleDelta >= gapS) || staleDelta >= 600
+    );
+    if (shouldRefetch) ensurePoolSeries(pid, range);
+    if (changed && onPoolRange) {
+      if (shouldRefetch) render(false);
+      else {
+        const prevSkip = PSER_SKIP_ENSURE;
+        PSER_SKIP_ENSURE = k;
+        try { render(false); } finally { PSER_SKIP_ENSURE = prevSkip; }
+      }
+    }
+    if (wasOk && !opts.silent && range === "24h" && onPoolRange && !shouldRefetch) schedulePoolSeriesPrewarm(pid);
     return;
   }
   if (changed && onPoolRange) render(false);
+  if (wasOk && !opts.silent && range === "24h" && onPoolRange) schedulePoolSeriesPrewarm(pid);
 }
 function poolHistAct(act, pid, val) {
   if (!pid) return;
@@ -784,8 +870,8 @@ function poolHistAct(act, pid, val) {
   } else if (act === "range" && (val === "24h" || val === "7d")) {
     if (st.range === val) return;
     st.range = val;
+    if (PSER_PREWARM_TIMER && val === "7d") { clearTimeout(PSER_PREWARM_TIMER); PSER_PREWARM_TIMER = null; }
     render(false);
-    ensurePoolSeries(pid, val);
   } else if (act === "metric" && (val === "gpu" || val === "cpu")) {
     if (st.metric === val) return;
     st.metric = val;

@@ -4507,7 +4507,7 @@ function registerGuiSimplificationA(ctx) {
     const S = structuredClone(OV);
     const A = accCtx(S, ADMIN_ME);
     const pending = [], timers = [];
-    A.setTimeout = fn => { timers.push(fn); return timers.length; };
+    A.setTimeout = (fn, ms) => { if ((ms || 0) <= 0) timers.push(fn); return timers.length; };
     const flushTimers = async () => { while (timers.length) timers.shift()(); await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0)); };
     A.fetch = (u, o) => new Promise(resolve => {
       pending.push({u, o, resolve});
@@ -4735,7 +4735,7 @@ function registerGuiSimplificationA(ctx) {
     S.generated = NOW;
     const A = accCtx(S, ADMIN_ME);
     const pending = [], timers = [];
-    A.setTimeout = fn => { timers.push(fn); return timers.length; };
+    A.setTimeout = (fn, ms) => { if ((ms || 0) <= 0) timers.push(fn); return timers.length; };
     const flush = async () => {
       for (let i = 0; i < 3; i++) {
         await new Promise(r => setTimeout(r, 0));
@@ -4835,6 +4835,144 @@ function registerGuiSimplificationA(ctx) {
     ok(run(A, 'Object.keys(PHKG).length > 0'), "回到算力池页应重新注册 PHKG 句柄");
     page(A, "#/");
     ok(run(A, 'Object.keys(PHKG).length === 0'), "离开算力池页切回首页应清理 PHKG 句柄");
+  });
+
+  t("overview", "#1634 算力池/共享主机 24h↔7d 同步 busy、去重调度、切回保留旧数据、防风暴与静默预热", async () => {
+    const T0 = OV.generated;
+    const mkSer = (id, range, gen = T0) => {
+      const bucket_s = range === "7d" ? 3600 : 600, n = range === "7d" ? 4 : 4;
+      const start = gen - n * bucket_s;
+      const ts = Array.from({length: n}, (_, i) => start + i * bucket_s);
+      const vals = ts.map(() => 50.0);
+      return {
+        id, range, generated: gen, start, end: gen, bucket_s, ts, hosts_total: 1, covered_buckets: n,
+        metrics: {gpu: vals, vram_pct: vals, vram_used: vals, vram_total: ts.map(() => 100), cpu_pct: vals, cpu_used: vals, cpu_total: ts.map(() => 100), mem_pct: vals, mem_used: vals, mem_total: ts.map(() => 100), hosts_n: ts.map(() => 1)},
+        summary: {
+          gpu: {avg: 50, peak: 50, peak_ts: ts[0]},
+          vram: {avg_pct: 50, peak_pct: 50, peak_used: 50, peak_total: 100, peak_ts: ts[0]},
+          cpu: {avg_used: 50, avg_pct: 50, peak_used: 50, peak_used_ts: ts[0], peak_pct: 50, peak_pct_ts: ts[0], peak_pct_used: 50, peak_ts: ts[0]},
+          mem: {avg_pct: 50, peak_pct: 50, peak_used: 50, peak_total: 100, peak_ts: ts[0]},
+        },
+        usage: {scope: "admin", members: [{key: "alice", label: "Alice", gpu_h: range === "7d" ? 88.8 : 11.1, cpu_h: 4.0, gpu: ts.map(() => 1), cpu: ts.map(() => 1)}]},
+      };
+    };
+    const mkResp = (body, etag) => ({ok: true, status: 200, headers: {get: k => k.toLowerCase() === "etag" ? etag : null}, json: async () => body});
+    const mkCtx1634 = () => {
+      const S = structuredClone(OV);
+      S.generated = T0;
+      S.pool.pools.push({...structuredClone(S.pool.pools[0]), id: "east", host_id: "pool:east", label: "东池"});
+      S.hosts.push({
+        id: "sh1", label: "共享sh1", worker_up: true,
+        caps: {tenancy: "public", source: "hosts", link: "ssh", home: ["local", "sh1"]},
+        shared_board: {id: "sh1", user_stats: [], crank_n: 0, online: true, gpus: 1, running: 0, queued: 0, free_gpus: 1, alloc_24h: 0, alloc_24h_cov: 1000, util_24h: 0, util_24h_cov: 1000},
+        status: {info: {gpus: [{uuid: "G0", i: 0, name: "A100", total: 40960, used: 0}]}, running: [], waiting: []},
+      });
+      const A = accCtx(S, ADMIN_ME);
+      const pending = [], q0 = [], qPre = [];
+      let nextTid = 1;
+      const canceled = new Set();
+      A.setTimeout = (fn, ms) => {
+        const id = nextTid++;
+        if ((ms || 0) >= 800) qPre.push({id, fn, ms});
+        else q0.push({id, fn, ms: ms || 0});
+        return id;
+      };
+      A.clearTimeout = id => { canceled.add(id); };
+      A.fetch = (u, o) => new Promise(resolve => pending.push({u, o, resolve}));
+      const flush0 = async () => {
+        for (let i = 0; i < 3; i++) {
+          await new Promise(r => setTimeout(r, 0));
+          while (q0.length) { const it = q0.shift(); if (!canceled.has(it.id)) it.fn(); }
+        }
+      };
+      const flushPre = async () => {
+        while (qPre.length) { const it = qPre.shift(); if (!canceled.has(it.id)) it.fn(); }
+        await flush0();
+      };
+      return {A, pending, q0, qPre, canceled, flush0, flushPre};
+    };
+
+    // 1. 同步 busy + 去重定时器 + 静默预热 7d（800ms、不重绘 24h、点 7d 秒开）
+    const {A, pending, q0, qPre, flush0, flushPre} = mkCtx1634();
+    const h0 = page(A, "#/pool/public/shared");
+    has(h0, "历史曲线加载中…", "首帧应同步标记 busy 并显示加载中");
+    ok(!h0.includes("正在准备历史曲线…"), "首帧不得误显正在准备");
+    ok(q0.length === 1, "首屏仅应排 1 次请求定时器，实际：" + q0.length);
+    run(A, "render(false)");
+    ok(q0.length === 1, "重复 render 不得重复排队请求定时器，实际：" + q0.length);
+    await flush0();
+    ok(pending.length === 1 && pending[0].u === "api/pool/shared/series.json?range=24h");
+    pending[0].resolve(mkResp(mkSer("shared", "24h", T0), '"s24"'));
+    await flush0();
+    has(el(A, "view").innerHTML, "11.1", "24h 返回后应立即渲染");
+    ok(qPre.length === 1 && qPre[0].ms === 800, "24h 完成后应以 800ms 延迟调度 7d 静默预热");
+    let renders = 0;
+    const origRender = A.render;
+    A.render = (...args) => { renders++; return origRender(...args); };
+    await flushPre();
+    ok(pending.length === 2 && pending[1].u === "api/pool/shared/series.json?range=7d", "预热应拉取 7d");
+    pending[1].resolve(mkResp(mkSer("shared", "7d", T0), '"s7"'));
+    await flush0();
+    ok(renders === 0, "静默预热 7d 返回不得触发当前 24h 视图重绘，实际：" + renders);
+    has(el(A, "view").innerHTML, "11.1");
+    run(A, 'poolHistAct("range", "shared", "7d")');
+    ok(q0.length === 0 && pending.length === 2, "预热后点 7天 应零请求秒开");
+    ok(!el(A, "view").innerHTML.includes("is-busy"), "秒开预热缓存不应带 is-busy");
+    has(el(A, "view").innerHTML, "88.8");
+    A.render = origRender;
+
+    // 2. 切回已缓存范围保留旧数据 + 跨 D.generated 200 返回先渲染不风暴重拉
+    run(A, 'D.generated += 120; poolHistAct("range", "shared", "24h")');
+    const hBack24 = el(A, "view").innerHTML;
+    has(hBack24, 'class="ph-svg-wrap is-busy"', "切回已缓存但需刷新的 24h 应保留旧图并带 is-busy");
+    has(hBack24, "11.1", "切回 24h 不得清空回退白屏");
+    ok(!hBack24.includes("历史曲线加载中…"), "有旧缓存时绝不回退加载空态");
+    ok(q0.length === 1, "poolHistAct(range) 不得重复排两次 setTimeout，实际：" + q0.length);
+    await flush0();
+    ok(pending.length === 3 && pending[2].u === "api/pool/shared/series.json?range=24h");
+    run(A, 'D.generated += 60');
+    pending[2].resolve(mkResp(mkSer("shared", "24h", T0 + 120), '"s24-v2"'));
+    await flush0();
+    ok(pending.length === 3 && !el(A, "view").innerHTML.includes("is-busy"), "200 返回时差值仅 60s 应先渲染且不立即二次重拉");
+    // 7d 请求飞行中 D.generated 推进 60s 后 200 返回：同样先渲染不风暴重拉
+    run(A, 'D.generated += 300; poolHistAct("range", "shared", "7d")');
+    has(el(A, "view").innerHTML, 'class="ph-svg-wrap is-busy"', "切回已缓存但已跨 5 分钟的 7d 应保留旧图并带 is-busy");
+    has(el(A, "view").innerHTML, "88.8");
+    await flush0();
+    ok(pending.length === 4 && pending[3].u === "api/pool/shared/series.json?range=7d");
+    run(A, 'D.generated += 60');
+    pending[3].resolve(mkResp(mkSer("shared", "7d", T0 + 480), '"s7-v2"'));
+    await flush0();
+    ok(pending.length === 4 && !el(A, "view").innerHTML.includes("is-busy"), "7d 200 返回时差值 60s 应先渲染且不风暴重拉");
+
+    // 3. 切到另一池时旧池回包不误重绘；页面隐藏时不预热；共享主机 #/pool/shared/sh1 返回后精确重绘
+    const X = mkCtx1634();
+    page(X.A, "#/pool/public/shared");
+    await X.flush0();
+    page(X.A, "#/pool/public/east");
+    await X.flush0();
+    let eastRenders = 0;
+    const origEastRender = X.A.render;
+    X.A.render = (...args) => { eastRenders++; return origEastRender(...args); };
+    X.pending[0].resolve(mkResp(mkSer("shared", "24h", T0), '"ea"'));
+    await X.flush0();
+    ok(eastRenders === 0 && X.qPre.length === 0, "旧池回包不得误重绘当前东池或触发旧池预热");
+    X.A.render = origEastRender;
+    // document.hidden = true 时 24h 返回不调度预热
+    X.A.document.hidden = true;
+    X.pending[1].resolve(mkResp(mkSer("east", "24h", T0), '"eb"'));
+    await X.flush0();
+    ok(X.qPre.length === 0, "页面不可见时不得调度 7d 静默预热");
+    X.A.document.hidden = false;
+    // 共享主机路由 #/pool/shared/sh1 精确重绘
+    page(X.A, "#/pool/shared/sh1");
+    has(el(X.A, "view").innerHTML, "历史曲线加载中…");
+    await X.flush0();
+    const shIdx = X.pending.findIndex(x => x.u === "api/host/sh1/series.json?range=24h");
+    ok(shIdx >= 0, "进入 #/pool/shared/sh1 应请求 host/sh1/series.json?range=24h");
+    X.pending[shIdx].resolve(mkResp(mkSer("host:sh1", "24h", T0), '"sh24"'));
+    await X.flush0();
+    has(el(X.A, "view").innerHTML, 'class="ph-svg"', "共享主机 24h 返回后应第一时间精确重绘");
   });
 
   ta("overview", "同物理节点合并多卡：入口显隐、预览门控、发起合并、单卡保底与英文渲染（#1508）", async () => {

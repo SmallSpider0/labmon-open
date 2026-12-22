@@ -2110,6 +2110,21 @@ def events_sig() -> CacheSignature:
     return (str(state_dir()),) + _table_gen("events")
 
 
+def usage_rev() -> CacheSignature:
+    """曲线只读复核。用量代次覆盖修订和裁剪，主键末行也能感知独立连接直接追加。"""
+    path = db_path()
+    ident = db_ident()
+    if ident is not None:
+        try:
+            with _read_conn(path) as conn:
+                gen = _get_gens(conn, ("usage",))
+                top = conn.execute("SELECT MAX(id) FROM usage").fetchone()[0]
+                return (*ident, *gen, top or 0)
+        except (OSError, sqlite3.Error):
+            pass
+    return (str(path),)
+
+
 def usage_sig() -> CacheSignature:
     """usage 的轻量单调版本签名（唯一实现），供 disk._view_sig 与 ephemeral.colab_sig 缓存失效。"""
     migrate_usage()
@@ -3480,7 +3495,7 @@ def query_usage(
     require_root: bool = False,
     require_wait: bool = False,
     st_in: list[str] | set[str] | tuple[str, ...] | None = None,
-    order_by: str = "id ASC",
+    order_by: str | None = "id ASC",
 ) -> list[tuple[str, JsonRow]]:
     """usage 表统一复合索引查询入口（occupancy / sched_view / gpu_mine / _attempts / _hist_payload / disk / waits / ephemeral / queuectl 共用）。"""
     migrate_usage()
@@ -3546,7 +3561,8 @@ def query_usage(
     allowed_orders = {"id ASC", "id DESC", "t ASC, id ASC", "t DESC, id DESC", "s ASC, id ASC", "s DESC, id DESC"}
     ob = order_by if order_by in allowed_orders else "id ASC"
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-    sql = f"SELECT host, payload FROM usage{where} ORDER BY {ob}"
+    order = f" ORDER BY {ob}" if order_by is not None else ""
+    sql = f"SELECT host, payload FROM usage{where}{order}"
     with _read_conn(path) as conn:
         rows = conn.execute(sql, params).fetchall()
     out: list[tuple[str, JsonRow]] = []
