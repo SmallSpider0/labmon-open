@@ -1356,6 +1356,81 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
             else:
                 os.environ["LABMON_AGENT_TOKEN"] = old_env
 
+    def test_ensure_bundle_concurrent_once_and_atomic_replace(self):
+        """#1584：并发调用 ensure_bundle 仅拉取/解包一次，且走原子替换不调用 shutil.move。"""
+        import sys
+        agent = LA.LabmonAgent(
+            [self.url], "ag-node", self.agent_tok,
+            data_root=str(self.work_dir),
+            worker_home=str(self.wh_dir),
+            python_bin=sys.executable,
+        )
+        ok, msg = agent.ensure_bundle(force=True)
+        self.assertTrue(ok, msg)
+        want_sha, orig_req = "sha-next-1584", agent.http.request
+        calls, results = [], []
+        entered, second_entered, gate = threading.Event(), threading.Event(), threading.Event()
+        real_lock = agent._bundle_lock
+
+        class _TrackLock:
+            def __enter__(self_l):
+                if entered.is_set():
+                    second_entered.set()
+                real_lock.acquire()
+                return self_l
+
+            def __exit__(self_l, *exc):
+                real_lock.release()
+
+        def slow_req(method, path, *args, **kwargs):
+            code, data = orig_req(method, path, *args, **kwargs)
+            if path == "/api/agent/bundle":
+                calls.append(1)
+                entered.set()
+                gate.wait(5)
+                if isinstance(data, dict):
+                    data = dict(data, sha256=want_sha)
+            return code, data
+
+        def worker():
+            results.append(agent.ensure_bundle(expected_sha=want_sha))
+
+        agent._bundle_lock = _TrackLock()
+        with mock.patch.object(agent.http, "request", side_effect=slow_req), \
+                mock.patch.object(LA.shutil, "move", side_effect=AssertionError("禁止非原子 shutil.move")):
+            t1, t2 = threading.Thread(target=worker), threading.Thread(target=worker)
+            t1.start()
+            self.assertTrue(entered.wait(5))
+            t2.start()
+            self.assertTrue(second_entered.wait(5))
+            gate.set()
+            t1.join(5)
+            t2.join(5)
+        self.assertEqual(sorted(results), [(True, "已是最新"), (True, "已更新 worker 代码包")])
+        self.assertEqual(len(calls), 1)
+        # 另一实例内存 _bundle_sha 滞后，磁盘 .agent_bundle_sha 已更新 → 二次校验直接跳过
+        agent2 = LA.LabmonAgent([self.url], "ag-node", self.agent_tok,
+                                data_root=str(self.work_dir), worker_home=str(self.wh_dir), python_bin=sys.executable)
+        agent2._bundle_sha = "sha-stale"
+        with mock.patch.object(agent2.http, "request", side_effect=AssertionError("不应重复拉包")):
+            self.assertEqual(agent2.ensure_bundle(expected_sha=want_sha), (True, "已是最新"))
+        self.assertEqual(agent2._bundle_sha, want_sha)
+
+    def test_atomic_replace_windows_retries_permission_error(self):
+        """#1584：单文件运行无 worker.osutil 时，Windows 下 PermissionError 退避重试 os.replace。"""
+        attempts = []
+
+        def fake_replace(src, dst):
+            attempts.append((src, dst))
+            if len(attempts) < 3:
+                raise PermissionError("busy")
+
+        with mock.patch.object(LA, "_load_worker_osutil", return_value=None), \
+                mock.patch.object(LA.os, "name", "nt"), \
+                mock.patch.object(LA.os, "replace", side_effect=fake_replace):
+            LA._atomic_replace("a.tmp", "a.py")
+        self.assertEqual(len(attempts), 3)
+
     def test_agent_cli_compat_with_windows_task_flags(self):
         """兼容 #403 Windows 计划任务脚本的 --server / 省略 run 写法，并验证 main 解析后抹除 LABMON_AGENT_TOKEN。"""
         tf = self.work_dir / "tok.secret"

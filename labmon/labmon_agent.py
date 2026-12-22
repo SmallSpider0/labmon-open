@@ -235,6 +235,27 @@ def _write_atomic(path: str, text: str, mode: Optional[int] = None) -> None:
     os.replace(tmp, path)
 
 
+def _atomic_replace(src: str, dst: str, worker_home: Optional[str] = None) -> None:
+    """跨平台原子替换：优先复用唯一实现 worker.osutil.atomic_replace，独立单文件时做同口径 Windows 退避重试。"""
+    osutil = _load_worker_osutil(worker_home)
+    if osutil is not None and hasattr(osutil, "atomic_replace"):
+        osutil.atomic_replace(src, dst)
+        return
+    if os.name != "nt" and sys.platform != "win32":
+        os.replace(src, dst)
+        return
+    last_err: Optional[OSError] = None
+    for i in range(6):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as e:
+            last_err = e
+            time.sleep(0.01 * (i + 1))
+    if last_err is not None:
+        raise last_err
+
+
 _OSUTIL_MOD_CACHE: Dict[str, Any] = {}
 _WIN_K32_CACHE: Optional[Any] = None
 
@@ -676,6 +697,7 @@ class LabmonAgent:
         self._wake_sync = threading.Event()
         self._cfg_lock = threading.Lock()
         self._sync_lock = threading.RLock()
+        self._bundle_lock = threading.Lock()
         self._sync_req_timeout: Optional[float] = None
         self._host_cfg: Dict[str, Any] = {}
         self._probe_spec: Optional[Dict[str, Any]] = None
@@ -720,22 +742,43 @@ class LabmonAgent:
     def _host_dir(self, wh: Optional[str] = None) -> str:
         return os.path.join(wh or self.worker_home, "hosts", self.host_id)
 
-    def _sha_file(self) -> str:
-        return os.path.join(self.worker_home, ".agent_bundle_sha")
+    def _sha_file(self, worker_home: Optional[str] = None) -> str:
+        return os.path.join(worker_home or self.worker_home, ".agent_bundle_sha")
 
-    def _read_bundle_sha(self) -> Optional[str]:
+    def _read_bundle_sha(self, worker_home: Optional[str] = None) -> Optional[str]:
         try:
-            with open(self._sha_file(), "r", encoding="utf-8") as fh:
+            with open(self._sha_file(worker_home), "r", encoding="utf-8") as fh:
                 return fh.read().strip() or None
         except OSError:
             return None
 
-    def _save_bundle_sha(self, sha: str) -> None:
+    def _save_bundle_sha(self, sha: str, worker_home: Optional[str] = None) -> None:
+        wh = worker_home or self.worker_home
         try:
-            _write_atomic(self._sha_file(), sha + "\n")
+            _write_atomic(self._sha_file(wh), sha + "\n")
         except OSError:
             pass
-        self._bundle_sha = sha
+        with self._cfg_lock:
+            if os.path.normpath(self.worker_home) == os.path.normpath(wh):
+                self._bundle_sha = sha
+
+    def _bundle_up_to_date(self, wh: str, wpath: str, ppath: str, expected_sha: Optional[str]) -> bool:
+        if not (os.path.isfile(wpath) and os.path.isfile(ppath)):
+            return False
+        if not expected_sha:
+            return True
+        with self._cfg_lock:
+            same_wh = os.path.normpath(self.worker_home) == os.path.normpath(wh)
+            mem_sha = self._bundle_sha if same_wh else None
+        if expected_sha == mem_sha:
+            return True
+        disk_sha = self._read_bundle_sha(wh)
+        if disk_sha and expected_sha == disk_sha:
+            with self._cfg_lock:
+                if os.path.normpath(self.worker_home) == os.path.normpath(wh):
+                    self._bundle_sha = disk_sha
+            return True
+        return False
 
     def _apply_host_cfg(self, hcfg: dict) -> bool:
         """应用服务端下发的主机配置；若 worker_home 发生变化，使旧目录的路径相关缓存失效并返回 True。"""
@@ -824,16 +867,25 @@ class LabmonAgent:
 
     # ---------------- 拉取与安装 worker bundle ----------------
     def ensure_bundle(self, expected_sha: Optional[str] = None, force: bool = False) -> Tuple[bool, str]:
-        wpath = os.path.join(self.worker_home, "labmon_worker.py")
-        ppath = os.path.join(self.worker_home, "probe.py")
-        if not force and os.path.isfile(wpath) and os.path.isfile(ppath):
-            if not expected_sha or expected_sha == self._bundle_sha:
+        with self._bundle_lock:
+            with self._cfg_lock:
+                wh = self.worker_home
+            wpath = os.path.join(wh, "labmon_worker.py")
+            ppath = os.path.join(wh, "probe.py")
+            if not force and self._bundle_up_to_date(wh, wpath, ppath, expected_sha):
                 return True, "已是最新"
+            os.makedirs(wh, exist_ok=True)
+            lock_path = os.path.join(wh, ".agent_bundle.lock")
+            with _FileLock(lock_path, worker_home=wh):
+                if not force and self._bundle_up_to_date(wh, wpath, ppath, expected_sha):
+                    return True, "已是最新"
+                return self._fetch_and_install_bundle(wh, ppath)
+
+    def _fetch_and_install_bundle(self, wh: str, ppath: str) -> Tuple[bool, str]:
         code, data = self.http.request("GET", "/api/agent/bundle", timeout=45.0)
         if code != 200 or not isinstance(data, dict) or not data.get("bundle_b64"):
             return False, "拉取 worker 代码包失败（HTTP %s：%s）" % (code, data.get("error") if isinstance(data, dict) else "")
-        os.makedirs(self.worker_home, exist_ok=True)
-        tmp_dir = tempfile.mkdtemp(prefix=".deploy.", dir=self.worker_home)
+        tmp_dir = tempfile.mkdtemp(prefix=".deploy.", dir=wh)
         try:
             raw = base64.b64decode(data["bundle_b64"])
             with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
@@ -843,13 +895,13 @@ class LabmonAgent:
                 tf.extractall(tmp_dir)
             pkg_names = data.get("pkg_names") or []
             if pkg_names:
-                wdir = os.path.join(self.worker_home, "worker")
+                wdir = os.path.join(wh, "worker")
                 os.makedirs(wdir, exist_ok=True)
                 src_wdir = os.path.join(tmp_dir, "worker")
                 if os.path.isdir(src_wdir):
                     for fn in os.listdir(src_wdir):
                         if fn.endswith(".py"):
-                            shutil.move(os.path.join(src_wdir, fn), os.path.join(wdir, fn))
+                            _atomic_replace(os.path.join(src_wdir, fn), os.path.join(wdir, fn), worker_home=wh)
                 keep = set(pkg_names)
                 for fn in os.listdir(wdir):
                     if fn.endswith(".py") and fn not in keep:
@@ -861,16 +913,22 @@ class LabmonAgent:
             for fname in ("ka.sh", "labmon_worker.py"):
                 src = os.path.join(tmp_dir, fname)
                 if os.path.isfile(src):
-                    dst = os.path.join(self.worker_home, fname)
-                    shutil.move(src, dst)
                     try:
-                        os.chmod(dst, 0o755)
+                        os.chmod(src, 0o755)
                     except OSError:
                         pass
+                    _atomic_replace(src, os.path.join(wh, fname), worker_home=wh)
             if isinstance(data.get("probe_py"), str) and data["probe_py"]:
-                _write_atomic(ppath, data["probe_py"], mode=0o644)
+                probe_tmp = os.path.join(tmp_dir, "probe.py")
+                with open(probe_tmp, "w", encoding="utf-8") as fh:
+                    fh.write(data["probe_py"])
+                try:
+                    os.chmod(probe_tmp, 0o644)
+                except OSError:
+                    pass
+                _atomic_replace(probe_tmp, ppath, worker_home=wh)
             if data.get("sha256"):
-                self._save_bundle_sha(str(data["sha256"]))
+                self._save_bundle_sha(str(data["sha256"]), worker_home=wh)
             return True, "已更新 worker 代码包"
         except Exception as e:  # noqa: BLE001
             return False, "解包 worker 代码失败：%s" % e
@@ -1537,7 +1595,7 @@ class LabmonAgent:
                 return {"ok": True, "rc": 0, "out": r_ls.stdout}
             cmd = [py, wpath, "run", "--host", hid, "--daemon"]
         else:
-            ok, msg = self.ensure_bundle(expected_sha=want_sha, force=bool(want_sha and want_sha != self._bundle_sha) or not os.path.isfile(wpath))
+            ok, msg = self.ensure_bundle(expected_sha=want_sha, force=not os.path.isfile(wpath))
             if not ok:
                 return {"ok": False, "rc": 1, "out": msg, "error": msg}
             r_ls = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15, shell=False, **_no_window_kwargs())
