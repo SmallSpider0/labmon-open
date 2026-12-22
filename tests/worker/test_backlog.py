@@ -1,6 +1,6 @@
 """算力池共享清单的积压推演（#671 PR2）：还没认领的行不再只放在积压推演机一台的卡上推，各消费者（池内成员与同共享盘借来的主机）
 从本机推演里报容量快照（shared_room：推演口径的快照字段与本机 plan 的记账行，逐行原样），积压推演机拼回快照，经准入核心 place 判放不放得下，
-按“最早能放下的领下一行”用事件堆推（backlog_sched 调 pure.event_sched，Graham list scheduling）；只出展示与依赖用的时刻，不驱动挪动。
+按事件堆逐行推演（backlog_sched 调 pure.event_clock），条件相近时沿用上次位置。只出展示与依赖用的时刻，不驱动挪动。
 借来的主机约定归还前跑不完的行不派给它。"""
 from __future__ import annotations
 
@@ -291,6 +291,108 @@ class BackfillBoundaryTest(UnitBase, SmallTest):
             runner._refill_priv(state, n)
         self.assertEqual(len(state["left"]), self.m.PAR_MAX)
         self.assertEqual(state["chunks"][0][0], n - self.m.PAR_MAX)
+
+
+class ForecastStickyTest(UnitBase, SmallTest):
+    """用发布后的物理卡号和诊断口径比较两轮共享推演。"""
+
+    def plan(self, views, prev=None, count=1, par=8):
+        lane = dict(key="queue-a", project="proj-a", since=T, par=par, hosts=list(views),
+                    jobs=[row("job-%d" % i, 10, vram=36, excl="gpu") for i in range(count)])
+        out, stuck = self.m.backlog_sched(T, [lane], views, prev_place=prev)
+        self.assertEqual(stuck, {})
+        self.w.info = {"gpus": []}
+        info = {"queue-a": dict(project="proj-a", shared="pool-a")}
+        return dict(t=T, lanes=self.w.plan_lanes([], out, stuck, info, {}))
+
+    def test_release_jitter(self):
+        fc = self.m.forecast
+        for split in (False, True):
+            def rooms(delay):
+                a, b = (10 + delay / 60, 40), (10, 40)
+                return {"host-a": view(a), "host-b": view(b)} if split else {"host-a": view(a, b)}
+
+            for par in (8, 2):
+                with self.subTest(split=split, par=par):
+                    old = self.plan(rooms(0), count=83, par=par)
+                    if par == 8:
+                        cold = self.plan(rooms(1), count=83, par=par)
+                        drift = fc._plan_drift(old, cold, "host-a")
+                        self.assertEqual(drift["moved_host" if split else "moved_gpu"], 83)
+                    new = self.plan(rooms(1), fc._prev_place(old, T), count=83, par=par)
+                    drift = fc._plan_drift(old, new, "host-a")
+                    self.assertEqual((drift["common_jobs"], drift["moved_host"], drift["moved_gpu"]), (83, 0, 0))
+                    before, after = dict(fc._future_jobs(old)), dict(fc._future_jobs(new))
+                    self.assertLessEqual(max(abs(j["t0"] - before[k]["t0"]) for k, j in after.items()), 1)
+                    self.assertLessEqual(max(j["t1"] for j in after.values()) - max(j["t1"] for j in before.values()), 1)
+                    self.assertGreaterEqual(after["proj-a", "job-0"]["t0"], T + 601)
+
+    def test_window_and_ineligible_host(self):
+        ref = {("proj-a", "job-0"): ("host-b", (0,), T)}
+        for old in (view((10, 40)), view((0, 20)), view((0, 40), cut=(5, True)),
+                    view((0, 40), (0, 40)), view((0, 40), cpu=0, cap=8), None):
+            plan = self.plan({"host-a": view((0, 40)), "host-b": old}, ref)
+            job, = plan["lanes"][0]["jobs"]
+            self.assertEqual((job["host"], job["t0"]), ("host-a", T))
+        for start, delay, host in ((0, 30, "host-b"), (0, 31, "host-a"), (3600, 90, "host-b"), (3600, 91, "host-a")):
+            rooms = {"host-a": view((start / 60, 40)), "host-b": view(((start + delay) / 60, 40))}
+            plan = self.plan(rooms, {("proj-a", "job-0"): ("host-b", (0,), T + start)})
+            job, = plan["lanes"][0]["jobs"]
+            self.assertEqual((job["host"], job["t0"]), (host, T + start + (delay if host == "host-b" else 0)))
+
+    def test_fresh_host_tie_and_expired_plan(self):
+        fc = self.m.forecast
+        old = self.plan({"host-b": view((10, 40))})
+        rooms = {"host-b": view((10, 40)), "host-a": view((10, 40))}
+        for age, expected in ((0, "host-b"), (2 * self.m.FORECAST_EVERY + 1, "host-a")):
+            ref = fc._prev_place(dict(old, t=T - age), T)
+            plan = self.plan(rooms, ref)
+            self.assertEqual(plan["lanes"][0]["jobs"][0]["host"], expected)
+        # 同秒能放下，但原机上拼卡耗时加倍，不能继续沿用。
+        lane = dict(key="queue-a", project="proj-a", hosts=list(rooms), since=T,
+                    jobs=[row("job-0", 10, deps=["job-x"], durk=lambda k: dict(min=10 * k, cut=12 * k))])
+        rooms["host-b"] = view((20, 40))
+        rooms["host-b"]["jobs"][0][4] = [1024]
+        out, _ = self.m.backlog_sched(T, [lane], rooms, prev_place=fc._prev_place(old, T),
+                                      ends={("proj-a", "job-x"): T + 600})
+        self.assertEqual((out[0]["host"], out[0]["t0"]), ("host-a", T + 600))
+
+    def test_card_pair_and_private_identity(self):
+        fc = self.m.forecast
+        lane = dict(key="queue-a", project="proj-a", hosts=["host-a"], since=T, jobs=[row("job-a", 10, ngpu=2)])
+        rooms = {"host-a": view(*[(0, 40)] * 4)}
+        for indices, expected in (((2, 3), [2, 3]), ((1, 2), [0, 1]), ((2, 4), [0, 1])):
+            ref = {("proj-a", "job-a"): ("host-a", indices, T)}
+            out, _ = self.m.backlog_sched(T, [lane], rooms, prev_place=ref)
+            self.assertEqual(out[0]["gpus"], expected)
+        # 联合推演用本轮私有行原下标找回旧卡。
+        old = dict(t=T, lanes=[dict(project="proj-a", jobs=[dict(name="job-a", t0=T, gpus=[2, 3])])])
+        rooms["host-a"]["priv"] = fc._pack_priv([lane])
+        priv = {}
+        self.m.backlog_sched(T, [], rooms, priv_host="host-a", priv_out=priv, prev_place=fc._prev_place(old, T, [lane]))
+        self.assertEqual(priv[0, 0]["gpus"], [2, 3])
+
+    def test_removed_host_and_owner_priority(self):
+        rooms = {"host-a": view((0, 40)), "host-b": view((0, 40))}
+        lane = dict(key="queue-a", project="proj-a", hosts=["host-a"], since=T, jobs=[row("job-a", 10, excl="gpu")])
+        # 原机仍有快照，但禁用或排空已将它移出本车道候选。
+        ref = {("proj-a", "job-a"): ("host-b", (0,), T)}
+        out, _ = self.m.backlog_sched(T, [lane], rooms, prev_place=ref)
+        self.assertEqual(out[0]["host"], "host-a")
+        owner = dict(lane, key="queue-b", project="proj-b", jobs=[row("job-b", 10, excl="gpu")])
+        ref = {("proj-a", "job-a"): ("host-a", (0,), T)}
+        pol = dict(self.m.POLICY, owner_projects=["proj-b"])
+        out, _ = self.m.backlog_sched(T, [lane, owner], rooms, prev_place=ref, pol=pol)
+        self.assertEqual([(j["name"], j["t0"]) for j in out], [("job-b", T), ("job-a", T + 600)])
+
+    def test_fair_share_and_barrier(self):
+        rooms = {"host-a": view((0, 40), (1, 40))}
+        a = dict(key="queue-a", project="proj-a", hosts=list(rooms), since=T, jobs=[row("job-a", 10, excl="gpu")])
+        b = dict(a, key="queue-b", project="proj-b", jobs=[row("job-b", 10, ngpu=2)])
+        ref = {("proj-a", "job-a"): ("host-a", (0,), T)}
+        out, stuck = self.m.backlog_sched(T, [a, b], rooms, use={"proj-a": 10}, prev_place=ref)
+        self.assertEqual(stuck, {})
+        self.assertEqual([(j["name"], j["t0"]) for j in out], [("job-b", T + 60), ("job-a", T + 660)])
 
 
 class BacklogSchedTest(UnitBase, SmallTest):
