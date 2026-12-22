@@ -412,7 +412,7 @@ function registerProjectDepTips(ctx) {
         why: `等显存空出（轮次 ${i}）`});
     }
     const A = pjCtx(N, ev); app(A);
-    run(A, `TL.v = {a: ${-6 * H}, b: ${3 * H}}; drawTimeline()`);
+    run(A, `TL.v = {a: ${-6 * H}, b: ${4 * H}}; drawTimeline()`);
     const tp = tips(el(A, "tlbox").innerHTML);
     has(tp, "等 job_a、job_b、job_c 等 6 个前置 跑完才开始", "任务条多前置依赖应去重并截断");
     ok(!tp.includes("job_d"), "被截断的前置任务名不应完整展开");

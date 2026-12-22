@@ -1747,7 +1747,7 @@ function drawTimeline() {
   // 车道名右边用计划项配色的圆点标出这段时间里它跑的计划项：图上不止一个计划项时才画（只有一个时标题旁已列出）
   const gsOf = l => laneGroups(rowJobs(l, l.away || l.host).filter(j => win(jobT0(j), barT1(j))));
   const multi = tlLockFlag("multi", new Set(shown.flatMap(([, vis]) => vis.flatMap(gsOf))).size > 1);
-  const pks = new Map();
+  const pks = new Map(), runIdx = buildRunEtaIndex();
   // 每台主机一组：表头一行（主机名、利用率、事件），同机别的项目占了卡时一行，下面是这台的车道
   for (const [h, vis] of shown) {
     const hb = hostBands(h.id), allOc = (EV.occ?.[h.id] || []).map(x => ({...x}));
@@ -1772,7 +1772,7 @@ function drawTimeline() {
       pks.set(l, pk);
       rows.push({key: `lane:${l.away || l.host}:${l.id}`, h: pk.h,
         measure: (y, hh, c, visible) => laneMeasure(js, pk, y, hh, c, used, visible),
-        draw: (y, hh, c, layout) => laneRow(l, hb, y, hh, c, layout),
+        draw: (y, hh, c, layout) => laneRow(l, hb, y, hh, c, layout, runIdx),
         lab: (y, hh, c) => laneLab(l, multi ? gsOf(l) : [], y, hh, c, pk)});
     });
   }
@@ -2087,19 +2087,57 @@ const parTag = l => {
 };
 const laneTail = (l, two) => l.shared && l.away ? ""
   : (parTag(l) && !two ? t("member.page_paren", {text: parTag(l)}) : "") + (l.away ? t("member.page_lane_away_tail") : l.returned ? t("member.page_lane_ret_tail") : "");
-// 并行清单（#147、#178、#143）的车道一行里同时有几格：按全部任务稳定分道（tlPack），上限跟 par 走（至多 10 道、整行高至多 86px），
-// 超 4 道压细到 8px/道且条上不写字，仍超上限时多出来的在最后一道经 tlOverflow 合成「+N 个」聚合条；串行车道一道。
-// 临时实例的车道（#674）没有声明并行数（同一实例上可能同时跑几条，已关闭的同规格几台也会重叠）：按实际重叠分道，上限同样 10 道
-const PAR_LAY = {base: 24, step: 14, hi: 4, softH: 66, maxH: 86, pad: 6, minStep: 8};
+// 并发车道与并行清单（#147、#178、#143、#1614）：统一按真实时间区间走 tlPack 稳定分道（上限 10 道），
+// par 仅用于车道标签与调度提示，不再决定是否跳过分道（即使 par=1 出现多条并发任务也诚实分道展示）。
+// 4–5 道 66px，超 4 道步长 12px（条高 9px、几何间距 3px，扣 1.3px 运行描边净空 1.7px）且条上不写字；
+// 仍超 10 道上限时多出来的在最后一道经 tlOverflow 合成「+N 个」聚合条。
+const PAR_LAY = {base: 24, step: 14, hi: 4, softH: 66, maxH: 126, pad: 6, minStep: 12, barGap: TL_BAR_GAP};
 // 分道按「原车道 + 任务名」认：已关闭实例按规格归成一行时，几台实例里可能有同名任务（#674）
 const parKey = j => j.lane + "\0" + j.id;
 function parPack(l, js) {
-  const k = new Map(), cap = l.par > 1 ? l.par : isEphLane(l) ? 10 : 1;
-  if (!(cap > 1)) return {n: 1, total: 1, cap: 1, over: false, h: 24, k};
+  const k = new Map();
   const xs = js.map(j => ({id: parKey(j), t0: jobT0(j), t1: barT1(j)})).filter(x => x.t0 != null && x.t1 != null);
-  const lay = tlRowLayout(tlPack(xs), {...PAR_LAY, cap: Math.min(cap, 10)});
+  const total = xs.length ? tlPack(xs) : 1;
+  const lay = tlRowLayout(total, {...PAR_LAY, cap: 10});
   xs.forEach(x => k.set(x.id, x.k));
   return {...lay, k};
+}
+const jobSeenKey = j => j.hold ? "hold" : j.status === "failed" ? (j.killed ? "killed" : "failed") : j.status;
+// 汇总在跑任务预计结束时间，用于检测排队任务 after 指向的运行任务 ETA 是否晚于推演排队起点（仅提示，不本地重排程，#1614）
+function buildRunEtaIndex() {
+  const idx = new Map();
+  const put = (p, id, eta) => {
+    if (!p || !id || !Number.isFinite(eta)) return;
+    const k = p + "\0" + id, prev = idx.get(k);
+    if (prev == null || eta > prev) idx.set(k, eta);
+  };
+  for (const j of D?.jobs || []) {
+    if (j.status === "running" && Number.isFinite(j.eta_ts)) put(D.id, j.id, j.eta_ts);
+  }
+  for (const list of Object.values(EV?.occ || {})) {
+    for (const x of list || []) {
+      if (x.p && x.n && x.st === "run" && Number.isFinite(x.t1)) put(x.p, x.n, x.t1);
+    }
+  }
+  return idx;
+}
+function afterStaleInfo(j, runIdx) {
+  if (!j || j.status !== "queued" || !runIdx || !Number.isFinite(j.plan_start_ts) || !Array.isArray(j.after) || !j.after.length) return null;
+  const late = [];
+  for (const pair of j.after) {
+    if (!Array.isArray(pair) || pair.length < 2) continue;
+    const [p, id] = pair, eta = runIdx.get(p + "\0" + id);
+    if (Number.isFinite(eta) && eta > j.plan_start_ts + 1) late.push({p, id, eta});
+  }
+  return late.length ? late.sort((a, b) => b.eta - a.eta) : null;
+}
+function afterStaleTip(stale, startTs) {
+  if (!stale?.length) return "";
+  return t("member.page_job_after_stale", {
+    list: afterText(stale.map(x => [x.p, x.id]), D.id),
+    eta: ts(stale[0].eta),
+    start: ts(startTs),
+  });
 }
 // 车道的行名（左栏）与右边距里的「⏸ 已暂停」「→ 窗口外的结束时刻」：按看得见的窗口算，不随平移动
 function laneLab(l, gs, y, h, c, pk) {
@@ -2143,20 +2181,20 @@ function laneLab(l, gs, y, h, c, pk) {
 // 依赖线用未横向截短的端点；溢出簇的每一格都落在最后一道。带外不分簇、不拼提示。
 function laneMeasure(js, pk, y, h, c, used, visible) {
   const r = c.nrow = (c.nrow || 0) + 1, pos = c.pos ||= Object.create(null);
-  const th = (h - 6) / pk.n, bh = Math.max(4, th - (pk.n > 1 ? 1.5 : 0));
+  const th = (h - 6) / pk.n, gap = pk.n > 1 ? TL_BAR_GAP : 0, bh = Math.max(4, th - gap);
   const bars = [], over = [];
   for (const j of js) {
     const t0 = jobT0(j), t1 = barT1(j);
-    if (t0 == null || t1 == null || t1 < c.t0 || t0 > c.t1) continue;
+    if (!c.win(t0, t1)) continue;
     if (t1 > c.vt0 && t0 < c.vt1) used.add(j.group);
-    const k = pk.n === 1 ? 0 : Math.min(pk.n - 1, pk.k.get(parKey(j)) || 0), yy = y + 3 + th * k;
-    const vis = t1 >= c.vt0 && t0 <= c.vt1;
+    const k = pk.n === 1 ? 0 : Math.min(pk.n - 1, pk.k.get(parKey(j)) || 0), yy = y + 3 + th * k + gap / 2;
+    const vis = c.vwin(t0, t1);
     pos[j.id] = {x0: c.X(t0), x1: c.X(t1), y: yy + bh / 2, yt: y, yb: y + h, r, vis};
-    if (visible) (pk.over && k === pk.n - 1 ? over : bars).push({j, t0, t1, yy, vis});
+    if (visible) (pk.over && k === pk.n - 1 ? over : bars).push({j, k, t0, t1, yy, vis});
   }
   return {js, th, bh, bars, over};
 }
-function laneRow(l, hb, y, h, c, {js, th, bh, bars, over}) {
+function laneRow(l, hb, y, h, c, {js, th, bh, bars, over}, runIdx) {
   let s = "";
   // 空档：中线虚线＋原因（最可能的一条），悬停列出全部
   for (const g of l.away || l.eph_spec || isSharedWait(l) ? [] : laneGaps(l, js, hb)) {     // 已关闭实例的归组车道、物理机共享认领行与待认领行不画车道空档
@@ -2178,36 +2216,55 @@ function laneRow(l, hb, y, h, c, {js, th, bh, bars, over}) {
     const jHostGpus = hostOf(j.host || l.host)?.gpus || [];
     const jGpuTxt = (j.gpus?.length || (j.gpu_n != null && j.gpu_n !== 1)) ? gpuIndexText(j, jHostGpus) : "";
     const jVd = vramDistInfo(j, jHostGpus);
+    const stale = afterStaleInfo(j, runIdx);
     const tt = `${j.id}\n${stOf(j)[0]} · ${ts(a0)} → ${ts(e0)}` + (j.hold && j.status !== "done" ? t("member.page_paren", {text: holdDepEta(j) ? clipWaitWhy(j.dur_src) : t("member.page_job_hold_guess")}) : "")
       + (jGpuTxt ? "\n" + t("member.page_job_gpu_slot", {gpus: jGpuTxt}) : "")
       + (jVd?.tip ? `\n${jVd.tip}` : "")
-      + (j.deps && !j.hold ? "\n" + (j.status === "queued" && j.wait ? t("member.page_job_wait_after", {list: afterText(j.wait, D.id)}) : t("member.page_job_deps", {list: afterText(j.deps, D.id)})) : "") + (j.progress ? "\n" + t("member.page_job_prog", {cur: j.progress[0], tot: j.progress[1]}) : "")
+      + (j.deps && !j.hold ? "\n" + (j.status === "queued" && j.wait ? t("member.page_job_wait_after", {list: afterText(j.wait, D.id)}) : t("member.page_job_deps", {list: afterText(j.deps, D.id)})) : "")
+      + (stale ? "\n" + afterStaleTip(stale, j.plan_start_ts) : "")
+      + (j.progress ? "\n" + t("member.page_job_prog", {cur: j.progress[0], tot: j.progress[1]}) : "")
       + (j.dur_min ? "\n" + t("member.page_job_est", {dur: dur(j.dur_min * 60)}) : "") + (j.overrun_min ? t("member.page_job_ovr_sfx", {dur: dur(j.overrun_min * 60)}) : "") + (j.actual_min != null ? t("member.page_job_act_sfx", {dur: dur(j.actual_min * 60)}) : "")
       + (j.status === "running" && !j.hold && j.eta_source ? "\n" + t("member.page_job_eta_src", {src: j.eta_source}) : "") + (j.host ? "\n" + awayText(j) + t("member.page_paren", {text: l.shared ? t("member.page_lane_sh_by", {name: sharedWhat(l.shared).name, who: sharedWhat(l.shared).who}) : t("member.page_job_moved_to", {host: hostShort(hostOf(l.host))})}) : "")
       + (j.verify ? "\n" + t("member.page_job_verify_tip") : "")
       + (l.eph_spec ? "\n" + t("member.page_job_eph_inst", {inst: l.inst.get(j.lane) || j.lane}) : "")
       + (j.artifact_dir ? "\n" + t("member.page_job_art", {dir: j.artifact_dir}) : "")
       + (j.last_line ? "\n" + j.last_line.slice(0, 90) : "");
-    if (vis) c.seen.add(j.hold ? "hold" : j.status === "failed" ? (j.killed ? "killed" : "failed") : j.status);
+    if (vis) c.seen.add(jobSeenKey(j));
     const barSt = j.status === "failed" && j.killed ? "stopped" : j.status;
     // 运行中的填色到“现在”：条从开始画到预计结束，条上的百分比也是现在线在条上的位置（runFrac）；按步数比例会因启动、加载那段没有步数、多段任务只报当前这段而对不上（Issue #33），步数进度写在悬停里
     let out = `<g class="jg${DEPH.ch?.has(j.id) ? " on" : ""}" data-j="${esc(j.id)}">` + jobBar(barSt, j.hold, xa, yy, w, bh, col, j.status === "running" ? (c.cl(NOW) - xa) / w : 0, `class="j" data-id="${esc(j.id)}" ${tip(tt)}`);
     if (w > 56 && th >= 13) {     // 超 4 道压细后不写字，悬停照给完整信息（#178）
       // 占位任务的斜纹已表明暂停，只加 ⏸；挂起的是在跑的任务被 SIGSTOP，写明；失败/被终止加 ✕/⊘ 避开左侧强调边
-      const lab = barName(j) + (j.status !== "running" || j.hold || j.suspended ? "" : j.overrun_min ? " · " + t("member.page_overrun") : j.eta_source === "无估时" ? " · " + t("member.page_no_est") : jPrep(j) ? ` · ${jPrep(j).label}` : ` · ${Math.round(runFrac(j) * 100)}%`);
+      const lab = barName(j) + (stale ? ` · ${t("member.page_job_after_stale_tag")}` : j.status !== "running" || j.hold || j.suspended ? "" : j.overrun_min ? " · " + t("member.page_overrun") : j.eta_source === "无估时" ? " · " + t("member.page_no_est") : jPrep(j) ? ` · ${jPrep(j).label}` : ` · ${Math.round(runFrac(j) * 100)}%`);
       const padL = !j.hold && j.status === "failed" ? 6 : 5;
       const pre = j.hold ? "⏸ " : j.suspended ? t("member.page_bar_suspended_pre") : j.status === "failed" ? (j.killed ? "⊘ " : "✕ ") : true;
       out += `<text x="${xa + padL}" y="${yy + bh / 2 + 4}" style="pointer-events:none;fill:${j.status === "done" && !j.hold ? "#fff" : "var(--fg)"}">${esc(fit(lab, w - padL - 5, pre))}</text>`;
     }
     return out + "</g>";
   };
-  for (const bar of bars) s += drawJob(bar);
+  const byTrack = new Map();
+  for (const bar of bars) {
+    let list = byTrack.get(bar.k);
+    if (!list) byTrack.set(bar.k, list = []);
+    list.push(bar);
+  }
   if (over.length) {
-    for (const m of tlOverflow(over, c, 1.5)) {
+    const ok = over[0].k;
+    let list = byTrack.get(ok);
+    if (!list) byTrack.set(ok, list = []);
+    list.push(...over);
+  }
+  for (const laneItems of byTrack.values()) {
+    for (const m of tlOverflow(laneItems, c, 1.5)) {
       if (m.items.length === 1) s += drawJob(m.items[0]);
       else {
         const w = Math.max(1.5, m.xe - m.xa);
-        s += tlMoreBar(m.xa, m.items[0].yy, w, bh, m.items.map(it => `${it.j.id}${t("member.page_paren", {text: `${stOf(it.j)[0]} · ${tsHM(it.t0)}→${tsHM(it.t1)}`})}`));
+        for (const it of m.items) if (it.vis) c.seen.add(jobSeenKey(it.j));
+        s += tlMoreBar(m.xa, m.items[0].yy, w, bh, m.items.map(it => {
+          const stale = afterStaleInfo(it.j, runIdx);
+          const sfx = stale ? ` · ${t("member.page_job_after_stale_tag")}` : "";
+          return `${it.j.id}${t("member.page_paren", {text: `${stOf(it.j)[0]} · ${ts(it.t0)}→${ts(it.t1)}${sfx}`})}`;
+        }));
       }
     }
   }
@@ -2604,7 +2661,7 @@ function jobDetailsCounts(gf, q) {
     failed: base.filter(j => j.status === "failed").length,
   };
 }
-function jobOutCell(j) {
+function jobOutCell(j, runIdx) {
   if (j.status === "failed") {
     const code = j.rc ?? j.killed;
     if (j.fail_reason) {
@@ -2619,7 +2676,14 @@ function jobOutCell(j) {
   }
   if (j.status === "queued") {
     const dep = j.after?.length ? j.after : j.wait?.length ? j.wait : null;   // 写了的依赖只取还没满足的（#587）
-    if (dep) return {txt: t("member.page_after_wait", {list: afterText(dep, D.id)}), tip: t("member.page_job_wait_after", {list: afterText(dep, D.id, 99)}), cls: "mut"};
+    const stale = afterStaleInfo(j, runIdx);
+    if (dep) {
+      const txt = t("member.page_after_wait", {list: afterText(dep, D.id)});
+      const tp = t("member.page_job_wait_after", {list: afterText(dep, D.id, 99)});
+      return stale
+        ? {txt: `${txt} · ${t("member.page_job_after_stale_tag")}`, tip: `${tp}\n${afterStaleTip(stale, j.plan_start_ts)}`, cls: "mut"}
+        : {txt, tip: tp, cls: "mut"};
+    }
   }
   const drMeta = typeof colabDriveResultMeta === "function" ? colabDriveResultMeta(j.drive_result) : null;
   if (!j.last_line && drMeta && drMeta.state !== "running") {
@@ -2630,7 +2694,7 @@ function jobOutCell(j) {
   return {txt: j.last_line || "", tip: j.last_line || "", cls: "mut"};
 }
 function jobDetailsBody(filt, gf, q, tables) {
-  const opened = SS.get("open", null), more = SS.get("more", {});
+  const opened = SS.get("open", null), more = SS.get("more", {}), runIdx = buildRunEtaIndex();
   const filterLane = l => {
     const js = jobsOf(l.id).filter(j => matchJob(j, filt, gf, q));
     js.sort((a, b) => JDET_ORDER[a.status] - JDET_ORDER[b.status] || (a.status === "done" ? (b.end_ts || 0) - (a.end_ts || 0) : 0));
@@ -2651,7 +2715,7 @@ function jobDetailsBody(filt, gf, q, tables) {
           ? ` <span class="badge b-mute tag-sm num">${esc(gpuIndexText(j, jHostGpus))}</span>` : "";
         const jMultiGpu = (jobGpuCount(j) || 0) > 1;
         const jVdCompact = jMultiGpu ? vramDistHtml(j, jHostGpus, {compact: true}) : "";
-        const out = jobOutCell(j);
+        const out = jobOutCell(j, runIdx);
         const ltBtn = pageJobLogTailBtn(j, l);
         const drHtml = typeof colabDriveResultHtml === "function" ? colabDriveResultHtml(j, {compact: true}) : "";
         return `<tr id="job-${esc(j.id)}" class="${j.status === "running" ? "run" : ""}"><td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${jGpuBadge}${ltBtn ? ` ${ltBtn}` : ""}${jVdCompact ? `<div class="sm jdet-vram">${jVdCompact}</div>` : ""}${drHtml}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip(t("member.page_job_art", {dir: j.artifact_dir}))}>${esc(t("member.page_jdet_art", {dir: j.artifact_dir}))}</div>` : ""}</td>

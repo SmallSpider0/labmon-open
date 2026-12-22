@@ -1792,6 +1792,8 @@
   "page_job_hold_guess": "时长按估时猜",
   "page_job_gpu_slot": "卡位：{gpus}",
   "page_job_wait_after": "等 {list} 跑完才开始",
+  "page_job_after_stale": "推演待更新：{list} 预计 {eta} 结束，晚于当前推演起点 {start}",
+  "page_job_after_stale_tag": "推演待更新",
   "page_job_deps": "依赖 {list}",
   "page_job_prog": "进度 {cur}/{tot}",
   "page_job_est": "预计 {dur}",

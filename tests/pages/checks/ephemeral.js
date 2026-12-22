@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {path, J, R, ok, t, ta, BAD, clean, has, ovSrc, OV, ADMIN_ME, RR, EVN, mkCtx, run, ovCtx, pjCtx, el, app, drw, page} = ctx;
+  const {path, J, R, ok, t, ta, tips, H, BAD, clean, has, ovSrc, OV, ADMIN_ME, RR, EVN, mkCtx, run, ovCtx, pjCtx, el, app, drw, page} = ctx;
 
   /* ---------- #213 推模式临时主机与云盘存储 ---------- */
   const OVEPH = J("overview_ephemeral.json"), PJEPH = J("project_ephemeral.json");
@@ -864,7 +864,11 @@ module.exports = function register(ctx) {
     const NP = pjCtx(noPar, EVN); app(NP);
     run(NP, 'TL.cfg.set("tl", "all"); tlFollow();');
     has(el(NP, "tlbox").innerHTML, "同时 3 个", "par=1 时照旧写同时几个");
-    for (const id of ["colab_s1", "colab_s2", "colab_s3", "colab_s4", "colab_s0"]) has(tl, `data-id="${id}"`, "时间线应画出 " + id);
+    // 宽窗口 all（~183h）下近邻任务会经 tlOverflow 聚合成簇（成员明细保留在悬停里）；缩放回近景后全部还原为独立条
+    for (const id of ["colab_s1", "colab_s2", "colab_s3", "colab_s4", "colab_s0"]) has(tl + "\n" + tips(tl), id, "all 视图或其聚合悬停应包含 " + id);
+    run(C, `TL.v = {a: ${-2 * H}, b: ${2 * H}}; drawTimeline()`);
+    const tlNear = el(C, "tlbox").innerHTML; clean(tlNear, "#674 near timeline");
+    for (const id of ["colab_s1", "colab_s2", "colab_s3", "colab_s4", "colab_s0"]) has(tlNear, `data-id="${id}"`, "近景时间线应独立画出 " + id);
     // 已关闭的两台 L4（离线、已释放）归成一行，不各占一个主机行；任务条悬停写原来的实例
     has(tl, "临时 L4 · 已关闭");
     ok(!tl.includes(">临时 colab-l4-down<") && !tl.includes(">临时 colab-l4-rel<"), "已关闭的实例不应各占一个主机行");
