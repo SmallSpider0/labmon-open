@@ -398,6 +398,7 @@ def _row_to_pool(
     *,
     include_ledger: bool = False,
     for_viewer: Actor | str | None = None,
+    t: float | None = None,
 ) -> dict[str, Any]:
     (pid, owner, label, max_c, gpu_order_s, high_mem, def_to, def_cu, idle_s, pstate_s, mver, created_at, updated_at) = row
     m_rows = conn.execute(
@@ -424,7 +425,7 @@ def _row_to_pool(
         (pid,),
     ).fetchall()
     counts = {str(st): int(cnt) for st, cnt in j_rows}
-    now = util.now()
+    now = util.now() if t is None else t
     grab = _norm_colab_grab(synced_ps.get("grab"))
     eff_targets = _pool_effective_targets(row, grab)
     host_summary = pool_host_summary(str(pid), pstate=synced_ps, t=now, is_viewer_owner=is_viewer_owner)
@@ -515,6 +516,7 @@ def _virtual_default_pool(
     pstate: dict[str, Any] | None = None,
     *,
     include_ledger: bool = False,
+    t: float | None = None,
 ) -> dict[str, Any]:
     canon = _canonical_user(owner)
     pid = colab_pool_id(canon)
@@ -547,7 +549,7 @@ def _virtual_default_pool(
         "default_max_cu": None,
         "idle_release_s": DEFAULT_IDLE_RELEASE_S,
         "provider_state": synced_ps,
-        "host_summary": pool_host_summary(pid, pstate=synced_ps),
+        "host_summary": pool_host_summary(pid, pstate=synced_ps, t=t),
         "drive_summary": drive_sum,
         "drive_storage": storage,
         "queues_count": 0,
@@ -695,7 +697,7 @@ def user_pool_ids(who: Actor | str) -> set[str]:
     return out
 
 
-def list_pools_for_user(who: Actor | str, *, include_ledger: bool = False) -> list[dict[str, Any]]:
+def list_pools_for_user(who: Actor | str, *, include_ledger: bool = False, t: float | None = None) -> list[dict[str, Any]]:
     """列出 who 为成员的全部 Colab 池。"""
     uname = _actor_name(who)
     if not uname:
@@ -716,7 +718,7 @@ def list_pools_for_user(who: Actor | str, *, include_ledger: bool = False) -> li
                 (uname.lower(), uname.lower()),
             ).fetchall()
             for row in rows:
-                p = _row_to_pool(conn, row, include_ledger=include_ledger, for_viewer=who)
+                p = _row_to_pool(conn, row, include_ledger=include_ledger, for_viewer=who, t=t)
                 seen.add(p["pool_id"])
                 out.append(p)
     if USER_ID_RE.fullmatch(uname):
@@ -724,7 +726,7 @@ def list_pools_for_user(who: Actor | str, *, include_ledger: bool = False) -> li
         if own_pid not in seen:
             legacy = _read_legacy_provider_state(uname)
             # 新用户尚未写库且无旧文件时也返回只读虚拟默认 1 人池（零写库、备机安全，与 user_pool_ids 口径对齐）
-            out.insert(0, _virtual_default_pool(uname, legacy, include_ledger=include_ledger))
+            out.insert(0, _virtual_default_pool(uname, legacy, include_ledger=include_ledger, t=t))
     return out
 
 

@@ -2412,6 +2412,74 @@ class ColabSeriesBoundaryTest(MediumTest):
     def series(self, now=T0):
         return CLP.colab_pool_series("colab:alice", who=self.alice, t=now)
 
+    def test_resources_and_single_member(self):
+        pool = CLP.overview_pools_for_user(self.alice)[0]
+        row, = pool["member_stats"]
+        self.assertEqual((row["fair_rank"], row["fair_state"], row["actual_share"]), (None, "ok", 0))
+        self.assertEqual((pool["timeline"]["lanes"], pool["timeline"]["items"]), ([], []))
+        for i in (1, 2):
+            EP.push(dict(host_id=f"colab-demo-{i}", instance_id=f"demo-{i}", project="proj-a", accel="T4",
+                         started_at=T0 - 1800, cpu_count=4 * i, cpu_pct=25 * i,
+                         mem=dict(used_gb=2 * i, limit_gb=8 * i)), who=self.alice.name, who_role="user", t=T0)
+        EP.overview_hosts([dict(id="proj-a")], {}, {}, T0)
+        series = self.series()
+        metrics = series["metrics"]
+        self.assertEqual([metrics[k][-1] for k in ("cpu_used", "cpu_total", "cpu_pct")], [5, 12, 41.7])
+        self.assertEqual([metrics[k][-1] for k in ("mem_used", "mem_total", "mem_pct")], [6, 24, 25])
+        for key, value in (("cpu", 5), ("mem", 6)):
+            summary = series["summary"][key]
+            self.assertEqual(summary["peak_ts"], series["ts"][-1])
+            self.assertEqual(summary["peak_abs"], value)
+            self.assertEqual(summary["avg_pct"], summary["peak_pct"])
+
+    def test_cpu_only_peak_and_missing_quota(self):
+        args = self.alice, "proj-a", "colab:alice", "cpu.txt"
+        QCTL.new_queue(*args)
+        QCTL.add_jobs(*args, ["cpu_sample | echo ok # ngpu=0"])
+        hid = "vm-demo-only"
+        CLP.record_attempt_start(args[2], args[1], args[3], "cpu_sample", host_id=hid, accel="CPU", t=T0 - 7200)
+        for t, cpu, anon in ((T0 - 3600, 6, 3), (T0, 2, 1)):
+            OV._series({"id": hid}, {"info": dict(cpu_used=cpu, mem=dict(limit=12, used=9, anon=anon))}, t)
+        series = self.series()
+        self.assertEqual(series["members"][0]["total_gpu_h"], 0)
+        self.assertEqual(series["metrics"]["mem_used"][-2:], [3, 1])
+        self.assertEqual(series["metrics"]["cpu_pct"][-2:], [None, None])
+        self.assertEqual(series["summary"]["cpu"]["avg_used"], 4)
+        for key in ("cpu", "mem"):
+            self.assertEqual(series["summary"][key]["peak_ts"], series["ts"][-2])
+
+    def test_shared_preview(self):
+        from tests.pages import snapshots
+        data = snapshots.overview_colab_invite()
+        pool = data["colab_pools"][0]
+        hot = next(c for c in pool["warm_cards"] if len(c.get("slots", [])) > 1)
+        self.assertIn(hot["host_id"], {h["id"] for h in data["hosts"]})
+        rows = [b for b in pool["timeline"]["items"] if b["lane_id"] == hot["host_id"]]
+        self.assertEqual(len({r["owner"] for r in rows}), 2)
+        self.assertAlmostEqual(sum(r["due_share"] for r in pool["member_stats"]), 1)
+        self.assertAlmostEqual(sum(pool["cu_summary"]["by_kind"].values()), pool["cu_summary"]["total_cu"])
+        for series in data["_colab_series"][pool["pool_id"]].values():
+            for key in ("cpu", "mem", "gpu", "vram", "cu"):
+                self.assertIn(series["summary"][key]["peak_ts"], series["ts"])
+            self.assertEqual(len(series["members"][0]["gpu_h"]), len(series["ts"]))
+
+    def test_series_private_etag(self):
+        path = "colab:alice"
+        join_colab_pool(path, "bob", who=self.alice, t=T0)
+        owner, member = [fixtures.make_token(u, "user", ("read",)) for u in (self.alice.name, "bob")]
+        url = f"/api/colab/pools/{path}/series"
+        with mock.patch.object(S, "_now", return_value=T0):
+            code, headers, _ = fixtures.memory_request(url, owner)
+            self.assertEqual(code, 200)
+            tag = headers["ETag"]
+            self.assertEqual(headers["Cache-Control"], "private, no-cache")
+            code, _, body = fixtures.memory_request(url, owner, etag=tag)
+            self.assertEqual((code, body), (304, b""))
+            code, headers, _ = fixtures.memory_request(url, member, etag=tag)
+            self.assertEqual(code, 200)
+            self.assertNotEqual(headers["ETag"], tag)
+            self.assertEqual(fixtures.memory_request(url, fixtures.make_token(), etag=tag)[0], 403)
+
     def test_initial_gpu_and_status_read_gap(self):
         hid = "colab-sample"
         EP.register_agent({"host_id": hid, "instance_id": "i-demo", "project": "proj-a"}, who="alice", t=T0)

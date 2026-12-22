@@ -246,6 +246,39 @@ class SlotVisibility(_SlotFixture, MediumTest):
             self.assertIn(self.hid, users.access(self.member, snap).hidden)
             self.assertFalse(users.can_host_project(self.member, h, "proj-b"))
 
+    def test_drawer_records_and_series(self):
+        from labmon import records, state
+        snap = self.snapshot(self.member, "proj-b")
+        write_atomic(state.state_dir() / "snapshot.json", json.dumps(snap))
+        records.log_events([dict(host=self.hid, project=key, kind="start", msg=key, colab_pool=self.pid)
+                            for key in ("proj-a", "proj-b")])
+        records.log_events([dict(host=self.hid, project="proj-b", pool_id=self.pid, kind="start", msg="同池"),
+                            dict(host=self.hid, project="proj-b", pool_id="colab:elsewhere", kind="start", msg="他池")])
+        for actor, project in ((self.owner, "proj-a"), (self.member, "proj-b"), (self.third, None)):
+            token = fixtures.make_token(actor.name, "user", ("read",))
+            url = f"/records.json?host={self.hid}&view=all"
+            code, _, raw = fixtures.memory_request(url, token)
+            self.assertEqual(code, 200)
+            rows = [r["msg"] for r in json.loads(raw)["rows"] if r["kind"] == "start"]
+            expected = [project] if project else []
+            self.assertCountEqual(rows, expected + (["同池"] if actor == self.member else []))
+            code, _, _ = fixtures.memory_request(f"/api/host/{self.hid}/series.json", token)
+            self.assertEqual(code, 200 if project else 404)
+
+    def test_owner_read_only_without_own_slot(self):
+        snap = self.snapshot(self.member, "proj-b")
+        host = snap["hosts"][0]
+        with patch.object(leases, "slot_projects", return_value={"proj-b"}):
+            host["project"] = "proj-b"
+            host["status"]["running"] = host["status"]["running"][1:]
+            shown, = users.view(self.owner, snap, lite=True)["hosts"]
+            self.assertIsNone(shown["project"])
+            self.assertNotIn("proj-b", json.dumps(shown))
+            self.assertIsNotNone(users.view_host_series(self.owner, snap, self.hid))
+            self.assertFalse(users.can_manage_host(self.owner, host))
+            self.assertFalse(users.can_host_project(self.owner, host, "proj-b"))
+            self.assertIsNone(users.view_host_series(self.third, snap, self.hid))
+
     def test_whole_host_operations(self):
         from labmon import serve
         from unittest.mock import Mock
@@ -308,6 +341,12 @@ class SlotVisibility(_SlotFixture, MediumTest):
         self.assertTrue(users.can_host_project(admin, h, "proj-adm"))
         self.assertTrue(users.can_host_project(admin, h, "proj-a"))
         self.assertIn(self.hid, users._admin_detail_hosts(admin, snap, {self.hid}))
+        with patch.object(users, "snapshot", return_value=snap):
+            see = users.visible(admin)
+            event = dict(kind="start", host=self.hid, project="proj-adm")
+            self.assertTrue(see(dict(event, colab_pool=self.pid)))
+            self.assertFalse(see(dict(event, colab_pool="colab:elsewhere")))
+            self.assertFalse(see(dict(event, pool_id="colab:elsewhere")))
         with patch.object(ephemeral, "active_agent_host", return_value=h):
             users.need_host_manage(admin, self.hid)
         cfg = ephemeral.active_agent_host(self.hid, t=self.now)

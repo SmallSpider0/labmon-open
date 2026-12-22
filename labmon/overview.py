@@ -613,6 +613,7 @@ def _series(h: Mapping[str, Any], st: dict, t: float) -> list[dict]:
     row = {"t": round(t), "mem": round(mem.get("used", 0), 2) if mem else None, "lim": round(mem.get("limit", 0), 2) if mem else None,
            "anon": round(mem["anon"], 2) if mem.get("anon") is not None else None,
            "cpu": info.get("cpu_used"),
+           **({"cpu_cap": info.get("cpu_quota") or info.get("nproc")} if caps_of_entry(h).source == "ephemeral" else {}),
            # 主机压力（worker 的 info.press；旧 worker 没有为 None）：CPU 被限流的周期 %、共享盘每次读写 ms、本地盘忙 %
            "thr": pr.get("thr"), "nfs": (pr.get("nfs") or {}).get("ms"), "busy": (pr.get("disk") or {}).get("busy"),
            # 各卡 [已用, 总量, 此刻利用率, 吃满程度近 10 分钟平均（worker 的 gpu_busy.m10，只有保活时按 0，#51）, 近 10 分钟占卡率]

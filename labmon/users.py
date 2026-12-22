@@ -1990,7 +1990,7 @@ def _host_visibility(
     my_colab_pools: set[str] | None = None,
 ) -> tuple[set[str], set[str]]:
     """一次遍历返回隐藏主机与可见临时机。共享名单只从当前配置读取；
-    临时机须命中本人在用项目，且绑定了 Colab 池（或 tenancy='colab_pool'）的主机必须同时满足实时池成员资格（R1 P1-1）。"""
+    临时机须命中本人在用项目或为本人池中已绑定项目的卡，且绑定了 Colab 池（或 tenancy='colab_pool'）的主机必须同时满足实时池成员资格（R1 P1-1）。"""
     from . import colabpool as CLP
     if configured is None:
         try:
@@ -2010,7 +2010,9 @@ def _host_visibility(
             hidden.add(hid)
             continue
         if hc.source == "ephemeral":
-            if ephemeral_projects(h) & projects:
+            # 池主可只读查看供给的在线卡，项目明细与操作权限仍单独校验。
+            bound = ephemeral_projects(h)
+            if bound & projects or (bound and h.get("colab_pool") and CLP.is_owner(h["colab_pool"], who)):
                 ephs.add(hid)
             else:
                 hidden.add(hid)
@@ -2057,6 +2059,17 @@ _ADMIN_OPS_CATS = frozenset({"op", "keepalive", "borrow"})
 SEE_FIELDS = ("kind", "host", "hosts", "project", "projects", "okind", "target", "reporter", "who", "to", "pool_id", "colab_pool")
 
 
+def _event_pool_allowed(e: dict, colab_pools: set[str] | None, pools: dict | None = None) -> bool:
+    """主机复用或离线后，仍按事件记录的池归属检查成员资格。"""
+    from . import colabpool as CLP
+    if not CLP.target_allowed(e.get("colab_pool"), colab_pools):
+        return False
+    pid = e.get("pool_id")
+    if not pid or CLP.is_colab_pool_entry(pid):
+        return CLP.target_allowed(pid, colab_pools)
+    return pools is None or pid in pools
+
+
 def _admin_event_filter(adm_projs: set[str], hidden: set[str], *, my_colab_pools: set[str] | None = None):
     """管理员记录和项目时间线共用同一套事件权限（并按实时 Colab 池成员集合隔离他人私人池事件，R1 P1-1）。"""
     def _see_admin(e: dict) -> bool:
@@ -2064,7 +2077,7 @@ def _admin_event_filter(adm_projs: set[str], hidden: set[str], *, my_colab_pools
         if k in _ADMIN_AUDIT_KINDS:
             return True
         ehs = _event_hosts(e)
-        if not hidden.isdisjoint(ehs):
+        if not hidden.isdisjoint(ehs) or not _event_pool_allowed(e, my_colab_pools):
             return False
         if my_colab_pools is not None:
             from . import colabpool as CLP
@@ -2109,9 +2122,7 @@ def visible(who: Ident, acc: Access | None = None):
         k = e.get("kind")
         if any(h in acc.hidden or not _target_visible(h, pools, mcp) for h in _event_hosts(e)):
             return False
-        if e.get("pool_id") and e["pool_id"] not in pools:
-            return False
-        if e.get("colab_pool") and not CLP.target_allowed(e["colab_pool"], mcp):
+        if not _event_pool_allowed(e, mcp, pools):
             return False
         if k == "report":
             return can_see_report(who, e)

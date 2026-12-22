@@ -3008,7 +3008,7 @@ def overview_hosts(
         }
         _attach_colab_pool(entry, rec)
         CP.attach_caps(entry)
-        rows = O._series({"id": hid}, st, t)
+        rows = O._series(entry, st, t)
         entry["series"] = O._thin(rows)
         if gpus:
             entry["busy"] = O.gpu_busy(st, rows)
