@@ -63,6 +63,11 @@ class ForecastDeadlineTest(UnitBase, MediumTest):
 
             with self.subTest(runner=runner), mock.patch.object(fc, "_time", clock), mock.patch.object(runner, "_tick", expire):
                 w.forecast([q], [], {}, now, pol)
+                diag = w.forecast_diag
+                self.assertTrue(diag["aborted"] and diag["periodic"])
+                self.assertEqual(diag["main_ms"], 1000 * (self.m.FORECAST_BUDGET_S + 1))
+                self.assertEqual((diag["elapsed_ms"], diag["eta_hi_ms"], diag["par_hints_ms"]), (diag["main_ms"], 0, 0))
+                self.assertEqual((diag["passes"], diag["first_diverge"]), (1, None))
                 self.assertEqual(w.plan, dict(previous, over=self.m.FORECAST_BUDGET_S + 1))
                 self.assertEqual((w.plan_key, w.ends, w.starts, w.shv, w.shq, w.gang_eta, w.blin), state)
                 w.write_status([q], [], {}, pol, {}, now)
@@ -2550,6 +2555,10 @@ class EtaP2cSimulateFluidTest(UnitBase, MediumTest):
         w.queue_durs([q2])
         w.plan_key = None
         w.forecast([q2], [], {}, now + 1, self.m.POLICY)
+        diag = w.forecast_diag
+        stages = [diag[k] for k in ("main_ms", "eta_hi_ms", "par_hints_ms")]
+        self.assertGreater(min(stages), 0)
+        self.assertLessEqual(sum(stages), diag["elapsed_ms"] + 0.002)
         ln2 = next(x for x in w.plan["lanes"] if x.get("queue") == "jobs/q.txt")
         ph = ln2.get("more")
         self.assertIsNotNone(ph)
