@@ -2626,9 +2626,9 @@ function createTimelineStore() {
   };
 }
 let TIMELINE_STORE = createTimelineStore();
-const occIsHist = x => !!(x && (x.st === "done" || x.st === "failed" || x.st === "stop"));
 const occIsRun = x => !!(x && x.st === "run");
 const occIsPlan = x => !!(x && x.st === "plan");
+const occIsHist = x => !!(x && typeof x === "object" && !occIsRun(x) && !occIsPlan(x));
 const occStableKey = (x, hid = "") => {
   const uid = x?.uid ?? x?.task_uid;
   if (uid != null && uid !== "") return `uid:${hid}\0${uid}`;
@@ -3738,13 +3738,16 @@ function occSameRawRow(a, b) {
   for (let i = 0; i < a.length; i++) if (!occItemEq(a[i], b[i])) return false;
   return true;
 }
+const occIsOpenRun = x => occIsRun(x) && tlNum(x.t1) == null;
 function occBuildStickyRow(cacheMap, rowKey, rawItems, layOpt, hostId) {
   const prev = cacheMap.get(rowKey);
-  if (prev && occSameRawRow(prev.raw, rawItems)) return prev;
-  const xs = rawItems.map(x => occToTimelineTask(x, {rowKey, host: hostId, generatedAt: D.generated}));
+  const now = TL?.cfg?.now?.() ?? D?.generated ?? 0;
+  const hasOpenRun = rawItems.some(occIsOpenRun);
+  if (prev && occSameRawRow(prev.raw, rawItems) && (!hasOpenRun || prev.now === now)) return prev;
+  const xs = rawItems.map(x => occToTimelineTask(x, {rowKey, host: hostId, generatedAt: now}));
   const nextTracks = new Map();
   const total = xs.length ? tlPack(xs, {prevTracks: prev?.tracksByKey, outTracks: nextTracks, keyOf: occStickyTrackKey}) : 1;
-  const entry = {raw: rawItems, xs, lay: tlRowLayout(total, layOpt), tracksByKey: nextTracks};
+  const entry = {raw: rawItems, xs, lay: tlRowLayout(total, layOpt), tracksByKey: nextTracks, hasOpenRun, now};
   cacheMap.set(rowKey, entry);
   return entry;
 }

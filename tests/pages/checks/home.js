@@ -4250,5 +4250,56 @@ module.exports = function register(ctx) {
     has(capTip, "near_cap_5", "统一溢出聚合悬停应保留末轨近景在跑任务");
     has(capTip, "1 项 · 约 60 分钟", "统一溢出聚合悬停应保留远景聚合摘要");
     has(el(CC, "tlkey").innerHTML, "远景聚合", "溢出聚合包含远景块时图例仍应显示远景聚合");
+
+    // R2 回归 1：st === "unknown" 及非运行/非预测历史记录须保留在 history 层且保持 actualEnd=t1
+    const TU = clone(OV);
+    TU.generated = 2000;
+    TU.occ = {
+      "srv-a": [
+        {uid: "unk-1", p: "proj-a", n: "unk_job", lane: "l1", t0: 1000, t1: 1400, g: [0], st: "unknown"},
+        {uid: "misc-1", p: "proj-a", n: "legacy_job", lane: "l1", t0: 1400, t1: 1600, g: [0], st: "timeout"},
+      ],
+    };
+    const CU = accCtx(TU, ADMIN_ME, "#/");
+    page(CU, "#/");
+    const unkRes = run(CU, `(() => {
+      const u1 = occOf("srv-a").find(x => x.uid === "unk-1");
+      const m1 = occOf("srv-a").find(x => x.uid === "misc-1");
+      const inHist = (TIMELINE_STORE.history.byHost["srv-a"] || []).map(x => x.uid);
+      const task = occToTimelineTask(u1, {rowKey: "card:srv-a:0", host: "srv-a", generatedAt: D.generated});
+      D = {...D, occ: {"srv-a": [
+        {uid: "unk-1", p: "proj-a", n: "unk_job", lane: "l1", t0: 1000, t1: 1400, g: [0], st: "unknown"},
+        {uid: "misc-1", p: "proj-a", n: "legacy_job", lane: "l1", t0: 1400, t1: 1600, g: [0], st: "timeout"},
+      ]}};
+      const u2 = occOf("srv-a").find(x => x.uid === "unk-1");
+      return {inHist, hasU1: !!u1, hasM1: !!m1, sameRef: u1 === u2, actualEnd: task.actualEnd};
+    })()`);
+    ok(unkRes.hasU1 && unkRes.hasM1 && unkRes.inHist.includes("unk-1") && unkRes.inHist.includes("misc-1")
+      && unkRes.sameRef && unkRes.actualEnd === 1400,
+    `unknown 与非运行/非预测历史记录须完整保留并复用且 actualEnd=t1：${JSON.stringify(unkRes)}`);
+
+    // R2 回归 2：无 t1 的运行项随 now 从 1000→1100 增长时不得复用旧分道缓存，须携 prevTracks 重排为 2 轨
+    const TO = clone(OV);
+    TO.generated = 1000;
+    TO.occ = {
+      "srv-a": [
+        {uid: "open-r", p: "proj-a", n: "open_r", lane: "l1", t0: 900, g: [0], st: "run"},
+        {uid: "next-p", p: "proj-a", n: "next_p", lane: "l2", t0: 1050, t1: 1300, g: [0], st: "plan"},
+      ],
+    };
+    const CO = accCtx(TO, ADMIN_ME, "#/");
+    page(CO, "#/");
+    const growRes = run(CO, `(() => {
+      const r1 = occRows(occOf("srv-a"), "srv-a").card(0);
+      const t1 = r1.xs.map(x => [x.id, x.k]);
+      D = {...D, generated: 1100};
+      const r2 = occRows(occOf("srv-a"), "srv-a").card(0);
+      const t2 = r2.xs.map(x => [x.id, x.k]);
+      return {n1: r1.lay.n, n2: r2.lay.n, t1, t2};
+    })()`);
+    ok(growRes.n1 === 1 && growRes.n2 === 2
+      && growRes.t2.find(([id]) => id === "open_r")?.[1] === 0
+      && growRes.t2.find(([id]) => id === "next_p")?.[1] === 1,
+    `无 t1 运行项随 now 1000→1100 增长须携 prevTracks 重排为 2 轨：${JSON.stringify(growRes)}`);
   });
 };

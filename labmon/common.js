@@ -2479,8 +2479,8 @@ function makeTimelineTask(raw) {
 /** @param {any} x @param {{rowKey?: string; host?: string; generatedAt?: number | null; track?: number}} [opts] @returns {TimelineTask} */
 function occToTimelineTask(x, opts = {}) {
   const isPlan = x?.st === "plan";
-  const isDone = x?.st === "done" || x?.st === "failed" || x?.st === "stop";
   const isRun = x?.st === "run";
+  const isDone = !isPlan && !isRun;
   const isPoolPlan = isPlan && !!x?.pool_plan;
   const state = isPoolPlan ? "pool_plan" : (OCC_BAR[x?.st] || "done");
   const project = (x?.other || !x?.p) ? null : String(x.p);

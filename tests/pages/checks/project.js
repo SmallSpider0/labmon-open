@@ -2855,7 +2855,7 @@ function registerProjectPushBanner1479(ctx) {
 }
 
 function registerProjectP22Attribution1625(ctx) {
-  const {ok, t, has, clone, H, PJ, EVN, pjCtx, run, el} = ctx;
+  const {ok, t, has, clone, H, PJ, EVN, pjCtx, run, el, pgSrc} = ctx;
   t("project", "#1625 三层事件归因纯函数、buildGapVisualPlan、两层缓存与粘性 parPack", () => {
     const base = clone(PJ);
     const now = base.generated;
@@ -2963,6 +2963,26 @@ function registerProjectP22Attribution1625(ctx) {
     run(AZ, `TL.v = {a: ${-10000}, b: ${-8200}}; drawTimeline();`);
     const zSvg = el(AZ, "tlbox").innerHTML;
     has(zSvg, "等待：显存不够", `放大查看较短未覆盖片段 [0,1800] 时仍应显示等待原因标签：${zSvg.slice(0, 800)}`);
+
+    // R2 回归：ensurePgDataCache() 直接复用唯一实现 depEdges()，不重复提取依赖边
+    const depReuse = run(A, `(() => {
+      const prevD = D;
+      D = {...D, jobs: [
+        {id: "j_a", lane: "l1", status: "done", deps: []},
+        {id: "j_b", lane: "l1", status: "queued", deps: [[D.id, "j_a"], ["other-proj", "ext_1"]]},
+      ]};
+      const dc = ensurePgDataCache();
+      const direct = depEdges();
+      const out = {dcEdges: dc.edges, direct};
+      D = prevD;
+      return out;
+    })()`);
+    ok(JSON.stringify(depReuse.dcEdges) === JSON.stringify([["j_a", "j_b"]])
+      && JSON.stringify(depReuse.dcEdges) === JSON.stringify(depReuse.direct),
+    `ensurePgDataCache().edges 应与 depEdges() 完全一致：${JSON.stringify(depReuse)}`);
+    const dcBody = pgSrc.match(/function ensurePgDataCache\(\)\s*\{[\s\S]*?\n\}/)?.[0] || "";
+    has(dcBody, "depEdges(D)", "ensurePgDataCache() 必须直接调用 depEdges(D)");
+    ok(!dcBody.includes(".deps || []"), "ensurePgDataCache() 不得重复编写 j.deps 提取逻辑");
   });
 }
 

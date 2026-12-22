@@ -1410,7 +1410,7 @@ function ensurePgDataCache() {
   }
   PG_CACHE_STATS.dataRev++;
   const hostById = new Map((D?.hosts || []).map(h => [h.id, h]));
-  const edges = (D?.jobs || []).flatMap(j => (j.deps || []).filter(([p]) => p === D.id).map(([, n]) => [n, j.id]));
+  const edges = depEdges(D);
   const runEtaIdx = buildRunEtaIndex();
   PG_DATA_CACHE = {
     rev: PG_CACHE_STATS.dataRev,
@@ -2231,7 +2231,7 @@ function timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning,
 // 同一格的几条依赖共用最后那根竖干、自然成束
 const DEPH = {id: null, ch: null, pos: null, edges: null};      // 高亮的是哪一格、它的上下游，以及当前时间线的块/折线几何（depLines 填，depAvoid 读）
 const JTAP = {id: null, t: 0};          // 触屏点任务条：第一次高亮，再点才跳到任务明细（tapTwice）
-const depEdges = () => D.jobs.flatMap(j => (j.deps || []).filter(([p]) => p === D.id).map(([, n]) => [n, j.id]));
+const depEdges = (d = D) => (d?.jobs || []).flatMap(j => (j.deps || []).filter(([p]) => p === d.id).map(([, n]) => [n, j.id]));
 const depNext = es => { const m = new Map(); for (const [a, b] of es) (m.get(a) || m.set(a, []).get(a)).push(b); return m; };
 // 一格的整条上下游（只沿依赖，车道顺序不算）：它自己、祖先与子孙；没有上下游的给 null（不淡出别的）
 function depChain(id, edges) {
