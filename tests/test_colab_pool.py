@@ -2893,6 +2893,7 @@ class ColabSeriesBoundaryTest(MediumTest):
         }
         view = _grab_progress_view(grab, eff_targets, T0)
         self.assertTrue(view["has_reconcile_block"])
+        self.assertTrue(view["has_reconcile_attention"])
         self.assertEqual(view["ineligible_tiers"], {"L4:std": True})
         self.assertEqual(len(view["tasks"]), 10)
         self.assertEqual(view["tasks"][0]["targets"], [{"accel": "A100", "high_mem": True}])

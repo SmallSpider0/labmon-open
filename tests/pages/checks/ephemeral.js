@@ -5561,4 +5561,56 @@ module.exports = function register(ctx) {
     ok(syncRes.sivCalls === 0 && syncRes.rectStartTop === 272 && syncRes.rectNearestStay === 100 && syncRes.rectNearestDown === 168 && syncRes.chainTop === 240,
       `scrollDrawerTo 几何定位与回退应准确：${JSON.stringify(syncRes)}`);
   });
+  t("overview", "#1605 在线 60s 内例行自动对账渲染温和蓝态且不标红（中英双语）", () => {
+    const now = 1770000000;
+    const basePool = {
+      pool_id: "colab:alice", owner: "alice", label: "Alice 池", members: ["alice"], shared: false, is_owner: true,
+      max_concurrent: 2, effective_cap: 2, gpu_order: ["A100"], high_mem: false,
+      provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
+      provider_info: {online: true, reconciled: true, configured: true, last_seen: now - 5},
+      warm_cards: [], manual_online: [], adoptable_sessions: [], waiting: [], waiting_total: 0,
+      grab_summary: {waiting: 0, submitting: 0, paused: 0, attention: 0},
+      grab_attention: null,
+      grab_progress: {
+        active: true, lease_frozen: false, has_reconcile_block: true, has_reconcile_attention: false,
+        targets: [{accel: "A100", high_mem: false}], next_check_at: now + 30, rate_limit_until: null, tier_cool: {}, ineligible_tiers: {},
+        tasks: [{
+          id: "cg-q1", status: "needs_reconcile", job_name: "j_run", project: "proj-a",
+          targets: [{accel: "A100", high_mem: false}], try_count: 1, err_count: 0,
+          reconciling_quiet: true, last_note: "分配回执异常（网络瞬态抖动 · 503），正在核对会话",
+        }],
+      },
+    };
+    const me = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "lan", entry_name: "内网", own: [], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"]};
+    const snap = {generated: now, hosts: [], projects: [], colab_pools: [basePool], colab_invitation_count: 0};
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", me});
+    const next = run(C, `colabGrabNextInfo(colabGrabProgressOf(D.colab_pools[0]), ${now}, D.colab_pools[0])`);
+    ok(next?.kind === "reconciling" && next?.targetAt === null, "静默核对中应返回 reconciling 且无倒计时：" + JSON.stringify(next));
+    const sec = run(C, `colabGrabProgressSec(D.colab_pools[0], ${now})`);
+    clean(sec, "#1605 例行核对进度卡");
+    has(sec, "正在核对会话");
+    has(sec, "核对会话中");
+    ok(!sec.includes("is-warn") && !sec.includes("is-bad") && !sec.includes("b-bad") && !sec.includes("需恢复"), "60s 内例行核对不得标红或显需恢复：" + sec);
+    ok(run(C, "colabNavAlerts()") === 0, "60s 内例行核对不得触发侧边栏红点");
+    // 抽屉视图同样不给静默核对卡加 grab-att 红框
+    run(C, 'CGRAB = {pid: "colab:alice", loading: false, busy: false, err: null, note: null, cfg: null, data: {pool_id: "colab:alice", is_owner: true, targets: [{accel: "A100", high_mem: false}], provider: {online: true, reconciled: true}, grab: {lease_frozen: false, tasks: [{id: "cg-q1", status: "needs_reconcile", job_name: "j_run", reconciling_quiet: true, try_count: 1, err_count: 0}]}}}');
+    const drw = run(C, 'colabGrabDrawer("colab:alice")');
+    has(drw, "核对会话中");
+    ok(!drw.includes("grab-att"), "抽屉中 60s 内例行核对不应加 grab-att 红框：" + drw);
+    // 英文模式零裸中文
+    const CE = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", me: {...me, lang: "en", resolved_lang: "en"}});
+    const secEn = run(CE, `colabGrabProgressSec(D.colab_pools[0], ${now})`);
+    has(secEn, "Checking session");
+    has(secEn, "Checking sessions");
+    // 超时（has_reconcile_attention=true）照常标红 warnings
+    const overPool = structuredClone(basePool);
+    overPool.grab_attention = {tripped: false, needs_reconcile: true, frozen: false, paused: false, paused_only: false, count: 1, title: "有待核对的 Colab 实例", msg: "滞留待核对"};
+    overPool.grab_progress.has_reconcile_attention = true;
+    overPool.grab_progress.tasks[0].reconciling_quiet = false;
+    const CO = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [overPool], colab_invitation_count: 0}, {hash: "#/colab", filename: "overview.js", me});
+    const secOver = run(CO, `colabGrabProgressSec(D.colab_pools[0], ${now})`);
+    has(secOver, "is-warn");
+    has(secOver, "b-bad");
+    has(secOver, "待核对实例");
+  });
 };

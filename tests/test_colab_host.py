@@ -3663,7 +3663,7 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
         self.assertEqual(v["next_check_at"], round(T0 + 210))
         self.assertIn("等待其余可用档位解冷后重试", v["tasks"][0]["last_note"])
 
-    def test_single_tier_does_not_add_90s_cooldown(self) -> None:
+    def test_single_tier_cools_90s_after_two_missing_reconciles(self) -> None:
         pid, alice, _ = self._setup_pool([{"accel": "A100", "high_mem": False}])
         rng = random.Random(9)
         op1 = CLP.colab_grab_tick(pid, t=T0, rng=rng)["pools"][pid]["dispatched"][0]["op_id"]
@@ -3672,12 +3672,93 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
         op2 = CLP.colab_grab_tick(pid, t=T0 + 185, rng=rng)["pools"][pid]["dispatched"][0]["op_id"]
         self._fail_and_reconcile(pid, op2, T0 + 187, T0 + 190, "timeout", "申请超时 · 90s")
         v = CLP.get_pool_host_view(pid, who=alice, t=T0 + 190)["grab"]
-        self.assertEqual(v["tier_cool"], {})
-        self.assertEqual(v["next_check_at"], round(T0 + 190) + 180)
-        self.assertIn("已确认未开出会话", v["tasks"][0]["last_note"])
+        self.assertEqual(v["tier_cool"]["A100:std"], round(T0 + 190) + 90)
+        self.assertEqual(v["next_check_at"], round(T0 + 190) + 90)
+        self.assertIn("已暂避 90 秒后重试", v["tasks"][0]["last_note"])
+        self.assertNotIn("顺延下一档", v["tasks"][0]["last_note"])
         with DB.colab_read_conn() as conn:
             ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (pid,)).fetchone()[0])
         self.assertEqual(ps["grab"]["tier_transient_streak"], {})
+
+    def test_quiet_reconcile_suppresses_events_until_overdue(self) -> None:
+        pid, alice, _ = self._setup_pool([{"accel": "A100", "high_mem": False}])
+        logged: list[dict[str, Any]] = []
+        with mock.patch.object(CLP.grab, "log_events", side_effect=lambda evs, *_a: logged.extend(evs)):
+            # 1) 例行 transient 进入与确认未开出恢复：0 条 events
+            op1 = CLP.colab_grab_tick(pid, t=T0)["pools"][pid]["dispatched"][0]["op_id"]
+            self._fail_and_reconcile(pid, op1, T0 + 2, T0 + 5, "transient", "Service Unavailable")
+            self.assertEqual(logged, [])
+            # 2) 例行 timeout 进入不写 events；59s 内不报；满 60s 去重只报 1 次；恢复时补 1 条
+            AG.provider_record_heartbeat(pid, {**_sample(T0 + 185), "reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 185)
+            op2 = CLP.colab_grab_tick(pid, t=T0 + 185)["pools"][pid]["dispatched"][0]["op_id"]
+            CLP.handle_grab_new_result(pid, op2, {"ok": False, "error_kind": "timeout", "error": "Timeout"}, t=T0 + 187)
+            CLP.colab_grab_tick(pid, t=T0 + 246)
+            self.assertEqual(logged, [])
+            CLP.colab_grab_tick(pid, t=T0 + 247)
+            CLP.colab_grab_tick(pid, t=T0 + 260)
+            self.assertEqual(len(logged), 1)
+            self.assertIn("滞留待核对已满 60 秒", logged[0]["msg"])
+            self.assertTrue(CLP.get_pool_host_view(pid, who=alice, t=T0 + 260)["grab"]["tasks"][0].get("reconcile_warned"))
+            CLP.handle_provider_heartbeat(
+                pid, {**_sample(T0 + 265), "reconciled": True, "sessions_ok": True, "sessions": []},
+                provider_id="p1", t=T0 + 265,
+            )
+            self.assertEqual(len(logged), 2)
+            self.assertIn("已安全重置回守候", logged[1]["msg"])
+
+    def test_reconcile_keeps_events_for_lost_submit_timeout_and_found_session(self) -> None:
+        pid, alice, _ = self._setup_pool([{"accel": "A100", "high_mem": False}])
+        logged: list[dict[str, Any]] = []
+        with mock.patch.object(CLP.grab, "log_events", side_effect=lambda evs, *_a: logged.extend(evs)):
+            # 1) 回执丢失 lost：进入与恢复均保留审计日志
+            op1 = CLP.colab_grab_tick(pid, t=T0)["pools"][pid]["dispatched"][0]["op_id"]
+            self._fail_and_reconcile(pid, op1, T0 + 2, T0 + 5, "lost", "conn reset")
+            self.assertEqual(len(logged), 2)
+            self.assertIn("回执丢失", logged[0]["msg"])
+            # 2) submitting 等待回执超时：写 reconcile_at 与 1 条日志，手工 reconcile 不重置 reconcile_at
+            logged.clear()
+            AG.provider_record_heartbeat(pid, {**_sample(T0 + 185), "reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 185)
+            d2 = CLP.colab_grab_tick(pid, t=T0 + 185)["pools"][pid]["dispatched"][0]
+            sub_to_t = T0 + 185 + CLP.GRAB_SUBMIT_TIMEOUT_S
+            CLP.colab_grab_tick(pid, t=sub_to_t)
+            t2 = CLP.get_pool_host_view(pid, who=alice, t=sub_to_t)["grab"]["tasks"][0]
+            self.assertEqual((t2["status"], t2["attempt"]["reconcile_at"], len(logged)), ("needs_reconcile", round(sub_to_t, 3), 1))
+            CLP.control_colab_grab_task(pid, "reconcile", t2["id"], who=alice, t=sub_to_t + 20)
+            t2_after = CLP.get_pool_host_view(pid, who=alice, t=sub_to_t + 20)["grab"]["tasks"][0]
+            self.assertEqual(t2_after["attempt"]["reconcile_at"], round(sub_to_t, 3))
+            # 3) 对账真正发现已开会话：照常记录审计日志
+            logged.clear()
+            CLP.handle_provider_heartbeat(
+                pid,
+                {**_sample(sub_to_t + 25), "reconciled": True, "sessions_ok": True,
+                 "sessions": [{"name": d2["session_name"], "accel": "A100", "high_mem": False, "origin_op_id": d2["op_id"], "endpoint": "ep1"}]},
+                provider_id="p1", t=sub_to_t + 25,
+            )
+            self.assertTrue(any("对账确认已分配" in e["msg"] for e in logged), logged)
+
+    def test_reconcile_attention_grace_window_and_triggers(self) -> None:
+        from labmon.colab_pool.views import _grab_attention_view, _grab_progress_view
+        pid, alice, _ = self._setup_pool([{"accel": "A100", "high_mem": False}])
+        op1 = CLP.colab_grab_tick(pid, t=T0)["pools"][pid]["dispatched"][0]["op_id"]
+        CLP.handle_grab_new_result(pid, op1, {"ok": False, "error_kind": "transient", "error": "503"}, t=T0 + 2)
+        with DB.colab_read_conn() as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (pid,)).fetchone()[0])
+        grab = ps["grab"]
+        eff = [{"accel": "A100", "high_mem": False}]
+        # 在线 <60s：attention 为 None，summary.attention=0，progress 保留 block 但 attention=False、quiet=True
+        self.assertIsNone(_grab_attention_view(grab, now=T0 + 10, provider_online=True))
+        self.assertEqual(CLP.pools.pool_host_summary(pid, pstate=ps, t=T0 + 10)["grab_summary"]["attention"], 0)
+        prog_q = _grab_progress_view(grab, eff, T0 + 10, provider_online=True)
+        self.assertEqual((prog_q["has_reconcile_block"], prog_q["has_reconcile_attention"], prog_q["tasks"][0]["reconciling_quiet"]), (True, False, True))
+        self.assertTrue(CLP.get_pool_host_view(pid, who=alice, t=T0 + 10)["grab"]["tasks"][0]["reconciling_quiet"])
+        # 满 60s / 离线 / lease_frozen / 缺 reconcile_at / cleanup_failed 均触发 attention
+        self.assertIsNotNone(_grab_attention_view(grab, now=T0 + 62, provider_online=True))
+        self.assertEqual(CLP.pools.pool_host_summary(pid, pstate=ps, t=T0 + 62)["grab_summary"]["attention"], 1)
+        self.assertTrue(_grab_progress_view(grab, eff, T0 + 62, provider_online=True)["has_reconcile_attention"])
+        self.assertIsNotNone(_grab_attention_view(grab, now=T0 + 10, provider_online=False))
+        self.assertIsNotNone(_grab_attention_view({**grab, "lease_frozen": True}, now=T0 + 10, provider_online=True))
+        self.assertIsNotNone(_grab_attention_view({"tasks": [{"id": "old", "status": "needs_reconcile"}]}, now=T0 + 10, provider_online=True))
+        self.assertIsNotNone(_grab_attention_view({"tasks": [{"id": "cf", "status": "cleanup_failed"}]}, now=T0 + 10, provider_online=True))
 
     def _read_streaks(self, pid: str) -> dict[str, int]:
         with DB.colab_read_conn() as conn:

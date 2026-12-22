@@ -66,6 +66,7 @@
   "grab_st_paused": "已暂停",
   "grab_st_tripped": "已自动暂停",
   "grab_st_needs_reconcile": "待核对实例",
+  "grab_st_reconciling_quiet": "核对会话中",
   "grab_st_cleanup_failed": "清理待核对",
   "grab_st_handoff": "交接中",
   "grab_st_done": "已完成",

@@ -31,7 +31,7 @@ from .model import (
     _pool_effective_targets, _pool_requires_drive_sync_from_ps, _provider_row,
     _refresh_unsubmitted_task_targets, _save_grab_in_tx, _sync_pstate_drive_views, _write_provider_state_in_tx,
     canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_id, is_pool_owned_session,
-    normalize_colab_targets, normalize_drive_summary,
+    is_quiet_reconciling_task, normalize_colab_targets, normalize_drive_summary,
 )
 
 if TYPE_CHECKING:
@@ -1174,11 +1174,18 @@ def pool_host_summary(
         if isinstance(s, Mapping) and str(s.get("name") or "") not in ("", "?") and not is_pool_owned_session(s.get("name"), grab, pool_id=pid)
     ]
     active_tasks = [x for x in grab["tasks"] if x.get("status") not in FG.TERMINAL_STATUSES]
+    gview = guard_view(pid, grab, provider_health(pstat, now=now), now=now, is_owner=is_viewer_owner)
+    prov_on = bool(gview["provider_online"])
+    frozen = bool(grab.get("lease_frozen"))
     counts = {
         "waiting": sum(1 for x in active_tasks if x.get("status") == "waiting"),
         "submitting": sum(1 for x in active_tasks if x.get("status") in ("submitting", "running")),
         "paused": sum(1 for x in active_tasks if x.get("status") == "paused"),
-        "attention": sum(1 for x in active_tasks if x.get("status") in FG.ATTENTION_STATUSES),
+        "attention": sum(
+            1 for x in active_tasks
+            if x.get("status") in FG.ATTENTION_STATUSES
+            and not is_quiet_reconciling_task(x, now=now, provider_online=prov_on, lease_frozen=frozen)
+        ),
     }
     adoptable_items = [
         {
@@ -1206,7 +1213,7 @@ def pool_host_summary(
     if is_viewer_owner and isinstance(pstat.get("colab_cli"), Mapping):
         prov_info["colab_cli"] = dict(pstat["colab_cli"])
     return {
-        **guard_view(pid, grab, provider_health(pstat, now=now), now=now, is_owner=is_viewer_owner),
+        **gview,
         "provider_info": prov_info,
         "warm_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, Mapping) and c.get("state") == "warm_idle"),
         "active_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, Mapping) and c.get("state") in WARM_CARD_ACTIVE_STATES),
