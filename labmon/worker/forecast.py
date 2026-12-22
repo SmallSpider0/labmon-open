@@ -363,6 +363,18 @@ def _near_place(old, x, now, t):
     return None
 
 
+def _prefer_cards(x, indices, S, cache, model=None):
+    """以本轮快照比较拼卡耗时，重试选卡时仍与当次常规候选比较。"""
+    def no_slower(old, picked):
+        if old == picked:
+            return True
+        before = dur_on(x, S, picked, model=model, cache=cache)
+        after = dur_on(x, S, old, model=model, cache=cache)
+        return after == before or (after is not None and before is not None and after < before)
+
+    return dict(x, _sim_prefer=(indices, VRAM_PLAN_STEP_MB, no_slower))
+
+
 def _sticky_release(S, indices, t, limit):
     """只看本轮已知的原卡释放事件。旧计划的 t0 本身不能触发等待。"""
     uuids = {c["uuid"] for c in S["cards"] if c["i"] in indices}
@@ -1513,7 +1525,7 @@ class _SimRunner:
                                     cap_init_lanes=self.cap_init_lanes, check_gpar=True, check_wpar=True)
         if rx is None:
             return False
-        cards = _S.place(dict(rx, _sim_prefer=(pref[1], VRAM_PLAN_STEP_MB)), probe, at)[0]
+        cards = _S.place(_prefer_cards(rx, pref[1], probe, self.ps_cache), probe, at)[0]
         if not cards or tuple(c["i"] for c in cards) != pref[1]:
             return False
         later = dur_on(r, probe, cards, cache=self.ps_cache)
@@ -1542,7 +1554,7 @@ class _SimRunner:
             return why_g, False
         pref = _near_place(self.prev_place.get((r["project"], r["name"])), r, self.now, t) if self.prev_place else None
         if pref and pref[0] is None:
-            rx = dict(rx, _sim_prefer=(pref[1], VRAM_PLAN_STEP_MB))
+            rx = _prefer_cards(rx, pref[1], S, self.ps_cache)
         S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, self.rest, t, check=self._check_dyn) if _S.job_ngpu(r) == 0 else 0.0
         try:
             cs, why, res = _S.place(rx, S, t)
@@ -3111,7 +3123,7 @@ class _RoomHost:
                 return nx
         return x
 
-    def place(self, x, t, end=None, _spec_done=False, cache=None, gpu_cpu_dyn=0.0, bar_u=None):
+    def place(self, x, t, end=None, _spec_done=False, cache=None, gpu_cpu_dyn=0.0, bar_u=None, indices=None):
         """x 此刻在这台放不放得下（准入核心 place 判）：返回 (快照, 卡, 预计结束) 或 None（原因记在 why）。"""
         if self.ext_reg and self.ext_reg[4] and t < self.ext_t:
             self.why, self.code, self.firm, self.res = "借来的主机：对方超出预留，暂不放行", "ext_gpu", True, True
@@ -3132,6 +3144,8 @@ class _RoomHost:
             if xh_c is None:
                 self.why, self.code, self.res = why_g, "card_cap", False
                 return None
+            if indices:
+                xh_c = _prefer_cards(xh_c, indices, S, cache, self.model)
             S["gpu_cpu_dyn"] = float(gpu_cpu_dyn) if gpu_cpu_dyn else 0.0
             try:
                 cs, why, res = _S.place(xh_c, S, t)
@@ -3671,20 +3685,18 @@ class _BacklogRunner:
                 or _P.card_fit_rank(len(dest.S["cards"]), x["ngpu"]) != _P.card_fit_rank(len(V.S["cards"]), x["ngpu"])
                 or (h == target and tuple(c["i"] for c in cs) == indices)):
             return got
-        request = dict(x, _sim_prefer=(indices, VRAM_PLAN_STEP_MB))
         # 同档按主机 ID 递增试放，更靠前的原机已被 _fit 排除。
         if target > h:
-            probe = dest.place(request, t, cache=self.ps_cache)
-            if probe:
-                if tuple(c["i"] for c in probe[1]) == indices and probe[2] == end:
-                    return (target, dest) + probe
-                return got
+            probe = dest.place(x, t, cache=self.ps_cache, indices=indices)
+            # 原机的其他卡可用时，仍需检查原卡是否即将释放。
+            if probe and tuple(c["i"] for c in probe[1]) == indices:
+                return (target, dest) + probe if probe[2] == end else got
         if not can_wait or end is None:
             return got
         at = _sticky_release(dest.at(t, None, x), indices, t, min(limit, self.now + self.horizon))
         if at is None or at >= end:
             return got
-        probe = dest.place(request, at, cache=self.ps_cache)
+        probe = dest.place(x, at, cache=self.ps_cache, indices=indices)
         if (probe and tuple(c["i"] for c in probe[1]) == indices
                 and probe[2] is not None and probe[2] <= end + (at - t)):
             return None
@@ -3779,10 +3791,8 @@ class _BacklogRunner:
                 if res_hosts is not None and (m[2] or m[3] == "tag"):
                     res_hosts.append(h)
                 continue
-            if pref and h == pref[0]:
-                xh = dict(xh, _sim_prefer=(pref[1], VRAM_PLAN_STEP_MB))
             got = V.place(xh, t, end, _spec_done=True, cache=ps_cache, gpu_cpu_dyn=dyn,
-                          bar_u=b[0] if b is not None else None)
+                          bar_u=b[0] if b is not None else None, indices=pref[1] if pref and h == pref[0] else None)
             if got is not None:
                 return (h, V) + got
             if b is not None and V.code == "bar_ps":

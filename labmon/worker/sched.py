@@ -1087,11 +1087,11 @@ def pick_cards(cands, ngpu, key_fn, tier_fn=None, *, sim_prefer=None):
             picked = list(min(pairs, key=lambda p: (sorted((key_fn(p[0]), key_fn(p[1]))), p[0]["i"])))
     if sim_prefer:
         # 推演只在整组仍合法、偶对与预约层级不降、空闲显存近似相等时沿用原卡。
-        indices, margin = sim_prefer
+        indices, margin, no_slower = sim_prefer
         old = [c for c in ranked if c["i"] in indices]
         if len(old) == n and (not pairs or any({a["i"], b["i"]} == set(indices) for a, b in pairs)):
             keys = zip(map(key_fn, old), sorted(map(key_fn, picked)))
-            if all(a[:-1] == b[:-1] and abs(a[-1] - b[-1]) <= margin for a, b in keys):
+            if all(a[:-1] == b[:-1] and abs(a[-1] - b[-1]) <= margin for a, b in keys) and no_slower(old, picked):
                 picked = old
     return sorted(picked, key=lambda c: c["i"])
 

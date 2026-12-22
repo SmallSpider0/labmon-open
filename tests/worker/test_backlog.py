@@ -327,6 +327,29 @@ class ForecastStickyTest(UnitBase, SmallTest):
                     self.assertLessEqual(max(j["t1"] for j in after.values()) - max(j["t1"] for j in before.values()), 1)
                     self.assertGreaterEqual(after["proj-a", "job-0"]["t0"], T + 601)
 
+    def test_same_host_previous_card_must_not_double_duration(self):
+        lane = dict(key="queue-a", project="proj-a", hosts=["host-a"], since=T,
+                    jobs=[row("job-a", 10, durk=lambda k: {"min": 10 * k})])
+        room = view((0, 40), (60, 40))
+        room["jobs"][0][4] = [1]
+        ref = {("proj-a", "job-a"): ("host-a", (1,), T)}
+        for prev in (None, ref):
+            out, stuck = self.m.backlog_sched(T, [lane], {"host-a": room}, prev_place=prev)
+            self.assertFalse(stuck)
+            job, = out
+            self.assertEqual((job["gpus"], job["t0"], job["t1"]), ([0], T, T + 600))
+
+    def test_wait_for_previous_card_despite_free_sibling(self):
+        def rooms(a, b):
+            return {"host-a": view((a / 60, 40), (30, 40)), "host-b": view((b / 60, 40), (10, 40))}
+
+        old = self.plan(rooms(601, 600))
+        ref = self.m.forecast._prev_place(old, T)
+        self.assertEqual(ref["proj-a", "job-0"], ("host-b", (0,), T + 600))
+        for prev, host, delay in ((None, "host-a", 600), (ref, "host-b", 601)):
+            job, = self.plan(rooms(600, 601), prev)["lanes"][0]["jobs"]
+            self.assertEqual((job["host"], job["gpus"], job["t0"]), (host, [0], T + delay))
+
     def test_window_and_ineligible_host(self):
         ref = {("proj-a", "job-0"): ("host-b", (0,), T)}
         for old in (view((10, 40)), view((0, 20)), view((0, 40), cut=(5, True)),

@@ -280,6 +280,16 @@ class SimulateTest(MediumTest):
         out, stuck = self.m.simulate(self.now, S, queues, kw.pop("focus", set()), **kw)
         return {e["name"]: ((e["t0"] - self.now) / 60, e["t1"] and (e["t1"] - self.now) / 60, e["gpus"], e["after"]) for e in out}, stuck
 
+    def test_previous_card_must_not_double_duration(self):
+        cards = [(0, "B", 40000), (1, "A", 40000)]
+        ref = {("proj-a", "job-a"): (None, (1,), self.now)}
+        for prev in (None, ref):
+            job = self.job("job-a", dur=10, durk=lambda k: {"min": 10 * k})
+            q = self.q("queue-a", [job], project="proj-a")
+            out, stuck = self.run_(cards, [self.ran("queue-b", "job-b", 60, 1)], [q], prev_place=prev)
+            self.assertFalse(stuck)
+            self.assertEqual(out["job-a"][:3], (0, 10, ["B"]))
+
     def test_single_host_release_and_expiry(self):
         cards = [(0, "card-a", 40000), (1, "card-b", 40000)]
         active = dict(self.ran("queue-b", "job-b", 1, 40000), gpus=["card-a"], vram={"card-a": 40000}, t1=self.now + 1)
