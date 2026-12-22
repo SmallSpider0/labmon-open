@@ -1383,7 +1383,27 @@ function hostBands(hid) {
       : t("member.page_ev_ephoff_since_msg", {t0: ts(closed.t), msg: closed.msg}));
   }
   const open = {};
-  const close = (key, tsEnd) => { const a = open[key], t1 = Math.min(tsEnd, a.until || tsEnd); if (t1 > a.t0) iv.push({...a, t1}); delete open[key]; };
+  const emitOverride = (a, tsEnd, isOpen) => {
+    const end = Math.min(tsEnd, a.until || tsEnd);
+    if (a.k === "deadline") {
+      if (a.at == null) {
+        if (end > a.issueT) iv.push({k: "deadline_soft", p: 5.2, t0: a.issueT, t1: end, open: isOpen, noAt: true, borrow: false, lease: a.lease, maint: a.maint,
+          short: a.softShort, text: `${ts(a.issueT)} → ${ts(end)} ${a.msg}\n${t("member.page_ev_deadline_noat_tip")}`});
+        return;
+      }
+      if (!a.skipSoft && a.at > a.issueT) {
+        const softEnd = Math.min(end, a.at);
+        if (softEnd > a.issueT) iv.push({k: "deadline_soft", p: 5.2, t0: a.issueT, t1: softEnd, open: isOpen && end <= a.at, at: a.at, borrow: false, lease: a.lease, maint: a.maint,
+          short: a.softShort, text: `${ts(a.issueT)} → ${ts(softEnd)} ${a.msg}\n${t("member.page_ev_deadline_soft_tip", {at: ts(a.at)})}`});
+      }
+      const hardT0 = Math.max(a.issueT, a.at);
+      if (end > hardT0) iv.push({k: "deadline", p: 4, t0: hardT0, t1: end, open: isOpen, borrow: a.borrow, lease: a.lease, maint: a.maint, at: a.at,
+        short: a.short, text: `${ts(hardT0)} → ${ts(end)} ${a.msg}` + (a.issueT < a.at ? `\n${t("member.page_ev_deadline_hard_tip", {at: ts(a.issueT)})}` : "")});
+      return;
+    }
+    if (end > a.t0) iv.push({...a, t1: end, ...(isOpen ? {open: true} : {})});
+  };
+  const close = (key, tsEnd) => { emitOverride(open[key], tsEnd, false); delete open[key]; };
   for (const e of E.filter(e => e.kind === "override" || e.kind === "borrow_return")) {
     // 归还时 finish 直接删掉这台的临时指令文件，不记撤销：这台的指令到这里；项目级的（所有主机）不在那个文件里，照旧开着
     if (e.kind === "borrow_return") { Object.keys(open).filter(k => !k.endsWith(GLOB_KEY)).forEach(k => close(k, e.t)); continue; }
@@ -1392,10 +1412,16 @@ function hostBands(hid) {
     if (open[key]) close(key, e.t);             // 同一指令被撤销、到期或被新的同类指令替换：区间到这里
     const borrow = o.okind === "deadline" && o.target === "borrow";      // 约定归还：到点以后才挡新任务（之前只挡跑不完的）
     const lease = o.okind === "deadline" && o.target === "lease";        // 外租短租机租期截止（提前 15 分钟安全缓冲）
-    if (o.act === "add") open[key] = {k: o.okind, t0: (borrow || lease) && o.at ? Math.max(e.t, o.at) : e.t, until: o.until, p: 4, borrow,
-      short: borrow ? t("member.page_ev_borrow_due") : lease ? t("member.page_ev_lease_due") : o.okind === "drain" ? "drain" : o.okind === "pause" ? t("member.page_ev_pause_tgt", {tgt: o.target || ""}) : o.okind === "deadline" ? t("member.page_ev_renew_due") : o.okind, text: `${ts(e.t)} ${e.msg}`};
+    const maint = o.okind === "deadline" && String(o.target || "").startsWith("maint-");
+    const at = o.okind === "deadline" && typeof o.at === "number" && Number.isFinite(o.at) && o.at > 0 ? o.at : null;
+    if (o.act === "add") open[key] = o.okind === "deadline"
+      ? {k: "deadline", issueT: e.t, until: o.until, at, borrow, lease, maint, skipSoft: borrow || lease, msg: e.msg,
+          softShort: borrow ? t("member.page_ev_borrow_due") : lease ? t("member.page_ev_lease_due") : maint ? t("member.page_ev_maint_soft") : t("member.page_ev_renew_soft"),
+          short: borrow ? t("member.page_ev_borrow_due") : lease ? t("member.page_ev_lease_due") : maint ? t("member.page_ev_maint_due") : t("member.page_ev_renew_due")}
+      : {k: o.okind, t0: e.t, until: o.until, p: 4, borrow: false,
+          short: o.okind === "drain" ? "drain" : o.okind === "pause" ? t("member.page_ev_pause_tgt", {tgt: o.target || ""}) : o.okind, text: `${ts(e.t)} ${e.msg}`};
   }
-  for (const a of Object.values(open)) { const t1 = Math.min(NOW, a.until || NOW); if (t1 > a.t0) iv.push({...a, t1, open: true}); }
+  for (const a of Object.values(open)) emitOverride(a, NOW, true);
   // 借来的主机上要还时下的 drain：点「跑完就还」「现在停」的（要还的事件带 act、now：borrow.request_return），或到了约定时间
   // borrow.check 自己下的（不记要还的事件：约定归还那段开始后 AUTO_RET_S 内起的 drain）。单独画，还没还的画到正在跑的预计跑完（那时自动归还）；
   // 与它重叠的约定归还那段并进这一条（#103：两条从同一时刻起、画在同一位置，标签叠在一起读不出），悬停两件事都写
@@ -1445,10 +1471,23 @@ function gapTip(g) {
   if (g.why.length > GAP_TIP_MAX) lines.push(t("member.page_gap_more", {n: g.why.length - GAP_TIP_MAX}));
   return head + "\n" + lines.join("\n");
 }
-// 算力池/同盘共享车道整池停摆区间归因（#875）：按扫描线在停摆原因起止点、借入时刻（borrow.since）与归还时刻（returned）切分原子子区间，
-// 仅当该子区间内存在活跃消费机（joinAt <= s0 < leaveAt，空活跃子区间绝不误判）且全员同时处于停摆态时才归因，并保留原因变化边界、仅合并相邻同类段
+// 算力池/同盘共享车道停摆与软限流扫描线归因（#875/#1613）：按起止点、借入时刻（borrow.since）与归还时刻（returned）切分原子子区间，
+// 仅当子区间内存在活跃消费机（joinAt <= s0 < leaveAt）且全员命中时才归因；软截止未到点（deadline_soft）绝不进入 POOL_OUTAGE_K，单消费机命中明确显示主机名
 const POOL_OUTAGE_K = new Set(["down", "ephoff", "drain", "pause", "deadline", "ret"]);
-function sharedPoolOutages(hosts, a, b, l, hbCache) {
+const SOFT_LIMIT_K = new Set(["deadline_soft"]);
+const DEAD_DEPS = new Set(["cycle", "failed", "missing"]);   // 与 worker.pure.DEAD_DEPS 同值
+function singleOutageShort(hid, item) {
+  const hn = hostShort(hostOf(hid));
+  if (item.k === "deadline") {
+    if (item.borrow) return t("member.page_out_host_borrow_due", {host: hn});
+    if (item.lease) return t("member.page_out_host_lease_due", {host: hn});
+    if (item.maint) return t("member.page_out_host_maint_due", {host: hn});
+    return t("member.page_out_host_stopped", {host: hn});
+  }
+  if (item.k === "drain") return t("member.page_out_host_stopped", {host: hn});
+  return t("member.page_out_host_any", {host: hn, kind: item.short});
+}
+function sharedBandSweep(hosts, a, b, l, hbCache, kindSet, soft = false) {
   if (!hosts.length || b <= a) return [];
   const getHb = id => {
     if (hbCache?.has(id)) return hbCache.get(id);
@@ -1468,61 +1507,169 @@ function sharedPoolOutages(hosts, a, b, l, hbCache) {
     leaveAt.set(id, lt);
     if (jt > a && jt < b) ptSet.add(jt);
     if (lt > a && lt < b) ptSet.add(lt);
-    const raw = getHb(id).iv.filter(x => POOL_OUTAGE_K.has(x.k) && x.t0 < b && x.t1 > a)
-      .map(x => ({t0: Math.max(a, x.t0), t1: Math.min(b, x.t1), k: x.k, p: x.p, short: x.short}))
+    const raw = getHb(id).iv.filter(x => kindSet.has(x.k) && x.t0 < b && x.t1 > a)
+      .map(x => ({t0: Math.max(a, x.t0), t1: Math.min(b, x.t1), k: x.k, p: x.p, short: x.short, borrow: x.borrow, lease: x.lease, maint: x.maint, noAt: x.noAt}))
       .sort((x, y) => (x.t0 - y.t0) || (x.p - y.p));
     perHost.set(id, raw);
     for (const x of raw) { ptSet.add(x.t0); ptSet.add(x.t1); }
   }
   const pts = [...ptSet].sort((x, y) => x - y);
   const scope = t(l.shared === DOMAIN_ID ? "member.page_out_scope_dom" : "member.page_out_scope_pool");
-  const kLab = {down: t("member.page_ev_down"), ephoff: t("member.page_out_no_inst"), drain: "drain", pause: t("member.page_out_pause"), deadline: t("member.page_out_deadline"), ret: t("member.page_out_ret")};
+  const kLab = {down: t("member.page_ev_down"), ephoff: t("member.page_out_no_inst"), drain: "drain", pause: t("member.page_out_pause"), deadline: t("member.page_out_deadline"), ret: t("member.page_out_ret"), deadline_soft: t("member.page_out_soft")};
   const segs = [];
   for (let i = 0; i + 1 < pts.length; i++) {
     const s0 = pts[i], s1 = pts[i + 1];
     if (s1 <= s0) continue;
     const live = hosts.filter(id => joinAt.get(id) <= s0 && leaveAt.get(id) > s0);
     if (!live.length) continue;
-    const ks = new Set(), parts = [];
-    let p = 4, okAll = true;
+    const ks = new Set(), parts = [], hits = [];
+    let p = soft ? 5.2 : 4, okAll = true;
     for (const id of live) {
       const hit = perHost.get(id).filter(x => x.t0 <= s0 && x.t1 >= s1);
       if (!hit.length) { okAll = false; break; }
       const best = hit.sort((x, y) => x.p - y.p)[0];
+      hits.push([id, best]);
       ks.add(best.k);
       p = Math.min(p, best.p);
       parts.push(`${hostShort(hostOf(id))} ${best.short}`);
     }
     if (!okAll) continue;
-    const k = ks.size === 1 ? [...ks][0] : "down";
-    const short = ks.size === 1 ? t("member.page_out_short", {scope, kind: kLab[k] || t("member.page_out_down")}) : t("member.page_out_short", {scope, kind: t("member.page_out_down")});
-    const sig = `${k}\0${short}\0${live.length}\0${parts.join("\0")}`;
+    const k = soft ? "deadline_soft" : ks.size === 1 ? [...ks][0] : "down";
+    const noAt = soft && hits.every(([, h]) => !!h.noAt);
+    const short = live.length === 1
+      ? singleOutageShort(hits[0][0], hits[0][1])
+      : t("member.page_out_short", {scope, kind: ks.size === 1 ? (kLab[k] || t("member.page_out_down")) : t("member.page_out_down")});
+    const sig = `${k}\0${short}\0${live.length}\0${noAt ? 1 : 0}\0${parts.join("\0")}`;
     const prev = segs[segs.length - 1];
     if (prev && prev.t1 === s0 && prev.sig === sig) {
       prev.t1 = s1;
     } else {
-      segs.push({k, p, t0: s0, t1: s1, short, sig, n: live.length, parts});
+      segs.push({k, p, soft, noAt, t0: s0, t1: s1, short, sig, n: live.length, parts});
     }
   }
-  return segs.map(s => ({k: s.k, p: s.p, t0: s.t0, t1: s.t1, short: s.short,
-    text: t("member.page_out_text", {t0: ts(s.t0), t1: ts(s.t1), short: s.short, n: s.n, parts: s.parts.join(t("member.page_list_sep"))})}));
+  return segs.map(s => ({k: s.k, p: s.p, ...(s.soft ? {soft: true} : {}), ...(s.noAt ? {noAt: true} : {}), t0: s.t0, t1: s.t1, short: s.short,
+    text: s.n === 1
+      ? t(s.soft ? (s.noAt ? "member.page_out_text_one" : "member.page_out_soft_text_one") : "member.page_out_text_one", {t0: ts(s.t0), t1: ts(s.t1), short: s.short})
+        + (s.noAt ? `\n${t("member.page_ev_deadline_noat_tip")}` : "")
+      : t(s.soft ? "member.page_out_soft_text" : "member.page_out_text", {t0: ts(s.t0), t1: ts(s.t1), short: s.short, n: s.n, parts: s.parts.join(t("member.page_list_sep"))})}));
 }
-// 还原服务端 wait 桶聚合的紧凑秒偏移 dt（向后兼容旧 n 字段），精确计算落入 [lo, hi] 的 (次数, 最新时刻)
+const sharedPoolOutages = (hosts, a, b, l, hbCache) => sharedBandSweep(hosts, a, b, l, hbCache, POOL_OUTAGE_K, false);
+const sharedSoftLimits = (hosts, a, b, l, hbCache) => sharedBandSweep(hosts, a, b, l, hbCache, SOFT_LIMIT_K, true);
+function deadDepJobs(l, kind) {
+  const names = [], add = s => { const x = String(s || "").trim(); if (x && !names.includes(x)) names.push(x); };
+  const badSet = new Set(Object.keys(l.bad || {}));
+  if (l.head) badSet.add(l.head);
+  const blocked = jobsOf(l.id).filter(j => badSet.has(j.id));
+  for (const j of blocked) {
+    const edges = Array.isArray(j.wait) && j.wait.length ? j.wait : Array.isArray(j.deps) ? j.deps : [];
+    for (const d of edges) {
+      if (!Array.isArray(d) || d.length < 2 || d[2] === "any") continue;
+      const [proj, nm] = d;
+      if (proj !== D.id) continue;
+      if (kind === "failed" && D.jobs.some(x => x.id === nm && x.status === "failed")) add(nm);
+      else if (kind === "missing" && !D.jobs.some(x => x.id === nm)) add(nm);
+    }
+  }
+  if (!names.length && l.waiting) {
+    const w = String(l.waiting);
+    // 匹配 worker/deps.py 固定协议文本：「上游 <job> 跑失败」「等的 <job> 跑失败」「找不到(等的)? <job>」（用 Unicode 转义，中英界面均匹配后端中文协议）
+    const m = kind === "failed"
+      ? /\u4e0a\u6e38\s*(.+?)\s*\u8dd1\u5931\u8d25/.exec(w) || /\u7b49\u7684\s*(.+?)\s*\u8dd1\u5931\u8d25/.exec(w)
+      : /\u627e\u4e0d\u5230(?:\u7b49\u7684)?\s*(.+?)(?:（|\(|；|，|$)/.exec(w);
+    if (m) for (const part of m[1].split("、")) add(part);
+  }
+  return names;
+}
+function deadDepWhy(l) {
+  const dep = l.dep, text = l.waiting ? clipWaitWhy(l.waiting) : "";
+  if (dep === "failed") {
+    const ups = deadDepJobs(l, "failed");
+    const short = ups.length ? t("member.page_gap_dep_failed_job", {job: clipNames(ups, 2)}) : t("member.page_gap_dep_failed");
+    return {k: "dep_failed", p: -1, short, text: text || short};
+  }
+  if (dep === "missing") {
+    const ups = deadDepJobs(l, "missing");
+    const short = ups.length ? t("member.page_gap_dep_missing_job", {job: clipNames(ups, 2)}) : t("member.page_gap_dep_missing");
+    return {k: "dep_missing", p: -1, short, text: text || short};
+  }
+  const cyc = Array.isArray(l.cycles) ? l.cycles.filter(Boolean) : [];
+  const short = l.win_deadlock ? t("member.page_gap_dep_win_dl")
+    : cyc.length ? t("member.page_gap_dep_cycle_job", {job: clipNames(cyc, 2)})
+    : t("member.page_gap_dep_cycle");
+  return {k: "dep_cycle", p: -1, short, text: text || short};
+}
+// 当前尾部空档（g.now）权威归因顺序：DEAD_DEPS → 暂停 → waiting/stuck → 全部有效消费机停止放行 → 等待调度/原因未记录
+function currentGapWhy(l, a, b, hb, histOutages) {
+  if (l.dep && DEAD_DEPS.has(l.dep)) return deadDepWhy(l);
+  if (l.paused) {
+    const pw = clipWaitWhy(l.paused), txt = t("member.page_lane_paused", {why: pw});
+    return {k: "cur_paused", p: -0.5, short: txt, text: txt};
+  }
+  if (l.waiting || l.stuck) {
+    const ww = clipWaitWhy(l.waiting || ""), sw = clipWaitWhy(l.stuck || "");
+    const short = ww ? t("member.page_gap_wait_short", {why: ww}) : t("member.page_gap_stuck_short", {why: sw});
+    const text = ww
+      ? t("member.page_lane_waiting", {why: ww}) + (sw ? t(isHorizonStuckReason(l.stuck) ? "member.page_lane_horizon_turn" : "member.page_lane_stuck_turn", {why: sw}) : "")
+      : sw;
+    return {k: "cur_wait", p: -0.2, short, text};
+  }
+  const activePool = l.shared ? histOutages.filter(x => !x.soft && x.t1 >= b) : [];
+  if (activePool.length) {
+    const best = [...activePool].sort((x, y) => (x.p - y.p) || (y.t1 - x.t1))[0];
+    return {...best, p: -0.1};
+  }
+  const activeHost = hb.iv.filter(x => POOL_OUTAGE_K.has(x.k) && x.t0 < b && x.t1 >= b)
+    .sort((x, y) => (x.p - y.p) || (y.t1 - x.t1))[0];
+  if (activeHost) return {...activeHost, p: -0.1};
+  if (l.alive || l.managed) {
+    return {k: "cur_sched", p: 10, short: t("member.page_gap_wait_sched"), text: t("member.page_gap_wait_sched_tip")};
+  }
+  return {k: "cur_unknown", p: 10, short: t("member.page_gap_unknown"), text: t("member.page_gap_no_why_cur")};
+}
+function gapSegs(g) {
+  const ivs = g.why.filter(x => x.t0 != null && x.t1 != null && x.t1 > x.t0 && x.t0 < g.b && x.t1 > g.a);
+  if (!ivs.length) return [];
+  const ptSet = new Set([g.a, g.b]);
+  for (const x of ivs) { ptSet.add(Math.max(g.a, x.t0)); ptSet.add(Math.min(g.b, x.t1)); }
+  const pts = [...ptSet].sort((x, y) => x - y);
+  const segs = [];
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const s0 = pts[i], s1 = pts[i + 1];
+    if (s1 <= s0) continue;
+    const hit = ivs.filter(x => x.t0 <= s0 && x.t1 >= s1).sort((x, y) => (x.p - y.p) || (y.t1 - x.t1));
+    const best = hit[0] || null;
+    const sig = best ? `${best.k || ""}\0${best.short || ""}` : "";
+    const prev = segs[segs.length - 1];
+    if (prev && prev.t1 === s0 && prev.sig === sig) prev.t1 = s1;
+    else segs.push({t0: s0, t1: s1, item: best, sig});
+  }
+  return segs;
+}
+function segNonIvEvents(g, s0, s1, maxP) {
+  const clamp = v => Math.max(g.a, Math.min(g.b, v));
+  return g.why.filter(x => {
+    if ((x.t0 != null && x.t1 != null && x.t1 > x.t0) || ["restart", "renew", "eph_down"].includes(x.k)) return false;
+    if (x.p >= maxP) return false;
+    const e0 = clamp(x.first ?? x.t ?? g.a), e1 = clamp(x.t ?? x.first ?? g.b);
+    return e0 <= s1 && e1 >= s0;
+  });
+}
+// 还原服务端 wait 桶聚合的紧凑秒偏移 dt（向后兼容旧 n 字段），精确计算落入 [lo, hi] 的 (次数, 最新时刻, 最早时刻)
 function waitHitsIn(e, lo, hi) {
   if (Array.isArray(e.dt) && e.dt.length) {
-    let n = 0, latest = -Infinity;
+    let n = 0, latest = -Infinity, earliest = Infinity;
     for (const d of e.dt) {
       if (typeof d !== "number" || !Number.isFinite(d) || d < 0) continue;
       const ti = e.t - d;
-      if (ti >= lo && ti <= hi) { n++; if (ti > latest) latest = ti; }
+      if (ti >= lo && ti <= hi) { n++; if (ti > latest) latest = ti; if (ti < earliest) earliest = ti; }
     }
-    return n ? [n, latest] : null;
+    return n ? [n, latest, earliest] : null;
   }
   if (e.t < lo || e.t > hi) return null;
-  return [Number.isFinite(e.n) && e.n > 1 ? e.n : 1, e.t];
+  return [Number.isFinite(e.n) && e.n > 1 ? e.n : 1, e.t, e.t];
 }
-// 车道上相邻两次运行之间超过 10 分钟的空档，找能解释它的事件；重复的等待原因按内容去重并保留最新时刻
-function gapWhy(l, a, b, hb, hbCache) {
+// 车道上相邻两次运行之间超过 10 分钟的空档，找能解释它的事件；当前尾部空档（opts.now）优先后端权威阻塞态，历史事件只留悬停详情
+function gapWhy(l, a, b, hb, hbCache, opts) {
   const out = [], waits = new Map(), mine = e => e.root && e.root === l.root && e.queue === l.queue, lo = a - 120;
   for (const x of hb.iv) if (x.t0 < b && x.t1 > a) out.push(x);
   for (const x of hb.ticks) if (x.short && x.t >= a - 60 && x.t <= b) out.push(x);
@@ -1530,9 +1677,12 @@ function gapWhy(l, a, b, hb, hbCache) {
     const up = evs(l.host).find(e => e.kind === "host_up" && e.t > a && e.t <= b + 60 && (e.same_inst === false || (e.same_inst == null && /(?:新实例上线|已注册)/.test(e.msg || ""))));
     if (up) out.push({k: "ephoff", p: 1.5, t: up.t, short: t("member.page_ev_ephoff"), text: t("member.page_gap_eph_up", {at: ts(up.t), msg: up.msg})});
   }
+  let histOutages = [];
   if (l.shared) {
     const outHosts = sharedOutageHosts(l);
-    for (const x of sharedPoolOutages(outHosts, a, b, l, hbCache)) out.push(x);
+    histOutages = sharedPoolOutages(outHosts, a, b, l, hbCache);
+    for (const x of histOutages) out.push(x);
+    for (const x of sharedSoftLimits(outHosts, a, b, l, hbCache)) out.push(x);
     const evBase = sharedEventHosts(l);
     const evHosts = evBase.length ? evBase : Object.keys(EV.events || {}).filter(id => !isPoolId(id) && id !== DOMAIN_ID);
     let qend = null;
@@ -1545,10 +1695,10 @@ function gapWhy(l, a, b, hb, hbCache) {
         } else if (e.kind === "wait") {
           const hit = waitHitsIn(e, lo, b);
           if (!hit) continue;
-          const [cnt, latest] = hit;
+          const [cnt, latest, earliest] = hit;
           const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
-          if (prev) { prev.t = Math.max(prev.t, latest); prev.n += cnt; prev.hosts.add(hid); }
-          else waits.set(key, {t: latest, name: e.name || "", why, n: cnt, hosts: new Set([hid])});
+          if (prev) { prev.t = Math.max(prev.t, latest); prev.first = Math.min(prev.first, earliest); prev.n += cnt; prev.hosts.add(hid); }
+          else waits.set(key, {t: latest, first: earliest, name: e.name || "", why, n: cnt, hosts: new Set([hid])});
         }
       }
     }
@@ -1559,7 +1709,7 @@ function gapWhy(l, a, b, hb, hbCache) {
     for (const w of waits.values()) {
       const hs = [...w.hosts].map(id => hostShort(hostOf(id)));
       const meta = [clipNames(hs, 3, t("member.page_unit_host")), w.n > 1 ? t("member.page_gap_wait_cnt", {n: w.n}) : ""].filter(Boolean).join(" · ");
-      out.push({p: 5, t: w.t, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (meta ? t("member.page_paren", {text: meta}) : "")});
+      out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (meta ? t("member.page_paren", {text: meta}) : "")});
     }
   } else {
     for (const e of evs(l.host)) {
@@ -1568,20 +1718,25 @@ function gapWhy(l, a, b, hb, hbCache) {
       else if (e.kind === "wait") {
         const hit = waitHitsIn(e, lo, b);
         if (!hit) continue;
-        const [cnt, latest] = hit;
+        const [cnt, latest, earliest] = hit;
         const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
-        if (prev) { prev.t = Math.max(prev.t, latest); prev.n += cnt; }
-        else waits.set(key, {t: latest, name: e.name || "", why, n: cnt});
+        if (prev) { prev.t = Math.max(prev.t, latest); prev.first = Math.min(prev.first, earliest); prev.n += cnt; }
+        else waits.set(key, {t: latest, first: earliest, name: e.name || "", why, n: cnt});
       }
     }
     for (const w of waits.values()) {
-      out.push({p: 5, t: w.t, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (w.n > 1 ? t("member.page_paren", {text: t("member.page_gap_wait_cnt", {n: w.n})}) : "")});
+      out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (w.n > 1 ? t("member.page_paren", {text: t("member.page_gap_wait_cnt", {n: w.n})}) : "")});
     }
   }
   const fa = rowAtt(l, l.host, "lane").filter(x => x.t1 > a && x.t0 < b);
   if (fa.length) out.push({p: 5.5, t: Math.max(...fa.map(x => x.t1 || 0)), short: t("member.page_gap_fail_short", {n: fa.length}), text: t("member.page_gap_fail_text", {n: fa.length, list: [...new Set(fa.map(x => x.name))].slice(0, 4).join(t("member.page_list_sep")) + (fa.length > 4 ? t("member.page_etc") : "")})});
   const seen = new Set();
-  return out.sort((x, y) => (x.p - y.p) || ((y.t ?? y.t1 ?? 0) - (x.t ?? x.t1 ?? 0))).filter(x => !seen.has(x.text) && seen.add(x.text));
+  const hist = out.sort((x, y) => (x.p - y.p) || ((y.t ?? y.t1 ?? 0) - (x.t ?? x.t1 ?? 0))).filter(x => !seen.has(x.text) && seen.add(x.text));
+  if (opts?.now) {
+    const cur = currentGapWhy(l, a, b, hb, histOutages);
+    return [cur, ...hist.filter(x => x.text !== cur.text)];
+  }
+  return hist;
 }
 function laneGaps(l, js, hb) {
   const run = [...js.filter(j => j.status !== "queued" && j.start_ts).map(j => [j.start_ts, j.status === "running" ? NOW : j.end_ts || NOW]),
@@ -1595,7 +1750,7 @@ function laneGaps(l, js, hb) {
   // 还有排队任务、却没有在跑的：从上一个结束到现在也是空档（多半正在等）
   if (end != null && l.unfinished && !js.some(j => j.status === "running") && NOW - end > GAP_S) gaps.push([end, NOW, true]);
   const hbCache = l.shared && gaps.length ? new Map() : null;
-  const out = gaps.map(([a, b, now]) => ({a, b, now, why: gapWhy(l, a, b, hb, hbCache)}));
+  const out = gaps.map(([a, b, now]) => ({a, b, now: !!now, why: gapWhy(l, a, b, hb, hbCache, {now: !!now})}));
   // 往后的空档：worker 推演里排队任务要等别的任务跑完才轮到（after），从前一个预计结束（或现在）到它的预计开始
   let prev = Math.max(NOW, ...js.filter(j => j.status === "running" && j.eta_ts).map(j => j.eta_ts));
   for (const j of js.filter(j => j.status === "queued" && j.plan_start_ts).sort((a, b) => a.plan_start_ts - b.plan_start_ts)) {
@@ -1608,7 +1763,7 @@ function laneGaps(l, js, hb) {
 // worker 推演里“等谁跑完才轮到”（[[项目, 任务]]）：本项目的写任务名，别的项目写“项目 的 任务”；空档上的短标签别的项目写“让位 项目”
 const afterShort = af => { const o = [...new Set(af.filter(([p]) => p !== D.id).map(([p]) => p))]; return o.length ? t("member.page_after_yield", {list: o.join(t("member.page_list_sep"))}) : t("member.page_after_wait", {list: af.map(x => x[1]).join(t("member.page_list_sep"))}); };
 const bandRect = (k, x, y, w, h, a = "") => `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="2" ${k === "down" ? `fill="var(--bad)" fill-opacity=".8"` : k === "ephoff" ? `fill="var(--faint)" fill-opacity=".32" stroke="var(--faint)" stroke-opacity=".55"` : k === "nospan" ? `fill="var(--faint)" fill-opacity=".45"`
-  : k === "ret" ? `fill="var(--accent)" fill-opacity=".12" stroke="var(--accent)" stroke-dasharray="3 2"` : `fill="url(#hatchw)" stroke="var(--warn)" stroke-opacity=".7"`} ${a}/>`;
+  : k === "ret" ? `fill="var(--accent)" fill-opacity=".12" stroke="var(--accent)" stroke-dasharray="3 2"` : k === "deadline_soft" ? `fill="var(--warn)" fill-opacity=".14" stroke="var(--warn)" stroke-opacity=".65" stroke-dasharray="3 2"` : `fill="url(#hatchw)" stroke="var(--warn)" stroke-opacity=".7"`} ${a}/>`;
 const tickLine = (x, y, h, k = "") => `<line x1="${x}" x2="${x}" y1="${y}" y2="${y + h}" stroke="${k === "eph_down" ? "var(--bad)" : "var(--warn)"}" stroke-width="2"/>`;
 // 失败的尝试：常常只跑几秒，长度看不出来，所以底边细红条之外再画一个红色圆标（挨在一起的几次合成一个，写次数）
 const attemptMark = (x, y, n, a = "") => `<g ${a}><circle cx="${x}" cy="${y}" r="6" fill="var(--bad)" stroke="var(--card)" stroke-width="1.5"/>`
@@ -2196,19 +2351,55 @@ function laneMeasure(js, pk, y, h, c, used, visible) {
 }
 function laneRow(l, hb, y, h, c, {js, th, bh, bars, over}, runIdx) {
   let s = "";
-  // 空档：中线虚线＋原因（最可能的一条），悬停列出全部
+  // 空档：当前尾部/未来空档居中显示主因；历史空档按区间边界分段归因，短事件空间不足只留标记与悬停
   for (const g of l.away || l.eph_spec || isSharedWait(l) ? [] : laneGaps(l, js, hb)) {     // 已关闭实例的归组车道、物理机共享认领行与待认领行不画车道空档
     if (!c.win(g.a, g.b)) continue;
     const xa = c.cl(g.a), xb = c.cl(g.b), gw = xb - xa, top1 = g.why[0];
     if (c.vwin(g.a, g.b)) c.seen.add("gap");
-    const lab = top1 ? top1.short : t("member.page_gap_unknown");
+    const segs = !g.now && !g.future ? gapSegs(g) : [];
+    const drawPill = (sx0, sx1, lab, muted = true) => {
+      const sw = sx1 - sx0;
+      const lbl = fit(lab, Math.min(sw - 10, 220)), tw = Math.min(sw - 6, [...lbl].reduce((a, ch) => a + (ch.charCodeAt(0) > 0x2e80 ? 10.5 : 5.8), 0) + 8);
+      return `<rect x="${(sx0 + sx1) / 2 - tw / 2}" y="${y + h / 2 - 7}" width="${tw}" height="14" rx="3" fill="var(--card)" style="pointer-events:none"/>
+        <text x="${(sx0 + sx1) / 2}" y="${y + h / 2 + 3.5}" text-anchor="middle" style="font-size:10.5px;pointer-events:none;fill:${muted ? "var(--muted)" : "var(--faint)"}">${esc(lbl)}</text>`;
+    };
     s += `<line x1="${xa}" x2="${xb}" y1="${y + h / 2}" y2="${y + h / 2}" stroke="var(--faint)" stroke-dasharray="2 3"/>`;
-    if (gw > 34) {
-      const lbl = fit(lab, Math.min(gw - 10, 220)), tw = Math.min(gw - 6, [...lbl].reduce((a, ch) => a + (ch.charCodeAt(0) > 0x2e80 ? 10.5 : 5.8), 0) + 8);
-      s += `<rect x="${(xa + xb) / 2 - tw / 2}" y="${y + h / 2 - 7}" width="${tw}" height="14" rx="3" fill="var(--card)"/>
-        <text x="${(xa + xb) / 2}" y="${y + h / 2 + 3.5}" text-anchor="middle" style="font-size:10.5px;pointer-events:none;fill:${top1 ? "var(--muted)" : "var(--faint)"}">${esc(lbl)}</text>`;
-    }
     s += `<rect x="${xa}" y="${y + 4}" width="${Math.max(4, gw)}" height="${h - 8}" fill="transparent" ${tip(gapTip(g))}/>`;
+    if (!segs.length) {
+      if (gw > 34) s += drawPill(xa, xb, top1 ? top1.short : t("member.page_gap_unknown"), !!top1);
+    } else {
+      const fb = g.why.find(x => !(x.t0 != null && x.t1 != null && x.t1 > x.t0) && !["restart", "renew", "eph_down"].includes(x.k));
+      const usedEv = new Set();
+      let widestGap = null;
+      for (const seg of segs) {
+        const sx0 = c.cl(seg.t0), sx1 = c.cl(seg.t1), sw = sx1 - sx0;
+        if (sx1 <= xa || sx0 >= xb) continue;
+        if (!seg.item) {
+          if (!widestGap || sw > widestGap.sw) widestGap = {sx0, sx1, sw, t0: seg.t0, t1: seg.t1};
+          continue;
+        }
+        const k = seg.item.k, isSoft = !!(seg.item.soft || k === "deadline_soft");
+        const segEvs = isSoft ? segNonIvEvents(g, seg.t0, seg.t1, seg.item.p) : [];
+        if (segEvs.length) usedEv.add(segEvs[0]);
+        const lab = segEvs.length ? segEvs[0].short : seg.item.short;
+        const col = k === "down" ? "var(--bad)" : k === "ephoff" || k === "nospan" ? "var(--faint)" : k === "ret" ? "var(--accent)" : "var(--warn)";
+        const dash = k === "deadline_soft" ? ` stroke-dasharray="3 2"` : "";
+        s += `<line x1="${sx0}" x2="${sx1}" y1="${y + h / 2}" y2="${y + h / 2}" stroke="${col}" stroke-width="${k === "deadline_soft" ? 1.5 : 2}" stroke-opacity=".85"${dash} style="pointer-events:none"/>`;
+        s += sw > 34 ? drawPill(sx0, sx1, lab, true)
+          : `<rect class="gap-mk" x="${(sx0 + sx1) / 2 - 2}" y="${y + h / 2 - 3}" width="4" height="6" rx="1" fill="${col}" stroke="var(--card)" stroke-width="1" style="pointer-events:none"/>`;
+        const tipSeen = new Set(), tipItems = [...segEvs, seg.item].filter(x => !tipSeen.has(x.text) && tipSeen.add(x.text));
+        const tipLines = tipItems.slice(0, GAP_TIP_MAX).map(x => x.text);
+        if (tipItems.length > GAP_TIP_MAX) tipLines.push(t("member.page_gap_more", {n: tipItems.length - GAP_TIP_MAX}));
+        const segTip = `${t("member.page_gap_head", {t0: ts(seg.t0), t1: ts(seg.t1), dur: dur(seg.t1 - seg.t0)})}\n${tipLines.join("\n")}`;
+        s += `<rect x="${sx0}" y="${y + 4}" width="${Math.max(4, sw)}" height="${h - 8}" fill="transparent" ${tip(segTip)}/>`;
+      }
+      if (widestGap && widestGap.sw > 34) {
+        const gapEv = segNonIvEvents(g, widestGap.t0, widestGap.t1, Infinity)[0] || fb;
+        if (!gapEv || !usedEv.has(gapEv)) {
+          s += drawPill(widestGap.sx0, widestGap.sx1, gapEv ? gapEv.short : t("member.page_gap_unknown"), !!gapEv);
+        }
+      }
+    }
   }
   const drawJob = ({j, t0: a0, t1: e0, yy, vis}) => {
     const xa = c.X(Math.max(a0, c.t0)), xe = c.X(Math.min(e0, c.t1)), w = Math.max(1.5, xe - xa - 1.5);
