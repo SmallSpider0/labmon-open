@@ -182,7 +182,8 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None):
             from . import sharing
             if body.get("owner_folder_id") and sharing.shared_folder(conn, pid, colab_pool_owner(pid)) == body["owner_folder_id"]:
                 sharing.bind_root(conn, pid, body.get("public_binding"), now)
-    shares = DP.bindings(conn, pid) if hb.get("drive_sync_ready") else None
+    sync_ready = bool(hb.get("drive_sync_ready"))
+    shares = DP.bindings(conn, pid) if sync_ready else None
     receipts = body.get("sync_receipts")
     receipts = receipts[:16] if isinstance(receipts, list) else []
     changed = False
@@ -198,10 +199,16 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None):
             if card.get("cancel_prepare") and not card.get("identity_conflict"):
                 changed |= _exchange_cancel(pid, name, card, receipts, jobs, now, grab, events)
             continue
-        if shares is None:
+        accept_only = bool(card.get("drive_verified") and card.get("drive_stage", "running") != "preparing")
+        if not sync_ready and not accept_only:
             continue
+        if shares is None:
+            shares = DP.bindings(conn, pid)
         job = _assignment(conn, pid, card, shares, now)
         if not job or (job.get("public") and not hb.get("drive_public_ready")):
+            continue
+        if not sync_ready:
+            jobs.append(job)
             continue
         for item in receipts:
             if not isinstance(item, dict) or not all(item.get(k) == job[k] for k in DRIVE_KEYS):

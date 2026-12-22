@@ -71,6 +71,8 @@ DEFAULT_NEW_TIMEOUT_S = 90.0
 DEFAULT_NEW_REQUEST_TIMEOUT_S = "60"
 DEFAULT_FAIL_BACKOFF_BASE_S = 2.0
 DEFAULT_FAIL_BACKOFF_CAP_S = 30.0
+DELIVERY_PROBE_BACKOFF_S = (30.0, 60.0, 120.0, 300.0)
+AUTO_DELIVERY_SKIP_S = 120.0
 MAX_COMPLETED_OPS = 200
 GPU_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items() if spec["type"] == "GPU")
 TPU_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items() if spec["type"] == "TPU")
@@ -870,6 +872,8 @@ class ColabHostDaemon:
         self._hb_lock = threading.Lock()
         self._stats_lock = threading.Lock()
         self._stats_wake = threading.Event()
+        self._delivery_lock = threading.Lock()
+        self._delivery_check_state: dict[str, tuple[tuple[Any, ...], int, float]] = {}
         self._cli_version_info: dict[str, Any] | None = self.state.colab_cli()
         self._last_cli_version_check = 0.0
         self._pool_members: list[str] = [CLP.colab_pool_owner(self.pool_id) or ""]
@@ -885,11 +889,11 @@ class ColabHostDaemon:
             with self._work_gate:
                 self._background_jobs -= 1
 
-    def _update_idle(self) -> bool:
+    def _update_idle(self, *, sync_locked: bool = False) -> bool:
         return (self.reconciled and not self.stop_ev.is_set() and not self.recovery.pending.is_set()
                 and not self._background_jobs and not self._drive_busy.locked() and self._drive_queue.empty()
                 and not (self._offline_check and self._offline_check.is_alive())
-                and not self.auto_sync.active and not self.state.inflight_items()
+                and not self.auto_sync.has_pending_work(locked=sync_locked) and not self.state.inflight_items()
                 and not self.state.pending_ack_items() and not self.state.pending_ack_items(drive=True))
 
     def _update_failed(self, commit: str, stage: str, exc: Exception) -> None:
@@ -940,7 +944,7 @@ class ColabHostDaemon:
         # 安装期间照常接单。只在目标仍匹配、且没有新工作时封住入口切换。
         try:
             with self._work_gate, self.auto_sync.lock:
-                if not self._update_idle():
+                if not self._update_idle(sync_locked=True):
                     return
                 _, inst = self._update_ready
                 self._update_ready = None
@@ -1865,20 +1869,50 @@ class ColabHostDaemon:
                        and (not rec.get("vm_launch_op_id") or rec["vm_launch_op_id"] == local.get("launch_op_id"))
                        for _, rec in self.state.inflight_items())
 
-    def _check_delivery(self, name, local):
+    @staticmethod
+    def _delivery_identity(local):
+        return tuple(local.get(k) for k in (*IDENTITY, "launch_op_id", "origin_op_id", "endpoint", "sync_mode"))
+
+    def _check_delivery(self, name, local, *, mono: Callable[[], float] = time.monotonic):
         if not self._needs_delivery_check(name, local):
             return
-        with CC.session_guard(self.colab_config, name, deadline=time.monotonic() + 10):
+        ident = self._delivery_identity(local)
+        now_m = mono()
+        with self._delivery_lock:
+            prev = self._delivery_check_state.get(name)
+            if prev and prev[0] == ident and now_m < prev[2]:
+                return
+        with CC.session_guard(self.colab_config, name, deadline=mono() + 10):
             current = self.state.managed_sessions().get(name)
             if (not current or any(current.get(k) != local.get(k) for k in (*IDENTITY, "launch_op_id", "origin_op_id", "endpoint"))
                     or not self._needs_delivery_check(name, current)):
                 return
-            status = self._vm_status(name, current)
+            cur_ident = self._delivery_identity(current)
+            try:
+                status = self._vm_status(name, current)
+            except CR.ProbeError:
+                now_f = mono()
+                with self._delivery_lock:
+                    prev = self._delivery_check_state.get(name)
+                    fails = (prev[1] + 1) if (prev and prev[0] == cur_ident) else 1
+                    delay = DELIVERY_PROBE_BACKOFF_S[min(fails, len(DELIVERY_PROBE_BACKOFF_S)) - 1]
+                    self._delivery_check_state[name] = (cur_ident, fails, now_f + delay)
+                raise
             if status.get("release_claimed"):
+                with self._delivery_lock:
+                    self._delivery_check_state.pop(name, None)
                 return
             updates = {k: status[k] for k in ("attempt_id", "lease_gen", "lease_id") if k in status}
+            slots = status.get("slots") or [status]
+            all_non_rescue = all(s.get("sync_mode") in ("auto", "off") for s in slots)
+            with self._delivery_lock:
+                if all_non_rescue:
+                    saved_ident = self._delivery_identity({**current, **updates})
+                    self._delivery_check_state[name] = (saved_ident, 0, mono() + AUTO_DELIVERY_SKIP_S)
+                else:
+                    self._delivery_check_state.pop(name, None)
             self.state.note_managed_session(name, dict(updates, last_guard_state=status.get("guard_state")))
-            for slot in status.get("slots") or [status]:
+            for slot in slots:
                 if self.auto_sync.has_slot(name, slot.get("attempt_id")):
                     continue
                 try:
@@ -2525,7 +2559,11 @@ class ColabHostDaemon:
                     if not running:
                         return
                     self.keepalive_due_sessions()
-                    for name, local in self.state.managed_sessions().items():
+                    managed = self.state.managed_sessions()
+                    with self._delivery_lock:
+                        for stale in set(self._delivery_check_state) - set(managed):
+                            self._delivery_check_state.pop(stale, None)
+                    for name, local in managed.items():
                         if local.get("guard_version") == 1 and self._is_owned_locally(name):
                             try:
                                 self._check_delivery(name, local)
