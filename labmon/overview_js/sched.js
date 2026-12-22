@@ -1952,7 +1952,8 @@ function poolCandBar(admin, {inline = false} = {}) {
 }
 
 // 算力池页双视角视图组件（#1120）：严格消费后端唯一聚合字段（user_stats / my_stat / active_w / contended / sched_free_gpus / queue.queued_total），不重复推导统计
-const gpuNum = v => { const n = Number(v || 0); return Number.isFinite(n) ? String(+(n.toFixed(1))) : "0"; };
+const gpuNum = v => { const n = Number(v || 0); return Number.isFinite(n) ? String(+(n.toFixed(2))) : "0"; };
+const poolOccScopeTip = p => t(p?.sharedHost ? "admin.pool_occ_scope_host" : "admin.pool_occ_scope_pool");
 function poolQueuedTotal(p) {
   const q = p?.queue || {};
   if (typeof q.queued_total === "number") return q.queued_total;
@@ -2042,7 +2043,7 @@ function poolAdminViewData(p) {
       if (stats.some(r => r.crank != null)) { crankN = sf.total; rankScope = t("admin.pool_scope_global"); }
     }
   }
-  const memberGpus = Math.min(usedGpus, stats.reduce((a, r) => a + r.gpus, 0));
+  const memberGpus = Math.min(usedGpus, +(stats.reduce((a, r) => a + r.gpus, 0)).toFixed(2));
   const extGpus = Math.max(0, +(usedGpus - memberGpus).toFixed(2));
   return {hasStats, stats, totalGpus, freeGpus, schedFreeGpus, usedGpus, memberGpus, extGpus, poolQueued, contended: !!p.contended, crankN, hlH, rankScope};
 }
@@ -2139,9 +2140,10 @@ function poolAdminGpuBar(p, info) {
   const gpuU = esc(t("admin.pool_gpu_unit_sfx"));
   const segs = [], leg = [];
   const activeMemN = hasStats ? stats.filter(r => r.gpus > 0).length : 0;
-  if (hasStats && memberGpus > 0.05) {
+  const scopeTip = poolOccScopeTip(p);
+  if (hasStats && memberGpus > 0.005) {
     const w = 100 * memberGpus / totalGpus;
-    const tipStr = t("admin.pool_adm_mem_tip", {used: gpuNum(memberGpus), tot: totalGpus, pct: Math.round(w), active: activeMemN ? t("admin.pool_adm_mem_active_sfx", {n: activeMemN}) : ""});
+    const tipStr = t("admin.pool_adm_mem_tip", {used: gpuNum(memberGpus), tot: totalGpus, pct: Math.round(w), active: activeMemN ? t("admin.pool_adm_mem_active_sfx", {n: activeMemN}) : "", scopeTip});
     segs.push({w, bg: "var(--accent)", tip: tipStr});
     leg.push(`<span ${tip(tipStr)}><i class="dot" style="background:var(--accent)"></i>${esc(t("admin.pool_adm_mem_leg"))} <b class="num">${gpuNum(memberGpus)}</b> ${gpuU}${activeMemN ? `<span class="mut">${esc(t("admin.pool_adm_mem_n_paren", {n: activeMemN}))}</span>` : ""}</span>`);
   }
@@ -2165,14 +2167,15 @@ function poolAdminGpuBar(p, info) {
     segs.push({w, bg: "color-mix(in srgb, var(--warn) 34%, var(--card))", cls: "pseg-drain", tip: tipStr});
     leg.push(`<span ${tip(tipStr)}><i class="dot warn-dot"></i>${esc(t("admin.pool_drain_free_leg"))} <b class="num">${drainFree}</b> ${gpuU}</span>`);
   }
-  return `<div class="pbar-box pool-slim-wrap">${segBar(poolClipSegs(segs), {cls: "bar pool-own-bar pool-slim-bar", tip: t(p.sharedHost ? "admin.pool_adm_bar_tip_host" : "admin.pool_adm_bar_tip_pool", {tot: totalGpus, stat: statTxt})})}<div class="pbar-leg">${leg.join("")}<span class="pbar-free-leg sm mut num">${esc(statTxt)}${helpTip("pool_weight")}</span></div></div>`;
+  return `<div class="pbar-box pool-slim-wrap">${segBar(poolClipSegs(segs), {cls: "bar pool-own-bar pool-slim-bar", tip: t(p.sharedHost ? "admin.pool_adm_bar_tip_host" : "admin.pool_adm_bar_tip_pool", {tot: totalGpus, stat: statTxt, scopeTip})})}<div class="pbar-leg">${leg.join("")}<span class="pbar-free-leg sm mut num">${esc(statTxt)}${helpTip("pool_weight")}</span></div></div>`;
 }
 function poolMemberRankings(p, info, opts) {
   const memberView = !!(opts?.memberView || opts?.anon);
   const {hasStats, stats, totalGpus, contended, crankN, hlH} = info;
   const rkScope = info.rankScope || t("member.sh_scope_pool");
+  const hdTip = tip(poolOccScopeTip(p));
   if (!hasStats) {
-    return `<div class="pm-sec"><div class="pm-hd"><span class="sub" style="margin:0">${esc(t("admin.pool_mem_rank_hd"))}</span></div><div class="pm-idle-note sm mut">${esc(t("admin.pool_mem_rank_pending"))}</div></div>`;
+    return `<div class="pm-sec"><div class="pm-hd"><span class="sub" style="margin:0" ${hdTip}>${esc(t("admin.pool_mem_rank_hd"))}</span></div><div class="pm-idle-note sm mut">${esc(t("admin.pool_mem_rank_pending"))}</div></div>`;
   }
   const renderNamedRow = (r, bg, isSelf) => {
     const avIn = !r.other ? avatarInner(r.user || r.name) : {has: false, html: esc(pabbr(r.name))};
@@ -2225,7 +2228,7 @@ function poolMemberRankings(p, info, opts) {
   const emptyMsg = esc(t(Number(info.usedGpus || 0) > 0.05 ? "admin.pool_mem_empty_none" : (p.sharedHost ? "admin.pool_mem_empty_host" : "admin.pool_mem_empty_pool")));
   // 兼容极老离线匿名快照（user_stats 含 anon: true）：按匿名路径渲染；新快照已下发实名同池成员，走下方实名统一逻辑
   if (memberView && stats.some(r => r.anon)) {
-    const hd = `<div class="pm-hd"><span class="sub" style="margin:0">${esc(t("admin.pool_mem_rank_hd"))}</span><span class="sm mut">${esc(t("admin.pool_mem_hd_anon"))}</span></div>`;
+    const hd = `<div class="pm-hd"><span class="sub" style="margin:0" ${hdTip}>${esc(t("admin.pool_mem_rank_hd"))}</span><span class="sm mut">${esc(t("admin.pool_mem_hd_anon"))}</span></div>`;
     const anyActive = stats.some(r => r.active || r.gpus > 0 || r.queued > 0);
     if (!anyActive) {
       return `<div class="pm-sec">${hd}<div class="pm-idle-note sm mut">${emptyMsg}</div></div>`;
@@ -2250,7 +2253,7 @@ function poolMemberRankings(p, info, opts) {
     const idleHtml = idleOtherCount > 0 ? `<div class="pm-idle-note sm mut">${esc(t("admin.pool_anon_idle_n", {n: idleOtherCount}))}</div>` : "";
     return `<div class="pm-sec">${hd}<div class="pm-list">${rowsHtml}</div>${idleHtml}</div>`;
   }
-  const hd = `<div class="pm-hd"><span class="sub" style="margin:0">${esc(t("admin.pool_mem_rank_hd"))}</span><span class="sm mut">${esc(t("admin.pool_mem_hd_leg"))}</span></div>`;
+  const hd = `<div class="pm-hd"><span class="sub" style="margin:0" ${hdTip}>${esc(t("admin.pool_mem_rank_hd"))}</span><span class="sm mut">${esc(t("admin.pool_mem_hd_leg"))}</span></div>`;
   if (!stats.length) {
     return `<div class="pm-sec">${hd}<div class="pm-idle-note sm mut">${emptyMsg}</div></div>`;
   }
@@ -2297,8 +2300,10 @@ function poolUserGpuBar(p, u) {
   }
   const gpuU = esc(t("admin.pool_gpu_unit_sfx"));
   const myCol = poolSelfColor(p);
+  const scopeTip = poolOccScopeTip(p);
+  const mineTip = myGpus != null ? t("admin.pool_usr_mine_tip", {used: gpuNum(myGpus), tot: totalGpus, pct: Math.round(100 * myGpus / totalGpus), scopeTip}) : scopeTip;
   const segs = [];
-  if (myGpus != null && myGpus > 0) segs.push({w: 100 * myGpus / totalGpus, bg: myCol, tip: t("admin.pool_usr_mine_tip", {used: gpuNum(myGpus), tot: totalGpus, pct: Math.round(100 * myGpus / totalGpus)})});
+  if (myGpus != null && myGpus > 0) segs.push({w: 100 * myGpus / totalGpus, bg: myCol, tip: mineTip});
   if (otherGpus > 0.05) {
     const oLbl = hasStat ? t("member.page_tl_other_occ") : t("admin.pool_occupied_lbl");
     segs.push({w: 100 * otherGpus / totalGpus, bg: "var(--muted)", cls: "hatch", tip: t("admin.pool_usr_other_tip", {lbl: oLbl, used: gpuNum(otherGpus), tot: totalGpus, pct: Math.round(100 * otherGpus / totalGpus)})});
@@ -2313,7 +2318,7 @@ function poolUserGpuBar(p, u) {
     segs.push({w, bg: "color-mix(in srgb, var(--warn) 34%, var(--card))", cls: "pseg-drain", tip: t("admin.pool_drain_free_tip_user", {n: drainFree, tot: totalGpus})});
   }
   const legParts = [
-    `<span><i class="dot" style="background:${myCol}"></i>${esc(t("member.home_kpi_stat_my_used"))} <b class="num">${myGpus != null ? `${gpuNum(myGpus)}` : "—"}</b> ${gpuU}</span>`,
+    `<span ${tip(mineTip)}><i class="dot" style="background:${myCol}"></i>${esc(t("member.home_kpi_stat_my_used"))} <b class="num">${myGpus != null ? `${gpuNum(myGpus)}` : "—"}</b> ${gpuU}</span>`,
     `<span><i class="dot hatch" style="background:var(--muted)"></i>${esc(hasStat ? t("member.page_tl_other_occ") : t("admin.pool_occupied_lbl"))} <b class="num">${gpuNum(otherGpus)}</b> ${gpuU}</span>`,
   ];
   if (schedFreeGpus > 0 || drainFree === 0) {
@@ -2403,7 +2408,7 @@ function poolUserSummaryGrid(p, u, now = D.generated) {
   const occVal = hasStat ? esc(t("admin.pool_sum_occ_val", {used: gpuNum(myGpus), q: myQueued})) : esc(t("admin.pool_sum_occ_pending"));
   const desVal = hasStat ? esc(t("admin.pool_sum_des_val", {des: gpuNum(deservedAll)})) : "—";
   return `<div class="pool-my-grid" aria-label="${esc(t("admin.pool_sum_aria"))}">
-    <div class="pmy-card"><div class="pmy-k">${esc(t("admin.pool_sum_k_occ"))}${wNote}${rkBadge}</div><div class="pmy-v num">${occVal}</div><div class="pmy-s" ${cuseTxt ? tip(t("admin.pool_sum_cuse_tip")) : ""}>${esc(occSub)}</div></div>
+    <div class="pmy-card"><div class="pmy-k"><span ${tip(poolOccScopeTip(p))}>${esc(t("admin.pool_sum_k_occ"))}</span>${wNote}${rkBadge}</div><div class="pmy-v num">${occVal}</div><div class="pmy-s" ${cuseTxt ? tip(t("admin.pool_sum_cuse_tip")) : ""}>${esc(occSub)}</div></div>
     <div class="pmy-card"><div class="pmy-k">${esc(t("admin.pool_sum_k_run"))}</div><div class="pmy-v num">${runVal} ${runBadge}</div><div class="pmy-s num">${esc(runSubParts.join(" · "))}</div></div>
     <div class="pmy-card"><div class="pmy-k">${esc(t("admin.pool_sum_k_des"))}</div><div class="pmy-v num">${desVal}</div><div class="pmy-s">${esc(burstSub)}</div></div>
   </div>`;

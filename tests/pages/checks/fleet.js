@@ -4204,6 +4204,24 @@ function registerGuiSimplificationA(ctx) {
     const SNC = structuredClone(S);
     SNC.sched.contended = true;
     SNC.pool.pools[0].contended = false;
+    const NC_SCOPE_TIP = "仅计本池主机，按显存占比折算（独占记 1 卡），不含借用机";
+    const HOST_SCOPE_TIP = "仅计本机，按显存占比折算（独占记 1 卡），不含借用机";
+    ok(run(A, "gpuNum(0.25)") === "0.25" && run(A, "gpuNum(0.75)") === "0.75" && run(A, "gpuNum(0.5)") === "0.5" && run(A, "gpuNum(1)") === "1",
+      "#1565 gpuNum 应精确显示 2 位显存占比小数且整数无尾零");
+    has(tips(admHtml), NC_SCOPE_TIP, "#1565 管理员池页占卡提示应说明仅计本池主机、按显存占比折算、不含借用机");
+    has(tips(usrHtml), NC_SCOPE_TIP, "#1565 普通用户池页占卡提示应说明仅计本池主机、按显存占比折算、不含借用机");
+    const SHalf1565 = structuredClone(S);
+    SHalf1565.pool.pools[0].gpus = 1; SHalf1565.pool.pools[0].free_gpus = 0; SHalf1565.pool.pools[0].sched_free_gpus = 0;
+    SHalf1565.pool.pools[0].user_stats = [{user: "alice", name: "Alice", gpus: 0.5, running: 1, queued: 0, weight: 1, deserved: 0.5, active: true}];
+    const partAdmHtml = page(accCtx(SHalf1565, ADMIN_ME), "#/pool");
+    clean(partAdmHtml, "#1565 半满非独占卡管理员视图");
+    has(partAdmHtml, "成员已占 <b class=\"num\">0.5</b> 卡");
+    has(tips(partAdmHtml), "拼卡未满余量", "#1565 显存未满差额提示应含拼卡未满余量");
+    const partHome = page(accCtx(structuredClone(SU), bobMe), "#/");
+    has(tips(partHome), "仅计各池主机，按显存占比折算（独占记 1 卡），不含借用机", "#1565 总览配额卡提示应说明池占卡口径");
+    const SShared = structuredClone(S);
+    SShared.pool.pools[0].sharedHost = true;
+    has(tips(page(accCtx(SShared, ADMIN_ME), "#/pool")), HOST_SCOPE_TIP, "#1565 共享主机视图占卡提示应标明仅计本机");
     const ncHtml = page(accCtx(SNC, ADMIN_ME), "#/pool");
     has(ncHtml, ">突发</span>", "单池 contended=false 时超保底只标突发，绝不串用全局 sched.contended 误标超用");
     ok(!ncHtml.includes(">超用</span>"), "单池无竞争时不标超用");
