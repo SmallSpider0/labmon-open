@@ -3150,6 +3150,7 @@ class _HostBucket(NamedTuple):
     gpu: tuple[float, ...]
     vram: tuple[float, float] | None
     cpu: float | None
+    cpu_cap: float | None
     mem: tuple[float, float] | None
 
 
@@ -3159,6 +3160,7 @@ def _host_bucket(brows: list[dict], mps_idxs: frozenset[int]) -> _HostBucket:
     per_card_m10: dict[int, list[float]] = {}
     vram_u_list: list[float] = []
     vram_t_list: list[float] = []
+    caps: list[float] = []
     cpu_list: list[float] = []
     mem_u_list: list[float] = []
     mem_t_list: list[float] = []
@@ -3187,6 +3189,8 @@ def _host_bucket(brows: list[dict], mps_idxs: frozenset[int]) -> _HostBucket:
         cv = _num_or_none(r.get("cpu"))
         if cv is not None and cv >= 0:
             cpu_list.append(cv)
+            if (cap := _num_or_none(r.get("cpu_cap"))) and cap > 0:
+                caps.append(cap)
         # 内存口径严格对齐单机曲线（r.anon ?? r.mem）
         mv = _num_or_none(r.get("anon"))
         if mv is None:
@@ -3199,6 +3203,7 @@ def _host_bucket(brows: list[dict], mps_idxs: frozenset[int]) -> _HostBucket:
         cards, tuple(sum(vals) / len(vals) for vals in per_card_m10.values()),
         (sum(vram_u_list) / len(vram_u_list) / 1024, sum(vram_t_list) / len(vram_t_list) / 1024) if vram_t_list else None,
         sum(cpu_list) / len(cpu_list) if cpu_list else None,
+        sum(caps) / len(caps) if caps and len(caps) == len(cpu_list) else None,
         (sum(mem_u_list) / len(mem_u_list), sum(mem_t_list) / len(mem_t_list)) if mem_t_list else None,
     )
 
@@ -3232,6 +3237,7 @@ def _aggregate_pool_metrics(
     bucket_s: int,
     n_buckets: int,
     ts_list: list[int],
+    *, scoped_rows: dict[str, list[dict]] | None = None,
 ) -> tuple[dict, dict, int, dict[str, int]]:
     """聚合池内成员主机 4 维实测历史曲线（先单机单桶平均、再跨机汇总，空桶用 None 断线不伪造 0）。"""
     # 按桶累计：每桶记录各主机聚合结果，避免不同主机采样密度差异造成加权偏斜
@@ -3257,8 +3263,9 @@ def _aggregate_pool_metrics(
         snap_h = by_host.get(hid)
         cpu_cap, mps = _host_series_meta(snap_h)
         path = sdir / f"{hid}.jsonl"
-        sig = file_sig(path)
-        if sig is not None and path.is_file():
+        if scoped_rows is not None:
+            groups = _bucket_host_rows(scoped_rows[hid], start_ts, bucket_s, visible, mps)
+        elif (sig := file_sig(path)) is not None and path.is_file():
             groups = _read_pool_host_series(path, sig, start_ts, bucket_s, visible, mps)
         else:
             raw = (snap_h or {}).get("series")
@@ -3277,8 +3284,8 @@ def _aggregate_pool_metrics(
             if bucket.cpu is not None:
                 cpu_used_sum[idx] += bucket.cpu
                 cpu_n[idx] += 1
-                if cpu_cap is not None:
-                    cpu_cap_sum[idx] += cpu_cap
+                if (capacity := bucket.cpu_cap or cpu_cap) is not None:
+                    cpu_cap_sum[idx] += capacity
                     cpu_cap_n[idx] += 1
             if bucket.mem:
                 mem_used_sum[idx] += bucket.mem[0]

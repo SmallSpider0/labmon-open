@@ -311,6 +311,26 @@ class HostProjectionTest(MediumTest):
                         self.assertEqual(self._get(path, writer, tag), (304, tag, None))
                     previous = tag
 
+    def test_overview_timeline_etag_after_rebuild(self):
+        path = "/overview.json"
+        token = fixtures.make_token("reader", "user", ("read",))
+        snap = self._snapshot()
+        f = state.state_dir() / "snapshot.json"
+        state.save_json(f, snap)
+        code, tag, data = self._get(path, token)
+        self.assertEqual(code, 200)
+        self.assertEqual(data["colab_pools"][0]["timeline"]["now"], T)
+        # 同一份快照重新落盘，强制重建，避免缓存命中掩盖投影漂移。
+        state.save_json(f, snap)
+        with patch.object(U, "view", wraps=U.view) as build:
+            self.assertEqual(self._get(path, token, tag), (304, tag, None))
+            self.assertTrue(build.called)
+        state.save_json(f, dict(snap, generated=T + 30))
+        code, fresh, data = self._get(path, token, tag)
+        self.assertEqual(code, 200)
+        self.assertNotEqual(fresh, tag)
+        self.assertEqual(data["colab_pools"][0]["timeline"]["now"], T + 30)
+
     def test_revoke_with_stale_lane_records_and_etag(self):
         snap = self._snapshot()
         state.save_json(state.state_dir() / "snapshot.json", snap)

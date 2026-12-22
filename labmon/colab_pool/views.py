@@ -32,7 +32,7 @@ from .model import (
 )
 from .pools import (
     _POOL_SELECT, can_manage_weights, _is_member_in_conn, ensure_migrated, is_owner, list_pools_for_user, need_pool_member, pool_host_summary,
-    user_pool_ids,
+    get_pool, user_pool_ids,
 )
 from .queue import _check_queue_cycle, _load_queue_rows_in_conn
 
@@ -1002,6 +1002,8 @@ def _pool_waiting_preview(
     grab: Mapping[str, Any],
     *,
     limit: int = 50,
+    offset: int = 0,
+    timeline: dict | None = None,
     viewer: Actor | str | None = None,
     pool: Mapping[str, Any] | None = None,
     now: float | None = None,
@@ -1012,7 +1014,9 @@ def _pool_waiting_preview(
     if conn is None:
         return [], 0, {}
     now = util.now() if now is None else now
-    if pool and not pool["job_counts"]["queued"]:
+    counts = pool["job_counts"] if pool is not None else {}
+    has_queue = counts.get("queued", True)
+    if not has_queue and (timeline is None or not counts["running"]):
         return [], 0, {}
     if pool is None:
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
@@ -1023,6 +1027,10 @@ def _pool_waiting_preview(
         targets, max_concurrent = _pool_effective_targets(pool, grab), int(pool["max_concurrent"])
     occupied = _occupied_pool_slots_in_conn(conn, pid, grab, now)
     forecast = _forecast_slots(conn, pid, grab, now, online or {}, targets, max_concurrent, occupied)
+    if timeline is not None:
+        timeline["ends"] = forecast.running_ends
+    if not has_queue:
+        return [], 0, {}
     plan = _queue_plan_in_conn(
         conn, pid, grab=grab, now=now, forecast=forecast, fairness=pool, targets=targets, include_inflight_grabs=False,
         board_jobs=_prefetch_board_deps_for_pool(pid, now), history=packing_history(pid, now),
@@ -1032,7 +1040,11 @@ def _pool_waiting_preview(
     if specs is None:
         from .. import ephemeral as EP
         specs = EP.spec_cu_rates(now)
-    _waiting_costs(plan[:limit], online or {}, pool_obs, specs)
+    page = plan[offset:offset + limit]
+    projected = plan[:60] if timeline is not None else page
+    _waiting_costs(projected, online or {}, pool_obs, specs)
+    if timeline is not None:
+        timeline["queued"] = projected
     queued_by_user: dict[str, int] = {}
     for job in plan:
         key = job["submitted_by"].lower()
@@ -1046,7 +1058,7 @@ def _pool_waiting_preview(
             if isinstance(jid, int):
                 grab_by_job[jid] = t_item
     items: list[dict[str, Any]] = []
-    for job in plan[:limit]:
+    for job in page:
         jid_i, hints, sub_by = job["job_id"], job["hints"], job["submitted_by"]
         visible = _can_view_all_jobs(pid, viewer) or sub_by.lower() == (_actor_name(viewer) or "").lower()
         gt = grab_by_job.get(jid_i)
@@ -1093,7 +1105,7 @@ def _pool_waiting_preview(
             "lock_reason": "任务正在启动预留中，暂不可调整或取消" if is_reserved else None,
             "pool_id": pid,
             "pool_label": label,
-            "pool_rank": len(items) + 1,
+            "pool_rank": offset + len(items) + 1,
             **{key: job[key] for key in (
                 "fair_rank", "rank_reason", "member_cu_7d", "member_weight", "wait_s", "eta_state",
                 "est_start_ts", "est_end_ts", "est_slot_host_id", "est_accel", "eta_rough",
@@ -1561,14 +1573,13 @@ def _grab_attention_view(
 
 
 def _pool_member_stats(
-    members: Sequence[str],
-    owner: str,
-    cu_summary: Mapping[str, Any] | None,
+    pool: Mapping[str, Any],
     queued_by_user: Mapping[str, int],
     warm_cards: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
     """汇总池内每位成员的当前占卡、全量排队数与累计 CU（支持任意人数，不限 2 人）。"""
-    by_user = (cu_summary or {}).get("by_user") or {}
+    members, owner = pool["members"], pool["owner"]
+    by_user = (pool.get("cu_summary") or {}).get("by_user") or {}
     run_cnt: dict[str, int] = {}
     for wc in warm_cards:
         users = {(s.get("owner") or "").lower() for s in wc.get("slots", [])}
@@ -1593,8 +1604,98 @@ def _pool_member_stats(
             "running": run_cnt.get(low, 0),
             "queued": int(queued_by_user.get(low, 0)),
         })
+    _member_shares(rows, pool)
     rows.sort(key=lambda x: (0 if x["role"] == "owner" else 1, -x["cu_total"], -x["running"], x["user"].lower()))
     return rows
+
+
+def _pool_timeline(conn, pid, who, now, cards, projection):
+    start = now - 6 * 3600
+    rows = conn.execute(
+        "SELECT host_id,status,start_ts,end_ts,submitted_by,project,job_name,attempt_id,meta_json "
+        "FROM colab_attempts WHERE pool_id=? AND start_ts<=? AND "
+        "(status IN ('running','stopping') OR (status IN ('done','failed') AND end_ts BETWEEN ? AND ?)) "
+        "ORDER BY start_ts,attempt_id", (pid, now, start, now)) if conn is not None else ()
+    return _timeline_view(pid, who, now, start, cards, rows, projection)
+
+
+def _timeline_view(pid, who, now, start, cards, rows, projection):
+    """只投影调度器选中的槽位与时段。输出白名单不携带尝试、任务或租约标识。"""
+    lanes: dict[str, dict] = {}
+    items: list[dict] = []
+    full = _can_view_all_jobs(pid, who)
+
+    def lane(hid, accel, state, deadline=None, virtual_id=None):
+        key = virtual_id or hid
+        if key not in lanes:
+            lanes[key] = dict(id=key, host_id=hid, label=hid or f"预计槽位 {len(lanes) + 1}",
+                              accel=accel or "", state=state, card_deadline=deadline, is_virtual=not hid)
+        row = lanes[key]
+        if state == "running":
+            row["state"] = state
+        if row["card_deadline"] is None and deadline is not None:
+            row["card_deadline"] = deadline
+        if not row["accel"] and accel:
+            row["accel"] = accel
+        return row
+
+    def block(row, kind, lo, hi, owner, project, job, switch=None, over=False):
+        mine = bool(owner and owner.lower() == who.name.lower())
+        visible = full or mine
+        items.append(dict(id=f"{kind}-{len(items)}", lane_id=row["id"], kind=kind, start_ts=lo, end_ts=hi,
+                          owner=owner or "", project=(project or "") if visible else "", job=(job or "") if visible else "",
+                          accel=row["accel"], est_switch_ts=switch if visible else None, over_budget=bool(over and visible),
+                          is_mine=mine, redacted=not visible))
+
+    for i, card in enumerate(cards):
+        if card["state"] not in WARM_CARD_ACTIVE_STATES:
+            continue
+        hid = card.get("host_id") or ""
+        state = "idle" if card["state"] == "warm_idle" else "running"
+        lane(hid, card.get("accel"), state if hid else "planned", card.get("card_deadline"), None if hid else f"pending:{i}")
+
+    for hid, kind, lo, hi, owner, project, job, aid, raw in rows:
+        if not hid:
+            continue
+        meta = _json_loads_dict(raw)
+        if kind == "stopping":
+            kind = "running"
+        row = lane(hid, meta.get("accel"), "running" if kind == "running" else "idle")
+        if kind == "running":
+            hi = projection.get("ends", {}).get(aid, now)
+        block(row, kind, max(start, lo), hi, owner, project, job, over=meta.get("budget_stopped"))
+
+    for job in projection.get("queued", ()):
+        if job["est_start_ts"] is None:
+            continue
+        hid = job["est_slot_host_id"] or ""
+        row = lane(hid, job["est_accel"], "planned", job["_slot_deadline"],
+                   None if hid else f"planned:{job['_slot_index']}")
+        block(row, "queued", job["est_start_ts"], job["_slot_end"], job["submitted_by"], job["project"],
+              job["job_name"], job.get("est_switch_ts"), job.get("budget_ddl"))
+    end = max([now] + [r["card_deadline"] or now for r in lanes.values()] + [r["end_ts"] for r in items])
+    return dict(now=now, win_start=start, win_end=end, lanes=list(lanes.values()), items=items)
+
+
+def _member_shares(rows: list[dict], pool: Mapping[str, Any]) -> None:
+    entries = {r["user"]: (pool["member_cu_7d"][r["user"]], pool["member_weights"][r["user"]]) for r in rows}
+    ranks = WP.fair_ranks(entries)
+    total = sum(cu for cu, _ in entries.values())
+    weights = sum(w for _, w in entries.values())
+    for row in rows:
+        user = row["user"]
+        cu, weight = entries[user]
+        due, actual = weight / weights, cu / total if total else 0.0
+        state = "ok"
+        if ranks and total:
+            if actual > due * 1.15:
+                state = "over"
+            elif actual < due * 0.85:
+                state = "under"
+        row.update(weight=weight, cu_7d=cu, member_cu_limit=pool.get("member_cu_limit"),
+                   due_share=due, actual_share=actual, fair_rank=ranks.get(user), fair_state=state)
+
+
 COLAB_SERIES_RANGES: dict[str, tuple[int, int]] = {
     "24h": (24, 3600),
     "7d": (28, 6 * 3600),
@@ -1663,7 +1764,7 @@ _SeriesSpans = Dict[str, List[Tuple[float, float]]]
 def _pool_manual_colab_recs(
     owner: str, start: float, now: float, excluded: _SeriesSpans,
 ) -> tuple[dict[str, dict], dict[str, tuple[float, float]]]:
-    """只用同一实例的实际存续窗。其他池和纯 CPU 实例同时约束无身份的历史用量。"""
+    """手工实例只用实际存续窗，排除不属于本池的实例时段。"""
     from .. import ephemeral as EP
     from .. import users as U
 
@@ -1677,7 +1778,7 @@ def _pool_manual_colab_recs(
         hi = now if rec.get("state") == "online" else rec.get("down_at") or rec.get("last_seen") or lo
         if hi < start or lo > now:
             continue
-        if not _pool_colab_rec(rec, acc, leases) or _is_cpu_only_hints(rec):
+        if not _pool_colab_rec(rec, acc, leases):
             excluded.setdefault(hid, []).append((lo, hi))
             continue
         matched[hid] = rec
@@ -1687,15 +1788,21 @@ def _pool_manual_colab_recs(
 
 def _pool_gpu_sources(
     owner: str, start: float, now: float, managed: list[tuple[Any, ...]], foreign: list[tuple[Any, ...]],
-) -> tuple[dict[str, list[tuple[float, float, float]]], _SeriesSpans, dict[str, dict], list[tuple[str, dict]]]:
+) -> tuple[dict[str, list[tuple[float, float, float]]], _SeriesSpans, dict[str, dict], list[tuple[str, dict]], _SeriesSpans]:
     """时长、主机采样、任务用量和实时兜底共用同一归属。优先按执行记录计时，独立租约和手工任务仅补缺口。"""
     from .. import ephemeral as EP
     from .. import users as U
 
-    excluded: _SeriesSpans = {}
+    blocked_cpu: _SeriesSpans = {}
     for hid, lo, hi in foreign:
-        excluded.setdefault(hid, []).append((lo, hi))
-    recs, rec_windows = _pool_manual_colab_recs(owner, start, now, excluded)
+        blocked_cpu.setdefault(hid, []).append((lo, hi))
+    recs, rec_windows = _pool_manual_colab_recs(owner, start, now, blocked_cpu)
+    # CPU 和内存覆盖全部实例，GPU 时长与利用率另排除纯 CPU 时段。
+    cpu_windows: _SeriesSpans = {hid: [span] for hid, span in rec_windows.items()}
+    excluded = {hid: list(spans) for hid, spans in blocked_cpu.items()}
+    for hid, rec in recs.items():
+        if _is_cpu_only_hints(rec):
+            excluded.setdefault(hid, []).append(rec_windows.pop(hid))
     windows: _SeriesSpans = {}
     by_user: dict[str, list[tuple[float, float, float]]] = {}
     shared = {}
@@ -1704,6 +1811,8 @@ def _pool_gpu_sources(
     for lo, hi, user, meta, lease_meta, hints, hid, aid, iid in managed:
         hi = min(now, hi) if hi is not None else now
         lo = max(start, lo)
+        if hid:
+            cpu_windows.setdefault(hid, []).append((lo, hi))
         if any(_is_cpu_only_hints(_json_loads_dict(x)) for x in (meta, lease_meta, hints)):
             excluded.setdefault(hid, []).append((lo, hi))
             continue
@@ -1735,8 +1844,8 @@ def _pool_gpu_sources(
             by_user.setdefault(user, []).append((lo, hi, seconds / (hi - lo)))
 
     manual: _SeriesSpans = {}
-    for hid, rec in recs.items():
-        lo, hi = rec_windows[hid]
+    for hid, (lo, hi) in rec_windows.items():
+        rec = recs[hid]
         windows.setdefault(hid, []).append((lo, hi))
         for job in rec.get("jobs") or []:
             if job.get("status") != "running" or job.get("attempt_id") or _is_cpu_only_hints(job):
@@ -1786,13 +1895,18 @@ def _pool_gpu_sources(
     for hid, blocked in excluded.items():
         if hid in windows:
             windows[hid] = _subtract_spans(windows[hid], blocked)
-    return by_user, windows, recs, usage
+    for hid, spans in cpu_windows.items():
+        if hid in blocked_cpu:
+            cpu_windows[hid] = _subtract_spans(spans, blocked_cpu[hid])
+        elif len(spans) > 1:
+            cpu_windows[hid] = _merge_spans(spans)
+    return by_user, windows, recs, usage, cpu_windows
 
 
 def _pool_series_gpu_vram(
     start: float, now: float, step_s: int, n_slots: int,
-    windows: _SeriesSpans, recs: dict[str, dict], usage: list[tuple[str, dict]],
-) -> tuple[list[float | None], list[float | None]]:
+    windows: _SeriesSpans, recs: dict[str, dict], usage: list[tuple[str, dict]], cpu_windows: _SeriesSpans,
+) -> tuple[list[float | None], list[float | None], dict, dict]:
     """每台主机每时段按指标独立选取曲线、用量或快照，先按主机平均，避免密集上报挤占其他实例的权重。"""
     samples: dict[tuple[str, int, str], tuple[int, list[float]]] = {}
 
@@ -1808,10 +1922,15 @@ def _pool_series_gpu_vram(
         return any(a <= t <= b for a, b in windows.get(hid, ()))
 
     sdir = state_dir() / "series"
-    for hid in sorted(windows):
+    scoped: dict[str, list[dict]] = {}
+    for hid in sorted(cpu_windows):
+        scoped[hid] = []
         for row in read_rows_since(sdir / f"{hid}.jsonl", start, ts_key="t"):
             t = row.get("t")
-            if t is None or not in_window(hid, t):
+            if t is None or t > now or not any(a <= t <= b for a, b in cpu_windows[hid]):
+                continue
+            scoped[hid].append({k: row.get(k) for k in ("t", "cpu", "cpu_cap", "anon", "mem", "lim")})
+            if not in_window(hid, t):
                 continue
             for g in row.get("gpu") or ():
                 if len(g) < 3:
@@ -1846,7 +1965,12 @@ def _pool_series_gpu_vram(
                 slots[idx].append(sum(values) / len(values))
         return [round(sum(v) / len(v), 1) if v else None for v in slots]
 
-    return means("gpu"), means("vram")
+    from ..pool import _aggregate_pool_metrics
+    hosts = {hid: {"status": {"info": {"nproc": rec.get("cpu_count")}}} for hid, rec in recs.items()}
+    metrics, summary, _, _ = _aggregate_pool_metrics(
+        list(scoped), hosts, int(start), now, step_s, n_slots,
+        [int(start) + i * step_s for i in range(n_slots)], scoped_rows=scoped)
+    return means("gpu"), means("vram"), metrics, summary
 
 
 def _load_series_rows(
@@ -1906,7 +2030,7 @@ def colab_pool_series(
     range_key: str = "24h",
     t: float | None = None,
 ) -> dict[str, Any]:
-    """按需聚合 Colab 池 24h/7d/30d 历史趋势（按人 CU、总 CU、GPU/显存利用率，严格按池成员鉴权）。"""
+    """按需聚合 Colab 池 24h/7d/30d 历史趋势（按人 CU、总 CU、GPU、显存、CPU 和内存，严格按池成员鉴权）。"""
     ensure_migrated()
     if range_key not in COLAB_SERIES_RANGES:
         raise ColabPoolError(400, "range 参数仅支持 24h、7d 或 30d")
@@ -1951,7 +2075,7 @@ def colab_pool_series(
             cu_tot[i] += part_cu
             has_cu_slot[i] = True
 
-    by_user, windows, recs, usage = _pool_gpu_sources(owner, start_ts, now, att_rows + lease_rows, foreign)
+    by_user, windows, recs, usage, cpu_windows = _pool_gpu_sources(owner, start_ts, now, att_rows + lease_rows, foreign)
     for user, spans in by_user.items():
         uname = member_low_map.get(user.lower(), user)
         user_cu.setdefault(uname, [0.0] * n_slots)
@@ -1962,7 +2086,8 @@ def colab_pool_series(
             for i in range(first, last + 1):
                 hours[i] += share * _overlap_s(lo, hi, ts_list[i], ts_list[i] + step_s) / 3600
 
-    gpu_vals, vram_vals = _pool_series_gpu_vram(start_ts, now, step_s, n_slots, windows, recs, usage)
+    gpu_vals, vram_vals, metrics, summary = _pool_series_gpu_vram(
+        start_ts, now, step_s, n_slots, windows, recs, usage, cpu_windows)
     cu_vals: list[float | None] = [round(cu_tot[i], 3) if has_cu_slot[i] else None for i in range(n_slots)]
 
     mem_series: list[dict[str, Any]] = []
@@ -1982,6 +2107,14 @@ def colab_pool_series(
             })
     mem_series.sort(key=lambda x: (-x["total_cu"], 0 if x["in_pool"] else 1, x["label"].lower()))
 
+    return _series_view(pid, range_key, step_s, ts_list, now, mem_series, cu_vals, sum(cu_tot),
+                        gpu_vals, vram_vals, metrics, summary)
+
+
+def _series_view(pid, range_key, step_s, ts_list, now, mem_series, cu_vals, total, gpu_vals, vram_vals, metrics, summary):
+    for key in ("cpu", "mem"):
+        summary[key]["peak_abs"] = summary[key]["peak_used"]
+
     def _agg(vals: list[float | None]) -> tuple[float | None, float | None, float | None]:
         valid = [(i, v) for i, v in enumerate(vals) if v is not None]
         if not valid:
@@ -1993,30 +2126,43 @@ def colab_pool_series(
     cu_avg, cu_pk, cu_pk_ts = _agg(cu_vals)
     g_avg, g_pk, g_pk_ts = _agg(gpu_vals)
     v_avg, v_pk, v_pk_ts = _agg(vram_vals)
-    covered = sum(1 for i in range(n_slots) if has_cu_slot[i] or gpu_vals[i] is not None or vram_vals[i] is not None)
+    covered = sum(any(v is not None for v in bucket) for bucket in zip(
+        cu_vals, gpu_vals, vram_vals, metrics["cpu_used"], metrics["mem_used"]))
     return {
         "pool_id": pid,
         "range": range_key,
         "bucket_s": step_s,
-        "start": start_ts,
-        "end": min(now, end_ts),
+        "start": ts_list[0],
+        "end": now,
         "covered_buckets": covered,
         "ts": ts_list,
         "members": mem_series,
         "metrics": {
+            **{k: v for k, v in metrics.items() if k.startswith(("cpu_", "mem_"))},
             "cu": cu_vals,
             "gpu": gpu_vals,
             "vram_pct": vram_vals,
         },
         "summary": {
-            "cu": {"total": round(sum(cu_tot), 3), "avg": cu_avg, "peak": cu_pk, "peak_ts": cu_pk_ts},
+            "cpu": summary["cpu"], "mem": summary["mem"],
+            "cu": {"total": round(total, 3), "avg": cu_avg, "peak": cu_pk, "peak_ts": cu_pk_ts},
             "gpu": {"avg": g_avg, "peak": g_pk, "peak_ts": g_pk_ts},
             "vram": {"avg_pct": v_avg, "peak_pct": v_pk, "peak_ts": v_pk_ts},
         },
     }
 
 
-def attach_pool_waiting(pools: list[dict[str, Any]], who: Actor) -> None:
+def pool_queue(pool_id: str, who: Actor, offset: int, limit: int) -> dict:
+    pid = need_pool_member(pool_id, who)
+    pool = get_pool(pid, default_if_missing=is_owner(pid, who), for_viewer=who)
+    if pool is None:
+        raise ColabPoolError(403, "无权查看此池")
+    attach_pool_waiting([pool], who, offset=offset, limit=limit)
+    items, total = pool["waiting"], pool["waiting_total"]
+    return dict(items=items, total=total, offset=offset, limit=limit, has_more=offset + len(items) < total)
+
+
+def attach_pool_waiting(pools: list[dict[str, Any]], who: Actor, *, offset: int = 0, limit: int = 50) -> None:
     """为列表和详情补齐与总览相同的排队预览，原始供给状态仅在服务端使用。"""
     now = util.now()
     online = _live_budget_rates(now)[0] if any(p["job_counts"]["queued"] for p in pools) else {}
@@ -2026,7 +2172,7 @@ def attach_pool_waiting(pools: list[dict[str, Any]], who: Actor) -> None:
             row = _provider_row(conn, pid) if conn is not None else None
             grab = _norm_colab_grab(_json_loads_dict(row[0] if row else "{}").get("grab"))
             pool["waiting"], pool["waiting_total"], _ = _pool_waiting_preview(
-                conn, pid, pool["label"], grab, viewer=who, pool=pool, now=now, online=online,
+                conn, pid, pool["label"], grab, viewer=who, pool=pool, now=now, online=online, offset=offset, limit=limit,
             )
 
 
@@ -2089,12 +2235,44 @@ def _overview_owner_fields(item, p, raw_ps, lots, next_lot, pre_open):
         item["drive"] = dict(raw_ps["drive"])
 
 
+def _overview_pool_fields(p, is_own, raw_ps, hsum) -> dict[str, Any]:
+    """总览中可见的池配置、成员与队列摘要。"""
+    eff_req_drive = _pool_requires_drive_sync_from_ps({**raw_ps, **hsum["provider_info"]})
+    raw_req_drive = raw_ps.get("require_drive_sync") if isinstance(raw_ps.get("require_drive_sync"), bool) else None
+    return {
+        "pool_id": p["pool_id"],
+        "owner": p["owner"],
+        "label": p["label"],
+        "members": p["members"],
+        "member_weights": p["member_weights"],
+        "member_cu_7d": p["member_cu_7d"],
+        "members_ver": p.get("members_ver", 1),
+        "shared": p["shared"],
+        "is_owner": is_own,
+        **_concurrency_summary(p["max_concurrent"], p),
+        **{k: p[k] for k in ("effective_targets", "accel_specs", "gpu_order", "high_mem")},
+        **{k: p[k] for k in (*POOL_CU_LIMITS, "default_timeout_min", "default_max_cu")},
+        "idle_release_s": p["idle_release_s"],
+        "require_drive_sync": raw_req_drive,
+        "effective_require_drive_sync": eff_req_drive,
+        "queues_count": p["queues_count"],
+        "job_counts": p["job_counts"],
+        "active_leases": p["active_leases"],
+        "public_policy": p["public_policy"],
+        "public_submissions": p["public_submissions"],
+        "drive_summary": p["drive_summary"],
+        "drive_storage": p["drive_storage"],
+        "cu_summary": p.get("cu_summary"),
+    }
+
+
 def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dict[str, Any]]:
     """供 users.view 投影到 /overview.json 的 colab_pools 列表（严格仅本人所属池，绝不向非池主泄露订阅与个人明细）。"""
     from .. import ephemeral as EP
     from .. import users as U
-    pools = list_pools_for_user(who, include_ledger=True)
-    now = util.now()
+    # 同一快照跨凭据重建时，排队时长、推演和时间线须共用采集时刻。
+    now = U._occ_now(snap) if snap is not None else util.now()
+    pools = list_pools_for_user(who, include_ledger=True, t=now)
     snap_hosts = {h["id"]: h for h in ((snapshot() if snap is None else snap).get("hosts") or ())
                   if h.get("id") and h.get("instance_id")} if pools else {}
     ep_recs = EP._load_all_cached()
@@ -2112,8 +2290,9 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
             if not isinstance(hsum, Mapping):
                 hsum = pool_host_summary(pid, pstate=raw_ps, t=now, is_viewer_owner=is_own)
             pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, obs_rates_by_accel)
+            projection: dict = {}
             waiting, waiting_total, queued_by_user = _pool_waiting_preview(
-                conn, pid, p["label"], grab, viewer=who, pool=p, now=now, online=ep_by_hid, pool_obs=pool_obs, specs=specs)
+                conn, pid, p["label"], grab, viewer=who, pool=p, now=now, online=ep_by_hid, pool_obs=pool_obs, specs=specs, timeline=projection)
             warm_cards = _pool_warm_cards_preview(
                 conn, pid, grab,
                 now=now,
@@ -2131,7 +2310,6 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
             prov_on = bool(hsum["provider_online"])
             grab_att = _grab_attention_view(grab, now=now, provider_online=prov_on)
             grab_prog = _grab_progress_view(grab, eff_targets, now, provider_online=prov_on)
-            member_stats = _pool_member_stats(p["members"], p["owner"], p.get("cu_summary"), queued_by_user, warm_cards)
             # 合并活跃热卡与归属本池/池主的在线手工实例（按 host_id 去重），并与已结束手工实例最大结束时刻对齐 colab_sync_stale
             live_hids: set[str] = set()
             live_anon = 0
@@ -2184,32 +2362,8 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
                 if (isinstance(next_lot, Mapping) and next_lot.get("exp_date"))
                 else (raw_expire_at if pre_open else None)
             )
-            eff_req_drive = _pool_requires_drive_sync_from_ps({**raw_ps, **hsum["provider_info"]})
-            raw_req_drive = raw_ps.get("require_drive_sync") if isinstance(raw_ps.get("require_drive_sync"), bool) else None
             item: dict[str, Any] = {
-                "pool_id": pid,
-                "owner": p["owner"],
-                "label": p["label"],
-                "members": p["members"],
-                "member_weights": p["member_weights"],
-                "member_cu_7d": p["member_cu_7d"],
-                "members_ver": p.get("members_ver", 1),
-                "shared": p["shared"],
-                "is_owner": is_own,
-                **_concurrency_summary(p["max_concurrent"], p),
-                **{k: p[k] for k in ("effective_targets", "accel_specs", "gpu_order", "high_mem")},
-                **{k: p[k] for k in (*POOL_CU_LIMITS, "default_timeout_min", "default_max_cu")},
-                "idle_release_s": p["idle_release_s"],
-                "require_drive_sync": raw_req_drive,
-                "effective_require_drive_sync": eff_req_drive,
-                "queues_count": p["queues_count"],
-                "job_counts": p["job_counts"],
-                "active_leases": p["active_leases"],
-                "public_policy": p["public_policy"],
-                "public_submissions": p["public_submissions"],
-                "drive_summary": p["drive_summary"],
-                "drive_storage": p["drive_storage"],
-                "cu_summary": p.get("cu_summary"),
+                **_overview_pool_fields(p, is_own, raw_ps, hsum),
                 "balance": raw_ps.get("balance"),
                 "rate": raw_ps.get("rate"),
                 "active": raw_ps.get("active"),
@@ -2231,7 +2385,8 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
                 "grab_progress": grab_prog,
                 "waiting": waiting,
                 "waiting_total": waiting_total,
-                "member_stats": member_stats,
+                "member_stats": _pool_member_stats(p, queued_by_user, warm_cards),
+                "timeline": _pool_timeline(conn, pid, who, now, warm_cards, projection),
             }
             if is_own:
                 _overview_owner_fields(item, p, raw_ps, lots, next_lot, pre_open)

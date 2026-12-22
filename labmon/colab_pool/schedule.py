@@ -255,6 +255,7 @@ def _reserve_window(window: _Releases, start: float, slot: _Slot) -> None:
 class _Forecast:
     pool: _Releases = field(default_factory=list)
     slots: list[_Slot] = field(default_factory=list)
+    running_ends: dict[str, float] = field(default_factory=dict)
     queue_ends: dict[int, _Releases] = field(default_factory=dict)
 
 
@@ -346,6 +347,8 @@ def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any],
             estimate = _running_end(now, start, minutes or live.get("est_min"), eta, info.get("timeout_min"))
             if deadline is not None and estimate[0] > deadline:
                 estimate = (max(now, deadline), True)
+            if aid:
+                forecast.running_ends[aid] = estimate[0]
             ends.append(estimate)
             if qid is not None and (hid in running or state in ("launching", "start_pending")):
                 forecast.queue_ends.setdefault(qid, []).append(estimate)
@@ -391,7 +394,11 @@ def _assign_slot(job: dict[str, Any], forecast: _Forecast, queue: _Releases) -> 
     _reserve_window(queue, start, slot)
     _reserve_window(forecast.pool, start, slot)
     accel = slot.card.get("accel") or "CPU"
-    job.update(eta_state="estimated", est_start_ts=start, est_end_ts=None if fallback else slot.available,
+    # 换卡后，同一预测槽位上的后续任务继续共用一条时间线。
+    if not slot.card.get("host_id"):
+        job["_slot_index"] = next(i for i, candidate in enumerate(forecast.slots) if candidate is slot)
+    job.update(_slot_end=slot.available, _slot_deadline=deadline,
+               eta_state="estimated", est_start_ts=start, est_end_ts=None if fallback else slot.available,
                est_slot_host_id=slot.card.get("host_id"), est_instance_id=slot.card.get("instance_id"), est_accel=accel,
                eta_rough=slot.rough)
 

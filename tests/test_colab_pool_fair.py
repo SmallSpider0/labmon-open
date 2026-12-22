@@ -8,7 +8,7 @@ from labmon import ephemeral as EP
 from labmon import store as DB
 from labmon import util
 from labmon.worker.common import WAIT_CAP_S
-from tests.fixtures import join_colab_pool
+from tests.fixtures import join_colab_pool, make_token, memory_request
 from tests.sizes import MediumTest
 from tests.test_colab_host import _sample, _ident, _poll_and_sync_online, _seed_pool_env
 from tests.test_colab_warm_reuse import _register_online_pool_card
@@ -59,6 +59,106 @@ class ColabFairScheduleTest(MediumTest):
             CP.record_attempt_finish(att["attempt_id"], status="done", rc=0, t=t)
         EP.save_colab("alice", {"balance": 94, "active": 2, "updated": t}, t=t)
         CP.update_pool_config(self.pid, {"max_concurrent": 1}, who=self.owner)
+
+    def test_queue_pages_share_preview_and_permissions(self):
+        self.add(True, *(f"batch_{i} | echo ok" for i in range(53)))
+        path = f"/api/colab/pools/{self.pid}/queue"
+        token = make_token(self.member.name, "user", ("read",))
+
+        def page(query):
+            code, _, raw = memory_request(path + query, token)
+            self.assertEqual(code, 200)
+            return json.loads(raw)
+
+        first = page("")
+        self.assertEqual((first["offset"], first["limit"], first["total"], first["has_more"]), (0, 50, 53, True))
+        last = page("?offset=50&limit=999")
+        self.assertEqual((last["limit"], last["has_more"]), (200, False))
+        self.assertEqual([j["pool_rank"] for j in last["items"]], [51, 52, 53])
+        for item in first["items"] + last["items"]:
+            self.assertIsNone(item["name"])
+            self.assertIsNone(item["project"])
+            self.assertNotIn("job_id", item)
+        self.assertEqual(page("?offset=-2&limit=0")["limit"], 1)
+        for query in ("?limit=x", "?offset=1&offset=2"):
+            self.assertEqual(memory_request(path + query, token)[0], 400)
+        self.assertEqual(memory_request(path, make_token())[0], 403)
+        for actor in (self.owner, _ident("boss", "admin")):
+            if actor.role == "admin":
+                join_colab_pool(self.pid, actor.name, who=self.owner)
+            self.assertEqual(CP.views.pool_queue(self.pid, actor, 50, 1)["items"][0]["name"], "batch_50")
+
+    def test_member_share_and_timeline(self):
+        self.assertTrue(all(r["fair_state"] == "ok" for r in self.overview()["member_stats"]))
+        self.charge()
+        self.configure({self.member.name: 2})
+        CP.update_pool_config(self.pid, {"targets": [{"accel": "A100"}]}, who=self.owner)
+        self.add(True, "active | echo ok # est_min=20", "next | echo ok # est_min=5")
+        CP.record_attempt_start(self.pid, "proj-a", "jobs.txt", "active", host_id="vm-active",
+                                accel="A100", t=self.now - 60)
+        admin = _ident("boss", "admin")
+        join_colab_pool(self.pid, admin.name, who=self.owner)
+        pool = self.overview()
+        stats = {r["user"]: r for r in pool["member_stats"]}
+        own, peer = stats[self.owner.name], stats[self.member.name]
+        self.assertAlmostEqual(own["actual_share"], 2 / 3)
+        self.assertEqual((peer["due_share"], peer["fair_rank"], peer["fair_state"]), (0.5, 2, "under"))
+        self.assertEqual((own["fair_rank"], own["fair_state"]), (3, "over"))
+        for actor in (self.owner, admin, self.member):
+            timeline = self.overview(actor)["timeline"]
+            self.assertEqual(timeline["now"] - timeline["win_start"], 21600)
+            self.assertEqual({i["kind"] for i in timeline["items"]}, {"done", "running", "queued"})
+            active, queued = timeline["items"][-2:]
+            self.assertEqual(active["end_ts"], queued["start_ts"])
+            self.assertEqual(queued["end_ts"], pool["waiting"][0]["est_end_ts"])
+            self.assertEqual(queued["redacted"], actor == self.member)
+            self.assertEqual(queued["job"], "" if actor == self.member else "next")
+            if actor == self.member:
+                self.assertNotIn("proj-a", json.dumps(timeline))
+                self.assertTrue(any(i["is_mine"] and i["project"] == "proj-b" for i in timeline["items"]))
+
+    def test_snapshot_forecast_ignores_poll_time(self):
+        self.aged_card(1)
+        self.add(True, "job | echo ok # est_min=5")
+        snap = {"generated": self.now, "hosts": []}
+
+        def project(delay):
+            with util.freeze_clock(self.now + delay, thread_local=True):
+                return next(p for p in CP.overview_pools_for_user(self.owner, snap=snap) if p["pool_id"] == self.pid)
+
+        first = project(1)
+        self.assertTrue(first["waiting"])
+        self.assertTrue(first["timeline"]["items"])
+        self.assertEqual(first, project(601))
+        self.assertEqual(first["timeline"]["now"], self.now)
+
+    def test_timeline_history_window_and_virtual_slot(self):
+        self.charge(ago=7 * 3600)
+        self.add(True, "bad | echo fail", age=240)
+        att = CP.record_attempt_start(self.pid, "proj-a", "jobs.txt", "bad", host_id="vm-old", t=self.now - 180)
+        CP.record_attempt_finish(att["attempt_id"], status="failed", rc=1, t=self.now - 60)
+        hid = self.aged_card(21)
+        self.add(True, "long | echo ok # est_min=180", "short | echo ok # est_min=5")
+        pool = self.overview()
+        timeline = pool["timeline"]
+        self.assertEqual([i["kind"] for i in timeline["items"]], ["failed", "queued", "queued"])
+        self.assertEqual(timeline["items"][1]["est_switch_ts"], pool["waiting"][0]["est_switch_ts"])
+        self.assertEqual(timeline["items"][1]["lane_id"], timeline["items"][2]["lane_id"])
+        lanes = {r["id"]: r for r in timeline["lanes"]}
+        self.assertEqual(lanes[hid]["card_deadline"], self.now + 9000)
+        virtual = lanes[timeline["items"][1]["lane_id"]]
+        self.assertTrue(virtual["is_virtual"])
+        self.assertEqual(virtual["host_id"], "")
+        self.assertGreaterEqual(timeline["win_end"], virtual["card_deadline"])
+
+    def test_timeline_queue_limit(self):
+        self.aged_card(1)
+        self.add(True, *(f"fit_{i} | echo ok # est_min=2" for i in range(62)))
+        pool = self.overview()
+        self.assertEqual((pool["waiting_total"], len(pool["waiting"])), (62, 50))
+        blocks = pool["timeline"]["items"]
+        self.assertEqual(len(blocks), 60)
+        self.assertEqual(blocks[-1]["job"], "fit_59")
 
     def test_weights_permissions_validation_rounding_and_revocation(self) -> None:
         self.assertEqual(self.overview()["member_weights"], {"alice": 1, "bob": 1})

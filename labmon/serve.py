@@ -1642,6 +1642,27 @@ def _gunzip_limited(raw: bytes, limit: int) -> bytes:
     return bytes(out)
 
 
+def _queue_page(qs: dict[str, list[str]], default: int, maximum: int, *, clamp: bool = False) -> tuple[int, int]:
+    """两种池共用分页解析。常规池沿用低于下限时报错的契约。"""
+    def number(name: str, fallback: int, minimum: int) -> int:
+        values = qs.get(name)
+        if values is None:
+            return fallback
+        if len(values) != 1:
+            raise ValueError(f"{name} 参数不合法")
+        if not values[0].strip():
+            return fallback
+        try:
+            value = int(values[0])
+        except ValueError:
+            raise ValueError(f"{name} 必须为整数") from None
+        if value < minimum and not clamp:
+            raise ValueError(f"{name} 不能小于 {minimum}")
+        return max(value, minimum)
+
+    return number("offset", 0, 0), min(number("limit", default, 1), maximum)
+
+
 class Handler(BaseHTTPRequestHandler):
     server: Server | Listener
     server_version = "labmon"
@@ -2133,6 +2154,7 @@ class Handler(BaseHTTPRequestHandler):
         m = (
             COLAB_POOL_LEDGER_PATH.fullmatch(path)
             or COLAB_POOL_SERIES_PATH.fullmatch(path)
+            or COLAB_POOL_QUEUE_PATH.fullmatch(path)
             or COLAB_POOL_HOST_PATH.fullmatch(path)
             or COLAB_POOL_PUBLIC_PATH.fullmatch(path)
             or COLAB_POOL_ADOPT_PATH.fullmatch(path)
@@ -2925,6 +2947,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(x.code, {"error": x.msg})
         return self._json(200, data)
 
+    def _get_colab_pool_queue(self, who: U.Ident, path: str) -> None:
+        m = COLAB_POOL_QUEUE_PATH.fullmatch(path)
+        if not m:
+            return self._json(404, {"error": "池不存在"})
+        qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        try:
+            offset, limit = _queue_page(qs, 50, 200, clamp=True)
+        except ValueError as x:
+            return self._json(400, {"error": str(x)})
+        try:
+            data = CLP.views.pool_queue(unquote(m[1]), who, offset, limit)
+        except CLP.ColabPoolError as x:
+            return self._json(x.code, {"error": x.msg})
+        return self._json(200, data)
+
     def _get_colab_pool_series(self, who: U.Ident, path: str) -> None:
         m = COLAB_POOL_SERIES_PATH.fullmatch(path)
         if not m:
@@ -2944,10 +2981,11 @@ class Handler(BaseHTTPRequestHandler):
         if range_key not in CLP.COLAB_SERIES_RANGES:
             return self._json(400, {"error": "range 参数仅支持 24h、7d 或 30d"})
         try:
-            data = CLP.colab_pool_series(unquote(m[1]), who=who, range_key=range_key)
+            data = CLP.colab_pool_series(unquote(m[1]), who=who, range_key=range_key, t=int(_now() // 10) * 10)
         except CLP.ColabPoolError as x:
             return self._json(x.code, {"error": x.msg})
-        return self._json(200, data)
+        packed = _storage_response(who, json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode())
+        return self._send_packed(packed, "application/json", cache="private, no-cache")
 
     def _get_colab_pool_host(self, who: U.Ident, path: str) -> None:
         m = COLAB_POOL_HOST_PATH.fullmatch(path)
@@ -3339,31 +3377,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_not_found(path)
         qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
 
-        def _int_param(name: str, default: int, lo: int, hi: int | None = None) -> tuple[int | None, str | None]:
-            raw_list = qs.get(name)
-            if raw_list is None:
-                return default, None
-            if len(raw_list) != 1:
-                return None, f"{name} 参数不合法"
-            s = raw_list[0].strip()
-            if not s:
-                return default, None
-            try:
-                v = int(s)
-            except ValueError:
-                return None, f"{name} 必须为整数"
-            if v < lo:
-                return None, f"{name} 不能小于 {lo}"
-            if hi is not None:
-                v = min(v, hi)
-            return v, None
-
-        offset, off_err = _int_param("offset", 0, 0)
-        if off_err is not None or offset is None:
-            return self._json(400, {"error": off_err or "offset 参数不合法"})
-        limit, lim_err = _int_param("limit", PO.POOL_QUEUE_ITEMS_MAX, 1, PO.POOL_QUEUE_PAGE_LIMIT_MAX)
-        if lim_err is not None or limit is None:
-            return self._json(400, {"error": lim_err or "limit 参数不合法"})
+        try:
+            offset, limit = _queue_page(qs, PO.POOL_QUEUE_ITEMS_MAX, PO.POOL_QUEUE_PAGE_LIMIT_MAX)
+        except ValueError as x:
+            return self._json(400, {"error": str(x)})
         proj_flt = ((qs.get("project") or [""])[0]).strip()[:128] or None
         mem_flt = ((qs.get("member") or [""])[0]).strip()[:128] or None
 
@@ -5794,6 +5811,7 @@ EXT_HOST_ACT = re.compile(r"/api/hosts/external/([^/]+)/(test|key|token)")      
 EPHEMERAL_STOP_PATH = re.compile(r"/api/ephemeral/([^/]+)/stop")                # 临时主机心跳单向远程安全停止（#288）：POST
 COLAB_POOL_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)")                 # 统一 Colab 池详情（#1169）：GET
 COLAB_POOL_LEDGER_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/ledger")   # Colab 池按人 CU 拆账明细（#1169）：GET
+COLAB_POOL_QUEUE_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/queue")
 COLAB_POOL_SERIES_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/series")   # Colab 池 24h/7d/30d 历史趋势（#1173）：GET
 COLAB_POOL_HOST_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/host")       # Colab 池供给侧与自动抢卡视图（#1170）：GET
 COLAB_POOL_POLICY_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/public-policy")
@@ -5959,6 +5977,7 @@ ROUTES = [
     _R("POST", COLAB_POOL_MEMBER_ADMIN.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_member_action"),
     _R("GET", r"/api/colab/pools", "read", handler="_get_colab_pools"),                                                        # 本人所属 Colab 池列表（#1169，仅本人所属池）
     _R("GET", COLAB_POOL_LEDGER_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_ledger"),                     # Colab 池按人 CU 拆账明细（#1169，仅池成员）
+    _R("GET", COLAB_POOL_QUEUE_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_queue"),
     _R("GET", COLAB_POOL_SERIES_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_series"),                     # Colab 池历史趋势曲线（#1173，仅池成员）
     _R("GET", COLAB_POOL_HOST_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_host"),                         # Colab 池供给侧与自动抢卡视图（#1170，池主与授权成员）
     _R("GET", COLAB_POOL_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool"),                                   # Colab 池详情（#1169，仅池成员）

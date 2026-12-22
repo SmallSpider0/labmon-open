@@ -2996,7 +2996,7 @@ def colab_pool_series(pool_id: str, range_key: str = "24h", *, members=("boss", 
                 cu_tot[i] += v
         mem_rows.append({
             "key": uname,
-            "label": uname,
+            "label": uname, "in_pool": True,
             "cu": cu_arr,
             "gpu_h": gh_arr,
             "total_cu": round(sum(cu_arr), 2),
@@ -3005,25 +3005,50 @@ def colab_pool_series(pool_id: str, range_key: str = "24h", *, members=("boss", 
     gpu_vals = [round(45.0 + ((i * 11) % 45), 1) if i % 6 != 0 else None for i in range(n_slots)]
     vram_vals = [round(52.0 + ((i * 7) % 38), 1) if i % 6 != 0 else None for i in range(n_slots)]
     cu_vals = [round(v, 2) if v > 0 else None for v in cu_tot]
-    valid_g = [v for v in gpu_vals if v is not None]
-    valid_v = [v for v in vram_vals if v is not None]
-    valid_c = [v for v in cu_vals if v is not None]
-    return {
-        "pool_id": pool_id,
-        "range": range_key,
-        "bucket_s": step_s,
-        "start": start_ts,
-        "end": now,
-        "covered_buckets": len(valid_c),
-        "ts": ts_list,
-        "members": mem_rows,
-        "metrics": {"cu": cu_vals, "gpu": gpu_vals, "vram_pct": vram_vals},
-        "summary": {
-            "cu": {"total": round(sum(cu_tot), 2), "avg": round(sum(valid_c) / max(1, len(valid_c)), 2), "peak": max(valid_c, default=0.0), "peak_ts": ts_list[-2]},
-            "gpu": {"avg": round(sum(valid_g) / max(1, len(valid_g)), 1), "peak": max(valid_g, default=0.0), "peak_ts": ts_list[-3]},
-            "vram": {"avg_pct": round(sum(valid_v) / max(1, len(valid_v)), 1), "peak_pct": max(valid_v, default=0.0), "peak_ts": ts_list[-3]},
-        },
-    }
+    from labmon.pool import _aggregate_pool_metrics
+    samples = [dict(t=t, cpu=(i % 8) + 1, cpu_cap=12, anon=10 + i % 15, lim=64)
+               for i, t in enumerate(ts_list) if gpu_vals[i] is not None]
+    metrics, summary, _, _ = _aggregate_pool_metrics(
+        ["demo"], {}, int(start_ts), now, step_s, n_slots, list(map(int, ts_list)), scoped_rows={"demo": samples})
+    from labmon.colab_pool.views import _series_view
+    return _series_view(pool_id, range_key, step_s, ts_list, now, mem_rows, cu_vals, sum(cu_tot),
+                        gpu_vals, vram_vals, metrics, summary)
+
+
+def _shared_colab_preview(d):
+    from labmon.colab_pool import views
+    pool = d["colab_pools"][0]
+    base, idle = pool["warm_cards"][:2]
+    hot = dict(base, host_id="colab-demo-pack", instance_id="demo-pack", session_name="demo-pack",
+               reuse_count=1, attempt_id="demo-main", job_name="demo_train", started_at=NOW - 1200)
+    pool["warm_cards"].append(hot)
+    pool["warm_cards_count"] = len(pool["warm_cards"])
+    host = copy.deepcopy(next(h for h in d["hosts"] if h["id"] == base["host_id"]))
+    host.update(id=hot["host_id"], label="拼卡示例", instance_id=hot["instance_id"], reuse_count=1)
+    host["caps"]["home"][1] = host["id"]
+    d["hosts"].append(host)
+    running = host["status"]["running"]
+    running[0].update(name=hot["job_name"], attempt_id=hot["attempt_id"])
+    running[0].pop("artifact_dir")
+    running.append(dict(name="demo_fit", project="proj-b", attempt_id="att-demo", queue="colab.txt",
+                        t0=NOW - 600, gpus=running[0]["gpus"]))
+    hot["slots"] = [dict(attempt_id=j["attempt_id"], project=j["project"], job_name=j["name"], owner=u,
+                         started_at=j["t0"], state="running", vram_gb=12, cpus=3, ram_gb=8)
+                    for u, j in zip(("amy", "boss"), running)]
+    hot["card_deadline"], idle["card_deadline"] = NOW + 12000, NOW + 8400
+    pool["cu_summary"]["by_kind"] = dict(pool_job=88.7, pool_idle=5.0, personal=0.0, external=0.0)
+    base["card_deadline"] = NOW + 12000
+    counts = {u: sum(w["user"] == u for w in pool["waiting"]) for u in pool["members"]}
+    pool["member_stats"] = views._pool_member_stats(pool, counts, pool["warm_cards"])
+    rows = [(base["host_id"], "done", NOW - 3600, NOW - 1800, "amy", "proj-a", "exp_hot_3", "att-3", "{}"),
+            (base["host_id"], "running", NOW - 1200, None, "amy", "proj-a", base["job_name"], "att-4", "{}")]
+    rows.extend((hot["host_id"], "running", j["started_at"], None, j["owner"], j["project"], j["job_name"],
+                 j["attempt_id"], "{}") for j in hot["slots"])
+    queued = [dict(w, submitted_by=w["user"], job_name=w["name"], _slot_end=w["est_end_ts"],
+                   _slot_deadline=hot["card_deadline"]) for w in pool["waiting"] if w["est_start_ts"]]
+    pool["timeline"] = views._timeline_view(pool["pool_id"], Ident(pool["owner"], "user", frozenset({"read"}), "session", "demo"),
+                                           NOW, NOW - 6 * H, pool["warm_cards"], rows,
+                                           dict(ends={"att-4": NOW + 1800, "demo-main": NOW + 1500, "att-demo": NOW + 900}, queued=queued))
 
 
 def overview_colab():
@@ -3734,7 +3759,7 @@ def overview_colab_guard():
     return d
 
 
-def overview_colab_invite():
+def overview_colab_invite(*, shared=True):
     """#1216：Colab 池邀请确认、接受填邮箱、三分区成员管理、双后端分级授权与共享状态合成预览快照。"""
     import copy
     d = overview_colab()
@@ -3872,12 +3897,16 @@ def overview_colab_invite():
         p["pool_id"]: {rk: colab_pool_series(p["pool_id"], rk, members=tuple(p["members"]), now=NOW) for rk in ("24h", "7d", "30d")}
         for p in d["colab_pools"]
     }
+    if shared:
+        p_boss["member_cu_7d"]["claire"] = 0.0
+        p_boss["member_cu_limit"] = 50
+        _shared_colab_preview(d)
     return d
 
 
 def overview_colab_auto_sync():
     """#1219：Colab 池供给端全自动三段 Drive 同步、同步就绪/未就绪、排队阻塞原因、热卡多阶段（正常上传不误报抢救）与成员 AI 推拉预览。"""
-    d = overview_colab_invite()
+    d = overview_colab_invite(shared=False)
     pools = d["colab_pools"]
     p_boss = copy.deepcopy(pools[0])
     p_boss.update({
