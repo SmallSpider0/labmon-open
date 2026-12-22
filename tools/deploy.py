@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import json
 import os
 import re
@@ -411,11 +412,23 @@ def token() -> str | None:
     return t or None
 
 
+def _decode_http_body(headers, raw: bytes) -> bytes:
+    """按响应头 Content-Encoding 自动解压 gzip；空体或非字符串头（如单测桩）原样返回。"""
+    if not raw:
+        return raw
+    enc = headers.get("Content-Encoding") if headers is not None else None
+    if isinstance(enc, str) and "gzip" in [x.strip().lower() for x in enc.split(",")]:
+        return gzip.decompress(raw)
+    return raw
+
+
 def http(method: str, path: str, timeout: float = 30, body: dict | None = None) -> tuple[int, bytes]:
     """看板服务的一个请求（本机模式 127.0.0.1:PORT，远端模式 TARGET 的 url）：(状态码, 内容)；连不上是 (0, b"")。
     带部署令牌（Authorization: Bearer，#160）；POST 带 JSON 类型与 JSON 请求体（缺省 {}；看板只认 application/json 的 POST，#158）。"""
     post = method == "POST"
-    hd = {"Content-Type": "application/json"} if post else {}
+    hd = {"Accept-Encoding": "gzip"}
+    if post:
+        hd["Content-Type"] = "application/json"
     if (tok := token()):
         hd["Authorization"] = f"Bearer {tok}"
     if remote():
@@ -430,10 +443,10 @@ def http(method: str, path: str, timeout: float = 30, body: dict | None = None) 
     try:
         with client.opener(ctx).open(req, timeout=timeout) as r:          # 直连、不走环境代理（#195）
             _skew(r.headers.get("Date"), t0)
-            return r.status, r.read()
+            return r.status, _decode_http_body(r.headers, r.read())
     except urllib.error.HTTPError as e:
         _skew(e.headers.get("Date"), t0)
-        return e.code, e.read()
+        return e.code, _decode_http_body(e.headers, e.read())
     except (OSError, ValueError):
         return 0, b""
 
@@ -601,7 +614,7 @@ def page_check(snap: dict) -> tuple[bool | None, str]:
         site = Path(tmp)
         want = {"index.html": "/", "overview.json": "/overview.json", "records.json": "/records.json?cats"}
         for p in snap.get("projects") or []:
-            for f, u in (("index.html", ""), ("snapshot.json", "snapshot.json"), ("events.json", "events.json")):
+            for f, u in (("index.html", ""), ("snapshot.json", "snapshot.json"), ("events.json", "events.json?days=2")):
                 want[f"p/{p['id']}/{f}"] = f"/p/{p['id']}/{u}"
         assets: set[str] = set()
         for f, u in want.items():

@@ -344,8 +344,8 @@ class HostProjectionTest(MediumTest):
         state.save_json(state.state_dir() / "snapshot.json", snap)
         state.save_json(PJ.out_dir("mine") / "snapshot.json",
                         {"hosts": [{"id": h} for h in ("shared", "cluster", "pool-node", "owner-only")]})
-        records.log_events([{"kind": "done", "project": "mine", "host": "cluster", "msg": "仍可见"},
-                            {"kind": "done", "project": "mine", "hosts": ["cluster", "pool-node"], "msg": "联合任务"},
+        records.log_events([{"kind": "void", "project": "mine", "host": "cluster", "msg": "仍可见"},
+                            {"kind": "void", "project": "mine", "hosts": ["cluster", "pool-node"], "msg": "联合任务"},
                             {"kind": "host_down", "host": "shared", "msg": "共享机掉线"}])
         path = "/p/mine/events.json?days=2"
         reader = fixtures.make_token("reader", "user", ("read",))

@@ -159,11 +159,10 @@ from . import service as S
 from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (NotifyQuota, RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
-                      events_sig, log_events, project_host_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
+                      events_sig, log_events, project_events_sig, project_timeline_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
 from .service import log, notify, rotate_log
 from .state import _lock as _state_lock, cached_json, file_sig, load_json, save_json, snapshot, state_dir
 from . import store as DB
-from .store import usage_sig
 from .util import now as _now
 
 if TYPE_CHECKING:
@@ -319,7 +318,7 @@ def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple
         snap_sig,
         AN.cache_sig(),
         file_sig(hf),
-        file_sig(U.path()),
+        U.perm_sig(who),
         file_sig(PJ._file()),
         PJ.registry_sig(),
         EP.colab_sig(who.name),
@@ -356,8 +355,8 @@ def _perm_sig(hf: Path | None = None, *, who: U.Ident | None = None, for_etag: b
     hfile = hosts_file() if hf is None else hf
     return (
         file_sig(hfile),
-        # 鉴权续期也写账号库。服务端仍按文件复核，ETag 只绑定查看者、角色与实际投影及配置。
-        None if for_etag else file_sig(U.path()),
+        # 鉴权续期只改 seen/client_seen/滑动 until，不影响 perm_sig；ETag 只绑定查看者、角色与实际投影及配置。
+        None if for_etag else U.perm_sig(who),
         file_sig(PJ._file()),
         PJ.registry_sig(),
         DK.owners_sig(),
@@ -1358,10 +1357,31 @@ class _GrabScheduler:
             self.wake.wait(timeout=wait_s)
 
 
+def _proj_event_hosts(ps: dict[str, Any], owner: str | None = None, cfg_by_id: dict[str, dict] | None = None) -> list[str]:
+    """项目页时间线关联的主机列表（唯一实现）：快照 hosts 加各车道 consumers（排除他人 member_auto 私有机）。"""
+    hosts = [str(h["id"]) for h in (ps.get("hosts") or ()) if isinstance(h, dict) and h.get("id")]
+    seen = set(hosts)
+    extra = [
+        str(cid)
+        for ln in ps.get("lanes") or ()
+        if isinstance(ln, dict)
+        for cid in ln.get("consumers") or ()
+        if cid and str(cid) not in seen
+    ]
+    if not extra:
+        return hosts
+    cfg_map = cfg_by_id if cfg_by_id is not None else {str(h["id"]): h for h in user_hosts() if h.get("id")}
+    for cid_s in extra:
+        if cid_s not in seen and not is_other_private_host(cfg_map.get(cid_s, {"id": cid_s}), owner):
+            seen.add(cid_s)
+            hosts.append(cid_s)
+    return hosts
+
+
 def proj_events(proj: Project, days: int | float = 30, *, who: U.Ident | None = None) -> dict:
     """项目页时间线要的主机事件（30 天）、同机别的项目的占用（occupancy，已跑的、在跑的与推演的排队，含 GPU 与纯 CPU 任务，#244）与配色（本项目的存储在项目快照的 storage，#53）：
     主机按项目快照里的主机（monitor.toml 写的加上登记所在的，collect.lanes_cfg；他人 member_auto 主机不带入实时占用）。同机别的项目的事件（它的任务作废、被挤掉，对它的暂停、优先）不给：会画进本项目的事件带、被当成本项目空档的原因；
-    它们占卡与纯 CPU 任务的情况画在“同机别的项目”一行。本项目的项目级暂停、优先（所有主机的，记录里没有 host）并进每台主机的事件，暂停区间照画（#96）。
+    它们占卡与纯 CPU 任务的情况画在“同机别的项目”一行。本项目的项目级暂停、优先（所有主机的，记录里没有 host）经顶层 global_events 单份下发，不再按主机 N 倍复制（#1589）。
     days <= 7 且全局快照已有完整 ov["occ"] 覆盖目标主机与时间窗时直接切片复用，跳过重算 O.occupancy()；外层 /p/<id>/events.json 由 _EVENTS_RESP_CACHE 保 304 零重算短路，此处不另存大字典树（#530）。"""
     now = time.time()
     since = now - days * 86400
@@ -1371,14 +1391,7 @@ def proj_events(proj: Project, days: int | float = 30, *, who: U.Ident | None = 
     owner = U.owner_of(proj.id)
     ov = snapshot()
     cfg_by_id = {str(h["id"]): h for h in user_hosts() if h.get("id")}
-    ev_hosts = list(hosts)
-    ev_seen = set(ev_hosts)
-    for ln in ps.get("lanes", []):
-        for cid in ln.get("consumers") or ():
-            cid_s = str(cid)
-            if cid_s and cid_s not in ev_seen and not is_other_private_host(cfg_by_id.get(cid_s, {"id": cid_s}), owner):
-                ev_seen.add(cid_s)
-                ev_hosts.append(cid_s)
+    ev_hosts = _proj_event_hosts(ps, owner, cfg_by_id)
     vis_hosts = [h for h in ov.get("hosts", []) if h["id"] in hosts and not is_other_private_host(cfg_by_id.get(str(h["id"]), h), owner)]
     ov_occ = ov.get("occ")
     ov_gen = ov.get("generated")
@@ -1398,7 +1411,10 @@ def proj_events(proj: Project, days: int | float = 30, *, who: U.Ident | None = 
         }
     else:
         occ = O.occupancy(vis_hosts, ov.get("projects", []), since, skip=proj.id, cpu=True)
-    ev = {"events": project_host_events(proj.id, ev_hosts, since, carry_since=carry_since), "occ": occ, "colors": ov.get("colors") or {}}
+    ev_by_host, glob_evs = project_timeline_events(proj.id, ev_hosts, since, carry_since=carry_since)
+    ev: dict[str, Any] = {"events": ev_by_host, "occ": occ, "colors": ov.get("colors") or {}}
+    if glob_evs:
+        ev["global_events"] = glob_evs
     if who is not None:
         return U.project_events_view(who, ev, ov, ps.get("hosts", []))
     vis_people: set[str] = set()
@@ -3618,11 +3634,12 @@ class Handler(BaseHTTPRequestHandler):
         def _parts(u: U.Ident) -> tuple[tuple, tuple]:
             ps_sig = file_sig(proj_snap_path)
             ov_sig = file_sig(sd / "snapshot.json")
-            rec_sig = records_sig()
-            us_sigs = usage_sig() if days > 7 else ()
+            ps = proj.snapshot() or {}
+            ev_hosts = _proj_event_hosts(ps, U.owner_of(proj.id))
+            rec_sig = project_events_sig(proj.id, ev_hosts, include_usage=(days > 7))
             vis_lkey, vis_ver = _vis_cache_parts(u, ov_sig)
             ekey = (vis_lkey, proj.id, str(proj_snap_path), days_key)
-            return ekey, (ps_sig, rec_sig, us_sigs, vis_ver)
+            return ekey, (ps_sig, rec_sig, vis_ver)
 
         def _build(u: U.Ident) -> _Packed:
             if u.role != "admin" and not U.owns(u, proj.id):

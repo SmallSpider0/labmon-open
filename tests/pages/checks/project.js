@@ -574,6 +574,28 @@ function registerProjectHostBands(ctx) {
     // 归还只关这台的指令（finish 删的是这台的文件），项目级的照旧开着（Codex 审查）
     ok(JSON.stringify(r) === JSON.stringify([[NOW - 2 * H, NOW - H, false], [NOW - 3 * H, NOW, true]]), JSON.stringify(r));
   });
+  t("project", "#1589 evs/gapWhy：合并顶层 global_events、按 dt 精确裁剪空档并兼容旧 wait.n", () => {
+    const b0 = Math.floor((NOW - 5 * H) / 600) * 600;
+    const r = run(P, `(() => { const E0 = EV;
+      EV = {...EV, global_events: [{t: ${NOW - 3 * H}, kind: "override", msg: "全局暂停", act: "add", okind: "pause", target: "proj-a", glob: true}],
+        events: {...EV.events, "srv-a": [
+          {t: ${NOW - 2 * H}, kind: "override", msg: "单台暂停", act: "add", okind: "pause", target: "proj-a"},
+          {t: ${NOW - H}, kind: "override", msg: "撤单台", act: "rm", okind: "pause", target: "proj-a"},
+          {t: ${b0 + 540}, kind: "wait", root: "/data/me/proj-a/q1", queue: "jobs/q1.txt", name: "alpha_j", why: "显存不够", dt: [0, 240, 300, 360, 420, 480]},
+          {t: ${NOW - 2.5 * H}, kind: "wait", root: "/data/me/proj-a/q1", queue: "jobs/q1.txt", name: "beta_j", why: "等资源", n: 4}
+        ]}};
+      const hb = hostBands("srv-a"), ln = D.lanes.find(l => l.host === "srv-a");
+      const pb = hb.iv.filter(x => x.k === "pause").map(x => [x.t0, x.t1, !!x.open]);
+      const wLeft = gapWhy(ln, ${b0 + 420}, ${b0 + 1100}, hb).find(x => (x.short || "").includes("等待"));
+      const wRight = gapWhy(ln, ${b0}, ${b0 + 320}, hb).find(x => (x.short || "").includes("等待"));
+      const wLeg = gapWhy(ln, ${NOW - 2.6 * H}, ${NOW - 2.4 * H}, hb).find(x => (x.short || "").includes("等待"));
+      EV = E0;
+      return {pb, left: wLeft && [wLeft.t, wLeft.text], right: wRight && [wRight.t, wRight.text], leg: wLeg && wLeg.text}; })()`);
+    ok(JSON.stringify(r.pb) === JSON.stringify([[NOW - 2 * H, NOW - H, false], [NOW - 3 * H, NOW, true]]), JSON.stringify(r.pb));
+    ok(r.left && r.left[0] === b0 + 540 && r.left[1].includes("共 2 次"), "左半桶 [420,1100] 应精确 2 次且 t=+540：" + JSON.stringify(r.left));
+    ok(r.right && r.right[0] === b0 + 300 && r.right[1].includes("共 5 次"), "右半桶 [0,320] 应精确 5 次且 t=+300：" + JSON.stringify(r.right));
+    ok(r.leg && r.leg.includes("共 4 次"), "旧 wait.n 兼容应显示共 4 次：" + r.leg);
+  });
   t("project", "#421 hostBands：外租短租机租期截止（target=lease）到点前不画、过点起画、续租更新关闭旧区间、撤销关闭区间", () => {
     const r = run(P, `(() => { const E0 = EV;
       const runCase = evs => { EV = {...EV, events: {...EV.events, "srv-a": evs}}; const b = hostBands("srv-a"); return b.iv.filter(x => x.k === "deadline").map(x => [x.t0, x.t1, x.short, !!x.open]); };

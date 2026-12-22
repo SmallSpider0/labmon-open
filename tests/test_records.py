@@ -254,11 +254,12 @@ class RecordsCacheAndBucketTest(_RecordsState, MediumTest):
             {"t": now - 5 * 86400, "kind": "override", "okind": "drain", "host": "h1", "act": "add", "until": now - 3 * 86400, "msg": "已过期 drain"},
             # h1：4 天前 drain 且 until 在未来（持续生效）→ 保留
             {"t": now - 4 * 86400, "kind": "override", "okind": "drain", "host": "h1", "act": "add", "until": now + 3600, "msg": "持续 drain"},
-            # 窗口内正常事件
-            {"t": now - 3600, "kind": "config", "host": "h1", "msg": "窗口内改配置"},
+            # 窗口内正常时间线事件（非时间线 config/lease 等应被白名单过滤）
+            {"t": now - 3600, "kind": "renew", "host": "h1", "msg": "窗口内续租"},
+            {"t": now - 1800, "kind": "config", "host": "h1", "msg": "窗口内改配置"},
         ])
         got = RC.project_host_events("p1", ["h1", "h2"], since, carry_since=carry_since)
-        self.assertEqual([e["msg"] for e in got["h1"]], ["持续 drain", "全局暂停 p1", "窗口内改配置"])
+        self.assertEqual([e["msg"] for e in got["h1"]], ["持续 drain", "全局暂停 p1", "窗口内续租"])
         self.assertEqual([e["msg"] for e in got["h2"]], ["h2 持续掉线", "全局暂停 p1"])
 
     def test_carry_open_events_includes_ephemeral_closed(self):
@@ -299,20 +300,78 @@ class RecordsCacheAndBucketTest(_RecordsState, MediumTest):
         self.assertEqual(queried_hosts, [["h1", "h2"]])
         self.assertNotIn("unrelated", got)
 
-        # 与旧逻辑（N+1 遍 records()）逐条比对（含字段与同秒顺序）
-        glob_old = [{**e, "glob": True} for e in RC.records(cat="queue", since=since)
-                    if RC.schedule_project(e) == "p1" and not e.get("host") and not e.get("hosts")]
+        # 与旧逻辑逐条比对（仅时间线白名单事件、字段裁剪、含 glob/多机/跨项目过滤与同秒顺序）
+        glob_old = [RC._slim_timeline_event({**e, "glob": True}) for e in RC.records(cat="queue", since=since)
+                    if e.get("kind") in RC.PROJECT_TIMELINE_KINDS and RC.schedule_project(e) == "p1"
+                    and not e.get("host") and not e.get("hosts")]
         expected = {
-            h: sorted([e for e in RC.records(host=h, since=since)[::-1] if RC.project_mine(e, "p1")] + glob_old[::-1],
+            h: sorted([RC._slim_timeline_event(e) for e in RC.records(host=h, since=since)[::-1]
+                       if e.get("kind") in RC.PROJECT_TIMELINE_KINDS and RC.project_mine(e, "p1")] + glob_old[::-1],
                       key=lambda e: e["t"])
             for h in hosts
         }
         self.assertEqual(got, expected)
+        for rows in got.values():
+            for e in rows:
+                self.assertIn(e["kind"], RC.PROJECT_TIMELINE_KINDS)
+                self.assertNotIn("config", e["kind"])
+                self.assertNotIn("detail", e)
 
         # 修改 h1 中的事件不影响 h2 的共享多机事件/glob 事件，也不污染缓存
         got["h1"][0]["msg"] = "MUTATED"
         got2 = RC.project_host_events("p1", hosts, since)
         self.assertEqual(got2, expected)
+
+    def test_timeline_whitelist_slim_wait_agg_and_glob_dedup(self):
+        """#1589：白名单裁剪无关事件与 detail、wait 按 10 分钟桶保首末边界与计数等价、glob 仅返回一份。"""
+        base = 1700400000  # 10 分钟整数倍
+        self.assertEqual(base % RC.WAIT_BUCKET_S, 0)
+        RC.log_events([
+            {"kind": "override", "okind": "pause", "target": "p1", "act": "add", "msg": "全局暂停", "detail": "big" * 50},
+            {"kind": "worker", "host": "h1", "msg": "worker 启动"},
+            {"kind": "notify", "host": "h1", "to": "alice", "msg": "推送"},
+            {"kind": "session_notify", "host": "h1", "to": "alice", "msg": "会话推送"},
+            {"kind": "queue_edit", "host": "h1", "project": "p1", "msg": "改队列"},
+            {"kind": "io_suspect", "host": "h1", "msg": "IO 嫌疑"},
+            {"kind": "guard_start", "host": "h1", "msg": "开保活"},
+            {"kind": "relaunch", "host": "h1", "msg": "拉起", "detail": "RAW_DETAIL_SECRET"},
+        ], t=base + 10)
+        why_long = "等 a1、a2、a3、a4、a5 跑完；原因1；原因2；原因3；原因4"
+        hl_rows = [
+            {"t": base + off, "kind": "wait", "project": "p1", "root": "/r", "queue": "q.txt",
+             "name": "j1", "why": why_long, "msg": "等待 q.txt 的 j1：" + why_long, "detail": "x" * 200}
+            for off in (60, 120, 180, 240, 300, 540)
+        ] + [{"t": base + 660, "kind": "wait", "project": "p1", "root": "/r", "queue": "q.txt",
+              "name": "j1", "why": "显存不够", "msg": "等待 j1：显存不够"}]
+        DB.keep_hostlog("h1", hl_rows, t=base + 1000)
+        by_host, glob_evs = RC.project_timeline_events("p1", ["h1", "h2"], base)
+        self.assertEqual([e["msg"] for e in glob_evs], ["全局暂停"])
+        self.assertTrue(glob_evs[0].get("glob"))
+        self.assertNotIn("detail", glob_evs[0])
+        self.assertEqual(by_host["h2"], [])  # 不再把 glob 复制给 h2
+        kinds = {e["kind"] for e in by_host["h1"]}
+        self.assertEqual(kinds, {"relaunch", "wait"})
+        for e in by_host["h1"]:
+            self.assertNotIn("detail", e)
+        waits_b0 = [e for e in by_host["h1"] if e["kind"] == "wait" and e["t"] < base + 600]
+        self.assertEqual(len(waits_b0), 1)
+        self.assertEqual(waits_b0[0]["t"], base + 540)
+        self.assertEqual(waits_b0[0]["dt"], [0, 240, 300, 360, 420, 480])
+        self.assertNotIn("n", waits_b0[0])
+        self.assertNotIn("msg", waits_b0[0])
+        self.assertEqual(waits_b0[0]["why"], why_long)
+        waits_b1 = [e for e in by_host["h1"] if e["kind"] == "wait" and e["t"] >= base + 600]
+        self.assertEqual([(e["t"], "dt" in e, "n" in e) for e in waits_b1], [(base + 660, False, False)])
+        # 模拟 gapWhy 区间查询（含部分落桶边界）：次数与最新时刻与原始 6 条事件 100% 等价
+        for a, b, want_t, want_n in (
+            (base + 420, base + 1100, base + 540, 2),   # 查询 [base+300, base+1100]，精确命中 300/540
+            (base + 0, base + 320, base + 300, 5),      # 查询 [base-120, base+320]，精确命中 60..300
+            (base + 250, base + 280, base + 240, 2),    # 查询 [base+130, base+280]，精确命中 180/240
+            (base - 100, base + 700, base + 540, 6),    # 整桶覆盖，精确命中全部 6 条
+        ):
+            hits = [waits_b0[0]["t"] - d for d in waits_b0[0]["dt"] if a - 120 <= waits_b0[0]["t"] - d <= b]
+            self.assertEqual(max(hits), want_t)
+            self.assertEqual(len(hits), want_n)
 
     def _write_project_events(self, t0):
         ev_file = ST.state_dir() / "events.jsonl"
@@ -360,9 +419,9 @@ class RecordsCacheAndBucketTest(_RecordsState, MediumTest):
 
         res = S.proj_events(FakeProj(), days=1)
         self.assertIn("h1", res["events"])
-        msgs = [e["msg"] for e in res["events"]["h1"]]
-        self.assertEqual(msgs, ["掉线", "全局暂停"])
-        self.assertTrue(res["events"]["h1"][1].get("glob"))
+        self.assertEqual([e["msg"] for e in res["events"]["h1"]], ["掉线"])
+        self.assertEqual([e["msg"] for e in res["global_events"]], ["全局暂停"])
+        self.assertTrue(res["global_events"][0].get("glob"))
 
 
 class HistoryDownsampleTest(SmallTest):
