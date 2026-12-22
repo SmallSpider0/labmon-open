@@ -705,6 +705,48 @@ module.exports = function register(ctx) {
     ok(msgs.includes("刚来的新行") && msgs.includes("窗口内分页行") && !msgs.includes("已滑出窗口旧行"),
       "时间窗增量刷新应剔除过期行并保留窗口内分页行：" + JSON.stringify(msgs));
   });
+  ta("overview", "#1577 记录页列表与 cats_only=1 解耦并发、防竞态覆盖、失败容错与查找缓存失效", async () => {
+    const pend = [];
+    const O = mkCtx(ovSrc, OV, {
+      hash: "#/", filename: "overview.js",
+      fetch: u => {
+        if (!u.startsWith("records.json")) return new Promise(() => {});
+        return new Promise((resolve, reject) => pend.push({u, resolve, reject}));
+      },
+    });
+    const okResp = body => ({ok: true, status: 200, headers: {get: () => null}, json: async () => body});
+    run(O, 'location.hash = "#/log"; render(true)');
+    ok(pend.length === 2 && !pend[0].u.includes("cats=1") && pend[1].u.includes("cats_only=1"),
+      "首开应并发发出无 cats 列表请求与 cats_only=1 请求");
+    // 列表先返回立刻渲染，不等角标
+    pend[0].resolve(okResp({rows: [{t: NOW - 10, kind: "host_down", host: "srv-a", msg: "列表先到"}], more: false, view: "key"}));
+    await new Promise(r => setImmediate(r));
+    ok(run(O, "LOG.rows.length") === 1 && !run(O, "LOG.busy") && !run(O, "LOG.stale"), "列表应不等 cats_only=1 先渲染");
+    // 切到新筛选 B 后，A 的旧 cats_only=1 才晚到，不得覆盖 B
+    run(O, 'location.hash = "#/log?cat=op"; render(true)');
+    pend[1].resolve(okResp({view: "key", cats: {link: 99}, views: {key: 99, all: 99}}));
+    await new Promise(r => setImmediate(r));
+    ok(run(O, "LOG.cats") == null && run(O, "LOG.views") == null, "旧筛选晚到角标不得覆盖新筛选");
+    // B 的列表先到、角标失败：不覆盖列表也不写入报错
+    pend[2].resolve(okResp({rows: [{t: NOW - 5, kind: "op_done", host: "srv-a", msg: "B列表"}], more: false, view: "all"}));
+    pend[3].reject(new Error("boom"));
+    await new Promise(r => setImmediate(r));
+    ok(run(O, "LOG.rows[0].msg") === "B列表" && run(O, "LOG.err") === null, "cats_only 失败不得阻塞或覆盖列表");
+    // 同筛选内先发出的慢角标不得覆盖后发出的新角标
+    run(O, 'void logLoadCats({cat: "op"}, LOG, true); void logLoadCats({cat: "op"}, LOG, true);');
+    const cOld = pend[4], cNew = pend[5];
+    cNew.resolve(okResp({view: "all", cats: {op: 2}, views: {all: 2}}));
+    await new Promise(r => setImmediate(r));
+    cOld.resolve(okResp({view: "all", cats: {op: 88}, views: {all: 88}}));
+    await new Promise(r => setImmediate(r));
+    ok(run(O, "LOG.cats.op") === 2 && run(O, "LOG.views.all") === 2, "同筛选旧序号角标不得覆盖新序号角标");
+    // _recIdx / recName / recText / recDest 缓存与引用变更失效
+    const t1 = run(O, 'recText({kind: "host_down", host: "srv-a", msg: "srv-a 掉线"})');
+    ok(t1 === "掉线" && run(O, 'recName("srv-a")') === OV.hosts.find(h => h.id === "srv-a").label, "缓存后 recText/recName 正确");
+    run(O, 'D.hosts = [{id: "srv-a", label: "新名"}, ...D.hosts.slice(1)];');
+    ok(run(O, 'recName("srv-a")') === "新名" && run(O, 'recText({kind: "host_down", host: "srv-a", msg: "新名 掉线"})') === "掉线",
+      "D.hosts 引用更新后缓存应自动失效");
+  });
   t("overview", "#812 记录页独立「推送」分类色标、中文类别 tag 徽标、筛选栏与角色可见性", () => {
     const nRows = [
       {t: NOW - 10, kind: "notify", category: "host_lease", channel: "bark", result: "sent", sent: true, suppressed: false, code: "ok",

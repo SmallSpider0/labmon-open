@@ -1601,6 +1601,43 @@ class RecordCats639Test(_IsolatedStoreCase, MediumTest):
             RC.records(limit=3, out_cats=Counter(), see=see)
         self.assertEqual(sum(parsed), 1)                   # 只解析这一条新行
 
+    def test_record_rows_day_and_host_order_index_plans(self):
+        """#1577：record_rows(day=...) 走时间索引而非 INTEGER PRIMARY KEY，按 host 查 events 无临时 B-Tree。"""
+        now = 1_760_000_000.0
+        self._seed(now)
+        day = int(now // 86400)
+        plans: list[tuple[str, str]] = []
+        real_read = DB._read_conn
+
+        @contextmanager
+        def spy_read(path):
+            with real_read(path) as conn:
+                class _Spy:
+                    def execute(self, sql, params=()):
+                        if sql.lstrip().startswith("SELECT") and "sqlite_master" not in sql:
+                            plans.append((sql, _explain(conn, sql, tuple(params))))
+                        return conn.execute(sql, params)
+                yield _Spy()
+
+        with mock.patch.object(DB, "_read_conn", side_effect=spy_read):
+            DB.record_rows("events", since=0.0, after=0, upto=100, day=day)
+            DB.record_rows("hostlog", since=0.0, after=0, upto=100, day=day)
+            DB.record_rows("events", since=0.0, host="h1", after=0, upto=100, day=day)
+            DB.record_rows("hostlog", since=0.0, host="h1", after=0, upto=100, day=day)
+            ev_rows = list(DB.iter_records_merged(host="h1", since=now - 10 * 86400, before=now + 10, include_hostlog=False))
+        self.assertTrue(ev_rows)
+        self.assertEqual(len(plans), 5)
+        self.assertIn("idx_events_t", plans[0][1])
+        self.assertNotIn("INTEGER PRIMARY KEY (rowid>", plans[0][1])
+        self.assertIn("idx_hostlog_t", plans[1][1])
+        self.assertNotIn("INTEGER PRIMARY KEY (rowid>", plans[1][1])
+        self.assertIn("idx_event_hosts_host_t", plans[2][1])
+        self.assertIn("idx_hostlog_host_t", plans[3][1])
+        self.assertIn("idx_event_hosts_host_t", plans[4][1])
+        self.assertNotIn("USE TEMP B-TREE FOR ORDER BY", plans[4][1])
+        times = [(r[2].get("t"), r[0]) for r in ev_rows]
+        self.assertEqual([t[0] for t in times], sorted([t[0] for t in times], reverse=True))
+
 
 class ProjectEvents639Test(_IsolatedStoreCase, MediumTest):
     """#639：项目页事件在 SQL 里先筛掉别的项目与报告；窗口前只按 (kind, t) 索引取要带过来的几类。"""

@@ -53,7 +53,7 @@
     /p/<id>/                看板（id 是登记的项目 id）
     /p/<id>/snapshot.json   快照，页面每 15 秒取一次、原地更新
     /p/<id>/events.json     项目所用主机 30 天内的事件（时间线解释空档）与本项目的存储用量
-    /records.json?view=&cat=&host=&who=&q=&days=&since=&before=&limit=&cats=   记录（overview.records）：新的在前，无 view/cat 时默认 view=key 过滤高频 wait 噪音，view=all 查全部原始记录，before 往前翻页；返回 {"rows", "more", "view", "cats", "views"}
+    /records.json?view=&cat=&host=&who=&q=&days=&since=&before=&limit=&cats=&cats_only=   记录（overview.records）：新的在前，无 view/cat 时默认 view=key 过滤高频 wait 噪音，view=all 查全部原始记录，before 往前翻页；cats_only=1 仅返回 {"view", "cats", "views", "since"?}；否则返回 {"rows", "more", "view", "cats", "views"}
                                                        （带 cats 时 cats 是不分类、同样筛选下各分类的条数，记录页的选项卡用）
     POST /p/<id>/collect    立即采集一次，返回新快照；离上一轮不到 MIN_GAP 秒时不采，返回现有快照并带 "cached": true
     两种 POST 加 async=1 均回 202，页面按返回的 generation 与 target_run 在对应 collect/status.json 查这一轮
@@ -3480,6 +3480,10 @@ class Handler(BaseHTTPRequestHandler):
         if pending_raw not in ("", "0", "1", "true", "false"):
             return self._json(400, {"error": "pending 只能是 1 或 0"})
         pending_q = pending_raw in ("1", "true")
+        cats_only_raw = (q.get("cats_only") or "").strip().lower()
+        if cats_only_raw not in ("", "0", "1", "true", "false"):
+            return self._json(400, {"error": "cats_only 只能是 1 或 0"})
+        cats_only = cats_only_raw in ("1", "true")
         eff_view = raw_view or ("report" if cat == "report" else "all" if cat else "key")
         if since_q is not None:
             since_ts = since_q
@@ -3495,23 +3499,40 @@ class Handler(BaseHTTPRequestHandler):
 
         def _parts(u: U.Ident) -> tuple[tuple, tuple]:
             vis_lkey, vis_ver = _vis_cache_parts(u)
-            rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, eff_view, since_key, has_cats, to_q, ncat_q, nres_q, pending_q)
+            n_key = 0 if cats_only else n
+            before_key = None if cats_only else before
+            cats_key = "only" if cats_only else ("1" if has_cats else "0")
+            to_key = None if cats_only else to_q
+            ncat_key = None if cats_only else ncat_q
+            nres_key = None if cats_only else nres_q
+            pending_key = False if cats_only else pending_q
+            rkey = (vis_lkey, n_key, before_key, host_q, who_q, q_str, cat, eff_view, since_key, cats_key, to_key, ncat_key, nres_key, pending_key)
             return rkey, (records_sig(), vis_ver)
 
         def _build(u: U.Ident) -> _Packed:
             f = cast("_Filters", dict(host=host_q, who=who_q, q=q_str, since=since_ts, view=eff_view,
                      to=to_q, ncat=ncat_q, nres=nres_q, pending=pending_q, see=U.visible(u)))
-            cats = Counter() if has_cats else None
-            views = Counter() if has_cats else None
-            rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats, out_views=views)
-            ev_v = U.event_view(u)
-            payload: dict = {
-                "rows": [ev_v(e) for e in rows[:n]],
-                "more": len(rows) > n,
-                "view": eff_view,
-                "cats": cats,
-                "views": views,
-            }
+            if cats_only:
+                cats = Counter()
+                views = Counter()
+                records(**f, cat=cat, before=None, limit=None, out_cats=cats, out_views=views, cats_only=True)
+                payload: dict = {
+                    "view": eff_view,
+                    "cats": cats,
+                    "views": views,
+                }
+            else:
+                cats = Counter() if has_cats else None
+                views = Counter() if has_cats else None
+                rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats, out_views=views)
+                ev_v = U.event_view(u)
+                payload = {
+                    "rows": [ev_v(e) for e in rows[:n]],
+                    "more": len(rows) > n,
+                    "view": eff_view,
+                    "cats": cats,
+                    "views": views,
+                }
             if since_ts > 0:
                 payload["since"] = since_ts
             raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
