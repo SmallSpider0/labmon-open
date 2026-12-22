@@ -1047,6 +1047,31 @@ function colabGrabCountdownText(label, targetAt, now, kind = "") {
 }
 
 /**
+ * 规范化档位键（与后端 model.colab_tier_key 及 _colabTierAllCoolUntil 一致）。
+ * @param {{accel?: string, high_mem?: boolean} | null | undefined} item
+ * @returns {string}
+ */
+function _colabTargetKey(item) {
+  return `${item?.accel || "CPU"}:${item?.high_mem ? "hm" : "std"}`;
+}
+
+/**
+ * 过滤 ineligible_tiers（400 不可用）后的实际有效目标档位列表；
+ * 若传入列表非空但全部不可用，则回退原列表（不返回空串掩盖配置）。
+ * @param {any} targets
+ * @param {any} [ineligibleTiers]
+ * @returns {Array<{accel?: string, high_mem?: boolean}>}
+ */
+function _colabEffectiveTargets(targets, ineligibleTiers) {
+  const list = Array.isArray(targets) ? targets : [];
+  if (!list.length) return [];
+  const inelig = _colabIneligibleSet(ineligibleTiers);
+  if (!inelig.size) return list;
+  const filtered = list.filter(item => !inelig.has(_colabTargetKey(item)));
+  return filtered.length ? filtered : list;
+}
+
+/**
  * 归一化不可用档位键集合（兼容后端 dict / 数组 / Set）。
  * @param {any} raw
  * @returns {Set<string>}
@@ -1311,7 +1336,7 @@ function _colabTierAllCoolUntil(targets, tierCool, now, ineligibleTiers) {
   /** @type {number | null} */
   let earliest = null;
   for (const t of list) {
-    const tk = `${t?.accel || "CPU"}:${t?.high_mem ? "hm" : "std"}`;
+    const tk = _colabTargetKey(t);
     if (inelig.has(tk)) continue;
     eligibleExists = true;
     const u = cool[tk];
@@ -1385,9 +1410,12 @@ function colabGrabNextInfo(gp, now, pool = null) {
     }
     const hasExplicitNextCheck = typeof gp.next_check_at === "number" && Number.isFinite(gp.next_check_at);
     const nextCheckReady = (hasExplicitNextCheck && gp.next_check_at > now) ? gp.next_check_at : now;
-    /** @type {number[]} */
-    const readyTimes = [];
+    /** @type {Array<{taskReadyAt: number, coolDriven: boolean}>} */
+    const readyEntries = [];
     let hasFreshImmediate = false;
+    let allCool = true;
+    /** @type {number | null} */
+    let maxCool = null;
     for (const t of waitingTasks) {
       const expAt = typeof t.expires_at === "number" && Number.isFinite(t.expires_at) ? t.expires_at : null;
       if (expAt != null && expAt <= now) continue;
@@ -1399,15 +1427,22 @@ function colabGrabNextInfo(gp, now, pool = null) {
       const taskReadyAt = coolReady != null ? Math.max(retryReady, coolReady) : retryReady;
       if (expAt != null && expAt <= taskReadyAt) continue;
       if (Number.isFinite(taskReadyAt)) {
-        readyTimes.push(taskReadyAt);
+        const taskIsCooling = coolReady != null && coolReady > now;
+        if (!taskIsCooling) {
+          allCool = false;
+        } else {
+          maxCool = maxCool == null ? coolReady : Math.max(maxCool, coolReady);
+        }
+        readyEntries.push({taskReadyAt, coolDriven: taskIsCooling && coolReady >= retryReady});
         if (t.try_count === 0 && taskReadyAt <= now) hasFreshImmediate = true;
       }
     }
-    if (readyTimes.length) {
+    if (readyEntries.length) {
       if (hasFreshImmediate && rlAt == null && hasExplicitNextCheck && gp.next_check_at <= now) {
         return {targetAt: null, label: t("colab.gnext_imm_lbl"), text: t("colab.gnext_imm_txt"), kind: "immediate"};
       }
-      const minTaskReady = Math.min(...readyTimes);
+      const minTaskReady = Math.min(...readyEntries.map(e => e.taskReadyAt));
+      const minCoolDriven = readyEntries.some(e => e.taskReadyAt === minTaskReady && e.coolDriven);
       if (!hasExplicitNextCheck && pool) {
         if (rlAt != null) {
           return {targetAt: rlAt, label: t("colab.cd_lbl_rl"), text: colabGrabCountdownText(t("colab.cd_lbl_rl"), rlAt, now, "rl"), kind: "rl"};
@@ -1422,7 +1457,10 @@ function colabGrabNextInfo(gp, now, pool = null) {
           return {targetAt: null, label: t("colab.gnext_cap_lbl"), text: t("colab.gnext_cap_txt"), kind: "cap"};
         }
         if (minTaskReady > now) {
-          return {targetAt: minTaskReady, label: t("colab.cd_lbl_retry"), text: colabGrabCountdownText(t("colab.cd_lbl_retry"), minTaskReady, now, "wait"), kind: "wait"};
+          const isTier = allCool && maxCool != null && minTaskReady <= maxCool + 1 && minCoolDriven;
+          const lbl = isTier ? t("colab.cd_lbl_tier_cool") : t("colab.cd_lbl_retry");
+          const kind = isTier ? "tier" : "wait";
+          return {targetAt: minTaskReady, label: lbl, text: colabGrabCountdownText(lbl, minTaskReady, now, kind), kind};
         }
         return null;
       }
@@ -1434,6 +1472,15 @@ function colabGrabNextInfo(gp, now, pool = null) {
           label: t("colab.cd_lbl_rl"),
           text: colabGrabCountdownText(t("colab.cd_lbl_rl"), targetAt, now, "rl"),
           kind: "rl",
+        };
+      }
+      const isTier = rlAt == null && ((targetAt > nextCheckReady && minCoolDriven) || (allCool && maxCool != null && targetAt <= maxCool + 1 && minCoolDriven));
+      if (isTier) {
+        return {
+          targetAt,
+          label: t("colab.cd_lbl_tier_cool"),
+          text: colabGrabCountdownText(t("colab.cd_lbl_tier_cool"), targetAt, now, "tier"),
+          kind: "tier",
         };
       }
       return {
@@ -1458,7 +1505,7 @@ function colabGrabNextInfo(gp, now, pool = null) {
       targetAt,
       label: t("colab.cd_lbl_tier_cool"),
       text: colabGrabCountdownText(t("colab.cd_lbl_tier_cool"), targetAt, now, "tier"),
-      kind: "wait",
+      kind: "tier",
     };
   }
   return null;
@@ -2780,7 +2827,7 @@ function colabQueueSec(p, hostsById) {
   const launchingN = items.filter(x => x.status === "launching").length;
   const cntTxt = launchingN ? t("colab.q_cnt_launch", {total, launch: launchingN}) : t("colab.q_cnt", {total});
   return `<div class="pq-sec">
-    <div class="pq-hd"><span class="sub" style="margin:0">${esc(t("colab.q_title"))}</span>${helpTip("colab_queue_grab")}<span class="badge b-mute pq-cnt num">${esc(cntTxt)}</span></div>
+    <div class="pq-hd"><span class="sub" style="margin:0">${esc(t("colab.q_title"))}</span>${helpTip("colab_queue")}<span class="badge b-mute pq-cnt num">${esc(cntTxt)}</span></div>
     ${waitingTable(qRows, false, {fold: true, limit: 5, keyPrefix: "cpq:" + p.pool_id, flat: true, poolRank: true, waitMeta: qMeta, colabActions: true})}
   </div>`;
 }
@@ -3874,11 +3921,29 @@ function colabGrabProgressSec(p, now) {
     : gp.has_reconcile_block ? t("colab.supply_reconciling_badge")
     : inRateLimit ? t("colab.cd_lbl_rl")
     : (hasSessionCap ? t("colab.grab_rsn_session_cap") : t("colab.gp_badge_active", {n: gp.tasks.length || 1}));
-  const targetTxt = colabGrabTargetsText(gp.targets);
+  const poolEffTxt = colabGrabTargetsText(_colabEffectiveTargets(gp.targets, gp.ineligible_tiers));
+  const activeTasks = Array.isArray(gp.tasks) ? gp.tasks : [];
+  let headTargetTxt = t("colab.gp_pool_default_targets", {targets: poolEffTxt});
+  let headTargetTip = t("colab.gp_pool_default_targets_tip");
+  if (activeTasks.length) {
+    const uniqTargets = [...new Set(activeTasks.map(task => {
+      const rawT = Array.isArray(task?.targets) && task.targets.length ? task.targets : gp.targets;
+      return colabGrabTargetsText(_colabEffectiveTargets(rawT, gp.ineligible_tiers));
+    }))];
+    if (uniqTargets.length === 1) {
+      headTargetTxt = uniqTargets[0];
+      headTargetTip = uniqTargets[0] !== poolEffTxt
+        ? t("colab.gp_actual_targets_diff_tip", {pool: poolEffTxt})
+        : t("colab.gp_actual_targets_tip");
+    } else {
+      headTargetTxt = t("colab.gp_multi_targets");
+      headTargetTip = t("colab.gp_multi_targets_tip", {pool: poolEffTxt});
+    }
+  }
   // 首枪就绪也要启用秒钟，保留原文案。抢救窗与无任务的冷却不触发补读。
-  const waiting = gp.tasks.some(t => t?.status === "waiting") && p.provider_online !== false;
+  const waiting = activeTasks.some(t => t?.status === "waiting") && p.provider_online !== false;
   const timed = nextInfo?.targetAt || nextInfo?.kind === "immediate";
-  const clock = timed ? ` data-cgrab-cd="${esc(String(nextInfo.targetAt ?? 0))}" data-cgrab-lbl="${esc(nextInfo.label)}"${waiting ? " data-cgrab-wait" : ""}` : "";
+  const clock = timed ? ` data-cgrab-cd="${esc(String(nextInfo.targetAt ?? 0))}" data-cgrab-lbl="${esc(nextInfo.label)}"${nextInfo.kind ? ` data-cgrab-kind="${esc(nextInfo.kind)}"` : ""}${waiting ? " data-cgrab-wait" : ""}` : "";
   const cdHtml = nextInfo
     ? `<span class="colab-grab-cd sm${nextInfo.targetAt ? " num" : ""}"${clock}>${esc(nextInfo.text)}</span>`
     : "";
@@ -3908,7 +3973,8 @@ function colabGrabProgressSec(p, now) {
     const reasonTag = reasonMeta && task.last_reason === "session_cap"
       ? `<span class="badge ${reasonMeta.cls} tag-sm">${esc(reasonMeta.label)}</span>`
       : "";
-    const tTargets = colabGrabTargetsText(task.targets, task.matched_target);
+    const effTaskTargets = _colabEffectiveTargets(Array.isArray(task.targets) && task.targets.length ? task.targets : gp.targets, gp.ineligible_tiers);
+    const tTargets = colabGrabTargetsText(effTaskTargets, task.matched_target);
     const tryTxt = task.try_count > 0 ? t("colab.gp_try_n", {n: task.try_count}) : t("colab.gp_try_0");
     const errRaw = task.last_err || task.last_note || (reasonMeta ? reasonMeta.note : "");
     const noteTxt = colabFriendlyErr(errRaw, "");
@@ -3942,9 +4008,9 @@ function colabGrabProgressSec(p, now) {
     <div class="colab-grab-hd">
       <span class="colab-grab-ico">${icon("zap")}</span>
       <b>${esc(titleTxt)}</b>
-      ${helpTip("colab_queue_grab")}
+      ${helpTip("colab_grab_progress")}
       <span class="badge ${badgeCls} tag-sm">${esc(badgeTxt)}</span>
-      <span class="badge b-mute tag-sm" ${tip(t("colab.gp_pool_default_targets_tip"))}>${esc(t("colab.gp_pool_default_targets", {targets: targetTxt}))}</span>
+      <span class="badge b-mute tag-sm" ${tip(headTargetTip)}>${esc(headTargetTxt)}</span>
       ${roHint}
       ${cdHtml}
       <span class="sp"></span>
@@ -4877,7 +4943,7 @@ function colabWeightSec(st, p, owner, isOwner, canEditWeights) {
   }).join("");
   const roleBadge = !isOwner && canEditWeights ? `<span class="badge b-ok tag-sm">${esc(t("colab.w_admin_badge"))}</span>` : "";
   return `<section class="card" data-colab-weights="1">
-    <div class="chd wrap"><b>${esc(t("colab.w_sec_title"))}</b>${helpTip("colab_queue_grab")}<span class="badge ${anyCustom ? "b-ok" : "b-mute"}" data-cedw-badge="1">${esc(anyCustom ? t("colab.w_badge_custom") : t("colab.w_badge_equal"))}</span>${roleBadge}<span class="sp"></span>${resetBtn}</div>
+    <div class="chd wrap"><b>${esc(t("colab.w_sec_title"))}</b>${helpTip("colab_weights")}<span class="badge ${anyCustom ? "b-ok" : "b-mute"}" data-cedw-badge="1">${esc(anyCustom ? t("colab.w_badge_custom") : t("colab.w_badge_equal"))}</span>${roleBadge}<span class="sp"></span>${resetBtn}</div>
     <div class="sm mut" style="margin-bottom:8px">${esc(t("colab.w_desc"))}</div>
     <div data-colab-wbar="1">${barHtml}</div>
     <div class="colab-w-list">${listHtml}</div>
@@ -4942,7 +5008,7 @@ function colabEditCapSec(st, p, isOwner, dis, now) {
   }, now);
   if (!isOwner) {
     return `<div class="colab-cap-sec is-ro" data-colab-cap-ro="1">
-      <div class="colab-cap-hd"><b class="sm">${esc(t("colab.cap_ro_title"))}</b>${helpTip("colab_policy")}<span class="badge b-mute tag-sm num">${esc(t("colab.cap_ro_eff", {n: capInfo.effCap}))}</span></div>
+      <div class="colab-cap-hd"><b class="sm">${esc(t("colab.cap_ro_title"))}</b>${helpTip("colab_cap")}<span class="badge b-mute tag-sm num">${esc(t("colab.cap_ro_eff", {n: capInfo.effCap}))}</span></div>
       <div class="sm mut">${esc(capInfo.text)}</div>
     </div>`;
   }
@@ -4953,7 +5019,7 @@ function colabEditCapSec(st, p, isOwner, dis, now) {
       </div>`
     : "";
   return `<div class="colab-cap-sec" data-colab-cap-edit="1">
-    <div class="colab-cap-hd"><b class="sm">${esc(t("colab.cap_ro_title"))}</b>${helpTip("colab_policy")}</div>
+    <div class="colab-cap-hd"><b class="sm">${esc(t("colab.cap_ro_title"))}</b>${helpTip("colab_cap")}</div>
     <div class="colab-cap-row">
       <label class="colab-cap-in-lbl">
         <span data-colab-cap-lbl="1">${esc(t("colab.cap_lbl_auto"))}</span>
@@ -5197,7 +5263,7 @@ function colabEditDrawer(pid, section = "") {
     ${colabEditCapSec(st, p, isOwner, dis, now)}
     ${cuGuardSec}
     <details class="dfold pl-adv" data-cedfold="adv"${st.advOpen ? " open" : ""}>
-      <summary><b>${esc(t("colab.ed_adv_title"))}</b><span class="sm mut">${esc(colabAdvSummary(f))}</span></summary>
+      <summary><b>${esc(t("colab.ed_adv_title"))}</b>${helpTip("colab_policy")}<span class="sm mut">${esc(colabAdvSummary(f))}</span></summary>
       <div class="pl-adv-body colab-adv-body">
         <div class="colab-eff-targets sm"><span class="mut">${esc(t("colab.ed_targets_lbl"))}</span><b>${esc(colabGrabTargetsText(targets))}</b>
           ${isOwner ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}"${dis}>${icon("zap")}${esc(t("colab.ed_go_grab"))}</button><span class="mut">${esc(t("colab.ed_save_first"))}</span>` : ""}
@@ -5292,7 +5358,7 @@ function colabEditDrawer(pid, section = "") {
       <ol class="colab-manual-ol sm">${steps.map(s => `<li><code>${esc(s.cmd)}</code> <span class="mut">${esc(s.note)}</span></li>`).join("")}</ol>
     </div>`;
   })() : "";
-  const provSec = isOwner ? `<section class="card" data-colab-prov-sec="1"><div class="chd wrap"><b>${esc(t("colab.ed_prov_title"))}</b>${helpTip("colab_guard")}${helpTip("colab_auto_sync")}<span class="badge ${provBadgeCls}">${esc(provMeta.label)}</span>${provDriveMeta.known ? `<span class="badge b-${provDriveMeta.level} tag-sm">${esc(provDriveMeta.badge)}</span>` : ""}</div>
+  const provSec = isOwner ? `<section class="card" data-colab-prov-sec="1"><div class="chd wrap"><b>${esc(t("colab.ed_prov_title"))}</b>${helpTip("colab_guard")}<span class="badge ${provBadgeCls}">${esc(provMeta.label)}</span>${provDriveMeta.known ? `<span class="badge b-${provDriveMeta.level} tag-sm">${esc(provDriveMeta.badge)}</span>` : ""}</div>
     <div class="sm mut">${esc(t("colab.ed_prov_desc"))}</div>
     ${provDriveMeta.known ? `<div class="sm ${provDriveMeta.ready ? "mut" : "colab-exp-warn"}" style="margin-top:4px">${esc(provDriveMeta.label)}</div>` : ""}
     ${provMeta.sessionHint ? `<div class="sm mut">${esc(provMeta.sessionHint)}</div>` : ""}
@@ -6277,8 +6343,10 @@ function colabGrabDrawer(pid) {
     const acts = colabGrabActionBtns(pid, task, actCtx, "drawer");
     const noteTxt = colabFriendlyErr(task.last_err || task.last_note || task.reason || (reasonMeta ? reasonMeta.note : ""), "");
     const tryN = Math.max(Number(task.try_count || 0), Number(task.err_count || 0) + (task.attempt ? 1 : 0));
+    const drawerInelig = d?.ineligible_tiers || d?.grab?.ineligible_tiers || pSnap?.grab_progress?.ineligible_tiers;
+    const effTaskTargets = _colabEffectiveTargets(Array.isArray(task.targets) && task.targets.length ? task.targets : (d?.targets || pSnap?.grab_progress?.targets), drawerInelig);
     const metaBits = [
-      colabGrabTargetsText(task.targets || d?.targets, task.matched_target),
+      colabGrabTargetsText(effTaskTargets, task.matched_target),
       tryN > 0 ? t("colab.gp_try_n", {n: tryN}) : t("colab.gd_try_none"),
       task.next_retry_at && Number(task.next_retry_at) > now ? t("colab.gp_next_retry", {ts: tsHM(Number(task.next_retry_at))}) : "",
     ].filter(Boolean).join(" · ");
