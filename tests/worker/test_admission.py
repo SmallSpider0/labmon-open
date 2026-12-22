@@ -1181,7 +1181,8 @@ class AdmissionUnitTest(UnitBase, MediumTest):
         left = self.m.admit(reqs, set(), self.m.POLICY, {}, now, _place_sim)
         self.assertEqual(placed, ["exp_light_s1", "exp_light_s2", "exp_light_s3"])
         self.assertEqual(left, [])
-        # 2. forecast 推演与 admit 一致：3 行轻变体均在 now 时刻并发排上
+        # 用已达到三路并行的补位窗口单独验证内存估计。
+        w.par_hi[qs[0]["key"]] = (3, now)
         w.forecast(qs, reqs, {}, now, self.m.POLICY)
         lanes = w.plan["lanes"]
         self.assertEqual(len(lanes), 1)
@@ -1304,7 +1305,8 @@ class AdmissionUnitTest(UnitBase, MediumTest):
                 placed.append((r["name"], cs[0]["i"]))
                 snap["jobs"].append(self.m.acct_job(x, cs, now, now + 1200, snap["cpu_cap"], self.m.snap_ngpus(snap)))
         self.assertEqual(len(placed), 2)
-        # 4. forecast 推演与真放行零分叉：heavy_s0/s1 在 now 并发，heavy_s2 排到之后
+        # 已达到三路并行，补位只受当前资源限制。
+        w.par_hi[q1["key"]] = (3, now)
         w.forecast([q1], heavy_reqs, {}, now, self.m.POLICY)
         lane = next(ln for ln in w.plan["lanes"] if ln.get("root") == q1["root"])
         t0s = {j["name"]: j["t0"] for j in lane["jobs"]}
@@ -1546,6 +1548,7 @@ class AdmissionUnitTest(UnitBase, MediumTest):
         left3 = _run_admit(reqs3, snap3, placed3)
         self.assertEqual(placed3, ["train_s10", "train_s11", "train_s12"])
         self.assertEqual(left3, [])
+        w.par_hi[qs[0]["key"]] = (3, now)
         w.forecast(qs, reqs3, {}, now, self.m.POLICY)
         self.assertEqual([(j["name"], j["t0"]) for j in w.plan["lanes"][0]["jobs"]],
                          [("train_s10", round(now)), ("train_s11", round(now)), ("train_s12", round(now))])
