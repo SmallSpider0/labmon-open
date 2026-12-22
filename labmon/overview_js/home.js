@@ -14,21 +14,58 @@ const logSince = (f, j) => (j && typeof j.since === "number" && j.since > 0)
   : f.since ? (+f.since || 0)
   : f.days ? Math.max(0, Math.floor(Date.now() / 60000) * 60 - (+f.days || 0) * 86400)
   : 0;
-let LOG = null, LGQ = null, LGT = null; // LOG：当前筛选取到的记录 {key, rows, cats, views, view, since, catsAt, more, busy, gen, err, stale}；LGQ：搜索框里的字；LGT：停手再筛的计时
+let LOG = null, LGQ = null, LGT = null; // LOG：当前筛选取到的记录 {key, rows, cats, views, view, since, catsAt, more, busy, catsBusy, reqSeq, catsSeq, gen, repSig, err, stale}；LGQ：搜索框里的字；LGT：停手再筛的计时
 const rowKey = e => e.nid
   ? `${e.t}|${e.kind}|${e.nid}`
   : `${e.t}|${e.kind}|${e.host || ""}|${e.to || ""}|${e.category || ""}|${e.result || ""}|${e.code || ""}|${e.msg}|${e.detail || ""}|${e.reason || e.error || ""}`;
 const logHref = f => { const q = new URLSearchParams(Object.entries(f).filter(([, v]) => v)).toString(); return "#/log" + (q ? "?" + q : ""); };
+async function logLoadCats(f, L, force) {   // 独立异步刷新角标计数（#1577）：递增序号防竞态覆盖，失败或取消绝不阻塞/覆盖已渲染的列表
+  const q = {};
+  for (const k of ["view", "cat", "host", "who", "q", "days", "since"]) {
+    if (f[k]) q[k] = f[k];
+  }
+  q.cats_only = 1;
+  const qs = new URLSearchParams(q).toString();
+  if (force) etagClear("logc:" + qs);
+  const seq = (L.catsSeq = (L.catsSeq || 0) + 1);
+  L.catsBusy = true;
+  let changed = false;
+  try {
+    const res = await etagFetch("records.json?" + qs, "logc:" + qs, {retry: true});
+    if (LOG !== L || seq !== L.catsSeq) return;
+    if (res.notModified) {
+      L.catsAt = Date.now();
+    } else {
+      const j = res.body || {};
+      if (j.cats) L.cats = j.cats;
+      if (j.views) L.views = j.views;
+      L.catsAt = Date.now();
+      changed = true;
+    }
+  } catch {
+    // 角标刷新失败不阻塞或覆盖已渲染的列表
+  } finally {
+    if (LOG === L && seq === L.catsSeq) L.catsBusy = false;
+  }
+  if (!changed || LOG !== L || seq !== L.catsSeq) return;
+  if (document.activeElement?.id === "lgq") { FFOCUS = "lgq"; render("keep"); }
+  else render(false);
+}
 async function logLoad(f, mode) {      // mode：空是换了筛选，"new" 是采集了新的一轮（新的接在前面；pending 视图全量替换以移除外部已处置条目），"old" 是加载更早
   const L = LOG, q = {...f, limit: LOGN}, replace = !mode || (mode === "new" && logPending(f));
   if (mode === "old") q.before = L.rows.at(-1).t + 1;          // 同一秒的可能跨页：含上这一秒、去重
-  else if (mode !== "new" || !L.cats || (Date.now() - (L.catsAt || 0) >= LOG_CATS_TTL_MS)) q.cats = 1;  // 换筛选或每 60s 限频刷新计数，避免每 15s 全扫（#519）
+  const hasCats = !!(L.cats || L.views);
+  const wantCats = !mode || (mode === "new" && !L.catsBusy && (!hasCats || (Date.now() - (L.catsAt || 0) >= LOG_CATS_TTL_MS)));  // 换筛选或每 60s 限频异步刷新计数（#519、#1577）
   const qs = new URLSearchParams(q).toString();
   if (!mode) etagClear("log:" + qs);                           // 换筛选时 L.rows 仍是旧筛选的淡显数据，清旧 ETag 确保 A→B→A 不因 304 误留 B 的列表
+  const seq = (L.reqSeq = (L.reqSeq || 0) + 1);
   L.busy = true; L.gen = D.generated; L.repSig = logRepSig();
+  const listReq = etagFetch("records.json?" + qs, "log:" + qs, {retry: true});
+  if (wantCats) void logLoadCats(f, L, !mode || !hasCats);     // 与列表并发但不阻塞列表：首开/筛选先秒出列表，角标随后单独补齐
   let unchanged = false;
   try {
-    const res = await etagFetch("records.json?" + qs, "log:" + qs, {retry: true});
+    const res = await listReq;
+    if (LOG !== L || seq !== L.reqSeq) return;
     if (res.notModified) {
       const minT = logSince(f);
       if (minT && L.rows?.some(e => e.t < minT)) {
@@ -37,7 +74,6 @@ async function logLoad(f, mode) {      // mode：空是换了筛选，"new" 是�
       } else {
         unchanged = true;
       }
-      if (q.cats) L.catsAt = Date.now();
       L.err = null;
     } else {
       const j = res.body, minT = logSince(f, j), seen = new Set();
@@ -50,9 +86,14 @@ async function logLoad(f, mode) {      // mode：空是换了筛选，"new" 是�
       if (j.views) L.views = j.views;
       L.err = null;
     }
-  } catch (e) { L.err = t("member.home_log_load_err", {msg: e.message || e}); L.rows ||= []; }
-  L.busy = L.stale = false;
-  if (LOG !== L || unchanged) return;
+  } catch (e) {
+    if (LOG !== L || seq !== L.reqSeq) return;
+    L.err = t("member.home_log_load_err", {msg: e.message || e});
+    L.rows ||= [];
+  } finally {
+    if (LOG === L && seq === L.reqSeq) L.busy = L.stale = false;
+  }
+  if (LOG !== L || seq !== L.reqSeq || unchanged) return;
   if (document.activeElement?.id === "lgq") { FFOCUS = "lgq"; render("keep"); }     // 正在搜索框里打字：照样重画，光标放回去
   else render(false);
 }
@@ -139,15 +180,21 @@ function logPage(f) {
   const key = new URLSearchParams(f).toString(), isNotify = f.cat === "notify", effView = logEffView(f), isReport = logIsReport(f);
   const hasPending = logPending(f), pendingOn = isReport && hasPending;
   const needRefresh = LOG && (LOG.gen !== D.generated || ((isReport || hasPending) && LOG.repSig !== undefined && LOG.repSig !== logRepSig()));
-  if (LOG?.key !== key) { LOG = {key, rows: LOG?.rows || null, cats: LOG?.cats, views: LOG?.views, stale: !!LOG?.rows}; logLoad(f); }    // 换筛选时先淡显旧的，不闪「读取中」
+  if (LOG?.key !== key) { LOG = {key, rows: LOG?.rows || null, stale: !!LOG?.rows}; logLoad(f); }    // 换筛选时先淡显旧列表，不沿用旧计数以免错显
   else if (needRefresh && !LOG.busy) logLoad(f, "new");
   const L = LOG, F = D.fleet;
   const chip = (k, ico, text) => `<button class="lgchip" data-lg="rm" data-k="${k}" aria-label="${esc(t("member.home_log_rm_filter", {text}))}">${icon(ico)}${esc(text)}${icon("x")}</button>`;
   const sinceChip = f.since && chip("since", "clock", +f.since > 0 ? t("member.home_log_since_from", {ts: ts(+f.since)}) : `since=${f.since}`);
-  const hosts = [...D.hosts.map(h => [h.id, h.label]), ...(F ? [...F.mine, ...F.servers].map(x => [x.id, x.holder ? `${x.holder} ${x.id}` : x.id]) : [])]
-    .filter(([id], k, a) => a.findIndex(x => x[0] === id) === k).sort((a, b) => byName(a[0], b[0]));
-  if (f.host && !hosts.some(x => x[0] === f.host)) hosts.push([f.host, f.host]);         // 已不在清单里的服务器
-  const hostLabel = id => hosts.find(x => x[0] === id)?.[1] || id;
+  const hostMap = new Map();
+  for (const h of D.hosts) if (h && !hostMap.has(h.id)) hostMap.set(h.id, h.label);
+  if (F) {
+    for (const x of [...(F.mine || []), ...(F.servers || [])]) {
+      if (x && !hostMap.has(x.id)) hostMap.set(x.id, x.holder ? `${x.holder} ${x.id}` : x.id);
+    }
+  }
+  const hosts = [...hostMap.entries()].sort((a, b) => byName(a[0], b[0]));
+  if (f.host && !hostMap.has(f.host)) hosts.push([f.host, f.host]);                      // 已不在清单里的服务器
+  const hostLabel = id => hostMap.get(id) || id;
   const catList = (D.event_cats || []).filter(([k]) => !L.cats || (L.cats[k] || 0) > 0 || k === f.cat);
   const catLabel = k => eventCatLabel(k);
   const catMenu = filterMenu({

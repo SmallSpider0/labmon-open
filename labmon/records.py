@@ -746,10 +746,11 @@ def events_sig() -> DB.CacheSignature:
 
 
 class _CatAcc:
-    """一组筛选条件（host、who、since、看的人读哪几个字段）下记录分类计数的增量累加（#639）：
-    按表、按 UTC 日存 [这一天过了 SQL 预筛的行数, {投影: 条数}]，投影是看的人筛选要读的那几个字段（JSON 串）；
-    total 是各天之和，proj 是投影解出来的字典。新行（id 比上次大）逐条加进它那天；某天的行数和库里对不上（保留期删了旧行等）就重算那一天。"""
-    __slots__ = ("ident", "upto", "days", "total", "proj")
+    """一组筛选条件（host、who、看的人读哪几个字段）下记录分类计数的增量累加（#639、#1577）：
+    按表、按完整 UTC 日存 [这一天过了 SQL 预筛的行数, {投影: 条数}]，投影是看的人筛选要读的那几个字段（JSON 串）；
+    total 是已加载各天之和，proj 是投影解出来的字典，full 标记该表是否已按 since=0 完整装填过全部 UTC 日。
+    新行（id 比上次大）在已加载或全量装填时逐条加进它那天；某天的行数和库里对不上（保留期删了旧行等）就重算那一天。"""
+    __slots__ = ("ident", "upto", "days", "total", "proj", "full")
 
     def __init__(self, ident: DB.DbIdent | None) -> None:
         self.ident = ident
@@ -757,6 +758,7 @@ class _CatAcc:
         self.days: dict[str, dict[int, list]] = {}
         self.total: dict[str, int] = {}
         self.proj: dict[str, _Event] = {}
+        self.full: dict[str, bool] = {}
 
     def add(self, sigs: Counter[str], sign: int) -> None:
         for sig, n in sigs.items():
@@ -775,15 +777,43 @@ _CAT_LOCK = threading.Lock()
 
 def _cat_counts(host: str | None, who: str | None, name: re.Pattern[str] | str | None, since: float, see: _ProjectedFilter | None,
                 view: str | None = None) -> tuple[Counter[str], Counter[str]]:
-    """records(out_cats=… / out_views=…) 不带 q 时的分类与主视图增量计数（#639、#939）：
+    """records(out_cats=… / out_views=…) 不带 q 时的分类与主视图增量计数（#639、#939、#1577）：
     结果与逐行扫一遍完全相同，且分类与主视图计数共用同一可见性函数 see(e)，严禁泄露不可见主机或项目条数。
+    滑动窗口 days=1/7/30 与 since=0 共享同一套按 (host, who, see.fields) 索引的完整 UTC 日桶缓存：
+    完整 UTC 日直接从日桶累加，仅对 since 落入的那一个边界半天按精确时间范围在锁外补算，避免每分钟冷扫并挤爆 LRU。
     返回 (cats_counter, views_counter)：cats 按当前 view 统计各分类条数，views 统计各主视图总条数。"""
     keys = tuple(dict.fromkeys(("kind", *see.fields))) if see is not None else ("kind",)
-    akey = (host, who, since, keys)
+    akey = (host, who, keys)
+    bd = int(since // 86400) if since > 0 else 0
+    exact_day = since <= 0 or since == bd * 86400
+    full_min = bd if exact_day else (bd + 1)
     out_c: Counter[str] = Counter()
     out_v: Counter[str] = Counter()
+
+    def _row_sig(stem: str | None, e: _Event | None, proj_map: dict[str, _Event]) -> str | None:
+        if e is None or (who and e.get("who") != who and (e.get("who") or not cast(Pattern[str], name).search(e.get("msg") or ""))):
+            return None
+        ev = e if (stem is None or e.get("host") == stem) else {**e, "host": stem}
+        pv = [ev.get(k) for k in keys]
+        sig = json.dumps(pv, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        if sig not in proj_map:
+            proj_map[sig] = {k: v for k, v in zip(keys, pv) if v is not None}
+        return sig
+
+    def _tally_counts(sig_counts: dict[str, int], proj_map: dict[str, _Event]) -> None:
+        for sig, n in sig_counts.items():
+            e = proj_map[sig]
+            if see is None or see(e):
+                k = e.get("kind")
+                for v in RECORD_VIEWS:
+                    if view_matches(k, v):
+                        out_v[v] += n
+                if view_matches(k, view):
+                    out_c[cat_of(k)] += n
+
+    partial_jobs: list[tuple[str, int]] = []
     with _CAT_LOCK:                                       # 取库里各天行数与更新累加在同一把锁里：两个请求不会拿新旧两份快照交叉改同一份累加
-        ident, tabs = DB.record_days(since=since, host=host, who=who)
+        ident, tabs = DB.record_days(since=0.0, host=host, who=who)
         acc = _CAT_ACC.pop(akey, None)
         if acc is None or acc.ident != ident:
             acc = _CatAcc(ident)
@@ -791,34 +821,45 @@ def _cat_counts(host: str | None, who: str | None, name: re.Pattern[str] | str |
         while len(_CAT_ACC) > _CAT_ACC_MAX:
             _CAT_ACC.pop(next(iter(_CAT_ACC)))
 
-        def scan(table: str, **kw: typing.Unpack[_ScanRange]) -> dict[int, list]:
+        def scan(table: str, *, keep_days: set[int] | None = None, **kw: typing.Unpack[_ScanRange]) -> dict[int, list]:
             got: dict[int, list] = {}
-            for d, stem, e in DB.record_rows(table, since=since, host=host, who=who, **kw):
+            for d, stem, e in DB.record_rows(table, since=0.0, host=host, who=who, **kw):
+                if keep_days is not None and d not in keep_days:
+                    continue
                 b = got.setdefault(d, [0, Counter()])
                 b[0] += 1
-                if e is None or (who and e.get("who") != who and (e.get("who") or not cast(Pattern[str], name).search(e.get("msg") or ""))):
-                    continue
-                ev = e if (stem is None or e.get("host") == stem) else {**e, "host": stem}
-                pv = [ev.get(k) for k in keys]
-                sig = json.dumps(pv, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-                if sig not in acc.proj:
-                    acc.proj[sig] = {k: v for k, v in zip(keys, pv) if v is not None}
-                b[1][sig] += 1
+                sig = _row_sig(stem, e, acc.proj)
+                if sig is not None:
+                    b[1][sig] += 1
             return got
 
         for table, (top, day_n) in tabs.items():
             days = acc.days.setdefault(table, {})
             last = acc.upto.get(table, 0)
-            if top > last:
-                for d, (n, sigs) in scan(table, after=last, upto=top).items():
-                    b = days.setdefault(d, [0, Counter()])
-                    b[0] += n
-                    b[1].update(sigs)
-                    acc.add(sigs, 1)
+            is_full = acc.full.get(table, False)
+            if last == 0 and since <= 0:
+                if top > 0:
+                    for d, (n, sigs) in scan(table, after=0, upto=top).items():
+                        b = days.setdefault(d, [0, Counter()])
+                        b[0] += n
+                        b[1].update(sigs)
+                        acc.add(sigs, 1)
+                acc.upto[table] = top
+                acc.full[table] = True
+            elif top > last:
+                if last > 0 and (is_full or days):
+                    keep = None if is_full else set(days)
+                    for d, (n, sigs) in scan(table, keep_days=keep, after=last, upto=top).items():
+                        b = days.setdefault(d, [0, Counter()])
+                        b[0] += n
+                        b[1].update(sigs)
+                        acc.add(sigs, 1)
                 acc.upto[table] = top
             for d in [d for d in days if d not in day_n]:
                 acc.add(days.pop(d)[1], -1)
             for d, n in day_n.items():
+                if d < full_min:
+                    continue
                 b = days.get(d)
                 if b is not None and b[0] == n:
                     continue
@@ -827,15 +868,30 @@ def _cat_counts(host: str | None, who: str | None, name: re.Pattern[str] | str |
                 nb = scan(table, after=0, upto=top, day=d).get(d) or [0, Counter()]
                 days[d] = nb
                 acc.add(nb[1], 1)
-        for sig, n in acc.total.items():
-            e = acc.proj[sig]
-            if see is None or see(e):
-                k = e.get("kind")
-                for v in RECORD_VIEWS:
-                    if view_matches(k, v):
-                        out_v[v] += n
-                if view_matches(k, view):
-                    out_c[cat_of(k)] += n
+            if since <= 0:
+                acc.full[table] = True
+            elif not exact_day and bd in day_n and top > 0:
+                partial_jobs.append((table, top))
+        if since <= 0:
+            _tally_counts(acc.total, acc.proj)
+        else:
+            full_sigs: Counter[str] = Counter()
+            for table, (_, day_n) in tabs.items():
+                days = acc.days.get(table) or {}
+                for d in day_n:
+                    if d >= full_min and d in days:
+                        full_sigs.update(days[d][1])
+            _tally_counts(full_sigs, acc.proj)
+    if partial_jobs:
+        partial_sigs: Counter[str] = Counter()
+        partial_proj: dict[str, _Event] = {}
+        for table, top in partial_jobs:
+            for _, stem, e in DB.record_rows(table, since=since, host=host, who=who, after=0, upto=top, day=bd):
+                sig = _row_sig(stem, e, partial_proj)
+                if sig is not None:
+                    partial_sigs[sig] += 1
+        if partial_sigs:
+            _tally_counts(partial_sigs, partial_proj)
     return out_c, out_v
 
 
@@ -843,7 +899,7 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
             since: float = 0, before: float | None = None, limit: int | None = None, see: _See | None = None,
             out_cats: Counter[str] | None = None, *, to: str | None = None, ncat: str | None = None,
             nres: str | None = None, view: str | None = None, out_views: Counter[str] | None = None,
-            pending: bool = False) -> list[_Event]:
+            pending: bool = False, cats_only: bool = False) -> list[_Event]:
     """记录：SQLite events 表与各主机 worker 的 hostlog 表（补上 host）按时间严格倒序流式归并，新的在前。
     host 按 host 或 hosts；who 按 who，老记录没有 who 的按正文里有没有这个名字；cat 见 EVENT_CATS；
     view 见 RECORD_VIEWS（None/all 查全部原始记录；key 排除高频 wait 噪音；alerts 仅 bad/warn；ops 仅运维与变更；report 仅问题报告，#939/#1186）；
@@ -895,7 +951,9 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
             out_views.update(v_cnt)
             out_views = None
         need_facets = False
-    include_hl = not ((cat in ("report", "notify") or pending) and not need_facets)
+    if cats_only and not need_facets:
+        return []
+    include_hl = not ((view == "report" or cat in ("report", "notify") or pending) and not need_facets)
     stream = DB.iter_records_merged(
         since=since,
         before=before if not need_facets else None,
@@ -937,6 +995,8 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
                             out_views[v] += 1
                 if out_cats is not None and view_matches(ev_kind, view):
                     out_cats[ev_cat] += 1
+                if cats_only:
+                    continue
                 if before is not None and et >= before:
                     continue
                 if view and not view_matches(ev_kind, view):

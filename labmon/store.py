@@ -2346,12 +2346,13 @@ def _rec_from(table: str, *, since: float, before: float | None = None, host: st
               cat: str | None = None, view: str | None = None, who: str | None = None,
               to: str | None = None) -> _RecordQuery | None:
     """记录两张表（events、hostlog，别名 e）按条件取行的 FROM … WHERE … 与参数（iter_records_merged 与分类计数 record_days / record_rows 共用）：
-    时刻 > 0 且 >= since、< before；host 对 events 经 event_hosts 认 host 与 hosts；cat / view 按当前 EVENT_KINDS 译成 kind 条件；
+    时刻 > 0 且 >= since、< before；host 对 events 经 event_hosts 认 host 与 hosts（并用 eh.t 对齐覆盖索引）；cat / view 按当前 EVENT_KINDS 译成 kind 条件；
     who 只预筛（带 who 的只留这个人，不带的留给调用方按正文认）；to 对 events 按 to_user 索引预筛。events 上当前无匹配 kind 时返回 None。"""
-    clauses = ["e.t > 0", "e.t >= ?"]
+    t_col = "eh.t" if (table == "events" and host) else "e.t"
+    clauses = [f"{t_col} > 0", f"{t_col} >= ?"]
     params: list[str | float] = [since]
     if before is not None:
-        clauses.append("e.t < ?")
+        clauses.append(f"{t_col} < ?")
         params.append(before)
     if cat:
         cat_sql, cat_params, possible = _cat_kind_filter(cat, "e.kind")
@@ -2412,7 +2413,11 @@ def iter_records_merged(
     ev = _rec_from("events", since=since, before=before, host=host, cat=cat, view=view, who=who, to=to)
     if ev is None:
         return
-    ev_sql = f"SELECT e.t, e.id, e.payload {ev[0]} ORDER BY e.t DESC, e.id DESC"
+    ev_sql = (
+        f"SELECT eh.t, eh.event_id, e.payload {ev[0]} ORDER BY eh.t DESC, eh.event_id DESC"
+        if host else
+        f"SELECT e.t, e.id, e.payload {ev[0]} ORDER BY e.t DESC, e.id DESC"
+    )
     ev_params = ev[1]
     hl_sql = ""
     hl_params: list[str | float] = []
@@ -2521,11 +2526,14 @@ def record_rows(table: str, *, since: float = 0.0, host: str | None = None, who:
     if not _readable_db(path):
         return []
     fw, params = _rec_from(table, since=since, host=host, who=who)
-    fw += " AND e.id > ? AND e.id <= ?"
-    params = [*params, after, upto]
     if day is not None:
-        fw += f" AND e.t >= ? AND e.t < ? AND {_DAY_SQL} = ?"
-        params += [day * 86400 - 1, (day + 1) * 86400 + 1, day]
+        t_col = "eh.t" if (table == "events" and host) else "e.t"
+        # 一元 + 禁选 rowid 主键区间扫，确保按单日扫描命中时间索引（idx_events_t / idx_hostlog_t / idx_hostlog_host_t / idx_event_hosts_host_t）
+        fw += f" AND +e.id > ? AND +e.id <= ? AND {t_col} >= ? AND {t_col} < ? AND {_DAY_SQL} = ?"
+        params = [*params, after, upto, day * 86400 - 1, (day + 1) * 86400 + 1, day]
+    else:
+        fw += " AND e.id > ? AND e.id <= ?"
+        params = [*params, after, upto]
     stem = "e.host" if table == "hostlog" else "NULL"
     with _read_conn(path) as conn:
         rows = conn.execute(f"SELECT {_DAY_SQL}, {stem}, e.payload {fw}", params).fetchall()

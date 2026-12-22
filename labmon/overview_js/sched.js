@@ -3605,18 +3605,47 @@ function recGroup(rows) {
   }
   return out;
 }
+let _REC_IDX = null;
+function _recIdx() {
+  const hs = D.hosts || [], fl = D.fleet || null, gen = D.generated;
+  const hLen = hs.length, sLen = fl?.servers?.length || 0, mLen = fl?.mine?.length || 0;
+  if (_REC_IDX && _REC_IDX.gen === gen && _REC_IDX.hosts === hs && _REC_IDX.fleet === fl
+      && _REC_IDX.hLen === hLen && _REC_IDX.sLen === sLen && _REC_IDX.mLen === mLen) return _REC_IDX;
+  const hostMap = new Map(), fleetMap = new Map(), srvIds = new Set();
+  for (const h of hs) if (h && !hostMap.has(h.id)) hostMap.set(h.id, h);
+  if (fl) {
+    for (const s of (fl.servers || [])) {
+      if (!s) continue;
+      srvIds.add(s.id);
+      if (!fleetMap.has(s.id)) fleetMap.set(s.id, s);
+    }
+    for (const m of (fl.mine || [])) {
+      if (m && !fleetMap.has(m.id)) fleetMap.set(m.id, m);
+    }
+  }
+  _REC_IDX = {gen, hosts: hs, fleet: fl, hLen, sLen, mLen, hostMap, fleetMap, srvIds, reMap: new Map()};
+  return _REC_IDX;
+}
 // 这条记录说的是哪台：组内服务器取当时的使用人（who），自用主机取标签
 function recName(id, e) {
-  const h = D.hosts.find(x => x.id === id), x = D.fleet && [...D.fleet.servers, ...D.fleet.mine].find(v => v.id === id);
+  const idx = _recIdx(), h = idx.hostMap.get(id), x = idx.fleetMap.get(id);
   return h ? h.label : x ? (e?.who || x.holder) : id;
 }
 // 正文：只说一台的，去掉正文开头重复的「名字（id）」（记录页前面有它的小签，主机页、抽屉里本来就是它）
 function recText(e) {
   const hs = hostsOf(e);
   if (hs.length !== 1) return e.msg;
-  const x = D.fleet && [...D.fleet.servers, ...D.fleet.mine].find(v => v.id === hs[0]), h = D.hosts.find(v => v.id === hs[0]);
-  const ns = [hs[0], e.who, x?.holder, h?.label].filter(Boolean).map(n => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const t = e.msg.replace(new RegExp(`^(?:${ns.join("|")})(?:（[^）]*）)?\\s*`), "");
+  const idx = _recIdx(), x = idx.fleetMap.get(hs[0]), h = idx.hostMap.get(hs[0]);
+  const ns = [hs[0], e.who, x?.holder, h?.label].filter(Boolean);
+  if (!ns.length) return e.msg;
+  const rk = ns.join("\0");
+  let re = idx.reMap.get(rk);
+  if (!re) {
+    const escNs = ns.map(n => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    re = new RegExp(`^(?:${escNs.join("|")})(?:（[^）]*）)?\\s*`);
+    if (idx.reMap.size < 256) idx.reMap.set(rk, re);
+  }
+  const t = e.msg.replace(re, "");
   return t || e.msg;
 }
 // 点一行去哪：在用主机打开主机详情抽屉，未登记的组内服务器开平台服务器抽屉，保活守护的设置开守护抽屉，人员的改动开这人的抽屉；已经在那儿了就不链（recDest 是不看当前地址的去处）
@@ -3624,8 +3653,10 @@ const recTarget = e => { const h = recDest(e); return h && h !== location.hash ?
 function recDest(e) {
   const hs = hostsOf(e), id = hs[0];
   let h = null;
-  if (hs.length === 1) h = D.hosts.some(x => x.id === id) ? DH.host(id) : D.fleet?.servers.some(x => x.id === id) ? DH.srv(id) : null;
-  else if (!hs.length) h = evk(e.kind)[2] === "keepalive" || /保活守护/.test(e.msg) ? DH.auto() : e.who && fops().people?.[e.who] ? DH.person(e.who)
+  if (hs.length === 1) {
+    const idx = _recIdx();
+    h = idx.hostMap.has(id) ? DH.host(id) : idx.srvIds.has(id) ? DH.srv(id) : null;
+  } else if (!hs.length) h = evk(e.kind)[2] === "keepalive" || /保活守护/.test(e.msg) ? DH.auto() : e.who && fops().people?.[e.who] ? DH.person(e.who)
     : visibleProject(e.project) ? "#/p/" + encodeURIComponent(e.project) : null;
   return h;
 }

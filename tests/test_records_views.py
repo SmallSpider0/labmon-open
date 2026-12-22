@@ -58,7 +58,10 @@ class RecordsViewUnitTest(SmallTest):
         """全部已登记 kind 与未知 kind 在 view_matches 与 SQL _view_kind_filter 下语义完全一致。"""
         all_kinds = [*RC.EVENT_KINDS.keys(), "future_unknown_kind"]
         t0 = 1760000000
-        DB.keep_hostlog("h1", [{"t": t0 + i, "kind": k, "msg": f"m-{k}"} for i, k in enumerate(all_kinds)], keep_s=RC.EVENT_KEEP_S, t=t0 + 1000)
+        # report / notify 只落在 events 表（无 out_cats 时会跳过 hostlog），其余 kind 照常写 hostlog 验证 SQL 下推等价
+        ev_only = {"report", *RC.NOTIFY_KINDS}
+        RC.log_events([{"kind": k, "msg": f"m-{k}"} for k in all_kinds if k in ev_only], t=t0)
+        DB.keep_hostlog("h1", [{"t": t0 + i, "kind": k, "msg": f"m-{k}"} for i, k in enumerate(all_kinds) if k not in ev_only], keep_s=RC.EVENT_KEEP_S, t=t0 + 1000)
         for v in RC.RECORD_VIEWS:
             expected = {k for k in all_kinds if RC.view_matches(k, v)}
             got = {e["kind"] for e in RC.records(view=v)}
@@ -96,6 +99,73 @@ class RecordsViewUnitTest(SmallTest):
         # CLI project_rows 默认不丢失原始记录
         cli_rows = RC.project_rows("p1", ["h1"])
         self.assertEqual(len([e for e in cli_rows if e["kind"] == "wait"]), 60)
+
+    def test_sliding_window_reuses_day_buckets_without_evicting_lru(self):
+        """#1577：days 滑动窗口复用共享 UTC 日桶缓存，边界半天精确一致且连续多分钟不挤出 since=0。"""
+        base = 20_300 * 86400.0
+        for d in range(-4, 1):
+            t_d = base + d * 86400
+            RC.log_events([{"kind": "config", "host": "h1", "msg": f"ev-{d}"}], t=t_d + 100)
+            DB.keep_hostlog("h1", [
+                {"t": t_d + 100, "kind": "wait", "project": "p1", "msg": f"hl-early-{d}"},
+                {"t": t_d + 43200, "kind": "dep", "project": "p1", "msg": f"hl-mid-{d}"},
+                {"t": t_d + 86399.5, "kind": "gate", "project": "p1", "msg": f"hl-late-{d}"},
+            ], keep_s=RC.EVENT_KEEP_S, t=base + 2 * 86400)
+        # 1) 冷启动先查边界半天再查整点与 since=0，结果与逐行全扫严格一致
+        for s in (base - 43200, base - 43200 + 1, base - 86400, 0.0):
+            c_fast, v_fast, c_slow, v_slow = Counter(), Counter(), Counter(), Counter()
+            RC.records(since=s, view="key", out_cats=c_fast, out_views=v_fast)
+            RC.records(since=s, view="key", out_cats=c_slow, out_views=v_slow, see=lambda e: True)
+            self.assertEqual((c_fast, v_fast), (c_slow, v_slow), f"since={s}")
+        self.assertEqual(len(RC._CAT_ACC), 1)
+        # 2) 连续 12 分钟变化 since（超出 _CAT_ACC_MAX=8）仍只占 1 个 key，不挤出 since=0
+        acc_ref = next(iter(RC._CAT_ACC.values()))
+        for m in range(12):
+            s = base - 86400 + m * 60 + 123
+            c_fast, v_fast, c_slow, v_slow = Counter(), Counter(), Counter(), Counter()
+            RC.records(since=s, view="all", out_cats=c_fast, out_views=v_fast)
+            RC.records(since=s, view="all", out_cats=c_slow, out_views=v_slow, see=lambda e: True)
+            self.assertEqual((c_fast, v_fast), (c_slow, v_slow), f"m={m}")
+        self.assertEqual(len(RC._CAT_ACC), 1)
+        self.assertIs(next(iter(RC._CAT_ACC.values())), acc_ref)
+        # 3) since=0 跨 UTC 零点写入新行，只扫新行且结果与全扫一致
+        RC.log_events([{"kind": "host_down", "host": "h1", "msg": "next-day"}], t=base + 86400 + 10)
+        c_new, v_new, c_ref, v_ref = Counter(), Counter(), Counter(), Counter()
+        with mock.patch.object(DB, "record_rows", wraps=DB.record_rows) as spy:
+            RC.records(view="key", out_cats=c_new, out_views=v_new)
+        self.assertEqual(spy.call_count, 1)
+        RC.records(view="key", out_cats=c_ref, out_views=v_ref, see=lambda e: True)
+        self.assertEqual((c_new, v_new), (c_ref, v_ref))
+
+    def test_search_without_cats_early_stops_and_skips_hostlog(self):
+        """#1577：无 cats 的列表搜索按 limit 早停，view=report / cat=notify 跳过 hostlog。"""
+        t0 = 1760030000
+        RC.log_events([
+            {"kind": "report", "report_id": "R-1", "reporter": "amy", "msg": "alpha report"},
+            {"kind": "notify", "to": "amy", "category": "project_alert", "result": "sent", "msg": "alpha notify"},
+            *[{"kind": "config", "host": "h1", "msg": f"alpha cfg {i}"} for i in range(10)],
+        ], t=t0)
+        DB.keep_hostlog("h1", [{"t": t0 + 10 + i, "kind": "wait", "project": "p1", "msg": f"alpha wait {i}"} for i in range(10)],
+                        keep_s=RC.EVENT_KEEP_S, t=t0 + 100)
+        real_iter = DB.iter_records_merged
+        seen_hl: list[bool] = []
+
+        def spy_iter(**kw):
+            seen_hl.append(kw.get("include_hostlog", True))
+            return real_iter(**kw)
+
+        with mock.patch.object(DB, "iter_records_merged", side_effect=spy_iter):
+            got_r = RC.records(view="report", q="alpha", limit=5)
+            got_n = RC.records(cat="notify", q="alpha", limit=5)
+            got_q = RC.records(view="all", q="alpha", limit=3)
+        self.assertEqual((seen_hl[0], seen_hl[1], seen_hl[2]), (False, False, True))
+        self.assertEqual(len(got_r), 1)
+        self.assertEqual(len(got_n), 1)
+        self.assertEqual(len(got_q), 3)
+        # cats_only=True + q 仍扫描 hostlog 精确计数且不返列表
+        c_only, v_only = Counter(), Counter()
+        self.assertEqual(RC.records(view="report", q="alpha", out_cats=c_only, out_views=v_only, cats_only=True), [])
+        self.assertEqual((c_only["report"], v_only["all"]), (1, 22))
 
 
 class RecordsHttpPrivacyAndCacheTest(MediumTest):
@@ -205,6 +275,28 @@ class RecordsHttpPrivacyAndCacheTest(MediumTest):
             st2, _, _ = _http_json("127.0.0.1", self.port, "/records.json?cats=1", self.tok_bob)
         self.assertEqual(st2, 401)
         self.assertEqual(_http_json("127.0.0.1", self.port, "/records.json?cats=1", self.tok_bob)[0], 401)
+
+    def test_cats_only_endpoint_matches_cats_and_isolates_roles(self):
+        """#1577：/records.json?cats_only=1 仅返计数、与 cats=1 一致、忽略列表子筛选且严格隔离权限。"""
+        s_full, _, d_full = _http_json("127.0.0.1", self.port, "/records.json?view=all&cats=1", self.tok_boss)
+        s_only, _, d_only = _http_json("127.0.0.1", self.port, "/records.json?view=all&cats_only=1&limit=1&before=999", self.tok_boss)
+        self.assertEqual((s_full, s_only), (200, 200))
+        self.assertNotIn("rows", d_only)
+        self.assertNotIn("more", d_only)
+        self.assertEqual((d_only["view"], d_only["cats"], d_only["views"]), (d_full["view"], d_full["cats"], d_full["views"]))
+        # 相同筛选下带不同 limit/before/pending/to 命中同一响应缓存，不重复扫库
+        with mock.patch.object(S, "records", side_effect=AssertionError("cats_only 应复用忽略子筛选的缓存")):
+            st_hit, _, d_hit = _http_json("127.0.0.1", self.port, "/records.json?view=all&cats_only=1&limit=50&pending=1&to=amy", self.tok_boss)
+        self.assertEqual((st_hit, d_hit), (200, d_only))
+        # 普通用户视角与管理员严格隔离；days 返回 since；非法值返回 400
+        _, _, d_amy_full = _http_json("127.0.0.1", self.port, "/records.json?view=all&cats=1", self.tok_amy)
+        _, _, d_amy_only = _http_json("127.0.0.1", self.port, "/records.json?view=all&cats_only=1", self.tok_amy)
+        self.assertEqual((d_amy_only["cats"], d_amy_only["views"]), (d_amy_full["cats"], d_amy_full["views"]))
+        self.assertNotEqual(d_amy_only["views"]["all"], d_only["views"]["all"])
+        s_days, _, d_days = _http_json("127.0.0.1", self.port, "/records.json?days=1&cats_only=1", self.tok_amy)
+        self.assertEqual(s_days, 200)
+        self.assertGreater(d_days.get("since", 0), 0)
+        self.assertEqual(_http_json("127.0.0.1", self.port, "/records.json?cats_only=bad", self.tok_amy)[0], 400)
 
 
 class ReportSummaryAndViewTest(MediumTest):

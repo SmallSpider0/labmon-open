@@ -543,25 +543,36 @@ module.exports = function register(ctx) {
       },
     });
     ok(!reqs.some(([u]) => u.startsWith("records.json")), "首页记录卡默认折叠时不应发 /records.json：" + JSON.stringify(reqs));
-    // 切到记录页：首次拉取带 cats=1，定时刷新（mode="new"）60s 内不带 cats=1，超 60s 定期刷新 cats=1；换筛选 A→B→A 清除旧 ETag 不因 304 错留 B 的数据
+    // 切到记录页：首次拉取列表与 cats_only=1 解耦并发，定时刷新（mode="new"）60s 内不发 cats_only=1，超 60s 定期刷新 cats_only=1；换筛选 A→B→A 清除旧 ETag 不因 304 错留 B 的数据
     run(O, 'location.hash = "#/log"; render(true)');
     await new Promise(r => setImmediate(r));
-    const firstLog = reqs.find(([u]) => u.startsWith("records.json"));
-    ok(firstLog && firstLog[0].includes("cats=1"), "首次进记录页应带 cats=1：" + JSON.stringify(firstLog));
+    const initReqs = reqs.filter(([u]) => u.startsWith("records.json"));
+    const firstList = initReqs.find(([u]) => !u.includes("cats_only=1"));
+    const firstCats = initReqs.find(([u]) => u.includes("cats_only=1"));
+    ok(firstList && !firstList[0].includes("cats=1"), "首次进记录页列表请求不应带 cats=1：" + JSON.stringify(initReqs));
+    ok(!!firstCats, "首次进记录页应并发单独拉取 cats_only=1：" + JSON.stringify(initReqs));
+    const nBeforeNew = reqs.length;
     run(O, 'D.generated += 15; render(false)');
     await new Promise(r => setImmediate(r));
-    const nextLog = reqs.filter(([u]) => u.startsWith("records.json")).at(-1);
-    ok(nextLog && !nextLog[0].includes("cats=1"), "记录页 60s 内定时增量刷新不应重复带 cats=1：" + JSON.stringify(nextLog));
+    const newReqs = reqs.slice(nBeforeNew).filter(([u]) => u.startsWith("records.json"));
+    ok(newReqs.length === 1 && !newReqs[0][0].includes("cats=1") && !newReqs[0][0].includes("cats_only=1"),
+      "记录页 60s 内定时增量刷新不应重复拉取角标：" + JSON.stringify(newReqs));
+    const nBeforeTtl = reqs.length;
     run(O, 'LOG.catsAt -= LOG_CATS_TTL_MS + 1000; D.generated += 15; render(false)');
     await new Promise(r => setImmediate(r));
-    const catsRefresh = reqs.filter(([u]) => u.startsWith("records.json")).at(-1);
-    ok(catsRefresh && catsRefresh[0].includes("cats=1"), "超过 60s 后定时刷新应限频补刷 cats=1：" + JSON.stringify(catsRefresh));
+    const ttlReqs = reqs.slice(nBeforeTtl).filter(([u]) => u.startsWith("records.json"));
+    ok(ttlReqs.some(([u]) => !u.includes("cats=1") && !u.includes("cats_only=1")) && ttlReqs.some(([u]) => u.includes("cats_only=1")),
+      "超过 60s 后定时刷新应并发补刷 cats_only=1 且列表不带 cats=1：" + JSON.stringify(ttlReqs));
     run(O, 'location.hash = "#/log?cat=op"; render(true)');
     await new Promise(r => setImmediate(r));
+    const nBeforeBack = reqs.length;
     run(O, 'location.hash = "#/log"; render(true)');
     await new Promise(r => setImmediate(r));
-    const backA = reqs.filter(([u]) => u.startsWith("records.json")).at(-1);
-    ok(backA && backA[1] === null, "A→B→A 切回原筛选应清除旧 ETag 重新拉取，避免 304 误显 B 的记录：" + JSON.stringify(backA));
+    const backReqs = reqs.slice(nBeforeBack).filter(([u]) => u.startsWith("records.json"));
+    const backList = backReqs.find(([u]) => !u.includes("cats_only=1"));
+    const backCats = backReqs.find(([u]) => u.includes("cats_only=1"));
+    ok(backList && backList[1] === null && backCats && backCats[1] === null,
+      "A→B→A 切回原筛选应清除列表与角标旧 ETag 重新拉取，避免 304 误显旧数据：" + JSON.stringify(backReqs));
     // 重复渲染同一路由时不重复读取 #top.offsetHeight
     let reads = 0;
     const topEl = el(O, "top");
