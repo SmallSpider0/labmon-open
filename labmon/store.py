@@ -1790,7 +1790,7 @@ def _save_migrated_meta(conn: sqlite3.Connection, meta_key: str, sig: tuple[int,
     )
 
 
-def _insert_event_row(conn: sqlite3.Connection, ev: JsonRow) -> None:
+def _insert_event_row(conn: sqlite3.Connection, ev: JsonRow, *, bump_scopes: bool = True) -> None:
     t_val = _num_ts(ev.get("t"))
     kind = str(ev.get("kind") or "")
     eh = ev.get("host")
@@ -1823,6 +1823,11 @@ def _insert_event_row(conn: sqlite3.Connection, ev: JsonRow) -> None:
             "INSERT OR IGNORE INTO event_hosts(host, t, event_id) VALUES (?, ?, ?)",
             [(h, t_val, eid) for h in all_hosts],
         )
+    if bump_scopes:
+        for h in sorted(all_hosts):
+            _bump_gen(conn, f"events_h:{h}")
+        if not all_hosts and kind == "override" and target is not None:
+            _bump_gen(conn, f"events_p:{target}")
 
 
 def _hostlog_params(hid: str, ev: JsonRow) -> tuple[str, float, str, str | None, str | None, str | None, str, str]:
@@ -1915,10 +1920,11 @@ def migrate_events(*, explicit: bool = False) -> int:
             for row in iter_rows(ev_path):
                 if not isinstance(row, dict):
                     continue
-                _insert_event_row(conn, row)
+                _insert_event_row(conn, row, bump_scopes=False)
                 imported += 1
             _save_migrated_meta(conn, meta_key, sig, imported)
             _bump_gen(conn, "events")
+            _bump_gen(conn, "events_del")
     _rename_migrated(ev_path)
     return imported
 
@@ -1962,6 +1968,8 @@ def migrate_hostlogs(*, explicit: bool = False) -> int:
                     )
                     cnt += conn.total_changes - before_c
                 _save_migrated_meta(conn, meta_key, sig, cnt)
+                if cnt > 0:
+                    _bump_gen(conn, f"hostlog:{hid}")
                 total += cnt
             done_files.append(f)
         if done_files:
@@ -2006,6 +2014,8 @@ def migrate_usage(*, explicit: bool = False) -> int:
                 if batch:
                     cnt += sum(_insert_usage_rows_in_tx(conn, batch, pruned_t=pruned_t))
                 _save_migrated_meta(conn, meta_key, sig, cnt)
+                if cnt > 0:
+                    _bump_gen(conn, f"usage:{hid}")
                 total += cnt
             done_files.append(f)
         if done_files:
@@ -2101,9 +2111,36 @@ def events_sig() -> CacheSignature:
 
 
 def usage_sig() -> CacheSignature:
-    """usage 的轻量单调版本签名（唯一实现），供 /p/<id>/events.json、disk._view_sig 与 ephemeral.colab_sig 缓存失效。"""
+    """usage 的轻量单调版本签名（唯一实现），供 disk._view_sig 与 ephemeral.colab_sig 缓存失效。"""
     migrate_usage()
     return (str(state_dir()),) + _table_gen("usage")
+
+
+def project_events_sig(
+    pid: str,
+    hosts: Sequence[str],
+    *,
+    include_usage: bool = False,
+) -> tuple[Any, ...]:
+    """本项目关联主机集合与项目级全局指令的轻量单调版本签名（唯一实现，#1589）：
+    仅读 store_meta 中本项目及关联主机的代次，隔离无关主机高频写入 hostlog/usage 导致的缓存击穿。"""
+    migrate_events()
+    migrate_hostlogs()
+    if include_usage:
+        migrate_usage()
+    uniq_hosts = sorted(dict.fromkeys(h for h in hosts if Path(h).name == h))
+    keys = ["events_del", f"events_p:{pid}"]
+    for h in uniq_hosts:
+        keys.append(f"events_h:{h}")
+        keys.append(f"hostlog:{h}")
+        if include_usage:
+            keys.append(f"usage:{h}")
+    path = db_path()
+    head = (str(state_dir()), str(path), pid, tuple(uniq_hosts), include_usage)
+    if not _readable_db(path):
+        return head + (0,) * len(keys)
+    with _read_conn(path) as conn:
+        return head + _get_gens(conn, tuple(keys))
 
 
 # ==============================================================================
@@ -2256,12 +2293,16 @@ def append_events(rows: list[JsonRow], *, keep_s: float | None = None, t: float 
         for ev in rows:
             _insert_event_row(conn, ev)
         if keep_s is not None:
-            conn.execute("DELETE FROM events WHERE t < ?", (now - keep_s,))
+            del_cur = conn.execute("DELETE FROM events WHERE t < ?", (now - keep_s,))
+            if del_cur.rowcount > 0:
+                _bump_gen(conn, "events_del")
         if kind_keep_s:
             for ks, k_keep in kind_keep_s:
                 if ks:
                     qs = ",".join("?" for _ in ks)
-                    conn.execute(f"DELETE FROM events WHERE kind IN ({qs}) AND t < ?", (*ks, now - k_keep))
+                    del_cur = conn.execute(f"DELETE FROM events WHERE kind IN ({qs}) AND t < ?", (*ks, now - k_keep))
+                    if del_cur.rowcount > 0:
+                        _bump_gen(conn, "events_del")
         _bump_gen(conn, "events")
     return len(rows)
 
@@ -2559,10 +2600,11 @@ def query_project_events(
     *,
     carry_since: float | None = None,
     carry_kinds: frozenset[str] | set[str] = frozenset(),
+    kinds: frozenset[str] | set[str] | None = None,
 ) -> tuple[dict[str, list[JsonRow]], list[JsonRow], dict[str, list[JsonRow]]]:
     """按复合索引定向读取项目页时间线所需的 (events_by_host, global_overrides, hostlog_by_host)，绝不扫无关主机。
     各主机上的行在 SQL 里先按 records.project_mine 的前两条筛（不是问题报告与处置审计、没带别的项目），只解析可能算本项目的行（#639）；
-    project 列与 payload 的 project 同值（非空字符串，否则 NULL），调用方仍按 project_mine 逐条判定。
+    传入 kinds 白名单时在 SQL 层按 +kind IN (...) 提前裁剪无关事件类型，保持主窗口走 (host, t) 复合索引。
     carry_since < since 时另取 [carry_since, since) 内 carry_kinds 这几类（调用方只从中找没闭合的掉线与临时指令）：
     hostlog 这一段按 (kind, t) 索引取，不把这几台 30 天的行都扫一遍。"""
     migrate_events()
@@ -2571,17 +2613,24 @@ def query_project_events(
     ev_by_host: dict[str, list[JsonRow]] = {h: [] for h in uniq_hosts}
     glob_rows: list[JsonRow] = []
     hl_by_host: dict[str, list[JsonRow]] = {h: [] for h in uniq_hosts}
+    if kinds is not None and not kinds:
+        return ev_by_host, glob_rows, hl_by_host
     path = db_path()
     if not _readable_db(path):
         return ev_by_host, glob_rows, hl_by_host
     lo = carry_since if carry_since is not None and carry_since < since else since
+    allow_ks = sorted(kinds) if kinds is not None else None
+    ev_kind_sql = f" AND +e.kind IN ({','.join('?' for _ in allow_ks)})" if allow_ks else ""
+    hl_kind_sql = f" AND +kind IN ({','.join('?' for _ in allow_ks)})" if allow_ks else ""
+    eff_carry = (carry_kinds & kinds) if kinds is not None else carry_kinds
     with _read_conn(path) as conn:
         if uniq_hosts:
             qs = ",".join("?" for _ in uniq_hosts)
+            ev_params: list[str | float] = [*uniq_hosts, lo, pid, *(allow_ks or ())]
             for h, raw in conn.execute(
                 f"SELECT eh.host, e.payload FROM event_hosts eh JOIN events e ON e.id = eh.event_id "
-                f"WHERE eh.host IN ({qs}) AND eh.t >= ? AND {_MINE_SQL.format(p='e.')} ORDER BY e.id ASC",
-                [*uniq_hosts, lo, pid],
+                f"WHERE eh.host IN ({qs}) AND eh.t >= ? AND {_MINE_SQL.format(p='e.')}{ev_kind_sql} ORDER BY e.id ASC",
+                ev_params,
             ).fetchall():
                 try:
                     e = json.loads(raw)
@@ -2589,10 +2638,10 @@ def query_project_events(
                     continue
                 if isinstance(e, dict) and h in ev_by_host:
                     ev_by_host[h].append(e)
-            hl_sql = f"SELECT id, host, payload FROM hostlog WHERE host IN ({qs}) AND t >= ? AND {_MINE_SQL.format(p='')}"
-            hl_params: list[str | float] = [*uniq_hosts, since, pid]
-            if lo < since and carry_kinds:
-                ks = sorted(carry_kinds)
+            hl_sql = f"SELECT id, host, payload FROM hostlog WHERE host IN ({qs}) AND t >= ? AND {_MINE_SQL.format(p='')}{hl_kind_sql}"
+            hl_params: list[str | float] = [*uniq_hosts, since, pid, *(allow_ks or ())]
+            if lo < since and eff_carry:
+                ks = sorted(eff_carry)
                 hl_sql += (f" UNION ALL SELECT id, host, payload FROM hostlog WHERE +host IN ({qs}) AND t >= ? AND t < ? "
                            f"AND kind IN ({','.join('?' for _ in ks)}) AND {_MINE_SQL.format(p='')}")
                 hl_params += [*uniq_hosts, lo, since, *ks, pid]
@@ -2603,18 +2652,19 @@ def query_project_events(
                     continue
                 if isinstance(e, dict) and h in hl_by_host:
                     hl_by_host[h].append(e)
-        for (raw,) in conn.execute(
-            "SELECT payload FROM events "
-            "WHERE host IS NULL AND has_hosts = 0 AND kind = 'override' AND target = ? AND t >= ? "
-            "ORDER BY id ASC",
-            (pid, lo),
-        ).fetchall():
-            try:
-                e = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(e, dict):
-                glob_rows.append(e)
+        if allow_ks is None or "override" in allow_ks:
+            for (raw,) in conn.execute(
+                "SELECT payload FROM events "
+                "WHERE host IS NULL AND has_hosts = 0 AND kind = 'override' AND target = ? AND t >= ? "
+                "ORDER BY id ASC",
+                (pid, lo),
+            ).fetchall():
+                try:
+                    e = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(e, dict):
+                    glob_rows.append(e)
     return ev_by_host, glob_rows, hl_by_host
 
 
@@ -2665,6 +2715,7 @@ def _write_hostlog_batch(tx: sqlite3.Connection, hid: str, todo: list[JsonRow], 
         deleted = max(0, del_cur.rowcount)
     if inserted > 0 or deleted > 0:
         _bump_gen(tx, "hostlog")
+        _bump_gen(tx, f"hostlog:{hid}")
     return inserted
 
 
@@ -2931,6 +2982,7 @@ def keep_usage(
                 _advance_pruned_t(conn, hid, cutoff)
             if changed > 0:
                 _bump_gen(conn, "usage")
+                _bump_gen(conn, f"usage:{hid}")
         _recent_save(pool, "usage", hid, memo, cutoff)
     return changed
 
@@ -3388,6 +3440,7 @@ def drop_usage_rows(hid: str, keys: Collection[_UsageDelKey]) -> int:
         deleted = _delete_usage_keys_in_tx(conn, hid, keys)
         if deleted > 0:
             _bump_gen(conn, "usage")
+            _bump_gen(conn, f"usage:{hid}")
     return deleted
 
 

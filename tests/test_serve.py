@@ -716,9 +716,10 @@ class ServeTest(LargeTest):
                       # #96：项目级的暂停（所有主机，记录没有 host）并进项目每台主机的事件，别的项目的不给
                       {"kind": "override", "okind": "pause", "target": self.proj.id, "act": "add", "msg": "暂停本项目（所有主机）"},
                       {"kind": "override", "okind": "pause", "target": "other", "act": "add", "msg": "暂停 other（所有主机）"}])
-        ev = proj_events(self.proj)["events"]["here"]
-        self.assertEqual(sorted(e["msg"] for e in ev), ["drain", "暂停本项目（所有主机）", "本项目的作废"])
-        self.assertEqual([e["msg"] for e in ev if e.get("glob")], ["暂停本项目（所有主机）"])              # 时间线按它与单台的分开配对
+        res = proj_events(self.proj)
+        self.assertEqual(sorted(e["msg"] for e in res["events"]["here"]), ["drain", "本项目的作废"])
+        self.assertEqual([e["msg"] for e in res["global_events"]], ["暂停本项目（所有主机）"])              # 顶层单份下发，不按主机 N 倍复制
+        self.assertTrue(res["global_events"][0].get("glob"))
 
     def test_global_collect_and_fresh(self):
         # POST /collect：离上一轮不到 10 秒回现有快照并标 cached；之后真采一轮；?fresh 不受 10 秒限制、等请求之后才开始的那一轮
@@ -2441,7 +2442,7 @@ class AuthTest(_AuthFixture, MediumTest):
                 status, _, payload = self.call(self.lan + path, tok=amy)
                 self.assertEqual(status, 200, payload)
                 result = json.loads(payload)
-                rows = result["rows"] if path == "/records.json" else result["events"]["here"]
+                rows = result["rows"] if path == "/records.json" else (result.get("global_events") or [])
                 self.assertCountEqual([(r["okind"], r["act"], r["target"]) for r in rows], [
                     ("pause", "add", "own"), ("pause", "rm", "own"), ("focus", "add", "own"), ("focus", "expire", "own"),
                 ])
@@ -4922,23 +4923,24 @@ class CacheGzipEtagTest(MediumTest):
         # 3b. /p/<id>/events.json?days=N 按窗口过滤、保留跨窗口未闭合状态起点、钳位 [1, 30]、非法回退 30 且各窗口 ETag/304 正常（#509）
         now_ev = time.time()
         RC.log_events([
-            {"kind": "lease", "host": "h1", "msg": "15天前租期"},
+            {"kind": "renew", "host": "h1", "msg": "15天前续租"},
         ], t=now_ev - 15 * 86400)
         RC.log_events([
-            {"kind": "lease", "host": "h1", "msg": "5天前租期"},
+            {"kind": "renew", "host": "h1", "msg": "5天前续租"},
             {"kind": "override", "okind": "drain", "host": "h1", "act": "add", "msg": "5天前持续drain"},
         ], t=now_ev - 5 * 86400)
         RC.log_events([
-            {"kind": "lease", "host": "h1", "msg": "12小时前租期"},
+            {"kind": "renew", "host": "h1", "msg": "12小时前续租"},
+            {"kind": "lease", "host": "h1", "msg": "非时间线租期"},
         ], t=now_ev - 12 * 3600)
         st2, hd2, b2 = self._req(base, f"/p/{pid}/events.json?days=2", tok=tok)
         self.assertEqual(st2, 200)
         msgs2 = [e["msg"] for e in json.loads(b2)["events"]["h1"]]
-        self.assertEqual(msgs2, ["5天前持续drain", "12小时前租期"])
+        self.assertEqual(msgs2, ["5天前持续drain", "12小时前续租"])
         st7, hd7, b7 = self._req(base, f"/p/{pid}/events.json?days=7", tok=tok)
         self.assertEqual(st7, 200)
         msgs7 = [e["msg"] for e in json.loads(b7)["events"]["h1"]]
-        self.assertEqual(msgs7, ["5天前租期", "5天前持续drain", "12小时前租期"])
+        self.assertEqual(msgs7, ["5天前续租", "5天前持续drain", "12小时前续租"])
         self.assertNotEqual(hd2.get("etag"), hd7.get("etag"))
         st2_304, _, b2_304 = self._req(base, f"/p/{pid}/events.json?days=2", tok=tok, headers={"If-None-Match": hd2["etag"]})
         self.assertEqual((st2_304, b2_304), (304, b""))
@@ -5732,14 +5734,72 @@ class ServePerf524Test(MediumTest):
                                                  headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e30["etag"]})
             self.assertEqual((st_e30_304, b_e30_304), (304, b""))
 
-        # 3. days > 7 时新增主机 SQLite usage 记录 → 立即失效返回新占用
+        # 3. 无关主机写入 hostlog / usage 不击穿本项目 events.json 缓存
+        DB.keep_hostlog("unrelated-h", [{"t": now, "kind": "wait", "project": "other", "msg": "w"}], t=now)
+        DB.keep_usage("unrelated-h", [{"s": round(now) - 3600, "t": round(now), "p": "other", "n": "u", "g": [], "st": "done"}], keep_s=None, t=now)
+        with mock.patch.object(S, "proj_events", side_effect=AssertionError("无关主机写入不应击穿本项目缓存")):
+            self.assertEqual(self._req(base, f"/p/{pid}/events.json?days=2", tok=tok_boss,
+                                       headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e2["etag"]})[0], 304)
+            self.assertEqual(self._req(base, f"/p/{pid}/events.json?days=30", tok=tok_boss,
+                                       headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e30["etag"]})[0], 304)
+
+        # 4. days > 7 时本项目主机新增 SQLite usage → 仅 days=30 失效，days=2 保持 304
         DB.keep_usage("h1", [{"s": round(now) - 10 * 86400 - 3600, "t": round(now) - 10 * 86400, "p": "other", "n": "old_job", "g": ["G0"], "gi": [0], "st": "done"}], keep_s=None, t=now)
+        self.assertEqual(self._req(base, f"/p/{pid}/events.json?days=2", tok=tok_boss,
+                                   headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e2["etag"]})[0], 304)
         st_e30_new, hd_e30_new, b_e30_new = self._req(base, f"/p/{pid}/events.json?days=30", tok=tok_boss,
                                                       headers={"Accept-Encoding": "gzip", "If-None-Match": hd_e30["etag"]})
         self.assertEqual(st_e30_new, 200)
         self.assertNotEqual(hd_e30_new["etag"], hd_e30["etag"])
         dec_e30 = json.loads(gzip.decompress(b_e30_new) if hd_e30_new.get("content-encoding") == "gzip" else b_e30_new)
         self.assertGreaterEqual(len(dec_e30["occ"]["h1"]), 1)
+
+    def test_ver_cache_load_ignores_users_seen_churn_but_catches_real_perm_change(self):
+        """#1589：users.json 纯 seen/client_seen/会话滑动续期不触发 _ver_cache_load 重试与 503，真实权限/角色变更仍即时拦截。"""
+        from collections import OrderedDict
+        with tempfile.TemporaryDirectory() as td:
+            _, env, _ = self._setup_board(td)
+            with mock.patch.dict(os.environ, env):
+                tok_b, _ = U.token_add("boss", "tb", ["read", "admin"])
+                tok_a, _ = U.token_add("amy", "ta", ["read"])
+                who_b = U.ident({"Authorization": f"Bearer {tok_b}"})
+                who_a = U.ident({"Authorization": f"Bearer {tok_a}"})
+                cache: OrderedDict[tuple, tuple[tuple, S._Packed]] = OrderedDict()
+                calls = {"n": 0}
+
+                def _parts(u):
+                    return ("k", u.name, u.role), (S._perm_sig(who=u),)
+
+                def _build(u):
+                    calls["n"] += 1
+                    with U._edit() as d:
+                        rec = d["tokens"][who_a.key]
+                        rec["seen"] = (rec.get("seen") or 0) + 60
+                        rec["client_commit"] = "a" * 7
+                        rec["client_seen"] = round(time.time())
+                    return S._pack_response(b'{"ok":true}')
+
+                packed, _ = S._ver_cache_load(cache, 8, who_b, _parts, _build, need="read")
+                self.assertIsNotNone(packed)
+                self.assertEqual(calls["n"], 1)  # 纯 seen/client_seen 变更不重试、不抛 503
+                self.assertEqual(len(cache), 1)
+                # 真实权限变更（并发改角色）仍必须触发 recheck 与 503 拒绝
+                fixtures.add_account("boss2", "admin", "test", t=1700000001, person="Boss2")
+                cache.clear()
+                calls["n"] = 0
+
+                def _churn_role(u):
+                    calls["n"] += 1
+                    if calls["n"] < 3:
+                        U.set_role("amy", "admin" if calls["n"] == 1 else "user", "boss2")
+                    else:
+                        U.revoke("boss", "boss2")
+                    return S._pack_response(b'{"stale":true}')
+
+                with self.assertRaises(U.Denied) as ctx:
+                    S._ver_cache_load(cache, 8, who_b, _parts, _churn_role, need="read")
+                self.assertEqual(ctx.exception.code, 401)
+                self.assertEqual(len(cache), 0)
 
     def test_collect_fresh_timeout_lan_vs_public_and_cache_reuse(self):
         import gzip

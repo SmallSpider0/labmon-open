@@ -574,6 +574,23 @@ function registerProjectHostBands(ctx) {
     // 归还只关这台的指令（finish 删的是这台的文件），项目级的照旧开着（Codex 审查）
     ok(JSON.stringify(r) === JSON.stringify([[NOW - 2 * H, NOW - H, false], [NOW - 3 * H, NOW, true]]), JSON.stringify(r));
   });
+  t("project", "#1589 evs/gapWhy：合并顶层 global_events 且按 wait.n 累加次数（兼容无 global_events 旧结构）", () => {
+    const r = run(P, `(() => { const E0 = EV;
+      EV = {...EV, global_events: [{t: ${NOW - 3 * H}, kind: "override", msg: "全局暂停", act: "add", okind: "pause", target: "proj-a", glob: true}],
+        events: {...EV.events, "srv-a": [
+          {t: ${NOW - 2 * H}, kind: "override", msg: "单台暂停", act: "add", okind: "pause", target: "proj-a"},
+          {t: ${NOW - H}, kind: "override", msg: "撤单台", act: "rm", okind: "pause", target: "proj-a"},
+          {t: ${NOW - 5 * H}, kind: "wait", root: "/data/me/proj-a/q1", queue: "jobs/q1.txt", name: "alpha_j", why: "显存不够"},
+          {t: ${NOW - 4.5 * H}, kind: "wait", root: "/data/me/proj-a/q1", queue: "jobs/q1.txt", name: "alpha_j", why: "显存不够", n: 4}
+        ]}};
+      const pb = hostBands("srv-a").iv.filter(x => x.k === "pause").map(x => [x.t0, x.t1, !!x.open]);
+      const ln = D.lanes.find(l => l.host === "srv-a");
+      const w = gapWhy(ln, ${NOW - 5.5 * H}, ${NOW - 4 * H}, hostBands("srv-a")).find(x => (x.short || "").includes("等待"));
+      EV = E0;
+      return {pb, text: w ? w.text : ""}; })()`);
+    ok(JSON.stringify(r.pb) === JSON.stringify([[NOW - 2 * H, NOW - H, false], [NOW - 3 * H, NOW, true]]), JSON.stringify(r.pb));
+    ok(r.text.includes("共 5 次"), "gapWhy 应累加 wait.n=1+4=5，实际：" + r.text);
+  });
   t("project", "#421 hostBands：外租短租机租期截止（target=lease）到点前不画、过点起画、续租更新关闭旧区间、撤销关闭区间", () => {
     const r = run(P, `(() => { const E0 = EV;
       const runCase = evs => { EV = {...EV, events: {...EV.events, "srv-a": evs}}; const b = hostBands("srv-a"); return b.iv.filter(x => x.k === "deadline").map(x => [x.t0, x.t1, x.short, !!x.open]); };

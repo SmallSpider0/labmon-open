@@ -1650,7 +1650,7 @@ class ProjectEvents639Test(_IsolatedStoreCase, MediumTest):
             {"t": now - 5 * 86400, "kind": "wait", "project": "p1", "msg": "五天前普通事件"},
             {"t": now - 3600, "kind": "wait", "project": "p1", "msg": "本项目"},
             {"t": now - 3600, "kind": "wait", "project": "p2", "msg": "别的项目"},
-            {"t": now - 3600, "kind": "drain", "msg": "无归属"},
+            {"t": now - 3600, "kind": "renew", "msg": "无归属"},
             {"t": now - 3600, "kind": "report", "msg": "报告不算"},
         ], t=now)
         got = RC.project_host_events("p1", ["h1"], since, carry_since=carry)
@@ -1658,13 +1658,41 @@ class ProjectEvents639Test(_IsolatedStoreCase, MediumTest):
         conn = sqlite3.connect(str(DB.db_path()))
         try:
             ks = sorted(RC._CARRY_KINDS)
+            tks = sorted(RC.PROJECT_TIMELINE_KINDS)
             plan = _explain(conn, f"SELECT id FROM hostlog WHERE +host IN (?) AND t >= ? AND t < ? AND kind IN ({','.join('?' for _ in ks)}) "
                                   f"AND {DB._MINE_SQL.format(p='')}", ("h1", carry, since, *ks, "p1"))
             self.assertIn("idx_hostlog_kind_t", plan)
-            plan = _explain(conn, f"SELECT id FROM hostlog WHERE host IN (?) AND t >= ? AND {DB._MINE_SQL.format(p='')}", ("h1", since, "p1"))
+            plan = _explain(conn, f"SELECT id FROM hostlog WHERE host IN (?) AND t >= ? AND {DB._MINE_SQL.format(p='')} "
+                                  f"AND +kind IN ({','.join('?' for _ in tks)})", ("h1", since, "p1", *tks))
             self.assertIn("idx_hostlog_host_t", plan)
         finally:
             conn.close()
+
+    def test_project_events_sig_isolates_unrelated_hosts(self):
+        """#1589：project_events_sig 隔离无关主机写入，精确响应本项目主机与全局指令变更及 usage 开关。"""
+        now = 1700500000
+        sig_no_u = DB.project_events_sig("p1", ["h1"], include_usage=False)
+        sig_u = DB.project_events_sig("p1", ["h1"], include_usage=True)
+        # 无关主机写 hostlog / usage / events、无关项目写全局 override：签名均保持不变
+        DB.keep_hostlog("other-h", [{"t": now, "kind": "wait", "project": "p2", "msg": "w"}], t=now)
+        DB.keep_usage("other-h", [{"s": now - 60, "t": now, "p": "p2", "n": "j", "g": [], "st": "done"}], keep_s=None, t=now)
+        DB.append_events([
+            {"t": now, "kind": "host_down", "host": "other-h", "msg": "down"},
+            {"t": now, "kind": "override", "okind": "pause", "target": "p2", "act": "add", "msg": "pause p2"},
+        ], t=now)
+        self.assertEqual(DB.project_events_sig("p1", ["h1"], include_usage=False), sig_no_u)
+        self.assertEqual(DB.project_events_sig("p1", ["h1"], include_usage=True), sig_u)
+        # 本项目主机写 usage：仅 include_usage=True 失效
+        DB.keep_usage("h1", [{"s": now - 60, "t": now, "p": "p2", "n": "j1", "g": [], "st": "done"}], keep_s=None, t=now)
+        self.assertEqual(DB.project_events_sig("p1", ["h1"], include_usage=False), sig_no_u)
+        sig_u2 = DB.project_events_sig("p1", ["h1"], include_usage=True)
+        self.assertNotEqual(sig_u2, sig_u)
+        # 本项目主机写 hostlog 与本项目全局 override：均失效
+        DB.keep_hostlog("h1", [{"t": now, "kind": "wait", "project": "p1", "msg": "w1"}], t=now)
+        sig_hl = DB.project_events_sig("p1", ["h1"], include_usage=False)
+        self.assertNotEqual(sig_hl, sig_no_u)
+        DB.append_events([{"t": now, "kind": "override", "okind": "pause", "target": "p1", "act": "add", "msg": "pause p1"}], t=now)
+        self.assertNotEqual(DB.project_events_sig("p1", ["h1"], include_usage=False), sig_hl)
 
 
 class StorePy38CompatTest(SmallTest):

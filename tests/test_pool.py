@@ -2683,7 +2683,7 @@ class SharedConsumerTest(SharedConsumerBase, SmallTest):
         with mock.patch.object(SV.U, "owner_of", return_value="alice"), \
                 mock.patch.object(SV, "snapshot", return_value=glob_snap), \
                 mock.patch.object(SV, "user_hosts", return_value=hosts_cfg), \
-                mock.patch.object(SV, "project_host_events", side_effect=lambda pid, hs, *a, **k: captured.setdefault("hs", list(hs)) and {}):
+                mock.patch.object(SV, "project_timeline_events", side_effect=lambda pid, hs, *a, **k: (captured.setdefault("hs", list(hs)) and {}, [])):
             SV.proj_events(fake_proj, days=7)
         for hid in ("h-brw", "h-ret", "h1"):
             self.assertIn(hid, captured["hs"])

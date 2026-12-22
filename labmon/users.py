@@ -44,6 +44,7 @@ from . import storage
 from . import lease as LS
 from . import projects as PJ
 from . import store as DB
+from . import util
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, release_user_session_notifies, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
@@ -121,20 +122,68 @@ def _parse(text: str) -> dict:
 
 
 _LOCK = threading.Lock()
-_CACHE: list = [None, _blank()]          # [(inode, 修改时刻, 大小), 数据]：一次换整个列表项，线程间不会读到对不上的一对
+_CACHE: list = [None, _blank()]          # [(inode, 修改时刻, 大小), 数据]：保持 2 元素契约，一次换整个列表项
+_BLANK_USERS_DIGEST = hashlib.sha256(b"{}").hexdigest()
+_DIGEST_CACHE: tuple[tuple | None, int, str] = (None, 0, _BLANK_USERS_DIGEST)
 
 
-def _read() -> dict:
-    """当前的账号数据（只读，别改它）：文件没变就用缓存。没有或写坏了是空的：没有账号，谁也进不来（只能在本机 labmon user add 重建）。"""
+def _users_digest(d: dict) -> str:
+    raw = json.dumps(d.get("users") or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _read_entry() -> tuple[dict, str]:
+    """当前的账号数据与 users 语义哈希（只读，别改它）：文件没变就用缓存。"""
+    global _DIGEST_CACHE
     p = path()
     try:
         sig = file_sig(p)
         c = _CACHE
         if c[0] != sig:
-            c[:] = [sig, _parse(p.read_text(encoding="utf-8"))]
-        return c[1]
+            data = _parse(p.read_text(encoding="utf-8"))
+            dig = _users_digest(data)
+            c[:] = [sig, data]
+            _DIGEST_CACHE = (sig, id(data), dig)
+            return data, dig
+        data = c[1]
+        dc = _DIGEST_CACHE
+        if dc[0] == sig and dc[1] == id(data):
+            return data, dc[2]
+        dig = _users_digest(data)
+        _DIGEST_CACHE = (sig, id(data), dig)
+        return data, dig
     except OSError:
-        return _blank()
+        return _blank(), _BLANK_USERS_DIGEST
+
+
+def _read() -> dict:
+    """当前的账号数据（只读，别改它）：文件没变就用缓存。没有或写坏了是空的：没有账号，谁也进不来（只能在本机 labmon user add 重建）。"""
+    return _read_entry()[0]
+
+
+def perm_sig(who: Ident | None = None, t: float | None = None) -> tuple:
+    """影响角色、人员映射、项目归属权限与当前查看者凭据有效性的语义签名（唯一实现，#1589）：
+    忽略 users.json 中其他或本人账号的 seen / client_seen / client_commit 续期及会话滑动 until 延长，
+    消除并发在线续期击穿缓存与触发 _ver_cache_load 误报 503；真实权限或凭据变更仍即时失效。"""
+    d, sem = _read_entry()
+    if who is None:
+        return (sem, None)
+    now = util.now() if t is None else t
+    tbl = "sessions" if who.via == "session" else "tokens"
+    rec = (d.get(tbl) or {}).get(who.key)
+    if not isinstance(rec, dict):
+        cred: tuple | None = None
+    else:
+        until = rec.get("until")
+        expired = bool(until and until < now)
+        cred = (
+            who.via,
+            who.key,
+            rec.get("user"),
+            tuple(sorted(rec.get("scopes") or ())) if who.via == "token" else None,
+            until if who.via == "token" else ("expired" if expired else "active"),
+        )
+    return (sem, cred)
 
 
 @contextmanager
@@ -2061,6 +2110,10 @@ def project_events_view(who: Ident, ev: dict, snap: dict, project_hosts: list[di
             glob = [project_row(e) for e in rows if e.get("glob") and not _event_hosts(e) and see(e)]
             if glob:
                 events[hid] = glob
+    global_events = [
+        project_row(e) for e in (ev.get("global_events") or ())
+        if e.get("glob") and not _event_hosts(e) and see(e)
+    ]
     raw = {h: rows for h, rows in (ev.get("occ") or {}).items() if h in allowed}
     occ = (clean_occ(raw, own, keep_others=keep) if acc is None else
            _overview_occ({**scope_snap, "occ": raw}, own, allowed, None, pools=_visible_pools(who)))
@@ -2069,9 +2122,12 @@ def project_events_view(who: Ident, ev: dict, snap: dict, project_hosts: list[di
         color_projs.update(str(r["p"]) for rows in occ.values() for r in rows if r.get("p"))
     vis_people: set[str] = set()
     _collect_occ_people(occ, vis_people)
-    return {"events": events, "occ": occ,
-            "colors": {k: v for k, v in (ev.get("colors") or {}).items() if k in color_projs},
-            "person_colors": _build_person_colors(snap, vis_people)}
+    out = {"events": events, "occ": occ,
+           "colors": {k: v for k, v in (ev.get("colors") or {}).items() if k in color_projs},
+           "person_colors": _build_person_colors(snap, vis_people)}
+    if global_events:
+        out["global_events"] = global_events
+    return out
 
 
 # 普通用户的全局快照只取这些（#17、#211）：VIEW_KEYS 原样给，下面 view 里再按 access 与本人绑定过滤几项；不在白名单里的（以后新加的字段也一样）不给。

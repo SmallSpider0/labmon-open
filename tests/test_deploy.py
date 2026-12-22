@@ -1317,7 +1317,7 @@ class SmokeTest(LargeTest):
             ps = json.loads((self.site / "p" / pid / "snapshot.json").read_text())
             pages[f"/p/{pid}/"] = C.render_page("page.html", ps, title=ps.get("title"), asset_prefix="../../assets/").encode()
             pages[f"/p/{pid}/snapshot.json"] = (self.site / "p" / pid / "snapshot.json").read_bytes()
-            pages[f"/p/{pid}/events.json"] = (self.site / "p" / pid / "events.json").read_bytes()
+            pages[f"/p/{pid}/events.json?days=2"] = (self.site / "p" / pid / "events.json").read_bytes()
         for name, (raw, _, _) in assets.items():
             pages[f"/assets/{name}"] = raw
         seen = []
@@ -1329,9 +1329,62 @@ class SmokeTest(LargeTest):
         with mock.patch.object(DP, "http", side_effect=fake_http):
             ok, msg = DP.page_check(ov)
         self.assertTrue(ok, msg)
+        for pid in self.ids:
+            self.assertIn(f"/p/{pid}/events.json?days=2", seen)
+            self.assertNotIn(f"/p/{pid}/events.json", seen)
         self.assertTrue(any(p.startswith("/assets/common.") for p in seen), seen)
         self.assertTrue(any(p.startswith("/assets/overview.") for p in seen), seen)
         self.assertTrue(any(p.startswith("/assets/page.") for p in seen), seen)
+
+    def test_http_requests_gzip_and_decompresses_responses(self):
+        import gzip
+        import io
+        import urllib.error
+
+        seen_ae: list[str | None] = []
+        raw_ok = b'{"ok":true,"pad":"' + b"x" * 128 + b'"}'
+        gz_ok = gzip.compress(raw_ok)
+        raw_err = b'{"error":"bad"}'
+        gz_err = gzip.compress(raw_err)
+        responses = [
+            (200, {"Content-Encoding": "gzip", "Date": "Mon, 01 Jan 2024 00:00:00 GMT"}, gz_ok),
+            (200, {}, b'{"plain":1}'),
+            (503, {"Content-Encoding": "gzip"}, gz_err),
+            (204, {"Content-Encoding": "gzip"}, b""),
+        ]
+
+        class _FakeResp:
+            def __init__(self, status, headers, body):
+                self.status = status
+                self.headers = headers
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class _FakeOpener:
+            def open(self, req, timeout=30):
+                seen_ae.append(req.get_header("Accept-encoding"))
+                st, hd, bd = responses.pop(0)
+                if st >= 400:
+                    raise urllib.error.HTTPError(req.full_url, st, "err", hd, io.BytesIO(bd))
+                return _FakeResp(st, hd, bd)
+
+        with mock.patch.object(DP, "remote", return_value=False), \
+                mock.patch.object(DP, "token", return_value="tok"), \
+                mock.patch.object(DP.config, "lan_url", return_value=("http://127.0.0.1:9", None)), \
+                mock.patch.object(DP.client, "opener", return_value=_FakeOpener()):
+            self.assertEqual(DP.http("GET", "/p/p1/events.json?days=2"), (200, raw_ok))
+            self.assertEqual(DP.http("GET", "/plain"), (200, b'{"plain":1}'))
+            self.assertEqual(DP.http("GET", "/err"), (503, raw_err))
+            self.assertEqual(DP.http("GET", "/empty"), (204, b""))
+        self.assertEqual(seen_ae, ["gzip", "gzip", "gzip", "gzip"])
 
 
 class AutoCleanBranchesTest(SmallTest):

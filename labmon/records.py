@@ -623,6 +623,123 @@ def view_matches(kind: str | None, view: str | None) -> bool:
 
 
 _CARRY_KINDS = frozenset({"host_down", "host_up", "ephemeral_closed", "override", "borrow_return", "borrow"})
+# 项目页时间线（page.js hostBands / gapWhy）实际消费的事件类型白名单（唯一实现，#1589）
+PROJECT_TIMELINE_KINDS = frozenset({
+    "host_down", "ephemeral_closed", "host_up", "container_new",
+    "renew", "relaunch", "interrupt", "void", "squeeze",
+    "override", "borrow_return", "borrow", "qend", "wait",
+})
+# 时间线与权限过滤（users.SEE_FIELDS / project_mine）共用字段白名单；剥离 detail 等无关大字段
+PROJECT_TIMELINE_FIELDS = frozenset({
+    "t", "kind", "msg",
+    "host", "hosts", "project", "projects", "okind", "target", "reporter", "who", "to", "pool_id", "colab_pool",
+    "ephemeral", "same_inst", "instance_id", "started",
+    "act", "until", "at", "glob", "now",
+    "root", "queue", "name", "why", "n",
+})
+# 与 page.js GAP_S=600 对齐：任意真实空档 [a, b]（宽 > 600s）叠加 a-120s 窗口必 > 720s，保留每桶首末两条即可保证零漏命中
+WAIT_BUCKET_S = 600
+_WAIT_LIST_RE = re.compile(r"(等(?:的)?\s*)([^，；：\n（()）]+?)(?=\s*(?:跑完|跑失败|已失败|没跑|（|\(|；|$))")
+_WAIT_RUN_RE = re.compile(r"([^、，；：\s（()）]+(?:、[^、，；：\s（()）]+){3,})")
+
+
+def _clip_names_key(items: list[str], max_n: int = 3) -> str:
+    uniq = list(dict.fromkeys(x for x in items if x))
+    return "、".join(uniq) if len(uniq) <= max_n else f"{'、'.join(uniq[:max_n])}#n={len(uniq)}"
+
+
+def _wait_why_key(s: object) -> str:
+    """与前端 page.js:clipWaitWhy 对齐的等待原因归一分组键（不改写回传原始 why，保留双语渲染）。"""
+    if not s:
+        return ""
+    txt = str(s)
+    if "、" not in txt and "；" not in txt and len(txt) <= 160:
+        return txt
+
+    def _rep_list(m: re.Match[str]) -> str:
+        items = [x.strip() for x in m.group(2).split("、") if x.strip()]
+        return m.group(1) + _clip_names_key(items) if len(items) > 3 else m.group(0)
+
+    txt = _WAIT_LIST_RE.sub(_rep_list, txt)
+    txt = _WAIT_RUN_RE.sub(lambda m: _clip_names_key(m.group(1).split("、")), txt)
+    ps = txt.split("；")
+    if len(ps) > 3:
+        txt = "；".join(ps[:2]) + f"#more={len(ps) - 2}"
+    return txt[:159] + "…" if len(txt) > 160 else txt
+
+
+def _slim_timeline_event(e: _Event) -> _Event:
+    """按 PROJECT_TIMELINE_FIELDS 白名单裁剪事件字段（剥离 detail 等大字段与 wait 重复 msg）。"""
+    out = {k: v for k, v in e.items() if k in PROJECT_TIMELINE_FIELDS}
+    if out.get("kind") == "wait" and out.get("why"):
+        out.pop("msg", None)
+    if isinstance(out.get("hosts"), list):
+        out["hosts"] = list(out["hosts"])
+    return out
+
+
+def _aggregate_wait_events(items: list[_Event], *, bucket_s: int = WAIT_BUCKET_S) -> list[_Event]:
+    """按 (root, queue, name, norm_why, 权限字段, 时间桶) 聚合高频 wait 事件：
+    每桶保留最早与最晚两条边界（累计总次数 n），确保任意 > GAP_S 的空档区间都命中且 max(t)/总次数等价，并保持同秒原序。"""
+    indexed: list[tuple[int, _Event]] = []
+    groups: dict[tuple, list] = {}
+    why_memo: dict[str, str] = {}
+    for idx, e in enumerate(items):
+        if e.get("kind") != "wait":
+            indexed.append((idx, e))
+            continue
+        et = float(e["t"])
+        raw_n = e.get("n")
+        cnt = raw_n if type(raw_n) is int and raw_n > 0 else 1
+        raw_hosts = e.get("hosts")
+        hosts_key = tuple(sorted(str(x) for x in raw_hosts)) if isinstance(raw_hosts, list) else ()
+        raw_why = e.get("why") or e.get("msg") or ""
+        wkey = why_memo.get(raw_why) if isinstance(raw_why, str) else None
+        if wkey is None:
+            wkey = _wait_why_key(raw_why)
+            if isinstance(raw_why, str) and len(why_memo) < 512:
+                why_memo[raw_why] = wkey
+        key = (
+            e.get("root") or "",
+            e.get("queue") or "",
+            e.get("name") or "",
+            wkey,
+            e.get("project") or "",
+            hosts_key,
+            e.get("pool_id") or "",
+            e.get("colab_pool") or "",
+            int(et // bucket_s),
+        )
+        g = groups.get(key)
+        if g is None:
+            groups[key] = [idx, e, et, idx, e, et, cnt]
+        else:
+            if et < g[2]:
+                g[0], g[1], g[2] = idx, e, et
+            if et >= g[5]:
+                g[3], g[4], g[5] = idx, e, et
+            g[6] += cnt
+    for f_idx, first_ev, first_t, l_idx, last_ev, last_t, total_n in groups.values():
+        if total_n <= 1 or last_t <= first_t:
+            row = _copy_event(last_ev)
+            if total_n > 1:
+                row["n"] = total_n
+            else:
+                row.pop("n", None)
+            indexed.append((l_idx, row))
+        else:
+            f_row = _copy_event(first_ev)
+            f_row.pop("n", None)
+            l_row = _copy_event(last_ev)
+            tail_n = total_n - 1
+            if tail_n > 1:
+                l_row["n"] = tail_n
+            else:
+                l_row.pop("n", None)
+            indexed.append((f_idx, f_row))
+            indexed.append((l_idx, l_row))
+    indexed.sort(key=lambda pair: pair[0])
+    return [ev for _, ev in indexed]
 
 
 def _carry_open_events(pre_events: list[_Event], since: float) -> list[_Event]:
@@ -679,11 +796,16 @@ def _carry_open_events(pre_events: list[_Event], since: float) -> list[_Event]:
     return out
 
 
-def project_host_events(pid: str, hosts: list[str], since: float, *, carry_since: float | None = None) -> dict[str, list[_Event]]:
-    """项目页时间线所需的各主机事件（serve.proj_events 唯一实现）：经 SQLite 复合索引定向查询
-    event_hosts(host, t)、全局指令部分索引与 hostlog(host, t)，绝不扫描无关主机。
-    收集本项目的全局暂停/优先（无 host/hosts，标 glob=True）与各主机上属于本项目的事件（project_mine），按 t 升序返回（同秒保序）。
-    若给定 carry_since < since，额外保留 [carry_since, since) 内到 since 仍未闭合/未过期的掉线与临时指令起点。"""
+def project_timeline_events(
+    pid: str,
+    hosts: list[str],
+    since: float,
+    *,
+    carry_since: float | None = None,
+) -> tuple[dict[str, list[_Event]], list[_Event]]:
+    """项目页时间线所需的 (按主机事件, 项目级全局指令事件)（serve.proj_events 唯一实现，#1589）：
+    SQL 层仅取 PROJECT_TIMELINE_KINDS 白名单事件，剥离 detail 等无关大字段，按 WAIT_BUCKET_S 聚合高频 wait，
+    全局 override（glob=True）单独返回一份不再按主机数 N 倍复制。"""
     host_list = list(hosts)
     by_host: dict[str, list[_Event]] = {h: [] for h in host_list}
     glob: list[_Event] = []
@@ -691,53 +813,69 @@ def project_host_events(pid: str, hosts: list[str], since: float, *, carry_since
     scan_since = cast(float, carry_since) if do_carry else since
     pre_by_host: dict[str, list[_Event]] = {h: [] for h in host_list} if do_carry else {}
     pre_glob: list[_Event] = []
-    ev_by_host, glob_raw, hl_by_host = DB.query_project_events(pid, host_list, since, carry_since=scan_since, carry_kinds=_CARRY_KINDS)
+    ev_by_host, glob_raw, hl_by_host = DB.query_project_events(
+        pid, host_list, since, carry_since=scan_since, carry_kinds=_CARRY_KINDS, kinds=PROJECT_TIMELINE_KINDS,
+    )
     for e in glob_raw:
         et = e.get("t")
-        if not et or et < scan_since:
+        if not et or et < scan_since or e.get("kind") not in PROJECT_TIMELINE_KINDS:
             continue
         is_pre = do_carry and et < since
         if is_pre and e.get("kind") not in _CARRY_KINDS:
             continue
         if cat_of(e.get("kind")) == "queue" and schedule_project(e) == pid:
-            g = _copy_event(e)
+            g = _slim_timeline_event(e)
             g["glob"] = True
             (pre_glob if is_pre else glob).append(g)
     for h in dict.fromkeys(host_list):
         for e in ev_by_host.get(h) or ():
             et = e.get("t")
-            if not et or et < scan_since or not project_mine(e, pid):
+            if not et or et < scan_since or e.get("kind") not in PROJECT_TIMELINE_KINDS or not project_mine(e, pid):
                 continue
             is_pre = do_carry and et < since
             if is_pre and e.get("kind") not in _CARRY_KINDS:
                 continue
-            (pre_by_host[h] if is_pre else by_host[h]).append(_copy_event(e))
+            (pre_by_host[h] if is_pre else by_host[h]).append(_slim_timeline_event(e))
         for e in hl_by_host.get(h) or ():
             et = e.get("t")
-            if not et or et < scan_since or not project_mine(e, pid):
+            if not et or et < scan_since or e.get("kind") not in PROJECT_TIMELINE_KINDS or not project_mine(e, pid):
                 continue
             is_pre = do_carry and et < since
             if is_pre and e.get("kind") not in _CARRY_KINDS:
                 continue
-            ev = _copy_event(e)
+            ev = _slim_timeline_event(e)
             ev["host"] = h
             (pre_by_host[h] if is_pre else by_host[h]).append(ev)
     out: dict[str, list[_Event]] = {}
     for h in host_list:
-        items = list(by_host[h])
-        if glob:
-            items.extend(_copy_event(g) for g in glob)
-        if do_carry:
-            pre_h = pre_by_host[h] + ([_copy_event(g) for g in pre_glob] if pre_glob else [])
-            if pre_h:
-                items = _carry_open_events(pre_h, since) + items
+        items = _aggregate_wait_events(by_host[h])
+        if do_carry and pre_by_host[h]:
+            items = _carry_open_events(pre_by_host[h], since) + items
         out[h] = sorted(items, key=lambda e: e["t"])
-    return out
+    glob_out = (_carry_open_events(pre_glob, since) + glob) if (do_carry and pre_glob) else glob
+    glob_out.sort(key=lambda e: e["t"])
+    return out, glob_out
+
+
+def project_host_events(pid: str, hosts: list[str], since: float, *, carry_since: float | None = None) -> dict[str, list[_Event]]:
+    """返回各主机合并项目级全局指令后的时间线事件（复用 project_timeline_events；HTTP 接口直接下发顶层 global_events）。"""
+    by_host, glob_out = project_timeline_events(pid, hosts, since, carry_since=carry_since)
+    if not glob_out:
+        return by_host
+    return {
+        h: sorted([*rows, *(_copy_event(g) for g in glob_out)], key=lambda e: e["t"])
+        for h, rows in by_host.items()
+    }
 
 
 def records_sig() -> DB.CacheSignature:
-    """events 与 hostlog 的轻量单调版本签名（唯一实现），供 /records.json 与 events.json 缓存失效（#511）。"""
+    """events 与 hostlog 的轻量单调版本签名（唯一实现），供 /records.json 缓存失效（#511）。"""
     return DB.records_sig()
+
+
+def project_events_sig(pid: str, hosts: list[str], *, include_usage: bool = False) -> tuple:
+    """本项目关联主机与项目级全局指令的轻量单调版本签名（唯一实现，#1589），供 /p/<id>/events.json 缓存失效。"""
+    return DB.project_events_sig(pid, hosts, include_usage=include_usage)
 
 
 def events_sig() -> DB.CacheSignature:

@@ -1300,8 +1300,13 @@ function closeKpi() {
 
 /* ---------- 时间线（GPU 利用率、主机事件带、车道；可拖动、缩放） ---------- */
 const GAP_S = 600;
-let EV = {events: {}, occ: {}, colors: {}, person_colors: {}};   // 经 serve 打开时取 events.json：主机 30 天事件、同机别的项目的占用、项目色与脱敏无碰撞人员色（本项目的存储在快照的 storage）
-const evs = h => EV.events?.[h] || [];
+let EV = {events: {}, occ: {}, colors: {}, person_colors: {}};   // 经 serve 打开时取 events.json：主机时间线事件（可选顶层 global_events 放项目级全局指令）、同机别的项目的占用、项目色与脱敏无碰撞人员色（本项目的存储在快照的 storage）
+const evs = h => {
+  const local = EV.events?.[h] || [], glob = EV.global_events;
+  if (!glob || !glob.length) return local;
+  if (!local.length) return glob;
+  return [...local, ...glob].sort((a, b) => (a.t || 0) - (b.t || 0));
+};
 tlInit({get: (k, d) => LS.get(k, d), set: (k, v) => LS.set(k, v), now: () => NOW, draw: () => drawTimeline(),
   all: () => { const js = D.jobs, t0s = [...js.map(jobT0).filter(Boolean), ...(D.attempts || []).map(x => x.t0)]; return tlSpan(t0s, t0s.length ? [...js.map(barT1).filter(Boolean), ...(D.hosts || []).map(h => expiryOf(h, NOW)?.t).filter(Boolean)] : []); },
   near: () => D.jobs.map(j => [jobT0(j), barT1(j), j.status === "running" || j.status === "queued"])});
@@ -1524,9 +1529,10 @@ function gapWhy(l, a, b, hb, hbCache) {
           if (!qend) qend = {t: e.t, hosts: new Set([hid])};
           else { qend.t = Math.min(qend.t, e.t); qend.hosts.add(hid); }
         } else if (e.kind === "wait") {
+          const cnt = Number.isFinite(e.n) && e.n > 1 ? e.n : 1;
           const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
-          if (prev) { prev.t = Math.max(prev.t, e.t); prev.n++; prev.hosts.add(hid); }
-          else waits.set(key, {t: e.t, name: e.name || "", why, n: 1, hosts: new Set([hid])});
+          if (prev) { prev.t = Math.max(prev.t, e.t); prev.n += cnt; prev.hosts.add(hid); }
+          else waits.set(key, {t: e.t, name: e.name || "", why, n: cnt, hosts: new Set([hid])});
         }
       }
     }
@@ -1544,9 +1550,10 @@ function gapWhy(l, a, b, hb, hbCache) {
       if (!mine(e) || e.t < a - 120 || e.t > b) continue;
       if (e.kind === "qend") out.push({p: 6, t: e.t, short: t("member.page_gap_qend"), text: t("member.page_gap_qend_one", {at: ts(e.t)})});
       else if (e.kind === "wait") {
+        const cnt = Number.isFinite(e.n) && e.n > 1 ? e.n : 1;
         const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
-        if (prev) { prev.t = Math.max(prev.t, e.t); prev.n++; }
-        else waits.set(key, {t: e.t, name: e.name || "", why, n: 1});
+        if (prev) { prev.t = Math.max(prev.t, e.t); prev.n += cnt; }
+        else waits.set(key, {t: e.t, name: e.name || "", why, n: cnt});
       }
     }
     for (const w of waits.values()) {

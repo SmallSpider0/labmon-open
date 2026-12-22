@@ -860,6 +860,7 @@ export interface ProjectSnap {
 
 export interface ProjectEvents {
   events: Readonly<Record<string, readonly Record<string, unknown>[]>>;
+  global_events?: readonly Record<string, unknown>[];
   occ: Readonly<Record<string, readonly Record<string, unknown>[]>>;
   colors: Readonly<Record<string, string>>;
   person_colors?: Readonly<Record<string, string>>;
