@@ -1637,6 +1637,26 @@ def owns(who: Ident, pid: str) -> bool:
     return who.role == "admin" or owner_of(pid) == who.name
 
 
+def _ephemeral_member(who: Ident, h: Mapping[str, Any]) -> bool:
+    from . import colabpool as CLP
+    return _host_colab_pool_allowed(h, CLP.user_pool_ids(who) if h.get("colab_pool") else set())
+
+
+def ephemeral_projects(h: Mapping[str, Any], *, who: Ident | None = None) -> set[str]:
+    """临时实例当前绑定的项目。指定账号时仅返回可操作的项目，拼卡清空后不再沿用原绑定。"""
+    if who is not None and not _ephemeral_member(who, h):
+        return set()
+    if h.get("colab_pool"):
+        from .colab_pool.leases import slot_projects
+        slots = slot_projects(h["colab_pool"], h.get("id"), h.get("instance_id"))
+        if slots is not None:
+            if who is None or who.role == "admin":
+                return slots
+            return {pid for pid in slots if owns(who, pid)}
+    pid = str(h.get("project") or "")
+    return {pid} if pid and (who is None or owns(who, pid)) else set()
+
+
 def may_host(who: Ident, hid: str) -> bool:
     """能不能用这台主机（worker add、status、fit、project init，只给某几台的暂停与优先，队列 API）：
     - 管理员可用公共/算力池/本人主机，但不可使用他人个人私有主机（is_other_private_host，#479）；
@@ -1665,7 +1685,7 @@ def may_host(who: Ident, hid: str) -> bool:
     from . import ephemeral as EP
     eph = EP.active_agent_host(str(hid))
     if eph is not None:
-        return owns(who, str(eph.get("project") or ""))
+        return bool(ephemeral_projects(eph, who=who))
     try:
         return str(hid) in user_pool_hosts(who)
     except ConfigError:
@@ -1757,14 +1777,19 @@ def can_share_public_host(h: Mapping[str, Any]) -> bool:
 
 def can_manage_host(who: Ident | None, h: Mapping[str, Any] | None) -> bool:
     """主机管理权唯一判定（管理权与使用权彻底解耦，#481）：
-    - 临时 Agent 主机（source == 'ephemeral'）：项目主人或管理员可管理；
+    - 临时 Agent 主机（source == 'ephemeral'）：管理员可管理，普通成员须拥有全部在用项目；
     - 个人主机（is_personal_host，含已共享的个人独立机与 member_auto）：严格仅机主本人（host_owner == who.name）可管理，
       即便管理员被机主显式列入 users 白名单也一律无管理权；
     - 非个人主机（公共固定独立机、集群机、借用机）：仅管理员可管理。"""
     if who is None:
         return True
     if h is not None and CP.host_caps(h).source == "ephemeral":
-        return who.role == "admin" or owns(who, str(h.get("project") or ""))
+        if who.role == "admin":
+            return True
+        if not _ephemeral_member(who, h):
+            return False
+        bound = ephemeral_projects(h)
+        return bool(bound) and all(owns(who, pid) for pid in bound)
     if is_personal_host(h):
         return _is(host_owner(h), who.name)
     return who.role == "admin"
@@ -1783,12 +1808,11 @@ def is_non_owner_personal(who: Ident | str | None, h: Mapping[str, Any] | None) 
 
 def can_host_project(who: Ident | None, h: Mapping[str, Any] | None, pid: str, *, own_projs: set[str] | None = None) -> bool:
     """who 在主机 h 上是否允许操作项目 pid（唯一判定，#481）：
-    - 临时 Agent 主机（source == 'ephemeral'）：严格只允许操作该实例所属单个项目（含管理员亦禁止跨项目混跑）；
+    - 临时 Agent 主机（source == 'ephemeral'）：仅允许操作绑定项目，拼卡时普通成员仅限本人槽位，池内管理员可操作全部在用槽位；
     - 非个人主机、who 为 None 或 who 为该机机主本人：返回 True；
     - who 为该个人主机的非机主使用者（含被共享管理员）：仅当 pid 归属 who 本人项目（管理员为 admin_projects，普通用户为 access.projects）返回 True。"""
     if h is not None and CP.host_caps(h).source == "ephemeral":
-        ep_pid = str(h.get("project") or "")
-        return bool(pid) and str(pid) == ep_pid and (who is None or who.role == "admin" or owns(who, ep_pid))
+        return bool(pid) and str(pid) in ephemeral_projects(h, who=who)
     if who is None or not is_non_owner_personal(who, h):
         return True
     allowed = own_projs if own_projs is not None else (admin_projects(who) if who.role == "admin" else access(who).projects)
@@ -1798,7 +1822,7 @@ def can_host_project(who: Ident | None, h: Mapping[str, Any] | None, pid: str, *
 def need_host_project(who: Ident | None, hid: str, pid: str, *, host_cfg: dict | None = None,
                       own_projs: set[str] | None = None,
                       msg: str = "在他人共享的个人主机上只能操作你自己名下的项目") -> None:
-    """在他人共享的个人主机或单项目临时主机上，强制要求操作对象 pid 归属合法项目（复用 can_host_project，唯一实现，#481/#739）。
+    """在他人共享的个人主机或临时主机上，强制要求操作对象 pid 归属合法项目（复用 can_host_project，唯一实现，#481/#739）。
     非个人常驻主机或机主本人不额外限制。"""
     if who is None:
         return
@@ -1808,13 +1832,13 @@ def need_host_project(who: Ident | None, hid: str, pid: str, *, host_cfg: dict |
         h = EP.active_agent_host(str(hid))
     if not can_host_project(who, h, pid, own_projs=own_projs):
         if h is not None and CP.host_caps(h).source == "ephemeral":
-            raise Denied(403, f"临时主机 {hid} 仅归属项目 {h.get('project')}，禁止操作其他项目")
+            raise Denied(403, f"临时主机 {hid} 仅允许操作已绑定且有权限的项目")
         raise Denied(403, msg)
 
 
 def need_host_manage(who: Ident, hid: str) -> None:
     """要求 who 对主机 hid 拥有管理权（worker start/stop/limit、整机 drain/undrain、host return/restore 共用，#481/#739）：
-    临时 Agent 主机放行项目主人与管理员；个人主机严格仅放行 owner 本人（含被共享管理员在内一律 403）；非个人主机仅放行管理员。"""
+    临时 Agent 主机放行全部在用项目的共同主人与管理员；个人主机严格仅放行 owner 本人（含被共享管理员在内一律 403）；非个人主机仅放行管理员。"""
     raw = next((h for h in user_hosts() if str(h.get("id")) == str(hid)), None)
     if raw is None:
         from . import ephemeral as EP
@@ -1965,7 +1989,7 @@ def _host_visibility(
     my_colab_pools: set[str] | None = None,
 ) -> tuple[set[str], set[str]]:
     """一次遍历返回隐藏主机与可见临时机。共享名单只从当前配置读取；
-    临时机认所属项目，且绑定了 Colab 池（或 tenancy='colab_pool'）的主机必须同时满足实时池成员资格（R1 P1-1）。"""
+    临时机须命中本人在用项目，且绑定了 Colab 池（或 tenancy='colab_pool'）的主机必须同时满足实时池成员资格（R1 P1-1）。"""
     from . import colabpool as CLP
     if configured is None:
         try:
@@ -1985,7 +2009,7 @@ def _host_visibility(
             hidden.add(hid)
             continue
         if hc.source == "ephemeral":
-            if h.get("project") in projects:
+            if ephemeral_projects(h) & projects:
                 ephs.add(hid)
             else:
                 hidden.add(hid)
@@ -3349,9 +3373,9 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
                 vis_pools: set[str] | frozenset[str] | None = None,
                 my_colab_pools: set[str] | frozenset[str] | None = None, people=None, times=None) -> HostView:
     """共享/算力池/公共主机快照的唯一投影函数（#442/#479/#518/#528/#550，管理员与普通用户共用）：
-    - 普通用户（admin=False）或被共享管理员查看他人个人独立机（admin=True, keep_others=False）：
+    - 普通用户（admin=False）或管理员查看他人共享的个人独立机（admin=True, keep_others=False）：
       彻底裁剪快照中的他人项目名、任务名、命令、路径、日志与目录明细，保留匿名资源占位与他项聚合数（other_load）；
-    - 管理员查看可见的公共/算力池/本人主机（admin=True 且 keep_others 不为 False）：
+    - 管理员查看可见的公共/算力池/临时/本人主机（admin=True 且 keep_others 不为 False）：
       保留各人各项目的真实在跑/排队/等待/推演/已完成/gpu_procs/share/overrides/work_disk/borrow 明细，不脱敏为他人占用；
       若传入 exclude_projs（仅在隐藏私有主机/他人个人共享机上运行的项目），从跨主机汇总的 status.share 中裁剪这些私有项目记账；
     - 两者均按主机、能力与状态白名单投影，置空 log、截留最近 VIEW_DONE_MAX 条 done；
@@ -3422,6 +3446,8 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     if "done" in nh and isinstance(nh["done"], list):
         own_done = [_clean_done_row(r, own_all_names) for r in raw_done if r.get("project") in own_set]
         nh["done"] = _trim_done(own_done)
+    if nh.get("project") and nh["project"] not in own_set and CP.caps_of_entry(h).source == "ephemeral":
+        nh["project"] = None
     _clean_restricted_fields(nh, own_set, admin=admin)
     if board := nh.pop("shared_board", None):
         hid = h.get("id")
@@ -3748,7 +3774,7 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
 
 def _admin_detail_hosts(who: Ident, snap: dict | None, vis_hosts: set[str]) -> set[str]:
     """管理员视角下允许保留各人项目占用明细的主机 ID 集合（唯一实现，#550）：
-    严格限定为管理员具有管理权的可见公共主机、算力池主机与本人主机（复用 can_manage_host，配置优先于快照）；
+    严格限定为管理员具有管理权的可见公共主机、算力池主机、临时主机与本人主机（复用 can_manage_host，配置优先于快照）；
     他人显式共享给管理员的个人独立主机（owner 非空且非当前管理员）不在其中，继续按仅本人项目脱敏。"""
     cfg_by_id: dict[str, dict] = {}
     try:
@@ -5572,23 +5598,35 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
 def visible_ephemeral(who: Ident | None, snap: dict | None, project: str | None = None) -> list[dict]:
     """返回当前用户可见的在线临时实例快照条目（唯一实现，#690 U9 / S4）：
     - who is None：返回全部在线临时实例；
-    - 管理员：仅返回所属项目在 admin_projects(who) 内的在线临时实例；
-    - 普通用户：仅返回所属项目在 access(who).projects 内的在线临时实例；
+    - 登录用户须有本人项目在用，绑定池时还须是池成员。管理员可看同卡各人明细，普通成员只看本人明细；
     - 传了 project 时进一步限定为该项目的在线临时实例。"""
     raw = (snap or {}).get("hosts") or []
     ephs = [e for e in raw if isinstance(e, dict) and e.get("id") and CP.caps_of_entry(e).source == "ephemeral"]
     if not ephs:
         return []
-    mcp = None
-    if who is not None:
-        from . import colabpool as CLP
-        mcp = CLP.user_pool_ids(who)
-        projs = admin_projects(who) if who.role == "admin" else access(who, snap).projects
-        ephs = [e for e in ephs if e.get("project") in projs and _host_colab_pool_allowed(e, mcp)]
+    if who is None:
+        return [_host_view_fields(e, _HOST_KEYS, None) for e in ephs
+                if not project or project in ephemeral_projects(e)]
+    from . import colabpool as CLP
+    admin = who.role == "admin"
+    projs = admin_projects(who) if admin else set(visible_project_owners(who))
     if project:
-        ephs = [e for e in ephs if e.get("project") == project]
-    # 主机列表会直接使用临时机随快照携带的 caps，须和总览使用同一字段边界。
-    return [_host_view_fields(e, _HOST_KEYS, mcp) for e in ephs]
+        projs = projs & {project}
+    if not projs:
+        return []
+    mcp = CLP.user_pool_ids(who)
+    rows = []
+    for e in ephs:
+        if not _host_colab_pool_allowed(e, mcp) or not (ephemeral_projects(e) & projs):
+            continue
+        row = _clean_host(e, projs, admin=admin, keep_others=admin, my_colab_pools=mcp)
+        # 临时实例清单只从 worker 取公共根，不放宽通用状态白名单。
+        st = e.get("status")
+        status = row.get("status")
+        if isinstance(status, dict) and isinstance(st, dict) and isinstance(st.get("public_root"), str):
+            status["public_root"] = st["public_root"]
+        rows.append(dict(row))
+    return rows
 
 
 def check_host_feature(hid: str, feature: str, *, who: Ident | None = None, snap: dict | None = None) -> str | None:

@@ -481,9 +481,10 @@ def check_compute_target(pid: str, target: str, *, who: Actor | None = None, hos
     from . import ephemeral as EP
     eph = EP.active_agent_host(t)
     if eph is not None:
-        if str(eph.get("project") or "") == str(pid):
+        from . import users as U
+        if str(pid) in U.ephemeral_projects(eph):
             return None
-        return f"临时主机 {t} 归属项目 {eph.get('project')}，不能用于项目 {pid}"
+        return f"临时主机 {t} 未绑定项目 {pid}"
     if hosts is None:
         hosts = active_hosts()
     if pool_map is None:

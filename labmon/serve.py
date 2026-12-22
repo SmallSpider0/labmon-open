@@ -2022,7 +2022,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if sub in ("stop", "limit") and hid:
             eph = EP.active_agent_host(hid)
-            if eph is not None and U.owns(who, str(eph.get("project") or "")):
+            if eph is not None and U.can_manage_host(who, eph):
                 return True
         U.need_external_host(who, hid)
         return True
@@ -2040,7 +2040,7 @@ class Handler(BaseHTTPRequestHandler):
                 U.need_host_manage(who, hid)
             return True
         eph = EP.active_agent_host(hid) if hid else None
-        if eph is not None and U.owns(who, str(eph.get("project") or "")):
+        if eph is not None and U.can_manage_host(who, eph):
             return True
         raise U.Denied(403, "这件事只有管理员能做（普通用户仅可 drain 本人项目的临时 Agent 主机）")
 
@@ -2062,10 +2062,14 @@ class Handler(BaseHTTPRequestHandler):
             return True
         m = EPHEMERAL_STOP_PATH.fullmatch(path)
         hid = unquote(m[1]) if m else ""
+        eph = EP.active_agent_host(hid)
+        if eph is not None:
+            if not U.can_manage_host(who, eph):
+                raise U.Denied(403, "只能停止自己项目的临时主机")
+            return True
         pid = EP.owner_project(hid)
-        if pid is None:
+        if pid is None or not U.owns(who, pid):
             raise U.Denied(403, "只能停止自己项目的临时主机")
-        U.need_project(who, pid)
         return True
 
     def _own_ephemeral_cleanup(self, r: Route, path: str, who: U.Ident) -> bool:
