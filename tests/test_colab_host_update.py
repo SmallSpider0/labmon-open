@@ -225,6 +225,48 @@ class HostUpdateTest(MediumTest):
             self.wait_install()
             update.assert_called_once_with(NEW, auto=True, source=mock.ANY)
 
+    def test_autosync_finishing_defers_update_without_starvation(self):
+        d = self.daemon
+        job = dict(
+            instance_id="vm", attempt_id="att", lease_id="lease", lease_gen=1,
+            vm_launch_op_id="launch", job_id=1, pool_id=d.pool_id, session_name="s1",
+            binding_id="b", binding_generation=1, folder_id="f", relative_dir="projects/p",
+            submitted_by="m", project="p", endpoint="e", public=None, public_binding=None,
+            public_generation=None, drive_stage="finalizing", verified=False,
+        )
+        receipt = dict(
+            instance_id="vm", attempt_id="att", lease_id="lease", lease_gen=1,
+            vm_launch_op_id="launch", job_id=1, state="verified",
+            final_gen="g1", folder_id="out", generation="g1", assignment=dict(job),
+        )
+        d.auto_sync.current["s1"] = dict(job)
+        with mock.patch.object(d.auto_sync, "retry", {}), mock.patch.object(host.dist, "installed", return_value=True):
+            # finalizing 且 runtime 缺失时不饿死升级
+            d.sharing.runtime = None
+            self.assertTrue(d._update_idle())
+            # finalizing 且 runtime 就绪时暂缓升级
+            d.sharing.runtime = (mock.Mock(), {})
+            self.assertFalse(d._update_idle())
+            with d.auto_sync.lock:
+                self.assertFalse(d._update_idle(sync_locked=True))
+            # runtime 缺失但已落 verified 回执（只需纯 guard_accept）必须暂缓升级
+            d.sharing.runtime = None
+            d.state.note_managed_session("s1", dict(sync_receipt=receipt))
+            self.assertFalse(d._update_idle())
+            # 超过失败次数上限后放行，避免饿死升级
+            d.auto_sync.retry["s1"] = (3, 0)
+            self.assertTrue(d._update_idle())
+            # 超过短时收尾窗口后同样放行（且不重置计时）
+            d.auto_sync.retry.clear()
+            d.auto_sync._finishing_since["s1"] = ("verified", 0.0)
+            self.assertFalse(d.auto_sync.has_pending_work(now=200.0))
+            self.assertFalse(d.auto_sync.has_pending_work(now=200.0))
+            # running 长任务不阻塞升级
+            d.state.note_managed_session("s1", dict(sync_receipt=None))
+            d.auto_sync.current["s1"] = dict(job, drive_stage="running")
+            d.sharing.runtime = (mock.Mock(), {})
+            self.assertTrue(d._update_idle())
+
     def test_source_unknown_stale_and_cooldown(self):
         with mock.patch.object(client, "install_update") as update:
             self.installed.return_value = False

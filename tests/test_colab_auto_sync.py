@@ -1092,6 +1092,28 @@ class PoolFlow(MediumTest):
         res = DP.results(self.proj, self.member, pool=self.pid, job_id=job["job_id"])
         self.assertEqual(res[job["attempt_id"]]["drive_result"]["state"], "expired")
 
+    def test_verified_delivery_dispatches_accept_without_drive_sync_ready(self):
+        _, job = self.prepared()
+        self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
+        proof = dict(job, state="verified", folder_id="private-folder", generation="gen1", final_gen="g1")
+        verified, = self.exchange(proof)
+        self.assertTrue(verified["verified"])
+        self.hb["drive_sync_ready"] = False
+        try:
+            # 已 drive_verified 的收尾任务即使 drive_sync_ready=False 也继续下发 accept
+            again, = self.exchange()
+            self.assertEqual(again["verified"], verified["verified"])
+            self.assertEqual(again["attempt_id"], job["attempt_id"])
+            # 不可借 drive_sync_ready=False 期间的 sync_receipts 篡改 drive_verified
+            alt = dict(proof, generation="gen2", final_gen="g2")
+            still, = self.exchange(alt)
+            self.assertEqual(still["verified"], verified["verified"])
+            # 尚未 drive_verified 的任务仍受 drive_sync_ready 门禁阻断
+            self.transaction(lambda conn, g, c: c.pop("drive_verified", None))
+            self.assertFalse(self.exchange())
+        finally:
+            self.hb["drive_sync_ready"] = True
+
     def test_auto_sync_cleanup_race_warm_idle_and_reuse_second_job(self):
         from labmon import labmon_agent
         _, job = self.prepared()
@@ -1686,6 +1708,95 @@ class ManagedSession(MediumTest):
         self.assertIn("error=ProbeError kind=timeout", str(log.call_args))
         self.assertNotIn("private", str(log.call_args))
         self.assertNotIn("/home", str(log.call_args))
+
+    def test_verified_accept_runs_without_drive_runtime(self):
+        self.finish_upload()
+        receipt, = self.engine.receipts()
+        self.job.update(verified=self.engine.proof(receipt))
+        self.probe.reset_mock()
+        self.engine.retry.clear()
+        self.host.sharing.runtime = None
+        self.host.sharing.report = dict(self.host.sharing.report, drive_sync_ready=True)
+        self.tick_delivery()
+        self.probe.assert_called_once()
+        self.assertEqual(self.probe.call_args.kwargs["drive_action"], "accept")
+        self.assertEqual(G.read_guard_state(self.guard)["delivery_accepted"], receipt["final_gen"])
+        self.assertEqual(self.actions, ["prepare", "push_out"])
+
+    def test_board_verified_without_local_receipt_skips_transfer_when_runtime_none(self):
+        self.finish_upload()
+        receipt, = self.engine.receipts()
+        self.host.state.note_managed_session(self.name, dict(sync_receipt=None))
+        self.host.sharing.runtime = None
+        self.job.update(verified="unmatched-proof")
+        self.probe.reset_mock()
+        self.engine.retry.clear()
+        self.tick_delivery()
+        self.probe.assert_called_once()
+        self.assertNotEqual(self.probe.call_args.kwargs.get("drive_action"), "pushing_out")
+        self.assertEqual(self.actions, ["prepare", "push_out"])
+
+    def test_blocks_delivery_check_shared_slot_finishing(self):
+        self.finish_upload(shared=True)
+        key = (self.name, self.job["attempt_id"])
+        self.engine.current = {key: dict(self.job, drive_stage="finalizing")}
+        self.assertTrue(self.engine.blocks_delivery_check(self.name))
+        self.host.state.note_managed_session(self.name, dict(slot_receipts={}))
+        self.engine.current = {key: dict(self.job, drive_stage="running")}
+        self.assertFalse(self.engine.blocks_delivery_check(self.name))
+
+    def test_delivery_check_skips_confirmed_auto_and_backs_off_probe_error(self):
+        host = self.host
+        local = dict(instance_id="vm", launch_op_id="launch", lease_gen=1, sync_mode="auto")
+        host.state.note_managed_session(self.name, local)
+        local = host.state.managed_sessions()[self.name]
+        auto_status = dict(sync_mode="auto", guard_state="active", attempt_id="a1", lease_gen=1, lease_id="l1")
+        clock = [100.0]
+        mono = lambda: clock[0]
+        with (patch("labmon.colab_cli.session_guard"),
+              patch.object(host, "_vm_status", return_value=auto_status) as probe):
+            host._check_delivery(self.name, local, mono=mono)
+            cur = host.state.managed_sessions()[self.name]
+            clock[0] += 30.0
+            host._check_delivery(self.name, cur, mono=mono)
+            self.assertEqual(probe.call_count, 1)
+            clock[0] += 100.0
+            host._check_delivery(self.name, cur, mono=mono)
+            self.assertEqual(probe.call_count, 2)
+        clock[0] = 500.0
+        with (patch("labmon.colab_cli.session_guard"),
+              patch.object(host, "_vm_status", side_effect=CR.ProbeError("net", "transient")) as probe):
+            cur = host.state.managed_sessions()[self.name]
+            for expected_delay in (30.0, 60.0, 120.0, 300.0):
+                with self.assertRaises(CR.ProbeError):
+                    host._check_delivery(self.name, cur, mono=mono)
+                prev_calls = probe.call_count
+                clock[0] += expected_delay - 1.0
+                host._check_delivery(self.name, cur, mono=mono)
+                self.assertEqual(probe.call_count, prev_calls)
+                clock[0] += 1.0
+        with (patch("labmon.colab_cli.session_guard"),
+              patch.object(host, "_vm_status", return_value={}) as probe):
+            host._check_delivery(self.name, cur, mono=mono)
+            self.assertEqual(probe.call_count, 1)
+            self.assertNotIn(self.name, host._delivery_check_state)
+
+    def test_push_out_final_ok_false_logs_verify_skip(self):
+        def incomplete(action, cfg, **kwargs):
+            result = self.remote(action, cfg, **kwargs)
+            if action == "push_out":
+                result["final_ok"] = False
+            return result
+
+        with patch.object(CD, "run_remote_drive_action", incomplete):
+            self.finish_upload()
+        self.assertFalse(self.engine.receipts())
+        messages = "\n".join(str(c) for c in self.messages.call_args_list)
+        self.assertIn("step=transfer_done", messages)
+        self.assertIn("step=verify_skip", messages)
+        self.assertIn("reason=final_ok_false", messages)
+        self.assertNotIn("step=verified", messages)
+        self.assertNotIn("step=done", messages)
 
     def test_restart_checkpoint_and_failure(self):
         self.launch()
