@@ -2792,6 +2792,30 @@ module.exports = function register(ctx) {
     has(idleCoolHtml, "池默认：L4 → A100", "无活跃任务仅剩冷却时显示过滤不可用档位后的池默认顺位");
     ok(run(C, 'colabGrabTargetsText(_colabEffectiveTargets([{accel:"T4"}], {"T4:std":true}))') === "T4",
       "全部档位不可用时应回退原列表，不返回空串掩盖配置");
+    // 显式空交集 targets: [] 表示无匹配档位（已阻塞），绝不能回退为池默认
+    const emptyIntGp = {
+      next_check_at: now + 30, targets: [{accel: "L4"}, {accel: "A100"}],
+      tasks: [{id: "t-blk", job_name: "blk-job", status: "waiting", try_count: 1, targets: []}],
+    };
+    const emptyIntHtml = run(C, `colabGrabProgressSec({pool_id:"colab:boss", provider_online:true, grab_progress:${JSON.stringify(emptyIntGp)}}, ${now})`);
+    const emptyBadgeM = emptyIntHtml.match(/data-help="colab_grab_progress"[\s\S]*?<span class="badge b-mute tag-sm"([^>]*)>([^<]*)<\/span>/);
+    ok(emptyBadgeM && emptyBadgeM[2] === "无匹配档位", "targets:[] 时顶栏灰胶囊应显示「无匹配档位」：" + (emptyBadgeM && emptyBadgeM[2]));
+    ok(emptyBadgeM && emptyBadgeM[1].includes("不在当前池允许范围内") && !emptyBadgeM[1].includes("当前实际抢卡顺位"),
+      "targets:[] 时顶栏 tooltip 应说明已阻塞而非声称当前实际抢卡顺位");
+    has(emptyIntHtml, "无匹配档位", "主卡任务行 targets:[] 应显示「无匹配档位」");
+    ok(!emptyIntHtml.includes(">L4 → A100<"), "主卡任务行 targets:[] 不得回退成池默认 L4 → A100");
+    ok(run(C, `colabGrabNextInfo(${JSON.stringify(emptyIntGp)}, ${now}, {provider_online:true})`) === null,
+      "仅含 targets:[] 阻塞任务时 colabGrabNextInfo 应跳过而不借池默认算出假倒计时");
+    const emptyDrw = run(C, `(() => {
+      const prev = CGRAB;
+      CGRAB = {pid: "colab:boss", loading: false, busy: false, err: null, note: null, cfg: {targets: [{accel:"L4"}], interval_s: "30", default_wait_h: "0"},
+        data: {is_owner: true, targets: [{accel:"L4"}, {accel:"A100"}], grab: {tasks: [{id: "t-blk", job_name: "blk-job", status: "waiting", try_count: 1, targets: []}], history: []}}};
+      const h = colabGrabDrawer("colab:boss");
+      CGRAB = prev;
+      return h;
+    })()`);
+    has(emptyDrw, "无匹配档位", "抢卡抽屉任务行 targets:[] 应显示「无匹配档位」");
+    ok(!emptyDrw.includes("L4 → A100 · 第 1 次尝试"), "抢卡抽屉任务行 targets:[] 不得回退成池默认顺位");
     const rNoWait = nextOf({
       targets: baseT, next_check_at: now + 300,
       tasks: [{id: "t-p", status: "paused", try_count: 1, next_retry_at: null}],

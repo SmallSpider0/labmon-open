@@ -1072,6 +1072,26 @@ function _colabEffectiveTargets(targets, ineligibleTiers) {
 }
 
 /**
+ * 解析单条抢卡任务的实际目标顺位文案（唯一实现）：
+ * - 仅当 !Array.isArray(task.targets)（字段缺失/旧快照兼容）时才回退 fallbackTargets；
+ * - 显式空数组 targets: [] 表示无匹配档位（已阻塞），绝不回退成池默认。
+ * @param {any} task
+ * @param {any} fallbackTargets
+ * @param {any} [ineligibleTiers]
+ * @param {{useMatched?: boolean}} [opts]
+ * @returns {string}
+ */
+function _colabTaskTargetsText(task, fallbackTargets, ineligibleTiers, opts = {}) {
+  if (opts.useMatched && task?.matched_target?.accel) {
+    return colabGrabTargetsText([], task.matched_target);
+  }
+  const hasExplicit = Array.isArray(task?.targets);
+  if (hasExplicit && !task.targets.length) return t("colab.targets_none");
+  const raw = hasExplicit ? task.targets : fallbackTargets;
+  return colabGrabTargetsText(_colabEffectiveTargets(raw, ineligibleTiers));
+}
+
+/**
  * 归一化不可用档位键集合（兼容后端 dict / 数组 / Set）。
  * @param {any} raw
  * @returns {Set<string>}
@@ -1421,7 +1441,8 @@ function colabGrabNextInfo(gp, now, pool = null) {
       if (expAt != null && expAt <= now) continue;
       const r = t.next_retry_at;
       const retryReady = (typeof r === "number" && Number.isFinite(r) && r > now) ? r : now;
-      const tTargets = Array.isArray(t.targets) && t.targets.length ? t.targets : gp.targets;
+      if (Array.isArray(t.targets) && !t.targets.length) continue;
+      const tTargets = Array.isArray(t.targets) ? t.targets : gp.targets;
       const coolReady = _colabTierAllCoolUntil(tTargets, tierCool, now, ineligSet);
       if (coolReady === "all_ineligible") continue;
       const taskReadyAt = coolReady != null ? Math.max(retryReady, coolReady) : retryReady;
@@ -3926,15 +3947,14 @@ function colabGrabProgressSec(p, now) {
   let headTargetTxt = t("colab.gp_pool_default_targets", {targets: poolEffTxt});
   let headTargetTip = t("colab.gp_pool_default_targets_tip");
   if (activeTasks.length) {
-    const uniqTargets = [...new Set(activeTasks.map(task => {
-      const rawT = Array.isArray(task?.targets) && task.targets.length ? task.targets : gp.targets;
-      return colabGrabTargetsText(_colabEffectiveTargets(rawT, gp.ineligible_tiers));
-    }))];
+    const uniqTargets = [...new Set(activeTasks.map(task => _colabTaskTargetsText(task, gp.targets, gp.ineligible_tiers)))];
     if (uniqTargets.length === 1) {
       headTargetTxt = uniqTargets[0];
-      headTargetTip = uniqTargets[0] !== poolEffTxt
-        ? t("colab.gp_actual_targets_diff_tip", {pool: poolEffTxt})
-        : t("colab.gp_actual_targets_tip");
+      headTargetTip = uniqTargets[0] === t("colab.targets_none")
+        ? t("colab.gp_targets_none_tip", {pool: poolEffTxt})
+        : (uniqTargets[0] !== poolEffTxt
+          ? t("colab.gp_actual_targets_diff_tip", {pool: poolEffTxt})
+          : t("colab.gp_actual_targets_tip"));
     } else {
       headTargetTxt = t("colab.gp_multi_targets");
       headTargetTip = t("colab.gp_multi_targets_tip", {pool: poolEffTxt});
@@ -3973,8 +3993,7 @@ function colabGrabProgressSec(p, now) {
     const reasonTag = reasonMeta && task.last_reason === "session_cap"
       ? `<span class="badge ${reasonMeta.cls} tag-sm">${esc(reasonMeta.label)}</span>`
       : "";
-    const effTaskTargets = _colabEffectiveTargets(Array.isArray(task.targets) && task.targets.length ? task.targets : gp.targets, gp.ineligible_tiers);
-    const tTargets = colabGrabTargetsText(effTaskTargets, task.matched_target);
+    const tTargets = _colabTaskTargetsText(task, gp.targets, gp.ineligible_tiers, {useMatched: true});
     const tryTxt = task.try_count > 0 ? t("colab.gp_try_n", {n: task.try_count}) : t("colab.gp_try_0");
     const errRaw = task.last_err || task.last_note || (reasonMeta ? reasonMeta.note : "");
     const noteTxt = colabFriendlyErr(errRaw, "");
@@ -6344,9 +6363,8 @@ function colabGrabDrawer(pid) {
     const noteTxt = colabFriendlyErr(task.last_err || task.last_note || task.reason || (reasonMeta ? reasonMeta.note : ""), "");
     const tryN = Math.max(Number(task.try_count || 0), Number(task.err_count || 0) + (task.attempt ? 1 : 0));
     const drawerInelig = d?.ineligible_tiers || d?.grab?.ineligible_tiers || pSnap?.grab_progress?.ineligible_tiers;
-    const effTaskTargets = _colabEffectiveTargets(Array.isArray(task.targets) && task.targets.length ? task.targets : (d?.targets || pSnap?.grab_progress?.targets), drawerInelig);
     const metaBits = [
-      colabGrabTargetsText(effTaskTargets, task.matched_target),
+      _colabTaskTargetsText(task, d?.targets || pSnap?.grab_progress?.targets, drawerInelig, {useMatched: true}),
       tryN > 0 ? t("colab.gp_try_n", {n: tryN}) : t("colab.gd_try_none"),
       task.next_retry_at && Number(task.next_retry_at) > now ? t("colab.gp_next_retry", {ts: tsHM(Number(task.next_retry_at))}) : "",
     ].filter(Boolean).join(" · ");
