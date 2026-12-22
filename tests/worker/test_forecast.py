@@ -613,7 +613,7 @@ class HistLogTest(UnitBase, MediumTest):
         self.assertNotEqual(w.durs_key, k0)
 
     def test_waiting_unit_request_replans(self):
-        """等着的单元申请不在清单里：同类有新行、它的预计时长变了，推演当轮重推（不等 FORECAST_EVERY）。"""
+        """单元申请随同类历史更新预计时长，满一分钟后刷新。"""
         now = time.time()
         self.hosts.usage("h0", [usage_row("u_s1", "p", now - 1200, now - 600, est_min=10, rc="0")])
         w = self.w
@@ -625,6 +625,9 @@ class HistLogTest(UnitBase, MediumTest):
         w.reload_hist()
         r = self.req(name="u_s2", est_min=10)
         w.forecast([], [r], {}, now + 1, self.m.POLICY)
+        self.assertEqual(w.plan_key, k0)
+        self.assertEqual(w.forecast_diag["reason"], "soft_throttled")
+        w.forecast([], [r], {}, now + 61, self.m.POLICY)
         self.assertNotEqual(w.plan_key, k0)
 
     def test_decay_acc_window(self):
@@ -1671,7 +1674,7 @@ class PoolContentionForecastTest(UnitBase, MediumTest):
     def test_plan_key_peer_contention_refresh_and_no_thrashing(self):
         # 修复 3（正负双向断言，旧代码必失败）：
         # 正向：同伴机竞争方跑完（即使第三人仍在跑使 contended_now 不变）、
-        #       同伴写 usage.jsonl 改变份额（不改本机 durs_key）、或跨机时钟偏差 t1 > now 写入 DecayAcc.late，均在当轮立即刷新 plan_key；
+        #       同伴写 usage.jsonl 改变份额（不改本机 durs_key）、或跨机时钟偏差 t1 > now 写入 DecayAcc.late，竞争结束即时刷新，历史份额合并刷新；
         # 负向：稳态下同伴无估时滚动 end、超时滚动 overrun_left、c_spans 增长、时间推进半衰期衰减、池外主机写 usage.jsonl、
         #       重建普通 list self.hist，plan_key 100% 恒等，绝不打穿缓存。
         now = 1_700_000_000.0
@@ -1727,24 +1730,24 @@ class PoolContentionForecastTest(UnitBase, MediumTest):
         self.assertNotEqual(k1, k0)
         self.assertEqual(self.w.plan["t"], now + 30)
 
-        # 正向 2：仅新增池内同伴 p2 的已完成 usage.jsonl 记录（不改本机 durs_key 与 peer_by）→ DecayAcc.sig() 立即刷新 plan_key
+        # 正向 2：池内同伴新增已完成记录，历史份额等到刷新窗口
         self.w.hist = list(self.w.hist) + [usage_row("b_done", "pb", now - 600, now + 25, host="p2", cards=1.0, c_spans=[[now - 600, now + 25]])]
         self.w.forecast([], reqs, {}, now + 40, pol)
-        k2 = self.w.plan_key
-        self.assertNotEqual(k2, k1)
-        self.assertEqual(self.w.plan["t"], now + 40)
+        self.assertEqual(self.w.plan_key, k1)
+        self.assertEqual(self.w.forecast_diag["reason"], "soft_throttled")
 
-        # 正向 3：跨机时钟偏差（同伴记录 t1 > now 写入 DecayAcc.late）→ DecayAcc.sig() 同样立即刷新
+        # 正向 3：跨机时钟偏差（同伴记录 t1 > now 写入 DecayAcc.late）→ 合并到同一轮
         self.w.hist = list(self.w.hist) + [usage_row("b_skew", "pb", now - 100, now + 600, host="p2", cards=1.0, c_spans=[[now - 100, now + 600]])]
         self.w.forecast([], reqs, {}, now + 45, pol)
+        self.assertEqual(self.w.plan_key, k1)
+        self.w.forecast([], reqs, {}, now + 90, pol)
         k3 = self.w.plan_key
-        self.assertNotEqual(k3, k2)
-        self.assertEqual(self.w.plan["t"], now + 45)
+        self.assertNotEqual(k3, k1)
 
         # 负向 2：再次稳态推进 +15s（含 late 存在、半衰期继续衰减）→ 命中缓存零打穿
-        self.w.forecast([], reqs, {}, now + 60, pol)
+        self.w.forecast([], reqs, {}, now + 105, pol)
         self.assertEqual(self.w.plan_key, k3)
-        self.assertEqual(self.w.plan["t"], now + 45)
+        self.assertEqual(self.w.plan["t"], now + 90)
 
     def test_simulate_card_cap_worst_case_perf(self):
         # 8 卡机 × 10 条并行清单 × 20 行（200 行），8 卡全带 card_cap=1（前 10 分钟内依次清空）：验证全部排上且远低于预算
