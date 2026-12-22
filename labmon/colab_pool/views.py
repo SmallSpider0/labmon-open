@@ -1235,6 +1235,52 @@ def _slot_summary(card, attempts):
     return dict(slots=slots, **{"reserved_" + key: sum(s[key] for s in slots) for key in ("vram_gb", "ram_gb", "cpus")})
 
 
+def _ep_live_metrics(iid: str | None, ep_rec: Mapping[str, Any] | None,
+                     snap_host: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    """只投影同一实例的物理数值。显存用 MiB，内存用 GiB，CPU 用核数。"""
+    if not iid:
+        return None
+
+    def number(value):
+        return value if WP._fin(value) and value >= 0 else None
+
+    info = {}
+    if snap_host and snap_host.get("instance_id") == iid:
+        info = _mapping_or_empty(_mapping_or_empty(snap_host.get("status")).get("info"))
+    if info:
+        mem = _mapping_or_empty(info.get("mem"))
+        mem_used = number(mem.get("used"))
+        mem_total = number(mem.get("limit")) or number(mem.get("total"))
+        cpu_used = number(info.get("cpu_used"))
+        cpu_total = number(info.get("cpu_quota")) or number(info.get("nproc"))
+        raw_gpus = info.get("gpus")
+    elif ep_rec and ep_rec.get("instance_id") == iid and ep_rec.get("state", "online") == "online":
+        mem = _mapping_or_empty(ep_rec.get("mem"))
+        mem_used = number(mem.get("used_gb"))
+        mem_total = number(mem.get("limit_gb"))
+        cpu_total = number(ep_rec.get("cpu_count"))
+        pct = number(ep_rec.get("cpu_pct"))
+        cpu_used = round(pct / 100 * cpu_total, 2) if cpu_total and pct is not None and pct <= 100 else None
+        raw_gpus = ep_rec.get("gpus")
+    else:
+        return None
+    gpus = []
+    for gpu in raw_gpus if isinstance(raw_gpus, list) else ():
+        if not isinstance(gpu, Mapping):
+            continue
+        used = number(gpu.get("used" if info else "mem_used"))
+        total = number(gpu.get("total" if info else "mem_total"))
+        util_pct = number(gpu.get("util"))
+        if util_pct is not None and util_pct > 100:
+            util_pct = None
+        if total or used or util_pct is not None:
+            gpus.append({"used": used, "total": total, "util": util_pct})
+    if not gpus and cpu_used is None and not cpu_total and mem_used is None and not mem_total:
+        return None
+    return {"gpus": gpus, "cpu_used": cpu_used, "cpu_total": cpu_total,
+            "mem_used": mem_used, "mem_total": mem_total}
+
+
 def _pool_warm_cards_preview(
     conn: sqlite3.Connection | None,
     pid: str,
@@ -1249,6 +1295,7 @@ def _pool_warm_cards_preview(
     pool_obs: dict[str, float] | None = None,
     spec_rates: dict[str, float] | None = None,
     is_owner_view: bool = False,
+    snap_hosts: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """提取在线/预热/运行中的热卡只读摘要列表（按真实 warm_cards 字段并关联 colab_attempts/账本补全单价与保护余量）。"""
     cur_now = util.now() if now is None else float(now)
@@ -1347,6 +1394,7 @@ def _pool_warm_cards_preview(
         out.append({
             "host_id": hid,
             "instance_id": iid,
+            "metrics": _ep_live_metrics(iid, eff_ep_by_hid.get(hid), (snap_hosts or {}).get(hid)) if hid else None,
             "session_name": c.get("session_name"),
             **({k: c.get(k) for k in ("guard_version", "guard_state", "result_state", "drive_stage", "guard_reason", "rescue_until",
                                       "rescue_hard_until", "rescue_started_at")} if is_owner_view else {}),
@@ -2041,12 +2089,14 @@ def _overview_owner_fields(item, p, raw_ps, lots, next_lot, pre_open):
         item["drive"] = dict(raw_ps["drive"])
 
 
-def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
+def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dict[str, Any]]:
     """供 users.view 投影到 /overview.json 的 colab_pools 列表（严格仅本人所属池，绝不向非池主泄露订阅与个人明细）。"""
     from .. import ephemeral as EP
     from .. import users as U
     pools = list_pools_for_user(who, include_ledger=True)
     now = util.now()
+    snap_hosts = {h["id"]: h for h in ((snapshot() if snap is None else snap).get("hosts") or ())
+                  if h.get("id") and h.get("instance_id")} if pools else {}
     ep_recs = EP._load_all_cached()
     ep_by_hid, obs_rates_by_accel = _live_budget_rates(now)
     specs = EP.spec_cu_rates(now) if pools else {}
@@ -2070,7 +2120,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 default_timeout_min=p.get("default_timeout_min"),
                 default_max_cu=p.get("default_max_cu"),
                 idle_release_s=p.get("idle_release_s"),
-                ep_by_hid=ep_by_hid,
+                ep_by_hid=ep_by_hid, snap_hosts=snap_hosts,
                 pool_obs=pool_obs, spec_rates=specs, is_owner_view=is_own)
             eff_targets = _pool_effective_targets(p, grab)
             grab["next_check_at"] = _visible_next_check(conn, pid, grab, eff_targets, now, p["max_concurrent"], hsum["provider_online"])
@@ -2109,6 +2159,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                         manual_online.append({
                             "host_id": ehid,
                             "instance_id": rec.get("instance_id"),
+                            "metrics": _ep_live_metrics(rec.get("instance_id"), rec, snap_hosts.get(ehid)),
                             "label": rec.get("label") or ehid,
                             "accel": rec.get("accel"),
                             "spec": EP.rec_spec(rec),

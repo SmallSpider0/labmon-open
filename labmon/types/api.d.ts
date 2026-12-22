@@ -613,9 +613,18 @@ export interface ColabPoolProviderInfo {
   readonly [key: string]: unknown;
 }
 
+export interface ColabLiveMetrics {
+  readonly gpus?: readonly Readonly<{used?: number | null; total?: number | null; util?: number | null}>[];
+  readonly cpu_used?: number | null;
+  readonly cpu_total?: number | null;
+  readonly mem_used?: number | null;
+  readonly mem_total?: number | null;
+}
+
 export interface ColabWarmCardItem {
   readonly host_id?: string | null;
   readonly instance_id?: string | null;
+  readonly metrics?: ColabLiveMetrics | null;
   readonly session_name?: string | null;
   readonly accel?: string;
   readonly high_mem?: boolean;
@@ -764,7 +773,7 @@ export interface ColabPoolItem {
   warm_cards?: readonly ColabWarmCardItem[];
   adoptable_sessions_count?: number;
   adoptable_sessions?: readonly Readonly<Record<string, unknown>>[];
-  manual_online?: readonly Readonly<Record<string, unknown>>[];
+  manual_online?: readonly Readonly<{host_id?: string; metrics?: ColabLiveMetrics | null; [key: string]: unknown}>[];
   grab_summary?: Readonly<Record<string, number>>;
   grab_attention?: Readonly<Record<string, unknown>> | null;
   grab_progress?: Readonly<Record<string, unknown>> | null;

@@ -5673,4 +5673,81 @@ module.exports = function register(ctx) {
     has(secOver, "b-bad");
     has(secOver, "待核对实例");
   });
+  t("overview", "#1640 跨成员视角下 warm_cards/manual_online 脱敏水位回退与 0/null 区分", () => {
+    const now = 1770000000;
+    const pool = {
+      pool_id: "colab:alice", owner: "alice", label: "Alice 池", members: ["alice", "carol"], shared: true, is_owner: false,
+      max_concurrent: 2, effective_cap: 2, gpu_order: ["T4"], high_mem: false,
+      provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
+      warm_cards: [{
+        host_id: "colab-hot", instance_id: "i-hot", state: "busy", accel: "T4",
+        metrics: {gpus: [{used: 2048, total: 16384, util: 0}], cpu_used: 0, cpu_total: 6, mem_used: 3.25, mem_total: 12},
+      }],
+      manual_online: [{
+        host_id: "colab-man", instance_id: "i-man", label: "手工 T4", accel: "T4",
+        metrics: {gpus: [{used: 0, total: 16384, util: 0}], cpu_used: 1.5, cpu_total: 4, mem_used: 0, mem_total: 8},
+      }],
+      adoptable_sessions: [], waiting: [], waiting_total: 0,
+    };
+    const me = {name: "carol", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "lan", entry_name: "内网", own: [], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"]};
+    const C = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [pool], colab_invitation_count: 0}, {hash: "#/colab/shared/colab%3Aalice", filename: "overview.js", me});
+    // 1. colabHostMetrics 优先级与 0 / null 严格区分
+    const prio = run(C, `colabHostMetrics({status:{info:{gpus:[{used:4096,total:16384,util:0}],cpu_used:0,cpu_quota:2,mem:{used:0,limit:10}}}}, {metrics:{gpus:[{used:1024,total:16384,util:55}],cpu_used:3,cpu_total:6,mem_used:5,mem_total:12}})`);
+    ok(prio.gpus[0].used === 4096 && prio.gpus[0].util === 0 && prio.cUsed === 0 && prio.cTot === 2 && prio.mUsed === 0 && prio.mTot === 10,
+      "host.status.info 有效时应优先使用并保留真实 0：" + JSON.stringify(prio));
+    const fb = run(C, `colabHostMetrics({status:{info:{}}}, {metrics:{gpus:[{used:2048,total:16384,util:0}],cpu_used:1.5,cpu_total:6,mem_used:3.25,mem_total:12}})`);
+    ok(fb.gpus[0].used === 2048 && fb.gpus[0].util === 0 && fb.cUsed === 1.5 && fb.cTot === 6 && fb.mUsed === 3.25 && fb.mTot === 12,
+      "host.status.info 为空时应平滑回退 fallback.metrics：" + JSON.stringify(fb));
+    const empty = run(C, `colabHostMetrics(null, {metrics:null})`);
+    ok(empty.gpus.length === 0 && empty.cUsed === null && empty.cTot === null && empty.mUsed === null && empty.mTot === null,
+      "双空时不得把 null 伪造为 0：" + JSON.stringify(empty));
+    // 2. 跨成员渲染：D.hosts 为空时仍准确渲染汇总条与两张实例卡
+    const bars = run(C, `(() => { const p = D.colab_pools[0]; const le = colabPoolLiveEntries(p, new Map()); return colabCompactResBars(p, le, ${now}); })()`);
+    clean(bars, "#1640 跨成员水位汇总条");
+    has(bars, "2.0/32.0G");
+    has(bars, "1.5/10.0核");
+    has(bars, "3.3/20.0G");
+    has(bars, ">0%</b>");
+    ok(!bars.includes("等待实例上报"), "有 metrics 时汇总区不得卡在等待上报：" + bars);
+    const racks = run(C, `(() => { const p = D.colab_pools[0]; const le = colabPoolLiveEntries(p, new Map()); return colabRacksSec(p, le, ${now}); })()`);
+    clean(racks, "#1640 跨成员实例卡片");
+    has(racks, "2/16G");
+    has(racks, "0/16G");
+    has(racks, "0.0/6.0核");
+    has(racks, "1.5/4.0核");
+    has(racks, "3.3/12.0 G");
+    has(racks, "0.0/8.0 G");
+    has(racks, ">0%</span>");
+    // 3. metrics 为 null 时仍保持原等待提示，不伪造 0
+    const nullPool = structuredClone(pool);
+    nullPool.warm_cards[0].metrics = null;
+    nullPool.manual_online[0].metrics = null;
+    const CN = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [nullPool], colab_invitation_count: 0}, {hash: "#/colab/shared/colab%3Aalice", filename: "overview.js", me});
+    const waitBars = run(CN, `(() => { const p = D.colab_pools[0]; const le = colabPoolLiveEntries(p, new Map()); return colabCompactResBars(p, le, ${now}); })()`);
+    has(waitBars, "等待实例上报显存");
+    has(waitBars, "等待实例上报 CPU");
+    has(waitBars, "等待实例上报内存");
+    const waitRacks = run(CN, `(() => { const p = D.colab_pools[0]; const le = colabPoolLiveEntries(p, new Map()); return colabRacksSec(p, le, ${now}); })()`);
+    ok(!waitRacks.includes("纯 CPU"), "manual_online GPU 实例尚无 metrics 时不应误标纯 CPU：" + waitRacks);
+    // 4. 仅 total 存在而 used/util 为 null 时显示 — 而非伪造 0
+    const partPool = structuredClone(pool);
+    partPool.warm_cards[0].metrics = {gpus: [{used: null, total: 16384, util: null}], cpu_used: null, cpu_total: 6, mem_used: null, mem_total: 12};
+    partPool.manual_online = [];
+    const CP = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [partPool], colab_invitation_count: 0}, {hash: "#/colab/shared/colab%3Aalice", filename: "overview.js", me});
+    const partBars = run(CP, `(() => { const p = D.colab_pools[0]; const le = colabPoolLiveEntries(p, new Map()); return colabCompactResBars(p, le, ${now}); })()`);
+    has(partBars, "—/16.0G");
+    has(partBars, "共 6.0 核");
+    has(partBars, "—/12.0G");
+    ok(!partBars.includes("0.0/16.0G") && !partBars.includes("0.0/12.0G"), "used 为 null 时不得伪造 0：" + partBars);
+    const partRacks = run(CP, `(() => { const p = D.colab_pools[0]; const le = colabPoolLiveEntries(p, new Map()); return colabRacksSec(p, le, ${now}); })()`);
+    has(partRacks, "—/16G");
+    has(partRacks, "—/6.0核");
+    has(partRacks, "—/12.0 G");
+    // 5. 英文模式零裸中文
+    const CE = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [pool], colab_invitation_count: 0}, {hash: "#/colab/shared/colab%3Aalice", filename: "overview.js", me: {...me, lang: "en", resolved_lang: "en"}});
+    const barsEn = run(CE, `(() => { const p = D.colab_pools[0]; const le = colabPoolLiveEntries(p, new Map()); return colabCompactResBars(p, le, ${now}); })()`);
+    has(barsEn, "2.0/32.0G");
+    has(barsEn, "1.5/10.0 cores");
+    ok(!/[\u4e00-\u9fff]/.test(barsEn), "英文模式水位条不应含裸中文：" + barsEn);
+  });
 };
