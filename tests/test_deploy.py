@@ -1240,6 +1240,32 @@ class RemoteTest(LargeTest):
         self.assertEqual(seen, [("start", "a", {"a": "worker-start"}), ("stop", "a", {"a": "worker-stop"})])
         self.assertEqual(self.LD.busy(), {})
 
+    def test_no_worker_op_after_restart_scheduled(self):
+        """#1584 R1-P2：安排重启后 POST /api/worker/start|stop 在同一互斥锁内被 409 拒绝且不调用 workerctl，重启取消后恢复放行。"""
+        from fixtures import make_token
+        from labmon import serve as SV
+
+        adm_tok = make_token("boss", scopes=("admin",))
+        lan = self.server.server_address[1]
+        with mock.patch.dict(self.LD.RESTART, {"at": None}), \
+                mock.patch.object(SV.W, "run_out", return_value=(0, "ok\n")) as ro:
+            self.LD._restart(sleep=lambda s: None)
+            self.assertEqual(self.restarts, [2])
+            self.assertTrue(self.LD.restarting())
+            for path, tok in (("/api/worker/start", self.tok), ("/api/worker/stop", adm_tok)):
+                code, d = self.post(lan, path, tok, {"host": "a"})
+                self.assertEqual(code, 409, (path, d))
+                self.assertIn("马上要重启", d.get("error", ""))
+            ro.assert_not_called()
+            self.assertEqual(self.LD.busy(), {})
+            with mock.patch.object(self.LD.S, "restart_later", side_effect=OSError("no bus")):
+                self.LD._restart(sleep=lambda s: None)
+            self.assertFalse(self.LD.restarting())
+            self.assertEqual(self.post(lan, "/api/worker/start", self.tok, {"host": "a"})[0], 200)
+            self.assertEqual(self.post(lan, "/api/worker/stop", adm_tok, {"host": "a"})[0], 200)
+            self.assertEqual(ro.call_count, 2)
+            self.assertEqual(self.LD.busy(), {})
+
     def test_client_clock_ahead(self):
         """笔记本时钟比常驻机快一小时：快照与 worker 状态的先后按服务端的时钟（回话的 Date 头）比，不误报“快照早于采集”（Codex 审查）。"""
         commit(self.cli, "labmon/serve.py", "v2\n", "c2 改代码")

@@ -199,9 +199,11 @@ def tracebacks(text: str) -> list[str]:
 # ---------- 服务端 ----------
 @contextlib.contextmanager
 def track_worker_op(host: str, act: str) -> Iterator[None]:
-    """登记在途同步 worker start/stop（#1584），防止部署热重启腰斩推包或启停过程。"""
+    """登记在途同步 worker start/stop（#1584），与 _claim()/restart 双向互斥，防止重启腰斩推包或启停过程。"""
     key = (str(host or "—"), f"worker-{act}")
     with _WORKER_OPS_LOCK:
+        if restarting():
+            raise Refused("看板马上要重启，请稍后再启停 worker")
         _WORKER_OPS[key] = _WORKER_OPS.get(key, 0) + 1
     try:
         yield
@@ -802,21 +804,23 @@ def restarting() -> bool:
 
 
 def _claim() -> dict[str, str | None]:
-    """在 op.json 的锁里（与 fleetops.start 开新操作互斥）：平台操作与在途 worker 启停都没在做就记下要重启，返回空；在做就返回 {服务器: 操作}。"""
+    """在 op.json 与 _WORKER_OPS_LOCK 锁里（与 fleetops.start、track_worker_op 双向互斥）：
+    平台操作与在途 worker 启停都没在做就记下要重启，返回空；在做就返回 {服务器: 操作}。"""
     from . import fleet as F
     from . import fleetops as FO
 
     def f(st: dict) -> dict[str, str | None]:
-        b: dict[str, str | None] = {}
-        if st.get("active") and FO._live(st):
-            b = {i: st.get("kind") for i in st.get("ids") or []} or {"—": st.get("kind")}
-        for k, v in _worker_ops_busy().items():
-            prev = b.get(k)
-            b[k] = f"{prev}、{v}" if prev else v
-        if b:
-            return b
-        RESTART["at"] = time.time()
-        return {}
+        with _WORKER_OPS_LOCK:
+            b: dict[str, str | None] = {}
+            if st.get("active") and FO._live(st):
+                b = {i: st.get("kind") for i in st.get("ids") or []} or {"—": st.get("kind")}
+            for host, kind in _WORKER_OPS:
+                prev = b.get(host)
+                b[host] = f"{prev}、{kind}" if prev else kind
+            if b:
+                return b
+            RESTART["at"] = time.time()
+            return {}
     return F.edit_state("op.json", f)
 
 
@@ -832,5 +836,6 @@ def _restart(sleep: Callable[[float], None] = time.sleep, now: Callable[[], floa
     try:
         S.restart_later()
     except OSError as e:
-        RESTART["at"] = None
+        with _WORKER_OPS_LOCK:
+            RESTART["at"] = None
         S.log(f"部署后重启没成：{e}")
