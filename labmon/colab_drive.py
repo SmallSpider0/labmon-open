@@ -100,15 +100,6 @@ def parse_iso_expiry(raw: str) -> Optional[float]:
     return dt.timestamp()
 
 
-def _oauth_opener_for_env(penv: Dict[str, str]) -> urllib.request.OpenerDirector:
-    proxies: Dict[str, str] = {}
-    if penv.get("HTTPS_PROXY") or penv.get("https_proxy"):
-        proxies["https"] = penv.get("HTTPS_PROXY") or penv.get("https_proxy") or ""
-    if penv.get("HTTP_PROXY") or penv.get("http_proxy"):
-        proxies["http"] = penv.get("HTTP_PROXY") or penv.get("http_proxy") or ""
-    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), CDS._No308RedirectHandler())
-
-
 class _LocalDriveOpener:
     """本机每次请求读取短缓存代理，VM 继续使用自身网络。"""
 
@@ -118,7 +109,7 @@ class _LocalDriveOpener:
     def open(self, *args: Any, **kwargs: Any) -> Any:
         timeout = kwargs.get("timeout")
         deadline = time.monotonic() + timeout if timeout is not None else None
-        opener = _oauth_opener_for_env(self.provider._proc_env(deadline))
+        opener = DO.oauth_opener_for_env(self.provider._proc_env(deadline))
         if deadline is not None:
             kwargs["timeout"] = deadline - time.monotonic()
             if kwargs["timeout"] <= 0:
@@ -287,7 +278,7 @@ class DriveAuthProvider:
                 client_secret = resolved["client_secret"]
                 token_uri = resolved.get("token_uri") or token_uri
                 self._note_secrets(client_secret)
-            opener = self._opener or _oauth_opener_for_env(self._proc_env(deadline))
+            opener = self._opener or DO.oauth_opener_for_env(self._proc_env(deadline))
             try:
                 fresh_tok, fresh_exp, new_scope = DO.refresh_access_token(
                     client_id=client_id,

@@ -464,14 +464,18 @@ def build_auth_url(
     return auth_uri + sep + urllib.parse.urlencode(params)
 
 
-def _default_opener(env: Optional[Dict[str, str]] = None) -> urllib.request.OpenerDirector:
-    penv = CC.process_env(env)
+def oauth_opener_for_env(penv: Mapping[str, str]) -> urllib.request.OpenerDirector:
+    """按给定环境变量构建 OAuth/Drive HTTP opener；空代理 dict 严格隔离宿主机 os.environ。"""
     proxies: Dict[str, str] = {}
     if penv.get("HTTPS_PROXY") or penv.get("https_proxy"):
         proxies["https"] = penv.get("HTTPS_PROXY") or penv.get("https_proxy") or ""
     if penv.get("HTTP_PROXY") or penv.get("http_proxy"):
         proxies["http"] = penv.get("HTTP_PROXY") or penv.get("http_proxy") or ""
     return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), CDS._No308RedirectHandler())
+
+
+def _default_opener(env: Optional[Dict[str, str]] = None) -> urllib.request.OpenerDirector:
+    return oauth_opener_for_env(CC.process_env(env))
 
 
 def _is_invalid_grant(status: int, detail: str) -> bool:

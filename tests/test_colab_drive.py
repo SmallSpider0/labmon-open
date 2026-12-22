@@ -19,12 +19,14 @@ import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from unittest import mock
 
+from labmon import colab_cli as CC
 from labmon import colab_drive as CD
 from labmon import colab_drive_sync as CDS
 from labmon import colab_relay as CR
+from labmon import drive_oauth as DO
 from labmon import ephemeral as EP
 from labmon import labmon_agent as LA
 from labmon import workerctl as WCTL
@@ -1731,6 +1733,32 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
         for sub_name in ("ls", "push", "fetch", "pull", "push-ckpt", "push-out"):
             h = choices[sub_name].format_help()
             self.assertNotIn("--remote", h, sub_name)
+
+    def test_local_drive_opener_uses_shared_helper_and_isolates_env(self) -> None:
+        self.assertFalse(hasattr(CD, "_oauth_opener_for_env"))
+        seen_proxies: List[Dict[str, str]] = []
+        real_opener = DO.oauth_opener_for_env
+
+        def _spy(penv: Mapping[str, str]):
+            op = real_opener(penv)
+            found = [h for h in op.handlers if isinstance(h, urllib.request.ProxyHandler)]
+            seen_proxies.append(dict(found[0].proxies) if found else {})
+            return _make_memory_opener(lambda _req: (200, b"{}", {}))
+
+        prov = CD.DriveAuthProvider(env={}, clock=lambda: 1_700_000_000.0, sleep=lambda _s: None)
+        with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://host.example:9999", "HTTPS_PROXY": "http://host.example:9999"}, clear=False), \
+             mock.patch.object(urllib.request, "getproxies", side_effect=AssertionError("不应穿透宿主机 getproxies")), \
+             mock.patch.object(DO, "oauth_opener_for_env", side_effect=_spy), \
+             mock.patch.object(CC.sys, "platform", "win32"), \
+             mock.patch.object(CC, "_proxy_cache", (0, {})), \
+             mock.patch.object(CC, "_proxy_known", False):
+            with mock.patch.object(urllib.request, "getproxies_registry", return_value={}, create=True):
+                CD._LocalDriveOpener(prov).open("https://www.googleapis.com/drive/v3/about", timeout=5.0)
+            CC._proxy_cache = (0, {})
+            reg = {"http": "http://reg.example:7890", "https": "http://reg.example:7890"}
+            with mock.patch.object(urllib.request, "getproxies_registry", return_value=reg, create=True):
+                CD._LocalDriveOpener(prov).open("https://www.googleapis.com/drive/v3/about", timeout=5.0)
+        self.assertEqual(seen_proxies, [{}, {"http": "http://reg.example:7890", "https": "http://reg.example:7890"}])
 
 
 class Py38RuntimeAndStubTest(LargeTest):
