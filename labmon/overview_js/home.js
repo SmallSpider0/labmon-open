@@ -2514,7 +2514,7 @@ function tlVisibleState(hs, showHost) {
   const pool = showPoolFilter && TL_POOL && pGroups.some(g => grpKey(g) === TL_POOL) ? TL_POOL : "";
   const visHs = !showPoolFilter || !pool ? list : (pGroups.find(g => grpKey(g) === pool)?.hosts || list);
   const hostRows = visHs.map(h => {
-    const oc = occRows(occOf(h.id)), gs = h.status?.info?.gpus || [];
+    const oc = occRows(occOf(h.id), h.id), gs = h.status?.info?.gpus || [];
     return {h, oc, gs, cpu: oc.cpu, n: gs.length + (oc.cpu.length ? 1 : 0)};     // 纯 CPU 任务（#207）：有才动态追加 CPU 行，无则不画
   });
   const totalRows = hostRows.reduce((a, r) => a + r.n, 0);
@@ -3140,7 +3140,7 @@ tlInit({get: (k, d) => ST.get("ov" + k, d), set: (k, v) => ST.set("ov" + k, v), 
     return tlSpan(xs.map(x => x.t0), [...xs.map(x => occEnd(x, D.generated)), ...hs.map(h => expiryOf(h, D.generated)?.t).filter(Boolean), ...(pe != null ? [pe] : [])]); },
   near: () => tlOccItems(TLH).map(x => [x.t0, occEnd(x, D.generated), x.st === "run" || x.st === "plan"])});
 function tlPoolWaitRowObj(p, sep, grp, inWin) {
-  const {xs, lay} = occPoolRows(occOf(p.host_id));
+  const {xs, lay} = occPoolRows(occOf(p.host_id), p.id);
   inWin(xs);
   return {key: `pool:${p.id}`, h: lay.h, gap: 0, sep, grp: grp ? `pool:${p.id}` : "", grpCls: "pool-wait",
     draw: (y, hh, c) => poolWaitRow(p, xs, lay, y, hh, c),
@@ -3317,7 +3317,14 @@ function drawTimeline() {
   visHs.forEach((h, idx) => { if (h.pool_id) lastIdxByPool.set(h.pool_id, idx); });
   const range = tlRange(), {t0, t1} = range, rows = [], used = new Set();
   ensureOverviewOcc(range);
-  const inWin = xs => { let on = false; for (const x of xs) if (occEnd(x, D.generated) > t0 && x.t0 < t1) { on = true; used.add(tlLegendKey(x)); } return on; };
+  const inWin = xs => {
+    let on = false;
+    for (const x of xs) {
+      const r = tlTaskRange(x, D.generated);
+      if (r.t0 != null && r.t1 != null && r.t1 > t0 && r.t0 < t1) { on = true; used.add(tlLegendKey(x.item ?? x)); }
+    }
+    return on;
+  };
   let idleCount = 0, hiddenIdle = 0;
   const grp = TLH.showHost;
   const sep = visHs.length > 1 || visPools.length > 0;     // 多台主机或含池待领行时每组第一行上面画淡分隔线
@@ -3425,20 +3432,27 @@ function drawTimeline() {
 // 一台主机的占用按卡拆好、各自分道（#650）：只随数据（occOf 给的数组）变，拖动、缩放每帧不再重拆重排。分道按全部任务排，不随视图变（#143）
 const OCC_ROWS = new WeakMap();
 const OCC_POOL_ROWS = new WeakMap();
-function occRows(oc) {
+function occRows(oc, hid = "") {
   let r = OCC_ROWS.get(oc);
   if (r) return r;
-  const cards = new Map(), cpu = oc.filter(isCpuOcc).map(x => ({...x}));
+  const cards = new Map();
+  const cpu = oc.filter(isCpuOcc).map(x => occToTimelineTask(x, {rowKey: `cpu:${hid}`, host: hid, generatedAt: D.generated}));
   r = {cpu, cpuLay: tlRowLayout(tlPack(cpu), OCC_CARD_LAY),
-    card: i => { if (!cards.has(i)) { const xs = oc.filter(x => x.g?.includes(i)).map(x => ({...x})); cards.set(i, {xs, lay: tlRowLayout(tlPack(xs), OCC_CARD_LAY)}); } return cards.get(i); }};
+    card: i => {
+      if (!cards.has(i)) {
+        const xs = oc.filter(x => x.g?.includes(i)).map(x => occToTimelineTask(x, {rowKey: `card:${hid}:${i}`, host: hid, generatedAt: D.generated}));
+        cards.set(i, {xs, lay: tlRowLayout(tlPack(xs), OCC_CARD_LAY)});
+      }
+      return cards.get(i);
+    }};
   OCC_ROWS.set(oc, r);
   return r;
 }
 // 算力池待领泳道：g=[] 表示未定位具体卡号/落机，绝不走物理机 CPU 行判定；多条重叠时段按 OCC_OTHER_LAY 错行分道
-function occPoolRows(oc) {
+function occPoolRows(oc, pid = "") {
   let r = OCC_POOL_ROWS.get(oc);
   if (r) return r;
-  const xs = oc.map(x => ({...x}));
+  const xs = oc.map(x => occToTimelineTask(x, {rowKey: `pool:${pid}`, host: pid, generatedAt: D.generated}));
   r = {xs, lay: tlRowLayout(tlPack(xs), OCC_OTHER_LAY)};
   OCC_POOL_ROWS.set(oc, r);
   return r;
@@ -3458,7 +3472,7 @@ function poolWaitGpuDesc(x) {
 }
 function poolWaitRow(p, xs, lay, y, hh, c) {
   let s = `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
-  s += occBars(xs, y, hh, c, {layout: lay, color: proj => proj ? color(proj) : "var(--faint)",
+  s += occBars(xs, y, hh, c, {rowKey: `pool:${p.id}`, layout: lay, color: proj => proj ? color(proj) : "var(--faint)",
     isSelf: isSelfOcc, focusKey: tlLegendKey, activeFocus: tlActiveFocusKey(),
     label: x => x.other || !x.p ? otherJobLabel(x) : (x.n || ""),
     text: x => (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
@@ -3488,7 +3502,7 @@ function cardRow(h, g, xs, lay, y, hh, c) {
       s += `<rect class="tl-gap-par" data-tl-gap="par_limited" data-host="${esc(h.id)}" x="${gx}" y="${y + 1}" width="${gw}" height="${Math.max(2, hh - 2)}" rx="3" ${tip(occGapTip(h, gap))}/>`;
     }
   }
-  s += occBars(xs, y, hh, c, {layout: lay, color: p => p ? color(p) : "var(--faint)",
+  s += occBars(xs, y, hh, c, {rowKey: g ? `card:${h.id}:${g.i}` : `cpu:${h.id}`, layout: lay, color: p => p ? color(p) : "var(--faint)",
     isSelf: isSelfOcc, focusKey: tlLegendKey, activeFocus: tlActiveFocusKey(),
     label: x => x.other || !x.p ? otherJobLabel(x) : (x.n || ""),
     text: x => (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)

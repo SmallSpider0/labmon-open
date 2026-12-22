@@ -2392,10 +2392,11 @@ function projectColorDot(color) {
   const safe = /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(c) || /^var\(--[a-z0-9-]+\)$/i.test(c) ? c : "";
   return safe ? `<span class="pcol-dot" style="background:${esc(safe)}" ${tip(t("common.pcol_tip"))} aria-hidden="true"></span>` : "";
 }
-// 任务条描边与多道净空常量（#1614）：SVG 居中描边上下各占 sw/2，多道几何间距需留足 >= max 描边 + 净空
+// 任务条描边与多道净空常量（#1614、#1624）：SVG 居中描边上下/左右各占 sw/2，多道几何间距需留足 >= max 描边 + 净空
 const TL_RUN_STROKE = 1.3;
 const TL_SELF_RUN_STROKE = 1.5;
 const TL_BAR_GAP = 3;
+const TL_BAR_GAP_X = 1.5;
 // 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed / stopped；hold 占位任务画斜纹；other 为 true 时画无归属中性灰斜纹，为成员名字符串时自动取成员稳定色实色绘制；frac 运行中填色到哪；a 附加属性（class、提示）；self 为 true 时对正常态任务条施加本人轻量结构强调（左端满饱和 3px 实色竖杠 + 更清晰轮廓，不降他人透明度，#1255）；estKind 为 overrun / rough 时区分超预计外推与历史粗估边界（#1619）
 function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {boolean | string} */ (false), self = false, estKind = "") {
   if (hold) return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" stroke="${st === "running" ? "var(--fg)" : "var(--muted)"}"
@@ -2441,15 +2442,110 @@ function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {bo
   if (st === "queued") return `${tailFade}<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${rough ? (self ? ".2" : ".13") : (self ? 0.28 : 0.2)}" stroke="${over ? "var(--warn)" : c}" stroke-opacity="${over ? ".92" : rough ? (self ? ".78" : ".5") : (self ? ".9" : ".55")}"${self ? ` stroke-width="1.2"` : ""}${est ? ` stroke-dasharray="${over ? "3 2" : "2 2"}"` : ""}${ea} ${a}/>${selfBar}`;
   return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="0.85"${self ? ` stroke="var(--fg)" stroke-opacity=".45" stroke-width="1.1"` : ""} ${a}/>${selfBar}${selfGap}`;
 }
+// 统一前端时间线内部最小任务模型（#1624）：显式分离 actualEnd / estimatedEnd / plannedStart / plannedEnd、
+// 调度依赖（dependencies）与资源让位前置（after）、逻辑车道（lane）与实际运行主机（host）及稳定组合 key。
+const tlNum = v => (typeof v === "number" && Number.isFinite(v)) ? v : null;
+const isTimelineTask = x => !!(x && (x.source === "project_job" || x.source === "occ"));
+/** @param {Record<string, any>} raw @returns {TimelineTask} */
+function makeTimelineTask(raw) {
+  const st = raw.state;
+  const state = (st === "done" || st === "running" || st === "queued" || st === "pool_plan" || st === "failed" || st === "stopped") ? st : "done";
+  const ek = raw.estKind === "overrun" || raw.estKind === "rough" ? raw.estKind : "";
+  /** @type {TimelineTask} */
+  const task = {
+    key: String(raw.key || ""),
+    id: String(raw.id ?? raw.name ?? ""),
+    project: raw.project != null && raw.project !== "" ? String(raw.project) : null,
+    lane: String(raw.lane || ""),
+    host: String(raw.host || ""),
+    name: String(raw.name ?? raw.id ?? ""),
+    state,
+    start: tlNum(raw.start),
+    actualEnd: tlNum(raw.actualEnd),
+    estimatedEnd: tlNum(raw.estimatedEnd),
+    plannedStart: tlNum(raw.plannedStart),
+    plannedEnd: tlNum(raw.plannedEnd),
+    gpus: Array.isArray(raw.gpus) ? raw.gpus : [],
+    dependencies: Array.isArray(raw.dependencies) ? raw.dependencies : [],
+    after: Array.isArray(raw.after) ? raw.after : [],
+    estKind: ek,
+    source: raw.source === "project_job" ? "project_job" : "occ",
+    generatedAt: tlNum(raw.generatedAt),
+  };
+  if (raw.k != null && Number.isFinite(raw.k)) task.k = raw.k;
+  if (raw.item !== undefined) task.item = raw.item;
+  return task;
+}
+/** @param {any} x @param {{rowKey?: string; host?: string; generatedAt?: number | null; track?: number}} [opts] @returns {TimelineTask} */
+function occToTimelineTask(x, opts = {}) {
+  const isPlan = x?.st === "plan";
+  const isDone = x?.st === "done" || x?.st === "failed" || x?.st === "stop";
+  const isRun = x?.st === "run";
+  const isPoolPlan = isPlan && !!x?.pool_plan;
+  const state = isPoolPlan ? "pool_plan" : (OCC_BAR[x?.st] || "done");
+  const project = (x?.other || !x?.p) ? null : String(x.p);
+  const host = String(opts.host ?? x?.host ?? "");
+  const lane = String(x?.lane || "");
+  const name = String(x?.n || "");
+  const t0 = tlNum(x?.t0), t1 = tlNum(x?.t1);
+  const genAt = opts.generatedAt !== undefined ? opts.generatedAt : (typeof D !== "undefined" ? D?.generated : null);
+  const k = opts.track !== undefined ? opts.track : (tlNum(x?.k) ?? undefined);
+  return makeTimelineTask({
+    key: `${opts.rowKey || host}\0${project || (x?.other ? "__other__" : "")}\0${lane}\0${name}\0${t0 ?? ""}\0${t1 ?? ""}`,
+    id: name,
+    project,
+    lane,
+    host,
+    name,
+    state,
+    start: isPlan ? null : t0,
+    actualEnd: isDone ? t1 : null,
+    estimatedEnd: isRun ? t1 : null,
+    plannedStart: isPlan ? t0 : null,
+    plannedEnd: isPlan ? t1 : null,
+    gpus: x?.g,
+    dependencies: [],
+    after: x?.after,
+    estKind: estKindOf(x),
+    source: "occ",
+    generatedAt: genAt,
+    k,
+    item: x,
+  });
+}
+/** @param {any} x @param {{rowKey?: string; host?: string; generatedAt?: number | null; track?: number}} [opts] @returns {TimelineTask} */
+const asTimelineTask = (x, opts = {}) => isTimelineTask(x) ? x : occToTimelineTask(x, opts);
+/**
+ * 统一读取任务的时间区间 [t0, t1)（#1624）；兼容 TimelineTask 与原始 occ 条目。
+ * @param {any} x
+ * @param {number} [now]
+ * @returns {{t0: number | null; t1: number | null}}
+ */
+function tlTaskRange(x, now = TL?.cfg?.now?.() ?? D?.generated ?? 0) {
+  if (!x) return {t0: null, t1: null};
+  if (isTimelineTask(x)) {
+    const t0 = (x.state === "queued" || x.state === "pool_plan") ? (x.plannedStart ?? x.start) : (x.start ?? x.plannedStart);
+    let t1 = null;
+    if (x.state === "done" || x.state === "failed" || x.state === "stopped") t1 = x.actualEnd ?? x.estimatedEnd ?? x.plannedEnd;
+    else if (x.state === "running") t1 = x.estimatedEnd ?? x.plannedEnd ?? (t0 != null ? Math.max(t0, now) : now);
+    else t1 = x.plannedEnd ?? x.estimatedEnd;
+    return {t0: tlNum(t0), t1: tlNum(t1)};
+  }
+  const t0 = tlNum(x.t0), rawT1 = tlNum(x.t1);
+  if (rawT1 != null) return {t0, t1: rawT1};
+  const fallback = t0 != null ? Math.max(t0, now) : now;
+  return {t0, t1: tlNum(fallback)};
+}
 // 重叠的条分到几道（先开始的先占道；同起点按结束时间与名字稳定排序），各条写上道号 k；返回道数。按全部任务调用，道号不随视图平移跳动（#143）
 function occEnd(x, now = TL?.cfg?.now?.() ?? D?.generated ?? 0) {
-  if (typeof x?.t1 === "number" && Number.isFinite(x.t1)) return x.t1;
-  const t0 = typeof x?.t0 === "number" && Number.isFinite(x.t0) ? x.t0 : now;
-  return Math.max(t0, now);
+  const r = tlTaskRange(x, now);
+  if (r.t1 != null) return r.t1;
+  return Math.max(r.t0 ?? now, now);
 }
 function occTimeText(x, now = TL?.cfg?.now?.() ?? D?.generated ?? 0) {
-  if (typeof x?.t1 === "number" && Number.isFinite(x.t1)) return `${ts(x.t0)} → ${ts(x.t1)}（${dur(x.t1 - x.t0)}）`;
-  const end = occEnd(x, now), t0 = typeof x?.t0 === "number" && Number.isFinite(x.t0) ? x.t0 : end;
+  const r = isTimelineTask(x) ? tlTaskRange(x, now) : {t0: tlNum(x?.t0), t1: tlNum(x?.t1)};
+  if (r.t0 != null && r.t1 != null) return `${ts(r.t0)} → ${ts(r.t1)}（${dur(r.t1 - r.t0)}）`;
+  const end = occEnd(x, now), t0 = r.t0 ?? end;
   return t("common.span_to_now", {t0: ts(t0), dur: dur(Math.max(0, end - t0))});
 }
 // 全站唯一成员稳定无碰撞配色（#455、#1110、#1235、#1251、#1266）：与 config.py:PALETTE 严格同源 24 色感知高对比序列
@@ -2879,31 +2975,37 @@ function behindDesc(pos, projNameFn = null) {
   return until != null ? t("common.occ_behind_until", {who, ts: tsHM(until)}) : who;
 }
 function tlPack(items) {
-  const ends = [];
-  const ord = [...items].sort((a, b) => (a.t0 - b.t0) || (occEnd(a) - occEnd(b)) || String(a.id ?? a.n ?? "").localeCompare(String(b.id ?? b.n ?? "")));
+  const ends = [], now = TL?.cfg?.now?.() ?? D?.generated ?? 0;
+  const spans = new Map(items.map(x => [x, tlTaskRange(x, now)]));
+  const t0Of = x => spans.get(x)?.t0 ?? 0;
+  const t1Of = x => spans.get(x)?.t1 ?? occEnd(x, now);
+  const ord = [...items].sort((a, b) => (t0Of(a) - t0Of(b)) || (t1Of(a) - t1Of(b)) || String(a.key ?? a.id ?? a.name ?? a.n ?? "").localeCompare(String(b.key ?? b.id ?? b.name ?? b.n ?? "")));
   for (const x of ord) {
-    let k = ends.findIndex(e => e <= x.t0 + 1);
+    const t0 = t0Of(x), t1 = t1Of(x);
+    let k = ends.findIndex(e => e <= t0 + 1);
     if (k < 0) { k = ends.length; ends.push(0); }
-    ends[k] = occEnd(x); x.k = k;
+    ends[k] = t1; x.k = k;
   }
   return Math.max(1, ends.length);
 }
-// 单行道数与行高布局（#178）：totalN 是全量分道数；cap 是该行上限（不超过整行高度 maxH 按 minStep 放得下的道数）。
+// 单行道数与行高布局（#178、#1624）：totalN 是全量分道数；cap 是该行上限（不超过整行高度 maxH 按 minStep 放得下的道数）。
 // 1..hi 道用舒适步长（base + step*(n-1)，封顶 softH）；超 hi 道压细到 minStep（如 9px/12px），总高封顶 maxH。totalN > cap 时 over=true，多出来的在最后一道经 tlOverflow 聚合，不叠在同一位置
-const OCC_CARD_LAY = {base: 15, step: 11, hi: 3, softH: 37, maxH: 56, pad: 2, minStep: 9, cap: 6, barGap: TL_BAR_GAP};
-const OCC_OTHER_LAY = {base: 16, step: 11, hi: 4, softH: 49, maxH: 56, pad: 2, minStep: 9, cap: 6, barGap: TL_BAR_GAP};
+const OCC_CARD_LAY = {base: 15, step: 11, hi: 3, softH: 37, maxH: 56, pad: 2, minStep: 9, cap: 6, barGap: TL_BAR_GAP, singleGap: 1, barGapX: TL_BAR_GAP_X, minLabelW: 56, minLabelTh: 11.5};
+const OCC_OTHER_LAY = {base: 16, step: 11, hi: 4, softH: 49, maxH: 56, pad: 2, minStep: 9, cap: 6, barGap: TL_BAR_GAP, singleGap: 1, barGapX: TL_BAR_GAP_X, minLabelW: 56, minLabelTh: 11.5};
 function tlRowLayout(totalN, o) {
   const pad = o.pad ?? 4, ms = o.minStep || 8, hi = o.hi || 4;
   const cap = Math.max(1, Math.min(o.cap || 6, Math.floor((o.maxH - pad) / ms)));
   const n = Math.max(1, Math.min(totalN || 1, cap)), over = cap >= 2 && totalN > cap;
   const soft = o.softH ?? (o.base + o.step * (hi - 1));
   const h = n <= hi ? Math.min(soft, o.base + o.step * (n - 1)) : Math.min(o.maxH, Math.max(soft, pad + ms * n));
-  return {n, total: Math.max(1, totalN || 1), cap, over, h, pad, barGap: o.barGap};
+  return {n, total: Math.max(1, totalN || 1), cap, over, h, pad, barGap: o.barGap, singleGap: o.singleGap, barGapX: o.barGapX, minLabelW: o.minLabelW, minLabelTh: o.minLabelTh};
 }
 // 同轨像素碰撞聚合（#178、#1614）：按当前缩放把可见条转成像素盒 [xa, xe]，间距小于 minGap 的合并成「+N 个」聚合条（tlMoreBar），缩放放大后自动展开独立任务
-function tlOverflow(items, c, gap = 1, minGap = gap) {
+function tlOverflow(items, c, gap = TL_BAR_GAP_X, minGap = gap) {
   const xs = items.map(x => {
-    const xa = c.cl(x.t0), xe = Math.max(xa + 1.5, c.cl(occEnd(x)) - gap);
+    const t0 = tlNum(x?.t0), t1 = tlNum(x?.t1);
+    const rng = (t0 != null && t1 != null) ? {t0, t1} : tlTaskRange(x);
+    const xa = c.cl(rng.t0), xe = Math.max(xa + 1.5, c.cl(rng.t1) - gap);
     return {x, xa, xe};
   }).sort((a, b) => (a.xa - b.xa) || (a.xe - b.xe));
   const cs = [];
@@ -2913,6 +3015,85 @@ function tlOverflow(items, c, gap = 1, minGap = gap) {
     else cs.push({xa: it.xa, xe: it.xe, items: [it.x]});
   }
   return cs;
+}
+/**
+ * 单个子轨的公共几何投影与像素碰撞聚合（#1624）。
+ * @param {Array<{task: TimelineTask; t0: number; t1: number; track: number; vis: boolean}>} laneItems
+ * @param {any} c
+ * @param {{rowKey: string; track: number; y: number; bh: number; th: number; gapX: number; minGap: number; minLabelW: number; minLabelTh: number}} geom
+ * @returns {TimelineBarLayout[]}
+ */
+function tlLayoutTrack(laneItems, c, geom) {
+  const {rowKey, track, y, bh, th, gapX, minGap, minLabelW, minLabelTh} = geom;
+  const out = [];
+  for (const m of tlOverflow(laneItems, c, gapX, minGap)) {
+    const members = m.items.map(it => it.task);
+    const cluster = members.length > 1;
+    const width = Math.max(1.5, m.xe - m.xa);
+    let rawX0 = Infinity, rawX1 = -Infinity, vis = false;
+    for (const it of m.items) {
+      const rx0 = c.X(it.t0), rx1 = c.X(it.t1);
+      if (rx0 < rawX0) rawX0 = rx0;
+      if (rx1 > rawX1) rawX1 = rx1;
+      if (it.vis) vis = true;
+    }
+    const key = cluster ? `cluster:${rowKey}:${track}:${m.xa.toFixed(1)}:${members.length}` : members[0].key;
+    out.push({
+      key,
+      track,
+      x: m.xa,
+      y,
+      width,
+      height: bh,
+      showLabel: !cluster && width > minLabelW && th >= minLabelTh,
+      members,
+      item: cluster ? null : members[0],
+      cluster,
+      vis,
+      rawX0,
+      rawX1,
+    });
+  }
+  return out;
+}
+/**
+ * 项目页 laneRow 与总览/他项 occBars 共用的行级几何布局唯一实现（#1624）。
+ * 输出统一 `{rowKey, height, tracks, trackH, barH, bars, byKey}` 供渲染、依赖连线与避让消费。
+ * @param {{rowKey: string; tasks: any[]; y: number; h: number; layout: any; c: any; now?: number; trackOf?: (task: TimelineTask, lay: any) => number}} cfg
+ * @returns {TimelineRowLayout}
+ */
+function tlBuildRowLayout({rowKey, tasks, y, h, layout, c, now = TL.cfg.now(), trackOf}) {
+  const norm = (tasks || []).map(x => asTimelineTask(x, {rowKey, generatedAt: now}));
+  const lay = layout || {n: Math.max(1, ...norm.map(t => (t.k || 0) + 1)), over: false};
+  const n = Math.max(1, lay.n || 1);
+  const pad = lay.pad ?? 4;
+  const th = (h - pad) / n;
+  const gap = n > 1 ? (lay.barGap ?? TL_BAR_GAP) : (lay.singleGap ?? 1);
+  const bh = Math.max(4, th - gap);
+  const gapX = lay.barGapX ?? TL_BAR_GAP_X;
+  const minLabelW = lay.minLabelW ?? 56;
+  const minLabelTh = lay.minLabelTh ?? 11.5;
+  const byTrack = new Map();
+  for (const task of norm) {
+    const {t0, t1} = tlTaskRange(task, now);
+    if (t0 == null || t1 == null || !c.win(t0, t1)) continue;
+    const rawK = trackOf ? trackOf(task, lay) : (task.k ?? task.item?.k ?? 0);
+    const track = lay.over && rawK >= n - 1 ? n - 1 : Math.max(0, Math.min(n - 1, rawK || 0));
+    let list = byTrack.get(track);
+    if (!list) byTrack.set(track, list = []);
+    list.push({task, t0, t1, track, vis: c.vwin(t0, t1)});
+  }
+  const bars = [];
+  const byKey = new Map();
+  for (const [track, laneItems] of [...byTrack.entries()].sort((a, b) => a[0] - b[0])) {
+    const yy = y + pad / 2 + track * th + gap / 2;
+    const tBars = tlLayoutTrack(laneItems, c, {rowKey, track, y: yy, bh, th, gapX, minGap: gapX, minLabelW, minLabelTh});
+    for (const bar of tBars) {
+      bars.push(bar);
+      for (const m of bar.members) byKey.set(m.key, bar);
+    }
+  }
+  return {rowKey, height: h, tracks: n, trackH: th, barH: bh, bars, byKey};
 }
 function tlMoreBar(xa, y, w, h, lines) {
   const n = lines.length, show = lines.slice(0, 12);
@@ -3153,75 +3334,72 @@ const occItems = (c, pre = "", selfCol = null) => [
   ["occ_failed", t("common.occ_leg_failed", {pre}), tlSw(jobBar("failed", false, 0, 1, 22, 10, "var(--bad)"))],
   ["occ_stop", t("common.occ_leg_stop", {pre}), tlSw(jobBar("stopped", false, 0, 1, 22, 10, "var(--warn)"))]];
 function occBars(items, y, h, c, o) {
-  const lay = o.layout || {n: Math.max(1, ...items.map(x => (x.k || 0) + 1)), over: false};
-  const pad = lay.pad ?? 4, th = (h - pad) / lay.n;
-  const gap = lay.n > 1 ? (lay.barGap ?? TL_BAR_GAP) : 1;
-  const bh = Math.max(4, th - gap), now = TL.cfg.now();
+  const now = TL.cfg.now();
+  const rowLay = o.rowLayout || tlBuildRowLayout({
+    rowKey: o.rowKey || "occ",
+    tasks: items,
+    y, h, layout: o.layout, c, now,
+  });
   const hasSelf = typeof o.isSelf === "function", hasFocus = typeof o.focusKey === "function";
   const activeFocus = o.activeFocus || null;
-  const occSeen = x => {
-    const endT = occEnd(x, now), isPoolPlan = x.st === "plan" && !!x.pool_plan;
-    const isOther = !!(x.other || !x.p), anonHatch = isOther && !otherPersonName(x);
-    const isSelf = !anonHatch && hasSelf && !!o.isSelf(x);
-    const estKind = estKindOf(x);
-    if (c.vwin(x.t0, endT)) {
-      c.seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + x.st);
+  const occSeen = task => {
+    const raw = task.item ?? task, rng = tlTaskRange(task, now);
+    const isPoolPlan = task.state === "pool_plan";
+    const isOther = !task.project || !!raw.other;
+    const anonHatch = isOther && !otherPersonName(raw);
+    const isSelf = !anonHatch && hasSelf && !!o.isSelf(raw);
+    if (rng.t0 != null && rng.t1 != null && c.vwin(rng.t0, rng.t1)) {
+      c.seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + (raw.st || (task.state === "running" ? "run" : task.state === "stopped" ? "stop" : task.state === "queued" ? "plan" : task.state)));
       if (isSelf) c.seen.add("occ_self");
-      if (estKind) c.seen.add("occ_est_" + estKind);
+      if (task.estKind) c.seen.add("occ_est_" + task.estKind);
     }
   };
-  const drawOne = (x, k) => {
-    const endT = occEnd(x, now);
-    const xa = c.cl(x.t0), w = Math.max(1.5, c.cl(endT) - xa - 1), yy = y + pad / 2 + k * th + gap / 2;
-    const isPoolPlan = x.st === "plan" && !!x.pool_plan;
-    const isOther = !!(x.other || !x.p);
-    const otherPerson = isOther ? otherPersonName(x) : "";
+  const drawOne = bar => {
+    const task = bar.item, raw = task.item ?? task;
+    const isOther = !task.project || !!raw.other;
+    const otherPerson = isOther ? otherPersonName(raw) : "";
     const anonHatch = isOther && !otherPerson;
-    const isSelf = !anonHatch && hasSelf && !!o.isSelf(x);
-    const st = isPoolPlan ? "pool_plan" : (OCC_BAR[x.st] || "done");
-    const estKind = estKindOf(x);
-    occSeen(x);
-    const barCol = x.st === "failed" ? "var(--bad)" : x.st === "stop" ? "var(--warn)"
-      : isOther ? (otherPerson ? personColor(otherPerson) : "var(--muted)") : o.color(x.p);
-    let r = jobBar(st, false, xa, yy, w, bh, barCol,
-      st === "running" ? (c.cl(now) - xa) / w : 0, tip(o.text(x)), anonHatch, isSelf, estKind);
-    if (w > 56 && th >= 11.5) {
+    const isSelf = !anonHatch && hasSelf && !!o.isSelf(raw);
+    const st = task.state;
+    occSeen(task);
+    const barCol = st === "failed" ? "var(--bad)" : st === "stopped" ? "var(--warn)"
+      : isOther ? (otherPerson ? personColor(otherPerson) : "var(--muted)") : o.color(task.project);
+    let r = jobBar(st, false, bar.x, bar.y, bar.width, bar.height, barCol,
+      st === "running" ? (c.cl(now) - bar.x) / bar.width : 0, tip(o.text(raw)), anonHatch, isSelf, task.estKind);
+    if (bar.showLabel) {
       const alertBar = !anonHatch && (st === "failed" || st === "stopped");
       const padL = alertBar ? 6 : isSelf ? 7 : 4;
-      const stPre = !anonHatch ? (x.st === "failed" ? "✕ " : x.st === "stop" ? "⊘ " : "") : "";
-      const rawPre = o.pre ? o.pre(x) : "";
+      const stPre = !anonHatch ? (st === "failed" ? "✕ " : st === "stopped" ? "⊘ " : "") : "";
+      const rawPre = o.pre ? o.pre(raw) : "";
       const pre = stPre || rawPre ? stPre + rawPre : true;
-      r += `<text x="${xa + padL}" y="${yy + bh / 2 + 3.5}" style="font-size:10px;pointer-events:none;fill:${!anonHatch && st === "done" ? "#fff" : "var(--fg)"}">${esc(fit(o.label(x), w - padL - 4, pre))}</text>`;
+      r += `<text x="${bar.x + padL}" y="${bar.y + bar.height / 2 + 3.5}" style="font-size:10px;pointer-events:none;fill:${!anonHatch && st === "done" ? "#fff" : "var(--fg)"}">${esc(fit(o.label(raw), bar.width - padL - 4, pre))}</text>`;
     }
     if (!hasFocus) return r;
-    const fk = String(o.focusKey(x) || "");
+    const fk = String(o.focusKey(raw) || "");
     const cls = `tl-occ${isSelf ? " tl-self" : ""}${activeFocus ? (fk === activeFocus ? " tl-hit" : " tl-dim") : ""}`;
     return `<g class="${cls}" data-tlk="${esc(fk)}">${r}</g>`;
   };
   let s = "";
-  const byLane = new Map();
-  for (const x of items) {
-    if (!c.win(x.t0, occEnd(x, now))) continue;
-    const k = lay.over && x.k >= lay.n - 1 ? lay.n - 1 : (x.k || 0);
-    let list = byLane.get(k);
-    if (!list) byLane.set(k, list = []);
-    list.push(x);
-  }
-  for (const [k, laneItems] of byLane) {
-    const yy = y + pad / 2 + k * th + gap / 2;
-    for (const m of tlOverflow(laneItems, c, 1)) {
-      if (m.items.length === 1) s += drawOne(m.items[0], k);
-      else {
-        for (const x of m.items) occSeen(x);
-        const mb = tlMoreBar(m.xa, yy, Math.max(1.5, m.xe - m.xa), bh,
-          m.items.map(x => t("common.occ_more_item", {pre: o.pre ? o.pre(x) : x.p ? x.p + " " : "", lbl: o.label(x), st: occState(x), t0: tsHM(x.t0), t1: typeof x.t1 === "number" && Number.isFinite(x.t1) ? tsHM(x.t1) : t("common.occ_now")})));
-        if (hasFocus) {
-          const fks = [...new Set(m.items.map(x => String(o.focusKey(x) || "")).filter(Boolean))];
-          const cls = `tl-occ tl-occ-more${activeFocus ? (fks.includes(activeFocus) ? " tl-hit" : " tl-dim") : ""}`;
-          s += `<g class="${cls}" data-tlks="${esc(JSON.stringify(fks))}">${mb}</g>`;
-        } else s += mb;
-      }
-    }
+  for (const bar of rowLay.bars) {
+    if (!bar.cluster) { s += drawOne(bar); continue; }
+    for (const task of bar.members) occSeen(task);
+    const lines = bar.members.map(task => {
+      const raw = task.item ?? task;
+      const t0 = task.start ?? task.plannedStart, rawT1 = task.actualEnd ?? task.estimatedEnd ?? task.plannedEnd;
+      return t("common.occ_more_item", {
+        pre: o.pre ? o.pre(raw) : task.project ? task.project + " " : "",
+        lbl: o.label(raw),
+        st: occState(raw),
+        t0: t0 != null ? tsHM(t0) : "—",
+        t1: rawT1 != null ? tsHM(rawT1) : t("common.occ_now"),
+      });
+    });
+    const mb = tlMoreBar(bar.x, bar.y, bar.width, bar.height, lines);
+    if (hasFocus) {
+      const fks = [...new Set(bar.members.map(task => String(o.focusKey(task.item ?? task) || "")).filter(Boolean))];
+      const cls = `tl-occ tl-occ-more${activeFocus ? (fks.includes(activeFocus) ? " tl-hit" : " tl-dim") : ""}`;
+      s += `<g class="${cls}" data-tlks="${esc(JSON.stringify(fks))}">${mb}</g>`;
+    } else s += mb;
   }
   return s;
 }

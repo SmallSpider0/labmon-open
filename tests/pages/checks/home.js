@@ -4094,4 +4094,27 @@ module.exports = function register(ctx) {
     ok(!el(C0, "tlbox").innerHTML.includes("data-tl-gap="), "旧快照不得误标 par_limited");
     ok(!el(C0, "tlkey").innerHTML.includes("超预计") && !el(C0, "tlkey").innerHTML.includes("历史粗估") && !el(C0, "tlkey").innerHTML.includes("par 受限空卡"), "旧快照不得多出信任图例");
   });
+  t("home", "#1624 总览页 occRows/occPoolRows 统一输出 TimelineTask 并保持布局与 P0 标记无回归", () => {
+    const D0 = clone(OV);
+    D0.occ["srv-a"] = [
+      {p: "proj-a", n: "run_over", t0: D0.generated - 1800, t1: D0.generated + 1800, g: [0], st: "run", est_kind: "overrun"},
+      {p: "proj-b", n: "cpu_rough", t0: D0.generated - 600, t1: D0.generated + 2400, g: [], st: "run", est_kind: "rough"},
+    ];
+    D0.occ_meta = {"srv-a": {plan_t: D0.generated - 300, gap: {kind: "par_limited", t0: D0.generated + 1800, t1: D0.generated + 5400, par: 1, cards: 2, idle: 1}}};
+    const A = accCtx(D0, ADMIN_ME, "#/");
+    page(A, "#/");
+    const info = run(A, `(() => {
+      const r = occRows(occOf("srv-a"), "srv-a");
+      const pr = occPoolRows([{p: "proj-a", n: "pw_1", t0: D.generated + 600, t1: D.generated + 1800, g: [], st: "plan", pool_plan: true}], "pool-x");
+      return {card0: r.card(0).xs[0], cpu0: r.cpu[0], pool0: pr.xs[0]};
+    })()`);
+    ok(info.card0.source === "occ" && info.card0.host === "srv-a" && info.card0.estKind === "overrun" && info.card0.estimatedEnd === D0.generated + 1800 && info.card0.actualEnd === null, `卡行任务应为规范 TimelineTask：${JSON.stringify(info.card0)}`);
+    ok(info.cpu0.source === "occ" && info.cpu0.host === "srv-a" && info.cpu0.estKind === "rough" && info.cpu0.key.startsWith("cpu:srv-a\0"), `CPU 行任务应含稳定行键：${JSON.stringify(info.cpu0)}`);
+    ok(info.pool0.source === "occ" && info.pool0.state === "pool_plan" && info.pool0.plannedStart === D0.generated + 600 && info.pool0.plannedEnd === D0.generated + 1800, `池待领行应为规范 TimelineTask：${JSON.stringify(info.pool0)}`);
+    const tl = el(A, "tlbox").innerHTML;
+    clean(tl, "总览 P2.1 时间线");
+    has(tl, 'data-est-kind="overrun"', "overrun 渲染应无回归");
+    has(tl, 'data-est-kind="rough"', "rough 渲染应无回归");
+    has(tl, 'data-tl-gap="par_limited"', "par_limited 渲染应无回归");
+  });
 };
