@@ -76,6 +76,21 @@ class ForecastDeadlineTest(UnitBase, MediumTest):
 class ForecastTest(UnitBase, SmallTest):
     """推演写进状态的 plan（forecast）：运行中的单元是 run 条，等待中的单元排在它后面、after 写着等谁，放不下的写原因；输入没变不重算。"""
 
+    def test_dominant_share_from_history_to_forecast(self):
+        now = self.hosts.now()
+        self.cards(40960, total=40960)
+        self.w.hist = [usage_row("train", "p", now - 4000, now - 400, gpus=["GPU-a"], gpu="A",
+                                 vram_peak=4096, gpu_util=75, ram_peak=4)]
+        r = self.req(name="train", ngpu=1, est_min=60)
+        job = self.w.as_job(r)
+        self.assertEqual(job["util"], 75)
+        self.assertEqual(job["cards"], 0.75)
+        self.assertEqual(r["charge"], self.m.charge_hours(job["cards"], r["dur"]))
+        snap = self.w.snapshot({}, now=now)
+        probe = self.m.forecast._fluid_probe_host(snap, [], job, now, 1)
+        self.assertEqual(probe["cards"], job["cards"])
+        self.assertEqual(probe["placed"][0]["cards"], job["cards"])
+
     def test_slots_in_plan(self):
         now = time.time()
         self.cards(10000)

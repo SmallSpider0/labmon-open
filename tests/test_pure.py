@@ -16,6 +16,52 @@ from labmon.worker import pure as P
 
 
 class PureBehaviorTest(SmallTest):
+    def test_job_util(self):
+        u = dict(conc=1.05, util_mean=40, with_gpu=["GPU 保活"])
+        j = dict(est={"util": 60}, use=u)
+        self.assertEqual(P.job_util(dict(j, util=120)), 100.0)
+        self.assertEqual(P.job_util(dict(j, util=0)), 60.0)
+        for invalid in (None, True, -1, "80", float("nan")):
+            j["est"]["util"] = invalid
+            self.assertEqual(P.job_util(j), 40.0)
+        u["conc"] = 1.06
+        self.assertIsNone(P.job_util(j))
+        u.update(conc=1, with_gpu=["外部进程"])
+        self.assertIsNone(P.job_util(j))
+        self.assertIsNone(P.job_util({}))
+
+    def test_full_card_residual(self):
+        g = dict(uuid="a", total=40960)
+        a = dict(gpus=["a"], est=dict(vram=2, util=60))
+        b = dict(gpus=["a"], est=dict(vram=1))
+        c = dict(gpus=["a"], est=dict(vram=1))
+        jobs = [a, b, c]
+
+        def shares(live):
+            result = P.gpu_shares(jobs, [g], full={"a"}, live_util={"a": live})
+            return [result[id(j)] for j in jobs]
+
+        self.assertAlmostEqual(shares(90)[1], 0.15 / 0.9)
+        self.assertAlmostEqual(sum(shares(90)), 1.0)
+        self.assertEqual(shares(None), [0.6, 0.2, 0.2])
+        a["est"]["util"] = 95
+        self.assertEqual(shares(100), [0.95, 0.025, 0.025])
+        g.update(unacct_busy=True, unacct_kind="external")
+        a["est"]["util"] = 60
+        self.assertEqual(shares(100), [0.6, 0.025, 0.025])
+
+    def test_dominant_share_per_card(self):
+        gpus = [dict(uuid="a", total=40960), dict(uuid="b", total=81920)]
+        j = dict(gpus=["a", "b"], ngpu=2, util=40, est={"vram": 20})
+        self.assertEqual(P.gpu_shares([j], gpus)[id(j)], 0.9)
+        self.assertEqual(P.gpu_shares([j], gpus, full={"a": True})[id(j)], 1.4)
+        j["est"]["vram"] = 100
+        self.assertEqual(P.gpu_shares([j], gpus)[id(j)], j["ngpu"])
+        self.assertEqual(P.card_share(2, 5, None, 40, 4, util=80), 1.6)
+        self.assertEqual(P.card_share(2, 0, None, 40, 4, util=10), 2.0)
+        self.assertEqual(P.card_share(0, 0, None, 40, 4, util=80), 0.0)
+        self.assertEqual(P.card_share(0, 0, "host", 40, 4, util=80), 4.0)
+
     def test_file_sig_strict_and_change(self):
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "a.txt"
