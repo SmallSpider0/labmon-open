@@ -2341,7 +2341,16 @@ function tlShow(box, rows, o = {}) {
       const next = t.content.firstElementChild;
       if (next && next.nodeName.toLowerCase() === "svg") {
         for (const attr of ["viewBox", "width", "height"]) root.setAttribute(attr, next.getAttribute(attr));
-        root.replaceChildren(...next.childNodes);
+        // 保留内容相同的 <defs> 原节点不销毁，避免 WebKit/Safari 重建斜纹图案时闪白
+        const oldDefs = root.firstElementChild?.nodeName.toLowerCase() === "defs" ? root.firstElementChild : null;
+        const newDefs = next.firstElementChild?.nodeName.toLowerCase() === "defs" ? next.firstElementChild : null;
+        if (oldDefs && newDefs && oldDefs.outerHTML === newDefs.outerHTML) {
+          const rest = [...next.childNodes].filter(n => n !== newDefs);
+          while (oldDefs.nextSibling) oldDefs.nextSibling.remove();
+          root.append(...rest);
+        } else {
+          root.replaceChildren(...next.childNodes);
+        }
         next.remove();
         while (root.nextSibling) root.nextSibling.remove();
         box.appendChild(t.content);

@@ -112,15 +112,18 @@ module.exports = function register(ctx) {
     // 整块写才计数（桩里的 morphHtml 退回写 innerHTML，那次不算）
     Object.defineProperty(view, "innerHTML", {get: () => vh, set: v => { if (!O.IN_M) vw++; vh = v; }});
     Object.defineProperty(pane, "innerHTML", {get: () => ph, set: v => { if (!O.IN_M) pw++; ph = v; }});
-    run(O, "MC = 0; IN_M = false; const M0 = morphHtml; morphHtml = (e, s) => { MC++; IN_M = true; try { M0(e, s); } finally { IN_M = false; } }");
+    run(O, "MC = []; IN_M = false; const M0 = morphHtml; morphHtml = (e, s) => { MC.push(e.id || ''); IN_M = true; try { M0(e, s); } finally { IN_M = false; } }");
     run(O, "render(false); render(false); render('keep')");
-    ok(vw === 0 && run(O, "MC") === 0, `数据没变却写了正文：innerHTML ${vw} 次、morph ${run(O, "MC")} 次`);
+    ok(vw === 0 && run(O, "MC.length") === 0, `数据没变却写了正文：innerHTML ${vw} 次、morph ${run(O, "MC").join(",")}`);
     run(O, `D.generated = ${NOW} + 600; render(false)`);
-    ok(run(O, "MC") === 1, `换一轮数据后应经 morphHtml 更新一次正文：${run(O, "MC")}`);
+    const m1 = run(O, "MC");
+    ok(m1.length === 2 && m1.includes("top") && m1.includes("view"), `换一轮数据后应经 morphHtml 更新顶栏与正文：${JSON.stringify(m1)}`);
     O.location.hash = "#/host-drw/srv-a"; run(O, "render('keep')");
-    const n = pw; run(O, `MC = 0; D.generated = ${NOW} + 1200; render(false)`);
-    ok(pw === n && run(O, "MC") === 2, `同一个抽屉换一轮数据：正文与抽屉都应经 morphHtml，不整块写（抽屉写 ${pw - n} 次，morph ${run(O, "MC")} 次）`);
-    O.location.hash = "#/hosts/scm"; run(O, "MC = 0; render(true)");
-    ok(vw >= 1 && run(O, "MC") === 0, "换页仍整块替换");
+    const n = pw; run(O, `MC = []; D.generated = ${NOW} + 1200; render(false)`);
+    const m2 = run(O, "MC");
+    ok(pw === n && m2.length === 3 && m2.includes("top") && m2.includes("view") && m2.includes("drwp"),
+      `同一个抽屉换一轮数据：顶栏、正文与抽屉都应经 morphHtml，不整块写（抽屉写 ${pw - n} 次，morph ${JSON.stringify(m2)}）`);
+    O.location.hash = "#/hosts/scm"; run(O, "MC = []; render(true)");
+    ok(vw >= 1 && !run(O, "MC").includes("view"), "换页时正文仍整块替换");
   });
 };

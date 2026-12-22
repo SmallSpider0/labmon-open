@@ -111,7 +111,11 @@ function syncTopHeight() {
 }
 function setTop(html) {
   if (html === TOP_LAST) return false;
-  document.getElementById("top").innerHTML = TOP_LAST = html;
+  const top = document.getElementById("top");
+  if (!top) return false;
+  // 用差异更新保留顶栏悬停、焦点与提示状态，避免每分钟随时间字样整块重写
+  morphHtml(top, html);
+  TOP_LAST = html;
   syncTopHeight();
   return true;
 }
