@@ -1,5 +1,6 @@
 """worker 推演（sim_snapshot / simulate / forecast；算力池共享清单的积压 shared_room / backlog_sched）。"""
 import bisect
+from collections import Counter
 from contextvars import ContextVar
 from functools import wraps
 import json
@@ -137,30 +138,161 @@ def _hist_share_plan_key(acc, prev, fresh=False):
     return (raw_key, late_key), {"raw": raw_prev, "late": late_prev}
 
 
+def _shared_changes(old, new):
+    """共享清单按队列、同伴对齐。同一台的容量签名只比较一次，不透出动态字段名。"""
+    before = {row[0]: row[1:] for row in old}
+    seen = set()
+    if tuple(before) != tuple(row[0] for row in new):
+        yield "shared.queues"
+    for key, fc, proxy, claims, peers in new:
+        if key not in before:
+            continue
+        old_fc, old_proxy, old_claims, prev = before[key]
+        if old_fc != fc:
+            yield "shared.fc"
+        if old_proxy != proxy:
+            yield "shared.proxy"
+        if old_claims != claims:
+            yield "shared.claims"
+        hosts = {row[0]: row[1:] for row in prev}
+        if tuple(hosts) != tuple(row[0] for row in peers):
+            yield "shared.peers"
+        for h, take, more, room in peers:
+            if h not in hosts:
+                continue
+            old_take, old_more, old_room = hosts[h]
+            if old_take != take:
+                yield "peer_take"
+            if old_more != more:
+                yield "peer_more"
+            if h in seen or old_room == room:
+                continue
+            seen.add(h)
+            left, right = json.loads(old_room or "{}"), json.loads(room or "{}")
+            for field in ("mem", "mem_hi", "cards", "jobs", "live_cards", "priv", "plan_runs", "ram_hint"):
+                if left.pop(field, _UNSET) != right.pop(field, _UNSET):
+                    yield "peer_room." + field
+            if left != right or not old_room or not room:
+                yield "peer_room"
+
+
+def _plan_changes(old, new):
+    """只解释已发生的键差异，不参与命中判定。"""
+    changed = []
+    for name, value in new.items():
+        prev = old[name]
+        if prev == value:
+            continue
+        parts = []
+        if name == "shared":
+            parts = list(dict.fromkeys(_shared_changes(prev, value)))
+        elif name == "wait" and [r[:2] for r in prev] == [r[:2] for r in value]:
+            parts = ["wait." + field for i, field in enumerate(("held", "dur", "est"), 2)
+                     if any(a[i] != b[i] for a, b in zip(prev, value))]
+        elif name == "peer_share":
+            # 签名按卡数优先排序，换卡可使同项目各行换序。
+            if Counter((p, t) for p, _, t in prev) == Counter((p, t) for p, _, t in value):
+                parts = ["peer_share.cards"]
+        changed.extend(parts or [name])
+    return changed
+
+
+def _future_jobs(plan):
+    for lane in plan["lanes"]:
+        for j in lane["jobs"]:
+            if not j.get("run"):
+                yield (lane["project"], j["name"]), j
+
+
+def _plan_drift(old, new, host):
+    """按项目和任务匹配未来行，分叉取新版中最早的开始时间，同秒按车道遍历顺序。"""
+    stats = dict(jobs=0, common_jobs=0, moved_host=0, moved_gpu=0, time_only=0)
+    divergence = None
+    prev = dict(_future_jobs(old))
+    first = math.inf
+    for i, (key, job) in enumerate(_future_jobs(new)):
+        stats["jobs"] += 1
+        prior = prev.get(key)
+        if prior is None:
+            continue
+        stats["common_jobs"] += 1
+        if prior.get("host", host) != job.get("host", host):
+            kind = "moved_host"
+        elif set(prior["gpus"]) != set(job["gpus"]):
+            kind = "moved_gpu"
+        elif (prior["t0"], prior["t1"]) != (job["t0"], job["t1"]):
+            kind = "time_only"
+        else:
+            continue
+        stats[kind] += 1
+        if job["t0"] < first:
+            first = job["t0"]
+            divergence = {"index": i, "kind": kind}
+    return dict(stats, first_diverge=divergence)
+
+
+def _forecast_diag(worker, old, key, plan, now, marks, aborted):
+    age = now - plan["t"] if plan["t"] else None
+    periodic = marks.get("periodic", False)
+    # 命中直接返回，定时重算即使值相等也会换成新键。
+    if old is None:
+        reason = "cold"
+    elif periodic:
+        reason = "periodic"
+    else:
+        reason = "hit" if old is key else "changed"
+    versions = [st["t"] for st in worker.peer_st.values() if st.get("t")]
+    if reason == "hit" or aborted:
+        # 沿用已发布版本，命中路径不遍历排期。
+        n = (worker.forecast_diag or {}).get("jobs", 0)
+        stats = dict(jobs=n, common_jobs=n, moved_host=0, moved_gpu=0, time_only=0, first_diverge=None)
+    else:
+        stats = _plan_drift(plan, worker.plan, worker.host)
+    diag = dict(stats, reason=reason, periodic=periodic, prev_age_s=None if age is None else round(age, 3),
+                changed=[] if old is None or old is key else _plan_changes(old, key),
+                peer_version=max(versions, default=None),
+                peer_age_max_s=round(max(0, now - min(versions)), 3) if versions else None,
+                aborted=aborted, passes=marks["passes"])
+    end = marks["end"]
+    for phase, following in (("main", "eta_hi"), ("eta_hi", "par_hints"), ("par_hints", "done")):
+        diag[phase + "_ms"] = round(1000 * (marks.get(following, end) - marks.get(phase, end)), 3)
+    diag["elapsed_ms"] = round(1000 * (end - marks["start"]), 3)
+    return diag
+
+
 def _bounded_forecast(fn):
     @wraps(fn)
-    def run(self, *args, **kwargs):
+    def run(self, queues, reqs, limits, now, pol):
         # 收敛过程中会先换依赖结束时刻、共享容量和重推输入，超时须一起还原。
         saved = {k: getattr(self, k, _UNSET) for k in ("plan_key", "_plan_anchors", "ends", "shv", "blin", "_bl_wait", "_bl_priv_refs")}
         start = _time.monotonic()
         token = _forecast_start.set(start)
+        plan = self.plan
+        marks = {"start": start, "passes": 0}
+        aborted = False
         try:
-            return fn(self, *args, **kwargs)
+            fn(self, queues, reqs, limits, now, pol, marks)
+            key = self.plan_key
         except _ForecastTimeout:
-            failed_key = self.plan_key
+            aborted = True
+            key = self.plan_key
             for k, v in saved.items():
                 if v is _UNSET:
                     vars(self).pop(k, None)
                 else:
                     setattr(self, k, v)
-            elapsed = _time.monotonic() - start
+            marks["end"] = _time.monotonic()
+            elapsed = marks["end"] - start
             self.plan = dict(self.plan, over=round(elapsed))
-            if self.noted.get("_fc_budget") != failed_key:
+            if self.noted.get("_fc_budget") != key:
                 action = "沿用上次排期" if self.plan["t"] else "暂无可用排期"
                 self.wlog("推演用了 %.1f 秒，超过预算 %g 秒，已中止本轮，%s" % (elapsed, _C.FORECAST_BUDGET_S, action))
-                self.noted["_fc_budget"] = failed_key
+                self.noted["_fc_budget"] = key
+        else:
+            marks["end"] = _time.monotonic()
         finally:
             _forecast_start.reset(token)
+        self.forecast_diag = _forecast_diag(self, saved["plan_key"], key, plan, now, marks, aborted)
     return run
 
 
@@ -4892,22 +5024,28 @@ class ForecastMixin:
             None if pa is None else pa.get("eta"), fresh=fresh,
         )
         durs_key, durs_next = _durs_plan_key(self.durs_key, None if pa is None else pa.get("run_tot"), fresh=fresh)
-        key = (tuple(sorted((r["key"], r["name"], bool(r["held"]), r.get("dur") and round(r["dur"], 1),
-                             tuple((r.get("est") or {}).get(x) for x in ("vram", "ram", "cpus"))) for r in wait)),
-               tuple(run_rows),
-               live_ram_key,
-               ram_off,
-               tuple(q["key"] for q in queues),
-               durs_key, json.dumps(self.ovr, sort_keys=True), eta_key, json.dumps(pol, sort_keys=True), frozenset(self.dep_idx.items()),
-               frozenset((k, v[0]) for k, v in dd.items()),
-               frozenset((getattr(self, "dep_board_stale", None) or {}).keys()),
-               peer_key,
-               json.dumps(self.todo),
-               frozenset(self.other["ka"]),
-               tuple(sorted((u, round((v.get("deduct") or 0.0) / 128), v.get("kind"), bool(v.get("busy"))) for u, v in (self.other.get("unacct") or {}).items())),
-               bool(self.allow_shared_gpu()),
-               tuple((gk, g["at"] and (0 if g["at"] <= now else round(g["at"] / 60)), tuple(sorted((k, n, e and e <= now) for (k, n), e in g["local"].items())))
-                     for gk, g in sorted(self.gsim.items())))
+        key = {
+            "wait": tuple(sorted((r["key"], r["name"], bool(r["held"]), r.get("dur") and round(r["dur"], 1),
+                                  tuple((r.get("est") or {}).get(x) for x in ("vram", "ram", "cpus"))) for r in wait)),
+            "running": tuple(run_rows),
+            "live_ram": live_ram_key,
+            "ram_off": ram_off,
+            "queues": tuple(q["key"] for q in queues),
+            "durs": durs_key,
+            "overrides": json.dumps(self.ovr, sort_keys=True),
+            "eta": eta_key,
+            "policy": json.dumps(pol, sort_keys=True),
+            "dep_idx": frozenset(self.dep_idx.items()),
+            "dead_deps": frozenset((k, v[0]) for k, v in dd.items()),
+            "dep_board_stale": frozenset((getattr(self, "dep_board_stale", None) or {}).keys()),
+            "peer_ends": peer_key,
+            "todo": json.dumps(self.todo),
+            "ka": frozenset(self.other["ka"]),
+            "unacct": tuple(sorted((u, round((v.get("deduct") or 0.0) / 128), v.get("kind"), bool(v.get("busy"))) for u, v in (self.other.get("unacct") or {}).items())),
+            "allow_shared_gpu": bool(self.allow_shared_gpu()),
+            "gangs": tuple((gk, g["at"] and (0 if g["at"] <= now else round(g["at"] / 60)), tuple(sorted((k, n, e and e <= now) for (k, n), e in g["local"].items())))
+                           for gk, g in sorted(self.gsim.items())),
+        }
         fchs, all_grp, _ = self._comp_fc_info(queues, pol)
         proxy_qs = self._proxy_shared_queues(queues, fchs, all_grp, pol)
         all_sh_qs = [q for q in queues if q.get("shared")] + proxy_qs
@@ -4984,17 +5122,38 @@ class ForecastMixin:
             return tok
 
         q_proj = {q["key"]: q["project"] for q in all_sh_qs}
-        key += (tuple((k, h["until"], tuple(h["names"])) for k, h in _CR.active(self.excl_hold, now).items()),
-                bool(shut), throttled, gpar_empty_lanes, gpar_empty_cards, gpar_ext_busy, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
-                bool((getattr(self, "disk_gate", None) or {}).get("on")), bool(getattr(self, "gate", False)),
-                ext_gp_u, ext_leg_u, ka_stuck_u, ext_cpu_busy,
-                bool(contended_now), tuple(sorted(peer_wait)), peer_runs_key, hist_share_key, bl_extra_key, stale_cap_cards, ext_prof_key,
-                tuple((q["key"], fchs.get(backlog_group(q["shared"], q["project"])),
-                       (_P.file_sig(q["jobs_path"]), _P.file_sig(q["state"])) if q.get("_proxy") else None,
-                       tuple(sorted((c[0], c[3], claim_end_tok(q["key"], c)) for c in _Q.claims(q))),
-                       tuple(sorted((h, bool(x.get("take")), x.get("more"), peer_key_for(h))
-                                    for h, x in speers[q["key"]].items() if h != self.host)) if fchs.get(backlog_group(q["shared"], q["project"])) == self.host else ())
-                      for q in all_sh_qs))
+        key.update({
+            "excl_hold": tuple((k, h["until"], tuple(h["names"])) for k, h in _CR.active(self.excl_hold, now).items()),
+            "shut": bool(shut),
+            "throttled": throttled,
+            "gpar_empty_lanes": gpar_empty_lanes,
+            "gpar_empty_cards": gpar_empty_cards,
+            "gpar_ext_busy": gpar_ext_busy,
+            "cards": tuple(cards or ()),
+            "spare": tuple(spare),
+            "par_level": tuple(sorted(lvl.items())),
+            "guest_whole": bool(g_whole),
+            "guest_gpus": frozenset(g_gpus),
+            "disk_gate": bool((getattr(self, "disk_gate", None) or {}).get("on")),
+            "gate": bool(getattr(self, "gate", False)),
+            "ext_gpu": ext_gp_u,
+            "ext_legacy": ext_leg_u,
+            "ka_stuck": ka_stuck_u,
+            "ext_cpu": ext_cpu_busy,
+            "contended": bool(contended_now),
+            "peer_wait": tuple(sorted(peer_wait)),
+            "peer_share": peer_runs_key,
+            "hist_share": hist_share_key,
+            "backlog_share": bl_extra_key,
+            "stale_cap_cards": stale_cap_cards,
+            "ext_profile": ext_prof_key,
+            "shared": tuple((q["key"], fchs.get(backlog_group(q["shared"], q["project"])),
+                             (_P.file_sig(q["jobs_path"]), _P.file_sig(q["state"])) if q.get("_proxy") else None,
+                             tuple(sorted((c[0], c[3], claim_end_tok(q["key"], c)) for c in _Q.claims(q))),
+                             tuple(sorted((h, bool(x.get("take")), x.get("more"), peer_key_for(h))
+                                          for h, x in speers[q["key"]].items() if h != self.host)) if fchs.get(backlog_group(q["shared"], q["project"])) == self.host else ())
+                            for q in all_sh_qs),
+        })
         anchors = {"peer_ends": peer_ends_prev, "acct_ram": acct_next, "live_ram": live_ram_next,
                    "eta": eta_next, "run_tot": durs_next, "h0": h0_next, "h1": h1_next,
                    "bh0": bh0_next, "bh1": bh1_next, "claims": claim_next}
@@ -5246,17 +5405,19 @@ class ForecastMixin:
         return dict(sim_run, jobs=s_jobs), next_bl_ext
 
     @_bounded_forecast
-    def forecast(self, queues, reqs, limits, now, pol):
+    def forecast(self, queues, reqs, limits, now, pol, marks):
         """推演本机及所负责算力池共享清单未来排期，写进 status.plan（含外部占用统计回归与完成区间 eta_hi，详述见 docs/worker.md）。"""
         self.load_eta()
         dd = self._dead_deps_at(now)
         wait = [r for r in reqs if r["key"] not in self.running]
         base_ends = self.dep_base_ends()
         live_ram = self.live_ram_peaks(pol, now=now)
-        fresh = self.plan_key is None or now - self.plan["t"] >= _C.FORECAST_EVERY
+        marks["periodic"] = self.plan_key is not None and now - self.plan["t"] >= _C.FORECAST_EVERY
+        fresh = self.plan_key is None or marks["periodic"]
         key, ctx = self._forecast_plan_key(queues, wait, now, pol, dd, base_ends, live_ram, fresh=fresh)
         if key == self.plan_key and not fresh:
             return
+        marks["main"] = _time.monotonic()
         self.plan_key = key
         self._plan_anchors = ctx["anchors"]
         speers, cards, shut, throttled = ctx["speers"], ctx["cards"], ctx["shut"], ctx["throttled"]
@@ -5302,6 +5463,7 @@ class ForecastMixin:
                       live_ram=live_ram, card_cap_until=card_cap_until)
         for i in range(max_pass):
             _check_budget()
+            marks["passes"] = i + 1
             ends_in = dict(base_ends)
             ends_in.update(local_ends)
             ends_in.update(((y["project"], y["name"]), y["t1"]) for y in base["jobs"])
@@ -5373,9 +5535,13 @@ class ForecastMixin:
                 if sh_chg:
                     o2 = o2 + bo2
             return o2
+        marks["eta_hi"] = _time.monotonic()
         eta_hi = self._calc_eta_hi(now, t_go, over, qs, focus, base_ends, waits, self.gsim, sim_kw, sim_base, sim_run, out, stuck, ext_reg, reg_lanes)
+        marks["par_hints"] = _time.monotonic()
         hints = {} if over or not full else self.par_hints(now, full, more, shq, speers, out, rerun)
-        over = over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
+        finished = _time.monotonic()
+        marks["done"] = marks["par_hints"] if over or not full else finished
+        over = over or finished - t_go > _C.FORECAST_BUDGET_S
         _check_budget()
         noted = self.noted
         if over and noted.get("_fc_budget") != self.plan_key:

@@ -206,7 +206,78 @@ class ForecastKeyStabilizeTest(UnitBase, SmallTest):
         self.w.peer_ends["p2"][("pb", "p1")] = self.now + 7200
         with patch.object(self.m.common, "FORECAST_BUDGET_S", 0):
             self.w.forecast([], [], {}, self.now + 60, self.pol)
+        self.assertTrue(self.w.forecast_diag["aborted"])
+        self.assertEqual(self.w.forecast_diag["changed"], ["peer_ends"])
         self.assertEqual(self.w.plan_key, k_ok)
         self.assertEqual(self.w._plan_anchors, anch_ok)
         self.assertNotEqual(k_ok, k0)
         self.assertNotEqual(anch_ok, anch0)
+
+
+class ForecastDiagTest(UnitBase, SmallTest):
+    def setUp(self):
+        super().setUp()
+        self.now = self.hosts.freeze(1700000000.0)
+        self.w.info = gpu_info("host-a", 2)
+        self.req_a = dict(self.req(name="job-a", project="proj-a", ngpu=1), dur=10.0)
+
+    def _run(self, offset):
+        self.w.forecast([], [self.req_a], {}, self.now + offset, self.m.POLICY)
+        return self.w.forecast_diag
+
+    def test_key_hit_duration_and_periodic(self):
+        cold = self._run(0)
+        self.assertEqual(len(self.w.plan_key), 43)
+        self.assertEqual((cold["reason"], cold["periodic"], cold["prev_age_s"]), ("cold", False, None))
+        self.assertEqual((cold["passes"], cold["jobs"]), (1, 1))
+        first = self.w.plan
+        self.req_a["dur"] += 0.01
+        hit = self._run(5)
+        self.assertIs(self.w.plan, first)
+        self.assertEqual((hit["reason"], hit["changed"], hit["prev_age_s"], hit["common_jobs"]), ("hit", [], 5, 1))
+        for field in ("main_ms", "eta_hi_ms", "par_hints_ms", "passes"):
+            self.assertEqual(hit[field], 0)
+        self.req_a["dur"] += 1
+        changed = self._run(10)
+        self.assertEqual((changed["reason"], changed["changed"], changed["time_only"]), ("changed", ["wait.dur"], 1))
+        period = self.m.FORECAST_EVERY
+        refresh = self._run(10 + period)
+        self.assertEqual((refresh["reason"], refresh["changed"], refresh["periodic"], refresh["prev_age_s"]),
+                         ("periodic", [], True, period))
+        self.req_a["dur"] += 1
+        self.assertEqual(self._run(10 + 2 * period)["changed"], ["wait.dur"])
+
+    def test_status_peer_age_and_privacy(self):
+        from labmon import users
+        w = self.w
+        w.peer_st = {"host-b": {"t": self.now - 5}, "host-c": {"t": self.now - 12}}
+        w.peer = [("proj-b", 1, self.now - 60, self.now + 60)]
+        self._run(0)
+        w.peer = [("proj-b", 0.5, self.now - 60, self.now + 60)]
+        self._run(1)
+        w.write_status([], [], {}, self.m.POLICY, {}, self.now + 1)
+        status = json.loads(Path(w.p.status).read_text())
+        diag = status["forecast_diag"]
+        self.assertEqual(diag["changed"], ["peer_share.cards"])
+        self.assertEqual((diag["peer_age_max_s"], diag["peer_version"]), (13, self.now - 5))
+        raw = json.dumps(diag)
+        self.assertLess(len(raw), 1024)
+        for part in ("proj-", "job-", "host-", "GPU-", str(self.d)):
+            self.assertNotIn(part, raw)
+        for admin in (False, True):
+            cleaned = users._clean_host({"id": "host-a", "status": status}, set(), admin=admin)
+            self.assertNotIn("forecast_diag", cleaned["status"])
+
+    def test_future_drift(self):
+        def job(n, t, cards, **kw):
+            return dict(name="job-%d" % n, t0=t, t1=t + 10, gpus=cards, **kw)
+
+        def plan(*jobs):
+            return {"lanes": [dict(project="proj-a", jobs=jobs)]}
+
+        old = plan(*(job(n, 10, [0, 1]) for n in range(6)))
+        new = plan(job(0, 30, [2], host="host-b"), job(1, 20, [0]), job(2, 12, [1, 0]),
+                   job(3, 10, [1, 0], host="host-a"), job(4, 5, [2], run=True), job(6, 1, [0]))
+        drift = self.m.forecast._plan_drift(old, new, "host-a")
+        self.assertEqual(drift, dict(jobs=5, common_jobs=4, moved_host=1, moved_gpu=1, time_only=1,
+                                     first_diverge={"index": 2, "kind": "time_only"}))

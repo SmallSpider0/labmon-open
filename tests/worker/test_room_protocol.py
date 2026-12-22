@@ -180,7 +180,8 @@ class RoomProtocolTest(UnitBase, SmallTest):
         w.info = gpu_info("t")
         qs = [dict(key="q%d" % i, project="p", shared="pool", state=str(self.d), root=str(self.d),
                    jobs="%d.txt" % i) for i in range(20)]
-        w.shared_peers = lambda q: {"peer": {"take": True}}
+        peer = {"take": True}
+        w.shared_peers = lambda q: {"peer": peer}
         w.peer_st = {"peer": dict(shared_room=self.view)}
         pol = dict(m.POLICY, pool="pool", claim=[{"pool": "pool", "projects": None}])
 
@@ -193,4 +194,10 @@ class RoomProtocolTest(UnitBase, SmallTest):
             self.view["jobs"] = [dict(_legacy_read(self.raw), version=2)]
             self.assertEqual(plan_key(), first)
             self.view["jobs"][0]["t1"] += 120
-            self.assertNotEqual(plan_key(), first)
+            self.assertEqual(m.forecast._plan_changes(first, plan_key()), ["peer_room.jobs"])
+        before = plan_key()
+        peer["more"] = 2
+        after = plan_key()
+        self.assertEqual(m.forecast._plan_changes(before, after), ["peer_more"])
+        self.view["mem"] = [10, 20, 30]
+        self.assertEqual(m.forecast._plan_changes(after, plan_key()), ["peer_room.mem"])
