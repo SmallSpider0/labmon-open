@@ -169,5 +169,6 @@
   "merge_multi_role": "暂不支持合并包含多个容器角色的作业",
   "merge_over_spec": "合并后需要 {gpus} 卡，超过规格 {label} 单节点上限 {limit} 卡",
   "merge_grab_locked": "{id} 正在执行自动抢卡或待善后（任务 {task}，状态 {status}），请先完成抢卡或善后再合并多卡",
-  "merge_need_ack": "{items} 存在运行中或风险状态，需要勾选确认后才能合并"
+  "merge_need_ack": "{items} 存在运行中或风险状态，需要勾选确认后才能合并",
+  "google_email_typo": "邮箱域名「{domain}」疑似拼写错误，请确认是否为 gmail.com"
 }

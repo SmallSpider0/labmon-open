@@ -169,5 +169,6 @@
   "merge_multi_role": "Merging multi-role jobs is not supported.",
   "merge_over_spec": "Merging requires {gpus} GPUs, exceeding the per-node limit of {limit} for spec {label}.",
   "merge_grab_locked": "{id} has an active or pending Auto-Grab task ({task}, {status}). Resolve it before merging GPUs.",
-  "merge_need_ack": "{items} require confirmation before merging due to active work or risk."
+  "merge_need_ack": "{items} require confirmation before merging due to active work or risk.",
+  "google_email_typo": "Email domain “{domain}” looks misspelled. Did you mean gmail.com?"
 }
