@@ -12,8 +12,9 @@ from __future__ import annotations
 import math
 import posixpath
 from collections.abc import Iterator, Mapping
+from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Collection, cast
+from typing import TYPE_CHECKING, Callable, Collection, NamedTuple, cast
 
 from . import caps as CP
 from . import config as CF
@@ -27,7 +28,7 @@ from . import store as DB
 from . import users as U
 from . import util
 from .records import tell
-from .state import load_json, read_rows_since, save_json, snapshot, state_dir
+from .state import file_sig, load_json, read_rows_since, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP, ovr_text
 from .worker.keepalive import ka_card_stuck, ka_reclaim_vram
 from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, admission_info, consumes, gpu_shares, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, renew_resume, same_list, shared_wait_tier, target_pause_hit, wait_state, waiting_gpu_n  # noqa: F401
@@ -3131,29 +3132,12 @@ def _pool_series_window(now: float, range_key: str) -> tuple[int, int, int, floa
     return bucket_s, n_buckets, start_ts, now_cap, int(round(now_cap)), ts_list, eff_s
 
 
-def _read_pool_host_series(hid: str, start_ts: float, snap_host: dict | None) -> list[dict]:
-    """读取单台池成员主机的历史曲线样本：优先磁盘 series/<hid>.jsonl，缺失时回退快照中的 hosts[].series（保证配置态与快照态等价）。"""
-    f = state_dir() / "series" / f"{hid}.jsonl"
-    if f.is_file():
-        return read_rows_since(f, start_ts, ts_key="t")
-    raw = (snap_host or {}).get("series")
-    if not isinstance(raw, list):
-        return []
-    out: list[dict] = []
-    for r in raw:
-        if isinstance(r, dict):
-            tv = _num_or_none(r.get("t"))
-            if tv is not None and tv >= start_ts:
-                out.append(r)
-    return out
-
-
-def _host_series_meta(snap_host: dict | None) -> tuple[float | None, set[int]]:
+def _host_series_meta(snap_host: dict | None) -> tuple[float | None, frozenset[int]]:
     """从快照主机条目提取 CPU 额定核数与 MPS 卡索引集合（MPS 卡不参与去保活 GPU 利用率均值，同 _pool_util_24h 口径）。"""
     st = (snap_host or {}).get("status")
     info = st.get("info") if isinstance(st, dict) else None
     if not isinstance(info, dict):
-        return None, set()
+        return None, frozenset()
     cap_raw = _num_or_none(info.get("cpu_quota"))
     if cap_raw is None or cap_raw <= 0:
         cap_raw = _num_or_none(info.get("nproc"))
@@ -3162,7 +3146,86 @@ def _host_series_meta(snap_host: dict | None) -> tuple[float | None, set[int]]:
     for pos, g in enumerate(info.get("gpus") or ()):
         if isinstance(g, dict) and g.get("backend") == "mps":
             mps_idxs.add(pos)
-    return cpu_cap, mps_idxs
+    return cpu_cap, frozenset(mps_idxs)
+
+
+class _HostBucket(NamedTuple):
+    cards: int
+    gpu: tuple[float, ...]
+    vram: tuple[float, float] | None
+    cpu: float | None
+    mem: tuple[float, float] | None
+
+
+def _host_bucket(brows: list[dict], mps_idxs: frozenset[int]) -> _HostBucket:
+    cards = 0
+    # GPU 去保活利用率（复用 series 中每卡第 4 项 gpu_busy.m10，与 overview.gpu_busy / _pool_util_24h 同口径）
+    per_card_m10: dict[int, list[float]] = {}
+    vram_u_list: list[float] = []
+    vram_t_list: list[float] = []
+    cpu_list: list[float] = []
+    mem_u_list: list[float] = []
+    mem_t_list: list[float] = []
+    for r in brows:
+        gs = r.get("gpu")
+        if isinstance(gs, list) and gs:
+            cards = len(gs)
+            ru, rt = 0.0, 0.0
+            has_vt = False
+            for pos, g in enumerate(gs):
+                if not isinstance(g, (list, tuple)):
+                    continue
+                if len(g) >= 2:
+                    gu, gt = _num_or_none(g[0]), _num_or_none(g[1])
+                    if gu is not None and gt is not None and gt > 0:
+                        ru += max(0.0, gu)
+                        rt += gt
+                        has_vt = True
+                if pos not in mps_idxs and len(g) >= 4:
+                    m10 = _num_or_none(g[3])
+                    if m10 is not None:
+                        per_card_m10.setdefault(pos, []).append(max(0.0, min(100.0, m10)))
+            if has_vt and rt > 0:
+                vram_u_list.append(ru)
+                vram_t_list.append(rt)
+        cv = _num_or_none(r.get("cpu"))
+        if cv is not None and cv >= 0:
+            cpu_list.append(cv)
+        # 内存口径严格对齐单机曲线（r.anon ?? r.mem）
+        mv = _num_or_none(r.get("anon"))
+        if mv is None:
+            mv = _num_or_none(r.get("mem"))
+        ml = _num_or_none(r.get("lim"))
+        if mv is not None and ml is not None and ml > 0:
+            mem_u_list.append(max(0.0, mv))
+            mem_t_list.append(ml)
+    return _HostBucket(
+        cards, tuple(sum(vals) / len(vals) for vals in per_card_m10.values()),
+        (sum(vram_u_list) / len(vram_u_list) / 1024, sum(vram_t_list) / len(vram_t_list) / 1024) if vram_t_list else None,
+        sum(cpu_list) / len(cpu_list) if cpu_list else None,
+        (sum(mem_u_list) / len(mem_u_list), sum(mem_t_list) / len(mem_t_list)) if mem_t_list else None,
+    )
+
+
+def _bucket_host_rows(rows: list[dict], start: int, step: int, n: int, mps: frozenset[int]
+                      ) -> dict[int, _HostBucket | list[dict]]:
+    """只留尾桶原始样本，每次按快照截止时刻重算。保持文件内桶首次出现顺序及末次采样卡数。"""
+    groups: dict[int, list[dict]] = {}
+    end = start + step * n
+    for row in rows:
+        if isinstance(row, dict):
+            t = _num_or_none(row.get("t"))
+            if t is not None and start <= t <= end:
+                idx = min(n - 1, int((t - start) // step))
+                groups.setdefault(idx, []).append(row)
+    return {i: group if i == n - 1 else _host_bucket(group, mps) for i, group in groups.items()}
+
+
+@lru_cache(maxsize=64)
+def _read_pool_host_series(path: Path, sig: tuple, start: int, step: int, n: int, mps: frozenset[int]
+                           ) -> dict[int, _HostBucket | list[dict]]:
+    """文件签名、窗口或 MPS 卡位变化才重扫；快照回退不进缓存。"""
+    return _bucket_host_rows(read_rows_since(path, start, ts_key="t"), start, step, n, mps)
 
 
 def _aggregate_pool_metrics(
@@ -3190,88 +3253,42 @@ def _aggregate_pool_metrics(
     hosts_seen: list[set[str]] = [set() for _ in range(n_buckets)]
     sampled_cards: dict[str, int] = {}
     end_limit = min(float(start_ts + n_buckets * bucket_s), now_cap)
+    # 截止点恰好落在完整窗口右端时归入末桶，其余整点均归入下一桶。
+    visible = min(n_buckets, max(1, int((end_limit - start_ts) // bucket_s) + 1))
+    sdir = state_dir() / "series"
 
     for hid in host_ids:
         snap_h = by_host.get(hid)
-        rows = _read_pool_host_series(hid, float(start_ts), snap_h)
-        if not rows:
-            continue
-        cpu_cap, mps_idxs = _host_series_meta(snap_h)
-        # 按桶分拣该主机的行（严格不纳入晚于 now_cap 的记录）
-        by_b: dict[int, list[dict]] = {}
-        for r in rows:
-            tv = _num_or_none(r.get("t"))
-            if tv is None or tv < start_ts or tv > end_limit:
+        cpu_cap, mps = _host_series_meta(snap_h)
+        path = sdir / f"{hid}.jsonl"
+        sig = file_sig(path)
+        if sig is not None and path.is_file():
+            groups = _read_pool_host_series(path, sig, start_ts, bucket_s, visible, mps)
+        else:
+            raw = (snap_h or {}).get("series")
+            if not isinstance(raw, list):
                 continue
-            idx = int((tv - start_ts) // bucket_s)
-            if idx == n_buckets and tv == end_limit:
-                idx = n_buckets - 1
-            if 0 <= idx < n_buckets:
-                by_b.setdefault(idx, []).append(r)
-        for idx, brows in by_b.items():
-            # GPU 去保活利用率（复用 series 中每卡第 4 项 gpu_busy.m10，与 overview.gpu_busy / _pool_util_24h 同口径）
-            per_card_m10: dict[int, list[float]] = {}
-            vram_u_list: list[float] = []
-            vram_t_list: list[float] = []
-            cpu_list: list[float] = []
-            mem_u_list: list[float] = []
-            mem_t_list: list[float] = []
-            any_valid = False
-            for r in brows:
-                gs = r.get("gpu")
-                if isinstance(gs, list) and gs:
-                    sampled_cards[hid] = len(gs)
-                    ru, rt = 0.0, 0.0
-                    has_vt = False
-                    for pos, g in enumerate(gs):
-                        if not isinstance(g, (list, tuple)):
-                            continue
-                        if len(g) >= 2:
-                            gu, gt = _num_or_none(g[0]), _num_or_none(g[1])
-                            if gu is not None and gt is not None and gt > 0:
-                                ru += max(0.0, gu)
-                                rt += gt
-                                has_vt = True
-                        if pos not in mps_idxs and len(g) >= 4:
-                            m10 = _num_or_none(g[3])
-                            if m10 is not None:
-                                per_card_m10.setdefault(pos, []).append(max(0.0, min(100.0, m10)))
-                    if has_vt and rt > 0:
-                        vram_u_list.append(ru)
-                        vram_t_list.append(rt)
-                        any_valid = True
-                cv = _num_or_none(r.get("cpu"))
-                if cv is not None and cv >= 0:
-                    cpu_list.append(cv)
-                    any_valid = True
-                # 内存口径严格对齐单机曲线（r.anon ?? r.mem）
-                mv = _num_or_none(r.get("anon"))
-                if mv is None:
-                    mv = _num_or_none(r.get("mem"))
-                ml = _num_or_none(r.get("lim"))
-                if mv is not None and ml is not None and ml > 0:
-                    mem_u_list.append(max(0.0, mv))
-                    mem_t_list.append(ml)
-                    any_valid = True
-            if per_card_m10:
-                any_valid = True
-                for vals in per_card_m10.values():
-                    gpu_card_vals[idx].append(sum(vals) / len(vals))
-            if vram_t_list:
-                vram_used_sum[idx] += (sum(vram_u_list) / len(vram_u_list)) / 1024.0
-                vram_tot_sum[idx] += (sum(vram_t_list) / len(vram_t_list)) / 1024.0
+            groups = _bucket_host_rows(raw, start_ts, bucket_s, visible, mps)
+        for idx, group in groups.items():
+            bucket = _host_bucket([r for r in group if r["t"] <= end_limit], mps) if isinstance(group, list) else group
+            if bucket.cards:
+                sampled_cards[hid] = bucket.cards
+            gpu_card_vals[idx].extend(bucket.gpu)
+            if bucket.vram:
+                vram_used_sum[idx] += bucket.vram[0]
+                vram_tot_sum[idx] += bucket.vram[1]
                 vram_has[idx] = True
-            if cpu_list:
-                cpu_used_sum[idx] += sum(cpu_list) / len(cpu_list)
+            if bucket.cpu is not None:
+                cpu_used_sum[idx] += bucket.cpu
                 cpu_n[idx] += 1
                 if cpu_cap is not None:
                     cpu_cap_sum[idx] += cpu_cap
                     cpu_cap_n[idx] += 1
-            if mem_t_list:
-                mem_used_sum[idx] += sum(mem_u_list) / len(mem_u_list)
-                mem_tot_sum[idx] += sum(mem_t_list) / len(mem_t_list)
+            if bucket.mem:
+                mem_used_sum[idx] += bucket.mem[0]
+                mem_tot_sum[idx] += bucket.mem[1]
                 mem_has[idx] = True
-            if any_valid:
+            if bucket.gpu or bucket.vram or bucket.cpu is not None or bucket.mem:
                 hosts_seen[idx].add(hid)
 
     gpu_arr: list[float | None] = []
@@ -3407,8 +3424,15 @@ def _sweep_gpu_segments(segments: list[_GpuSegment], cap: int) -> Iterator[_GpuS
         if t > prev and active:
             total = math.fsum(rate for _, rate in active.values())
             scale = cap / total if total > cap else 1.0
-            for key, rate in active.values():
+            if len(active) == 1:
+                key, rate = next(iter(active.values()))
                 yield prev, t, key, rate * scale
+            else:
+                by_key: dict[str, float] = {}
+                for key, rate in active.values():
+                    by_key[key] = by_key.get(key, 0.0) + rate * scale
+                for key, rate in by_key.items():
+                    yield prev, t, key, rate
         if entering:
             active[i] = segments[i][2], segments[i][3]
         else:
@@ -3481,20 +3505,28 @@ def _aggregate_pool_usage(
     meta = {hid: _pool_host_gpu_meta(by_host.get(hid) or {}, counts.get(hid, 0)) for hid in host_ids}
     segments: dict[str, dict[int | str | None, list[_GpuSegment]]] = {hid: {} for hid in host_ids}
 
-    def add(hid: str, row: Mapping, tots: list[DB._TotalsRow], start: float, end: float, gpu_end: float) -> None:
-        lo, hi = max(start, start_ts), min(end, now_cap)
-        if not tots or hi <= lo:
-            return
-        proj = tots[0][0]
+    # 同一请求内每个项目只做一次成员可见性判定，不跨查看者复用。
+    @lru_cache(maxsize=256)
+    def member_label(proj: str) -> tuple[str, str] | None:
         info = resolve_member(proj)
         if info is None:
-            return
+            return None
         ukey, disp, _, _ = info
         if not is_admin:
             if proj in own_set:
                 ukey, disp = "", "我的"
             elif not cfg or not U._pool_member_account(ukey, cfg, users_map) or not links.get(U._key(users_map, ukey) or "", (None, None))[0]:
                 ukey, disp = "*", "其余合并"
+        return ukey, disp
+
+    def add(hid: str, row: Mapping, tots: list[DB._TotalsRow], start: float, end: float, gpu_end: float) -> None:
+        lo, hi = max(start, start_ts), min(end, now_cap)
+        if not tots or hi <= lo:
+            return
+        label = member_label(tots[0][0])
+        if label is None:
+            return
+        ukey, disp = label
         entry = buckets.get(ukey)
         if entry is None:
             entry = (disp, [0.0] * n_buckets, [0.0] * n_buckets)
@@ -3526,7 +3558,7 @@ def _aggregate_pool_usage(
                 segments[hid].setdefault(slot, []).append((lo, hi, ukey, rate))
 
     if host_ids:
-        for hid, row in DB.query_usage(hosts=host_ids, since_t=float(start_ts)):
+        for hid, row in DB.query_usage(hosts=host_ids, since_t=float(start_ts), order_by=None):
             s_val = _num_or_none(row.get("s") if row.get("s") is not None else row.get("t0"))
             t_val = _num_or_none(row.get("t") if row.get("t") is not None else row.get("t1"))
             if s_val is None and t_val is not None:

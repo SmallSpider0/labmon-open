@@ -83,6 +83,30 @@ class _IsolatedStoreCase:
 class StoreSchemaAndIndexPlanTest(_IsolatedStoreCase, MediumTest):
     """Schema、WAL 模式、复合索引命中（EXPLAIN QUERY PLAN）与空目录零建库。"""
 
+    def test_usage_rev_is_readonly_and_tracks_external_writes(self):
+        empty = DB.usage_rev()
+        self.assertFalse(DB.db_path().exists())
+        DB.keep_usage("h1", [{"s": 1, "t": 60, "n": "j", "p": "task"}], t=60)
+        initial = DB.usage_rev()
+        self.assertNotEqual(initial, empty)
+        with sqlite3.connect(DB.db_path()) as conn:
+            conn.execute("INSERT INTO usage(host,s,t,n,payload) VALUES ('h1',2,61,'j2','{}')")
+            plan = _explain(conn, "SELECT host,payload FROM usage WHERE host IN (?,?) AND t >= ?", ("h1", "h2", 0))
+            self.assertIn("idx_usage_host_t", plan)
+            self.assertNotIn("TEMP B-TREE", plan)
+        conn.close()
+        changed = DB.usage_rev()
+        self.assertNotEqual(changed, initial)
+        with mock.patch.object(DB, "_read_conn", side_effect=sqlite3.OperationalError()):
+            self.assertEqual(DB.usage_rev(), empty)
+        with mock.patch.dict(os.environ, {"LABMON_STATE": str(self.d / "other")}):
+            self.assertNotEqual(DB.usage_rev(), empty)
+        self.assertEqual(DB.usage_rev(), changed)
+        DB.close_all()
+        DB.db_path().rename(self.d / "old.db")
+        DB.keep_usage("h1", [{"s": 1, "t": 60, "n": "j", "p": "task"}], t=60)
+        self.assertNotEqual(DB.usage_rev(), initial)
+
     def test_empty_state_does_not_create_db_and_stats_clean(self):
         self.assertFalse(DB.db_path().exists())
         st = DB.stats()

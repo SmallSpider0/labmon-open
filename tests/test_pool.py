@@ -4787,6 +4787,142 @@ class PoolSeriesTest(SmallTest):
         self.assertEqual(res_t["usage"]["members"][0]["gpu"][-1], 1.0, "尾桶浮点 now_cap 分子分母一致应为 1.0")
 
 
+    def test_series_wal_noise_and_usage_refresh(self):
+        from labmon import store as DB
+        _, sd = self._setup_pool_env()
+        now = 1795200000
+        snap = self._mk_snap(now)
+        snap["hosts"][0]["shared_board"] = {"online": True}
+        save_json(sd / "snapshot.json", snap)
+        who = U.Ident("viewer", "user", frozenset({"read"}), "session", "v")
+        self.enterContext(mock.patch.object(U, "access", return_value=U.Access({"task"}, {"h1"}, {"h1"})))
+        self.enterContext(mock.patch.object(P, "user_pools", return_value={"p1"}))
+        handler = S.Handler.__new__(S.Handler)
+        handler._matched_route = None
+        handler._send_packed = lambda packed, *_a, **_kw: json.loads(S._packed_raw(packed))
+        original = P.resource_series
+        DB.append_events([{"t": now, "kind": "config"}])
+        wal = Path(str(DB.db_path()) + "-wal")
+
+        def noise():
+            before = S.file_sig(wal)
+            stamp = now + build.call_count + wal.stat().st_size
+            DB.append_events([{"t": stamp, "kind": "config"}])
+            DB.keep_hostlog("h1", [{"t": stamp, "kind": "wait"}], t=stamp)
+            self.assertNotEqual(before, S.file_sig(wal))
+
+        def noisy_build(*args, **kwargs):
+            noise()
+            return original(*args, **kwargs)
+
+        def both():
+            for path, get in (("/api/pool/p1/series.json", handler._get_pool_series),
+                              ("/api/host/h1/series.json", handler._get_host_series)):
+                handler.path = path + "?range=7d"
+                yield get(who, path)
+
+        with mock.patch.object(P, "resource_series", side_effect=noisy_build) as build:
+            first = list(both())
+            self.assertEqual(build.call_count, 2)
+            noise()
+            self.assertEqual(list(both()), first)
+            self.assertEqual(build.call_count, 2)
+            DB.keep_usage("h1", [{"p": "task", "n": "j", "s": now - 3600, "t": now, "min": 60, "cards": 1}], t=now)
+            for result in both():
+                self.assertEqual(result["usage"]["mine"]["gpu_h"], 1)
+            self.assertEqual(build.call_count, 4)
+            (sd / "series").mkdir()
+            (sd / "series/h1.jsonl").write_text(json.dumps({"t": now, "cpu": 3}))
+            for result in both():
+                self.assertEqual(result["metrics"]["cpu_used"][-1], 3)
+            self.assertEqual(build.call_count, 6)
+
+    def test_cached_host_buckets_tail_mps_and_append(self):
+        _, sd = self._setup_pool_env()
+        now = 1795200000 + 12.25
+        snap = self._mk_snap(now)
+        path = sd / "series/h1.jsonl"
+        path.parent.mkdir()
+
+        def row(t, val):
+            return json.dumps({"t": t, "cpu": 2, "gpu": [[512, 1024, 0, val], [512, 1024, 0, 100]]}) + "\n"
+
+        path.write_text(row(now - 3600, 10) + row(now, 20) + row(now + 0.25, 80))
+
+        def metrics():
+            return P.pool_series("p1", snap, range_key="7d")["metrics"]
+
+        with mock.patch.object(P, "read_rows_since", wraps=P.read_rows_since) as read:
+            first = metrics()
+            self.assertEqual(first["gpu"][-2:], [10, 20])
+            self.assertEqual(first["vram_used"][-1], 1)
+            snap["generated"] += 0.25
+            self.assertEqual(metrics()["gpu"][-1], 50)
+            snap["generated"] = now
+            self.assertEqual(metrics(), first)
+            self.assertEqual(read.call_count, 1)
+            snap["hosts"][0]["status"]["info"]["gpus"][1].pop("backend")
+            self.assertEqual(metrics()["gpu"][-2:], [55, 60])
+            with path.open("a") as f:
+                f.write(row(now, 60))
+            self.assertEqual(metrics()["gpu"][-1], 70)
+            self.assertEqual(read.call_count, 3)
+
+    def test_sweep_merges_member_before_host_cap(self):
+        rows = [(0, 10, "u1", 1.0), (0, 10, "u1", 0.5), (5, 10, "u2", 0.5)]
+        self.assertEqual(list(P._sweep_gpu_segments(rows, 1)),
+                         [(0, 5, "u1", 1), (5, 10, "u1", 0.75), (5, 10, "u2", 0.25)])
+        slots = {0: rows, None: [(5, 10, "u2", 2.0)]}
+        self.assertEqual(list(P._host_gpu_segments(slots, 2)),
+                         [(0, 5, "u1", 1), (5, 10, "u1", 0.5), (5, 10, "u2", 1.5)])
+
+
+class PoolSeriesPerformanceTest(MediumTest):
+    def test_week_four_hosts(self):
+        from time import perf_counter
+        from labmon import store as DB
+        isolated(self)
+        sd = state_dir()
+        (sd / "series").mkdir(parents=True)
+        now = 1795200000
+        hosts = [f"node{i}" for i in range(4)]
+        snap = {"generated": now, "hosts": [{"id": hid, "status": {"info": {"gpus": [{"i": i} for i in range(4)]}}}
+                                            for hid in hosts]}
+        series = "".join(json.dumps({"t": now - i * 60, "cpu": 3, "gpu": [[512, 1024, 0, 40]] * 4}) + "\n"
+                         for i in range(10080, 0, -1))
+        rows = [{"p": "task", "n": f"job{i}", "s": now - i * 180, "t": now - i * 180 + 1800,
+                 "min": 30, "cards": 4 if i % 12 == 0 else 1, "gi": [i % 4], "excl": "host" if i % 12 == 0 else ""}
+                for i in range(3360, 0, -1)]
+        for hid in hosts:
+            (sd / f"series/{hid}.jsonl").write_text(series)
+            DB.keep_usage(hid, rows, t=now)
+
+        def load():
+            start = perf_counter()
+            res = P.pool_series("week", snap, range_key="7d", pcfg={"active_hosts": hosts})
+            return perf_counter() - start, res
+
+        with mock.patch.object(P, "read_rows_since", wraps=P.read_rows_since) as read:
+            cold, first = load()
+            warm, second = load()
+            self.assertEqual(read.call_count, 4)
+        self.assertEqual(first, second)
+        self.assertEqual(first["covered_buckets"], 168)
+        self.assertEqual(first["metrics"]["gpu"], [40] * 168)
+        self.assertGreater(first["usage"]["members"][0]["gpu_h"], 0)
+        self.assertLess(cold, 5)
+        self.assertLess(warm, cold * 0.8)
+        cache = P._read_pool_host_series
+        self.addCleanup(cache.cache_clear)
+        limit = cache.cache_info().maxsize
+        self.assertLessEqual(limit, 64)
+        path = sd / "series/node0.jsonl"
+        for i in range(limit + 1):
+            path.write_text(json.dumps({"t": now, "cpu": i}) + " " * i)
+            cache(path, S.file_sig(path), now - 604800, 3600, 168, frozenset())
+        self.assertEqual(cache.cache_info().currsize, limit)
+
+
 class PoolSeriesRouteTest(MediumTest):
     """#1153：GET /api/pool/<id>/series.json 路由鉴权、400、404 防枚举与 ETag 304。"""
 
