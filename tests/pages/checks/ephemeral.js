@@ -5844,7 +5844,7 @@ module.exports = function register(ctx) {
     has(h, 'class="dfold pool-idle-mems" data-pfold="colab-idle:colab:boss"');
     has(h, "claire");
     has(h, "#1");
-    ok(!h.includes("timeline"), "PR B 不应提前渲染 #1647 timeline");
+    has(h, 'data-colab-timeline="colab:boss"', "#1647 应渲染 Colab 池内轻量时间线");
 
     const soloSnap = structuredClone(snap);
     soloSnap.colab_pools[0].members = ["boss"];
@@ -5979,5 +5979,127 @@ module.exports = function register(ctx) {
     has(hEn, "Memory");
     has(hEn, "Pool events");
     has(hEn, "Idle burn");
+  });
+
+  ta("overview", "#1647 Colab 池内轻量时间线（分轨、收尾红线、换卡/超预算/脱敏、空池隐藏与双语）与 R2 预览外排队 ETA 回归", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab_invite.json")));
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+    const amyMe = {name: "amy", role: "user", account: true, admin: false, write: true, own: ["proj-a"], hosts: [], pools: ["colab:boss"], scopes: ["read", "project"]};
+
+    // 1. colab_invite 真实 _timeline_view 输出：3 轨道、拼卡同轨分轨零重叠、收尾红线、权限下钻与图例
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe});
+    const h = page(C, "#/colab/mine/colab%3Aboss");
+    clean(h, "#1647 colab_invite 时间线");
+    has(h, 'data-colab-timeline="colab:boss"');
+    has(h, "池内时间线");
+    has(h, 'data-help="colab_timeline"');
+    has(h, 'data-deadline-lane="colab-a100-hot"');
+    has(h, 'data-deadline-lane="colab-l4-idle"');
+    has(h, 'data-deadline-lane="colab-demo-pack"');
+    has(h, 'class="colab-tl-lane-link" href="#/host-drw/colab-a100-hot" data-drw="#/host-drw/colab-a100-hot"');
+    has(h, 'class="colab-tl-lane-link" href="#/host-drw/colab-demo-pack" data-drw="#/host-drw/colab-demo-pack"');
+    ok(!h.includes('class="colab-tl-lane-link" href="#/host-drw/colab-l4-idle"'), "不在 D.hosts 的热卡轨不得提供死链下钻");
+    const mRun2 = h.match(/<rect[^>]*y="([^"]+)"[^>]*data-tl-item="running-2"/);
+    const mRun3 = h.match(/<rect[^>]*y="([^"]+)"[^>]*data-tl-item="running-3"/);
+    ok(mRun2 && mRun3, "应渲染拼卡轨道的两个在跑块 running-2 和 running-3");
+    ok(Number(mRun2[1]) !== Number(mRun3[1]), `拼卡并发任务应自动分轨不重叠（y=${mRun2[1]} vs ${mRun3[1]}）`);
+    for (const lbl of ["在跑", "排队推演", "已完成", "失败", "收尾红线", "现在"]) has(h, lbl);
+    has(h, "本人");
+
+    // 2. 空池与缺失 timeline 完全隐藏不占位
+    const emptySnap = structuredClone(snap);
+    emptySnap.colab_pools[0].timeline = {now: snap.generated, win_start: snap.generated - 21600, win_end: snap.generated, lanes: [], items: []};
+    const CEmpty = mkCtx(ovSrc, emptySnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe});
+    ok(!page(CEmpty, "#/colab/mine/colab%3Aboss").includes("data-colab-timeline="), "空池 timeline 应完全隐藏不占位");
+    const noTlSnap = structuredClone(snap);
+    delete noTlSnap.colab_pools[0].timeline;
+    const CNoTl = mkCtx(ovSrc, noTlSnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe});
+    ok(!page(CNoTl, "#/colab/mine/colab%3Aboss").includes("data-colab-timeline="), "缺失 timeline 时应完全隐藏不占位");
+
+    // 3. 合成富场景：failed / est_switch_ts / over_budget / redacted / 匿名脱敏 / 虚拟槽位 + 英文零裸中文
+    const richSnap = structuredClone(snap);
+    const now = richSnap.generated;
+    richSnap.colab_pools[0].timeline = {
+      now, win_start: now - 6 * 3600, win_end: now + 6 * 3600,
+      lanes: [
+        {id: "colab-a100-hot", host_id: "colab-a100-hot", label: "colab-a100-hot", accel: "A100", state: "running", card_deadline: now + 5 * 3600, is_virtual: false},
+        {id: "planned:0", host_id: "", label: "预计槽位 1", accel: "L4", state: "planned", card_deadline: null, is_virtual: true},
+      ],
+      items: [
+        {id: "f1", lane_id: "colab-a100-hot", kind: "failed", start_ts: now - 4 * 3600, end_ts: now - 3 * 3600, owner: "boss", project: "proj-a", job: "bad_run", accel: "A100", est_switch_ts: null, over_budget: false, is_mine: true, redacted: false},
+        {id: "q1", lane_id: "colab-a100-hot", kind: "queued", start_ts: now + 1800, end_ts: now + 3 * 3600, owner: "boss", project: "proj-a", job: "long_run", accel: "A100", est_switch_ts: now + 5400, over_budget: true, is_mine: true, redacted: false},
+        {id: "r1", lane_id: "planned:0", kind: "queued", start_ts: now + 600, end_ts: now + 2 * 3600, owner: "bob", project: "", job: "", accel: "L4", est_switch_ts: now + 3600, over_budget: true, is_mine: false, redacted: true},
+        {id: "r2", lane_id: "planned:0", kind: "done", start_ts: now - 2 * 3600, end_ts: now - 1800, owner: "", project: "", job: "", accel: "L4", est_switch_ts: null, over_budget: false, is_mine: false, redacted: true},
+      ],
+    };
+    const CRich = mkCtx(ovSrc, richSnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe});
+    const hRich = page(CRich, "#/colab/mine/colab%3Aboss");
+    clean(hRich, "#1647 富场景中文");
+    has(hRich, 'data-tl-kind="failed"');
+    has(hRich, 'data-tl-switch="q1"');
+    has(hRich, 'data-tl-over-budget="q1"');
+    has(hRich, "换卡时刻");
+    has(hRich, "超预算");
+    has(hRich, "bob 的任务（已脱敏）");
+    has(hRich, "他人任务（已脱敏）");
+    has(hRich, 'fill="url(#hatch)"');
+    ok(!hRich.includes('data-tl-switch="r1"') && !hRich.includes('data-tl-over-budget="r1"'), "脱敏块不得渲染换卡或超预算标记");
+    ok(!hRich.includes('data-drw="#/host-drw/planned:0"'), "虚拟槽位不得渲染主机下钻链接");
+    ok(!hRich.includes(" / \n") && !hRich.includes(" ·  · "), "脱敏 tooltip 不得出现空白拼接");
+
+    const CRichEn = mkCtx(ovSrc, richSnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: {...bossMe, lang: "en", resolved_lang: "en"}});
+    const hRichEn = page(CRichEn, "#/colab/mine/colab%3Aboss");
+    clean(hRichEn, "#1647 富场景英文");
+    const tlMatchEn = hRichEn.match(/<section class="colab-tl-sec"[\s\S]*?<\/section>/);
+    ok(tlMatchEn, "英文模式应渲染时间线区块");
+    const tlEnBody = tlMatchEn[0].split(richSnap.colab_pools[0].label).join("");
+    ok(!/[\u4e00-\u9fff]/.test(tlEnBody), "英文模式时间线不应含裸中文：" + tlEnBody);
+    has(tlEnBody, "Planned slot 1");
+    has(tlEnBody, "Card deadline");
+    has(tlEnBody, "Card switch");
+    has(tlEnBody, "Over budget");
+
+    // 4. PR #1649 R2 P2 回归：个人态势条超 50 项预览外排队 ETA
+    const p2Snap = structuredClone(snap);
+    const p2Pool = p2Snap.colab_pools[0];
+    p2Pool.is_owner = false;
+    p2Pool.waiting_total = 55;
+    p2Pool.waiting = Array.from({length: 50}, (_, i) => ({
+      job_id: 100 + i, pool_rank: i + 1, name: `bob_job_${i + 1}`, project: "proj-x",
+      queue: "colab.txt", user: "bob", is_mine: false, status: "queued", eta_state: "waiting_grab", wait_s: 60,
+    }));
+    const amyStat = p2Pool.member_stats.find(m => m.user === "amy");
+    amyStat.queued = 1;
+    const amyStartTs = now + 1800;
+    const p2Fetch = async u => {
+      if (u.startsWith("api/colab/pools/colab:boss/queue")) {
+        return {ok: true, status: 200, json: async () => ({
+          items: [{job_id: 950, pool_rank: 51, name: "amy_tail_job", project: "proj-a", queue: "colab.txt", user: "amy", is_mine: true, status: "queued", est_start_ts: amyStartTs, wait_s: 300}],
+          total: 55, offset: 50, limit: 50, has_more: false,
+        })};
+      }
+      return {ok: true, status: 200, json: async () => structuredClone(p2Snap)};
+    };
+    const CP2 = mkCtx(ovSrc, p2Snap, {hash: "#/colab/shared/colab%3Aboss", filename: "overview.js", fetch: p2Fetch, me: amyMe});
+    const hP2Before = page(CP2, "#/colab/shared/colab%3Aboss");
+    const stripBefore = (hP2Before.match(/<div class="colab-me-strip"[\s\S]*?<\/div>\s*<\/div>/) || [""])[0];
+    ok(stripBefore.includes("前 50 项外"), "qN>0 且本人任务在预览前 50 项外时应显示「前 50 项外」：" + stripBefore);
+    ok(!stripBefore.includes("无排队"), "qN>0 时绝不得显示「无排队」：" + stripBefore);
+    await run(CP2, 'loadColabQueueMore("colab:boss", {foldKey: "cpq:colab:boss"})');
+    const hP2After = el(CP2, "view").innerHTML;
+    const stripAfter = (hP2After.match(/<div class="colab-me-strip"[\s\S]*?<\/div>\s*<\/div>/) || [""])[0];
+    const expEta = run(CP2, `tsHM(${amyStartTs})`);
+    ok(stripAfter.includes(expEta), `分页加载出本人排队项后应立刻显示真实最快开跑时间 ${expEta}：${stripAfter}`);
+    ok(!stripAfter.includes("前 50 项外") && !stripAfter.includes("无排队"), "加载后不应继续显示前 50 项外或无排队");
+
+    // 英文模式 + qN>0 但无更多分页可拉（异常兜底）
+    const p2EnSnap = structuredClone(p2Snap);
+    p2EnSnap.colab_pools[0].waiting = [];
+    p2EnSnap.colab_pools[0].waiting_total = 0;
+    const CP2En = mkCtx(ovSrc, p2EnSnap, {hash: "#/colab/shared/colab%3Aboss", filename: "overview.js", me: {...amyMe, lang: "en", resolved_lang: "en"}});
+    const hP2En = page(CP2En, "#/colab/shared/colab%3Aboss");
+    const stripEn = (hP2En.match(/<div class="colab-me-strip"[\s\S]*?<\/div>\s*<\/div>/) || [""])[0];
+    ok(!/[\u4e00-\u9fff]/.test(stripEn), "英文模式个人态势条不应含裸中文：" + stripEn);
+    ok(stripEn.includes("Unknown") && !stripEn.includes("None queued"), "qN>0 且无预览时英文应显示 Unknown 而非 None queued：" + stripEn);
   });
 };
