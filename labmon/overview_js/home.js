@@ -2607,10 +2607,15 @@ function occBasePlanHours() {
   if (pu == null || gen == null) return Infinity;
   return Math.max(1, Math.round((pu - gen) / 3600));
 }
+function occUsingFull() {
+  const base = D.occ_days;
+  return base != null && base < 7 && !!OCC_FULL.occ && OCC_FULL.days > base
+    && (OCC_FULL.gen === D.generated || occNeedDays() > base);
+}
 function occCoveredPlanH() {
   const baseH = occBasePlanHours();
   if (!Number.isFinite(baseH)) return Infinity;
-  if (OCC_FULL.occ && OCC_FULL.planComplete && OCC_FULL.gen === D.generated) return Infinity;
+  if (OCC_FULL.occ && OCC_FULL.planComplete && (OCC_FULL.gen === D.generated || occUsingFull())) return Infinity;
   if (OCC_PLAN.gen === D.generated && OCC_PLAN.untilH > baseH) {
     return OCC_PLAN.more ? OCC_PLAN.untilH : Infinity;
   }
@@ -2665,7 +2670,8 @@ function occMergePlan(baseOcc) {
     const baseList = baseOcc[hid] || [];
     const kept = [];
     for (const x of baseList) {
-      if (x && x.pinned && x.st === "plan" && typeof x.t0 === "number" && x.t0 >= minFrom && x.t0 < maxUntil) continue;
+      // 跨代次刷新期间，baseOcc 中落入已有分段 [minFrom, maxUntil) 的普通 plan 条也会与旧分段重叠，统一跳过避免双份分道抖动
+      if (x && x.st === "plan" && typeof x.t0 === "number" && x.t0 >= minFrom && x.t0 < maxUntil) continue;
       kept.push(x);
     }
     for (const ch of OCC_PLAN.chunks) {
@@ -2680,11 +2686,10 @@ function occMergePlan(baseOcc) {
   return out;
 }
 function occSource() {
-  const base = D.occ_days;
   let src = D.occ || {};
-  if (base != null && base < 7 && OCC_FULL.occ && OCC_FULL.days > base && (OCC_FULL.gen === D.generated || occNeedDays() > base)) {
+  if (occUsingFull()) {
     src = OCC_FULL.occ;
-    if (OCC_FULL.planComplete && OCC_FULL.gen === D.generated) return src;
+    if (OCC_FULL.planComplete) return src;
   }
   if (OCC_PLAN.chunks.length && (OCC_PLAN.gen === D.generated || occNeedPlanH() > occBasePlanHours())) {
     return occMergePlan(src);
@@ -2720,7 +2725,26 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
       OCC_FULL.gen = gen;
       OCC_FULL.err = null;
       OCC_FULL.errGen = null;
-      OCC_PLAN.merged = null;
+      if (OCC_FULL.planComplete) {
+        // 完整快照已覆盖全量未来推演：清空旧分段并递增 req，作废在途 OCC_PLAN 避免回写污染
+        OCC_PLAN.req++;
+        OCC_PLAN.chunks = [];
+        OCC_PLAN.untilH = 0;
+        OCC_PLAN.until = 0;
+        OCC_PLAN.more = false;
+        OCC_PLAN.gen = null;
+        OCC_PLAN.dataGen = null;
+        OCC_PLAN.inflightH = 0;
+        OCC_PLAN.reqGen = null;
+        OCC_PLAN.prom = null;
+        OCC_PLAN.err = null;
+        OCC_PLAN.errGen = null;
+        OCC_PLAN.merged = null;
+        OCC_PLAN.mergedBase = null;
+        OCC_PLAN.mergedKey = "";
+      } else {
+        OCC_PLAN.merged = null;
+      }
       return true;
     } catch (e) {
       if (seq === OCC_FULL.req) {
@@ -2759,6 +2783,12 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
       const res = await etagFetch(`api/overview/occ.json?${qs}`, key, {retry: true});
       if (seq !== OCC_PLAN.req) return false;
       if (res.notModified) {
+        // 若当前尚未推进至 reqH（含异常空缓存 304），仍推进 untilH 避免 drawTimeline 立刻重拉并卡住加载提示
+        if (OCC_PLAN.untilH < reqH) {
+          OCC_PLAN.untilH = reqH;
+          if (!Number.isFinite(reqH)) OCC_PLAN.more = false;
+          else if (!OCC_PLAN.chunks.length) OCC_PLAN.more = true;
+        }
         OCC_PLAN.gen = gen;
         OCC_PLAN.err = null;
         OCC_PLAN.errGen = null;
@@ -3076,7 +3106,7 @@ function drawTimeline() {
       : TLH.showHost && canHideIdle && hideIdle && hiddenIdle > 0
       ? `<span class="sm mut">${esc(t("member.home_tl_idle_hidden_note", {n: hiddenIdle}))}</span>` : "";
     const occHint = OCC_FULL.inflight > 0 && !OCC_FULL.occ ? `<span class="sm mut">${esc(t("member.home_tl_loading_7d"))}</span>`
-      : OCC_PLAN.inflightH > 0 ? `<span class="sm mut">${esc(t("member.home_tl_loading_plan"))}</span>`
+      : OCC_PLAN.inflightH > 0 && !OCC_PLAN.chunks.length && !(OCC_FULL.occ && OCC_FULL.planComplete) ? `<span class="sm mut">${esc(t("member.home_tl_loading_plan"))}</span>`
       : OCC_FULL.err && !OCC_FULL.occ && occNeedDays() > (D.occ_days || 7) ? `<span class="sm mut">${esc(t("member.home_tl_err_7d"))}</span>`
       : OCC_PLAN.err && occNeedPlanH() > occCoveredPlanH() ? `<span class="sm mut">${esc(t("member.home_tl_err_plan"))}</span>` : "";
     const h = pflt + idleBtn + occHint;
@@ -3278,7 +3308,7 @@ function jobsTable(rows, showHost, fold = false) {
     const trAttr = anon ? ` class="job job-anon"` : ` class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}" data-mk="j:${esc(key)}"`;     // data-mk：局部更新按它对齐行（morphHtml）；他人行加 job job-anon 复用窄屏卡片网格且不可点击展开
     let tr = `<tr${trAttr}><td>${projCell(j)}</td><td>${nameCell}</td>
       ${showHost ? `<td class="nw"><a href="${esc(DH.host(h.id))}" data-drw="${esc(DH.host(h.id))}">${esc(hostShort(h))}</a></td>` : ""}
-      <td>${prog}</td><td class="sm" data-label="${lblEta}">${eta}</td><td class="r" data-label="${lblEl}">${t0 ? dur(D.generated - t0) : "—"}</td><td class="sm nw" data-label="GPU">${esc(gpuTxt)}</td>
+      <td>${prog}</td><td class="sm num" data-label="${lblEta}">${eta}</td><td class="r" data-label="${lblEl}">${t0 ? dur(D.generated - t0) : "—"}</td><td class="sm nw" data-label="GPU">${esc(gpuTxt)}</td>
       <td class="r" data-label="${lblVr}" ${vramTipAttr}>${u.vram != null ? esc(mb2gs(u.vram)) : "—"} <span class="mut">/ ${u.vram_peak != null ? esc(mb2gs(u.vram_peak)) : "—"}</span>${vramUnbal}</td>
       <td class="r" data-label="${lblRm}">${u.ram != null ? esc(g1s(u.ram)) : "—"} <span class="mut">/ ${u.ram_peak != null ? esc(g1s(u.ram_peak)) : "—"}</span></td><td class="r" data-label="${lblCr}">${u.cores != null ? esc(g1s(u.cores)) : "—"}</td></tr>`;
     if (open) tr += `<tr class="detail" data-mk="jd:${esc(key)}"><td colspan="${n}">${jobDetail(j)}</td></tr>`;

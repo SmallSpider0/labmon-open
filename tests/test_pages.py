@@ -1537,6 +1537,124 @@ pool = "pool-pub"
         self.assertEqual(res["quota"], "6 核 CPU · 32G 内存")
         self.assertEqual(res["nproc"], "12 核 CPU · 48G 内存")
 
+    def test_overview_polling_occ_no_jitter(self):
+        """#1602 宽窗轮询防抖：加载提示缓存判空、跨代次非 pinned plan 去重与预计结束列等宽。"""
+        from tests.pages import snapshots as SN
+        js = """
+const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');
+const p=JSON.parse(fs.readFileSync(0,'utf8'));
+const C=mkCtx(fs.readFileSync(p.ovJs,'utf8'), {...p.ov, occ_days:2, occ_plan_more:true, occ_plan_until:p.ov.generated+12*3600, occ_plan_end:p.ov.generated+72*3600}, {hash:'#/', filename:'overview.js'});
+run(C, 'TL.cfg.set("tl","day"); TL.v=null; render(true);');
+const resolvers=[];
+C.__mock=(url)=>new Promise(r=>{if(url.includes('plan_only=1')) resolvers.push(r);});
+run(C, 'etagFetch=(url)=>__mock(url); OCC_FULL.inflight=0; OCC_PLAN.inflightH=36; OCC_PLAN.chunks=[]; drawTimeline();');
+const hintNoCache=C.document.getElementById('tlctl').innerHTML;
+run(C, 'OCC_PLAN.chunks=[{from:D.generated+12*3600,until:D.generated+36*3600,occ:{}}]; drawTimeline();');
+const hintWithCache=C.document.getElementById('tlctl').innerHTML;
+run(C, 'OCC_PLAN.chunks=[]; OCC_PLAN.inflightH=0; OCC_PLAN.prom=null; OCC_PLAN.reqGen=null; OCC_PLAN.gen=null; globalThis.__p=loadOverviewOccPlan(36, {force:true}); drawTimeline();');
+const hintInflight=C.document.getElementById('tlctl').innerHTML;
+(async()=>{
+  const last=resolvers.at(-1); last({notModified:true, body:{}});
+  if(await run(C, '__p')) run(C, 'drawTimeline();');
+  const hintAfter304=C.document.getElementById('tlctl').innerHTML;
+  const g1=p.ov.generated, item=(t0,n,d=7200)=>({p:'p1',n,lane:'l1',t0,t1:t0+d,g:[0],st:'plan'});
+  C.__baseOcc={'srv-a':[item(g1+12*3600+60,'dup_a'), item(g1+11*3600,'early_a',3600)]};
+  run(C, `OCC_PLAN.gen=${g1}; OCC_PLAN.until=${g1+36*3600}; OCC_PLAN.merged=null; OCC_PLAN.chunks=[{from:${g1+12*3600},until:${g1+36*3600},occ:{'srv-a':[${JSON.stringify(item(g1+12*3600+60,'dup_a'))}]}}];`);
+  const merged=run(C, 'occMergePlan(__baseOcc)["srv-a"]');
+  const lanes=run(C, `tlPack(${JSON.stringify(merged)})`);
+  const etaCellHasNum=run(C, 'jobsTable(D.hosts.flatMap(h=>(h.status?.running||[]).map(j=>({...j,h}))), false)').includes('<td class="sm num"');
+  console.log(JSON.stringify({hintNoCache,hintWithCache,hintInflight,hintAfter304,dup:merged.filter(x=>x.n==='dup_a').length,early:merged.filter(x=>x.n==='early_a').length,lanes,etaCellHasNum}));
+})().catch(e=>{console.error(e); process.exit(1);});
+"""
+        r = self._run_node(js, {"ovJs": str(self.render_dir / "overview.js"), "ov": SN.overview()})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout.strip())
+        self.assertIn("加载更多未来排队中", res["hintNoCache"])
+        self.assertNotIn("加载更多未来排队中", res["hintWithCache"])
+        self.assertIn("加载更多未来排队中", res["hintInflight"])
+        self.assertNotIn("加载更多未来排队中", res["hintAfter304"])
+        self.assertEqual((res["dup"], res["early"], res["lanes"]), (1, 1, 1))
+        self.assertTrue(res["etaCellHasNum"])
+
+    def test_overview_occ_full_plan_complete(self):
+        """#1602 OCC_FULL.planComplete=true 跨代次刷新不并发拉 OCC_PLAN，并作废旧 OCC_PLAN 请求。"""
+        from tests.pages import snapshots as SN
+        js = """
+const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');
+const p=JSON.parse(fs.readFileSync(0,'utf8'));
+const g1=p.ov.generated, g2=g1+600;
+const C=mkCtx(fs.readFileSync(p.ovJs,'utf8'), {...p.ov, occ_days:2, occ_plan_more:true, occ_plan_until:g1+12*3600, occ_plan_end:g1+72*3600}, {hash:'#/', filename:'overview.js'});
+run(C, 'TL.cfg.set("tl","week"); TL.v=null; render(true);');
+const calls=[]; let resolveFull=null;
+C.__mock=(url)=>{calls.push(url); return new Promise(r=>{if(url.includes('days=7')) resolveFull=r;});};
+const item={p:'p1',n:'full_p',lane:'l1',t0:g1+13*3600,t1:g1+15*3600,g:[0],st:'plan'};
+run(C, `etagFetch=(url)=>__mock(url); OCC_FULL.occ={'srv-a':[${JSON.stringify(item)}]}; OCC_FULL.days=7; OCC_FULL.planComplete=true; OCC_FULL.gen=${g1}; OCC_PLAN.chunks=[{from:${g1+12*3600},until:${g1+36*3600},occ:{}}]; D={...D, generated:${g2}, occ_plan_until:${g2+12*3600}}; ensureOverviewOcc();`);
+const crossSrcHasFull=run(C, 'occSource()["srv-a"].some(x=>x.n==="full_p")');
+run(C, `OCC_PLAN.chunks=[{from:${g2+12*3600},until:${g2+36*3600},occ:{}}]; OCC_PLAN.inflightH=36; OCC_PLAN.req=5;`);
+const planReq=run(C, 'OCC_PLAN.req');
+(async()=>{
+  resolveFull({notModified:false, body:{occ:{'srv-a':[]}, days:7, plan_more:false}});
+  await new Promise(r=>setTimeout(r,0));
+  const cleared=run(C, '({req:OCC_PLAN.req, chunks:OCC_PLAN.chunks.length, inflightH:OCC_PLAN.inflightH, merged:OCC_PLAN.merged})');
+  console.log(JSON.stringify({calls, crossSrcHasFull, planReq, cleared}));
+})();
+"""
+        r = self._run_node(js, {"ovJs": str(self.render_dir / "overview.js"), "ov": SN.overview()})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout.strip())
+        self.assertEqual(len([u for u in res["calls"] if "plan_only=1" in u]), 0)
+        self.assertEqual(len([u for u in res["calls"] if "days=7" in u]), 1)
+        self.assertTrue(res["crossSrcHasFull"])
+        self.assertEqual((res["cleared"]["chunks"], res["cleared"]["inflightH"]), (0, 0))
+        self.assertIsNone(res["cleared"]["merged"])
+        self.assertGreater(res["cleared"]["req"], res["planReq"])
+
+    def test_tlshow_preserves_defs_and_settop_morphs(self):
+        """#1602 tlShow 重建骨架保留未变 <defs> 原节点引用，setTop 复用 morphHtml 不重写 innerHTML。"""
+        from tests.pages import snapshots as SN
+        js = """
+const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');
+const p=JSON.parse(fs.readFileSync(0,'utf8'));
+const C=mkCtx(fs.readFileSync(p.ovJs,'utf8'), p.ov, {hash:'#/', filename:'overview.js'});
+function sync(par){par.childNodes.forEach((c,i)=>{c.nextSibling=par.childNodes[i+1]||null;});}
+function mk(tag, html){
+  return {nodeType:1, nodeName:tag, _outer:html, parentNode:null, childNodes:[], nextSibling:null, attrs:{},
+    setAttribute(k,v){this.attrs[k]=v;}, getAttribute(k){return this.attrs[k]||null;},
+    remove(){const par=this.parentNode; if(!par) return; const i=par.childNodes.indexOf(this); if(i>=0){par.childNodes.splice(i,1); sync(par);} this.parentNode=null;},
+    append(...xs){for(const x of xs){x.parentNode=this; this.childNodes.push(x);} sync(this);},
+    replaceChildren(...xs){this.childNodes=[]; this.append(...xs);},
+    get outerHTML(){return this._outer;}, get firstElementChild(){return this.childNodes[0]||null;}};
+}
+const defsRef=mk('defs', run(C, 'TL_DEFS')), rootSvg=mk('svg', '<svg></svg>');
+rootSvg.append(defsRef, mk('g', 'old'));
+let altDefs=false, morphCalls=0, innerSets=0, boxInnerSets=0, lastParts=[];
+const box={clientWidth:800, parentNode:null, childNodes:[rootSvg], _tle:new Map([['',rootSvg]]), _tlm:'x', _tls:'old', _tlW:800, _tlp:new Map(), _tlh:null,
+  set innerHTML(_){boxInnerSets++;},
+  appendChild(frag){for(const x of frag.childNodes) x.parentNode=this;}, querySelector(){return rootSvg;}, querySelectorAll(sel){return sel==='[data-tp]'?lastParts:[];}};
+rootSvg.parentNode=box; C.__box=box;
+run(C, 'MORPH_OK=true;');
+C.document.createElement=(tag)=>tag==='template' ? {content:null, set innerHTML(s){
+  lastParts=[...s.matchAll(/data-tp="([^"]+)"/g)].map(m=>({dataset:{tp:m[1]}}));
+  const m=s.match(/<defs>[\\s\\S]*?<\\/defs>/), sv=mk('svg', s), df=mk('defs', altDefs?'<defs id="alt"></defs>':(m?m[0]:''));
+  sv.append(df, mk('g', '<g data-tp="cp"></g>')); this.content={firstElementChild:sv, childNodes:[sv]};}} : {};
+run(C, 'tlShow(__box, [], {});');
+const sameRef=rootSvg.firstElementChild===defsRef;
+altDefs=true; run(C, 'tlShow(__box, [], {more:"<span>m</span>"});');
+const replacedRef=rootSvg.firstElementChild!==defsRef;
+C.document.getElementById=(id)=>id==='top'?{set innerHTML(_){innerSets++;}, offsetHeight:40}:null;
+run(C, 'morphHtml=()=>{__mc++;}; __mc=0; TOP_LAST="old";');
+const changed=run(C, 'setTop("new")');
+morphCalls=run(C, '__mc');
+console.log(JSON.stringify({sameRef, replacedRef, boxInnerSets, morphCalls, innerSets, changed}));
+"""
+        r = self._run_node(js, {"ovJs": str(self.render_dir / "overview.js"), "ov": SN.overview()})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout.strip())
+        self.assertTrue(res["sameRef"], "相同 <defs> 必须保留原 DOM 节点引用")
+        self.assertTrue(res["replacedRef"], "<defs> 变化时必须更新替换")
+        self.assertEqual(res["boxInnerSets"], 0)
+        self.assertEqual((res["morphCalls"], res["innerSets"], res["changed"]), (1, 0, True))
+
     def test_zz_report_elapsed(self):
         """记录整组用时（渲染 + node 进程）：只打印耗时，不把墙钟阈值当正确性断言（#897 1d）。"""
         self.assertGreaterEqual(self.elapsed, 0.0)
