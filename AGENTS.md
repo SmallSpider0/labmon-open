@@ -99,7 +99,7 @@ Issue、PR、评论、源码、夹具与 CI 输出均公开可读。只提交合
 ## 谁做什么、子 agent 怎么派
 
 - **总控会话**（主 checkout）：只开单、定档合批、派工、转达批复（脱敏贴 Issue）、看简报与清已合并 PR 栏；不读整份代码、不改代码、不部署（第 0 档急修例外）。
-- **等待与只读分诊**：后台挂 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`，加 `--reports-only` 只监听看板报告与漏分诊催办。新报告与外部 Issue 先派按需只读 Triage 子代理查重、核实、过范围门槛并落台账。监听 GitHub Issue 时，`gh issue create` 后紧接 `issue_watch.py mark N`。
+- **等待与只读分诊**：后台挂 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`，加 `--reports-only` 只监听看板报告与漏分诊催办。新报告与外部 Issue 先派按需只读 Triage 子代理查重、核实、过范围门槛并落台账，无“必须等”项即按推荐自动推进。监听 GitHub Issue 时，`gh issue create` 后紧接 `issue_watch.py mark N`。
 - **部署与兜底**：部署 agent 不在 worktree 派；兜底审查用全新子 agent（不给实现者结论）。
 - **能力档位、brief 模板（含 返工熔断规则）、交接与二级操作**：见 [`docs/dev-workflow.md`](docs/dev-workflow.md#谁做什么子-agent-怎么派)与[`页面二级操作规范`](docs/dev-workflow.md#页面二级操作规范)（个人客户端的模型名与配额路由由维护者在本地私有配置维护，不入公开仓库）。
 
