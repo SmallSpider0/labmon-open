@@ -5462,7 +5462,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     from . import pool as PO
     my_colab = EP.colab_view(who.name)
     my_colab_pools = CLP.user_pool_ids(who)
-    colab_pools = CLP.overview_pools_for_user(who)
+    colab_pools = CLP.overview_pools_for_user(who, snap=snap)
     av_map = avatars_map(who)
     rep_summary = report_summary(see=lambda e: can_see_report(who, e))
     occ_since = _occ_since(snap, VIEW_LITE_OCC_DAYS) if lite else None
