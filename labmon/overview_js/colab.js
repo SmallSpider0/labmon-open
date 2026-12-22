@@ -12,7 +12,7 @@ const COLAB_HIST_UI = {};      // pid -> {tab, range, focus, metric}
 const COLAB_RACKS_TAB = {};    // pid -> 实例折叠区当前视图（"live" | "history"）
 const COLAB_LEDGER_PAGE = 50;
 const COLAB_LEDGER_MAX = 1000;
-/** @type {Record<string, {win: "24h" | "7d" | "30d" | "all", limit: number, data: any | null, busy: boolean, err: string | null, reqId: number, loaded: boolean}>} */
+/** @type {Record<string, {win: "24h" | "7d" | "30d" | "all", limit: number, data: any | null, busy: boolean, err: string | null, reqId: number, loaded: boolean, snapGen: any, syncErrGen: any}>} */
 const COLAB_LEDGER = {};       // pid -> 账本分页与时间窗状态
 const COLAB_Q_PAGE = 50;
 /** @type {Record<string, {items: any[], fullFromZero: boolean, snapGen: any, total: number, hasMore: boolean, wantCount: number, loading: boolean, err: string | null, req: number, prom: Promise<boolean> | null, syncErrGen: any}>} */
@@ -3139,29 +3139,33 @@ const COLAB_LEDGER_WINS = [
 /** @param {string} pid */
 function colabLedgerState(pid) {
   if (!COLAB_LEDGER[pid]) {
-    COLAB_LEDGER[pid] = {win: "all", limit: COLAB_LEDGER_PAGE, data: null, busy: false, err: null, reqId: 0, loaded: false};
+    COLAB_LEDGER[pid] = {win: "all", limit: COLAB_LEDGER_PAGE, data: null, busy: false, err: null, reqId: 0, loaded: false, snapGen: null, syncErrGen: null};
   }
   return COLAB_LEDGER[pid];
 }
 /**
  * 按时间窗与条数拉取 Colab 池 CU 账本（GET /api/colab/pools/<pid>/ledger）。
  * @param {string} pid
- * @param {{win?: "24h" | "7d" | "30d" | "all", limit?: number}} [opts]
+ * @param {{win?: "24h" | "7d" | "30d" | "all", limit?: number, silent?: boolean}} [opts]
  */
 async function loadColabLedger(pid, opts = {}) {
   if (!LIVE || !pid) return;
   const st = colabLedgerState(pid);
   const win = opts.win || st.win;
   const limit = Math.max(1, Math.min(COLAB_LEDGER_MAX, Number(opts.limit ?? st.limit) || COLAB_LEDGER_PAGE));
+  const silent = !!opts.silent;
+  const gen = D.generated;
   st.win = win;
   st.limit = limit;
   const reqId = ++st.reqId;
   st.busy = true;
-  st.err = null;
-  render(false);
+  if (!silent) {
+    st.err = null;
+    render(false);
+  }
   const meta = COLAB_LEDGER_WINS.find(x => x[0] === win);
   const winSec = meta ? Number(meta[1]) : 0;
-  const now = D.generated || Date.now() / 1000;
+  const now = gen || Date.now() / 1000;
   const qs = new URLSearchParams({limit: String(limit)});
   if (winSec > 0) qs.set("since", String(Math.floor(now - winSec)));
   try {
@@ -3172,9 +3176,12 @@ async function loadColabLedger(pid, opts = {}) {
     st.data = j;
     st.loaded = true;
     st.err = null;
+    st.snapGen = gen;
+    st.syncErrGen = null;
   } catch (e) {
     if (COLAB_LEDGER[pid] !== st || st.reqId !== reqId) return;
-    st.err = colabFriendlyErr(e?.message || e, t("colab.cu_load_err", {err: ""}).replace(/[()（）]/g, "").trim());
+    st.syncErrGen = gen;
+    if (!silent) st.err = colabFriendlyErr(e?.message || e, t("colab.cu_load_err", {err: ""}).replace(/[()（）]/g, "").trim());
   } finally {
     if (COLAB_LEDGER[pid] === st && st.reqId === reqId) {
       st.busy = false;
@@ -3191,11 +3198,16 @@ async function loadColabLedger(pid, opts = {}) {
 function colabCuFoldSec(p, now) {
   const isOwner = !!p.is_owner;
   const pid = p.pool_id;
+  const fKey = `colab-cu:${pid}`;
+  const isOpen = !!ST.get("cardOpen", {})[fKey];
   const lots = isOwner && Array.isArray(p.lots) ? p.lots : [];
   const lotsHtml = isOwner
     ? (lots.length ? colabLotsHtml({lots, subscription: p.subscription, showSingle: true}, now) : `<div class="sm mut">${esc(t("colab.cu_lots_empty"))}</div>`)
     : "";
   const st = COLAB_LEDGER[pid] || null;
+  if (LIVE && isOpen && st?.loaded && st.snapGen !== D.generated && !st.busy && st.syncErrGen !== D.generated) {
+    Promise.resolve().then(() => loadColabLedger(pid, {win: st.win, limit: st.limit, silent: true}));
+  }
   const curWin = st?.win || "all";
   const ledger = st?.data || D?._colab_ledger?.[pid] || p.cu_summary || {};
   const rows = Array.isArray(ledger.rows) ? ledger.rows : [];
@@ -3275,8 +3287,6 @@ function colabCuFoldSec(p, now) {
   } else if (!st?.busy) {
     tblHtml = `<div class="sm mut" style="margin-top:6px">${esc(curWin !== "all" ? t("colab.cu_empty_win") : t("colab.cu_tbl_empty"))}</div>`;
   }
-  const fKey = `colab-cu:${pid}`;
-  const isOpen = !!ST.get("cardOpen", {})[fKey];
   const titleTxt = isOwner ? t("colab.cu_fold_owner") : t("colab.cu_fold_mem");
   const sumNote = isOwner
     ? `${lots.length ? t("colab.cu_lots_cnt", {n: lots.length}) : t("colab.cu_lots_none")}${rows.length ? ` · ${t("colab.cu_rows_cnt", {n: rows.length})}` : ""}`
@@ -5529,20 +5539,25 @@ function colabCanEdit(pid) {
 }
 /**
  * 统一解析编辑抽屉当前正式成员权重行与均分状态（严禁把待接受邀请或邀请草稿计入权重）。
+ * previewEdit=true 时用正在输入的内联 editW.val 仅做预览计算，不改写正式草稿 form.weights。
  * @param {any} st
  * @param {any} p
  * @param {string} owner
+ * @param {{previewEdit?: boolean}} [opts]
  */
-function colabWeightRows(st, p, owner) {
+function colabWeightRows(st, p, owner, opts = {}) {
   const f = st.form;
   const members = [owner, ...(st.activeMembers || [])];
   const wMap = f.weights || {};
+  const editW = opts.previewEdit ? f.editW : null;
   const rows = members.map(u => {
-    const raw = String(wMap[u.toLowerCase()] ?? "1").trim();
+    const low = u.toLowerCase();
+    const rawVal = editW?.user === low ? editW.val : (wMap[low] ?? "1");
+    const raw = String(rawVal).trim();
     const num = raw === "" ? 1 : Number(raw);
     const effW = Number.isFinite(num) && num > 0 && num <= 1000 ? +(num.toFixed(3)) : 1;
     const cu7d = colabMemberLookup(p?.member_cu_7d, u, 0);
-    return {user: u, name: u, weight: effW, raw: wMap[u.toLowerCase()] ?? "1", cu7d, isOwner: u.toLowerCase() === owner.toLowerCase()};
+    return {user: u, name: u, weight: effW, raw: rawVal, cu7d, isOwner: low === owner.toLowerCase()};
   });
   const totW = rows.reduce((a, r) => a + r.weight, 0);
   const anyCustom = rows.some(r => Math.abs(r.weight - 1) >= 1e-6 || (String(r.raw).trim() !== "" && String(r.raw).trim() !== "1"));
@@ -6107,8 +6122,10 @@ function colabProviderDiagHtml(prov, grab, now, isOwner) {
       parts.push(esc(t("colab.prov_diag_rec", {ts: tsNear(prov.last_reconciled_at)})));
     }
   }
-  const lcTs = typeof grab?.last_check === "number" ? grab.last_check : (typeof grab?.last_check?.at === "number" ? grab.last_check.at : null);
-  if (lcTs && Number.isFinite(lcTs) && lcTs > 0 && lcTs <= now + 86400) {
+  const lc = grab?.last_check;
+  const lcRaw = typeof lc === "number" ? lc : (typeof lc?.t === "number" ? lc.t : (typeof lc?.at === "number" ? lc.at : null));
+  const lcTs = lcRaw != null && Number.isFinite(lcRaw) && lcRaw > 0 && lcRaw <= now + 86400 ? lcRaw : null;
+  if (lcTs != null) {
     parts.push(esc(t("colab.prov_diag_check", {ts: tsNear(lcTs)})));
   }
   const errN = Number(grab?.error_streak || 0);
@@ -6121,7 +6138,7 @@ function colabProviderDiagHtml(prov, grab, now, isOwner) {
 }
 
 /**
- * 成员权重输入处理：input 时仅更新草稿与实时占比、份额条图例、均分徽标及恢复均分按钮（不重绘防失焦）。
+ * 成员权重输入处理：input 时仅更新编辑草稿 editW.val 与实时预览占比/份额条/徽标/重置按钮（不改写正式 form.weights，Escape 取消即可完整回滚）。
  * @param {HTMLInputElement} el
  * @param {boolean} [rerender]
  */
@@ -6131,16 +6148,15 @@ function colabEditWeightInput(el, rerender = false) {
   if (!user) return;
   CED.err = null;
   const low = user.toLowerCase();
-  if (CED.form.editW?.user === low) CED.form.editW.val = el.value;
-  if (!CED.form.weights || typeof CED.form.weights !== "object") CED.form.weights = {};
-  CED.form.weights[low] = el.value;
+  if (!CED.form.editW || CED.form.editW.user !== low) CED.form.editW = {user: low, val: el.value};
+  else CED.form.editW.val = el.value;
   if (rerender) {
     render(false);
     return;
   }
   const owner = CED.owner || CED.pid.replace(/^colab:/, "");
   const p = colabPoolsList().find(x => x.pool_id === CED.pid);
-  const {rows, totW, anyCustom} = colabWeightRows(CED, p, owner);
+  const {rows, totW, anyCustom} = colabWeightRows(CED, p, owner, {previewEdit: true});
   for (const r of rows) {
     const escU = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(r.user) : r.user;
     const pctEl = document.querySelector?.(`[data-cedw-pct="${escU}"]`);

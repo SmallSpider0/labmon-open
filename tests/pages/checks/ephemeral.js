@@ -2607,7 +2607,8 @@ module.exports = function register(ctx) {
     const resetCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
     ok(!!resetCall && JSON.stringify(resetCall[1]) === JSON.stringify({member_weights: {}}),
       "恢复均分保存应提交 member_weights: {}：" + JSON.stringify(resetCall));
-    // 均分态实时输入联动：未失焦 input 时即同步更新图例标签（amy×2）、加权徽标与解除「恢复均分」按钮禁用；改回 1 后恢复禁用
+    // 均分态实时输入联动：未失焦 input 时即同步预览图例标签（amy×2）、加权徽标与解除「恢复均分」按钮禁用；Escape 取消不污染正式草稿
+    run(C, 'CED.form.editW = {user: "amy", val: "1"}');
     const eqSync = run(C, `(() => {
       const box = {innerHTML: ""}, badge = {textContent: "均分", className: "badge b-mute"}, reset = {disabled: true, setAttribute(){}}, pcts = {};
       const origQs = document.querySelector;
@@ -2621,16 +2622,21 @@ module.exports = function register(ctx) {
       };
       try {
         colabEditWeightInput({dataset: {cedwin: "amy"}, value: "2"}, false);
-        const s1 = {bar: box.innerHTML, badge: badge.textContent, dis: reset.disabled};
+        const s1 = {bar: box.innerHTML, badge: badge.textContent, dis: reset.disabled, formal: CED.form.weights.amy};
         colabEditWeightInput({dataset: {cedwin: "amy"}, value: "1"}, false);
-        const s2 = {bar: box.innerHTML, badge: badge.textContent, dis: reset.disabled};
-        return {s1, s2};
+        const s2 = {bar: box.innerHTML, badge: badge.textContent, dis: reset.disabled, formal: CED.form.weights.amy};
+        colabEditWeightInput({dataset: {cedwin: "amy"}, value: "4"}, false);
+        colabWeightCancel();
+        const afterCancel = {editW: CED.form.editW, formal: CED.form.weights.amy};
+        return {s1, s2, afterCancel};
       } finally { document.querySelector = origQs; }
     })()`);
-    ok(eqSync.s1.bar.includes("<b>amy</b>") && eqSync.s1.bar.includes("×2") && eqSync.s1.badge === "加权分配" && eqSync.s1.dis === false,
-      "实时输入权重为 2 时应同步更新份额条图例标签、加权徽标并启用恢复均分按钮：" + JSON.stringify(eqSync.s1));
+    ok(eqSync.s1.bar.includes("<b>amy</b>") && eqSync.s1.bar.includes("×2") && eqSync.s1.badge === "加权分配" && eqSync.s1.dis === false && eqSync.s1.formal === "1",
+      "实时输入权重为 2 时应仅预览更新份额条/徽标/按钮，不改写正式草稿：" + JSON.stringify(eqSync.s1));
     ok(eqSync.s2.bar.includes("×1") && eqSync.s2.badge === "均分" && eqSync.s2.dis === true,
       "全部改回 1 时应恢复均分徽标并重新禁用恢复均分按钮：" + JSON.stringify(eqSync.s2));
+    ok(eqSync.afterCancel.editW === null && eqSync.afterCancel.formal === "1",
+      "按 Escape 取消内联编辑后必须保留原正式权重：" + JSON.stringify(eqSync.afterCancel));
 
     // 3. 单人池隐藏成员权重区块（零打扰）
     const soloSnap = JSON.parse(JSON.stringify(snap));
@@ -5773,6 +5779,7 @@ module.exports = function register(ctx) {
     const snap = JSON.parse(JSON.stringify(J("overview_colab_invite.json")));
     if (snap._colab_host) delete snap._colab_host["colab:boss"];
     const calls = [];
+    let ledgerCalls = 0;
     const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
     const fakeFetch = async (u, o) => {
       calls.push(u);
@@ -5780,15 +5787,16 @@ module.exports = function register(ctx) {
         return {ok: true, status: 304, headers: {get: () => '"etag-1"'}, json: async () => ({})};
       }
       if (u.startsWith("api/colab/pools/colab:boss/ledger")) {
+        ledgerCalls += 1;
         const rows = Array.from({length: 50}, (_, i) => ({
-          id: 100 + i, t0: snap.generated - 3600 * (i + 2), t1: snap.generated - 3600 * (i + 1),
+          id: 100 + i + (ledgerCalls > 1 ? 1000 : 0), t0: snap.generated - 3600 * (i + 2), t1: snap.generated - 3600 * (i + 1),
           kind: i === 0 ? "pool_idle" : "pool_job", user: i % 2 ? "amy" : "boss",
           project: i === 0 ? null : "proj-a", job_name: i === 0 ? null : `job_${i}`,
-          cu: 1.25, rate_est: 2.5, estimated: i === 0,
+          cu: ledgerCalls > 1 ? 2.0 : 1.25, rate_est: 2.5, estimated: i === 0,
         }));
         return {ok: true, status: 200, json: async () => ({
-          pool_id: "colab:boss", total_cu: 62.5,
-          by_kind: {pool_job: 61.25, pool_idle: 1.25, personal: 0, external: 0}, rows,
+          pool_id: "colab:boss", total_cu: ledgerCalls > 1 ? 100.0 : 62.5,
+          by_kind: {pool_job: ledgerCalls > 1 ? 98.0 : 61.25, pool_idle: ledgerCalls > 1 ? 2.0 : 1.25, personal: 0, external: 0}, rows,
         })};
       }
       if (u.startsWith("api/colab/pools/colab:boss/queue")) {
@@ -5804,7 +5812,7 @@ module.exports = function register(ctx) {
           ok: true, pool_id: "colab:boss", is_owner: true,
           provider: {online: true, reconciled: true, configured: true, host_label: "mac-studio", os: "macOS", version: "1.2.3", age_s: 12, last_reconciled_at: snap.generated - 30},
           targets: [{accel: "A100", high_mem: true}],
-          grab: {settings: {interval_s: 30, default_wait_h: null}, error_streak: 2, rate_limit_streak: 1, last_check: snap.generated - 10, tasks: [], history: []},
+          grab: {settings: {interval_s: 30, default_wait_h: null}, error_streak: 2, rate_limit_streak: 1, last_check: {t: snap.generated - 10, accel: "A100", tier: 1}, tasks: [], history: []},
         })};
       }
       if (u === "api/colab/pools/colab:boss/members") {
@@ -5911,6 +5919,13 @@ module.exports = function register(ctx) {
     has(hLed, 'data-cp-act="cu-more"');
     has(hLed, "2.5/h");
     has(hLed, "估");
+    // 快照更新时若 CU 账本折叠区已展开，应按当前时间窗与已选 limit 静默重拉刷新，不卡旧值
+    run(C, 'const f = ST.get("cardOpen", {}); f["colab-cu:colab:boss"] = true; ST.set("cardOpen", f); D.generated += 60; colabCuFoldSec(D.colab_pools[0], D.generated);');
+    await new Promise(r => setTimeout(r, 25));
+    ok(ledgerCalls >= 2, "快照更新后应自动静默重拉已展开的 CU 账本");
+    const hLedRef = el(C, "view").innerHTML;
+    has(hLedRef, "100.0 CU", "静默重拉后应更新账本总额，不卡在旧值 62.5");
+    ok(run(C, 'COLAB_LEDGER["colab:boss"].win === "7d" && COLAB_LEDGER["colab:boss"].limit === 50'), "静默刷新应保留当前时间窗与已加载条数");
 
     // 6. 排队分页加载更多
     const qSnap = structuredClone(snap);
@@ -5938,8 +5953,10 @@ module.exports = function register(ctx) {
     has(hGrabDrw, "上次对账 ");
     has(hGrabDrw, "连续报错 2 次");
     has(hGrabDrw, "连续限流 1 次");
-    const calmDiag = run(C, 'colabProviderDiagHtml({host_label: "mini", version: "1.2.3", age_s: 5}, {error_streak: 0, rate_limit_streak: 0}, D.generated, true)');
+    has(hGrabDrw, "最近巡检 ", "应按后端真实 last_check.t 结构渲染最近巡检时间");
+    const calmDiag = run(C, 'colabProviderDiagHtml({host_label: "mini", version: "1.2.3", age_s: 5}, {error_streak: 0, rate_limit_streak: 0, last_check: {t: D.generated - 30, accel: "L4", tier: 1}}, D.generated, true)');
     ok(!calmDiag.includes("连续报错") && !calmDiag.includes("连续限流"), "无报错时不渲染告警角标");
+    has(calmDiag, "最近巡检 ");
 
     // 8. 非池主成员紧凑个人态势条
     const amySnap = structuredClone(snap);

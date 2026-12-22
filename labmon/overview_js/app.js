@@ -1435,7 +1435,7 @@ document.addEventListener("toggle", e => {
     if (!!f[cf] === nextOpen) return;
     f[cf] = nextOpen;
     ST.set("cardOpen", f);
-    if (nextOpen && cf.startsWith("colab-events:")) render(false);
+    if (nextOpen && (cf.startsWith("colab-events:") || cf.startsWith("colab-cu:"))) render(false);
   }
   if (e.target?.dataset?.cedfold === "adv" && CED) CED.advOpen = !!e.target.open;
   if (e.target?.dataset?.cedfold === "cu_guard" && CED) CED.cuGuardOpen = !!e.target.open;
