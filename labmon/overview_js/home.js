@@ -2567,7 +2567,7 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
     canHideIdle ? {sep: true} : null,
     canHideIdle ? {label: t("member.home_tk_hide_idle"), checked: hideIdle, attrs: "data-tlidle", tip: t("member.home_tk_hide_idle_tip")} : null,
   ]) : "";
-  const tlHtml = TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="tl-stuck sm" id="tlstuck" data-own></div><div class="tl-stuck is-horizon sm" id="tlhorizon" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : "";
+  const tlHtml = TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="tl-stuck sm" id="tlstuck" data-own></div><div class="tl-stuck is-horizon sm" id="tlhorizon" data-own></div><div class="tl-meta sm" id="tlmeta" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : "";
   const listHtml = listOpen
     ? `${jobsTable(jobs, showHost, hs.length > 1)}${(allw.length || waitTotal > 0) ? `<div class="sub">${esc(t("member.home_tk_waiting_sub"))}</div>${waitingTable(allw, showHost, {fold: hs.length > 1, waitMeta})}` : ""}`
     : (!TLH ? `<div class="empty">${esc(t("member.home_tk_no_tl"))}</div>` : "");
@@ -2596,10 +2596,11 @@ const tkMore = (k, f, cols, what, link = "") => !f.hid ? "" : `<tr class="m-empt
 // 右拖/缩放或切到 24 小时/7 天/全部超出 D.occ_plan_until 时按严格互斥视窗增量流式拉取未来推演并合并重绘（零条数上限）
 const isCpuOcc = x => !x.g || !x.g.length;
 const OCC_PLAN_STEPS_H = [36, 84, 168];
+const OCC_PLAN_OLD_S = 900;     // 常规每 2 分钟重推一次；超 15 分钟仅提示计划年龄，绝不推断为推演超时
 let TLH = null, TL_POOL = "";
-let OCC_FULL = {occ: null, days: 0, gen: null, dataGen: null, lastAt: 0, inflight: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null, planComplete: false, person_colors: null};
+let OCC_FULL = {occ: null, meta: null, metaOwner: "", days: 0, gen: null, dataGen: null, lastAt: 0, inflight: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null, planComplete: false, person_colors: null};
 let OCC_PLAN = {
-  chunks: [], untilH: 0, until: 0, more: false, end: null, gen: null, dataGen: null,
+  chunks: [], untilH: 0, until: 0, more: false, end: null, gen: null, dataGen: null, meta: null, metaOwner: "",
   lastAt: 0, lastView: null, syncingGen: null,
   inflightH: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null,
   merged: null, mergedBase: null, mergedKey: "", person_colors: null,
@@ -2613,6 +2614,8 @@ function occClearPlanState({keepLastView = false, bumpReq = true} = {}) {
   OCC_PLAN.end = null;
   OCC_PLAN.gen = null;
   OCC_PLAN.dataGen = null;
+  OCC_PLAN.meta = null;
+  OCC_PLAN.metaOwner = "";
   OCC_PLAN.syncingGen = null;
   OCC_PLAN.inflightH = 0;
   OCC_PLAN.reqGen = null;
@@ -2624,6 +2627,72 @@ function occClearPlanState({keepLastView = false, bumpReq = true} = {}) {
   OCC_PLAN.mergedKey = "";
   OCC_PLAN.person_colors = null;
   if (!keepLastView) OCC_PLAN.lastView = null;
+}
+const currentOccOwner = () => (LIVE && ME ? `${ME.admin ? "a" : "u"}:${ME.name || ""}` : "");
+function occMetaSource() {
+  const gen = D.generated, who = currentOccOwner();
+  if (OCC_FULL.occ && OCC_FULL.metaOwner === who && (OCC_FULL.dataGen ?? OCC_FULL.gen) === gen) return OCC_FULL.meta || {};
+  if (OCC_PLAN.chunks.length && OCC_PLAN.metaOwner === who && (OCC_PLAN.dataGen ?? OCC_PLAN.gen) === gen) return OCC_PLAN.meta || {};
+  return (D.occ_meta && typeof D.occ_meta === "object") ? D.occ_meta : {};
+}
+const occMetaOf = hid => {
+  const m = occMetaSource()[hid];
+  return (m && typeof m === "object") ? m : null;
+};
+function occGapClip(g, now, win = null) {
+  if (!g || g.kind !== "par_limited") return null;
+  if (typeof g.t0 !== "number" || typeof g.t1 !== "number" || !Number.isFinite(g.t0) || !Number.isFinite(g.t1) || g.t1 <= g.t0) return null;
+  if (!Number.isInteger(g.par) || g.par <= 0 || !Number.isInteger(g.cards) || g.cards <= 0 || !Number.isInteger(g.idle) || g.idle <= 0) return null;
+  const start = Math.max(g.t0, Number.isFinite(now) ? now : g.t0);
+  const end = g.t1;
+  if (end <= start) return null;
+  if (win && Number.isFinite(win.t0) && Number.isFinite(win.t1)) {
+    const va = Math.max(start, win.t0), vb = Math.min(end, win.t1);
+    if (vb <= va) return null;
+    return {t0: va, t1: vb, fullT0: start, fullT1: end, par: g.par, cards: g.cards, idle: g.idle};
+  }
+  return {t0: start, t1: end, fullT0: start, fullT1: end, par: g.par, cards: g.cards, idle: g.idle};
+}
+const occGapTip = (h, gap) => t("member.home_tl_gap_par_tip", {
+  host: hostShort(h), t0: tsHM(gap.fullT0), t1: tsHM(gap.fullT1), dur: dur(gap.fullT1 - gap.fullT0),
+  par: gap.par, cards: gap.cards, idle: gap.idle,
+});
+const occGapLegend = () => [
+  "occ_gap_par",
+  t("member.home_tl_leg_gap_par"),
+  tlSw(`<rect x="1" y="1" width="20" height="10" rx="2" fill="var(--accent)" fill-opacity=".10" stroke="var(--accent)" stroke-opacity=".55" stroke-dasharray="2 2"/>`),
+  t("member.home_tl_leg_gap_par_tip"),
+];
+function occMetaItems(hs, range, now) {
+  const out = [];
+  for (const h of hs || []) {
+    const m = occMetaOf(h.id);
+    if (!m) continue;
+    const host = hostShort(h);
+    if (typeof m.plan_t === "number" && Number.isFinite(m.plan_t) && m.plan_t > 0) {
+      const age = Math.max(0, (Number.isFinite(now) ? now : m.plan_t) - m.plan_t);
+      const args = {host, ts: ts(m.plan_t), age: dur(age)};
+      if (m.reuse === "budget") {
+        out.push({kind: "budget", cls: "tl-meta-it is-warn", host: h.id, text: t("member.home_tl_plan_budget", args), tip: t("member.home_tl_plan_budget_tip", args)});
+      } else if (age >= OCC_PLAN_OLD_S) {
+        out.push({kind: "old", cls: "tl-meta-it", host: h.id, text: t("member.home_tl_plan_old", args), tip: t("member.home_tl_plan_old_tip", args)});
+      }
+    }
+    const gap = occGapClip(m.gap, now, range);
+    if (gap) {
+      out.push({
+        kind: "par_limited", cls: "tl-meta-it is-gap", host: h.id,
+        text: t("member.home_tl_gap_par", {host, par: gap.par, t0: tsHM(gap.fullT0), t1: tsHM(gap.fullT1)}),
+        tip: occGapTip(h, gap),
+      });
+    }
+  }
+  return out;
+}
+function tlMetaBarHtml(hs, range, now) {
+  const items = occMetaItems(hs, range, now);
+  if (!items.length) return "";
+  return items.map(it => `<span class="${it.cls}" data-tl-meta="${esc(it.kind)}" data-host="${esc(it.host)}" ${tip(it.tip)}>${esc(it.text)}</span>`).join("");
 }
 function occNeedDays() {
   const base = D.occ_days;
@@ -2839,8 +2908,8 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
   const gen = D.generated;
   if (!LIVE) return Promise.resolve(false);
   if (!force && OCC_FULL.prom && OCC_FULL.inflight >= reqDays && OCC_FULL.reqGen === gen) return OCC_FULL.prom;
-  const key = "occ:" + reqDays;
-  if (!OCC_FULL.occ || OCC_FULL.days !== reqDays) etagClear(key);
+  const key = "occ:" + reqDays, who = currentOccOwner();
+  if (!OCC_FULL.occ || OCC_FULL.days !== reqDays || OCC_FULL.metaOwner !== who) etagClear(key);
   const seq = ++OCC_FULL.req;
   const hadHint = !OCC_FULL.occ || !!OCC_FULL.err;
   OCC_FULL.inflight = reqDays;
@@ -2873,6 +2942,8 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
         return false;
       }
       OCC_FULL.occ = body.occ || {};
+      OCC_FULL.meta = (body.occ_meta && typeof body.occ_meta === "object") ? body.occ_meta : null;
+      OCC_FULL.metaOwner = who;
       OCC_FULL.person_colors = body.person_colors || null;
       OCC_FULL.days = body.days || reqDays;
       OCC_FULL.planComplete = body.plan_more === false;
@@ -2999,6 +3070,8 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
       OCC_PLAN.end = pe != null ? pe : (sameGen ? OCC_PLAN.end : null);
       OCC_PLAN.gen = effGen;
       OCC_PLAN.dataGen = effGen;
+      OCC_PLAN.meta = (body.occ_meta && typeof body.occ_meta === "object") ? body.occ_meta : null;
+      OCC_PLAN.metaOwner = currentOccOwner();
       OCC_PLAN.lastAt = Date.now();
       OCC_PLAN.syncingGen = null;
       OCC_PLAN.err = null;
@@ -3317,6 +3390,11 @@ function drawTimeline() {
     syncBar(stuckEl, stuckWarn, false);
     syncBar(horizonEl, stuckHorizon, true);
   }
+  const metaEl = document.getElementById("tlmeta");
+  if (metaEl) {
+    const mh = tlMetaBarHtml(visHs, range, D.generated);
+    if (metaEl._tlh !== mh) metaEl.innerHTML = metaEl._tlh = mh;
+  }
   const marks = [...new Map(D.projects.flatMap(p => p.markers || []).map(m => [m.label + m.ts, m])).values()];
   const hasOmittedCpu = visHs.some(h => h.occ_cpu_omitted) && !OCC_FULL.occ && LIVE;
   const more = !rows.length && hiddenIdle
@@ -3330,7 +3408,7 @@ function drawTimeline() {
   const firstSelfKey = orderedUsed.find(p => p !== "__other__" && !p.startsWith("__person__:") && isSelfProject(p));
   const selfCol = firstSelfKey ? color(firstSelfKey) : firstCol;
   tlShow(box, rows, {markers: marks, sepGap: grp ? 6 : 5, grpBar: grp, lw: grp ? (box.clientWidth < 600 ? 90 : 124) : 0, more,
-    items: () => [...occItems(firstCol, "", selfCol), expiryLegend()]});
+    items: () => [...occItems(firstCol, "", selfCol), occGapLegend(), expiryLegend()]});
   const lg = document.getElementById("tllegend");
   if (lg) {
     tlBindLegend(lg);
@@ -3384,7 +3462,8 @@ function poolWaitRow(p, xs, lay, y, hh, c) {
     isSelf: isSelfOcc, focusKey: tlLegendKey, activeFocus: tlActiveFocusKey(),
     label: x => x.other || !x.p ? otherJobLabel(x) : (x.n || ""),
     text: x => (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
-      + `\n${t("member.home_tl_pool_wait_bar_tip", {time: occTimeText(x, D.generated), gpu: poolWaitGpuDesc(x)})}`});
+      + `\n${t("member.home_tl_pool_wait_bar_tip", {time: occTimeText(x, D.generated), gpu: poolWaitGpuDesc(x)})}`
+      + (occEstNote(x) ? ` · ${occEstNote(x)}` : "")});
   return s;
 }
 // 一张卡（g 为空是纯 CPU）一行的左栏行名（时间线的 lab，#650：拖着平移时不跟着绘图区挪）
@@ -3401,6 +3480,14 @@ function cardLab(h, g, y, hh, c, isFirst = true) {
 // 一张卡一行的绘图区：中线、占用条、租期到期线、临时主机参考释放线（时间线的 draw；c 可能是左右多画的范围，#650）
 function cardRow(h, g, xs, lay, y, hh, c) {
   let s = `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
+  if (g) {
+    const gap = occGapClip(occMetaOf(h.id)?.gap, D.generated);
+    if (gap && c.win(gap.t0, gap.t1)) {
+      if (c.vwin(gap.t0, gap.t1)) c.seen.add("occ_gap_par");
+      const gx = c.cl(gap.t0), gw = Math.max(2, c.cl(gap.t1) - gx);
+      s += `<rect class="tl-gap-par" data-tl-gap="par_limited" data-host="${esc(h.id)}" x="${gx}" y="${y + 1}" width="${gw}" height="${Math.max(2, hh - 2)}" rx="3" ${tip(occGapTip(h, gap))}/>`;
+    }
+  }
   s += occBars(xs, y, hh, c, {layout: lay, color: p => p ? color(p) : "var(--faint)",
     isSelf: isSelfOcc, focusKey: tlLegendKey, activeFocus: tlActiveFocusKey(),
     label: x => x.other || !x.p ? otherJobLabel(x) : (x.n || ""),
