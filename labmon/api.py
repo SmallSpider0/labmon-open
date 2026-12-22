@@ -238,6 +238,7 @@ def colab_pool_summary(pool: Mapping[str, Any]) -> dict[str, Any]:
     running_jobs = _nonneg_int_or_zero(jc.get("running") if "running" in jc else pool.get("running_jobs"))
     queued_jobs = _nonneg_int_or_zero(jc.get("queued") if "queued" in jc else pool.get("queued_jobs"))
 
+    from .colab_pool import sharing as _sharing
     from .colab_pool.model import _pool_effective_targets
     targets = _pool_effective_targets(pool, {"targets": pool.get("effective_targets")})
     targets_text = " → ".join(f"{t['accel']}(高内存)" if t["high_mem"] else str(t["accel"]) for t in targets)
@@ -279,8 +280,7 @@ def colab_pool_summary(pool: Mapping[str, Any]) -> dict[str, Any]:
                                     "Drive 自动同步" if pool.get("drive_sync_ready") and
                                     _as_mapping(pool.get("my_drive")).get("state") == "shared" else "同步未就绪"),
         "members_count": members_count,
-        **{k: pool[k] for k in ("sync_protocol", "drive_sync_ready", "drive_scope_level", "drive_share_ready", "drive_setup_code", "drive_checked_at",
-                                "drive_share_protocol") if k in pool},
+        **{k: pool[k] for k in _sharing.FIELDS if k in pool},
         **({"my_drive": {k: v for k, v in _as_mapping(pool.get("my_drive")).items()
                          if k in ("state", "folder_id", "webViewLink", "can_fetch", "error_code", "can_retry", "message")}}
            if "my_drive" in pool else {}),
@@ -612,12 +612,13 @@ def _colab_pool_rows(who: U.Ident | None, scope: Mapping[str, Any] | None = None
     try:
         from . import colabpool as CLP
         raw = CLP.list_pools_for_user(who)
+        avail = filter_available_colab_pools(raw)
+        if isinstance(scope, Mapping) and scope.get("restricted"):
+            allowed = {str(x) for x in (scope.get("colab_pools") or []) if isinstance(x, str)}
+            avail = [p for p in avail if str(p.get("pool_id") or "") in allowed]
+        CLP.attach_my_drive(avail, who, links=False)
     except Exception:  # noqa: BLE001 — Colab 池读库异常时降级为空，不阻断主 hosts 列表
         return []
-    avail = filter_available_colab_pools(raw)
-    if isinstance(scope, Mapping) and scope.get("restricted"):
-        allowed = {str(x) for x in (scope.get("colab_pools") or []) if isinstance(x, str)}
-        avail = [p for p in avail if str(p.get("pool_id") or "") in allowed]
     return [colab_pool_summary(p) for p in avail]
 
 
