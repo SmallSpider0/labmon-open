@@ -1008,7 +1008,7 @@ def _pool_waiting_preview(
     online: Mapping[str, Mapping[str, Any]] | None = None,
     pool_obs=None, specs=None,
 ) -> tuple[list[dict[str, Any]], int, dict[str, int]]:
-    """统一排位后再截取预览，保留全量按人计数，不向成员返回他人任务详情。"""
+    """统一排位后再截取预览，保留全量按人计数；普通成员公开纯硬件规格并隐藏他人实验隐私。"""
     if conn is None:
         return [], 0, {}
     now = util.now() if now is None else now
@@ -1048,7 +1048,7 @@ def _pool_waiting_preview(
     items: list[dict[str, Any]] = []
     for job in plan[:limit]:
         jid_i, hints, sub_by = job["job_id"], job["hints"], job["submitted_by"]
-        visible = is_owner(pid, viewer) or sub_by.lower() == (_actor_name(viewer) or "").lower()
+        visible = _can_view_all_jobs(pid, viewer) or sub_by.lower() == (_actor_name(viewer) or "").lower()
         gt = grab_by_job.get(jid_i)
         gt_st = str(gt.get("status") or "") if gt is not None else ""
         is_reserved = jid_i in pending_jids
@@ -1077,8 +1077,9 @@ def _pool_waiting_preview(
         else:
             why = "等待可用 Colab 槽位"
         items.append({
+            **({"targets": job["targets"]} if "targets" in job else {}),
             **({k: job[k] for k in ("lifetime_warning", "est_switch_ts", "budget_block_reason", "available_cu",
-                                     "est_cu", "budget_ddl", "targets", "target_block_reason") if k in job} if visible else {}),
+                                     "est_cu", "budget_ddl", "target_block_reason") if k in job} if visible else {}),
             **({"job_id": jid_i, "attempt_id": job["attempt_id"]} if visible else {}),
             **({"drive_stage": "preparing"} if visible and jid_i in preparing else {}),
             **({"drive_block_reason": job["drive_block_reason"]} if visible and job.get("drive_block_reason") else {}),
@@ -1099,7 +1100,7 @@ def _pool_waiting_preview(
             )},
             "host": job["last_host"],
             "gpu_n": job["gpu_n"] if job["gpu_n"] is not None else 1,
-            "accel": (accel or None) if visible else None,
+            "accel": accel or None,
             "high_mem": bool(hints.get("high_mem")),
             "since": job["created_at"] or None,
             "why": why,
@@ -1981,12 +1982,19 @@ def attach_pool_waiting(pools: list[dict[str, Any]], who: Actor) -> None:
             )
 
 
+def _can_view_all_jobs(pid: str, viewer: Actor | str | None) -> bool:
+    """判定查看者是否可查看该 Colab 池内全部成员的任务详情（池主或已加入的管理员；供给端私有字段仍仅池主可见）。"""
+    return is_owner(pid, viewer) or getattr(viewer, "role", None) == "admin"
+
+
 def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewer: str,
-                     attempts: Mapping[str, Mapping[str, Any]] | None = None) -> None:
-    for task in grab["tasks"]:
-        if str(task.get("submitted_by") or "").lower() != viewer.lower():
-            for key in ("job_id", "attempt_id", "job_name", "project", "jobs_name", "last_err", "last_note", "reason", "targets", "target_block_reason"):
-                task.pop(key, None)
+                     attempts: Mapping[str, Mapping[str, Any]] | None = None,
+                     *, hide_others: bool = True) -> None:
+    if hide_others:
+        for task in grab["tasks"]:
+            if str(task.get("submitted_by") or "").lower() != viewer.lower():
+                for key in ("job_id", "attempt_id", "job_name", "project", "jobs_name", "last_err", "last_note", "reason", "target_block_reason"):
+                    task.pop(key, None)
     for card in cards:
         submitter = _card_submitter(card, attempts)
         if submitter:
@@ -1997,14 +2005,15 @@ def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewe
                         "start_op_payload", "start_requests", "start_binding", "pending_job", "cleaned_attempt_id",
                         "last_cleanup", "previous_lease_id", "vm_init_attempt_id", "prepared_launch", "launch_claimed", "sync_protocol"):
                 item.pop(key, None)
-            owner = submitter if item is card else item.get("owner")
-            if not owner or owner.lower() != viewer.lower():
-                for key in ("lifetime_warning", "budget_block_reason", "attempt_id", "job_id", "progress", "reset_attempt_id", "lease_id",
-                            "reset_lease_id", "last_err", "last_note", "release_reason", "reconcile_reason", "last_launch_error"):
-                    item.pop(key, None)
-                for key in ("project", "jobs_name", "job_name", "current_project", "current_jobs", "current_job"):
-                    if item is card or key in item:
-                        item[key] = None
+            if hide_others:
+                owner = submitter if item is card else item.get("owner")
+                if not owner or owner.lower() != viewer.lower():
+                    for key in ("lifetime_warning", "budget_block_reason", "attempt_id", "job_id", "progress", "reset_attempt_id", "lease_id",
+                                "reset_lease_id", "last_err", "last_note", "release_reason", "reconcile_reason", "last_launch_error"):
+                        item.pop(key, None)
+                    for key in ("project", "jobs_name", "job_name", "current_project", "current_jobs", "current_job"):
+                        if item is card or key in item:
+                            item[key] = None
 
 
 def _overview_provider_state(conn: sqlite3.Connection | None, pool: Mapping[str, Any], is_own: bool) -> dict[str, Any]:
@@ -2066,7 +2075,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
             eff_targets = _pool_effective_targets(p, grab)
             grab["next_check_at"] = _visible_next_check(conn, pid, grab, eff_targets, now, p["max_concurrent"], hsum["provider_online"])
             if not is_own:
-                _hide_other_jobs(warm_cards, grab, who.name)
+                _hide_other_jobs(warm_cards, grab, who.name, hide_others=not _can_view_all_jobs(pid, who))
             _card_admission(conn, p, raw_ps, warm_cards, now)
             grab["tasks"] = _ordered_intents(grab["tasks"], waiting)
             prov_on = bool(hsum["provider_online"])
@@ -2230,7 +2239,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
             card.pop("slot_states", None)
             card.pop("slot_batch", None)
         if not is_own:
-            _hide_other_jobs(cards, grab, _actor_name(who) or "", attempts)
+            _hide_other_jobs(cards, grab, _actor_name(who) or "", attempts, hide_others=not _can_view_all_jobs(pid, who))
     sessions = pstat.get("sessions") or []
     adoptable = [
         {

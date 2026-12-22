@@ -207,7 +207,7 @@
   "rank_tip_sync_block": "同步阻塞：{text}",
   "rank_tip_sync_prep": "同步阶段：正在准备本次输入与断点",
   "rank_tip_why": "状态：{why}",
-  "targets_matched_tier": "命中 #{tier} · ",
+  "targets_matched_tier": "顺位 {tier} · ",
   "targets_hm_sp": " (高内存)",
   "targets_hm": "(高内存)",
   "targets_default": "系统默认顺位",

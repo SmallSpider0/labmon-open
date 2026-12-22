@@ -1008,7 +1008,8 @@ function colabRankTip(x, now) {
  */
 function colabGrabTargetsText(targets, matched = null) {
   if (matched && matched.accel) {
-    const tPrefix = matched.tier ? t("colab.targets_matched_tier", {tier: matched.tier}) : "";
+    const single = Array.isArray(targets) && targets.length === 1;
+    const tPrefix = !single && matched.tier ? t("colab.targets_matched_tier", {tier: matched.tier}) : "";
     return `${tPrefix}${matched.accel}${matched.high_mem ? t("colab.targets_hm_sp") : ""}`;
   }
   const list = Array.isArray(targets) ? targets : [];
@@ -1082,13 +1083,14 @@ function _colabEffectiveTargets(targets, ineligibleTiers) {
  * @returns {string}
  */
 function _colabTaskTargetsText(task, fallbackTargets, ineligibleTiers, opts = {}) {
-  if (opts.useMatched && task?.matched_target?.accel) {
-    return colabGrabTargetsText([], task.matched_target);
-  }
   const hasExplicit = Array.isArray(task?.targets);
   if (hasExplicit && !task.targets.length) return t("colab.targets_none");
   const raw = hasExplicit ? task.targets : fallbackTargets;
-  return colabGrabTargetsText(_colabEffectiveTargets(raw, ineligibleTiers));
+  const effList = _colabEffectiveTargets(raw, ineligibleTiers);
+  if (opts.useMatched && task?.matched_target?.accel) {
+    return colabGrabTargetsText(effList, task.matched_target);
+  }
+  return colabGrabTargetsText(effList);
 }
 
 /**

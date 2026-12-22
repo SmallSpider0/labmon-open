@@ -208,13 +208,69 @@ class ColabGpuOrderTest(MediumTest):
         join_colab_pool(self.pid, member.name, who=self.owner)
         self.add("a|echo ok # gpu=L4,A100")
         self.tick()
+        CP.update_pool_config(self.pid, {"targets": ["T4", "L4", "A100"]}, who=self.owner, t=T0)
         pool = CP.get_pool_host_view(self.pid, who=member, t=T0 + 1)
-        self.assertNotIn("targets", pool["grab"]["tasks"][0])
+        task = pool["grab"]["tasks"][0]
+        for key in ("job_id", "attempt_id", "project", "jobs_name", "job_name", "last_err", "last_note", "reason", "target_block_reason"):
+            self.assertNotIn(key, task)
+        self.assertEqual([x["accel"] for x in task["targets"]], ["L4", "A100"])
+        self.assertNotIn("token", pool["provider"])
+        self.assertNotIn("colab_cli", pool["provider"])
+        overview = CP.overview_pools_for_user(member)
+        ov_pool = next(p for p in overview if p["pool_id"] == self.pid)
+        self.assertEqual([x["accel"] for x in ov_pool["grab_progress"]["tasks"][0]["targets"]], ["L4", "A100"])
+        self.assertIsNone(ov_pool["grab_progress"]["tasks"][0]["project"])
+        self.assertIsNone(ov_pool["grab_progress"]["tasks"][0]["job_name"])
         pools = CP.list_pools_for_user(member, include_ledger=True)
         CP.attach_pool_waiting(pools, member)
         row = next(p for p in pools if p["pool_id"] == self.pid)["waiting"][0]
-        self.assertNotIn("targets", row)
-        self.assertIsNone(row["accel"])
+        self.assertIsNone(row["project"])
+        self.assertIsNone(row["name"])
+        self.assertEqual([x["accel"] for x in row["targets"]], ["L4", "A100"])
+        self.assertEqual(row["accel"], "L4,A100")
+
+    def test_joined_admin_sees_pool_jobs_without_owner_internals(self):
+        outsider = _ident("outsider", role="admin")
+        with self.assertRaises(CP.ColabPoolError) as exc:
+            CP.get_pool_host_view(self.pid, who=outsider, t=T0 + 1)
+        self.assertEqual(exc.exception.code, 403)
+        admin = _ident("boss", role="admin")
+        join_colab_pool(self.pid, admin.name, who=self.owner)
+        self.add("alpha|echo ok # gpu=L4,A100")
+        self.tick()
+        CP.update_pool_config(self.pid, {"targets": ["T4", "L4", "A100"]}, who=self.owner, t=T0)
+        with store.colab_write_tx("注入供给端内部字段") as conn:
+            raw = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (self.pid,)).fetchone()[0]
+            ps = json.loads(raw)
+            ps["grab"]["tasks"][0]["last_note"] = "正在试抢 L4"
+            ps["grab"]["warm_cards"]["sess-a"] = {
+                "host_id": "ep-a", "instance_id": "i-a", "session_name": "sess-a",
+                "accel": "L4", "state": "busy", "submitted_by": self.owner.name,
+                "project": "proj-a", "jobs_name": "jobs.txt", "job_name": "alpha",
+                "origin_op_id": "op-secret", "guard_state": "ok",
+            }
+            conn.execute("UPDATE colab_pools SET provider_state=? WHERE pool_id=?", (json.dumps(ps), self.pid))
+        pool = CP.get_pool_host_view(self.pid, who=admin, t=T0 + 1)
+        task = pool["grab"]["tasks"][0]
+        self.assertEqual((task["project"], task["job_name"], task["last_note"]), ("proj-a", "alpha", "正在试抢 L4"))
+        self.assertEqual([x["accel"] for x in task["targets"]], ["L4", "A100"])
+        self.assertNotIn("token", pool["provider"])
+        self.assertNotIn("colab_cli", pool["provider"])
+        self.assertNotIn("sessions", pool["provider"])
+        card = pool["warm_cards"][0]
+        self.assertEqual((card["project"], card["job_name"]), ("proj-a", "alpha"))
+        self.assertNotIn("origin_op_id", card)
+        self.assertNotIn("guard_state", card)
+        ov_pool = next(p for p in CP.overview_pools_for_user(admin) if p["pool_id"] == self.pid)
+        ov_task = ov_pool["grab_progress"]["tasks"][0]
+        self.assertEqual((ov_task["project"], ov_task["job_name"], ov_task["last_note"]), ("proj-a", "alpha", "正在试抢 L4"))
+        ov_card = ov_pool["warm_cards"][0]
+        self.assertEqual((ov_card["project"], ov_card["job_name"]), ("proj-a", "alpha"))
+        self.assertNotIn("origin_op_id", ov_card)
+        self.assertNotIn("guard_state", ov_card)
+        row = ov_pool["waiting"][0]
+        self.assertEqual((row["project"], row["name"], row["accel"]), ("proj-a", "alpha", "L4,A100"))
+        self.assertEqual([x["accel"] for x in row["targets"]], ["L4", "A100"])
 
     def test_pools_json(self):
         pools = CP.list_pools_for_user(self.owner, include_ledger=True)
