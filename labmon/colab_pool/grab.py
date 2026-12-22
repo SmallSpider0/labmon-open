@@ -220,6 +220,8 @@ def _apply_grab_failure(
     row: tuple[Any, ...],
     rng: random.Random | None,
     detail: str,
+    *,
+    http_code: object = None,
 ) -> tuple[str, str] | None:
     """区分档位拒绝、待对账与连续异常。"""
     notify_msg = None
@@ -300,7 +302,12 @@ def _apply_grab_failure(
         reply.task["status"] = "needs_reconcile"
         reply.task["last_reason"] = f"reconcile_{err_kind}"
         att["failure_kind"] = err_kind
-        att["failure_summary"] = CC.failure_summary(detail, err_kind, command="new")
+        norm_http_code = CC.extract_http_code(detail, http_code=http_code)
+        if norm_http_code:
+            att["failure_http_code"] = norm_http_code
+        else:
+            att.pop("failure_http_code", None)
+        att["failure_summary"] = CC.failure_summary(detail, err_kind, command="new", http_code=norm_http_code or None)
         att["reconcile_at"] = round(reply.now, 3)
         reply.task.pop("reconcile_warned", None)
         reply.task["last_err"] = None
@@ -435,7 +442,7 @@ def handle_grab_new_result(
                 else:
                     reply = _GrabReply(pid, owner, op_id, now, grab, task, out, events)
                     err_kind = CC.classify_error(detail, command="new", http_code=http_code, error_kind=err_kind)
-                    notify_msg = _apply_grab_failure(conn, reply, err_kind, tk, ts, att, row, rng, detail)
+                    notify_msg = _apply_grab_failure(conn, reply, err_kind, tk, ts, att, row, rng, detail, http_code=http_code)
 
                 _record_processed_op(grab, op_id, "new", out, ts)
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
