@@ -71,7 +71,7 @@ class SupplyTest(MediumTest):
     def test_reconcile_transient_and_immediate_alerts(self):
         self._heartbeat_view(1)
         for dt, count, state in ((2, 1, "online"), (2, 1, "online"), (2.5, 2, "reconciling")):
-            self.assertEqual(self._heartbeat_view(dt, "HTTP 404", reconciled=False), (count, state, "网络瞬态抖动 · 404"))
+            self.assertEqual(self._heartbeat_view(dt, "HTTP 404", reconciled=False), (count, state, "连接抖动 · 404"))
         self._heartbeat_view(3)
         for dt, err, boot in ((4, "invalid_grant", "a"), (6, "HTTP 403", "a"), (8, "SSLError", "b"),
                               (130, "SSLError", "b"), (320, "SSLError", "b")):

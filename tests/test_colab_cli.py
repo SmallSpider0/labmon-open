@@ -18,7 +18,7 @@ class ColabTracebackTest(SmallTest):
             "╰─────────────────────────────────────╯\n"
             "SSLEOFError: token=sample-hidden"
         )
-        self.assertEqual(CC.failure_summary(trace), "网络瞬态抖动 · SSLEOFError")
+        self.assertEqual(CC.failure_summary(trace), "连接抖动 · SSLEOFError")
         self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
         for cmd in ("sessions", "stop", "usage", "new"):
             with self.subTest(cmd=cmd):
@@ -328,11 +328,15 @@ class ColabNewTimeoutAndEnvTest(SmallTest):
         self.assertNotIn("abc", s3)
 
         s4 = CC.failure_summary("SSLError: UNEXPECTED_EOF_WHILE_READING", "transient", command="new")
-        self.assertEqual(s4, "网络瞬态抖动 · SSLError · UNEXPECTED_EOF_WHILE_READING")
+        self.assertEqual(s4, "连接抖动 · SSLError · UNEXPECTED_EOF_WHILE_READING")
         s5 = CC.failure_summary("requests.exceptions.ProxyError: HTTPSConnectionPool(host='p.example'): Cannot connect to proxy", command="new")
-        self.assertEqual(s5, "网络瞬态抖动 · ProxyError")
+        self.assertEqual(s5, "连接抖动 · ProxyError")
         self.assertNotIn("p.example", s5)
-        self.assertEqual(CC.failure_summary("HTTP 503 Service Unavailable", command="new"), "网络瞬态抖动 · 503")
+        self.assertEqual(CC.failure_summary("HTTP 503 Service Unavailable", command="new"), "Colab 暂不可用 (503)")
+        self.assertEqual(CC.failure_summary("HTTP 500 Internal Server Error", command="new"), "Colab 服务异常 (500)")
+        self.assertEqual(CC.failure_summary("HTTP 502 Bad Gateway", command="new"), "Colab 服务异常 (502)")
+        self.assertEqual(CC.failure_summary("HTTP 504 Gateway Timeout", command="new"), "Colab 服务异常 (504)")
+        self.assertEqual(CC.failure_summary("HTTPStatusError: 503 Service Unavailable", command="new"), "Colab 暂不可用 (503) · HTTPStatusError")
         self.assertEqual(CC.failure_summary("timeout=500ms", "timeout", command="new"), "申请超时")
 
     def test_colab_env_passthrough_and_legacy_runner_compat(self) -> None:
@@ -433,7 +437,14 @@ class ColabHttpReasonPhraseTest(SmallTest):
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(CC.classify_error(raw, command=cmd), exp_kind)
-                self.assertTrue(CC.failure_summary(raw, command=cmd).endswith(f"· {exp_code}"))
+                summ = CC.failure_summary(raw, command=cmd)
+                self.assertEqual(CC.extract_http_code(summ), exp_code)
+                if exp_code == "503":
+                    self.assertEqual(summ, "Colab 暂不可用 (503)")
+                elif exp_code in ("500", "502", "504"):
+                    self.assertEqual(summ, f"Colab 服务异常 ({exp_code})")
+                else:
+                    self.assertTrue(summ.endswith(f"· {exp_code}"))
 
         # 普通业务文本反例绝不误判或伪造 HTTP 码
         for neg in (
@@ -462,15 +473,28 @@ class ColabHttpReasonPhraseTest(SmallTest):
         self.assertEqual(CC.extract_http_code("网络瞬态抖动 · 503"), "503")
         self.assertEqual(CC.extract_http_code("网络瞬态抖动 · HTTPStatusError · 503 · 60s"), "503")
         self.assertEqual(CC.extract_http_code("网络瞬态抖动 · 502"), "502")
+        self.assertEqual(CC.extract_http_code("Colab 暂不可用 (503)"), "503")
+        self.assertEqual(CC.extract_http_code("Colab 服务异常 (502)"), "502")
+        self.assertEqual(CC.extract_http_code("Colab unavailable (503)"), "503")
+        self.assertEqual(CC.extract_http_code("Colab service error (504)"), "504")
         self.assertEqual(CC.extract_http_code("连接 port 503 超时 503s"), "")
+        self.assertEqual(CC.extract_http_code("foo (503)"), "")
         self.assertEqual(
             CC.failure_summary("upstream error", "transient", command="new", http_code=503),
-            "网络瞬态抖动 · 503",
+            "Colab 暂不可用 (503)",
         )
         self.assertEqual(
             CC.failure_summary("upstream error", command="new", http_code="503"),
-            "网络瞬态抖动 · 503",
+            "Colab 暂不可用 (503)",
         )
+        self.assertEqual(CC.failure_summary("网络瞬态抖动 · 503"), "Colab 暂不可用 (503)")
+        self.assertEqual(CC.failure_summary("Colab 暂不可用 (503)"), "Colab 暂不可用 (503)")
+        self.assertEqual(CC.failure_summary("Colab 服务异常 (502) · HTTPStatusError"), "Colab 服务异常 (502) · HTTPStatusError")
+        for s in ("Colab 暂不可用 (503)", "Colab 服务异常 (500)", "Colab 服务异常 (502)", "Colab 服务异常 (504)",
+                  "连接抖动 · SSLError", "网络瞬态抖动 · 503", "网络瞬态抖动 · SSLError"):
+            self.assertEqual(CC.summary_kind(s), "transient", s)
+        self.assertEqual(CC.failure_summary("probe_error: colab exec 网络瞬态抖动", "probe_error"),
+                         "远端进程探测失败（colab exec 连接抖动）")
         # Traceback 框内的 503 不得误提取
         trace = "Traceback (most recent call last):\n  print('HTTP 503')\nRuntimeError: local boom"
         self.assertEqual(CC.extract_http_code(trace), "")

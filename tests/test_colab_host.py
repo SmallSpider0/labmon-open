@@ -405,6 +405,11 @@ class ColabGrabStateMachineTest(MediumTest):
         )
         self.assertEqual(rel_res["action"], "released_late")
         self.assertTrue(rel_res["stop_op_id"].startswith("stop-"))
+        late_view = CLP.get_pool_host_view(pid, who=alice, t=T0 + 410)
+        late_card = next(c for c in late_view["warm_cards"] if c["session_name"] == d2["session_name"])
+        self.assertEqual(late_card["release_reason"], "无待跑兼容任务或并发已满，正在自动释放")
+        late_task = next(t for t in late_view["grab"]["history"] if t["id"] == rel_res["task_id"])
+        self.assertEqual(late_task["last_note"], f"原任务已分配或池已满，正在释放多开的 {d2['session_name']}")
 
     def test_401_orphaned_card_stopped_while_unmanaged_manual_never_touched(self) -> None:
         pid, alice, _ = _seed_pool_env(self)
@@ -1646,6 +1651,7 @@ class ColabHostFinalAuditRegressionTest(MediumTest):
         self.assertEqual(CLP.colab_grab_tick(pid, t=t_to + 1, rng=random.Random(3))["pools"][pid]["dispatched"], [])
         polled = AG.provider_poll(pid, timeout=0.0, t=t_to + 2)["commands"]
         self.assertEqual([c["op"] for c in polled], ["stop"])
+        self.assertEqual(polled[0]["payload"]["reason"], "启动超时，正在停止")
         # 同时间戳不同 control_gen 刻意按反向 op_id 字典序入队，验证严格按 control_gen 升序投递零 stale_gen
         AG.clear_provider(pid)
         AG.provider_enqueue(pid, "ping", {}, op_id="aaa-gen4", control_gen=4, t=t_to + 10)
@@ -3484,7 +3490,7 @@ class UnnamedSessionsTest(MediumTest):
                 view = CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)
                 self.assertFalse(view["provider_online"])
                 self.assertEqual(view["provider_status"], expected)
-                self.assertEqual(view["provider"]["sessions_error"], "网络瞬态抖动 · 404")
+                self.assertEqual(view["provider"]["sessions_error"], "连接抖动 · 404")
         self.assertTrue(d.reconcile_on_startup()["ok"])
 
 
@@ -3771,7 +3777,7 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
         self.assertEqual(seen_envs[1]["COLAB_CLI_ASSIGN_RETRIES"], "2")
         self.assertEqual(seen_envs[1]["COLAB_CLI_REQUEST_TIMEOUT"], "30")
         self.assertEqual(ack2["error_kind"], "transient")
-        self.assertIn("网络瞬态抖动", ack2["error"])
+        self.assertIn("连接抖动", ack2["error"])
 
     def test_multi_tier_cools_after_two_missing_reconciles_and_falls_back(self) -> None:
         self.assertEqual((CLP.GRAB_TRANSIENT_TIER_COOL_S, CLP.GRAB_TRANSIENT_TIER_FAIL_THRESHOLD), (90, 2))
@@ -3786,7 +3792,7 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
         # 第二次（混合 transient，经 sessions ACK 对账）触发 90s 暂避并立即顺延 L4
         AG.provider_record_heartbeat(pid, {**_sample(T0 + 185), "reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 185)
         op2 = CLP.colab_grab_tick(pid, t=T0 + 185, rng=rng)["pools"][pid]["dispatched"][0]["op_id"]
-        self._fail_and_reconcile(pid, op2, T0 + 187, T0 + 190, "transient", "网络瞬态抖动 · SSLError", via_ack=True)
+        self._fail_and_reconcile(pid, op2, T0 + 187, T0 + 190, "transient", "连接抖动 · SSLError", via_ack=True)
         v2 = CLP.get_pool_host_view(pid, who=alice, t=T0 + 190)["grab"]
         self.assertEqual(v2["tier_cool"]["A100:std"], round(T0 + 190) + 90)
         self.assertEqual(v2["next_check_at"], round(T0 + 190))

@@ -101,7 +101,7 @@ def _absorb_grabs_in_tx(
                 gt["absorbed_by_session"] = sname
                 gt["updated_at"] = ts
                 gt["rev"] = int(gt.get("rev") or 0) + 1
-                gt["last_note"] = f"任务已由在线热卡 {sname} 接手，在途分配迟到将转交或安全释卡" if online else f"任务已改绑热卡 {sname}，在途分配迟到成功将自动转交下一任务或安全释卡"
+                gt["last_note"] = f"任务已由现有实例 {sname} 接手，若原申请开出卡会自动转交或释放"
                 if att_old is not None:
                     att_old["cancel_requested"] = True
 
@@ -1521,7 +1521,7 @@ def _reconcile_pool_lease_sync(
                 card.pop("reconcile_reason", None)
                 _enter_releasing_in_tx(
                     pid, owner, sname, card, grab, now,
-                    reason=str(card.get("release_reason") or "Agent 已排空收敛，供给侧执行两阶段停卡"),
+                    reason=str(card.get("release_reason") or "任务完成，正在停止"),
                     events=events,
                 )
                 changed = True

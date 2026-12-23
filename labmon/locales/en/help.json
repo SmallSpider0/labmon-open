@@ -168,7 +168,7 @@
   "tip_colab_auto_sync_p2": "Drive credentials stay on your own machine.",
   "tip_colab_grab_progress_def": "Tries active tiers in order; task hints intersect pool tiers.",
   "tip_colab_grab_progress_p1": "Full (412), 503, or rate limits auto-defer with countdown.",
-  "tip_colab_grab_progress_p2": "Uncertain receipts reconcile read-only first—no duplicates.",
+  "tip_colab_grab_progress_p2": "When start status is uncertain, check first—no duplicate launches.",
   "tip_colab_queue_def": "Orders by 7d pool CU ÷ weight; waiting 30 min gets priority.",
   "tip_colab_queue_p1": "Use # gpu= or # vram= in a task to set GPU or VRAM needs.",
   "tip_colab_weights_def": "Higher weight gets more queue share; running jobs continue.",

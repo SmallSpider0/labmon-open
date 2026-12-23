@@ -38,7 +38,7 @@ _SECRET_ENV_KEYS = ("LABMON_TOKEN", "LABMON_AGENT_TOKEN", "LABMON_COLAB_HOST_TOK
 _MESSAGES = {
     "session_cap": "账号并发会话已满", "capacity": "当前档位无卡", "limited": "请求限流", "ineligible": "机型不可用或订阅资格不足",
     "auth": "Google 登录已失效，请在本机重新运行 colab usage",
-    "offline": "本机网络离线", "transient": "网络瞬态抖动", "timeout": "操作超时", "reclaimed": "会话已回收或不存在",
+    "offline": "本机网络离线", "transient": "连接抖动", "timeout": "操作超时", "reclaimed": "会话已回收或不存在",
     "stop_identity": "停卡实例或启动身份不匹配", "stop_endpoint": "停卡端点不匹配",
     "stop_pending": "孤立会话仍有操作待核对", "stop_recovered": "连接已恢复，取消离线停卡",
     "stop_lease": "停卡租约与远端不符", "stop_changed": "领取释放权期间租约已变化",
@@ -47,6 +47,10 @@ _MESSAGES = {
     "stop_missing": "缺少实例或启动编号", "stop_unconfirmed": "远端报告回收，列表尚未确认",
     "other": "调用失败",
 }
+_LEGACY_TRANSIENT_PREFIX = "网络瞬态抖动"
+_UNAVAILABLE_503_LABEL = "Colab 暂不可用 (503)"
+_SERVER_ERR_5XX_CODES = frozenset(("500", "502", "504"))
+_SERVER_ERR_5XX_RE = re.compile(r"^Colab 服务异常 \((500|502|504)\)")
 
 MIN_COLAB_CLI_VERSION: tuple[int, int, int] = (0, 8, 0)
 MIN_COLAB_CLI_VERSION_TEXT = f"{MIN_COLAB_CLI_VERSION[0]}.{MIN_COLAB_CLI_VERSION[1]}.{MIN_COLAB_CLI_VERSION[2]}"
@@ -502,6 +506,7 @@ _HTTP_CODE_RE = re.compile(
     rf"|\bfailed to issue request\s+(?:get|post|put|patch|delete|head|options)\s+\S+:\s*({_HTTP_CODES})\b"
     rf"|\b({_HTTP_CODES})\s+(?:bad request|unauthorized|forbidden|not found|gone|precondition|too many|internal server error|bad gateway|service unavailable|gateway timeout)\b"
     rf"|(?:^| · )\s*({_HTTP_CODES})\s*(?=$| · )"
+    rf"|\bcolab\s+(?:暂不可用|服务异常|unavailable|service error)\s*\(({_HTTP_CODES})\)"
 )
 _HTTP_REASON_CODES = (
     ("bad request", "400"),
@@ -677,6 +682,12 @@ def summary_kind(clean: str) -> str:
     """识别供给端已脱敏的固定诊断。"""
     if clean.startswith("申请超时"):
         return "timeout"
+    if (
+        clean.startswith(_LEGACY_TRANSIENT_PREFIX)
+        or clean.startswith(_UNAVAILABLE_503_LABEL)
+        or _SERVER_ERR_5XX_RE.match(clean)
+    ):
+        return "transient"
     return next((k for k, msg in _MESSAGES.items() if clean.startswith(msg)), "")
 
 
@@ -688,18 +699,28 @@ def failure_summary(detail: str, kind: str = "", *, command: str = "", http_code
         kind = summary_kind(clean)
     if command and kind in ("", "reclaimed"):
         kind = classify_error(clean, command=command, http_code=http_code, error_kind=kind)
+    norm_code = extract_http_code(clean, http_code=http_code)
+    embedded_code = ""
     if kind == "timeout" and (command in ("new", "create") or clean.startswith("申请超时")):
         label = "申请超时"
+    elif kind == "transient" and norm_code == "503":
+        label = _UNAVAILABLE_503_LABEL
+        embedded_code = "503"
+    elif kind == "transient" and norm_code in _SERVER_ERR_5XX_CODES:
+        label = f"Colab 服务异常 ({norm_code})"
+        embedded_code = norm_code
     else:
         label = _MESSAGES.get(kind) or {
-            "lost": "未找到在途操作结果", "config": "启动参数不完整",
+            "lost": "未收到本次操作结果", "config": "启动参数不完整",
             "forbidden": "操作未获授权", "probe_error": "远端进程探测失败", "ambiguous": "存在未命名会话，无法确认释卡",
         }.get(kind) or diagnostic(clean)
     if kind == "probe_error":
         # 回执可能重放，只从固定词表重建阶段和原因，永不拼接异常原文。
         stage = re.search(r"colab (?:upload|exec)(?: 退出码 -?[0-9]{1,3}\b)?", clean)
         if stage:
-            cause = next((msg for msg in _MESSAGES.values() if msg in clean), "超时" if "超时" in clean else "调用失败")
+            cause = next((msg for msg in (*_MESSAGES.values(), _LEGACY_TRANSIENT_PREFIX) if msg in clean), "超时" if "超时" in clean else "调用失败")
+            if cause == _LEGACY_TRANSIENT_PREFIX:
+                cause = _MESSAGES["transient"]
             label = f"{label}（{stage[0]} {cause}）"
         elif "启动前未能复核会话身份" in clean:
             label = "启动前未能复核会话身份"
@@ -713,9 +734,10 @@ def failure_summary(detail: str, kind: str = "", *, command: str = "", http_code
         r"ConnectionError|UNEXPECTED_EOF_WHILE_READING|CERTIFICATE_VERIFY_FAILED|"
         rf"{_HTTP_CODES})\b", clean,
     )
-    norm_code = extract_http_code(clean, http_code=http_code)
     if norm_code and norm_code not in marks:
         marks.append(norm_code)
+    if embedded_code:
+        marks = [m for m in marks if m != embedded_code]
     dur_mark = _timeout_duration_mark(clean, kind)
     if dur_mark:
         marks.append(dur_mark)

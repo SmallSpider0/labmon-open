@@ -442,7 +442,7 @@ const COLAB_GRAB_NOCANCEL = new Set(["submitting", "running", "handoff", "needs_
 /** @param {string} st @param {any} [task] */
 function colabGrabStatusMeta(st, task = null) {
   if (st === "needs_reconcile" && task?.reconciling_quiet) {
-    return {label: t("colab.grab_st_reconciling_quiet"), cls: "b-acc"};
+    return {label: t("colab.grab_st_reconciling_quiet"), cls: "b-mute"};
   }
   const hit = COLAB_GRAB_STATUS[String(st || "")];
   return hit ? {label: t(hit.key), cls: hit.cls} : {label: String(st || t("colab.share_unknown_badge")), cls: "b-mute"};
@@ -542,7 +542,10 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
   let sessionHint = "";
   const reconciling = providerStatus === "reconciling" || supplyAlert === "reconciling";
   if (isOwner && reconciling) {
-    if (provInfo?.sessions_error) sessionHint = t("colab.supply_sess_err", {err: String(provInfo.sessions_error).slice(0, 100)});
+    if (provInfo?.sessions_error) {
+      const cleanErr = colabFriendlyErr(String(provInfo.sessions_error).slice(0, 100), "");
+      sessionHint = t("colab.supply_sess_err", {err: cleanErr});
+    }
     else if (provInfo?.sessions_ambiguous) sessionHint = unnamed
       ? t("colab.supply_sess_ambig_unnamed")
       : t("colab.supply_sess_ambig");
@@ -1267,13 +1270,6 @@ function colabGrabActions(task, ctx) {
       enabled: !busy, disabled: busy, reason: "",
     });
   }
-  if (st === "needs_reconcile" || st === "submitting" || (st === "paused" && sent)) {
-    list.push({
-      id: "reconcile", cardAct: "grab-reconcile", drawerAct: "reconcile",
-      label: t("colab.gact_reconcile"), cls: "btn mini-btn pri", confirm: false, danger: false, impact: "",
-      enabled: !busy, disabled: busy, reason: "",
-    });
-  }
   if (!COLAB_GRAB_TERM.has(st) && st !== "paused" && !COLAB_GRAB_NOCANCEL.has(st) && !sent) {
     list.push({
       id: "pause", cardAct: "grab-pause", drawerAct: "pause",
@@ -1440,7 +1436,7 @@ function colabGrabNextInfo(gp, now, pool = null) {
   const hasReconcileBlock = !!gp.has_reconcile_block || tasks.some(t => t && t.status === "needs_reconcile");
   if (hasReconcileBlock) {
     if (_colabHasReconcileAttention(gp, tasks)) {
-      return {targetAt: null, label: t("colab.gnext_reconcile_lbl"), text: t("colab.gnext_reconcile_txt"), kind: "reconcile"};
+      return {targetAt: null, label: t("colab.grab_st_reconcile_lbl"), text: t("colab.gnext_reconcile_txt"), kind: "reconcile"};
     }
     return {targetAt: null, label: t("colab.supply_reconciling_badge"), text: t("colab.gnext_reconciling_txt"), kind: "reconciling"};
   }
@@ -1690,8 +1686,14 @@ function colabGrabAttTitle(att) {
   if (att.paused_only) return t("colab.gp_att_paused");
   return att.title || "";
 }
+/** @param {string} s */
+function _colabEscapeRe(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /**
  * 将后端错误消息温和包装为面向用户的中文表达，避免透出底层实现词与裸 HTTP 状态码。
+ * 兼容旧日志/已落盘记录中的历史短语归一化（如「网络瞬态抖动 · 503」「分配回执异常」等）。
  * @param {any} raw
  * @param {string} [fallback]
  * @returns {string}
@@ -1700,7 +1702,24 @@ function colabFriendlyErr(raw, fallback = t("colab.err_fallback")) {
   const s = String(raw || "").trim();
   if (!s) return fallback;
   const zh = key => t(key, undefined, {lang: "zh-CN"});
+  const legacyAlloc = _colabEscapeRe(zh("colab.err_src_alloc_receipt"));
+  const legacyRecSess = _colabEscapeRe(zh("colab.err_src_reconciling_sess"));
+  const legacyTr = `(?:${_colabEscapeRe(zh("colab.err_src_legacy_transient"))}|${_colabEscapeRe(zh("colab.err_src_transient"))})`;
+  const unwrapAlloc = (_, inner) => {
+    const why = String(inner || "").trim();
+    return why ? t("colab.err_word_checking_join", {reason: why}) : t("colab.err_word_no_start_res");
+  };
   let out = s
+    .replaceAll(zh("colab.err_src_provider_stopped_partial"), t("colab.err_word_stopped_partial"))
+    .replaceAll(zh("colab.err_src_provider_stopped"), t("colab.err_word_stopped"))
+    .replaceAll(zh("colab.err_src_submit_receipt_to"), t("colab.err_word_start_timeout_chk"))
+    .replaceAll(zh("colab.err_src_wait_receipt_to"), t("colab.err_word_start_timeout_chk"))
+    .replace(new RegExp(`${legacyAlloc}\uFF08([\\s\\S]*?)\uFF09[\uFF0C,]?\\s*${legacyRecSess}`), unwrapAlloc)
+    .replace(new RegExp(`${legacyAlloc}\\(([^()]*)\\)[\uFF0C,]?\\s*${legacyRecSess}`), unwrapAlloc)
+    .replace(new RegExp(`${legacyTr}((?: · [A-Za-z0-9_]+)*?) · (503|500|502|504)(?=$|[^0-9A-Za-z._-])`), (_, mid, code) =>
+      (code === "503" ? t("colab.err_src_unavail_503") : t("colab.err_src_svc_err", {code})) + mid
+    )
+    .replaceAll(zh("colab.err_src_legacy_transient"), t("colab.err_src_transient"))
     .replace(/\bprovider\b/gi, t("colab.err_word_provider"))
     .replace(/\bseqlock\b/gi, t("colab.err_word_seqlock"))
     .replace(/\battempt(_id)?\b/gi, t("colab.err_word_attempt"))
@@ -1714,11 +1733,21 @@ function colabFriendlyErr(raw, fallback = t("colab.err_fallback")) {
     .replaceAll(zh("colab.err_src_full"), t("colab.err_word_full"))
     .replaceAll(zh("colab.err_src_backoff"), t("colab.err_word_backoff"));
   if (langResolved() === "en") {
+    if (out === zh("colab.err_word_stopped")) return t("colab.err_word_stopped");
+    const [svcPre, svcSfx] = zh("colab.err_src_svc_err").split("{code}");
+    if (svcPre && svcSfx !== undefined) {
+      out = out.replace(new RegExp(`${_colabEscapeRe(svcPre)}(\\d{3})${_colabEscapeRe(svcSfx)}`, "g"), (_, code) =>
+        t("colab.err_src_svc_err", {code})
+      );
+    }
     const [nthPre, nthSfx] = zh("colab.err_word_tier_nth").split("{n}");
     if (nthPre && nthSfx) {
       out = out.replace(new RegExp(`${nthPre.trim()}\\s*(\\d+)\\s*${nthSfx.trim()}`, "g"), (_, n) => t("colab.err_word_tier_nth", {n}));
     }
     for (const k of [
+      "err_src_unavail_503", "err_src_transient",
+      "err_word_stopped_partial", "err_word_start_timeout_chk", "err_word_no_start_res",
+      "err_word_checking_started", "err_word_apply_timeout",
       "err_word_no_elig_all_p", "err_word_no_elig_all", "err_word_no_elig_one",
       "err_word_skipped_next", "err_word_wait_cool", "err_word_manual_paused",
       "err_word_att_frozen", "err_word_att_paused", "err_word_att_default",
@@ -5530,10 +5559,10 @@ function colabGrabProgressSec(p, now) {
       : (inRateLimit ? t("colab.gp_title_rl") : t("colab.gp_title_default"))
   );
   const badgeCls = att?.tripped || gp.lease_frozen || gp.has_reconcile_attention || hasTaskAtt
-    ? "b-bad" : (inRateLimit || hasSessionCap ? "b-warn" : "b-acc");
+    ? "b-bad" : (inRateLimit || hasSessionCap ? "b-warn" : (gp.has_reconcile_block ? "b-mute" : "b-acc"));
   const badgeTxt = gp.lease_frozen ? t("colab.supply_lease_frozen_lbl")
     : att?.tripped ? t("colab.gp_badge_recover")
-    : (gp.has_reconcile_attention || att?.needs_reconcile) ? t("colab.gnext_reconcile_lbl")
+    : (gp.has_reconcile_attention || att?.needs_reconcile) ? t("colab.grab_st_reconcile_lbl")
     : gp.has_reconcile_block ? t("colab.supply_reconciling_badge")
     : inRateLimit ? t("colab.cd_lbl_rl")
     : (hasSessionCap ? t("colab.grab_rsn_session_cap") : t("colab.gp_badge_active", {n: gp.tasks.length || 1}));
@@ -8328,7 +8357,7 @@ async function colabPoolAct(act, d = {}) {
             : apiSub === "pause" ? t("colab.msg_grab_paused")
             : apiSub === "resume" ? t("colab.msg_grab_resumed")
             : apiSub === "cancel" ? t("colab.msg_grab_cancelled")
-            : t("colab.msg_grab_reconcile"));
+            : t("colab.msg_grab_updated"));
         }
       } finally {
         COLAB_GRAB_BUSY[pid] = false;

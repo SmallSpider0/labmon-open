@@ -2053,16 +2053,16 @@ def _can_confirm_release(
             drained = bool(rec.get("drained"))
             if not drained and not force_undrained:
                 return False, ""
-            return True, "供给侧已确认停止实例" if drained else "供给侧已确认停止实例（增量历史未完全排空）"
+            return True, "已停止" if drained else "已停止（部分日志未完全同步）"
         if st in ("online", "down"):
-            return True, "供给侧已确认停止实例"
+            return True, "已停止"
         return False, ""
     if not rec.get("managed_release") or st != "releasing":
         return False, ""
     drained = bool(rec.get("drained"))
     if not drained and not force_undrained:
         return False, ""
-    return True, "供给侧已确认停止实例" if drained else "供给侧已确认停止实例（增量历史未完全排空）"
+    return True, "已停止" if drained else "已停止（部分日志未完全同步）"
 
 
 def _confirm_release_unlocked(hid: str, rec: dict, *, reason: str, t: float) -> None:

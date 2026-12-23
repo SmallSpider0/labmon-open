@@ -276,7 +276,7 @@ worker 启动、失败用量和重启接管共用尝试编号，带编号的用�
 | `error_kind=session_cap`，可带 412 | 账号并发会话已满，`last_reason=session_cap`。以已占槽数 k（排除在途申请）记录探测值，不冷却型号。暂停超额申请，撤销未领取指令并保留排队任务，已投递的等待回执或对账。k 为 0 时暂停新申请 60 秒，保留正数签租上限 |
 | `error_kind=capacity` 或未明确会话上限的 412（含并列用量或容量限制的通用提示） | `last_reason=capacity_412`。仅该型号与高内存组合默认冷却 30 秒，立即顺延下一合法档位，全冷却时等最早解冷 |
 | `error_kind=limited` 或 429 | `last_reason=limited_429`。全池按 60 至 900 秒带抖动指数退避，见 `rate_limit_until`。与档位冷却一样不修改探测值 |
-| `error_kind=timeout` / `transient` | `colab new` 默认注入 `COLAB_CLI_ASSIGN_RETRIES=0` 与 `COLAB_CLI_REQUEST_TIMEOUT=60`（不覆盖显式环境变量），关闭 CLI 内置盲重试并把单次读超时压在 90 秒强杀墙内，诊断区分「申请超时」与「网络瞬态抖动」；先进入 `needs_reconcile` 只读对账。供给侧在线且未冻结、60 秒宽限窗（`GRAB_RECONCILE_ATTENTION_GRACE_S`）内不触发 `grab_attention` 与红框警告，仅显示「核对会话中」，常规进入与未开卡自动恢复不刷 `events`（保留回执丢失、提交超时、发现已开会话、滞留满 60 秒去重告警与熔断日志）；遇 HTTP `503` 单次对账确认未开出会话即写入 `tier_cool` 暂避 30 秒（`GRAB_503_COOL_S`），其余超时/瞬态失败连续 2 次触发 90 秒（`GRAB_TRANSIENT_TIER_COOL_S`）；多档顺延下一可用档位，单档对齐 `next_check_at` 后重试 |
+| `error_kind=timeout` / `transient` | `colab new` 默认注入 `COLAB_CLI_ASSIGN_RETRIES=0` 与 `COLAB_CLI_REQUEST_TIMEOUT=60`（不覆盖显式环境变量），关闭 CLI 内置盲重试并把单次读超时压在 90 秒强杀墙内，诊断区分「申请超时」「Colab 暂不可用 (503)」「Colab 服务异常 (<码>)」与「连接抖动」；先进入 `needs_reconcile` 只读对账。供给侧在线且未冻结、60 秒宽限窗（`GRAB_RECONCILE_ATTENTION_GRACE_S`）内不触发 `grab_attention` 与红框警告，仅显示中性灰徽章「确认中」，常规进入与未开卡自动恢复不刷 `events`（保留回执丢失、提交超时、发现已开会话、滞留满 60 秒去重告警与熔断日志）；遇 HTTP `503` 单次对账确认未开出会话即写入 `tier_cool` 暂避 30 秒（`GRAB_503_COOL_S`），其余超时/瞬态失败连续 2 次触发 90 秒（`GRAB_TRANSIENT_TIER_COOL_S`）；多档顺延下一可用档位，单档对齐 `next_check_at` 后重试 |
 
 k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超过 k 张、配置允许且没有在途申请，才试探第 k+1 张。试探不提前扩大签租或预估窗口。成功回执或对账确认并发确有增加时上调一张，账号再次拒绝则按当时占用重估，两者都重新计时。型号和限流拒绝沿用各自退避。探测不跨池，重启后延续。旧供给端若只返回通用满卡摘要，需更新池主本机供给端才能识别账号限制。
 
