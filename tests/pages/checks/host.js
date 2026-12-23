@@ -1090,7 +1090,7 @@ module.exports = function register(ctx) {
     has(colabLow, 'class="pool-ws-grid"', "Colab 页应复用 54:46 双栏网格 .pool-ws-grid");
     ok(!colabLow.includes(">主机页</a>"), "Colab 卡片不应再渲染冗余「主机页」按钮");
     const iGrid = colabLow.indexOf("pool-ws-grid");
-    const iInst = colabLow.indexOf("pool-racks-fold");
+    const iInst = colabLow.indexOf("colab-racks-sec");
     const iDrive = colabLow.indexOf("colab-drive-strip");
     ok(iGrid > 0 && iInst > iGrid && iDrive > iInst, `Colab 区块主次顺序应为 双栏态势(${iGrid}) < 在线实例(${iInst}) < Google Drive 摘要(${iDrive})`);
     has(colabLow, 'href="#/disk/drive/', "Colab 卡片底部轻量 Drive 摘要应直达 #/disk/drive");

@@ -9,7 +9,7 @@ const COLAB_SER_PREWARM = {};  // pid -> prewarm timer id
 /** @type {Record<string, {tab: string, range: string, focus: string | null, metric: "cu" | "gpu_h"}>} */
 const COLAB_HIST_UI = {};      // pid -> {tab, range, focus, metric}
 /** @type {Record<string, "live" | "history">} */
-const COLAB_RACKS_TAB = {};    // pid -> 实例折叠区当前视图（"live" | "history"）
+const COLAB_RACKS_TAB = {};    // pid -> 实例区当前视图（"live" | "history"）
 const COLAB_LEDGER_PAGE = 50;
 const COLAB_LEDGER_MAX = 1000;
 /** @type {Record<string, {win: "24h" | "7d" | "30d" | "all", limit: number, data: any | null, busy: boolean, err: string | null, reqId: number, loaded: boolean, snapGen: any, syncErrGen: any}>} */
@@ -2465,8 +2465,6 @@ function colabManualDisplay(s) {
       specTxt,
       badge: t("colab.rack_web_badge"),
       badgeTip: t("colab.rack_web_src_tip"),
-      desc: unavail || t("colab.rack_external_web_desc"),
-      ft: unavail || t("colab.rack_external_web_ft"),
       unavail,
     };
   }
@@ -2481,8 +2479,6 @@ function colabManualDisplay(s) {
     specTxt,
     badge: t("colab.rack_manual_badge"),
     badgeTip: "",
-    desc: unavail || t("colab.rack_external_desc"),
-    ft: unavail || t("colab.rack_external_ft"),
     unavail,
   };
 }
@@ -2536,7 +2532,7 @@ function colabManualAdoptBtnHtml(pid, s, sm) {
 }
 
 /**
- * 在供给端/托管抽屉内渲染紧凑的手工会话列表（为空时返回空串，避免空态噪音）。
+ * 渲染池主卡顶部直达行动条内的紧凑手工会话列表（为空时返回空串，避免空态噪音）。
  * @param {any} src
  * @param {string} pid
  * @param {{blocked?: boolean, title?: string}} sm
@@ -2550,17 +2546,36 @@ function colabManualRowsHtml(src, pid, sm) {
     const badgeAttr = disp.badgeTip ? ` ${tip(disp.badgeTip)}` : "";
     return `<div class="colab-manual-row" data-colab-manual-src="${esc(s.source)}">
       <div class="colab-manual-info">
-        <div class="colab-manual-hd">
-          <b class="colab-manual-nm" title="${esc(disp.tipTitle)}">${esc(disp.title)}</b>
-          <span class="prc-sp num">${esc(disp.specTxt)}</span>
-          <span class="badge b-mute tag-sm"${badgeAttr}>${esc(disp.badge)}</span>
-        </div>
-        <div class="sm mut colab-manual-desc">${esc(disp.desc)}</div>
+        <div class="colab-manual-hd"><span class="badge b-mute tag-sm"${badgeAttr}>${esc(disp.badge)}</span><b class="colab-manual-nm" title="${esc(disp.tipTitle)}">${esc(disp.title)}</b><span class="prc-sp num">${esc(disp.specTxt)}</span></div>
+        ${disp.unavail ? `<div class="sm mut colab-manual-desc">${esc(disp.unavail)}</div>` : ""}
       </div>
       ${btn ? `<div class="colab-manual-act">${btn}</div>` : ""}
     </div>`;
   }).join("");
   return `<div class="colab-manual-list" data-colab-manual-list="1">${rows}</div>`;
+}
+
+/**
+ * 池主卡顶部「待收编手工实例」直达行动条（全站唯一展示入口；仅存在未收编网页/CLI 会话时渲染，平时 0 高度）。
+ * @param {any} p
+ * @param {number} [now]
+ */
+function colabManualAdoptBanner(p, now = (D?.generated || Date.now() / 1000)) {
+  const list = colabManualSessions(p);
+  if (!list.length) return "";
+  const sm = colabSupplyMeta(p, now);
+  const adoptableN = list.filter(s => s.adoptable).length;
+  const rowsHtml = colabManualRowsHtml(p, p.pool_id, sm);
+  const subCnt = adoptableN < list.length
+    ? `<span class="sm mut num">${esc(t("colab.rack_sum_adopt", {n: adoptableN}))}</span>`
+    : "";
+  return `<div class="colab-manual-banner" data-colab-manual-banner="${esc(p.pool_id)}">
+    <div class="colab-manual-banner-hd">
+      <b>${esc(t("colab.manual_adopt_bar_title", {n: list.length}))}</b>
+      ${subCnt}
+    </div>
+    ${rowsHtml}
+  </div>`;
 }
 
 /**
@@ -3097,7 +3112,8 @@ function colabEndedListHtml(endedEntries, now) {
 }
 
 /**
- * Colab 池底部第 2 块：复用 .pool-racks-fold + .pracks 机架卡展示在线实例与可收编手工会话，并支持切换查看本池近期历史实例。
+ * Colab 池底部第 2 块：常驻展开的「Colab 实例」区，复用 .pracks 机架卡展示已纳管在线实例，并支持切换查看本池近期历史实例。
+ * 未收编手工会话由池主卡顶部直达行动条 colabManualAdoptBanner 承载，此处不重复渲染。
  * @param {any} p
  * @param {Array<{host: any, wc: any, id: string}>} liveEntries
  * @param {number} now
@@ -3321,18 +3337,6 @@ function colabRacksSec(p, liveEntries, now) {
       <div class="prc-ft"><span class="prc-ft-l sm mut" title="${esc(ftLeftTxt)}">${esc(ftLeftTxt)}</span>${ftActs ? `<span class="prc-acts">${ftActs}</span>` : ""}</div>
     </div>`);
   }
-  const sm = colabSupplyMeta(p, now);
-  const manualList = colabManualSessions(p);
-  for (const s of manualList) {
-    const disp = colabManualDisplay(s);
-    const adoptBtn = colabManualAdoptBtnHtml(p.pool_id, s, sm);
-    const badgeAttr = disp.badgeTip ? ` ${tip(disp.badgeTip)}` : "";
-    cards.push(`<div class="prc" data-colab-manual-src="${esc(s.source)}">
-      <div class="prc-hd"><span class="prc-title"><span class="cdot" style="background:var(--muted)"></span><b class="prc-nm" title="${esc(disp.tipTitle)}">${esc(disp.title)}</b></span><span class="prc-meta"><span class="prc-sp num">${esc(disp.specTxt)}</span><span class="badge b-mute tag-sm"${badgeAttr}>${esc(disp.badge)}</span></span></div>
-      <div class="pslots c2"><div class="pslot ext"><div class="ps-top"><span class="ps-id num">#1</span><span class="ps-nm">${esc(t("colab.rack_external_lbl"))}</span></div><div class="ps-hsub sm mut">${esc(disp.desc)}</div></div></div>
-      <div class="prc-ft"><span class="prc-ft-l sm mut" title="${esc(disp.ft)}">${esc(disp.ft)}</span><span class="prc-acts">${adoptBtn}</span></div>
-    </div>`);
-  }
   const endedEntries = colabPoolEndedEntries(p);
   const hasEnded = endedEntries.length > 0;
   const activeTab = !hasEnded ? "live" : (COLAB_RACKS_TAB[p.pool_id] || (cards.length > 0 ? "live" : "history"));
@@ -3342,36 +3346,20 @@ function colabRacksSec(p, liveEntries, now) {
         <button type="button" role="tab" class="${activeTab === "history" ? "on" : ""}" aria-selected="${activeTab === "history"}" data-cp-act="racks-tab" data-cpid="${esc(p.pool_id)}" data-tab="history">${esc(t("colab.rack_tab_history", {n: endedEntries.length}))}</button>
       </div>`
     : "";
-  const fKey = `colab-racks:${p.pool_id}`;
-  const savedFold = ST.get("cardOpen", {})[fKey];
-  const isOpen = savedFold !== undefined ? !!savedFold : (cards.length > 0 || hasEnded);
   const liveBody = cards.length
     ? `<div class="pracks">${cards.join("")}</div>`
     : `<div class="empty">${t("colab.rack_empty_live", {pid: `<code>${esc(p.pool_id)}</code>`})}</div>`;
   const body = activeTab === "history" ? colabEndedListHtml(endedEntries, now) : liveBody;
-  const manualN = manualList.length;
-  const adoptableN = manualList.filter(s => s.adoptable).length;
-  const manualSum = manualN
-    ? (adoptableN === manualN
-      ? t("colab.rack_sum_adopt", {n: adoptableN})
-      : adoptableN > 0
-        ? t("colab.rack_sum_manual_adopt", {total: manualN, n: adoptableN})
-        : t("colab.rack_sum_manual", {n: manualN}))
-    : "";
-  const sumParts = hasEnded
-    ? (manualSum ? [manualSum] : [])
-    : [t("colab.rack_sum_live", {n: liveEntries.length}), ...(manualSum ? [manualSum] : [])];
-  const sumMeta = sumParts.length ? `<span class="sm mut num">${esc(sumParts.join(" · "))}</span>` : "";
-  return poolFoldSec({
-    cls: "colab-racks-fold",
-    attrs: ` data-cfold="${esc(fKey)}"`,
-    open: isOpen,
-    title: t("colab.rack_title"),
-    metaHtml: `${helpTip("colab_instances")}${sumMeta}`,
-    rightHtml: tabSeg,
-    hintText: hasEnded ? "" : t("member.sh_toggle_fold"),
-    bodyHtml: body,
-  });
+  const sumMeta = hasEnded
+    ? ""
+    : `<span class="sm mut num">${esc(t("colab.rack_sum_live", {n: liveEntries.length}))}</span>`;
+  return `<section class="colab-racks-sec" data-colab-racks="${esc(p.pool_id)}">
+    <div class="colab-racks-hd">
+      <span class="colab-racks-hd-l"><b>${esc(t("colab.rack_title"))}</b>${helpTip("colab_instances")}${sumMeta}</span>
+      ${tabSeg}
+    </div>
+    <div class="colab-racks-body">${body}</div>
+  </section>`;
 }
 
 /** @param {string} stage */
@@ -6206,6 +6194,9 @@ function colabPoolCard(p, hostsById, now) {
   }
   const subHtml = `<div class="pool-top-sub colab-pool-sub sm mut">${subParts.join(" · ")}</div>`;
 
+  // 待收编手工实例（网页 / CLI）置顶直达行动条（无手工会话时不渲染）
+  const manualBannerHtml = colabManualAdoptBanner(p, now);
+
   // 供给健康 / 离线冻结 / 结果抢救高优横幅，以及池主旧版供给端黄色操作横幅（绝不被新手清单吞掉）
   const supplyBannerHtml = colabSupplyBanner(p, now, {surface: "card"});
   const upgradeBannerHtml = p.is_owner ? colabProviderUpgradeBanner(p, driveSetup) : "";
@@ -6236,6 +6227,7 @@ function colabPoolCard(p, hostsById, now) {
       ${subHtml}
       ${slimBarHtml}
     </div>
+    ${manualBannerHtml}
     ${supplyBannerHtml}
     ${upgradeBannerHtml}
     ${driveStripHtml}
@@ -7255,11 +7247,6 @@ function colabEditDrawer(pid, section = "") {
     </div>`;
   })() : "";
   const provDiag = colabProviderDiagHtml(st.hostView?.provider || p?.provider_info, st.hostView?.grab || null, now, isOwner);
-  const provManualSrc = colabManualSourceOf(st.hostView, p);
-  const provManualRows = isOwner ? colabManualRowsHtml(provManualSrc, pid, provMeta) : "";
-  const provManualHtml = provManualRows
-    ? `<div class="colab-manual-sub" data-colab-manual-sec="1"><div class="colab-manual-sub-hd sm"><b>${esc(t("colab.manual_sec_title"))}</b></div>${provManualRows}</div>`
-    : "";
   const provSec = isOwner ? `<section class="card" data-colab-prov-sec="1"><div class="chd wrap"><b>${esc(t("colab.ed_prov_title"))}</b>${helpTip("colab_guard")}<span class="badge ${provBadgeCls}">${esc(provMeta.label)}</span>${provDriveMeta.known ? `<span class="badge b-${provDriveMeta.level} tag-sm">${esc(provDriveMeta.badge)}</span>` : ""}</div>
     <div class="sm mut">${esc(t("colab.ed_prov_desc"))}</div>
     ${provDiag}
@@ -7267,7 +7254,6 @@ function colabEditDrawer(pid, section = "") {
     ${provMeta.sessionHint ? `<div class="sm mut">${esc(provMeta.sessionHint)}</div>` : ""}
     ${provMeta.upgradeHint ? `<div class="rn-state sm colab-supply-hint">${esc(provMeta.upgradeHint)}</div>` : ""}
     ${colabCliVersionStrip(provPool)}
-    ${provManualHtml}
     <div style="margin-top:8px">${aiPromptBox({
       prompt: ownerAiPrompt,
       copyLabel: t("colab.ed_prov_copy_ai"),
@@ -8356,13 +8342,9 @@ function colabGrabDrawer(pid) {
   const grabProvSec = grabProvDiag
     ? `<section class="card"><div class="chd wrap"><b>${esc(t("colab.gd_prov_title"))}</b></div>${grabProvDiag}</section>`
     : "";
-  const grabManualRows = colabManualRowsHtml(colabManualSourceOf(d, pSnap), pid, drawerSupply);
-  const grabManualSec = grabManualRows
-    ? `<section class="card" data-colab-manual-sec="1"><div class="chd wrap"><b>${esc(t("colab.manual_sec_title"))}</b></div>${grabManualRows}</section>`
-    : "";
   if (LIVE) setTimeout(colabGrabClockSync, 0);
   return dHead(`<span class="fav">${icon("zap")}</span>`, esc(t("colab.gd_title", {pid})), esc(t("colab.gd_subtitle")), "", helpTip("colab_queue_grab"))
-    + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${st.note ? `<div class="rn-state">${esc(st.note)}</div>` : ""}${supplyBanner}${frozenBar}${grabProvSec}${grabManualSec}${cfgSec}<section class="card"><div class="chd"><b>${esc(t("colab.gd_tasks_title"))}</b></div>${rows}</section><section class="card"><div class="chd"><b>${esc(t("colab.gd_hist_title"))}</b></div><div class="colab-grab-hist">${histHtml}</div></section></div>`
+    + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${st.note ? `<div class="rn-state">${esc(st.note)}</div>` : ""}${supplyBanner}${frozenBar}${grabProvSec}${cfgSec}<section class="card"><div class="chd"><b>${esc(t("colab.gd_tasks_title"))}</b></div>${rows}</section><section class="card"><div class="chd"><b>${esc(t("colab.gd_hist_title"))}</b></div><div class="colab-grab-hist">${histHtml}</div></section></div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
 }
 
@@ -8408,12 +8390,6 @@ async function colabPoolAct(act, d = {}) {
   if (act === "racks-tab" && d.cpid) {
     const pid = String(d.cpid);
     COLAB_RACKS_TAB[pid] = d.tab === "history" ? "history" : "live";
-    const f = ST.get("cardOpen", {});
-    const fKey = `colab-racks:${pid}`;
-    if (f[fKey] === false) {
-      f[fKey] = true;
-      ST.set("cardOpen", f);
-    }
     render(false);
     return;
   }
