@@ -853,6 +853,20 @@ class ColabPoolCapsScopeAndHttpTest(MediumTest):
 
 
 class ColabPoolSmallUnitTest(SmallTest):
+    def test_launch_followup_replay_and_cap(self):
+        from labmon.colab_pool.provider import launch_followup
+        identity = dict(session_name="demo", instance_id="vm")
+        cmd = dict(op="launch_worker", op_id="first", payload=identity)
+        ack = dict(identity, error_kind="probe_error", retryable=True)
+        first = launch_followup(cmd, ack, T0)
+        self.assertEqual(first["retry_at"], T0+5)
+        self.assertIs(launch_followup(first, ack, T0+1), first)
+        self.assertIs(launch_followup(cmd, dict(ack, instance_id="wrong"), T0), cmd)
+        second = launch_followup(first, dict(ack, launch_retry=1), T0+6)
+        self.assertIsNone(launch_followup(second, dict(ack, launch_retry=2), T0+12))
+        probe = launch_followup(second, dict(ack, launch_retry=2, retryable=False), T0+12)
+        self.assertTrue(probe["payload"]["probe_only"])
+
     def test_accel_specs_drive_host_and_history(self):
         from labmon import colab_host
         specs = CLP.model.COLAB_ACCEL_SPECS
@@ -1264,6 +1278,25 @@ class ColabPoolRecheckRegressionTest(MediumTest):
 
     def setUp(self) -> None:
         _seed_accounts_and_projects(self)
+
+    def test_redelivery_refreshes_batch_after_restart(self):
+        pid = "colab:alice"
+        CLP.ensure_pool("alice", t=T0)
+        for gen in (2, 3):
+            AG.provider_enqueue(pid, "ping", {}, op_id=str(gen), control_gen=gen, t=T0)
+        first = AG.provider_poll(pid, timeout=0, t=T0)["commands"]
+        self.assertEqual([cmd["control_gen"] for cmd in first], [2, 3])
+        AG.provider_ack(pid, dict(op="ping", op_id="3", ok=True), provider_id="p1", t=T0+1)
+        AG._PROV_HUBS.clear()
+        AG.provider_enqueue(pid, "ping", {}, op_id="4", control_gen=4, t=T0+2)
+        batch = AG.provider_poll(pid, timeout=0, redeliver_s=30, t=T0+31)["commands"]
+        self.assertEqual([cmd["op_id"] for cmd in batch], ["2", "4"])
+        low, high = [cmd["control_gen"] for cmd in batch]
+        self.assertGreater(low, 3)
+        self.assertGreater(high, low)
+        saved = load_json(AG._provider_outbox_file(pid), {})
+        self.assertEqual(saved["max_delivered_gen"], high)
+        self.assertEqual(saved["items"]["2"]["control_gen"], low)
 
     def test_p1_1_3_remove_user_no_deadlock_and_single_lock_stop(self) -> None:
         from labmon import util as UT

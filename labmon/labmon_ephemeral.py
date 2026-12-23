@@ -2522,6 +2522,15 @@ def guard_status(args):
     import runpy
     script = _guard_script(args["instance_id"])
     root = Path(script).parent
+    if args.get("probe_launch"):
+        # 看门狗先原子发布状态，再启进程。只认明确缺失，权限、损坏或残留进程锁均不能证明未启动。
+        try:
+            (root / "guard.json").stat()
+        except FileNotFoundError:
+            try:
+                (root / "guard.pid").stat()
+            except FileNotFoundError:
+                return {"guard_missing": True, "instance_id": args["instance_id"], "vm_launch_op_id": args["vm_launch_op_id"]}
     module = runpy.run_path(script)
     state = module["read_guard_state"](root)
     if state.get("vm_launch_op_id") != args.get("vm_launch_op_id"):

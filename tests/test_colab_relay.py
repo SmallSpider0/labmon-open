@@ -90,6 +90,35 @@ def _spawn_until_eof(tc: unittest.TestCase) -> subprocess.Popen:
     return proc
 
 
+class TestLaunchProbe(MediumTest):
+    def test_launch_error_stage_and_secrets(self):
+        secret = "synthetic-secret"
+        for stage, replies, before in (
+                ("upload", [(-1, secret, "timeout")], True),
+                ("upload", [subprocess.TimeoutExpired(secret, 1)], True),
+                ("exec", [(0, "", ""), (7, secret, "timeout")], False),
+                ("结果标记", [(0, "", ""), (0, secret, "")], False)):
+            with self.subTest(stage=stage), mock.patch.object(CR.CC, "colab", side_effect=[*replies, (0, "", "")]) as call:
+                with self.assertRaises(CR.ProbeError) as ctx:
+                    CR.exec_source_with_env(mock.Mock(), "colab", lambda _: "pass",
+                                            env={"LABMON_AGENT_TOKEN": secret}, entry="launch_detached")
+                self.assertEqual(ctx.exception.before_exec, before)
+                self.assertIn(stage, str(ctx.exception))
+                self.assertNotIn(secret, str(ctx.exception))
+                self.assertLessEqual(call.call_args_list[0].args[2], 20)
+                self.assertIn("os.unlink", call.call_args.args[3])
+
+    def test_guard_absent_is_explicit_only_for_launch_probe(self):
+        with tempfile.TemporaryDirectory() as temp:
+            script = Path(temp) / "missing" / "guard.py"
+            args = dict(instance_id="vm", vm_launch_op_id="launch")
+            with mock.patch.object(LE, "_guard_script", return_value=str(script)):
+                self.assertEqual(LE.guard_status(dict(args, probe_launch=True)), dict(args, guard_missing=True))
+                self.assertFalse(script.parent.exists())
+                with self.assertRaises(FileNotFoundError):
+                    LE.guard_status(args)
+
+
 class TestRemoteSourceReuse(LargeTest):
     def test_remote_source_is_labmon_ephemeral_code_not_a_copy(self):
         """远端只送 labmon_ephemeral 现成函数（按引用自动收齐）；colab_relay 里不再有采样、/proc、信号的平行实现。"""

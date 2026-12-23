@@ -29,7 +29,7 @@ from .model import (
     job_resource_hints, card_slots, detach_stopped_slots, remove_cleaned_slot, project_vm_identity, slot_items, slot_resources, _save_grab_in_tx, INFLIGHT_GRAB_STATES, ColabPoolError, effective_cap, DEFAULT_MAX_CONCURRENT, KILL_STAGE_LABELS, USER_ID_RE, _ACCEL_CANON,
     _blank_colab_grab, _has_provider_baseline, _json_dumps, _json_loads_dict, _launching_job_ids,
     _launching_queue_counts, _mapping_or_empty, _merge_provider_baseline, _norm_colab_grab,
-    _provider_sample_baseline, _provider_row, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
+    _provider_sample_baseline, _provider_row, _queue_cancel_in_tx, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
     colab_pool_owner, is_colab_pool_id, is_managed_session_name, is_pool_owned_session,
 )
 from .schedule import estimate_job, _job_matches_card, _rank_and_forecast, _Forecast
@@ -1710,7 +1710,9 @@ def _enter_releasing_in_tx(
     card["next_stop_retry_at"] = round(now + 60.0, 3)
     card.pop("pending_job", None)
     card.pop("launch_deadline", None)
-    card.pop("launch_op_id", None)
+    launch_op = card.pop("launch_op_id", None)
+    if launch_op:
+        _queue_cancel_in_tx(grab, launch_op)
     card.pop("process_started", None)
     grab["control_gen"] = int(grab.get("control_gen") or 0) + 1
     _queue_outbox_in_tx(
