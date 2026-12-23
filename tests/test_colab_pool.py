@@ -903,6 +903,21 @@ class ColabPoolSmallUnitTest(SmallTest):
         self.assertIsNone(CLP.grab._select_next_colab_tier(targets, grab, 75)[1])
         self.assertEqual(CLP.grab._select_next_colab_tier(targets, grab, 80)[1], targets[1])
 
+    def test_invalid_high_mem_failures_do_not_block_standard_targets(self):
+        targets = CLP.normalize_colab_targets(["G4", "H100"])
+        for suffix in (":hm", "-hm"):
+            with self.subTest(suffix=suffix):
+                old = ["G4" + suffix, "H100" + suffix]
+                grab = CLP.model._norm_colab_grab({
+                    "ineligible_tiers": {k: {"reason": "400"} for k in [*old, "G4:std", "v5e1:hm"]},
+                    "tier_cool": {old[0]: 100, old[1]: 100, "G4:std": 80, "v5e1:hm": 90},
+                    "tier_transient_streak": {old[0]: 3, old[1]: 3, "G4:std": 1, "v5e1:hm": 2},
+                })
+                self.assertEqual(CLP.grab._select_next_colab_tier(targets, grab, 75), (2, targets[1], None))
+                self.assertEqual(grab["ineligible_tiers"], {"G4:std": {"reason": "400"}, "v5e1:std": {"reason": "400"}})
+                self.assertEqual(grab["tier_cool"], {"G4:std": 80, "v5e1:std": 90})
+                self.assertEqual(grab["tier_transient_streak"], {"G4:std": 1, "v5e1:std": 2})
+
     def test_id_parsing_and_drive_summary_validation(self) -> None:
         self.assertEqual(CLP.colab_pool_id("Alice"), "colab:alice")
         self.assertTrue(CLP.is_colab_pool_id("colab:alice"))

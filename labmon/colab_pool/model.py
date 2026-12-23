@@ -879,7 +879,10 @@ _FIXED_TIER_ALIASES = {
     for acc in VALID_COLAB_ACCELS if acc.upper() in SINGLE_SHAPE_ACCELS
     for suffix in (":hm", "-hm")
 }
-_FIXED_TIER_KEYS = {old: colab_tier_key({"accel": acc}) for old, acc in _FIXED_TIER_ALIASES.items()}
+_FIXED_TIER_KEYS = {
+    old: None if acc in ("G4", "H100") else colab_tier_key({"accel": acc})
+    for old, acc in _FIXED_TIER_ALIASES.items()
+}
 _TARGET_ACCEL_CANON = {**_ACCEL_CANON, **{old.lower(): acc for old, acc in _FIXED_TIER_ALIASES.items()}}
 
 
@@ -1104,8 +1107,12 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
         if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0 and str(k).strip()
     } if isinstance(raw_tts, Mapping) else {}
     st["ineligible_tiers"] = dict(raw.get("ineligible_tiers") or {}) if isinstance(raw.get("ineligible_tiers"), Mapping) else {}
-    # 旧固定档的冷却、瞬态计数和资格限制仍有效。各池写回新键且旧申请全部结案后可删。
+    # G4、H100 旧版误传 --high-mem，失败记录不能用于标准档。各池写回新键且旧申请全部结案后可删。
     for old, key in _FIXED_TIER_KEYS.items():
+        if key is None:
+            for field in ("tier_cool", "ineligible_tiers", "tier_transient_streak"):
+                st[field].pop(old, None)
+            continue
         until = st["tier_cool"].pop(old, None)
         if isinstance(until, (int, float)):
             st["tier_cool"][key] = max(until, st["tier_cool"].get(key, 0))
