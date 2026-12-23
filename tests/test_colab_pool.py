@@ -853,6 +853,20 @@ class ColabPoolCapsScopeAndHttpTest(MediumTest):
 
 
 class ColabPoolSmallUnitTest(SmallTest):
+    def test_launch_followup_replay_and_cap(self):
+        from labmon.colab_pool.provider import launch_followup
+        identity = dict(session_name="demo", instance_id="vm")
+        cmd = dict(op="launch_worker", op_id="first", payload=identity)
+        ack = dict(identity, error_kind="probe_error", retryable=True)
+        first = launch_followup(cmd, ack, T0)
+        self.assertEqual(first["retry_at"], T0+5)
+        self.assertIs(launch_followup(first, ack, T0+1), first)
+        self.assertIs(launch_followup(cmd, dict(ack, instance_id="wrong"), T0), cmd)
+        second = launch_followup(first, dict(ack, launch_retry=1), T0+6)
+        self.assertIsNone(launch_followup(second, dict(ack, launch_retry=2), T0+12))
+        probe = launch_followup(second, dict(ack, launch_retry=2, retryable=False), T0+12)
+        self.assertTrue(probe["payload"]["probe_only"])
+
     def test_accel_specs_drive_host_and_history(self):
         from labmon import colab_host
         specs = CLP.model.COLAB_ACCEL_SPECS

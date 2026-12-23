@@ -453,6 +453,39 @@ def _provider_admitted(conn, pid, now, ps, user, defer, *, card=None):
     return False
 
 
+LAUNCH_RETRY_LIMIT = 2
+LAUNCH_BACKOFF_S = 5
+
+
+def launch_action(body):
+    """只有执行前失败或明确丢失可重启。只读复核不消耗启动次数。"""
+    if body.get("ok") or body.get("error_kind") not in ("probe_error", "lost"):
+        return None
+    if body.get("retryable") is True:
+        count = body.get("launch_retry", 0)
+        return "launch_retry" if type(count) is int and 0 <= count < LAUNCH_RETRY_LIMIT else None
+    return "probe_retry" if body.get("error_kind") == "probe_error" else None
+
+
+def launch_followup(cmd, body, now):
+    """原编号留在持久发件箱。旧轮次回执不撤单、不消耗重试次数。"""
+    payload = cmd["payload"]
+    count = payload.get("launch_retry", 0)
+    if (any(body.get(k) and body[k] != payload.get(k) for k in ("session_name", "instance_id"))
+            or body.get("launch_retry", 0) != count):
+        return cmd
+    action = launch_action(body)
+    if not action:
+        return None
+    retry = action == "launch_retry"
+    if retry and not all(body.get(k) for k in ("session_name", "instance_id")):
+        return cmd
+    updated = dict(cmd, retry_at=now + LAUNCH_BACKOFF_S,
+                   payload=dict(payload, probe_only=not retry, launch_retry=count + int(retry)))
+    updated.pop("picked_at", None)
+    return updated
+
+
 def _launch_admitted(pid, oid, sname, iid, now, defer, *, claim=False):
     """冷启签发前与返回前复核预约，未执行的禁用实例走两阶段释放。"""
     with DB.colab_write_tx("复核 Colab 启动预约") as conn:
@@ -566,6 +599,13 @@ def materialize_provider_command(
     if not is_pool_owned_session(sname, grab, pool_id=pid) or (iid and str(card.get("instance_id") or "") != iid):
         return None
 
+    deadline = float(card.get("launch_deadline") or 0)
+    if deadline and now >= deadline:
+        return None
+    if payload.get("probe_only"):
+        return out
+    if deadline:
+        payload["launch_budget_s"] = deadline - now
     if not _launch_admitted(pid, oid, sname, iid, now, defer_frozen):
         return None
     if card.get("sync_mode") == "auto" and not _can_start_prepared(pid, card):

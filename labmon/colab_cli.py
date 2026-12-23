@@ -695,7 +695,15 @@ def failure_summary(detail: str, kind: str = "", *, command: str = "", http_code
             "lost": "未找到在途操作结果", "config": "启动参数不完整",
             "forbidden": "操作未获授权", "probe_error": "远端进程探测失败", "ambiguous": "存在未命名会话，无法确认释卡",
         }.get(kind) or diagnostic(clean)
-    for reason in ("仍存在于活跃列表中", "远端输出缺少结果标记", "远端输出不完整", "远端 JSON 解析失败",
+    if kind == "probe_error":
+        # 回执可能重放，只从固定词表重建阶段和原因，永不拼接异常原文。
+        stage = re.search(r"colab (?:upload|exec)(?: 退出码 -?[0-9]{1,3}\b)?", clean)
+        if stage:
+            cause = next((msg for msg in _MESSAGES.values() if msg in clean), "超时" if "超时" in clean else "调用失败")
+            label = f"{label}（{stage[0]} {cause}）"
+        elif "启动前未能复核会话身份" in clean:
+            label = "启动前未能复核会话身份"
+    for reason in ("仍存在于活跃列表中", "远端返回结果须为 JSON 对象", "远端输出缺少结果标记", "远端输出不完整", "远端 JSON 解析失败",
                    "远端返回含敏感信息", "启动参数含敏感信息", "无法解析 colab usage 输出", "复核 sessions 失败"):
         if reason in clean:
             label = f"{reason} · {label}"

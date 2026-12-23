@@ -3034,6 +3034,108 @@ class UnnamedSessionsTest(MediumTest):
                        host_id="host", instance_id="vm", project="proj-a", agent_token="fake-agent-token")
         return dict(op_id="launch", op="launch_worker", payload=payload)
 
+    def _cold_launch(self):
+        self.live = []
+        self.daemon.reconciled = True
+        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "train | echo ok", self.owner, t=self.now)
+        cmd, = CLP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]["dispatched"]
+        self.name = cmd["session_name"]
+        self.assertTrue(self.daemon.handle_command(dict(op_id=cmd["op_id"], op="new", payload=cmd))["ok"])
+        return self._poll_launch(0)
+
+    def _poll_launch(self, delay=5):
+        self.now += delay
+        launch, = [c for c in AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"] if c["op"] == "launch_worker"]
+        return launch
+
+    def _launch_card(self):
+        return CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)["warm_cards"][0]
+
+    def test_launch_probe_recovers_live_without_second_start(self):
+        cmd = self._cold_launch()
+        pl = cmd["payload"]
+        status = dict(guard_version=1, instance_id=pl["instance_id"], vm_launch_op_id=cmd["op_id"],
+                      agent_pid=42, agent_starttime=123)
+        fault = CR.ProbeError("colab exec 退出码 7，操作超时 LABMON_AGENT_TOKEN=" + pl["agent_token"])
+        with mock.patch.object(CR, "exec_remote", side_effect=[fault, status, {"alive": True}]) as remote, \
+                mock.patch.object(CH, "_host_log") as log:
+            ack = self.daemon.handle_command(cmd)
+            error = self._launch_card()["last_probe_error"]
+            self.assertIn("colab exec 退出码 7", error)
+            self.assertIn("超时", error)
+            self.assertIn(error, str(log.call_args_list))
+            self.assertNotIn(pl["agent_token"], str(log.call_args_list) + str(ack) + error)
+            self.assertNotIn("LABMON_AGENT_TOKEN", str(log.call_args_list) + str(ack) + error)
+            follow = self._poll_launch()
+            self.assertNotIn("agent_token", follow["payload"])
+            self.assertTrue(self.daemon.handle_command(follow)["ok"])
+            self.assertEqual([c.args[2] for c in remote.call_args_list], ["launch_detached", "guard_status", "launch_check"])
+        self.assertTrue(self._launch_card()["process_started"])
+        EP.sync_agent_state(pl["host_id"], status={"running": [{"name": "train", "project": pl["project"]}]},
+                            instance_id=pl["instance_id"], t=self.now)
+        self.assertEqual(self._launch_card()["state"], "busy")
+
+    def test_launch_missing_guard_allows_one_retry(self):
+        cmd = self._cold_launch()
+        missing = dict(guard_missing=True, instance_id=cmd["payload"]["instance_id"], vm_launch_op_id=cmd["op_id"])
+        started = dict(guard_version=1, guard_pid=55, pid=56)
+        with mock.patch.object(CR, "exec_remote", side_effect=[
+                CR.ProbeError("远端输出缺少结果标记"), CR.ProbeError("瞬断"), missing, started]) as remote:
+            self.daemon.handle_command(cmd)
+            self.assertIn("缺少结果标记", self._launch_card()["last_probe_error"])
+            self.assertEqual(self.daemon.handle_command(self._poll_launch())["status"], "probe_error")
+            self.assertTrue(self.daemon.state.get_inflight(cmd["op_id"]))
+            self.assertEqual(self.daemon.handle_command(self._poll_launch())["error_kind"], "lost")
+            self.assertIsNone(self.daemon.state.get_inflight(cmd["op_id"]))
+            self.assertEqual(self.daemon.handle_command(cmd)["error_kind"], "lost")
+            retry = self._poll_launch()
+            self.assertEqual(retry["op_id"], cmd["op_id"])
+            self.assertTrue(self.daemon.handle_command(retry)["ok"])
+            self.assertTrue(self.daemon.handle_command(cmd)["ok"])
+            self.assertEqual([c.args[2] for c in remote.call_args_list],
+                             ["launch_detached", "guard_status", "guard_status", "launch_detached"])
+
+    def test_launch_before_exec_bounded_retry(self):
+        cmd = self._cold_launch()
+        with mock.patch.object(CH, "list_colab_sessions", return_value=([], "瞬断", "transient")):
+            self.assertTrue(self.daemon.handle_command(cmd)["retryable"])
+        self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=self.now+4)["commands"])
+        fault = CR.ProbeError("colab upload 操作超时", "timeout", before_exec=True)
+        with mock.patch.object(CR, "exec_remote", side_effect=fault) as remote:
+            for retry in (1, 2):
+                follow = self._poll_launch()
+                self.assertEqual(follow["payload"]["launch_retry"], retry)
+                self.assertTrue(self.daemon.handle_command(follow)["retryable"])
+                self.assertIsNone(self.daemon.state.get_inflight(cmd["op_id"]))
+            self.assertEqual(remote.call_count, 2)
+        self.assertIn("colab upload", self._launch_card()["last_probe_error"])
+        self.assertEqual(self._launch_card()["state"], "releasing")
+        stop, = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
+        self.assertEqual(stop["op"], "stop")
+        self.live.append(("personal", "other"))
+        reply = self.daemon.handle_command(stop)
+        self.assertTrue(reply["confirmed"], reply)
+
+    def test_launch_deadline_cancels_pending_probe(self):
+        cmd = self._cold_launch()
+        deadline = self._launch_card()["launch_deadline"]
+        self.now = deadline - 1
+        with mock.patch.object(CR, "exec_remote", side_effect=CR.ProbeError("瞬断")):
+            self.daemon.handle_command(cmd)
+        self.now = deadline
+        self.daemon.send_heartbeat()
+        self.assertEqual(self._launch_card()["state"], "releasing")
+        commands = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
+        self.assertIn("stop", [c["op"] for c in commands])
+        self.assertNotIn("launch_worker", [c["op"] for c in commands])
+
+    def test_probe_without_local_record_never_launches(self):
+        cmd = self._manual_launch()
+        cmd["payload"]["probe_only"] = True
+        with mock.patch.object(CR, "exec_remote") as remote:
+            self.assertEqual(self.daemon.handle_command(cmd)["status"], "probe_error")
+            remote.assert_not_called()
+
     def test_first_adoption_lost_reply(self):
         cmd = self._manual_launch()
         status = dict(guard_version=1, instance_id="vm", vm_launch_op_id="launch", agent_pid=42, agent_starttime=123)

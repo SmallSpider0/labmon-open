@@ -43,6 +43,7 @@ from .colab_vm_guard import IDENTITY
 from . import colab_host_guard as HG
 from . import colab_host_win as HW
 from .colab_pool import sharing
+from .colab_pool.provider import launch_action
 from .colab_drive_setup import DriveSetup
 from .colab_pool.model import COLAB_ACCEL_SPECS, SINGLE_SHAPE_ACCELS, _sessions_snapshot_trustworthy, unnamed_session_count
 from . import colab_drive as CD
@@ -515,6 +516,8 @@ class ProviderLocalState:
 
     def mark_inflight(self, op_id: str, rec: Mapping[str, Any]) -> None:
         with self._lock:
+            if rec.get("op") == "launch_worker":
+                self.data["completed_ops"].pop(op_id, None)
             self.data["inflight_ops"][op_id] = dict(rec)
             self._save_unlocked()
 
@@ -1526,65 +1529,18 @@ class ColabHostDaemon:
                 self._deliver_ack(op_id, ack_body, record_completed=True)
                 reconciled_ops.append(ack_body)
             elif op == "launch_worker":
-                hid = str(rec.get("host_id") or "")
-                iid = str(rec.get("instance_id") or "")
-                # 同批较早的停卡可能已撤销收编。
-                rec = self.state.get_inflight(op_id) or {}
-                loc = self.state.managed_sessions().get(sname) or {}
-                valid_pid, eff_st, recovered = self._recover_launch(op_id, sname, loc, rec, sessions=sessions)
-                default_log = f"{LE.LAUNCH_DIR}/{hid or sname}-{iid}.log" if iid else f"{LE.LAUNCH_DIR}/{hid or sname}.log"
-                log_p = str(rec.get("log") or default_log)
-                alive_remote = False
-                online_remote = False
-                probe_err: str | None = None
-                probe_reclaimed = False
-                chk: dict[str, Any] = {}
+                # 重启与同编号重投共用只读复核，同批较早的停卡可能已撤销收编。
+                current = self.state.get_inflight(op_id)
+                if not current:
+                    continue
                 if sname in by_name:
-                    if valid_pid is None:
-                        # Codex R2-P2：崩溃发生在保存有效 remote_pid 之前，绝不用容器 init PID 1 假装进程存活；保持不确定态等待真实上线或超时收敛
-                        probe_err = "missing_remote_pid（在途启动未记录有效 remote_pid）"
-                    else:
-                        try:
-                            chk = CR.exec_remote(
-                                self.runner, self.colab_bin, "launch_check",
-                                {"pid": valid_pid, "starttime": eff_st, "log": log_p},
-                                colab_config=self.colab_config, colab_auth=self.colab_auth, server=sname, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep,
-                            )
-                            alive_remote = bool(chk.get("alive") or chk.get("online"))
-                            online_remote = bool(chk.get("online"))
-                        except CR.ProbeError as exc:
-                            # P1-R07：重启对账复用保活三态判定，网络/代理瞬断标 probe_error（不确定态），绝不误报 lost 停卡
-                            if exc.kind == "reclaimed":
-                                probe_reclaimed = True
-                            else:
-                                probe_err = str(exc)
-                if alive_remote:
-                    eff_pid = _valid_remote_pid(chk.get("pid")) or valid_pid or 0
-                    if eff_pid > 1:
-                        self.state.note_managed_session(sname, {**recovered, "remote_pid": eff_pid, "host_id": hid or None, "instance_id": iid or None})
-                    ack_body = {
-                        "op_id": op_id, "op": "launch_worker", "ok": True, "reconciled": True,
-                        "online": online_remote, "session_name": sname, "host_id": hid, "instance_id": iid,
-                        "pid": eff_pid,
-                    }
-                    self._deliver_ack(op_id, ack_body, record_completed=True)
-                elif probe_err is not None:
-                    # 铁律 4（P1-Q04）：重启探测瞬断保留本地 inflight_ops（keep_inflight=True），防重投时二次拉起 launch_detached
-                    ack_body = {
-                        "op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True,
-                        "status": "probe_error", "error_kind": "probe_error",
-                        "session_name": sname, "host_id": hid, "instance_id": iid,
-                        "error": f"供给侧重启对账探测瞬断（保持 launching 待复核）：{probe_err[:160]}",
-                    }
-                    self._deliver_ack(op_id, ack_body, record_completed=False, keep_inflight=True)
+                    ack_body, done, keep = self._probe_inflight_launch_worker(op_id, current, sessions=sessions)
                 else:
-                    ack_body = {
-                        "op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True,
-                        "session_name": sname, "host_id": hid, "instance_id": iid,
-                        "error_kind": "reclaimed" if (probe_reclaimed or (sname not in by_name and not has_amb)) else "lost",
-                        "error": f"供给侧重启对账确认会话 {sname} 的远端统一 Agent 未在运行",
-                    }
-                    self._deliver_ack(op_id, ack_body, record_completed=True)
+                    ack_body = dict(op_id=op_id, op=op, ok=False, reconciled=True, session_name=sname,
+                                    host_id=current.get("host_id"), instance_id=current.get("instance_id"),
+                                    error_kind="reclaimed", error="会话已回收或不存在")
+                    done, keep = True, False
+                self._deliver_ack(op_id, ack_body, record_completed=done, keep_inflight=keep)
                 reconciled_ops.append(ack_body)
             elif op == "stop":
                 endpoint = rec.get("endpoint") or self.state.managed_sessions().get(sname, {}).get("endpoint")
@@ -1732,19 +1688,25 @@ class ColabHostDaemon:
 
     def _exec_launch_worker(self, op_id, payload):
         name = str(payload.get("session_name") or "")
-        with CC.session_guard(self.colab_config, name):
+        deadline = time.monotonic() + float(payload.get("launch_budget_s", CC.READ_DEADLINE_S + CLN.SPAWN_TIMEOUT_S + 5))
+        with CC.session_guard(self.colab_config, name, deadline=deadline, required=False) as acquired:
+            if not acquired:
+                return dict(op="launch_worker", op_id=op_id, session_name=name, ok=False, status="probe_error", error_kind="probe_error",
+                            error="启动前未能复核会话身份", instance_id=payload.get("instance_id"), retryable=True)
             if payload.get("guard_version"):
                 sessions, err, _ = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config,
-                                                       colab_auth=self.colab_auth, wait=self.sleep)
+                                                       colab_auth=self.colab_auth, wait=self.sleep,
+                                                       deadline=min(deadline, time.monotonic() + CC.READ_DEADLINE_S))
                 remote = next((s for s in sessions if s["name"] == name), {})
                 local = self.state.managed_sessions().get(name, {})
                 endpoint = local.get("endpoint") or payload.get("endpoint")
                 if err or _has_ambiguous_sessions(sessions) or not endpoint or remote.get("endpoint") != endpoint:
                     return dict(op="launch_worker", op_id=op_id, session_name=name, ok=False, status="probe_error", error_kind="probe_error",
-                                error="启动前未能复核会话身份")
-            return self._launch_verified(op_id, payload)
+                                error="启动前未能复核会话身份", instance_id=payload.get("instance_id"), retryable=True)
+                payload = dict(payload, endpoint=endpoint)
+            return self._launch_verified(op_id, payload, deadline=deadline)
 
-    def _launch_verified(self, op_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def _launch_verified(self, op_id: str, payload: Mapping[str, Any], *, deadline: float) -> dict[str, Any]:
         sname = str(payload.get("session_name") or "").strip()
         if not sname or not self._is_owned_locally(sname, payload):
             return {"op_id": op_id, "op": "launch_worker", "ok": False, "error_kind": "forbidden",
@@ -1866,6 +1828,7 @@ class ColabHostDaemon:
         self.state.mark_inflight(op_id, {
             "op": "launch_worker", "session_name": sname, "host_id": hid, "instance_id": iid,
             "log": log_path, "started_at": round(self.clock(), 3), "adopted": adopted,
+            "launch_retry": payload.get("launch_retry", 0),
             **{k: payload.get(k) for k in ("lease_gen", "attempt_id", "lease_id", "guard_version", "endpoint", "sync_mode")},
         })
         _host_log(f"启动远端统一 Agent：op_id={op_id}")
@@ -1873,10 +1836,12 @@ class ColabHostDaemon:
             started = CR.exec_remote(
                 self.runner, self.colab_bin, "launch_detached", remote_args,
                 colab_config=self.colab_config, colab_auth=self.colab_auth, server=sname, timeout=CLN.SPAWN_TIMEOUT_S, wait=self.sleep,
+                deadline=min(deadline, time.monotonic() + CLN.SPAWN_TIMEOUT_S + 5),
             )
-        except CR.ProbeError:
+        except CR.ProbeError as exc:
             return {"op_id": op_id, "op": "launch_worker", "ok": False, "session_name": sname, "host_id": hid,
-                    "instance_id": iid, "status": "probe_error", "error": "启动回执不确定，等待复核", "error_kind": "probe_error"}
+                    "instance_id": iid, "status": "probe_error", "retryable": exc.before_exec,
+                    "error": CC.failure_summary(str(exc), "probe_error"), "error_kind": "probe_error"}
         if payload.get("guard_version") and not (started.get("guard_version") == 1 and started.get("guard_pid")):
             started["error"] = "远端看门狗未就绪"
         if started.get("error"):
@@ -1918,6 +1883,8 @@ class ColabHostDaemon:
         if (reply.get("instance_id") != local.get("instance_id") or not reply.get("instance_id")
                 or reply.get("vm_launch_op_id") != local.get("launch_op_id")):
             raise CR.ProbeError("实例或启动身份不匹配", "stop_identity")
+        if control.get("probe_launch") and reply.get("guard_missing") is True and not reply.get("error"):
+            return reply
         if reply.get("guard_version") != 1:
             raise CR.ProbeError("远端看门狗版本未确认", "stop_guard_version")
         return reply
@@ -2256,6 +2223,11 @@ class ColabHostDaemon:
             return ack
 
         prev = self.state.completed_result(op_id)
+        # 确认未启动的回执也要去重，只有看板签发的下一轮才能重新执行。
+        if (prev and op == "launch_worker" and prev.get("op") == op and launch_action(prev) == "launch_retry"
+                and not payload.get("probe_only") and payload.get("launch_retry") == prev.get("launch_retry", 0) + 1
+                and all(payload.get(k) == prev.get(k) for k in ("session_name", "instance_id"))):
+            prev = None
         if prev is not None:
             prev.pop("_done_at", None)
             self._deliver_ack(op_id, prev, record_completed=False)
@@ -2314,7 +2286,14 @@ class ColabHostDaemon:
                 ack, rec_done, keep_inf = self._probe_inflight_launch_worker(op_id, inflight_rec)
                 self._deliver_ack(op_id, ack, record_completed=rec_done, keep_inflight=keep_inf)
                 return ack
-            ack = self._exec_launch_worker(op_id, payload)
+            if payload.get("probe_only"):
+                # 即使本机在途记录丢失，只读指令也没有重新启动的权限。
+                ack = dict(op=op, op_id=op_id, ok=False, status="probe_error", error_kind="probe_error",
+                           session_name=payload.get("session_name"), instance_id=payload.get("instance_id"),
+                           error="缺少启动记录")
+            else:
+                ack = self._exec_launch_worker(op_id, payload)
+            ack["launch_retry"] = payload.get("launch_retry", 0)
         elif op == "stop":
             ack = self._exec_stop(op_id, payload, gen_int)
         elif op == "drive_sync":
@@ -2338,9 +2317,9 @@ class ColabHostDaemon:
             ack = {"op_id": op_id, "op": op, "ok": False, "error_kind": "forbidden", "error": f"不支持的操作：{op}"}
 
         if op in ("new", "launch_worker", "stop", "drive_sync") and ack.get("status") == "probe_error":
-            # 看板收到任何 ACK 都会撤单。只有已发起的启动需要上报不确定态并转入在途对账。
-            if op == "launch_worker" and self.state.get_inflight(op_id):
-                self._deliver_ack(op_id, ack, record_completed=False, keep_inflight=True)
+            if op == "launch_worker":
+                retry = bool(ack.get("retryable"))
+                self._deliver_ack(op_id, ack, record_completed=retry, keep_inflight=not retry)
             return ack
         sample = ack.pop("_sample", None)
         self._deliver_ack(op_id, ack, record_completed=True)
@@ -2537,9 +2516,11 @@ class ColabHostDaemon:
         if not rec.get("guard_version") or (pid and local.get("guard_version") and local.get("launch_op_id") == op_id):
             return pid, stamp, {}
         try:
-            status = self._vm_status(name, dict(rec, launch_op_id=op_id))
-        except CR.ProbeError:
-            return None, None, {}
+            status = self._vm_status(name, dict(rec, launch_op_id=op_id), probe_launch=True)
+        except CR.ProbeError as exc:
+            return None, None, {"error": CC.failure_summary(str(exc), "probe_error")}
+        if status.get("guard_missing") is True and not pid:
+            return None, None, {"guard_missing": True}
         pid = _valid_remote_pid(status.get("agent_pid"))
         if pid and status.get("agent_starttime"):
             # 等 launch_check 确认存活后再写入托管表，避免失败的启动留下收编凭证。
@@ -2547,58 +2528,45 @@ class ColabHostDaemon:
             return pid, status["agent_starttime"], dict(rec, **current, remote_starttime=status["agent_starttime"], launch_op_id=op_id)
         return None, None, {}
 
-    def _probe_inflight_launch_worker(self, op_id: str, rec: Mapping[str, Any]) -> tuple[dict[str, Any], bool, bool]:
+    def _probe_inflight_launch_worker(self, op_id: str, rec: Mapping[str, Any], *, sessions=None) -> tuple[dict[str, Any], bool, bool]:
         """对已在本地 inflight_ops 中的 launch_worker 重投执行只读 launch_check 探测，绝不盲目二次启动，也绝不拿 PID 1 冒充 Agent 存活（P1-Q04/Codex R2-P2）。"""
         sname = str(rec.get("session_name") or "").strip()
         hid = str(rec.get("host_id") or "")
         iid = str(rec.get("instance_id") or "")
         loc = self.state.managed_sessions().get(sname) or {}
-        valid_pid, eff_st, recovered = self._recover_launch(op_id, sname, loc, rec)
+        valid_pid, eff_st, recovered = self._recover_launch(op_id, sname, loc, rec, sessions=sessions)
+        base = dict(op_id=op_id, op="launch_worker", reconciled=True, session_name=sname, host_id=hid,
+                    instance_id=iid, launch_retry=rec.get("launch_retry", 0))
+
+        def uncertain(reason):
+            return dict(base, ok=False, status="probe_error", error_kind="probe_error",
+                        error=CC.failure_summary(reason, "probe_error")), False, True
+
+        lost = dict(base, ok=False, error_kind="lost", error="远端未发现启动进程", retryable=True)
+        if recovered.get("guard_missing"):
+            return lost, True, False
         if valid_pid is None:
-            return (
-                {"op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True, "status": "probe_error",
-                 "error_kind": "probe_error", "session_name": sname, "host_id": hid, "instance_id": iid,
-                 "error": "在途启动缺少有效 remote_pid，保持不确定态等待真实上线或超时收敛"},
-                False,
-                True,
-            )
+            return uncertain(recovered.get("error") or "在途启动缺少有效 remote_pid")
         default_log = f"{LE.LAUNCH_DIR}/{hid or sname}-{iid}.log" if iid else f"{LE.LAUNCH_DIR}/{hid or sname}.log"
-        log_p = str(rec.get("log") or default_log)
         try:
             chk = CR.exec_remote(
                 self.runner, self.colab_bin, "launch_check",
-                {"pid": valid_pid, "starttime": eff_st, "log": log_p},
+                {"pid": valid_pid, "starttime": eff_st, "log": str(rec.get("log") or default_log)},
                 colab_config=self.colab_config, colab_auth=self.colab_auth, server=sname, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep,
             )
         except CR.ProbeError as exc:
             if exc.kind == "reclaimed":
-                return (
-                    {"op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True, "session_name": sname,
-                     "host_id": hid, "instance_id": iid, "error_kind": "reclaimed", "error": str(exc)},
-                    True,
-                    False,
-                )
-            return (
-                {"op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True, "status": "probe_error",
-                 "error_kind": "probe_error", "session_name": sname, "host_id": hid, "instance_id": iid, "error": str(exc)},
-                False,
-                True,
-            )
-        if chk.get("alive") or chk.get("online"):
+                return dict(base, ok=False, error_kind="reclaimed", error=CC.failure_summary(str(exc), exc.kind)), True, False
+            return uncertain(str(exc))
+        if chk.get("error"):
+            return uncertain("远端进程探测失败")
+        if chk.get("alive") is True or chk.get("online") is True:
             eff_pid = _valid_remote_pid(chk.get("pid")) or valid_pid
             self.state.note_managed_session(sname, {**recovered, "remote_pid": eff_pid, "host_id": hid or None, "instance_id": iid or None})
-            return (
-                {"op_id": op_id, "op": "launch_worker", "ok": True, "reconciled": True, "online": bool(chk.get("online")),
-                 "session_name": sname, "host_id": hid, "instance_id": iid, "pid": eff_pid},
-                True,
-                False,
-            )
-        return (
-            {"op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True, "session_name": sname,
-             "host_id": hid, "instance_id": iid, "error_kind": "lost", "error": f"远端探测确认会话 {sname} 统一 Agent 未运行"},
-            True,
-            False,
-        )
+            return dict(base, ok=True, online=bool(chk.get("online")), pid=eff_pid), True, False
+        if chk.get("alive") is False:
+            return lost, True, False
+        return uncertain("远端进程探测失败")
 
     def _heartbeat_loop(self) -> None:
         """铁律 4 + 点 8（P1-Q05/P1-V06/P1-N04）：纯心跳独立后台线程，仅采 sessions 与读统计缓存发送，彻底解耦长轮询、保活与低频统计扫描。"""

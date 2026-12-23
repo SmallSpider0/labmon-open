@@ -2390,6 +2390,8 @@ def _due_outbox_cmds(ch: _ProviderChan, now: float, redeliver_s: float) -> list[
     for rec in active:
         deliv = rec.get("picked_at", rec.get("delivered_at"))
         is_due = (deliv is None) or ((now - float(deliv)) >= redeliver_s)
+        if rec.get("retry_at") is not None:
+            is_due = now >= rec["retry_at"]
         cgen = rec.get("control_gen")
         if is_due:
             due.append(rec)
@@ -2584,6 +2586,7 @@ def provider_poll(
                     deliv_ts = round(float(cur_now), 6)
                     count = int(updated.get("delivery_count") or 0) + 1
                     if updated["op"] in ("new", "launch_worker"):
+                        updated.pop("retry_at", None)
                         updated["picked_at"] = deliv_ts
                     else:
                         next_mdg = max(next_mdg, int(updated.get("control_gen") or 0))
@@ -2699,6 +2702,14 @@ def provider_ack(
                 if op != "drive_sync" or any(body.get(k) != v for k, v in expect.items()):
                     raise U.Denied(409, "交付回执身份不匹配")
             next_outbox = {k: v for k, v in ch.outbox.items() if k != op_id}
+            if op == "launch_worker" and not body.get("ok") and body.get("error_kind") in ("probe_error", "lost"):
+                from .colab_pool.provider import launch_followup
+                followup = launch_followup(cmd, body, now)
+                if followup is cmd:
+                    return dict(ok=True, pool_id=pid, op_id=op_id, provider_id=provider_id, matched=False,
+                                ignored=True, server_t=round(now, 3))
+                if followup:
+                    next_outbox[op_id] = followup
             _provider_write_outbox_snapshot(pid, ch.rev, next_outbox, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
             ch.outbox = next_outbox
             matched = True

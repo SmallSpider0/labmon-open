@@ -97,9 +97,10 @@ if TYPE_CHECKING:
 class ProbeError(RuntimeError):
     """这一轮 colab exec 没拿到结果（连不上、超时、输出不全）。"""
 
-    def __init__(self, message: str, kind: str = "other") -> None:
+    def __init__(self, message: str, kind: str = "other", *, before_exec: bool = False) -> None:
         super().__init__(message)
         self.kind = kind
+        self.before_exec = before_exec
 
 
 def _code_names(code: types.CodeType) -> list[str]:
@@ -278,11 +279,11 @@ def _upload_env(runner: Runner, argv: list[str], env: dict, timeout: float) -> N
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(env, stream)
-        rc, out, err = CC.colab(runner, [*argv[:-1], path, argv[-1]], timeout)
+        rc, out, err = CC.colab(runner, [*argv[:-1], path, argv[-1]], timeout, deadline=time.monotonic() + timeout)
         if rc:
             detail = err + "\n" + out
-            kind = CC.classify_error(detail, command="upload")
-            raise ProbeError("colab upload " + CC.failure_summary(detail, kind), kind)
+            kind = "timeout" if err.strip() == "timeout" else CC.classify_error(detail, command="upload")
+            raise ProbeError("colab upload " + CC.failure_summary(detail, kind), kind, before_exec=True)
     finally:
         os.unlink(path)
 
@@ -335,12 +336,14 @@ def exec_source_with_env(
     with CC.session_guard(colab_config, server, deadline=work_until):
         if drive and work_until - time.monotonic() < 1:
             raise ProbeError("同步已超时", "timeout")
+        uploading = bool(remote_path and env)
         try:
             if remote_path and env:
                 if on_step:
                     on_step("upload")
                 upload = build_colab_argv(colab_bin, "upload", colab_config=colab_config, colab_auth=auth, server=server)
                 _upload_env(runner, [*upload, remote_path], env, min(20, timeout, work_until - time.monotonic()))
+                uploading = False
             if drive:
                 # 上传后按总剩余时间重算 VM 和外层进程的预算。
                 timeout = min(timeout, work_until - time.monotonic())
@@ -357,7 +360,7 @@ def exec_source_with_env(
             if rc:
                 detail = err + "\n" + out
                 timed_out = err.strip() == "timeout" or "no message from the kernel" in detail.lower()
-                kind = "timeout" if drive and timed_out else CC.classify_error(detail, command="exec")
+                kind = "timeout" if timed_out else CC.classify_error(detail, command="exec")
                 raise ProbeError(f"colab exec 退出码 {rc}，" + CC.failure_summary(detail, kind), kind)
             result = parse_marked_json(out + "\n" + err)
             if env and any(value and value in str(result) for k, value in env.items() if k.endswith("_TOKEN")):
@@ -366,9 +369,10 @@ def exec_source_with_env(
                 remote_path = None
             return result
         except (OSError, subprocess.SubprocessError) as exc:
-            kind = ("timeout" if drive and isinstance(exc, (subprocess.TimeoutExpired, TimeoutError))
-                    else CC.classify_error(str(exc), command="exec"))
-            raise ProbeError("Colab " + CC.failure_summary(str(exc), kind), kind) from None
+            command = "upload" if uploading else "exec"
+            kind = ("timeout" if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError))
+                    else CC.classify_error(str(exc), command=command))
+            raise ProbeError(f"colab {command} " + CC.failure_summary(str(exc), kind), kind, before_exec=uploading) from None
         finally:
             if remote_path:
                 # 上传部分成功、启动请求未到达或回包丢失时只补删文件，绝不重放启动。

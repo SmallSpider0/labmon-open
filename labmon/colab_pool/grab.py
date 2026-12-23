@@ -49,7 +49,7 @@ from .pools import (
     need_pool_member, need_pool_owner, save_drive_summary,
 )
 from .provider import (
-    public_assignment,
+    public_assignment, launch_action,
     _advance_sample_watermark_in_tx, _ensure_lease_owner_checked_in_tx, flush_pool_side_effects,
     is_pool_dispatch_frozen,
 )
@@ -1423,13 +1423,17 @@ def _handle_launch_worker_ack(
                         sync_bind_info = (hid, iid, out.get("job_id"), out.get("attempt_id"), out.get("job_name"))
                     elif out.get("aborted") and hid:
                         revoke_pair = (hid, iid)
-            elif err_kind == "probe_error" and card.get("state") == "launching":
-                # 守护重启对账遇瞬断（probe_error）属不确定态，保留 launching 与令牌，绝不误触发停卡
+            elif (card.get("state") == "launching" and (action := launch_action(body))
+                  and now < float(card.get("launch_deadline") or float("inf"))):
+                # 发件箱保留原编号，只有明确未执行或只读确认丢失才会重签启动令牌。
                 card["probe_error_count"] = int(card.get("probe_error_count") or 0) + 1
-                card["last_probe_error"] = detail or "probe_error"
+                if action == "launch_retry":
+                    card.pop("launch_claimed", None)
+                if not body.get("reconciled") or not card.get("last_probe_error"):
+                    card["last_probe_error"] = detail or "probe_error"
                 out = {
                     "launched": False,
-                    "action": "probe_retry",
+                    "action": action,
                     "session_name": eff_sname,
                     "host_id": hid,
                     "instance_id": iid,
@@ -1758,7 +1762,7 @@ def handle_provider_ack(
     elif op == "new":
         detail = handle_grab_new_result(pid, op_id, body, t=now, rng=rng)
     elif op == "launch_worker":
-        detail = _handle_launch_worker_ack(pid, op_id, body, now)
+        detail = {"ignored": True} if ack_res.get("ignored") else _handle_launch_worker_ack(pid, op_id, body, now)
     elif op == "sessions":
         ts = round(now)
         sessions_ok = bool(body.get("ok", True))
