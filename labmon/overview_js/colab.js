@@ -27,6 +27,8 @@ const cmsg = m => { CMSG = m; clearTimeout(CMT); CMT = setTimeout(() => { CMSG =
 const COLAB_SYNCING = {};      // pid -> 正在触发供给端即时同步
 /** @type {Record<string, boolean>} */
 const COLAB_GRAB_BUSY = {};    // pid -> 正在执行主卡抢卡写操作
+/** @type {Record<string, boolean>} */
+const COLAB_ADOPTING = {};     // adoptKey -> 正在收编手工会话
 /** @type {any} */
 let COLAB_GRAB_CLOCK = null;
 /** @type {{user: string | null, invitations: any[] | null, myDriveByPool: Record<string, any>, loading: boolean, loaded: boolean, err: string | null, at: number, reqId: number, busyKey: string | null, snapCount: number | null}} */
@@ -263,6 +265,7 @@ function colabClearSensitive() {
   for (const k of Object.keys(COLAB_LEDGER)) delete COLAB_LEDGER[k];
   if (typeof colabTimelineClearAll === "function") colabTimelineClearAll();
   for (const k of Object.keys(COLAB_Q_MORE)) delete COLAB_Q_MORE[k];
+  for (const k of Object.keys(COLAB_ADOPTING)) delete COLAB_ADOPTING[k];
   if (POP && (POP.k === "colab-inv-accept" || POP.k === "colab")) popClose();
 }
 
@@ -1821,6 +1824,7 @@ function colabPoolsList() {
     provider_info: null,
     warm_cards_count: 0,
     warm_cards: [],
+    manual_sessions: [],
     adoptable_sessions_count: 0,
     adoptable_sessions: [],
     grab_summary: {waiting: 0, submitting: 0, paused: 0, attention: 0},
@@ -2369,6 +2373,197 @@ function colabPoolLiveEntries(p, hostsById) {
 }
 
 /**
+ * 精简网页会话端点尾部短标识（用于卡片标题区分多张网页实例，避免超长字符串撑爆窄屏）。
+ * @param {string} ep
+ */
+function colabShortEndpoint(ep) {
+  const clean = String(ep || "").trim();
+  if (!clean) return "";
+  if (clean.length <= 12) return clean;
+  const parts = clean.split(/[-_:]/).filter(Boolean);
+  const last = parts.length > 1 ? parts[parts.length - 1] : "";
+  return last.length >= 4 && last.length <= 10 ? last : clean.slice(-8);
+}
+
+/**
+ * 返回参数列表中首个含手工会话数组的数据源（优先新字段 manual_sessions，旧接口回退 adoptable_sessions）。
+ * @param {...any} sources
+ */
+function colabManualSourceOf(...sources) {
+  for (const src of sources) {
+    if (src && (Array.isArray(src.manual_sessions) || Array.isArray(src.adoptable_sessions))) return src;
+  }
+  return null;
+}
+
+/**
+ * 唯一手工会话列表解析入口：严格优先消费 manual_sessions，仅当缺省或非数组时回退 adoptable_sessions（两者绝不相加）。
+ * @param {any} src
+ * @returns {Array<{source: "cli" | "web", name: string, session_name: string, endpoint: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string}>}
+ */
+function colabManualSessions(src) {
+  const raw = Array.isArray(src?.manual_sessions)
+    ? src.manual_sessions
+    : (Array.isArray(src?.adoptable_sessions) ? src.adoptable_sessions : []);
+  return raw
+    .filter(s => s && typeof s === "object")
+    .map(s => {
+      /** @type {"cli" | "web"} */
+      const source = s.source === "web" ? "web" : "cli";
+      const endpoint = typeof s.endpoint === "string" ? s.endpoint.trim() : "";
+      const rawName = typeof s.name === "string" ? s.name.trim() : "";
+      const rawSession = typeof s.session_name === "string" ? s.session_name.trim() : "";
+      const session_name = source === "web" ? "" : (rawSession || rawName);
+      const name = source === "web" ? "" : (rawName || rawSession);
+      const hasIdent = source === "web" ? !!endpoint : !!session_name;
+      const adoptable = hasIdent && (typeof s.adoptable === "boolean" ? s.adoptable : true);
+      return {
+        source,
+        name,
+        session_name,
+        endpoint,
+        adoptable,
+        hasIdent,
+        accel: typeof s.accel === "string" ? s.accel.trim() : "",
+        high_mem: !!s.high_mem,
+        status: typeof s.status === "string" ? s.status.trim() : "",
+        host_id: typeof s.host_id === "string" ? s.host_id.trim() : "",
+        instance_id: typeof s.instance_id === "string" ? s.instance_id.trim() : "",
+      };
+    });
+}
+
+/**
+ * 构造手工会话收编防重键。
+ * @param {string} pid
+ * @param {{source: "cli" | "web", endpoint: string, session_name: string, name: string, host_id: string, instance_id: string}} s
+ */
+function colabManualKey(pid, s) {
+  return s.source === "web"
+    ? `${pid}:web:${s.endpoint}`
+    : `${pid}:cli:${s.session_name || s.name}:${s.endpoint || s.instance_id || s.host_id}`;
+}
+
+/**
+ * 唯一手工会话展示文案生成器（网页卡绝不把 "?" 当标题展示，且不暴露内部字段名）。
+ * @param {{source: "cli" | "web", endpoint?: string, session_name?: string, name?: string, accel?: string, high_mem?: boolean, adoptable?: boolean, hasIdent?: boolean}} s
+ */
+function colabManualDisplay(s) {
+  const isWeb = s.source === "web";
+  const specTxt = [s.accel || "GPU", s.high_mem ? t("colab.rack_hm") : ""].filter(Boolean).join(" · ");
+  if (isWeb) {
+    const shortId = colabShortEndpoint(s.endpoint || "");
+    const title = shortId ? t("colab.rack_web_title_id", {id: shortId}) : t("colab.rack_web_title");
+    const tipTitle = s.endpoint ? t("colab.rack_web_title_id", {id: s.endpoint}) : title;
+    const unavail = s.adoptable === false
+      ? t(s.hasIdent === false ? "colab.rack_adopt_missing_tip" : "colab.rack_adopt_unavail_tip")
+      : "";
+    return {
+      isWeb: true,
+      title,
+      tipTitle,
+      specTxt,
+      badge: t("colab.rack_web_badge"),
+      badgeTip: t("colab.rack_web_src_tip"),
+      desc: unavail || t("colab.rack_external_web_desc"),
+      ft: unavail || t("colab.rack_external_web_ft"),
+      unavail,
+    };
+  }
+  const title = s.name || s.session_name || t("colab.rack_manual_title");
+  const unavail = s.adoptable === false
+    ? t(s.hasIdent === false ? "colab.rack_adopt_missing_tip" : "colab.rack_adopt_unavail_tip")
+    : "";
+  return {
+    isWeb: false,
+    title,
+    tipTitle: title,
+    specTxt,
+    badge: t("colab.rack_manual_badge"),
+    badgeTip: "",
+    desc: unavail || t("colab.rack_external_desc"),
+    ft: unavail || t("colab.rack_external_ft"),
+    unavail,
+  };
+}
+
+/**
+ * 构造手工会话收编按钮的 data-* 属性（网页卡严格只带 data-msrc="web" 与 data-ep，不含 sname/hid/iid）。
+ * @param {string} pid
+ * @param {{source: "cli" | "web", endpoint: string, session_name: string, name: string, host_id: string, instance_id: string}} s
+ */
+function colabManualAdoptAttrs(pid, s) {
+  if (s.source === "web") {
+    return `data-cp-act="adopt" data-cpid="${esc(pid)}" data-msrc="web" data-ep="${esc(s.endpoint)}"`;
+  }
+  return `data-cp-act="adopt" data-cpid="${esc(pid)}" data-msrc="cli" data-sname="${esc(s.session_name || s.name)}"`
+    + (s.endpoint ? ` data-ep="${esc(s.endpoint)}"` : "")
+    + (s.host_id ? ` data-hid="${esc(s.host_id)}"` : "")
+    + (s.instance_id ? ` data-iid="${esc(s.instance_id)}"` : "");
+}
+
+/**
+ * 唯一构造 POST /api/colab/pools/<pid>/adopt 请求体函数。
+ * 网页手工卡严格只传 {endpoint}；CLI 手工卡保持 {session_name, endpoint?, host_id?, instance_id?}。
+ * @param {{source: "cli" | "web", endpoint: string, session_name: string, name: string, host_id: string, instance_id: string}} s
+ */
+function colabAdoptPayload(s) {
+  if (s.source === "web") {
+    return {endpoint: s.endpoint};
+  }
+  return {
+    session_name: s.session_name || s.name,
+    ...(s.endpoint ? {endpoint: s.endpoint} : {}),
+    ...(s.host_id ? {host_id: s.host_id} : {}),
+    ...(s.instance_id ? {instance_id: s.instance_id} : {}),
+  };
+}
+
+/**
+ * 生成唯一的手工会话「收编入池」按钮（含防重加载态、供给暂停与不可收编禁用原因）。
+ * @param {string} pid
+ * @param {{source: "cli" | "web", name: string, session_name: string, endpoint: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string}} s
+ * @param {{blocked?: boolean, title?: string}} sm
+ */
+function colabManualAdoptBtnHtml(pid, s, sm) {
+  if (!LIVE || ME?.write === false) return "";
+  const busy = !!COLAB_ADOPTING[colabManualKey(pid, s)];
+  const disp = colabManualDisplay(s);
+  const disReason = busy ? "" : (sm?.blocked ? (sm.title || t("colab.rack_adopt_paused_tip")) : disp.unavail);
+  const disAttr = busy ? " disabled" : (disReason ? ` disabled ${tip(disReason)}` : "");
+  const btnLbl = busy ? t("colab.rack_adopting_btn") : t("colab.rack_adopt_btn");
+  return `<button type="button" class="btn mini-btn pri" ${colabManualAdoptAttrs(pid, s)}${disAttr}>${esc(btnLbl)}</button>`;
+}
+
+/**
+ * 在供给端/托管抽屉内渲染紧凑的手工会话列表（为空时返回空串，避免空态噪音）。
+ * @param {any} src
+ * @param {string} pid
+ * @param {{blocked?: boolean, title?: string}} sm
+ */
+function colabManualRowsHtml(src, pid, sm) {
+  const list = colabManualSessions(src);
+  if (!list.length) return "";
+  const rows = list.map(s => {
+    const disp = colabManualDisplay(s);
+    const btn = colabManualAdoptBtnHtml(pid, s, sm);
+    const badgeAttr = disp.badgeTip ? ` ${tip(disp.badgeTip)}` : "";
+    return `<div class="colab-manual-row" data-colab-manual-src="${esc(s.source)}">
+      <div class="colab-manual-info">
+        <div class="colab-manual-hd">
+          <b class="colab-manual-nm" title="${esc(disp.tipTitle)}">${esc(disp.title)}</b>
+          <span class="prc-sp num">${esc(disp.specTxt)}</span>
+          <span class="badge b-mute tag-sm"${badgeAttr}>${esc(disp.badge)}</span>
+        </div>
+        <div class="sm mut colab-manual-desc">${esc(disp.desc)}</div>
+      </div>
+      ${btn ? `<div class="colab-manual-act">${btn}</div>` : ""}
+    </div>`;
+  }).join("");
+  return `<div class="colab-manual-list" data-colab-manual-list="1">${rows}</div>`;
+}
+
+/**
  * 提取主机实时物理资源水位（显存 MiB、内存 GiB、CPU 核数）。
  * 优先读取 host.status.info；host 缺失或尚无有效硬件数据时，回退读取 fallback.metrics（warm_cards / manual_online 脱敏水位）。
  * 严格区分真实零值 0 与 null/undefined，不把 0 误判为空也不把 null 伪造为 0。
@@ -2913,7 +3108,13 @@ function colabRacksSec(p, liveEntries, now) {
     const h = item.host, wc = item.wc;
     const isManaged = !!wc;
     const hid = h?.id || wc?.host_id || item.id;
-    const label = h?.label || wc?.session_name || hid;
+    const wcSname = typeof wc?.session_name === "string" && wc.session_name.trim() && wc.session_name.trim() !== "?"
+      ? wc.session_name.trim()
+      : "";
+    const webLabel = wc?.attach_by === "endpoint"
+      ? colabManualDisplay({source: "web", endpoint: wc?.endpoint || ""}).title
+      : "";
+    const label = h?.label || webLabel || wcSname || hid;
     const reuseN = Number(wc?.reuse_count || h?.reuse_count || 0);
     const js = h ? jobsOf(h) : [];
     const shared = wc?.slots?.length > 1;
@@ -2924,6 +3125,9 @@ function colabRacksSec(p, liveEntries, now) {
     const gpus = hm.gpus;
     const accel = wc?.accel || h?.accel;
     const specTxt = [wc?.accel || h?.accel || h?.spec || (gpus[0]?.name ? gpuModelSummary([gpus[0].name]) : "Colab"), (wc?.high_mem || h?.high_mem) ? t("colab.rack_hm") : ""].filter(Boolean).join(" · ");
+    const webTag = wc?.attach_by === "endpoint"
+      ? `<span class="badge b-mute tag-sm" ${tip(t("colab.rack_web_src_tip"))}>${esc(t("colab.rack_web_badge"))}</span>`
+      : "";
     const reuseBadge = shared ? `<span class="badge b-acc tag-sm num">${esc(t("colab.rack_parallel", {n: wc.slots.length}))}</span>` : reuseN > 1 ? `<span class="badge b-ok tag-sm num">${esc(t("colab.rack_reused", {n: reuseN}))}</span>` : "";
     const dStage = p.is_owner && typeof colabDriveStageMeta === "function" ? colabDriveStageMeta(wc?.drive_stage) : null;
     const isDriveExpired = !!(p.is_owner && wc?.drive_stage === "expired");
@@ -3108,7 +3312,7 @@ function colabRacksSec(p, liveEntries, now) {
       ? (canOpenHost ? `<a class="sm colab-host-det" href="${esc(dhHost)}" data-drw="${esc(dhHost)}">${esc(t("colab.rack_detail_link"))}</a>` : "")
       : `${ltBtn}${stopKeepBtn}${relBtn}`;
     cards.push(`<div class="prc">
-      <div${hdAttrs}><span class="prc-title"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm" title="${esc(label)}">${esc(label)}</b></span><span class="prc-meta"><span class="prc-sp num">${esc(specTxt)}</span>${reuseBadge}${stBadge}</span></div>
+      <div${hdAttrs}><span class="prc-title"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm" title="${esc(label)}">${esc(label)}</b></span><span class="prc-meta"><span class="prc-sp num">${esc(specTxt)}</span>${webTag}${reuseBadge}${stBadge}</span></div>
       ${slotHtml}
       ${shared ? colabRackSlots(p, hid, wc.slots, now) : ""}
       ${resRows.length ? `<div class="prc-cpu">${resRows.join("")}</div>` : ""}
@@ -3118,16 +3322,15 @@ function colabRacksSec(p, liveEntries, now) {
     </div>`);
   }
   const sm = colabSupplyMeta(p, now);
-  for (const s of p.adoptable_sessions || []) {
-    const specTxt = [s.accel || "GPU", s.high_mem ? t("colab.rack_hm") : ""].filter(Boolean).join(" · ");
-    const adoptDis = sm.blocked ? ` disabled ${tip(sm.title || t("colab.rack_adopt_paused_tip"))}` : "";
-    const adoptBtn = LIVE && ME?.write !== false
-      ? `<button type="button" class="btn mini-btn pri" data-cp-act="adopt" data-cpid="${esc(p.pool_id)}" data-sname="${esc(s.name)}" data-hid="${esc(s.host_id || "")}" data-iid="${esc(s.instance_id || "")}"${adoptDis}>${esc(t("colab.rack_adopt_btn"))}</button>`
-      : "";
-    cards.push(`<div class="prc">
-      <div class="prc-hd"><span class="prc-title"><span class="cdot" style="background:var(--muted)"></span><b class="prc-nm" title="${esc(s.name)}">${esc(s.name)}</b></span><span class="prc-meta"><span class="prc-sp num">${esc(specTxt)}</span><span class="badge b-mute tag-sm">${esc(t("colab.rack_manual_badge"))}</span></span></div>
-      <div class="pslots c2"><div class="pslot ext"><div class="ps-top"><span class="ps-id num">#1</span><span class="ps-nm">${esc(t("colab.rack_external_lbl"))}</span></div><div class="ps-hsub sm mut">${esc(t("colab.rack_external_desc"))}</div></div></div>
-      <div class="prc-ft"><span class="prc-ft-l sm mut" title="${esc(t("colab.rack_external_ft"))}">${esc(t("colab.rack_external_ft"))}</span><span class="prc-acts">${adoptBtn}</span></div>
+  const manualList = colabManualSessions(p);
+  for (const s of manualList) {
+    const disp = colabManualDisplay(s);
+    const adoptBtn = colabManualAdoptBtnHtml(p.pool_id, s, sm);
+    const badgeAttr = disp.badgeTip ? ` ${tip(disp.badgeTip)}` : "";
+    cards.push(`<div class="prc" data-colab-manual-src="${esc(s.source)}">
+      <div class="prc-hd"><span class="prc-title"><span class="cdot" style="background:var(--muted)"></span><b class="prc-nm" title="${esc(disp.tipTitle)}">${esc(disp.title)}</b></span><span class="prc-meta"><span class="prc-sp num">${esc(disp.specTxt)}</span><span class="badge b-mute tag-sm"${badgeAttr}>${esc(disp.badge)}</span></span></div>
+      <div class="pslots c2"><div class="pslot ext"><div class="ps-top"><span class="ps-id num">#1</span><span class="ps-nm">${esc(t("colab.rack_external_lbl"))}</span></div><div class="ps-hsub sm mut">${esc(disp.desc)}</div></div></div>
+      <div class="prc-ft"><span class="prc-ft-l sm mut" title="${esc(disp.ft)}">${esc(disp.ft)}</span><span class="prc-acts">${adoptBtn}</span></div>
     </div>`);
   }
   const endedEntries = colabPoolEndedEntries(p);
@@ -3146,10 +3349,18 @@ function colabRacksSec(p, liveEntries, now) {
     ? `<div class="pracks">${cards.join("")}</div>`
     : `<div class="empty">${t("colab.rack_empty_live", {pid: `<code>${esc(p.pool_id)}</code>`})}</div>`;
   const body = activeTab === "history" ? colabEndedListHtml(endedEntries, now) : liveBody;
-  const adoptN = (p.adoptable_sessions || []).length;
+  const manualN = manualList.length;
+  const adoptableN = manualList.filter(s => s.adoptable).length;
+  const manualSum = manualN
+    ? (adoptableN === manualN
+      ? t("colab.rack_sum_adopt", {n: adoptableN})
+      : adoptableN > 0
+        ? t("colab.rack_sum_manual_adopt", {total: manualN, n: adoptableN})
+        : t("colab.rack_sum_manual", {n: manualN}))
+    : "";
   const sumParts = hasEnded
-    ? (adoptN ? [t("colab.rack_sum_adopt", {n: adoptN})] : [])
-    : [t("colab.rack_sum_live", {n: liveEntries.length}), ...(adoptN ? [t("colab.rack_sum_adopt", {n: adoptN})] : [])];
+    ? (manualSum ? [manualSum] : [])
+    : [t("colab.rack_sum_live", {n: liveEntries.length}), ...(manualSum ? [manualSum] : [])];
   const sumMeta = sumParts.length ? `<span class="sm mut num">${esc(sumParts.join(" · "))}</span>` : "";
   return poolFoldSec({
     cls: "colab-racks-fold",
@@ -4888,7 +5099,7 @@ function colabPoolIsUsable(p) {
     || Number(p.active_leases || 0) > 0
     || Number(p.warm_cards_count || 0) > 0
     || (Array.isArray(p.manual_online) && p.manual_online.length > 0)
-    || (Array.isArray(p.adoptable_sessions) && p.adoptable_sessions.length > 0)
+    || colabManualSessions(p).length > 0
     || hasJobs
     || hasDriveData
     || hasCuOrSub
@@ -5916,13 +6127,20 @@ function colabPoolCard(p, hostsById, now) {
   const runSlots = liveEntries.filter(x => (x.host && jobsOf(x.host).length > 0) || ["busy", "running", "start_pending"].includes(x.wc?.state || "")).length;
   const warmIdleSlots = Math.max(0, liveEntries.length - runSlots);
   const grabSub = Number(p.grab_summary?.submitting || 0);
-  const extCnt = (p.adoptable_sessions || []).length;
+  const manualList = colabManualSessions(p);
+  const extCnt = manualList.length;
+  const extAdoptCnt = manualList.filter(s => s.adoptable).length;
   const barDenom = Math.max(effCap, runSlots + warmIdleSlots + grabSub + extCnt, 1);
   const segs = [];
   if (runSlots > 0) segs.push({w: 100 * runSlots / barDenom, bg: "var(--accent)", tip: t("colab.pc_seg_run", {n: runSlots})});
   if (warmIdleSlots > 0) segs.push({w: 100 * warmIdleSlots / barDenom, bg: "var(--ok)", op: 0.65, tip: t("colab.pc_seg_warm", {n: warmIdleSlots})});
   if (grabSub > 0) segs.push({w: 100 * grabSub / barDenom, bg: "var(--warn)", tip: t("colab.pc_seg_sub", {n: grabSub})});
-  if (extCnt > 0) segs.push({w: 100 * extCnt / barDenom, bg: "var(--muted)", cls: "hatch", tip: t("colab.pc_seg_ext", {n: extCnt})});
+  if (extCnt > 0) {
+    const extTip = extAdoptCnt === extCnt
+      ? t("colab.pc_seg_ext", {n: extCnt})
+      : t("colab.pc_seg_ext_partial", {n: extCnt, a: extAdoptCnt});
+    segs.push({w: 100 * extCnt / barDenom, bg: "var(--muted)", cls: "hatch", tip: extTip});
+  }
   const slimLeg = `<div class="pbar-leg colab-slim-leg sm mut">
     <span class="${runSlots ? "" : "is-zero"}"><i class="dot" style="background:var(--accent)"></i>${esc(t("colab.pc_leg_run", {n: runSlots}))}</span>
     <span class="${warmIdleSlots ? "" : "is-zero"}"><i class="dot" style="background:var(--ok);opacity:.72"></i>${esc(t("colab.pc_leg_warm", {n: warmIdleSlots}))}</span>
@@ -7037,6 +7255,11 @@ function colabEditDrawer(pid, section = "") {
     </div>`;
   })() : "";
   const provDiag = colabProviderDiagHtml(st.hostView?.provider || p?.provider_info, st.hostView?.grab || null, now, isOwner);
+  const provManualSrc = colabManualSourceOf(st.hostView, p);
+  const provManualRows = isOwner ? colabManualRowsHtml(provManualSrc, pid, provMeta) : "";
+  const provManualHtml = provManualRows
+    ? `<div class="colab-manual-sub" data-colab-manual-sec="1"><div class="colab-manual-sub-hd sm"><b>${esc(t("colab.manual_sec_title"))}</b></div>${provManualRows}</div>`
+    : "";
   const provSec = isOwner ? `<section class="card" data-colab-prov-sec="1"><div class="chd wrap"><b>${esc(t("colab.ed_prov_title"))}</b>${helpTip("colab_guard")}<span class="badge ${provBadgeCls}">${esc(provMeta.label)}</span>${provDriveMeta.known ? `<span class="badge b-${provDriveMeta.level} tag-sm">${esc(provDriveMeta.badge)}</span>` : ""}</div>
     <div class="sm mut">${esc(t("colab.ed_prov_desc"))}</div>
     ${provDiag}
@@ -7044,6 +7267,7 @@ function colabEditDrawer(pid, section = "") {
     ${provMeta.sessionHint ? `<div class="sm mut">${esc(provMeta.sessionHint)}</div>` : ""}
     ${provMeta.upgradeHint ? `<div class="rn-state sm colab-supply-hint">${esc(provMeta.upgradeHint)}</div>` : ""}
     ${colabCliVersionStrip(provPool)}
+    ${provManualHtml}
     <div style="margin-top:8px">${aiPromptBox({
       prompt: ownerAiPrompt,
       copyLabel: t("colab.ed_prov_copy_ai"),
@@ -8132,9 +8356,13 @@ function colabGrabDrawer(pid) {
   const grabProvSec = grabProvDiag
     ? `<section class="card"><div class="chd wrap"><b>${esc(t("colab.gd_prov_title"))}</b></div>${grabProvDiag}</section>`
     : "";
+  const grabManualRows = colabManualRowsHtml(colabManualSourceOf(d, pSnap), pid, drawerSupply);
+  const grabManualSec = grabManualRows
+    ? `<section class="card" data-colab-manual-sec="1"><div class="chd wrap"><b>${esc(t("colab.manual_sec_title"))}</b></div>${grabManualRows}</section>`
+    : "";
   if (LIVE) setTimeout(colabGrabClockSync, 0);
   return dHead(`<span class="fav">${icon("zap")}</span>`, esc(t("colab.gd_title", {pid})), esc(t("colab.gd_subtitle")), "", helpTip("colab_queue_grab"))
-    + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${st.note ? `<div class="rn-state">${esc(st.note)}</div>` : ""}${supplyBanner}${frozenBar}${grabProvSec}${cfgSec}<section class="card"><div class="chd"><b>${esc(t("colab.gd_tasks_title"))}</b></div>${rows}</section><section class="card"><div class="chd"><b>${esc(t("colab.gd_hist_title"))}</b></div><div class="colab-grab-hist">${histHtml}</div></section></div>`
+    + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${st.note ? `<div class="rn-state">${esc(st.note)}</div>` : ""}${supplyBanner}${frozenBar}${grabProvSec}${grabManualSec}${cfgSec}<section class="card"><div class="chd"><b>${esc(t("colab.gd_tasks_title"))}</b></div>${rows}</section><section class="card"><div class="chd"><b>${esc(t("colab.gd_hist_title"))}</b></div><div class="colab-grab-hist">${histHtml}</div></section></div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
 }
 
@@ -8363,8 +8591,56 @@ async function colabPoolAct(act, d = {}) {
         COLAB_GRAB_BUSY[pid] = false;
       }
     } else if (act === "adopt") {
-      await colabPost(colabPoolApi(pid, "/adopt"), {session_name: d.sname, host_id: d.hid || undefined, instance_id: d.iid || undefined}, t("colab.act_adopt"));
-      cmsg(t("colab.msg_adopted", {name: d.sname, pid}));
+      const isWeb = d.msrc === "web";
+      const ep = String(d.ep || "").trim();
+      const sname = String(d.sname || "").trim();
+      if (isWeb ? !ep : !sname) return;
+      /** @type {{source: "cli" | "web", endpoint: string, session_name: string, name: string, host_id: string, instance_id: string}} */
+      const item = {
+        source: isWeb ? "web" : "cli",
+        endpoint: ep,
+        session_name: isWeb ? "" : sname,
+        name: isWeb ? "" : sname,
+        host_id: isWeb ? "" : String(d.hid || "").trim(),
+        instance_id: isWeb ? "" : String(d.iid || "").trim(),
+      };
+      const authSrc = colabManualSourceOf(
+        CGRAB && CGRAB.pid === pid ? CGRAB.data : null,
+        CED && CED.pid === pid ? CED.hostView : null,
+        poolObj,
+      );
+      const matched = authSrc
+        ? colabManualSessions(authSrc).find(x => isWeb
+          ? (x.source === "web" && x.endpoint === ep)
+          : (x.source !== "web" && (x.session_name === sname || x.name === sname) && (!ep || !x.endpoint || x.endpoint === ep)))
+        : null;
+      if (matched && !matched.adoptable) return;
+      const adoptKey = colabManualKey(pid, item);
+      if (COLAB_ADOPTING[adoptKey]) return;
+      const dispName = isWeb ? colabManualDisplay(item).title : sname;
+      COLAB_ADOPTING[adoptKey] = true;
+      render(false);
+      try {
+        const res = await colabPost(colabPoolApi(pid, "/adopt"), colabAdoptPayload(item), t("colab.act_adopt"));
+        const msg = res?.already_adopted
+          ? t("colab.msg_already_adopted", {name: dispName, pid})
+          : t("colab.msg_adopted", {name: dispName, pid});
+        cmsg(msg);
+        if (CED && CED.pid === pid) { CED.note = msg; CED.err = null; }
+        if (CGRAB && CGRAB.pid === pid) { CGRAB.note = msg; CGRAB.err = null; }
+        if (CED && CED.pid === pid && !CED.hostLoading) colabLoadHostView(CED);
+        if (CGRAB && CGRAB.pid === pid) colabGrabLoad(pid, true);
+      } catch (e) {
+        const errMsg = t("colab.msg_op_failed", {msg: colabFriendlyErr(e?.message || e)});
+        cmsg(errMsg);
+        if (CED && CED.pid === pid) { CED.err = errMsg; CED.note = null; }
+        if (CGRAB && CGRAB.pid === pid) { CGRAB.err = errMsg; CGRAB.note = null; }
+      } finally {
+        delete COLAB_ADOPTING[adoptKey];
+      }
+      poll();
+      render(false);
+      return;
     } else if (act === "kill-keep" || act === "release") {
       await colabPost("api/queue/kill", {
         project: d.proj, host: `${pid}:${d.jobs}`, job: d.job, attempt_id: d.aid, release: act === "release",

@@ -534,6 +534,63 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
 """)
         self.assertEqual(r.returncode, 0, f"真实上游 Colab 订阅端到端渲染失败：\n{r.stderr}")
 
+    def test_colab_web_adopt_upstream_to_frontend_e2e(self):
+        """#1705/#1706：真实心跳→overview_pools_for_user/get_pool_host_view→前端收编→真实路由→重拉确认。"""
+        from labmon import agent as AG, colabpool as CLP, users as U
+        from tests import fixtures
+
+        now, pid, ep_a, ep_b = float(S.NOW), "colab:alice", "m-s-kkb-usw4a0-3f8a9c1b", "m-s-full-aabbccdd"
+        fixtures.Clock(fixed=now).install(self)
+        tok = fixtures.make_token("alice", role="user", scopes=("read", "project"))
+        ident = U.Ident(name="alice", role="user", scopes=frozenset({"read", "project"}), via="session", key="k1")
+        me_obj = U.me(ident, "lan")
+        CLP.ensure_pool("alice", t=now)
+        CLP.update_pool_config(pid, {"max_concurrent": 2}, who=ident, t=now)
+        AG.issue_provider_token(pid, "alice", t=now)
+        CLP.handle_provider_heartbeat(pid, {"sample_id": "s1", "observed_at": now, "reconciled": True, "sessions_ok": True, "sessions": [
+            {"name": "manual-cli-t4", "endpoint": "ep-cli-1", "accel": "T4", "high_mem": False},
+            {"name": "?", "endpoint": ep_a, "accel": "L4", "high_mem": True},
+            {"name": "?", "endpoint": ep_b, "accel": "T4", "high_mem": False},
+        ]}, provider_id="p1", t=now)
+        base = {"generated": now, "hosts": [], "projects": [], "ephemeral_ended": [], "colab_invitation_count": 0}
+        snap = {**base, "colab_pools": CLP.overview_pools_for_user(ident, snap=base)}
+        hv = CLP.get_pool_host_view(pid, who=ident, t=now)
+        self.assertEqual([s["source"] for s in hv["manual_sessions"]], ["cli", "web", "web"])
+        self.assertEqual([s["name"] for s in hv["adoptable_sessions"]], ["manual-cli-t4"])
+        js_before = (
+            "const fs=require('fs'),p=JSON.parse(fs.readFileSync(0,'utf8')),{mkCtx,run}=require('./tests/pages/dom.js'),reqs=[];"
+            "const f=async(u,o)=>{if(u.endsWith('/adopt'))reqs.push({u,body:JSON.parse(o.body)});return {ok:true,status:200,json:async()=>u.endsWith('/host')?p.hv:p.snap};};"
+            "const C=mkCtx(fs.readFileSync(p.ovJs,'utf8'),p.snap,{hash:'#/colab/mine/colab%3Aalice',filename:'overview.js',me:p.me,fetch:f});"
+            "const h=C.document.getElementById('view').innerHTML,m=h.match(/(<button[^>]*data-msrc=\"web\"[^>]*data-ep=\"m-s-kkb-usw4a0-3f8a9c1b\"[^>]*>)([\\s\\S]*?<\\/button>)/);"
+            "const nms=h.match(/<b class=\"prc-nm\"[^>]*>[^<]*<\\/b>/g)||[];"
+            "if(!m||!h.includes('网页实例 · 3f8a9c1b')||nms.some(x=>x.includes('>?<')||x.includes('title=\"?\"')))throw new Error('bad web card');"
+            "if(!m[2].includes('收编入池')||/data-(sname|hid|iid)=/.test(m[1]))throw new Error('bad btn:'+m[0]);"
+            "if(!h.includes('>网页<')||!h.includes('manual-cli-t4'))throw new Error('missing badge or cli');"
+            "const ds={};for(const kv of m[1].matchAll(/data-([a-z-]+)=\"([^\"]*)\"/g))ds[kv[1].replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]=kv[2];"
+            "(async()=>{await run(C,'colabPoolAct('+JSON.stringify(ds.cpAct)+','+JSON.stringify(ds)+')');console.log(JSON.stringify(reqs));})().catch(e=>{console.error(e);process.exit(1);});"
+        )
+        r1 = self._run_node(js_before, {"ovJs": str(self.render_dir / "overview.js"), "snap": snap, "hv": hv, "me": me_obj})
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        reqs = json.loads(r1.stdout)
+        self.assertEqual(reqs, [{"u": f"api/colab/pools/{pid}/adopt", "body": {"endpoint": ep_a}}])
+        code, _, raw = fixtures.memory_request("/" + reqs[0]["u"], tok, body=reqs[0]["body"])
+        res = json.loads(raw)
+        self.assertEqual((code, res.get("ok"), res["card"]["attach_by"], res["card"]["adopted"]), (200, True, "endpoint", True))
+        CLP.update_pool_config(pid, {"max_concurrent": 1}, who=ident, t=now)
+        snap2 = {**base, "colab_pools": CLP.overview_pools_for_user(ident, snap=base)}
+        self.assertFalse(next(s for s in CLP.get_pool_host_view(pid, who=ident, t=now)["manual_sessions"] if s["endpoint"] == ep_b)["adoptable"])
+        js_after = (
+            "const fs=require('fs'),p=JSON.parse(fs.readFileSync(0,'utf8')),{mkCtx}=require('./tests/pages/dom.js');"
+            "const h=mkCtx(fs.readFileSync(p.ovJs,'utf8'),p.snap,{hash:'#/colab/mine/colab%3Aalice',filename:'overview.js',me:p.me}).document.getElementById('view').innerHTML;"
+            "if((h.match(/data-colab-manual-src=\"web\"[\\s\\S]*?<\\/button>/g)||[]).some(x=>x.includes('3f8a9c1b')))throw new Error('adopted still manual');"
+            "const warm=(h.split('<div class=\"prc\"').slice(1).find(x=>x.includes('网页实例 · 3f8a9c1b'))||'');"
+            "const full=h.match(/<button[^>]*data-ep=\"m-s-full-aabbccdd\"[^>]*>/);"
+            "if(!warm||!warm.includes('>网页<')||warm.includes('data-colab-manual-src'))throw new Error('warm web card missing badge');"
+            "if(!full||!full[0].includes('disabled')||!h.includes('已满额，暂不可收编'))throw new Error('full not disabled');"
+        )
+        r2 = self._run_node(js_after, {"ovJs": str(self.render_dir / "overview.js"), "snap": snap2, "me": me_obj})
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
     def test_overview_profiles_snapshot_contract(self):
         """#690 U2 + S5：全档案快照覆盖 CAP_PROFILES 全部 10 类主机，且各工作台快照主机均带合法 caps 与 tags。"""
         from labmon import caps as CP

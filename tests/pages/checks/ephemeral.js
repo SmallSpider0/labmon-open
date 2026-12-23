@@ -5032,12 +5032,12 @@ module.exports = function register(ctx) {
     ok(!hMine.includes("colab-racks-bar"), "不应再渲染独立占行的 .colab-racks-bar");
     const racksSumMine = hMine.match(/<details class="dfold pool-racks-fold colab-racks-fold" data-cfold="colab-racks:colab:boss"[^>]*><summary>([\s\S]*?)<\/summary>/);
     ok(!!racksSumMine, "colab:boss 应渲染 colab-racks-fold 折叠标题");
-    has(racksSumMine[1], "可收编 1 台", "有可收编会话时保留简短提示");
+    has(racksSumMine[1], "可收编 2 台", "有可收编会话时保留简短提示");
     ok(!racksSumMine[1].includes("在线 2 台") && !racksSumMine[1].includes("近期历史 2 台"), "有分段开关时左栏不重复拼在线/历史计数");
     has(racksSumMine[1], 'class="seg colab-racks-seg"');
     has(racksSumMine[1], 'data-cp-act="racks-tab" data-cpid="colab:boss" data-tab="live"');
     has(racksSumMine[1], 'data-cp-act="racks-tab" data-cpid="colab:boss" data-tab="history"');
-    has(racksSumMine[1], "在线 (3)");
+    has(racksSumMine[1], "在线 (4)");
     has(racksSumMine[1], "近期历史 (2)");
     ok(!hMine.includes('data-colab-ended="colab-boss-ended-ok"'), "默认在线标签下不渲染历史列表");
 
@@ -6483,6 +6483,118 @@ module.exports = function register(ctx) {
     const hP2En = page(CP2En, "#/colab/shared/colab%3Aboss");
     const etaEn = (hP2En.match(/<span class="colab-q-myeta[\s\S]*?<\/span>/) || [""])[0];
     ok(!/[\u4e00-\u9fff]/.test(etaEn), "英文模式排队区最快开跑提示不应含裸中文：" + etaEn);
-    ok(etaEn.includes("Unknown") && !etaEn.includes("None queued"), "qN>0 且无预览时英文应显示 Unknown 而非 None queued：" + etaEn);
+    has(etaEn, "Unknown");
+    ok(!etaEn.includes("None queued"), "qN>0 且无预览时英文应显示 Unknown 而非 None queued：" + etaEn);
+  });
+
+  t("overview", "#1705 网页手工卡展示、收编载荷契约、禁用态、防重连点与已收编网页标签", async () => {
+    const now = 1770000000;
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"], token_scopes: ["read", "project", "admin"]};
+    const manualMix = [
+      {source: "cli", name: "manual-cli-t4", session_name: "manual-cli-t4", endpoint: "ep-cli-1", adoptable: true, accel: "T4", high_mem: false, status: "ACTIVE", host_id: "h-cli-1", instance_id: "inst-cli-1"},
+      {source: "web", name: "?", session_name: "", endpoint: "m-s-kkb-usw4a0-3f8a9c1b", adoptable: true, accel: "L4", high_mem: true, status: "ACTIVE", host_id: null, instance_id: null},
+      {source: "web", name: "?", session_name: "", endpoint: "demo-full", adoptable: false, accel: "T4", high_mem: false, status: "ACTIVE", host_id: null, instance_id: null},
+    ];
+    const mkSnap = (poolOverrides = {}) => ({
+      generated: now, hosts: [], projects: [], ephemeral_ended: [], colab_invitation_count: 0,
+      colab_pools: [{
+        pool_id: "colab:boss", owner: "boss", label: "Boss 池", members: ["boss"], shared: false, is_owner: true,
+        max_concurrent: 2, effective_cap: 2, gpu_order: ["L4", "T4"], high_mem: false,
+        provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
+        provider_info: {online: true, reconciled: true, configured: true, guard_version: 1, sessions_complete: true, last_seen: now - 10},
+        warm_cards_count: 1,
+        warm_cards: [{host_id: "colab-web-1", instance_id: "i-web-1", session_name: "web-demo99aa88bb1122", adopted: true, attach_by: "endpoint", endpoint: "m-s-adopted-99aa88bb", accel: "T4", high_mem: false, state: "warm_idle"}],
+        manual_sessions: structuredClone(manualMix),
+        adoptable_sessions: [{name: "legacy-only-cli", accel: "T4", high_mem: false, host_id: "h-legacy"}],
+        adoptable_sessions_count: 1,
+        waiting: [], waiting_total: 0, job_counts: {queued: 0, running: 0, done: 0, failed: 0},
+        member_stats: [{user: "boss", role: "owner", cu_total: 0, running: 0, queued: 0}],
+        ...poolOverrides,
+      }],
+    });
+    const adoptCalls = [];
+    let releaseAdopt = null;
+    let adoptResp = {ok: true, pool_id: "colab:boss", card: {}, absorbed: true};
+    const stubFetch = async (u, opts) => {
+      if (u === "api/colab/pools/colab:boss/adopt") {
+        const body = JSON.parse(opts?.body || "{}");
+        adoptCalls.push(body);
+        if (releaseAdopt) await new Promise(r => { releaseAdopt = r; });
+        return {ok: true, status: 200, json: async () => adoptResp};
+      }
+      if (u === "api/colab/pools/colab:boss/host") {
+        return {ok: true, status: 200, json: async () => ({
+          pool_id: "colab:boss", is_owner: true, provider_online: true, provider_status: "online",
+          provider: {online: true, reconciled: true, configured: true, guard_version: 1},
+          grab: {tasks: [], history: []},
+          manual_sessions: structuredClone(manualMix),
+          adoptable_sessions: [{name: "legacy-host-cli", accel: "T4"}],
+        })};
+      }
+      return {ok: true, status: 200, json: async () => mkSnap()};
+    };
+    const C = mkCtx(ovSrc, mkSnap(), {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", fetch: stubFetch, me: bossMe});
+    const h = page(C, "#/colab/mine/colab%3Aboss");
+    clean(h, "#1705 池卡手工会话与网页热卡");
+    // 1. manual_sessions 优先且不与 adoptable_sessions 相加；缺省或非数组回退旧字段
+    ok(run(C, 'colabManualSessions(D.colab_pools[0]).length') === 3, "manual_sessions 存在时绝不与 adoptable_sessions 相加");
+    ok(!h.includes("legacy-only-cli"), "存在 manual_sessions 时不得渲染旧 adoptable_sessions 项");
+    ok(run(C, 'colabManualSessions({adoptable_sessions:[{name:"old-cli",accel:"T4"}]}).length') === 1, "manual_sessions 缺省时回退 adoptable_sessions");
+    ok(run(C, 'colabManualSessions({manual_sessions:"bad",adoptable_sessions:[{name:"old-cli"}]}).length') === 1, "manual_sessions 非数组时回退 adoptable_sessions");
+    // 2. 网页手工卡与已收编网页热卡展示、DOM 属性契约及禁用原因
+    has(h, "网页实例 · 3f8a9c1b");
+    has(h, "L4 · 高内存");
+    has(h, "网页实例 · 99aa88bb");
+    const nmMatches = h.match(/<b class="prc-nm"[^>]*>[^<]*<\/b>/g) || [];
+    ok(nmMatches.length === 4 && nmMatches.every(x => !x.includes('title="?"') && !x.includes(">?<")),
+      "网页手工卡与已收编网页热卡标题绝不显示 ?：" + nmMatches.join(" | "));
+    ok(!h.includes("attach_by") && !h.includes("endpoint"), "页面不得暴露 attach_by/endpoint 内部术语");
+    has(h, "手工 3 台 · 可收编 2 台");
+    has(h, "已满额，暂不可收编");
+    const webBtn = h.match(/<button[^>]*data-msrc="web"[^>]*data-ep="m-s-kkb-usw4a0-3f8a9c1b"[^>]*>/);
+    ok(webBtn && !/data-(sname|hid|iid)=/.test(webBtn[0]), "网页手工卡按钮严禁携带 sname/hid/iid：" + (webBtn && webBtn[0]));
+    const fullBtn = h.match(/<button[^>]*data-ep="demo-full"[^>]*>/);
+    ok(fullBtn && fullBtn[0].includes("disabled"), "adoptable=false 的网页手工卡按钮应禁用");
+    // 3. 满额二次拦截 + 网页/CLI 载荷契约 + already_adopted + 防重连点
+    await run(C, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"web", ep:"demo-full"})');
+    ok(adoptCalls.length === 0, "adoptable=false 时直接调用也应拦截不发请求");
+    releaseAdopt = true;
+    const p1 = run(C, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"web", ep:"m-s-kkb-usw4a0-3f8a9c1b", sname:"?", hid:"bad", iid:"bad"})');
+    await Promise.resolve();
+    const hBusy = el(C, "view").innerHTML;
+    has(hBusy, "收编中…");
+    const p2 = run(C, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"web", ep:"m-s-kkb-usw4a0-3f8a9c1b"})');
+    ok(adoptCalls.length === 1, "收编请求在途期间重复触发不应发第二次请求");
+    adoptResp = {ok: true, pool_id: "colab:boss", card: {}, absorbed: true, already_adopted: true};
+    const done = releaseAdopt;
+    releaseAdopt = null;
+    if (typeof done === "function") done();
+    await Promise.all([p1, p2]);
+    ok(JSON.stringify(Object.keys(adoptCalls[0])) === '["endpoint"]' && adoptCalls[0].endpoint === "m-s-kkb-usw4a0-3f8a9c1b",
+      "网页手工卡收编请求体必须严格只传 {endpoint}：" + JSON.stringify(adoptCalls[0]));
+    has(el(C, "view").innerHTML, "已在池 colab:boss 中");
+    await run(C, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"cli", sname:"manual-cli-t4", ep:"ep-cli-1", hid:"h-cli-1", iid:"inst-cli-1"})');
+    ok(adoptCalls[1].session_name === "manual-cli-t4" && adoptCalls[1].endpoint === "ep-cli-1" && adoptCalls[1].host_id === "h-cli-1" && adoptCalls[1].instance_id === "inst-cli-1",
+      "CLI 手工卡收编应保留既有字段并带上 endpoint：" + JSON.stringify(adoptCalls[1]));
+    // 4. 托管/抢卡抽屉与设置供给端抽屉同步消费 /host 的 manual_sessions
+    run(C, 'nav("#/colab/grab/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hGrab = el(C, "drwp").innerHTML;
+    clean(hGrab, "#1705 抢卡抽屉手工会话");
+    has(hGrab, 'data-colab-manual-sec="1"');
+    has(hGrab, "网页实例 · 3f8a9c1b");
+    ok(!hGrab.includes("legacy-host-cli"), "抢卡抽屉优先使用 manual_sessions 不叠加旧列表");
+    run(C, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hEdit = el(C, "drwp").innerHTML;
+    clean(hEdit, "#1705 设置抽屉手工会话");
+    has(hEdit, 'data-colab-manual-sec="1"');
+    has(hEdit, "网页实例 · 3f8a9c1b");
+    // 5. 英文模式零裸中文
+    const CE = mkCtx(ovSrc, mkSnap({label: "Boss Pool"}), {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: {...bossMe, lang: "en", resolved_lang: "en"}});
+    const hEn = page(CE, "#/colab/mine/colab%3Aboss");
+    has(hEn, "Web runtime · 3f8a9c1b");
+    has(hEn, "Pool full; can’t adopt yet");
+    ok(!/[\u4e00-\u9fff]/.test(hEn.split("Boss Pool").join("")), "英文模式池卡不应含裸中文");
   });
 };

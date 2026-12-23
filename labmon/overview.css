@@ -3472,6 +3472,15 @@ body.more-open { overflow: hidden; }
 .colab-guard-item.is-acc, .colab-guard-item.is-acc b { color: var(--accent); }
 .colab-guard-item.is-warn, .colab-guard-item.is-warn b { color: var(--warn); }
 .colab-guard-item.is-bad, .colab-guard-item.is-bad b { color: var(--bad); }
+.colab-manual-sub { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.colab-manual-sub-hd { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.colab-manual-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.colab-manual-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); min-width: 0; }
+.colab-manual-info { flex: 1 1 160px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.colab-manual-hd { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.colab-manual-nm { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.colab-manual-desc { overflow-wrap: anywhere; }
+.colab-manual-act { flex: none; display: inline-flex; align-items: center; margin-left: auto; }
 .colab-supply-banner { margin: 8px 0 10px; padding: 9px 12px; border: 1px solid color-mix(in srgb, var(--warn) 48%, var(--line)); border-radius: 9px; background: color-mix(in srgb, var(--warn) 7%, var(--card)); display: flex; flex-direction: column; gap: 5px; }
 .colab-supply-banner.is-bad { border-color: color-mix(in srgb, var(--bad) 54%, var(--line)); background: color-mix(in srgb, var(--bad) 7%, var(--card)); }
 .colab-upgrade-banner .colab-manual-inline { margin-top: 2px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, var(--warn) 28%, var(--line)); }
