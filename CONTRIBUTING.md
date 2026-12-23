@@ -61,7 +61,7 @@ python3 tests/run.py sim --seeds 20 --steps 8   # 确定性多机调度不变量
   python3.8 -m py_compile tools/issue_watch.py labmon/state.py labmon/worker/pure.py
   ```
 
-- **改动页面模板或前端脚本（`labmon/overview.html`、`labmon/page.html`、`labmon/common.js`、`labmon/overview_js/`）**：
+- **改动页面模板或前端脚本（`labmon/overview.html`、`labmon/page.html`、`labmon/common.js`、`labmon/overview_js/`、`labmon/page_js/`）**：
   - 页面测试用 `python3 tests/run.py tests/test_pages.py`，由 Node DOM 桩渲染并检查页面。
   - 编码代理严禁启动本机或无头浏览器。桌面宽屏、375 像素窄屏和控制台由总控通过内置浏览器或安排人工核验。合成数据预览步骤见 [`tests/pages/README.md`](tests/pages/README.md)。
 

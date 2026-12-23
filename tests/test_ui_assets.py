@@ -99,9 +99,14 @@ class PageAssetsTest(SmallTest):
                 self.assertEqual(name, f"{base}.{hashlib.sha256(raw).hexdigest()[:12]}.{ext}")
                 self.assertIn(prefix + name, http)
                 self.assertIn(raw.decode(), inline)
-                if ext == "css" or src == "page.js":
+                if ext == "css":
                     self.assertEqual(raw.decode(), (C.HERE / src).read_text(encoding="utf-8"))
                     self.assertTrue(deploy.is_page("labmon/" + src))
+                elif src == "page.js":
+                    rels = [r for r in re.findall(r"/\*__JS:([A-Za-z0-9_./-]+\.js)__\*/", (C.HERE / tpl).read_text(encoding="utf-8")) if r != "common.js"]
+                    self.assertEqual(raw.decode(), "\n".join((C.HERE / r).read_text(encoding="utf-8") for r in rels))
+                    for r in rels:
+                        self.assertTrue(deploy.is_page("labmon/" + r))
             self.assertIn("<style>" + (C.HERE / (stem + ".css")).read_text(encoding="utf-8") + "</style>", inline)
 
     def test_package_data_and_wheel(self):
@@ -289,8 +294,9 @@ class PageVersionTest(MediumTest):
         root = fixtures.isolated(self, primary=True)
         tok = fixtures.make_token()
         with fixtures.page_assets(root):
-            for src in ("overview.css", "page.css", "page.js"):
-                stem, ext = src.split(".")
+            for src in ("overview.css", "page.css", "page_js/core.js"):
+                stem = "page" if src.startswith("page_js/") else src.split(".")[0]
+                ext = src.rsplit(".", 1)[1]
                 tpl = stem + ".html"
                 before = C.ui_version()
                 old = set(C.static_assets())

@@ -179,6 +179,20 @@ class PagesTest(LargeTest):
             with self.assertRaises(FileNotFoundError, msg=bad):
                 C._inline_js(bad)
 
+    def test_page_js_split_and_inlining(self):
+        """#1711：page_js/*.js 全部内联进 page.html、可单独通过语法检查，且旧单文件已移除。"""
+        pkg = Path(ROOT, "labmon")
+        self.assertFalse((pkg / "page.js").exists(), "旧单文件 labmon/page.js 应已同提交删除")
+        pg_tpl = (pkg / "page.html").read_text(encoding="utf-8")
+        self.assertNotIn("/*__JS:page.js__*/", pg_tpl)
+        js_files = sorted((pkg / "page_js").glob("*.js"))
+        self.assertTrue(js_files, "labmon/page_js 下没有拆出的脚本")
+        for p in js_files:
+            rel = p.relative_to(pkg).as_posix()
+            self.assertIn(f"/*__JS:{rel}__*/", pg_tpl, f"page.html 漏内联 {rel}")
+            r = subprocess.run([NODE, "--check", str(p)], capture_output=True, text=True, encoding="utf-8", timeout=30)
+            self.assertEqual(r.returncode, 0, f"{rel} 语法错误：\n{r.stderr}")
+
     def test_snapshots_have_no_real_names(self):
         """构造的快照里只许假名：没有真实网段、真人名字、真作业名。"""
         blob = json.dumps([fn() for fn in {**S.ALL, **S.EXTRA}.values()], ensure_ascii=False)
@@ -307,14 +321,16 @@ class PagesTest(LargeTest):
 
         self._assert_help_deep_links(pkg, help_src, m.group(1))
 
-        # 校验项目页 page.js 的 PAGE_HELP_TIPS 双向匹配（零死 key、零孤儿 key，#769）
-        page_js = (pkg / "page.js").read_text(encoding="utf-8")
+        # 校验项目页 page_js/*.js 的 PAGE_HELP_TIPS 双向匹配（零死 key、零孤儿 key，#769）
+        pg_files = sorted((pkg / "page_js").glob("*.js"))
+        self.assertTrue(pg_files, "labmon/page_js 下没有拆出的脚本")
+        page_js = "\n".join(p.read_text(encoding="utf-8") for p in pg_files)
         pm = re.search(r"const PAGE_HELP_TIPS\s*=\s*\{(.*?)\n\};", page_js, re.S)
-        self.assertIsNotNone(pm, "page.js 缺少 PAGE_HELP_TIPS 定义")
+        self.assertIsNotNone(pm, "page_js 缺少 PAGE_HELP_TIPS 定义")
         p_defined = set(re.findall(r"^\s{2}([a-zA-Z0-9_]+)\s*:\s*\{", pm.group(1), re.M))
         p_used = set(re.findall(r"""\bhelpTip\(\s*["']([a-zA-Z0-9_]+)["']\s*\)""", page_js))
-        self.assertEqual(sorted(p_used - p_defined), [], f"page.js 引用了未定义的微提示 key：{sorted(p_used - p_defined)}")
-        self.assertEqual(sorted(p_defined - p_used), [], f"page.js 存在未引用的孤儿微提示 key：{sorted(p_defined - p_used)}")
+        self.assertEqual(sorted(p_used - p_defined), [], f"page_js 引用了未定义的微提示 key：{sorted(p_used - p_defined)}")
+        self.assertEqual(sorted(p_defined - p_used), [], f"page_js 存在未引用的孤儿微提示 key：{sorted(p_defined - p_used)}")
 
         # 校验全仓所有 DH.help("...") 均命中 HELP_SECTIONS 有效章节（#757）
         sec_ids = set(re.findall(r'^\s+id:\s*"([a-zA-Z0-9_]+)"', help_src, re.M))

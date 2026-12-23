@@ -195,6 +195,7 @@ class ClientDistTest(LargeTest):
         shutil.copytree(source / "locales", package / "locales")
         shutil.copytree(source / "types", package / "types")
         shutil.copytree(source / "overview_js", package / "overview_js")
+        shutil.copytree(source / "page_js", package / "page_js")
         skill = repo / "skills/lab-experiments"
         skill.mkdir(parents=True)
         (skill / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
@@ -333,7 +334,7 @@ class ClientDistTest(LargeTest):
                                   "labmon/README.en.md", "labmon/docs/onboarding.en.md",
                                   "labmon/examples/monitor.toml", "labmon/worker/__init__.py", "labmon/worker/pure.py", "labmon/worker/core.py",
                                   "labmon/colab_pool/__init__.py",
-                                  "labmon/overview.css", "labmon/page.css", "labmon/page.js", "labmon/types/api.d.ts",
+                                  "labmon/overview.css", "labmon/page.css", "labmon/page_js/core.js", "labmon/page_js/app.js", "labmon/types/api.d.ts",
                                   "labmon/overview.html", "labmon/common.js", "labmon/overview_js/core.js", "labmon/overview_js/app.js"}, names)
             self.assertFalse({"labmon/docs/intro.html", "labmon/docs/sub/deep.md", "labmon/skills/other/SKILL.md"} & names)
             self.assertEqual(SKILL_MD.encode(), z.read("labmon/skills/lab-experiments/SKILL.md"))
