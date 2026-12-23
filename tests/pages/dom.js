@@ -81,7 +81,7 @@ function compilePage(script, filename, hasExplicitMe) {
 // me：页面上的 ME（看板服务发页面时填的「我是谁」）；不给时模板里还没填的按管理员（ADMIN_ME），看板服务已填好的（部署时的 smoke.js）照原样
 // fetch：页面一装进来就拿到的 fetch（common.js 在它外面包一层：401 回登录页）；缺省永远不回
 // path：经看板服务打开时的路径（缺省 /：工作台在看板根）；反代加了前缀的写 /pfx/、/pfx/p/proj-a/（#165）
-function mkCtx(script, D, {hash = "#/", filename = "page.js", protocol = "http:", embed = false, me, fetch, path = "/", search = ""} = {}) {
+function mkCtx(script, D, {hash = "#/", filename = "page.js", protocol = "http:", embed = false, me, fetch, path = "/", search = "", i18n} = {}) {
   const qs = search && !search.startsWith("?") ? "?" + search : (search || "");
   const ctx = vm.constants?.DONT_CONTEXTIFY ? vm.createContext(vm.constants.DONT_CONTEXTIFY) : vm.createContext({});
   Object.assign(ctx, {
@@ -105,6 +105,7 @@ function mkCtx(script, D, {hash = "#/", filename = "page.js", protocol = "http:"
     fetch: fetch || (() => new Promise(() => {})),
   });
   ctx.window = ctx.top = ctx.self = ctx.parent = ctx.globalThis = ctx;
+  if (i18n && typeof i18n === "object") ctx.__LABMON_I18N__ = structuredClone(i18n);
   if (embed) ctx.top = ctx.parent = {frameChanged() {}};
   const {compiled, wantMe} = compilePage(script, filename, me !== undefined);
   const init = {d: JSON.stringify(D), me: wantMe ? JSON.stringify(me === undefined ? ADMIN_ME : me) : null};

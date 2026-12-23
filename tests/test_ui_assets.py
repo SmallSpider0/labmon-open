@@ -81,7 +81,7 @@ def _scan_svg_non_scaling(html):
 class PageAssetsTest(SmallTest):
     def test_http_and_single_file_bytes(self):
         assets = C.static_assets()
-        self.assertEqual(len(assets), 5)
+        self.assertEqual(len(assets), 7)
         for stem, prefix in (("overview", "assets/"), ("page", "../../assets/")):
             tpl = stem + ".html"
             data = {"text": "/*__JS:page.js__*//*__CSS__*/</script>"}
@@ -91,7 +91,7 @@ class PageAssetsTest(SmallTest):
             self.assertNotIn("<style>", http)
             self.assertNotIn("<script src=", inline)
             self.assertNotIn('rel="stylesheet"', inline)
-            for src in ("common.js", stem + ".css", stem + ".js"):
+            for src in (f"i18n-{stem}.js", "common.js", stem + ".css", stem + ".js"):
                 base, ext = src.split(".")
                 name, = [n for n in assets if n.startswith(base + ".") and n.endswith("." + ext)]
                 raw, packed, _ = assets[name]
@@ -108,6 +108,53 @@ class PageAssetsTest(SmallTest):
                     for r in rels:
                         self.assertTrue(deploy.is_page("labmon/" + r))
             self.assertIn("<style>" + (C.HERE / (stem + ".css")).read_text(encoding="utf-8") + "</style>", inline)
+
+    def test_i18n_split_budgets_and_domain_isolation(self):
+        """#1710：独立词典与按页拆域体积预算、域隔离及离线单文件自包含。"""
+        from labmon import i18n
+
+        assets = C.static_assets()
+        by_stem = {k.split(".", 1)[0]: assets[k] for k in assets}
+        common_raw, common_gz, _ = by_stem["common"]
+        i18n_ov_raw, i18n_ov_gz, _ = by_stem["i18n-overview"]
+        i18n_pg_raw, i18n_pg_gz, _ = by_stem["i18n-page"]
+        self.assertLess(len(common_gz), 200_000, f"common.js gzip 过大：{len(common_gz)} B")
+        self.assertNotIn(b"/*__PY:locales__*/", common_raw)
+        self.assertLess(len(i18n_pg_gz), len(i18n_ov_gz))
+
+        def _extract_dict(raw_bytes: bytes) -> dict:
+            txt = raw_bytes.decode("utf-8")
+            marker = "})("
+            return json.loads(txt[txt.index(marker) + len(marker) : txt.rindex(");")])
+
+        ov_dict, pg_dict = _extract_dict(i18n_ov_raw), _extract_dict(i18n_pg_raw)
+        for lang in i18n.SUPPORTED_LANGS:
+            self.assertEqual(set(ov_dict[lang]), set(i18n.FRONTEND_NAMESPACES))
+            self.assertEqual(set(pg_dict[lang]), {"common", "member"})
+            for excluded in ("auth", "admin", "colab", "disk", "onboard", "help"):
+                self.assertNotIn(excluded, pg_dict[lang])
+            full_common = i18n.frontend_bundle()[lang]["common"]
+            self.assertLessEqual(set(i18n.LOGIN_COMMON_KEYS), set(full_common))
+            lg_bundle = i18n.frontend_bundle(scope="login")[lang]
+            self.assertEqual(set(lg_bundle), {"auth", "common"})
+            self.assertEqual(set(lg_bundle["common"]), set(i18n.LOGIN_COMMON_KEYS))
+        with self.assertRaises(ValueError):
+            i18n.frontend_bundle(scope="unknown")
+
+        login_html = C.render_page("login.html", {"empty": False, "entry": "lan", "entry_name": "内网入口", "next": "", "pw_min": 8, "lock_min": 15, "fails": 5})
+        login_gz = gzip.compress(login_html.encode("utf-8"), compresslevel=6)
+        self.assertLess(len(login_gz), 150_000, f"login.html gzip 过大：{len(login_gz)} B")
+        self.assertNotIn("function morphHtml", login_html)
+        self.assertNotIn('"admin":{', login_html)
+        self.assertNotIn('"colab":{', login_html)
+        self.assertIn("registerI18n", login_html)
+
+        pg_inline = C.render_page("page.html", {})
+        self.assertIn(i18n_pg_raw.decode("utf-8"), pg_inline)
+        self.assertIn(common_raw.decode("utf-8"), pg_inline)
+        self.assertNotIn('"admin":{', pg_inline)
+        self.assertNotIn('"colab":{', pg_inline)
+        self.assertNotIn('"help":{', pg_inline)
 
     def test_package_data_and_wheel(self):
         """用工作树包目录的 tar 替代 Git 读取，走真实 wheel 编码，不创建提交。"""

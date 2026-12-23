@@ -16,6 +16,32 @@ from .state import cached_json
 SUPPORTED_LANGS = ("zh-CN", "en")
 _BY_PRIMARY = {lang.split("-")[0]: lang for lang in SUPPORTED_LANGS}
 FRONTEND_NAMESPACES = ("common", "auth", "member", "disk", "colab", "onboard", "admin", "help")
+LOGIN_COMMON_KEYS = (
+    "aria_all_nav",
+    "aria_details",
+    "aria_help_tip",
+    "aria_nav",
+    "close",
+    "lang_auto",
+    "lang_current",
+    "lang_effective",
+    "lang_menu_auto",
+    "lang_menu_zh",
+    "lang_zh",
+    "language",
+    "net_down",
+    "net_say_gave",
+    "net_say_poll",
+    "net_say_write",
+    "req_timeout",
+    "request_failed",
+    "sign_in",
+)
+PAGE_I18N_SCOPES: dict[str, tuple[str, ...]] = {
+    "overview": FRONTEND_NAMESPACES,
+    "page": ("common", "member"),
+    "login": ("auth", "common"),
+}
 LOCALES = Path(__file__).resolve().parent / "locales"
 PLACEHOLDER = re.compile(r"\{([a-zA-Z_][a-zA-Z_0-9]*)\}")
 _LANGUAGE = re.compile(r"([a-z]+)(?:-[a-z0-9]+)*(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?|\.\d{1,3}))?", re.I)
@@ -178,11 +204,25 @@ def notice(key: str, *, title: str = "", title_params: Mapping[str, object] | No
     return msg
 
 
-def frontend_bundle(root: Path | None = None) -> dict[str, dict[str, dict[str, str]]]:
-    """只导出页面用到的域。cached_json 按文件签名失效，返回副本。"""
+def frontend_bundle(root: Path | None = None, *, scope: str | None = None) -> dict[str, dict[str, dict[str, str]]]:
+    """按页面域导出前端词典（默认返回全量 8 域）。cached_json 按文件签名失效，返回副本。"""
     root = root or LOCALES
-    return {lang: {ns: cached_json(root / lang / (ns + ".json")) or {} for ns in FRONTEND_NAMESPACES}
-            for lang in SUPPORTED_LANGS}
+    if scope is None:
+        namespaces = FRONTEND_NAMESPACES
+    else:
+        namespaces = PAGE_I18N_SCOPES.get(scope)
+        if namespaces is None:
+            raise ValueError(f"未知前端词典域：{scope}")
+    out: dict[str, dict[str, dict[str, str]]] = {}
+    for lang in SUPPORTED_LANGS:
+        domains: dict[str, dict[str, str]] = {}
+        for ns in namespaces:
+            words = cached_json(root / lang / (ns + ".json")) or {}
+            if scope == "login" and ns == "common":
+                words = {k: words[k] for k in LOGIN_COMMON_KEYS if k in words}
+            domains[ns] = words
+        out[lang] = domains
+    return out
 
 
 CLI_PREF = ContextVar("cli_pref", default="auto")

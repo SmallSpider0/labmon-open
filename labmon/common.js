@@ -6,12 +6,36 @@
 /** @typedef {import("./types/api").AnnouncementItem} AnnouncementItem */
 /** @typedef {import("./types/api").AnnouncementLevel} AnnouncementLevel */
 /* 项目页（page.html）与看板（overview.html）共用：渲染时内联进页面（file:// 打开也能用）。 */
-/** @type {Record<string, Record<string, Record<string, string>>> | null} */
-const I18N = /*__PY:locales__*/null;
+/*__LOGIN_CORE_START__*/
+/** @type {Record<string, Record<string, Record<string, string>>>} */
+var I18N = (typeof window !== "undefined" && /** @type {any} */ (window).__LABMON_I18N__) || {};
+if (typeof window !== "undefined") /** @type {any} */ (window).__LABMON_I18N__ = I18N;
+/**
+ * 合并前端双语词典到唯一全局 I18N 表（由独立词典脚本 i18n-<scope>.<hash>.js 或离线内联脚本调用）。
+ * @param {Record<string, Record<string, Record<string, string>>> | null | undefined} dict
+ */
+function registerI18n(dict) {
+  if (!I18N) I18N = (typeof window !== "undefined" && /** @type {any} */ (window).__LABMON_I18N__) || {};
+  if (typeof window !== "undefined") /** @type {any} */ (window).__LABMON_I18N__ = I18N;
+  if (!dict || typeof dict !== "object") return I18N;
+  for (const lang of Object.keys(dict)) {
+    const src = dict[lang];
+    if (!src || typeof src !== "object") continue;
+    const dst = I18N[lang] || (I18N[lang] = {});
+    for (const ns of Object.keys(src)) {
+      const entries = src[ns];
+      if (!entries || typeof entries !== "object") continue;
+      dst[ns] = dst[ns] ? Object.assign(dst[ns], entries) : Object.assign({}, entries);
+    }
+  }
+  return I18N;
+}
+if (typeof window !== "undefined") /** @type {any} */ (window).registerI18n = registerI18n;
 // 经 labmon serve（http）打开时原地取新快照；file:// 打开时整页重载
 const LIVE = location.protocol.startsWith("http");
 let OFFLINE = null, BUSY = false;
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+/*__LOGIN_CORE_END__*/
 const tip = s => `data-tip="${esc(s)}"`;
 const pad = n => String(n).padStart(2, "0");
 const GIB = 2 ** 30;
@@ -207,6 +231,7 @@ function sortEnd(ok) {
    json 为真时一并读响应体；已收到响应头的请求不重发，读响应体时断开也用 netText。
    其余写请求不重发：连接可能断在服务做完之后，重发就做了两遍；只说一句让人看页面、没变再点。
    定时取数（两页的 poll）不重试，交给 pollNet：顶栏标连不上、提早再取，取到了复位 ---------- */
+/*__LOGIN_CORE_START__*/
 const NET_WAIT = [1, 2, 3, 5, 8];          // 自动重试前等的秒数，合计约 19 秒，盖得住一次重启（平时几秒）
 const netText = (how = "down") => {
   const base = t("common.net_down");
@@ -287,6 +312,7 @@ async function api(url, opt = {}, {retry = false, onWait, json = false, signal, 
     }
   }
 }
+/*__LOGIN_CORE_END__*/
 // 定时取数的结果：取到了传 null（复位，返回 null）；出错返回顶栏的字，连不上时按 NET_WAIT 提早再调 again（不等下一个 15 秒）
 let NETT = 0, NETN = 0;
 function pollNet(e, again) {
@@ -345,7 +371,9 @@ const offBadge = (off, tail = "") => off ? `<span class="sm" style="color:var(--
 /* ---------- 写请求：页面上的 POST 都经 postJSON，一律带 JSON 类型（看板服务只认 application/json 的 POST，防别的网站用表单跨站提交，#158）；
    不另写发 POST 的 fetch：漏了类型的那个按钮会被服务拒掉（415；tests/test_pages.py 查模板里只有这一处 POST）。body 缺省 {}；
    how 传给 api：只有做两遍也没事的（立即采集、立即探测）才带 {retry: true} ---------- */
+/*__LOGIN_CORE_START__*/
 const postJSON = (url, body = {}, how) => api(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}, how);
+/*__LOGIN_CORE_END__*/
 const sendJSON = (method, url, body = {}, how) => api(url, {method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}, how);
 
 // 两页各自跟踪一轮。点击去重，配置写入后的显式 true/false 则重新选轮，避免漏掉后一次变更。
@@ -537,11 +565,13 @@ function toLogin() {
   w.location.href = new URL((m ? "../../" : "") + "login?next=" + encodeURIComponent(m ? m[1] : ""), w.location.href).href + w.location.hash;
 }
 /* ---------- 本机存的设置（JSON；读写出错当没有）：mkStore(前缀, 存储) 给 get(k, d) / set(k, v) / del(k)。工作台 ST（labmon:），项目页 SS / LS（labmon:p:<id>[:u:<viewer>]:，分 session 与 local） ---------- */
+/*__LOGIN_CORE_START__*/
 const mkStore = (prefix, sto = localStorage) => ({
   get(k, d) { try { const v = sto.getItem(prefix + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { sto.setItem(prefix + k, JSON.stringify(v)); } catch (e) {} },
   del(k) { try { sto.removeItem(prefix + k); } catch (e) {} },
 });
+/*__LOGIN_CORE_END__*/
 
 /* ---------- 前端版本指纹与安全自动刷新（#559、#823，工作台、项目页、单机视图共用唯一实现）：
    - 服务端在已登录响应（含 304）统一附带 X-Labmon-UI-Version（12 位短哈希），HTML 壳通过 <meta name="labmon-ui-version"> 锁定首屏基准；
@@ -1165,10 +1195,12 @@ const canAckNoWorkAlert = a => !!(
 /**
  * 返回相对看板根的接口前缀（独立项目页 `/p/<id>/` 为 `../../`，工作台首页为空串）。
  */
+/*__LOGIN_CORE_START__*/
 function apiRootPrefix() {
   const p = typeof location !== "undefined" ? (location.pathname || "") : "";
   return /(?:^|\/)(p\/[^/]+\/)(?:index\.html)?$/.test(p) ? "../../" : "";
 }
+/*__LOGIN_CORE_END__*/
 /**
  * 生成已升级 no_work:* 完工提醒右侧的「我知道了」小按钮 HTML（双页共用；无写权限或离线隐藏）。
  * @param {string} pid
@@ -6101,6 +6133,7 @@ document.addEventListener("keydown", e => {
 }, true);
 
 /* ---------- 全站唯一中英双语运行时与语言切换控件（#1491，登录页、工作台、项目页共用） ---------- */
+/*__LOGIN_CORE_START__*/
 const LANG_STORAGE_KEY = "labmon_lang";
 const LANG_STO = mkStore("", localStorage);
 /** @type {readonly ("auto" | "zh-CN" | "en")[]} */
@@ -6525,6 +6558,7 @@ function langInit() {
   listen(window, "resize", () => { if (LANG_POP) langPopPlace(); });
 }
 langInit();
+/*__LOGIN_CORE_END__*/
 
 /* ---------- 全站唯一浅深主题控制器与切换浮层（#1293，工作台、项目页、登录页共用） ---------- */
 const THEME_STORAGE_KEY = "labmon_theme";
