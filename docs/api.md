@@ -475,7 +475,7 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 
 ### 项目页与项目快照
 
-`GET /p/<id>/`、`/p/<id>/index.html` 与 `/p/<id>/snapshot.json` 共用当前查看者的完整项目视图。项目主人和管理员可读，无主项目限管理员。Colab 池详情按实时成员资格裁剪，管理员也受此限制。快照缺失或无法解析时返回 503，页面只带当前账号信息和自动刷新提示，JSON 返回 `{}`。在线请求不读取离线 `out/index.html`，`labmon render` 仍可生成供 `file://` 打开的单文件。
+`GET /p/<id>/`、`/p/<id>/index.html` 与 `/p/<id>/snapshot.json` 共用当前查看者的完整项目视图。项目主人和管理员可读，无主项目限管理员。Colab 池详情按实时成员资格裁剪，管理员也受此限制。快照缺失或无法解析时返回 503，页面只带当前账号信息和自动刷新提示，JSON 返回 `{}`。在线请求不读取离线 `out/index.html`。采集完成时无需等待[后台导出](workbench.md)。`labmon render` 每次都同步读取最新的 `snapshot.json`，立即重写供 `file://` 打开的单文件。
 
 `generated` 随采集更新。`content_rev` 和 [`revisions` 分区版本](schema.md#项目内容版本)只在同一项目和查看者下比较。权限、池成员或可见公告变化时，即使尚未再次采集，在线 `content_rev` 也会更新。下面三个 GET 同样要求 `read` 和项目查看权，先按当前权限投影。未登录返回 401，无权返回 403。均支持 `Cache-Control: private, no-cache` 与 `If-None-Match`，命中返回 304。
 

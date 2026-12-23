@@ -5420,24 +5420,7 @@ class ServePerf518Test(MediumTest):
             S.proj_events(proj, days=30)
             self.assertEqual(spy_occ30.call_count, 1)
 
-        # 7. Overview.once() 离线 overview/index.html 按 HTML_WRITE_EVERY_S 节流写入
-        ov_col = S.Overview([proj])
-        html_flags: list[bool] = []
-        def fake_collect(projs, *, write_html=True):
-            html_flags.append(write_html)
-            if write_html:
-                (state_dir() / "index.html").write_text("ok", encoding="utf-8")
-            return {"generated": time.time(), "notices": [], "hosts": [], "projects": [], "regs": []}
-        with mock.patch.object(O, "collect", side_effect=fake_collect), \
-                mock.patch.object(S.FO, "auto_tick", return_value=[]), \
-                mock.patch.object(O, "relaunch", return_value=[]):
-            ov_col.once()
-            ov_col.once()
-            ov_col._last_html -= S.HTML_WRITE_EVERY_S + 1
-            ov_col.once()
-        self.assertEqual(html_flags, [True, False, True])
-
-        # 8. POST /collect 与 _Collector 默认超时上限收紧至 COLLECT_HTTP_TIMEOUT (45s)
+        # 7. POST /collect 与 _Collector 默认超时上限收紧至 COLLECT_HTTP_TIMEOUT (45s)
         self.assertEqual(srv.overview.TIMEOUT, S.COLLECT_HTTP_TIMEOUT)
         self.assertEqual(proj.TIMEOUT, S.COLLECT_HTTP_TIMEOUT)
         self.assertLessEqual(S.COLLECT_HTTP_TIMEOUT, 45)
@@ -5880,6 +5863,158 @@ class ServePerf524Test(MediumTest):
             spy_p.assert_called_once_with(timeout=S.COLLECT_HTTP_TIMEOUT, fresh=True)
 
 
+class OfflineHTMLTest(MediumTest):
+    def setUp(self):
+        fixtures.isolated(self, reset_overview=True, fake_gpus="")
+        PJ.put_config("demo", 'id = "demo"\ntitle = "示例"\n')
+        self.proj = Project("demo")
+        self.page = self.proj.out / "index.html"
+        self.queue = S._OfflineHTML()
+        self.proj.offline = self.queue
+        self.addCleanup(self.queue.close)
+
+    def drain(self):
+        with self.queue.cond:
+            self.assertTrue(self.queue.cond.wait_for(lambda: not self.queue.pending and not self.queue.active, 5))
+
+    def test_heartbeat_content_ui_and_missing(self):
+        self.assertEqual(S.HTML_WRITE_EVERY_S, 1800)
+        snap = C.collect(self.proj.cfg, self.proj.out, use_ssh=False, write_html=False)
+        with mock.patch.object(C, "collect", return_value=snap) as collect, \
+                mock.patch.object(C, "render_page", wraps=C.render_page) as render, \
+                mock.patch.object(C, "ui_version", return_value="v1") as ui, \
+                mock.patch.object(S.time, "monotonic", return_value=100) as clock:
+            def check(count):
+                snap["generated"] += 1
+                self.assertIsNone(self.proj.once())
+                self.drain()
+                self.assertEqual(render.call_count, count)
+                self.assertFalse(collect.call_args.kwargs["write_html"])
+
+            check(1)
+            self.assertIn(snap["content_rev"], self.page.read_text())
+            clock.return_value += 1800
+            check(1)
+            check(1)
+            snap.pop("content_rev")
+            check(1)
+            snap["title"] = "内容变化"
+            C.project_revisions(snap)
+            check(2)
+            self.assertIn("内容变化", self.page.read_text())
+            ui.return_value = "v2"
+            clock.return_value += 1799
+            check(2)
+            clock.return_value += 1
+            check(3)
+            clock.return_value += 1800
+            check(3)
+            self.page.unlink()
+            check(4)
+            self.assertTrue(self.page.is_file())
+
+    def test_collect_during_render_and_lease_loss(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked(*args):
+            entered.set()
+            release.wait(5)
+            return "不应写入"
+
+        with mock.patch.object(C, "render_page", side_effect=blocked):
+            try:
+                self.assertIsNone(self.proj.once())
+                self.assertTrue(entered.wait(5))
+                self.assertIsNone(self.proj.once())
+                self.assertFalse(self.page.exists())
+                with mock.patch.object(S.LS, "primary", return_value=False):
+                    release.set()
+                    self.drain()
+                    self.assertIsNotNone(self.proj.once())
+            finally:
+                release.set()
+        self.assertFalse(self.page.exists())
+        self.queue.close()
+        self.assertFalse(self.queue.thread.is_alive())
+
+    def test_server_serializes_and_coalesces(self):
+        with mock.patch.object(Server, "server_bind"), mock.patch.object(Server, "server_activate"):
+            server = Server(("127.0.0.1", 0), [self.proj])
+        self.addCleanup(server.server_close)
+        self.addCleanup(S.FO.clear_wake_hook, server.overview.wake.set)
+        self.addCleanup(S.FG.clear_grab_wake_hook, server.grab_sched.wake.set)
+        PJ.put_config("second", 'id = "second"\n')
+        with mock.patch.object(Project, "start"):
+            server.sync()
+        second = server.projects["second"]
+        self.assertIs(second.offline, server.overview.offline)
+        self.assertIs(second.offline, self.proj.offline)
+        self.queue = server.offline
+        entered, release = threading.Event(), threading.Event()
+        seen = []
+
+        def blocked(tpl, snap, title):
+            seen.append((threading.current_thread(), title))
+            entered.set()
+            release.wait(5)
+            return title
+
+        with mock.patch.object(C, "render_page", side_effect=blocked):
+            try:
+                self.assertIsNone(self.proj.once())
+                self.assertTrue(entered.wait(5))
+                for title in ("旧", "新"):
+                    self.queue.submit(second, {"title": title})
+            finally:
+                release.set()
+            self.drain()
+        server.begin_shutdown()
+        self.assertEqual(seen, [(self.queue.thread, "示例"), (self.queue.thread, "新")])
+        self.assertFalse(self.queue.thread.is_alive())
+
+    def test_removed_and_failed_export_retry(self):
+        with mock.patch.object(S, "write_atomic", side_effect=OSError):
+            self.assertIsNone(self.proj.once())
+            self.drain()
+        self.assertFalse(self.page.exists())
+        self.assertIsNone(self.proj.once())
+        self.drain()
+        self.assertTrue(self.page.exists())
+        self.page.unlink()
+        PJ.cfg_file("demo").unlink()
+        self.queue.submit(self.proj, self.proj.snapshot())
+        self.drain()
+        self.assertFalse(self.page.exists())
+
+    def test_overview_interval(self):
+        ov = Overview([])
+        ov.offline = self.queue
+        snap = {"generated": time.time(), "notices": [], "hosts": [], "projects": [], "regs": []}
+        with mock.patch.object(O, "collect", return_value=snap) as collect, \
+                mock.patch.object(S.FO, "auto_tick", return_value=[]), \
+                mock.patch.object(O, "relaunch", return_value=[]), \
+                mock.patch.object(C, "render_page", wraps=C.render_page) as render:
+            for expected, interval in [(1, 1800), (1, 1800), (2, 0)]:
+                with mock.patch.object(S, "HTML_WRITE_EVERY_S", interval):
+                    self.assertIsNone(ov.once())
+                    self.drain()
+                    self.assertFalse(collect.call_args.kwargs["write_html"])
+                    self.assertEqual(render.call_count, expected)
+            self.assertTrue((state_dir() / "index.html").is_file())
+
+    def test_manual_render_latest_snapshot(self):
+        from labmon import __main__ as cli
+
+        self.assertIsNone(self.proj.once())
+        self.drain()
+        for generated in (101, 102):
+            snap = dict(self.proj.snapshot(), generated=generated)
+            save_json(self.proj.out / "snapshot.json", snap)
+            with mock.patch("builtins.print"), mock.patch.object(cli.dist, "version", return_value="test"):
+                self.assertEqual(cli.main(["render", "-c", self.proj.cfg_path]), 0)
+            self.assertIn(f'"generated": {generated}', self.page.read_text())
+
+
 class ServePerf526Test(MediumTest):
     """#526：全仓热路径统一复用 state.cached_rows 增量缓存（无重复全读/不污染缓存/删 disk._CACHE）、
     Project.once() 节流离线 out/index.html、Project.snapshot() 复用 state.cached_json 缓存，
@@ -6004,35 +6139,8 @@ class ServePerf526Test(MediumTest):
                 self.assertTrue((out_nohtml / "snapshot.json").is_file())
                 self.assertFalse((out_nohtml / "index.html").exists())
 
-                # 2. Project.once() 首轮写 index.html，间隔 < HTML_WRITE_EVERY_S 跳过渲染，满间隔或删文件后再写
                 proj = S.Project(pid)
-                t_base = [1700000000.0]
-                render_calls: list[int] = []
-                real_render = C.render
-
-                def spy_render(snap, out_dir):
-                    render_calls.append(1)
-                    return real_render(snap, out_dir)
-
-                with mock.patch.object(C, "render", side_effect=spy_render), \
-                        mock.patch.object(S.time, "time", side_effect=lambda: t_base[0]):
-                    proj.once()  # 首轮写盘
-                    self.assertEqual(len(render_calls), 1)
-                    self.assertTrue((proj.out / "index.html").is_file())
-
-                    t_base[0] += 60.0
-                    proj.once()  # 未满 600s：跳过 index.html 渲染
-                    self.assertEqual(len(render_calls), 1)
-
-                    t_base[0] += S.HTML_WRITE_EVERY_S
-                    proj.once()  # 满 600s：重新写盘
-                    self.assertEqual(len(render_calls), 2)
-
-                    t_base[0] += 30.0
-                    (proj.out / "index.html").unlink()
-                    proj.once()  # 文件被删：兜底重写
-                    self.assertEqual(len(render_calls), 3)
-
+                self.assertIsNone(proj.once())
                 self._check_project_snapshot_cache(pid, proj)
 
     def _check_project_snapshot_cache(self, pid, proj):

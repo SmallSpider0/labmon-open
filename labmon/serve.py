@@ -10,7 +10,7 @@
 - 一律要登录（users.py）：浏览器用账号口令换会话（Cookie labmon_s），命令行与脚本用令牌（Authorization: Bearer）；没有“来自本机就放行”。
   鉴权只经 Handler._allow：按路由表要的作用域、是否只给管理员调 users.check。没登录的页面 302 到 login?next=…，JSON 回 401。
 - 普通用户（本单元只读）看不到组内服务器：/fleet/* 一律 403；/、/overview.json、/records.json 去掉组内相关的部分（users.view、users.visible）。
-- 页面仍照常写到各项目输出目录（projects.out_dir）的 index.html，file:// 打开作为后备（只读）；看板服务发页面时把 ME（users.me）填进去。
+- 离线页面由后台线程写到各项目输出目录（projects.out_dir）的 index.html，file:// 打开作为后备（只读）；看板服务发页面时把 ME（users.me）填进去。
 - 配置文件改动后，下一轮采集自动重读（不用重启服务）。
 - 防跨站（Handler._gate，#158）：Host 只认 127.0.0.1、localhost 加这个入口的端口，不认的 403；
   POST、PUT 都要 Content-Type: application/json（没请求体的也带，写 {}），否则 415；带了 Sec-Fetch-Site 的只认 same-origin、none，否则 403。
@@ -164,7 +164,7 @@ from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts
 from .records import (NotifyQuota, RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       events_sig, log_events, project_events_sig, project_timeline_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
 from .service import log, notify, rotate_log
-from .state import _lock as _state_lock, cached_json, file_sig, load_json, save_json, snapshot, state_dir
+from .state import _lock as _state_lock, cached_json, file_sig, load_json, save_json, snapshot, state_dir, write_atomic
 from . import store as DB
 from .util import now as _now
 
@@ -199,7 +199,7 @@ GZIP_MIN_BYTES = 1024          # 小于此字节数不做 gzip 压缩（#460）
 KEEP_ALIVE_TIMEOUT = 15        # HTTP/1.1 Keep-Alive 空闲连接读超时（秒，防闲置连接长期占死线程，#518）
 COLLECT_HTTP_TIMEOUT = 45      # POST /collect 与 /p/<id>/collect 默认等待采集上限（秒，小于公网反代 60s 超时，#518）
 COLLECT_FRESH_LAN_TIMEOUT = 90  # 内网入口 fresh=1 等待采集上限（秒，覆盖“当前轮 + 下一全新轮”，#524）
-HTML_WRITE_EVERY_S = 600       # serve 常驻模式下离线 overview/index.html 与项目 out/index.html 节流写入间隔（秒，#518/#526）
+HTML_WRITE_EVERY_S = 1800      # 看板后台写离线页面的最小间隔（秒）
 _COMPRESSIBLE_TYPES = {"application/json", "application/javascript", "image/svg+xml"}
 _ASSET_HASH_RE = re.compile(r"\.([0-9a-f]{12})\.(?:js|css)$")
 _ASSETS_LOCK = threading.Lock()
@@ -677,6 +677,90 @@ class _CollectionProgress:
         return CollectionSample(False if good else None, stamp, last_error=failure)
 
 
+class _OfflineHTML:
+    """每个看板一个串行导出线程。队列只借用已发布的快照，渲染和写盘期间不持队列锁。"""
+
+    def __init__(self) -> None:
+        self.cond = threading.Condition()
+        self.pending: OrderedDict[Project | Overview, tuple[dict, tuple[str, str]]] = OrderedDict()
+        self.active: Project | Overview | None = None
+        self.closed = False
+        self.thread: threading.Thread | None = None
+
+    def submit(self, source: Project | Overview, snap: dict) -> None:
+        try:
+            exists = source.html_path.is_file()
+            with self.cond:
+                if self.closed or self.active is source:
+                    return
+                last = source.html_written
+                if exists and last and time.monotonic() - last[0] < HTML_WRITE_EVERY_S:
+                    return
+            # 间隔内连资源签名也不查。版本计算不占队列锁。
+            key = ("", "")
+            if isinstance(source, Project):
+                if not snap.get("content_rev"):
+                    snap = snap.copy()
+                    C.project_revisions(snap)
+                key = (snap["content_rev"], C.ui_version())
+            with self.cond:
+                # 查版本期间若刚写成一份，从那次写入重新计时。
+                if self.closed or source.stop or self.active is source or source.html_written is not last:
+                    return
+                if exists and last and key[0] and key == last[1]:
+                    self.pending.pop(source, None)
+                    return
+                if self.thread is None:
+                    thread = threading.Thread(target=self._run, name="offline-html", daemon=True)
+                    thread.start()
+                    self.thread = thread
+                self.pending[source] = (snap, key)
+                self.cond.notify()
+        except Exception as exc:
+            log(f"离线页面排队失败：{type(exc).__name__}")
+
+    def _run(self) -> None:
+        while True:
+            with self.cond:
+                self.cond.wait_for(lambda: self.closed or bool(self.pending))
+                if self.closed:
+                    return
+                source, (snap, key) = self.pending.popitem(last=False)
+                self.active = source
+            try:
+                if self._write(source, snap):
+                    with self.cond:
+                        source.html_written = time.monotonic(), key
+            except Exception as exc:
+                log(f"离线页面写入失败：{type(exc).__name__}")
+            finally:
+                with self.cond:
+                    self.active = None
+                    self.cond.notify_all()
+
+    def _write(self, source: Project | Overview, snap: dict) -> bool:
+        if source.stop or not LS.primary():
+            return False
+        project = isinstance(source, Project)
+        html = C.render_page("page.html" if project else "overview.html", snap, snap["title"] if project else None)
+        # 与归档、永久删除互斥，防止 write_atomic 重建已删除目录。
+        with PJ._reg_locked() if project else nullcontext():
+            if self.closed or source.stop or not LS.primary():
+                return False
+            if isinstance(source, Project) and source.id not in PJ.project_ids():
+                return False
+            write_atomic(source.html_path, html)
+        return True
+
+    def close(self) -> None:
+        with self.cond:
+            self.closed = True
+            self.pending.clear()
+            self.cond.notify_all()
+        if self.thread:
+            self.thread.join()
+
+
 class _Collector:
     """定时采集的线程骨架：每轮 once()，轮与轮之间等 interval 秒；collect_now 叫醒它并等这一轮做完。"""
     TIMEOUT = COLLECT_HTTP_TIMEOUT
@@ -689,6 +773,8 @@ class _Collector:
         self.progress = _CollectionProgress()
         self.started = 0             # 已开始的采集轮数
         self.runs = 0                # 已完成的采集轮数
+        self.offline: _OfflineHTML | None = None
+        self.html_written: tuple[float, tuple[str, str]] | None = None
         self.last_end = 0.0
         self.generation = secrets.token_hex(8)  # 服务重启或同名项目重建后，旧页面不能认错轮次
         self._last_target = 0        # 异步已受理的最大轮号，排队中的下一轮也算
@@ -822,7 +908,7 @@ class Project(_Collector):
         self.interval_arg = interval
         self.alerts: list[str] = []
         self.pushed: dict[str, float] | None = None      # 推给项目主人的告警：key → 最后一次看到（None：重启后第一轮，只记不推）
-        self._last_html = 0.0        # 上次写入离线 out/index.html 的时刻（每 HTML_WRITE_EVERY_S 写一次，#526）
+        self.html_path = self.out / "index.html"
 
     @property
     def interval(self) -> int:
@@ -849,15 +935,9 @@ class Project(_Collector):
             return "采集时已切换到备用看板"
         self._reload()
         try:
-            now_h = time.time()
-            need_html = (
-                self._last_html == 0.0
-                or now_h - self._last_html >= HTML_WRITE_EVERY_S
-                or not (self.out / "index.html").exists()
-            )
-            snap = C.collect(self.cfg, self.out, write_html=need_html)
-            if need_html:
-                self._last_html = now_h
+            snap = C.collect(self.cfg, self.out, write_html=False)
+            if self.offline:
+                self.offline.submit(self, snap)
             trouble(f"项目 {self.id} ", None)
             al = [a["msg"] for a in snap["alerts"]]
             if al != self.alerts:                     # 告警只在变了时记一行
@@ -1042,7 +1122,7 @@ class Overview(_Collector):
         self.sync: Callable[[], list[str]] | None = None             # 每轮采集前按 projects.json 对齐项目（Server.sync，摘下归档的、加回恢复的）
         self.deleted: frozenset[str] = frozenset()  # 永久删除已撤掉归档记录，下一次采集前仍须屏蔽旧快照行
         self.regs_seen: dict | None = None   # 上一轮各项目的登记在哪（collect.reg_sig）：变了的项目当场叫醒（wake_moved）
-        self._last_html = 0.0        # 上次写入离线 overview/index.html 的时刻（每 HTML_WRITE_EVERY_S 写一次，避免每分钟渲染 2MB HTML 占满 GIL，#518）
+        self.html_path = state_dir() / "index.html"
 
     def proj_info(self, only: set[str] | None = None) -> list[dict]:
         """各项目的摘要：给 overview.collect，除 running 外原样进全局快照的 projects（页面要的字段只在这里定，#139）。"""
@@ -1119,14 +1199,8 @@ class Overview(_Collector):
                     trouble("工作台", None)
                     return "采集时已切换到备用看板"
             start_migrate()                     # 可删（#511 迁移，2027-01-15 后可删）：持租约后后台一次迁完旧 JSONL（#641）
-            now_h = time.time()
-            need_html = (
-                self._last_html == 0.0
-                or now_h - self._last_html >= HTML_WRITE_EVERY_S
-                or not (state_dir() / "index.html").exists()
-            )
             deleted = self.deleted
-            snap = O.collect(self.proj_info(), write_html=need_html)
+            snap = O.collect(self.proj_info(), write_html=False)
             if snap is None:                    # 这一轮读出租约在别人手里：已转为备用，什么都不做
                 trouble("工作台", None)
                 return "采集时已切换到备用看板"
@@ -1134,8 +1208,8 @@ class Overview(_Collector):
                 with self.cond:
                     if self.deleted is deleted:  # 采集期间又有删除，留到下一轮一起清
                         self.deleted = frozenset()
-            if need_html:
-                self._last_html = now_h
+            if self.offline:
+                self.offline.submit(self, snap)
             self.wake_moved(snap)
             auto_msgs = FO.auto_tick(snap)      # 平台登录态低频探活、自动续登、节制告警、自动续租与异常拉起（#319/#917，仅主节点）
             groups = snap.get("notice_groups")
@@ -1578,6 +1652,7 @@ class Server(_BoardHTTPServer):
     """内网入口（#160）：持有项目、采集线程与组内服务器这些状态（board 是自己），平台操作由账号和入口许可控制。
     conf：主机清单的 [server]（config.server，#165）：配了证书就只说 HTTPS（tls_wrap），lan_hosts 是另认的 Host；绑哪由调用方按 lan_bind 给 addr。"""
     entry = "lan"
+    offline: _OfflineHTML | None = None
 
     def __init__(self, addr: tuple[str, int], projects: Sequence[Project] = (), interval: int | None = None, conf: dict | None = None) -> None:
         super().__init__(addr, Handler)
@@ -1591,7 +1666,11 @@ class Server(_BoardHTTPServer):
         own = [] if bind == "0.0.0.0" else [f"{bind}:{port}"]           # 绑的那个地址本身（config.lan_url 经它连）
         self.hosts = allowed_hosts(port, [*(conf.get("lan_hosts") or []), *own], self.dport)   # Host 头认哪些（Handler._gate）
         self.projects = {p.id: p for p in projects}
+        self.offline = _OfflineHTML()
+        for p in projects:
+            p.offline = self.offline
         self.overview = Overview(list(projects))
+        self.overview.offline = self.offline
         self.overview.sync = self.sync
         FO.set_wake_hook(self.overview.wake.set)
         self.fleet = Fleet()
@@ -1613,6 +1692,15 @@ class Server(_BoardHTTPServer):
             grab_sched.wake.set()
         WT.wake_commit_waiters()
         AG.wake_pollers()
+        offline = getattr(self, "offline", None)
+        if offline is not None:
+            offline.close()
+
+    def server_close(self) -> None:
+        offline = getattr(self, "offline", None)
+        if offline is not None:
+            offline.close()
+        super().server_close()
 
     def shutdown(self) -> None:
         self.begin_shutdown()
@@ -1669,6 +1757,7 @@ class Server(_BoardHTTPServer):
                     continue
                 self.bad.pop(pid, None)
                 self.projects = {**self.projects, pid: p}
+                p.offline = self.offline
                 p.start(f"collect-{pid}")
                 msgs.append(f"{pid}：已恢复，接着采集" if back else f"{pid}：开始采集")
             if msgs:
