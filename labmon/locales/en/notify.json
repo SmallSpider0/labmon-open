@@ -25,6 +25,7 @@
   "contact": "Contact an admin to renew.",
   "grab": "Colab pool {pool}: Auto-Grab paused after {count} consecutive errors ({reason}).",
   "unknown": "unknown error",
+  "grab_web_guide": "Colab pool {pool} has waited {minutes} minutes for {targets}. Connect manually on Colab, then adopt the session at the top of the dashboard.",
   "stop": "Colab could not confirm shutdown after {count} attempts. Check managed sessions to avoid further CU charges.",
   "start": "Colab pool {pool}: start status unknown for warm session {session} ({reason}). Session isolated to prevent duplicate runs.",
   "register": "Colab pool {pool}: stopped warm session {session} after {count} failed agent registrations. Reason: {reason}",

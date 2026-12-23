@@ -1071,6 +1071,7 @@ def _blank_colab_grab() -> dict[str, Any]:
         "processed_ops": {},
         "suppressed_jobs": {},
         "pending_outbox": [],
+        "manual_stops": {},
         "pending_cancels": [],
         "pending_cleanups": [],
         "tasks": [],
@@ -1092,6 +1093,10 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
     raw_set = raw.get("settings")
     if isinstance(raw_set, Mapping):
         st["settings"] = normalize_colab_grab_settings(raw_set)
+    st["manual_stops"] = dict(raw.get("manual_stops") or {})
+    for key in ("web_guide_since", "web_guide_notified_wave"):
+        if key in raw:
+            st[key] = raw[key]
     st["lease_owner"] = raw.get("lease_owner")
     st["lease_frozen"] = bool(raw.get("lease_frozen"))
     st["control_gen"] = int(raw.get("control_gen") or 0)
@@ -1515,6 +1520,16 @@ def _session_matches_targets(card: Mapping[str, Any], targets: Sequence[Mapping[
     return any(colab_tier_key(t) == key for t in targets)
 
 
+def job_hardware_matches(job, card):
+    hints = _mapping_or_empty(job.get("hints"))
+    targets = job.get("targets")
+    if targets is not None and (not targets or (card is not None and not _session_matches_targets(card, targets))):
+        return False
+    # 仅查询池规格的高内存能力时也接受固定高内存 TPU。队列任务已有候选档位。
+    memory_only = targets is None and hints.keys() == {"high_mem"} and bool(hints["high_mem"])
+    return _hardware_matches(hints, card, memory_only=memory_only)
+
+
 def effective_idle_release_s(card: Mapping[str, Any], pool_idle_release_s: int) -> int:
     """首次分配租约即写入代次，任务清理后仍保留。旧卡也可按运行或清理记录识别。"""
     seconds = int(pool_idle_release_s)
@@ -1567,16 +1582,90 @@ def web_adoption_blocked(item, grab, pstat):
     """手工卡投影和写事务共同核对供给采样、在途身份和停卡墓碑。"""
     endpoint = item["endpoint"]
     name = web_session_key(endpoint)
-    pending = [x.get("payload") or {} for x in grab.get("pending_outbox", [])]
-    pending.extend(t.get("attempt") or {} for t in grab["tasks"] if t.get("status") in ("submitting", "running", "needs_reconcile"))
-    return (not pstat.get("has_sample_identity") or bool(pstat.get("inflight_ops"))
-            or any(item.get(k) for k in ("local_busy", "host_id", "instance_id", "origin_op_id", "adopted", "managed"))
-            or name in grab["recently_stopped"] or name in grab["warm_cards"] or name in grab["adopted_sessions"]
-            or any(r.get("endpoint") == endpoint or r.get("session_name") == name for r in pending)
+    return (not pstat.get("has_sample_identity") or _manual_busy(item, pstat)
+            or manual_stop_conflict(grab, name, endpoint) or pending_manual_stop(grab, name, endpoint) is not None
             or any(s["name"] == name for s in pstat["sessions"]))
 
 
-def manual_sessions(pid, grab, pstat):
+def _manual_busy(item, pstat):
+    return bool(pstat.get("inflight_ops") or any(
+        item.get(k) for k in ("local_busy", "host_id", "instance_id", "origin_op_id", "adopted", "managed")))
+
+
+GRAB_WEB_GUIDE_WAIT_S = 1200
+
+
+def _guide_tasks(grab):
+    return [t for t in grab["tasks"] if t.get("status") in ("waiting", "submitting", "running")
+            and not t.get("cancel_requested")]
+
+
+def reset_web_guide(grab, now):
+    grab.pop("web_guide_notified_wave", None)
+    grab["web_guide_since"] = now
+
+
+def tier_eligible(grab, tier_key):
+    return tier_key not in _mapping_or_empty(grab.get("ineligible_tiers"))
+
+
+def _target_names(groups):
+    return list(dict.fromkeys(t["accel"] for group in groups for t in group))
+
+
+def grab_web_guide_state(grab, targets, now, *, provider_online, reconciled, provider_frozen, manual, can_apply):
+    """同一轮中任一申请成功后，余下任务从成功时刻重新计时。"""
+    if (not provider_online or not reconciled or provider_frozen or grab.get("lease_frozen") or grab.get("tripped") or manual
+            or any(t.get("status") == "tripped" for t in grab["tasks"])):
+        return None
+    active = []
+    for task in _guide_tasks(grab):
+        start = task.get("wait_since", task.get("created_at"))
+        if task.get("last_reason") == "session_cap" or not isinstance(start, (float, int)):
+            continue
+        choices = [t for t in task_targets(task, targets) if tier_eligible(grab, colab_tier_key(t))]
+        if choices:
+            active.append((start, choices))
+    active.sort(key=lambda pair: pair[0])
+    if not active:
+        return None
+    since = max(active[0][0], grab.get("web_guide_since", 0))
+    if now - since < GRAB_WEB_GUIDE_WAIT_S or not can_apply():
+        return None
+    names = _target_names(choices for _, choices in active)
+    return dict(active=True, waited_s=int(now - since), since=since, targets=names, targets_text=" / ".join(names))
+
+
+def pending_manual_stop(grab, name, endpoint):
+    return next((oid for oid, payload in grab.get("manual_stops", {}).items()
+                 if payload["session_name"] == name or (endpoint and payload["endpoint"] == endpoint)), None)
+
+
+def manual_stop_conflict(grab, name, endpoint):
+    """按名称和端点交叉核对，避免丢名、改名或同名换卡绕过托管保护。"""
+    for records in (grab["warm_cards"], grab["adopted_sessions"]):
+        if name in records or (endpoint and any(c.get("endpoint") == endpoint for c in records.values())):
+            return True
+    pending = [t.get("attempt") or {} for t in grab["tasks"] if t.get("status") in INFLIGHT_GRAB_STATES]
+    pending.extend(x.get("payload") or {} for x in grab.get("pending_outbox", []) if not (x.get("payload") or {}).get("manual_stop"))
+    return name in grab["recently_stopped"] or any(
+        p.get("session_name") == name or (endpoint and p.get("endpoint") == endpoint) for p in pending)
+
+
+def manual_stoppable(item, grab, pstat):
+    ep = item.get("endpoint")
+    if not valid_endpoint(ep):
+        return False
+    if (not pstat.get("online") or not pstat.get("reconciled") or not pstat.get("sessions_complete")
+            or grab.get("lease_frozen") or pstat.get("provider_frozen")):
+        return False
+    name = item["name"]
+    if name == "?":
+        return web_candidate(item) and not web_adoption_blocked(item, grab, pstat)
+    return not (_manual_busy(item, pstat) or pending_manual_stop(grab, name, ep) or manual_stop_conflict(grab, name, ep))
+
+
+def manual_sessions(pid, grab, pstat, *, conn=None, targets=None, owner=False):
     """详情与总览共用手工卡投影。旧列表仅供按名操作的客户端使用。"""
     cards = grab["warm_cards"]
     ready = bool(pstat.get("online") and pstat.get("reconciled") and not grab.get("lease_frozen"))
@@ -1588,11 +1677,28 @@ def manual_sessions(pid, grab, pstat):
             continue
         if web and (not web_candidate(item) or any(c.get("endpoint") == item["endpoint"] for c in cards.values())):
             continue
-        allowed = ready and not item.get("local_busy") and not (web and web_adoption_blocked(item, grab, pstat))
+        stopping = pending_manual_stop(grab, name, item.get("endpoint"))
+        allowed = ready and not stopping and not item.get("local_busy") and not (web and web_adoption_blocked(item, grab, pstat))
         items.append(dict(name=name, session_name="" if web else name, source="web" if web else "cli",
                           endpoint=item.get("endpoint") or "", adoptable=bool(allowed),
                           accel=item.get("accel") or "CPU", high_mem=bool(item.get("high_mem")),
                           status=item.get("status") or "ACTIVE", host_id=item.get("host_id"), instance_id=item.get("instance_id")))
+        if owner:
+            items[-1]["stoppable"] = manual_stoppable(item, grab, pstat)
+    if items:
+        jobs = []
+        if conn is not None:
+            for raw, cmd in conn.execute("SELECT hints_json,cmd FROM colab_jobs WHERE pool_id=? AND status='queued' "
+                                         "ORDER BY queue_id,pos,job_id", (pid,)):
+                hints = job_resource_hints(raw, cmd)
+                jobs.append(dict(hints=hints, targets=job_targets(hints, targets)[0]))
+        text = " / ".join(_target_names(j["targets"] for j in jobs))
+        if jobs and not text:
+            requested = (name for j in jobs for name in str(j["hints"].get("gpu") or "").split(","))
+            text = " / ".join(dict.fromkeys(name for name in requested if name in _JOB_ACCELS)) or "硬件规格"
+        for card in items:
+            match = any(job_hardware_matches(j, card) for j in jobs) if jobs else None
+            card.update(queue_match=match, queue_targets_text=text if match is False else "")
     return items
 
 
@@ -1688,6 +1794,14 @@ def _save_grab_in_tx(conn: sqlite3.Connection, pid: str, pstate: dict[str, Any],
             project_vm_identity(vm)
     grab["rev"] = int(grab.get("rev") or 0) + 1
     _trim_colab_grab_tasks(grab)
+    # 同一端点若在停卡投递前对账为托管卡，撤销旧授权，避免长期阻塞后续操作。
+    for oid, payload in list(grab.get("manual_stops", {}).items()):
+        if manual_stop_conflict(grab, payload["session_name"], payload["endpoint"]):
+            del grab["manual_stops"][oid]
+            _queue_cancel_in_tx(grab, oid)
+    if ("web_guide_notified_wave" in grab or "web_guide_since" in grab) and not _guide_tasks(grab):
+        grab.pop("web_guide_notified_wave", None)
+        grab.pop("web_guide_since", None)
     # 升级时跳过的在途行，最后一份预约解除后才能按当前队列重算。
     released = DB.reserved_colab_job_ids(pstate.get("grab") or {}) - DB.reserved_colab_job_ids(grab)
     if released:

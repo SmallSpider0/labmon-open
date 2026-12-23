@@ -13,7 +13,7 @@ from ..worker import sched as WS, measure as WM
 from ..worker.common import WAIT_CAP_S, UTIL_FULL, STATUS_STALE_S
 from .billing import _positive_finite_float
 from .guard import _vm_stopping, supply_blocked
-from .model import _hardware_matches
+from .model import job_hardware_matches
 from .model import _is_cpu_only_hints, MAX_VM_SLOTS, _card_attempts, slot_resources, card_slots, effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
 
 
@@ -90,13 +90,7 @@ def fits_lifetime(job, card, start, *, fresh=False):
 def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None,
                       now: float | None = None, *, fresh: bool = False) -> bool:
     """统一校验待跑任务与目标 Colab 卡的 CPU/GPU 类型、GPU 数量、型号与 high_mem 要求（#1171 / P1-M）。"""
-    hints = _mapping_or_empty(job.get("hints"))
-    targets = job.get("targets")
-    if targets is not None and (not targets or (card is not None and not _session_matches_targets(card, targets))):
-        return False
-    # 仅查询池规格的高内存能力时也接受固定高内存 TPU。队列任务已有候选档位。
-    memory_only = targets is None and hints.keys() == {"high_mem"} and bool(hints["high_mem"])
-    if not _hardware_matches(hints, card, memory_only=memory_only):
+    if not job_hardware_matches(job, card):
         return False
     if card is None:
         return True

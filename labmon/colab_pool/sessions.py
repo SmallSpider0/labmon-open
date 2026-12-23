@@ -22,6 +22,7 @@ from .leases import (
 )
 from .pools import _POOL_SELECT
 from .model import (
+    reset_web_guide,
     effective_idle_release_s,
     _pool_effective_targets, queued_targets,
     GRAB_503_COOL_S, GRAB_LAUNCH_GRACE_S, GRAB_TRANSIENT_TIER_COOL_S, GRAB_TRANSIENT_TIER_FAIL_THRESHOLD,
@@ -994,6 +995,7 @@ def _converge_allocated_session_in_tx(
     """分配成功或对账发现已开卡后的统一收敛（切主冻结拦截 / 正常绑定 / 迟到分配转交 / 安全释卡，P1-N06/P2-N01）。"""
     ts = round(now)
     sname = str(card["session_name"])
+    reset_web_guide(grab, now)
     # 直接回执与对账发现走同一入口，先确认探测成功再按新上限签租，并清理对应档位瞬态失败计数。
     attempt = task.get("attempt") or {}
     if card.get("accel"):

@@ -45,7 +45,7 @@ from . import colab_host_win as HW
 from .colab_pool import sharing
 from .colab_pool.provider import launch_action
 from .colab_drive_setup import DriveSetup
-from .colab_pool.model import COLAB_ACCEL_SPECS, SINGLE_SHAPE_ACCELS, _sessions_snapshot_trustworthy, unnamed_session_count, session_key, web_binding, valid_endpoint
+from .colab_pool.model import COLAB_ACCEL_SPECS, SINGLE_SHAPE_ACCELS, _sessions_snapshot_trustworthy, unnamed_session_count, session_key, web_binding, web_session_key, valid_endpoint
 from . import colab_drive as CD
 from . import colab_launch as CLN
 from . import colab_relay as CR
@@ -317,6 +317,13 @@ def stop_colab_session(
     web = attach_by == "endpoint"
     if web and not web_binding(session_name, dict(adopted=adopted, endpoint=expected_endpoint, attach_by=attach_by)):
         return dict(ok=False, confirmed=False, error_kind="forbidden", session_name=session_name)
+    return _stop_and_verify(runner, colab_bin, session_name, colab_config, colab_auth, timeout, deadline,
+                            wait, verify_sessions, expected_endpoint, web, on_notice)
+
+
+def _stop_and_verify(runner, colab_bin, session_name, colab_config, colab_auth, timeout, deadline,
+                     wait, verify_sessions, expected_endpoint, web, on_notice):
+    """调用方已核对托管权或手工停卡授权。按端点释放时禁止回退到同名会话。"""
     eff_deadline = deadline if deadline is not None else (time.monotonic() + DEFAULT_STOP_DEADLINE_S)
     # 给第二阶段留出复核窗口，两阶段各自的锁等待、子进程与退避都计入总预算。
     left = max(0.0, eff_deadline - time.monotonic())
@@ -2261,7 +2268,47 @@ class ColabHostDaemon:
             if confirmed:
                 self.state.drop_managed_session(name)
 
+    def _exec_manual_stop(self, op_id, payload):
+        """未收编实例只走完整端点通道，不登记本地托管权。中断后由发件箱重投并重新核对。"""
+        name, ep = payload.get("session_name"), payload.get("endpoint")
+        ack = dict(op_id=op_id, op="stop", session_name=name, endpoint=ep, manual_stop=True)
+        refused = dict(ack, ok=False, confirmed=False, error_kind="forbidden")
+        if (payload.get("manual_stop") is not True or payload.get("pool_id") != self.pool_id
+                or not valid_endpoint(ep) or not isinstance(name, str) or name.strip() in ("", "?")
+                or payload.get("source") not in ("web", "cli")
+                or any(payload.get(k) for k in ("host_id", "instance_id", "adopted", "origin_op_id", "guard_version"))):
+            return refused
+        web = payload["source"] == "web"
+        if web and name != web_session_key(ep):
+            return refused
+        deadline = time.monotonic() + DEFAULT_STOP_DEADLINE_S
+        with CC.session_guard(self.colab_config, name, deadline=deadline):
+            live, err, kind = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config,
+                                                  colab_auth=self.colab_auth, deadline=deadline, wait=self.sleep)
+            if err:
+                return dict(ack, ok=False, confirmed=False, error_kind=kind or "other")
+            cards = self._session_cards()
+            if (self._local_ambiguous(live) or name in cards or any(c.get("endpoint") == ep for c in cards.values())
+                    or any(r.get("session_name") == name or r.get("endpoint") == ep
+                           for _, r in self.state.inflight_items() + self.state.pending_ack_items())):
+                return refused
+            found = next((item for item in live if item.get("endpoint") == ep), None)
+            if not found:
+                if not web and any(item["name"] == name for item in live):
+                    return refused
+                result = dict(ok=True, confirmed=True, sessions=live)
+            elif found["name"] != ("?" if web else name) or found.get("local_busy"):
+                return refused
+            else:
+                result = _stop_and_verify(self.runner, self.colab_bin, name, self.colab_config, self.colab_auth,
+                                          60., deadline, self.sleep, True, ep, True, None)
+        if result.get("confirmed"):
+            result["_sample"] = (result.pop("sessions"), *self._next_sample_meta())
+        return {**ack, **result}
+
     def _exec_stop(self, op_id: str, payload: Mapping[str, Any], control_gen: int | None) -> dict[str, Any]:
+        if payload.get("manual_stop") is True:
+            return self._exec_manual_stop(op_id, payload)
         sname = str(payload.get("session_name") or "").strip()
         hid = payload.get("host_id")
         iid = payload.get("instance_id")

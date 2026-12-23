@@ -428,7 +428,7 @@ def _row_to_pool(
     now = util.now() if t is None else t
     grab = _norm_colab_grab(synced_ps.get("grab"))
     eff_targets = _pool_effective_targets(row, grab)
-    host_summary = pool_host_summary(str(pid), pstate=synced_ps, t=now, is_viewer_owner=is_viewer_owner)
+    host_summary = pool_host_summary(str(pid), conn=conn, targets=eff_targets, pstate=synced_ps, t=now, is_viewer_owner=is_viewer_owner)
     if not is_viewer_owner:
         host_summary["provider_info"].pop("configured", None)
         host_summary["provider_info"].pop("colab_cli", None)
@@ -1163,7 +1163,7 @@ def pool_host_summary(
     *,
     pstate: Mapping[str, Any] | None = None,
     t: float | None = None,
-    is_viewer_owner: bool = True,
+    is_viewer_owner: bool = True, conn=None, targets=None,
 ) -> dict[str, Any]:
     """生成附带在总览池卡中的轻量供给侧与抢卡摘要（零敏感字段）。"""
     from .. import agent as AG
@@ -1172,7 +1172,7 @@ def pool_host_summary(
     pstat = AG.provider_status(pid, t=now)
     grab = _norm_colab_grab((pstate or {}).get("grab"))
     sessions = pstat.get("sessions") or []
-    manual = manual_sessions(pid, grab, pstat)
+    manual = manual_sessions(pid, grab, pstat, conn=conn, targets=targets, owner=is_viewer_owner)
     active_tasks = [x for x in grab["tasks"] if x.get("status") not in FG.TERMINAL_STATUSES]
     gview = guard_view(pid, grab, provider_health(pstat, now=now), now=now, is_owner=is_viewer_owner)
     prov_on = bool(gview["provider_online"])

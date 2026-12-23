@@ -25,6 +25,7 @@
   "contact": "联系管理员续租",
   "grab": "Colab 池 {pool} 自动抢卡连续 {count} 次出错已熔断暂停（{reason}）",
   "unknown": "未知异常",
+  "grab_web_guide": "Colab 池 {pool} 已持续 {minutes} 分钟未抢到 {targets}，可在 Colab 网页手动连卡后回看板顶部一键收编。",
   "stop": "Colab 池连续 {count} 次停卡未确认，请核对托管会话，避免继续消耗 CU。",
   "start": "Colab 池 {pool} 热卡 {session} 启动结果未明（{reason}），已隔离对账防重复执行",
   "register": "Colab 池 {pool} 热卡 {session} 注册临时 Agent 连续失败 {count} 次，已自动停卡止损：{reason}",

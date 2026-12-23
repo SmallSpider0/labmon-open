@@ -622,7 +622,31 @@ export interface ColabLiveMetrics {
   readonly mem_total?: number | null;
 }
 
+export interface ColabWebGuide {
+  readonly active: true;
+  readonly waited_s: number;
+  readonly since: number;
+  readonly targets: readonly string[];
+  readonly targets_text: string;
+}
+
+export type ColabManualStopRequest =
+  | { endpoint: string; session_name?: never }
+  | { session_name: string; endpoint?: string };
+
+export interface ColabManualStopResponse {
+  ok: true;
+  pool_id: string;
+  op_id: string;
+  pending: true;
+  idempotent_replay: boolean;
+  msg: string;
+}
+
 export interface ColabManualSessionItem {
+  readonly queue_match: boolean | null;
+  readonly queue_targets_text: string;
+  readonly stoppable?: boolean;
   readonly source?: "cli" | "web" | string;
   readonly name?: string;
   readonly session_name?: string;
@@ -795,7 +819,7 @@ export interface ColabPoolItem {
   manual_online?: readonly Readonly<{host_id?: string; metrics?: ColabLiveMetrics | null; [key: string]: unknown}>[];
   grab_summary?: Readonly<Record<string, number>>;
   grab_attention?: Readonly<Record<string, unknown>> | null;
-  grab_progress?: Readonly<Record<string, unknown>> | null;
+  grab_progress?: Readonly<Record<string, unknown> & { web_guide?: ColabWebGuide | null }> | null;
   waiting?: readonly ColabWaitingItem[];
   waiting_total?: number;
   member_stats?: readonly ColabPoolMemberStat[];

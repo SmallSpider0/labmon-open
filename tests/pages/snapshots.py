@@ -3344,8 +3344,10 @@ def overview_colab():
             ],
             "manual_sessions": [
                 {"source": "cli", "name": "manual-l4-dev", "session_name": "manual-l4-dev", "endpoint": "demo-cli",
+                 "stoppable": False, "queue_match": True, "queue_targets_text": "",
                  "adoptable": True, "accel": "L4", "high_mem": False, "status": "ACTIVE", "host_id": None, "instance_id": "inst-man-l4"},
                 {"source": "web", "name": "?", "session_name": "", "endpoint": "demo-web",
+                 "stoppable": True, "queue_match": False, "queue_targets_text": "A100 / L4",
                  "adoptable": True, "accel": "T4", "high_mem": False, "status": "ACTIVE", "host_id": None, "instance_id": None},
             ],
             "adoptable_sessions_count": 1,
@@ -3359,6 +3361,7 @@ def overview_colab():
                 "title": "自动抢卡已暂停", "msg": "连续 3 次申请 A100 配额不足，请确认后恢复或放宽 GPU 顺位",
             },
             "grab_progress": {
+                "web_guide": None,
                 "active": True,
                 "lease_frozen": False,
                 "settings": {"interval_s": 30, "default_wait_h": 48},
