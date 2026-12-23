@@ -10,7 +10,7 @@ from labmon import colabpool as CP
 from labmon import store as DB
 from tests.fixtures import join_colab_pool
 from tests.sizes import MediumTest, SmallTest
-from tests.test_colab_host import _sample, T0, _ident, _seed_pool_env
+from tests.test_colab_host import _enqueue_pool_job, _sample, T0, _ident, _seed_pool_env
 
 
 class ColabClassificationTest(SmallTest):
@@ -34,6 +34,55 @@ class ColabClassificationTest(SmallTest):
         for reason in ("cannot currently connect to a GPU", "no backend with GPU", "precondition failed", "HTTP 412"):
             self.assertEqual(CC.classify_error(reason, command="new"), "capacity")
         self.assertEqual(CC.classify_error("HTTP 429 too many active sessions", command="new"), "limited")
+
+
+class ColabTierRetryTest(MediumTest):
+    def first(self, order, interval=15):
+        self.pid, self.owner, _ = _seed_pool_env(self)
+        settings = {"targets": [{"accel": name} for name in order], "interval_s": interval}
+        CP.update_colab_grab_settings(self.pid, settings, who=self.owner, t=T0)
+        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "j0 | echo ok", self.owner)
+        return CP.colab_grab_tick(self.pid, t=T0)["pools"][self.pid]["dispatched"][0]
+
+    def fail_503(self, op, at):
+        result = {"ok": False, "error_kind": "transient", "http_code": 503}
+        ack = CP.handle_grab_new_result(self.pid, op["op_id"], result, t=at - 1)
+        self.assertEqual(ack["action"], "needs_reconcile")
+        sample = {**_sample(at), "reconciled": True, "sessions_ok": True, "sessions": []}
+        return CP.handle_provider_heartbeat(self.pid, sample, provider_id="p1", t=at)["tick"]["dispatched"]
+
+    def check_round(self, order, duration):
+        op = self.first(order)
+        seen = [op["accel"]]
+        for step in range(1, len(order) + 1):
+            op, = self.fail_503(op, T0 + step * duration)
+            seen.append(op["accel"])
+        self.assertEqual(seen, order + [order[0]])
+
+    def test_slow_503_three_tiers(self):
+        self.check_round(["L4", "A100", "T4"], 35)
+
+    def test_slow_503_four_tiers(self):
+        self.check_round(["L4", "A100", "T4", "H100"], 40)
+
+    def test_all_tiers_cooling_waits_for_earliest(self):
+        op = self.first(["L4", "A100", "T4"], interval=180)
+        for delta in (5, 10):
+            op, = self.fail_503(op, T0 + delta)
+        self.assertFalse(self.fail_503(op, T0 + 15))
+        view = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + 15)["grab"]
+        self.assertEqual(view["next_check_at"], T0 + 35)
+        retry, = CP.colab_grab_tick(self.pid, t=T0 + 35)["pools"][self.pid]["dispatched"]
+        self.assertEqual(retry["accel"], "L4")
+
+    def test_single_tier_503_retries_at_interval(self):
+        op = self.first(["A100"])
+        self.assertFalse(self.fail_503(op, T0 + 35))
+        view = CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + 35)["grab"]
+        self.assertEqual(view["next_check_at"], T0 + 50)
+        self.assertFalse(CP.colab_grab_tick(self.pid, t=T0 + 49)["pools"][self.pid]["dispatched"])
+        retry, = CP.colab_grab_tick(self.pid, t=T0 + 50)["pools"][self.pid]["dispatched"]
+        self.assertEqual(retry["accel"], "A100")
 
 
 class ColabConcurrencyTest(MediumTest):

@@ -28,7 +28,7 @@ from .model import (
     _is_sample_before_provider_baseline, _mapping_or_empty, _mark_session_stopped_in_tx, _mem_watermark, _new_host_id_for_session,
     _norm_provider_baseline, _persisted_provider_watermark, _queue_cancel_in_tx, _queue_cleanup_in_tx,
     _record_session_cap, _same_sample_stream, _update_mem_watermark, colab_tier_key,
-    is_managed_session_name, is_pool_owned_session, task_targets,
+    is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
 )
 from .guard import delivery_deadline, supply_blocked, result_release_decision, enter_result_rescue
 from .provider import _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
@@ -744,7 +744,7 @@ def _inspect_orphaned_and_idle_cards_in_tx(
 def _record_reconcile_tier_failure(
     task: dict[str, Any],
     grab: dict[str, Any],
-    att: Mapping[str, Any],
+    att: dict[str, Any],
     allowed: Sequence[dict[str, Any]],
     tk: str,
     ts: int,
@@ -773,7 +773,14 @@ def _record_reconcile_tier_failure(
         t for t in choices
         if colab_tier_key(t) != tk and colab_tier_key(t) not in inelig
     ]
-    cool_s = GRAB_503_COOL_S if is_503 else GRAB_TRANSIENT_TIER_COOL_S
+    cool_s = GRAB_TRANSIENT_TIER_COOL_S
+    if is_503:
+        if len(allowed) == 1:
+            cool_s = next_colab_check_at(ts, grab["settings"]) - ts
+        else:
+            cool_s = GRAB_503_COOL_S
+            # 游标随本次申请保存，下次派发替换 attempt 即自动清除。
+            att["resume_after"] = tk
     grab.setdefault("tier_cool", {})[tk] = ts + cool_s
     reason = str(att.get("failure_summary") or "").strip() or ("申请超时" if fail_kind == "timeout" else "连接抖动")
     if not other_eligible:
