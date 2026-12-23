@@ -132,10 +132,16 @@ const pgResetPerfStats = () => {
 let PG_DATA_VER = 0;
 let PG_DATA_STRUCT_KEY = "";
 function pgJobAnchor(j) {
-  return j ? `${j.id || ""}:${j.lane || ""}:${j.status || ""}:${j.start_ts || ""}:${j.end_ts || ""}` : "";
+  return j ? `${j.id || ""}:${j.lane || ""}:${j.status || ""}:${j.start_ts || ""}:${j.end_ts || ""}:${j.dep_ref ? 1 : 0}` : "";
 }
-// O(1) 提取快照内容结构键（不含 generated / spans[-1][1]）：
-// 仅在服务端给出非空 content_rev 时返回有效键；滑窗裁剪导致 jobs 长度或首尾锚点变化时立即失配。
+// 随心跳推进的空闲起点（与 collect._project_parts 口径一致）归一化，避免空项目每次轮询失配
+function pgNoWorkKey(d) {
+  const nw = d?.no_work_since, sps = d?.spans;
+  if (nw && sps?.length && Math.round(nw) === sps[sps.length - 1]?.[1]) return "tail";
+  return nw ?? "";
+}
+// O(1) 提取快照内容结构键（不含 generated / spans[-1][1] / lite_meta.timeline_since / 随心跳前进的 no_work_since）：
+// 仅在服务端给出非空 content_rev 时返回有效键；滑窗裁剪导致 jobs 长度、首尾锚点或 lite_meta 裁剪计数变化时立即失配。
 function pgDataStructKey(d) {
   const crev = d && typeof d.content_rev === "string" ? d.content_rev : "";
   if (!crev) return "";
@@ -149,8 +155,8 @@ function pgDataStructKey(d) {
     rev.jobs || "", rev.summary || "", rev.timeline || "", rev.resources || "",
     js.length, js.length ? pgJobAnchor(js[0]) : "", js.length > 1 ? pgJobAnchor(js[js.length - 1]) : "",
     ls.length, gs.length, hs.length, ats.length, ms.length, als.length, sps.length,
-    lm.jobs_total ?? "", lm.jobs_included ?? "", lm.jobs_omitted ?? "", lm.timeline_since ?? "", lm.history_omitted ? 1 : 0,
-    d.no_work_since ?? "",
+    lm.jobs_total ?? "", lm.jobs_included ?? "", lm.jobs_omitted ?? "", lm.history_omitted ? 1 : 0,
+    pgNoWorkKey(d),
     histVer,
   ].join("\u0001");
 }

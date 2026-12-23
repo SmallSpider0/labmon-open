@@ -133,7 +133,7 @@ function render() {
   const topKey = canCache ? `${EMBED ? 1 : 0}|${LIVE ? 1 : 0}|${D.id || ""}|${PG_DATA_VER}|${rev.summary || ""}|${rev.jobs || ""}|${nowMin}|${wallMin}|${stale ? 1 : 0}|${OFFLINE ? 1 : 0}|${BUSY ? 1 : 0}|${ACK_NW_ERR}|${SS.get("agal", false) ? 1 : 0}|${ME?.account || ""}|${ME?.name || ""}|${lang}|${theme}` : null;
   const pushDismissed = typeof pushRecommendDismissed === "function" ? (pushRecommendDismissed("project_push") ? 1 : 0) : 0;
   const pushKey = canCache ? `${EMBED ? 1 : 0}|${LIVE ? 1 : 0}|${D.id || ""}|${PG_DATA_VER}|${ME?.account || ""}|${ME?.name || ""}|${D.owner || ""}|${lang}|${wallMin}|${pushDismissed}` : null;
-  const kpiKey = canCache ? `${D.id || ""}|${PG_DATA_VER}|${rev.summary || ""}|${rev.jobs || ""}|${rev.resources || ""}|${resStateKey()}|${KPI_OPEN || ""}|${lang}|${nowMin}|${D.no_work_since ?? ""}|${D.all_done_ts ?? ""}` : null;
+  const kpiKey = canCache ? `${D.id || ""}|${PG_DATA_VER}|${rev.summary || ""}|${rev.jobs || ""}|${rev.resources || ""}|${resStateKey()}|${KPI_OPEN || ""}|${lang}|${nowMin}|${pgNoWorkKey(D)}|${D.all_done_ts ?? ""}` : null;
   const tlKey = canCache ? lang : null;
   const colsKey = canCache ? `${D.id || ""}|${PG_DATA_VER}|${rev.jobs || ""}|${rev.summary || ""}|${LS.get("gfilter", "")}|${LS.get("runview", "compact")}|${SS.get("gdone", false) ? 1 : 0}|${JSON.stringify(SS.get("rclosed", []))}|${lang}|${dayKey}|${colsFlip}` : null;
   const resKey = canCache
