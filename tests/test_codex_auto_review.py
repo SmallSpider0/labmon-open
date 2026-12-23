@@ -599,6 +599,54 @@ class TestAutoReviewLogic(SmallTest):
         dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
         self.assertTrue(dec.should_comment)
 
+    def test_parallel_request_before_checks_dedups_on_reopen_and_ready(self) -> None:
+        """回归 PR #1692 R1 P2：并行请审早于 checks created_at 且尚无 Codex 回执时，reopened/ready_for_review 须去重。"""
+        pr_a = _make_pr(42, head_sha="aaa1111", created_at="2026-12-08T01:00:00Z")
+        req_a = {
+            "user": {"login": "maintainer-a"},
+            "author_association": "OWNER",
+            "body": CAR.REVIEW_COMMENT_BODY,
+            "created_at": "2026-12-08T01:00:05Z",
+        }
+        client = FakeGitHubClient(
+            prs={42: pr_a},
+            comments={42: [req_a]},
+            workflow_runs=[_make_run(1001, "aaa1111", "2026-12-08T01:00:20Z")],
+        )
+        for action in ("reopened", "ready_for_review"):
+            with self.subTest(action=action):
+                dec = CAR.evaluate_auto_review({"action": action, "pull_request": pr_a}, client, has_pat=True)
+                self.assertFalse(dec.should_comment)
+                self.assertEqual(dec.reason, "already_requested_for_head_sha")
+
+        # 若评论早于 force-push 硬边界，即使在 checks run 的 60s 时差内也必须重新请审
+        client.timeline[42] = [{"event": "head_ref_force_pushed", "created_at": "2026-12-08T01:00:10Z"}]
+        dec_force = CAR.evaluate_auto_review({"action": "reopened", "pull_request": pr_a}, client, has_pat=True)
+        self.assertTrue(dec_force.should_comment)
+
+        # 推送新 SHA 后不得被旧提交的请审误跳过（含常规间隔、紧邻旧 run 与 synchronize）
+        client.timeline[42] = []
+        pr_b = _make_pr(42, head_sha="bbb2222", created_at="2026-12-08T01:00:00Z")
+        client.prs[42] = pr_b
+        client.workflow_runs = [
+            _make_run(1001, "aaa1111", "2026-12-08T01:00:20Z"),
+            _make_run(1002, "bbb2222", "2026-12-08T01:05:00Z"),
+        ]
+        dec_b = CAR.evaluate_auto_review({"action": "reopened", "pull_request": pr_b}, client, has_pat=True)
+        self.assertTrue(dec_b.should_comment)
+
+        # 新 SHA 紧接旧 SHA（<60s）时，不晚于旧 SHA run 的评论不得误覆盖新 SHA
+        client.comments[42] = [dict(req_a, created_at="2026-12-08T01:00:20Z")]
+        client.workflow_runs[1] = _make_run(1002, "bbb2222", "2026-12-08T01:00:50Z")
+        dec_tight = CAR.evaluate_auto_review({"action": "ready_for_review", "pull_request": pr_b}, client, has_pat=True)
+        self.assertTrue(dec_tight.should_comment)
+
+        # synchronize 使用事件自带 updated_at 严格判定，不套用 checks 时差
+        pr_b_sync = dict(pr_b, updated_at="2026-12-08T01:00:25Z")
+        client.prs[42] = pr_b_sync
+        dec_sync = CAR.evaluate_auto_review({"action": "synchronize", "pull_request": pr_b_sync}, client, has_pat=True)
+        self.assertTrue(dec_sync.should_comment)
+
     def test_ready_for_review_after_old_comment_triggers_review(self) -> None:
         pr = _make_pr(42, head_sha="aaa1111", draft=False)
         client = FakeGitHubClient(
@@ -935,6 +983,61 @@ class TestClientAndCli(SmallTest):
 
 class TestWorkflowAndDocsContract(SmallTest):
     """校验 workflow YAML 安全结构、AGENTS.md 字节上限与四份文档口径一致。"""
+
+    @staticmethod
+    def _find_unfolded_if_newlines(text: str) -> list[tuple[int, str]]:
+        """零依赖检查 workflow YAML 中 if: 块标量是否存在未折叠的字面换行。"""
+        lines = text.splitlines()
+        problems: list[tuple[int, str]] = []
+        idx = 0
+        while idx < len(lines):
+            match = re.match(r"^( *)if:\s*([>|][-+]?)\s*$", lines[idx])
+            if not match:
+                idx += 1
+                continue
+            key_indent = len(match.group(1))
+            indicator = match.group(2)
+            block_lines: list[tuple[int, int, str]] = []
+            j = idx + 1
+            while j < len(lines):
+                raw = lines[j]
+                if not raw.strip():
+                    block_lines.append((j + 1, -1, ""))
+                    j += 1
+                    continue
+                indent = len(raw) - len(raw.lstrip(" "))
+                if indent <= key_indent:
+                    break
+                block_lines.append((j + 1, indent, raw))
+                j += 1
+            while block_lines and block_lines[-1][1] == -1:
+                block_lines.pop()
+            content = [(ln, ind) for ln, ind, _ in block_lines if ind >= 0]
+            if content:
+                base_indent = content[0][1]
+                if indicator.startswith("|") and len(content) > 1:
+                    problems.append((idx + 1, "if: 使用 literal 块标量 | 且含多行"))
+                elif indicator.startswith(">"):
+                    if any(ind == -1 for _, ind, _ in block_lines):
+                        problems.append((idx + 1, "if: 折叠标量内含空行导致保留换行"))
+                    for ln, ind in content[1:]:
+                        if ind > base_indent:
+                            problems.append((ln, f"if: 缩进 {ind} 大于首行 {base_indent} 导致 YAML 保留换行"))
+            idx = j
+        return problems
+
+    def test_all_workflow_if_expressions_have_no_unfolded_newlines(self) -> None:
+        wf_dir = REPO / ".github" / "workflows"
+        files = sorted(wf_dir.glob("*.yml"))
+        self.assertTrue(files, "未找到任何 workflow YAML 文件")
+        for path in files:
+            with self.subTest(workflow=path.name):
+                text = path.read_text(encoding="utf-8")
+                problems = self._find_unfolded_if_newlines(text)
+                self.assertEqual(problems, [], f"{path.name} 存在含换行的 if: 表达式: {problems}")
+        # 自检解析器能抓出 Issue #1700 的 7 空格错位折叠标量回归
+        bad_sample = "  auto-review:\n    if: >-\n      a == 1 &&\n      (b == 2 ||\n       c == 3)\n"
+        self.assertTrue(self._find_unfolded_if_newlines(bad_sample))
 
     def test_workflow_yaml_structure_and_security_guards(self) -> None:
         self.assertTrue(WORKFLOW_FILE.is_file(), "缺少 .github/workflows/codex-auto-review.yml")

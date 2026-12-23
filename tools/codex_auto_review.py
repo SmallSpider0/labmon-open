@@ -148,27 +148,15 @@ def check_pr_eligibility(pr: dict[str, Any] | None, expected_head_sha: str) -> t
     return True, "eligible"
 
 
-def head_active_since(
+def _head_active_bounds(
     head_sha: str,
     *,
     current_run: dict[str, Any] | None = None,
     workflow_runs: list[dict[str, Any]] | None = None,
     timeline: list[dict[str, Any]] | None = None,
     pr: dict[str, Any] | None = None,
-) -> datetime | None:
-    """计算当前 head_sha 在 GitHub 服务端成为本 PR 有效 head 的起点时刻（UTC）。
-
-    完全基于 GitHub 服务端时间戳，绝不依赖本地 git commit 的 author/committer 时间，
-    也不用其他 SHA 的异步 review 完成时间干扰当前 head 的有效请审记录：
-    1. 将同一 PR 来源（event=pull_request、同 head_branch 与 head_repository、且不早于 PR 创建）
-       的 checks workflow_runs 按 created_at 升序排列，从最新一条等于 head_sha 的 run 往前追溯
-       连续同 head_sha 段的最早 created_at，作为该 head_sha 本轮到达 GitHub 的服务端时刻。
-       - 快进推送早已在本地创建的提交 B 时，B 对应的 checks run 创建于推送瞬间，新于旧评论；
-       - 重跑同一 head_sha 的 checks（原地 re-run 或同 head_sha 新 run）时，连续段起点保持不变；
-       - 先推 B → 回退到 A → 再推回 B 时，中间夹杂 A 断开连续段，起点更新为最新推回 B 的时刻。
-    2. 综合 PR 创建时间（pr.created_at）与 timeline 中服务端状态事件（head_ref_force_pushed、
-       ready_for_review）的 created_at，取最晚时刻。
-    """
+) -> tuple[datetime | None, datetime | None, datetime | None, datetime | None]:
+    """提取当前 head_sha 服务端活跃边界：(hard_floor, continuous_head_since, prev_sha_run_at, current_run_at)。"""
     pr_created_at = parse_iso8601(pr.get("created_at")) if isinstance(pr, dict) else None
     pr_floor = (pr_created_at - PR_RUN_CLOCK_SKEW) if pr_created_at is not None else None
 
@@ -217,6 +205,7 @@ def head_active_since(
     matched_runs.sort(key=lambda item: (item[0], item[1]))
 
     continuous_head_since: datetime | None = None
+    prev_sha_run_at: datetime | None = None
     # 从最新匹配的 head_sha 往前找连续同 head_sha 段的最早 created_at
     idx = len(matched_runs) - 1
     while idx >= 0 and matched_runs[idx][2] != head_sha:
@@ -224,15 +213,12 @@ def head_active_since(
     while idx >= 0 and matched_runs[idx][2] == head_sha:
         continuous_head_since = matched_runs[idx][0]
         idx -= 1
+    if continuous_head_since is not None and idx >= 0:
+        prev_sha_run_at = matched_runs[idx][0]
 
-    candidates: list[datetime] = []
-    if continuous_head_since is not None:
-        candidates.append(continuous_head_since)
-    elif current_run_at is not None:
-        candidates.append(current_run_at)
-
+    hard_candidates: list[datetime] = []
     if pr_created_at is not None:
-        candidates.append(pr_created_at)
+        hard_candidates.append(pr_created_at)
 
     for ev in timeline or []:
         if not isinstance(ev, dict):
@@ -241,8 +227,73 @@ def head_active_since(
             continue
         ev_at = parse_iso8601(ev.get("created_at"))
         if ev_at is not None:
-            candidates.append(ev_at)
+            hard_candidates.append(ev_at)
 
+    hard_floor = max(hard_candidates) if hard_candidates else None
+    return hard_floor, continuous_head_since, prev_sha_run_at, current_run_at
+
+
+def _is_comment_in_active_window(
+    comment_at: datetime,
+    *,
+    hard_floor: datetime | None,
+    continuous_head_since: datetime | None,
+    prev_sha_run_at: datetime | None,
+    current_run_at: datetime | None,
+) -> bool:
+    """判定请审评论是否属于当前 head_sha：允许并行请审早于首个 checks run 不超过 PR_RUN_CLOCK_SKEW。
+
+    硬边界（PR 创建、force-push、legacy ready_for_review）和上一不同 SHA 的 run 时间保持严格，
+    避免旧提交的请审评论误覆盖新提交。
+    """
+    if hard_floor is not None and comment_at < hard_floor:
+        return False
+    if continuous_head_since is not None:
+        if comment_at < continuous_head_since - PR_RUN_CLOCK_SKEW:
+            return False
+        if prev_sha_run_at is not None and comment_at <= prev_sha_run_at:
+            return False
+        return True
+    if current_run_at is not None:
+        return comment_at >= current_run_at
+    return True
+
+
+def head_active_since(
+    head_sha: str,
+    *,
+    current_run: dict[str, Any] | None = None,
+    workflow_runs: list[dict[str, Any]] | None = None,
+    timeline: list[dict[str, Any]] | None = None,
+    pr: dict[str, Any] | None = None,
+) -> datetime | None:
+    """计算当前 head_sha 在 GitHub 服务端成为本 PR 有效 head 的起点时刻（UTC）。
+
+    完全基于 GitHub 服务端时间戳，绝不依赖本地 git commit 的 author/committer 时间，
+    也不用其他 SHA 的异步 review 完成时间干扰当前 head 的有效请审记录：
+    1. 将同一 PR 来源（event=pull_request、同 head_branch 与 head_repository、且不早于 PR 创建）
+       的 checks workflow_runs 按 created_at 升序排列，从最新一条等于 head_sha 的 run 往前追溯
+       连续同 head_sha 段的最早 created_at，作为该 head_sha 本轮到达 GitHub 的服务端时刻。
+       - 快进推送早已在本地创建的提交 B 时，B 对应的 checks run 创建于推送瞬间，新于旧评论；
+       - 重跑同一 head_sha 的 checks（原地 re-run 或同 head_sha 新 run）时，连续段起点保持不变；
+       - 先推 B → 回退到 A → 再推回 B 时，中间夹杂 A 断开连续段，起点更新为最新推回 B 的时刻。
+    2. 综合 PR 创建时间（pr.created_at）与 timeline 中服务端状态事件（head_ref_force_pushed、
+       ready_for_review）的 created_at，取最晚时刻。
+    """
+    hard_floor, continuous_head_since, _prev_sha_run_at, current_run_at = _head_active_bounds(
+        head_sha,
+        current_run=current_run,
+        workflow_runs=workflow_runs,
+        timeline=timeline,
+        pr=pr,
+    )
+    candidates: list[datetime] = []
+    if continuous_head_since is not None:
+        candidates.append(continuous_head_since)
+    elif current_run_at is not None:
+        candidates.append(current_run_at)
+    if hard_floor is not None:
+        candidates.append(hard_floor)
     return max(candidates) if candidates else None
 
 
@@ -279,13 +330,19 @@ def check_dedup(
 
     # ③ PR 评论中已存在由协作者（OWNER/MEMBER/COLLABORATOR）发出的严格单行 `@codex review`，
     #    且不早于当前 head_sha 在 GitHub 服务端生效起点（防止非协作者路人评论阻断自动请审，
-    #    且仅以服务端时间为下界，不受迟到的旧提交 review 完成时间干扰）
-    active_since = started or head_active_since(
-        head_sha,
-        current_run=current_run,
-        workflow_runs=workflow_runs,
-        timeline=timeline,
-        pr=pr,
+    #    且仅以服务端时间为下界，不受迟到的旧提交 review 完成时间干扰）。
+    #    无 started 时（reopened / ready_for_review 或存量 workflow_run），允许并行请审略早于
+    #    checks run created_at（复用 PR_RUN_CLOCK_SKEW），但硬边界和上一不同 SHA 的 run 仍严格生效。
+    bounds = (
+        None
+        if started is not None
+        else _head_active_bounds(
+            head_sha,
+            current_run=current_run,
+            workflow_runs=workflow_runs,
+            timeline=timeline,
+            pr=pr,
+        )
     )
 
     for comment in comments:
@@ -293,10 +350,22 @@ def check_dedup(
             continue
         if not is_review_request(comment.get("author_association"), comment.get("body")):
             continue
-        if active_since is None:
-            return True, "already_requested_for_head_sha"
         comment_at = parse_iso8601(comment.get("created_at"))
-        if comment_at is not None and comment_at >= active_since:
+        if started is not None:
+            if comment_at is not None and comment_at >= started:
+                return True, "already_requested_for_head_sha"
+            continue
+        assert bounds is not None
+        hard_floor, continuous_head_since, prev_sha_run_at, current_run_at = bounds
+        if hard_floor is None and continuous_head_since is None and current_run_at is None:
+            return True, "already_requested_for_head_sha"
+        if comment_at is not None and _is_comment_in_active_window(
+            comment_at,
+            hard_floor=hard_floor,
+            continuous_head_since=continuous_head_since,
+            prev_sha_run_at=prev_sha_run_at,
+            current_run_at=current_run_at,
+        ):
             return True, "already_requested_for_head_sha"
 
     return False, "eligible"
