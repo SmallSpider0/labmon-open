@@ -42,6 +42,7 @@ MAX_CONCURRENT_LIMIT = 16
 DEFAULT_TIMEOUT_MIN = 360
 MAX_TIMEOUT_MIN = 1440
 DEFAULT_IDLE_RELEASE_S = 300
+ADOPTED_INITIAL_IDLE_MIN_S = 900
 MAX_IDLE_RELEASE_S = 3600
 LABEL_MAX = 60
 GPU_ORDER_MAX = 16
@@ -1514,6 +1515,15 @@ def _session_matches_targets(card: Mapping[str, Any], targets: Sequence[Mapping[
     return any(colab_tier_key(t) == key for t in targets)
 
 
+def effective_idle_release_s(card: Mapping[str, Any], pool_idle_release_s: int) -> int:
+    """首次分配租约即写入代次，任务清理后仍保留。旧卡也可按运行或清理记录识别。"""
+    seconds = int(pool_idle_release_s)
+    if (card.get("adopted") and card.get("state") != "busy" and not card.get("lease_gen")
+            and not card.get("lease_id") and not card.get("cleaned_attempt_id")):
+        return max(seconds, ADOPTED_INITIAL_IDLE_MIN_S)
+    return seconds
+
+
 def valid_endpoint(value: object) -> bool:
     """只接受不透明的实例标识，禁止把代理地址或查询串当作端点。"""
     return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,119}", value))
@@ -1637,10 +1647,13 @@ def _sessions_snapshot_trustworthy(
             return reject
         for name, card in state.get("warm_cards", {}).items():
             live = named.get(name)
-            if not live and web_binding(name, card):
-                # 其他问号有不同的完整端点，不能阻塞该卡消失确认。
+            endpoint = card.get("endpoint")
+            if not live:
+                # 全部问号均已核实端点，原端点也不在线时可排除托管卡丢名。
+                if not valid_endpoint(endpoint) or endpoint in endpoints:
+                    return reject
                 continue
-            if not live or (card.get("endpoint") and card["endpoint"] != live.get("endpoint")):
+            if endpoint and endpoint != live.get("endpoint"):
                 return reject
             if any(card.get(k) and live.get(k) and card[k] != live[k] for k in ("instance_id", "origin_op_id")):
                 return reject
