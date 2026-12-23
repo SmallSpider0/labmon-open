@@ -1394,6 +1394,7 @@ async function collectNow(fresh) {
     for (const v of Object.values(POOL_Q_MORE)) { v.err = null; v.syncErrGen = null; }
     for (const v of Object.values(HSER)) v.errGen = null;
     for (const v of Object.values(PSER)) v.errGen = null;
+    if (typeof colabTimelineResetErrs === "function") colabTimelineResetErrs();
     return poll(signal);
   });
 }

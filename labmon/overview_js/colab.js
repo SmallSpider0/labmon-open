@@ -261,6 +261,7 @@ function colabClearSensitive() {
   for (const k of Object.keys(COLAB_HIST_UI)) delete COLAB_HIST_UI[k];
   for (const k of Object.keys(COLAB_RACKS_TAB)) delete COLAB_RACKS_TAB[k];
   for (const k of Object.keys(COLAB_LEDGER)) delete COLAB_LEDGER[k];
+  if (typeof colabTimelineClearAll === "function") colabTimelineClearAll();
   for (const k of Object.keys(COLAB_Q_MORE)) delete COLAB_Q_MORE[k];
   if (POP && (POP.k === "colab-inv-accept" || POP.k === "colab")) popClose();
 }
@@ -282,6 +283,7 @@ function colabClearPoolCache(pid) {
   delete COLAB_RACKS_TAB[pid];
   delete COLAB_LEDGER[pid];
   delete COLAB_Q_MORE[pid];
+  if (typeof colabTimelineClearPool === "function") colabTimelineClearPool(pid);
 }
 
 /** 读取 `/overview.json` 快照中的待接受邀请数（未提供时返回 null）。 */
@@ -1897,6 +1899,9 @@ function colabPruneAccess() {
     delete COLAB_Q_MORE[pid];
     for (const key of Object.keys(PHKG)) if (key.startsWith(`ch:${pid}:`)) delete PHKG[key];
   }
+  for (const pid of new Set([...Object.keys(COLAB_TL_VIEW), ...Object.keys(COLAB_TL_HIST), ...Object.keys(COLAB_TL_GEOM)])) {
+    if (!colabPoolVisible(pid)) colabTimelineClearPool(pid);
+  }
 }
 
 /** @param {any} p */
@@ -3455,10 +3460,476 @@ function loadColabQueueMore(pid, {foldKey = "", sync = false} = {}) {
   return prom;
 }
 
-/* ---------- Colab 池内轻量时间线（复用 common.js 的 tlPack / tlRowLayout / tlBuildRowLayout / tlTicks / jobBar / tlSw / tlMoreBar） ---------- */
+/* ---------- Colab 池内可拖动时间线（复用 common.js 的 TL_MIN / TL_MAX / TL_AWAY_MS / tlPack / tlRowLayout / tlBuildRowLayout / tlTicks / jobBar / tlSw / tlMoreBar / etagFetch） ---------- */
 const COLAB_TL_LAY = {...OCC_CARD_LAY, base: 34, step: 18, hi: 3, softH: 72, maxH: 112, pad: 8, minStep: 14, minLabelW: 48, minLabelTh: 13};
 const COLAB_TL_DEFAULT_W = 860;
-const COLAB_TL_MOBILE_W = 620;
+const COLAB_TL_MIN_W = 300;
+const COLAB_TL_DEF_SPAN = 24 * 3600;
+const COLAB_TL_FUTURE_MIN = 2 * 3600;
+const COLAB_TL_FUTURE_MAX = 6 * 3600;
+const COLAB_TL_FUTURE_PAD = 1800;
+const COLAB_TL_MAX_FUTURE = 30 * 86400;
+const COLAB_TL_DAYS_STEPS = [7, 30, 60];
+const COLAB_TL_EMPTY_H = 88;
+/** @type {Record<string, {a: number, b: number}>} */
+const COLAB_TL_VIEW = Object.create(null);
+/** @type {Record<string, {data: any | null, loadedDays: number, reqDays: number, busy: boolean, err: string | null, req: number, snapGen: any, loadedGen: any, at: number, failedDays: number | null, failedAt: number, failedGen: any}>} */
+const COLAB_TL_HIST = Object.create(null);
+/** @type {Record<string, {L: number, PW: number, W: number, t0: number, t1: number}>} */
+const COLAB_TL_GEOM = Object.create(null);
+/** @type {string | null} */
+let COLAB_TL_LAST_PID = null;
+/** @type {{pid: string, box: any, pointerId: number, x: number, y: number, t0: number, t1: number, now: number, pw: number, moved: boolean, pointerType: string, cv: any} | null} */
+let COLAB_TL_DRAG = null;
+let COLAB_TL_SW = false;
+/** @type {any} */
+let COLAB_TL_SW_T = 0;
+let COLAB_TL_BOUND = false;
+/** @type {any} */
+let COLAB_TL_RAF = 0;
+/** @type {string | null} */
+let COLAB_TL_PENDING_PID = null;
+let COLAB_TL_FETCH_SEQ = 0;
+let COLAB_TL_HID_AT = 0;
+
+/** @param {boolean} on */
+function colabTimelineCover(on) {
+  if (typeof document === "undefined") return;
+  if (!on) {
+    if (COLAB_TL_DRAG?.cv) { COLAB_TL_DRAG.cv.remove?.(); COLAB_TL_DRAG.cv = null; }
+    return;
+  }
+  if (!COLAB_TL_DRAG || COLAB_TL_DRAG.cv) return;
+  const cv = document.createElement?.("div");
+  if (!cv) return;
+  cv.style.cssText = "position:fixed;inset:0;z-index:2147483647;cursor:grabbing;user-select:none;-webkit-user-select:none";
+  document.body?.appendChild?.(cv);
+  COLAB_TL_DRAG.cv = cv;
+}
+
+/** @param {boolean} [keepView] */
+function colabTimelineEndDrag(keepView = true) {
+  void keepView;
+  const dr = COLAB_TL_DRAG;
+  if (!dr) return;
+  colabTimelineCover(false);
+  if (dr.moved) {
+    try { dr.box?.releasePointerCapture?.(dr.pointerId); } catch (e) {}
+  }
+  COLAB_TL_DRAG = null;
+}
+
+/** @param {string} pid */
+function colabTimelineClearPool(pid) {
+  if (!pid) return;
+  if (COLAB_TL_DRAG?.pid === pid) colabTimelineEndDrag(false);
+  delete COLAB_TL_VIEW[pid];
+  delete COLAB_TL_HIST[pid];
+  delete COLAB_TL_GEOM[pid];
+  if (COLAB_TL_PENDING_PID === pid) COLAB_TL_PENDING_PID = null;
+  if (typeof etagClear === "function") {
+    for (const d of COLAB_TL_DAYS_STEPS) etagClear(`ctl:${pid}:${d}`);
+  }
+}
+
+function colabTimelineClearAll() {
+  colabTimelineEndDrag(false);
+  if (COLAB_TL_RAF && typeof cancelAnimationFrame === "function") cancelAnimationFrame(COLAB_TL_RAF);
+  COLAB_TL_RAF = 0;
+  COLAB_TL_PENDING_PID = null;
+  COLAB_TL_LAST_PID = null;
+  const pids = new Set([...Object.keys(COLAB_TL_VIEW), ...Object.keys(COLAB_TL_HIST), ...Object.keys(COLAB_TL_GEOM)]);
+  for (const pid of pids) colabTimelineClearPool(pid);
+}
+
+function colabTimelineResetErrs() {
+  for (const st of Object.values(COLAB_TL_HIST)) {
+    st.failedDays = null;
+    st.failedAt = 0;
+    st.failedGen = null;
+  }
+}
+
+/** @param {any} p @param {number} now */
+function colabTimelineBaseTl(p, now) {
+  const raw = p?.timeline;
+  if (raw && typeof raw === "object") return raw;
+  return {now, win_start: now - 86400, win_end: now, days: 1, truncated: false, lanes: [], items: []};
+}
+
+/** @param {any} baseTl */
+function colabTimelineBaseDays(baseTl) {
+  const d = Number(baseTl?.days);
+  return Number.isFinite(d) && d >= 1 ? Math.floor(d) : 1;
+}
+
+/** @param {any} tl @param {number} now */
+function colabTimelineDefaultRange(tl, now) {
+  const tlNow = tlNum(tl?.now) ?? now;
+  let futureEnd = tlNow;
+  const lanes = Array.isArray(tl?.lanes) ? tl.lanes : [];
+  const items = Array.isArray(tl?.items) ? tl.items : [];
+  for (const l of lanes) {
+    const dl = tlNum(l?.card_deadline);
+    if (dl != null && dl > futureEnd) futureEnd = dl;
+  }
+  for (const it of items) {
+    if (!it || (it.kind !== "queued" && it.kind !== "running")) continue;
+    const e = tlNum(it.end_ts);
+    if (e != null && e > futureEnd) futureEnd = e;
+  }
+  const right = futureEnd > tlNow
+    ? Math.max(COLAB_TL_FUTURE_MIN, Math.min(COLAB_TL_FUTURE_MAX, futureEnd - tlNow + COLAB_TL_FUTURE_PAD))
+    : COLAB_TL_FUTURE_MIN;
+  const left = COLAB_TL_DEF_SPAN - right;
+  return {t0: tlNow - left, t1: tlNow + right};
+}
+
+/** @param {any} p @param {any} baseTl @param {number} now */
+function colabTimelineRange(p, baseTl, now) {
+  const pid = p?.pool_id || "";
+  const tlNow = tlNum(baseTl?.now) ?? now;
+  const v = pid ? COLAB_TL_VIEW[pid] : null;
+  if (v && Number.isFinite(v.a) && Number.isFinite(v.b) && v.b > v.a) {
+    return {t0: tlNow + v.a, t1: tlNow + v.b, custom: true, now: tlNow};
+  }
+  const def = colabTimelineDefaultRange(baseTl, now);
+  return {...def, custom: false, now: tlNow};
+}
+
+/** @param {string} pid @param {number} t0 @param {number} t1 @param {number} now */
+function colabTimelineSetView(pid, t0, t1, now) {
+  if (!pid || !Number.isFinite(t0) || !Number.isFinite(t1) || !Number.isFinite(now)) return null;
+  const span = Math.min(TL_MAX, Math.max(TL_MIN, t1 - t0));
+  let start = t0 + (t1 - t0 - span) / 2;
+  start = Math.min(now + COLAB_TL_MAX_FUTURE - span, Math.max(now - TL_MAX, start));
+  COLAB_TL_VIEW[pid] = {a: start - now, b: start + span - now};
+  return {t0: start, t1: start + span, custom: true, now};
+}
+
+/** @param {number} t0 @param {number} now @param {number} baseDays */
+function colabTimelineNeedDays(t0, now, baseDays) {
+  const backDays = Math.max(0, (now - t0) / 86400);
+  if (backDays <= baseDays + 0.01) return baseDays;
+  for (const tier of COLAB_TL_DAYS_STEPS) {
+    if (backDays <= tier) return tier;
+  }
+  return 60;
+}
+
+/** @param {any} p @param {number} now */
+function colabTimelineSource(p, now) {
+  const pid = p?.pool_id || "";
+  const baseTl = colabTimelineBaseTl(p, now);
+  const baseDays = colabTimelineBaseDays(baseTl);
+  const range = colabTimelineRange(p, baseTl, now);
+  const needDays = colabTimelineNeedDays(range.t0, range.now, baseDays);
+  const st = pid ? COLAB_TL_HIST[pid] : null;
+  const useHist = !!(st?.data && needDays > baseDays && st.loadedDays > baseDays);
+  const tl = useHist ? st.data : baseTl;
+  return {tl, baseTl, baseDays, needDays, st, useHist, range};
+}
+
+/** @param {any} p @param {number} needDays @param {boolean} [force] */
+function ensureColabTimeline(p, needDays, force = false) {
+  const pid = p?.pool_id || "";
+  if (!LIVE || !pid) return;
+  const baseDays = colabTimelineBaseDays(p?.timeline);
+  if (!force && needDays <= baseDays) return;
+  const tier = COLAB_TL_DAYS_STEPS.find(d => d >= needDays) || 60;
+  const gen = D?.generated ?? null;
+  const nowMs = Date.now();
+  let st = COLAB_TL_HIST[pid];
+  if (!st) {
+    st = COLAB_TL_HIST[pid] = {
+      data: null, loadedDays: 0, reqDays: 0, busy: false, err: null, req: 0,
+      snapGen: null, loadedGen: null, at: 0,
+      failedDays: null, failedAt: 0, failedGen: null,
+    };
+  }
+  if (!force) {
+    if (st.busy && st.reqDays >= tier && st.snapGen === gen) return;
+    if (st.data && st.loadedDays >= tier && st.snapGen === gen) return;
+    if (st.failedDays === tier && st.failedGen === gen && nowMs - st.failedAt < 15000) return;
+  }
+  const etagKey = `ctl:${pid}:${tier}`;
+  if (force || !st.data || st.loadedDays !== tier) etagClear(etagKey);
+  const req = ++COLAB_TL_FETCH_SEQ;
+  st.req = req;
+  st.reqDays = tier;
+  st.busy = true;
+  st.err = null;
+  st.snapGen = gen;
+  const prevData = st.data;
+  const prevLoaded = st.loadedDays;
+  const prevLoadedGen = st.loadedGen;
+  const url = `${colabPoolApi(pid, "/timeline")}?days=${encodeURIComponent(String(tier))}`;
+  etagFetch(url, etagKey, {retry: true}).then(res => {
+    if (COLAB_TL_HIST[pid] !== st || st.req !== req || !colabPoolVisible(pid)) return;
+    st.busy = false;
+    st.err = null;
+    st.failedDays = null;
+    st.failedAt = 0;
+    st.failedGen = null;
+    st.at = Date.now();
+    if (res.notModified && prevData && prevLoaded === tier) {
+      st.data = prevData;
+      st.loadedDays = prevLoaded;
+      st.loadedGen = prevLoadedGen;
+    } else if (res.body && typeof res.body === "object") {
+      st.data = res.body;
+      st.loadedDays = tier;
+      st.loadedGen = gen;
+    }
+    colabTimelineRefreshDom(pid);
+  }).catch(e => {
+    if (COLAB_TL_HIST[pid] !== st || st.req !== req) return;
+    const msg = String(e?.message || e || "");
+    if (/\b403\b/.test(msg)) {
+      colabTimelineClearPool(pid);
+      if (route().kind === "colab") render(false);
+      return;
+    }
+    st.busy = false;
+    st.failedDays = tier;
+    st.failedAt = Date.now();
+    st.failedGen = gen;
+    st.err = colabFriendlyErr(msg, t("colab.tl_hist_err"));
+    colabTimelineRefreshDom(pid);
+  });
+}
+
+/** @param {string} attr @param {string} pid */
+function colabTimelineFindEl(attr, pid) {
+  if (typeof document === "undefined" || !pid) return null;
+  const list = document.querySelectorAll?.(`[${attr}]`);
+  if (!list) return null;
+  for (const el of list) {
+    if (el?.getAttribute?.(attr) === pid) return el;
+  }
+  return null;
+}
+
+/** @param {string} pid */
+function colabTimelineRefreshDom(pid) {
+  if (route().kind !== "colab") return;
+  const sec = colabTimelineFindEl("data-colab-timeline", pid);
+  if (!sec) { render(false); return; }
+  const p = colabPoolsList().find(x => x && x.pool_id === pid);
+  if (!p) { render(false); return; }
+  /** @type {Map<string, any>} */
+  const hostsById = new Map();
+  for (const h of D?.hosts || []) hostsById.set(h.id, h);
+  const now = D?.generated || Date.now() / 1000;
+  const parts = colabTimelineParts(p, hostsById, now, colabTimelineWidth(pid));
+  const scroll = colabTimelineFindEl("data-colab-tl-scroll", pid);
+  if (scroll) {
+    scroll.innerHTML = parts.canvasHtml;
+    scroll.setAttribute?.("data-tl-w", String(parts.width));
+  }
+  const statusEl = sec.querySelector?.("[data-colab-tl-status]");
+  if (statusEl) statusEl.innerHTML = parts.statusHtml;
+  const ctrlEl = sec.querySelector?.("[data-colab-tl-ctrl]");
+  if (ctrlEl) ctrlEl.innerHTML = parts.ctrlHtml;
+  const legEl = sec.querySelector?.("[data-colab-tl-leg]");
+  if (legEl) legEl.innerHTML = parts.legHtml;
+}
+
+/** @param {string} pid */
+function colabTimelineFlush(pid) {
+  if (COLAB_TL_RAF && typeof cancelAnimationFrame === "function") cancelAnimationFrame(COLAB_TL_RAF);
+  COLAB_TL_RAF = 0;
+  COLAB_TL_PENDING_PID = null;
+  if (!pid) return;
+  colabTimelineRefreshDom(pid);
+}
+
+/** @param {string} pid */
+function colabTimelineReqFrame(pid) {
+  COLAB_TL_PENDING_PID = pid;
+  if (typeof requestAnimationFrame === "function" && !document?.hidden) {
+    if (COLAB_TL_RAF) return;
+    COLAB_TL_RAF = requestAnimationFrame(() => {
+      COLAB_TL_RAF = 0;
+      const next = COLAB_TL_PENDING_PID;
+      COLAB_TL_PENDING_PID = null;
+      if (next) colabTimelineRefreshDom(next);
+    });
+    return;
+  }
+  colabTimelineFlush(pid);
+}
+
+/** @param {string | null | undefined} pid */
+function colabTimelineReset(pid) {
+  if (!pid) return;
+  delete COLAB_TL_VIEW[pid];
+  colabTimelineFlush(pid);
+}
+
+/** @param {string | null | undefined} pid */
+function colabTimelineRetry(pid) {
+  if (!pid) return;
+  const p = colabPoolsList().find(x => x && x.pool_id === pid);
+  if (!p) return;
+  const now = D?.generated || Date.now() / 1000;
+  const {needDays} = colabTimelineSource(p, now);
+  ensureColabTimeline(p, needDays, true);
+  colabTimelineFlush(pid);
+}
+
+/** 绑定全局一次性的 Colab 时间线拖拽平移、双指横滑/捏合、⌘/Ctrl 滚轮与双击缩放事件。 */
+function colabTimelineBind() {
+  if (COLAB_TL_BOUND || typeof document === "undefined" || !document.addEventListener) return;
+  COLAB_TL_BOUND = true;
+  document.addEventListener("pointerdown", e => {
+    COLAB_TL_SW = false;
+    if (e.button) return;
+    const target = /** @type {any} */ (e.target);
+    if (!target?.closest) return;
+    const box = target.closest("[data-colab-tl-scroll]");
+    if (!box) return;
+    if (target.closest(".colab-tl-lane-link, a, button, [data-colab-tl-now], [data-colab-tl-retry]")) return;
+    const pid = box.getAttribute?.("data-colab-tl-scroll");
+    if (!pid) return;
+    const geom = COLAB_TL_GEOM[pid];
+    if (!geom || geom.PW <= 0) return;
+    const p = colabPoolsList().find(x => x && x.pool_id === pid);
+    if (!p) return;
+    const ptype = e.pointerType || "mouse";
+    if (ptype === "mouse") e.preventDefault?.();
+    const now = D?.generated || Date.now() / 1000;
+    const {range} = colabTimelineSource(p, now);
+    COLAB_TL_DRAG = {
+      pid, box, pointerId: e.pointerId ?? 0,
+      x: e.clientX, y: e.clientY ?? 0,
+      t0: range.t0, t1: range.t1, now: range.now, pw: geom.PW,
+      moved: false, pointerType: ptype, cv: null,
+    };
+  });
+  document.addEventListener("pointermove", e => {
+    const dr = COLAB_TL_DRAG;
+    if (!dr) return;
+    if (e.pointerId != null && dr.pointerId !== e.pointerId) return;
+    const dx = e.clientX - dr.x;
+    const dy = (e.clientY ?? 0) - dr.y;
+    if (!dr.moved) {
+      if (dr.pointerType !== "mouse" && Math.abs(dy) > Math.abs(dx) && Math.abs(dy) >= 6) {
+        colabTimelineEndDrag(true);
+        return;
+      }
+      if (Math.abs(dx) < 4) return;
+      dr.moved = true;
+      try { dr.box.setPointerCapture?.(e.pointerId); } catch (err) {}
+      colabTimelineCover(true);
+      if (typeof hideTip === "function") hideTip();
+    }
+    const dt = -dx * (dr.t1 - dr.t0) / Math.max(1, dr.pw);
+    colabTimelineSetView(dr.pid, dr.t0 + dt, dr.t1 + dt, dr.now);
+    colabTimelineReqFrame(dr.pid);
+  });
+  const endPointer = e => {
+    const dr = COLAB_TL_DRAG;
+    if (!dr) return;
+    if (e?.pointerId != null && dr.pointerId !== e.pointerId) return;
+    const moved = !!dr.moved;
+    const pid = dr.pid;
+    colabTimelineEndDrag(true);
+    if (moved) {
+      COLAB_TL_SW = true;
+      clearTimeout(COLAB_TL_SW_T);
+      COLAB_TL_SW_T = setTimeout(() => { COLAB_TL_SW = false; }, 0);
+      colabTimelineFlush(pid);
+    }
+  };
+  document.addEventListener("pointerup", endPointer);
+  document.addEventListener("pointercancel", endPointer);
+  document.addEventListener("click", e => {
+    const target = /** @type {any} */ (e.target);
+    if (COLAB_TL_SW && target?.closest?.("[data-colab-tl-scroll]")) {
+      e.stopPropagation?.();
+      e.preventDefault?.();
+      COLAB_TL_SW = false;
+    }
+  }, true);
+  document.addEventListener("click", e => {
+    const target = /** @type {any} */ (e.target);
+    if (!target?.closest) return;
+    const nowBtn = target.closest("[data-colab-tl-now]");
+    if (nowBtn) {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      colabTimelineReset(nowBtn.getAttribute?.("data-colab-tl-now") || nowBtn.dataset?.colabTlNow);
+      return;
+    }
+    const retryBtn = target.closest("[data-colab-tl-retry]");
+    if (retryBtn) {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      colabTimelineRetry(retryBtn.getAttribute?.("data-colab-tl-retry") || retryBtn.dataset?.colabTlRetry);
+    }
+  });
+  document.addEventListener("wheel", e => {
+    const target = /** @type {any} */ (e.target);
+    const box = target?.closest?.("[data-colab-tl-scroll]");
+    if (!box) return;
+    const pid = box.getAttribute?.("data-colab-tl-scroll");
+    const geom = pid ? COLAB_TL_GEOM[pid] : null;
+    if (!geom || geom.PW <= 0) return;
+    const p = colabPoolsList().find(x => x && x.pool_id === pid);
+    if (!p) return;
+    const now = D?.generated || Date.now() / 1000;
+    const {range} = colabTimelineSource(p, now);
+    const span = range.t1 - range.t0;
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault?.();
+      const rect = box.getBoundingClientRect?.() || {left: 0, width: geom.W};
+      const scale = rect.width > 0 ? geom.W / rect.width : 1;
+      const ta = range.t0 + (((e.clientX - (rect.left || 0)) * scale - geom.L) / Math.max(1, geom.PW)) * span;
+      const f = Math.exp(Math.max(-1, Math.min(1, e.deltaY * (e.deltaMode ? 0.05 : 0.01))));
+      colabTimelineSetView(pid, ta - (ta - range.t0) * f, ta + (range.t1 - ta) * f, range.now);
+      colabTimelineFlush(pid);
+    } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+      e.preventDefault?.();
+      const dt = e.deltaX * (span / Math.max(1, geom.PW)) * (e.deltaMode ? 16 : 1);
+      colabTimelineSetView(pid, range.t0 + dt, range.t1 + dt, range.now);
+      colabTimelineFlush(pid);
+    }
+  }, {passive: false});
+  document.addEventListener("dblclick", e => {
+    const target = /** @type {any} */ (e.target);
+    const box = target?.closest?.("[data-colab-tl-scroll]");
+    if (!box) return;
+    if (target.closest?.(".colab-tl-lane-link, a, button, [data-tl-item], [data-colab-tl-now], [data-colab-tl-retry]")) return;
+    const pid = box.getAttribute?.("data-colab-tl-scroll");
+    const geom = pid ? COLAB_TL_GEOM[pid] : null;
+    if (!geom || geom.PW <= 0) return;
+    const p = colabPoolsList().find(x => x && x.pool_id === pid);
+    if (!p) return;
+    e.preventDefault?.();
+    const now = D?.generated || Date.now() / 1000;
+    const {range} = colabTimelineSource(p, now);
+    const span = range.t1 - range.t0;
+    const rect = box.getBoundingClientRect?.() || {left: 0, width: geom.W};
+    const scale = rect.width > 0 ? geom.W / rect.width : 1;
+    const ta = range.t0 + (((e.clientX - (rect.left || 0)) * scale - geom.L) / Math.max(1, geom.PW)) * span;
+    const f = e.shiftKey ? 2 : 0.5;
+    colabTimelineSetView(pid, ta - (ta - range.t0) * f, ta + (range.t1 - ta) * f, range.now);
+    colabTimelineFlush(pid);
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) { COLAB_TL_HID_AT = Date.now(); return; }
+    const hidAt = COLAB_TL_HID_AT;
+    COLAB_TL_HID_AT = 0;
+    if (hidAt && Date.now() - hidAt >= TL_AWAY_MS) {
+      const pids = Object.keys(COLAB_TL_VIEW);
+      if (pids.length) {
+        for (const pid of pids) delete COLAB_TL_VIEW[pid];
+        if (route().kind === "colab") render(false);
+      }
+    }
+  });
+}
 
 /** @param {any} it @param {string} rowKey @param {number} now */
 function colabTimelineItemToTask(it, rowKey, now) {
@@ -3555,40 +4026,45 @@ function colabTimelineLaneLabel(lane, hostObj, vIdx) {
 /** @param {string} pid */
 function colabTimelineWidth(pid) {
   if (typeof document === "undefined" || !pid) return COLAB_TL_DEFAULT_W;
-  const boxes = document.querySelectorAll?.("[data-colab-tl-scroll]");
-  if (!boxes) return COLAB_TL_DEFAULT_W;
-  for (const el of boxes) {
-    if (el?.getAttribute?.("data-colab-tl-scroll") !== pid) continue;
-    const cw = typeof el.clientWidth === "number" ? Math.round(el.clientWidth) : 0;
-    if (cw <= 0) return COLAB_TL_DEFAULT_W;
-    return cw < 640 ? COLAB_TL_MOBILE_W : Math.min(1200, cw);
-  }
-  return COLAB_TL_DEFAULT_W;
+  const el = colabTimelineFindEl("data-colab-tl-scroll", pid);
+  if (!el) return COLAB_TL_DEFAULT_W;
+  const cw = typeof el.clientWidth === "number" ? Math.round(el.clientWidth) : 0;
+  if (cw <= 0) return COLAB_TL_DEFAULT_W;
+  return cw < COLAB_TL_MIN_W ? COLAB_TL_MIN_W : Math.min(1200, cw);
 }
 
-/** 构造 Colab 池内时间线 SVG（完全复用 common.js 公共几何与绘制原语）。
+/** @param {any} task @param {number} tlNow */
+function colabTimelineTaskBounds(task, tlNow) {
+  if (task.state === "pool_plan") return [task.plannedStart, task.plannedEnd];
+  if (task.state === "running") return [task.start, task.estimatedEnd ?? tlNow];
+  return [task.start, task.actualEnd ?? task.start];
+}
+
+/** 构造 Colab 池内时间线 SVG（完全复用 common.js 公共几何与绘制原语，支持任意视口与裁剪）。
  * @param {any} p
  * @param {any} tl
  * @param {Map<string, any>} hostsById
  * @param {number} now
  * @param {number} targetW
+ * @param {{t0: number, t1: number, custom?: boolean, now?: number}} [range]
  */
-function colabTimelineSvgHtml(p, tl, hostsById, now, targetW) {
+function colabTimelineSvgHtml(p, tl, hostsById, now, targetW, range) {
   const lanesIn = Array.isArray(tl?.lanes) ? tl.lanes : [];
   const itemsIn = Array.isArray(tl?.items) ? tl.items : [];
-  const tlNow = tlNum(tl?.now) ?? now;
-  const rawStart = tlNum(tl?.win_start) ?? (tlNow - 6 * 3600);
-  const rawEnd = tlNum(tl?.win_end) ?? (tlNow + 3600);
-  const winStart = rawStart;
-  const winEnd = rawEnd > rawStart ? rawEnd : rawStart + 3600;
-  const W = Math.max(COLAB_TL_MOBILE_W, Math.min(1200, Math.round(targetW || COLAB_TL_DEFAULT_W)));
+  const tlNow = range?.now ?? (tlNum(tl?.now) ?? now);
+  const effRange = range || colabTimelineDefaultRange(tl, now);
+  const winStart = effRange.t0;
+  const winEnd = effRange.t1 > effRange.t0 ? effRange.t1 : effRange.t0 + TL_MIN;
+  const W = Math.max(COLAB_TL_MIN_W, Math.min(1200, Math.round(targetW || COLAB_TL_DEFAULT_W)));
+  const xnarrow = W < 440;
   const narrow = W < 680;
-  const L = narrow ? 120 : 152;
-  const R = narrow ? 12 : 16;
-  const PW = Math.max(200, W - L - R);
+  const L = xnarrow ? 96 : narrow ? 120 : 152;
+  const R = xnarrow ? 8 : narrow ? 12 : 16;
+  const PW = Math.max(160, W - L - R);
+  if (p?.pool_id) COLAB_TL_GEOM[p.pool_id] = {L, PW, W, t0: winStart, t1: winEnd};
   const X = tVal => L + PW * (tVal - winStart) / (winEnd - winStart);
   const cl = tVal => Math.max(L, Math.min(L + PW, X(tVal)));
-  const winVis = (a, b) => a != null && b != null && b > winStart && a < winEnd;
+  const winVis = (a, b) => a != null && b != null && (b > winStart && a < winEnd || (a === b && a >= winStart && a <= winEnd));
   /** @type {Set<string>} */
   const seen = new Set();
   const c = {t0: winStart, t1: winEnd, vt0: winStart, vt1: winEnd, W, L, R, PW, narrow, X, cl, win: winVis, vwin: winVis, seen};
@@ -3626,33 +4102,51 @@ function colabTimelineSvgHtml(p, tl, hostsById, now, targetW) {
     arr.push(colabTimelineItemToTask(raw, `colab:${p.pool_id}:${lid}`, tlNow));
   }
 
-  // 每条轨道调用 tlPack 分轨 + tlRowLayout 算高度
+  // 先固定虚拟槽位编号，再按视口裁剪空轨与视口外任务，避免拖动时槽位序号跳动
   let vSeq = 0;
-  const rows = lanes.map((lane, i) => {
+  const nowVisible = tlNow >= winStart && tlNow <= winEnd;
+  let totalVisTasks = 0;
+  const rows = [];
+  for (let i = 0; i < lanes.length; i++) {
+    const lane = lanes[i];
     const lid = String(lane.id ?? `lane-${i}`);
-    const tasks = byLane.get(lid) || [];
-    const nTracks = tasks.length ? tlPack(tasks, {keyOf: x => x.key}) : 1;
-    const lay = tlRowLayout(nTracks, COLAB_TL_LAY);
     const isVirt = !!lane.is_virtual || !lane.host_id;
     if (isVirt) vSeq += 1;
+    const allTasks = byLane.get(lid) || [];
+    const visTasks = allTasks.filter(task => {
+      const [a, b] = colabTimelineTaskBounds(task, tlNow);
+      return winVis(a, b);
+    });
+    const dl = tlNum(lane.card_deadline);
+    const dlVisible = dl != null && dl >= winStart && dl <= winEnd;
+    const liveLane = !isVirt && (lane.state === "running" || lane.state === "idle") && nowVisible;
+    if (!visTasks.length && !liveLane && !dlVisible) continue;
+    totalVisTasks += visTasks.length;
+    const nTracks = visTasks.length ? tlPack(visTasks, {keyOf: x => x.key}) : 1;
+    const lay = tlRowLayout(nTracks, COLAB_TL_LAY);
     const hostObj = !isVirt && hostsById ? hostsById.get(lane.host_id) : null;
-    return {lane, lid, tasks, lay, isVirt, hostObj, vIdx: vSeq};
-  });
+    rows.push({lane, lid, tasks: visTasks, lay, isVirt, hostObj, vIdx: vSeq});
+  }
 
   const top = 18;
   const rowGap = 4;
   let curY = top;
   const ys = [];
-  for (let i = 0; i < rows.length; i++) {
-    if (i > 0) curY += rowGap;
-    ys.push(curY);
-    curY += rows[i].lay.h;
+  if (rows.length) {
+    for (let i = 0; i < rows.length; i++) {
+      if (i > 0) curY += rowGap;
+      ys.push(curY);
+      curY += rows[i].lay.h;
+    }
+  } else {
+    curY = top + COLAB_TL_EMPTY_H;
   }
   const plotBottom = curY + 4;
   const H = plotBottom + 18;
 
   // 时间刻度复用 tlTicks
-  const tk = tlTicks(winStart, winEnd, Math.min(9, Math.max(4, Math.floor(PW / 84))));
+  const tickGap = xnarrow ? 64 : 84;
+  const tk = tlTicks(winStart, winEnd, Math.min(9, Math.max(3, Math.floor(PW / tickGap))));
   let ax = "";
   for (const tv of tk.out) {
     const x = X(tv);
@@ -3683,9 +4177,10 @@ function colabTimelineSvgHtml(p, tl, hostsById, now, targetW) {
 
     const bgCls = i % 2 ? "colab-tl-rbg alt" : "colab-tl-rbg";
     labs += `<rect class="${bgCls}" x="0" y="${y}" width="${W}" height="${h}" rx="4"/>`;
-    const nameFit = fit(dispLabel, Math.max(40, L - 24));
-    const pillText = accel ? fit(accel, Math.max(24, narrow ? 38 : 48)) : "";
-    const pillW = pillText ? Math.max(24, Math.ceil(textW(pillText) + 9)) : 0;
+    const nameFit = fit(dispLabel, Math.max(32, L - 22));
+    const pillText = accel ? fit(accel, Math.max(20, xnarrow ? 34 : narrow ? 38 : 48)) : "";
+    const pillW = pillText ? Math.max(22, Math.ceil(textW(pillText) + 9)) : 0;
+    const showStLbl = !xnarrow || !pillText || (17 + pillW + 5 + textW(stLbl) <= L - 4);
     const l1Y = y + h / 2 - 3.5;
     const l2Y = y + h / 2 + 10.5;
     const laneInner = `<circle cx="9" cy="${l1Y - 3.2}" r="3" fill="${dotCol}"/>`
@@ -3694,7 +4189,7 @@ function colabTimelineSvgHtml(p, tl, hostsById, now, targetW) {
         ? `<rect class="colab-tl-accel-bg" x="17" y="${l2Y - 9.5}" width="${pillW}" height="12.5" rx="3"/>`
           + `<text class="colab-tl-accel" x="${17 + pillW / 2}" y="${l2Y}">${esc(pillText)}</text>`
         : "")
-      + `<text class="colab-tl-lstate" x="${pillText ? 17 + pillW + 5 : 17}" y="${l2Y}">${esc(stLbl)}</text>`;
+      + (showStLbl ? `<text class="colab-tl-lstate" x="${pillText ? 17 + pillW + 5 : 17}" y="${l2Y}">${esc(stLbl)}</text>` : "");
     if (canDrill) {
       const dh = DH.host(lane.host_id);
       labs += `<a class="colab-tl-lane-link" href="${esc(dh)}" data-drw="${esc(dh)}" aria-label="${esc(t("colab.rack_open_host_aria", {label: dispLabel}))}" ${tip(laneTip)}>${laneInner}</a>`;
@@ -3778,7 +4273,7 @@ function colabTimelineSvgHtml(p, tl, hostsById, now, targetW) {
 
   // 当前时刻竖线
   let nowLine = "";
-  if (tlNow >= winStart && tlNow <= winEnd) {
+  if (nowVisible) {
     const nx = X(tlNow);
     const anchor = nx < L + 28 ? "start" : nx > L + PW - 28 ? "end" : "middle";
     nowLine = `<line class="colab-tl-now" x1="${nx.toFixed(1)}" x2="${nx.toFixed(1)}" y1="${top - 2}" y2="${plotBottom}" stroke="var(--bad)" stroke-width="1.5"/>`
@@ -3789,12 +4284,60 @@ function colabTimelineSvgHtml(p, tl, hostsById, now, targetW) {
   const svg = `<svg class="colab-tl-svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(t("colab.tl_aria", {label: p.label || p.pool_id}))}">`
     + `${TL_DEFS}<defs><clipPath id="${clipId}"><rect x="${L}" y="0" width="${PW}" height="${H}"/></clipPath></defs>`
     + `${labs}${ax}<g clip-path="url(#${clipId})">${plots}${deadlines}</g>${nowLine}</svg>`;
-  return {svg, width: W, hasMine, hasSwitch, hasOver};
+  const emptyOverlay = !rows.length
+    ? `<div class="colab-tl-empty sm mut" data-colab-tl-empty="1" style="left:${(L / W * 100).toFixed(1)}%;right:${(R / W * 100).toFixed(1)}%">${esc(t("colab.tl_empty_hint"))}</div>`
+    : "";
+  return {svg, emptyOverlay, width: W, hasMine, hasSwitch, hasOver, empty: !rows.length, hasTasks: totalVisTasks > 0};
+}
+
+/** 计算并组装 Colab 池内时间线的各局部 HTML（供首屏渲染、拖拽原地更新与 resize 共用唯一实现）。
+ * @param {any} p
+ * @param {Map<string, any>} hostsById
+ * @param {number} now
+ * @param {number} targetW
+ */
+function colabTimelineParts(p, hostsById, now, targetW) {
+  const pid = p.pool_id;
+  const src = colabTimelineSource(p, now);
+  if (LIVE && src.needDays > src.baseDays) ensureColabTimeline(p, src.needDays);
+  const st = COLAB_TL_HIST[pid] || null;
+  const useHist = !!(st?.data && src.needDays > src.baseDays && st.loadedDays > src.baseDays);
+  const tl = useHist ? st.data : src.baseTl;
+  const rendered = colabTimelineSvgHtml(p, tl, hostsById, now, targetW, src.range);
+  const legendItems = [
+    [t("colab.tl_leg_running"), tlSw(jobBar("running", false, 0, 1, 22, 10, "var(--accent)", 0.5))],
+    [t("colab.tl_leg_queued"), tlSw(jobBar("pool_plan", false, 0, 1, 22, 10, "var(--accent)"))],
+    [t("colab.tl_leg_done"), tlSw(jobBar("done", false, 0, 1, 22, 10, "var(--accent)"))],
+    [t("colab.tl_leg_failed"), tlSw(jobBar("failed", false, 0, 1, 22, 10, "var(--bad)"))],
+    [t("colab.tl_leg_deadline"), tlSw('<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-dasharray="4 3" stroke-width="1.5"/>', 12)],
+    [t("common.tl_now"), tlSw('<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-width="1.5"/>', 12)],
+  ];
+  if (rendered.hasMine) legendItems.push([t("colab.tl_leg_mine"), tlSw(jobBar("pool_plan", false, 0, 1, 22, 10, "var(--accent)", 0, "", false, true))]);
+  if (rendered.hasSwitch) legendItems.push([t("colab.tl_leg_switch"), tlSw('<polygon points="6,1.5 10.5,6 6,10.5 1.5,6" fill="var(--warn)" stroke="var(--card)" stroke-width="1"/>', 12)]);
+  if (rendered.hasOver) legendItems.push([t("colab.tl_leg_over_budget"), tlSw('<rect x="1" y="1" width="20" height="10" rx="2" fill="none" stroke="var(--bad)" stroke-width="1.5" stroke-dasharray="3 2"/>')]);
+  const legHtml = legendItems.map(([lbl, sw]) => `<span>${sw}${esc(lbl)}</span>`).join("");
+  const statusHtml = st?.busy
+    ? `<span class="colab-tl-status sm mut" data-colab-tl-loading="${esc(pid)}">${esc(t("colab.tl_loading_hist"))}</span>`
+    : st?.err && src.needDays > src.baseDays
+      ? `<span class="colab-tl-status sm colab-tl-err" data-colab-tl-err="${esc(pid)}">${esc(st.err)} <button type="button" class="btn-lnk colab-tl-retry" data-colab-tl-retry="${esc(pid)}">${esc(t("colab.tl_retry"))}</button></span>`
+      : tl?.truncated
+        ? `<span class="colab-tl-status sm mut" data-colab-tl-truncated="1">${esc(t("colab.tl_truncated"))}</span>`
+        : "";
+  const ctrlHtml = src.range.custom
+    ? `<span class="sm mut nw hide-sm colab-tl-rng" data-colab-tl-rng="${esc(pid)}">${esc(ts(src.range.t0))} – ${esc(ts(src.range.t1))}</span>`
+      + `<button type="button" class="btn mini-btn colab-tl-now-btn" data-colab-tl-now="${esc(pid)}">${esc(t("common.tl_back_now"))}</button>`
+    : "";
+  const inlineEmpty = !rendered.empty && !rendered.hasTasks
+    ? `<div class="colab-tl-empty-note sm mut" data-colab-tl-empty="1">${esc(t("colab.tl_empty_hint"))}</div>`
+    : "";
+  const canvasHtml = rendered.svg + rendered.emptyOverlay + inlineEmpty;
+  return {canvasHtml, statusHtml, ctrlHtml, legHtml, width: rendered.width, range: src.range, needDays: src.needDays};
 }
 
 /** 窗口宽度变化或首帧挂载后原地刷新 Colab 时间线 SVG 至 1:1 原生像素宽度。 */
 function colabTimelineResize() {
   if (typeof document === "undefined") return;
+  colabTimelineBind();
   const boxes = document.querySelectorAll?.("[data-colab-tl-scroll]");
   if (!boxes || !boxes.length) return;
   /** @type {Map<string, any>} */
@@ -3807,46 +4350,34 @@ function colabTimelineResize() {
     if (!pid) continue;
     const cw = Math.round(box.clientWidth || 0);
     if (cw <= 0) continue;
-    const nextW = cw < 640 ? COLAB_TL_MOBILE_W : Math.min(1200, cw);
+    const nextW = cw < COLAB_TL_MIN_W ? COLAB_TL_MIN_W : Math.min(1200, cw);
     const prevW = Number(box.getAttribute?.("data-tl-w") || 0);
     if (Math.abs(nextW - prevW) < 24) continue;
     const p = pools.find(x => x && x.pool_id === pid);
-    if (!p?.timeline) continue;
-    const rendered = colabTimelineSvgHtml(p, p.timeline, hostsById, now, nextW);
-    box.innerHTML = rendered.svg;
-    box.setAttribute("data-tl-w", String(rendered.width));
+    if (!p) continue;
+    const parts = colabTimelineParts(p, hostsById, now, nextW);
+    box.innerHTML = parts.canvasHtml;
+    box.setAttribute("data-tl-w", String(parts.width));
   }
 }
 
-/** 渲染 Colab 池内轻量时间线（空池或无 timeline 时返回空串，零占位噪音）。
+/** 渲染 Colab 池内可拖动时间线（正常池卡片常驻展示，空池保留 24h 画布与空态提示）。
  * @param {any} p
  * @param {Map<string, any>} hostsById
  * @param {number} [now]
  */
 function colabTimelineSec(p, hostsById, now = (D?.generated || Date.now() / 1000)) {
-  const tl = p?.timeline;
-  if (!tl || typeof tl !== "object") return "";
-  const lanes = Array.isArray(tl.lanes) ? tl.lanes : [];
-  const items = Array.isArray(tl.items) ? tl.items : [];
-  if (!lanes.length && !items.length) return "";
+  colabTimelineBind();
   const targetW = colabTimelineWidth(p.pool_id);
-  const {svg, width, hasMine, hasSwitch, hasOver} = colabTimelineSvgHtml(p, tl, hostsById, now, targetW);
-  const legendItems = [
-    [t("colab.tl_leg_running"), tlSw(jobBar("running", false, 0, 1, 22, 10, "var(--accent)", 0.5))],
-    [t("colab.tl_leg_queued"), tlSw(jobBar("pool_plan", false, 0, 1, 22, 10, "var(--accent)"))],
-    [t("colab.tl_leg_done"), tlSw(jobBar("done", false, 0, 1, 22, 10, "var(--accent)"))],
-    [t("colab.tl_leg_failed"), tlSw(jobBar("failed", false, 0, 1, 22, 10, "var(--bad)"))],
-    [t("colab.tl_leg_deadline"), tlSw('<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-dasharray="4 3" stroke-width="1.5"/>', 12)],
-    [t("common.tl_now"), tlSw('<line x1="6" x2="6" y1="0" y2="12" stroke="var(--bad)" stroke-width="1.5"/>', 12)],
-  ];
-  if (hasMine) legendItems.push([t("colab.tl_leg_mine"), tlSw(jobBar("pool_plan", false, 0, 1, 22, 10, "var(--accent)", 0, "", false, true))]);
-  if (hasSwitch) legendItems.push([t("colab.tl_leg_switch"), tlSw('<polygon points="6,1.5 10.5,6 6,10.5 1.5,6" fill="var(--warn)" stroke="var(--card)" stroke-width="1"/>', 12)]);
-  if (hasOver) legendItems.push([t("colab.tl_leg_over_budget"), tlSw('<rect x="1" y="1" width="20" height="10" rx="2" fill="none" stroke="var(--bad)" stroke-width="1.5" stroke-dasharray="3 2"/>')]);
-  const legHtml = `<div class="tlkey-l colab-tl-leg">${legendItems.map(([lbl, sw]) => `<span>${sw}${esc(lbl)}</span>`).join("")}</div>`;
+  const parts = colabTimelineParts(p, hostsById, now, targetW);
   return `<section class="colab-tl-sec" data-colab-timeline="${esc(p.pool_id)}">
-    <div class="colab-tl-hd"><span class="sub" style="margin:0">${esc(t("colab.tl_title"))}</span>${helpTip("colab_timeline")}</div>
-    <div class="colab-tl-scroll" data-colab-tl-scroll="${esc(p.pool_id)}" data-tl-w="${width}">${svg}</div>
-    ${legHtml}
+    <div class="colab-tl-hd">
+      <div class="colab-tl-hd-l"><span class="sub" style="margin:0">${esc(t("colab.tl_title"))}</span>${helpTip("colab_timeline")}<span class="colab-tl-stwrap" data-colab-tl-status="${esc(p.pool_id)}">${parts.statusHtml}</span></div>
+      <div class="colab-tl-ctrl" data-colab-tl-ctrl="${esc(p.pool_id)}" role="group" aria-label="${esc(t("colab.tl_ctrl_aria"))}">${parts.ctrlHtml}</div>
+    </div>
+    <div class="colab-tl-scroll" data-colab-tl-scroll="${esc(p.pool_id)}" data-tl-w="${parts.width}">${parts.canvasHtml}</div>
+    <div class="tlkey-l colab-tl-leg" data-colab-tl-leg="${esc(p.pool_id)}">${parts.legHtml}</div>
+    <div class="colab-tl-ops sm mut">${esc(t("common.tl_ops_hint"))}</div>
   </section>`;
 }
 
@@ -5546,6 +6077,7 @@ function colabPage(model = colabPageModel()) {
   const oauthAdminSec = colabDriveOauthAdminBar();
   let s = msg + invSec + oauthAdminSec;
   if (!realPools.length) {
+    if (COLAB_TL_LAST_PID) { delete COLAB_TL_VIEW[COLAB_TL_LAST_PID]; COLAB_TL_LAST_PID = null; }
     colabGrabClockStop();
     if (tab === "shared") return s + colabMultiPoolGhostCard(null, "empty");
     if (sharedByOthers.length) return s + colabMultiPoolGhostCard(shellPool, "mine");
@@ -5563,6 +6095,11 @@ function colabPage(model = colabPageModel()) {
     });
   }
   const cur = pickEntityItem(realPools, r.item, p => p.pool_id);
+  if (COLAB_TL_LAST_PID && COLAB_TL_LAST_PID !== cur.pool_id) {
+    delete COLAB_TL_VIEW[COLAB_TL_LAST_PID];
+    if (COLAB_TL_DRAG?.pid === COLAB_TL_LAST_PID) colabTimelineEndDrag(false);
+  }
+  COLAB_TL_LAST_PID = cur.pool_id;
   s += colabMultiSwitcher(realPools, cur.pool_id, tab, hostsById, now);
   s += colabPoolCard(cur, hostsById, now);
   if (tab === "shared") s += colabMultiPoolGhostCard(null, "invite");

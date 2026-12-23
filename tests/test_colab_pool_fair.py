@@ -6,7 +6,7 @@ import json
 from labmon import colabpool as CP
 from labmon import ephemeral as EP
 from labmon import store as DB
-from labmon import util
+from labmon import state, util
 from labmon.worker.common import WAIT_CAP_S
 from tests.fixtures import join_colab_pool, make_token, memory_request
 from tests.sizes import MediumTest
@@ -122,7 +122,7 @@ class ColabFairScheduleTest(MediumTest):
         self.assertEqual((own["fair_rank"], own["fair_state"]), (3, "over"))
         for actor in (self.owner, admin, self.member):
             timeline = self.overview(actor)["timeline"]
-            self.assertEqual(timeline["now"] - timeline["win_start"], 21600)
+            self.assertEqual(timeline["now"] - timeline["win_start"], 86400)
             self.assertEqual({i["kind"] for i in timeline["items"]}, {"done", "running", "queued"})
             active, queued = timeline["items"][-2:]
             self.assertEqual(active["end_ts"], queued["start_ts"])
@@ -149,7 +149,7 @@ class ColabFairScheduleTest(MediumTest):
         self.assertEqual(first["timeline"]["now"], self.now)
 
     def test_timeline_history_window_and_virtual_slot(self):
-        self.charge(ago=7 * 3600)
+        self.charge(ago=25 * 3600)
         self.add(True, "bad | echo fail", age=240)
         att = CP.record_attempt_start(self.pid, "proj-a", "jobs.txt", "bad", host_id="vm-old", t=self.now - 180)
         CP.record_attempt_finish(att["attempt_id"], status="failed", rc=1, t=self.now - 60)
@@ -166,6 +166,82 @@ class ColabFairScheduleTest(MediumTest):
         self.assertTrue(virtual["is_virtual"])
         self.assertEqual(virtual["host_id"], "")
         self.assertGreaterEqual(timeline["win_end"], virtual["card_deadline"])
+
+    def test_timeline_real_bounds_and_snapshot_forecast(self):
+        self.charge(ago=86400 - 1800)
+        self.aged_card(1)
+        self.add(True, "next | echo ok # est_min=5")
+        snap = {"generated": self.now, "hosts": []}
+        state.save_json(state.state_dir() / "snapshot.json", snap)
+        timeline = next(p["timeline"] for p in CP.overview_pools_for_user(self.owner, snap=snap) if p["pool_id"] == self.pid)
+        self.assertEqual((timeline["days"], timeline["win_start"], timeline["truncated"]), (1, self.now - 86400, False))
+        self.assertEqual([b["kind"] for b in timeline["items"]], ["done", "done", "queued"])
+        for item in timeline["items"][:2]:
+            self.assertEqual((item["start_ts"], item["end_ts"]), (self.now - 88200, self.now - 84600))
+        token = make_token(self.owner.name, "user", ("read",))
+        with util.freeze_clock(self.now + 601, thread_local=True):
+            code, _, raw = memory_request(f"/api/colab/pools/{self.pid}/timeline", token)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw), timeline)
+
+    def test_timeline_history_route(self):
+        self.charge(ago=6 * 86400)
+        state.save_json(state.state_dir() / "snapshot.json", {"generated": self.now})
+        token = make_token(self.member.name, "user", ("read",))
+        url = f"/api/colab/pools/{self.pid}/timeline"
+        for query in ("", "0", "-1", "61", "1.5", "x", "7&days=7", "7&days="):
+            with self.subTest(query=query):
+                self.assertEqual(memory_request(url + "?days=" + query, token)[0], 400)
+        self.assertEqual(json.loads(memory_request(url, token)[2])["items"], [])
+        code, _, raw = memory_request(url + "?days=7", token)
+        self.assertEqual(code, 200)
+        data = json.loads(raw)
+        self.assertEqual((data["days"], data["win_start"]), (7, self.now - 7 * 86400))
+        self.assertEqual(len(data["items"]), 2)
+        for item in data["items"]:
+            expected = (False, "proj-b", "previous") if item["owner"] == self.member.name else (True, "", "")
+            self.assertEqual((item["redacted"], item["project"], item["job"]), expected)
+        admin = make_token()
+        self.assertEqual(memory_request(url, admin)[0], 403)
+        join_colab_pool(self.pid, "boss", who=self.owner)
+        self.assertEqual({b["project"] for b in json.loads(memory_request(url + "?days=7", admin)[2])["items"]},
+                         {"proj-a", "proj-b"})
+
+    def test_empty_timeline_private_etag(self):
+        owner, member = [make_token(u.name, "user", ("read",)) for u in (self.owner, self.member)]
+        url = f"/api/colab/pools/{self.pid}/timeline?days=60"
+        state.save_json(state.state_dir() / "snapshot.json", {"generated": self.now})
+        code, headers, raw = memory_request(url, owner)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw), dict(now=self.now, win_start=self.now - 60 * 86400, win_end=self.now,
+                                              days=60, truncated=False, lanes=[], items=[]))
+        self.assertEqual(headers["Cache-Control"], "private, no-cache")
+        tag = headers["ETag"]
+        with util.freeze_clock(self.now + 601, thread_local=True):
+            code, _, body = memory_request(url, owner, etag=tag)
+        self.assertEqual((code, body), (304, b""))
+        code, headers, body = memory_request(url, member, etag=tag)
+        self.assertEqual((code, body), (200, raw))
+        self.assertNotEqual(headers["ETag"], tag)
+        self.assertEqual(memory_request(url, make_token(), etag=tag)[0], 403)
+
+    def test_timeline_latest_history_and_active_slots(self):
+        with DB.colab_write_tx("合成同秒历史与跨窗在跑槽") as conn:
+            conn.executemany(
+                "INSERT INTO colab_attempts(attempt_id,pool_id,host_id,project,job_name,status,start_ts,end_ts) "
+                "VALUES(?,?,'vm-test','proj-a',?,?,?,?)",
+                [(str(i), self.pid, str(i), "done", self.now - 1000 + i // 2, self.now) for i in range(1501)]
+                + [(k, self.pid, k, k, self.now - 90000, None) for k in ("running", "stopping")])
+        snap = {"generated": self.now}
+        short = next(p["timeline"] for p in CP.overview_pools_for_user(self.owner, snap=snap) if p["pool_id"] == self.pid)
+        long = CP.views.pool_timeline(self.pid, self.owner, snap, days=60)
+        for data, limit in ((short, 400), (long, 1500)):
+            self.assertTrue(data["truncated"])
+            self.assertEqual([b["job"] for b in data["items"][:2]], ["running", "stopping"])
+            self.assertEqual([b["job"] for b in data["items"][2:]], [str(i) for i in range(1501 - limit, 1501)])
+        with DB.colab_write_tx("仅留下恰好达到上限的历史") as conn:
+            conn.execute("DELETE FROM colab_attempts WHERE pool_id=? AND attempt_id='0'", (self.pid,))
+        self.assertFalse(CP.views.pool_timeline(self.pid, self.owner, snap, days=60)["truncated"])
 
     def test_timeline_queue_limit(self):
         self.aged_card(1)

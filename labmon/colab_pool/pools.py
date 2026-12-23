@@ -585,6 +585,7 @@ def get_pool(
     include_ledger: bool = False,
     default_if_missing: bool = False,
     for_viewer: Actor | str | None = None,
+    t: float | None = None,
 ) -> dict[str, Any] | None:
     """只读读取指定 Colab 池（必要时在主节点先自动无损迁移存量个人文件）。"""
     ensure_migrated()
@@ -593,16 +594,16 @@ def get_pool(
         if conn is not None:
             row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
             if row is not None:
-                return _row_to_pool(conn, row, include_ledger=include_ledger, for_viewer=for_viewer)
+                return _row_to_pool(conn, row, include_ledger=include_ledger, for_viewer=for_viewer, t=t)
     owner = colab_pool_owner(pid)
     assert owner is not None
     if for_viewer is not None and not is_owner(pid, for_viewer):
         return None
     legacy = _read_legacy_provider_state(owner)
     if legacy is not None:
-        return _virtual_default_pool(owner, legacy, include_ledger=include_ledger)
+        return _virtual_default_pool(owner, legacy, include_ledger=include_ledger, t=t)
     if default_if_missing:
-        return _virtual_default_pool(owner, include_ledger=include_ledger)
+        return _virtual_default_pool(owner, include_ledger=include_ledger, t=t)
     return None
 
 

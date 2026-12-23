@@ -2154,6 +2154,7 @@ class Handler(BaseHTTPRequestHandler):
         m = (
             COLAB_POOL_LEDGER_PATH.fullmatch(path)
             or COLAB_POOL_SERIES_PATH.fullmatch(path)
+            or COLAB_POOL_TIMELINE_PATH.fullmatch(path)
             or COLAB_POOL_QUEUE_PATH.fullmatch(path)
             or COLAB_POOL_HOST_PATH.fullmatch(path)
             or COLAB_POOL_PUBLIC_PATH.fullmatch(path)
@@ -2984,6 +2985,24 @@ class Handler(BaseHTTPRequestHandler):
             data = CLP.colab_pool_series(unquote(m[1]), who=who, range_key=range_key, t=int(_now() // 10) * 10)
         except CLP.ColabPoolError as x:
             return self._json(x.code, {"error": x.msg})
+        return self._send_colab_history(who, data)
+
+    def _get_colab_pool_timeline(self, who: U.Ident, path: str) -> None:
+        m = COLAB_POOL_TIMELINE_PATH.fullmatch(path)
+        if not m:
+            return self._json(404, {"error": "池不存在"})
+        values = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("days", ["1"])
+        raw = values[0].lstrip("0") if len(values) == 1 else ""
+        days = int(raw) if re.fullmatch(r"[0-9]{1,2}", raw) else 0
+        if not 1 <= days <= 60:
+            return self._json(400, {"error": "days 须为 1 到 60 的整数"})
+        try:
+            data = CLP.views.pool_timeline(unquote(m[1]), who, snapshot(), days=days)
+        except CLP.ColabPoolError as x:
+            return self._json(x.code, {"error": x.msg})
+        return self._send_colab_history(who, data)
+
+    def _send_colab_history(self, who: U.Ident, data: dict) -> None:
         packed = _storage_response(who, json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode())
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
@@ -5812,6 +5831,7 @@ EPHEMERAL_STOP_PATH = re.compile(r"/api/ephemeral/([^/]+)/stop")                
 COLAB_POOL_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)")                 # 统一 Colab 池详情（#1169）：GET
 COLAB_POOL_LEDGER_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/ledger")   # Colab 池按人 CU 拆账明细（#1169）：GET
 COLAB_POOL_QUEUE_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/queue")
+COLAB_POOL_TIMELINE_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/timeline")
 COLAB_POOL_SERIES_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/series")   # Colab 池 24h/7d/30d 历史趋势（#1173）：GET
 COLAB_POOL_HOST_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/host")       # Colab 池供给侧与自动抢卡视图（#1170）：GET
 COLAB_POOL_POLICY_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/public-policy")
@@ -5978,6 +5998,7 @@ ROUTES = [
     _R("GET", r"/api/colab/pools", "read", handler="_get_colab_pools"),                                                        # 本人所属 Colab 池列表（#1169，仅本人所属池）
     _R("GET", COLAB_POOL_LEDGER_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_ledger"),                     # Colab 池按人 CU 拆账明细（#1169，仅池成员）
     _R("GET", COLAB_POOL_QUEUE_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_queue"),
+    _R("GET", COLAB_POOL_TIMELINE_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_timeline"),
     _R("GET", COLAB_POOL_SERIES_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_series"),                     # Colab 池历史趋势曲线（#1173，仅池成员）
     _R("GET", COLAB_POOL_HOST_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_host"),                         # Colab 池供给侧与自动抢卡视图（#1170，池主与授权成员）
     _R("GET", COLAB_POOL_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool"),                                   # Colab 池详情（#1169，仅池成员）
