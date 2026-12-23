@@ -291,4 +291,5 @@ jobs:
           "$PY38" -m py_compile tools/issue_watch.py tools/py38_smoke.py labmon/state.py labmon/worker/pure.py
           LABMON_STATE="$(mktemp -d)" "$PY38" -I tools/issue_watch.py seen
       - name: Python 3.8 真实入口无副作用冒烟（worker / probe / agent / ephemeral）
-        run: "$PY38" tools/py38_smoke.py
+        run: |
+          "$PY38" tools/py38_smoke.py
