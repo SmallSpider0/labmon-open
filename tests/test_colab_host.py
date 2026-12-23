@@ -3102,12 +3102,14 @@ class UnnamedSessionsTest(MediumTest):
         self._manual_ready()
         card = self._manual_view()[0]
         self.assertTrue(card["stoppable"])
+        self.assertFalse(card["stop_pending"])
         self.assertIsNone(card["queue_match"])
         first = self._manual_stop(endpoint=card["endpoint"])
         stop, = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
         self.assertEqual(first["op_id"], stop["op_id"])
         self.assertTrue(self._manual_stop(endpoint=card["endpoint"])["idempotent_replay"])
         self.assertFalse(self._manual_view()[0]["stoppable"])
+        self.assertTrue(self._manual_view()[0]["stop_pending"])
         with self.assertRaises(CLP.ColabPoolError) as err:
             CLP.adopt_manual_session(self.pid, who=self.owner, endpoint=card["endpoint"], t=self.now)
         self.assertEqual(err.exception.code, 409)
@@ -3152,6 +3154,7 @@ class UnnamedSessionsTest(MediumTest):
         detail = CLP.get_pool_host_view(self.pid, who=_ident("bob"), t=self.now)
         self.assertNotIn("web_guide", detail["grab_progress"])
         self.assertNotIn("stoppable", detail["manual_sessions"][0])
+        self.assertNotIn("stop_pending", detail["manual_sessions"][0])
         self.assertTrue(serve.Handler._own_colab_pool_owner(handler, route, path, self.owner))
         with mock.patch.object(CLP.util, "now", return_value=self.now):
             getattr(serve.Handler, route.handler)(handler, path[5:], {"endpoint": "personal-a"}, self.owner)

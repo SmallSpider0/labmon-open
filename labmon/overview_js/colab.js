@@ -27,8 +27,13 @@ const cmsg = m => { CMSG = m; clearTimeout(CMT); CMT = setTimeout(() => { CMSG =
 const COLAB_SYNCING = {};      // pid -> 正在触发供给端即时同步
 /** @type {Record<string, boolean>} */
 const COLAB_GRAB_BUSY = {};    // pid -> 正在执行主卡抢卡写操作
+const COLAB_WEB_URL = "https://colab.research.google.com/#create=true";
 /** @type {Record<string, boolean>} */
 const COLAB_ADOPTING = {};     // adoptKey -> 正在收编手工会话
+/** @type {Record<string, "sending" | {afterSeq: number, refD: any}>} */
+const COLAB_MANUAL_STOPPING = {}; // manualKey -> 手工实例停止在途（sending=HTTP 请求中，对象=已受理待新权威快照接管）
+/** @type {string | null} */
+let COLAB_MANUAL_STOP_ASK = null; // 当前展开内联二次确认的手工实例 key
 /** @type {any} */
 let COLAB_GRAB_CLOCK = null;
 /** @type {{user: string | null, invitations: any[] | null, myDriveByPool: Record<string, any>, loading: boolean, loaded: boolean, err: string | null, at: number, reqId: number, busyKey: string | null, snapCount: number | null}} */
@@ -266,6 +271,8 @@ function colabClearSensitive() {
   if (typeof colabTimelineClearAll === "function") colabTimelineClearAll();
   for (const k of Object.keys(COLAB_Q_MORE)) delete COLAB_Q_MORE[k];
   for (const k of Object.keys(COLAB_ADOPTING)) delete COLAB_ADOPTING[k];
+  for (const k of Object.keys(COLAB_MANUAL_STOPPING)) delete COLAB_MANUAL_STOPPING[k];
+  COLAB_MANUAL_STOP_ASK = null;
   if (POP && (POP.k === "colab-inv-accept" || POP.k === "colab")) popClose();
 }
 
@@ -286,6 +293,10 @@ function colabClearPoolCache(pid) {
   delete COLAB_RACKS_TAB[pid];
   delete COLAB_LEDGER[pid];
   delete COLAB_Q_MORE[pid];
+  for (const k of Object.keys(COLAB_MANUAL_STOPPING)) {
+    if (k.startsWith(`${pid}:`)) delete COLAB_MANUAL_STOPPING[k];
+  }
+  if (COLAB_MANUAL_STOP_ASK && COLAB_MANUAL_STOP_ASK.startsWith(`${pid}:`)) COLAB_MANUAL_STOP_ASK = null;
   if (typeof colabTimelineClearPool === "function") colabTimelineClearPool(pid);
 }
 
@@ -1187,6 +1198,9 @@ function colabGrabProgressOf(p) {
       last_check: gp.last_check || null,
       tasks,
       history_count: Number(gp.history_count || 0),
+      web_guide: p?.is_owner === true && gp.web_guide && typeof gp.web_guide === "object" && gp.web_guide.active === true
+        ? gp.web_guide
+        : null,
     };
   }
   const att = p?.grab_attention || null;
@@ -1210,6 +1224,31 @@ function colabGrabProgressOf(p) {
     last_check: null,
     tasks: [],
     history_count: 0,
+    web_guide: null,
+  };
+}
+
+/**
+ * 唯一解析池主 20 分钟连续未抢到卡的网页开卡轻引导（严禁前端重算 20 分钟或目标档位判定）。
+ * @param {any} p
+ * @param {any} [gp]
+ */
+function colabWebGuideOf(p, gp = null) {
+  if (!p?.is_owner) return null;
+  const raw = gp && Object.prototype.hasOwnProperty.call(gp, "web_guide")
+    ? gp.web_guide
+    : p?.grab_progress?.web_guide;
+  if (!raw || typeof raw !== "object" || raw.active !== true) return null;
+  const waitedS = typeof raw.waited_s === "number" && Number.isFinite(raw.waited_s) && raw.waited_s >= 0 ? raw.waited_s : 0;
+  const targets = Array.isArray(raw.targets) ? raw.targets.map(x => String(x || "").trim()).filter(Boolean) : [];
+  const rawText = typeof raw.targets_text === "string" ? raw.targets_text.trim() : "";
+  return {
+    active: true,
+    waited_s: waitedS,
+    minutes: Math.max(20, Math.floor(waitedS / 60)),
+    since: typeof raw.since === "number" && Number.isFinite(raw.since) ? raw.since : 0,
+    targets,
+    targets_text: rawText || targets.join(" / ") || t("colab.gp_web_guide_target_fb"),
   };
 }
 
@@ -1938,6 +1977,10 @@ function colabPruneAccess() {
     delete COLAB_RACKS_TAB[pid];
     delete COLAB_LEDGER[pid];
     delete COLAB_Q_MORE[pid];
+  for (const k of Object.keys(COLAB_MANUAL_STOPPING)) {
+    if (k.startsWith(`${pid}:`)) delete COLAB_MANUAL_STOPPING[k];
+  }
+  if (COLAB_MANUAL_STOP_ASK && COLAB_MANUAL_STOP_ASK.startsWith(`${pid}:`)) COLAB_MANUAL_STOP_ASK = null;
     for (const key of Object.keys(PHKG)) if (key.startsWith(`ch:${pid}:`)) delete PHKG[key];
   }
   for (const pid of new Set([...Object.keys(COLAB_TL_VIEW), ...Object.keys(COLAB_TL_HIST), ...Object.keys(COLAB_TL_GEOM)])) {
@@ -2399,7 +2442,7 @@ function colabManualSourceOf(...sources) {
 /**
  * 唯一手工会话列表解析入口：严格优先消费 manual_sessions，仅当缺省或非数组时回退 adoptable_sessions（两者绝不相加）。
  * @param {any} src
- * @returns {Array<{source: "cli" | "web", name: string, session_name: string, endpoint: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string}>}
+ * @returns {Array<{source: "cli" | "web", name: string, session_name: string, endpoint: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string, queue_match: boolean | null, queue_targets_text: string, stoppable: boolean, stop_pending: boolean}>}
  */
 function colabManualSessions(src) {
   const raw = Array.isArray(src?.manual_sessions)
@@ -2417,6 +2460,7 @@ function colabManualSessions(src) {
       const name = source === "web" ? "" : (rawName || rawSession);
       const hasIdent = source === "web" ? !!endpoint : !!session_name;
       const adoptable = hasIdent && (typeof s.adoptable === "boolean" ? s.adoptable : true);
+      const queue_match = s.queue_match === true ? true : (s.queue_match === false ? false : null);
       return {
         source,
         name,
@@ -2429,6 +2473,10 @@ function colabManualSessions(src) {
         status: typeof s.status === "string" ? s.status.trim() : "",
         host_id: typeof s.host_id === "string" ? s.host_id.trim() : "",
         instance_id: typeof s.instance_id === "string" ? s.instance_id.trim() : "",
+        queue_match,
+        queue_targets_text: typeof s.queue_targets_text === "string" ? s.queue_targets_text.trim() : "",
+        stoppable: s.stoppable === true,
+        stop_pending: s.stop_pending === true,
       };
     });
 }
@@ -2516,19 +2564,114 @@ function colabAdoptPayload(s) {
 }
 
 /**
- * 生成唯一的手工会话「收编入池」按钮（含防重加载态、供给暂停与不可收编禁用原因）。
+ * 构造手工会话停止按钮的 data-* 属性（网页卡严格只带 data-msrc="web" 与 data-ep）。
  * @param {string} pid
- * @param {{source: "cli" | "web", name: string, session_name: string, endpoint: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string}} s
+ * @param {{source: "cli" | "web", endpoint: string, session_name: string, name: string}} s
+ * @param {string} act
+ */
+function colabManualStopAttrs(pid, s, act) {
+  if (s.source === "web") {
+    return `data-cp-act="${esc(act)}" data-cpid="${esc(pid)}" data-msrc="web" data-ep="${esc(s.endpoint)}"`;
+  }
+  return `data-cp-act="${esc(act)}" data-cpid="${esc(pid)}" data-msrc="cli" data-sname="${esc(s.session_name || s.name)}"`
+    + (s.endpoint ? ` data-ep="${esc(s.endpoint)}"` : "");
+}
+
+/**
+ * 唯一构造 POST /api/colab/pools/<pid>/manual/stop 请求体函数。
+ * 网页手工卡严格只传 {endpoint}；CLI 手工卡传 {session_name, endpoint?}。
+ * @param {{source: "cli" | "web", endpoint: string, session_name: string, name: string}} s
+ */
+function colabManualStopPayload(s) {
+  if (s.source === "web") {
+    return {endpoint: s.endpoint};
+  }
+  return {
+    session_name: s.session_name || s.name,
+    ...(s.endpoint ? {endpoint: s.endpoint} : {}),
+  };
+}
+
+/**
+ * 判断某条手工实例当前是否处于停止在途态（兼容后端 stop_pending 与本会话请求中/等待新权威快照接管的过渡态）。
+ * @param {string} pid
+ * @param {{source: "cli" | "web", endpoint: string, session_name: string, name: string, host_id: string, instance_id: string, stop_pending?: boolean}} s
+ */
+function colabManualIsStopping(pid, s) {
+  return s.stop_pending === true || !!COLAB_MANUAL_STOPPING[colabManualKey(pid, s)];
+}
+
+/**
+ * 生成唯一的手工会话「收编入池」按钮（含防重加载态、供给暂停、型号不匹配降级与停止中互斥禁用）。
+ * @param {string} pid
+ * @param {{source: "cli" | "web", name: string, session_name: string, endpoint: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string, queue_match?: boolean | null, stop_pending?: boolean}} s
  * @param {{blocked?: boolean, title?: string}} sm
  */
 function colabManualAdoptBtnHtml(pid, s, sm) {
   if (!LIVE || ME?.write === false) return "";
   const busy = !!COLAB_ADOPTING[colabManualKey(pid, s)];
+  const stopping = colabManualIsStopping(pid, s);
+  const mismatch = s.queue_match === false;
   const disp = colabManualDisplay(s);
-  const disReason = busy ? "" : (sm?.blocked ? (sm.title || t("colab.rack_adopt_paused_tip")) : disp.unavail);
+  const disReason = busy ? "" : (stopping ? t("colab.manual_stopping_tip") : (sm?.blocked ? (sm.title || t("colab.rack_adopt_paused_tip")) : disp.unavail));
   const disAttr = busy ? " disabled" : (disReason ? ` disabled ${tip(disReason)}` : "");
+  const btnCls = mismatch ? "btn mini-btn" : "btn mini-btn pri";
+  const mismatchTitle = !busy && !disReason && mismatch ? ` title="${esc(t("colab.manual_adopt_mismatch_tip"))}"` : "";
   const btnLbl = busy ? t("colab.rack_adopting_btn") : t("colab.rack_adopt_btn");
-  return `<button type="button" class="btn mini-btn pri" ${colabManualAdoptAttrs(pid, s)}${disAttr}>${esc(btnLbl)}</button>`;
+  return `<button type="button" class="${btnCls}" ${colabManualAdoptAttrs(pid, s)}${disAttr}${mismatchTitle}>${esc(btnLbl)}</button>`;
+}
+
+/**
+ * 生成顶部手工实例「停止」按钮与就地内联二次确认组（仅池主视角且 stoppable 为真，或停止在途态渲染）。
+ * @param {string} pid
+ * @param {{source: "cli" | "web", name: string, session_name: string, endpoint: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string, queue_match?: boolean | null, stoppable?: boolean, stop_pending?: boolean}} s
+ * @param {boolean} isOwner
+ */
+function colabManualStopBtnHtml(pid, s, isOwner) {
+  if (!LIVE || ME?.write === false) return "";
+  const key = colabManualKey(pid, s);
+  const stopping = colabManualIsStopping(pid, s);
+  if (stopping) {
+    return isOwner
+      ? `<button type="button" class="btn mini-btn" disabled>${esc(t("colab.manual_stopping_btn"))}</button>`
+      : `<span class="badge b-mute tag-sm">${esc(t("colab.manual_stopping_btn"))}</span>`;
+  }
+  if (!isOwner || s.stoppable !== true) return "";
+  const adopting = !!COLAB_ADOPTING[key];
+  if (COLAB_MANUAL_STOP_ASK === key && !adopting) {
+    return `<span class="colab-manual-stop-confirm" data-colab-manual-stop-confirm="1"><span class="sm colab-manual-stop-q">${esc(t("colab.manual_stop_confirm_q"))}</span><button type="button" class="btn mini-btn pri dz" ${colabManualStopAttrs(pid, s, "manual-stop-go")}>${esc(t("colab.manual_stop_confirm_go"))}</button><button type="button" class="btn mini-btn" data-cp-act="manual-stop-cancel" data-cpid="${esc(pid)}">${esc(t("common.cancel"))}</button></span>`;
+  }
+  const mismatch = s.queue_match === false;
+  const cls = mismatch ? "btn mini-btn danger" : "btn mini-btn";
+  const lbl = mismatch ? t("colab.manual_stop_mismatch_btn") : t("colab.manual_stop_btn");
+  return `<button type="button" class="${cls}" ${colabManualStopAttrs(pid, s, "manual-stop-ask")}${adopting ? " disabled" : ""}>${esc(lbl)}</button>`;
+}
+
+/**
+ * 清理当前池中已消失或已不再可停的手工停止内存态。
+ * @param {string} pid
+ * @param {ReturnType<typeof colabManualSessions>} list
+ * @param {boolean} isOwner
+ */
+function _colabPruneManualStopState(pid, list, isOwner) {
+  const byKey = new Map(list.map(s => [colabManualKey(pid, s), s]));
+  const pfx = `${pid}:`;
+  for (const k of Object.keys(COLAB_MANUAL_STOPPING)) {
+    if (!k.startsWith(pfx)) continue;
+    const st = COLAB_MANUAL_STOPPING[k];
+    if (st === "sending") continue;
+    const cur = byKey.get(k);
+    const snapUpdated = typeof st === "object" && st !== null && overviewApplied > st.afterSeq && D !== st.refD;
+    if (!cur || cur.stop_pending === true || snapUpdated) {
+      delete COLAB_MANUAL_STOPPING[k];
+    }
+  }
+  if (COLAB_MANUAL_STOP_ASK && COLAB_MANUAL_STOP_ASK.startsWith(pfx)) {
+    const cur = byKey.get(COLAB_MANUAL_STOP_ASK);
+    if (!cur || !isOwner || cur.stoppable !== true || colabManualIsStopping(pid, cur) || COLAB_ADOPTING[COLAB_MANUAL_STOP_ASK]) {
+      COLAB_MANUAL_STOP_ASK = null;
+    }
+  }
 }
 
 /**
@@ -2536,20 +2679,29 @@ function colabManualAdoptBtnHtml(pid, s, sm) {
  * @param {any} src
  * @param {string} pid
  * @param {{blocked?: boolean, title?: string}} sm
+ * @param {boolean} [isOwner]
  */
-function colabManualRowsHtml(src, pid, sm) {
+function colabManualRowsHtml(src, pid, sm, isOwner = false) {
   const list = colabManualSessions(src);
+  _colabPruneManualStopState(pid, list, isOwner);
   if (!list.length) return "";
   const rows = list.map(s => {
+    const key = colabManualKey(pid, s);
     const disp = colabManualDisplay(s);
-    const btn = colabManualAdoptBtnHtml(pid, s, sm);
+    const asking = isOwner && s.stoppable === true && !colabManualIsStopping(pid, s) && !COLAB_ADOPTING[key] && COLAB_MANUAL_STOP_ASK === key;
+    const stopBtn = colabManualStopBtnHtml(pid, s, isOwner);
+    const adoptBtn = asking ? "" : colabManualAdoptBtnHtml(pid, s, sm);
+    const actsHtml = adoptBtn + stopBtn;
     const badgeAttr = disp.badgeTip ? ` ${tip(disp.badgeTip)}` : "";
+    const mismatchHtml = s.queue_match === false
+      ? `<span class="badge b-warn tag-sm colab-manual-mismatch" data-colab-manual-mismatch="1">${esc(t("colab.manual_mismatch_badge", {targets: s.queue_targets_text || t("colab.gp_web_guide_target_fb")}))}</span>`
+      : "";
     return `<div class="colab-manual-row" data-colab-manual-src="${esc(s.source)}">
       <div class="colab-manual-info">
-        <div class="colab-manual-hd"><span class="badge b-mute tag-sm"${badgeAttr}>${esc(disp.badge)}</span><b class="colab-manual-nm" title="${esc(disp.tipTitle)}">${esc(disp.title)}</b><span class="prc-sp num">${esc(disp.specTxt)}</span></div>
+        <div class="colab-manual-hd"><span class="badge b-mute tag-sm"${badgeAttr}>${esc(disp.badge)}</span><b class="colab-manual-nm" title="${esc(disp.tipTitle)}">${esc(disp.title)}</b><span class="prc-sp num">${esc(disp.specTxt)}</span>${mismatchHtml}</div>
         ${disp.unavail ? `<div class="sm mut colab-manual-desc">${esc(disp.unavail)}</div>` : ""}
       </div>
-      ${btn ? `<div class="colab-manual-act">${btn}</div>` : ""}
+      ${actsHtml ? `<div class="colab-manual-act">${actsHtml}</div>` : ""}
     </div>`;
   }).join("");
   return `<div class="colab-manual-list" data-colab-manual-list="1">${rows}</div>`;
@@ -2562,10 +2714,14 @@ function colabManualRowsHtml(src, pid, sm) {
  */
 function colabManualAdoptBanner(p, now = (D?.generated || Date.now() / 1000)) {
   const list = colabManualSessions(p);
-  if (!list.length) return "";
+  const isOwner = !!p?.is_owner;
+  if (!list.length) {
+    _colabPruneManualStopState(p.pool_id, list, isOwner);
+    return "";
+  }
   const sm = colabSupplyMeta(p, now);
   const adoptableN = list.filter(s => s.adoptable).length;
-  const rowsHtml = colabManualRowsHtml(p, p.pool_id, sm);
+  const rowsHtml = colabManualRowsHtml(p, p.pool_id, sm, isOwner);
   const subCnt = adoptableN < list.length
     ? `<span class="sm mut num">${esc(t("colab.rack_sum_adopt", {n: adoptableN}))}</span>`
     : "";
@@ -5872,6 +6028,10 @@ function colabGrabProgressSec(p, now) {
     ? `<div class="colab-grab-fallback sm mut">${esc(colabFriendlyErr(att.msg, t("colab.gp_fallback_drawer")))}</div>`
     : "";
   const roHint = !isOwner ? `<span class="badge b-mute tag-sm">${esc(t("colab.gp_readonly"))}</span>` : "";
+  const wg = colabWebGuideOf(p, gp);
+  const webGuideHtml = wg
+    ? `<div class="colab-grab-guide" data-colab-web-guide="${esc(p.pool_id)}"><span class="colab-grab-guide-txt sm">${esc(t("colab.gp_web_guide_msg", {min: wg.minutes, targets: wg.targets_text}))}</span><a class="btn mini-btn colab-grab-guide-link" href="${esc(COLAB_WEB_URL)}" target="_blank" rel="noopener noreferrer">${esc(t("colab.gp_web_guide_btn"))}</a></div>`
+    : "";
 
   return `<div class="colab-grab-panel${hasWarn ? " is-warn" : ""}${att?.tripped || gp.lease_frozen ? " is-bad" : ""}" data-colab-grab-panel="${esc(p.pool_id)}">
     <div class="colab-grab-hd">
@@ -5887,6 +6047,7 @@ function colabGrabProgressSec(p, now) {
     </div>
     ${coolHtml}
     ${taskRows ? `<div class="colab-grab-tasks">${taskRows}</div>` : fallbackMsg}
+    ${webGuideHtml}
   </div>`;
 }
 
@@ -8614,9 +8775,10 @@ async function colabPoolAct(act, d = {}) {
           ? (x.source === "web" && x.endpoint === ep)
           : (x.source !== "web" && (x.session_name === sname || x.name === sname) && (!ep || !x.endpoint || x.endpoint === ep)))
         : null;
-      if (matched && !matched.adoptable) return;
-      const adoptKey = colabManualKey(pid, item);
-      if (COLAB_ADOPTING[adoptKey]) return;
+      const adoptKey = matched ? colabManualKey(pid, matched) : colabManualKey(pid, item);
+      if (matched && (!matched.adoptable || matched.stop_pending)) return;
+      if (COLAB_ADOPTING[adoptKey] || COLAB_MANUAL_STOPPING[adoptKey]) return;
+      if (COLAB_MANUAL_STOP_ASK === adoptKey) COLAB_MANUAL_STOP_ASK = null;
       const dispName = isWeb ? colabManualDisplay(item).title : sname;
       COLAB_ADOPTING[adoptKey] = true;
       render(false);
@@ -8637,6 +8799,65 @@ async function colabPoolAct(act, d = {}) {
         if (CGRAB && CGRAB.pid === pid) { CGRAB.err = errMsg; CGRAB.note = null; }
       } finally {
         delete COLAB_ADOPTING[adoptKey];
+      }
+      poll();
+      render(false);
+      return;
+    } else if (act === "manual-stop-cancel") {
+      COLAB_MANUAL_STOP_ASK = null;
+      render(false);
+      return;
+    } else if (act === "manual-stop-ask" || act === "manual-stop-go") {
+      if (!LIVE || !poolObj?.is_owner) return;
+      const isWeb = d.msrc === "web";
+      const ep = String(d.ep || "").trim();
+      const sname = String(d.sname || "").trim();
+      if (isWeb ? !ep : !sname) return;
+      /** @type {{source: "cli" | "web", endpoint: string, session_name: string, name: string, host_id: string, instance_id: string}} */
+      const item = {
+        source: isWeb ? "web" : "cli",
+        endpoint: ep,
+        session_name: isWeb ? "" : sname,
+        name: isWeb ? "" : sname,
+        host_id: "",
+        instance_id: "",
+      };
+      const authSrc = colabManualSourceOf(
+        CGRAB && CGRAB.pid === pid ? CGRAB.data : null,
+        CED && CED.pid === pid ? CED.hostView : null,
+        poolObj,
+      );
+      const matched = authSrc
+        ? colabManualSessions(authSrc).find(x => isWeb
+          ? (x.source === "web" && x.endpoint === ep)
+          : (x.source !== "web" && (x.session_name === sname || x.name === sname) && (!ep || !x.endpoint || x.endpoint === ep)))
+        : null;
+      const stopKey = matched ? colabManualKey(pid, matched) : colabManualKey(pid, item);
+      if (matched && (!matched.stoppable || matched.stop_pending)) {
+        if (COLAB_MANUAL_STOP_ASK === stopKey) COLAB_MANUAL_STOP_ASK = null;
+        render(false);
+        return;
+      }
+      if (COLAB_MANUAL_STOPPING[stopKey] || COLAB_ADOPTING[stopKey]) return;
+      if (act === "manual-stop-ask") {
+        COLAB_MANUAL_STOP_ASK = stopKey;
+        render(false);
+        return;
+      }
+      const dispName = isWeb ? colabManualDisplay(item).title : sname;
+      COLAB_MANUAL_STOP_ASK = null;
+      COLAB_MANUAL_STOPPING[stopKey] = "sending";
+      render(false);
+      try {
+        const res = await colabPost(colabPoolApi(pid, "/manual/stop"), colabManualStopPayload(item), t("colab.act_manual_stop"));
+        cmsg(res?.msg || t("colab.msg_manual_stopping", {name: dispName}));
+        if (res?.pending === false) delete COLAB_MANUAL_STOPPING[stopKey];
+        else if (COLAB_MANUAL_STOPPING[stopKey] === "sending") COLAB_MANUAL_STOPPING[stopKey] = {afterSeq: overviewSeq, refD: D};
+        if (CED && CED.pid === pid && !CED.hostLoading) colabLoadHostView(CED);
+        if (CGRAB && CGRAB.pid === pid) colabGrabLoad(pid, true);
+      } catch (e) {
+        delete COLAB_MANUAL_STOPPING[stopKey];
+        cmsg(t("colab.msg_op_failed", {msg: colabFriendlyErr(e?.message || e)}));
       }
       poll();
       render(false);

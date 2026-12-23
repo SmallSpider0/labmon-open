@@ -1685,6 +1685,7 @@ def manual_sessions(pid, grab, pstat, *, conn=None, targets=None, owner=False):
                           status=item.get("status") or "ACTIVE", host_id=item.get("host_id"), instance_id=item.get("instance_id")))
         if owner:
             items[-1]["stoppable"] = manual_stoppable(item, grab, pstat)
+            items[-1]["stop_pending"] = bool(stopping)
     if items:
         jobs = []
         if conn is not None:

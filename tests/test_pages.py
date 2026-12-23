@@ -616,6 +616,67 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
         r2 = self._run_node(js_after, {"ovJs": str(self.render_dir / "overview.js"), "snap": snap2, "me": me_obj})
         self.assertEqual(r2.returncode, 0, r2.stderr)
 
+    def test_colab_web_guide_and_manual_stop_upstream_e2e(self):
+        """#1675：真实心跳与排队→池主/成员视角投影→前端渲染警示与引导→真实 /manual/stop 鉴权与回执。"""
+        from labmon import agent as AG, colabpool as CLP, projects as PJ, users as U
+        from tests import fixtures
+
+        t0, now, pid, ep = float(S.NOW), float(S.NOW) + 1260.0, "colab:alice", "m-s-down-11223344"
+        fixtures.Clock(fixed=t0).install(self)
+        fixtures.add_account("admin", "admin", t=t0)
+        a_tok = fixtures.make_token("alice", role="user", scopes=("read", "project"))
+        b_tok = fixtures.make_token("bob", role="user", scopes=("read", "project"))
+        PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "项目 A"\n', owner="alice")
+        alice = U.Ident(name="alice", role="user", scopes=frozenset({"read", "project", U.ACCOUNT}), via="session", key="ka")
+        bob = U.Ident(name="bob", role="user", scopes=frozenset({"read", "project", U.ACCOUNT}), via="session", key="kb")
+        CLP.ensure_pool("alice", t=t0)
+        CLP.update_pool_config(pid, {"max_concurrent": 2}, who=alice, t=t0)
+        CLP.update_colab_grab_settings(pid, {"targets": [{"accel": "A100", "high_mem": False}]}, who=alice, t=t0)
+        CLP.accept_invite(pid, CLP.add_member(pid, "bob", who=alice, t=t0)["invite_id"], who=bob, google_email="bob@example.com", t=t0)
+        AG.issue_provider_token(pid, "alice", t=t0)
+        CLP.queue_new(alice, "proj-a", pid, "jobs.txt", t=t0)
+        CLP.queue_add(alice, "proj-a", pid, "jobs.txt", ["j1 | echo ok # gpu=A100"], t=t0)
+        hb = lambda sid, obs, sess, seq=1: CLP.handle_provider_heartbeat(pid, {"sample_id": sid, "boot_id": "b1", "sample_seq": seq, "observed_at": obs, "reconciled": True, "sessions_ok": True, "sessions_complete": True, "sessions": sess, "balance": 100.0}, provider_id="p1", t=obs)
+        hb("s0", t0, [], 1)
+        CLP.handle_grab_new_result(pid, CLP.get_pool(pid)["provider_state"]["grab"]["tasks"][0]["attempt"]["op_id"], {"ok": False, "http_code": 412}, t=t0 + 1)
+        fixtures.Clock(fixed=now).install(self)
+        hb("s1", now, [], 2)
+        base = {"generated": now, "hosts": [], "projects": [], "ephemeral_ended": [], "colab_invitation_count": 0, "colors": {"proj-a": "#2563eb"}}
+        o_guide = next(p for p in CLP.overview_pools_for_user(alice, snap=base) if p["pool_id"] == pid)["grab_progress"]["web_guide"]
+        self.assertEqual((o_guide["active"], o_guide["targets_text"]), (True, "A100"))
+        self.assertNotIn("web_guide", next(p for p in CLP.overview_pools_for_user(bob, snap=base) if p["pool_id"] == pid)["grab_progress"])
+        CLP.handle_grab_new_result(pid, CLP.get_pool(pid)["provider_state"]["grab"]["tasks"][0]["attempt"]["op_id"], {"ok": False, "http_code": 412}, t=now)
+        hb("s2", now, [{"name": "?", "endpoint": ep, "accel": "T4", "high_mem": False}], 3)
+        snap_o = {**base, "colab_pools": [next(p for p in CLP.overview_pools_for_user(alice, snap=base) if p["pool_id"] == pid)]}
+        snap_m = {**base, "colab_pools": [next(p for p in CLP.overview_pools_for_user(bob, snap=base) if p["pool_id"] == pid)]}
+        self.assertEqual((snap_o["colab_pools"][0]["manual_sessions"][0]["queue_match"], snap_o["colab_pools"][0]["manual_sessions"][0]["stoppable"]), (False, True))
+        self.assertNotIn("stoppable", snap_m["colab_pools"][0]["manual_sessions"][0])
+        js = (
+            "const fs=require('fs'),p=JSON.parse(fs.readFileSync(0,'utf8')),{mkCtx,run}=require('./tests/pages/dom.js'),reqs=[];"
+            "const f=async(u,o)=>{if(u.endsWith('/manual/stop'))reqs.push({u,body:JSON.parse(o.body)});return {ok:true,status:200,json:async()=>({ok:true,pending:true,msg:'正在停止手工实例'})};};"
+            "const C=mkCtx(fs.readFileSync(p.ovJs,'utf8'),p.snapO,{hash:'#/colab/mine/colab%3Aalice',filename:'overview.js',me:p.meO,fetch:f});"
+            "const h=C.document.getElementById('view').innerHTML,ad=h.match(/<button[^>]*data-cp-act=\"adopt\"[^>]*data-ep=\"m-s-down-11223344\"[^>]*>/);"
+            "if(!h.includes('与排队所需 A100 不匹配')||!h.includes('停止实例')||!h.includes('danger')||!ad||ad[0].includes(' pri'))throw new Error('owner mismatch ui');"
+            "const hm=mkCtx(fs.readFileSync(p.ovJs,'utf8'),p.snapM,{hash:'#/colab/shared/colab%3Aalice',filename:'overview.js',me:p.meM}).document.getElementById('view').innerHTML;"
+            "if(hm.includes('manual-stop-ask')||hm.includes('data-colab-web-guide'))throw new Error('member leaked owner controls');"
+            "(async()=>{await run(C,'colabPoolAct(\"manual-stop-ask\",{cpid:\"colab:alice\",msrc:\"web\",ep:\"m-s-down-11223344\"})');"
+            "if(!C.document.getElementById('view').innerHTML.includes('确认停掉此手工实例？'))throw new Error('missing inline confirm');"
+            "await run(C,'colabPoolAct(\"manual-stop-go\",{cpid:\"colab:alice\",msrc:\"web\",ep:\"m-s-down-11223344\"})');"
+            "console.log(JSON.stringify(reqs));})().catch(e=>{console.error(e);process.exit(1);});"
+        )
+        r = self._run_node(js, {"ovJs": str(self.render_dir / "overview.js"), "snapO": snap_o, "snapM": snap_m, "meO": U.me(alice, "lan"), "meM": U.me(bob, "lan")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        reqs = json.loads(r.stdout)
+        self.assertEqual(reqs, [{"u": f"api/colab/pools/{pid}/manual/stop", "body": {"endpoint": ep}}])
+        self.assertEqual(fixtures.memory_request("/" + reqs[0]["u"], b_tok, body=reqs[0]["body"])[0], 403)
+        code, _, raw = fixtures.memory_request("/" + reqs[0]["u"], a_tok, body=reqs[0]["body"])
+        self.assertEqual((code, json.loads(raw).get("pending")), (200, True))
+        snap_p = {**base, "colab_pools": [next(p for p in CLP.overview_pools_for_user(alice, snap=base) if p["pool_id"] == pid)]}
+        self.assertEqual((snap_p["colab_pools"][0]["manual_sessions"][0]["stop_pending"], snap_p["colab_pools"][0]["manual_sessions"][0]["stoppable"]), (True, False))
+        self.assertNotIn("stop_pending", next(p for p in CLP.overview_pools_for_user(bob, snap=base) if p["pool_id"] == pid)["manual_sessions"][0])
+        js_p = "const fs=require('fs'),p=JSON.parse(fs.readFileSync(0,'utf8')),{mkCtx}=require('./tests/pages/dom.js');const h=mkCtx(fs.readFileSync(p.ovJs,'utf8'),p.snap,{hash:'#/colab/mine/colab%3Aalice',filename:'overview.js',me:p.me}).document.getElementById('view').innerHTML;const ad=h.match(/<button[^>]*data-cp-act=\"adopt\"[^>]*>/);if(!h.includes('停止中…')||!ad||!ad[0].includes('disabled'))throw new Error('pending ui');"
+        self.assertEqual(self._run_node(js_p, {"ovJs": str(self.render_dir / "overview.js"), "snap": snap_p, "me": U.me(alice, "lan")}).returncode, 0)
+
     def test_overview_profiles_snapshot_contract(self):
         """#690 U2 + S5：全档案快照覆盖 CAP_PROFILES 全部 10 类主机，且各工作台快照主机均带合法 caps 与 tags。"""
         from labmon import caps as CP
@@ -2638,7 +2699,7 @@ class HostMaintenancePageTest(LargeTest):
             "const fs=require('fs'),{mkCtx,run,fire,ADMIN_ME}=require('./tests/pages/dom.js');\n"
             "const inp=JSON.parse(fs.readFileSync(0,'utf8'));\n"
             "const om=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/),pm=inp.pg.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
-            "const keyRe=/\\b(?:common|auth|member|disk|colab|onboard)\\.(?!md\\b|txt\\b|json\\b|py\\b|sh\\b)[a-z0-9_]+\\b/;\n"
+            "const keyRe=/\\b(?:common|auth|member|disk|colab|onboard)\\.(?!md\\b|txt\\b|json\\b|py\\b|sh\\b|research\\.google\\.com\\b)[a-z0-9_]+\\b/;\n"
             "const okPage=s=>!keyRe.test(s)&&!s.includes('NaN')&&!s.includes('undefined');\n"
             "const O=mkCtx(om[1],inp.ovData,{filename:'overview.js',path:'/',hash:'#/',me:{...ADMIN_ME,account:true,lang:'en',resolved_lang:'en'}});\n"
             "run(O,'setLangPref(\"en\");ACC.at.me=1;ACC.me={...ME,sessions:[],tokens:[],role:\"admin\"};');\n"
@@ -2706,7 +2767,7 @@ class HostMaintenancePageTest(LargeTest):
             "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
             "const O=mkCtx(m[1],inp.ovData,{filename:'overview.js',path:'/',hash:'#/',me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'}});\n"
             "const kinds=['setup','host','project','colab','colab_member','colab_drive_setup'];\n"
-            "const keyRe=/\\b(?:common|auth|member|disk|colab|onboard)\\.(?!md\\b|txt\\b|json\\b|py\\b|sh\\b)[a-z0-9_]+\\b/;\n"
+            "const keyRe=/\\b(?:common|auth|member|disk|colab|onboard)\\.(?!md\\b|txt\\b|json\\b|py\\b|sh\\b|research\\.google\\.com\\b)[a-z0-9_]+\\b/;\n"
             "const out=kinds.map(k=>[k,run(O,`aiOnboardPrompt('https://board.example','public',{kind:'${k}',poolId:'pool-1',poolLabel:'Demo Pool',member:'amy',poolRoot:'/drive/root',hasDrive:true,lang:'en'})`)]);\n"
             "const cmEn=run(O,`colabMemberOnboardPrompt({pool_id:'pool-1',label:'Demo Pool',drive_root:'/drive/root',drive_share_ready:true,drive_sync_ready:true},{lang:'en'})`);\n"
             "const bad=out.filter(([,s])=>/[\\u4e00-\\u9fff]/.test(s)||keyRe.test(s)||!s).map(([k])=>k);\n"

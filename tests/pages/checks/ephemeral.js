@@ -5073,7 +5073,7 @@ module.exports = function register(ctx) {
     ok(!hMine.includes('data-cfold="colab-racks:'), "Colab 实例区不应再使用折叠壳 data-cfold");
     const manualBarMine = hMine.match(/<div class="colab-manual-banner" data-colab-manual-banner="colab:boss">([\s\S]*?)<\/div>\s*<div class="colab-(?:supply|upgrade|drive|cli|grab|onboard)|<div class="colab-manual-banner" data-colab-manual-banner="colab:boss">([\s\S]*?)<div class="pool-ws-grid">/);
     ok(!!manualBarMine, "有未收编手工实例时应在顶部渲染 colab-manual-banner");
-    has(manualBarMine[0], "待收编手工实例 · 2 台");
+    has(manualBarMine[0], "待收编手工实例 · 3 台");
     const racksSecMine = hMine.match(/<section class="colab-racks-sec" data-colab-racks="colab:boss">([\s\S]*?)<\/section>/);
     ok(!!racksSecMine, "colab:boss 应渲染常驻 colab-racks-sec");
     ok(!racksSecMine[1].includes("data-colab-manual-src"), "底部 Colab 实例区不应重复渲染待收编手工卡");
@@ -6714,5 +6714,170 @@ module.exports = function register(ctx) {
     has(hEn, "Web runtime · 3f8a9c1b");
     has(hEn, "Pool full; can’t adopt yet");
     ok(!/[\u4e00-\u9fff]/.test(hEn.split("Boss Pool").join("")), "英文模式池卡不应含裸中文");
+  });
+
+  t("overview", "#1675 20 分钟网页开卡引导、型号不匹配警示与池主内联二次确认停卡", async () => {
+    const now = 1770000000;
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"], token_scopes: ["read", "project", "admin"]};
+    const memMe = {name: "amy", role: "user", role_name: "成员", account: true, admin: false, write: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"]};
+    const makeManual = () => [
+      {source: "cli", name: "manual-match-l4", session_name: "manual-match-l4", endpoint: "ep-match", adoptable: true, accel: "L4", high_mem: false, status: "ACTIVE", host_id: "h-m", instance_id: "i-m", queue_match: true, queue_targets_text: "", stoppable: true},
+      {source: "web", name: "?", session_name: "", endpoint: "ep-downgrade", adoptable: true, accel: "T4", high_mem: false, status: "ACTIVE", host_id: null, instance_id: null, queue_match: false, queue_targets_text: "A100 / L4", stoppable: true},
+      {source: "web", name: "?", session_name: "", endpoint: "ep-stopping", adoptable: false, accel: "T4", high_mem: false, status: "ACTIVE", host_id: null, instance_id: null, queue_match: false, queue_targets_text: "A100 / L4", stoppable: false, stop_pending: true},
+    ];
+    const mkSnap = ({isOwner = true, webGuide = {active: true, waited_s: 1380, since: now - 1380, targets: ["A100", "L4"], targets_text: "A100 / L4"}, manual = makeManual()} = {}) => ({
+      generated: now, hosts: [], projects: [], ephemeral_ended: [], colab_invitation_count: 0,
+      colab_pools: [{
+        pool_id: "colab:boss", owner: "boss", label: "Boss Pool", members: ["boss", "amy"], shared: true, is_owner: isOwner,
+        max_concurrent: 3, effective_cap: 3, gpu_order: ["A100", "L4"], high_mem: false,
+        provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
+        provider_info: {online: true, reconciled: true, configured: true, guard_version: 1, sessions_complete: true, last_seen: now - 5},
+        warm_cards_count: 0, warm_cards: [],
+        manual_sessions: structuredClone(manual),
+        waiting: [], waiting_total: 0, job_counts: {queued: 1, running: 0, done: 0, failed: 0},
+        member_stats: [{user: "boss", role: "owner", cu_total: 0, running: 0, queued: 1}, {user: "amy", role: "member", cu_total: 0, running: 0, queued: 0}],
+        grab_progress: {
+          active: true, lease_frozen: false, settings: {interval_s: 30, default_wait_h: 0},
+          targets: [{accel: "A100", high_mem: false}, {accel: "L4", high_mem: false}],
+          tasks: [{id: "t1", status: "waiting", job_name: "j1", project: "proj-a", targets: [{accel: "A100", high_mem: false}], try_count: 4, updated_at: now - 30}],
+          web_guide: webGuide,
+        },
+      }],
+    });
+    const stopCalls = [];
+    const pendingEps = new Set(["ep-stopping"]);
+    let snapGen = now;
+    let failNextStop = false;
+    let recordPendingOnStop = true;
+    let overview304 = false;
+    let holdStop = null;
+    const makeManualLive = () => makeManual().map(s => {
+      const pend = pendingEps.has(s.endpoint);
+      if (pend) return {...s, stop_pending: true, stoppable: false};
+      return {...s, stop_pending: false, stoppable: true};
+    });
+    const stubFetch = async (u, opts) => {
+      if (u === "api/me") return {ok: true, status: 200, json: async () => bossMe};
+      if (u === "api/colab/pools/colab:boss/manual/stop") {
+        const body = JSON.parse(opts?.body || "{}");
+        stopCalls.push(body);
+        if (holdStop) await holdStop;
+        if (failNextStop) { failNextStop = false; return {ok: false, status: 409, json: async () => ({error: "供给侧忙，稍后再试"})}; }
+        if (recordPendingOnStop && body.endpoint) pendingEps.add(body.endpoint);
+        snapGen += 1;
+        return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:boss", op_id: "op-1", pending: true, idempotent_replay: false, msg: "正在停止手工实例"})};
+      }
+      if (overview304) return {ok: false, status: 304, headers: {get: () => null}, json: async () => ({})};
+      return {ok: true, status: 200, json: async () => ({...mkSnap({manual: makeManualLive()}), generated: snapGen})};
+    };
+    const C = mkCtx(ovSrc, mkSnap(), {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", fetch: stubFetch, me: bossMe});
+    const h = page(C, "#/colab/mine/colab%3Aboss");
+    clean(h, "#1675 池主视图");
+    // 1. 20 分钟轻引导：池主可见、位于 grab-panel 内、含外链属性；未激活与成员视角不渲染
+    const gpPart = h.slice(h.indexOf('data-colab-grab-panel="colab:boss"'));
+    has(gpPart, 'data-colab-web-guide="colab:boss"');
+    has(gpPart, "已持续等待 23 分钟未抢到 A100 / L4");
+    has(gpPart, 'href="https://colab.research.google.com/#create=true"');
+    has(gpPart, 'target="_blank"');
+    has(gpPart, 'rel="noopener noreferrer"');
+    has(gpPart, "去 Colab 网页开卡 ↗");
+    const hNoGuide = page(mkCtx(ovSrc, mkSnap({webGuide: null}), {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe}), "#/colab/mine/colab%3Aboss");
+    ok(!hNoGuide.includes("data-colab-web-guide"), "web_guide 为 null 时不渲染引导行");
+    const hMem = page(mkCtx(ovSrc, mkSnap({isOwner: false}), {hash: "#/colab/shared/colab%3Aboss", filename: "overview.js", me: memMe}), "#/colab/shared/colab%3Aboss");
+    clean(hMem, "#1675 成员视图");
+    ok(!hMem.includes("data-colab-web-guide"), "共享池成员视角不渲染 20 分钟引导行");
+    ok(!hMem.includes('data-cp-act="manual-stop-ask"'), "共享池成员视角不渲染停止按钮");
+    // 2. 型号不匹配警示 + 收编降级 + 停止按钮样式区分 + stop_pending 禁用
+    const matchAdopt = h.match(/<button[^>]*data-cp-act="adopt"[^>]*data-sname="manual-match-l4"[^>]*>/);
+    ok(matchAdopt && matchAdopt[0].includes(" pri"), "queue_match=true 时收编按钮保持 pri");
+    const downAdopt = h.match(/<button[^>]*data-cp-act="adopt"[^>]*data-ep="ep-downgrade"[^>]*>/);
+    ok(downAdopt && !downAdopt[0].includes(" pri") && downAdopt[0].includes('title="当前排队任务无法使用此型号'), "queue_match=false 时收编按钮降级为次按钮并带 title");
+    has(h, "与排队所需 A100 / L4 不匹配");
+    const matchStop = h.match(/<button[^>]*data-cp-act="manual-stop-ask"[^>]*data-sname="manual-match-l4"[^>]*>([^<]*)<\/button>/);
+    ok(matchStop && !matchStop[0].includes("danger") && matchStop[1] === "停止", "匹配卡停止按钮应为轻次按钮「停止」");
+    const downStop = h.match(/<button[^>]*data-cp-act="manual-stop-ask"[^>]*data-ep="ep-downgrade"[^>]*>([^<]*)<\/button>/);
+    ok(downStop && downStop[0].includes("danger") && downStop[1] === "停止实例", "不匹配卡停止按钮应为轻危红框「停止实例」");
+    const pendAdopt = h.match(/<button[^>]*data-cp-act="adopt"[^>]*data-ep="ep-stopping"[^>]*>/);
+    ok(pendAdopt && pendAdopt[0].includes("disabled"), "stop_pending 卡收编按钮应禁用");
+    has(h, "停止中…");
+    // 3. 内联二次确认 -> 取消不发请求 -> 确认停卡（失败恢复 -> 成功进入停止中互斥）
+    await run(C, 'colabPoolAct("manual-stop-ask", {cpid:"colab:boss", msrc:"web", ep:"ep-downgrade"})');
+    const hAsk = el(C, "view").innerHTML;
+    has(hAsk, "确认停掉此手工实例？");
+    has(hAsk, "确认停止");
+    await run(C, 'colabPoolAct("manual-stop-cancel", {cpid:"colab:boss"})');
+    ok(!el(C, "view").innerHTML.includes("data-colab-manual-stop-confirm") && stopCalls.length === 0, "取消内联确认不应发请求");
+    failNextStop = true;
+    await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"web", ep:"ep-downgrade"})');
+    ok(stopCalls.length === 1 && JSON.stringify(stopCalls[0]) === '{"endpoint":"ep-downgrade"}', "网页卡停止请求体必须严格只传 {endpoint}");
+    const hAfterFail = el(C, "view").innerHTML;
+    const retryStop = hAfterFail.match(/<button[^>]*data-cp-act="manual-stop-ask"[^>]*data-ep="ep-downgrade"[^>]*>/);
+    ok(retryStop && !retryStop[0].includes("disabled"), "停止请求失败后应恢复按钮可用");
+    await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"web", ep:"ep-downgrade"})');
+    const hStopping = el(C, "view").innerHTML;
+    const disAfterGo = hStopping.match(/<button[^>]*data-cp-act="adopt"[^>]*data-ep="ep-downgrade"[^>]*>/);
+    ok(disAfterGo && disAfterGo[0].includes("disabled"), "提交停卡 pending 后收编按钮应保持禁用");
+    await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"web", ep:"ep-downgrade"})');
+    await run(C, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"web", ep:"ep-downgrade"})');
+    ok(stopCalls.length === 2, "停止在途期间不得重复发起停止");
+    // CLI 停止载荷只传 {session_name, endpoint?}
+    await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"cli", sname:"manual-match-l4", ep:"ep-match", hid:"h-m", iid:"i-m"})');
+    ok(JSON.stringify(stopCalls[2]) === '{"session_name":"manual-match-l4","endpoint":"ep-match"}', "CLI 卡停止载荷不应带 host_id/instance_id");
+    // 3b. 回归 1：停卡受理后若权威快照回执失败（stop_pending: false, stoppable: true），按钮必须立即恢复可重试
+    await run(C, 'poll()');
+    ok(!run(C, 'COLAB_MANUAL_STOPPING["colab:boss:web:ep-downgrade"]'), "新权威快照反映 stop_pending: true 后应清除本地过渡态并交由后端驱动");
+    const stillPendStop = el(C, "view").innerHTML.match(/<button[^>]*data-cp-act="adopt"[^>]*data-ep="ep-downgrade"[^>]*>/);
+    ok(stillPendStop && stillPendStop[0].includes("disabled"), "权威 stop_pending: true 期间收编按钮仍应禁用");
+    pendingEps.delete("ep-downgrade");
+    snapGen += 1;
+    await run(C, 'poll()');
+    const hRecovered = el(C, "view").innerHTML;
+    const recStop = hRecovered.match(/<button[^>]*data-cp-act="manual-stop-ask"[^>]*data-ep="ep-downgrade"[^>]*>/);
+    const recAdopt = hRecovered.match(/<button[^>]*data-cp-act="adopt"[^>]*data-ep="ep-downgrade"[^>]*>/);
+    ok(recStop && !recStop[0].includes("disabled"), "供给端停卡失败回执后应解除「停止中…」并恢复停止按钮可重试");
+    ok(recAdopt && !recAdopt[0].includes("disabled"), "供给端停卡失败回执后收编按钮也应恢复可用");
+    // 3c. 回归 1b：304 未更新快照期间保留本地过渡态；第一轮新权威快照直接返回 stop_pending: false 也立刻释放
+    recordPendingOnStop = false;
+    overview304 = true;
+    await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"web", ep:"ep-downgrade"})');
+    await run(C, 'poll()');
+    ok(!!run(C, 'COLAB_MANUAL_STOPPING["colab:boss:web:ep-downgrade"]'), "304 未更新快照时不应误清本地停卡过渡态");
+    overview304 = false;
+    await run(C, 'poll()');
+    ok(!run(C, 'COLAB_MANUAL_STOPPING["colab:boss:web:ep-downgrade"]'), "新权威快照直接返回 stop_pending: false 时应立即清除本地过渡态");
+    const recFast = el(C, "view").innerHTML.match(/<button[^>]*data-cp-act="manual-stop-ask"[^>]*data-ep="ep-downgrade"[^>]*>/);
+    ok(recFast && !recFast[0].includes("disabled"), "跳过中间态直接返回 stop_pending: false 后按钮应恢复可重试");
+    // 3d. 回归 2：colabQueueView() 清理队列分页缓存时不得误删 sending 停卡状态，保持双向互斥
+    pendingEps.delete("ep-match");
+    snapGen += 1;
+    await run(C, 'poll()');
+    let releaseStop = null;
+    holdStop = new Promise(res => { releaseStop = res; });
+    recordPendingOnStop = true;
+    const stopP = run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"cli", sname:"manual-match-l4", ep:"ep-match"})');
+    await Promise.resolve();
+    ok(run(C, 'COLAB_MANUAL_STOPPING["colab:boss:cli:manual-match-l4:ep-match"]') === "sending", "请求往返期间应处于 sending 状态");
+    run(C, 'COLAB_Q_MORE["colab:boss"] = {items: [], total: 2, hasMore: false, loading: false, fullFromZero: false, snapGen: D.generated, wantCount: 0}; colabQueueView(D.colab_pools[0]);');
+    ok(!run(C, 'COLAB_Q_MORE["colab:boss"]'), "colabQueueView 缩回首屏应正常清理分页缓存");
+    ok(run(C, 'COLAB_MANUAL_STOPPING["colab:boss:cli:manual-match-l4:ep-match"]') === "sending", "colabQueueView 清理分页缓存时不得误删 sending 停卡状态");
+    const hSending = el(C, "view").innerHTML;
+    const sendAdopt = hSending.match(/<button[^>]*data-cp-act="adopt"[^>]*data-sname="manual-match-l4"[^>]*>/);
+    ok(sendAdopt && sendAdopt[0].includes("disabled"), "sending 期间收编按钮应保持互斥禁用");
+    ok(hSending.includes("停止中…"), "sending 期间停止按钮应保持禁用");
+    const callsBeforeDup = stopCalls.length;
+    await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"cli", sname:"manual-match-l4", ep:"ep-match"})');
+    await run(C, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"cli", sname:"manual-match-l4", ep:"ep-match"})');
+    ok(stopCalls.length === callsBeforeDup, "sending 期间不得重复发起停止或收编");
+    releaseStop();
+    holdStop = null;
+    await stopP;
+    await run(C, 'poll()');
+    // 4. 英文模式零裸中文
+    const CE = mkCtx(ovSrc, mkSnap(), {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: {...bossMe, lang: "en", resolved_lang: "en"}});
+    const hEn = page(CE, "#/colab/mine/colab%3Aboss");
+    has(hEn, "Open Colab web ↗");
+    has(hEn, "Stop runtime");
+    has(hEn, "Stopping…");
+    ok(!/[\u4e00-\u9fff]/.test(hEn.split("Boss Pool").join("")), "英文模式 #1675 界面不应含裸中文");
   });
 };

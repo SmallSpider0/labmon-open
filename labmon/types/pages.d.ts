@@ -172,6 +172,8 @@ declare global {
   function scrollDrawerTo(pane: any, target: any, pad?: number, opts?: {block?: "start" | "nearest"}): boolean;
   function poll(signal?: any, grabOnly?: boolean): any;
   let overviewReads: number;
+  let overviewSeq: number;
+  let overviewApplied: number;
   let PENDING: boolean;
   function grabReadDeadline(): {signal: AbortSignal, clear: () => void};
   function grabFollowClock(): (due?: boolean, busy?: boolean) => boolean;
