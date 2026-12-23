@@ -28,7 +28,8 @@ import threading
 import time
 import zlib
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NotRequired, Sequence, TypedDict, cast, overload
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NamedTuple, NotRequired, Sequence, TypedDict, cast, overload
 
 from . import plan_view as PV
 from . import agent as AG
@@ -5000,8 +5001,25 @@ _STYLE_SLOT = "<style>/*__CSS__*/</style>"
 _SCRIPT_RE = re.compile(r"<script>([\s\S]*?)</script>")
 _ASSET_PREFIX_SLOT = "__LABMON_ASSET_PREFIX__"
 _ASSET_LOCK = threading.Lock()
-_ASSET_CACHE: tuple[tuple, dict[str, tuple[bytes, bytes, str]], dict[str, str], str] | None = None
-_INLINE_CACHE: dict[str, tuple[tuple, str]] = {}
+_ASSET_CHECK_S = 2.0
+_asset_clock = time.monotonic
+_AssetSig = tuple[tuple[int, int, int] | None, ...]
+
+
+class _AssetBundle(NamedTuple):
+    assets: Mapping[str, tuple[bytes, bytes, str]]
+    shells: Mapping[str, str]
+    ui_version: str
+    inline: Mapping[str, str]
+
+
+class AssetSnapshot(NamedTuple):
+    sig: _AssetSig
+    bundle: _AssetBundle
+    check_at: float
+
+
+_ASSET_CACHE: AssetSnapshot | None = None
 
 
 _PY_SLOT = re.compile(r"/\*__PY:([a-z_]+)__\*/(?:null|\[\])")
@@ -5031,9 +5049,9 @@ def _read_pkg_js(rel: str) -> str:
     return _PY_SLOT.sub(lambda m: _script_json(consts[m.group(1)]), p.read_text(encoding="utf-8"))
 
 
-def _inline_js(html: str) -> str:
+def _inline_js(html: str, read_js: Callable[[str], str] = _read_pkg_js) -> str:
     """把模板里的 /*__JS:<相对路径>__*/ 替换成包内对应脚本原文（单文件渲染，file:// 打开也可用）。"""
-    return _JS_SLOT.sub(lambda m: _read_pkg_js(m.group(1)), html)
+    return _JS_SLOT.sub(lambda m: read_js(m.group(1)), html)
 
 
 def _asset_sources() -> list[Path]:
@@ -5072,12 +5090,10 @@ def _compute_ui_version(sources: list[Path] | None = None) -> str:
     return h.hexdigest()[:12]
 
 
-def _build_static_assets() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[str, str], str]:
-    """把工作台与项目页的静态 CSS 与 JS 合并成带内容哈希的内存白名单资源（#460、#519、#559）。
-    返回 (assets, shells, ui_ver)：
-    - assets：{文件名: (原始字节, gzip 预压缩字节, Content-Type)}，供 serve.py 的 /assets/<name> 查表服务；
-    - shells：{模板名: 带 __LABMON_ASSET_PREFIX__ 占位与 ui_version meta 的轻量 HTML 壳}，CSS 与 defer JS 置入 <head> 首包即并发拉取，不触碰数据内容；
-    - ui_ver：覆盖全部前端静态资源与模板内容的 12 位短哈希。"""
+def _build_static_assets() -> _AssetBundle:
+    """HTTP 壳、带内容哈希的预压缩资源与离线模板共用同一批脚本和样式。"""
+    read_js = functools.cache(_read_pkg_js)
+    inline: dict[str, str] = {}
     assets: dict[str, tuple[bytes, bytes, str]] = {}
     ui_ver = _compute_ui_version()
 
@@ -5100,7 +5116,7 @@ def _build_static_assets() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[st
         shell = raw_html.replace(_STYLE_SLOT, head_tags, 1)
         return _SCRIPT_RE.sub(lambda _: _data_init_scripts(head_js), shell, count=1)
 
-    common_name = put("common", "js", _read_pkg_js("common.js"), "application/javascript; charset=utf-8")
+    common_name = put("common", "js", read_js("common.js"), "application/javascript; charset=utf-8")
     shells: dict[str, str] = {}
 
     for tpl in _PAGE_TEMPLATES:
@@ -5110,39 +5126,70 @@ def _build_static_assets() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[st
         if not script or _STYLE_SLOT not in raw:
             raise ValueError(f"{tpl} 缺少页面脚本或样式占位符")
         body = script.group(1)
-        parts = [_read_pkg_js(rel) for rel in _JS_SLOT.findall(body) if rel != "common.js"]
-        css = put(stem, "css", _page_css(tpl), "text/css; charset=utf-8")
+        parts = [read_js(rel) for rel in _JS_SLOT.findall(body) if rel != "common.js"]
+        style = _page_css(tpl)
+        inline[tpl] = _inline_js(raw, read_js).replace(_STYLE_SLOT, f"<style>{style}</style>", 1)
+        css = put(stem, "css", style, "text/css; charset=utf-8")
         js = put(stem, "js", "\n".join(parts), "application/javascript; charset=utf-8")
         shells[tpl] = make_shell(raw, css, js, _JS_SLOT.sub("", body).strip())
 
-    # 注：login.html 保持单文件内联（/assets/* 需要登录态，/login 为未登录入口且保持 no-store，#199、#519），经 _inline_template 走内存模板缓存
+    # 登录前无法访问 /assets/，登录页始终内联。
+    inline["login.html"] = _inline_js((HERE / "login.html").read_text(encoding="utf-8"), read_js)
+    return _AssetBundle(MappingProxyType(assets), MappingProxyType(shells), ui_ver, MappingProxyType(inline))
 
-    return assets, shells, ui_ver
 
-
-def asset_sig() -> tuple[tuple[int, int, int] | None, ...]:
-    """前端静态资源与模板源文件的签名（唯一实现），用于静态资源与首屏 HTML 缓存失效（#524）。"""
+def _source_sig() -> _AssetSig:
     return tuple(file_sig(p) for p in _asset_sources())
 
 
-def _asset_bundle() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[str, str], str]:
+def asset_snapshot() -> AssetSnapshot:
+    """窗口内无锁读。仅冷启动等待构建，更新期间其他请求沿用已发布的整包。"""
     global _ASSET_CACHE
-    with _ASSET_LOCK:
-        sig = asset_sig()
-        if _ASSET_CACHE is None or _ASSET_CACHE[0] != sig:
-            assets, shells, ui_ver = _build_static_assets()
-            _ASSET_CACHE = (sig, assets, shells, ui_ver)
-        return _ASSET_CACHE[1], _ASSET_CACHE[2], _ASSET_CACHE[3]
+    current = _ASSET_CACHE
+    if current is not None and _asset_clock() < current.check_at:
+        return current
+    if not _ASSET_LOCK.acquire(blocking=current is None):
+        assert current is not None
+        return current
+    try:
+        if _ASSET_CACHE is not current and _ASSET_CACHE is not None:
+            return _ASSET_CACHE
+        sig = _source_sig()
+        if current is not None and current.sig == sig:
+            bundle = current.bundle
+        else:
+            # 部署可能在指纹计算和打包之间改写文件，复核通过才发布。
+            try:
+                bundle = _build_static_assets()
+            except FileNotFoundError:
+                if current is None:
+                    raise
+                return current
+            if _source_sig() != sig:
+                if current is not None:
+                    return current
+                raise RuntimeError("构建期间前端资源发生变化")
+        _ASSET_CACHE = AssetSnapshot(sig, bundle, _asset_clock() + _ASSET_CHECK_S)
+        return _ASSET_CACHE
+    finally:
+        _ASSET_LOCK.release()
 
 
-def static_assets() -> dict[str, tuple[bytes, bytes, str]]:
-    """返回 HTTP 静态资源内存白名单 {name: (raw, gz, content_type)}；按源文件 file_sig 自动缓存与刷新（#460、#519）。"""
-    return _asset_bundle()[0]
+def asset_sig(snapshot: AssetSnapshot | None = None) -> _AssetSig:
+    """首屏缓存键与渲染使用同一份已发布签名。"""
+    return (snapshot or asset_snapshot()).sig
+
+
+def _asset_bundle() -> _AssetBundle:
+    return asset_snapshot().bundle
+
+
+def static_assets() -> Mapping[str, tuple[bytes, bytes, str]]:
+    return _asset_bundle().assets
 
 
 def ui_version() -> str:
-    """返回覆盖全部静态资源与页面模板内容的 12 位前端版本指纹（唯一实现，#559）。"""
-    return _asset_bundle()[2]
+    return _asset_bundle().ui_version
 
 
 @functools.lru_cache(maxsize=4)
@@ -5196,23 +5243,12 @@ def pwa_manifest() -> bytes:
 
 
 def _inline_template(tpl: str) -> str:
-    """按源文件签名缓存离线单文件内联模板，避免 write_page 每次重复读取前端源文件（#519）。"""
-    with _ASSET_LOCK:
-        sig = asset_sig()
-        cached = _INLINE_CACHE.get(tpl)
-        if cached is not None and cached[0] == sig:
-            return cached[1]
-        raw = (HERE / tpl).read_text(encoding="utf-8")
-        rendered = _inline_js(raw)
-        if _STYLE_SLOT in raw:
-            rendered = rendered.replace(_STYLE_SLOT, f"<style>{_page_css(tpl)}</style>", 1)
-        _INLINE_CACHE[tpl] = (sig, rendered)
-        return rendered
+    return _asset_bundle().inline[tpl]
 
 
-def _page_shell(tpl: str, asset_prefix: str | None) -> str:
+def _page_shell(tpl: str, asset_prefix: str | None, snapshot: AssetSnapshot | None) -> str:
     if asset_prefix is not None and tpl in _PAGE_TEMPLATES:
-        _, shells, _ = _asset_bundle()
+        shells = (snapshot or asset_snapshot()).bundle.shells
         return shells[tpl].replace(_ASSET_PREFIX_SLOT, asset_prefix)
     return _inline_template(tpl)
 
@@ -5234,9 +5270,10 @@ def fill(html: str, slot: str, data: Any, *, compact: bool = False) -> str:
     return fill_raw(html, slot, dump)
 
 
-def render_page_raw(tpl: str, raw_json: str, title: str | None = None, asset_prefix: str | None = None) -> str:
+def render_page_raw(tpl: str, raw_json: str, title: str | None = None, asset_prefix: str | None = None, *,
+                    snapshot: AssetSnapshot | None = None) -> str:
     """用已序列化的 JSON 字符串填充页面模板（跳过 json.dumps），供 HTTP 首屏 HTML 缓存复用响应字节（#524）。"""
-    html = fill_raw(_page_shell(tpl, asset_prefix), "DATA", raw_json)
+    html = fill_raw(_page_shell(tpl, asset_prefix, snapshot), "DATA", raw_json)
     if title:
         html = html.replace("<title>labmon</title>", f"<title>{_esc(title)}</title>", 1)
     return html

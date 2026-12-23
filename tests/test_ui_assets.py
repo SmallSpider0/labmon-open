@@ -10,6 +10,7 @@ import subprocess
 import tarfile
 import tomllib
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from http.client import parse_headers
 from pathlib import Path
@@ -218,6 +219,72 @@ class PageAssetsTest(SmallTest):
 
 
 class PageVersionTest(MediumTest):
+    def test_hot_window_skips_source_stats_and_refreshes_304(self):
+        root = fixtures.isolated(self, primary=True)
+        tok = fixtures.make_token()
+        clock = self.enterContext(fixtures.page_assets(root, check_s=C._ASSET_CHECK_S))
+        sources = set(C._asset_sources())
+        before = C.asset_snapshot()
+        path = "/assets/" + next(n for n in C.static_assets() if n.startswith("common."))
+        _, headers, _ = fixtures.memory_get(path, tok)
+        with mock.patch.object(os, "stat", wraps=os.stat) as stat:
+            for _ in range(5):
+                self.assertEqual(C.ui_version(), before.bundle.ui_version)
+                self.assertEqual(C.asset_sig(), before.sig)
+                self.assertIs(C.static_assets(), before.bundle.assets)
+                code, h, _ = fixtures.memory_get("/api/me", tok)
+                self.assertEqual(code, 200)
+                self.assertEqual(h["X-Labmon-UI-Version"], before.bundle.ui_version)
+            self.assertFalse(any(call.args[0] in sources for call in stat.call_args_list))
+            stat.reset_mock()
+            clock.set(before.check_at)
+            self.assertIs(C.asset_snapshot().bundle, before.bundle)
+            self.assertCountEqual([c.args[0] for c in stat.call_args_list if c.args[0] in sources], sources)
+
+        (root / "page.css").write_text("/* 新版 */", encoding="utf-8")
+        clock.set(C.asset_snapshot().check_at)
+        code, h, _ = fixtures.memory_request(path, tok, etag=headers["ETag"])
+        self.assertEqual(code, 304)
+        self.assertNotEqual(h["X-Labmon-UI-Version"], before.bundle.ui_version)
+        self.assertEqual(h["X-Labmon-UI-Version"], C._compute_ui_version())
+        self.assertIn("/* 新版 */", C.render_page("page.html", {}))
+
+    def test_readers_keep_complete_bundle_during_refresh(self):
+        root = fixtures.isolated(self, primary=True)
+        clock = self.enterContext(fixtures.page_assets(root, check_s=C._ASSET_CHECK_S))
+        old = C.asset_snapshot()
+        css = C.HERE / "page.css"
+        css.write_text("/* 新版 */", encoding="utf-8")
+        clock.set(old.check_at)
+        started, resume = Event(), Event()
+        read_bytes = Path.read_bytes
+
+        def pause_read(path):
+            if path == css:
+                started.set()
+                self.assertTrue(resume.wait(5))
+            return read_bytes(path)
+
+        with mock.patch.object(Path, "read_bytes", pause_read), ThreadPoolExecutor(max_workers=5) as pool:
+            refresh = pool.submit(C.asset_snapshot)
+            try:
+                self.assertTrue(started.wait(5))
+                readers = [pool.submit(C.asset_snapshot) for _ in range(4)]
+                for reader in readers:
+                    self.assertIs(reader.result(timeout=2), old)
+            finally:
+                resume.set()
+            new = refresh.result()
+        self.assertNotEqual(old.sig, new.sig)
+        self.assertNotEqual(old.bundle.ui_version, new.bundle.ui_version)
+        for snap, changed in ((old, False), (new, True)):
+            bundle = snap.bundle
+            name, = [n for n in bundle.assets if n.startswith("page.") and n.endswith(".css")]
+            self.assertIn(name, bundle.shells["page.html"])
+            self.assertIn(bundle.ui_version, bundle.shells["page.html"])
+            self.assertEqual("/* 新版 */".encode() in bundle.assets[name][0], changed)
+            self.assertEqual("/* 新版 */" in bundle.inline["page.html"], changed)
+
     def test_changed_sources_refresh_both_caches_and_header(self):
         root = fixtures.isolated(self, primary=True)
         tok = fixtures.make_token()
