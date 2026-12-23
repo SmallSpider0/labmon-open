@@ -641,15 +641,18 @@ let ACK_NW_ERR = "";
 async function ackNoWorkClick(btn) {
   const pid = btn?.dataset?.pid || D?.id || "", key = btn?.dataset?.key || "";
   if (!pid || !key || btn.disabled) return;
+  const gen = FRAME_GEN;
   btn.disabled = true;
   ACK_NW_ERR = "";
   try {
     await ackNoWorkRequest(pid, key);
+    if (FRAME_DESTROYED || gen !== FRAME_GEN || D?.id !== pid) return;
     if (Array.isArray(D?.alerts)) D.alerts = D.alerts.filter(a => !(a && a.key === key));
     invalidateSnapshotPoll();
     rerender();
     poll();
   } catch (e) {
+    if (FRAME_DESTROYED || gen !== FRAME_GEN || D?.id !== pid) return;
     btn.disabled = false;
     ACK_NW_ERR = e?.message || String(e);
     rerender();
@@ -754,8 +757,8 @@ function openPageLogTail(q, triggerEl = null) {
 }
 async function refreshPageLogTail() {
   if (!PG_LT || KPI_OPEN !== "__logtail__") return;
-  const st = PG_LT;
-  await logTailRefresh(st, () => PG_LT === st, () => renderKpiModal(true), "../../");
+  const st = PG_LT, gen = FRAME_GEN;
+  await logTailRefresh(st, () => !FRAME_DESTROYED && gen === FRAME_GEN && PG_LT === st, () => renderKpiModal(true), "../../");
 }
 function renderKpiModal(keepScroll = false) {
   const bg = document.getElementById("kpi-modal"), titleEl = document.getElementById("kpi-modal-t"),

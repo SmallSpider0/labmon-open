@@ -573,6 +573,63 @@ function checkPreComputeInvalidation1722(ctx) {
   });
 }
 
+function checkGapThreshold1726(ctx) {
+  const {t, ok, PJ, NOW, mkCtx, pgSrc, run} = ctx;
+  t("timeline", "#1726 laneGaps 尾部未满 600s 空闲车道在心跳跨过 600s 后准确失效并弹出当前空档", () => {
+    const baseT = Math.floor(NOW / 60) * 60;
+    const lastEnd = baseT - 590;
+    const host = {...PJ.hosts[0], id: "srv-g1726", label: "合成机 1726"};
+    const lane = {id: "l1726", label: "边界车道", host: host.id, root: "/r", queue: "q", managed: true, alive: true, total: 2, done: 1, unfinished: 1};
+    const jobs = [
+      {id: "j_done", lane: lane.id, group: PJ.groups[0].id, status: "done", start_ts: lastEnd - 300, end_ts: lastEnd, dur_min: 5, est_min: 5},
+      {id: "j_queued", lane: lane.id, group: PJ.groups[0].id, status: "queued", dur_min: 5, est_min: 5},
+    ];
+    const snap = {
+      ...PJ,
+      generated: baseT,
+      content_rev: "c1726",
+      revisions: {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"},
+      hosts: [host],
+      lanes: [lane],
+      jobs,
+      attempts: [],
+      markers: [],
+      spans: [[baseT - 3600, baseT]],
+    };
+    const C = mkCtx(pgSrc, snap, {filename: "page.js"});
+    const r = run(C, `(() => {
+      const l = D.lanes[0];
+      const g0 = laneGaps(l, jobsOf(l.id), hostBands(l.host));
+      const meta0 = PG_DATA_CACHE.gapsMetaByLane.get(l.id + "\\0" + l.host);
+      // 推进至结束后 595s（未跨 600s）：命中缓存，不失效
+      setData({...D, generated: ${lastEnd + 595}, spans: [[${baseT - 3600}, ${lastEnd + 595}]]});
+      const dc1 = ensurePgDataCache();
+      const cachedAt595 = dc1.gapsByLane.has(l.id + "\\0" + l.host);
+      const g1 = laneGaps(l, jobsOf(l.id), hostBands(l.host), dc1);
+      // 推进至结束后 620s（跨过 600s）：准确失效并弹出 1 个当前空档
+      setData({...D, generated: ${lastEnd + 620}, spans: [[${baseT - 3600}, ${lastEnd + 620}]]});
+      const dc2 = ensurePgDataCache();
+      const cachedAt620Before = dc2.gapsByLane.has(l.id + "\\0" + l.host);
+      const g2 = laneGaps(l, jobsOf(l.id), hostBands(l.host), dc2);
+      const nowGaps = g2.filter(g => g.now);
+      return {
+        n0: g0.filter(g => g.now).length,
+        nextGapAt: meta0?.nextGapAt ?? null,
+        cachedAt595,
+        n1: g1.filter(g => g.now).length,
+        cachedAt620Before,
+        n2: nowGaps.length,
+        gapA: nowGaps[0]?.a ?? null,
+        gapB: nowGaps[0]?.b ?? null,
+      };
+    })()`);
+    ok(r.n0 === 0 && r.nextGapAt === lastEnd + 600, `590s 时不应弹出空档并须记录 nextGapAt：${JSON.stringify(r)}`);
+    ok(r.cachedAt595 === true && r.n1 === 0, `595s 未跨阈值应保持缓存命中：${JSON.stringify(r)}`);
+    ok(r.cachedAt620Before === false && r.n2 === 1 && r.gapA === lastEnd && r.gapB === lastEnd + 620,
+      `620s 跨过阈值应准确失效缓存并弹出 1 个当前空档：${JSON.stringify(r)}`);
+  });
+}
+
 module.exports = function register(ctx) {
   checkBand(ctx);
   checkSections(ctx);
@@ -582,5 +639,6 @@ module.exports = function register(ctx) {
   checkDragFlush1664(ctx);
   checkGapEventIndexing1722(ctx);
   checkPreComputeInvalidation1722(ctx);
+  checkGapThreshold1726(ctx);
 };
 module.exports.largeProject = largeProject;

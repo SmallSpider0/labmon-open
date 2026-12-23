@@ -337,7 +337,7 @@ function highlightFocusedJobRow(lane, id) {
 }
 async function loadJobsPage({focus = null, allowRelax = false, silent = false, forceRev = null} = {}) {
   if (FRAME_DESTROYED || !LIVE || !D?.lite) return false;
-  const projId = D.id;
+  const projId = D.id, gen = FRAME_GEN, reqAc = FRAME_AC;
   const lane = JDET_NET.lane || "", status = JDET_NET.status || "active", group = JDET_NET.group || "", q = (JDET_NET.q || "").trim();
   const offset = Math.max(0, Number(JDET_NET.offset) || 0), limit = Math.max(1, Math.min(200, Number(JDET_NET.limit) || JDET_PAGE_LIMIT));
   const reqRev = forceRev != null ? forceRev : (D.revisions?.jobs ?? JDET_NET.jobsRev ?? "");
@@ -358,8 +358,8 @@ async function loadJobsPage({focus = null, allowRelax = false, silent = false, f
   JDET_NET.err = null;
   if (!silent) patchJobDetails();
   try {
-    const res = await etagFetch("jobs.json?" + qs.toString(), "jobs.json", FRAME_AC ? {signal: FRAME_AC.signal} : undefined, () => !FRAME_DESTROYED && seq === JDET_NET.reqSeq && D?.id === projId);
-    if (FRAME_DESTROYED || res.stale || seq !== JDET_NET.reqSeq || D?.id !== projId) return false;
+    const res = await etagFetch(projUrl("jobs.json?" + qs.toString()), "jobs.json", reqAc ? {signal: reqAc.signal} : undefined, () => !FRAME_DESTROYED && gen === FRAME_GEN && seq === JDET_NET.reqSeq && D?.id === projId);
+    if (FRAME_DESTROYED || gen !== FRAME_GEN || res.stale || seq !== JDET_NET.reqSeq || D?.id !== projId) return false;
     JDET_NET.loading = false;
     JDET_NET.inflightRev = null;
     if (res.notModified) {
@@ -436,7 +436,7 @@ async function loadJobsPage({focus = null, allowRelax = false, silent = false, f
     patchJobDetails();
     return true;
   } catch (e) {
-    if (FRAME_DESTROYED || FRAME_AC?.signal?.aborted || seq !== JDET_NET.reqSeq || D?.id !== projId) return false;
+    if (FRAME_DESTROYED || gen !== FRAME_GEN || reqAc?.signal?.aborted || seq !== JDET_NET.reqSeq || D?.id !== projId) return false;
     JDET_NET.loading = false;
     JDET_NET.inflightRev = null;
     JDET_NET.err = e?.message || String(e);

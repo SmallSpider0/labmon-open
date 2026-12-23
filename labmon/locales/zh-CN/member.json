@@ -2064,6 +2064,8 @@
   "page_jdet_focus_miss": "未找到任务 {id}（{lane}）。",
   "page_res_loading": "曲线加载中…",
   "page_res_load_err": "曲线加载失败：{msg}",
+  "page_switch_loading": "加载项目…",
+  "page_switch_err": "项目加载失败：{msg}",
   "page_foot_live": "每 15 秒取新数据 · 采集间隔 {interval} 秒 · labmon",
   "page_foot_offline": "每 {refresh} 秒刷新 · 采集间隔 {interval} 秒 · labmon",
   "page_copied_clip": "已复制到剪贴板",
