@@ -857,7 +857,7 @@ class ColabPoolSmallUnitTest(SmallTest):
         from labmon import colab_host
         specs = CLP.model.COLAB_ACCEL_SPECS
         self.assertEqual(tuple(specs), CLP.VALID_COLAB_ACCELS)
-        self.assertEqual(colab_host.SINGLE_SHAPE_ACCELS, {"L4", "V5E1", "V6E1"})
+        self.assertEqual(colab_host.SINGLE_SHAPE_ACCELS, {"L4", "G4", "H100", "V5E1", "V6E1"})
         for name, spec in specs.items():
             self.assertEqual(spec["fixed_high_mem"], name.upper() in colab_host.SINGLE_SHAPE_ACCELS)
             argv = colab_host.build_colab_new_argv("colab", "sample", accel=name, high_mem=True)
@@ -874,13 +874,18 @@ class ColabPoolSmallUnitTest(SmallTest):
 
     def test_fixed_high_mem_targets(self):
         job = {"hints": {"high_mem": True}}
-        for name in ("L4", "v5e1", "v6e1"):
+        for name in ("L4", "G4", "H100", "v5e1", "v6e1"):
             legacy = {"accel": name.upper(), "high_mem": True}
             fixed = {"accel": name, "high_mem": False}
             for strict in (True, False):
                 self.assertEqual(CLP.normalize_colab_targets([legacy, fixed], strict=strict), [fixed])
                 self.assertEqual(CLP.normalize_colab_targets([fixed, legacy], strict=strict), [fixed])
+            self.assertEqual(CLP.normalize_colab_targets([f"{name}-hm"]), [fixed])
+            self.assertEqual(CLP.colab_tier_key(legacy), CLP.colab_tier_key(dict(legacy, high_mem=False)))
             self.assertTrue(CLP.schedule._job_matches_card(job, fixed))
+        for name in ("A100", "T4", "CPU"):
+            high = {"accel": name, "high_mem": True}
+            self.assertEqual(CLP.normalize_colab_targets([high]), [high])
         self.assertFalse(CLP.schedule._job_matches_card(job, {"accel": "T4", "high_mem": False}))
         with self.assertRaises(CLP.ColabPoolError):
             CLP.normalize_colab_targets(["T4", "T4"])
@@ -897,6 +902,21 @@ class ColabPoolSmallUnitTest(SmallTest):
         targets = CLP.normalize_colab_targets(["v5e1", "L4"])
         self.assertIsNone(CLP.grab._select_next_colab_tier(targets, grab, 75)[1])
         self.assertEqual(CLP.grab._select_next_colab_tier(targets, grab, 80)[1], targets[1])
+
+    def test_invalid_high_mem_failures_do_not_block_standard_targets(self):
+        targets = CLP.normalize_colab_targets(["G4", "H100"])
+        for suffix in (":hm", "-hm"):
+            with self.subTest(suffix=suffix):
+                old = ["G4" + suffix, "H100" + suffix]
+                grab = CLP.model._norm_colab_grab({
+                    "ineligible_tiers": {k: {"reason": "400"} for k in [*old, "G4:std", "v5e1:hm"]},
+                    "tier_cool": {old[0]: 100, old[1]: 100, "G4:std": 80, "v5e1:hm": 90},
+                    "tier_transient_streak": {old[0]: 3, old[1]: 3, "G4:std": 1, "v5e1:hm": 2},
+                })
+                self.assertEqual(CLP.grab._select_next_colab_tier(targets, grab, 75), (2, targets[1], None))
+                self.assertEqual(grab["ineligible_tiers"], {"G4:std": {"reason": "400"}, "v5e1:std": {"reason": "400"}})
+                self.assertEqual(grab["tier_cool"], {"G4:std": 80, "v5e1:std": 90})
+                self.assertEqual(grab["tier_transient_streak"], {"G4:std": 1, "v5e1:std": 2})
 
     def test_id_parsing_and_drive_summary_validation(self) -> None:
         self.assertEqual(CLP.colab_pool_id("Alice"), "colab:alice")

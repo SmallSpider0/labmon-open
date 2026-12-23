@@ -146,6 +146,19 @@ class ColabCliAndServiceUnitTest(SmallTest):
         self.assertTrue(sess2[0]["managed"] and sess2[0]["high_mem"] and sess2[0]["accel"] == "A100")
         self.assertFalse(sess2[1]["managed"] or sess2[1]["high_mem"])
 
+    def test_pruned_notice_requires_a_valid_session_list(self) -> None:
+        notice = "[colab] Pruned 1 stale local session(s)."
+        empty = "[colab] No active sessions found on server."
+        active = "[sample] m-s-demo | Hardware: T4 | Shape: STANDARD | Variant: GPU"
+        for rc in (0, 1):
+            self.assertEqual(CH.parse_colab_sessions(f"{empty}\n{notice}", rc=rc), ([], None))
+        sessions, err = CH.parse_colab_sessions(f"Pruned 12 stale local session(s).\n{active}")
+        self.assertIsNone(err)
+        self.assertEqual([s["name"] for s in sessions], ["sample"])
+        for bad in (notice, f"{notice}\n{active}\nunknown", f"{notice}\n{empty}\nHTTP 503",
+                    f"{active}\n{notice} HTTP 412", f"{empty}\nPruned many stale local session(s)."):
+            self.assertIsNotNone(CH.parse_colab_sessions(bad)[1], bad)
+
     def test_classify_colab_080_errors_and_ssl_transient_retry(self) -> None:
         self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
         self.assertEqual(CC.classify_error("[colab] Allocation refused (precondition failed).", command="new"), "capacity")

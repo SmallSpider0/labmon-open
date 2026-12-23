@@ -22,7 +22,7 @@ from .guard import guard_view, provider_health
 from .model import (
     _POOL_SELECT,
     DEFAULT_PACK_POLICY, PACK_POLICIES, GRAB_DEFAULT_SETTINGS, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
-    COLAB_ACCEL_SPECS, _ACCEL_CANON, normalize_colab_grab_settings,
+    COLAB_ACCEL_SPECS, _TARGET_ACCEL_CANON, normalize_colab_grab_settings,
     DEFAULT_TIMEOUT_MIN, GPU_ORDER_MAX, LABEL_MAX, MAX_CONCURRENT_LIMIT, MAX_IDLE_RELEASE_S, MAX_TIMEOUT_MIN,
     USER_ID_RE, WARM_CARD_ACTIVE_STATES, _DENIED_MSG, _LEGACY_COLAB_KEYS, _MIGRATED_DIR_SIG, _MIGRATE_LOCK, _SHARED_PROVIDER_KEYS,
     POOL_CU_LIMITS, _concurrency_summary, _record_session_cap, _actor_name, _canonical_user, _clean_str,
@@ -787,9 +787,9 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
         for g in raw_go:
             gs = _clean_str(g, "gpu_order[]", 32, required=True)
             assert gs is not None
-            if gs.lower() not in _ACCEL_CANON:
+            if gs.lower() not in _TARGET_ACCEL_CANON:
                 raise ColabPoolError(400, f"gpu_order 不支持机型 {gs}")
-            gs = _ACCEL_CANON[gs.lower()]
+            gs = _TARGET_ACCEL_CANON[gs.lower()]
             if gs not in cleaned_go:
                 cleaned_go.append(gs)
         updates["gpu_order"] = _json_dumps(cleaned_go)

@@ -758,8 +758,8 @@ COLAB_ACCEL_SPECS = {
     "T4": _accel_spec("GPU", 16, 13, "~1.1–1.8 CU/h", 1, worker_vram_mib=15 * 1024, tflops=65, tflops_label="65 TFLOPS", cu_rate_ref=1.5, high_ram_gb=51),
     "L4": _accel_spec("GPU", 24, 53, "~1.7–3.0 CU/h", 2, worker_vram_mib=22 * 1024, tflops=121, tflops_label="121 TFLOPS", cu_rate_ref=2.4, fixed_high_mem=True),
     "A100": _accel_spec("GPU", 40, 84, "~5.4–11.8 CU/h", 3, worker_vram_mib=39 * 1024, tflops=312, tflops_label="312 TFLOPS", cu_rate_ref=8.6, high_ram_gb=167, vram_label="40/80 GB", vram_max_gb=80),
-    "G4": _accel_spec("GPU", 96, 177, "~8.7+ CU/h", 3, worker_vram_mib=89 * 1024, tflops=500, tflops_label="~500 TFLOPS", cu_rate_ref=10.0, model="RTX PRO 6000"),
-    "H100": _accel_spec("GPU", 80, 230, "~18+ CU/h", 4, worker_vram_mib=79 * 1024, tflops=989, tflops_label="~989 TFLOPS", cu_rate_ref=18.0),
+    "G4": _accel_spec("GPU", 96, 177, "~8.7+ CU/h", 3, worker_vram_mib=89 * 1024, tflops=500, tflops_label="~500 TFLOPS", cu_rate_ref=10.0, fixed_high_mem=True, model="RTX PRO 6000"),
+    "H100": _accel_spec("GPU", 80, 230, "~18+ CU/h", 4, worker_vram_mib=79 * 1024, tflops=989, tflops_label="~989 TFLOPS", cu_rate_ref=18.0, fixed_high_mem=True),
     "CPU": _accel_spec("CPU", 0, 13, "~0.07–0.24 CU/h", 1, tflops=0, tflops_label="纯 CPU", cu_rate_ref=0.15, high_ram_gb=51),
     "v5e1": _accel_spec("TPU", 16, 47, "~4.5 CU/h", 2, tflops=197, tflops_label="197 TFLOPS", cu_rate_ref=4.5, fixed_high_mem=True),
     "v6e1": _accel_spec("TPU", 32, None, "~4.1 CU/h", 2, tflops=918, tflops_label="918 TFLOPS", cu_rate_ref=4.1, fixed_high_mem=True),
@@ -873,10 +873,17 @@ def colab_tier_key(target: Mapping[str, Any]) -> str:
     return f"{acc}:{'hm' if hm else 'std'}"
 
 
-_FIXED_TIER_KEYS = {
-    f"{acc}:hm": colab_tier_key({"accel": acc})
+# 旧 G4-hm、H100-hm 与 high_mem=True 对应同一固定规格。
+_FIXED_TIER_ALIASES = {
+    f"{acc}{suffix}": acc
     for acc in VALID_COLAB_ACCELS if acc.upper() in SINGLE_SHAPE_ACCELS
+    for suffix in (":hm", "-hm")
 }
+_FIXED_TIER_KEYS = {
+    old: None if acc in ("G4", "H100") else colab_tier_key({"accel": acc})
+    for old, acc in _FIXED_TIER_ALIASES.items()
+}
+_TARGET_ACCEL_CANON = {**_ACCEL_CANON, **{old.lower(): acc for old, acc in _FIXED_TIER_ALIASES.items()}}
 
 
 def normalize_colab_targets(
@@ -906,7 +913,7 @@ def normalize_colab_targets(
                 if strict:
                     raise ColabPoolError(400, f"第 {idx} 档配置格式无效")
                 continue
-            canon = _ACCEL_CANON.get(raw_acc.lower())
+            canon = _TARGET_ACCEL_CANON.get(raw_acc.lower())
             if not canon:
                 if strict:
                     raise ColabPoolError(400, f"第 {idx} 档不支持的加速器：{raw_acc!r}（支持 {'/'.join(VALID_COLAB_ACCELS)}）")
@@ -914,7 +921,7 @@ def normalize_colab_targets(
             items.append((canon, hm))
     else:
         for g in fallback_gpu_order:
-            canon = _ACCEL_CANON.get(str(g or "").strip().lower())
+            canon = _TARGET_ACCEL_CANON.get(str(g or "").strip().lower())
             if canon:
                 items.append((canon, bool(fallback_high_mem)))
 
@@ -1100,8 +1107,12 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
         if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0 and str(k).strip()
     } if isinstance(raw_tts, Mapping) else {}
     st["ineligible_tiers"] = dict(raw.get("ineligible_tiers") or {}) if isinstance(raw.get("ineligible_tiers"), Mapping) else {}
-    # 旧固定档的冷却、瞬态计数和资格限制仍有效。各池写回新键且旧申请全部结案后可删。
+    # G4、H100 旧版误传 --high-mem，失败记录不能用于标准档。各池写回新键且旧申请全部结案后可删。
     for old, key in _FIXED_TIER_KEYS.items():
+        if key is None:
+            for field in ("tier_cool", "ineligible_tiers", "tier_transient_streak"):
+                st[field].pop(old, None)
+            continue
         until = st["tier_cool"].pop(old, None)
         if isinstance(until, (int, float)):
             st["tier_cool"][key] = max(until, st["tier_cool"].get(key, 0))

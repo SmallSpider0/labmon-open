@@ -137,6 +137,7 @@ def _has_ambiguous_sessions(sessions: Sequence[Mapping[str, Any]]) -> bool:
 # google-colab-cli 0.8.0+ 参数构造、输出解析与瞬断重试封装
 # ==============================================================================
 
+_SESSION_PRUNED_RE = re.compile(r"(?:\[colab\] )?Pruned [0-9]+ stale local session\(s\)\.", re.I)
 _SESSION_ERR_RE = re.compile(
     r"traceback|error:|exception|proxyerror|sslerror|unauthorized|forbidden|\b(?:401|403|429|500|502|503|504)\b|"
     r"timed?\s*out|connection\s*(?:refused|reset|aborted)|not\s+authenticated|login\s+required|token\s+expired",
@@ -173,7 +174,7 @@ def parse_colab_sessions(output: str, *, rc: int = 0) -> tuple[list[dict[str, An
                 "managed": CLP.is_managed_session_name(name),
                 "orphan": name == "?",
             })
-        else:
+        elif not _SESSION_PRUNED_RE.fullmatch(ln):
             residual.append(ln)
 
     # 仅扫描未匹配会话行的残余文本，避免合法会话名含 500/401 等数字被误判为 HTTP 错误（P2-R03）

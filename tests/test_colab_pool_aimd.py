@@ -14,6 +14,18 @@ from tests.test_colab_host import _sample, T0, _ident, _seed_pool_env
 
 
 class ColabClassificationTest(SmallTest):
+    def test_generic_allocation_refusal_is_not_an_account_limit(self):
+        message = (
+            "[colab] Allocation refused (precondition failed). This can mean "
+            "too many active sessions, or a temporary usage or capacity "
+            "limit for the requested runtime. Run `colab stop` to free up a "
+            "session, wait and retry, or try a different accelerator."
+        )
+        for detail in (message, "TooManyAssignmentsError",
+                       "HTTP 412 Too many active sessions or temporary usage limits",
+                       "Too many active sessions or insufficient capacity"):
+            self.assertEqual(CC.classify_error(detail, command="new"), "capacity", detail)
+
     def test_session_limit_requires_account_evidence(self):
         for reason in ("TOO MANY Active Sessions", "too many sessions", "Active Session Limit",
                        "maximum number of active sessions", "session limit exceeded"):

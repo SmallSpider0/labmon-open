@@ -1465,7 +1465,7 @@ module.exports = function register(ctx) {
     has(row("v6e1"), "~4.1 CU/h");
     has(row("v6e1"), "固定规格");
     has(el(B, "drwp").innerHTML, "高内存仅扩展系统 RAM（不增显存）");
-    for (const name of ["L4", "v5e1", "v6e1"]) {
+    for (const name of ["L4", "G4", "H100", "v5e1", "v6e1"]) {
       has(row(name), 'data-cgrab="gpu-add" data-tid="' + name + '"');
       has(row(name), "固定高内存");
       ok(!row(name).includes('data-cgrab="gpu-mem"'), name + " 不提供开关");
@@ -1525,7 +1525,9 @@ module.exports = function register(ctx) {
     await act("gpu-add", "v6e1");
     await act("gpu-add", "v5e1");
     await act("gpu-up", 3);
-    for (const name of ["L4", "v5e1", "v6e1"]) {
+    await act("gpu-add", "G4");
+    await act("gpu-add", "H100");
+    for (const name of ["L4", "G4", "H100", "v5e1", "v6e1"]) {
       has(row(name), "固定高内存");
       ok(!row(name).includes('data-cgrab="gpu-mem"'), name + " 选中后仍不可切换");
     }
@@ -1537,7 +1539,8 @@ module.exports = function register(ctx) {
     const saved = calls.filter(([u]) => u.endsWith("/grab/settings"));
     ok(saved.length === 2 && saved.every(([, b]) => b.interval_s === 30 && b.default_wait_h === null &&
       JSON.stringify(b.targets) === JSON.stringify([{accel:"A100", high_mem:true}, {accel:"L4", high_mem:false},
-        {accel:"v5e1", high_mem:false}, {accel:"v6e1", high_mem:false}])), "混合档位与巡检设置一起重试，固定档位统一归零");
+        {accel:"v5e1", high_mem:false}, {accel:"v6e1", high_mem:false},
+        {accel:"G4", high_mem:false}, {accel:"H100", high_mem:false}])), "混合档位与巡检设置一起重试，固定档位统一归零");
     ok(!calls.some(([u]) => u.endsWith("/config")), "混合档位不双写");
     calls.length = 0;
     await act("gpu-reset");
