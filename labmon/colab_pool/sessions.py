@@ -11,7 +11,7 @@ from .. import lease as LS
 from ..state import load_json
 from . import drive_plan as DP
 
-from .schedule import draining, fits_lifetime, _job_matches_card, refine_adopted_birth, session_born_at
+from .schedule import card_deadline, draining, fits_lifetime, _job_matches_card, refine_adopted_birth, session_born_at
 from .attempts import (
     _queue_plan_in_conn,
     may_have_started, settle_unstarted, start_excluded, _occupied_identities, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, _online_pool_agent_host,
@@ -577,11 +577,12 @@ def _inspect_busy_or_idle_in_tx(
         idle_since = card.get("idle_since")
         idle_limit = effective_idle_release_s(card, check.idle_release_s)
         compatible = [j for j in check.idle_candidates if _job_matches_card(j, card)]
+        can_run = any(fits_lifetime(j, card, check.now) for j in compatible)
         if draining(card, check.now):
             reason = "热卡已进入临期排空窗口，空闲自动释放"
-        elif compatible and not any(fits_lifetime(j, card, check.now) for j in compatible):
+        elif compatible and not can_run and card_deadline(card) is not None:
             reason = "热卡剩余寿命不足以跑完待派任务，空闲自动释放"
-        elif not compatible and isinstance(idle_since, (int, float)) and 0 <= idle_limit <= check.now - idle_since:
+        elif not can_run and isinstance(idle_since, (int, float)) and 0 <= idle_limit <= check.now - idle_since:
             reason = f"热卡 {sname} 空闲满 {idle_limit} 秒且无兼容待跑任务，自动释放止损"
 
     if (reason is not None and card.get("sync_mode") == "auto" and card.get("result_state") != "confirmed"

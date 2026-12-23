@@ -933,6 +933,9 @@ class ColabHostDaemon:
         self._live_names: set[str] | None = None
         self._offline_check: threading.Thread | None = None
         self._sample_lock = threading.Lock()
+        self._seen_complete_endpoints: set[str] | None = None
+        self._endpoint_births: dict[str, float] = {}
+        self._complete_seq = -1
         self._hb_lock = threading.Lock()
         self._stats_lock = threading.Lock()
         self._stats_wake = threading.Event()
@@ -1151,6 +1154,31 @@ class ColabHostDaemon:
                 continue
             self.state.restore_guard(name, here, dict(guard_version=1, launch_op_id=op, instance_id=item["instance_id"],
                                      endpoint=item["endpoint"], attach_by=pending.get("attach_by") or here.get("attach_by"), host_id=item.get("host_id"), adopted=_has_adoption(here, pending)), self.clock())
+
+    def _add_observed_births(self, sessions: list[dict[str, Any]], seq: int, observed_at: float) -> None:
+        """完整快照首轮只建基线，后续仅为新端点补记首次观测时间。"""
+        with self._sample_lock:
+            # 巡检回执和心跳可能交错，迟到的快照不能回滚端点集合。
+            if seq < self._complete_seq:
+                return
+            current = {s["endpoint"] for s in sessions if s.get("endpoint")}
+            if len(current) != len(sessions):
+                return
+            previous = self._seen_complete_endpoints
+            self._seen_complete_endpoints = current
+            self._complete_seq = seq
+            if previous is None:
+                return
+            for endpoint in previous - current:
+                self._endpoint_births.pop(endpoint, None)
+            for item in sessions:
+                if item.get("born_at") or item.get("started_at"):
+                    continue
+                endpoint = item["endpoint"]
+                if endpoint not in previous:
+                    self._endpoint_births[endpoint] = observed_at
+                if endpoint in self._endpoint_births:
+                    item["born_at"] = self._endpoint_births[endpoint]
 
     def _enrich_sessions(self, raw_sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
         m_map = self.state.managed_sessions()
@@ -1492,6 +1520,8 @@ class ColabHostDaemon:
                 sessions = self._enrich_sessions(sessions)
             usage, sent_u_gen, usage_sampled_at, drive_sum, sent_d_gen = self._read_cached_usage_and_drive_with_gen()
             ambiguous = self._local_ambiguous(sessions)
+            if eff_ok and not ambiguous:
+                self._add_observed_births(sessions, eff_sseq, eff_obs)
             body: dict[str, Any] = {
                 "version": HOST_VERSION,
                 "os": f"{PYPLAT.system().lower()}/{PYPLAT.machine().lower()}",
@@ -2331,10 +2361,13 @@ class ColabHostDaemon:
         elif op == "sessions":
             sessions, err, kind, sid, sseq, obs_at = self._sample_sessions()
             enriched = self._enrich_sessions(sessions) if err is None else []
+            ambiguous = self._local_ambiguous(enriched)
+            if err is None and not ambiguous:
+                self._add_observed_births(enriched, sseq, obs_at)
             ack = {
                 "op_id": op_id, "op": "sessions", "ok": err is None,
                 "sessions": enriched,
-                "sessions_ambiguous": self._local_ambiguous(enriched),
+                "sessions_ambiguous": ambiguous,
                 "boot_id": self._boot_id,
                 "sample_id": sid,
                 "sample_seq": sseq,

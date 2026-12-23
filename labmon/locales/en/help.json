@@ -194,7 +194,7 @@
   "tip_colab_drive_def": "Personal and shared pool zones stay separate; click listed folders to expand.",
   "tip_colab_drive_p1": "Only owners see total quota, 30d trends, member totals, and trash cleanup.",
   "tip_colab_drive_p2": "Declare shared assets with public= and read from $LABMON_PUBLIC.",
-  "tip_colab_instances_def": "No new jobs after 22h; unknown-age manual runtimes accept untimed jobs only.",
+  "tip_colab_instances_def": "No new jobs after 22h; unknown-age manual runtimes accept estimates up to 23.5h.",
   "tip_colab_instances_p1": "Click an authorized card header for details, or open Recent history.",
   "tip_colab_instances_p2": "“Stop job” keeps the runtime; “Release” wipes local disk with a rescue window on errors.",
   "tip_colab_usage_def": "Splits CU delta by member runtime weight; separate from lab fair share.",

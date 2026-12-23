@@ -538,13 +538,30 @@ class ColabFairScheduleTest(MediumTest):
         self.assertIsNone(result["absorbed"])
         self.assertTrue(self.overview()["warm_cards"][0]["draining"])
 
-    def test_adopt_unknown_age_skips_estimated_job(self):
+    def test_adopt_unknown_age_accepts_estimated_job(self):
         self.add(True, "long | echo ok # est_min=600")
         result = self.adopt()
         self.assertIsNone(result["card"]["born_at"])
-        self.assertIsNone(result["absorbed"])
+        self.assertEqual(result["absorbed"]["job_name"], "long")
         self.assertIsNone(self.overview()["warm_cards"][0]["card_deadline"])
-        self.assertEqual(self.overview()["waiting"][0]["name"], "long")
+        cmd, = _poll_and_sync_online(self.pid, self.now+3)
+        self.assertEqual(cmd["payload"]["host_id"], result["card"]["host_id"])
+
+    def test_adopt_unknown_age_over_limit(self):
+        from labmon.colab_pool import schedule
+        card = self.adopt()["card"]
+        self.assertTrue(schedule.fits_lifetime({"est_min": 1410}, card, self.now))
+        self.assertFalse(schedule.fits_lifetime({"est_min": 1411}, card, self.now))
+        self.assertTrue(schedule.fits_lifetime({"est_min": 1411}, card, self.now, fresh=True))
+        self.add(True, "long | echo ok # est_min=1411")
+        CP.colab_grab_tick(self.pid, t=self.now+3)
+        idle = self.overview()["warm_cards"][0]
+        self.assertEqual(idle["state"], "warm_idle")
+        t = self.now + 2 + idle["idle_release_s"]
+        session = dict(name="manual", endpoint="ep-manual", accel="L4")
+        CP.handle_provider_heartbeat(self.pid, dict(_sample(t), reconciled=True, sessions=[session]), provider_id="p1", t=t)
+        released = CP.get_pool_host_view(self.pid, who=self.owner, t=t)["warm_cards"][0]
+        self.assertIn("空闲满", released["release_reason"])
 
     def test_adopt_later_heartbeat_only_shortens_lifetime(self):
         from labmon import colab_host as host
@@ -562,14 +579,22 @@ class ColabFairScheduleTest(MediumTest):
         self.assertIsNone(daemon._enrich_sessions([dict(raw, endpoint="other")])[0].get("started_at"))
 
     def test_adopt_agent_supplies_earlier_boot(self):
+        self.check_agent_boot()
+
+    def test_adopt_agent_corrects_observed_birth(self):
+        self.check_agent_boot(born_at=self.now)
+
+    def check_agent_boot(self, **timing):
         from labmon import agent
-        self.add(True, "probe | echo ok")
-        self.assertIsNotNone(self.adopt()["absorbed"])
+        self.add(True, "probe | echo ok # est_min=1")
+        self.assertIsNotNone(self.adopt(**timing)["absorbed"])
         cmd, = agent.provider_poll(self.pid, timeout=0, t=self.now+3)["commands"]
         pl = cmd["payload"]
         EP.sync_agent_state(pl["host_id"], instance_id=pl["instance_id"], t=self.now+4,
                             status={"running": []}, meta={"started_at": self.now-22*3600})
-        self.assertTrue(self.overview()["warm_cards"][0]["draining"])
+        card = self.overview()["warm_cards"][0]
+        self.assertTrue(card["draining"])
+        self.assertEqual(card["card_deadline"], self.now+5400)
 
     def test_launch_rechecks_estimate_after_reservation(self):
         from labmon import agent

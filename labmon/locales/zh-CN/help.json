@@ -194,7 +194,7 @@
   "tip_colab_drive_def": "个人盘与共享池目录两区隔离，点白名单目录原地展开子目录。",
   "tip_colab_drive_p1": "仅池主看总配额、30 天走势、成员汇总与回收站清理；成员仅看本人与公共目录。",
   "tip_colab_drive_p2": "用 public= 声明，从 $LABMON_PUBLIC 读取。",
-  "tip_colab_instances_def": "满 22 小时不接新单，手工卡年龄未知时只接无估时任务。",
+  "tip_colab_instances_def": "满 22 小时不接新单；年龄未知的手工卡可接 23.5 小时内常规任务。",
   "tip_colab_instances_p1": "有权查看的主机点卡头可看详情；切「近期历史」回看已结束实例。",
   "tip_colab_instances_p2": "「停单保卡」仅停任务，「释卡」停机清空本地盘；异常留限时抢救窗。",
   "tip_colab_usage_def": "按额度差分与成员运行时长权重守恒拆账，不计入实验室公平份额。",

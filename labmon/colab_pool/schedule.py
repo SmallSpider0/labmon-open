@@ -78,12 +78,12 @@ def estimate_job(job, history):
 
 
 def fits_lifetime(job, card, start, *, fresh=False):
+    minutes = job.get("est_min") or 0
     deadline = card_deadline(card)
     if deadline is None:
-        # 手工卡没有可验证的剩余窗口，不能承诺任何正估时。
-        return not (card.get("adopted") and job.get("est_min"))
+        # 未知起点不能推断临期，复用时只检查单卡连续上限。
+        return fresh or minutes <= _continuous_minutes()
     # 新卡首单仍受排空限制，但不因准备或投递耗时越过收尾线而反复抢卡。
-    minutes = job.get("est_min") or 0
     return not draining(card, start) and (fresh or round(start + minutes * 60, 3) <= deadline)
 
 
