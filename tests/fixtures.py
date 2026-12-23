@@ -549,17 +549,18 @@ def add_account(name, role, by="测试", **kw):
 
 
 @contextlib.contextmanager
-def page_assets(root):
-    """在隔离目录里修改页面源文件，两种页面缓存都随用例恢复。"""
+def page_assets(root, *, check_s=0.0):
+    """隔离页面源文件并返回缓存专用的冻结时钟，默认每次访问都检查变更。"""
     from unittest import mock
     from labmon import collect
     for src in collect._asset_sources():
         dest = root / src.relative_to(collect.HERE)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dest)
+    clock = Clock(fixed=100.0)
     with mock.patch.object(collect, "HERE", root.resolve()), mock.patch.object(collect, "_ASSET_CACHE", None), \
-            mock.patch.object(collect, "_INLINE_CACHE", {}):
-        yield
+            mock.patch.object(collect, "_ASSET_CHECK_S", check_s), mock.patch.object(collect, "_asset_clock", clock.time):
+        yield clock
 
 
 def memory_get(path, token):

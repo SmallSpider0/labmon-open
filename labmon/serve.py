@@ -202,7 +202,6 @@ COLLECT_FRESH_LAN_TIMEOUT = 90  # 内网入口 fresh=1 等待采集上限（秒�
 HTML_WRITE_EVERY_S = 600       # serve 常驻模式下离线 overview/index.html 与项目 out/index.html 节流写入间隔（秒，#518/#526）
 _COMPRESSIBLE_TYPES = {"application/json", "application/javascript", "image/svg+xml"}
 _ASSET_HASH_RE = re.compile(r"\.([0-9a-f]{12})\.(?:js|css)$")
-_ASSETS_LOCK = threading.Lock()
 _RESP_CACHE_LOCK = threading.Lock()
 _OVERVIEW_CACHE_MAX = 24
 _PROJ_SNAP_CACHE_MAX = 32
@@ -1907,7 +1906,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "SAMEORIGIN")         # 工作台把项目页嵌在 iframe 里；别的网站不能嵌（点击劫持）
         if getattr(self, "_authed", False):
-            ui_ver = C.ui_version()
+            ui_ver = self._page_version or C.ui_version()
             if ui_ver and UI_VERSION_HEADER.lower() not in existing:
                 extra_out[UI_VERSION_HEADER] = ui_ver
             if self.headers.get(CLIENT_HEADER):
@@ -1965,6 +1964,7 @@ class Handler(BaseHTTPRequestHandler):
           网页用 fetch 带上这个类型跨站发，要先过预检（OPTIONS），本服务不答。页面上的写请求都经 common.js 的 postJSON。
         - 带了 Sec-Fetch-Site 的只认 same-origin 与 none（命令行不带）。不看 Origin：页面带 Referrer-Policy: no-referrer，同源 POST 的 Origin 是 null。
         登录、改口令也是 JSON POST，一样过这道。"""
+        self._page_version = ""  # 仅当前响应绑定页面或静态资源版本
         self._lang = self._request_lang()
         self.cookies: list[str] = []         # 这次回话要带的 Set-Cookie（登录、退出、会话续期）
         self._b, self._got = None, False     # 请求体只读一遍（_body）：_own 核对象时先读，路由里再用同一份
@@ -2935,8 +2935,9 @@ class Handler(BaseHTTPRequestHandler):
         if "/" in name:
             asset = None
         else:
-            with _ASSETS_LOCK:
-                asset = C.static_assets().get(name)
+            snapshot = C.asset_snapshot()
+            self._page_version = snapshot.bundle.ui_version
+            asset = snapshot.bundle.assets.get(name)
         if asset is None:
             return self._send(404, "not found", "text/plain; charset=utf-8")
         raw, gz, ctype = asset
@@ -3646,15 +3647,16 @@ class Handler(BaseHTTPRequestHandler):
         if packed is None or (packed[0] is not None and packed[0] in (b"{}", b"null", b"")):
             return self._send(503, "<meta charset=utf-8><meta http-equiv=refresh content=5><p>第一次采集还没完成，稍候自动刷新。")
         me_json, me_sig = self._me_packed(who)
-        shell_sig = C.asset_sig()
+        snapshot = C.asset_snapshot()
+        self._page_version = snapshot.bundle.ui_version
+        shell_sig = C.asset_sig(snapshot)
         hkey = ("overview", str(state_dir()), str(hosts_file()), who.name, who.role, self.entry)
         hver = (packed[2], me_sig, shell_sig)
         hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
         if hpacked is None:
-            html = C.fill_raw(C.render_page_raw("overview.html", _packed_raw(packed).decode("utf-8"), asset_prefix="assets/"), "ME", me_json)
+            html = C.fill_raw(C.render_page_raw("overview.html", _packed_raw(packed).decode("utf-8"), asset_prefix="assets/", snapshot=snapshot), "ME", me_json)
             hpacked = _pack_response(html.encode("utf-8"))
-            if C.asset_sig() == shell_sig:
-                _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
+            _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
         bust = self._is_ui_bust()
         return self._send_packed(hpacked, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache", etag=not bust)
 
@@ -3864,15 +3866,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._waiting_page(who)
         title = snap_title or proj.cfg.get("title") or proj.id
         me_json, me_sig = self._me_packed(who)
-        shell_sig = C.asset_sig()
+        snapshot = C.asset_snapshot()
+        self._page_version = snapshot.bundle.ui_version
+        shell_sig = C.asset_sig(snapshot)
         hkey = ("page", str(proj.out / "snapshot.json"), who.name, who.role, self.entry)
         hver = (packed[2], title, me_sig, shell_sig)
         hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
         if hpacked is None:
-            html = C.fill_raw(C.render_page_raw("page.html", _packed_raw(packed).decode("utf-8"), title=title, asset_prefix="../../assets/"), "ME", me_json)
+            html = C.fill_raw(C.render_page_raw("page.html", _packed_raw(packed).decode("utf-8"), title=title, asset_prefix="../../assets/", snapshot=snapshot), "ME", me_json)
             hpacked = _pack_response(html.encode("utf-8"))
-            if C.asset_sig() == shell_sig:
-                _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
+            _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
         bust = self._is_ui_bust()
         return self._send_packed(hpacked, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache", etag=not bust)
 
