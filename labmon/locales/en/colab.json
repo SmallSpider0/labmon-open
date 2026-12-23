@@ -1199,6 +1199,7 @@
   "tl_truncated": "Earlier records truncated",
   "tl_hist_err": "History failed to load",
   "tl_ctrl_aria": "Timeline view controls",
+  "tl_win_aria": "Timeline window",
   "tl_retry": "Retry",
   "pc_leg_run": "Running {n}",
   "pc_leg_warm": "Warm {n}",

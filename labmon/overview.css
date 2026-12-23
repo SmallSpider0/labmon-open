@@ -3311,7 +3311,8 @@ body.more-open { overflow: hidden; }
 .colab-tl-status { white-space: nowrap; }
 .colab-tl-err { color: var(--bad); }
 .colab-tl-retry { font-size: 11.5px; color: var(--accent); padding: 0; border: 0; background: none; cursor: pointer; text-decoration: underline; }
-.colab-tl-ctrl { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.colab-tl-ctrl { display: inline-flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin-left: auto; max-width: 100%; }
+.colab-tl-seg { margin-left: 0; max-width: 100%; }
 .colab-tl-rng { font-variant-numeric: tabular-nums; }
 .colab-tl-scroll { position: relative; width: 100%; max-width: 100%; overflow: hidden; touch-action: pan-y; cursor: grab; user-select: none; -webkit-user-select: none; }
 .colab-tl-scroll:active { cursor: grabbing; }
@@ -3768,6 +3769,8 @@ body.more-open { overflow: hidden; }
   .colab-hist-panel .ph-foot .ph-stat { white-space: normal; overflow: visible; text-overflow: clip; }
   .colab-pool-card .pool-bottom { min-width: 0; max-width: 100%; }
   .colab-tl-sec { padding: 8px 9px 7px; max-width: 100%; }
+  .colab-tl-ctrl { margin-left: 0; justify-content: flex-start; }
+  .colab-tl-seg button { padding: 2px 7px; font-size: 11px; }
   .tl-empty { font-size: 11px; padding: 0 6px; }
   .colab-tl-leg { gap: 3px 9px; font-size: 10.5px; }
   .colab-tl-ops { font-size: 10px; }

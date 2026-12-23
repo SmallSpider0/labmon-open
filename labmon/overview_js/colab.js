@@ -3448,15 +3448,21 @@ function loadColabQueueMore(pid, {foldKey = "", sync = false} = {}) {
   return prom;
 }
 
-/* ---------- Colab 池内可拖动时间线（复用 common.js 的 TL_MIN / TL_MAX / TL_MAX_FUTURE / TL_AWAY_MS / TL_EMPTY_H / tlClampViewRange / tlBindPanZoom / tlEmptyOverlayHtml / tlPack / tlRowLayout / tlBuildRowLayout / tlTicks / jobBar / tlSw / tlMoreBar / etagFetch） ---------- */
+/* ---------- Colab 池内可拖动时间线（复用 common.js 的 TL_WIN / TL_FIT / TL_MIN / TL_MAX / TL_MAX_FUTURE / TL_AWAY_MS / TL_EMPTY_H / tlFitRange / tlSegHtml / tlSpan / tlClampViewRange / tlBindPanZoom / tlEmptyOverlayHtml / tlPack / tlRowLayout / tlBuildRowLayout / tlTicks / jobBar / tlSw / tlMoreBar / etagFetch） ---------- */
 const COLAB_TL_LAY = {...OCC_CARD_LAY, base: 34, step: 18, hi: 3, softH: 72, maxH: 112, pad: 8, minStep: 14, minLabelW: 48, minLabelTh: 13};
 const COLAB_TL_DEFAULT_W = 860;
 const COLAB_TL_MIN_W = 300;
 const COLAB_TL_DEF_SPAN = 24 * 3600;
+const COLAB_TL_NEAR_EMPTY_W = 6 * 3600;
 const COLAB_TL_FUTURE_MIN = 2 * 3600;
 const COLAB_TL_FUTURE_MAX = 6 * 3600;
 const COLAB_TL_FUTURE_PAD = 1800;
 const COLAB_TL_DAYS_STEPS = [7, 30, 60];
+const COLAB_TL_MAX_DAYS = COLAB_TL_DAYS_STEPS[COLAB_TL_DAYS_STEPS.length - 1];
+/** @type {Record<string, "near" | "day" | "week" | "all">} */
+const COLAB_TL_MODE = Object.create(null);
+/** @type {Record<string, number>} */
+const COLAB_TL_FIT_W = Object.create(null);
 /** @type {Record<string, {a: number, b: number}>} */
 const COLAB_TL_VIEW = Object.create(null);
 /** @type {Record<string, {data: any | null, loadedDays: number, reqDays: number, busy: boolean, err: string | null, req: number, snapGen: any, loadedGen: any, at: number, failedDays: number | null, failedAt: number, failedGen: any}>} */
@@ -3489,6 +3495,8 @@ function colabTimelineClearPool(pid) {
   if (!pid) return;
   if (COLAB_TL_DRAG?.pid === pid) colabTimelineEndDrag(false);
   delete COLAB_TL_VIEW[pid];
+  delete COLAB_TL_MODE[pid];
+  delete COLAB_TL_FIT_W[pid];
   delete COLAB_TL_HIST[pid];
   delete COLAB_TL_GEOM[pid];
   if (COLAB_TL_PENDING_PID === pid) COLAB_TL_PENDING_PID = null;
@@ -3503,7 +3511,7 @@ function colabTimelineClearAll() {
   COLAB_TL_RAF = 0;
   COLAB_TL_PENDING_PID = null;
   COLAB_TL_LAST_PID = null;
-  const pids = new Set([...Object.keys(COLAB_TL_VIEW), ...Object.keys(COLAB_TL_HIST), ...Object.keys(COLAB_TL_GEOM)]);
+  const pids = new Set([...Object.keys(COLAB_TL_VIEW), ...Object.keys(COLAB_TL_MODE), ...Object.keys(COLAB_TL_FIT_W), ...Object.keys(COLAB_TL_HIST), ...Object.keys(COLAB_TL_GEOM)]);
   for (const pid of pids) colabTimelineClearPool(pid);
 }
 
@@ -3528,8 +3536,56 @@ function colabTimelineBaseDays(baseTl) {
   return Number.isFinite(d) && d >= 1 ? Math.floor(d) : 1;
 }
 
-/** @param {any} tl @param {number} now */
-function colabTimelineDefaultRange(tl, now) {
+/** @param {string | null | undefined} pid @returns {"near" | "day" | "week" | "all"} */
+function colabTimelineMode(pid) {
+  const m = pid ? COLAB_TL_MODE[pid] : null;
+  return m && TL_WIN[m] ? m : "near";
+}
+
+/** 计算 Colab 池时间线「近景」窗口（复用 common.js 的 tlFitRange，不污染全局 TL.fw；不含热卡收尾红线以免长截止线拉宽短任务视口）。
+ * 无在跑/排队时优先包住近 6h 内完成的任务（总宽保持 < 24h），完全空池回落 6h 窗口。
+ * @param {any} tl
+ * @param {number} tlNow
+ * @param {string} [pid]
+ */
+function colabTimelineNearRange(tl, tlNow, pid) {
+  const items = Array.isArray(tl?.items) ? tl.items : [];
+  /** @type {Array<[number | null, number | null, boolean]>} */
+  const xs = [];
+  for (const it of items) {
+    if (!it || (it.kind !== "running" && it.kind !== "queued")) continue;
+    const s = tlNum(it.start_ts);
+    const rawE = tlNum(it.end_ts);
+    const e = rawE != null && s != null ? Math.max(s, rawE) : rawE;
+    if (e != null) xs.push([s, e, true]);
+  }
+  const prevW = pid ? (COLAB_TL_FIT_W[pid] || 0) : 0;
+  const fit = tlFitRange(tlNow, xs, prevW, {emptyW: COLAB_TL_NEAR_EMPTY_W});
+  if (pid) COLAB_TL_FIT_W[pid] = fit.w;
+  if (fit.hasLive) return {t0: fit.t0, t1: fit.t1};
+  let earliestRecent = null;
+  for (const it of items) {
+    if (!it || (it.kind !== "done" && it.kind !== "failed")) continue;
+    const s = tlNum(it.start_ts);
+    const e = tlNum(it.end_ts);
+    const endTs = e != null && s != null ? Math.max(s, e) : (e ?? s);
+    if (endTs == null || endTs <= tlNow - COLAB_TL_NEAR_EMPTY_W || endTs > tlNow + 60) continue;
+    const startTs = s != null ? Math.min(s, endTs) : endTs;
+    if (earliestRecent == null || startTs < earliestRecent) earliestRecent = startTs;
+  }
+  if (earliestRecent != null) {
+    const needLeft = Math.max(TL_FIT.now * COLAB_TL_NEAR_EMPTY_W, Math.min(6 * 3600, tlNow - earliestRecent + 1800));
+    const needW = needLeft / TL_FIT.now;
+    const W = TL_FIT.lad.find(w => w >= needW && w < COLAB_TL_DEF_SPAN) || (20 * 3600);
+    return {t0: tlNow - TL_FIT.now * W, t1: tlNow + (1 - TL_FIT.now) * W};
+  }
+  return {t0: fit.t0, t1: fit.t1};
+}
+
+/** 计算 Colab 池时间线「24 小时」窗口（沿用含近期预测与收尾红线的 24h 口径）。
+ * @param {any} tl @param {number} now
+ */
+function colabTimelineDayRange(tl, now) {
   const tlNow = tlNum(tl?.now) ?? now;
   let futureEnd = tlNow;
   const lanes = Array.isArray(tl?.lanes) ? tl.lanes : [];
@@ -3550,16 +3606,48 @@ function colabTimelineDefaultRange(tl, now) {
   return {t0: tlNow - left, t1: tlNow + right};
 }
 
-/** @param {any} p @param {any} baseTl @param {number} now */
-function colabTimelineRange(p, baseTl, now) {
-  const pid = p?.pool_id || "";
-  const tlNow = tlNum(baseTl?.now) ?? now;
-  const v = pid ? COLAB_TL_VIEW[pid] : null;
-  if (v && Number.isFinite(v.a) && Number.isFinite(v.b) && v.b > v.a) {
-    return {t0: tlNow + v.a, t1: tlNow + v.b, custom: true, now: tlNow};
+/** 计算 Colab 池时间线「全部」窗口（覆盖已加载历史最早记录至当前/最晚预测；空池落回紧凑 6h 窗口）。
+ * @param {any} tl @param {number} tlNow
+ */
+function colabTimelineAllRange(tl, tlNow) {
+  const lanes = Array.isArray(tl?.lanes) ? tl.lanes : [];
+  const items = Array.isArray(tl?.items) ? tl.items : [];
+  const starts = [];
+  const ends = [];
+  for (const it of items) {
+    if (!it) continue;
+    const s = tlNum(it.start_ts);
+    const e = tlNum(it.end_ts);
+    if (s != null) { starts.push(s); ends.push(e != null ? Math.max(s, e) : s); }
+    else if (e != null) { starts.push(e); ends.push(e); }
   }
-  const def = colabTimelineDefaultRange(baseTl, now);
-  return {...def, custom: false, now: tlNow};
+  for (const l of lanes) {
+    const dl = tlNum(l?.card_deadline);
+    if (dl != null) ends.push(dl);
+  }
+  const [s, e] = tlSpan(starts, ends);
+  if (s == null && e == null) {
+    const fit = tlFitRange(tlNow, [], 0, {emptyW: COLAB_TL_NEAR_EMPTY_W});
+    return {t0: fit.t0, t1: fit.t1};
+  }
+  const rawT0 = Math.min(tlNow - TL_MIN, s ?? tlNow);
+  const rawT1 = Math.max(tlNow + TL_MIN, e ?? tlNow);
+  const pad = Math.max(600, (rawT1 - rawT0) * 0.02);
+  return {
+    t0: Math.max(tlNow - TL_MAX, rawT0 - pad),
+    t1: Math.min(tlNow + TL_MAX_FUTURE, rawT1 + pad),
+  };
+}
+
+/** @param {any} tl @param {number} tlNow @param {"near" | "day" | "week" | "all"} mode @param {string} [pid] */
+function colabTimelinePresetRange(tl, tlNow, mode, pid) {
+  if (mode === "day") return colabTimelineDayRange(tl, tlNow);
+  if (mode === "week") {
+    const [b, a] = TL_WIN.week;
+    return {t0: tlNow + b * 3600, t1: tlNow + a * 3600};
+  }
+  if (mode === "all") return colabTimelineAllRange(tl, tlNow);
+  return colabTimelineNearRange(tl, tlNow, pid);
 }
 
 /** @param {string} pid @param {number} t0 @param {number} t1 @param {number} now */
@@ -3578,7 +3666,7 @@ function colabTimelineNeedDays(t0, now, baseDays) {
   for (const tier of COLAB_TL_DAYS_STEPS) {
     if (backDays <= tier) return tier;
   }
-  return 60;
+  return COLAB_TL_MAX_DAYS;
 }
 
 /** @param {any} p @param {number} now */
@@ -3586,12 +3674,30 @@ function colabTimelineSource(p, now) {
   const pid = p?.pool_id || "";
   const baseTl = colabTimelineBaseTl(p, now);
   const baseDays = colabTimelineBaseDays(baseTl);
-  const range = colabTimelineRange(p, baseTl, now);
-  const needDays = colabTimelineNeedDays(range.t0, range.now, baseDays);
+  const tlNow = tlNum(baseTl?.now) ?? now;
+  const mode = colabTimelineMode(pid);
+  const v = pid ? COLAB_TL_VIEW[pid] : null;
+  const hasView = !!(v && Number.isFinite(v.a) && Number.isFinite(v.b) && v.b > v.a);
   const st = pid ? COLAB_TL_HIST[pid] : null;
-  const useHist = !!(st?.data && needDays > baseDays && st.loadedDays > baseDays);
+  let roughNeedDays = baseDays;
+  if (hasView) {
+    roughNeedDays = colabTimelineNeedDays(tlNow + v.a, tlNow, baseDays);
+  } else if (mode === "all") {
+    roughNeedDays = COLAB_TL_MAX_DAYS;
+  } else if (mode === "week") {
+    roughNeedDays = colabTimelineNeedDays(tlNow + TL_WIN.week[0] * 3600, tlNow, baseDays);
+  }
+  const useHist = !!(st?.data && roughNeedDays > baseDays && st.loadedDays > baseDays);
   const tl = useHist ? st.data : baseTl;
-  return {tl, baseTl, baseDays, needDays, st, useHist, range};
+  const range = hasView
+    ? {t0: tlNow + v.a, t1: tlNow + v.b, custom: true, now: tlNow}
+    : {...colabTimelinePresetRange(tl, tlNow, mode, pid), custom: false, now: tlNow};
+  const needDays = hasView
+    ? roughNeedDays
+    : mode === "all"
+      ? COLAB_TL_MAX_DAYS
+      : Math.max(roughNeedDays, colabTimelineNeedDays(range.t0, tlNow, baseDays));
+  return {tl, baseTl, baseDays, needDays, st, useHist, range, mode};
 }
 
 /** @param {any} p @param {number} needDays @param {boolean} [force] */
@@ -3600,7 +3706,7 @@ function ensureColabTimeline(p, needDays, force = false) {
   if (!LIVE || !pid) return;
   const baseDays = colabTimelineBaseDays(p?.timeline);
   if (!force && needDays <= baseDays) return;
-  const tier = COLAB_TL_DAYS_STEPS.find(d => d >= needDays) || 60;
+  const tier = COLAB_TL_DAYS_STEPS.find(d => d >= needDays) || COLAB_TL_MAX_DAYS;
   const gen = D?.generated ?? null;
   const nowMs = Date.now();
   let st = COLAB_TL_HIST[pid];
@@ -3724,10 +3830,21 @@ function colabTimelineReqFrame(pid) {
   colabTimelineFlush(pid);
 }
 
+/** @param {string | null | undefined} pid @param {string | null | undefined} mode */
+function colabTimelineSetMode(pid, mode) {
+  if (!pid || !mode || !TL_WIN[mode]) return;
+  COLAB_TL_MODE[pid] = /** @type {"near" | "day" | "week" | "all"} */ (mode);
+  delete COLAB_TL_VIEW[pid];
+  if (mode === "near") delete COLAB_TL_FIT_W[pid];
+  colabTimelineFlush(pid);
+}
+
 /** @param {string | null | undefined} pid */
 function colabTimelineReset(pid) {
   if (!pid) return;
+  COLAB_TL_MODE[pid] = "near";
   delete COLAB_TL_VIEW[pid];
+  delete COLAB_TL_FIT_W[pid];
   colabTimelineFlush(pid);
 }
 
@@ -3772,6 +3889,16 @@ function colabTimelineBind() {
   document.addEventListener("click", e => {
     const target = /** @type {any} */ (e.target);
     if (!target?.closest) return;
+    const winBtn = target.closest("[data-colab-tl-win]");
+    if (winBtn) {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      const mode = winBtn.getAttribute?.("data-colab-tl-win") || winBtn.dataset?.colabTlWin;
+      const pid = winBtn.getAttribute?.("data-colab-tl-pid") || winBtn.dataset?.colabTlPid
+        || winBtn.closest?.("[data-colab-timeline]")?.getAttribute?.("data-colab-timeline");
+      colabTimelineSetMode(pid, mode);
+      return;
+    }
     const nowBtn = target.closest("[data-colab-tl-now]");
     if (nowBtn) {
       e.preventDefault?.();
@@ -3921,7 +4048,7 @@ function colabTimelineSvgHtml(p, tl, hostsById, now, targetW, range) {
   const lanesIn = Array.isArray(tl?.lanes) ? tl.lanes : [];
   const itemsIn = Array.isArray(tl?.items) ? tl.items : [];
   const tlNow = range?.now ?? (tlNum(tl?.now) ?? now);
-  const effRange = range || colabTimelineDefaultRange(tl, now);
+  const effRange = range || colabTimelineNearRange(tl, tlNow, p?.pool_id || "");
   const winStart = effRange.t0;
   const winEnd = effRange.t1 > effRange.t0 ? effRange.t1 : effRange.t0 + TL_MIN;
   const W = Math.max(COLAB_TL_MIN_W, Math.min(1200, Math.round(targetW || COLAB_TL_DEFAULT_W)));
@@ -4196,10 +4323,16 @@ function colabTimelineParts(p, hostsById, now, targetW) {
       : tl?.truncated
         ? `<span class="colab-tl-status sm mut" data-colab-tl-truncated="1">${esc(t("colab.tl_truncated"))}</span>`
         : "";
-  const ctrlHtml = src.range.custom
+  const segHtml = tlSegHtml(src.mode, src.range.custom, {
+    cls: "colab-tl-seg",
+    btnAttr: "data-colab-tl-win",
+    extraAttr: `data-colab-tl-pid="${esc(pid)}"`,
+    ariaLabel: t("colab.tl_win_aria"),
+  });
+  const ctrlHtml = (src.range.custom
     ? `<span class="sm mut nw hide-sm colab-tl-rng" data-colab-tl-rng="${esc(pid)}">${esc(ts(src.range.t0))} – ${esc(ts(src.range.t1))}</span>`
       + `<button type="button" class="btn mini-btn colab-tl-now-btn" data-colab-tl-now="${esc(pid)}">${esc(t("common.tl_back_now"))}</button>`
-    : "";
+    : "") + segHtml;
   const inlineEmpty = !rendered.empty && !rendered.hasTasks
     ? `<div class="tl-empty-note sm mut" data-colab-tl-empty="1">${esc(t("colab.tl_empty_hint"))}</div>`
     : "";
@@ -4234,7 +4367,7 @@ function colabTimelineResize() {
   }
 }
 
-/** 渲染 Colab 池内可拖动时间线（正常池卡片常驻展示，空池保留 24h 画布与空态提示）。
+/** 渲染 Colab 池内可拖动时间线（正常池卡片常驻展示，默认近景并支持 近景 / 24 小时 / 7 天 / 全部 分段切换，空池保留画布与空态提示）。
  * @param {any} p
  * @param {Map<string, any>} hostsById
  * @param {number} [now]
@@ -5954,7 +6087,12 @@ function colabPage(model = colabPageModel()) {
   const oauthAdminSec = colabDriveOauthAdminBar();
   let s = msg + invSec + oauthAdminSec;
   if (!realPools.length) {
-    if (COLAB_TL_LAST_PID) { delete COLAB_TL_VIEW[COLAB_TL_LAST_PID]; COLAB_TL_LAST_PID = null; }
+    if (COLAB_TL_LAST_PID) {
+      delete COLAB_TL_VIEW[COLAB_TL_LAST_PID];
+      delete COLAB_TL_MODE[COLAB_TL_LAST_PID];
+      delete COLAB_TL_FIT_W[COLAB_TL_LAST_PID];
+      COLAB_TL_LAST_PID = null;
+    }
     colabGrabClockStop();
     if (tab === "shared") return s + colabMultiPoolGhostCard(null, "empty");
     if (sharedByOthers.length) return s + colabMultiPoolGhostCard(shellPool, "mine");
@@ -5974,6 +6112,8 @@ function colabPage(model = colabPageModel()) {
   const cur = pickEntityItem(realPools, r.item, p => p.pool_id);
   if (COLAB_TL_LAST_PID && COLAB_TL_LAST_PID !== cur.pool_id) {
     delete COLAB_TL_VIEW[COLAB_TL_LAST_PID];
+    delete COLAB_TL_MODE[COLAB_TL_LAST_PID];
+    delete COLAB_TL_FIT_W[COLAB_TL_LAST_PID];
     if (COLAB_TL_DRAG?.pid === COLAB_TL_LAST_PID) colabTimelineEndDrag(false);
   }
   COLAB_TL_LAST_PID = cur.pool_id;
