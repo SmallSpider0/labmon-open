@@ -1521,7 +1521,7 @@ def _reconcile_pool_lease_sync(
                 card.pop("reconcile_reason", None)
                 _enter_releasing_in_tx(
                     pid, owner, sname, card, grab, now,
-                    reason=str(card.get("release_reason") or "任务完成，已停止"),
+                    reason=str(card.get("release_reason") or "任务完成，正在停止"),
                     events=events,
                 )
                 changed = True

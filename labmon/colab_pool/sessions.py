@@ -349,12 +349,12 @@ def _inspect_draining_in_tx(
         if check.prov_online:
             _enter_releasing_in_tx(
                 check.pid, check.owner, sname, card, check.grab, check.now,
-                reason=str(card.get("release_reason") or "任务完成，已停止"),
+                reason=str(card.get("release_reason") or "任务完成，正在停止"),
                 events=check.events,
             )
         changed = True
     elif not _awaiting_result(card, check.now) and ((dl_rel and check.now >= dl_rel) or (not ep_online and not card.get("sync_failed"))):
-        why_rel = str(card.get("release_reason") or "空闲已释放")
+        why_rel = str(card.get("release_reason") or "收尾释放")
         why_abn = f"{why_rel}（Agent 未确认排空或已离线，按异常释放强制停卡止损）"
         card["agent_drained"] = False
         card["abnormal_release"] = True
@@ -386,7 +386,7 @@ def _inspect_resetting_in_tx(
         if check.prov_online:
             _enter_releasing_in_tx(
                 check.pid, check.owner, sname, card, check.grab, check.now,
-                reason="重置超时，已停止",
+                reason="重置超时，正在停止",
                 events=check.events,
             )
         else:
@@ -464,7 +464,7 @@ def _inspect_held_card_in_tx(
         card.pop("reconcile_reason", None)
         _enter_releasing_in_tx(
             check.pid, check.owner, sname, card, check.grab, check.now,
-            reason="重置超时，已停止",
+            reason="重置超时，正在停止",
             events=check.events,
         )
         changed = True
@@ -512,7 +512,7 @@ def _inspect_launching_in_tx(
             )
         _enter_releasing_in_tx(
             check.pid, check.owner, sname, card, check.grab, check.now,
-            reason="启动超时，已停止",
+            reason="启动超时，正在停止",
             events=check.events,
         )
         changed = True
@@ -565,7 +565,7 @@ def _inspect_busy_or_idle_in_tx(
             assigned_at = float(card.get("assigned_at") or card.get("created_at") or 0)
             past_launch_grace = (check.now - assigned_at) >= GRAB_LAUNCH_GRACE_S if assigned_at else True
             if ep_rec.get("want_stop") or ep_st == "releasing":
-                reason = "已停止"
+                reason = "已请求停止"
             elif ep_st == "down" and not ep_rec.get("released"):
                 reason = "检测到已失联空卡仍在线烧 CU，自动停卡止损"
             elif tok_missing and past_launch_grace and st == "busy":
@@ -1038,7 +1038,7 @@ def _converge_allocated_session_in_tx(
 
     stop_op = _enter_releasing_in_tx(
         pid, owner, sname, card, grab, now,
-        reason="无待跑兼容任务或并发已满，自动安全释放",
+        reason="无待跑兼容任务或并发已满，正在自动释放",
         events=events,
     )
     if not stop_op:
@@ -1047,7 +1047,7 @@ def _converge_allocated_session_in_tx(
     task["done_at"] = ts
     task["updated_at"] = ts
     task["rev"] = int(task.get("rev") or 0) + 1
-    task["last_note"] = f"原任务已分配或池已满，多开的 {sname} 已自动释放"
+    task["last_note"] = f"原任务已分配或池已满，正在释放多开的 {sname}"
     return {"action": "released_late", "task_id": task["id"], "session_name": sname, "stop_op_id": stop_op}
 
 
