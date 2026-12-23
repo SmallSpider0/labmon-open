@@ -3102,14 +3102,63 @@ class UnnamedSessionsTest(MediumTest):
         self.assertEqual(self.live, [("?", "personal-b")])
         self.assertNotIn(name, self.daemon.state.managed_sessions())
 
+    def test_web_birth_from_complete_samples(self):
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
+        self.assertTrue(all(not item.get("born_at") for item in self.beats[-1][0]["sessions"]))
+        self.daemon.send_heartbeat(sessions=[], sessions_ok=False)
+        self.live.append(("?", "web-new"))
+        self.daemon.send_heartbeat()
+        beat = self.beats[-1][0]
+        born = beat["observed_at"]
+        self.assertEqual([s.get("born_at") for s in beat["sessions"]], [None, None, born])
+        self.daemon.send_heartbeat()
+        card = CLP.adopt_manual_session(self.pid, endpoint="web-new", who=self.owner, t=self.now)["card"]
+        self.assertEqual(card["born_at"], born)
+        self.assertEqual(self._launch_card()["card_deadline"], born + 84600)
+
+    def test_web_birth_preserves_source_and_ignores_stale_samples(self):
+        send = self.daemon.send_heartbeat
+        send(sessions=[])
+        web = dict(name="?", endpoint="web-test", accel="T4")
+        send(sessions=[web, web])
+        self.assertFalse(self.beats[-1][0]["sessions_complete"])
+        send(sessions=[web])
+        beat = self.beats[-1][0]
+        born = beat["observed_at"]
+        self.assertEqual(beat["sessions"][0]["born_at"], born)
+        send(sessions=[], sample_seq=beat["sample_seq"]-1, sample_id="late", observed_at=born-1)
+        send(sessions=[web])
+        self.assertEqual(self.beats[-1][0]["sessions"][0]["born_at"], born)
+        send(sessions=[dict(web, started_at=born-60)])
+        self.assertIsNone(self.beats[-1][0]["sessions"][0].get("born_at"))
+        send(sessions=[dict(web, born_at=born-60)])
+        self.assertEqual(self.beats[-1][0]["sessions"][0]["born_at"], born-60)
+        send(sessions=[])
+        self.assertNotIn(web["endpoint"], self.daemon._endpoint_births)
+        send(sessions=[web])
+        beat = self.beats[-1][0]
+        self.assertEqual(beat["sessions"][0]["born_at"], beat["observed_at"])
+
     def test_adopted_card_returns_to_pool_timeout_after_first_lease(self):
-        self.web_adopt()
+        web = self.web_adopt()
+        self.assertIsNone(web["born_at"])
         CLP.update_pool_config(self.pid, {"idle_release_s": 1200}, who=self.owner, t=self.now)
         self.assertEqual(self._launch_card()["idle_release_s"], 1200)
         CLP.update_pool_config(self.pid, {"idle_release_s": 180}, who=self.owner, t=self.now)
-        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "job | echo ok", self.owner, t=self.now)
-        CLP.colab_grab_tick(self.pid, t=self.now)
+        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "job | echo ok # est_min=1", self.owner, t=self.now)
+        view, = CLP.overview_pools_for_user(self.owner, snap={"generated": self.now, "hosts": []})
+        job, = view["waiting"]
+        item, = view["timeline"]["items"]
+        self.assertEqual(item["lane_id"], web["host_id"])
+        self.assertIsNone(view["timeline"]["lanes"][0]["card_deadline"])
+        self.assertEqual(job["est_slot_host_id"], web["host_id"])
+        self.assertIsNone(job.get("est_switch_ts"))
+        tick = CLP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]
+        self.assertFalse(tick.get("dispatched"))
         cmd, = _poll_and_sync_online(self.pid, self.now + 1)
+        self.assertEqual(cmd["payload"]["host_id"], web["host_id"])
+        self.assertEqual(cmd["payload"]["attach_by"], "endpoint")
         self.assertEqual(cmd["payload"]["idle_release_s"], 180)
         card = self._launch_card()
         self.assertEqual(card["state"], "busy")
