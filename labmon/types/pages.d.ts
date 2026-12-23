@@ -500,7 +500,7 @@ declare global {
   function diskTabsHtml(r?: any): string;
   function driveStorageForPool(pool: any): DriveStorageView | null;
   function driveTab(targetPoolId?: string): string;
-  function colabPoolDriveStrip(pool: any): string;
+  function colabDriveResRow(pool: any): string;
   function inkOn(hex: string): string;
   interface Window {
     uiVerSeen?: (version: string) => boolean;
