@@ -4033,9 +4033,9 @@ function colabTimelineSvgHtml(p, tl, hostsById, now, targetW, range) {
     const {lane, lid, tasks, lay, isVirt, hostObj, vIdx} = row;
     const y = ys[i], h = lay.h;
     const dispLabel = colabTimelineLaneLabel(lane, hostObj, vIdx);
-    const stCode = ["running", "idle", "planned"].includes(lane.state) ? lane.state : (isVirt ? "planned" : "idle");
+    const stCode = ["running", "idle", "planned", "ended"].includes(lane.state) ? lane.state : (isVirt ? "planned" : "ended");
     const stLbl = t(`colab.tl_lane_${stCode}`);
-    const dotCol = stCode === "running" ? "var(--accent)" : stCode === "idle" ? "var(--ok)" : "var(--muted)";
+    const isEnded = stCode === "ended";
     const accel = String(lane.accel || "").trim();
     const canDrill = !isVirt && !!lane.host_id && !!hostObj;
     const dl = tlNum(lane.card_deadline);
@@ -4052,18 +4052,22 @@ function colabTimelineSvgHtml(p, tl, hostsById, now, targetW, range) {
     const showStLbl = !xnarrow || !pillText || (17 + pillW + 5 + textW(stLbl) <= L - 4);
     const l1Y = y + h / 2 - 3.5;
     const l2Y = y + h / 2 + 10.5;
-    const laneInner = `<circle cx="9" cy="${l1Y - 3.2}" r="3" fill="${dotCol}"/>`
+    const dotHtml = isEnded
+      ? `<circle class="colab-tl-dot is-ended" cx="9" cy="${l1Y - 3.2}" r="2.8" fill="none" stroke="var(--muted)" stroke-width="1.2" opacity=".75"/>`
+      : `<circle class="colab-tl-dot" cx="9" cy="${l1Y - 3.2}" r="3" fill="${stCode === "running" ? "var(--accent)" : stCode === "idle" ? "var(--ok)" : "var(--muted)"}"/>`;
+    const laneInner = dotHtml
       + `<text class="colab-tl-row-nm" x="17" y="${l1Y}">${esc(nameFit)}</text>`
       + (pillText
         ? `<rect class="colab-tl-accel-bg" x="17" y="${l2Y - 9.5}" width="${pillW}" height="12.5" rx="3"/>`
           + `<text class="colab-tl-accel" x="${17 + pillW / 2}" y="${l2Y}">${esc(pillText)}</text>`
         : "")
       + (showStLbl ? `<text class="colab-tl-lstate" x="${pillText ? 17 + pillW + 5 : 17}" y="${l2Y}">${esc(stLbl)}</text>` : "");
+    const endCls = isEnded ? " is-ended" : "";
     if (canDrill) {
       const dh = DH.host(lane.host_id);
-      labs += `<a class="colab-tl-lane-link" href="${esc(dh)}" data-drw="${esc(dh)}" aria-label="${esc(t("colab.rack_open_host_aria", {label: dispLabel}))}" ${tip(laneTip)}>${laneInner}</a>`;
+      labs += `<a class="colab-tl-lane-link${endCls}" href="${esc(dh)}" data-drw="${esc(dh)}" data-tl-lane-state="${stCode}" aria-label="${esc(t("colab.rack_open_host_aria", {label: dispLabel}))}" ${tip(laneTip)}>${laneInner}</a>`;
     } else {
-      labs += `<g class="colab-tl-lane-lbl" data-colab-tl-lane="${esc(lid)}" ${tip(laneTip)}>${laneInner}</g>`;
+      labs += `<g class="colab-tl-lane-lbl${endCls}" data-colab-tl-lane="${esc(lid)}" data-tl-lane-state="${stCode}" ${tip(laneTip)}>${laneInner}</g>`;
     }
 
     // 轨道中线
