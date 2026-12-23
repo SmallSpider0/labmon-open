@@ -5032,12 +5032,12 @@ module.exports = function register(ctx) {
     ok(!hMine.includes("colab-racks-bar"), "不应再渲染独立占行的 .colab-racks-bar");
     const racksSumMine = hMine.match(/<details class="dfold pool-racks-fold colab-racks-fold" data-cfold="colab-racks:colab:boss"[^>]*><summary>([\s\S]*?)<\/summary>/);
     ok(!!racksSumMine, "colab:boss 应渲染 colab-racks-fold 折叠标题");
-    has(racksSumMine[1], "可收编 1 台", "有可收编会话时保留简短提示");
+    has(racksSumMine[1], "可收编 2 台", "有可收编会话时保留简短提示");
     ok(!racksSumMine[1].includes("在线 2 台") && !racksSumMine[1].includes("近期历史 2 台"), "有分段开关时左栏不重复拼在线/历史计数");
     has(racksSumMine[1], 'class="seg colab-racks-seg"');
     has(racksSumMine[1], 'data-cp-act="racks-tab" data-cpid="colab:boss" data-tab="live"');
     has(racksSumMine[1], 'data-cp-act="racks-tab" data-cpid="colab:boss" data-tab="history"');
-    has(racksSumMine[1], "在线 (3)");
+    has(racksSumMine[1], "在线 (4)");
     has(racksSumMine[1], "近期历史 (2)");
     ok(!hMine.includes('data-colab-ended="colab-boss-ended-ok"'), "默认在线标签下不渲染历史列表");
 
@@ -6503,7 +6503,7 @@ module.exports = function register(ctx) {
         provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
         provider_info: {online: true, reconciled: true, configured: true, guard_version: 1, sessions_complete: true, last_seen: now - 10},
         warm_cards_count: 1,
-        warm_cards: [{host_id: "colab-web-1", instance_id: "i-web-1", session_name: "?", adopted: true, attach_by: "endpoint", endpoint: "m-s-adopted-99aa88bb", accel: "T4", high_mem: false, state: "warm_idle"}],
+        warm_cards: [{host_id: "colab-web-1", instance_id: "i-web-1", session_name: "web-demo99aa88bb1122", adopted: true, attach_by: "endpoint", endpoint: "m-s-adopted-99aa88bb", accel: "T4", high_mem: false, state: "warm_idle"}],
         manual_sessions: structuredClone(manualMix),
         adoptable_sessions: [{name: "legacy-only-cli", accel: "T4", high_mem: false, host_id: "h-legacy"}],
         adoptable_sessions_count: 1,

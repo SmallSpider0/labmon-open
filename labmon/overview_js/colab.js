@@ -3111,7 +3111,10 @@ function colabRacksSec(p, liveEntries, now) {
     const wcSname = typeof wc?.session_name === "string" && wc.session_name.trim() && wc.session_name.trim() !== "?"
       ? wc.session_name.trim()
       : "";
-    const label = h?.label || wcSname || (wc?.attach_by === "endpoint" ? colabManualDisplay({source: "web", endpoint: wc?.endpoint || ""}).title : "") || hid;
+    const webLabel = wc?.attach_by === "endpoint"
+      ? colabManualDisplay({source: "web", endpoint: wc?.endpoint || ""}).title
+      : "";
+    const label = h?.label || webLabel || wcSname || hid;
     const reuseN = Number(wc?.reuse_count || h?.reuse_count || 0);
     const js = h ? jobsOf(h) : [];
     const shared = wc?.slots?.length > 1;
