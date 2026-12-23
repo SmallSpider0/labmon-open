@@ -70,23 +70,54 @@ function ocPack(hid, visOc) {
   return tlRowLayout(lk.n, OCC_OTHER_LAY);
 }
 // 计算时间线当前可见的主机及车道列表（drawTimeline 与 redraw 校验 FMENU 有效性共用唯一实现，#1162）
-function timelineShownHosts(t0, t1, {mode, showAll, foldDone}) {
+function ensureAwayAndExtraIdx(dc, mode) {
+  if (dc.awayLanesByHost && dc.extraHosts) return;
+  const hostSet = dc.hostById;
+  const extraSet = new Set();
+  const awayMap = new Map();
+  const addAway = (hid, l) => {
+    let arr = awayMap.get(hid);
+    if (!arr) awayMap.set(hid, arr = []);
+    arr.push(l);
+  };
+  for (const l of D.lanes || []) {
+    if (!l.pool && l.host && !hostSet.has(l.host)) extraSet.add(l.host);
+    const b = laneRowBuckets(l, mode, dc);
+    for (const hid of b.jobsByHost.keys()) {
+      if (hid && hid !== l.host) addAway(hid, l);
+    }
+    for (const hid of b.attByHost.keys()) {
+      if (hid && hid !== l.host && !(b.jobsByHost.get(hid)?.length)) addAway(hid, l);
+    }
+  }
+  for (const j of realJobsOf(D)) if (j.host && !hostSet.has(j.host)) extraSet.add(j.host);
+  for (const a of D.attempts || []) if (a.host && !hostSet.has(a.host)) extraSet.add(a.host);
+  dc.awayLanesByHost = awayMap;
+  dc.extraHosts = [...extraSet].map(id => hostOf(id, dc));
+}
+function timelineShownHosts(t0, t1, {mode, showAll, foldDone}, dcArg = null) {
   const win = (a, b) => a != null && b != null && b > t0 && a < t1;
   let hidden = 0;
   const hiddenDoneIds = new Set();
-  const extra = [...new Set([
+  if (dcArg) ensureAwayAndExtraIdx(dcArg, mode);
+  const extra = dcArg?.extraHosts || [...new Set([
     ...D.lanes.filter(l => !l.pool).map(l => l.host),
     ...realJobsOf(D).map(j => j.host),
     ...(D.attempts || []).map(j => j.host),
   ].filter(id => id && !D.hosts.some(h => h.id === id)))].map(hostOf);
+  const poolHasShared = dcArg
+    ? hid => (dcArg.lanesByHost.get(hid) || []).some(l => l.shared)
+    : hid => D.lanes.some(l => l.shared && l.host === hid);
   // 算力池伪主机那一组只放共享清单（#581、#671）；「按主机」视图下伪主机只保留未认领排队任务，已认领任务按 x.host 展开到对应物理机行（#732）
   // 已关闭的临时实例按规格归组画（EPH_GRP，#674），不各占一行
-  const allShown = [...D.hosts.filter(h => !ephemeralClosed(h) && (!h.pool || D.lanes.some(l => l.shared && l.host === h.id))), ...[...EPH_GRP.values()].map(g => g.host), ...extra].map(h => {
-    const lanes = h.eph_spec ? [EPH_GRP.get(h.id).lane] : D.lanes.filter(l => l.host === h.id && !l.missing && (!h.pool || l.shared)), ran = (l, hid) => rowAtt(l, hid).some(x => win(x.t0, x.t1));
+  const allShown = [...D.hosts.filter(h => !ephemeralClosed(h) && (!h.pool || poolHasShared(h.id))), ...[...EPH_GRP.values()].map(g => g.host), ...extra].map(h => {
+    const lanes = h.eph_spec ? [EPH_GRP.get(h.id).lane]
+      : (dcArg ? (dcArg.lanesByHost.get(h.id) || []) : D.lanes.filter(l => l.host === h.id)).filter(l => !l.missing && (!h.pool || l.shared));
+    const ran = (l, hid) => rowAtt(l, hid, mode, dcArg).some(x => win(x.t0, x.t1));
     const vis = [];
     for (const l of lanes) {
       if (mode === "host" && h.pool && splitByHost(l)) {
-        const rj = rowJobs(l, h.id), ra = rowAtt(l, h.id);
+        const rj = rowJobs(l, h.id, mode, dcArg), ra = rowAtt(l, h.id, mode, dcArg);
         if (!rj.length && !ra.length) continue;
         const inWin = rj.some(j => j.status === "queued" || win(jobT0(j), barT1(j))) || ran(l, h.id);
         if (showAll) vis.push(l);
@@ -95,17 +126,18 @@ function timelineShownHosts(t0, t1, {mode, showAll, foldDone}) {
         else hidden++;
         continue;
       }
-      const inWin = l.unfinished || rowJobs(l, h.id).some(j => win(jobT0(j), barT1(j))) || ran(l, h.id);
+      const inWin = l.unfinished || rowJobs(l, h.id, mode, dcArg).some(j => win(jobT0(j), barT1(j))) || ran(l, h.id);
       if (showAll) vis.push(l);
       else if (foldDone && l.done_lane) hiddenDoneIds.add(l.id);
       else if (tlLockFlag(`lane:${h.id}:${l.id}`, inWin)) vis.push(l);
       else hidden++;
     }
     // 清单已搬到别的主机、这台还在跑完手上那一格（#100），或「按主机」视图下物理机认领的共享清单任务（#732）：挂在这台物理机下面
-    const left = D.lanes.filter(l => l.host !== h.id && (rowJobs(l, h.id).length || rowAtt(l, h.id).length));
+    const left = dcArg ? (dcArg.awayLanesByHost.get(h.id) || [])
+      : D.lanes.filter(l => l.host !== h.id && (rowJobs(l, h.id, mode).length || rowAtt(l, h.id, mode).length));
     const away = [];
     for (const l of left) {
-      const rj = rowJobs(l, h.id), hasRun = rj.some(j => j.status === "running");
+      const rj = rowJobs(l, h.id, mode, dcArg), hasRun = rj.some(j => j.status === "running");
       if (showAll) away.push(l);
       else if (foldDone && l.done_lane && !hasRun) hiddenDoneIds.add(l.id);
       else if (tlLockFlag(`away:${h.id}:${l.id}`, hasRun || rj.some(j => win(jobT0(j), barT1(j))) || ran(l, h.id))) away.push(l);
@@ -122,25 +154,25 @@ function drawTimeline() {
   tlBind(box); tlFrame();
   const dc = ensurePgDataCache();
   const edges = dc.edges;
-  DEPH.ch = depChain(DEPH.id, edges); box.classList.toggle("dh", !!DEPH.ch);     // 悬停着的那格的上下游：重画时照样高亮（laneRow、depLines 读 DEPH.ch）
+  DEPH.ch = depChain(DEPH.id, edges, dc); box.classList.toggle("dh", !!DEPH.ch);     // 悬停着的那格的上下游：重画时照样高亮（laneRow、depLines 读 DEPH.ch）
   const depShow = LS.get("tldep", true);
   box.classList.toggle("nodep", !depShow);
   const B = tlBuf(), {t0, t1} = B, win = (a, b) => a != null && b != null && b > t0 && a < t1;     // B.bt0、B.bt1：这一帧画的范围（拖着平移时左右多画，#650）
   const hasShared = D.lanes.some(splitByHost), mode = tlMode();
   const showAll = LS.get("tlall", false), rows = [], used = new Set(), usedOcc = new Set();
   const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;   // 有未完成车道或已跑完超过 6 条时默认折起已跑完的无编号车道（#164）
-  const {allShown, hidden, hiddenDoneIds} = timelineShownHosts(t0, t1, {mode, showAll, foldDone});
+  const {allShown, hidden, hiddenDoneIds} = timelineShownHosts(t0, t1, {mode, showAll, foldDone}, dc);
   // 主机数 ≥ 3 台时提供轻量主机筛选（3–5 台直接内联胶囊，≥ 6 台切自绘单选弹出面板，#259、#1162）
   const hostFilterOn = allShown.length >= 3;
   if (FMENU === "tlhost" && allShown.length <= 5) clearStaleFilterMenu();
-  const hostRunning = ([, vis]) => vis.some(l => rowJobs(l, l.away || l.host).some(j => j.status === "running"));
+  const hostRunning = ([, vis]) => vis.some(l => rowJobs(l, l.away || l.host, mode, dc).some(j => j.status === "running"));
   let hf = hostFilterOn ? LS.get("tlhost", "all") : "all";
   if (hf.startsWith("h:") && !allShown.some(([h]) => h.id === hf.slice(2))) hf = "all";
   const shown = !hostFilterOn || hf === "all" ? allShown
     : hf === "run" ? allShown.filter(hostRunning)
     : allShown.filter(([h]) => h.id === hf.slice(2));
   // 车道名右边用计划项配色的圆点标出这段时间里它跑的计划项：图上不止一个计划项时才画（只有一个时标题旁已列出）
-  const gsOf = l => laneGroups(rowJobs(l, l.away || l.host).filter(j => win(jobT0(j), barT1(j))));
+  const gsOf = l => laneGroups(rowJobs(l, l.away || l.host, mode, dc).filter(j => win(jobT0(j), barT1(j))));
   const multi = tlLockFlag("multi", new Set(shown.flatMap(([, vis]) => vis.flatMap(gsOf))).size > 1);
   const pks = new Map(), runIdx = dc.runEtaIdx;
   // 每台主机一组：表头一行（主机名、利用率、事件），同机别的项目占了卡时一行，下面是这台的车道
@@ -163,7 +195,7 @@ function drawTimeline() {
       rows.push({key: `occ:${h.id}`, h: ocLay.h, draw: (y, hh, c) => othersRow(h, bufOc, ocLay, y, hh, c), lab: (y, hh, c) => othersLab(h, visOc, allOc, y, hh, c)});
     }
     vis.forEach(l => {
-      const js = rowJobs(l, l.away || l.host, mode), pk = parPack(l, js, dc);
+      const js = rowJobs(l, l.away || l.host, mode, dc), pk = parPack(l, js, dc);
       pks.set(l, pk);
       rows.push({key: `lane:${l.away || l.host}:${l.id}`, h: pk.h,
         measure: (y, hh, c, visible) => laneMeasure(l, js, pk, y, hh, c, used, visible, dc),
@@ -262,10 +294,16 @@ const JTAP = {id: null, t: 0};          // 触屏点任务条：第一次高亮�
 const depEdges = (d = D) => realJobsOf(d).flatMap(j => (j.deps || []).filter(([p]) => p === d.id).map(([, n]) => [n, j.id]));
 const depNext = es => { const m = new Map(); for (const [a, b] of es) (m.get(a) || m.set(a, []).get(a)).push(b); return m; };
 // 一格的整条上下游（只沿依赖，车道顺序不算）：它自己、祖先与子孙；没有上下游的给 null（不淡出别的）
-function depChain(id, edges) {
+function depChain(id, edges, dcArg = null) {
   if (!id) return null;
-  const es = edges || depEdges(), out = new Set([id]);
-  for (const g of [depNext(es.map(([a, b]) => [b, a])), depNext(es)]) {
+  const dc = dcArg || (PG_DATA_CACHE && PG_DATA_CACHE.dRef === D && PG_DATA_CACHE.evRef === EV ? PG_DATA_CACHE : null);
+  const useCache = !!(dc && (!edges || edges === dc.edges) && dc.depFwd && dc.depRev);
+  const fwd = useCache ? dc.depFwd : null;
+  const rev = useCache ? dc.depRev : null;
+  const es = useCache ? null : (edges || depEdges());
+  const graphs = useCache ? [rev, fwd] : [depNext(es.map(([a, b]) => [b, a])), depNext(es)];
+  const out = new Set([id]);
+  for (const g of graphs) {
     const st = [id];
     while (st.length) for (const x of g.get(st.pop()) || []) if (!out.has(x)) { out.add(x); st.push(x); }
   }
@@ -277,6 +315,70 @@ function depVia(g, a, b) {
   const st = (g.get(a) || []).filter(x => x !== b), seen = new Set(st);
   while (st.length) { const x = st.pop(); if (x === b) return true; for (const y of g.get(x) || []) if (!seen.has(y)) { seen.add(y); st.push(y); } }
   return false;
+}
+function buildDepAdj(edges, idToIdx) {
+  const adj = Array.from({length: idToIdx.size}, () => []);
+  for (let i = 0; i < edges.length; i++) {
+    const ia = idToIdx.get(edges[i][0]), ib = idToIdx.get(edges[i][1]);
+    if (ia != null && ib != null) adj[ia].push(ib);
+  }
+  return adj;
+}
+function depViaFast(adj, seen, stamp, ia, ib) {
+  const src = adj[ia];
+  if (!src.length) return false;
+  const st = [];
+  for (let i = 0; i < src.length; i++) {
+    const x = src[i];
+    if (x !== ib && seen[x] !== stamp) { seen[x] = stamp; st.push(x); }
+  }
+  while (st.length) {
+    const x = st.pop();
+    if (x === ib) return true;
+    const nx = adj[x];
+    for (let i = 0; i < nx.length; i++) {
+      const y = nx[i];
+      if (seen[y] !== stamp) { seen[y] = stamp; st.push(y); }
+    }
+  }
+  return false;
+}
+// 预处理每条子轨向右最近 3 个不同 barKey 的下标，使任意区间是否存在第三方 barKey 的查询降为 O(log N)
+function buildTrackMidIndex(xs, P) {
+  xs.sort((u, v) => u[0] - v[0]);
+  const n = xs.length;
+  const xArr = new Array(n), bkArr = new Array(n);
+  for (let i = 0; i < n; i++) {
+    xArr[i] = xs[i][0];
+    bkArr[i] = P[xs[i][1]].barKey;
+  }
+  const d1 = new Int32Array(n), d2 = new Int32Array(n), d3 = new Int32Array(n);
+  let p1 = n, p2 = n, p3 = n;
+  for (let i = n - 1; i >= 0; i--) {
+    const bk = bkArr[i];
+    if (p1 === n || bk === bkArr[p1]) {
+      p1 = i;
+    } else if (p2 !== n && bk === bkArr[p2]) {
+      p2 = p1;
+      p1 = i;
+    } else {
+      p3 = p2;
+      p2 = p1;
+      p1 = i;
+    }
+    d1[i] = p1; d2[i] = p2; d3[i] = p3;
+  }
+  return {xs, xArr, bkArr, d1, d2, d3, n};
+}
+function hasMidBar(ti, x0, x1, kA, kB) {
+  if (!ti) return false;
+  const lo = ubNum(ti.xArr, x0 + 1e-3);
+  if (lo >= ti.n || ti.xArr[lo] >= x1 - 1e-3) return false;
+  const hi = lbNum(ti.xArr, x1 - 1e-3);
+  const c1 = ti.d1[lo], c2 = ti.d2[lo], c3 = ti.d3[lo];
+  return (c1 < hi && ti.bkArr[c1] !== kA && ti.bkArr[c1] !== kB)
+    || (c2 < hi && ti.bkArr[c2] !== kA && ti.bkArr[c2] !== kB)
+    || (c3 < hi && ti.bkArr[c3] !== kA && ti.bkArr[c3] !== kB);
 }
 // 一条依赖折线的顶点与末端方向（depRoute 画线与 depAvoid 避让共用）。mid：同一子轨、中间隔着别的格（#1624）
 function depPts(A, B, mid) {
@@ -305,24 +407,37 @@ function depLines(c, band, edges) {
     && !key.has(a + "\n" + b) && key.add(a + "\n" + b));
   if (!E.length) return "";
   if (E.some(([a, b]) => P[a].vis && P[b].vis)) c.seen.add("dep");
-  const rows = {};
+  const rows = Object.create(null);
+  const idToIdx = new Map();
+  let nextIdx = 0;
   for (const [id, p] of Object.entries(P)) {
     const rk = `${p.r}\0${p.track ?? 0}`;
     (rows[rk] ||= []).push([p.x0, id]);
+    idToIdx.set(id, nextIdx++);
   }
-  const lane = Object.values(rows).flatMap(xs => xs.sort((u, v) => u[0] - v[0]).slice(1).map((x, i) => [xs[i][1], x[1]]));     // 车道顺序：同一子轨相邻的两格
-  const gE = depNext(E), gEL = depNext([...E, ...lane]);
+  const trackIdx = new Map(), lane = [];
+  for (const [rk, xs] of Object.entries(rows)) {
+    const ti = buildTrackMidIndex(xs, P);
+    trackIdx.set(rk, ti);
+    for (let i = 1; i < ti.n; i++) lane.push([xs[i - 1][1], xs[i][1]]);     // 车道顺序：同一子轨相邻的两格
+  }
+  const adjE = buildDepAdj(E, idToIdx);
+  const adjEL = buildDepAdj([...E, ...lane], idToIdx);
+  const seen = new Uint32Array(idToIdx.size);
+  let stamp = 0;
   let s = "";
   for (const [a, b] of E) {
     const A = P[a], B = P[b];
     const sameTrack = A.r === B.r && (A.track ?? 0) === (B.track ?? 0);
     const rk = `${A.r}\0${A.track ?? 0}`;
-    const mid = sameTrack && rows[rk].some(([x, id]) => id !== a && id !== b && P[id].barKey !== A.barKey && P[id].barKey !== B.barKey && x > A.x0 + 1e-3 && x < B.x0 - 1e-3);      // 同一子轨、中间隔着别的格：走这一子轨下沿缝隙
+    const mid = sameTrack && hasMidBar(trackIdx.get(rk), A.x0, B.x0, A.barKey, B.barKey);      // 同一子轨、中间隔着别的格：走这一子轨下沿缝隙
     const route = depPts(A, B, mid);
     // 折线从 A 中心高度出发，箭头停在 B 边缘。两端中心、行缝及箭头都在带外同侧才跳过。
     if (band && ((B.y < band[0] && route.pts.every(([, y]) => y + 4 < band[0]))
       || (B.y > band[1] && route.pts.every(([, y]) => y - 4 > band[1])))) continue;
-    const t = depVia(gE, a, b), k = !sameTrack && !depVia(gEL, a, b);
+    const ia = idToIdx.get(a), ib = idToIdx.get(b);
+    const t = depViaFast(adjE, seen, ++stamp, ia, ib);
+    const k = !sameTrack && !depViaFast(adjEL, seen, ++stamp, ia, ib);
     const [d, ar] = depRoute(A, B, route);
     DEPH.edges.push({a, b, t, pts: route.pts});
     s += `<g class="dl${k ? " k" : ""}${t ? " t" : ""}${depOn(DEPH.ch, a, b, t) ? " on" : ""}" data-a="${esc(a)}" data-b="${esc(b)}"><path d="${d}"/><path class="ar" d="${ar}"/></g>`;
@@ -578,7 +693,7 @@ function afterStaleTip(stale, startTs) {
 // 车道的行名（左栏）与右边距里的「⏸ 已暂停」「→ 窗口外的结束时刻」：按看得见的窗口算，不随平移动
 function laneLab(l, gs, y, h, c, pk, dcArg = null) {
   let s = "";
-  const js = rowJobs(l, l.away || l.host);
+  const js = rowJobs(l, l.away || l.host, tlMode(), dcArg);
   pk ||= parPack(l, js, dcArg);
   const runHosts = l.shared && !l.away && !isSharedWait(l) ? sharedRunHosts(l) : [];
   const laneWhy = !l.done_lane && Array.isArray(l.eta_reasons) && l.eta_reasons.length ? l.eta_reasons.map(etaReasonText).filter(Boolean).join(t("member.page_semi_sep")) : "";
@@ -660,9 +775,10 @@ function laneMeasure(l, js, pk, y, h, c, used, visible, dcArg = null) {
 function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx, dcArg = null) {
   let s = "";
   const dc = dcArg || ensurePgDataCache();
-  // 空档只消费 buildGapVisualPlan 产出的纯数据计划，不在 SVG 绘制阶段做归因推理（#1625）
-  for (const g of l.away || l.eph_spec || isSharedWait(l) ? [] : laneGaps(l, js, hb, dc)) {     // 已关闭实例的归组车道、物理机共享认领行与待认领行不画车道空档
+  // 空档先按视口裁剪，仅对进入 [c.t0, c.t1] 的历史空档执行二分事件解释，且只消费 buildGapVisualPlan 产出的纯数据计划（#1625）
+  for (const g of l.away || l.eph_spec || isSharedWait(l) ? [] : laneGaps(l, js, hb, dc, c)) {     // 已关闭实例的归组车道、物理机共享认领行与待认领行不画车道空档
     if (!c.win(g.a, g.b)) continue;
+    ensureGapExplained(l, g, hb, null, dc);
     const xa = c.cl(g.a), xb = c.cl(g.b), gw = xb - xa;
     if (c.vwin(g.a, g.b)) c.seen.add("gap");
     const plan = dc.gapPlans.get(g) || buildGapVisualPlan(g);
@@ -748,7 +864,7 @@ function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx, dcArg = null) {
     }));
   }
   // 失败的尝试（后来重跑成功的也留着）：车道底部细红条＋圆标，横向相距不到 14px 的合成一个标
-  const fa = rowAtt(l, l.away || l.host).filter(x => c.win(x.t0, x.t1)).sort((a, b) => a.t0 - b.t0), cs = [];
+  const fa = rowAtt(l, l.away || l.host, tlMode(), dc).filter(x => c.win(x.t0, x.t1)).sort((a, b) => a.t0 - b.t0), cs = [];
   for (const x of fa) {
     const xa = c.cl(x.t0);
     s += `<rect x="${xa}" y="${y + h - 4}" width="${Math.max(2.5, c.cl(x.t1) - xa)}" height="3" rx="1" fill="var(--bad)"/>`;

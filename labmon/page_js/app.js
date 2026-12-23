@@ -1,6 +1,8 @@
 function setData(d) {
   const prevId = D?.id || "";
   const switched = !!(d?.id && prevId && d.id !== prevId);
+  const nextKey = pgDataStructKey(d);
+  const sameContent = !switched && !!D && !!d && !!nextKey && nextKey === PG_DATA_STRUCT_KEY;
   if (switched) {
     resetResState(d.id);
     resetJobsNetState(d.id);
@@ -11,7 +13,23 @@ function setData(d) {
     JDET_NET.projectId = d.id;
     TL_FULL_HIST.projectId = d.id;
   }
-  D = d; NOW = d.generated; GROUPS = Object.fromEntries((d.groups || []).map(g => [g.id, g])); indexJobs(d);
+  D = d; NOW = d.generated;
+  if (sameContent) {
+    // 仅心跳字段变化（content_rev 与结构指纹均未变）：复用 GROUPS、任务/尝试/结束时间索引与历史曲线索引
+    const dJobs = d.jobs || [];
+    const useTlMerge = !!(d.lite && LIVE && TL_FULL_HIST.projectId === d.id && TL_FULL_HIST.jobs.length && TL_JOBS_CACHE.out);
+    if (useTlMerge) {
+      TL_JOBS_CACHE.d = d; TL_JOBS_CACHE.jobs = dJobs; TL_JOBS_CACHE.len = dJobs.length;
+    }
+    const merged = useTlMerge ? TL_JOBS_CACHE.out : dJobs;
+    REAL_JOBS_D = d; REAL_JOBS_ARR = merged; REAL_JOBS_LEN = merged.length;
+    GROUP_FIN_D = d; GROUP_FIN_JOBS = merged; GROUP_FIN_LEN = merged.length;
+    return;
+  }
+  PG_DATA_STRUCT_KEY = nextKey;
+  PG_DATA_VER += 1;
+  rebuildGroups(d);
+  indexJobs(d);
   if (switched || !d?.lite || !RES_STATE.loaded) rebuildHist(d);
 }
 let lastDraw = Date.now(), lastPollOk = Date.now();
@@ -29,7 +47,7 @@ function applyPageLang(pref, resolved) {
   if (typeof themeSyncUi === "function") themeSyncUi();
   syncPageTitle();
   if (typeof helpTipClose === "function") helpTipClose();
-  sections.clear();
+  clearSections();
   rerender();
 }
 function flushPendingSync(msg = {}) {
@@ -93,6 +111,9 @@ function destroyPageFrame(reason = "evict") {
   resetTlFullHist("");
   PG_DATA_CACHE = null;
   PG_VP_CACHE = {key: "", rows: new Map()};
+  EV_SOLO_CACHE = null;
+  PG_DATA_VER = 0;
+  PG_DATA_STRUCT_KEY = "";
   HIST_MAP.clear();
   JOBS_BY_LANE.clear();
   ATT_BY_LANE.clear();
@@ -100,7 +121,7 @@ function destroyPageFrame(reason = "evict") {
   GROUP_FIN_MAP.clear();
   REAL_JOBS = []; REAL_JOBS_D = null; REAL_JOBS_ARR = null; REAL_JOBS_LEN = -1;
   EV = {events: {}, occ: {}, colors: {}, person_colors: {}};
-  sections.clear();
+  clearSections();
   for (const k of Object.keys(CH)) delete CH[k];
   TLH = {};
   DEPH.id = DEPH.ch = DEPH.pos = DEPH.edges = null;
@@ -224,6 +245,7 @@ function onEventsLoaded(changed) {
   drawTimeline();
   // 若已展开的任务明细依赖的在跑 occ ETA 发生变化，同步更新「推演待更新」等文案
   if (document.getElementById("jdet-body") && runOccSig(EV) !== JDET_OCC_SIG) {
+    invalidateSectionName("jobs");
     if (TL.d || editing("jdet-body") || FMENU === "gfilt") PENDING = true;
     else patchJobDetails();
   }
@@ -256,11 +278,20 @@ async function poll(signal) {
     if (res.notModified) {
       unchanged = true;
     } else {
-      const prevSig = SNAP_SIG || (D ? JSON.stringify(D) : "");
-      const nextSig = JSON.stringify(res.body);
-      bodyChanged = nextSig !== prevSig;
-      SNAP_SIG = nextSig;
-      if (bodyChanged) setData(res.body);
+      const nextBody = res.body;
+      const nextStruct = pgDataStructKey(nextBody);
+      if (nextStruct && D && nextStruct === PG_DATA_STRUCT_KEY) {
+        const spanEnd = d => { const sp = d?.spans; return sp?.length ? sp[sp.length - 1]?.[1] : null; };
+        bodyChanged = nextBody.generated !== D.generated || spanEnd(nextBody) !== spanEnd(D);
+        SNAP_SIG = "";
+        if (bodyChanged) setData(nextBody);
+      } else {
+        const prevSig = SNAP_SIG || (D ? JSON.stringify(D) : "");
+        const nextSig = JSON.stringify(nextBody);
+        bodyChanged = nextSig !== prevSig;
+        SNAP_SIG = nextSig;
+        if (bodyChanged) setData(nextBody);
+      }
     }
   } catch (e) {
     if (FRAME_DESTROYED || signal?.aborted || FRAME_AC?.signal?.aborted || seq < SNAP_APPLIED) return;
@@ -312,13 +343,13 @@ function onPageLangChange(pref, eff) {
   }
   syncPageTitle();
   if (typeof helpTipClose === "function") helpTipClose();
-  sections.clear();
+  clearSections();
   rerender();
 }
 window.langSyncFromParent = (pref, resolved) => {
   window.projectFrame({type: "sync", lang: {pref, eff: resolved}});
 };
-announceBind(() => { if (!FRAME_DESTROYED) rerender(); });
+announceBind(() => { if (!FRAME_DESTROYED) { invalidateSectionName("ann"); rerender(); } });
 langBind((pref, eff) => onPageLangChange(pref, eff));
 function first() { syncPageTitle(); render(); window.scrollTo(0, SS.get("scroll", 0)); tellTop(); }
 if (LIVE) { first(); POLL_CTL = visPoll(poll, 15000, frameVisible); loadEvents().then(onEventsLoaded); if (D?.lite && SS.get("jobsOpen", false)) loadJobsPage(); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线

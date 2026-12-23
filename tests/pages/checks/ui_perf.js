@@ -60,10 +60,16 @@ function checkBand(ctx) {
 function sectionDom(C, el) {
   const app = el(C, "app"), box = el(C, "tlbox"), writes = [];
   const make = C.document.createElement;
+  if (!Object.getOwnPropertyDescriptor(app, "firstChild")) {
+    Object.defineProperty(app, "firstChild", {get: () => app.children[0] || null, configurable: true});
+  }
   app.insertBefore = (node, ref) => {
-    app.children.splice(ref ? app.children.indexOf(ref) : app.children.length, 0, node);
+    const oldIdx = app.children.indexOf(node);
+    if (oldIdx >= 0) app.children.splice(oldIdx, 1);
+    const refIdx = ref ? app.children.indexOf(ref) : -1;
+    app.children.splice(refIdx >= 0 ? refIdx : app.children.length, 0, node);
     node.parentElement = app;
-    Object.defineProperty(node, "nextSibling", {get: () => app.children[app.children.indexOf(node) + 1]});
+    Object.defineProperty(node, "nextSibling", {get: () => app.children[app.children.indexOf(node) + 1] || null, configurable: true});
   };
   C.document.createElement = tag => tag !== "template" ? make(tag) : {
     set innerHTML(html) {
@@ -385,6 +391,188 @@ function checkDragFlush1664(ctx) {
   });
 }
 
+function checkGapEventIndexing1722(ctx) {
+  const {t, ok, PJ, NOW, H, mkCtx, pgSrc, run} = ctx;
+  t("timeline", "#1722 P2-04 密集空档先按视口裁剪再二分查事件、超长 wait 闭区间命中且同轨 mid 索引与暴力扫描等价", () => {
+    const baseT = Math.floor(NOW / 60) * 60;
+    const host = {...PJ.hosts[0], id: "srv-p2", label: "合成机 P2"};
+    const lane = {id: "lp2", label: "密集车道", host: host.id, root: "/r", queue: "q", managed: true, total: 200, done: 200, unfinished: 0};
+    const jobs = Array.from({length: 200}, (_, i) => {
+      const start = baseT - (200 - i) * 1500;
+      return {id: "gj" + i, lane: lane.id, group: PJ.groups[0].id, status: "done", start_ts: start, end_ts: start + 300, dur_min: 5, est_min: 5};
+    });
+    const events = [];
+    for (let i = 0; i < 1500; i++) {
+      const et = baseT - 300000 + i * 200;
+      if (i % 15 === 0) events.push({t: et, kind: "qend", root: "/r", queue: "q", msg: "队列结束"});
+      else events.push({t: et, kind: "wait", root: "/r", queue: "q", name: "gj" + (i % 200), why: "资源不足", dt: [0, 60]});
+    }
+    // 放入一条超长聚合桶 wait 事件，其最左命中时刻 t - maxDt 恰落在目标空档的右端点 lo 上（测试闭区间）
+    const targetGapStart = jobs[80].end_ts, targetGapEnd = jobs[81].start_ts;
+    const longEvtT = targetGapEnd + 7200;
+    events.push({t: longEvtT, kind: "wait", root: "/r", queue: "q", name: "gj81", why: "超长等待闭区间", dt: [7200]});
+    events.push({t: targetGapStart + 100, kind: "override", act: "add", okind: "drain", msg: "排空"});
+    events.push({t: targetGapStart + 500, kind: "override", act: "del", okind: "drain", msg: "恢复"});
+    const snap = {...PJ, generated: baseT, hosts: [host], lanes: [lane], jobs, attempts: [], markers: [], spans: [[baseT - 320000, baseT]]};
+    const evData = {events: {[host.id]: events.reverse()}, occ: {}, colors: {}, person_colors: {}};
+    const C = mkCtx(pgSrc, snap, {filename: "page.js"});
+    C.EV_D = evData;
+    const r = run(C, `(() => {
+      EV = EV_D;
+      pgResetPerfStats();
+      TL.v = {a: ${-4 * H}, b: ${H}};
+      drawTimeline();
+      const s1 = pgGetPerfStats();
+      const dc = PG_DATA_CACHE;
+      const allGaps = [...dc.gapsByLane.values()].flat();
+      const explained1 = allGaps.filter(g => g._explained).length;
+      const unexp1 = allGaps.filter(g => !g._explained && g.why.length === 0).length;
+
+      // 拖动到覆盖 jobs[80]..jobs[81] 的历史窗口：不重建 EV 索引，且补算新进入视口的空档（含超长 wait 闭区间端点与 drain）
+      const shiftA = ${jobs[78].start_ts - baseT};
+      const shiftB = ${jobs[85].end_ts - baseT};
+      TL.v = {a: shiftA, b: shiftB};
+      drawTimeline();
+      const s2 = pgGetPerfStats();
+      const target = allGaps.find(g => g.a === ${targetGapStart} && g.b === ${targetGapEnd});
+      const hitLong = !!target?.why?.some(w => String(w.text || "").includes("超长等待闭区间"));
+      const hitDrain = !!target?.why?.some(w => w.k === "drain");
+
+      // 同轨 mid 邻位二分 + 三元游标索引与暴力线性扫描 100% 等价验证
+      const seq = [
+        [0, "A"], [10, "A"], [20, "B"], [30, "B"], [40, "A"], [50, "C"],
+        [60, "B"], [70, "C"], [80, "D"], [80.0005, "E"], [90, "A"],
+      ];
+      const P = {};
+      const xs = seq.map(([x0, bk], idx) => { const id = "t" + idx; P[id] = {x0, barKey: bk}; return [x0, id]; });
+      const ti = buildTrackMidIndex(xs.slice(), P);
+      let midMismatch = 0;
+      for (let i = 0; i < seq.length; i++) {
+        for (let j = i + 1; j < seq.length; j++) {
+          const idA = "t" + i, idB = "t" + j;
+          const A = P[idA], B = P[idB];
+          const ref = xs.some(([x, id]) => id !== idA && id !== idB && P[id].barKey !== A.barKey && P[id].barKey !== B.barKey && x > A.x0 + 1e-3 && x < B.x0 - 1e-3);
+          const got = hasMidBar(ti, A.x0, B.x0, A.barKey, B.barKey);
+          if (ref !== got) midMismatch++;
+        }
+      }
+      // depChain 复用预建 depFwd/depRev 与无缓存结果完全一致
+      const testEdges = [["a", "b"], ["b", "c"], ["x", "b"], ["c", "d"]];
+      const chCached = [...(depChain("b", testEdges, {edges: testEdges, depFwd: depNext(testEdges), depRev: depNext(testEdges.map(([u, v]) => [v, u]))}) || [])].sort();
+      const chRaw = [...(depChain("b", testEdges, null) || [])].sort();
+      return {
+        totalGaps: allGaps.length, explained1, unexp1,
+        evIdx1: s1.evIndexBuilds, evIdx2: s2.evIndexBuilds,
+        visits1: s1.evGapVisits, visits2: s2.evGapVisits,
+        scans1: s1.evGapScans,
+        hitLong, hitDrain,
+        midMismatch,
+        chainEq: JSON.stringify(chCached) === JSON.stringify(chRaw) && chCached.length === 5,
+      };
+    })()`);
+    ok(r.totalGaps === 199, `应生成 199 个历史空档：${JSON.stringify(r)}`);
+    ok(r.evIdx1 === 1 && r.evIdx2 === 1, `EV 索引只应构建 1 次且拖动不重排：${JSON.stringify(r)}`);
+    ok(r.explained1 > 0 && r.explained1 < 40 && r.unexp1 > 150, `视口外空档应跳过事件解释：${JSON.stringify(r)}`);
+    ok(r.visits1 < 500 && r.visits2 < 5000, `空档事件扫描必须为局部二分而非平方级（199×1500=298500）：${JSON.stringify(r)}`);
+    ok(r.hitLong && r.hitDrain, `拖入历史窗口后应补算 drain 与超长 wait 闭区间端点事件：${JSON.stringify(r)}`);
+    ok(r.midMismatch === 0 && r.chainEq, `同轨 mid 二分索引与 depChain 缓存必须 100% 等价：${JSON.stringify(r)}`);
+  });
+}
+
+function checkPreComputeInvalidation1722(ctx) {
+  const {ta, ok, PJ, NOW, mkCtx, pgSrc, run, el} = ctx;
+  ta("project", "#1722 P2-05 心跳仅推进 generated（content_rev 未变）时零重算，交互/EV/修订号/语言变更精准失效", async () => {
+    const baseT = Math.floor(NOW / 60) * 60;
+    const snap = largeProject({...PJ, generated: baseT});
+    snap.hosts.push({...snap.hosts[0], id: "node-extra", label: "新节点"});
+    snap.revisions = {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"};
+    snap.content_rev = "c1";
+    snap.spans = [[baseT - 7200, baseT]];
+    const C = mkCtx(pgSrc, snap, {filename: "page.js"});
+    sectionDom(C, el);
+    el(C, "jdet-body");
+    run(C, 'MORPH_OK = true; SS.set("jobsOpen", true); SS.set("resOpen", true); TL.v = {a: -4800, b: 4800}; render();');
+    const rHb = run(C, `(() => {
+      pgResetPerfStats();
+      for (let i = 1; i <= 3; i++) {
+        setData({...D, generated: ${baseT} + i * 10, spans: [[${baseT - 7200}, ${baseT} + i * 10]]});
+        render();
+      }
+      const st = pgGetPerfStats();
+      const chOk = Object.keys(CH).some(id => id.startsWith("chres"));
+      return {now: NOW, st, chOk};
+    })()`);
+    ok(rHb.now === baseT + 30 && rHb.chOk, `心跳应推进 NOW 并保留缓存分区的资源曲线 CH 注册：${JSON.stringify(rHb)}`);
+    ok(rHb.st.jobIndexBuilds === 0 && rHb.st.groupsBuilds === 0 && rHb.st.groupDoneSorts === 0
+        && rHb.st.histBuilds === 0 && rHb.st.depEdgeBuilds === 0 && rHb.st.evIndexBuilds === 0,
+      `纯心跳期间索引/分组排序/历史/依赖重建计数须全为 0：${JSON.stringify(rHb.st)}`);
+    for (const sec of ["ann", "top", "push", "kpi", "tl", "cols", "res", "jobs", "foot"]) {
+      ok((rHb.st.secBuilds[sec] || 0) === 0 && rHb.st.secHits[sec] === 3,
+        `同分钟纯心跳下分区 ${sec} 应 0 次重建并命中 3 次：${JSON.stringify(rHb.st)}`);
+    }
+
+    // 跨分钟心跳：仅刷新时间敏感的 top/kpi/res（展开态），任务索引/分组/依赖/cols/jobs 仍为 0 次
+    const rMin = run(C, `(() => {
+      pgResetPerfStats();
+      setData({...D, generated: ${baseT} + 120, spans: [[${baseT - 7200}, ${baseT} + 120]]});
+      render();
+      return pgGetPerfStats();
+    })()`);
+    ok(rMin.jobIndexBuilds === 0 && rMin.groupsBuilds === 0 && rMin.groupDoneSorts === 0 && rMin.depEdgeBuilds === 0
+        && (rMin.secBuilds.cols || 0) === 0 && (rMin.secBuilds.jobs || 0) === 0 && (rMin.secBuilds.tl || 0) === 0
+        && (rMin.secBuilds.top || 0) === 1 && (rMin.secBuilds.kpi || 0) === 1 && (rMin.secBuilds.res || 0) === 1,
+      `跨分钟心跳仅应刷新时间敏感分区，不得重算任务/分组/依赖：${JSON.stringify(rMin)}`);
+
+    // 交互状态变更精准失效：筛选 / 折叠
+    const rUi = run(C, `(() => {
+      pgResetPerfStats();
+      LS.set("gfilter", D.groups[0].id);
+      render();
+      const sFilt = pgGetPerfStats();
+      pgResetPerfStats();
+      SS.set("jobsOpen", false);
+      render();
+      const sFoldJobs = pgGetPerfStats();
+      pgResetPerfStats();
+      SS.set("resOpen", false);
+      render();
+      const sFoldRes = pgGetPerfStats();
+      return {sFilt, sFoldJobs, sFoldRes, hasResCh: Object.keys(CH).some(id => id.startsWith("chres"))};
+    })()`);
+    ok(rUi.sFilt.secBuilds.cols === 1 && rUi.sFilt.secBuilds.jobs === 1 && (rUi.sFilt.secBuilds.kpi || 0) === 0,
+      `切换分组筛选只应失效 cols 与 jobs：${JSON.stringify(rUi.sFilt)}`);
+    ok(rUi.sFoldJobs.secBuilds.jobs === 1 && (rUi.sFoldJobs.secBuilds.cols || 0) === 0,
+      `折叠任务明细只应失效 jobs：${JSON.stringify(rUi.sFoldJobs)}`);
+    ok(rUi.sFoldRes.secBuilds.res === 1 && !rUi.hasResCh,
+      `折叠资源卡只应失效 res 并释放资源图：${JSON.stringify(rUi.sFoldRes)}`);
+
+    // content_rev 变化精准失效：索引/分组/依赖/分区按新版本重建；语言切换刷新全部可见分区
+    const rRev = run(C, `(() => {
+      SS.set("jobsOpen", true); render();
+      pgResetPerfStats();
+      EV = {events: {}, occ: {[D.hosts[0].id]: [{p: "other-p", n: "busy-x", t0: NOW - 60, t1: NOW + 600, st: "run"}]}, colors: {}, person_colors: {}};
+      onEventsLoaded(true);
+      const sEv = pgGetPerfStats();
+      pgResetPerfStats();
+      setData({...D, generated: NOW + 10, revisions: {...D.revisions, jobs: "j2"}, content_rev: "c2"});
+      render();
+      const sCrev = pgGetPerfStats();
+      pgResetPerfStats();
+      ME = {...ME, lang: "en", resolved_lang: "en"};
+      onPageLangChange();
+      const sLang = pgGetPerfStats();
+      return {sEv, sCrev, sLang, occRefreshed: JDET_OCC_SIG.includes("busy-x")};
+    })()`);
+    ok(rRev.occRefreshed && rRev.sEv.depEdgeBuilds === 1,
+      `新 EV 回填应失效时间线数据层与受影响的任务明细 occ 签名：${JSON.stringify(rRev)}`);
+    ok(rRev.sCrev.jobIndexBuilds === 1 && rRev.sCrev.groupsBuilds === 1 && rRev.sCrev.depEdgeBuilds === 1
+        && rRev.sCrev.secBuilds.cols === 1 && rRev.sCrev.secBuilds.jobs === 1 && rRev.sCrev.secBuilds.kpi === 1,
+      `content_rev 变更应精准重建索引、依赖与对应分区：${JSON.stringify(rRev.sCrev)}`);
+    ok(rRev.sLang.secBuilds.top === 1 && rRev.sLang.secBuilds.cols === 1 && rRev.sLang.secBuilds.jobs === 1 && rRev.sLang.secBuilds.tl === 1,
+      `语言切换应失效全部可见分区：${JSON.stringify(rRev.sLang)}`);
+  });
+}
+
 module.exports = function register(ctx) {
   checkBand(ctx);
   checkSections(ctx);
@@ -392,5 +580,7 @@ module.exports = function register(ctx) {
   checkScaleSigChecks(ctx);
   checkDenseGaps(ctx);
   checkDragFlush1664(ctx);
+  checkGapEventIndexing1722(ctx);
+  checkPreComputeInvalidation1722(ctx);
 };
 module.exports.largeProject = largeProject;

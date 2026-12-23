@@ -1744,6 +1744,62 @@ console.log(JSON.stringify({sameRef, replacedRef, boxInnerSets, morphCalls, inne
         self.assertEqual(res["boxInnerSets"], 0)
         self.assertEqual((res["morphCalls"], res["innerSets"], res["changed"]), (1, 0, True))
 
+    def test_lite_heartbeat_skips_invalidation_and_detects_window_eviction(self):
+        """#1724 R1：真实 lite 投影随心跳滑动 timeline_since 时不失配，旧任务真实滑出窗口时立即失效重建。"""
+        from labmon import serve as SV
+        base = S.project()
+        t0 = (int(base["generated"]) // 60) * 60
+        old_ts = t0 - 48 * 3600 + 20
+        old_job = {"id": "old_edge_job", "lane": base["lanes"][0]["id"], "group": base["groups"][0]["id"],
+                   "status": "done", "start_ts": old_ts, "end_ts": old_ts, "log_mtime": old_ts, "dur_min": 1}
+        def mk_lite(ts, no_work=None):
+            snap = {**base, "generated": ts, "spans": [[t0 - 3600, ts]], "jobs": [old_job, *base["jobs"]]}
+            if no_work is not None:
+                snap["no_work_since"] = no_work
+            C.project_revisions(snap)
+            return SV.project_lite_projection(snap)
+        l0, l1, l2 = mk_lite(t0), mk_lite(t0 + 15), mk_lite(t0 + 30)
+        nw0, nw1 = mk_lite(t0, no_work=t0), mk_lite(t0 + 15, no_work=t0 + 15)
+        self.assertEqual(l0["content_rev"], l1["content_rev"])
+        self.assertEqual(l0["content_rev"], l2["content_rev"])
+        self.assertEqual(l1["lite_meta"]["timeline_since"], l0["lite_meta"]["timeline_since"] + 15)
+        self.assertEqual(l0["lite_meta"]["jobs_included"], l1["lite_meta"]["jobs_included"])
+        self.assertEqual(l2["lite_meta"]["jobs_included"], l1["lite_meta"]["jobs_included"] - 1)
+        self.assertEqual(nw0["content_rev"], nw1["content_rev"])
+        js = (
+            "const fs=require('fs'),{mkCtx,run}=require('./tests/pages/dom.js');"
+            "const p=JSON.parse(fs.readFileSync(0,'utf8'));"
+            "const src=fs.readFileSync(p.pgJs,'utf8');"
+            "const C=mkCtx(src,p.l0,{filename:'page.js'});"
+            "const wallFixed=Math.floor(Date.now()/60000)*60000+1000; C.Date.now=()=>wallFixed;"
+            "run(C,'render(); pgResetPerfStats();');"
+            "const k0=run(C,'pgDataStructKey(D)'), v0=run(C,'PG_DATA_VER');"
+            "C.__l1=p.l1; C.__l2=p.l2; C.__nw0=p.nw0; C.__nw1=p.nw1;"
+            "run(C,'setData(__l1); render();');"
+            "const st1=run(C,'pgGetPerfStats()'), k1=run(C,'pgDataStructKey(D)'), v1=run(C,'PG_DATA_VER'), now1=run(C,'NOW');"
+            "const nwSame=run(C,'pgDataStructKey(__nw0) === pgDataStructKey(__nw1)');"
+            "run(C,'pgResetPerfStats(); setData(__l2); render();');"
+            "const st2=run(C,'pgGetPerfStats()'), k2=run(C,'pgDataStructKey(D)'), v2=run(C,'PG_DATA_VER');"
+            "const hasOld=run(C,'(JOBS_BY_LANE.get(D.lanes[0].id)||[]).some(j=>j.id===\"old_edge_job\")');"
+            "console.log(JSON.stringify({k0,k1,k2,v0,v1,v2,now1,st1,st2,nwSame,hasOld,om2:run(C,'D.lite_meta.jobs_omitted')}));"
+        )
+        r = self._run_node(js, {"pgJs": str(self.render_dir / "page.js"), "l0": l0, "l1": l1, "l2": l2, "nw0": nw0, "nw1": nw1})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout.strip())
+        self.assertEqual(res["k1"], res["k0"])
+        self.assertEqual(res["v1"], res["v0"])
+        self.assertEqual(res["now1"], t0 + 15)
+        self.assertTrue(res["nwSame"])
+        for k in ("jobIndexBuilds", "groupsBuilds", "groupDoneSorts", "histBuilds", "depEdgeBuilds", "evIndexBuilds"):
+            self.assertEqual(res["st1"][k], 0, f"心跳不应触发 {k}: {res['st1']}")
+        self.assertEqual(sum(res["st1"]["secBuilds"].values()), 0, f"同分钟心跳不应重算分区: {res['st1']}")
+        self.assertNotEqual(res["k2"], res["k0"])
+        self.assertGreater(res["v2"], res["v0"])
+        self.assertEqual(res["om2"], l2["lite_meta"]["jobs_omitted"])
+        self.assertFalse(res["hasOld"])
+        for k in ("jobIndexBuilds", "groupsBuilds", "depEdgeBuilds"):
+            self.assertEqual(res["st2"][k], 1, f"滑出旧任务应触发 {k}: {res['st2']}")
+
     def test_zz_report_elapsed(self):
         """记录整组用时（渲染 + node 进程）：只打印耗时，不把墙钟阈值当正确性断言（#897 1d）。"""
         self.assertGreaterEqual(self.elapsed, 0.0)

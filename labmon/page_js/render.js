@@ -10,9 +10,41 @@ function colsStack(doneList = null) {
 const EMBED = (() => { try { return window.top !== window.self; } catch (e) { return true; } })();
 // 分区直接沿用原来的根节点，顶栏还可能带告警与会话提示。只缓存每区上次写入的 HTML。
 const sections = new Map();
-function invalidateSection(el) {
-  const sec = sections.get(el.closest?.("[data-sec]")?.dataset.sec);
+// 渲染计算前分区失效缓存（P2-05）：键未变时直接复用 HTML 与注册的图表 id，跳过重计算与字符串拼接。
+const PG_SEC_CACHE = new Map();
+function clearSections() {
+  sections.clear();
+  PG_SEC_CACHE.clear();
+}
+function invalidateSectionName(name) {
+  if (!name) return;
+  const sec = sections.get(name);
   if (sec) sec.html = null;     // 懒展开、搜任务等直接修改了区内内容，下次不能按旧串跳过
+  PG_SEC_CACHE.delete(name);
+}
+function invalidateSection(el) {
+  invalidateSectionName(el.closest?.("[data-sec]")?.dataset.sec);
+}
+function cachedSec(name, key, build, extra = null) {
+  if (key !== null) {
+    const hit = PG_SEC_CACHE.get(name);
+    if (hit && hit.key === key) {
+      PG_PERF_STATS.secHits[name] = (PG_PERF_STATS.secHits[name] || 0) + 1;
+      for (const id of hit.chartIds) chartIds.add(id);
+      return hit.html;
+    }
+  }
+  PG_PERF_STATS.secBuilds[name] = (PG_PERF_STATS.secBuilds[name] || 0) + 1;
+  const before = chartIds.size ? new Set(chartIds) : null;
+  const html = build();
+  const added = [];
+  if (chartIds.size) {
+    for (const id of chartIds) if (!before || !before.has(id)) added.push(id);
+  }
+  if (key !== null) {
+    PG_SEC_CACHE.set(name, {key, html, chartIds: added, ...(extra || {})});
+  }
+  return html;
 }
 function patchSections(app, parts) {
   if (!MORPH_OK) { morphHtml(app, Object.values(parts).join("")); return; }
@@ -73,7 +105,7 @@ function render() {
     disconnectResObserver();
     TL.box = null; TL.pb = null; TLH = {};
     DEPH.id = DEPH.ch = DEPH.pos = DEPH.edges = null;
-    sections.clear();
+    clearSections();
     if (KPI_OPEN) closeKpi();
     hideTip();
     for (const id of Object.keys(CH)) delete CH[id];
@@ -83,18 +115,55 @@ function render() {
   if (!D.lanes.length) {
     DEPH.id = DEPH.ch = DEPH.pos = DEPH.edges = null;
   }
+  const canCache = pgCanUseContentCache(D);
+  const rev = D.revisions || {};
+  const lang = typeof langResolved === "function" ? langResolved() : "zh-CN";
+  const theme = typeof document !== "undefined" ? (document.documentElement?.dataset?.theme || "") : "";
+  const nowMin = Math.floor((NOW || 0) / 60);
+  const wallMin = Math.floor(Date.now() / 60000);
+  const dayKey = typeof tsMD === "function" ? tsMD(NOW || 0) : String(Math.floor((NOW || 0) / 86400));
   const lanes = D.lanes.length > 0, tables = MORPH_OK ? new Map() : null;
-  const doneList = D.groups.length ? groupsDoneList() : null;
+  const age = Date.now() / 1000 - NOW, stale = age > (D.thresholds?.stale_s ?? 420);
+  const resOpen = !!SS.get("resOpen", false), resFolded = resCardFolded();
+  const jobsOpen = !!SS.get("jobsOpen", false);
+  const prevCols = PG_SEC_CACHE.get("cols");
+  const colsFlip = prevCols && prevCols.nextFlipTs != null && NOW >= prevCols.nextFlipTs ? 1 : 0;
+  let colsMeta = null;
+  const annKey = canCache ? `${EMBED ? 1 : 0}|${D.id || ""}|${PG_DATA_VER}|${lang}|${wallMin}` : null;
+  const topKey = canCache ? `${EMBED ? 1 : 0}|${LIVE ? 1 : 0}|${D.id || ""}|${PG_DATA_VER}|${rev.summary || ""}|${rev.jobs || ""}|${nowMin}|${wallMin}|${stale ? 1 : 0}|${OFFLINE ? 1 : 0}|${BUSY ? 1 : 0}|${ACK_NW_ERR}|${SS.get("agal", false) ? 1 : 0}|${ME?.account || ""}|${ME?.name || ""}|${lang}|${theme}` : null;
+  const pushDismissed = typeof pushRecommendDismissed === "function" ? (pushRecommendDismissed("project_push") ? 1 : 0) : 0;
+  const pushKey = canCache ? `${EMBED ? 1 : 0}|${LIVE ? 1 : 0}|${D.id || ""}|${PG_DATA_VER}|${ME?.account || ""}|${ME?.name || ""}|${D.owner || ""}|${lang}|${wallMin}|${pushDismissed}` : null;
+  const kpiKey = canCache ? `${D.id || ""}|${PG_DATA_VER}|${rev.summary || ""}|${rev.jobs || ""}|${rev.resources || ""}|${resStateKey()}|${KPI_OPEN || ""}|${lang}|${nowMin}|${pgNoWorkKey(D)}|${D.all_done_ts ?? ""}` : null;
+  const tlKey = canCache ? lang : null;
+  const colsKey = canCache ? `${D.id || ""}|${PG_DATA_VER}|${rev.jobs || ""}|${rev.summary || ""}|${LS.get("gfilter", "")}|${LS.get("runview", "compact")}|${SS.get("gdone", false) ? 1 : 0}|${JSON.stringify(SS.get("rclosed", []))}|${lang}|${dayKey}|${colsFlip}` : null;
+  const resKey = canCache
+    ? (resFolded && !resOpen
+      ? `${D.id || ""}|${PG_DATA_VER}|${rev.summary || ""}|${rev.jobs || ""}|${EMBED ? 1 : 0}|${lang}|1|0`
+      : `${D.id || ""}|${PG_DATA_VER}|${rev.summary || ""}|${rev.jobs || ""}|${rev.resources || ""}|${resStateKey()}|${EMBED ? 1 : 0}|${LIVE ? 1 : 0}|${ME?.admin ? 1 : 0}|${LS.get("rw", 6)}|${lang}|${nowMin}|${resFolded ? 1 : 0}|${resOpen ? 1 : 0}`)
+    : null;
+  const jobsKey = canCache
+    ? (!jobsOpen
+      ? `${D.id || ""}|${PG_DATA_VER}|${rev.jobs || ""}|${rev.summary || ""}|${D.lite ? 1 : 0}|${D.lite_meta?.jobs_total ?? ""}|${lang}|0`
+      : `${D.id || ""}|${PG_DATA_VER}|${rev.jobs || ""}|${rev.summary || ""}|${D.lite ? 1 : 0}|${LIVE ? 1 : 0}|${MORPH_OK ? 1 : 0}|1|${SS.get("dlaneOpen", false) ? 1 : 0}|${JSON.stringify(SS.get("open", null))}|${JSON.stringify(SS.get("more", {}))}|${SS.get("jq", "")}|${LS.get("filter", "open")}|${LS.get("gfilter", "")}|${GF_AUTO_ALL ? 1 : 0}|${FMENU === "gfilt" || FMENU === "jlane" ? FMENU : ""}|${jdetNetKey()}|${JDET_OCC_SIG ?? ""}|${lang}|${dayKey}`)
+    : null;
+  const footKey = canCache ? `${LIVE ? 1 : 0}|${D.refresh ?? ""}|${D.interval ?? ""}|${lang}` : null;
+  const colsHtml = cachedSec("cols", colsKey, () => {
+    if (!D.groups.length && !lanes) return "";
+    const doneList = D.groups.length ? groupsDoneList() : null;
+    colsMeta = {nextFlipTs: doneList?.nextFlipTs ?? Infinity};
+    return `<div class="cols${colsStack(doneList) ? " stack" : ""}">${groupsCard(doneList)}${lanes ? chartSection("run", runningCard) : ""}</div>`;
+  });
+  if (colsMeta && colsKey !== null && PG_SEC_CACHE.has("cols")) PG_SEC_CACHE.get("cols").nextFlipTs = colsMeta.nextFlipTs;
   patchSections(app, {
-    ann: EMBED ? "" : announceBannerHtml(D.announcements, {snap: D, inProjectPage: true}),
-    top: topline(),
-    push: projectPushBanner(),
-    kpi: chartSection("", kpis),
-    tl: timelineCard(),
-    cols: D.groups.length || lanes ? `<div class="cols${colsStack(doneList) ? " stack" : ""}">${groupsCard(doneList)}${lanes ? chartSection("run", runningCard) : ""}</div>` : "",
-    res: chartSection("res", resourcesCard),
-    jobs: jobDetails(tables),
-    foot: `<p class="sm mut" style="margin-top:14px">${esc(t(LIVE ? "member.page_foot_live" : "member.page_foot_offline", {refresh: D.refresh, interval: D.interval}))}</p>`,
+    ann: cachedSec("ann", annKey, () => EMBED ? "" : announceBannerHtml(D.announcements, {snap: D, inProjectPage: true})),
+    top: cachedSec("top", topKey, topline),
+    push: cachedSec("push", pushKey, projectPushBanner),
+    kpi: cachedSec("kpi", kpiKey, () => chartSection("", kpis)),
+    tl: cachedSec("tl", tlKey, timelineCard),
+    cols: colsHtml,
+    res: cachedSec("res", resKey, () => chartSection("res", resourcesCard)),
+    jobs: cachedSec("jobs", jobsKey, () => jobDetails(tables)),
+    foot: cachedSec("foot", footKey, () => `<p class="sm mut" style="margin-top:14px">${esc(t(LIVE ? "member.page_foot_live" : "member.page_foot_offline", {refresh: D.refresh, interval: D.interval}))}</p>`),
   });
   if (tables?.size) patchJobTables(document.getElementById("jdet-body"), tables);
   for (const id of Object.keys(CH)) if (!chartIds.has(id)) delete CH[id];

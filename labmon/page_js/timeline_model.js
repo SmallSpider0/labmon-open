@@ -1,12 +1,161 @@
 /* ---------- 时间线（GPU 利用率、主机事件带、车道；可拖动、缩放） ---------- */
 const GAP_S = 600;
+const EPH_NEW_INST_RE = /(?:新实例上线|已注册)/;
+const EV_WAIT_SHORT_SPAN = 3600;
+const IV_SHORT_SPAN = 6 * 3600;
 let EV = {events: {}, occ: {}, colors: {}, person_colors: {}};   // 经 serve 打开时取 events.json：主机时间线事件（可选顶层 global_events 放项目级全局指令）、同机别的项目的占用、项目色与脱敏无碰撞人员色（本项目的存储在快照的 storage）
-const evs = h => {
-  const local = EV.events?.[h] || [], glob = EV.global_events;
-  if (!glob || !glob.length) return local;
-  if (!local.length) return glob;
-  return [...local, ...glob].sort((a, b) => (a.t || 0) - (b.t || 0));
-};
+// 升序数组二分定位：lbNum 取第一个 >= x 的下标，ubNum 取第一个 > x 的下标
+function lbNum(arr, x) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid] < x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+function ubNum(arr, x) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid] <= x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+// 常规短区间按 t0 升序 + maxSpan 二分裁剪；超长区间独立存放，避免单条长停机拖垮局部扫描
+function buildIvIndex(items, maxShortSpan = IV_SHORT_SPAN) {
+  const shortItems = [], longItems = [];
+  let maxSpan = 0;
+  for (let i = 0; i < (items?.length || 0); i++) {
+    const x = items[i];
+    if (!x) continue;
+    const t0 = Number(x.t0), t1 = Number(x.t1);
+    if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 <= t0) continue;
+    const span = t1 - t0;
+    if (span <= maxShortSpan) {
+      shortItems.push(x);
+      if (span > maxSpan) maxSpan = span;
+    } else {
+      longItems.push(x);
+    }
+  }
+  shortItems.sort((a, b) => a.t0 - b.t0);
+  const t0s = shortItems.map(x => x.t0);
+  return {shortItems, t0s, maxSpan, longItems};
+}
+function queryIvIndex(idx, a, b, onVisit = null) {
+  const out = [];
+  if (!idx) return out;
+  const lo = lbNum(idx.t0s, a - idx.maxSpan);
+  const hi = lbNum(idx.t0s, b);
+  for (let i = lo; i < hi; i++) {
+    if (onVisit) onVisit();
+    const x = idx.shortItems[i];
+    if (x.t1 > a) out.push(x);
+  }
+  for (let i = 0; i < idx.longItems.length; i++) {
+    if (onVisit) onVisit();
+    const x = idx.longItems[i];
+    if (x.t0 < b && x.t1 > a) out.push(x);
+  }
+  return out;
+}
+function evMaxWaitDt(e) {
+  if (!Array.isArray(e.dt) || !e.dt.length) return 0;
+  let mx = 0;
+  for (let i = 0; i < e.dt.length; i++) {
+    const d = e.dt[i];
+    if (typeof d === "number" && Number.isFinite(d) && d > mx) mx = d;
+  }
+  return mx;
+}
+// 一次性为合并后的主机事件列表建立时间升序与按车道/种类分桶预索引
+function buildEvIndex(raw) {
+  PG_PERF_STATS.evIndexBuilds += 1;
+  const src = Array.isArray(raw) ? raw : [];
+  let sorted = true;
+  for (let i = 1; i < src.length; i++) {
+    if ((src[i]?.t || 0) < (src[i - 1]?.t || 0)) { sorted = false; break; }
+  }
+  const events = sorted ? src : [...src].sort((a, b) => (a.t || 0) - (b.t || 0));
+  const times = new Array(events.length);
+  const qendByLane = new Map(), waitRawByLane = new Map();
+  const ephUps = [], ephUpTimes = [];
+  const borrowAsks = [], borrowAskTimes = [];
+  const borrowReturnTs = new Set();
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i];
+    const et = e.t || 0;
+    times[i] = et;
+    if (e.kind === "host_up" && (e.same_inst === false || (e.same_inst == null && EPH_NEW_INST_RE.test(e.msg || "")))) {
+      ephUps.push(e);
+      ephUpTimes.push(et);
+    } else if (e.kind === "borrow" && e.act === "return") {
+      borrowAsks.push(e);
+      borrowAskTimes.push(et);
+    } else if (e.kind === "borrow_return") {
+      borrowReturnTs.add(et);
+    } else if (e.root && e.queue) {
+      const lk = e.root + "\0" + e.queue;
+      if (e.kind === "qend") {
+        let q = qendByLane.get(lk);
+        if (!q) qendByLane.set(lk, q = {events: [], times: []});
+        q.events.push(e);
+        q.times.push(et);
+      } else if (e.kind === "wait") {
+        let w = waitRawByLane.get(lk);
+        if (!w) waitRawByLane.set(lk, w = {events: [], times: [], maxSpan: 0, longItems: []});
+        const span = evMaxWaitDt(e);
+        if (span <= EV_WAIT_SHORT_SPAN) {
+          w.events.push(e);
+          w.times.push(et);
+          if (span > w.maxSpan) w.maxSpan = span;
+        } else {
+          w.longItems.push({t0: et - span, t1: et, e});
+        }
+      }
+    }
+  }
+  const waitByLane = new Map();
+  for (const [lk, w] of waitRawByLane) {
+    waitByLane.set(lk, {
+      events: w.events,
+      times: w.times,
+      maxSpan: w.maxSpan,
+      longIdx: w.longItems.length ? buildIvIndex(w.longItems, Infinity) : null,
+    });
+  }
+  return {events, times, qendByLane, waitByLane, ephUps, ephUpTimes, borrowAsks, borrowAskTimes, borrowReturnTs};
+}
+let EV_SOLO_CACHE = null;
+function getEvIndex(h, dcArg = null) {
+  if (dcArg?.evIdxByHost) {
+    let idx = dcArg.evIdxByHost.get(h);
+    if (!idx) {
+      const local = EV.events?.[h] || [], glob = EV.global_events;
+      const merged = !glob || !glob.length ? local : !local.length ? glob : [...local, ...glob];
+      idx = buildEvIndex(merged);
+      dcArg.evIdxByHost.set(h, idx);
+    }
+    return idx;
+  }
+  const local = EV.events?.[h] || [], glob = EV.global_events || [];
+  const ll = local.length, gl = glob.length;
+  const lf = ll ? local[0] : null, llast = ll ? local[ll - 1] : null;
+  const gf = gl ? glob[0] : null, glast = gl ? glob[gl - 1] : null;
+  if (!EV_SOLO_CACHE || EV_SOLO_CACHE.evRef !== EV) EV_SOLO_CACHE = {evRef: EV, byHost: new Map()};
+  let cached = EV_SOLO_CACHE.byHost.get(h);
+  if (cached && cached.local === local && cached.ll === ll && cached.lf === lf && cached.llast === llast
+      && cached.glob === glob && cached.gl === gl && cached.gf === gf && cached.glast === glast) {
+    return cached.idx;
+  }
+  const merged = !gl ? local : !ll ? glob : [...local, ...glob];
+  const idx = buildEvIndex(merged);
+  EV_SOLO_CACHE.byHost.set(h, {local, ll, lf, llast, glob, gl, gf, glast, idx});
+  return idx;
+}
+const evs = (h, dcArg = null) => getEvIndex(h, dcArg).events;
 tlInit({get: (k, d) => LS.get(k, d), set: (k, v) => LS.set(k, v), now: () => NOW, draw: () => drawTimeline(),
   onDragEnd: () => { if (PENDING && frameVisible()) redraw(); },
   all: () => { const js = realJobsOf(D), t0s = [...js.map(jobT0).filter(Boolean), ...(D.attempts || []).map(x => x.t0)]; return tlSpan(t0s, t0s.length ? [...js.map(barT1).filter(Boolean), ...(D.hosts || []).map(h => expiryOf(h, NOW)?.t).filter(Boolean)] : []); },
@@ -68,31 +217,77 @@ function ensurePgDataCache() {
   const lang = typeof langResolved === "function" ? langResolved() : "zh-CN";
   const evSig = pgEvSig(EV);
   const laneSig = pgLaneSig(D);
+  const structKey = pgDataStructKey(D);
   const jLen = tlJobsOf(D).length, lLen = D?.lanes?.length || 0, aLen = D?.attempts?.length || 0;
   const tlHistVer = TL_FULL_HIST.ver;
   const spLen = D?.spans?.length || 0, spTail = spLen ? (D.spans[spLen - 1]?.[1] ?? 0) : 0;
-  if (PG_DATA_CACHE && PG_DATA_CACHE.dRef === D && PG_DATA_CACHE.evRef === EV && PG_DATA_CACHE.now === NOW
-      && PG_DATA_CACHE.mode === mode && PG_DATA_CACHE.lang === lang && pgEvSigSame(PG_DATA_CACHE.evSig, evSig)
-      && PG_DATA_CACHE.laneSig === laneSig && PG_DATA_CACHE.tlHistVer === tlHistVer
-      && PG_DATA_CACHE.jLen === jLen && PG_DATA_CACHE.lLen === lLen && PG_DATA_CACHE.aLen === aLen
-      && PG_DATA_CACHE.spLen === spLen && PG_DATA_CACHE.spTail === spTail) {
+  const evSame = !!PG_DATA_CACHE && PG_DATA_CACHE.evRef === EV && pgEvSigSame(PG_DATA_CACHE.evSig, evSig);
+  const fullSame = !!PG_DATA_CACHE && evSame && PG_DATA_CACHE.mode === mode && PG_DATA_CACHE.lang === lang
+    && PG_DATA_CACHE.tlHistVer === tlHistVer && PG_DATA_CACHE.laneSig === laneSig
+    && PG_DATA_CACHE.jLen === jLen && PG_DATA_CACHE.lLen === lLen && PG_DATA_CACHE.aLen === aLen && PG_DATA_CACHE.spLen === spLen;
+  // 带有 content_rev 且结构键未变时，仅心跳 generated / spans[-1][1] 推进直接复用数据层（依赖拓扑/事件索引/轨道打包全 0 重建）
+  const heartbeatHit = fullSame && !!structKey && PG_DATA_CACHE.structKey === structKey;
+  if (fullSame && (heartbeatHit || (PG_DATA_CACHE.dRef === D && PG_DATA_CACHE.now === NOW && PG_DATA_CACHE.spTail === spTail))) {
     PG_CACHE_STATS.dataHits++;
+    if (PG_DATA_CACHE.now !== NOW || PG_DATA_CACHE.dRef !== D) {
+      const nowChanged = PG_DATA_CACHE.now !== NOW;
+      PG_DATA_CACHE.dRef = D;
+      PG_DATA_CACHE.now = NOW;
+      PG_DATA_CACHE.spTail = spTail;
+      if (nowChanged) {
+        const dirtyHosts = new Set();
+        for (const [hid, hb] of PG_DATA_CACHE.hostBands) {
+          if (hb.hasOpenEnd) {
+            PG_DATA_CACHE.hostBands.delete(hid);
+            dirtyHosts.add(hid);
+          }
+        }
+        for (const [cKey, entry] of PG_DATA_CACHE.gapsMetaByLane) {
+          const hitDirty = dirtyHosts.size > 0 && entry.hosts.some(id => dirtyHosts.has(id));
+          if (entry.hasNowOrFuture || hitDirty) {
+            PG_DATA_CACHE.gapsByLane.delete(cKey);
+            PG_DATA_CACHE.gapsMetaByLane.delete(cKey);
+          }
+        }
+      }
+    }
     return PG_DATA_CACHE;
   }
   PG_CACHE_STATS.dataRev++;
+  PG_PERF_STATS.depEdgeBuilds++;
   const hostById = new Map((D?.hosts || []).map(h => [h.id, h]));
+  const lanesByHost = new Map();
+  for (const l of D?.lanes || []) {
+    let arr = lanesByHost.get(l.host);
+    if (!arr) lanesByHost.set(l.host, arr = []);
+    arr.push(l);
+  }
+  const jobIds = new Set(), failedJobIds = new Set(), jobsById = new Map();
+  for (const j of D?.jobs || []) {
+    if (!j || !j.id) continue;
+    jobIds.add(j.id);
+    if (!jobsById.has(j.id)) jobsById.set(j.id, j);
+    if (j.status === "failed") failedJobIds.add(j.id);
+  }
   const edges = depEdges(D);
+  const depFwd = depNext(edges);
+  const depRev = depNext(edges.map(([a, b]) => [b, a]));
   const runEtaIdx = buildRunEtaIndex();
   PG_DATA_CACHE = {
     rev: PG_CACHE_STATS.dataRev,
-    dRef: D, evRef: EV, now: NOW, mode, lang, evSig, laneSig, tlHistVer, jLen, lLen, aLen, spLen, spTail,
-    hostById,
-    edges,
+    dRef: D, evRef: EV, now: NOW, mode, lang, structKey, dataVer: PG_DATA_VER,
+    evSig, laneSig, tlHistVer, jLen, lLen, aLen, spLen, spTail,
+    hostById, lanesByHost, awayLanesByHost: null, extraHosts: null,
+    rowSplit: new Map(),
+    jobIds, failedJobIds, jobsById,
+    edges, depFwd, depRev,
     runEtaIdx,
+    evIdxByHost: evSame && PG_DATA_CACHE?.evIdxByHost ? PG_DATA_CACHE.evIdxByHost : new Map(),
     hostBands: new Map(),
     tasksByLaneHost: new Map(),
     packsByLaneHost: new Map(),
     gapsByLane: new Map(),
+    gapsMetaByLane: new Map(),
     gapPlans: new WeakMap(),
   };
   PG_VP_CACHE = {key: "", rows: new Map()};
@@ -112,8 +307,8 @@ const tlGetCacheStats = () => ({...PG_CACHE_STATS});
 
 // ① 主机事件区间纯数据函数（无 DOM/SVG、无全局 D/EV/NOW 耦合，#1625）：
 // 还原掉线、临时主机空窗、暂停/恢复、drain、软/硬截止、借用归还合并与未采集区间，严格分离 deadline_soft 与硬停摆。
-function buildHostEventBands({events, host = null, spans = [], now = 0, returningEta = null}) {
-  const iv = [], ticks = [], E = Array.isArray(events) ? events : [];
+function buildHostEventBands({events, evIdx = null, host = null, spans = [], now = 0, returningEta = null}) {
+  const iv = [], ticks = [], E = Array.isArray(events) ? events : (evIdx?.events || []);
   const isEph = !!(host && isEphemeralHost(host)) || E.some(ev => !!ev["ephemeral"]);
   const isSameEphUp = (d, u) => {
     if (u.same_inst != null) return !!u.same_inst;
@@ -213,18 +408,27 @@ function buildHostEventBands({events, host = null, spans = [], now = 0, returnin
       : {k: o.okind, t0: e.t, until: o.until, p: 4, borrow: false,
           short: o.okind === "drain" ? "drain" : o.okind === "pause" ? t("member.page_ev_pause_tgt", {tgt: o.target || ""}) : o.okind, text: `${ts(e.t)} ${e.msg}`};
   }
+  const hasOpenEnd = !!(down || closed || Object.keys(open).length > 0);
   for (const a of Object.values(open)) emitOverride(a, now, true);
   // 借来的主机上要还时下的 drain：与约定归还区间重叠时合并为一条，避免标签叠字（#103）
   const hb = host?.borrow, who = hb?.holder || t("member.page_other_owner");
   const dls = iv.filter(x => x.borrow), meets = (a, b) => a.t0 <= b.t1 && b.t0 <= a.t1;
+  const findBorrowAsk = (loT, hiT) => {
+    if (evIdx) {
+      const i = lbNum(evIdx.borrowAskTimes, loT);
+      return i < evIdx.borrowAsks.length && evIdx.borrowAskTimes[i] <= hiT ? evIdx.borrowAsks[i] : null;
+    }
+    return E.find(e => e.kind === "borrow" && e.act === "return" && e.t >= loT && e.t <= hiT) || null;
+  };
+  const hasBorrowReturnAt = tsVal => evIdx ? evIdx.borrowReturnTs.has(tsVal) : E.some(e => e.kind === "borrow_return" && e.t === tsVal);
   for (const x of iv.filter(x => x.k === "drain")) {
-    const ask = E.find(e => e.kind === "borrow" && e.act === "return" && e.t >= x.t0 - 5 && e.t <= x.t0 + 120);
+    const ask = findBorrowAsk(x.t0 - 5, x.t0 + 120);
     const auto = !ask && dls.find(d => x.t0 >= d.t0 - 5 && x.t0 <= d.t0 + AUTO_RET_S);
     if (!ask && !auto) continue;
     const isNow = !!ask?.now;
     const end = x.open && hb?.returning && returningEta != null ? Math.max(now, returningEta) : null;
     const retHead = auto ? t("member.page_ev_ret_auto", {at: ts(x.t0)}) : t(isNow ? "member.page_ev_ret_stop_ask" : "member.page_ev_ret_drain_ask", {at: ts(x.t0)});
-    const retTail = end && end > now ? "\n" + t("member.page_ev_ret_eta", {at: ts(end)}) : x.open ? "" : "\n" + t(E.some(e => e.kind === "borrow_return" && e.t === x.t1) ? "member.page_ev_ret_done" : "member.page_ev_ret_end", {at: ts(x.t1)});
+    const retTail = end && end > now ? "\n" + t("member.page_ev_ret_eta", {at: ts(end)}) : x.open ? "" : "\n" + t(hasBorrowReturnAt(x.t1) ? "member.page_ev_ret_done" : "member.page_ev_ret_end", {at: ts(x.t1)});
     Object.assign(x, {k: "ret", t1: end ?? x.t1, short: t(isNow ? "member.page_ev_ret_stop" : "member.page_ev_ret_drain"),
       text: retHead + t(isNow ? "member.page_ev_ret_stop_body" : "member.page_ev_ret_drain_body", {who}) + retTail});
     const d = dls.find(d => !d.merged && meets(d, x));
@@ -239,18 +443,23 @@ function buildHostEventBands({events, host = null, spans = [], now = 0, returnin
   for (let i = 1; i < sp.length; i++) if (sp[i][0] - sp[i - 1][1] > GAP_S)
     iv.push({k: "nospan", t0: sp[i - 1][1], t1: sp[i][0], p: 1, short: t("member.page_ev_nospan"), text: t("member.page_ev_nospan_tip", {t0: ts(sp[i - 1][1]), t1: ts(sp[i][0])})});
   for (const x of iv) if (x.k !== "ret") x.text = x.text.replace(/^(\S+ \S+)( 临时指令)/, (s, a, b) => `${a} → ${ts(x.t1)}${b}`);
-  return {iv, ticks};
+  ticks.sort((a, b) => a.t - b.t);
+  const tickTimes = ticks.map(x => x.t);
+  const ivIdx = buildIvIndex(iv);
+  return {iv, ticks, hasOpenEnd, ivIdx, tickTimes};
 }
 function hostBands(hid, dcArg = null) {
   const dc = dcArg || ensurePgDataCache();
   let hit = dc.hostBands.get(hid);
   if (hit) return hit;
   const host = dc.hostById.get(hid) || null;
+  const hostLanes = dc.lanesByHost ? (dc.lanesByHost.get(hid) || []) : (D.lanes || []).filter(l => l.host === hid);
   const returningEta = host?.borrow?.returning
-    ? Math.max(NOW, ...(D.lanes || []).filter(l => l.host === hid).flatMap(l => jobsOf(l.id))
+    ? Math.max(NOW, ...hostLanes.flatMap(l => jobsOf(l.id))
       .filter(j => j.status === "running" && j.eta_ts).map(j => j.eta_ts))
     : null;
-  hit = buildHostEventBands({events: evs(hid), host, spans: D.spans || [], now: NOW, returningEta});
+  const evIdx = getEvIndex(hid, dc);
+  hit = buildHostEventBands({events: evIdx.events, evIdx, host, spans: D.spans || [], now: NOW, returningEta});
   dc.hostBands.set(hid, hit);
   return hit;
 }
@@ -299,7 +508,8 @@ function computeConsumerAvailability({lane, hosts, getHostBands, a, b, hostById 
     if (jt > a && jt < b) ptSet.add(jt);
     if (lt > a && lt < b) ptSet.add(lt);
     const bands = getHostBands(id) || {iv: []};
-    const raw = (bands.iv || []).filter(x => kindSet.has(x.k) && x.t0 < b && x.t1 > a)
+    const candIv = bands.ivIdx ? queryIvIndex(bands.ivIdx, a, b) : (bands.iv || []).filter(x => x.t0 < b && x.t1 > a);
+    const raw = candIv.filter(x => kindSet.has(x.k))
       .map(x => ({t0: Math.max(a, x.t0), t1: Math.min(b, x.t1), k: x.k, p: x.p, short: x.short, borrow: x.borrow, lease: x.lease, maint: x.maint, noAt: x.noAt}))
       .sort((x, y) => (x.t0 - y.t0) || (x.p - y.p));
     perHost.set(id, raw);
@@ -379,8 +589,8 @@ function deadDepJobs(l, kind, ctx = null) {
       if (!Array.isArray(d) || d.length < 2 || d[2] === "any") continue;
       const [proj, nm] = d;
       if (proj !== projId) continue;
-      if (kind === "failed" && allJobs.some(x => x.id === nm && x.status === "failed")) add(nm);
-      else if (kind === "missing" && !allJobs.some(x => x.id === nm)) add(nm);
+      if (kind === "failed" && (ctx?.failedJobIds ? ctx.failedJobIds.has(nm) : allJobs.some(x => x.id === nm && x.status === "failed"))) add(nm);
+      else if (kind === "missing" && !(ctx?.jobIds ? ctx.jobIds.has(nm) : allJobs.some(x => x.id === nm))) add(nm);
     }
   }
   if (!names.length && l.waiting) {
@@ -441,34 +651,76 @@ function explainCurrentWait(l, a, b, hb, histOutages, ctx = {}) {
   return {k: "cur_unknown", p: 10, short: t("member.page_gap_unknown"), text: t("member.page_gap_no_why_cur")};
 }
 const currentGapWhy = (l, a, b, hb, histOutages) => explainCurrentWait(l, a, b, hb, histOutages);
-function explainHistoricalGap({lane, a, b, hostBands: hb, histOutages = [], softLimits = [], eventsByHost = {}, eventHosts = [], failedAttempts = [], isEph = false, hostById = new Map()}) {
-  const out = [], waits = new Map(), mine = e => e.root && e.root === lane.root && e.queue === lane.queue, lo = a - 120;
-  const getE = id => eventsByHost[id] || [];
+function explainHistoricalGap({lane, a, b, hostBands: hb, histOutages = [], softLimits = [], eventsByHost = {}, evIdxByHost = null, eventHosts = [], failedAttempts = [], faIdx = null, isEph = false, hostById = new Map()}) {
+  PG_PERF_STATS.evGapScans += 1;
+  const visit = () => { PG_PERF_STATS.evGapVisits += 1; };
+  const out = [], waits = new Map(), lo = a - 120;
+  const laneKey = lane.root && lane.queue ? lane.root + "\0" + lane.queue : "";
+  const localEvCache = evIdxByHost ? null : new Map();
+  const getIdx = id => {
+    if (evIdxByHost && evIdxByHost[id]) return evIdxByHost[id];
+    let idx = localEvCache.get(id);
+    if (!idx) localEvCache.set(id, idx = buildEvIndex(eventsByHost[id] || []));
+    return idx;
+  };
   const getH = id => hostById.get(id) || {id, label: id};
-  for (const x of hb?.iv || []) if (x.t0 < b && x.t1 > a) out.push(x);
-  for (const x of hb?.ticks || []) if (x.short && x.t >= a - 60 && x.t <= b) out.push(x);
-  if (isEph && !out.some(x => x.k === "down" || x.k === "ephoff")) {
-    const up = getE(lane.host).find(e => e.kind === "host_up" && e.t > a && e.t <= b + 60 && (e.same_inst === false || (e.same_inst == null && /(?:新实例上线|已注册)/.test(e.msg || ""))));
-    if (up) out.push({k: "ephoff", p: 1.5, t: up.t, short: t("member.page_ev_ephoff"), text: t("member.page_gap_eph_up", {at: ts(up.t), msg: up.msg})});
+  if (hb?.ivIdx) {
+    for (const x of queryIvIndex(hb.ivIdx, a, b, visit)) out.push(x);
+  } else {
+    for (const x of hb?.iv || []) { visit(); if (x.t0 < b && x.t1 > a) out.push(x); }
   }
+  if (hb?.tickTimes && hb?.ticks) {
+    const tLo = lbNum(hb.tickTimes, a - 60), tHi = ubNum(hb.tickTimes, b);
+    for (let i = tLo; i < tHi; i++) { visit(); const x = hb.ticks[i]; if (x.short) out.push(x); }
+  } else {
+    for (const x of hb?.ticks || []) { visit(); if (x.short && x.t >= a - 60 && x.t <= b) out.push(x); }
+  }
+  if (isEph && !out.some(x => x.k === "down" || x.k === "ephoff")) {
+    const idx = getIdx(lane.host);
+    const uLo = ubNum(idx.ephUpTimes, a), uHi = ubNum(idx.ephUpTimes, b + 60);
+    if (uLo < uHi) {
+      visit();
+      const up = idx.ephUps[uLo];
+      out.push({k: "ephoff", p: 1.5, t: up.t, short: t("member.page_ev_ephoff"), text: t("member.page_gap_eph_up", {at: ts(up.t), msg: up.msg})});
+    }
+  }
+  const addWaitEvt = (e, hid) => {
+    const hit = waitHitsIn(e, lo, b);
+    if (!hit) return;
+    const [cnt, latest, earliest] = hit;
+    const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
+    if (prev) {
+      prev.t = Math.max(prev.t, latest); prev.first = Math.min(prev.first, earliest); prev.n += cnt;
+      if (hid) prev.hosts.add(hid);
+    } else waits.set(key, {t: latest, first: earliest, name: e.name || "", why, n: cnt, ...(hid ? {hosts: new Set([hid])} : {})});
+  };
+  const scanWaitLane = (idx, hid) => {
+    const w = idx.waitByLane.get(laneKey);
+    if (!w) return;
+    const wLo = lbNum(w.times, lo), wHi = ubNum(w.times, b + w.maxSpan);
+    for (let i = wLo; i < wHi; i++) { visit(); addWaitEvt(w.events[i], hid); }
+    if (w.longIdx) {
+      for (const item of queryIvIndex(w.longIdx, lo - 1e-6, b + 1e-6, visit)) addWaitEvt(item.e, hid);
+    }
+  };
   if (lane.shared) {
     for (const x of histOutages) out.push(x);
     for (const x of softLimits) out.push(x);
     let qend = null;
-    for (const hid of eventHosts) {
-      for (const e of getE(hid)) {
-        if (!mine(e) || e.t < lo) continue;
-        if (e.kind === "qend" && e.t <= b) {
-          if (!qend) qend = {t: e.t, hosts: new Set([hid])};
-          else { qend.t = Math.min(qend.t, e.t); qend.hosts.add(hid); }
-        } else if (e.kind === "wait") {
-          const hit = waitHitsIn(e, lo, b);
-          if (!hit) continue;
-          const [cnt, latest, earliest] = hit;
-          const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
-          if (prev) { prev.t = Math.max(prev.t, latest); prev.first = Math.min(prev.first, earliest); prev.n += cnt; prev.hosts.add(hid); }
-          else waits.set(key, {t: latest, first: earliest, name: e.name || "", why, n: cnt, hosts: new Set([hid])});
+    if (laneKey) {
+      for (const hid of eventHosts) {
+        const idx = getIdx(hid);
+        const q = idx.qendByLane.get(laneKey);
+        if (q) {
+          const qi = lbNum(q.times, lo);
+          if (qi < q.events.length && q.times[qi] <= b) {
+            visit();
+            const qt = q.times[qi];
+            if (!qend) qend = {t: qt, hosts: new Set([hid])};
+            else { qend.t = Math.min(qend.t, qt); qend.hosts.add(hid); }
+          }
         }
+        scanWaitLane(idx, hid);
       }
     }
     if (qend) {
@@ -481,23 +733,23 @@ function explainHistoricalGap({lane, a, b, hostBands: hb, histOutages = [], soft
       out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (meta ? t("member.page_paren", {text: meta}) : "")});
     }
   } else {
-    for (const e of getE(lane.host)) {
-      if (!mine(e) || e.t < lo) continue;
-      if (e.kind === "qend" && e.t <= b) out.push({p: 6, t: e.t, short: t("member.page_gap_qend"), text: t("member.page_gap_qend_one", {at: ts(e.t)})});
-      else if (e.kind === "wait") {
-        const hit = waitHitsIn(e, lo, b);
-        if (!hit) continue;
-        const [cnt, latest, earliest] = hit;
-        const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
-        if (prev) { prev.t = Math.max(prev.t, latest); prev.first = Math.min(prev.first, earliest); prev.n += cnt; }
-        else waits.set(key, {t: latest, first: earliest, name: e.name || "", why, n: cnt});
+    if (laneKey) {
+      const idx = getIdx(lane.host);
+      const q = idx.qendByLane.get(laneKey);
+      if (q) {
+        const qLo = lbNum(q.times, lo), qHi = ubNum(q.times, b);
+        for (let i = qLo; i < qHi; i++) {
+          visit();
+          out.push({p: 6, t: q.times[i], short: t("member.page_gap_qend"), text: t("member.page_gap_qend_one", {at: ts(q.times[i])})});
+        }
       }
+      scanWaitLane(idx, "");
     }
     for (const w of waits.values()) {
       out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (w.n > 1 ? t("member.page_paren", {text: t("member.page_gap_wait_cnt", {n: w.n})}) : "")});
     }
   }
-  const fa = (failedAttempts || []).filter(x => x.t1 > a && x.t0 < b);
+  const fa = faIdx ? queryIvIndex(faIdx, a, b, visit) : (failedAttempts || []).filter(x => { visit(); return x.t1 > a && x.t0 < b; });
   if (fa.length) out.push({p: 5.5, t: Math.max(...fa.map(x => x.t1 || 0)), short: t("member.page_gap_fail_short", {n: fa.length}), text: t("member.page_gap_fail_text", {n: fa.length, list: [...new Set(fa.map(x => x.name))].slice(0, 4).join(t("member.page_list_sep")) + (fa.length > 4 ? t("member.page_etc") : "")})});
   const seen = new Set();
   return out.sort((x, y) => (x.p - y.p) || ((y.t ?? y.t1 ?? 0) - (x.t ?? x.t1 ?? 0))).filter(x => !seen.has(x.text) && seen.add(x.text));
@@ -505,7 +757,7 @@ function explainHistoricalGap({lane, a, b, hostBands: hb, histOutages = [], soft
 function explainLaneGap(input) {
   const hist = explainHistoricalGap(input);
   if (input.nowFlag) {
-    const cur = explainCurrentWait(input.lane, input.a, input.b, input.hostBands, input.histOutages);
+    const cur = explainCurrentWait(input.lane, input.a, input.b, input.hostBands, input.histOutages, input.deadDepCtx);
     return [cur, ...hist.filter(x => x.text !== cur.text)];
   }
   return hist;
@@ -592,57 +844,95 @@ function waitHitsIn(e, lo, hi) {
 function gapWhy(l, a, b, hb, hbCache, opts, dcArg = null) {
   const dc = dcArg || ensurePgDataCache();
   let histOutages = [], softLimits = [], eventHosts = [];
-  const eventsByHost = {};
+  const evIdxByHost = Object.create(null);
   if (l.shared) {
-    const outHosts = sharedOutageHosts(l);
+    const outHosts = opts?.outHosts || sharedOutageHosts(l);
     histOutages = sharedPoolOutages(outHosts, a, b, l, hbCache, dc);
     softLimits = sharedSoftLimits(outHosts, a, b, l, hbCache, dc);
-    const evBase = sharedEventHosts(l);
-    eventHosts = evBase.length ? evBase : Object.keys(EV.events || {}).filter(id => !isPoolId(id) && id !== DOMAIN_ID);
-    for (const hid of eventHosts) eventsByHost[hid] = evs(hid);
+    if (opts?.eventHosts) eventHosts = opts.eventHosts;
+    else {
+      const evBase = sharedEventHosts(l);
+      eventHosts = evBase.length ? evBase : Object.keys(EV.events || {}).filter(id => !isPoolId(id) && id !== DOMAIN_ID);
+    }
+    for (const hid of eventHosts) evIdxByHost[hid] = getEvIndex(hid, dc);
   } else if (l.host) {
-    eventsByHost[l.host] = evs(l.host);
+    evIdxByHost[l.host] = getEvIndex(l.host, dc);
   }
+  const att = opts?.faIdx ? null : rowAtt(l, l.host, "lane", dc);
   return explainLaneGap({
     lane: l, a, b, nowFlag: !!opts?.now,
     hostBands: hb, histOutages, softLimits,
-    eventsByHost, eventHosts,
-    failedAttempts: rowAtt(l, l.host, "lane"),
+    evIdxByHost, eventHosts,
+    failedAttempts: att || [],
+    faIdx: opts?.faIdx || null,
     isEph: isEphLane(l), hostById: dc.hostById,
+    deadDepCtx: {jobIds: dc.jobIds, failedJobIds: dc.failedJobIds, allJobs: D?.jobs || [], projectId: D?.id},
   });
 }
-function laneGaps(l, js, hb, dcArg = null) {
+function ensureGapExplained(l, g, hb, hbCache, dcArg = null) {
+  if (!g || g._explained) return g;
+  const dc = dcArg || ensurePgDataCache();
+  const cKey = `${l.id}\0${l.away || l.host || ""}`;
+  const meta = dc.gapsMetaByLane.get(cKey);
+  g.why = gapWhy(l, g.a, g.b, hb, hbCache || meta?.hbCache || null, {
+    now: !!g.now,
+    faIdx: meta?.faIdx || null,
+    outHosts: meta?.outHosts || null,
+    eventHosts: meta?.eventHosts || null,
+  }, dc);
+  dc.gapPlans.set(g, buildGapVisualPlan(g));
+  g._explained = true;
+  return g;
+}
+function laneGaps(l, js, hb, dcArg = null, vp = null) {
   const dc = dcArg || ensurePgDataCache();
   const cKey = `${l.id}\0${l.away || l.host || ""}`;
   let cached = dc.gapsByLane.get(cKey);
-  if (cached) return cached;
+  if (cached) {
+    if (vp) {
+      const meta = dc.gapsMetaByLane.get(cKey);
+      for (const g of cached) {
+        if (!g._explained && g.b > vp.t0 && g.a < vp.t1) ensureGapExplained(l, g, hb, meta?.hbCache || null, dc);
+      }
+    }
+    return cached;
+  }
+  const att = rowAtt(l, l.host, "lane", dc);
   const run = [...js.filter(j => j.status !== "queued" && j.start_ts).map(j => [j.start_ts, j.status === "running" ? NOW : j.end_ts || NOW]),
-    ...rowAtt(l, l.host, "lane").map(x => [x.t0, x.t1])].sort((x, y) => x[0] - y[0]);
+    ...att.map(x => [x.t0, x.t1])].sort((x, y) => x[0] - y[0]);
   const gaps = [];
   let end = null;
   for (const [a, b] of run) {
-    if (end != null && a - end > GAP_S) gaps.push([end, a]);
+    if (end != null && a - end > GAP_S) gaps.push([end, a, false]);
     end = Math.max(end ?? b, b);
   }
   // 还有排队任务、却没有在跑的：从上一个结束到现在也是空档（多半正在等）
-  if (end != null && l.unfinished && !js.some(j => j.status === "running") && NOW - end > GAP_S) gaps.push([end, NOW, true]);
+  const hasNowGap = end != null && l.unfinished && !js.some(j => j.status === "running") && NOW - end > GAP_S;
+  if (hasNowGap) gaps.push([end, NOW, true]);
+  const outHosts = l.shared && gaps.length ? sharedOutageHosts(l) : null;
+  const evBase = l.shared && gaps.length ? sharedEventHosts(l) : null;
+  const eventHosts = l.shared && gaps.length ? (evBase.length ? evBase : Object.keys(EV.events || {}).filter(id => !isPoolId(id) && id !== DOMAIN_ID)) : null;
   const hbCache = l.shared && gaps.length ? new Map() : null;
-  const out = gaps.map(([a, b, now]) => {
-    const g = {a, b, now: !!now, why: gapWhy(l, a, b, hb, hbCache, {now: !!now}, dc)};
-    dc.gapPlans.set(g, buildGapVisualPlan(g));
-    return g;
-  });
+  const faIdx = att.length ? buildIvIndex(att) : buildIvIndex([]);
+  const metaHosts = l.shared ? [...new Set([...(outHosts || []), ...(eventHosts || []), l.host].filter(Boolean))] : (l.host ? [l.host] : []);
+  const out = gaps.map(([a, b, now]) => ({a, b, now: !!now, why: [], _explained: false}));
   // 往后的空档：worker 推演里排队任务要等别的任务跑完才轮到（after），从前一个预计结束（或现在）到它的预计开始
   let prev = Math.max(NOW, ...js.filter(j => j.status === "running" && j.eta_ts).map(j => j.eta_ts));
+  let hasFuture = false;
   for (const j of js.filter(j => j.status === "queued" && j.plan_start_ts).sort((a, b) => a.plan_start_ts - b.plan_start_ts)) {
     if (j.plan_start_ts - prev > GAP_S) {
-      const g = {a: prev, b: j.plan_start_ts, future: true, why: [{p: 5, short: j.after ? afterShort(j.after) : t("member.page_gap_wait_res"),
+      const g = {a: prev, b: j.plan_start_ts, future: true, _explained: true, why: [{p: 5, short: j.after ? afterShort(j.after) : t("member.page_gap_wait_res"),
         text: t("member.page_gap_turn_text", {at: ts(j.plan_start_ts), job: j.id, why: j.after ? t("member.page_gap_wait_after", {list: afterText(j.after, D.id)}) : t("member.page_gap_wait_host")})}]};
       dc.gapPlans.set(g, buildGapVisualPlan(g));
       out.push(g);
+      hasFuture = true;
     }
     prev = Math.max(prev, j.eta_ts || j.plan_start_ts);
   }
+  dc.gapsMetaByLane.set(cKey, {faIdx, hbCache, outHosts, eventHosts, hosts: metaHosts, hasNowOrFuture: hasNowGap || hasFuture});
   dc.gapsByLane.set(cKey, out);
+  for (const g of out) {
+    if (!g._explained && (!vp || (g.b > vp.t0 && g.a < vp.t1))) ensureGapExplained(l, g, hb, hbCache, dc);
+  }
   return out;
 }

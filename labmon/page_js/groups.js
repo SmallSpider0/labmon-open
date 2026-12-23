@@ -100,11 +100,20 @@ function selectGroupFilter(gid) {
   syncGroupRowState();
 }
 function groupsDoneList() {
+  PG_PERF_STATS.groupDoneSorts += 1;
   const finMap = getGroupFinMap(D);
   const fin = g => (typeof g?.fin_ts === "number" && Number.isFinite(g.fin_ts) && g.fin_ts >= 0) ? g.fin_ts : (finMap.get(g.id) || 0);
   const many = D.groups.length > COMPACT.groups;
-  const old = g => g.status === "完成" && (many || fin(g) < NOW - 86400);
-  return {fin, many, old, done: D.groups.filter(old).sort((a, b) => fin(a) - fin(b))};
+  const cutTs = NOW - 86400;
+  let nextFlipTs = Infinity;
+  const old = g => {
+    if (g.status !== "完成") return false;
+    const f = fin(g);
+    if (!many && f >= cutTs && f + 86400 < nextFlipTs) nextFlipTs = f + 86400;
+    return many || f < cutTs;
+  };
+  const done = D.groups.filter(old).sort((a, b) => fin(a) - fin(b));
+  return {fin, many, old, nextFlipTs, done};
 }
 const groupsDoneRowsHtml = () => groupsDoneList().done.map(groupRowHtml).join("");
 function groupsCard(doneList = null) {
