@@ -1199,6 +1199,7 @@
   "tl_truncated": "更早记录已截断",
   "tl_hist_err": "历史加载失败",
   "tl_ctrl_aria": "时间线视口控制",
+  "tl_win_aria": "时间线窗口",
   "tl_retry": "重试",
   "pc_leg_run": "运行 {n}",
   "pc_leg_warm": "待命 {n}",

@@ -2102,22 +2102,35 @@ const tlSpan = (starts, ends) => [starts.length ? Math.min(...starts) : null, en
 // 宽度向上取到 TL_FIT.lad 的一档（1 到 24 小时）；放大立即放，缩小要等要的宽度不超过下一档的 85%（TL.fw 记上一档），刷新时不来回跳。
 // 没有在跑、排队的（项目暂时没实验）：取最宽的一档，现在线照样在 1/3（−8/+16 小时），不为包住已跑完的任务缩放（Issue #85）
 const TL_FIT = {lad: [1, 1.5, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24].map(h => h * 3600), now: 1 / 3, pad: .05, q: .9, tail: 2, shrink: .85};
-function tlFit(now, xs) {
-  const F = TL_FIT, lad = F.lad, live = xs.filter(x => x[2] && x[1] != null), up = live.map(x => x[1]).filter(t => t > now).sort((a, b) => a - b);
-  let W = lad[lad.length - 1];
-  if (!live.length) TL.fw = 0;
-  else {
+/** 计算时间线「近景」窗口（纯函数，不读写全局 TL.fw，供 tlFit 与 Colab 池时间线共用）。
+ * @param {number} now
+ * @param {Array<[number | null, number | null, any]>} xs
+ * @param {number} [prevW]
+ * @param {{emptyW?: number}} [opts]
+ * @returns {{t0: number, t1: number, w: number, hasLive: boolean}}
+ */
+function tlFitRange(now, xs, prevW = 0, opts = {}) {
+  const F = TL_FIT, lad = F.lad;
+  const live = xs.filter(x => x[2] && x[1] != null), up = live.map(x => x[1]).filter(t => t > now).sort((a, b) => a - b);
+  const emptyW = opts.emptyW ?? lad[lad.length - 1];
+  let W = emptyW;
+  if (live.length) {
+    W = lad[lad.length - 1];
     let need = 0;     // 要的宽度
     if (up.length) {
       const q = up[Math.ceil(up.length * F.q) - 1], mx = up[up.length - 1];
       need = ((mx - now <= F.tail * (q - now) ? mx : q) - now) / (1 - F.now - F.pad);
     }
-    const k = lad.findIndex(w => w >= need), p = lad.indexOf(TL.fw);
+    const k = lad.findIndex(w => w >= need), p = lad.indexOf(prevW);
     if (k >= 0) W = lad[k];
-    if (p > lad.indexOf(W) && need > F.shrink * lad[p - 1]) W = TL.fw;
-    TL.fw = W;
+    if (p > lad.indexOf(W) && need > F.shrink * lad[p - 1]) W = prevW;
   }
-  return {t0: now - F.now * W, t1: now + (1 - F.now) * W};
+  return {t0: now - F.now * W, t1: now + (1 - F.now) * W, w: live.length ? W : 0, hasLive: live.length > 0};
+}
+function tlFit(now, xs) {
+  const r = tlFitRange(now, xs, TL.fw);
+  TL.fw = r.w;
+  return {t0: r.t0, t1: r.t1};
 }
 function tlRange() {
   const now = TL.cfg.now();
@@ -2178,10 +2191,22 @@ function tlResetView() {
 function tlFollow() { tlResetView(); TL.cfg?.draw(); }
 // 时间线右上的按钮；点击由各页的 click 交给 tlClick（data-tl 换预设，data-tz 缩放或回到现在，data-tlkey 窄屏开关图例）
 // 缩放 [−][＋] 已撤出主顶栏，移至 #tlkey 下方次级区（支持滚轮/双指/双击，不挤占主顶栏）
+/** 生成时间线预设窗口分段开关 HTML（项目页、总览与 Colab 池时间线共用）。
+ * @param {string} mode
+ * @param {boolean} isCustom
+ * @param {{cls?: string, btnAttr?: string, extraAttr?: string, ariaLabel?: string}} [opts]
+ */
+function tlSegHtml(mode, isCustom, opts = {}) {
+  const attr = opts.btnAttr || "data-tl";
+  const extra = opts.extraAttr ? " " + opts.extraAttr : "";
+  const cls = ["seg", opts.cls].filter(Boolean).join(" ");
+  const aria = opts.ariaLabel ? ` role="group" aria-label="${esc(opts.ariaLabel)}"` : "";
+  return `<div class="${cls}"${aria}>${Object.keys(TL_WIN).map(k => `<button type="button" ${attr}="${k}"${extra} class="${!isCustom && k === mode ? "on" : ""}" aria-pressed="${!isCustom && k === mode ? "true" : "false"}">${esc(t("common.tl_win_" + k))}</button>`).join("")}</div>`;
+}
 function tlBar() {
   const mode = TL.cfg.get("tl", "near"), r = tlRange();
   return (TL.v ? `<span class="sm mut nw hide-sm tl-rng">${ts(r.t0)} – ${ts(r.t1)}</span><button class="btn" data-tz="now">${esc(t("common.tl_back_now"))}</button>` : "")
-    + `<div class="seg">${Object.keys(TL_WIN).map(k => `<button data-tl="${k}" class="${!TL.v && k === mode ? "on" : ""}">${esc(t("common.tl_win_" + k))}</button>`).join("")}</div>`;
+    + tlSegHtml(mode, !!TL.v);
 }
 function tlClick(t) {
   if (t.dataset.tlkey != null) { TL.key = !TL.key; TL.cfg.draw(); }

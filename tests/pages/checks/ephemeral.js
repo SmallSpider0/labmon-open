@@ -6071,7 +6071,7 @@ module.exports = function register(ctx) {
     has(hEn, "Idle burn");
   });
 
-  ta("overview", "#1647/#1651 Colab 池内可拖动时间线（常驻空态、默认 24h、拖拽缩放、按需历史拉取、截断/403/切池复位与双语）与 R2 预览外排队 ETA 回归", async () => {
+  ta("overview", "#1647/#1651/#1682 Colab 池内可拖动时间线（默认近景、四档分段切换、常驻空态、拖拽缩放、按需历史拉取、截断/403/切池复位与双语）与 R2 预览外排队 ETA 回归", async () => {
     const snap = JSON.parse(JSON.stringify(J("overview_colab_invite.json")));
     const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
     const amyMe = {name: "amy", role: "user", account: true, admin: false, write: true, own: ["proj-a"], hosts: [], pools: ["colab:boss"], scopes: ["read", "project"]};
@@ -6095,11 +6095,20 @@ module.exports = function register(ctx) {
     ok(Number(mRun2[1]) !== Number(mRun3[1]), `拼卡并发任务应自动分轨不重叠（y=${mRun2[1]} vs ${mRun3[1]}）`);
     for (const lbl of ["在跑", "排队推演", "已完成", "失败", "收尾红线", "现在", "拖动平移"]) has(h, lbl);
     has(h, "本人");
-    // 默认视口总宽为 24 小时
+    // 默认选「近景」且视口总宽小于 24 小时，渲染四档 .seg 分段开关且无原生 <select>
+    has(h, 'class="seg colab-tl-seg"', "时间线顶栏应渲染 .seg 分段开关");
+    ok(!/<section class="colab-tl-sec"[\s\S]*?<select\b/.test(h), "时间线严禁使用原生 <select>");
+    has(h, 'data-colab-tl-win="near" data-colab-tl-pid="colab:boss" class="on" aria-pressed="true"', "默认应选中「近景」档");
+    for (const lbl of ["近景", "24 小时", "7 天", "全部"]) has(h, lbl);
     const defGeom = run(C, 'COLAB_TL_GEOM["colab:boss"]');
-    ok(defGeom && Math.abs((defGeom.t1 - defGeom.t0) - 24 * 3600) < 1, `默认视口总宽应为 24h，实际=${defGeom && (defGeom.t1 - defGeom.t0)}`);
+    ok(defGeom && (defGeom.t1 - defGeom.t0) < 24 * 3600 && Math.abs((defGeom.t1 - defGeom.t0) - 5 * 3600) < 1, `默认近景视口应紧凑小于 24h（预期 5h），实际=${defGeom && (defGeom.t1 - defGeom.t0)}`);
     ok(!h.includes('data-colab-tl-now="colab:boss"'), "未拖动/缩放时不显示「回到现在」按钮");
-    // 2. 空池与缺失 timeline 仍常驻展示完整 24h 画布、now 线与清爽空态提示
+    // 切换「24 小时」档位恢复 24h 口径
+    run(C, 'colabTimelineSetMode("colab:boss", "day")');
+    const dayGeom = run(C, 'COLAB_TL_GEOM["colab:boss"]');
+    ok(dayGeom && Math.abs((dayGeom.t1 - dayGeom.t0) - 24 * 3600) < 1, `24 小时档视口总宽应为 24h，实际=${dayGeom && (dayGeom.t1 - dayGeom.t0)}`);
+    has(el(C, "view").innerHTML, 'data-colab-tl-win="day" data-colab-tl-pid="colab:boss" class="on" aria-pressed="true"');
+    // 2. 空池与缺失 timeline 仍常驻展示紧凑近景画布、now 线与清爽空态提示
     const emptySnap = structuredClone(snap);
     emptySnap.colab_pools[0].timeline = {now: snap.generated, win_start: snap.generated - 86400, win_end: snap.generated, days: 1, truncated: false, lanes: [], items: []};
     const CEmpty = mkCtx(ovSrc, emptySnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe});
@@ -6109,6 +6118,21 @@ module.exports = function register(ctx) {
     has(hEmpty, 'data-colab-tl-empty="1"', "空池应展示清爽空态提示");
     has(hEmpty, "当前窗口内暂无运行或排队记录，可向左拖动查看更早历史");
     has(hEmpty, 'class="colab-tl-now"', "空池时间线应保留 now 红竖线");
+    const emptyGeom = run(CEmpty, 'COLAB_TL_GEOM["colab:boss"]');
+    ok(emptyGeom && (emptyGeom.t1 - emptyGeom.t0) === 6 * 3600, `空池近景应落回 6h 紧凑窗，实际=${emptyGeom && (emptyGeom.t1 - emptyGeom.t0)}`);
+    // 无在跑/排队但有 6h 内刚完成任务时，近景适度左扩包住（总宽仍 < 24h）；仅有更早完成任务时保持 6h
+    const recentDoneSnap = structuredClone(snap);
+    const rdNow = recentDoneSnap.generated;
+    recentDoneSnap.colab_pools[0].timeline = {
+      now: rdNow, win_start: rdNow - 86400, win_end: rdNow, days: 1, truncated: false,
+      lanes: [{id: "colab-a100-hot", host_id: "colab-a100-hot", label: "colab-a100-hot", accel: "A100", state: "idle", card_deadline: null, is_virtual: false}],
+      items: [{id: "rd-1", lane_id: "colab-a100-hot", kind: "done", start_ts: rdNow - 3.5 * 3600, end_ts: rdNow - 3 * 3600, owner: "boss", project: "proj-a", job: "recent_job", accel: "A100", est_switch_ts: null, over_budget: false, is_mine: true, redacted: false}],
+    };
+    const CRd = mkCtx(ovSrc, recentDoneSnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe});
+    const hRd = page(CRd, "#/colab/mine/colab%3Aboss");
+    const rdGeom = run(CRd, 'COLAB_TL_GEOM["colab:boss"]');
+    ok(rdGeom && (rdGeom.t1 - rdGeom.t0) < 24 * 3600 && rdGeom.t0 <= rdNow - 3.5 * 3600, `仅有近期完成任务时近景应左扩包住且小于 24h：${JSON.stringify(rdGeom)}`);
+    has(hRd, 'data-tl-item="rd-1"', "近期完成任务应在默认近景内可见");
     const noTlSnap = structuredClone(snap);
     delete noTlSnap.colab_pools[0].timeline;
     const CNoTl = mkCtx(ovSrc, noTlSnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe});
@@ -6117,7 +6141,7 @@ module.exports = function register(ctx) {
     has(hNoTl, 'data-colab-timeline="colab:boss"', "缺失 timeline 时也应常驻展示空时间线画布");
     has(hNoTl, 'data-colab-tl-empty="1"');
 
-    // 2b. 拖拽平移、点击左栏链接不误拖拽、轮询保持偏移、「回到现在」复位、左拖超 24h 按需拉取 /timeline?days=7 及截断提示
+    // 2b. 拖拽平移、点击左栏链接不误拖拽、轮询保持偏移与档位、点分段按钮/回到现在复位、切 7天/全部与左拖超 24h 按需拉取历史、截断/403/切池复位
     const panSnap = structuredClone(snap);
     const panNow = panSnap.generated;
     panSnap.colab_pools[0].timeline = {
@@ -6135,16 +6159,28 @@ module.exports = function register(ctx) {
       tlCalls.push(u);
       if (u.startsWith("api/colab/pools/colab:boss/timeline")) {
         if (tlMode === "403") return {ok: false, status: 403, headers: {get: () => null}, json: async () => ({error: "forbidden"})};
+        const reqDays = u.includes("days=60") ? 60 : 7;
+        if (tlMode === "empty") {
+          return {
+            ok: true, status: 200, headers: {get: () => '"tl-empty"'},
+            json: async () => ({now: panNow, win_start: panNow - reqDays * 86400, win_end: panNow, days: reqDays, truncated: false, lanes: [], items: []}),
+          };
+        }
         return {
-          ok: true, status: 200, headers: {get: () => '"tl-v1"'},
+          ok: true, status: 200, headers: {get: () => `"tl-v-${reqDays}"`},
           json: async () => ({
-            now: panNow, win_start: panNow - 7 * 86400, win_end: panNow + 3600, days: 7, truncated: true,
+            now: panNow, win_start: panNow - reqDays * 86400, win_end: panNow + 3600, days: reqDays, truncated: true,
             lanes: [
               {id: "colab-a100-hot", host_id: "colab-a100-hot", label: "colab-a100-hot", accel: "A100", state: "running", card_deadline: panNow + 3600, is_virtual: false},
             ],
-            items: [
-              {id: "old-hist-1", lane_id: "colab-a100-hot", kind: "done", start_ts: panNow - 3 * 86400, end_ts: panNow - 3 * 86400 + 3600, owner: "boss", project: "proj-a", job: "old_hist_job", accel: "A100", est_switch_ts: null, over_budget: false, is_mine: true, redacted: false},
-            ],
+            items: reqDays === 60
+              ? [
+                {id: "oldest-45d", lane_id: "colab-a100-hot", kind: "done", start_ts: panNow - 45 * 86400, end_ts: panNow - 45 * 86400 + 3600, owner: "boss", project: "proj-a", job: "oldest_job", accel: "A100", est_switch_ts: null, over_budget: false, is_mine: true, redacted: false},
+                {id: "old-hist-1", lane_id: "colab-a100-hot", kind: "done", start_ts: panNow - 3 * 86400, end_ts: panNow - 3 * 86400 + 3600, owner: "boss", project: "proj-a", job: "old_hist_job", accel: "A100", est_switch_ts: null, over_budget: false, is_mine: true, redacted: false},
+              ]
+              : [
+                {id: "old-hist-1", lane_id: "colab-a100-hot", kind: "done", start_ts: panNow - 3 * 86400, end_ts: panNow - 3 * 86400 + 3600, owner: "boss", project: "proj-a", job: "old_hist_job", accel: "A100", est_switch_ts: null, over_budget: false, is_mine: true, redacted: false},
+              ],
           }),
         };
       }
@@ -6165,26 +6201,55 @@ module.exports = function register(ctx) {
         return null;
       },
     };
+    const clickSeg = mode => {
+      const target = {
+        closest(sel) {
+          if (sel === "[data-colab-tl-win]") return {
+            getAttribute: k => k === "data-colab-tl-win" ? mode : k === "data-colab-tl-pid" ? "colab:boss" : null,
+            dataset: {colabTlWin: mode, colabTlPid: "colab:boss"},
+          };
+          return null;
+        },
+      };
+      ctx.fire(CPan, "click", target);
+    };
     // 点击左栏链接不触发拖拽态
     ctx.fire(CPan, "pointerdown", linkTarget, {button: 0, pointerId: 1, pointerType: "mouse", clientX: 40, clientY: 20});
     ok(run(CPan, "COLAB_TL_DRAG === null"), "点击左栏 .colab-tl-lane-link 不得启动拖拽");
-    // 鼠标向右拖动画布 40px（约回溯 1.4h，左边界约 -23.4h，仍未超 24h）
-    const g0 = run(CPan, 'COLAB_TL_GEOM["colab:boss"]');
+    // 默认近景为 1h（< 24h）
+    const gNear0 = run(CPan, 'COLAB_TL_GEOM["colab:boss"]');
+    ok(gNear0 && Math.abs((gNear0.t1 - gNear0.t0) - 3600) < 1, `panSnap 默认近景应为 1h，实际=${gNear0 && (gNear0.t1 - gNear0.t0)}`);
+    // 鼠标向右拖动画布 40px（仍在 24h 内，不触发历史拉取）
     ctx.fire(CPan, "pointerdown", boxTarget, {button: 0, pointerId: 2, pointerType: "mouse", clientX: 300, clientY: 40});
     ctx.fire(CPan, "pointermove", boxTarget, {pointerId: 2, clientX: 340, clientY: 40});
     ctx.fire(CPan, "pointerup", boxTarget, {pointerId: 2, clientX: 340, clientY: 40});
     const g1 = run(CPan, 'COLAB_TL_GEOM["colab:boss"]');
-    ok(g1.t0 < g0.t0 - 1000 && g1.t1 < g0.t1 - 1000, `向右拖动应向左平移视口（${g0.t0} -> ${g1.t0}）`);
+    ok(g1.t0 < gNear0.t0 - 100 && g1.t1 < gNear0.t1 - 100, `向右拖动应向左平移视口（${gNear0.t0} -> ${g1.t0}）`);
     const hDragged = el(CPan, "view").innerHTML;
     clean(hDragged, "#1651 拖动后视图");
     has(hDragged, 'data-colab-tl-now="colab:boss"', "拖动后顶栏应显示「回到现在」按钮");
     has(hDragged, 'data-colab-tl-rng="colab:boss"', "拖动后顶栏应显示当前窗口范围");
+    const tlSecDragged = (hDragged.match(/<section class="colab-tl-sec"[\s\S]*?<\/section>/) || [""])[0];
+    ok(tlSecDragged && !tlSecDragged.includes('class="on" aria-pressed="true"'), "手动拖动脱离预设后不应有高亮分段按钮");
     ok(!tlCalls.some(u => u.includes("/timeline?")), "未超 24h 不应触发历史按需拉取：" + JSON.stringify(tlCalls));
     // 概览轮询推进 generated 后，相对 now 的偏移保留，不跳回默认窗
     const prevOffA = run(CPan, 'COLAB_TL_VIEW["colab:boss"].a');
     run(CPan, "D.generated += 60; D.colab_pools[0].timeline.now = D.generated; render(false);");
     ok(run(CPan, 'COLAB_TL_VIEW["colab:boss"] && COLAB_TL_VIEW["colab:boss"].a === ' + prevOffA), "轮询刷新不应重置拖动后的相对视口偏移");
-    // 点击「回到现在」复位
+    // 点击当前档「近景」按钮即可一键复位并清除「回到现在」
+    clickSeg("near");
+    ok(run(CPan, '!COLAB_TL_VIEW["colab:boss"] && COLAB_TL_MODE["colab:boss"] === "near"'), "点「近景」分段按钮应复位手拖视口");
+    ok(!el(CPan, "view").innerHTML.includes('data-colab-tl-now="colab:boss"'), "复位后应隐藏「回到现在」按钮");
+    // 切「24 小时」并验证轮询保留所选档位
+    clickSeg("day");
+    const gDay = run(CPan, 'COLAB_TL_GEOM["colab:boss"]');
+    ok(gDay && Math.abs((gDay.t1 - gDay.t0) - 24 * 3600) < 1, "切「24 小时」应重置为 24h 窗口");
+    run(CPan, "D.generated += 60; D.colab_pools[0].timeline.now = D.generated; render(false);");
+    ok(run(CPan, 'COLAB_TL_MODE["colab:boss"] === "day"'), "轮询刷新不应重置用户选中的窗口档位");
+    // 拖动后点击「回到现在」复位回「近景」
+    ctx.fire(CPan, "pointerdown", boxTarget, {button: 0, pointerId: 21, pointerType: "mouse", clientX: 300, clientY: 40});
+    ctx.fire(CPan, "pointermove", boxTarget, {pointerId: 21, clientX: 340, clientY: 40});
+    ctx.fire(CPan, "pointerup", boxTarget, {pointerId: 21, clientX: 340, clientY: 40});
     const nowBtnTarget = {
       closest(sel) {
         if (sel === "[data-colab-tl-now]") return {getAttribute: k => k === "data-colab-tl-now" ? "colab:boss" : null, dataset: {colabTlNow: "colab:boss"}};
@@ -6192,28 +6257,57 @@ module.exports = function register(ctx) {
       },
     };
     ctx.fire(CPan, "click", nowBtnTarget);
-    ok(run(CPan, '!COLAB_TL_VIEW["colab:boss"]'), "点击「回到现在」应清除视口偏移");
-    ok(!el(CPan, "view").innerHTML.includes('data-colab-tl-now="colab:boss"'), "复位后应隐藏「回到现在」按钮");
-    // 真实向右拖拽 120px（约回溯 4.2h，左边界超 24h），应自动触发 /timeline?days=7
+    ok(run(CPan, '!COLAB_TL_VIEW["colab:boss"] && COLAB_TL_MODE["colab:boss"] === "near"'), "点击「回到现在」应复位回近景");
+    // 切「24 小时」后向右拖拽 120px（左边界超 24h），应自动触发 /timeline?days=7
+    clickSeg("day");
     ctx.fire(CPan, "pointerdown", boxTarget, {button: 0, pointerId: 3, pointerType: "mouse", clientX: 300, clientY: 40});
     ctx.fire(CPan, "pointermove", boxTarget, {pointerId: 3, clientX: 420, clientY: 40});
     ctx.fire(CPan, "pointerup", boxTarget, {pointerId: 3, clientX: 420, clientY: 40});
     await new Promise(r => setTimeout(r, 0));
     await new Promise(r => setTimeout(r, 0));
     ok(tlCalls.filter(u => u === "api/colab/pools/colab:boss/timeline?days=7").length === 1, "拖拽超 24h 应触发 1 次 /timeline?days=7：" + JSON.stringify(tlCalls));
-    // 移至 3 天前视口应复用已缓存的 days=7 历史并渲染 old-hist-1 与截断提示（不重复请求）
-    run(CPan, 'colabTimelineSetView("colab:boss", D.generated - 3.5 * 86400, D.generated - 2.5 * 86400, D.generated); render(false);');
+    // 切「7 天」复用已缓存的 days=7 历史（不重复请求），渲染 old-hist-1 与截断提示
+    clickSeg("week");
+    const gWeek = run(CPan, 'COLAB_TL_GEOM["colab:boss"]');
+    ok(gWeek && Math.abs((gWeek.t1 - gWeek.t0) - 7 * 86400) < 1, "「7 天」档视口总宽应为 7 天");
     ok(tlCalls.filter(u => u === "api/colab/pools/colab:boss/timeline?days=7").length === 1, "命中 days=7 缓存后不应重复请求");
     const hHist = el(CPan, "view").innerHTML;
     clean(hHist, "#1651 按需历史渲染");
     has(hHist, 'data-tl-item="old-hist-1"', "历史返回后应渲染更早历史任务条");
     has(hHist, 'data-colab-tl-truncated="1"', "truncated=true 时应展示截断提示");
     has(hHist, "更早记录已截断");
-    // 403 失权时清理缓存
+    // 切「全部」触发 /timeline?days=60，加载后覆盖最早记录（45 天前）到当前/最晚预测
+    clickSeg("all");
+    await new Promise(r => setTimeout(r, 0));
+    await new Promise(r => setTimeout(r, 0));
+    ok(tlCalls.filter(u => u === "api/colab/pools/colab:boss/timeline?days=60").length === 1, "切「全部」应触发 /timeline?days=60：" + JSON.stringify(tlCalls));
+    const gAll = run(CPan, 'COLAB_TL_GEOM["colab:boss"]');
+    ok(gAll && gAll.t0 <= panNow - 45 * 86400 && gAll.t1 >= panNow + 3600, `「全部」档应覆盖最早记录到最晚预测：${JSON.stringify(gAll)}`);
+    has(el(CPan, "view").innerHTML, 'data-tl-item="oldest-45d"', "「全部」档应渲染 45 天前的最早历史任务");
+    // 「全部」档无历史记录时保持紧凑可视窗口与空态提示，不隐藏模块
+    tlMode = "empty";
+    run(CPan, 'ensureColabTimeline(D.colab_pools[0], 60, true);');
+    await new Promise(r => setTimeout(r, 0));
+    await new Promise(r => setTimeout(r, 0));
+    const hAllEmpty = el(CPan, "view").innerHTML;
+    has(hAllEmpty, 'data-colab-timeline="colab:boss"', "「全部」无记录时仍须常驻显示时间线模块");
+    has(hAllEmpty, 'data-colab-tl-empty="1"', "「全部」无记录时应显示空态提示");
+    const gAllEmpty = run(CPan, 'COLAB_TL_GEOM["colab:boss"]');
+    ok(gAllEmpty && (gAllEmpty.t1 - gAllEmpty.t0) === 6 * 3600, `「全部」无记录时应落回紧凑 6h 窗口，实际=${gAllEmpty && (gAllEmpty.t1 - gAllEmpty.t0)}`);
+    // 切池复位：离开 colab:boss 到其他池再切回时不得串态
+    const otherPool = structuredClone(panSnap.colab_pools[0]);
+    otherPool.pool_id = "colab:other";
+    otherPool.label = "Other Pool";
+    run(CPan, `D.colab_pools.push(${JSON.stringify(otherPool)});`);
+    page(CPan, "#/colab/mine/colab%3Aother");
+    ok(run(CPan, '!COLAB_TL_MODE["colab:boss"] && !COLAB_TL_VIEW["colab:boss"] && COLAB_TL_FIT_W["colab:boss"] == null'), "切池时应清理旧池的时间线档位与视口状态");
+    page(CPan, "#/colab/mine/colab%3Aboss");
+    ok(run(CPan, 'colabTimelineMode("colab:boss") === "near" && !COLAB_TL_VIEW["colab:boss"]'), "切回原池应默认为近景且无残留视口偏移");
+    // 403 失权时清理缓存与档位状态
     tlMode = "403";
     run(CPan, 'ensureColabTimeline(D.colab_pools[0], 30, true);');
     await new Promise(r => setTimeout(r, 0));
-    ok(run(CPan, '!COLAB_TL_HIST["colab:boss"] && !COLAB_TL_VIEW["colab:boss"]'), "历史接口返回 403 时应清理缓存与视口状态");
+    ok(run(CPan, '!COLAB_TL_HIST["colab:boss"] && !COLAB_TL_VIEW["colab:boss"] && !COLAB_TL_MODE["colab:boss"]'), "历史接口返回 403 时应清理缓存、档位与视口状态");
     // 窄屏 375px 无 620px 最小宽强制横滚
     ok(run(CPan, '(() => { const r = colabTimelineSvgHtml(D.colab_pools[0], D.colab_pools[0].timeline, new Map(), D.generated, 335); return r.width === 335 && !r.svg.includes("min-width:620"); })()'), "窄屏 335px 应 1:1 自适应宽度，不锁死 620px");
 
@@ -6237,7 +6331,12 @@ module.exports = function register(ctx) {
       ],
     };
     const CRich = mkCtx(ovSrc, richSnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe});
-    const hRich = page(CRich, "#/colab/mine/colab%3Aboss");
+    page(CRich, "#/colab/mine/colab%3Aboss");
+    const richNearGeom = run(CRich, 'COLAB_TL_GEOM["colab:boss"]');
+    ok(richNearGeom && (richNearGeom.t1 - richNearGeom.t0) < 24 * 3600, `富场景默认近景应聚焦眼前任务（<24h）：${JSON.stringify(richNearGeom)}`);
+    // 切「24 小时」档展示 3-5h 前的失败任务与已释放历史轨道
+    run(CRich, 'colabTimelineSetMode("colab:boss", "day")');
+    const hRich = el(CRich, "view").innerHTML;
     clean(hRich, "#1647 富场景中文");
     has(hRich, 'data-tl-kind="failed"');
     has(hRich, 'data-tl-switch="q1"');
@@ -6263,13 +6362,20 @@ module.exports = function register(ctx) {
     ok(!hRich.includes(" / \n") && !hRich.includes(" ·  · "), "脱敏 tooltip 不得出现空白拼接");
 
     const CRichEn = mkCtx(ovSrc, richSnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: {...bossMe, lang: "en", resolved_lang: "en"}});
-    const hRichEn = page(CRichEn, "#/colab/mine/colab%3Aboss");
+    page(CRichEn, "#/colab/mine/colab%3Aboss");
+    run(CRichEn, 'colabTimelineSetMode("colab:boss", "day")');
+    const hRichEn = el(CRichEn, "view").innerHTML;
     clean(hRichEn, "#1647 富场景英文");
     const tlMatchEn = hRichEn.match(/<section class="colab-tl-sec"[\s\S]*?<\/section>/);
     ok(tlMatchEn, "英文模式应渲染时间线区块");
     const tlEnBody = tlMatchEn[0].split(richSnap.colab_pools[0].label).join("");
     ok(!/[\u4e00-\u9fff]/.test(tlEnBody), "英文模式时间线不应含裸中文：" + tlEnBody);
     has(tlEnBody, "Planned slot 1");
+    has(tlEnBody, "Near");
+    has(tlEnBody, "24h");
+    has(tlEnBody, "7d");
+    has(tlEnBody, "All");
+    has(tlEnBody, 'aria-label="Timeline window"');
     has(tlEnBody, "Standby");
     has(tlEnBody, "Released");
     has(tlEnBody, "Card deadline");
