@@ -28,7 +28,7 @@ from .model import (
     _is_sample_before_provider_baseline, _mapping_or_empty, _mark_session_stopped_in_tx, _mem_watermark, _new_host_id_for_session,
     _norm_provider_baseline, _persisted_provider_watermark, _queue_cancel_in_tx, _queue_cleanup_in_tx,
     _record_session_cap, _same_sample_stream, _update_mem_watermark, colab_tier_key,
-    is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
+    session_key, is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
 )
 from .guard import delivery_deadline, supply_blocked, result_release_decision, enter_result_rescue
 from .provider import _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
@@ -62,7 +62,7 @@ def _merge_live_sessions(
     for s in sessions:
         if not isinstance(s, Mapping):
             continue
-        sname = str(s.get("name") or "").strip()
+        sname = session_key(s, grab["warm_cards"])
         if not sname or sname == "?":
             continue
         seen_names.add(sname)

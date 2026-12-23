@@ -10,6 +10,7 @@ import time
 
 from . import colab_cli as CC, colab_drive as CD, colab_drive_sync as DS, colab_relay as CR
 from .colab_vm_guard import IDENTITY
+from .colab_pool.model import session_key
 
 
 UPDATE_DEFER_S = 120.0
@@ -190,8 +191,9 @@ class AutoSync:
     def reconcile(self, jobs, sessions):
         """只信任最新获准的会话、端点和租约，不从磁盘上的旧计划自行派发。"""
         host = self.host
-        endpoints = {s["name"]: s.get("endpoint") for s in sessions}
         local = host.state.managed_sessions()
+        cards = {**{job["session_name"]: job for job in jobs}, **local}
+        endpoints = {session_key(s, cards): s.get("endpoint") for s in sessions}
         allowed = {}
         for job in jobs:
             name = job["session_name"]
@@ -465,6 +467,7 @@ class AutoSync:
             self._save_output(job, result, vm_status, log)
 
     def _transfer(self, job, action, log=None):
+        from .colab_host import _session_runner
         host = self.host
         if not job.get("folder_id"):
             raise DS.DriveSyncError("缺少个人目录绑定", kind="binding_conflict")
@@ -521,7 +524,8 @@ class AutoSync:
             if not self._authorized(job):
                 raise ValueError("同步授权到期")
             result = CD.run_remote_drive_action(action, args, auth_provider=provider, server=job["session_name"],
-                                                runner=host.runner, colab_config=host.colab_config,
+                                                runner=_session_runner(host, job["session_name"], job) if job.get("attach_by") == "endpoint" else host.runner,
+                                                colab_config=host.colab_config,
                                                 colab_auth=host.colab_auth, timeout=timeout,
                                                 colab_bin=host.colab_bin, managed_check=authorized, on_step=log)
             if log:

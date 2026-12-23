@@ -22,7 +22,7 @@ from .schedule import _ordered_intents, packing_history
 from .attempts import (
     _enter_releasing_in_tx, _expire_stale_leases_in_tx, _queue_plan_in_conn,
     _next_queued_job_in_conn, _occupied_pool_slots_in_conn, _online_pool_agent_host,
-    _prefetch_board_deps_for_pool,
+    _prefetch_board_deps_for_pool, _check_pool_capacity_in_tx,
 )
 from .billing import _effective_job_limits, _pool_defaults_in_conn, _pstate_balance_hwm_t, _reserve_cu_check_in_conn
 from .budgets import check_cu_budgets
@@ -33,7 +33,8 @@ from .leases import (
 from .model import (
     ColabPoolError, DEFAULT_IDLE_RELEASE_S, GRAB_412_COOL_S, GRAB_429_BASE_S, GRAB_429_CAP_S, GRAB_DEFAULT_SETTINGS,
     GRAB_RECONCILE_ATTENTION_GRACE_S, GRAB_STOP_ALERT_STREAK, GRAB_STOP_RETRY_BASE_S, GRAB_STOP_RETRY_CAP_S, GRAB_SUBMIT_TIMEOUT_S, _ACCEL_CANON,
-    grab_reconcile_overdue,
+    grab_reconcile_overdue, session_key, web_session_key, web_binding, web_candidate, web_adoption_blocked, valid_endpoint, unnamed_session_count,
+    _is_sample_before_provider_baseline,
     _probe_delay, effective_cap, _record_session_cap, _ack_provider_baseline, _actor_name, _clean_str,
     _clear_tier_transient_streak, _has_provider_baseline, _json_loads_dict,
     _mapping_or_empty, _mark_session_stopped_in_tx, _merge_provider_baseline, _new_host_id_for_session,
@@ -684,7 +685,7 @@ def _tick_pool_timeouts_and_absorb_in_tx(
                 sup_jids.add(int(k))
 
     has_reconcile_block = any(t.get("status") == "needs_reconcile" for t in grab["tasks"])
-    occupied = _occupied_pool_slots_in_conn(conn, pid, grab, now)
+    occupied = _new_occupancy(conn, pid, grab, now, pstat)
     if occupied >= max_c or has_reconcile_block or grab.get("lease_frozen"):
         return changed, occupied
     active_task_jids = {
@@ -816,6 +817,14 @@ def _plan_new(
     return decision
 
 
+def _new_occupancy(conn, pid, grab, now, pstat=None):
+    """申请新实例才避让未收编网页会话，收编和复用不重复扣减。"""
+    if pstat is None:
+        from .. import agent as AG
+        pstat = AG.provider_status(pid, t=now)
+    return _occupied_pool_slots_in_conn(conn, pid, grab, now) + unnamed_session_count(pstat.get("sessions") or [], grab["warm_cards"])
+
+
 def _visible_next_check(conn: sqlite3.Connection | None, pid: str, grab: Mapping[str, Any],
                         targets: list[dict[str, Any]], now: float, configured: int, online: bool) -> float | None:
     if not online or grab.get("lease_frozen"):
@@ -823,7 +832,7 @@ def _visible_next_check(conn: sqlite3.Connection | None, pid: str, grab: Mapping
     if conn is None or not any(t.get("status") == "waiting" for t in grab["tasks"]):
         return grab.get("next_check_at")
     plan = _plan_new(conn, pid, grab, targets, now, prov_online=online, board_jobs=None,
-                     occupied=_occupied_pool_slots_in_conn(conn, pid, grab, now),
+                     occupied=_new_occupancy(conn, pid, grab, now),
                      max_c=effective_cap(configured, grab, new_at=now))
     if plan.choice is None and plan.next_check is not None and plan.next_check <= now:
         return None
@@ -863,7 +872,7 @@ def next_colab_grab_due_at(now: float | None = None) -> float | None:
             if not conn.execute("SELECT 1 FROM colab_jobs WHERE pool_id = ? AND status = 'queued' LIMIT 1", (pid,)).fetchone():
                 continue
             max_c = effective_cap(int(row[3]), grab, new_at=cur)
-            if _occupied_pool_slots_in_conn(conn, pid, grab, cur) >= max_c:
+            if _new_occupancy(conn, pid, grab, cur, pstat) >= max_c:
                 continue
             sup_jids = {int(k) for k in (grab.get("suppressed_jobs") or {}) if str(k).isdigit()}
             active_jids = {
@@ -1169,14 +1178,17 @@ def _guard_bindings(pid, grab, sessions):
     """只回传已由 Agent 上线确认的物理身份，避免把供给端协议版本当成单卡证据。"""
     bindings = []
     for session in sessions:
-        name = session["name"]
+        name = session_key(session, grab["warm_cards"])
         card = grab["warm_cards"].get(name)
         if (card and card.get("guard_version") == 1 and card.get("agent_launched")
                 and card.get("vm_launch_op_id") and card.get("instance_id") and card.get("endpoint")
                 and card["endpoint"] == session.get("endpoint") and is_pool_owned_session(name, grab, pool_id=pid)):
             bindings.append(dict(session_name=name, **{k: card.get(k) for k in (
                 "endpoint", "origin_op_id", "host_id", "instance_id", "vm_launch_op_id", "guard_version")}))
-    return bindings
+    web = {k: dict(endpoint=c["endpoint"], adopted=True, attach_by="endpoint")
+           for k, c in grab["warm_cards"].items()
+           if web_binding(k, c) and is_pool_owned_session(k, grab, pool_id=pid)}
+    return bindings, web
 
 
 def _reschedule_after_reconcile(
@@ -1223,7 +1235,7 @@ def handle_provider_heartbeat(
     usage_saved, drive_saved = _save_heartbeat_metrics(pid, owner, now, body)
 
     assignments: list[dict[str, Any]] = []
-    bindings = []
+    bindings, web_bindings = [], {}
     accepted: list[str] = []
     reconciled_results: list[dict[str, Any]] = []
     sessions_ok = bool(hb_rec.get("sessions_ok", True))
@@ -1259,7 +1271,7 @@ def handle_provider_heartbeat(
                     from_reconciled=bool(hb_rec.get("reconciled", True)),
                     defer_watermark=True, conn=conn, orphan_context=(hb_inflight, events),
                 )
-                bindings = _guard_bindings(pid, grab, hb_rec["sessions"])
+                bindings, web_bindings = _guard_bindings(pid, grab, hb_rec["sessions"])
                 accepted, rec_changed = _consume_guard_events(grab, body, events, pid)
                 from . import sync
                 rec_changed |= sync.exchange(conn, pid, grab, hb_rec, body, now, assignments, events)
@@ -1331,7 +1343,7 @@ def handle_provider_heartbeat(
         "drive_saved": drive_saved,
         "reconciled": reconciled_results,
         "reconcile_accepted": bool(hb_rec.get("reconciled")),
-        "guard_bindings": bindings,
+        "guard_bindings": bindings, "web_bindings": web_bindings,
         "accepted_guard_event_ids": accepted, "sync_assignments": assignments,
         **public_assignment(pool, hb_rec),
         "tick": (tick_out.get("pools") or {}).get(pid),
@@ -1884,10 +1896,48 @@ def handle_provider_ack(
     return {**ack_res, "detail": detail}
 
 
+def _adoption_target(pid, grab, requested, endpoint, now):
+    """在写事务内重读最新心跳，禁止按旧列表收编、覆盖托管键或认领在途卡。"""
+    from .. import agent as AG
+    status = AG.provider_status(pid, t=now)
+    sessions = status.get("sessions") or []
+    if not (status["online"] and status["reconciled"] and status.get("sessions_complete")) or grab.get("lease_frozen"):
+        raise ColabPoolError(409, "供给侧离线、未完成对账或池已冻结")
+    if not _sessions_snapshot_trustworthy(status["sessions_ok"], sessions, grab=grab)[0]:
+        raise ColabPoolError(409, "供给侧会话身份有歧义，请重新核对")
+    field, value = ("name", requested) if requested else ("endpoint", endpoint)
+    live = next((s for s in sessions if s.get(field) == value), None)
+    if not live:
+        raise ColabPoolError(404, "当前供给侧未找到该远端实例")
+    if requested and endpoint and live.get("endpoint") != endpoint:
+        raise ColabPoolError(409, "会话名和端点不匹配")
+    name = requested or web_session_key(endpoint)
+    cards = grab["warm_cards"]
+    ep = live.get("endpoint")
+    if ep and any(k != name and c.get("endpoint") == ep for k, c in cards.items()):
+        raise ColabPoolError(409, "端点已被其他托管卡占用")
+    existing = cards.get(name)
+    if existing and existing.get("endpoint") != ep:
+        raise ColabPoolError(409, "托管会话与当前实例端点不符")
+    if not requested:
+        if not status.get("has_sample_identity") or _is_sample_before_provider_baseline(
+                _provider_sample_baseline(pid, grab), boot_id=status.get("boot_id"),
+                sample_seq=status.get("sample_seq"), observed_at=status.get("observed_at")):
+            raise ColabPoolError(409, "网页实例需要完整的新鲜采样")
+        if existing and web_binding(name, existing) and is_pool_owned_session(name, grab, pool_id=pid):
+            return name, live
+        if not web_candidate(live):
+            raise ColabPoolError(409, "请选择在线的网页 GPU 实例")
+        if web_adoption_blocked(live, grab, status):
+            raise ColabPoolError(409, "实例已有在途操作或身份冲突")
+    return name, live
+
+
 def adopt_manual_session(
     pool_id: str,
-    session_name: str,
+    session_name: str = "",
     *,
+    endpoint: str | None = None,
     who: Actor | str | None,
     host_id: str | None = None,
     instance_id: str | None = None,
@@ -1897,24 +1947,19 @@ def adopt_manual_session(
     LS.need("收编手工 Colab 热卡")
     ensure_migrated()
     pid = need_pool_member(pool_id, who)
-    sname = _clean_str(session_name, "session_name", 80, required=True)
-    assert sname is not None
-    if sname == "?":
-        raise ColabPoolError(400, "无法收编无本地名称的孤儿会话，请先在供给侧核对")
+    requested = _clean_str(session_name, "session_name", 80)
+    if endpoint and not valid_endpoint(endpoint):
+        raise ColabPoolError(400, "endpoint 格式无效")
+    if requested == "?" or (not requested and not endpoint):
+        raise ColabPoolError(400, "请提供 CLI 会话名或网页实例端点")
+    if not requested and (host_id or instance_id):
+        raise ColabPoolError(400, "网页实例身份由看板分配")
     now = util.now() if t is None else float(t)
     actor = _actor_name(who) or (colab_pool_owner(pid) or "")
 
-    from .. import agent as AG
-    pstat = AG.provider_status(pid, t=now)
-    if not (pstat["online"] and pstat["reconciled"]):
-        raise ColabPoolError(409, f"Colab 池 {pid} 的供给侧守护当前离线或尚未对账，无法收编手工热卡")
-    live_sess = next((s for s in (pstat.get("sessions") or []) if str(s.get("name") or "") == sname), None)
-    if live_sess is None:
-        raise ColabPoolError(404, f"供给侧当前活跃会话中找不到 {sname}，请确认该会话正在运行")
-
     # 收编手工热卡前先执行切主冻结检查并落库，已冻结时直接 409 拒绝生成新 launching 预留
     if is_pool_dispatch_frozen(pid, t=now):
-        raise ColabPoolError(409, f"Colab 池 {pid} 因主备切换已整池冻结，请先核实并解冻后再收编手工热卡")
+        raise ColabPoolError(409, "供给侧离线、未完成对账或池已冻结，无法收编")
 
     history = packing_history(pid, now)
     board_jobs = _prefetch_board_deps_for_pool(pid, now)
@@ -1929,6 +1974,8 @@ def adopt_manual_session(
         assert row is not None
         pstate, grab = _pool_grab(row)
         targets = _pool_effective_targets(row, grab)
+        sname, live_sess = _adoption_target(pid, grab, requested, endpoint, now)
+        web = not requested
 
         # 严禁手工收编正在自动抢卡/对账中的在途会话
         inflight_snames = {
@@ -1941,6 +1988,8 @@ def adopt_manual_session(
 
         existing_card = (grab.get("warm_cards") or {}).get(sname)
         if isinstance(existing_card, dict) and is_pool_owned_session(sname, grab, pool_id=pid):
+            if web and not web_binding(sname, existing_card):
+                raise ColabPoolError(409, "端点已被其他托管卡占用")
             already_adopted = True
             card = copy.deepcopy(existing_card)
         else:
@@ -1948,14 +1997,16 @@ def adopt_manual_session(
             hm = bool(live_sess.get("high_mem"))
             eff_hid = _clean_str(host_id, "host_id", 64) if host_id else (str(live_sess.get("host_id") or "") or _new_host_id_for_session(sname))
             eff_iid = _clean_str(instance_id, "instance_id", 64) if instance_id else (str(live_sess.get("instance_id") or "") or f"inst-{secrets.token_hex(5)}")
+            if web:
+                _check_pool_capacity_in_tx(conn, pid, eff_hid, now, grab=grab)
             open_att = conn.execute(
                 "SELECT attempt_id, status FROM colab_attempts WHERE host_id = ? AND status IN ('running', 'stopping') LIMIT 1",
                 (eff_hid,),
             ).fetchone()
             if open_att is not None:
                 raise ColabPoolError(409, f"会话 {sname}（{eff_hid}）已有未结束执行尝试 {open_att[0]}，不能重复收编")
-            grab.setdefault("adopted_sessions", {})[sname] = {
-                "session_name": sname,
+            identity = {
+                "session_name": sname, "attach_by": "endpoint" if web else "name",
                 "adopted_by": actor,
                 "adopted_at": round(now, 3),
                 "accel": acc,
@@ -1964,17 +2015,12 @@ def adopt_manual_session(
                 "host_id": eff_hid,
                 "instance_id": eff_iid,
             }
+            grab.setdefault("adopted_sessions", {})[sname] = identity
             adopt_base = _provider_sample_baseline(pid, grab)
             card = {
-                "session_name": sname,
-                "host_id": eff_hid,
-                "instance_id": eff_iid,
-                "endpoint": str(live_sess.get("endpoint") or ""),
-                "accel": acc,
-                "high_mem": hm,
+                **identity,
                 "state": "warm_idle",
                 "adopted": True,
-                "adopted_by": actor,
                 "born_at": live_sess.get("born_at"),
                 "created_at": round(now, 3),
                 "first_idle_at": round(now, 3),

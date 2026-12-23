@@ -2747,6 +2747,7 @@ def provider_record_heartbeat(
     now = util.now() if t is None else float(t)
     sessions_ok = bool(body.get("sessions_ok", True))
     from .colab_pool.schedule import session_born_at
+    from .colab_pool.model import valid_endpoint
     raw_sessions = body.get("sessions")
     sessions: list[dict[str, Any]] = []
     has_ambiguous = bool(body.get("sessions_ambiguous", False))
@@ -2755,7 +2756,7 @@ def provider_record_heartbeat(
             if not isinstance(item, Mapping):
                 continue
             sname = str(item.get("name") or "").strip()
-            if not sname:
+            if not sname or (item.get("endpoint") and not valid_endpoint(item["endpoint"])):
                 continue
             sessions.append({
                 "name": sname[:80],
@@ -2785,6 +2786,7 @@ def provider_record_heartbeat(
             row = _provider_row(conn, pid) if conn is not None else None
             if row:
                 grab = _norm_colab_grab(json.loads(row[0]).get("grab"))
+                count = unnamed_session_count(sessions, grab["warm_cards"])
     complete, _ = _sessions_snapshot_trustworthy(
         sessions_ok, sessions, ambiguous=has_ambiguous, grab=grab, inflight=bool(body.get("inflight_ops")))
     complete = bool(complete and isinstance(raw_sessions, list) and len(raw_sessions) == len(sessions)

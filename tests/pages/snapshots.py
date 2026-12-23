@@ -3342,6 +3342,12 @@ def overview_colab():
                     "guard_version": 1, "guard_state": "idle", "result_state": "confirmed",
                 },
             ],
+            "manual_sessions": [
+                {"source": "cli", "name": "manual-l4-dev", "session_name": "manual-l4-dev", "endpoint": "demo-cli",
+                 "adoptable": True, "accel": "L4", "high_mem": False, "status": "ACTIVE", "host_id": None, "instance_id": "inst-man-l4"},
+                {"source": "web", "name": "?", "session_name": "", "endpoint": "demo-web",
+                 "adoptable": True, "accel": "T4", "high_mem": False, "status": "ACTIVE", "host_id": None, "instance_id": None},
+            ],
             "adoptable_sessions_count": 1,
             "adoptable_sessions": [{
                 "name": "manual-l4-dev", "accel": "L4", "high_mem": False, "status": "ACTIVE",

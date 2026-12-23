@@ -1636,6 +1636,7 @@ def _occupied_pool_slots_in_conn(
     now: float,
     *,
     include_inflight_grabs: bool = True,
+    include_idle_web: bool = True,
     exclude_host_id: str | None = None,
     exclude_task_ids: set[str] | frozenset[str] = frozenset(),
 ) -> int:
@@ -1656,7 +1657,9 @@ def _occupied_pool_slots_in_conn(
     for c in (grab.get("warm_cards") or {}).values():
         if not isinstance(c, Mapping):
             continue
-        if not c.get("slot_states") and str(c.get("state") or "") not in ("releasing", "draining_release", "launching", "resetting", "start_pending", "reconcile_hold"):
+        # 网页卡收编时即占名额。推演会单独添加可复用的待命槽。
+        idle_web = include_idle_web and c.get("attach_by") == "endpoint" and c.get("state") == "warm_idle"
+        if not idle_web and not c.get("slot_states") and str(c.get("state") or "") not in ("releasing", "draining_release", "launching", "resetting", "start_pending", "reconcile_hold"):
             continue
         chid = str(c.get("host_id") or "").strip()
         if exclude_host_id and chid == exclude_host_id:
@@ -1730,7 +1733,7 @@ def _enter_releasing_in_tx(
             **project_vm_identity(card),
             "orphan": bool(card.get("orphan")),
             "guard_version": card.get("guard_version"),
-            "adopted": bool(card.get("adopted")),
+            "adopted": bool(card.get("adopted")), "attach_by": card.get("attach_by", "name"),
         },
         stop_op,
         now,

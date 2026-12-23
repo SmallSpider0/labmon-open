@@ -45,7 +45,7 @@ from . import colab_host_win as HW
 from .colab_pool import sharing
 from .colab_pool.provider import launch_action
 from .colab_drive_setup import DriveSetup
-from .colab_pool.model import COLAB_ACCEL_SPECS, SINGLE_SHAPE_ACCELS, _sessions_snapshot_trustworthy, unnamed_session_count
+from .colab_pool.model import COLAB_ACCEL_SPECS, SINGLE_SHAPE_ACCELS, _sessions_snapshot_trustworthy, unnamed_session_count, session_key, web_binding, valid_endpoint
 from . import colab_drive as CD
 from . import colab_launch as CLN
 from . import colab_relay as CR
@@ -158,6 +158,8 @@ def parse_colab_sessions(output: str, *, rc: int = 0) -> tuple[list[dict[str, An
     for ln in non_empty_lines:
         m = _SESSION_LINE_RE.match(ln)
         if m:
+            if not valid_endpoint(m.group("endpoint")):
+                return [], "会话端点格式无效"
             name = m.group("name").strip()
             hw = m.group("hw").strip()
             accel = "CPU" if hw.upper() in ("NONE", "CPU", "") else hw
@@ -237,6 +239,8 @@ def list_colab_sessions(
     """只读列出本账号全部活跃 Colab 会话（在 deadline 预算内对 SSLError/transient 瞬断做有界重试）。
     返回 (sessions, error_or_none, error_kind)。"""
     argv = CR.build_colab_argv(colab_bin, "sessions", colab_config=colab_config, colab_auth=colab_auth)
+    if runner is CC.transport and (python := CC.assignment_python(colab_bin)):
+        runner = CC.endpoint_runner(runner, "", python=python)
     eff_deadline = deadline if deadline is not None else (time.monotonic() + CC.READ_DEADLINE_S)
     try:
         rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=eff_deadline, idempotent=True)
@@ -303,19 +307,24 @@ def stop_colab_session(
     wait: Callable[[float], None] = time.sleep,
     verify_sessions: bool = True,
     expected_endpoint: str | None = None,
+    attach_by: str = "name",
     adopted: bool = False,
     on_notice: Callable[[str | None, str | None], None] | None = None,
 ) -> dict[str, Any]:
     """两阶段幂等 `colab stop`：在 deadline 预算内对 SSLError 等瞬断做有界重试，随后复查 sessions 确权消失。"""
     if session_name.strip() in ("", "?") or not (adopted or CLP.is_managed_session_name(session_name)):
         return {"ok": False, "confirmed": False, "error_kind": "forbidden", "session_name": session_name}
+    web = attach_by == "endpoint"
+    if web and not web_binding(session_name, dict(adopted=adopted, endpoint=expected_endpoint, attach_by=attach_by)):
+        return dict(ok=False, confirmed=False, error_kind="forbidden", session_name=session_name)
     eff_deadline = deadline if deadline is not None else (time.monotonic() + DEFAULT_STOP_DEADLINE_S)
     # 给第二阶段留出复核窗口，两阶段各自的锁等待、子进程与退避都计入总预算。
     left = max(0.0, eff_deadline - time.monotonic())
     stop_deadline = eff_deadline - min(30.0, left / 3) if verify_sessions else eff_deadline
     argv = CR.build_colab_argv(colab_bin, "stop", colab_config=colab_config, colab_auth=colab_auth, server=session_name)
     try:
-        rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=stop_deadline, idempotent=True)
+        rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=stop_deadline, idempotent=True,
+                                endpoint=expected_endpoint if web else None)
     except (OSError, subprocess.SubprocessError) as exc:
         rc, out, err = -1, "", str(exc)
     raw_combined = "\n".join(x for x in (out, err) if x)
@@ -324,7 +333,7 @@ def stop_colab_session(
         if cur_v or lat_v:
             on_notice(cur_v, lat_v)
     combined = CC.strip_traceback_frames(raw_combined)
-    if rc != 0 and not CC.NO_SESSIONS_RE.fullmatch(combined):
+    if rc != 0 and not CC.NO_SESSIONS_RE.fullmatch(combined) and not (web and CC.summary_kind(combined) == "reclaimed"):
         kind = CC.classify_error(combined, command="stop")
         return {
             "ok": False, "confirmed": False, "session_name": session_name,
@@ -343,13 +352,13 @@ def stop_colab_session(
         }
     # 只有停前核实过的端点也已消失，才可排除停后丢名。
     if (_has_ambiguous_sessions(sessions) or (unnamed_session_count(sessions) and not expected_endpoint)
-            or any(expected_endpoint and s.get("endpoint") == expected_endpoint and s["name"] != session_name for s in sessions)):
+            or (not web and any(expected_endpoint and s.get("endpoint") == expected_endpoint and s["name"] != session_name for s in sessions))):
         return {
             "ok": False, "confirmed": False, "session_name": session_name,
             "status": "probe_error", "error": f"停卡后会话身份仍有歧义，无法确认 {session_name} 已释卡",
             "error_kind": "ambiguous",
         }
-    still_there = any(s["name"] == session_name for s in sessions)
+    still_there = any((s["endpoint"] == expected_endpoint if web else s["name"] == session_name) for s in sessions)
     if still_there:
         return {
             "ok": False, "confirmed": False, "session_name": session_name,
@@ -395,7 +404,7 @@ class ProviderLocalState:
             "inflight_ops": {},
             "pending_acks": {},
             "completed_ops": {},
-            "managed_sessions": {}, "guard_events": {}, "outage": {},
+            "managed_sessions": {}, "web_bindings": {}, "guard_events": {}, "outage": {},
         }
 
     def _load(self) -> dict[str, Any]:
@@ -416,7 +425,7 @@ class ProviderLocalState:
         st["sample_seq"] = int(raw_sseq)
         if raw.get("pool_id", self.pool_id) != self.pool_id:
             raise ValueError("供给端状态不属于本池")
-        for field in ("drive_attempts", "drive_probe", "colab_cli", "inflight_ops", "pending_acks", "completed_ops", "managed_sessions", "guard_events", "outage"):
+        for field in ("drive_attempts", "drive_probe", "colab_cli", "inflight_ops", "pending_acks", "completed_ops", "managed_sessions", "web_bindings", "guard_events", "outage"):
             if field not in raw:
                 continue
             val = raw[field]
@@ -433,6 +442,17 @@ class ProviderLocalState:
                 parsed_map[str(k)] = dict(v)
             st[field] = parsed_map
         return st
+
+    def web_bindings(self, bindings=None):
+        """只缓存核对用的托管键和端点，防止重启时把待命卡当作未决申请。"""
+        with self._lock:
+            if bindings is not None:
+                clean = {name: dict(attach_by="endpoint", adopted=True, endpoint=card["endpoint"])
+                         for name, card in bindings.items() if web_binding(name, card)}
+                if clean != self.data["web_bindings"]:
+                    self.data["web_bindings"] = clean
+                    self._save_unlocked()
+            return dict(self.data["web_bindings"])
 
     def sample_seq(self) -> int:
         with self._lock:
@@ -602,6 +622,7 @@ class ProviderLocalState:
     def drop_managed_session(self, session_name: str) -> None:
         with self._lock:
             changed = self.data["managed_sessions"].pop(session_name, None) is not None
+            changed |= self.data["web_bindings"].pop(session_name, None) is not None
             # 停卡可能早于首次启动对账。撤销收编凭证，仍保留在途记录防止重投再次启动。
             for rec in self.data["inflight_ops"].values():
                 if rec.get("op") == "launch_worker" and rec.get("session_name") == session_name and rec.get("adopted"):
@@ -797,6 +818,18 @@ class BoardTransport:
 def _instance_lock(path: Path):
     # 独立锁文件不随状态 JSON 原子替换。文件描述符默认不可继承，exec 成功时内核关锁。
     return osutil.file_lock(path.with_suffix(".lock"), nonblocking=True)
+
+
+def _session_runner(host, name, binding):
+    runner = getattr(host, "runner", None)
+    managed = getattr(getattr(host, "state", None), "managed_sessions", None)
+    local = (managed().get(name) or {}) if managed else {}
+    target = local if local.get("attach_by") == "endpoint" else binding
+    if target.get("attach_by") != "endpoint":
+        return runner
+    if not web_binding(name, target):
+        raise CR.ProbeError("网页实例身份不符", "stop_endpoint")
+    return CC.endpoint_runner(runner, target["endpoint"])
 
 
 class ColabHostDaemon:
@@ -1027,7 +1060,8 @@ class ColabHostDaemon:
         mono = time.monotonic()
         self.watchdog.observe_google(ok=ok, mono=mono)
         if ok:
-            self._live_names = {s["name"] for s in raw_s}
+            cards = self._session_cards()
+            self._live_names = {session_key(s, cards) for s in raw_s}
         if ok and self.watchdog.offline_since is None:
             elapsed = self.state.data["outage"].get("board", {}).get("elapsed")
             if elapsed:
@@ -1035,11 +1069,21 @@ class ColabHostDaemon:
         sid, sseq, obs_at = self._next_sample_meta()
         return raw_s, ls_err, ls_kind, sid, sseq, obs_at
 
+    def _session_cards(self):
+        # 未启动的收编卡只需识别，不据此赋予本地停卡权。启动未回执时沿用在途证明。
+        cards = {**self.state.web_bindings(), **self.state.managed_sessions()}
+        for _, rec in self.state.inflight_items():
+            name = rec.get("session_name")
+            if web_binding(name, rec):
+                cards.setdefault(name, rec)
+        return cards
+
     def _local_ambiguous(self, sessions: Sequence[Mapping[str, Any]]) -> bool:
         pending = self.state.inflight_items() + self.state.pending_ack_items()
         return not _sessions_snapshot_trustworthy(
-            True, sessions, grab={"warm_cards": self.state.managed_sessions()},
-            inflight=any(r.get("op") in ("new", "stop", "launch_worker") for _, r in pending)
+            True, sessions, grab={"warm_cards": self._session_cards()},
+            inflight=any(r.get("op") in ("new", "stop", "launch_worker")
+                         and not web_binding(r.get("session_name"), r) for _, r in pending)
         )[0]
 
     def _is_owned_locally(self, session_name: str, payload: Mapping[str, Any] | None = None) -> bool:
@@ -1052,13 +1096,16 @@ class ColabHostDaemon:
         for k in ("origin_op_id", "endpoint", "instance_id"):
             if local.get(k) and incoming.get(k) and local[k] != incoming[k]:
                 return False
+        if incoming.get("attach_by") == "endpoint" and not web_binding(session_name, incoming):
+            return False
         if _has_adoption(local, incoming):
             return True
         return bool(CLP.is_managed_session_name(session_name, owner=CLP.colab_pool_owner(self.pool_id))
                     and (local.get("origin_op_id") or (local.get("instance_id") and local.get("launch_op_id"))))
 
     def _restore_guard_bindings(self, bindings, sessions):
-        endpoints = {s["name"]: s.get("endpoint") for s in sessions}
+        cards = self._session_cards()
+        endpoints = {session_key(s, cards): s.get("endpoint") for s in sessions}
         local = self.state.managed_sessions()
         for item in bindings:
             name = item.get("session_name")
@@ -1079,7 +1126,7 @@ class ColabHostDaemon:
             if here.get("launch_op_id") and here["launch_op_id"] != op:
                 continue
             self.state.restore_guard(name, here, dict(guard_version=1, launch_op_id=op, instance_id=item["instance_id"],
-                                     endpoint=item["endpoint"], host_id=item.get("host_id"), adopted=_has_adoption(here, pending)), self.clock())
+                                     endpoint=item["endpoint"], attach_by=pending.get("attach_by") or here.get("attach_by"), host_id=item.get("host_id"), adopted=_has_adoption(here, pending)), self.clock())
 
     def _enrich_sessions(self, raw_sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
         m_map = self.state.managed_sessions()
@@ -1087,7 +1134,8 @@ class ColabHostDaemon:
         out: list[dict[str, Any]] = []
         for s in raw_sessions:
             item = dict(s)
-            loc = m_map.get(item["name"])
+            key = session_key(item, m_map)
+            loc = m_map.get(key)
             if loc:
                 # 只沿用同一端点的开卡记录，收编后的进程启动时间不能代表 VM 出生时间。
                 if loc.get("endpoint") and loc["endpoint"] == item.get("endpoint") and not loc.get("adopted"):
@@ -1098,7 +1146,7 @@ class ColabHostDaemon:
                 item["remote_pid"] = loc.get("remote_pid")
                 item.update({k: loc.get(k) for k in ("origin_op_id", "lease_gen", "attempt_id")})
                 item["guard_state"] = loc.get("last_guard_state") or ""
-                item["local_busy"] = bool(item["name"] in pending or (loc.get("launch_op_id") and item["guard_state"] != "idle") or not loc.get("endpoint")
+                item["local_busy"] = bool(key in pending or (loc.get("launch_op_id") and item["guard_state"] != "idle") or not loc.get("endpoint")
                                           or loc["endpoint"] != item.get("endpoint"))
             else:
                 item.setdefault("adopted", False)
@@ -1436,7 +1484,7 @@ class ColabHostDaemon:
                 "inflight_ops": [k for k, _ in self.state.inflight_items()],
                 "sessions_ok": eff_ok,
                 "sessions_ambiguous": ambiguous,
-                "unnamed_session_count": unnamed_session_count(sessions),
+                "unnamed_session_count": unnamed_session_count(sessions, self._session_cards()),
                 "sample_id": eff_sid,
                 "sample_seq": eff_sseq,
                 "observed_at": eff_obs,
@@ -1463,8 +1511,10 @@ class ColabHostDaemon:
             if code == 200:
                 if not (resp.get("duplicate_sample") or resp.get("stale_sample")):
                     if (resp.get("ok") and body["sessions_complete"] and resp.get("reconcile_accepted")
-                            and body["recovery_gen"] == self.recovery.generation and resp.get("guard_bindings")):
-                        self._restore_guard_bindings(resp["guard_bindings"], sessions)
+                            and body["recovery_gen"] == self.recovery.generation):
+                        self.state.web_bindings(resp.get("web_bindings") or {})
+                        if resp.get("guard_bindings"):
+                            self._restore_guard_bindings(resp["guard_bindings"], sessions)
                     self._publish_next(resp.get("public_assignment"))
                     self.auto_sync.reconcile(resp.get("sync_assignments", []) if body["sessions_complete"] else [], sessions)
                 self.state.guard_events(accepted=resp.get("accepted_guard_event_ids") or ())
@@ -1502,7 +1552,8 @@ class ColabHostDaemon:
             self.send_heartbeat(sessions=[], sessions_ok=False, sessions_error=ls_err,
                                 sample_id=init_sid, sample_seq=init_sseq, observed_at=init_obs)
             return {"ok": False, "error": ls_err, "error_kind": ls_kind, "reconciled_ops": []}
-        by_name = {s["name"]: s for s in sessions if s.get("name") != "?"}
+        cards = self._session_cards()
+        by_name = {key: s for s in sessions if (key := session_key(s, cards)) != "?"}
         has_amb = self._local_ambiguous(sessions)
         reconciled_ops: list[dict[str, Any]] = []
         mutated_sessions = False
@@ -1610,7 +1661,7 @@ class ColabHostDaemon:
             blocked.append(f"恢复代次变化 {generation}→{self.recovery.generation}")
         self.reconciled = not blocked
         outcome = "未完成，" + "，".join(blocked) if blocked else "完成"
-        _host_log(f"reconcile 供给端对账{outcome}（{reason} sessions={len(hb_sessions)} unnamed={unnamed_session_count(hb_sessions)} "
+        _host_log(f"reconcile 供给端对账{outcome}（{reason} sessions={len(hb_sessions)} unnamed={unnamed_session_count(hb_sessions, self._session_cards())} "
                   f"reconciled_ops={len(reconciled_ops)}）")
         if self.reconciled:
             self.auto_sync.reconcile(response.get("sync_assignments", []), hb_sessions)
@@ -1671,7 +1722,7 @@ class ColabHostDaemon:
             "endpoint": found["endpoint"], "accel": found["accel"], "high_mem": found["high_mem"],
         }
         # 有未命名会话时先送明确回执，再用原采样上报，避免本次操作被当作未决。
-        if unnamed_session_count(sessions):
+        if unnamed_session_count(sessions, self._session_cards()):
             return dict(res, _sample=(sessions, sid, sseq, obs_at))
         # 分配成功后立即快发会话态心跳，并异步唤醒统计线程刷新 usage 与 Drive 配额（避免阻塞主轮询线程）
         self._request_stats_refresh()
@@ -1692,11 +1743,11 @@ class ColabHostDaemon:
         with CC.session_guard(self.colab_config, name, deadline=deadline, required=False) as acquired:
             if not acquired:
                 return None
-            if payload.get("guard_version"):
+            if payload.get("guard_version") or payload.get("attach_by") == "endpoint":
                 sessions, err, _ = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config,
                                                        colab_auth=self.colab_auth, wait=self.sleep,
                                                        deadline=min(deadline, time.monotonic() + CC.READ_DEADLINE_S))
-                remote = next((s for s in sessions if s["name"] == name), {})
+                remote = next((s for s in sessions if session_key(s, {name: payload}) == name), {})
                 local = self.state.managed_sessions().get(name, {})
                 endpoint = local.get("endpoint") or payload.get("endpoint")
                 if err or _has_ambiguous_sessions(sessions) or not endpoint or remote.get("endpoint") != endpoint:
@@ -1827,12 +1878,12 @@ class ColabHostDaemon:
             "op": "launch_worker", "session_name": sname, "host_id": hid, "instance_id": iid,
             "log": log_path, "started_at": round(self.clock(), 3), "adopted": adopted,
             "launch_retry": payload.get("launch_retry", 0),
-            **{k: payload.get(k) for k in ("lease_gen", "attempt_id", "lease_id", "guard_version", "endpoint", "sync_mode")},
+            **{k: payload.get(k) for k in ("lease_gen", "attempt_id", "lease_id", "guard_version", "endpoint", "attach_by", "sync_mode")},
         })
         _host_log(f"启动远端统一 Agent：op_id={op_id}")
         try:
             started = CR.exec_remote(
-                self.runner, self.colab_bin, "launch_detached", remote_args,
+                _session_runner(self, sname, payload), self.colab_bin, "launch_detached", remote_args,
                 colab_config=self.colab_config, colab_auth=self.colab_auth, server=sname, timeout=CLN.SPAWN_TIMEOUT_S, wait=self.sleep,
                 deadline=min(deadline, time.monotonic() + CLN.SPAWN_TIMEOUT_S + 5),
             )
@@ -1851,7 +1902,7 @@ class ColabHostDaemon:
         pid = valid_pid or 0
         self.state.note_managed_session(sname, {
             "managed": CLP.is_managed_session_name(sname, owner=CLP.colab_pool_owner(self.pool_id)),
-            **{k: payload.get(k) for k in ("lease_gen", "lease_id", "endpoint", "project", "submitted_by", "sync_mode")},
+            **{k: payload.get(k) for k in ("lease_gen", "lease_id", "endpoint", "attach_by", "project", "submitted_by", "sync_mode")},
             **{k: started.get(k) for k in ("guard_version", "guard_pid", "guard_starttime")},
             "adopted": adopted,
             "host_id": hid or None,
@@ -1874,7 +1925,7 @@ class ColabHostDaemon:
             args.update(claim=claim, limit=limit)
         if deadline is not None:
             deadline = min(deadline, time.monotonic() + CLN.CHECK_TIMEOUT_S)
-        reply = CR.exec_remote(self.runner, self.colab_bin, "guard_status", args, colab_config=self.colab_config,
+        reply = CR.exec_remote(_session_runner(self, name, local), self.colab_bin, "guard_status", args, colab_config=self.colab_config,
                                colab_auth=self.colab_auth, server=name, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep, deadline=deadline)
         if reply.get("error") == "租约已切换":
             raise CR.ProbeError("租约已切换", "stop_changed")
@@ -1963,7 +2014,7 @@ class ColabHostDaemon:
         if not self._vm_status(name, current, takeover=True).get("accepted"):
             return
         CD.sync_remote_push_out(**data, auth_provider=provider, colab_config=self.colab_config,
-                                colab_auth=self.colab_auth, colab_bin=self.colab_bin, server=name, runner=self.runner, timeout=90)
+                                colab_auth=self.colab_auth, colab_bin=self.colab_bin, server=name, runner=_session_runner(self, name, local), timeout=90)
 
     def _stop_identity(self, name, local, payload, endpoint):
         """物理启动编号在复用期间不变。启动回执丢失时，托管表可能只剩开卡凭证。"""
@@ -1979,7 +2030,8 @@ class ColabHostDaemon:
             op, iid = key, rec.get("instance_id")
         if payload.get("vm_launch_op_id") and op != payload["vm_launch_op_id"]:
             raise CR.ProbeError("启动编号不匹配", "stop_identity")
-        return dict(local, launch_op_id=op, instance_id=iid, endpoint=endpoint)
+        return dict(local, launch_op_id=op, instance_id=iid, endpoint=endpoint,
+                    adopted=_has_adoption(local, payload), attach_by=local.get("attach_by") or payload.get("attach_by"))
 
     def _verified_stop(self, sname, payload, *, generation=None):
         def failed(kind, *, retry=False, detail=""):
@@ -1997,6 +2049,8 @@ class ColabHostDaemon:
                 return failed("forbidden")
             endpoint = local.get("endpoint") or payload.get("endpoint")
 
+            attach_by = local.get("attach_by") or payload.get("attach_by") or "name"
+
             def check_session():
                 live, err, kind = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config,
                                                       colab_auth=self.colab_auth, deadline=deadline, wait=self.sleep)
@@ -2004,9 +2058,12 @@ class ColabHostDaemon:
                     return failed(kind or "other", retry=True, detail=err)
                 if _has_ambiguous_sessions(live):
                     return failed("ambiguous", retry=True)
-                found = next((s for s in live if s["name"] == sname), None)
+                if attach_by == "endpoint":
+                    found = next((s for s in live if s["endpoint"] == endpoint), None)
+                else:
+                    found = next((s for s in live if s["name"] == sname), None)
                 if not found:
-                    if unnamed_session_count(live) or any(endpoint and s.get("endpoint") == endpoint for s in live):
+                    if (not endpoint and unnamed_session_count(live)) or any(endpoint and s.get("endpoint") == endpoint for s in live):
                         return failed("ambiguous", retry=True)
                     return {"ok": True, "confirmed": True, "session_name": sname, "sessions": live}
                 if not endpoint or found.get("endpoint") != endpoint:
@@ -2037,7 +2094,7 @@ class ColabHostDaemon:
                         if any(payload.get(k) is None for k in keys):
                             return failed("stop_lease")
                         binding = {k: status[k] for k in keys if k in status}
-                        binding.update(guard_version=status["guard_version"], endpoint=endpoint, instance_id=current["instance_id"],
+                        binding.update(guard_version=status["guard_version"], endpoint=endpoint, attach_by=attach_by, instance_id=current["instance_id"],
                                        launch_op_id=current["launch_op_id"], adopted=_has_adoption(local, payload))
                         if status.get("guard_pid"):
                             binding["guard_pid"] = status["guard_pid"]
@@ -2059,7 +2116,7 @@ class ColabHostDaemon:
             if generation is not None and not self._still_offline(generation):
                 return failed("stop_recovered")
             return stop_colab_session(self.runner, self.colab_bin, sname, colab_config=self.colab_config,
-                                      colab_auth=self.colab_auth, expected_endpoint=endpoint, adopted=_has_adoption(local, payload),
+                                      colab_auth=self.colab_auth, expected_endpoint=endpoint, attach_by=attach_by, adopted=_has_adoption(local, payload),
                                       deadline=deadline, wait=self.sleep, on_notice=self._note_cli_update_notice)
 
     def _still_offline(self, generation):
@@ -2155,7 +2212,7 @@ class ColabHostDaemon:
             }
         self.state.mark_inflight(op_id, {
             "op": "stop", "session_name": sname, "host_id": hid, "instance_id": iid,
-            **{k: payload.get(k) for k in ("attempt_id", "lease_gen", "lease_id", "endpoint", "origin_op_id", "orphan", "guard_version", "vm_launch_op_id")},
+            **{k: payload.get(k) for k in ("attempt_id", "lease_gen", "lease_id", "endpoint", "attach_by", "origin_op_id", "orphan", "guard_version", "vm_launch_op_id")},
             "adopted": bool(payload.get("adopted")), "started_at": round(self.clock(), 3), "control_gen": control_gen,
         })
         _host_log(f"执行两阶段停卡 stop：op_id={op_id}")
@@ -2163,7 +2220,7 @@ class ColabHostDaemon:
         if res.get("confirmed"):
             sid, sseq, obs_at = self._next_sample_meta()
             self.state.drop_managed_session(sname)
-            if unnamed_session_count(res.get("sessions") or []):
+            if unnamed_session_count(res.get("sessions") or [], self._session_cards()):
                 return dict(res, op_id=op_id, op="stop", host_id=hid, instance_id=iid,
                             _sample=(res["sessions"], sid, sseq, obs_at))
             # 停卡确认后立即快发会话态心跳，并异步唤醒统计线程刷新 usage 与 Drive 配额（避免阻塞主轮询线程）
@@ -2201,7 +2258,7 @@ class ColabHostDaemon:
                 colab_config=self.colab_config,
                 colab_auth=self.colab_auth,
                 server=sname,
-                runner=self.runner,
+                runner=_session_runner(self, sname, payload),
             )
             return {"op_id": op_id, "op": "drive_sync", "ok": True, "session_name": sname}
         except Exception:  # noqa: BLE001 — 只回传失败类别
@@ -2314,7 +2371,10 @@ class ColabHostDaemon:
                 on_notice=self._note_cli_update_notice,
             )
             sname = str(payload.get("session_name") or "").strip()
-            found = next((s for s in sessions if s["name"] == sname), None)
+            endpoint = payload.get("endpoint")
+            found = next((s for s in sessions if (s["endpoint"] == endpoint if endpoint else s["name"] == sname)), None)
+            if _has_ambiguous_sessions(sessions):
+                found = None
             ack = {"op_id": op_id, "op": "adopt_check", "ok": err is None and found is not None, "session": found,
                    **({"error": err or f"找不到会话 {sname}", "error_kind": kind or "not_found"} if (err or not found) else {})}
         else:
@@ -2362,7 +2422,7 @@ class ColabHostDaemon:
         check: dict[str, Any] = {"pid": valid_pid, "starttime": starttime}
         try:
             res = CR.exec_remote(
-                self.runner, self.colab_bin, "launch_check", check,
+                _session_runner(self, sname, payload), self.colab_bin, "launch_check", check,
                 colab_config=self.colab_config, colab_auth=self.colab_auth, server=sname, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep,
             )
         except CR.ProbeError as exc:
@@ -2514,7 +2574,7 @@ class ColabHostDaemon:
                                                        colab_auth=self.colab_auth, wait=self.sleep)
                 if err or _has_ambiguous_sessions(sessions):
                     return None, None, {}
-            if not rec.get("endpoint") or not any(s["name"] == name and s.get("endpoint") == rec["endpoint"] for s in sessions):
+            if not rec.get("endpoint") or not any(session_key(s, {name: rec}) == name and s.get("endpoint") == rec["endpoint"] for s in sessions):
                 return None, None, {}
         pid, stamp = _inflight_remote_proc(local, rec, rec.get("instance_id"))
         if not rec.get("guard_version") or (pid and local.get("guard_version") and local.get("launch_op_id") == op_id):
@@ -2554,7 +2614,7 @@ class ColabHostDaemon:
         default_log = f"{LE.LAUNCH_DIR}/{hid or sname}-{iid}.log" if iid else f"{LE.LAUNCH_DIR}/{hid or sname}.log"
         try:
             chk = CR.exec_remote(
-                self.runner, self.colab_bin, "launch_check",
+                _session_runner(self, sname, rec), self.colab_bin, "launch_check",
                 {"pid": valid_pid, "starttime": eff_st, "log": str(rec.get("log") or default_log)},
                 colab_config=self.colab_config, colab_auth=self.colab_auth, server=sname, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep,
             )

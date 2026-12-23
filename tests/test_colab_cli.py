@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 from labmon import colab_cli as CC
-from tests.sizes import SmallTest
+from tests.sizes import LargeTest, SmallTest
 
 
 class ColabTracebackTest(SmallTest):
@@ -498,3 +498,100 @@ class ColabHttpReasonPhraseTest(SmallTest):
         # Traceback 框内的 503 不得误提取
         trace = "Traceback (most recent call last):\n  print('HTTP 503')\nRuntimeError: local boom"
         self.assertEqual(CC.extract_http_code(trace), "")
+
+
+# 子进程只导入这个合成模块。令牌与地址在子进程内拼出，检查原始管道也没有泄漏。
+_FAKE_ASSIGNMENTS = """
+import os, sys
+from types import SimpleNamespace as Obj
+from pathlib import Path
+secret = "proxy-" + "fixture"
+url = "https://" + "fixture.invalid"
+info = Obj(token=secret, url=url)
+row = Obj(endpoint="web-a", accelerator=Obj(value="T4"), machine_shape=Obj(name="STANDARD"),
+          variant=Obj(name="GPU"), runtime_proxy_info=info)
+AuthProvider = str
+SessionState = Obj
+
+class State:
+    @property
+    def client(self):
+        assert self.auth_provider == "adc" and self.config_path == "demo"
+        assert os.environ["COLAB_CLI_REQUEST_TIMEOUT"] == "17"
+        return self
+    def list_assignments(self):
+        print(url, file=sys.stderr)
+        print(secret)
+        return [Obj(**dict(vars(row), endpoint="web-ab")), row]
+    def unassign(self, endpoint):
+        assert endpoint == row.endpoint
+    store = Obj(list=lambda: {})
+
+class ContentsClient:
+    def __init__(self, s):
+        assert s.endpoint == row.endpoint and s.url == url and s.token == secret
+    def upload(self, local, remote):
+        if remote == "fail":
+            raise RuntimeError(url + "?colab-runtime-proxy-token=" + secret)
+        assert Path(local).read_text() == "synthetic" and remote == "/content/test"
+
+class ColabRuntime:
+    def __init__(self, **params):
+        assert params == vars(info)
+    def execute_code(self, source, timeout):
+        assert timeout == 9
+        return [dict(output_type="stream", name="stdout", text=secret if source == "echo" else source)]
+    def stop(self, shutdown_kernel):
+        assert shutdown_kernel is False
+"""
+
+
+class ColabEndpointTest(LargeTest):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        pkg = root / "colab_cli"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text(_FAKE_ASSIGNMENTS)
+        for module in ("state", "runtime", "contents", "common"):
+            (pkg / (module + ".py")).write_text("from . import *")
+        self.exe = root / "colab"
+        self.exe.write_text(f"#!{sys.executable}\n")
+        self.local = root / "input"
+        self.local.write_text("synthetic")
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        self.enterContext(mock.patch.object(CC, "_system_proxy", return_value={}))
+
+    def child(self, argv, timeout, stdin):
+        self.assertEqual(argv[0], sys.executable)
+        self.assertNotIn("web-a", str(argv))
+        self.assertNotIn("proxy-fixture", str(argv) + stdin)
+        args = list(argv)
+        args[-1] = f"import sys; sys.path.insert(0, {str(self.exe.parent)!r})\n" + args[-1]
+        result = CC.transport(args, timeout, stdin, env={"COLAB_CLI_REQUEST_TIMEOUT": "17"})
+        self.assertNotIn("fixture.invalid", str(result))
+        self.assertNotIn("proxy-fixture", str(result))
+        self.assertNotIn("colab-runtime-proxy-token", str(result))
+        return result
+
+    def call(self, action, *extra, source=None, endpoint="web-a"):
+        argv = [str(self.exe), "--config", "demo", "--auth", "adc", action, *extra]
+        return CC.colab(self.child, argv, 10, source, endpoint=endpoint)
+
+    def test_list_exec_upload_and_stop(self):
+        from labmon import colab_host
+        _, listing, _ = self.call("sessions", endpoint="")
+        sessions, err = colab_host.parse_colab_sessions(listing)
+        self.assertIsNone(err)
+        self.assertEqual([s["endpoint"] for s in sessions], ["web-ab", "web-a"])
+        self.assertEqual(self.call("exec", "--timeout", "9", source="safe"), (0, "safe", ""))
+        self.assertEqual(self.call("upload", str(self.local), "/content/test"), (0, "", ""))
+        self.assertEqual(self.call("stop"), (0, "", ""))
+
+    def test_absent_endpoint_and_redaction(self):
+        for action in ("exec", "upload", "stop"):
+            rc, out, err = self.call(action, endpoint="web")
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(CC.classify_error(err, command=action), "reclaimed")
+            self.assertFalse(out)
+        for result in (self.call("upload", str(self.local), "fail"), self.call("exec", "--timeout", "9", source="echo")):
+            self.assertEqual(result, (1, "", "调用失败"))
