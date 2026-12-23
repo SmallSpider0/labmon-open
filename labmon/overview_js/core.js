@@ -10,7 +10,7 @@ const color = p => D.colors[p] || "var(--muted)";
 const jobsOf = h => h?.status ? [...(h.status.running || []).map(j => ({...j, src: "worker"})), ...(h.status.external || []).map(j => ({...j, src: "gpu_queue"}))] : [];
 
 /* ---------- 路由：#/、#/hosts[/<选项卡>]、#/pool[/public[/<id>]|/shared[/<id>]]、#/colab[/<选项卡>[/<id>]]、#/disk[/drive[/<池>]]、#/people、#/log[?筛选]、#/host/<id>、#/p/<id>、#/me（我的账号）；
-   全站右侧抽屉（#/hosts/scm/*、#/people/<名字>、#/host-drw/*、#/ext/*、#/colab/edit/*、#/colab/grab/*、#/colab/cu/*、#/colab/events/*、#/colab/drive-oauth、#/log-tail?*、#/pool/new|edit/*、#/archived、#/p/<id>/manage、#/home/custom、#/kpi/*、#/help/*）统一在当前底页上就地叠加，
+   全站右侧抽屉（#/hosts/scm/*、#/people/<名字>、#/host-drw/*、#/ext/*、#/colab/edit/*、#/colab/grab/*、#/colab/cu/*、#/colab/drive/*、#/colab/events/*、#/colab/drive-oauth、#/log-tail?*、#/pool/new|edit/*、#/archived、#/p/<id>/manage、#/home/custom、#/kpi/*、#/help/*）统一在当前底页上就地叠加，
    直达书签无底页时优雅回退到各抽屉默认底页 ---------- */
 let BG = null;              // 当前底页路由（不含 drw）：打开抽屉时保留原背景页与滚动位置，直达抽屉书签时为 null
 function baseRoute(r) {
@@ -62,6 +62,7 @@ function parseDrw(h) {
   if ((d = h.match(/^#\/colab\/edit\/([^/]+)(?:\/(members))?$/))) return {drw: {k: "colabedit", id: dec(d[1]), section: d[2]}, fallback: {kind: "colab"}};
   if ((d = h.match(/^#\/colab\/grab\/([^/]+)$/))) return {drw: {k: "colabgrab", id: dec(d[1])}, fallback: {kind: "colab"}};
   if ((d = h.match(/^#\/colab\/cu\/([^/]+)$/))) return {drw: {k: "colabcu", id: dec(d[1])}, fallback: {kind: "colab"}};
+  if ((d = h.match(/^#\/colab\/drive\/([^/]+)$/))) return {drw: {k: "colabdrive", id: dec(d[1])}, fallback: {kind: "colab"}};
   if ((d = h.match(/^#\/colab\/events\/([^/]+)$/))) return {drw: {k: "colabevents", id: dec(d[1])}, fallback: {kind: "colab"}};
   if ((d = h.match(/^#\/log-tail(?:\?(.*))?$/))) return {drw: {k: "logtail", id: d[1] || ""}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/help(?:\/([a-z0-9_-]+))?$/))) return {drw: {k: "help", id: d[1] || ""}, fallback: {kind: "home"}};

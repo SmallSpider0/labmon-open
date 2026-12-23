@@ -2274,8 +2274,8 @@ function driveGroupHeaderRow(title, sub = "") {
   return `<tr class="drive-grp-hd"><td colspan="3"><b>${esc(title)}</b>${sub ? ` <span class="sm mut">${esc(sub)}</span>` : ""}</td></tr>`;
 }
 
-/** 第一区「我的 Google Drive」单卡（池主视角，复用 storageOverviewCard / storageBar / storageTrendSvg）。 @param {any} pool */
-function driveOwnerCard(pool) {
+/** 第一区「我的 Google Drive」单卡（池主视角，复用 storageOverviewCard / storageBar / storageTrendSvg）。 @param {any} pool @param {{inDrawer?: boolean}} [opts] */
+function driveOwnerCard(pool, opts = {}) {
   const ds = driveStorageForPool(pool);
   const pid = String(pool?.pool_id || "");
   const syncedAt = pool?.drive_summary?.at ?? pool?.drive?.at ?? pool?.drive?.updated_at ?? null;
@@ -2284,13 +2284,15 @@ function driveOwnerCard(pool) {
     pool?.drive?.remote ? t("disk.drive_remote_sub", {code: `<code>${esc(pool.drive.remote)}</code>`}) : "",
     syncedAt ? esc(t("disk.drive_synced_at", {at: tsNear(syncedAt)})) : "",
   ].filter(Boolean).join(" · ");
-  const colabLink = `<a class="btn mini-btn" href="#/colab/mine">${esc(t("disk.drive_colab_btn"))}</a>`;
+  const navLink = opts.inDrawer
+    ? `<a class="btn mini-btn" href="#/disk/drive/${encodeURIComponent(pid)}">${esc(t("disk.drive_goto_disk"))}</a>`
+    : `<a class="btn mini-btn" href="#/colab/mine">${esc(t("disk.drive_colab_btn"))}</a>`;
   if (!ds) {
     return `<div data-drive-pool="${esc(pid)}" data-drive-zone="owner">${storageOverviewCard({
       title: t("disk.drive_owner_title"),
       sub: subParts || esc(t("disk.drive_owner_only_me")),
       help: helpTip("colab_drive"),
-      extra: `<span class="sp"></span>${colabLink}`,
+      extra: `<span class="sp"></span>${navLink}`,
       card: true,
       cls: "drive-owner-card",
       emptyHtml: `<div class="sm mut">${t("disk.drive_owner_empty_html")}</div>`,
@@ -2459,7 +2461,7 @@ function driveOwnerCard(pool) {
     sub: subParts,
     badges,
     help: helpTip("colab_drive"),
-    extra: `<span class="sp"></span>${colabLink}`,
+    extra: `<span class="sp"></span>${navLink}`,
     card: true,
     cls: "drive-owner-card",
     kpis,
@@ -2473,8 +2475,8 @@ function driveOwnerCard(pool) {
   })}</div>`;
 }
 
-/** 第二区「共享给我的池目录」单池卡片（仅本人项目与池内公共目录，不展示池主私有配额）。 @param {any} pool */
-function driveSharedCard(pool) {
+/** 第二区「共享给我的池目录」单池卡片（仅本人项目与池内公共目录，不展示池主私有配额）。 @param {any} pool @param {{inDrawer?: boolean}} [opts] */
+function driveSharedCard(pool, opts = {}) {
   const ds = driveStorageForPool(pool) || {space_low: false, projects: [], shared_dirs: []};
   const pid = String(pool?.pool_id || "");
   const label = String(pool?.label || pid);
@@ -2516,8 +2518,20 @@ function driveSharedCard(pool) {
     syncedAt ? esc(t("disk.drive_synced_at", {at: tsNear(syncedAt)})) : esc(t("disk.drive_sh_not_synced")),
   ].filter(Boolean).join(" · ");
 
+  const myDrive = opts.inDrawer ? (typeof colabMyDriveOf === "function" ? colabMyDriveOf(pool) : (pool?.my_drive || null)) : null;
+  const dm = myDrive && typeof colabDriveShareMeta === "function" ? colabDriveShareMeta(myDrive) : null;
+  const isShared = !!(dm && dm.state === "shared" && !dm.externalAccess);
+  const shareBadge = opts.inDrawer && dm
+    ? `<span class="badge ${dm.level === "ok" ? "b-ok" : dm.level === "bad" ? "b-bad" : dm.level === "warn" ? "b-warn" : dm.level === "acc" ? "b-acc" : "b-mute"} tag-sm" data-colab-mydrive="${esc(pid)}" data-share-state="${esc(dm.state || "")}">${esc(dm.badge)}</span>`
+    : "";
+  const openDriveLink = opts.inDrawer && isShared && dm.webViewLink
+    ? `<a class="btn mini-btn" href="${esc(dm.webViewLink)}" target="_blank" rel="noopener noreferrer" data-colab-drive-link="${esc(pid)}">${esc(t("colab.ck_open_drive"))}</a>`
+    : "";
+  const navLink = opts.inDrawer
+    ? `<a class="btn mini-btn" href="#/disk/drive/${encodeURIComponent(pid)}">${esc(t("disk.drive_goto_disk"))}</a>`
+    : `<a class="btn mini-btn" href="#/colab/shared">${esc(t("disk.drive_sh_view_pool"))}</a>`;
   return `<section class="card drive-shared-card" data-drive-pool="${esc(pid)}" data-drive-zone="shared">
-    <div class="chd wrap"><b>${esc(label)}</b>${spaceBadge}<span class="sm mut">${subParts}</span><span class="sp"></span><a class="btn mini-btn" href="#/colab/shared">${esc(t("disk.drive_sh_view_pool"))}</a></div>
+    <div class="chd wrap"><b>${esc(label)}</b>${shareBadge}${spaceBadge}<span class="sm mut">${subParts}</span><span class="sp"></span>${openDriveLink}${navLink}</div>
     ${banners.map(b => `<div class="storage-banner sb-${esc(b.kind)} sm">${b.html}</div>`).join("")}
     <div class="scroll"><table class="dku storage-bktbl drive-tbl"><tr><th>${esc(t("disk.tm_root_dir"))}</th><th>${esc(t("disk.col_used"))}</th><th class="r">${esc(t("disk.col_files"))}</th></tr>${rows.join("")}</table></div>
   </section>`;
@@ -2540,10 +2554,10 @@ function driveTab(_targetPoolId = "") {
   return html;
 }
 
-/** Colab 池左中栏资源水位框内的紧凑 Drive 资源摘要行（与 CU 行同款样式，直达 #/disk/drive/<pid>）。 @param {any} pool */
+/** Colab 池左中栏资源水位框内的紧凑 Drive 资源摘要行（与 CU 行同款样式，打开独立侧滑抽屉 #/colab/drive/<pid>）。 @param {any} pool */
 function colabDriveResRow(pool) {
   const pid = String(pool?.pool_id || "");
-  const href = `#/disk/drive/${encodeURIComponent(pid)}`;
+  const href = DH.colabDrive(pid);
   const ds = driveStorageForPool(pool);
   let body = "";
   let rightExtra = "";
@@ -2601,7 +2615,27 @@ function colabDriveResRow(pool) {
     body = `${spaceBadge}${shareBadge}${mineTxt}`;
   }
   const midTip = tipParts.length ? ` ${tip(tipParts.join("\n"))}` : "";
-  return `<div class="colab-cu-strip colab-drive-row${rowCls}" data-colab-drive-row="${esc(pid)}"><span class="pres-lbl">Drive</span><span class="colab-res-mid"${midTip}>${body}</span><span class="colab-res-acts">${rightExtra}<a class="colab-res-lnk sm nw" href="${href}">${esc(t("colab.res_detail_link"))}</a></span></div>`;
+  return `<div class="colab-cu-strip colab-drive-row${rowCls}" data-colab-drive-row="${esc(pid)}"><span class="pres-lbl">Drive</span><span class="colab-res-mid"${midTip}>${body}</span><span class="colab-res-acts">${rightExtra}<a class="colab-res-lnk sm nw" href="${esc(href)}" data-drw="${esc(href)}">${esc(t("colab.res_detail_link"))}</a></span></div>`;
+}
+
+/**
+ * 独立侧滑抽屉「Google Drive 明细」（#/colab/drive/<pool_id>）：直接复用 driveOwnerCard / driveSharedCard，
+ * 右上角提供次入口「前往存储页 →」（#/disk/drive/<pool_id>）。
+ * @param {string} pid
+ */
+function colabDriveDrawer(pid) {
+  const raw = typeof colabPoolsList === "function" ? colabPoolsList() : [];
+  const p = raw.find(x => x && x.pool_id === pid);
+  if (!p) {
+    return dHead(`<span class="fav">${icon("cloud")}</span>`, esc(t("member.sh_db_colab_drive")), esc(pid))
+      + `<div class="db"><div class="empty">${esc(t("disk.drive_drw_empty"))}</div></div>`
+      + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
+  }
+  const titleTxt = p.is_owner ? t("disk.drive_drw_title_owner") : t("member.sh_db_colab_drive");
+  const body = p.is_owner ? driveOwnerCard(p, {inDrawer: true}) : driveSharedCard(p, {inDrawer: true});
+  return dHead(`<span class="fav">${icon("cloud")}</span>`, esc(titleTxt), esc(`${p.label || pid} · ${pid}`), "", helpTip("colab_drive"))
+    + `<div class="db">${body}</div>`
+    + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
 }
 
 function diskByPersonCard(K, me, opts = {}) {
