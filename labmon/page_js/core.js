@@ -59,15 +59,61 @@ function mkProjectStore(prefix, legacyPrefix, sto) {
     del(k) { migrated.add(k); cur.del(k); },
   };
 }
-const LEGACY_KEY = D && D.title ? "labmon:" + D.title : "";
-const PROJ_PREF_ID = String(D?.id || "").trim() || projectUrlId();
+let LEGACY_KEY = D && D.title ? "labmon:" + D.title : "";
+let PROJ_PREF_ID = String(D?.id || "").trim() || projectUrlId();
 const PROJ_VIEWER = projectViewerKey();
-const KEY = PROJ_PREF_ID
-  ? "labmon:p:" + encodeURIComponent(PROJ_PREF_ID) + (PROJ_VIEWER ? ":u:" + encodeURIComponent(PROJ_VIEWER) : "") + ":"
-  : (PROJ_VIEWER ? "labmon:" + (D && D.title || "") + ":u:" + encodeURIComponent(PROJ_VIEWER) + ":" : LEGACY_KEY);
-const SS = mkProjectStore(KEY, LEGACY_KEY, sessionStorage), LS = mkProjectStore(KEY, LEGACY_KEY, localStorage);
-/* ---------- iframe 统一生命周期资源登记（激活 / 挂起 / 延迟同步 / 销毁清理） ---------- */
+// 热切换项目时通过内部路径基准（PROJ_BASE）路由项目内相对请求，绝不调 history.replaceState 污染父页/浏览器历史栈
+let PROJ_BASE = "";
+let PROJ_ID = PROJ_PREF_ID;
+function resolveProjectBase(projectId, baseUrl) {
+  const raw = typeof baseUrl === "string" ? baseUrl.trim() : "";
+  if (raw) {
+    if (/^(?:\/|\.\.\/)/.test(raw) && !raw.startsWith("//")) {
+      return raw.endsWith("/") ? raw : raw + "/";
+    }
+    try {
+      if (typeof location !== "undefined" && location.href) {
+        const u = new URL(raw, location.href);
+        if (u.origin === location.origin) {
+          return u.pathname.endsWith("/") ? u.pathname : u.pathname + "/";
+        }
+      }
+    } catch (e) {}
+  }
+  if (!projectId) return "";
+  return `${apiRootPrefix()}p/${encodeURIComponent(projectId)}/`;
+}
+const projUrl = rel => (PROJ_BASE ? PROJ_BASE + rel : rel);
+function projectStoreKeys(projectId, title = "") {
+  const pid = String(projectId || "").trim();
+  const leg = title ? "labmon:" + title : "";
+  const key = pid
+    ? "labmon:p:" + encodeURIComponent(pid) + (PROJ_VIEWER ? ":u:" + encodeURIComponent(PROJ_VIEWER) : "") + ":"
+    : (PROJ_VIEWER ? "labmon:" + (title || "") + ":u:" + encodeURIComponent(PROJ_VIEWER) + ":" : leg);
+  return {pid, leg, key};
+}
+let KEY = projectStoreKeys(PROJ_PREF_ID, D?.title || "").key;
+function mkSwitchableProjectStore(sto) {
+  let inner = mkProjectStore(KEY, LEGACY_KEY, sto);
+  return {
+    get(k, d) { return inner.get(k, d); },
+    set(k, v) { inner.set(k, v); },
+    del(k) { inner.del(k); },
+    rebind(prefix, legacyPrefix) { inner = mkProjectStore(prefix, legacyPrefix, sto); },
+  };
+}
+const SS = mkSwitchableProjectStore(sessionStorage), LS = mkSwitchableProjectStore(localStorage);
+function rebindProjectStores(projectId, title = "") {
+  const {pid, leg, key} = projectStoreKeys(projectId, title);
+  PROJ_PREF_ID = pid;
+  LEGACY_KEY = leg;
+  KEY = key;
+  SS.rebind(KEY, LEGACY_KEY);
+  LS.rebind(KEY, LEGACY_KEY);
+}
+/* ---------- iframe 统一生命周期资源登记（激活 / 挂起 / 热切 / 延迟同步 / 销毁清理） ---------- */
 let FRAME_DESTROYED = false;
+let FRAME_GEN = 0;
 let FRAME_AC = typeof AbortController === "function" ? new AbortController() : null;
 const PENDING_SYNC = {lang: null, theme: false};
 const PG_LISTENERS = [];
@@ -140,8 +186,19 @@ function pgNoWorkKey(d) {
   if (nw && sps?.length && Math.round(nw) === sps[sps.length - 1]?.[1]) return "tail";
   return nw ?? "";
 }
+// 轻量统计 jobs 中 dep_ref 标记的数量与位置指纹（不分配字符串/对象），感知 lite 滑窗将中间任务原位替换为 dep_ref 的变化（#1726）
+function pgDepRefSig(js) {
+  let cnt = 0, h = 2166136261;
+  for (let i = 0; i < js.length; i++) {
+    if (js[i]?.dep_ref) {
+      cnt++;
+      h = Math.imul(h ^ (i + 1), 16777619) >>> 0;
+    }
+  }
+  return cnt ? `${cnt}:${h}` : "0";
+}
 // O(1) 提取快照内容结构键（不含 generated / spans[-1][1] / lite_meta.timeline_since / 随心跳前进的 no_work_since）：
-// 仅在服务端给出非空 content_rev 时返回有效键；滑窗裁剪导致 jobs 长度、首尾锚点或 lite_meta 裁剪计数变化时立即失配。
+// 仅在服务端给出非空 content_rev 时返回有效键；滑窗裁剪导致 jobs 长度、首尾锚点、中间 dep_ref 替换或 lite_meta 裁剪计数变化时立即失配。
 function pgDataStructKey(d) {
   const crev = d && typeof d.content_rev === "string" ? d.content_rev : "";
   if (!crev) return "";
@@ -154,6 +211,7 @@ function pgDataStructKey(d) {
     d.id || "", crev,
     rev.jobs || "", rev.summary || "", rev.timeline || "", rev.resources || "",
     js.length, js.length ? pgJobAnchor(js[0]) : "", js.length > 1 ? pgJobAnchor(js[js.length - 1]) : "",
+    pgDepRefSig(js),
     ls.length, gs.length, hs.length, ats.length, ms.length, als.length, sps.length,
     lm.jobs_total ?? "", lm.jobs_included ?? "", lm.jobs_omitted ?? "", lm.history_omitted ? 1 : 0,
     pgNoWorkKey(d),
@@ -336,13 +394,13 @@ function shouldFetchTlFullHist(range, opts = {}) {
 }
 async function loadTlFullHist(range, opts = {}) {
   if (!shouldFetchTlFullHist(range, opts)) return false;
-  const projId = D.id, reqRev = D.revisions?.jobs || "";
+  const projId = D.id, reqRev = D.revisions?.jobs || "", gen = FRAME_GEN, reqAc = FRAME_AC;
   const seq = ++TL_FULL_HIST.reqSeq;
   TL_FULL_HIST.loading = true;
   TL_FULL_HIST.inflightRev = reqRev;
   try {
-    const res = await etagFetch("snapshot.json", "snapshot_full.json", FRAME_AC ? {signal: FRAME_AC.signal} : undefined, () => !FRAME_DESTROYED && seq === TL_FULL_HIST.reqSeq && D?.id === projId);
-    if (FRAME_DESTROYED || res.stale || seq !== TL_FULL_HIST.reqSeq || D?.id !== projId) return false;
+    const res = await etagFetch(projUrl("snapshot.json"), "snapshot_full.json", reqAc ? {signal: reqAc.signal} : undefined, () => !FRAME_DESTROYED && gen === FRAME_GEN && seq === TL_FULL_HIST.reqSeq && D?.id === projId);
+    if (FRAME_DESTROYED || gen !== FRAME_GEN || res.stale || seq !== TL_FULL_HIST.reqSeq || D?.id !== projId) return false;
     TL_FULL_HIST.loading = false;
     TL_FULL_HIST.inflightRev = null;
     TL_FULL_HIST.errRev = null;
@@ -376,7 +434,7 @@ async function loadTlFullHist(range, opts = {}) {
     else drawTimeline();
     return true;
   } catch (e) {
-    if (FRAME_DESTROYED || FRAME_AC?.signal?.aborted || seq !== TL_FULL_HIST.reqSeq || D?.id !== projId) return false;
+    if (FRAME_DESTROYED || gen !== FRAME_GEN || reqAc?.signal?.aborted || seq !== TL_FULL_HIST.reqSeq || D?.id !== projId) return false;
     TL_FULL_HIST.loading = false;
     TL_FULL_HIST.inflightRev = null;
     TL_FULL_HIST.errRev = reqRev || "__norev__";

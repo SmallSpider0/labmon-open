@@ -109,6 +109,14 @@ function render() {
     if (KPI_OPEN) closeKpi();
     hideTip();
     for (const id of Object.keys(CH)) delete CH[id];
+    if (typeof SWITCH_LOADING !== "undefined" && SWITCH_LOADING) {
+      const title = typeof SWITCH_TITLE === "string" && SWITCH_TITLE ? `<b class="ell">${esc(SWITCH_TITLE)}</b>` : "";
+      const errHtml = typeof SWITCH_ERR === "string" && SWITCH_ERR
+        ? `<div class="pg-loading-hd" role="alert"><span class="jdet-err">${esc(t("member.page_switch_err", {msg: SWITCH_ERR}))}</span><button type="button" class="btn" data-switch-retry>${esc(t("member.page_retry"))}</button></div>`
+        : `<div class="pg-loading-hd" role="status" aria-live="polite">${title}<span>${esc(t("member.page_switch_loading"))}</span></div><div class="pg-loading-bars" aria-hidden="true"><span></span><span></span><span></span></div>`;
+      app.innerHTML = `<div class="card pg-loading">${errHtml}</div>`;
+      return;
+    }
     app.textContent = t("member.page_no_data");
     return;
   }
@@ -202,6 +210,7 @@ tipBind({
   avoid: depAvoid,
 });
 function saveView() {
+  if (!D) return;
   SS.set("scroll", window.scrollY);
   const j = document.querySelector("details.jobs"); if (j) SS.set("jobsOpen", j.open);
   const dl = document.querySelector("details.dlane-more"); if (dl) SS.set("dlaneOpen", dl.open);
@@ -371,8 +380,9 @@ onPage(document, "click", e => {
     return;
   }
   if (FMENU && !e.target.closest?.(".fmw")) closeFilterMenu(false);
-  const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-jstatus],[data-jlane],[data-jpage],[data-jretry],[data-res-retry],[data-gid],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-ack-nw],[data-tlkey],[data-gsq],rect.j");
+  const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-jstatus],[data-jlane],[data-jpage],[data-jretry],[data-res-retry],[data-switch-retry],[data-gid],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-ack-nw],[data-tlkey],[data-gsq],rect.j");
   if (!t) { if (e.target.closest?.("#tlbox")) depHover(null); return; }      // 点时间线空白处：取消依赖高亮（触屏）
+  if (t.matches("[data-switch-retry]")) { SWITCH_ERR = ""; render(); poll(); return; }
   if (t.matches("[data-ack-nw]")) { ackNoWorkClick(t); return; }
   else if (t.matches("[data-gsq]")) { e.preventDefault(); gsqClick(t.dataset.gsq); }      // 不让外面的 <details> 自己开合
   else if (t.matches("[data-gid]")) selectGroupFilter(t.dataset.gid);

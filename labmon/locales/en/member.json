@@ -2064,6 +2064,8 @@
   "page_jdet_focus_miss": "Job {id} ({lane}) not found.",
   "page_res_loading": "Loading curves…",
   "page_res_load_err": "Failed to load curves: {msg}",
+  "page_switch_loading": "Loading project…",
+  "page_switch_err": "Failed to load project: {msg}",
   "page_foot_live": "Refreshes every 15s · Poll {interval}s · labmon",
   "page_foot_offline": "Refreshes every {refresh}s · Poll {interval}s · labmon",
   "page_copied_clip": "Copied to clipboard",

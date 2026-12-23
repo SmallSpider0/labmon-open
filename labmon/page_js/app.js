@@ -1,8 +1,21 @@
+let SWITCH_LOADING = false;
+let SWITCH_TITLE = "";
+let SWITCH_ERR = "";
+let PENDING_RESTORE_SCROLL = null;
 function setData(d) {
   const prevId = D?.id || "";
   const switched = !!(d?.id && prevId && d.id !== prevId);
   const nextKey = pgDataStructKey(d);
   const sameContent = !switched && !!D && !!d && !!nextKey && nextKey === PG_DATA_STRUCT_KEY;
+  SWITCH_LOADING = false;
+  SWITCH_TITLE = "";
+  SWITCH_ERR = "";
+  if (d?.id) {
+    PROJ_ID = String(d.id).trim();
+    if (PROJ_PREF_ID !== PROJ_ID || (!LEGACY_KEY && d.title)) {
+      rebindProjectStores(PROJ_ID, d.title || "");
+    }
+  }
   if (switched) {
     resetResState(d.id);
     resetJobsNetState(d.id);
@@ -71,55 +84,53 @@ function flushPendingSync(msg = {}) {
   }
   return langRedrew;
 }
-function abortInflightReads() {
+function abortInflightReads({recreateAc = false} = {}) {
   try { FRAME_AC?.abort?.(); } catch (e) {}
+  FRAME_AC = recreateAc && !FRAME_DESTROYED && typeof AbortController === "function" ? new AbortController() : (recreateAc ? null : FRAME_AC);
   stopAsyncCollect();
   SNAP_SEQ += 1; SNAP_APPLIED = SNAP_SEQ;
-  EV_REQ += 1; EV_INFLIGHT = 0; EV_PROM = null;
+  EV_REQ += 1; EV_INFLIGHT = 0; EV_PROM = null; EVOK = false; EV_DAYS = 0;
   RES_STATE.reqSeq += 1; RES_STATE.loading = false; RES_STATE.inflightRev = null;
   JDET_NET.reqSeq += 1; JDET_NET.loading = false; JDET_NET.inflightRev = null;
   TL_FULL_HIST.reqSeq += 1; TL_FULL_HIST.loading = false; TL_FULL_HIST.inflightRev = null;
 }
-function destroyPageFrame(reason = "evict") {
-  if (FRAME_DESTROYED) return null;
-  const saved = reason === "evict" && D ? (saveView(), {scrollY: window.scrollY || 0, tlMode: LS.get("tl", "near")}) : null;
-  FRAME_DESTROYED = true;
-  FRAME_ACTIVE = false;
-  PENDING_SYNC.lang = null;
-  PENDING_SYNC.theme = false;
-  abortInflightReads();
-  POLL_CTL?.dispose?.();
-  POLL_CTL = null;
+function resetPageProjectState(nextId = "") {
   clearPgTimers();
   clearTimeout(JQ_NET_T); JQ_NET_T = 0;
   if (JQ_T) { if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(JQ_T); JQ_T = 0; }
-  clearTimeout(NETT);
+  clearTimeout(NETT); NETT = 0; NETN = 0;
+  OFFLINE = null; BUSY = false; ACK_NW_ERR = "";
+  GF_AUTO_ALL = false;
+  GSQ.id = null; GSQ.t = 0;
+  JTAP.id = null; JTAP.t = 0;
   logTailAbort(PG_LT); PG_LT = null;
+  KPI_TRIGGER = null;
   if (KPI_OPEN) closeKpi(); else bindKpiViewport(false);
-  if (FMENU) closeFilterMenu(false); else bindFilterMenuViewport(false);
+  KPI_MAP = {};
+  FMENU = null; bindFilterMenuViewport(false);
   themePopClose(false);
+  hideTip();
   if (typeof helpTipClose === "function") helpTipClose();
-  if (typeof uiVerDispose === "function") uiVerDispose();
-  if (typeof tipDispose === "function") tipDispose();
-  if (typeof tlDispose === "function") tlDispose();
-  if (typeof langDispose === "function") langDispose();
-  if (typeof themeDispose === "function") themeDispose();
-  announceBind(null);
-  disposePageListeners();
-  resetResState("");
-  resetJobsNetState("");
-  resetTlFullHist("");
+  tlResetView();
+  TL.fw = 0; TL.last = null; TL.cur = null; TL.seen = null; TL.pb = null; TL.g = null; TL.dx = 0; TL.box = null;
+  OC_LAST.clear(); OC_LK.clear();
+  PG_TRACK_MEM.clear();
+  resetResState(nextId);
+  resetJobsNetState(nextId);
+  resetTlFullHist(nextId);
   PG_DATA_CACHE = null;
   PG_VP_CACHE = {key: "", rows: new Map()};
   EV_SOLO_CACHE = null;
-  PG_DATA_VER = 0;
+  PG_DATA_VER += 1;
   PG_DATA_STRUCT_KEY = "";
   HIST_MAP.clear();
   JOBS_BY_LANE.clear();
   ATT_BY_LANE.clear();
   EPH_GRP.clear();
   GROUP_FIN_MAP.clear();
+  GROUPS = {};
   REAL_JOBS = []; REAL_JOBS_D = null; REAL_JOBS_ARR = null; REAL_JOBS_LEN = -1;
+  JDET_OCC_SIG = null;
   EV = {events: {}, occ: {}, colors: {}, person_colors: {}};
   clearSections();
   for (const k of Object.keys(CH)) delete CH[k];
@@ -127,7 +138,107 @@ function destroyPageFrame(reason = "evict") {
   DEPH.id = DEPH.ch = DEPH.pos = DEPH.edges = null;
   etagClear();
   SNAP_SIG = "";
+  PENDING = false;
+  SWITCH_LOADING = false;
+  SWITCH_TITLE = "";
+  SWITCH_ERR = "";
+  PENDING_RESTORE_SCROLL = null;
+}
+function exportPageSnapshot() {
+  if (FRAME_DESTROYED || !D || typeof D !== "object") return null;
+  return {...D};
+}
+function switchPageFrame(msg) {
+  if (FRAME_DESTROYED || !LIVE || !msg || typeof msg !== "object") return {ok: false};
+  const nextId = String(msg.projectId || "").trim();
+  if (!nextId) return {ok: false};
+  const prevView = D ? (saveView(), {scrollY: window.scrollY || 0, tlMode: LS.get("tl", "near")}) : null;
+  const prevSnap = exportPageSnapshot();
+  POLL_CTL?.stop();
+  FRAME_GEN += 1;
+  abortInflightReads({recreateAc: true});
+  const validSnap = msg.snap && typeof msg.snap === "object" && msg.snap.id === nextId ? msg.snap : null;
+  PROJ_ID = nextId;
+  PROJ_BASE = resolveProjectBase(nextId, msg.baseUrl);
+  rebindProjectStores(nextId, validSnap?.title || msg.title || "");
+  resetPageProjectState(nextId);
+  PENDING_SYNC.lang = null;
+  PENDING_SYNC.theme = false;
+  if (msg.theme && typeof themeSync === "function") {
+    themeSync({force: true, skipFrames: true});
+  }
+  if (msg.lang) {
+    const nextPref = langNormPref(msg.lang.pref);
+    const nextEff = msg.lang.eff === "en" || msg.lang.eff === "zh-CN" ? msg.lang.eff : langResolved(nextPref);
+    if (typeof ME !== "undefined" && ME && typeof ME === "object") {
+      ME.lang = nextPref;
+      ME.resolved_lang = nextEff;
+    }
+    langSyncDom();
+    if (typeof themeSyncUi === "function") themeSyncUi();
+  }
+  FRAME_ACTIVE = msg.active !== false;
+  const hasViewScroll = msg.view != null && Number.isFinite(Number(msg.view.scrollY));
+  const wantScroll = hasViewScroll ? Math.max(0, Number(msg.view.scrollY) || 0) : Math.max(0, Number(SS.get("scroll", 0)) || 0);
+  if (hasViewScroll) SS.set("scroll", wantScroll);
+  if (msg.view?.tlMode && typeof msg.view.tlMode === "string" && !LS.get("tl", "")) {
+    LS.set("tl", msg.view.tlMode);
+  }
+  lastPollOk = 0;
+  if (validSnap) {
+    setData(validSnap);
+    syncPageTitle();
+    render();
+    lastDraw = Date.now();
+    tellTop();
+    if (FRAME_ACTIVE && frameVisible()) {
+      window.scrollTo(0, wantScroll);
+      POLL_CTL?.start();
+      if (D?.lite && SS.get("jobsOpen", false)) loadJobsPage();
+      poll();
+    } else {
+      PENDING_RESTORE_SCROLL = wantScroll;
+    }
+  } else {
+    D = null;
+    NOW = 0;
+    SWITCH_LOADING = true;
+    SWITCH_TITLE = String(msg.title || nextId);
+    PENDING_RESTORE_SCROLL = wantScroll;
+    syncPageTitle();
+    render();
+    window.scrollTo(0, 0);
+    lastDraw = Date.now();
+    tellTop();
+    if (FRAME_ACTIVE && frameVisible()) {
+      POLL_CTL?.start();
+      poll();
+    }
+  }
+  return {ok: true, prevView, prevSnap};
+}
+function destroyPageFrame(reason = "evict") {
+  if (FRAME_DESTROYED) return null;
+  const saved = reason === "evict" && D ? (saveView(), {scrollY: window.scrollY || 0, tlMode: LS.get("tl", "near")}) : null;
+  FRAME_DESTROYED = true;
+  FRAME_ACTIVE = false;
+  FRAME_GEN += 1;
+  PENDING_SYNC.lang = null;
+  PENDING_SYNC.theme = false;
+  abortInflightReads();
+  POLL_CTL?.dispose?.();
+  POLL_CTL = null;
+  resetPageProjectState("");
+  if (typeof uiVerDispose === "function") uiVerDispose();
+  if (typeof tipDispose === "function") tipDispose();
+  if (typeof tlDispose === "function") tlDispose();
+  if (typeof langDispose === "function") langDispose();
+  if (typeof themeDispose === "function") themeDispose();
+  announceBind(null);
+  disposePageListeners();
+  PG_DATA_VER = 0;
   D = null;
+  NOW = 0;
   return saved;
 }
 window.projectFrameDefer = function projectFrameDefer(kind, payload) {
@@ -141,6 +252,9 @@ window.projectFrame = function projectFrame(msg) {
   const type = msg.type;
   if (type === "destroy") return destroyPageFrame(msg.reason || "evict");
   if (FRAME_DESTROYED) return undefined;
+  if (type === "capabilities") return {hotSwitch: !!LIVE};
+  if (type === "exportSnapshot") return exportPageSnapshot();
+  if (type === "switch") return switchPageFrame(msg);
   if (type === "state") return embedState();
   if (type === "hideTip") { hideTip(); return true; }
   if (type === "collect") return collectNow(!!msg.fresh);
@@ -175,6 +289,21 @@ window.projectFrame = function projectFrame(msg) {
   if (type === "activate") {
     const wasInactive = !FRAME_ACTIVE;
     FRAME_ACTIVE = true;
+    if (msg.switched) {
+      if (D) {
+        drawTimeline();
+        if (PENDING_RESTORE_SCROLL != null) {
+          const sy = PENDING_RESTORE_SCROLL;
+          PENDING_RESTORE_SCROLL = null;
+          window.scrollTo(0, sy);
+        }
+        if (D?.lite && SS.get("jobsOpen", false)) loadJobsPage();
+      }
+      POLL_CTL?.start();
+      syncResourcesObserver();
+      poll();
+      return true;
+    }
     const langRedrew = flushPendingSync(msg);
     const shouldPoll = Date.now() - lastPollOk >= 15000;
     let fullRedrew = langRedrew;
@@ -218,29 +347,29 @@ function loadEvents(days = evNeedDays(), {force = false} = {}) {
   // 合并同窗口（或已覆盖该窗口）的在途请求，避免事件响应慢于 15s 轮询时每轮被作废（#509）
   if (!force && EV_PROM && EV_INFLIGHT >= reqDays) return EV_PROM;
   if (reqDays !== EV_DAYS) etagClear("events.json");
-  const seq = ++EV_REQ;
+  const seq = ++EV_REQ, gen = FRAME_GEN, reqAc = FRAME_AC;
   EV_INFLIGHT = reqDays;
   const p = (async () => {
     try {
       // 提交资格前置到 etagFetch：旧响应绝不推进 ETag，避免正文被丢弃却卡死在 304
-      const res = await etagFetch(`events.json?days=${reqDays}`, "events.json", FRAME_AC ? {signal: FRAME_AC.signal} : undefined, () => !FRAME_DESTROYED && seq === EV_REQ);
-      if (FRAME_DESTROYED || res.stale || seq !== EV_REQ) return false;
+      const res = await etagFetch(projUrl(`events.json?days=${reqDays}`), "events.json", reqAc ? {signal: reqAc.signal} : undefined, () => !FRAME_DESTROYED && gen === FRAME_GEN && seq === EV_REQ);
+      if (FRAME_DESTROYED || gen !== FRAME_GEN || res.stale || seq !== EV_REQ) return false;
       if (!res.notModified) EV = res.body;
       EVOK = true;
       EV_DAYS = reqDays;
       return !res.notModified;
     } catch (e) {
-      if (!FRAME_DESTROYED && !FRAME_AC?.signal?.aborted && seq === EV_REQ) EVOK = false;
+      if (!FRAME_DESTROYED && gen === FRAME_GEN && !reqAc?.signal?.aborted && seq === EV_REQ) EVOK = false;
       return false; /* 取不到就不标空档原因 */
     } finally {
-      if (seq === EV_REQ) { EV_INFLIGHT = 0; EV_PROM = null; }
+      if (gen === FRAME_GEN && seq === EV_REQ) { EV_INFLIGHT = 0; EV_PROM = null; }
     }
   })();
   EV_PROM = p;
   return p;
 }
 function onEventsLoaded(changed) {
-  if (!changed) return;
+  if (FRAME_DESTROYED || !D || !changed) return;
   if (FMENU === "tlhost" && filterMenuStillValid()) { PENDING = true; return; }
   drawTimeline();
   // 若已展开的任务明细依赖的在跑 occ ETA 发生变化，同步更新「推演待更新」等文案
@@ -251,7 +380,7 @@ function onEventsLoaded(changed) {
   }
 }
 function ensureEvents() {
-  if (!LIVE || (!EVOK && !EV_INFLIGHT)) return;     // 拖着往前看超出已取的天数时也马上去取、取到就画（#650），不等松手
+  if (!LIVE || !D || (!EVOK && !EV_INFLIGHT)) return;     // 拖着往前看超出已取的天数时也马上去取、取到就画（#650），不等松手
   const need = evNeedDays();
   if (need > EV_DAYS && need > EV_INFLIGHT) {
     loadEvents(need).then(onEventsLoaded);
@@ -264,14 +393,15 @@ async function poll(signal) {
     if (signal) lastPollOk = 0;                      // 隐藏期间主动采集完成：切回时立即补拉
     return;
   }
-  const seq = ++SNAP_SEQ;
-  const was = OFFLINE, gen = NOW, annSnap = JSON.stringify(D?.announcements ?? null);
+  const seq = ++SNAP_SEQ, gen = FRAME_GEN, reqAc = FRAME_AC, expectPid = PROJ_ID;
+  const was = OFFLINE, genTs = NOW, wasNull = !D, annSnap = JSON.stringify(D?.announcements ?? null);
   const prevJobsRev = D?.revisions?.jobs, prevResRev = D?.revisions?.resources;
   let unchanged = false, bodyChanged = false;
   try {
-    const reqOpt = signal || FRAME_AC?.signal ? {signal: signal || FRAME_AC.signal} : undefined;
-    const res = await etagFetch(SNAP_POLL_URL, "snapshot.json", reqOpt, () => !FRAME_DESTROYED && seq >= SNAP_APPLIED);
-    if (FRAME_DESTROYED || res.stale || seq < SNAP_APPLIED) return;
+    const reqOpt = signal || reqAc?.signal ? {signal: signal || reqAc.signal} : undefined;
+    const res = await etagFetch(projUrl(SNAP_POLL_URL), "snapshot.json", reqOpt, () => !FRAME_DESTROYED && gen === FRAME_GEN && seq >= SNAP_APPLIED);
+    if (FRAME_DESTROYED || gen !== FRAME_GEN || res.stale || seq < SNAP_APPLIED) return;
+    if (!res.notModified && res.body?.id && expectPid && res.body.id !== expectPid) return;
     SNAP_APPLIED = seq;
     OFFLINE = pollNet(null);
     lastPollOk = Date.now();
@@ -294,20 +424,37 @@ async function poll(signal) {
       }
     }
   } catch (e) {
-    if (FRAME_DESTROYED || signal?.aborted || FRAME_AC?.signal?.aborted || seq < SNAP_APPLIED) return;
+    if (FRAME_DESTROYED || gen !== FRAME_GEN || signal?.aborted || reqAc?.signal?.aborted || seq < SNAP_APPLIED) return;
     OFFLINE = pollNet(e, poll);
+    if (!D && SWITCH_LOADING) {
+      SWITCH_ERR = OFFLINE || e?.message || String(e);
+      render();
+      tellTop();
+      return;
+    }
   }
-  if (FRAME_DESTROYED) return;
-  if (NOW !== gen || OFFLINE !== was) tellTop();
-  const hasNew = !unchanged && (NOW !== gen || bodyChanged);
+  if (FRAME_DESTROYED || gen !== FRAME_GEN) return;
+  if (NOW !== genTs || OFFLINE !== was) tellTop();
+  const hasNew = !unchanged && (NOW !== genTs || bodyChanged);
   const annChanged = !unchanged && JSON.stringify(D?.announcements ?? null) !== annSnap;
   const evMiss = !EVOK && !OFFLINE;                  // 上次事件没取到、这次连上了：补取
   const needDraw = hasNew || annChanged || OFFLINE !== was || PENDING || Date.now() - lastDraw > 60000;
   if (needDraw) {
-    if (TL.d) PENDING = true;
-    else redraw();
+    if (wasNull && D) {
+      const sy = PENDING_RESTORE_SCROLL != null ? PENDING_RESTORE_SCROLL : SS.get("scroll", 0);
+      PENDING_RESTORE_SCROLL = null;
+      syncPageTitle();
+      render();
+      window.scrollTo(0, sy);
+      lastDraw = Date.now();
+      if (D?.lite && SS.get("jobsOpen", false)) loadJobsPage();
+    } else if (TL.d) {
+      PENDING = true;
+    } else {
+      redraw();
+    }
   }
-  if (!unchanged && bodyChanged && D?.lite) {
+  if (!unchanged && bodyChanged && D?.lite && !wasNull) {
     const jobsRevChanged = prevJobsRev !== D.revisions?.jobs;
     const resRevChanged = prevResRev !== D.revisions?.resources;
     if (jobsRevChanged && JDET_NET.loaded && (document.querySelector?.("details.jobs")?.open || SS.get("jobsOpen", false))) {
@@ -323,17 +470,24 @@ async function poll(signal) {
   // 异步刷新 events.json，到达后仅局部 drawTimeline()，不再串行 await 阻塞快照 UI 更新（#519）
   // occ 与独立事件存储不受本项目 content_rev 覆盖，始终沿用 ETag / 304 独立条件轮询；无变化返回 304 不重绘。
   if (signal) etagClear("events.json");
-  if (!OFFLINE || signal || evMiss) loadEvents(evNeedDays(), {force: !!signal}).then(onEventsLoaded);
+  if (D && (!OFFLINE || signal || evMiss)) loadEvents(evNeedDays(), {force: !!signal}).then(onEventsLoaded);
 }
 function collectNow(fresh) {
-  return triggerAsyncCollect(fresh, () => { rerender(); lastDraw = Date.now(); tellTop(); }, poll);
+  const gen = FRAME_GEN;
+  return triggerAsyncCollect(
+    fresh,
+    () => { if (FRAME_DESTROYED || gen !== FRAME_GEN) return; rerender(); lastDraw = Date.now(); tellTop(); },
+    sig => (FRAME_DESTROYED || gen !== FRAME_GEN ? Promise.resolve() : poll(sig)),
+    PROJ_BASE,
+  );
 }
 // 嵌在看板里：看板顶栏显示这里的更新时间、采集中与连不上的提示（经 embedState 取），立即采集也由看板调 collectNow
 function embedState() { return {now: NOW, offline: OFFLINE, busy: BUSY}; }
 function tellTop() { if (EMBED) try { parent.frameChanged?.(); } catch (e) {} }
 function syncPageTitle() {
   if (typeof document === "undefined") return;
-  document.title = (D?.title ? `${D.title} · ` : "") + "labmon";
+  const title = D?.title || (SWITCH_LOADING ? SWITCH_TITLE : "");
+  document.title = (title ? `${title} · ` : "") + "labmon";
 }
 function onPageLangChange(pref, eff) {
   if (FRAME_DESTROYED) return;

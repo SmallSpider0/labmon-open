@@ -4150,6 +4150,223 @@ function registerProjectIframeP1C(ctx) {
     run(P, 'JDET_NET.status = "all"; selectGroupFilter("g-done-a"); selectGroupFilter("g-run-b");');
     ok(run(P, 'GF_AUTO_ALL === false && JDET_NET.status === "all"'), "手动切 all 后切换计划项不得被改回 active");
   });
+
+  t("project", "#1727 P2-09 工作台连续切 5 个项目零重建热复用 iframe、命中 FRAME_SNAP 0ms 渲染且切账号/登出清空缓存", () => {
+    const ov = clone(OV);
+    const pids = ["proj-a", "proj-b", "proj-c", "proj-d", "proj-e"];
+    ov.projects = pids.map((id, i) => ({...clone(OV.projects[0]), id, title: `项目 ${id}`, order: i}));
+    const O = ovCtx(ov, RR, "#/");
+    run(O, `
+      HOT_LOG = []; FRAMES_CREATED = [];
+      const origCreate = document.createElement.bind(document);
+      const framesEl = document.getElementById("frames");
+      document.createElement = tag => {
+        const el = origCreate(tag);
+        if (tag === "iframe") {
+          const rec = {idx: FRAMES_CREATED.length, initSrc: "", curPid: "", snap: null, view: null, removed: false};
+          FRAMES_CREATED.push(rec);
+          const origRm = el.remove.bind(el);
+          el.remove = () => { rec.removed = true; origRm(); };
+          el.contentWindow = {
+            addEventListener() {},
+            projectFrame(msg) {
+              if (!rec.curPid) {
+                rec.curPid = el.dataset.p;
+                rec.initSrc = el.src;
+                rec.snap = {id: rec.curPid, title: "快照-" + rec.curPid, generated: D.generated};
+                rec.view = {scrollY: 120 + rec.idx * 50, tlMode: "24h"};
+              }
+              if (msg.type === "capabilities") return {hotSwitch: true};
+              if (msg.type === "exportSnapshot") return rec.snap ? {...rec.snap} : null;
+              if (msg.type === "switch") {
+                const prevView = rec.view, prevSnap = rec.snap;
+                HOT_LOG.push({
+                  frame: rec.idx,
+                  from: rec.curPid,
+                  to: msg.projectId,
+                  baseUrl: msg.baseUrl,
+                  hitSnap: !!(msg.snap && msg.snap.id === msg.projectId),
+                  viewY: msg.view?.scrollY ?? null,
+                });
+                rec.curPid = msg.projectId;
+                rec.snap = msg.snap ? {...msg.snap} : {id: msg.projectId, title: "新拉-" + msg.projectId, generated: D.generated};
+                rec.view = msg.view ? {...msg.view} : {scrollY: 200, tlMode: "near"};
+                return {ok: true, prevView, prevSnap};
+              }
+              if (msg.type === "state") return {now: rec.snap?.generated || D.generated, offline: null, busy: false};
+              if (msg.type === "destroy") return rec.view;
+              return true;
+            },
+          };
+        }
+        return el;
+      };
+      const origQsa = document.querySelectorAll.bind(document);
+      document.querySelectorAll = s => s === "#frames iframe" ? [...framesEl.children] : origQsa(s);
+    `);
+    const go = id => run(O, `location.hash = "#/p/${id}"; render(true);`);
+    const ids = () => run(O, '[...document.getElementById("frames").children].map(x => x.dataset.p)');
+    go("proj-a"); run(O, 'frameEl("proj-a").on.load[0]();');
+    go("proj-b"); run(O, 'frameEl("proj-b").on.load[0]();');
+    ok(run(O, "FRAMES_CREATED.length === 2") && JSON.stringify(ids()) === '["proj-a","proj-b"]', "前两项各建 1 帧");
+    go("proj-c");
+    ok(run(O, "FRAMES_CREATED.length === 2") && JSON.stringify(ids()) === '["proj-c","proj-b"]', "切第 3 项应原地热切最久未用的 proj-a 而不重建 DOM");
+    ok(run(O, 'FRAME_SNAP.has("proj-a") && FRAME_SNAP.get("proj-a").snap.id === "proj-a" && FRAME_VIEW.get("proj-a").scrollY === 120'), "切出 proj-a 时应缓存其快照与视口");
+    go("proj-d");
+    go("proj-e");
+    ok(run(O, "FRAMES_CREATED.length === 2") && run(O, "frameNodes().length <= MAX_PROJ_FRAMES"), "连续切到第 5 项仍应只存在 2 个 iframe 且零重建");
+    // 回切已缓存项目：命中 FRAME_SNAP 0ms 渲染且不修改 iframe.src
+    go("proj-a");
+    const lastSw = run(O, "HOT_LOG[HOT_LOG.length - 1]");
+    ok(lastSw.to === "proj-a" && lastSw.hitSnap === true && lastSw.viewY === 120 && lastSw.baseUrl.endsWith("/p/proj-a/"),
+      "回切 proj-a 应命中 FRAME_SNAP 与 FRAME_VIEW：" + JSON.stringify(lastSw));
+    ok(run(O, "FRAMES_CREATED.length === 2 && FRAMES_CREATED.every(r => !r.removed)"), "全程 5 项目反复切换不得销毁或重建 iframe");
+    ok(run(O, `frameEl("proj-a").src === FRAMES_CREATED[${lastSw.frame}].initSrc`), "热切绝不得改写 iframe.src 触发重载");
+    // 有界 LRU 容量不超过 MAX_FRAME_SNAP_CACHE (16)
+    run(O, `
+      const extraP = Array.from({length: 20}, (_, i) => ({...D.projects[0], id: "lru-" + i, title: "LRU " + i}));
+      D.projects = [...D.projects, ...extraP];
+      for (let i = 0; i < 20; i++) saveFrameSnapshot("lru-" + i, {id: "lru-" + i, generated: D.generated});
+    `);
+    ok(run(O, 'FRAME_SNAP.size === MAX_FRAME_SNAP_CACHE && !FRAME_SNAP.has("lru-0") && FRAME_SNAP.has("lru-19")'), "FRAME_SNAP 必须按有界 LRU 淘汰最老条目");
+    // 归档项目同步清除 FRAME_SNAP
+    run(O, 'D.archived = [{id: "proj-b", title: "B"}]; D.projects = D.projects.filter(p => p.id !== "proj-b"); pruneProjectFrames();');
+    ok(run(O, '!FRAME_SNAP.has("proj-b")'), "归档项目应立即清除对应 FRAME_SNAP");
+    // 切换账号同步清空 FRAME_SNAP
+    run(O, 'ME = {...ME, name: "other-user"}; syncFrameOwner();');
+    ok(run(O, "FRAME_SNAP.size === 0 && FRAME_VIEW.size === 0 && frameNodes().length === 0"), "切换账号应清空全部热 iframe、视图缓存与快照缓存");
+    // 退出登录同步清空 FRAME_SNAP
+    run(O, 'saveFrameSnapshot("proj-a", {id: "proj-a", generated: D.generated}); accAct("out");');
+    ok(run(O, "FRAME_SNAP.size === 0"), "退出登录应清空 FRAME_SNAP");
+  });
+
+  t("project", "#1727 P2-09 切回排在 DOM 前面的缓存帧时 activate 时刻仅目标帧可见", () => {
+    const ov = clone(OV);
+    ov.projects = ["proj-b", "proj-a"].map((id, i) => ({...clone(OV.projects[0]), id, title: `项目 ${id}`, order: i}));
+    const O = ovCtx(ov, RR, "#/");
+    run(O, `
+      ACT_SNAPS = [];
+      const framesEl = document.getElementById("frames");
+      const origQsa = document.querySelectorAll.bind(document);
+      document.querySelectorAll = s => s === "#frames iframe" ? [...framesEl.children] : origQsa(s);
+      const mkFrame = (pid, hidden) => {
+        const f = {
+          tagName: "IFRAME",
+          dataset: {p: pid},
+          hidden,
+          _loaded: true,
+          style: {},
+          classList: {add() {}, remove() {}, toggle() {}, contains() { return false; }},
+          addEventListener() {},
+          remove() {},
+          contentWindow: {
+            addEventListener() {},
+            projectFrame(msg) {
+              if (msg.type === "activate") {
+                ACT_SNAPS.push({
+                  pid,
+                  needDraw: !!msg.needDraw,
+                  states: [...framesEl.children].map(x => [x.dataset.p, !!x.hidden]),
+                });
+              }
+              if (msg.type === "exportSnapshot") return {id: pid, title: "快照-" + pid, generated: D.generated};
+              return true;
+            },
+          },
+        };
+        return f;
+      };
+      // DOM 顺序固定为 [proj-b, proj-a]，当前活跃为排在后面的 proj-a
+      framesEl.children.push(mkFrame("proj-b", true), mkFrame("proj-a", false));
+      FRAME = "proj-a";
+      FRAME_LRU.push("proj-b", "proj-a");
+      location.hash = "#/p/proj-b";
+      render(true);
+    `);
+    const snaps = run(O, "ACT_SNAPS");
+    ok(snaps.length === 1 && snaps[0].pid === "proj-b" && snaps[0].needDraw === true,
+      "切回 proj-b 应触发带 needDraw 的 activate：" + JSON.stringify(snaps));
+    const st = Object.fromEntries(snaps[0].states);
+    const vis = snaps[0].states.filter(([, h]) => !h).map(([p]) => p);
+    ok(st["proj-a"] === true && JSON.stringify(vis) === '["proj-b"]',
+      "proj-b 执行 activate 时 proj-a 必须已隐藏且仅 proj-b 可见：" + JSON.stringify(snaps[0].states));
+  });
+
+  ta("project", "#1727 P2-09 真实项目页热切零串项目、防历史栈污染、按项目隔离存储且冷切紧凑加载", async () => {
+    const base = clone(J("project_scale_lite.json"));
+    const snapA = {...clone(base), id: "proj-a", title: "甲项目", revisions: {summary: "sa1", jobs: "ja1", timeline: "ta1", resources: "ra1"}, content_rev: "ca1"};
+    const snapB = {...clone(base), id: "proj-b", title: "乙项目", revisions: {summary: "sb1", jobs: "jb1", timeline: "tb1", resources: "rb1"}, content_rev: "cb1"};
+    const snapC = {...clone(base), id: "proj-c", title: "丙项目", revisions: {summary: "sc1", jobs: "jc1", timeline: "tc1", resources: "rc1"}, content_rev: "cc1"};
+    const urls = [];
+    const deferred = {};
+    const mkDefer = key => new Promise((resolve, reject) => { deferred[key] = {resolve, reject}; });
+    const P = mkCtx(pgSrc, snapA, {
+      filename: "page.js",
+      embed: true,
+      fetch: (u, o) => {
+        const s = String(u);
+        urls.push({u: s, method: o?.method || "GET", signal: o?.signal});
+        if (s === "snapshot.json?lite=1" || s.startsWith("/p/proj-a/snapshot.json")) return mkDefer("snapA");
+        if (s === "events.json?days=2" || s.startsWith("/p/proj-a/events.json")) return mkDefer("evA");
+        if (s === "/p/proj-b/snapshot.json?lite=1") return Promise.resolve(mkResp(200, {...snapB, generated: snapB.generated + 15}, '"sb2"'));
+        if (s.startsWith("/p/proj-b/events.json")) return Promise.resolve(mkResp(200, {events: {}, occ: {}, colors: {}, person_colors: {}}, '"evb1"'));
+        if (s.startsWith("/p/proj-b/collect?async=1")) return Promise.resolve(mkResp(200, {state: "done"}));
+        if (s === "/p/proj-c/snapshot.json?lite=1") return mkDefer("snapC");
+        if (s.startsWith("/p/proj-c/events.json")) return Promise.resolve(mkResp(200, {events: {}, occ: {}, colors: {}, person_colors: {}}, '"evc1"'));
+        return Promise.resolve(mkResp(200, {}));
+      },
+    });
+    run(P, `
+      __histCalls = 0;
+      history.replaceState = () => { __histCalls++; };
+      history.pushState = () => { __histCalls++; };
+      scrollTo = (x, y) => { scrollY = y; };
+      LS.set("tl", "7d");
+      scrollY = 240;
+      openKpi("done");
+      FMENU = "tlhost";
+    `);
+    // 发起 proj-a 在途 poll，随后立刻热切至 proj-b（命中缓存快照 snapB）
+    const pOldPoll = run(P, "poll()");
+    P.__snapB = snapB;
+    const sw1 = run(P, 'projectFrame({type: "switch", projectId: "proj-b", baseUrl: "/p/proj-b/", snap: __snapB, view: {scrollY: 160}, lang: {pref: "zh-CN", eff: "zh-CN"}, theme: true})');
+    ok(sw1?.ok === true && sw1.prevSnap?.id === "proj-a" && sw1.prevView?.scrollY === 240, "热切应成功并返回旧项目快照与视口：" + JSON.stringify(sw1));
+    ok(run(P, "__histCalls === 0"), "热切绝不得调用 history.replaceState/pushState 污染历史栈");
+    ok(run(P, 'D.id === "proj-b" && document.title.includes("乙项目") && scrollY === 160'), "命中缓存快照应 0ms 同步渲染新项目并恢复滚轴");
+    ok(run(P, "KPI_OPEN === null && FMENU === null"), "热切应彻底清理旧项目弹窗与筛选浮层");
+    ok(run(P, 'LS.get("tl", "near") === "near"'), "热切后 LS 应切换到新项目作用域，不得串读 proj-a 的 7d");
+    // 即使故意在未 abort 情况下放行旧项目 proj-a 的延迟响应，也必须被 FRAME_GEN 与 body.id 双重拦截
+    deferred.snapA?.resolve(mkResp(200, {...snapA, title: "串项目污染"}, '"sa-late"'));
+    deferred.evA?.resolve(mkResp(200, {events: {"late-host": [{t: 1, kind: "host_down", msg: "旧事件"}]}, occ: {}, colors: {}, person_colors: {}}, '"eva-late"'));
+    await pOldPoll;
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    ok(run(P, 'D.id === "proj-b" && D.title === "乙项目" && !EV.events["late-host"]'), "旧项目延迟响应必须被代次丢弃，绝不串写进新项目");
+    ok(urls.some(x => x.u === "/p/proj-b/snapshot.json?lite=1") && urls.some(x => x.u.startsWith("/p/proj-b/events.json")), "后台刷新应使用新项目 /p/proj-b/ 路径基准");
+    // 立即采集也必须走新项目路径前缀 /p/proj-b/collect?async=1
+    await run(P, "collectNow(true)");
+    ok(urls.some(x => x.u.startsWith("/p/proj-b/collect?async=1")), "热切后立即采集必须发往新项目路径前缀");
+    // 首次冷切无缓存快照 -> 紧凑加载态 -> 响应回来后自动渲染完整页面并恢复滚轴
+    const sw2 = run(P, 'projectFrame({type: "switch", projectId: "proj-c", baseUrl: "/p/proj-c/", title: "丙项目", snap: null, view: {scrollY: 95}, lang: {pref: "zh-CN", eff: "zh-CN"}, theme: true})');
+    ok(sw2?.ok === true && run(P, 'D === null && SWITCH_LOADING === true && document.getElementById("app").innerHTML.includes("pg-loading") && !document.getElementById("app").innerHTML.includes("没有数据")'),
+      "无缓存冷切应显示轻量紧凑加载态而非白屏或没有数据");
+    deferred.snapC.resolve(mkResp(200, snapC, '"sc1"'));
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    ok(run(P, 'D?.id === "proj-c" && SWITCH_LOADING === false && document.title.includes("丙项目") && scrollY === 95'), "冷切快照返回后应渲染新项目并恢复滚轴");
+    // 再切回 proj-a：模拟真实父页两阶段热切（hidden=true 下 switch(active:false) -> hidden=false 后 activate(switched:true)）
+    P.__snapA = snapA;
+    const sw3 = run(P, `
+      window.frameElement = {hidden: true};
+      const r = projectFrame({type: "switch", projectId: "proj-a", baseUrl: "/p/proj-a/", snap: __snapA, view: {scrollY: 240}, lang: {pref: "zh-CN", eff: "zh-CN"}, theme: true, active: false});
+      const hiddenScroll = PENDING_RESTORE_SCROLL;
+      window.frameElement.hidden = false;
+      projectFrame({type: "activate", switched: true});
+      ({ok: r?.ok, hiddenScroll, scrollY, tl: LS.get("tl", "near"), histCalls: __histCalls, active: FRAME_ACTIVE});
+    `);
+    ok(sw3.ok === true && sw3.hiddenScroll === 240 && sw3.scrollY === 240 && sw3.tl === "7d" && sw3.histCalls === 0 && sw3.active === true,
+      "隐藏态两阶段热切应延后恢复滚轴至可见激活后，并保留 proj-a 独立偏好且零 history 调用：" + JSON.stringify(sw3));
+  });
 }
 
 module.exports = function register(ctx) {

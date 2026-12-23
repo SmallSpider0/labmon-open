@@ -244,7 +244,8 @@ function ensurePgDataCache() {
         }
         for (const [cKey, entry] of PG_DATA_CACHE.gapsMetaByLane) {
           const hitDirty = dirtyHosts.size > 0 && entry.hosts.some(id => dirtyHosts.has(id));
-          if (entry.hasNowOrFuture || hitDirty) {
+          const hitNextGap = entry.nextGapAt != null && NOW >= entry.nextGapAt;
+          if (entry.hasNowOrFuture || hitNextGap || hitDirty) {
             PG_DATA_CACHE.gapsByLane.delete(cKey);
             PG_DATA_CACHE.gapsMetaByLane.delete(cKey);
           }
@@ -906,9 +907,11 @@ function laneGaps(l, js, hb, dcArg = null, vp = null) {
     if (end != null && a - end > GAP_S) gaps.push([end, a, false]);
     end = Math.max(end ?? b, b);
   }
-  // 还有排队任务、却没有在跑的：从上一个结束到现在也是空档（多半正在等）
-  const hasNowGap = end != null && l.unfinished && !js.some(j => j.status === "running") && NOW - end > GAP_S;
+  // 还有排队任务、却没有在跑的：从上一个结束到现在超过 600s 为当前空档；尚不足 600s 时记下失效时刻（#1726）
+  const idleTail = end != null && !!l.unfinished && !js.some(j => j.status === "running");
+  const hasNowGap = idleTail && NOW - end > GAP_S;
   if (hasNowGap) gaps.push([end, NOW, true]);
+  const nextGapAt = idleTail && !hasNowGap ? end + GAP_S : null;
   const outHosts = l.shared && gaps.length ? sharedOutageHosts(l) : null;
   const evBase = l.shared && gaps.length ? sharedEventHosts(l) : null;
   const eventHosts = l.shared && gaps.length ? (evBase.length ? evBase : Object.keys(EV.events || {}).filter(id => !isPoolId(id) && id !== DOMAIN_ID)) : null;
@@ -929,7 +932,7 @@ function laneGaps(l, js, hb, dcArg = null, vp = null) {
     }
     prev = Math.max(prev, j.eta_ts || j.plan_start_ts);
   }
-  dc.gapsMetaByLane.set(cKey, {faIdx, hbCache, outHosts, eventHosts, hosts: metaHosts, hasNowOrFuture: hasNowGap || hasFuture});
+  dc.gapsMetaByLane.set(cKey, {faIdx, hbCache, outHosts, eventHosts, hosts: metaHosts, hasNowOrFuture: hasNowGap || hasFuture, nextGapAt});
   dc.gapsByLane.set(cKey, out);
   for (const g of out) {
     if (!g._explained && (!vp || (g.b > vp.t0 && g.a < vp.t1))) ensureGapExplained(l, g, hb, hbCache, dc);

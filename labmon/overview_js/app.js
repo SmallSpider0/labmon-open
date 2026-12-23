@@ -98,12 +98,14 @@ function homeSessionPill() {
 }
 const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "mergego", "offpick", "offgo", "wiz", "wizgo", "ka", "bgo", "bretgo", "bkeep", "reconnect", "skiprenew", "skiprecover", "pools-refresh", "adopt-go"]);
 const noNet = (e, el) => flashTip(e, t("common.app_no_net_flash"), el);
-// 项目页用 iframe 嵌入：采用有界 LRU 缓存（最多保留 1 个当前 + 1 个最近访问可热复用，其余淘汰销毁释放内存）。FRAME 是正显示的那个项目
+// 项目页用 iframe 嵌入：采用有界 LRU 缓存（最多保留 1 个当前 + 1 个最近访问可热复用，切第 3+ 项目优先原地热切复用并配合有界内存快照缓存 0ms 出画面）。FRAME 是正显示的那个项目
 const MAX_PROJ_FRAMES = 2;
 const MAX_FRAME_VIEW_CACHE = 32;
+const MAX_FRAME_SNAP_CACHE = 16;
 let FRAME = null;
 const FRAME_LRU = [];
 const FRAME_VIEW = new Map();
+const FRAME_SNAP = new Map();
 let FRAME_ME = typeof ME !== "undefined" ? (ME?.name || null) : null;
 let FRAME_ADMIN = typeof ME !== "undefined" ? !!ME?.admin : false;
 function frameNodes() {
@@ -167,12 +169,106 @@ function saveFrameViewState(id, st) {
     FRAME_VIEW.delete(oldest);
   }
 }
+// 在父窗口 realm 克隆快照对象，切断子 iframe Window 原型链引用防止销毁帧后内存滞留
+function cloneFrameSnapshot(snap) {
+  if (!snap || typeof snap !== "object") return null;
+  try {
+    if (typeof structuredClone === "function") return structuredClone(snap);
+  } catch (e) {}
+  try { return JSON.parse(JSON.stringify(snap)); } catch (e) { return null; }
+}
+function saveFrameSnapshot(id, snap) {
+  if (!id || !snap || typeof snap !== "object" || snap.id !== id || !frameAllowed(id)) return false;
+  const cloned = cloneFrameSnapshot(snap);
+  if (!cloned) return false;
+  FRAME_SNAP.delete(id);
+  FRAME_SNAP.set(id, {snap: cloned, savedAt: Date.now()});
+  while (FRAME_SNAP.size > MAX_FRAME_SNAP_CACHE) {
+    const oldest = FRAME_SNAP.keys().next().value;
+    if (oldest === undefined) break;
+    FRAME_SNAP.delete(oldest);
+  }
+  return true;
+}
+function getFrameSnapshot(id) {
+  if (!id) return null;
+  const entry = FRAME_SNAP.get(id);
+  if (!entry || entry.snap?.id !== id) {
+    if (entry) FRAME_SNAP.delete(id);
+    return null;
+  }
+  FRAME_SNAP.delete(id);
+  FRAME_SNAP.set(id, entry);
+  return entry.snap;
+}
+function captureFrameSnapshot(f, id = f?.dataset?.p || "") {
+  if (!f || !id || f._destroying) return false;
+  const snap = sendFrame(f, {type: "exportSnapshot"});
+  return saveFrameSnapshot(id, snap);
+}
+function projectBaseUrl(id) {
+  const rel = `p/${encodeURIComponent(id)}/`;
+  try {
+    if (typeof location !== "undefined" && location.href && /^https?:/i.test(location.protocol || "")) {
+      const u = new URL(rel, location.href);
+      return u.pathname.endsWith("/") ? u.pathname : u.pathname + "/";
+    }
+  } catch (e) {}
+  return `../../${rel}`;
+}
+function canHotSwitchFrame(f) {
+  if (!LIVE || !f || f._destroying || !f._loaded) return false;
+  const caps = sendFrame(f, {type: "capabilities"});
+  return !!(caps && typeof caps === "object" && caps.hotSwitch === true);
+}
+function hotSwitchFrame(targetId) {
+  if (!LIVE || !targetId) return null;
+  const nodes = frameNodes();
+  if (nodes.length < MAX_PROJ_FRAMES) return null;
+  for (const f of nodes) {
+    const pid = f?.dataset?.p || "";
+    if (pid && !FRAME_LRU.includes(pid)) FRAME_LRU.unshift(pid);
+  }
+  const candidates = [...FRAME_LRU];
+  let cand = null, oldId = "";
+  for (const pid of candidates) {
+    if (!pid || pid === targetId || pid === FRAME) continue;
+    const f = frameEl(pid);
+    if (f && canHotSwitchFrame(f)) { cand = f; oldId = pid; break; }
+  }
+  if (!cand) return null;
+  const cachedSnap = getFrameSnapshot(targetId);
+  const savedView = FRAME_VIEW.get(targetId) || null;
+  const res = sendFrame(cand, {
+    type: "switch",
+    projectId: targetId,
+    baseUrl: projectBaseUrl(targetId),
+    title: pname(targetId) || targetId,
+    snap: cachedSnap,
+    view: savedView,
+    lang: {pref: langPref(), eff: langResolved()},
+    theme: true,
+    active: false,
+  });
+  if (!res || res.ok !== true) return null;
+  if (res.prevView) saveFrameViewState(oldId, res.prevView);
+  if (res.prevSnap) saveFrameSnapshot(oldId, res.prevSnap);
+  if (savedView) FRAME_VIEW.delete(targetId);
+  cand.dataset.p = targetId;
+  cand.title = pname(targetId) || targetId;
+  const oldIdx = FRAME_LRU.indexOf(oldId);
+  if (oldIdx >= 0) FRAME_LRU.splice(oldIdx, 1);
+  frameTouch(targetId);
+  return cand;
+}
 function destroyFrame(target, {keepView = false} = {}) {
   const f = typeof target === "string" ? frameEl(target) : target;
   const id = typeof target === "string" ? target : (f?.dataset?.p || "");
   if (f && f._destroying) return false;
   if (f) {
+    if (keepView && id) captureFrameSnapshot(f, id);
     f._destroying = true;
+    f._loaded = false;
     try { f._clearLoadTimer?.(); } catch (e) {}
     if (FIT?.f === f) {
       try { FIT.ro?.disconnect?.(); } catch (e) {}
@@ -187,7 +283,10 @@ function destroyFrame(target, {keepView = false} = {}) {
     const idx = FRAME_LRU.indexOf(id);
     if (idx >= 0) FRAME_LRU.splice(idx, 1);
     if (FRAME === id) FRAME = null;
-    if (!keepView) FRAME_VIEW.delete(id);
+    if (!keepView) {
+      FRAME_VIEW.delete(id);
+      FRAME_SNAP.delete(id);
+    }
   }
   return !!(f || id);
 }
@@ -195,7 +294,10 @@ function destroyAllFrames({keepView = false} = {}) {
   for (const f of [...frameNodes()]) destroyFrame(f, {keepView});
   FRAME_LRU.length = 0;
   FRAME = null;
-  if (!keepView) FRAME_VIEW.clear();
+  if (!keepView) {
+    FRAME_VIEW.clear();
+    FRAME_SNAP.clear();
+  }
 }
 function evictOverflowFrames(keepId = "", reserveSlot = 0) {
   const nodes = frameNodes();
@@ -247,6 +349,9 @@ function pruneProjectFrames() {
   for (const pid of [...FRAME_VIEW.keys()]) {
     if (!frameAllowed(pid)) FRAME_VIEW.delete(pid);
   }
+  for (const pid of [...FRAME_SNAP.keys()]) {
+    if (!frameAllowed(pid)) FRAME_SNAP.delete(pid);
+  }
   return removed;
 }
 function syncFrameOwner() {
@@ -286,9 +391,10 @@ function frameFit() {
   let doc = null;
   try { if (f && pageScroller() !== document.getElementById("main") && f.contentWindow?.ResizeObserver && f.contentWindow.location.href !== "about:blank") doc = f.contentDocument; } catch (e) {}
   if (FIT && (FIT.f !== f || FIT.doc !== doc)) { FIT.ro.disconnect(); FIT.f.style.height = ""; FIT = null; }
-  if (FIT || !doc?.body) return;
+  if (FIT) { FIT.fit?.(); return; }
+  if (!doc?.body) return;
   const b = doc.body, fit = () => { f.style.height = Math.ceil(b.getBoundingClientRect().height) + "px"; };
-  FIT = {f, doc, ro: new f.contentWindow.ResizeObserver(fit)};
+  FIT = {f, doc, fit, ro: new f.contentWindow.ResizeObserver(fit)};
   FIT.ro.observe(b); fit();
 }
 // 新建和子页整页重载时遮住空白画布。切回缓存的项目不重新遮挡。
@@ -310,6 +416,7 @@ function frameBindLoad(f) {
   f.addEventListener("error", show);
   f.addEventListener("load", () => {
     if (f._destroying) { clearTimer(); return; }
+    f._loaded = true;
     const pid = f.dataset?.p || "";
     const isVis = !f.hidden && FRAME === pid;
     if (isVis) {
@@ -327,18 +434,26 @@ function frameBindLoad(f) {
     try { frameFit(); } finally { show(); }
   });
 }
-function syncFrameActive(activeFrame) {
+function syncFrameActive(activeFrame, {justSwitched = false} = {}) {
   const frames = document.getElementById("frames");
   if (!frames) return;
   const nodes = frameNodes();
+  // 第一阶段：先快照并隐藏所有非活跃帧，避免激活排在 DOM 前面的帧并同步重绘时间线时两个 flex: 1 iframe 并存占半宽
   for (const x of nodes) {
-    const vis = x === activeFrame;
+    if (x === activeFrame) continue;
     const wasHidden = !!x.hidden;
-    x.hidden = !vis;
-    if (vis) {
-      sendFrame(x, {type: "activate", lang: {pref: langPref(), eff: langResolved()}, theme: true, needDraw: wasHidden});
+    if (!wasHidden && x.dataset?.p) captureFrameSnapshot(x, x.dataset.p);
+    x.hidden = true;
+    sendFrame(x, {type: "suspend"});
+  }
+  // 第二阶段：再显现并激活目标帧，保证重绘期间 #frames 中仅目标帧可见
+  if (activeFrame && nodes.includes(activeFrame)) {
+    const wasHidden = !!activeFrame.hidden;
+    activeFrame.hidden = false;
+    if (justSwitched) {
+      sendFrame(activeFrame, {type: "activate", switched: true});
     } else {
-      sendFrame(x, {type: "suspend"});
+      sendFrame(activeFrame, {type: "activate", lang: {pref: langPref(), eff: langResolved()}, theme: true, needDraw: wasHidden});
     }
   }
 }
@@ -410,22 +525,29 @@ function render(how) {
   if (r.kind === "p") {
     pruneProjectFrames();
     let f = frameEl(r.id);
+    let justSwitched = false;
     if (!f) {
-      frameTouch(r.id);
-      evictOverflowFrames(r.id, 1);
-      f = document.createElement("iframe");
-      frameBindLoad(f);
-      f.src = `p/${encodeURIComponent(r.id)}/`; f.title = pname(r.id) || r.id; f.dataset.p = r.id;
-      frames.append(f);
+      f = hotSwitchFrame(r.id);
+      if (f) {
+        justSwitched = true;
+      } else {
+        frameTouch(r.id);
+        evictOverflowFrames(r.id, 1);
+        f = document.createElement("iframe");
+        frameBindLoad(f);
+        f.src = `p/${encodeURIComponent(r.id)}/`; f.title = pname(r.id) || r.id; f.dataset.p = r.id;
+        frames.append(f);
+      }
     } else {
       frameTouch(r.id);
       evictOverflowFrames(r.id, 0);
     }
     const back = f.hidden || frames.hidden;
     view.hidden = true; frames.hidden = false; FRAME = r.id; LAST = "";
-    syncFrameActive(f); frameFit();
+    syncFrameActive(f, {justSwitched}); frameFit();
+    if (justSwitched) frameChanged();
     if (how === true) pageScroller().scrollTop = 0;
-    if (back) try { if (typeof f.contentWindow?.projectFrame !== "function") f.contentWindow?.drawTimeline?.(); } catch (e) {}       // 兼容旧测试桩
+    if (back && !justSwitched) try { if (typeof f.contentWindow?.projectFrame !== "function") f.contentWindow?.drawTimeline?.(); } catch (e) {}       // 兼容旧测试桩
     drawer(r);
     return fitPops();                                   // 项目页的「管理」抽屉里也有弹窗（#143：以前这条路不量，靠右的伸出屏幕）
   }
@@ -1600,6 +1722,7 @@ async function collectNow(fresh, targetPid) {
 announceBind(() => { if (setTop(topbar(route()))) tipCheck(); });
 langBind((pref, eff) => {
   SIDE_LAST = ""; TAB_LAST = ""; TOP_LAST = ""; LAST = "";
+  FRAME_SNAP.clear();
   if (typeof helpTipClose === "function") helpTipClose();
   for (const f of frameNodes()) {
     sendFrame(f, {type: "sync", lang: {pref, eff}});

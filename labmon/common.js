@@ -422,8 +422,9 @@ function collectDelay(ctl) {
  * @param {boolean | undefined} fresh
  * @param {() => void} repaint
  * @param {(signal: AbortSignal) => Promise<unknown>} refresh
+ * @param {string} [base]
  */
-async function triggerAsyncCollect(fresh, repaint, refresh) {
+async function triggerAsyncCollect(fresh, repaint, refresh, base = "") {
   if (!LIVE || (BUSY && fresh === undefined)) return;
   stopAsyncCollect();
   const ctl = new AbortController(), {signal} = ctl;
@@ -437,7 +438,7 @@ async function triggerAsyncCollect(fresh, repaint, refresh) {
   BUSY = true; OFFLINE = null; repaint();
   const how = {signal, delay, retry: true, onWait: () => { OFFLINE = netText("poll"); repaint(); }};
   try {
-    let res = await postJSON("collect?async=1" + (fresh ? "&fresh=1" : ""), {}, how);
+    let res = await postJSON(base + "collect?async=1" + (fresh ? "&fresh=1" : ""), {}, how);
     while (!signal.aborted) {
       const {status} = res;
       if (status === 401) throw new Error(t("common.collect_401"));
@@ -455,7 +456,7 @@ async function triggerAsyncCollect(fresh, repaint, refresh) {
       if (body?.target_run == null || !body?.generation) throw new Error(t("common.collect_unconfirmed"));
       const query = new URLSearchParams({target_run: String(body.target_run), generation: body.generation});
       await delay(1500);
-      res = await api("collect/status.json?" + query, {cache: "no-store"}, how);
+      res = await api(base + "collect/status.json?" + query, {cache: "no-store"}, how);
     }
   } catch (e) {
     if (!signal.aborted) OFFLINE = t("common.collect_failed", {msg: e.message || e});

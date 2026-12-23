@@ -178,14 +178,14 @@ function shouldFetchResources(force = false) {
 }
 async function loadResources({force = false} = {}) {
   if (!shouldFetchResources(force)) return false;
-  const projId = D.id, reqRev = D.revisions.resources;
+  const projId = D.id, reqRev = D.revisions.resources, gen = FRAME_GEN, reqAc = FRAME_AC;
   const seq = ++RES_STATE.reqSeq;
   RES_STATE.loading = true;
   RES_STATE.inflightRev = reqRev;
   if (!RES_STATE.loaded) etagClear("resources.json");
   try {
-    const res = await etagFetch("resources.json", "resources.json", FRAME_AC ? {signal: FRAME_AC.signal} : undefined, () => !FRAME_DESTROYED && seq === RES_STATE.reqSeq && D?.id === projId);
-    if (FRAME_DESTROYED || res.stale || seq !== RES_STATE.reqSeq || D?.id !== projId) return false;
+    const res = await etagFetch(projUrl("resources.json"), "resources.json", reqAc ? {signal: reqAc.signal} : undefined, () => !FRAME_DESTROYED && gen === FRAME_GEN && seq === RES_STATE.reqSeq && D?.id === projId);
+    if (FRAME_DESTROYED || gen !== FRAME_GEN || res.stale || seq !== RES_STATE.reqSeq || D?.id !== projId) return false;
     RES_STATE.loading = false;
     RES_STATE.inflightRev = null;
     RES_STATE.err = null;
@@ -211,7 +211,7 @@ async function loadResources({force = false} = {}) {
     else drawTimeline();
     return true;
   } catch (e) {
-    if (FRAME_DESTROYED || FRAME_AC?.signal?.aborted || seq !== RES_STATE.reqSeq || D?.id !== projId) return false;
+    if (FRAME_DESTROYED || gen !== FRAME_GEN || reqAc?.signal?.aborted || seq !== RES_STATE.reqSeq || D?.id !== projId) return false;
     RES_STATE.loading = false;
     RES_STATE.inflightRev = null;
     RES_STATE.err = e?.message || String(e);

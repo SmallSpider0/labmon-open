@@ -1800,6 +1800,52 @@ console.log(JSON.stringify({sameRef, replacedRef, boxInnerSets, morphCalls, inne
         for k in ("jobIndexBuilds", "groupsBuilds", "depEdgeBuilds"):
             self.assertEqual(res["st2"][k], 1, f"滑出旧任务应触发 {k}: {res['st2']}")
 
+    def test_lite_mid_job_inplace_dep_ref_invalidates_struct_key(self):
+        """#1726：数组中间已完成任务被 project_lite_projection 原位替换为 dep_ref=True 时结构键变化并同步移除索引。"""
+        from labmon import serve as SV
+        base = S.project()
+        t0 = (int(base["generated"]) // 60) * 60
+        lid, gid, pid = base["lanes"][0]["id"], base["groups"][0]["id"], base["id"]
+        mid_ts = t0 - 48 * 3600 + 10
+        jobs = [
+            {"id": "j_head", "lane": lid, "group": gid, "status": "done", "start_ts": t0 - 600, "end_ts": t0 - 300, "log_mtime": t0 - 300, "dur_min": 5},
+            {"id": "j_mid_dep", "lane": lid, "group": gid, "status": "done", "start_ts": mid_ts - 60, "end_ts": mid_ts, "log_mtime": mid_ts, "dur_min": 1},
+            {"id": "j_tail", "lane": lid, "group": gid, "status": "queued", "deps": [[pid, "j_mid_dep"]], "dur_min": 5},
+        ]
+        def mk_lite(ts):
+            snap = {**base, "generated": ts, "spans": [[t0 - 3600, ts]], "jobs": jobs}
+            C.project_revisions(snap)
+            return SV.project_lite_projection(snap)
+        l0, l1 = mk_lite(t0), mk_lite(t0 + 20)
+        self.assertEqual(l0["content_rev"], l1["content_rev"])
+        self.assertEqual(len(l0["jobs"]), len(l1["jobs"]))
+        self.assertEqual((l0["lite_meta"]["jobs_included"], l0["lite_meta"]["jobs_omitted"]),
+                         (l1["lite_meta"]["jobs_included"], l1["lite_meta"]["jobs_omitted"]))
+        self.assertFalse(l0["jobs"][1].get("dep_ref"))
+        self.assertTrue(l1["jobs"][1].get("dep_ref"))
+        js = (
+            "const fs=require('fs'),{mkCtx,run}=require('./tests/pages/dom.js');"
+            "const p=JSON.parse(fs.readFileSync(0,'utf8'));"
+            "const C=mkCtx(fs.readFileSync(p.pgJs,'utf8'),p.l0,{filename:'page.js'});"
+            "run(C,'render(); pgResetPerfStats();');"
+            "const k0=run(C,'pgDataStructKey(D)'), v0=run(C,'PG_DATA_VER');"
+            "const lane0=run(C,'(JOBS_BY_LANE.get(D.lanes[0].id)||[]).some(j=>j.id===\"j_mid_dep\")');"
+            "const real0=run(C,'REAL_JOBS.some(j=>j.id===\"j_mid_dep\")');"
+            "C.__l1=p.l1; run(C,'setData(__l1); render();');"
+            "const k1=run(C,'pgDataStructKey(D)'), v1=run(C,'PG_DATA_VER'), st1=run(C,'pgGetPerfStats()');"
+            "const lane1=run(C,'(JOBS_BY_LANE.get(D.lanes[0].id)||[]).some(j=>j.id===\"j_mid_dep\")');"
+            "const real1=run(C,'REAL_JOBS.some(j=>j.id===\"j_mid_dep\")');"
+            "console.log(JSON.stringify({k0,k1,v0,v1,st1,lane0,real0,lane1,real1}));"
+        )
+        r = self._run_node(js, {"pgJs": str(self.render_dir / "page.js"), "l0": l0, "l1": l1})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout.strip())
+        self.assertTrue(res["lane0"] and res["real0"])
+        self.assertNotEqual(res["k1"], res["k0"])
+        self.assertGreater(res["v1"], res["v0"])
+        self.assertEqual(res["st1"]["jobIndexBuilds"], 1)
+        self.assertFalse(res["lane1"] or res["real1"])
+
     def test_zz_report_elapsed(self):
         """记录整组用时（渲染 + node 进程）：只打印耗时，不把墙钟阈值当正确性断言（#897 1d）。"""
         self.assertGreaterEqual(self.elapsed, 0.0)
