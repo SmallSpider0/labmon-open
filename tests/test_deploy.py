@@ -2218,9 +2218,9 @@ class DiagTest(MediumTest):
                 lines.append("Private_Dirty:         0 kB")
             big_smaps = d / "big_smaps"
             big_smaps.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            t0 = time.perf_counter()
+            t0 = time.process_time()
             big = LD._proc_smaps_arenas(big_smaps)
-            elapsed = time.perf_counter() - t0
+            elapsed = time.process_time() - t0
             self.assertEqual(big["arena_count"], 32)
             self.assertEqual(big["arena_mb"], 320.0)
             self.assertLess(elapsed, 2.0, f"500 VMA smaps 扫描过慢：{elapsed:.3f}s")

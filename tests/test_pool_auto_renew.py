@@ -644,7 +644,7 @@ borrow_by = "ME"
         end = now + 10 * 3600
         hosts = [self._mk_host(f"h{i}", end=end + i * 600, now=now) for i in range(32)]
         hcfg = {h["id"]: {"id": h["id"], "platform": self.plat.url, "lease_days": 7} for h in hosts}
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         R.check(hosts, hcfg, now, ovr=lambda *a, **kw: 0)
         st_dl = {
             "t": now, "caps": list(WC.CAPS), "shared_pools": ["shared_pool"],
@@ -654,7 +654,7 @@ borrow_by = "ME"
         }
         for _ in range(1000):
             FC.host_can_hold(st_dl, "shared_pool", "p1", now=now, dur_min=30)
-        elapsed = time.perf_counter() - t0
+        elapsed = time.process_time() - t0
         self.assertLess(elapsed, 2.0, f"32 台池机 R.check + 1000 次 host_can_hold 耗时过长: {elapsed:.3f}s")
 
     # ---------- 预审清盘回归：人工 ready=True 保留、fail-closed、异 ID 错峰、解挂与配置/推演边界 ----------

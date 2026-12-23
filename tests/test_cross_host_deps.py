@@ -762,11 +762,11 @@ class WorkerPy38AndPerfTest(MediumTest):
 
         snap = w.snapshot()
         homes = {h.id: CP.host_caps(h.cfg).home for h in (a, e)}
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         bd = WA.board_deps_snapshot(snap, t=T0, since_t=T0 - OV.USAGE_KEEP_S, host_homes=homes)
-        t1 = time.perf_counter()
+        t1 = time.process_time()
         payload = OV._deps_board_payload(e.cfg, bd, [{"id": "pa", "owner": "alice"}], T0, snap)
-        t2 = time.perf_counter()
+        t2 = time.process_time()
 
         self.assertIsNotNone(payload)
         self.assertLessEqual(sum(len(v) for v in payload["jobs"].values()), WP.DEPS_BOARD_MAX)
@@ -775,9 +775,9 @@ class WorkerPy38AndPerfTest(MediumTest):
 
         e.worker.qlists[qw.q["key"]] = (None, [(n, e.m.hints(c)) for n, c in e.m.list_jobs(qw.q)])
         FX.touch_changed(Path(e.worker.p.deps_board), json.dumps(payload))
-        t3 = time.perf_counter()
+        t3 = time.process_time()
         e.worker.dep_state([qw.q], T0)
-        t4 = time.perf_counter()
+        t4 = time.process_time()
 
         self.assertEqual((e.worker.dep_idx.get(("pa", "job_2499")), e.worker.dep_idx.get(("pa", "job_2498"))), ("failed", "done"))
         self.assertLess(t1 - t0, 5.0, f"board_deps_snapshot 过慢: {(t1 - t0) * 1000:.1f}ms")

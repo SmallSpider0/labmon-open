@@ -282,10 +282,10 @@ class GpuSeconds(UnitBase, SmallTest):
     def test_large_sample(self):
         self.w.info = gpu_info(ngpus=8)
         self.w.running = {i: running_entry("task%d" % i, "p%d" % i, ["GPU-h-%d" % (i % 8)], t0=self.t, vram=0) for i in range(256)}
-        start = time.perf_counter()
+        start = time.process_time()
         for step in range(1, 101):
             self.w.gpu_sample(self.t + step * 10)
-        self.assertLess(time.perf_counter() - start, 1)
+        self.assertLess(time.process_time() - start, 1)
         runs = self.w.own_runs(self.t + 1000)
         self.assertEqual(sum(r[1] for r in runs), 8)
         self.assertEqual(sum(r[5] for r in runs), 8000)

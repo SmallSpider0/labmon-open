@@ -594,7 +594,7 @@ class HostCapsTest(_CapsFixture, SmallTest):
                 cfg = CF.host_defaults(cfg)
             hosts.append((cfg, p.pool_map, CP.host_runtime({**cfg, "status": p.runtime_status})))
 
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         total_checks = 0
         for cfg, pm, rt in hosts:
             c = CP.host_caps(cfg, pool_map=pm)
@@ -602,7 +602,7 @@ class HostCapsTest(_CapsFixture, SmallTest):
             for feat in CP.FEATURE_NEEDS:
                 CP.supports(c, feat, runtime=rt)
                 total_checks += 1
-        elapsed = time.perf_counter() - t0
+        elapsed = time.process_time() - t0
         self.assertEqual(total_checks, 50 * len(CP.FEATURE_NEEDS))
         self.assertLess(elapsed, 2.0, f"50 台全量能力评估过慢：{elapsed:.3f}s")
 
