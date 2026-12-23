@@ -157,7 +157,7 @@ declare global {
   let DKEY: string | null;
   let MORE: boolean;
   let PROJ_POP: boolean;
-  const frameWin: () => Window | null;
+  const frameWin: (id?: string | null) => Window | null;
   const ACC: Record<string, any>;
   const ST: {get: (k: string, def?: any) => any; set: (k: string, v: any) => void};
   const DH: Record<string, (...args: any[]) => string>;

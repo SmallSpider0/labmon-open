@@ -165,7 +165,7 @@ module.exports = function register(ctx) {
     ok(run(O, "JSON.stringify(SF)") === JSON.stringify([["project/config", {project: "proj-a", set: {interval: "300", auto_groups: false, alerts: {gpu_idle_min: "30"},
       groups: [{id: "abl", label: "消融 B"}, {id: "E1", label: "E1 主实验", color: "#112233"}], markers: [{date: "2026-11-08", label: "开题"}, {date: "2026-12-01 18:30", label: "答辩"}]}}]]), run(O, "JSON.stringify(SF)"));
     has(drw(O, "#/p/proj-a/manage"), "正在保存…", "提交中按钮置灰");      // 回执要等 fetch 的 promise（check.js 同步跑，不等），这里直接放
-    run(O, `CFE = Object.create(null); CFMSG = "改了 proj-a 的 monitor.toml"`); has(drw(O, "#/p/proj-a/manage"), "改了 proj-a 的 monitor.toml"); run(O, "CFMSG = null");
+    run(O, `CFE = Object.create(null); CFMSG = {pid: "proj-a", msg: "改了 proj-a 的 monitor.toml"}`); has(drw(O, "#/p/proj-a/manage"), "改了 proj-a 的 monitor.toml"); ok(!drw(O, "#/p/proj-b/manage").includes("改了 proj-a 的 monitor.toml"), "proj-a 的回执不应串到 proj-b"); run(O, "CFMSG = null");
     // 日志静默的开关：打开取原值或 30
     run(O, `cfgInput({dataset: {cf: "logon", p: "proj-a"}, checked: true}, "change")`); has(cfSec(drw(O, "#/p/proj-a/manage")), 'data-cf="a:log_silent_min" data-p="proj-a" value="30"');
     run(O, `SF = []; cfgAct("save", "proj-a")`); ok(JSON.stringify(run(O, "SF[0][1].set")) === JSON.stringify({alerts: {log_silent_min: "30"}}), JSON.stringify(run(O, "SF")));
@@ -1078,5 +1078,87 @@ module.exports = function register(ctx) {
     ok(dstRes.f1 === "2026-10-31" && dstRes.f7 === "2026-10-25", "秋季夏令时回退必须精确落日：" + JSON.stringify(dstRes));
     ok(dstRes.hm1 === "2026-03-08 12:00", "带时刻里程碑跨夏令时步进应保留原时刻：" + JSON.stringify(dstRes));
     run(O, "CFE = Object.create(null)");
+  });
+
+  ta("manage", "#1664 A→B 切页顶栏不串 A 状态，A 保存配置切 B 不串回执且不误采 B", async () => {
+    const C = mkCtx(ovSrc, OV, {filename: "overview.js", hash: "#/p/proj-a"});
+    run(C, `
+      COLLECT_CALLS = [];
+      FRAMES_MAP = {
+        "proj-a": {
+          dataset: {p: "proj-a"},
+          hidden: false,
+          contentWindow: {
+            embedState: () => ({now: ${NOW - 600}, offline: "A 离线告警", busy: true}),
+            collectNow: fresh => { COLLECT_CALLS.push(["proj-a", !!fresh]); },
+            setActive() {}, drawTimeline() {},
+          },
+        },
+        "proj-b": {
+          dataset: {p: "proj-b"},
+          hidden: true,
+          contentWindow: {
+            embedState: () => ({now: ${NOW - 180}, offline: null, busy: false}),
+            collectNow: fresh => { COLLECT_CALLS.push(["proj-b", !!fresh]); },
+            setActive() {}, drawTimeline() {},
+          },
+        },
+      };
+      const origQsa = document.querySelectorAll.bind(document);
+      document.querySelectorAll = s => s === "#frames iframe" ? Object.values(FRAMES_MAP) : origQsa(s);
+      document.getElementById("frames").children = Object.values(FRAMES_MAP);
+      FRAME = "proj-a";
+    `);
+    // 1. A→已缓存 B：顶栏立刻切为 B 的时间，不含 A 的离线告警与忙态
+    const htmlB = page(C, "#/p/proj-b");
+    ok(!htmlB.includes("A 离线告警"), "切到已缓存 B 时顶栏不得串出 A 的离线提示");
+    has(htmlB, run(C, `tsHM(${NOW - 180})`), "切到已缓存 B 时顶栏应显示 B 的更新时间");
+    // 2. B→未缓存 C：frameState(r.id) 返回 null，回落全局 D.generated，绝不串 A/B
+    const htmlC = page(C, "#/p/proj-c");
+    ok(!htmlC.includes("A 离线告警") && !htmlC.includes(run(C, `tsHM(${NOW - 180})`)), "切到未缓存项目时顶栏不得串旧项目状态");
+
+    // 3. 在 A 发起保存配置，请求未决时切到 B，回包后回执只归 A、编辑 B 不清 A 回执、且只定向唤醒 proj-a 采集不误采 proj-b
+    page(C, "#/p/proj-a/manage");
+    run(C, `
+      CFE = Object.create(null); CFMSG = null;
+      SAVE_RESOLVE = null;
+      const origCollect = collectNow;
+      collectNow = (fresh, pid) => { COLLECT_CALLS.push(["call", pid ?? null, !!fresh]); return origCollect(fresh, pid); };
+      fetch = (u, o) => {
+        if (u === "project/config") return new Promise(resolve => { SAVE_RESOLVE = resolve; });
+        if (String(u).startsWith("collect?async=1")) return Promise.resolve({ok: true, status: 202, json: async () => ({state: "done"})});
+        if (u === "overview.json") return Promise.resolve({ok: true, status: 304, headers: {get: () => null}, json: async () => null});
+        return new Promise(() => {});
+      };
+      cfgInput({dataset: {cf: "title", p: "proj-a"}, value: "Alpha 新名"}, "input");
+      SAVE_PROM = cfgAct("save", "proj-a");
+    `);
+    page(C, "#/p/proj-b/manage");
+    run(C, `SAVE_RESOLVE({ok: true, status: 200, json: async () => ({msg: "已保存 proj-a 的配置"})})`);
+    await run(C, "SAVE_PROM");
+    const drwB = run(C, 'document.getElementById("drwp").innerHTML');
+    ok(!drwB.includes("已保存 proj-a 的配置"), "在 A 保存后切到 B，B 的管理抽屉不得显示 A 的回执");
+    run(C, `cfgInput({dataset: {cf: "title", p: "proj-b"}, value: "Beta 临时编辑"}, "input")`);
+    const drwA = drw(C, "#/p/proj-a/manage");
+    has(drwA, "已保存 proj-a 的配置", "编辑 B 的草稿不得清除 A 的保存回执");
+    const calls = run(C, "COLLECT_CALLS");
+    ok(calls.some(x => x[0] === "proj-a" && x[1] === true), "保存 A 配置后应定向唤醒 proj-a 的采集：" + JSON.stringify(calls));
+    ok(!calls.some(x => x[0] === "proj-b"), "保存 A 配置后绝不得误采 proj-b：" + JSON.stringify(calls));
+
+    // 4. 普通用户无全局 canWrite() 且目标 iframe 未挂载时，定向发 p/proj-a/collect 而不碰 proj-b
+    const U = mkCtx(ovSrc, OVU, {filename: "overview.js", hash: "#/p/proj-b", me: {name: "alice", role: "user", admin: false, write: true, own: ["proj-a", "proj-b"], account: true}});
+    run(U, `
+      U_FETCH = []; B_CALLED = 0; FRAME = "proj-b";
+      const origQsa = document.querySelectorAll.bind(document);
+      document.querySelectorAll = s => s === "#frames iframe" ? [{dataset: {p: "proj-b"}, contentWindow: {collectNow() { B_CALLED++; }}}] : origQsa(s);
+      fetch = u => {
+        U_FETCH.push(u);
+        if (u === "overview.json") return Promise.resolve({ok: true, status: 304, headers: {get: () => null}, json: async () => null});
+        return Promise.resolve({ok: true, status: 202, json: async () => ({state: "collecting"})});
+      };
+    `);
+    await run(U, `collectNow(true, "proj-a")`);
+    ok(run(U, "B_CALLED === 0"), "普通用户定向采 proj-a 时绝不得触发当前 proj-b 的采集");
+    ok(run(U, `U_FETCH.some(u => u === "p/proj-a/collect?async=1&fresh=1")`), "目标 iframe 未挂载时应定向发 p/proj-a/collect");
   });
 };

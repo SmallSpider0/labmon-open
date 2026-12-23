@@ -101,8 +101,8 @@ const noNet = (e, el) => flashTip(e, t("common.app_no_net_flash"), el);
 // 项目页用 iframe 嵌入：每个项目一个，切走时只隐藏，回来不重新加载、状态不丢。FRAME 是正显示的那个项目
 let FRAME = null;
 const frameEl = id => [...document.querySelectorAll("#frames iframe")].find(f => f.dataset.p === id);
-const frameWin = () => { try { return FRAME ? frameEl(FRAME)?.contentWindow || null : null; } catch (e) { return null; } };
-const frameState = () => { try { return frameWin()?.embedState?.() || null; } catch (e) { return null; } };
+const frameWin = (id = FRAME) => { try { return id ? frameEl(id)?.contentWindow || null : null; } catch (e) { return null; } };
+const frameState = (id = FRAME) => { try { return frameWin(id)?.embedState?.() || null; } catch (e) { return null; } };
 // 项目页数据变了（它每 15 秒取一次）：顶栏上的更新时间、连不上的提示跟着它
 let LAST = "", SIDE_LAST = "", TAB_LAST = "", TOP_LAST = "", PENDING = false;
 function syncTopHeight() {
@@ -1388,12 +1388,17 @@ async function ackNoWorkClick(btn) {
   }
 }
 // fresh：刚改了配置或状态（保活守护、共享盘归属、预备续租），跳过两次立即采集的最短间隔，免得拿回改之前的快照
-async function collectNow(fresh) {
-  // 嵌入项目与工作台各自完成就刷新，普通用户只触发自己的项目。
-  if (FRAME && canWrite(FRAME)) {
-    try { frameWin()?.collectNow?.(fresh); } catch (e) {}
+async function collectNow(fresh, targetPid) {
+  // targetPid 指定目标项目（如配置保存后切走了页面），只定向唤醒目标项目采集，绝不误采当前显示的项目
+  const pid = targetPid === undefined ? FRAME : targetPid;
+  const fw = pid && canWrite(pid) ? frameWin(pid) : null;
+  if (fw?.collectNow) {
+    try { fw.collectNow(fresh); } catch (e) {}
   }
   if (!canWrite()) {
+    if (pid && !fw?.collectNow && canWrite(pid)) {
+      postJSON(`p/${encodeURIComponent(pid)}/collect?async=1${fresh ? "&fresh=1" : ""}`, {}, {retry: true}).catch(() => {});
+    }
     if (fresh) await poll();
     return;
   }

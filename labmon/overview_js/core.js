@@ -1305,7 +1305,7 @@ const announceTopBar = () => announceBannerHtml(D?.announcements, {
 let TOP_TITLE = "";
 function topbar(r, colab = null) {
   const annHtml = announceTopBar();
-  const fs = r.kind === "p" ? frameState() : null, gen = fs?.now || D.generated, off = OFFLINE || fs?.offline;
+  const fs = r.kind === "p" ? frameState(r.id) : null, gen = fs?.now || D.generated, off = OFFLINE || fs?.offline;
   const age = Date.now() / 1000 - gen, stale = age > 300;
   let title = t("common.overview_title"), crumbs = null, extra = "", rightAct = "";
   if (r.kind === "home") {

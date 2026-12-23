@@ -310,6 +310,7 @@
 - 旧版抢卡锁创建与排空同刻，覆盖已有自动预备时保留原创建时间。迁移仅删除纯锁，叠加锁恢复软截止。旧版抢卡在 `res` 写入的 `drain_reason=grab` 全部结清后，可删 `renew.lock_drain` 中先加独立锁再撤旧锁的迁移分支及已停机清理 `forget_stopped_grab`。
 - 2027-06-01 历史抢卡配置缺少 `interval_s` 时的单向只读兼容回退（`fleetgrab.normalize_grab_settings` 与前端 `common.js:grabIntervalNormSec` 依次回退 `min_s` / `min_min * 60` 并钳位至 `[15, 3600]`）：存量 `grab.json`、SQLite `colab_pools` 与离线旧快照均重存单一 `interval_s` 格式并过冷备保留期后于 2027-06-01 后可删。
 - 升级前已落盘的 `overview/tell.jsonl`（最多保留 7 天）可能缺 `quiet` 字段。`waits.is_quiet_wake` 对缺字段的旧 `page:report:` 与不含 `skill` 更新提示的旧 `page:deploy:` 暂按纯信息通知处理；旧行自然滚出 7 天保留期后可删该回退分支。
+- 项目页本地视图偏好旧键 `labmon:<title>`（`page.js` `mkProjectStore` / `LEGACY_KEY`）在稳定项目 ID 与查看者作用域新键 `labmon:p:<id>[:u:<viewer>]:` 缺失时做一次性只读回退并迁入新键，不删旧键以免影响同名未迁移项目。所有活跃浏览器完成迁移后可删 `mkProjectStore` 与 `LEGACY_KEY` 回退分支，直接复用 `mkStore(KEY, ...)`。
 
 
 ## 各概念的口径

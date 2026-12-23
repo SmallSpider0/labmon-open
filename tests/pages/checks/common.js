@@ -265,7 +265,7 @@ module.exports = function register(ctx) {
     ok(run(P, "D.lanes.map(l => laneName(l, D.hosts) === (D.hosts.length > 1 ? hostShort(D.hosts.find(h => h.id === l.host) || {id: l.host}) + ' ' : '') + laneLabel(l)).every(Boolean)"));
     has(app(P), run(P, "esc(laneName(D.lanes[0], D.hosts))"), "项目页车道名");
   });
-  t("common", "本机存的设置只有 common.js 的 mkStore；两页的键名不变（labmon:… 与 labmon:<标题>…），sessionStorage 与 localStorage 分开", () => {
+  t("common", "本机存的设置只有 common.js 的 mkStore；工作台键名不变（labmon:…），项目页按稳定 ID + 查看者隔离，sessionStorage 与 localStorage 分开", () => {
     once("mkStore");
     for (const [src, what] of [[ovSrc, "工作台"], [pgSrc, "项目页"]]) ok(!/(localStorage|sessionStorage)\.(getItem|setItem)\(/.test(src), what + " 还直接读写 Storage");
     ok(!/\bstore\.(l?get|l?set)\b/.test(pgSrc), "项目页还有旧的 store.*");
@@ -273,7 +273,9 @@ module.exports = function register(ctx) {
     ok(JSON.stringify(a) === '["[1]",1,9]', JSON.stringify(a));
     run(O, 'ST.set("fold", {home: true})'); ok(O.localStorage.getItem("labmon:fold") === '{"home":true}', "工作台的键名变了");
     run(P, 'LS.set("filter", "all"); SS.set("scroll", 5)');
-    const key = run(P, "KEY"); ok(key === "labmon:" + PJ.title, key);
+    const key = run(P, "KEY");
+    const wantKey = "labmon:p:" + encodeURIComponent(PJ.id) + ":u:boss:";
+    ok(key === wantKey, `预期 ${wantKey}，实际 ${key}`);
     ok(P.localStorage.getItem(key + "filter") === '"all"' && P.localStorage.getItem(key + "scroll") == null, "项目页 localStorage 的键名或分工变了");
     ok(P.sessionStorage.getItem(key + "scroll") === "5" && P.sessionStorage.getItem(key + "filter") == null, "项目页 sessionStorage 的键名或分工变了");
     ok(run(P, 'SS.get("scroll", 0)') === 5 && run(P, 'LS.get("nope", 7)') === 7);
