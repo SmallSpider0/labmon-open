@@ -12,8 +12,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-  schedule:
-    - cron: "0 20 * * *"
 
 # 同一个 PR 推了新提交：取消还没跑完的那一轮
 concurrency:
@@ -211,7 +209,7 @@ jobs:
           retention-days: 7
 
   tests:
-    # 轻量汇总门控：保持 check 名为 tests (3.11) / tests (3.12) / tests (3.13)，PR 仅生成 3.11，推 main、夜间和手动运行完整矩阵
+    # 轻量汇总门控：保持 check 名为 tests (3.11) / tests (3.12) / tests (3.13)，PR 仅生成 3.11，推 main 和手动运行完整矩阵
     needs: [static-gates, tests-fast, tests-large]
     if: always()
     strategy:

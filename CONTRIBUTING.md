@@ -6,7 +6,7 @@
 
 ## 1. 合作边界与权限约定
 
-- **提交路径**：默认以 **Fork 仓库 → 提 PR 到 `SmallSpider0/labmon-open` 的 `main`** 为主路径；已获得仓库写权限的受邀协作者也可直接在本仓库建特性分支提 PR。`main` 分支已启用基础分支保护（禁止直推/强推/删除 `main`，要求 PR + 1 个 Approve + 分支保护必填项 `tests (3.11)`、`worker-py38` 全绿，推送新提交会自动作废旧 Approve；推 `main`、夜间与手动运行的完整矩阵覆盖 `tests (3.11)`、`tests (3.12)`、`tests (3.13)`、`worker-py38`）。
+- **提交路径**：默认以 **Fork 仓库 → 提 PR 到 `SmallSpider0/labmon-open` 的 `main`** 为主路径；已获得仓库写权限的受邀协作者也可直接在本仓库建特性分支提 PR。`main` 分支已启用基础分支保护（禁止直推/强推/删除 `main`，要求 PR + 1 个 Approve + 分支保护必填项 `tests (3.11)`、`worker-py38` 全绿，推送新提交会自动作废旧 Approve；推 `main` 与手动运行的完整矩阵覆盖 `tests (3.11)`、`tests (3.12)`、`tests (3.13)`、`worker-py38`）。
 - **职责分工**：合作开发者负责把 PR 做到 **CI 全绿 + Codex 审查意见全部清盘**；**Approve、squash 合并与部署到看板服务统一由维护者处理**。
 - **明确不做的事**：不直推 `main`、不自行执行 `gh pr merge`、不运行 `tools/issue_watch.py` 或 `tools/deploy.py`、不连接或操作任何真实实验室服务器与生产看板。
 - **触发 CI 与 Codex 审查**：
@@ -23,7 +23,7 @@
 
 ### 环境要求
 
-- **Python ≥ 3.11**（本机看板与测试用到内置 `tomllib`，无第三方运行时依赖；PR 用 3.11，推 `main`、夜间与手动运行加测 3.12、3.13，各版本并行运行 `tests-fast` 与 `tests-large`，由 `tests` 汇总两路测试及共用的 `static-gates`）
+- **Python ≥ 3.11**（本机看板与测试用到内置 `tomllib`，无第三方运行时依赖；PR 用 3.11，推 `main` 与手动运行加测 3.12、3.13，各版本并行运行 `tests-fast` 与 `tests-large`，由 `tests` 汇总两路测试及共用的 `static-gates`）
 - **Node.js**（`tests.test_pages` 在 node DOM 桩中渲染页面，CI 使用 Node 22；未安装 node 时页面测试组会跳过）
 - **`flake8`**（用于检查 F 类静态错误）
 - **Python 3.8 语法兼容**：若改动了服务器端脚本或共享底层模块（`labmon/labmon_worker.py`、`labmon/labmon_ephemeral.py`、`labmon/labmon_agent.py`、`labmon/worker/*.py`、`labmon/probe.py`、`labmon/state.py`），须保持 Python 3.8 标准库兼容（避开 `match`、导入时求值的 `list[str]` 注解、`str.removeprefix` 等 3.9+ 特性）
