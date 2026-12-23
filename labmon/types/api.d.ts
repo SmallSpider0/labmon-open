@@ -647,6 +647,7 @@ export interface ColabManualSessionItem {
   readonly queue_match: boolean | null;
   readonly queue_targets_text: string;
   readonly stoppable?: boolean;
+  readonly stop_pending?: boolean;
   readonly source?: "cli" | "web" | string;
   readonly name?: string;
   readonly session_name?: string;

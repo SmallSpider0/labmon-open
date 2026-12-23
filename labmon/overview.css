@@ -3459,6 +3459,9 @@ body.more-open { overflow: hidden; }
 .colab-grab-task-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 .colab-grab-task-note { overflow-wrap: anywhere; }
 .colab-grab-task-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.colab-grab-guide { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding-top: 7px; border-top: 1px dashed color-mix(in srgb, var(--line) 90%, transparent); }
+.colab-grab-guide-txt { flex: 1 1 220px; min-width: 0; color: var(--fg); line-height: 1.4; overflow-wrap: anywhere; }
+.colab-grab-guide-link { flex: none; text-decoration: none; display: inline-flex; align-items: center; white-space: nowrap; }
 .colab-grab-cfg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; margin-top: 6px; }
 .colab-grab-hist { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
 .colab-grab-hist-row { padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); display: flex; flex-direction: column; gap: 2px; }
@@ -3487,7 +3490,9 @@ body.more-open { overflow: hidden; }
 .colab-manual-hd { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
 .colab-manual-nm { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .colab-manual-desc { overflow-wrap: anywhere; }
-.colab-manual-act { flex: none; display: inline-flex; align-items: center; margin-left: auto; }
+.colab-manual-act { flex: none; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-left: auto; }
+.colab-manual-stop-confirm { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.colab-manual-stop-q { color: var(--bad); font-weight: 500; }
 .colab-supply-banner { margin: 8px 0 10px; padding: 9px 12px; border: 1px solid color-mix(in srgb, var(--warn) 48%, var(--line)); border-radius: 9px; background: color-mix(in srgb, var(--warn) 7%, var(--card)); display: flex; flex-direction: column; gap: 5px; }
 .colab-supply-banner.is-bad { border-color: color-mix(in srgb, var(--bad) 54%, var(--line)); background: color-mix(in srgb, var(--bad) 7%, var(--card)); }
 .colab-upgrade-banner .colab-manual-inline { margin-top: 2px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, var(--warn) 28%, var(--line)); }

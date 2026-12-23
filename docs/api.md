@@ -320,6 +320,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 | `adoptable`、`host_id`、`instance_id` | 当前可否请求收编。后两项在手工卡上可为空，网页卡由服务端分配身份。 |
 | `queue_match`、`queue_targets_text` | 按全池排队任务的有效机型和内存档匹配。至少一条匹配为 `true`，无任务为 `null`，均返回空串。仅 `false` 时列出所需型号，如 `A100 / L4`。 |
 | `stoppable` | 仅池主可见。供给端在线且完成对账、池未冻结、端点明确，实例空闲且无托管或在途冲突时为 `true`。 |
+| `stop_pending` | 仅池主可见。手工停卡已受理、待供给端确认停止时为 `true`。 |
 
 总览和供给详情仅对池主返回 `grab_progress.web_guide`，通常为 `null`。供给端在线且完成对账、池未冻结或熔断、余额及并发允许且没有待收编实例时，排除 `session_cap` 后最早的有效活跃申请连续等待满 20 分钟即返回 `{active:true,waited_s:1240,since:1700000000,targets:["A100"],targets_text:"A100"}`。`since` 为 Unix 秒。每轮只通知池主一次，抢到任一卡或活跃申请清空后重新计时。
 
