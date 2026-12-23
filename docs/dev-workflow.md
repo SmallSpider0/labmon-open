@@ -87,6 +87,7 @@
 **事先同意、不用再问**：
 
 - 推自己的分支；开 PR；在 Issue 与 PR 上评论（含请 Codex 审查）；跑离线测试。
+- 顺手修复 CI 或并行 `pre-pr` 暴露、确认与当前改动无关的脆测试（另开独立小 PR，不删测试、不降断言，细则见[怎么测与离线预览](#怎么测与离线预览)）。
 - 按[验收隔离与清理](#验收隔离与清理)删除本轮在隔离环境中生成、已确认只属于本轮的测试状态和产物。
 - CI 绿、[审查](#完整审查清单与兜底审查流程)（Codex 或兜底）通过后 squash 合并。
 - 按[部署步骤](#部署到本机看板完整步骤)部署，并 `labmon worker start` 接管（只由负责部署的那一个 agent 做；急修时是当前会话）。
@@ -291,6 +292,10 @@ python3.11 -I tools/type_gate.py all               # 类型门禁（需本地已
   - 运行器隔离 `LABMON_STATE`、`LABMON_HOSTS`，设置 `LABMON_NO_NOTIFY=1`、`LABMON_NO_KEYCHAIN=1`、`LABMON_LAN=off`、`LABMON_FAKE_DISK_FREE_GB=200`。各分片独立使用临时目录与 POSIX 进程组。父进程核对用例集合，退出或中断时清理连接、进程组和临时文件。`--worker-timeout <秒>` 限制单片耗时。
   - `--report <json>` 与 `--summary-md <md>` 指定报告路径，默认不写盘。`--slowest N` 列最慢 N 项，`--disable-resource node,bash` 屏蔽指定资源标签。`tests/run.py sim --seeds N [--start S] [--steps K] [--failfast]` 执行确定性多机模拟，失败打印单种子复现命令。
 - **PR 状态与前台等 CI**：子 agent 开 PR 或推了新提交后，先查 PR 可合并状态（`gh pr view <N> --json mergeable,mergeStateStatus`）：若是 `CONFLICTING` / `DIRTY` 则 GitHub 不会触发 PR checks，须先变基到最新 `origin/main` 解冲突，再等 CI；手工解过冲突的须重新等复审。确认可合并后，在前台 `gh pr checks <N> --watch` 等 CI 跑完再收尾，失败就修；不挂后台轮询。推完约 5 分钟仍 `no checks reported` 即查可合并状态与 `gh run list --branch <分支>` 排查，不干等。
+- **脆测试顺手修（无需请示）**：CI 或并行 `pre-pr` 失败且看似与当前改动无关时，先区分**真实回归**与**脆测试**：
+  1. **先核归属**：单跑失败用例（`-j 1`）并对照改动范围；若与本次改动有直接或间接因果，按真实回归在当前 PR 修齐，不得归为脆测试绕过。
+  2. **确认不稳即另开 PR 修稳**：属墙钟计时抖动、线程/进程竞态、端口/临时目录/环境变量未隔离或执行顺序耦合时，不靠反复重跑凑绿，也**不夹带污染原功能 PR**；无需请示维护者，另开独立小 PR（合入前照常过 CI 与审查）直接修稳，并在原 PR 说明关联。
+  3. **修法与扫查**：优先用进程 CPU 时间（如 `time.process_time`）、事件/条件同步（如 `Event`、确定性轮询截止条件）和完全隔离的夹具/临时路径消除抖动；**严禁删测试、加 `skip` 或放宽业务断言**。修前用 `/usr/bin/grep` 全仓扫查同模式隐患（如同类墙钟断言、硬编码端口或共享状态），低成本同类隐患一并修齐并补说明。
 - **CI 并行门禁**（`.github/workflows/checks.yml`）。PR 矩阵只跑 Python 3.11。推 `main`、每天 UTC 20:00（北京时间次日 04:00）和手动运行覆盖 3.11、3.12、3.13。
   1. `static-gates` 只跑一次（Python 3.11、Node 22）。检查 `flake8`、`ruff`（含远端 Python 3.8 目标）、装包与隔离导入、`pyright==1.1.414` 零新增报错（按 `tests/pyright_budget.json` 的文件、作用域、规则和消息核对）、`typescript@7.0.2` 前端 checkJs 零报错。
   2. `tests-fast` 和 `tests-large` 按相同版本矩阵并行运行，每路 `--workers 4`。快测跑 `--size small,medium` 与 `sim --seeds 20 --steps 8`。慢测用 Node 22 跑 `--size large --include-unclassified`，3.11 另装锁定版 TypeScript 和 pyright，设置 `LABMON_REQUIRE_TSC=1`、`LABMON_REQUIRE_PYRIGHT=1`，确保 `tests/test_ui_assets.py` 的 `api.d.ts` 结构赋值与 `tests/test_type_gate.py` 的真实阻断单测必跑。
