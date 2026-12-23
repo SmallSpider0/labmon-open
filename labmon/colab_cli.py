@@ -623,10 +623,16 @@ def classify_error(detail: str, *, command: str = "", http_code: object = None, 
             return "other"
         if kind == "reclaimed" or code in ("404", "410") or re.search(r"\b404\b", s):
             return "transient"
+    # CLI 0.8.1 的通用 412 把会话上限列为可能原因之一，不能据此暂停整池。
+    reason = " ".join(s.split())
+    if code in ("", "412") and re.search(r"\btoomanyassignmentserror\b", reason):
+        return "capacity"
     if kind == "session_cap" or (code in ("", "412") and re.search(
         r"\b(?:too many (?:active |concurrent )?sessions|active session limit|"
-        r"maximum number of (?:active |concurrent )?sessions|session limit exceeded)\b", " ".join(s.split()),
+        r"maximum number of (?:active |concurrent )?sessions|session limit exceeded)\b", reason,
     )):
+        if re.search(r"\b(?:capacity|temporary usage|usage limits?)\b", reason):
+            return "capacity"
         return "session_cap"
     if code in ("400", "401", "403", "410", "412", "500", "502", "503", "504"):
         return _map_http_code(code, command)

@@ -857,7 +857,7 @@ class ColabPoolSmallUnitTest(SmallTest):
         from labmon import colab_host
         specs = CLP.model.COLAB_ACCEL_SPECS
         self.assertEqual(tuple(specs), CLP.VALID_COLAB_ACCELS)
-        self.assertEqual(colab_host.SINGLE_SHAPE_ACCELS, {"L4", "V5E1", "V6E1"})
+        self.assertEqual(colab_host.SINGLE_SHAPE_ACCELS, {"L4", "G4", "H100", "V5E1", "V6E1"})
         for name, spec in specs.items():
             self.assertEqual(spec["fixed_high_mem"], name.upper() in colab_host.SINGLE_SHAPE_ACCELS)
             argv = colab_host.build_colab_new_argv("colab", "sample", accel=name, high_mem=True)
@@ -874,13 +874,18 @@ class ColabPoolSmallUnitTest(SmallTest):
 
     def test_fixed_high_mem_targets(self):
         job = {"hints": {"high_mem": True}}
-        for name in ("L4", "v5e1", "v6e1"):
+        for name in ("L4", "G4", "H100", "v5e1", "v6e1"):
             legacy = {"accel": name.upper(), "high_mem": True}
             fixed = {"accel": name, "high_mem": False}
             for strict in (True, False):
                 self.assertEqual(CLP.normalize_colab_targets([legacy, fixed], strict=strict), [fixed])
                 self.assertEqual(CLP.normalize_colab_targets([fixed, legacy], strict=strict), [fixed])
+            self.assertEqual(CLP.normalize_colab_targets([f"{name}-hm"]), [fixed])
+            self.assertEqual(CLP.colab_tier_key(legacy), CLP.colab_tier_key(dict(legacy, high_mem=False)))
             self.assertTrue(CLP.schedule._job_matches_card(job, fixed))
+        for name in ("A100", "T4", "CPU"):
+            high = {"accel": name, "high_mem": True}
+            self.assertEqual(CLP.normalize_colab_targets([high]), [high])
         self.assertFalse(CLP.schedule._job_matches_card(job, {"accel": "T4", "high_mem": False}))
         with self.assertRaises(CLP.ColabPoolError):
             CLP.normalize_colab_targets(["T4", "T4"])

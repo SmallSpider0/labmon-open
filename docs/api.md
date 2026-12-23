@@ -255,7 +255,7 @@ worker 启动、失败用量和重启接管共用尝试编号，带编号的用�
 
 `GET /api/colab/pools/colab:<owner>/host` 向池主和成员返回只读 `accel_specs`，按型号索引。每项含 `type`、可选的 `model`、`vram_gb` 与可选的 `vram_label`、系统内存 `ram_gb` 和 `high_ram_gb`（未单列的容量为 `null`）、参考消耗 `cu_label` 与 `cu_level`（1–4，0 表示未知）。参考消耗不参与计费。A100 条长按 40 GB，实际以分配为准。
 
-池主在「自动抢卡」保存时向 `POST /api/colab/pools/colab:<owner>/grab/settings` 一起提交 `targets`、`interval_s` 和 `default_wait_h`。目标按顺位排列，最多 8 档。`supports_high_mem=true` 时型号与 `high_mem` 组合不能重复。L4、v5e1、v6e1 为固定高内存（`fixed_high_mem=true`），无需开关，仍满足高内存任务。旧请求和旧池顺位统一按 `high_mem=false` 读取和保存，同型号只保留首次顺位。显式档位优先，已投递的申请保留原规格供对账。`targets: null` 解除覆盖后先读池的 `gpu_order` 与 `high_mem`。恢复系统默认时，看板先通过 `/config` 清除已有回退值，再解除覆盖，回到普通 T4。
+池主在「自动抢卡」保存时向 `POST /api/colab/pools/colab:<owner>/grab/settings` 一起提交 `targets`、`interval_s` 和 `default_wait_h`。目标按顺位排列，最多 8 档。`supports_high_mem=true` 时型号与 `high_mem` 组合不能重复。L4、G4、H100、v5e1、v6e1 为固定高内存（`fixed_high_mem=true`），无需开关，仍满足高内存任务。旧请求和旧池顺位统一按 `high_mem=false` 读取和保存，同型号只保留首次顺位。显式档位优先，已投递的申请保留原规格供对账。`targets: null` 解除覆盖后先读池的 `gpu_order` 与 `high_mem`。恢复系统默认时，看板先通过 `/config` 清除已有回退值，再解除覆盖，回到普通 T4。
 
 池主通过 `POST /api/colab/pools/colab:<owner>/config` 设置安全并发上限，例如 `{"max_concurrent":5}`。成功返回 `{"ok":true,"pool":{…}}`，非法值回 400。`concurrency_mode` 已废弃（传 `"manual"` 或其他非 `"auto"` 值回 400，省略或传 `"auto"` 等价）。非池主改并发回 403，管理员代改权重的权限不含并发。实际更改上限时清空探测记录，旧申请的迟到回执不能恢复旧上限。缩容不抢占已运行任务。
 
@@ -274,7 +274,7 @@ worker 启动、失败用量和重启接管共用尝试编号，带编号的用�
 | 供给端失败回执 | 调度与前端状态 |
 |---|---|
 | `error_kind=session_cap`，可带 412 | 账号并发会话已满，`last_reason=session_cap`。以已占槽数 k（排除在途申请）记录探测值，不冷却型号。暂停超额申请，撤销未领取指令并保留排队任务，已投递的等待回执或对账。k 为 0 时暂停新申请 60 秒，保留正数签租上限 |
-| `error_kind=capacity` 或无会话限制证据的 412 | `last_reason=capacity_412`。仅该型号与高内存组合默认冷却 30 秒，立即顺延下一合法档位，全冷却时等最早解冷 |
+| `error_kind=capacity` 或未明确会话上限的 412（含并列用量或容量限制的通用提示） | `last_reason=capacity_412`。仅该型号与高内存组合默认冷却 30 秒，立即顺延下一合法档位，全冷却时等最早解冷 |
 | `error_kind=limited` 或 429 | `last_reason=limited_429`。全池按 60 至 900 秒带抖动指数退避，见 `rate_limit_until`。与档位冷却一样不修改探测值 |
 | `error_kind=timeout` / `transient` | `colab new` 默认注入 `COLAB_CLI_ASSIGN_RETRIES=0` 与 `COLAB_CLI_REQUEST_TIMEOUT=60`（不覆盖显式环境变量），关闭 CLI 内置盲重试并把单次读超时压在 90 秒强杀墙内，诊断区分「申请超时」与「网络瞬态抖动」；先进入 `needs_reconcile` 只读对账。供给侧在线且未冻结、60 秒宽限窗（`GRAB_RECONCILE_ATTENTION_GRACE_S`）内不触发 `grab_attention` 与红框警告，仅显示「核对会话中」，常规进入与未开卡自动恢复不刷 `events`（保留回执丢失、提交超时、发现已开会话、滞留满 60 秒去重告警与熔断日志）；遇 HTTP `503` 单次对账确认未开出会话即写入 `tier_cool` 暂避 30 秒（`GRAB_503_COOL_S`），其余超时/瞬态失败连续 2 次触发 90 秒（`GRAB_TRANSIENT_TIER_COOL_S`）；多档顺延下一可用档位，单档对齐 `next_check_at` 后重试 |
 

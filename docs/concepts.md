@@ -269,7 +269,7 @@
 
 - 只读备机可能仍为 SQLite v5/v6。`queue_ls` 经 `store.has_queue_gpu` 投影空默认值，所有备机与可恢复备份升级到 v7 后可删缺列分支。
 
-- Colab 旧池的固定档可能以 `:hm` 记录冷却和资格限制。`model._norm_colab_grab` 并入 `:std`，冷却取较晚时刻。各池写回新键且旧申请全部结案后可删。
+- Colab 旧池的固定档可能以 `:hm` 或 `-hm` 记录冷却和资格限制。`model._norm_colab_grab` 并入 `:std`，冷却取较晚时刻。各池写回新键且旧申请全部结案后可删。
 - Colab 历史落盘池 `provider_state.grab.concurrency_mode` 可能存有旧值 `"manual"` 或缺失。`colab_pool.model._norm_colab_grab` 加载时统一规范为 `"auto"`，`_concurrency_summary` 暂固定输出 `"auto"` 作只读兼容，写接口拒绝 `"manual"` 等非 `"auto"` 值（省略或 `"auto"` 等价）。存量池全部写回 `"auto"` 且外部只读调用方不再依赖该字段后可删。
 - 旧版单槽 Guard 的 `cancelled_prepares` 只存尝试号。`_cancel_prepare` 首次写入时转为按代记录，旧实例全部换租后可删列表转换。
 - Colab 旧账缺原始在线实例采样。`billing._replay_windows` 跳过这类窗口，避免用当前实例追溯历史。旧窗口全部早于活动尝试后可删。

@@ -26,7 +26,9 @@ class ColabFairScheduleTest(MediumTest):
             CP.queue_new(actor, project, self.pid, "jobs.txt", par=1)
 
     def test_grab_specs_and_fixed_targets(self):
-        names = ("L4", "v5e1", "v6e1")
+        names = ("L4", "G4", "H100", "v5e1", "v6e1")
+        pool = CP.update_pool_config(self.pid, {"gpu_order": ["G4-hm", "H100-hm"]}, who=self.owner)
+        self.assertEqual(pool["gpu_order"], ["G4", "H100"])
         targets = [{"accel": name, "high_mem": True} for name in names]
         clean = [{"accel": name, "high_mem": False} for name in names]
         CP.update_colab_grab_settings(self.pid, {"targets": targets + clean}, who=self.owner)
