@@ -1557,11 +1557,11 @@ def _grab_attention_view(
     paused_only = (not att_tasks) and (not frozen) and bool(paused_tasks)
     first_why = str((tasks[0].get("last_err") or tasks[0].get("last_note") or tasks[0].get("reason") or "") if tasks else "").strip()
     if tripped and reconcile:
-        title = "自动抢卡已暂停，且有待核对的实例"
+        title = "自动抢卡已暂停，有实例需确认"
     elif tripped:
         title = "自动抢卡已暂停"
     elif reconcile:
-        title = "有待核对的 Colab 实例"
+        title = "有 Colab 实例需确认"
     elif frozen:
         title = "主备切换后已冻结自动申请"
     else:

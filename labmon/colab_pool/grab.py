@@ -311,7 +311,8 @@ def _apply_grab_failure(
         att["reconcile_at"] = round(reply.now, 3)
         reply.task.pop("reconcile_warned", None)
         reply.task["last_err"] = None
-        reply.task["last_note"] = f"分配回执异常（{att['failure_summary']}），正在核对会话"
+        summary = str(att["failure_summary"] or "").strip()
+        reply.task["last_note"] = f"{summary}，正在确认是否已开卡" if summary else "未收到开卡结果，正在确认"
         reply.task["updated_at"] = ts
         reply.task["rev"] = int(reply.task.get("rev") or 0) + 1
         att["stage"] = "needs_reconcile"
@@ -477,7 +478,7 @@ def _expire_pending_grabs(
             if isinstance(sub_at, (int, float)) and (now - float(sub_at)) >= GRAB_SUBMIT_TIMEOUT_S:
                 gt["status"] = "needs_reconcile"
                 gt["last_reason"] = "submit_timeout"
-                gt["last_note"] = "等待分配回执超时，已冻结待只读核对 sessions（绝不重开）"
+                gt["last_note"] = "开卡响应超时，正在确认是否已开卡"
                 gt["updated_at"] = ts
                 gt["rev"] = int(gt.get("rev") or 0) + 1
                 gt.pop("reconcile_warned", None)
@@ -939,7 +940,7 @@ def _tick_pool_dispatch_new_in_tx(
         grab["next_probe_at"] = now + _probe_delay(occupied)
     if _has_provider_baseline(init_prov_base):
         cand["attempt"]["prov_base"] = init_prov_base
-    cand["last_note"] = f"已落库提交意图（{op_id}），向供给侧申请 {chosen['accel']}{' 高内存' if chosen['high_mem'] else ''}"
+    cand["last_note"] = f"正在申请 {chosen['accel']}{' 高内存' if chosen['high_mem'] else ''}"
     cand["updated_at"] = ts
     cand["rev"] = int(cand.get("rev") or 0) + 1
     grab["last_check"] = {"t": ts, "dispatched": op_id, "tier": tier_i, "accel": chosen["accel"]}
@@ -2236,7 +2237,7 @@ def control_colab_grab_task(
                 },
                 rec_op, now,
             )
-            task["last_note"] = f"已冻结并向供给侧下发只读 sessions 对账请求（{rec_op}）"
+            task["last_note"] = "正在确认是否已开卡"
         elif action == "try_now":
             _apply_grab_try_now_in_tx(row, grab, task, tid=tid, st=st, sent=sent, now=now, ts=ts)
 

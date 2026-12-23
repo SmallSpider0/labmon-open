@@ -290,7 +290,7 @@ def _enqueue_reset_retry(
             "attempt_id": str(card.get("reset_attempt_id") or card.get("attempt_id") or ""),
             "gen": int(card.get("reset_gen") or card.get("lease_gen") or 1),
             "release": draining or bool(card.get("reset_release")),
-            "reason": str(card.get("release_reason") or "重派两阶段释卡排空") if draining else "重派热卡重置确保收敛",
+            "reason": str(card.get("release_reason") or "切换任务前释放") if draining else "重置后释放",
             "who": "scheduler",
         },
     })
@@ -349,12 +349,12 @@ def _inspect_draining_in_tx(
         if check.prov_online:
             _enter_releasing_in_tx(
                 check.pid, check.owner, sname, card, check.grab, check.now,
-                reason=str(card.get("release_reason") or "Agent 已排空收敛，转入两阶段停卡"),
+                reason=str(card.get("release_reason") or "任务完成，已停止"),
                 events=check.events,
             )
         changed = True
     elif not _awaiting_result(card, check.now) and ((dl_rel and check.now >= dl_rel) or (not ep_online and not card.get("sync_failed"))):
-        why_rel = str(card.get("release_reason") or "热卡收尾释放")
+        why_rel = str(card.get("release_reason") or "空闲已释放")
         why_abn = f"{why_rel}（Agent 未确认排空或已离线，按异常释放强制停卡止损）"
         card["agent_drained"] = False
         card["abnormal_release"] = True
@@ -386,7 +386,7 @@ def _inspect_resetting_in_tx(
         if check.prov_online:
             _enter_releasing_in_tx(
                 check.pid, check.owner, sname, card, check.grab, check.now,
-                reason="热卡重置超时未收敛，按异常释放转入两阶段停卡防持续计费",
+                reason="重置超时，已停止",
                 events=check.events,
             )
         else:
@@ -464,7 +464,7 @@ def _inspect_held_card_in_tx(
         card.pop("reconcile_reason", None)
         _enter_releasing_in_tx(
             check.pid, check.owner, sname, card, check.grab, check.now,
-            reason="Provider 已恢复在线，重置超时隔离热卡转入两阶段停卡防持续计费",
+            reason="重置超时，已停止",
             events=check.events,
         )
         changed = True
@@ -512,7 +512,7 @@ def _inspect_launching_in_tx(
             )
         _enter_releasing_in_tx(
             check.pid, check.owner, sname, card, check.grab, check.now,
-            reason="启动统一 Agent 超时未上线，自动转入两阶段停卡止损",
+            reason="启动超时，已停止",
             events=check.events,
         )
         changed = True
@@ -565,7 +565,7 @@ def _inspect_busy_or_idle_in_tx(
             assigned_at = float(card.get("assigned_at") or card.get("created_at") or 0)
             past_launch_grace = (check.now - assigned_at) >= GRAB_LAUNCH_GRACE_S if assigned_at else True
             if ep_rec.get("want_stop") or ep_st == "releasing":
-                reason = "实例已请求停止，供给侧执行两阶段停卡确认"
+                reason = "已停止"
             elif ep_st == "down" and not ep_rec.get("released"):
                 reason = "检测到已失联空卡仍在线烧 CU，自动停卡止损"
             elif tok_missing and past_launch_grace and st == "busy":
@@ -691,7 +691,7 @@ def _inspect_orphaned_and_idle_cards_in_tx(
                 if now >= nxt_retry:
                     _enter_releasing_in_tx(
                         pid, owner, sname, card, grab, now,
-                        reason=str(card.get("release_reason") or "重试两阶段停卡确认"),
+                        reason=str(card.get("release_reason") or "确认停止中"),
                         events=events,
                     )
                     changed = True
@@ -775,7 +775,7 @@ def _record_reconcile_tier_failure(
     ]
     cool_s = GRAB_503_COOL_S if is_503 else GRAB_TRANSIENT_TIER_COOL_S
     grab.setdefault("tier_cool", {})[tk] = ts + cool_s
-    reason = str(att.get("failure_summary") or "").strip() or ("申请超时" if fail_kind == "timeout" else "网络瞬态抖动")
+    reason = str(att.get("failure_summary") or "").strip() or ("申请超时" if fail_kind == "timeout" else "连接抖动")
     if not other_eligible:
         if is_503:
             return True, f"档位 {tk} 暂不可用（HTTP 503），已暂避 {cool_s} 秒后重试"
@@ -812,7 +812,7 @@ def _restore_waiting(conn, pid, task, grab, att, ts) -> bool:
     task["updated_at"] = ts
     task["last_err"] = None
     reason = att.get("failure_summary")
-    task["last_note"] = cool_note or ((f"上次{reason}，" if reason else "") + "已确认未开出会话，将自动重试")
+    task["last_note"] = cool_note or ((f"上次{reason}，" if reason else "") + "已确认未开卡，将自动重试")
     if task.get("target_block_reason"):
         task["last_note"] = task["target_block_reason"]
     if isinstance(att, dict):
@@ -912,7 +912,7 @@ def _reconcile_task_with_sessions_in_tx(
         task["status"] = "needs_reconcile"
         task["updated_at"] = ts
         task["rev"] = int(task.get("rev") or 0) + 1
-        task["last_note"] = f"供给侧仍在执行在途提交 {cur_att_op}，继续冻结 needs_reconcile 绝不重开"
+        task["last_note"] = "仍在等待本次开卡结果，暂不重复申请"
         return {"action": "kept_reconcile", "task_id": task["id"], "found": False, "reason": "still_inflight"}
 
     if not fresh_ok:
@@ -924,8 +924,8 @@ def _reconcile_task_with_sessions_in_tx(
             task["status"] = "needs_reconcile"
             task["updated_at"] = ts
             task["rev"] = int(task.get("rev") or 0) + 1
-            note = "供给侧 sessions 查询失败" if fresh_why == "sessions_query_failed" else "会话列表不完整或托管身份无法核实"
-            task["last_note"] = f"对账未通过（{note}），继续冻结 needs_reconcile 绝不重开"
+            note = "暂无法查询运行实例列表" if fresh_why == "sessions_query_failed" else "实例列表不完整，暂无法确认"
+            task["last_note"] = f"暂未确认开卡结果（{note}），暂不重复申请"
         return {"action": "kept_reconcile", "task_id": task["id"], "found": False, "reason": fresh_why}
 
     # 彻底消除跨机墙钟比较！全量基于供给侧同源逻辑基线 (boot_id, sample_seq, observed_at) 与精准 reconcile_op_id 确权
@@ -1009,7 +1009,7 @@ def _converge_allocated_session_in_tx(
         return {"action": "frozen_held", "task_id": task["id"], "session_name": sname}
 
     if supply_blocked(pid, now):
-        task.update(status="done", updated_at=ts, done_at=ts, last_note="供给端等待对账，暂存已分配会话")
+        task.update(status="done", updated_at=ts, done_at=ts, last_note="正在确认本机连接，已保留分到的实例")
         return {"action": "frozen_held", "task_id": task["id"], "session_name": sname}
     orig_jid = task.get("job_id")
     cancel_req = bool(task.get("cancel_requested"))
@@ -1038,7 +1038,7 @@ def _converge_allocated_session_in_tx(
 
     stop_op = _enter_releasing_in_tx(
         pid, owner, sname, card, grab, now,
-        reason="迟到分配已无待跑兼容任务或并发已满，自动安全释卡",
+        reason="无待跑兼容任务或并发已满，自动安全释放",
         events=events,
     )
     if not stop_op:
@@ -1047,7 +1047,7 @@ def _converge_allocated_session_in_tx(
     task["done_at"] = ts
     task["updated_at"] = ts
     task["rev"] = int(task.get("rev") or 0) + 1
-    task["last_note"] = f"原任务已被收编或池已满，迟到分配 {sname} 已自动安全释卡"
+    task["last_note"] = f"原任务已分配或池已满，多开的 {sname} 已自动释放"
     return {"action": "released_late", "task_id": task["id"], "session_name": sname, "stop_op_id": stop_op}
 
 

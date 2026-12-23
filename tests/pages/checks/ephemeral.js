@@ -1685,7 +1685,7 @@ module.exports = function register(ctx) {
     ok(caseDiffH === "h1", "POSIX 路径大小写不同不应误匹配共享清单，实际：" + caseDiffH);
     const foreignRegH = run(CP, 'logTailHostForJob({project: "", root: "/r", queue: "sh.txt"}, {id: "h1"}, [{host: "pool:other", queues: [{project: "proj-b", root: "/r", jobs: "sh.txt", shared: "other"}]}])');
     ok(foreignRegH === "h1", "缺少 project 时绝不可宽松匹配其他项目的同名清单，实际：" + foreignRegH);
-    // 复核边界：切主冻结 paused + submit_sent 抢卡抽屉展示 last_note、解冻按钮与发起只读核对按钮
+    // 复核边界：切主冻结 paused + submit_sent 抢卡抽屉展示 last_note 与解冻按钮，且不再暴露多余的「发起只读核对」按钮
     const unfCalls = [];
     const frzFetch = async (u, o) => {
       unfCalls.push([u, o?.body ? JSON.parse(o.body) : null]);
@@ -1706,7 +1706,7 @@ module.exports = function register(ctx) {
     const hFrz = el(CF, "drwp").innerHTML;
     has(hFrz, "主备切换已冻结整池", "抢卡抽屉应展示 t.last_note");
     has(hFrz, 'data-cgrab="unfreeze"', "切主冻结态应提供解除冻结按钮");
-    has(hFrz, 'data-cgrab="reconcile" data-tid="cg-frz"', "paused + submit_sent 任务应开放发起只读核对按钮");
+    ok(!hFrz.includes('data-cgrab="reconcile"') && !hFrz.includes("发起只读核对"), "不再暴露多余的发起只读核对按钮：" + hFrz);
     await run(CF, 'colabGrabAct("unfreeze", "")');
     ok(unfCalls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/settings" && b?.unfreeze === true), "点击解除冻结应 POST /grab/settings {unfreeze: true}");
     // R3 P2 #2：余额 0 + 月度订阅 + 历史手填 expire_at 且 pre_open=false 时，colabExpireFor 与 colabNavAlerts 绝不误报过期红点
@@ -2364,8 +2364,8 @@ module.exports = function register(ctx) {
       tasks: [{id: "t-ready", status: "waiting", next_retry_at: null}],
     });
     assertNoBadNum(rRecFlag, "reconcile-flag");
-    ok(rRecFlag?.targetAt === null && rRecFlag?.kind === "reconcile" && rRecFlag?.label === "待核对",
-      "has_reconcile_block=true 时应返回待核对阻断且不显示倒计时：" + JSON.stringify(rRecFlag));
+    ok(rRecFlag?.targetAt === null && rRecFlag?.kind === "reconcile" && rRecFlag?.label === "需确认",
+      "has_reconcile_block=true 时应返回需确认阻断且不显示倒计时：" + JSON.stringify(rRecFlag));
 
     const rRecTask = calc({
       targets: baseTargets,
@@ -3046,8 +3046,8 @@ module.exports = function register(ctx) {
     const firstMeta = meta(firstFailure);
     ok(firstMeta.blocked && !firstMeta.showBanner && firstMeta.label === "本机供给端在线", "首轮瞬断仍阻断派单，保持在线徽标");
     const probing = {...firstFailure, provider_status: "reconciling", supply_alert: "reconciling"};
-    ok(meta(probing).label === "正在核对会话" && meta(probing).showBanner, "连续失败同时显示核对徽标和横幅");
-    ok(meta(probing).sessionHint.includes("网络瞬态抖动"), "连续失败展示脱敏短因");
+    ok(meta(probing).label === "正在确认运行状态" && meta(probing).showBanner, "连续失败同时显示确认徽标和横幅");
+    ok(meta(probing).sessionHint.includes("连接抖动"), "连续失败展示归一化脱敏短因");
     const ambiguous = {sessions_ambiguous: true, unnamed_session_count: 2};
     const banner = info => run(C, `colabSupplyBanner(${JSON.stringify({...probing, provider_info: info})}, ${now})`);
     has(banner(ambiguous), "未命名会话（?）");
@@ -3072,8 +3072,8 @@ module.exports = function register(ctx) {
     has(offPill, "ent-sw-dot-bad", "离线有卡计费风险池（即使未选中且 grab_attention=null）必标红：" + offPill);
     has(offPill, "离线 · 计费风险", "离线有卡池切换条应显计费风险短词：" + offPill);
     ok(!offPill.includes("ent-sw-dot-ok"), "离线有卡池绝不可误显绿点");
-    has(recPill, "ent-sw-dot-warn", "恢复核对池切换条必标黄：" + recPill);
-    has(recPill, "核对中", "恢复核对池切换条应显核对中短词：" + recPill);
+    has(recPill, "ent-sw-dot-warn", "恢复确认池切换条必标黄：" + recPill);
+    has(recPill, "确认中", "恢复确认池切换条应显确认中短词：" + recPill);
     const hOff = page(C, "#/colab/mine/colab%3Aoffrisk");
     clean(hOff, "#1214 overview_colab_guard #/colab/mine/colab:offrisk");
     const hRec = page(C, "#/colab/mine/colab%3Areconcile");
@@ -3086,8 +3086,8 @@ module.exports = function register(ctx) {
     has(hRescue, "Drive 短期授权已过期");
     has(hOff, 'data-colab-supply="colab:offrisk" data-supply-kind="offline_risk"', "离线有卡池应渲染计费风险横幅");
     has(hOff, "仍有 2 张托管卡可能计费，已暂停新派单");
-    has(hRec, 'data-colab-supply="colab:reconcile" data-supply-kind="reconciling"', "恢复核对池应渲染正在核对会话横幅");
-    has(hRec, "供给端已重新连接，正在核对会话");
+    has(hRec, 'data-colab-supply="colab:reconcile" data-supply-kind="reconciling"', "恢复确认池应渲染正在确认横幅");
+    has(hRec, "本机已重连，正在确认运行实例");
     has(hMemPage, 'data-colab-supply="colab:memberoff" data-supply-kind="offline_frozen"', "普通成员视角离线池应渲染温和离线提示");
     has(hMemPage, "新任务暂停派发，当前排队记录已保留");
     // 自动恢复型 provider_frozen 严禁展示人工解冻按钮，且禁用立即试抢和收编
@@ -5761,31 +5761,47 @@ module.exports = function register(ctx) {
     const next = run(C, `colabGrabNextInfo(colabGrabProgressOf(D.colab_pools[0]), ${now}, D.colab_pools[0])`);
     ok(next?.kind === "reconciling" && next?.targetAt === null, "静默核对中应返回 reconciling 且无倒计时：" + JSON.stringify(next));
     const sec = run(C, `colabGrabProgressSec(D.colab_pools[0], ${now})`);
-    clean(sec, "#1605 例行核对进度卡");
-    has(sec, "正在核对会话");
-    has(sec, "核对会话中");
-    ok(!sec.includes("is-warn") && !sec.includes("is-bad") && !sec.includes("b-bad") && !sec.includes("需恢复"), "60s 内例行核对不得标红或显需恢复：" + sec);
-    ok(run(C, "colabNavAlerts()") === 0, "60s 内例行核对不得触发侧边栏红点");
-    // 抽屉视图同样不给静默核对卡加 grab-att 红框
-    run(C, 'CGRAB = {pid: "colab:alice", loading: false, busy: false, err: null, note: null, cfg: null, data: {pool_id: "colab:alice", is_owner: true, targets: [{accel: "A100", high_mem: false}], provider: {online: true, reconciled: true}, grab: {lease_frozen: false, tasks: [{id: "cg-q1", status: "needs_reconcile", job_name: "j_run", reconciling_quiet: true, try_count: 1, err_count: 0}]}}}');
+    clean(sec, "#1605 例行确认进度卡");
+    has(sec, "正在确认运行状态");
+    has(sec, "确认中");
+    has(sec, "b-mute");
+    has(sec, "Colab 暂不可用 (503)，正在确认是否已开卡");
+    ok(!sec.includes("分配回执异常") && !sec.includes("网络瞬态抖动") && !sec.includes("正在核对会话"), "主卡不应再透出旧内部术语：" + sec);
+    ok(!sec.includes("is-warn") && !sec.includes("is-bad") && !sec.includes("b-bad") && !sec.includes("需恢复"), "60s 内例行确认不得标红或显需恢复：" + sec);
+    ok(!sec.includes("grab-reconcile") && !sec.includes("发起只读核对"), "主卡例行确认不应展示发起只读核对按钮：" + sec);
+    ok(run(C, "colabNavAlerts()") === 0, "60s 内例行确认不得触发侧边栏红点");
+    // 抽屉视图同样不给静默确认卡加 grab-att 红框，并验证旧摘要归一化
+    run(C, 'CGRAB = {pid: "colab:alice", loading: false, busy: false, err: null, note: null, cfg: null, data: {pool_id: "colab:alice", is_owner: true, targets: [{accel: "A100", high_mem: false}], provider: {online: true, reconciled: true}, grab: {lease_frozen: false, tasks: [{id: "cg-q1", status: "needs_reconcile", job_name: "j_run", reconciling_quiet: true, try_count: 1, err_count: 0, last_note: "提交回执超时，正在核对会话"}]}}}');
     const drw = run(C, 'colabGrabDrawer("colab:alice")');
-    has(drw, "核对会话中");
-    ok(!drw.includes("grab-att"), "抽屉中 60s 内例行核对不应加 grab-att 红框：" + drw);
+    has(drw, "确认中");
+    has(drw, "b-mute");
+    has(drw, "开卡响应超时，正在确认是否已开卡");
+    ok(!drw.includes("grab-att"), "抽屉中 60s 内例行确认不应加 grab-att 红框：" + drw);
+    // 历史文案归一化（中英双语）
+    ok(run(C, 'colabFriendlyErr("分配回执异常（），正在核对会话")') === "未收到开卡结果，正在确认", "空原因旧文案应归一化");
+    ok(run(C, 'colabFriendlyErr("网络瞬态抖动 · HTTPStatusError · 503 · 60s")') === "Colab 暂不可用 (503) · HTTPStatusError · 60s", "旧 503 带标记应归一化");
+    ok(run(C, 'colabFriendlyErr("网络瞬态抖动 · 502")') === "Colab 服务异常 (502)", "旧 502 应归一化");
+    ok(run(C, 'colabFriendlyErr("网络瞬态抖动 · SSLError")') === "连接抖动 · SSLError", "旧 SSLError 应归一化");
+    ok(run(C, 'colabFriendlyErr("供给侧已确认停止实例")') === "已停止", "旧停卡原因应归一化");
     // 英文模式零裸中文
     const CE = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", me: {...me, lang: "en", resolved_lang: "en"}});
     const secEn = run(CE, `colabGrabProgressSec(D.colab_pools[0], ${now})`);
-    has(secEn, "Checking session");
-    has(secEn, "Checking sessions");
+    has(secEn, "Checking");
+    has(secEn, "Checking runtimes");
+    has(secEn, "Colab unavailable (503), checking if started");
+    ok(run(CE, 'colabFriendlyErr("网络瞬态抖动 · 502")') === "Colab service error (502)", "英文旧 502 应归一化");
+    ok(run(CE, 'colabFriendlyErr("网络瞬态抖动 · SSLError")') === "Connection blip · SSLError", "英文旧 SSLError 应归一化");
+    ok(run(CE, 'colabFriendlyErr("供给侧已确认停止实例")') === "Stopped", "英文旧停卡原因应归一化");
     // 超时（has_reconcile_attention=true）照常标红 warnings
     const overPool = structuredClone(basePool);
-    overPool.grab_attention = {tripped: false, needs_reconcile: true, frozen: false, paused: false, paused_only: false, count: 1, title: "有待核对的 Colab 实例", msg: "滞留待核对"};
+    overPool.grab_attention = {tripped: false, needs_reconcile: true, frozen: false, paused: false, paused_only: false, count: 1, title: "有 Colab 实例需确认", msg: "滞留待确认"};
     overPool.grab_progress.has_reconcile_attention = true;
     overPool.grab_progress.tasks[0].reconciling_quiet = false;
     const CO = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [overPool], colab_invitation_count: 0}, {hash: "#/colab", filename: "overview.js", me});
     const secOver = run(CO, `colabGrabProgressSec(D.colab_pools[0], ${now})`);
     has(secOver, "is-warn");
     has(secOver, "b-bad");
-    has(secOver, "待核对实例");
+    has(secOver, "需人工确认");
   });
   t("overview", "#1640 跨成员视角下 warm_cards/manual_online 脱敏水位回退与 0/null 区分", () => {
     const now = 1770000000;
