@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import functools
 import gzip
 import hashlib
@@ -27,6 +28,7 @@ import sys
 import threading
 import time
 import zlib
+from collections import OrderedDict
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NamedTuple, NotRequired, Sequence, TypedDict, cast, overload
@@ -47,14 +49,15 @@ from . import projects as PJ
 from . import renew as R
 from . import store as DB
 from . import users as U
+from . import util
 from .caps import HostCaps, caps_of_entry, host_caps, supports
-from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, host_quiet_offline, is_shared_host, parse_time, pick_color, pools, reg_key, sched, stale_limit, user_hosts, with_queues, worker_on
-from .fleet import worker_fresh
+from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_PAD_S, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, host_quiet_offline, hosts_file, is_shared_host, parse_time, pick_color, pools, reg_key, sched, stale_limit, user_hosts, with_queues, worker_on
+from .fleet import state_file as fleet_state_file, worker_fresh
 from .health import LEASE_WARN_H, job_needs_gpu, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, cached_json, file_sig, last_probe_path as _last_probe_path, load_json, probe_cleared_map as _cleared_map, project_state_lock as _project_state_lock, save_json, snapshot, state_dir, valid_probe_ts as _valid_probe_ts, write_atomic
 from .worker.measure import UNACCT_FIELDS
-from .worker.pure import override_hit, plan_skew
+from .worker.pure import override_hit, plan_skew, probe_hashes
 from .worker.sched import dur_tier
 from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, crash_views, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
@@ -127,6 +130,7 @@ def probe_spec(cfg: dict, host: dict) -> dict:
             # 算力池里的（pool，#78）同样代读，但清单是刚从别处搬回池里的：那边手上在跑的还在跑，current 里放行的主机不是这台的照 #95 按在跑算
             "queues": [{k: v for k, v in q.items() if k not in ("label", "host", "read_via", "reg", "reg_t", "reg_live", "reg_sleeping", "reg_stop", "reg_shared", "reg_home", "done_sig", "done_act")}
                        | ({"sleep_skip": True} if q.get("reg") else {})
+                       | ({"check_idle": True} if cfg.get("_check_idle") and (q.get("reg") or q["discover"]) else {})
                        | ({"readonly": True, **({"done_sig": q["done_sig"], "done_act": q.get("done_act")} if q.get("done_sig") else {})} if q["read_via"] else {})
                        | ({"pool": True} if is_shared_host(q["host"]) else {})
                        for q in cfg["queues"] if (q["read_via"] or q["host"]) == host["id"]],
@@ -261,8 +265,9 @@ def lanes_cfg(cfg: dict, glob_snap: dict, sd: Path, t: float, save: bool = True,
     filtered, removed = removed_regs(regs or [], t, grace=REG_GONE_S)
     with _state_lock(f):
         slow = {str(e["id"]) for e in glob_snap.get("hosts") or [] if e.get("id") and e.get("worker_slow")}
-        qs, mem = reg_queues(cfg, filtered if regs is not None else None, load_json(f, {}) or {}, t, slow, removed)
-        if save:
+        old = load_json(f, {}) or {}
+        qs, mem = reg_queues(cfg, filtered if regs is not None else None, old, t, slow, removed)
+        if save and (mem != old or not f.exists()):
             save_json(f, mem)
     scope_hosts: list[str] | None = None
     running_hosts: set[str] | None = None
@@ -278,8 +283,54 @@ def lanes_cfg(cfg: dict, glob_snap: dict, sd: Path, t: float, save: bool = True,
     return with_queues(cfg, qs, scope_hosts=scope_hosts, extra_hosts=running_hosts)
 
 
+class _HostSample:
+    """同机并发只等首个公共样本，慢检查或失联时放行独立探测。"""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.tag: tuple = ()
+        self.at = 0.0
+        self.data: dict = {}
+        self.hostname = ""
+
+
+@functools.lru_cache(maxsize=128)
+def _host_sample(root: Path, hid: str) -> _HostSample:
+    return _HostSample()
+
+
 def run_probe(cfg: dict, host: dict) -> tuple[dict | None, str | None]:
-    arg = base64.b64encode(json.dumps(probe_spec(cfg, host)).encode()).decode()
+    spec = probe_spec(cfg, host)
+    if "_sample_epoch" not in host:
+        return _run_probe(host, spec)
+    slot = _host_sample(state_dir(), host["id"])
+    tag = (host["_sample_epoch"], host["ssh"], host.get("port"), host.get("worker_home"),
+           host.get("owner"), host.get("ssh_key"), host.get("known_hosts"), host.get("python"), host.get("python_local"), tuple(spec["mounts"]))
+    if not slot.lock.acquire(timeout=1):
+        return _run_probe(host, spec)
+    try:
+        now = util.now()
+        if slot.tag != tag or not 0 <= now - slot.at < 20:
+            slot.tag = ()
+            p, err = _run_probe(host, spec)
+            keys = ("gpu", "cgroup", "loadavg", "mounts")
+            if p and p.get("host") and not err and not p.get("errors") and all(k in p for k in keys):
+                slot.data = copy.deepcopy({k: p[k] for k in keys})
+                slot.tag, slot.at, slot.hostname = tag, now, p["host"]
+            return p, err
+        public = copy.deepcopy(slot.data)
+        spec["reuse_host"] = slot.hostname
+    finally:
+        slot.lock.release()
+    # 命中后各项目并发核对现场，远端主机名变化时探针会主动重采。
+    p, err = _run_probe(host, spec)
+    if p and p.get("host") == spec["reuse_host"] and "gpu" not in p:
+        p.update(public)
+    return p, err
+
+
+def _run_probe(host: dict, spec: dict) -> tuple[dict | None, str | None]:
+    arg = base64.b64encode(json.dumps(spec).encode()).decode()
     if host["ssh"]:
         try:
             cmd = L.host_ssh_argv(host) + [f"{host['python']} - {arg}"]
@@ -696,6 +747,24 @@ def _add_util(uh: dict, host: str | None, util: list[float | None] | None, t: fl
         _add_hourly(uh, host, sum(u) / len(u), t)
 
 
+class _RoundState:
+    """一轮独占的工作副本。每个代际检查点仍在叶子锁下核对原子替换，变更才重读。"""
+
+    def __init__(self, sd: Path) -> None:
+        self.path = sd / "state.json"
+        self.sig: tuple | None = None
+        self.data: dict = {}
+        self.saved: tuple | None = None
+
+    def read_locked(self) -> dict:
+        sig = file_sig(self.path)
+        if sig != self.sig:
+            raw = load_json(self.path, {})
+            self.data = raw if isinstance(raw, dict) else {}
+            self.sig = sig
+        return self.data
+
+
 def build(
     cfg: dict,
     probes: dict,
@@ -706,6 +775,7 @@ def build(
     t: float | None = None,
     ephs: list[dict] | None = None,
     start_cleared: Mapping[str, float] | None = None,
+    disk: _RoundState | None = None,
 ) -> dict:
     """项目快照。probes：各主机的 (探针结果, 错误)；lan：lan.gather 给的内网状态，不在内网时远程主机这轮没探（沿用上次的数据，不计连不上）；
     glob_snap：工作台的全局快照（collect 读好的，不给就读一次）；start_cleared：collect 启动探测前记录的 probe_cleared 代际快照（#1505）。
@@ -714,9 +784,9 @@ def build(
     t = time.time() if t is None else float(t)
     sd = out_dir / ".labmon"
     sd.mkdir(parents=True, exist_ok=True)
+    disk = disk or _RoundState(sd)
     with _project_state_lock(sd):
-        loaded_state = load_json(sd / "state.json", {})
-        state = loaded_state if isinstance(loaded_state, dict) else {}
+        state = disk.read_locked()
     disk_cleared = _cleared_map(state)
     cleared0 = dict(start_cleared) if start_cleared is not None else disk_cleared
     cleared_hids = _cleared_since(disk_cleared, cleared0)
@@ -735,9 +805,9 @@ def build(
     new_rows: list[dict] = []
     raw_by_host = _hosts(
         cfg, probes, lan is not None and not lan["ok"], glob_snap, snap, state, hist, sd, t, new_rows,
-        start_cleared=cleared0, cleared_hids=cleared_hids,
+        start_cleared=cleared0, cleared_hids=cleared_hids, disk=disk,
     )
-    _drop_late_cleared(sd, probes, raw_by_host, snap, state, hist, new_rows, cleared0, cleared_hids, t)
+    _drop_late_cleared(sd, probes, raw_by_host, snap, state, hist, new_rows, cleared0, cleared_hids, t, disk)
     _history(cfg, snap, state, hist, hist_legacy, t, new_rows)
     snap["gpu_mine"] = gpu_mine(cfg["id"], [h["id"] for h in snap["hosts"]], glob_snap, t)
     ratios, quiet = _lanes(cfg, snap, state, raw_by_host, t, glob_snap, ephs=ephs)
@@ -764,8 +834,12 @@ def build(
     ).get(cfg["id"], DB.empty_project_totals())
     snap["thresholds"] = {"stale_s": stale_limit(cfg["interval"], cfg["alerts"]["stale_min"])}      # 页面据此标“数据过期”，与 labmon wait 同一门槛
     with _project_state_lock(sd):
-        _merge_cleared_hosts(state, load_json(sd / "state.json", {}), cleared0)
-        save_json(sd / "state.json", state)
+        current = disk.read_locked()
+        if current is not state:
+            _merge_cleared_hosts(state, current, cleared0)
+        save_json(disk.path, state)
+        if current is state and _cleared_map(state) == cleared0:
+            disk.saved = file_sig(disk.path)
     return snap
 
 
@@ -870,6 +944,7 @@ def _load_last_probe(
     boot_rec: Mapping[str, Any] | None,
     now: float,
     max_age_s: float | None = _PROBE_MAX_AGE_S,
+    disk: _RoundState | None = None,
 ) -> dict | None:
     """唯一读取 last_probe_<hid>.json 的入口：拦截被清理、早于主机当前代际或明显过期的僵尸缓存（#1505）。"""
     if not last_path.exists():
@@ -877,7 +952,7 @@ def _load_last_probe(
     with _project_state_lock(sd):
         if not last_path.exists():
             return None
-        disk_state = load_json(sd / "state.json", {})
+        disk_state = (disk or _RoundState(sd)).read_locked()
         try:
             mtime = last_path.stat().st_mtime
         except OSError:
@@ -899,21 +974,15 @@ def _load_last_probe(
     return p
 
 
-def _read_probe_cleared(sd: Path) -> dict[str, float]:
-    """在项目状态叶子锁下读取当前的 probe_cleared 代际快照（供 collect 在启动探测前冻结）。"""
-    with _project_state_lock(sd):
-        return _cleared_map(load_json(sd / "state.json", {}))
-
-
 def _cleared_since(disk_cleared: Mapping[str, float], start_cleared: Mapping[str, float]) -> set[str]:
     return {hid for hid, dts in disk_cleared.items() if dts > start_cleared.get(hid, 0.0)}
 
 
-def _save_last_probe(sd: Path, last_path: Path, hid: str, p: dict, start_cleared: float) -> bool:
+def _save_last_probe(sd: Path, last_path: Path, hid: str, p: dict, start_cleared: float, disk: _RoundState | None = None) -> bool:
     """仅当本轮探测开始后未发生该主机的生命周期清理时才落盘新探针，防止并发复活旧缓存（#1505）。
     返回 True 表示已落盘，False 表示期间发生清理已拒绝旧探针。"""
     with _project_state_lock(sd):
-        disk_cleared = _cleared_map(load_json(sd / "state.json", {})).get(hid, 0.0)
+        disk_cleared = _cleared_map((disk or _RoundState(sd)).read_locked()).get(hid, 0.0)
         if disk_cleared > start_cleared:
             return False
         save_json(last_path, p)
@@ -931,10 +1000,11 @@ def _drop_late_cleared(
     start_cleared: Mapping[str, float],
     cleared_hids: set[str],
     t: float,
+    disk: _RoundState,
 ) -> None:
     """在 _hosts() 之后、下游消费之前复查 probe_cleared，剔除期间刚被重置主机的在途探针数据与主机级告警。"""
     with _project_state_lock(sd):
-        disk_state = load_json(sd / "state.json", {})
+        disk_state = (disk or _RoundState(sd)).read_locked()
     late = _cleared_since(_cleared_map(disk_state), start_cleared) - cleared_hids
     if not late:
         return
@@ -987,7 +1057,7 @@ def _merge_cleared_hosts(state: dict, disk_state: object, start_cleared: Mapping
 def _hosts(
     cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, state: dict, hist: list[dict], sd: Path, t: float,
     new_rows: list[dict] | None = None, *, start_cleared: Mapping[str, float] | None = None,
-    cleared_hids: set[str] | None = None,
+    cleared_hids: set[str] | None = None, disk: _RoundState | None = None,
 ) -> dict:
     """各主机：探针结果到 snap["hosts"]（GPU、cgroup、挂载点、自定义检查），连不上的沿用同代未过期的 last_probe_*.json 并标过期，
     已归还的只留一张标注卡片；这一轮的采样追加到 hist；连通状态（link_step）与磁盘余量的告警。返回各主机的探针原始结果（车道按它读队列）。"""
@@ -1038,10 +1108,10 @@ def _hosts(
                 continue
             if p is None:
                 p = _load_last_probe(
-                    last_path, h["id"], sd=sd, w_entry=w_entry,
+                    last_path, h["id"], sd=sd, w_entry=w_entry, disk=disk,
                     boot_rec=_boot_rec(h["id"]) if last_path.exists() else None, now=t,
                 )
-            elif not _save_last_probe(sd, last_path, h["id"], p, cleared0.get(h["id"], 0.0)):
+            elif not _save_last_probe(sd, last_path, h["id"], p, cleared0.get(h["id"], 0.0), disk):
                 cleared_set.add(h["id"])
                 probes[h["id"]] = (None, "主机已重置，忽略本轮旧探针")
                 p = None
@@ -1070,7 +1140,7 @@ def _hosts(
             else:
                 hstate.setdefault(h["id"], {}).update(fails=0, down=None)
                 raw_by_host[h["id"]] = _load_last_probe(
-                    last_path, h["id"], sd=sd, w_entry=w_entry,
+                    last_path, h["id"], sd=sd, w_entry=w_entry, disk=disk,
                     boot_rec=_boot_rec(h["id"]) if last_path.exists() else None, now=t, max_age_s=None,
                 )
             rhd: dict = {"id": h["id"], "label": h["label"], "ok": False, "returned": h["returned"], "error": "已归还"}
@@ -1081,7 +1151,7 @@ def _hosts(
             continue
         # 消费在途探针前先按 probe_cleared 校验并落盘；期间发生生命周期重置则视作本轮未采到且不触发告警（#1505）
         if h["id"] not in cleared_set and p is not None:
-            if not _save_last_probe(sd, last_path, h["id"], p, cleared0.get(h["id"], 0.0)):
+            if not _save_last_probe(sd, last_path, h["id"], p, cleared0.get(h["id"], 0.0), disk):
                 cleared_set.add(h["id"])
                 probes[h["id"]] = (None, "主机已重置，忽略本轮旧探针")
                 p, err = None, "主机已重置，忽略本轮旧探针"
@@ -1123,7 +1193,7 @@ def _hosts(
         hd, le = _probe_host_card(h, hcaps, p, err, lent, show_op, owner_admin, w_hosts, pm, cfg)
         if p is None:
             p = _load_last_probe(
-                last_path, h["id"], sd=sd, w_entry=w_entry,
+                last_path, h["id"], sd=sd, w_entry=w_entry, disk=disk,
                 boot_rec=_boot_rec(h["id"]) if last_path.exists() else None, now=t,
             )                                              # 同代且未过期的缓存才回退显示，并标明过期
             hd["stale"] = p is not None
@@ -3850,14 +3920,18 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
         alerts.append(alert(f"colab_budget:{cb['user']}:{'+'.join(kinds)}", "both", agent_msg, i18n.Notice(page_msg, "notify.budget", {})))
 
 
+def _worker_has_work(pid: str, st: dict) -> bool:
+    """跑空判定包含占位任务和暂停等待项。"""
+    return any(j.get("project") == pid for k in ("running", "waiting") for j in st.get(k) or ())
+
+
 def _no_work(cfg: dict, snap: dict, glob_snap: dict, quiet: float, t: float, *, state: dict | None = None) -> None:
     """暂时没实验：清单里没有待办，worker 上也没有本项目在跑、在等的（单元不进车道，经工作台快照看）。往清单里加任务就接着跑，不用做什么。
     起点取跑完的任务与收起的车道（quiet：_lane_specs 给的最后一次活动）里最晚的；
     对本轮已由新鲜探针确认过的完工起点（state["no_work_last"]）在同一次空闲期内保持单调不回退，
     避免某台机短暂失联（stale）把 key 回退到更早完工时刻而触发重复推送（#1505）。
     这时主机的事（连不上、磁盘余量、空闲关机风险）不归它报：主机仍由工作台和在用它的项目盯着，没在用这台的会话不被叫醒。"""
-    wjobs = [j for e in glob_snap.get("hosts", []) for k in ("running", "waiting") for j in (e.get("status") or {}).get(k) or []
-             if j.get("project") == cfg["id"]]
+    wjobs = any(_worker_has_work(cfg["id"], e.get("status") or {}) for e in glob_snap.get("hosts", []))
     stale_hosts = {h["id"] for h in snap.get("hosts") or [] if h.get("stale")}
     lane_host = {ln["id"]: ln.get("host") for ln in snap.get("lanes") or []}
     fresh_ends = [
@@ -5433,16 +5507,155 @@ def project_revisions(snap: dict, *, base: dict | None = None, scope: tuple = ()
     snap["content_rev"] = _project_hash((rev, scope, snap.get("announcements"), snap.get("announcements_all")))
 
 
-def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, write_html: bool = True) -> dict:
+class _IdleStamp(NamedTuple):
+    inputs: tuple
+    state_sig: tuple
+    snap_sig: tuple
+    cleared: dict[str, float]
+    rev: str
+
+
+# 仅缓存签名与清理水位，不持有大快照、任务、用户数据或原始探针。
+_IDLE: OrderedDict[Path, _IdleStamp] = OrderedDict()
+_IDLE_LOCK = threading.Lock()
+
+
+def _idle_probe_sig(h: dict, p: dict, threshold: float) -> str:
+    """空闲期只合并连续资源读数。进程、清单、检查、设备身份、容量与逐卡活跃跃迁仍逐轮比较。"""
+    sample = dict(p)
+    sample.pop("loadavg", None)
+    sample["cgroup"] = {k: v for k, v in (p.get("cgroup") or {}).items()
+                        if k not in ("cpu_usage_ns", "mem_used", "mem_rss")}
+    cards = p.get("gpu") or []
+    sample["gpu"] = [{k: v for k, v in g.items() if k not in ("temp", "power", "util")} for g in cards]
+    sample["active"] = _hist_gpu_active_mask({"ok": True, "util": [g.get("util") for g in cards]}, threshold)
+    # 同盘其他项目持续写入也会引起余量波动。挂载消失、容量变化和越线仍破短路。
+    if h.get("mounts"):
+        alerts: list[dict] = []
+        _probe_mounts(h, host_caps(h), p, {"ok": True}, {}, alerts)
+        sample["mounts"] = {path: d["total"] for path, d in (p.get("mounts") or {}).items()}
+        sample["mount_alerts"] = [a["key"] for a in alerts]
+    return cast(str, probe_hashes(sample)[0])
+
+
+def _idle_storage(st: dict) -> dict:
+    """全盘扫描时刻、余量与预计用尽时间独立于项目变动，告警由 _storage 按本轮值判定。"""
+    return {k: v for k, v in st.items() if k not in ("at", "free", "eta", "eta7")}
+
+
+def _cache_idle(out: Path, stamp: _IdleStamp) -> None:
+    with _IDLE_LOCK:
+        _IDLE[out] = stamp
+        _IDLE.move_to_end(out)
+        if len(_IDLE) > 128:
+            _IDLE.popitem(last=False)
+
+
+def _idle_inputs(cfg: dict, probes: dict, glob: dict, out: Path, t: float) -> tuple | None:
+    """核对本项目的现场输入。运行态、待结算、失联或读不全时一律走完整构建。"""
+    from . import colabpool as CLP
+    from . import waits as WT
+    from .overview import status_active_projects
+
+    pid = cfg["id"]
+    hosts = {h["id"]: h for h in cfg["hosts"]}
+    workers = []
+    for e in glob.get("hosts") or ():
+        st = e.get("status") or {}
+        if _worker_has_work(pid, st) or pid in status_active_projects(st):
+            return None
+        if e.get("id") in hosts:
+            summary: dict = {"ok": True}
+            _attach_worker_summary(hosts[e["id"]], summary, {e["id"]: e})
+            summary.pop("age", None)
+            workers.append((e["id"], summary, _host_gen_bounds(e, None), e.get("error"), e.get("lan_off"),
+                            e.get("borrow"), e.get("lease_end"), AG._status_running_sig(st), AG._status_queues_sig(st),
+                            st.get("overrides"), st.get("gpu_procs"), st.get("external"), (st.get("throttle") or {}).get("alert"),
+                            _hist_gpu_active_mask({"ok": True, "busy": [b.get("m10") for b in e.get("busy") or ()]}, cfg["alerts"]["gpu_idle_util"]),
+                            (st.get("info") or {}).get("rootfs"), (st.get("room") or {}).get("unacct")))
+    if any(pid in w["projects"] for w in crash_wakes(glob.get("hosts", []), t)):
+        return None
+    samples = {}
+    for hid, (p, err) in probes.items():
+        if hosts[hid].get("pool") or hosts[hid].get("returned"):
+            continue
+        if err or not p or p.get("errors") or not isinstance(p.get("queues"), dict):
+            return None
+        if any(q.get("current") or q.get("lock_alive") or q.get("jobs_err") or q.get("failures")
+               or any(k.endswith((".failed", ".verify")) for k in q.get("marks") or ()) for q in p["queues"].values()):
+            return None
+        samples[hid] = _idle_probe_sig(hosts[hid], p, cfg["alerts"]["gpu_idle_util"])
+    for q in cfg["queues"]:
+        src = q["read_via"] or q["host"]
+        if src not in samples:
+            return None
+        found = probes[src][0]["queues"]
+        if not q["discover"] and q["id"] not in found:
+            return None
+        if q.get("reg") or q["discover"]:
+            rows = (v for k, v in found.items() if k.startswith(q["id"] + ":")) if q["discover"] else (found[q["id"]],)
+            if any(t - _last_act(q, raw) <= q["hide_done_hours"] * 3600 and not raw.get("sleeping") for raw in rows):
+                return None
+    sf = WT.state_file(out)
+    wait_sig = file_sig(sf)
+    if wait_sig:
+        st_wait = cached_json(sf)
+        if st_wait is None or any(st_wait.get(k) for k in ("failure_pending", "failure_verify", "pending_no_work")):
+            return None
+    if CLP.unfinished_block_reason(pid) or DB.has_unsettled_usage(pid) or FO.busy_ops():
+        return None
+    files = [hosts_file(), PJ.cfg_file(pid), PJ.root() / pid / "meta.json", fleet_state_file("boot.json")]
+    files.extend(Path(g["done_when"]["file"]) for g in cfg["groups"] if g.get("done_when"))
+    return (PJ.ver_of(repr((cfg, samples, workers))), effective_project_color(cfg, glob.get("colors")),
+            tuple(file_sig(path) for path in files), U.perm_sig(), DK.owners_sig(), wait_sig,
+            DB.colab_queue_sig(), DB.project_events_sig(pid, list(hosts)), DB.usage_rev())
+
+
+def _reuse_idle(old: _IdleStamp, cfg: dict, out: Path, glob: dict, t: float, interval: float) -> dict | None:
+    path = out / "snapshot.json"
+    if file_sig(path) != old.snap_sig:
+        return None
+    snap = cached_json(path)
+    if not snap or snap.get("content_rev") != old.rev or not all(
+        (snap.get("revisions") or {}).get(k) for k in ("summary", "jobs", "timeline", "resources")
+    ):
+        return None
+    # 为下一轮留足一个间隔。命令行直接读磁盘 generated，不能只给看板线程续期。
+    age = t - snap["generated"]
+    limit = min(300, snap["thresholds"]["stale_s"] - STALE_PAD_S, PJ.FRESH_S - STALE_PAD_S)
+    if age < 0 or age + interval > limit:
+        return None
+    check: dict = {"alerts": [], "no_work_since": snap["no_work_since"]}
+    _storage(cfg, check, glob, t)
+    if check["alerts"] or _idle_storage(check["storage"]) != _idle_storage(snap["storage"]):
+        return None
+    sd = out / ".labmon"
+    with _project_state_lock(sd):
+        if file_sig(sd / "state.json") != old.state_sig or file_sig(path) != old.snap_sig:
+            return None
+    return snap
+
+
+def _remember_idle(out: Path, snap: dict, inputs: tuple | None, disk: _RoundState, sig: tuple | None, cleared: dict) -> None:
+    if inputs is None or not disk.saved or not sig or not snap.get("no_work_since") or not snap.get("content_rev"):
+        return
+    if (snap["alerts"] or snap["gpu_mine"] or any(j["status"] != "done" for j in snap["jobs"])
+            or any(ln.get("unfinished") or ln.get("missing") or ln.get("stale") for ln in snap["lanes"])):
+        return
+    _cache_idle(out, _IdleStamp(inputs, disk.saved, sig, cleared, snap["content_rev"]))
+
+
+def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, write_html: bool = True,
+            force: bool = False, interval: float | None = None) -> dict:
     """采一次、写快照与页面。out_dir 缺省是看板上这个项目的输出目录（projects.out_dir，看板服务与 labmon collect 写同一处）。
-    write_html：False 时仅原子写 snapshot.json、跳过离线 index.html 渲染（看板由 serve._OfflineHTML 后台导出）。
+    write_html=False 由看板后台导出页面，稳态空闲项目可复用上次发布。force 用于唤醒轮，interval 为线程实际间隔。
     备用时（服务租约在别的看板服务手里，#163）报 ConfigError：看板线程与 labmon collect 都经这里。"""
     LS.need("采集")
     out_dir = Path(out_dir or PJ.out_dir(cfg["id"])).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     from . import waits as WT
     glob_snap = snapshot()                             # 工作台上一轮的全局快照：本项目的登记（车道按它）、借来的主机、同机别的项目
-    now = time.time()
+    now = util.now()
     ephs = EP.project_hosts(cfg["id"], now, hide_s=cfg["hide_done_hours"] * 3600)
     # 在线临时 Agent 主机（C4 统一 worker）须在 lanes_cfg 之前进入 cfg["hosts"]，
     # 否则 with_queues 认不出该主机（临时主机不进 hosts.toml）会把 glob_snap["regs"] 里该机登记的真实 gpu_queue 车道滤掉（#786）
@@ -5520,9 +5733,23 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
         cfg = dict(cfg, hosts=ehs, queues=eqs)
     sd = out_dir / ".labmon"
     sd.mkdir(parents=True, exist_ok=True)
-    start_cleared = _read_probe_cleared(sd)
+    if not write_html:
+        cfg = dict(cfg, _check_idle=True)
+    disk = _RoundState(sd)
+    with _IDLE_LOCK:
+        old = _IDLE.pop(out_dir, None)
+    with _project_state_lock(sd):
+        if old and old.state_sig == file_sig(disk.path):
+            start_cleared = old.cleared
+        else:
+            old = None
+            start_cleared = _cleared_map(disk.read_locked())
     caps_by_id = {h["id"]: host_caps(h) for h in cfg["hosts"]}
     live = {h["id"]: h for h in cfg["hosts"] if not h["returned"] and not h.get("pool") and caps_by_id[h["id"]].link == "ssh"}     # 算力池、临时主机与 Agent 主机都不走 SSH 探测
+    if live and not write_html and not force:
+        epoch = (file_sig(hosts_file()), file_sig(fleet_state_file("boot.json")))
+        entries = {e["id"]: e for e in glob_snap.get("hosts", ())}
+        live = {k: dict(h, _sample_epoch=(epoch, start_cleared.get(k), _host_gen_bounds(entries.get(k), None))) for k, h in live.items()}
     lan, probes = L.gather(live, lambda h: run_probe(cfg, h) if (use_ssh or not h["ssh"]) else (None, "未连接（--no-ssh）"),
                            lambda k: use_ssh and LK.needs_lan(live[k])) if live else ({"ok": True, "since": None}, {})     # 本机不在内网：不连，也不算探针失败
     active_agent_hids: set[str] = set()
@@ -5537,7 +5764,16 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
     probes.update({h["id"]: (None, "已归还") for h in cfg["hosts"] if h["returned"]})     # 不再连接
     probes.update({h["id"]: (None, POOL_LABEL) for h in cfg["hosts"] if h.get("pool")})
     probes.update({h["id"]: EP.as_probe(h["id"], now) for h in cfg["hosts"] if caps_by_id[h["id"]].link == "push"})
-    snap = build(cfg, probes, out_dir, lan, glob_snap, ephs=ephs, start_cleared=start_cleared)
+    t = util.now()
+    inputs = None
+    if not write_html and lan["ok"] and not ephs:
+        inputs = _idle_inputs(cfg, probes, glob_snap, out_dir, t)
+        if old and not force and inputs == old.inputs:
+            reused = _reuse_idle(old, cfg, out_dir, glob_snap, t, interval or cfg["interval"])
+            if reused is not None:
+                _cache_idle(out_dir, old)
+                return reused
+    snap = build(cfg, probes, out_dir, lan, glob_snap, t=t, ephs=ephs, start_cleared=start_cleared, disk=disk)
     if not lan["ok"]:                                  # 数据是离开内网前的：仅过滤依赖内网旧探针的告警，保留出站 Agent 与推模式临时主机的新鲜告警（#213、#402、#715）
         remote_ids = {hid for hid, c in caps_by_id.items() if c.link in ("agent", "push")}
         ssh_ids = {hid for hid, c in caps_by_id.items() if c.link == "ssh"}
@@ -5558,7 +5794,8 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
 
         snap["alerts"] = [a for a in snap["alerts"] if _keep_offline(a)]
     project_revisions(snap)
-    WT.publish_snapshot(out_dir, snap)
+    sig = WT.publish_snapshot(out_dir, snap)
+    _remember_idle(out_dir, snap, inputs, disk, sig, start_cleared)
     if write_html:
         render(snap, out_dir)
     return snap

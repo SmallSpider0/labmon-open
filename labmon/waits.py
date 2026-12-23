@@ -168,7 +168,7 @@ def reconcile_snapshot(out: Path, st: dict, snap: dict, *, prune: bool) -> bool:
     return changed or recovered
 
 
-def publish_snapshot(out: Path, snap: dict) -> None:
+def publish_snapshot(out: Path, snap: dict) -> tuple | None:
     """与 wait 占用同一登记锁。发布失败保留旧账，发布成功才允许按完整快照清账。"""
     sf = state_file(out)
     with PJ._reg_locked():
@@ -190,6 +190,7 @@ def publish_snapshot(out: Path, snap: dict) -> None:
         save_json(path, snap)
         if changed:
             save_json(sf, st)
+        return file_sig(path)
 
 
 def alert_delivered(st: Mapping[str, Any], key: str, t: float) -> bool:

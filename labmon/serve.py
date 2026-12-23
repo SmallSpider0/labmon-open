@@ -770,6 +770,7 @@ class _Collector:
         self.wake = threading.Event()
         self.cond = threading.Condition()
         self.progress = _CollectionProgress()
+        self.woken = False
         self.started = 0             # 已开始的采集轮数
         self.runs = 0                # 已完成的采集轮数
         self.offline: _OfflineHTML | None = None
@@ -815,6 +816,9 @@ class _Collector:
                     self.alive = False
                     return
                 self.started += 1
+                self.woken = self.wake.is_set()
+                if self.woken:
+                    self.wake.clear()
             with self.round:
                 try:
                     error = self.once()
@@ -836,7 +840,6 @@ class _Collector:
                     return
             self.after_round()
             self.wake.wait(self.interval)
-            self.wake.clear()
 
     def wake_dirty(self) -> None:
         """配置或状态已变更：记下变更发生时的轮次并唤醒后台立即采一轮，供前端非 fresh /collect 复用该轮而不再触发第二轮。"""
@@ -934,7 +937,7 @@ class Project(_Collector):
             return "采集时已切换到备用看板"
         self._reload()
         try:
-            snap = C.collect(self.cfg, self.out, write_html=False)
+            snap = C.collect(self.cfg, self.out, write_html=False, force=self.woken, interval=self.interval)
             if self.offline:
                 self.offline.submit(self, snap)
             trouble(f"项目 {self.id} ", None)

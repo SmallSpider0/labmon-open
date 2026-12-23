@@ -145,18 +145,21 @@ def gpus(proc=None):
             if len(p) == 9 and p[8]:
                 row["uuid"] = p[8]
             out.append(row)
+    return out, _gpu_procs(proc) if out else []
+
+
+def _gpu_procs(proc):
     procs = []
-    if out:
-        _, txt = sh("nvidia-smi --query-compute-apps=pid,used_memory,gpu_uuid --format=csv,noheader,nounits")
-        for line in txt.splitlines():
-            p = [x.strip() for x in line.split(",")]
-            if len(p) in (2, 3) and p[0].isdigit():
-                args = proc.cmdline(int(p[0])) or ""
-                pr = {"pid": int(p[0]), "mem": num(p[1]), "cmd": args.replace("\0", " ")[:200]}
-                if len(p) == 3 and p[2]:
-                    pr["gpu_uuid"] = p[2]
-                procs.append(pr)
-    return out, procs
+    _, txt = sh("nvidia-smi --query-compute-apps=pid,used_memory,gpu_uuid --format=csv,noheader,nounits")
+    for line in txt.splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) in (2, 3) and p[0].isdigit():
+            args = proc.cmdline(int(p[0])) or ""
+            pr = {"pid": int(p[0]), "mem": num(p[1]), "cmd": args.replace("\0", " ")[:200]}
+            if len(p) == 3 and p[2]:
+                pr["gpu_uuid"] = p[2]
+            procs.append(pr)
+    return procs
 
 
 def cgroup():
@@ -742,22 +745,22 @@ def queue_gpu_queue(q, proc=None):
     root = q["root"]
     jpath = os.path.join(root, q["jobs"])
     wk = q.get("worker") or {}
-    if q.get("sleep_skip") and wk.get("sleeping"):   # 仅只在登记里有的车道在 worker 休眠后短路（monitor.toml 显式配置的车道始终保留任务与统计，#164）
+    try:
+        st = os.stat(jpath)
+        jsig = [st.st_ino, st.st_mtime_ns, st.st_size]
+    except OSError:
+        jsig = None
+    # 后台核对不能让旧休眠状态盖过刚追加的清单。
+    changed = q.get("check_idle") and (not jsig or jsig[1] / 1e9 > (wk.get("empty_since") or 0))
+    if q.get("sleep_skip") and wk.get("sleeping") and not changed:   # 仅只在登记里有的车道在 worker 休眠后短路（monitor.toml 显式配置的车道始终保留任务与统计，#164）
         return {"jobs": [], "marks": {}, "state_dir": None, "logs_dir": None, "worker": q.get("worker"),
                 "lock_pid": None, "lock_alive": False, "paused": None, "activity": wk.get("empty_since"),
-                "current": [], "log_tail": [], "sleeping": True}
+                "current": [], "log_tail": [], "sleeping": True, "jobs_sig": jsig}
     ro = q.get("readonly")                       # 队列在已归还的机器上：PID 属于那台机器，在这里查进程没有意义
-    jsig = None
-    if ro:
-        try:
-            st = os.stat(jpath)
-            jsig = [st.st_ino, st.st_mtime_ns, st.st_size]
-        except OSError:
-            jsig = None
-        if q.get("done_sig") and jsig == q["done_sig"]:   # 已归还且已确认全跑完的清单没变动：省掉状态目录与 .env 读取（#164）
-            return {"jobs": [], "marks": {}, "state_dir": None, "logs_dir": None, "worker": None,
-                    "lock_pid": None, "lock_alive": False, "paused": None, "activity": q.get("done_act"),
-                    "current": [], "log_tail": [], "readonly_done": True}
+    if ro and q.get("done_sig") and jsig == q["done_sig"]:   # 已归还且已确认全跑完的清单没变动：省掉状态目录与 .env 读取（#164）
+        return {"jobs": [], "marks": {}, "state_dir": None, "logs_dir": None, "worker": None,
+                "lock_pid": None, "lock_alive": False, "paused": None, "activity": q.get("done_act"),
+                "current": [], "log_tail": [], "readonly_done": True}
     envf = os.path.join(root, re.sub(r"\.txt$", ".env", q["jobs"]))
     try:
         with open(envf, encoding="utf-8", errors="replace") as fh:
@@ -768,6 +771,12 @@ def queue_gpu_queue(q, proc=None):
     out = {"jobs": [], "marks": {}, "state_dir": state, "logs_dir": logs, "worker": q.get("worker")}   # worker 在管这条队列时为 {"wait": 等待原因或 None}
     qlog = os.path.join(state, "queue.log")
     skew = _fs_skew(qlog)
+    if not ro:
+        out["jobs_sig"] = jsig
+    try:
+        out["logs_mtime_ns"] = os.stat(logs).st_mtime_ns
+    except OSError:
+        pass
     out["fs_skew"] = round(skew, 1) if skew else None
 
     def mtime(f):                                # 文件修改时间换算成本机时钟
@@ -813,7 +822,8 @@ def queue_gpu_queue(q, proc=None):
     ts = [mtime(os.path.join(state, f)) for f in ("queue.log", "lock", "current")
           if os.path.exists(os.path.join(state, f))] + list(out["marks"].values())
     out["activity"] = max(ts) if ts else None
-    if "discovered" in q and not out["lock_alive"] and not out["worker"] and (
+    recent_list = "discovered" in q and q.get("check_idle") and jsig and time.time() - jsig[1] / 1e9 <= q.get("hide_done_hours", 24) * 3600
+    if "discovered" in q and not recent_list and not out["lock_alive"] and not out["worker"] and (
             out["activity"] is None or time.time() - out["activity"] > q.get("hide_done_hours", 24) * 3600):
         out["marks"] = {}
         out["skipped"] = True                    # 自动发现的清单久无活动：只报活动时间，省掉清单与日志
@@ -1137,19 +1147,23 @@ def main():
     OUT["t"] = time.time()
     OUT["tz_offset"] = _local_tz_offset(OUT["t"])
     proc = _ProcSnapshot()
-    OUT["gpu"], OUT["gpu_procs"] = gpus(proc)
-    OUT["cgroup"] = cgroup()
-    la = read("/proc/loadavg", "")
-    if la:
-        OUT["loadavg"] = [float(x) for x in la.split()[:3]]
-    elif hasattr(os, "getloadavg"):
-        try:
-            OUT["loadavg"] = list(os.getloadavg())
-        except OSError:
-            OUT["loadavg"] = []
+    if spec.get("reuse_host") and spec["reuse_host"] == OUT["host"]:
+        # 仅复用公共仪表读数。进程、清单与检查仍取本次现场结果。
+        OUT["gpu_procs"] = _gpu_procs(proc)
     else:
-        OUT["loadavg"] = []
-    OUT["mounts"] = mounts(spec.get("mounts", []))
+        OUT["gpu"], OUT["gpu_procs"] = gpus(proc)
+        OUT["cgroup"] = cgroup()
+        la = read("/proc/loadavg", "")
+        if la:
+            OUT["loadavg"] = [float(x) for x in la.split()[:3]]
+        elif hasattr(os, "getloadavg"):
+            try:
+                OUT["loadavg"] = list(os.getloadavg())
+            except OSError:
+                OUT["loadavg"] = []
+        else:
+            OUT["loadavg"] = []
+        OUT["mounts"] = mounts(spec.get("mounts", []))
     OUT["checks"] = checks(spec.get("checks", []))
     OUT["queues"] = {}
     wv = worker_view(spec.get("worker_status"), spec.get("worker_stale", 180))
