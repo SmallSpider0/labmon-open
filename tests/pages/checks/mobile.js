@@ -345,6 +345,69 @@ module.exports = function register(ctx) {
     ok(!loading(), "超时须解除遮挡");
   });
 
+  t("mobile", "#1734 Safari 非 100% 缩放：#frames 与隐藏 iframe 保活布局树隐藏", () => {
+    has(ovHtml, '<div id="frames" hidden inert aria-hidden="true"></div>', "初始 #frames 须带 hidden、inert 与 aria-hidden");
+    const mainM = ovHtml.match(/(?:^|[\n}])\s*#main\s*\{([^}]*)\}/);
+    ok(mainM && /position:\s*relative/.test(mainM[1]) && !/isolation:\s*isolate/.test(mainM[1]), "#main 须设 position: relative 且不得创建 stacking context");
+    const framesM = ovHtml.match(/#frames\s*\{([^}]*)\}/);
+    ok(framesM && /position:\s*relative/.test(framesM[1]) && /isolation:\s*isolate/.test(framesM[1]), "#frames 须设 position: relative 与 isolation: isolate");
+    const viewHidM = ovHtml.match(/#view\[hidden\]\s*\{([^}]*)\}/);
+    ok(viewHidM && /display:\s*none/.test(viewHidM[1]), "#view[hidden] 须保持 display: none");
+    const fhM = ovHtml.match(/#frames\[hidden\]\s*\{([^}]*)\}/);
+    ok(fhM && !/display:\s*none/.test(fhM[1]) && /visibility:\s*hidden/.test(fhM[1]) && /pointer-events:\s*none/.test(fhM[1]) && /z-index:\s*-1/.test(fhM[1]) && /overflow:\s*hidden/.test(fhM[1]),
+      "宽屏 #frames[hidden] 须保活布局树隐藏且禁用交互与溢出");
+    const mobBlock = (ovHtml.match(/@media\s*\(max-width:\s*860px\)\s*\{[\s\S]*?#frames\[hidden\]\s*\{([^}]*)\}/) || [])[1] || "";
+    ok(/position:\s*fixed/.test(mobBlock) && /visibility:\s*hidden/.test(mobBlock) && /pointer-events:\s*none/.test(mobBlock) && /z-index:\s*-1/.test(mobBlock) && /overflow:\s*hidden/.test(mobBlock),
+      "窄屏 #frames[hidden] 须 fixed 脱离文档流并保活布局树隐藏");
+    const ifHidM = ovHtml.match(/#frames iframe\[hidden\]\s*\{([^}]*)\}/);
+    ok(ifHidM && !/display:\s*none/.test(ifHidM[1]) && /display:\s*block/.test(ifHidM[1]) && /position:\s*absolute/.test(ifHidM[1]) && /min-height:\s*0/.test(ifHidM[1]) && /margin-bottom:\s*0/.test(ifHidM[1]) && /visibility:\s*hidden/.test(ifHidM[1]) && /pointer-events:\s*none/.test(ifHidM[1]) && /z-index:\s*-1/.test(ifHidM[1]),
+      "#frames iframe[hidden] 须脱离 flex 并保活布局树隐藏且清除 margin-bottom");
+  });
+
+  t("mobile", "#1734 新建 iframe 挂载前 #frames 已显现，且显隐同步 inert/aria-hidden/tabindex 与布局读取", () => {
+    const C = ovCtx(OV, RR, "#/");
+    run(C, `
+      __appendLog = []; __layoutReads = 0;
+      const framesEl = document.getElementById("frames");
+      const origAppend = framesEl.append.bind(framesEl);
+      framesEl.append = (...xs) => {
+        __appendLog.push({hidden: !!framesEl.hidden, inert: !!framesEl.inert, ariaHidden: framesEl.getAttribute("aria-hidden")});
+        return origAppend(...xs);
+      };
+      const origCE = document.createElement.bind(document);
+      document.createElement = tag => {
+        const el = origCE(tag);
+        if (tag === "iframe") {
+          let reads = 0;
+          Object.defineProperty(el, "offsetHeight", {get() { __layoutReads++; reads++; return 400 + reads; }});
+        }
+        return el;
+      };
+      const origQsa = document.querySelectorAll.bind(document);
+      document.querySelectorAll = s => s === "#frames iframe" ? [...framesEl.children] : origQsa(s);
+    `);
+    run(C, 'location.hash = "#/p/proj-b"; render(true)');
+    const ap = run(C, "__appendLog[0]");
+    ok(ap && ap.hidden === false && ap.inert === false && ap.ariaHidden === null, "新建 iframe 挂入 #frames 前容器须已显现并解除 inert：" + JSON.stringify(ap));
+    ok(run(C, 'document.getElementById("frames").hidden === false && document.getElementById("frames").inert === false && document.getElementById("frames").getAttribute("aria-hidden") === null'),
+      "切入项目页后 #frames 须可见且可交互");
+    run(C, 'frameEl("proj-b").on.load[0]()');
+    const readsAfterLoad = run(C, "__layoutReads");
+    ok(readsAfterLoad >= 1, "load 完成显现帧时须触发同步布局读取");
+    run(C, 'location.hash = "#/p/proj-a"; render(true)');
+    ok(run(C, 'frameEl("proj-b").hidden === true && frameEl("proj-b").inert === true && frameEl("proj-b").getAttribute("aria-hidden") === "true" && frameEl("proj-b").tabIndex === -1'),
+      "切走后非活跃 iframe 须隔离焦点与读屏");
+    ok(run(C, 'frameEl("proj-a").hidden === false && frameEl("proj-a").inert === false && frameEl("proj-a").getAttribute("aria-hidden") === null && frameEl("proj-a").getAttribute("tabindex") === null'),
+      "新激活 iframe 须解除焦点与读屏隔离");
+    run(C, 'location.hash = "#/p/proj-b"; render(true)');
+    ok(run(C, "__layoutReads") > readsAfterLoad, "切回缓存帧显现时须触发同步布局读取");
+    run(C, 'location.hash = "#/"; render(true)');
+    ok(run(C, 'document.getElementById("frames").hidden === true && document.getElementById("frames").inert === true && document.getElementById("frames").getAttribute("aria-hidden") === "true"'),
+      "切离项目页后 #frames 须隐藏并隔离焦点与读屏");
+    ok(run(C, 'frameEl("proj-b").hidden === true && frameEl("proj-b").inert === true && frameEl("proj-b").tabIndex === -1 && frameEl("proj-a").inert === true && frameEl("proj-a").tabIndex === -1'),
+      "切离项目页后所有缓存 iframe 须隔离焦点与读屏");
+  });
+
   // 嵌在窄屏工作台里的项目页：悬停提示按外层窗口里露出来的那段放，不放到屏幕外
   t("mobile", "#660 嵌着的项目页提示限在外层可见范围内", () => {
     const P = mkCtx(pgSrc, PJ, {filename: "page.js"});

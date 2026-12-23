@@ -700,7 +700,7 @@ module.exports = function register(ctx) {
       CALLED = []; COLLECTED = 0; REMOVED = 0; BG = {kind: "p", id: "proj-b"};
       const origPush = history.pushState, origQSA = document.querySelectorAll;
       history.pushState = (st, t, u) => { if (typeof u === "string" && u.startsWith("#")) location.hash = u; return origPush.call(history, st, t, u); };
-      document.querySelectorAll = s => s === "#frames iframe" ? [{dataset: {p: "proj-b"}, remove() { REMOVED++; }}] : origQSA.call(document, s);
+      document.querySelectorAll = s => s === "#frames iframe" ? [{dataset: {p: "proj-b"}, attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k] ?? null; }, removeAttribute(k) { delete this.attrs[k]; }, remove() { REMOVED++; }}] : origQSA.call(document, s);
       let resolveOld, resolveNew;
       const oldSnap = structuredClone(D);
       const newSnap = {...structuredClone(D), projects: D.projects.filter(p => p.id !== "proj-b"),
@@ -1088,6 +1088,10 @@ module.exports = function register(ctx) {
         "proj-a": {
           dataset: {p: "proj-a"},
           hidden: false,
+          attrs: {},
+          setAttribute(k, v) { this.attrs[k] = String(v); },
+          getAttribute(k) { return this.attrs[k] ?? null; },
+          removeAttribute(k) { delete this.attrs[k]; },
           contentWindow: {
             embedState: () => ({now: ${NOW - 600}, offline: "A 离线告警", busy: true}),
             collectNow: fresh => { COLLECT_CALLS.push(["proj-a", !!fresh]); },
@@ -1097,6 +1101,10 @@ module.exports = function register(ctx) {
         "proj-b": {
           dataset: {p: "proj-b"},
           hidden: true,
+          attrs: {},
+          setAttribute(k, v) { this.attrs[k] = String(v); },
+          getAttribute(k) { return this.attrs[k] ?? null; },
+          removeAttribute(k) { delete this.attrs[k]; },
           contentWindow: {
             embedState: () => ({now: ${NOW - 180}, offline: null, busy: false}),
             collectNow: fresh => { COLLECT_CALLS.push(["proj-b", !!fresh]); },

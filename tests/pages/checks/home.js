@@ -835,7 +835,7 @@ module.exports = function register(ctx) {
     run(O, "document.activeElement = document.body; render(false)");
   });
   t("overview", "嵌着项目页时更新时间、动作和反馈分开", () => {
-    O.FR = {dataset: {p: "proj-a"}, hidden: false, contentWindow: {embedState: () => ({now: NOW - 3, offline: null, cached: true}), drawTimeline() {}}};
+    O.FR = {dataset: {p: "proj-a"}, hidden: false, attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k] ?? null; }, removeAttribute(k) { delete this.attrs[k]; }, contentWindow: {embedState: () => ({now: NOW - 3, offline: null, cached: true}), drawTimeline() {}}};
     run(O, 'document.querySelectorAll = s => s.includes("iframe") ? [FR] : []');
     O.location.hash = "#/p/proj-a"; run(O, "render(true)"); run(O, "render(false)");
     const top = el(O, "top").innerHTML;
