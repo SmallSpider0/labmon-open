@@ -3097,17 +3097,18 @@ class UnnamedSessionsTest(MediumTest):
 
     def test_launch_before_exec_bounded_retry(self):
         cmd = self._cold_launch()
-        with mock.patch.object(CH, "list_colab_sessions", return_value=([], "瞬断", "transient")):
-            self.assertTrue(self.daemon.handle_command(cmd)["retryable"])
-        self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=self.now+4)["commands"])
         fault = CR.ProbeError("colab upload 操作超时", "timeout", before_exec=True)
         with mock.patch.object(CR, "exec_remote", side_effect=fault) as remote:
+            self.assertTrue(self.daemon.handle_command(cmd)["retryable"])
+            self.assertTrue(self.daemon.state.completed_result(cmd["op_id"])["retryable"])
+            self.assertIsNone(self.daemon.state.get_inflight(cmd["op_id"]))
+            self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=self.now+4)["commands"])
             for retry in (1, 2):
                 follow = self._poll_launch()
                 self.assertEqual(follow["payload"]["launch_retry"], retry)
                 self.assertTrue(self.daemon.handle_command(follow)["retryable"])
                 self.assertIsNone(self.daemon.state.get_inflight(cmd["op_id"]))
-            self.assertEqual(remote.call_count, 2)
+            self.assertEqual(remote.call_count, 3)
         self.assertIn("colab upload", self._launch_card()["last_probe_error"])
         self.assertEqual(self._launch_card()["state"], "releasing")
         stop, = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]

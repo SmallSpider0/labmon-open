@@ -1691,8 +1691,7 @@ class ColabHostDaemon:
         deadline = time.monotonic() + float(payload.get("launch_budget_s", CC.READ_DEADLINE_S + CLN.SPAWN_TIMEOUT_S + 5))
         with CC.session_guard(self.colab_config, name, deadline=deadline, required=False) as acquired:
             if not acquired:
-                return dict(op="launch_worker", op_id=op_id, session_name=name, ok=False, status="probe_error", error_kind="probe_error",
-                            error="启动前未能复核会话身份", instance_id=payload.get("instance_id"), retryable=True)
+                return None
             if payload.get("guard_version"):
                 sessions, err, _ = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config,
                                                        colab_auth=self.colab_auth, wait=self.sleep,
@@ -1701,8 +1700,7 @@ class ColabHostDaemon:
                 local = self.state.managed_sessions().get(name, {})
                 endpoint = local.get("endpoint") or payload.get("endpoint")
                 if err or _has_ambiguous_sessions(sessions) or not endpoint or remote.get("endpoint") != endpoint:
-                    return dict(op="launch_worker", op_id=op_id, session_name=name, ok=False, status="probe_error", error_kind="probe_error",
-                                error="启动前未能复核会话身份", instance_id=payload.get("instance_id"), retryable=True)
+                    return None
                 payload = dict(payload, endpoint=endpoint)
             return self._launch_verified(op_id, payload, deadline=deadline)
 
@@ -2293,6 +2291,12 @@ class ColabHostDaemon:
                            error="缺少启动记录")
             else:
                 ack = self._exec_launch_worker(op_id, payload)
+                if ack is None:
+                    # 启动前复核未通过，保留原指令等待重投，不写回执。
+                    error = "启动前未能复核会话身份"
+                    _host_log(f"launch_worker 暂缓 error_kind=probe_error，{error}")
+                    return dict(op=op, op_id=op_id, ok=False, status="probe_error", error_kind="probe_error",
+                                session_name=payload.get("session_name"), instance_id=payload.get("instance_id"), error=error)
             ack["launch_retry"] = payload.get("launch_retry", 0)
         elif op == "stop":
             ack = self._exec_stop(op_id, payload, gen_int)
