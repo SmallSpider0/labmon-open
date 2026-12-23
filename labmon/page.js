@@ -2160,11 +2160,15 @@ function drawTimeline() {
       return 26 + 7 * Math.min(4, multi ? gsOf(l).length : 0) + Math.max(textW(laneLabel(l) + laneTail(l, two)), two ? textW(parTag(l)) * 0.85 : 0);
     })]));
   const pre = timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning, hf, depShow, edges});
+  const hasAnyHistory = (D.jobs?.length || 0) > 0 || (D.attempts?.length || 0) > 0 || (D.lanes?.length || 0) > 0;
+  const emptyText = !rows.length
+    ? (!hasAnyHistory && !(hostFilterOn && !shown.length) && !hideMsg ? t("member.page_tl_empty_none") : t("common.tl_empty_window"))
+    : "";
   const firstOccKey = [...usedOcc].find(k => k !== "__other__");
   const firstOccCol = !firstOccKey ? "var(--faint)"
     : firstOccKey.startsWith("__person__:") ? personColor(firstOccKey.slice("__person__:".length))
     : (EV.colors?.[firstOccKey] || "var(--faint)");
-  tlShow(box, rows, {markers: D.markers, more, under: (c, band) => depLines(c, band, edges), lw, pre, items: () => tlItems(gcolor([...used][0]), firstOccCol)});
+  tlShow(box, rows, {markers: D.markers, more, emptyText, under: (c, band) => depLines(c, band, edges), lw, pre, items: () => tlItems(gcolor([...used][0]), firstOccCol)});
   if (FMENU === "tlhost") placeOpenFilterMenu();
   const lg = document.getElementById("tllegend");
   if (lg) {
@@ -3353,11 +3357,9 @@ function refreshProjectTip() {
 function render() {
   const app = document.getElementById("app");
   chartIds.clear();
-  if (!D?.lanes.length) {
+  if (!D) {
     TL.box = null; TL.pb = null; TLH = {};
     DEPH.id = DEPH.ch = DEPH.pos = DEPH.edges = null;
-  }
-  if (!D) {
     sections.clear();
     if (KPI_OPEN) closeKpi();
     hideTip();
@@ -3365,13 +3367,16 @@ function render() {
     app.textContent = t("member.page_no_data");
     return;
   }
+  if (!D.lanes.length) {
+    DEPH.id = DEPH.ch = DEPH.pos = DEPH.edges = null;
+  }
   const lanes = D.lanes.length > 0, tables = MORPH_OK ? new Map() : null;
   patchSections(app, {
     ann: EMBED ? "" : announceBannerHtml(D.announcements, {snap: D, inProjectPage: true}),
     top: topline(),
     push: projectPushBanner(),
     kpi: chartSection("", kpis),
-    tl: lanes ? timelineCard() : "",
+    tl: timelineCard(),
     cols: D.groups.length || lanes ? `<div class="cols${colsStack() ? " stack" : ""}">${groupsCard()}${lanes ? chartSection("run", runningCard) : ""}</div>` : "",
     res: chartSection("res", resourcesCard),
     jobs: jobDetails(tables),
@@ -3380,7 +3385,7 @@ function render() {
   if (tables?.size) patchJobTables(document.getElementById("jdet-body"), tables);
   for (const id of Object.keys(CH)) if (!chartIds.has(id)) delete CH[id];
   if (KPI_OPEN) renderKpiModal(true);
-  if (lanes) drawTimeline();
+  drawTimeline();
   refreshProjectTip();
 }
 

@@ -169,7 +169,10 @@ svg rect.j { cursor: pointer; }
 #tlbox.dh .dl.on path.ar { fill: var(--accent); fill-opacity: 1; stroke: none; }
 #tlbox .jg { transition: opacity .12s; }
 #tlbox.dh .jg:not(.on) { opacity: .25; }
-#tlbox { touch-action: pan-y; cursor: grab; user-select: none; -webkit-user-select: none; }
+#tlbox { position: relative; touch-action: pan-y; cursor: grab; user-select: none; -webkit-user-select: none; }
+.tl-stage { position: relative; }
+.tl-empty { position: absolute; top: 14px; bottom: 18px; display: flex; align-items: center; justify-content: center; text-align: center; padding: 0 10px; pointer-events: none; line-height: 1.4; }
+.tl-empty-note { margin-top: 4px; text-align: center; pointer-events: none; }
 .ch { width: 100%; cursor: crosshair; }
 #tip { position: fixed; z-index: 50; pointer-events: none; background: var(--fg); color: var(--bg); border-radius: 6px; padding: 5px 8px;
        font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: min(460px, calc(100vw - 24px)); max-height: min(72vh, 520px); overflow-y: auto; overscroll-behavior: contain; display: none; }
@@ -306,6 +309,7 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
   .jsearch { flex: 1 1 160px; max-width: 100%; }
   .jsearch input { min-height: 30px; }
   .tlkey-b { display: inline-block; }
+  .tl-empty { font-size: 11px; padding: 0 6px; }
   .tlkey:not(.open) .tlkey-l { display: none; }
   .tlkey.open .tlkey-l { margin-top: 6px; }
   .jdet, .jdet > tbody { display: block; width: 100%; }

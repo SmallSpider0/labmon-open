@@ -636,7 +636,10 @@ body.mini .nav-tag { display: none; }
   .hpool-gh:hover { background: color-mix(in srgb, var(--accent) 8%, var(--soft)); }
   .hc:has(.hc-main[data-go]:hover) { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
 }
-#tlbox { touch-action: pan-y; cursor: grab; user-select: none; -webkit-user-select: none; margin-bottom: 4px; }
+#tlbox { position: relative; touch-action: pan-y; cursor: grab; user-select: none; -webkit-user-select: none; margin-bottom: 4px; }
+.tl-stage { position: relative; }
+.tl-empty { position: absolute; top: 14px; bottom: 18px; display: flex; align-items: center; justify-content: center; text-align: center; padding: 0 10px; pointer-events: none; line-height: 1.4; }
+.tl-empty-note { margin-top: 4px; text-align: center; pointer-events: none; }
 .tlkey { margin-bottom: 10px; }
 .tlkey-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
 .tlkey-row > .tlkey-l { flex: 1 1 auto; min-width: 0; }
@@ -3313,8 +3316,6 @@ body.more-open { overflow: hidden; }
 .colab-tl-scroll { position: relative; width: 100%; max-width: 100%; overflow: hidden; touch-action: pan-y; cursor: grab; user-select: none; -webkit-user-select: none; }
 .colab-tl-scroll:active { cursor: grabbing; }
 .colab-tl-svg { display: block; width: 100%; height: auto; }
-.colab-tl-empty { position: absolute; top: 18px; bottom: 22px; display: flex; align-items: center; justify-content: center; text-align: center; padding: 0 10px; pointer-events: none; line-height: 1.4; }
-.colab-tl-empty-note { margin-top: 4px; text-align: center; pointer-events: none; }
 .colab-tl-rbg { fill: transparent; }
 .colab-tl-rbg.alt { fill: var(--tl-alt); }
 .colab-tl-row-nm { font-size: 11px; font-weight: 600; fill: var(--fg); }
@@ -3761,7 +3762,7 @@ body.more-open { overflow: hidden; }
   .colab-hist-panel .ph-foot .ph-stat { white-space: normal; overflow: visible; text-overflow: clip; }
   .colab-pool-card .pool-bottom { min-width: 0; max-width: 100%; }
   .colab-tl-sec { padding: 8px 9px 7px; max-width: 100%; }
-  .colab-tl-empty { font-size: 11px; padding: 0 6px; }
+  .tl-empty { font-size: 11px; padding: 0 6px; }
   .colab-tl-leg { gap: 3px 9px; font-size: 10.5px; }
   .colab-tl-ops { font-size: 10px; }
   .colab-gpu-head { gap: 4px 6px; }

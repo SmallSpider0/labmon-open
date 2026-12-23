@@ -1281,4 +1281,74 @@ module.exports = function register(ctx) {
     ok(perf.nSticky === 1 && perf.msSticky < 400, `粘性 20k 顺序任务应为 1 道且近线性耗时：${JSON.stringify(perf)}`);
     ok(perf.nMid === 2 && perf.kFit === 0 && perf.kHit === 1, `粘性二分插空判定错误：${JSON.stringify(perf)}`);
   });
+  t("timeline", "#1653 tlClampViewRange / tlBindPanZoom 解耦不污染全局 TL，空态画布高度与总览空行回归", () => {
+    const C = ovCtx(clone(OV), RR, "#/");
+    run(C, "render(true);");
+    // 1) tlClampViewRange 钳制跨度、过去/未来边界与非法输入
+    const clamped = run(C, `({
+      bad: tlClampViewRange(NaN, 10, ${NOW}),
+      min: tlClampViewRange(${NOW - 60}, ${NOW + 60}, ${NOW}),
+      max: tlClampViewRange(${NOW - 100 * 86400}, ${NOW + 100 * 86400}, ${NOW}),
+      fut: tlClampViewRange(${NOW + 35 * 86400}, ${NOW + 36 * 86400}, ${NOW}),
+    })`);
+    ok(clamped.bad === null, "非有限输入应返回 null");
+    ok(clamped.min.span === run(C, "TL_MIN"), "过窄窗口应钳制到 TL_MIN");
+    ok(clamped.max.span === run(C, "TL_MAX"), "过宽窗口应钳制到 TL_MAX");
+    ok(clamped.fut.t1 <= NOW + run(C, "TL_MAX_FUTURE") + 1, "未来边界应钳制到 TL_MAX_FUTURE");
+
+    // 2) 独立 tlBindPanZoom 实例不得污染全局 TL.v / TL.d / TL.sw / TL.lk，并支持触屏纵滚让渡、位移后吞点击与缩放
+    const iso = run(C, `(() => {
+      TL.v = null; TL.d = null; TL.sw = false; TL.lk = null;
+      const L = {}, events = [];
+      let cur = {t0: ${NOW} - 3600, t1: ${NOW} + 3600}, stopped = false, dragSeen = null;
+      const box = {
+        getBoundingClientRect: () => ({left: 0, width: 800}),
+        setPointerCapture() {}, releasePointerCapture() {},
+      };
+      const root = {addEventListener(k, fn) { (L[k] ||= []).push(fn); }};
+      tlBindPanZoom(root, {
+        boxSelector: "[data-iso]",
+        ignoreDown: "a,button",
+        getCtx: () => ({geom: {L: 100, PW: 600, W: 800}, range: cur}),
+        onDragChange: d => { dragSeen = d; },
+        onView: (_c, next, mode) => { cur = next; events.push(mode); },
+      });
+      const tgt = {closest: s => s === "[data-iso]" ? box : null};
+      // 触屏纵滚让渡
+      L.pointerdown[0]({button: 0, pointerType: "touch", pointerId: 1, clientX: 300, clientY: 100, target: tgt});
+      L.pointermove[0]({pointerId: 1, clientX: 301, clientY: 112, target: tgt});
+      const yielded = dragSeen === null && events.length === 0;
+      // 鼠标拖拽平移 + 位移后吞点击
+      L.pointerdown[0]({button: 0, pointerType: "mouse", pointerId: 2, clientX: 300, clientY: 100, target: tgt, preventDefault() {}});
+      L.pointermove[0]({pointerId: 2, clientX: 360, clientY: 100, target: tgt});
+      L.pointerup[0]({pointerId: 2});
+      L.click[0]({target: tgt, stopPropagation() { stopped = true; }, preventDefault() {}});
+      // ⌘/Ctrl 滚轮锚点缩放与双击 0.5×
+      L.wheel[0]({ctrlKey: true, deltaY: -20, deltaX: 0, deltaMode: 0, clientX: 400, target: tgt, preventDefault() {}});
+      const spanAfterWheel = cur.t1 - cur.t0;
+      L.dblclick[0]({shiftKey: false, clientX: 400, target: tgt, preventDefault() {}});
+      const spanAfterDbl = cur.t1 - cur.t0;
+      return {
+        yielded, stopped, events,
+        t0Moved: cur.t0, spanAfterWheel, spanAfterDbl,
+        globalClean: TL.v === null && TL.d === null && TL.sw === false && TL.lk === null,
+      };
+    })()`);
+    ok(iso.yielded, "触屏纵滚应让渡不触发拖拽");
+    ok(iso.stopped, "拖拽位移后应吞掉紧随的 click");
+    ok(iso.globalClean, "独立 tlBindPanZoom 实例不得污染全局 TL 状态");
+    ok(iso.events.includes("drag") && iso.events.includes("wheel-zoom") && iso.events.includes("dblclick"), JSON.stringify(iso.events));
+    ok(iso.spanAfterWheel < 7200 && Math.abs(iso.spanAfterDbl - iso.spanAfterWheel * 0.5) < 1, JSON.stringify(iso));
+
+    // 3) 总览空行场景使用共享 .tl-empty 且高度 >= 100px（不再是 32px 扁条）
+    const E = ovCtx(clone(OV), RR, "#/");
+    run(E, 'TLH = {hs: [], showHost: true}; drawTimeline();');
+    const etl = el(E, "tlbox").innerHTML;
+    clean(etl, "#1653 总览空行时间线");
+    has(etl, 'class="tl-stage"', "总览空行应包 .tl-stage");
+    has(etl, 'class="tl-empty sm mut" data-tl-empty="1"', "总览空行应渲染共享空态提示");
+    has(etl, "当前窗口暂无记录，可拖动查看其他时段");
+    const hm = etl.match(/<svg[^>]*height="([\d.]+)"/);
+    ok(hm && Number(hm[1]) >= 100, `总览空行画布不应压成 32px 扁条：height=${hm && hm[1]}`);
+  });
 };

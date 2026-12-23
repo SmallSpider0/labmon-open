@@ -1749,6 +1749,7 @@
   "page_after_wait": "等 {list}",
   "page_gap_unknown": "原因未记录",
   "page_tl_title": "时间线",
+  "page_tl_empty_none": "暂无实验记录，可拖动查看其他时段",
   "page_tl_leg_run": "运行中（填色到现在，右端是预计结束）",
   "page_tl_leg_q": "排队（worker 推演的预计时间，同机各项目一起排）",
   "page_tl_leg_hold": "暂停等待",

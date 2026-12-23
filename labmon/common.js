@@ -1987,7 +1987,7 @@ function fit(s, px, mid = false) {
 // 拖动或缩放后视图仅在内存记成相对现在的偏移（TL.v = {a, b}：开始、结束减去现在，秒；不存本机，刷新/切页/后台久置回前台自动归位），宽度不变、随现在往右平移，现在线停在屏幕上原来的位置；
 // 点预设恢复按预设定视图，点“回到现在”回到近景视图
 const TL_WIN = {near: [null, null], day: [-6, 18], week: [-6 * 24, 24], all: [null, null]};
-const TL_MIN = 1800, TL_MAX = 60 * 86400, TL_AWAY_MS = 5 * 60 * 1000;
+const TL_MIN = 1800, TL_MAX = 60 * 86400, TL_MAX_FUTURE = 30 * 86400, TL_AWAY_MS = 5 * 60 * 1000, TL_EMPTY_H = 72;
 // 每页调一次 tlInit：get、set 读写本机存的预设（tl；刷新时清理旧 tlv 并把 all 复位回 near），now() 是页面上的“现在”，all() 给「全部」要包住的 [最早, 最晚]（经 tlSpan 算），
 // near() 给近景定宽用的任务 [[开始, 结束, 在跑或推演里排队], …]（经 tlFit 算），draw() 重画
 // key：窄屏上图例点开了没有；fw：近景上一次取的宽度档（滞回用，不存本机）；lk/lkt/last/cur：拖动与滚轮缩放平移时的布局锁（#143）；
@@ -2123,11 +2123,26 @@ function tlRange() {
   const t0 = Math.max(now - TL_MAX + 86400, Math.min(now - 1800, s ?? now)), t1 = Math.max(now + 1800, e ?? now), p = (t1 - t0) * .02;
   return {t0: t0 - p, t1: t1 + p};
 }
+/** 钳制时间线视口到允许的跨度与相对「现在」的边界（与全局 TL 解耦，供 tlView 与 Colab 池时间线共用）。
+ * @param {number} t0
+ * @param {number} t1
+ * @param {number} now
+ * @param {{minSpan?: number, maxSpan?: number, maxPast?: number, maxFuture?: number}} [opts]
+ * @returns {{t0: number, t1: number, a: number, b: number, span: number} | null}
+ */
+function tlClampViewRange(t0, t1, now, opts = {}) {
+  if (!Number.isFinite(t0) || !Number.isFinite(t1) || !Number.isFinite(now)) return null;
+  const minSpan = opts.minSpan ?? TL_MIN, maxSpan = opts.maxSpan ?? TL_MAX;
+  const maxPast = opts.maxPast ?? TL_MAX, maxFuture = opts.maxFuture ?? TL_MAX_FUTURE;
+  const span = Math.min(maxSpan, Math.max(minSpan, t1 - t0));
+  let start = t0 + (t1 - t0 - span) / 2;
+  start = Math.min(now + maxFuture - span, Math.max(now - maxPast, start));
+  return {t0: start, t1: start + span, a: start - now, b: start + span - now, span};
+}
 function tlView(r) {
-  const now = TL.cfg.now();
-  let span = Math.min(TL_MAX, Math.max(TL_MIN, r.t1 - r.t0)), t0 = r.t0 + (r.t1 - r.t0 - span) / 2;
-  t0 = Math.min(now + 30 * 86400 - span, Math.max(now - TL_MAX, t0));     // 往前最多 60 天、往后 30 天
-  TL.v = {a: t0 - now, b: t0 + span - now};
+  const v = tlClampViewRange(r.t0, r.t1, TL.cfg.now());
+  if (!v) return;
+  TL.v = {a: v.a, b: v.b};
   tlReq(false);                                                         // 每帧最多处理一次，拖着、滚着时也是真实内容（#650，见 tlTick）
 }
 // 拖动、滚轮平移缩放、窗口缩放期间（#650）：每帧照新窗口画，只画视口里看得见的行（上下各多 TL_BAND 像素），其余行留着、停下（松手、滚轮停了 250ms，
@@ -2174,60 +2189,175 @@ function tlTicks(t0, t1, n) {
 }
 // 拖着时盖一层透明的罩子显示抓手光标（#650）：以前给 #tlbox 加类、让里面每个元素都换光标，上万个节点时一开一关各要重算一遍样式（7 天视图约 25ms）
 function tlCover(on) {
+  if (typeof document === "undefined") return;
   if (!on) { TL.cv?.remove?.(); return; }
-  if (!TL.cv) { TL.cv = document.createElement("div"); TL.cv.style.cssText = "position:fixed;inset:0;z-index:2147483647;cursor:grabbing;user-select:none;-webkit-user-select:none"; }
-  document.body.appendChild(TL.cv);
+  if (!TL.cv) {
+    const cv = document.createElement?.("div");
+    if (!cv) return;
+    cv.style.cssText = "position:fixed;inset:0;z-index:2147483647;cursor:grabbing;user-select:none;-webkit-user-select:none";
+    TL.cv = cv;
+  }
+  document.body?.appendChild?.(TL.cv);
+}
+/** 通用时间线指针拖拽平移、触控板横滑、⌘/Ctrl 滚轮锚点缩放与双击缩放绑定（与全局 TL 解耦，支持容器直绑或 document 委托）。
+ * @param {any} root
+ * @param {{
+ *   boxSelector?: string,
+ *   ignoreDown?: string,
+ *   ignoreDbl?: string,
+ *   touchVerticalYield?: boolean,
+ *   resetSwOnDown?: boolean,
+ *   getCtx: (box: any, target?: any) => {id?: string, geom: {L: number, PW: number, W: number}, range: {t0: number, t1: number, now?: number}, scale?: number} | null,
+ *   timeAt?: (box: any, ctx: any, clientX: number) => number,
+ *   onMoveStart?: (ctx: any, box: any) => void,
+ *   onView: (ctx: any, next: {t0: number, t1: number}, mode: "drag" | "wheel-zoom" | "wheel-pan" | "dblclick") => void,
+ *   onEnd?: (ctx: any, moved: boolean) => void,
+ *   onDragChange?: (dr: any) => void,
+ *   onSwChange?: (sw: boolean) => void,
+ * }} adapter
+ */
+function tlBindPanZoom(root, adapter) {
+  if (!root?.addEventListener) return {cancel() {}, getDrag: () => null};
+  let drag = null, sw = false, swT = 0;
+  const setSw = v => { sw = !!v; adapter.onSwChange?.(sw); };
+  const setDrag = v => { drag = v; adapter.onDragChange?.(v); };
+  const resolveBox = target => adapter.boxSelector ? target?.closest?.(adapter.boxSelector) || null : root;
+  const anchorTime = (box, ctx, clientX) => {
+    if (adapter.timeAt) return adapter.timeAt(box, ctx, clientX);
+    const {geom, range} = ctx, span = range.t1 - range.t0;
+    const rect = box.getBoundingClientRect?.() || {left: 0, width: geom.W};
+    const scale = ctx.scale ?? (rect.width > 0 ? geom.W / rect.width : 1);
+    return range.t0 + (((clientX - (rect.left || 0)) * scale - geom.L) / Math.max(1, geom.PW)) * span;
+  };
+  const cancel = () => {
+    const dr = drag;
+    if (!dr) return;
+    tlCover(false);
+    if (dr.moved) { try { dr.box?.releasePointerCapture?.(dr.pointerId); } catch (e) {} }
+    setDrag(null);
+  };
+  // 委托模式下 pointermove/up/cancel 挂在 root（如 document）上，容器直绑时挂在 box 上
+  root.addEventListener("pointerdown", e => {
+    if (adapter.resetSwOnDown) setSw(false);
+    if (e.button) return;
+    const target = /** @type {any} */ (e.target);
+    const box = resolveBox(target);
+    if (!box) return;
+    if (adapter.ignoreDown && target?.closest?.(adapter.ignoreDown)) return;
+    const ctx = adapter.getCtx(box, target);
+    if (!ctx || !(ctx.geom?.PW > 0)) return;
+    const ptype = e.pointerType || "mouse";
+    if (ptype === "mouse") e.preventDefault?.();   // 阻止鼠标拖动产生下方文本选区；不拦触屏以保留 touch-action: pan-y 纵向滚动
+    setDrag({box, ctx, pointerId: e.pointerId ?? null, x: e.clientX, y: e.clientY ?? 0, range: ctx.range, moved: false, pointerType: ptype});
+  });
+  root.addEventListener("pointermove", e => {
+    const dr = drag;
+    if (!dr) return;
+    if (dr.pointerId != null && e?.pointerId != null && dr.pointerId !== e.pointerId) return;
+    const dx = e.clientX - dr.x, dy = (e.clientY ?? 0) - dr.y;
+    if (!dr.moved) {
+      if (adapter.touchVerticalYield !== false && dr.pointerType !== "mouse" && Math.abs(dy) > Math.abs(dx) && Math.abs(dy) >= 6) {
+        cancel();
+        return;
+      }
+      if (Math.abs(dx) < 4) return;
+      dr.moved = true;
+      adapter.onDragChange?.(dr);
+      try { dr.box.setPointerCapture?.(e.pointerId); } catch (err) {}
+      tlCover(true);
+      if (typeof hideTip === "function") hideTip();
+      adapter.onMoveStart?.(dr.ctx, dr.box);
+    }
+    const k = (dr.range.t1 - dr.range.t0) / Math.max(1, dr.ctx.geom.PW);
+    adapter.onView(dr.ctx, {t0: dr.range.t0 - dx * k, t1: dr.range.t1 - dx * k}, "drag");
+  });
+  const up = e => {
+    const dr = drag;
+    if (!dr) return;
+    if (dr.pointerId != null && e?.pointerId != null && dr.pointerId !== e.pointerId) return;
+    const moved = !!dr.moved, ctx = dr.ctx;
+    if (moved) {
+      setSw(true);
+      clearTimeout(swT);
+      swT = setTimeout(() => setSw(false), 0);
+    }
+    cancel();
+    adapter.onEnd?.(ctx, moved);
+  };
+  root.addEventListener("pointerup", up);
+  root.addEventListener("pointercancel", up);
+  root.addEventListener("click", e => {
+    if (!sw) return;
+    if (adapter.boxSelector && !resolveBox(e.target)) return;
+    e.stopPropagation?.();
+    e.preventDefault?.();
+    setSw(false);
+  }, true);
+  root.addEventListener("wheel", e => {
+    const box = resolveBox(e.target);
+    if (!box) return;
+    const ctx = adapter.getCtx(box, e.target);
+    if (!ctx || !(ctx.geom?.PW > 0)) return;
+    const {range, geom} = ctx, span = range.t1 - range.t0;
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault?.();
+      const ta = anchorTime(box, ctx, e.clientX);
+      const f = Math.exp(Math.max(-1, Math.min(1, e.deltaY * (e.deltaMode ? 0.05 : 0.01))));
+      adapter.onView(ctx, {t0: ta - (ta - range.t0) * f, t1: ta + (range.t1 - ta) * f}, "wheel-zoom");
+    } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+      e.preventDefault?.();
+      const dt = e.deltaX * (span / Math.max(1, geom.PW)) * (e.deltaMode ? 16 : 1);
+      adapter.onView(ctx, {t0: range.t0 + dt, t1: range.t1 + dt}, "wheel-pan");
+    }
+  }, {passive: false});
+  root.addEventListener("dblclick", e => {
+    const target = /** @type {any} */ (e.target);
+    const box = resolveBox(target);
+    if (!box) return;
+    if (adapter.ignoreDbl && target?.closest?.(adapter.ignoreDbl)) return;
+    const ctx = adapter.getCtx(box, target);
+    if (!ctx || !(ctx.geom?.PW > 0)) return;
+    e.preventDefault?.();
+    const ta = anchorTime(box, ctx, e.clientX), f = e.shiftKey ? 2 : 0.5, {range} = ctx;
+    adapter.onView(ctx, {t0: ta - (ta - range.t0) * f, t1: ta + (range.t1 - ta) * f}, "dblclick");
+  });
+  return {cancel, getDrag: () => drag};
 }
 // 拖动平移、⌘/Ctrl＋滚轮或双指捏合缩放、横向滚动平移、双击放大（Shift 缩小）；box 本身不随重画替换，只绑一次
 function tlBind(box) {
   if (box._tl) return;
   box._tl = 1;
-  const tAt = cx => tlAt(box, cx);
-  box.addEventListener("pointerdown", e => {
-    if (e.button || !TL.g || e.target.closest("[data-tlall],[data-tz]")) return;
-    if (e.pointerType === "mouse") e.preventDefault();   // 阻止鼠标拖动产生下方文本选区；不拦触屏以保留 touch-action: pan-y 纵向滚动
-    TL.d = {x: e.clientX, r: tlRange(), moved: false};
+  tlBindPanZoom(box, {
+    ignoreDown: "[data-tlall],[data-tz]",
+    ignoreDbl: "rect.j,[data-tlall],[data-tz]",
+    getCtx: el => TL.g ? {geom: TL.g, range: tlRange(), scale: 1} : null,
+    timeAt: (el, _ctx, cx) => tlAt(el, cx),
+    onDragChange: dr => { TL.d = dr ? {x: dr.x, r: dr.range, moved: dr.moved} : null; },
+    onSwChange: sw => { TL.sw = sw; },
+    onMoveStart: () => { tlLock(); },
+    onView: (_ctx, next, mode) => {
+      if (mode === "wheel-zoom" || mode === "wheel-pan") { tlLock(); TL.wh = 1; tlView(next); tlUnlock(250); }
+      else tlView(next);
+    },
+    onEnd: (_ctx, moved) => { if (moved) tlUnlock(0); },
   });
-  box.addEventListener("pointermove", e => {
-    if (!TL.d) return;
-    const dx = e.clientX - TL.d.x;
-    if (!TL.d.moved) {
-      if (Math.abs(dx) < 4) return;
-      TL.d.moved = true; box.setPointerCapture(e.pointerId); tlCover(true); hideTip(); tlLock();
-    }
-    const k = (TL.d.r.t1 - TL.d.r.t0) / TL.g.PW;
-    tlView({t0: TL.d.r.t0 - dx * k, t1: TL.d.r.t1 - dx * k});
-  });
-  const up = () => {
-    const moved = !!TL.d?.moved;
-    if (moved) { TL.sw = true; setTimeout(() => { TL.sw = false; }, 0); }
-    TL.d = null; tlCover(false);
-    if (moved) tlUnlock(0);
-  };
-  box.addEventListener("pointerup", up);
-  box.addEventListener("pointercancel", up);
-  box.addEventListener("click", e => { if (TL.sw) { e.stopPropagation(); e.preventDefault(); TL.sw = false; } }, true);
-  box.addEventListener("wheel", e => {
-    if (!TL.g) return;
-    const r = tlRange(), span = r.t1 - r.t0;
-    if (e.ctrlKey || e.metaKey) {
-      e.preventDefault();
-      tlLock(); TL.wh = 1;
-      tlZoom(Math.exp(Math.max(-1, Math.min(1, e.deltaY * (e.deltaMode ? 0.05 : 0.01)))), tAt(e.clientX));
-      tlUnlock(250);
-    } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-      e.preventDefault();
-      tlLock(); TL.wh = 1;
-      const k = span / TL.g.PW * (e.deltaMode ? 16 : 1);
-      tlView({t0: r.t0 + e.deltaX * k, t1: r.t1 + e.deltaX * k});
-      tlUnlock(250);
-    }
-  }, {passive: false});
-  box.addEventListener("dblclick", e => {
-    if (!TL.g || e.target.closest("rect.j,[data-tlall],[data-tz]")) return;
-    e.preventDefault();
-    tlZoom(e.shiftKey ? 2 : 0.5, tAt(e.clientX));
-  });
+}
+/** 生成时间线空态画布居中提示 HTML（项目页、总览与 Colab 池共用唯一实现）。
+ * @param {string} text
+ * @param {number} L
+ * @param {number} R
+ * @param {number} W
+ * @param {{cls?: string, attrs?: string, top?: number, bottom?: number}} [opts]
+ */
+function tlEmptyOverlayHtml(text, L, R, W, opts = {}) {
+  if (!text) return "";
+  const w = Math.max(1, W || 1);
+  const cls = ["tl-empty", "sm", "mut", opts.cls].filter(Boolean).join(" ");
+  const sty = [`left:${(L / w * 100).toFixed(1)}%`, `right:${(R / w * 100).toFixed(1)}%`];
+  if (opts.top != null) sty.push(`top:${opts.top}px`);
+  if (opts.bottom != null) sty.push(`bottom:${opts.bottom}px`);
+  const extra = opts.attrs ? " " + opts.attrs : "";
+  return `<div class="${cls}"${extra} style="${sty.join(";")}">${esc(text)}</div>`;
 }
 const TL_DEFS = `<defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
   <line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-width="2.2" stroke-opacity=".55"/></pattern>
@@ -2259,7 +2389,8 @@ function tlSvg(box, rows, o = {}) {
   const k = o.ov || 0, bt0 = t0 - k * (t1 - t0), bt1 = t1 + k * (t1 - t0), xl = X(bt0), xr = X(bt1);
   const cb = !k ? c : {...c, t0: bt0, t1: bt1, L: xl, PW: xr - xl, W: xr + R, cl: t => Math.max(xl, Math.min(xr, X(t))), win: (a, b) => a != null && b != null && b > bt0 && a < bt1};
   const rowGap = (r, i) => !i ? 0 : r.sep ? (o.sepGap ?? 4) : (r.gap ?? 2);
-  const bodyH = rows.reduce((acc, r, i) => acc + rowGap(r, i) + r.h, 0);
+  const emptyH = !rows.length && (o.emptyText || o.emptyH) ? (o.emptyH ?? TL_EMPTY_H) : 0;
+  const bodyH = rows.length ? rows.reduce((acc, r, i) => acc + rowGap(r, i) + r.h, 0) : emptyH;
   const dual = 14 + bodyH + 18 > 400;                     // 高时间线（H > 400）顶部也渲染一行时间刻度，与底部共用 tlTicks
   const top = dual ? 28 : 14, H = top + bodyH + 18, tk = tlTicks(bt0, bt1, Math.min(10, PW / 64) * (1 + 2 * k));
   // 各行的纵向位置与结构签名：不用画行就定得下
@@ -2295,7 +2426,7 @@ function tlSvg(box, rows, o = {}) {
   // 绘图区裁剪：tlclip 是绘图区；刻度字左右各放宽 24（贴边的字不切半）
   const cp = `<clipPath id="tlclip"><rect x="${L}" y="0" width="${PW}" height="${H}"/></clipPath><clipPath id="tlclipw"><rect x="${L - 24}" y="0" width="${PW + 48}" height="${H}"/></clipPath>`;
   const parts = [["cp", cp], ["ax", ax], ["al", al], ["un", un], ...rs.map((s, i) => ["r" + i, s]), ...ls.map((s, i) => ["l" + i, s]), ["mk", mk], ["ms", mo]];
-  if (o.out) Object.assign(o.out, {sig, W, H, parts, part});
+  if (o.out) Object.assign(o.out, {sig, W, H, L, R, parts, part});
   if (part) return null;
   const P = (k, s) => `<g data-tp="${k}">${s}</g>`, pan = (s, cl = "tlclip") => `<g clip-path="url(#${cl})"><g class="tl-pan">${s}</g></g>`;
   // 骨架：分隔线与组底色横向铺满（100%），窗口变宽变窄不用重画；一组（同一台主机）或一段不分组的行（到下一条分隔线为止）：先各行行名，再一个裁到绘图区的平移层放各行的 draw
@@ -2326,16 +2457,19 @@ function tlSvg(box, rows, o = {}) {
 function tlShow(box, rows, o = {}) {
   TL.box = box;
   const busy = tlBusy(), seen = new Set(busy && TL.seen || []), more = o.more || "", out = {}, B = tlBuf(), range = {t0: B.t0, t1: B.t1}, span = B.t1 - B.t0, ov = B.k;
-  const ok = !!box._tle && box._tlm === more;
   const html = tlSvg(box, rows, {markers: o.markers, seen, under: o.under, lw: o.lw, sepGap: o.sepGap, grpBar: o.grpBar, range, ov,
-    band: busy ? tlBand(box) : null, prev: ok ? box._tls : null, out});
+    emptyText: o.emptyText, emptyH: o.emptyH, band: busy ? tlBand(box) : null, prev: null, out});
+  const emptyHtml = !rows.length && o.emptyText ? tlEmptyOverlayHtml(o.emptyText, out.L, out.R, out.W, {attrs: 'data-tl-empty="1"'}) : "";
+  const tail = emptyHtml + more;
+  const ok = !!box._tle && box._tlm === tail;
+  const bodyHtml = emptyHtml ? `<div class="tl-stage">${html}${emptyHtml}</div>` : html;
   if (ok && box._tls === out.sig) {
     if (box._tlW !== out.W) { const sv = box._tle.get(""); sv.setAttribute("viewBox", `0 0 ${out.W} ${out.H}`); sv.setAttribute("width", out.W); box._tlW = out.W; }
     for (const [k, s] of out.parts) if (s != null && box._tlp.get(k) !== s) { box._tle.get(k).innerHTML = s; box._tlp.set(k, s); }
-  } else if (box._tlh !== html + more) {          // 图没变（开关抽屉、点浮窗）就不动它（#602）；box 换了新的（换页、整块重画）照画
+  } else if (box._tlh !== bodyHtml + more) {          // 图没变（开关抽屉、点浮窗）就不动它（#602）；box 换了新的（换页、整块重画）照画
     // 行增减或图下注记变化时也保留 SVG 根，重建内部骨架后重新索引各块。
     const root = box._tle?.get("");
-    if (root && root.parentNode === box && MORPH_OK && html) {
+    if (root && root.parentNode === box && !emptyHtml && MORPH_OK && html) {
       const t = document.createElement("template");
       t.innerHTML = html + more;
       const next = t.content.firstElementChild;
@@ -2354,13 +2488,13 @@ function tlShow(box, rows, o = {}) {
         next.remove();
         while (root.nextSibling) root.nextSibling.remove();
         box.appendChild(t.content);
-      } else box.innerHTML = html + more;
-    } else box.innerHTML = html + more;
+      } else box.innerHTML = bodyHtml + more;
+    } else box.innerHTML = bodyHtml + more;
     const sv = box.querySelector?.("svg"), els = [...(box.querySelectorAll?.("[data-tp]") || [])];
-    box._tls = out.sig; box._tlm = more; box._tlW = out.W; box._tlp = new Map(out.parts);
+    box._tls = out.sig; box._tlm = tail; box._tlW = out.W; box._tlp = new Map(out.parts);
     box._tle = sv && els.length === out.parts.length ? new Map([["", sv], ...els.map(e => /** @type {[string, Element]} */ ([e.dataset.tp, e]))]) : null;
     box._tlpan = box._tle ? [...box.querySelectorAll(".tl-pan")] : null;
-    box._tlh = box._tle ? null : html + more;     // 找得到各块时以后逐块比，不再留整串
+    box._tlh = box._tle ? null : bodyHtml + more;     // 找得到各块时以后逐块比，不再留整串
     TL.dx = 0;
   }
   tlPan(box, 0);                                   // 新画的按这次的窗口，平移归零
