@@ -10,8 +10,8 @@
 - **职责分工**：合作开发者负责把 PR 做到 **CI 全绿 + Codex 审查意见全部清盘**；**Approve、squash 合并与部署到看板服务统一由维护者处理**。
 - **明确不做的事**：不直推 `main`、不自行执行 `gh pr merge`、不运行 `tools/issue_watch.py` 或 `tools/deploy.py`、不连接或操作任何真实实验室服务器与生产看板。
 - **触发 CI 与 Codex 审查**：
-  - **维护者与受邀协作者（`OWNER` / `MEMBER` / `COLLABORATOR`，含同仓与 Fork PR）**：统一采用同一套自动请审，不再常规手动评论 `@codex review`。推分支开 PR 后，先用 `gh pr view <N> --json mergeable,mergeStateStatus` 确认无冲突（有冲突时 CI 不会触发，须先变基到最新 `origin/main`）。**半成品建议先开 Draft PR**；非 Draft PR 开启或推新提交后，CI 与请审并行触发，仓库工作流（[`.github/workflows/codex-auto-review.yml`](.github/workflows/codex-auto-review.yml)）会自动以维护者身份发单行 `@codex review` 触发首审（不消耗合作者个人 Codex 额度），后续推送新提交或 force-push 也会自动复审。
-  - **无写权限（外部 Fork PR）**：首次 PR 的 GitHub Actions CI 可能需维护者点击批准运行；出于公开仓库额度保护，不会自动触发 Codex 审查，CI 全绿后由维护者在 PR 下手动评论 `@codex review` 触发（可在 PR 留言提醒维护者）。
+  - **维护者与受邀协作者（`OWNER` / `MEMBER` / `COLLABORATOR`，同仓 PR）**：统一采用同一套自动请审，不再常规手动评论 `@codex review`。推分支开 PR 后，先用 `gh pr view <N> --json mergeable,mergeStateStatus` 确认无冲突（有冲突时 CI 不会触发，须先变基到最新 `origin/main`）。**半成品建议先开 Draft PR**；非 Draft 同仓 PR 开启或推新提交后，CI 与请审并行触发，仓库工作流（[`.github/workflows/codex-auto-review.yml`](.github/workflows/codex-auto-review.yml)）会自动以维护者身份发单行 `@codex review` 触发首审（不消耗合作者个人 Codex 额度），后续推送新提交或 force-push 也会自动复审。
+  - **外部或 Fork PR**：出于 `pull_request` Secret 隔离与公开仓库额度保护，Fork PR 不会注入 `CODEX_REVIEW_PAT`、不会自动触发 Codex 审查；首次外部 PR 的 GitHub Actions CI 可能需维护者点击批准运行，CI 全绿后由维护者在 PR 下手动评论 `@codex review` 触发（可在 PR 留言提醒维护者）。
 - **PR 模板填写**：[`.github/pull_request_template.md`](.github/pull_request_template.md) 兼容维护者内部流程；标有“维护者填写 / 外部合作者可略”的项（急修提交、部署批、向总控复盘）可直接留空或写“略”，小改动或纯文档 PR 的影响清单只需展开涉及的维度，其余合并写“其余维度无关”。
 - **设计前先参考成熟项目**：涉及新功能、核心机制/架构演进、调度/推演算法、异构算力/存储、权限协作或重要交互改动，动手前先按 [`docs/interactions.md`「先参考现有成熟项目设计」](docs/interactions.md#先参考现有成熟项目设计)调研成熟开源项目与业界实践，在 Issue 或 PR 说明“查了哪些、借鉴什么、不照搬什么及理由”，既不闭门造车也不引入重型依赖。
 

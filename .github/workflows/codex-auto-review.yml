@@ -1,12 +1,12 @@
-# 协作者 PR 与 checks CI 并行自动以维护者身份触发 Codex 主审（Issue #885）。
+# 协作者同仓 PR 与 checks CI 并行自动以维护者身份触发 Codex 主审（Issue #885 / #1709）。
 # 安全原则：
-# 1. pull_request_target 使用受信任的工作流，仅稀疏检出默认分支上的只读判定脚本，绝不检出 PR head 代码（免疫 fork 供应链风险）。
+# 1. 使用 pull_request 事件触发，避免公开仓默认拦截；仅放行同仓协作者 PR，并只稀疏检出默认分支上的只读判定脚本，绝不检出 PR head 代码。
 # 2. 读写分离：顶层只授予只读权限，只读查询全用默认 GITHUB_TOKEN；仅确认触发时才在独立步骤注入最小权限 CODEX_REVIEW_PAT 发单行评论。
-# 3. 外部 fork 仓库未配置 CODEX_REVIEW_PAT 时静默跳过（退出码 0），不报红。
+# 3. fork PR 不注入 Secret（且在任务条件拦截），外部 fork 仓库未配置 CODEX_REVIEW_PAT 时静默跳过（退出码 0），不报红。
 name: codex-auto-review
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
@@ -24,6 +24,7 @@ jobs:
   auto-review:
     if: >-
       github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
       (github.event.pull_request.author_association == 'OWNER' ||
       github.event.pull_request.author_association == 'MEMBER' ||
       github.event.pull_request.author_association == 'COLLABORATOR')
