@@ -622,11 +622,28 @@ export interface ColabLiveMetrics {
   readonly mem_total?: number | null;
 }
 
+export interface ColabManualSessionItem {
+  readonly source?: "cli" | "web" | string;
+  readonly name?: string;
+  readonly session_name?: string;
+  readonly endpoint?: string;
+  readonly adoptable?: boolean;
+  readonly accel?: string;
+  readonly high_mem?: boolean;
+  readonly status?: string;
+  readonly host_id?: string | null;
+  readonly instance_id?: string | null;
+  readonly [key: string]: unknown;
+}
+
 export interface ColabWarmCardItem {
   readonly host_id?: string | null;
   readonly instance_id?: string | null;
   readonly metrics?: ColabLiveMetrics | null;
   readonly session_name?: string | null;
+  readonly adopted?: boolean;
+  readonly attach_by?: "name" | "endpoint" | string;
+  readonly endpoint?: string | null;
   readonly accel?: string;
   readonly high_mem?: boolean;
   readonly state?: string;
@@ -772,6 +789,7 @@ export interface ColabPoolItem {
   provider_info?: ColabPoolProviderInfo | null;
   warm_cards_count?: number;
   warm_cards?: readonly ColabWarmCardItem[];
+  manual_sessions?: readonly ColabManualSessionItem[];
   adoptable_sessions_count?: number;
   adoptable_sessions?: readonly Readonly<Record<string, unknown>>[];
   manual_online?: readonly Readonly<{host_id?: string; metrics?: ColabLiveMetrics | null; [key: string]: unknown}>[];
