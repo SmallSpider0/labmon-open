@@ -590,10 +590,7 @@ def _rel_cache_name(key: str, root: Path) -> str:
         return p.name or key
 
 
-def _packed_bytes(entry: object) -> int:
-    if not isinstance(entry, tuple) or len(entry) < 2:
-        return 0
-    packed = entry[1]
+def _packed_bytes(packed: object) -> int:
     if not isinstance(packed, tuple) or len(packed) < 2:
         return 0
     raw, gz = packed[0], packed[1]
@@ -669,7 +666,7 @@ def _diag_caches(root: Path) -> dict:
         with SV._RESP_CACHE_LOCK:
             snaps = {alias: list(getattr(SV, attr, {}).values()) for alias, attr in serve_names}
         for alias, vals in snaps.items():
-            b = sum(_packed_bytes(v) for v in vals)
+            b = sum(_packed_bytes(value[0] if alias == "proj_snap" else value) for _, value in vals)
             serve_info[alias] = {"count": len(vals), "bytes": b}
             serve_total += b
     except Exception:  # noqa: BLE001

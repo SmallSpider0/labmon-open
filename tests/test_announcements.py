@@ -5,7 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest import mock
 
-from labmon import __main__ as cli, announcements as an, config, lease, maint, overview, serve, state, users, util
+from labmon import __main__ as cli, announcements as an, config, lease, maint, overview, projects, serve, state, users, util
 from tests import fixtures
 from tests.sizes import SmallTest
 
@@ -203,7 +203,8 @@ class AnnouncementsTest(SmallTest):
             self.assertIn("预告", send.call_args.args[0][0])
 
     def test_project_page_and_host_pause(self):
-        proj = SimpleNamespace(out=state.state_root() / "demo")
+        projects.put_config("demo", 'id = "demo"\ntitle = "示例"\n', owner="alice")
+        proj = serve.Project("demo")
         state.save_json(proj.out / "snapshot.json", {"hosts": []})
         fixtures.touch_changed(config.hosts_file(), '[[hosts]]\nid="solo"\nssh="demo@192.0.2.1"\n'
                                'share_host=true\nstandalone=true\nusers=["alice"]\n')

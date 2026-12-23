@@ -5216,7 +5216,7 @@ def fill_raw(html: str, slot: str, raw_json: str) -> str:
 
 def fill(html: str, slot: str, data: Any, *, compact: bool = False) -> str:
     """把页面里的 /*__<slot>__*/null 换成数据（第一处）：数据里的 < 一律写成 \\u003c，任务名、日志里的 </script>、<!-- 都不能让浏览器提前结束脚本。
-    DATA 在渲染时填（render_page，HTTP 拆分模式传 compact=True 省去冗余空格）；ME（看板账号，#160）由看板服务发页面时按请求填（serve.Handler._page）。"""
+    DATA 在渲染时填（render_page，HTTP 拆分模式传 compact=True 省去冗余空格）；ME（看板账号，#160）由看板服务发页面时按请求填（serve.Handler._me_packed）。"""
     dump = json.dumps(data, ensure_ascii=False, separators=(",", ":")) if compact else json.dumps(data, ensure_ascii=False)
     return fill_raw(html, slot, dump)
 
@@ -5336,6 +5336,51 @@ def render(snap: dict, out_dir: Path) -> Path:
 
 def _esc(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _project_hash(data: object) -> str:
+    return PJ.ver_of(json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+
+
+def _project_parts(snap: dict) -> dict[str, dict]:
+    """每个字段只进入一个分区。新增展示字段默认归摘要，公告和权限在合成总版本时加入。"""
+    parts: dict[str, dict] = {"jobs": {}, "timeline": {}, "resources": {}, "summary": {}}
+    for key, value in snap.items():
+        if key in ("generated", "content_rev", "revisions", "announcements", "announcements_all"):
+            continue
+        # 连续采集区间的右端点及从未跑过任务时的空闲起点都随心跳前进。
+        if key == "spans" and value:
+            value = [*value[:-1], value[-1][:1]]
+        elif key == "no_work_since" and value and snap.get("spans") and round(value) == snap["spans"][-1][1]:
+            value = True
+        if key in ("jobs", "lanes", "groups"):
+            parts["jobs"][key] = value
+        elif key in ("history", "history_step", "util_hourly", "cpu_hourly"):
+            parts["resources"][key] = value
+        elif key in ("attempts", "markers", "spans", "events"):
+            parts["timeline"][key] = value
+        else:
+            parts["summary"][key] = value
+    return parts
+
+
+def project_revisions(snap: dict, *, base: dict | None = None, scope: tuple = ()) -> None:
+    """为待发布快照或独立的查看者投影写版本。只重算内容变化的分区，任务大列表只哈希一次。"""
+    parts = _project_parts(snap)
+    previous = _project_parts(base) if base else {}
+    old = (base or {}).get("revisions") or {}
+
+    def section(name: str, jobs: str | None = None) -> str:
+        if (isinstance(old, dict) and isinstance(old.get(name), str) and
+                (jobs is None or jobs == old.get("jobs")) and parts[name] == previous.get(name)):
+            return old[name]
+        return _project_hash((jobs, parts[name]))
+
+    jobs = section("jobs")
+    rev = {"jobs": jobs, "summary": section("summary", jobs), "timeline": section("timeline", jobs),
+           "resources": section("resources")}
+    snap["revisions"] = rev
+    snap["content_rev"] = _project_hash((rev, scope, snap.get("announcements"), snap.get("announcements_all")))
 
 
 def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, write_html: bool = True) -> dict:
@@ -5462,6 +5507,7 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
             return True
 
         snap["alerts"] = [a for a in snap["alerts"] if _keep_offline(a)]
+    project_revisions(snap)
     WT.publish_snapshot(out_dir, snap)
     if write_html:
         render(snap, out_dir)

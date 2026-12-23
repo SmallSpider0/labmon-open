@@ -2109,7 +2109,7 @@ class DiagTest(MediumTest):
                     packed_small = SV._pack_response(b'{"a":1}')
                     packed_big = SV._pack_response(b'{"x":"' + b"z" * 2048 + b'"}')
                     SV._ver_cache_put(SV._OVERVIEW_CACHE, ("k",), (1,), packed_big, 4)
-                    SV._lru_put(SV._PROJ_SNAP_CACHE, str(snap_path), ((1, 1, 1), packed_small, "t", ()), 4)
+                    SV._ver_cache_put(SV._PROJ_SNAP_CACHE, (str(snap_path),), (1,), (packed_small, "t"), 4)
 
                     c = LD._diag_caches(root)
                     self.assertEqual(c["rows"]["count"], 1)

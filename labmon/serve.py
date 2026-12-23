@@ -215,8 +215,8 @@ _DISK_DETAIL_CACHE_MAX = 16
 _Packed = tuple[bytes | None, bytes | None, str, str | None]
 # 全部响应缓存均按稳定逻辑键存储 (ver_sig, packed)，易变文件签名放进 ver_sig 原地覆写，杜绝过期快照堆积（#530）
 _OVERVIEW_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
-# path -> (file_sig, packed, snap_title, hosts_tuple)
-_PROJ_SNAP_CACHE: OrderedDict[str, tuple[tuple[Any, ...], _Packed, str | None, tuple[str, ...]]] = OrderedDict()
+# 项目页标题与打包后的 JSON 同代，拼页时无需再次读盘。
+_PROJ_SNAP_CACHE: OrderedDict[tuple, tuple[tuple, tuple[_Packed, str | None]]] = OrderedDict()
 _HTML_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _RECORDS_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _EVENTS_RESP_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
@@ -249,22 +249,6 @@ def _intro_html_packed() -> _Packed | None:
     if file_sig(path) == sig:
         _ver_cache_put(_HTML_CACHE, key, sig, packed, _HTML_CACHE_MAX)
     return packed
-
-
-def _lru_get(cache: OrderedDict[_K, _V], key: _K) -> _V | None:
-    with _RESP_CACHE_LOCK:
-        val = cache.get(key)
-        if val is not None:
-            cache.move_to_end(key)
-        return val
-
-
-def _lru_put(cache: OrderedDict[_K, _V], key: _K, val: _V, limit: int) -> None:
-    with _RESP_CACHE_LOCK:
-        cache[key] = val
-        cache.move_to_end(key)
-        while len(cache) > limit:
-            cache.popitem(last=False)
 
 
 def _ver_cache_get(cache: OrderedDict[_K, tuple[tuple, _V]], key: _K, ver_sig: tuple) -> _V | None:
@@ -365,15 +349,15 @@ def _perm_sig(hf: Path | None = None, *, who: U.Ident | None = None, for_etag: b
 
 
 def _ver_cache_load(
-    cache: OrderedDict[tuple, tuple[tuple, _Packed]],
+    cache: OrderedDict[tuple, tuple[tuple, _V]],
     limit: int,
     who: U.Ident,
     parts_fn: Callable[[U.Ident], tuple[tuple, tuple] | None],
-    build_fn: Callable[[U.Ident], _Packed | None],
+    build_fn: Callable[[U.Ident], _V | None],
     *,
     need: _Scope | None = None,
     admin: bool = False,
-) -> tuple[_Packed | None, U.Ident]:
+) -> tuple[_V | None, U.Ident]:
     """带完整版本签名写回复核与请求中途撤权保护的响应缓存加载器（唯一实现，#968）。
 
     - 读缓存与写回前使用同一份 parts_fn 生成的完整签名元组复核，杜绝部分维度漏检导致陈旧投影写回；
@@ -436,49 +420,45 @@ def _overview_packed(who: U.Ident, overview: Overview | None = None, *, need: _S
     return _overview_packed_with_ident(who, overview, need=need, admin=admin)[0]
 
 
-def _proj_snap_entry(
-    proj: "Project",
-    viewer: U.Ident | None = None,
-) -> tuple[tuple[Any, ...], _Packed, str | None, tuple[str, ...]] | None:
-    """获取 /p/<id>/snapshot.json 预计算响应与轻量元数据（P1-03：按查看者实时池成员视图过滤，缓存键含成员版本）。"""
-    f = proj.out / "snapshot.json"
-    psig = file_sig(f)
-    if psig is None:
-        return None
-    v_sig = CLP.viewer_pools_sig(viewer) if viewer is not None else ()
-    full_sig: tuple[Any, ...] = (psig, v_sig)
-    if viewer is not None:
-        full_sig += (_vis_cache_parts(viewer), AN.cache_sig(), viewer.lang)
-    pkey = f"{f}::{(viewer.name, viewer.role) if viewer is not None else '*'}"
-    hit = _lru_get(_PROJ_SNAP_CACHE, pkey)
-    if hit is not None and hit[0] == full_sig:
-        return hit
-    try:
-        raw = f.read_bytes()
-    except OSError:
-        return None
-    snap_title: str | None = None
-    hosts: tuple[str, ...] = ()
-    out_raw = raw
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            if viewer is not None:
-                parsed = CLP.filter_project_snapshot_for_viewer(parsed, viewer)
-                if isinstance(parsed.get("alerts"), list):
-                    parsed["alerts"] = [C.localize_alert(a, viewer.lang) if isinstance(a, dict) else a for a in parsed["alerts"]]
-                parsed.pop("announcements_all", None)
-                parsed.update(AN.announcements_view(viewer, _now()))
-                out_raw = json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            snap_title = parsed.get("title") or None
-            hosts = tuple(str(h["id"]) for h in parsed.get("hosts", []) if isinstance(h, dict) and h.get("id"))
-    except ValueError:
-        pass
-    packed = _pack_response(out_raw)
-    entry = (full_sig, packed, snap_title, hosts)
-    if file_sig(f) == psig:
-        _lru_put(_PROJ_SNAP_CACHE, pkey, entry, _PROJ_SNAP_CACHE_MAX)
-    return entry
+def _project_projection(snap: dict, viewer: U.Ident, pid: str) -> dict:
+    """在线项目页与 JSON 共用的查看者视图，基础快照只读。"""
+    view = CLP.filter_project_snapshot_for_viewer(snap, viewer)
+    if isinstance(view.get("alerts"), list):
+        view["alerts"] = [C.localize_alert(a, viewer.lang) if isinstance(a, dict) else a for a in view["alerts"]]
+    view.pop("announcements_all", None)
+    view.update(AN.announcements_view(viewer, _now()))
+    # 不把凭据、全局队列代次、其他账号的变化或未生效的公告签名混入展示版本。
+    scope = (viewer.name, viewer.role, sorted(viewer.scopes), U.owner_of(pid), CLP.viewer_pools_sig(viewer)[1:])
+    C.project_revisions(view, base=snap, scope=scope)
+    return view
+
+
+def _proj_snap_entry(proj: "Project", viewer: U.Ident) -> tuple[U.Ident, _Packed | None, str | None]:
+    """按当前项目归属、权限、池、公告和语言复核，返回最新身份及同一投影的响应和标题。"""
+    path = proj.out / "snapshot.json"
+
+    def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
+        key, vis = _vis_cache_parts(u)
+        U.need_project(u, proj.id)
+        sig = file_sig(path)
+        if sig is None:
+            return None
+        return (key, str(path), u.lang), (sig, vis, u.scopes, DB.colab_queue_sig(), AN.cache_sig())
+
+    def _build(u: U.Ident) -> tuple[_Packed, str | None] | None:
+        snap = proj.snapshot()
+        if not snap:
+            return None
+        try:
+            view = _project_projection(snap, u, proj.id)
+        except ValueError:
+            # 已解析但无法投影的快照同样不可用，绝不将基础数据打包下发。
+            return None
+        raw = json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return _pack_response(raw), view.get("title") or None
+
+    result, fresh = _ver_cache_load(_PROJ_SNAP_CACHE, _PROJ_SNAP_CACHE_MAX, viewer, _parts, _build, need="read")
+    return (fresh, *result) if result is not None else (fresh, None, None)
 
 
 def _compressible(ctype: str) -> bool:
@@ -2758,11 +2738,11 @@ class Handler(BaseHTTPRequestHandler):
         q = urlsplit(self.path).query
         return bool(q) and "_ui" in parse_qs(q, keep_blank_values=True)
 
-    def _page(self, html: str | bytes, who: U.Ident) -> None:
-        """发一个页面：把 ME 填进去（_me，与 /api/me 同一份；页面按它藏平台操作与写按钮），下发 private, no-cache + ETag（#460）；带 _ui 时强制 no-store（#823）。"""
-        html = html.decode() if isinstance(html, bytes) else html
-        bust = self._is_ui_bust()
-        return self._send(200, C.fill(html, "ME", self._me(who)), cache="no-store" if bust else "private, no-cache", etag=not bust)
+    def _waiting_page(self, who: U.Ident) -> None:
+        """快照暂不可用时只发送当前账号信息和自动重试提示。"""
+        html = ("<meta charset=utf-8><meta http-equiv=refresh content=5>"
+                "<script>let ME = /*__ME__*/null;</script><p>快照暂不可用，稍候自动刷新。")
+        return self._send(503, C.fill(html, "ME", self._me(who)))
 
     def _login_page(self) -> None:
         """登录页：已登录的直接回 next；还没有任何账号时页面上写怎么在本机建第一个管理员。"""
@@ -3729,34 +3709,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_not_found(path)
         if not path.endswith("/") and rest == "":
             return self._redirect(path.rsplit("/", 1)[-1] + "/")        # /p/<id> → <id>/：相对地址，反代加了前缀也对（#165）
-        if rest in ("", "index.html"):
-            entry = _proj_snap_entry(proj, viewer=who)
-            if entry is not None:                       # HTTP 服务模式复用 snapshot.json 字节渲染外链静态资源的轻量 HTML 壳并按逻辑键原地覆写缓存（#460/#524/#530）
-                _, packed, snap_title, _ = entry
-                title = snap_title or proj.cfg.get("title") or proj.id
-                me_json, me_sig = self._me_packed(who)
-                shell_sig = C.asset_sig()
-                hkey = ("page", str(proj.out / "snapshot.json"), who.name, who.role, self.entry)
-                hver = (packed[2], title, me_sig, shell_sig, CLP.viewer_pools_sig(who))
-                hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
-                if hpacked is None:
-                    html = C.fill_raw(C.render_page_raw("page.html", _packed_raw(packed).decode("utf-8"), title=title, asset_prefix="../../assets/"), "ME", me_json)
-                    hpacked = _pack_response(html.encode("utf-8"))
-                    if C.asset_sig() == shell_sig:
-                        _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
-                bust = self._is_ui_bust()
-                return self._send_packed(hpacked, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache", etag=not bust)
-            if (f := proj.out / "index.html").exists():
-                return self._page(f.read_bytes(), who)
-            return self._send(503, "<meta charset=utf-8><meta http-equiv=refresh content=5><p>第一次采集还没完成，稍候自动刷新。")
-        if rest == "snapshot.json":
-            entry = _proj_snap_entry(proj, viewer=who)
-            if entry is None:
-                return self._send(503, "{}", "application/json")
-            return self._send_packed(entry[1], "application/json", cache="private, no-cache")
         if rest == "events.json":
             return self._get_project_events(who, proj)
-        return self._send(404, "not found", "text/plain; charset=utf-8")
+        if rest not in ("", "index.html", "snapshot.json"):
+            return self._send(404, "not found", "text/plain; charset=utf-8")
+        who, packed, snap_title = _proj_snap_entry(proj, viewer=who)
+        if packed is None:
+            if rest == "snapshot.json":
+                return self._send(503, "{}", "application/json")
+            return self._waiting_page(who)
+        if rest == "snapshot.json":
+            return self._send_packed(packed, "application/json", cache="private, no-cache")
+        title = snap_title or proj.cfg.get("title") or proj.id
+        me_json, me_sig = self._me_packed(who)
+        shell_sig = C.asset_sig()
+        hkey = ("page", str(proj.out / "snapshot.json"), who.name, who.role, self.entry)
+        hver = (packed[2], title, me_sig, shell_sig)
+        hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
+        if hpacked is None:
+            html = C.fill_raw(C.render_page_raw("page.html", _packed_raw(packed).decode("utf-8"), title=title, asset_prefix="../../assets/"), "ME", me_json)
+            hpacked = _pack_response(html.encode("utf-8"))
+            if C.asset_sig() == shell_sig:
+                _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
+        bust = self._is_ui_bust()
+        return self._send_packed(hpacked, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache", etag=not bust)
 
     def _project_read(self, pid: str, what: str, who: U.Ident) -> None:
         """GET /api/project/<id>/(status|disk|records)（#52，api.status、api.disk、api.records）：回 {rc, out, err, data}；没登记 404。

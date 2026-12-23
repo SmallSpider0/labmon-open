@@ -176,11 +176,17 @@ def publish_snapshot(out: Path, snap: dict) -> None:
         path = out / "snapshot.json"
         changed = reconcile_snapshot(out, st, snap, prune=True)
         # 构建与发布之间仍可能有会话完成领取，以锁内最终账本纠正升级。
+        corrected = False
         for a in snap.get("alerts", []):
             if a.get("wait_escalated") and a["key"].startswith(F.PREFIX) and alert_delivered(st, a["key"], util.now()):
                 a["to"] = "agent"
                 a.pop("wait_escalated")
                 a.pop("page", None)
+                corrected = True
+        if corrected:
+            from . import collect
+            # 仅锁内修正过告警时刷新摘要，大列表沿用锁外已算好的版本。
+            collect.project_revisions(snap, base=dict(snap, alerts=None))
         save_json(path, snap)
         if changed:
             save_json(sf, st)
