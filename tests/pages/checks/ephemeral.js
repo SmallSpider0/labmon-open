@@ -6221,10 +6221,13 @@ module.exports = function register(ctx) {
       now, win_start: now - 24 * 3600, win_end: now + 6 * 3600, days: 1, truncated: false,
       lanes: [
         {id: "colab-a100-hot", host_id: "colab-a100-hot", label: "colab-a100-hot", accel: "A100", state: "running", card_deadline: now + 5 * 3600, is_virtual: false},
+        {id: "colab-l4-warm", host_id: "colab-l4-warm", label: "colab-l4-warm", accel: "L4", state: "idle", card_deadline: now + 4 * 3600, is_virtual: false},
+        {id: "colab-t4-old", host_id: "colab-t4-old", label: "colab-t4-old", accel: "T4", state: "ended", card_deadline: null, is_virtual: false},
         {id: "planned:0", host_id: "", label: "预计槽位 1", accel: "L4", state: "planned", card_deadline: null, is_virtual: true},
       ],
       items: [
         {id: "f1", lane_id: "colab-a100-hot", kind: "failed", start_ts: now - 4 * 3600, end_ts: now - 3 * 3600, owner: "boss", project: "proj-a", job: "bad_run", accel: "A100", est_switch_ts: null, over_budget: false, is_mine: true, redacted: false},
+        {id: "e1", lane_id: "colab-t4-old", kind: "done", start_ts: now - 5 * 3600, end_ts: now - 4 * 3600, owner: "boss", project: "proj-a", job: "old_run", accel: "T4", est_switch_ts: null, over_budget: false, is_mine: true, redacted: false},
         {id: "q1", lane_id: "colab-a100-hot", kind: "queued", start_ts: now + 1800, end_ts: now + 3 * 3600, owner: "boss", project: "proj-a", job: "long_run", accel: "A100", est_switch_ts: now + 5400, over_budget: true, is_mine: true, redacted: false},
         {id: "r1", lane_id: "planned:0", kind: "queued", start_ts: now + 600, end_ts: now + 2 * 3600, owner: "bob", project: "", job: "", accel: "L4", est_switch_ts: now + 3600, over_budget: true, is_mine: false, redacted: true},
         {id: "r2", lane_id: "planned:0", kind: "done", start_ts: now - 2 * 3600, end_ts: now - 1800, owner: "", project: "", job: "", accel: "L4", est_switch_ts: null, over_budget: false, is_mine: false, redacted: true},
@@ -6241,6 +6244,17 @@ module.exports = function register(ctx) {
     has(hRich, "bob 的任务（已脱敏）");
     has(hRich, "他人任务（已脱敏）");
     has(hRich, 'fill="url(#hatch)"');
+    // #1661 已释放历史轨道使用空心灰圆与「已释放」，在线热卡待命使用绿点与「待命」
+    const mEndedLane = hRich.match(/<g class="colab-tl-lane-lbl is-ended" data-colab-tl-lane="colab-t4-old" data-tl-lane-state="ended"[\s\S]*?<\/g>/);
+    ok(mEndedLane, "应渲染 ended 态历史轨道及其 is-ended 样式类");
+    has(mEndedLane[0], 'fill="none" stroke="var(--muted)"', "ended 轨道圆点应为空心灰圆");
+    ok(!mEndedLane[0].includes("var(--ok)"), "ended 轨道不得使用绿色圆点");
+    has(mEndedLane[0], "已释放");
+    ok(!mEndedLane[0].includes("空闲"), "ended 轨道不得显示「空闲」");
+    const mIdleLane = hRich.match(/<g class="colab-tl-lane-lbl" data-colab-tl-lane="colab-l4-warm" data-tl-lane-state="idle"[\s\S]*?<\/g>/);
+    ok(mIdleLane, "应渲染 idle 态在线热卡轨道");
+    has(mIdleLane[0], 'fill="var(--ok)"', "在线热卡待命轨道应保留绿色圆点");
+    has(mIdleLane[0], "待命");
     ok(!hRich.includes('data-tl-switch="r1"') && !hRich.includes('data-tl-over-budget="r1"'), "脱敏块不得渲染换卡或超预算标记");
     ok(!hRich.includes('data-drw="#/host-drw/planned:0"'), "虚拟槽位不得渲染主机下钻链接");
     ok(!hRich.includes(" / \n") && !hRich.includes(" ·  · "), "脱敏 tooltip 不得出现空白拼接");
@@ -6253,6 +6267,8 @@ module.exports = function register(ctx) {
     const tlEnBody = tlMatchEn[0].split(richSnap.colab_pools[0].label).join("");
     ok(!/[\u4e00-\u9fff]/.test(tlEnBody), "英文模式时间线不应含裸中文：" + tlEnBody);
     has(tlEnBody, "Planned slot 1");
+    has(tlEnBody, "Standby");
+    has(tlEnBody, "Released");
     has(tlEnBody, "Card deadline");
     has(tlEnBody, "Card switch");
     has(tlEnBody, "Over budget");

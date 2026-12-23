@@ -177,11 +177,26 @@ class ColabFairScheduleTest(MediumTest):
         self.assertEqual(timeline["items"][1]["est_switch_ts"], pool["waiting"][0]["est_switch_ts"])
         self.assertEqual(timeline["items"][1]["lane_id"], timeline["items"][2]["lane_id"])
         lanes = {r["id"]: r for r in timeline["lanes"]}
+        self.assertEqual(lanes["vm-old"]["state"], "ended")
+        self.assertEqual(lanes[hid]["state"], "idle")
         self.assertEqual(lanes[hid]["card_deadline"], self.now + 9000)
         virtual = lanes[timeline["items"][1]["lane_id"]]
         self.assertTrue(virtual["is_virtual"])
         self.assertEqual(virtual["host_id"], "")
         self.assertGreaterEqual(timeline["win_end"], virtual["card_deadline"])
+
+    def test_timeline_history_lane_state_keeps_live_idle(self):
+        hid = self.aged_card(21)
+        cards = [{"host_id": hid, "accel": "A100", "state": "warm_idle", "card_deadline": self.now + 3600}]
+        rows = [
+            (hid, "done", self.now - 1200, self.now - 600, self.owner.name, "proj-a", "warm-old", "a1", "{}"),
+            ("vm-ended", "done", self.now - 1800, self.now - 900, self.owner.name, "proj-a", "gone", "a2", "{}"),
+            ("vm-resumed", "done", self.now - 1800, self.now - 900, self.owner.name, "proj-a", "prev", "a3", "{}"),
+            ("vm-resumed", "running", self.now - 300, None, self.owner.name, "proj-a", "cur", "a4", "{}"),
+        ]
+        timeline = CP.views._timeline_view(self.pid, self.owner, self.now, cards, rows, {"ends": {"a4": self.now + 300}})
+        states = {r["id"]: r["state"] for r in timeline["lanes"]}
+        self.assertEqual(states, {hid: "idle", "vm-ended": "ended", "vm-resumed": "running"})
 
     def test_timeline_real_bounds_and_snapshot_forecast(self):
         self.charge(ago=86400 - 1800)

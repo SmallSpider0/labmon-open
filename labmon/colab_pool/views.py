@@ -1677,7 +1677,7 @@ def _timeline_view(pid, who, now, cards, rows, projection, *, days: int = 1, tru
         meta = _json_loads_dict(raw)
         if kind == "stopping":
             kind = "running"
-        row = lane(hid, meta.get("accel"), "running" if kind == "running" else "idle")
+        row = lane(hid, meta.get("accel"), "running" if kind == "running" else "ended")
         if kind == "running":
             hi = projection.get("ends", {}).get(aid, now)
         block(row, kind, lo, hi, owner, project, job, over=meta.get("budget_stopped"))
