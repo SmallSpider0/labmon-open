@@ -475,11 +475,6 @@ svg.spark { flex: 1; min-width: 0; width: 100%; height: 22px; cursor: crosshair;
 .colab-ended-go { flex: none; white-space: nowrap; font-weight: 500; transition: color .15s; }
 .colab-ended-row:hover .colab-ended-go { color: var(--accent); }
 .colab-page .colab-usage-specs .urow { border: 1px solid var(--line); border-radius: 7px; padding: 6px 9px; background: var(--soft); font-size: 12px; }
-.colab-drive-strip { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding: 9px 14px; border-top: 1px solid var(--line); }
-.colab-drive-strip-l { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
-.colab-drive-strip-r { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 8px; margin-left: auto; }
-.colab-drive-strip-lnk { color: var(--accent); text-decoration: none; font-weight: 500; }
-.colab-drive-strip-lnk:hover { text-decoration: underline; }
 /* 抽屉窄容器下的柱状图紧凑尺寸 */
 #drw .colab-bar-track { height: 78px; padding: 5px 2px 0; }
 #drw .colab-chart-plot.dense .colab-bar-track { padding: 5px 1px 0; }
@@ -649,6 +644,7 @@ body.mini .nav-tag { display: none; }
 #tlbox { position: relative; touch-action: pan-y; cursor: grab; user-select: none; -webkit-user-select: none; margin-bottom: 4px; }
 .tl-stage { position: relative; }
 .tl-empty { position: absolute; top: 14px; bottom: 18px; display: flex; align-items: center; justify-content: center; text-align: center; padding: 0 10px; pointer-events: none; line-height: 1.4; }
+.tl-empty-txt { background: color-mix(in srgb, var(--card) 88%, transparent); padding: 1px 8px; border-radius: 4px; }
 .tl-empty-note { margin-top: 4px; text-align: center; pointer-events: none; }
 .tlkey { margin-bottom: 10px; }
 .tlkey-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
@@ -3188,7 +3184,6 @@ body.more-open { overflow: hidden; }
   .dku.storage-bktbl tr.drive-sub-row { background: var(--soft); padding-left: 0; padding-right: 0; }
   .dku.storage-bktbl tr.drive-sub-row > td.drive-sub-name { padding-left: 14px; }
   .dku.storage-bktbl tr.drive-sub-empty-row { display: block; padding: 6px 0; }
-  .colab-drive-strip { padding: 8px 12px; }
   /* Colab CU 拆账明细表（5 列）：独立样式，首列结算时间全宽，次行 2 列带真实 data-label 网格（#1173） */
   .colab-ledger-tbl, .colab-ledger-tbl > tbody { display: block; width: 100%; }
   .colab-ledger-tbl tr:first-child { display: none; }
@@ -3287,8 +3282,17 @@ body.more-open { overflow: hidden; }
 }
 /* #1173 Colab 独立页与全站统一任务实时日志抽屉增量样式（复刻最新版 .card.pool-card 与 #/disk） */
 .colab-att-bar { margin: -2px 0 10px; }
-.colab-cu-strip { display: grid; grid-template-columns: 38px minmax(0, 1fr); align-items: baseline; gap: 8px; margin-top: 7px; padding-top: 7px; border-top: 1px solid color-mix(in srgb, var(--line) 80%, transparent); min-width: 0; }
+.colab-cu-strip { display: grid; grid-template-columns: 38px minmax(0, 1fr) auto; align-items: baseline; gap: 4px 8px; margin-top: 7px; padding-top: 7px; border-top: 1px solid color-mix(in srgb, var(--line) 80%, transparent); min-width: 0; }
+.colab-cu-strip.colab-drive-row { margin-top: 6px; padding-top: 6px; }
 .colab-cu-val { min-width: 0; overflow-wrap: anywhere; line-height: 1.45; }
+.colab-res-mid { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; overflow-wrap: anywhere; line-height: 1.45; }
+.colab-res-acts { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; white-space: nowrap; }
+.colab-res-lnk { color: var(--accent); text-decoration: none; font-weight: 500; white-space: nowrap; }
+.colab-res-lnk:hover { text-decoration: underline; }
+.colab-drive-val { color: var(--fg); font-weight: 550; }
+.colab-drive-val.mut { color: var(--muted); font-weight: 400; }
+.colab-drive-row.is-low .colab-drive-val { color: var(--warn); font-weight: 600; }
+.colab-drive-row.is-bad .colab-drive-val { color: var(--bad); font-weight: 600; }
 .kdrw-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
 .kdrw-acts .btn { white-space: nowrap; }
 .copy-id { display: inline-flex; align-items: center; padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--soft); color: var(--muted); font: 11.5px/1.4 ui-monospace, "SF Mono", Menlo, monospace; cursor: pointer; transition: color .12s, border-color .12s, background .12s; }
@@ -3347,7 +3351,6 @@ body.more-open { overflow: hidden; }
 .colab-tl-now-lbl { font-size: 9.5px; font-weight: 600; fill: var(--bad); pointer-events: none; }
 .colab-tl-leg { margin-top: 6px; gap: 4px 12px; font-size: 11px; }
 .colab-tl-ops { margin-top: 4px; font-size: 10.5px; line-height: 1.35; }
-.colab-ev-lnk { margin-left: 8px; flex: none; }
 .colab-host-det { white-space: nowrap; }
 .colab-prov-diag { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 4px; overflow-wrap: anywhere; }
 .prc-hd.link { cursor: pointer; }
@@ -3355,7 +3358,6 @@ body.more-open { overflow: hidden; }
 .prc-hd.link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
 .colab-solo-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 6px; }
 .colab-solo-cell { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); }
-.colab-cu-body { padding: 0; }
 .colab-gpu-desc { margin: 4px 0 0; line-height: 1.45; }
 .colab-gpu-desc code { padding: 0 4px; border-radius: 4px; background: var(--soft); font-size: 11.5px; color: var(--fg); }
 .colab-gpu-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 8px; container-type: inline-size; }
@@ -3748,7 +3750,7 @@ body.more-open { overflow: hidden; }
   .colab-sync-btn { margin-left: 0; }
 }
 @media (max-width: 680px) {
-  .colab-cu-strip { grid-template-columns: 36px minmax(0, 1fr); gap: 6px; }
+  .colab-cu-strip { grid-template-columns: 36px minmax(0, 1fr) auto; gap: 4px 6px; }
 }
 @media (max-width: 640px) {
   .colab-inv-row, .colab-mem-row, .colab-leave-row { grid-template-columns: minmax(0, 1fr); align-items: start; }

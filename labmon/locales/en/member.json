@@ -2711,6 +2711,8 @@
   "sh_cpu_unk_tip": "Pending sample: {used} / {tot} cores ({pct}%)",
   "sh_cuse_sub_tip": "Decayed contested usage {u} GPU·h ({hl}h half-life; solo runs are excluded and idle time decays)",
   "sh_db_auto": "Automation",
+  "sh_db_colab_cu": "CU details",
+  "sh_db_colab_events": "Pool events",
   "sh_db_colab_members": "Members & invites",
   "sh_db_colab_oauth": "Drive settings",
   "sh_db_disk": "Storage details",

@@ -3013,7 +3013,7 @@ function registerProjectEmptyTimeline1653(ctx) {
     has(tl, 'stroke="var(--bad)"', "空态画布必须保留 now 红竖线");
     has(tl, 'class="tl-tick', "空态画布必须保留时间刻度");
     const hMatch = tl.match(/<svg[^>]*height="([\d.]+)"/);
-    ok(hMatch && Number(hMatch[1]) >= 100, `空态画布不应压成 32px 扁条：height=${hMatch && hMatch[1]}`);
+    ok(hMatch && Number(hMatch[1]) === 68, `空态画布应与单行高度对齐（14+36+18=68）：height=${hMatch && hMatch[1]}`);
     const r0 = run(A, "tlRange()");
     ok(Math.abs((r0.t1 - r0.t0) - 24 * H) < 1 && Math.abs((NOW - r0.t0) / (r0.t1 - r0.t0) - 1 / 3) < 1e-6, `空项目默认窗口应为 24h 且 now 在 1/3：${JSON.stringify(r0)}`);
     ok(!el(A, "tlbar").innerHTML.includes('data-tz="now"'), "未拖动前不应显示回到现在按钮");

@@ -2056,7 +2056,7 @@ function fit(s, px, mid = false) {
 // 拖动或缩放后视图仅在内存记成相对现在的偏移（TL.v = {a, b}：开始、结束减去现在，秒；不存本机，刷新/切页/后台久置回前台自动归位），宽度不变、随现在往右平移，现在线停在屏幕上原来的位置；
 // 点预设恢复按预设定视图，点“回到现在”回到近景视图
 const TL_WIN = {near: [null, null], day: [-6, 18], week: [-6 * 24, 24], all: [null, null]};
-const TL_MIN = 1800, TL_MAX = 60 * 86400, TL_MAX_FUTURE = 30 * 86400, TL_AWAY_MS = 5 * 60 * 1000, TL_EMPTY_H = 72;
+const TL_MIN = 1800, TL_MAX = 60 * 86400, TL_MAX_FUTURE = 30 * 86400, TL_AWAY_MS = 5 * 60 * 1000, TL_EMPTY_H = 36;
 // 每页调一次 tlInit：get、set 读写本机存的预设（tl；刷新时清理旧 tlv 并把 all 复位回 near），now() 是页面上的“现在”，all() 给「全部」要包住的 [最早, 最晚]（经 tlSpan 算），
 // near() 给近景定宽用的任务 [[开始, 结束, 在跑或推演里排队], …]（经 tlFit 算），draw() 重画
 // key：窄屏上图例点开了没有；fw：近景上一次取的宽度档（滞回用，不存本机）；lk/lkt/last/cur：拖动与滚轮缩放平移时的布局锁（#143）；
@@ -2499,7 +2499,7 @@ function tlEmptyOverlayHtml(text, L, R, W, opts = {}) {
   if (opts.top != null) sty.push(`top:${opts.top}px`);
   if (opts.bottom != null) sty.push(`bottom:${opts.bottom}px`);
   const extra = opts.attrs ? " " + opts.attrs : "";
-  return `<div class="${cls}"${extra} style="${sty.join(";")}">${esc(text)}</div>`;
+  return `<div class="${cls}"${extra} style="${sty.join(";")}"><span class="tl-empty-txt">${esc(text)}</span></div>`;
 }
 const TL_DEFS = `<defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
   <line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-width="2.2" stroke-opacity=".55"/></pattern>

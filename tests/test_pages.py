@@ -425,7 +425,7 @@ class PagesTest(LargeTest):
 
         # 2. 统一存储展示组件（storageBar / storageTrendSvg / storageOverviewCard）在 storage.js 唯一定义，共享盘与 Google Drive 共用
         sto = js_sources["storage.js"]
-        for fn in ("storageBar", "storageTrendSvg", "storageOverviewCard", "driveOwnerCard", "driveTab", "colabPoolDriveStrip"):
+        for fn in ("storageBar", "storageTrendSvg", "storageOverviewCard", "driveOwnerCard", "driveTab", "colabDriveResRow"):
             defs = [name for name, src in js_sources.items() if re.search(rf"\bfunction\s+{fn}\s*\(", src)]
             self.assertEqual(defs, ["storage.js"], f"{fn} 应仅在 overview_js/storage.js 定义一次，实际：{defs}")
         self.assertIn("storageOverviewCard(", sto.split("function diskTab()", 1)[1].split("function personDiskLine", 1)[0])
@@ -441,7 +441,7 @@ class PagesTest(LargeTest):
 
         # 4. docs/concepts.md 同步登记唯一实现
         concepts = Path(ROOT, "docs", "concepts.md").read_text(encoding="utf-8")
-        for tok in ("aiOnboardPrompt", "aiPromptBox", "activeCliTokens", "hasActiveCliToken", "storageBar", "storageTrendSvg", "storageOverviewCard", "driveOwnerCard", "driveTab", "colabPoolDriveStrip"):
+        for tok in ("aiOnboardPrompt", "aiPromptBox", "activeCliTokens", "hasActiveCliToken", "storageBar", "storageTrendSvg", "storageOverviewCard", "driveOwnerCard", "driveTab", "colabDriveResRow"):
             self.assertIn(tok, concepts, f"docs/concepts.md 漏登记 {tok}")
 
     def _colab_view(self, base_snap):
@@ -513,8 +513,8 @@ if (leak(html)) throw new Error("leak: " + JSON.stringify(leak(html)));
         # 注入真实前端渲染与 syncColabFromSnap()，确认轮询同步后不清空 Drive 摘要并在 #/disk/drive 完整渲染
         r = self._render_colab(viewed, me_obj, r"""
 if (!run(C, "ME.colab && ME.colab.drive && ME.colab.drive.used_gb === 45.5")) throw new Error("syncColabFromSnap 清空了 ME.colab.drive");
-if (!html.includes('data-colab-drive-strip=') || !html.includes("45.5")) {
-  throw new Error("Colab 页未渲染真实上游注入的轻量 Drive 摘要");
+if (!html.includes('data-colab-drive-row=') || !html.includes("45.5")) {
+  throw new Error("Colab 页未渲染真实上游注入的紧凑 Drive 资源行");
 }
 C.location.hash = "#/disk/drive";
 run(C, "render(true)");
@@ -544,8 +544,10 @@ if (!driveHtml.includes("45.5<small> / 100 GiB</small>") || !driveHtml.includes(
         self.assertIsNotNone(viewed.get("my_colab"))
 
         r = self._render_colab(viewed, me_obj, r"""
-if (!html.includes("45 CU") || !html.includes("100 CU") || !html.includes("按 FIFO 消耗顺序：")) {
-  throw new Error("Colab 页未渲染真实上游多期 FIFO 批次明细");
+run(C, 'nav("#/colab/cu/colab%3Aalice")');
+const cuHtml = C.document.getElementById("drwp").innerHTML;
+if (!cuHtml.includes("45 CU") || !cuHtml.includes("100 CU") || !cuHtml.includes("按 FIFO 消耗顺序：")) {
+  throw new Error("CU 抽屉未渲染真实上游多期 FIFO 批次明细");
 }
 run(C, 'nav("#/colab/edit/colab%3Aalice")');
 const editHtml = C.document.getElementById("drwp").innerHTML;

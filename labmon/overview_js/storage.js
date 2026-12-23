@@ -2540,54 +2540,68 @@ function driveTab(_targetPoolId = "") {
   return html;
 }
 
-/** Colab 池卡片底部的轻量一行 Drive 摘要 + 直达共享盘明细链接（#1374，取代原重复大表）。 @param {any} pool */
-function colabPoolDriveStrip(pool) {
+/** Colab 池左中栏资源水位框内的紧凑 Drive 资源摘要行（与 CU 行同款样式，直达 #/disk/drive/<pid>）。 @param {any} pool */
+function colabDriveResRow(pool) {
   const pid = String(pool?.pool_id || "");
   const href = `#/disk/drive/${encodeURIComponent(pid)}`;
   const ds = driveStorageForPool(pool);
   let body = "";
   let rightExtra = "";
+  let rowCls = "";
+  /** @type {string[]} */
+  const tipParts = [];
   if (pool?.is_owner) {
     if (!ds) {
-      body = `<span class="badge b-mute tag-sm">${esc(t("disk.drive_strip_unsynced"))}</span><span class="sm mut">${esc(t("disk.drive_strip_unsynced_desc"))}</span>`;
+      body = `<span class="colab-drive-val sm mut">${esc(t("disk.drive_strip_unsynced"))}</span>`;
+      tipParts.push(t("disk.drive_strip_unsynced_desc"));
     } else {
       const totalB = ds.total_bytes != null && ds.total_bytes > 0 ? Number(ds.total_bytes) : 0;
       const usedB = ds.used_bytes != null ? Math.max(0, Number(ds.used_bytes)) : null;
       const trashB = Math.max(0, Number(ds.trash_bytes) || 0);
       const usedPct = totalB > 0 && usedB != null ? Math.min(100, Math.round(100 * usedB / totalB)) : null;
+      const crit = usedPct != null && usedPct >= 95;
       const high = !!ds.space_low || (usedPct != null && usedPct >= 85);
-      const pctBadge = usedPct != null
-        ? `<span class="badge ${usedPct >= 95 ? "b-bad" : high ? "b-warn" : "b-mute"} tag-sm">${esc(t("disk.drive_strip_pct", {pct: usedPct}))}</span>`
-        : "";
+      if (crit) rowCls = " is-bad";
+      else if (high) rowCls = " is-low";
       const quotaTxt = totalB > 0 && usedB != null
-        ? `<span class="sm num"><b>${driveFmtGb(usedB / GIB)}</b> / ${driveFmtGb(totalB / GIB)} GiB</span>`
-        : usedB != null ? `<span class="sm num">${t("disk.drive_strip_used", {size: driveFmtBytes(usedB)})}</span>` : `<span class="sm mut">${esc(t("disk.drive_strip_synced_dist"))}</span>`;
-      const trashTxt = trashB > 0 ? `<span class="sm mut num">${esc(t("disk.drive_strip_trash", {size: driveFmtBytes(trashB)}))}</span>` : "";
-      body = `${pctBadge}${quotaTxt}${trashTxt}`;
+        ? `<span class="colab-drive-val sm num">${driveFmtGb(usedB / GIB)} / ${driveFmtGb(totalB / GIB)} GiB</span>`
+        : usedB != null
+          ? `<span class="colab-drive-val sm num">${t("disk.drive_strip_used", {size: driveFmtBytes(usedB)})}</span>`
+          : `<span class="colab-drive-val sm mut">${esc(t("disk.drive_strip_synced_dist"))}</span>`;
+      const pctBadge = usedPct != null
+        ? `<span class="badge ${crit ? "b-bad" : high ? "b-warn" : "b-mute"} tag-sm num">${usedPct}%</span>`
+        : (ds.space_low ? `<span class="badge b-warn tag-sm">${esc(t("disk.drive_space_low"))}</span>` : "");
+      if (usedPct != null) tipParts.push(t("disk.drive_strip_pct", {pct: usedPct}));
+      if (ds.space_low) tipParts.push(t("disk.drive_space_low"));
+      if (trashB > 0) tipParts.push(t("disk.drive_strip_trash", {size: driveFmtBytes(trashB)}));
+      body = `${quotaTxt}${pctBadge}`;
     }
   } else {
     const projects = Array.isArray(ds?.projects) ? ds.projects : [];
     const projSum = projects.reduce((a, x) => a + Math.max(0, Number(x?.bytes) || 0), 0);
     const spaceBadge = ds?.space_low ? `<span class="badge b-warn tag-sm">${esc(t("disk.drive_space_low"))}</span>` : "";
-    const mineTxt = projects.length
-      ? `<span class="sm num">${t("disk.drive_strip_my_dirs", {size: driveFmtBytes(projSum), count: projects.length})}</span>`
-      : `<span class="sm mut">${esc(t("disk.drive_strip_see_shared"))}</span>`;
-    body = `${spaceBadge}${mineTxt}`;
+    if (ds?.space_low) rowCls = " is-low";
     const myDrive = typeof colabMyDriveOf === "function" ? colabMyDriveOf(pool) : (pool?.my_drive || null);
     const dm = myDrive && typeof colabDriveShareMeta === "function" ? colabDriveShareMeta(myDrive) : null;
-    if (dm && dm.state === "shared" && !dm.externalAccess) {
+    const isShared = !!(dm && dm.state === "shared" && !dm.externalAccess);
+    const shareBadge = isShared
+      ? `<span class="badge b-ok tag-sm" data-colab-mydrive="${esc(pid)}" data-share-state="shared">${esc(dm.badge)}</span>`
+      : "";
+    if (isShared) {
       const setup = typeof colabDriveSetupMeta === "function" ? colabDriveSetupMeta(pool) : null;
-      const readyTip = t(setup?.autoSyncReady ? "colab.md_ready_auto" : "colab.md_ready_share");
-      const openBtn = dm.webViewLink
-        ? `<a class="btn mini-btn" href="${esc(dm.webViewLink)}" target="_blank" rel="noopener noreferrer" data-colab-drive-link="${esc(pid)}">${esc(t("colab.ck_open_drive"))}</a>`
-        : "";
-      rightExtra = `<span class="badge b-ok tag-sm" data-colab-mydrive="${esc(pid)}" data-share-state="shared" ${tip(readyTip)}>${esc(dm.badge)}</span>${openBtn}`;
+      tipParts.push(t(setup?.autoSyncReady ? "colab.md_ready_auto" : "colab.md_ready_share"));
+      if (dm.webViewLink) {
+        rightExtra = `<a class="colab-res-lnk sm nw" href="${esc(dm.webViewLink)}" target="_blank" rel="noopener noreferrer" data-colab-drive-link="${esc(pid)}">${esc(t("colab.ck_open_drive"))}</a>`;
+      }
     }
+    const mineTxt = projects.length
+      ? `<span class="colab-drive-val sm num">${t("disk.drive_strip_my_dirs", {size: driveFmtBytes(projSum), count: projects.length})}</span>`
+      : (isShared ? "" : `<span class="colab-drive-val sm mut">${esc(t("disk.drive_strip_see_shared"))}</span>`);
+    if (isShared && !projects.length) tipParts.push(t("disk.drive_strip_see_shared"));
+    body = `${spaceBadge}${shareBadge}${mineTxt}`;
   }
-  return `<div class="colab-drive-strip" data-colab-drive-strip="${esc(pid)}">
-    <span class="colab-drive-strip-l"><b class="sm">Google Drive</b>${body}</span>
-    <span class="colab-drive-strip-r">${rightExtra}<a class="colab-drive-strip-lnk sm nw" href="${href}">${esc(t("disk.drive_strip_open"))}</a></span>
-  </div>`;
+  const midTip = tipParts.length ? ` ${tip(tipParts.join("\n"))}` : "";
+  return `<div class="colab-cu-strip colab-drive-row${rowCls}" data-colab-drive-row="${esc(pid)}"><span class="pres-lbl">Drive</span><span class="colab-res-mid"${midTip}>${body}</span><span class="colab-res-acts">${rightExtra}<a class="colab-res-lnk sm nw" href="${href}">${esc(t("colab.res_detail_link"))}</a></span></div>`;
 }
 
 function diskByPersonCard(K, me, opts = {}) {

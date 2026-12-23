@@ -430,7 +430,9 @@ module.exports = function register(ctx) {
     clean(colabPageHtml, "#453/#1173 Colab 一级页");
     has(colabPageHtml, 'class="card pool-card colab-pool-card"');
     has(colabPageHtml, 'class="pool-ws-grid"');
-    has(colabPageHtml, "pool-racks-fold");
+    has(colabPageHtml, 'class="colab-racks-sec"');
+    ok(!colabPageHtml.includes("pool-racks-fold"), "Colab 主卡底部不应再含折叠区");
+    ok(!colabPageHtml.includes("colab-drive-strip"), "Colab 主卡底部不应再含独立 Drive 横条");
     // 4. Colab 在线实例就地弹出统一主机抽屉，关闭回原页 #/colab
     run(Usr, 'nav("#/host-drw/colab-t4-live")');
     ok(el(Usr, "drw").classList.contains("on"), "点击 Colab 实例应打开右侧详情抽屉");
@@ -1082,10 +1084,15 @@ module.exports = function register(ctx) {
     has(hColab, "⚡ 连跑 4 单", "热卡连跑多单应展示 ⚡ 连跑 N 单徽章");
     has(hColab, "收编", "手工外部会话应提供一键收编入口");
     has(hColab, "自动抢卡已暂停", "仅在异常时浮出 1 条 lanbar 提示条");
-    has(hColab, 'data-colab-drive-strip="colab:boss"', "Colab 池卡底部展示轻量 Drive 摘要条");
-    has(hColab, "按人按笔自动拆账明细", "多人共享池底部应提供按人拆账明细表");
-    has(hColab, 'class="colab-ledger-tbl"', "拆账表必须使用独立 colab-ledger-tbl 防移动端复写共享盘列标签");
-    has(hColab, 'data-label="分摊 CU"', "拆账表单元格应带 data-label 供窄屏展示真实列名");
+    has(hColab, 'data-colab-drive-row="colab:boss"', "Colab 资源水位框内展示紧凑 Drive 行");
+    ok(!hColab.includes('data-colab-drive-strip='), "主卡底部不再渲染独立 Drive 横条");
+    ok(!hColab.includes('data-cfold="colab-cu:') && !hColab.includes('data-cfold="colab-events:'), "主卡底部不再渲染 CU 或池事件折叠条");
+    has(hColab, 'data-drw="#/colab/cu/colab%3Aboss"', "资源水位框 CU 行应直达 CU 独立抽屉");
+    const hCuDrw = page(C, "#/colab/cu/colab%3Aboss");
+    has(el(C, "drwp").innerHTML, "按人按笔自动拆账明细", "多人共享池 CU 抽屉应展示按人拆账明细表");
+    has(el(C, "drwp").innerHTML, 'class="colab-ledger-tbl"', "拆账表必须使用独立 colab-ledger-tbl 防移动端复写共享盘列标签");
+    has(el(C, "drwp").innerHTML, 'data-label="分摊 CU"', "拆账表单元格应带 data-label 供窄屏展示真实列名");
+    run(C, "closeDrw()");
     // #1516：唯一 fmtCu / fmtCuFull 智能小额精度与拆账明细汇总一致性
     for (const [expr, want, msg] of [
       ['fmtCu(0)', "0.0", "0 显示 0.0"],
@@ -1099,16 +1106,20 @@ module.exports = function register(ctx) {
       ['fmtCu(0.005)', "0.005", "小额去掉无意义尾零"],
       ['fmtCuFull(0.0051)', "0.0051", "悬停完整 4 位精度"],
     ]) ok(run(C, expr) === want, `${msg}: got ${run(C, expr)}`);
-    const hMicroCu = run(C, `colabCuFoldSec({
-      pool_id: "colab:micro", is_owner: false, members: ["boss", "amy"],
-      cu_summary: {
-        total_cu: 0.0051,
-        rows: [
-          {id: 1, t0: D.generated - 60, t1: D.generated, kind: "pool_job", user: "amy", project: "p1", job_name: "j1", cu: 0.0017},
-          {id: 2, t0: D.generated - 60, t1: D.generated, kind: "pool_idle", user: "amy", project: null, job_name: null, cu: 0.0034},
-        ],
-      },
-    }, D.generated)`);
+    const hMicroCu = run(C, `(() => {
+      const micro = {
+        pool_id: "colab:micro", label: "Micro", is_owner: false, members: ["boss", "amy"],
+        cu_summary: {
+          total_cu: 0.0051,
+          rows: [
+            {id: 1, t0: D.generated - 60, t1: D.generated, kind: "pool_job", user: "amy", project: "p1", job_name: "j1", cu: 0.0017},
+            {id: 2, t0: D.generated - 60, t1: D.generated, kind: "pool_idle", user: "amy", project: null, job_name: null, cu: 0.0034},
+          ],
+        },
+      };
+      D.colab_pools.push(micro);
+      try { return colabCuDrawer("colab:micro"); } finally { D.colab_pools.pop(); }
+    })()`);
     has(hMicroCu, "0.0051 CU", "小额 CU 汇总行应保留 4 位精度");
     has(hMicroCu, "0.0017 CU", "小额 CU 明细行不可抹成 0.0");
     has(hMicroCu, "0.0034 CU", "热卡待命小额明细应保留 4 位精度");
@@ -1117,12 +1128,12 @@ module.exports = function register(ctx) {
     has(hAllColab, "热卡待命", "warm_idle 热卡应展示热卡待命");
     ok(!hAllColab.includes('data-hid="colab-l4-idle" data-managed="1"'), "warm_idle 热卡不可提供可点释卡或停单保卡");
     ok(!hAllColab.includes("1 位搭档") && !hAllColab.includes("2 人池"), "绝不可写死 1 位搭档或 2 人池");
-    // 验证实时资源水位（与算力池同构，删掉 CU 假进度条）、CU 消耗贴底柱状图与两处统一折叠条（Drive 改为轻量摘要直达 #/disk/drive）
+    // 验证实时资源水位（与算力池同构，删掉 CU 假进度条）、CU 与 Drive 紧凑行与零底部折叠条
     has(hColab, "实时资源水位");
     has(hColab, 'class="colab-cu-strip');
     ok(!hColab.includes("实时水位与额度"), "已统一为「实时资源水位」");
     const folds = hColab.match(/class="dfold pool-racks-fold/g) || [];
-    ok(folds.length === 2, `池卡底部两处折叠区（CU 拆账、池事件）应统一使用 pool-racks-fold，实得 ${folds.length}`);
+    ok(folds.length === 0, `池卡底部不再保留折叠区，应干净收尾于常驻 Colab 实例，实得 ${folds.length}`);
     has(hColab, 'class="colab-racks-sec"', "Colab 实例区应常驻展开而不使用折叠壳");
     const hDrive1173 = page(C, "#/disk/drive");
     has(hDrive1173, "检测到已离池成员残留目录", "共享盘 Drive 页应识别离池残留目录");
@@ -1608,9 +1619,10 @@ module.exports = function register(ctx) {
     has(hDrv, "已用 20%", "实时额度已用 20/100 GiB 必须显示已用 20%");
     ok(!hDrv.includes("已用 100%"), "绝不可被旧目录扫描之和抬高为已用 100%");
     ok(!hDrv.includes("b-bad") && !hDrv.includes("建议清理旧产物"), "实际仅用 20% 不应触发满盘告警");
-    const hStrip = run(B, `colabPoolDriveStrip(${JSON.stringify(drivePool)})`);
-    has(hStrip, "已用 20%", "Colab 池卡轻量摘要也应显示已用 20%");
-    has(hStrip, 'href="#/disk/drive/colab%3Aboss"', "Colab 池卡轻量摘要直达对应池共享盘明细");
+    const hStrip = run(B, `colabDriveResRow(${JSON.stringify(drivePool)})`);
+    has(hStrip, ">20%<", "Colab 资源框 Drive 行应显示 20% 占比徽标");
+    has(hStrip, "已用 20%", "Colab 资源框 Drive 行悬停应保留已用 20%");
+    has(hStrip, 'href="#/disk/drive/colab%3Aboss"', "Colab 资源框 Drive 行直达对应池共享盘明细");
   });
 
   ta("overview", "#1173 Codex R2 4条P2：personal_pool 归属、paused 恢复入口、普通算力池共享清单 vs 直投尾日志宿主", async () => {
@@ -3260,10 +3272,20 @@ module.exports = function register(ctx) {
     has(hMineAll, "待升级供给端");
     has(hSharedMem, 'data-colab-mydrive="colab:carol" data-share-state="shared"');
     ok(!hSharedMem.includes('class="colab-mydrive-bar is-ok" data-colab-mydrive="colab:carol"'), "shared 常态不再于顶部渲染大绿条");
-    const carolDriveStrip = (hSharedMem.match(/<div class="colab-drive-strip" data-colab-drive-strip="colab:carol">[\s\S]*?<\/div>/) || [""])[0];
-    has(carolDriveStrip, "已共享", "shared 常态绿胶囊应融入底部 Google Drive 行");
-    has(carolDriveStrip, "https://drive.google.com/drive/folders/fld-carol-boss-1", "shared 态应在底部 Google Drive 行渲染次级安全 Drive 网页直链");
-    has(carolDriveStrip, "去存储页看明细 →", "底部 Google Drive 行保留存储明细入口");
+    const carolDriveRow = (hSharedMem.match(/<div class="colab-cu-strip colab-drive-row[^"]*" data-colab-drive-row="colab:carol">[\s\S]*?<\/div>/) || [""])[0];
+    has(carolDriveRow, "已共享", "shared 常态绿胶囊应融入左栏资源框 Drive 行");
+    has(carolDriveRow, "https://drive.google.com/drive/folders/fld-carol-boss-1", "shared 态应在左栏资源框 Drive 行渲染次级安全 Drive 网页直链");
+    has(carolDriveRow, "明细 →", "左栏资源框 Drive 行保留存储明细入口");
+    page(C, "#/colab/shared/colab%3Acarol");
+    run(C, 'popToggle("menu:colab-pool-more", "colab:carol"); render(false);');
+    const hMemMore = el(C, "view").innerHTML;
+    has(hMemMore, 'data-drw="#/colab/cu/colab%3Acarol"', "成员池顶栏更多菜单应含 CU 额度与扣费明细");
+    has(hMemMore, 'data-drw="#/colab/events/colab%3Acarol"', "成员池顶栏更多菜单应含池事件");
+    run(C, "popClose()");
+    run(C, 'nav("#/colab/events/colab%3Acarol")');
+    has(el(C, "drwp").innerHTML, "池事件", "成员应可打开池事件抽屉");
+    run(C, "closeDrw()");
+    page(C, "#/colab/shared/colab%3Acarol");
     ok(!hSharedMem.includes("data-compute-ai="), "shared 态顶栏不应再渲染泛用「复制给 AI」按钮");
     has(hSharedMem, 'class="copy-id sm" data-copy="colab:carol"', "shared 态顶栏应提供可点击复制的池 ID");
     has(hSharedMem, 'data-colab-mydrive="colab:frank"');
@@ -5231,8 +5253,9 @@ module.exports = function register(ctx) {
     ok(run(C, 'route().kind === "disk" && route().tab === "drive" && route().id === "colab:carol"'), "正确解析 #/disk/drive/<pool_id>");
     const hColab = page(C, "#/colab/mine");
     clean(hColab, "#1374 Colab 池卡轻量 Drive 摘要");
-    has(hColab, 'data-colab-drive-strip="colab:boss"', "Colab 池卡底部展示轻量 Drive 摘要");
-    has(hColab, 'href="#/disk/drive/colab%3Aboss"', "Colab 池卡摘要直达共享盘对应池");
+    has(hColab, 'data-colab-drive-row="colab:boss"', "Colab 资源框内展示紧凑 Drive 行");
+    has(hColab, 'href="#/disk/drive/colab%3Aboss"', "Colab 资源框 Drive 行直达共享盘对应池");
+    ok(!hColab.includes('data-colab-drive-strip='), "Colab 池卡已删除底部独立 Drive 横条");
     ok(!hColab.includes("按成员与公共目录占用分布"), "Colab 池卡已删除原重复大表");
 
     // 6. 仅成员视角（无个人池）：第一区不占版面、直接置顶第二区
@@ -6052,29 +6075,48 @@ module.exports = function register(ctx) {
     has(h, "已约 24.0 GiB 显存 · 16.0 G 内存 · 6.0 核");
     ok(!h.includes("已约 预留"), "拼卡底栏不得出现「已约 预留」重复文案");
 
-    // 4. 池级审计事件折叠区与直达链接
-    has(h, 'data-cfold="colab-events:colab:boss"');
-    has(h, 'href="#/log?host=colab%3Aboss"');
-    has(h, "池事件");
-
-    // 5. CU 账本分类空烧汇总、时长/估算单价列、时间窗切换与加载更多解除 30 条硬截断
-    has(h, 'data-colab-cu-kinds="colab:boss"');
-    has(h, "空烧 5.0 CU");
-    has(h, "时长");
-    has(h, "估算单价");
-    has(h, 'data-cp-act="cu-win"');
-    await run(C, 'loadColabLedger("colab:boss", {win: "7d", limit: 50})');
-    const hLed = el(C, "view").innerHTML;
-    clean(hLed, "#1646 CU 账本加载后");
-    ok((hLed.match(/data-label="估算单价"/g) || []).length === 50, "应解除前 30 条硬截断，渲染全部 50 条");
-    has(hLed, 'data-cp-act="cu-more"');
-    has(hLed, "2.5/h");
-    has(hLed, "估");
-    // 快照更新时若 CU 账本折叠区已展开，应按当前时间窗与已选 limit 静默重拉刷新，不卡旧值
-    run(C, 'const f = ST.get("cardOpen", {}); f["colab-cu:colab:boss"] = true; ST.set("cardOpen", f); D.generated += 60; colabCuFoldSec(D.colab_pools[0], D.generated);');
+    // 4. 主卡底部不再有折叠条，顶栏「更多 ▾」提供 CU 抽屉与池事件抽屉入口
+    ok(!h.includes('data-cfold="colab-events:colab:boss"') && !h.includes('data-cfold="colab-cu:colab:boss"'), "主卡底部不应再渲染池事件或 CU 折叠区");
+    ok(!h.includes('data-colab-drive-strip='), "主卡底部不应再渲染独立 Drive 横条");
+    run(C, 'popToggle("menu:colab-pool-more", "colab:boss"); render(false);');
+    const hMore = el(C, "view").innerHTML;
+    has(hMore, 'data-drw="#/colab/cu/colab%3Aboss"', "池顶栏更多菜单应含 CU 额度与扣费明细");
+    has(hMore, 'data-drw="#/colab/events/colab%3Aboss"', "池顶栏更多菜单应含池事件");
+    run(C, "popClose()");
+    run(C, 'nav("#/colab/events/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 25));
-    ok(ledgerCalls >= 2, "快照更新后应自动静默重拉已展开的 CU 账本");
-    const hLedRef = el(C, "view").innerHTML;
+    const hEvDrw = el(C, "drwp").innerHTML;
+    clean(hEvDrw, "#1717 池事件抽屉");
+    has(hEvDrw, "池事件");
+    has(hEvDrw, 'href="#/log?host=colab%3Aboss"');
+    ok((hEvDrw.match(/全部记录 →/g) || []).length === 1, "池事件抽屉顶部仅保留 1 处「全部记录 →」");
+
+    // 5. CU 独立抽屉自动加载、分类空烧汇总、时长/估算单价列、时间窗切换与加载更多解除 30 条硬截断
+    run(C, 'nav("#/colab/cu/colab%3Aboss")');
+    const hCuSnap = el(C, "drwp").innerHTML;
+    clean(hCuSnap, "#1717 CU 独立抽屉首帧快照");
+    has(hCuSnap, 'data-colab-cu-kinds="colab:boss"');
+    has(hCuSnap, "空烧 5.0 CU");
+    has(hCuSnap, "时长");
+    has(hCuSnap, "估算单价");
+    has(hCuSnap, 'data-cp-act="cu-win"');
+    await new Promise(r => setTimeout(r, 25));
+    ok(ledgerCalls >= 1, "打开 CU 抽屉应自动加载最新账本");
+    const hCuLoaded = el(C, "drwp").innerHTML;
+    clean(hCuLoaded, "#1646 CU 账本打开后自动加载");
+    ok((hCuLoaded.match(/data-label="估算单价"/g) || []).length === 50, "应解除前 30 条硬截断，渲染全部 50 条");
+    has(hCuLoaded, 'data-cp-act="cu-more"');
+    has(hCuLoaded, "2.5/h");
+    has(hCuLoaded, "估");
+    await run(C, 'loadColabLedger("colab:boss", {win: "7d", limit: 50})');
+    const hLed = el(C, "drwp").innerHTML;
+    has(hLed, "100.0 CU", "切换时间窗重拉后应更新账本总额");
+    const prevLedgerCalls = ledgerCalls;
+    // 快照更新时若 CU 抽屉打开着，应按当前时间窗与已选 limit 静默重拉刷新，不卡旧值
+    run(C, 'D.generated += 60; render(false);');
+    await new Promise(r => setTimeout(r, 25));
+    ok(ledgerCalls > prevLedgerCalls, "快照更新后应自动静默重拉已打开的 CU 抽屉");
+    const hLedRef = el(C, "drwp").innerHTML;
     has(hLedRef, "100.0 CU", "静默重拉后应更新账本总额，不卡在旧值 62.5");
     ok(run(C, 'COLAB_LEDGER["colab:boss"].win === "7d" && COLAB_LEDGER["colab:boss"].limit === 50'), "静默刷新应保留当前时间窗与已加载条数");
 
@@ -6128,8 +6170,18 @@ module.exports = function register(ctx) {
     has(hEn, "7d total ");
     has(hEn, "GPU-hours");
     has(hEn, "Memory");
-    has(hEn, "Pool events");
-    has(hEn, "Idle burn");
+    has(hEn, "Details →");
+    run(CEn, 'popToggle("menu:colab-pool-more", "colab:boss"); render(false);');
+    has(el(CEn, "view").innerHTML, "Pool events");
+    has(el(CEn, "view").innerHTML, "CU lots &amp; charge ledger");
+    run(CEn, "popClose()");
+    run(CEn, 'nav("#/colab/events/colab%3Aboss")');
+    has(el(CEn, "drwp").innerHTML, "Pool events");
+    has(el(CEn, "drwp").innerHTML, "All logs →");
+    run(CEn, 'nav("#/colab/cu/colab%3Aboss")');
+    has(el(CEn, "drwp").innerHTML, "Idle burn");
+    const enDrwStrip = el(CEn, "drwp").innerHTML.replaceAll(snap.colab_pools[0].label, "").replace(/Boss 共享池|拼卡示例|研究项目 [AB]|实验 [AB]|主项目|训练示例/g, "");
+    ok(!/[\u4e00-\u9fff]/.test(enDrwStrip.replace(/<[^>]+>/g, "")), "英文模式 CU 抽屉不应残留裸中文");
   });
 
   ta("overview", "#1647/#1651/#1682 Colab 池内可拖动时间线（默认近景、四档分段切换、常驻空态、拖拽缩放、按需历史拉取、截断/403/切池复位与双语）与 R2 预览外排队 ETA 回归", async () => {
@@ -6179,6 +6231,8 @@ module.exports = function register(ctx) {
     has(hEmpty, 'data-colab-tl-empty="1"', "空池应展示清爽空态提示");
     has(hEmpty, "当前窗口内暂无运行或排队记录，可向左拖动查看更早历史");
     has(hEmpty, 'class="colab-tl-now"', "空池时间线应保留 now 红竖线");
+    const emptyHm = hEmpty.match(/<svg class="colab-tl-svg"[^>]*height="([\d.]+)"/);
+    ok(emptyHm && Number(emptyHm[1]) === 76, `Colab 空池时间线应与单行实例高度对齐（18+36+4+18=76）：height=${emptyHm && emptyHm[1]}`);
     const emptyGeom = run(CEmpty, 'COLAB_TL_GEOM["colab:boss"]');
     ok(emptyGeom && (emptyGeom.t1 - emptyGeom.t0) === 6 * 3600, `空池近景应落回 6h 紧凑窗，实际=${emptyGeom && (emptyGeom.t1 - emptyGeom.t0)}`);
     // 无在跑/排队但有 6h 内刚完成任务时，近景适度左扩包住（总宽仍 < 24h）；仅有更早完成任务时保持 6h

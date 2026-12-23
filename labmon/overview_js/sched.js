@@ -3694,7 +3694,9 @@ function recSlice(f, n, empty = t("member.sh_rec_empty"), o = {}) {
   if (c.off) return `<div class="empty">${esc(t("member.sh_rec_offline"))}</div>`;
   if (!c.rows) return `<div class="empty">${esc(t("member.sh_rec_loading"))}</div>`;
   return (c.rows.length ? recList(c.rows, {showHost: !f.host && !o.hideHost, hideTo: !!o.hideTo}) : `<div class="empty">${esc(empty)}</div>`)
-    + `<div class="sm" style="margin-top:6px"><a href="${esc(href)}">${esc(moreLabel)}</a>${c.err ? ` <span class="rn-err">${esc(c.err)}</span>` : ""}</div>`;
+    + (o.hideMore
+      ? (c.err ? `<div class="sm rn-err" style="margin-top:6px">${esc(c.err)}</div>` : "")
+      : `<div class="sm" style="margin-top:6px"><a href="${esc(href)}">${esc(moreLabel)}</a>${c.err ? ` <span class="rn-err">${esc(c.err)}</span>` : ""}</div>`);
 }
 // 折叠态仅读已有缓存不发请求（#519），展开后由 recSlice 按需拉取
 const recNote = (f, n) => { const r = RECS[recQ(f, n)]?.rows; return r?.length ? tsHM(r[0].t) : r ? t("member.sh_none_short") : ""; };

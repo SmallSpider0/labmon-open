@@ -2914,15 +2914,19 @@ function colabCompactResBars(p, liveEntries, now) {
   } else {
     rows.push({label: t("colab.res_lbl_mem"), msgHtml: `<span class="sm mut">${esc(hasInst ? t("colab.res_mem_wait") : t("colab.res_mem_none"))}</span>`});
   }
-  const cuStrip = `<div class="colab-cu-strip${cuLow ? " is-low" : ""}" ${cuTipParts.length ? tip(cuTipParts.join("\n")) : ""}><span class="pres-lbl">CU</span><span class="colab-cu-val sm num${cuLow ? " bad" : bal == null ? " mut" : ""}">${bal != null ? esc(cuShort) : unsyncedCuHtml}${helpTip("colab_cu")}</span></div>`;
-  const syncing = !!COLAB_SYNCING[p.pool_id];
+  const pid = p.pool_id;
+  const cuHref = DH.colabCu(pid);
+  const cuLink = `<a class="colab-res-lnk sm nw" href="${esc(cuHref)}" data-drw="${esc(cuHref)}">${esc(t("colab.res_detail_link"))}</a>`;
+  const cuStrip = `<div class="colab-cu-strip${cuLow ? " is-low" : ""}"><span class="pres-lbl">CU</span><span class="colab-cu-val sm num${cuLow ? " bad" : bal == null ? " mut" : ""}"${cuTipParts.length ? " " + tip(cuTipParts.join("\n")) : ""}>${bal != null ? esc(cuShort) : unsyncedCuHtml}${helpTip("colab_cu")}</span><span class="colab-res-acts">${cuLink}</span></div>`;
+  const driveStrip = colabDriveResRow(p);
+  const syncing = !!COLAB_SYNCING[pid];
   const needSyncBtn = !!(p.is_owner && p.provider_online && (stale || bal == null || syncing));
   const canSync = !!(needSyncBtn && LIVE && ME?.write !== false && !syncing);
   const syncBtn = needSyncBtn
-    ? `<button type="button" class="btn mini-btn colab-sync-btn" data-cp-act="sync-provider" data-cpid="${esc(p.pool_id)}"${canSync ? "" : " disabled"} ${tip(t("colab.res_sync_tip"))}>${esc(syncing ? t("colab.res_syncing") : t("colab.res_sync_now"))}</button>`
+    ? `<button type="button" class="btn mini-btn colab-sync-btn" data-cp-act="sync-provider" data-cpid="${esc(pid)}"${canSync ? "" : " disabled"} ${tip(t("colab.res_sync_tip"))}>${esc(syncing ? t("colab.res_syncing") : t("colab.res_sync_now"))}</button>`
     : "";
   const rightHtml = `${utilChip}${p.updated ? `<span class="sm mut">${esc(t("colab.res_synced_at", {ts: tsNear(p.updated)}))}</span>` : ""}${syncBtn}`;
-  return resWaterBox({rightHtml, rows, footerHtml: cuStrip});
+  return resWaterBox({rightHtml, rows, footerHtml: cuStrip + driveStrip});
 }
 
 /** 同卡各任务的日志与停单都按尝试编号定位，整机释卡只给单任务。
@@ -3430,23 +3434,37 @@ async function loadColabLedger(pid, opts = {}) {
 }
 
 /**
- * 底部第 3 块之二：默认折叠「CU 额度批次与扣费明细」（池主展示 90 天 FIFO 批次 + 拆账表；支持分类空烧汇总、时间窗与分页加载更多）。
- * @param {any} p
- * @param {number} now
+ * 独立侧滑抽屉「CU 额度与扣费明细」（#/colab/cu/<pool_id>）：池主展示 90 天 FIFO 批次 + 拆账表，支持分类空烧汇总、时间窗与分页加载更多。
+ * @param {string} pid
  */
-function colabCuFoldSec(p, now) {
-  const isOwner = !!p.is_owner;
-  const pid = p.pool_id;
-  const fKey = `colab-cu:${pid}`;
-  const isOpen = !!ST.get("cardOpen", {})[fKey];
-  const lots = isOwner && Array.isArray(p.lots) ? p.lots : [];
-  const lotsHtml = isOwner
-    ? (lots.length ? colabLotsHtml({lots, subscription: p.subscription, showSingle: true}, now) : `<div class="sm mut">${esc(t("colab.cu_lots_empty"))}</div>`)
-    : "";
-  const st = COLAB_LEDGER[pid] || null;
-  if (LIVE && isOpen && st?.loaded && st.snapGen !== D.generated && !st.busy && st.syncErrGen !== D.generated) {
-    Promise.resolve().then(() => loadColabLedger(pid, {win: st.win, limit: st.limit, silent: true}));
+function colabCuDrawer(pid) {
+  const p = colabPoolsList().find(x => x.pool_id === pid);
+  if (!p) {
+    return dHead(`<span class="fav">${icon("dash")}</span>`, esc(t("colab.hd_cu_detail")), esc(pid))
+      + `<div class="db"><div class="empty">${esc(t("colab.cu_drw_empty"))}</div></div>`
+      + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
   }
+  const isOwner = !!p.is_owner;
+  const now = D.generated || Date.now() / 1000;
+  const isFreshOpen = DKEY !== `colabcu:${pid}`;
+  const st = COLAB_LEDGER[pid] || null;
+  if (LIVE && !st?.busy && (isFreshOpen || !st?.loaded || st.snapGen !== D.generated) && (isFreshOpen || st?.syncErrGen !== D.generated)) {
+    const nextWin = st?.win || "all";
+    const nextLim = st?.limit || COLAB_LEDGER_PAGE;
+    const silent = !!st?.loaded;
+    Promise.resolve().then(() => {
+      if (DKEY !== `colabcu:${pid}`) return;
+      const cur = COLAB_LEDGER[pid];
+      if (cur?.busy) return;
+      if (!isFreshOpen && cur?.loaded && cur.snapGen === D.generated) return;
+      if (!isFreshOpen && cur?.syncErrGen === D.generated) return;
+      loadColabLedger(pid, {win: nextWin, limit: nextLim, silent});
+    });
+  }
+  const lots = isOwner && Array.isArray(p.lots) ? p.lots : [];
+  const lotsSec = isOwner
+    ? `<section class="card"><div class="chd wrap"><b>${esc(t("colab.cu_lots_title"))}</b><span class="sp"></span><span class="sm mut num">${esc(lots.length ? t("colab.cu_lots_cnt", {n: lots.length}) : t("colab.cu_lots_none"))}</span></div>${lots.length ? colabLotsHtml({lots, subscription: p.subscription, showSingle: true}, now) : `<div class="sm mut">${esc(t("colab.cu_lots_empty"))}</div>`}</section>`
+    : "";
   const curWin = st?.win || "all";
   const ledger = st?.data || D?._colab_ledger?.[pid] || p.cu_summary || {};
   const rows = Array.isArray(ledger.rows) ? ledger.rows : [];
@@ -3490,7 +3508,7 @@ function colabCuFoldSec(p, now) {
       <div class="colab-cu-kleg">${chips.join("")}</div>
     </div>`;
   }
-  const headRow = `<div class="colab-cu-hd" style="margin-top:${isOwner ? "10px" : "2px"}">
+  const headRow = `<div class="colab-cu-hd">
     <div class="sub" style="margin:0" ${tip(`${fmtCuFull(totCuVal)} CU`)}>${esc(t("colab.cu_tbl_sum", {title: colabIsShared(p) ? t("colab.cu_tbl_shared") : t("colab.cu_tbl_solo"), cu: fmtCu(totCuVal)}))}</div>
     <span class="sp"></span>
     ${winSeg}
@@ -3526,42 +3544,27 @@ function colabCuFoldSec(p, now) {
   } else if (!st?.busy) {
     tblHtml = `<div class="sm mut" style="margin-top:6px">${esc(curWin !== "all" ? t("colab.cu_empty_win") : t("colab.cu_tbl_empty"))}</div>`;
   }
-  const titleTxt = isOwner ? t("colab.cu_fold_owner") : t("colab.cu_fold_mem");
-  const sumNote = isOwner
-    ? `${lots.length ? t("colab.cu_lots_cnt", {n: lots.length}) : t("colab.cu_lots_none")}${rows.length ? ` · ${t("colab.cu_rows_cnt", {n: rows.length})}` : ""}`
-    : (rows.length ? t("colab.cu_rows_cnt", {n: rows.length}) : t("colab.cu_rows_none"));
-  return poolFoldSec({
-    cls: "colab-cu-fold",
-    attrs: ` data-cfold="${esc(fKey)}"`,
-    open: isOpen,
-    title: titleTxt,
-    metaHtml: `<span class="sm mut num">${esc(sumNote)}</span>`,
-    bodyCls: "pool-racks-body colab-cu-body",
-    bodyHtml: `${lotsHtml}${headRow}${kindBarHtml}${errLine}${loadingLine}${tblHtml}`,
-  });
+  const titleTxt = isOwner ? t("colab.hd_cu_detail") : t("colab.cu_drw_mem");
+  const ledgerSec = `<section class="card">${headRow}${kindBarHtml}${errLine}${loadingLine}${tblHtml}</section>`;
+  return dHead(`<span class="fav">${icon("dash")}</span>`, esc(titleTxt), esc(`${p.label || pid} · ${pid}`), "", helpTip("colab_cu"))
+    + `<div class="db">${lotsSec}${ledgerSec}</div>`
+    + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
 }
 
 /**
- * 底部第 4 块：默认折叠「池事件」（复用 recSlice 按 host=pool_id 懒加载审计事件，并附直达 #/log?host=<pid> 链接）。
- * @param {any} p
+ * 独立侧滑轻抽屉「池事件」（#/colab/events/<pool_id>）：复用 recSlice 拉取本池近期审计记录，顶部直达 #/log?host=<pid>。
+ * @param {string} pid
  */
-function colabEventsFoldSec(p) {
-  const pid = p.pool_id;
-  const fKey = `colab-events:${pid}`;
-  const isOpen = !!ST.get("cardOpen", {})[fKey];
+function colabEventsDrawer(pid) {
+  const p = colabPoolsList().find(x => x.pool_id === pid);
   const logHref = `#/log?host=${encodeURIComponent(pid)}`;
-  const note = isOpen ? "" : recNote({host: pid}, 8);
-  const body = isOpen
-    ? recSlice({host: pid}, 8, t("colab.ev_empty"), {hideHost: true, moreHref: logHref, moreLabel: t("colab.ev_all_link")})
-    : `<div class="sm mut"><a href="${esc(logHref)}">${esc(t("colab.ev_all_link"))}</a></div>`;
-  return poolFoldSec({
-    cls: "colab-events-fold",
-    attrs: ` data-cfold="${esc(fKey)}"`,
-    open: isOpen,
-    title: t("colab.ev_fold_title"),
-    metaHtml: `${note ? `<span class="sm mut num">${esc(note)}</span>` : ""}<a class="sm colab-ev-lnk" href="${esc(logHref)}">${esc(t("colab.ev_all_link"))}</a>`,
-    bodyHtml: body,
-  });
+  const allLink = `<a class="btn mini-btn" href="${esc(logHref)}">${esc(t("colab.ev_all_link"))}</a>`;
+  const body = p
+    ? `<section class="card"><div class="chd wrap"><b>${esc(t("colab.ev_recent_title"))}</b><span class="sp"></span>${allLink}</div>${recSlice({host: pid}, 20, t("colab.ev_empty"), {hideHost: true, hideMore: true, moreHref: logHref})}</section>`
+    : `<div class="empty">${esc(t("colab.ev_empty"))}</div>`;
+  return dHead(`<span class="fav">${icon("clock")}</span>`, esc(t("colab.ev_drw_title")), esc(p ? `${p.label || pid} · ${pid}` : pid))
+    + `<div class="db">${body}</div>`
+    + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
 }
 
 /**
@@ -5667,6 +5670,18 @@ function colabPoolHeaderActs(p) {
         drw: DH.colabEdit(pid),
       },
       {
+        label: t("colab.hd_cu_detail"),
+        sub: t("colab.hd_cu_detail_sub_owner"),
+        ico: "list",
+        drw: DH.colabCu(pid),
+      },
+      {
+        label: t("colab.ev_drw_title"),
+        sub: t("colab.hd_events_sub"),
+        ico: "clock",
+        drw: DH.colabEvents(pid),
+      },
+      {
         label: syncing ? t("colab.res_syncing") : t("colab.hd_sync_now"),
         sub: p.provider_online ? t("colab.hd_sync_sub_on") : t("colab.supply_unconf_lbl"),
         ico: "renew",
@@ -5698,6 +5713,18 @@ function colabPoolHeaderActs(p) {
       sub: t("colab.hd_pool_details_sub"),
       ico: "gear",
       drw: DH.colabEdit(pid),
+    },
+    {
+      label: t("colab.hd_cu_detail"),
+      sub: t("colab.hd_cu_detail_sub_mem"),
+      ico: "list",
+      drw: DH.colabCu(pid),
+    },
+    {
+      label: t("colab.ev_drw_title"),
+      sub: t("colab.hd_events_sub"),
+      ico: "clock",
+      drw: DH.colabEvents(pid),
     },
   ];
   if (dm?.state === "shared" && setup.autoSyncReady) {
@@ -6213,10 +6240,7 @@ function colabPoolCard(p, hostsById, now) {
   const timelineHtml = colabTimelineSec(p, hostsById, now);
   const bottomHtml = timelineHtml
     + colabQueueSec(p, hostsById, now)
-    + colabRacksSec(p, liveEntries, now)
-    + colabPoolDriveStrip(p)
-    + colabCuFoldSec(p, now)
-    + colabEventsFoldSec(p);
+    + colabRacksSec(p, liveEntries, now);
 
   return `<div class="card pool-card colab-pool-card" data-colab-pool="${esc(p.pool_id)}">
     <div class="pool-top">

@@ -1340,15 +1340,16 @@ module.exports = function register(ctx) {
     ok(iso.events.includes("drag") && iso.events.includes("wheel-zoom") && iso.events.includes("dblclick"), JSON.stringify(iso.events));
     ok(iso.spanAfterWheel < 7200 && Math.abs(iso.spanAfterDbl - iso.spanAfterWheel * 0.5) < 1, JSON.stringify(iso));
 
-    // 3) 总览空行场景使用共享 .tl-empty 且高度 >= 100px（不再是 32px 扁条）
+    // 3) 总览空行场景使用共享 .tl-empty，高度与单行轨道对齐（TL_EMPTY_H=36 -> svgH=68）
     const E = ovCtx(clone(OV), RR, "#/");
     run(E, 'TLH = {hs: [], showHost: true}; drawTimeline();');
     const etl = el(E, "tlbox").innerHTML;
     clean(etl, "#1653 总览空行时间线");
     has(etl, 'class="tl-stage"', "总览空行应包 .tl-stage");
     has(etl, 'class="tl-empty sm mut" data-tl-empty="1"', "总览空行应渲染共享空态提示");
+    has(etl, 'class="tl-empty-txt"', "空态提示应包裹半透明底衬防红线压字");
     has(etl, "当前窗口暂无记录，可拖动查看其他时段");
     const hm = etl.match(/<svg[^>]*height="([\d.]+)"/);
-    ok(hm && Number(hm[1]) >= 100, `总览空行画布不应压成 32px 扁条：height=${hm && hm[1]}`);
+    ok(hm && Number(hm[1]) === 68, `总览空行画布应与单行高度对齐（14+36+18=68）：height=${hm && hm[1]}`);
   });
 };

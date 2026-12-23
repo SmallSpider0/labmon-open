@@ -169,6 +169,17 @@ module.exports = function register(ctx) {
       ok(run(C, `location.hash === "#/host/srv-a" && !DKEY && !document.getElementById("drw").classList.contains("on")`), `${href} 关闭后未停回原主机页`);
       ok(run(C, `document.getElementById("main").scrollTop === 260`), `${href} 关闭后丢失滚动位置`);
     }
+    const CColab = accCtx({...OV, colab_pools: J("overview_colab.json").colab_pools}, ADMIN_ME, "#/host/srv-a");
+    installHist(CColab);
+    run(CColab, `document.getElementById("main").scrollTop = 260`);
+    for (const [href, dk] of [["#/colab/cu/colab:boss", "colabcu:colab:boss"], ["#/colab/events/colab:boss", "colabevents:colab:boss"]]) {
+      run(CColab, `nav(${JSON.stringify(href)})`);
+      ok(run(CColab, `route().kind === "host" && route().id === "srv-a"`), `${href} 不应跳走主机底页`);
+      ok(run(CColab, `DKEY === ${JSON.stringify(dk)} && document.getElementById("drw").classList.contains("on")`), `${href} 未打开抽屉 ${dk}`);
+      ok(run(CColab, `document.getElementById("main").scrollTop === 260`), `${href} 打开时丢失滚动位置`);
+      run(CColab, "closeDrw()");
+      ok(run(CColab, `location.hash === "#/host/srv-a" && !DKEY && !document.getElementById("drw").classList.contains("on")`), `${href} 关闭后未停回原主机页`);
+    }
     // 2) 在 #/me/security 打开 #/ext/new 与 #/hosts/scm/srv/srv-a：背景保持 #/me/security，关闭回 #/me/security（#756：#/me/tokens 已归并进 security）
     run(C, `nav("#/me/security"); nav("#/ext/new")`);
     ok(run(C, `route().kind === "me" && route().tab === "security" && DKEY === "ext:"`), "我的账号页打开外部机抽屉不应跳走");
@@ -198,11 +209,14 @@ module.exports = function register(ctx) {
       ["#/ext/srv-a", "home", undefined, "#/"],
       ["#/colab/edit/colab%3Aboss", "colab", undefined, "#/colab"],
       ["#/colab/edit/colab%3Aboss/members", "colab", undefined, "#/colab"],
+      ["#/colab/cu/colab%3Aboss", "colab", undefined, "#/colab"],
+      ["#/colab/events/colab%3Aboss", "colab", undefined, "#/colab"],
       ["#/hosts/scm/auto", "hosts", "scm", "#/hosts/scm"],
       ["#/pool/new", "pool", undefined, "#/pool"],
       ["#/people/OWNER", "people", undefined, "#/people"],
     ]) {
-      const D0 = accCtx(OV, ADMIN_ME, href);
+      const baseSnap = /^#\/colab\/(cu|events)\//.test(href) ? {...OV, colab_pools: J("overview_colab.json").colab_pools} : OV;
+      const D0 = accCtx(baseSnap, ADMIN_ME, href);
       installHist(D0);
       ok(run(D0, `route().kind === ${JSON.stringify(kind)} && route().tab === ${JSON.stringify(tab)} && !!DKEY`), `直达 ${href} 应回退默认底页 ${kind}`);
       run(D0, "closeDrw()");
@@ -1548,7 +1562,7 @@ function checkUiPlainLanguage(ctx) {
     // 3. 额外专项快照：临时实例、自动抢卡（含 tripped/needs_reconcile/cleanup_failed）、全主机档案、多卡
     for (const [file, routes] of [
       ["overview_ephemeral.json", ["#/", "#/hosts/colab", "#/colab", "#/host/colab-t4-01", "#/host/colab-l4-down"]],
-      ["overview_colab.json", ["#/", "#/colab", "#/colab/edit/colab%3Aboss", "#/colab/edit/colab%3Aboss/members", "#/colab/grab/colab%3Aboss"]],
+      ["overview_colab.json", ["#/", "#/colab", "#/colab/edit/colab%3Aboss", "#/colab/edit/colab%3Aboss/members", "#/colab/grab/colab%3Aboss", "#/colab/cu/colab%3Aboss", "#/colab/events/colab%3Aboss"]],
       ["overview_colab_guard.json", ["#/colab", "#/colab/grab/colab%3Arescue", "#/colab/grab/colab%3Amemberoff"]],
       ["overview_colab_invite.json", ["#/", "#/colab", "#/colab/edit/colab%3Aboss", "#/me"]],
       ["overview_grab.json", ["#/hosts/scm", "#/hosts/scm/grab", "#/hosts/scm/grab/srv%3Asrv-g"]],
