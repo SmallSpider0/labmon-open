@@ -2805,7 +2805,7 @@ function colabEndedCuMeta(e) {
 }
 
 /**
- * 生成已结束临时实例的紧凑任务摘要 HTML（仅消费后端已按权限裁剪的 done / lost_jobs / project）。
+ * 生成已结束临时实例的紧凑任务摘要 HTML（仅消费后端已按权限裁剪的 done / lost_jobs；项目名移至卡片底栏）。
  * @param {any} e
  * @returns {string}
  */
@@ -2815,7 +2815,6 @@ function colabEndedTaskSummary(e) {
   const done = (Array.isArray(e?.done) ? e.done : []).filter(r => r && !lostIds.has(String(r.name || "")));
   /** @type {string[]} */
   const parts = [];
-  if (e?.project) parts.push(`<span>${esc(e.project)}</span>`);
   if (done.length) {
     const names = done.slice(0, 2).map(r => String(r.name || t("colab.ended_task_fallback"))).join(t("colab.sep_comma"));
     const more = done.length > 2 ? t("colab.ended_task_more", {n: done.length}) : "";
@@ -2825,19 +2824,19 @@ function colabEndedTaskSummary(e) {
   if (lost.length) {
     parts.push(`<span class="colab-ended-lost">${esc(t("colab.ended_task_lost", {ids: lost.map(j => j.id).join(t("colab.sep_comma"))}))}</span>`);
   }
-  if (!done.length && !lost.length && !e?.project) return "";
-  return `<div class="colab-ended-tasks sm mut">${parts.join('<span class="mut">·</span>')}</div>`;
+  if (!parts.length) return "";
+  return `<div class="colab-ended-tasks">${parts.join('<span class="mut">·</span>')}</div>`;
 }
 
 /**
- * 渲染 Colab 池近期已结束历史实例列表（点击行复用 hostDrawer 的 ephemeral_ended 详情抽屉）。
+ * 渲染 Colab 池近期已结束历史实例卡片网格（复用 .pracks 自适应列宽，整卡与「详情 ›」点击复用 hostDrawer）。
  * @param {any[]} endedEntries
  * @param {number} now
  * @returns {string}
  */
 function colabEndedListHtml(endedEntries, now) {
   if (!endedEntries.length) return `<div class="empty">${esc(t("colab.ended_empty"))}</div>`;
-  return `<div class="colab-ended-list">${endedEntries.map(e => {
+  return `<div class="pracks colab-ended-list">${endedEntries.map(e => {
     const spec = ephemeralSpec(e);
     const m = ephEndedMeta(e, now);
     const up = ephemeralUptime(e, now);
@@ -2851,20 +2850,24 @@ function colabEndedListHtml(endedEntries, now) {
     }
     const taskHtml = colabEndedTaskSummary(e);
     const dh = DH.host(e.id);
+    const proj = e?.project ? String(e.project) : "";
     return `<div class="colab-ended-row link" tabindex="0" role="button" data-drw="${esc(dh)}" data-colab-ended="${esc(e.id)}" aria-label="${esc(t("colab.ended_aria", {spec}))}">
-      <div class="colab-ended-main">
-        <div class="colab-ended-hd">
+      <div class="colab-ended-hd">
+        <div class="colab-ended-title">
           <span class="colab-ended-spec">${icon("cloud")}<b>${esc(spec)}</b></span>
           <span class="badge ${m.badgeCls} tag-sm" ${tip(m.tip)}>${esc(m.badgeLabel)}</span>
-          ${cuMeta ? `<span class="colab-ended-cu sm num" ${tip(cuMeta.tip)}>${esc(cuMeta.text)}</span>` : ""}
         </div>
-        <div class="colab-ended-meta sm mut">
-          <span class="num" ${tip(up.tip)}>${timeHtml}</span>
-          <span>${esc(m.note)}</span>
-        </div>
+        ${cuMeta ? `<span class="colab-ended-cu sm num" ${tip(cuMeta.tip)}>${esc(cuMeta.text)}</span>` : ""}
+      </div>
+      <div class="colab-ended-body sm mut">
+        <div class="colab-ended-meta num" ${tip(up.tip)}>${timeHtml}</div>
+        ${m.note ? `<div class="colab-ended-reason" ${tip(m.note)}>${esc(m.note)}</div>` : ""}
         ${taskHtml}
       </div>
-      <span class="colab-ended-go sm mut" aria-hidden="true">${esc(t("colab.ended_go"))}</span>
+      <div class="colab-ended-ft sm">
+        ${proj ? `<span class="colab-ended-proj mut" title="${esc(proj)}">${esc(proj)}</span>` : `<span class="colab-ended-proj"></span>`}
+        <span class="colab-ended-go mut" aria-hidden="true">${esc(t("colab.ended_go"))}</span>
+      </div>
     </div>`;
   }).join("")}</div>`;
 }
@@ -3101,11 +3104,11 @@ function colabRacksSec(p, liveEntries, now) {
   const endedEntries = colabPoolEndedEntries(p);
   const hasEnded = endedEntries.length > 0;
   const activeTab = !hasEnded ? "live" : (COLAB_RACKS_TAB[p.pool_id] || (cards.length > 0 ? "live" : "history"));
-  const tabBar = hasEnded
-    ? `<div class="colab-racks-bar"><div class="seg colab-racks-seg" role="tablist" aria-label="${esc(t("colab.rack_tab_aria"))}">
+  const tabSeg = hasEnded
+    ? `<div class="seg colab-racks-seg" role="tablist" aria-label="${esc(t("colab.rack_tab_aria"))}">
         <button type="button" role="tab" class="${activeTab === "live" ? "on" : ""}" aria-selected="${activeTab === "live"}" data-cp-act="racks-tab" data-cpid="${esc(p.pool_id)}" data-tab="live">${esc(t("colab.rack_tab_live", {n: cards.length}))}</button>
         <button type="button" role="tab" class="${activeTab === "history" ? "on" : ""}" aria-selected="${activeTab === "history"}" data-cp-act="racks-tab" data-cpid="${esc(p.pool_id)}" data-tab="history">${esc(t("colab.rack_tab_history", {n: endedEntries.length}))}</button>
-      </div></div>`
+      </div>`
     : "";
   const fKey = `colab-racks:${p.pool_id}`;
   const savedFold = ST.get("cardOpen", {})[fKey];
@@ -3113,15 +3116,20 @@ function colabRacksSec(p, liveEntries, now) {
   const liveBody = cards.length
     ? `<div class="pracks">${cards.join("")}</div>`
     : `<div class="empty">${t("colab.rack_empty_live", {pid: `<code>${esc(p.pool_id)}</code>`})}</div>`;
-  const body = tabBar + (activeTab === "history" ? colabEndedListHtml(endedEntries, now) : liveBody);
-  const sumParts = [t("colab.rack_sum_live", {n: liveEntries.length})];
-  if ((p.adoptable_sessions || []).length) sumParts.push(t("colab.rack_sum_adopt", {n: p.adoptable_sessions.length}));
-  if (hasEnded) sumParts.push(t("colab.rack_sum_hist", {n: endedEntries.length}));
+  const body = activeTab === "history" ? colabEndedListHtml(endedEntries, now) : liveBody;
+  const adoptN = (p.adoptable_sessions || []).length;
+  const sumParts = hasEnded
+    ? (adoptN ? [t("colab.rack_sum_adopt", {n: adoptN})] : [])
+    : [t("colab.rack_sum_live", {n: liveEntries.length}), ...(adoptN ? [t("colab.rack_sum_adopt", {n: adoptN})] : [])];
+  const sumMeta = sumParts.length ? `<span class="sm mut num">${esc(sumParts.join(" · "))}</span>` : "";
   return poolFoldSec({
+    cls: "colab-racks-fold",
     attrs: ` data-cfold="${esc(fKey)}"`,
     open: isOpen,
     title: t("colab.rack_title"),
-    metaHtml: `${helpTip("colab_instances")}<span class="sm mut num">${esc(sumParts.join(" · "))}</span>`,
+    metaHtml: `${helpTip("colab_instances")}${sumMeta}`,
+    rightHtml: tabSeg,
+    hintText: hasEnded ? "" : t("member.sh_toggle_fold"),
     bodyHtml: body,
   });
 }
@@ -8141,7 +8149,14 @@ async function colabInvAcceptSubmit(pid, iid) {
  */
 async function colabPoolAct(act, d = {}) {
   if (act === "racks-tab" && d.cpid) {
-    COLAB_RACKS_TAB[String(d.cpid)] = d.tab === "history" ? "history" : "live";
+    const pid = String(d.cpid);
+    COLAB_RACKS_TAB[pid] = d.tab === "history" ? "history" : "live";
+    const f = ST.get("cardOpen", {});
+    const fKey = `colab-racks:${pid}`;
+    if (f[fKey] === false) {
+      f[fKey] = true;
+      ST.set("cardOpen", f);
+    }
     render(false);
     return;
   }

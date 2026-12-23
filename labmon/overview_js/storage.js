@@ -3204,7 +3204,7 @@ function ephEndedRows(es, where) {
   }).join("")}</div>`;
 }
 // 一段「刚结束的临时实例」：标题、清除全部、反馈与列表（总览与「我的 Colab」共用；总览的折叠标题已写了名字与个数，title=false 时只留中断数）
-function ephEndedSec(es, where, title = true) {
+function ephEndedSec(es, where, title = true, showInfo = true) {
   if (!es.length) return "";
   const relN = es.filter(e => e?.releasing).length;
   const lostN = es.filter(ephEndedLost).length;
@@ -3213,8 +3213,13 @@ function ephEndedSec(es, where, title = true) {
   if (lostN) parts.push(`<span style="color:var(--bad)">${esc(t("disk.eph_lost_n", {count: lostN}))}</span>`);
   const tagHtml = parts.join(t("disk.eph_head_tags_sep"));
   const headText = relN === es.length ? t("disk.eph_head_rel") : t("disk.eph_head_ended");
-  return `<div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px">${title ? `<b class="sm">${esc(headText)}</b><span class="sm mut">${t("disk.eph_head_count", {count: es.length, tags: tagHtml ? `${esc(t("disk.eph_head_tags_sep"))}${tagHtml}` : ""})}</span>` : tagHtml ? `<span class="sm">${tagHtml}</span>` : ""}
-      <span class="sm mut" ${tip(t("disk.eph_info_tip"))}>ⓘ</span><span class="sp"></span>${ephCleanAllPop(es, where)}</div>
+  const cleanAll = ephCleanAllPop(es, where);
+  const showBar = title || tagHtml || showInfo || cleanAll;
+  const barHtml = showBar
+    ? `<div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px">${title ? `<b class="sm">${esc(headText)}</b><span class="sm mut">${t("disk.eph_head_count", {count: es.length, tags: tagHtml ? `${esc(t("disk.eph_head_tags_sep"))}${tagHtml}` : ""})}</span>` : tagHtml ? `<span class="sm">${tagHtml}</span>` : ""}
+      ${showInfo ? `<span class="sm mut" ${tip(t("disk.eph_info_tip"))}>ⓘ</span>` : ""}<span class="sp"></span>${cleanAll}</div>`
+    : "";
+  return `${barHtml}
     ${EPH_CLEAN_MSG?.where === where ? `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>` : ""}
     ${EPH_CLEAN_ERR?.where === where ? `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>` : ""}
     ${ephEndedRows(es, where)}`;
@@ -3225,7 +3230,7 @@ function ephEndedCard(e, where = "host") {
   const foot = `<div class="sm mut" style="margin-top:6px">${t("disk.eph_card_foot", {back: isDrw ? "" : t("disk.eph_card_back")})}</div>`;
   const hd = e?.releasing ? t("disk.eph_card_hd_rel") : t("disk.eph_card_hd_ended");
   return `<div class="card"><div class="chd wrap">${hd}</div>
-    <div style="padding:${isDrw ? "0" : "0 14px 12px"}">${ephEndedSec([e], where, false)}${foot}</div></div>`;
+    <div style="padding:${isDrw ? "0" : "0 14px 12px"}">${ephEndedSec([e], where, false, false)}${foot}</div></div>`;
 }
 // 清除刚结束临时实例的记录（POST /api/ephemeral/cleanup，#366）：只删看板上的状态与曲线文件，保留 30 天用量
 let EPH_CLEAN_MSG = null, EPH_CLEAN_ERR = null, EPH_CLEAN_T = 0;

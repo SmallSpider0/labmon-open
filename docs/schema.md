@@ -169,7 +169,7 @@
 
 工作台快照存于 `<状态根>/overview/snapshot.json`（页面经 `/overview.json` 获取），不计入项目 schema 号。核心顶层与主机字段如下：
 
-- **`ephemeral_ended[]`**：刚结束的临时实例（不进 `hosts` 与 `occ`），含 `{id, label, project, ephemeral: true, spec, accel, instance_id, started_at, down_at, released, release_reason, error, lost_jobs, cu_rate, done}`；已释放保留 1 小时，中断任务保留 24 小时。`hosts[]` 仅含在线临时主机。
+- **`ephemeral_ended[]`**：刚结束的临时实例（不进 `hosts` 与 `occ`），含 `{id, label, project, ephemeral: true, spec, accel, instance_id, started_at, down_at, released, release_reason, error, lost_jobs, cu_rate, done}`；已结束记录统一保留 7 天。`hosts[]` 仅含在线临时主机。
 - **`hosts[]`**：每台在用主机一条。
   - **连通与 worker 状态**：`error`（连通失败，入掉线判定）、`status_error`（状态文件损坏，不算掉线、不自动拉起）、`worker_up`（状态在 `STALE_S` 内新鲜）、`worker_alive`（核实进程在）、`worker_slow`（状态过期但进程在，不自动拉起）、`lan_off`、`borrow`。
   - **能力与标签**：每台主机统一携带 `caps`（静态能力结构）、`tags`（至多 4 个展示标签）与 `unsupported`（`{feature_key: 自然中文原因}`，仅含不支持项）；三字段均无时间戳不打穿 `ETag`/`304`，管理员与普通用户视图均保留。另带分类字段 `platform_kind`、`share`、`standalone`、`host_kind`（`public|personal|owner_shared`）、`shared_count`。
