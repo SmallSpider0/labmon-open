@@ -1122,7 +1122,8 @@ module.exports = function register(ctx) {
     has(hColab, 'class="colab-cu-strip');
     ok(!hColab.includes("实时水位与额度"), "已统一为「实时资源水位」");
     const folds = hColab.match(/class="dfold pool-racks-fold/g) || [];
-    ok(folds.length === 3, `池卡底部三处折叠区（实例、CU 拆账、池事件）应统一使用 pool-racks-fold，实得 ${folds.length}`);
+    ok(folds.length === 2, `池卡底部两处折叠区（CU 拆账、池事件）应统一使用 pool-racks-fold，实得 ${folds.length}`);
+    has(hColab, 'class="colab-racks-sec"', "Colab 实例区应常驻展开而不使用折叠壳");
     const hDrive1173 = page(C, "#/disk/drive");
     has(hDrive1173, "检测到已离池成员残留目录", "共享盘 Drive 页应识别离池残留目录");
     has(hDrive1173, "28.0 GiB", "应正确将 shared 字节换算为 GiB");
@@ -4946,7 +4947,7 @@ module.exports = function register(ctx) {
     has(hOwnOn, '<b class="prc-nm" title="colab-very-long-session-title-a100-hm-01">');
     has(hOwnOn, '</span><span class="prc-meta"><span class="prc-sp num">');
     has(hOwnOn, '<span class="prc-ft-l sm mut" title="colab-very-long-instance-id-9876543210">');
-    has(hOwnOn, '<b class="prc-nm" title="manual-long-colab-session-name-02">manual-long-colab-session-name-02</b>');
+    has(hOwnOn, '<b class="colab-manual-nm" title="manual-long-colab-session-name-02">manual-long-colab-session-name-02</b>');
     // 同步核对共有算力池同款 .prc 卡片结构
     const CPool = mkCtx(ovSrc, structuredClone(OV), {hash: "#/pool", filename: "overview.js", me: meAdminMember});
     CPool.RR = RR;
@@ -5026,26 +5027,32 @@ module.exports = function register(ctx) {
     const carolIds = run(C, 'colabPoolEndedEntries(D.colab_pools.find(p => p.pool_id === "colab:carol")).map(e => e.id)');
     ok(carolIds.join(",") === "colab-carol-ended-ok", "colab:carol 应仅筛选本池 1 条");
 
-    // 2. 分段开关直接并入「Colab 实例」折叠标题行右侧，移除单独 .colab-racks-bar 与重复计数
+    // 2. 分段开关直接并入「Colab 实例」常驻标题行右侧，无折叠壳、不重复渲染顶部手工实例
     const hMine = page(C, "#/colab/mine");
     clean(hMine, "#1373 colab:boss 在线态");
     ok(!hMine.includes("colab-racks-bar"), "不应再渲染独立占行的 .colab-racks-bar");
-    const racksSumMine = hMine.match(/<details class="dfold pool-racks-fold colab-racks-fold" data-cfold="colab-racks:colab:boss"[^>]*><summary>([\s\S]*?)<\/summary>/);
-    ok(!!racksSumMine, "colab:boss 应渲染 colab-racks-fold 折叠标题");
-    has(racksSumMine[1], "可收编 2 台", "有可收编会话时保留简短提示");
-    ok(!racksSumMine[1].includes("在线 2 台") && !racksSumMine[1].includes("近期历史 2 台"), "有分段开关时左栏不重复拼在线/历史计数");
-    has(racksSumMine[1], 'class="seg colab-racks-seg"');
-    has(racksSumMine[1], 'data-cp-act="racks-tab" data-cpid="colab:boss" data-tab="live"');
-    has(racksSumMine[1], 'data-cp-act="racks-tab" data-cpid="colab:boss" data-tab="history"');
-    has(racksSumMine[1], "在线 (4)");
-    has(racksSumMine[1], "近期历史 (2)");
+    ok(!hMine.includes('data-cfold="colab-racks:'), "Colab 实例区不应再使用折叠壳 data-cfold");
+    const manualBarMine = hMine.match(/<div class="colab-manual-banner" data-colab-manual-banner="colab:boss">([\s\S]*?)<\/div>\s*<div class="colab-(?:supply|upgrade|drive|cli|grab|onboard)|<div class="colab-manual-banner" data-colab-manual-banner="colab:boss">([\s\S]*?)<div class="pool-ws-grid">/);
+    ok(!!manualBarMine, "有未收编手工实例时应在顶部渲染 colab-manual-banner");
+    has(manualBarMine[0], "待收编手工实例 · 2 台");
+    const racksSecMine = hMine.match(/<section class="colab-racks-sec" data-colab-racks="colab:boss">([\s\S]*?)<\/section>/);
+    ok(!!racksSecMine, "colab:boss 应渲染常驻 colab-racks-sec");
+    ok(!racksSecMine[1].includes("data-colab-manual-src"), "底部 Colab 实例区不应重复渲染待收编手工卡");
+    const racksHdMine = racksSecMine[1].match(/<div class="colab-racks-hd">([\s\S]*?)<\/div>\s*<div class="colab-racks-body">/);
+    ok(!!racksHdMine, "colab:boss 应渲染 colab-racks-hd 标题行");
+    ok(!racksHdMine[1].includes("在线 2 台") && !racksHdMine[1].includes("近期历史 2 台") && !racksHdMine[1].includes("可收编"), "有分段开关时左栏不重复拼在线/历史/手工计数");
+    has(racksHdMine[1], 'class="seg colab-racks-seg"');
+    has(racksHdMine[1], 'data-cp-act="racks-tab" data-cpid="colab:boss" data-tab="live"');
+    has(racksHdMine[1], 'data-cp-act="racks-tab" data-cpid="colab:boss" data-tab="history"');
+    has(racksHdMine[1], "在线 (2)");
+    has(racksHdMine[1], "近期历史 (2)");
     ok(!hMine.includes('data-colab-ended="colab-boss-ended-ok"'), "默认在线标签下不渲染历史列表");
 
-    // 2b. 折叠态点击分段按钮应自动展开并切到对应页签
+    // 2b. 即使本地遗留折叠缓存，Colab 实例区仍保持常驻展开并可直接切换页签
     run(C, '(() => { const f = ST.get("cardOpen", {}); f["colab-racks:colab:boss"] = false; ST.set("cardOpen", f); render(false); })()');
-    ok(!el(C, "view").innerHTML.includes('data-cfold="colab-racks:colab:boss" open'), "折叠后不应有 open 属性");
+    has(el(C, "view").innerHTML, '<section class="colab-racks-sec" data-colab-racks="colab:boss">', "遗留折叠缓存不得隐藏 Colab 实例区");
     run(C, 'colabPoolAct("racks-tab", {cpid: "colab:boss", tab: "history"})');
-    ok(el(C, "view").innerHTML.includes('data-cfold="colab-racks:colab:boss" open'), "折叠态点分段开关应自动展开");
+    has(el(C, "view").innerHTML, 'data-colab-ended="colab-boss-ended-ok"', "点击分段开关应切换到近期历史");
 
     // 3. 切换到「近期历史」后复用 .pracks 网格展示多张紧凑小卡片（顶：规格+徽章+CU，中：时间+原因+任务，底：项目+详情 ›）
     const hHist = el(C, "view").innerHTML;
@@ -5076,7 +5083,8 @@ module.exports = function register(ctx) {
     has(css, ".colab-ended-row { display: flex; flex-direction: column;", "历史卡片应为纵向紧凑小卡");
     has(css, ".colab-ended-reason { display: -webkit-box; -webkit-line-clamp: 2;", "停止原因摘要应支持两行截断防溢出");
     has(css, ".colab-ended-ft { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto;", "历史卡片底栏应贴底对齐");
-    has(css, ".colab-racks-fold > .pool-racks-body { margin-top: 8px; padding-top: 0; border-top: 0; }", "折叠标题行与下方卡片网格应移除多余分割线并收紧间距");
+    has(css, ".colab-racks-sec { margin: 0;", "CSS 应定义常驻展开的 .colab-racks-sec");
+    ok(!css.includes(".colab-racks-fold"), "CSS 中应删除废弃的 .colab-racks-fold");
     ok(!css.includes(".colab-racks-bar"), "CSS 中应删除废弃的 .colab-racks-bar");
 
     // 4. 点击历史实例复用 hostDrawer 的 ephemeral_ended 详情抽屉，且精简废话与孤立图标
@@ -5087,11 +5095,11 @@ module.exports = function register(ctx) {
     has(drwHtml, "空闲排空自动释卡");
     run(C, "closeDrw()");
 
-    // 5. 无在线实例但有历史实例的池（colab:carol）自动默认展开并落在「近期历史」标签（单卡也走 .pracks 网格，标题行不重复计数）
+    // 5. 无在线实例但有历史实例的池（colab:carol）常驻展开并默认落在「近期历史」标签（单卡也走 .pracks 网格，标题行不重复计数）
     const hShared = page(C, "#/colab/shared/colab%3Acarol");
     clean(hShared, "#1373 colab:carol 默认历史态");
-    const racksSumShared = hShared.match(/<details class="dfold pool-racks-fold colab-racks-fold" data-cfold="colab-racks:colab:carol"[^>]*><summary>([\s\S]*?)<\/summary>/);
-    ok(!!racksSumShared, "colab:carol 应渲染 colab-racks-fold 折叠标题");
+    const racksSumShared = hShared.match(/<section class="colab-racks-sec" data-colab-racks="colab:carol">[\s\S]*?<div class="colab-racks-hd">([\s\S]*?)<\/div>\s*<div class="colab-racks-body">/);
+    ok(!!racksSumShared, "colab:carol 应渲染常驻 colab-racks-sec 标题");
     ok(!racksSumShared[1].includes("在线 0 台") && !racksSumShared[1].includes("近期历史 1 台"), "标题行左栏不重复显示计数");
     has(racksSumShared[1], "在线 (0)");
     has(racksSumShared[1], "近期历史 (1)");
@@ -6541,20 +6549,35 @@ module.exports = function register(ctx) {
     ok(!h.includes("legacy-only-cli"), "存在 manual_sessions 时不得渲染旧 adoptable_sessions 项");
     ok(run(C, 'colabManualSessions({adoptable_sessions:[{name:"old-cli",accel:"T4"}]}).length') === 1, "manual_sessions 缺省时回退 adoptable_sessions");
     ok(run(C, 'colabManualSessions({manual_sessions:"bad",adoptable_sessions:[{name:"old-cli"}]}).length') === 1, "manual_sessions 非数组时回退 adoptable_sessions");
-    // 2. 网页手工卡与已收编网页热卡展示、DOM 属性契约及禁用原因
-    has(h, "网页实例 · 3f8a9c1b");
-    has(h, "L4 · 高内存");
-    has(h, "网页实例 · 99aa88bb");
-    const nmMatches = h.match(/<b class="prc-nm"[^>]*>[^<]*<\/b>/g) || [];
+    // 2. 顶部直达行动条渲染网页/CLI 手工卡，底部常驻 Colab 实例区不重复渲染，已收编网页热卡带「网页」标
+    ok(h.includes('data-colab-manual-banner="colab:boss"'), "存在手工会话时应渲染顶部直达行动条");
+    const bannerPart = h.slice(h.indexOf('data-colab-manual-banner="colab:boss"'), h.indexOf('<div class="pool-ws-grid">'));
+    const racksPart = h.slice(h.indexOf('data-colab-racks="colab:boss"'));
+    has(bannerPart, "待收编手工实例 · 3 台");
+    has(bannerPart, "可收编 2 台");
+    has(bannerPart, "网页实例 · 3f8a9c1b");
+    has(bannerPart, "L4 · 高内存");
+    has(bannerPart, "已满额，暂不可收编");
+    has(bannerPart, "收编入池");
+    ok(h.indexOf('data-colab-manual-banner="colab:boss"') < h.indexOf('<div class="pool-ws-grid">'), "顶部直达行动条应位于池卡顶部工作区之前");
+    ok(!racksPart.includes("data-colab-manual-src"), "底部 Colab 实例区不得重复渲染待收编手工卡");
+    ok(!racksPart.includes('data-cfold="colab-racks:'), "底部 Colab 实例区不应再有折叠壳");
+    has(racksPart, "网页实例 · 99aa88bb");
+    const nmMatches = h.match(/<b class="(?:prc-nm|colab-manual-nm)"[^>]*>[^<]*<\/b>/g) || [];
     ok(nmMatches.length === 4 && nmMatches.every(x => !x.includes('title="?"') && !x.includes(">?<")),
       "网页手工卡与已收编网页热卡标题绝不显示 ?：" + nmMatches.join(" | "));
     ok(!h.includes("attach_by") && !h.includes("endpoint"), "页面不得暴露 attach_by/endpoint 内部术语");
-    has(h, "手工 3 台 · 可收编 2 台");
-    has(h, "已满额，暂不可收编");
-    const webBtn = h.match(/<button[^>]*data-msrc="web"[^>]*data-ep="m-s-kkb-usw4a0-3f8a9c1b"[^>]*>/);
+    const webBtn = bannerPart.match(/<button[^>]*data-msrc="web"[^>]*data-ep="m-s-kkb-usw4a0-3f8a9c1b"[^>]*>/);
     ok(webBtn && !/data-(sname|hid|iid)=/.test(webBtn[0]), "网页手工卡按钮严禁携带 sname/hid/iid：" + (webBtn && webBtn[0]));
-    const fullBtn = h.match(/<button[^>]*data-ep="demo-full"[^>]*>/);
+    const fullBtn = bannerPart.match(/<button[^>]*data-ep="demo-full"[^>]*>/);
     ok(fullBtn && fullBtn[0].includes("disabled"), "adoptable=false 的网页手工卡按钮应禁用");
+    // 2b. 无手工会话时顶部直达行动条不渲染
+    const emptySnap = mkSnap({manual_sessions: [], adoptable_sessions: [], adoptable_sessions_count: 0});
+    const CEmpty = mkCtx(ovSrc, emptySnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe});
+    const hEmpty = page(CEmpty, "#/colab/mine/colab%3Aboss");
+    ok(!hEmpty.includes("data-colab-manual-banner"), "无手工会话时顶部直达行动条不得渲染");
+    has(hEmpty, 'data-colab-racks="colab:boss"');
+    ok(!hEmpty.includes('data-cfold="colab-racks:'), "无手工会话时 Colab 实例区仍常驻展开");
     // 3. 满额二次拦截 + 网页/CLI 载荷契约 + already_adopted + 防重连点
     await run(C, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"web", ep:"demo-full"})');
     ok(adoptCalls.length === 0, "adoptable=false 时直接调用也应拦截不发请求");
@@ -6576,20 +6599,17 @@ module.exports = function register(ctx) {
     await run(C, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"cli", sname:"manual-cli-t4", ep:"ep-cli-1", hid:"h-cli-1", iid:"inst-cli-1"})');
     ok(adoptCalls[1].session_name === "manual-cli-t4" && adoptCalls[1].endpoint === "ep-cli-1" && adoptCalls[1].host_id === "h-cli-1" && adoptCalls[1].instance_id === "inst-cli-1",
       "CLI 手工卡收编应保留既有字段并带上 endpoint：" + JSON.stringify(adoptCalls[1]));
-    // 4. 托管/抢卡抽屉与设置供给端抽屉同步消费 /host 的 manual_sessions
+    // 4. 抢卡策略与设置供给端抽屉不再重复展示未收编手工卡（全站仅保留池主卡顶部直达行动条）
     run(C, 'nav("#/colab/grab/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 15));
     const hGrab = el(C, "drwp").innerHTML;
-    clean(hGrab, "#1705 抢卡抽屉手工会话");
-    has(hGrab, 'data-colab-manual-sec="1"');
-    has(hGrab, "网页实例 · 3f8a9c1b");
-    ok(!hGrab.includes("legacy-host-cli"), "抢卡抽屉优先使用 manual_sessions 不叠加旧列表");
+    clean(hGrab, "#1705 抢卡抽屉无重复手工会话");
+    ok(!hGrab.includes("data-colab-manual-sec") && !hGrab.includes("data-colab-manual-src"), "抢卡抽屉不应重复展示未收编手工卡");
     run(C, 'nav("#/colab/edit/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 15));
     const hEdit = el(C, "drwp").innerHTML;
-    clean(hEdit, "#1705 设置抽屉手工会话");
-    has(hEdit, 'data-colab-manual-sec="1"');
-    has(hEdit, "网页实例 · 3f8a9c1b");
+    clean(hEdit, "#1705 设置抽屉无重复手工会话");
+    ok(!hEdit.includes("data-colab-manual-sec") && !hEdit.includes("data-colab-manual-src"), "设置抽屉不应重复展示未收编手工卡");
     // 5. 英文模式零裸中文
     const CE = mkCtx(ovSrc, mkSnap({label: "Boss Pool"}), {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: {...bossMe, lang: "en", resolved_lang: "en"}});
     const hEn = page(CE, "#/colab/mine/colab%3Aboss");
