@@ -653,6 +653,30 @@ class ProviderLocalState:
         with self._lock:
             return {k: dict(v) for k, v in self.data["managed_sessions"].items()}
 
+    def prune_managed_sessions(self, before, sessions):
+        """只清理完整心跳确认消失、且采样以来没有更新或在途操作的本地记录。"""
+        names = {str(s["name"]).strip() for s in sessions}
+        endpoints = {s.get("endpoint") for s in sessions if s.get("endpoint")}
+        with self._lock:
+            managed = self.data["managed_sessions"]
+            pending = set()
+            for field in ("inflight_ops", "pending_acks"):
+                for op_id, rec in self.data[field].items():
+                    pending.add(op_id)
+                    names.add(rec.get("session_name"))
+                    if rec.get("endpoint"):
+                        endpoints.add(rec["endpoint"])
+            changed = False
+            for name, card in before.items():
+                if managed.get(name) != card or name in names or card.get("endpoint") in endpoints:
+                    continue
+                if card.get("origin_op_id") in pending or card.get("launch_op_id") in pending:
+                    continue
+                del managed[name]
+                changed = True
+            if changed:
+                self._save_unlocked()
+
 
 # ==============================================================================
 # 多看板出站 HTTPS 切流传输层（复接看板内网/公网双入口与 409 standby 切主）
@@ -1432,6 +1456,7 @@ class ColabHostDaemon:
         sample_id: str | None = None,
         sample_seq: int | None = None,
         observed_at: float | None = None,
+        managed_before: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         # Codex R3-P2：慢统计采集（colab usage / Drive 空间扫描）绝不在 _hb_lock 临界区内执行，防止阻塞独立周期心跳保在线
         if include_usage:
@@ -1449,6 +1474,7 @@ class ColabHostDaemon:
             eff_sseq = sample_seq
             eff_obs = observed_at
             if sessions is None:
+                managed_before = self.state.managed_sessions()
                 raw_s, ls_err, _kind, eff_sid, eff_sseq, eff_obs = self._sample_sessions()
                 if ls_err is not None:
                     eff_ok = False
@@ -1513,6 +1539,8 @@ class ColabHostDaemon:
                     if (resp.get("ok") and body["sessions_complete"] and resp.get("reconcile_accepted")
                             and body["recovery_gen"] == self.recovery.generation):
                         self.state.web_bindings(resp.get("web_bindings") or {})
+                        if managed_before:
+                            self.state.prune_managed_sessions(managed_before, sessions)
                         if resp.get("guard_bindings"):
                             self._restore_guard_bindings(resp["guard_bindings"], sessions)
                     self._publish_next(resp.get("public_assignment"))
@@ -1546,6 +1574,7 @@ class ColabHostDaemon:
         self.reconciled = False
         generation, reason = self.recovery.begin_reconcile()
         self._flush_pending_acks()
+        managed_before = self.state.managed_sessions()
         sessions, ls_err, ls_kind, init_sid, init_sseq, init_obs = self._sample_sessions()
         if ls_err is not None:
             _host_log(f"reconcile 供给端对账失败（{reason}）error_kind={ls_kind}，{CC.failure_summary(ls_err, ls_kind)}")
@@ -1637,6 +1666,7 @@ class ColabHostDaemon:
                 _host_log(f"reconcile 停卡后复核失败 error_kind={_fresh_kind}，{fresh_err}")
         code, response = self.send_heartbeat(
             sessions=hb_sessions, reconciling=True,
+            managed_before=managed_before,
             sessions_ok=hb_ok,
             sessions_error=hb_err,
             include_usage=True,

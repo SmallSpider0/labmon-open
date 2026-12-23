@@ -24,6 +24,7 @@ from .billing import (
 )
 from .guard import guard_view, provider_health, RESCUE_KEYS
 from .model import (
+    effective_idle_release_s,
     COLAB_ACCEL_SPECS, POOL_CU_LIMITS, _is_cpu_only_hints,
     card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
@@ -1441,7 +1442,7 @@ def _pool_warm_cards_preview(
             "kill_stage": kstage,
             "started_at": started_at,
             "idle_since": c.get("idle_since"),
-            "idle_release_s": int(idle_release_s) if idle_release_s is not None else None,
+            "idle_release_s": effective_idle_release_s(c, idle_release_s) if idle_release_s is not None else None,
             **gm,
         })
     return out
@@ -2512,6 +2513,8 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         cards = list(grab["warm_cards"].values())
         attempts = _card_attempts(conn, pid, cards)
         for card in cards:
+            if row:
+                card["idle_release_s"] = effective_idle_release_s(card, row[8])
             card.update(_slot_summary(card, attempts), card_deadline=card_deadline(card), draining=draining(card, now))
         summary = guard_view(pid, grab, provider_health(pstat, now=now), now=now, is_owner=is_own)
         for card in cards:

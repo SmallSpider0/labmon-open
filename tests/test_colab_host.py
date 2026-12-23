@@ -3022,6 +3022,59 @@ class UnnamedSessionsTest(MediumTest):
         self.replies = list(replies)
         self.daemon.runner = self.web_runner
 
+    def test_restart_with_expired_managed_sessions_allows_web_adoption(self):
+        self.daemon.state.note_managed_session("expired", dict(endpoint="gone"))
+        self.daemon.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
+        self.assertTrue(self.web_adopt()["adopted"])
+        self.assertFalse(self.beats[-1][0]["sessions_ambiguous"])
+        self.assertFalse(CH.ProviderLocalState(self.tmp / "host.json", self.pid).managed_sessions())
+
+    def test_heartbeat_prunes_only_confirmed_missing_sessions(self):
+        self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
+        state = self.daemon.state
+        self.live = [("online", "present")]
+        for name in ("online", "old", "pending", "active"):
+            state.note_managed_session(name, dict(endpoint="present" if name == "online" else name))
+        state.queue_pending_ack("ack", dict(op="keepalive", session_name="pending"), now=self.now)
+        state.mark_inflight("op", dict(op="keepalive", session_name="active"))
+        self.daemon.send_heartbeat(sessions=[], sessions_ok=False)
+        self.assertEqual(len(state.managed_sessions()), 4)
+        self.daemon.send_heartbeat()
+        self.assertEqual(set(state.managed_sessions()), {"online", "pending", "active"})
+        state.clear_pending_ack("ack")
+        state.mark_completed("op", {}, now=self.now)
+        self.live.append(("?", "other"))
+        self.daemon.send_heartbeat()
+        self.assertEqual(set(state.managed_sessions()), {"online"})
+
+    def test_missing_named_card_requires_distinct_known_endpoints(self):
+        trust = CLP._sessions_snapshot_trustworthy
+        grab = {"warm_cards": {"old": {"endpoint": "gone"}}}
+        web = [{"name": "?", "endpoint": "new"}]
+        self.assertTrue(trust(True, web, grab=grab)[0])
+        for endpoint in ("gone", "", "bad/endpoint"):
+            self.assertFalse(trust(True, web + [dict(name="?", endpoint=endpoint)], grab=grab)[0])
+        self.assertFalse(trust(True, web, grab=grab, inflight=True)[0])
+        for status in ("submitting", "needs_reconcile"):
+            self.assertFalse(trust(True, web, grab=dict(grab, tasks=[dict(status=status)]))[0])
+        grab["warm_cards"]["old"].clear()
+        self.assertFalse(trust(True, web, grab=grab)[0])
+
+    def test_named_card_disappears_beside_unrelated_web_sessions(self):
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        _seed_created_card(self.pid, self.name)
+        self.live.append((self.name, "managed"))
+        self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
+        self.assertEqual(self._launch_card()["endpoint"], "managed")
+        self.live.pop()
+        self.daemon.send_heartbeat()
+        self.assertEqual(self._launch_card()["missing_count"], 1)
+        self.daemon.send_heartbeat()
+        view = CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)
+        self.assertFalse(view["warm_cards"])
+        self.assertEqual(view["provider_status"], "online")
+        self.assertTrue(view["manual_sessions"][0]["adoptable"])
+
     def test_web_adopt_launch_keepalive_and_guarded_stop(self):
         card = self.web_adopt()
         name = card["session_name"]
@@ -3049,13 +3102,44 @@ class UnnamedSessionsTest(MediumTest):
         self.assertEqual(self.live, [("?", "personal-b")])
         self.assertNotIn(name, self.daemon.state.managed_sessions())
 
+    def test_adopted_card_returns_to_pool_timeout_after_first_lease(self):
+        self.web_adopt()
+        CLP.update_pool_config(self.pid, {"idle_release_s": 1200}, who=self.owner, t=self.now)
+        self.assertEqual(self._launch_card()["idle_release_s"], 1200)
+        CLP.update_pool_config(self.pid, {"idle_release_s": 180}, who=self.owner, t=self.now)
+        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "job | echo ok", self.owner, t=self.now)
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        cmd, = _poll_and_sync_online(self.pid, self.now + 1)
+        self.assertEqual(cmd["payload"]["idle_release_s"], 180)
+        card = self._launch_card()
+        self.assertEqual(card["state"], "busy")
+        CLP.record_attempt_finish(card["attempt_id"], status="done", rc=0, t=self.now + 10)
+        lease = {k: card[k] for k in ("lease_id", "lease_gen", "attempt_id")}
+        CLP.on_ephemeral_agent_synced(dict(
+            colab_pool=self.pid, host_id=card["host_id"], instance_id=card["instance_id"],
+            pool_lease=dict(lease, warm_state="warm_idle", stage="cleaned"),
+        ), t=self.now + 15)
+        self.now += 15
+        idle = self._launch_card()
+        self.assertEqual((idle["state"], idle["idle_release_s"]), ("warm_idle", 180))
+        self.assertEqual(CLP.overview_pools_for_user(self.owner)[0]["warm_cards"][0]["idle_release_s"], 180)
+        self.now += 179
+        self.daemon.send_heartbeat()
+        self.assertIn("空闲满 180 秒", self._launch_card()["release_reason"])
+
     def test_idle_web_release_and_cleanup(self):
         card = self.web_adopt()
         self.setup_web_runner()
-        self.now += 301
+        CLP.update_pool_config(self.pid, {"idle_release_s": 180}, who=self.owner, t=self.now)
+        self.assertEqual(self._launch_card()["idle_release_s"], 900)
+        self.assertEqual(CLP.overview_pools_for_user(self.owner)[0]["warm_cards"][0]["idle_release_s"], 900)
+        self.now += 898
+        self.daemon.send_heartbeat()
+        self.assertEqual(self._launch_card()["state"], "warm_idle")
         self.daemon.send_heartbeat()
         commands = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
         stop, = [c for c in commands if c["op"] == "stop"]
+        self.assertIn("空闲满 900 秒", self._launch_card()["release_reason"])
         self.assertEqual(stop["payload"]["attach_by"], "endpoint")
         self.assertTrue(self.daemon.handle_command(stop)["confirmed"])
         self.assertEqual(self.web_calls, ["stop"])
@@ -3367,10 +3451,11 @@ class UnnamedSessionsTest(MediumTest):
             if i:
                 self.assertFalse(view["warm_cards"][0].get("missing_count"))
 
-    def test_local_missing_or_replaced_card(self):
+    def test_local_renamed_or_replaced_card(self):
+        self.live.append(("?", "managed"))
         self.daemon.state.note_managed_session(self.name, dict(endpoint="managed", origin_op_id="new"))
         self.assertFalse(self.daemon.reconcile_on_startup()["ok"])
-        self.live.append((self.name, "replacement"))
+        self.live[-1] = (self.name, "replacement")
         self.assertFalse(self.daemon.reconcile_on_startup()["ok"])
         self.assertFalse(self.calls)
 

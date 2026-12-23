@@ -22,6 +22,7 @@ from .leases import (
 )
 from .pools import _POOL_SELECT
 from .model import (
+    effective_idle_release_s,
     _pool_effective_targets, queued_targets,
     GRAB_503_COOL_S, GRAB_LAUNCH_GRACE_S, GRAB_TRANSIENT_TIER_COOL_S, GRAB_TRANSIENT_TIER_FAIL_THRESHOLD,
     _ACCEL_CANON, _clear_tier_transient_streak, _has_provider_baseline, _is_sample_after_provider_baseline,
@@ -574,13 +575,14 @@ def _inspect_busy_or_idle_in_tx(
     # 3) 检测 warm_idle 空闲超时释放（无匹配此卡的待跑可调度任务且空闲超过 idle_release_s）
     if reason is None and st == "warm_idle":
         idle_since = card.get("idle_since")
+        idle_limit = effective_idle_release_s(card, check.idle_release_s)
         compatible = [j for j in check.idle_candidates if _job_matches_card(j, card)]
         if draining(card, check.now):
             reason = "热卡已进入临期排空窗口，空闲自动释放"
         elif compatible and not any(fits_lifetime(j, card, check.now) for j in compatible):
             reason = "热卡剩余寿命不足以跑完待派任务，空闲自动释放"
-        elif not compatible and isinstance(idle_since, (int, float)) and 0 <= check.idle_release_s <= check.now - idle_since:
-            reason = f"热卡 {sname} 空闲满 {check.idle_release_s} 秒且无兼容待跑任务，自动释放止损"
+        elif not compatible and isinstance(idle_since, (int, float)) and 0 <= idle_limit <= check.now - idle_since:
+            reason = f"热卡 {sname} 空闲满 {idle_limit} 秒且无兼容待跑任务，自动释放止损"
 
     if (reason is not None and card.get("sync_mode") == "auto" and card.get("result_state") != "confirmed"
             and "delivery_until" not in card):

@@ -321,7 +321,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 
 `POST /api/colab/pools/<pid>/adopt` 需 `project` 或网页会话权限。CLI 传 `{"session_name":"demo-cli"}`（保留 `session` 别名），可附 `endpoint` 核对同一实例。网页卡只传 `{"endpoint":"demo-web"}`，不要传问号、主机或实例编号。无有效标识或格式错误回 400，非成员回 403，最新列表中找不到实例回 404。供给端离线、对账不完整、切主冻结、身份冲突或操作在途回 409。网页卡还要求带采样身份的新鲜完整心跳，收编前在事务内复核 `effective_cap`，满额回 409。
 
-成功回 `{ok:true,pool_id,card,absorbed}`。无匹配任务时 `card.state="warm_idle"`、`absorbed=null`。立即接单时卡进入 `launching`，`absorbed` 给出任务和预约信息，Agent 上线后才记运行。重复收编同一实例回 `already_adopted:true` 和现状，不重复预约。网页卡的 `card.session_name` 为看板生成的稳定托管键，沿用热卡、计费、时间线和清理流程。未收编的网页卡仅在申请新卡时占位，收编后待命也占一个槽，复用时不重复占槽。
+成功回 `{ok:true,pool_id,card,absorbed}`。无匹配任务时 `card.state="warm_idle"`、`absorbed=null`。总览和供给详情的 `warm_cards[].idle_release_s` 为单卡生效值。手工收编后从收编时刻计空闲，首次分配租约前取池配置与 900 秒的较大值，之后按池配置。立即接单时卡进入 `launching`，`absorbed` 给出任务和预约信息，Agent 上线后才记运行。重复收编同一实例回 `already_adopted:true` 和现状，不重复预约。网页卡的 `card.session_name` 为看板生成的稳定托管键，沿用热卡、计费、时间线和清理流程。未收编的网页卡仅在申请新卡时占位，收编后待命也占一个槽，复用时不重复占槽。
 
 网页卡的启动、同步、探测与停卡共用 `adopted=true`、`attach_by="endpoint"`、托管键及完整 `endpoint`。具名卡默认 `attach_by="name"`。供给端逐次查当前分配，代理地址和令牌只留在本次子进程内存，不写 CLI 会话文件。执行后断开客户端，保留内核。停卡先验身份与适用的看门狗许可，按端点释放，再从完整列表确认原端点消失。单次执行返回 `reclaimed` 不能替代停卡复核。
 
@@ -345,7 +345,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
   - 供给端请求带 `X-Labmon-Client`（运行中的 labmon 提交号）。心跳成功响应附 `commit` 与 `client_status`，沿用 `wait` 的版本判断。只有 `outdated`、`below_minimum` 允许[空闲升级](colab-pool.md)，`current`、`unknown` 或缺少信号均跳过。最低版本不阻断供给端对账与回执。
   - `POST /api/colab/provider/heartbeat` 请求新增：`guard_version`（int，首版 `1`）、`recovery_gen`（int）、`sessions_complete`（bool，超过 64 条或身份有重复/歧义时为 `false`）、`guard_events`（单次最多 16 条未确认自主止损摘要，服务端保留最近 128 个去重编号，不含凭据/路径/原始异常，不参与 CU 记账）、可选 `colab_cli`（供给侧本机 `google-colab-cli` 版本摘要 `{version, latest, min_version, outdated, update_available, checked_at}`，服务端按唯一常量 `MIN_COLAB_CLI_VERSION = (0, 8, 0)` 重算 `outdated`/`update_available`）；`sessions[]` 新增 `origin_op_id`、`local_busy`、`guard_state`、`attempt_id`、`lease_gen`。响应含 `reconcile_accepted`、`accepted_guard_event_ids`。新鲜完整采样获准后，`guard_bindings[]` 仅回传本池已确认上线且端点匹配的受保护实例，含会话名、端点、创建编号、主机与实例标识、`vm_launch_op_id` 和 `guard_version`。供给端按本地创建、收编或在途启动凭证补记物理身份。重复、迟到、未核对的样本不补记。
   - 同一次请求切换入口只按最终结果判断连接恢复。供给端须收到新鲜完整心跳的确认，恢复代次不变且普通回执已清空才继续轮询。停卡指令携带已知的 `vm_launch_op_id`。若启动回执丢失，供给端先核对归属与端点，用物理启动编号和实例标识探测看门狗，按停卡指令核实当前租约。领取释放权后复核租约，再执行停卡。远端探测报告回收仍需列表确权。
-  - 心跳与 `sessions` 回执拒绝查询失败、超过 64 条、空名称、具名重名、端点或实例标识重复、`?` 缺端点等异常快照。双方按已收编的完整端点认领 `?`。心跳响应的 `web_bindings` 按托管键返回网页卡绑定，供给端只在 labmon 本地状态缓存托管键、端点和收编标志，重启后据此识别待命卡，不能单独授权操作。剩余未命名会话仍须排除在途申请、待对账任务和具名卡丢名风险。存在歧义时不接受对账、不累计缺失、不据此释放或重开。停卡须核实原端点已消失。
+  - 心跳与 `sessions` 回执拒绝查询失败、超过 64 条、空名称、具名重名、端点或实例标识重复、`?` 缺端点等异常快照。双方按已收编的完整端点认领 `?`。心跳响应的 `web_bindings` 按托管键返回网页卡绑定，供给端只在 labmon 本地状态缓存托管键、端点和收编标志，重启后据此识别待命卡，不能单独授权操作。若具名卡消失且原有效端点不在列表中，其他端点的问号不妨碍确认消失。端点不明、身份冲突或有未决申请和对账任务时仍暂停确认。存在歧义时不接受对账、不累计缺失、不据此释放或重开。停卡须核实原端点已消失。
   - 临时 Agent `POST /api/agent/sync` 的 `ephemeral_meta.pool_lease` 保留租约四元组，增补 `guard_version`、`guard_state`（`active` / `idle` / `rescuing` / `releasing` / `fallback`）、`result_state`（`not_required` / `pending` / `confirmed` / `failed` / `unknown`）、`guard_reason`（`result_unconfirmed` / `drive_auth_expired` / `missing_target` / `runtime_limit` / `release_failed`）、`sync_fail_count`（自动模式可选，当前尝试连续上报的交付失败次数，探测瞬断、可重试传输错误和重复心跳不累加）、`rescue_rem_s`、`rescue_hard_rem_s`（VM 仅传非负剩余秒数，看板按本地时钟落截止，严禁传 VM 墙钟）。
 
 #### Colab 池历史与排队

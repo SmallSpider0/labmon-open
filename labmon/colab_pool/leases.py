@@ -29,6 +29,7 @@ from .billing import (
     record_compute_end, _effective_job_limits, _pool_defaults_in_conn, _reserve_cu_check_in_conn, _resolve_effective_cu_rate,
 )
 from .model import (
+    effective_idle_release_s,
     _pool_effective_targets, _session_matches_targets, job_targets, queued_targets, _grab_already_delivered, _is_cpu_only_hints, INFLIGHT_GRAB_STATES,
     slot_resources, card_slots, slot_items, remove_cleaned_slot, _card_submitter, ColabPoolError, GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _new_host_id_for_session, _norm_colab_grab, _provider_row,
@@ -223,7 +224,7 @@ def _enqueue_worker_launch_in_tx(
         "par": int(job.get("par") or 1),
         "accel": str(card.get("accel") or "CPU"),
         "high_mem": bool(card.get("high_mem")),
-        "idle_release_s": int(idle_s),
+        "idle_release_s": effective_idle_release_s(card, idle_s),
         "submitted_by": launch.submitted_by,
         "adopted": bool(card.get("adopted")), "attach_by": card.get("attach_by", "name"),
         "data_root": data_root,
@@ -1713,7 +1714,7 @@ def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_i
     if plan["mode"] == "auto":
         slot["drive_stage"] = "ready"
     card["slot_states"].append(slot)
-    payload = dict(slot, pool_id=pid, gen=gen, append_slot=True, **_execution_copy(job), idle_release_s=idle,
+    payload = dict(slot, pool_id=pid, gen=gen, append_slot=True, **_execution_copy(job), idle_release_s=effective_idle_release_s(slot, idle),
                 timeout_min=timeout, task_deadline_s=timeout*60+30 if timeout else None,
                 is_cpu_only=_is_cpu_only_hints(job["hints"]))
     _reserve_start(slot, payload, now, job.get("est_min"))
@@ -1844,7 +1845,7 @@ def _reserve_online_warm_card_reuse_in_tx(
         "job_name": jname,
         **_execution_copy(sched_job),
         "high_mem": hm, "sync_mode": plan["mode"],
-        "idle_release_s": int(idle_s),
+        "idle_release_s": effective_idle_release_s(dict(card, lease_gen=lease_gen), idle_s),
         "is_cpu_only": is_cpu,
         "require_drive_sync": req_drive,
         **({"timeout_min": eff_tm, "task_deadline_s": round(float(eff_tm) * 60.0 + 30.0, 1)} if eff_tm is not None else {}),
