@@ -393,13 +393,13 @@ class CiSummarySmallTest(SmallTest):
         self.assertNotIn("pyright-trial", text)
         for needle in (
             "name: checks", "tests-fast:", "tests-large:", "  tests:", "  worker-py38:",
-            "--size small,medium --workers 2",
+            "--size small,medium --workers 4",
             "ruff check labmon tools", "ruff check --target-version py38 --select F",
             "tools/check_installed_pkg.py", "pyright==1.1.414", "tools/type_gate.py pyright",
             "typescript@7.0.2", "tools/type_gate.py checkjs", "LABMON_REQUIRE_TSC",
             "tools/ci_summary.py write-large-gate", "--large-gate", "--static-outcomes", "LABMON_REQUIRE_PYRIGHT",
             "tools/py38_smoke.py", "tests/run.py sim --seeds 20 --steps 8",
-            "--size large --include-unclassified --workers 2", "include-hidden-files: true",
+            "--size large --include-unclassified --workers 4", "include-hidden-files: true",
             "needs: [static-gates, tests-fast, tests-large]", "tools/ci_summary.py summarize",
         ):
             self.assertIn(needle, text, f"checks.yml 缺少关键配置：{needle}")

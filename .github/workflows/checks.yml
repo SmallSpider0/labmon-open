@@ -102,13 +102,13 @@ jobs:
           LABMON_NO_NOTIFY: "1"
           LABMON_NO_KEYCHAIN: "1"
           LABMON_LAN: "off"
-          # 共享 Runner 2 物理核偶发瞬时抢占会导致毫秒级 SmallTest 撞 2s 线，CI 放宽至 2.5 倍（本地仍保持 1.0x 严卡）
+          # 公开仓库标准 ubuntu-latest 提供 4 逻辑核；放开至 4 workers 充分利用并发，仍保留 2.5 倍截止时间倍率应对共享云机瞬时抖动（本地仍保持 1.0x 严卡）
           LABMON_DEADLINE_SCALE: "2.5"
         run: |
           export LABMON_STATE="$(mktemp -d)"
           export LABMON_HOSTS="$LABMON_STATE/hosts.toml"
           : > "$LABMON_HOSTS"
-          python tests/run.py --size small,medium --workers 2 --slowest 20 \
+          python tests/run.py --size small,medium --workers 4 --slowest 20 \
             --report tests/.report-fast.json \
             --summary-md tests/.summary-fast.md
       - name: 确定性多机模拟（20 种子不变量）
@@ -183,8 +183,8 @@ jobs:
           export LABMON_STATE="$(mktemp -d)"
           export LABMON_HOSTS="$LABMON_STATE/hosts.toml"
           : > "$LABMON_HOSTS"
-          # GitHub ubuntu-latest 为 2 物理核（4 逻辑核）：用 2 workers 匹配物理核数，避免超线程争抢导致微基准抖动
-          python tests/run.py --size large --include-unclassified --workers 2 --slowest 20 \
+          # 公开仓库标准 ubuntu-latest 提供 4 逻辑核；放开至 4 workers 充分利用并发，仍保留 LABMON_DEADLINE_SCALE=2.5 应对共享云机瞬时抖动
+          python tests/run.py --size large --include-unclassified --workers 4 --slowest 20 \
             --report tests/.report-large.json \
             --summary-md tests/.summary-large.md
       - name: 记录 large 门控结果

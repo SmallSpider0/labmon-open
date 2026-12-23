@@ -105,7 +105,7 @@ Issue、PR、评论、源码、夹具与 CI 输出均公开可读。只提交合
 
 ## 怎么测
 
-全套测试和 `pre-pr` 快测默认 `--workers auto`。正整数 `LABMON_TEST_WORKERS` 优先，否则本机按 CPU 数减 2（最少 1、最多 6），CI 最多 2。定向测试默认串行。
+全套测试和 `pre-pr` 快测默认 `--workers auto`。正整数 `LABMON_TEST_WORKERS` 优先，否则本机按 CPU 数减 2（最少 1、最多 6），CI 最多 4。定向测试默认串行。
 
 ```bash
 python3.11 tests/run.py pre-pr                     # 开 PR / 推提交前一键预检（对齐 CI 门禁 + 全套棘轮，--ratchets-only 仅门禁）
