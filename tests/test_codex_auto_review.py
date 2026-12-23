@@ -1054,7 +1054,7 @@ class TestWorkflowAndDocsContract(SmallTest):
             # YAML 1.1 中 `on:` 会被解析为 True
             on_block = parsed.get("on") if "on" in parsed else parsed.get(True)
             self.assertIsInstance(on_block, dict)
-            self.assertEqual(on_block, {"pull_request_target": {"types": ["opened", "synchronize", "reopened", "ready_for_review"]}})
+            self.assertEqual(on_block, {"pull_request": {"types": ["opened", "synchronize", "reopened", "ready_for_review"]}})
             perms = parsed["permissions"]
             self.assertEqual(
                 perms,
@@ -1064,9 +1064,11 @@ class TestWorkflowAndDocsContract(SmallTest):
             self.assertIn("github.event.pull_request.head.sha", parsed["concurrency"]["group"])
 
         # 核心文本结构与安全红线断言（零依赖，任何环境均执行）
-        self.assertIn("pull_request_target:", text)
+        self.assertIn("pull_request:", text)
+        self.assertNotIn("pull_request_target", text)
         self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", text)
         self.assertIn("github.event.pull_request.draft == false", text)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", text)
         for role in CAR.ALLOWED_ASSOCIATIONS:
             self.assertIn(f"github.event.pull_request.author_association == '{role}'", text)
         self.assertIn("actions: read", text)

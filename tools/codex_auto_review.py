@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GitHub Actions 自动请审工具（Issue #885）。
 
-由 `.github/workflows/codex-auto-review.yml` 收到 `pull_request_target` 时从默认分支调用，
+由 `.github/workflows/codex-auto-review.yml` 收到 `pull_request` 时从默认分支调用，
 仅在满足全部安全、权限与去重条件时，才以维护者最小权限 PAT 发送严格单行 `@codex review` 评论。
 
 设计要点（读写分离 + 发评前复核）：
