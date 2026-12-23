@@ -773,6 +773,7 @@ def _job_state_core(
     attempt_id: str | None = None,
     lanes: dict[str, DB.JsonRow] | None = None,
     labels: dict[str, str] | None = None,
+    candidates: list[DB.JsonRow] | None = None,
     norm_ts: Callable[[float | None, str | None], float | None] | None = None,
 ) -> _JobCore:
     """看板侧判定单个任务此刻状态的唯一纯核心（job_state 与 board_deps_snapshot 共用）。
@@ -781,7 +782,8 @@ def _job_state_core(
     lanes = lanes if lanes is not None else {ln["id"]: ln for ln in snap.get("lanes", [])}
     labels = labels if labels is not None else {h["id"]: h.get("label") or h["id"] for h in snap.get("hosts", [])}
     where = lambda ln: f"{labels.get(ln.get('host'), ln.get('host'))} {ln.get('label') or ln.get('id')}"
-    js = [j for j in snap.get("jobs", []) if j["id"] == name and _attempt_matches(j, attempt_id)]
+    jobs = snap.get("jobs", []) if candidates is None else candidates
+    js = [j for j in jobs if j["id"] == name and _attempt_matches(j, attempt_id)]
 
     def job_lane(j: DB.JsonRow) -> DB.JsonRow:
         # 资源分配阶段可能还没有车道。
@@ -1214,11 +1216,14 @@ def _baseline_jobs(
         lanes_map = {ln["id"]: ln for ln in (psnap or {}).get("lanes", [])}
         labels_map = {h["id"]: h.get("label") or h["id"] for h in (psnap or {}).get("hosts", [])}
         rows_map = usage_by_proj.get(pid) or {}
-        names = {str(j["id"]) for j in (psnap or {}).get("jobs") or [] if j.get("id")} | set(rows_map)
-        for nm in sorted(names):
+        by_name: dict[str, list[DB.JsonRow]] = {}
+        for j in (psnap or {}).get("jobs") or []:
+            if j.get("id"):
+                by_name.setdefault(str(j["id"]), []).append(j)
+        for nm in sorted(by_name.keys() | rows_map.keys()):
             rlist = rows_map.get(nm) or []
             core = _job_state_core(
-                psnap, nm, rlist, lanes=lanes_map, labels=labels_map,
+                psnap, nm, rlist, lanes=lanes_map, labels=labels_map, candidates=by_name.get(nm, []),
                 norm_ts=lambda raw_t, h_id: _to_board_ts(raw_t, str(h_id or ""), skews, eph_ids),
             )
             st = core["st"]
