@@ -1657,6 +1657,7 @@ const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n =>
             colaboauth: () => "#/colab/drive-oauth",
             colabGrab: id => "#/colab/grab/" + encodeURIComponent(id),
             colabCu: id => "#/colab/cu/" + encodeURIComponent(id),
+            colabDrive: id => "#/colab/drive/" + encodeURIComponent(id),
             colabEvents: id => "#/colab/events/" + encodeURIComponent(id),
             logtail: q => "#/log-tail" + (q ? "?" + q : ""),
             host: id => "#/host-drw/" + encodeURIComponent(id),
@@ -1693,6 +1694,7 @@ function dBackLabel(hash) {
   if (d.k === "colaboauth") return t("member.sh_db_colab_oauth");
   if (d.k === "colabgrab") return t("common.auto_grab");
   if (d.k === "colabcu") return t("member.sh_db_colab_cu");
+  if (d.k === "colabdrive") return t("member.sh_db_colab_drive");
   if (d.k === "colabevents") return t("member.sh_db_colab_events");
   if (d.k === "logtail") return t("member.sh_db_logtail");
   if (d.k === "arch") return t("common.nav_archive");

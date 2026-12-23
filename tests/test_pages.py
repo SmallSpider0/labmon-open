@@ -425,7 +425,7 @@ class PagesTest(LargeTest):
 
         # 2. 统一存储展示组件（storageBar / storageTrendSvg / storageOverviewCard）在 storage.js 唯一定义，共享盘与 Google Drive 共用
         sto = js_sources["storage.js"]
-        for fn in ("storageBar", "storageTrendSvg", "storageOverviewCard", "driveOwnerCard", "driveTab", "colabDriveResRow"):
+        for fn in ("storageBar", "storageTrendSvg", "storageOverviewCard", "driveOwnerCard", "driveSharedCard", "driveTab", "colabDriveResRow", "colabDriveDrawer"):
             defs = [name for name, src in js_sources.items() if re.search(rf"\bfunction\s+{fn}\s*\(", src)]
             self.assertEqual(defs, ["storage.js"], f"{fn} 应仅在 overview_js/storage.js 定义一次，实际：{defs}")
         self.assertIn("storageOverviewCard(", sto.split("function diskTab()", 1)[1].split("function personDiskLine", 1)[0])
@@ -441,7 +441,7 @@ class PagesTest(LargeTest):
 
         # 4. docs/concepts.md 同步登记唯一实现
         concepts = Path(ROOT, "docs", "concepts.md").read_text(encoding="utf-8")
-        for tok in ("aiOnboardPrompt", "aiPromptBox", "activeCliTokens", "hasActiveCliToken", "storageBar", "storageTrendSvg", "storageOverviewCard", "driveOwnerCard", "driveTab", "colabDriveResRow"):
+        for tok in ("aiOnboardPrompt", "aiPromptBox", "activeCliTokens", "hasActiveCliToken", "storageBar", "storageTrendSvg", "storageOverviewCard", "driveOwnerCard", "driveTab", "colabDriveResRow", "colabDriveDrawer"):
             self.assertIn(tok, concepts, f"docs/concepts.md 漏登记 {tok}")
 
     def _colab_view(self, base_snap):

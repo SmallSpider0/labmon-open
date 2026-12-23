@@ -2712,6 +2712,7 @@
   "sh_cuse_sub_tip": "竞争期衰减累计 {u} 卡·时（{hl} 小时减半；单人独用不记人层账，停跑后自然衰减）",
   "sh_db_auto": "自动运维",
   "sh_db_colab_cu": "CU 明细",
+  "sh_db_colab_drive": "Drive 明细",
   "sh_db_colab_events": "池事件",
   "sh_db_colab_members": "成员与邀请",
   "sh_db_colab_oauth": "Drive 设置",

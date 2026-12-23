@@ -1088,11 +1088,27 @@ module.exports = function register(ctx) {
     ok(!hColab.includes('data-colab-drive-strip='), "主卡底部不再渲染独立 Drive 横条");
     ok(!hColab.includes('data-cfold="colab-cu:') && !hColab.includes('data-cfold="colab-events:'), "主卡底部不再渲染 CU 或池事件折叠条");
     has(hColab, 'data-drw="#/colab/cu/colab%3Aboss"', "资源水位框 CU 行应直达 CU 独立抽屉");
+    has(hColab, 'data-drw="#/colab/drive/colab%3Aboss"', "资源水位框 Drive 行应直达 Drive 独立抽屉");
     const hCuDrw = page(C, "#/colab/cu/colab%3Aboss");
     has(el(C, "drwp").innerHTML, "按人按笔自动拆账明细", "多人共享池 CU 抽屉应展示按人拆账明细表");
     has(el(C, "drwp").innerHTML, 'class="colab-ledger-tbl"', "拆账表必须使用独立 colab-ledger-tbl 防移动端复写共享盘列标签");
     has(el(C, "drwp").innerHTML, 'data-label="分摊 CU"', "拆账表单元格应带 data-label 供窄屏展示真实列名");
     run(C, "closeDrw()");
+    // #1725：Drive 独立抽屉（池主视角复用 driveOwnerCard，右上角附前往存储页次入口）
+    page(C, "#/colab");
+    page(C, "#/colab/drive/colab%3Aboss");
+    const hDrvDrw = el(C, "drwp").innerHTML;
+    clean(hDrvDrw, "#1725 池主 Drive 侧滑抽屉");
+    has(hDrvDrw, "Google Drive 明细", "池主抽屉标题应为 Google Drive 明细");
+    has(hDrvDrw, 'data-drive-zone="owner"', "池主 Drive 抽屉直接复用 driveOwnerCard");
+    has(hDrvDrw, "检测到已离池成员残留目录", "池主 Drive 抽屉复用离池残留横幅");
+    has(hDrvDrw, 'href="#/disk/drive/colab%3Aboss"', "抽屉右上角应提供前往存储页次入口");
+    has(hDrvDrw, "前往存储页 →", "抽屉次入口文案应为前往存储页 →");
+    ok(!hDrvDrw.includes(">Colab 池 →</a>"), "抽屉内不再重复渲染 Colab 池 → 按钮");
+    run(C, "closeDrw()");
+    ok(run(C, "location.hash") === "#/colab", "关闭 Drive 抽屉应回到原池页不跳转");
+    const hDrvMiss = run(C, 'colabDriveDrawer("colab:missing")');
+    has(hDrvMiss, "找不到该 Colab 池", "找不到池时优雅展示空态提示");
     // #1516：唯一 fmtCu / fmtCuFull 智能小额精度与拆账明细汇总一致性
     for (const [expr, want, msg] of [
       ['fmtCu(0)', "0.0", "0 显示 0.0"],
@@ -1622,7 +1638,8 @@ module.exports = function register(ctx) {
     const hStrip = run(B, `colabDriveResRow(${JSON.stringify(drivePool)})`);
     has(hStrip, ">20%<", "Colab 资源框 Drive 行应显示 20% 占比徽标");
     has(hStrip, "已用 20%", "Colab 资源框 Drive 行悬停应保留已用 20%");
-    has(hStrip, 'href="#/disk/drive/colab%3Aboss"', "Colab 资源框 Drive 行直达对应池共享盘明细");
+    has(hStrip, 'href="#/colab/drive/colab%3Aboss"', "Colab 资源框 Drive 行 href 指向对应池独立抽屉");
+    has(hStrip, 'data-drw="#/colab/drive/colab%3Aboss"', "Colab 资源框 Drive 行打开对应池独立抽屉");
   });
 
   ta("overview", "#1173 Codex R2 4条P2：personal_pool 归属、paused 恢复入口、普通算力池共享清单 vs 直投尾日志宿主", async () => {
@@ -5254,13 +5271,26 @@ module.exports = function register(ctx) {
     const hColab = page(C, "#/colab/mine");
     clean(hColab, "#1374 Colab 池卡轻量 Drive 摘要");
     has(hColab, 'data-colab-drive-row="colab:boss"', "Colab 资源框内展示紧凑 Drive 行");
-    has(hColab, 'href="#/disk/drive/colab%3Aboss"', "Colab 资源框 Drive 行直达共享盘对应池");
+    has(hColab, 'data-drw="#/colab/drive/colab%3Aboss"', "Colab 资源框 Drive 行打开对应池独立抽屉");
+    has(hColab, 'href="#/colab/drive/colab%3Aboss"', "Colab 资源框 Drive 行 href 与 CU 行同款");
     ok(!hColab.includes('data-colab-drive-strip='), "Colab 池卡已删除底部独立 Drive 横条");
     ok(!hColab.includes("按成员与公共目录占用分布"), "Colab 池卡已删除原重复大表");
+    // #1725：从 #/colab/mine 打开 Drive 抽屉，验证可原地展开子目录且关闭回到原位
+    page(C, "#/colab/drive/colab%3Aboss");
+    const hOwnerDrw = el(C, "drwp").innerHTML;
+    clean(hOwnerDrw, "#1725 池主 Drive 抽屉（含目录与回收站）");
+    has(hOwnerDrw, 'data-drive-zone="owner"', "抽屉复用池主卡片");
+    has(hOwnerDrw, "打开 Drive 回收站", "池主抽屉保留回收站清理入口");
+    has(hOwnerDrw, 'href="#/disk/drive/colab%3Aboss"', "池主抽屉提供前往存储页次入口");
+    ok(run(C, 'parseDrw("#/colab/drive/colab%3Aboss")?.drw?.k === "colabdrive"'), "正确解析 #/colab/drive/<pool_id>");
+    run(C, 'closeDrw()');
+    ok(run(C, "location.hash") === "#/colab/mine", "关闭抽屉后保留 #/colab/mine 原位不跳转");
 
     // 6. 仅成员视角（无个人池）：第一区不占版面、直接置顶第二区
     const memOnlySnap = structuredClone(snap);
-    memOnlySnap.colab_pools = [structuredClone(snap.colab_pools[2])];
+    const sharedPool = structuredClone(snap.colab_pools[2]);
+    sharedPool.my_drive = {state: "shared", webViewLink: "https://drive.google.com/drive/folders/demo123"};
+    memOnlySnap.colab_pools = [sharedPool];
     memOnlySnap.my_colab = null;
     const CMem = mkCtx(ovSrc, memOnlySnap, {hash: "#/disk/drive", filename: "overview.js", me: {name: "amy", role: "user", write: true, entry: "lan", account: true, own: ["proj-b"]}});
     CMem.RR = RR;
@@ -5268,6 +5298,20 @@ module.exports = function register(ctx) {
     clean(hMem, "#1374 仅成员视角置顶第二区");
     ok(!hMem.includes('data-drive-zone="owner"'), "未开个人池时不渲染第一区");
     has(hMem, 'data-drive-zone="shared"', "直接置顶第二区共享给我的池目录");
+    // #1725：成员视角从 Colab 池页打开 Drive 抽屉（复用 driveSharedCard + 打开 Drive + 已共享徽标 + 无池主配额/回收站）
+    page(CMem, "#/colab/shared/colab%3Acarol");
+    page(CMem, "#/colab/drive/colab%3Acarol");
+    const hMemDrw = el(CMem, "drwp").innerHTML;
+    clean(hMemDrw, "#1725 成员视角 Drive 抽屉");
+    has(hMemDrw, "Drive 明细", "成员抽屉标题应为 Drive 明细");
+    has(hMemDrw, 'data-drive-zone="shared"', "成员抽屉复用 driveSharedCard");
+    has(hMemDrw, 'data-share-state="shared"', "成员抽屉展示已共享状态徽标");
+    has(hMemDrw, 'href="https://drive.google.com/drive/folders/demo123"', "成员抽屉提供打开 Drive 链接");
+    has(hMemDrw, 'href="#/disk/drive/colab%3Acarol"', "成员抽屉提供前往存储页次入口");
+    ok(!hMemDrw.includes(">查看池 →</a>"), "成员抽屉不再重复渲染查看池 → 按钮");
+    ok(!hMemDrw.includes("总盘已用") && !hMemDrw.includes("打开 Drive 回收站"), "成员抽屉绝不展示池主配额与回收站清理按钮");
+    run(CMem, "closeDrw()");
+    ok(run(CMem, "location.hash") === "#/colab/shared/colab%3Acarol", "关闭成员 Drive 抽屉后回到原共享池页");
 
     // 7. 无任何 Colab 池时不显冗余选项卡
     const noCbSnap = structuredClone(snap);

@@ -1095,7 +1095,8 @@ module.exports = function register(ctx) {
     ok(iGrid > 0 && iDrive > iGrid && iInst > iDrive, `Colab 区块主次顺序应为 双栏态势(${iGrid}) < 资源框 Drive 行(${iDrive}) < 在线实例(${iInst})`);
     ok(!colabLow.includes("colab-drive-strip"), "主卡底部不应再渲染独立 Google Drive 横条");
     ok(!colabLow.includes("colab-cu-fold") && !colabLow.includes("colab-events-fold"), "主卡底部不应再渲染 CU 或池事件折叠条");
-    has(colabLow, 'href="#/disk/drive/', "Colab 资源框 Drive 行应直达 #/disk/drive");
+    has(colabLow, 'data-drw="#/colab/drive/', "Colab 资源框 Drive 行应打开 #/colab/drive 侧滑抽屉");
+    has(colabLow, 'href="#/colab/drive/', "Colab 资源框 Drive 行应与 CU 行同款带 href 与 data-drw");
     // 高水位时 Google Drive 紧凑行标出预警色徽标
     const S_HI = JSON.parse(JSON.stringify(S));
     S_HI.my_colab = {balance: 92, rate: 11.77, active: 1, expire_at: "2026-12-31", drive: highDrive};

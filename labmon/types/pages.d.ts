@@ -501,6 +501,7 @@ declare global {
   function driveStorageForPool(pool: any): DriveStorageView | null;
   function driveTab(targetPoolId?: string): string;
   function colabDriveResRow(pool: any): string;
+  function colabDriveDrawer(pid: string): string;
   function inkOn(hex: string): string;
   interface Window {
     uiVerSeen?: (version: string) => boolean;
