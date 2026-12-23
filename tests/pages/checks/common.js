@@ -506,7 +506,7 @@ module.exports = function register(ctx) {
     await run(P, "poll()");
     ok(run(P, "REDRAWS") === 1 && run(P, 'ETAGS["snapshot.json"]') === '"pg-v1"', "项目页首次 200 应记录 ETag 并重画");
     await run(P, "poll()");
-    ok(run(P, "REDRAWS") === 1 && run(P, 'CALLS.at(-1)[1]') === '"pg-v1"', "项目页 304 应带 If-None-Match 并跳过重画");
+    ok(run(P, "REDRAWS") === 1 && run(P, "CALLS.filter(c => c[0].startsWith('snapshot.json')).at(-1)[1]") === '"pg-v1"', "项目页 304 应带 If-None-Match 并跳过重画");
     run(P, `
       IVS = new Map(); NID = 0; CALLS = [];
       setInterval = (fn, ms) => { const id = ++NID; IVS.set(id, {fn, ms}); return id; };

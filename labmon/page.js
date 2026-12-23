@@ -156,9 +156,130 @@ function getGroupFinMap(d = D) {
   }
   return GROUP_FIN_MAP;
 }
+// 在线轻投影下若时间线查看超出 48h 窗口的历史，按需补拉完整 snapshot.json 并仅合并已完成的非 dep_ref 历史任务（不改动 D.jobs 与 JDET_NET）。
+const TL_HIST_MARGIN_S = 46 * 3600;
+let TL_FULL_HIST = {
+  projectId: D?.id || "",
+  loaded: false,
+  loading: false,
+  forRev: null,
+  errRev: null,
+  reqSeq: 0,
+  inflightRev: null,
+  ver: 0,
+  jobs: [],
+};
+let TL_JOBS_CACHE = {d: null, jobs: null, len: -1, ver: -1, pid: "", out: null};
+const tlJobKey = j => `${j.lane || ""}\0${j.id || ""}`;
+function resetTlFullHist(pid = "") {
+  TL_FULL_HIST.projectId = pid;
+  TL_FULL_HIST.loaded = false;
+  TL_FULL_HIST.loading = false;
+  TL_FULL_HIST.forRev = null;
+  TL_FULL_HIST.errRev = null;
+  TL_FULL_HIST.reqSeq += 1;
+  TL_FULL_HIST.inflightRev = null;
+  TL_FULL_HIST.ver += 1;
+  TL_FULL_HIST.jobs = [];
+  TL_JOBS_CACHE = {d: null, jobs: null, len: -1, ver: -1, pid: "", out: null};
+  etagClear("snapshot_full.json");
+}
+function tlJobsOf(d = D) {
+  const base = d?.jobs || [];
+  if (!d || d !== D || !d.lite || !LIVE || TL_FULL_HIST.projectId !== d.id || !TL_FULL_HIST.jobs.length) return base;
+  if (TL_JOBS_CACHE.d === d && TL_JOBS_CACHE.jobs === base && TL_JOBS_CACHE.len === base.length
+      && TL_JOBS_CACHE.ver === TL_FULL_HIST.ver && TL_JOBS_CACHE.pid === TL_FULL_HIST.projectId) {
+    return TL_JOBS_CACHE.out;
+  }
+  const liteRealKeys = new Set();
+  for (let i = 0; i < base.length; i++) {
+    const j = base[i];
+    if (j && !j.dep_ref) liteRealKeys.add(tlJobKey(j));
+  }
+  const extra = [];
+  for (let i = 0; i < TL_FULL_HIST.jobs.length; i++) {
+    const j = TL_FULL_HIST.jobs[i];
+    if (!liteRealKeys.has(tlJobKey(j))) extra.push(j);
+  }
+  const out = extra.length ? [...base, ...extra] : base;
+  TL_JOBS_CACHE = {d, jobs: base, len: base.length, ver: TL_FULL_HIST.ver, pid: TL_FULL_HIST.projectId, out};
+  return out;
+}
+function tlWantsFullHist(range) {
+  if (!LIVE || !D?.lite || !((D.lite_meta?.jobs_omitted || 0) > 0)) return false;
+  if (!TL.v) {
+    const m = LS.get("tl", "near");
+    if (m === "7d" || m === "all") return true;
+  }
+  const r = range || (typeof tlRange === "function" ? tlRange() : null);
+  if (!r || !Number.isFinite(r.t0)) return false;
+  const anchor = Number.isFinite(D.generated) ? D.generated : (NOW || Date.now() / 1000);
+  return r.t0 < anchor - TL_HIST_MARGIN_S;
+}
+function shouldFetchTlFullHist(range) {
+  if (!tlWantsFullHist(range)) return false;
+  const curRev = D.revisions?.jobs || "";
+  if (TL_FULL_HIST.loaded && (!curRev || TL_FULL_HIST.forRev === curRev)) return false;
+  const errKey = curRev || "__norev__";
+  if (TL_FULL_HIST.errRev === errKey) return false;
+  if (TL_FULL_HIST.loading && TL_FULL_HIST.inflightRev === curRev) return false;
+  return true;
+}
+async function loadTlFullHist(range) {
+  if (!shouldFetchTlFullHist(range)) return false;
+  const projId = D.id, reqRev = D.revisions?.jobs || "";
+  const seq = ++TL_FULL_HIST.reqSeq;
+  TL_FULL_HIST.loading = true;
+  TL_FULL_HIST.inflightRev = reqRev;
+  try {
+    const res = await etagFetch("snapshot.json", "snapshot_full.json", undefined, () => seq === TL_FULL_HIST.reqSeq && D?.id === projId);
+    if (res.stale || seq !== TL_FULL_HIST.reqSeq || D?.id !== projId) return false;
+    TL_FULL_HIST.loading = false;
+    TL_FULL_HIST.inflightRev = null;
+    TL_FULL_HIST.errRev = null;
+    if (res.notModified) {
+      TL_FULL_HIST.loaded = true;
+      TL_FULL_HIST.forRev = reqRev || null;
+      return false;
+    }
+    const body = res.body || {};
+    if (body.id && body.id !== projId) {
+      TL_FULL_HIST.errRev = reqRev || "__norev__";
+      return false;
+    }
+    const seen = new Set();
+    const done = [];
+    for (const j of Array.isArray(body.jobs) ? body.jobs : []) {
+      if (!j || j.dep_ref || j.status !== "done") continue;
+      const k = tlJobKey(j);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      done.push(j);
+    }
+    TL_FULL_HIST.jobs = done;
+    TL_FULL_HIST.forRev = body.revisions?.jobs || reqRev || null;
+    TL_FULL_HIST.loaded = true;
+    TL_FULL_HIST.ver += 1;
+    indexJobs(D);
+    if (FMENU === "tlhost" && filterMenuStillValid()) PENDING = true;
+    else drawTimeline();
+    return true;
+  } catch (e) {
+    if (seq !== TL_FULL_HIST.reqSeq || D?.id !== projId) return false;
+    TL_FULL_HIST.loading = false;
+    TL_FULL_HIST.inflightRev = null;
+    TL_FULL_HIST.errRev = reqRev || "__norev__";
+    if (!TL_FULL_HIST.loaded) etagClear("snapshot_full.json");
+    return false;
+  }
+}
+function ensureTlFullHist(range) {
+  if (!shouldFetchTlFullHist(range)) return;
+  loadTlFullHist(range);
+}
 let REAL_JOBS = [], REAL_JOBS_D = null, REAL_JOBS_ARR = null, REAL_JOBS_LEN = -1;
 function realJobsOf(d = D) {
-  const jobs = d?.jobs || [];
+  const jobs = tlJobsOf(d);
   if (REAL_JOBS_D === d && REAL_JOBS_ARR === jobs && REAL_JOBS_LEN === jobs.length) return REAL_JOBS;
   let hasRef = false;
   for (let i = 0; i < jobs.length; i++) if (jobs[i]?.dep_ref) { hasRef = true; break; }
@@ -167,20 +288,20 @@ function realJobsOf(d = D) {
   return REAL_JOBS;
 }
 function indexJobs(d) {     // 任务与失败的尝试（collect._attempts）按车道索引，同步预聚合各计划项最晚结束时刻
-  JOBS_BY_LANE = byLane(d?.jobs); ATT_BY_LANE = byLane(d?.attempts); EPH_GRP = ephGroups(d);
+  const merged = tlJobsOf(d);
+  JOBS_BY_LANE = byLane(merged); ATT_BY_LANE = byLane(d?.attempts); EPH_GRP = ephGroups(d);
   for (const [id, g] of EPH_GRP) {
     JOBS_BY_LANE.set(id, g.lane.members.flatMap(x => JOBS_BY_LANE.get(x) || []));
     ATT_BY_LANE.set(id, g.lane.members.flatMap(x => ATT_BY_LANE.get(x) || []));
   }
-  const jobs = d?.jobs || null;
   let hasRef = false;
-  for (let i = 0; i < (jobs ? jobs.length : 0); i++) if (jobs[i]?.dep_ref) { hasRef = true; break; }
-  REAL_JOBS = hasRef ? jobs.filter(x => !x?.dep_ref) : (jobs || []);
-  REAL_JOBS_D = d; REAL_JOBS_ARR = jobs || REAL_JOBS; REAL_JOBS_LEN = jobs ? jobs.length : 0;
-  GROUP_FIN_MAP = hasPreAggFin(d) ? new Map() : buildGroupFinMap(jobs);
+  for (let i = 0; i < merged.length; i++) if (merged[i]?.dep_ref) { hasRef = true; break; }
+  REAL_JOBS = hasRef ? merged.filter(x => !x?.dep_ref) : merged;
+  REAL_JOBS_D = d; REAL_JOBS_ARR = merged; REAL_JOBS_LEN = merged.length;
+  GROUP_FIN_MAP = hasPreAggFin(d) ? new Map() : buildGroupFinMap(merged);
   GROUP_FIN_D = d;
-  GROUP_FIN_JOBS = jobs;
-  GROUP_FIN_LEN = jobs ? jobs.length : 0;
+  GROUP_FIN_JOBS = merged;
+  GROUP_FIN_LEN = merged.length;
 }
 indexJobs(D);
 const jobsOf = lane => JOBS_BY_LANE.get(lane) || [];
@@ -1452,6 +1573,10 @@ function openKpi(id, triggerEl = null) {
   KPI_TRIGGER = triggerEl || document.querySelector?.(`.kpi[data-kpi="${id}"]`) || document.activeElement;
   renderKpiModal(false);
   document.getElementById("kpi-modal-bd")?.focus?.({preventScroll: true});
+  if ((id === "gpu" || id === "cpu") && D?.lite && LIVE) {
+    RES_STATE.active = true;
+    maybeLoadResources();
+  }
 }
 function closeKpi() {
   hideTip();
@@ -1540,11 +1665,12 @@ function ensurePgDataCache() {
   const lang = typeof langResolved === "function" ? langResolved() : "zh-CN";
   const evSig = pgEvSig(EV);
   const laneSig = pgLaneSig(D);
-  const jLen = D?.jobs?.length || 0, lLen = D?.lanes?.length || 0, aLen = D?.attempts?.length || 0;
+  const jLen = tlJobsOf(D).length, lLen = D?.lanes?.length || 0, aLen = D?.attempts?.length || 0;
+  const tlHistVer = TL_FULL_HIST.ver;
   const spLen = D?.spans?.length || 0, spTail = spLen ? (D.spans[spLen - 1]?.[1] ?? 0) : 0;
   if (PG_DATA_CACHE && PG_DATA_CACHE.dRef === D && PG_DATA_CACHE.evRef === EV && PG_DATA_CACHE.now === NOW
       && PG_DATA_CACHE.mode === mode && PG_DATA_CACHE.lang === lang && pgEvSigSame(PG_DATA_CACHE.evSig, evSig)
-      && PG_DATA_CACHE.laneSig === laneSig
+      && PG_DATA_CACHE.laneSig === laneSig && PG_DATA_CACHE.tlHistVer === tlHistVer
       && PG_DATA_CACHE.jLen === jLen && PG_DATA_CACHE.lLen === lLen && PG_DATA_CACHE.aLen === aLen
       && PG_DATA_CACHE.spLen === spLen && PG_DATA_CACHE.spTail === spTail) {
     PG_CACHE_STATS.dataHits++;
@@ -1556,7 +1682,7 @@ function ensurePgDataCache() {
   const runEtaIdx = buildRunEtaIndex();
   PG_DATA_CACHE = {
     rev: PG_CACHE_STATS.dataRev,
-    dRef: D, evRef: EV, now: NOW, mode, lang, evSig, laneSig, jLen, lLen, aLen, spLen, spTail,
+    dRef: D, evRef: EV, now: NOW, mode, lang, evSig, laneSig, tlHistVer, jLen, lLen, aLen, spLen, spTail,
     hostById,
     edges,
     runEtaIdx,
@@ -2327,6 +2453,7 @@ function drawTimeline() {
     if (lg._tlh !== h) lg.innerHTML = lg._tlh = h;
   }   // 只列这段时间图上有的；拖着时每帧都调，没变不写
   ensureEvents();
+  ensureTlFullHist();
 }
 function timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning, hf, depShow, edges}) {
   let pre = "";
@@ -2377,7 +2504,7 @@ function timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning,
 // 同一格的几条依赖共用最后那根竖干、自然成束
 const DEPH = {id: null, ch: null, pos: null, edges: null};      // 高亮的是哪一格、它的上下游，以及当前时间线的块/折线几何（depLines 填，depAvoid 读）
 const JTAP = {id: null, t: 0};          // 触屏点任务条：第一次高亮，再点才跳到任务明细（tapTwice）
-const depEdges = (d = D) => (d?.jobs || []).flatMap(j => (j.deps || []).filter(([p]) => p === d.id).map(([, n]) => [n, j.id]));
+const depEdges = (d = D) => realJobsOf(d).flatMap(j => (j.deps || []).filter(([p]) => p === d.id).map(([, n]) => [n, j.id]));
 const depNext = es => { const m = new Map(); for (const [a, b] of es) (m.get(a) || m.set(a, []).get(a)).push(b); return m; };
 // 一格的整条上下游（只沿依赖，车道顺序不算）：它自己、祖先与子孙；没有上下游的给 null（不淡出别的）
 function depChain(id, edges) {
@@ -3394,6 +3521,7 @@ let JDET_NET = {
   hasMore: false,
   items: [],
   jobsRev: null,
+  inflightRev: null,
   loaded: false,
   loading: false,
   err: null,
@@ -3419,6 +3547,7 @@ function resetJobsNetState(pid = "") {
   JDET_NET.hasMore = false;
   JDET_NET.items = [];
   JDET_NET.jobsRev = null;
+  JDET_NET.inflightRev = null;
   JDET_NET.loaded = false;
   JDET_NET.loading = false;
   JDET_NET.err = null;
@@ -3430,6 +3559,13 @@ function resetJobsNetState(pid = "") {
   JDET_NET.focusHlKey = "";
   JDET_NET.revRetries = 0;
   etagClear("jobs.json");
+}
+function jdetNeedsLoad() {
+  if (!D?.lite || !LIVE) return false;
+  const curRev = D.revisions?.jobs || "";
+  const stale = !JDET_NET.loaded || !!(curRev && JDET_NET.jobsRev !== curRev);
+  if (!stale) return false;
+  return !JDET_NET.loading || JDET_NET.inflightRev !== curRev;
 }
 function matchJobQ(j, q) {
   if (!q) return true;
@@ -3715,14 +3851,17 @@ async function loadJobsPage({focus = null, allowRelax = false, silent = false, f
   if (reqRev) qs.set("rev", String(reqRev));
   const seq = ++JDET_NET.reqSeq;
   JDET_NET.loading = true;
+  JDET_NET.inflightRev = reqRev || "";
   JDET_NET.err = null;
   if (!silent) patchJobDetails();
   try {
     const res = await etagFetch("jobs.json?" + qs.toString(), "jobs.json", undefined, () => seq === JDET_NET.reqSeq && D?.id === projId);
     if (res.stale || seq !== JDET_NET.reqSeq || D?.id !== projId) return false;
     JDET_NET.loading = false;
+    JDET_NET.inflightRev = null;
     if (res.notModified) {
       JDET_NET.loaded = true;
+      if (reqRev) JDET_NET.jobsRev = reqRev;
       JDET_NET.queryKey = qKey;
       if (!silent) patchJobDetails();
       return false;
@@ -3796,6 +3935,7 @@ async function loadJobsPage({focus = null, allowRelax = false, silent = false, f
   } catch (e) {
     if (seq !== JDET_NET.reqSeq || D?.id !== projId) return false;
     JDET_NET.loading = false;
+    JDET_NET.inflightRev = null;
     JDET_NET.err = e?.message || String(e);
     etagClear("jobs.json");
     patchJobDetails();
@@ -3821,7 +3961,7 @@ function focusJob(lane, id) {
       highlightFocusedJobRow(hit.lane, hit.id);
       return true;
     }
-    const targetLane = lane || (D.jobs.find(x => x.id === id && !x.dep_ref)?.lane || "");
+    const targetLane = lane || (tlJobsOf(D).find(x => x.id === id && !x.dep_ref)?.lane || "");
     JDET_NET.focus = {lane: targetLane, id};
     JDET_NET.revRetries = 0;
     loadJobsPage({focus: {lane: targetLane, id}, allowRelax: true});
@@ -3952,7 +4092,7 @@ function hydrateLazy(det, skipNet = false) {
     const tables = MORPH_OK ? new Map() : null;
     box.innerHTML = jobDetailsInner(tables);
     patchJobTables(box, tables);
-    if (D?.lite && LIVE && !skipNet && !JDET_NET.loaded && !JDET_NET.loading) loadJobsPage();
+    if (D?.lite && LIVE && !skipNet && jdetNeedsLoad()) loadJobsPage();
   }
   return true;
 }
@@ -4226,10 +4366,6 @@ document.addEventListener("click", e => {
   const kpiEl = e.target.closest?.("[data-kpi]");
   if (kpiEl) {
     openKpi(kpiEl.dataset.kpi, kpiEl);
-    if ((kpiEl.dataset.kpi === "gpu" || kpiEl.dataset.kpi === "cpu") && D?.lite && LIVE) {
-      RES_STATE.active = true;
-      maybeLoadResources();
-    }
     return;
   }
   const fm = e.target.closest?.("[data-fmenu]");
@@ -4334,7 +4470,7 @@ document.addEventListener("click", e => {
   }
   else if (t.matches("rect.j")) {
     const id = t.dataset.id, lane = t.dataset.lane || "";
-    const j = (lane ? D.jobs.find(x => x.lane === lane && x.id === id && !x.dep_ref) : null) || D.jobs.find(x => x.id === id && !x.dep_ref);
+    const j = (lane ? tlJobsOf(D).find(x => x.lane === lane && x.id === id && !x.dep_ref) : null) || tlJobsOf(D).find(x => x.id === id && !x.dep_ref);
     if (!j) return;
     if (!tapTwice(JTAP, id)) return depHover(id);      // 触屏第一次点：高亮它的上下游，再点才跳到任务明细
     focusJob(j.lane, j.id);
@@ -4346,7 +4482,7 @@ document.addEventListener("toggle", e => {
       const hydrated = hydrateLazy(e.target);
       if (!hydrated && D?.lite && LIVE) {
         if (e.target.matches?.("details.res")) { RES_STATE.active = true; maybeLoadResources(); }
-        else if (e.target.matches?.("details.jobs") && !JDET_NET.loaded && !JDET_NET.loading) loadJobsPage();
+        else if (e.target.matches?.("details.jobs") && jdetNeedsLoad()) loadJobsPage();
       }
     }
     saveView();
@@ -4391,10 +4527,12 @@ function setData(d) {
   if (switched) {
     resetResState(d.id);
     resetJobsNetState(d.id);
+    resetTlFullHist(d.id);
     etagClear("snapshot.json");
   } else if (d?.id) {
     RES_STATE.projectId = d.id;
     JDET_NET.projectId = d.id;
+    TL_FULL_HIST.projectId = d.id;
   }
   D = d; NOW = d.generated; GROUPS = Object.fromEntries((d.groups || []).map(g => [g.id, g])); indexJobs(d);
   if (switched || !d?.lite || !RES_STATE.loaded) rebuildHist(d);
@@ -4493,7 +4631,7 @@ async function poll(signal) {
   }
   const seq = ++SNAP_SEQ;
   const was = OFFLINE, gen = NOW, annSnap = JSON.stringify(D?.announcements ?? null);
-  const prevRev = D?.content_rev, prevJobsRev = D?.revisions?.jobs, prevResRev = D?.revisions?.resources;
+  const prevJobsRev = D?.revisions?.jobs, prevResRev = D?.revisions?.resources;
   let unchanged = false, bodyChanged = false;
   try {
     const res = await etagFetch(SNAP_POLL_URL, "snapshot.json", {signal}, () => seq >= SNAP_APPLIED);
@@ -4515,7 +4653,6 @@ async function poll(signal) {
     OFFLINE = pollNet(e, poll);
   }
   if (NOW !== gen || OFFLINE !== was) tellTop();
-  const revChanged = !unchanged && bodyChanged && (prevRev == null || D?.content_rev !== prevRev);
   const hasNew = !unchanged && (NOW !== gen || bodyChanged);
   const annChanged = !unchanged && JSON.stringify(D?.announcements ?? null) !== annSnap;
   const evMiss = !EVOK && !OFFLINE;                  // 上次事件没取到、这次连上了：补取
@@ -4530,16 +4667,17 @@ async function poll(signal) {
     if (jobsRevChanged && JDET_NET.loaded && (document.querySelector?.("details.jobs")?.open || SS.get("jobsOpen", false))) {
       loadJobsPage({silent: true});
     }
+    if (jobsRevChanged && tlWantsFullHist()) {
+      ensureTlFullHist();
+    }
     if (resRevChanged && resAreaActive()) {
       maybeLoadResources();
     }
   }
   // 异步刷新 events.json，到达后仅局部 drawTimeline()，不再串行 await 阻塞快照 UI 更新（#519）
-  // 立即采集完成时，即使快照返回 304，时间线也可能有新事件。
-  // 仅内容版本变更或未带版本的旧快照才强制重拉事件，纯心跳推进滑窗不无谓刷新 events.json。
+  // occ 与独立事件存储不受本项目 content_rev 覆盖，始终沿用 ETag / 304 独立条件轮询；无变化返回 304 不重绘。
   if (signal) etagClear("events.json");
-  if (revChanged || (!D?.lite && hasNew) || signal) loadEvents(evNeedDays(), {force: true}).then(onEventsLoaded);
-  else if (evMiss) loadEvents().then(onEventsLoaded);
+  if (!OFFLINE || signal || evMiss) loadEvents(evNeedDays(), {force: !!signal}).then(onEventsLoaded);
 }
 function collectNow(fresh) {
   return triggerAsyncCollect(fresh, () => { rerender(); lastDraw = Date.now(); tellTop(); }, poll);
