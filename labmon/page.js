@@ -83,12 +83,41 @@ function ephGroups(d) {
   }
   return new Map([...by].filter(([, g]) => g.lane.members.length));
 }
-function indexJobs(d) {     // 任务与失败的尝试（collect._attempts）按车道索引
+let GROUP_FIN_MAP = new Map(), GROUP_FIN_D = null, GROUP_FIN_JOBS = null, GROUP_FIN_LEN = -1;
+function buildGroupFinMap(jobs) {
+  const m = new Map();
+  for (const j of jobs || []) {
+    const gid = j.group;
+    if (gid == null) continue;
+    const end = Number(j.end_ts) || 0;
+    if (end > 0) {
+      const prev = m.get(gid);
+      if (prev === undefined || end > prev) m.set(gid, end);
+    }
+  }
+  return m;
+}
+function getGroupFinMap(d = D) {
+  const jobs = d?.jobs || null, len = jobs ? jobs.length : 0;
+  if (GROUP_FIN_D !== d || GROUP_FIN_JOBS !== jobs || GROUP_FIN_LEN !== len) {
+    GROUP_FIN_MAP = buildGroupFinMap(jobs);
+    GROUP_FIN_D = d;
+    GROUP_FIN_JOBS = jobs;
+    GROUP_FIN_LEN = len;
+  }
+  return GROUP_FIN_MAP;
+}
+function indexJobs(d) {     // 任务与失败的尝试（collect._attempts）按车道索引，同步预聚合各计划项最晚结束时刻
   JOBS_BY_LANE = byLane(d?.jobs); ATT_BY_LANE = byLane(d?.attempts); EPH_GRP = ephGroups(d);
   for (const [id, g] of EPH_GRP) {
     JOBS_BY_LANE.set(id, g.lane.members.flatMap(x => JOBS_BY_LANE.get(x) || []));
     ATT_BY_LANE.set(id, g.lane.members.flatMap(x => ATT_BY_LANE.get(x) || []));
   }
+  const jobs = d?.jobs || null;
+  GROUP_FIN_MAP = buildGroupFinMap(jobs);
+  GROUP_FIN_D = d;
+  GROUP_FIN_JOBS = jobs;
+  GROUP_FIN_LEN = jobs ? jobs.length : 0;
 }
 indexJobs(D);
 const jobsOf = lane => JOBS_BY_LANE.get(lane) || [];
@@ -1355,7 +1384,7 @@ function ovrOf(e) {
 // 2) PG_VP_CACHE（视口变化层）：缓存像素坐标、tlBuildRowLayout 聚合簇与裁剪结果，仅随 dataRev 或视口几何重算；
 // 3) PG_TRACK_MEM：跨快照刷新记忆稳定任务键对应的视觉分道，供 tlPack 粘性复用。
 const PG_TRACK_MEM = new Map();
-const PG_CACHE_STATS = {dataRev: 0, vpRev: 0, dataHits: 0, vpHits: 0};
+const PG_CACHE_STATS = {dataRev: 0, vpRev: 0, dataHits: 0, vpHits: 0, sigChecks: 0};
 let PG_DATA_CACHE = null;
 let PG_VP_CACHE = {key: "", rows: new Map()};
 function pgEvSig(ev) {
@@ -1394,6 +1423,7 @@ function pgLaneSig(d) {
   return s;
 }
 function ensurePgDataCache() {
+  PG_CACHE_STATS.sigChecks++;
   const mode = typeof tlMode === "function" ? tlMode() : "lane";
   const lang = typeof langResolved === "function" ? langResolved() : "zh-CN";
   const evSig = pgEvSig(EV);
@@ -1570,8 +1600,8 @@ function buildHostEventBands({events, host = null, spans = [], now = 0, returnin
   for (const x of iv) if (x.k !== "ret") x.text = x.text.replace(/^(\S+ \S+)( 临时指令)/, (s, a, b) => `${a} → ${ts(x.t1)}${b}`);
   return {iv, ticks};
 }
-function hostBands(hid) {
-  const dc = ensurePgDataCache();
+function hostBands(hid, dcArg = null) {
+  const dc = dcArg || ensurePgDataCache();
   let hit = dc.hostBands.get(hid);
   if (hit) return hit;
   const host = dc.hostById.get(hid) || null;
@@ -1683,18 +1713,18 @@ function singleOutageShort(hid, item, hostById = null) {
   if (item.k === "drain") return t("member.page_out_host_stopped", {host: hn});
   return t("member.page_out_host_any", {host: hn, kind: item.short});
 }
-function sharedBandSweep(hosts, a, b, l, hbCache, kindSet, soft = false) {
-  const dc = ensurePgDataCache();
+function sharedBandSweep(hosts, a, b, l, hbCache, kindSet, soft = false, dcArg = null) {
+  const dc = dcArg || ensurePgDataCache();
   const getHb = id => {
     if (hbCache?.has(id)) return hbCache.get(id);
-    const r = hostBands(id);
+    const r = hostBands(id, dc);
     hbCache?.set(id, r);
     return r;
   };
   return computeConsumerAvailability({lane: l, hosts, getHostBands: getHb, a, b, hostById: dc.hostById, kindSet, soft}).segments;
 }
-const sharedPoolOutages = (hosts, a, b, l, hbCache) => sharedBandSweep(hosts, a, b, l, hbCache, POOL_OUTAGE_K, false);
-const sharedSoftLimits = (hosts, a, b, l, hbCache) => sharedBandSweep(hosts, a, b, l, hbCache, SOFT_LIMIT_K, true);
+const sharedPoolOutages = (hosts, a, b, l, hbCache, dcArg = null) => sharedBandSweep(hosts, a, b, l, hbCache, POOL_OUTAGE_K, false, dcArg);
+const sharedSoftLimits = (hosts, a, b, l, hbCache, dcArg = null) => sharedBandSweep(hosts, a, b, l, hbCache, SOFT_LIMIT_K, true, dcArg);
 function deadDepJobs(l, kind, ctx = null) {
   const names = [], add = s => { const x = String(s || "").trim(); if (x && !names.includes(x)) names.push(x); };
   const allJobs = ctx?.allJobs || D?.jobs || [];
@@ -1918,14 +1948,14 @@ function waitHitsIn(e, lo, hi) {
   return [Number.isFinite(e.n) && e.n > 1 ? e.n : 1, e.t, e.t];
 }
 // 车道上相邻两次运行之间超过 10 分钟的空档，找能解释它的事件；委托三层纯数据管线（#1613/#1625）
-function gapWhy(l, a, b, hb, hbCache, opts) {
-  const dc = ensurePgDataCache();
+function gapWhy(l, a, b, hb, hbCache, opts, dcArg = null) {
+  const dc = dcArg || ensurePgDataCache();
   let histOutages = [], softLimits = [], eventHosts = [];
   const eventsByHost = {};
   if (l.shared) {
     const outHosts = sharedOutageHosts(l);
-    histOutages = sharedPoolOutages(outHosts, a, b, l, hbCache);
-    softLimits = sharedSoftLimits(outHosts, a, b, l, hbCache);
+    histOutages = sharedPoolOutages(outHosts, a, b, l, hbCache, dc);
+    softLimits = sharedSoftLimits(outHosts, a, b, l, hbCache, dc);
     const evBase = sharedEventHosts(l);
     eventHosts = evBase.length ? evBase : Object.keys(EV.events || {}).filter(id => !isPoolId(id) && id !== DOMAIN_ID);
     for (const hid of eventHosts) eventsByHost[hid] = evs(hid);
@@ -1940,8 +1970,8 @@ function gapWhy(l, a, b, hb, hbCache, opts) {
     isEph: isEphLane(l), hostById: dc.hostById,
   });
 }
-function laneGaps(l, js, hb) {
-  const dc = ensurePgDataCache();
+function laneGaps(l, js, hb, dcArg = null) {
+  const dc = dcArg || ensurePgDataCache();
   const cKey = `${l.id}\0${l.away || l.host || ""}`;
   let cached = dc.gapsByLane.get(cKey);
   if (cached) return cached;
@@ -1957,7 +1987,7 @@ function laneGaps(l, js, hb) {
   if (end != null && l.unfinished && !js.some(j => j.status === "running") && NOW - end > GAP_S) gaps.push([end, NOW, true]);
   const hbCache = l.shared && gaps.length ? new Map() : null;
   const out = gaps.map(([a, b, now]) => {
-    const g = {a, b, now: !!now, why: gapWhy(l, a, b, hb, hbCache, {now: !!now})};
+    const g = {a, b, now: !!now, why: gapWhy(l, a, b, hb, hbCache, {now: !!now}, dc)};
     dc.gapPlans.set(g, buildGapVisualPlan(g));
     return g;
   });
@@ -2122,7 +2152,7 @@ function drawTimeline() {
   const pks = new Map(), runIdx = dc.runEtaIdx;
   // 每台主机一组：表头一行（主机名、利用率、事件），同机别的项目占了卡时一行，下面是这台的车道
   for (const [h, vis] of shown) {
-    const hb = hostBands(h.id), allOc = (EV.occ?.[h.id] || []).map(x => ({...x}));
+    const hb = hostBands(h.id, dc), allOc = (EV.occ?.[h.id] || []).map(x => ({...x}));
     const visOc = allOc.filter(x => win(x.t0, occEnd(x, NOW)));     // 按当前窗口可见任务重排分道与行高（#247），拖动中由 tlLockFlag/tlLockRow 防跳动
     const ocHas = tlLockFlag(`occ:${h.id}`, visOc.length > 0), bufOc = B.k ? allOc.filter(x => occEnd(x, NOW) > B.bt0 && x.t0 < B.bt1) : visOc;     // 多画的那段里的也分道、画上
     const ev = tlLockFlag(`ev:${h.id}`, hb.iv.some(x => win(x.t0, x.t1)) || hb.ticks.some(x => x.t >= t0 && x.t <= t1));     // 看的这段有事件：表头底边加一条色带
@@ -2140,12 +2170,12 @@ function drawTimeline() {
       rows.push({key: `occ:${h.id}`, h: ocLay.h, draw: (y, hh, c) => othersRow(h, bufOc, ocLay, y, hh, c), lab: (y, hh, c) => othersLab(h, visOc, allOc, y, hh, c)});
     }
     vis.forEach(l => {
-      const js = rowJobs(l, l.away || l.host, mode), pk = parPack(l, js);
+      const js = rowJobs(l, l.away || l.host, mode), pk = parPack(l, js, dc);
       pks.set(l, pk);
       rows.push({key: `lane:${l.away || l.host}:${l.id}`, h: pk.h,
-        measure: (y, hh, c, visible) => laneMeasure(l, js, pk, y, hh, c, used, visible),
-        draw: (y, hh, c, layout) => laneRow(l, hb, y, hh, c, layout, runIdx),
-        lab: (y, hh, c) => laneLab(l, multi ? gsOf(l) : [], y, hh, c, pk)});
+        measure: (y, hh, c, visible) => laneMeasure(l, js, pk, y, hh, c, used, visible, dc),
+        draw: (y, hh, c, layout) => laneRow(l, hb, y, hh, c, layout, runIdx, dc),
+        lab: (y, hh, c) => laneLab(l, multi ? gsOf(l) : [], y, hh, c, pk, dc)});
     });
   }
   const hiddenDone = hiddenDoneIds.size;
@@ -2484,13 +2514,13 @@ const laneTail = (l, two) => l.shared && l.away ? ""
 const PAR_LAY = {base: 24, step: 14, hi: 4, softH: 66, maxH: 126, pad: 6, minStep: 12, cap: 10, barGap: TL_BAR_GAP, singleGap: 0, barGapX: TL_BAR_GAP_X, minLabelW: 56, minLabelTh: 13};
 // 分道按「原车道 + 任务名」认：已关闭实例按规格归成一行时，几台实例里可能有同名任务（#674）
 const parKey = j => j.lane + "\0" + j.id;
-function parPack(l, js) {
-  const dc = ensurePgDataCache();
+function parPack(l, js, dcArg = null) {
+  const dc = dcArg || ensurePgDataCache();
   const hid = l.away || l.host || "";
   const cKey = `${l.id}\0${hid}`;
   const hit = dc.packsByLaneHost.get(cKey);
   if (hit) return hit;
-  const xs = laneTasksOf(l, js, hid).filter(task => {
+  const xs = laneTasksOf(l, js, hid, dc).filter(task => {
     const r = tlTaskRange(task, NOW);
     return r.t0 != null && r.t1 != null;
   });
@@ -2504,8 +2534,8 @@ function parPack(l, js) {
   dc.packsByLaneHost.set(cKey, res);
   return res;
 }
-function laneTasksOf(l, js, hid = l.away || l.host || "") {
-  const dc = ensurePgDataCache();
+function laneTasksOf(l, js, hid = l.away || l.host || "", dcArg = null) {
+  const dc = dcArg || ensurePgDataCache();
   const cKey = `${l.id}\0${hid}`;
   let list = dc.tasksByLaneHost.get(cKey);
   if (!list) {
@@ -2552,10 +2582,10 @@ function afterStaleTip(stale, startTs) {
   });
 }
 // 车道的行名（左栏）与右边距里的「⏸ 已暂停」「→ 窗口外的结束时刻」：按看得见的窗口算，不随平移动
-function laneLab(l, gs, y, h, c, pk) {
+function laneLab(l, gs, y, h, c, pk, dcArg = null) {
   let s = "";
   const js = rowJobs(l, l.away || l.host);
-  pk ||= parPack(l, js);
+  pk ||= parPack(l, js, dcArg);
   const runHosts = l.shared && !l.away && !isSharedWait(l) ? sharedRunHosts(l) : [];
   const laneWhy = !l.done_lane && Array.isArray(l.eta_reasons) && l.eta_reasons.length ? l.eta_reasons.map(etaReasonText).filter(Boolean).join(t("member.page_semi_sep")) : "";
   const lt = l.eph_spec ? t("member.page_lane_eph_tip", {host: hostOf(l.host).label || l.host, inst: [...new Set(l.inst.values())].join(t("member.page_list_sep")), done: l.done, total: l.total}) + (l.failed ? t("member.page_tl_cl_fail_sfx", {n: l.failed}) : "")
@@ -2591,16 +2621,16 @@ function laneLab(l, gs, y, h, c, pk) {
   return beyond ? s + `<text x="${c.W - c.R + 6}" y="${y + h / 2 + 4}" style="fill:var(--fg)">→ ${ts(beyond)}</text>` : s;
 }
 // 依赖线消费视口层缓存的统一布局矩形坐标（#1624/#1625）：平移缩放只重算视口层，数据层（任务规范化、轨道与事件区间）保持命中
-function laneMeasure(l, js, pk, y, h, c, used, visible) {
+function laneMeasure(l, js, pk, y, h, c, used, visible, dcArg = null) {
   const r = c.nrow = (c.nrow || 0) + 1, pos = c.pos ||= Object.create(null);
   const hid = l.away || l.host;
-  const dc = ensurePgDataCache();
+  const dc = dcArg || ensurePgDataCache();
   const vpc = ensurePgVpCache(c, dc.rev);
   const rowKey = `lane:${hid}:${l.id}`;
   const vpKey = `${rowKey}|${y}|${h}|${pk.n}|${pk.over ? 1 : 0}`;
   let rowLay = vpc.rows.get(vpKey);
   if (!rowLay) {
-    const tasks = laneTasksOf(l, js, hid);
+    const tasks = laneTasksOf(l, js, hid, dc);
     rowLay = tlBuildRowLayout({
       rowKey,
       tasks,
@@ -2632,11 +2662,11 @@ function laneMeasure(l, js, pk, y, h, c, used, visible) {
   }
   return {js, rowLay, visible};
 }
-function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx) {
+function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx, dcArg = null) {
   let s = "";
-  const dc = ensurePgDataCache();
+  const dc = dcArg || ensurePgDataCache();
   // 空档只消费 buildGapVisualPlan 产出的纯数据计划，不在 SVG 绘制阶段做归因推理（#1625）
-  for (const g of l.away || l.eph_spec || isSharedWait(l) ? [] : laneGaps(l, js, hb)) {     // 已关闭实例的归组车道、物理机共享认领行与待认领行不画车道空档
+  for (const g of l.away || l.eph_spec || isSharedWait(l) ? [] : laneGaps(l, js, hb, dc)) {     // 已关闭实例的归组车道、物理机共享认领行与待认领行不画车道空档
     if (!c.win(g.a, g.b)) continue;
     const xa = c.cl(g.a), xb = c.cl(g.b), gw = xb - xa;
     if (c.vwin(g.a, g.b)) c.seen.add("gap");
@@ -2806,16 +2836,17 @@ function selectGroupFilter(gid) {
   syncGroupRowState();
 }
 function groupsDoneList() {
-  const fin = g => Math.max(0, ...D.jobs.filter(j => j.group === g.id).map(j => j.end_ts || 0));
+  const finMap = getGroupFinMap(D);
+  const fin = g => finMap.get(g.id) || 0;
   const many = D.groups.length > COMPACT.groups;
   const old = g => g.status === "完成" && (many || fin(g) < NOW - 86400);
   return {fin, many, old, done: D.groups.filter(old).sort((a, b) => fin(a) - fin(b))};
 }
 const groupsDoneRowsHtml = () => groupsDoneList().done.map(groupRowHtml).join("");
-function groupsCard() {
+function groupsCard(doneList = null) {
   if (!D.groups.length) return "";
   const order = {"运行中": 0, "排队中": 1, "有失败": 2, "跑完待汇总": 3, "未排队": 4, "完成": 5};   // 未完成的在上，完成的沉到下面
-  const {fin, many, old, done} = groupsDoneList();
+  const {fin, many, old, done} = doneList || groupsDoneList();
   const gs = [...D.groups].sort((a, b) => (order[a.status] ?? 4) - (order[b.status] ?? 4));
   // 收起的那一行（#115）：每项一个配色小方块，按跑完时刻从早到晚、与展开的列表同序；每格自己的悬停，点一格定位到列表里那一行（gsqClick）
   // 多于 COMPACT.sq 项时只画最近跑完的那些，最前面一个“…”
@@ -3288,11 +3319,11 @@ function hydrateLazy(det) {
 }
 
 // 「计划项 / 运行中」两栏是否切全宽上下堆叠（#758）：单侧无内容、在跑任务 ≥ 8、或可见计划项 ≤ 2 且在跑 ≥ 4 时上下排布，避免不等高留白与半宽拥挤
-function colsStack() {
+function colsStack(doneList = null) {
   if (!D.groups.length || !D.lanes.length) return true;
   const runN = D.jobs.filter(j => j.status === "running").length;
   if (runN >= 8) return true;
-  const {old, done} = groupsDoneList();
+  const {old, done} = doneList || groupsDoneList();
   const visG = D.groups.filter(g => !old(g)).length + (done.length ? (SS.get("gdone", false) ? done.length : 1) : 0);
   return visG <= 2 && runN >= 4;
 }
@@ -3371,13 +3402,14 @@ function render() {
     DEPH.id = DEPH.ch = DEPH.pos = DEPH.edges = null;
   }
   const lanes = D.lanes.length > 0, tables = MORPH_OK ? new Map() : null;
+  const doneList = D.groups.length ? groupsDoneList() : null;
   patchSections(app, {
     ann: EMBED ? "" : announceBannerHtml(D.announcements, {snap: D, inProjectPage: true}),
     top: topline(),
     push: projectPushBanner(),
     kpi: chartSection("", kpis),
     tl: timelineCard(),
-    cols: D.groups.length || lanes ? `<div class="cols${colsStack() ? " stack" : ""}">${groupsCard()}${lanes ? chartSection("run", runningCard) : ""}</div>` : "",
+    cols: D.groups.length || lanes ? `<div class="cols${colsStack(doneList) ? " stack" : ""}">${groupsCard(doneList)}${lanes ? chartSection("run", runningCard) : ""}</div>` : "",
     res: chartSection("res", resourcesCard),
     jobs: jobDetails(tables),
     foot: `<p class="sm mut" style="margin-top:14px">${esc(t(LIVE ? "member.page_foot_live" : "member.page_foot_offline", {refresh: D.refresh, interval: D.interval}))}</p>`,

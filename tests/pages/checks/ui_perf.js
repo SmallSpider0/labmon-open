@@ -121,8 +121,200 @@ function checkSections(ctx) {
   });
 }
 
+function checkLegacyDone(ctx) {
+  const {t, ok, has, J, mkCtx, pgSrc, run, el, app} = ctx;
+  t("project", "#1663 100 组/5,000 任务老项目收起态等价且单轮仅汇总一次结束时间", () => {
+    const snap = J("project_legacy_done.json");
+    ok(snap.groups.length === 100 && snap.jobs.length === 5000, "夹具规模应为 100 组/5,000 任务");
+    const C = mkCtx(pgSrc, snap, {filename: "page.js"});
+    const installSpies = () => run(C, `
+      window.__perfCnt = {finBuilds: 0, doneCalls: 0, jobsFilter: 0};
+      const _origBuild = buildGroupFinMap, _origDone = groupsDoneList;
+      buildGroupFinMap = jobs => { window.__perfCnt.finBuilds++; return _origBuild(jobs); };
+      groupsDoneList = () => { window.__perfCnt.doneCalls++; return _origDone(); };
+      const _hookJobs = arr => {
+        if (!arr || arr.__perfHooked) return;
+        const _f = arr.filter;
+        arr.filter = function(...args) { window.__perfCnt.jobsFilter++; return _f.apply(this, args); };
+        arr.__perfHooked = true;
+      };
+      _hookJobs(D.jobs);
+    `);
+    installSpies();
+    run(C, "render()");
+    const c1 = run(C, "({...window.__perfCnt})");
+    ok(c1.finBuilds === 0, `首次 render 应复用 indexJobs 预聚合，不应再全表汇总：${JSON.stringify(c1)}`);
+    ok(c1.doneCalls === 1, `单轮 render 中 colsStack 与 groupsCard 应复用同一次 groupsDoneList：${JSON.stringify(c1)}`);
+    // 仅允许常数次 D.jobs.filter（kpis 2 次、colsStack 1 次、runningCard 1 次），禁止按组扫描
+    ok(c1.jobsFilter <= 4, `单轮 render 不得按组反复 filter D.jobs：${JSON.stringify(c1)}`);
+
+    // 等价性核对：与原始 Math.max(0, ...D.jobs.filter(...).map(...)) 逐组一致
+    const eq = run(C, `(() => {
+      const refFin = g => Math.max(0, ...D.jobs.filter(j => j.group === g.id).map(j => j.end_ts || 0));
+      const refMany = D.groups.length > COMPACT.groups;
+      const refOld = g => g.status === "完成" && (refMany || refFin(g) < NOW - 86400);
+      const refDone = D.groups.filter(refOld).sort((a, b) => refFin(a) - refFin(b));
+      const got = groupsDoneList();
+      const sameOrder = got.done.length === refDone.length && got.done.every((g, i) => g.id === refDone[i].id && got.fin(g) === refFin(g));
+      const sameOld = D.groups.every(g => got.old(g) === refOld(g));
+      return {sameOrder, sameOld, many: got.many === refMany, doneN: got.done.length, lastIds: got.done.slice(-COMPACT.sq).map(g => g.id)};
+    })()`);
+    ok(eq.sameOrder && eq.sameOld && eq.many && eq.doneN === 100, `groupsDoneList 结果须与原实现完全等价：${JSON.stringify(eq)}`);
+
+    const h = app(C);
+    has(h, '<details class="gdone" data-lazy="gdone">', "100 组已完成应默认收起且懒加载");
+    has(h, "100", "收起汇总应含组数");
+    has(h, "5000", "收起汇总应含任务数");
+    const sqIds = [...h.matchAll(/data-gsq="([^"]+)"/g)].map(m => m[1]);
+    ok(sqIds.length === 48 && JSON.stringify(sqIds) === JSON.stringify(eq.lastIds), "收起态色块顺序与最近 48 项须一致");
+
+    // 模拟 setData(新快照) + render()：单轮全表汇总次数 === 1，groupsDoneList === 1
+    C.NEXT_SNAP = JSON.parse(JSON.stringify(snap));
+    const c2 = run(C, `
+      window.__perfCnt.finBuilds = 0; window.__perfCnt.doneCalls = 0; window.__perfCnt.jobsFilter = 0;
+      _hookJobs(NEXT_SNAP.jobs);
+      setData(NEXT_SNAP);
+      render();
+      ({...window.__perfCnt});
+    `);
+    ok(c2.finBuilds === 1 && c2.doneCalls === 1 && c2.jobsFilter <= 4, `setData+render 应仅全表汇总 1 次且不按组 filter：${JSON.stringify(c2)}`);
+
+    // 模拟直接替换 D.jobs（跳过 setData）+ render()：引用变更仍只懒汇总 1 次
+    const c3 = run(C, `
+      window.__perfCnt.finBuilds = 0; window.__perfCnt.doneCalls = 0; window.__perfCnt.jobsFilter = 0;
+      const altJobs = [...D.jobs];
+      _hookJobs(altJobs);
+      D = {...D, jobs: altJobs};
+      render();
+      ({...window.__perfCnt});
+    `);
+    ok(c3.finBuilds === 1 && c3.doneCalls === 1 && c3.jobsFilter <= 4, `替换 D.jobs 后 render 应仅汇总 1 次：${JSON.stringify(c3)}`);
+
+    // 展开收起列表复用已有缓存，不重扫 D.jobs
+    const c4 = run(C, `
+      window.__perfCnt.finBuilds = 0; window.__perfCnt.jobsFilter = 0;
+      const rowsHtml = groupsDoneRowsHtml();
+      ({finBuilds: window.__perfCnt.finBuilds, jobsFilter: window.__perfCnt.jobsFilter, rowCount: (rowsHtml.match(/data-gid="/g) || []).length});
+    `);
+    ok(c4.finBuilds === 0 && c4.jobsFilter === 0 && c4.rowCount === 100, `展开已完成列表不应重扫 D.jobs：${JSON.stringify(c4)}`);
+
+    // 边界值等价：空组、null/0/-10/NaN、数字字符串 end_ts、空串 group id
+    const edgeOk = run(C, `(() => {
+      const m = buildGroupFinMap([
+        {group: "", end_ts: 42},
+        {group: "g_null", end_ts: null},
+        {group: "g_neg", end_ts: -10},
+        {group: "g_nan", end_ts: NaN},
+        {group: "g_str", end_ts: "999"},
+        {group: "g_str", end_ts: "1234"},
+      ]);
+      return m.get("") === 42 && !m.has("g_null") && !m.has("g_neg") && !m.has("g_nan") && m.get("g_str") === 1234 && !m.has("g_empty");
+    })()`);
+    ok(edgeOk, "buildGroupFinMap 边界值处理须与 Math.max(0, ...map(j => j.end_ts || 0)) 等价");
+  });
+}
+
+function checkScaleSigChecks(ctx) {
+  const {t, ok, J, EVN, H, mkCtx, pgSrc, run, el} = ctx;
+  t("timeline", "#1663 project_scale 单次 drawTimeline 与 EV/模式/语言切换仅校验 1 次签名", () => {
+    const snap = J("project_scale.json");
+    ok(snap.lanes.length === 40 && snap.jobs.length === 1942, `project_scale 规模不符：lanes=${snap.lanes.length} jobs=${snap.jobs.length}`);
+    const C = mkCtx(pgSrc, snap, {filename: "page.js"});
+    C.EV_BACK = EVN;
+    run(C, `
+      window.__sigCnt = {lane: 0, ev: 0};
+      const _origLaneSig = pgLaneSig, _origEvSig = pgEvSig;
+      pgLaneSig = d => { window.__sigCnt.lane++; return _origLaneSig(d); };
+      pgEvSig = ev => { window.__sigCnt.ev++; return _origEvSig(ev); };
+      TL.v = {a: ${-24 * H}, b: ${6 * H}};
+    `);
+    const snapStep = expr => run(C, `(() => {
+      const l0 = window.__sigCnt.lane, e0 = window.__sigCnt.ev, st0 = tlGetCacheStats();
+      ${expr};
+      const st1 = tlGetCacheStats();
+      return {dLane: window.__sigCnt.lane - l0, dEv: window.__sigCnt.ev - e0, dChecks: st1.sigChecks - st0.sigChecks, dRev: st1.dataRev - st0.dataRev, dHits: st1.dataHits - st0.dataHits, dVpRev: st1.vpRev - st0.vpRev, dVpHits: st1.vpHits - st0.vpHits};
+    })()`);
+
+    const stInit = run(C, "tlGetCacheStats()");
+    ok(stInit.sigChecks === 1 && stInit.dataRev === 1 && stInit.dataHits === 0, `加载首绘应仅校验 1 次签名：${JSON.stringify(stInit)}`);
+
+    const s0 = snapStep("drawTimeline()");
+    ok(s0.dLane === 1 && s0.dEv === 1 && s0.dChecks === 1 && s0.dRev === 0 && s0.dHits === 1 && s0.dVpRev >= 1, `同数据改视口重绘应命中数据层且仅校验 1 次签名：${JSON.stringify(s0)}`);
+    ok(el(C, "tlbox").innerHTML.includes("车道 1"), "project_scale 首绘应渲染时间线车道");
+
+    const s1 = snapStep("EV = EV_BACK; onEventsLoaded(true)");
+    ok(s1.dLane === 1 && s1.dEv === 1 && s1.dChecks === 1 && s1.dRev === 1 && s1.dHits === 0, `EV 回填重绘应仅校验 1 次签名并重建数据层：${JSON.stringify(s1)}`);
+
+    const s2 = snapStep(`TL.v = {a: ${-12 * H}, b: ${2 * H}}; drawTimeline()`);
+    ok(s2.dLane === 1 && s2.dEv === 1 && s2.dChecks === 1 && s2.dRev === 0 && s2.dHits === 1 && s2.dVpRev >= 1, `缩放重绘应命中数据层且仅校验 1 次签名：${JSON.stringify(s2)}`);
+
+    const s3 = snapStep("drawTimeline()");
+    ok(s3.dLane === 1 && s3.dEv === 1 && s3.dChecks === 1 && s3.dRev === 0 && s3.dHits === 1 && s3.dVpRev === 0 && s3.dVpHits >= 1, `同数据同视口应双层命中且仅校验 1 次签名：${JSON.stringify(s3)}`);
+
+    const s4 = snapStep('ME = {...ME, lang: "en", resolved_lang: "en"}; onPageLangChange()');
+    ok(s4.dLane === 1 && s4.dEv === 1 && s4.dChecks === 1 && s4.dRev === 1 && s4.dHits === 0, `语言切换应失效数据层且仅校验 1 次签名：${JSON.stringify(s4)}`);
+
+    // 模式切换失效语义验证（需含共享可拆车道）
+    const shSnap = J("project_shared.json");
+    const CS = mkCtx(pgSrc, shSnap, {filename: "page.js"});
+    CS.EV0 = EVN;
+    run(CS, `
+      EV = EV0;
+      window.__sigCnt = {lane: 0, ev: 0};
+      const _origLaneSig = pgLaneSig, _origEvSig = pgEvSig;
+      pgLaneSig = d => { window.__sigCnt.lane++; return _origLaneSig(d); };
+      pgEvSig = ev => { window.__sigCnt.ev++; return _origEvSig(ev); };
+      drawTimeline();
+    `);
+    const sm = run(CS, `(() => {
+      const l0 = window.__sigCnt.lane, e0 = window.__sigCnt.ev, st0 = tlGetCacheStats();
+      LS.set("tlmode", "host"); drawTimeline();
+      const st1 = tlGetCacheStats();
+      return {dLane: window.__sigCnt.lane - l0, dEv: window.__sigCnt.ev - e0, dChecks: st1.sigChecks - st0.sigChecks, dRev: st1.dataRev - st0.dataRev};
+    })()`);
+    ok(sm.dLane === 1 && sm.dEv === 1 && sm.dChecks === 1 && sm.dRev === 1, `模式切换应失效数据层且仅校验 1 次签名：${JSON.stringify(sm)}`);
+  });
+}
+
+function checkDenseGaps(ctx) {
+  const {t, ok, J, H, mkCtx, pgSrc, run} = ctx;
+  t("timeline", "#1663 密集依赖与多空档合成夹具仅校验 1 次签名且 EV 变更正确失效", () => {
+    const snap = J("project_dense_gaps.json");
+    const ev = J("events_dense_gaps.json");
+    const C = mkCtx(pgSrc, snap, {filename: "page.js"});
+    C.EV0 = ev;
+    const r0 = run(C, `(() => {
+      const stInit = tlGetCacheStats();
+      EV = EV0;
+      let laneSig = 0, evSig = 0;
+      const _ol = pgLaneSig, _oe = pgEvSig;
+      pgLaneSig = d => { laneSig++; return _ol(d); };
+      pgEvSig = e => { evSig++; return _oe(e); };
+      TL.v = {a: ${-36 * H}, b: ${8 * H}};
+      drawTimeline();
+      const dc = PG_DATA_CACHE, st = tlGetCacheStats();
+      const gaps = [...dc.gapsByLane.values()].flat();
+      EV = {...EV, events: {...EV.events, "srv-a": [...(EV.events["srv-a"] || []), {t: NOW - 3600, kind: "override", act: "add", okind: "drain", msg: "合成排空"}]}};
+      drawTimeline();
+      const st2 = tlGetCacheStats();
+      return {
+        initChecks: stInit.sigChecks, initRev: stInit.dataRev,
+        laneSig, evSig, dChecks: st.sigChecks - stInit.sigChecks, dRev: st.dataRev - stInit.dataRev,
+        dChecks2: st2.sigChecks - st.sigChecks, dRev2: st2.dataRev - st.dataRev,
+        edges: dc.edges.length, gapCount: gaps.length, whyCount: gaps.filter(g => g.why.length > 0).length,
+      };
+    })()`);
+    ok(r0.initChecks === 1 && r0.initRev === 1, `加载首绘应仅校验 1 次签名：${JSON.stringify(r0)}`);
+    ok(r0.dChecks === 1 && r0.dRev === 1 && r0.dChecks2 === 1 && r0.dRev2 === 1 && r0.laneSig === 2 && r0.evSig === 2, `EV 回填与变更均须失效数据层且各仅校验 1 次签名：${JSON.stringify(r0)}`);
+    ok(r0.edges >= 100 && r0.gapCount >= 20 && r0.whyCount >= 1, `密集依赖多空档夹具应真实覆盖依赖与空档归因：${JSON.stringify(r0)}`);
+  });
+}
+
 module.exports = function register(ctx) {
   checkBand(ctx);
   checkSections(ctx);
+  checkLegacyDone(ctx);
+  checkScaleSigChecks(ctx);
+  checkDenseGaps(ctx);
 };
 module.exports.largeProject = largeProject;
