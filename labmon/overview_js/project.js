@@ -136,7 +136,7 @@ async function regAct(act, d) {
       await regPost(act === "mvgo" ? "move" : "rm", act === "mvgo" ? {to: P.to, items: qs.map(q => regItem(x, q))}
         : {host: x.host, home: x.home, project: d.p, items: qs.map(q => ({root: q.root, jobs: q.jobs}))});
       POP = null;
-      return collectNow(true);
+      return collectNow(true, d.p);
     } catch (e) { if (POP) { POP.busy = false; POP.err = e.message || String(e); } }
   }
   render(false);
@@ -375,7 +375,7 @@ async function csAct(act, pid) {
       if (j.compute) p.compute = j.compute;
       const cur = CSMSG = {pid, msg: j.msg || t("member.proj_cs_saved")};
       setTimeout(() => { if (CSMSG === cur) { CSMSG = null; render(false); } }, 60000);
-      return collectNow(true);
+      return collectNow(true, pid);
     } catch (e) { if (CSE[pid] === E) { E.busy = false; E.err = e.message || String(e); } }
   }
   render(false);
@@ -435,7 +435,7 @@ function projSchedSec(p) {
    CFE[项目 id]（无原型的对象：项目 id 叫 constructor、__proto__ 也只认自己的，Codex 审查 #136）：还没保存的草稿 {base 第一次输入时的配置（比较基准）, v 草稿, busy, err, field 服务端报错的那一项, show 展开了「看改动」}，第一次输入时才生成（cfgEdit），
    没有改动了就丢掉（cfgCur），页面按草稿画、定时刷新不冲掉；只交草稿相对 base 改过的项（cfgDiff）：表单开着时别处改了 monitor.toml，没动的项不会被改回去（Codex 审查 #128）。
    打字时焦点在输入框里，整页重画被「正在操作」挡着：cfgPatch 只把同一份 HTML 里标了 data-cfv 的展示块与行的 class 就地换上（里面没有输入框），焦点离开后照常重画 */
-let CFE = Object.create(null), CFMSG = null;
+let CFE = Object.create(null), CFMSG = null;              // CFMSG：{pid, msg}（按项目隔离回执，防切页串态）
 const CF_ADV_OPEN = new Set(), CF_CUSTOM = new Set();
 const CF_ADV_KEYS = ["interval", "refresh", "hide_done_hours", "gpu_idle_util", "gpu_idle_min", "stale_min", "log_silent_min"];
 const CF_PRESET = {interval: [30, 60, 120, 300, 600], refresh: [10, 30, 60, 120, 300], hide_done_hours: [6, 12, 24, 72, 168]};   // 常用档（秒；车道收起是小时）
@@ -738,7 +738,7 @@ function projCfgSec(p) {
     + `${cfDurRow(X, "hide_done_hours", t("member.proj_unit_hour"), esc(t("member.proj_cfg_hide_done_hint")))}</div>`
     + `<div class="cf-sec">${h("zap", t("member.proj_cfg_alerts_h"))}${cfAlerts(X)}</div>`
     + `</div></details>`;
-  const body = (CFMSG ? `<div class="rn-state">${esc(CFMSG)}</div>` : "") + ids + title
+  const body = (CFMSG?.pid === p.id ? `<div class="rn-state">${esc(CFMSG.msg)}</div>` : "") + ids + title
     + `<div class="cf-sec">${h("flag", t("member.proj_cfg_markers_h"), t("member.proj_cfg_markers_sub"))}${cfMarkers(X)}</div>`
     + `<div class="cf-sec">${h("list", t("member.proj_cfg_groups_h"), t("member.proj_cfg_groups_sub") + (X.write && v.groups.length ? t("member.proj_cfg_groups_edit") : ""))}${cfGroups(X)}</div>`
     + advHtml
@@ -999,7 +999,7 @@ async function pjAct(act, pid) {
         const p = D.projects.find(x => x.id === pid);
         if (p) p.owner = P.owner;
       }
-      return collectNow(true);
+      return collectNow(true, pid);
     } catch (e) { if (POP === P) { P.busy = false; P.err = e.message || String(e); } }
   }
   render(false);
@@ -1009,7 +1009,7 @@ async function cfgAct(act, pid) {
   const p = D.projects.find(x => x.id === pid);
   if (!p?.cfg || !canWrite(p.id)) return;
   const E = cfgEdit(p), v = E.v, [a, k] = act.split(":"), i = +k;
-  if (a !== "diff" && a !== "save") { E.err = E.field = null; CFMSG = null; }
+  if (a !== "diff" && a !== "save") { E.err = E.field = null; if (CFMSG?.pid === pid) CFMSG = null; }
   if (a === "undo") for (const f of k.split(",")) {
     CF_CUSTOM.delete(`${pid}:${f}`);
     if (f in v.alerts) v.alerts[f] = E.base.alerts[f];
@@ -1029,8 +1029,9 @@ async function cfgAct(act, pid) {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw Object.assign(new Error(j.error || "HTTP " + r.status), {field: j.field});
       delete CFE[pid]; for (const ck of [...CF_CUSTOM]) if (ck.startsWith(pid + ":")) CF_CUSTOM.delete(ck);
-      CFMSG = j.msg; setTimeout(() => { CFMSG = null; render(false); }, 60000);
-      return collectNow(true);
+      const cur = CFMSG = {pid, msg: j.msg};
+      setTimeout(() => { if (CFMSG === cur) { CFMSG = null; render(false); } }, 60000);
+      return collectNow(true, pid);
     } catch (e) { if (CFE[pid]) Object.assign(CFE[pid], {busy: false, err: e.message || String(e), field: e.field || null}); }
   }
   render(false);
@@ -1039,7 +1040,7 @@ function cfgSelChange(t) {
   const pid = t.dataset.p, k = t.dataset.cfsel, p = D.projects.find(x => x.id === pid);
   if (!p?.cfg || !k || !canWrite(p.id)) return;
   const E = cfgEdit(p), val = t.dataset.v ?? t.value;
-  E.err = E.field = null; CFMSG = null;
+  E.err = E.field = null; if (CFMSG?.pid === pid) CFMSG = null;
   if (val === "__custom__") {
     CF_CUSTOM.add(`${pid}:${k}`);
     render(false);
@@ -1057,7 +1058,7 @@ function cfgInput(t, how) {
   const p = D.projects.find(x => x.id === t.dataset.p);
   if (!p?.cfg || !canWrite(p.id)) return;
   const E = cfgEdit(p), v = E.v, k = t.dataset.cf, [a, n] = k.split(":"), i = +n;
-  E.err = E.field = null; CFMSG = null;
+  E.err = E.field = null; if (CFMSG?.pid === p.id) CFMSG = null;
   if (k === "auto_groups") v.auto_groups = t.checked;
   else if (k === "logon") v.alerts.log_silent_min = t.checked ? String(+E.base.alerts.log_silent_min > 0 ? E.base.alerts.log_silent_min : 30) : "0";
   else if (a === "g") v.groups[i].label = t.value;
@@ -1127,7 +1128,7 @@ bindAxisSlider("proj-markers", {
     if (!p?.cfg || !canWrite(p.id)) return;
     const E = cfgEdit(p), i = +ch.key, m = E.v.markers[i];
     if (!m) return;
-    E.err = E.field = null; CFMSG = null;
+    E.err = E.field = null; if (CFMSG?.pid === ch.cfg.pid) CFMSG = null;
     m.date = cfMarkerWithDay(m, cfDayStr(ch.val));
     render(false);
     if (ch.viaKey) {
@@ -1138,7 +1139,7 @@ bindAxisSlider("proj-markers", {
     const p = D.projects.find(x => x.id === cfg.pid);
     if (!p?.cfg || !canWrite(p.id)) return;
     const E = cfgEdit(p);
-    E.err = E.field = null; CFMSG = null;
+    E.err = E.field = null; if (CFMSG?.pid === cfg.pid) CFMSG = null;
     E.v.markers.push({date: cfDayStr(val), label: ""});
     render(false);
   },

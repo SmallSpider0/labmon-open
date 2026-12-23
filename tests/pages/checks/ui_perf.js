@@ -310,11 +310,87 @@ function checkDenseGaps(ctx) {
   });
 }
 
+function checkDragFlush1664(ctx) {
+  const {ta, ok, pjCtx, PJ, NOW, el, run} = ctx;
+  ta("timeline", "#1664 拖动期间收到新快照记 PENDING，松手/pointercancel/blur/触屏纵滚/tlResetView 清空 TL.d 且最多补刷 1 次", async () => {
+    const P = pjCtx(PJ, {events: {}, occ: {}, colors: {}, person_colors: {}});
+    run(P, `
+      L = {};
+      const box = document.getElementById("tlbox");
+      const origAdd = box.addEventListener;
+      box.addEventListener = (k, fn, o) => { (L[k] ||= []).push(fn); return origAdd?.call(box, k, fn, o); };
+      box.getBoundingClientRect = () => ({left: 0, top: 0, width: box.clientWidth});
+      box.setPointerCapture = () => {};
+      box.releasePointerCapture = () => {};
+      box._tl = 0;
+      render();
+      RENDERS = 0; _origRr = rerender; rerender = () => { RENDERS++; return _origRr(); };
+      loadEvents = () => Promise.resolve(false);
+      mkResp = (status, body, etag) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        headers: {get: k => String(k).toLowerCase() === "etag" ? etag : null},
+        json: async () => body,
+      });
+    `);
+    // 1) 鼠标拖动期间 poll 返回新快照：不打断拖动（RENDERS === 0）且置 PENDING = true；松手后清空 TL.d 且恰补刷 1 次
+    run(P, `
+      L.pointerdown[0]({button: 0, pointerType: "mouse", pointerId: 1, clientX: 300, clientY: 50, target: {closest: () => null}, preventDefault() {}});
+      L.pointermove[0]({pointerId: 1, clientX: 340, clientY: 50, target: {closest: () => null}});
+      fetch = () => Promise.resolve(mkResp(200, {...D, generated: ${NOW + 60}}, "drag-1"));
+    `);
+    ok(run(P, "!!TL.d && TL.d.moved === true"), "拖动移动后 TL.d 应为真");
+    await run(P, "poll()");
+    ok(run(P, "RENDERS === 0 && PENDING === true"), "拖动期间收到新快照应暂缓重绘并记录 PENDING");
+    run(P, `L.pointerup[0]({pointerId: 1});`);
+    ok(run(P, `TL.d === null && PENDING === false && RENDERS === 1 && NOW === ${NOW + 60}`),
+      "松手后应清空 TL.d 且恰补刷 1 次");
+    run(P, "tlResetView();");
+    ok(run(P, "RENDERS === 1"), "松手已补刷后再次 tlResetView 不得重复补刷");
+
+    // 2) pointercancel 取消拖动：清空 TL.d 且恰补刷 1 次
+    run(P, `
+      L.pointerdown[0]({button: 0, pointerType: "mouse", pointerId: 2, clientX: 300, clientY: 50, target: {closest: () => null}, preventDefault() {}});
+      L.pointermove[0]({pointerId: 2, clientX: 330, clientY: 50, target: {closest: () => null}});
+      PENDING = true;
+      L.pointercancel[0]({pointerId: 2});
+    `);
+    ok(run(P, "TL.d === null && PENDING === false && RENDERS === 2"), "pointercancel 后应清空 TL.d 且恰补刷 1 次");
+
+    // 3) 窗口失焦 blur：清空 TL.d 与 TL.lk 且恰补刷 1 次
+    run(P, `
+      L.pointerdown[0]({button: 0, pointerType: "mouse", pointerId: 3, clientX: 300, clientY: 50, target: {closest: () => null}, preventDefault() {}});
+      L.pointermove[0]({pointerId: 3, clientX: 330, clientY: 50, target: {closest: () => null}});
+      PENDING = true;
+      for (const fn of winOn.blur || []) fn();
+    `);
+    ok(run(P, "TL.d === null && TL.lk === null && PENDING === false && RENDERS === 3"), "窗口 blur 后应清空 TL.d/TL.lk 且恰补刷 1 次");
+
+    // 4) 触屏纵向滚动让渡：不破坏 touchVerticalYield 且清空 TL.d 后补刷 1 次
+    run(P, `
+      L.pointerdown[0]({button: 0, pointerType: "touch", pointerId: 4, clientX: 300, clientY: 50, target: {closest: () => null}, preventDefault() {}});
+      PENDING = true;
+      L.pointermove[0]({pointerId: 4, clientX: 301, clientY: 72, target: {closest: () => null}});
+    `);
+    ok(run(P, "TL.d === null && PENDING === false && RENDERS === 4"), "触屏纵向滚动让渡后应清空 TL.d 且恰补刷 1 次");
+
+    // 5) tlResetView() 显式清理外部模拟的 TL.d / TL.lk / TL.v 且最多补刷 1 次
+    run(P, `
+      TL.d = {x: 0, r: tlRange(), moved: true}; TL.lk = {rows: new Map(), lw: 0, flags: {}}; TL.v = {a: -3600, b: 3600}; PENDING = true;
+      tlResetView();
+      tlResetView();
+    `);
+    ok(run(P, "TL.d === null && TL.lk === null && TL.v === null && PENDING === false && RENDERS === 5"),
+      "tlResetView 应彻底重置 TL.d/TL.lk/TL.v 且最多补刷 1 次");
+  });
+}
+
 module.exports = function register(ctx) {
   checkBand(ctx);
   checkSections(ctx);
   checkLegacyDone(ctx);
   checkScaleSigChecks(ctx);
   checkDenseGaps(ctx);
+  checkDragFlush1664(ctx);
 };
 module.exports.largeProject = largeProject;

@@ -303,7 +303,10 @@ const ETAGS = {};
 async function etagFetch(url, key = url, how, shouldApply) {
   const headers = ETAGS[key] ? {"If-None-Match": ETAGS[key]} : undefined;
   const r = await api(url, headers ? {cache: "no-cache", headers} : {cache: "no-cache"}, how);
-  if (r.status === 304) return {notModified: true, ok: true, status: 304, r};
+  if (r.status === 304) {
+    if (shouldApply && !shouldApply()) return {notModified: true, stale: true, ok: true, status: 304, r};
+    return {notModified: true, ok: true, status: 304, r};
+  }
   if (!r.ok) throw new Error("HTTP " + r.status);
   const body = await r.json();
   if (shouldApply && !shouldApply()) return {notModified: false, stale: true, ok: true, status: r.status, body, r};
@@ -526,7 +529,7 @@ function toLogin() {
   const p = w.location.pathname, m = /(?:^|\/)(p\/[^/]+\/)(?:index\.html)?$/.exec(p);       // 项目页在 p/<id>/ 下，登录页在看板根
   w.location.href = new URL((m ? "../../" : "") + "login?next=" + encodeURIComponent(m ? m[1] : ""), w.location.href).href + w.location.hash;
 }
-/* ---------- 本机存的设置（JSON；读写出错当没有）：mkStore(前缀, 存储) 给 get(k, d) / set(k, v) / del(k)。工作台 ST（labmon:），项目页 SS / LS（labmon:<标题>，分 session 与 local） ---------- */
+/* ---------- 本机存的设置（JSON；读写出错当没有）：mkStore(前缀, 存储) 给 get(k, d) / set(k, v) / del(k)。工作台 ST（labmon:），项目页 SS / LS（labmon:p:<id>[:u:<viewer>]:，分 session 与 local） ---------- */
 const mkStore = (prefix, sto = localStorage) => ({
   get(k, d) { try { const v = sto.getItem(prefix + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { sto.setItem(prefix + k, JSON.stringify(v)); } catch (e) {} },
@@ -1996,10 +1999,11 @@ const TL_MIN = 1800, TL_MAX = 60 * 86400, TL_MAX_FUTURE = 30 * 86400, TL_AWAY_MS
 // wh：滚轮平移缩放中，rz/rzt：窗口缩放中（tlResize）；raf：已排了下一帧；full：下一帧要重画（不只是挪）；seen：上次整张画时图上出现过的画法（只画看得见的行时图例照它）；
 // pb：上次画的窗口 {t0, span, k}（k 是左右各多画了几个窗口宽）与 dx：之后只挪没画时绘图区平移了多少像素（#650）；vis/hidAt：后台久置 5 分钟回前台自动归位（#1118）
 const TL = {cfg: null, v: null, g: null, d: null, sw: false, raf: 0, full: false, key: false, fw: 0, lk: null, lkt: 0, last: null, cur: null, wh: 0, rz: 0, rzt: 0,
-  box: null, seen: null, pb: null, dx: 0, sc: 0, vis: 0, hidAt: 0, cv: null};
+  box: null, seen: null, pb: null, dx: 0, sc: 0, vis: 0, hidAt: 0, cv: null, cancelDrag: null, bl: 0};
 function tlInit(cfg) {
   TL.cfg = cfg;
   clearTimeout(TL.lkt); clearTimeout(TL.rzt); TL.lkt = TL.rzt = 0; TL.lk = null; TL.wh = TL.rz = 0; TL.last = null; TL.cur = null; TL.seen = null; TL.pb = null;
+  TL.cancelDrag?.(false); TL.cancelDrag = null; TL.d = null; tlCover(false);
   TL.v = null;
   cfg.set("tlv", null);                                                  // 清理历史残留的拖拽偏移缓存，刷新/重开始终回到现在
   if (cfg.get("tl", "near") === "all") cfg.set("tl", "near");            // 「全部」不跨刷新锁住，自动复位回近景（day/week 保留）
@@ -2163,7 +2167,14 @@ function tlZoom(f, ta) {
   ta = ta ?? (r.t0 + r.t1) / 2;
   tlView({t0: ta - (ta - r.t0) * f, t1: ta + (r.t1 - ta) * f});
 }
-function tlResetView() { clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.wh = 0; TL.v = null; }
+function tlResetView() {
+  const hadDrag = !!TL.d;
+  clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.wh = 0; TL.v = null; TL.dx = 0;
+  TL.cancelDrag?.(false);
+  TL.d = null;
+  tlCover(false);
+  if (hadDrag) TL.cfg?.onDragEnd?.();
+}
 function tlFollow() { tlResetView(); TL.cfg?.draw(); }
 // 时间线右上的按钮；点击由各页的 click 交给 tlClick（data-tl 换预设，data-tz 缩放或回到现在，data-tlkey 窄屏开关图例）
 // 缩放 [−][＋] 已撤出主顶栏，移至 #tlkey 下方次级区（支持滚轮/双指/双击，不挤占主顶栏）
@@ -2214,6 +2225,7 @@ function tlCover(on) {
  *   onMoveStart?: (ctx: any, box: any) => void,
  *   onView: (ctx: any, next: {t0: number, t1: number}, mode: "drag" | "wheel-zoom" | "wheel-pan" | "dblclick") => void,
  *   onEnd?: (ctx: any, moved: boolean) => void,
+ *   onCancel?: (ctx: any, moved: boolean) => void,
  *   onDragChange?: (dr: any) => void,
  *   onSwChange?: (sw: boolean) => void,
  * }} adapter
@@ -2231,12 +2243,13 @@ function tlBindPanZoom(root, adapter) {
     const scale = ctx.scale ?? (rect.width > 0 ? geom.W / rect.width : 1);
     return range.t0 + (((clientX - (rect.left || 0)) * scale - geom.L) / Math.max(1, geom.PW)) * span;
   };
-  const cancel = () => {
+  const cancel = (notify = false) => {
     const dr = drag;
     if (!dr) return;
     tlCover(false);
     if (dr.moved) { try { dr.box?.releasePointerCapture?.(dr.pointerId); } catch (e) {} }
     setDrag(null);
+    if (notify) adapter.onCancel?.(dr.ctx, !!dr.moved);
   };
   // 委托模式下 pointermove/up/cancel 挂在 root（如 document）上，容器直绑时挂在 box 上
   root.addEventListener("pointerdown", e => {
@@ -2259,7 +2272,7 @@ function tlBindPanZoom(root, adapter) {
     const dx = e.clientX - dr.x, dy = (e.clientY ?? 0) - dr.y;
     if (!dr.moved) {
       if (adapter.touchVerticalYield !== false && dr.pointerType !== "mouse" && Math.abs(dy) > Math.abs(dx) && Math.abs(dy) >= 6) {
-        cancel();
+        cancel(true);
         return;
       }
       if (Math.abs(dx) < 4) return;
@@ -2283,7 +2296,7 @@ function tlBindPanZoom(root, adapter) {
       clearTimeout(swT);
       swT = setTimeout(() => setSw(false), 0);
     }
-    cancel();
+    cancel(false);
     adapter.onEnd?.(ctx, moved);
   };
   root.addEventListener("pointerup", up);
@@ -2329,7 +2342,7 @@ function tlBindPanZoom(root, adapter) {
 function tlBind(box) {
   if (box._tl) return;
   box._tl = 1;
-  tlBindPanZoom(box, {
+  const ctrl = tlBindPanZoom(box, {
     ignoreDown: "[data-tlall],[data-tz]",
     ignoreDbl: "rect.j,[data-tlall],[data-tz]",
     getCtx: el => TL.g ? {geom: TL.g, range: tlRange(), scale: 1} : null,
@@ -2341,8 +2354,19 @@ function tlBind(box) {
       if (mode === "wheel-zoom" || mode === "wheel-pan") { tlLock(); TL.wh = 1; tlView(next); tlUnlock(250); }
       else tlView(next);
     },
-    onEnd: (_ctx, moved) => { if (moved) tlUnlock(0); },
+    onCancel: (_ctx, moved) => { if (moved) tlUnlock(0); TL.cfg?.onDragEnd?.(); },
+    onEnd: (_ctx, moved) => { if (moved) tlUnlock(0); TL.cfg?.onDragEnd?.(); },
   });
+  TL.cancelDrag = ctrl.cancel;
+  if (!TL.bl && typeof window !== "undefined" && window.addEventListener) {
+    TL.bl = 1;
+    window.addEventListener("blur", () => {
+      if (TL.d) {
+        if (TL.cancelDrag) TL.cancelDrag(true);
+        else { TL.d = null; tlCover(false); tlUnlock(0); TL.cfg?.onDragEnd?.(); }
+      }
+    });
+  }
 }
 /** 生成时间线空态画布居中提示 HTML（项目页、总览与 Colab 池共用唯一实现）。
  * @param {string} text

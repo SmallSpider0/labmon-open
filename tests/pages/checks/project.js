@@ -3047,6 +3047,177 @@ function registerProjectEmptyTimeline1653(ctx) {
   });
 }
 
+function registerProjectStateAtomicity1664(ctx) {
+  const {t, ta, ok, has, pjCtx, mkCtx, pgSrc, PJ, NOW, H, run} = ctx;
+  ta("project", "#1664 快照乱序返回不倒退 D/NOW 与 ETag，同 generated 正文变化照样重绘，ackNoWorkClick 防在途旧快照回滚", async () => {
+    const P = pjCtx(PJ, {events: {}, occ: {}, colors: {}, person_colors: {}});
+    run(P, `
+      RENDERS = 0; _origRr = rerender; rerender = () => { RENDERS++; return _origRr(); };
+      POLL_Q = [];
+      fetch = (u, o) => new Promise((resolve, reject) => { POLL_Q.push({u, o, resolve, reject}); });
+      mkResp = (status, body, etag) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        headers: {get: k => String(k).toLowerCase() === "etag" ? etag : null},
+        json: async () => body,
+      });
+      loadEvents = () => Promise.resolve(false);
+    `);
+    const p1 = run(P, "poll()");
+    const p2 = run(P, "poll()");
+    // 后发出的 p2 先回来：应用 NOW+60 与 snap-2
+    run(P, `POLL_Q[1].resolve(mkResp(200, {...D, generated: ${NOW + 60}, title: "新标题"}, "snap-2"))`);
+    await p2;
+    ok(run(P, `NOW === ${NOW + 60} && D.title === "新标题" && ETAGS["snapshot.json"] === "snap-2"`), "新快照应提交 NOW/D/ETag");
+    const rAfter2 = run(P, "RENDERS");
+    // 先发出的 p1 晚到：不得倒退 NOW/D/ETag，也不得多重绘
+    run(P, `POLL_Q[0].resolve(mkResp(200, {...D, generated: ${NOW}, title: "旧标题"}, "snap-1"))`);
+    await p1;
+    ok(run(P, `NOW === ${NOW + 60} && D.title === "新标题" && ETAGS["snapshot.json"] === "snap-2" && RENDERS === ${rAfter2}`),
+      "旧快照晚到不得倒退 D/NOW/ETag 或触发重绘");
+
+    // 同 generated 但投影变化（如车道等待说明变化）返回 200 时仍应重绘
+    const p3 = run(P, "poll()");
+    run(P, `POLL_Q[2].resolve(mkResp(200, {...D, lanes: D.lanes.map((l, i) => i === 0 ? {...l, waiting: "同秒投影更新"} : l)}, "snap-3"))`);
+    await p3;
+    ok(run(P, `D.lanes[0].waiting === "同秒投影更新" && ETAGS["snapshot.json"] === "snap-3" && RENDERS === ${rAfter2 + 1}`),
+      "同 generated 下正文变化应刷新 D 与重绘");
+
+    // ackNoWorkClick 乐观移除告警后，在途旧 poll 回包不得刷回告警或倒退 ETag
+    run(P, `D.alerts = [{key: "nw:1", msg: "空闲", audience: "user", can_ack_nowork: true}]; SNAP_SIG = JSON.stringify(D);`);
+    const pOld = run(P, "poll()");
+    run(P, `ACK_PROM = ackNoWorkClick({dataset: {pid: D.id, key: "nw:1"}, disabled: false});`);
+    const ackReqIdx = run(P, `POLL_Q.findIndex(x => String(x.u).includes("ack") || String(x.u).includes("nowork"))`);
+    ok(ackReqIdx >= 0, "ackNoWorkClick 应发出确认请求");
+    run(P, `POLL_Q[${ackReqIdx}].resolve(mkResp(200, {ok: true}, ""))`);
+    await run(P, "ACK_PROM");
+    // 确认后发出的新 poll 若尚未回包，旧 pOld 先晚到也不得覆写
+    run(P, `POLL_Q[3].resolve(mkResp(200, {...D, alerts: [{key: "nw:1", msg: "空闲", audience: "user", can_ack_nowork: true}]}, "snap-stale"))`);
+    await pOld;
+    ok(run(P, `D.alerts.length === 0 && ETAGS["snapshot.json"] !== "snap-stale"`), "在途旧快照不得刷回已确认告警或写入旧 ETag");
+  });
+
+  ta("project", "#1664 并发事件请求旧响应被拒时不推进 ETag（后续请求不会卡 304），旧 304 不倒退 EV_DAYS", async () => {
+    const P = pjCtx(PJ, {events: {}, occ: {}, colors: {}, person_colors: {}});
+    run(P, `
+      EVOK = false; EV_DAYS = 0; EV_INFLIGHT = 0; EV_REQ = 0; EV_PROM = null;
+      etagClear("events.json");
+      EV_Q = [];
+      fetch = (u, o) => new Promise((resolve, reject) => { EV_Q.push({u, h: o?.headers || {}, resolve, reject}); });
+      mkResp = (status, body, etag) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        headers: {get: k => String(k).toLowerCase() === "etag" ? etag : null},
+        json: async () => body,
+      });
+    `);
+    // 场景 A：seq=1 先发出（2天），seq=2 后发出（7天）；seq=1 先回 200 仍无提交资格，绝不能把 ETag 推进成 e1-stale
+    const p1 = run(P, "loadEvents(2, {force: true})");
+    const p2 = run(P, "loadEvents(7, {force: true})");
+    run(P, `EV_Q[0].resolve(mkResp(200, {events: {"srv-a": [{t: ${NOW - 60}, kind: "boot", msg: "stale"}]}, occ: {}}, "e1-stale"))`);
+    const ch1 = await p1;
+    ok(ch1 === false && run(P, `ETAGS["events.json"] === undefined && EV_DAYS === 0`),
+      "失去提交资格的旧事件响应绝不得推进 ETag 或 EV_DAYS");
+    run(P, `EV_Q[1].resolve(mkResp(200, {events: {"srv-a": [{t: ${NOW - 60}, kind: "boot", msg: "fresh-7"}]}, occ: {}}, "e2-fresh"))`);
+    const ch2 = await p2;
+    ok(ch2 === true && run(P, `ETAGS["events.json"] === "e2-fresh" && EV_DAYS === 7 && EV.events["srv-a"][0].msg === "fresh-7"`),
+      "最新事件响应应原子提交 EV/EV_DAYS/ETag");
+
+    // 场景 B：seq=4 先回 e4，seq=3 晚回 e3；随后 seq=5 应带 e4 而非 e3
+    const p3 = run(P, "loadEvents(7, {force: true})");
+    const p4 = run(P, "loadEvents(7, {force: true})");
+    run(P, `EV_Q[3].resolve(mkResp(200, {events: {"srv-a": [{t: ${NOW - 30}, kind: "boot", msg: "v4"}]}, occ: {}}, "e4"))`);
+    await p4;
+    run(P, `EV_Q[2].resolve(mkResp(200, {events: {"srv-a": [{t: ${NOW - 30}, kind: "boot", msg: "v3-old"}]}, occ: {}}, "e3"))`);
+    await p3;
+    ok(run(P, `ETAGS["events.json"] === "e4" && EV.events["srv-a"][0].msg === "v4"`), "晚到的旧事件响应不得覆盖 ETag 或 EV");
+    const p5 = run(P, "loadEvents(7, {force: true})");
+    ok(run(P, `EV_Q[4].h["If-None-Match"] === "e4"`), "后续事件请求必须携带 e4 而非旧 ETag");
+    run(P, `EV_Q[4].resolve(mkResp(304, null, "e4"))`);
+    await p5;
+
+    // 场景 C：days=2 晚到 304 不得把已提交的 EV_DAYS=7 倒退成 2
+    const p6 = run(P, "loadEvents(2, {force: true})");
+    const p7 = run(P, "loadEvents(7, {force: true})");
+    run(P, `EV_Q[6].resolve(mkResp(200, {events: {"srv-a": [{t: ${NOW - 10}, kind: "boot", msg: "v7"}]}, occ: {}}, "e7"))`);
+    await p7;
+    run(P, `EV_Q[5].resolve(mkResp(304, null, "e2"))`);
+    const ch6 = await p6;
+    ok(ch6 === false && run(P, `EV_DAYS === 7 && ETAGS["events.json"] === "e7"`), "晚到旧 304 不得倒退 EV_DAYS");
+  });
+
+  t("project", "#1664 EV.occ 到达与变更后已展开任务明细同步更新「推演待更新」文案", () => {
+    const baseLane = PJ.lanes[0];
+    const snap = {
+      ...PJ,
+      jobs: [
+        {id: "q_wait_occ", lane: baseLane.id, group: PJ.groups[0].id, status: "queued", plan_start_ts: NOW + 600, eta_ts: NOW + 1800, dur_min: 20, est_min: 20, after: [["other-p", "other-run"]]},
+      ],
+    };
+    const P = pjCtx(snap, {events: {}, occ: {}, colors: {}, person_colors: {}});
+    run(P, `
+      SS.set("jobsOpen", true);
+      SS.set("open", [${JSON.stringify(baseLane.id)}]);
+      PATCH_CNT = 0; _origPj = patchJobDetails; patchJobDetails = () => { PATCH_CNT++; return _origPj(); };
+      render();
+    `);
+    const bodyEl = () => run(P, `document.getElementById("jdet-body").innerHTML`);
+    ok(!bodyEl().includes("推演待更新"), "EV.occ 尚未到达时任务明细不应含推演待更新");
+
+    // 仅非运行 occ 变化不触发额外 patchJobDetails
+    run(P, `EV = {events: {}, occ: {"srv-a": [{p: "other-p", n: "other-done", st: "done", t0: ${NOW - 500}, t1: ${NOW - 100}}]}}; onEventsLoaded(true);`);
+    ok(run(P, "PATCH_CNT === 0"), "非运行 occ 变更不应多余刷新任务明细");
+
+    // 在跑 occ 的 t1 晚于 plan_start_ts：应同步刷新 #jdet-body 出现「推演待更新」
+    run(P, `EV = {events: {}, occ: {"srv-a": [{p: "other-p", n: "other-run", st: "run", t0: ${NOW - 100}, t1: ${NOW + 1800}}]}}; onEventsLoaded(true);`);
+    ok(run(P, "PATCH_CNT === 1"), "在跑 occ 到达应触发 1 次 patchJobDetails");
+    has(bodyEl(), "推演待更新", "任务明细应同步显示推演待更新");
+
+    // ETA 收回不晚于 plan_start_ts：应同步撤掉「推演待更新」
+    run(P, `EV = {events: {}, occ: {"srv-a": [{p: "other-p", n: "other-run", st: "run", t0: ${NOW - 100}, t1: ${NOW + 300}}]}}; onEventsLoaded(true);`);
+    ok(run(P, "PATCH_CNT === 2"), "在跑 occ 收回 ETA 应再次刷新任务明细");
+    ok(!bodyEl().includes("推演待更新"), "任务明细应同步撤回推演待更新");
+  });
+
+  t("project", "#1664 同名项目本地偏好键按稳定 ID 与查看者隔离，且支持旧标题键一次性回退迁移", () => {
+    const mkMem = () => {
+      const m = new Map();
+      return {getItem: k => m.has(k) ? m.get(k) : null, setItem: (k, v) => m.set(k, String(v)), removeItem: k => m.delete(k), clear: () => m.clear()};
+    };
+    const sharedLS = mkMem();
+    const sharedSS = mkMem();
+    const mkSame = (id, viewer, usePath = false) => {
+      const snap = {...PJ, id: usePath ? "" : id, title: "同名项目"};
+      const C = mkCtx(pgSrc, snap, {filename: "page.js", path: `/p/${id}/`, me: {name: viewer, role: "user", admin: false, write: false, own: [id], account: true}});
+      C.sharedLS = sharedLS;
+      C.sharedSS = sharedSS;
+      run(C, `globalThis._testLS = mkProjectStore(KEY, LEGACY_KEY, sharedLS); globalThis._testSS = mkProjectStore(KEY, LEGACY_KEY, sharedSS);`);
+      return C;
+    };
+    // 1. 先写入旧标题键，验证首次读取温和迁移到新键且保留旧键
+    sharedLS.setItem("labmon:同名项目filter", '"all"');
+    const A1 = mkSame("proj-same-1", "alice");
+    const A1Key = run(A1, "KEY");
+    ok(A1Key === "labmon:p:proj-same-1:u:alice:", "新键应含稳定项目 ID 与查看者：" + A1Key);
+    ok(run(A1, '_testLS.get("filter", "open")') === "all", "新键缺失时应一次性回退读旧标题键");
+    ok(sharedLS.getItem(A1Key + "filter") === '"all"', "回退读后应一次性迁入新键");
+    ok(sharedLS.getItem("labmon:同名项目filter") === '"all"', "迁入新键不得删除旧键");
+    run(A1, '_testLS.set("filter", "failed")');
+    ok(sharedLS.getItem("labmon:同名项目filter") === '"all"', "写入新键不得改动旧键");
+
+    // 2. 清掉旧键后验证同名不同项目 ID 与同项目不同账号互不串偏好
+    sharedLS.clear();
+    const P1 = mkSame("proj-same-1", "alice");
+    const P2 = mkSame("proj-same-2", "alice");
+    const B1 = mkSame("proj-same-1", "bob");
+    const P2Url = mkSame("proj-same-2", "alice", true);
+    run(P1, '_testLS.set("filter", "all")');
+    ok(run(P2, '_testLS.get("filter", "open")') === "open", "同名不同 ID 项目偏好不得冲突");
+    ok(run(B1, '_testLS.get("filter", "open")') === "open", "同浏览器不同账号偏好不得串态");
+    ok(run(P2Url, "KEY") === "labmon:p:proj-same-2:u:alice:", "缺 D.id 时应从 URL /p/<id>/ 取稳定项目 ID");
+  });
+}
+
 module.exports = function register(ctx) {
   P = undefined;
   registerProjectOverview(ctx);
@@ -3072,4 +3243,5 @@ module.exports = function register(ctx) {
   registerProjectPushBanner1479(ctx);
   registerProjectP22Attribution1625(ctx);
   registerProjectEmptyTimeline1653(ctx);
+  registerProjectStateAtomicity1664(ctx);
 };

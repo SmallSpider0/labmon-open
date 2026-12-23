@@ -23,9 +23,49 @@ const PAGE_HELP_TIPS = {
 };
 helpTipConfig({tips: PAGE_HELP_TIPS});
 helpTipBind();
-// 本机存的设置（common.js 的 mkStore），键名按项目标题分开：SS 只存这一次浏览（滚动位置、展开了什么），LS 长期存（筛选、时间线视图）
-const KEY = "labmon:" + (D && D.title || "");
-const SS = mkStore(KEY, sessionStorage), LS = mkStore(KEY);
+// 本机存的设置（复用 common.js 的 mkStore）：优先按稳定项目 ID（D.id 或 URL /p/<id>/）+ 查看者作用域隔离，避免同名项目与多账号串偏好；
+// 新键不存在时温和一次性回退读旧标题键（labmon:<标题>）并写入新键（不删旧键以防影响尚未迁移的同名项目）。
+function projectUrlId() {
+  try {
+    const m = /(?:^|\/)p\/([^/]+)(?:\/|$)/.exec(String(location?.pathname || ""));
+    if (!m) return "";
+    try { return decodeURIComponent(m[1]).trim(); } catch (e) { return m[1].trim(); }
+  } catch (e) { return ""; }
+}
+function projectViewerKey() {
+  try {
+    if (!LIVE || !ME || !ME.account || !ME.name) return "";
+    return String(ME.name).trim().toLowerCase();
+  } catch (e) { return ""; }
+}
+function mkProjectStore(prefix, legacyPrefix, sto) {
+  const cur = mkStore(prefix, sto);
+  if (!legacyPrefix || legacyPrefix === prefix) return cur;
+  const old = mkStore(legacyPrefix, sto);
+  const migrated = new Set();
+  return {
+    get(k, d) {
+      const v = cur.get(k, undefined);
+      if (v !== undefined) return v;
+      const lv = old.get(k, undefined);
+      if (lv === undefined) return d;
+      if (!migrated.has(k)) {
+        migrated.add(k);
+        cur.set(k, lv);
+      }
+      return lv;
+    },
+    set(k, v) { migrated.add(k); cur.set(k, v); },
+    del(k) { migrated.add(k); cur.del(k); },
+  };
+}
+const LEGACY_KEY = D && D.title ? "labmon:" + D.title : "";
+const PROJ_PREF_ID = String(D?.id || "").trim() || projectUrlId();
+const PROJ_VIEWER = projectViewerKey();
+const KEY = PROJ_PREF_ID
+  ? "labmon:p:" + encodeURIComponent(PROJ_PREF_ID) + (PROJ_VIEWER ? ":u:" + encodeURIComponent(PROJ_VIEWER) : "") + ":"
+  : (PROJ_VIEWER ? "labmon:" + (D && D.title || "") + ":u:" + encodeURIComponent(PROJ_VIEWER) + ":" : LEGACY_KEY);
+const SS = mkProjectStore(KEY, LEGACY_KEY, sessionStorage), LS = mkProjectStore(KEY, LEGACY_KEY, localStorage);
 const f1 = (x, d = 1) => x == null || isNaN(x) ? "—" : Number(x).toFixed(d);
 let NOW = D ? D.generated : 0;
 const avg = a => { const v = (a || []).filter(x => x != null); return v.length ? v.reduce((s, x) => s + x, 0) / v.length : null; };
@@ -1190,7 +1230,7 @@ async function ackNoWorkClick(btn) {
   try {
     await ackNoWorkRequest(pid, key);
     if (Array.isArray(D?.alerts)) D.alerts = D.alerts.filter(a => !(a && a.key === key));
-    etagClear("snapshot.json");
+    invalidateSnapshotPoll();
     rerender();
     poll();
   } catch (e) {
@@ -1369,6 +1409,7 @@ const evs = h => {
   return [...local, ...glob].sort((a, b) => (a.t || 0) - (b.t || 0));
 };
 tlInit({get: (k, d) => LS.get(k, d), set: (k, v) => LS.set(k, v), now: () => NOW, draw: () => drawTimeline(),
+  onDragEnd: () => { if (PENDING && frameVisible()) redraw(); },
   all: () => { const js = D.jobs, t0s = [...js.map(jobT0).filter(Boolean), ...(D.attempts || []).map(x => x.t0)]; return tlSpan(t0s, t0s.length ? [...js.map(barT1).filter(Boolean), ...(D.hosts || []).map(h => expiryOf(h, NOW)?.t).filter(Boolean)] : []); },
   near: () => D.jobs.map(j => [jobT0(j), barT1(j), j.status === "running" || j.status === "queued"])});
 
@@ -3178,7 +3219,23 @@ function jobOutCell(j, runIdx) {
   }
   return {txt: j.last_line || "", tip: j.last_line || "", cls: "mut"};
 }
+let JDET_OCC_SIG = null;
+function runOccSig(ev) {
+  const occ = ev?.occ;
+  if (!occ || typeof occ !== "object") return "";
+  const parts = [];
+  for (const h of Object.keys(occ).sort()) {
+    const arr = occ[h];
+    if (!Array.isArray(arr)) continue;
+    for (const x of arr) {
+      if (x && x.p && x.n && x.st === "run" && Number.isFinite(x.t1)) parts.push(`${x.p}\0${x.n}\0${x.t1}`);
+    }
+  }
+  parts.sort();
+  return parts.join("\u0001");
+}
 function jobDetailsBody(filt, gf, q, tables) {
+  JDET_OCC_SIG = runOccSig(EV);
   const opened = SS.get("open", null), more = SS.get("more", {}), runIdx = buildRunEtaIndex();
   const filterLane = l => {
     const js = jobsOf(l.id).filter(j => matchJob(j, filt, gf, q));
@@ -3512,7 +3569,7 @@ function redraw() {
     FMENU = null;
     bindFilterMenuViewport(false);
   }
-  if (editing("app", "kpi-modal") || FMENU) { PENDING = true; return; }
+  if (editing("app", "kpi-modal") || FMENU || TL.d) { PENDING = true; return; }
   PENDING = false; rerender(); lastDraw = Date.now();
 }
 document.addEventListener("selectionchange", () => { if (PENDING) redraw(); });
@@ -3711,9 +3768,17 @@ window.setActive = function setActive(on) {
     return;
   }
   if (Date.now() - lastPollOk >= 15000) poll();
+  else if (PENDING) redraw();
   POLL_CTL?.start();
 };
 // 不自动重试：首屏同步渲染不等它，后台按当前时间线窗口异步拉取；连不上就先用页面里的快照画，没取到（EVOK 为假）由下一轮定时取数补（#177、#509）
+let SNAP_SEQ = 0, SNAP_APPLIED = 0, SNAP_SIG = "";
+// 乐观更新后抬高水位并清 ETag，防在途旧 poll 回包把刚确认的告警刷回并倒退 ETag
+function invalidateSnapshotPoll() {
+  SNAP_SEQ = SNAP_APPLIED = Math.max(SNAP_SEQ, SNAP_APPLIED) + 1;
+  SNAP_SIG = "";
+  etagClear("snapshot.json");
+}
 let EVOK = false, EV_DAYS = 0, EV_INFLIGHT = 0, EV_REQ = 0, EV_PROM = null;
 function evNeedDays() {
   if (!D) return 2;
@@ -3733,8 +3798,9 @@ function loadEvents(days = evNeedDays(), {force = false} = {}) {
   EV_INFLIGHT = reqDays;
   const p = (async () => {
     try {
-      const res = await etagFetch(`events.json?days=${reqDays}`, "events.json");
-      if (seq !== EV_REQ) return false;
+      // 提交资格前置到 etagFetch：旧响应绝不推进 ETag，避免正文被丢弃却卡死在 304
+      const res = await etagFetch(`events.json?days=${reqDays}`, "events.json", undefined, () => seq === EV_REQ);
+      if (res.stale || seq !== EV_REQ) return false;
       if (!res.notModified) EV = res.body;
       EVOK = true;
       EV_DAYS = reqDays;
@@ -3753,6 +3819,11 @@ function onEventsLoaded(changed) {
   if (!changed) return;
   if (FMENU === "tlhost" && filterMenuStillValid()) { PENDING = true; return; }
   drawTimeline();
+  // 若已展开的任务明细依赖的在跑 occ ETA 发生变化，同步更新「推演待更新」等文案
+  if (document.getElementById("jdet-body") && runOccSig(EV) !== JDET_OCC_SIG) {
+    if (TL.d || editing("jdet-body") || FMENU === "gfilt") PENDING = true;
+    else patchJobDetails();
+  }
 }
 function ensureEvents() {
   if (!LIVE || (!EVOK && !EV_INFLIGHT)) return;     // 拖着往前看超出已取的天数时也马上去取、取到就画（#650），不等松手
@@ -3762,21 +3833,41 @@ function ensureEvents() {
   }
 }
 async function poll(signal) {
-  if (!frameVisible()) return;
+  if (!frameVisible()) {
+    if (signal) lastPollOk = 0;                      // 隐藏期间主动采集完成：切回时立即补拉
+    return;
+  }
+  const seq = ++SNAP_SEQ;
   const was = OFFLINE, gen = NOW, annSnap = JSON.stringify(D?.announcements ?? null);
-  let unchanged = false;
+  let unchanged = false, bodyChanged = false;
   try {
-    const res = await etagFetch("snapshot.json", "snapshot.json", {signal});
+    const res = await etagFetch("snapshot.json", "snapshot.json", {signal}, () => seq >= SNAP_APPLIED);
+    if (res.stale || seq < SNAP_APPLIED) return;
+    SNAP_APPLIED = seq;
     OFFLINE = pollNet(null);
     lastPollOk = Date.now();
-    if (res.notModified) unchanged = true;
-    else setData(res.body);
-  } catch (e) { if (signal?.aborted) return; OFFLINE = pollNet(e, poll); }
+    if (res.notModified) {
+      unchanged = true;
+    } else {
+      const prevSig = SNAP_SIG || (D ? JSON.stringify(D) : "");
+      const nextSig = JSON.stringify(res.body);
+      bodyChanged = nextSig !== prevSig;
+      SNAP_SIG = nextSig;
+      if (bodyChanged) setData(res.body);
+    }
+  } catch (e) {
+    if (signal?.aborted || seq < SNAP_APPLIED) return;
+    OFFLINE = pollNet(e, poll);
+  }
   if (NOW !== gen || OFFLINE !== was) tellTop();
-  const hasNew = !unchanged && NOW !== gen;
+  const hasNew = !unchanged && (NOW !== gen || bodyChanged);
   const annChanged = !unchanged && JSON.stringify(D?.announcements ?? null) !== annSnap;
   const evMiss = !EVOK && !OFFLINE;                  // 上次事件没取到、这次连上了：补取
-  if (!TL.d && (hasNew || annChanged || OFFLINE !== was || PENDING || Date.now() - lastDraw > 60000)) redraw();
+  const needDraw = hasNew || annChanged || OFFLINE !== was || PENDING || Date.now() - lastDraw > 60000;
+  if (needDraw) {
+    if (TL.d) PENDING = true;
+    else redraw();
+  }
   // 异步刷新 events.json，到达后仅局部 drawTimeline()，不再串行 await 阻塞快照 UI 更新（#519）
   // 立即采集完成时，即使快照返回 304，时间线也可能有新事件。
   if (signal) etagClear("events.json");

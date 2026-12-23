@@ -141,8 +141,9 @@ module.exports = function register(ctx) {
     run(U, 'ME.hosts = ["srv-a"]');
     await run(U, 'regAct("mvgo", {h:"srv-old2", p:"proj-b"})');
     const posts = run(U, "SF");
-    ok(posts.length === 1 && posts[0][0] === "reg/move" && posts[0][1].to === "srv-a" &&
-       posts[0][1].items[0].host === "srv-old2", "搬动请求写错：" + JSON.stringify(posts));
+    ok(posts.length === 2 && posts[0][0] === "reg/move" && posts[0][1].to === "srv-a" &&
+       posts[0][1].items[0].host === "srv-old2" && posts[1][0] === "p/proj-b/collect?async=1&fresh=1",
+       "搬动请求或定向唤醒采集写错：" + JSON.stringify(posts));
   });
 
   t("auth", "刚加入的普通用户有入门提示，命令行下载保留公网路径前缀", () => {
