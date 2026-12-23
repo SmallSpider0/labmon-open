@@ -2522,6 +2522,24 @@ def _confirm_provider_pick(ch, pid, item, ts):
     return True
 
 
+def _provider_pick_batch(ch: _ProviderChan, pid: str, due: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按领单顺序刷新控制代次。重投和解冻可能越过同批后续指令，后续代次也要顺延。"""
+    floor = ch.max_delivered_gen
+    if any(rec.get("deferred_by_freeze") or rec.get("retry_at") is not None or rec.get("delivery_count") for rec in due):
+        status = load_json(_provider_state_file(pid), None)
+        if isinstance(status, dict):
+            floor = max(floor, int(status.get("control_gen") or 0))
+        floor = max(floor, max(int(rec.get("control_gen") or 0) for rec in ch.outbox.values()))
+    batch = []
+    for rec in due:
+        updated = dict(rec)
+        if updated.pop("deferred_by_freeze", False) or rec.get("control_gen") is not None:
+            floor = max(floor + 1, int(rec.get("control_gen") or 0))
+            updated["control_gen"] = floor
+        batch.append(updated)
+    return batch
+
+
 def provider_poll(
     pool_id: str,
     *,
@@ -2568,21 +2586,8 @@ def provider_poll(
                 for did in deferred_ids:
                     if did in next_outbox and not next_outbox[did].get("deferred_by_freeze"):
                         next_outbox[did] = {**next_outbox[did], "deferred_by_freeze": True}
-                prov_cgen = int(ch.max_delivered_gen or 0)
-                if not frozen and any(r.get("deferred_by_freeze") for r in due):
-                    st_raw = load_json(_provider_state_file(pid), None)
-                    if isinstance(st_raw, dict):
-                        prov_cgen = max(prov_cgen, int(st_raw.get("control_gen") or 0))
-                    max_ob_gen = max((int(v.get("control_gen") or 0) for v in next_outbox.values() if isinstance(v, Mapping)), default=0)
-                    prov_cgen = max(prov_cgen, max_ob_gen)
                 next_mdg = int(ch.max_delivered_gen or 0)
-                for rec in due:
-                    updated = dict(rec)
-                    if not frozen and updated.pop("deferred_by_freeze", False):
-                        cur_g = int(updated.get("control_gen") or 0)
-                        if cur_g <= prov_cgen:
-                            prov_cgen += 1
-                            updated["control_gen"] = prov_cgen
+                for updated in _provider_pick_batch(ch, pid, due):
                     deliv_ts = round(float(cur_now), 6)
                     count = int(updated.get("delivery_count") or 0) + 1
                     if updated["op"] in ("new", "launch_worker"):

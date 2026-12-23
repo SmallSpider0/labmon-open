@@ -3034,13 +3034,16 @@ class UnnamedSessionsTest(MediumTest):
                        host_id="host", instance_id="vm", project="proj-a", agent_token="fake-agent-token")
         return dict(op_id="launch", op="launch_worker", payload=payload)
 
-    def _cold_launch(self):
+    def _cold_launch(self, *, batch=False):
         self.live = []
         self.daemon.reconciled = True
         _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "train | echo ok", self.owner, t=self.now)
         cmd, = CLP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]["dispatched"]
         self.name = cmd["session_name"]
         self.assertTrue(self.daemon.handle_command(dict(op_id=cmd["op_id"], op="new", payload=cmd))["ok"])
+        if batch:
+            AG.provider_enqueue(self.pid, "ping", {}, op_id="later", control_gen=3, t=self.now)
+            return AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
         return self._poll_launch(0)
 
     def _poll_launch(self, delay=5):
@@ -3050,6 +3053,37 @@ class UnnamedSessionsTest(MediumTest):
 
     def _launch_card(self):
         return CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)["warm_cards"][0]
+
+    def test_launch_probe_and_retry_after_higher_gen(self):
+        cmd, later = self._cold_launch(batch=True)
+        self.assertEqual((cmd["control_gen"], later["control_gen"]), (2, 3))
+        oid = cmd["op_id"]
+        missing = dict(guard_missing=True, instance_id=cmd["payload"]["instance_id"], vm_launch_op_id=oid)
+        with mock.patch.object(CR, "exec_remote", side_effect=[
+                CR.ProbeError("启动回包中断"), missing, dict(guard_version=1, guard_pid=55, pid=56)]) as remote:
+            self.assertEqual(self.daemon.handle_command(cmd)["error_kind"], "probe_error")
+            self.assertTrue(self.daemon.state.get_inflight(oid))
+            self.assertTrue(self.daemon.handle_command(later)["ok"])
+            self.assertEqual(self.daemon.state.control_gen(), 3)
+            AG._PROV_HUBS.clear()
+            probe = self._poll_launch()
+            self.assertEqual(probe["op_id"], oid)
+            self.assertTrue(probe["payload"]["probe_only"])
+            self.assertNotIn("agent_token", probe["payload"])
+            self.assertEqual(self.daemon.handle_command(probe)["error_kind"], "lost")
+            self.assertGreater(probe["control_gen"], 3)
+            self.assertEqual(self.daemon.state.control_gen(), probe["control_gen"])
+            self.assertEqual(self._launch_card()["state"], "launching")
+            retry = self._poll_launch()
+            self.assertEqual(retry["op_id"], oid)
+            self.assertEqual(retry["payload"]["launch_retry"], 1)
+            self.assertFalse(retry["payload"]["probe_only"])
+            self.assertGreater(retry["control_gen"], probe["control_gen"])
+            self.assertTrue(self.daemon.handle_command(retry)["ok"])
+            self.assertEqual(self.daemon.state.control_gen(), retry["control_gen"])
+            self.assertEqual([c.args[2] for c in remote.call_args_list],
+                             ["launch_detached", "guard_status", "launch_detached"])
+        self.assertTrue(self._launch_card()["process_started"])
 
     def test_launch_probe_recovers_live_without_second_start(self):
         cmd = self._cold_launch()

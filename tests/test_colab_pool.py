@@ -1279,6 +1279,25 @@ class ColabPoolRecheckRegressionTest(MediumTest):
     def setUp(self) -> None:
         _seed_accounts_and_projects(self)
 
+    def test_redelivery_refreshes_batch_after_restart(self):
+        pid = "colab:alice"
+        CLP.ensure_pool("alice", t=T0)
+        for gen in (2, 3):
+            AG.provider_enqueue(pid, "ping", {}, op_id=str(gen), control_gen=gen, t=T0)
+        first = AG.provider_poll(pid, timeout=0, t=T0)["commands"]
+        self.assertEqual([cmd["control_gen"] for cmd in first], [2, 3])
+        AG.provider_ack(pid, dict(op="ping", op_id="3", ok=True), provider_id="p1", t=T0+1)
+        AG._PROV_HUBS.clear()
+        AG.provider_enqueue(pid, "ping", {}, op_id="4", control_gen=4, t=T0+2)
+        batch = AG.provider_poll(pid, timeout=0, redeliver_s=30, t=T0+31)["commands"]
+        self.assertEqual([cmd["op_id"] for cmd in batch], ["2", "4"])
+        low, high = [cmd["control_gen"] for cmd in batch]
+        self.assertGreater(low, 3)
+        self.assertGreater(high, low)
+        saved = load_json(AG._provider_outbox_file(pid), {})
+        self.assertEqual(saved["max_delivered_gen"], high)
+        self.assertEqual(saved["items"]["2"]["control_gen"], low)
+
     def test_p1_1_3_remove_user_no_deadlock_and_single_lock_stop(self) -> None:
         from labmon import util as UT
         now_t = UT.now()
