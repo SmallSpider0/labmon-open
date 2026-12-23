@@ -270,6 +270,65 @@ class ColabGrabStateMachineTest(MediumTest):
         self.assertIn("SSLError", task["last_note"])
         self.assertNotIn("sample-hidden", task["last_note"])
 
+    def test_web_guide_wait_and_reset(self):
+        pid, actor, _ = _seed_pool_env(self)
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "test | echo ok # gpu=A100", actor)
+        first = CLP.colab_grab_tick(pid, t=T0)["pools"][pid]["dispatched"][0]
+        CLP.handle_grab_new_result(pid, first["op_id"], {"ok": False, "http_code": 412}, t=T0 + 1)
+        now = T0 + 1200
+        AG.provider_record_heartbeat(pid, {**_sample(now - 1), "reconciled": True, "sessions": []}, provider_id="p1", t=now - 1)
+        def progress(t):
+            return CLP.get_pool_host_view(pid, who=actor, t=t)["grab_progress"]["web_guide"]
+        self.assertIsNone(progress(now - 1))
+        self.assertEqual(progress(now), dict(active=True, waited_s=1200, since=T0, targets=["A100"], targets_text="A100"))
+        with mock.patch.object(CLP.util, "now", return_value=now):
+            self.assertEqual(CLP.overview_pools_for_user(actor)[0]["grab_progress"]["web_guide"], progress(now))
+        with mock.patch.object(CLP, "_notify_colab_grab") as push:
+            second = CLP.colab_grab_tick(pid, t=now)["pools"][pid]["dispatched"][0]
+            CLP.colab_grab_tick(pid, t=now + 1)
+            push.assert_called_once()
+            self.assertEqual(push.call_args.args[0], actor.name)
+            self.assertIn("已持续 20 分钟未抢到 A100", str(push.call_args.args[1]))
+        CLP.handle_grab_new_result(pid, second["op_id"], {"ok": True, "endpoint": "demo-card"}, t=now + 2)
+        self.assertIsNone(progress(now + 2))
+        self.assertNotIn("web_guide_notified_wave", CLP.get_pool(pid)["provider_state"]["grab"])
+
+    def test_web_guide_budget_and_success_during_wave(self):
+        from labmon.colab_pool.grab import _web_guide
+        from labmon.colab_pool.model import reset_web_guide
+        pid, _, _ = _seed_pool_env(self)
+        grab = CLP._norm_colab_grab(dict(tasks=[dict(status="waiting", created_at=T0)], web_guide_notified_wave=T0))
+        with DB.colab_read_conn() as conn:
+            def guide(now, **ps):
+                return _web_guide(conn, pid, ps, grab, [dict(accel="L4")], 1, now, True, True, False, [])
+            self.assertIsNone(guide(T0 + 1200, balance=0))
+            self.assertIsNone(guide(T0 + 1200, balance=1, min_balance_cu=2))
+            grab["detected_cap"] = 0
+            self.assertIsNone(guide(T0 + 1200))
+            grab["detected_cap"] = None
+            reset_web_guide(grab, T0 + 1300)
+            self.assertNotIn("web_guide_notified_wave", grab)
+            self.assertIsNone(guide(T0 + 2499))
+            self.assertEqual(guide(T0 + 2500)["since"], T0 + 1300)
+
+    def test_web_guide_blockers(self):
+        from labmon.colab_pool.model import grab_web_guide_state
+        task = dict(status="waiting", created_at=T0)
+        state = dict(tasks=[task])
+        options = dict(provider_online=True, reconciled=True, provider_frozen=False, manual=[], can_apply=lambda: True)
+        def guide(**override):
+            return grab_web_guide_state(state, [dict(accel="L4")], T0 + 1200, **{**options, **override})
+        self.assertIsNotNone(guide())
+        for block in (dict(provider_online=False), dict(reconciled=False), dict(manual=[{}]),
+                      dict(provider_frozen=True), dict(can_apply=lambda: False)):
+            self.assertIsNone(guide(**block))
+        task.update(last_reason="session_cap")
+        self.assertIsNone(guide())
+        state["tasks"].append(dict(status="submitting", created_at=T0, targets=[dict(accel="T4")]))
+        self.assertEqual(guide()["targets_text"], "T4")
+        state["tasks"].append(dict(status="tripped"))
+        self.assertIsNone(guide())
+
     def test_412_429_400_routing_and_max_err_streak_tripped(self) -> None:
         pid, alice, _ = _seed_pool_env(self)
         _enqueue_pool_job(pid, "proj-a", "jobs.txt", "run1 | python train.py", alice, t=T0)
@@ -314,7 +373,8 @@ class ColabGrabStateMachineTest(MediumTest):
                 er = CLP.handle_grab_new_result(pid, op_id, {"ok": False, "error_kind": "other", "error": f"boom-{idx}"}, t=now_t + 2, rng=rng)
                 now_t += 600
             self.assertTrue(er["tripped"])
-            notify_mock.assert_called_once()
+            self.assertEqual(notify_mock.call_count, 2)
+            self.assertIn("20 分钟未抢到 A100 / T4", str(notify_mock.call_args_list[0].args[1]))
             self.assertIn("Auto-Grab paused", notify_mock.call_args.args[1].render("en"))
         self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=now_t)["grab"]["tasks"][0]["status"], "tripped")
 
@@ -793,6 +853,11 @@ class ColabHostDaemonAndAuthTest(MediumTest):
         # 第 4 名成员 dave 可见 /host 并可一键收编手工热卡；非成员 eve 与非成员管理员 boss 均 403
         c_d, d_view = _http_json(port, "GET", f"/api/colab/pools/{pid}/host", token=t_dave)
         self.assertEqual(c_d, 200)
+        self.assertNotIn("stoppable", d_view["manual_sessions"][0])
+        self.assertNotIn("web_guide", d_view["grab_progress"])
+        for token in (t_dave, t_boss):
+            self.assertEqual(_http_json(port, "POST", f"/api/colab/pools/{pid}/manual/stop",
+                                        {"session_name": "manual-shared"}, token=token)[0], 403)
         self.assertEqual(d_view["adoptable_sessions"][0]["name"], "manual-shared")
         self.assertEqual(_http_json(port, "GET", f"/api/colab/pools/{pid}/host", token=t_eve)[0], 403)
         self.assertEqual(_http_json(port, "GET", f"/api/colab/pools/{pid}/host", token=t_boss)[0], 403)
@@ -3010,7 +3075,7 @@ class UnnamedSessionsTest(MediumTest):
         self.assertEqual(req["endpoint"], "personal-a")
         self.web_calls.append(req["action"])
         if req["action"] == "stop":
-            self.live.remove(("?", "personal-a"))
+            self.live.remove(next(x for x in self.live if x[1] == req["endpoint"]))
         if req["action"] == "upload":
             self.assertTrue(Path(req["paths"][0]).is_file())
         result = self.replies.pop(0) if req["action"] == "exec" else {}
@@ -3021,6 +3086,123 @@ class UnnamedSessionsTest(MediumTest):
         self.web_calls = []
         self.replies = list(replies)
         self.daemon.runner = self.web_runner
+
+    def _manual_ready(self):
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
+        self.setup_web_runner()
+
+    def _manual_stop(self, **kwargs):
+        return CLP.stop_manual_session(self.pid, who=self.owner, t=self.now, **kwargs)
+
+    def _manual_view(self):
+        return CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)["manual_sessions"]
+
+    def test_manual_web_stop_roundtrip(self):
+        self._manual_ready()
+        card = self._manual_view()[0]
+        self.assertTrue(card["stoppable"])
+        self.assertIsNone(card["queue_match"])
+        first = self._manual_stop(endpoint=card["endpoint"])
+        stop, = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
+        self.assertEqual(first["op_id"], stop["op_id"])
+        self.assertTrue(self._manual_stop(endpoint=card["endpoint"])["idempotent_replay"])
+        self.assertFalse(self._manual_view()[0]["stoppable"])
+        with self.assertRaises(CLP.ColabPoolError) as err:
+            CLP.adopt_manual_session(self.pid, who=self.owner, endpoint=card["endpoint"], t=self.now)
+        self.assertEqual(err.exception.code, 409)
+        self.assertTrue(self.daemon.handle_command(stop)["confirmed"])
+        self.assertTrue(self.daemon.handle_command(stop)["confirmed"])
+        self.assertEqual(self.web_calls, ["stop"])
+        self.assertEqual([s["endpoint"] for s in self._manual_view()], ["personal-b"])
+        grab = CLP.get_pool(self.pid)["provider_state"]["grab"]
+        self.assertFalse(grab["manual_stops"] or grab["warm_cards"] or grab["adopted_sessions"])
+
+    def test_manual_cli_stop_and_endpoint_guard(self):
+        self.live[0] = ("demo-cli", "personal-a")
+        self._manual_ready()
+        with self.assertRaises(CLP.ColabPoolError) as err:
+            self._manual_stop(session_name="demo-cli", endpoint="personal-b")
+        self.assertEqual(err.exception.code, 409)
+        self._manual_stop(session_name="demo-cli")
+        cmd, = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
+        pl = cmd["payload"]
+        for bad in (dict(pl, manual_stop=False), dict(pl, endpoint=""), dict(pl, endpoint="personal-b")):
+            self.assertFalse(self.daemon._exec_stop("fake", bad, None)["ok"])
+        self.assertFalse(self.web_calls)
+        self.assertTrue(self.daemon.handle_command(cmd)["confirmed"])
+        self.assertEqual(self.web_calls, ["stop"])
+        self.assertEqual(self.live, [("?", "personal-b")])
+
+    def test_manual_stop_owner_route(self):
+        from labmon import serve
+        self._manual_ready()
+        path = f"/api/colab/pools/{self.pid}/manual/stop"
+        route = serve.route_of("POST", path)
+        self.assertEqual(route.own, "colab_pool_owner")
+        handler = mock.Mock()
+        join_colab_pool(self.pid, "bob", who=self.owner, t=self.now)
+        for actor in (_ident("bob"), _ident("boss", "admin")):
+            with self.assertRaises(U.Denied) as err:
+                serve.Handler._own_colab_pool_owner(handler, route, path, actor)
+            self.assertEqual(err.exception.code, 403)
+            with self.assertRaises(CLP.ColabPoolError) as refused:
+                CLP.stop_manual_session(self.pid, who=actor, endpoint="personal-a", t=self.now)
+            self.assertEqual(refused.exception.code, 403)
+        detail = CLP.get_pool_host_view(self.pid, who=_ident("bob"), t=self.now)
+        self.assertNotIn("web_guide", detail["grab_progress"])
+        self.assertNotIn("stoppable", detail["manual_sessions"][0])
+        self.assertTrue(serve.Handler._own_colab_pool_owner(handler, route, path, self.owner))
+        with mock.patch.object(CLP.util, "now", return_value=self.now):
+            getattr(serve.Handler, route.handler)(handler, path[5:], {"endpoint": "personal-a"}, self.owner)
+        self.assertEqual(handler._json.call_args.args[0], 200)
+
+    def test_manual_stop_local_ownership_changed(self):
+        self._manual_ready()
+        self._manual_stop(endpoint="personal-a")
+        cmd, = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
+        self.daemon.state.note_managed_session("different", dict(endpoint="personal-a", adopted=True))
+        self.assertFalse(self.daemon.handle_command(cmd)["confirmed"])
+        self.assertFalse(self.web_calls)
+        self.assertIn("different", self.daemon.state.managed_sessions())
+        grab = CLP.get_pool(self.pid)["provider_state"]["grab"]
+        self.assertFalse(grab["manual_stops"] or grab["warm_cards"])
+
+    def test_manual_stop_inflight_and_frozen(self):
+        self.live[0] = ("demo-cli", "personal-a")
+        self._manual_ready()
+        with DB.colab_write_tx("模拟在途申请") as conn:
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (self.pid,)).fetchone()[0])
+            ps["grab"]["tasks"] = [dict(status="submitting", attempt=dict(session_name="demo-cli"))]
+            conn.execute("UPDATE colab_pools SET provider_state=? WHERE pool_id=?", (json.dumps(ps), self.pid))
+        with self.assertRaises(CLP.ColabPoolError) as err:
+            self._manual_stop(session_name="demo-cli")
+        self.assertEqual(err.exception.code, 409)
+        self.assertFalse(self._manual_view()[0]["stoppable"])
+        with mock.patch.object(CLP, "is_pool_dispatch_frozen", return_value=True):
+            with self.assertRaises(CLP.ColabPoolError) as blocked:
+                self._manual_stop(endpoint="personal-b")
+            self.assertEqual(blocked.exception.code, 409)
+
+    def test_manual_protection(self):
+        card = self.web_adopt()
+        with self.assertRaises(CLP.ColabPoolError) as err:
+            self._manual_stop(endpoint=card["endpoint"])
+        self.assertEqual(err.exception.code, 409)
+        with self.assertRaises(CLP.ColabPoolError) as err:
+            self._manual_stop(endpoint="missing")
+        self.assertEqual(err.exception.code, 404)
+
+    def test_manual_queue_hardware(self):
+        self._manual_ready()
+        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "test | echo ok # gpu=A100,L4", self.owner, self.now)
+        card = self._manual_view()[0]
+        self.assertFalse(card["queue_match"])
+        self.assertEqual(card["queue_targets_text"], "A100 / L4")
+        CLP.queue_add(self.owner, "proj-a", self.pid, "jobs.txt", ["next | echo ok # gpu=T4"], t=self.now)
+        card = self._manual_view()[0]
+        self.assertTrue(card["queue_match"])
+        self.assertEqual(card["queue_targets_text"], "")
 
     def test_restart_with_expired_managed_sessions_allows_web_adoption(self):
         self.daemon.state.note_managed_session("expired", dict(endpoint="gone"))

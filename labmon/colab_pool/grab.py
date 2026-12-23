@@ -33,6 +33,7 @@ from .leases import (
 from .model import (
     ColabPoolError, DEFAULT_IDLE_RELEASE_S, GRAB_412_COOL_S, GRAB_429_BASE_S, GRAB_429_CAP_S, GRAB_DEFAULT_SETTINGS,
     GRAB_RECONCILE_ATTENTION_GRACE_S, GRAB_STOP_ALERT_STREAK, GRAB_STOP_RETRY_BASE_S, GRAB_STOP_RETRY_CAP_S, GRAB_SUBMIT_TIMEOUT_S, _ACCEL_CANON,
+    tier_eligible, grab_web_guide_state, manual_sessions, manual_stoppable, pending_manual_stop, manual_stop_conflict, GRAB_WEB_GUIDE_WAIT_S,
     grab_reconcile_overdue, session_key, web_session_key, web_binding, web_candidate, web_adoption_blocked, valid_endpoint, unnamed_session_count,
     _is_sample_before_provider_baseline,
     _probe_delay, effective_cap, _record_session_cap, _ack_provider_baseline, _actor_name, _clean_str,
@@ -72,7 +73,6 @@ def _select_next_colab_tier(
     resume_after: str | None = None,
 ) -> tuple[int | None, dict[str, Any] | None, str | None]:
     """跳过无资格和冷却档位。503 后先扫剩余顺位，再从首档重试，保留原档号。"""
-    inelig = _mapping_or_empty(grab.get("ineligible_tiers"))
     cool = _mapping_or_empty(grab.get("tier_cool"))
     eligible_exists = False
     earliest_cool: float | None = None
@@ -83,7 +83,7 @@ def _select_next_colab_tier(
         ordered = ordered[start:] + ordered[:start]
     for idx, t in ordered:
         tk = colab_tier_key(t)
-        if tk in inelig:
+        if not tier_eligible(grab, tk):
             continue
         eligible_exists = True
         until = cool.get(tk)
@@ -980,6 +980,19 @@ def _tick_pool_dispatch_new_in_tx(
     return True
 
 
+def _web_guide(conn, pid, ps, grab, targets, limit, now, online, reconciled, frozen, manual):
+    def can_apply():
+        if conn is None or (isinstance(ps.get("balance"), (float, int)) and ps["balance"] <= 0):
+            return False
+        occupied = _occupied_pool_slots_in_conn(conn, pid, grab, now, include_inflight_grabs=False)
+        if grab.get("detected_cap") == 0 or occupied >= effective_cap(limit, grab):
+            return False
+        return _reserve_cu_check_in_conn(conn, pid, None, now, grab=grab, ps=ps)[0]
+
+    return grab_web_guide_state(grab, targets, now, provider_online=online, reconciled=reconciled,
+                                provider_frozen=frozen, manual=manual, can_apply=can_apply)
+
+
 def colab_grab_tick(
     pool_id: str | None = None,
     *,
@@ -1046,9 +1059,19 @@ def colab_grab_tick(
                 prov_online=prov_online, occupied=occupied,
                 board_jobs=board_jobs, now=now, pool_res=pool_res,
             )
+            guide = None
+            if "web_guide_notified_wave" not in grab and grab["tasks"] and prov_online:
+                guide = _web_guide(conn, pid, pstate, grab, targets, row[3], now, prov_online, pstat["reconciled"],
+                                   pstat.get("provider_frozen"), manual_sessions(pid, grab, pstat))
+                if guide:
+                    grab["web_guide_notified_wave"] = guide["since"]
+                    changed = True
             if changed or c1 or c2:
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
 
+        if guide and LS.primary():
+            _notify_colab_grab(owner, notice("grab_web_guide", pool=row[2] or pid, minutes=GRAB_WEB_GUIDE_WAIT_S // 60,
+                                             targets=guide["targets_text"]))
         if pending_bindings:
             from .. import ephemeral as EP
             for b_hid, b_iid, b_jid, b_aid, b_jn in pending_bindings:
@@ -1527,7 +1550,13 @@ def _handle_stop_ack(
             cached = dict((grab["processed_ops"][op_id] or {}).get("result") or {})
             return {**cached, "idempotent_replay": True}
 
-        if confirmed:
+        manual = grab.get("manual_stops", {}).pop(op_id, None)
+        if manual:
+            confirmed = confirmed and sname == manual["session_name"] and body.get("endpoint") == manual["endpoint"]
+            out = dict(manual_stop=True, confirmed=confirmed, session_name=manual["session_name"])
+        elif op_id.startswith("manual-stop-"):
+            return {"ignored": True}
+        elif confirmed:
             if sname:
                 cur_card = (grab.get("warm_cards") or {}).get(sname)
                 if isinstance(cur_card, Mapping):
@@ -1578,6 +1607,9 @@ def _handle_stop_ack(
         _record_processed_op(grab, op_id, "stop", out, ts)
         _save_grab_in_tx(conn, pid, pstate, grab, now)
 
+    if manual:
+        msg = "已停止未收编手工实例" if confirmed else "手工实例停卡未确认，请核对会话列表"
+        log_events([dict(kind="grab", host=pid, who=owner, msg=msg)], now)
     flush_pool_side_effects(pid, t=now)
     if notify_msg is not None:
         _notify_colab_grab(notify_msg[0], notify_msg[1])
@@ -1896,22 +1928,25 @@ def handle_provider_ack(
     return {**ack_res, "detail": detail}
 
 
-def _adoption_target(pid, grab, requested, endpoint, now):
-    """在写事务内重读最新心跳，禁止按旧列表收编、覆盖托管键或认领在途卡。"""
+def _manual_target(pid, grab, requested, endpoint, now, *, stopping=False):
+    """收编和停卡在写事务内重读最新心跳，按名称和端点核实同一实例。"""
     from .. import agent as AG
     status = AG.provider_status(pid, t=now)
     sessions = status.get("sessions") or []
-    if not (status["online"] and status["reconciled"] and status.get("sessions_complete")) or grab.get("lease_frozen"):
+    if (not (status["online"] and status["reconciled"] and status.get("sessions_complete"))
+            or status.get("provider_frozen") or grab.get("lease_frozen")):
         raise ColabPoolError(409, "供给侧离线、未完成对账或池已冻结")
     if not _sessions_snapshot_trustworthy(status["sessions_ok"], sessions, grab=grab)[0]:
         raise ColabPoolError(409, "供给侧会话身份有歧义，请重新核对")
+    name = requested or web_session_key(endpoint)
+    if stopping and manual_stop_conflict(grab, name, endpoint or ""):
+        raise ColabPoolError(409, "托管或在途实例不能手工停止")
     field, value = ("name", requested) if requested else ("endpoint", endpoint)
     live = next((s for s in sessions if s.get(field) == value), None)
     if not live:
         raise ColabPoolError(404, "当前供给侧未找到该远端实例")
     if requested and endpoint and live.get("endpoint") != endpoint:
         raise ColabPoolError(409, "会话名和端点不匹配")
-    name = requested or web_session_key(endpoint)
     cards = grab["warm_cards"]
     ep = live.get("endpoint")
     if ep and any(k != name and c.get("endpoint") == ep for k, c in cards.items()):
@@ -1919,6 +1954,8 @@ def _adoption_target(pid, grab, requested, endpoint, now):
     existing = cards.get(name)
     if existing and existing.get("endpoint") != ep:
         raise ColabPoolError(409, "托管会话与当前实例端点不符")
+    if not stopping and pending_manual_stop(grab, name, ep):
+        raise ColabPoolError(409, "手工实例正在停止")
     if not requested:
         if not status.get("has_sample_identity") or _is_sample_before_provider_baseline(
                 _provider_sample_baseline(pid, grab), boot_id=status.get("boot_id"),
@@ -1928,9 +1965,46 @@ def _adoption_target(pid, grab, requested, endpoint, now):
             return name, live
         if not web_candidate(live):
             raise ColabPoolError(409, "请选择在线的网页 GPU 实例")
-        if web_adoption_blocked(live, grab, status):
+        if not stopping and web_adoption_blocked(live, grab, status):
             raise ColabPoolError(409, "实例已有在途操作或身份冲突")
+    if stopping and not pending_manual_stop(grab, name, ep) and not manual_stoppable(live, grab, status):
+        raise ColabPoolError(409, "请核对实例端点、托管状态与在途操作")
     return name, live
+
+
+def stop_manual_session(pool_id, session_name="", *, endpoint=None, who, t=None):
+    """只接受当前池主指定的未收编实例，保留身份直到供给端回执。"""
+    LS.need("停止未收编 Colab 实例")
+    ensure_migrated()
+    pid = need_pool_owner(pool_id, who)
+    if not _actor_name(who):
+        raise ColabPoolError(403, "仅池主可停止手工实例")
+    requested = _clean_str(session_name, "session_name", 80)
+    if endpoint is not None and not valid_endpoint(endpoint):
+        raise ColabPoolError(400, "endpoint 格式无效")
+    if requested == "?" or (not requested and not endpoint):
+        raise ColabPoolError(400, "请提供 CLI 会话名或网页实例端点")
+    now = util.now() if t is None else float(t)
+    if is_pool_dispatch_frozen(pid, t=now):
+        raise ColabPoolError(409, "供给侧未就绪或池已冻结")
+    with DB.colab_write_tx("停止未收编 Colab 实例") as conn:
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+        if not row:
+            raise ColabPoolError(404, "未找到该池")
+        ps, grab = _pool_grab(row)
+        name, live = _manual_target(pid, grab, requested, endpoint, now, stopping=True)
+        ep = live.get("endpoint")
+        oid = pending_manual_stop(grab, name, ep)
+        repeated = bool(oid)
+        if not oid:
+            oid = f"manual-stop-{secrets.token_hex(12)}"
+            payload = dict(pool_id=pid, session_name=name, endpoint=ep, manual_stop=True, source="cli" if requested else "web")
+            grab.setdefault("manual_stops", {})[oid] = payload
+            grab["control_gen"] += 1
+            _queue_outbox_in_tx(grab, "stop", payload, oid, now)
+            _save_grab_in_tx(conn, pid, ps, grab, now)
+    flush_pool_side_effects(pid, t=now)
+    return dict(ok=True, pool_id=pid, op_id=oid, pending=True, idempotent_replay=repeated, msg="正在停止手工实例")
 
 
 def adopt_manual_session(
@@ -1974,7 +2048,7 @@ def adopt_manual_session(
         assert row is not None
         pstate, grab = _pool_grab(row)
         targets = _pool_effective_targets(row, grab)
-        sname, live_sess = _adoption_target(pid, grab, requested, endpoint, now)
+        sname, live_sess = _manual_target(pid, grab, requested, endpoint, now)
         web = not requested
 
         # 严禁手工收编正在自动抢卡/对账中的在途会话
@@ -2247,6 +2321,7 @@ def control_colab_grab_task(
             if sent:
                 raise ColabPoolError(409, f"任务 {tid} 存在在途提交记录，禁止直接恢复，请先执行对账")
             task["status"] = "waiting"
+            task["wait_since"] = now
             task["err_count"] = 0
             task["last_err"] = None
             task["last_reason"] = None

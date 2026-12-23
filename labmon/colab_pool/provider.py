@@ -13,6 +13,7 @@ from ..records import log_events
 from .guard import guard_view, provider_health, supply_blocked, rescue_notice, result_release_decision
 from .attempts import may_have_started, _occupied_identities, _enter_releasing_in_tx, confirm_instance_stopped
 from .model import (
+    manual_stop_conflict,
     _grab_already_delivered, _withdraw_unclaimed, _session_matches_targets, card_slots, slot_items, GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
     _merge_provider_baseline, _norm_colab_grab, _notify_colab_grab, _persisted_provider_watermark,
     _provider_row, _provider_sample_baseline, _same_sample_stream, _save_grab_in_tx,
@@ -218,6 +219,8 @@ def _rollback_launch_reservation(
 
 def _has_active_lease_switch_work(grab: Mapping[str, Any]) -> bool:
     """切主时冻结在途意图和启动结果未明的槽。已确认运行的槽可继续执行。"""
+    if grab.get("manual_stops"):
+        return True
     for t in grab.get("tasks") or []:
         if isinstance(t, Mapping) and str(t.get("status") or "") not in FG.TERMINAL_STATUSES:
             return True
@@ -531,7 +534,8 @@ def materialize_provider_command(
 ) -> dict[str, Any] | None:
     """仅在 provider_poll 构建内存响应瞬间物化与终检：
     - new / launch_worker：切主冻结拦截；new 核对仍处于 submitting；launch_worker 传 expected_launch_op_id 按需签发短寿命 agent_token 永不落盘；
-    - stop（铁律 4 / P1-Q08 / P2-Q03）：投递前核对对应热卡仍处于 releasing 且 stop_op_id == cmd["op_id"]，过时/残留 stop 一律自动作废跳过。"""
+    - 手工 stop 只放行池主登记且仍未托管的原指令。
+    - 托管 stop（铁律 4 / P1-Q08 / P2-Q03）：投递前核对对应热卡仍处于 releasing 且 stop_op_id == cmd["op_id"]，过时/残留 stop 一律自动作废跳过。"""
     pid = canonical_pool_id(pool_id)
     now = util.now() if t is None else float(t)
     op = str(cmd.get("op") or "").strip()
@@ -552,7 +556,7 @@ def materialize_provider_command(
         return None
     if op not in ("new", "launch_worker", "stop"):
         return out
-    if op in ("new", "launch_worker") and is_pool_dispatch_frozen(pid, t=now):
+    if (op in ("new", "launch_worker") or payload.get("manual_stop")) and is_pool_dispatch_frozen(pid, t=now):
         if defer_frozen:
             raise DispatchFrozen
         return None
@@ -569,6 +573,10 @@ def materialize_provider_command(
     grab = _norm_colab_grab(ps.get("grab"))
     if op == "stop":
         sname = str(payload.get("session_name") or "").strip()
+        if payload.get("manual_stop") is True:
+            if grab.get("manual_stops", {}).get(oid) != payload or manual_stop_conflict(grab, sname, payload["endpoint"]):
+                return None
+            return out
         if not sname:
             return out
         # 仅当目标热卡仍处于 releasing 且当前 stop_op_id 精确匹配时才放行投递；若热卡已删或已换新 stop_op_id 则作废过时指令

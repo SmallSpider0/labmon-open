@@ -16,7 +16,7 @@ from ..worker import pure as WP
 
 from . import contributions, sharing
 from .attempts import _occupied_pool_slots_in_conn, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
-from .grab import _try_count, _visible_next_check
+from .grab import _web_guide, _try_count, _visible_next_check
 from .schedule import card_deadline, draining, packing_history, _forecast_slots, _ordered_intents, _running_end
 from .billing import (
     _shared_seconds, _slot_vram, _vm_segments, _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
@@ -2362,7 +2362,7 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
             grab = _norm_colab_grab(raw_ps.get("grab"))
             hsum = p.get("host_summary")
             if not isinstance(hsum, Mapping):
-                hsum = pool_host_summary(pid, pstate=raw_ps, t=now, is_viewer_owner=is_own)
+                hsum = pool_host_summary(pid, conn=conn, targets=_pool_effective_targets(p, grab), pstate=raw_ps, t=now, is_viewer_owner=is_own)
             manual = hsum.get("manual_sessions", [])
             _manual_capacity(conn, pid, grab, now, p["max_concurrent"], manual)
             waiting, waiting_total, queued_by_user, warm_cards, projection, pool_obs = _pool_schedule_preview(
@@ -2376,6 +2376,9 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
             prov_on = bool(hsum["provider_online"])
             grab_att = _grab_attention_view(grab, now=now, provider_online=prov_on)
             grab_prog = _grab_progress_view(grab, eff_targets, now, provider_online=prov_on)
+            if is_own:
+                grab_prog["web_guide"] = _web_guide(conn, pid, raw_ps, grab, eff_targets, p["max_concurrent"], now,
+                                                    prov_on, hsum["provider_info"]["reconciled"], hsum["provider_frozen"], manual)
             # 合并活跃热卡与归属本池/池主的在线手工实例（按 host_id 去重），并与已结束手工实例最大结束时刻对齐 colab_sync_stale
             live_hids: set[str] = set()
             live_anon = 0
@@ -2522,7 +2525,11 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
             card.pop("slot_batch", None)
         if not is_own:
             _hide_other_jobs(cards, grab, _actor_name(who) or "", attempts, hide_others=not _can_view_all_jobs(pid, who))
-        manual = manual_sessions(pid, grab, pstat)
+        manual = manual_sessions(pid, grab, pstat, conn=conn, targets=targets, owner=is_own)
+        progress = _grab_progress_view(grab, targets, now, provider_online=summary["provider_online"])
+        if is_own:
+            progress["web_guide"] = _web_guide(conn, pid, pstate, grab, targets, row[3] if row else 0, now,
+                                               summary["provider_online"], pstat["reconciled"], summary["provider_frozen"], manual)
         _manual_capacity(conn, pid, grab, now, row[3] if row else 0, manual)
     sessions = pstat.get("sessions") or []
     prov_on = bool(summary["provider_online"])
@@ -2560,6 +2567,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         "targets": targets,
         "warm_cards": list((grab.get("warm_cards") or {}).values()),
         "manual_sessions": manual,
+        "grab_progress": progress,
         "adoptable_sessions": [s for s in manual if s["source"] == "cli"],
         "grab": {
             "rev": grab["rev"],
