@@ -4,6 +4,13 @@
 module.exports = function register(ctx) {
   const {path, W, ok, t, ta, BAD, tips, clean, has, pgSrc, ovHtml, OV, OVE, OVS, OVU, ADMIN_ME, USER_ME, OWNER_ME, accCtx, PJ, RR, RRE, NOW, H, mkCtx, run, leak, ovCtx, el, drw, clickOn, page, O} = ctx;
 
+  t("overview", "看板重启瞬断仅暂缓连接提示，宽限结束照常显示", () => {
+    const h = {id: "a", label: "a", error: "ssh 失败（退出码 255）", health: {state: "suspect", deploy_grace: true}};
+    ok(!run(O, `alertsOf(${JSON.stringify(h)})`).length);
+    ok(run(O, `hostState(${JSON.stringify(h)}).cls`) === "b-mute");
+    delete h.health.deploy_grace;
+    has(run(O, `alertsOf(${JSON.stringify(h)})[0].msg`), "连不上");
+  });
   t("overview", "主机页：worker 停着（没有 GPU、曲线）、没有状态、连不上各有说明", () => {
     const S = ovCtx(OVS, RR);
     const old = page(S, "#/host/srv-old"); clean(old, "srv-old"); has(old, "数据还不够"); has(page(S, "#/host/srv-c"), "ssh: connect"); has(page(S, "#/host/srv-bad"), "status.json 解析不了");

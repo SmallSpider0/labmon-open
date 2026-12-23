@@ -1418,6 +1418,7 @@ function hostState(h, now) {
     return {code: "down", label: t("common.plat_fault_lbl"), cls: "b-mute", dot: "var(--faint)", detail: t("common.plat_fault_lbl"), tip: platformFaultText(h)};
   }
   if (!isEph && h?.error) {
+    if (h.health?.deploy_grace) return {code: "prep", label: t("common.hst_prep"), cls: "b-mute", dot: "var(--faint)", detail: t("common.hst_prep"), tip: String(h.error)};
     const tip = h.quiet_offline ? `${String(h.error)}\n${t("common.hst_quiet_offline_tip")}` : String(h.error);
     return {code: "down", label: t("common.hst_down"), cls: h.quiet_offline ? "b-mute" : "b-bad", dot: h.quiet_offline ? "var(--faint)" : "var(--bad)", detail: t("common.hst_unreach"), tip};
   }

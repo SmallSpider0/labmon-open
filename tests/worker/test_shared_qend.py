@@ -343,7 +343,7 @@ process.stdout.write(JSON.stringify(why));
                  lease="renew", put={"eta.json": {"jobs": {}}})
         path = self.hosts.home / "hosts" / hid / "events.jsonl"
         with mock.patch.object(O.L, "host_ssh_argv", return_value=["bash", "-c"]), \
-                mock.patch.object(O.L, "ssh_run", side_effect=subprocess.run) as ssh:
+                mock.patch.object(O.L, "ssh_run", side_effect=lambda *a, retry_mux=False, **kw: subprocess.run(*a, **kw)) as ssh:
             for i in range(10):
                 raw, err = O.fetch(h)
                 self.assertIsNone(err)
