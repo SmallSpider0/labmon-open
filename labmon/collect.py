@@ -5435,7 +5435,7 @@ def project_revisions(snap: dict, *, base: dict | None = None, scope: tuple = ()
 
 def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, write_html: bool = True) -> dict:
     """采一次、写快照与页面。out_dir 缺省是看板上这个项目的输出目录（projects.out_dir，看板服务与 labmon collect 写同一处）。
-    write_html：False 时仅原子写 snapshot.json、跳过离线 index.html 渲染（serve.Project.once 按 HTML_WRITE_EVERY_S 节流写入，#526）。
+    write_html：False 时仅原子写 snapshot.json、跳过离线 index.html 渲染（看板由 serve._OfflineHTML 后台导出）。
     备用时（服务租约在别的看板服务手里，#163）报 ConfigError：看板线程与 labmon collect 都经这里。"""
     LS.need("采集")
     out_dir = Path(out_dir or PJ.out_dir(cfg["id"])).expanduser()
