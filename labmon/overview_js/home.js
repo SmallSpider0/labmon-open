@@ -3681,17 +3681,21 @@ function drawTimeline() {
   }
   const marks = [...new Map(D.projects.flatMap(p => p.markers || []).map(m => [m.label + m.ts, m])).values()];
   const hasOmittedCpu = visHs.some(h => h.occ_cpu_omitted) && !TIMELINE_STORE.fullOcc && LIVE;
+  const emptyText = !rows.length
+    ? (!hiddenIdle && hasOmittedCpu
+      ? (TIMELINE_STORE.inFlight.fullDays > 0 ? t("member.home_tl_loading_7d_full") : TIMELINE_STORE.error.full ? t("member.home_tl_err_7d") : t("member.home_tl_empty_48h"))
+      : t("common.tl_empty_window"))
+    : "";
   const more = !rows.length && hiddenIdle
     ? `<div class="empty">${esc(t("member.home_tl_empty_idle_hidden", {n: hiddenIdle}))}<button type="button" class="lnk" data-tlidle>${esc(t("member.home_tl_click_expand"))}</button></div>`
-    : !rows.length && hasOmittedCpu
-    ? `<div class="empty">${esc(TIMELINE_STORE.inFlight.fullDays > 0 ? t("member.home_tl_loading_7d_full") : TIMELINE_STORE.error.full ? t("member.home_tl_err_7d") : t("member.home_tl_empty_48h"))}</div>` : "";
+    : "";
   const orderedUsed = tlLegendOrder([...used]);
   const firstKey = orderedUsed.find(p => p !== "__other__");
   const firstCol = !firstKey ? "var(--faint)"
     : firstKey.startsWith("__person__:") ? personColor(firstKey.slice("__person__:".length)) : color(firstKey);
   const firstSelfKey = orderedUsed.find(p => p !== "__other__" && !p.startsWith("__person__:") && isSelfProject(p));
   const selfCol = firstSelfKey ? color(firstSelfKey) : firstCol;
-  tlShow(box, rows, {markers: marks, sepGap: grp ? 6 : 5, grpBar: grp, lw: grp ? (box.clientWidth < 600 ? 90 : 124) : 0, more,
+  tlShow(box, rows, {markers: marks, sepGap: grp ? 6 : 5, grpBar: grp, lw: grp ? (box.clientWidth < 600 ? 90 : 124) : 0, more, emptyText,
     items: () => [...occItems(firstCol, "", selfCol), occFarLegend(firstCol), occGapLegend(), expiryLegend()]});
   const lg = document.getElementById("tllegend");
   if (lg) {

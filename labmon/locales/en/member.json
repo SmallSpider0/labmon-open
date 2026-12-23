@@ -1749,6 +1749,7 @@
   "page_after_wait": "Wait {list}",
   "page_gap_unknown": "Unrecorded",
   "page_tl_title": "Timeline",
+  "page_tl_empty_none": "No experiment records yet. Drag to pan.",
   "page_tl_leg_run": "Running (filled to now; right edge is ETA)",
   "page_tl_leg_q": "Queued (predicted with shared-host projects)",
   "page_tl_leg_hold": "Paused hold",

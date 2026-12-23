@@ -756,6 +756,7 @@
   "tl_hide_legend": "收起图例",
   "tl_legend": "图例",
   "tl_ops_hint": "拖动平移 · ⌘/Ctrl＋滚轮或双指捏合缩放 · 双击放大，Shift＋双击缩小",
+  "tl_empty_window": "当前窗口暂无记录，可拖动查看其他时段",
   "pcol_tip": "项目主色（与总览一致）",
   "span_to_now": "{t0} → 至今（已跑 {dur}，暂无预计结束）",
   "occ_lbl_run_who": "{p} · 运行中",

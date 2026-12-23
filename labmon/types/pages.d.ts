@@ -53,6 +53,39 @@ declare global {
   }
   let TIMELINE_STORE: TimelineStore;
   let TL_FAR: "agg" | "detail";
+  interface TlClampRangeOpts {
+    minSpan?: number;
+    maxSpan?: number;
+    maxPast?: number;
+    maxFuture?: number;
+  }
+  interface TlClampedRange {
+    t0: number;
+    t1: number;
+    a: number;
+    b: number;
+    span: number;
+  }
+  interface TlPanZoomCtx {
+    id?: string;
+    geom: {L: number; PW: number; W: number};
+    range: {t0: number; t1: number; now?: number};
+    scale?: number;
+  }
+  interface TlPanZoomAdapter {
+    boxSelector?: string;
+    ignoreDown?: string;
+    ignoreDbl?: string;
+    touchVerticalYield?: boolean;
+    resetSwOnDown?: boolean;
+    getCtx: (box: any, target?: any) => TlPanZoomCtx | null;
+    timeAt?: (box: any, ctx: TlPanZoomCtx, clientX: number) => number;
+    onMoveStart?: (ctx: TlPanZoomCtx, box: any) => void;
+    onView: (ctx: TlPanZoomCtx, next: {t0: number; t1: number}, mode: "drag" | "wheel-zoom" | "wheel-pan" | "dblclick") => void;
+    onEnd?: (ctx: TlPanZoomCtx, moved: boolean) => void;
+    onDragChange?: (dr: any) => void;
+    onSwChange?: (sw: boolean) => void;
+  }
   type TimelineTaskState = "done" | "running" | "queued" | "pool_plan" | "failed" | "stopped";
   interface TimelineTask {
     key: string;

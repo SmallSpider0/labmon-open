@@ -756,6 +756,7 @@
   "tl_hide_legend": "Hide legend",
   "tl_legend": "Legend",
   "tl_ops_hint": "Drag to pan · ⌘/Ctrl+scroll or pinch to zoom · Double-click to zoom in, Shift+double-click out",
+  "tl_empty_window": "No records in this window. Drag to pan.",
   "pcol_tip": "Project color (matches Overview)",
   "span_to_now": "{t0} → now (up {dur}, no ETA)",
   "occ_lbl_run_who": "{p} · Running",

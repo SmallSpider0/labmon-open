@@ -2986,6 +2986,67 @@ function registerProjectP22Attribution1625(ctx) {
   });
 }
 
+function registerProjectEmptyTimeline1653(ctx) {
+  const {t, ok, has, clean, pjCtx, mkCtx, pgSrc, PJ, EVN, NOW, H, el, app, run} = ctx;
+  t("project", "#1653 项目页无任务/无历史常驻时间线（24h 空态画布、刻度与 now 红线、可拖动复位及中英零裸中文）", () => {
+    const emptySnap = {...PJ, hosts: [], lanes: [], jobs: [], attempts: [], groups: [], markers: [], alerts: []};
+    const A = pjCtx(emptySnap, {events: {}, occ: {}, colors: {}, person_colors: {}});
+    const L = {};
+    const box = el(A, "tlbox");
+    const origAdd = box.addEventListener;
+    box.addEventListener = (k, fn, o) => { (L[k] ||= []).push(fn); return origAdd?.call(box, k, fn, o); };
+    box.getBoundingClientRect = () => ({left: 0, top: 0, width: box.clientWidth});
+    box.setPointerCapture = () => {};
+    box.releasePointerCapture = () => {};
+    box._tl = 0;
+    const html = app(A);
+    run(A, "drawTimeline()");
+    clean(html, "#1653 空项目页");
+    has(html, 'id="tlbox"', "空项目也必须常驻渲染时间线画布 #tlbox");
+    has(html, 'id="tlbar"', "空项目也必须常驻渲染时间线工具栏 #tlbar");
+    has(html, 'id="tlkey"', "空项目也必须常驻渲染时间线图例 #tlkey");
+    const tl = box.innerHTML;
+    clean(tl, "#1653 空项目时间线");
+    has(tl, 'class="tl-stage"', "空态画布应使用共享 .tl-stage 容器");
+    has(tl, 'class="tl-empty sm mut" data-tl-empty="1"', "空态画布应使用共享 .tl-empty 浮层");
+    has(tl, "暂无实验记录，可拖动查看其他时段", "完全无历史项目应提示暂无实验记录");
+    has(tl, 'stroke="var(--bad)"', "空态画布必须保留 now 红竖线");
+    has(tl, 'class="tl-tick', "空态画布必须保留时间刻度");
+    const hMatch = tl.match(/<svg[^>]*height="([\d.]+)"/);
+    ok(hMatch && Number(hMatch[1]) >= 100, `空态画布不应压成 32px 扁条：height=${hMatch && hMatch[1]}`);
+    const r0 = run(A, "tlRange()");
+    ok(Math.abs((r0.t1 - r0.t0) - 24 * H) < 1 && Math.abs((NOW - r0.t0) / (r0.t1 - r0.t0) - 1 / 3) < 1e-6, `空项目默认窗口应为 24h 且 now 在 1/3：${JSON.stringify(r0)}`);
+    ok(!el(A, "tlbar").innerHTML.includes('data-tz="now"'), "未拖动前不应显示回到现在按钮");
+    // 在空画布上拖拽平移，验证 TL.v 更新与「回到现在」出现并可复位
+    const tgt = {closest: () => null};
+    L.pointerdown[0]({button: 0, pointerType: "mouse", pointerId: 7, clientX: 400, clientY: 50, target: tgt, preventDefault() {}});
+    L.pointermove[0]({pointerId: 7, clientX: 480, clientY: 50, target: tgt});
+    L.pointerup[0]({pointerId: 7});
+    run(A, "drawTimeline()");
+    const r1 = run(A, "tlRange()");
+    ok(r1.t0 < r0.t0 - 1000, `空画布向右拖动应向左平移视口：${r0.t0} -> ${r1.t0}`);
+    has(el(A, "tlbar").innerHTML, 'data-tz="now"', "空画布拖动后应显示回到现在按钮");
+    run(A, 'tlClick({dataset: {tz: "now"}})');
+    ok(run(A, "TL.v === null"), "点击回到现在应清空空画布偏移");
+
+    // 有历史但当前窗口无可见行：提示「当前窗口暂无记录，可拖动查看其他时段」
+    const W = pjCtx({...PJ, jobs: PJ.jobs.filter(j => j.status === "done").map(j => ({...j, start_ts: NOW - 10 * 86400, end_ts: NOW - 10 * 86400 + 3600})), lanes: PJ.lanes.map(l => ({...l, unfinished: 0}))}, EVN);
+    run(W, `TL.v = {a: ${-4 * H}, b: ${4 * H}}; drawTimeline()`);
+    const wt = el(W, "tlbox").innerHTML;
+    clean(wt, "#1653 窗口无可见行");
+    has(wt, 'data-tl-empty="1"', "有历史但当前窗口无行时仍应渲染空态画布");
+    has(wt, "当前窗口暂无记录，可拖动查看其他时段", "窗口无行应区分文案提示当前窗口暂无记录");
+
+    // 英文模式零裸中文、零 NaN/undefined
+    const E = mkCtx(pgSrc, emptySnap, {filename: "page.js", path: "/p/proj-a/", me: {name: "u", role: "user", admin: false, write: false, own: [], lang: "en", resolved_lang: "en"}});
+    run(E, "EV = {events: {}, occ: {}, colors: {}, person_colors: {}}; render();");
+    const eTl = el(E, "tlbox").innerHTML + el(E, "tlbar").innerHTML + el(E, "tlkey").innerHTML;
+    clean(eTl, "#1653 英文空时间线");
+    ok(!/[\u4e00-\u9fff]/.test(eTl.replace(/<[^>]+>/g, "")), `英文空项目时间线不应含裸中文：${eTl}`);
+    has(eTl, "No experiment records yet. Drag to pan.");
+  });
+}
+
 module.exports = function register(ctx) {
   P = undefined;
   registerProjectOverview(ctx);
@@ -3010,4 +3071,5 @@ module.exports = function register(ctx) {
   registerProjectBottleneck920(ctx);
   registerProjectPushBanner1479(ctx);
   registerProjectP22Attribution1625(ctx);
+  registerProjectEmptyTimeline1653(ctx);
 };
