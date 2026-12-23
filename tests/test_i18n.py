@@ -256,33 +256,56 @@ class LanguageAssetsTest(MediumTest):
         token = fixtures.make_token()
         self.enterContext(fixtures.page_assets(root))
 
-        def asset():
-            name, = [n for n in collect.static_assets() if n.startswith("common.")]
+        def asset(prefix):
+            name, = [n for n in collect.static_assets() if n.startswith(prefix)]
             status, headers, raw = fixtures.memory_request("/assets/" + name, token, headers={"Accept-Encoding": "gzip"})
             self.assertEqual(status, 200)
-            return headers["ETag"], headers["X-Labmon-UI-Version"], gzip.decompress(raw).decode()
+            return name, headers["ETag"], headers["X-Labmon-UI-Version"], gzip.decompress(raw).decode()
 
-        old_tag, old_version, old_script = asset()
-        self.assertIn('"username":"Username"', old_script)
-        self.assertIn('"deep_board":"Visual: what you see on the dashboard"', old_script)
-        pages = ("login.html", "overview.html", "page.html")
-        for tpl in pages:
-            self.assertIn(old_script, collect.render_page(tpl, {}))
+        c_name, _, _, c_script = asset("common.")
+        ov_name, old_tag, old_version, old_ov = asset("i18n-overview.")
+        pg_name, _, _, old_pg = asset("i18n-page.")
+        self.assertNotIn('"username":"Username"', c_script)
+        self.assertIn('"username":"Username"', old_ov)
+        self.assertIn('"deep_board":"Visual: what you see on the dashboard"', old_ov)
+        self.assertNotIn('"username":"Username"', old_pg)
+        self.assertNotIn('"deep_board":', old_pg)
+        self.assertIn(old_ov, collect.render_page("overview.html", {}))
+        self.assertIn(old_pg, collect.render_page("page.html", {}))
+        self.assertIn('"username":"Username"', collect.render_page("login.html", {}))
         self.assertTrue(deploy.is_page("labmon/locales/en/auth.json"))
-        path = root / "locales/en/auth.json"
-        words = json.loads(path.read_text(encoding="utf-8"))
-        state.save_json(path, {**words, "username": "Example</script>/*__PY:sample__*/null"})
-        help_path = root / "locales/en/help.json"
         self.assertTrue(deploy.is_page("labmon/locales/en/help.json"))
+
+        auth_path, help_path = root / "locales/en/auth.json", root / "locales/en/help.json"
+        state.save_json(auth_path, {**json.loads(auth_path.read_text(encoding="utf-8")), "username": "Example</script>/*__PY:sample__*/null"})
         state.save_json(help_path, {**json.loads(help_path.read_text(encoding="utf-8")), "deep_board": "Help</script>"})
-        tag, version, script = asset()
-        self.assertIn(r"Help\u003c/script>", script)
-        self.assertNotIn("Help</script>", script)
+        c_name2, _, _, _ = asset("common.")
+        ov_name2, tag, version, ov_script = asset("i18n-overview.")
+        pg_name2, _, _, _ = asset("i18n-page.")
+        self.assertEqual(c_name2, c_name)
+        self.assertEqual(pg_name2, pg_name)
+        self.assertNotEqual(ov_name2, ov_name)
         self.assertNotEqual(tag, old_tag)
         self.assertNotEqual(version, old_version)
-        self.assertIn(r"Example\u003c/script>/*__PY:sample__*/null", script)
-        for tpl in pages:
-            self.assertIn(script, collect.render_page(tpl, {}))
+        self.assertIn(r"Help\u003c/script>", ov_script)
+        self.assertNotIn("Help</script>", ov_script)
+        self.assertIn(r"Example\u003c/script>/*__PY:sample__*/null", ov_script)
+        self.assertIn(ov_script, collect.render_page("overview.html", {}))
+        login_rendered = collect.render_page("login.html", {})
+        self.assertIn(r"Example\u003c/script>/*__PY:sample__*/null", login_rendered)
+        self.assertNotIn("Help\\u003c/script>", login_rendered)
+
+        member_path = root / "locales/en/member.json"
+        m_words = json.loads(member_path.read_text(encoding="utf-8"))
+        m_key = next(iter(m_words))
+        state.save_json(member_path, {**m_words, m_key: "Member</script>"})
+        c_name3, _, _, _ = asset("common.")
+        pg_name3, _, version3, pg_script3 = asset("i18n-page.")
+        self.assertEqual(c_name3, c_name)
+        self.assertNotEqual(pg_name3, pg_name)
+        self.assertNotEqual(version3, version)
+        self.assertIn(r"Member\u003c/script>", pg_script3)
+        self.assertIn(pg_script3, collect.render_page("page.html", {}))
 
 
 class SplitNoticeTest(SmallTest):

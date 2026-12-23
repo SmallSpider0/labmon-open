@@ -117,7 +117,8 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 <script>
 let ME = null;
 let D = /*__DATA__*/null;
-/*__JS:common.js__*/
+/*__I18N:login__*/
+/*__LOGIN_COMMON__*/
 D = D || {empty: false, entry: "lan", entry_name: "", pw_min: 8, lock_min: 15, fails: 5, next: ""};
 const QS = new URLSearchParams(location.search);
 let MODE = QS.get("setup") != null || D.empty ? "setup" : "login";

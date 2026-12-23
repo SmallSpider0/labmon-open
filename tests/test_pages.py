@@ -113,7 +113,7 @@ class PagesTest(LargeTest):
             self.assertNotIn("<i id=x>", h, name)
             self.assertNotIn("<!--<script>", h, name)
             self.assertNotIn("/*__DATA__*/null", h, name)
-            self.assertNotRegex(h, r"/\*__(?:COMMON|JS:[^*]+)__\*/", name)
+            self.assertNotRegex(h, r"/\*__(?:COMMON|LOGIN_COMMON|(?:JS|I18N):[^*]+)__\*/", name)
             self.assertNotRegex(h, r"<script\b[^>]*\bsrc=", name)
         self.assertTrue("<title>题&lt;i id=x&gt;" in self.html["page"], "项目页标题没转义")   # 工作台的 <title> 是固定的，write_page 只换项目页的
 
@@ -121,6 +121,8 @@ class PagesTest(LargeTest):
         """#460：HTTP 模式按相对前缀拆出带哈希静态 JS/CSS 且数据里的占位符不被误替换；file:// 默认模式保持单文件内联。"""
         assets = C.static_assets()
         common_js = next(k for k in assets if k.startswith("common.") and k.endswith(".js"))
+        ov_i18n = next(k for k in assets if k.startswith("i18n-overview.") and k.endswith(".js"))
+        pg_i18n = next(k for k in assets if k.startswith("i18n-page.") and k.endswith(".js"))
         ov_js = next(k for k in assets if k.startswith("overview.") and k.endswith(".js"))
         ov_css = next(k for k in assets if k.startswith("overview.") and k.endswith(".css"))
         pg_js = next(k for k in assets if k.startswith("page.") and k.endswith(".js"))
@@ -129,26 +131,29 @@ class PagesTest(LargeTest):
         ov_ext = C.render_page("overview.html", {**S.overview(), "sentinel": sentinel}, asset_prefix="assets/")
         pg_ext = C.render_page("page.html", {**S.project(), "sentinel": sentinel}, title="项目页", asset_prefix="../../assets/")
         self.assertIn(f'href="assets/{ov_css}"', ov_ext)
+        self.assertIn(f'src="assets/{ov_i18n}"', ov_ext)
         self.assertIn(f'src="assets/{common_js}"', ov_ext)
         self.assertIn(f'src="assets/{ov_js}"', ov_ext)
         self.assertIn(sentinel, ov_ext)
         self.assertIn(f'href="../../assets/{pg_css}"', pg_ext)
+        self.assertIn(f'src="../../assets/{pg_i18n}"', pg_ext)
         self.assertIn(f'src="../../assets/{common_js}"', pg_ext)
         self.assertIn(f'src="../../assets/{pg_js}"', pg_ext)
         self.assertIn(sentinel, pg_ext)
         self.assertLess(len(ov_ext), len(self.html["overview"]) // 3)
         self.assertLess(len(pg_ext), len(self.html["page"]) // 2)
-        # #519：<head> 预加载顺序（CSS + defer JS 均在 </head> 与 application/json DATA 之前）+ 紧凑 JSON
-        for label, html, css_n, js_n in (
-            ("overview", ov_ext, f"assets/{ov_css}", f"assets/{ov_js}"),
-            ("page", pg_ext, f"../../assets/{pg_css}", f"../../assets/{pg_js}"),
+        # #519/#1710：<head> 预加载顺序（CSS + i18n defer + common defer + 页面 defer 均在 </head> 与 application/json DATA 之前）+ 紧凑 JSON
+        for label, html, css_n, i18n_n, js_n in (
+            ("overview", ov_ext, f"assets/{ov_css}", f"assets/{ov_i18n}", f"assets/{ov_js}"),
+            ("page", pg_ext, f"../../assets/{pg_css}", f"../../assets/{pg_i18n}", f"../../assets/{pg_js}"),
         ):
             head_end = html.index("</head>")
             data_pos = html.index('<script id="labmon-data" type="application/json">')
             css_pos = html.index(f'href="{css_n}"')
+            i_pos = html.index(f'src="{i18n_n}" defer')
             c_pos = html.index(f'src="{css_n.rsplit("/", 1)[0]}/{common_js}" defer')
             j_pos = html.index(f'src="{js_n}" defer')
-            self.assertTrue(css_pos < c_pos < j_pos < head_end < data_pos, f"{label} <head> 预加载顺序不对")
+            self.assertTrue(css_pos < i_pos < c_pos < j_pos < head_end < data_pos, f"{label} <head> 预加载顺序不对")
             self.assertIn('JSON.parse(document.getElementById("labmon-data").textContent)', html)
         # #519：HTTP 拆分模式 fill(..., compact=True) 输出紧凑 JSON（无冗余空格）且 login.html 保持内联并复用内存模板缓存
         compact = C.fill("/*__DATA__*/null", "DATA", {"a": 1, "b": ["x", "<tag>"]}, compact=True)

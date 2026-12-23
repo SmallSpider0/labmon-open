@@ -5070,6 +5070,9 @@ def _recent_rate(ss: Sequence[Sequence[float]], t: float, seg: dict | None = Non
 
 
 _JS_SLOT = re.compile(r"/\*__JS:([A-Za-z0-9_./-]+\.js)__\*/")
+_I18N_SLOT = re.compile(r"/\*__I18N:([a-z0-9_-]+)__\*/")
+_LOGIN_COMMON_SLOT = "/*__LOGIN_COMMON__*/"
+_LOGIN_CORE_RE = re.compile(r"/\*__LOGIN_CORE_START__\*/([\s\S]*?)/\*__LOGIN_CORE_END__\*/")
 _PAGE_TEMPLATES = ("overview.html", "page.html")
 _STYLE_SLOT = "<style>/*__CSS__*/</style>"
 _SCRIPT_RE = re.compile(r"<script>([\s\S]*?)</script>")
@@ -5118,14 +5121,36 @@ def _read_pkg_js(rel: str) -> str:
     if not p.is_relative_to(HERE) or not p.is_file():
         raise FileNotFoundError(f"找不到内联脚本：{rel}")
     consts = _py_consts()
-    if rel == "common.js":
-        consts["locales"] = json.dumps(i18n.frontend_bundle(HERE / "locales"), ensure_ascii=False, separators=(",", ":"))
     return _PY_SLOT.sub(lambda m: _script_json(consts[m.group(1)]), p.read_text(encoding="utf-8"))
 
 
-def _inline_js(html: str, read_js: Callable[[str], str] = _read_pkg_js) -> str:
-    """把模板里的 /*__JS:<相对路径>__*/ 替换成包内对应脚本原文（单文件渲染，file:// 打开也可用）。"""
-    return _JS_SLOT.sub(lambda m: read_js(m.group(1)), html)
+def _i18n_script(scope: str) -> str:
+    """生成独立双语词典脚本（按页分域，先于或后于 common.js 执行均可自动合并进唯一 I18N 表）。"""
+    payload = _script_json(json.dumps(i18n.frontend_bundle(HERE / "locales", scope=scope), ensure_ascii=False, separators=(",", ":")))
+    return (
+        "(function(d){var w=window;if(typeof w.registerI18n==='function'){w.registerI18n(d);}"
+        "else{var g=w.__LABMON_I18N__||(w.__LABMON_I18N__={});"
+        "for(var l in d){var b=g[l]||(g[l]={});for(var n in d[l])b[n]=d[l][n];}}})"
+        f"({payload});"
+    )
+
+
+def _login_common_js(common_src: str) -> str:
+    """从唯一 common.js 提取登录页必需的极简运行时（I18N 注册、esc、api/postJSON、mkStore 与双语切换）。"""
+    parts = [m.group(1).strip() for m in _LOGIN_CORE_RE.finditer(common_src)]
+    if not parts:
+        raise ValueError("common.js 缺少登录底座边界标记")
+    return "\n".join(parts)
+
+
+def _inline_js(html: str, read_js: Callable[[str], str] = _read_pkg_js,
+               read_i18n: Callable[[str], str] = _i18n_script) -> str:
+    """把模板里的 /*__JS:...__*/、/*__I18N:...__*/ 与登录极简底座替换成对应脚本原文（单文件渲染，file:// 打开也可用）。"""
+    out = _JS_SLOT.sub(lambda m: read_js(m.group(1)), html)
+    out = _I18N_SLOT.sub(lambda m: read_i18n(m.group(1)), out)
+    if _LOGIN_COMMON_SLOT in out:
+        out = out.replace(_LOGIN_COMMON_SLOT, _login_common_js(read_js("common.js")))
+    return out
 
 
 def _asset_sources() -> list[Path]:
@@ -5161,12 +5186,14 @@ def _compute_ui_version(sources: list[Path] | None = None) -> str:
         h.update(p.read_bytes())
         h.update(b"\0")
     h.update(json.dumps(_py_consts(), sort_keys=True).encode("utf-8"))     # 注入页面的后端常量变了也算前端变了
+    h.update(json.dumps({"scopes": i18n.PAGE_I18N_SCOPES, "login_common": i18n.LOGIN_COMMON_KEYS}, sort_keys=True).encode("utf-8"))
     return h.hexdigest()[:12]
 
 
 def _build_static_assets() -> _AssetBundle:
-    """HTTP 壳、带内容哈希的预压缩资源与离线模板共用同一批脚本和样式。"""
+    """HTTP 壳、带内容哈希的预压缩资源（含独立按页分域 i18n 词典）与离线模板共用同一批脚本和样式。"""
     read_js = functools.cache(_read_pkg_js)
+    read_i18n = functools.cache(_i18n_script)
     inline: dict[str, str] = {}
     assets: dict[str, tuple[bytes, bytes, str]] = {}
     ui_ver = _compute_ui_version()
@@ -5180,10 +5207,11 @@ def _build_static_assets() -> _AssetBundle:
             assets[name] = (raw, gz, ctype)
         return name
 
-    def make_shell(raw_html: str, css_name: str, js_name: str, head_js: str) -> str:
+    def make_shell(raw_html: str, css_name: str, i18n_name: str, js_name: str, head_js: str) -> str:
         head_tags = (
             f'<meta name="labmon-ui-version" content="{ui_ver}">\n'
             f'<link rel="stylesheet" href="{_ASSET_PREFIX_SLOT}{css_name}">\n'
+            f'<script src="{_ASSET_PREFIX_SLOT}{i18n_name}" defer></script>\n'
             f'<script src="{_ASSET_PREFIX_SLOT}{common_name}" defer></script>\n'
             f'<script src="{_ASSET_PREFIX_SLOT}{js_name}" defer></script>'
         )
@@ -5202,13 +5230,15 @@ def _build_static_assets() -> _AssetBundle:
         body = script.group(1)
         parts = [read_js(rel) for rel in _JS_SLOT.findall(body) if rel != "common.js"]
         style = _page_css(tpl)
-        inline[tpl] = _inline_js(raw, read_js).replace(_STYLE_SLOT, f"<style>{style}</style>", 1)
+        inline[tpl] = _inline_js(raw, read_js, read_i18n).replace(_STYLE_SLOT, f"<style>{style}</style>", 1)
         css = put(stem, "css", style, "text/css; charset=utf-8")
+        i18n_name = put(f"i18n-{stem}", "js", read_i18n(stem), "application/javascript; charset=utf-8")
         js = put(stem, "js", "\n".join(parts), "application/javascript; charset=utf-8")
-        shells[tpl] = make_shell(raw, css, js, _JS_SLOT.sub("", body).strip())
+        head_js = _I18N_SLOT.sub("", _JS_SLOT.sub("", body)).strip()
+        shells[tpl] = make_shell(raw, css, i18n_name, js, head_js)
 
-    # 登录前无法访问 /assets/，登录页始终内联。
-    inline["login.html"] = _inline_js((HERE / "login.html").read_text(encoding="utf-8"), read_js)
+    # 登录前无法访问 /assets/，登录页始终内联极简运行时与 login 词典。
+    inline["login.html"] = _inline_js((HERE / "login.html").read_text(encoding="utf-8"), read_js, read_i18n)
     return _AssetBundle(MappingProxyType(assets), MappingProxyType(shells), ui_ver, MappingProxyType(inline))
 
 
