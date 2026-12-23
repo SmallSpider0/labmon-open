@@ -4795,9 +4795,15 @@ window.projectFrame = function projectFrame(msg) {
     const wasInactive = !FRAME_ACTIVE;
     FRAME_ACTIVE = true;
     const langRedrew = flushPendingSync(msg);
-    if (Date.now() - lastPollOk >= 15000) poll();
-    else if (!langRedrew && PENDING) redraw();
-    else if (!langRedrew && (wasInactive || msg.needDraw)) drawTimeline();
+    const shouldPoll = Date.now() - lastPollOk >= 15000;
+    let fullRedrew = langRedrew;
+    if (!fullRedrew && PENDING) {
+      redraw();
+      fullRedrew = !PENDING;
+    }
+    // 激活时独立补画时间线，避免快照补拉走 304 未重画时画面与 suspend 清空后的内部视图错位
+    if (!fullRedrew && (wasInactive || msg.needDraw)) drawTimeline();
+    if (shouldPoll) poll();
     POLL_CTL?.start();
     syncResourcesObserver();
     return true;

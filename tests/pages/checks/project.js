@@ -3987,6 +3987,56 @@ function registerProjectIframeP1C(ctx) {
     ok(run(P, "__fetches") === fAfter, "销毁后不得再发起请求");
   });
 
+  ta("project", "#1689 R1 P2 挂起清拖拽视图后过 20s 激活且快照与事件均返回 304 时仍独立重绘复位时间线", async () => {
+    const snap = clone(J("project_scale_lite.json"));
+    snap.revisions = {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"};
+    let snapCalls = 0, evCalls = 0;
+    const P = mkCtx(pgSrc, snap, {
+      filename: "page.js", embed: true,
+      fetch: u => {
+        const s = String(u);
+        if (s.startsWith("snapshot.json")) { snapCalls++; return Promise.resolve(mkResp(304, null, '"s1"')); }
+        if (s.startsWith("events.json")) {
+          evCalls++;
+          return Promise.resolve(evCalls === 1 ? mkResp(200, {events: {}, occ: {}, colors: {}, person_colors: {}}, '"ev1"') : mkResp(304, null, '"ev1"'));
+        }
+        return new Promise(() => {});
+      },
+    });
+    await new Promise(r => setImmediate(r));
+    run(P, `
+      __dt = 0; __rer = 0;
+      const _origDt = drawTimeline; drawTimeline = () => { __dt++; return _origDt(); };
+      const _origRer = rerender; rerender = () => { __rer++; return _origRer(); };
+      TL.v = {a: -36000, b: 3600}; TL.dx = -48; drawTimeline();
+    `);
+    ok(run(P, 'document.getElementById("tlbar").innerHTML.includes("data-tz=\\"now\\"")'), "拖拽后时间线应显示自定义视图控件");
+    run(P, 'projectFrame({type: "suspend"});');
+    ok(run(P, "TL.v === null && TL.dx === 0"), "挂起后 tlResetView 应清空内部拖拽视图");
+    ok(run(P, 'document.getElementById("tlbar").innerHTML.includes("data-tz=\\"now\\"")'), "挂起态不重绘，DOM 仍保留切走前画面");
+    run(P, '__dt = 0; __rer = 0; lastPollOk = Date.now() - 20000; lastDraw = Date.now(); projectFrame({type: "activate", needDraw: true});');
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    ok(snapCalls === 1 && evCalls === 2, `激活应补拉快照与事件且均回 304：snap=${snapCalls}, ev=${evCalls}`);
+    ok(run(P, "__dt === 1 && __rer === 0"), "快照与事件均 304 时应在激活时独立重绘时间线且不整页重排");
+    ok(!run(P, 'document.getElementById("tlbar").innerHTML.includes("data-tz=\\"now\\"")'), "时间线应已复位并移除自定义视图控件");
+    // 语言同步已整页重绘时，不额外重复调用 drawTimeline
+    run(P, '__dt = 0; __rer = 0; projectFrame({type: "suspend"}); lastPollOk = Date.now() - 20000; lastDraw = Date.now(); projectFrame({type: "activate", lang: {pref: "en", eff: "en"}, needDraw: true});');
+    await new Promise(r => setImmediate(r));
+    ok(run(P, "__rer === 1 && __dt === 1"), "语言变更已触发 render 内重绘时间线时不应再额外重复 drawTimeline");
+    // PENDING 被 editing 拦住未能整页重绘时，仍须独立补画时间线
+    run(P, `
+      TL.v = {a: -36000, b: 3600}; drawTimeline();
+      projectFrame({type: "suspend"});
+      PENDING = true; editing = () => true; __dt = 0; __rer = 0;
+      lastPollOk = Date.now() - 20000; lastDraw = Date.now();
+      projectFrame({type: "activate", needDraw: true});
+    `);
+    await new Promise(r => setImmediate(r));
+    ok(run(P, "PENDING === true && __rer === 0 && __dt === 1"), "PENDING 被编辑态拦住未重排时仍应独立补画时间线");
+    ok(!run(P, 'document.getElementById("tlbar").innerHTML.includes("data-tz=\\"now\\"")'), "编辑态拦截 PENDING 时时间线 DOM 仍应已复位");
+  });
+
   ta("project", "#1687 R2 P2-1 内嵌/多机资源区折叠时激活态时间线可见按需补拉 resources.json，隐藏态不提前拉取", async () => {
     const snap = clone(J("project_scale_lite.json"));
     snap.revisions = {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"};
