@@ -66,6 +66,37 @@ const KEY = PROJ_PREF_ID
   ? "labmon:p:" + encodeURIComponent(PROJ_PREF_ID) + (PROJ_VIEWER ? ":u:" + encodeURIComponent(PROJ_VIEWER) : "") + ":"
   : (PROJ_VIEWER ? "labmon:" + (D && D.title || "") + ":u:" + encodeURIComponent(PROJ_VIEWER) + ":" : LEGACY_KEY);
 const SS = mkProjectStore(KEY, LEGACY_KEY, sessionStorage), LS = mkProjectStore(KEY, LEGACY_KEY, localStorage);
+/* ---------- iframe 统一生命周期资源登记（激活 / 挂起 / 延迟同步 / 销毁清理） ---------- */
+let FRAME_DESTROYED = false;
+let FRAME_AC = typeof AbortController === "function" ? new AbortController() : null;
+const PENDING_SYNC = {lang: null, theme: false};
+const PG_LISTENERS = [];
+const PG_TIMERS = new Set();
+function onPage(target, type, fn, opt) {
+  if (!target?.addEventListener) return;
+  target.addEventListener(type, fn, opt);
+  PG_LISTENERS.push([target, type, fn, opt]);
+}
+function pgTimeout(fn, ms) {
+  if (FRAME_DESTROYED) return 0;
+  let id = 0;
+  id = setTimeout(() => {
+    PG_TIMERS.delete(id);
+    if (!FRAME_DESTROYED) fn();
+  }, ms);
+  PG_TIMERS.add(id);
+  return id;
+}
+function clearPgTimers() {
+  for (const id of PG_TIMERS) clearTimeout(id);
+  PG_TIMERS.clear();
+}
+function disposePageListeners() {
+  while (PG_LISTENERS.length) {
+    const [target, type, fn, opt] = PG_LISTENERS.pop();
+    try { target?.removeEventListener?.(type, fn, opt); } catch (e) {}
+  }
+}
 const f1 = (x, d = 1) => x == null || isNaN(x) ? "—" : Number(x).toFixed(d);
 let NOW = D ? D.generated : 0;
 const avg = a => { const v = (a || []).filter(x => x != null); return v.length ? v.reduce((s, x) => s + x, 0) / v.length : null; };
@@ -158,12 +189,14 @@ function getGroupFinMap(d = D) {
 }
 // 在线轻投影下若时间线查看超出 48h 窗口的历史，按需补拉完整 snapshot.json 并仅合并已完成的非 dep_ref 历史任务（不改动 D.jobs 与 JDET_NET）。
 const TL_HIST_MARGIN_S = 46 * 3600;
+const TL_HIST_RETRY_MS = 30000;
 let TL_FULL_HIST = {
   projectId: D?.id || "",
   loaded: false,
   loading: false,
   forRev: null,
   errRev: null,
+  errAt: 0,
   reqSeq: 0,
   inflightRev: null,
   ver: 0,
@@ -177,6 +210,7 @@ function resetTlFullHist(pid = "") {
   TL_FULL_HIST.loading = false;
   TL_FULL_HIST.forRev = null;
   TL_FULL_HIST.errRev = null;
+  TL_FULL_HIST.errAt = 0;
   TL_FULL_HIST.reqSeq += 1;
   TL_FULL_HIST.inflightRev = null;
   TL_FULL_HIST.ver += 1;
@@ -216,27 +250,33 @@ function tlWantsFullHist(range) {
   const anchor = Number.isFinite(D.generated) ? D.generated : (NOW || Date.now() / 1000);
   return r.t0 < anchor - TL_HIST_MARGIN_S;
 }
-function shouldFetchTlFullHist(range) {
-  if (!tlWantsFullHist(range)) return false;
+function shouldFetchTlFullHist(range, opts = {}) {
+  if (FRAME_DESTROYED || !tlWantsFullHist(range)) return false;
   const curRev = D.revisions?.jobs || "";
   if (TL_FULL_HIST.loaded && (!curRev || TL_FULL_HIST.forRev === curRev)) return false;
   const errKey = curRev || "__norev__";
-  if (TL_FULL_HIST.errRev === errKey) return false;
+  if (TL_FULL_HIST.errRev === errKey) {
+    const backedOff = TL_FULL_HIST.errAt > 0 && (Date.now() - TL_FULL_HIST.errAt >= TL_HIST_RETRY_MS);
+    if (!opts?.retry && !backedOff) return false;
+    TL_FULL_HIST.errRev = null;
+    TL_FULL_HIST.errAt = 0;
+  }
   if (TL_FULL_HIST.loading && TL_FULL_HIST.inflightRev === curRev) return false;
   return true;
 }
-async function loadTlFullHist(range) {
-  if (!shouldFetchTlFullHist(range)) return false;
+async function loadTlFullHist(range, opts = {}) {
+  if (!shouldFetchTlFullHist(range, opts)) return false;
   const projId = D.id, reqRev = D.revisions?.jobs || "";
   const seq = ++TL_FULL_HIST.reqSeq;
   TL_FULL_HIST.loading = true;
   TL_FULL_HIST.inflightRev = reqRev;
   try {
-    const res = await etagFetch("snapshot.json", "snapshot_full.json", undefined, () => seq === TL_FULL_HIST.reqSeq && D?.id === projId);
-    if (res.stale || seq !== TL_FULL_HIST.reqSeq || D?.id !== projId) return false;
+    const res = await etagFetch("snapshot.json", "snapshot_full.json", FRAME_AC ? {signal: FRAME_AC.signal} : undefined, () => !FRAME_DESTROYED && seq === TL_FULL_HIST.reqSeq && D?.id === projId);
+    if (FRAME_DESTROYED || res.stale || seq !== TL_FULL_HIST.reqSeq || D?.id !== projId) return false;
     TL_FULL_HIST.loading = false;
     TL_FULL_HIST.inflightRev = null;
     TL_FULL_HIST.errRev = null;
+    TL_FULL_HIST.errAt = 0;
     if (res.notModified) {
       TL_FULL_HIST.loaded = true;
       TL_FULL_HIST.forRev = reqRev || null;
@@ -245,6 +285,7 @@ async function loadTlFullHist(range) {
     const body = res.body || {};
     if (body.id && body.id !== projId) {
       TL_FULL_HIST.errRev = reqRev || "__norev__";
+      TL_FULL_HIST.errAt = Date.now();
       return false;
     }
     const seen = new Set();
@@ -265,17 +306,18 @@ async function loadTlFullHist(range) {
     else drawTimeline();
     return true;
   } catch (e) {
-    if (seq !== TL_FULL_HIST.reqSeq || D?.id !== projId) return false;
+    if (FRAME_DESTROYED || FRAME_AC?.signal?.aborted || seq !== TL_FULL_HIST.reqSeq || D?.id !== projId) return false;
     TL_FULL_HIST.loading = false;
     TL_FULL_HIST.inflightRev = null;
     TL_FULL_HIST.errRev = reqRev || "__norev__";
+    TL_FULL_HIST.errAt = Date.now();
     if (!TL_FULL_HIST.loaded) etagClear("snapshot_full.json");
     return false;
   }
 }
-function ensureTlFullHist(range) {
-  if (!shouldFetchTlFullHist(range)) return;
-  loadTlFullHist(range);
+function ensureTlFullHist(range, opts = {}) {
+  if (!shouldFetchTlFullHist(range, opts)) return;
+  loadTlFullHist(range, opts);
 }
 let REAL_JOBS = [], REAL_JOBS_D = null, REAL_JOBS_ARR = null, REAL_JOBS_LEN = -1;
 function realJobsOf(d = D) {
@@ -504,6 +546,10 @@ let RES_STATE = {
   err: null,
   errRev: null,
   active: false,
+  tlVisible: false,
+  tlIdle: 0,
+  tlIdleKind: "",
+  tlIdleQueued: false,
   reqSeq: 0,
   inflightRev: null,
   history: null,
@@ -517,12 +563,24 @@ const resHistory = (d = D) => (d?.lite ? (RES_STATE.history || []) : (d?.history
 const resHistoryStep = (d = D) => (d?.lite ? (RES_STATE.history_step ?? d?.history_step ?? 0) : (d?.history_step || 0));
 const resUtilHourly = hid => (D?.lite ? RES_STATE.util_hourly?.[hid] : D?.util_hourly?.[hid]);
 const resCpuHourly = hid => (D?.lite ? RES_STATE.cpu_hourly?.[hid] : D?.cpu_hourly?.[hid]);
+function cancelTlResIdle() {
+  if (RES_STATE.tlIdle) {
+    try {
+      if (RES_STATE.tlIdleKind === "ric" && typeof cancelIdleCallback === "function") cancelIdleCallback(RES_STATE.tlIdle);
+      else clearTimeout(RES_STATE.tlIdle);
+    } catch (e) {}
+  }
+  RES_STATE.tlIdle = 0;
+  RES_STATE.tlIdleKind = "";
+  RES_STATE.tlIdleQueued = false;
+}
 function disconnectResObserver() {
   try { RES_STATE.io?.disconnect?.(); } catch (e) {}
   RES_STATE.io = null;
   RES_STATE.ioEl = null;
 }
 function resetResState(pid = "") {
+  cancelTlResIdle();
   disconnectResObserver();
   RES_STATE.projectId = pid;
   RES_STATE.rev = null;
@@ -532,6 +590,7 @@ function resetResState(pid = "") {
   RES_STATE.err = null;
   RES_STATE.errRev = null;
   RES_STATE.active = false;
+  RES_STATE.tlVisible = false;
   RES_STATE.reqSeq += 1;
   RES_STATE.inflightRev = null;
   RES_STATE.history = null;
@@ -3024,7 +3083,7 @@ function gsqClick(id) {
   d.open = true; SS.set("gdone", true);
   hydrateLazy(d);
   const row = d.querySelector(`[data-gid="${CSS.escape(id)}"]`); if (!row) return false;
-  row.classList.add("hl"); row.scrollIntoView({block: "center"}); setTimeout(() => row.classList.remove("hl"), 2500);
+  row.classList.add("hl"); row.scrollIntoView({block: "center"}); pgTimeout(() => row.classList.remove("hl"), 2500);
   return true;
 }
 function groupRowHtml(g) {
@@ -3056,6 +3115,8 @@ function selectGroupFilter(gid) {
   const cur = LS.get("gfilter", ""), next = cur === gid ? "" : gid;
   LS.set("gfilter", next);
   if (D?.lite && LIVE) {
+    // 切换或取消计划项前先恢复临时放宽前的「未完成」筛选，确保「已完成 → 运行中 → 取消」不丢失原偏好
+    if (GF_AUTO_ALL) { JDET_NET.status = "active"; GF_AUTO_ALL = false; }
     if (next) {
       const g = (D.groups || []).find(x => x.id === next);
       const gOpen = g ? (g.running || 0) + (g.queued || 0) + (g.failed || 0) + (g.unknown || 0) : 1;
@@ -3075,7 +3136,6 @@ function selectGroupFilter(gid) {
       }
       loadJobsPage();
     } else {
-      if (GF_AUTO_ALL) { JDET_NET.status = "active"; GF_AUTO_ALL = false; }
       JDET_NET.group = "";
       JDET_NET.offset = 0;
       JDET_NET.focusNote = "";
@@ -3411,15 +3471,16 @@ function resCardFolded() {
   return D.hosts.filter(h => !h.pool && (!h.returned || retShown(h))).length >= 4;
 }
 function resAreaActive() {
-  if (!LIVE || !D?.lite) return false;
+  if (FRAME_DESTROYED || !LIVE || !D?.lite || !frameVisible()) return false;
   if (KPI_OPEN === "gpu" || KPI_OPEN === "cpu") return true;
+  if (RES_STATE.tlVisible) return true;
   const det = document.querySelector?.("details.res");
   if (det) return !!det.open && RES_STATE.active;
   if (resCardFolded()) return !!SS.get("resOpen", false) && RES_STATE.active;
   return RES_STATE.active;
 }
 function shouldFetchResources(force = false) {
-  if (!LIVE || !D?.lite || !D?.revisions?.resources) return false;
+  if (FRAME_DESTROYED || !LIVE || !D?.lite || !D?.revisions?.resources) return false;
   if (!force && !resAreaActive()) return false;
   if (!force && !RES_STATE.loaded && !D.lite_meta?.history_omitted) return false;
   if (!force && RES_STATE.loaded && (RES_STATE.rev === D.revisions.resources || RES_STATE.fetchedForRev === D.revisions.resources)) return false;
@@ -3435,8 +3496,8 @@ async function loadResources({force = false} = {}) {
   RES_STATE.inflightRev = reqRev;
   if (!RES_STATE.loaded) etagClear("resources.json");
   try {
-    const res = await etagFetch("resources.json", "resources.json", undefined, () => seq === RES_STATE.reqSeq && D?.id === projId);
-    if (res.stale || seq !== RES_STATE.reqSeq || D?.id !== projId) return false;
+    const res = await etagFetch("resources.json", "resources.json", FRAME_AC ? {signal: FRAME_AC.signal} : undefined, () => !FRAME_DESTROYED && seq === RES_STATE.reqSeq && D?.id === projId);
+    if (FRAME_DESTROYED || res.stale || seq !== RES_STATE.reqSeq || D?.id !== projId) return false;
     RES_STATE.loading = false;
     RES_STATE.inflightRev = null;
     RES_STATE.err = null;
@@ -3458,32 +3519,81 @@ async function loadResources({force = false} = {}) {
     RES_STATE.loaded = true;
     rebuildHist(D);
     if (TL.d) PENDING = true;
-    else redraw();
+    else if (RES_STATE.active || KPI_OPEN === "gpu" || KPI_OPEN === "cpu") redraw();
+    else drawTimeline();
     return true;
   } catch (e) {
-    if (seq !== RES_STATE.reqSeq || D?.id !== projId) return false;
+    if (FRAME_DESTROYED || FRAME_AC?.signal?.aborted || seq !== RES_STATE.reqSeq || D?.id !== projId) return false;
     RES_STATE.loading = false;
     RES_STATE.inflightRev = null;
     RES_STATE.err = e?.message || String(e);
     RES_STATE.errRev = reqRev;
     if (!RES_STATE.loaded) etagClear("resources.json");
     if (TL.d) PENDING = true;
-    else redraw();
+    else if (RES_STATE.active || KPI_OPEN === "gpu" || KPI_OPEN === "cpu") redraw();
     return false;
   }
 }
 function maybeLoadResources(opts) {
-  if (!LIVE || !D?.lite) return;
+  if (FRAME_DESTROYED || !LIVE || !D?.lite) return;
   if (shouldFetchResources(!!opts?.force)) loadResources(opts);
 }
+function scheduleTlResLoad() {
+  if (FRAME_DESTROYED || !LIVE || !D?.lite || !D?.revisions?.resources || !frameVisible()) return;
+  if (!D.lite_meta?.history_omitted && !RES_STATE.loaded) return;
+  if (RES_STATE.tlIdleQueued || RES_STATE.loading) return;
+  const run = () => {
+    RES_STATE.tlIdle = 0;
+    RES_STATE.tlIdleKind = "";
+    RES_STATE.tlIdleQueued = false;
+    if (FRAME_DESTROYED || !LIVE || !D?.lite || !frameVisible()) return;
+    RES_STATE.tlVisible = true;
+    maybeLoadResources();
+  };
+  RES_STATE.tlIdleQueued = true;
+  if (typeof requestIdleCallback === "function") {
+    RES_STATE.tlIdleKind = "ric";
+    RES_STATE.tlIdle = requestIdleCallback(run, {timeout: 300});
+  } else {
+    RES_STATE.tlIdleKind = "micro";
+    Promise.resolve().then(run);
+  }
+}
 function syncResourcesObserver() {
-  if (!LIVE || !D?.lite || !D?.revisions?.resources) { disconnectResObserver(); return; }
-  if (resCardFolded() && !SS.get("resOpen", false)) { disconnectResObserver(); return; }
+  if (FRAME_DESTROYED || !LIVE || !D?.lite || !D?.revisions?.resources || !frameVisible()) {
+    disconnectResObserver();
+    cancelTlResIdle();
+    return;
+  }
+  const folded = resCardFolded() && !SS.get("resOpen", false);
+  if (folded) {
+    if (RES_STATE.tlVisible) { disconnectResObserver(); maybeLoadResources(); return; }
+    if (!D.lite_meta?.history_omitted && !RES_STATE.loaded) { disconnectResObserver(); return; }
+    const tlEl = document.getElementById("tlbox");
+    if (!tlEl) { disconnectResObserver(); return; }
+    if (typeof IntersectionObserver !== "function") {
+      // 无 IntersectionObserver 时仅内嵌可见时间线走微任务补拉，避免抢跑独立页 >=4 机折叠测试契约
+      if (EMBED && tlEl.clientWidth > 0) scheduleTlResLoad();
+      return;
+    }
+    if (RES_STATE.io && RES_STATE.ioEl === tlEl) return;
+    disconnectResObserver();
+    RES_STATE.ioEl = tlEl;
+    RES_STATE.io = new IntersectionObserver(entries => {
+      if (!entries.some(x => x.isIntersecting) || FRAME_DESTROYED || !frameVisible()) return;
+      disconnectResObserver();
+      RES_STATE.tlVisible = true;
+      scheduleTlResLoad();
+    });
+    RES_STATE.io.observe(tlEl);
+    return;
+  }
+  cancelTlResIdle();
   if (RES_STATE.active) { disconnectResObserver(); maybeLoadResources(); return; }
   if (!D.lite_meta?.history_omitted && !RES_STATE.loaded) return;
   if (typeof IntersectionObserver !== "function") {
     Promise.resolve().then(() => {
-      if (!LIVE || !D?.lite || RES_STATE.active) return;
+      if (FRAME_DESTROYED || !LIVE || !D?.lite || !frameVisible() || RES_STATE.active) return;
       if (resCardFolded() && !SS.get("resOpen", false)) return;
       RES_STATE.active = true;
       maybeLoadResources();
@@ -3496,7 +3606,7 @@ function syncResourcesObserver() {
   disconnectResObserver();
   RES_STATE.ioEl = el;
   RES_STATE.io = new IntersectionObserver(entries => {
-    if (!entries.some(x => x.isIntersecting)) return;
+    if (!entries.some(x => x.isIntersecting) || FRAME_DESTROYED || !frameVisible()) return;
     disconnectResObserver();
     RES_STATE.active = true;
     maybeLoadResources();
@@ -3827,13 +3937,13 @@ function highlightFocusedJobRow(lane, id) {
   row.classList?.add?.("hl");
   row.scrollIntoView?.({block: "center"});
   const key = `${lane}\0${id}`;
-  setTimeout(() => {
+  pgTimeout(() => {
     if (JDET_NET.focusHlKey === key) JDET_NET.focusHlKey = "";
     row.classList?.remove?.("hl");
   }, 2500);
 }
 async function loadJobsPage({focus = null, allowRelax = false, silent = false, forceRev = null} = {}) {
-  if (!LIVE || !D?.lite) return false;
+  if (FRAME_DESTROYED || !LIVE || !D?.lite) return false;
   const projId = D.id;
   const lane = JDET_NET.lane || "", status = JDET_NET.status || "active", group = JDET_NET.group || "", q = (JDET_NET.q || "").trim();
   const offset = Math.max(0, Number(JDET_NET.offset) || 0), limit = Math.max(1, Math.min(200, Number(JDET_NET.limit) || JDET_PAGE_LIMIT));
@@ -3855,8 +3965,8 @@ async function loadJobsPage({focus = null, allowRelax = false, silent = false, f
   JDET_NET.err = null;
   if (!silent) patchJobDetails();
   try {
-    const res = await etagFetch("jobs.json?" + qs.toString(), "jobs.json", undefined, () => seq === JDET_NET.reqSeq && D?.id === projId);
-    if (res.stale || seq !== JDET_NET.reqSeq || D?.id !== projId) return false;
+    const res = await etagFetch("jobs.json?" + qs.toString(), "jobs.json", FRAME_AC ? {signal: FRAME_AC.signal} : undefined, () => !FRAME_DESTROYED && seq === JDET_NET.reqSeq && D?.id === projId);
+    if (FRAME_DESTROYED || res.stale || seq !== JDET_NET.reqSeq || D?.id !== projId) return false;
     JDET_NET.loading = false;
     JDET_NET.inflightRev = null;
     if (res.notModified) {
@@ -3933,7 +4043,7 @@ async function loadJobsPage({focus = null, allowRelax = false, silent = false, f
     patchJobDetails();
     return true;
   } catch (e) {
-    if (seq !== JDET_NET.reqSeq || D?.id !== projId) return false;
+    if (FRAME_DESTROYED || FRAME_AC?.signal?.aborted || seq !== JDET_NET.reqSeq || D?.id !== projId) return false;
     JDET_NET.loading = false;
     JDET_NET.inflightRev = null;
     JDET_NET.err = e?.message || String(e);
@@ -3988,7 +4098,7 @@ function focusJob(lane, id) {
   const row = document.getElementById("job-" + id);
   if (row) {
     for (let p = row.closest?.("details"); p; p = p.parentElement?.closest?.("details")) p.open = true;
-    row.classList.add("hl"); row.scrollIntoView({block: "center"}); setTimeout(() => row.classList.remove("hl"), 2500);
+    row.classList.add("hl"); row.scrollIntoView({block: "center"}); pgTimeout(() => row.classList.remove("hl"), 2500);
   }
   return true;
 }
@@ -4165,6 +4275,7 @@ function refreshProjectTip() {
   } else if (el?.dataset?.tip != null && el.dataset.tip !== TIPS.txt) hideTip();
 }
 function render() {
+  if (FRAME_DESTROYED) return;
   const app = document.getElementById("app");
   chartIds.clear();
   if (!D) {
@@ -4204,7 +4315,7 @@ function render() {
 
 /* ---------- 交互 ---------- */
 // KPI 抽屉标题栏 ? 口径按钮：支持悬停（tipBind）与点击钉住/再点收起（先于 tipBind 对 button 的 hideTip）
-document.addEventListener("click", e => {
+onPage(document, "click", e => {
   const hbtn = e.target?.closest?.(".kpop-help[data-tip]");
   if (!hbtn) return;
   e.stopImmediatePropagation?.();
@@ -4258,7 +4369,7 @@ function clearStaleFilterMenu() {
   if (!FMENU) return;
   FMENU = null;
   bindFilterMenuViewport(false);
-  if (PENDING) setTimeout(() => { if (PENDING) redraw(); }, 0);
+  if (PENDING) pgTimeout(() => { if (PENDING) redraw(); }, 0);
 }
 function syncFilterMenu(key) {
   if (key === "tlhost") drawTimeline();
@@ -4297,10 +4408,10 @@ function redraw() {
   if (editing("app", "kpi-modal") || FMENU || TL.d) { PENDING = true; return; }
   PENDING = false; rerender(); lastDraw = Date.now();
 }
-document.addEventListener("selectionchange", () => { if (PENDING) redraw(); });
-document.addEventListener("focusout", () => setTimeout(() => { if (PENDING) redraw(); }));
+onPage(document, "selectionchange", () => { if (PENDING) redraw(); });
+onPage(document, "focusout", () => pgTimeout(() => { if (PENDING) redraw(); }));
 let JQ_T = 0;
-document.addEventListener("input", e => {
+onPage(document, "input", e => {
   if (e.target?.dataset?.fmq) { filterMenuSearch(e.target); return; }
   const t = e.target?.closest?.("[data-jq]");
   if (!t) return;
@@ -4314,12 +4425,12 @@ document.addEventListener("input", e => {
     const clr = document.querySelector("[data-jq-clear]");
     if (clr) clr.style.display = t.value ? "" : "none";
     clearTimeout(JQ_NET_T);
-    JQ_NET_T = setTimeout(() => { JQ_NET_T = 0; loadJobsPage(); }, 150);
+    JQ_NET_T = pgTimeout(() => { JQ_NET_T = 0; loadJobsPage(); }, 150);
     return;
   }
   if (!JQ_T) JQ_T = requestAnimationFrame(() => { JQ_T = 0; patchJobDetails(); });     // 敲一个字下一帧就筛（同一帧里连敲的合成一次），不等停手（#650）
 });
-document.addEventListener("change", e => {
+onPage(document, "change", e => {
   const ltAct = e.target?.dataset?.ltAct;
   if (ltAct === "autoscroll" && PG_LT) {
     PG_LT.autoScroll = !!e.target.checked;
@@ -4329,7 +4440,7 @@ document.addEventListener("change", e => {
     }
   }
 });
-document.addEventListener("click", e => {
+onPage(document, "click", e => {
   if (e.target.id === "kpi-modal" || e.target.closest?.("[data-kpi-close]")) { closeKpi(); return; }
   const ltOpen = e.target.closest?.("[data-logtail]");
   if (ltOpen) {
@@ -4347,7 +4458,7 @@ document.addEventListener("click", e => {
       if (ok) {
         cpEl.textContent = t("common.copied");
         flashTip(e, t("member.page_copied_clip"), cpEl);
-        setTimeout(() => { cpEl.textContent = orig; }, 1500);
+        pgTimeout(() => { cpEl.textContent = orig; }, 1500);
       }
     });
     return;
@@ -4443,7 +4554,13 @@ document.addEventListener("click", e => {
     const target = (poolName && [...document.querySelectorAll("#res-sec .hgrp")].find(x => x.dataset.pool === poolName)) || res || document.getElementById("res-sec");
     target?.scrollIntoView?.({behavior: "smooth", block: "start"});
   }
-  else if (t.matches("[data-tl],[data-tz],[data-tlkey]")) tlClick(t);
+  else if (t.matches("[data-tl],[data-tz],[data-tlkey]")) {
+    if ((t.dataset.tl === "7d" || t.dataset.tl === "all") && !TL_FULL_HIST.loading && TL_FULL_HIST.errRev) {
+      TL_FULL_HIST.errRev = null;
+      TL_FULL_HIST.errAt = 0;
+    }
+    tlClick(t);
+  }
   else if (t.dataset.tlall) { LS.set("tlall", !LS.get("tlall", false)); drawTimeline(); }
   else if (t.matches("[data-tldep]")) { LS.set("tldep", !LS.get("tldep", true)); drawTimeline(); }
   else if (t.dataset.tlhf) { LS.set("tlhost", t.dataset.tlhf); drawTimeline(); }
@@ -4476,7 +4593,7 @@ document.addEventListener("click", e => {
     focusJob(j.lane, j.id);
   }
 });
-document.addEventListener("toggle", e => {
+onPage(document, "toggle", e => {
   if (e.target.matches?.("details")) {
     if (e.target.open) {
       const hydrated = hydrateLazy(e.target);
@@ -4489,14 +4606,14 @@ document.addEventListener("toggle", e => {
   }
 }, true);
 // 鼠标悬停任务条高亮它的上下游（depHover）；触屏、触控笔由点击（tapTwice）管，拖动平移时不换
-document.addEventListener("pointerover", e => {
+onPage(document, "pointerover", e => {
   if (e.pointerType !== "mouse" || TL.d?.moved) return;
   const g = e.target.closest?.("#tlbox [data-j]");
   depHover(g ? g.dataset.j : null);
 });
-document.documentElement?.addEventListener?.("mouseleave", () => depHover(null));
-window.addEventListener("blur", () => depHover(null));
-document.addEventListener("keydown", e => {
+onPage(document.documentElement, "mouseleave", () => depHover(null));
+onPage(window, "blur", () => depHover(null));
+onPage(document, "keydown", e => {
   if (KPI_OPEN) {
     if (e.key === "Escape") { closeKpi(); return; }
     if (e.key === "Tab") {
@@ -4518,9 +4635,9 @@ document.addEventListener("keydown", e => {
   if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.("[data-kpi]")) { e.preventDefault(); openKpi(e.target.dataset.kpi, e.target); }
   if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.(".grow[data-gid]")) { e.preventDefault(); selectGroupFilter(e.target.dataset.gid); }
 });
-window.addEventListener("beforeunload", () => { bindKpiViewport(false); bindFilterMenuViewport(false); saveView(); });
-window.addEventListener("pagehide", () => { bindKpiViewport(false); closeFilterMenu(false); themePopClose(false); });
-window.addEventListener("resize", () => { tlResize(); placeKpiModal(); placeOpenFilterMenu(); });     // 窗口宽度变着时时间线每帧跟着画（#650），同步校正 KPI 弹层与筛选浮层位置
+onPage(window, "beforeunload", () => { bindKpiViewport(false); bindFilterMenuViewport(false); saveView(); });
+onPage(window, "pagehide", () => { bindKpiViewport(false); closeFilterMenu(false); themePopClose(false); });
+onPage(window, "resize", () => { tlResize(); placeKpiModal(); placeOpenFilterMenu(); });     // 窗口宽度变着时时间线每帧跟着画（#650），同步校正 KPI 弹层与筛选浮层位置
 function setData(d) {
   const prevId = D?.id || "";
   const switched = !!(d?.id && prevId && d.id !== prevId);
@@ -4541,25 +4658,154 @@ let lastDraw = Date.now(), lastPollOk = Date.now();
 let FRAME_ACTIVE = (() => { try { return !window.frameElement?.hidden; } catch (e) { return true; } })();
 let POLL_CTL = null;
 const frameVisible = () => { try { return FRAME_ACTIVE && !window.frameElement?.hidden; } catch (e) { return FRAME_ACTIVE; } };
-window.setActive = function setActive(on) {
-  const next = !!on;
-  if (FRAME_ACTIVE === next) return;
-  FRAME_ACTIVE = next;
-  if (!next) {
-    tlResetView();                                      // 切离项目页时复位时间线拖拽偏移，切回自动回到现在（#1118）
+function applyPageLang(pref, resolved) {
+  const next = langNormPref(pref);
+  const eff = resolved === "en" || resolved === "zh-CN" ? resolved : langResolved(next);
+  if (typeof ME !== "undefined" && ME && typeof ME === "object") {
+    ME.lang = next;
+    ME.resolved_lang = eff;
+  }
+  langSyncDom();
+  if (typeof themeSyncUi === "function") themeSyncUi();
+  syncPageTitle();
+  if (typeof helpTipClose === "function") helpTipClose();
+  sections.clear();
+  rerender();
+}
+function flushPendingSync(msg = {}) {
+  const langMsg = msg.lang || PENDING_SYNC.lang;
+  const needTheme = !!msg.theme || PENDING_SYNC.theme;
+  PENDING_SYNC.lang = null;
+  PENDING_SYNC.theme = false;
+  let langRedrew = false;
+  if (needTheme && typeof themeSync === "function") {
+    themeSync({force: true, skipFrames: true});
+  }
+  if (langMsg) {
+    const nextPref = langNormPref(langMsg.pref);
+    const nextEff = langMsg.eff === "en" || langMsg.eff === "zh-CN" ? langMsg.eff : langResolved(nextPref);
+    const changed = (typeof ME !== "undefined" && ME && (ME.lang !== nextPref || ME.resolved_lang !== nextEff))
+      || document.documentElement?.getAttribute?.("lang") !== nextEff;
+    if (changed) {
+      applyPageLang(nextPref, nextEff);
+      langRedrew = true;
+    }
+  }
+  return langRedrew;
+}
+function abortInflightReads() {
+  try { FRAME_AC?.abort?.(); } catch (e) {}
+  stopAsyncCollect();
+  SNAP_SEQ += 1; SNAP_APPLIED = SNAP_SEQ;
+  EV_REQ += 1; EV_INFLIGHT = 0; EV_PROM = null;
+  RES_STATE.reqSeq += 1; RES_STATE.loading = false; RES_STATE.inflightRev = null;
+  JDET_NET.reqSeq += 1; JDET_NET.loading = false; JDET_NET.inflightRev = null;
+  TL_FULL_HIST.reqSeq += 1; TL_FULL_HIST.loading = false; TL_FULL_HIST.inflightRev = null;
+}
+function destroyPageFrame(reason = "evict") {
+  if (FRAME_DESTROYED) return null;
+  const saved = reason === "evict" && D ? (saveView(), {scrollY: window.scrollY || 0, tlMode: LS.get("tl", "near")}) : null;
+  FRAME_DESTROYED = true;
+  FRAME_ACTIVE = false;
+  PENDING_SYNC.lang = null;
+  PENDING_SYNC.theme = false;
+  abortInflightReads();
+  POLL_CTL?.dispose?.();
+  POLL_CTL = null;
+  clearPgTimers();
+  clearTimeout(JQ_NET_T); JQ_NET_T = 0;
+  if (JQ_T) { if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(JQ_T); JQ_T = 0; }
+  clearTimeout(NETT);
+  logTailAbort(PG_LT); PG_LT = null;
+  if (KPI_OPEN) closeKpi(); else bindKpiViewport(false);
+  if (FMENU) closeFilterMenu(false); else bindFilterMenuViewport(false);
+  themePopClose(false);
+  if (typeof helpTipClose === "function") helpTipClose();
+  if (typeof uiVerDispose === "function") uiVerDispose();
+  if (typeof tipDispose === "function") tipDispose();
+  if (typeof tlDispose === "function") tlDispose();
+  if (typeof langDispose === "function") langDispose();
+  if (typeof themeDispose === "function") themeDispose();
+  announceBind(null);
+  disposePageListeners();
+  resetResState("");
+  resetJobsNetState("");
+  resetTlFullHist("");
+  PG_DATA_CACHE = null;
+  PG_VP_CACHE = {key: "", rows: new Map()};
+  HIST_MAP.clear();
+  JOBS_BY_LANE.clear();
+  ATT_BY_LANE.clear();
+  EPH_GRP.clear();
+  GROUP_FIN_MAP.clear();
+  REAL_JOBS = []; REAL_JOBS_D = null; REAL_JOBS_ARR = null; REAL_JOBS_LEN = -1;
+  EV = {events: {}, occ: {}, colors: {}, person_colors: {}};
+  sections.clear();
+  for (const k of Object.keys(CH)) delete CH[k];
+  TLH = {};
+  DEPH.id = DEPH.ch = DEPH.pos = DEPH.edges = null;
+  etagClear();
+  SNAP_SIG = "";
+  D = null;
+  return saved;
+}
+window.projectFrameDefer = function projectFrameDefer(kind, payload) {
+  if (!EMBED || frameVisible()) return false;
+  if (kind === "lang" && payload) PENDING_SYNC.lang = {pref: payload.pref, eff: payload.eff};
+  if (kind === "theme") PENDING_SYNC.theme = true;
+  return true;
+};
+window.projectFrame = function projectFrame(msg) {
+  if (!msg || typeof msg !== "object") return undefined;
+  const type = msg.type;
+  if (type === "destroy") return destroyPageFrame(msg.reason || "evict");
+  if (FRAME_DESTROYED) return undefined;
+  if (type === "state") return embedState();
+  if (type === "hideTip") { hideTip(); return true; }
+  if (type === "collect") return collectNow(!!msg.fresh);
+  if (type === "restore") {
+    const sy = Math.max(0, Number(msg.state?.scrollY) || 0);
+    if (sy > 0) { SS.set("scroll", sy); window.scrollTo(0, sy); }
+    return true;
+  }
+  if (type === "sync") {
+    if (!frameVisible()) {
+      if (msg.lang) PENDING_SYNC.lang = {pref: msg.lang.pref, eff: msg.lang.eff};
+      if (msg.theme) PENDING_SYNC.theme = true;
+      return false;
+    }
+    flushPendingSync(msg);
+    return true;
+  }
+  if (type === "suspend") {
+    if (!FRAME_ACTIVE) return true;
+    FRAME_ACTIVE = false;
+    tlResetView();
     stopAsyncCollect();
     disconnectResObserver();
+    cancelTlResIdle();
     POLL_CTL?.stop();
     hideTip();
     if (KPI_OPEN) closeKpi(); else bindKpiViewport(false);
     if (FMENU) closeFilterMenu(false); else bindFilterMenuViewport(false);
     themePopClose(false);
-    return;
+    return true;
   }
-  if (Date.now() - lastPollOk >= 15000) poll();
-  else if (PENDING) redraw();
-  POLL_CTL?.start();
-  syncResourcesObserver();
+  if (type === "activate") {
+    const wasInactive = !FRAME_ACTIVE;
+    FRAME_ACTIVE = true;
+    const langRedrew = flushPendingSync(msg);
+    if (Date.now() - lastPollOk >= 15000) poll();
+    else if (!langRedrew && PENDING) redraw();
+    else if (!langRedrew && (wasInactive || msg.needDraw)) drawTimeline();
+    POLL_CTL?.start();
+    syncResourcesObserver();
+    return true;
+  }
+  return undefined;
+};
+window.setActive = function setActive(on) {
+  window.projectFrame(on ? {type: "activate"} : {type: "suspend"});
 };
 // 不自动重试：首屏同步渲染不等它，后台按当前时间线窗口异步拉取；连不上就先用页面里的快照画，没取到（EVOK 为假）由下一轮定时取数补（#177、#509）
 let SNAP_SEQ = 0, SNAP_APPLIED = 0, SNAP_SIG = "";
@@ -4580,6 +4826,7 @@ function evNeedDays() {
   return 30;
 }
 function loadEvents(days = evNeedDays(), {force = false} = {}) {
+  if (FRAME_DESTROYED) return Promise.resolve(false);
   const reqDays = Math.max(2, Math.min(30, Math.ceil(days || 2)));
   // 合并同窗口（或已覆盖该窗口）的在途请求，避免事件响应慢于 15s 轮询时每轮被作废（#509）
   if (!force && EV_PROM && EV_INFLIGHT >= reqDays) return EV_PROM;
@@ -4589,14 +4836,14 @@ function loadEvents(days = evNeedDays(), {force = false} = {}) {
   const p = (async () => {
     try {
       // 提交资格前置到 etagFetch：旧响应绝不推进 ETag，避免正文被丢弃却卡死在 304
-      const res = await etagFetch(`events.json?days=${reqDays}`, "events.json", undefined, () => seq === EV_REQ);
-      if (res.stale || seq !== EV_REQ) return false;
+      const res = await etagFetch(`events.json?days=${reqDays}`, "events.json", FRAME_AC ? {signal: FRAME_AC.signal} : undefined, () => !FRAME_DESTROYED && seq === EV_REQ);
+      if (FRAME_DESTROYED || res.stale || seq !== EV_REQ) return false;
       if (!res.notModified) EV = res.body;
       EVOK = true;
       EV_DAYS = reqDays;
       return !res.notModified;
     } catch (e) {
-      if (seq === EV_REQ) EVOK = false;
+      if (!FRAME_DESTROYED && !FRAME_AC?.signal?.aborted && seq === EV_REQ) EVOK = false;
       return false; /* 取不到就不标空档原因 */
     } finally {
       if (seq === EV_REQ) { EV_INFLIGHT = 0; EV_PROM = null; }
@@ -4624,7 +4871,7 @@ function ensureEvents() {
 }
 const SNAP_POLL_URL = "snapshot.json?lite=1";
 async function poll(signal) {
-  if (!LIVE) return;
+  if (FRAME_DESTROYED || !LIVE) return;
   if (!frameVisible()) {
     if (signal) lastPollOk = 0;                      // 隐藏期间主动采集完成：切回时立即补拉
     return;
@@ -4634,8 +4881,9 @@ async function poll(signal) {
   const prevJobsRev = D?.revisions?.jobs, prevResRev = D?.revisions?.resources;
   let unchanged = false, bodyChanged = false;
   try {
-    const res = await etagFetch(SNAP_POLL_URL, "snapshot.json", {signal}, () => seq >= SNAP_APPLIED);
-    if (res.stale || seq < SNAP_APPLIED) return;
+    const reqOpt = signal || FRAME_AC?.signal ? {signal: signal || FRAME_AC.signal} : undefined;
+    const res = await etagFetch(SNAP_POLL_URL, "snapshot.json", reqOpt, () => !FRAME_DESTROYED && seq >= SNAP_APPLIED);
+    if (FRAME_DESTROYED || res.stale || seq < SNAP_APPLIED) return;
     SNAP_APPLIED = seq;
     OFFLINE = pollNet(null);
     lastPollOk = Date.now();
@@ -4649,9 +4897,10 @@ async function poll(signal) {
       if (bodyChanged) setData(res.body);
     }
   } catch (e) {
-    if (signal?.aborted || seq < SNAP_APPLIED) return;
+    if (FRAME_DESTROYED || signal?.aborted || FRAME_AC?.signal?.aborted || seq < SNAP_APPLIED) return;
     OFFLINE = pollNet(e, poll);
   }
+  if (FRAME_DESTROYED) return;
   if (NOW !== gen || OFFLINE !== was) tellTop();
   const hasNew = !unchanged && (NOW !== gen || bodyChanged);
   const annChanged = !unchanged && JSON.stringify(D?.announcements ?? null) !== annSnap;
@@ -4689,25 +4938,22 @@ function syncPageTitle() {
   if (typeof document === "undefined") return;
   document.title = (D?.title ? `${D.title} · ` : "") + "labmon";
 }
-function onPageLangChange() {
+function onPageLangChange(pref, eff) {
+  if (FRAME_DESTROYED) return;
+  if (EMBED && !frameVisible()) {
+    PENDING_SYNC.lang = {pref: pref ?? langPref(), eff: eff ?? langResolved()};
+    return;
+  }
   syncPageTitle();
   if (typeof helpTipClose === "function") helpTipClose();
   sections.clear();
   rerender();
 }
 window.langSyncFromParent = (pref, resolved) => {
-  const next = langNormPref(pref);
-  const eff = resolved === "en" || resolved === "zh-CN" ? resolved : langResolved(next);
-  if (typeof ME !== "undefined" && ME && typeof ME === "object") {
-    ME.lang = next;
-    ME.resolved_lang = eff;
-  }
-  langSyncDom();
-  if (typeof themeSyncUi === "function") themeSyncUi();
-  onPageLangChange();
+  window.projectFrame({type: "sync", lang: {pref, eff: resolved}});
 };
-announceBind(() => rerender());
-langBind(() => onPageLangChange());
+announceBind(() => { if (!FRAME_DESTROYED) rerender(); });
+langBind((pref, eff) => onPageLangChange(pref, eff));
 function first() { syncPageTitle(); render(); window.scrollTo(0, SS.get("scroll", 0)); tellTop(); }
 if (LIVE) { first(); POLL_CTL = visPoll(poll, 15000, frameVisible); loadEvents().then(onEventsLoaded); if (D?.lite && SS.get("jobsOpen", false)) loadJobsPage(); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线
-else { first(); setTimeout(() => { saveView(); location.reload(); }, (D?.refresh || 60) * 1000); }
+else { first(); pgTimeout(() => { saveView(); location.reload(); }, (D?.refresh || 60) * 1000); }
