@@ -1609,17 +1609,34 @@ def _pool_member_stats(
     return rows
 
 
-def _pool_timeline(conn, pid, who, now, cards, projection):
-    start = now - 6 * 3600
-    rows = conn.execute(
-        "SELECT host_id,status,start_ts,end_ts,submitted_by,project,job_name,attempt_id,meta_json "
-        "FROM colab_attempts WHERE pool_id=? AND start_ts<=? AND "
-        "(status IN ('running','stopping') OR (status IN ('done','failed') AND end_ts BETWEEN ? AND ?)) "
-        "ORDER BY start_ts,attempt_id", (pid, now, start, now)) if conn is not None else ()
-    return _timeline_view(pid, who, now, start, cards, rows, projection)
+def _timeline_start(now, days):
+    return now - days * 86400
 
 
-def _timeline_view(pid, who, now, start, cards, rows, projection):
+def _pool_timeline(conn, pid, who, now, cards, projection, *, days: int = 1, limit: int = 400):
+    rows = []
+    truncated = False
+    if conn is not None:
+        # 同一条查询读取历史和活动槽，避免尝试恰好结转时漏项。活动槽不占历史名额。
+        base = ("SELECT host_id,status,start_ts,end_ts,submitted_by,project,job_name,attempt_id,meta_json "
+                "FROM colab_attempts WHERE pool_id=:pid AND start_ts<=:now AND host_id<>'' AND ")
+        query = (f"WITH history AS ({base}status IN ('done','failed') AND end_ts>=:start "
+                 "ORDER BY start_ts DESC,attempt_id DESC LIMIT :n) "
+                 f"SELECT * FROM history UNION ALL {base}status IN ('running','stopping') "
+                 "ORDER BY start_ts DESC,attempt_id DESC")
+        remaining = limit
+        for row in conn.execute(query, dict(pid=pid, now=now, start=_timeline_start(now, days), n=limit + 1)):
+            if row[1] in ("done", "failed"):
+                if not remaining:
+                    truncated = True
+                    continue
+                remaining -= 1
+            rows.append(row)
+        rows.reverse()
+    return _timeline_view(pid, who, now, cards, rows, projection, days=days, truncated=truncated)
+
+
+def _timeline_view(pid, who, now, cards, rows, projection, *, days: int = 1, truncated: bool = False):
     """只投影调度器选中的槽位与时段。输出白名单不携带尝试、任务或租约标识。"""
     lanes: dict[str, dict] = {}
     items: list[dict] = []
@@ -1663,7 +1680,7 @@ def _timeline_view(pid, who, now, start, cards, rows, projection):
         row = lane(hid, meta.get("accel"), "running" if kind == "running" else "idle")
         if kind == "running":
             hi = projection.get("ends", {}).get(aid, now)
-        block(row, kind, max(start, lo), hi, owner, project, job, over=meta.get("budget_stopped"))
+        block(row, kind, lo, hi, owner, project, job, over=meta.get("budget_stopped"))
 
     for job in projection.get("queued", ()):
         if job["est_start_ts"] is None:
@@ -1674,7 +1691,8 @@ def _timeline_view(pid, who, now, start, cards, rows, projection):
         block(row, "queued", job["est_start_ts"], job["_slot_end"], job["submitted_by"], job["project"],
               job["job_name"], job.get("est_switch_ts"), job.get("budget_ddl"))
     end = max([now] + [r["card_deadline"] or now for r in lanes.values()] + [r["end_ts"] for r in items])
-    return dict(now=now, win_start=start, win_end=end, lanes=list(lanes.values()), items=items)
+    return dict(now=now, win_start=_timeline_start(now, days), win_end=end, days=days, truncated=truncated,
+                lanes=list(lanes.values()), items=items)
 
 
 def _member_shares(rows: list[dict], pool: Mapping[str, Any]) -> None:
@@ -2266,6 +2284,47 @@ def _overview_pool_fields(p, is_own, raw_ps, hsum) -> dict[str, Any]:
     }
 
 
+def _pool_schedule_preview(conn, p, who, now, grab, ep_by_hid, obs_rates_by_accel, specs, snap_hosts):
+    """总览与单池历史共用同一份排队推演和热卡视图。"""
+    pid = p["pool_id"]
+    is_own = is_owner(pid, who)
+    pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, obs_rates_by_accel)
+    projection: dict = {}
+    waiting, waiting_total, queued_by_user = _pool_waiting_preview(
+        conn, pid, p["label"], grab, viewer=who, pool=p, now=now, online=ep_by_hid, pool_obs=pool_obs, specs=specs, timeline=projection)
+    warm_cards = _pool_warm_cards_preview(
+        conn, pid, grab,
+        now=now,
+        default_timeout_min=p.get("default_timeout_min"),
+        default_max_cu=p.get("default_max_cu"),
+        idle_release_s=p.get("idle_release_s"),
+        ep_by_hid=ep_by_hid, snap_hosts=snap_hosts,
+        pool_obs=pool_obs, spec_rates=specs, is_owner_view=is_own)
+    return waiting, waiting_total, queued_by_user, warm_cards, projection, pool_obs
+
+
+def pool_timeline(pool_id: str, who: Actor, snap: dict, days: int = 1) -> dict:
+    from .. import ephemeral as EP
+    from .. import users as U
+    pid = need_pool_member(pool_id, who)
+    now = U._occ_now(snap) if "generated" in snap else int(util.now() // 10) * 10
+    own = is_owner(pid, who)
+    pool = get_pool(pid, default_if_missing=own, for_viewer=who, t=now)
+    if pool is None:
+        raise ColabPoolError(403, "无权查看此池")
+    hosts = _timeline_hosts(snap)
+    online, rates = _live_budget_rates(now)
+    specs = EP.spec_cu_rates(now)
+    with DB.colab_read_conn() as conn:
+        grab = _norm_colab_grab(_overview_provider_state(conn, pool, own).get("grab"))
+        _, _, _, cards, projection, _ = _pool_schedule_preview(conn, pool, who, now, grab, online, rates, specs, hosts)
+        return _pool_timeline(conn, pid, who, now, cards, projection, days=days, limit=1500)
+
+
+def _timeline_hosts(snap):
+    return {h["id"]: h for h in snap.get("hosts") or () if h.get("id") and h.get("instance_id")}
+
+
 def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dict[str, Any]]:
     """供 users.view 投影到 /overview.json 的 colab_pools 列表（严格仅本人所属池，绝不向非池主泄露订阅与个人明细）。"""
     from .. import ephemeral as EP
@@ -2273,8 +2332,7 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
     # 同一快照跨凭据重建时，排队时长、推演和时间线须共用采集时刻。
     now = U._occ_now(snap) if snap is not None else util.now()
     pools = list_pools_for_user(who, include_ledger=True, t=now)
-    snap_hosts = {h["id"]: h for h in ((snapshot() if snap is None else snap).get("hosts") or ())
-                  if h.get("id") and h.get("instance_id")} if pools else {}
+    snap_hosts = _timeline_hosts(snapshot() if snap is None else snap) if pools else {}
     ep_recs = EP._load_all_cached()
     ep_by_hid, obs_rates_by_accel = _live_budget_rates(now)
     specs = EP.spec_cu_rates(now) if pools else {}
@@ -2289,18 +2347,8 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
             hsum = p.get("host_summary")
             if not isinstance(hsum, Mapping):
                 hsum = pool_host_summary(pid, pstate=raw_ps, t=now, is_viewer_owner=is_own)
-            pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, obs_rates_by_accel)
-            projection: dict = {}
-            waiting, waiting_total, queued_by_user = _pool_waiting_preview(
-                conn, pid, p["label"], grab, viewer=who, pool=p, now=now, online=ep_by_hid, pool_obs=pool_obs, specs=specs, timeline=projection)
-            warm_cards = _pool_warm_cards_preview(
-                conn, pid, grab,
-                now=now,
-                default_timeout_min=p.get("default_timeout_min"),
-                default_max_cu=p.get("default_max_cu"),
-                idle_release_s=p.get("idle_release_s"),
-                ep_by_hid=ep_by_hid, snap_hosts=snap_hosts,
-                pool_obs=pool_obs, spec_rates=specs, is_owner_view=is_own)
+            waiting, waiting_total, queued_by_user, warm_cards, projection, pool_obs = _pool_schedule_preview(
+                conn, p, who, now, grab, ep_by_hid, obs_rates_by_accel, specs, snap_hosts)
             eff_targets = _pool_effective_targets(p, grab)
             grab["next_check_at"] = _visible_next_check(conn, pid, grab, eff_targets, now, p["max_concurrent"], hsum["provider_online"])
             if not is_own:

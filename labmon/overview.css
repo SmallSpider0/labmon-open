@@ -3298,9 +3298,19 @@ body.more-open { overflow: hidden; }
 .colab-cu-est { font-size: 10.5px; margin-left: 2px; }
 .colab-cu-more { padding: 6px 0 2px; text-align: center; }
 .colab-tl-sec { margin-top: 2px; padding: 10px 12px 9px; border: 1px solid var(--line); border-radius: 9px; background: color-mix(in srgb, var(--soft) 55%, var(--card)); min-width: 0; }
-.colab-tl-hd { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
-.colab-tl-scroll { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
-.colab-tl-svg { display: block; width: 100%; height: auto; min-width: 620px; }
+.colab-tl-hd { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; margin-bottom: 6px; }
+.colab-tl-hd-l { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.colab-tl-stwrap { display: inline-flex; align-items: center; gap: 4px; }
+.colab-tl-status { white-space: nowrap; }
+.colab-tl-err { color: var(--bad); }
+.colab-tl-retry { font-size: 11.5px; color: var(--accent); padding: 0; border: 0; background: none; cursor: pointer; text-decoration: underline; }
+.colab-tl-ctrl { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.colab-tl-rng { font-variant-numeric: tabular-nums; }
+.colab-tl-scroll { position: relative; width: 100%; max-width: 100%; overflow: hidden; touch-action: pan-y; cursor: grab; user-select: none; -webkit-user-select: none; }
+.colab-tl-scroll:active { cursor: grabbing; }
+.colab-tl-svg { display: block; width: 100%; height: auto; }
+.colab-tl-empty { position: absolute; top: 18px; bottom: 22px; display: flex; align-items: center; justify-content: center; text-align: center; padding: 0 10px; pointer-events: none; line-height: 1.4; }
+.colab-tl-empty-note { margin-top: 4px; text-align: center; pointer-events: none; }
 .colab-tl-rbg { fill: transparent; }
 .colab-tl-rbg.alt { fill: var(--tl-alt); }
 .colab-tl-row-nm { font-size: 11px; font-weight: 600; fill: var(--fg); }
@@ -3314,6 +3324,7 @@ body.more-open { overflow: hidden; }
 .colab-tl-over-ico { font-size: 10px; font-weight: 700; fill: var(--bad); }
 .colab-tl-now-lbl { font-size: 9.5px; font-weight: 600; fill: var(--bad); pointer-events: none; }
 .colab-tl-leg { margin-top: 6px; gap: 4px 12px; font-size: 11px; }
+.colab-tl-ops { margin-top: 4px; font-size: 10.5px; line-height: 1.35; }
 .colab-ev-lnk { margin-left: 8px; flex: none; }
 .colab-host-det { white-space: nowrap; }
 .colab-prov-diag { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 4px; overflow-wrap: anywhere; }
@@ -3750,7 +3761,9 @@ body.more-open { overflow: hidden; }
   .colab-hist-panel .ph-foot .ph-stat { white-space: normal; overflow: visible; text-overflow: clip; }
   .colab-pool-card .pool-bottom { min-width: 0; max-width: 100%; }
   .colab-tl-sec { padding: 8px 9px 7px; max-width: 100%; }
+  .colab-tl-empty { font-size: 11px; padding: 0 6px; }
   .colab-tl-leg { gap: 3px 9px; font-size: 10.5px; }
+  .colab-tl-ops { font-size: 10px; }
   .colab-gpu-head { gap: 4px 6px; }
   .colab-gpu-name b { min-width: 0; font-size: 13px; }
   .colab-gpu-model { padding-left: 22px; }

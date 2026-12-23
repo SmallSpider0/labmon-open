@@ -157,6 +157,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/account/drive-auth`（本人 Google Drive 首次授权完成态） | 浏览器会话或项目令牌（`("project", U.ACCOUNT)`，`own="self"`，仅主服务可写，备机回 409 `standby`）；严格仅接受 `{"authorized": true\|false}`（拒收任何多余/凭据字段，绝不存储 token），更新 SQLite v11 `account_google.drive_auth_at`（`float \| null` 秒时间戳，随 `GET /api/me` 与页面 `ME` 暴露），返回 `{ok, drive_auth_at}` |
 | `GET /api/colab/invitations`（本人待接受 Colab 池邀请） | `read`，`own="self"`（纳入 `CLI_READS`，`Cache-Control: private, no-store`）；返回 `{invitations: [{invite_id, pool_id, label, invited_at, status: "pending"}]}`，不含池余额、成员、目录或他人邮箱 |
 | `GET /api/colab/pools`、`GET /api/colab/pools/colab:<owner>`、`GET /api/colab/pools/colab:<owner>/ledger`、`GET /api/colab/pools/colab:<owner>/series?range=24h\|7d\|30d`（兼容 `?win=`）（统一 Colab 池列表、详情、按人 CU 拆账与历史趋势） | `read`；`own="colab_pool"`：仅正式池成员可见（待接受邀请人与非成员含非成员管理员一律回 403 防枚举）；`GET /api/colab/pools` 返回 `{pools, invitations}`（两类数据分离，纳入 `serve.CLI_READS`，`private, no-store`，备机回 409 `standby`）；每条池记录透出 `is_owner`/`role`（`"owner"\|"member"`）、`virtual`、`effective_targets`、`host_summary.active_cards_count`、七项 Drive 同步与共享体检字段（`sync_protocol`/`drive_sync_ready`/`drive_scope_level`/`drive_share_ready`/`drive_setup_code`/`drive_checked_at`/`drive_share_protocol`）、`effective_require_drive_sync` 及本人 `my_drive`（在列表与详情处于 `shared` 时附服务端规范 `folder_id`/`webViewLink`/`can_fetch: null`）；池详情对池主返回完整状态（含 `lots`/`subscription`）、其他成员只读共享摘要和本人目录，见 [Drive 分区](#drive-分区)；`/ledger` 返回万分之一 CU 整数守恒估算拆账；`/series` 按本地时间对齐时段，按 10 秒对齐查询截止时间，见[历史与排队](#colab-池历史与排队) |
+| `GET /api/colab/pools/colab:<owner>/timeline?days=<1..60>` | `read`，仅正式池成员。返回单池时间线，见[历史与排队](#colab-池历史与排队) |
 | `GET /api/colab/pools/colab:<owner>/queue?offset=0&limit=50` | `read`，仅正式池成员。返回 `{items,total,offset,limit,has_more}`，见[历史与排队](#colab-池历史与排队) |
 | `GET /api/colab/pools/colab:<owner>/result?project=<id>&job_id=<整数>[&attempt_id=<尝试>]`（Colab 池本人任务交付定位与取回命令） | `read`；校验项目权限（`users.need_project`）、当前正式池成员（`need_pool_member`）与任务提交者为本人，成功响应 `Cache-Control: private, no-store`，返回 `{job_id, attempt_id, pool_id, drive_result}`；任务编号非法回 400，权限不符、已撤权、目录绑定已变更或无可见交付记录按鉴权回 403/404；前端严禁自拼 Drive URL |
 | `GET /api/colab/pools/colab:<owner>/members`（Colab 池成员管理三分区视图） | 浏览器会话（`account`），仅池主或同为本池正式成员且角色与实际作用域均为 `admin` 的管理员可读（`private, no-store`，纳入 `CLI_READS`）；单次快照事务返回 `{active, pending, revocations}`，**仅此管理接口返回其他正式成员的 Google 邮箱**，且不下发其他成员的 Drive 目录链接 |
@@ -331,14 +332,17 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 - `ts[]` 为桶起点（Unix 秒）。`metrics` 下各数组与之对齐，缺测为 `null`。保留 `cu`、`gpu`、`vram_pct` 和 `members[].cu/gpu_h`。CPU 用 `cpu_used/cpu_total`（核）、`cpu_pct`，内存用 `mem_used/mem_total`（GiB）、`mem_pct`。先按实例取桶内均值，再合计用量与容量。内存优先用匿名页，缺失时用工作集。核数上限不全时只给已用核数。
 - `summary.cu/gpu` 给出 `avg/peak/peak_ts`，CU 另有 `total`。`summary.vram/cpu/mem` 给出 `avg_pct/peak_pct/peak_ts`。CPU 的 `peak_abs` 为最大已用核数，另有 `avg_used/peak_used/peak_used_ts/peak_pct_ts/peak_pct_used`。内存的 `peak_abs`、`peak_used` 和 `peak_total` 为利用率峰值桶的已用量与容量。CPU 无百分比时 `peak_ts` 取核数峰值桶。
 
+`GET /api/colab/pools/<pid>/timeline?days=<1..60>` 直接返回下述 `timeline` 对象。省略 `days` 默认 1 天，重复、空值、非整数或超出范围返回 400。与总览共用快照时刻和排队推演，尚无快照时按当前时间向下取整到 10 秒。仅正式池成员可读，备机可答。与 `/series` 一样按查看者和权限隔离 ETag，返回 `Cache-Control: private, no-cache`。匹配 `If-None-Match` 返回 304，失去成员资格后返回 403。
+
 `GET /api/colab/pools/<pid>/queue` 先按全池排位再分页。`offset` 从 0 起，负数按 0 处理。`limit` 默认 50，限制在 1–200，非整数返回 400。`items[]` 与 `waiting[]` 字段和权限一致，`pool_rank` 保留全池序号。`total` 是完整条数，`has_more` 表示是否还有下一页。
 
 `/overview.json` 的 `colab_pools[]` 另有以下摘要。
 
 - `member_stats[]` 保留账号、角色、累计 CU、占卡和排队数，增加 `weight/cu_7d/member_cu_limit`。`due_share` 为权重占比，`actual_share` 为近 7 天池任务 CU 占比。多人池按 CU 除以权重升序给出 `fair_rank`，从 1 起，同分并列。相对权重份额高出或低于 15% 以上时 `fair_state` 分别为 `over` 或 `under`，其余为 `ok`。总用量为零时实际份额为 0，状态为 `ok`。单人池顺位为 `null`，状态为 `ok`。
-- `timeline` 含 `now/win_start/win_end`（Unix 秒）、`lanes[]`、`items[]`。时间线与排队推演以快照 `generated` 为准，起点为此前 6 小时，终点覆盖快照时刻、推演终点和收尾线。空池两个数组均为空。
+- `timeline` 含 `now/win_start/win_end`（Unix 秒）、`days`（回溯天数）、`truncated`（历史是否截断）、`lanes[]`、`items[]`。总览以快照 `generated` 为 `now`，默认回溯 24 小时（`days=1`）。`win_start = now - days × 86400`，`win_end` 覆盖当前时刻、所有时间块和收尾线。空池两个数组均为空，`truncated=false`。
+- 已完成和失败的尝试只要与历史窗相交就保留真实起止时间。总览最多保留最近开始的 400 条，单池接口最多 1500 条，有更早的记录被省略时 `truncated=true`。在跑和停止中的尝试不占历史名额。尝试按开始时间、尝试编号升序排列，再附排队推演。
 - 每行含 `id/host_id/label/accel/state/card_deadline/is_virtual`，状态为 `running/idle/planned`。虚槽的 `host_id` 为空串，未知截止时间为 `null`。拼卡任务共用一行。
-- 时间块含 `id/lane_id/kind/start_ts/end_ts/owner/project/job/accel/est_switch_ts/over_budget/is_mine/redacted`。展示近 6 小时结束的 `done/failed`、在跑的 `running` 和排队前 60 条中已排入槽位的 `queued`。无明确估时时按调度器的占槽终点画块。池主、已加入的管理员和提交者可看明细，其他成员看到的 `project/job` 为空串、`redacted=true`，换卡时刻与预算提示隐藏。
+- 时间块含 `id/lane_id/kind/start_ts/end_ts/owner/project/job/accel/est_switch_ts/over_budget/is_mine/redacted`。展示历史 `done/failed`、在跑或停止中的 `running` 和排队前 60 条中已排入槽位的 `queued`。无明确估时时按调度器的占槽终点画块。池主、已加入的管理员和提交者可看明细，其他成员看到的 `project/job` 为空串、`redacted=true`，换卡时刻与预算提示隐藏。
 
 - **总览 `colab_pools[]` 与 `GET /api/colab/pools/<pool>/host` 权限投影**：
 

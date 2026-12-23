@@ -3044,11 +3044,15 @@ def _shared_colab_preview(d):
             (base["host_id"], "running", NOW - 1200, None, "amy", "proj-a", base["job_name"], "att-4", "{}")]
     rows.extend((hot["host_id"], "running", j["started_at"], None, j["owner"], j["project"], j["job_name"],
                  j["attempt_id"], "{}") for j in hot["slots"])
+    # 保留现有拼卡块编号，补入拖动可见的早期历史。
+    rows.extend([(base["host_id"], "done", NOW - 18 * H, NOW - 15 * H, "amy", "proj-a", "demo_train_old", "att-1", "{}"),
+                 (idle["host_id"], "failed", NOW - 12 * H, NOW - 10 * H, "boss", "proj-b", "demo_fit_old", "att-2", "{}")])
     queued = [dict(w, submitted_by=w["user"], job_name=w["name"], _slot_end=w["est_end_ts"],
                    _slot_deadline=hot["card_deadline"]) for w in pool["waiting"] if w["est_start_ts"]]
     pool["timeline"] = views._timeline_view(pool["pool_id"], Ident(pool["owner"], "user", frozenset({"read"}), "session", "demo"),
-                                           NOW, NOW - 6 * H, pool["warm_cards"], rows,
+                                           NOW, pool["warm_cards"], rows,
                                            dict(ends={"att-4": NOW + 1800, "demo-main": NOW + 1500, "att-demo": NOW + 900}, queued=queued))
+    pool["timeline"]["items"].sort(key=lambda item: item["start_ts"])
 
 
 def overview_colab():
