@@ -206,6 +206,7 @@ _ASSETS_LOCK = threading.Lock()
 _RESP_CACHE_LOCK = threading.Lock()
 _OVERVIEW_CACHE_MAX = 24
 _PROJ_SNAP_CACHE_MAX = 32
+_PROJ_VIEW_CACHE_MAX = 16
 _HTML_CACHE_MAX = 24
 _RECORDS_CACHE_MAX = 24
 _EVENTS_RESP_CACHE_MAX = 32
@@ -220,6 +221,8 @@ _Packed = tuple[bytes | None, bytes | None, str, str | None]
 _OVERVIEW_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 # 项目页标题与打包后的 JSON 同代，拼页时无需再次读盘。
 _PROJ_SNAP_CACHE: OrderedDict[tuple, tuple[tuple, tuple[_Packed, str | None]]] = OrderedDict()
+# 同一查看者的 snapshot / lite / jobs / resources 共享已投影视图，避免跨接口重复计算分区哈希。
+_PROJ_VIEW_CACHE: OrderedDict[tuple, tuple[tuple, dict]] = OrderedDict()
 _HTML_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _RECORDS_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _EVENTS_RESP_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
@@ -538,14 +541,23 @@ def _proj_snap_entry(proj: "Project", viewer: U.Ident, *, kind: str = "snapshot.
         return key, (sig, _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u), query)
 
     def _build(u: U.Ident) -> tuple[_Packed, str | None] | None:
-        snap = proj.snapshot()
-        if not snap:
+        vkey = (str(path), u.name, u.role, u.lang)
+        vver = (file_sig(path), _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u))
+        if vver[0] is None:
             return None
-        try:
-            view = _project_projection(snap, u, proj.id)
-        except ValueError:
-            # 已解析但无法投影的快照同样不可用，绝不将基础数据打包下发。
-            return None
+        view = _ver_cache_get(_PROJ_VIEW_CACHE, vkey, vver)
+        if view is None:
+            snap = proj.snapshot()
+            if not snap:
+                return None
+            try:
+                view = _project_projection(snap, u, proj.id)
+            except ValueError:
+                # 已解析但无法投影的快照同样不可用，绝不将基础数据打包下发。
+                return None
+            vver_after = (file_sig(path), _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u))
+            if vver_after == vver:
+                _ver_cache_put(_PROJ_VIEW_CACHE, vkey, vver, view, _PROJ_VIEW_CACHE_MAX)
         payload = view
         tag = None
         if kind == "lite":
@@ -3847,7 +3859,7 @@ class Handler(BaseHTTPRequestHandler):
             if packed is None:
                 return self._send(503, "{}", "application/json")
             return self._send_packed(packed, "application/json", cache="private, no-cache")
-        who, packed, snap_title = _proj_snap_entry(proj, viewer=who)
+        who, packed, snap_title = _proj_snap_entry(proj, viewer=who, kind="lite")
         if packed is None:
             return self._waiting_page(who)
         title = snap_title or proj.cfg.get("title") or proj.id
@@ -5098,6 +5110,7 @@ class Handler(BaseHTTPRequestHandler):
             _OVERVIEW_CACHE.clear()
             _HTML_CACHE.clear()
             _PROJ_SNAP_CACHE.clear()
+            _PROJ_VIEW_CACHE.clear()
 
     def _api_project_ack_no_work(self, act: str, body: dict, who: U.Ident) -> None:
         LS.need("确认完工提醒")

@@ -70,6 +70,12 @@ class PagesTest(LargeTest):
         for name, fn in {**S.ALL, **S.EXTRA}.items():
             with open(os.path.join(w, name + ".json"), "w", encoding="utf-8") as f:
                 json.dump(fn(), f, ensure_ascii=False)
+        from labmon import serve as SV
+        for name in ("project_scale", "project_legacy_done"):
+            full = json.loads(Path(w, name + ".json").read_text(encoding="utf-8"))
+            C.project_revisions(full)
+            with open(os.path.join(w, name + "_lite.json"), "w", encoding="utf-8") as f:
+                json.dump(SV.project_lite_projection(full), f, ensure_ascii=False)
         r = subprocess.run([NODE, os.path.join(HERE, "pages", "check.js"), w], capture_output=True, text=True, encoding="utf-8", timeout=120)
         if r.returncode != 0:
             raise AssertionError(f"check.js 跑挂了（返回 {r.returncode}）：\n{r.stderr[-3000:]}")

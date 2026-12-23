@@ -499,7 +499,9 @@ def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: s
             ps["project_color"] = colors[pid]
         if "announcements" in snap:
             ps["announcements"] = [{k: v for k, v in r.items() if k != "by"} for r in (snap.get("announcements") or [])]
-        C.write_page("page.html", ps, d / "index.html", title=ps["title"])
+        C.project_revisions(ps)
+        from labmon import serve as SV
+        C.write_page("page.html", SV.project_lite_projection(ps), d / "index.html", title=ps["title"])
         fill(d / "index.html")
         (d / "snapshot.json").write_text(json.dumps(ps, ensure_ascii=False), encoding="utf-8")
         ev_data = ev()
@@ -818,8 +820,59 @@ class Handler(SimpleHTTPRequestHandler):
             self._send_json(200, result, etag_prefix="preview-dkpub" if is_pub else "preview-dktree")
         return True
 
+    def _serve_project_api(self, rel_path: str, query: str) -> bool:
+        import re
+        from labmon import collect as C, serve as SV
+
+        m = re.fullmatch(r"/p/([^/]+)/(snapshot\.json|jobs\.json|resources\.json)", rel_path)
+        if not m:
+            return False
+        pid, name = m.group(1), m.group(2)
+        qs = parse_qs(query, keep_blank_values=True)
+        if name == "snapshot.json" and qs.get("lite") != ["1"]:
+            return False
+        fp = Path(self.translate_path(f"{self.prefix}/p/{pid}/snapshot.json"))
+        if not fp.is_file():
+            self._send_json(503, {})
+            return True
+        full = json.loads(fp.read_text(encoding="utf-8"))
+        if not full.get("revisions") or not full.get("content_rev"):
+            C.project_revisions(full)
+        if name == "snapshot.json":
+            self._send_json(200, SV.project_lite_projection(full), etag_prefix=f"preview-plite-{pid}")
+            return True
+        if name == "resources.json":
+            payload = {"id": full.get("id") or pid, "generated": full.get("generated"), "content_rev": full["content_rev"], **SV._project_resources(full)}
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            etag = f'W/"preview-pres-{pid}-{full["revisions"]["resources"]}"'
+            inm = (self.headers.get("If-None-Match") or "").strip()
+            if inm and (inm == "*" or any(part.strip().removeprefix("W/") == etag.removeprefix("W/") for part in inm.split(","))):
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return True
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "private, no-cache")
+            self.send_header("ETag", etag)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        try:
+            pq = SV._project_jobs_query(qs)
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return True
+        payload = {"id": full.get("id") or pid, "generated": full.get("generated"), "content_rev": full["content_rev"], **SV._project_jobs(full, pq)}
+        self._send_json(200, payload, etag_prefix=f"preview-pjobs-{pid}")
+        return True
+
     def do_GET(self):
         u = urlsplit(self.path)
+        rel_p = u.path[len(self.prefix):] if self.prefix and u.path.startswith(self.prefix + "/") else (u.path if not self.prefix else "")
+        if rel_p.startswith("/p/") and self._serve_project_api(rel_p, u.query):
+            return
         if self.prefix and u.path.startswith(self.prefix + "/api/disk/"):
             if self._serve_disk_api(u.path[len(self.prefix):], u.query):
                 return

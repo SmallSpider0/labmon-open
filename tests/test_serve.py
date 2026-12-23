@@ -6799,7 +6799,7 @@ class ServeMemCache530Test(MediumTest):
                 threading.Thread(target=srv_pub.serve_forever, daemon=True).start()
 
                 all_caches = (
-                    SV._OVERVIEW_CACHE, SV._PROJ_SNAP_CACHE, SV._HTML_CACHE, SV._RECORDS_CACHE,
+                    SV._OVERVIEW_CACHE, SV._PROJ_SNAP_CACHE, SV._PROJ_VIEW_CACHE, SV._HTML_CACHE, SV._RECORDS_CACHE,
                     SV._EVENTS_RESP_CACHE, SV._HOST_SERIES_CACHE, SV._OVERVIEW_OCC_CACHE, SV._DISK_DETAIL_CACHE,
                 )
                 try:
@@ -6864,7 +6864,8 @@ class ServeMemCache530Test(MediumTest):
 
         with SV._RESP_CACHE_LOCK:
             self.assertEqual(len(SV._OVERVIEW_CACHE), 1)
-            self.assertEqual(len(SV._PROJ_SNAP_CACHE), 1)
+            self.assertEqual(len(SV._PROJ_SNAP_CACHE), 2)   # lite (/p/pa/) + full (snapshot.json)
+            self.assertEqual(len(SV._PROJ_VIEW_CACHE), 1)
             self.assertEqual(len(SV._HTML_CACHE), 2)   # overview + page
             self.assertEqual(len(SV._RECORDS_CACHE), 1)
             self.assertEqual(len(SV._EVENTS_RESP_CACHE), 1)
