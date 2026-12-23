@@ -518,6 +518,13 @@ def _filter_pool_entries(allowed: set[str], snap: dict[str, Any], out: dict[str,
             continue
         kept_hosts.append(dict(h))
     out["hosts"] = kept_hosts
+    if hidden_hids:
+        for key in ("history", "quiet"):
+            if isinstance(snap.get(key), list):
+                out[key] = [row for row in snap[key] if row.get("host") not in hidden_hids]
+        for key in ("util_hourly", "cpu_hourly"):
+            if isinstance(snap.get(key), dict):
+                out[key] = {h: rows for h, rows in snap[key].items() if h not in hidden_hids}
 
     # 2. 过滤 lanes & jobs
     kept_lanes: list[dict[str, Any]] = []
@@ -736,6 +743,9 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
         return snap
     allowed = user_pool_ids(viewer)
     out = dict(snap)
+    # 基础版本可能包含不可见的任务。页面在本地化和公告投影后再合成，其他读取方不透传。
+    out.pop("content_rev", None)
+    out.pop("revisions", None)
 
     hidden_hids, hidden_lids = _filter_pool_entries(allowed, snap, out)
     proj_id = snap.get("id") or snap.get("project")

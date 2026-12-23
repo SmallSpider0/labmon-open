@@ -467,6 +467,12 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 - **前端版本指纹与安全自动刷新**：服务端按全部前端静态资源与页面模板内容计算 12 位短哈希（`collect.ui_version()`，随 `collect.asset_sig()` 与静态资源/HTML 壳同一缓存同步更新，纯后端改动不变），在所有已登录响应（含 `304 Not Modified`）统一附带 `X-Labmon-UI-Version`（未登录请求不发送），并在 `/` 与 `/p/<id>/` 的 HTTP HTML 壳中写入 `<meta name="labmon-ui-version">` 锁定首屏基准。工作台、项目页与单机视图经 `common.js` 共享同一套逻辑：轮询发现响应头版本变化时，页面空闲（无打开弹窗/抽屉、焦点不在输入控件、无拖动、无待提交防抖写入与在途写请求）直接经带 `_ui` 缓存破坏参数的 `location.replace()` 绕缓存刷新（服务端对带 `_ui` 的 `/` 与 `/p/<id>/` 请求跳过 `304` 并下发 `Cache-Control: no-store`，加载后由 `uiReloadCleanUrl()` 静默清理地址栏中的 `_ui` 参数）；用户正在操作时不打断，顶部浮出温和提示条并在关闭弹窗、失焦或写入结束后自动刷新（若后续轮询回到当前版本则自动清除待刷新状态与提示条）；通过 `sessionStorage` 记录目标版本防止缓存异常引起刷新死循环，并在 `pageshow`（`event.persisted`）bfcache 恢复时通过轻量 `HEAD /api/me` 核对版本。
 - **敏感接口严格不缓存**：`/login`、`/api/login|setup|logout|password|tokens/add|users/*`、`/api/me`、`/api/admin/backup` 等敏感与写接口及非 200 响应一律保持 `Cache-Control: no-store`。
 
+### 项目页与项目快照
+
+`GET /p/<id>/`、`/p/<id>/index.html` 与 `/p/<id>/snapshot.json` 共用当前查看者的完整项目视图。项目主人和管理员可读，无主项目限管理员。Colab 池详情按实时成员资格裁剪，管理员也受此限制。快照缺失或无法解析时返回 503，页面只带当前账号信息和自动刷新提示，JSON 返回 `{}`。在线请求不读取离线 `out/index.html`，`labmon render` 仍可生成供 `file://` 打开的单文件。
+
+`generated` 仍随采集更新。新增 `content_rev` 和 [`revisions` 分区版本](schema.md#项目内容版本)，只在同一项目和查看者下比较。权限、池成员或可见公告变化时，即使尚未再次采集，在线 `content_rev` 也会更新。HTTP 条件请求仍用完整响应的 ETag。
+
 ## GPU 用量字段
 
 - `/overview.json` 的 `hosts[].status.info.gpus[]` 和 `/p/<id>/snapshot.json` 的 `hosts[].gpus[]` 共用 [逐卡归属字段](schema.md#工作台的全局快照与接口)。普通成员和池成员可读获准主机的归属、物理差额与暂停状态。总览中的他人任务保留匿名卡位，普通成员的项目快照只展示能核实属于本项目的 GPU 进程详情（`pid` 为 `null` 时页面显示「未核实归属进程」）。前端显存条统一消费 `unacct_kind` 区分外部占卡、仅整卡显存、进程不可见与查询失败。

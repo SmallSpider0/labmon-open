@@ -915,13 +915,16 @@ class PoolFlow(MediumTest):
         snap = dict(id=self.proj, jobs=jobs, lanes=lanes, hosts=[], generated=self.now)
         out.mkdir(parents=True, exist_ok=True)
         (out / "snapshot.json").write_text(json.dumps(snap), encoding="utf-8")
-        proj = SimpleNamespace(out=out)
+        proj = serve.Project(self.proj)
         def read(who):
             return serve._packed_raw(serve._proj_snap_entry(proj, who)[1])
         for first, second in ((admin, self.member), (self.member, admin)):
             serve._PROJ_SNAP_CACHE.clear()
-            for who in (first, second, self.other):
+            for who in (first, second):
                 self.assertEqual(b"private-folder" in read(who), who == self.member)
+            with self.assertRaises(U.Denied):
+                read(self.other)
+            self.assertNotIn("private-folder", json.dumps(serve._project_projection(snap, self.other, self.proj)))
         self.assertNotIn("private-folder", json.dumps(snap))
         self.transaction(lambda conn, g, c: conn.execute("UPDATE colab_drive_shares SET generation=generation+1"))
         self.assertNotIn(b"private-folder", read(self.member))

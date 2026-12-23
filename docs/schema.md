@@ -5,6 +5,8 @@
 ```jsonc
 {
   "schema": 2, "id": "demo-paper", "title": "示例论文课题", "generated": 1793776260.1,
+  "content_rev": "2bcb35be22be17aa",
+  "revisions": {"summary": "fbde40427a2d836c", "jobs": "87066b12d5acc30e", "timeline": "59d23768e9a2e172", "resources": "76e434616f98cf5a"},
   "project_color": "#7F77DD",                  // 可选：项目全站主色（优先 monitor.toml 顶层 color，否则取工作台 24 色纯彩分配；禁止低饱和中性灰；单组未显式配色时沿用）
   "refresh": 60, "interval": 120,
   "all_done_ts": 1793970791.0,                 // 各车道完成时间最大值（排不上、未知时长或临时主机准备中时为 null）；仅项目快照有
@@ -132,7 +134,20 @@
 }
 ```
 
-项目页的 `/p/<id>/events.json` 提供时间线的主机事件、同机他人占用（经 `users.clean_occ` 脱敏）与配色。
+### 项目内容版本
+
+`generated` 仍是采集时间，供新鲜度、过期告警、归档校验和 `wait` 使用。`content_rev` 和 `revisions` 的值为 16 位十六进制内容摘要，只比较相等性。连续采集只推进心跳时，版本保持不变。当前 `spans` 末段的延伸、从未运行时随采集推进的空闲起点也按心跳处理。
+
+| 分区 | 影响版本的内容 |
+|---|---|
+| `jobs` | 任务、车道和计划项 |
+| `summary` | 任务版本、项目和主机状态、告警、用量等其余展示字段 |
+| `timeline` | 任务版本、历史尝试、里程碑、采集中断和快照内事件 |
+| `resources` | `history`、`history_step`、`util_hourly`、`cpu_hourly` |
+
+磁盘快照与离线单文件保存基础版本。在线页只对[当前查看者可见的内容](api.md#项目页与项目快照)计算分区版本，`content_rev` 还包含查看者权限、项目归属、池成员和共享授权代次、当前公告。旧快照缺少版本时在线读取会补算，磁盘文件保持原样。
+
+项目页的 `/p/<id>/events.json` 提供时间线的主机事件、同机他人占用（经 `users.clean_occ` 脱敏）与配色，独立更新。
 
 ## 工作台的全局快照与接口
 
