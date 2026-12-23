@@ -1032,6 +1032,29 @@ def _last(out: str) -> str:
     return (out.strip().splitlines() or [""])[-1][:160]
 
 
+def _remove_regs(regs: list[dict], who: Ident | None, expect_project: str | None) -> tuple[list[dict], list[str], list[str]]:
+    groups: dict[tuple[str, str | None], list[tuple[str, str]]] = {}
+    for r in regs:
+        groups.setdefault((r["host"], r.get("home")), []).append((r["root"], r["jobs"]))
+    done, bad, skip = [], [], []
+    for (hid, home), queues in groups.items():
+        names = [f"{hid} {root.rstrip('/')}/{jobs}" for root, jobs in queues]
+        try:
+            results = W.rm_many(hid, queues, home=home, who=who, expect_project=expect_project)
+        except W.NoWorkerTarget as e:
+            skip.extend(f"{name}（{e}）" for name in names)
+            continue
+        except ConfigError as e:
+            bad.extend(f"{name}：{e}" for name in names)
+            continue
+        for (root, jobs), name, (rc, out) in zip(queues, names, results, strict=True):
+            if rc == 0:
+                done.append({"host": hid, "root": root, "jobs": jobs})
+            else:
+                bad.append(f"{name}：{_last(out) or '退出码 %d' % rc}")
+    return done, bad, skip
+
+
 def archive(pid: str, psnap: dict | None, glob: dict | None, interval: float = 60, by: str = "用命令行", check_owner: _Check | None = None, own: bool = False,
             who: Actor | None = None) -> str:
     """归档一个项目（见模块说明）。移除登记、撤按主机的指令有一处失败就停在那里：不撤调度、不记归档，报回已移除的与失败的（worker rm 重做无害，再来一次接着做）；
@@ -1059,19 +1082,7 @@ def archive(pid: str, psnap: dict | None, glob: dict | None, interval: float = 6
         left = [f"{h} 上的{'暂停' if k == 'pause' else '优先'}" for h, k, _ in hovr if (h, k) not in ovr]
         if (regs or ovr) and not L.check(force=True)["ok"]:
             raise ConfigError("本机不在内网：移除登记要连服务器，回到内网再归档")
-        done, bad, skip = [], [], []
-        for r in regs:
-            name = f"{r['host']} {r['root'].rstrip('/')}/{r['jobs']}"
-            try:
-                rc, out = W.run_out("rm", r["host"], [r["root"], r["jobs"]], home=r.get("home"), who=cast("Ident | None", who),
-                                    **({"expect_project": pid} if own else {}))
-            except ConfigError as e:
-                skip.append(f"{name}（{e}）")
-                continue
-            if rc == 0:
-                done.append({k: r[k] for k in ("host", "root", "jobs")})
-            else:
-                bad.append(f"{name}：{_last(out) or '退出码 %d' % rc}")
+        done, bad, skip = _remove_regs(regs, cast("Ident | None", who), pid if own or pause_ok is not None else None)
         for hid, kind in ovr:
             try:
                 rs = W.override_each("rm", kind, pid, [hid], expect_by=mine if kind == "pause" else None)

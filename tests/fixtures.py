@@ -566,7 +566,7 @@ def memory_get(path, token):
     return memory_request(path, token)
 
 
-def memory_request(path, token, *, body=None, etag=None, headers=None, entry="lan"):
+def memory_request(path, token, *, body=None, etag=None, headers=None, entry="lan", board=None):
     """内存流走真实 GET / POST 路由与响应头，不监听端口。"""
     import io
     from http.client import HTTPMessage, parse_headers
@@ -574,7 +574,7 @@ def memory_request(path, token, *, body=None, etag=None, headers=None, entry="la
     from types import SimpleNamespace
     from labmon import serve
     req = object.__new__(serve.Handler)
-    board = SimpleNamespace(shutdown_ev=Event(), min_client_commit=None, ephemeral_urls=[], secure=False)
+    board = board or SimpleNamespace(shutdown_ev=Event(), min_client_commit=None, ephemeral_urls=[], secure=False)
     req.server = SimpleNamespace(entry=entry, dport=80, hosts={("localhost", 80)}, board=board)
     req.client_address = ("127.0.0.1", 0)
     req.command, req.path, req.request_version = "GET" if body is None else "POST", path, "HTTP/1.1"
@@ -595,8 +595,9 @@ def memory_request(path, token, *, body=None, etag=None, headers=None, entry="la
         req.rfile = io.BytesIO(data)
         req.headers["Content-Type"] = "application/json"
         req.headers["Content-Length"] = str(len(data))
-        wake = Event()
-        board.overview = SimpleNamespace(wake=wake, wake_dirty=wake.set)
+        if not hasattr(board, "overview"):
+            wake = Event()
+            board.overview = SimpleNamespace(wake=wake, wake_dirty=wake.set)
         req.do_POST()
     req.wfile.seek(0)
     code = int(req.wfile.readline().split()[1])

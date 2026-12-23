@@ -300,12 +300,13 @@ function pollNet(e, again) {
 }
 // 条件轮询（ETag / 304，#460）：请求带 If-None-Match 让浏览器透传 304，未变化时跳过 JSON.parse 与重绘；立即采集完成也走同一条条件请求
 const ETAGS = {};
-async function etagFetch(url, key = url, how) {
+async function etagFetch(url, key = url, how, shouldApply) {
   const headers = ETAGS[key] ? {"If-None-Match": ETAGS[key]} : undefined;
   const r = await api(url, headers ? {cache: "no-cache", headers} : {cache: "no-cache"}, how);
   if (r.status === 304) return {notModified: true, ok: true, status: 304, r};
   if (!r.ok) throw new Error("HTTP " + r.status);
   const body = await r.json();
+  if (shouldApply && !shouldApply()) return {notModified: false, stale: true, ok: true, status: r.status, body, r};
   const tag = r.headers?.get?.("etag");
   if (tag) ETAGS[key] = tag;
   else delete ETAGS[key];

@@ -1283,10 +1283,16 @@ function syncAvatarFromSnap() {
     if (ACC.me) ACC.me = {...ACC.me, avatar_v: nextV};
   }
 }
-let overviewReads = 0, grabPollPending = false;
+let overviewReads = 0, overviewSeq = 0, overviewApplied = 0, grabPollPending = false;
+// 乐观更新后抬高水位并清 ETag，防在途旧 poll 回包把刚移出的项目刷回
+function invalidateOverviewPoll() {
+  overviewSeq = overviewApplied = Math.max(overviewSeq, overviewApplied) + 1;
+  etagClear("overview.json");
+}
 async function poll(signal, grabOnly = false) {
   if (TL.d && !signal) return;                            // 拖动期间跳过定时刷新，立即采集仍取回新数据
-  const gen = D.generated, was = OFFLINE, me = ME, archived = JSON.stringify(D.archived);
+  const seq = ++overviewSeq;
+  const gen = D.generated, was = OFFLINE, me = ME, archived = JSON.stringify(D.archived), projects = JSON.stringify(D.projects);
   const myColab = JSON.stringify(D.my_colab ?? null), colabPools = JSON.stringify(D.colab_pools ?? null), avatars = JSON.stringify(D.avatars ?? null);
   const colabInvCnt = typeof D.colab_invitation_count === "number" ? D.colab_invitation_count : null;
   const repSum = JSON.stringify(D.reports_summary ?? null);
@@ -1301,7 +1307,9 @@ async function poll(signal, grabOnly = false) {
   }
   overviewReads++;
   try {
-    const res = await etagFetch("overview.json", "overview.json", {signal});
+    const res = await etagFetch("overview.json", "overview.json", {signal}, () => seq >= overviewApplied);
+    if (res.stale || seq < overviewApplied) return;
+    overviewApplied = seq;
     OFFLINE = pollNet(null);
     if (res.notModified) {
       unchanged = true;
@@ -1327,7 +1335,7 @@ async function poll(signal, grabOnly = false) {
       syncAvatarFromSnap();
       if (FKEEP) { if (D.generated < FKEEP.t) D.fleet = FKEEP.fleet; else FKEEP = null; }
     }
-  } catch (e) { if (signal?.aborted) return; OFFLINE = pollNet(e, poll); }
+  } catch (e) { if (signal?.aborted || seq < overviewApplied) return; OFFLINE = pollNet(e, poll); }
   finally {
     deadline?.clear();
     overviewReads--;
@@ -1348,7 +1356,7 @@ async function poll(signal, grabOnly = false) {
   if (typeof colabSyncInvitationsFromSnap === "function") colabSyncInvitationsFromSnap(colabInvCnt);
   const annChanged = JSON.stringify([D.announcements ?? null, D.announcements_all ?? null]) !== annSnap;
   const occMetaChanged = JSON.stringify(D.occ_meta ?? null) !== occMetaSnap;
-  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.colab_pools ?? null) !== colabPools || invChanged || JSON.stringify(D.avatars ?? null) !== avatars || JSON.stringify(D.reports_summary ?? null) !== repSum || annChanged || occMetaChanged || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
+  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.projects) !== projects || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.colab_pools ?? null) !== colabPools || invChanged || JSON.stringify(D.avatars ?? null) !== avatars || JSON.stringify(D.reports_summary ?? null) !== repSum || annChanged || occMetaChanged || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
 }
 async function ackNoWorkClick(btn) {
   const pid = btn?.dataset?.pid || "", key = btn?.dataset?.key || "";

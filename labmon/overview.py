@@ -1594,6 +1594,13 @@ def _gather_hosts(hcfg: dict, put: _Put, use_ssh: bool, old: dict, t: float) -> 
     return by, by_other_agent, lan, got
 
 
+def project_rows(projects: list[dict], totals: dict) -> list[dict]:
+    """全量采集和恢复后即时补入的项目共用快照字段与累计用量口径。"""
+    return [{**{k: v for k, v in p.items() if k != "running"},
+             "totals": DB.clone_project_totals(totals.get(p["id"])) or DB.empty_project_totals()}
+            for p in projects]
+
+
 def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_html: bool = True) -> dict | None:
     """工作台的一轮采集：各台并行 fetch（本机不在内网：不连、不算连不上，页面沿用上一次采到的；顺带续服务租约）→ 按读回的租约定主备（lease.decide，#163），
     不是主就停在这里、返回 None（不写快照）→ 到期的暂停、优先（_expire）→ 拆读回的几段（_host_entry）→ 补页面要的（_annotate）→ 判定与提醒（_notices）→ 快照与页面。
@@ -1721,9 +1728,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             "sched": sched_data, "target_pause": sw.get("target_pause", {}),
             "regs": regs,   # 登记的全局视图：项目「管理」抽屉的主机与队列
             # 各项目的摘要：页面要的字段只在 serve.Overview.proj_info 一处定，这里照带；running 只给 _to_worker 写 eta.json，不进快照（#139）；totals 统一按唯一口径附挂（#1128/#1131）
-            "projects": [{**{k: v for k, v in p.items() if k != "running"},
-                          "totals": DB.clone_project_totals(active_totals.get(p["id"])) or DB.empty_project_totals()}
-                         for p in projects],
+            "projects": project_rows(projects, active_totals),
             "archived": DB.attach_archived_totals(archived),     # 已归档的项目（projects.json，新的在前，附永久累计用量）：侧栏「已归档」与它的抽屉
             "hostcheck": HC.view(t, keep_i18n=True),    # 看板服务所在机的体检（#166）：保留 *_i18n 元数据，经 users.view 按请求语言渲染并剥离；不是 WSL 时 None
             "server": LS.view(t)}                     # 服务租约（#163）：这台是主还是备用；备用时不写快照，看板服务发页面时现填

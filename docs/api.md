@@ -738,7 +738,7 @@ labmon url [项目 id] [--json] # 看板入口链接（每个入口一行）；�
 | `GET /api/project/<id>/disk` | 同上，`data` 是项目快照的 `storage`（`disk.project_storage`，`api.disk`；字段见 [schema.md](schema.md)） |
 | `GET /api/project/<id>/records?host=&cat=&q=&limit=` | 同上，`data` 是记录行，新的在前（`api.records`；`limit` 缺省 30、最多 1000；允许主机集合并入 `projects.compute_scope` 的共有池入口，支持 `--host pool` / `pool:<id>`，`host` 不在项目所用主机与池内时 `rc` 3） |
 
-`labmon collect` 用 `POST /p/<id>/collect`，`project archive|restore` 用 `POST /project/archive|restore`（命令行做的记成“经命令行（名字）”），`project push|pull` 用上面[项目配置](#项目配置)的两个接口。
+`labmon collect` 用 `POST /p/<id>/collect`，`project archive|restore` 用 `POST /project/archive|restore`（命令行做的记成“经命令行（名字）”）。归档或恢复成功后，直接读 `GET /overview.json` 即可更新 `projects` 和 `archived`，无需触发全站采集。`project push|pull` 用上面[项目配置](#项目配置)的两个接口。
 改东西的每条记一行服务日志（谁、做了什么、退出码）。
 
 ### 只读命令
