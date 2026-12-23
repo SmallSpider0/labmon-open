@@ -954,6 +954,15 @@ class Overview(_Collector):
             if only is not None and p.id not in only:
                 continue
             s = p.snapshot() or {}
+            running = []
+            run_by_lane: Counter[str | None] = Counter()
+            ungrouped = 0
+            for j in s.get("jobs", []):
+                if not j.get("hold") and not j.get("group"):
+                    ungrouped += 1
+                if j.get("status") == "running":
+                    run_by_lane[j.get("lane")] += 1
+                    running.append({k: j.get(k) for k in ("id", "progress", "eta_ts", "eta_source", "rate_per_min", "dur_min", "eta_verified", "overrun_min")})
             out.append({"id": p.id, "title": s.get("title") or p.cfg.get("title") or p.id,
                         "color": p.cfg.get("color"),
                         "owner": U.owner_of(p.id),       # 项目主人（#167；为空、账号已删的归管理员）：「管理」抽屉的「主人」一行
@@ -961,9 +970,7 @@ class Overview(_Collector):
                         "generated": s.get("generated"),
                         "no_work_since": s.get("no_work_since"),
                         "wait_gone_since": s.get("wait_gone_since"),
-                        # 运行中任务的进度与预计结束（项目看板按日志算好的），工作台按任务名对上
-                        "running": [{k: j.get(k) for k in ("id", "progress", "eta_ts", "eta_source", "rate_per_min", "dur_min", "eta_verified", "overrun_min")}
-                                    for j in s.get("jobs", []) if j.get("status") == "running"],
+                        "running": running,
                         # 车道名（项目看板定的）与里程碑：工作台的时间线按主机、目录、清单认出 worker 推演里的任务属于哪条车道
                         # 项目「管理」抽屉按 主机 + root + 清单 对上登记（全局快照的 regs），另取未完成几个（unfinished）、在跑几个（run）、主机已归还（returned）；
                         # 探针没读到时两个数写空值；失联缓存保留 stale，供移除登记时区分实时运行状态。
@@ -971,12 +978,12 @@ class Overview(_Collector):
                                    **({"stale": True} if ln.get("stale") else {}),
                                    **({"unfinished": None, "run": None} if ln.get("missing") else
                                       {"unfinished": ln.get("unfinished"),
-                                       "run": sum(1 for j in s.get("jobs", []) if j.get("lane") == ln.get("id") and j.get("status") == "running")})}
+                                       "run": run_by_lane[ln.get("id")]})}
                                   for ln in s.get("lanes", []) if ln.get("root")],
                         "markers": [{"label": m.get("label"), "ts": m.get("ts")} for m in s.get("markers", []) if m.get("ts")],
                         # 计划项（写明的与自动归出来的）各有几个任务、跑完几个，没归进任何组的几个（占位任务不算）：「管理」抽屉看归组对不对（#133）
                         "groups": [{k: g.get(k) for k in ("id", "label", "color", "auto", "total", "done", "failed", "running", "queued")} for g in s.get("groups", [])],
-                        "ungrouped": sum(1 for j in s.get("jobs", []) if not j.get("hold") and not j.get("group")),
+                        "ungrouped": ungrouped,
                         # 项目页收起的只在登记里有的车道（跑完/休眠/已归还/已摘登记/空清单，collect._quiet）：管理抽屉的逐条清单不列（#121、#164）
                         "quiet": s.get("quiet") or [],
                         "cfg": self.cfg_info(p, snap=s, glob=glob),

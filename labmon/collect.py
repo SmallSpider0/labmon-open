@@ -2935,8 +2935,11 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict, *, prev_groups: di
     colors = state.setdefault("auto_group_colors", {})
     fixed = {g["color"] for g in groups if g.get("color")}
     auto_groups = []
+    by_group: dict[str, list[DB.JsonRow]] = {}
     for j in snap["jobs"]:
         gid = j.get("group")
+        if gid or gid in ids:
+            by_group.setdefault(gid, []).append(j)
         if gid and gid not in ids:
             ids.add(gid)
             prev_a = (prev_groups or {}).get(gid) or {}
@@ -2951,7 +2954,7 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict, *, prev_groups: di
     for g in all_groups:
         gid = g["id"]
         prev_g = (prev_groups or {}).get(gid) or {}
-        js = [j for j in snap["jobs"] if j.get("group") == gid]
+        js = by_group.get(gid, [])
         st = {s: sum(j.get("status") == s for j in js) for s in ("done", "failed", "running", "queued", "unknown")}
         marked = False
         dw = g.get("done_when")
@@ -2984,7 +2987,7 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict, *, prev_groups: di
         snap["groups"].append({"id": gid, "label": g.get("label") or prev_g.get("label") or gid, "color": gcol, "status": status, "auto": g.get("auto", False),
                                "done_when": dw_view,   # 待汇总时页面提示勾哪里：monitor.toml 里写的那个文件（读的是登记目录里的副本）
                                "total": len(js), **st, "ratios": sorted(ratios.get(gid, {}).values(), key=lambda x: x["cls"]),   # 各类任务的 实际/估时；open：这类还有没跑完的（页面的范围只算这些）
-                               "eta_ts": max(ends) if unfinished and None not in ends else None})   # 与车道同一口径：有推演不出的就不写
+                               "eta_ts": max(cast(list[float], ends)) if unfinished and None not in ends else None})   # 与车道同一口径：有推演不出的就不写
 
 
 def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list[dict], glob_snap: dict, t: float) -> None:
