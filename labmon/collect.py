@@ -5132,7 +5132,7 @@ def _asset_sources() -> list[Path]:
     """版本指纹、静态资源与两种页面缓存共用的运行期源文件。"""
     pages = [(HERE / tpl).with_suffix(ext) for tpl in _PAGE_TEMPLATES for ext in (".html", ".css")]
     locales = [p for lang in i18n.SUPPORTED_LANGS for p in sorted((HERE / "locales" / lang).glob("*.json"))]
-    return [*pages, *locales, HERE / "login.html", HERE / "common.js", HERE / "page.js", *sorted((HERE / "overview_js").glob("*.js"))]
+    return [*pages, *locales, HERE / "login.html", HERE / "common.js", *sorted((HERE / "page_js").glob("*.js")), *sorted((HERE / "overview_js").glob("*.js"))]
 
 
 def _page_css(tpl: str) -> str:

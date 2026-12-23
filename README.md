@@ -144,7 +144,7 @@ labmon/health.py        持续异常与恢复 alert_step、worker 与资源告�
 labmon/lan.py           连服务器的 ssh（共用长连接）与“本机在不在内网”；按主机并行探测 gather
 labmon/probe.py         项目页的探针（在被监控主机上运行，只用标准库，兼容 3.8）：GPU、cgroup、磁盘、自定义检查、队列原始数据
 labmon/collect.py       项目页：跑探针 → 统一快照（hosts / lanes / jobs / groups / alerts / history）→ 渲染 page.html
-labmon/page.html        项目页模板，样式和脚本在 page.css、page.js，离线导出为单文件
+labmon/page.html        项目页模板，样式和脚本在 page.css、page_js/*.js，离线导出为单文件
 labmon/overview.py      工作台的数据：读各主机 worker 的状态、连通与租期（health）、调度卡 sched_view、各卡被谁占着 occupancy；
                         写给各主机 worker 的 eta.json、sched.json 与 returned.json；渲染 overview.html
 labmon/worker_history.py  跨主机资源、时长历史与重置水印，供独立机转送和 Colab 拼卡准入共用

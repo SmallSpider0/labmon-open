@@ -161,7 +161,7 @@
 
 ## 12. 呈现与告警
 
-- 用户在哪看到：工作台（`overview.html` 与 `overview_js/`）、项目页（`page.html`）、两页共用的放 `common.js`；同一种文字只有一个函数生成。
+- 用户在哪看到：工作台（`overview.html` 与 `overview_js/`）、项目页（`page.html` 与 `page_js/`）、两页共用的放 `common.js`；同一种文字只有一个函数生成。
 - 要不要告警（有稳定的 key，[workbench.md「告警」](workbench.md#告警)）、要不要记事件（记录页）；`labmon worker status` 等命令行的文字。
 - 新告警要定受众：给用户（只有用户能做、或要人看的事）、只给实验会话（会话自己能处理）还是两边都要（`collect.alert` 的 `to`；工作台 `alertsOf` 同样）。只给会话的不进页面显眼位置（告警数、红框、红点、系统通知）；两边都要的给用户写人话，给会话写照着做的操作。
 - 告警会唤醒谁：`labmon wait` 收告警与全局快照的 `wake`（`waits.wait_check`），只叫醒相关项目的会话吗（按主机、按项目定向）。

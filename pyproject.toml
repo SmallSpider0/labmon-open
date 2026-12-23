@@ -16,7 +16,7 @@ labmon = "labmon.__main__:main"
 packages = ["labmon", "labmon.worker", "labmon.colab_pool"]
 
 [tool.setuptools.package-data]
-labmon = ["page.html", "overview.html", "login.html", "*.css", "*.js", "overview_js/*.js", "locales/*/*.json", "locales/glossary.toml", "types/*.d.ts", "data_root_readme.md", "labmon_worker.py", "fleet_probe.sh", "fleet_guard.sh", "ka.sh"]
+labmon = ["page.html", "overview.html", "login.html", "*.css", "*.js", "overview_js/*.js", "page_js/*.js", "locales/*/*.json", "locales/glossary.toml", "types/*.d.ts", "data_root_readme.md", "labmon_worker.py", "fleet_probe.sh", "fleet_guard.sh", "ka.sh"]
 
 [tool.ruff]
 line-length = 200

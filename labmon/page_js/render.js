@@ -1,0 +1,431 @@
+// 「计划项 / 运行中」两栏是否切全宽上下堆叠（#758）：单侧无内容、在跑任务 ≥ 8、或可见计划项 ≤ 2 且在跑 ≥ 4 时上下排布，避免不等高留白与半宽拥挤
+function colsStack(doneList = null) {
+  if (!D.groups.length || !D.lanes.length) return true;
+  const runN = D.jobs.filter(j => !j.dep_ref && j.status === "running").length;
+  if (runN >= 8) return true;
+  const {old, done} = doneList || groupsDoneList();
+  const visG = D.groups.filter(g => !old(g)).length + (done.length ? (SS.get("gdone", false) ? done.length : 1) : 0);
+  return visG <= 2 && runN >= 4;
+}
+const EMBED = (() => { try { return window.top !== window.self; } catch (e) { return true; } })();
+// 分区直接沿用原来的根节点，顶栏还可能带告警与会话提示。只缓存每区上次写入的 HTML。
+const sections = new Map();
+function invalidateSection(el) {
+  const sec = sections.get(el.closest?.("[data-sec]")?.dataset.sec);
+  if (sec) sec.html = null;     // 懒展开、搜任务等直接修改了区内内容，下次不能按旧串跳过
+}
+function patchSections(app, parts) {
+  if (!MORPH_OK) { morphHtml(app, Object.values(parts).join("")); return; }
+  if (!sections.size) app.textContent = "";
+  let last = null;
+  for (const [name, html] of Object.entries(parts)) {
+    const prev = sections.get(name);
+    if (prev?.html === html) {
+      if (prev.nodes.length) last = prev.nodes[prev.nodes.length - 1];
+      continue;
+    }
+    const t = document.createElement("template");
+    t.innerHTML = html;
+    // 组与卡片可增减、重排。按业务键对齐，避免把旧焦点和滚动位置交给另一组。
+    if (name === "cols") {
+      const cards = t.content.querySelectorAll(".cols > .card");
+      cards.forEach((card, i) => { card.dataset.mk = !i && D.groups.length ? "groups" : "running"; });
+      for (const d of t.content.querySelectorAll("details.rgrp")) d.dataset.mk = "rg:" + d.dataset.rg;
+      for (const d of t.content.querySelectorAll("details.gdone")) d.dataset.mk = "gdone";
+    }
+    if (name === "kpi") for (const k of t.content.querySelectorAll("[data-kpi]")) k.dataset.mk = k.dataset.kpi;
+    const nodes = [], old = prev ? [...prev.nodes] : [];
+    for (const fresh of [...t.content.children]) {
+      fresh.dataset.sec = name;
+      // 顶栏中间的告警框可增减，后面的会话提示仍沿用原 details。
+      const index = old.findIndex(n => n.nodeName === fresh.nodeName);
+      const expect = last ? last.nextSibling : app.firstChild;
+      if (index >= 0) {
+        const [node] = old.splice(index, 1);
+        if (node !== expect) app.insertBefore(node, expect);
+        morphNode(node, fresh);
+        last = node;
+      } else {
+        app.insertBefore(fresh, expect);
+        last = fresh;
+      }
+      nodes.push(last);
+    }
+    for (const node of old) node.remove();
+    sections.set(name, {html, nodes});
+  }
+}
+// 保留下来的图表节点可能已换采样或时间窗，按原悬停点重新显示十字线和读数。
+function refreshProjectTip() {
+  tipCheck();
+  const el = TIPS.el;
+  if (el?._chAt && !TIPS.pin) {
+    const text = chartHover(el, el._chAt);
+    if (text) showTip(el._chAt, text, el);
+    else hideTip();
+  } else if (el?.dataset?.tip != null && el.dataset.tip !== TIPS.txt) hideTip();
+}
+function render() {
+  if (FRAME_DESTROYED) return;
+  const app = document.getElementById("app");
+  chartIds.clear();
+  if (!D) {
+    disconnectResObserver();
+    TL.box = null; TL.pb = null; TLH = {};
+    DEPH.id = DEPH.ch = DEPH.pos = DEPH.edges = null;
+    sections.clear();
+    if (KPI_OPEN) closeKpi();
+    hideTip();
+    for (const id of Object.keys(CH)) delete CH[id];
+    app.textContent = t("member.page_no_data");
+    return;
+  }
+  if (!D.lanes.length) {
+    DEPH.id = DEPH.ch = DEPH.pos = DEPH.edges = null;
+  }
+  const lanes = D.lanes.length > 0, tables = MORPH_OK ? new Map() : null;
+  const doneList = D.groups.length ? groupsDoneList() : null;
+  patchSections(app, {
+    ann: EMBED ? "" : announceBannerHtml(D.announcements, {snap: D, inProjectPage: true}),
+    top: topline(),
+    push: projectPushBanner(),
+    kpi: chartSection("", kpis),
+    tl: timelineCard(),
+    cols: D.groups.length || lanes ? `<div class="cols${colsStack(doneList) ? " stack" : ""}">${groupsCard(doneList)}${lanes ? chartSection("run", runningCard) : ""}</div>` : "",
+    res: chartSection("res", resourcesCard),
+    jobs: jobDetails(tables),
+    foot: `<p class="sm mut" style="margin-top:14px">${esc(t(LIVE ? "member.page_foot_live" : "member.page_foot_offline", {refresh: D.refresh, interval: D.interval}))}</p>`,
+  });
+  if (tables?.size) patchJobTables(document.getElementById("jdet-body"), tables);
+  for (const id of Object.keys(CH)) if (!chartIds.has(id)) delete CH[id];
+  if (KPI_OPEN) renderKpiModal(true);
+  drawTimeline();
+  refreshProjectTip();
+  syncResourcesObserver();
+}
+
+/* ---------- 交互 ---------- */
+// KPI 抽屉标题栏 ? 口径按钮：支持悬停（tipBind）与点击钉住/再点收起（先于 tipBind 对 button 的 hideTip）
+onPage(document, "click", e => {
+  const hbtn = e.target?.closest?.(".kpop-help[data-tip]");
+  if (!hbtn) return;
+  e.stopImmediatePropagation?.();
+  if (TIPS.pin && TIPS.el === hbtn) { hideTip(); return; }
+  let pt = e;
+  if (!e.clientX && !e.clientY && hbtn.getBoundingClientRect) {
+    const r = hbtn.getBoundingClientRect();
+    pt = {clientX: r.left + r.width / 2, clientY: r.bottom};
+  }
+  pinTip(pt, hbtn.dataset.tip, hbtn);
+});
+// 悬停提示的外壳在 common.js（tipBind）；这里只管曲线的十字线。嵌在看板里时看板会调本页的 hideTip
+const xhHide = () => document.querySelectorAll("svg.ch .xh").forEach(x => x.setAttribute("visibility", "hidden"));
+tipBind({
+  hover(e) {
+    try { if (parent !== window) parent.hideTip?.(); } catch (err) {}   // 嵌在看板里：看板上留下的提示过时了
+    const svg = e.target.closest?.("svg.ch");
+    document.querySelectorAll("svg.ch .xh").forEach(x => { if (!svg || !svg.contains(x)) x.setAttribute("visibility", "hidden"); });
+    if (svg) { const t = chartHover(svg, e); if (t) return [t, svg]; }
+    const th = e.target.closest?.("rect.tl-h");
+    if (th) { const t = tlHostHover(th, e); if (t) return [t, th]; }
+  },
+  hide: xhHide,
+  avoid: depAvoid,
+});
+function saveView() {
+  SS.set("scroll", window.scrollY);
+  const j = document.querySelector("details.jobs"); if (j) SS.set("jobsOpen", j.open);
+  const dl = document.querySelector("details.dlane-more"); if (dl) SS.set("dlaneOpen", dl.open);
+  const r = document.querySelector("details.res"); if (r) SS.set("resOpen", r.open);
+  const gd = document.querySelector("details.gdone"); if (gd) SS.set("gdone", gd.open);
+  const ag = document.querySelector("details.agal"); if (ag) SS.set("agal", ag.open);
+  const ls = document.querySelectorAll("details.lane");
+  if (ls.length) {
+    const prev = SS.get("open", null), cur = new Set(prev || D.lanes.map(l => l.id));
+    for (const d of ls) { if (d.open) cur.add(d.dataset.lane); else cur.delete(d.dataset.lane); }
+    SS.set("open", [...cur]);
+  }
+  const rg = document.querySelectorAll("details.rgrp"); if (rg.length) SS.set("rclosed", [...rg].filter(d => !d.open).map(d => d.dataset.rg));
+}
+function rerender() { const y = window.scrollY; saveView(); render(); window.scrollTo(0, y); }
+let FMENU = null, FMENU_VP = null;           // 当前展开的轻量单选筛选浮层（"tlhost" | "gfilt" | null）及嵌入父窗口视口同步句柄
+function placeOpenFilterMenu() {
+  if (!FMENU) return;
+  filterMenuPlace(document.getElementById(filterMenuDomId(FMENU) + "-panel"));
+}
+function bindFilterMenuViewport(on) {
+  FMENU_VP = filterMenuViewportBind(FMENU_VP, on, () => { if (FMENU) placeOpenFilterMenu(); });
+}
+function clearStaleFilterMenu() {
+  if (!FMENU) return;
+  FMENU = null;
+  bindFilterMenuViewport(false);
+  if (PENDING) pgTimeout(() => { if (PENDING) redraw(); }, 0);
+}
+function syncFilterMenu(key) {
+  if (key === "tlhost") drawTimeline();
+  else if (key === "gfilt" || key === "jlane") patchJobDetails();
+}
+function closeFilterMenu(refocus = false) {
+  if (!FMENU) return;
+  const key = FMENU;
+  FMENU = null;
+  bindFilterMenuViewport(false);
+  syncFilterMenu(key);
+  if (refocus) document.getElementById(filterMenuDomId(key))?.focus?.();
+  if (PENDING) redraw();
+}
+function filterMenuStillValid() {
+  if (!FMENU) return true;
+  if (!document.getElementById(filterMenuDomId(FMENU) + "-panel")) return false;
+  if (FMENU === "gfilt") return !!(D?.lite && D.lite_meta ? D.lite_meta.jobs_total : D?.jobs?.length) && (D?.groups?.length || 0) > 5;
+  if (FMENU === "jlane") return !!(D?.lite && LIVE) && (D?.lanes?.length || 0) > 5;
+  if (FMENU === "tlhost") {
+    if (!D?.lanes?.length) return false;
+    const B = tlBuf();
+    const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;
+    const {allShown} = timelineShownHosts(B.t0, B.t1, {mode: tlMode(), showAll: LS.get("tlall", false), foldDone});
+    return allShown.length > 5;
+  }
+  return true;
+}
+// 新数据来了的重画：正在操作（选着日志、弹层文字、曲线上的字、搜索框打字、展开单选筛选）就先不画，选区取消或失焦再补
+let PENDING = false;
+function redraw() {
+  if (FMENU && !filterMenuStillValid()) {
+    FMENU = null;
+    bindFilterMenuViewport(false);
+  }
+  if (editing("app", "kpi-modal") || FMENU || TL.d) { PENDING = true; return; }
+  PENDING = false; rerender(); lastDraw = Date.now();
+}
+onPage(document, "selectionchange", () => { if (PENDING) redraw(); });
+onPage(document, "focusout", () => pgTimeout(() => { if (PENDING) redraw(); }));
+let JQ_T = 0;
+onPage(document, "input", e => {
+  if (e.target?.dataset?.fmq) { filterMenuSearch(e.target); return; }
+  const t = e.target?.closest?.("[data-jq]");
+  if (!t) return;
+  SS.set("jq", t.value);
+  if (D?.lite && LIVE) {
+    JDET_NET.q = t.value;
+    JDET_NET.offset = 0;
+    JDET_NET.focusNote = "";
+    JDET_NET.focusHlKey = "";
+    JDET_NET.focusIdx = null;
+    const clr = document.querySelector("[data-jq-clear]");
+    if (clr) clr.style.display = t.value ? "" : "none";
+    clearTimeout(JQ_NET_T);
+    JQ_NET_T = pgTimeout(() => { JQ_NET_T = 0; loadJobsPage(); }, 150);
+    return;
+  }
+  if (!JQ_T) JQ_T = requestAnimationFrame(() => { JQ_T = 0; patchJobDetails(); });     // 敲一个字下一帧就筛（同一帧里连敲的合成一次），不等停手（#650）
+});
+onPage(document, "change", e => {
+  const ltAct = e.target?.dataset?.ltAct;
+  if (ltAct === "autoscroll" && PG_LT) {
+    PG_LT.autoScroll = !!e.target.checked;
+    if (PG_LT.autoScroll) {
+      const pre = document.getElementById("logtail-pre");
+      if (pre) pre.scrollTop = pre.scrollHeight;
+    }
+  }
+});
+onPage(document, "click", e => {
+  if (e.target.id === "kpi-modal" || e.target.closest?.("[data-kpi-close]")) { closeKpi(); return; }
+  const ltOpen = e.target.closest?.("[data-logtail]");
+  if (ltOpen) {
+    e.preventDefault();
+    e.stopPropagation();
+    const q = logTailFromEl(ltOpen);
+    if (q) openPageLogTail(q, ltOpen);
+    return;
+  }
+  const cpEl = e.target.closest?.("[data-copy]");
+  if (cpEl) {
+    const orig = cpEl.dataset.copyLabel || cpEl.textContent;
+    cpEl.dataset.copyLabel = orig;
+    copyText(cpEl.dataset.copy).then(ok => {
+      if (ok) {
+        cpEl.textContent = t("common.copied");
+        flashTip(e, t("member.page_copied_clip"), cpEl);
+        pgTimeout(() => { cpEl.textContent = orig; }, 1500);
+      }
+    });
+    return;
+  }
+  const ltActEl = e.target.closest?.("[data-lt-act]");
+  if (ltActEl && PG_LT) {
+    const act = ltActEl.dataset.ltAct;
+    if (act === "refresh") { refreshPageLogTail(); return; }
+    if (act === "copy" && PG_LT.data?.text) {
+      copyText(PG_LT.data.text).then(ok => {
+        if (ok) flashTip(e, t("member.page_copied_log"), ltActEl);
+      });
+      return;
+    }
+  }
+  const kpiEl = e.target.closest?.("[data-kpi]");
+  if (kpiEl) {
+    openKpi(kpiEl.dataset.kpi, kpiEl);
+    return;
+  }
+  const fm = e.target.closest?.("[data-fmenu]");
+  if (fm) {
+    if (fm.disabled) return;
+    const key = fm.dataset.fmenu, prev = FMENU;
+    FMENU = prev === key ? null : key;
+    bindFilterMenuViewport(!!FMENU);
+    if (prev && prev !== key) syncFilterMenu(prev);
+    syncFilterMenu(key);
+    if (FMENU === key) filterMenuFocusOpen(key);
+    else if (PENDING) redraw();
+    return;
+  }
+  const fmo = e.target.closest?.("[data-fmopt]");
+  if (fmo) {
+    if (fmo.disabled) return;
+    const key = fmo.dataset.fmopt, val = fmo.dataset.fmval ?? "";
+    FMENU = null;
+    bindFilterMenuViewport(false);
+    if (key === "tlhost") { LS.set("tlhost", val || "all"); drawTimeline(); }
+    else if (key === "gfilt") {
+      GF_AUTO_ALL = false; LS.set("gfilter", val || "");
+      if (D?.lite && LIVE) { JDET_NET.group = val || ""; JDET_NET.offset = 0; JDET_NET.focusNote = ""; JDET_NET.focusHlKey = ""; JDET_NET.focusIdx = null; loadJobsPage(); }
+      else patchJobDetails();
+    }
+    else if (key === "jlane") {
+      JDET_NET.lane = val || ""; JDET_NET.offset = 0; JDET_NET.focusNote = ""; JDET_NET.focusHlKey = ""; JDET_NET.focusIdx = null;
+      loadJobsPage();
+    }
+    if (PENDING) redraw();
+    return;
+  }
+  if (FMENU && !e.target.closest?.(".fmw")) closeFilterMenu(false);
+  const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-jstatus],[data-jlane],[data-jpage],[data-jretry],[data-res-retry],[data-gid],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-ack-nw],[data-tlkey],[data-gsq],rect.j");
+  if (!t) { if (e.target.closest?.("#tlbox")) depHover(null); return; }      // 点时间线空白处：取消依赖高亮（触屏）
+  if (t.matches("[data-ack-nw]")) { ackNoWorkClick(t); return; }
+  else if (t.matches("[data-gsq]")) { e.preventDefault(); gsqClick(t.dataset.gsq); }      // 不让外面的 <details> 自己开合
+  else if (t.matches("[data-gid]")) selectGroupFilter(t.dataset.gid);
+  else if (t.matches("[data-now]")) collectNow();
+  else if (t.matches("[data-res-retry]")) { RES_STATE.active = true; loadResources({force: true}); }
+  else if (t.matches("[data-jretry]")) { loadJobsPage({focus: JDET_NET.focus, allowRelax: !!JDET_NET.focus}); }
+  else if (t.matches("[data-jstatus]")) {
+    GF_AUTO_ALL = false;
+    const st = t.dataset.jstatus || "active";
+    JDET_NET.status = st;
+    JDET_NET.offset = 0;
+    JDET_NET.focusNote = "";
+    JDET_NET.focusHlKey = "";
+    JDET_NET.focusIdx = null;
+    LS.set("filter", st === "active" ? "open" : st);
+    loadJobsPage();
+  }
+  else if (t.matches("[data-jlane]")) {
+    JDET_NET.lane = t.dataset.jlane || "";
+    JDET_NET.offset = 0;
+    JDET_NET.focusNote = "";
+    JDET_NET.focusHlKey = "";
+    JDET_NET.focusIdx = null;
+    loadJobsPage();
+  }
+  else if (t.matches("[data-jpage]")) {
+    if (t.disabled || JDET_NET.loading) return;
+    JDET_NET.focusNote = "";
+    JDET_NET.focusHlKey = "";
+    JDET_NET.focusIdx = null;
+    if (t.dataset.jpage === "prev") JDET_NET.offset = Math.max(0, JDET_NET.offset - JDET_NET.limit);
+    else if (t.dataset.jpage === "next" && JDET_NET.hasMore) JDET_NET.offset += JDET_NET.limit;
+    loadJobsPage();
+  }
+  else if (t.matches("[data-pool-jump]")) {
+    const res = document.querySelector("details.res");
+    if (res) { res.open = true; SS.set("resOpen", true); if (D?.lite && LIVE) RES_STATE.active = true; hydrateLazy(res); if (D?.lite && LIVE) maybeLoadResources(); }
+    const poolName = t.dataset.poolJump;
+    const target = (poolName && [...document.querySelectorAll("#res-sec .hgrp")].find(x => x.dataset.pool === poolName)) || res || document.getElementById("res-sec");
+    target?.scrollIntoView?.({behavior: "smooth", block: "start"});
+  }
+  else if (t.matches("[data-tl],[data-tz],[data-tlkey]")) {
+    if ((t.dataset.tl === "7d" || t.dataset.tl === "all") && !TL_FULL_HIST.loading && TL_FULL_HIST.errRev) {
+      TL_FULL_HIST.errRev = null;
+      TL_FULL_HIST.errAt = 0;
+    }
+    tlClick(t);
+  }
+  else if (t.dataset.tlall) { LS.set("tlall", !LS.get("tlall", false)); drawTimeline(); }
+  else if (t.matches("[data-tldep]")) { LS.set("tldep", !LS.get("tldep", true)); drawTimeline(); }
+  else if (t.dataset.tlhf) { LS.set("tlhost", t.dataset.tlhf); drawTimeline(); }
+  else if (t.dataset.tlmode) { LS.set("tlmode", t.dataset.tlmode); drawTimeline(); }
+  else if (t.dataset.rw) { LS.set("rw", +t.dataset.rw); if (D?.lite && LIVE) { RES_STATE.active = true; maybeLoadResources(); } rerender(); }
+  else if (t.dataset.rv) { LS.set("runview", t.dataset.rv); rerender(); }
+  else if (t.dataset.f) { GF_AUTO_ALL = false; LS.set("filter", t.dataset.f); patchJobDetails(); }
+  else if (t.matches("[data-g]")) {
+    GF_AUTO_ALL = false;
+    LS.set("gfilter", t.dataset.g);
+    if (D?.lite && LIVE) { JDET_NET.group = t.dataset.g || ""; JDET_NET.offset = 0; JDET_NET.focusNote = ""; JDET_NET.focusHlKey = ""; JDET_NET.focusIdx = null; loadJobsPage(); }
+    else patchJobDetails();
+  }
+  else if (t.dataset.more) { const m = SS.get("more", {}); m[t.dataset.more] = Math.max(JDET_INIT, Number(m[t.dataset.more]) || JDET_INIT) + JDET_STEP; SS.set("more", m); patchJobDetails(); }
+  else if (t.dataset.less) { const m = SS.get("more", {}); delete m[t.dataset.less]; SS.set("more", m); patchJobDetails(); }
+  else if (t.matches("[data-jq-clear]")) {
+    cancelAnimationFrame(JQ_T); JQ_T = 0;
+    clearTimeout(JQ_NET_T); JQ_NET_T = 0;
+    SS.set("jq", "");
+    const inp = document.querySelector("[data-jq]");
+    if (inp) inp.value = "";
+    if (D?.lite && LIVE) { JDET_NET.q = ""; JDET_NET.offset = 0; JDET_NET.focusNote = ""; JDET_NET.focusHlKey = ""; JDET_NET.focusIdx = null; loadJobsPage(); }
+    else patchJobDetails();
+  }
+  else if (t.matches("rect.j")) {
+    const id = t.dataset.id, lane = t.dataset.lane || "";
+    const j = (lane ? tlJobsOf(D).find(x => x.lane === lane && x.id === id && !x.dep_ref) : null) || tlJobsOf(D).find(x => x.id === id && !x.dep_ref);
+    if (!j) return;
+    if (!tapTwice(JTAP, id)) return depHover(id);      // 触屏第一次点：高亮它的上下游，再点才跳到任务明细
+    focusJob(j.lane, j.id);
+  }
+});
+onPage(document, "toggle", e => {
+  if (e.target.matches?.("details")) {
+    if (e.target.open) {
+      const hydrated = hydrateLazy(e.target);
+      if (!hydrated && D?.lite && LIVE) {
+        if (e.target.matches?.("details.res")) { RES_STATE.active = true; maybeLoadResources(); }
+        else if (e.target.matches?.("details.jobs") && jdetNeedsLoad()) loadJobsPage();
+      }
+    }
+    saveView();
+  }
+}, true);
+// 鼠标悬停任务条高亮它的上下游（depHover）；触屏、触控笔由点击（tapTwice）管，拖动平移时不换
+onPage(document, "pointerover", e => {
+  if (e.pointerType !== "mouse" || TL.d?.moved) return;
+  const g = e.target.closest?.("#tlbox [data-j]");
+  depHover(g ? g.dataset.j : null);
+});
+onPage(document.documentElement, "mouseleave", () => depHover(null));
+onPage(window, "blur", () => depHover(null));
+onPage(document, "keydown", e => {
+  if (KPI_OPEN) {
+    if (e.key === "Escape") { closeKpi(); return; }
+    if (e.key === "Tab") {
+      const bg = document.getElementById("kpi-modal"), bd = document.getElementById("kpi-modal-bd");
+      const helpBtn = bg?.querySelector?.(".kpop-help");
+      const closeBtn = bg?.querySelector?.("[data-kpi-close]");
+      const focusables = [helpBtn, closeBtn, bd].filter(Boolean);
+      if (focusables.length) {
+        e.preventDefault();
+        const idx = focusables.indexOf(document.activeElement);
+        const next = idx < 0 ? 0 : (idx + (e.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
+        focusables[next].focus?.();
+      }
+      return;
+    }
+  }
+  if (filterMenuKey(e, () => closeFilterMenu(true))) return;
+  if (e.key === "Escape" && FMENU) { e.preventDefault(); closeFilterMenu(true); return; }
+  if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.("[data-kpi]")) { e.preventDefault(); openKpi(e.target.dataset.kpi, e.target); }
+  if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.(".grow[data-gid]")) { e.preventDefault(); selectGroupFilter(e.target.dataset.gid); }
+});
+onPage(window, "beforeunload", () => { bindKpiViewport(false); bindFilterMenuViewport(false); saveView(); });
+onPage(window, "pagehide", () => { bindKpiViewport(false); closeFilterMenu(false); themePopClose(false); });
+onPage(window, "resize", () => { tlResize(); placeKpiModal(); placeOpenFilterMenu(); });     // 窗口宽度变着时时间线每帧跟着画（#650），同步校正 KPI 弹层与筛选浮层位置

@@ -18,5 +18,14 @@
   "labmon/overview_js/storage.js": 15,
   "labmon/page.css": 0,
   "labmon/page.html": 0,
-  "labmon/page.js": 11
+  "labmon/page_js/app.js": 0,
+  "labmon/page_js/charts.js": 0,
+  "labmon/page_js/core.js": 1,
+  "labmon/page_js/groups.js": 5,
+  "labmon/page_js/jobs.js": 0,
+  "labmon/page_js/kpi.js": 0,
+  "labmon/page_js/render.js": 0,
+  "labmon/page_js/resources.js": 0,
+  "labmon/page_js/timeline_model.js": 4,
+  "labmon/page_js/timeline_view.js": 1
 }
