@@ -878,8 +878,8 @@ export interface ProjectSnap {
   id: string;
   title: string;
   generated: number;
-  content_rev: string;
-  revisions: ProjectRevisions;
+  content_rev?: string;
+  revisions?: ProjectRevisions;
   refresh: number;
   interval: number;
   hosts: readonly (HostDisplay & {ok: boolean; error?: string | null; pool?: boolean})[];
@@ -898,6 +898,8 @@ export interface ProjectSnap {
 }
 
 export interface ProjectLiteSnap extends Omit<ProjectSnap, "groups" | "history" | "util_hourly" | "cpu_hourly"> {
+  content_rev: string;
+  revisions: ProjectRevisions;
   lite: true;
   groups: readonly (ProjectSnap["groups"][number] & {unknown: number; fin_ts: number})[];
   lite_meta: {
@@ -922,7 +924,8 @@ export type ProjectJobsQuery = {
   rev?: string;
 } & ({focus_lane: string; focus_id: string} | {focus_lane?: never; focus_id?: never});
 
-export interface ProjectJobsResponse extends Pick<ProjectSnap, "id" | "generated" | "content_rev"> {
+export interface ProjectJobsResponse extends Pick<ProjectSnap, "id" | "generated"> {
+  content_rev: string;
   jobs_rev: string;
   total: number;
   offset: number;
@@ -933,7 +936,8 @@ export interface ProjectJobsResponse extends Pick<ProjectSnap, "id" | "generated
   rev_mismatch: boolean;
 }
 
-export interface ProjectResourcesResponse extends Pick<ProjectSnap, "id" | "generated" | "content_rev"> {
+export interface ProjectResourcesResponse extends Pick<ProjectSnap, "id" | "generated"> {
+  content_rev: string;
   resources_rev: string;
   history: readonly ProjectHistoryPoint[];
   history_step: number | null;

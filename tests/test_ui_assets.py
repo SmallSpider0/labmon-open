@@ -18,7 +18,7 @@ from threading import Event
 from types import SimpleNamespace
 from unittest import mock
 
-from labmon import caps, collect as C, config as CF, deploy, dist, fleetview, overview, pool as PL, records, serve, users
+from labmon import caps, collect as C, config as CF, deploy, dist, fleetview, overview, pool as PL, records, serve, state, users
 from tests import fixtures
 from tests.sizes import LargeTest, MediumTest, SmallTest
 
@@ -267,14 +267,20 @@ class PageContractTest(LargeTest):
         self.assertIn("totals", view["projects"][0])
         token = fixtures.make_token()
         records.log_events([{"kind": "config", "msg": "示例变更"}])
+        state.save_json(proj.out / "snapshot.json", project)
+        board = SimpleNamespace(projects={proj.id: proj}, shutdown_ev=Event(),
+                                min_client_commit=None, ephemeral_urls=[], secure=False)
 
         def get(path):
-            code, _, raw = fixtures.memory_get(path, token)
-            self.assertEqual(code, 200)
+            code, _, raw = fixtures.memory_request(path, token, board=board)
+            self.assertEqual(code, 200, path)
             return json.loads(raw)
 
         samples = {
             "ProjectSnap": project, "LaneSnap": project["lanes"][0], "JobSnap": project["jobs"][0],
+            "ProjectLiteSnap": get("/p/out/snapshot.json?lite=1"),
+            "ProjectJobsResponse": get("/p/out/jobs.json"),
+            "ProjectResourcesResponse": get("/p/out/resources.json"),
             "OverviewSnap": view, "HostEntry": view["hosts"][0], "FleetView": view["fleet"],
             "MeResp": get("/api/me"), "RecordsResp": get("/records.json?view=all&cats=1"),
             "AsyncCollectResp": collector.collect_async(False),
