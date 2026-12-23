@@ -145,19 +145,38 @@ def close_host_ssh(h: dict, *, drop_known_hosts: bool = False) -> None:
             logging.getLogger(__name__).warning("主机 %s 清理 known_hosts 失败（%s）", h["id"], type(exc).__name__)
 
 
+def _master_alive(cmd: list[str]) -> bool:
+    """总览命令末两项为目标和远端脚本。只问本地复用进程，由 ssh 自己展开 %C。"""
+    try:
+        check = subprocess.run([*cmd[:-2], "-O", "check", cmd[-2]], capture_output=True, timeout=1)
+    except subprocess.TimeoutExpired:
+        return False
+    return check.returncode == 0
+
+
 if TYPE_CHECKING:
     @overload
-    def ssh_run(cmd: list[str], *, text: Literal[True], input: str | None = None,
+    def ssh_run(cmd: list[str], *, retry_mux: bool = False, text: Literal[True], input: str | None = None,
                 **kw: Unpack[_RunCommon]) -> subprocess.CompletedProcess[str]: ...
 
     @overload
-    def ssh_run(cmd: list[str], **kw: Unpack[_RunOptions]) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]: ...
+    def ssh_run(cmd: list[str], *, retry_mux: bool = False, **kw: Unpack[_RunOptions]) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]: ...
 
 
-def ssh_run(cmd: list[str], **kw: Unpack[_RunOptions]) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+def ssh_run(cmd: list[str], *, retry_mux: bool = False, **kw: Unpack[_RunOptions]) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     """跑一条 ssh（参数同 subprocess.run），顺手记下连上没有（退出码 255 或超时算连不上）。超时照样抛 TimeoutExpired。"""
+    # 仅可重放的采集显式开启。255 也可能是远端命令的退出码，不能据此重放写操作或切断活连接。
+    reused = retry_mux and "ControlMaster=auto" in cmd and _master_alive(cmd)
+    start = time.monotonic()
     try:
         r = subprocess.run(cmd, **kw)
+        if reused and r.returncode == 255 and not _master_alive(cmd):
+            # 原 master 已失效。auto 在重连前自动清除拒绝连接的旧套接字，不遍历或删除其他连接。
+            timeout = kw.get("timeout")
+            remaining = None if timeout is None else timeout - (time.monotonic() - start)
+            if remaining is None or remaining > 0:
+                kw["timeout"] = remaining
+                r = subprocess.run(cmd, **kw)
     except subprocess.TimeoutExpired:
         note(False)
         raise

@@ -363,7 +363,7 @@ class SshFallbackTest(LargeTest):
             (bin_dir / name).symlink_to(shutil.which(name))
         h = dict(id="t", worker_home=str(hosts.home), ssh="demo.invalid")
         with mock.patch.object(O.L, "host_ssh_argv", return_value=[shutil.which("bash"), "-c"]), \
-                mock.patch.object(O.L, "ssh_run", side_effect=lambda *a, **kw: subprocess.run(
+                mock.patch.object(O.L, "ssh_run", side_effect=lambda *a, retry_mux, **kw: subprocess.run(
                     *a, env={"PATH": str(bin_dir)}, **kw)) as ssh:
             raw, err = O.fetch(h)
             ssh.assert_called_once()

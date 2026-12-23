@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -18,6 +19,7 @@ from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from labmon import fleet as F  # noqa: E402
 from labmon import lan as L  # noqa: E402
 from labmon import overview as O  # noqa: E402
+from labmon.health import DOWN_S  # noqa: E402
 from labmon.records import records  # noqa: E402
 from labmon.state import state_dir  # noqa: E402
 
@@ -36,6 +38,73 @@ class SshGuardTest(_LanFixture, LargeTest):
         self.assertEqual(r.returncode, 255)
         self.assertIn("测试不连 ssh", r.stderr)
         self.assertLess(time.time() - t, 5)
+
+
+class SshRecoveryTest(_LanFixture, SmallTest):
+    def test_lost_master_retries_only_once(self):
+        h = {"id": "a", "ssh": "demo.invalid", "port": 22}
+        cmd = L.host_ssh_argv(h) + ["probe"]
+        check = [*cmd[:-2], "-O", "check", h["ssh"]]
+        for rc in (0, 255):
+            with self.subTest(rc=rc), mock.patch.object(L.subprocess, "run") as run, mock.patch.object(L, "note") as note:
+                run.side_effect = [subprocess.CompletedProcess([], code, "ok" + O.SEP + "\n", "") for code in (0, 255, 255, rc)]
+                raw, err = O._fetch_remote(h, "probe", "input", {}, 60)
+                self.assertEqual((raw, err), (("ok", None) if not rc else (None, "ssh 失败（退出码 255）")))
+                self.assertEqual([c.args[0] for c in run.call_args_list], [check, cmd, check, cmd])
+                self.assertEqual(run.call_args.kwargs["input"], "input")
+                self.assertLessEqual(run.call_args.kwargs["timeout"], 60)
+                note.assert_called_once_with(rc == 0)
+
+    def test_no_replay_without_lost_master(self):
+        cmd = L.ssh_argv("demo.invalid", 22) + ["probe"]
+        for retry, codes in ((False, [255]), (True, [255, 255]), (True, [0, 255, 0]), (True, [0, 1])):
+            with self.subTest(codes=codes), mock.patch.object(L.subprocess, "run") as run:
+                run.side_effect = [subprocess.CompletedProcess([], rc) for rc in codes]
+                L.ssh_run(cmd, retry_mux=retry)
+                self.assertEqual(sum(c.args[0] == cmd for c in run.call_args_list), 1)
+
+
+class DeployGraceTest(_LanFixture, MediumTest):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.dict(O.DP.RUNNING, started=T0))
+        self.h = {"id": "a", "ssh": "demo.invalid", "port": 22}
+
+    def sample(self, dt, err="ssh 失败（退出码 255）"):
+        t = T0 + dt
+        e = O._host_entry(self.h, None, err, False, None, state_dir(), t)
+        O._annotate(e, self.h, [], {}, {}, t)
+        O.health([e], {"a": self.h}, t, fleet_ids=set())
+        return e
+
+    def test_transient_and_recovery(self):
+        self.sample(-30, None)
+        e = self.sample(1)
+        self.assertTrue(e["health"]["deploy_grace"])
+        self.assertEqual(e["health"]["last_ok"], T0 - 30)
+        self.assertEqual(e["error"], "ssh 失败（退出码 255）")
+        self.assertFalse(e.get("worker_up"))
+        self.assertIsNone(e.get("age"))
+        self.assertEqual(self.sample(30, None)["health"]["state"], "ok")
+        self.assertFalse(records())
+
+    def test_expiry_and_down_across_restart(self):
+        self.sample(-30, None)
+        self.assertTrue(self.sample(1)["health"]["deploy_grace"])
+        hl = self.sample(O.DEPLOY_GRACE_S)["health"]
+        self.assertNotIn("deploy_grace", hl)
+        self.assertEqual((hl["state"], hl["fails"], hl["since"]), ("suspect", 2, T0 + 1))
+        O.DP.RUNNING["started"] = T0 + DOWN_S
+        for dt in (DOWN_S + 1, DOWN_S + 2):
+            hl = self.sample(dt)["health"]
+            self.assertNotIn("deploy_grace", hl)
+            self.assertEqual((hl["state"], hl["since"]), ("down", T0 + 1))
+        self.assertEqual([r["kind"] for r in records()], ["host_down"])
+
+    def test_unknown_and_auth_failure_visible(self):
+        self.assertNotIn("deploy_grace", self.sample(1)["health"])
+        self.sample(2, None)
+        self.assertNotIn("deploy_grace", self.sample(3, "Permission denied (publickey).")["health"])
 
 
 class LanTest(_LanFixture, MediumTest):

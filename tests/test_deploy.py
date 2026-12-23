@@ -709,6 +709,14 @@ class DeployTest(MediumTest):
                 DP._skew(date, srv)
             self.assertAlmostEqual(DP.SKEW[0], 0.4, places=3)        # 那一秒的中点 − 请求前后的中点
 
+    def test_deploy_grace_does_not_confirm_worker(self):
+        h = {"id": "a", "error": "ssh 失败（退出码 255）", "health": {"state": "suspect", "deploy_grace": True}}
+        snap = {"generated": 100, "hosts": [h]}
+        self.assertFalse(DP.fresh(snap, 99, {"a": 99}))
+        good, text = DP.host_check(snap, {})
+        self.assertFalse(good)
+        self.assertIn(h["error"], text)
+
     def test_age_zero_is_fresh(self):
         """worker 状态刚写（age 恰好为 0）算在写，不算太旧。"""
         good, text = DP.host_check({"generated": 100, "hosts": [{"id": "a", "worker_up": True, "age": 0, "status": {"t": 100}}]}, {})

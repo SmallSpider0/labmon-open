@@ -35,6 +35,7 @@ from . import plan_view as PV
 from . import agent as AG
 from . import borrow as B
 from . import caps as CP
+from . import deploy as DP
 from . import disk as DK
 from . import ephemeral as EP
 from . import fleet as F
@@ -228,7 +229,9 @@ def _fetch_remote(h: dict, remote: str, stdin_data: str | None, new: dict, timeo
     else:
         cmd = ["bash", "-c", remote]
     try:
-        kw = {"input": stdin_data} if stdin_data is not None else {"stdin": subprocess.DEVNULL}
+        kw: dict[str, str | int] = {"input": stdin_data} if stdin_data is not None else {"stdin": subprocess.DEVNULL}
+        if h.get("ssh"):
+            kw["retry_mux"] = True
         r = cast("_TextRun", L.ssh_run if h.get("ssh") else subprocess.run)(cmd, capture_output=True, text=True, timeout=timeout, **kw)
     except subprocess.TimeoutExpired:
         return None, "ssh 超时"
@@ -2461,6 +2464,21 @@ def _worker_notices(hosts: list[dict], cfg: dict, st: dict, t: float, paused: se
             groups.setdefault("fleet_ops", []).append(msg)
 
 
+DEPLOY_GRACE_S = 90
+
+
+def _deploy_grace(e: dict, t: float) -> bool:
+    """只暂缓展示启动后新发生的 SSH 瞬断。保留真实错误、上次连通时刻和连续失败计时。"""
+    started = DP.RUNNING.get("started")
+    hl = e["health"]
+    if not (started and 0 <= t - started < DEPLOY_GRACE_S and hl["state"] == "suspect"
+            and hl.get("last_ok") is not None and hl["since"] >= started and host_transport(e) == "ssh"):
+        return False
+    err = e["error"]
+    return err in ("ssh 失败（退出码 255）", "ssh 超时") or err.startswith(("mux_client_", "Control socket connect(")) or any(
+        msg in err for msg in ("Connection reset", "Connection closed", "Connection timed out", "Broken pipe"))
+
+
 def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] = platform_ok, per_host: dict | None = None,
            fleet_ids: set[str] | frozenset[str] | None = None,
            fleet_cfg: dict | None = None,
@@ -2599,6 +2617,8 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
                            "since": hs.get("since") if hs["fails"] else None, "why": hs["down"]}
         if last_ok_val is not None:
             e["health"]["last_ok"] = last_ok_val
+            if _deploy_grace(e, t):
+                e["health"]["deploy_grace"] = True
         end = lease_end(hs.get("started"), eff_days, c.get("lease_until"))
         if end:
             e["lease_end"] = end
