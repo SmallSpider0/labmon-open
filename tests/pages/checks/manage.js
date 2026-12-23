@@ -649,6 +649,95 @@ module.exports = function register(ctx) {
     const rest = drw(A, "#/archived");
     has(rest, "proj-older"); has(rest, "已删除"); ok(!rest.includes("Gamma 旧实验"));
   });
+  ta("archive", "恢复与归档乐观更新并改走 poll，不调 collectNow 且拦截在途旧 poll 回包（#1656）", async () => {
+    // 1. 恢复：0ms 从已归档列表消失、显示回执、不调 collectNow、在途旧 poll 不把项目刷回且不覆盖新 ETag，同 generated 下新 D.projects 触发重绘
+    const R = ovCtx(OV, RR, "#/archived");
+    run(R, `
+      CALLED = []; COLLECTED = 0; ETAGS["overview.json"] = '"ov-old"';
+      let resolveOld, resolveNew;
+      const oldSnap = structuredClone(D);
+      const newSnap = {...structuredClone(D), archived: D.archived.filter(e => e.id !== "proj-old"),
+        projects: [...D.projects, {id: "proj-old", title: "Gamma 旧实验", alerts: 0}]};
+      let ovCall = 0;
+      fetch = (url, opts) => {
+        CALLED.push(url);
+        if (url === "project/restore") return Promise.resolve({ok: true, json: async () => ({msg: "恢复 proj-old：看板接着采集它"})});
+        if (url === "overview.json") {
+          const idx = ++ovCall;
+          return new Promise(res => {
+            const make = (body, tag) => ({ok: true, status: 200, headers: {get: k => k.toLowerCase() === "etag" ? tag : null}, json: async () => body});
+            if (idx === 1) resolveOld = () => res(make(oldSnap, '"ov-stale"'));
+            else resolveNew = () => res(make(newSnap, '"ov-new"'));
+          });
+        }
+        return Promise.resolve({ok: true, status: 200, json: async () => ({})});
+      };
+      collectNow = () => { COLLECTED++; };
+      STALE_POLL = poll();
+      FLUSH_OLD = () => resolveOld();
+      FLUSH_NEW = () => resolveNew();
+    `);
+    await run(R, 'pjAct("r", "proj-old")');
+    run(R, 'ARCH_UI.open.add("proj-old")');
+    run(R, 'RESTORE_P = pjAct("rgo", "proj-old")');
+    for (let i = 0; i < 20 && run(R, 'CALLED.filter(u => u === "overview.json").length < 2'); i++) await new Promise(r => setImmediate(r));
+    ok(run(R, "COLLECTED === 0"), "恢复不应调用 collectNow");
+    ok(run(R, 'CALLED.filter(u => u === "overview.json").length === 2'), "恢复后应立即发起新一轮 poll：" + run(R, "JSON.stringify(CALLED)"));
+    ok(!run(R, 'D.archived.some(e => e.id === "proj-old")'), "poll 返回前 D.archived 应立即移除 proj-old");
+    ok(!run(R, 'ARCH_UI.open.has("proj-old")'), "恢复后应清理 ARCH_UI.open 中该项");
+    const rNow = run(R, 'document.getElementById("drwp").innerHTML');
+    has(rNow, "恢复 proj-old：看板接着采集它"); has(rNow, "proj-older"); ok(!rNow.includes("Gamma 旧实验"), "已归档抽屉应立即移除该行");
+    run(R, "FLUSH_NEW()"); await run(R, "RESTORE_P");
+    has(el(R, "side").innerHTML, "Gamma 旧实验", "同 generated 下新 poll 含恢复项目时应重绘侧栏");
+    ok(run(R, 'ETAGS["overview.json"] === \'"ov-new"\''), "新 poll 应写入新 ETag");
+    run(R, "FLUSH_OLD()"); await run(R, "STALE_POLL");
+    ok(!run(R, 'D.archived.some(e => e.id === "proj-old")'), "在途旧 poll 回包不应把 proj-old 刷回 D.archived");
+    ok(run(R, 'ETAGS["overview.json"] === \'"ov-new"\''), "在途旧 poll 回包不应覆盖新 ETag");
+
+    // 2. 归档：立即移除本地 D.projects、删旧 iframe、清 BG、跳至 #/archived 看回执、不调 collectNow、拦截在途旧 poll
+    const A = ovCtx(OV, RR, "#/p/proj-b/manage");
+    run(A, `
+      CALLED = []; COLLECTED = 0; REMOVED = 0; BG = {kind: "p", id: "proj-b"};
+      const origPush = history.pushState, origQSA = document.querySelectorAll;
+      history.pushState = (st, t, u) => { if (typeof u === "string" && u.startsWith("#")) location.hash = u; return origPush.call(history, st, t, u); };
+      document.querySelectorAll = s => s === "#frames iframe" ? [{dataset: {p: "proj-b"}, remove() { REMOVED++; }}] : origQSA.call(document, s);
+      let resolveOld, resolveNew;
+      const oldSnap = structuredClone(D);
+      const newSnap = {...structuredClone(D), projects: D.projects.filter(p => p.id !== "proj-b"),
+        archived: [{id: "proj-b", title: "Beta 实验", t: D.generated, revision: "r-new", regs: [], skipped: []}, ...D.archived]};
+      let ovCall = 0;
+      fetch = url => {
+        CALLED.push(url);
+        if (url === "project/archive") return Promise.resolve({ok: true, json: async () => ({msg: "归档 proj-b：移除了 6 条登记"})});
+        if (url === "overview.json") {
+          const idx = ++ovCall;
+          return new Promise(res => {
+            const make = (body, tag) => ({ok: true, status: 200, headers: {get: k => k.toLowerCase() === "etag" ? tag : null}, json: async () => body});
+            if (idx === 1) resolveOld = () => res(make(oldSnap, '"ov-a-old"'));
+            else resolveNew = () => res(make(newSnap, '"ov-a-new"'));
+          });
+        }
+        return Promise.resolve({ok: true, status: 200, json: async () => ({})});
+      };
+      collectNow = () => { COLLECTED++; };
+      STALE_POLL = poll();
+      FLUSH_OLD = () => resolveOld();
+      FLUSH_NEW = () => resolveNew();
+    `);
+    await run(A, 'pjAct("a", "proj-b")');
+    run(A, 'ARCH_P = pjAct("ago", "proj-b")');
+    for (let i = 0; i < 20 && run(A, 'CALLED.filter(u => u === "overview.json").length < 2'); i++) await new Promise(r => setImmediate(r));
+    ok(run(A, "COLLECTED === 0"), "归档不应调用 collectNow");
+    ok(run(A, 'CALLED.filter(u => u === "overview.json").length === 2'), "归档后应立即发起新一轮 poll：" + run(A, "JSON.stringify(CALLED)"));
+    ok(!run(A, 'D.projects.some(p => p.id === "proj-b")'), "poll 返回前 D.projects 应立即移除 proj-b");
+    ok(run(A, "REMOVED === 1"), "归档后应移除旧 iframe");
+    ok(run(A, 'location.hash === "#/archived"'), "归档后应跳至已归档抽屉：" + run(A, "location.hash"));
+    has(run(A, 'document.getElementById("drwp").innerHTML'), "归档 proj-b：移除了 6 条登记");
+    run(A, "FLUSH_OLD()"); await run(A, "STALE_POLL");
+    ok(!run(A, 'D.projects.some(p => p.id === "proj-b")'), "在途旧 poll 回包不应把 proj-b 刷回 D.projects");
+    run(A, "FLUSH_NEW()"); await run(A, "ARCH_P");
+    has(run(A, 'document.getElementById("drwp").innerHTML'), "Beta 实验", "新 poll 返回后已归档抽屉应渲染新归档项");
+  });
   t("archive", "恶意快照：已归档的抽屉、归档节、侧栏都转义", () => {
     const E = ovCtx(OVE, RRE), h = drw(E, "#/archived");
     clean(h, "已归档的抽屉"); has(h, "档" + BADESC); has(h, "没" + BADESC); has(h, "/r/" + BADESC);

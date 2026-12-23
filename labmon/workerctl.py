@@ -28,6 +28,7 @@ import inspect
 import io
 import json
 import re
+import secrets
 import shlex
 import subprocess
 import tarfile
@@ -1199,6 +1200,82 @@ def _check_standalone_root(h: dict, root: str, *, who: _Ident | None = None) -> 
     return None
 
 
+class NoWorkerTarget(ConfigError):
+    """找不到可操作登记目录的主机，归档可跳过这个目录。"""
+
+
+def _worker_targets(sub: str, hid: str, home: str | None, who: _Ident | None, *, clean: bool = False) -> tuple[list[dict], str | None]:
+    if sub in CHANGE or clean:
+        LS.need(f"worker {sub}")
+    if sub == "rm":
+        try:
+            cands = via_candidates(hid, home, fallback_peers=True, who=who)
+        except ConfigError as exc:
+            raise NoWorkerTarget(str(exc)) from exc
+    else:
+        cands = via_candidates(hid, home, who=who) if is_shared_host(hid) else [host_conf(hid)]
+    h = cands[0]
+    if who is not None and not is_shared_host(hid):
+        target_h = next((x for x in all_hosts() if str(x.get("id")) == str(hid)), None) or h
+        if is_other_private_host(target_h, who):
+            return cands, f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用"
+    return cands, None
+
+
+def _worker_cmd(hc: dict, user_fence: str | None = None, user_fence_child: bool = False) -> str:
+    we = CP.host_env_sh(hc, user_fence=user_fence, user_fence_child=user_fence_child)
+    return (f"env {we} " if we else "env ") + f"{shlex.quote(hc['python'])} {shell_path(hc['worker_home'].rstrip('/') + '/labmon_worker.py')}"
+
+
+def _registration_result(sub: str, h: dict, hid: str, args: list[str], expect_project: bool, rc: int, out: str) -> tuple[int, str]:
+    if expect_project and rc != 0 and "unrecognized arguments: --expect-project" in out:
+        return rc, "这台主机的 worker 还不支持按项目核对登记，请让管理员更新 worker 后再试"
+    if sub == "rm" and rc == 0 and len(args) == 2:
+        from . import queuectl as QCTL
+        QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"),
+                        remember_removal=h["id"] == hid and CP.host_caps(h).home[0] == "shared")
+    return rc, out
+
+
+def rm_many(hid: str, queues: list[tuple[str, str]], *, home: str | None, who: _Ident | None, expect_project: str | None) -> list[tuple[int, str]]:
+    """同一登记目录的多条 rm 共用一次 SSH，逐条保留 worker 的锁、归属校验和退出码。Agent 仍走原单条接口。"""
+    if len(queues) < 2:
+        return [run_out("rm", hid, list(q), home=home, who=who, expect_project=expect_project) for q in queues]
+    cands, error = _worker_targets("rm", hid, home, who)
+    if error:
+        return [(2, error)] * len(queues)
+    h = cands[0]
+    results: list[tuple[int, str]] = []
+    if CP.host_caps(h).link == "agent":
+        for q in queues:
+            try:
+                results.append(run_out("rm", hid, list(q), home=home, who=who, expect_project=expect_project))
+            except ConfigError as exc:
+                results.append((1, str(exc)))
+        return results
+
+    # 脚本走标准输入，避免命令行长度上限。随机分隔符避免把路径或报错里的文字认成回执。
+    marker = secrets.token_hex(16)
+    opts = ["--expect-project", expect_project] if expect_project else []
+    rc, out, start = 255, "", 0
+    for cand in cands:
+        worker = _worker_cmd(cand)
+        script = ""
+        for root, jobs in queues[len(results):]:
+            args = shlex.join(["rm", root, jobs, *opts, "--host", hid])
+            script += f'{worker} {args} </dev/null 2>&1\nprintf "\\n{marker} %s\\n" "$?"\n'
+        rc, out = ssh(cand, "sh -s", script)
+        start = 0
+        for match in re.finditer(rf"\n{marker} ([0-9]+)\n", out):
+            i = len(results)
+            results.append(_registration_result("rm", h, hid, list(queues[i]), bool(expect_project), int(match[1]), out[start:match.start()]))
+            start = match.end()
+        if len(results) == len(queues) or rc != 255:
+            break
+    # 断线只由同盘候选机补做未确认的部分。即使 shell 成功退出，缺失回执也不能算移除成功。
+    return results + [(rc or 1, out[start:].strip() or "未收到移除登记回执")] * (len(queues) - len(results))
+
+
 def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: str | None = None, **opts: str | bool | _Ident | None) -> tuple[int, str]:
     """worker 的部署拉起、停、看状态、登记队列：返回 (退出码, 输出)。add 登记到这台（别的主机上同一条清单的登记搬过来，页面上的「搬到…」就是它）；
     rm 对已归还或 SSH 失联的共享盘主机经共用 worker_home 的在用主机代办（via；home 同 via）；算力池（pool）的 add、rm 都经 via 代办。备用的看板服务上只许看（status、fit），改 worker 的到主那台做（#163）。"""
@@ -1209,14 +1286,10 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
             queue_stop_path(opts.get("stop"))
         except ValueError as e:
             return 2, str(e)
-    if sub in CHANGE or (sub == "clean" and opts.get("yes")):
-        LS.need(f"worker {sub}")
-    cands = via_candidates(hid, home, fallback_peers=sub == "rm", who=who) if (sub == "rm" or is_shared_host(hid)) else [host_conf(hid)]
+    cands, error = _worker_targets(sub, hid, home, who, clean=sub == "clean" and bool(opts.get("yes")))
+    if error:
+        return 2, error
     h = cands[0]
-    if who is not None and not is_shared_host(hid):
-        target_h = next((x for x in all_hosts() if str(x.get("id")) == str(hid)), None) or h
-        if is_other_private_host(target_h, who):
-            return 2, f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用"
     if (sub == "add" or (sub == "fit" and opts.get("list"))) and not is_shared_host(hid) and args:
         if bad := _check_standalone_root(h, args[0], who=who):
             return 2, bad
@@ -1234,9 +1307,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         return rc, out
     hq = shlex.quote(hid)
     def _wcmd(hc: dict) -> str:
-        uf = user_fence if sub in ("add", "fit") else None
-        we = CP.host_env_sh(hc, user_fence=uf, user_fence_child=user_fence_child)
-        return (f"env {we} " if we else "env ") + f"{shlex.quote(hc['python'])} {shell_path(hc['worker_home'].rstrip('/') + '/labmon_worker.py')}"
+        return _worker_cmd(hc, user_fence if sub in ("add", "fit") else None, user_fence_child)
     if sub == "start":
         deploy = opts.pop("deploy", True)
         home = cast(str, h["worker_home"])
@@ -1337,13 +1408,8 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         rc, out = run(cand, cmd)
         if rc != 255:
             break
-    if opts.get("expect_project") and rc != 0 and "unrecognized arguments: --expect-project" in out:
-        return rc, "这台主机的 worker 还不支持按项目核对登记，请让管理员更新 worker 后再试"
-    if sub == "rm" and rc == 0 and len(args) == 2:
-        from . import queuectl as QCTL
-        QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"),
-                        remember_removal=h["id"] == hid and h_caps.home[0] == "shared")
-    elif sub == "add" and rc == 0 and len(args) == 2 and h_caps.home[0] == "shared":
+    rc, out = _registration_result(sub, h, hid, args, bool(opts.get("expect_project")), rc, out)
+    if sub == "add" and rc == 0 and len(args) == 2 and h_caps.home[0] == "shared":
         from . import queuectl as QCTL
         QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"), peer_only=True)
     return rc, out

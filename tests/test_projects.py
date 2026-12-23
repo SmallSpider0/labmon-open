@@ -21,7 +21,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import NO_HOSTS, board, copy_worker, fake_status, login, post_req, register, running_job, waiting_job, write_config  # noqa: E402
-from tests.sizes import LargeTest, check_requires  # noqa: E402
+from tests.sizes import LargeTest, SmallTest, check_requires  # noqa: E402
 
 from labmon import config as K  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
@@ -34,6 +34,124 @@ def _require(case, *resources):
     reason = check_requires(resources)
     if reason:
         case.skipTest(reason)
+
+
+class ArchiveFastTest(SmallTest):
+    def setUp(self):
+        from fixtures import isolated
+        self.d = isolated(self, lan="on", primary=True)
+        (self.d / "hosts.toml").write_text('[[hosts]]\nid="a"\ndata_root="/demo"\n[sched.weight]\np1=2\n')
+        PJ.put_config("p1", 'id = "p1"\n')
+        self.queues = [{"root": "/demo/a b", "jobs": j, "project": "p1"} for j in ("first", "second", "third")]
+        self.glob = {"generated": time.time(), "regs": [{"host": "a", "queues": self.queues}]}
+        self.snap = {"generated": time.time(), "no_work_since": time.time() - 10}
+
+    def test_batch_partial_failure_and_retry(self):
+        from labmon import users as U, queuectl
+        who = U.Ident("member", "user", frozenset({"project"}), "token", "k")
+        def ssh(h, cmd, script):
+            self.assertEqual((h["id"], cmd), ("a", "sh -s"))
+            self.assertEqual(script.count("--expect-project p1"), 3)
+            self.assertIn("rm '/demo/a b' second", script)
+            return 0, "成功\n标记 0\n归属已变\n标记 2\n成功\n标记 0\n"
+
+        with mock.patch.object(PJ.W.secrets, "token_hex", return_value="标记"), mock.patch.object(PJ.W, "ssh", side_effect=ssh) as run, \
+                mock.patch.object(queuectl, "forget_reg") as forget, self.assertRaises(ConfigError) as failure:
+            PJ.archive("p1", self.snap, self.glob, who=who, own=True)
+        run.assert_called_once()
+        self.assertEqual([x.args[2] for x in forget.call_args_list], ["first", "third"])
+        self.assertIn("a /demo/a b/second：归属已变", str(failure.exception))
+        self.assertIn("已移除 2 条登记（a /demo/a b/first、a /demo/a b/third）", str(failure.exception))
+        self.assertEqual((PJ.archived(), K.sched()["weight"]), ({}, {"p1": 2}))
+        self.queues[:] = self.queues[1:2]
+        with mock.patch.object(PJ.W, "ssh", return_value=(0, "成功")) as retry:
+            PJ.archive("p1", self.snap, self.glob, who=who, own=True)
+        self.assertIn("--expect-project p1", retry.call_args.args[1])
+        self.assertEqual(PJ.archived()["p1"]["regs"][0]["jobs"], "second")
+
+    def test_batch_success_and_unavailable_home(self):
+        self.glob["regs"].append({"host": "gone", "home": "/other", "queues": self.queues[:2]})
+        with mock.patch.object(PJ.W.secrets, "token_hex", return_value="标记"), \
+                mock.patch.object(PJ.W, "ssh", return_value=(0, "成功\n标记 0\n" * 3)) as run:
+            PJ.archive("p1", self.snap, self.glob)
+        run.assert_called_once()
+        row = PJ.archived()["p1"]
+        self.assertEqual([r["jobs"] for r in row["regs"]], ["first", "second", "third"])
+        self.assertEqual(len(row["skipped"]), 2)
+        self.assertTrue(all("gone 已不在用" in r for r in row["skipped"]))
+
+    def test_standby_refusal_is_not_a_skipped_host(self):
+        from labmon import lease
+        lease.set_marker(False, "test-standby")
+        with mock.patch.object(PJ.W, "ssh") as run, self.assertRaisesRegex(ConfigError, "归档 p1 没做完"):
+            PJ.archive("p1", self.snap, self.glob)
+        run.assert_not_called()
+        self.assertEqual((PJ.archived(), K.sched()["weight"]), ({}, {"p1": 2}))
+
+    def test_batch_disconnect_only_retries_unconfirmed(self):
+        h = PJ.W.host_conf("a")
+        with mock.patch.object(PJ.W, "via_candidates", return_value=[h, dict(h, id="b")]), \
+                mock.patch.object(PJ.W.secrets, "token_hex", return_value="标记"), \
+                mock.patch.object(PJ.W, "ssh", side_effect=[(255, "成功\n标记 0\n断开"), (0, "成功\n标记 0\n")]) as run, \
+                self.assertRaises(ConfigError) as failure:
+            PJ.archive("p1", self.snap, self.glob)
+        self.assertNotIn("first", run.call_args.args[2])
+        self.assertIn("second", run.call_args.args[2])
+        self.assertIn("third：未收到移除登记回执", str(failure.exception))
+        self.assertIn("已移除 2 条登记", str(failure.exception))
+        self.assertFalse(PJ.archived())
+
+    def test_archive_restore_immediate_overview(self):
+        from fixtures import make_token, memory_request
+        from labmon import serve as SV
+        from labmon.state import save_json, state_dir
+        token = make_token()
+        srv = object.__new__(SV.Server)
+        srv.lock, srv.shutdown_ev = threading.Lock(), threading.Event()
+        srv.projects, srv.leaving, srv.bad, srv.held = {}, {}, {}, set()
+        srv.interval, srv.min_client_commit, srv.secure = None, None, False
+        srv.overview = SV.Overview([])
+        f = state_dir() / "snapshot.json"
+        save_json(PJ.out_dir("p1") / "snapshot.json", self.snap)
+        with mock.patch.object(SV.Project, "start"), mock.patch.object(SV.O, "collect") as collect, mock.patch.object(PJ.W, "ssh") as ssh:
+            srv.sync()
+            PJ.put_config("p-other", 'id = "p-other"\n', owner="boss")
+            other = {"id": "p-other", "title": "仅在快照中"}
+            original = {"generated": time.time(), "projects": [other, *srv.overview.proj_info()]}
+            save_json(f, original)
+            initial = f.stat().st_mtime_ns
+            def read(active, archived, old=None):
+                code, headers, data = memory_request("/overview.json", token, board=srv, etag=old)
+                self.assertEqual(code, 200, data)
+                self.assertNotEqual(headers["ETag"], old)
+                view = json.loads(data)
+                self.assertEqual([p["id"] for p in view["projects"]], ["p-other", *active])
+                self.assertEqual([p["id"] for p in view["archived"]], archived)
+                return headers["ETag"]
+
+            etag = read(["p1"], [])
+            for action, active, archived in [("archive", [], ["p1"]), ("restore", ["p1"], [])]:
+                code, _, data = memory_request("/project/" + action, token, body={"project": "p1"}, board=srv)
+                self.assertEqual(code, 200, data)
+                etag = read(active, archived, etag)
+                self.assertEqual(f.stat().st_mtime_ns, initial)
+                if action == "archive":
+                    save_json(f, {"generated": time.time(), "projects": [other], "archived": PJ.archived_rows()})
+                    initial = f.stat().st_mtime_ns
+                    etag = read([], ["p1"])
+            self.assertEqual(memory_request("/overview.json", token, board=srv, etag=etag)[0], 304)
+            # 在同一份活动快照上连续归档、永久删除，旧行不能重新出现。
+            save_json(f, original)
+            initial = f.stat().st_mtime_ns
+            code, _, data = memory_request("/project/archive", token, body={"project": "p1"}, board=srv)
+            self.assertEqual(code, 200, data)
+            etag = read([], ["p1"])
+            srv.delete_project("p1", PJ.archived()["p1"]["revision"], "boss")
+            read([], [], etag)
+            self.assertEqual(SV.live_snapshot(srv.overview)["projects"], [other])
+            self.assertEqual(f.stat().st_mtime_ns, initial)
+            collect.assert_not_called()
+            ssh.assert_not_called()
 
 
 class ArchiveTest(LargeTest):

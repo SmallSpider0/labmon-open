@@ -411,24 +411,29 @@ def _ver_cache_load(
     return None, cur
 
 
-def _overview_packed_with_ident(who: U.Ident, *, need: _Scope = "read", admin: bool = False) -> tuple[_Packed | None, U.Ident]:
+def _overview_packed_with_ident(who: U.Ident, overview: Overview | None = None, *, need: _Scope = "read", admin: bool = False) -> tuple[_Packed | None, U.Ident]:
     """获取 /overview.json 轻量化预计算响应缓存及复核后的最新身份（供 _overview_packed 与首屏 / 复用，#968）。"""
     f = state_dir() / "snapshot.json"
 
     def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
         snap_sig = file_sig(f)
-        return None if snap_sig is None else _overview_cache_parts(u, snap_sig)
+        if snap_sig is None:
+            return None
+        key, ver = _overview_cache_parts(u, snap_sig)
+        # 归档文件先落盘，sync 随后才更新采集列表。两者之间生成的响应不能在恢复后继续命中。
+        ids = tuple(p.id for p in overview.projects) if overview is not None else None
+        return key, (*ver, ids, overview.deleted if overview is not None else None)
 
     def _build(u: U.Ident) -> _Packed:
-        raw = json.dumps(U.view(u, live_snapshot(), lite=True), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        raw = json.dumps(U.view(u, live_snapshot(overview), lite=True), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return _storage_response(u, raw)
 
     return _ver_cache_load(_OVERVIEW_CACHE, _OVERVIEW_CACHE_MAX, who, _parts, _build, need=need, admin=admin)
 
 
-def _overview_packed(who: U.Ident, *, need: _Scope = "read", admin: bool = False) -> _Packed | None:
+def _overview_packed(who: U.Ident, overview: Overview | None = None, *, need: _Scope = "read", admin: bool = False) -> _Packed | None:
     """获取 /overview.json 轻量化预计算响应缓存（供 /overview.json、首屏 /、POST /collect 复用，#524/#528/#530/#968）。"""
-    return _overview_packed_with_ident(who, need=need, admin=admin)[0]
+    return _overview_packed_with_ident(who, overview, need=need, admin=admin)[0]
 
 
 def _proj_snap_entry(
@@ -938,13 +943,16 @@ class Overview(_Collector):
         self.projects = projects
         self.interval = interval
         self.sync: Callable[[], list[str]] | None = None             # 每轮采集前按 projects.json 对齐项目（Server.sync，摘下归档的、加回恢复的）
+        self.deleted: frozenset[str] = frozenset()  # 永久删除已撤掉归档记录，下一次采集前仍须屏蔽旧快照行
         self.regs_seen: dict | None = None   # 上一轮各项目的登记在哪（collect.reg_sig）：变了的项目当场叫醒（wake_moved）
         self._last_html = 0.0        # 上次写入离线 overview/index.html 的时刻（每 HTML_WRITE_EVERY_S 写一次，避免每分钟渲染 2MB HTML 占满 GIL，#518）
 
-    def proj_info(self) -> list[dict]:
+    def proj_info(self, only: set[str] | None = None) -> list[dict]:
         """各项目的摘要：给 overview.collect，除 running 外原样进全局快照的 projects（页面要的字段只在这里定，#139）。"""
         out, glob = [], snapshot()
         for p in self.projects:
+            if only is not None and p.id not in only:
+                continue
             s = p.snapshot() or {}
             out.append({"id": p.id, "title": s.get("title") or p.cfg.get("title") or p.id,
                         "color": p.cfg.get("color"),
@@ -1013,10 +1021,15 @@ class Overview(_Collector):
                 or now_h - self._last_html >= HTML_WRITE_EVERY_S
                 or not (state_dir() / "index.html").exists()
             )
+            deleted = self.deleted
             snap = O.collect(self.proj_info(), write_html=need_html)
             if snap is None:                    # 这一轮读出租约在别人手里：已转为备用，什么都不做
                 trouble("工作台", None)
                 return "采集时已切换到备用看板"
+            if deleted:
+                with self.cond:
+                    if self.deleted is deleted:  # 采集期间又有删除，留到下一轮一起清
+                        self.deleted = frozenset()
             if need_html:
                 self._last_html = now_h
             self.wake_moved(snap)
@@ -1572,6 +1585,8 @@ class Server(_BoardHTTPServer):
 
         with self.lock:
             msg = PJ.delete(pid, revision, who, check_collector)
+            with self.overview.cond:
+                self.overview.deleted |= {pid}
             AG.unregister_project(pid)
             self.held.discard(pid)
             self.leaving.pop(pid, None)
@@ -1673,6 +1688,12 @@ class Handler(BaseHTTPRequestHandler):
     def board(self) -> Server:
         """看板的状态（项目、采集线程、组内服务器）：两个入口共用内网入口那一份。"""
         return self.server.board
+
+    @property
+    def _live_overview(self) -> Overview | None:
+        """离线只读入口可只有落盘快照。"""
+        overview = getattr(self.board, "overview", None)
+        return overview if isinstance(overview, Overview) else None
 
     @property
     def entry(self) -> str:
@@ -3499,7 +3520,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get_overview_page(self, who: U.Ident, path: str) -> None:
         r = self._matched_route
-        packed, who = _overview_packed_with_ident(who, need=r.scope if r else "read", admin=bool(r and r.admin))
+        packed, who = _overview_packed_with_ident(who, self._live_overview, need=r.scope if r else "read", admin=bool(r and r.admin))
         if packed is None or (packed[0] is not None and packed[0] in (b"{}", b"null", b"")):
             return self._send(503, "<meta charset=utf-8><meta http-equiv=refresh content=5><p>第一次采集还没完成，稍候自动刷新。")
         me_json, me_sig = self._me_packed(who)
@@ -3603,7 +3624,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get_overview_json(self, who: U.Ident, path: str) -> None:
         r = self._matched_route
-        packed = _overview_packed(who, need=r.scope if r else "read", admin=bool(r and r.admin))
+        packed = _overview_packed(who, self._live_overview, need=r.scope if r else "read", admin=bool(r and r.admin))
         if packed is None:
             return self._send(503, "{}", "application/json")
         return self._send_packed(packed, "application/json", cache="private, no-cache")
@@ -3844,12 +3865,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
             return self._json(200, {**snap, "cached": True} if done == "cached" else snap)
         if done == "cached":                               # 离上一轮不到 MIN_GAP 秒：没采，回的是现有快照，页面据此提示
-            snap = live_snapshot() or None
+            snap = live_snapshot(self._live_overview) or None
             if snap is None:
                 return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
             return self._json(200, {**U.view(who, snap, lite=True), "cached": True})
         r = self._matched_route
-        packed = _overview_packed(who, need=r.scope if r else ("project", "deploy"), admin=bool(r and r.admin))
+        packed = _overview_packed(who, self._live_overview, need=r.scope if r else ("project", "deploy"), admin=bool(r and r.admin))
         if packed is None:
             return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
         use_gz = packed[1] is not None and _accepts_gzip(self.headers.get("Accept-Encoding"))
@@ -5808,12 +5829,24 @@ def health(t: float | None = None) -> dict:
     return {"ok": True, "primary": LS.flag(), "last_collect": last, "maint_until": MT.until(t)}
 
 
-def live_snapshot() -> dict:
+def live_snapshot(overview: Overview | None = None) -> dict:
     """全局快照，备用时把 server 换成此刻的主备（lease.view）：备用不采集、快照停在当主时的那一轮，横幅要按此刻的说。
-    主服务现填归档列表；不回写快照文件：/healthz 的 last_collect 是它的修改时刻（#163）。"""
+    主服务只摘掉已归档或永久删除的旧行，按采集列表补齐缺项；不回写快照文件：/healthz 的 last_collect 是它的修改时刻（#163）。"""
     snap = snapshot()
     if snap and LS.primary():
         snap["archived"] = DB.attach_archived_totals(PJ.archived_rows())
+        gone = {r["id"] for r in snap["archived"]}
+        # 采集列表可能为空或只加载了部分项目，不能据此判定旧行已失效。
+        deleted = overview.deleted if overview is not None else frozenset()
+        removed = gone | deleted
+        rows = [p for p in snap.get("projects") or [] if p["id"] not in removed]
+        if overview is not None:
+            active = {p.id for p in overview.projects} - gone
+            missing = active - {p["id"] for p in rows}
+            if missing:
+                totals = DB.project_usage_totals(projects=missing, hosts=snap.get("hosts"))
+                rows.extend(O.project_rows(overview.proj_info(missing), totals))
+        snap["projects"] = rows
     elif snap:
         snap["server"] = LS.view()
     return snap
