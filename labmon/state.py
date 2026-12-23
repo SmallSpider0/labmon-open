@@ -360,8 +360,14 @@ def append_rows(path: Path, rows: List[_JsonRow], keep: Optional[float] = None, 
             r0 = parse_rows(fh.readline())
         t0 = r0[0].get("t", r0[0].get("h")) if r0 else None
         if t0 is None or t0 < t - keep - slack:
-            kept = [r for r in load_rows(path) if r.get("t", r.get("h", 0)) >= t - keep]
-            write_atomic(path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept))
+            # 逐行筛选，直接保留原行字节，避免同时驻留整月的样本对象和重编码文本。
+            kept = bytearray()
+            with open(path, "rb") as src:
+                for line in src:
+                    parsed = parse_rows(line.decode("utf-8"))
+                    if parsed and parsed[0].get("t", parsed[0].get("h", 0)) >= t - keep:
+                        kept.extend(line)
+            write_atomic(path, kept)
 
 
 def append_row(path: Path, row: _JsonRow, keep: Optional[float] = None, t: float = 0, slack: float = 86400) -> None:

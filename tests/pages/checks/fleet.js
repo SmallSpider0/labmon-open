@@ -4527,7 +4527,7 @@ function registerGuiSimplificationA(ctx) {
     has(h0, ">成员占用</button>");
     ok(!h0.includes('class="ph-sub"'), "#1167 不得再渲染独立占高的 .ph-sub 副栏");
     has(h0, 'class="ph-u-ctrl"'); has(h0, 'data-help="pool_hist_usage"');
-    has(h0, 'data-ph-range="24h"'); has(h0, 'data-ph-range="7d"');
+    has(h0, 'data-ph-range="24h"'); has(h0, 'data-ph-range="7d"'); has(h0, 'data-ph-range="30d"');
     await flushTimers();
     ok(pending.length === 1 && pending[0].u === "api/pool/shared/series.json?range=24h",
       "进入算力池页应按需懒加载 24h 曲线，实际：" + pending.map(x => x.u).join(","));
@@ -4975,6 +4975,134 @@ function registerGuiSimplificationA(ctx) {
     X.pending[shIdx].resolve(mkResp(mkSer("host:sh1", "24h", T0), '"sh24"'));
     await X.flush0();
     has(el(X.A, "view").innerHTML, 'class="ph-svg"', "共享主机 24h 返回后应第一时间精确重绘");
+  });
+
+  t("overview", "#1660 算力池与共享主机 30 天趋势：按需加载、跨月刻度/跨日浮层、中英双语与缓存按目标/查看者隔离", async () => {
+    const endTs = 1796054400; // 2026-12-01 00:00 UTC
+    const mk30d = (id, range, opts = {}) => {
+      const bucket_s = range === "30d" ? 21600 : range === "7d" ? 3600 : 600;
+      const n = 4;
+      const start = endTs - n * bucket_s;
+      const ts = Array.from({length: n}, (_, i) => start + i * bucket_s);
+      const vals = ts.map(() => opts.empty ? null : 42.0);
+      const gH = opts.gpuH ?? (range === "30d" ? 321.5 : range === "7d" ? 77.7 : 11.1);
+      return {
+        id, range, generated: endTs, start, end: endTs, bucket_s, ts, hosts_total: 1, covered_buckets: opts.empty ? 0 : n,
+        metrics: {
+          gpu: vals, vram_pct: vals, vram_used: vals, vram_total: ts.map(() => 100),
+          cpu_pct: vals, cpu_used: vals, cpu_total: ts.map(() => 100),
+          mem_pct: vals, mem_used: vals, mem_total: ts.map(() => 100), hosts_n: ts.map(() => opts.empty ? 0 : 1),
+        },
+        summary: opts.empty ? {gpu: {}, vram: {}, cpu: {}, mem: {}} : {
+          gpu: {avg: 42, peak: 42, peak_ts: ts[2]},
+          vram: {avg_pct: 42, peak_pct: 42, peak_used: 42, peak_total: 100, peak_ts: ts[2]},
+          cpu: {avg_used: 42, avg_pct: 42, peak_used: 42, peak_used_ts: ts[2], peak_pct: 42, peak_pct_ts: ts[2], peak_pct_used: 42, peak_ts: ts[2]},
+          mem: {avg_pct: 42, peak_pct: 42, peak_used: 42, peak_total: 100, peak_ts: ts[2]},
+        },
+        usage: opts.empty ? {scope: "admin", members: []} : opts.userScope
+          ? {scope: "user", members: [], mine: {gpu_h: gH, cpu_h: 5.0, gpu: ts.map(() => 1), cpu: ts.map(() => 1)}, others: {gpu_h: 0, cpu_h: 0, gpu: ts.map(() => 0), cpu: ts.map(() => 0)}}
+          : {scope: "admin", members: [{key: "alice", label: "Alice", gpu_h: gH, cpu_h: 12.0, gpu: ts.map(() => 1.5), cpu: ts.map(() => 2)}]},
+        person_colors: {},
+      };
+    };
+    const mkResp = (body, etag) => ({ok: true, status: 200, headers: {get: k => k.toLowerCase() === "etag" ? etag : null}, json: async () => body});
+    const S = structuredClone(OV);
+    S.generated = endTs;
+    S.hosts.push({
+      id: "sh30", label: "共享sh30", worker_up: true,
+      caps: {tenancy: "public", source: "hosts", link: "ssh", home: ["local", "sh30"]},
+      shared_board: {id: "sh30", user_stats: [], crank_n: 0, online: true, gpus: 1, running: 0, queued: 0, free_gpus: 1, alloc_24h: 0, alloc_24h_cov: 1000, util_24h: 0, util_24h_cov: 1000},
+      status: {info: {gpus: [{uuid: "G0", i: 0, name: "A100", total: 40960, used: 0}]}, running: [], waiting: []},
+    });
+    const A = accCtx(S, ADMIN_ME);
+    const pending = [], q0 = [], qPre = [], canceled = new Set();
+    let tid = 1;
+    A.setTimeout = (fn, ms) => {
+      const id = tid++;
+      if ((ms || 0) >= 800) qPre.push({id, fn, ms});
+      else q0.push({id, fn, ms: ms || 0});
+      return id;
+    };
+    A.clearTimeout = id => canceled.add(id);
+    A.fetch = (u, o) => new Promise(resolve => pending.push({u, o, resolve}));
+    const flush0 = async () => {
+      for (let i = 0; i < 3; i++) {
+        await new Promise(r => setTimeout(r, 0));
+        while (q0.length) { const it = q0.shift(); if (!canceled.has(it.id)) it.fn(); }
+      }
+    };
+    // 1. 算力池首屏仅拉 24h 并只调度 7d 预热，不预热 30d；切 30 天时取消待执行 7d 预热并按需发请求
+    const h0 = page(A, "#/pool/public/shared");
+    has(h0, 'data-ph-range="30d"');
+    has(h0, ">30天</button>");
+    await flush0();
+    ok(pending.length === 1 && pending[0].u === "api/pool/shared/series.json?range=24h");
+    pending[0].resolve(mkResp(mk30d("shared", "24h"), '"p24"'));
+    await flush0();
+    ok(qPre.length === 1, "24h 就绪后仅应调度 1 个 7d 预热定时器");
+    run(A, 'poolHistAct("range", "shared", "30d")');
+    ok(canceled.has(qPre[0].id), "切到 30天 应取消待执行的 7d 预热定时器");
+    await flush0();
+    ok(pending.length === 2 && pending[1].u === "api/pool/shared/series.json?range=30d", "切到 30天 应按需请求 range=30d");
+    pending[1].resolve(mkResp(mk30d("shared", "30d"), '"p30"'));
+    await flush0();
+    const h30 = el(A, "view").innerHTML;
+    clean(h30, "#1660 算力池 30d 成员占用");
+    has(h30, "321.5");
+    has(h30, 'data-ph-range="30d"');
+    // 跨日 6 小时桶浮层须同时展示起止日期，避免只写 18:00 ~ 00:00 产生歧义（按运行环境本地午夜构造，不依赖时区）
+    const midTs = run(A, 'Math.floor(new Date(2026, 11, 1, 0, 0, 0).getTime() / 1000)');
+    const tipCross = run(A, `poolHistRangeTip(${midTs - 21600}, 21600, "30d", ${midTs})`);
+    ok(tipCross.includes("~") && (tipCross.match(/\d{2}-\d{2}/g) || []).length === 2, "跨日 6 小时桶浮层应显示起止双日期：" + tipCross);
+    const tipSolo30 = run(A, 'PHKG["ph:shared:30d:usage:gpu"].at(3)');
+    has(tipSolo30, "Alice：1.5 卡");
+    run(A, 'poolHistAct("focus", "shared", "alice")');
+    has(run(A, 'PHKG["ph:shared:30d:usage:gpu:alice"].at(3)'), "近 30 天累计：321.5 卡·时");
+    run(A, 'poolHistAct("tab", "shared", "gpu")');
+    const h30Gpu = el(A, "view").innerHTML;
+    has(h30Gpu, "每 6 小时记录");
+    ok((h30Gpu.match(/<div class="ph-xaxis"[^>]*>([\s\S]*?)<\/div>/) || ["", ""])[1].match(/\d{2}-\d{2}/), "30d X 轴刻度应含 MM-DD 日期");
+
+    // 2. 切到英文态验证 30d 文案零裸中文
+    const oldMe = run(A, "({...ME})");
+    run(A, 'ME = {...ME, lang: "en", resolved_lang: "en"}; render(false)');
+    const h30En = el(A, "view").innerHTML;
+    has(h30En, ">30d</button>");
+    has(h30En, "6h intervals");
+    run(A, 'poolHistAct("tab", "shared", "usage")');
+    has(run(A, 'PHKG["ph:shared:30d:usage:gpu:alice"].at(3)'), "Past 30d total: 321.5");
+    run(A, `ME = ${JSON.stringify(oldMe)}; render(false)`);
+
+    // 3. 共享主机 #/pool/shared/sh30 同样支持 30天，且缓存键与算力池及不同查看者严格隔离
+    page(A, "#/pool/shared/sh30");
+    await flush0();
+    const sh24 = pending.findIndex(x => x.u === "api/host/sh30/series.json?range=24h");
+    ok(sh24 >= 0, "共享主机首屏应拉取 24h");
+    pending[sh24].resolve(mkResp(mk30d("host:sh30", "24h", {gpuH: 22.2}), '"h24"'));
+    await flush0();
+    run(A, 'poolHistAct("range", "host:sh30", "30d")');
+    await flush0();
+    const sh30 = pending.findIndex(x => x.u === "api/host/sh30/series.json?range=30d");
+    ok(sh30 >= 0, "共享主机切 30天 应请求 api/host/sh30/series.json?range=30d");
+    pending[sh30].resolve(mkResp(mk30d("host:sh30", "30d", {gpuH: 444.4}), '"h30"'));
+    await flush0();
+    const hSh30 = el(A, "view").innerHTML;
+    has(hSh30, "444.4");
+    ok(!hSh30.includes("321.5"), "共享主机 30d 不得与算力池 30d 串缓存");
+    // 切换查看者身份（admin:boss -> user:amy）后缓存键分离，不得复用管理员 30d 缓存
+    const usrMe = {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true};
+    run(A, `ME = ${JSON.stringify(usrMe)}; render(false)`);
+    has(el(A, "view").innerHTML, "历史曲线加载中…", "切换查看者后不得复用上一查看者的 30d 缓存");
+    await flush0();
+    const sh30User = pending.filter(x => x.u === "api/host/sh30/series.json?range=30d");
+    ok(sh30User.length === 2, "切换查看者后应重新请求该查看者的 30d 数据");
+    sh30User[1].resolve(mkResp(mk30d("host:sh30", "30d", {gpuH: 9.9, userScope: true}), '"h30u"'));
+    await flush0();
+    has(el(A, "view").innerHTML, "9.9");
+    ok(!el(A, "view").innerHTML.includes("444.4"), "普通成员 30d 视图不得混入管理员缓存");
+    // 验证空态文案引用 30 天
+    run(A, 'PSER[poolSerCacheKey("host:sh30", "30d")] = {data: ' + JSON.stringify(mk30d("host:sh30", "30d", {empty: true})) + ', gen: D.generated, busy: false, err: null, errGen: null, seq: 99, fetchedAt: Date.now()}; render(false)');
+    has(el(A, "view").innerHTML, "近 30 天暂无");
   });
 
   ta("overview", "同物理节点合并多卡：入口显隐、预览门控、发起合并、单卡保底与英文渲染（#1508）", async () => {

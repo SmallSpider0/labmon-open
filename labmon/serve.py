@@ -220,7 +220,7 @@ _PROJ_SNAP_CACHE: OrderedDict[str, tuple[tuple[Any, ...], _Packed, str | None, t
 _HTML_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _RECORDS_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _EVENTS_RESP_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
-# 按需总览重字段只读响应缓存（#528/#530/#1153）：单机 24h 曲线、算力池 24h/7d 曲线、总览 7 天 occ、共享盘明细与趋势
+# 按需总览重字段只读响应缓存（#528/#530/#1153）：单机 24h 曲线、算力池 24h/7d/30d 曲线、总览 7 天 occ、共享盘明细与趋势
 _HOST_SERIES_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _POOL_SERIES_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _POOL_QUEUE_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
@@ -3337,7 +3337,7 @@ class Handler(BaseHTTPRequestHandler):
         hid = unquote(hm[1])
         range_key = self._series_range(None)
         if range_key == "":
-            return self._json(400, {"error": "range 参数仅支持 24h 或 7d"})
+            return self._json(400, {"error": "range 参数仅支持 24h、7d 或 30d"})
         missing_snap = False
 
         def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
@@ -3356,7 +3356,7 @@ class Handler(BaseHTTPRequestHandler):
             if data is None:
                 return None
             raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            return _pack_response(raw)
+            return _storage_response(u, raw) if range_key is not None else _pack_response(raw)
 
         packed, _ = _ver_cache_load(
             _HOST_SERIES_CACHE, _HOST_SERIES_CACHE_MAX, who, _parts, _build,
@@ -3374,7 +3374,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_not_found(path)
         range_key = self._series_range("24h")
         if not range_key:
-            return self._json(400, {"error": "range 参数仅支持 24h 或 7d"})
+            return self._json(400, {"error": "range 参数仅支持 24h、7d 或 30d"})
         f = state_dir() / "snapshot.json"
         if file_sig(f) is None:
             return self._send(503, "{}", "application/json")
@@ -3406,7 +3406,7 @@ class Handler(BaseHTTPRequestHandler):
             if data is None:
                 return None
             raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            return _pack_response(raw)
+            return _storage_response(u, raw)
 
         packed, _ = _ver_cache_load(
             _POOL_SERIES_CACHE, _POOL_SERIES_CACHE_MAX, who, _parts, _build,
@@ -5905,8 +5905,8 @@ def _queue_job_names(body: dict) -> list[str] | None:
     if jnames is None and body.get("job") is not None:
         jnames = [body["job"]] if isinstance(body["job"], str) else body["job"]
     return jnames
-HOST_SERIES_PATH = re.compile(r"/api/host/([^/]+)/series\.json")                # 单机 24h 资源曲线按需只读接口（#528）：GET，复用 users._view_scope 权限隔离
-POOL_SERIES_PATH = re.compile(r"/api/pool/([^/]+)/series\.json")                # 算力池 24h/7d 历史曲线与成员用量按需只读接口（#1153）：GET，复用 pool.user_pools 权限隔离与脱敏
+HOST_SERIES_PATH = re.compile(r"/api/host/([^/]+)/series\.json")                # 单机 24h 原始曲线与共享主机历史曲线（#528）：GET，复用 users._view_scope 权限隔离
+POOL_SERIES_PATH = re.compile(r"/api/pool/([^/]+)/series\.json")                # 算力池 24h/7d/30d 历史曲线与成员用量按需只读接口（#1153）：GET，复用 pool.user_pools 权限隔离与脱敏
 POOL_QUEUE_PATH = re.compile(r"/api/pool/([^/]+)/queue\.json")                  # 算力池等待表分页按需只读接口（#1253）：GET，复用 pool.user_pools 与 users._waiting_rows 权限脱敏
 AVATAR_BODY_MAX_BYTES = 200 * 1024                                              # 头像上传 JSON 请求体上限（128 KiB 原图 Base64 约 171 KiB）
 CLI_READS = re.compile(r"/api/(hosts|projects|disk|disk/public|account/google-email|colab/invitations|colab/drive-oauth-client|colab/pools(?:/colab:[^/]+(?:/members)?)?|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
@@ -6108,8 +6108,8 @@ ROUTES = [
     _R("GET", r"/api/disk", "read", handler="_get_api_disk"),                                   # 本人共享盘用量汇总与总盘余量（#211，api.my_disk）
     _R("GET", r"/api/disk/detail\.json", "read", handler="_get_disk_detail"),                      # 共享盘目录明细与 30 天趋势按需只读接口（#528，复走 users.view_disk）
     _R("GET", r"/api/overview/occ\.json", "read", handler="_get_overview_occ"),                     # 总览时间线 1..7 天占用按需只读接口（#528，复走 users.view_occ）
-    _R("GET", HOST_SERIES_PATH.pattern, "read", handler="_get_host_series"),                       # 单机 24h 资源曲线按需只读接口（#528，复走 users.view_host_series）
-    _R("GET", POOL_SERIES_PATH.pattern, "read", handler="_get_pool_series"),                       # 算力池 24h/7d 历史曲线与成员占用按需只读接口（#1153，复走 users.view_pool_series）
+    _R("GET", HOST_SERIES_PATH.pattern, "read", handler="_get_host_series"),                       # 单机 24h 原始曲线与共享主机历史曲线（#528，复走 users.view_host_series）
+    _R("GET", POOL_SERIES_PATH.pattern, "read", handler="_get_pool_series"),                       # 算力池 24h/7d/30d 历史曲线与成员占用按需只读接口（#1153，复走 users.view_pool_series）
     _R("GET", POOL_QUEUE_PATH.pattern, "read", handler="_get_pool_queue"),                         # 算力池等待表按需分页只读接口（#1253，复走 users.view_pool_queue）
     _R("GET", PROJECT_CONFIG_PATH.pattern, "read", own="new", handler="_get_project_config"),         # 取项目配置（#161、#819）：未登记新项目放行到 handler 回 404，他人已登记仍 403
     _R("GET", PROJECT_READ_PATH.pattern, "read", own="path", handler="_get_project_read"),         # labmon status|disk|records（#52）：只读，普通用户只看自己的项目

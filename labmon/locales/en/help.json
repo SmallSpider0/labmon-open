@@ -80,7 +80,7 @@
   "sec_pool_b2_h": "Weights, usage & history",
   "sec_pool_b2_1": "Under Shared hosts click “+ Add shared host” to pick a server and members. Click Edit to adjust weights or revoke sharing without removing the host.",
   "sec_pool_b2_2": "The fair-share table shows rank, weight, average wait, and cumulative usage per pool or host.",
-  "sec_pool_b2_3": "The right panel shows member usage history (24h/7d; click legend to isolate, toggle GPU/CPU) plus GPU/VRAM/CPU/RAM curves. Per-GPU details stay collapsed by default per pool.",
+  "sec_pool_b2_3": "The right panel shows member usage history (24h/7d/30d; click legend to isolate, toggle GPU/CPU) plus GPU/VRAM/CPU/RAM curves. Per-GPU details stay collapsed by default per pool.",
   "sec_people_title": "People & public access",
   "sec_people_short": "People & access",
   "sec_people_intro": "Manage the team roster, account bindings, usage scopes, and public operations.",

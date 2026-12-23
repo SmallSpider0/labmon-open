@@ -13,6 +13,7 @@ import math
 import posixpath
 from collections.abc import Iterator, Mapping
 from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Collection, NamedTuple, cast
 
@@ -29,7 +30,7 @@ from . import store as DB
 from . import users as U
 from . import util
 from .records import tell
-from .state import file_sig, load_json, read_rows_since, save_json, snapshot, state_dir
+from .state import file_sig, iter_rows, load_json, read_rows_since, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP, ovr_text
 from .worker.keepalive import ka_card_stuck, ka_reclaim_vram
 from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, admission_info, consumes, gpu_shares, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, renew_resume, same_list, shared_wait_tier, target_pause_hit, wait_state, waiting_gpu_n  # noqa: F401
@@ -51,7 +52,7 @@ POOL_DOWN_S = 10 * 60          # 可能认领共享清单的主机（池内、�
 POOL_QUEUE_ITEMS_MAX = 120     # 单池快照 queue.items 首屏保留的排队明细行数（保护 /overview.json 轮询热路径体积，后续经 /api/pool/<id>/queue.json 流式分页加载，#859/#1253）
 POOL_QUEUE_PAGE_LIMIT_MAX = 500  # /api/pool/<id>/queue.json 单次分页上限（#1253）
 UTIL_24H_MIN_COV_S = 3600      # 池级近 24h 平均 GPU 利用率最低采样覆盖门槛（1 小时，避免新机显示假 0%，#1151）
-POOL_SERIES_RANGES: dict[str, tuple[int, int]] = {"24h": (600, 144), "7d": (3600, 168)}  # 算力池历史曲线时间窗：(桶宽秒, 桶数)（#1153）
+POOL_SERIES_RANGES: dict[str, tuple[int, int]] = {"24h": (600, 144), "7d": (3600, 168), "30d": (21600, 120)}  # 算力池历史曲线时间窗：(桶宽秒, 桶数)（#1153）
 POOL_SERIES_TOP_GPU = 6        # 管理员成员历史占用 GPU 口径最多实名展示的 Top 成员数，其余归「其余合并」（#1153）
 POOL_SERIES_TOP_CPU = 3        # 管理员成员历史占用 CPU 口径额外补入的 Top 成员数（与 GPU Top 合并去重，#1153）
 
@@ -3117,7 +3118,7 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
 # ---------- 算力池历史用量曲线（GET /api/pool/<id>/series.json，#1153） ----------
 def _pool_series_window(now: float, range_key: str) -> tuple[int, int, int, float, int, list[int], list[float]]:
     """计算算力池历史曲线对齐的时间桶边界：(bucket_s, n_buckets, start_ts, now_cap, end_ts, ts_list, bucket_eff_s)。
-    24h 按 10 分钟 144 桶，7d 按 1 小时 168 桶；全程使用同一浮点 now_cap 做采样过滤、重叠切分与有效时长计算，仅对外输出取整 end_ts。"""
+    24h 按 10 分钟 144 桶，7d 按 1 小时 168 桶，30d 按 6 小时 120 桶；全程使用同一浮点 now_cap 做采样过滤、重叠切分与有效时长计算，仅对外输出取整 end_ts。"""
     bucket_s, n_buckets = POOL_SERIES_RANGES[range_key]
     floor_end = int(now // bucket_s) * bucket_s
     ceil_end = floor_end + bucket_s if (now - floor_end) >= 10.0 else floor_end
@@ -3208,17 +3209,20 @@ def _host_bucket(brows: list[dict], mps_idxs: frozenset[int]) -> _HostBucket:
     )
 
 
+def _host_bucket_index(row: dict, start: int, step: int, n: int) -> int | None:
+    t = _num_or_none(row.get("t")) if isinstance(row, dict) else None
+    if t is None or not start <= t <= start + step * n:
+        return None
+    return min(n - 1, int((t - start) // step))
+
+
 def _bucket_host_rows(rows: list[dict], start: int, step: int, n: int, mps: frozenset[int]
                       ) -> dict[int, _HostBucket | list[dict]]:
     """只留尾桶原始样本，每次按快照截止时刻重算。保持文件内桶首次出现顺序及末次采样卡数。"""
     groups: dict[int, list[dict]] = {}
-    end = start + step * n
     for row in rows:
-        if isinstance(row, dict):
-            t = _num_or_none(row.get("t"))
-            if t is not None and start <= t <= end:
-                idx = min(n - 1, int((t - start) // step))
-                groups.setdefault(idx, []).append(row)
+        if (idx := _host_bucket_index(row, start, step, n)) is not None:
+            groups.setdefault(idx, []).append(row)
     return {i: group if i == n - 1 else _host_bucket(group, mps) for i, group in groups.items()}
 
 
@@ -3226,6 +3230,17 @@ def _bucket_host_rows(rows: list[dict], start: int, step: int, n: int, mps: froz
 def _read_pool_host_series(path: Path, sig: tuple, start: int, step: int, n: int, mps: frozenset[int]
                            ) -> dict[int, _HostBucket | list[dict]]:
     """文件签名、窗口或 MPS 卡位变化才重扫；快照回退不进缓存。"""
+    if (step, n) == POOL_SERIES_RANGES["30d"]:
+        # 月窗覆盖整份文件，顺读时每凑齐一桶就释放原始行。跨桶乱序时回退到完整分组。
+        packed: dict[int, _HostBucket | list[dict]] = {}
+        for idx, group in groupby(iter_rows(path), lambda r: _host_bucket_index(r, start, step, n)):
+            if idx is None:
+                continue
+            if idx in packed:
+                break
+            packed[idx] = list(group) if idx == n - 1 else _host_bucket(list(group), mps)
+        else:
+            return packed
     return _bucket_host_rows(read_rows_since(path, start, ts_key="t"), start, step, n, mps)
 
 

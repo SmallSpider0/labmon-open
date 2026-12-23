@@ -698,7 +698,18 @@ function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "
 
 // 算力池可视化辅助（#437、#548、#662、#889、#1120）：视角判定、人色统一、逐卡归属（复用 common.js 唯一 hostGpuCards）、双视角卡位条/排行条/资源水位摘要与机架卡
 const POOL_FOLDS = new Set();
-// 算力池历史用量曲线按需缓存与 UI 状态（#1153、#1634）：key 为 `${pid}:${range}`，带单调序号防并发切范围乱序
+// 算力池与共享主机历史用量曲线按需缓存与 UI 状态（#1153、#1634、#1660）：key 按查看者、目标（含 host: 前缀）、窗口隔离，带单调序号防并发切范围乱序
+const POOL_SER_RANGES = ["24h", "7d", "30d"];
+const POOL_SER_BUCKET_S = {"24h": 600, "7d": 3600, "30d": 21600};
+const poolSerRangeOk = range => POOL_SER_RANGES.includes(range);
+const poolSerGapS = range => (range === "30d" ? 900 : range === "7d" ? 300 : 60);
+const poolSerViewerKey = (adminView = poolViewAdmin()) => (LIVE ? `${adminView ? "admin" : "user"}:${String(ME?.name || "").toLowerCase()}` : "static");
+const poolSerCacheKey = (pid, range, adminView = poolViewAdmin()) => `${poolSerViewerKey(adminView)}:${pid}:${range}`;
+function poolHistRangeMeta(range) {
+  if (range === "30d") return {label: t("member.sh_rng_30d"), near: t("member.sh_rng_near_30d"), step: t("member.sh_ph_step_6h"), bucketS: POOL_SER_BUCKET_S["30d"]};
+  if (range === "7d") return {label: t("member.sh_rng_7d"), near: t("member.sh_rng_near_7d"), step: t("member.sh_ph_step_1h"), bucketS: POOL_SER_BUCKET_S["7d"]};
+  return {label: t("member.sh_rng_24h"), near: t("member.sh_rng_near_24h"), step: t("member.sh_ph_step_10m"), bucketS: POOL_SER_BUCKET_S["24h"]};
+}
 const PSER = {};
 let PSER_SEQ = 0;
 let PSER_PREWARM_TIMER = null;
@@ -731,10 +742,10 @@ function poolHistState(pid) {
   if (!PHIST_UI[pid]) PHIST_UI[pid] = {tab: "usage", range: "24h", metric: "gpu", focus: null};
   return PHIST_UI[pid];
 }
-function poolSeriesData(pid, range) {
+function poolSeriesData(pid, range, adminView = poolViewAdmin()) {
   const offline = D?._pool_series?.[pid]?.[range];
   if (offline && typeof offline === "object") return {data: offline, busy: false, err: null};
-  const c = PSER[pid + ":" + range];
+  const c = PSER[poolSerCacheKey(pid, range, adminView)];
   return {data: c?.data || null, busy: !!c?.busy, err: c?.err || null};
 }
 function poolHistVisiblePid(cr = route()) {
@@ -750,9 +761,10 @@ function poolHistVisiblePid(cr = route()) {
   return cur ? cur.id : "";
 }
 function poolSeriesNeedFetch(pid, range, opts = {}) {
-  if (!LIVE || !pid || (range !== "24h" && range !== "7d")) return false;
+  if (!LIVE || !pid || !poolSerRangeOk(range)) return false;
   if (!opts.force && D?._pool_series?.[pid]?.[range]) return false;
-  const k = pid + ":" + range, c = PSER[k], gen = D.generated;
+  const adminView = opts.adminView ?? poolViewAdmin();
+  const k = poolSerCacheKey(pid, range, adminView), c = PSER[k], gen = D.generated;
   if (!opts.force && PSER_SKIP_ENSURE === k) return false;
   if (c && c.busy && !opts.force) return false;
   if (opts.force) return true;
@@ -761,30 +773,32 @@ function poolSeriesNeedFetch(pid, range, opts = {}) {
   if (c.err && c.errGen === gen) return false;
   // 已有缓存时对未显式强制的后台刷新做最小间隔与快照推进差节流，防跨 D.generated 连续重拉风暴
   if (c.data && typeof c.gen === "number" && typeof gen === "number") {
-    const gapS = range === "7d" ? 300 : 60;
+    const gapS = poolSerGapS(range);
     if (Math.abs(gen - c.gen) < gapS && c.fetchedAt && (Date.now() - c.fetchedAt) < PSER_MIN_REFRESH_MS) return false;
   }
   return true;
 }
-function schedulePoolSeriesPrewarm(pid) {
+function schedulePoolSeriesPrewarm(pid, adminView = poolViewAdmin()) {
   if (!LIVE || !pid || document.hidden) return;
   if (D?._pool_series?.[pid]?.["7d"]) return;
-  const k7 = pid + ":7d", c7 = PSER[k7];
+  const viewer = poolSerViewerKey(adminView);
+  const k7 = poolSerCacheKey(pid, "7d", adminView), c7 = PSER[k7];
   if (c7 && (c7.data || c7.busy || c7.gen === D.generated || (c7.err && c7.errGen === D.generated))) return;
   if (PSER_PREWARM_TIMER) clearTimeout(PSER_PREWARM_TIMER);
   const targetGen = D.generated;
   PSER_PREWARM_TIMER = setTimeout(() => {
     PSER_PREWARM_TIMER = null;
     if (!LIVE || document.hidden || D.generated !== targetGen) return;
-    if (poolHistVisiblePid() !== pid || poolHistState(pid).range !== "24h") return;
+    if (poolSerViewerKey() !== viewer || poolHistVisiblePid() !== pid || poolHistState(pid).range !== "24h") return;
     const cur7 = PSER[k7];
     if (cur7 && (cur7.data || cur7.busy || cur7.gen === D.generated || (cur7.err && cur7.errGen === D.generated))) return;
-    loadPoolSeries(pid, "7d", {silent: true});
+    loadPoolSeries(pid, "7d", {silent: true, adminView});
   }, PSER_PREWARM_DELAY_MS);
 }
 function ensurePoolSeries(pid, range, opts = {}) {
   if (!poolSeriesNeedFetch(pid, range, opts)) return false;
-  const k = pid + ":" + range, cur = PSER[k];
+  const adminView = opts.adminView ?? poolViewAdmin();
+  const k = poolSerCacheKey(pid, range, adminView), cur = PSER[k];
   const seq = ++PSER_SEQ;
   PSER[k] = {
     data: cur?.data || null,
@@ -795,18 +809,20 @@ function ensurePoolSeries(pid, range, opts = {}) {
     seq,
     fetchedAt: cur?.fetchedAt || 0,
   };
-  setTimeout(() => loadPoolSeries(pid, range, {seq, force: !!opts.force}));
+  setTimeout(() => loadPoolSeries(pid, range, {seq, force: !!opts.force, adminView}));
   return true;
 }
 async function loadPoolSeries(pid, range, opts = {}) {
-  if (!LIVE || !pid || (range !== "24h" && range !== "7d")) return;
-  const k = pid + ":" + range, gen = D.generated, cur = PSER[k];
+  if (!LIVE || !pid || !poolSerRangeOk(range)) return;
+  const adminView = opts.adminView ?? poolViewAdmin();
+  const viewer = poolSerViewerKey(adminView);
+  const k = poolSerCacheKey(pid, range, adminView), gen = D.generated, cur = PSER[k];
   let seq;
   if (opts.seq != null) {
     if (cur?.seq !== opts.seq) return;
     seq = opts.seq;
   } else {
-    if (!opts.force && !poolSeriesNeedFetch(pid, range)) return;
+    if (!opts.force && !poolSeriesNeedFetch(pid, range, {adminView})) return;
     seq = ++PSER_SEQ;
   }
   const etagKey = "pser:" + k;
@@ -837,15 +853,15 @@ async function loadPoolSeries(pid, range, opts = {}) {
     PSER[k] = {data: prevData, gen: cur?.gen ?? null, busy: false, err: e.message || String(e), errGen: gen, seq, fetchedAt: prevFetchedAt};
     changed = true;
   }
-  const onPoolRange = poolHistVisiblePid() === pid && poolHistState(pid).range === range;
+  const onPoolRange = poolSerViewerKey() === viewer && poolHistVisiblePid() === pid && poolHistState(pid).range === range;
   if (D.generated !== gen) {
     // 刚拿回 200 新数据且差值不大时先立即渲染，不盲目二次全量重拉；仅在 304 确认过期或差值很大时补拉
-    const gapS = range === "7d" ? 300 : 60;
+    const gapS = poolSerGapS(range);
     const staleDelta = typeof dataGen === "number" && typeof D.generated === "number" ? Math.abs(D.generated - dataGen) : gapS;
     const shouldRefetch = wasOk && onPoolRange && !opts.silent && (
       (wasNotModified && staleDelta >= gapS) || staleDelta >= 600
     );
-    if (shouldRefetch) ensurePoolSeries(pid, range);
+    if (shouldRefetch) ensurePoolSeries(pid, range, {adminView});
     if (changed && onPoolRange) {
       if (shouldRefetch) render(false);
       else {
@@ -854,11 +870,11 @@ async function loadPoolSeries(pid, range, opts = {}) {
         try { render(false); } finally { PSER_SKIP_ENSURE = prevSkip; }
       }
     }
-    if (wasOk && !opts.silent && range === "24h" && onPoolRange && !shouldRefetch) schedulePoolSeriesPrewarm(pid);
+    if (wasOk && !opts.silent && range === "24h" && onPoolRange && !shouldRefetch) schedulePoolSeriesPrewarm(pid, adminView);
     return;
   }
   if (changed && onPoolRange) render(false);
-  if (wasOk && !opts.silent && range === "24h" && onPoolRange) schedulePoolSeriesPrewarm(pid);
+  if (wasOk && !opts.silent && range === "24h" && onPoolRange) schedulePoolSeriesPrewarm(pid, adminView);
 }
 function poolHistAct(act, pid, val) {
   if (!pid) return;
@@ -867,10 +883,10 @@ function poolHistAct(act, pid, val) {
     if (st.tab === val) return;
     st.tab = val;
     render(false);
-  } else if (act === "range" && (val === "24h" || val === "7d")) {
+  } else if (act === "range" && poolSerRangeOk(val)) {
     if (st.range === val) return;
     st.range = val;
-    if (PSER_PREWARM_TIMER && val === "7d") { clearTimeout(PSER_PREWARM_TIMER); PSER_PREWARM_TIMER = null; }
+    if (PSER_PREWARM_TIMER && val !== "24h") { clearTimeout(PSER_PREWARM_TIMER); PSER_PREWARM_TIMER = null; }
     render(false);
   } else if (act === "metric" && (val === "gpu" || val === "cpu")) {
     if (st.metric === val) return;
@@ -1464,7 +1480,8 @@ function poolHistTickFmt(t, range) {
 function poolHistRangeTip(t0, bucketS, range, endCap = null) {
   const rawEnd = t0 + bucketS;
   const t1 = typeof endCap === "number" && Number.isFinite(endCap) && endCap > t0 ? Math.min(rawEnd, endCap) : rawEnd;
-  return `${tsMD(t0)} ${tsHM(t0)} ~ ${tsHM(t1)}`;
+  const d0 = tsMD(t0), d1 = tsMD(t1);
+  return d0 !== d1 ? `${d0} ${tsHM(t0)} ~ ${d1} ${tsHM(t1)}` : `${d0} ${tsHM(t0)} ~ ${tsHM(t1)}`;
 }
 function poolHistNiceMax(v, minTop = 1) {
   const x = Math.max(minTop, Number(v) || 0);
@@ -1482,7 +1499,7 @@ function poolHistNiceMax(v, minTop = 1) {
 }
 function poolHistCovText(covered, total, range, opts = null) {
   const steps = opts?.steps || null;
-  const stepTxt = steps?.[range] || t(range === "7d" ? "member.sh_ph_step_1h" : "member.sh_ph_step_10m");
+  const stepTxt = steps?.[range] || poolHistRangeMeta(range).step;
   const showPct = opts?.showPct !== false;
   const n = Math.max(0, Number(total) || 0), cov = Math.max(0, Math.min(n, Number(covered) || 0));
   if (!n) return opts?.emptyText || t("member.sh_ph_no_hist");
@@ -1541,7 +1558,7 @@ function poolHistLineSvg(p, ser, st) {
   const validVals = rawVals.filter(v => typeof v === "number" && Number.isFinite(v));
   if (!validVals.length) {
     return {
-      svg: `<div class="ph-empty sm mut">${esc(t("member.sh_ph_empty_dim", {rng: t(st.range === "7d" ? "member.sh_rng_7d" : "member.sh_rng_24h")}))}</div>`,
+      svg: `<div class="ph-empty sm mut">${esc(t("member.sh_ph_empty_dim", {rng: poolHistRangeMeta(st.range).label}))}</div>`,
       foot: `<div class="ph-foot sm mut"><span class="ph-stat">${esc(poolHistCovText(ser.covered_buckets, n, st.range))}</span></div>`,
     };
   }
@@ -1567,7 +1584,7 @@ function poolHistLineSvg(p, ser, st) {
   const ref90 = tab === "mem" && yMax >= 90
     ? `<line x1="0" x2="${PW}" y1="${Y(90)}" y2="${Y(90)}" stroke="var(--bad)" stroke-dasharray="3 3" stroke-width="1" opacity=".55" vector-effect="non-scaling-stroke"/>` : "";
   const grp = `ph:${p.id}:${st.range}:${tab}`;
-  const bucketS = Number(ser.bucket_s || (st.range === "7d" ? 3600 : 600));
+  const bucketS = Number(ser.bucket_s || poolHistRangeMeta(st.range).bucketS);
   const endCap = typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null;
   const hTot = Number(ser.hosts_total || 0);
   PHKG[grp] = {
@@ -1805,12 +1822,12 @@ function poolHistUsageSvg(p, ser, st, adminView) {
   if (!n || !series.length) {
     if (st.focus) st.focus = null;
     return {
-      svg: `<div class="ph-empty sm mut">${esc(t("member.sh_ph_usage_empty", {rng: t(st.range === "7d" ? "member.sh_rng_7d" : "member.sh_rng_24h"), what: t(met === "cpu" ? "member.sh_ph_usage_cpu" : "member.sh_ph_usage_gpu")}))}</div>`,
+      svg: `<div class="ph-empty sm mut">${esc(t("member.sh_ph_usage_empty", {rng: poolHistRangeMeta(st.range).label, what: t(met === "cpu" ? "member.sh_ph_usage_cpu" : "member.sh_ph_usage_gpu")}))}</div>`,
       foot: `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">${esc(t("member.sh_ph_usage_foot"))}</span><span class="sp"></span>${ctrlHtml}</div>`,
     };
   }
   if (st.focus && !series.some(sr => sr.key === st.focus)) st.focus = null;
-  const rngLbl = t(st.range === "7d" ? "member.sh_rng_near_7d" : "member.sh_rng_near_24h");
+  const rngLbl = poolHistRangeMeta(st.range).near;
   const metLbl = t(met === "cpu" ? "member.sh_ph_eq_cpu" : "member.sh_ph_eq_gpu");
   const defsHtml = `<defs><pattern id="${esc(hatchId)}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="var(--muted)" fill-opacity="0.22"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-opacity="0.55" stroke-width="2" vector-effect="non-scaling-stroke"/></pattern></defs>`;
   return poolHistStackedChart({
@@ -1819,7 +1836,7 @@ function poolHistUsageSvg(p, ser, st, adminView) {
     focus: st.focus,
     range: st.range,
     tipRange: st.range,
-    bucketS: Number(ser.bucket_s || (st.range === "7d" ? 3600 : 600)),
+    bucketS: Number(ser.bucket_s || poolHistRangeMeta(st.range).bucketS),
     endCap: typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null,
     soloMinMax: met === "gpu" ? 0.2 : 1,
     stackMinMax: met === "gpu" ? Math.min(Number(p.gpus || 1), 1) : 2,
@@ -1845,8 +1862,8 @@ function poolHistUsageSvg(p, ser, st, adminView) {
 }
 function poolHistPanel(p, adminView) {
   const st = poolHistState(p.id);
-  ensurePoolSeries(p.id, st.range);
-  const {data: ser, busy, err} = poolSeriesData(p.id, st.range);
+  ensurePoolSeries(p.id, st.range, {adminView});
+  const {data: ser, busy, err} = poolSeriesData(p.id, st.range, adminView);
   const tabs = [
     ["usage", t("member.sh_ph_tab_usage")],
     ["gpu", "GPU"],
@@ -1855,7 +1872,7 @@ function poolHistPanel(p, adminView) {
     ["mem", t("member.sh_res_mem")],
   ];
   const tabBtns = tabs.map(([k, lbl]) => `<button type="button" class="ph-tab${st.tab === k ? " on" : ""}" role="tab" aria-selected="${st.tab === k}" data-ph-tab="${k}" data-pid="${esc(p.id)}">${esc(lbl)}</button>`).join("");
-  const rngBtns = [["24h", "24h"], ["7d", t("member.sh_rng_7d_short")]].map(([k, lbl]) => `<button type="button" class="ph-rng${st.range === k ? " on" : ""}" aria-pressed="${st.range === k}" data-ph-range="${k}" data-pid="${esc(p.id)}">${esc(lbl)}</button>`).join("");
+  const rngBtns = [["24h", "24h"], ["7d", t("member.sh_rng_7d_short")], ["30d", t("member.sh_rng_30d_short")]].map(([k, lbl]) => `<button type="button" class="ph-rng${st.range === k ? " on" : ""}" aria-pressed="${st.range === k}" data-ph-range="${k}" data-pid="${esc(p.id)}">${esc(lbl)}</button>`).join("");
   let bodyHtml = "", footHtml = "", errNote = "";
   if (ser) {
     const out = st.tab === "usage" ? poolHistUsageSvg(p, ser, st, adminView) : poolHistLineSvg(p, ser, st);

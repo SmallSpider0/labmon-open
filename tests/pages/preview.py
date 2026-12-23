@@ -669,19 +669,15 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         cats[cat_of(r.get("kind"))] = cats.get(cat_of(r.get("kind")), 0) + 1
     (out / "records.json").write_text(json.dumps({"rows": rows, "more": False, "cats": cats}, ensure_ascii=False), encoding="utf-8")
     own_projs = (set(acc.projects) if acc is not None else {q["id"] for q in snap.get("projects") or []}) if (who and who[0].role != "admin") else None
-    # 为所有可见算力池写出 24h / 7d 双视角离线合成历史曲线（供 /api/pool/<id>/series.json 零 404 预览，#1153）
+    # 为所有可见算力池与共享独立机写出 24h / 7d / 30d 双视角离线合成历史曲线（供 series.json 零 404 预览，#1153 / #1660）
+    from labmon.pool import POOL_SERIES_RANGES
     is_adm = (not who) or (who[0].role == "admin")
     disk_snap = ev_ctx[0] if (is_adm and ev_ctx and isinstance(ev_ctx[0].get("disk"), dict)) else snap
     _write_disk_assets(out, disk_snap, is_adm=is_adm)
-    for p in (snap.get("pool") or {}).get("pools") or []:
-        if not isinstance(p, dict) or not p.get("id"):
-            continue
-        pdir = out / "api" / "pool" / str(p["id"])
-        pdir.mkdir(parents=True, exist_ok=True)
-        ng = max(1, int(p.get("gpus") or 4))
-        nh = max(1, int(p.get("total") or len(p.get("hosts") or ()) or 2))
-        for rk in ("24h", "7d"):
-            ser = S.pool_series(str(p["id"]), rk, admin=is_adm, now=snap.get("generated") or S.NOW, gpus=ng, hosts_total=nh)
+    def _write_range_series(target_dir: Path, sid: str, ng: int, nh: int) -> None:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for rk in POOL_SERIES_RANGES:
+            ser = S.pool_series(sid, rk, admin=is_adm, now=snap.get("generated") or S.NOW, gpus=ng, hosts_total=nh)
             if isinstance(snap.get("person_colors"), dict):
                 ser_vis = {
                     str(m.get("label") or m.get("key") or "").strip()
@@ -689,7 +685,19 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
                     if isinstance(m, dict) and not m.get("other")
                 }
                 ser["person_colors"] = {k: v for k, v in snap["person_colors"].items() if k in ser_vis}
-            (pdir / f"series_{rk}.json").write_text(json.dumps(ser, ensure_ascii=False), encoding="utf-8")
+            (target_dir / f"series_{rk}.json").write_text(json.dumps(ser, ensure_ascii=False), encoding="utf-8")
+    for p in (snap.get("pool") or {}).get("pools") or []:
+        if not isinstance(p, dict) or not p.get("id"):
+            continue
+        ng = max(1, int(p.get("gpus") or 4))
+        nh = max(1, int(p.get("total") or len(p.get("hosts") or ()) or 2))
+        _write_range_series(out / "api" / "pool" / str(p["id"]), str(p["id"]), ng, nh)
+    for h in snap.get("hosts") or []:
+        sb = h.get("shared_board") if isinstance(h, dict) else None
+        if not isinstance(sb, dict) or not h.get("id") or h.get("pool_id"):
+            continue
+        ng = max(1, int(sb.get("gpus") or 1))
+        _write_range_series(out / "api" / "host" / str(h["id"]), str(h["id"]), ng, 1)
     # 为所有可见 Colab 池写出 24h / 7d / 30d 趋势、供给端视图、成员管理、邀请与账号邮箱（#1173 / #1216 离线零 404 预览）
     cser_map = snap.get("_colab_series") or {}
     chost_map = snap.get("_colab_host") or {}
@@ -1021,24 +1029,29 @@ class Handler(SimpleHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-        if u.path.startswith(pool_pfx) and u.path.endswith("/series.json"):
-            pid = u.path[len(pool_pfx):-len("/series.json")]
-            if pid and "/" not in pid:
-                qs = parse_qs(u.query, keep_blank_values=True)
-                raw_r = qs.get("range")
+        host_pfx = self.prefix + "/api/host/"
+        if (u.path.startswith(pool_pfx) or u.path.startswith(host_pfx)) and u.path.endswith("/series.json"):
+            is_host_ser = u.path.startswith(host_pfx)
+            pfx = host_pfx if is_host_ser else pool_pfx
+            tid = u.path[len(pfx):-len("/series.json")]
+            qs = parse_qs(u.query, keep_blank_values=True)
+            raw_r = qs.get("range")
+            if tid and "/" not in tid and (not is_host_ser or raw_r is not None):
+                from labmon.pool import POOL_SERIES_RANGES
                 rk = "24h" if raw_r is None else (raw_r[0].strip() if len(raw_r) == 1 else "")
-                if rk not in ("24h", "7d"):
-                    body = json.dumps({"error": "range 参数仅支持 24h 或 7d"}, ensure_ascii=False).encode("utf-8")
+                if rk not in POOL_SERIES_RANGES:
+                    body = json.dumps({"error": "range 参数仅支持 24h、7d 或 30d"}, ensure_ascii=False).encode("utf-8")
                     self.send_response(400)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                f_path = Path(self.translate_path(f"{pool_pfx}{pid}/series_{rk}.json"))
+                f_path = Path(self.translate_path(f"{pfx}{tid}/series_{rk}.json"))
                 if f_path.is_file():
                     body = f_path.read_bytes()
-                    etag = f'"preview-{pid}-{rk}-{hashlib.sha256(body).hexdigest()[:12]}"'
+                    etag_kind = "host" if is_host_ser else "pool"
+                    etag = f'"preview-{etag_kind}-{tid}-{rk}-{hashlib.sha256(body).hexdigest()[:12]}"'
                     if self.headers.get("If-None-Match") == etag:
                         self.send_response(304)
                         self.send_header("ETag", etag)
@@ -1052,7 +1065,8 @@ class Handler(SimpleHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                body = json.dumps({"error": "没有这个算力池或无权查看"}, ensure_ascii=False).encode("utf-8")
+                msg = "没有这台共享主机或无权查看" if is_host_ser else "没有这个算力池或无权查看"
+                body = json.dumps({"error": msg}, ensure_ascii=False).encode("utf-8")
                 self.send_response(404)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))

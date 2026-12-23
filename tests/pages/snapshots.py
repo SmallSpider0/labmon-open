@@ -45,10 +45,11 @@ def _series(n: int, lim: float, gpus: int) -> list[dict]:
 
 
 def pool_series(pid: str = "shared", range_key: str = "24h", *, admin: bool = True, now: float = NOW, gpus: int = 4, hosts_total: int = 2) -> dict:
-    """合成算力池历史用量响应（24h 144 桶 / 7d 168 桶，含少量空桶断线与双视角占用分布，供离线预览与契约单测共用，#1153）。"""
+    """合成算力池历史用量响应（24h / 7d / 30d，含少量空桶断线与双视角占用分布，供离线预览与契约单测共用，#1153）。"""
     import math
 
-    bucket_s, n = (3600, 168) if range_key == "7d" else (600, 144)
+    from labmon.pool import POOL_SERIES_RANGES
+    bucket_s, n = POOL_SERIES_RANGES[range_key]
     end_ts = int(now // bucket_s) * bucket_s
     start_ts = end_ts - n * bucket_s
     ts = [start_ts + i * bucket_s for i in range(n)]
@@ -132,6 +133,7 @@ def pool_series(pid: str = "shared", range_key: str = "24h", *, admin: bool = Tr
         oth_c = [round(a_c[i] + c_c[i], 2) for i in range(n)]
         usage = {
             "scope": "user",
+            "members": [],
             "mine": {"gpu_h": round(sum(b_g) * bh, 2), "cpu_h": round(sum(b_c) * bh, 2), "gpu": b_g, "cpu": b_c},
             "others": {"gpu_h": round(sum(oth_g) * bh, 2), "cpu_h": round(sum(oth_c) * bh, 2), "gpu": oth_g, "cpu": oth_c},
         }
@@ -169,6 +171,7 @@ def pool_series(pid: str = "shared", range_key: str = "24h", *, admin: bool = Tr
             "mem": {"avg_pct": ma, "peak_pct": mp_k, "peak_used": mem_used[mi] if mi is not None else None, "peak_total": mem_total[mi] if mi is not None else None, "peak_ts": mts},
         },
         "usage": usage,
+        "person_colors": {},
     }
 
 

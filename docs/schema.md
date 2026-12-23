@@ -181,7 +181,7 @@
 | 文件 | 内容 |
 |---|---|
 | `labmon.db`（权限 `600`） | 内置 SQLite（WAL 模式，Schema v5，需 SQLite ≥ 3.24），含热表、永久累计表、Colab 池底座表与 `store_meta`：<br>• **`events` + `event_hosts`**：看板事件与审计记录（留 1 年），按 `records.EVENT_KINDS` 动态分类；`relaunch` 原始输出仅管理员可见；`worker_slow` 记阶段耗时；`container_new` 带 `started`。<br>• **`hostlog`**：worker 事件续存（留 30 天，按 `(host, dedup)` 去重）。<br>• **`usage`**：worker 与临时主机用量历史（留 30 天，供时间线、平均等待、24h 利用率、失败尝试与写入归因共用）。<br>• **`history`**：各项目采样历史（按项目 `history_hours` 裁剪，删项目时自动清理）。<br>• **`project_totals` / `project_host_totals`**：项目永久累计卡·时与 CPU 核·时。<br>• **`colab_pools` / `colab_pool_members` / `colab_queues` / `colab_jobs` / `colab_attempts` / `colab_leases` / `colab_cu_ledger`**：统一 Colab 池（`colab:<owner>`，任意多成员与 `members_ver`）、0 VM 原生队列（含 `stopping` 停机确认态）、独立保留的执行尝试与按人万分之一 CU 整数守恒拆账（删队列行或空池定义不级联销毁历史尝试与账本；随 `backup.py` 一致冷备，旧备机只读不触发升级）。<br>升级首次读写自动按源指纹幂等无损迁入旧版 JSONL 与存量 `ephemeral/users/<账号>.json` 并改名为 `*.migrated`。 |
-| `overview/series/<主机>.jsonl` | 主机每分钟曲线（留 7 天）：`{t, mem, lim, cpu, thr, nfs, busy, gpu [[已用, 总量, 瞬时利用率, 吃满程度 m10, 占卡率 alloc10]]}`。 |
+| `overview/series/<主机>.jsonl` | 主机每分钟曲线（留 30 天，逐机追加时裁剪，允许 1 小时余量）：`{t, mem, lim, cpu, thr, nfs, busy, gpu [[已用, 总量, 瞬时利用率, 吃满程度 m10, 占卡率 alloc10]]}`。 |
 | `overview/health.json` | 各主机连通与租期状态（`fails`/`down`/`since`/`warned`/`started`/`miss`/`lease_end`）。 |
 | `overview/projects.json` | 已归档项目列表 `{"archived": {id: {id, title, t, revision, by, regs, skipped}}}`。 |
 | `overview/hostcheck.json` | 看板宿主机体检状态与通知去重记录。 |

@@ -7,7 +7,7 @@ worker 推演时用它；用户级主机清单的 [sched]（config.sched）写�
         snapshot.json   最近一次的数据        index.html   渲染好的页面（数据内联）
         health.json     各主机连通状态、最近一次见到的容器启动时间、已发过的租期提醒与 worker 异常推送记录
         disk_alerts.json、collect_alerts.json   共享盘与后台采集的异常推送记录
-        series/<主机>.jsonl   每轮一行：内存工作集、各卡显存与利用率、CPU（保留 7 天）
+        series/<主机>.jsonl   每轮一行：内存工作集、各卡显存与利用率、CPU（保留 30 天）
         colors.json     项目配色（按出现先后取色，记住后不随顺序变）
         ../labmon.db    SQLite WAL 混合存储：events（保留一年）、hostlog（30 天）、usage（30 天，occupancy 用）与 history（见 store.py）
 
@@ -98,7 +98,8 @@ if TYPE_CHECKING:
         def __call__(self, host: dict, remote: str, /, *, stdin: str) -> tuple[int, str]: ...
 
     _Put = Callable[[dict], dict[str, dict]]
-KEEP_S = 7 * 86400
+KEEP_S = 7 * 86400                 # 总览时间线占用
+SERIES_KEEP_S = 30 * 86400         # 按需历史曲线
 SHOW_S = 24 * 3600
 SEP = "@@labmon@@"
 REG = "@@labmon-reg@@"
@@ -607,7 +608,7 @@ def clear_sent(hid: str) -> None:
 
 
 def _series(h: Mapping[str, Any], st: dict, t: float) -> list[dict]:
-    """主机曲线（series/<主机>.jsonl，7 天）记这一轮一行，返回近 SHOW_S 的全部行（页面上的点由 _thin 抽稀，gpu_busy 的 24 小时平均用全部行）。"""
+    """主机曲线（series/<主机>.jsonl，30 天）记这一轮一行，返回近 SHOW_S 的全部行（页面上的点由 _thin 抽稀，gpu_busy 的 24 小时平均用全部行）。"""
     info = st["info"]
     f = state_dir() / "series" / f"{h['id']}.jsonl"
     f.parent.mkdir(parents=True, exist_ok=True)
@@ -622,7 +623,7 @@ def _series(h: Mapping[str, Any], st: dict, t: float) -> list[dict]:
            # 各卡 [已用, 总量, 此刻利用率, 吃满程度近 10 分钟平均（worker 的 gpu_busy.m10，只有保活时按 0，#51）, 近 10 分钟占卡率]
            "gpu": [[round(g.get("used") or 0), round(g.get("total") or 0), g.get("util"), (b := busy.get(g.get("uuid")) or {}).get("m10"), b.get("alloc10")]
                    for g in info.get("gpus", [])]}
-    append_row(f, row, KEEP_S, t, 3600)                      # 一小时修剪一次
+    append_row(f, row, SERIES_KEEP_S, t, 3600)                      # 一小时修剪一次
     return read_rows_since(f, t - SHOW_S, ts_key="t")
 
 
