@@ -2546,6 +2546,7 @@ function colabPoolDriveStrip(pool) {
   const href = `#/disk/drive/${encodeURIComponent(pid)}`;
   const ds = driveStorageForPool(pool);
   let body = "";
+  let rightExtra = "";
   if (pool?.is_owner) {
     if (!ds) {
       body = `<span class="badge b-mute tag-sm">${esc(t("disk.drive_strip_unsynced"))}</span><span class="sm mut">${esc(t("disk.drive_strip_unsynced_desc"))}</span>`;
@@ -2572,10 +2573,20 @@ function colabPoolDriveStrip(pool) {
       ? `<span class="sm num">${t("disk.drive_strip_my_dirs", {size: driveFmtBytes(projSum), count: projects.length})}</span>`
       : `<span class="sm mut">${esc(t("disk.drive_strip_see_shared"))}</span>`;
     body = `${spaceBadge}${mineTxt}`;
+    const myDrive = typeof colabMyDriveOf === "function" ? colabMyDriveOf(pool) : (pool?.my_drive || null);
+    const dm = myDrive && typeof colabDriveShareMeta === "function" ? colabDriveShareMeta(myDrive) : null;
+    if (dm && dm.state === "shared" && !dm.externalAccess) {
+      const setup = typeof colabDriveSetupMeta === "function" ? colabDriveSetupMeta(pool) : null;
+      const readyTip = t(setup?.autoSyncReady ? "colab.md_ready_auto" : "colab.md_ready_share");
+      const openBtn = dm.webViewLink
+        ? `<a class="btn mini-btn" href="${esc(dm.webViewLink)}" target="_blank" rel="noopener noreferrer" data-colab-drive-link="${esc(pid)}">${esc(t("colab.ck_open_drive"))}</a>`
+        : "";
+      rightExtra = `<span class="badge b-ok tag-sm" data-colab-mydrive="${esc(pid)}" data-share-state="shared" ${tip(readyTip)}>${esc(dm.badge)}</span>${openBtn}`;
+    }
   }
   return `<div class="colab-drive-strip" data-colab-drive-strip="${esc(pid)}">
     <span class="colab-drive-strip-l"><b class="sm">Google Drive</b>${body}</span>
-    <a class="colab-drive-strip-lnk sm nw" href="${href}">${esc(t("disk.drive_strip_open"))}</a>
+    <span class="colab-drive-strip-r">${rightExtra}<a class="colab-drive-strip-lnk sm nw" href="${href}">${esc(t("disk.drive_strip_open"))}</a></span>
   </div>`;
 }
 

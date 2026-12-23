@@ -946,12 +946,15 @@ module.exports = function register(ctx) {
     const CP = ovCtx(SP, RR);
     const homeP = page(CP, "#/");
     has(homeP, 'class="hpool-strip"', "总览算力池应以一行水位条并入主机概况");
+    const hStrip = (homeP.match(/<div class="hpool-strip">[\s\S]*?<\/div><a/) || [""])[0];
+    ok(!hStrip.includes('data-help="pool_mode"'), "总览算力池条旁不再错挂 pool_mode 问号");
     has(homeP, "空 <b>1</b>/2 卡", "总览算力池水位条应展示空闲/总卡数");
     has(tips(homeP), "共享清单积压 2 行", "单池积压行数收进负载灯提示");
     ok(!homeP.includes("积压 <b>2</b> 行"), "快捷条不重复展示积压数字");
     has(homeP, 'href="#/pool">算力池详情 →</a>', "总览算力池水位条应附详情入口");
     ok(!homeP.includes("未落机") && !homeP.includes("窃取") && !/class="hpool-strip"[\s\S]*?(?:落机|窃取)/.test(homeP), "总览算力池不该再写落机、窃取");
     const poolP = page(CP, "#/pool");
+    ok(!poolP.includes('data-help="pool_mode"'), "算力池卡头不再冗余挂载 pool_mode 问号");
     has(poolP, "共享清单 1 条；积压 2 行", "池页写共享队列统计");
     // P1-8（已由 #357 项目抽屉「可用算力」取代）：项目抽屉上半区「可用算力」包含模式切换与借用机只读区
     const CA = accCtx(JSON.parse(JSON.stringify(OV)), ADMIN_ME, "#/p/proj-b/manage");
@@ -3934,6 +3937,8 @@ module.exports = function register(ctx) {
     // 2) kpiComputeDrawer 保留 kind=custom 通用临时 Agent 于「其他可用主机」，排除已归入 Colab 池分组的临时主机
     const dComp = drw(C, "#/kpi/compute");
     clean(dComp, "#1397 算力抽屉含 custom 临时 Agent");
+    has(dComp, 'data-help="home_hosts"', "总览算力 KPI 抽屉统一挂载 home_hosts 问号");
+    ok(!dComp.includes('data-help="pool_mode"'), "总览算力 KPI 抽屉不再错挂 pool_mode 问号");
     const iOther = dComp.indexOf(">其他可用主机<");
     ok(iOther > 0, "算力抽屉应展示「其他可用主机」分组");
     const otherSec = dComp.slice(iOther);

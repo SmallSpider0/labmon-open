@@ -926,7 +926,7 @@ function homePoolStrip() {
     : cps.length
     ? `<a class="sm nw hp-more" href="#/colab">${esc(t("member.home_colab_detail_more"))}</a>`
     : `<a class="sm nw hp-more" href="#/pool">${esc(t("member.home_pool_detail_more"))}</a>`;
-  return `<div class="hpool-strip"><span class="hp-lbl sm mut nw">${esc(ps.length ? t("member.home_pool_lbl") : t("member.home_colab_lbl"))}${ps.length ? helpTip("pool_mode") : helpTip("colab_cu")}</span><div class="hp-items">${[...poolItems, ...colabItems].join("")}</div>${moreLink}</div>`;
+  return `<div class="hpool-strip"><span class="hp-lbl sm mut nw">${esc(ps.length ? t("member.home_pool_lbl") : t("member.home_colab_lbl"))}${ps.length ? "" : helpTip("colab_cu")}</span><div class="hp-items">${[...poolItems, ...colabItems].join("")}</div>${moreLink}</div>`;
 }
 // 总览前置「项目与调度」融合卡（#789）：合并原总览 schedCard(true) 与底部项目表，单人单项目且默认权重时自动收起份额对比条
 function projectsSchedCard() {
@@ -1759,7 +1759,7 @@ function kpiComputeDrawer(kd) {
     ch.colabEntries.length ? `<a class="btn mini-btn" href="#/colab">${esc(t("member.home_colab_more"))}</a>` : "",
     `<a class="btn pri mini-btn" href="#/hosts">${esc(t("member.home_kpi_hosts_page_btn"))}</a>`,
   ].filter(Boolean).join("");
-  return dHead(`<span class="hico">${icon("zap")}</span>`, t("member.home_kpi_compute_title"), sub, "", helpTip(usePoolCompute ? "pool_mode" : "home_hosts"))
+  return dHead(`<span class="hico">${icon("zap")}</span>`, t("member.home_kpi_compute_title"), sub, "", helpTip("home_hosts"))
     + `<div class="db">${body}</div>`
     + `<div class="dft kdrw-ft"><span class="sm mut">${esc(t("member.home_kpi_copy_id_hint"))}</span><div class="kdrw-ft-acts">${footBtns}</div></div>`;
 }

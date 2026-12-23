@@ -789,6 +789,103 @@ function memberModel({users = [], admins = [], members = [], allMembers = false,
   const adminsLeft = [...admBy].filter(([low]) => !seen.has(low)).map(([low, a]) => item(a, low));
   return {rows, wRows, totW, adminsLeft, adminLows: new Set(admBy.keys())};
 }
+/**
+ * 水位条/占比条分段按顺序累加，超过 100% 的部分截断（算力池与 Colab 池共用唯一实现）。
+ * @param {Array<{w: number, bg: string, cls?: string, tip?: string, label?: string}>} raw
+ */
+function poolClipSegs(raw) {
+  const segs = [];
+  let sum = 0;
+  for (const s of raw) {
+    if (sum >= 100) break;
+    const w = Math.min(s.w, 100 - sum);
+    if (w <= 0) continue;
+    sum += w;
+    segs.push({...s, w});
+  }
+  return segs;
+}
+/**
+ * 三方共用成员公平排行组件（唯一实现：常规算力池 / 共享主机 / 共享 Colab 池共用；单人 Colab 池保留 3 格摘要）。
+ * @param {{
+ *   title: string,
+ *   titleTip?: string,
+ *   subtitle?: string,
+ *   rightHtml?: string,
+ *   rightTip?: string,
+ *   emptyHtml?: string,
+ *   rows?: Array<{
+ *     name: string,
+ *     user?: string,
+ *     bg: string,
+ *     isSelf?: boolean,
+ *     isAnon?: boolean,
+ *     anonSeq?: number,
+ *     other?: boolean,
+ *     rowTip?: string,
+ *     rankHtml?: string,
+ *     badgesHtml?: string,
+ *     barSegs?: Array<{w: number, bg: string, cls?: string, tip?: string, label?: string}>,
+ *     barTip?: string,
+ *     duePct?: number,
+ *     barEmptyHtml?: string | null,
+ *     statMainHtml: string,
+ *     statSubHtml?: string,
+ *     badgeHtml?: string,
+ *   }>,
+ *   highlightSelf?: boolean,
+ *   idle?: {
+ *     foldKey: string,
+ *     foldOpen: boolean,
+ *     summary: string,
+ *     chips: Array<{name: string, bg: string, tipText: string, extraHtml?: string}>,
+ *   } | null,
+ *   anonIdleText?: string,
+ * }} cfg
+ */
+function poolMemberRankingsHtml(cfg) {
+  const titleTipAttr = cfg.titleTip ? ` ${tip(cfg.titleTip)}` : "";
+  const rightTipAttr = cfg.rightTip ? ` ${tip(cfg.rightTip)}` : "";
+  const hd = `<div class="pm-hd"><div class="pm-hd-l"><span class="sub" style="margin:0"${titleTipAttr}>${esc(cfg.title)}</span>${cfg.subtitle ? `<span class="sm mut">${esc(cfg.subtitle)}</span>` : ""}</div>${cfg.rightHtml ? `<span class="pm-hd-r sm mut num"${rightTipAttr}>${cfg.rightHtml}</span>` : ""}</div>`;
+  const rows = Array.isArray(cfg.rows) ? cfg.rows : [];
+  const hiSelf = !!cfg.highlightSelf;
+  const rowsHtml = rows.map(r => {
+    const isSelf = !!r.isSelf;
+    const cls = r.isAnon ? "pm-row is-anon" : (hiSelf && isSelf ? "pm-row is-self" : "pm-row");
+    const styleAttr = hiSelf && isSelf ? ` style="--pc:${esc(r.bg)}"` : "";
+    const rowTipAttr = r.rowTip ? ` ${tip(r.rowTip)}` : "";
+    let avHtml = "";
+    if (r.isAnon) {
+      avHtml = `<span class="fav sm pm-anon-av num" aria-hidden="true">${esc(String(r.anonSeq ?? ""))}</span>`;
+    } else {
+      const avIn = !r.other ? avatarInner(r.user || r.name) : {has: false, html: esc(pabbr(r.name))};
+      avHtml = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(r.bg)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(r.name))}</span>`;
+    }
+    const nmCls = r.isAnon ? "pm-nm mut" : "pm-nm";
+    const segs = Array.isArray(r.barSegs) ? r.barSegs : [];
+    const duePct = typeof r.duePct === "number" && Number.isFinite(r.duePct) && r.duePct > 0 ? Math.min(100, r.duePct) : 0;
+    const marks = duePct > 0 ? `<b class="due pm-due" style="left:${duePct}%"></b>` : "";
+    const barHtml = r.barEmptyHtml != null
+      ? r.barEmptyHtml
+      : segBar(poolClipSegs(segs), {cls: "bar pm-bar", tip: r.barTip || "", marks});
+    const subInner = `${r.statSubHtml || ""}${r.badgeHtml || ""}`;
+    const statBlock = `<span class="pm-stat-main">${r.statMainHtml}</span>${subInner ? `<span class="pm-stat-sub">${subInner}</span>` : ""}`;
+    return `<div class="${cls}"${styleAttr}${rowTipAttr}><div class="pm-who">${avHtml}${r.rankHtml || ""}<b class="${nmCls}">${esc(r.name)}</b>${r.badgesHtml || ""}</div><div class="pm-bar-wrap">${barHtml}</div><div class="pm-stat sm">${statBlock}</div></div>`;
+  }).join("");
+  let tailHtml = "";
+  if (cfg.idle && Array.isArray(cfg.idle.chips) && cfg.idle.chips.length) {
+    const chips = cfg.idle.chips.map(ch =>
+      `<span class="pm-ichip" ${tip(ch.tipText)}><i class="dot" style="background:${ch.bg}"></i>${esc(ch.name)}${ch.extraHtml || ""}</span>`
+    ).join("");
+    tailHtml = `<details class="dfold pool-idle-mems" data-pfold="${esc(cfg.idle.foldKey)}"${cfg.idle.foldOpen ? " open" : ""}><summary class="sm mut">${esc(cfg.idle.summary)}</summary><div class="pm-ichips">${chips}</div></details>`;
+  } else if (cfg.anonIdleText) {
+    tailHtml = `<div class="pm-idle-note sm mut">${esc(cfg.anonIdleText)}</div>`;
+  }
+  const bodyHtml = rows.length
+    ? `<div class="pm-list">${rowsHtml}</div>`
+    : `<div class="pm-idle-note sm mut">${cfg.emptyHtml || ""}</div>`;
+  return `<div class="pm-sec">${hd}${bodyHtml}${tailHtml}</div>`;
+}
 function avatarInfo(n, kind = "user") {
   if (!LIVE || !n) return null;
   const low = String(n).toLowerCase();

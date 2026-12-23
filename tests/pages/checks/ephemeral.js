@@ -1308,6 +1308,7 @@ module.exports = function register(ctx) {
     run(U, 'popToggle("menu:colab-pool-more", "colab:boss", {route: location.hash}); render(false);');
     const hUsrMore = el(U, "view").innerHTML;
     has(hUsrMore, "池详情", "非池主成员进入他人共享池「更多 ▾」应显示「池详情」而非「编辑」");
+    ok(!hUsrMore.includes("查看机型顺位与近期记录"), "抢卡策略已外提至顶栏，更多菜单不再重复");
     run(U, 'popClose(); render(false);');
     ok(!hUsr.includes("2026-10-05 发放"), "非池主成员视图不得透出池主订阅批次发放日");
     run(U, 'nav("#/colab/edit/colab%3Aboss")');
@@ -3235,14 +3236,25 @@ module.exports = function register(ctx) {
     has(hMineAll, "Drive 完整授权");
     has(hMineAll, "Drive 已就绪");
     has(hMineAll, "待升级供给端");
-    has(hSharedMem, 'data-colab-mydrive="colab:carol"');
-    has(hSharedMem, "https://drive.google.com/drive/folders/fld-carol-boss-1", "shared 态应渲染次级安全 Drive 网页直链");
+    has(hSharedMem, 'data-colab-mydrive="colab:carol" data-share-state="shared"');
+    ok(!hSharedMem.includes('class="colab-mydrive-bar is-ok" data-colab-mydrive="colab:carol"'), "shared 常态不再于顶部渲染大绿条");
+    const carolDriveStrip = (hSharedMem.match(/<div class="colab-drive-strip" data-colab-drive-strip="colab:carol">[\s\S]*?<\/div>/) || [""])[0];
+    has(carolDriveStrip, "已共享", "shared 常态绿胶囊应融入底部 Google Drive 行");
+    has(carolDriveStrip, "https://drive.google.com/drive/folders/fld-carol-boss-1", "shared 态应在底部 Google Drive 行渲染次级安全 Drive 网页直链");
+    has(carolDriveStrip, "去存储页看明细 →", "底部 Google Drive 行保留存储明细入口");
     ok(!hSharedMem.includes("data-compute-ai="), "shared 态顶栏不应再渲染泛用「复制给 AI」按钮");
     has(hSharedMem, 'class="copy-id sm" data-copy="colab:carol"', "shared 态顶栏应提供可点击复制的池 ID");
     has(hSharedMem, 'data-colab-mydrive="colab:frank"');
     has(hSharedMem, 'data-colab-ge-in="mem:colab:frank"', "needs_email 态应提供就地 Google 邮箱输入框而非硬跳账号页");
     has(hSharedMem, 'data-colab-mydrive="colab:grace"');
     has(hSharedMem, 'data-colab-ge-in="mem-fix:colab:grace"', "grant_failed(recipient_invalid) 应提供就地更新邮箱输入框");
+    // 清单收起后，shared 态顶部不渲染大绿条，而 needs_email / grant_failed 异常态顶部仍渲染横幅
+    ok(run(C, 'colabMyDriveStrip({pool_id: "colab:carol", is_owner: false, my_drive: {state: "shared", webViewLink: "https://drive.google.com/drive/folders/fld-1"}})') === "",
+      "shared 常态 colabMyDriveStrip 应返回空串（已收编至底部 Drive 行）");
+    has(run(C, 'colabMyDriveStrip({pool_id: "colab:frank", is_owner: false, my_drive: {state: "needs_email"}})'),
+      'class="colab-mydrive-bar is-warn" data-colab-mydrive="colab:frank"', "needs_email 异常态顶部仍渲染横幅");
+    has(run(C, 'colabMyDriveStrip({pool_id: "colab:grace", is_owner: false, my_drive: {state: "grant_failed", error_code: "recipient_invalid"}})'),
+      'class="colab-mydrive-bar is-bad" data-colab-mydrive="colab:grace"', "grant_failed 异常态顶部仍渲染横幅");
     has(hSharedMem, "邮箱无效或未关联可用 Google 账号", "grant_failed(recipient_invalid) 应展示脱敏可读原因");
     ok(!hSharedMem.includes("去填 Google 邮箱"), "池内成员清单不再渲染硬跳 #/me 的「去填 Google 邮箱」链接");
     page(C, "#/colab");
@@ -3683,19 +3695,27 @@ module.exports = function register(ctx) {
     orderedPools.forEach((poolItem, idx) => {
       const blk = topActBlocks[idx];
       const btnCnt = (blk.match(/<button\b/g) || []).length;
-      const limit = poolItem.is_owner ? 3 : 1;
+      const canAdmMem = !poolItem.is_owner && poolItem.shared && run(COwn, `colabCanManageWeights(${JSON.stringify(poolItem)})`);
+      const limit = poolItem.is_owner || canAdmMem ? 3 : 2;
       ok(btnCnt <= limit, `池卡顶栏按钮数须 <= ${limit}，实际 ${btnCnt}：${blk}`);
       ok(!blk.includes("data-compute-ai=") && !blk.includes(">复制给 AI<"), `池卡顶栏不应再渲染泛用「复制给 AI」按钮：${blk}`);
+      has(blk, run(COwn, 'icon("zap")') + "抢卡策略</button>");
       if (poolItem.is_owner) {
         const memTxt = poolItem.shared || (poolItem.members || []).length >= 2 || Number(poolItem.pending_invites_count || 0) > 0 || Number(poolItem.revocations_count || 0) > 0 ? "成员" : "邀请成员";
         has(blk, run(COwn, 'icon("users")') + memTxt + "</button>");
-        has(blk, run(COwn, 'icon("zap")') + "抢卡策略</button>");
         ok(!blk.includes(">设置</button>"), `池主低频「设置」应收进更多菜单：${blk}`);
         const iMem = blk.indexOf(`>${memTxt}<`), iGrab = blk.indexOf(">抢卡策略<"), iMore = blk.indexOf("更多");
         ok(iMem >= 0 && iGrab > iMem && iMore > iGrab,
           `池主池卡顶栏须按 [${memTxt}] [抢卡策略] [更多 ▾] 排布：${blk}`);
+      } else if (canAdmMem) {
+        has(blk, run(COwn, 'icon("users")') + "成员</button>");
+        const iMem = blk.indexOf(">成员<"), iGrab = blk.indexOf(">抢卡策略<"), iMore = blk.indexOf("更多");
+        ok(iMem >= 0 && iGrab > iMem && iMore > iGrab,
+          `非池主管理员共享池顶栏须按 [成员] [抢卡策略] [更多 ▾] 排布：${blk}`);
       } else {
-        ok(!blk.includes(">抢卡策略<") && !blk.includes(">邀请成员<") && !blk.includes(">成员<"), `非池主成员池卡顶栏不得外提池主一级按钮：${blk}`);
+        ok(!blk.includes(">邀请成员<") && !blk.includes(">成员<"), `普通成员池卡顶栏不外露「成员」按钮：${blk}`);
+        const iGrab = blk.indexOf(">抢卡策略<"), iMore = blk.indexOf("更多");
+        ok(iGrab >= 0 && iMore > iGrab, `普通成员池卡顶栏须按 [抢卡策略] [更多 ▾] 排布：${blk}`);
       }
     });
     // 池主展开「更多 ▾」菜单应包含「设置」并指向原编辑抽屉
@@ -4256,7 +4276,8 @@ module.exports = function register(ctx) {
     run(CMemNew, `D.colab_pools = [${JSON.stringify(newMemPool)}]; D.colab_pools[0].member_stats[1].cu_total = 1.2; render(false);`);
     const hMemDone = el(CMemNew, "view").innerHTML;
     ok(!hMemDone.includes('data-colab-checklist="member"'), "成员跑过首单后上手清单必须自动收起");
-    has(hMemDone, 'data-colab-mydrive="colab:carol"', "清单收起后保留极简目录状态条");
+    has(hMemDone, 'data-colab-mydrive="colab:carol" data-share-state="shared"', "清单收起后已共享状态融入底部 Google Drive 行");
+    ok(!hMemDone.includes('class="colab-mydrive-bar is-ok" data-colab-mydrive="colab:carol"'), "清单收起后顶部不再占高渲染大绿条");
     // 池主手动命令折叠区同样复用 colabDriveAuthGuideBox
     const hOwnerManual = run(CMemNew, 'colabDriveManualFold("colab:boss", {ready: false, syncProtocol: 1, autoSyncReady: false})');
     has(hOwnerManual, 'data-colab-drive-auth-guide="1"', "池主手动命令折叠区必须复用 colabDriveAuthGuideBox");
@@ -5531,12 +5552,20 @@ module.exports = function register(ctx) {
     ok(teamActs.indexOf(">成员<") >= 0 && teamActs.indexOf(">抢卡策略<") > teamActs.indexOf(">成员<"),
       "「成员」应位于「抢卡策略」左侧");
 
-    // 4. 非池主成员视图：保持仅「更多 ▾」，不显示池主一级按钮
+    // 4. 非池主普通成员视图：外露「抢卡策略 + 更多 ▾」；非池主管理员视图：外露「成员 + 抢卡策略 + 更多 ▾」
     const hPeer = page(C, "#/colab/shared/colab%3Apeer");
     const peerActs = (hPeer.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/) || [])[1] || "";
-    has(peerActs, 'data-popmenu="colab-pool-more"', "非池主视图应保持「更多 ▾」");
-    ok(!peerActs.includes(">邀请成员<") && !peerActs.includes(">成员<") && !peerActs.includes(">抢卡策略<"),
-      `非池主不得显示池主一级按钮：${peerActs}`);
+    has(peerActs, `${zapIco}抢卡策略</button>`, "普通成员视图应外露「抢卡策略」");
+    has(peerActs, 'data-popmenu="colab-pool-more"', "普通成员视图应保留「更多 ▾」");
+    ok(!peerActs.includes(">邀请成员<") && !peerActs.includes(">成员<"),
+      `普通成员不得显示「成员/邀请成员」按钮：${peerActs}`);
+    run(C, 'ME = {name: "peer_adm", account: "peer_adm", role: "admin", admin: true, write: true, scopes: ["read", "project", "admin"]}; render(false);');
+    const peerAdmActs = (el(C, "view").innerHTML.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/) || [])[1] || "";
+    has(peerAdmActs, `${usersIco}成员</button>`, "非池主管理员在共享池应外露「成员」");
+    has(peerAdmActs, `${zapIco}抢卡策略</button>`, "非池主管理员在共享池应外露「抢卡策略」");
+    ok(peerAdmActs.indexOf(">成员<") >= 0 && peerAdmActs.indexOf(">抢卡策略<") > peerAdmActs.indexOf(">成员<") && peerAdmActs.indexOf("更多") > peerAdmActs.indexOf(">抢卡策略<"),
+      `非池主管理员顶栏须按 [成员] [抢卡策略] [更多 ▾] 排布：${peerAdmActs}`);
+    run(C, 'ME = {name: "solo", account: "solo", admin: false, write: true};');
 
     // 5. #1426 独立「成员与邀请」抽屉（#/colab/edit/<pid>/members）与池主「设置」抽屉（#/colab/edit/<pid>）彻底分离
     const parsed = run(C, 'parseDrw("#/colab/edit/colab%3Asolo/members")');
@@ -5827,7 +5856,7 @@ module.exports = function register(ctx) {
     };
 
     const C = mkCtx(ovSrc, snap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", fetch: fakeFetch, me: bossMe});
-    // 1. 顶部 4 段并发条图例、公平参照（#1 / .due / .pm-over / 超额 / 待补 / 7天限额 / 空闲成员折叠）与单人池不虚构超额
+    // 1. 顶部 4 段并发条图例、共用 .pm-row 成员排行（近 7 天同口径 / 仅超用标克制「超用」/ 无「待补」「正常」「is-self」紫框 / 7天限额 / 空闲成员折叠）与单人池不虚构超用
     const h = page(C, "#/colab/mine/colab%3Aboss");
     clean(h, "#1646 colab_invite 共享拼卡池主视图");
     has(h, 'class="pbar-leg colab-slim-leg');
@@ -5835,16 +5864,53 @@ module.exports = function register(ctx) {
     has(h, "待命 ");
     has(h, "申请 ");
     has(h, "手工 ");
+    has(h, "近 7 天 CU · 实色为保底内 · 斜纹为超保底 · 竖线为保底参考");
+    has(h, "近 7 天合计 ");
     has(h, 'class="due pm-due"');
     has(h, "pm-over");
-    has(h, "超额");
-    has(h, "待补");
-    has(h, "colab-pm-row");
+    has(h, ">超用</span>");
+    ok(!h.includes(">待补</span>") && !h.includes(">超额</span>"), "Colab 共享池应去掉噪眼的「待补」绿标，统一仅标克制的「超用」");
+    has(h, 'class="pm-row"');
+    has(h, 'class="pm-stat-main"');
+    has(h, 'class="pm-stat-sub"');
+    ok(!/<span class="pm-stat-sub">[^<]*·/.test(h), "成员统计次行不应出现折行前导 ·");
+    ok(!h.includes("colab-pm-row") && !h.includes("pm-row is-self"), "Colab 共享池复用共用 .pm-row，不再使用 colab-pm-row 或本人整行高亮框");
+    has(h, 'class="badge b-ok pm-me">你</span>');
     has(h, "7天 12.4/50.0 CU");
     has(h, 'class="dfold pool-idle-mems" data-pfold="colab-idle:colab:boss"');
     has(h, "claire");
     has(h, "#1");
     has(h, 'data-colab-timeline="colab:boss"', "#1647 应渲染 Colab 池内轻量时间线");
+    // 历史趋势面板 ? 移至右下角 CU | 占卡时长 切换器旁，不再挂在右上角
+    const chHd = (h.match(/<div class="pool-hist-panel colab-hist-panel"[\s\S]*?<div class="ph-hd">([\s\S]*?)<\/div>\s*(?:<div class="ph-err|<div class="ph-svg-wrap)/) || [])[1] || "";
+    const chCtrl = (h.match(/<div class="ph-u-ctrl">([\s\S]*?)<\/div>\s*<\/div>/) || [])[1] || "";
+    ok(chHd && !chHd.includes('data-help="colab_usage"'), "Colab 历史趋势右上角不再挂载 colab_usage 问号");
+    has(chCtrl, 'data-help="colab_usage"', "Colab 历史趋势问号应移至右下角 CU | 占卡时长 切换器旁");
+
+    // 极小用量门槛（< 1.0 CU）与全历史 CU 口径错位回归：555.1 全历史 + 0 近 7 天 vs 10.0 全历史 + 0.0051 近 7 天
+    const tinySnap = structuredClone(snap);
+    tinySnap.colab_pools[0].member_stats = [
+      {user: "boss", role: "owner", cu_total: 555.1, cu_7d: 0, weight: 1, due_share: 0.5, actual_share: 0, fair_rank: 1, fair_state: "ok", running: 0, queued: 0},
+      {user: "amy", role: "member", cu_total: 10.0, cu_7d: 0.0051, weight: 1, due_share: 0.5, actual_share: 1.0, fair_rank: 2, fair_state: "ok", running: 1, queued: 0},
+    ];
+    const CTiny = mkCtx(ovSrc, tinySnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe});
+    const hTiny = page(CTiny, "#/colab/mine/colab%3Aboss");
+    const tinyPm = (hTiny.match(/<div class="pm-sec">[\s\S]*?<div class="pool-res-box">/) || [""])[0];
+    has(tinyPm, "0.0 CU</b><span class=\"mut num\"> (0%)</span>", "boss 行应按近 7 天 0 CU (0%) 展示，严禁混用 555.1 累计 CU");
+    has(tinyPm, "0.0051 CU</b><span class=\"mut num\"> (100%)</span>", "amy 行应按近 7 天 0.0051 CU (100%) 展示");
+    ok(!tinyPm.includes(">555.1 CU<"), "555.1 全历史 CU 不应直接出现在行尾数值中");
+    has(tips(tinyPm), "555.1", "全历史累计 CU 应保留在悬停 tooltip 中");
+    ok(!tinyPm.includes("pm-over") && !tinyPm.includes(">超用</span>"), "近 7 天全池 < 1.0 CU（fair_state=ok）时绝不可画超用斜纹或标「超用」");
+
+    // 达到 >= 1.0 CU 且后端返回 over / under 时：仅 over 画斜纹并标「超用」，under 不标「待补」
+    const overSnap = structuredClone(tinySnap);
+    overSnap.colab_pools[0].member_stats[0] = {...overSnap.colab_pools[0].member_stats[0], cu_7d: 2.0, actual_share: 2 / 14, fair_rank: 1, fair_state: "under"};
+    overSnap.colab_pools[0].member_stats[1] = {...overSnap.colab_pools[0].member_stats[1], cu_7d: 12.0, actual_share: 12 / 14, fair_rank: 2, fair_state: "over"};
+    const hOver = page(mkCtx(ovSrc, overSnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe}), "#/colab/mine/colab%3Aboss");
+    const overPm = (hOver.match(/<div class="pm-sec">[\s\S]*?<div class="pool-res-box">/) || [""])[0];
+    has(overPm, "pm-over", "fair_state=over 时应渲染超保底斜纹");
+    has(overPm, ">超用</span>", "fair_state=over 时应标克制的「超用」");
+    ok(!overPm.includes(">待补</span>") && !overPm.includes(">正常</span>"), "under/ok 态不渲染噪眼的「待补」或「正常」徽标");
 
     const soloSnap = structuredClone(snap);
     soloSnap.colab_pools[0].members = ["boss"];
@@ -5852,7 +5918,7 @@ module.exports = function register(ctx) {
     soloSnap.colab_pools[0].member_stats = [{user: "boss", role: "owner", cu_total: 10, cu_7d: 5, weight: 1, due_share: 1, actual_share: 1, fair_rank: null, fair_state: "ok", running: 1, queued: 0}];
     const CSolo = mkCtx(ovSrc, soloSnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: bossMe});
     const hSolo = page(CSolo, "#/colab/mine/colab%3Aboss");
-    ok(!hSolo.includes(">超额<") && !hSolo.includes("fair-rk"), "单人池不得虚构超额态或公平顺位");
+    ok(!hSolo.includes(">超用<") && !hSolo.includes("fair-rk"), "单人池不得虚构超用态或公平顺位");
 
     // 2. 历史趋势图：新 Tab（CPU/内存）、CU/占卡时长切换、peak_ts / cu.avg 与 CPU 缺上限退化无 NaN/null%
     has(h, 'data-ch-tab="cpu"');
@@ -5958,23 +6024,23 @@ module.exports = function register(ctx) {
     ok(!calmDiag.includes("连续报错") && !calmDiag.includes("连续限流"), "无报错时不渲染告警角标");
     has(calmDiag, "最近巡检 ");
 
-    // 8. 非池主成员紧凑个人态势条
+    // 8. 非池主共享池撤掉重复 3+1 个人态势卡，左栏直接以成员用量开篇，最快开跑收进排队区标题右侧
     const amySnap = structuredClone(snap);
     amySnap.colab_pools[0].is_owner = false;
     const CAmy = mkCtx(ovSrc, amySnap, {hash: "#/colab/shared/colab%3Aboss", filename: "overview.js", me: {name: "amy", role: "user", account: true, admin: false, write: true, own: ["proj-a"], hosts: [], pools: ["colab:boss"], scopes: ["read", "project"]}});
     const hAmy = page(CAmy, "#/colab/shared/colab%3Aboss");
-    clean(hAmy, "#1646 非池主成员紧凑个人态势条");
-    has(hAmy, 'data-colab-me-strip="colab:boss"');
-    has(hAmy, "活跃 / 排队");
-    has(hAmy, "近 7 天 CU");
-    has(hAmy, "公平顺位");
+    clean(hAmy, "#1646 非池主共享池无 3+1 态势卡");
+    ok(!hAmy.includes("colab-me-strip") && !hAmy.includes("data-colab-me-strip"), "共享池应撤掉重复的 3+1 个人态势卡");
+    has(hAmy, '<div class="pool-ws-left"><div class="pm-sec">', "共享池左栏应直接从成员用量开始与右栏趋势顶部平齐");
+    has(hAmy, 'class="colab-q-myeta', "最快开跑提示应收进排队区");
     has(hAmy, "最快开跑");
 
     // 9. 英文模式零裸中文
     const CEn = mkCtx(ovSrc, snap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: {...bossMe, lang: "en", resolved_lang: "en"}});
     const hEn = page(CEn, "#/colab/mine/colab%3Aboss");
     const enStrip = hEn.replace(/Boss 共享池|Boss 精简授权池|Boss 旧版供给端池|Carol 协作共享池|Frank 缺邮箱池|Grace 共享异常池|拼卡示例|研究项目 [AB]|实验 [AB]|主项目|训练示例/g, "");
-    ok(!enStrip.includes("运行 ") && !enStrip.includes("超额") && !enStrip.includes("待补") && !enStrip.includes("池事件") && !enStrip.includes("估算单价") && !enStrip.includes("提交："), "英文模式不应残留 #1646 新增裸中文");
+    ok(!enStrip.includes("运行 ") && !enStrip.includes("超用") && !enStrip.includes("待补") && !enStrip.includes("超额") && !enStrip.includes("近 7 天合计") && !enStrip.includes("池事件") && !enStrip.includes("估算单价") && !enStrip.includes("提交："), "英文模式不应残留 #1646/#1652 新增裸中文");
+    has(hEn, "7d total ");
     has(hEn, "GPU-hours");
     has(hEn, "Memory");
     has(hEn, "Pool events");
@@ -6177,7 +6243,7 @@ module.exports = function register(ctx) {
     ok(tlEmptyEn && !/[\u4e00-\u9fff]/.test(tlEmptyEn), "英文模式空池时间线不应含裸中文：" + tlEmptyEn);
     has(tlEmptyEn, "No running or queued jobs in this window");
 
-    // 4. PR #1649 R2 P2 回归：个人态势条超 50 项预览外排队 ETA
+    // 4. PR #1649 R2 / #1652 回归：排队区最快开跑提示覆盖超 50 项预览外排队 ETA
     const p2Snap = structuredClone(snap);
     const p2Pool = p2Snap.colab_pools[0];
     p2Pool.is_owner = false;
@@ -6200,24 +6266,24 @@ module.exports = function register(ctx) {
     };
     const CP2 = mkCtx(ovSrc, p2Snap, {hash: "#/colab/shared/colab%3Aboss", filename: "overview.js", fetch: p2Fetch, me: amyMe});
     const hP2Before = page(CP2, "#/colab/shared/colab%3Aboss");
-    const stripBefore = (hP2Before.match(/<div class="colab-me-strip"[\s\S]*?<\/div>\s*<\/div>/) || [""])[0];
-    ok(stripBefore.includes("前 50 项外"), "qN>0 且本人任务在预览前 50 项外时应显示「前 50 项外」：" + stripBefore);
-    ok(!stripBefore.includes("无排队"), "qN>0 时绝不得显示「无排队」：" + stripBefore);
+    const etaBefore = (hP2Before.match(/<span class="colab-q-myeta[\s\S]*?<\/span>/) || [""])[0];
+    ok(etaBefore.includes("前 50 项外"), "qN>0 且本人任务在预览前 50 项外时应在排队区显示「前 50 项外」：" + etaBefore);
+    ok(!etaBefore.includes("无排队"), "qN>0 时绝不得显示「无排队」：" + etaBefore);
     await run(CP2, 'loadColabQueueMore("colab:boss", {foldKey: "cpq:colab:boss"})');
     const hP2After = el(CP2, "view").innerHTML;
-    const stripAfter = (hP2After.match(/<div class="colab-me-strip"[\s\S]*?<\/div>\s*<\/div>/) || [""])[0];
+    const etaAfter = (hP2After.match(/<span class="colab-q-myeta[\s\S]*?<\/span>/) || [""])[0];
     const expEta = run(CP2, `tsHM(${amyStartTs})`);
-    ok(stripAfter.includes(expEta), `分页加载出本人排队项后应立刻显示真实最快开跑时间 ${expEta}：${stripAfter}`);
-    ok(!stripAfter.includes("前 50 项外") && !stripAfter.includes("无排队"), "加载后不应继续显示前 50 项外或无排队");
+    ok(etaAfter.includes(expEta), `分页加载出本人排队项后应立刻显示真实最快开跑时间 ${expEta}：${etaAfter}`);
+    ok(!etaAfter.includes("前 50 项外") && !etaAfter.includes("无排队"), "加载后不应继续显示前 50 项外或无排队");
 
-    // 英文模式 + qN>0 但无更多分页可拉（异常兜底）
+    // 英文模式 + qN>0 但无更多分页可拉（异常兜底，走排队空态行）
     const p2EnSnap = structuredClone(p2Snap);
     p2EnSnap.colab_pools[0].waiting = [];
     p2EnSnap.colab_pools[0].waiting_total = 0;
     const CP2En = mkCtx(ovSrc, p2EnSnap, {hash: "#/colab/shared/colab%3Aboss", filename: "overview.js", me: {...amyMe, lang: "en", resolved_lang: "en"}});
     const hP2En = page(CP2En, "#/colab/shared/colab%3Aboss");
-    const stripEn = (hP2En.match(/<div class="colab-me-strip"[\s\S]*?<\/div>\s*<\/div>/) || [""])[0];
-    ok(!/[\u4e00-\u9fff]/.test(stripEn), "英文模式个人态势条不应含裸中文：" + stripEn);
-    ok(stripEn.includes("Unknown") && !stripEn.includes("None queued"), "qN>0 且无预览时英文应显示 Unknown 而非 None queued：" + stripEn);
+    const etaEn = (hP2En.match(/<span class="colab-q-myeta[\s\S]*?<\/span>/) || [""])[0];
+    ok(!/[\u4e00-\u9fff]/.test(etaEn), "英文模式排队区最快开跑提示不应含裸中文：" + etaEn);
+    ok(etaEn.includes("Unknown") && !etaEn.includes("None queued"), "qN>0 且无预览时英文应显示 Unknown 而非 None queued：" + etaEn);
   });
 };

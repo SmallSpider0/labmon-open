@@ -338,7 +338,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 
 `/overview.json` 的 `colab_pools[]` 另有以下摘要。
 
-- `member_stats[]` 保留账号、角色、累计 CU、占卡和排队数，增加 `weight/cu_7d/member_cu_limit`。`due_share` 为权重占比，`actual_share` 为近 7 天池任务 CU 占比。多人池按 CU 除以权重升序给出 `fair_rank`，从 1 起，同分并列。相对权重份额高出或低于 15% 以上时 `fair_state` 分别为 `over` 或 `under`，其余为 `ok`。总用量为零时实际份额为 0，状态为 `ok`。单人池顺位为 `null`，状态为 `ok`。
+- `member_stats[]` 保留账号、角色、累计 CU、占卡和排队数，增加 `weight/cu_7d/member_cu_limit`。`due_share` 为权重占比，`actual_share` 为近 7 天池任务 CU 的实际占比，总用量为零时为 0。多人池按 CU 除以权重升序给出 `fair_rank`，从 1 起，同分并列。是否超用以 `fair_state` 为准。近 7 天池总用量低于 1 CU 时全员为 `ok`；达到 1 CU 后，实际占比相对权重占比偏高或偏低超过 15% 时分别为 `over` 或 `under`，其余为 `ok`。单人池顺位为 `null`，状态为 `ok`。
 - `timeline` 含 `now/win_start/win_end`（Unix 秒）、`days`（回溯天数）、`truncated`（历史是否截断）、`lanes[]`、`items[]`。总览以快照 `generated` 为 `now`，默认回溯 24 小时（`days=1`）。`win_start = now - days × 86400`，`win_end` 覆盖当前时刻、所有时间块和收尾线。空池两个数组均为空，`truncated=false`。
 - 已完成和失败的尝试只要与历史窗相交就保留真实起止时间。总览最多保留最近开始的 400 条，单池接口最多 1500 条，有更早的记录被省略时 `truncated=true`。在跑和停止中的尝试不占历史名额。尝试按开始时间、尝试编号升序排列，再附排队推演。
 - 每行含 `id/host_id/label/accel/state/card_deadline/is_virtual`，状态为 `running/idle/planned`。虚槽的 `host_id` 为空串，未知截止时间为 `null`。拼卡任务共用一行。

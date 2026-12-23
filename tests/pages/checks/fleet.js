@@ -986,6 +986,8 @@ module.exports = function register(ctx) {
     has(drwNew, "共享调度目录"); has(drwNew, "成员项目目录范围"); has(drwNew, "{user}"); has(drwNew, "{person}"); has(drwNew, "{disk_dir}");
     has(drwNew, 'data-help="pool_edit"', "算力池抽屉应挂载 pool_edit 问号指引");
     has(drwNew, 'data-help="pool_mode"', "算力池抽屉提交模式应挂载 pool_mode 问号指引");
+    const emptyPoolHtml = page(accCtx({...structuredClone(OV), pool: {pools: []}}, ADMIN_ME), "#/pool");
+    ok(!emptyPoolHtml.includes('data-help="pool_mode"'), "算力池空态页标题旁不再错挂 pool_mode 问号");
     has(drwNew, 'data-help="pool_weight"', "算力池抽屉成员权重应挂载 pool_weight 问号指引");
     ok(/id="plurpwarn"[^>]*display:none/.test(drwNew), "#800：未选普通成员时不应显示多人池目录围栏提醒");
     has(drwNew, "可选常驻调度主机"); has(drwNew, 'class="dfold pl-fleet" data-plfold="fleet"'); has(drwNew, "<b>从组内服务器登记常驻（2 台）</b>");

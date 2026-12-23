@@ -1695,6 +1695,9 @@ def _timeline_view(pid, who, now, cards, rows, projection, *, days: int = 1, tru
                 lanes=list(lanes.values()), items=items)
 
 
+FAIR_STATE_MIN_CU = 1.0
+
+
 def _member_shares(rows: list[dict], pool: Mapping[str, Any]) -> None:
     entries = {r["user"]: (pool["member_cu_7d"][r["user"]], pool["member_weights"][r["user"]]) for r in rows}
     ranks = WP.fair_ranks(entries)
@@ -1705,7 +1708,7 @@ def _member_shares(rows: list[dict], pool: Mapping[str, Any]) -> None:
         cu, weight = entries[user]
         due, actual = weight / weights, cu / total if total else 0.0
         state = "ok"
-        if ranks and total:
+        if ranks and total >= FAIR_STATE_MIN_CU:
             if actual > due * 1.15:
                 state = "over"
             elif actual < due * 0.85:

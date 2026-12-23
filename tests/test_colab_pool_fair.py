@@ -104,6 +104,22 @@ class ColabFairScheduleTest(MediumTest):
                 join_colab_pool(self.pid, actor.name, who=self.owner)
             self.assertEqual(CP.views.pool_queue(self.pid, actor, 50, 1)["items"][0]["name"], "batch_50")
 
+    def test_member_share_state_min_cu(self):
+        for total, expected in ((0.0051, ["ok", "ok"]), (0.9999, ["ok", "ok"]), (1.0, ["over", "under"])):
+            with self.subTest(total=total):
+                rows = [{"user": "alice"}, {"user": "bob"}]
+                CP.views._member_shares(rows, {"member_cu_7d": {"alice": total, "bob": 0},
+                                               "member_weights": {"alice": 1, "bob": 1}})
+                self.assertEqual([r["actual_share"] for r in rows], [1.0, 0.0])
+                self.assertEqual([r["due_share"] for r in rows], [0.5, 0.5])
+                self.assertEqual([r["fair_rank"] for r in rows], [2, 1])
+                self.assertEqual([r["fair_state"] for r in rows], expected)
+
+        rows = [{"user": "alice"}, {"user": "bob"}]
+        CP.views._member_shares(rows, {"member_cu_7d": {"alice": 0.5, "bob": 0.5},
+                                       "member_weights": {"alice": 1, "bob": 1}})
+        self.assertEqual([r["fair_state"] for r in rows], ["ok", "ok"])
+
     def test_member_share_and_timeline(self):
         self.assertTrue(all(r["fair_state"] == "ok" for r in self.overview()["member_stats"]))
         self.charge()

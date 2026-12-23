@@ -133,6 +133,8 @@ declare global {
   function route(h?: string, bg?: any): any;
   function pickEntityItem<T>(items: T[], reqId: string | null | undefined, getId: (item: T) => string): T | null;
   function entitySwitcher(cfg: {ariaLabel: string; headHtml?: string; items: Array<{id: string; label: string; href: string; dot: "ok" | "warn" | "bad" | "off" | "acc"; meta?: string; tip?: string}>; activeId: string}): string;
+  function poolClipSegs(raw: Array<{w: number; bg: string; cls?: string; tip?: string; label?: string}>): Array<{w: number; bg: string; cls?: string; tip?: string; label?: string}>;
+  function poolMemberRankingsHtml(cfg: {title: string; titleTip?: string; subtitle?: string; rightHtml?: string; rightTip?: string; emptyHtml?: string; rows?: Array<{name: string; user?: string; bg: string; isSelf?: boolean; isAnon?: boolean; anonSeq?: number; other?: boolean; rowTip?: string; rankHtml?: string; badgesHtml?: string; barSegs?: Array<{w: number; bg: string; cls?: string; tip?: string; label?: string}>; barTip?: string; duePct?: number; barEmptyHtml?: string | null; statMainHtml: string; statSubHtml?: string; badgeHtml?: string}>; highlightSelf?: boolean; idle?: {foldKey: string; foldOpen: boolean; summary: string; chips: Array<{name: string; bg: string; tipText: string; extraHtml?: string}>} | null; anonIdleText?: string}): string;
   function syncEntitySwitcherScroll(): void;
   function scrollDrawerTo(pane: any, target: any, pad?: number, opts?: {block?: "start" | "nearest"}): boolean;
   function poll(signal?: any, grabOnly?: boolean): any;

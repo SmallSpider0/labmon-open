@@ -1301,7 +1301,7 @@
   "pool_dev_burst": "Burst",
   "pool_dev_burst_tip": "No contention on {scope}; bursting onto idle GPUs accrues no fair-share debt.",
   "pool_row_stat_occ": "<b class=\"num\">{used}</b> GPU(s)<span class=\"mut num\"> ({pct}%)</span>",
-  "pool_row_stat_q": "<span class=\"mut\">·</span> Q <b class=\"num\">{n}</b>",
+  "pool_row_stat_q": "Q <b class=\"num\">{n}</b>",
   "pool_mem_empty_none": "No members running or queued",
   "pool_mem_empty_host": "This host is idle; no members running or queued",
   "pool_mem_empty_pool": "This pool is idle; no members running or queued",
