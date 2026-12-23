@@ -1826,8 +1826,9 @@ def _insert_event_row(conn: sqlite3.Connection, ev: JsonRow, *, bump_scopes: boo
     if bump_scopes:
         for h in sorted(all_hosts):
             _bump_gen(conn, f"events_h:{h}")
-        if not all_hosts and kind == "override" and target is not None:
-            _bump_gen(conn, f"events_p:{target}")
+        if not all_hosts:
+            for pid in {project, target if kind == "override" else None} - {None}:
+                _bump_gen(conn, f"events_p:{pid}")
 
 
 def _hostlog_params(hid: str, ev: JsonRow) -> tuple[str, float, str, str | None, str | None, str | None, str, str]:
@@ -2137,7 +2138,7 @@ def project_events_sig(
     *,
     include_usage: bool = False,
 ) -> tuple[Any, ...]:
-    """本项目关联主机集合与项目级全局指令的轻量单调版本签名（唯一实现，#1589）：
+    """本项目关联主机集合、无主机项目事件与全局指令的轻量单调版本签名（唯一实现，#1589）：
     仅读 store_meta 中本项目及关联主机的代次，隔离无关主机高频写入 hostlog/usage 导致的缓存击穿。"""
     migrate_events()
     migrate_hostlogs()
@@ -3142,6 +3143,15 @@ def _finalize_project_totals_by_host(buckets: _TotalsDeltas) -> dict[str, dict[s
             entry["by_gpu"] = by_gpu
         out.setdefault(pid, {})[hid] = entry
     return out
+
+
+def has_unsettled_usage(pid: str) -> bool:
+    """复用结算水位与裁剪规则，仍有待入账用量时不复用空闲快照。"""
+    path = db_path()
+    if not _readable_db(path):
+        return False
+    with _read_conn(path) as conn:
+        return bool(_read_unsettled_usage_rows(conn, [pid]))
 
 
 def _read_unsettled_usage_rows(

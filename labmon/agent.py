@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from .worker.osutil import file_lock
+import copy
 import hashlib
 import json
 import re
@@ -37,7 +38,7 @@ from .config import (
     STANDALONE_DATA_ROOT, STALE_S, active_hosts,
 )
 from .records import log_events
-from .state import file_sig, load_json, save_json, state_dir, state_root, write_atomic
+from .state import cached_json, file_sig, load_json, save_json, state_dir, state_root, write_atomic
 from .worker.pure import merge_probe_delta, probe_hashes, sync_content_hash
 
 if TYPE_CHECKING:
@@ -568,11 +569,10 @@ def _apply_hb_overlay(hid: str, sf: Path, raw: dict, *, copy_top: bool = False) 
     return dict(raw) if copy_top else raw
 
 
-def _load_state(hid: str) -> dict | None:
-    """统一读取 Agent 主机最近同步状态：每次独立 load_json 反序列化（彻底隔离外部读者如 overview._annotate 的原地嵌套改写），
-    并叠加受磁盘 file_sig 守卫的纯心跳时间戳。"""
+def _load_state(hid: str, *, readonly: bool = False) -> dict | None:
+    """可写读者（如 overview._annotate）独立反序列化。项目只读同一代上报，裁剪后再复制。"""
     sf = _state_file(hid)
-    raw = load_json(sf, None)
+    raw = cached_json(sf) if readonly else load_json(sf, None)
     if not isinstance(raw, dict):
         return None
     return _apply_hb_overlay(hid, sf, raw)
@@ -1717,7 +1717,7 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None, *, verify
     spec = C.probe_spec(cfg, host)
     register_probe_spec(hid, str(cfg["id"]), spec)
 
-    st = _load_state(hid)
+    st = _load_state(hid, readonly=True)
     if not isinstance(st, dict) or not st.get("last_sync"):
         return None, "等待 Agent 首次连接"
     age = now - float(st["last_sync"])
@@ -1778,7 +1778,7 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None, *, verify
         if found_c is not None:
             mapped_c.append(dict(found_c, id=str(c["id"])))
     out["checks"] = mapped_c
-    return out, None
+    return copy.deepcopy(out), None
 
 
 def worker_run_out(h: dict, sub: str, args: list[str], gpus: str | None = None, **opts: Any) -> tuple[int, str]:
