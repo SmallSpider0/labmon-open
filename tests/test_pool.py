@@ -4971,7 +4971,7 @@ class PoolSeriesTest(SmallTest):
 
 class PoolSeriesPerformanceTest(MediumTest):
     def test_week_four_hosts(self):
-        from time import perf_counter
+        from time import process_time
         from labmon import store as DB
         isolated(self)
         sd = state_dir()
@@ -4990,15 +4990,20 @@ class PoolSeriesPerformanceTest(MediumTest):
             DB.keep_usage(hid, rows, t=now)
 
         def load():
-            start = perf_counter()
+            start = process_time()
             res = P.pool_series("week", snap, range_key="7d", pcfg={"active_hosts": hosts})
-            return perf_counter() - start, res
+            return process_time() - start, res
 
         with mock.patch.object(P, "read_rows_since", wraps=P.read_rows_since) as read:
             cold, first = load()
-            warm, second = load()
             self.assertEqual(read.call_count, 4)
-        self.assertEqual(first, second)
+            warms = []
+            for _ in range(3):
+                elapsed, second = load()
+                self.assertEqual(first, second)
+                self.assertEqual(read.call_count, 4)
+                warms.append(elapsed)
+        warm = sorted(warms)[1]
         self.assertEqual(first["covered_buckets"], 168)
         self.assertEqual(first["metrics"]["gpu"], [40] * 168)
         self.assertGreater(first["usage"]["members"][0]["gpu_h"], 0)

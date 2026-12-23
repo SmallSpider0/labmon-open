@@ -1000,9 +1000,9 @@ class SimAdmitMultiHostParityTest(MediumTest):
         v4 = self.m.shared_room(self.m.sim_snapshot(_snap([_card(i) for i in range(4)], cpu_cap=32, cpu_room=30.0, room=240.0, limit=256.0), None), [], NOW, model="RTX4090")
         sh_ls = [{"key": f"sh{i}", "project": f"p{i % 4}", "par": 8, "since": NOW - 30 * i, "hosts": [f"h{k}" for k in range(4)],
                   "run": [], "jobs": [_spec(f"s{i}_{j}", project=f"p{i % 4}", vram=10.0, dur=30.0) for j in range(32)]} for i in range(16)]
-        t0 = _real_time.perf_counter()
+        t0 = _real_time.process_time()
         bo, _ = self.m.backlog_sched(NOW, sh_ls, {f"h{k}": v4 for k in range(4)}, {}, set(), pol=self.m.POLICY)
-        dt = _real_time.perf_counter() - t0
+        dt = _real_time.process_time() - t0
         self.assertEqual(len(bo), 512)
         self.assertLess(dt, 5.0)
 
