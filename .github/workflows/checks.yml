@@ -275,19 +275,22 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.8"
+      - name: 安装独立 Python 3.8（避免公网 Docker 限流与 Ubuntu 发行版缺失预编译包）
+        run: |
+          python3 -m pip install --quiet uv
+          uv python install 3.8
+          PY38="$(uv python find 3.8)"
+          echo "PY38=$PY38" >> "$GITHUB_ENV"
       - name: Python 3.8 编译并导入
         working-directory: labmon
         run: |
-          python --version
-          python -m py_compile labmon_worker.py labmon_ephemeral.py labmon_agent.py worker/*.py probe.py
-          python -c "import labmon_worker, labmon_ephemeral, labmon_agent, worker, worker.pure, probe"
+          "$PY38" --version
+          "$PY38" -m py_compile labmon_worker.py labmon_ephemeral.py labmon_agent.py worker/*.py probe.py
+          "$PY38" -c "import labmon_worker, labmon_ephemeral, labmon_agent, worker, worker.pure, probe"
       # 总控后台挂的 tools/issue_watch.py 在本机的系统 Python（3.8）上跑，经 labmon.state（复用 worker.pure）读写状态
       - name: Python 3.8 编译并跑 tools/issue_watch.py
         run: |
-          python -m py_compile tools/issue_watch.py tools/py38_smoke.py labmon/state.py labmon/worker/pure.py
-          LABMON_STATE="$(mktemp -d)" python -I tools/issue_watch.py seen
+          "$PY38" -m py_compile tools/issue_watch.py tools/py38_smoke.py labmon/state.py labmon/worker/pure.py
+          LABMON_STATE="$(mktemp -d)" "$PY38" -I tools/issue_watch.py seen
       - name: Python 3.8 真实入口无副作用冒烟（worker / probe / agent / ephemeral）
-        run: python tools/py38_smoke.py
+        run: "$PY38" tools/py38_smoke.py
