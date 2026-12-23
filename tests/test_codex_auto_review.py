@@ -151,6 +151,33 @@ def _make_pr(
 class TestAutoReviewLogic(SmallTest):
     """覆盖过滤、同仓/fork PR 匹配、权限边界、去重、复审与竞态复核。"""
 
+    def test_target_event_before_checks(self):
+        pr = dict(_make_pr(), updated_at="2026-12-08T01:20:00Z")
+        event = {"action": "synchronize", "pull_request": pr}
+        old = {"author_association": "OWNER", "body": CAR.REVIEW_COMMENT_BODY, "created_at": pr["created_at"]}
+        client = FakeGitHubClient(prs={42: pr}, comments={42: [old]})
+        self.assertTrue(CAR.evaluate_auto_review(event, client, has_pat=True).should_comment)
+        self.assertNotIn(("list_open_prs", None), client.calls)
+        self.assertNotIn("list_workflow_runs", [name for name, _ in client.calls])
+        client.comments[42].append(dict(old, created_at=pr["updated_at"]))
+        client.timeline[42] = [{"event": "ready_for_review", "created_at": "2026-12-08T01:30:00Z"}]
+        for action in ("synchronize", "ready_for_review", "reopened"):
+            result = CAR.evaluate_auto_review(dict(event, action=action), client, has_pat=True)
+            self.assertEqual(result.reason, "already_requested_for_head_sha")
+        client.comments.clear()
+        client.reviews[42] = [{"user": {"login": CAR.CODEX_BOT_LOGIN}, "commit_id": pr["head"]["sha"]}]
+        self.assertFalse(CAR.evaluate_auto_review(event, client, has_pat=True).should_comment)
+
+    def test_target_checks_payload_and_live_pr(self):
+        pr = _make_pr()
+        for bad in (_make_pr(draft=True), _make_pr(state="closed"), _make_pr(author_association="NONE")):
+            for payload, live in ((bad, pr), (pr, bad)):
+                client = FakeGitHubClient(prs={42: live})
+                result = CAR.evaluate_auto_review({"pull_request": payload}, client, has_pat=True)
+                self.assertFalse(result.should_comment)
+        client = FakeGitHubClient(prs={42: _make_pr(head_sha="bbb2222")})
+        self.assertEqual(CAR.evaluate_auto_review({"pull_request": pr}, client, has_pat=True).reason, "head_sha_mismatch")
+
     def test_no_pat_skips_without_api_calls(self) -> None:
         client = FakeGitHubClient(prs={42: _make_pr()})
         ev = _make_event(pull_requests=[{"number": 42, "head": {"sha": "aaa1111"}}])
@@ -924,32 +951,34 @@ class TestWorkflowAndDocsContract(SmallTest):
             # YAML 1.1 中 `on:` 会被解析为 True
             on_block = parsed.get("on") if "on" in parsed else parsed.get(True)
             self.assertIsInstance(on_block, dict)
-            wr = on_block["workflow_run"]
-            self.assertEqual(wr["workflows"], ["checks"])
-            self.assertEqual(wr["types"], ["completed"])
+            self.assertEqual(on_block, {"pull_request_target": {"types": ["opened", "synchronize", "reopened", "ready_for_review"]}})
             perms = parsed["permissions"]
             self.assertEqual(
                 perms,
                 {"actions": "read", "contents": "read", "issues": "read", "pull-requests": "read"},
             )
             self.assertFalse(parsed["concurrency"]["cancel-in-progress"])
-            self.assertIn("github.event.workflow_run.head_sha", parsed["concurrency"]["group"])
+            self.assertIn("github.event.pull_request.head.sha", parsed["concurrency"]["group"])
 
         # 核心文本结构与安全红线断言（零依赖，任何环境均执行）
-        self.assertIn('workflows: ["checks"]', text)
-        self.assertIn("types: [completed]", text)
+        self.assertIn("pull_request_target:", text)
+        self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", text)
+        self.assertIn("github.event.pull_request.draft == false", text)
+        for role in CAR.ALLOWED_ASSOCIATIONS:
+            self.assertIn(f"github.event.pull_request.author_association == '{role}'", text)
         self.assertIn("actions: read", text)
         self.assertIn("contents: read", text)
         self.assertIn("issues: read", text)
         self.assertIn("pull-requests: read", text)
         self.assertNotRegex(text, r"(?m)^\s*(contents|issues|pull-requests|actions|statuses):\s*write\b")
         self.assertIn("cancel-in-progress: false", text)
-        self.assertIn("codex-auto-review-${{ github.event.workflow_run.head_sha }}", text)
+        self.assertIn("codex-auto-review-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}", text)
         self.assertIn("ref: ${{ github.event.repository.default_branch }}", text)
         self.assertIn("persist-credentials: false", text)
         # 严禁 checkout PR head
-        self.assertNotIn("ref: ${{ github.event.workflow_run.head_sha }}", text)
-        self.assertNotIn("ref: ${{ github.event.workflow_run.head_branch }}", text)
+        self.assertNotIn("ref: ${{ github.event.pull_request.head.sha }}", text)
+        self.assertEqual(text.count("actions/checkout@"), 1)
+        self.assertIn("sparse-checkout: |\n            tools/codex_auto_review.py\n          sparse-checkout-cone-mode: false", text)
         # 严禁在 if: 中直接引用 secrets.（GitHub Actions 语法报错）
         self.assertIsNone(re.search(r"(?m)^\s*if:.*secrets\.", text))
         # 读写分离：decide 步骤不注入 CODEX_REVIEW_PAT 原文，comment 步骤必传 EXPECTED_HEAD_SHA 与 GITHUB_TOKEN
@@ -965,7 +994,7 @@ class TestWorkflowAndDocsContract(SmallTest):
 
     def test_agents_md_under_20kb_limit(self) -> None:
         size = AGENTS_FILE.stat().st_size
-        self.assertLessEqual(size, 20480, f"AGENTS.md 字节数 {size} 超过 20480 字节（20 KB）上限")
+        self.assertLessEqual(size, 20000, f"AGENTS.md 字节数 {size} 超过 20000 字节上限")
 
     def test_workflow_docs_synchronized(self) -> None:
         docs = (

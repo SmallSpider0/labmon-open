@@ -1,14 +1,13 @@
-# 协作者 PR 在 checks CI 全绿后自动以维护者身份触发 Codex 主审（Issue #885）。
+# 协作者 PR 与 checks CI 并行自动以维护者身份触发 Codex 主审（Issue #885）。
 # 安全原则：
-# 1. workflow_run 在默认分支运行，仅稀疏检出默认分支上的只读判定脚本，绝不检出 PR head 代码（免疫 fork 供应链风险）。
+# 1. pull_request_target 使用受信任的工作流，仅稀疏检出默认分支上的只读判定脚本，绝不检出 PR head 代码（免疫 fork 供应链风险）。
 # 2. 读写分离：顶层只授予只读权限，只读查询全用默认 GITHUB_TOKEN；仅确认触发时才在独立步骤注入最小权限 CODEX_REVIEW_PAT 发单行评论。
 # 3. 外部 fork 仓库未配置 CODEX_REVIEW_PAT 时静默跳过（退出码 0），不报红。
 name: codex-auto-review
 
 on:
-  workflow_run:
-    workflows: ["checks"]
-    types: [completed]
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   actions: read
@@ -18,14 +17,16 @@ permissions:
 
 # 同一 head_sha 串行执行，避免并发重复评论消耗额度
 concurrency:
-  group: codex-auto-review-${{ github.event.workflow_run.head_sha }}
+  group: codex-auto-review-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
   cancel-in-progress: false
 
 jobs:
   auto-review:
     if: >-
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success'
+      github.event.pull_request.draft == false &&
+      (github.event.pull_request.author_association == 'OWNER' ||
+       github.event.pull_request.author_association == 'MEMBER' ||
+       github.event.pull_request.author_association == 'COLLABORATOR')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

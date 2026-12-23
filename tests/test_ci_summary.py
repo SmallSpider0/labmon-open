@@ -393,7 +393,7 @@ class CiSummarySmallTest(SmallTest):
         self.assertNotIn("pyright-trial", text)
         for needle in (
             "name: checks", "tests-fast:", "tests-large:", "  tests:", "  worker-py38:",
-            'python-version: ["3.11", "3.12", "3.13"]', "--size small,medium --workers 2",
+            "--size small,medium --workers 2",
             "ruff check labmon tools", "ruff check --target-version py38 --select F",
             "tools/check_installed_pkg.py", "pyright==1.1.414", "tools/type_gate.py pyright",
             "typescript@7.0.2", "tools/type_gate.py checkjs", "LABMON_REQUIRE_TSC",
@@ -411,7 +411,15 @@ class CiSummarySmallTest(SmallTest):
             self.assertIn(cmd, static)
             self.assertNotIn(cmd, matrix)
         self.assertIn("typescript@7.0.2", matrix)
-        self.assertEqual(matrix.count('python-version: ["3.11", "3.12", "3.13"]'), 3)
+        expression = """python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11","3.12","3.13"]') }}"""
+        self.assertEqual(matrix.count(expression), 3)
+
+    def test_worker_py38_setup(self) -> None:
+        worker = CHECKS_YML.read_text(encoding="utf-8").split("  worker-py38:")[1]
+        self.assertNotIn("container:", worker)
+        for step in ('runs-on: ubuntu-latest', 'uv python install 3.8', 'uv python find 3.8',
+                     '"$PY38" -m py_compile', 'import labmon_worker', 'tools/issue_watch.py seen', '"$PY38" tools/py38_smoke.py'):
+            self.assertIn(step, worker)
 
     def test_summary_cli_requires_all_static_outcomes(self) -> None:
         with tempfile.TemporaryDirectory() as td:

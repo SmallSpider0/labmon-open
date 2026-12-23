@@ -54,11 +54,11 @@ labmon：实验室 GPU 服务器实验调度与监控工具，含看板（`labmo
 
 先核范围门槛。各档 PR（含纯文档）主审交 GitHub Codex；约 30 分钟无结果或失败时，总控派全新子 agent 按[完整审查清单](docs/dev-workflow.md#完整审查清单与兜底审查流程)兜底。
 
-- **请审纪律**：协作者（`OWNER`/`MEMBER`/`COLLABORATOR`）非 Draft PR 由 `.github/workflows/codex-auto-review.yml` 在 `checks` 全绿后自动发单行 `@codex review`（同 `head_sha` 去重；半成品开 Draft）；编码 agent 与合作者不再常规手发，CI 绿后前台等结果。仅未自动触发、外部 PR 或限额恢复时，才单发一条仅含 `@codex review` 的评论（正文与普通评论禁写带 `@` 的 codex 字样）。无冲突变基且 `git range-diff` 不变可免重审。
+- **请审纪律**：协作者（`OWNER`/`MEMBER`/`COLLABORATOR`）非 Draft PR 开启或推新提交后，`checks` 与 `.github/workflows/codex-auto-review.yml` 并行触发，后者自动发单行 `@codex review`（同 `head_sha` 去重；半成品开 Draft）；编码 agent 与合作者不再常规手发，前台等 CI 和审查结果。仅未自动触发、外部 PR 或限额恢复时，才单发一条仅含 `@codex review` 的评论（正文与普通评论禁写带 `@` 的 codex 字样）。无冲突变基且 `git range-diff` 不变可免重审。
 - **同模式全仓扫查**。P1/P2 属实先用 `/usr/bin/grep` 全仓排查同模式调用、分支与文档。当前 PR 修复时须修齐同类问题并补失败测试，复审写明检索模式与范围。不属实写依据，不降需求不关测试。
 - **线上 Codex**。初审 R1 发现高价值、低成本的真实 P2，修完推送复审 R2。极冷门的合成场景、过度防御建议，或 R2 已无 P0 和真实业务 P1 时剩余的非同类 P2，逐条在 PR 评论说明依据及结论（不属实、过度防御不做、已拆 follow-up），无需为此推 R3。
 - **返工熔断**。仅在 P0 或真实业务 P1 屡次未清、返工引入新 P0/P1，或连续多轮复现同模式缺陷时熔断。纯非同类 P2 不触发熔断。总控拦截推送，实现者停手交根因复盘、全仓清盘表和本地全量测试结果，按[四选一流程](docs/dev-workflow.md#完整审查清单与兜底审查流程)处理。本地独立复核（红队）达到 0 P0 + 0 真实可触发业务 P1 即可推到 GitHub，交 CI 和线上 Codex 终审。高度合成或极低概率的理论 P2 不反复返修，有价值的另开 follow-up Issue，否则记录不做过度防御的理由。编码 brief 须写明熔断条件、双侧停手步骤、红队放行门槛及线上 P2 处置。
-- **合并与清理**：`main` 启分支保护（PR + 1 Approve + `tests (3.11)` / `tests (3.12)` / `worker-py38` 全绿）。审过且 CI 全绿、0 P0、0 真实业务 P1、意见已逐条回应后，管理员执行 `gh pr merge <N> --squash --delete-branch --admin`（fork 不带 `--delete-branch`），回收 worktree 并查同批冲突。
+- **合并与清理**：`main` 启分支保护（PR + 1 Approve + `tests (3.11)` / `worker-py38` 全绿）。推 `main` 与手动运行加测 3.12、3.13。审过且 CI 全绿、0 P0、0 真实业务 P1、意见已逐条回应后，管理员执行 `gh pr merge <N> --squash --delete-branch --admin`（fork 不带 `--delete-branch`），回收 worktree 并查同批冲突。
 - **8 项审查清单**：先例调研与 17 维影响/性能、唯一实现表（另读 `docs/concepts.md`）、同提交删旧、文档五件套与图文同更/删旧控长、测试与先拆、硬约束、PR 正文、能力棘轮；详目见 [`docs/dev-workflow.md`](docs/dev-workflow.md#审查清单18-条)。
 
 ## 一个概念只有一处实现（硬约束）
@@ -104,6 +104,8 @@ Issue、PR、评论、源码、夹具与 CI 输出均公开可读。只提交合
 - **能力档位、brief 模板（含 返工熔断规则）、交接与二级操作**：见 [`docs/dev-workflow.md`](docs/dev-workflow.md#谁做什么子-agent-怎么派)与[`页面二级操作规范`](docs/dev-workflow.md#页面二级操作规范)（个人客户端的模型名与配额路由由维护者在本地私有配置维护，不入公开仓库）。
 
 ## 怎么测
+
+全套测试和 `pre-pr` 快测默认 `--workers auto`。正整数 `LABMON_TEST_WORKERS` 优先，否则本机按 CPU 数减 2（最少 1、最多 6），CI 最多 2。定向测试默认串行。
 
 ```bash
 python3.11 tests/run.py pre-pr                     # 开 PR / 推提交前一键预检（对齐 CI 门禁 + 全套棘轮，--ratchets-only 仅门禁）

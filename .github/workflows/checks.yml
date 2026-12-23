@@ -83,7 +83,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11","3.12","3.13"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -149,7 +149,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11","3.12","3.13"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -209,13 +209,13 @@ jobs:
           retention-days: 7
 
   tests:
-    # 轻量汇总门控：保持 check 名为 tests (3.11) / tests (3.12) / tests (3.13)，完全兼容 main 分支保护与 codex-auto-review.yml
+    # 轻量汇总门控：保持 check 名为 tests (3.11) / tests (3.12) / tests (3.13)，PR 仅生成 3.11，推 main 和手动运行完整矩阵
     needs: [static-gates, tests-fast, tests-large]
     if: always()
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11","3.12","3.13"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -271,19 +271,25 @@ jobs:
     # （str.removeprefix 等）要执行到才报错，这里抓不到，写 worker 与探针时自己避开
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    container: public.ecr.aws/docker/library/python:3.8-slim
     steps:
       - uses: actions/checkout@v5
+      - name: 安装独立 Python 3.8（避免公网 Docker 限流与 Ubuntu 发行版缺失预编译包）
+        run: |
+          python3 -m pip install --quiet uv
+          uv python install 3.8
+          PY38="$(uv python find 3.8)"
+          echo "PY38=$PY38" >> "$GITHUB_ENV"
       - name: Python 3.8 编译并导入
         working-directory: labmon
         run: |
-          python --version
-          python -m py_compile labmon_worker.py labmon_ephemeral.py labmon_agent.py worker/*.py probe.py
-          python -c "import labmon_worker, labmon_ephemeral, labmon_agent, worker, worker.pure, probe"
+          "$PY38" --version
+          "$PY38" -m py_compile labmon_worker.py labmon_ephemeral.py labmon_agent.py worker/*.py probe.py
+          "$PY38" -c "import labmon_worker, labmon_ephemeral, labmon_agent, worker, worker.pure, probe"
       # 总控后台挂的 tools/issue_watch.py 在本机的系统 Python（3.8）上跑，经 labmon.state（复用 worker.pure）读写状态
       - name: Python 3.8 编译并跑 tools/issue_watch.py
         run: |
-          python -m py_compile tools/issue_watch.py tools/py38_smoke.py labmon/state.py labmon/worker/pure.py
-          LABMON_STATE="$(mktemp -d)" python -I tools/issue_watch.py seen
+          "$PY38" -m py_compile tools/issue_watch.py tools/py38_smoke.py labmon/state.py labmon/worker/pure.py
+          LABMON_STATE="$(mktemp -d)" "$PY38" -I tools/issue_watch.py seen
       - name: Python 3.8 真实入口无副作用冒烟（worker / probe / agent / ephemeral）
-        run: python tools/py38_smoke.py
+        run: |
+          "$PY38" tools/py38_smoke.py

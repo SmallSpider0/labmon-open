@@ -51,12 +51,13 @@ query($owner: String!, $name: String!, $number: Int!) {
 fragment Reactions on ReactionConnection { nodes { content createdAt user { login } } }
 """
 FAILED = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE", "ERROR"}
+REQUIRED_CHECKS = {"tests (3.11)", "worker-py38"}
 GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 RESULTS = {
     "merged": (0, "已合并"), "closed": (0, "已关闭"), "ready_to_merge": (0, "CI 通过，审查无意见"),
     "draft": (2, "草稿不会自动请审"), "conflict": (2, "有冲突，先变基"),
     "ci_failed": (2, "检查失败"), "codex_findings": (2, "有审查意见"),
-    "codex_failed": (3, "审查失败，可派兜底审查"), "codex_timeout": (3, "审查超时，可派兜底审查"),
+    "codex_failed": (3, "审查失败，可派兜底审查"), "codex_timeout": (3, "审查超时，请核对自动请审记录或派兜底审查"),
     "timeout": (3, "等待超时，请重查"), "query_failed": (1, "查询失败"),
     "ci_running": (4, "等待检查"), "codex_waiting": (4, "等待请审"), "codex_running": (4, "审查中"),
 }
@@ -82,7 +83,7 @@ def _latest_reaction(data: dict[str, Any]) -> str | None:
                 if not _by_bot(c) and is_review_request(c.get("authorAssociation"), c.get("body"))]
     if floor is None and len(requests) != 1:
         return None
-    # 人工请审可能早于检查启动，只有匹配请审评论时允许这段时差。
+    # 请审可能早于检查启动，只有匹配请审评论时允许这段时差。
     current = [(at, c) for c in requests if (at := parse_iso8601(c.get("createdAt")))
                and (floor is None or at >= floor - PR_RUN_CLOCK_SKEW)]
     targets = []
@@ -153,9 +154,12 @@ def evaluate_pr(data: dict[str, Any], *, ci_green_since: float | None, now: floa
 
     checks = data.get("statusCheckRollup") or []
     failures = []
-    green = bool(checks)
+    pending = REQUIRED_CHECKS.copy()
+    green = True
     for check in checks:
         outcome = check.get("conclusion") or check.get("state") or check.get("status")
+        if outcome == "SUCCESS":
+            pending.discard(check.get("name") or check.get("context"))
         if outcome in FAILED:
             failures.append({"name": check.get("name") or check.get("context") or "未命名检查",
                              "url": check.get("detailsUrl") or check.get("targetUrl") or ""})
@@ -163,7 +167,10 @@ def evaluate_pr(data: dict[str, Any], *, ci_green_since: float | None, now: floa
             green = False
     if failures:
         return dict(result, status="ci_failed", failures=failures)
-    if not green:
+    if pending or not green:
+        review = _review_status(data, overdue=False)
+        if review in ("codex_findings", "codex_failed"):
+            return dict(result, status=review)
         return dict(result, status="ci_running")
     since = now if ci_green_since is None else ci_green_since
     return dict(result, status=_review_status(data, now - since >= codex_timeout), ci_green_since=since)
