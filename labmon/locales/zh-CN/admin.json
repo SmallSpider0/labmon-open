@@ -1301,7 +1301,7 @@
   "pool_dev_burst": "突发",
   "pool_dev_burst_tip": "{scope}当前无多人争卡，借用空卡不计入竞争账",
   "pool_row_stat_occ": "占 <b class=\"num\">{used}</b> 卡<span class=\"mut num\">（{pct}%）</span>",
-  "pool_row_stat_q": "<span class=\"mut\">·</span> 排 <b class=\"num\">{n}</b>",
+  "pool_row_stat_q": "排 <b class=\"num\">{n}</b>",
   "pool_mem_empty_none": "暂无成员占卡或排队",
   "pool_mem_empty_host": "当前本机空闲，暂无成员占卡或排队",
   "pool_mem_empty_pool": "当前全池空闲，暂无成员占卡或排队",

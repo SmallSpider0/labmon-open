@@ -886,6 +886,14 @@ function colabCanManageWeights(p) {
 }
 
 /**
+ * 统一判定池卡顶栏是否外露独立「成员」入口（池主或非池主管理员查看共享池时为 true）。
+ * @param {any} p
+ */
+function colabHasMembersEntry(p) {
+  return !!(p && (p.is_owner || (colabCanManageWeights(p) && colabIsShared(p))));
+}
+
+/**
  * Colab 池排队行状态徽标唯一映射（waitingTable 与 rankTip 共用）。
  * @param {any} x
  */
@@ -2029,7 +2037,7 @@ function colabHistUsageCtrl(p, st) {
   const btns = [["cu", t("colab.hist_metric_cu")], ["gpu_h", t("colab.hist_metric_gpu_h")]].map(([k, lbl]) =>
     `<button type="button" class="${st.metric === k ? "on" : ""}" aria-pressed="${st.metric === k}" data-ch-metric="${k}" data-cpid="${esc(p.pool_id)}">${esc(lbl)}</button>`
   ).join("");
-  return `<div class="ph-u-ctrl"><div class="seg colab-hist-mseg" role="group" aria-label="${esc(t("colab.hist_metric_aria"))}">${btns}</div></div>`;
+  return `<div class="ph-u-ctrl"><div class="seg colab-hist-mseg" role="group" aria-label="${esc(t("colab.hist_metric_aria"))}">${btns}</div>${helpTip("colab_usage")}</div>`;
 }
 
 /**
@@ -2256,7 +2264,6 @@ function colabHistPanel(p) {
     <div class="ph-hd">
       <div class="ph-tabs" role="tablist" aria-label="${esc(t("colab.hist_tabs_aria"))}">${tabBtns}</div>
       <span class="sp"></span>
-      ${helpTip("colab_usage")}
       <div class="ph-rngs" role="group" aria-label="${esc(t("colab.hist_rngs_aria"))}">${rngBtns}</div>
     </div>
     ${errNote}${bodyHtml}${footHtml}
@@ -2393,75 +2400,48 @@ function colabHostMetrics(h, fallback = null) {
 }
 
 /**
- * 共享池非池主成员的紧凑个人态势条（我的活跃/排队、近 7 天 CU vs 限额、公平顺位/状态、最快预计开跑）。
+ * 提取非池主成员最快预计开跑提示（复用 colabQueueView 分页缓存，避免前 50 项外误判无排队）。
  * @param {any} p
- * @param {any[]} stats
- * @param {Array<{host: any, wc: any, id: string}>} liveEntries
- * @param {number} now
+ * @param {number} [now]
+ * @returns {{text: string, tip: string} | null}
  */
-function colabMyPoolStrip(p, stats, liveEntries, now) {
-  if (p.is_owner || !ME?.name) return "";
+function colabMyQueueEtaInfo(p, now = (D?.generated || Date.now() / 1000)) {
+  if (!p || p.is_owner || !ME?.name) return null;
   const meLow = String(ME.name).toLowerCase();
-  const meStat = stats.find(m => String(m.user || "").toLowerCase() === meLow) || null;
-  // 合并预览 p.waiting 与已加载分页缓存 COLAB_Q_MORE[pid]，避免第 51 项之后的本人任务被误判为「无排队」
+  const stats = Array.isArray(p.member_stats) ? p.member_stats : [];
+  const meStat = stats.find(m => String(m?.user || "").toLowerCase() === meLow) || null;
   const qv = colabQueueView(p);
   const myWaitRows = qv.items.filter(w =>
     w && (w.is_mine || (w.user && String(w.user).toLowerCase() === meLow))
   );
-  const runN = meStat ? Number(meStat.running || 0) : liveEntries.filter(x =>
-    (x.wc?.slots || []).some(s => String(s?.owner || "").toLowerCase() === meLow)
-  ).length;
   const qN = meStat ? Number(meStat.queued || 0) : myWaitRows.length;
-  const cu7d = meStat && typeof meStat.cu_7d === "number" ? meStat.cu_7d : colabMemberLookup(p.member_cu_7d, ME.name, 0);
-  const lim = typeof p.member_cu_limit === "number" && Number.isFinite(p.member_cu_limit) && p.member_cu_limit > 0 ? p.member_cu_limit : null;
-  const limTone = lim ? (cu7d >= lim ? " bad" : cu7d >= lim * 0.8 ? " warn" : "") : "";
-  const cuTxt = lim ? `${fmtCu(cu7d)}/${fmtCu(lim)}` : `${fmtCu(cu7d)} CU`;
-  const hasRank = meStat && typeof meStat.fair_rank === "number" && Number.isFinite(meStat.fair_rank);
-  const fState = meStat?.fair_state || "ok";
-  const stLbl = fState === "over" ? t("colab.mem_fair_over") : fState === "under" ? t("colab.mem_fair_under") : t("colab.mem_fair_ok");
-  const stCls = fState === "over" ? "b-warn" : fState === "under" ? "b-ok" : "b-mute";
-  const totCu7d = stats.reduce((a, x) => a + Number(x.cu_7d ?? colabMemberLookup(p.member_cu_7d, x.user, 0)), 0);
-  const fairHtml = hasRank
-    ? `<b class="num">#${meStat.fair_rank}</b>${totCu7d > 0 ? ` <span class="badge ${stCls} tag-sm">${esc(stLbl)}</span>` : ""}`
-    : `<span class="mut">—</span>`;
-  let etaTxt = t("colab.mem_me_eta_none");
-  let etaTip = "";
+  if (!myWaitRows.length && qN <= 0) return null;
   if (myWaitRows.length) {
     const estStarts = myWaitRows.map(w => w.est_start_ts).filter(v => typeof v === "number" && Number.isFinite(v));
     if (estStarts.length) {
       const soonest = Math.min(...estStarts);
       const sameDay = new Date(soonest * 1000).toDateString() === new Date(now * 1000).toDateString();
-      etaTxt = soonest <= now + 60 ? t("colab.mem_me_eta_soon") : (sameDay ? tsHM(soonest) : ts(soonest));
-    } else if (myWaitRows.some(w => w.eta_state === "waiting_grab")) {
-      etaTxt = t("colab.mem_me_eta_grab");
-    } else {
-      etaTxt = "—";
+      return {text: soonest <= now + 60 ? t("colab.mem_me_eta_soon") : (sameDay ? tsHM(soonest) : ts(soonest)), tip: ""};
     }
-  } else if (qN > 0) {
-    if (qv.hasMore) {
-      etaTxt = qv.items.length > 0 ? t("colab.mem_me_eta_beyond", {n: qv.items.length}) : t("colab.mem_me_eta_unknown");
-      etaTip = t("colab.mem_me_eta_beyond_tip");
-    } else {
-      etaTxt = t("colab.mem_me_eta_unknown");
+    if (myWaitRows.some(w => w.eta_state === "waiting_grab")) {
+      return {text: t("colab.mem_me_eta_grab"), tip: ""};
     }
+    return {text: "—", tip: ""};
   }
-  return `<div class="colab-me-strip" data-colab-me-strip="${esc(p.pool_id)}">
-    <div class="colab-solo-grid colab-me-grid sm">
-      <div class="colab-solo-cell"><span class="mut">${esc(t("colab.mem_me_cards_q"))}</span><b class="num">${runN} / ${qN}</b></div>
-      <div class="colab-solo-cell"><span class="mut">${esc(t("colab.mem_me_cu7d"))}</span><b class="num${limTone}">${esc(cuTxt)}</b></div>
-      <div class="colab-solo-cell"><span class="mut">${esc(t("colab.mem_me_fair"))}</span><span class="colab-me-fair">${fairHtml}</span></div>
-      <div class="colab-solo-cell"><span class="mut">${esc(t("colab.mem_me_eta"))}</span><b class="num"${etaTip ? ` ${tip(etaTip)}` : ""}>${esc(etaTxt)}</b></div>
-    </div>
-  </div>`;
+  if (qv.hasMore) {
+    return qv.items.length > 0
+      ? {text: t("colab.mem_me_eta_beyond", {n: qv.items.length}), tip: t("colab.mem_me_eta_beyond_tip")}
+      : {text: t("colab.mem_me_eta_unknown"), tip: ""};
+  }
+  return {text: t("colab.mem_me_eta_unknown"), tip: ""};
 }
 
 /**
- * 54:46 左栏上方 .pm-sec（单人池精简态势；多人池复用常规池公平顺位、应得竖线 .due、超额斜纹 .pm-over、7 天限额与空闲成员折叠）。
+ * 54:46 左栏上方 .pm-sec（单人池精简 3 格态势；多人池复用 core.js 唯一 poolMemberRankingsHtml，严格按近 7 天 CU 同口径展示）。
  * @param {any} p
  * @param {Array<{host: any, wc: any, id: string}>} liveEntries
- * @param {number} [now]
  */
-function colabMemberSec(p, liveEntries, now = (D?.generated || Date.now() / 1000)) {
+function colabMemberSec(p, liveEntries) {
   const shared = colabIsShared(p);
   const stats = Array.isArray(p.member_stats) && p.member_stats.length
     ? p.member_stats
@@ -2489,7 +2469,6 @@ function colabMemberSec(p, liveEntries, now = (D?.generated || Date.now() / 1000
   const wOf = m => (typeof m.weight === "number" && Number.isFinite(m.weight) && m.weight > 0 ? m.weight : colabMemberLookup(p.member_weights, m.user, 1));
   const totCu7d = stats.reduce((a, x) => a + cu7dOf(x), 0);
   const hasFair = stats.some(m => typeof m.due_share === "number" && Number.isFinite(m.due_share));
-  const useFairBar = hasFair && totCu7d > 0;
   const poolCuLim = typeof p.member_cu_limit === "number" && Number.isFinite(p.member_cu_limit) && p.member_cu_limit > 0 ? p.member_cu_limit : null;
   const isRowActive = m => {
     const cu = Number(m.cu_total) || 0;
@@ -2501,7 +2480,7 @@ function colabMemberSec(p, liveEntries, now = (D?.generated || Date.now() / 1000
   const anyActive = stats.some(isRowActive);
   const activeStats = stats.filter(m => isRowActive(m) || (memberView && !!meLow && String(m.user || "").toLowerCase() === meLow && anyActive));
   const idleStats = stats.filter(m => !activeStats.includes(m));
-  const renderRow = (m, idx) => {
+  const rows = activeStats.map((m, idx) => {
     const cu = Number(m.cu_total) || 0;
     const cu7d = cu7dOf(m);
     const mw = wOf(m);
@@ -2515,79 +2494,88 @@ function colabMemberSec(p, liveEntries, now = (D?.generated || Date.now() / 1000
       ? `<span class="badge ${rk === 1 ? "b-ok" : "b-mute"} num fair-rk pm-rk" ${tip(t("colab.mem_rk_tip", {rk, cu: fmtCu(cu7d), w: colabWeightText(mw)}))}>#${rk}</span>`
       : "";
     const wTag = hasCustomW
-      ? `<span class="badge b-ok tag-sm num" ${tip(t("colab.mem_w_tip", {w: colabWeightText(mw), cu: fmtCu(cu7d)}))}>×${colabWeightText(mw)}</span>`
+      ? `<span class="badge b-ok pm-w num" ${tip(t("colab.mem_w_tip", {w: colabWeightText(mw), cu: fmtCu(cu7d)}))}>×${colabWeightText(mw)}</span>`
       : "";
     const dueShare = typeof m.due_share === "number" && Number.isFinite(m.due_share) ? m.due_share : null;
     const actShare = typeof m.actual_share === "number" && Number.isFinite(m.actual_share) ? m.actual_share : null;
     const duePct = dueShare != null ? Math.max(0, Math.min(100, 100 * dueShare)) : 0;
-    const actPct = actShare != null ? Math.max(0, Math.min(100, 100 * actShare)) : (totCu > 0 ? Math.max(0, Math.min(100, 100 * cu / totCu)) : 0);
-    let barHtml = "";
-    if (useFairBar && dueShare != null) {
-      const inQ = Math.min(actPct, duePct);
-      const overQ = Math.max(0, actPct - duePct);
-      const bSegs = [];
-      if (inQ > 0) bSegs.push({w: Math.max(inQ, 1.5), bg: col});
-      if (overQ > 0) bSegs.push({w: overQ, bg: col, cls: "pm-over"});
-      const marks = duePct > 0 ? `<b class="due pm-due" style="left:${duePct.toFixed(1)}%"></b>` : "";
-      barHtml = segBar(bSegs, {cls: "bar xs pm-bar", marks});
-    } else {
-      barHtml = segBar([{w: totCu > 0 ? Math.max(cu > 0 ? 3 : 0, 100 * cu / totCu) : 0, bg: col}], {cls: "bar xs pm-bar"});
-    }
-    let devBadge = "";
-    if (useFairBar && dueShare != null && actShare != null) {
-      const dueInt = Math.round(duePct), actInt = Math.round(actPct);
-      if (m.fair_state === "over") {
-        devBadge = `<span class="badge b-warn pm-dev" ${tip(t("colab.mem_fair_over_tip", {act: actInt, due: dueInt}))}>${esc(t("colab.mem_fair_over"))}</span>`;
-      } else if (m.fair_state === "under") {
-        devBadge = `<span class="badge b-ok pm-dev" ${tip(t("colab.mem_fair_under_tip", {act: actInt, due: dueInt}))}>${esc(t("colab.mem_fair_under"))}</span>`;
-      } else if (cu7d > 0) {
-        devBadge = `<span class="badge b-mute pm-dev" ${tip(t("colab.mem_fair_ok_tip", {act: actInt, due: dueInt}))}>${esc(t("colab.mem_fair_ok"))}</span>`;
+    const actPct = totCu7d > 0
+      ? (actShare != null ? Math.max(0, Math.min(100, 100 * actShare)) : Math.max(0, Math.min(100, 100 * cu7d / totCu7d)))
+      : 0;
+    // 严格以后端 fair_state === "over"（已含近 7 天总用量 < 1.0 CU 门槛）为超用唯一判定，绝不误画斜纹或误标超用
+    const isOver = m.fair_state === "over";
+    /** @type {Array<{w: number, bg: string, cls?: string}>} */
+    const barSegs = [];
+    if (totCu7d > 0 && actPct > 0) {
+      if (isOver && dueShare != null && actPct > duePct) {
+        if (duePct > 0) barSegs.push({w: duePct, bg: col});
+        barSegs.push({w: actPct - duePct, bg: col, cls: "pm-over"});
+      } else {
+        barSegs.push({w: Math.max(actPct, 1.5), bg: col});
       }
     }
+    const shareInt = Math.round(actPct);
+    const dueInt = Math.round(duePct);
+    const devBadge = isOver
+      ? `<span class="badge b-warn pm-dev" ${tip(t("colab.mem_fair_over_tip", {act: shareInt, due: dueInt}))}>${esc(t("admin.pool_dev_over"))}</span>`
+      : "";
     const memLim = typeof m.member_cu_limit === "number" && Number.isFinite(m.member_cu_limit) && m.member_cu_limit > 0 ? m.member_cu_limit : poolCuLim;
     const limTone = memLim ? (cu7d >= memLim ? " is-bad" : cu7d >= memLim * 0.8 ? " is-warn" : "") : "";
     const limHtml = memLim && cu7d > 0
       ? `<span class="colab-mem-lim sm num${limTone}" ${tip(t("colab.mem_cu_lim_tip", {used: fmtCu(cu7d), lim: fmtCu(memLim)}))}>${esc(t("colab.mem_cu_lim", {used: fmtCu(cu7d), lim: fmtCu(memLim)}))}</span>`
       : "";
-    const sharePct = useFairBar ? Math.round(actPct) : (totCu > 0 ? Math.round(100 * cu / totCu) : 0);
+    const pctTxt = totCu7d > 0 ? ` (${shareInt}%)` : "";
     const actTxt = [m.running ? t("colab.mem_act_run", {n: m.running}) : "", m.queued ? t("colab.mem_act_q", {n: m.queued}) : ""].filter(Boolean).join(" · ") || t("colab.mem_act_idle");
     const rowTip = hasFair && dueShare != null
-      ? t("colab.mem_row_tip_fair", {user: m.user, cu: fmtCuFull(cu), cu7d: fmtCu(cu7d), due: Math.round(duePct), act: Math.round(actPct), w: colabWeightText(mw)})
+      ? t("colab.mem_row_tip_fair", {user: m.user, cu: fmtCuFull(cu), cu7d: fmtCu(cu7d), due: dueInt, act: shareInt, w: colabWeightText(mw)})
       : t("colab.mem_row_tip", {user: m.user, cu: fmtCuFull(cu), cu7d: fmtCu(cu7d), w: colabWeightText(mw)});
-    const metaHtml = limHtml || devBadge ? `<div class="colab-pm-meta sm num">${limHtml}${devBadge}</div>` : "";
-    return `<div class="pm-row colab-pm-row${isSelf ? " is-self" : ""}"${isSelf ? ` style="--pc:${esc(col)}"` : ""} ${tip(rowTip)}>
-      <div class="colab-pm-top">
-        <div class="pm-who colab-pm-who"><i class="dot" style="background:${col}"></i>${rkTag}<span class="pm-nm colab-pm-nm">${esc(m.user)}</span>${meTag}${roleTag}${wTag}</div>
-        <div class="pm-stat colab-pm-val sm num"><b class="nw">${fmtCu(cu)} CU${(useFairBar || totCu > 0) ? ` (${sharePct}%)` : ""}</b><span class="mut nw">${esc(actTxt)}</span></div>
-      </div>
-      <div class="colab-pm-bot">
-        <div class="pm-bar-wrap colab-pm-bar">${barHtml}</div>
-        ${metaHtml}
-      </div>
-    </div>`;
-  };
-  const activeHtml = activeStats.length
-    ? `<div class="pm-list">${activeStats.map((m, i) => renderRow(m, i)).join("")}</div>`
-    : `<div class="pm-idle-note sm mut">${esc(t("colab.mem_act_idle"))}</div>`;
-  let idleHtml = "";
+    const statMainHtml = `<span class="nw"><b class="num">${fmtCu(cu7d)} CU</b>${pctTxt ? `<span class="mut num">${pctTxt}</span>` : ""}</span>`;
+    const statSubHtml = `<span class="mut nw">${esc(actTxt)}</span>${limHtml}`;
+    return {
+      name: m.user,
+      user: m.user,
+      bg: col,
+      isSelf,
+      rowTip,
+      rankHtml: rkTag,
+      badgesHtml: meTag + roleTag + wTag,
+      barSegs,
+      duePct: hasFair && dueShare != null ? duePct : 0,
+      statMainHtml,
+      statSubHtml,
+      badgeHtml: devBadge,
+    };
+  });
+  let idleCfg = null;
   if (idleStats.length) {
     const fKey = `colab-idle:${p.pool_id}`;
-    const openAttr = POOL_FOLDS.has(fKey) ? " open" : "";
-    const sumLbl = activeStats.length ? t("colab.mem_idle_sum", {n: idleStats.length}) : t("colab.mem_idle_all", {n: idleStats.length});
-    const chips = idleStats.map((m, i) => {
-      const col = poolMemColor(m.user, activeStats.length + i);
-      const rk = typeof m.fair_rank === "number" && Number.isFinite(m.fair_rank) ? m.fair_rank : null;
-      const rkChip = rk != null ? ` <span class="badge ${rk === 1 ? "b-ok" : "b-mute"} num fair-rk">#${rk}</span>` : "";
-      return `<span class="pm-ichip" ${tip(t("colab.mem_row_tip", {user: m.user, cu: fmtCuFull(0), cu7d: fmtCu(cu7dOf(m)), w: colabWeightText(wOf(m))}))}><i class="dot" style="background:${col}"></i>${esc(m.user)}${rkChip}</span>`;
-    }).join("");
-    idleHtml = `<details class="dfold pool-idle-mems" data-pfold="${esc(fKey)}"${openAttr}><summary class="sm mut">${esc(sumLbl)}</summary><div class="pm-ichips">${chips}</div></details>`;
+    idleCfg = {
+      foldKey: fKey,
+      foldOpen: POOL_FOLDS.has(fKey),
+      summary: activeStats.length ? t("colab.mem_idle_sum", {n: idleStats.length}) : t("colab.mem_idle_all", {n: idleStats.length}),
+      chips: idleStats.map((m, i) => {
+        const col = poolMemColor(m.user, activeStats.length + i);
+        const rk = typeof m.fair_rank === "number" && Number.isFinite(m.fair_rank) ? m.fair_rank : null;
+        const rkChip = rk != null ? ` <span class="badge ${rk === 1 ? "b-ok" : "b-mute"} num fair-rk">#${rk}</span>` : "";
+        return {
+          name: m.user,
+          bg: col,
+          tipText: t("colab.mem_row_tip", {user: m.user, cu: fmtCuFull(0), cu7d: fmtCu(cu7dOf(m)), w: colabWeightText(wOf(m))}),
+          extraHtml: rkChip,
+        };
+      }),
+    };
   }
-  const meStripHtml = memberView ? colabMyPoolStrip(p, stats, liveEntries, now) : "";
-  return `<div class="pm-sec">
-    ${meStripHtml}
-    <div class="pm-hd"><span class="sub" style="margin:0">${esc(t("colab.mem_shared_title", {n: stats.length}))}</span><span class="sp"></span><span class="sm mut num" ${tip(`${fmtCuFull(totCu)} CU`)}>${esc(t("colab.mem_shared_tot", {cu: fmtCu(totCu)}))}</span></div>
-    ${activeHtml}${idleHtml}
-  </div>`;
+  return poolMemberRankingsHtml({
+    title: t("colab.mem_shared_title", {n: stats.length}),
+    subtitle: t("colab.mem_shared_leg"),
+    rightHtml: esc(t("colab.mem_shared_tot_7d", {cu: fmtCu(totCu7d)})),
+    rightTip: t("colab.mem_shared_tot_tip", {cu7d: fmtCuFull(totCu7d), cu: fmtCuFull(totCu)}),
+    emptyHtml: esc(t("colab.mem_act_idle")),
+    rows,
+    highlightSelf: false,
+    idle: idleCfg,
+  });
 }
 
 /**
@@ -4382,16 +4370,25 @@ function colabTimelineSec(p, hostsById, now = (D?.generated || Date.now() / 1000
 }
 
 /**
- * 渲染 Colab 池排队与抢卡中区块（复用 waitingTable 并支持分页加载更多及置顶 / 取消 / 日志动作）。
+ * 渲染 Colab 池排队与抢卡中区块（复用 waitingTable 并支持分页加载更多、本人最快开跑提示及置顶 / 取消 / 日志动作）。
  * @param {any} p
  * @param {Map<string, any>} hostsById
+ * @param {number} [now]
  */
-function colabQueueSec(p, hostsById) {
+function colabQueueSec(p, hostsById, now = (D?.generated || Date.now() / 1000)) {
   const qv = colabQueueView(p);
   const items = qv.items;
   const total = qv.total;
+  const etaInfo = colabMyQueueEtaInfo(p, now);
+  const etaTipAttr = etaInfo?.tip ? ` ${tip(etaInfo.tip)}` : "";
+  const etaChip = etaInfo
+    ? `<span class="colab-q-myeta sm mut num"${etaTipAttr}>${esc(t("colab.mem_me_eta"))} <b>${esc(etaInfo.text)}</b></span>`
+    : "";
   if (!items.length) {
-    return `<div class="pq-empty colab-queue-empty sm mut">${esc(total ? t("colab.q_empty_n", {n: total}) : t("colab.q_empty"))}</div>`;
+    const emptyTxt = esc(total ? t("colab.q_empty_n", {n: total}) : t("colab.q_empty"));
+    return etaChip
+      ? `<div class="pq-empty colab-queue-empty sm mut has-myeta"><span>${emptyTxt}</span>${etaChip}</div>`
+      : `<div class="pq-empty colab-queue-empty sm mut">${emptyTxt}</div>`;
   }
   const qRows = items.map(it => {
     const isAnon = !it.name || !it.project;
@@ -4416,7 +4413,7 @@ function colabQueueSec(p, hostsById) {
   const launchingN = items.filter(x => x.status === "launching").length;
   const cntTxt = launchingN ? t("colab.q_cnt_launch", {total, launch: launchingN}) : t("colab.q_cnt", {total});
   return `<div class="pq-sec">
-    <div class="pq-hd"><span class="sub" style="margin:0">${esc(t("colab.q_title"))}</span>${helpTip("colab_queue")}<span class="badge b-mute pq-cnt num">${esc(cntTxt)}</span></div>
+    <div class="pq-hd"><span class="sub" style="margin:0">${esc(t("colab.q_title"))}</span>${helpTip("colab_queue")}<span class="badge b-mute pq-cnt num">${esc(cntTxt)}</span>${etaChip ? `<span class="sp"></span>${etaChip}` : ""}</div>
     ${waitingTable(qRows, false, {fold: true, limit: 5, keyPrefix: "cpq:" + p.pool_id, flat: true, poolRank: true, waitMeta: qMeta, colabActions: true})}
   </div>`;
 }
@@ -5386,12 +5383,13 @@ function colabMemberChecklistSec(p, liveEntries) {
 }
 
 /**
- * 池卡顶栏操作区唯一渲染（池主「邀请成员/成员 + 抢卡策略 + 更多 ▾」，设置收进「更多 ▾」；成员「更多 ▾」）。
+ * 池卡顶栏操作区唯一渲染（池主「邀请成员/成员 + 抢卡策略 + 更多 ▾」；非池主管理员「成员 + 抢卡策略 + 更多 ▾」；普通成员「抢卡策略 + 更多 ▾」）。
  * @param {any} p
  */
 function colabPoolHeaderActs(p) {
   const shared = colabIsShared(p);
   const pid = p.pool_id;
+  const grabBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}${esc(t("colab.hd_grab_policy"))}</button>`;
   if (p.is_owner) {
     const syncing = !!COLAB_SYNCING[pid];
     const canSync = !!(LIVE && ME?.write !== false && p.provider_online && !syncing);
@@ -5429,9 +5427,12 @@ function colabPoolHeaderActs(p) {
       },
     ];
     const moreBtn = popMenu("colab-pool-more", pid, {label: t("colab.btn_more"), cls: "mini-btn", ariaLabel: t("colab.hd_pool_more_aria", {label: p.label || pid})}, items);
-    return `${memBtn}<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}${esc(t("colab.hd_grab_policy"))}</button>${moreBtn}`;
+    return `${memBtn}${grabBtn}${moreBtn}`;
   }
-  const canEditW = colabCanManageWeights(p) && shared;
+  const hasMemEntry = colabHasMembersEntry(p);
+  const memBtn = hasMemEntry
+    ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid, "members"))}">${icon("users")}${esc(t("colab.hd_members"))}</button>`
+    : "";
   const myDrive = colabMyDriveOf(p);
   const dm = myDrive ? colabDriveShareMeta(myDrive) : null;
   const setup = colabDriveSetupMeta(p);
@@ -5439,12 +5440,11 @@ function colabPoolHeaderActs(p) {
   /** @type {Array<Record<string, any>>} */
   const items = [
     {
-      label: canEditW ? t("colab.hd_edit_weights") : t("colab.hd_pool_details"),
-      sub: canEditW ? t("colab.hd_edit_weights_sub") : t("colab.hd_pool_details_sub"),
-      ico: canEditW ? "sliders" : "gear",
+      label: t("colab.hd_pool_details"),
+      sub: t("colab.hd_pool_details_sub"),
+      ico: "gear",
       drw: DH.colabEdit(pid),
     },
-    {label: t("colab.hd_grab_policy"), sub: t("colab.hd_grab_policy_sub"), ico: "zap", drw: DH.colabGrab(pid)},
   ];
   if (dm?.state === "shared" && setup.autoSyncReady) {
     const pushCmd = `labmon colab drive push ${pid} --project <proj> ./src`;
@@ -5460,13 +5460,14 @@ function colabPoolHeaderActs(p) {
     items.push({sep: true}, leaveSpec.menuItem);
     subPops.push(leaveSpec.subPop);
   }
-  return popMenu(
+  const moreBtn = popMenu(
     "colab-pool-more",
     pid,
     {label: t("colab.btn_more"), cls: "mini-btn", ariaLabel: t("colab.hd_pool_more_aria", {label: p.label || pid})},
     items,
     {subPops},
   );
+  return `${memBtn}${grabBtn}${moreBtn}`;
 }
 
 /**
@@ -5666,7 +5667,7 @@ function colabInvitationsSec() {
 }
 
 /**
- * 渲染非池主成员的本人 Drive 目录共享状态条（健康态极简零多余主按钮，仅异常/待补邮箱浮现 1 个主动作）。
+ * 渲染非池主成员的本人 Drive 目录异常/待补邮箱提示条（正常 shared 已就绪态收编至底部 Google Drive 行，此处仅非就绪态渲染）。
  * @param {any} p
  */
 function colabMyDriveStrip(p) {
@@ -5674,19 +5675,10 @@ function colabMyDriveStrip(p) {
   const myDrive = colabMyDriveOf(p);
   if (!myDrive) return "";
   const dm = colabDriveShareMeta(myDrive);
-  const setup = colabDriveSetupMeta(p);
-  const bCls = `b-${dm.level}`;
+  if (dm.state === "shared" && !dm.externalAccess) return "";
   const reasonHtml = dm.reason && !dm.externalAccess ? `<span class="sm mut">· ${esc(dm.reason)}</span>` : "";
-  let descTxt = dm.text;
   let actHtml = "";
-  if (dm.state === "shared") {
-    descTxt = setup.autoSyncReady
-      ? t("colab.md_ready_auto")
-      : t("colab.md_ready_share");
-    if (dm.webViewLink) {
-      actHtml = `<a class="btn mini-btn" href="${esc(dm.webViewLink)}" target="_blank" rel="noopener noreferrer" data-colab-drive-link="${esc(p.pool_id)}">${esc(t("colab.ck_open_drive"))}</a>`;
-    }
-  } else if (dm.needsEmail) {
+  if (dm.needsEmail) {
     actHtml = colabInlineGoogleEmail(`strip:${p.pool_id}`, {forceEdit: true, saveLabel: t("colab.ge_save"), needEmailPid: p.pool_id});
   } else if (dm.state === "grant_failed" && dm.errorCode === "recipient_invalid") {
     actHtml = colabInlineGoogleEmail(`strip-fix:${p.pool_id}`, {forceEdit: true, saveLabel: t("colab.ck_update_email")});
@@ -5694,7 +5686,7 @@ function colabMyDriveStrip(p) {
   return `<div class="colab-mydrive-bar is-${dm.level}" data-colab-mydrive="${esc(p.pool_id)}" data-share-state="${esc(dm.state)}">
     <span class="colab-strip-lbl is-${dm.level} sm">${esc(dm.badge)}</span>
     ${helpTip("colab_auto_sync")}
-    <span class="sm mut">${esc(descTxt)}</span>
+    <span class="sm mut">${esc(dm.text)}</span>
     ${reasonHtml}
     <span class="sp"></span>
     ${actHtml ? `<span class="colab-mydrive-acts">${actHtml}</span>` : ""}
@@ -5952,11 +5944,11 @@ function colabPoolCard(p, hostsById, now) {
   // 自动抢卡进度直显面板（无活跃抢卡/冷却/冻结时不渲染，零空噪声）
   const grabPanelHtml = colabGrabProgressSec(p, now);
 
-  const leftBodyHtml = colabMemberSec(p, liveEntries, now) + colabCompactResBars(p, liveEntries, now);
+  const leftBodyHtml = colabMemberSec(p, liveEntries) + colabCompactResBars(p, liveEntries, now);
   const rightHistHtml = colabHistPanel(p);
   const timelineHtml = colabTimelineSec(p, hostsById, now);
   const bottomHtml = timelineHtml
-    + colabQueueSec(p, hostsById)
+    + colabQueueSec(p, hostsById, now)
     + colabRacksSec(p, liveEntries, now)
     + colabPoolDriveStrip(p)
     + colabCuFoldSec(p, now)
@@ -6929,8 +6921,9 @@ function colabEditDrawer(pid, section = "") {
     </details>
   </section>`;
 
-  const memSec = isOwner ? "" : colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers);
-  const weightSec = isOwner ? "" : colabWeightSec(st, p, owner, isOwner, canEditWeights);
+  const hasMemEntry = isOwner || colabHasMembersEntry(p);
+  const memSec = hasMemEntry ? "" : colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers);
+  const weightSec = hasMemEntry ? "" : colabWeightSec(st, p, owner, isOwner, canEditWeights);
   const pubSec = colabPublicSec(st, p, owner, isOwner, canEditWeights);
 
   const showManualExp = p?.pre_open !== false;
@@ -7015,15 +7008,13 @@ function colabEditDrawer(pid, section = "") {
   })) : "";
 
   const saveBtn = `<button type="button" class="btn pri" data-ced="save"${actionDis}>${esc(st.busy ? t("common.saving") : t("colab.ed_save_settings"))}</button>`;
-  const adminWBtn = !isOwner && canEditWeights && isMulti
-    ? `<button type="button" class="btn pri" data-ced="save"${!LIVE || st.busy ? " disabled" : ""}>${esc(st.busy ? t("common.saving") : t("colab.ed_save_weights"))}</button>`
+  const goMembersBtn = !isOwner && hasMemEntry
+    ? `<button type="button" class="btn" data-drw="${esc(DH.colabEdit(pid, "members"))}">${icon("users")}${esc(t("colab.hd_members"))}</button>`
     : "";
   const footBtns = isOwner
     ? `${saveBtn}<button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button>`
-    : adminWBtn
-      ? `${adminWBtn}<button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button>`
-      : `<button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button>`;
-  const drwTitle = isOwner ? t("colab.ed_title_edit") : (canEditWeights && isMulti ? t("colab.ed_title_weights") : t("colab.ed_title_view"));
+    : `${goMembersBtn}<button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button>`;
+  const drwTitle = isOwner ? t("colab.ed_title_edit") : t("colab.ed_title_view");
 
   return dHead(`<span class="fav">${icon("cloud")}</span>`, `${esc(drwTitle)} · ${esc(f.label || pid)}`, esc(t("colab.ed_sub_owner", {pid, owner})))
     + `<div class="db">${errHtml}${noteHtml}${basicSec}${pubSec}${memSec}${weightSec}${memberAiSec}${subSec}${provSec}</div>`

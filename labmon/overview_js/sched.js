@@ -1052,19 +1052,6 @@ function poolVramState(h, eh) {
   }
   return {totMb, usedMb, freeMb, byProj, otherMb, extMb, unknownMb, unavailMb, gpuCount: gs.length};
 }
-// 水位条分段按顺序累加、超过 100% 的截掉（显存、CPU、内存三行与机架卡共用）
-function poolClipSegs(raw) {
-  const segs = [];
-  let sum = 0;
-  for (const s of raw) {
-    if (sum >= 100) break;
-    const w = Math.min(s.w, 100 - sum);
-    if (w <= 0) continue;
-    sum += w;
-    segs.push({...s, w});
-  }
-  return segs;
-}
 function poolVramSegs(totMb, byProj, otherMb, extMb, showLabels, projColor = color, unknownMb = 0, unavailMb = 0) {
   if (!(totMb > 0)) return [];
   const raw = [];
@@ -2259,13 +2246,15 @@ function poolMemberRankings(p, info, opts) {
   const memberView = !!(opts?.memberView || opts?.anon);
   const {hasStats, stats, totalGpus, contended, crankN, hlH} = info;
   const rkScope = info.rankScope || t("member.sh_scope_pool");
-  const hdTip = tip(poolOccScopeTip(p));
+  const titleTip = poolOccScopeTip(p);
   if (!hasStats) {
-    return `<div class="pm-sec"><div class="pm-hd"><span class="sub" style="margin:0" ${hdTip}>${esc(t("admin.pool_mem_rank_hd"))}</span></div><div class="pm-idle-note sm mut">${esc(t("admin.pool_mem_rank_pending"))}</div></div>`;
+    return poolMemberRankingsHtml({
+      title: t("admin.pool_mem_rank_hd"),
+      titleTip,
+      emptyHtml: esc(t("admin.pool_mem_rank_pending")),
+    });
   }
-  const renderNamedRow = (r, bg, isSelf) => {
-    const avIn = !r.other ? avatarInner(r.user || r.name) : {has: false, html: esc(pabbr(r.name))};
-    const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(bg)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(r.name))}</span>`;
+  const makeNamedRow = (r, bg, isSelf) => {
     const rkBadge = r.crank != null && crankN >= 2
       ? fairRankBadge(r.crank, crankN, r.puse, r.weight ?? 1, hlH, {cls: "pm-rk", scopeLabel: rkScope})
       : (memberView && r.other && crankN >= 2 ? `<span class="badge b-mute num fair-rk pm-rk" ${tip(t("admin.pool_rk_none_tip", {scope: rkScope}))}>—</span>` : "");
@@ -2292,9 +2281,6 @@ function poolMemberRankings(p, info, opts) {
       queued: r.queued > 0 ? t("admin.pool_row_tip_queued", {n: r.queued}) : "",
       line: hasDes ? t("admin.pool_row_tip_line") : "",
     });
-    const barHtml = totalGpus > 0
-      ? segBar(poolClipSegs(barSegs), {cls: "bar pm-bar", tip: barTip, marks: duePct > 0 ? `<b class="due pm-due" style="left:${duePct}%"></b>` : ""})
-      : `<span class="sm mut">—</span>`;
     let devBadge = "";
     if (contended && hasDes && des > 0) {
       if (r.gpus > des + 0.25) {
@@ -2307,41 +2293,76 @@ function poolMemberRankings(p, info, opts) {
     } else if (overQ > 0.25) {
       devBadge = `<span class="badge b-mute pm-dev" ${tip(t("admin.pool_dev_burst_tip", {scope: rkScope}))}>${esc(t("admin.pool_dev_burst"))}</span>`;
     }
-    const statParts = [`<span class="nw">${t("admin.pool_row_stat_occ", {used: gpuNum(r.gpus), pct: pctInt})}</span>`];
-    if (r.queued > 0) statParts.push(`<span class="nw">${t("admin.pool_row_stat_q", {n: r.queued})}</span>`);
-    return `<div class="pm-row${isSelf ? " is-self" : ""}"${isSelf ? ` style="--pc:${esc(bg)}"` : ""}><div class="pm-who">${av}${rkBadge}<b class="pm-nm">${esc(r.name)}</b>${meBadge}${wBadge}</div><div class="pm-bar-wrap">${barHtml}</div><div class="pm-stat sm">${statParts.join("")}${devBadge}</div></div>`;
+    const statMainHtml = `<span class="nw">${t("admin.pool_row_stat_occ", {used: gpuNum(r.gpus), pct: pctInt})}</span>`;
+    const statSubHtml = r.queued > 0 ? `<span class="mut nw">${t("admin.pool_row_stat_q", {n: r.queued})}</span>` : "";
+    return {
+      name: r.name,
+      user: r.user,
+      other: !!r.other,
+      bg,
+      isSelf,
+      rankHtml: rkBadge,
+      badgesHtml: meBadge + wBadge,
+      barSegs,
+      barTip,
+      duePct,
+      barEmptyHtml: totalGpus > 0 ? null : `<span class="sm mut">—</span>`,
+      statMainHtml,
+      statSubHtml,
+      badgeHtml: devBadge,
+    };
   };
   const emptyMsg = esc(t(Number(info.usedGpus || 0) > 0.05 ? "admin.pool_mem_empty_none" : (p.sharedHost ? "admin.pool_mem_empty_host" : "admin.pool_mem_empty_pool")));
   // 兼容极老离线匿名快照（user_stats 含 anon: true）：按匿名路径渲染；新快照已下发实名同池成员，走下方实名统一逻辑
   if (memberView && stats.some(r => r.anon)) {
-    const hd = `<div class="pm-hd"><span class="sub" style="margin:0" ${hdTip}>${esc(t("admin.pool_mem_rank_hd"))}</span><span class="sm mut">${esc(t("admin.pool_mem_hd_anon"))}</span></div>`;
     const anyActive = stats.some(r => r.active || r.gpus > 0 || r.queued > 0);
     if (!anyActive) {
-      return `<div class="pm-sec">${hd}<div class="pm-idle-note sm mut">${emptyMsg}</div></div>`;
+      return poolMemberRankingsHtml({
+        title: t("admin.pool_mem_rank_hd"),
+        titleTip,
+        subtitle: t("admin.pool_mem_hd_anon"),
+        emptyHtml: emptyMsg,
+      });
     }
     let anonSeq = 0;
-    const rowsHtml = stats.map(r => {
-      if (r.self && !r.anon) return renderNamedRow(r, poolSelfColor(p, r.name || r.user), true);
+    const rows = stats.map(r => {
+      if (r.self && !r.anon) return makeNamedRow(r, poolSelfColor(p, r.name || r.user), true);
       anonSeq += 1;
       const lbl = t("admin.pool_anon_member", {n: anonSeq});
-      const av = `<span class="fav sm pm-anon-av num" aria-hidden="true">${anonSeq}</span>`;
       const pctInt = totalGpus > 0 ? Math.round(100 * r.gpus / totalGpus) : 0;
       const barSegs = totalGpus > 0 && r.gpus > 0 ? [{w: 100 * r.gpus / totalGpus, bg: "var(--muted)", cls: "hatch"}] : [];
       const barTip = t("admin.pool_anon_bar_tip", {lbl, used: gpuNum(r.gpus), tot: totalGpus, pct: pctInt, queued: r.queued > 0 ? t("admin.pool_anon_tip_queued", {n: r.queued}) : ""});
-      const barHtml = totalGpus > 0
-        ? segBar(poolClipSegs(barSegs), {cls: "bar pm-bar", tip: barTip})
-        : `<span class="sm mut">—</span>`;
-      const statParts = [`<span class="nw">${t("admin.pool_row_stat_occ", {used: gpuNum(r.gpus), pct: pctInt})}</span>`];
-      if (r.queued > 0) statParts.push(`<span class="nw">${t("admin.pool_row_stat_q", {n: r.queued})}</span>`);
-      return `<div class="pm-row is-anon"><div class="pm-who">${av}<b class="pm-nm mut">${esc(lbl)}</b></div><div class="pm-bar-wrap">${barHtml}</div><div class="pm-stat sm">${statParts.join("")}</div></div>`;
-    }).join("");
+      const statMainHtml = `<span class="nw">${t("admin.pool_row_stat_occ", {used: gpuNum(r.gpus), pct: pctInt})}</span>`;
+      const statSubHtml = r.queued > 0 ? `<span class="mut nw">${t("admin.pool_row_stat_q", {n: r.queued})}</span>` : "";
+      return {
+        name: lbl,
+        bg: "var(--muted)",
+        isAnon: true,
+        anonSeq,
+        barSegs,
+        barTip,
+        barEmptyHtml: totalGpus > 0 ? null : `<span class="sm mut">—</span>`,
+        statMainHtml,
+        statSubHtml,
+      };
+    });
     const idleOtherCount = Number(info.idleOtherCount || 0);
-    const idleHtml = idleOtherCount > 0 ? `<div class="pm-idle-note sm mut">${esc(t("admin.pool_anon_idle_n", {n: idleOtherCount}))}</div>` : "";
-    return `<div class="pm-sec">${hd}<div class="pm-list">${rowsHtml}</div>${idleHtml}</div>`;
+    return poolMemberRankingsHtml({
+      title: t("admin.pool_mem_rank_hd"),
+      titleTip,
+      subtitle: t("admin.pool_mem_hd_anon"),
+      rows,
+      highlightSelf: true,
+      anonIdleText: idleOtherCount > 0 ? t("admin.pool_anon_idle_n", {n: idleOtherCount}) : "",
+    });
   }
-  const hd = `<div class="pm-hd"><span class="sub" style="margin:0" ${hdTip}>${esc(t("admin.pool_mem_rank_hd"))}</span><span class="sm mut">${esc(t("admin.pool_mem_hd_leg"))}</span></div>`;
   if (!stats.length) {
-    return `<div class="pm-sec">${hd}<div class="pm-idle-note sm mut">${emptyMsg}</div></div>`;
+    return poolMemberRankingsHtml({
+      title: t("admin.pool_mem_rank_hd"),
+      titleTip,
+      subtitle: t("admin.pool_mem_hd_leg"),
+      emptyHtml: emptyMsg,
+    });
   }
   const anyActive = stats.some(r => r.active || r.gpus > 0 || r.queued > 0);
   const showInList = r => r.active || r.gpus > 0 || r.queued > 0
@@ -2349,29 +2370,39 @@ function poolMemberRankings(p, info, opts) {
     || (memberView && r.self && anyActive);
   const active = stats.filter(showInList);
   const idle = stats.filter(r => !showInList(r));
-  const activeHtml = active.length
-    ? `<div class="pm-list">${active.map((r, i) => renderNamedRow(r, r.self ? poolSelfColor(p, r.name || r.user) : poolMemColor(r.name || r.user, i), !!r.self)).join("")}</div>`
-    : `<div class="pm-idle-note sm mut">${emptyMsg}</div>`;
-  let idleHtml = "";
+  const rows = active.map((r, i) => makeNamedRow(r, r.self ? poolSelfColor(p, r.name || r.user) : poolMemColor(r.name || r.user, i), !!r.self));
+  let idleCfg = null;
   if (idle.length) {
-    const fKey = `idle:${p.id}`, openAttr = POOL_FOLDS.has(fKey) ? " open" : "";
+    const fKey = `idle:${p.id}`;
     const idleRankN = idle.filter(r => r.crank != null && crankN >= 2).length;
     const rkSfx = idleRankN ? t("admin.pool_idle_rank_sfx", {n: idleRankN}) : "";
     const sumLbl = active.length
       ? t("admin.pool_idle_rest", {n: idle.length, rk: rkSfx})
       : t(p.sharedHost ? "admin.pool_idle_all_host" : "admin.pool_idle_all_pool", {n: idle.length, rk: rkSfx});
-    const chips = idle.map((r, i) => {
-      const bg = r.self ? poolSelfColor(p, r.name || r.user) : poolMemColor(r.name || r.user, i);
-      const rkHtml = r.crank != null && crankN >= 2 ? ` <span class="badge ${r.crank === 1 ? "b-ok" : "b-mute"} num fair-rk">#${r.crank}</span>` : "";
-      const rkNote = r.crank != null && crankN >= 2 ? ` · ${fairRankTip(r.crank, crankN, r.puse, r.weight ?? 1, hlH, rkScope)}` : "";
-      const desNote = r.deserved != null ? t("admin.pool_idle_des_sfx", {des: gpuNum(r.deserved)}) : "";
-      const wNote = r.weight != null ? t("admin.pool_idle_w_lbl", {w: wtxt(r.weight)}) : t("admin.pool_w_none_tip");
-      const meTag = r.self ? ` <span class="badge b-ok pm-me">${esc(t("member.sh_you"))}</span>` : "";
-      return `<span class="pm-ichip" ${tip(`${r.name}${t("member.sh_colon")}${wNote}${desNote}${rkNote}`)}><i class="dot" style="background:${bg}"></i>${esc(r.name)}${meTag}${rkHtml}</span>`;
-    }).join("");
-    idleHtml = `<details class="dfold pool-idle-mems" data-pfold="${esc(fKey)}"${openAttr}><summary class="sm mut">${esc(sumLbl)}</summary><div class="pm-ichips">${chips}</div></details>`;
+    idleCfg = {
+      foldKey: fKey,
+      foldOpen: POOL_FOLDS.has(fKey),
+      summary: sumLbl,
+      chips: idle.map((r, i) => {
+        const bg = r.self ? poolSelfColor(p, r.name || r.user) : poolMemColor(r.name || r.user, i);
+        const rkHtml = r.crank != null && crankN >= 2 ? ` <span class="badge ${r.crank === 1 ? "b-ok" : "b-mute"} num fair-rk">#${r.crank}</span>` : "";
+        const rkNote = r.crank != null && crankN >= 2 ? ` · ${fairRankTip(r.crank, crankN, r.puse, r.weight ?? 1, hlH, rkScope)}` : "";
+        const desNote = r.deserved != null ? t("admin.pool_idle_des_sfx", {des: gpuNum(r.deserved)}) : "";
+        const wNote = r.weight != null ? t("admin.pool_idle_w_lbl", {w: wtxt(r.weight)}) : t("admin.pool_w_none_tip");
+        const meTag = r.self ? ` <span class="badge b-ok pm-me">${esc(t("member.sh_you"))}</span>` : "";
+        return {name: r.name, bg, tipText: `${r.name}${t("member.sh_colon")}${wNote}${desNote}${rkNote}`, extraHtml: meTag + rkHtml};
+      }),
+    };
   }
-  return `<div class="pm-sec">${hd}${activeHtml}${idleHtml}</div>`;
+  return poolMemberRankingsHtml({
+    title: t("admin.pool_mem_rank_hd"),
+    titleTip,
+    subtitle: t("admin.pool_mem_hd_leg"),
+    emptyHtml: emptyMsg,
+    rows,
+    highlightSelf: true,
+    idle: idleCfg,
+  });
 }
 function poolUserGpuBar(p, u) {
   const {totalGpus, freeGpus, schedFreeGpus, usedGpus, poolQueued, hasStat, myGpus, otherGpus} = u;
@@ -2622,7 +2653,7 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   const schedFreeN = poolSchedFreeGpus(p);
   const topRightStat = t("admin.pool_top_stat", {on: p.online, tot: p.total, free: schedFreeN, gpus: p.gpus});
   const kind = host ? `${copyIdCode(host.id, "sm")}<span class="badge b-mute">${esc(t("admin.pool_kind_shared"))}</span>${hostMaintBadge(host, now, {compact: true})}`
-    : `${copyIdCode(p.host_id, "sm")}${modeTag}${helpTip("pool_mode")}`;
+    : `${copyIdCode(p.host_id, "sm")}${modeTag}`;
   const hostMaintHtml = host ? hostMaintBanner(host, now) : "";
   const action = host
     ? `<span class="pool-host-actions">${poolEditBtn(p.id, host)}<a class="pool-host-link sm" href="${esc(DH.host(host.id))}" data-drw="${esc(DH.host(host.id))}">${esc(t("member.home_kpi_host_detail_btn"))}</a></span>`
@@ -2705,7 +2736,7 @@ function poolPage() {
   }
   if (!P || (!P.error && !(P.pools || []).length)) {
     if (!admin) return `<div class="card empty">${esc(t("admin.pool_page_empty_user"))}</div>`;
-    return msg + `<div class="card"><div class="chd wrap"><b>${esc(t("admin.pool_page_title"))}</b>${helpTip("pool_mode")}<span class="sp"></span>${poolNewBtn("pri")}</div>
+    return msg + `<div class="card"><div class="chd wrap"><b>${esc(t("admin.pool_page_title"))}</b><span class="sp"></span>${poolNewBtn("pri")}</div>
       <div class="rn-note">${esc(t("admin.pool_page_empty_admin"))}</div>
       ${!canPoolManage() ? `<div class="sm mut" style="margin-top:8px">${esc(poolLanTip())}</div>` : ""}</div>` + poolCandBar(admin) + schedCard();
   }
