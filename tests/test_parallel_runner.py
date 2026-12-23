@@ -51,17 +51,27 @@ class ParallelPartitionSmallTest(SmallTest):
         a_ids = {runner._safe_test_id(_A("test_1")), runner._safe_test_id(_A("test_2"))}
         self.assertIn(a_ids, [set(s1[0]), set(s1[1])])
 
+    @mock.patch.dict(os.environ, CI="", LABMON_TEST_WORKERS="")
     def test_worker_defaults_and_explicit_controls(self) -> None:
         with mock.patch.object(os, "cpu_count", return_value=10), mock.patch.object(runner, "run_tests", return_value=(0, {})) as run:
-            for args, expected in (([], 2), (["--size", "small,medium"], 2), (["tests.test_pure"], 1),
-                                   (["--workers", "auto"], 2), (["-j", "1"], 1), (["-j", "6"], 6)):
+            for args, expected in (([], 6), (["--size", "small,medium"], 6), (["tests.test_pure"], 1),
+                                   (["--workers", "auto"], 6), (["-j", "1"], 1), (["-j", "6"], 6)):
                 runner.main(args)
                 self.assertEqual(run.call_args.kwargs["workers"], expected)
             parser = runner.build_pre_pr_arg_parser()
-            self.assertEqual(parser.parse_args([]).workers, 2)
-            self.assertEqual(parser.parse_args(["-j", "auto"]).workers, 2)
+            self.assertEqual(parser.parse_args([]).workers, 6)
+            self.assertEqual(parser.parse_args(["-j", "auto"]).workers, 6)
         with mock.patch.object(os, "cpu_count", return_value=None):
             self.assertEqual(runner._worker_count("auto"), 1)
+
+    def test_auto_workers_cpu_ci_and_override(self) -> None:
+        for cpu, local in ((2, 1), (4, 2), (7, 5), (10, 6)):
+            with mock.patch.object(os, "cpu_count", return_value=cpu):
+                for ci, expected in (("", local), ("1", 2)):
+                    for value in ("", "0", "-1", "abc", "8"):
+                        with mock.patch.dict(os.environ, CI=ci, LABMON_TEST_WORKERS=value):
+                            self.assertEqual(runner._worker_count("auto"), 8 if value == "8" else expected)
+                            self.assertEqual(runner._worker_count("3"), 3)
 
     def test_partition_file_size_fallback_and_history_priority(self) -> None:
         modules = {}

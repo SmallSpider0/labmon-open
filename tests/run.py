@@ -1684,8 +1684,11 @@ def _write_utf8_lf(path: Path, text: str) -> None:
 
 def _worker_count(value: str) -> int:
     if value == "auto":
-        # 每个分片独立发现整个套件并可能持有 AST，限制内存与磁盘争用。
-        return min(2, os.cpu_count() or 1)
+        override = os.environ.get("LABMON_TEST_WORKERS", "")
+        if override.isdecimal() and int(override) > 0:
+            return int(override)
+        cpu = os.cpu_count() or 1
+        return min(2, cpu) if os.environ.get("CI") else min(6, max(1, cpu - 2))
     if not value.isdecimal() or int(value) < 1:
         raise argparse.ArgumentTypeError("--workers 必须为正整数或 auto")
     return int(value)
@@ -1741,7 +1744,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--workers",
         metavar="N|auto",
         type=_worker_count,
-        help="分片进程数或 auto（按 CPU 数，最多 2）。默认全套 auto、指定目标 1，串行复现用 -j 1",
+        help="分片进程数或 auto（本机最多 6，CI 最多 2，可用 LABMON_TEST_WORKERS 覆盖）。默认全套 auto、指定目标 1，串行复现用 -j 1",
     )
     parser.add_argument(
         "--timings",
@@ -2045,7 +2048,7 @@ def build_pre_pr_arg_parser() -> argparse.ArgumentParser:
         metavar="N|auto",
         type=_worker_count,
         default="auto",
-        help="快测分片进程数或 auto（默认按 CPU 数，最多 2）",
+        help="快测分片进程数或 auto（默认本机最多 6，CI 最多 2，可用 LABMON_TEST_WORKERS 覆盖）",
     )
     return parser
 

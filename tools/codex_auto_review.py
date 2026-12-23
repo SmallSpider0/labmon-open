@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GitHub Actions 自动请审工具（Issue #885）。
 
-由 `.github/workflows/codex-auto-review.yml` 在 `checks` workflow_run 完成后从默认分支调用，
+由 `.github/workflows/codex-auto-review.yml` 收到 `pull_request_target` 时从默认分支调用，
 仅在满足全部安全、权限与去重条件时，才以维护者最小权限 PAT 发送严格单行 `@codex review` 评论。
 
 设计要点（读写分离 + 发评前复核）：
@@ -252,6 +252,7 @@ def check_dedup(
     comments: list[dict[str, Any]],
     timeline: list[dict[str, Any]],
     *,
+    started: datetime | None = None,
     current_run: dict[str, Any] | None = None,
     workflow_runs: list[dict[str, Any]] | None = None,
     pr: dict[str, Any] | None = None,
@@ -277,9 +278,9 @@ def check_dedup(
             return True, "codex_state_matches_head_sha"
 
     # ③ PR 评论中已存在由协作者（OWNER/MEMBER/COLLABORATOR）发出的严格单行 `@codex review`，
-    #    且晚于当前 head_sha 在 GitHub 服务端生效起点（防止非协作者路人评论阻断自动请审，
-    #    且仅以服务端 head_active_since 为下界，不受迟到的旧提交 review 完成时间干扰）
-    active_since = head_active_since(
+    #    且不早于当前 head_sha 在 GitHub 服务端生效起点（防止非协作者路人评论阻断自动请审，
+    #    且仅以服务端时间为下界，不受迟到的旧提交 review 完成时间干扰）
+    active_since = started or head_active_since(
         head_sha,
         current_run=current_run,
         workflow_runs=workflow_runs,
@@ -295,7 +296,7 @@ def check_dedup(
         if active_since is None:
             return True, "already_requested_for_head_sha"
         comment_at = parse_iso8601(comment.get("created_at"))
-        if comment_at is not None and comment_at > active_since:
+        if comment_at is not None and comment_at >= active_since:
             return True, "already_requested_for_head_sha"
 
     return False, "eligible"
@@ -394,22 +395,41 @@ def evaluate_auto_review(
         return Decision(False, "no_pat")
 
     workflow_run = event.get("workflow_run")
-    if not isinstance(workflow_run, dict):
-        return Decision(False, "missing_workflow_run")
+    payload = event.get("pull_request")
+    if "pull_request" in event:
+        if not isinstance(payload, dict):
+            return Decision(False, "pr_not_found")
+        number = payload.get("number")
+        if type(number) is not int or number <= 0:
+            return Decision(False, "pr_not_found")
+        head_sha = (payload.get("head") or {}).get("sha")
+        if not head_sha:
+            return Decision(False, "missing_head_sha")
+        ok, reason = check_pr_eligibility(payload, head_sha)
+        if not ok:
+            return Decision(False, reason, number, head_sha)
+        workflow_run = None
+        pr = client.get_pr(number)
+        if not pr or pr.get("number") != number:
+            return Decision(False, "pr_not_found", number, head_sha)
+    else:
+        # 兼容切换前已排队的 checks 完成事件。
+        if not isinstance(workflow_run, dict):
+            return Decision(False, "missing_workflow_run")
 
-    if workflow_run.get("event") != "pull_request":
-        return Decision(False, "not_pull_request_event")
+        if workflow_run.get("event") != "pull_request":
+            return Decision(False, "not_pull_request_event")
 
-    if workflow_run.get("conclusion") != "success":
-        return Decision(False, "run_not_success")
+        if workflow_run.get("conclusion") != "success":
+            return Decision(False, "run_not_success")
 
-    head_sha = (workflow_run.get("head_sha") or "").strip()
-    if not head_sha:
-        return Decision(False, "missing_head_sha")
+        head_sha = (workflow_run.get("head_sha") or "").strip()
+        if not head_sha:
+            return Decision(False, "missing_head_sha")
 
-    pr, resolve_reason, resolved_num = resolve_pr(client, workflow_run)
-    if pr is None:
-        return Decision(False, resolve_reason, resolved_num, head_sha)
+        pr, resolve_reason, resolved_num = resolve_pr(client, workflow_run)
+        if pr is None:
+            return Decision(False, resolve_reason, resolved_num, head_sha)
 
     pr_number = pr.get("number")
     if not isinstance(pr_number, int) or pr_number <= 0:
@@ -421,22 +441,33 @@ def evaluate_auto_review(
 
     reviews = client.list_pr_reviews(pr_number)
     comments = client.list_issue_comments(pr_number)
-    timeline = client.list_issue_timeline(pr_number)
-
-    workflow_id = workflow_run.get("workflow_id")
-    head_branch = (workflow_run.get("head_branch") or (pr.get("head") or {}).get("ref") or "").strip()
-    pr_created_at = parse_iso8601(pr.get("created_at"))
-    workflow_runs = client.list_workflow_runs(
-        workflow_id=workflow_id if isinstance(workflow_id, int) else None,
-        head_branch=head_branch,
-        since=pr_created_at - PR_RUN_CLOCK_SKEW if pr_created_at is not None else None,
-    )
+    # 新开和推送事件自带本轮起点，请审可能比 checks 更早，不能等检查记录或用实时 PR 更新时间。
+    started = None
+    if payload and event.get("action") in ("opened", "synchronize"):
+        key = "created_at" if event["action"] == "opened" else "updated_at"
+        started = parse_iso8601(payload.get(key))
+    timeline = []
+    workflow_runs = []
+    if started is None:
+        timeline = client.list_issue_timeline(pr_number)
+        if workflow_run is None:
+            # 转为可审不会改变提交，不应让同一提交的请审失效。
+            timeline = [item for item in timeline if item.get("event") != "ready_for_review"]
+        workflow_id = (workflow_run or {}).get("workflow_id")
+        head_branch = ((workflow_run or {}).get("head_branch") or (pr.get("head") or {}).get("ref") or "").strip()
+        pr_created_at = parse_iso8601(pr.get("created_at"))
+        workflow_runs = client.list_workflow_runs(
+            workflow_id=workflow_id if isinstance(workflow_id, int) else None,
+            head_branch=head_branch,
+            since=pr_created_at - PR_RUN_CLOCK_SKEW if pr_created_at is not None else None,
+        )
 
     should_skip, dedup_reason = check_dedup(
         head_sha=head_sha,
         reviews=reviews,
         comments=comments,
         timeline=timeline,
+        started=started,
         current_run=workflow_run,
         workflow_runs=workflow_runs,
         pr=pr,
@@ -714,7 +745,7 @@ def cmd_comment() -> int:
         return 1
 
     if not sent:
-        print(f"PR #{pr_number} 发评前复核未通过（{reason}），跳过发送，等待新提交 checks。")
+        print(f"PR #{pr_number} 发评前复核未通过（{reason}），跳过发送。")
         return 0
 
     print(f"已向 PR #{pr_number} 发送单行请审评论（comment_id={comment_id}）。")
@@ -722,7 +753,7 @@ def cmd_comment() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="协作者 PR checks 全绿后自动请审工具")
+    parser = argparse.ArgumentParser(description="协作者 PR 自动请审工具")
     parser.add_argument("action", choices=("decide", "comment"))
     args = parser.parse_args(argv)
     if args.action == "decide":

@@ -12,6 +12,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: "0 20 * * *"
 
 # 同一个 PR 推了新提交：取消还没跑完的那一轮
 concurrency:
@@ -83,7 +85,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11","3.12","3.13"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -149,7 +151,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11","3.12","3.13"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -209,13 +211,13 @@ jobs:
           retention-days: 7
 
   tests:
-    # 轻量汇总门控：保持 check 名为 tests (3.11) / tests (3.12) / tests (3.13)，完全兼容 main 分支保护与 codex-auto-review.yml
+    # 轻量汇总门控：保持 check 名为 tests (3.11) / tests (3.12) / tests (3.13)，PR 仅生成 3.11，推 main、夜间和手动运行完整矩阵
     needs: [static-gates, tests-fast, tests-large]
     if: always()
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11","3.12","3.13"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -271,9 +273,11 @@ jobs:
     # （str.removeprefix 等）要执行到才报错，这里抓不到，写 worker 与探针时自己避开
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    container: public.ecr.aws/docker/library/python:3.8-slim
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.8"
       - name: Python 3.8 编译并导入
         working-directory: labmon
         run: |

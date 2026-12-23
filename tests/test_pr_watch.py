@@ -13,7 +13,7 @@ from tools import pr_watch as watch
 
 HEAD = "abcdef0123456789" * 2 + "abcdabcd"
 BOT = review.CODEX_BOT_LOGIN.removesuffix("[bot]")
-GREEN = [{"status": "COMPLETED", "conclusion": "SUCCESS"}]
+GREEN = [{"name": name, "status": "COMPLETED", "conclusion": "SUCCESS"} for name in ("tests (3.11)", "worker-py38")]
 
 
 def snapshot(number=1, **fields):
@@ -166,6 +166,17 @@ def graphql(data, pushed=None):
 
 
 class ReactionTest(SmallTest):
+    def test_parallel_ci_and_review(self):
+        for checks in ([], GREEN[:1], [dict(GREEN[1], conclusion="SKIPPED"), GREEN[0]],
+                       GREEN + [{"status": "IN_PROGRESS"}]):
+            fields = dict(headCommitTime=START, statusCheckRollup=checks)
+            self.assertEqual(evaluate(0, reactions=[reaction()], **fields)["status"], "ci_running")
+            self.assertEqual(evaluate(comments=[comment(marker())], **fields)["status"], "ci_running")
+            self.assertEqual(evaluate(reviews=[opinion()], **fields)["status"], "codex_findings")
+            self.assertEqual(evaluate(comments=[comment(marker("failed"))], **fields)["status"], "codex_failed")
+        failed = GREEN + [{"state": "FAILURE"}]
+        self.assertEqual(evaluate(statusCheckRollup=failed, reviews=[opinion()])["status"], "ci_failed")
+
     def test_thumbs_up(self):
         for fields in ({"comments": [request(reactions=[reaction()])]}, {"reactions": [reaction()]},
                        {"comments": [request()], "reactions": [reaction(REQUEST)]}):
@@ -200,7 +211,7 @@ class ReactionTest(SmallTest):
         self.assertEqual(evaluate(**fields, comments=[receipt])["status"], "codex_findings")
 
     def test_floor(self):
-        checks = [dict(GREEN[0], startedAt=LATER), {"state": "SUCCESS", "createdAt": REQUEST}]
+        checks = [GREEN[1], dict(GREEN[0], startedAt=LATER), {"state": "SUCCESS", "createdAt": REQUEST}]
         self.assertEqual(evaluate(statusCheckRollup=checks, reactions=[reaction(REQUEST)])["status"], "ready_to_merge")
         self.assertEqual(evaluate(statusCheckRollup=checks, reactions=[reaction("2026-01-01T00:10:30Z")])["status"],
                          "codex_waiting")
@@ -224,7 +235,7 @@ class ReactionTest(SmallTest):
                 watch.fetch(1, "demo/repo")
 
     def test_graphql(self):
-        checks = [dict(GREEN[0], __typename="CheckRun", startedAt=START),
+        checks = [GREEN[1], dict(GREEN[0], __typename="CheckRun", startedAt=START),
                   {"__typename": "StatusContext", "context": "构建", "state": "SUCCESS", "createdAt": LATER}]
         data = snapshot(createdAt=OLD, comments=[request(reactions=[reaction()])], reactions=[reaction(OLD)],
                         reviews=[opinion("bbbbbbb")], statusCheckRollup=checks)
@@ -261,6 +272,17 @@ class WatchTest(SmallTest):
             with redirect_stdout(out), redirect_stderr(err):
                 code = watch.main(args.split())
         return code, out.getvalue(), err.getvalue(), query.call_args_list
+
+    def test_review_before_ci(self):
+        fields = {"comments": [request(reactions=[reaction()])]}
+        running = snapshot(statusCheckRollup=GREEN[:1], **fields)
+        complete = snapshot(comments=[request(reactions=[reaction()])])
+        code, out, _, calls = self.invoke("1", [running, complete])
+        self.assertEqual((code, len(calls)), (0, 2))
+        self.assertIn("ready_to_merge", out)
+        code, out, _, calls = self.invoke("1", [snapshot(statusCheckRollup=[], reviews=[opinion()])])
+        self.assertEqual((code, len(calls)), (2, 1))
+        self.assertIn("codex_findings", out)
 
     def test_new_head(self):
         changed = snapshot(headRefOid="b" * 40)
