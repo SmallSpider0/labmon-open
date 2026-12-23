@@ -6745,16 +6745,30 @@ module.exports = function register(ctx) {
       }],
     });
     const stopCalls = [];
+    const pendingEps = new Set(["ep-stopping"]);
+    let snapGen = now;
     let failNextStop = false;
+    let recordPendingOnStop = true;
+    let overview304 = false;
+    let holdStop = null;
+    const makeManualLive = () => makeManual().map(s => {
+      const pend = pendingEps.has(s.endpoint);
+      if (pend) return {...s, stop_pending: true, stoppable: false};
+      return {...s, stop_pending: false, stoppable: true};
+    });
     const stubFetch = async (u, opts) => {
       if (u === "api/me") return {ok: true, status: 200, json: async () => bossMe};
       if (u === "api/colab/pools/colab:boss/manual/stop") {
         const body = JSON.parse(opts?.body || "{}");
         stopCalls.push(body);
+        if (holdStop) await holdStop;
         if (failNextStop) { failNextStop = false; return {ok: false, status: 409, json: async () => ({error: "供给侧忙，稍后再试"})}; }
+        if (recordPendingOnStop && body.endpoint) pendingEps.add(body.endpoint);
+        snapGen += 1;
         return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:boss", op_id: "op-1", pending: true, idempotent_replay: false, msg: "正在停止手工实例"})};
       }
-      return {ok: true, status: 200, json: async () => mkSnap()};
+      if (overview304) return {ok: false, status: 304, headers: {get: () => null}, json: async () => ({})};
+      return {ok: true, status: 200, json: async () => ({...mkSnap({manual: makeManualLive()}), generated: snapGen})};
     };
     const C = mkCtx(ovSrc, mkSnap(), {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", fetch: stubFetch, me: bossMe});
     const h = page(C, "#/colab/mine/colab%3Aboss");
@@ -6809,6 +6823,55 @@ module.exports = function register(ctx) {
     // CLI 停止载荷只传 {session_name, endpoint?}
     await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"cli", sname:"manual-match-l4", ep:"ep-match", hid:"h-m", iid:"i-m"})');
     ok(JSON.stringify(stopCalls[2]) === '{"session_name":"manual-match-l4","endpoint":"ep-match"}', "CLI 卡停止载荷不应带 host_id/instance_id");
+    // 3b. 回归 1：停卡受理后若权威快照回执失败（stop_pending: false, stoppable: true），按钮必须立即恢复可重试
+    await run(C, 'poll()');
+    ok(!run(C, 'COLAB_MANUAL_STOPPING["colab:boss:web:ep-downgrade"]'), "新权威快照反映 stop_pending: true 后应清除本地过渡态并交由后端驱动");
+    const stillPendStop = el(C, "view").innerHTML.match(/<button[^>]*data-cp-act="adopt"[^>]*data-ep="ep-downgrade"[^>]*>/);
+    ok(stillPendStop && stillPendStop[0].includes("disabled"), "权威 stop_pending: true 期间收编按钮仍应禁用");
+    pendingEps.delete("ep-downgrade");
+    snapGen += 1;
+    await run(C, 'poll()');
+    const hRecovered = el(C, "view").innerHTML;
+    const recStop = hRecovered.match(/<button[^>]*data-cp-act="manual-stop-ask"[^>]*data-ep="ep-downgrade"[^>]*>/);
+    const recAdopt = hRecovered.match(/<button[^>]*data-cp-act="adopt"[^>]*data-ep="ep-downgrade"[^>]*>/);
+    ok(recStop && !recStop[0].includes("disabled"), "供给端停卡失败回执后应解除「停止中…」并恢复停止按钮可重试");
+    ok(recAdopt && !recAdopt[0].includes("disabled"), "供给端停卡失败回执后收编按钮也应恢复可用");
+    // 3c. 回归 1b：304 未更新快照期间保留本地过渡态；第一轮新权威快照直接返回 stop_pending: false 也立刻释放
+    recordPendingOnStop = false;
+    overview304 = true;
+    await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"web", ep:"ep-downgrade"})');
+    await run(C, 'poll()');
+    ok(!!run(C, 'COLAB_MANUAL_STOPPING["colab:boss:web:ep-downgrade"]'), "304 未更新快照时不应误清本地停卡过渡态");
+    overview304 = false;
+    await run(C, 'poll()');
+    ok(!run(C, 'COLAB_MANUAL_STOPPING["colab:boss:web:ep-downgrade"]'), "新权威快照直接返回 stop_pending: false 时应立即清除本地过渡态");
+    const recFast = el(C, "view").innerHTML.match(/<button[^>]*data-cp-act="manual-stop-ask"[^>]*data-ep="ep-downgrade"[^>]*>/);
+    ok(recFast && !recFast[0].includes("disabled"), "跳过中间态直接返回 stop_pending: false 后按钮应恢复可重试");
+    // 3d. 回归 2：colabQueueView() 清理队列分页缓存时不得误删 sending 停卡状态，保持双向互斥
+    pendingEps.delete("ep-match");
+    snapGen += 1;
+    await run(C, 'poll()');
+    let releaseStop = null;
+    holdStop = new Promise(res => { releaseStop = res; });
+    recordPendingOnStop = true;
+    const stopP = run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"cli", sname:"manual-match-l4", ep:"ep-match"})');
+    await Promise.resolve();
+    ok(run(C, 'COLAB_MANUAL_STOPPING["colab:boss:cli:manual-match-l4:ep-match"]') === "sending", "请求往返期间应处于 sending 状态");
+    run(C, 'COLAB_Q_MORE["colab:boss"] = {items: [], total: 2, hasMore: false, loading: false, fullFromZero: false, snapGen: D.generated, wantCount: 0}; colabQueueView(D.colab_pools[0]);');
+    ok(!run(C, 'COLAB_Q_MORE["colab:boss"]'), "colabQueueView 缩回首屏应正常清理分页缓存");
+    ok(run(C, 'COLAB_MANUAL_STOPPING["colab:boss:cli:manual-match-l4:ep-match"]') === "sending", "colabQueueView 清理分页缓存时不得误删 sending 停卡状态");
+    const hSending = el(C, "view").innerHTML;
+    const sendAdopt = hSending.match(/<button[^>]*data-cp-act="adopt"[^>]*data-sname="manual-match-l4"[^>]*>/);
+    ok(sendAdopt && sendAdopt[0].includes("disabled"), "sending 期间收编按钮应保持互斥禁用");
+    ok(hSending.includes("停止中…"), "sending 期间停止按钮应保持禁用");
+    const callsBeforeDup = stopCalls.length;
+    await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"cli", sname:"manual-match-l4", ep:"ep-match"})');
+    await run(C, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"cli", sname:"manual-match-l4", ep:"ep-match"})');
+    ok(stopCalls.length === callsBeforeDup, "sending 期间不得重复发起停止或收编");
+    releaseStop();
+    holdStop = null;
+    await stopP;
+    await run(C, 'poll()');
     // 4. 英文模式零裸中文
     const CE = mkCtx(ovSrc, mkSnap(), {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: {...bossMe, lang: "en", resolved_lang: "en"}});
     const hEn = page(CE, "#/colab/mine/colab%3Aboss");

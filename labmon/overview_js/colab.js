@@ -30,8 +30,8 @@ const COLAB_GRAB_BUSY = {};    // pid -> 正在执行主卡抢卡写操作
 const COLAB_WEB_URL = "https://colab.research.google.com/#create=true";
 /** @type {Record<string, boolean>} */
 const COLAB_ADOPTING = {};     // adoptKey -> 正在收编手工会话
-/** @type {Record<string, "sending" | "pending">} */
-const COLAB_MANUAL_STOPPING = {}; // manualKey -> 手工实例停止在途（sending=HTTP 请求中，pending=已受理待供给侧消失）
+/** @type {Record<string, "sending" | {afterSeq: number, refD: any}>} */
+const COLAB_MANUAL_STOPPING = {}; // manualKey -> 手工实例停止在途（sending=HTTP 请求中，对象=已受理待新权威快照接管）
 /** @type {string | null} */
 let COLAB_MANUAL_STOP_ASK = null; // 当前展开内联二次确认的手工实例 key
 /** @type {any} */
@@ -2593,7 +2593,7 @@ function colabManualStopPayload(s) {
 }
 
 /**
- * 判断某条手工实例当前是否处于停止在途态（兼容后端 stop_pending 与本会话已受理 pending 状态）。
+ * 判断某条手工实例当前是否处于停止在途态（兼容后端 stop_pending 与本会话请求中/等待新权威快照接管的过渡态）。
  * @param {string} pid
  * @param {{source: "cli" | "web", endpoint: string, session_name: string, name: string, host_id: string, instance_id: string, stop_pending?: boolean}} s
  */
@@ -2654,15 +2654,20 @@ function colabManualStopBtnHtml(pid, s, isOwner) {
  * @param {boolean} isOwner
  */
 function _colabPruneManualStopState(pid, list, isOwner) {
-  const liveKeys = new Set(list.map(s => colabManualKey(pid, s)));
+  const byKey = new Map(list.map(s => [colabManualKey(pid, s), s]));
   const pfx = `${pid}:`;
   for (const k of Object.keys(COLAB_MANUAL_STOPPING)) {
-    if (k.startsWith(pfx) && COLAB_MANUAL_STOPPING[k] === "pending" && !liveKeys.has(k)) {
+    if (!k.startsWith(pfx)) continue;
+    const st = COLAB_MANUAL_STOPPING[k];
+    if (st === "sending") continue;
+    const cur = byKey.get(k);
+    const snapUpdated = typeof st === "object" && st !== null && overviewApplied > st.afterSeq && D !== st.refD;
+    if (!cur || cur.stop_pending === true || snapUpdated) {
       delete COLAB_MANUAL_STOPPING[k];
     }
   }
   if (COLAB_MANUAL_STOP_ASK && COLAB_MANUAL_STOP_ASK.startsWith(pfx)) {
-    const cur = list.find(s => colabManualKey(pid, s) === COLAB_MANUAL_STOP_ASK);
+    const cur = byKey.get(COLAB_MANUAL_STOP_ASK);
     if (!cur || !isOwner || cur.stoppable !== true || colabManualIsStopping(pid, cur) || COLAB_ADOPTING[COLAB_MANUAL_STOP_ASK]) {
       COLAB_MANUAL_STOP_ASK = null;
     }
@@ -3733,10 +3738,6 @@ function colabQueueView(p) {
   const gen = D.generated;
   if (!baseTrunc && !st.loading && !st.fullFromZero) {
     delete COLAB_Q_MORE[pid];
-  for (const k of Object.keys(COLAB_MANUAL_STOPPING)) {
-    if (k.startsWith(`${pid}:`)) delete COLAB_MANUAL_STOPPING[k];
-  }
-  if (COLAB_MANUAL_STOP_ASK && COLAB_MANUAL_STOP_ASK.startsWith(`${pid}:`)) COLAB_MANUAL_STOP_ASK = null;
     return {items: baseItems, total: baseTotal, hasMore: false, loading: false, err: null};
   }
   const items = st.fullFromZero ? st.items : (st.items.length ? [...baseItems, ...st.items] : baseItems);
@@ -8851,7 +8852,7 @@ async function colabPoolAct(act, d = {}) {
         const res = await colabPost(colabPoolApi(pid, "/manual/stop"), colabManualStopPayload(item), t("colab.act_manual_stop"));
         cmsg(res?.msg || t("colab.msg_manual_stopping", {name: dispName}));
         if (res?.pending === false) delete COLAB_MANUAL_STOPPING[stopKey];
-        else COLAB_MANUAL_STOPPING[stopKey] = "pending";
+        else if (COLAB_MANUAL_STOPPING[stopKey] === "sending") COLAB_MANUAL_STOPPING[stopKey] = {afterSeq: overviewSeq, refD: D};
         if (CED && CED.pid === pid && !CED.hostLoading) colabLoadHostView(CED);
         if (CGRAB && CGRAB.pid === pid) colabGrabLoad(pid, true);
       } catch (e) {
