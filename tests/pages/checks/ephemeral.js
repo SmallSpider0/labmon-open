@@ -2658,15 +2658,31 @@ module.exports = function register(ctx) {
     const CA = mkCtx(ovSrc, admMemberSnap, {hash: "#/colab", filename: "overview.js", fetch: mkFakeFetch(admMemberSnap), me: admMemberMe});
     CA.RR = RR;
     const hAdmCard = page(CA, "#/colab");
-    has(hAdmCard, 'data-popmenu="colab-pool-more"', "非池主管理员池头应经「更多 ▾」收敛低频入口");
+    const admActs = (hAdmCard.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/) || [])[1] || "";
+    has(admActs, 'data-drw="#/colab/edit/colab%3Aboss/members"', "非池主管理员顶栏应外露独立「成员」按钮");
+    has(admActs, ">成员</button>", "非池主管理员顶栏应显示「成员」");
+    has(hAdmCard, 'data-popmenu="colab-pool-more"', "非池主管理员池头应保留「更多 ▾」");
     run(CA, 'popToggle("menu:colab-pool-more", "colab:boss", {route: location.hash}); render(false);');
-    has(el(CA, "view").innerHTML, ">编辑权重<", "非池主管理员查看多人共享池「更多 ▾」应看到「编辑权重」入口");
+    const hAdmMore = el(CA, "view").innerHTML;
+    ok(!hAdmMore.includes(">编辑权重<") && !hAdmMore.includes("调整本池成员调度权重"), "「成员」已外露为唯一入口，更多菜单不得再重复「编辑权重」");
+    has(hAdmMore, ">池详情<", "非池主管理员「更多 ▾」应保留只读「池详情」");
     run(CA, 'popClose(); render(false);');
+    // 旧书签误入综合 settings 分支：绝不双处重复渲染成员区或权重编辑区，提供跳往独立成员抽屉的入口
     run(CA, 'nav("#/colab/edit/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 15));
+    const hAdmSettings = el(CA, "drwp").innerHTML;
+    clean(hAdmSettings, "#1207 非池主管理员综合详情抽屉无重复权重区");
+    ok(!hAdmSettings.includes('data-colab-mem-sec="1"') && !hAdmSettings.includes('data-colab-weights="1"') && !hAdmSettings.includes("保存成员权重"),
+      "综合 settings 抽屉不得与独立成员抽屉双处重复渲染成员/权重编辑区");
+    has(hAdmSettings, 'data-drw="#/colab/edit/colab%3Aboss/members"', "误入 settings 分支应提供前往独立成员抽屉的入口");
+    // 唯一编辑入口：独立成员抽屉 #/colab/edit/<pid>/members
+    run(CA, 'nav("#/colab/edit/colab%3Aboss/members")');
+    await new Promise(r => setTimeout(r, 15));
     const hAdmEdit = el(CA, "drwp").innerHTML;
-    clean(hAdmEdit, "#1207 非池主管理员编辑权重抽屉");
-    has(hAdmEdit, "保存成员权重", "非池主管理员抽屉底栏应显示「保存成员权重」");
+    clean(hAdmEdit, "#1207 非池主管理员独立成员与权重抽屉");
+    has(hAdmEdit, 'data-colab-mem-sec="1"');
+    has(hAdmEdit, 'data-colab-weights="1"');
+    has(hAdmEdit, "保存成员权重", "独立成员抽屉底栏应显示「保存成员权重」");
     has(hAdmEdit, "管理员可调");
     ok(!hAdmEdit.includes("<b>月度订阅与到期提醒</b>") && !hAdmEdit.includes("<b>本机供给端</b>") && !hAdmEdit.includes('data-ced="tok-issue"'),
       "非池主管理员不得看到池主订阅与供给端配置");
@@ -3367,6 +3383,11 @@ module.exports = function register(ctx) {
     const CRO = mkCtx(ovSrc, snapRO, {hash: "#/colab", filename: "overview.js", fetch: roFetch, me: bossMe});
     CRO.RR = RR;
     run(CRO, 'nav("#/colab/edit/colab%3Acarol")');
+    await new Promise(r => setTimeout(r, 25));
+    const hROSettings = el(CRO, "drwp").innerHTML;
+    ok(!hROSettings.includes("carol@example.test") && !hROSettings.includes('data-colab-mem-sec="1"'),
+      "管理员查看综合 settings 抽屉不应重复渲染成员管理区或邮箱");
+    run(CRO, 'nav("#/colab/edit/colab%3Acarol/members")');
     await new Promise(r => setTimeout(r, 25));
     const hRO = el(CRO, "drwp").innerHTML;
     clean(hRO, "#1216 管理员只读成员视角");

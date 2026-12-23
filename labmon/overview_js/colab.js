@@ -886,6 +886,14 @@ function colabCanManageWeights(p) {
 }
 
 /**
+ * 统一判定池卡顶栏是否外露独立「成员」入口（池主或非池主管理员查看共享池时为 true）。
+ * @param {any} p
+ */
+function colabHasMembersEntry(p) {
+  return !!(p && (p.is_owner || (colabCanManageWeights(p) && colabIsShared(p))));
+}
+
+/**
  * Colab 池排队行状态徽标唯一映射（waitingTable 与 rankTip 共用）。
  * @param {any} x
  */
@@ -5421,8 +5429,8 @@ function colabPoolHeaderActs(p) {
     const moreBtn = popMenu("colab-pool-more", pid, {label: t("colab.btn_more"), cls: "mini-btn", ariaLabel: t("colab.hd_pool_more_aria", {label: p.label || pid})}, items);
     return `${memBtn}${grabBtn}${moreBtn}`;
   }
-  const canEditW = colabCanManageWeights(p) && shared;
-  const memBtn = canEditW
+  const hasMemEntry = colabHasMembersEntry(p);
+  const memBtn = hasMemEntry
     ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid, "members"))}">${icon("users")}${esc(t("colab.hd_members"))}</button>`
     : "";
   const myDrive = colabMyDriveOf(p);
@@ -5432,9 +5440,9 @@ function colabPoolHeaderActs(p) {
   /** @type {Array<Record<string, any>>} */
   const items = [
     {
-      label: canEditW ? t("colab.hd_edit_weights") : t("colab.hd_pool_details"),
-      sub: canEditW ? t("colab.hd_edit_weights_sub") : t("colab.hd_pool_details_sub"),
-      ico: canEditW ? "sliders" : "gear",
+      label: t("colab.hd_pool_details"),
+      sub: t("colab.hd_pool_details_sub"),
+      ico: "gear",
       drw: DH.colabEdit(pid),
     },
   ];
@@ -6913,8 +6921,9 @@ function colabEditDrawer(pid, section = "") {
     </details>
   </section>`;
 
-  const memSec = isOwner ? "" : colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers);
-  const weightSec = isOwner ? "" : colabWeightSec(st, p, owner, isOwner, canEditWeights);
+  const hasMemEntry = isOwner || colabHasMembersEntry(p);
+  const memSec = hasMemEntry ? "" : colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers);
+  const weightSec = hasMemEntry ? "" : colabWeightSec(st, p, owner, isOwner, canEditWeights);
   const pubSec = colabPublicSec(st, p, owner, isOwner, canEditWeights);
 
   const showManualExp = p?.pre_open !== false;
@@ -6999,15 +7008,13 @@ function colabEditDrawer(pid, section = "") {
   })) : "";
 
   const saveBtn = `<button type="button" class="btn pri" data-ced="save"${actionDis}>${esc(st.busy ? t("common.saving") : t("colab.ed_save_settings"))}</button>`;
-  const adminWBtn = !isOwner && canEditWeights && isMulti
-    ? `<button type="button" class="btn pri" data-ced="save"${!LIVE || st.busy ? " disabled" : ""}>${esc(st.busy ? t("common.saving") : t("colab.ed_save_weights"))}</button>`
+  const goMembersBtn = !isOwner && hasMemEntry
+    ? `<button type="button" class="btn" data-drw="${esc(DH.colabEdit(pid, "members"))}">${icon("users")}${esc(t("colab.hd_members"))}</button>`
     : "";
   const footBtns = isOwner
     ? `${saveBtn}<button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button>`
-    : adminWBtn
-      ? `${adminWBtn}<button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button>`
-      : `<button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button>`;
-  const drwTitle = isOwner ? t("colab.ed_title_edit") : (canEditWeights && isMulti ? t("colab.ed_title_weights") : t("colab.ed_title_view"));
+    : `${goMembersBtn}<button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button>`;
+  const drwTitle = isOwner ? t("colab.ed_title_edit") : t("colab.ed_title_view");
 
   return dHead(`<span class="fav">${icon("cloud")}</span>`, `${esc(drwTitle)} · ${esc(f.label || pid)}`, esc(t("colab.ed_sub_owner", {pid, owner})))
     + `<div class="db">${errHtml}${noteHtml}${basicSec}${pubSec}${memSec}${weightSec}${memberAiSec}${subSec}${provSec}</div>`
