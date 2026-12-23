@@ -65,9 +65,9 @@ class ParallelPartitionSmallTest(SmallTest):
             self.assertEqual(runner._worker_count("auto"), 1)
 
     def test_auto_workers_cpu_ci_and_override(self) -> None:
-        for cpu, local in ((2, 1), (4, 2), (7, 5), (10, 6)):
+        for cpu, local in ((1, 1), (2, 1), (4, 2), (7, 5), (10, 6)):
             with mock.patch.object(os, "cpu_count", return_value=cpu):
-                for ci, expected in (("", local), ("1", 2)):
+                for ci, expected in (("", local), ("1", min(4, cpu))):
                     for value in ("", "0", "-1", "abc", "8"):
                         with mock.patch.dict(os.environ, CI=ci, LABMON_TEST_WORKERS=value):
                             self.assertEqual(runner._worker_count("auto"), 8 if value == "8" else expected)
