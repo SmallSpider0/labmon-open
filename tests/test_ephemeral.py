@@ -304,13 +304,19 @@ class EphemeralUnitTest(MediumTest):
         rec = ST.load_json(EP._file("colab-1"), {})
         self.assertEqual(rec["instance_id"], "inst-b")
 
-        # 优雅退出后：离线超过 1 小时总览隐藏卡片；满 7 天清理状态与 series 但保留 usage
+        # 优雅退出后：1 小时与 1 天后仍在近期历史（ended）展示；满 7 天隐藏并清理状态与 series 但保留 usage
         EP.push(_sample_payload(host_id="colab-1", instance_id="inst-b", closing=True, jobs=[]), who="boss", t=t0 + 240.0)
         series_f = ST.state_dir() / "series" / "colab-1.jsonl"
         series_f.parent.mkdir(parents=True, exist_ok=True)
         series_f.write_text('{"t": 1}\n')
-        self.assertEqual(EP.overview_hosts([], {}, {}, t=t0 + 240.0 + EP.OVERVIEW_HIDE_S + 10)[0], [])
-        self.assertTrue(EP._file("colab-1").exists())
+        for age_s in (3600 + 10, 86400 + 10):
+            live_1, ended_1 = EP.overview_hosts([], {}, {}, t=t0 + 240.0 + age_s)
+            self.assertEqual(live_1, [])
+            self.assertEqual([e["id"] for e in ended_1], ["colab-1"])
+            self.assertTrue(EP._file("colab-1").exists())
+        live_7, ended_7 = EP.overview_hosts([], {}, {}, t=t0 + 240.0 + EP.OVERVIEW_HIDE_S + 10)
+        self.assertEqual(live_7, [])
+        self.assertEqual(ended_7, [])
         EP.tick(t=t0 + 240.0 + EP.PURGE_S + 10)
         self.assertFalse(EP._file("colab-1").exists())
         self.assertFalse(series_f.exists())
@@ -1707,9 +1713,11 @@ class EphemeralColabV2Test(MediumTest):
         self._check_ended_at_after_cleanup(t_rel)
 
     def _check_ended_at_after_cleanup(self, t_rel):
-        # 3) 离线超过 1 小时从 overview_hosts() 隐去后，get_colab / colab_view 依然保留 last_ended_at
-        t_hidden = t_rel + EP.OVERVIEW_HIDE_S + 60.0
-        self.assertEqual(EP.overview_hosts([{"id": "proj-alice-520"}], {}, {}, t_hidden)[0], [])
+        # 3) 离线超过 1 小时仍在 ended 保留（7 天窗口），get_colab / colab_view 依然保留 last_ended_at
+        t_hidden = t_rel + 3600 + 60.0
+        live_h, ended_h = EP.overview_hosts([{"id": "proj-alice-520"}], {}, {}, t_hidden)
+        self.assertEqual(live_h, [])
+        self.assertEqual([e["id"] for e in ended_h], ["colab-a-520"])
         self.assertEqual(EP.get_colab("alice")["last_ended_at"], t_rel)
         self.assertEqual(EP.colab_view("alice")["last_ended_at"], t_rel)
 

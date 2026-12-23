@@ -4,7 +4,7 @@
 - 入口：POST /api/ephemeral/push（serve.ROUTES：project 作用域、归属校验、128 KiB 请求体上限、主备租约）。
 - 生命周期：以服务端时钟与 last_seen 判定 online → down（重启宽限取 max(last_seen, deploy.RUNNING["started"])）；
   心跳超时或退出时若仍有 running 任务，自动结转为 failed 并经 overview._keep_usage 写入 SQLite usage 表；
-  总览离线满 1 小时（无丢失任务）自动隐去卡片，离线满 7 天自动清理状态文件与曲线文件（usage 保留 30 天）。
+  已结束实例统一保留 7 天展示，满 7 天自动隐藏并清理状态文件与曲线文件（usage 保留 30 天）。
 - 协同与隔离：检测同项目多在线实例同时 running 相同 job_id 返回 warnings 并产 ephemeral_dup: 告警；
   云盘剩余低于 CLOUD_LOW_GB（1 GiB）标红并产项目级会话告警 disk_low:。
 """
@@ -97,9 +97,9 @@ MAX_RUN_HOURS = 24.0
 MAX_RUN_S = int(MAX_RUN_HOURS * 3600)
 TTL_WARN_LEFT_S = 2 * 3600
 TTL_OVERRUN_MARGIN_S = 15 * 60
-OVERVIEW_HIDE_S = 3600
-OVERVIEW_LOST_HIDE_S = 24 * 3600
 PURGE_S = 7 * 86400
+OVERVIEW_HIDE_S = PURGE_S
+OVERVIEW_LOST_HIDE_S = PURGE_S
 COLAB_SYNC_STALE_S = 1800        # 个人 Colab 同步快照满 30 分钟算过时（colab_sync_stale，#520）
 COLAB_LOW_CU = 20.0              # colab_budget：余额低于这么多 CU 算偏低（约 A100 1.5 小时、L4 4 小时，#700）
 SPEC_RATE_DAYS = 30              # colab_budget：规格的 CU/hr 回看最近这么多天的用量行（spec_cu_rates，#700）

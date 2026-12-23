@@ -62,11 +62,13 @@ module.exports = function register(ctx) {
     has(hpLow, "低于 1 GiB");
     // 旧的主机地址（#677）：已结束实例给一张说明卡，不再渲染主机页（没有曲线、任务表与停止按钮）
     const hpDown = page(C, "#/host/colab-l4-down"); clean(hpDown, "ephemeral #/host/colab-l4-down");
-    has(hpDown, "这台临时实例已结束"); has(hpDown, "L4 高内存"); has(hpDown, "意外掉线"); has(hpDown, "中断的任务：colab_lost_1");
+    has(hpDown, "已结束的临时实例"); has(hpDown, "L4 高内存"); has(hpDown, "意外掉线"); has(hpDown, "中断的任务：colab_lost_1");
+    ok(!hpDown.includes("关掉的实例开不回来") && !hpDown.includes("不再作为主机显示") && !hpDown.includes("再要卡请重新申请") && !hpDown.includes("ⓘ"), "已结束详情卡应精简冗余文案并移除孤立信息图标");
     has(hpDown, "/content/drive/MyDrive/labmon/proj-a/runs/colab_lost_1"); has(hpDown, 'href="#/colab"');
     ok(!hpDown.includes("<svg class=\"spark\"") && !hpDown.includes("Colab 运行时"), "已结束实例不再渲染主机页");
     const hpRel = page(C, "#/host/colab-l4-rel"); clean(hpRel, "ephemeral #/host/colab-l4-rel");
-    has(hpRel, "这台临时实例已结束"); has(hpRel, ">已释放</span>"); has(hpRel, "任务完成并释放（--unassign）"); has(hpRel, "共跑 0.8h");
+    has(hpRel, "已结束的临时实例"); has(hpRel, ">已释放</span>"); has(hpRel, "任务完成并释放（--unassign）"); has(hpRel, "共跑 0.8h");
+    ok(!hpRel.includes("关掉的实例开不回来") && !hpRel.includes("不再作为主机显示") && !hpRel.includes("再要卡请重新申请") && !hpRel.includes("ⓘ"), "已释放详情卡应精简冗余文案并移除孤立信息图标");
     ok(!hpRel.includes("worker 不在") && !hpRel.includes("b-bad"), "已释放临时实例必须渲染中性「已释放」徽标，不得退化为红色「worker 不在」");
     has(page(C, "#/host/no-such"), "没有这台主机");
     // 任务详情展示产物目录与临时实例来源
@@ -244,7 +246,7 @@ module.exports = function register(ctx) {
     savedColab = {balance: null, rate: null, active: null, updated: null, expire_at: null};
     await run(C, 'accPost("ephemeral/colab", {expire_at: "2026-12-28"}, "colab", "me", j => { if (j?.colab) { ME = {...ME, colab: j.colab}; D.my_colab = j.colab; } poll(); })');
     ok(run(C, "D.my_colab?.expire_at") === "2026-12-28", "保存到期日后应即时同步 D.my_colab");
-    has(page(C, "#/"), "我的 Colab");
+    has(page(C, "#/"), 'class="hp-item hp-colab"');
   });
   ta("overview", "#386 全站统一 CU/hr 速率辅助函数与总览「我的 Colab」右侧抽屉（按需加载、共享交互与即时同步）", async () => {
     const S0 = JSON.parse(JSON.stringify(OVEPH));
@@ -5024,19 +5026,38 @@ module.exports = function register(ctx) {
     const carolIds = run(C, 'colabPoolEndedEntries(D.colab_pools.find(p => p.pool_id === "colab:carol")).map(e => e.id)');
     ok(carolIds.join(",") === "colab-carol-ended-ok", "colab:carol 应仅筛选本池 1 条");
 
-    // 2. 有在线实例的池默认停留在「在线」标签，折叠标题一目了然写出在线与近期历史数
+    // 2. 分段开关直接并入「Colab 实例」折叠标题行右侧，移除单独 .colab-racks-bar 与重复计数
     const hMine = page(C, "#/colab/mine");
     clean(hMine, "#1373 colab:boss 在线态");
-    has(hMine, "在线 2 台 · 可收编 1 台 · 近期历史 2 台");
-    has(hMine, 'data-cp-act="racks-tab" data-cpid="colab:boss" data-tab="live"');
-    has(hMine, 'data-cp-act="racks-tab" data-cpid="colab:boss" data-tab="history"');
-    has(hMine, "近期历史 (2)");
+    ok(!hMine.includes("colab-racks-bar"), "不应再渲染独立占行的 .colab-racks-bar");
+    const racksSumMine = hMine.match(/<details class="dfold pool-racks-fold colab-racks-fold" data-cfold="colab-racks:colab:boss"[^>]*><summary>([\s\S]*?)<\/summary>/);
+    ok(!!racksSumMine, "colab:boss 应渲染 colab-racks-fold 折叠标题");
+    has(racksSumMine[1], "可收编 1 台", "有可收编会话时保留简短提示");
+    ok(!racksSumMine[1].includes("在线 2 台") && !racksSumMine[1].includes("近期历史 2 台"), "有分段开关时左栏不重复拼在线/历史计数");
+    has(racksSumMine[1], 'class="seg colab-racks-seg"');
+    has(racksSumMine[1], 'data-cp-act="racks-tab" data-cpid="colab:boss" data-tab="live"');
+    has(racksSumMine[1], 'data-cp-act="racks-tab" data-cpid="colab:boss" data-tab="history"');
+    has(racksSumMine[1], "在线 (3)");
+    has(racksSumMine[1], "近期历史 (2)");
     ok(!hMine.includes('data-colab-ended="colab-boss-ended-ok"'), "默认在线标签下不渲染历史列表");
 
-    // 3. 切换到「近期历史」后展示机型、耗用 CU、运行时长、任务摘要与结束原因，且可打开现有 hostDrawer
+    // 2b. 折叠态点击分段按钮应自动展开并切到对应页签
+    run(C, '(() => { const f = ST.get("cardOpen", {}); f["colab-racks:colab:boss"] = false; ST.set("cardOpen", f); render(false); })()');
+    ok(!el(C, "view").innerHTML.includes('data-cfold="colab-racks:colab:boss" open'), "折叠后不应有 open 属性");
     run(C, 'colabPoolAct("racks-tab", {cpid: "colab:boss", tab: "history"})');
+    ok(el(C, "view").innerHTML.includes('data-cfold="colab-racks:colab:boss" open'), "折叠态点分段开关应自动展开");
+
+    // 3. 切换到「近期历史」后复用 .pracks 网格展示多张紧凑小卡片（顶：规格+徽章+CU，中：时间+原因+任务，底：项目+详情 ›）
     const hHist = el(C, "view").innerHTML;
     clean(hHist, "#1373 colab:boss 近期历史态");
+    has(hHist, 'class="pracks colab-ended-list"', "近期历史应复用 .pracks 自适应网格容器");
+    ok((hHist.match(/class="colab-ended-row link"/g) || []).length === 2, "colab:boss 近期历史应渲染 2 张卡片");
+    ok((hHist.match(/class="colab-ended-hd"/g) || []).length === 2, "每张历史卡片应包含顶部标题栏");
+    ok((hHist.match(/class="colab-ended-body sm mut"/g) || []).length === 2, "每张历史卡片应包含中部信息区");
+    ok((hHist.match(/class="colab-ended-ft sm"/g) || []).length === 2, "每张历史卡片应包含底部项目与详情栏");
+    has(hHist, 'class="colab-ended-proj mut" title="proj-a">proj-a</span>');
+    has(hHist, 'class="colab-ended-go mut" aria-hidden="true">详情 ›</span>');
+    has(hHist, 'class="colab-ended-reason" data-tip="空闲排空自动释卡">空闲排空自动释卡</div>');
     has(hHist, 'data-colab-ended="colab-boss-ended-ok"');
     has(hHist, 'data-drw="#/host-drw/colab-boss-ended-ok"');
     has(hHist, "A100 高内存");
@@ -5047,20 +5068,36 @@ module.exports = function register(ctx) {
     has(hHist, "意外掉线");
     has(hHist, "实例被平台抢占断开");
     has(hHist, "中断：train_seed7");
+    // 确认整卡及「详情 ›」内部无阻断冒泡的嵌套按钮或链接，点击均打开 hostDrawer
+    const endedCardBlock = hHist.match(/<div class="colab-ended-row link"[\s\S]*?<span class="colab-ended-go[^>]*>详情 ›<\/span>\s*<\/div>\s*<\/div>/);
+    ok(!!endedCardBlock && !/<(?:button|a)\b/.test(endedCardBlock[0]), "历史卡片内不应嵌套阻断整卡/详情点击的 button 或 a");
+    const css = require("fs").readFileSync(path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    has(css, ".colab-ended-list { min-width: 0; }", "近期历史网格由 .pracks 统一控制，不应残留 flex column");
+    has(css, ".colab-ended-row { display: flex; flex-direction: column;", "历史卡片应为纵向紧凑小卡");
+    has(css, ".colab-ended-reason { display: -webkit-box; -webkit-line-clamp: 2;", "停止原因摘要应支持两行截断防溢出");
+    has(css, ".colab-ended-ft { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto;", "历史卡片底栏应贴底对齐");
+    has(css, ".colab-racks-fold > .pool-racks-body { margin-top: 8px; padding-top: 0; border-top: 0; }", "折叠标题行与下方卡片网格应移除多余分割线并收紧间距");
+    ok(!css.includes(".colab-racks-bar"), "CSS 中应删除废弃的 .colab-racks-bar");
 
-    // 4. 点击历史实例复用 hostDrawer 的 ephemeral_ended 详情抽屉
+    // 4. 点击历史实例复用 hostDrawer 的 ephemeral_ended 详情抽屉，且精简废话与孤立图标
     const drwHtml = drw(C, "#/host-drw/colab-boss-ended-ok");
     clean(drwHtml, "#1373 历史实例详情抽屉");
     has(drwHtml, "已结束的临时实例");
-    has(drwHtml, "这台临时实例已结束");
+    ok(!drwHtml.includes("关掉的实例开不回来") && !drwHtml.includes("不再作为主机显示") && !drwHtml.includes("再要卡请重新申请") && !drwHtml.includes("ⓘ"), "抽屉已结束详情卡不应残留冗长提示或孤立 ⓘ");
     has(drwHtml, "空闲排空自动释卡");
     run(C, "closeDrw()");
 
-    // 5. 无在线实例但有历史实例的池（colab:carol）自动默认展开并落在「近期历史」标签
+    // 5. 无在线实例但有历史实例的池（colab:carol）自动默认展开并落在「近期历史」标签（单卡也走 .pracks 网格，标题行不重复计数）
     const hShared = page(C, "#/colab/shared/colab%3Acarol");
     clean(hShared, "#1373 colab:carol 默认历史态");
-    has(hShared, "在线 0 台 · 近期历史 1 台");
+    const racksSumShared = hShared.match(/<details class="dfold pool-racks-fold colab-racks-fold" data-cfold="colab-racks:colab:carol"[^>]*><summary>([\s\S]*?)<\/summary>/);
+    ok(!!racksSumShared, "colab:carol 应渲染 colab-racks-fold 折叠标题");
+    ok(!racksSumShared[1].includes("在线 0 台") && !racksSumShared[1].includes("近期历史 1 台"), "标题行左栏不重复显示计数");
+    has(racksSumShared[1], "在线 (0)");
+    has(racksSumShared[1], "近期历史 (1)");
+    has(hShared, 'class="pracks colab-ended-list"');
     has(hShared, 'data-colab-ended="colab-carol-ended-ok"');
+    has(hShared, 'class="colab-ended-ft sm"');
     has(hShared, "完成 smoke_eval_1");
     has(hShared, "任务完成并释放");
 
