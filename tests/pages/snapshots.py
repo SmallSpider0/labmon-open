@@ -1834,6 +1834,114 @@ def project_scale() -> dict:
     return d
 
 
+def project_legacy_done() -> dict:
+    """长期老项目性能基准（#1663）：100 个已完成计划项、5,000 个任务、20 条已跑完车道，默认全部收起。"""
+    d = project()
+    lane0 = d["lanes"][0]
+    n_groups, per_group, n_lanes = 100, 50, 20
+    gid = lambda k: f"leg_g{k:02d}_"  # noqa: E731
+    jobs: list[dict] = []
+    groups: list[dict] = []
+    lane_counts = [0] * n_lanes
+    for k in range(n_groups):
+        rank = (k * 37) % n_groups
+        # 前 95 组超过 1 天，后 5 组在近 1 天内；因总数 > COMPACT.groups 均收起，同时打乱编号与完成顺序
+        g_end = NOW - (n_groups - rank) * 3600 * 6 if rank < 95 else NOW - (n_groups - rank) * 3600
+        max_end = 0.0
+        for m in range(per_group):
+            li = (k * per_group + m) % n_lanes
+            lane_counts[li] += 1
+            # 组内最晚任务不固定在首尾，覆盖单次遍历求最大值
+            off = ((m * 17) % per_group) * 120
+            t1 = g_end - off
+            if t1 > max_end:
+                max_end = t1
+            jobs.append({"id": f"{gid(k)}j{m:02d}", "est_min": 20.0, "status": "done", "start_ts": t1 - 1200, "end_ts": t1,
+                         "actual_min": 20.0, "lane": f"auto:lg{li}/lg{li}", "hold": False, "group": gid(k), "dur_min": 20.0, "dur_src": "清单估时"})
+        groups.append({"id": gid(k), "label": f"{gid(k)}*", "color": MANY_COLORS[k % len(MANY_COLORS)], "status": "完成", "auto": True,
+                       "done_when": None, "total": per_group, "done": per_group, "failed": 0, "running": 0, "queued": 0, "ratios": [], "eta_ts": None})
+    lanes = [{**copy.deepcopy(lane0), "id": f"auto:lg{i}/lg{i}", "label": f"车道 {i + 1}", "host": "srv-a" if i < 10 else "srv-b",
+              "root": f"/data/me/proj-a/lg{i}", "queue": f"jobs/lg{i}.txt", "total": lane_counts[i], "done": lane_counts[i],
+              "failed": 0, "unfinished": 0, "done_lane": True, "alive": False, "eta_ts": None, "fs_skew": None} for i in range(n_lanes)]
+    d.update(lanes=lanes, jobs=jobs, groups=groups, attempts=[], alerts=[], markers=[], all_done_ts=None)
+    return d
+
+
+def project_dense_gaps() -> dict:
+    """密集依赖与多空档合成基准（#1663）：12 条车道分布在 3 台主机，含多段长空档、跨车道依赖与失败尝试。"""
+    d = project()
+    lane0 = d["lanes"][0]
+    hosts = ("srv-a", "srv-b", "srv-h")
+    n_lanes, per_lane = 12, 20
+    lid = lambda i: f"auto:dg{i}/dg{i}"  # noqa: E731
+    jobs: list[dict] = []
+    attempts: list[dict] = []
+    groups = [
+        {"id": f"dg_g{k}_", "label": f"dg_g{k}_*", "color": MANY_COLORS[k], "status": "运行中" if k < 2 else "完成",
+         "auto": True, "done_when": None, "total": 0, "done": 0, "failed": 0, "running": 0, "queued": 0, "ratios": [], "eta_ts": None}
+        for k in range(4)
+    ]
+    for i in range(n_lanes):
+        hid = hosts[i % len(hosts)]
+        cur = NOW - 36 * H
+        for m in range(per_lane):
+            dur_s = (18 + (i * 5 + m * 7) % 35) * 60
+            t0, t1 = cur, cur + dur_s
+            gid = groups[(i + m) % len(groups)]["id"]
+            st = "done" if t1 <= NOW else "running" if t0 <= NOW else "queued"
+            j = {"id": f"dg{i}_j{m:02d}", "est_min": round(dur_s / 60, 1), "status": st, "lane": lid(i), "host": hid,
+                 "hold": False, "group": gid, "dur_min": round(dur_s / 60, 1), "dur_src": "清单估时"}
+            deps = []
+            if m > 0:
+                deps.append([d["id"], f"dg{i}_j{m - 1:02d}"])
+            if m % 2 == 1:
+                deps.append([d["id"], f"dg{(i + 1) % n_lanes}_j{max(0, m - 1):02d}"])
+            if deps:
+                j["deps"] = deps
+            if st == "done":
+                j.update(start_ts=t0, end_ts=t1, actual_min=round(dur_s / 60, 1))
+            elif st == "running":
+                j.update(start_ts=t0, eta_ts=t1, elapsed_min=round((NOW - t0) / 60, 1), remaining_min=round((t1 - NOW) / 60, 1),
+                         eta_source="清单估时", speed=[])
+            else:
+                j.update(plan_start_ts=t0, eta_ts=t1)
+                if deps:
+                    j["wait"] = deps
+            jobs.append(j)
+            grp = groups[(i + m) % len(groups)]
+            grp["total"] += 1
+            grp[st] += 1
+            # 交替插入长空档（> GAP_S），覆盖事件解释与未解释空档两种路径
+            cur = t1 + ((40 + (i + m) % 4 * 25) * 60 if m % 2 == 0 else 120)
+        attempts.append({"lane": lid(i), "host": hid, "name": f"dg{i}_retry", "t0": NOW - 10 * H - i * 300, "t1": NOW - 10 * H - i * 300 + 240})
+    lanes = []
+    for i in range(n_lanes):
+        mine = [j for j in jobs if j["lane"] == lid(i)]
+        un = sum(j["status"] in ("running", "queued") for j in mine)
+        lanes.append({**copy.deepcopy(lane0), "id": lid(i), "label": f"车道 {i + 1}", "host": hosts[i % len(hosts)],
+                      "root": f"/data/me/proj-a/dg{i}", "queue": f"jobs/dg{i}.txt", "total": len(mine),
+                      "done": sum(j["status"] == "done" for j in mine), "failed": 0, "unfinished": un,
+                      "eta_ts": max([j.get("eta_ts") or 0 for j in mine if j["status"] != "done"], default=0) or None, "fs_skew": None})
+    for g in groups:
+        g["status"] = "运行中" if g["running"] else "排队中" if g["queued"] else "完成"
+    d.update(lanes=lanes, jobs=jobs, groups=groups, attempts=attempts, alerts=[], markers=[], all_done_ts=max(j.get("eta_ts") or 0 for j in jobs))
+    return d
+
+
+def project_events_dense_gaps() -> dict:
+    """与 project_dense_gaps 配套的合成事件：覆盖掉线、恢复、临时指令暂停与等待事件。"""
+    evs: dict[str, list[dict]] = {}
+    for idx, hid in enumerate(("srv-a", "srv-b", "srv-h")):
+        base = NOW - (20 - idx * 4) * H
+        evs[hid] = [
+            {"t": base, "kind": "host_down", "msg": "合成掉线"},
+            {"t": base + 3600, "kind": "host_up", "msg": "合成恢复"},
+            {"t": NOW - (12 - idx) * H, "kind": "override", "act": "add", "okind": "pause", "target": None, "at": NOW - (12 - idx) * H, "until": NOW - (11 - idx) * H, "msg": "合成暂停"},
+            {"t": NOW - (8 - idx) * H, "kind": "wait", "root": f"/data/me/proj-a/dg{idx}", "queue": f"jobs/dg{idx}.txt", "name": f"dg{idx}_j10", "why": "显存不够", "dt": [0, 300, 600]},
+        ]
+    return {"events": evs, "occ": {}, "colors": {}, "person_colors": {}}
+
+
 def overview_profiles() -> dict:
     """全档案离线预览快照（#690 U2 + S5，离线预览 --kind profiles）：覆盖 labmon.caps.CAP_PROFILES 全部 10 类正交主机档案，
     含共享盘自用、组员本人机、同盘借来、换人借用、公共独立 SSH、个人 Agent macOS MPS、个人共享 Agent Windows、
@@ -4517,6 +4625,7 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
          "project_dense": project_dense, "overview_dense": overview_dense, "overview_lite": overview_lite, "project_many": project_many,
          "project_deps": project_deps, "project_par10": project_par10, "overview_shared": overview_shared, "project_shared": project_shared,
+         "project_scale": project_scale, "project_legacy_done": project_legacy_done, "project_dense_gaps": project_dense_gaps, "events_dense_gaps": project_events_dense_gaps,
          "overview_ephemeral": overview_ephemeral, "project_ephemeral": project_ephemeral,
          "overview_colab": overview_colab, "overview_colab_guard": overview_colab_guard, "overview_colab_invite": overview_colab_invite,
          "overview_colab_auto_sync": overview_colab_auto_sync, "project_colab_auto_sync": project_colab_auto_sync,

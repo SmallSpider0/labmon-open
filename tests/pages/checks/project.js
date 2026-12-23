@@ -2914,19 +2914,19 @@ function registerProjectP22Attribution1625(ctx) {
     ok(pureRes.segLabels[0] === "等待：显存不够" && pureRes.segLabels[1] === "维护截止",
       `③ 软截止段内应优先非区间等待事件、硬停摆段保持硬截止：${JSON.stringify(pureRes)}`);
 
-    // 两层缓存验证：平移缩放仅重算视口层（vpRev 增、dataRev 不变）；改 EV 或换 D 才增 dataRev
+    // 两层缓存验证：单次 drawTimeline 仅执行 1 次签名校验；平移缩放仅重算视口层（vpRev 增、dataRev 不变）；改 EV 或换 D 才增 dataRev
     run(A, "drawTimeline()");
     const s0 = run(A, "tlGetCacheStats()");
     run(A, `TL.v = {a: ${-4 * H}, b: ${4 * H}}; drawTimeline()`);
     const s1 = run(A, "tlGetCacheStats()");
-    ok(s1.dataRev === s0.dataRev && s1.dataHits > s0.dataHits, `平移缩放不得重算数据层：s0=${JSON.stringify(s0)} s1=${JSON.stringify(s1)}`);
+    ok(s1.dataRev === s0.dataRev && s1.dataHits === s0.dataHits + 1 && s1.sigChecks === s0.sigChecks + 1, `平移缩放不得重算数据层且仅校验 1 次签名：s0=${JSON.stringify(s0)} s1=${JSON.stringify(s1)}`);
     ok(s1.vpRev > s0.vpRev, `平移缩放应重算视口层：s0=${JSON.stringify(s0)} s1=${JSON.stringify(s1)}`);
     run(A, "drawTimeline()");
     const s2 = run(A, "tlGetCacheStats()");
-    ok(s2.dataRev === s1.dataRev && s2.vpRev === s1.vpRev, `相同数据与视口应双层命中：s1=${JSON.stringify(s1)} s2=${JSON.stringify(s2)}`);
+    ok(s2.dataRev === s1.dataRev && s2.vpRev === s1.vpRev && s2.dataHits === s1.dataHits + 1 && s2.vpHits > s1.vpHits && s2.sigChecks === s1.sigChecks + 1, `相同数据与视口应双层命中且仅校验 1 次签名：s1=${JSON.stringify(s1)} s2=${JSON.stringify(s2)}`);
     run(A, `EV.events["${base.hosts[0].id}"] = [...(EV.events["${base.hosts[0].id}"] || []), {t: ${now - 600}, kind: "override", act: "add", okind: "drain", msg: "x"}]; drawTimeline()`);
     const s3 = run(A, "tlGetCacheStats()");
-    ok(s3.dataRev > s2.dataRev, `EV 变更必须失效数据层：s2=${JSON.stringify(s2)} s3=${JSON.stringify(s3)}`);
+    ok(s3.dataRev === s2.dataRev + 1 && s3.sigChecks === s2.sigChecks + 1, `EV 变更必须失效数据层且仅校验 1 次签名：s2=${JSON.stringify(s2)} s3=${JSON.stringify(s3)}`);
 
     // parPack 跨刷新粘性：新增早到任务不得挤走已有任务轨道
     const stickyRes = run(A, `(() => {
