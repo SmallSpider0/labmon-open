@@ -851,21 +851,99 @@ export interface AnnouncementManualRow {
   dismissible: boolean;
 }
 
+export interface ProjectRevisions {
+  summary: string;
+  jobs: string;
+  timeline: string;
+  resources: string;
+}
+
+type ProjectJobCounts = Readonly<Record<JobSnap["status"] | "total", number>>;
+type ProjectHourly = Readonly<Record<string, readonly (readonly [number, number])[]>>;
+
+export interface ProjectHistoryPoint {
+  t: number;
+  host: string;
+  ok?: boolean;
+  util?: readonly number[];
+  busy?: readonly (number | null)[];
+  mem?: readonly number[];
+  cpu_pct?: number | null;
+  ram?: number | null;
+  disk?: Readonly<Record<string, number>>;
+}
+
 export interface ProjectSnap {
   schema: number;
   id: string;
   title: string;
   generated: number;
+  content_rev?: string;
+  revisions?: ProjectRevisions;
   refresh: number;
   interval: number;
   hosts: readonly (HostDisplay & {ok: boolean; error?: string | null; pool?: boolean})[];
   lanes: readonly LaneSnap[];
   jobs: readonly JobSnap[];
-  groups: readonly {id: string; label: string; total: number; done: number; running: number; queued: number; failed: number}[];
+  groups: readonly (Omit<ProjectJobCounts, "unknown"> & {id: string; label: string; color: string; status: string; unknown?: number})[];
+  history?: readonly ProjectHistoryPoint[];
+  history_step?: number | null;
+  util_hourly?: ProjectHourly;
+  cpu_hourly?: ProjectHourly;
   alerts: readonly {key: string; to: string; msg: string; page?: string}[];
   totals?: ProjectTotals;
   thresholds: {stale_s: number};
   announcements?: readonly AnnouncementItem[];
+  announcements_all?: readonly AnnouncementManualRow[];
+}
+
+export interface ProjectLiteSnap extends Omit<ProjectSnap, "groups" | "history" | "util_hourly" | "cpu_hourly"> {
+  content_rev: string;
+  revisions: ProjectRevisions;
+  lite: true;
+  groups: readonly (ProjectSnap["groups"][number] & {unknown: number; fin_ts: number})[];
+  lite_meta: {
+    window_s: number;
+    timeline_since: number;
+    jobs_total: number;
+    jobs_included: number;
+    jobs_omitted: number;
+    history_omitted: boolean;
+    lane_job_counts: Readonly<Record<string, {total: number; done: number; active: number}>>;
+    kpi_jobs: ProjectJobCounts;
+  };
+}
+
+export type ProjectJobsQuery = {
+  lane?: string;
+  status?: JobSnap["status"] | "active" | "all";
+  group?: string;
+  q?: string;
+  offset?: number;
+  limit?: number;
+  rev?: string;
+} & ({focus_lane: string; focus_id: string} | {focus_lane?: never; focus_id?: never});
+
+export interface ProjectJobsResponse extends Pick<ProjectSnap, "id" | "generated"> {
+  content_rev: string;
+  jobs_rev: string;
+  total: number;
+  offset: number;
+  limit: number;
+  has_more: boolean;
+  items: readonly JobSnap[];
+  focus_index: number | null;
+  rev_mismatch: boolean;
+}
+
+export interface ProjectResourcesResponse extends Pick<ProjectSnap, "id" | "generated"> {
+  content_rev: string;
+  resources_rev: string;
+  history: readonly ProjectHistoryPoint[];
+  history_step: number | null;
+  util_hourly: ProjectHourly;
+  cpu_hourly: ProjectHourly;
+  hosts: readonly {id: string; label?: string}[];
 }
 
 export interface ProjectEvent extends Record<string, unknown> {
@@ -918,7 +996,10 @@ export interface JobSnap {
   host?: string;
   group: string | null;
   hold: boolean;
-  status: "queued" | "running" | "done" | "failed";
+  status: "queued" | "running" | "done" | "failed" | "unknown";
+  dep_ref?: true;
+  deps?: readonly (readonly [string, string, "any"?])[] | null;
+  wait?: readonly (readonly [string, string])[] | null;
   progress?: readonly [number, number];
   gpu_n?: number;
   gpus?: readonly number[];

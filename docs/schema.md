@@ -77,7 +77,7 @@
   "jobs": [{
     "attempt_id": "trial-a",     // 可选，随本次尝试写入 usage.payload，旧库与常驻机可省略
     "id": "x4_s146_seed0", "lane": "r9_a6000", "group": "E4",
-    "status": "done|failed|running|queued",
+    "status": "done|failed|running|queued|unknown",
     "host": null,                                // 实际执行主机（清单搬走后在原机收尾或共享清单跨机认领时写入）
     "hold": false, "killed": null, "suspended": false,   // 占位 / 信号退出码(130/137/143) / SIGSTOP 挂起
     "verify": false, "frozen": false,            // 共享清单待核验行(.verify) / 认领主机失联满 10 分钟冻结行
@@ -97,8 +97,8 @@
   }],
 
   "groups": [{"id": "E4", "label": "E4 多种子多步", "color": "#D85A30", "auto": false,
-              "status": "完成|运行中|排队中|跑完待汇总|有失败|未排队",
-              "total": 14, "done": 0, "failed": 0, "running": 1, "queued": 13, "eta_ts": 1793970791,
+              "status": "完成|运行中|排队中|结果待确认|跑完待汇总|有失败|未排队",
+              "total": 14, "done": 0, "failed": 0, "running": 1, "queued": 13, "unknown": 0, "eta_ts": 1793970791,
               "ratios": [{"cls": "x4_s146", "k": 0.79, "src": "同类近 3 次 实际/估时 ×0.79", "open": true}],
               "done_when": {"file": "tasks.md", "pattern": "^\\s*- \\[x\\] E4"}}],
 
@@ -148,6 +148,22 @@
 磁盘快照与离线单文件保存基础版本。在线页只对[当前查看者可见的内容](api.md#项目页与项目快照)计算分区版本，`content_rev` 还包含查看者权限、项目归属、池成员和共享授权代次、当前公告。旧快照缺少版本时在线读取会补算，磁盘文件保持原样。
 
 项目页的 `/p/<id>/events.json` 提供时间线的主机事件、同机他人占用（经 `users.clean_occ` 脱敏）与配色，独立更新。
+
+### 在线项目首屏
+
+仅 [`snapshot.json?lite=1`](api.md#首屏与任务明细) 带 `lite: true` 和 `lite_meta`。项目摘要、车道、主机、告警、公告、历史尝试及各版本沿用当前查看者的完整视图。磁盘快照、离线页面和默认在线响应保持完整。
+
+| `lite_meta` 字段 | 口径 |
+|---|---|
+| `window_s`、`timeline_since` | 固定 172800 秒，起点为 `generated - window_s`，含边界 |
+| `jobs_total`、`jobs_included`、`jobs_omitted` | 全部可见任务数、返回行数（含依赖引用）、两者之差 |
+| `lane_job_counts[车道 ID]` | 全部可见行的 `{total, done, active}`，含占位任务。`active` 为全部非 `done` 行 |
+| `kpi_jobs` | 排除 `hold` 后的 `{total, done, failed, running, queued, unknown}`，供任务指标使用 |
+| `history_omitted` | 省略的 `history`、`util_hourly`、`cpu_hourly` 中有任一非空时为真。`history_step` 原样保留，曲线从 [资源接口](api.md#资源曲线) 读取 |
+
+`groups` 保持全部计划项及原状态。每组按裁剪前的可见任务统计 `total` 和五种状态计数，`fin_ts` 为组内全部正 `end_ts` 的最大值，没有时为 0。已完成计划项按此值升序排列。
+
+`jobs` 依原序保留全部非 `done` 行及 `start_ts`、`end_ts` 或 `log_mtime` 落在起点及之后的完成行。上述任务的 `deps` 或 `wait` 直接引用本项目窗外已完成任务时，附带 `dep_ref: true` 的精简行，只保留原有的 `id`、`lane`、`host`、`group`、`hold`、`status`、`start_ts`、`end_ts`。任务明细使用 [分页接口](api.md#首屏与任务明细)。
 
 ## 工作台的全局快照与接口
 

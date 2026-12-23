@@ -2928,6 +2928,19 @@ def _recompute_all_done_ts(snap: dict, t: float) -> None:
                 snap["eta_hi"] = proj_hi
 
 
+PROJECT_JOB_STATES = ("done", "failed", "running", "queued", "unknown")
+
+
+def project_job_counts(jobs: list[dict]) -> dict[str, int]:
+    """采集计划项与在线首屏按同一组状态计数，其他状态也计入总数。"""
+    counts = dict.fromkeys(PROJECT_JOB_STATES, 0)
+    for job in jobs:
+        status = job.get("status")
+        if status in PROJECT_JOB_STATES:
+            counts[status] += 1
+    return {"total": len(jobs), **counts}
+
+
 def _groups(cfg: dict, snap: dict, state: dict, ratios: dict, *, prev_groups: dict[str, dict] | None = None) -> None:
     """计划项（唯一实现，供 collect.build 与查看者视图重算共用）：配置的在前，自动归组的按首次出现排在后面（颜色记在状态里不随顺序变）；各项的状态、任务计数、实际/估时、预计完成。"""
     groups = cfg["groups"]
@@ -2955,7 +2968,7 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict, *, prev_groups: di
         gid = g["id"]
         prev_g = (prev_groups or {}).get(gid) or {}
         js = by_group.get(gid, [])
-        st = {s: sum(j.get("status") == s for j in js) for s in ("done", "failed", "running", "queued", "unknown")}
+        st = project_job_counts(js)
         marked = False
         dw = g.get("done_when")
         if isinstance(dw, dict) and dw.get("file") and dw.get("pattern") and dw.get("src"):
@@ -2986,7 +2999,7 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict, *, prev_groups: di
         )
         snap["groups"].append({"id": gid, "label": g.get("label") or prev_g.get("label") or gid, "color": gcol, "status": status, "auto": g.get("auto", False),
                                "done_when": dw_view,   # 待汇总时页面提示勾哪里：monitor.toml 里写的那个文件（读的是登记目录里的副本）
-                               "total": len(js), **st, "ratios": sorted(ratios.get(gid, {}).values(), key=lambda x: x["cls"]),   # 各类任务的 实际/估时；open：这类还有没跑完的（页面的范围只算这些）
+                               **st, "ratios": sorted(ratios.get(gid, {}).values(), key=lambda x: x["cls"]),   # 各类任务的 实际/估时；open：这类还有没跑完的（页面的范围只算这些）
                                "eta_ts": max(cast(list[float], ends)) if unfinished and None not in ends else None})   # 与车道同一口径：有推演不出的就不写
 
 

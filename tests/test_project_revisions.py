@@ -6,6 +6,7 @@ from unittest import mock
 
 from labmon import announcements, colabpool, collect, projects, serve, state, users, util
 from tests import fixtures
+from tests.pages import snapshots
 from tests.sizes import SmallTest
 
 
@@ -24,10 +25,191 @@ class ProjectRevisionsTest(SmallTest):
     def request(self, token, suffix="snapshot.json", **kw):
         return fixtures.memory_request("/p/demo/" + suffix, token, board=self.board, **kw)
 
-    def read(self, token):
-        code, _, body = self.request(token)
+    def read(self, token, suffix="snapshot.json"):
+        code, _, body = self.request(token, suffix)
         self.assertEqual(code, 200)
         return json.loads(body)
+
+    def test_lite_size_and_group_totals(self):
+        for make, count in ((snapshots.project_scale, 1942), (snapshots.project_legacy_done, 5000)):
+            with self.subTest(count=count):
+                snap = dict(make(), id="demo")
+                collect.project_revisions(snap)
+                state.save_json(self.path, snap)
+                disk = self.path.read_bytes()
+                full = self.request(self.owner)[2]
+                view = json.loads(full)
+                light = self.request(self.owner, "snapshot.json?lite=1")[2]
+                self.assertLessEqual(len(light) * 2, len(full))
+                lite = json.loads(light)
+                self.assertTrue(lite["lite"])
+                meta = lite["lite_meta"]
+                self.assertEqual(meta["jobs_total"], count)
+                self.assertEqual(meta["jobs_included"], len(lite["jobs"]))
+                self.assertEqual(meta["jobs_omitted"], count - len(lite["jobs"]))
+                self.assertTrue(meta["history_omitted"])
+                self.assertEqual(lite["jobs"], [j for j in view["jobs"] if j["status"] != "done"
+                                                or j["end_ts"] >= view["generated"] - 48 * 3600])
+                self.assertEqual(len(lite["groups"]), len(view["groups"]))
+                for g in lite["groups"]:
+                    jobs = [j for j in view["jobs"] if j.get("group") == g["id"]]
+                    self.assertEqual(g["fin_ts"], max((j.get("end_ts") or 0 for j in jobs), default=0))
+                    self.assertEqual(g["total"], len(jobs))
+                    self.assertEqual(g["done"], sum(j["status"] == "done" for j in jobs))
+                for k in ("history", "util_hourly", "cpu_hourly"):
+                    self.assertFalse(lite.get(k))
+                for k in ("hosts", "lanes", "generated", "content_rev", "revisions", "announcements", "attempts"):
+                    self.assertEqual(lite[k], view[k])
+                self.assertEqual(len(view["jobs"]), count)
+                self.assertEqual(self.request(self.owner)[2], full)
+                self.assertEqual(self.path.read_bytes(), disk)
+
+    def test_window_deps_hold_and_original_view(self):
+        view = dict(id="demo", generated=200, groups=[dict(id="g")], lanes=[dict(id="a"), dict(id="b")],
+                    jobs=[dict(id="dep", lane="a", status="done", end_ts=1, cmd="长命令"),
+                          dict(id="other", lane="a", status="done", end_ts=2),
+                          dict(id="edge", lane="a", status="done", end_ts=100, group="g"),
+                          dict(id="next", lane="a", status="unknown", group="g", end_ts=101,
+                               deps=[["demo", "dep", "any"], ["outside", "other"]]),
+                          dict(id="hold", lane="a", status="queued", hold=True)])
+        original = json.dumps(view)
+        lite = serve.project_lite_projection(view, window_s=100)
+        self.assertEqual(json.dumps(view), original)
+        self.assertEqual([j["id"] for j in lite["jobs"]], ["dep", "edge", "next", "hold"])
+        self.assertNotIn("cmd", lite["jobs"][0])
+        self.assertEqual(lite["groups"][0]["fin_ts"], 101)
+        meta = lite["lite_meta"]
+        self.assertEqual(meta["timeline_since"], 100)
+        self.assertFalse(meta["history_omitted"])
+        self.assertEqual(meta["kpi_jobs"]["total"], 4)
+        self.assertEqual(meta["lane_job_counts"], {"a": dict(total=5, done=3, active=2), "b": dict(total=0, done=0, active=0)})
+
+    def test_heartbeat_moves_window_without_changing_job_version(self):
+        end = 1000
+        snap = dict(id="demo", generated=end + 48 * 3600, history_step=240, history=[],
+                    jobs=[dict(id="edge", lane="a", status="done", end_ts=end)])
+        collect.project_revisions(snap)
+        state.save_json(self.path, snap)
+        path = "snapshot.json?lite=1"
+        _, headers, body = self.request(self.owner, path)
+        first = json.loads(body)
+        self.assertEqual(first["jobs"], snap["jobs"])
+        self.assertEqual(first["history_step"], 240)
+        state.save_json(self.path, dict(snap, generated=snap["generated"] + 1))
+        code, _, body = self.request(self.owner, path, etag=headers["ETag"])
+        self.assertEqual(code, 200)
+        later = json.loads(body)
+        self.assertEqual(later["revisions"], first["revisions"])
+        self.assertEqual(later["content_rev"], first["content_rev"])
+        self.assertEqual(later["jobs"], [])
+        self.assertEqual(self.read(self.owner, "jobs.json")["items"], snap["jobs"])
+        self.assertEqual(self.read(self.owner)["jobs"], snap["jobs"])
+        self.assertIn(b'"id":"edge"', self.request(self.owner, "")[2])
+
+    def test_query_jobs_and_focus(self):
+        jobs = [dict(id="same", lane="a", status="running", group="g"),
+                dict(id="first", lane="b", status="failed", fail_reason="OOM", group="g"),
+                dict(id="same", lane="b", status="queued", cmd="Run Test", group="h"),
+                dict(id="last", lane="b", status="done", group="g", end_ts=50)]
+        state.save_json(self.path, dict(id="demo", generated=100, jobs=jobs))
+        view = self.read(self.owner)
+
+        def query(q):
+            return self.read(self.owner, "jobs.json?" + q)
+
+        self.assertEqual(query("")["limit"], 12)
+        self.assertEqual(query("lane=b&status=active&group=g&q=ooM")["items"], jobs[1:2])
+        self.assertEqual(query("q=TEST")["items"], jobs[2:3])
+        self.assertEqual(query("status=done&q=Las")["items"], jobs[-1:])
+        self.assertEqual(query("offset=1&limit=1")["items"], jobs[1:2])
+        self.assertEqual(query("offset=20")["items"], [])
+        page = query("focus_lane=b&focus_id=same&limit=2&rev=old")
+        self.assertEqual((page["total"], page["focus_index"], page["offset"]), (4, 2, 2))
+        self.assertEqual(page["items"], jobs[2:])
+        self.assertFalse(page["has_more"])
+        self.assertTrue(page["rev_mismatch"])
+        self.assertEqual(page["jobs_rev"], view["revisions"]["jobs"])
+        self.assertEqual(page["content_rev"], view["content_rev"])
+        self.assertFalse(query("rev=" + page["jobs_rev"])["rev_mismatch"])
+        page = query("lane=a&focus_lane=b&focus_id=same")
+        self.assertIsNone(page["focus_index"])
+        self.assertEqual(page["items"], jobs[:1])
+        for bad in ("offset=-1", "limit=0", "limit=201", "limit=", "offset=1.2", "limit=1&limit=2",
+                    "focus_lane=a", "focus_id=same", "status=bad"):
+            self.assertEqual(self.request(self.owner, "jobs.json?" + bad)[0], 400, bad)
+
+    def test_partition_etags_and_access(self):
+        snap = dict(snapshots.project(), id="demo", history_step=240)
+        collect.project_revisions(snap)
+        state.save_json(self.path, snap)
+        view = self.read(self.owner)
+        for path in ("snapshot.json?lite=1", "jobs.json", "resources.json"):
+            code, headers, body = self.request(self.owner, path)
+            self.assertEqual(code, 200)
+            tag = headers["ETag"]
+            self.assertEqual(self.request(None, path, etag=tag)[0], 401)
+            self.assertEqual(self.request(self.member, path, etag=tag)[0], 403)
+            self.assertEqual(self.request(self.admin, path, etag=tag)[0], 200)
+            self.assertEqual(self.request(self.owner, path, etag=tag)[0], 304)
+        _, headers, body = self.request(self.owner, "resources.json")
+        tag, data = headers["ETag"], json.loads(body)
+        self.assertTrue(tag.startswith('W/"'))
+        gzip = {"Accept-Encoding": "gzip"}
+        self.assertEqual(self.request(self.owner, "resources.json", headers=gzip, etag=tag)[0], 304)
+        for key in ("history", "history_step", "util_hourly", "cpu_hourly", "generated", "content_rev"):
+            self.assertEqual(data[key], view[key])
+        self.assertEqual(data["resources_rev"], view["revisions"]["resources"])
+        self.assertEqual([h["id"] for h in data["hosts"]], [h["id"] for h in view["hosts"]])
+        snap["generated"] += 100
+        snap["jobs"][0]["id"] = "changed"
+        collect.project_revisions(snap)
+        state.save_json(self.path, snap)
+        self.assertEqual(self.request(self.owner, "resources.json", etag=tag)[0], 304)
+        self.assertEqual(self.read(self.owner, "resources.json")["generated"], snap["generated"])
+        snap["history"].append(dict(host="sample", t=snap["generated"]))
+        collect.project_revisions(snap)
+        state.save_json(self.path, snap)
+        self.assertEqual(self.request(self.owner, "resources.json", etag=tag)[0], 200)
+
+    def test_page_generation_and_bounded_cache(self):
+        snap = dict(snapshots.project_many(), id="demo")
+        state.save_json(self.path, snap)
+        first = self.read(self.owner, "jobs.json")
+        self.assertTrue(first["has_more"])
+        rev = first["jobs_rev"]
+        path = "jobs.json?offset=12&rev=" + rev
+        second = self.read(self.owner, path)
+        self.assertEqual(self.read(self.owner, "jobs.json?limit=24")["items"], first["items"] + second["items"])
+        self.assertFalse(second["rev_mismatch"])
+        snap["jobs"].pop()
+        state.save_json(self.path, snap)
+        latest = self.read(self.owner, path)
+        self.assertTrue(latest["rev_mismatch"])
+        self.assertNotEqual(rev, latest["jobs_rev"])
+        self.assertEqual(latest["jobs_rev"], self.read(self.owner, "snapshot.json?lite=1")["revisions"]["jobs"])
+        self.assertEqual(sum(k[0] == str(self.path) for k in serve._PROJ_SNAP_CACHE), 2)
+
+    def test_unrelated_overview_does_not_rebuild(self):
+        state.save_json(self.path, dict(id="demo", generated=10))
+        paths = ("snapshot.json", "snapshot.json?lite=1", "jobs.json", "resources.json")
+        tags = {path: self.request(self.admin, path)[1]["ETag"] for path in paths}
+        with mock.patch.object(serve, "_project_projection", wraps=serve._project_projection) as build:
+            for i in range(10):
+                state.save_json(state.state_dir() / "snapshot.json", dict(generated=i, projects=[dict(id="other", title=str(i))]))
+                for path in paths:
+                    self.assertEqual(self.request(self.admin, path, etag=tags[path])[0], 304)
+            build.assert_not_called()
+            projects.set_owner("demo", "boss", "boss")
+            self.assertEqual(self.request(self.owner)[0], 403)
+            self.assertEqual(self.request(self.admin, etag=tags["snapshot.json"])[0], 200)
+            self.assertEqual(build.call_count, 1)
+            colabpool.ensure_pool("boss")
+            self.read(self.admin)
+            self.assertEqual(build.call_count, 2)
+            who = users.check({"Authorization": "Bearer " + self.admin}, "admin")
+            announcements.change(who, "add", dict(body="测试公告"))
+            self.assertEqual(self.read(self.admin)["announcements"][0]["body"], "测试公告")
+            self.assertEqual(build.call_count, 3)
 
     def test_collection_and_sections(self):
         snap = collect.collect(self.proj.cfg, self.proj.out, use_ssh=False)
@@ -69,18 +251,18 @@ class ProjectRevisionsTest(SmallTest):
         for raw in (None, '{"bad":"private"', '["private"]', '{}'):
             if raw:
                 self.path.write_text(raw)
-            for suffix in ("", "index.html", "snapshot.json"):
+            for suffix in ("", "index.html", "snapshot.json", "snapshot.json?lite=1", "jobs.json", "resources.json"):
                 code, headers, body = self.request(self.owner, suffix)
                 self.assertEqual(code, 503)
                 self.assertNotIn(b"private", body)
                 self.assertEqual(headers["Cache-Control"], "no-store")
-                if suffix != "snapshot.json":
+                if suffix in ("", "index.html"):
                     self.assertIn(b"ME", body)
                     self.assertIn(b"alice", body)
                     self.assertNotIn(self.owner.encode(), body)
         state.save_json(self.path, dict(id="demo", title="private"))
         with mock.patch.object(colabpool, "filter_project_snapshot_for_viewer", side_effect=ValueError):
-            for suffix in ("", "snapshot.json"):
+            for suffix in ("", "snapshot.json", "snapshot.json?lite=1", "jobs.json", "resources.json"):
                 code, _, body = self.request(self.owner, suffix)
                 self.assertEqual(code, 503)
                 self.assertNotIn(b"private", body)
@@ -108,7 +290,19 @@ class ProjectRevisionsTest(SmallTest):
         self.assertEqual(admin["content_rev"], self.read(self.admin)["content_rev"])
         self.assertNotEqual(owner["content_rev"], admin["content_rev"])
         self.assertIn(b"private-job", self.request(self.owner, "")[2])
+        paths = ("snapshot.json?lite=1", "jobs.json", "resources.json")
+        tags = {}
+        for path in paths:
+            _, headers, body = self.request(self.owner, path)
+            tags[path] = headers["ETag"]
+            self.assertIn(pool.encode() if path == "resources.json" else b"private-job", body)
+            self.assertNotIn(pool.encode(), self.request(self.admin, path)[2])
         colabpool.remove_member(pool, "alice", who="bob")
+        for path in paths:
+            code, _, body = self.request(self.owner, path, etag=tags[path])
+            self.assertEqual(code, 200)
+            self.assertNotIn(pool.encode(), body)
+            self.assertNotIn(b"private-job", body)
         revoked = self.read(self.owner)
         self.assertFalse(revoked["jobs"])
         self.assertNotEqual(owner["content_rev"], revoked["content_rev"])
