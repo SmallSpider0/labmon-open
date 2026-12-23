@@ -978,6 +978,7 @@ async function pjAct(act, pid) {
       setTimeout(() => { if (PJMSG === message) { PJMSG = null; render(false); } }, 60000);
       if (action === "delete") {
         D.archived = (D.archived || []).filter(e => e.id !== pid || String(e.revision || e.t) !== P.revision);
+        destroyFrame(pid, {keepView: false});
         invalidateOverviewPoll();
         render(false);
         return poll();
@@ -992,7 +993,7 @@ async function pjAct(act, pid) {
       if (action === "archive") {
         D.projects = (D.projects || []).filter(p => p.id !== pid);
         invalidateOverviewPoll();
-        frameEl(pid)?.remove(); BG = null; nav(DH.arch());       // 项目页没了：回到总览，打开已归档的抽屉看回执
+        destroyFrame(pid, {keepView: false}); BG = null; nav(DH.arch());       // 项目页没了：立即销毁旧 iframe，回到总览看回执
         return poll();
       }
       if (action === "owner") {

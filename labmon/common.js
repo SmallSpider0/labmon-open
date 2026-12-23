@@ -321,16 +321,23 @@ function etagClear(key) {
 }
 // 后台标签页或隐藏 iframe 暂停定时轮询，切回前台/可见时立即补拉并恢复（#460、#519，工作台与项目页共用）；平台操作进度另行轮询
 function visPoll(fn, ms, isActive) {
-  let tid = 0;
-  const active = () => !document.hidden && (!isActive || isActive());
+  let tid = 0, disposed = false;
+  const active = () => !disposed && !document.hidden && (!isActive || isActive());
   const stop = () => { if (tid) { clearInterval(tid); tid = 0; } clearTimeout(NETT); };
   const start = () => { if (!tid && active()) tid = setInterval(() => { if (active()) fn(); }, ms); };
-  start();
-  document.addEventListener("visibilitychange", () => {
+  const onVis = () => {
+    if (disposed) return;
     if (!active()) stop();
     else { fn(); start(); }
-  });
-  return {stop, start};
+  };
+  start();
+  document.addEventListener("visibilitychange", onVis);
+  const dispose = () => {
+    disposed = true;
+    stop();
+    document.removeEventListener?.("visibilitychange", onVis);
+  };
+  return {stop, start, dispose};
 }
 // 顶栏上连不上、出错的那句（两页同一个样式）；tail 接在后面
 const offBadge = (off, tail = "") => off ? `<span class="sm" style="color:var(--bad);font-weight:600">${esc(off)}${tail}</span>` : "";
@@ -683,6 +690,11 @@ function uiReloadSchedule() {
   clearTimeout(UI_CHK_T);
   UI_CHK_T = setTimeout(() => { UI_CHK_T = 0; uiReloadTry(); }, 80);
 }
+function uiVerDispose() {
+  UI_LOOP_STOP = true;
+  if (UI_POLL_T) { clearInterval(UI_POLL_T); UI_POLL_T = 0; }
+  if (UI_CHK_T) { clearTimeout(UI_CHK_T); UI_CHK_T = 0; }
+}
 function uiVerSeen(ver) {
   if (!LIVE || !ME) return false;
   const v = String(ver || "").trim();
@@ -814,11 +826,27 @@ const tipCheck = () => { if (TIPS.el && !TIPS.el.isConnected) hideTip(); };     
 // 每页绑一次。o.hover(e)：页面自己的悬停，返回 [文字, 元素] 就显示它，返回空再按 [data-tip] 找；o.hide()：收起时的收尾；o.avoid(e, el)：可选避让矩形列表
 // 收起的时机：移出窗口（relatedTarget 为空）或进了嵌入的 iframe、窗口失焦、切走标签页、滚动（快速移到另一块屏幕时浏览器偶尔不发 mouseout）、按 Esc；
 // 触屏没有悬停：忽略兼容 mousemove；点非按钮/链接/KPI 卡片的 [data-tip] 固定显示可滚动不自动消失，点 #tip 外区域或再点原元素关闭（#733）
+/** @type {Array<() => void>} */
+const TIPS_OFF = [];
+function tipDispose() {
+  hideTip();
+  TIPS.hover = null; TIPS.hide = null; TIPS.avoid = null;
+  while (TIPS_OFF.length) {
+    const off = TIPS_OFF.pop();
+    try { off?.(); } catch (e) {}
+  }
+}
 function tipBind(o = {}) {
+  tipDispose();
   TIPS.hover = o.hover || null; TIPS.hide = o.hide || null; TIPS.avoid = o.avoid || null;
+  const listen = (tgt, type, fn, opt) => {
+    if (!tgt?.addEventListener) return;
+    tgt.addEventListener(type, fn, opt);
+    TIPS_OFF.push(() => tgt.removeEventListener?.(type, fn, opt));
+  };
   const mq = typeof matchMedia === "function" ? matchMedia("(hover: none)") : null;
   let noHover = !!mq?.matches;
-  mq?.addEventListener?.("change", e => { noHover = e.matches; });
+  listen(mq, "change", e => { noHover = e.matches; });
   const flushMove = () => {
     TIPS.raf = 0;
     const e = TIPS.ev; TIPS.ev = null;
@@ -829,18 +857,22 @@ function tipBind(o = {}) {
     if (t && t.closest?.('[data-popmenu][aria-expanded="true"], [data-pop][aria-expanded="true"], button[aria-haspopup="menu"][aria-expanded="true"], button[aria-haspopup="dialog"][aria-expanded="true"]')) return hideTip();
     t ? showTip(e, t.dataset.tip, t) : hideTip();
   };
-  document.addEventListener("mousemove", e => {
+  const onMove = e => {
     if (noHover || TIPS.pin) return;
     TIPS.ev = e;
     if (!TIPS.raf) TIPS.raf = requestAnimationFrame(flushMove);
-  });
-  document.addEventListener("mouseout", e => { if (!TIPS.pin && (!e.relatedTarget || /** @type {Element} */ (e.relatedTarget).tagName === "IFRAME")) hideTip(); });
-  document.documentElement.addEventListener("mouseleave", () => { if (!TIPS.pin) hideTip(); });
-  window.addEventListener("blur", hideTip);
-  document.addEventListener("visibilitychange", hideTip);
-  document.addEventListener("scroll", e => { if (TIPS.pin && (e.target === TIP || TIP.contains?.(/** @type {Node} */ (e.target)))) return; hideTip(); }, true);
-  document.addEventListener("keydown", e => { if (e.key === "Escape" && TIP.style.display === "block") hideTip(); });
-  document.addEventListener("click", e => {
+  };
+  document.addEventListener("mousemove", onMove);
+  TIPS_OFF.push(() => document.removeEventListener?.("mousemove", onMove));
+  const onOut = e => { if (!TIPS.pin && (!e.relatedTarget || /** @type {Element} */ (e.relatedTarget).tagName === "IFRAME")) hideTip(); };
+  document.addEventListener("mouseout", onOut);
+  TIPS_OFF.push(() => document.removeEventListener?.("mouseout", onOut));
+  listen(document.documentElement, "mouseleave", () => { if (!TIPS.pin) hideTip(); });
+  listen(window, "blur", hideTip);
+  listen(document, "visibilitychange", hideTip);
+  listen(document, "scroll", e => { if (TIPS.pin && (e.target === TIP || TIP.contains?.(/** @type {Node} */ (e.target)))) return; hideTip(); }, true);
+  listen(document, "keydown", e => { if (e.key === "Escape" && TIP.style.display === "block") hideTip(); });
+  listen(document, "click", e => {
     if (TIPS.pin && (e.target === TIP || TIP.contains?.(/** @type {Node} */ (e.target)))) return;
     const target = /** @type {Element} */ (e.target);
     if (!(noHover || (typeof matchMedia === "function" && matchMedia("(hover: none)").matches))) {
@@ -2000,6 +2032,8 @@ const TL_MIN = 1800, TL_MAX = 60 * 86400, TL_MAX_FUTURE = 30 * 86400, TL_AWAY_MS
 // pb：上次画的窗口 {t0, span, k}（k 是左右各多画了几个窗口宽）与 dx：之后只挪没画时绘图区平移了多少像素（#650）；vis/hidAt：后台久置 5 分钟回前台自动归位（#1118）
 const TL = {cfg: null, v: null, g: null, d: null, sw: false, raf: 0, full: false, key: false, fw: 0, lk: null, lkt: 0, last: null, cur: null, wh: 0, rz: 0, rzt: 0,
   box: null, seen: null, pb: null, dx: 0, sc: 0, vis: 0, hidAt: 0, cv: null, cancelDrag: null, bl: 0};
+/** @type {Array<() => void>} */
+const TL_OFF = [];
 function tlInit(cfg) {
   TL.cfg = cfg;
   clearTimeout(TL.lkt); clearTimeout(TL.rzt); TL.lkt = TL.rzt = 0; TL.lk = null; TL.wh = TL.rz = 0; TL.last = null; TL.cur = null; TL.seen = null; TL.pb = null;
@@ -2008,16 +2042,39 @@ function tlInit(cfg) {
   cfg.set("tlv", null);                                                  // 清理历史残留的拖拽偏移缓存，刷新/重开始终回到现在
   if (cfg.get("tl", "near") === "all") cfg.set("tl", "near");            // 「全部」不跨刷新锁住，自动复位回近景（day/week 保留）
   // 拖着、滚着时页面上下滚动（滚轮缩放后接着滚页面）：新滚进视口的行下一帧补画（tlShow 只画看得见的行）
-  if (!TL.sc) { TL.sc = 1; document.addEventListener("scroll", () => { if (tlBusy()) tlReq(); }, {capture: true, passive: true}); }
+  if (!TL.sc) {
+    TL.sc = 1;
+    const onSc = () => { if (tlBusy()) tlReq(); };
+    document.addEventListener("scroll", onSc, {capture: true, passive: true});
+    TL_OFF.push(() => { document.removeEventListener?.("scroll", onSc, {capture: true}); TL.sc = 0; });
+  }
   // 页面退到后台 ≥5 分钟再切回前台且处于手动拖拽态时自动回到现在；短切出去不打断
   if (!TL.vis) {
     TL.vis = 1;
-    document.addEventListener("visibilitychange", () => {
+    const onVis = () => {
       if (document.hidden) { TL.hidAt = Date.now(); return; }
       const hidAt = TL.hidAt; TL.hidAt = 0;
       if (hidAt && Date.now() - hidAt >= TL_AWAY_MS && TL.v != null) tlFollow();
-    });
+    };
+    document.addEventListener("visibilitychange", onVis);
+    TL_OFF.push(() => { document.removeEventListener?.("visibilitychange", onVis); TL.vis = 0; });
   }
+}
+function tlDispose() {
+  if (TL.raf) {
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(TL.raf);
+    clearTimeout(TL.raf);
+    TL.raf = 0;
+  }
+  clearTimeout(TL.lkt); clearTimeout(TL.rzt);
+  TL.lkt = TL.rzt = 0; TL.lk = null; TL.wh = TL.rz = 0; TL.full = false;
+  TL.cancelDrag?.(false); TL.cancelDrag = null; TL.d = null;
+  tlCover(false);
+  while (TL_OFF.length) {
+    const off = TL_OFF.pop();
+    try { off?.(); } catch (e) {}
+  }
+  TL.box = null; TL.last = null; TL.cur = null; TL.seen = null; TL.pb = null; TL.cfg = null; TL.cv = null;
 }
 // 排下一帧（#650）：同一帧里多次拖动、滚轮只处理一次。full 为假（tlView 平移、缩放）时，拖着平移且上次多画的还够用就只挪不画（tlTick）。
 // 页面在后台时 rAF 不触发，用定时器
@@ -2385,12 +2442,14 @@ function tlBind(box) {
   TL.cancelDrag = ctrl.cancel;
   if (!TL.bl && typeof window !== "undefined" && window.addEventListener) {
     TL.bl = 1;
-    window.addEventListener("blur", () => {
+    const onBlur = () => {
       if (TL.d) {
         if (TL.cancelDrag) TL.cancelDrag(true);
         else { TL.d = null; tlCover(false); tlUnlock(0); TL.cfg?.onDragEnd?.(); }
       }
-    });
+    };
+    window.addEventListener("blur", onBlur);
+    TL_OFF.push(() => { window.removeEventListener?.("blur", onBlur); TL.bl = 0; });
   }
 }
 /** 生成时间线空态画布居中提示 HTML（项目页、总览与 Colab 池共用唯一实现）。
@@ -6380,6 +6439,16 @@ function setLangPref(pref) {
   return eff;
 }
 
+/** @type {Array<() => void>} */
+const LANG_OFF = [];
+function langDispose() {
+  LANG_ON_CHANGE = null;
+  while (LANG_OFF.length) {
+    const off = LANG_OFF.pop();
+    try { off?.(); } catch (e) {}
+  }
+  LANG_INITED = false;
+}
 function langInit() {
   if (LANG_INITED) return;
   LANG_INITED = true;
@@ -6388,9 +6457,16 @@ function langInit() {
   }
   langSyncDom();
   langSyncDetected();
-  window.addEventListener("languagechange", () => {
+  const listen = (tgt, type, fn) => {
+    if (!tgt?.addEventListener) return;
+    tgt.addEventListener(type, fn);
+    LANG_OFF.push(() => tgt.removeEventListener?.(type, fn));
+  };
+  listen(window, "languagechange", () => {
     if (langPref() !== "auto") return;
     const eff = langResolved("auto");
+    const defer = /** @type {any} */ (window).projectFrameDefer;
+    if (typeof defer === "function" && defer("lang", {pref: "auto", eff})) return;
     if (typeof ME !== "undefined" && ME && typeof ME === "object") ME.resolved_lang = eff;
     langSyncDom();
     langSyncBtns();
@@ -6398,10 +6474,12 @@ function langInit() {
     if (typeof themeSyncUi === "function") themeSyncUi();
     LANG_ON_CHANGE?.("auto", eff);
   });
-  window.addEventListener("storage", e => {
+  listen(window, "storage", e => {
     if (!e || (e.key !== null && e.key !== LANG_STORAGE_KEY)) return;
     const synced = langNormPref(LANG_STO.get(LANG_STORAGE_KEY, "auto"));
     const eff = langResolved(synced);
+    const defer = /** @type {any} */ (window).projectFrameDefer;
+    if (typeof defer === "function" && defer("lang", {pref: synced, eff})) return;
     if (typeof ME !== "undefined" && ME && typeof ME === "object") {
       ME.lang = synced;
       ME.resolved_lang = eff;
@@ -6415,7 +6493,7 @@ function langInit() {
     if (typeof themeSyncUi === "function") themeSyncUi();
     LANG_ON_CHANGE?.(synced, eff);
   });
-  document.addEventListener("click", e => {
+  listen(document, "click", e => {
     const target = /** @type {Element | null} */ (e.target);
     const btn = /** @type {HTMLElement | null} */ (target?.closest?.("[data-lang-btn]"));
     if (btn) {
@@ -6436,7 +6514,7 @@ function langInit() {
     }
     if (LANG_POP && !target?.closest?.("#lang-pop")) langPopClose(false);
   });
-  document.addEventListener("keydown", e => {
+  listen(document, "keydown", e => {
     if (e.key === "Escape" && LANG_POP) {
       e.preventDefault();
       e.stopPropagation();
@@ -6444,7 +6522,7 @@ function langInit() {
       langPopClose(true);
     }
   });
-  window.addEventListener("resize", () => { if (LANG_POP) langPopPlace(); });
+  listen(window, "resize", () => { if (LANG_POP) langPopPlace(); });
 }
 langInit();
 
@@ -6630,15 +6708,25 @@ function themeApplyMeta(eff) {
 
 /** @param {HTMLIFrameElement} f */
 function themeSyncFrame(f) {
-  try { f.contentWindow?.themeSync?.(); } catch (e) {}
+  try {
+    const w = /** @type {any} */ (f?.contentWindow);
+    if (!w) return;
+    if (typeof w.projectFrame === "function") w.projectFrame({type: "sync", theme: true});
+    else w.themeSync?.();
+  } catch (e) {}
 }
 
 /**
  * 同步当前主题到根节点、theme-color、帮助内嵌 Shadow DOM、同源 iframe 与定时检查器。
- * @param {{now?: Date | number, prefersDark?: boolean, skipFrames?: boolean}} [opts]
+ * @param {{now?: Date | number, prefersDark?: boolean, skipFrames?: boolean, force?: boolean}} [opts]
  * @returns {"dark" | "light"}
  */
 function themeApply(opts) {
+  const defer = /** @type {any} */ (window).projectFrameDefer;
+  if (!opts?.force && typeof defer === "function" && defer("theme")) {
+    if (THEME_TICK) { clearTimeout(THEME_TICK); THEME_TICK = 0; }
+    return THEME_CUR?.eff || themeResolve(themeRead(), opts);
+  }
   const cfg = themeRead();
   const eff = themeResolve(cfg, opts);
   THEME_CUR = {cfg, eff};
@@ -6692,8 +6780,10 @@ function themeSave(patch) {
   return themeApply();
 }
 
-/** 重新读取本地设置并同步应用（供 storage / visibilitychange / 定时器 / 父页通知 iframe 调用）。 */
-function themeSync() { return themeApply(); }
+/** 重新读取本地设置并同步应用（供 storage / visibilitychange / 定时器 / 父页通知 iframe 调用）。
+ * @param {{now?: Date | number, prefersDark?: boolean, skipFrames?: boolean, force?: boolean}} [opts]
+ */
+function themeSync(opts) { return themeApply(opts); }
 
 /**
  * 全站唯一主题切换按钮渲染（侧栏底部 variant="side"；窄屏「更多」底部 variant="more"；项目页顶栏 variant="bar"）。
@@ -6940,25 +7030,44 @@ function themePopToggle(btn) {
   themePopOpen(btn);
 }
 
+/** @type {Array<() => void>} */
+const THEME_OFF = [];
+function themeDispose() {
+  if (THEME_TICK) { clearTimeout(THEME_TICK); THEME_TICK = 0; }
+  while (THEME_OFF.length) {
+    const off = THEME_OFF.pop();
+    try { off?.(); } catch (e) {}
+  }
+}
 function themeInit() {
   themeApply({skipFrames: true});
+  const listen = (tgt, type, fn) => {
+    if (!tgt?.addEventListener) return;
+    tgt.addEventListener(type, fn);
+    THEME_OFF.push(() => tgt.removeEventListener?.(type, fn));
+  };
   try {
     const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
     const onMq = () => { if (themeRead().mode === "system") themeApply(); };
-    if (mq?.addEventListener) mq.addEventListener("change", onMq);
-    else if (/** @type {any} */ (mq)?.addListener) /** @type {any} */ (mq).addListener(onMq);
+    if (mq?.addEventListener) {
+      mq.addEventListener("change", onMq);
+      THEME_OFF.push(() => mq.removeEventListener?.("change", onMq));
+    } else if (/** @type {any} */ (mq)?.addListener) {
+      /** @type {any} */ (mq).addListener(onMq);
+      THEME_OFF.push(() => /** @type {any} */ (mq).removeListener?.(onMq));
+    }
   } catch (e) {}
-  window.addEventListener("storage", e => {
+  listen(window, "storage", e => {
     if (!e || e.key === null || e.key === THEME_STORAGE_KEY) themeSync();
   });
-  document.addEventListener("visibilitychange", () => {
+  listen(document, "visibilitychange", () => {
     if (document.hidden) {
       if (THEME_TICK) { clearTimeout(THEME_TICK); THEME_TICK = 0; }
     } else {
       themeSync();
     }
   });
-  document.addEventListener("click", e => {
+  listen(document, "click", e => {
     const target = /** @type {Element | null} */ (e.target);
     const btn = /** @type {HTMLElement | null} */ (target?.closest?.("[data-theme-btn]"));
     if (btn) {
@@ -6982,14 +7091,14 @@ function themeInit() {
     }
     if (THEME_POP && !target?.closest?.("#theme-pop")) themePopClose(false);
   });
-  document.addEventListener("change", e => {
+  listen(document, "change", e => {
     const target = /** @type {HTMLSelectElement | null} */ (e.target);
     const which = target?.getAttribute?.("data-theme-h");
     if (!which) return;
     const h = themeNormHour(target.value, which === "start" ? THEME_DEFAULT_START : THEME_DEFAULT_END);
     themeSave(which === "start" ? {mode: "schedule", darkStart: h} : {mode: "schedule", darkEnd: h});
   });
-  document.addEventListener("keydown", e => {
+  listen(document, "keydown", e => {
     if (e.key === "Escape" && THEME_POP) {
       e.preventDefault();
       e.stopPropagation();
@@ -6997,8 +7106,8 @@ function themeInit() {
       themePopClose(true);
     }
   });
-  window.addEventListener("resize", () => { if (THEME_POP) themePopPlace(); });
-  window.themeSync = themeSync;
+  listen(window, "resize", () => { if (THEME_POP) themePopPlace(); });
+  /** @type {any} */ (window).themeSync = themeSync;
 }
 themeInit();
 

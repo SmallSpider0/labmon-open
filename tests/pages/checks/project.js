@@ -3867,6 +3867,291 @@ function registerProjectLiteP1B2(ctx) {
   });
 }
 
+function registerProjectIframeP1C(ctx) {
+  const {ok, t, ta, ovSrc, pgSrc, OV, RR, J, mkCtx, ovCtx, run, fire} = ctx;
+  const clone = x => JSON.parse(JSON.stringify(x));
+  const mkResp = (status, body, etag = "") => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: {get: k => k.toLowerCase() === "etag" ? etag : null},
+    json: async () => body,
+  });
+
+  t("project", "#1689 工作台有界项目 iframe LRU<=2、淘汰保存/恢复视图与归档/撤权/切账号/登出立即驱逐", () => {
+    const ov = clone(OV);
+    ov.projects = ["proj-a", "proj-b", "proj-c", "proj-d"].map((id, i) => ({...clone(OV.projects[0]), id, title: `项目 ${id}`, order: i}));
+    const O = ovCtx(ov, RR, "#/");
+    run(O, `
+      EVENTS = []; FRAMES_CREATED = [];
+      const origCreate = document.createElement.bind(document);
+      const framesEl = document.getElementById("frames");
+      document.createElement = tag => {
+        const el = origCreate(tag);
+        if (tag === "iframe") {
+          const rec = {p: "", calls: [], removed: false};
+          FRAMES_CREATED.push(rec);
+          el.contentWindow = {
+            addEventListener() {},
+            projectFrame(msg) {
+              const pid = el.dataset.p;
+              if (!rec.p) rec.p = pid;
+              rec.calls.push(msg);
+              EVENTS.push([pid, msg.type, msg.reason || "", msg.state?.scrollY ?? null]);
+              if (msg.type === "destroy" && msg.reason === "evict") return {scrollY: 420, tlMode: "24h"};
+              if (msg.type === "state") return {now: D.generated, offline: null, busy: false};
+              return true;
+            },
+          };
+          const origRm = el.remove.bind(el);
+          el.remove = () => { rec.removed = true; origRm(); };
+        }
+        return el;
+      };
+      const origQsa = document.querySelectorAll.bind(document);
+      document.querySelectorAll = s => s === "#frames iframe" ? [...framesEl.children] : origQsa(s);
+    `);
+    const go = id => run(O, `location.hash = "#/p/${id}"; render(true); framesElIds = [...document.getElementById("frames").children].map(x => x.dataset.p);`);
+    const ids = () => run(O, '[...document.getElementById("frames").children].map(x => x.dataset.p)');
+    go("proj-a"); go("proj-b");
+    ok(JSON.stringify(ids()) === '["proj-a","proj-b"]', "前两个项目均应保留：" + JSON.stringify(ids()));
+    go("proj-c");
+    ok(JSON.stringify(ids()) === '["proj-b","proj-c"]', "切第 3 个应淘汰最久未用的 proj-a：" + JSON.stringify(ids()));
+    ok(run(O, 'FRAME_VIEW.get("proj-a")?.scrollY === 420'), "淘汰前应保存轻量视图状态");
+    go("proj-d");
+    ok(JSON.stringify(ids()) === '["proj-c","proj-d"]', "切第 4 个应淘汰 proj-b：" + JSON.stringify(ids()));
+    go("proj-c");
+    ok(JSON.stringify(ids()) === '["proj-c","proj-d"]', "命中热复用不应淘汰：" + JSON.stringify(ids()));
+    go("proj-a");
+    ok(JSON.stringify(ids()) === '["proj-c","proj-a"]', "回开 proj-a 应淘汰较旧的 proj-d：" + JSON.stringify(ids()));
+    run(O, 'const fa = frameEl("proj-a"); fa.on.load[0]();');
+    ok(run(O, 'EVENTS.some(e => e[0] === "proj-a" && e[1] === "restore" && e[3] === 420)'), "重开被淘汰项目应在 load 后恢复视图状态");
+    // 归档与不可见立即驱逐
+    run(O, 'D.archived = [{id: "proj-a", title: "已归档"}]; D.projects = D.projects.filter(p => p.id !== "proj-a"); pruneProjectFrames();');
+    ok(JSON.stringify(ids()) === '["proj-c"]' && run(O, '!FRAME_VIEW.has("proj-a")'), "项目归档应立即驱逐并清视图缓存");
+    run(O, 'D.projects = D.projects.filter(p => p.id !== "proj-c"); pruneProjectFrames();');
+    ok(ids().length === 0, "项目从快照消失应立即驱逐");
+    // 切账号与登出立即销毁全部
+    run(O, 'D.projects = [{id: "proj-b", title: "B"}, {id: "proj-d", title: "D"}];');
+    go("proj-b");
+    run(O, 'ME = {...ME, name: "other-user"}; syncFrameOwner();');
+    ok(ids().length === 0 && run(O, "FRAME_LRU.length === 0"), "切换账号应立即销毁全部项目 iframe");
+    go("proj-d");
+    run(O, 'accAct("out");');
+    ok(ids().length === 0 && run(O, "FRAME_VIEW.size === 0"), "退出登录应立即销毁全部项目 iframe");
+  });
+
+  ta("project", "#1689 项目 iframe 挂起暂停轮询与延迟同步（含 storage），激活一次同步并淘汰彻底销毁清理", async () => {
+    const snap = clone(J("project_scale_lite.json"));
+    snap.revisions = {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"};
+    const P = mkCtx(pgSrc, snap, {filename: "page.js", embed: true});
+    run(P, `
+      __ivs = new Map(); __tms = new Map(); __nid = 0; __aborted = []; __fetches = 0; __ioDisc = 0; __rmEv = 0; __rer = 0; __secClr = 0;
+      setInterval = (fn, ms) => { const id = ++__nid; __ivs.set(id, {fn, ms}); return id; };
+      clearInterval = id => { __ivs.delete(id); };
+      setTimeout = (fn, ms) => { const id = ++__nid; __tms.set(id, {fn, ms}); return id; };
+      clearTimeout = id => { __tms.delete(id); };
+      document.removeEventListener = () => { __rmEv++; };
+      window.removeEventListener = () => { __rmEv++; };
+      const _origSecClr = sections.clear.bind(sections);
+      sections.clear = () => { __secClr++; return _origSecClr(); };
+      const _origRer = rerender;
+      rerender = () => { __rer++; return _origRer(); };
+      fetch = (u, o) => {
+        __fetches++;
+        if (o?.signal) o.signal.addEventListener("abort", () => __aborted.push(String(u)));
+        return new Promise(() => {});
+      };
+      POLL_CTL = visPoll(poll, 15000, frameVisible);
+      RES_STATE.io = {disconnect() { __ioDisc++; }};
+      __pgt = pgTimeout(() => {}, 1000);
+      loadEvents(2, {force: true});
+    `);
+    ok(run(P, "__ivs.size") === 1, "激活态应开启周期轮询");
+    run(P, 'projectFrame({type: "suspend"});');
+    ok(run(P, "__ivs.size") === 0 && run(P, "__ioDisc === 1"), "挂起态应暂停轮询并断开资源观察器");
+    const rerBefore = run(P, "__rer"), secBefore = run(P, "__secClr");
+    run(P, 'projectFrame({type: "sync", lang: {pref: "en", eff: "en"}, theme: true});');
+    run(P, 'localStorage.setItem("labmon_lang", "en"); for (const fn of winOn.storage || []) fn({key: "labmon_lang"});');
+    ok(run(P, "__rer") === rerBefore && run(P, "__secClr") === secBefore, "挂起态语言/主题切换与 storage 事件不得触发重绘");
+    run(P, 'lastPollOk = Date.now(); projectFrame({type: "activate", lang: {pref: "en", eff: "en"}, theme: true});');
+    ok(run(P, "__secClr") === secBefore + 1 && run(P, "__ivs.size") === 1 && run(P, 'document.documentElement.getAttribute("lang") === "en"'),
+      "重新激活应统一执行一次语言同步并恢复轮询");
+    run(P, "scrollY = 310;");
+    const saved = run(P, 'projectFrame({type: "destroy", reason: "evict"});');
+    ok(saved?.scrollY === 310, "淘汰应返回轻量视图状态");
+    ok(run(P, "__aborted.length >= 1"), "淘汰销毁应中断在途 AbortController 请求");
+    ok(run(P, "__ivs.size === 0 && PG_TIMERS.size === 0 && __rmEv >= 5"), "淘汰销毁应清理定时器与监听");
+    ok(run(P, "D === null && HIST_MAP.size === 0 && sections.size === 0 && Object.keys(ETAGS).length === 0"), "淘汰销毁应清空内存缓存");
+    const fAfter = run(P, "__fetches");
+    await run(P, "poll(); render();");
+    ok(run(P, "__fetches") === fAfter, "销毁后不得再发起请求");
+  });
+
+  ta("project", "#1689 R1 P2 挂起清拖拽视图后过 20s 激活且快照与事件均返回 304 时仍独立重绘复位时间线", async () => {
+    const snap = clone(J("project_scale_lite.json"));
+    snap.revisions = {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"};
+    let snapCalls = 0, evCalls = 0;
+    const P = mkCtx(pgSrc, snap, {
+      filename: "page.js", embed: true,
+      fetch: u => {
+        const s = String(u);
+        if (s.startsWith("snapshot.json")) { snapCalls++; return Promise.resolve(mkResp(304, null, '"s1"')); }
+        if (s.startsWith("events.json")) {
+          evCalls++;
+          return Promise.resolve(evCalls === 1 ? mkResp(200, {events: {}, occ: {}, colors: {}, person_colors: {}}, '"ev1"') : mkResp(304, null, '"ev1"'));
+        }
+        return new Promise(() => {});
+      },
+    });
+    await new Promise(r => setImmediate(r));
+    run(P, `
+      __dt = 0; __rer = 0;
+      const _origDt = drawTimeline; drawTimeline = () => { __dt++; return _origDt(); };
+      const _origRer = rerender; rerender = () => { __rer++; return _origRer(); };
+      TL.v = {a: -36000, b: 3600}; TL.dx = -48; drawTimeline();
+    `);
+    ok(run(P, 'document.getElementById("tlbar").innerHTML.includes("data-tz=\\"now\\"")'), "拖拽后时间线应显示自定义视图控件");
+    run(P, 'projectFrame({type: "suspend"});');
+    ok(run(P, "TL.v === null && TL.dx === 0"), "挂起后 tlResetView 应清空内部拖拽视图");
+    ok(run(P, 'document.getElementById("tlbar").innerHTML.includes("data-tz=\\"now\\"")'), "挂起态不重绘，DOM 仍保留切走前画面");
+    run(P, '__dt = 0; __rer = 0; lastPollOk = Date.now() - 20000; lastDraw = Date.now(); projectFrame({type: "activate", needDraw: true});');
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    ok(snapCalls === 1 && evCalls === 2, `激活应补拉快照与事件且均回 304：snap=${snapCalls}, ev=${evCalls}`);
+    ok(run(P, "__dt === 1 && __rer === 0"), "快照与事件均 304 时应在激活时独立重绘时间线且不整页重排");
+    ok(!run(P, 'document.getElementById("tlbar").innerHTML.includes("data-tz=\\"now\\"")'), "时间线应已复位并移除自定义视图控件");
+    // 语言同步已整页重绘时，不额外重复调用 drawTimeline
+    run(P, '__dt = 0; __rer = 0; projectFrame({type: "suspend"}); lastPollOk = Date.now() - 20000; lastDraw = Date.now(); projectFrame({type: "activate", lang: {pref: "en", eff: "en"}, needDraw: true});');
+    await new Promise(r => setImmediate(r));
+    ok(run(P, "__rer === 1 && __dt === 1"), "语言变更已触发 render 内重绘时间线时不应再额外重复 drawTimeline");
+    // PENDING 被 editing 拦住未能整页重绘时，仍须独立补画时间线
+    run(P, `
+      TL.v = {a: -36000, b: 3600}; drawTimeline();
+      projectFrame({type: "suspend"});
+      PENDING = true; editing = () => true; __dt = 0; __rer = 0;
+      lastPollOk = Date.now() - 20000; lastDraw = Date.now();
+      projectFrame({type: "activate", needDraw: true});
+    `);
+    await new Promise(r => setImmediate(r));
+    ok(run(P, "PENDING === true && __rer === 0 && __dt === 1"), "PENDING 被编辑态拦住未重排时仍应独立补画时间线");
+    ok(!run(P, 'document.getElementById("tlbar").innerHTML.includes("data-tz=\\"now\\"")'), "编辑态拦截 PENDING 时时间线 DOM 仍应已复位");
+  });
+
+  ta("project", "#1687 R2 P2-1 内嵌/多机资源区折叠时激活态时间线可见按需补拉 resources.json，隐藏态不提前拉取", async () => {
+    const snap = clone(J("project_scale_lite.json"));
+    snap.revisions = {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"};
+    snap.lite_meta.history_omitted = true;
+    const resBody = () => ({
+      id: snap.id, resources_rev: "r1", history_step: 240,
+      history: [{t: snap.generated - 300, host: snap.hosts[0].id, ok: true, busy: [66], cpu_pct: 42}],
+      util_hourly: {[snap.hosts[0].id]: [[snap.generated - 7200, 58]]},
+      cpu_hourly: {[snap.hosts[0].id]: [[snap.generated - 7200, 31]]},
+    });
+    let resCalls = 0, ioCb = null, observed = null;
+    const P = mkCtx(pgSrc, snap, {
+      filename: "page.js", embed: true,
+      fetch: u => String(u).startsWith("resources.json") ? (resCalls++, Promise.resolve(mkResp(200, resBody(), 'W/"r1"'))) : new Promise(() => {}),
+    });
+    P.IntersectionObserver = class {
+      constructor(cb) { ioCb = cb; }
+      observe(el) { observed = el; }
+      disconnect() {}
+    };
+    run(P, 'FRAME_ACTIVE = false; render();');
+    await new Promise(r => setImmediate(r));
+    ok(resCalls === 0 && observed === null, "隐藏态 iframe 不得观察或提前拉取 resources.json");
+    run(P, 'window.projectFrame({type: "activate"});');
+    ok(observed && observed.id === "tlbox" && resCalls === 0, "激活后折叠态应观察 #tlbox 且未入视口前不拉取");
+    run(P, 'window.__rdCnt = 0; window.__dtCnt = 0; const _r = redraw; redraw = () => { window.__rdCnt++; return _r(); }; const _d = drawTimeline; drawTimeline = () => { window.__dtCnt++; return _d(); };');
+    ioCb([{isIntersecting: true, target: observed}]);
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    ok(resCalls === 1 && run(P, "RES_STATE.loaded && HIST(D.hosts[0].id).length === 1"), "时间线可见后应在空闲帧/微任务拉取 resources.json");
+    ok(run(P, "window.__dtCnt >= 1 && window.__rdCnt === 0"), "仅补齐时间线曲线时应局部重绘时间线而非整页重排");
+    // >= 4 机独立页折叠态在 #tlbox 进入视口后也按需补拉
+    const snap4 = clone(snap);
+    while (snap4.hosts.filter(h => !h.pool && !h.returned).length < 4) {
+      snap4.hosts.push({...clone(snap4.hosts.find(h => !h.pool && !h.returned)), id: `h-p21f-${snap4.hosts.length}`, label: `主机-${snap4.hosts.length}`});
+    }
+    let resCalls4 = 0, ioCb4 = null, obs4 = null;
+    const P4 = mkCtx(pgSrc, snap4, {
+      filename: "page.js",
+      fetch: u => String(u).startsWith("resources.json") ? (resCalls4++, Promise.resolve(mkResp(200, resBody(), 'W/"r1"'))) : new Promise(() => {}),
+    });
+    P4.IntersectionObserver = class {
+      constructor(cb) { ioCb4 = cb; }
+      observe(el) { obs4 = el; }
+      disconnect() {}
+    };
+    run(P4, "render();");
+    ok(obs4 && obs4.id === "tlbox" && resCalls4 === 0, ">=4 机折叠态应观察 #tlbox");
+    ioCb4([{isIntersecting: true, target: obs4}]);
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    ok(resCalls4 === 1 && run(P4, "RES_STATE.loaded"), ">=4 机折叠态时间线可见应按需补拉 resources.json");
+  });
+
+  ta("project", "#1687 R2 P2-2 & P2-3 TL_FULL_HIST 失败同版本可重试与切换计划项恢复筛选", async () => {
+    const base = clone(J("project_scale_lite.json"));
+    const oldStart = base.generated - 62 * 3600;
+    const liteSnap = {
+      ...base, revisions: {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"},
+      lite_meta: {...base.lite_meta, jobs_omitted: 1},
+      groups: [
+        {id: "g-done-a", label: "完成组A", total: 2, done: 2, running: 0, queued: 0, failed: 0, unknown: 0, status: "完成", color: "#3b82f6", ratios: []},
+        {id: "g-done-c", label: "完成组C", total: 1, done: 1, running: 0, queued: 0, failed: 0, unknown: 0, status: "完成", color: "#10b981", ratios: []},
+        {id: "g-run-b", label: "运行组B", total: 2, done: 1, running: 1, queued: 0, failed: 0, unknown: 0, status: "运行中", color: "#f59e0b", ratios: []},
+      ],
+    };
+    let fullCalls = 0, failFull = true;
+    const P = mkCtx(pgSrc, liteSnap, {
+      filename: "page.js",
+      fetch: u => {
+        const s = String(u);
+        if (s === "snapshot.json") {
+          fullCalls++;
+          if (failFull) return Promise.resolve(mkResp(500, {error: "tmp"}));
+          return Promise.resolve(mkResp(200, {...liteSnap, lite: false, jobs: [{id: "old_j", lane: base.lanes[0].id, host: base.hosts[0].id, status: "done", start_ts: oldStart, end_ts: oldStart + 3600}]}, '"f1"'));
+        }
+        if (s.startsWith("jobs.json")) return Promise.resolve(mkResp(200, {id: base.id, jobs_rev: "j1", total: 1, offset: 0, limit: 12, has_more: false, items: [], rev_mismatch: false}, '"j"'));
+        return new Promise(() => {});
+      },
+    });
+    // P2-2: 失败后短期内不死循环；显式切 7d 可立即重试；退避满 30s 自动可重试
+    run(P, 'LS.set("tl", "7d"); drawTimeline();');
+    await new Promise(r => setImmediate(r));
+    ok(fullCalls === 1 && run(P, 'TL_FULL_HIST.errRev === "j1" && TL_FULL_HIST.errAt > 0'), "首次失败应记录 errRev 与 errAt");
+    run(P, "drawTimeline();");
+    await new Promise(r => setImmediate(r));
+    ok(fullCalls === 1, "退避期内自动重绘不得死循环重试");
+    failFull = false;
+    fire(P, "click", {dataset: {tl: "7d"}, matches: s => s.includes("[data-tl]"), closest: q => q.includes("[data-tl]") ? {dataset: {tl: "7d"}, matches: s => s.includes("[data-tl]")} : null});
+    await new Promise(r => setImmediate(r));
+    ok(fullCalls === 2 && run(P, "TL_FULL_HIST.loaded && !TL_FULL_HIST.errRev"), "显式切 7d 应清除 errRev 并成功重试");
+    // 退避满 30s 自动重试
+    failFull = true;
+    run(P, 'TL_FULL_HIST.loaded = false; TL_FULL_HIST.errRev = "j1"; TL_FULL_HIST.errAt = Date.now() - 31000;');
+    failFull = false;
+    run(P, "ensureTlFullHist();");
+    await new Promise(r => setImmediate(r));
+    ok(fullCalls === 3 && run(P, "TL_FULL_HIST.loaded"), "超过 30s 退避期后应自动允许重试");
+    // P2-3: 已完成 A -> 运行中 B -> 取消，以及已完成 A -> 已完成 C -> 取消，及手动 all 不被覆盖
+    run(P, 'JDET_NET.status = "active"; JDET_NET.loaded = true; GF_AUTO_ALL = false; LS.set("gfilter", "");');
+    run(P, 'selectGroupFilter("g-done-a");');
+    ok(run(P, 'GF_AUTO_ALL === true && JDET_NET.status === "all"'), "点全已完成项应临时放宽为 all");
+    run(P, 'selectGroupFilter("g-run-b");');
+    ok(run(P, 'GF_AUTO_ALL === false && JDET_NET.status === "active"'), "直接切到运行中计划项应恢复 active");
+    run(P, 'selectGroupFilter("g-run-b");');
+    ok(run(P, 'JDET_NET.status === "active"'), "取消筛选应保持 active");
+    run(P, 'selectGroupFilter("g-done-a"); selectGroupFilter("g-done-c");');
+    ok(run(P, 'GF_AUTO_ALL === true && JDET_NET.status === "all"'), "连续切换两个已完成项仍保持临时放宽");
+    run(P, 'selectGroupFilter("g-done-c");');
+    ok(run(P, 'GF_AUTO_ALL === false && JDET_NET.status === "active"'), "取消后应恢复回 active");
+    run(P, 'JDET_NET.status = "all"; selectGroupFilter("g-done-a"); selectGroupFilter("g-run-b");');
+    ok(run(P, 'GF_AUTO_ALL === false && JDET_NET.status === "all"'), "手动切 all 后切换计划项不得被改回 active");
+  });
+}
+
 module.exports = function register(ctx) {
   P = undefined;
   registerProjectOverview(ctx);
@@ -3894,4 +4179,5 @@ module.exports = function register(ctx) {
   registerProjectEmptyTimeline1653(ctx);
   registerProjectStateAtomicity1664(ctx);
   registerProjectLiteP1B2(ctx);
+  registerProjectIframeP1C(ctx);
 };

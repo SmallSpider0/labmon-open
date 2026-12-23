@@ -387,7 +387,7 @@ async function accAct(act, d = {}) {
     return accPost("push", {push: k, [k]: conf}, "push", "me", j => syncMyPush(j.push));
   }
   if (act === "showx") { ACC.show = null; return render(false); }
-  if (act === "out") { accClearSensitive(); await postJSON("api/logout", {}).catch(() => null); return toLogin(); }
+  if (act === "out") { accClearSensitive(); if (typeof destroyAllFrames === "function") destroyAllFrames({keepView: false}); await postJSON("api/logout", {}).catch(() => null); return toLogin(); }
   if (act === "pw" && popIs("acc-pw", ME.name)) {
     document.activeElement?.blur();
     if (!v("acpo") || !v("acpn")) { ACC.err = {k: "pop", m: t("member.acct_pw_need_both")}; return render(false); }

@@ -98,11 +98,168 @@ function homeSessionPill() {
 }
 const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "mergego", "offpick", "offgo", "wiz", "wizgo", "ka", "bgo", "bretgo", "bkeep", "reconnect", "skiprenew", "skiprecover", "pools-refresh", "adopt-go"]);
 const noNet = (e, el) => flashTip(e, t("common.app_no_net_flash"), el);
-// 项目页用 iframe 嵌入：每个项目一个，切走时只隐藏，回来不重新加载、状态不丢。FRAME 是正显示的那个项目
+// 项目页用 iframe 嵌入：采用有界 LRU 缓存（最多保留 1 个当前 + 1 个最近访问可热复用，其余淘汰销毁释放内存）。FRAME 是正显示的那个项目
+const MAX_PROJ_FRAMES = 2;
+const MAX_FRAME_VIEW_CACHE = 32;
 let FRAME = null;
-const frameEl = id => [...document.querySelectorAll("#frames iframe")].find(f => f.dataset.p === id);
+const FRAME_LRU = [];
+const FRAME_VIEW = new Map();
+let FRAME_ME = typeof ME !== "undefined" ? (ME?.name || null) : null;
+let FRAME_ADMIN = typeof ME !== "undefined" ? !!ME?.admin : false;
+function frameNodes() {
+  const out = [], seen = new Set();
+  const push = el => {
+    if (!el || el._destroying || seen.has(el)) return;
+    seen.add(el);
+    out.push(el);
+  };
+  try { for (const f of document.querySelectorAll?.("#frames iframe") || []) push(f); } catch (e) {}
+  try { for (const f of document.getElementById("frames")?.children || []) push(f); } catch (e) {}
+  return out;
+}
+const frameEl = id => frameNodes().find(f => f.dataset?.p === id);
+function sendFrame(f, msg, {allowDestroying = false} = {}) {
+  if (!f || (f._destroying && !allowDestroying) || !msg) return undefined;
+  let w = null;
+  try { w = f.contentWindow || null; } catch (e) { return undefined; }
+  if (!w) return undefined;
+  try {
+    if (typeof w.projectFrame === "function") return w.projectFrame(msg);
+    if (msg.type === "activate") {
+      themeSyncFrame(f);
+      w.setActive?.(true);
+      if (msg.needDraw) w.drawTimeline?.();
+      return true;
+    }
+    if (msg.type === "suspend") { w.setActive?.(false); return true; }
+    if (msg.type === "sync") {
+      if (msg.lang) w.langSyncFromParent?.(msg.lang.pref, msg.lang.eff);
+      if (msg.theme) themeSyncFrame(f);
+      return true;
+    }
+    if (msg.type === "collect") { w.collectNow?.(msg.fresh); return true; }
+    if (msg.type === "state") return w.embedState?.() || null;
+    if (msg.type === "hideTip") { w.hideTip?.(); return true; }
+  } catch (e) {}
+  return undefined;
+}
 const frameWin = (id = FRAME) => { try { return id ? frameEl(id)?.contentWindow || null : null; } catch (e) { return null; } };
-const frameState = (id = FRAME) => { try { return frameWin(id)?.embedState?.() || null; } catch (e) { return null; } };
+const frameState = (id = FRAME) => { const f = id ? frameEl(id) : null; return f ? (sendFrame(f, {type: "state"}) || null) : null; };
+function frameTouch(id) {
+  if (!id) return;
+  const idx = FRAME_LRU.indexOf(id);
+  if (idx >= 0) FRAME_LRU.splice(idx, 1);
+  FRAME_LRU.push(id);
+}
+function frameAllowed(id) {
+  if (!id) return false;
+  if (ME && D.access && !(D.access.own || []).includes(id)) return false;
+  if ((D.archived || []).some(p => p.id === id)) return false;
+  return visibleProject(id);
+}
+function saveFrameViewState(id, st) {
+  if (!id || !st || typeof st !== "object") return;
+  FRAME_VIEW.delete(id);
+  FRAME_VIEW.set(id, {scrollY: Math.max(0, Number(st.scrollY) || 0), tlMode: typeof st.tlMode === "string" ? st.tlMode : "", savedAt: Date.now()});
+  while (FRAME_VIEW.size > MAX_FRAME_VIEW_CACHE) {
+    const oldest = FRAME_VIEW.keys().next().value;
+    if (oldest === undefined) break;
+    FRAME_VIEW.delete(oldest);
+  }
+}
+function destroyFrame(target, {keepView = false} = {}) {
+  const f = typeof target === "string" ? frameEl(target) : target;
+  const id = typeof target === "string" ? target : (f?.dataset?.p || "");
+  if (f && f._destroying) return false;
+  if (f) {
+    f._destroying = true;
+    try { f._clearLoadTimer?.(); } catch (e) {}
+    if (FIT?.f === f) {
+      try { FIT.ro?.disconnect?.(); } catch (e) {}
+      try { FIT.f.style.height = ""; } catch (e) {}
+      FIT = null;
+    }
+    const saved = sendFrame(f, {type: "destroy", reason: keepView ? "evict" : "invalidate"}, {allowDestroying: true});
+    if (keepView) saveFrameViewState(id, saved);
+    try { f.remove?.(); } catch (e) {}
+  }
+  if (id) {
+    const idx = FRAME_LRU.indexOf(id);
+    if (idx >= 0) FRAME_LRU.splice(idx, 1);
+    if (FRAME === id) FRAME = null;
+    if (!keepView) FRAME_VIEW.delete(id);
+  }
+  return !!(f || id);
+}
+function destroyAllFrames({keepView = false} = {}) {
+  for (const f of [...frameNodes()]) destroyFrame(f, {keepView});
+  FRAME_LRU.length = 0;
+  FRAME = null;
+  if (!keepView) FRAME_VIEW.clear();
+}
+function evictOverflowFrames(keepId = "", reserveSlot = 0) {
+  const nodes = frameNodes();
+  for (const f of nodes) {
+    const pid = f?.dataset?.p || "";
+    if (pid && !FRAME_LRU.includes(pid)) FRAME_LRU.unshift(pid);
+  }
+  if (keepId) frameTouch(keepId);
+  const limit = Math.max(0, MAX_PROJ_FRAMES - reserveSlot);
+  const total = nodes.length;
+  if (total <= limit) return 0;
+  let need = total - limit, evicted = 0;
+  const candidates = [...FRAME_LRU];
+  for (const pid of candidates) {
+    if (need <= 0) break;
+    if (pid === keepId) continue;
+    const f = frameEl(pid);
+    if (!f) {
+      const idx = FRAME_LRU.indexOf(pid);
+      if (idx >= 0) FRAME_LRU.splice(idx, 1);
+      continue;
+    }
+    if (destroyFrame(f, {keepView: true})) { need--; evicted++; }
+  }
+  if (need > 0) {
+    for (const f of frameNodes()) {
+      if (need <= 0) break;
+      if (f.dataset?.p === keepId) continue;
+      if (destroyFrame(f, {keepView: true})) { need--; evicted++; }
+    }
+  }
+  return evicted;
+}
+function pruneProjectFrames() {
+  let removed = 0;
+  for (const f of [...frameNodes()]) {
+    const pid = f?.dataset?.p || "";
+    if (!frameAllowed(pid)) {
+      if (destroyFrame(f, {keepView: false})) removed++;
+    }
+  }
+  for (const pid of [...FRAME_LRU]) {
+    if (!frameAllowed(pid)) {
+      const idx = FRAME_LRU.indexOf(pid);
+      if (idx >= 0) FRAME_LRU.splice(idx, 1);
+      FRAME_VIEW.delete(pid);
+    }
+  }
+  for (const pid of [...FRAME_VIEW.keys()]) {
+    if (!frameAllowed(pid)) FRAME_VIEW.delete(pid);
+  }
+  return removed;
+}
+function syncFrameOwner() {
+  const nextMe = typeof ME !== "undefined" ? (ME?.name || null) : null;
+  const nextAdmin = typeof ME !== "undefined" ? !!ME?.admin : false;
+  if (nextMe !== FRAME_ME || nextAdmin !== FRAME_ADMIN) {
+    destroyAllFrames({keepView: false});
+    FRAME_ME = nextMe;
+    FRAME_ADMIN = nextAdmin;
+    return true;
+  }
+  return false;
+}
 // 项目页数据变了（它每 15 秒取一次）：顶栏上的更新时间、连不上的提示跟着它
 let LAST = "", SIDE_LAST = "", TAB_LAST = "", TOP_LAST = "", PENDING = false;
 function syncTopHeight() {
@@ -136,32 +293,53 @@ function frameFit() {
 }
 // 新建和子页整页重载时遮住空白画布。切回缓存的项目不重新遮挡。
 function frameBindLoad(f) {
-  let timer;
+  let timer = 0;
+  const clearTimer = () => { if (timer) { clearTimeout(timer); timer = 0; } };
+  f._clearLoadTimer = clearTimer;
   const show = () => {
-    clearTimeout(timer);
+    clearTimer();
     f.classList.remove("frame-loading");
   };
   const hide = () => {
+    if (f._destroying) return;
     f.classList.add("frame-loading");
+    clearTimer();
     timer = setTimeout(show, 2500);
   };
   hide();
   f.addEventListener("error", show);
   f.addEventListener("load", () => {
-    themeSyncFrame(f);
+    if (f._destroying) { clearTimer(); return; }
+    const pid = f.dataset?.p || "";
+    const isVis = !f.hidden && FRAME === pid;
+    if (isVis) {
+      sendFrame(f, {type: "sync", theme: true, lang: {pref: langPref(), eff: langResolved()}});
+    } else {
+      sendFrame(f, {type: "suspend"});
+    }
+    const saved = pid ? FRAME_VIEW.get(pid) : null;
+    if (saved) {
+      FRAME_VIEW.delete(pid);
+      sendFrame(f, {type: "restore", state: saved});
+    }
     // 进入浏览器前进后退缓存时文档仍保留，恢复时不会再触发 load。
-    try { f.contentWindow?.addEventListener("pagehide", e => { if (!e.persisted) hide(); }); } catch (e) {}
+    try { f.contentWindow?.addEventListener("pagehide", e => { if (!e.persisted && !f._destroying) hide(); }); } catch (e) {}
     try { frameFit(); } finally { show(); }
   });
 }
 function syncFrameActive(activeFrame) {
   const frames = document.getElementById("frames");
   if (!frames) return;
-  for (const x of frames.children) {
+  const nodes = frameNodes();
+  for (const x of nodes) {
     const vis = x === activeFrame;
-    if (vis && x.hidden) themeSyncFrame(x);
+    const wasHidden = !!x.hidden;
     x.hidden = !vis;
-    try { x.contentWindow?.setActive?.(vis); } catch (e) {}
+    if (vis) {
+      sendFrame(x, {type: "activate", lang: {pref: langPref(), eff: langResolved()}, theme: true, needDraw: wasHidden});
+    } else {
+      sendFrame(x, {type: "suspend"});
+    }
   }
 }
 const selecting = () => editing("main", "drw");          // 正在操作：输入框里，或正文、抽屉里选着文字（common.js）
@@ -176,6 +354,7 @@ function render(how) {
   }
   PENDING = false;
   srvMoved();
+  syncFrameOwner();
   const r = route(), view = document.getElementById("view"), frames = document.getElementById("frames");
   if (r.kind !== "colab" && r.drw?.k !== "colabgrab") colabGrabClockStop();
   if (r.oldAccount !== undefined && (!LIVE || ME)) {
@@ -220,7 +399,8 @@ function render(how) {
   if (sideChanged || topChanged) tipCheck();            // 侧边栏、顶栏实际重画后：悬停着的元素没了就收起提示
   document.title = (r.kind === "home" ? t("common.overview_title") : (document.querySelector(".bar-top h1")?.textContent || TOP_TITLE)) + " · labmon";
   setIcon(nm.alN + nm.flN + nm.dkN + (nm.cbN || 0) + D.projects.reduce((k, p) => k + (p.alerts || 0), 0));
-  if (r.kind === "p" && !visibleProject(r.id) && !(D.archived || []).some(p => p.id === r.id)) {
+  if (r.kind === "p" && !frameAllowed(r.id)) {
+    destroyFrame(r.id, {keepView: false});
     syncFrameActive(null);
     view.hidden = false; frames.hidden = true; FRAME = null; frameFit();
     view.innerHTML = LAST = `<div class="card empty">${esc(t("common.app_proj_missing"))}</div>`;
@@ -228,18 +408,24 @@ function render(how) {
     return drawer(r);
   }
   if (r.kind === "p") {
+    pruneProjectFrames();
     let f = frameEl(r.id);
     if (!f) {
+      frameTouch(r.id);
+      evictOverflowFrames(r.id, 1);
       f = document.createElement("iframe");
       frameBindLoad(f);
       f.src = `p/${encodeURIComponent(r.id)}/`; f.title = pname(r.id) || r.id; f.dataset.p = r.id;
       frames.append(f);
+    } else {
+      frameTouch(r.id);
+      evictOverflowFrames(r.id, 0);
     }
     const back = f.hidden || frames.hidden;
     view.hidden = true; frames.hidden = false; FRAME = r.id; LAST = "";
     syncFrameActive(f); frameFit();
     if (how === true) pageScroller().scrollTop = 0;
-    if (back) try { f.contentWindow?.drawTimeline?.(); } catch (e) {}       // 隐藏期间它的时间线没画
+    if (back) try { if (typeof f.contentWindow?.projectFrame !== "function") f.contentWindow?.drawTimeline?.(); } catch (e) {}       // 兼容旧测试桩
     drawer(r);
     return fitPops();                                   // 项目页的「管理」抽屉里也有弹窗（#143：以前这条路不量，靠右的伸出屏幕）
   }
@@ -508,7 +694,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
 });
 
 // 悬停提示的外壳在 common.js（tipBind）；这里只管小曲线的十字线（XH：正画着十字线的组）与嵌着的项目页
-const frameTip = () => { try { frameWin()?.hideTip?.(); } catch (e) {} };   // 项目页同源：替它收起留下的提示
+const frameTip = () => { const f = FRAME ? frameEl(FRAME) : null; if (f) sendFrame(f, {type: "hideTip"}); };   // 项目页同源：替它收起留下的提示
 let XH = null, PH_XH = null;
 const xhHide = () => {
   if (XH) { document.querySelectorAll("svg.spark .xh").forEach(l => l.setAttribute("visibility", "hidden")); XH = null; }
@@ -1316,20 +1502,20 @@ async function poll(signal, grabOnly = false) {
     } else {
       D = res.body;
       const a = D.access;                                 // 普通用户的授权与概览由同一次请求取得
-      if (ME && (ME.admin ? !!a : !a)) return location.reload();   // 角色变了，重新载入完整的身份与入口（以 D.access 严格区分管理员与普通用户快照）
+      if (ME && (ME.admin ? !!a : !a)) { destroyAllFrames({keepView: false}); return location.reload(); }   // 角色变了，先销毁全部 iframe 再重载
       if (ME && a) {
         const pools = a.pools || [];
         if (JSON.stringify(ME.own) !== JSON.stringify(a.own) || JSON.stringify(ME.hosts) !== JSON.stringify(a.hosts)
             || JSON.stringify(ME.pools || []) !== JSON.stringify(pools)) {
           ME = {...ME, own: a.own, hosts: a.hosts, pools, pool_member: pools.length > 0};
           if (ACC.me) ACC.me = {...ACC.me, own: a.own, hosts: a.hosts, pools, pool_member: pools.length > 0};
-          for (const f of [...document.getElementById("frames").children]) {
-            if (f.dataset.p && !a.own.includes(f.dataset.p)) f.remove();
-          }
+          pruneProjectFrames();
           const cur = route();
           if (cur.kind === "p" && !a.own.includes(cur.id)) return nav("#/");
         }
       }
+      syncFrameOwner();
+      pruneProjectFrames();
       colabPruneAccess();
       syncColabFromSnap();
       syncAvatarFromSnap();
@@ -1391,12 +1577,12 @@ async function ackNoWorkClick(btn) {
 async function collectNow(fresh, targetPid) {
   // targetPid 指定目标项目（如配置保存后切走了页面），只定向唤醒目标项目采集，绝不误采当前显示的项目
   const pid = targetPid === undefined ? FRAME : targetPid;
-  const fw = pid && canWrite(pid) ? frameWin(pid) : null;
-  if (fw?.collectNow) {
-    try { fw.collectNow(fresh); } catch (e) {}
+  const f = pid && canWrite(pid) ? frameEl(pid) : null;
+  if (f && !f._destroying) {
+    sendFrame(f, {type: "collect", fresh});
   }
   if (!canWrite()) {
-    if (pid && !fw?.collectNow && canWrite(pid)) {
+    if (pid && !frameWin(pid)?.collectNow && canWrite(pid)) {
       postJSON(`p/${encodeURIComponent(pid)}/collect?async=1${fresh ? "&fresh=1" : ""}`, {}, {retry: true}).catch(() => {});
     }
     if (fresh) await poll();
@@ -1415,8 +1601,8 @@ announceBind(() => { if (setTop(topbar(route()))) tipCheck(); });
 langBind((pref, eff) => {
   SIDE_LAST = ""; TAB_LAST = ""; TOP_LAST = ""; LAST = "";
   if (typeof helpTipClose === "function") helpTipClose();
-  for (const f of document.querySelectorAll?.("#frames iframe") || []) {
-    try { f.contentWindow?.langSyncFromParent?.(pref, eff); } catch (e) {}
+  for (const f of frameNodes()) {
+    sendFrame(f, {type: "sync", lang: {pref, eff}});
   }
   render(false);
   if (typeof helpRefreshMountedIntros === "function") helpRefreshMountedIntros(eff);
