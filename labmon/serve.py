@@ -4844,7 +4844,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": f"不认识的动作 {act}"})
         sname = _str_field(body, "session_name") or _str_field(body, "session")
         res = CLP.adopt_manual_session(
-            unquote(m[1]), sname, who=who,
+            unquote(m[1]), sname, who=who, endpoint=body.get("endpoint"),
             host_id=_str_field(body, "host_id") or None,
             instance_id=_str_field(body, "instance_id") or None,
         )

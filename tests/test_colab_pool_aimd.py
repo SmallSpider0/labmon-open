@@ -377,3 +377,122 @@ class ColabConcurrencyTest(MediumTest):
             first["next_retry_at"] = T0 + 10
             self.assertIsNone(grab._plan_new(conn, self.pid, state, [{"accel": "T4"}], T0, prov_online=True,
                                              occupied=0, max_c=5, board_jobs={}).choice)
+
+
+class WebAdoptionTest(MediumTest):
+    def setUp(self):
+        from labmon import serve, users
+        from tests import fixtures
+        self.pid, self.owner, _ = _seed_pool_env(self)
+        fixtures.Clock(fixed=T0 + 10).install(self)
+        self.handler = object.__new__(serve.Handler)
+        self.handler.server = mock.Mock(entry="lan", dport=80, hosts=serve.allowed_hosts(80, [], 80))
+        self.handler.server.board.min_client_commit = None
+        self.handler.command = "POST"
+        self.handler.path = f"/api/colab/pools/{self.pid}/adopt"
+        self.tokens = {u: users.token_add(u, "cli", ["read", "project"])[0] for u in ("alice", "eve")}
+        self.web = dict(name="?", endpoint="web-demo-a", accel="T4", high_mem=False)
+        self.other = dict(self.web, endpoint="web-demo-b")
+        self.beat(1, [self.web, self.other, dict(self.web, accel="CPU", endpoint="cpu-demo")])
+
+    def beat(self, tick, sessions, **kwargs):
+        return CP.handle_provider_heartbeat(self.pid, dict(_sample(T0 + tick), sessions=sessions, **kwargs),
+                                            provider_id="p1", t=T0 + tick)
+
+    def adopt(self, expected=200, user="alice", **body):
+        # 内存 HTTP 请求仍经过入口校验、令牌、成员权限和真实路由。
+        import io
+        import json
+        from http.client import HTTPMessage
+        h = self.handler
+        raw = json.dumps(body).encode()
+        h.rfile = io.BytesIO(raw)
+        h.headers = HTTPMessage()
+        h.headers["Authorization"] = "Bearer " + self.tokens[user]
+        h.headers["Host"] = "localhost"
+        h.headers["Content-Length"] = str(len(raw))
+        h.headers["Content-Type"] = "application/json"
+        with mock.patch.object(h, "_json") as respond:
+            h.do_POST()
+            code, reply = respond.call_args.args[:2]
+        self.assertEqual(code, expected, reply)
+        return reply
+
+    def view(self):
+        return CP.get_pool_host_view(self.pid, who=self.owner)
+
+    def test_route_identity_repeat_and_capacity(self):
+        CP.update_pool_config(self.pid, {"max_concurrent": 1}, who=self.owner)
+        view = self.view()
+        self.assertEqual([s["endpoint"] for s in view["manual_sessions"]], ["web-demo-a", "web-demo-b"])
+        self.assertFalse(view["adoptable_sessions"])
+        for item in view["manual_sessions"]:
+            self.assertEqual((item["source"], item["session_name"], item["adoptable"]), ("web", "", True))
+        card = self.adopt(endpoint="web-demo-a")["card"]
+        self.assertEqual((card["state"], card["attach_by"], card["adopted"]), ("warm_idle", "endpoint", True))
+        again = self.adopt(endpoint="web-demo-a")
+        self.assertTrue(again["already_adopted"])
+        self.assertEqual(again["card"], card)
+        reply = self.adopt(409, endpoint="web-demo-b")
+        self.assertIn("effective_cap", reply["error"])
+        self.assertEqual(self.view()["provider"]["unnamed_session_count"], 2)
+        self.assertTrue(self.beat(11, [self.web, self.other])["reconcile_accepted"])
+        self.assertTrue(self.beat(12, [self.other, self.web])["reconcile_accepted"])
+        self.assertEqual(self.view()["provider"]["unnamed_session_count"], 1)
+        self.assertEqual(self.view()["warm_cards"][0]["host_id"], card["host_id"])
+        other, = self.view()["manual_sessions"]
+        self.assertFalse(other["adoptable"])
+
+    def test_route_rejects_missing_conflict_and_switch(self):
+        for body, code in (({}, 400), (dict(endpoint="missing"), 404), (dict(endpoint="cpu-demo"), 409),
+                           (dict(session_name="?"), 400), (dict(endpoint="web-demo-a", host_id="custom"), 400),
+                           (dict(endpoint="https://proxy.invalid/?x=1"), 400)):
+            self.adopt(code, **body)
+        self.adopt(403, user="eve", endpoint="web-demo-a")
+        self.beat(2, [dict(self.web, local_busy=True)])
+        self.adopt(409, endpoint="web-demo-a")
+        self.beat(3, [self.web, self.other])
+        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "train | echo ok", self.owner, t=T0+9)
+        self.assertIsNotNone(self.adopt(endpoint="web-demo-a")["absorbed"])
+        with mock.patch("labmon.lease.ident", return_value="other-node"):
+            self.adopt(409, endpoint="web-demo-b")
+        self.assertTrue(self.view()["lease_frozen"])
+
+    def test_unowned_avoided_then_web_card_absorbs_and_runs(self):
+        from tests.test_colab_host import _poll_and_sync_online
+        CP.update_pool_config(self.pid, {"max_concurrent": 1}, who=self.owner)
+        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "train | echo ok", self.owner, t=T0+9)
+        self.assertFalse(CP.colab_grab_tick(self.pid, t=T0+10)["pools"][self.pid]["dispatched"])
+        result = self.adopt(endpoint="web-demo-a")
+        self.assertEqual(result["absorbed"]["job_name"], "train")
+        _poll_and_sync_online(self.pid, T0 + 11)
+        self.assertEqual(CP.queue_ls(self.owner, "proj-a", pool_id=self.pid)[0]["rows"][0]["status"], "running")
+        self.beat(12, [self.web])
+        self.assertFalse(self.view()["manual_sessions"])
+        self.assertEqual(self.view()["warm_cards"][0]["state"], "busy")
+
+    def test_latest_snapshot_only_and_no_implicit_ownership(self):
+        self.beat(2, [self.web], sessions_ok=False)
+        self.adopt(409, endpoint="web-demo-a")
+        self.beat(3, [self.web, self.web])
+        self.adopt(409, endpoint="web-demo-a")
+        self.beat(4, [self.web], inflight_ops=["pending"])
+        self.adopt(409, endpoint="web-demo-a")
+        self.beat(5, [self.other])
+        self.adopt(404, endpoint="web-demo-a")
+        self.assertFalse(self.view()["warm_cards"])
+        self.beat(6, [self.other, dict(self.web, name="manual")])
+        self.adopt(409, endpoint="web-demo-a")
+        self.adopt(409, session_name="manual", endpoint="web-demo-b")
+        self.assertEqual(self.adopt(session_name="manual", endpoint="web-demo-a")["card"]["attach_by"], "name")
+
+    def test_reconcile_does_not_transfer_ownership_to_another_question_mark(self):
+        card = self.adopt(endpoint="web-demo-a")["card"]
+        overview, = CP.overview_pools_for_user(self.owner)
+        self.assertEqual(overview["warm_cards"][0]["endpoint"], card["endpoint"])
+        self.assertEqual([s["endpoint"] for s in overview["manual_sessions"]], ["web-demo-b"])
+        for tick in (11, 12):
+            self.assertTrue(self.beat(tick, [self.other])["reconcile_accepted"])
+        self.assertFalse(self.view()["warm_cards"])
+        self.assertEqual(self.view()["manual_sessions"][0]["endpoint"], "web-demo-b")
+        self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=T0+13)["commands"])

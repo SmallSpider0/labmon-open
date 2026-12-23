@@ -2998,6 +2998,119 @@ class UnnamedSessionsTest(MediumTest):
             return 200, CLP.handle_provider_ack(self.pid, body, provider_id="p1", t=self.now)
         return 200, {"ok": True}
 
+    def web_adopt(self):
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
+        return CLP.adopt_manual_session(self.pid, endpoint="personal-a", who=self.owner, t=self.now)["card"]
+
+    def web_runner(self, argv, timeout, stdin):
+        if "-c" not in argv:
+            return self.runner(argv, timeout, stdin)
+        req = json.loads(stdin)
+        self.assertEqual(req["endpoint"], "personal-a")
+        self.web_calls.append(req["action"])
+        if req["action"] == "stop":
+            self.live.remove(("?", "personal-a"))
+        if req["action"] == "upload":
+            self.assertTrue(Path(req["paths"][0]).is_file())
+        result = self.replies.pop(0) if req["action"] == "exec" else {}
+        return 0, json.dumps(["ok", CR._BEGIN_MARK + json.dumps(result) + CR._END_MARK]), ""
+
+    def setup_web_runner(self, *replies):
+        self.enterContext(mock.patch.object(CC, "assignment_python", return_value=Path("fake-python")))
+        self.web_calls = []
+        self.replies = list(replies)
+        self.daemon.runner = self.web_runner
+
+    def test_web_adopt_launch_keepalive_and_guarded_stop(self):
+        card = self.web_adopt()
+        name = card["session_name"]
+        self.daemon.send_heartbeat()
+        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "job | echo ok", self.owner, t=self.now)
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        cmd = self._poll_launch()
+        payload = cmd["payload"]
+        self.assertEqual((payload["attach_by"], payload["session_name"]), ("endpoint", name))
+        status = {k: payload[k] for k in ("instance_id", "lease_gen", "lease_id", "attempt_id")}
+        status.update(guard_version=1, vm_launch_op_id=cmd["op_id"])
+        self.setup_web_runner(dict(pid=43, guard_version=1, guard_pid=44), dict(alive=True),
+                              status, dict(status, release_claimed=True))
+        self.assertTrue(self.daemon.handle_command(cmd)["ok"])
+        self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
+        beat, reply = self.beats[-1]
+        self.assertEqual(beat["unnamed_session_count"], 1)
+        self.assertTrue(reply["reconcile_accepted"])
+        self.assertIn(name, self.daemon._live_names)
+        self.assertTrue(self.daemon.handle_command(dict(op="keepalive", op_id="check-web",
+                                                       payload=dict(session_name=name, remote_pid=43)))["alive"])
+        stop = dict(status, session_name=name, adopted=True, endpoint="personal-a", attach_by="endpoint")
+        self.assertTrue(self.daemon.handle_command(dict(op="stop", op_id="stop-web", payload=stop))["confirmed"])
+        self.assertEqual(self.web_calls, ["upload", "exec", "exec", "exec", "exec", "stop"])
+        self.assertEqual(self.live, [("?", "personal-b")])
+        self.assertNotIn(name, self.daemon.state.managed_sessions())
+
+    def test_idle_web_release_and_cleanup(self):
+        card = self.web_adopt()
+        self.setup_web_runner()
+        self.now += 301
+        self.daemon.send_heartbeat()
+        commands = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
+        stop, = [c for c in commands if c["op"] == "stop"]
+        self.assertEqual(stop["payload"]["attach_by"], "endpoint")
+        self.assertTrue(self.daemon.handle_command(stop)["confirmed"])
+        self.assertEqual(self.web_calls, ["stop"])
+        self.assertEqual(self.live, [("?", "personal-b")])
+        self.assertTrue(self.beats[-1][1]["reconcile_accepted"])
+        grab = CLP.get_pool(self.pid)["provider_state"]["grab"]
+        for key in ("adopted_sessions", "warm_cards"):
+            self.assertNotIn(card["session_name"], grab[key])
+
+    def test_web_stop_crash_reconcile_and_unowned_refusal(self):
+        card = self.web_adopt()
+        self.setup_web_runner()
+        bad = dict(card, endpoint="personal-b")
+        for p in (bad, dict(card, adopted=False)):
+            self.assertFalse(self.daemon.handle_command(dict(op="stop", op_id=str(p["adopted"]), payload=p))["ok"])
+        self.assertFalse(self.web_calls)
+        self.daemon.state.mark_inflight("web-release", dict(card, op="stop"))
+        self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
+        self.assertEqual(self.web_calls, ["stop"])
+        self.assertEqual(self.live, [("?", "personal-b")])
+
+    def test_idle_web_binding_survives_restart_during_new(self):
+        card = self.web_adopt()
+        self.live = [("?", "personal-a")]
+        self.daemon.send_heartbeat()
+        self.daemon.state.mark_inflight("new-demo", dict(op="new", session_name=self.name))
+        self.live.append((self.name, "new-endpoint"))
+        self.daemon.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
+        self.assertFalse(self.daemon._is_owned_locally(card["session_name"]))
+        result = self.daemon.reconcile_on_startup()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["reconciled_ops"][0]["endpoint"], "new-endpoint")
+        self.assertEqual(self.beats[-1][0]["unnamed_session_count"], 0)
+        self.assertFalse(self.calls)
+
+    def test_web_missing_in_unassign_still_needs_complete_list(self):
+        card = self.web_adopt()
+        self.setup_web_runner()
+
+        def runner(argv, timeout, stdin):
+            if "-c" in argv:
+                self.assertEqual(json.loads(stdin)["action"], "stop")
+                return 0, json.dumps(["missing", ""]), ""
+            return self.runner(argv, timeout, stdin)
+
+        def stop():
+            return CH.stop_colab_session(runner, "colab", card["session_name"], adopted=True,
+                                         attach_by="endpoint", expected_endpoint="personal-a")
+
+        self.assertFalse(stop()["confirmed"])
+        self.live = [("?", "personal-b"), ("?", "personal-b")]
+        self.assertFalse(stop()["confirmed"])
+        self.live.pop()
+        self.assertTrue(stop()["confirmed"])
+
     def test_dispatch_with_unnamed_sessions(self):
         self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
         _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "train | echo ok", self.owner, t=self.now)

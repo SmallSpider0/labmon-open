@@ -225,7 +225,7 @@ def _enqueue_worker_launch_in_tx(
         "high_mem": bool(card.get("high_mem")),
         "idle_release_s": int(idle_s),
         "submitted_by": launch.submitted_by,
-        "adopted": bool(card.get("adopted")),
+        "adopted": bool(card.get("adopted")), "attach_by": card.get("attach_by", "name"),
         "data_root": data_root,
         "worker_home": f"{data_root}/labmon",
         "local_dir": f"{data_root}/local",
@@ -1706,7 +1706,7 @@ def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_i
         card["slot_batch"] = True
         card["slot_states"] = [dict(card, shared_slot=True)]
     slot = {k: card.get(k) for k in ("host_id", "instance_id", "lease_id", "vm_launch_op_id", "session_name",
-                                     "endpoint", "origin_op_id", "adopted", "guard_version", "accel", "high_mem")}
+                                     "endpoint", "origin_op_id", "adopted", "attach_by", "guard_version", "accel", "high_mem")}
     slot.update({k: job[k] for k in ("job_id", "job_name", "project", "submitted_by", "jobs_name")})
     slot.update(shared_slot=True, attempt_id=attempt_id, assigned_at=now, lease_gen=gen,
                 require_drive_sync=required, sync_mode=plan["mode"], result_state="unknown")

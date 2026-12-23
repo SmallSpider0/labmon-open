@@ -30,7 +30,7 @@ from .model import (
     _json_dumps, _json_loads_dict, _json_loads_list, _legacy_users_dir, _norm_colab_grab,
     _pool_effective_targets, _pool_requires_drive_sync_from_ps, _provider_row,
     _refresh_unsubmitted_task_targets, _save_grab_in_tx, _sync_pstate_drive_views, _write_provider_state_in_tx,
-    canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_id, is_pool_owned_session,
+    canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_id, manual_sessions, unnamed_session_count,
     is_quiet_reconciling_task, normalize_colab_targets, normalize_drive_summary,
 )
 
@@ -1172,10 +1172,7 @@ def pool_host_summary(
     pstat = AG.provider_status(pid, t=now)
     grab = _norm_colab_grab((pstate or {}).get("grab"))
     sessions = pstat.get("sessions") or []
-    adoptable = [
-        s for s in sessions
-        if isinstance(s, Mapping) and str(s.get("name") or "") not in ("", "?") and not is_pool_owned_session(s.get("name"), grab, pool_id=pid)
-    ]
+    manual = manual_sessions(pid, grab, pstat)
     active_tasks = [x for x in grab["tasks"] if x.get("status") not in FG.TERMINAL_STATUSES]
     gview = guard_view(pid, grab, provider_health(pstat, now=now), now=now, is_owner=is_viewer_owner)
     prov_on = bool(gview["provider_online"])
@@ -1190,17 +1187,7 @@ def pool_host_summary(
             and not is_quiet_reconciling_task(x, now=now, provider_online=prov_on, lease_frozen=frozen)
         ),
     }
-    adoptable_items = [
-        {
-            "name": str(s["name"]),
-            "accel": str(s.get("accel") or "CPU"),
-            "high_mem": bool(s.get("high_mem")),
-            "status": str(s.get("status") or "ACTIVE"),
-            "host_id": s.get("host_id"),
-            "instance_id": s.get("instance_id"),
-        }
-        for s in adoptable
-    ]
+    adoptable_items = [s for s in manual if s["source"] == "cli"]
     seen_provider = bool(pstat.get("online")) or pstat.get("last_seen") is not None
     prov_info: dict[str, Any] = {
         **sharing.capabilities(pstat),
@@ -1213,6 +1200,8 @@ def pool_host_summary(
     }
     if is_viewer_owner:
         prov_info.update({k: pstat.get(k) for k in ("sessions_ambiguous", "sessions_error", "unnamed_session_count")})
+        if pstat.get("sessions_ok"):
+            prov_info["unnamed_session_count"] = unnamed_session_count(sessions, grab["warm_cards"])
     if is_viewer_owner and isinstance(pstat.get("colab_cli"), Mapping):
         prov_info["colab_cli"] = dict(pstat["colab_cli"])
     return {
@@ -1220,6 +1209,7 @@ def pool_host_summary(
         "provider_info": prov_info,
         "warm_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, Mapping) and c.get("state") == "warm_idle"),
         "active_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, Mapping) and c.get("state") in WARM_CARD_ACTIVE_STATES),
+        "manual_sessions": manual,
         "adoptable_sessions_count": len(adoptable_items),
         "adoptable_sessions": adoptable_items,
         "grab_summary": counts,

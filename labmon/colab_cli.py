@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import importlib.metadata
 import inspect
+import json
 import math
 import os
 import re
@@ -1035,6 +1036,124 @@ def transport(argv: Sequence[str], timeout: float, stdin_text: str | None = None
 _IDEMPOTENT_COLAB_CMDS = frozenset({"sessions", "status", "usage", "ls", "stop"})
 
 
+# 固定脚本只在 colab 所属环境运行。先关闭库的输出通道，再导入上游，
+# 避免请求异常、日志和退出时的回溯把代理地址或令牌带出子进程。
+_ASSIGNMENT_SCRIPT = r"""
+import json, logging, os, sys
+reply = os.dup(1)
+with open(os.devnull, "w") as sink:
+    os.dup2(sink.fileno(), 1)
+    os.dup2(sink.fileno(), 2)
+logging.disable(logging.CRITICAL)
+
+def run(p):
+    from colab_cli.common import State, AuthProvider
+    st = State()
+    st.config_path = p["config"] or None
+    if p["auth"]:
+        st.auth_provider = AuthProvider(p["auth"])
+    rows = list(st.client.list_assignments())
+    action, endpoint = p["action"], p["endpoint"]
+    if action == "sessions":
+        # sync_sessions 会刷新本地 JSON。只读已有名称，复用守护的会话行解析器。
+        names = {s.endpoint: s.name for s in st.store.list().values()}
+        return "\n".join(
+            f"[{names.get(a.endpoint, '?')}] {a.endpoint} | Hardware: {a.accelerator.value}"
+            f" | Shape: {a.machine_shape.name} | Variant: {a.variant.name}" for a in rows
+        ) or "[colab] No active sessions found on server."
+    matches = [a for a in rows if a.endpoint == endpoint]
+    if not matches:
+        return None
+    a, = matches
+    if action == "stop":
+        st.client.unassign(endpoint)
+        return ""
+    info = a.runtime_proxy_info
+    if not info or not info.url or not info.token:
+        raise ValueError()
+    if action == "upload":
+        from colab_cli.state import SessionState
+        from colab_cli.contents import ContentsClient
+        session = SessionState(name=endpoint, endpoint=endpoint, url=info.url, token=info.token)
+        ContentsClient(session).upload(*p["paths"])
+        return ""
+    from colab_cli.runtime import ColabRuntime
+    rt = ColabRuntime(url=info.url, token=info.token)
+    try:
+        outputs = rt.execute_code(p["source"], timeout=p["idle"])
+        if any(o.get("output_type") == "error" for o in outputs):
+            raise ValueError()
+        text = "".join(o["text"] for o in outputs if o.get("output_type") == "stream" and o.get("name") == "stdout")
+        if info.token in text or info.url.rstrip("/") in text or "colab-runtime-proxy-token" in text.lower():
+            raise ValueError()
+        return text
+    finally:
+        rt.stop(shutdown_kernel=False)
+
+try:
+    result = run(json.load(sys.stdin))
+    payload = ["missing", ""] if result is None else ["ok", result]
+except BaseException as exc:
+    # 只回传有限分类。即使 upload 抛出带查询串的 HTTPError 也不序列化异常。
+    code = getattr(getattr(exc, "response", None), "status_code", None)
+    kind = "HTTP %d" % code if code in (401, 403, 429, 500, 502, 503, 504) else "failed"
+    if isinstance(exc, TimeoutError) or type(exc).__name__ in ("ReadTimeout", "ConnectTimeout"):
+        kind = "timeout"
+    elif type(exc).__name__ in ("ConnectionError", "ProxyError", "SSLError"):
+        kind = "connection reset"
+    payload = [kind, ""]
+with os.fdopen(reply, "w", encoding="utf-8") as stream:
+    json.dump(payload, stream)
+"""
+
+
+def assignment_python(colab_bin: str) -> Path | None:
+    exe = _resolve_colab_exe(colab_bin)
+    if not exe:
+        return None
+    if os.name == "nt" and exe.suffix.lower() == ".exe":
+        sibling = exe.with_name("python.exe")
+        return sibling if sibling.is_file() else None
+    return _shebang_python(exe)
+
+
+def endpoint_runner(runner: Runner, endpoint: str, *, python: Path | None = None) -> Runner:
+    """让原有 colab() 锁、重试和 relay 上传/执行共用端点通道。空端点只允许只读清单。"""
+    def invoke(argv: Sequence[str], timeout: float, source: str | None, *, env=None) -> tuple[int, str, str]:
+        deadline = time.monotonic() + timeout
+        config, action = _split_global_opts(argv)
+        interp = python or assignment_python(argv[0])
+        if not interp or action not in (("exec", "upload", "stop") if endpoint else ("sessions",)):
+            return 1, "", "调用失败"
+        request = dict(action=action, endpoint=endpoint, config=config, source=source,
+                       auth=argv[argv.index("--auth")+1] if "--auth" in argv else "",
+                       paths=argv[-2:] if action == "upload" else [],
+                       idle=float(argv[argv.index("--timeout")+1]) if "--timeout" in argv else timeout)
+        args = [str(interp), "-I", "-B", "-c", _ASSIGNMENT_SCRIPT]
+        try:
+            if runner is transport:
+                rc, out, _ = transport(args, timeout, json.dumps(request), env=env, deadline=deadline)
+            elif env is not None and _runner_accepts_env(runner):
+                rc, out, _ = cast(Callable[..., tuple[int, str, str]], runner)(args, timeout, json.dumps(request), env=env)
+            else:
+                rc, out, _ = runner(args, timeout, json.dumps(request))
+            if rc:
+                return rc, "", "调用失败"
+            status, value = json.loads(out)
+        except subprocess.TimeoutExpired:
+            return -1, "", "timeout"
+        except (ValueError, TypeError, OSError):
+            return 1, "", "调用失败"
+        if status == "ok" and isinstance(value, str):
+            return 0, value, ""
+        if status == "missing":
+            return 1, "", _MESSAGES["reclaimed"]
+        if status in ("timeout", "connection reset"):
+            return 1, "", status
+        return 1, "", failure_summary(str(status), command=action)
+    return invoke
+
+
 def _runner_accepts_env(runner: Runner) -> bool:
     """检查自定义测试 runner 是否接受 env 关键字参数，保持旧三参 runner 兼容。"""
     try:
@@ -1052,7 +1171,10 @@ def _runner_accepts_env(runner: Runner) -> bool:
 def colab(runner: Runner, argv: Sequence[str], timeout: float, source: str | None = None, *,
           entry: str = "", wait: Callable[[float], None] = time.sleep,
           deadline: float | None = None, idempotent: bool = False,
-          env: Mapping[str, str] | None = None) -> tuple[int, str, str]:
+          env: Mapping[str, str] | None = None, endpoint: str | None = None) -> tuple[int, str, str]:
+    """exec、upload、stop 可传 endpoint。保留原逻辑参数作会话锁键，不用合成名称执行 CLI。"""
+    if endpoint is not None:
+        runner = endpoint_runner(runner, endpoint)
     command = _subcommand(argv)
     if deadline is None:
         deadline = time.monotonic() + timeout

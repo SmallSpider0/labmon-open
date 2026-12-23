@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import re
@@ -831,6 +832,9 @@ def is_pool_owned_session(session_name: object, grab: Mapping[str, Any] | None, 
     if card.get("identity_conflict"):
         return False
     if session_name in (grab.get("adopted_sessions") or {}):
+        proof = grab["adopted_sessions"][session_name]
+        if card.get("attach_by") == "endpoint" or proof.get("attach_by") == "endpoint":
+            return web_binding(session_name, card) and proof.get("endpoint") == card["endpoint"]
         return True
     owner = colab_pool_owner(pool_id)
     if not owner or not is_managed_session_name(session_name, owner=owner):
@@ -1510,9 +1514,76 @@ def _session_matches_targets(card: Mapping[str, Any], targets: Sequence[Mapping[
     return any(colab_tier_key(t) == key for t in targets)
 
 
-def unnamed_session_count(sessions: Sequence[Mapping[str, Any]]) -> int:
-    return sum(1 for s in sessions if isinstance(s, Mapping) and str(s.get("name") or "").strip() == "?"
-               and str(s.get("endpoint") or "").strip())
+def valid_endpoint(value: object) -> bool:
+    """只接受不透明的实例标识，禁止把代理地址或查询串当作端点。"""
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,119}", value))
+
+
+def web_session_key(endpoint: str) -> str:
+    """池内稳定索引。所有远端操作仍核对完整端点，绝不把该键传给 CLI。"""
+    return "web-" + hashlib.sha256(endpoint.encode()).hexdigest()[:24]
+
+
+def web_binding(name, card):
+    endpoint = card.get("endpoint")
+    return (card.get("attach_by") == "endpoint" and card.get("adopted") is True
+            and valid_endpoint(endpoint) and name == web_session_key(endpoint))
+
+
+def session_key(item, cards):
+    """从供给侧原始会话恢复池内键。名称相同不能替代已绑定的网页端点。"""
+    endpoint = item.get("endpoint")
+    if valid_endpoint(endpoint):
+        key = web_session_key(endpoint)
+        card = cards.get(key) or {}
+        if web_binding(key, card) and card["endpoint"] == endpoint:
+            return key
+    return str(item.get("name") or "").strip()
+
+
+def unnamed_session_count(sessions: Sequence[Mapping[str, Any]], cards=None) -> int:
+    return sum(1 for s in sessions if isinstance(s, Mapping) and s.get("endpoint")
+               and session_key(s, cards or {}) == "?")
+
+
+def web_candidate(item):
+    accel = _ACCEL_CANON.get(str(item.get("accel") or "").lower(), "")
+    return (item.get("name") == "?" and valid_endpoint(item.get("endpoint"))
+            and COLAB_ACCEL_SPECS.get(accel, {}).get("type") == "GPU"
+            and str(item.get("status") or "ACTIVE").upper() in ("ACTIVE", "RUNNING", "CONNECTED"))
+
+
+def web_adoption_blocked(item, grab, pstat):
+    """手工卡投影和写事务共同核对供给采样、在途身份和停卡墓碑。"""
+    endpoint = item["endpoint"]
+    name = web_session_key(endpoint)
+    pending = [x.get("payload") or {} for x in grab.get("pending_outbox", [])]
+    pending.extend(t.get("attempt") or {} for t in grab["tasks"] if t.get("status") in ("submitting", "running", "needs_reconcile"))
+    return (not pstat.get("has_sample_identity") or bool(pstat.get("inflight_ops"))
+            or any(item.get(k) for k in ("local_busy", "host_id", "instance_id", "origin_op_id", "adopted", "managed"))
+            or name in grab["recently_stopped"] or name in grab["warm_cards"] or name in grab["adopted_sessions"]
+            or any(r.get("endpoint") == endpoint or r.get("session_name") == name for r in pending)
+            or any(s["name"] == name for s in pstat["sessions"]))
+
+
+def manual_sessions(pid, grab, pstat):
+    """详情与总览共用手工卡投影。旧列表仅供按名操作的客户端使用。"""
+    cards = grab["warm_cards"]
+    ready = bool(pstat.get("online") and pstat.get("reconciled") and not grab.get("lease_frozen"))
+    items = []
+    for item in pstat.get("sessions") or []:
+        name = session_key(item, cards)
+        web = name == "?"
+        if not name or name in cards or is_pool_owned_session(name, grab, pool_id=pid):
+            continue
+        if web and (not web_candidate(item) or any(c.get("endpoint") == item["endpoint"] for c in cards.values())):
+            continue
+        allowed = ready and not item.get("local_busy") and not (web and web_adoption_blocked(item, grab, pstat))
+        items.append(dict(name=name, session_name="" if web else name, source="web" if web else "cli",
+                          endpoint=item.get("endpoint") or "", adoptable=bool(allowed),
+                          accel=item.get("accel") or "CPU", high_mem=bool(item.get("high_mem")),
+                          status=item.get("status") or "ACTIVE", host_id=item.get("host_id"), instance_id=item.get("instance_id")))
+    return items
 
 
 def _sessions_snapshot_trustworthy(
@@ -1529,14 +1600,25 @@ def _sessions_snapshot_trustworthy(
     reject = (False, "ambiguous_orphan_sessions")
     if ambiguous or len(sessions) > 64:
         return reject
+    cards = (grab or {}).get("warm_cards", {})
     named: dict[str, Mapping[str, Any]] = {}
     endpoints: set[str] = set()
     instances: set[str] = set()
+    raw_names: set[str] = set()
     for item in sessions:
         if not isinstance(item, Mapping):
             return reject
-        name = str(item.get("name") or "").strip()
-        endpoint = str(item.get("endpoint") or "").strip()
+        raw_name = str(item.get("name") or "").strip()
+        if not raw_name or raw_name in raw_names:
+            return reject
+        if raw_name != "?":
+            raw_names.add(raw_name)
+        name = session_key(item, cards)
+        endpoint = str(item.get("endpoint") or "")
+        if endpoint and not valid_endpoint(endpoint):
+            return reject
+        if (cards.get(name) or {}).get("attach_by") == "endpoint" and cards[name].get("endpoint") != endpoint:
+            return reject
         instance = str(item.get("instance_id") or "").strip()
         if not name or name in named or endpoint in endpoints or instance in instances:
             return reject
@@ -1555,6 +1637,9 @@ def _sessions_snapshot_trustworthy(
             return reject
         for name, card in state.get("warm_cards", {}).items():
             live = named.get(name)
+            if not live and web_binding(name, card):
+                # 其他问号有不同的完整端点，不能阻塞该卡消失确认。
+                continue
             if not live or (card.get("endpoint") and card["endpoint"] != live.get("endpoint")):
                 return reject
             if any(card.get(k) and live.get(k) and card[k] != live[k] for k in ("instance_id", "origin_op_id")):

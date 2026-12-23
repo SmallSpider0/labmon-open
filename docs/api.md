@@ -162,7 +162,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `GET /api/colab/pools/colab:<owner>/result?project=<id>&job_id=<整数>[&attempt_id=<尝试>]`（Colab 池本人任务交付定位与取回命令） | `read`；校验项目权限（`users.need_project`）、当前正式池成员（`need_pool_member`）与任务提交者为本人，成功响应 `Cache-Control: private, no-store`，返回 `{job_id, attempt_id, pool_id, drive_result}`；任务编号非法回 400，权限不符、已撤权、目录绑定已变更或无可见交付记录按鉴权回 403/404；前端严禁自拼 Drive URL |
 | `GET /api/colab/pools/colab:<owner>/members`（Colab 池成员管理三分区视图） | 浏览器会话（`account`），仅池主或同为本池正式成员且角色与实际作用域均为 `admin` 的管理员可读（`private, no-store`，纳入 `CLI_READS`）；单次快照事务返回 `{active, pending, revocations}`，**仅此管理接口返回其他正式成员的 Google 邮箱**，且不下发其他成员的 Drive 目录链接 |
 | `POST /api/colab/pools/colab:<owner>/(config\|members/add\|members/withdraw\|members/remove\|members/retry-share)`、`POST /api/colab/pools/colab:<owner>/members/(accept\|decline\|leave)`、`POST /api/colab/pools/colab:<owner>/drive`（Colab 池配置、邀请确认制成员管理与 Drive 按人摘要上报） | 仅主服务可写（`lease.need`）。池主写操作（`config`/`members/add`/`members/withdraw`/`members/remove`/`members/retry-share`）需 `project` 或浏览器会话（`own="colab_pool_owner"`；管理员可单独代改[成员权重](#colab-池成员权重与排队预估)或公共资源策略）：`members/add`（`{user}`）发送待接受邀请并返回 `{ok, invite_id, pool_id, user, status: "pending"}`（不直接入池）；`members/withdraw`（`{invite_id}`）撤回邀请；`members/remove`（`{user}`）同事务取消待跑任务、停运行任务并登记 Drive 撤权意图；`members/retry-share`（`{user}`，含离池撤权失败用户）触发目录授权/撤权重试。受邀人/成员本人操作（`members/accept` `{invite_id, google_email?}`、`members/decline` `{invite_id}`、`members/leave` `{}`）严格要求浏览器账号会话（`account`，普通项目令牌不能代替确认），详见[邀请确认制与 Drive 自动共享](#colab-池成员邀请确认制google-邮箱与-drive-自动共享)。`drive` 仅池主可写（`own="colab_pool_owner"`） |
-| `GET /api/colab/pools/colab:<owner>/host`、`POST /api/colab/pools/colab:<owner>/adopt`（Colab 池供给侧状态、托管/手工热卡与一键收编） | `host` 需 `read`（`provider` 附五项 Drive 体检字段）、`adopt` 需 `project` 或浏览器会话，均走 `own="colab_pool"`（池主与任意正式授权池成员可见可操作，非成员含非成员管理员回 403）；仅供给侧在线且已对账时允许收编本账号在线手工会话为池 `warm_idle` 热卡 |
+| `GET /api/colab/pools/colab:<owner>/host`、`POST /api/colab/pools/colab:<owner>/adopt`（Colab 池供给侧状态、托管/手工热卡与一键收编） | `host` 需 `read`（`provider` 附五项 Drive 体检字段）、`adopt` 需 `project` 或浏览器会话，均走 `own="colab_pool"`（池主与任意正式授权池成员可见可操作，非成员含非成员管理员回 403）；[按名称或端点收编手工卡](#colab-池手工卡收编) |
 | `POST /api/colab/pools/colab:<owner>/provider/token`、`POST /api/colab/pools/colab:<owner>/grab/(settings\|pause\|resume\|cancel\|reconcile\|try_now)`、`POST /api/colab/pools/colab:<owner>/cards/release`、`POST /api/colab/pools/colab:<owner>/sync`（供给侧令牌、自动抢卡控制、空闲热卡释卡与即时同步） | `project` 或浏览器会话，`own="colab_pool_owner"`（仅池主，均受 `lease.need` 约束）；令牌仅存 SHA-256 哈希（`lmcp_` 前缀，与用户令牌及 `lma_` 主机令牌隔离），支持颁发、轮换与即时撤销；抢卡控制支持多档位 `targets=[{accel, high_mem}]`、单一固定巡检间隔 `interval_s`（`15 <= interval_s <= 3600` 整数秒，新池默认 `30` 秒、取消随机区间抖动，历史落盘 `min_s`/`min_min` 仅保留只读迁移兼容）、默认无限守候（`default_wait_h` 缺省 `null`，界面回显 `0`，显式正整数 1–720 小时生效，不影响 SCM 算力池默认 48 小时）、[按账号会话、档位和请求限流分别退避](#colab-池并发与抢卡)、`try_now` 立即试抢（供给端离线/自动冻结、切主冻结或 429 限流冷却期回 409）与异常任务只读对账，严禁跳过对账直接取消或恢复在途提交任务；`cards/release` 仅允许释放 `warm_idle` 受管热卡（复用两阶段释卡；若检测到未确认实验结果，返回 `result_held: true` 并保留实例转入结果抢救，绝不误报已停）；`sync` 向在线供给端下发白名单 `sessions` + `usage` 只读同步指令（15 秒防连刷节流） |
 | `GET /api/client/wheel` | `read` 或有效的 `PROVIDER` 令牌，仅主看板受理。供给令牌不授予其他客户端分发或用户接口权限。 |
 | `GET /api/colab/provider/poll`、`POST /api/colab/provider/(heartbeat\|ack)`（Colab 供给侧本机守护出站 HTTPS 长轮询通道） | 专用 `PROVIDER` 作用域（`Authorization: Bearer lmcp_...`，与用户及普通主机 Agent 彻底隔离；仅主看板受理，备机返回 409 `standby` 触发多入口自动切流）；仅允许硬编码白名单操作（`ping`/`sessions`/`usage`/`new`/`launch_worker`/`keepalive`/`drive_sync`/`stop`/`adopt_check`/`drive_grant`/`drive_revoke`），非白名单操作统一 403 拒绝；心跳与回执含[供给健康与独立看门狗字段](#colab-池供给健康独立看门狗与结果抢救)及[Drive 共享体检与权限协议](#colab-池成员邀请确认制google-邮箱与-drive-自动共享) |
@@ -308,6 +308,23 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 
 排位保留同一提交者同一清单的显式位置，跨清单同分按提交时刻和入队编号排序。权重只决定顺序，兼容的空闲卡和剩余并发可直接使用，抢卡仍受供给端、冷却和预算约束。推演从符合生效档位与任务要求的现卡开始，卡窗截到收尾截止，每次换卡计入一次 5 分钟冷启动粗估，开跑时间取卡可用、清单并行名额和全池并发名额三者的最晚时刻。旧档位任务仍占并发。已有兼容卡但占满的名额无法推算释放时间时，返回 `blocked`，时间留空。运行进度优先，其次用开始时刻加估时，超估按现有延时规则顺延。预测不承诺新卡到达时间，权重、用量、卡和队列变化后重新计算。
 
+### Colab 池手工卡收编
+
+池主和正式成员可在 `GET /api/colab/pools/<pid>/host` 与总览池卡的 `manual_sessions[]` 查看手工实例。旧字段 `adoptable_sessions` 及其计数只列具名 CLI 会话。两个列表不相加。
+
+| 字段 | 含义 |
+| --- | --- |
+| `source`、`name`、`session_name` | `cli` 的两个名称相同。网页卡为 `web`，原始名 `name="?"`，`session_name=""`。 |
+| `endpoint` | 供给账号下的完整实例标识。网页卡按此值区分，禁止传入 URL 或查询串。 |
+| `accel`、`high_mem`、`status` | 供给端实报的卡型、内存档和状态。网页卡只列在线且型号可识别的 GPU。 |
+| `adoptable`、`host_id`、`instance_id` | 当前可否请求收编。后两项在手工卡上可为空，网页卡由服务端分配身份。 |
+
+`POST /api/colab/pools/<pid>/adopt` 需 `project` 或网页会话权限。CLI 传 `{"session_name":"demo-cli"}`（保留 `session` 别名），可附 `endpoint` 核对同一实例。网页卡只传 `{"endpoint":"demo-web"}`，不要传问号、主机或实例编号。无有效标识或格式错误回 400，非成员回 403，最新列表中找不到实例回 404。供给端离线、对账不完整、切主冻结、身份冲突或操作在途回 409。网页卡还要求带采样身份的新鲜完整心跳，收编前在事务内复核 `effective_cap`，满额回 409。
+
+成功回 `{ok:true,pool_id,card,absorbed}`。无匹配任务时 `card.state="warm_idle"`、`absorbed=null`。立即接单时卡进入 `launching`，`absorbed` 给出任务和预约信息，Agent 上线后才记运行。重复收编同一实例回 `already_adopted:true` 和现状，不重复预约。网页卡的 `card.session_name` 为看板生成的稳定托管键，沿用热卡、计费、时间线和清理流程。未收编的网页卡仅在申请新卡时占位，收编后待命也占一个槽，复用时不重复占槽。
+
+网页卡的启动、同步、探测与停卡共用 `adopted=true`、`attach_by="endpoint"`、托管键及完整 `endpoint`。具名卡默认 `attach_by="name"`。供给端逐次查当前分配，代理地址和令牌只留在本次子进程内存，不写 CLI 会话文件。执行后断开客户端，保留内核。停卡先验身份与适用的看门狗许可，按端点释放，再从完整列表确认原端点消失。单次执行返回 `reclaimed` 不能替代停卡复核。
+
 ### Colab 池供给健康、独立看门狗与结果抢救
 
 冷启命令 `launch_worker` 遇到 `probe_error` 时，守护日志、回执 `error` 和卡片 `last_probe_error` 记录脱敏短因，包括会话身份复核、上传、执行退出码或超时、结果标记缺失。看板保留原 `op_id`，5 秒后再投递。
@@ -328,7 +345,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
   - 供给端请求带 `X-Labmon-Client`（运行中的 labmon 提交号）。心跳成功响应附 `commit` 与 `client_status`，沿用 `wait` 的版本判断。只有 `outdated`、`below_minimum` 允许[空闲升级](colab-pool.md)，`current`、`unknown` 或缺少信号均跳过。最低版本不阻断供给端对账与回执。
   - `POST /api/colab/provider/heartbeat` 请求新增：`guard_version`（int，首版 `1`）、`recovery_gen`（int）、`sessions_complete`（bool，超过 64 条或身份有重复/歧义时为 `false`）、`guard_events`（单次最多 16 条未确认自主止损摘要，服务端保留最近 128 个去重编号，不含凭据/路径/原始异常，不参与 CU 记账）、可选 `colab_cli`（供给侧本机 `google-colab-cli` 版本摘要 `{version, latest, min_version, outdated, update_available, checked_at}`，服务端按唯一常量 `MIN_COLAB_CLI_VERSION = (0, 8, 0)` 重算 `outdated`/`update_available`）；`sessions[]` 新增 `origin_op_id`、`local_busy`、`guard_state`、`attempt_id`、`lease_gen`。响应含 `reconcile_accepted`、`accepted_guard_event_ids`。新鲜完整采样获准后，`guard_bindings[]` 仅回传本池已确认上线且端点匹配的受保护实例，含会话名、端点、创建编号、主机与实例标识、`vm_launch_op_id` 和 `guard_version`。供给端按本地创建、收编或在途启动凭证补记物理身份。重复、迟到、未核对的样本不补记。
   - 同一次请求切换入口只按最终结果判断连接恢复。供给端须收到新鲜完整心跳的确认，恢复代次不变且普通回执已清空才继续轮询。停卡指令携带已知的 `vm_launch_op_id`。若启动回执丢失，供给端先核对归属与端点，用物理启动编号和实例标识探测看门狗，按停卡指令核实当前租约。领取释放权后复核租约，再执行停卡。远端探测报告回收仍需列表确权。
-  - 心跳与 `sessions` 回执拒绝查询失败、超过 64 条、空名称、具名重名、端点或实例标识重复、`?` 缺端点等异常快照。独立端点的 `?` 可共存。此时本机须核实全部托管记录且没有未确认的开卡、停卡或启动操作，看板还会核对在途操作、提交中和待对账任务及每张热卡的名称与已知端点。存在歧义时不接受对账、不累计缺失、不据此释放或重开。停卡须核实原端点已消失。
+  - 心跳与 `sessions` 回执拒绝查询失败、超过 64 条、空名称、具名重名、端点或实例标识重复、`?` 缺端点等异常快照。双方按已收编的完整端点认领 `?`。心跳响应的 `web_bindings` 按托管键返回网页卡绑定，供给端只在 labmon 本地状态缓存托管键、端点和收编标志，重启后据此识别待命卡，不能单独授权操作。剩余未命名会话仍须排除在途申请、待对账任务和具名卡丢名风险。存在歧义时不接受对账、不累计缺失、不据此释放或重开。停卡须核实原端点已消失。
   - 临时 Agent `POST /api/agent/sync` 的 `ephemeral_meta.pool_lease` 保留租约四元组，增补 `guard_version`、`guard_state`（`active` / `idle` / `rescuing` / `releasing` / `fallback`）、`result_state`（`not_required` / `pending` / `confirmed` / `failed` / `unknown`）、`guard_reason`（`result_unconfirmed` / `drive_auth_expired` / `missing_target` / `runtime_limit` / `release_failed`）、`sync_fail_count`（自动模式可选，当前尝试连续上报的交付失败次数，探测瞬断、可重试传输错误和重复心跳不累加）、`rescue_rem_s`、`rescue_hard_rem_s`（VM 仅传非负剩余秒数，看板按本地时钟落截止，严禁传 VM 墙钟）。
 
 #### Colab 池历史与排队
@@ -356,7 +373,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 |---|---|---|
 | 池主与成员共有（池顶层） | `provider_online`、`provider_status`、`provider_frozen`、`lease_frozen` | `provider_online` 为已对账可用布尔；`provider_status` 取 `online`/`stale`/`offline`/`reconciling`。同一在线进程上一轮已核对时，会话列表瞬断（含列表接口 404、410）在短时重对账期间也适用两轮防抖。首轮保留 `online`，但 `provider_online=false`，连续两轮失败才显示 `reconciling`；`provider_frozen` 为自动离线冻结，`lease_frozen` 为切主冻结（可并存） |
 | 池主与成员共有（`provider_info` / `provider`） | `guard_version`、`sessions_complete`、`online`、`reconciled`、`last_seen` | 旧供给端缺省或 `guard_version=0` 时前端提示升级，不虚报保护已启用；详情池主另含 `last_valid_heartbeat_at`、`last_reconciled_at`、`recovery_gen`、`control_gen`；`colab_cli`（本机 `google-colab-cli` 版本与升级状态）严格仅池主可见，非池主成员视角彻底剥离 |
-| 仅池主可见（`provider_info` / `provider`） | `unnamed_session_count`、`sessions_ambiguous`、`sessions_error` | 服务端按列表重算带端点的未命名会话数。身份无法核实时标记歧义，查询失败时提供脱敏短因。 |
+| 仅池主可见（`provider_info` / `provider`） | `unnamed_session_count`、`sessions_ambiguous`、`sessions_error` | 服务端按列表重算尚未收编的未命名会话数。身份无法核实时标记歧义，查询失败时提供脱敏短因。 |
 | 仅池主可见（池顶层） | `managed_unconfirmed`、`guarded_count`、`rescue_count`、`rescue_until`、`rescue_hard_until`、`supply_alert` | 按受管实例去重计数；两项截止为最早看板 Unix 秒或 `null`；`supply_alert` 取 `rescuing`/`release_unconfirmed`/`offline`/`stale`/`reconciling`/`null`；任一托管卡停卡失败或待确认满 60 秒时优先显示 `release_unconfirmed`；普通成员响应不含上述字段 |
 | 仅池主可见（`warm_cards[]`） | `guard_version`、`guard_state`、`result_state`、`drive_stage`、`guard_reason`、`rescue_started_at`、`rescue_until`、`rescue_hard_until` | 未知或缺少 `guard_version` 时不可展示为已启用离线看门狗保护；`drive_stage` 展示供给端同步阶段（`preparing`/`ready`/`running`/`pushing_ckpt`/`finalizing`/`pushing_out`/`confirmed`/`rescuing`/`expired`），普通成员响应一律剥离 |
 

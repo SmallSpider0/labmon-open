@@ -85,7 +85,7 @@ def _assignment(conn, pid, card, shares, now):
     elif card["state"] == "launching" or now >= delivery_deadline(card):
         return None
     keys = DRIVE_KEYS + ("session_name", "submitted_by", "project", "job_name", "jobs_name", "origin_op_id",
-                    "endpoint", "adopted", "assigned_at")
+                    "endpoint", "adopted", "attach_by", "assigned_at")
     job = {k: card.get(k) for k in keys}
     job.update(plan if stage == "preparing" else DP.personal_plan(plan), pool_id=pid, folder_id=binding["folder_id"], drive_stage=stage,
                lease_gen=card.get("reset_gen") or card["lease_gen"], verified=card.get("drive_verified", False))
@@ -164,7 +164,7 @@ def _exchange_cancel(pid, name, card, receipts, jobs, now, grab, events):
         return True
     jobs.append(dict(pending, pool_id=pid, mode="auto", drive_stage="cancel_prepare", session_name=name,
                      previous_gen=pending["lease_gen"]-1, append_slot=append, shared_slot=append, endpoint=card.get("endpoint"),
-                     origin_op_id=card.get("origin_op_id"), adopted=card.get("adopted")))
+                     origin_op_id=card.get("origin_op_id"), adopted=card.get("adopted"), attach_by=card.get("attach_by")))
     return False
 
 

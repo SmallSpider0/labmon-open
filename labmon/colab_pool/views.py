@@ -28,7 +28,7 @@ from .model import (
     card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
-    is_pool_owned_session, is_quiet_reconciling_task, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
+    manual_sessions, session_key, unnamed_session_count, effective_cap, is_quiet_reconciling_task, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
 )
 from .pools import (
     _POOL_SELECT, can_manage_weights, _is_member_in_conn, ensure_migrated, is_owner, list_pools_for_user, need_pool_member, pool_host_summary,
@@ -1035,7 +1035,7 @@ def _pool_waiting_preview(
         targets, max_concurrent = _pool_effective_targets(row, grab), int(row[3])
     else:
         targets, max_concurrent = _pool_effective_targets(pool, grab), int(pool["max_concurrent"])
-    occupied = _occupied_pool_slots_in_conn(conn, pid, grab, now)
+    occupied = _occupied_pool_slots_in_conn(conn, pid, grab, now, include_idle_web=False)
     forecast = _forecast_slots(conn, pid, grab, now, online or {}, targets, max_concurrent, occupied)
     if timeline is not None:
         timeline["ends"] = forecast.running_ends
@@ -1418,6 +1418,8 @@ def _pool_warm_cards_preview(
             "instance_id": iid,
             "metrics": _ep_live_metrics(iid, eff_ep_by_hid.get(hid), (snap_hosts or {}).get(hid)) if hid else None,
             "session_name": c.get("session_name"),
+            "adopted": bool(c.get("adopted")), "attach_by": c.get("attach_by", "name"),
+            **({"endpoint": c["endpoint"]} if c.get("attach_by") == "endpoint" else {}),
             **({k: c.get(k) for k in ("guard_version", "guard_state", "result_state", "drive_stage", "guard_reason", "rescue_until",
                                       "rescue_hard_until", "rescue_started_at")} if is_owner_view else {}),
             "accel": accel_s,
@@ -2360,6 +2362,8 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
             hsum = p.get("host_summary")
             if not isinstance(hsum, Mapping):
                 hsum = pool_host_summary(pid, pstate=raw_ps, t=now, is_viewer_owner=is_own)
+            manual = hsum.get("manual_sessions", [])
+            _manual_capacity(conn, pid, grab, now, p["max_concurrent"], manual)
             waiting, waiting_total, queued_by_user, warm_cards, projection, pool_obs = _pool_schedule_preview(
                 conn, p, who, now, grab, ep_by_hid, obs_rates_by_accel, specs, snap_hosts)
             eff_targets = _pool_effective_targets(p, grab)
@@ -2439,6 +2443,7 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
                 "warm_cards_count": hsum["warm_cards_count"],
                 "warm_cards": warm_cards,
                 "manual_online": manual_online,
+                "manual_sessions": manual,
                 "adoptable_sessions_count": hsum["adoptable_sessions_count"],
                 "adoptable_sessions": hsum.get("adoptable_sessions") or [],
                 "grab_summary": hsum["grab_summary"],
@@ -2481,6 +2486,13 @@ def colab_pools_sig(user: str) -> tuple[Any, ...]:
     return (DB.colab_sig(), viewer_pools_sig(user), file_sig(lf) if lf is not None else None)
 
 
+def _manual_capacity(conn, pid, grab, now, limit, manual):
+    web = [s for s in manual if s["source"] == "web" and s["adoptable"]]
+    if web and (not conn or _occupied_pool_slots_in_conn(conn, pid, grab, now) >= effective_cap(limit, grab)):
+        for item in web:
+            item["adoptable"] = False
+
+
 def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None = None) -> dict[str, Any]:
     """返回 Colab 池供给侧与自动抢卡完整脱敏视图（仅池主与授权成员可见，不限成员人数；非成员 403）。"""
     ensure_migrated()
@@ -2507,19 +2519,9 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
             card.pop("slot_batch", None)
         if not is_own:
             _hide_other_jobs(cards, grab, _actor_name(who) or "", attempts, hide_others=not _can_view_all_jobs(pid, who))
+        manual = manual_sessions(pid, grab, pstat)
+        _manual_capacity(conn, pid, grab, now, row[3] if row else 0, manual)
     sessions = pstat.get("sessions") or []
-    adoptable = [
-        {
-            "name": str(s["name"]),
-            "accel": str(s.get("accel") or "CPU"),
-            "high_mem": bool(s.get("high_mem")),
-            "status": str(s.get("status") or "ACTIVE"),
-            "host_id": s.get("host_id"),
-            "instance_id": s.get("instance_id"),
-        }
-        for s in sessions
-        if isinstance(s, Mapping) and str(s.get("name") or "") not in ("", "?") and not is_pool_owned_session(s.get("name"), grab, pool_id=pid)
-    ]
     prov_on = bool(summary["provider_online"])
     frozen = bool(grab.get("lease_frozen"))
     active_tasks = [
@@ -2535,7 +2537,13 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
                      "last_valid_heartbeat_at", "last_reconciled_at", "recovery_gen", "control_gen", "colab_cli"))
     provider_view = {k: pstat.get(k) for k in keys}
     if is_own:
-        provider_view["sessions"] = [{k: s.get(k) for k in ("name", "status", "accel", "high_mem", "managed", "adopted")} for s in sessions]
+        if pstat.get("sessions_ok"):
+            provider_view["unnamed_session_count"] = unnamed_session_count(sessions, grab["warm_cards"])
+        provider_view["sessions"] = []
+        for s in sessions:
+            name = session_key(s, grab["warm_cards"])
+            provider_view["sessions"].append(dict(name=name, adopted=name in grab["adopted_sessions"],
+                                                   **{k: s.get(k) for k in ("status", "accel", "high_mem", "managed")}))
     return {
         **summary,
         **public,
@@ -2548,7 +2556,8 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         "accel_specs": COLAB_ACCEL_SPECS,
         "targets": targets,
         "warm_cards": list((grab.get("warm_cards") or {}).values()),
-        "adoptable_sessions": adoptable,
+        "manual_sessions": manual,
+        "adoptable_sessions": [s for s in manual if s["source"] == "cli"],
         "grab": {
             "rev": grab["rev"],
             "settings_rev": grab["settings_rev"],
