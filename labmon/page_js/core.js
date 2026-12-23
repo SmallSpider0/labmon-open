@@ -99,6 +99,65 @@ function disposePageListeners() {
 }
 const f1 = (x, d = 1) => x == null || isNaN(x) ? "—" : Number(x).toFixed(d);
 let NOW = D ? D.generated : 0;
+// 只读内部性能计数器（仅用于确定性测试验收，零对象分配开销）
+const PG_PERF_STATS = {
+  jobIndexBuilds: 0,
+  groupsBuilds: 0,
+  groupDoneSorts: 0,
+  histBuilds: 0,
+  depEdgeBuilds: 0,
+  evIndexBuilds: 0,
+  evGapScans: 0,
+  evGapVisits: 0,
+  secBuilds: Object.create(null),
+  secHits: Object.create(null),
+};
+const pgGetPerfStats = () => ({
+  ...PG_PERF_STATS,
+  secBuilds: {...PG_PERF_STATS.secBuilds},
+  secHits: {...PG_PERF_STATS.secHits},
+});
+const pgResetPerfStats = () => {
+  PG_PERF_STATS.jobIndexBuilds = 0;
+  PG_PERF_STATS.groupsBuilds = 0;
+  PG_PERF_STATS.groupDoneSorts = 0;
+  PG_PERF_STATS.histBuilds = 0;
+  PG_PERF_STATS.depEdgeBuilds = 0;
+  PG_PERF_STATS.evIndexBuilds = 0;
+  PG_PERF_STATS.evGapScans = 0;
+  PG_PERF_STATS.evGapVisits = 0;
+  PG_PERF_STATS.secBuilds = Object.create(null);
+  PG_PERF_STATS.secHits = Object.create(null);
+};
+let PG_DATA_VER = 0;
+let PG_DATA_STRUCT_KEY = "";
+function pgJobAnchor(j) {
+  return j ? `${j.id || ""}:${j.lane || ""}:${j.status || ""}:${j.start_ts || ""}:${j.end_ts || ""}` : "";
+}
+// O(1) 提取快照内容结构键（不含 generated / spans[-1][1]）：
+// 仅在服务端给出非空 content_rev 时返回有效键；滑窗裁剪导致 jobs 长度或首尾锚点变化时立即失配。
+function pgDataStructKey(d) {
+  const crev = d && typeof d.content_rev === "string" ? d.content_rev : "";
+  if (!crev) return "";
+  const rev = d.revisions || {};
+  const js = d.jobs || [], ls = d.lanes || [], gs = d.groups || [], hs = d.hosts || [];
+  const ats = d.attempts || [], ms = d.markers || [], als = d.alerts || [], sps = d.spans || [];
+  const lm = d.lite_meta || {};
+  const histVer = typeof TL_FULL_HIST !== "undefined" ? TL_FULL_HIST.ver : 0;
+  return [
+    d.id || "", crev,
+    rev.jobs || "", rev.summary || "", rev.timeline || "", rev.resources || "",
+    js.length, js.length ? pgJobAnchor(js[0]) : "", js.length > 1 ? pgJobAnchor(js[js.length - 1]) : "",
+    ls.length, gs.length, hs.length, ats.length, ms.length, als.length, sps.length,
+    lm.jobs_total ?? "", lm.jobs_included ?? "", lm.jobs_omitted ?? "", lm.timeline_since ?? "", lm.history_omitted ? 1 : 0,
+    d.no_work_since ?? "",
+    histVer,
+  ].join("\u0001");
+}
+const pgCanUseContentCache = (d = D) => {
+  if (!d || !d.content_rev) return false;
+  return !!PG_DATA_STRUCT_KEY && PG_DATA_STRUCT_KEY === pgDataStructKey(d);
+};
 const avg = a => { const v = (a || []).filter(x => x != null); return v.length ? v.reduce((s, x) => s + x, 0) / v.length : null; };
 const sum = a => (a || []).reduce((s, x) => s + (x || 0), 0);
 const ST = {done: ["member.page_st_done", "b-ok"], failed: ["member.page_st_failed", "b-bad"], running: ["member.page_st_running", "b-warn"], queued: ["member.page_st_queued", "b-mute"], unknown: ["member.page_st_unknown", "b-mute"]};
@@ -120,7 +179,12 @@ const laneState = l => ({
   managed: () => t("member.page_lane_managed") + (l.stuck ? t(isHorizonStuckReason(l.stuck) ? "member.page_lane_horizon_done" : "member.page_lane_stuck_done", {why: l.stuck}) : ""),
   gone: () => t("member.page_lane_gone"),
   done: () => t("member.page_lane_done")})[laneKind(l)]();
-let GROUPS = Object.fromEntries((D?.groups || []).map(g => [g.id, g]));
+let GROUPS = {};
+function rebuildGroups(d) {
+  PG_PERF_STATS.groupsBuilds += 1;
+  GROUPS = Object.fromEntries((d?.groups || []).map(g => [g.id, g]));
+}
+rebuildGroups(D);
 const gcolor = id => GROUPS[id]?.color || D.project_color || MEMBER_PALETTE[0];
 const badge = (t, c) => `<span class="badge ${c}">${esc(t)}</span>`;
 let JOBS_BY_LANE = new Map(), ATT_BY_LANE = new Map();
@@ -330,6 +394,7 @@ function realJobsOf(d = D) {
   return REAL_JOBS;
 }
 function indexJobs(d) {     // 任务与失败的尝试（collect._attempts）按车道索引，同步预聚合各计划项最晚结束时刻
+  PG_PERF_STATS.jobIndexBuilds += 1;
   const merged = tlJobsOf(d);
   JOBS_BY_LANE = byLane(merged); ATT_BY_LANE = byLane(d?.attempts); EPH_GRP = ephGroups(d);
   for (const [id, g] of EPH_GRP) {
@@ -344,12 +409,16 @@ function indexJobs(d) {     // 任务与失败的尝试（collect._attempts）�
   GROUP_FIN_D = d;
   GROUP_FIN_JOBS = merged;
   GROUP_FIN_LEN = merged.length;
+  if (d === D) {
+    PG_DATA_STRUCT_KEY = pgDataStructKey(d);
+    PG_DATA_VER += 1;
+  }
 }
 indexJobs(D);
 const jobsOf = lane => JOBS_BY_LANE.get(lane) || [];
 // 运行中、在车道之外的主机上跑的那一格（#100：清单搬走前那台放行的，在那台跑完，任务的 host 是那台）：时间线按格子实际在哪台分行（rowJobs），
 // 车道名后面标「在 X 上跑完」（jobLane）；主机不在本项目的主机表里的（那台已没有本项目的登记）只写 id
-const hostOf = id => D.hosts.find(h => h.id === id) || EPH_GRP.get(id)?.host || {id, label: id};     // 已关闭临时实例的规格组（#674）也认
+const hostOf = (id, dcArg = null) => (dcArg?.hostById ? dcArg.hostById.get(id) : D.hosts.find(h => h.id === id)) || EPH_GRP.get(id)?.host || {id, label: id};     // 已关闭临时实例的规格组（#674）也认
 // 时间线视图模式（#732）：仅项目存在共享清单时生效，持久化到项目级 LS（"lane" 按车道默认 / "host" 按物理主机展开）
 // Colab 临时实例随租约切换，物理主机只用于任务详情，两种模式都在逻辑池车道画任务。
 const splitByHost = l => l.shared && l.type !== "colab_pool";
@@ -358,8 +427,34 @@ const tlMode = () => D.lanes.some(splitByHost) && LS.get("tlmode", "lane") === "
 // 「按车道」（默认）：共享清单（#581、#671）画在伪主机那一行；「按主机」：共享清单已认领（带 x.host）归入实际执行物理机行，未认领留在伪主机待认领行；
 // 其余车道均按实际跑的那台（x.host，#99、#100），没有就是车道所在主机
 const onRow = (l, hid, x, mode = tlMode()) => l.shared && (mode !== "host" || !splitByHost(l)) ? hid === l.host : (x.host || l.host) === hid;
-const rowJobs = (l, hid, mode = tlMode()) => jobsOf(l.id).filter(j => onRow(l, hid, j, mode));
-const rowAtt = (l, hid, mode = tlMode()) => (ATT_BY_LANE.get(l.id) || []).filter(x => onRow(l, hid, x, mode));
+function laneRowBuckets(l, mode, dc) {
+  const key = `${l.id}\0${mode}`;
+  let b = dc.rowSplit.get(key);
+  if (b) return b;
+  const jobsByHost = new Map(), attByHost = new Map();
+  const usePoolHost = l.shared && (mode !== "host" || !splitByHost(l));
+  for (const j of JOBS_BY_LANE.get(l.id) || []) {
+    const h = usePoolHost ? l.host : (j.host || l.host);
+    let arr = jobsByHost.get(h);
+    if (!arr) jobsByHost.set(h, arr = []);
+    arr.push(j);
+  }
+  for (const x of ATT_BY_LANE.get(l.id) || []) {
+    const h = usePoolHost ? l.host : (x.host || l.host);
+    let arr = attByHost.get(h);
+    if (!arr) attByHost.set(h, arr = []);
+    arr.push(x);
+  }
+  b = {jobsByHost, attByHost};
+  dc.rowSplit.set(key, b);
+  return b;
+}
+const rowJobs = (l, hid, mode = tlMode(), dcArg = null) => dcArg?.rowSplit
+  ? (laneRowBuckets(l, mode, dcArg).jobsByHost.get(hid) || [])
+  : jobsOf(l.id).filter(j => onRow(l, hid, j, mode));
+const rowAtt = (l, hid, mode = tlMode(), dcArg = null) => dcArg?.rowSplit
+  ? (laneRowBuckets(l, mode, dcArg).attByHost.get(hid) || [])
+  : (ATT_BY_LANE.get(l.id) || []).filter(x => onRow(l, hid, x, mode));
 // 共享清单伪主机/车道的池 id 解析（唯一实现，#732、#875）：domain 返回 DOMAIN_ID，其余取 pool_id / shared / 去掉 pool: 前缀
 function sharedPoolId(poolHost, lane) {
   const id = poolHost?.id || lane?.host || "";
@@ -599,9 +694,11 @@ function resetResState(pid = "") {
   RES_STATE.cpu_hourly = null;
   etagClear("resources.json");
 }
+const resStateKey = () => [RES_STATE.loaded ? 1 : 0, RES_STATE.rev || "", RES_STATE.err || "", RES_STATE.history?.length || 0].join("\0");
 // 按 host 预建历史索引（#259）：初始化与 setData 时重建，消除重复全表扫描 D.history
 let HIST_MAP = new Map();
 function rebuildHist(d) {
+  PG_PERF_STATS.histBuilds += 1;
   HIST_MAP = new Map();
   for (const r of resHistory(d)) {
     if (r.ok === false) continue;

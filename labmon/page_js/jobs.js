@@ -54,6 +54,15 @@ function resetJobsNetState(pid = "") {
   JDET_NET.revRetries = 0;
   etagClear("jobs.json");
 }
+function jdetNetKey() {
+  if (!D?.lite || !LIVE) return "";
+  return [
+    JDET_NET.reqSeq, JDET_NET.loaded ? 1 : 0, JDET_NET.loading ? 1 : 0, JDET_NET.err || "",
+    JDET_NET.offset, JDET_NET.limit, JDET_NET.status, JDET_NET.lane, JDET_NET.group, JDET_NET.q,
+    JDET_NET.focusIdx ?? "", JDET_NET.focusHlKey, JDET_NET.focusNote, JDET_NET.jobsRev || "",
+    JDET_NET.total ?? "", JDET_NET.hasMore ? 1 : 0,
+  ].join("\0");
+}
 function jdetNeedsLoad() {
   if (!D?.lite || !LIVE) return false;
   const curRev = D.revisions?.jobs || "";
