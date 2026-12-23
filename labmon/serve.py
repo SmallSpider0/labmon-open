@@ -51,7 +51,9 @@
     POST /collect[?fresh]   立即重读一次各主机（project 或 deploy 作用域），返回全局快照；离上一轮不到 MIN_GAP 秒时不采，返回现有快照并带 "cached": true；
                             带 fresh（页面刚改了配置或状态）不受 MIN_GAP 限制，且等请求之后才开始的那一轮
     /p/<id>/                看板（id 是登记的项目 id）
-    /p/<id>/snapshot.json   快照，页面每 15 秒取一次、原地更新
+    /p/<id>/snapshot.json   默认完整快照，?lite=1 只读首屏
+    /p/<id>/jobs.json       任务明细分页与定位
+    /p/<id>/resources.json  资源采样与小时曲线
     /p/<id>/events.json     项目所用主机 30 天内的事件（时间线解释空档）与本项目的存储用量
     /records.json?view=&cat=&host=&who=&q=&days=&since=&before=&limit=&cats=&cats_only=   记录（overview.records）：新的在前，无 view/cat 时默认 view=key 过滤高频 wait 噪音，view=all 查全部原始记录，before 往前翻页；cats_only=1 仅返回 {"view", "cats", "views", "since"?}；否则返回 {"rows", "more", "view", "cats", "views"}
                                                        （带 cats 时 cats 是不分类、同样筛选下各分类的条数，记录页的选项卡用）
@@ -149,6 +151,7 @@ from . import renew as R
 from . import users as U
 from . import wait_hint, waits as WT
 from . import workerctl as W
+from .worker.pure import clean_dep_pairs
 from .worker import DOMAIN, queue_stop_path  # pyright: ignore[reportGeneralTypeIssues]  worker 门面按 _EXPORTS 动态导出
 from . import api as A
 from . import i18n
@@ -270,12 +273,12 @@ def _ver_cache_put(cache: OrderedDict[_K, tuple[tuple, _V]], key: _K, ver_sig: t
             cache.popitem(last=False)
 
 
-def _pack_response(raw: bytes, *, etag_base: str | None = None) -> _Packed:
-    """预计算强 ETag 与 gzip 压缩字节（#518/#530）：>= GZIP_MIN_BYTES 时仅常驻 gz（raw=None），小响应仅存 raw。"""
+def _pack_response(raw: bytes, *, etag_base: str | None = None, weak: bool = False) -> _Packed:
+    """预计算 ETag 与 gzip 字节。按分区条件读取时用弱标签，其他响应按字节区分编码。"""
     base = etag_base or hashlib.sha256(raw).hexdigest()[:16]
-    etag_raw = f'"{base}"'
+    etag_raw = f'W/"{base}"' if weak else f'"{base}"'
     if len(raw) >= GZIP_MIN_BYTES:
-        return None, gzip.compress(raw, compresslevel=5), etag_raw, f'"{base}-gzip"'
+        return None, gzip.compress(raw, compresslevel=5), etag_raw, etag_raw if weak else f'"{base}-gzip"'
     return raw, None, etag_raw, None
 
 
@@ -334,9 +337,10 @@ def _clear_disk_view_caches() -> None:
         _HTML_CACHE.clear()
 
 
-def _perm_sig(hf: Path | None = None, *, who: U.Ident | None = None, for_etag: bool = False) -> tuple:
+def _perm_sig(hf: Path | None = None, *, who: U.Ident | None = None, for_etag: bool = False, include_queue: bool = False) -> tuple:
     """所有影响身份、角色与主机/项目/共享盘可见边界的状态签名（唯一实现，#968）。"""
     hfile = hosts_file() if hf is None else hf
+    pools = CLP.viewer_pools_sig(who) if who is not None else ()
     return (
         file_sig(hfile),
         # 鉴权续期只改 seen/client_seen/滑动 until，不影响 perm_sig；ETag 只绑定查看者、角色与实际投影及配置。
@@ -344,7 +348,7 @@ def _perm_sig(hf: Path | None = None, *, who: U.Ident | None = None, for_etag: b
         file_sig(PJ._file()),
         PJ.registry_sig(),
         DK.owners_sig(),
-        CLP.viewer_pools_sig(who)[1:] if who is not None else (),
+        pools if include_queue else pools[1:],
     )
 
 
@@ -420,6 +424,11 @@ def _overview_packed(who: U.Ident, overview: Overview | None = None, *, need: _S
     return _overview_packed_with_ident(who, overview, need=need, admin=admin)[0]
 
 
+def _project_scope(viewer: U.Ident, pid: str) -> tuple:
+    """展示版本不包含凭据、全局队列代次或其他账号的变化。"""
+    return viewer.name, viewer.role, sorted(viewer.scopes), U.owner_of(pid), CLP.viewer_pools_sig(viewer)[1:]
+
+
 def _project_projection(snap: dict, viewer: U.Ident, pid: str) -> dict:
     """在线项目页与 JSON 共用的查看者视图，基础快照只读。"""
     view = CLP.filter_project_snapshot_for_viewer(snap, viewer)
@@ -427,23 +436,106 @@ def _project_projection(snap: dict, viewer: U.Ident, pid: str) -> dict:
         view["alerts"] = [C.localize_alert(a, viewer.lang) if isinstance(a, dict) else a for a in view["alerts"]]
     view.pop("announcements_all", None)
     view.update(AN.announcements_view(viewer, _now()))
-    # 不把凭据、全局队列代次、其他账号的变化或未生效的公告签名混入展示版本。
-    scope = (viewer.name, viewer.role, sorted(viewer.scopes), U.owner_of(pid), CLP.viewer_pools_sig(viewer)[1:])
-    C.project_revisions(view, base=snap, scope=scope)
+    C.project_revisions(view, base=snap, scope=_project_scope(viewer, pid))
     return view
 
 
-def _proj_snap_entry(proj: "Project", viewer: U.Ident) -> tuple[U.Ident, _Packed | None, str | None]:
+def project_lite_projection(view: dict, *, window_s: int = 48 * 3600) -> dict:
+    """只裁剪已授权的完整视图。窗口锚定采集时间，版本与完整视图一致。"""
+    jobs = view.get("jobs") or []
+    since = (view.get("generated") or 0) - window_s
+    lanes = {lane["id"]: dict(total=0, done=0, active=0) for lane in view.get("lanes") or [] if "id" in lane}
+    by_group: dict[str, list[dict]] = {}
+    deps: set[str] = set()
+    included = []
+    for j in jobs:
+        done = j.get("status") == "done"
+        if (lane := j.get("lane")) is not None:
+            if lane not in lanes:
+                lanes[lane] = dict(total=0, done=0, active=0)
+            lanes[lane]["total"] += 1
+            lanes[lane]["done" if done else "active"] += 1
+        if (gid := j.get("group")) is not None:
+            by_group.setdefault(gid, []).append(j)
+        keep = not done or any(j.get(k) is not None and j[k] >= since for k in ("start_ts", "end_ts", "log_mtime"))
+        included.append(keep)
+        if keep:
+            for key in ("deps", "wait"):
+                deps.update(name for p, name in clean_dep_pairs(j.get(key)) if p == view.get("id"))
+
+    groups = []
+    for g in view.get("groups") or []:
+        members = by_group.get(g["id"], [])
+        # 与 page.js 的 buildGroupFinMap 一致，取所有正结束时间中的最大值。
+        fin = max((j.get("end_ts") or 0 for j in members), default=0)
+        groups.append({**g, **C.project_job_counts(members), "fin_ts": max(0, fin)})
+    kept = []
+    for j, keep in zip(jobs, included):
+        if keep:
+            kept.append(j)
+        elif j.get("id") in deps:
+            ref = {k: j[k] for k in ("id", "lane", "host", "group", "hold", "status", "start_ts", "end_ts") if k in j}
+            kept.append(dict(ref, dep_ref=True))
+    curves = ("history", "util_hourly", "cpu_hourly")
+    meta = dict(window_s=window_s, timeline_since=since, jobs_total=len(jobs), jobs_included=len(kept),
+                jobs_omitted=len(jobs) - len(kept), history_omitted=any(view.get(k) for k in curves),
+                lane_job_counts=lanes, kpi_jobs=C.project_job_counts([j for j in jobs if not j.get("hold")]))
+    lite = {k: v for k, v in view.items() if k not in curves}
+    lite.update(jobs=kept, groups=groups, lite=True, lite_meta=meta)
+    return lite
+
+
+def _project_jobs(view: dict, query: dict) -> dict:
+    """先筛选再定位。定位与分页共用明细表顺序，等序项沿用快照次序。"""
+    lane, group, status = query.get("lane"), query.get("group"), query.get("status")
+    term = query.get("q", "").casefold()
+    offset, limit = query["offset"], query["limit"]
+    rows = []
+    for j in view["jobs"]:
+        if (lane and j.get("lane") != lane) or (group and j.get("group") != group):
+            continue
+        if status == "active":
+            if j.get("status") == "done":
+                continue
+        elif status and status != "all" and j.get("status") != status:
+            continue
+        if term and not any(term in str(j.get(k) or "").casefold() for k in
+                            ("id", "cmd", "command", "reason", "fail_reason", "last_line", "artifact_dir")):
+            continue
+        rows.append(j)
+    order = {"running": 0, "failed": 1, "queued": 2, "done": 4}
+    rows.sort(key=lambda j: (order.get(j.get("status"), 3), -(j.get("end_ts") or 0) if j.get("status") == "done" else 0))
+    index = None
+    if "focus_id" in query:
+        focus = query["focus_lane"], query["focus_id"]
+        index = next((i for i, j in enumerate(rows) if (j.get("lane"), j.get("id")) == focus), None)
+        if index is not None:
+            offset = index // limit * limit
+    rev = view["revisions"]["jobs"]
+    return dict(jobs_rev=rev, total=len(rows), offset=offset, limit=limit, has_more=offset + limit < len(rows),
+                items=rows[offset:offset + limit], focus_index=index, rev_mismatch="rev" in query and query["rev"] != rev)
+
+
+def _project_resources(view: dict) -> dict:
+    """曲线只附主机标识与显示名，瞬时读数仍从首屏读取。"""
+    hosts = [{k: h[k] for k in ("id", "label") if k in h} for h in view.get("hosts") or []]
+    return dict(resources_rev=view["revisions"]["resources"], hosts=hosts, history=view.get("history") or [],
+                history_step=view.get("history_step"), util_hourly=view.get("util_hourly") or {}, cpu_hourly=view.get("cpu_hourly") or {})
+
+
+def _proj_snap_entry(proj: "Project", viewer: U.Ident, *, kind: str = "snapshot.json",
+                     query: dict | None = None) -> tuple[U.Ident, _Packed | None, str | None]:
     """按当前项目归属、权限、池、公告和语言复核，返回最新身份及同一投影的响应和标题。"""
     path = proj.out / "snapshot.json"
 
     def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
-        key, vis = _vis_cache_parts(u)
         U.need_project(u, proj.id)
         sig = file_sig(path)
         if sig is None:
             return None
-        return (key, str(path), u.lang), (sig, vis, u.scopes, DB.colab_queue_sig(), AN.cache_sig())
+        # 只有事件接口依赖总览占用。分页条件放入版本，同一查看者翻页只覆盖上一页。
+        key = (str(path), u.name, u.role, u.lang, kind)
+        return key, (sig, _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u), query)
 
     def _build(u: U.Ident) -> tuple[_Packed, str | None] | None:
         snap = proj.snapshot()
@@ -454,8 +546,21 @@ def _proj_snap_entry(proj: "Project", viewer: U.Ident) -> tuple[U.Ident, _Packed
         except ValueError:
             # 已解析但无法投影的快照同样不可用，绝不将基础数据打包下发。
             return None
-        raw = json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        return _pack_response(raw), view.get("title") or None
+        payload = view
+        tag = None
+        if kind == "lite":
+            payload = project_lite_projection(view)
+        elif kind in ("jobs.json", "resources.json"):
+            payload = dict(id=proj.id, generated=view.get("generated"), content_rev=view["content_rev"])
+            if kind == "jobs.json":
+                assert query is not None
+                payload.update(_project_jobs(view, query))
+            else:
+                payload.update(_project_resources(view))
+                # 资源条件请求只验证曲线，心跳及其他分区的变化不触发重传。
+                tag = PJ.ver_of(repr((proj.id, _project_scope(u, proj.id), payload["resources_rev"])))
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return _pack_response(raw, etag_base=tag, weak=tag is not None), view.get("title") or None
 
     result, fresh = _ver_cache_load(_PROJ_SNAP_CACHE, _PROJ_SNAP_CACHE_MAX, viewer, _parts, _build, need="read")
     return (fresh, *result) if result is not None else (fresh, None, None)
@@ -1644,13 +1749,13 @@ def _gunzip_limited(raw: bytes, limit: int) -> bytes:
     return bytes(out)
 
 
-def _queue_page(qs: dict[str, list[str]], default: int, maximum: int, *, clamp: bool = False) -> tuple[int, int]:
-    """两种池共用分页解析。常规池沿用低于下限时报错的契约。"""
+def _queue_page(qs: dict[str, list[str]], default: int, maximum: int, *, clamp: bool = False, strict: bool = False) -> tuple[int, int]:
+    """项目明细严格校验，两个池沿用原来的上下限处理。"""
     def number(name: str, fallback: int, minimum: int) -> int:
         values = qs.get(name)
         if values is None:
             return fallback
-        if len(values) != 1:
+        if len(values) != 1 or (strict and not re.fullmatch(r"[0-9]+", values[0])):
             raise ValueError(f"{name} 参数不合法")
         if not values[0].strip():
             return fallback
@@ -1662,7 +1767,25 @@ def _queue_page(qs: dict[str, list[str]], default: int, maximum: int, *, clamp: 
             raise ValueError(f"{name} 不能小于 {minimum}")
         return max(value, minimum)
 
-    return number("offset", 0, 0), min(number("limit", default, 1), maximum)
+    offset, limit = number("offset", 0, 0), number("limit", default, 1)
+    if strict and limit > maximum:
+        raise ValueError(f"limit 不能大于 {maximum}")
+    return offset, min(limit, maximum)
+
+
+def _project_jobs_query(qs: dict[str, list[str]]) -> dict:
+    offset, limit = _queue_page(qs, 12, 200, strict=True)
+    query: dict = {"offset": offset, "limit": limit}
+    for name in ("lane", "group", "status", "q", "focus_lane", "focus_id", "rev"):
+        if name in qs:
+            if len(qs[name]) != 1:
+                raise ValueError(f"{name} 参数不合法")
+            query[name] = qs[name][0]
+    if query.get("status") and query["status"] not in (*C.PROJECT_JOB_STATES, "active", "all"):
+        raise ValueError("status 参数不合法")
+    if ("focus_lane" in query or "focus_id" in query) and not (query.get("focus_lane") and query.get("focus_id")):
+        raise ValueError("focus_lane 和 focus_id 须同时提供")
+    return query
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -3711,15 +3834,22 @@ class Handler(BaseHTTPRequestHandler):
             return self._redirect(path.rsplit("/", 1)[-1] + "/")        # /p/<id> → <id>/：相对地址，反代加了前缀也对（#165）
         if rest == "events.json":
             return self._get_project_events(who, proj)
-        if rest not in ("", "index.html", "snapshot.json"):
+        if rest not in ("", "index.html", "snapshot.json", "jobs.json", "resources.json"):
             return self._send(404, "not found", "text/plain; charset=utf-8")
+        if rest.endswith(".json"):
+            qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            kind = "lite" if rest == "snapshot.json" and qs.get("lite") == ["1"] else rest
+            try:
+                query = _project_jobs_query(qs) if kind == "jobs.json" else None
+            except ValueError as x:
+                return self._json(400, {"error": str(x)})
+            _, packed, _ = _proj_snap_entry(proj, who, kind=kind, query=query)
+            if packed is None:
+                return self._send(503, "{}", "application/json")
+            return self._send_packed(packed, "application/json", cache="private, no-cache")
         who, packed, snap_title = _proj_snap_entry(proj, viewer=who)
         if packed is None:
-            if rest == "snapshot.json":
-                return self._send(503, "{}", "application/json")
             return self._waiting_page(who)
-        if rest == "snapshot.json":
-            return self._send_packed(packed, "application/json", cache="private, no-cache")
         title = snap_title or proj.cfg.get("title") or proj.id
         me_json, me_sig = self._me_packed(who)
         shell_sig = C.asset_sig()
@@ -6123,6 +6253,8 @@ ROUTES = [
     _R("GET", r"/records\.json", "read", handler="_get_records_json"),         # 记录流：普通用户只看到自己的（users.visible）
     _R("GET", r"/collect/status\.json", ("project", "deploy"), admin=True, handler="_get_collect_status"),
     _R("GET", r"/p/[^/]+/collect/status\.json", "project", own="path", handler="_get_collect_status"),
+    _R("GET", r"/p/[^/]+/jobs\.json", "read", own="path", handler="_get_project_page"),
+    _R("GET", r"/p/[^/]+/resources\.json", "read", own="path", handler="_get_project_page"),
     _R("GET", r"/p/.*", "read", own="path", handler="_get_project_page"),                           # 项目页：普通用户只看自己的项目（#167）
     _R("GET", r"/fleet/op\.json", "read", admin=True, handler="_get_fleet_op"),   # 平台操作进度只给管理员
     _R("GET", r"/fleet/recover\.json", "admin", admin=True, ops=True, handler="_get_fleet_recover"),

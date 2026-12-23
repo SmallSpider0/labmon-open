@@ -189,13 +189,22 @@ def _active(row: dict, now: float) -> bool:
     return row["starts_at"] <= now and (row["ends_at"] is None or now < row["ends_at"])
 
 
-def cache_sig() -> tuple:
-    """快照和配置签名之外，跨过生效或到期边界也要重建页面。"""
+def _targets(who: users.Ident, snap: dict, rows: list[dict], now: float) -> dict:
+    scoped = any(r["scope"] != "all" and _active(r, now) for r in rows)
+    return users.announcement_scope(who, snap) if snap.get("target_pause") or scoped else {}
+
+
+def cache_sig(who: users.Ident | None = None) -> tuple:
+    """总览另有文件签名。项目只跟随可见公告、暂停目标及期限，不能漏掉同一目标的续期。"""
     now = util.now()
     sig = state.file_sig(_path())
-    active = tuple(r["id"] for r in _manual() if _active(r, now)) if sig else ()
-    pauses = state.snapshot().get("target_pause") or {}
-    return sig, active, maint.active(now), tuple(k for k, r in pauses.items() if _paused(r, now))
+    rows = _manual() if sig else []
+    snap = state.snapshot()
+    view = _targets(who, snap, rows, now) if who else snap
+    active = tuple(r for r in rows if _active(r, now) and (not who or _visible(r["scope"], who, view)))
+    pauses = view.get("target_pause") or {}
+    return (sig if not who or who.role == "admin" else None, active, maint.active(now),
+            tuple((k, r.get("until")) for k, r in pauses.items() if _paused(r, now)))
 
 
 def _paused(rule: dict, now: float) -> bool:
@@ -213,8 +222,7 @@ def announcements_view(who: users.Ident, now: float, *, overview_data: dict | No
     view = overview_data
     if view is None or (who.role != "admin" and "access" not in view):
         snap = state.snapshot() if view is None else view
-        scoped = any(r["scope"] != "all" and _active(r, now) for r in rows)
-        view = users.announcement_scope(who, snap) if snap.get("target_pause") or scoped else {}
+        view = _targets(who, snap, rows, now)
     active = []
     admin = who.role == "admin"
     for row in rows:

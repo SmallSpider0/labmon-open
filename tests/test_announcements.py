@@ -220,6 +220,10 @@ class AnnouncementsTest(SmallTest):
 
         self.assertEqual(page(self.who)["announcements"][0]["source"], "target_pause")
         self.assertNotIn("announcements_all", page(self.who))
+        # 仅总览更新，同一暂停目标改了截止时间也要刷新项目横幅。
+        snap["target_pause"]["solo"]["until"] = self.now + 200
+        state.save_json(state.state_dir() / "snapshot.json", snap)
+        self.assertEqual(page(self.who)["announcements"][0]["ends_at"], self.now + 200)
         self.assertEqual(len(page(users.check(self.admin, "admin"))["announcements_all"]), 1)
         self.clock.advance(300)
         self.assertEqual([r["body"] for r in page(self.who)["announcements"]], ["维护预告"])

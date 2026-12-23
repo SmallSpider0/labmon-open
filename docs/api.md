@@ -471,7 +471,32 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 
 `GET /p/<id>/`、`/p/<id>/index.html` 与 `/p/<id>/snapshot.json` 共用当前查看者的完整项目视图。项目主人和管理员可读，无主项目限管理员。Colab 池详情按实时成员资格裁剪，管理员也受此限制。快照缺失或无法解析时返回 503，页面只带当前账号信息和自动刷新提示，JSON 返回 `{}`。在线请求不读取离线 `out/index.html`，`labmon render` 仍可生成供 `file://` 打开的单文件。
 
-`generated` 仍随采集更新。新增 `content_rev` 和 [`revisions` 分区版本](schema.md#项目内容版本)，只在同一项目和查看者下比较。权限、池成员或可见公告变化时，即使尚未再次采集，在线 `content_rev` 也会更新。HTTP 条件请求仍用完整响应的 ETag。
+`generated` 随采集更新。`content_rev` 和 [`revisions` 分区版本](schema.md#项目内容版本)只在同一项目和查看者下比较。权限、池成员或可见公告变化时，即使尚未再次采集，在线 `content_rev` 也会更新。下面三个 GET 同样要求 `read` 和项目查看权，先按当前权限投影。未登录返回 401，无权返回 403。均支持 `Cache-Control: private, no-cache` 与 `If-None-Match`，命中返回 304。
+
+#### 首屏与任务明细
+
+`/p/<id>/snapshot.json?lite=1` 返回 [48 小时首屏视图](schema.md#在线项目首屏)。完整快照、首屏和任务明细各自按响应字节生成强 ETag。按地址和查询参数分别保存响应。即使 `content_rev` 不变，采集时间推进也可能让任务移出窗口。收到 200 时同步更新 `generated`、`jobs` 和 `lite_meta`。
+
+`/p/<id>/jobs.json` 查询全部可见任务，包括首屏省略的历史行。参数均可省略，筛选条件取交集。
+
+| 参数 | 规则 |
+|---|---|
+| `lane`、`group` | 精确匹配车道和计划项 ID |
+| `status` | 默认 `all`，支持 `running`、`failed`、`queued`、`unknown`、`done`。非 `done` 可合查为 `active` |
+| `q` | 在 `id`、`cmd`、`command`、`reason`、`fail_reason`、`last_line`、`artifact_dir` 任一字段中查找子串，忽略大小写 |
+| `offset`、`limit` | 十进制非负整数，从 0 起，默认分别为 0 和 12。`limit` 取 1–200。偏移越界返回空页 |
+| `focus_lane`、`focus_id` | 成对提供非空值，按车道与任务 ID 联合定位。命中时返回目标所在整页，覆盖传入的偏移 |
+| `rev` | 上一页的 `jobs_rev` 或首屏的 `revisions.jobs` |
+
+重复参数、非法状态、无效分页或定位参数返回 400。返回 `{id, jobs_rev, content_rev, generated, total, offset, limit, has_more, items, focus_index, rev_mismatch}`。`total` 是筛选后条数。`items` 依次列出运行、失败、排队、其他未完成、完成任务，完成按 `end_ts` 降序，同序保留快照顺序。`focus_index` 是筛选排序后从 0 起的全局位置，未定位或未命中为 `null`，页内位置为 `focus_index - offset`。
+
+提供的 `rev` 与当前任务版本不同时，仍返回最新页并标记 `rev_mismatch: true`。丢弃旧页，按最新版本从头加载或重新定位。未提供或相同时为 `false`。
+
+#### 资源曲线
+
+`/p/<id>/resources.json` 返回 `{id, resources_rev, content_rev, generated, history, history_step, util_hourly, cpu_hourly, hosts}`。`resources_rev` 等于 `revisions.resources`。曲线与完整视图同口径，缺省时 `history` 为 `[]`，两个小时序列为 `{}`，`history_step` 为 `null`。`hosts` 是只带 `id` 和可选 `label` 的数组。
+
+弱 ETag 仅校验本项目资源分区和查看者权限范围。心跳、任务或公告变动时仍可返回 304。此时复用曲线，采集时间、总版本和主机信息以最新首屏为准。
 
 ## GPU 用量字段
 
