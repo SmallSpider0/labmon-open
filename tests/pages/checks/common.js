@@ -506,7 +506,7 @@ module.exports = function register(ctx) {
     await run(P, "poll()");
     ok(run(P, "REDRAWS") === 1 && run(P, 'ETAGS["snapshot.json"]') === '"pg-v1"', "项目页首次 200 应记录 ETag 并重画");
     await run(P, "poll()");
-    ok(run(P, "REDRAWS") === 1 && run(P, 'CALLS.at(-1)[1]') === '"pg-v1"', "项目页 304 应带 If-None-Match 并跳过重画");
+    ok(run(P, "REDRAWS") === 1 && run(P, "CALLS.filter(c => c[0].startsWith('snapshot.json')).at(-1)[1]") === '"pg-v1"', "项目页 304 应带 If-None-Match 并跳过重画");
     run(P, `
       IVS = new Map(); NID = 0; CALLS = [];
       setInterval = (fn, ms) => { const id = ++NID; IVS.set(id, {fn, ms}); return id; };
@@ -518,7 +518,7 @@ module.exports = function register(ctx) {
     run(P, "document.hidden = false");
     fire(P, "visibilitychange", P.document);
     await new Promise(r => setImmediate(r));
-    ok(run(P, "CALLS.length") >= 1 && run(P, "CALLS[0][0]") === "snapshot.json" && run(P, "CALLS[0][1]") === '"pg-v1"',
+    ok(run(P, "CALLS.length") >= 1 && run(P, "CALLS[0][0]") === "snapshot.json?lite=1" && run(P, "CALLS[0][1]") === '"pg-v1"',
       "项目页切回前台应立即带 If-None-Match 补拉：" + run(P, "JSON.stringify(CALLS)"));
     ok(run(P, "IVS.size") === 1, "项目页切回前台应恢复轮询");
     run(P, "document.hidden = true");
@@ -1364,7 +1364,7 @@ function registerProjectFramePolling(ctx) {
     ok(run(P, "CALLS.length") === 0, "隐藏态直接调 poll() 不应发请求");
     run(P, "lastPollOk = Date.now() - 20000; window.setActive(true)");
     await new Promise(r => setImmediate(r));
-    ok(run(P, "IVS.size") === 1 && run(P, "CALLS.includes('snapshot.json')") && run(P, "REDRAWS >= 1"),
+    ok(run(P, "IVS.size") === 1 && run(P, "CALLS.includes('snapshot.json?lite=1')") && run(P, "REDRAWS >= 1"),
       "切回可见且超 15s 应立即补拉并完成 redraw（不死等挂起的 events.json）");
     // collectNow 拿到新快照后立即解除 BUSY，不死等 events.json
     await run(P, "collectNow()");
@@ -1381,7 +1381,7 @@ function checkAsyncCollect(ctx, NETTIMERS) {
   });
   const pending = {accepted: true, state: "collecting", target_run: 3, done_run: 2, generation: "abc"};
   ta("collect", "两页共用目标轮次、防连点、完成即刷新；离线页面不发请求", async () => {
-    for (const [src, snap, key] of [[ovSrc, OV, "overview.json"], [pgSrc, PJ, "snapshot.json"]]) {
+    for (const [src, snap, key, pollUrl] of [[ovSrc, OV, "overview.json", "overview.json"], [pgSrc, PJ, "snapshot.json", "snapshot.json?lite=1"]]) {
       const c = mkCtx(src, snap);
       run(c, `${NETTIMERS} SF = []; fetch = async u => {
         SF.push(u);
@@ -1404,7 +1404,7 @@ function checkAsyncCollect(ctx, NETTIMERS) {
       }
       await run(c, "TASK");
       ok(run(c, "!OFFLINE && !BUSY"), "完成后未恢复按钮");
-      ok(run(c, 'SF[1] === "collect/status.json?target_run=3&generation=abc"') && c.SF[2] === key, "请求顺序错误：" + c.SF);
+      ok(run(c, 'SF[1] === "collect/status.json?target_run=3&generation=abc"') && c.SF[2] === pollUrl, "请求顺序错误：" + c.SF);
       const f = mkCtx(src, snap, {protocol: "file:"});
       await run(f, "SF = []; fetch = u => SF.push(u); collectNow()");
       ok(run(f, "!BUSY && !SF.length"), "离线页面仍触发采集");
@@ -1465,7 +1465,7 @@ function checkAsyncCollect(ctx, NETTIMERS) {
       NEXT = []; UPDATED = false; drawTimeline = () => { if (EV === NEXT) UPDATED = true; }; HEADERS = [];
       fetch = async (u, o) => {
         if (u.startsWith("collect")) return {ok:true, status:202, json:async () => ({state:"done"})};
-        if (u === "snapshot.json") return {status:304};
+        if (u.startsWith("snapshot.json")) return {status:304};
         HEADERS.push(o.headers?.["If-None-Match"]);
         return {ok:true, status:200, json:async () => NEXT};
       };`);

@@ -104,7 +104,9 @@ class ProjectRevisionsTest(SmallTest):
         self.assertEqual(later["jobs"], [])
         self.assertEqual(self.read(self.owner, "jobs.json")["items"], snap["jobs"])
         self.assertEqual(self.read(self.owner)["jobs"], snap["jobs"])
-        self.assertIn(b'"id":"edge"', self.request(self.owner, "")[2])
+        shell = self.request(self.owner, "")[2]
+        self.assertIn(b'"lite":true', shell)
+        self.assertNotIn(b'"id":"edge"', shell)
 
     def test_query_jobs_and_focus(self):
         jobs = [dict(id="same", lane="a", status="running", group="g"),
@@ -382,6 +384,36 @@ class ProjectRevisionsTest(SmallTest):
         self.assertEqual(code, 200)
         self.assertIn(b'"role": "user"', page)
         self.assertNotIn(b"announcements_all", page)
+
+    def test_online_shell_uses_lite_projection_while_offline_keeps_full(self):
+        for make, count, old_id in (
+            (snapshots.project_scale, 1942, None),
+            (snapshots.project_legacy_done, 5000, None),
+        ):
+            with self.subTest(count=count):
+                snap = dict(make(), id="demo")
+                old_done = next(j["id"] for j in snap["jobs"] if j["status"] == "done" and j["end_ts"] < snap["generated"] - 48 * 3600)
+                old_id = old_id or old_done
+                collect.project_revisions(snap)
+                state.save_json(self.path, snap)
+                collect.write_page("page.html", snap, self.proj.out / "index.html", title=snap.get("title") or "demo")
+                offline_html = (self.proj.out / "index.html").read_text(encoding="utf-8")
+                self.assertNotIn('"lite":true', offline_html)
+                self.assertIn(old_id, offline_html)
+                self.assertIn('"history":', offline_html)
+                self.assertRegex(offline_html, r'"history"\s*:\s*\[\s*\{')
+                code, headers, shell_bytes = self.request(self.owner, "")
+                self.assertEqual(code, 200)
+                shell = shell_bytes.decode("utf-8")
+                self.assertIn('"lite":true', shell)
+                self.assertNotIn(f'"{old_id}"', shell)
+                self.assertNotIn('"history":[{', shell)
+                self.assertNotIn('"util_hourly":{"', shell)
+                self.assertEqual(self.request(self.owner, "", etag=headers["ETag"])[0], 304)
+                lite_bytes = self.request(self.owner, "snapshot.json?lite=1")[2]
+                self.assertIn(lite_bytes.decode("utf-8").replace("<", r"\u003c"), shell)
+                full_bytes = self.request(self.owner, "snapshot.json")[2]
+                self.assertLess(len(lite_bytes) * 2, len(full_bytes))
 
     def test_announcement_starts_during_build(self):
         state.save_json(self.path, dict(id="demo", generated=10))

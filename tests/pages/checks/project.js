@@ -3218,6 +3218,655 @@ function registerProjectStateAtomicity1664(ctx) {
   });
 }
 
+function registerProjectLiteP1B2(ctx) {
+  const {t, ta, ok, has, clone, J, mkCtx, pgSrc, EVN, NOW, run, fire, el, app, clean} = ctx;
+  const mkResp = (status, body, etag = "") => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: {get: k => String(k).toLowerCase() === "etag" ? etag : null},
+    json: async () => { if (status === 304) throw new Error("304 不应调用 json()"); return body; },
+  });
+  const mkLiteCtx = (snap, opts = {}) => {
+    const C = mkCtx(pgSrc, snap, {filename: "page.js", ...opts});
+    C.EV0 = EVN;
+    run(C, "EV = EV0;");
+    return C;
+  };
+
+  t("project", "#1681 lite 首屏 KPI 精确采用 kpi_jobs，100 组已完成按 fin_ts 全量排序且 dep_ref 不污染明细与告警", () => {
+    for (const [file, expTotal, expGroups] of [["project_scale_lite.json", 1942, null], ["project_legacy_done_lite.json", 5000, 100]]) {
+      const snap = J(file);
+      ok(snap.lite === true && snap.lite_meta.jobs_total === expTotal, `${file} 应为真实 lite 投影`);
+      const C = mkLiteCtx(snap);
+      run(C, `window.__finBuilds = 0; const _origB = buildGroupFinMap; buildGroupFinMap = js => { window.__finBuilds++; return _origB(js); }; render();`);
+      const h = app(C);
+      clean(h, file + " 首屏渲染");
+      const km = snap.lite_meta.kpi_jobs;
+      has(h, `${km.done}<small> / ${km.total} `, `${file} KPI 应精确等于 kpi_jobs`);
+      has(h, `任务明细（${snap.lite_meta.jobs_total}）`, `${file} 折叠明细标题应显示精确 jobs_total`);
+      ok(run(C, "window.__finBuilds") === 0, `${file} 有 fin_ts 时不应再扫描 D.jobs 计算组结束时间`);
+      if (expGroups) {
+        const doneN = run(C, "groupsDoneList().done.length");
+        ok(doneN === expGroups, `${file} 已完成计划项应完整保留 ${expGroups} 组，实际 ${doneN}`);
+        ok(snap.lite_meta.jobs_omitted > 4000 && snap.jobs.every(j => j.status !== "done" || j.end_ts >= snap.generated - 48 * 3600),
+          "legacy_done lite 应裁剪全部 48h 窗外老完成任务");
+      }
+      // 校验 lane_job_counts 优先于 l.done / l.total
+      const lid = snap.lanes[0].id;
+      const custom = clone(snap);
+      custom.lite_meta.lane_job_counts[lid] = {total: 777, done: 555, active: 222};
+      custom.lanes[0].total = 1;
+      custom.lanes[0].done = 0;
+      const C2 = mkLiteCtx(custom);
+      run(C2, "render();");
+      has(run(C2, "KPI_MAP.jobs.body"), "555 / 777", "KPI 抽屉车道计数应优先使用 lane_job_counts");
+    }
+
+    // dep_ref 隔离：不进明细/运行/KPI/日志按钮，但 deadDepJobs 仍识别其存在（不误报 missing）
+    const base = clone(J("project_scale_lite.json"));
+    const laneId = base.lanes[0].id;
+    base.jobs = [
+      {id: "old_dep", lane: laneId, host: base.hosts[0].id, group: base.groups[0].id, hold: false, status: "done", start_ts: NOW - 300000, end_ts: NOW - 290000, dep_ref: true},
+      {id: "waiter", lane: laneId, host: base.hosts[0].id, group: base.groups[0].id, hold: false, status: "queued", deps: [[base.id, "old_dep"]], wait: [[base.id, "old_dep"]]},
+    ];
+    base.lanes[0].bad = {waiter: "missing"};
+    base.lanes[0].head = "waiter";
+    base.alerts = [{key: "failed:old_dep", to: "user", msg: "old_dep"}];
+    const C = mkLiteCtx(base);
+    run(C, "render();");
+    ok(run(C, 'jobsOf(D.lanes[0].id).every(j => !j.dep_ref && j.id === "waiter")'), "JOBS_BY_LANE 应排除 dep_ref");
+    ok(run(C, 'deadDepJobs(D.lanes[0], "missing").length === 0'), "deadDepJobs 应能看到 D.jobs 中的 dep_ref 而不误报 missing");
+    ok(run(C, "pageAlertLogTailBtn(D.alerts[0])") === "", "dep_ref 不得挂接日志按钮");
+    const offlineRef = mkCtx(pgSrc, {...base, lite: false, lite_meta: undefined}, {protocol: "file:", filename: "page.js"});
+    ok(!run(offlineRef, 'jobDetailsBody("all", "", "")').includes('id="job-old_dep"'), "离线明细表亦不得混入 dep_ref");
+  });
+
+  ta("project", "#1681 jobs.json 分页、筛选（含 unknown）、跨车道同名定位、rev_mismatch 恢复、乱序与跨项目拦截及静默刷新", async () => {
+    const snap = clone(J("project_scale_lite.json"));
+    snap.revisions = {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"};
+    snap.content_rev = "c1";
+    const mkLane = i => ({id: `lane-${i}`, label: `车道-${i}`, host: snap.hosts[0].id, total: 10, done: 5, unfinished: 5, alive: true, managed: true});
+    snap.lanes = [mkLane(1), mkLane(2)];
+    const allJobs = [];
+    for (let i = 0; i < 25; i++) {
+      allJobs.push({
+        id: i === 20 ? "dup-job" : `job-${i}`,
+        lane: i % 2 === 0 ? "lane-1" : "lane-2",
+        host: snap.hosts[0].id,
+        group: snap.groups[i % snap.groups.length].id,
+        status: i === 1 ? "unknown" : i < 3 ? "running" : i < 15 ? "queued" : "done",
+        hold: false,
+        end_ts: NOW - (30 - i) * 60,
+        last_line: i === 19 ? "needle-out" : "",
+      });
+    }
+    // 另一条车道也有同名 dup-job
+    allJobs.push({id: "dup-job", lane: "lane-2", host: snap.hosts[0].id, group: snap.groups[0].id, status: "done", hold: false, end_ts: NOW - 5000});
+    snap.jobs = allJobs.filter(j => j.status !== "done");
+    snap.lite_meta.jobs_total = allJobs.length;
+    snap.lite_meta.jobs_included = snap.jobs.length;
+    snap.lite_meta.jobs_omitted = allJobs.length - snap.jobs.length;
+
+    const reqs = [];
+    const pending = [];
+    let forceMismatchOnce = false;
+    let curJobsRev = "j1";
+    let wrongProjOnce = false;
+    let shrinkTotal = false;
+
+    const serveJobs = (u) => {
+      const qs = new URLSearchParams(u.split("?")[1] || "");
+      const lane = qs.get("lane") || "", group = qs.get("group") || "", status = qs.get("status") || "all";
+      const q = (qs.get("q") || "").toLowerCase();
+      let off = Number(qs.get("offset") || 0), lim = Number(qs.get("limit") || 12);
+      const fl = qs.get("focus_lane"), fid = qs.get("focus_id");
+      const reqRev = qs.get("rev");
+      const list = (shrinkTotal ? allJobs.slice(0, 3) : allJobs).filter(j => {
+        if (lane && j.lane !== lane) return false;
+        if (group && j.group !== group) return false;
+        if (status === "active" && j.status === "done") return false;
+        if (status !== "all" && status !== "active" && j.status !== status) return false;
+        if (q && !`${j.id}\n${j.last_line || ""}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      const ord = {running: 0, failed: 1, queued: 2, unknown: 3, done: 4};
+      list.sort((a, b) => (ord[a.status] - ord[b.status]) || (a.status === "done" ? (b.end_ts || 0) - (a.end_ts || 0) : 0));
+      let focusIdx = null;
+      if (fl && fid) {
+        const idx = list.findIndex(j => j.lane === fl && j.id === fid);
+        focusIdx = idx >= 0 ? idx : null;
+        if (focusIdx != null) off = Math.floor(focusIdx / lim) * lim;
+      }
+      const mismatch = forceMismatchOnce || (reqRev && reqRev !== curJobsRev);
+      if (forceMismatchOnce) { forceMismatchOnce = false; curJobsRev = "j2"; }
+      const body = {
+        id: wrongProjOnce ? "other-proj" : snap.id,
+        generated: snap.generated,
+        content_rev: snap.content_rev,
+        jobs_rev: curJobsRev,
+        total: list.length,
+        offset: off,
+        limit: lim,
+        has_more: off + lim < list.length,
+        items: list.slice(off, off + lim),
+        focus_index: focusIdx,
+        rev_mismatch: !!mismatch,
+      };
+      if (wrongProjOnce) wrongProjOnce = false;
+      return mkResp(200, body, `"jobs-${curJobsRev}-${off}-${status}-${lane}-${group}-${q}-${fl || ""}-${fid || ""}"`);
+    };
+
+    const P = mkLiteCtx(snap, {
+      fetch: (u, o) => {
+        reqs.push({u: String(u), inm: o?.headers?.["If-None-Match"] || null});
+        if (String(u).startsWith("jobs.json")) return Promise.resolve(serveJobs(String(u)));
+        if (String(u).startsWith("snapshot.json")) return Promise.resolve(mkResp(200, {...snap, revisions: {...snap.revisions, jobs: curJobsRev}}, `"snap-${curJobsRev}"`));
+        if (String(u).startsWith("resources.json")) return Promise.resolve(mkResp(200, {id: snap.id, resources_rev: "r1", history: [], util_hourly: {}, cpu_hourly: {}}, 'W/"r1"'));
+        return new Promise(() => {});
+      },
+    });
+    // 禁用 setTimeout 防抖干扰直接测试，但记录 hl 清理定时器
+    run(P, `setTimeout = fn => { fn(); return 1; }; clearTimeout = () => {}; LS.set("filter", "all"); JDET_NET.status = "all"; SS.set("jobsOpen", true); render();`);
+    await run(P, "loadJobsPage()");
+    let bodyHtml = el(P, "jdet-body").innerHTML;
+    clean(bodyHtml, "jobs.json 第 1 页");
+    has(bodyHtml, "第 1–12 / 共 26 项", "应展示服务端精确 total 与当前页范围");
+
+    // 翻到下一页（第 15 条为 unknown）
+    fire(P, "click", {dataset: {jpage: "next"}, disabled: false, closest: q => q.includes("[data-jpage]") ? {dataset: {jpage: "next"}, disabled: false, matches: s => s === "[data-jpage]"} : null});
+    await new Promise(r => setImmediate(r));
+    bodyHtml = el(P, "jdet-body").innerHTML;
+    has(bodyHtml, "第 13–24 / 共 26 项", "翻页后范围应更新");
+    has(bodyHtml, "未知", "unknown 状态应安全渲染不抛错");
+
+    // 筛选 unknown
+    const stBtn = {dataset: {jstatus: "unknown"}, matches: s => s === "[data-jstatus]", closest: q => q.includes("[data-jstatus]") ? stBtn : null};
+    fire(P, "click", stBtn);
+    await new Promise(r => setImmediate(r));
+    bodyHtml = el(P, "jdet-body").innerHTML;
+    has(bodyHtml, "第 1–1 / 共 1 项", "按 unknown 筛选应只命中 1 条");
+    has(bodyHtml, "job-1", "unknown 行应为 job-1");
+
+    // 筛选 lane-2 + 关键词 needle-out
+    const lnBtn = {dataset: {jlane: "lane-2"}, matches: s => s === "[data-jlane]", closest: q => q.includes("[data-jlane]") ? lnBtn : null};
+    fire(P, "click", lnBtn);
+    await new Promise(r => setImmediate(r));
+    const stAll = {dataset: {jstatus: "all"}, matches: s => s === "[data-jstatus]", closest: q => q.includes("[data-jstatus]") ? stAll : null};
+    fire(P, "click", stAll);
+    await new Promise(r => setImmediate(r));
+    fire(P, "input", {value: "needle-out", dataset: {}, closest: q => q === "[data-jq]" ? {value: "needle-out"} : null});
+    await new Promise(r => setImmediate(r));
+    has(el(P, "jdet-body").innerHTML, "job-19", "关键词筛选应命中 job-19");
+
+    // 跨车道同名任务定位（当前筛在 lane-2 + needle-out，应自动放宽筛选并精准定位 lane-1 的 dup-job）
+    await run(P, `focusJobDetail("lane-1", "dup-job");`);
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    bodyHtml = el(P, "jdet-body").innerHTML;
+    has(bodyHtml, "已自动切换为全部任务定位", "当前筛选未命中时应提示已自动放宽筛选");
+    has(bodyHtml, 'data-job-lane="lane-1" data-job-id="dup-job"', "应精准定位 lane-1 的 dup-job 而非 lane-2");
+    ok(run(P, "JDET_NET.focusIdx != null && JDET_NET.focusIdx >= JDET_NET.offset"), "focus_index 应落入返回页");
+
+    // 不存在的任务定位：清晰未命中提示
+    await run(P, `focusJobDetail("lane-2", "nope-job");`);
+    await new Promise(r => setImmediate(r));
+    has(el(P, "jdet-body").innerHTML, "未找到任务 nope-job", "彻底未命中时应显示清晰提示");
+
+    // rev_mismatch 自动丢弃旧页缓存并按最新 jobs_rev 重拉
+    forceMismatchOnce = true;
+    const beforeMm = reqs.filter(r => r.u.startsWith("jobs.json")).length;
+    await run(P, "loadJobsPage()");
+    await new Promise(r => setImmediate(r));
+    const afterMm = reqs.filter(r => r.u.startsWith("jobs.json"));
+    ok(afterMm.length >= beforeMm + 2, "收到 rev_mismatch 后应立即按最新 jobs_rev 重拉：" + JSON.stringify(afterMm.slice(beforeMm)));
+    ok(afterMm.at(-1).u.includes("rev=j2") && run(P, "JDET_NET.jobsRev") === "j2", "重试应携带最新 jobs_rev=j2");
+
+    // 跨项目响应拦截
+    wrongProjOnce = true;
+    const prevItemsJson = run(P, "JSON.stringify(JDET_NET.items)");
+    ok(await run(P, "loadJobsPage()") === false, "跨项目响应应被拒绝");
+    ok(run(P, "JSON.stringify(JDET_NET.items)") === prevItemsJson, "跨项目响应不得污染当前页");
+
+    // 乱序响应拦截：先发的旧请求晚到不得覆盖新页
+    const P2 = mkLiteCtx(snap, {
+      fetch: (u) => String(u).startsWith("jobs.json") ? new Promise(res => pending.push({u: String(u), res})) : new Promise(() => {}),
+    });
+    run(P2, 'JDET_NET.status = "all"; SS.set("jobsOpen", true); render();');
+    const rOld = run(P2, "loadJobsPage()");
+    run(P2, "JDET_NET.offset = 12;");
+    const rNew = run(P2, "loadJobsPage()");
+    pending[1].res(mkResp(200, {id: snap.id, jobs_rev: "j1", total: 26, offset: 12, limit: 12, has_more: true, items: [{id: "NEW_ROW", lane: "lane-1", status: "queued"}], focus_index: null, rev_mismatch: false}, '"n"'));
+    await rNew;
+    pending[0].res(mkResp(200, {id: snap.id, jobs_rev: "j1", total: 26, offset: 0, limit: 12, has_more: true, items: [{id: "OLD_ROW", lane: "lane-1", status: "queued"}], focus_index: null, rev_mismatch: false}, '"o"'));
+    await rOld;
+    ok(run(P2, 'JDET_NET.items[0]?.id === "NEW_ROW" && JDET_NET.offset === 12'), "乱序旧响应不得覆盖新页");
+
+    // poll() 发现 jobs_rev 变化时静默刷新当前页（保留筛选条件与 offset）；若结果收缩则自动钳回有效尾页
+    curJobsRev = "j3";
+    shrinkTotal = true;
+    const beforePollJobs = reqs.filter(r => r.u.startsWith("jobs.json")).length;
+    await run(P, `JDET_NET.offset = 12; JDET_NET.status = "all"; poll();`);
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    ok(reqs.filter(r => r.u.startsWith("jobs.json")).length > beforePollJobs, "jobs_rev 变化应自动静默刷新任务明细页");
+    ok(run(P, "JDET_NET.offset === 0 && JDET_NET.total === 3"), "总条数收缩低于当前偏移时应自动钳回有效页");
+  });
+
+  ta("project", "#1681 resources.json 按需拉取（IO/折叠/降级）、304 复用、revisions.resources 未变不重复拉取与滑窗更新不丢曲线", async () => {
+    const snap = clone(J("project_scale_lite.json"));
+    snap.hosts = snap.hosts.slice(0, 2); // < 4 台主机，#res-sec 直接展开
+    snap.lanes = snap.lanes.slice(0, 2);
+    snap.revisions = {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"};
+    snap.content_rev = "c1";
+    snap.lite_meta.history_omitted = true;
+
+    let resCalls = 0, resStatus = 200, resRev = "r1", ioCb = null;
+    const resBody = () => ({
+      id: snap.id,
+      generated: snap.generated,
+      content_rev: snap.content_rev,
+      resources_rev: resRev,
+      history: [{t: NOW - 300, host: snap.hosts[0].id, ok: true, busy: [55], util: [55], mem: [4096], cpu_pct: 40}],
+      history_step: 240,
+      util_hourly: {[snap.hosts[0].id]: [[NOW - 7200, 62]]},
+      cpu_hourly: {[snap.hosts[0].id]: [[NOW - 7200, 35]]},
+      hosts: snap.hosts.map(h => ({id: h.id, label: h.label})),
+    });
+
+    const P = mkLiteCtx(snap, {
+      fetch: (u, o) => {
+        const s = String(u);
+        if (s.startsWith("resources.json")) {
+          resCalls++;
+          if (resStatus === 304) return Promise.resolve(mkResp(304, null, 'W/"res-r1"'));
+          if (resStatus >= 400) return Promise.resolve(mkResp(resStatus, {error: "boom"}, ""));
+          return Promise.resolve(mkResp(200, resBody(), `W/"res-${resRev}"`));
+        }
+        if (s.startsWith("snapshot.json")) {
+          return Promise.resolve(mkResp(200, {
+            ...snap,
+            generated: snap.generated + 10,
+            jobs: [], // 模拟滑窗移出老任务但 content_rev 不变
+            lite_meta: {...snap.lite_meta, timeline_since: snap.lite_meta.timeline_since + 10, jobs_included: 0},
+            revisions: {...snap.revisions, resources: resRev},
+          }, `"snap-${resRev}"`));
+        }
+        if (s.startsWith("events.json")) return Promise.resolve(mkResp(200, EVN, '"ev"'));
+        return new Promise(() => {});
+      },
+    });
+    P.IntersectionObserver = class {
+      constructor(cb) { ioCb = cb; }
+      observe() {}
+      disconnect() {}
+    };
+    run(P, "render();");
+    ok(resCalls === 0, "进入视口前不得提前拉取 resources.json");
+    has(app(P), "曲线加载中…", "首屏应展示紧凑加载占位");
+    ioCb([{isIntersecting: true}]);
+    await new Promise(r => setImmediate(r));
+    ok(resCalls === 1 && run(P, "RES_STATE.loaded && RES_STATE.history.length === 1 && RES_STATE.history_step === 240"), "进入视口应拉取并注入资源曲线");
+    clean(app(P), "resources.json 注入后页面");
+
+    // 滑窗推进（200，content_rev 不变，revisions.resources 不变）：更新 generated/jobs/lite_meta，不丢曲线，不重拉 resources.json
+    await run(P, "poll()");
+    ok(resCalls === 1, "revisions.resources 未变化时轮询不得重复拉取 resources.json");
+    ok(run(P, `NOW === ${snap.generated + 10} && D.jobs.length === 0 && RES_STATE.history.length === 1 && HIST(D.hosts[0].id).length === 1`),
+      "滑窗更新后应同步 NOW/D.jobs/lite_meta 且保留已缓存曲线");
+
+    // revisions.resources 变化且返回 304：复用原曲线不重绘不重建 HIST
+    resRev = "r2";
+    resStatus = 304;
+    run(P, "window.__rh = 0; const _origRh = rebuildHist; rebuildHist = d => { window.__rh++; return _origRh(d); };");
+    await run(P, "poll()");
+    await new Promise(r => setImmediate(r));
+    ok(resCalls === 2 && run(P, "window.__rh === 0 && RES_STATE.history.length === 1 && RES_STATE.rev === 'r2'"),
+      "resources.json 304 应复用已缓存曲线且不重绘");
+
+    // 无 IntersectionObserver 时回退立即拉取（仅在未折叠时）
+    resCalls = 0;
+    const PNoIo = mkLiteCtx(snap, {
+      fetch: u => String(u).startsWith("resources.json") ? (resCalls++, Promise.resolve(mkResp(200, resBody(), 'W/"r1"'))) : new Promise(() => {}),
+    });
+    run(PNoIo, "render();");
+    await new Promise(r => setImmediate(r));
+    ok(resCalls === 1, "无 IntersectionObserver 时未折叠资源区应回退立即拉取");
+
+    // 折叠态（>= 4 台主机）不自动拉取，展开后再拉取；失败后展示重试且不死循环
+    const snap4 = clone(J("project_scale_lite.json"));
+    snap4.hosts.push({...clone(snap4.hosts.find(h => !h.pool && !h.returned)), id: "h-extra-4", label: "额外主机"});
+    snap4.revisions = {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"};
+    snap4.lite_meta.history_omitted = true;
+    let calls4 = 0, fail4 = true;
+    const P4 = mkLiteCtx(snap4, {
+      fetch: u => {
+        if (String(u).startsWith("resources.json")) {
+          calls4++;
+          return Promise.resolve(fail4 ? mkResp(500, {error: "err"}) : mkResp(200, resBody(), 'W/"r1"'));
+        }
+        return new Promise(() => {});
+      },
+    });
+    run(P4, "render();");
+    await new Promise(r => setImmediate(r));
+    ok(calls4 === 0, "折叠资源区时不得提前拉取 resources.json");
+    run(P4, 'SS.set("resOpen", true); hydrateLazy({dataset: {lazy: "res"}, removeAttribute(){}, querySelector: () => ({innerHTML: ""}), closest: () => null});');
+    await new Promise(r => setImmediate(r));
+    ok(calls4 === 1 && run(P4, '!!RES_STATE.err'), "展开资源区失败后应记录错误");
+    run(P4, "maybeLoadResources()");
+    await new Promise(r => setImmediate(r));
+    ok(calls4 === 1, "同版本失败后不得无限自动重试");
+    fail4 = false;
+    fire(P4, "click", {dataset: {resRetry: ""}, matches: s => s === "[data-res-retry]", closest: q => q.includes("[data-res-retry]") ? {dataset: {resRetry: ""}, matches: s => s === "[data-res-retry]"} : null});
+    await new Promise(r => setImmediate(r));
+    ok(calls4 === 2 && run(P4, "RES_STATE.loaded && !RES_STATE.err"), "点击重试应恢复加载曲线");
+  });
+
+  ta("project", "#1681 离线单文件（无 lite）零网络请求完整渲染", async () => {
+    const full = clone(J("project_scale.json"));
+    let fetched = 0;
+    const C = mkCtx(pgSrc, full, {
+      protocol: "file:",
+      filename: "page.js",
+      fetch: () => { fetched++; throw new Error("离线单文件禁止发网络请求"); },
+    });
+    run(C, 'SS.set("jobsOpen", true); SS.set("resOpen", true); render();');
+    await run(C, "poll(); loadJobsPage(); loadResources({force: true});");
+    ok(fetched === 0, `离线单文件不应发任何请求，实际 ${fetched}`);
+    clean(app(C), "离线单文件 project_scale");
+    has(app(C), `任务明细（${full.jobs.length}）`, "离线单文件应完整显示全部本地任务");
+  });
+
+  ta("project", "#1687 P2-1 展开任务明细与资源区时校验版本号（含 hydrateLazy、在途版本变化、键盘开抽屉与失败不死循环）", async () => {
+    const snap = clone(J("project_scale_lite.json"));
+    snap.revisions = {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"};
+    snap.content_rev = "c1";
+    snap.lite_meta.history_omitted = true;
+    // 确保 >= 4 台非池活跃主机，让资源区默认折叠
+    while (snap.hosts.filter(h => !h.pool && !h.returned).length < 4) {
+      snap.hosts.push({...clone(snap.hosts.find(h => !h.pool && !h.returned)), id: `h-p21-${snap.hosts.length}`, label: `主机-${snap.hosts.length}`});
+    }
+    let curJobsRev = "j1", curResRev = "r1", resFail = false;
+    const jobReqs = [], resReqs = [], pendingJobs = [];
+    let holdJobs = false;
+    const P = mkLiteCtx(snap, {
+      fetch: u => {
+        const s = String(u);
+        if (s.startsWith("jobs.json")) {
+          jobReqs.push(s);
+          const qs = new URLSearchParams(s.split("?")[1] || "");
+          const r = qs.get("rev") || curJobsRev;
+          if (holdJobs) return new Promise(res => pendingJobs.push({r, res}));
+          return Promise.resolve(mkResp(200, {
+            id: snap.id, generated: snap.generated, content_rev: snap.content_rev,
+            jobs_rev: r, total: 1, offset: 0, limit: 12, has_more: false,
+            items: [{id: `job-${r}`, lane: snap.lanes[0].id, status: "running"}],
+            focus_index: null, rev_mismatch: false,
+          }, `"jr-${r}"`));
+        }
+        if (s.startsWith("resources.json")) {
+          resReqs.push(s);
+          if (resFail) return Promise.resolve(mkResp(500, {error: "fail"}));
+          return Promise.resolve(mkResp(200, {
+            id: snap.id, generated: snap.generated, content_rev: snap.content_rev,
+            resources_rev: curResRev, history: [{t: NOW - 300, host: snap.hosts[0].id, ok: true, busy: [40]}],
+            history_step: 240, util_hourly: {}, cpu_hourly: {},
+          }, `W/"rr-${curResRev}"`));
+        }
+        if (s.startsWith("snapshot.json?lite=1")) {
+          return Promise.resolve(mkResp(200, {
+            ...snap, generated: snap.generated + 5,
+            revisions: {...snap.revisions, jobs: curJobsRev, resources: curResRev},
+          }, `"sn-${curJobsRev}-${curResRev}"`));
+        }
+        if (s.startsWith("events.json")) return Promise.resolve(mkResp(304, null, '"ev"'));
+        return new Promise(() => {});
+      },
+    });
+    run(P, "render();");
+    // 1. 首次展开任务明细加载 j1
+    const jobsDet = {open: true, dataset: {}, matches: s => s === "details" || s === "details.jobs", removeAttribute() {}, querySelector: () => null, closest: () => null};
+    fire(P, "toggle", jobsDet);
+    await new Promise(r => setImmediate(r));
+    ok(jobReqs.length === 1 && run(P, 'JDET_NET.loaded && JDET_NET.jobsRev === "j1"'), "首次展开应加载 j1");
+    // 2. 折叠期间 poll 更新 jobs_rev 到 j2（不得提前拉取 jobs.json）
+    jobsDet.open = false;
+    run(P, 'SS.set("jobsOpen", false);');
+    curJobsRev = "j2";
+    await run(P, "poll()");
+    await new Promise(r => setImmediate(r));
+    ok(jobReqs.length === 1, "折叠期间不得拉取 jobs.json");
+    // 3a. 无 data-lazy 直接再展开（toggle 路径）应按新版本 j2 补拉
+    jobsDet.open = true;
+    fire(P, "toggle", jobsDet);
+    await new Promise(r => setImmediate(r));
+    ok(jobReqs.length === 2 && jobReqs[1].includes("rev=j2") && run(P, 'JDET_NET.jobsRev === "j2" && JDET_NET.items[0]?.id === "job-j2"'),
+      "再展开（toggle 路径）应检测到 jobsRev 过期并补拉 j2");
+    // 3b. 折叠后经重绘带 data-lazy="jobs" 再展开（hydrateLazy 路径）同样应补拉 j3
+    jobsDet.open = false;
+    run(P, 'SS.set("jobsOpen", false);');
+    curJobsRev = "j3";
+    await run(P, "poll()");
+    await new Promise(r => setImmediate(r));
+    ok(jobReqs.length === 2, "折叠期更新 j3 不得提前拉取");
+    const lazyJobsDet = {open: true, dataset: {lazy: "jobs"}, matches: s => s === "details" || s === "details.jobs", removeAttribute() { delete this.dataset.lazy; }, querySelector: () => ({innerHTML: ""}), closest: () => null};
+    fire(P, "toggle", lazyJobsDet);
+    await new Promise(r => setImmediate(r));
+    ok(jobReqs.length === 3 && jobReqs[2].includes("rev=j3") && run(P, 'JDET_NET.jobsRev === "j3"'),
+      "再展开（hydrateLazy 路径）应检测到 jobsRev 过期并补拉 j3");
+    // 3c. j3 已完成但 j4 请求尚在途期间更新为 j5，再展开应重发 j5 并丢弃旧 j4
+    holdJobs = true;
+    curJobsRev = "j4";
+    await run(P, "poll()");
+    const inflightJ4 = run(P, "loadJobsPage()");
+    curJobsRev = "j5";
+    run(P, "D.revisions.jobs = 'j5';");
+    jobsDet.open = true;
+    fire(P, "toggle", jobsDet);
+    ok(pendingJobs.length === 2 && pendingJobs[1].r === "j5", "在途旧版本请求不得挡住新版本展开补拉");
+    pendingJobs[1].res(mkResp(200, {id: snap.id, jobs_rev: "j5", total: 1, offset: 0, limit: 12, has_more: false, items: [{id: "job-j5", lane: snap.lanes[0].id, status: "running"}]}, '"jr-j5"'));
+    await new Promise(r => setImmediate(r));
+    pendingJobs[0].res(mkResp(200, {id: snap.id, jobs_rev: "j4", total: 1, offset: 0, limit: 12, has_more: false, items: [{id: "job-j4", lane: snap.lanes[0].id, status: "running"}]}, '"jr-j4"'));
+    await inflightJ4;
+    ok(run(P, 'JDET_NET.jobsRev === "j5" && JDET_NET.items[0]?.id === "job-j5"'), "乱序晚到的 j4 不得覆盖 j5");
+    // 4. RES_STATE 折叠期 revisions.resources 变化：展开补拉、键盘开 GPU 抽屉补拉、同版本失败不死循环
+    const resDet = {open: true, dataset: {}, matches: s => s === "details" || s === "details.res", removeAttribute() {}, querySelector: () => null, closest: () => null};
+    const origQs = P.document.querySelector.bind(P.document);
+    P.document.querySelector = s => s === "details.res" ? resDet : origQs(s);
+    fire(P, "toggle", resDet);
+    await new Promise(r => setImmediate(r));
+    ok(resReqs.length === 1 && run(P, 'RES_STATE.fetchedForRev === "r1"'), "展开资源区应拉取 r1");
+    resDet.open = false;
+    run(P, 'SS.set("resOpen", false);');
+    curResRev = "r2";
+    await run(P, "poll()");
+    await new Promise(r => setImmediate(r));
+    ok(resReqs.length === 1, "资源区折叠期不得提前拉取 r2");
+    resDet.open = true;
+    fire(P, "toggle", resDet);
+    await new Promise(r => setImmediate(r));
+    ok(resReqs.length === 2 && run(P, 'RES_STATE.fetchedForRev === "r2"'), "资源区再展开应补拉 r2");
+    resDet.open = false;
+    run(P, 'SS.set("resOpen", false);');
+    curResRev = "r3";
+    await run(P, "poll()");
+    await new Promise(r => setImmediate(r));
+    ok(resReqs.length === 2, "资源区折叠期不得提前拉取 r3");
+    // 键盘 Enter 打开 GPU KPI 抽屉应触发补拉 r3
+    run(P, 'KPI_MAP.gpu = KPI_MAP.gpu || {title: "GPU", body: ""}; KPI_OPEN = null;');
+    fire(P, "keydown", {dataset: {kpi: "gpu"}, matches: s => s === "[data-kpi]"}, {key: "Enter"});
+    await new Promise(r => setImmediate(r));
+    ok(resReqs.length === 3 && run(P, 'RES_STATE.fetchedForRev === "r3"'), "键盘打开 GPU 抽屉应补拉 r3");
+    run(P, "closeKpi();");
+    // r4 拉取失败后同版本再展开不得死循环
+    curResRev = "r4";
+    resFail = true;
+    await run(P, "poll()");
+    resDet.open = true;
+    fire(P, "toggle", resDet);
+    await new Promise(r => setImmediate(r));
+    ok(resReqs.length === 4 && run(P, 'RES_STATE.errRev === "r4"'), "r4 失败应记录 errRev");
+    fire(P, "toggle", resDet);
+    await new Promise(r => setImmediate(r));
+    ok(resReqs.length === 4, "同版本 r4 失败后再次展开不得无限自动重试");
+  });
+
+  ta("project", "#1687 P2-2 超出轻投影 48h 窗口时按需补拉完整 snapshot.json，滑窗不丢、不污染 dep_ref/JDET_NET、隔离切项目与离线零请求", async () => {
+    const base = clone(J("project_scale_lite.json"));
+    const lid = base.lanes[0].id, hid = base.hosts[0].id, gid = base.groups[0].id;
+    const oldEnd = base.generated - 60 * 3600;
+    const oldStart = oldEnd - 3600;
+    const oldPre = {id: "old_pre", lane: lid, host: hid, group: gid, hold: false, status: "done", start_ts: oldStart - 7200, end_ts: oldStart - 3600};
+    const oldJob = {id: "old_hist", lane: lid, host: hid, group: gid, hold: false, status: "done", start_ts: oldStart, end_ts: oldEnd, deps: [[base.id, "old_pre"]]};
+    const recentJob = {id: "recent_run", lane: lid, host: hid, group: gid, hold: false, status: "running", start_ts: base.generated - 1800, eta_ts: base.generated + 1800};
+    const liteSnap = {
+      ...base,
+      revisions: {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"},
+      content_rev: "c1",
+      jobs: [
+        {id: "old_hist", lane: lid, host: hid, group: gid, hold: false, status: "done", start_ts: oldStart, end_ts: oldEnd, dep_ref: true},
+        recentJob,
+      ],
+      lite_meta: {...base.lite_meta, jobs_total: 3, jobs_included: 2, jobs_omitted: 1, timeline_since: base.generated - 48 * 3600},
+    };
+    const fullSnap = {...base, lite: false, lite_meta: undefined, revisions: {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"}, jobs: [oldPre, oldJob, recentJob]};
+    let fullCalls = 0, fullStatus = 200, fullRev = "j1", wrongProj = false;
+    const fullInms = [];
+    let liteVer = 0;
+    const P = mkLiteCtx(liteSnap, {
+      fetch: (u, o) => {
+        const s = String(u);
+        if (s === "snapshot.json") {
+          fullCalls++;
+          fullInms.push(o?.headers?.["If-None-Match"] || null);
+          if (fullStatus === 304) return Promise.resolve(mkResp(304, null, `"full-${fullRev}"`));
+          return Promise.resolve(mkResp(200, {...fullSnap, id: wrongProj ? "other-p" : fullSnap.id, revisions: {...fullSnap.revisions, jobs: fullRev}}, `"full-${fullRev}"`));
+        }
+        if (s.startsWith("snapshot.json?lite=1")) {
+          liteVer++;
+          return Promise.resolve(mkResp(200, {
+            ...liteSnap, generated: liteSnap.generated + liteVer * 10,
+            jobs: [recentJob], // 滑窗推进后移出 old_hist dep_ref
+            revisions: {...liteSnap.revisions, jobs: fullRev},
+          }, `"lite-${liteVer}"`));
+        }
+        if (s.startsWith("events.json")) return Promise.resolve(mkResp(304, null, '"ev"'));
+        return new Promise(() => {});
+      },
+    });
+    // 近景与 24h 零额外完整快照请求
+    run(P, 'LS.set("tl", "near"); render();');
+    await new Promise(r => setImmediate(r));
+    run(P, 'LS.set("tl", "24h"); drawTimeline();');
+    await new Promise(r => setImmediate(r));
+    ok(fullCalls === 0, "近景/24h 不得提前拉取完整 snapshot.json");
+    // 切换 7d 触发一次完整 snapshot.json 拉取，并合入时间线且不修改 D.jobs / 不污染 JDET_NET
+    run(P, 'LS.set("tl", "7d"); drawTimeline();');
+    await new Promise(r => setImmediate(r));
+    ok(fullCalls === 1 && run(P, "TL_FULL_HIST.loaded"), "切 7d 应按需拉取完整 snapshot.json");
+    ok(run(P, 'jobsOf(D.lanes[0].id).some(j => j.id === "old_pre") && jobsOf(D.lanes[0].id).some(j => j.id === "old_hist" && !j.dep_ref)'), "历史已完成任务应并入时间线");
+    ok(run(P, 'depEdges(D).some(([a, b]) => a === "old_pre" && b === "old_hist")'), "历史任务间依赖连线应完整保留");
+    ok(run(P, 'D.jobs.length === 2 && D.jobs.some(j => j.id === "old_hist" && j.dep_ref) && !JDET_NET.loaded'), "不得篡改 D.jobs、dep_ref 隔离或污染 JDET_NET");
+    // 后续 lite poll 滑窗推进（revisions.jobs 不变）不丢失已拉取的历史任务且不重发 snapshot.json
+    await run(P, "poll()");
+    await new Promise(r => setImmediate(r));
+    ok(fullCalls === 1 && run(P, 'jobsOf(D.lanes[0].id).some(j => j.id === "old_pre") && jobsOf(D.lanes[0].id).some(j => j.id === "old_hist")'),
+      "lite 滑窗更新后不得丢掉已按需拉取的 >48h 历史任务");
+    // 切 all 时时间线跨度覆盖 >48h 历史
+    run(P, 'LS.set("tl", "all"); TL.v = null;');
+    ok(run(P, `tlRange().t0 <= ${oldPre.start_ts}`), "all 模式应覆盖 >48h 历史任务");
+    // revisions.jobs 变化且仍在远景视图时条件刷新（带 ETag，304 复用）
+    fullRev = "j2";
+    fullStatus = 304;
+    await run(P, "poll()");
+    await new Promise(r => setImmediate(r));
+    ok(fullCalls === 2 && fullInms[1] === '"full-j1"' && run(P, 'TL_FULL_HIST.forRev === "j2"'), "jobs_rev 变化时应带 ETag 条件刷新并推进 forRev");
+    // 拖拽越过 46h 边界触发按需拉取（新上下文验证）
+    let dragCalls = 0;
+    const PD = mkLiteCtx(liteSnap, {
+      fetch: u => {
+        if (String(u) === "snapshot.json") { dragCalls++; return Promise.resolve(mkResp(200, fullSnap, '"f1"')); }
+        return Promise.resolve(mkResp(304, null, '"ev"'));
+      },
+    });
+    run(PD, `LS.set("tl", "24h"); TL.v = {a: -47 * 3600, b: -30 * 3600}; drawTimeline();`);
+    await new Promise(r => setImmediate(r));
+    ok(dragCalls === 1, "拖拽左边界越过 46h 应按需拉取完整 snapshot.json");
+    // 切项目清空历史缓存；跨项目响应被拒绝
+    wrongProj = true;
+    fullStatus = 200;
+    fullRev = "j3";
+    run(P, 'D.revisions.jobs = "j3"; TL_FULL_HIST.loaded = false; TL_FULL_HIST.forRev = null;');
+    await run(P, "loadTlFullHist();");
+    ok(run(P, 'TL_FULL_HIST.jobs.every(j => j.id === "old_pre" || j.id === "old_hist") && TL_FULL_HIST.errRev === "j3"'), "跨项目响应不得污染历史缓存");
+    run(P, 'setData({...D, id: "proj-other"});');
+    ok(run(P, 'TL_FULL_HIST.jobs.length === 0 && !TL_FULL_HIST.loaded && ETAGS["snapshot_full.json"] === undefined'), "切项目应清空历史缓存与 ETag");
+    // jobs_omitted === 0 与离线模式均零请求
+    let noReq = 0;
+    const PO = mkCtx(pgSrc, {...liteSnap, lite_meta: {...liteSnap.lite_meta, jobs_omitted: 0}}, {
+      filename: "page.js",
+      fetch: u => { if (String(u) === "snapshot.json") noReq++; return Promise.resolve(mkResp(200, fullSnap)); },
+    });
+    run(PO, 'LS.set("tl", "all"); drawTimeline();');
+    const POff = mkCtx(pgSrc, liteSnap, {
+      protocol: "file:", filename: "page.js",
+      fetch: () => { noReq++; throw new Error("离线禁止请求"); },
+    });
+    run(POff, 'LS.set("tl", "all"); drawTimeline();');
+    await new Promise(r => setImmediate(r));
+    ok(noReq === 0, "jobs_omitted===0 或离线模式下不得请求完整 snapshot.json");
+  });
+
+  ta("project", "#1687 P2-3 poll() 在 content_rev 不变及快照 304 时仍独立条件轮询 events.json（304 不重绘、occ 变更局部重绘）", async () => {
+    const snap = clone(J("project_scale_lite.json"));
+    snap.revisions = {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"};
+    snap.content_rev = "c1";
+    let step = 0, evDraws = 0;
+    const evReqs = [];
+    const P = mkLiteCtx(snap, {
+      fetch: (u, o) => {
+        const s = String(u);
+        const inm = o?.headers?.["If-None-Match"] || null;
+        if (s.startsWith("snapshot.json?lite=1")) {
+          if (step === 1) return Promise.resolve(mkResp(304, null, '"snap-c1"'));
+          return Promise.resolve(mkResp(200, {...snap, generated: snap.generated + step * 10}, `"snap-c1-${step}"`));
+        }
+        if (s.startsWith("events.json")) {
+          evReqs.push({u: s, inm});
+          if (step === 0) return Promise.resolve(mkResp(200, {...EVN, occ: {}}, '"ev-1"'));
+          if (step === 1) return Promise.resolve(mkResp(304, null, '"ev-1"'));
+          return Promise.resolve(mkResp(200, {...EVN, occ: {[snap.hosts[0].id]: [{p: "other-proj", n: "busy-job", t0: NOW - 600, t1: NOW + 600, st: "run"}]}}, '"ev-2"'));
+        }
+        return new Promise(() => {});
+      },
+    });
+    run(P, "const _origDt = drawTimeline; drawTimeline = () => { window.__dtCnt = (window.__dtCnt || 0) + 1; return _origDt(); }; window.__dtCnt = 0;");
+    // 冲掉首屏启动自动触发的 loadEvents()，从干净状态开始验证 poll() 独立轮询行为
+    await new Promise(r => setImmediate(r));
+    evReqs.length = 0;
+    run(P, 'etagClear("events.json"); EVOK = false; EV_DAYS = 0;');
+    // 第 0 轮：建立 EVOK 与 ETag "ev-1"
+    step = 0;
+    await run(P, "poll()");
+    await new Promise(r => setImmediate(r));
+    ok(evReqs.length === 1 && run(P, 'EVOK && ETAGS["events.json"] === \'"ev-1"\''), "首轮应拉取 events.json 并记录 ETag");
+    evDraws = run(P, "window.__dtCnt");
+    // 第 1 轮：快照 304 且 events.json 304 → 仍独立发条件请求，但不重绘时间线
+    step = 1;
+    await run(P, "poll()");
+    await new Promise(r => setImmediate(r));
+    ok(evReqs.length === 2 && evReqs[1].inm === '"ev-1"', "快照 304 时仍应带 ETag 独立轮询 events.json");
+    ok(run(P, "window.__dtCnt") === evDraws, "events.json 返回 304 时不得重绘时间线");
+    // 第 2 轮：快照仅心跳推进（content_rev 仍为 c1），events.json 因 occ 变更返回 200 → 更新 EV 并局部重绘
+    step = 2;
+    await run(P, "poll()");
+    await new Promise(r => setImmediate(r));
+    ok(evReqs.length === 3 && evReqs[2].inm === '"ev-1"', "content_rev 未变时仍应独立轮询 events.json");
+    ok(run(P, `EV.occ["${snap.hosts[0].id}"]?.[0]?.p === "other-proj" && ETAGS["events.json"] === '"ev-2"'`), "同机占用变更应刷新 EV 与 ETag");
+    ok(run(P, "window.__dtCnt") > evDraws, "events.json 200 变更应局部重绘时间线");
+  });
+}
+
 module.exports = function register(ctx) {
   P = undefined;
   registerProjectOverview(ctx);
@@ -3244,4 +3893,5 @@ module.exports = function register(ctx) {
   registerProjectP22Attribution1625(ctx);
   registerProjectEmptyTimeline1653(ctx);
   registerProjectStateAtomicity1664(ctx);
+  registerProjectLiteP1B2(ctx);
 };

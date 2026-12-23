@@ -70,10 +70,10 @@ const f1 = (x, d = 1) => x == null || isNaN(x) ? "—" : Number(x).toFixed(d);
 let NOW = D ? D.generated : 0;
 const avg = a => { const v = (a || []).filter(x => x != null); return v.length ? v.reduce((s, x) => s + x, 0) / v.length : null; };
 const sum = a => (a || []).reduce((s, x) => s + (x || 0), 0);
-const ST = {done: ["member.page_st_done", "b-ok"], failed: ["member.page_st_failed", "b-bad"], running: ["member.page_st_running", "b-warn"], queued: ["member.page_st_queued", "b-mute"]};
+const ST = {done: ["member.page_st_done", "b-ok"], failed: ["member.page_st_failed", "b-bad"], running: ["member.page_st_running", "b-warn"], queued: ["member.page_st_queued", "b-mute"], unknown: ["member.page_st_unknown", "b-mute"]};
 // 任务的显示状态：暂停任务（清单里等条件放行的占位任务）与被信号终止的失败单独标出
-const stOf = j => j.verify && j.status === "queued" ? [t("member.page_st_verify"), "b-warn"] : j.frozen && j.status === "running" ? [t("member.page_st_frozen"), "b-warn"] : j.suspended && j.status === "running" ? [t("member.page_st_suspended"), "b-warn"] : j.hold ? ({running: [t("member.page_st_hold_run"), "b-warn"], queued: [t("member.page_st_hold_q"), "b-mute"], done: [t("member.page_st_hold_done"), "b-mute"], failed: [t("member.page_st_hold_fail"), "b-bad"]})[j.status]
-  : j.status === "failed" && j.killed ? [t("member.page_st_killed"), "b-warn"] : [t(ST[j.status][0]), ST[j.status][1]];
+const stOf = j => j.verify && j.status === "queued" ? [t("member.page_st_verify"), "b-warn"] : j.frozen && j.status === "running" ? [t("member.page_st_frozen"), "b-warn"] : j.suspended && j.status === "running" ? [t("member.page_st_suspended"), "b-warn"] : j.hold ? ({running: [t("member.page_st_hold_run"), "b-warn"], queued: [t("member.page_st_hold_q"), "b-mute"], done: [t("member.page_st_hold_done"), "b-mute"], failed: [t("member.page_st_hold_fail"), "b-bad"], unknown: [t("member.page_st_unknown"), "b-mute"]})[j.status] || [t("member.page_st_unknown"), "b-mute"]
+  : j.status === "failed" && j.killed ? [t("member.page_st_killed"), "b-warn"] : (() => { const m = ST[j.status] || ST.unknown; return [t(m[0]), m[1]]; })();
 const retShown = h => D.lanes.some(l => l.host === h.id && l.unfinished);     // 已归还的主机还单列：它上面还有任务没跑完
 // 算力池的清单只在共享队列里（#581、#671）：池内各台逐行认领，整条清单在池那一组下画成一条稳定的逻辑车道（lane.shared）
 // 车道此刻的状态类别：判断顺序只在这一处，laneState 的整句与紧凑视图“没在跑”那一行的计数都按它（#86）
@@ -96,12 +96,20 @@ let JOBS_BY_LANE = new Map(), ATT_BY_LANE = new Map();
 const byLane = xs => {
   const m = new Map();
   for (const x of xs || []) {
+    if (x?.dep_ref) continue;
     let a = m.get(x.lane);
     if (!a) m.set(x.lane, a = []);
     a.push(x);
   }
   return m;
 };
+function laneCounts(l) {
+  const lc = D?.lite && D.lite_meta?.lane_job_counts?.[l?.id];
+  if (lc) return {total: lc.total ?? 0, done: lc.done ?? 0, active: lc.active ?? 0};
+  const total = l?.total ?? 0, done = l?.done ?? 0;
+  return {total, done, active: l?.unfinished ?? Math.max(0, total - done)};
+}
+const hasPreAggFin = d => Array.isArray(d?.groups) && d.groups.length > 0 && d.groups.every(g => typeof g?.fin_ts === "number" && Number.isFinite(g.fin_ts) && g.fin_ts >= 0);
 // 已关闭的临时实例（#674）：时间线上不各占一个空主机行，按规格（common.js 的 ephemeralSpec）归组，一组是一个表头（eph_spec）加一条「历史任务」车道。
 // 组里的任务与失败的尝试照原样（车道 id 不改），按组车道的 id 另记一份索引，rowJobs / rowAtt / onRow 不用改；inst 记任务原来的车道 → 实例名，悬停里写
 let EPH_GRP = new Map();
@@ -138,6 +146,7 @@ function buildGroupFinMap(jobs) {
   return m;
 }
 function getGroupFinMap(d = D) {
+  if (hasPreAggFin(d)) return GROUP_FIN_MAP;
   const jobs = d?.jobs || null, len = jobs ? jobs.length : 0;
   if (GROUP_FIN_D !== d || GROUP_FIN_JOBS !== jobs || GROUP_FIN_LEN !== len) {
     GROUP_FIN_MAP = buildGroupFinMap(jobs);
@@ -147,17 +156,152 @@ function getGroupFinMap(d = D) {
   }
   return GROUP_FIN_MAP;
 }
+// 在线轻投影下若时间线查看超出 48h 窗口的历史，按需补拉完整 snapshot.json 并仅合并已完成的非 dep_ref 历史任务（不改动 D.jobs 与 JDET_NET）。
+const TL_HIST_MARGIN_S = 46 * 3600;
+let TL_FULL_HIST = {
+  projectId: D?.id || "",
+  loaded: false,
+  loading: false,
+  forRev: null,
+  errRev: null,
+  reqSeq: 0,
+  inflightRev: null,
+  ver: 0,
+  jobs: [],
+};
+let TL_JOBS_CACHE = {d: null, jobs: null, len: -1, ver: -1, pid: "", out: null};
+const tlJobKey = j => `${j.lane || ""}\0${j.id || ""}`;
+function resetTlFullHist(pid = "") {
+  TL_FULL_HIST.projectId = pid;
+  TL_FULL_HIST.loaded = false;
+  TL_FULL_HIST.loading = false;
+  TL_FULL_HIST.forRev = null;
+  TL_FULL_HIST.errRev = null;
+  TL_FULL_HIST.reqSeq += 1;
+  TL_FULL_HIST.inflightRev = null;
+  TL_FULL_HIST.ver += 1;
+  TL_FULL_HIST.jobs = [];
+  TL_JOBS_CACHE = {d: null, jobs: null, len: -1, ver: -1, pid: "", out: null};
+  etagClear("snapshot_full.json");
+}
+function tlJobsOf(d = D) {
+  const base = d?.jobs || [];
+  if (!d || d !== D || !d.lite || !LIVE || TL_FULL_HIST.projectId !== d.id || !TL_FULL_HIST.jobs.length) return base;
+  if (TL_JOBS_CACHE.d === d && TL_JOBS_CACHE.jobs === base && TL_JOBS_CACHE.len === base.length
+      && TL_JOBS_CACHE.ver === TL_FULL_HIST.ver && TL_JOBS_CACHE.pid === TL_FULL_HIST.projectId) {
+    return TL_JOBS_CACHE.out;
+  }
+  const liteRealKeys = new Set();
+  for (let i = 0; i < base.length; i++) {
+    const j = base[i];
+    if (j && !j.dep_ref) liteRealKeys.add(tlJobKey(j));
+  }
+  const extra = [];
+  for (let i = 0; i < TL_FULL_HIST.jobs.length; i++) {
+    const j = TL_FULL_HIST.jobs[i];
+    if (!liteRealKeys.has(tlJobKey(j))) extra.push(j);
+  }
+  const out = extra.length ? [...base, ...extra] : base;
+  TL_JOBS_CACHE = {d, jobs: base, len: base.length, ver: TL_FULL_HIST.ver, pid: TL_FULL_HIST.projectId, out};
+  return out;
+}
+function tlWantsFullHist(range) {
+  if (!LIVE || !D?.lite || !((D.lite_meta?.jobs_omitted || 0) > 0)) return false;
+  if (!TL.v) {
+    const m = LS.get("tl", "near");
+    if (m === "7d" || m === "all") return true;
+  }
+  const r = range || (typeof tlRange === "function" ? tlRange() : null);
+  if (!r || !Number.isFinite(r.t0)) return false;
+  const anchor = Number.isFinite(D.generated) ? D.generated : (NOW || Date.now() / 1000);
+  return r.t0 < anchor - TL_HIST_MARGIN_S;
+}
+function shouldFetchTlFullHist(range) {
+  if (!tlWantsFullHist(range)) return false;
+  const curRev = D.revisions?.jobs || "";
+  if (TL_FULL_HIST.loaded && (!curRev || TL_FULL_HIST.forRev === curRev)) return false;
+  const errKey = curRev || "__norev__";
+  if (TL_FULL_HIST.errRev === errKey) return false;
+  if (TL_FULL_HIST.loading && TL_FULL_HIST.inflightRev === curRev) return false;
+  return true;
+}
+async function loadTlFullHist(range) {
+  if (!shouldFetchTlFullHist(range)) return false;
+  const projId = D.id, reqRev = D.revisions?.jobs || "";
+  const seq = ++TL_FULL_HIST.reqSeq;
+  TL_FULL_HIST.loading = true;
+  TL_FULL_HIST.inflightRev = reqRev;
+  try {
+    const res = await etagFetch("snapshot.json", "snapshot_full.json", undefined, () => seq === TL_FULL_HIST.reqSeq && D?.id === projId);
+    if (res.stale || seq !== TL_FULL_HIST.reqSeq || D?.id !== projId) return false;
+    TL_FULL_HIST.loading = false;
+    TL_FULL_HIST.inflightRev = null;
+    TL_FULL_HIST.errRev = null;
+    if (res.notModified) {
+      TL_FULL_HIST.loaded = true;
+      TL_FULL_HIST.forRev = reqRev || null;
+      return false;
+    }
+    const body = res.body || {};
+    if (body.id && body.id !== projId) {
+      TL_FULL_HIST.errRev = reqRev || "__norev__";
+      return false;
+    }
+    const seen = new Set();
+    const done = [];
+    for (const j of Array.isArray(body.jobs) ? body.jobs : []) {
+      if (!j || j.dep_ref || j.status !== "done") continue;
+      const k = tlJobKey(j);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      done.push(j);
+    }
+    TL_FULL_HIST.jobs = done;
+    TL_FULL_HIST.forRev = body.revisions?.jobs || reqRev || null;
+    TL_FULL_HIST.loaded = true;
+    TL_FULL_HIST.ver += 1;
+    indexJobs(D);
+    if (FMENU === "tlhost" && filterMenuStillValid()) PENDING = true;
+    else drawTimeline();
+    return true;
+  } catch (e) {
+    if (seq !== TL_FULL_HIST.reqSeq || D?.id !== projId) return false;
+    TL_FULL_HIST.loading = false;
+    TL_FULL_HIST.inflightRev = null;
+    TL_FULL_HIST.errRev = reqRev || "__norev__";
+    if (!TL_FULL_HIST.loaded) etagClear("snapshot_full.json");
+    return false;
+  }
+}
+function ensureTlFullHist(range) {
+  if (!shouldFetchTlFullHist(range)) return;
+  loadTlFullHist(range);
+}
+let REAL_JOBS = [], REAL_JOBS_D = null, REAL_JOBS_ARR = null, REAL_JOBS_LEN = -1;
+function realJobsOf(d = D) {
+  const jobs = tlJobsOf(d);
+  if (REAL_JOBS_D === d && REAL_JOBS_ARR === jobs && REAL_JOBS_LEN === jobs.length) return REAL_JOBS;
+  let hasRef = false;
+  for (let i = 0; i < jobs.length; i++) if (jobs[i]?.dep_ref) { hasRef = true; break; }
+  REAL_JOBS = hasRef ? jobs.filter(x => !x?.dep_ref) : jobs;
+  REAL_JOBS_D = d; REAL_JOBS_ARR = jobs; REAL_JOBS_LEN = jobs.length;
+  return REAL_JOBS;
+}
 function indexJobs(d) {     // 任务与失败的尝试（collect._attempts）按车道索引，同步预聚合各计划项最晚结束时刻
-  JOBS_BY_LANE = byLane(d?.jobs); ATT_BY_LANE = byLane(d?.attempts); EPH_GRP = ephGroups(d);
+  const merged = tlJobsOf(d);
+  JOBS_BY_LANE = byLane(merged); ATT_BY_LANE = byLane(d?.attempts); EPH_GRP = ephGroups(d);
   for (const [id, g] of EPH_GRP) {
     JOBS_BY_LANE.set(id, g.lane.members.flatMap(x => JOBS_BY_LANE.get(x) || []));
     ATT_BY_LANE.set(id, g.lane.members.flatMap(x => ATT_BY_LANE.get(x) || []));
   }
-  const jobs = d?.jobs || null;
-  GROUP_FIN_MAP = buildGroupFinMap(jobs);
+  let hasRef = false;
+  for (let i = 0; i < merged.length; i++) if (merged[i]?.dep_ref) { hasRef = true; break; }
+  REAL_JOBS = hasRef ? merged.filter(x => !x?.dep_ref) : merged;
+  REAL_JOBS_D = d; REAL_JOBS_ARR = merged; REAL_JOBS_LEN = merged.length;
+  GROUP_FIN_MAP = hasPreAggFin(d) ? new Map() : buildGroupFinMap(merged);
   GROUP_FIN_D = d;
-  GROUP_FIN_JOBS = jobs;
-  GROUP_FIN_LEN = jobs ? jobs.length : 0;
+  GROUP_FIN_JOBS = merged;
+  GROUP_FIN_LEN = merged.length;
 }
 indexJobs(D);
 const jobsOf = lane => JOBS_BY_LANE.get(lane) || [];
@@ -350,11 +494,57 @@ const runFrac = j => { const a = jobT0(j), e = jobT1(j); return a != null && e >
 const ratioText = x => t("member.page_ratio_text", {cls: x.cls, src: x.src}) + (x.src.includes("×") ? "" : t("member.page_ratio_k", {k: f1(x.k, 2)}));
 // 多主机/多卡调色板（唯一实现，#259）：GPU、显存、CPU 与单机资源小图共用
 const CC = ["var(--accent)", ...MEMBER_PALETTE.slice(1, 8)];
+// 在线轻投影下资源曲线（history / util_hourly / cpu_hourly）经 resources.json 按需加载并独立维护；离线单文件直接读 D 内嵌字段。
+let RES_STATE = {
+  projectId: D?.id || "",
+  rev: null,
+  fetchedForRev: null,
+  loaded: false,
+  loading: false,
+  err: null,
+  errRev: null,
+  active: false,
+  reqSeq: 0,
+  inflightRev: null,
+  history: null,
+  history_step: null,
+  util_hourly: null,
+  cpu_hourly: null,
+  io: null,
+  ioEl: null,
+};
+const resHistory = (d = D) => (d?.lite ? (RES_STATE.history || []) : (d?.history || []));
+const resHistoryStep = (d = D) => (d?.lite ? (RES_STATE.history_step ?? d?.history_step ?? 0) : (d?.history_step || 0));
+const resUtilHourly = hid => (D?.lite ? RES_STATE.util_hourly?.[hid] : D?.util_hourly?.[hid]);
+const resCpuHourly = hid => (D?.lite ? RES_STATE.cpu_hourly?.[hid] : D?.cpu_hourly?.[hid]);
+function disconnectResObserver() {
+  try { RES_STATE.io?.disconnect?.(); } catch (e) {}
+  RES_STATE.io = null;
+  RES_STATE.ioEl = null;
+}
+function resetResState(pid = "") {
+  disconnectResObserver();
+  RES_STATE.projectId = pid;
+  RES_STATE.rev = null;
+  RES_STATE.fetchedForRev = null;
+  RES_STATE.loaded = false;
+  RES_STATE.loading = false;
+  RES_STATE.err = null;
+  RES_STATE.errRev = null;
+  RES_STATE.active = false;
+  RES_STATE.reqSeq += 1;
+  RES_STATE.inflightRev = null;
+  RES_STATE.history = null;
+  RES_STATE.history_step = null;
+  RES_STATE.util_hourly = null;
+  RES_STATE.cpu_hourly = null;
+  etagClear("resources.json");
+}
 // 按 host 预建历史索引（#259）：初始化与 setData 时重建，消除重复全表扫描 D.history
 let HIST_MAP = new Map();
 function rebuildHist(d) {
   HIST_MAP = new Map();
-  for (const r of d?.history || []) {
+  for (const r of resHistory(d)) {
     if (r.ok === false) continue;
     let a = HIST_MAP.get(r.host);
     if (!a) { a = []; HIST_MAP.set(r.host, a); }
@@ -404,7 +594,7 @@ function clipTipLines(items, {sortKey = null, unit = t("member.page_unit_item"),
   if (arr.length <= max) return arr.map(x => typeof x === "string" ? x : x.text);
   return [...arr.slice(0, max).map(x => typeof x === "string" ? x : x.text), t("member.page_tip_more", {n: arr.length - max, unit})];
 }
-const histStep = () => Math.max(D.interval || 120, D.history_step || 0);
+const histStep = () => Math.max(D.interval || 120, resHistoryStep(D));
 // 单条曲线的面积用渐变：贴着曲线最深、往下淡到透明（数据平稳时不会成一块实心方块）；底部一条淡的基线；mean 画这段的平均虚线；band 画多机最小/最大半透明包络带
 function chart({series, t0, t1, ymax, ymin = 0, fmt = v => f1(v), H = 46, thr = null, area = true, mean = false, band = null, hoverSeries = null}) {
   const W = 300, id = "ch" + chPrefix + chN++, gap = histStep() * 3.5;
@@ -1020,21 +1210,23 @@ function kpiCpuCard(map, hostColorIdx, since) {
 }
 
 function kpiJobsCard(map) {
-  const real = D.jobs.filter(j => !j.hold);
-  const n = s => real.filter(j => j.status === s).length, total = real.length;
+  const km = D.lite && D.lite_meta?.kpi_jobs ? D.lite_meta.kpi_jobs : null;
+  const real = km ? null : D.jobs.filter(j => !j.dep_ref && !j.hold);
+  const n = s => km ? (Number(km[s]) || 0) : real.filter(j => j.status === s).length;
+  const total = km ? (Number(km.total) || 0) : real.length;
   if (!total) return "";
   const actL = D.lanes.filter(l => !l.done_lane), doneL = D.lanes.filter(l => l.done_lane);
   const jobsNotes = [
     t("member.page_jobs_note", {total, done: n("done"), run: n("running"), q: n("queued")}) + (n("failed") ? t("member.page_jobs_failed_sfx", {n: n("failed")}) : ""),
-    t("member.page_jobs_lanes_note", {n: actL.length}) + (doneL.length ? t("member.page_jobs_done_lanes_note", {n: doneL.length, jobs: sum(doneL.map(l => l.total || 0))}) : ""),
+    t("member.page_jobs_lanes_note", {n: actL.length}) + (doneL.length ? t("member.page_jobs_done_lanes_note", {n: doneL.length, jobs: sum(doneL.map(l => laneCounts(l).total))}) : ""),
   ];
   const bar = segBar([["done", "var(--ok)"], ["running", "var(--accent)"], ["failed", "var(--bad)"]].map(([k, bg]) => ({w: n(k) / total * 100, bg})), {cls: "meter", tip: jobsNotes[0]});
   const laneRow = l => {
-    const k = laneKind(l);
+    const k = laneKind(l), lc = laneCounts(l);
     const lvl = k === "gone" || k === "returned" ? "bad" : k === "paused" || k === "holding" || k === "waiting" ? "warn" : "";
     return kpiItemHtml({
       main: esc(laneName(l, D.hosts)),
-      val: `${l.done ?? 0} / ${l.total ?? 0}`,
+      val: `${lc.done} / ${lc.total}`,
       valCls: lvl,
       sub: esc(laneState(l)),
       level: lvl,
@@ -1120,7 +1312,7 @@ function kpis() {
     const gpuSum = gl.length >= 4;
     const gname = g => multi ? hostShort(g.host) + ((g.host.gpus || []).length > 1 ? "·" + g.index : "") : "GPU" + g.index;
     const dot = (k, txt) => `<span class="nw"><span class="cdot" style="background:${CC[k % CC.length]}"></span> ${txt}</span>`;
-    const runN = D.jobs.filter(j => j.status === "running" && !j.hold).length;
+    const runN = D.lite && D.lite_meta?.kpi_jobs ? (Number(D.lite_meta.kpi_jobs.running) || 0) : D.jobs.filter(j => !j.dep_ref && j.status === "running" && !j.hold).length;
     const ctx = {multi, gpuSum, gname, dot, runN, since};
     out.push(kpiGpuCard(map, gl, ctx));
     out.push(kpiMemCard(map, gl, ctx));
@@ -1255,7 +1447,7 @@ function pageAlertLogTailBtn(a) {
     }, {cls: "al-lt"});
   }
   const key = String(a.key || "");
-  const jobs = Array.isArray(D.jobs) ? D.jobs : [];
+  const jobs = Array.isArray(D.jobs) ? D.jobs.filter(j => !j?.dep_ref) : [];
   if (!key || !jobs.length) return "";
   const lanes = Array.isArray(D.lanes) ? D.lanes : [];
   const laneById = id => lanes.find(x => x.id === id) || null;
@@ -1381,6 +1573,10 @@ function openKpi(id, triggerEl = null) {
   KPI_TRIGGER = triggerEl || document.querySelector?.(`.kpi[data-kpi="${id}"]`) || document.activeElement;
   renderKpiModal(false);
   document.getElementById("kpi-modal-bd")?.focus?.({preventScroll: true});
+  if ((id === "gpu" || id === "cpu") && D?.lite && LIVE) {
+    RES_STATE.active = true;
+    maybeLoadResources();
+  }
 }
 function closeKpi() {
   hideTip();
@@ -1410,8 +1606,8 @@ const evs = h => {
 };
 tlInit({get: (k, d) => LS.get(k, d), set: (k, v) => LS.set(k, v), now: () => NOW, draw: () => drawTimeline(),
   onDragEnd: () => { if (PENDING && frameVisible()) redraw(); },
-  all: () => { const js = D.jobs, t0s = [...js.map(jobT0).filter(Boolean), ...(D.attempts || []).map(x => x.t0)]; return tlSpan(t0s, t0s.length ? [...js.map(barT1).filter(Boolean), ...(D.hosts || []).map(h => expiryOf(h, NOW)?.t).filter(Boolean)] : []); },
-  near: () => D.jobs.map(j => [jobT0(j), barT1(j), j.status === "running" || j.status === "queued"])});
+  all: () => { const js = realJobsOf(D), t0s = [...js.map(jobT0).filter(Boolean), ...(D.attempts || []).map(x => x.t0)]; return tlSpan(t0s, t0s.length ? [...js.map(barT1).filter(Boolean), ...(D.hosts || []).map(h => expiryOf(h, NOW)?.t).filter(Boolean)] : []); },
+  near: () => realJobsOf(D).map(j => [jobT0(j), barT1(j), j.status === "running" || j.status === "queued"])});
 
 // 临时指令事件 → {act, okind, target, until, at, glob}：worker 记事件时就带这些字段；glob 是项目级的（所有主机，serve.proj_events 标的），
 // 与这台单独下的同种指令各自配对增撤
@@ -1469,11 +1665,12 @@ function ensurePgDataCache() {
   const lang = typeof langResolved === "function" ? langResolved() : "zh-CN";
   const evSig = pgEvSig(EV);
   const laneSig = pgLaneSig(D);
-  const jLen = D?.jobs?.length || 0, lLen = D?.lanes?.length || 0, aLen = D?.attempts?.length || 0;
+  const jLen = tlJobsOf(D).length, lLen = D?.lanes?.length || 0, aLen = D?.attempts?.length || 0;
+  const tlHistVer = TL_FULL_HIST.ver;
   const spLen = D?.spans?.length || 0, spTail = spLen ? (D.spans[spLen - 1]?.[1] ?? 0) : 0;
   if (PG_DATA_CACHE && PG_DATA_CACHE.dRef === D && PG_DATA_CACHE.evRef === EV && PG_DATA_CACHE.now === NOW
       && PG_DATA_CACHE.mode === mode && PG_DATA_CACHE.lang === lang && pgEvSigSame(PG_DATA_CACHE.evSig, evSig)
-      && PG_DATA_CACHE.laneSig === laneSig
+      && PG_DATA_CACHE.laneSig === laneSig && PG_DATA_CACHE.tlHistVer === tlHistVer
       && PG_DATA_CACHE.jLen === jLen && PG_DATA_CACHE.lLen === lLen && PG_DATA_CACHE.aLen === aLen
       && PG_DATA_CACHE.spLen === spLen && PG_DATA_CACHE.spTail === spTail) {
     PG_CACHE_STATS.dataHits++;
@@ -1485,7 +1682,7 @@ function ensurePgDataCache() {
   const runEtaIdx = buildRunEtaIndex();
   PG_DATA_CACHE = {
     rev: PG_CACHE_STATS.dataRev,
-    dRef: D, evRef: EV, now: NOW, mode, lang, evSig, laneSig, jLen, lLen, aLen, spLen, spTail,
+    dRef: D, evRef: EV, now: NOW, mode, lang, evSig, laneSig, tlHistVer, jLen, lLen, aLen, spLen, spTail,
     hostById,
     edges,
     runEtaIdx,
@@ -2124,7 +2321,7 @@ function timelineShownHosts(t0, t1, {mode, showAll, foldDone}) {
   const hiddenDoneIds = new Set();
   const extra = [...new Set([
     ...D.lanes.filter(l => !l.pool).map(l => l.host),
-    ...D.jobs.map(j => j.host),
+    ...realJobsOf(D).map(j => j.host),
     ...(D.attempts || []).map(j => j.host),
   ].filter(id => id && !D.hosts.some(h => h.id === id)))].map(hostOf);
   // 算力池伪主机那一组只放共享清单（#581、#671）；「按主机」视图下伪主机只保留未认领排队任务，已认领任务按 x.host 展开到对应物理机行（#732）
@@ -2231,7 +2428,7 @@ function drawTimeline() {
       return 26 + 7 * Math.min(4, multi ? gsOf(l).length : 0) + Math.max(textW(laneLabel(l) + laneTail(l, two)), two ? textW(parTag(l)) * 0.85 : 0);
     })]));
   const pre = timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning, hf, depShow, edges});
-  const hasAnyHistory = (D.jobs?.length || 0) > 0 || (D.attempts?.length || 0) > 0 || (D.lanes?.length || 0) > 0;
+  const hasAnyHistory = ((D.lite_meta?.jobs_total ?? D.jobs?.length) || 0) > 0 || (D.attempts?.length || 0) > 0 || (D.lanes?.length || 0) > 0;
   const emptyText = !rows.length
     ? (!hasAnyHistory && !(hostFilterOn && !shown.length) && !hideMsg ? t("member.page_tl_empty_none") : t("common.tl_empty_window"))
     : "";
@@ -2256,6 +2453,7 @@ function drawTimeline() {
     if (lg._tlh !== h) lg.innerHTML = lg._tlh = h;
   }   // 只列这段时间图上有的；拖着时每帧都调，没变不写
   ensureEvents();
+  ensureTlFullHist();
 }
 function timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning, hf, depShow, edges}) {
   let pre = "";
@@ -2306,7 +2504,7 @@ function timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning,
 // 同一格的几条依赖共用最后那根竖干、自然成束
 const DEPH = {id: null, ch: null, pos: null, edges: null};      // 高亮的是哪一格、它的上下游，以及当前时间线的块/折线几何（depLines 填，depAvoid 读）
 const JTAP = {id: null, t: 0};          // 触屏点任务条：第一次高亮，再点才跳到任务明细（tapTwice）
-const depEdges = (d = D) => (d?.jobs || []).flatMap(j => (j.deps || []).filter(([p]) => p === d.id).map(([, n]) => [n, j.id]));
+const depEdges = (d = D) => realJobsOf(d).flatMap(j => (j.deps || []).filter(([p]) => p === d.id).map(([, n]) => [n, j.id]));
 const depNext = es => { const m = new Map(); for (const [a, b] of es) (m.get(a) || m.set(a, []).get(a)).push(b); return m; };
 // 一格的整条上下游（只沿依赖，车道顺序不算）：它自己、祖先与子孙；没有上下游的给 null（不淡出别的）
 function depChain(id, edges) {
@@ -2468,8 +2666,8 @@ function hostLab(host, ev, y, h, c) {
 function hostRow(host, hb, ev, y, h, c) {
   // 逐次采样只留 24 小时：更早的、或看的区间超过一天半时用每小时平均（保留 30 天）
   const H = HIST(host.id), long = hostLong(c);
-  const gpuS = hostSeries(H.filter(p => p.busy), D.util_hourly?.[host.id], p => avg(p.busy), c, long);
-  const cpuS = hostSeries(H.filter(p => p.cpu_pct != null), D.cpu_hourly?.[host.id], p => p.cpu_pct, c, long);
+  const gpuS = hostSeries(H.filter(p => p.busy), resUtilHourly(host.id), p => avg(p.busy), c, long);
+  const cpuS = hostSeries(H.filter(p => p.cpu_pct != null), resCpuHourly(host.id), p => p.cpu_pct, c, long);
   const ub = y + (ev ? h - 15 : h - 2), Y = v => ub - (ub - y - 3) * v / 100;     // 利用率的底边与高度（GPU 与 CPU 同轴 0–100%；ev 时底边事件带下方留 4px 呼吸间距，#247）
   let s = "";
   for (const sg of gpuS.segs) {
@@ -2629,15 +2827,16 @@ function laneLab(l, gs, y, h, c, pk, dcArg = null) {
   pk ||= parPack(l, js, dcArg);
   const runHosts = l.shared && !l.away && !isSharedWait(l) ? sharedRunHosts(l) : [];
   const laneWhy = !l.done_lane && Array.isArray(l.eta_reasons) && l.eta_reasons.length ? l.eta_reasons.map(etaReasonText).filter(Boolean).join(t("member.page_semi_sep")) : "";
-  const lt = l.eph_spec ? t("member.page_lane_eph_tip", {host: hostOf(l.host).label || l.host, inst: [...new Set(l.inst.values())].join(t("member.page_list_sep")), done: l.done, total: l.total}) + (l.failed ? t("member.page_tl_cl_fail_sfx", {n: l.failed}) : "")
+  const lc = laneCounts(l);
+  const lt = l.eph_spec ? t("member.page_lane_eph_tip", {host: hostOf(l.host).label || l.host, inst: [...new Set(l.inst.values())].join(t("member.page_list_sep")), done: lc.done, total: lc.total}) + (l.failed ? t("member.page_tl_cl_fail_sfx", {n: l.failed}) : "")
     : l.shared && l.away ? (() => {
         const rn = js.filter(j => j.status === "running").length, dn = js.filter(j => j.status === "done").length, fn = js.filter(j => j.status === "failed").length;
         const W = sharedWhat(l.shared);
-        return t("member.page_lane_sh_away_tip", {lane: laneName(l, D.hosts), name: W.name, host: hostOf(l.away).label || l.away, groups: laneGroups(js).map(g => GROUPS[g]?.label || g).join(t("member.page_list_sep")) || "—", rn, dn, fn: fn ? t("member.page_tl_cl_fail_sfx", {n: fn}) : "", done: l.done, total: l.total, all: W.all, par: l.par || 1});
+        return t("member.page_lane_sh_away_tip", {lane: laneName(l, D.hosts), name: W.name, host: hostOf(l.away).label || l.away, groups: laneGroups(js).map(g => GROUPS[g]?.label || g).join(t("member.page_list_sep")) || "—", rn, dn, fn: fn ? t("member.page_tl_cl_fail_sfx", {n: fn}) : "", done: lc.done, total: lc.total, all: W.all, par: l.par || 1});
       })()
     : isSharedWait(l) ? t("member.page_lane_sh_wait_tip", {lane: laneName(l, D.hosts), n: js.length, state: laneState(l)}) + (l.eta_ts ? "\n" + t("member.page_lane_sh_eta", {eta: etaRangeText(l.eta_ts, laneEtaHi(l))}) : "") + (laneWhy ? "\n" + t("member.page_done_reasons_note", {list: laneWhy}) : "")
     : l.away ? t("member.page_lane_away_tip", {lane: laneName(l, D.hosts), id: l.id, q: l.queue ? " · " + l.queue : "", to: hostOf(l.host).label || l.host, from: hostOf(l.away).label || l.away})
-    : t("member.page_lane_tip_hdr", {lane: laneName(l, D.hosts), id: l.id, q: l.queue ? " · " + l.queue : "", groups: laneGroups(js).map(g => GROUPS[g]?.label || g).join(t("member.page_list_sep")) || "—", done: l.done, total: l.total, queued: js.filter(j => j.status === "queued").length}) + (l.failed ? t("member.page_tl_cl_fail_sfx", {n: l.failed}) : "") + "\n"
+    : t("member.page_lane_tip_hdr", {lane: laneName(l, D.hosts), id: l.id, q: l.queue ? " · " + l.queue : "", groups: laneGroups(js).map(g => GROUPS[g]?.label || g).join(t("member.page_list_sep")) || "—", done: lc.done, total: lc.total, queued: js.filter(j => j.status === "queued").length}) + (l.failed ? t("member.page_tl_cl_fail_sfx", {n: l.failed}) : "") + "\n"
       + (l.shared ? t("member.page_lane_sh_desc", {name: sharedWhat(l.shared).name, who: sharedWhat(l.shared).who, all: sharedWhat(l.shared).all, par: l.par || 1, run: l.running_n || 0}) + (runHosts.length ? "\n" + t("member.page_lane_sh_dist", {list: runHosts.map(([hid, cnt]) => `${hostShort(hostOf(hid))} ${cnt}`).join(t("member.page_list_sep"))}) : "") + t("member.page_lane_sh_order") + "\n"
         : l.par > 1 ? t("member.page_lane_par_desc", {par: l.par, run: l.running_n || 0}) + "\n" : "")
       + laneState(l)
@@ -2770,7 +2969,7 @@ function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx, dcArg = null) {
     if (bar.vis) c.seen.add(jobSeenKey(j));
     const barSt = j.status === "failed" && j.killed ? "stopped" : j.status;
     // 运行中的填色到“现在”：条从开始画到预计结束，条上的百分比也是现在线在条上的位置（runFrac）；按步数比例会因启动、加载那段没有步数、多段任务只报当前这段而对不上（Issue #33），步数进度写在悬停里
-    let out = `<g class="jg${DEPH.ch?.has(j.id) ? " on" : ""}" data-j="${esc(j.id)}">` + jobBar(barSt, j.hold, xa, yy, w, bh, col, j.status === "running" ? (c.cl(NOW) - xa) / w : 0, `class="j" data-id="${esc(j.id)}" ${tip(tt)}`);
+    let out = `<g class="jg${DEPH.ch?.has(j.id) ? " on" : ""}" data-j="${esc(j.id)}">` + jobBar(barSt, j.hold, xa, yy, w, bh, col, j.status === "running" ? (c.cl(NOW) - xa) / w : 0, `class="j" data-id="${esc(j.id)}" data-lane="${esc(j.lane)}" ${tip(tt)}`);
     if (bar.showLabel) {     // 超 4 道压细后不写字，悬停照给完整信息（#178）
       // 占位任务的斜纹已表明暂停，只加 ⏸；挂起的是在跑的任务被 SIGSTOP，写明；失败/被终止加 ✕/⊘ 避开左侧强调边
       const lab = barName(j) + (stale ? ` · ${t("member.page_job_after_stale_tag")}` : j.status !== "running" || j.hold || j.suspended ? "" : j.overrun_min ? " · " + t("member.page_overrun") : j.eta_source === "无估时" ? " · " + t("member.page_no_est") : jPrep(j) ? ` · ${jPrep(j).label}` : ` · ${Math.round(runFrac(j) * 100)}%`);
@@ -2856,6 +3055,38 @@ function syncGroupRowState() {
 function selectGroupFilter(gid) {
   const cur = LS.get("gfilter", ""), next = cur === gid ? "" : gid;
   LS.set("gfilter", next);
+  if (D?.lite && LIVE) {
+    if (next) {
+      const g = (D.groups || []).find(x => x.id === next);
+      const gOpen = g ? (g.running || 0) + (g.queued || 0) + (g.failed || 0) + (g.unknown || 0) : 1;
+      GF_AUTO_ALL = JDET_NET.status === "active" && g && gOpen === 0 && (g.total || 0) > 0;
+      if (GF_AUTO_ALL) JDET_NET.status = "all";
+      JDET_NET.group = next;
+      JDET_NET.offset = 0;
+      JDET_NET.focusNote = "";
+      JDET_NET.focusHlKey = "";
+      JDET_NET.focusIdx = null;
+      const det = document.querySelector("details.jobs");
+      if (det) {
+        det.open = true;
+        SS.set("jobsOpen", true);
+        hydrateLazy(det, true);
+        det.scrollIntoView?.({behavior: "smooth", block: "start"});
+      }
+      loadJobsPage();
+    } else {
+      if (GF_AUTO_ALL) { JDET_NET.status = "active"; GF_AUTO_ALL = false; }
+      JDET_NET.group = "";
+      JDET_NET.offset = 0;
+      JDET_NET.focusNote = "";
+      JDET_NET.focusHlKey = "";
+      JDET_NET.focusIdx = null;
+      if (JDET_NET.loaded) loadJobsPage();
+      else patchJobDetails();
+    }
+    syncGroupRowState();
+    return;
+  }
   if (next) {
     const q = SS.get("jq", "").trim().toLowerCase(), cnt = jobDetailsCounts(next, q);
     // 依据实际 jobDetailsCounts().open（含失败任务）判断，仅在无未完成项且有任务时临时放开，不覆盖持久化偏好
@@ -2878,7 +3109,7 @@ function selectGroupFilter(gid) {
 }
 function groupsDoneList() {
   const finMap = getGroupFinMap(D);
-  const fin = g => finMap.get(g.id) || 0;
+  const fin = g => (typeof g?.fin_ts === "number" && Number.isFinite(g.fin_ts) && g.fin_ts >= 0) ? g.fin_ts : (finMap.get(g.id) || 0);
   const many = D.groups.length > COMPACT.groups;
   const old = g => g.status === "完成" && (many || fin(g) < NOW - 86400);
   return {fin, many, old, done: D.groups.filter(old).sort((a, b) => fin(a) - fin(b))};
@@ -2912,7 +3143,7 @@ function groupsCard(doneList = null) {
 /* ---------- 运行中 ---------- */
 function runningCard() {
   // 一条车道里在跑的每一条都列（并行清单、同一临时实例上同时跑的几条，#674）
-  const run = D.jobs.filter(j => j.status === "running"), many = run.length > COMPACT.run, compact = many && LS.get("runview", "compact") === "compact";
+  const run = D.jobs.filter(j => !j.dep_ref && j.status === "running"), many = run.length > COMPACT.run, compact = many && LS.get("runview", "compact") === "compact";
   const items = compact ? "" : D.lanes.map(l => {
     const rs = jobsOf(l.id).filter(x => x.status === "running");
     if (!rs.length) return l.unfinished ? `<div class="job sm" style="color:${l.paused ? "var(--warn)" : l.alive || l.managed || l.started === false ? "var(--muted)" : "var(--bad)"}">${esc(laneName(l, D.hosts))}${t("member.page_colon")}${l.paused ? "⏸ " + esc(laneState(l)) : l.alive ? esc(t("member.page_run_wait_next")) : esc(laneState(l))}</div>` : "";
@@ -3113,9 +3344,15 @@ function resourcesCardInner() {
     const head = `<span class="cdot" style="background:${st.dot}" ${tip(st.tip)}></span> ${esc(h.label)} ${hostStateBadge(h, NOW)}${tagsHtml ? " " + tagsHtml : ""}${outOfScopeBadge(h)}${exHtml ? ` <span class="sm mut">· ${exHtml}</span>` : ""}${h.stale ? ` <span class="sm${opL ? " mut" : ""}"${opL ? "" : ' style="color:var(--bad)"'}>${esc(t("member.page_res_stale", {at: ts(h.last_ok)}))}</span>` : ""}`;
     out.push(block(head, chips, tiles.length ? tiles : [`<div class="sm mut">${esc(t("member.page_no_data"))}</div>`], h.pool_label || ""));
   }
+  const resBanner = D.lite && D.lite_meta?.history_omitted
+    ? (RES_STATE.err
+      ? `<div class="res-loading sm" role="alert"><span class="jdet-err">${esc(t("member.page_res_load_err", {msg: RES_STATE.err}))}</span><button type="button" class="btn" data-res-retry>${esc(t("member.page_retry"))}</button></div>`
+      : !RES_STATE.loaded ? `<div class="res-loading sm mut" role="status">${esc(t("member.page_res_loading"))}</div>` : "")
+    : (D.lite && RES_STATE.err
+      ? `<div class="res-loading sm" role="alert"><span class="jdet-err">${esc(t("member.page_res_load_err", {msg: RES_STATE.err}))}</span><button type="button" class="btn" data-res-retry>${esc(t("member.page_retry"))}</button></div>` : "");
   return `<div class="card" id="res-sec" style="margin-top:10px"><div class="row"><span class="hd">${esc(t("member.page_res_title"))}</span>${helpTip("p_resources")}<span class="sm mut hide-sm">${esc(t("member.page_res_sub"))}</span><span class="sp"></span>
     <div class="seg">${[6, 24].map(v => `<button data-rw="${v}" class="${v === hrs ? "on" : ""}">${esc(t("member.page_res_hrs", {n: v}))}</button>`).join("")}</div></div>
-    ${out.length ? out.join("") : `<div class="sm mut" style="margin-top:8px">${esc(t("member.page_res_empty"))}</div>`}</div>`;
+    ${resBanner}${out.length ? out.join("") : `<div class="sm mut" style="margin-top:8px">${esc(t("member.page_res_empty"))}</div>`}</div>`;
 }
 function resourcesCard() {
   const open = !!SS.get("resOpen", false);
@@ -3168,19 +3405,178 @@ function storageChip(sg, sh, loc, lb, wd) {
   return `<span class="chip" ${tip(lines.join("\n"))}${sg.burst ? ` style="color:var(--warn);font-weight:600"` : ""}>${esc(label)}</span>`;
 }
 
-/* ---------- 任务明细（默认折叠） ---------- */
-const JDET_INIT = 12, JDET_STEP = 50;
-const JDET_ORDER = {running: 0, failed: 1, queued: 2, done: 3};
+function resCardFolded() {
+  if (!D) return false;
+  if (EMBED) return true;
+  return D.hosts.filter(h => !h.pool && (!h.returned || retShown(h))).length >= 4;
+}
+function resAreaActive() {
+  if (!LIVE || !D?.lite) return false;
+  if (KPI_OPEN === "gpu" || KPI_OPEN === "cpu") return true;
+  const det = document.querySelector?.("details.res");
+  if (det) return !!det.open && RES_STATE.active;
+  if (resCardFolded()) return !!SS.get("resOpen", false) && RES_STATE.active;
+  return RES_STATE.active;
+}
+function shouldFetchResources(force = false) {
+  if (!LIVE || !D?.lite || !D?.revisions?.resources) return false;
+  if (!force && !resAreaActive()) return false;
+  if (!force && !RES_STATE.loaded && !D.lite_meta?.history_omitted) return false;
+  if (!force && RES_STATE.loaded && (RES_STATE.rev === D.revisions.resources || RES_STATE.fetchedForRev === D.revisions.resources)) return false;
+  if (!force && RES_STATE.errRev === D.revisions.resources) return false;
+  if (RES_STATE.loading && RES_STATE.inflightRev === D.revisions.resources) return false;
+  return true;
+}
+async function loadResources({force = false} = {}) {
+  if (!shouldFetchResources(force)) return false;
+  const projId = D.id, reqRev = D.revisions.resources;
+  const seq = ++RES_STATE.reqSeq;
+  RES_STATE.loading = true;
+  RES_STATE.inflightRev = reqRev;
+  if (!RES_STATE.loaded) etagClear("resources.json");
+  try {
+    const res = await etagFetch("resources.json", "resources.json", undefined, () => seq === RES_STATE.reqSeq && D?.id === projId);
+    if (res.stale || seq !== RES_STATE.reqSeq || D?.id !== projId) return false;
+    RES_STATE.loading = false;
+    RES_STATE.inflightRev = null;
+    RES_STATE.err = null;
+    RES_STATE.errRev = null;
+    if (res.notModified) {
+      RES_STATE.loaded = true;
+      RES_STATE.rev = reqRev;
+      RES_STATE.fetchedForRev = reqRev;
+      return false;
+    }
+    const body = res.body || {};
+    if (body.id && body.id !== projId) { RES_STATE.errRev = reqRev; return false; }
+    RES_STATE.history = Array.isArray(body.history) ? body.history : [];
+    RES_STATE.history_step = body.history_step ?? null;
+    RES_STATE.util_hourly = body.util_hourly || {};
+    RES_STATE.cpu_hourly = body.cpu_hourly || {};
+    RES_STATE.rev = body.resources_rev || reqRev;
+    RES_STATE.fetchedForRev = reqRev;
+    RES_STATE.loaded = true;
+    rebuildHist(D);
+    if (TL.d) PENDING = true;
+    else redraw();
+    return true;
+  } catch (e) {
+    if (seq !== RES_STATE.reqSeq || D?.id !== projId) return false;
+    RES_STATE.loading = false;
+    RES_STATE.inflightRev = null;
+    RES_STATE.err = e?.message || String(e);
+    RES_STATE.errRev = reqRev;
+    if (!RES_STATE.loaded) etagClear("resources.json");
+    if (TL.d) PENDING = true;
+    else redraw();
+    return false;
+  }
+}
+function maybeLoadResources(opts) {
+  if (!LIVE || !D?.lite) return;
+  if (shouldFetchResources(!!opts?.force)) loadResources(opts);
+}
+function syncResourcesObserver() {
+  if (!LIVE || !D?.lite || !D?.revisions?.resources) { disconnectResObserver(); return; }
+  if (resCardFolded() && !SS.get("resOpen", false)) { disconnectResObserver(); return; }
+  if (RES_STATE.active) { disconnectResObserver(); maybeLoadResources(); return; }
+  if (!D.lite_meta?.history_omitted && !RES_STATE.loaded) return;
+  if (typeof IntersectionObserver !== "function") {
+    Promise.resolve().then(() => {
+      if (!LIVE || !D?.lite || RES_STATE.active) return;
+      if (resCardFolded() && !SS.get("resOpen", false)) return;
+      RES_STATE.active = true;
+      maybeLoadResources();
+    });
+    return;
+  }
+  const el = document.getElementById("res-sec");
+  if (!el) return;
+  if (RES_STATE.io && RES_STATE.ioEl === el) return;
+  disconnectResObserver();
+  RES_STATE.ioEl = el;
+  RES_STATE.io = new IntersectionObserver(entries => {
+    if (!entries.some(x => x.isIntersecting)) return;
+    disconnectResObserver();
+    RES_STATE.active = true;
+    maybeLoadResources();
+  });
+  RES_STATE.io.observe(el);
+}
+
+/* ---------- 任务明细（默认折叠；在线轻投影走 jobs.json 分页） ---------- */
+const JDET_INIT = 12, JDET_STEP = 50, JDET_PAGE_LIMIT = 12;
+const JDET_ORDER = {running: 0, failed: 1, queued: 2, unknown: 3, done: 4};
+const JDET_STATUSES = ["active", "all", "running", "queued", "failed", "unknown", "done"];
+const jdetStatusFromPref = v => (v === "open" ? "active" : JDET_STATUSES.includes(v) ? v : "active");
+let JDET_NET = {
+  projectId: D?.id || "",
+  lane: "",
+  status: jdetStatusFromPref(LS.get("filter", "open")),
+  group: LS.get("gfilter", ""),
+  q: SS.get("jq", ""),
+  offset: 0,
+  limit: JDET_PAGE_LIMIT,
+  total: null,
+  hasMore: false,
+  items: [],
+  jobsRev: null,
+  inflightRev: null,
+  loaded: false,
+  loading: false,
+  err: null,
+  reqSeq: 0,
+  queryKey: "",
+  focus: null,
+  focusIdx: null,
+  focusNote: "",
+  focusHlKey: "",
+  revRetries: 0,
+};
+let JQ_NET_T = 0;
+function resetJobsNetState(pid = "") {
+  clearTimeout(JQ_NET_T); JQ_NET_T = 0;
+  JDET_NET.projectId = pid;
+  JDET_NET.lane = "";
+  JDET_NET.status = jdetStatusFromPref(LS.get("filter", "open"));
+  JDET_NET.group = LS.get("gfilter", "");
+  JDET_NET.q = SS.get("jq", "");
+  JDET_NET.offset = 0;
+  JDET_NET.limit = JDET_PAGE_LIMIT;
+  JDET_NET.total = null;
+  JDET_NET.hasMore = false;
+  JDET_NET.items = [];
+  JDET_NET.jobsRev = null;
+  JDET_NET.inflightRev = null;
+  JDET_NET.loaded = false;
+  JDET_NET.loading = false;
+  JDET_NET.err = null;
+  JDET_NET.reqSeq += 1;
+  JDET_NET.queryKey = "";
+  JDET_NET.focus = null;
+  JDET_NET.focusIdx = null;
+  JDET_NET.focusNote = "";
+  JDET_NET.focusHlKey = "";
+  JDET_NET.revRetries = 0;
+  etagClear("jobs.json");
+}
+function jdetNeedsLoad() {
+  if (!D?.lite || !LIVE) return false;
+  const curRev = D.revisions?.jobs || "";
+  const stale = !JDET_NET.loaded || !!(curRev && JDET_NET.jobsRev !== curRev);
+  if (!stale) return false;
+  return !JDET_NET.loading || JDET_NET.inflightRev !== curRev;
+}
 function matchJobQ(j, q) {
   if (!q) return true;
   const hay = [j.id, j.artifact_dir, j.last_line, j.fail_reason].filter(Boolean).join("\n").toLowerCase();
   return hay.includes(q);
 }
 function matchJob(j, filt, gf, q) {
-  return (!gf || j.group === gf) && (filt === "all" || (filt === "failed" ? j.status === "failed" : j.status !== "done")) && matchJobQ(j, q);
+  return !j?.dep_ref && (!gf || j.group === gf) && (filt === "all" || (filt === "failed" ? j.status === "failed" : j.status !== "done")) && matchJobQ(j, q);
 }
 function jobDetailsCounts(gf, q) {
-  const base = D.jobs.filter(j => (!gf || j.group === gf) && matchJobQ(j, q));
+  const base = D.jobs.filter(j => !j.dep_ref && (!gf || j.group === gf) && matchJobQ(j, q));
   return {
     open: base.filter(j => j.status !== "done").length,
     all: base.length,
@@ -3243,6 +3639,7 @@ function jobDetailsBody(filt, gf, q, tables) {
     return js;
   };
   const laneBlock = (l, js) => {
+    const lc = laneCounts(l);
     const lim = Math.max(JDET_INIT, Number(more[l.id]) || JDET_INIT), hidden = Math.max(0, js.length - lim);
     const nextBatch = Math.min(hidden, JDET_STEP), canFold = lim > JDET_INIT && js.length > JDET_INIT;
     const pager = hidden || canFold ? `<tr class="m-empty"><td colspan="7">${hidden ? `<span class="more" data-more="${esc(l.id)}">${esc(t("member.page_jdet_more", {batch: nextBatch, left: hidden}))}</span>` : ""}${hidden && canFold ? " · " : ""}${canFold ? `<span class="more" data-less="${esc(l.id)}">${esc(t("member.page_jdet_less"))}</span>` : ""}</td></tr>` : "";
@@ -3265,7 +3662,7 @@ function jobDetailsBody(filt, gf, q, tables) {
         <td class="r hide-sm">${tsNear(jobT0(j))}</td><td class="r" data-label="${dlEnd}">${tsNear(jobT1(j))}</td><td class="mono ${out.cls} ell hide-sm" style="max-width:340px" ${out.tip ? tip(out.tip) : ""}>${esc(out.txt)}</td></tr>`; }).join("")}
       ${pager}</table>`;
     if (tables) tables.set(l.id, table);
-    return `<details class="lane" data-lane="${esc(l.id)}" data-mk="lane:${esc(l.id)}" ${opened ? (opened.includes(l.id) ? "open" : "") : "open"}><summary><b>${esc(laneName(l, D.hosts))}</b> <span class="sm mut">${esc(laneGroups(jobsOf(l.id)).map(gshort).map(g => g + " · ").join("") + t("member.page_jdet_lane_done", {done: l.done ?? 0, total: l.total ?? 0}))}</span></summary>
+    return `<details class="lane" data-lane="${esc(l.id)}" data-mk="lane:${esc(l.id)}" ${opened ? (opened.includes(l.id) ? "open" : "") : "open"}><summary><b>${esc(laneName(l, D.hosts))}</b> <span class="sm mut">${esc(laneGroups(jobsOf(l.id)).map(gshort).map(g => g + " · ").join("") + t("member.page_jdet_lane_done", {done: lc.done, total: lc.total}))}</span></summary>
       <div class="scroll"${tables ? " data-own" : ""}>${tables ? "" : table}</div></details>`;
   };
   const actL = D.lanes.filter(l => !l.done_lane), doneL = D.lanes.filter(l => l.done_lane);
@@ -3315,8 +3712,319 @@ function groupFilterHtml(gf) {
   }
   return `<div class="gfilt"><button data-g="" class="${gf ? "" : "on"}">${esc(t("member.page_jdet_all_grp"))}</button>${D.groups.map(g => `<button data-g="${esc(g.id)}" class="${gf === g.id ? "on" : ""}"><span class="dot" style="background:${esc(g.color)}"></span>${esc(g.label)}</button>`).join("")}</div>`;
 }
+function jdetLaneObj(laneId) {
+  return (D?.lanes || []).find(x => x.id === laneId) || {id: laneId, label: laneId, host: ""};
+}
+function jdetLaneLabel(laneId) {
+  const l = jdetLaneObj(laneId);
+  return laneName(l, D.hosts);
+}
+function jdetStatusFilterHtml(cur) {
+  return `<div class="seg jdet-status">${JDET_STATUSES.map(k =>
+    `<button type="button" data-jstatus="${k}" class="${k === cur ? "on" : ""}" aria-pressed="${k === cur ? "true" : "false"}">${esc(t("member.page_jdet_st_" + k))}</button>`
+  ).join("")}</div>`;
+}
+function jdetLaneFilterHtml(laneVal) {
+  const lanes = D?.lanes || [];
+  if (lanes.length <= 1) return "";
+  if (lanes.length > 5) {
+    return filterMenu({
+      key: "jlane",
+      prefix: t("member.page_jdet_lane_pfx"),
+      allLabel: t("member.page_jdet_lane_all_n", {n: lanes.length}),
+      value: laneVal,
+      active: !!laneVal,
+      options: [
+        {value: "", label: t("member.page_jdet_lane_all_n", {n: lanes.length})},
+        ...lanes.map(l => ({value: l.id, label: laneName(l, D.hosts), search: `${l.id} ${laneName(l, D.hosts)} ${l.queue || ""}`})),
+      ],
+      open: FMENU === "jlane",
+      ariaLabel: t("member.page_jdet_lane_aria"),
+      searchPlaceholder: t("member.page_jdet_lane_search"),
+    });
+  }
+  return `<div class="gfilt" role="group" aria-label="${esc(t("member.page_jdet_lane_aria"))}"><button type="button" data-jlane="" class="${laneVal ? "" : "on"}">${esc(t("member.page_jdet_lane_all"))}</button>${lanes.map(l =>
+    `<button type="button" data-jlane="${esc(l.id)}" class="${laneVal === l.id ? "on" : ""}">${esc(laneName(l, D.hosts))}</button>`
+  ).join("")}</div>`;
+}
+function jdetNetRowHtml(j, idx, runIdx) {
+  const l = jdetLaneObj(j.lane);
+  const dlEst = esc(t("member.page_jdet_dl_est")), dlUsed = esc(t("member.page_jdet_dl_used")), dlEnd = esc(t("member.page_jdet_dl_end"));
+  const est = j.dur_min == null ? "—" : j.est_min == null || Math.abs(j.dur_min - j.est_min) > .5
+    ? `<span style="border-bottom:1px dotted var(--muted)" ${tip((j.est_min != null ? t("member.page_jdet_est_list", {dur: dur(j.est_min * 60)}) : t("member.page_jdet_est_none")) + t("member.page_jdet_est_src", {src: j.dur_src}))}>${dur(j.dur_min * 60)}</span>` : dur(j.est_min * 60);
+  const prog = j.status === "running" && j.progress ? ` <span class="sm num mut nw">${j.progress[0]}/${j.progress[1]}</span>` : "";
+  const jHostGpus = hostOf(j.host || l.host)?.gpus || [];
+  const jGpuBadge = (j.gpus?.length > 1 || (j.gpu_n != null && j.gpu_n !== 1))
+    ? ` <span class="badge b-mute tag-sm num">${esc(gpuIndexText(j, jHostGpus))}</span>` : "";
+  const jMultiGpu = (jobGpuCount(j) || 0) > 1;
+  const jVdCompact = jMultiGpu ? vramDistHtml(j, jHostGpus, {compact: true}) : "";
+  const out = jobOutCell(j, runIdx);
+  const ltBtn = pageJobLogTailBtn(j, l);
+  const drHtml = typeof colabDriveResultHtml === "function" ? colabDriveResultHtml(j, {compact: true}) : "";
+  const key = `${j.lane}\0${j.id}`;
+  const isHl = !!JDET_NET.focusHlKey && JDET_NET.focusHlKey === key && (JDET_NET.focusIdx == null || JDET_NET.focusIdx - JDET_NET.offset === idx);
+  const cls = [j.status === "running" ? "run" : "", isHl ? "hl" : ""].filter(Boolean).join(" ");
+  const laneSub = (D.lanes || []).length > 1 ? `<div class="sm mut ell jdet-lane">${esc(laneName(l, D.hosts))}</div>` : "";
+  return `<tr id="job-${esc(j.lane)}-${esc(j.id)}" data-jidx="${idx}" data-job-lane="${esc(j.lane)}" data-job-id="${esc(j.id)}"${cls ? ` class="${cls}"` : ""}>`
+    + `<td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${jGpuBadge}${ltBtn ? ` ${ltBtn}` : ""}${laneSub}${jVdCompact ? `<div class="sm jdet-vram">${jVdCompact}</div>` : ""}${drHtml}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip(t("member.page_job_art", {dir: j.artifact_dir}))}>${esc(t("member.page_jdet_art", {dir: j.artifact_dir}))}</div>` : ""}</td>`
+    + `<td>${badge(...stOf(j))}${prog}${j.host ? ` <span class="sm mut nw">${esc(awayText(j))}</span>` : ""}</td><td class="r" data-label="${dlEst}">${est}</td><td class="r" data-label="${dlUsed}">${j.actual_min != null ? dur(j.actual_min * 60) : j.elapsed_min != null ? dur(j.elapsed_min * 60) : "—"}</td>`
+    + `<td class="r hide-sm">${tsNear(jobT0(j))}</td><td class="r" data-label="${dlEnd}">${tsNear(jobT1(j))}</td><td class="mono ${out.cls} ell hide-sm" style="max-width:340px" ${out.tip ? tip(out.tip) : ""}>${esc(out.txt)}</td></tr>`;
+}
+function jdetNetBodyHtml() {
+  JDET_OCC_SIG = runOccSig(EV);
+  const parts = [];
+  if (JDET_NET.focusNote) parts.push(`<div class="sm mut jdet-note" role="status">${esc(JDET_NET.focusNote)}</div>`);
+  if (JDET_NET.err) {
+    parts.push(`<div class="sm jdet-note" role="alert"><span class="jdet-err">${esc(t("member.page_jdet_load_err", {msg: JDET_NET.err}))}</span><button type="button" class="btn" data-jretry>${esc(t("member.page_retry"))}</button></div>`);
+  }
+  if (!JDET_NET.loaded && JDET_NET.loading) {
+    parts.push(`<div class="sm mut jdet-empty" role="status">${esc(t("member.page_jdet_loading"))}</div>`);
+    return parts.join("");
+  }
+  if (!JDET_NET.loaded) {
+    if (!JDET_NET.err) parts.push(`<div class="sm mut jdet-empty" role="status">${esc(t("member.page_jdet_loading"))}</div>`);
+    return parts.join("");
+  }
+  const items = JDET_NET.items || [], total = JDET_NET.total ?? 0;
+  if (!items.length) {
+    const filtered = !!(JDET_NET.q.trim() || JDET_NET.status !== "all" || JDET_NET.group || JDET_NET.lane);
+    parts.push(`<div class="sm mut jdet-empty">${esc(t("member.page_jdet_empty") + (filtered ? t("member.page_jdet_empty_hint") : ""))}</div>`);
+    if (JDET_NET.offset > 0) {
+      parts.push(`<div class="jdet-pager"><span class="sm mut num">${esc(t("member.page_jdet_page_zero"))}</span><span class="sp"></span><button type="button" class="btn" data-jpage="prev"${JDET_NET.loading ? " disabled" : ""}>${esc(t("member.page_jdet_prev"))}</button></div>`);
+    }
+    return parts.join("");
+  }
+  const runIdx = buildRunEtaIndex();
+  const table = `<div class="scroll"><table class="jdet jdet-net"><tr class="m-hd"><th>${esc(t("member.page_jdet_th_job"))}</th><th>${esc(t("member.page_jdet_th_st"))}</th><th class="r">${esc(t("member.page_jdet_th_est"))}</th><th class="r">${esc(t("member.page_jdet_th_used"))}</th><th class="r hide-sm">${esc(t("member.page_jdet_th_start"))}</th><th class="r">${esc(t("member.page_jdet_th_end"))}</th><th class="hide-sm">${esc(t("member.page_jdet_th_out"))}</th></tr>${items.map((j, i) => jdetNetRowHtml(j, i, runIdx)).join("")}</table></div>`;
+  const from = JDET_NET.offset + 1, to = Math.min(JDET_NET.offset + items.length, total);
+  const pages = Math.max(1, Math.ceil(total / JDET_NET.limit));
+  const cur = Math.min(pages, Math.floor(JDET_NET.offset / JDET_NET.limit) + 1);
+  const rangeTxt = total > 0 ? t("member.page_jdet_page_range", {from, to, total}) : t("member.page_jdet_page_zero");
+  const pager = `<div class="jdet-pager"><span class="sm mut num">${esc(rangeTxt)}</span>${JDET_NET.loading ? `<span class="sm mut">${esc(t("member.page_jdet_loading"))}</span>` : ""}<span class="sp"></span><button type="button" class="btn" data-jpage="prev"${JDET_NET.offset <= 0 || JDET_NET.loading ? " disabled" : ""}>${esc(t("member.page_jdet_prev"))}</button><span class="sm mut num">${esc(t("member.page_jdet_page_num", {cur, pages}))}</span><button type="button" class="btn" data-jpage="next"${!JDET_NET.hasMore || JDET_NET.loading ? " disabled" : ""}>${esc(t("member.page_jdet_next"))}</button></div>`;
+  parts.push(table, pager);
+  return parts.join("");
+}
+function jdetQueryKey({lane, status, group, q, offset, limit, focus}) {
+  return JSON.stringify([D?.id || "", lane || "", status || "active", group || "", (q || "").trim(), offset || 0, limit || JDET_PAGE_LIMIT, focus?.lane || "", focus?.id || ""]);
+}
+function highlightFocusedJobRow(lane, id) {
+  const body = document.getElementById("jdet-body");
+  if (!body) return;
+  const rows = body.querySelectorAll?.("tr[data-job-id]") || [];
+  let row = null;
+  if (JDET_NET.focusIdx != null) {
+    const localIdx = JDET_NET.focusIdx - JDET_NET.offset;
+    for (const r of rows) {
+      if (Number(r.dataset?.jidx) === localIdx && r.dataset?.jobLane === lane && r.dataset?.jobId === id) { row = r; break; }
+    }
+  }
+  if (!row) {
+    for (const r of rows) {
+      if (r.dataset?.jobLane === lane && r.dataset?.jobId === id) { row = r; break; }
+    }
+  }
+  if (!row) return;
+  row.classList?.add?.("hl");
+  row.scrollIntoView?.({block: "center"});
+  const key = `${lane}\0${id}`;
+  setTimeout(() => {
+    if (JDET_NET.focusHlKey === key) JDET_NET.focusHlKey = "";
+    row.classList?.remove?.("hl");
+  }, 2500);
+}
+async function loadJobsPage({focus = null, allowRelax = false, silent = false, forceRev = null} = {}) {
+  if (!LIVE || !D?.lite) return false;
+  const projId = D.id;
+  const lane = JDET_NET.lane || "", status = JDET_NET.status || "active", group = JDET_NET.group || "", q = (JDET_NET.q || "").trim();
+  const offset = Math.max(0, Number(JDET_NET.offset) || 0), limit = Math.max(1, Math.min(200, Number(JDET_NET.limit) || JDET_PAGE_LIMIT));
+  const reqRev = forceRev != null ? forceRev : (D.revisions?.jobs ?? JDET_NET.jobsRev ?? "");
+  const qKey = jdetQueryKey({lane, status, group, q, offset, limit, focus});
+  if (qKey !== JDET_NET.queryKey || forceRev != null) etagClear("jobs.json");
+  const qs = new URLSearchParams();
+  qs.set("offset", String(offset));
+  qs.set("limit", String(limit));
+  if (status) qs.set("status", status);
+  if (lane) qs.set("lane", lane);
+  if (group) qs.set("group", group);
+  if (q) qs.set("q", q);
+  if (focus?.lane && focus?.id) { qs.set("focus_lane", focus.lane); qs.set("focus_id", focus.id); }
+  if (reqRev) qs.set("rev", String(reqRev));
+  const seq = ++JDET_NET.reqSeq;
+  JDET_NET.loading = true;
+  JDET_NET.inflightRev = reqRev || "";
+  JDET_NET.err = null;
+  if (!silent) patchJobDetails();
+  try {
+    const res = await etagFetch("jobs.json?" + qs.toString(), "jobs.json", undefined, () => seq === JDET_NET.reqSeq && D?.id === projId);
+    if (res.stale || seq !== JDET_NET.reqSeq || D?.id !== projId) return false;
+    JDET_NET.loading = false;
+    JDET_NET.inflightRev = null;
+    if (res.notModified) {
+      JDET_NET.loaded = true;
+      if (reqRev) JDET_NET.jobsRev = reqRev;
+      JDET_NET.queryKey = qKey;
+      if (!silent) patchJobDetails();
+      return false;
+    }
+    const body = res.body || {};
+    if (body.id && body.id !== projId) return false;
+    if (body.rev_mismatch) {
+      const nextRev = body.jobs_rev || "";
+      JDET_NET.items = [];
+      JDET_NET.loaded = false;
+      JDET_NET.jobsRev = nextRev || null;
+      etagClear("jobs.json");
+      if (JDET_NET.revRetries < 2) {
+        JDET_NET.revRetries += 1;
+        if (nextRev && D.revisions?.jobs !== nextRev) poll();
+        return loadJobsPage({focus, allowRelax, silent, forceRev: nextRev});
+      }
+      JDET_NET.revRetries = 0;
+    } else {
+      JDET_NET.revRetries = 0;
+    }
+    const total = Number(body.total) || 0;
+    const items = Array.isArray(body.items) ? body.items : [];
+    const nextOff = Math.max(0, Number(body.offset) || 0);
+    if (!focus && nextOff > 0 && !items.length && total > 0) {
+      JDET_NET.offset = Math.floor((total - 1) / limit) * limit;
+      return loadJobsPage({silent, forceRev: body.jobs_rev || reqRev});
+    }
+    JDET_NET.items = items;
+    JDET_NET.total = total;
+    JDET_NET.offset = nextOff;
+    JDET_NET.limit = Math.max(1, Number(body.limit) || limit);
+    JDET_NET.hasMore = !!body.has_more;
+    JDET_NET.jobsRev = body.jobs_rev || reqRev || null;
+    JDET_NET.loaded = true;
+    JDET_NET.err = null;
+    JDET_NET.queryKey = jdetQueryKey({lane, status, group, q, offset: nextOff, limit: JDET_NET.limit, focus: null});
+    if (focus?.lane && focus?.id) {
+      if (body.focus_index != null && Number(body.focus_index) >= 0) {
+        JDET_NET.focus = null;
+        JDET_NET.focusIdx = Number(body.focus_index);
+        JDET_NET.focusHlKey = `${focus.lane}\0${focus.id}`;
+        patchJobDetails();
+        highlightFocusedJobRow(focus.lane, focus.id);
+        return true;
+      }
+      if (allowRelax && (JDET_NET.lane || JDET_NET.status !== "all" || JDET_NET.group || JDET_NET.q.trim())) {
+        GF_AUTO_ALL = false;
+        JDET_NET.lane = "";
+        JDET_NET.status = "all";
+        JDET_NET.group = "";
+        JDET_NET.q = "";
+        JDET_NET.offset = 0;
+        LS.set("gfilter", "");
+        SS.set("jq", "");
+        const inp = document.querySelector?.("[data-jq]");
+        if (inp) inp.value = "";
+        JDET_NET.focusNote = t("member.page_jdet_focus_relaxed");
+        return loadJobsPage({focus, allowRelax: false});
+      }
+      JDET_NET.focus = null;
+      JDET_NET.focusIdx = null;
+      JDET_NET.focusHlKey = "";
+      JDET_NET.focusNote = t("member.page_jdet_focus_miss", {id: focus.id, lane: jdetLaneLabel(focus.lane)});
+      patchJobDetails();
+      return false;
+    }
+    JDET_NET.focusIdx = null;
+    patchJobDetails();
+    return true;
+  } catch (e) {
+    if (seq !== JDET_NET.reqSeq || D?.id !== projId) return false;
+    JDET_NET.loading = false;
+    JDET_NET.inflightRev = null;
+    JDET_NET.err = e?.message || String(e);
+    etagClear("jobs.json");
+    patchJobDetails();
+    return false;
+  }
+}
+function focusJob(lane, id) {
+  if (!id) return false;
+  const det = document.querySelector("details.jobs");
+  if (D?.lite && LIVE) {
+    if (det) { det.open = true; SS.set("jobsOpen", true); hydrateLazy(det, true); }
+    else { SS.set("jobsOpen", true); render(); }
+    JDET_NET.focusNote = "";
+    const curRev = D.revisions?.jobs || "";
+    const localIdx = JDET_NET.loaded && (!curRev || JDET_NET.jobsRev === curRev)
+      ? JDET_NET.items.findIndex(x => (!lane || x.lane === lane) && x.id === id) : -1;
+    if (localIdx >= 0) {
+      const hit = JDET_NET.items[localIdx];
+      JDET_NET.focus = null;
+      JDET_NET.focusIdx = JDET_NET.offset + localIdx;
+      JDET_NET.focusHlKey = `${hit.lane}\0${hit.id}`;
+      patchJobDetails();
+      highlightFocusedJobRow(hit.lane, hit.id);
+      return true;
+    }
+    const targetLane = lane || (tlJobsOf(D).find(x => x.id === id && !x.dep_ref)?.lane || "");
+    JDET_NET.focus = {lane: targetLane, id};
+    JDET_NET.revRetries = 0;
+    loadJobsPage({focus: {lane: targetLane, id}, allowRelax: true});
+    return true;
+  }
+  const j = (lane ? D.jobs.find(x => x.lane === lane && x.id === id && !x.dep_ref) : null) || D.jobs.find(x => x.id === id && !x.dep_ref);
+  if (!j) return false;
+  if (j.status === "done" && LS.get("filter", "open") !== "all") LS.set("filter", "all");
+  GF_AUTO_ALL = false;
+  LS.set("gfilter", "");
+  SS.set("jq", "");
+  const filt = LS.get("filter", "open");
+  const laneJobs = jobsOf(j.lane).filter(x => matchJob(x, filt, "", ""))
+    .sort((a, b) => JDET_ORDER[a.status] - JDET_ORDER[b.status] || (a.status === "done" ? (b.end_ts || 0) - (a.end_ts || 0) : 0));
+  const idx = laneJobs.findIndex(x => x.id === id);
+  if (idx >= JDET_INIT) {
+    const m = SS.get("more", {});
+    m[j.lane] = Math.max(Number(m[j.lane]) || JDET_INIT, JDET_INIT + Math.ceil((idx + 1 - JDET_INIT) / JDET_STEP) * JDET_STEP);
+    SS.set("more", m);
+  }
+  const o = new Set(SS.get("open", D.lanes.map(l => l.id))); o.add(j.lane); SS.set("open", [...o]);
+  if (D.lanes.find(l => l.id === j.lane)?.done_lane) SS.set("dlaneOpen", true);
+  SS.set("jobsOpen", true); render();
+  const row = document.getElementById("job-" + id);
+  if (row) {
+    for (let p = row.closest?.("details"); p; p = p.parentElement?.closest?.("details")) p.open = true;
+    row.classList.add("hl"); row.scrollIntoView({block: "center"}); setTimeout(() => row.classList.remove("hl"), 2500);
+  }
+  return true;
+}
+window.focusJobDetail = focusJob;
 function patchJobDetails() {
   const body = document.getElementById("jdet-body"); if (!body) return;
+  if (D?.lite && LIVE) {
+    for (const b of document.querySelectorAll("[data-jstatus]")) {
+      const on = b.dataset.jstatus === JDET_NET.status;
+      b.classList.toggle("on", on);
+      b.setAttribute?.("aria-pressed", on ? "true" : "false");
+    }
+    const lWrap = document.getElementById("jdet-lfilt");
+    if (lWrap && (D.lanes || []).length > 5) {
+      lWrap.innerHTML = jdetLaneFilterHtml(JDET_NET.lane);
+      if (FMENU === "jlane") placeOpenFilterMenu();
+    } else {
+      if (FMENU === "jlane") clearStaleFilterMenu();
+      for (const b of document.querySelectorAll("[data-jlane]")) b.classList.toggle("on", (b.dataset.jlane || "") === JDET_NET.lane);
+    }
+    const gWrap = document.getElementById("jdet-gfilt");
+    if (gWrap && D.groups.length > 5) {
+      gWrap.innerHTML = groupFilterHtml(JDET_NET.group);
+      if (FMENU === "gfilt") placeOpenFilterMenu();
+    } else {
+      if (FMENU === "gfilt") clearStaleFilterMenu();
+      for (const b of document.querySelectorAll("[data-g]")) b.classList.toggle("on", (b.dataset.g || "") === JDET_NET.group);
+    }
+    syncGroupRowState();
+    const clr = document.querySelector("[data-jq-clear]");
+    if (clr) clr.style.display = JDET_NET.q ? "" : "none";
+    morphHtml(body, jdetNetBodyHtml());
+    invalidateSection(body);
+    tipCheck();
+    return;
+  }
   const gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
   const filt = effectiveJobFilter(gf, q);
   const cnt = jobDetailsCounts(gf, q);
@@ -3343,6 +4051,14 @@ function patchJobDetails() {
   tipCheck();
 }
 function jobDetailsInner(tables) {
+  if (D?.lite && LIVE) {
+    const gFiltHtml = D.groups.length ? `<div id="jdet-gfilt">${groupFilterHtml(JDET_NET.group)}</div>` : "";
+    const lFiltHtml = (D.lanes || []).length > 1 ? `<div id="jdet-lfilt">${jdetLaneFilterHtml(JDET_NET.lane)}</div>` : "";
+    return `<div class="row" style="flex-wrap:wrap;gap:8px;margin-top:6px">${jdetStatusFilterHtml(JDET_NET.status)}`
+      + `<div class="jsearch"><input type="search" data-jq value="${esc(JDET_NET.q)}" placeholder="${esc(t("member.page_jdet_search_ph"))}" aria-label="${esc(t("member.page_jdet_search_aria"))}"><button type="button" class="jsearch-x" data-jq-clear title="${esc(t("member.page_jdet_clear"))}" aria-label="${esc(t("member.page_jdet_clear"))}" style="${JDET_NET.q ? "" : "display:none"}">×</button></div>`
+      + `${lFiltHtml}${gFiltHtml}</div>`
+      + `<div id="jdet-body">${jdetNetBodyHtml()}</div>`;
+  }
   const gf = LS.get("gfilter", ""), jq = SS.get("jq", ""), q = jq.trim().toLowerCase();
   const filt = effectiveJobFilter(gf, q);
   const cnt = jobDetailsCounts(gf, q);
@@ -3354,11 +4070,12 @@ function jobDetailsInner(tables) {
     <div id="jdet-body">${jobDetailsBody(filt, gf, q, tables)}</div>`;
 }
 function jobDetails(tables) {
-  if (!D.jobs.length) return "";
+  const sumN = D.lite && D.lite_meta ? (Number(D.lite_meta.jobs_total) || 0) : realJobsOf(D).length;
+  if (!sumN) return "";
   const open = !!SS.get("jobsOpen", false);
-  return `<details class="jobs" ${open ? "open" : 'data-lazy="jobs"'}><summary>${esc(t("member.page_jdet_sum", {n: D.jobs.length}))}</summary><div class="lazy-body">${open ? jobDetailsInner(tables) : ""}</div></details>`;
+  return `<details class="jobs" ${open ? "open" : 'data-lazy="jobs"'}><summary>${esc(t("member.page_jdet_sum", {n: sumN}))}</summary><div class="lazy-body">${open ? jobDetailsInner(tables) : ""}</div></details>`;
 }
-function hydrateLazy(det) {
+function hydrateLazy(det, skipNet = false) {
   const kind = det?.dataset?.lazy;
   if (!kind) return false;
   det.removeAttribute?.("data-lazy");
@@ -3366,11 +4083,16 @@ function hydrateLazy(det) {
   if (!box) return false;
   invalidateSection(det);
   if (kind === "gdone") box.innerHTML = groupsDoneRowsHtml();
-  else if (kind === "res") box.innerHTML = chartSection("res", resourcesCardInner);
+  else if (kind === "res") {
+    if (D?.lite && LIVE) RES_STATE.active = true;
+    box.innerHTML = chartSection("res", resourcesCardInner);
+    if (D?.lite && LIVE && !skipNet) maybeLoadResources();
+  }
   else if (kind === "jobs") {
     const tables = MORPH_OK ? new Map() : null;
     box.innerHTML = jobDetailsInner(tables);
     patchJobTables(box, tables);
+    if (D?.lite && LIVE && !skipNet && jdetNeedsLoad()) loadJobsPage();
   }
   return true;
 }
@@ -3378,7 +4100,7 @@ function hydrateLazy(det) {
 // 「计划项 / 运行中」两栏是否切全宽上下堆叠（#758）：单侧无内容、在跑任务 ≥ 8、或可见计划项 ≤ 2 且在跑 ≥ 4 时上下排布，避免不等高留白与半宽拥挤
 function colsStack(doneList = null) {
   if (!D.groups.length || !D.lanes.length) return true;
-  const runN = D.jobs.filter(j => j.status === "running").length;
+  const runN = D.jobs.filter(j => !j.dep_ref && j.status === "running").length;
   if (runN >= 8) return true;
   const {old, done} = doneList || groupsDoneList();
   const visG = D.groups.filter(g => !old(g)).length + (done.length ? (SS.get("gdone", false) ? done.length : 1) : 0);
@@ -3446,6 +4168,7 @@ function render() {
   const app = document.getElementById("app");
   chartIds.clear();
   if (!D) {
+    disconnectResObserver();
     TL.box = null; TL.pb = null; TLH = {};
     DEPH.id = DEPH.ch = DEPH.pos = DEPH.edges = null;
     sections.clear();
@@ -3476,6 +4199,7 @@ function render() {
   if (KPI_OPEN) renderKpiModal(true);
   drawTimeline();
   refreshProjectTip();
+  syncResourcesObserver();
 }
 
 /* ---------- 交互 ---------- */
@@ -3538,7 +4262,7 @@ function clearStaleFilterMenu() {
 }
 function syncFilterMenu(key) {
   if (key === "tlhost") drawTimeline();
-  else if (key === "gfilt") patchJobDetails();
+  else if (key === "gfilt" || key === "jlane") patchJobDetails();
 }
 function closeFilterMenu(refocus = false) {
   if (!FMENU) return;
@@ -3552,7 +4276,8 @@ function closeFilterMenu(refocus = false) {
 function filterMenuStillValid() {
   if (!FMENU) return true;
   if (!document.getElementById(filterMenuDomId(FMENU) + "-panel")) return false;
-  if (FMENU === "gfilt") return !!D?.jobs?.length && (D?.groups?.length || 0) > 5;
+  if (FMENU === "gfilt") return !!(D?.lite && D.lite_meta ? D.lite_meta.jobs_total : D?.jobs?.length) && (D?.groups?.length || 0) > 5;
+  if (FMENU === "jlane") return !!(D?.lite && LIVE) && (D?.lanes?.length || 0) > 5;
   if (FMENU === "tlhost") {
     if (!D?.lanes?.length) return false;
     const B = tlBuf();
@@ -3580,6 +4305,18 @@ document.addEventListener("input", e => {
   const t = e.target?.closest?.("[data-jq]");
   if (!t) return;
   SS.set("jq", t.value);
+  if (D?.lite && LIVE) {
+    JDET_NET.q = t.value;
+    JDET_NET.offset = 0;
+    JDET_NET.focusNote = "";
+    JDET_NET.focusHlKey = "";
+    JDET_NET.focusIdx = null;
+    const clr = document.querySelector("[data-jq-clear]");
+    if (clr) clr.style.display = t.value ? "" : "none";
+    clearTimeout(JQ_NET_T);
+    JQ_NET_T = setTimeout(() => { JQ_NET_T = 0; loadJobsPage(); }, 150);
+    return;
+  }
   if (!JQ_T) JQ_T = requestAnimationFrame(() => { JQ_T = 0; patchJobDetails(); });     // 敲一个字下一帧就筛（同一帧里连敲的合成一次），不等停手（#650）
 });
 document.addEventListener("change", e => {
@@ -3627,7 +4364,10 @@ document.addEventListener("click", e => {
     }
   }
   const kpiEl = e.target.closest?.("[data-kpi]");
-  if (kpiEl) { openKpi(kpiEl.dataset.kpi, kpiEl); return; }
+  if (kpiEl) {
+    openKpi(kpiEl.dataset.kpi, kpiEl);
+    return;
+  }
   const fm = e.target.closest?.("[data-fmenu]");
   if (fm) {
     if (fm.disabled) return;
@@ -3647,20 +4387,58 @@ document.addEventListener("click", e => {
     FMENU = null;
     bindFilterMenuViewport(false);
     if (key === "tlhost") { LS.set("tlhost", val || "all"); drawTimeline(); }
-    else if (key === "gfilt") { GF_AUTO_ALL = false; LS.set("gfilter", val || ""); patchJobDetails(); }
+    else if (key === "gfilt") {
+      GF_AUTO_ALL = false; LS.set("gfilter", val || "");
+      if (D?.lite && LIVE) { JDET_NET.group = val || ""; JDET_NET.offset = 0; JDET_NET.focusNote = ""; JDET_NET.focusHlKey = ""; JDET_NET.focusIdx = null; loadJobsPage(); }
+      else patchJobDetails();
+    }
+    else if (key === "jlane") {
+      JDET_NET.lane = val || ""; JDET_NET.offset = 0; JDET_NET.focusNote = ""; JDET_NET.focusHlKey = ""; JDET_NET.focusIdx = null;
+      loadJobsPage();
+    }
     if (PENDING) redraw();
     return;
   }
   if (FMENU && !e.target.closest?.(".fmw")) closeFilterMenu(false);
-  const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-gid],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-ack-nw],[data-tlkey],[data-gsq],rect.j");
+  const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-jstatus],[data-jlane],[data-jpage],[data-jretry],[data-res-retry],[data-gid],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-ack-nw],[data-tlkey],[data-gsq],rect.j");
   if (!t) { if (e.target.closest?.("#tlbox")) depHover(null); return; }      // 点时间线空白处：取消依赖高亮（触屏）
   if (t.matches("[data-ack-nw]")) { ackNoWorkClick(t); return; }
   else if (t.matches("[data-gsq]")) { e.preventDefault(); gsqClick(t.dataset.gsq); }      // 不让外面的 <details> 自己开合
   else if (t.matches("[data-gid]")) selectGroupFilter(t.dataset.gid);
   else if (t.matches("[data-now]")) collectNow();
+  else if (t.matches("[data-res-retry]")) { RES_STATE.active = true; loadResources({force: true}); }
+  else if (t.matches("[data-jretry]")) { loadJobsPage({focus: JDET_NET.focus, allowRelax: !!JDET_NET.focus}); }
+  else if (t.matches("[data-jstatus]")) {
+    GF_AUTO_ALL = false;
+    const st = t.dataset.jstatus || "active";
+    JDET_NET.status = st;
+    JDET_NET.offset = 0;
+    JDET_NET.focusNote = "";
+    JDET_NET.focusHlKey = "";
+    JDET_NET.focusIdx = null;
+    LS.set("filter", st === "active" ? "open" : st);
+    loadJobsPage();
+  }
+  else if (t.matches("[data-jlane]")) {
+    JDET_NET.lane = t.dataset.jlane || "";
+    JDET_NET.offset = 0;
+    JDET_NET.focusNote = "";
+    JDET_NET.focusHlKey = "";
+    JDET_NET.focusIdx = null;
+    loadJobsPage();
+  }
+  else if (t.matches("[data-jpage]")) {
+    if (t.disabled || JDET_NET.loading) return;
+    JDET_NET.focusNote = "";
+    JDET_NET.focusHlKey = "";
+    JDET_NET.focusIdx = null;
+    if (t.dataset.jpage === "prev") JDET_NET.offset = Math.max(0, JDET_NET.offset - JDET_NET.limit);
+    else if (t.dataset.jpage === "next" && JDET_NET.hasMore) JDET_NET.offset += JDET_NET.limit;
+    loadJobsPage();
+  }
   else if (t.matches("[data-pool-jump]")) {
     const res = document.querySelector("details.res");
-    if (res) { res.open = true; SS.set("resOpen", true); hydrateLazy(res); }
+    if (res) { res.open = true; SS.set("resOpen", true); if (D?.lite && LIVE) RES_STATE.active = true; hydrateLazy(res); if (D?.lite && LIVE) maybeLoadResources(); }
     const poolName = t.dataset.poolJump;
     const target = (poolName && [...document.querySelectorAll("#res-sec .hgrp")].find(x => x.dataset.pool === poolName)) || res || document.getElementById("res-sec");
     target?.scrollIntoView?.({behavior: "smooth", block: "start"});
@@ -3670,48 +4448,43 @@ document.addEventListener("click", e => {
   else if (t.matches("[data-tldep]")) { LS.set("tldep", !LS.get("tldep", true)); drawTimeline(); }
   else if (t.dataset.tlhf) { LS.set("tlhost", t.dataset.tlhf); drawTimeline(); }
   else if (t.dataset.tlmode) { LS.set("tlmode", t.dataset.tlmode); drawTimeline(); }
-  else if (t.dataset.rw) { LS.set("rw", +t.dataset.rw); rerender(); }
+  else if (t.dataset.rw) { LS.set("rw", +t.dataset.rw); if (D?.lite && LIVE) { RES_STATE.active = true; maybeLoadResources(); } rerender(); }
   else if (t.dataset.rv) { LS.set("runview", t.dataset.rv); rerender(); }
   else if (t.dataset.f) { GF_AUTO_ALL = false; LS.set("filter", t.dataset.f); patchJobDetails(); }
-  else if (t.matches("[data-g]")) { GF_AUTO_ALL = false; LS.set("gfilter", t.dataset.g); patchJobDetails(); }
+  else if (t.matches("[data-g]")) {
+    GF_AUTO_ALL = false;
+    LS.set("gfilter", t.dataset.g);
+    if (D?.lite && LIVE) { JDET_NET.group = t.dataset.g || ""; JDET_NET.offset = 0; JDET_NET.focusNote = ""; JDET_NET.focusHlKey = ""; JDET_NET.focusIdx = null; loadJobsPage(); }
+    else patchJobDetails();
+  }
   else if (t.dataset.more) { const m = SS.get("more", {}); m[t.dataset.more] = Math.max(JDET_INIT, Number(m[t.dataset.more]) || JDET_INIT) + JDET_STEP; SS.set("more", m); patchJobDetails(); }
   else if (t.dataset.less) { const m = SS.get("more", {}); delete m[t.dataset.less]; SS.set("more", m); patchJobDetails(); }
   else if (t.matches("[data-jq-clear]")) {
     cancelAnimationFrame(JQ_T); JQ_T = 0;
+    clearTimeout(JQ_NET_T); JQ_NET_T = 0;
     SS.set("jq", "");
     const inp = document.querySelector("[data-jq]");
     if (inp) inp.value = "";
-    patchJobDetails();
+    if (D?.lite && LIVE) { JDET_NET.q = ""; JDET_NET.offset = 0; JDET_NET.focusNote = ""; JDET_NET.focusHlKey = ""; JDET_NET.focusIdx = null; loadJobsPage(); }
+    else patchJobDetails();
   }
   else if (t.matches("rect.j")) {
-    const id = t.dataset.id, j = D.jobs.find(x => x.id === id); if (!j) return;
+    const id = t.dataset.id, lane = t.dataset.lane || "";
+    const j = (lane ? tlJobsOf(D).find(x => x.lane === lane && x.id === id && !x.dep_ref) : null) || tlJobsOf(D).find(x => x.id === id && !x.dep_ref);
+    if (!j) return;
     if (!tapTwice(JTAP, id)) return depHover(id);      // 触屏第一次点：高亮它的上下游，再点才跳到任务明细
-    if (j.status === "done" && LS.get("filter", "open") !== "all") LS.set("filter", "all");
-    GF_AUTO_ALL = false;
-    LS.set("gfilter", "");
-    SS.set("jq", "");
-    const filt = LS.get("filter", "open");
-    const laneJobs = jobsOf(j.lane).filter(x => matchJob(x, filt, "", ""))
-      .sort((a, b) => JDET_ORDER[a.status] - JDET_ORDER[b.status] || (a.status === "done" ? (b.end_ts || 0) - (a.end_ts || 0) : 0));
-    const idx = laneJobs.findIndex(x => x.id === id);
-    if (idx >= JDET_INIT) {
-      const m = SS.get("more", {});
-      m[j.lane] = Math.max(Number(m[j.lane]) || JDET_INIT, JDET_INIT + Math.ceil((idx + 1 - JDET_INIT) / JDET_STEP) * JDET_STEP);
-      SS.set("more", m);
-    }
-    const o = new Set(SS.get("open", D.lanes.map(l => l.id))); o.add(j.lane); SS.set("open", [...o]);
-    if (D.lanes.find(l => l.id === j.lane)?.done_lane) SS.set("dlaneOpen", true);
-    SS.set("jobsOpen", true); render();
-    const row = document.getElementById("job-" + id);
-    if (row) {
-      for (let p = row.closest?.("details"); p; p = p.parentElement?.closest?.("details")) p.open = true;
-      row.classList.add("hl"); row.scrollIntoView({block: "center"}); setTimeout(() => row.classList.remove("hl"), 2500);
-    }
+    focusJob(j.lane, j.id);
   }
 });
 document.addEventListener("toggle", e => {
   if (e.target.matches?.("details")) {
-    if (e.target.open) hydrateLazy(e.target);
+    if (e.target.open) {
+      const hydrated = hydrateLazy(e.target);
+      if (!hydrated && D?.lite && LIVE) {
+        if (e.target.matches?.("details.res")) { RES_STATE.active = true; maybeLoadResources(); }
+        else if (e.target.matches?.("details.jobs") && jdetNeedsLoad()) loadJobsPage();
+      }
+    }
     saveView();
   }
 }, true);
@@ -3748,7 +4521,22 @@ document.addEventListener("keydown", e => {
 window.addEventListener("beforeunload", () => { bindKpiViewport(false); bindFilterMenuViewport(false); saveView(); });
 window.addEventListener("pagehide", () => { bindKpiViewport(false); closeFilterMenu(false); themePopClose(false); });
 window.addEventListener("resize", () => { tlResize(); placeKpiModal(); placeOpenFilterMenu(); });     // 窗口宽度变着时时间线每帧跟着画（#650），同步校正 KPI 弹层与筛选浮层位置
-function setData(d) { D = d; NOW = d.generated; GROUPS = Object.fromEntries((d.groups || []).map(g => [g.id, g])); indexJobs(d); rebuildHist(d); }
+function setData(d) {
+  const prevId = D?.id || "";
+  const switched = !!(d?.id && prevId && d.id !== prevId);
+  if (switched) {
+    resetResState(d.id);
+    resetJobsNetState(d.id);
+    resetTlFullHist(d.id);
+    etagClear("snapshot.json");
+  } else if (d?.id) {
+    RES_STATE.projectId = d.id;
+    JDET_NET.projectId = d.id;
+    TL_FULL_HIST.projectId = d.id;
+  }
+  D = d; NOW = d.generated; GROUPS = Object.fromEntries((d.groups || []).map(g => [g.id, g])); indexJobs(d);
+  if (switched || !d?.lite || !RES_STATE.loaded) rebuildHist(d);
+}
 let lastDraw = Date.now(), lastPollOk = Date.now();
 let FRAME_ACTIVE = (() => { try { return !window.frameElement?.hidden; } catch (e) { return true; } })();
 let POLL_CTL = null;
@@ -3760,6 +4548,7 @@ window.setActive = function setActive(on) {
   if (!next) {
     tlResetView();                                      // 切离项目页时复位时间线拖拽偏移，切回自动回到现在（#1118）
     stopAsyncCollect();
+    disconnectResObserver();
     POLL_CTL?.stop();
     hideTip();
     if (KPI_OPEN) closeKpi(); else bindKpiViewport(false);
@@ -3770,6 +4559,7 @@ window.setActive = function setActive(on) {
   if (Date.now() - lastPollOk >= 15000) poll();
   else if (PENDING) redraw();
   POLL_CTL?.start();
+  syncResourcesObserver();
 };
 // 不自动重试：首屏同步渲染不等它，后台按当前时间线窗口异步拉取；连不上就先用页面里的快照画，没取到（EVOK 为假）由下一轮定时取数补（#177、#509）
 let SNAP_SEQ = 0, SNAP_APPLIED = 0, SNAP_SIG = "";
@@ -3832,16 +4622,19 @@ function ensureEvents() {
     loadEvents(need).then(onEventsLoaded);
   }
 }
+const SNAP_POLL_URL = "snapshot.json?lite=1";
 async function poll(signal) {
+  if (!LIVE) return;
   if (!frameVisible()) {
     if (signal) lastPollOk = 0;                      // 隐藏期间主动采集完成：切回时立即补拉
     return;
   }
   const seq = ++SNAP_SEQ;
   const was = OFFLINE, gen = NOW, annSnap = JSON.stringify(D?.announcements ?? null);
+  const prevJobsRev = D?.revisions?.jobs, prevResRev = D?.revisions?.resources;
   let unchanged = false, bodyChanged = false;
   try {
-    const res = await etagFetch("snapshot.json", "snapshot.json", {signal}, () => seq >= SNAP_APPLIED);
+    const res = await etagFetch(SNAP_POLL_URL, "snapshot.json", {signal}, () => seq >= SNAP_APPLIED);
     if (res.stale || seq < SNAP_APPLIED) return;
     SNAP_APPLIED = seq;
     OFFLINE = pollNet(null);
@@ -3868,11 +4661,23 @@ async function poll(signal) {
     if (TL.d) PENDING = true;
     else redraw();
   }
+  if (!unchanged && bodyChanged && D?.lite) {
+    const jobsRevChanged = prevJobsRev !== D.revisions?.jobs;
+    const resRevChanged = prevResRev !== D.revisions?.resources;
+    if (jobsRevChanged && JDET_NET.loaded && (document.querySelector?.("details.jobs")?.open || SS.get("jobsOpen", false))) {
+      loadJobsPage({silent: true});
+    }
+    if (jobsRevChanged && tlWantsFullHist()) {
+      ensureTlFullHist();
+    }
+    if (resRevChanged && resAreaActive()) {
+      maybeLoadResources();
+    }
+  }
   // 异步刷新 events.json，到达后仅局部 drawTimeline()，不再串行 await 阻塞快照 UI 更新（#519）
-  // 立即采集完成时，即使快照返回 304，时间线也可能有新事件。
+  // occ 与独立事件存储不受本项目 content_rev 覆盖，始终沿用 ETag / 304 独立条件轮询；无变化返回 304 不重绘。
   if (signal) etagClear("events.json");
-  if (hasNew || signal) loadEvents(evNeedDays(), {force: true}).then(onEventsLoaded);
-  else if (evMiss) loadEvents().then(onEventsLoaded);
+  if (!OFFLINE || signal || evMiss) loadEvents(evNeedDays(), {force: !!signal}).then(onEventsLoaded);
 }
 function collectNow(fresh) {
   return triggerAsyncCollect(fresh, () => { rerender(); lastDraw = Date.now(); tellTop(); }, poll);
@@ -3904,5 +4709,5 @@ window.langSyncFromParent = (pref, resolved) => {
 announceBind(() => rerender());
 langBind(() => onPageLangChange());
 function first() { syncPageTitle(); render(); window.scrollTo(0, SS.get("scroll", 0)); tellTop(); }
-if (LIVE) { first(); POLL_CTL = visPoll(poll, 15000, frameVisible); loadEvents().then(onEventsLoaded); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线
+if (LIVE) { first(); POLL_CTL = visPoll(poll, 15000, frameVisible); loadEvents().then(onEventsLoaded); if (D?.lite && SS.get("jobsOpen", false)) loadJobsPage(); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线
 else { first(); setTimeout(() => { saveView(); location.reload(); }, (D?.refresh || 60) * 1000); }
