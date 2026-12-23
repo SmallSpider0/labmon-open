@@ -118,7 +118,7 @@ body.mini .nav .ab { display: block; font-size: 10px; line-height: 1.2; max-widt
 body.mini .nav .ct.bad { position: absolute; top: 2px; right: 4px; font-size: 10px; padding: 0 4px; }
 body.mini .nav .nav-dot { position: absolute; top: 4px; right: 12px; margin-left: 0; width: 7px; height: 7px; }
 body.mini .sfoot .nav { width: 52px; }
-#main { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100vh; overflow-y: auto; scrollbar-gutter: stable; }
+#main { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100vh; overflow-y: auto; scrollbar-gutter: stable; }
 .bar-top { position: sticky; top: 0; z-index: 3; background: var(--card); border-bottom: 1px solid var(--line);
            padding: calc(10px + env(safe-area-inset-top)) 20px 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .bar-top:has(.pop) { z-index: 9; }
@@ -143,10 +143,13 @@ body.mini .sfoot .nav { width: 52px; }
 .crumb-lnk:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .crumb-sep { color: var(--faint); font-size: 12px; user-select: none; }
 #view { padding: 14px 20px 30px; min-width: 0; }
-#frames { flex: 1; display: flex; background: var(--bg); }
+#frames { position: relative; flex: 1; display: flex; background: var(--bg); isolation: isolate; }
 #frames iframe.frame-loading { opacity: 0; pointer-events: none; }
 #frames iframe { color-scheme: inherit; border: 0; width: 100%; flex: 1; min-height: calc(100vh - 50px); background: var(--bg); }
-#view[hidden], #frames[hidden], #frames iframe[hidden] { display: none; }
+#view[hidden] { display: none; }
+/* Safari 非 100% 缩放下 display: none 会销毁 iframe FrameView 导致切回首帧放大：改为保活布局树隐藏 */
+#frames[hidden] { display: flex; position: absolute; top: var(--toph, 50px); left: 0; right: 0; height: calc(100vh - var(--toph, 50px)); visibility: hidden; pointer-events: none; z-index: -1; overflow: hidden; }
+#frames iframe[hidden] { display: block; position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; margin-bottom: 0; visibility: hidden; pointer-events: none; z-index: -1; }
 
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-width: 0; margin-top: 12px; }
 .card:first-child { margin-top: 0; }
@@ -2819,6 +2822,7 @@ body.more-open { overflow: hidden; }
   .bar-top h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bar-top .btn:has(.ico) { min-width: 34px; min-height: 34px; padding: 0 8px; justify-content: center; }
   #view { padding-bottom: calc(30px + var(--tabh)); }
+  #frames[hidden] { position: fixed; inset: 0; width: 100vw; height: 100vh; visibility: hidden; pointer-events: none; z-index: -1; overflow: hidden; }
   #frames iframe { min-height: calc(100vh - 50px - var(--tabh)); margin-bottom: var(--tabh); }
   #main { height: auto; overflow: visible; }
   .people-grid { grid-template-columns: minmax(0, 1fr); }

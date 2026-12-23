@@ -1467,7 +1467,7 @@ function checkAsyncCollect(ctx, NETTIMERS) {
   ta("collect", "反代返回非 JSON、嵌入项目已离开时，工作台仍能结束采集并提示", async () => {
     const c = ovCtx(OV, RR);
     run(c, `FRAME = "proj-a";
-      document.querySelectorAll = s => s === "#frames iframe" ? [{dataset:{p:FRAME}, contentWindow:{collectNow(){ throw new Error("已离开"); }}}] : [];
+      document.querySelectorAll = s => s === "#frames iframe" ? [{dataset:{p:FRAME}, attrs:{}, setAttribute(k,v){this.attrs[k]=String(v);}, getAttribute(k){return this.attrs[k]??null;}, removeAttribute(k){delete this.attrs[k];}, contentWindow:{collectNow(){ throw new Error("已离开"); }}}] : [];
       fetch = async () => ({ok:false, status:504, json:async () => { throw new SyntaxError("模拟网页"); }});`);
     await run(c, "collectNow()");
     has(run(c, "OFFLINE"), "HTTP 504");

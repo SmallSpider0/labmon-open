@@ -386,6 +386,23 @@ function frameChanged() { if (FRAME) setTop(topbar(route())); }
 // 外层又因 100vh 比手机的可视区高（工具栏展开时）、顶栏折行而能多滚一截：滑到头要再起一次手才动，iOS 上底下一截压在底栏下面滑不出来。
 // 用 iframe 自己的 ResizeObserver 量它的 body（内容变高变矮都跟着）；宽屏 #main 自己滚，iframe 照旧由 CSS 定高、自己滚
 let FIT = null;
+function setFramesVisible(frames, show) {
+  if (!frames) return;
+  frames.hidden = !show;
+  frames.inert = !show;
+  if (show) frames.removeAttribute("aria-hidden");
+  else frames.setAttribute("aria-hidden", "true");
+}
+function setFrameHidden(f, hide) {
+  f.hidden = hide;
+  f.inert = hide;
+  if (hide) { f.setAttribute("aria-hidden", "true"); f.tabIndex = -1; }
+  else { f.removeAttribute("aria-hidden"); f.removeAttribute("tabindex"); }
+}
+// 触发一次轻量同步布局读取，确保 Safari 在显隐或加载完成当帧对齐缩放上下文
+function syncFrameLayout(f) {
+  try { void f.offsetHeight; void f.contentDocument?.documentElement?.offsetHeight; } catch (e) {}
+}
 function frameFit() {
   const f = FRAME ? frameEl(FRAME) : null;
   let doc = null;
@@ -393,7 +410,7 @@ function frameFit() {
   if (FIT && (FIT.f !== f || FIT.doc !== doc)) { FIT.ro.disconnect(); FIT.f.style.height = ""; FIT = null; }
   if (FIT) { FIT.fit?.(); return; }
   if (!doc?.body) return;
-  const b = doc.body, fit = () => { f.style.height = Math.ceil(b.getBoundingClientRect().height) + "px"; };
+  const b = doc.body, fit = () => { if (!f.hidden) f.style.height = Math.ceil(b.getBoundingClientRect().height) + "px"; };
   FIT = {f, doc, fit, ro: new f.contentWindow.ResizeObserver(fit)};
   FIT.ro.observe(b); fit();
 }
@@ -405,6 +422,7 @@ function frameBindLoad(f) {
   const show = () => {
     clearTimer();
     f.classList.remove("frame-loading");
+    if (!f.hidden) syncFrameLayout(f);
   };
   const hide = () => {
     if (f._destroying) return;
@@ -443,13 +461,14 @@ function syncFrameActive(activeFrame, {justSwitched = false} = {}) {
     if (x === activeFrame) continue;
     const wasHidden = !!x.hidden;
     if (!wasHidden && x.dataset?.p) captureFrameSnapshot(x, x.dataset.p);
-    x.hidden = true;
+    setFrameHidden(x, true);
     sendFrame(x, {type: "suspend"});
   }
   // 第二阶段：再显现并激活目标帧，保证重绘期间 #frames 中仅目标帧可见
   if (activeFrame && nodes.includes(activeFrame)) {
     const wasHidden = !!activeFrame.hidden;
-    activeFrame.hidden = false;
+    setFrameHidden(activeFrame, false);
+    if (wasHidden) syncFrameLayout(activeFrame);
     if (justSwitched) {
       sendFrame(activeFrame, {type: "activate", switched: true});
     } else {
@@ -517,15 +536,17 @@ function render(how) {
   if (r.kind === "p" && !frameAllowed(r.id)) {
     destroyFrame(r.id, {keepView: false});
     syncFrameActive(null);
-    view.hidden = false; frames.hidden = true; FRAME = null; frameFit();
+    view.hidden = false; setFramesVisible(frames, false); FRAME = null; frameFit();
     view.innerHTML = LAST = `<div class="card empty">${esc(t("common.app_proj_missing"))}</div>`;
     if (how === true) pageScroller().scrollTop = 0;
     return drawer(r);
   }
   if (r.kind === "p") {
     pruneProjectFrames();
+    const wasFramesHidden = !!frames.hidden;
     let f = frameEl(r.id);
     let justSwitched = false;
+    let created = false;
     if (!f) {
       f = hotSwitchFrame(r.id);
       if (f) {
@@ -536,14 +557,16 @@ function render(how) {
         f = document.createElement("iframe");
         frameBindLoad(f);
         f.src = `p/${encodeURIComponent(r.id)}/`; f.title = pname(r.id) || r.id; f.dataset.p = r.id;
-        frames.append(f);
+        created = true;
       }
     } else {
       frameTouch(r.id);
       evictOverflowFrames(r.id, 0);
     }
-    const back = f.hidden || frames.hidden;
-    view.hidden = true; frames.hidden = false; FRAME = r.id; LAST = "";
+    const back = f.hidden || wasFramesHidden;
+    view.hidden = true; setFramesVisible(frames, true); FRAME = r.id; LAST = "";
+    // 新建 iframe 必须挂进已显现且尺寸确定的 #frames，避免 Safari 在隐藏容器内初始化缩放上下文
+    if (created) frames.append(f);
     syncFrameActive(f, {justSwitched}); frameFit();
     if (justSwitched) frameChanged();
     if (how === true) pageScroller().scrollTop = 0;
@@ -552,7 +575,7 @@ function render(how) {
     return fitPops();                                   // 项目页的「管理」抽屉里也有弹窗（#143：以前这条路不量，靠右的伸出屏幕）
   }
   syncFrameActive(null);
-  FRAME = null; frameFit(); view.hidden = false; frames.hidden = true; TLH = null;
+  FRAME = null; frameFit(); view.hidden = false; setFramesVisible(frames, false); TLH = null;
   const html = standbyBar() + lanBar() + (r.kind === "home" || r.kind === "hosts" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "colab" ? colabPage(colab) : r.kind === "disk" ? diskPage(r) : r.kind === "people" ? peoplePage() : r.kind === "log" ? logPage(r.f)
     : r.kind === "me" ? `<div class="account-content">${mePage(r.tab, r)}</div>` : home());
   if (how === true || !LAST) {                          // 换了页：整块换、滚回顶上
