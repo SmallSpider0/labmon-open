@@ -67,13 +67,20 @@ def _select_next_colab_tier(
     targets: Sequence[dict[str, Any]],
     grab: Mapping[str, Any],
     now: float,
+    *,
+    resume_after: str | None = None,
 ) -> tuple[int | None, dict[str, Any] | None, str | None]:
-    """按有序 targets 跳过 400 不可用档位与 412 冷却档位，返回 (tier_1based, target, skip_reason)。"""
+    """跳过无资格和冷却档位。503 后先扫剩余顺位，再从首档重试，保留原档号。"""
     inelig = _mapping_or_empty(grab.get("ineligible_tiers"))
     cool = _mapping_or_empty(grab.get("tier_cool"))
     eligible_exists = False
     earliest_cool: float | None = None
-    for idx, t in enumerate(targets, 1):
+    ordered = list(enumerate(targets, 1))
+    if resume_after:
+        # 慢请求可能耗尽前一档的冷却时间，不能每次都从首档开始。
+        start = next((i for i, t in ordered if colab_tier_key(t) == resume_after), 0)
+        ordered = ordered[start:] + ordered[:start]
+    for idx, t in ordered:
         tk = colab_tier_key(t)
         if tk in inelig:
             continue
@@ -125,7 +132,7 @@ def _schedule_colab_next_check(
 ) -> int | None:
     """统一维护 Colab 池 next_check_at（唯一实现）：
     - 无未过期 waiting 任务时交 _ensure_colab_waiting_next_check 清理或维持；
-    - 全可用档位均处于 412 冷却时对齐最早冷却到期时刻，不被固定巡检间隔拉长；
+    - 所有可用档位均在冷却时对齐最早冷却到期时刻，不被固定巡检间隔拉长；
     - 仍有未冷却可用档位时，immediate_if_ready=True 立即顺延（round(now)），否则按 Colab 固定 interval_s 排期。"""
     waiting = [
         x for x in (grab.get("tasks") or [])
@@ -783,7 +790,8 @@ def _plan_new(
         choices = job["targets"] if job else [t for t in task_targets(cand, targets) if t in targets]
         if not choices:
             continue
-        tier, chosen, why = _select_next_colab_tier(choices, grab, now)
+        resume_after = _mapping_or_empty(cand.get("attempt")).get("resume_after")
+        tier, chosen, why = _select_next_colab_tier(choices, grab, now, resume_after=resume_after)
         if chosen is None or tier is None:
             if why == "all_ineligible":
                 decision.pause.append(cand)

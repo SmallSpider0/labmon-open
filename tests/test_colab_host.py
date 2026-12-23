@@ -3983,15 +3983,15 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
 
     def test_single_tier_503_cools_immediately_and_multi_tier_waits_if_other_cooling(self) -> None:
         self.assertEqual(CLP.GRAB_503_COOL_S, 30)
-        # 单档位第 1 次 503 对账确认未开卡即暂避 30s 并对齐解冷时刻
+        # 单档位第 1 次 503 对账确认未开卡即按配置间隔 180 秒重试
         pid1, alice1, _ = self._setup_pool([{"accel": "A100", "high_mem": False}])
         op1 = CLP.colab_grab_tick(pid1, t=T0, rng=random.Random(21))["pools"][pid1]["dispatched"][0]["op_id"]
         self._fail_and_reconcile(pid1, op1, T0 + 2, T0 + 5, "transient", "HTTP 503")
         v1 = CLP.get_pool_host_view(pid1, who=alice1, t=T0 + 5)["grab"]
-        self.assertEqual(v1["tier_cool"]["A100:std"], round(T0 + 5) + 30)
-        self.assertEqual(v1["next_check_at"], round(T0 + 5) + 30)
+        self.assertEqual(v1["tier_cool"]["A100:std"], round(T0 + 5) + 180)
+        self.assertEqual(v1["next_check_at"], round(T0 + 5) + 180)
         self.assertIn("HTTP 503", v1["tasks"][0]["last_note"])
-        self.assertIn("已暂避 30 秒后重试", v1["tasks"][0]["last_note"])
+        self.assertIn("已暂避 180 秒后重试", v1["tasks"][0]["last_note"])
         self.assertNotIn("顺延下一档", v1["tasks"][0]["last_note"])
         # 多档位其余可用档位均在冷却中时，提示等待其余可用档位解冷，并对齐最早解冷（A100 30s < L4 45s）
         pid2, alice2, _ = self._setup_pool([{"accel": "A100", "high_mem": False}, {"accel": "L4", "high_mem": False}])
