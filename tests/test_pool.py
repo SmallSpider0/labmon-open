@@ -4469,7 +4469,7 @@ class PoolSeriesTest(SmallTest):
         snap = {"hosts": [entry], "generated": now}
         who = U.Ident("bob", "user", frozenset({"read"}), "session", "b")
         acc = U.Access(set(), {"node"}, {"node"})
-        for key, n in [("24h", 144), ("7d", 168)]:
+        for key, n in [("24h", 144), ("7d", 168), ("30d", 120)]:
             out = U.view_host_series(who, snap, "node", acc, range_key=key)
             self.assertEqual((len(out["ts"]), out["hosts_total"], out["usage"]["scope"]), (n, 1, "user"))
             self.assertNotIn("secret", json.dumps(out))
@@ -4787,6 +4787,98 @@ class PoolSeriesTest(SmallTest):
         self.assertEqual(res_t["usage"]["members"][0]["gpu"][-1], 1.0, "尾桶浮点 now_cap 分子分母一致应为 1.0")
 
 
+    def test_month_retention_keeps_overview_week(self):
+        from labmon import overview as O, store as DB
+        from labmon.state import load_rows
+        _, sd = self._setup_pool_env()
+        now, day = 1795200000, 86400
+        host = self._mk_snap(now)["hosts"][0]
+        for age in (31, 25, 7, 0):
+            recent = O._series(host, host["status"], now - age * day)
+        rows = load_rows(sd / "series/h1.jsonl")
+        self.assertEqual([r["t"] for r in rows], [now - 25 * day, now - 7 * day, now])
+        self.assertEqual(recent, rows[-1:])
+        self.assertEqual((O.SERIES_KEEP_S, O.KEEP_S), (30 * day, 7 * day))
+        DB.keep_usage("h1", [{"n": str(d), "p": "task", "s": now - d * day - 60,
+                              "t": now - d * day, "st": "done", "gi": [0]} for d in (25, 8, 7, 1)], t=now)
+        occ = O.occupancy([host], [], now - O.KEEP_S)
+        self.assertEqual({r["n"] for r in occ["h1"]}, {"7", "1"})
+
+    def test_month_streaming_buckets_tail_cache_and_disorder(self):
+        _, sd = self._setup_pool_env()
+        step = 21600
+        edge = 1800000000 // step * step
+        snap = self._mk_snap(edge + 60)
+        path = sd / "series/h1.jsonl"
+        path.parent.mkdir()
+        samples = [(edge - step, 2), (edge - 30, 6), (edge, 8), (edge + 90, 12)]
+        path.write_text("".join(json.dumps({"t": t, "cpu": v}) + "\n" for t, v in samples))
+
+        def tail():
+            return P.pool_series("p1", snap, range_key="30d")["metrics"]["cpu_used"][-2:]
+
+        with mock.patch.object(P, "iter_rows", wraps=P.iter_rows) as stream:
+            self.assertEqual(tail(), [4, 8])
+            snap["generated"] += 30
+            self.assertEqual(tail(), [4, 10])
+            self.assertEqual(stream.call_count, 1)
+            with path.open("a") as dest:
+                dest.write(json.dumps({"t": edge - 10, "cpu": 10}) + "\n")
+            self.assertEqual(tail(), [6, 10])
+            self.assertEqual(stream.call_count, 2)
+
+    def test_month_routes_metrics_usage_and_private_etags(self):
+        from fixtures import memory_request
+        from labmon import store as DB
+        _, sd = self._setup_pool_env()
+        now = 1800000000 // 21600 * 21600
+        old = now - 25 * 86400
+        snap = self._mk_snap(now)
+        snap["hosts"][0]["shared_board"] = {"online": True}
+        save_json(sd / "snapshot.json", snap)
+        save_json(sd / "series/h1.jsonl", {"t": old + 60, "cpu": 8, "mem": 5, "lim": 10, "gpu": [[1024, 4096, 90, 42]]})
+        DB.keep_usage("h1", [{"p": "private", "n": "job", "s": old, "t": old + 3600, "gi": [0],
+                              "min": 60, "cards": 1, "cpu_s": 7200}], t=now)
+        with mock.patch.dict(os.environ, LABMON_HOSTS=str(sd / "empty.toml")):
+            admin, second = [make_token(name, "admin", ("read", "admin")) for name in ("boss", "second")]
+            user, peer = [make_token(name, "user", ("read",)) for name in ("alice", "guest")]
+        self.enterContext(mock.patch.object(U, "access", return_value=U.Access(set(), {"h1"}, {"h1"})))
+        self.enterContext(mock.patch.object(U, "owner_of", return_value="guest"))
+        for target in ("pool/p1", "host/h1"):
+            path = f"/api/{target}/series.json?range="
+            url = path + "30d"
+            for invalid in ("", "31d", "30d&range=7d"):
+                self.assertEqual(memory_request(path + invalid, user)[0], 400)
+            status, headers, body = memory_request(url, admin)
+            self.assertEqual(status, 200)
+            tag = headers["ETag"]
+            self.assertEqual(memory_request(url, admin, etag=tag)[0], 304)
+            self.assertEqual(memory_request(url, second, etag=tag)[0], 200)
+            data = json.loads(body)
+            self.assertEqual((data["range"], data["bucket_s"], data["ts"]), ("30d", 21600, list(range(now - 30 * 86400, now, 21600))))
+            self.assertEqual(data["covered_buckets"], 1)
+            for dim, key, val in (("gpu", "gpu", 42), ("cpu", "cpu_used", 8), ("mem", "mem_pct", 50), ("vram", "vram_pct", 25)):
+                self.assertEqual(data["metrics"][key][20], val)
+                self.assertIsNone(data["metrics"][key][19])
+                self.assertEqual(data["summary"][dim]["peak_ts"], old)
+            self.assertEqual(data["usage"]["scope"], "admin")
+            member = data["usage"]["members"][0]
+            self.assertEqual((member["key"], member["gpu_h"], member["cpu_h"]), ("guest", 1, 2))
+            self.assertTrue(data["person_colors"])
+            status, headers, body = memory_request(url, user, etag=tag)
+            self.assertEqual(status, 200)
+            user_tag = headers["ETag"]
+            self.assertNotEqual(user_tag, tag)
+            view = json.loads(body)
+            self.assertEqual((view["usage"]["scope"], view["usage"]["others"]["gpu_h"]), ("user", 1))
+            self.assertEqual(view["person_colors"], {})
+            self.assertNotIn(b"guest", body)
+            self.assertNotIn(b"private", body)
+            self.assertEqual(memory_request(url, user, etag=user_tag)[0], 304)
+            self.assertEqual(memory_request(url, peer, etag=user_tag)[0], 404 if target == "pool/p1" else 200)
+            status, _, week = memory_request(path + "7d", user, etag=user_tag)
+            self.assertEqual((status, json.loads(week)["covered_buckets"]), (200, 0))
+
     def test_series_wal_noise_and_usage_refresh(self):
         from labmon import store as DB
         _, sd = self._setup_pool_env()
@@ -4976,7 +5068,7 @@ class PoolSeriesRouteTest(MediumTest):
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
                 self.assertEqual(self._http_get(port, "/api/pool/p1/series.json")[0], 401)
-                self.assertEqual(self._http_get(port, "/api/pool/p1/series.json?range=30d", tok_adm)[0], 400)
+                self.assertEqual(self._http_get(port, "/api/pool/p1/series.json?range=31d", tok_adm)[0], 400)
                 self.assertEqual(self._http_get(port, "/api/pool/p1/series.json?range=24h", tok_bob)[0], 404)
                 self.assertEqual(self._http_get(port, "/api/pool/nope/series.json?range=24h", tok_bob)[0], 404)
                 st1, hd1, b1 = self._http_get(port, "/api/pool/p1/series.json?range=24h", tok_al)

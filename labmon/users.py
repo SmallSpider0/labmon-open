@@ -4411,7 +4411,7 @@ def view_disk(who: Ident, snap: dict | None, acc: Access | None = None, *, lite:
 
 def view_host_series(who: Ident, snap: dict | None, hid: str, acc: Access | None = None, *,
                      range_key: str | None = None) -> dict | None:
-    """单机 24h 资源曲线按需投影（GET /api/host/<id>/series.json，#528）：
+    """单机 24h 原始曲线与共享主机分桶历史按需投影（GET /api/host/<id>/series.json，#528）：
     与 users.view() 共享 _view_scope 可见主机判定，不可见或不存在统一返回 None（路由层回 404 防枚举）。"""
     if not snap or not hid:
         return None
@@ -4863,7 +4863,7 @@ def view_pool_series(
     range_key: str = "24h",
     acc: Access | None = None,
 ) -> dict | None:
-    """算力池历史用量曲线按需投影（GET /api/pool/<id>/series.json?range=24h|7d，#1153）：
+    """算力池历史用量曲线按需投影（GET /api/pool/<id>/series.json?range=24h|7d|30d，#1153）：
     - 复用 pool.user_pools(who) 唯一池可见性判定，不可见或不存在统一返回 None（路由层回 404 防枚举）；
     - 管理员视角返回整池 4 维实测曲线 + Top-N 实名成员占用分解；
     - 普通用户保留本人和他人合计，另按当前池名单展示同池成员的占用曲线。"""

@@ -330,7 +330,7 @@ export interface PoolSeriesUserBucket {
 
 export interface PoolSeriesResp {
   id: string;
-  range: "24h" | "7d";
+  range: "24h" | "7d" | "30d";
   generated: number | null;
   start: number;
   end: number;
@@ -338,6 +338,7 @@ export interface PoolSeriesResp {
   ts: readonly number[];
   hosts_total: number;
   covered_buckets: number;
+  person_colors?: Readonly<Record<string, string>>;
   metrics: {
     gpu: readonly (number | null)[];
     vram_pct: readonly (number | null)[];
