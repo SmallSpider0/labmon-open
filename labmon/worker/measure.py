@@ -43,9 +43,11 @@ def oom_of(j, rc):
 
 def smi(query, fields, *, strict=False, with_ok=False):
     try:
-        r = subprocess.run([_OS.find_nvidia_smi(), "--query-%s=%s" % (query, fields), "--format=csv,noheader,nounits"],
-                           capture_output=True, text=True, timeout=8 if strict else 30, check=strict,
-                           **_OS.no_window_kwargs())
+        cmd = [_OS.find_nvidia_smi(), "--query-%s=%s" % (query, fields), "--format=csv,noheader,nounits"]
+        r = _OS.run_bounded(cmd, 8 if strict else 30, smi=True, proc_dir=_C.PROC,
+                            stderr=subprocess.PIPE, **_OS.no_window_kwargs())
+        if strict:
+            r.check_returncode()
     except (OSError, subprocess.TimeoutExpired):
         if strict:
             raise
@@ -264,6 +266,10 @@ def accel_env(env, gpus, accel=None):
     return env
 
 
+def darwin_no_nvidia():
+    return _C.posix_fallback_ok() and is_darwin() and not shutil.which("nvidia-smi")
+
+
 def gpu_table(mps_vram_gb=None, mem=None, *, distinguish_error=False):
     """各卡：序号、UUID、型号、总/已用/空闲显存（MB）、利用率（%）、可选 backend（如 "mps"）。
     测试时用 LABMON_GPUS="uuid:free_mb[:total_mb[:util[:backend]]],…" 代替 nvidia-smi。
@@ -294,6 +300,8 @@ def gpu_table(mps_vram_gb=None, mem=None, *, distinguish_error=False):
     if os.environ.get("LABMON_NO_MPS") != "1" and _C.posix_fallback_ok() and is_apple_silicon():
         g = mps_gpu(mem=mem, limit_gb=mps_vram_gb)
         return [g] if g else []
+    if not raw and not ok and darwin_no_nvidia():
+        return []
     return None if distinguish_error and (not ok or raw) else []
 
 
@@ -321,7 +329,7 @@ def sample_gpu_table(mps_vram_gb):
 
 def query_gpus(mps_vram_gb=None):
     """[(序号, UUID, 空闲 MB)]。"""
-    return [(g["i"], g["uuid"], g["free"]) for g in gpu_table(mps_vram_gb=mps_vram_gb)]
+    return [(g["i"], g["uuid"], g["free"]) for g in sample_gpu_table(mps_vram_gb) or ()]
 
 
 def gpu_procs(*, strict=False, with_ok=False):
@@ -334,7 +342,7 @@ def gpu_procs(*, strict=False, with_ok=False):
         return (rows, True) if with_ok else rows
     if not strict and os.environ.get("LABMON_GPUS") is not None:
         return ([], True) if with_ok else []
-    if not strict and _C.posix_fallback_ok() and is_darwin() and not shutil.which("nvidia-smi"):
+    if not strict and darwin_no_nvidia():
         return ([], True) if with_ok else []
     if with_ok:
         rows, ok = smi("compute-apps", "pid,used_memory,gpu_uuid", strict=strict, with_ok=True)
@@ -1601,7 +1609,13 @@ class MeasureMixin:
 
     def gpu_now(self):
         """独占准入前复查。归属跟进程走，卡号与显存逐行取实测值；有新进程才重扫一次。"""
-        apps = gpu_procs()
+        apps, ok = gpu_procs(with_ok=True)
+        if not ok:
+            # 只在本轮已确认空表且仍无设备时保留纯 CPU 主机的采样结果。
+            if not apps and self.gpu_sample_ok() and not self.info.get("gpus") and not self.gp and linux_no_nvidia():
+                return []
+            self.gp_ok = False
+            return []
         if not apps:
             return []
         known = {g["hpid"]: g for g in self.gp}

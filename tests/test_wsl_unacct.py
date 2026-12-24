@@ -1002,7 +1002,7 @@ class Wsl2SchedulingE2ETest(SmallTest):
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("LABMON_GPUS", None)
                 os.environ.pop("LABMON_GPU_APPS", None)
-                with mock.patch("subprocess.run", return_value=bad_proc):
+                with mock.patch.object(m.osutil, "run_bounded", return_value=bad_proc):
                     self.assertEqual(m.gpu_procs(with_ok=True), ([], False))
 
     def test_ext_gpu_takes_precedence_over_ram_and_cpu_barrier(self):

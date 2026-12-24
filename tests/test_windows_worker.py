@@ -1424,11 +1424,11 @@ class WindowsNoWindowPopupTest(MediumTest):
             seen.append((cmd, kw))
             r = mock.Mock()
             r.returncode = 0
-            r.stdout = "0, 10\n"
+            r.communicate.return_value = (b"0, 10\n", b"")
             return r
 
         with mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False), \
-             mock.patch.object(W.measure.subprocess, "run", side_effect=fake_run):
+             mock.patch.object(W.measure.subprocess, "Popen", side_effect=fake_run):
             rows = W.smi("gpu", "index,utilization.gpu")
         self.assertEqual(rows, [["0", "10"]])
         self.assertEqual(len(seen), 1)
@@ -1436,10 +1436,20 @@ class WindowsNoWindowPopupTest(MediumTest):
 
         seen.clear()
         with mock.patch.dict(os.environ, {"LABMON_OS": "linux"}, clear=False), \
-             mock.patch.object(W.measure.subprocess, "run", side_effect=fake_run):
+             mock.patch.object(W.measure.subprocess, "Popen", side_effect=fake_run):
             W.smi("gpu", "index,utilization.gpu")
         self.assertEqual(len(seen), 1)
         self.assertNotIn("creationflags", seen[0][1])
+
+    def test_standalone_probe_lock_command_cached(self):
+        from labmon import probe
+
+        proc = probe._ProcSnapshot()
+        with mock.patch.object(probe, "sh", return_value=(0, "labmon_worker")) as query:
+            self.assertEqual(proc.win_args(42), "labmon_worker")
+            self.assertEqual(proc.win_args(42), "labmon_worker")
+            query.assert_called_once()
+            self.assertIn("ProcessId=42", query.call_args.args[0][-1])
 
     def test_probe_sh_passes_create_no_window_on_windows(self):
         from labmon import probe as PR
@@ -1450,11 +1460,11 @@ class WindowsNoWindowPopupTest(MediumTest):
             seen.append((cmd, kw))
             r = mock.Mock()
             r.returncode = 0
-            r.stdout = "ok\n"
+            r.communicate.return_value = (b"ok\n", None)
             return r
 
         with mock.patch.object(PR.os, "name", "nt"), \
-             mock.patch.object(PR.subprocess, "run", side_effect=fake_run):
+             mock.patch.object(PR.subprocess, "Popen", side_effect=fake_run):
             rc, out = PR.sh("nvidia-smi --version")
         self.assertEqual((rc, out), (0, "ok\n"))
         self.assertEqual(len(seen), 1)
@@ -1462,7 +1472,7 @@ class WindowsNoWindowPopupTest(MediumTest):
 
         seen.clear()
         with mock.patch.object(PR.os, "name", "posix"), \
-             mock.patch.object(PR.subprocess, "run", side_effect=fake_run):
+             mock.patch.object(PR.subprocess, "Popen", side_effect=fake_run):
             PR.sh("nvidia-smi --version")
         self.assertEqual(len(seen), 1)
         self.assertNotIn("creationflags", seen[0][1])

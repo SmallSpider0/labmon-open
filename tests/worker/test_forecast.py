@@ -27,6 +27,7 @@ class ForecastDeadlineTest(UnitBase, MediumTest):
         with mock.patch.object(w, "sample"), mock.patch.object(w, "keepalive"), mock.patch.object(w, "scan_local"), \
                 mock.patch.object(self.m.osutil, "reap_children") as reap:
             self.cards(40000)
+            w.gp_ok = True
             with mock.patch.object(self.m.common, "FORECAST_BUDGET_S", 0):
                 w.tick([], True)
             plan = json.loads(Path(w.p.status).read_text())["plan"]

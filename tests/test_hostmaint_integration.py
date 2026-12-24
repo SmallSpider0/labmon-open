@@ -80,7 +80,7 @@ members = ["alice"]
 
         with mock.patch.dict(os.environ, LABMON_OS="linux"), mock.patch.object(os, "listdir", listdir), \
                 mock.patch.object(m.shutil, "which", return_value="/bin/nvidia-smi" if failure else None), \
-                mock.patch.object(m.subprocess, "run", side_effect=[failure or FileNotFoundError()] * 2):
+                mock.patch.object(self.hs.m.osutil, "run_bounded", side_effect=[failure or FileNotFoundError()] * 2):
             os.environ.pop("LABMON_GPUS", None)
             os.environ.pop("LABMON_GPU_APPS", None)
             self.a.tick([], False)

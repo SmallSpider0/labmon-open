@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from . import pure as _P
@@ -1134,8 +1135,71 @@ def reap_children(procs_map=None):
                 procs_map.pop(pid, None)
 
 
-# ---------- 纯 Python .env 解析与 Windows 命令包装 ----------
 # 探针共享段开始
+_smi_lock = threading.Lock()
+_smi_pending = None
+
+
+def smi_in_d_state(proc_dir="/proc"):
+    """只看可见 PID 的进程名与状态。进程随时会消失，非 Linux 通常没有 /proc。"""
+    try:
+        names = os.listdir(proc_dir)
+    except OSError:
+        return False
+    for pid in names:
+        if not pid.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc_dir, pid, "stat"), "rb") as f:
+                stat = f.read()
+            end = stat.rfind(b")")
+            if stat[stat.find(b"("):end + 1] == b"(nvidia-smi)" and stat[end + 1:end + 3] == b" D":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def run_bounded(cmd, timeout, *, smi=False, proc_dir="/proc", **kwargs):
+    """限时读取并回收。不能用 Popen 上下文管理器，退出时它还会无限等。"""
+    global _smi_pending
+    if smi and not _smi_lock.acquire(False):
+        raise OSError("已有 nvidia-smi 查询在执行")
+    try:
+        if smi:
+            if _smi_pending is not None:
+                if _smi_pending.poll() is None:
+                    raise OSError("上次 nvidia-smi 超时后仍未退出，跳过 GPU 采样")
+                _smi_pending = None
+            if smi_in_d_state(proc_dir):
+                raise OSError("已有 nvidia-smi 处于 D 态，跳过 GPU 采样")
+        # Windows 的 communicate 用读线程，避免关闭管道时等缓冲读锁。
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0, **kwargs)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                if smi:
+                    _smi_pending = proc
+            raise
+        finally:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+        return subprocess.CompletedProcess(cmd, proc.returncode, out.decode("utf-8", "replace"),
+                                           (err or b"").decode("utf-8", "replace"))
+    finally:
+        if smi:
+            _smi_lock.release()
+
+
+# ---------- 纯 Python .env 解析与 Windows 命令包装 ----------
 _DOTENV_KEY_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 _VAR_EXP_RE = re.compile(r"(?<!\\)(?:\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*))")
 

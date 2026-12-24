@@ -5,6 +5,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,6 +24,160 @@ from fixtures import Clock, Hosts, running_job, usage_row, worker_module  # noqa
 from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from helpers import UnitBase, gpu_info, running_entry, wait_until  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
+
+
+class SmiGuardTest(SmallTest):
+    """模拟 kill 后仍未退出的进程；等待必须显式限时。"""
+
+    class Hung:
+        def __init__(self):
+            self.stdout, self.stderr = io.BytesIO(), io.BytesIO()
+            self.killed = self.done = False
+            self.polls = 0
+
+        def communicate(self, *, timeout):
+            raise subprocess.TimeoutExpired("nvidia-smi", timeout)
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, *, timeout):
+            if not 0 < timeout <= 1:
+                raise AssertionError("等待回收过久")
+            raise subprocess.TimeoutExpired("nvidia-smi", timeout)
+
+        def poll(self):
+            self.polls += 1
+            return -9 if self.done else None
+
+    def test_single_flight_and_recovery(self):
+        with tempfile.TemporaryDirectory() as td:
+            m = worker_module(Path(td), LABMON_PROC=td)
+            child = self.Hung()
+            good = SimpleNamespace(stdout=None, stderr=None, returncode=0, communicate=lambda timeout: (b"2, 10", b""))
+            with mock.patch.object(subprocess, "Popen", side_effect=[child, good]) as start:
+                def query(**kw):
+                    return m.smi("gpu", "index,utilization.gpu", with_ok=True, **kw)
+
+                self.assertEqual(query(), ([], False))
+                self.assertTrue(child.killed and child.stdout.closed and child.stderr.closed)
+                self.assertEqual(query(), ([], False))
+                with self.assertRaisesRegex(OSError, "仍未退出"):
+                    query(strict=True)
+                self.assertEqual(start.call_count, 1)
+                child.done = True
+                self.assertEqual(query(), ([["2", "10"]], True))
+                self.assertEqual(child.polls, 3)
+                self.assertEqual(start.call_count, 2)
+
+    def test_probe_d_state_and_bounded_wait(self):
+        from labmon import probe
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(probe, "OUT", {"errors": []}), \
+                mock.patch.object(probe, "_smi_pending", None):
+            stat = Path(td, "42", "stat")
+            stat.parent.mkdir()
+            stat.write_text("42 (nvidia-smi) S 1")
+            self.assertFalse(probe.smi_in_d_state(td))
+            stat.write_text("42 (nvidia-smi) D x) S 1")
+            self.assertFalse(probe.smi_in_d_state(td))
+            stat.write_text("42 (nvidia-smi) D 1")
+            child = self.Hung()
+            scan = probe.smi_in_d_state
+            with mock.patch.object(probe, "smi_in_d_state", lambda _: scan(td)), \
+                    mock.patch.object(subprocess, "Popen", return_value=child) as start:
+                self.assertEqual(probe.gpus(), ([], []))
+                self.assertEqual(probe._gpu_procs(None), [])
+                start.assert_not_called()
+                self.assertIn("D 态", probe.OUT["errors"][0])
+                stat.unlink()
+                self.assertEqual(probe.sh(["nvidia-smi", "--version"]), (None, ""))
+                self.assertFalse(start.call_args.kwargs["shell"])
+                self.assertTrue(child.killed and child.stdout.closed and child.stderr.closed)
+
+    def test_cpu_only_host_exclusive_recheck(self):
+        for system in ("linux", "darwin"):
+            with self.subTest(system=system), tempfile.TemporaryDirectory() as td, Hosts(Path(td)) as h, \
+                    mock.patch.dict(os.environ, LABMON_OS=system, LABMON_NO_MPS="1"), \
+                    mock.patch.object(h.m.measure.shutil, "which", return_value=None), \
+                    mock.patch.object(h.m.measure, "smi", return_value=([], False)), \
+                    mock.patch.object(subprocess, "run", return_value=SimpleNamespace(stdout="", returncode=1)), \
+                    mock.patch.object(h.m.common, "posix_fallback_ok", return_value=system == "darwin"):
+                os.environ.pop("LABMON_GPUS", None)
+                os.environ.pop("LABMON_GPU_APPS", None)
+                w = h.worker("t")
+                qs = h.queues({"q": ["cpu|true # gpus=0 exclusive=host cpus=1 ram=1"]})
+                # 模拟停掉遗留保活后再复查卡表。
+                w.ka_reg = str(Path(td, "ka"))
+                listdir = os.listdir
+                with mock.patch.object(os, "listdir", lambda path=".": [] if path == "/dev" else listdir(path)), \
+                        mock.patch.object(w, "ka_groups_by_gpu", return_value={"*": {42: 1}}), \
+                        mock.patch.object(w, "ka_stop", return_value=None) as stop, \
+                        mock.patch.object(w, "gpu_now", wraps=w.gpu_now) as recheck, \
+                        mock.patch.object(w, "start", return_value=None) as start:
+                    self.assertEqual(h.m.measure.linux_no_nvidia(), system == "linux")
+                    w.tick(qs, False)
+                self.assertTrue(w.gp_ok)
+                self.assertTrue(w.gpu_sample_ok())
+                recheck.assert_called_once_with()
+                stop.assert_called_once()
+                st = json.loads(Path(w.p.status).read_text())
+                self.assertTrue(st["gpu_procs_ok"])
+                self.assertEqual(st["waiting"], [])
+                start.assert_called_once()
+                req = start.call_args.args[1]
+                self.assertEqual((req["ngpu"], req["excl"]), (0, "host"))
+
+    def test_recheck_failure_before_admission(self):
+        with tempfile.TemporaryDirectory() as td, Hosts(Path(td)) as h, \
+                mock.patch.dict(os.environ, LABMON_GPUS="A:40000:40000:50"):
+            w = h.worker("t")
+            qs = h.queues({"q": ["next|true # gpus=1 exclusive=gpu vram=1"]})
+            with mock.patch.object(h.m.measure, "gpu_procs", side_effect=[([], True), ([], False)]):
+                w.tick(qs, False)
+            st = json.loads(Path(w.p.status).read_text())
+            self.assertFalse(st["gpu_procs_ok"])
+            self.assertFalse(st["running"])
+            self.assertIn("GPU 采样不可用", st["waiting"][0]["why"])
+            with mock.patch.object(h.m.measure, "query_gpus", return_value=[]):
+                w.tick(qs, False)
+            st = json.loads(Path(w.p.status).read_text())
+            self.assertTrue(st["info"]["gpus_stale"])
+            self.assertFalse(st["gpu_procs_ok"])
+            self.assertFalse(st["running"])
+            self.assertEqual(st["room"]["gpus"], {})
+
+    def test_tick_keeps_running_and_waits_for_sampling(self):
+        with tempfile.TemporaryDirectory() as td, Hosts(Path(td), LABMON_PROC=td) as h, \
+                mock.patch.dict(os.environ, LABMON_GPUS="A:40000:40000:50", LABMON_NO_MPS="1"):
+            w = h.worker("t")
+            qs = h.queues({"q": ["next|true # gpus=1 vram=1"]})
+            w.tick([], False)
+            job = running_entry("busy", "p", ["A"], t0=h.now(), key="busy", root=td)
+            w.running["busy"] = job
+            w._procs[job["pid"]] = SimpleNamespace(poll=lambda: None)
+            stat = Path(td, "42", "stat")
+            stat.parent.mkdir()
+            stat.write_text("42 (nvidia-smi) D 1")
+            del os.environ["LABMON_GPUS"]
+            os.environ.pop("LABMON_GPU_APPS", None)
+            for stale in (True, False):
+                if not stale:
+                    os.environ["LABMON_GPUS"] = "A:40000:40000:50"
+                h.advance(10)
+                if stale:
+                    with self.assertRaisesRegex(OSError, "D 态"):
+                        h.m.gpu_procs(strict=True)
+                    w.tick(qs, False)
+                else:
+                    with mock.patch.object(h.m.measure, "gpu_procs", return_value=([], False)):
+                        w.tick(qs, False)
+                st = json.loads(Path(w.p.status).read_text())
+                self.assertEqual(st["t"], h.now())
+                self.assertEqual(st["info"].get("gpus_stale", False), stale)
+                self.assertFalse(st["gpu_procs_ok"])
+                self.assertEqual([j["name"] for j in st["running"]], ["busy"])
+                self.assertFalse(job.get("killing") or job.get("stopping"))
+                self.assertIn("GPU 采样不可用", st["waiting"][0]["why"])
 
 
 class UsageTest(SmallTest):

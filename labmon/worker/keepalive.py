@@ -824,9 +824,10 @@ class KeepaliveMixin:
                     drop_u = None if full_stopped else {i2u[c] for c in stop_cards if c in i2u}
                     apps_buf[:] = [g for g in apps_buf if not (g.get("owner") == "keepalive" and (drop_u is None or g.get("uuid") in drop_u))]
                 if gpus_buf is not None:
-                    fresh_g = _M.query_gpus(mps_vram_gb=self._mps_vram_gb)
-                    if fresh_g:
-                        gpus_buf[:] = fresh_g
+                    fresh_g = self.refresh_gpus()
+                    gpus_buf[:] = fresh_g
+                    if not fresh_g and not self.gpu_sample_ok():
+                        return "停保活后 GPU 采样不可用，等待下轮复查", False
             else:
                 for c in stop_cards:
                     self.ka_stop_by.pop(c, None)
@@ -976,8 +977,11 @@ class KeepaliveMixin:
             others = self.ka_others()
             patched_apps = _M.gpu_apps() if _M.gpu_apps is not _M._ORIG_GPU_APPS else None
             live_procs, procs_ok = ([], True) if patched_apps is not None else _M.gpu_procs(with_ok=True)
-            if not procs_ok and not self.info.get("gpus"):
-                procs_ok = True
+            if not procs_ok:
+                if self.info.get("gpus"):
+                    self.gp_ok = False
+                else:
+                    procs_ok = True
             pids_by_card = {}
             for hp, _, uu in live_procs:
                 pids_by_card.setdefault(u2i.get(uu) if uu else None, []).append(str(hp))

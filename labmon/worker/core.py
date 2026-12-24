@@ -678,7 +678,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """放行：gpus 是快照里选中的卡（place 给的）。多卡放行前先精准停目标卡保活（ka_stop_for_launch，#889）；
         保持 launch(r, gpus) 两参调用兼容：未显式传缓冲时自动取 tick() 的 _tick_ka_buf。"""
         if r.get("ngpu", 1) > 0 or r.get("excl"):
-            if gpus_buf is None and apps_buf is None and getattr(self, "_tick_ka_buf", None):
+            if self._tick_ka_buf and not self.gpu_sample_ok():
+                return "GPU 采样不可用，等待下轮复查", False
+            if gpus_buf is None and apps_buf is None and self._tick_ka_buf:
                 gpus_buf, apps_buf = self._tick_ka_buf
             ka_err = self.ka_stop_for_launch(gpus, excl=r.get("excl"), gpus_buf=gpus_buf, apps_buf=apps_buf)
             if ka_err is not None:
@@ -1877,6 +1879,22 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         owner = {pid: j for j in jobs for pid in mine[id(j)]}
         return _K.gpu_owners(apps, procs, owner, self.ka_full if self.guest() else None, no_ka=self.no_ka), procs, jobs, mine
 
+    def gpu_sample_ok(self):
+        return self.gp_ok and not self.info.get("gpus_stale")
+
+    def _stale_cards(self):
+        if not self.info.get("gpus_stale"):
+            self._status_gpus = [dict(g, util=None) for g in self.info.get("gpus") or ()]
+            self.info.update(gpus=[], gpus_stale=True)
+
+    def refresh_gpus(self):
+        """放行前复查失败时立即撤下本轮卡表，后续请求和心跳都不能沿用。"""
+        cards = _M.query_gpus(mps_vram_gb=self._mps_vram_gb)
+        if not cards and self.info.get("gpus"):
+            self.gp_ok = False
+            self._stale_cards()
+        return cards
+
     def sample(self, queues):
         """主机现状与各任务用量：内存（任务进程 PSS 之和）、核数、读写、显存（按卡），以及运行期间同卡、同机还有谁。
         步骤：查询 GPU → 认旧队列任务（ext_jobs）→ 归集进程与 GPU 归属（_classify_gp）→ 读主机（host_info）
@@ -1892,8 +1910,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             gpus, apps, apps_ok = [], [], True
         # 仅采样失败时保留展示卡，连续失败沿用上一次成功结果。
         stale = gpus is None
-        if stale and not self.info.get("gpus_stale"):
-            self._status_gpus = [dict(g, util=None) for g in self.info.get("gpus") or ()]
+        if stale:
+            self._stale_cards()
         gpus = gpus or []
         self.ext = self.ext_jobs(queues)
         gp, procs, jobs, mine = self._classify_gp(apps)
@@ -2533,7 +2551,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         contended = self.is_contended(now, pol, admit_reqs)
         self._contended = contended
         self.update_cspans(now, contended)        # 按本轮全池竞争态推进在跑 GPU 任务的动态切片 c_spans（#797）
-        gpus, apps = self.gpu_state(reqs, now)
+        # 采样不完整时冻结保活，旧卡表只供展示。纯 CPU 请求照常准入。
+        if self.gpu_sample_ok():
+            gpus, apps = self.gpu_state(reqs, now)
+        else:
+            gpus, apps = [], []
+            self.gang_hold.clear()
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
         use, cuse = self.share_pair(now, pol, contended=contended)
         self.io_suspect(now)                      # 只记录：已跑过同类历史 1.5 倍、共享盘又慢的任务记一条事件（用 share 里 peers 读的同机任务）
@@ -2541,6 +2564,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         rest_box = [()]
 
         def place_tick(r):
+            if (r["ngpu"] or r["excl"]) and not self.gpu_sample_ok():
+                return "GPU 采样不可用，等待下轮复查", False
             S = self.snapshot(limits, gpus, apps, reclaim_ka=True)
             if _S.job_ngpu(r) == 0:
                 S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], now, lambda q, sp: self._gpu_probe_spec(q, sp, now))
@@ -3011,8 +3036,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 elif self.ka_fails:
                     # 上轮放行前试停失败的卡，存在未限卡活跃要卡请求时每轮继续重试停保活直至停净或触发 ka_stuck（#889）
                     need_cards |= (set(self.ka_fails) & all_set)
-        self.keepalive(bool(need_cards) if len(all_cards) <= 1 else need_cards)
-        gpus = _M.query_gpus(mps_vram_gb=self._mps_vram_gb) if any(r["ngpu"] > 0 for r in reqs) else []
+        if self.info.get("gpus"):
+            self.keepalive(bool(need_cards) if len(all_cards) <= 1 else need_cards)
+        gpus = self.refresh_gpus() if self.info.get("gpus") and any(r["ngpu"] > 0 for r in reqs) else []
         apps = self.gpu_now() if any(r["excl"] for r in reqs) else []
         live = [r for r in reqs if not r["held"] and not r.get("dep")]
         excl = {r["key"] for r in live if r["excl"] and not r.get("no_hold")}

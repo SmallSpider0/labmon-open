@@ -128,6 +128,7 @@ class PoolSingleHoldTest(MediumTest):
 
     def _stub_tick_worker(self, w, *, ka_fn=None):
         w.sample = lambda qs: None
+        w.gp_ok = True
         w.alive_job = lambda j: True
         w.gpu_now = lambda: []
         w.keepalive = ka_fn or (lambda need: None)
