@@ -4542,6 +4542,26 @@ function registerProjectEscalations1774(ctx) {
     has(app(P2), "处理失败");
     ok(!/data-esc-resolve="1"[^>]*disabled/.test(app(P2)), "失败后按钮应恢复可点");
   });
+  t("project", "#1774 待办折叠签名按实例 id 区分且空列表清除旧签名", () => {
+    const baseItem = {...PJ.escalations[0], key: "k1", id: "id1", summary: "同 key 旧待办"};
+    const P1 = mkCtx(pgSrc, {...PJ, escalations: [baseItem]}, {filename: "page.js", path: "/p/proj-a/", me: {...ADMIN_ME, own: []}});
+    P1.EV0 = EVN; run(P1, "EV = EV0; render();");
+    run(P1, "toggleEscalationsFold();");
+    has(app(P1), "is-folded");
+    ok(run(P1, 'SS.get("escFoldSig", "")') === "id1", "折叠签名应记录待办实例 id");
+    // 列表变空后清除签名，重新出现同 key/id 时自动展开
+    run(P1, "D.escalations = []; render();");
+    ok(run(P1, 'SS.get("escFoldSig", "")') === "", "空列表应清除已保存的 escFoldSig");
+    run(P1, `D.escalations = [${JSON.stringify(baseItem)}]; render();`);
+    ok(!app(P1).includes("is-folded"), "清空后重现的待办不应继承旧折叠态");
+    has(app(P1), "同 key 旧待办");
+    // 直接换成同 key 新实例 id2（其余字段保持相同）也应失效缓存并自动展开
+    run(P1, "toggleEscalationsFold();");
+    has(app(P1), "is-folded");
+    run(P1, `D.escalations = [${JSON.stringify({...baseItem, id: "id2"})}]; render();`);
+    ok(!app(P1).includes("is-folded"), "同 key 换成新实例 id2 后应自动展开");
+    has(app(P1), "同 key 旧待办");
+  });
 }
 
 module.exports = function register(ctx) {

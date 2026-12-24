@@ -1,6 +1,6 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
-const ACC = {me: null, users: null, googleEmail: null, googleEmailUser: null, at: {}, load: {}, loadError: {}, busy: false, escBusy: false, escState: null, escTimer: null, msg: null, err: null, show: null, view: null, visit: 0, av: null, cliOs: null, tokOpen: false, guideLang: null, guideLangCtx: null};
+const ACC = {me: null, users: null, googleEmail: null, googleEmailUser: null, at: {}, load: {}, loadError: {}, busy: false, escState: null, escTimer: null, msg: null, err: null, show: null, view: null, visit: 0, av: null, cliOs: null, tokOpen: false, guideLang: null, guideLangCtx: null};
 function accClearSensitive() {
   ACC.googleEmail = null;
   ACC.googleEmailUser = null;
@@ -23,7 +23,7 @@ function accLeave(r) {
   if (ACC.view === view) return;
   ACC.view = view; ACC.visit++;
   ACC.show = ACC.msg = ACC.err = ACC.av = null;
-  ACC.escBusy = false; ACC.escState = null; clearTimeout(ACC.escTimer); ACC.escTimer = null;
+  ACC.escState = null; clearTimeout(ACC.escTimer); ACC.escTimer = null;
   ACC.guideLang = null; ACC.guideLangCtx = null;
   if (POP?.k.startsWith("acc-")) popClose();
   if (!directory) { delete ACC.at.users; }
@@ -808,11 +808,11 @@ function syncMyNotifyPrefs(prefs) {
 }
 async function pushEscalateToggle(enabled) {
   const M = ACC.me || ME, P = M?.push || {};
-  if (!LIVE || !ME?.account || ACC.busy || ACC.escBusy) return;
+  if (!LIVE || !ME?.account || ACC.busy) return;
   const prev = !!P.escalate_push, next = !!enabled;
   if (prev === next) return;
   const visit = ACC.visit;
-  ACC.escBusy = true; ACC.escState = "saving";
+  ACC.busy = true; ACC.escState = "saving";
   clearTimeout(ACC.escTimer); ACC.escTimer = null;
   if (ACC.err?.k === "push") ACC.err = null;
   if (ACC.msg?.k === "push") ACC.msg = null;
@@ -824,22 +824,24 @@ async function pushEscalateToggle(enabled) {
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
     ok = true;
+    // 共享数据与页面 visit 解耦：切走后仍同步服务端返回结果，仅 UI 提示留在原访问内
+    syncMyNotifyPrefs(j);
     if (visit === ACC.visit) {
-      syncMyNotifyPrefs(j);
       ACC.escState = "saved";
       ACC.msg = {k: "push", m: t(j.escalate_push ? "member.acct_push_esc_saved_on" : "member.acct_push_esc_saved_off")};
       ACC.escTimer = setTimeout(() => { ACC.escState = null; render(false); }, 3000);
       clearTimeout(ACC.mt); ACC.mt = setTimeout(() => { if (ACC.msg?.k === "push") { ACC.msg = null; render(false); } }, 60000);
     }
   } catch (e) {
+    // 共享数据与页面 visit 解耦：离开账号子页后请求失败也必须回滚 ME.push / ACC.me.push
+    syncMyNotifyPrefs({escalate_push: prev});
     if (visit === ACC.visit) {
-      syncMyNotifyPrefs({escalate_push: prev});
       ACC.escState = null;
       ACC.err = {k: "push", m: e?.message || String(e)};
     }
   } finally {
-    ACC.escBusy = false;
-    if (visit === ACC.visit) render(false);
+    ACC.busy = false;
+    render(false);
   }
   if (ok) accLoad("me");
 }
@@ -939,7 +941,7 @@ function pushSec(M) {
   const dndEnd = typeof P.dnd_end === "string" && /^\d{2}:\d{2}$/.test(P.dnd_end) ? P.dnd_end : "08:00";
   const dndBadge = P.dnd_active ? `<span class="badge b-mute tag-sm">${esc(t("member.acct_push_dnd_active"))}</span>` : "";
   const escOn = !!P.escalate_push;
-  const escDis = !LIVE || !ME?.account || ACC.busy || ACC.escBusy;
+  const escDis = !LIVE || !ME?.account || ACC.busy;
   const escHint = ACC.escState === "saving"
     ? `<span class="sm mut push-esc-st" role="status">${esc(t("member.acct_push_esc_saving"))}</span>`
     : ACC.escState === "saved"

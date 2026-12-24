@@ -178,12 +178,16 @@ function topline() {
 // 项目页「等待人工处理」待办条（#1774）：只显示 open 项，纯文本转义防 XSS，支持收起与写权限一键标记已处理。
 let ESC_ERR = "", ESC_MSG = "", ESC_MSG_T = 0;
 const ESC_BUSY_KEYS = new Set();
-const escFoldSigOf = list => list.map(i => i.key).sort().join("\n");
+const escFoldSigOf = list => list.map(i => i.id || i.key).sort().join("\n");
 function escalationsBox(rawList) {
   const list = openEscalations(rawList);
   const msgHtml = ESC_MSG ? `<div class="sm esc-msg" role="status">${esc(ESC_MSG)}</div>` : "";
   const errHtml = ESC_ERR ? `<div class="rn-err esc-err" role="alert">${esc(ESC_ERR)}</div>` : "";
-  if (!list.length) return msgHtml + errHtml;
+  if (!list.length) {
+    // 列表清空时移除旧折叠签名，避免后续重开的新待办误继承收起状态
+    if (SS.get("escFoldSig", "")) SS.set("escFoldSig", "");
+    return msgHtml + errHtml;
+  }
   const sig = escFoldSigOf(list);
   const folded = SS.get("escFoldSig", "") === sig;
   const hasBlocked = list.some(i => i.holding === "blocked");
@@ -221,7 +225,10 @@ function escalationsBox(rawList) {
 }
 function toggleEscalationsFold() {
   const list = openEscalations(D?.escalations);
-  if (!list.length) return;
+  if (!list.length) {
+    if (SS.get("escFoldSig", "")) SS.set("escFoldSig", "");
+    return;
+  }
   const sig = escFoldSigOf(list);
   SS.set("escFoldSig", SS.get("escFoldSig", "") === sig ? "" : sig);
   rerender();

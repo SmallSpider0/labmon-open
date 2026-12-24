@@ -200,7 +200,7 @@ function pgDepRefSig(js) {
 function pgEscalationsKey(d) {
   const list = openEscalations(d?.escalations);
   if (!list.length) return "0";
-  return list.map(i => `${i.key}\t${i.holding || ""}\t${i.reason || ""}\t${i.updated_at ?? ""}\t${i.summary || ""}\t${i.ask || ""}`).join("\n");
+  return list.map(i => `${i.id || ""}\t${i.key}\t${i.holding || ""}\t${i.reason || ""}\t${i.updated_at ?? ""}\t${i.summary || ""}\t${i.ask || ""}`).join("\n");
 }
 // O(1) 提取快照内容结构键（不含 generated / spans[-1][1] / lite_meta.timeline_since / 随心跳前进的 no_work_since）：
 // 仅在服务端给出非空 content_rev 时返回有效键；滑窗裁剪导致 jobs 长度、首尾锚点、中间 dep_ref 替换或 lite_meta 裁剪计数变化时立即失配。

@@ -1185,6 +1185,24 @@ module.exports = function register(ctx) {
     await run(UN, "pushEscalateToggle(false)");
     ok(run(UN, "ACC.me.push.escalate_push === true"), "请求失败应回滚 escalate_push 至原值");
     has(run(UN, "ACC.err?.m || ''"), "保存失败");
+    run(UN, 'clearTimeout(ACC.escTimer); clearTimeout(ACC.mt);');
+    // 2d. #1774 离开账号子页后响应失败仍回滚共享状态，且与 ACC.busy 写入互斥一致
+    const meMut = {...OWNER_ME, push: {set: true, kind: "bark", target: "Bark · x", escalate_push: false, include_info: false, dnd_enabled: false, dnd_start: "23:00", dnd_end: "08:00", mute: [], cats: userCats}};
+    const UM = accCtx(OVU, meMut, "#/me/push");
+    run(UM, "ACC.at.me = 1; ACC.me = " + JSON.stringify(meMut));
+    page(UM, "#/me/push");
+    run(UM, 'ACC.busy = true; ESC_MUT_CALLS = 0; fetch = () => { ESC_MUT_CALLS++; return Promise.resolve({ok: true, status: 200, json: async () => ({})}); };');
+    await run(UM, "pushEscalateToggle(true)");
+    ok(run(UM, "ESC_MUT_CALLS === 0 && ME.push.escalate_push === false"), "ACC.busy 为 true 时应阻止并发切换人工介入提醒");
+    run(UM, 'ACC.busy = false; ESC_FAIL = null; fetch = () => new Promise((_, rej) => { ESC_FAIL = rej; });');
+    const pEsc = run(UM, "pushEscalateToggle(true)");
+    ok(run(UM, "ACC.busy === true && ME.push.escalate_push === true && ACC.me.push.escalate_push === true"), "提交中应置位 ACC.busy 并乐观更新共享状态");
+    has(el(UM, "view").innerHTML, 'data-pushinfo="1" disabled', "提交中同卡其他推送偏好控件应随 ACC.busy 一并禁用");
+    run(UM, 'accLeave({kind: "home"}); ESC_FAIL(new Error("网络中断"));');
+    await pEsc;
+    ok(run(UM, "ACC.busy === false && ME.push.escalate_push === false && ACC.me.push.escalate_push === false"),
+      "离开账号子页后请求失败仍应回滚 ME.push / ACC.me.push 并释放 ACC.busy");
+    ok(run(UM, "ACC.err === null"), "离开子页后不应在当前页残留 push 错误提示");
 
     // 3. 令牌页灰字提示 & Colab 独立子页说明（#/me 不再重复 Colab 与外部主机）
     const tokH = page(U, "#/me/tokens");

@@ -746,6 +746,61 @@ class PersonalNotifyTest(NotifyBase, MediumTest):
         self.assertEqual(payload["title"], "labmon 试推")
         self.assertIn("已连通", payload["message"])
 
+    def test_set_user_push_serializes_concurrent_field_updates(self):
+        # 删除不存在目录的用户时不创建 notify.d 目录
+        S.set_user_push("ghost", None)
+        self.assertFalse(S.user_push_file("ghost").parent.exists())
+        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-t"}})
+        orig_write = S.write_atomic
+        guard = threading.Lock()
+        active = 0
+        max_active = 0
+        errors: list[BaseException] = []
+        entered, release = threading.Event(), threading.Event()
+        second_started = threading.Event()
+
+        def slow_write(path, text, mode=0o600):
+            nonlocal active, max_active
+            with guard:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                if not entered.is_set():
+                    entered.set()
+                    release.wait(timeout=5)
+                orig_write(path, text, mode=mode)
+            finally:
+                with guard:
+                    active -= 1
+
+        def worker(patch: dict, mark: threading.Event | None = None) -> None:
+            try:
+                if mark is not None:
+                    entered.wait(timeout=5)
+                    mark.set()
+                S.set_user_push("amy", patch)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with mock.patch.object(S, "write_atomic", side_effect=slow_write):
+            t1 = threading.Thread(target=worker, args=({"escalate_push": True},))
+            t2 = threading.Thread(target=worker, args=({"dnd_enabled": True, "dnd_start": "22:30", "mute": ["host_lease"]}, second_started))
+            t1.start()
+            t2.start()
+            self.assertTrue(second_started.wait(timeout=5))
+            release.set()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+        self.assertEqual(errors, [])
+        self.assertEqual(max_active, 1)
+        conf = S.user_push("amy")
+        self.assertIsNotNone(conf)
+        self.assertEqual(conf["topic"], "amy-t")
+        self.assertTrue(conf["escalate_push"])
+        self.assertTrue(conf["dnd_enabled"])
+        self.assertEqual(conf["dnd_start"], "22:30")
+        self.assertEqual(conf["mute"], ["host_lease"])
+
 class AudienceTest(NotifyBase, MediumTest):
     """只推给用户的那份（#142）：工作台一轮的 notices 推，只给实验会话的 wake 不推。"""
 
