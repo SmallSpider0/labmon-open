@@ -277,10 +277,13 @@ class ColabGpuOrderTest(MediumTest):
         out = io.StringIO()
         with patch.object(cli, "_call", return_value={"pools": pools}), redirect_stdout(out):
             cli._cmd_colab_pools(as_json=True, show_all=True)
-        p = json.loads(out.getvalue())["pools"][0]
+        payload = json.loads(out.getvalue())
+        p = payload["pools"][0]
         self.assertEqual([t["accel"] for t in p["effective_targets"]], ["A100", "L4", "T4"])
-        self.assertEqual(p["accel_specs"]["L4"]["vram_gb"], 24)
-        self.assertGreater(p["accel_specs"]["L4"]["cu_rate_ref"], 0)
+        self.assertNotIn("accel_specs", p)
+        l4 = payload["accel_specs"]["L4"]
+        self.assertEqual(l4["vram_gb"], 24)
+        self.assertGreater(l4["cu_rate_ref"], 0)
 
     def test_poll_shrink_between_selection_and_claim(self):
         self.add("a|echo ok # gpu=A100,L4")

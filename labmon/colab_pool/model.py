@@ -597,7 +597,7 @@ SNAPSHOT_CUT = "[前文已截断] "
 
 
 def log_snapshot(text: str, *, truncated: bool = False) -> str:
-    lines = clean_log(text).splitlines()
+    lines = WP.log_lines(clean_log(text))
     tail, cut = _truncate_utf8_tail("\n".join(lines[-SNAPSHOT_LINES:]), SNAPSHOT_BYTES)
     if truncated or cut or len(lines) > SNAPSHOT_LINES:
         tail = SNAPSHOT_CUT + _truncate_utf8_tail(tail, SNAPSHOT_BYTES - len(SNAPSHOT_CUT.encode()))[0]

@@ -1104,7 +1104,7 @@ def op_job_log(cfg, *, default_data_root=None, **_ctx):
         raw = fh.read().decode("utf-8", "replace")
     if sz > max_bytes and "\n" in raw:
         raw = raw.split("\n", 1)[1]
-    ls = raw.splitlines()[-lines_n:]
+    ls = _P.log_lines(raw)[-lines_n:]
     return {"ok": True, "path": lf, "size": sz, "truncated": sz > max_bytes, "lines": ls}
 
 

@@ -265,16 +265,17 @@ class BilingualGuideTest(SmallTest):
 
     def test_skill_index(self):
         base = ROOT / "skills/lab-experiments"
-        attachments = {"alerts.md", "lists.md", "sessions.md", "colab.md"}
+        attachments = {"onboarding.md", "alerts.md", "lists.md", "sessions.md", "colab.md"}
         self.assertEqual({p.name for p in base.glob("*.md")}, attachments | {"SKILL.md"})
         rule = "> **Always reply in the language the user is using in the conversation. Follow any explicit language preference from the user.**"
         for path in base.glob("*.md"):
             source = path.read_text(encoding="utf-8")
             self.assertEqual(source.splitlines()[5 if path.name == "SKILL.md" else 2], rule, path.name)
             self.check_links(path, source)
-        body, index = (base / "SKILL.md").read_text(encoding="utf-8").split("## 中文速查")
+        body = (base / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("\n## Non-negotiable rules\n", body)
-        self.assertLessEqual(len(index), 486)
-        self.assertEqual(set(re.findall(r"\]\(([^#)]+)\)", index)), attachments)
-        self.assertCountEqual(re.findall(r"\]\(#([^)]+)\)", index),
-                              [h.lower().replace(" ", "-") for h in re.findall(r"^## (.+)$", body, re.M)])
+        self.assertNotIn("## 中文速查", body)
+        self.assertLessEqual(len(body.encode()), 12_500)
+        self.assertEqual(set(re.findall(r"\]\(([^#)]+\.md)(?:#[^)]+)?\)", body)), attachments)
+        self.assertNotIn("```toml", body)
+        self.assertEqual((base / "colab.md").read_text(encoding="utf-8").count("(unsafe) → Continue"), 1)

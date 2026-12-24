@@ -1415,7 +1415,7 @@ def queue_log(
     source, online, live_truncated, raw_text = _read_live_tail(log_source, raw_text, t, live_log_fn, jname, n_lines, project)
     raw_text = clean_log(raw_text)
     offline_notice: str | None = None
-    raw_lines = raw_text.splitlines() if raw_text else []
+    raw_lines = WP.log_lines(raw_text)
     truncated_lines = len(raw_lines) > n_lines
     line_sliced = "\n".join(raw_lines[-n_lines:]) if raw_lines else ""
     sliced, truncated_bytes = _truncate_utf8_tail(line_sliced, LOG_MAX_BYTES)

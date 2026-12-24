@@ -133,6 +133,19 @@ class ColabPoolsFormatSmallTest(SmallTest):
         self.assertIn("可用 Colab 池（共 1 个", sec)
         self.assertIn("colab:alice", sec)
 
+    def test_shared_specs_in_cli_json(self) -> None:
+        specs = {"L4": {"ram_gb": 24}}
+        pools = [dict(pool_id="colab:" + name, owner=name, provider_online=True, accel_specs=specs) for name in ("alice", "bob")]
+        with mock.patch.object(CLI, "_call", return_value={"pools": pools}):
+            rc, out, err = _run_cli(["colab", "pools", "--json"])
+        self.assertEqual(rc, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["accel_specs"], specs)
+        self.assertEqual(len(payload["pools"]), 2)
+        self.assertEqual(out.count('"accel_specs"'), 1)
+        self.assertEqual(len(out.splitlines()), 1)
+        self.assertEqual(pools[0]["accel_specs"], specs)
+
     def test_json_summary_contract_and_sanitization(self) -> None:
         raw = {
             "pool_id": "colab:alice", "owner": "alice", "label": "Alice 池",
@@ -264,7 +277,11 @@ class ColabPoolsCliIntegrationTest(MediumTest):
         self.assertIn("colab:alice", out2)
         rc2j, out2j, _ = _run_cli(["colab", "pools", "--json"], port=self.port, token=self.tok_bob)
         self.assertEqual(rc2j, 0)
-        parsed = json.loads(out2j)["pools"]
+        payload = json.loads(out2j)
+        self.assertTrue(payload["accel_specs"]["A100"])
+        self.assertEqual(len(out2j.splitlines()), 1)
+        parsed = payload["pools"]
+        self.assertTrue(all("accel_specs" not in p for p in parsed))
         self.assertEqual([(p["pool_id"], p["role"], p["provider_online"]) for p in parsed],
                          [("colab:bob", "owner", False), ("colab:alice", "member", True)])
 

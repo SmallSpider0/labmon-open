@@ -15,7 +15,7 @@
     labmon disk migrate-preview [--hosts PATH] [--scan-root PATH] [--json] 只读预览存储迁移
     labmon disk public [--domain 域] [--category datasets|weights|envs] [--json] 查询公共资源
     labmon disk    [项目 id | --me] [-c monitor.toml] [--json] 磁盘用量：查项目存储，或 --me（及无 monitor.toml 时）查本人共享盘汇总与总盘余量（只读）
-    labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   项目的记录（拉起、掉线、续租、失败、临时指令……；只读）
+    labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--full] [--json]   项目的记录（拉起、掉线、续租、失败、临时指令……；只读）
     labmon check   -c monitor.toml [--probe]                 看板校验配置并输出紧凑摘要（--probe 打印完整探针规格 JSON）；末尾列出同步状态与待拉回消息
     labmon wait    -c monitor.toml                          等告警：每轮先与看板上的配置同步，再问看板（长轮询），出现新告警（含借到卡等全局消息）或采集停了即退出（退出码 1）
     labmon wait    -c monitor.toml --job 任务 [--job 项目/任务 …]   同时等这些任务跑完（问看板）：都有结果时退出，全成功 0、其余 4；告警照常退出 1；超过 5 个任务时打汇总并仅列变动/异常项；
@@ -165,7 +165,13 @@ def _cmd_colab_pools(*, as_json: bool, show_all: bool) -> int:
     pools = filter_available_colab_pools(raw if isinstance(raw, list) else (), include_uninitialized=show_all)
     invitations = r.get("invitations", []) if isinstance(r, dict) else []
     if as_json:
-        print(json.dumps({"pools": [colab_pool_summary(p) for p in pools], "invitations": invitations}, ensure_ascii=False, indent=2))
+        summaries = [colab_pool_summary(p) for p in pools]
+        payload: dict[str, object] = {"pools": summaries, "invitations": invitations}
+        if summaries:
+            payload["accel_specs"] = summaries[0]["accel_specs"]
+            for pool in summaries:
+                del pool["accel_specs"]
+        print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
         return 0
     print(format_colab_pools(pools, section=False))
     for p in pools:
@@ -1468,6 +1474,7 @@ def cmd_read(argv: list[str]) -> int:
     if what == "disk":
         ap.add_argument("--me", action="store_true", help=i18n.cli("disk_me"))
     if what == "records":
+        ap.add_argument("--full", action="store_true", help=i18n.cli("read_full"))
         ap.add_argument("--host", help=i18n.cli("read_host"))
         ap.add_argument("--cat", help=i18n.cli("read_cat"))
         ap.add_argument("-q", help=i18n.cli("read_search"))
@@ -1488,7 +1495,7 @@ def cmd_read(argv: list[str]) -> int:
             print(i18n.cli("read_config", reason=e), file=sys.stderr)
             return 3
     q = urlencode({k: v for k, v in (("host", getattr(a, "host", None)), ("cat", getattr(a, "cat", None)), ("q", getattr(a, "q", None)),
-                                     ("limit", getattr(a, "n", None))) if v})
+                                     ("limit", getattr(a, "n", None)), ("full", int(getattr(a, "full", False)))) if v})
     return client.run("GET", f"/api/project/{quote(pid, safe='')}/{what}" + (f"?{q}" if q else ""), ap=ap, timeout=60, as_json=a.json)
 
 
@@ -1514,6 +1521,8 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
     p_ls.add_argument("--host", help="只看这台主机或共有池（如 29、pool、pool:gpu）")
     p_ls.add_argument("--jobs", help="只看这条清单文件名（如 jobs.txt）")
+    p_ls.add_argument("--all", action="store_true", help=i18n.cli("queue_ls_all"))
+    p_ls.add_argument("--full", action="store_true", help=i18n.cli("queue_ls_full"))
     p_ls.add_argument("--root", help="只看这个清单目录")
     p_ls.add_argument("--json", action="store_true", help="输出原始 JSON")
 
@@ -1637,7 +1646,8 @@ def cmd_queue(argv: list[str]) -> int:
         return 3
 
     if a.sub == "ls":
-        q = urlencode({k: v for k, v in (("project", pid), ("host", a.host), ("jobs", a.jobs), ("root", a.root)) if v})
+        q = urlencode({k: v for k, v in (("project", pid), ("host", a.host), ("jobs", a.jobs), ("root", a.root),
+                                         ("all", int(a.all or a.json)), ("full", int(a.full or a.json))) if v})
         r = _call("GET", f"/api/queue/ls?{q}")
         return _queue_output(a, r)
 

@@ -62,7 +62,7 @@ When the user asks to run on Colab without specifying `colab:<owner>`, follow th
 ### 1.2 Shared pool member invites and auto-discovery
 
 - After an owner invites a member under `#/colab` → Edit → Members & invites, the member **does not install `google-colab-cli` or run a Provider**. The member **signs into `#/colab` personally**, confirms their Google email, and clicks Accept (project tokens cannot substitute). The Provider asynchronously shares `<pool_root>/users/<member>/` and grants read-only `shared/` access (leaving or clearing email revokes access while preserving files).
-- Run `labmon update` and `labmon colab drive-login` once (auto-fetches the team OAuth client; before asking the user to run it, explain in 2 short sentences that the self-hosted app hasn't gone through Google commercial review so the red unverified-app warning is expected, the token stays local at mode `0600` — never uploaded to the dashboard and revocable anytime — and they just verify the app name then click **Advanced → Go to <app> (unsafe) → Continue** once), then check `labmon colab pools --json` to read `invitations` and `my_drive` (`folder_id`, `webViewLink` — never copy IDs manually).
+- Run `labmon update` and `labmon colab drive-login` once (auto-fetches the team OAuth client). Before asking the user, explain [first browser consent](#11-pool-owner-initial-setup) as in 1.1. Then check `labmon colab pools --json` to read `invitations` and `my_drive` (`folder_id`, `webViewLink` — never copy IDs manually).
 
 ### 1.3 Default AI workflow: push code, queue, wait, fetch
 
@@ -77,7 +77,7 @@ labmon colab drive fetch colab:<owner> --project <id> --job <id> --attempt-id <a
 
 #### Selecting a GPU per job
 
-Read `effective_targets` from `labmon colab pools --json` and check `worker_vram_mib`, `ram_gb`, and `cu_rate_ref` (CU/h) in `accel_specs`. Request only allowed targets; never edit pool settings for the owner.
+Read `effective_targets` from `labmon colab pools --json` and use the top-level `accel_specs` to check `worker_vram_mib`, `ram_gb`, and `cu_rate_ref` (CU/h). Request only allowed targets; never edit pool settings for the owner.
 - “Prefer L4, fall back to A100” → `# gpu=L4,A100`. L4 only → `# gpu=L4`. New instances follow the preference order; any ready compatible warm instance can be reused.
 - “At least 20 GiB VRAM” → `# vram=20` (`G`/`GiB` accepted; worker reserves 1 GiB, matching `(vram + 1) * 1024 <= worker_vram_mib`, so T4/L4/A100 accept up to 14/21/38 GiB). Combine `gpu=` and `vram=` when both apply.
 - Precedence: line trailing hint > queue default (`queue new --gpu L4,A100`) > pool default. Cross-queue moves recompute against the target queue. CPU-only: `# gpu=CPU` or `# gpus=0`.

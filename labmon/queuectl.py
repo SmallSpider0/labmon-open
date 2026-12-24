@@ -28,7 +28,7 @@ from . import waits as WA
 from . import workerctl as W
 from .records import log_events, retry_audit
 from .state import snapshot
-from .util import now
+from .util import clip_line, now
 from .worker import common as WC
 from .worker import ops as WOPS
 from .worker import osutil as WOS
@@ -1360,7 +1360,7 @@ def _call_colab_pool(fn, *args, **kwargs):
         raise QueueError(409, str(e)) from e
 
 
-def _format_ls_queues(project: str, queues_out: list[dict]) -> dict:
+def _format_ls_queues(project: str, queues_out: list[dict], *, show_all: bool = False, full: bool = False) -> dict:
     lines_out = []
     if not queues_out:
         lines_out.append(f"项目 {project} 当前没有匹配的已登记队列")
@@ -1369,19 +1369,24 @@ def _format_ls_queues(project: str, queues_out: list[dict]) -> dict:
             tag = f" [{q['pool']}]" if q.get("backend") == "colab_pool" else (f" [pool:{q['pool']}]" if q.get("pool") else "")
             c = q["counts"]
             vtxt = f" / 待核验 {c['verify']}" if c.get("verify") else ""
-            lines_out.append(f"[{q['host']}{tag}] {q['root']}/{q['jobs']}（共 {c['total']}：待跑 {c['pending']} / 在跑 {c['running']} / 完成 {c['done']} / 失败 {c['failed']}{vtxt}）")
+            done = f"完成 {c['done']}" if show_all or not c["done"] else f"已完成 {c['done']} 条（加 --all 查看全部）"
+            lines_out.append(f"[{q['host']}{tag}] {q['root']}/{q['jobs']}（共 {c['total']}：待跑 {c['pending']} / 在跑 {c['running']} / {done} / 失败 {c['failed']}{vtxt}）")
             if q.get("gpu"):
                 lines_out.append(f"  默认 gpu={q['gpu']}")
             if q.get("error"):
                 lines_out.append(f"  ! {q['error']}")
             for r in q["rows"]:
+                if r["status"] == "done" and not show_all:
+                    continue
                 at = f"@{r['host']}" if r.get("host") and (WP.is_shared_host(q["host"]) or q.get("backend") == "colab_pool") else ""
-                lines_out.append(f"  [{r['status']}{at}] {r['line']}")
+                line = r["line"] if full else clip_line(r["line"], 160)
+                lines_out.append(f"  [{r['status']}{at}] {line}")
     return {"ok": True, "project": project, "queues": queues_out, "out": "\n".join(lines_out) + "\n"}
 
 
 def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, jobs: str | None = None,
-              root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
+              root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None,
+              show_all: bool = False, full: bool = False) -> dict:
     """列出项目已登记队列及任务行状态（按共享域合并单条 SSH 读取；支持 Colab 池 SQLite 队列 0 VM 列出）。"""
     from . import colabpool as CLP
     if not project or not PJ.ID_RE.fullmatch(project):
@@ -1391,7 +1396,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
         if jobs and cp_jobs and WP.norm_path(jobs.strip()) != WP.norm_path(cp_jobs.strip()):
             raise QueueError(400, f"目标清单冲突：{host} 与 --jobs {jobs} 不一致")
         cp_queues = _call_colab_pool(CLP.queue_ls, who, project, pool_id=cp_pool, jobs=jobs or cp_jobs, root=root)
-        return _format_ls_queues(project, cp_queues)
+        return _format_ls_queues(project, cp_queues, show_all=show_all, full=full)
     if root is not None and jobs is not None:
         check_queue_path(root, jobs)
     elif root is not None:
@@ -1468,7 +1473,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
     queues_out = _read_queue_groups(who, project, found, snap, ssh_fn)
     if not host:
         queues_out.extend(_call_colab_pool(CLP.queue_ls, who, project, jobs=jobs, root=root))
-    return _format_ls_queues(project, queues_out)
+    return _format_ls_queues(project, queues_out, show_all=show_all, full=full)
 
 
 def _task_lease_warnings(target: dict, items: list[dict], snap: dict, t: float) -> list[dict]:
