@@ -24,6 +24,32 @@ _ATOMIC_WRITE_SNIPPET = (
 class ParallelPartitionSmallTest(SmallTest):
     """验证分片归组确定性、LPT 均衡、守恒校验、僵尸/不可读状态判定与单分片异常隔离。"""
 
+    def test_compact_shard_preserves_failures_and_summary(self) -> None:
+        sep = "=" * 70 + "\n"
+        rule = "-" * 70 + "\n"
+        error = "ERROR: test_error\n" + rule + "Traceback (most recent call last):\nValueError: 出错\n"
+        failure = "FAIL: test_fail\n" + rule + "Traceback (most recent call last):\nAssertionError: 失败\n"
+        summary = "Ran 200 tests in 0.010s\n\nFAILED (failures=1, errors=1)"
+        for count in (1, 500):
+            log = "通过噪音\n" * 300 + sep + error + "\nStdout:\n" + "捕获日志\n" * count
+            log += sep + failure + "\nStderr:\n失败详情\n" + rule + summary + "\n重复回显\n"
+            result = runner._compact_shard_output(log)
+            for block in (error, failure, summary):
+                self.assertIn(block, result)
+            self.assertNotIn("通过噪音", result)
+            self.assertNotIn("重复回显", result)
+            self.assertIn("失败详情", result)
+            self.assertEqual("捕获日志" in result, count == 1)
+            self.assertEqual("--no-buffer" in result, count == 500)
+            self.assertLessEqual(len(result.splitlines()), 120)
+
+    def test_compact_shard_bounds_crash_without_summary(self) -> None:
+        result = runner._compact_shard_output("启动\n" + "进度\n" * 500 + "进程异常退出\n")
+        self.assertIn("启动", result)
+        self.assertIn("进程异常退出", result)
+        self.assertIn("--no-buffer", result)
+        self.assertLessEqual(len(result.splitlines()), 120)
+
     def test_partition_cases_stable_and_lpt_balanced(self) -> None:
         class _A(SmallTest):
             def test_1(self) -> None: ...

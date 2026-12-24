@@ -45,6 +45,7 @@ if str(ROOT) not in sys.path:
 from labmon.worker import osutil as _osutil  # noqa: E402
 from tests.sizes import DISABLE_RESOURCES_ENV, VALID_SIZES, test_size_of  # noqa: E402
 
+DEFAULT_SLOWEST = 5
 NO_HOSTS_PATH = str(TESTS_DIR / "_no_user_hosts.toml")
 ALL_SIZE_BUCKETS: tuple[str, ...] = (*VALID_SIZES, "unclassified")
 SHARD_ISOLATED_ENV = "LABMON_TEST_SHARD_ISOLATED"
@@ -1146,6 +1147,7 @@ def _run_worker_manifest(manifest_path: Path, report_path: Path) -> int:
                 stream=sys.stderr,
                 verbosity=verbosity,
                 failfast=failfast,
+                buffer=manifest.get("buffer", True),
                 resultclass=_make_result,
             )
             result = runner.run(shard_suite)
@@ -1502,6 +1504,7 @@ def _execute_parallel_shards(
     include_unclassified: bool,
     denied: Sequence[str],
     failfast: bool,
+    buffer: bool = True,
     verbosity: int,
     worker_timeout: float,
 ) -> list[dict[str, Any]]:
@@ -1536,6 +1539,7 @@ def _execute_parallel_shards(
                         "disable_resources": list(denied),
                         "allowed_ids": allowed,
                         "failfast": failfast,
+                        "buffer": buffer,
                         "verbosity": verbosity,
                     }
                     fut = pool.submit(
@@ -1585,6 +1589,34 @@ def _execute_parallel_shards(
             signal.signal(signal.SIGTERM, prev_sigterm)
 
 
+def _compact_shard_output(output: str) -> str:
+    """去掉进度和重复回显，超长时先舍弃捕获日志；分片崩溃时保留原始诊断首尾。"""
+    header = re.search(r"(?m)^(?:FAIL|ERROR|UNEXPECTED SUCCESS): ", output)
+    if header:
+        output = output[header.start():]
+        summary = re.search(r"(?m)^-{70}\nRan \d+ tests? in .*\n\s*FAILED.*$", output)
+        if summary:
+            output = output[:summary.end()]
+
+    def fits(text: str) -> bool:
+        return len(text) <= 16000 and text.count("\n") < 120
+
+    if fits(output):
+        return output
+
+    if header:
+        captures = re.compile(r"(?ms)^(?:Stdout|Stderr):\n.*?(?=^={70}\n|^-{70}\nRan )")
+        output = captures.sub(lambda m: m[0] if len(m[0]) <= 1000 and m[0].count("\n") <= 10 else "", output)
+        if not fits(output):
+            output = captures.sub("", output)
+    lines = output.splitlines()
+    if len(lines) > 119:
+        output = "\n".join([*lines[:59], "…", *lines[-59:]])
+    if len(output) > 16000:
+        output = output[:8000] + "…" + output[-8000:]
+    return output.rstrip() + "\n（分片输出已截断，用 -j 1 --no-buffer 复跑查看完整输出）\n"
+
+
 def _run_parallel_tests(
     targets: Sequence[str],
     *,
@@ -1596,6 +1628,7 @@ def _run_parallel_tests(
     denied: Sequence[str],
     verbosity: int,
     failfast: bool,
+    buffer: bool,
     workers: int,
     timings_path: str | Path | None,
     worker_timeout: float,
@@ -1627,6 +1660,7 @@ def _run_parallel_tests(
             include_unclassified=include_unclassified,
             denied=denied,
             failfast=failfast,
+            buffer=buffer,
             verbosity=verbosity,
             worker_timeout=worker_timeout,
         )
@@ -1656,11 +1690,13 @@ def _run_parallel_tests(
     )
 
     for sh in shard_results:
-        if _is_shard_failed(sh) or verbosity >= 2:
+        failed = _is_shard_failed(sh)
+        if failed or verbosity >= 2 or not buffer:
             if sh.get("output"):
                 out.write(f"\n--- shard #{sh['index']} (rc={sh['returncode']}, {sh['duration_s']:.2f}s) ---\n")
-                out.write(sh["output"])
-                if not sh["output"].endswith("\n"):
+                output = _compact_shard_output(sh["output"]) if failed and buffer else sh["output"]
+                out.write(output)
+                if not output.endswith("\n"):
                     out.write("\n")
     if verbosity >= 1 or not report["ok"]:
         status_word = "OK" if report["ok"] else "FAILED"
@@ -1694,6 +1730,11 @@ def _worker_count(value: str) -> int:
     return int(value)
 
 
+def _add_output_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--no-buffer", dest="buffer", action="store_false", help="显示用例原始输出，分片结束后完整打印日志")
+    parser.add_argument("--slowest", type=int, default=DEFAULT_SLOWEST, help="打印最慢的 N 项用例（默认 %(default)s，传 0 关闭）")
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tests/run.py",
@@ -1714,12 +1755,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="按尺寸筛选时，同时纳入尚未声明 TEST_SIZE 的存量用例（--size all 时默认已全部纳入）",
     )
-    parser.add_argument(
-        "--slowest",
-        type=int,
-        default=20,
-        help="打印最慢的 N 项用例（默认 20，传 0 关闭）",
-    )
+    _add_output_options(parser)
     parser.add_argument(
         "--report",
         default="",
@@ -1767,7 +1803,8 @@ def run_tests(
     *,
     size: str = "all",
     include_unclassified: bool = False,
-    slowest: int = 20,
+    slowest: int = DEFAULT_SLOWEST,
+    buffer: bool = True,
     report_path: str | Path | None = None,
     summary_md_path: str | Path | None = None,
     disable_resources: Sequence[str] = (),
@@ -1798,6 +1835,7 @@ def run_tests(
             denied=denied,
             verbosity=verbosity,
             failfast=failfast,
+            buffer=buffer,
             workers=int(workers),
             timings_path=timings_path,
             worker_timeout=float(worker_timeout),
@@ -1821,6 +1859,7 @@ def run_tests(
                 stream=out,
                 verbosity=verbosity,
                 failfast=failfast,
+                buffer=buffer,
                 resultclass=lambda s, d, v: TimedTestResult(s, d, v, class_sizes=class_sizes),
             )
             result = runner.run(filtered)
@@ -2037,6 +2076,7 @@ def build_pre_pr_arg_parser() -> argparse.ArgumentParser:
         nargs="*",
         help="可选：额外附加运行的定向测试文件、目录或点分模块/用例名（以 --size all 运行）",
     )
+    _add_output_options(parser)
     parser.add_argument(
         "--ratchets-only",
         action="store_true",
@@ -2058,6 +2098,8 @@ def build_pre_pr_steps(
     env: Mapping[str, str],
     ratchets_only: bool = False,
     extra_targets: Sequence[str] = (),
+    buffer: bool = True,
+    slowest: int = DEFAULT_SLOWEST,
     workers: int = 1,
     python_exe: str | None = None,
     repo_root: Path = ROOT,
@@ -2067,6 +2109,7 @@ def build_pre_pr_steps(
 ) -> list[PrePrStep]:
     """按汇总展示顺序拼装开 PR 前的预检门禁。"""
     py = python_exe or sys.executable
+    output_args = [] if buffer else ["--no-buffer"]
     t_dir = (repo_root / "tests") if tests_dir is None else tests_dir
     run_py = str((t_dir / "run.py").resolve())
     type_gate_py = str((repo_root / "tools" / "type_gate.py").resolve())
@@ -2089,7 +2132,7 @@ def build_pre_pr_steps(
             PrePrStep(
                 key="ratchets",
                 title=f"全套全仓棘轮与 UTF-8 编码守门（{len(ratchets)} 个模块）",
-                commands=([py, run_py, "--size", "all", "--slowest", "0", *ratchets],),
+                commands=([py, run_py, "--size", "all", "--slowest", "0", *output_args, *ratchets],),
             )
         )
     else:
@@ -2154,7 +2197,7 @@ def build_pre_pr_steps(
         )
 
     if not ratchets_only:
-        fast_cmd = [py, run_py, "--size", "small,medium", "--slowest", "10", "--workers", str(workers)]
+        fast_cmd = [py, run_py, "--size", "small,medium", "--slowest", str(slowest), *output_args, "--workers", str(workers)]
         steps.append(
             PrePrStep(
                 key="fast-tests",
@@ -2171,7 +2214,7 @@ def build_pre_pr_steps(
                 PrePrStep(
                     key="extra-targets",
                     title=f"附加定向测试模块（{', '.join(raw_extra)}）",
-                    commands=([py, run_py, "--size", "all", "--slowest", "10", *norm_extra],),
+                    commands=([py, run_py, "--size", "all", "--slowest", str(slowest), *output_args, *norm_extra],),
                 )
             )
     return steps
@@ -2298,6 +2341,8 @@ def run_pre_pr_cli(
             env=env,
             ratchets_only=bool(args.ratchets_only),
             extra_targets=args.targets,
+            buffer=args.buffer,
+            slowest=args.slowest,
             workers=int(args.workers),
             python_exe=python_exe,
             repo_root=repo_root,
@@ -2364,6 +2409,7 @@ def main(argv: Sequence[str] | None = None, *, stream: Any = None) -> int:
         size=args.size,
         include_unclassified=args.include_unclassified,
         slowest=args.slowest,
+        buffer=args.buffer,
         report_path=args.report or None,
         summary_md_path=args.summary_md or None,
         disable_resources=args.disable_resource,
