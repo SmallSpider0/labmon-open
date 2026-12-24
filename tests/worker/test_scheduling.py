@@ -19,7 +19,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 
 from fixtures import load_worker, usage_row  # noqa: E402
 from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
-from helpers import UnitBase, wait_until  # noqa: E402
+from helpers import UnitBase, wait_job_done  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
@@ -1006,8 +1006,7 @@ class GpuCpuReserveTest(LargeTest):
             w.running.clear()
             (root / "state" / "current").unlink(missing_ok=True)
             self.assertIsNone(w.start(q, job, [{"i": 0, "uuid": "GPU-a"}] if ngpu else []))
-            self.assertTrue(wait_until((root / "state" / (name + ".rc")).exists), "任务没有写回退出码")
-            self.assertEqual((root / "state" / (name + ".rc")).read_text().strip(), "0")
+            self.assertEqual(wait_job_done(w, q, name), "0")
             parts = (root / (name + ".out")).read_text().strip().split()
             return int(parts[0]), int(parts[1])
 
@@ -1051,8 +1050,7 @@ class GpuCpuReserveTest(LargeTest):
         j_env = {"key": "cpu_env", "name": "cpu_env", "cmd": "my_fn > cpu_env.out; exit 7", "ngpu": 0, "vram": 0.0, "ram": 1.0,
                  "cpus": 4, "excl": None, "tag": None, "est": {"vram": 0.0, "ram": 1.0, "cpus": 4, "cpu_src": "提示值"}}
         self.assertIsNone(w.start(q_env, j_env, []))
-        self.assertTrue(wait_until((root / "state" / "cpu_env.rc").exists), "任务没有写回退出码")
-        self.assertEqual((root / "state" / "cpu_env.rc").read_text().strip(), "7")
+        self.assertEqual(wait_job_done(w, q_env, "cpu_env"), "7")
         self.assertEqual((root / "cpu_env.out").read_text().strip(), "fn:a b")
         # 启动后立即检查 alive_job（无二次 execve 竞态）
         w.running.clear()
@@ -1069,10 +1067,7 @@ class GpuCpuReserveTest(LargeTest):
                 os.killpg(pid_alive, signal.SIGKILL)
             except OSError:
                 pass
-            try:
-                os.waitpid(pid_alive, 0)
-            except OSError:
-                pass
+            w._procs[pid_alive].wait(timeout=20)
 
     def _assert_slot_cpu_limits(self, w, gpu_list):
         # 单元申请 grant：GPU 机纯 CPU 写 nice=10 与封顶 cpus=15 到 .ok；无 GPU 机不写 nice
@@ -2324,7 +2319,7 @@ class ContendedShortJobTest(UnitBase, LargeTest):
         self.assertIsNone(self.w.start(q, job, [gpu]))
         k = next(iter(self.w.running))
         self.assertTrue(self.w.running[k]["use"].get("c_on"))
-        self.assertTrue(wait_until((root / "state" / "short_c.rc").exists), "任务没有写回退出码")
+        self.assertEqual(wait_job_done(self.w, q, "short_c"), "0")
         self.hosts.advance(2.0)
         rec = self.w.usage_rec(self.w.running[k], "0", None, False)
         self.assertTrue(rec["c_spans"], "竞争态放行的短任务未跨 tick 也必须记入非空 c_spans")
