@@ -1137,6 +1137,11 @@ export interface MeResp extends MeLangResp {
     encrypted?: boolean;
     token?: boolean;
     mute?: readonly string[];
+    include_info?: boolean;
+    dnd_enabled?: boolean;
+    dnd_start?: string;
+    dnd_end?: string;
+    dnd_active?: boolean;
     cats?: readonly {id: string; label: string; desc: string; configurable?: boolean; admin?: boolean}[];
     error?: string;
   };

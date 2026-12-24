@@ -794,13 +794,47 @@ function pushDraftInput(el) {
     if (hintEl) hintEl.textContent = pushBarkUrlHint(el.value, srv);
   }
 }
-function pushCatToggle(catId, checked) {
+function pushPrefSave(patch) {
   const M = ACC.me || ME, P = M?.push || {};
+  if (!P.set || ACC.busy) return;
+  return accPost("push", patch, "push", "me", j => syncMyPush(j.push || {...P, ...patch}));
+}
+function pushCatToggle(catId, checked) {
+  const P = (ACC.me || ME)?.push || {};
   if (!P.set || ACC.busy) return;
   const cur = new Set(P.mute || []);
   if (checked) cur.delete(catId); else cur.add(catId);
-  const nextMute = [...cur];
-  return accPost("push", {mute: nextMute}, "push", "me", j => syncMyPush(j.push || {...P, mute: nextMute}));
+  return pushPrefSave({mute: [...cur]});
+}
+function pushInfoToggle(enabled) {
+  const P = (ACC.me || ME)?.push || {};
+  if (!P.set || ACC.busy || !!P.include_info === !!enabled) return;
+  return pushPrefSave({include_info: !!enabled});
+}
+function pushDndToggle(enabled) {
+  const P = (ACC.me || ME)?.push || {};
+  if (!P.set || ACC.busy) return;
+  return pushPrefSave({dnd_enabled: !!enabled});
+}
+function pushDndTime(field, value) {
+  const P = (ACC.me || ME)?.push || {};
+  if (!P.set || ACC.busy) return;
+  const val = String(value || "").trim();
+  if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(val)) {
+    ACC.err = {k: "push", m: t("member.acct_push_dnd_fmt")};
+    return render(false);
+  }
+  const curStart = typeof P.dnd_start === "string" && /^\d{2}:\d{2}$/.test(P.dnd_start) ? P.dnd_start : "23:00";
+  const curEnd = typeof P.dnd_end === "string" && /^\d{2}:\d{2}$/.test(P.dnd_end) ? P.dnd_end : "08:00";
+  const nextStart = field === "start" ? val : curStart;
+  const nextEnd = field === "end" ? val : curEnd;
+  if (nextStart === nextEnd) {
+    ACC.err = {k: "push", m: t("member.acct_push_dnd_same")};
+    return render(false);
+  }
+  if (field === "start" && val === curStart) return;
+  if (field === "end" && val === curEnd) return;
+  return pushPrefSave({[field === "start" ? "dnd_start" : "dnd_end"]: val});
 }
 function pushSec(M) {
   const P = M.push || {}, name = M.name, open = popIs("acc-push", name), kind = POP?.kind === "ntfy" ? "ntfy" : "bark", bark = kind === "bark";
@@ -824,11 +858,11 @@ function pushSec(M) {
         <li>${t("member.acct_ntfy_step_2")}</li>
         <li>${t("member.acct_ntfy_step_3")}</li>
       </ol>`;
-  const guide = `<div class="push-guide" data-push-guide="${bark ? "bark" : "ntfy"}">
-    <div class="push-guide-hd"><b>${esc(t(bark ? "member.acct_bark_guide_hd" : "member.acct_ntfy_guide_hd"))}</b>
-      <a class="push-guide-more" href="${esc(DH.help("faq"))}" data-help-go="faq" data-help-deep="push">${esc(t("member.acct_push_guide_more"))}</a></div>
-    ${guideSteps}
-  </div>`;
+  const guideMore = `<a class="push-guide-more" href="${esc(DH.help("faq"))}" data-help-go="faq" data-help-deep="push">${esc(t("member.acct_push_guide_more"))}</a>`;
+  const guideTitle = esc(t(bark ? "member.acct_bark_guide_hd" : "member.acct_ntfy_guide_hd"));
+  const guide = P.set
+    ? `<details class="dfold push-guide-fold" data-push-guide="${bark ? "bark" : "ntfy"}"><summary class="sm mut">${guideTitle}</summary><div class="push-guide-body">${guideSteps}<div class="push-guide-foot">${guideMore}</div></div></details>`
+    : `<div class="push-guide" data-push-guide="${bark ? "bark" : "ntfy"}"><div class="push-guide-hd"><b>${guideTitle}</b>${guideMore}</div>${guideSteps}</div>`;
   const keyPh = sameSet ? t("member.acct_push_key_ph_saved") : t(bark ? "member.acct_push_key_ph_bark" : "member.acct_push_key_ph_ntfy");
   const secPh = clearOn ? t("member.acct_push_sec_ph_clear") : sameSet ? t(hasSecret ? "member.acct_push_key_ph_saved" : "member.acct_push_sec_ph_unset") : t(bark ? "member.acct_push_sec_ph_bark" : "member.acct_push_sec_ph_ntfy");
   const clearBox = sameSet && hasSecret
@@ -850,13 +884,41 @@ function pushSec(M) {
     `<div class="rn-note">${esc(t("member.acct_push_rm_note"))}</div>${accLine("pop")}`, accGo("pushrmgo", name, esc(t("member.acct_delete")), true)) : "";
   const mutedSet = new Set(P.mute || []);
   const mutedNames = (P.mute || []).map(id => cats.find(c => c.id === id)?.label || pushCatLabel(id));
+  const incInfo = !!P.include_info;
+  const dndOn = !!P.dnd_enabled;
+  const dndStart = typeof P.dnd_start === "string" && /^\d{2}:\d{2}$/.test(P.dnd_start) ? P.dnd_start : "23:00";
+  const dndEnd = typeof P.dnd_end === "string" && /^\d{2}:\d{2}$/.test(P.dnd_end) ? P.dnd_end : "08:00";
+  const dndBadge = P.dnd_active ? `<span class="badge b-mute tag-sm">${esc(t("member.acct_push_dnd_active"))}</span>` : "";
+  const prefRows = P.set ? `<div class="push-prefs">
+    <div class="push-pref-row">
+      <div class="push-pref-info"><b>${esc(t("member.acct_push_info_hd"))}</b><div class="sm mut">${esc(t("member.acct_push_info_note"))}</div></div>
+      <div class="seg push-info-seg" role="radiogroup" aria-label="${esc(t("member.acct_push_info_hd"))}">
+        <button type="button" role="radio" aria-checked="${!incInfo}" class="${!incInfo ? "on" : ""}" data-pushinfo="0" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_push_info_off"))}</button>
+        <button type="button" role="radio" aria-checked="${incInfo}" class="${incInfo ? "on" : ""}" data-pushinfo="1" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_push_info_on"))}</button>
+      </div>
+    </div>
+    <div class="push-pref-row">
+      <div class="push-pref-info">
+        <div class="push-dnd-line">
+          <label class="push-dnd-sw"><input type="checkbox" data-pushdnd="enabled"${dndOn ? " checked" : ""} ${ACC.busy ? "disabled" : ""}><b>${esc(t("member.acct_push_dnd_hd"))}</b></label>
+          ${dndBadge}
+        </div>
+        <div class="sm mut">${esc(t("member.acct_push_dnd_note"))}</div>
+      </div>
+      <div class="push-dnd-time${dndOn ? "" : " is-off"}">
+        <input type="time" class="ain push-time" data-pushdnd="start" value="${esc(dndStart)}" aria-label="${esc(t("member.acct_push_dnd_start_aria"))}" ${ACC.busy ? "disabled" : ""}>
+        <span class="mut">–</span>
+        <input type="time" class="ain push-time" data-pushdnd="end" value="${esc(dndEnd)}" aria-label="${esc(t("member.acct_push_dnd_end_aria"))}" ${ACC.busy ? "disabled" : ""}>
+      </div>
+    </div>
+  </div>` : "";
   const catCard = P.set ? `<div class="push-cats">
     <div class="push-cats-hd"><b>${esc(t("member.acct_push_cats_hd"))}</b><span class="sm mut">${esc(mutedNames.length ? t("member.acct_push_cats_muted", {names: mutedNames.join(t("member.acct_sep_enum"))}) : t("member.acct_push_cats_all"))}</span></div>
     <div class="rg-tos">${cats.map(c =>
       `<label class="rg-to"><input type="checkbox" data-pushcat="${esc(c.id)}"${!mutedSet.has(c.id) ? " checked" : ""} ${ACC.busy ? "disabled" : ""}><span><b>${esc(c.label)}</b><div class="sm mut">${esc(c.desc)}</div></span></label>`).join("")}</div>
   </div>` : `<div class="sm mut" style="margin-top:6px">${esc(t("member.acct_push_cats_unset"))}</div>`;
   return dSec(t("member.acct_push_title"), `<div class="row wrap account-push"><span class="account-target">${P.set ? esc(pushTargetText(P)) : esc(t("member.acct_push_unset"))}</span>
-    ${edit}${P.set ? b("pushtest", t("member.acct_push_test")) : ""}${rm}</div>${catCard}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}`, helpTip("acc_push"));
+    ${edit}${P.set ? b("pushtest", t("member.acct_push_test")) : ""}${rm}</div>${prefRows}${catCard}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}`, helpTip("acc_push"));
 }
 function recentPushSec(M) {
   const f = {cat: "notify", to: M.name};
@@ -864,7 +926,7 @@ function recentPushSec(M) {
   return dSec(t("member.acct_recent_push_title"), recSlice(f, 5, t("member.acct_recent_push_empty"), {
     hideTo: true,
     hideHost: true,
-    moreHref: "#/log?cat=notify",
+    moreHref: logHref(M.admin ? {cat: "notify", to: M.name} : {cat: "notify"}),
     moreLabel: t("member.acct_recent_push_more"),
   }), note);
 }

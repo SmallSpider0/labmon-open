@@ -766,6 +766,8 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("hmaintAct" in d && POP) { POP.hmAction = t.value; POP.err = null; return; }
   if ("achost" in d && POP?.k === "acc-hosts") { t.checked ? POP.sel.add(d.achost) : POP.sel.delete(d.achost); return; }
   if ("pushcat" in d) return pushCatToggle(d.pushcat, t.checked);
+  if (d.pushdnd === "enabled") return pushDndToggle(t.checked);
+  if (d.pushdnd === "start" || d.pushdnd === "end") return pushDndTime(d.pushdnd, t.value);
   if ("pushclear" in d && POP?.k === "acc-push") { pushDraft().clear = t.checked; ACC.err = null; return render(false); }
   if ("popField" in d && POP?.draft && (t.type === "radio" || t.tagName === "SELECT" || t.type === "checkbox")) {
     POP.draft[d.popField] = t.type === "checkbox" ? !!t.checked : t.value;
@@ -1191,6 +1193,7 @@ document.addEventListener("click", e => {
     if (k === "days") return logSet({days: lg.dataset.v || ""});
     if (k === "view") return logSet({view: lg.dataset.v});
     if (k === "pending") return logSet({pending: lg.dataset.v || ""});
+    if (k === "nres") return logSet({nres: lg.dataset.v || ""});
     if (k === "rm") {
       const rmK = lg.dataset.k;
       return logSet(rmK === "cat" ? {cat: "", to: "", ncat: "", nres: ""} : {[rmK]: ""});
@@ -1424,6 +1427,8 @@ document.addEventListener("click", e => {
   if (swk) { if (!swk.disabled) standaloneWkAct(swk.dataset.swk, swk.dataset.id); return; }
   const pk = e.target.closest?.("button[data-pushkind]");
   if (pk && POP?.k === "acc-push") { POP.kind = pk.dataset.pushkind; ACC.err = null; return render(false); }
+  const pif = e.target.closest?.("button[data-pushinfo]");
+  if (pif && !pif.disabled) return pushInfoToggle(pif.dataset.pushinfo === "1");
   const upk = e.target.closest?.("button[data-upick]");
   if (upk && !upk.disabled) { userPickerToggle(upk.dataset.upick, upk.dataset.u, upk.dataset.upickMode); return; }
   const upa = e.target.closest?.("[data-upick-act]");
