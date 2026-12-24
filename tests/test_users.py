@@ -1766,6 +1766,39 @@ class AvatarTest(UsersBase, SmallTest):
 class AdminIsolation479Test(UsersBase, SmallTest):
     """#479：多用户与管理员视角彻底隔离 + 他人个人私有主机默认即便管理员也不可见、不可用。"""
 
+    def test_project_events_only_extend_admin_event_scope(self):
+        from labmon import projects as PJ
+        self.admin()
+        fixtures.add_account("alice", "user")
+        fixtures.add_account("bob", "user")
+        PJ.put_config("mine", 'id = "mine"\n', owner="bob")
+        PJ.put_config("other-proj", 'id = "other-proj"\n', owner="alice")
+        admin = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k1")
+        bob = U.Ident("bob", "user", frozenset({"read"}), "session", "k2")
+        snap = {"hosts": [{"id": "node-1"}, {"id": "node-2", "standalone": True, "owner": "alice"}],
+                "projects": [{"id": "mine", "lanes": [{"host": "node-1"}]}]}
+        end = {"kind": "qend", "project": "other-proj", "host": "node-1"}
+        pause = {"kind": "override", "glob": True, "project": "other-proj"}
+        usage = {"p": "third-proj", "n": "job", "st": "done", "t0": T0 - 60, "t1": T0, "g": [0]}
+        ev = {"occ": {"node-1": [usage], "node-2": [usage]},
+              "events": {"node-1": [end, {**end, "project": "third-proj"}, {**end, "hosts": ["node-2"]},
+                                    {**end, "colab_pool": "colab:alice"}], "node-2": [{**end, "host": "node-2"}]},
+              "global_events": [pause, {**pause, "project": "third-proj"}], "colors": {"other-proj": "#123456"}}
+        default = U.project_events_view(admin, ev, snap, [])
+        view = U.project_events_view(admin, ev, snap, [], project_id="other-proj")
+        self.assertEqual(view["events"], {"node-1": [end]})
+        self.assertEqual(view["global_events"], [pause])
+        self.assertEqual(default["events"], {"node-1": []})
+        self.assertEqual(view["occ"], default["occ"])
+        self.assertNotIn("node-2", view["occ"])
+        self.assertEqual(view["colors"], default["colors"])
+        self.assertNotIn("other-proj", view["colors"])
+        self.assertFalse(U.visible(admin)(end))
+        self.assertFalse(U.visible(bob, project_id="other-proj")(end))
+        member = U.project_events_view(bob, ev, snap, [], project_id="other-proj")
+        self.assertEqual(member["events"], {"node-1": []})
+        self.assertNotIn("global_events", member)
+
     def _admin_hosts(self, h_alice, h_boss, h_ma):
         return [
             {"id": "pub-1", "label": "公共机 1", "worker_up": True, "status": {

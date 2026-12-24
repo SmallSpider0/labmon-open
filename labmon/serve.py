@@ -1609,7 +1609,7 @@ def proj_events(proj: Project, days: int | float = 30, *, who: U.Ident | None = 
     if glob_evs:
         ev["global_events"] = glob_evs
     if who is not None:
-        return U.project_events_view(who, ev, ov, ps.get("hosts", []))
+        return U.project_events_view(who, ev, ov, ps.get("hosts", []), project_id=proj.id)
     vis_people: set[str] = set()
     U._collect_occ_people(occ, vis_people)
     ev["person_colors"] = U._build_person_colors(ov, vis_people)
@@ -3991,7 +3991,7 @@ class Handler(BaseHTTPRequestHandler):
             n = max(1, min(int(q.get("limit") or 30), 1000))
         except ValueError:
             return self._json(400, {"error": "limit 要写数字"})
-        return self._json(200, A.records(pid, q.get("host") or None, q.get("cat") or None, q.get("q") or None, n, U.visible(who), who=who))
+        return self._json(200, A.records(pid, q.get("host") or None, q.get("cat") or None, q.get("q") or None, n, U.visible(who, project_id=pid), who=who))
 
     def _standby(self, path: str) -> bool:
         """备用（#163）：写请求（POST、PUT）到主那台做，回 409；登录、账号、部署照收（standby_ok）。回了就是 True。

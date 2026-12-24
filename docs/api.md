@@ -499,7 +499,7 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 
 ### 项目页与项目快照
 
-`GET /p/<id>/`、`/p/<id>/index.html` 与 `/p/<id>/snapshot.json` 共用当前查看者的完整项目视图。项目主人和管理员可读，无主项目限管理员。Colab 池详情按实时成员资格裁剪，管理员也受此限制。快照缺失或无法解析时返回 503，页面只带当前账号信息和自动刷新提示，JSON 返回 `{}`。在线请求不读取离线 `out/index.html`。采集完成时无需等待[后台导出](workbench.md)。`labmon render` 每次都同步读取最新的 `snapshot.json`，立即重写供 `file://` 打开的单文件。
+`GET /p/<id>/`、`/p/<id>/index.html` 与 `/p/<id>/snapshot.json` 共用当前查看者的完整项目视图。项目主人和管理员可读，无主项目限管理员。管理员查看成员项目时，`/p/<id>/events.json` 和 `/api/project/<id>/records` 返回该项目在授权主机上的事件和项目级暂停、优先指令。`/records.json` 仍按日常工作台范围过滤。Colab 池详情按实时成员资格裁剪，管理员也受此限制。快照缺失或无法解析时返回 503，页面只带当前账号信息和自动刷新提示，JSON 返回 `{}`。在线请求不读取离线 `out/index.html`。采集完成时无需等待[后台导出](workbench.md)。`labmon render` 每次都同步读取最新的 `snapshot.json`，立即重写供 `file://` 打开的单文件。
 
 #### 项目快照新鲜度
 

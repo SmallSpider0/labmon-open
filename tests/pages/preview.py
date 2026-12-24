@@ -508,7 +508,7 @@ def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: s
         if who is not None and ev_ctx is not None:
             raw_snap, hosts, pm_mock = ev_ctx
             with patch.object(U, "user_hosts", return_value=hosts), patch.object(CF, "pools", return_value=pm_mock):
-                ev_data = U.project_events_view(who[0], ev_data, raw_snap, ps.get("hosts", []))
+                ev_data = U.project_events_view(who[0], ev_data, raw_snap, ps.get("hosts", []), project_id=pid)
         else:
             vis_people: set[str] = set()
             U._collect_occ_people(ev_data.get("occ"), vis_people)
