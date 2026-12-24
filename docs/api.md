@@ -587,6 +587,7 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 
 - 状态依次为 `scheduled`、`draining`、看板宿主的 `watchdog_wait`、`executing`、按需 `rebooting`、`verifying`，核验和清理后回到 `idle`。异常状态有 `failed`、`blocked` 和 `foreign`。看板实例不匹配或本地阶段与排空、票据、回执冲突时进入 `foreign`，禁止自动撤锁和人工结束。出票前仍可取消。窗口和截止只在有计划时提供。
 - 仅管理接口返回 `source`（`manual`、`pause_expiry`、`security_update`）、`action`、`phase`、`failures`、`deferred`、`pause_until`、`watchdog_ready_at`、`updated_at`、`completed_at`、`result`、`last_error` 和 `can_cancel/can_finish/can_reset`。结果为 `success/cancel/failed`。错误码包含 `expired`、`receipt_unknown`、`worker_offline`、`verification_timeout`、`pause_unverified` 和执行器错误。详情不返回票据、账号、路径和原始错误。
+- 维护消息的 `wake` 同时限定 `host` 和 `projects`，无受影响项目时省略。推送范围见[系统通知与推送](workbench.md#系统通知与推送)。
 - 成员只看授权主机的汇总。主机维护指令在普通视图中只保留来源标记 `target="maint"`、类型与时间。管理员体检字段新增 `win_sample_at`、`win_ok`、`boot_source`、`reboot_wu`、`reboot_cbs`、`reboot_pending`、`reboot_risk`。旧 `reboot` 仍是首次发现时间。两项明确为否时 `reboot_pending=false`，读取失败、缺项或样本超过两轮时为 `null`。
 
 ## 管理员工作台隔离与个人私有主机边界

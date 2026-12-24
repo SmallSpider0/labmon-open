@@ -62,7 +62,7 @@ from . import storage
 from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_quiet_offline, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from . import i18n
 from .i18n import Notice
-from .health import lease_notice, up_notice
+from .health import lease_notice, status_active_projects, up_notice
 from .health import ALERT_COOLDOWN_S, CollectionSample, alert_step, alert_summary, container_step, dur_notice, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step, worker_alerts
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
@@ -1679,7 +1679,8 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         pool_data = {"error": str(ex), "pools": []}
     from . import hostmaint
     try:
-        wake += hostmaint.tick(hosts, hcfg, t, lan_ok=lan["ok"] and use_ssh, pool_map=pm)
+        wake += hostmaint.tick(hosts, hcfg, t, lan_ok=lan["ok"] and use_ssh, pool_map=pm,
+                               regs=regs, projects=projects, host_active=host_active)
     except Exception as ex:  # noqa: BLE001 — 不影响其他主机与快照
         notice_groups.setdefault("service", []).append(i18n.notice("host_maint_paused", err=type(ex).__name__))
     notices = [msg for group in notice_groups.values() for msg in group]
@@ -2289,26 +2290,6 @@ def platform_ok(url: str) -> bool:
             return r.status < 500
     except OSError:
         return False
-
-
-def status_active_projects(st: dict | None) -> set[str]:
-    """从单台主机 worker status 提取当前有活跃任务（含 slot 单元申请）或未完成队列的项目集合（唯一实现，overview.health 与 serve._active_host_projects 共用，#489）。"""
-    if not isinstance(st, dict):
-        return set()
-    pids: set[str] = set()
-    for j in st.get("running") or []:
-        if isinstance(j, dict) and j.get("project") and not j.get("hold"):
-            pids.add(str(j["project"]))
-    for j in st.get("waiting") or []:
-        if isinstance(j, dict) and j.get("project"):
-            pids.add(str(j["project"]))
-    for q in st.get("queues") or []:
-        if isinstance(q, dict) and q.get("project") and not q.get("empty") and not q.get("sleeping"):
-            pids.add(str(q["project"]))
-    for ln in (st.get("plan") or {}).get("lanes") or []:
-        if isinstance(ln, dict) and ln.get("project") and ln.get("jobs") and not ln.get("proxy"):
-            pids.add(str(ln["project"]))
-    return pids
 
 
 def _missing_file_notices(e: dict, c: dict, hs: dict, label: str, is_priv: bool, evs: list, out: list,

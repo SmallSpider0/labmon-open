@@ -9,9 +9,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Mapping, TypedDict, cast
 
 from .i18n import Notice, notice, notice_parts
-from .config import fmt_dur, fmt_time, parse_time, relaunch_state, worker_on
+from .config import fmt_dur, fmt_time, host_pool, parse_time, relaunch_state, worker_on
 from .worker.keepalive import ka_card_stuck
-from .worker.pure import _fin
+from .worker.pure import _fin, source_host
 
 if TYPE_CHECKING:
     from .caps import HostCaps
@@ -35,6 +35,57 @@ class CollectionSample:
     stamp: float
     since: float | None = None
     last_error: float = 0
+
+
+def _queue_projects(queues) -> set[str]:
+    return {str(q["project"]) for q in queues if isinstance(q, dict) and q.get("project")
+            and not q.get("empty") and not q.get("sleeping")}
+
+
+def status_active_projects(st: dict | None) -> set[str]:
+    """从单台主机 worker status 提取当前有活跃任务（含 slot 单元申请）或未完成队列的项目集合。"""
+    if not isinstance(st, dict):
+        return set()
+    pids: set[str] = set()
+    for j in st.get("running") or []:
+        if isinstance(j, dict) and j.get("project") and not j.get("hold"):
+            pids.add(str(j["project"]))
+    for j in st.get("waiting") or []:
+        if isinstance(j, dict) and j.get("project"):
+            pids.add(str(j["project"]))
+    pids.update(_queue_projects(st.get("queues") or []))
+    for ln in (st.get("plan") or {}).get("lanes") or []:
+        if isinstance(ln, dict) and ln.get("project") and ln.get("jobs") and not ln.get("proxy"):
+            pids.add(str(ln["project"]))
+    return pids
+
+
+def active_host_projects(hid: str, snap: dict | None, pool_map: dict | None = None) -> set[str]:
+    """主机在跑、排队和所属池待跑项目。仅缺实时状态时沿用掉线前的活跃项目。"""
+    if not snap:
+        return set()
+    hosts = snap.get("hosts") or []
+    host = next((h for h in hosts if h.get("id") == hid), {})
+    st = host.get("status")
+    pids = status_active_projects(st)
+    if not isinstance(st, dict):
+        pids.update((snap.get("host_active_projects") or {}).get(hid) or [])
+    pool = host.get("pool_id") or (host_pool(hid, pool_map or {}) or {}).get("id")
+    targets = {hid}
+    if pool:
+        targets.add(source_host(pool))
+        for h in hosts:
+            shared = (h.get("status") or {}).get("shared_lists") or []
+            pids.update(_queue_projects(q for q in shared if q.get("pool") == pool))
+    for r in snap.get("regs") or []:
+        if r.get("host") in targets or (pool and r.get("pool_id") == pool):
+            pids.update(_queue_projects(r.get("queues") or []))
+    for p in snap.get("projects") or []:
+        if p.get("id") and any(ln.get("host") in targets and not ln.get("returned")
+                               and ((ln.get("run") or 0) > 0 or (ln.get("unfinished") or 0) > 0)
+                               for ln in p.get("lanes") or []):
+            pids.add(p["id"])
+    return pids
 
 
 def alert_step(s: dict, bad: bool | None, t: float, *, first_s: float = 0, min_hits: int = 1,

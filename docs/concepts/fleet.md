@@ -269,8 +269,8 @@
 <a id="c240"></a>
 ### 240. 主机维护、独立排空目标与 Windows 票据
 
-- **唯一实现（全量）**：`hostmaint.schedule / begin / tick / step / cancel / finish / reset_breaker / view`、`config.maintenance_hosts`、`hostmaint.override_target`、`worker.common.maintenance_override`、`workerctl.override_each`、`winmaint`、`tools/win/labmon-win-maint.ps1`；页面 `hostMaintState` / `hostMaintBadge` / `hostMaintBanner`（common.js）、`canHostMaint` / `hostMaintNeed` / `hostMaintSec` / `hostMaintAct`（overview_js/fleet.js）
-- **口径**：**主机维护**。配置统一在 `config.host_defaults` 校验。静态能力由 `caps.supports` 判断，Windows 启动探针字段由 `worker.common.win_maint_proof` 统一校验，本机绑定和执行器心跳由 `winmaint.ready` 核实。交易在 `overview/hostmaint.json` 绑定 `lease.ident()`，由 `hostmaint._foreign` 和 `winmaint.conflicts` 核对归属与执行证据。排空复用 `fleetboot.worker_probe_state`、`worker.pure.unacct_busy_cards` 和 `fleetops.pool_draining_hosts`。续租互斥用 `config.maintenance_hosts(renewal=True)`。出票由 `winmaint.submit` 复核主租约后登记票号，停服由 `winmaint.request_stop` 按票号核实受理。详见[维护接口](../api.md#主机维护)和[调度](../scheduler.md#维护预约与排空)。
+- **唯一实现（全量）**：`hostmaint.schedule / begin / tick / _announce / step / cancel / finish / reset_breaker / view`、`config.maintenance_hosts`、`hostmaint.override_target`、`worker.common.maintenance_override`、`workerctl.override_each`、`winmaint`、`tools/win/labmon-win-maint.ps1`；页面 `hostMaintState` / `hostMaintBadge` / `hostMaintBanner`（common.js）、`canHostMaint` / `hostMaintNeed` / `hostMaintSec` / `hostMaintAct`（overview_js/fleet.js）
+- **口径**：**主机维护**。配置统一在 `config.host_defaults` 校验。静态能力由 `caps.supports` 判断，Windows 启动探针字段由 `worker.common.win_maint_proof` 统一校验，本机绑定和执行器心跳由 `winmaint.ready` 核实。交易在 `overview/hostmaint.json` 绑定 `lease.ident()`，由 `hostmaint._foreign` 和 `winmaint.conflicts` 核对归属与执行证据。排空复用 `fleetboot.worker_probe_state`、`worker.pure.unacct_busy_cards` 和 `fleetops.pool_draining_hosts`。续租互斥用 `config.maintenance_hosts(renewal=True)`。出票由 `winmaint.submit` 复核主租约后登记票号，停服由 `winmaint.request_stop` 按票号核实受理。进度按[通知矩阵](core.md#c16)定向推送，异常加通知机主或公共机管理员。详见[维护接口](../api.md#主机维护)和[调度](../scheduler.md#维护预约与排空)。
 
 <a id="c246"></a>
 ### 246. 主机探针磁盘缓存清理与采集代际/新鲜度护栏

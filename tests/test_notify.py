@@ -150,7 +150,7 @@ class LocalizedNotifyTest(NotifyBase, MediumTest):
         self.assert_buckets(say.call_args.args[2], "host_lease", "return to Ann")
 
     def test_hostcheck_and_maintenance(self):
-        from labmon import hostcheck as hc, hostmaint as hm
+        from labmon import hostcheck as hc, hostmaint as hm, projects
         st = {"since": {"tunnel": 0}}
         now = 86400
         warn = hc.judge(st, now)
@@ -163,7 +163,9 @@ class LocalizedNotifyTest(NotifyBase, MediumTest):
         with mock.patch.object(hm.C, "maintenance_rows", return_value={"h": entry}), \
                 mock.patch.object(hm, "_advance", return_value={"state": "idle"}), mock.patch.object(hm, "_save"), \
                 mock.patch.object(hm, "view"), mock.patch.object(S, "notify") as send:
-            hm.tick([{"id": "h"}], {"h": {"enabled": True}}, now, pool_map={})
+            host = {"id": "h", "status": {"waiting": [{"project": "queued"}]}}
+            with mock.patch.object(projects, "owner", return_value=entry["owner"]):
+                hm.tick([host], {"h": {"owner": entry["owner"]}}, now, pool_map={})
             self.assertEqual(send.call_args.kwargs, {"cat": "service", "to": ["Ann"]})
             msg = send.call_args.args[0][0]
         self.assert_buckets(msg, "service", "h: Maintenance complete")
