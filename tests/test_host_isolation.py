@@ -249,7 +249,7 @@ class DomainIsolationTest(_SshKeyPaths, MediumTest):
     def test_fleet_host_dedup_notify_and_platform_kind(self):
         """同时在 [[fleet.servers]] 与 [[hosts]] 的入池组员机、借用机（#486）：
         - 未显式写 platform_kind 时归为 scm，不误判 other / 外平台文案；
-        - 24h/6h 租期与掉线/恢复不经 overview.health 重复推给管理员、不重复写 lease 事件，保留 host_down/host_up 供时间线与 per_host 给普通用户；
+        - 24h/6h 租期与掉线/恢复不经 overview.health 重复推给管理员、不重复写 lease 事件，保留 host_down/host_up 供时间线，普通成员统一由 fleet 通知；
         - 纯外租机仍按 other 正常提醒。"""
         from labmon import fleet as F, records as RC
         t0 = C.parse_time("2026-12-01 12:00")
@@ -285,21 +285,22 @@ class DomainIsolationTest(_SshKeyPaths, MediumTest):
         self.assertEqual([ev.get("host") for ev in evs_after if ev.get("kind") == "lease"].count("s_pool"), 1)
         self.assertEqual([ev.get("host") for ev in evs_after if ev.get("kind") == "lease"].count("s_bor"), 1)
 
-        # 掉线与恢复：s_pool 不追加进管理员全局通知 out（由 fleet.tick 报），但保留 host_down/host_up 供时间线，且 per_host 仍收得到
+        # 掉线与恢复：s_pool 不追加进管理员全局通知 out（由 fleet.tick 报），但保留 host_down/host_up 供时间线，per_host 不重复发
         t_down = started + 7 * 86400 - 1800  # 临近到期掉线，同时验证不误报「外平台」
         per_down: dict[str, list[str]] = {}
         self.assertEqual(O.health([{"id": "s_pool", "label": "入池组员机", "error": "timeout"}], hcfg, t_down, per_host=per_down), [])
         down_msgs = O.health([{"id": "s_pool", "label": "入池组员机", "error": "timeout"}], hcfg, t_down + 180, per_host=per_down)
         self.assertEqual(down_msgs, [])
-        self.assertEqual(len(per_down.get("s_pool") or []), 1)
-        self.assertNotIn("外平台", per_down["s_pool"][0])
-        self.assertIn("需在平台续租", per_down["s_pool"][0])
+        self.assertEqual(per_down, {})
+        down = next(ev["msg"] for ev in RC.records(host="s_pool", since=t0 - 60) if ev["kind"] == "host_down")
+        self.assertNotIn("外平台", down)
+        self.assertIn("需在平台续租", down)
         per_up: dict[str, list[str]] = {}
         self.assertEqual(O.health([e_pool], hcfg, t_down + 360, per_host=per_up), [])
         self.assertEqual(per_up, {})
         up_msgs = O.health([e_pool], hcfg, t_down + 420, per_host=per_up)
         self.assertEqual(up_msgs, [])
-        self.assertEqual(len(per_up.get("s_pool") or []), 1)
+        self.assertEqual(per_up, {})
         link_kinds = [ev.get("kind") for ev in RC.records(host="s_pool", since=t0 - 60)]
         self.assertIn("host_down", link_kinds)
         self.assertIn("host_up", link_kinds)

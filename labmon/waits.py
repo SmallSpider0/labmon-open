@@ -33,7 +33,7 @@ from .probe import par_dead_dep_stall
 from .state import cached_json, file_sig, load_json, load_json_strict, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
 from .worker.common import DEPS_ANY_CAP
-from .worker.pure import CRASH_PREFIX, DEAD_DEPS, DEP_STALE_S, PAR_WIN_DEADLOCK_MARK, clean_dep_lane, cycle_wake_key, dedup_lane_replicas, job_key, lane_authority_rank, lane_file_key, peer_dep_view, pick_newer_pending, terminal_supersedes  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import CRASH_PREFIX, DEAD_DEPS, DEP_STALE_S, clean_dep_lane, cycle_wake_key, dedup_lane_replicas, job_key, lane_authority_rank, lane_file_key, peer_dep_view, pick_newer_pending, terminal_supersedes  # noqa: F401 — 与 worker 共用唯一实现
 
 _JobKey = tuple[str, str]
 _JobStatus = Literal["running", "queued", "blocked", "done", "failed", "missing", "unknown"]
@@ -420,16 +420,17 @@ def load_escalated_pushed(st: Mapping[str, Any], t: float, keep_s: float) -> dic
 
 
 def record_escalated_pushed(pid: str, out: Path, keys: Iterable[str], t: float, keep_s: float, *,
-                            blocked: str | None = None, absent: set[str] | None = None) -> None:
-    """拦截回执随告警消失清除。已发送的升级与租期回执沿用时间窗口。"""
+                            blocked: str | None = None, absent: set[str] | None = None, initialize: bool = False) -> None:
+    """拦截回执随告警消失清除。项目推送统一按最后在场时间去重，空首轮也要记下基线。"""
     ks = [str(k) for k in keys if k]
-    if not ks and not absent:
+    if not ks and not absent and not initialize:
         return
     sf = state_file(out)
     with PJ._reg_locked():
         st = load_json_strict(sf, {})
         _recover_snapshot(sf, st)
         kept = load_escalated_pushed(st, t, keep_s)
+        st["push_initialized"] = True
         st["escalated_pushed"] = kept
         expired = (absent or set()) & blocked_versions(st).keys()
         for key in expired:
@@ -541,9 +542,9 @@ _SKILL_DEPLOY_MARKS = ("已更新 skill", "skill 已更新", "请重读对应文
 def is_quiet_wake(key: str, *, msg: str = "", quiet: bool | None = None, job_active: bool = False) -> bool:
     """判定唤醒消息是否属于非阻塞纯信息通知（归入 notes，不触发 exit 1）。唯一实现（#1563）。
     - --job 盯跑仍有活跃 running/queued 任务时（job_active=True），遗留 no_work:* 归入 notes 并照常记已读清红框；
-    - 显式携带布尔值 quiet 时优先按上游标记判定（deploy.tell_sessions / records._tell_deployed）；
+    - 显式携带布尔值 quiet 时优先按上游标记判定；
     - 兼容升级前未带 quiet 的旧 page:report: 与不含 skill 更新提示的旧 page:deploy:；
-    - 含 skills/ 改动的 page:deploy:、其他 page:* 与无活跃盯跑时的 no_work:* 一律返回 False，立即 exit 1 唤醒。"""
+    - 未标静默的其他 page:* 与无活跃盯跑时的 no_work:* 一律返回 False，立即 exit 1 唤醒。"""
     if key.startswith("no_work:"):
         return bool(job_active)
     if isinstance(quiet, bool):
@@ -699,7 +700,7 @@ def wait_check(
     viewer: str | None = None,
 ) -> _Alerts:
     """读一次快照，返回需立刻唤醒的新告警 {key: msg}（只报给会话看的：to 为 agent、both 的；报过的消失后 REWAKE_S 内再出现不再报，_new_alerts）。
-    非阻塞纯信息通知（is_quiet_wake：无 skills/ 的 page:deploy、page:report，以及 --job 活跃盯跑时的遗留 no_work:*）写入 out_notes（若提供），
+    非阻塞纯信息通知（is_quiet_wake：标为 quiet 的页面消息，以及 --job 活跃盯跑时的遗留 no_work:*）写入 out_notes（若提供），
     仍照常纳入记账与 pending_no_work 清理；快照太旧（采集停了）也算一条告警。
     全局快照的 wake（借到卡、到了约定时间、对方在用、已归还、独占任务作废、依赖死锁 cycle）里与本项目有关的也当告警报。overview：测试换一份全局快照用。
     extra：另外要一起报的 {key: msg}（wait --job 的被等项目采集停了/死锁 JobWatch.stale；客户端同步配置的冲突、推不上），同样只报一次。
@@ -817,12 +818,7 @@ def _job_state_core(
             stall = par_dead_dep_stall(ln)
             if stall:
                 if stall["dep"] == "cycle":
-                    win_dl = ln.get("win_deadlock")
-                    if win_dl is None:
-                        # collect.parse_gpu_queue 仅在窗口死锁为真时写入 win_deadlock: True（非死锁车道省略该键）；
-                        # 缺键时回退核对 PAR_WIN_DEADLOCK_MARK 以兼容未带 win_deadlock 的旧快照/合成夹具（可删：#870 部署后活跃项目采过一轮新快照且夹具迁完，2026-12-22 后可删，见 docs/concepts.md「现有的兼容代码」）
-                        win_dl = PAR_WIN_DEADLOCK_MARK in str(ln.get("waiting") or "")
-                    if win_dl:
+                    if ln.get("win_deadlock"):
                         return f"不会再跑：{where(ln)} 并行窗口已死锁：{ln.get('waiting')}", False
                 else:
                     behind_s = f"，连带堵死后段 {stall['behind']} 行" if stall["behind"] else ""

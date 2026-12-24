@@ -359,6 +359,18 @@ class BorrowTest(_BorrowFixture, MediumTest):
         self.assertEqual(keys(wake), [])
         self.assertNotIn("idle", json.loads(bf.read_text()).get(SID, {}))
 
+    def test_borrow_reminder_targets_initiator(self):
+        t = time.time()
+        self.begin(until=t + 600, account="second")
+        from labmon import serve
+        from unittest import mock
+        msgs, wake = B.check([self.host_entry()], t, ovr=self.ovr)
+        self.assertIn("借用将到期", msgs[0])
+        with mock.patch.object(serve, "notify") as send:
+            serve._notify_group(msgs, "fleet_ops")
+            self.assertEqual(send.call_args.kwargs["only"], ("second",))
+        self.assertTrue(wake)
+
     def test_check_due_then_return(self):
         t = time.time()
         self.begin(until=t + 600, projects="a1")
@@ -717,6 +729,7 @@ class BorrowTest(_BorrowFixture, MediumTest):
         self.assertEqual(order, ["stop", "adopt", "stop", "ka", "thaw"])
         self.assertIn(f"thaw --host {SID}", cmds[-1])
         self.assertIn("看门狗：恢复了 PID 9", out)
+        self.assertEqual(out.only, ("me",))
 
     def test_finish_keeps_owner_keepalive(self):
         """借来时 GPU 上就有对方的保活（ka.sh 开的）：还的时候不 ka.sh stop，保活还在就不重开。"""
@@ -745,6 +758,7 @@ class BorrowTest(_BorrowFixture, MediumTest):
                        adopt=lambda *a: ("no", "没有保活在跑"))
         self.assertIn("保活还在（借来时就在、是 BOB 的，归还不停它）", out)
         self.assertIn("借用期间 worker 要卡时停不了它（ka.sh stop 退出码 1：别的调用者正持着锁", out)
+        self.assertIsNone(out.only)
 
     def test_own_keepalive_is_not_owners(self):
         """借来时的保活是 labmon 自己开的（上次归还时守护式开的、盯着让路的那个）：不记成对方的，还的时候照常 ka.sh stop 再按守护开。"""

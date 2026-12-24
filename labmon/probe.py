@@ -1041,11 +1041,7 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
         dep = w.get("dep")
         name = w.get("name")
         why = w.get("why")
-        # 单文件探针不导入本包，保留与 worker.pure.PAR_WIN_DEADLOCK_MARK 同文案副本以兼容未写 waiting[].win_deadlock 的旧版 worker；
-        # 可删（#870 滚动升级兼容，各台 worker 升级并写过一轮状态即不再走文案回退，2026-12-22 后可删，见 docs/concepts.md「现有的兼容代码」）
-        is_win_dl = bool(w.get("win_deadlock")) or (
-            dep == "cycle" and "窗口内任务均在等窗口外靠后的任务" in str(why or "")
-        )
+        is_win_dl = bool(w.get("win_deadlock"))
         if is_win_dl:
             win_dl = True
         if dep in _DEAD_DEP_RANK:

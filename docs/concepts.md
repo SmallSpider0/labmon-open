@@ -25,7 +25,7 @@
 | 13 | 页面时刻格式化 | `ts`、`tsMD`、`tsHM`、`tsNear`（common.js） | [→](concepts/ui.md#c13) |
 | 14 | 时长文字格式化 | 页面 `dur`（common.js）；后端 `config.fmt_dur` | [→](concepts/ui.md#c14) |
 | 15 | 看板系统托管服务与 launchd bootstrap 重试 | `service._write_and_restart` | [→](concepts/core.md#c15) |
-| 16 | 服务日志、系统通知 | `service.notify` / `_send_one`、`push.SEVERITIES` / `push.dnd_active`、`records.log_notify`、`health.active_host_projects` / `users.host_project_users` | [→](concepts/core.md#c16) |
+| 16 | 服务日志、系统通知 | `service.notify` / `_send_one`、`push.SEVERITIES` / `push.dnd_active`、`records.log_notify`、`serve.Project.push_owner` / `waits.record_escalated_pushed`、`health.active_host_projects` / `users.host_project_users` | [→](concepts/core.md#c16) |
 | 17 | 秘密与外部机专用 SSH 密钥对 | `platform.secrets_root` / `secret` / `set_secret` / `del_secret` / `prompt_secret` / `password` | [→](concepts/core.md#c17) |
 | 18 | 看板宿主体检 | `hostcheck.enabled`、`hostcheck.tick` | [→](concepts/core.md#c18) |
 | 19 | 看板计划维护 | `maint.active`、`maint.until`、`maint.start` | [→](concepts/core.md#c19) |
@@ -66,7 +66,7 @@
 | 54 | 旧借用池配置残留校验 | `config.LEGACY_POOL_KEYS`、`config.check_legacy_pool` | [→](concepts/fleet.md#c54) |
 | 55 | 服务器持有人鉴权 | `users.need_holder` | [→](concepts/fleet.md#c55) |
 | 56 | 租期到期、组内有效启动时间同步 | `health.lease_end`、`health.lease_deadline` | [→](concepts/fleet.md#c56) |
-| 57 | 持续异常推送、掉线/恢复判定 | 共用状态机 `health.alert_step` / `link_step`，主机判定 `health.worker_alerts` / `_resource_hits` / `_oom_window`，采集巡检 `serve.collection_tick` / `overview.collection_notices`，摘要与回执 `health.alert_summary` / `overview._alert_notice` / `_alert_sent` | [→](concepts/fleet.md#c57) |
+| 57 | 持续异常推送、掉线/恢复判定 | 共用状态机 `health.alert_step` / `link_step`，组内机 `fleet.notify_tick` / `_link_accounts`，缺文件 `overview._missing_file_notices`，主机判定 `health.worker_alerts` / `_resource_hits` / `_oom_window`，采集巡检 `serve.collection_tick` / `overview.collection_notices`，摘要与回执 `health.alert_summary` / `overview._alert_notice` / `_alert_sent` | [→](concepts/fleet.md#c57) |
 | 58 | 平台操作、登录态续登、自动续租 | `fleetops.run_*`、`fleetops.tick_auto_renew` / `tick_auto_recover` | [→](concepts/fleet.md#c58) |
 | 59 | 组内服务器操作风险与二次确认 | `fleetops._risk`、`fleetops._need_ack` | [→](concepts/fleet.md#c59) |
 | 60 | 换人/换节点/开机参数校验 | `fleetboot.taken_jobs` / `job_name` / `back_port` / `pick_port` / `used_ports` / `parse_gpus` / `gpus_of_clone` / `server_gpus` / `pool_avail_gpus` / `quota_usage` / `pool_specs` / `spec_of` / `spec_name` / `specs_from_pools` / `merge_pool_rows` / `strict_spec_complete` / `check_spec` | [→](concepts/fleet.md#c60) |
@@ -304,7 +304,7 @@
 - 2027-01-15 服务端历史 JSONL 自动无损迁入 SQLite（`store.migrate_events` / `migrate_hostlogs` / `migrate_usage` / `migrate_history` / `migrate_all`、`serve.start_migrate`、`backup.restore` 自动迁移与 `backup._write`/`store.is_legacy_file` 跳旧文件）：全节点迁移归档为 `*.migrated` 并过冷备保留期后于 2027-01-15 后可删。
 - 2027-01-10 worker `usage.jsonl` 历史行缺 `c_spans` 自然衰减兼容（`worker/sched.py` `hist_share`/`usage_cuse` 回退 `[t0, t1]`，以及 `overview.sched_view`/`sched.js` 回退 `share.use`/`use_sum`）：旧行滑出 30 天窗口且 worker 升级后于 2027-01-10 后可删。
 - 2026-12-22 项目页共享车道缺 `lane.consumers` 回退（`page_js/core.js` `sharedOutageHosts`）：活跃项目采过一轮新快照即不再触发，2026-12-22 后可删。
-- 2026-12-22 并行死依赖跳过滚动升级兼容（3 处）：`probe.py:aggregate_lane_waiting` 与 `waits.py:_job_state_core` 保留 `PAR_WIN_DEADLOCK_MARK` 文案回退；`worker/deps.py`（`compute_dead_deps` / `dead_dep_closure`）与 `worker/pure.py:clean_dep_lane` 对未报 `deps2` 或缺 `da` 的旧元数据保守按 `"unknown"` 边处理；各机升级且旧夹具迁完后于 2026-12-22 后可删。
+- 2026-12-22 并行死依赖边类型兼容：`worker/deps.py`（`compute_dead_deps` / `dead_dep_closure`）与 `worker/pure.py:clean_dep_lane` 对未报 `deps2` 或缺 `da` 的旧元数据保守按 `"unknown"` 边处理；各机升级且旧夹具迁完后于 2026-12-22 后可删。
 - 2027-01-10 worker `usage.jsonl` 历史行缺 `vram_card_peak` 均摊回退（`worker/sched.py` `_peak_val`/`peak_rows` 回退 `vram_peak / max(1, len(gpus))`）：旧行滑出 30 天窗口后于 2027-01-10 后可删。
 - 2026-12-23 前端 `common.js:hostHoldSummary` 对缺 `status.room.hold_summary` 的旧/离线快照做只读脱敏规约兜底：旧静态快照滚出后于 2026-12-23 后可删。
 - `disk._normalize_public_resource` 对旧版 `index.json` 快照中 `envs` 下缺 `symlink` 字段、`b == 0` 且非文档/数据后缀的非目录非外链项按同盘软链保留并补 `symlink=True`：各 worker 升级并刷新全部旧版索引后可删。

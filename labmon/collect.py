@@ -5707,17 +5707,21 @@ def _idle_inputs(cfg: dict, probes: dict, glob: dict, out: Path, t: float) -> tu
             if any(t - _last_act(q, raw) <= q["hide_done_hours"] * 3600 and not raw.get("sleeping") for raw in rows):
                 return None
     sf = WT.state_file(out)
-    wait_sig = file_sig(sf)
-    if wait_sig:
+    st_wait = {}
+    if file_sig(sf):
         st_wait = cached_json(sf)
         if st_wait is None or any(st_wait.get(k) for k in ("failure_pending", "failure_verify", "pending_no_work")):
             return None
+        # push_owner 在发布后补记空首轮。只从缓存的顶层副本去掉基线，保留实际回执和等待状态。
+        st_wait.pop("push_initialized", None)
+        if st_wait.get("escalated_pushed") == {}:
+            st_wait.pop("escalated_pushed")
     if CLP.unfinished_block_reason(pid) or DB.has_unsettled_usage(pid) or FO.busy_ops():
         return None
     files = [hosts_file(), PJ.cfg_file(pid), PJ.root() / pid / "meta.json", fleet_state_file("boot.json")]
     files.extend(Path(g["done_when"]["file"]) for g in cfg["groups"] if g.get("done_when"))
     return (PJ.ver_of(repr((cfg, samples, workers))), effective_project_color(cfg, glob.get("colors")),
-            tuple(file_sig(path) for path in files), U.perm_sig(), DK.owners_sig(), wait_sig,
+            tuple(file_sig(path) for path in files), U.perm_sig(), DK.owners_sig(), st_wait,
             DB.colab_queue_sig(), DB.project_events_sig(pid, list(hosts)), DB.usage_rev())
 
 

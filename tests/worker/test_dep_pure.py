@@ -199,7 +199,7 @@ class ProbeMirrorEquivalenceTest(SmallTest):
 
     def test_probe_par_win_deadlock_and_shared_wait_tier_mirror(self):
         agg = probe.aggregate_lane_waiting([
-            {"dep": "cycle", "name": "j1", "why": f"阻塞：{P.PAR_WIN_DEADLOCK_MARK}"},
+            {"dep": "cycle", "name": "j1", "win_deadlock": True, "why": f"阻塞：{P.PAR_WIN_DEADLOCK_MARK}"},
         ])
         self.assertTrue(agg["win_deadlock"])
         self.assertEqual(agg["dep"], "cycle")

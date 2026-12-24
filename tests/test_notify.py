@@ -132,7 +132,7 @@ class LocalizedNotifyTest(NotifyBase, MediumTest):
     def test_fleet_grab_and_borrow(self):
         from labmon import borrow, fleetops as fo
         with mock.patch.object(fo.FG, "record_task_error", return_value=(True, 3, {"holder": "member"})), \
-                mock.patch.object(fo, "_holder_notify_accounts", return_value=["member"]), \
+                mock.patch.object(fo.F, "holder_notify_accounts", return_value=["member"]), \
                 mock.patch.object(fo, "notify") as send, mock.patch.object(fo, "log_events"):
             fo._grab_record_error_and_notify("t1", "raw log", now=123)
             self.assertEqual([c.kwargs for c in send.call_args_list],
@@ -904,6 +904,29 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
             out.append((d["topic"], d["message"]))
         return out
 
+    def test_promoted_alias_link_has_one_sender(self):
+        from labmon import config as CF, fleet as F, overview as O
+        from labmon.state import state_dir
+        self.hf.write_text(
+            '[fleet]\ninterval = 600\nlease_days = 7\n'
+            '[[hosts]]\nid = "worker"\nssh = "root@192.0.2.10"\nport = 15010\n'
+            '[[fleet.servers]]\nid = "slot"\nholder = "AMY"\nssh = "root@192.0.2.10"\nport = 15010\npool = "P"\n'
+        )
+        self.PJ.put_config("demo", 'id = "demo"\n', {}, None, owner="amy", by="test", ops=True)
+        h = next(h for h in CF.active_hosts() if h["id"] == "worker")
+        cfg = F.conf()
+        self.assertEqual(CF.fleet_host_id(cfg["servers"][0]), "worker")
+        groups, direct, per_host = {}, {}, {}
+        snap = {"host_active_projects": {"worker": ["demo"]}}
+        with mock.patch.object(F, "snapshot", return_value=snap):
+            for t in (1800000000, 1800000200):
+                e = O._host_entry(h, None, "超时", False, None, state_dir(), t)
+                self.assertEqual(O.health([e], {"worker": h}, t, per_host=per_host), [])
+                F.tick(t, lambda s: (None, "超时"), cfg, force="slot", groups=groups, per_user=direct)
+        self.assertEqual(per_host, {})
+        self.assertEqual(len(groups["host_lease"]), 1)
+        self.assertEqual(direct, {"amy": groups["host_lease"]})
+
     def test_unpooled_fleet_lease_and_link_dedup_and_guard_category(self):
         from labmon import fleet as F
         t0 = 1_800_000_000
@@ -949,10 +972,10 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
 
         # 2. 掉线与恢复去重：
         #    - s_off_mgr（未入池 manage=false）：fleet.tick 推给管理员 + 定向推给 amy
-        #    - s_auto（未入池 member_auto）：fleet.tick 只推管理员，不进 per_user（避免与 overview.health 重复）
+        #    - s_auto（未入池 member_auto）：fleet.tick 同时定向给 bob，总览不再另发
         #    - s_pool（已入池）：fleet.tick 只推管理员，不进 per_user
         F._save_state({sid: {"started": started, "warned": [24, 6]} for sid in ("s_off_mgr", "s_auto", "s_pool", "s_boss")})
-        for sid, want_user in (("s_off_mgr", "amy"), ("s_auto", None), ("s_pool", None)):
+        for sid, want_user in (("s_off_mgr", "amy"), ("s_auto", "bob"), ("s_pool", None)):
             g_down, u_down = {}, {}
             F.tick(t0, lambda s: (None, "timeout"), cfg, force=sid, groups=g_down, per_user=u_down)
             F.tick(t0 + 200, lambda s: (None, "timeout"), cfg, force=sid, groups=g_down, per_user=u_down)
@@ -1249,7 +1272,6 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
             project.push_owner([alert], t=t)
         rows = RC.records(cat="notify", to="boss1", ncat="project_alert")
         self.assertEqual([(r["result"], r["code"]) for r in rows], [(result, code)])
-        self.assertIn(alert["key"], project.pushed)
         self.assertIn(alert["key"], load_json(sf, {})["escalated_pushed"])
         self.assertEqual(SV.Project("demo").push_owner([alert], t=2360), [])
         self.assertFalse(self.reqs)
@@ -1259,6 +1281,48 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
             S.set_user_push("boss1", {"push": "ntfy", "ntfy": {"topic": "test-topic"}, "mute": []})
             self._check_owner_send(project, alert, 2001 + 2 * SV.PUSH_AGAIN_S)
             self.assertFalse(load_json(sf, {}).get("escalated_blocked"))
+
+    def test_regular_restart_and_expiry(self):
+        from labmon import serve as SV
+        project, sf, _ = self._owner_alert()
+        sf.unlink()
+        old = {"key": "disk_low:a", "msg": "甲磁盘不足"}
+        new = {"key": "disk_low:b", "msg": "乙磁盘不足"}
+        self.assertEqual(project.push_owner([old], 2000), [])
+        self.assertEqual(SV.Project("demo").push_owner([old, new], 2010), [new["msg"]])
+        self.assertEqual(SV.Project("demo").push_owner([new], 2100), [])
+        end = 2100 + SV.PUSH_AGAIN_S
+        self.assertEqual(SV.Project("demo").push_owner([], end - 1), [])
+        self.assertEqual(SV.Project("demo").push_owner([new], end), [new["msg"]])
+        S._pending.join()
+        self.assertEqual(len(self.reqs), 2)
+
+    def test_regular_no_push_restart(self):
+        from labmon import records as RC, serve as SV
+        project, _, _ = self._owner_alert()
+        S.user_push_file("boss1").unlink()
+        alert = {"key": "disk_low:a", "msg": "磁盘不足"}
+        project.push_owner([], 2000)
+        self.assertEqual(SV.Project("demo").push_owner([alert], 2010), [alert["msg"]])
+        self.assertEqual(SV.Project("demo").push_owner([alert], 2020), [])
+        self.assertEqual([r["code"] for r in RC.records(cat="notify", ncat="project_alert")], ["no_push"])
+        S.set_user_push("boss1", {"push": "ntfy", "ntfy": {"topic": "test-topic"}})
+        self.assertEqual(SV.Project("demo").push_owner([alert], 2030), [alert["msg"]])
+        S._pending.join()
+        self.assertEqual(len(self.reqs), 1)
+
+    def test_manual_receipt_and_auto_failure(self):
+        from labmon import fleetops as fo
+        with mock.patch.object(fo.FB, "slots", return_value=[]), mock.patch.object(fo, "op", return_value={}), \
+                mock.patch.object(fo, "platform_conf", side_effect=RuntimeError("合成错误")), \
+                mock.patch.object(fo._Run, "fail"), mock.patch.object(S, "_popup", return_value=False):
+            fo.run_renew({}, None, [], account="boss1")
+            S._pending.join()
+            self.assertEqual([name for name, _ in self._sent_topics_msgs()], ["boss1-topic"])
+            self.reqs.clear()
+            fo.run_renew({}, None, [], account="boss1", auto_mode="force")
+            S._pending.join()
+            self.assertCountEqual([name for name, _ in self._sent_topics_msgs()], ["boss1-topic", "boss2-topic"])
 
     def test_dnd_end_retries_pending_owner_alerts(self):
         from labmon import records as RC, serve as SV
@@ -1276,7 +1340,7 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         self.assertFalse(self.reqs)
         rows = RC.records(cat="notify", to="boss1", ncat="project_alert")
         self.assertEqual([r["code"] for r in rows], ["dnd", "dnd"])
-        self.assertEqual(project.push_owner(alerts, t + 120), ["任务失败", "磁盘不足"])
+        self.assertEqual(SV.Project("demo").push_owner(alerts, t + 120), ["任务失败", "磁盘不足"])
         S._pending.join()
         self.assertEqual(len(self.reqs), 1)
         self.assertFalse(load_json(sf, {}).get("escalated_blocked"))
@@ -1374,7 +1438,6 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         with mock.patch.dict(os.environ, {"LABMON_NO_NOTIFY": "1"}):
             self.assertEqual(project.push_owner([alert], t=2001), [])
         self.assertFalse(load_json(sf, {}).get("escalated_pushed"))
-        self.assertFalse(project.pushed)
         self.assertFalse(RC.records(cat="notify"))
         self.assertFalse(self.reqs)
         self._check_owner_send(project, alert, 2003)

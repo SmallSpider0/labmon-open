@@ -1910,7 +1910,7 @@ def job_hints(cmd):
             "gang": gg.group(1) if gg else None, "gn": int(gg.group(2)) if gg and gg.group(2) else None}
 
 
-PAR_WIN_DEADLOCK_MARK = "窗口内任务均在等窗口外靠后的任务"   # 并行窗口死锁（#334）的唯一文案标记（deps.dep_cycle 与 waits._job_state_core 共用）
+PAR_WIN_DEADLOCK_MARK = "窗口内任务均在等窗口外靠后的任务"   # 并行窗口死锁的提示语，判定用 win_deadlock
 
 
 def par_window_blocks(lanes, active, gangs=None, skip_dead=None):

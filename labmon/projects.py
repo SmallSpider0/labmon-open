@@ -264,7 +264,7 @@ def _set_owner(pid: str, who: str | None, by: str, *, previous: str | None = Non
     save_json(f, {**m, "owner": who or None})
     msg = f"{by} 把项目 {pid} 的主人从 {old or '管理员'} 换成 {who or '管理员'}"
     log_events([{"kind": "config", "project": pid, "msg": msg}])
-    tell(pid, "owner", f"{msg}：之后由 {who or '管理员'} 的账号与令牌管这个项目，别的普通用户的令牌做不了它的写操作")
+    tell(pid, "owner", f"{msg}：之后由 {who or '管理员'} 的账号与令牌管这个项目，别的普通用户的令牌做不了它的写操作", quiet=True)
     return msg
 
 
@@ -562,6 +562,7 @@ def _write_compute_change(
     *,
     msg: str,
     tell_text: str,
+    quiet: bool = False,
     src: str = "看板页面上",
     t: float | None = None,
 ) -> None:
@@ -573,7 +574,7 @@ def _write_compute_change(
         nm["compute"] = new_val
     save_json(root() / pid / "meta.json", nm)
     log_events([{"kind": "config", "project": pid, "msg": msg}], t=t)
-    tell(pid, "compute", tell_text, t=t, src=src)
+    tell(pid, "compute", tell_text, t=t, src=src, quiet=quiet)
 
 
 def replace_compute_host(
@@ -772,6 +773,7 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who: Actor | None
             m,
             new_val,
             msg=msg,
+            quiet=True,
             tell_text=(
                 f"{msg}。后续排任务前请先运行 labmon host list --project {pid} 核对当前可用主机、算力池与借用机；"
                 f"已有登记不受影响，新登记超出范围的主机或算力池将被拒绝"

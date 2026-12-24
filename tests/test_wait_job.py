@@ -97,11 +97,13 @@ class JobStateTest(SmallTest):
         self.assertEqual(js(psnap([job("y", "p", "queued"), job("z", "p", "queued")], lanes), "y", [])["st"], "blocked")
         self.assertEqual(js(psnap([job("y", "p", "queued"), job("z", "p", "queued")], lanes), "z", [])["st"], "queued")
         # #334：par=3 并行窗口被 cycle 死锁占满时，窗口外排队任务 u1 也判为 blocked
-        lanes_dead = [lane("p3", "29", par=3, dep="cycle", waiting="依赖成环：窗口内任务均在等窗口外靠后的任务",
+        lanes_dead = [lane("p3", "29", par=3, dep="cycle", win_deadlock=True, waiting="依赖成环：窗口内任务均在等窗口外靠后的任务",
                            bad={"j1": "死锁", "j2": "死锁", "j3": "死锁"})]
         st_u1 = js(psnap([job("j1", "p3", "queued"), job("u1", "p3", "queued")], lanes_dead), "u1", [])
         self.assertEqual(st_u1["st"], "blocked")
         self.assertIn("并行窗口已死锁", st_u1["text"])
+        lanes_dead[0].pop("win_deadlock")
+        self.assertEqual(js(psnap([job("u1", "p3", "queued")], lanes_dead), "u1", [])["st"], "queued")
 
     def test_job_key(self):
         self.assertEqual(W.job_key("x", "p1"), ("p1", "x"))
@@ -280,9 +282,9 @@ class JobWatchTest(_Base, MediumTest):
         hosts = [{
             "id": "29", "label": "29（A6000）", "worker_up": True,
             "status": {"waiting": [
-                {"project": "p1", "root": "/r/p1", "queue": "up.txt", "name": "J1", "dep": "cycle", "why": "窗口内任务均在等窗口外靠后的任务"},
-                {"project": "p1", "root": "/r/p1", "queue": "up.txt", "name": "J2", "dep": "cycle", "why": "窗口内任务均在等窗口外靠后的任务"},
-                {"project": "p1", "root": "/r/p1", "queue": "up.txt", "name": "J3", "dep": "cycle", "why": "窗口内任务均在等窗口外靠后的任务"},
+                {"project": "p1", "root": "/r/p1", "queue": "up.txt", "name": "J1", "dep": "cycle", "win_deadlock": True, "why": "窗口内任务均在等窗口外靠后的任务"},
+                {"project": "p1", "root": "/r/p1", "queue": "up.txt", "name": "J2", "dep": "cycle", "win_deadlock": True, "why": "窗口内任务均在等窗口外靠后的任务"},
+                {"project": "p1", "root": "/r/p1", "queue": "up.txt", "name": "J3", "dep": "cycle", "win_deadlock": True, "why": "窗口内任务均在等窗口外靠后的任务"},
             ]},
         }]
         wakes = O._cycle_wakes(hosts)
@@ -300,7 +302,7 @@ class JobWatchTest(_Base, MediumTest):
         self.assertEqual(list(first.keys()), [up_wake["key"]])
         # 随后项目快照也采到了上游车道的 dep=cycle 与 dep:up:J1:cycle -> 同键去重，不二次唤醒
         up_lane = lane("up", "29", root="/r/p1", queue="up.txt", par=3, dep="cycle", head="J1",
-                       waiting="窗口内任务均在等窗口外靠后的任务", bad={"J1": "x", "J2": "x", "J3": "x"})
+                       win_deadlock=True, waiting="窗口内任务均在等窗口外靠后的任务", bad={"J1": "x", "J2": "x", "J3": "x"})
         save_json(self.out / "snapshot.json", psnap(
             [job("tail_job", "down", "queued")],
             [lane("down", "27"), up_lane],
