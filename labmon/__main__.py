@@ -7,7 +7,6 @@
     labmon login [--name 名字] [--admin] [--never-expire]  输口令换一个令牌存进 client.token（--admin：默认 1 小时的 admin 令牌，存 admin.token；内网配 --never-expire 可长期有效）
     labmon url [项目 id] [--json]                           看板链接（每个入口一行；服务端配置了推模式边缘入口时自动输出 Colab LABMON_URL）
     labmon report "现象" --evidence "证据" [--kind bug|friction|idea] [--project ID] [--host ID] [--at 时刻]  把 labmon 问题报给看板；管理员可用 triage 标定处置回执
-    labmon notify send "消息" [--project ID] [--title 标题] [-c monitor.toml]      实验会话主动向用户发手机推送（受白名单、时段、中国节假日与限流约束）
     labmon tell <项目 id> <消息...>                         管理员向指定项目的实验会话发送定向提醒（目标会话的 labmon wait / check 下一轮即可收到；要 admin 令牌）
     labmon update                                           换成看板在跑的同一版本（看板发的客户端装的才用；#167）
     labmon collect -c monitor.toml                          让看板立即采集这个项目一次，打出结果与链接
@@ -1217,31 +1216,13 @@ def cmd_tell(argv: list[str]) -> int:
 
 
 def cmd_notify(argv: list[str]) -> int:
-    """labmon notify test [--user 账号] [文字]（本机试推）| labmon notify send <消息> [--project ID] [--title 标题] [-c monitor.toml]（实验会话主动推送，#370）。"""
-    ap = argparse.ArgumentParser(prog="labmon notify", description="手机推送：本机试推（notify test）或实验会话主动推送（notify send）")
+    ap = argparse.ArgumentParser(prog="labmon notify", description="本机测试手机推送")
     sub = ap.add_subparsers(dest="sub", required=True)
     sp_t = sub.add_parser("test", help="在看板服务主机上测试指定账号（缺省为唯一管理员）的个人推送配置（也弹窗）")
     sp_t.add_argument("--user", help="要测试的看板账号名（缺省为唯一管理员账号）")
     sp_t.add_argument("text", nargs="?", help="试推文字（有空格加引号）")
-    sp_s = sub.add_parser("send", help="实验会话主动向用户手机发一条推送（经看板接口，受项目/时段/中国节假日白名单与限流约束）")
-    sp_s.add_argument("message", help="推送正文（简洁说明需要用户操作或拍板的阻塞事项）")
-    sp_s.add_argument("--project", help="项目 id（缺省读当前目录 monitor.toml 的 id）")
-    sp_s.add_argument("--title", help="可选推送标题（缺省为 labmon · <项目 id>）")
-    sp_s.add_argument("-c", "--config", default="monitor.toml", help="项目配置文件（缺省 monitor.toml）")
     a = ap.parse_args(argv)
-    if a.sub == "test":
-        return S.notify_test(a.text, user=a.user)
-    project = (a.project or "").strip()
-    if not project:
-        cfg_path = Path(a.config)
-        if not cfg_path.is_file():
-            ap.error("需要 --project <项目 id>，或在包含 monitor.toml 的目录运行")
-        try:
-            project = brief(str(cfg_path))["id"]
-        except (ConfigError, OSError) as e:
-            ap.error(str(e))
-    body = {"project": project, "message": a.message, **({"title": a.title} if a.title else {})}
-    return client.run("POST", "/api/notify/send", body, ap=ap, timeout=30)
+    return S.notify_test(a.text, user=a.user)
 
 
 def cmd_colab(argv: list[str]) -> int:

@@ -25,7 +25,7 @@
 | 13 | 页面时刻格式化 | `ts`、`tsMD`、`tsHM`、`tsNear`（common.js） | [→](concepts/ui.md#c13) |
 | 14 | 时长文字格式化 | 页面 `dur`（common.js）；后端 `config.fmt_dur` | [→](concepts/ui.md#c14) |
 | 15 | 看板系统托管服务与 launchd bootstrap 重试 | `service._write_and_restart` | [→](concepts/core.md#c15) |
-| 16 | 服务日志、系统通知 | `service.notify` / `_send_one`、`push.SEVERITIES` / `push.dnd_active`、`records._emit_notify_event`、`health.active_host_projects` / `users.host_project_users` | [→](concepts/core.md#c16) |
+| 16 | 服务日志、系统通知 | `service.notify` / `_send_one`、`push.SEVERITIES` / `push.dnd_active`、`records.log_notify`、`health.active_host_projects` / `users.host_project_users` | [→](concepts/core.md#c16) |
 | 17 | 秘密与外部机专用 SSH 密钥对 | `platform.secrets_root` / `secret` / `set_secret` / `del_secret` / `prompt_secret` / `password` | [→](concepts/core.md#c17) |
 | 18 | 看板宿主体检 | `hostcheck.enabled`、`hostcheck.tick` | [→](concepts/core.md#c18) |
 | 19 | 看板计划维护 | `maint.active`、`maint.until`、`maint.start` | [→](concepts/core.md#c19) |
@@ -285,6 +285,8 @@
 - 旧 worker 无 `gpu_s`。队列和单元接管由 `resume_use` 按旧卡数乘已跑有效秒数衔接，旧 `share.run`、`shared_room` 维持原字段回退。所有 worker 升级并结束旧任务后可删这些状态回退。旧用量行无法重建同卡采样，`hist_share`、`store`、`gpu_mine` 在旧行退出历史窗口、备份恢复范围和所有旧上报来源后可删回退。已结算累计不改写。
 
 [AGENTS.md「一个概念只有一处实现」第 3 条](../AGENTS.md#一个概念只有一处实现硬约束)允许暂留、到期即删的兼容代码（均已对照源码核实在用；删代码时同步从此表删除）：
+
+- `push.load` 忽略旧个人推送配置中的 `[session]` 和 `mute` 里的 `session_action`，存量文件全部重存后可删旧静音项过滤。历史 `session_notify` 仅供查询，沿用收件人隔离和脱敏规则，旧记录及可恢复备份过保留期后可删。
 
 - 旧 worker 缺 `plan_meta` 时由 `worker.plan_view._candidate` 按整份计划合成版本，缺私有行索引时不猜测对应关系。所有 worker 升级并刷新旧快照后可删旧版合成与无车道时的等待时刻回退。
 - 旧 worker 将续租排空视作永久截止。`overview.clean_renew_lane` 统一清理旧推演的截止原因，所有 worker 升级并刷新快照后可删此函数及代推清单匹配，保留等待状态投影。

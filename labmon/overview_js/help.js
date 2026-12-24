@@ -578,13 +578,6 @@ const HELP_TIPS = {
     sec: "faq",
     deep: "push",
   },
-  acc_sess_push: {
-    get title() { return t("common.htip_t_acc_sess_push"); },
-    get def() { return t("help.tip_acc_sess_push_def"); },
-    get pts() { return [t("help.tip_acc_sess_push_p1")]; },
-    sec: "faq",
-    deep: "push",
-  },
   acc_sessions: {
     get title() { return t("common.htip_t_acc_sessions"); },
     get def() { return t("help.tip_acc_sessions_def"); },

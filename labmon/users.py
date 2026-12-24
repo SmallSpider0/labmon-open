@@ -46,7 +46,7 @@ from . import projects as PJ
 from . import store as DB
 from . import util
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_shared_users, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
-from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, release_user_session_notifies, report_summary, schedule_project
+from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import _rel_t1, is_abs_path, is_win_relative, norm_path
 from .worker.pure import CRASH_PREFIX, DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, target_pause_view, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
@@ -1478,7 +1478,6 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
         set_user_push(k, None)
         EP.remove_user_colab(k)
         _remove_avatar_files(k)
-        release_user_session_notifies(k)
         del d["users"][k]
         for kind in ("sessions", "tokens"):
             d[kind] = {h: r for h, r in d[kind].items() if r.get("user") != k}

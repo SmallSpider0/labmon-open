@@ -225,8 +225,6 @@
   "tip_acc_tokens_p2": "Admin tokens expire in 1h; LAN can issue long-lived tokens (revocable anytime).",
   "tip_acc_push_def": "Use the device key for Bark, or a subscribed random topic for ntfy.",
   "tip_acc_push_p1": "Copy only the segment after the Bark domain, save, and click Test push.",
-  "tip_acc_sess_push_def": "These hours apply only to alerts sent actively by experiment sessions.",
-  "tip_acc_sess_push_p1": "Limit them to off-hours or weekends; offline and lease alerts still push.",
   "tip_acc_sessions_def": "Browser sessions stay signed in for 30 days by default.",
   "tip_acc_sessions_p1": "Click Revoke on any unfamiliar device or shared browser to sign it out.",
   "tip_acc_cli_def": "Install with the commands below, then run labmon login yourself.",

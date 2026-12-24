@@ -356,30 +356,17 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
             snap["_google_email"] = orig_gemail if ident.name.lower() == "boss" else f"{ident.name}@example.test"
     cats = P.event_cats(admin=ident.role == "admin")
     if ident.name == "boss":
-        sess = {"projects": ["*"], "tz": "Asia/Shanghai", "cn_holidays": True,
-                "windows": [{"days": [1, 2, 3, 4, 5], "start": "00:00", "end": "09:00"},
-                            {"days": [1, 2, 3, 4, 5], "start": "18:30", "end": "24:00"},
-                            {"days": [6, 7], "start": "00:00", "end": "24:00"}]}
         conf = {"push": "bark", "server": "https://api.day.app", "key": "eHhDemoKeyTf",
-                "encrypt_key": "0123456789abcdef", "mute": [], "session": sess}
-        st = P.allow_session(conf, None)
+                "encrypt_key": "0123456789abcdef", "mute": []}
         push_obj = {"set": True, "kind": "bark", "server": conf["server"], "encrypted": True, "token": False,
-                    "target": P.target(conf), "target_meta": P.target_meta(conf), "mute": [], "cats": cats,
-                    "session": sess, "session_status": st, "session_quota": {"used": 4, "limit": 100}}
+                    "target": P.target(conf), "target_meta": P.target_meta(conf), "mute": [], "cats": cats}
     elif ident.name == "amy":
-        sess = {"projects": ["proj-a"], "tz": "Asia/Shanghai", "cn_holidays": True,
-                "windows": [{"days": [1, 2, 3, 4, 5], "start": "00:00", "end": "09:00"},
-                            {"days": [1, 2, 3, 4, 5], "start": "18:30", "end": "24:00"},
-                            {"days": [6, 7], "start": "00:00", "end": "24:00"}]}
         conf = {"push": "ntfy", "server": "https://ntfy.sh", "topic": "labmon-demo-topic",
-                "token": "tk_demo", "mute": ["host_lease"], "session": sess}
-        st = P.allow_session(conf, None)
+                "token": "tk_demo", "mute": ["host_lease"]}
         push_obj = {"set": True, "kind": "ntfy", "server": conf["server"], "encrypted": False, "token": True,
-                    "target": P.target(conf), "target_meta": P.target_meta(conf), "mute": ["host_lease"], "cats": cats,
-                    "session": sess, "session_status": st, "session_quota": {"used": 2, "limit": 30}}
+                    "target": P.target(conf), "target_meta": P.target_meta(conf), "mute": ["host_lease"], "cats": cats}
     else:
-        st = P.allow_session(None, None)
-        push_obj = {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st}
+        push_obj = {"set": False, "mute": [], "cats": cats}
     push_obj.update(S.push_preferences(ident.name))
     me.update(commit="a1b2c3d000000000000000000000000000000000", push=push_obj)
     if ident.role != "admin" and isinstance(snap.get("fleet"), dict):

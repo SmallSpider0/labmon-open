@@ -225,8 +225,6 @@
   "tip_acc_tokens_p2": "管理员令牌默认 1 小时过期；内网可显式签发长期有效（可随时吊销）。",
   "tip_acc_push_def": "Bark 填设备 Key，ntfy 填已订阅的随机主题名。",
   "tip_acc_push_p1": "Bark 只复制域名后那一段。保存后点「测试推送」，确认手机收到了消息。",
-  "tip_acc_sess_push_def": "这里的时段只影响实验会话主动发来的提醒。",
-  "tip_acc_sess_push_p1": "可以选择下班后或周末接收，掉线和租期等系统告警不受影响。",
   "tip_acc_sessions_def": "浏览器默认 30 天内免重复登录。",
   "tip_acc_sessions_p1": "发现陌生设备或忘记退出公用电脑时，点对应行的「吊销」让该设备下线。",
   "tip_acc_cli_def": "按下方命令安装，再由本人在终端运行 labmon login。",

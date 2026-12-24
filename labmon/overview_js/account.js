@@ -1,6 +1,6 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
-const ACC = {me: null, users: null, googleEmail: null, googleEmailUser: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, sessWinOpen: false, av: null, cliOs: null, tokOpen: false, guideLang: null, guideLangCtx: null};
+const ACC = {me: null, users: null, googleEmail: null, googleEmailUser: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, av: null, cliOs: null, tokOpen: false, guideLang: null, guideLangCtx: null};
 function accClearSensitive() {
   ACC.googleEmail = null;
   ACC.googleEmailUser = null;
@@ -22,7 +22,7 @@ function accLeave(r) {
   const view = directory || r.kind === "me" || colabView ? location.hash : null;
   if (ACC.view === view) return;
   ACC.view = view; ACC.visit++;
-  ACC.show = ACC.msg = ACC.err = ACC.sess = ACC.av = null;
+  ACC.show = ACC.msg = ACC.err = ACC.av = null;
   ACC.guideLang = null; ACC.guideLangCtx = null;
   if (POP?.k.startsWith("acc-")) popClose();
   if (!directory) { delete ACC.at.users; }
@@ -33,7 +33,6 @@ function accLeave(r) {
     ACC.googleEmail = null;
     ACC.googleEmailUser = null;
     ACC.tokOpen = false;
-    ACC.sessWinOpen = false;
   }
   if (r.kind === "me" && r.tab === "push" && LIVE && ME?.account && !POP && isPushConfigured(ACC.me || ME) === false) {
     const P = (ACC.me || ME).push || {};
@@ -746,30 +745,6 @@ function accItem(x, info, owner = "") {
   return `<div class="urow sm-row"><div class="u">${icon(tok ? "lock" : "user")}<div class="t">${name}${tok ? "" : ` <span class="sm mut">${recent}</span>`}<div class="sm mut">${when}</div>${tok ? accClient(x) : ""}</div></div>
     ${btn ? `<div class="acts">${btn}</div>` : ""}</div>`;
 }
-const sessDays = () => [[1, t("member.acct_day_1")], [2, t("member.acct_day_2")], [3, t("member.acct_day_3")], [4, t("member.acct_day_4")], [5, t("member.acct_day_5")], [6, t("member.acct_day_6")], [7, t("member.acct_day_7")]];
-const sessDayKind = k => ({holiday: t("member.acct_dk_holiday"), workday_makeup: t("member.acct_dk_makeup"), weekday: t("member.acct_dk_weekday"), weekend: t("member.acct_dk_weekend")})[k] || k;
-const sessPresetLabel = k => t(`member.acct_sp_${k}_label`);
-const sessPresetDesc = k => t(`member.acct_sp_${k}_desc`);
-const SESS_PRESETS = {
-  offwork: {
-    cn_holidays: true,
-    windows: [
-      {days: [1, 2, 3, 4, 5], start: "00:00", end: "09:00"},
-      {days: [1, 2, 3, 4, 5], start: "18:30", end: "24:00"},
-      {days: [6, 7], start: "00:00", end: "24:00"},
-    ],
-  },
-  weekend: {
-    cn_holidays: true,
-    windows: [{days: [6, 7], start: "00:00", end: "24:00"}],
-  },
-  always: {
-    cn_holidays: true,
-    windows: [{days: [1, 2, 3, 4, 5, 6, 7], start: "00:00", end: "24:00"}],
-  },
-  custom: {},
-};
-const SESS_MAX_WIN = 8;
 const ME_PUSH_POLL_MS = 60000, ME_ONBOARD_POLL_MS = 30000;
 function mePushRefreshIfDue(nowMs = Date.now()) {
   if (!LIVE || !ME?.account || ACC.busy || ACC.load.me || POP) return false;
@@ -784,266 +759,9 @@ function mePushRefreshIfDue(nowMs = Date.now()) {
     accLoad("me");
     return true;
   }
-  const nw = (ACC.me || ME)?.push?.session_status?.next_window;
-  const crossed = typeof nw === "number" && Number.isFinite(nw) && nowMs / 1000 >= nw && last / 1000 < nw;
-  if (!crossed && nowMs - last < ME_PUSH_POLL_MS) return false;
+  if (nowMs - last < ME_PUSH_POLL_MS) return false;
   accLoad("me");
   return true;
-}
-const cloneWins = ws => (ws || []).map(w => ({days: [...(w.days || [])].sort((a, b) => a - b), start: String(w.start || "00:00"), end: String(w.end || "24:00")}));
-function sessNorm(raw) {
-  const s = raw && typeof raw === "object" ? raw : {};
-  return {
-    projects: Array.isArray(s.projects) ? s.projects.map(String) : [],
-    tz: s.tz || "Asia/Shanghai",
-    cn_holidays: s.cn_holidays !== false,
-    windows: cloneWins(s.windows),
-  };
-}
-const sessModeOf = p => {
-  const ps = p?.session?.projects;
-  return !Array.isArray(ps) || !ps.length ? "off" : ps.includes("*") ? "all" : "pick";
-};
-function sessEnsure(M) {
-  const norm = sessNorm((M.push || {}).session), src = JSON.stringify(norm);
-  if (ACC.sess && ACC.sess.src === src) return ACC.sess;
-  const ps = norm.projects, mode = sessModeOf({session: norm});
-  ACC.sess = {src, mode, projects: new Set(mode === "pick" ? ps : []), tz: norm.tz, cn_holidays: norm.cn_holidays, windows: cloneWins(norm.windows)};
-  return ACC.sess;
-}
-function sessPresetOf(d) {
-  if (d?.forceCustom) return "custom";
-  const sig = JSON.stringify({cn_holidays: !!d.cn_holidays, windows: cloneWins(d.windows)});
-  for (const k of ["offwork", "weekend", "always"]) {
-    const p = SESS_PRESETS[k];
-    if (sig === JSON.stringify({cn_holidays: p.cn_holidays, windows: cloneWins(p.windows)})) return k;
-  }
-  return "custom";
-}
-function sessPayload(d) {
-  const projects = d.mode === "off" ? [] : d.mode === "all" ? ["*"] : [...d.projects];
-  return {projects, tz: d.tz || "Asia/Shanghai", cn_holidays: !!d.cn_holidays, windows: cloneWins(d.windows)};
-}
-function sessValidate(d) {
-  if (d.mode === "pick" && !d.projects.size) return t("member.acct_sess_err_pick");
-  if (d.mode !== "off") {
-    if (!d.windows.length && !d.cn_holidays) return t("member.acct_sess_err_empty");
-    for (let i = 0; i < d.windows.length; i++) {
-      const w = d.windows[i];
-      if (!w.days.length) return t("member.acct_sess_err_days", {i: i + 1});
-      if (!/^\d{2}:\d{2}$/.test(w.start) || !/^\d{2}:\d{2}$/.test(w.end)) return t("member.acct_sess_err_fmt", {i: i + 1});
-      if (w.start === w.end) return t("member.acct_sess_err_same", {i: i + 1});
-    }
-  }
-  return null;
-}
-function sessAct(act, ds = {}) {
-  const M = ACC.me || ME;
-  if (!M) return;
-  const d = sessEnsure(M);
-  ACC.err = ACC.err?.k === "sess" ? null : ACC.err;
-  if (act === "mode") {
-    const prev = d.mode;
-    d.mode = ds.val || "off";
-    if (prev === "off" && d.mode !== "off" && !d.windows.length) {
-      d.cn_holidays = SESS_PRESETS.offwork.cn_holidays;
-      d.windows = cloneWins(SESS_PRESETS.offwork.windows);
-    }
-    return render(false);
-  }
-  if (act === "preset") {
-    const k = ds.val;
-    if (SESS_PRESETS[k]?.windows) {
-      d.forceCustom = false;
-      d.cn_holidays = SESS_PRESETS[k].cn_holidays;
-      d.windows = cloneWins(SESS_PRESETS[k].windows);
-      ACC.sessWinOpen = false;
-    } else if (k === "custom") {
-      d.forceCustom = true;
-      ACC.sessWinOpen = true;
-      if (!d.windows.length) d.windows = [{days: [1, 2, 3, 4, 5], start: "18:30", end: "09:00"}];
-    }
-    return render(false);
-  }
-  if (act === "day") {
-    const w = d.windows[+ds.idx], day = +ds.day;
-    if (!w || !day) return;
-    d.forceCustom = false;
-    w.days = w.days.includes(day) ? w.days.filter(x => x !== day) : [...w.days, day].sort((a, b) => a - b);
-    return render(false);
-  }
-  if (act === "add-win") {
-    if (d.windows.length >= SESS_MAX_WIN) return;
-    d.forceCustom = false;
-    d.windows.push({days: [1, 2, 3, 4, 5], start: "18:30", end: "09:00"});
-    return render(false);
-  }
-  if (act === "rm-win") {
-    d.forceCustom = false;
-    d.windows.splice(+ds.idx, 1);
-    return render(false);
-  }
-  if (act === "quick-all") {
-    if (!(M.push || {}).set) { ACC.err = {k: "sess", m: t("member.acct_sess_need_push")}; return render(false); }
-    const pk = ds.preset === "always" ? "always" : "offwork";
-    const pr = SESS_PRESETS[pk];
-    d.mode = "all";
-    d.forceCustom = false;
-    d.cn_holidays = pr.cn_holidays;
-    d.windows = cloneWins(pr.windows);
-    ACC.sessWinOpen = false;
-    return accPost("push", {session: sessPayload(d)}, "sess", "me", j => { syncMyPush(j.push); ACC.sess = null; });
-  }
-  if (act === "save") {
-    if (!(M.push || {}).set) { ACC.err = {k: "sess", m: t("member.acct_sess_need_push")}; return render(false); }
-    const err = sessValidate(d);
-    if (err) { ACC.err = {k: "sess", m: err}; return render(false); }
-    return accPost("push", {session: sessPayload(d)}, "sess", "me", j => { syncMyPush(j.push); ACC.sess = null; });
-  }
-}
-function sessWinNote(w) {
-  const allDay = w.start === "00:00" && w.end === "24:00";
-  if (allDay) return "";
-  if (w.end === "24:00" || (w.end === "00:00" && w.start !== "00:00")) return `<span class="sm mut">${esc(t("member.acct_win_midnight"))}</span>`;
-  if (w.start > w.end) return `<span class="badge b-warn">${esc(t("member.acct_win_cross", {end: w.end}))}</span>`;
-  if (w.start === w.end) return `<span class="badge b-bad">${esc(t("member.acct_win_same"))}</span>`;
-  return "";
-}
-function sessInput(el, how = "change") {
-  const M = ACC.me || ME;
-  if (!M) return;
-  const d = sessEnsure(M), ds = el.dataset || {};
-  ACC.err = ACC.err?.k === "sess" ? null : ACC.err;
-  if ("sessproj" in ds) { el.checked ? d.projects.add(ds.sessproj) : d.projects.delete(ds.sessproj); return render(false); }
-  if ("sesshol" in ds) { d.forceCustom = false; d.cn_holidays = !!el.checked; return render(false); }
-  if ("sessall" in ds) {
-    const w = d.windows[+ds.sessall];
-    if (!w) return;
-    d.forceCustom = false;
-    if (el.checked) { w.start = "00:00"; w.end = "24:00"; }
-    else { w.start = "18:30"; w.end = "09:00"; }
-    return render(false);
-  }
-  if ("sesstime" in ds) {
-    const [i, field] = ds.sesstime.split(":"), w = d.windows[+i];
-    if (!w || !["start", "end"].includes(field)) return;
-    d.forceCustom = false;
-    const prevPreset = sessPresetOf(d);
-    const raw = el.value || (field === "start" ? "00:00" : "24:00");
-    w[field] = (field === "end" && raw === "00:00" && w.start !== "00:00") ? "24:00" : raw;
-    const noteEl = el.closest?.(".sess-win")?.querySelector?.(".sess-note");
-    if (noteEl) noteEl.innerHTML = sessWinNote(w);
-    if (how === "change") {
-      // 同模式防护：时间输入完成若导致内置预设切换为自定义，先失焦避免 selecting() 阻断 render(false)
-      if (sessPresetOf(d) !== prevPreset && document.activeElement === el) el.blur?.();
-      return render(false);
-    }
-    return;
-  }
-}
-function sessionStatusText(st, d) {
-  const code = st?.code || "";
-  if (code === "no_push") return t("member.acct_sess_st_no_push");
-  if (code === "muted") return t("member.acct_sess_st_muted", {cat: pushCatLabel("session_action")});
-  if (code === "disabled") return t("member.acct_sess_st_disabled");
-  if (code === "project_not_allowed") return t("member.acct_sess_st_proj_denied");
-  if (code === "ok") return t(st?.day_kind === "holiday" ? "member.acct_sess_st_holiday" : "member.acct_sess_st_ok");
-  if (code === "outside_window") {
-    if (d && !d.windows?.length && !d.cn_holidays) return t("member.acct_sess_st_no_windows");
-    const hasNum = typeof st?.next_window === "number" && Number.isFinite(st.next_window);
-    const next = langResolved() === "en"
-      ? (hasNum ? tsNear(st.next_window) : (st?.next_window_text || ""))
-      : (st?.next_window_text || (hasNum ? tsNear(st.next_window) : ""));
-    return next ? t("member.acct_sess_st_outside_next", {next}) : t("member.acct_sess_st_outside");
-  }
-  return st?.reason || t("member.acct_sess_default_off");
-}
-function sessionHolidayWarn(hs, d) {
-  if (!d?.cn_holidays || !hs) return "";
-  if (hs.warning_code === "expired") {
-    return t("member.acct_sess_hol_expired", {year: hs.year || new Date().getFullYear()});
-  }
-  if (hs.warning_code === "read_failed") {
-    if (langResolved() === "zh-CN" && hs.warning) return String(hs.warning);
-    const base = t("member.acct_sess_hol_read_failed");
-    return hs.warning ? `${base} (${hs.warning})` : base;
-  }
-  return hs.warning ? String(hs.warning) : "";
-}
-function sessionPushSec(M) {
-  const P = M.push || {};
-  if (!P.set) {
-    return dSec(t("member.acct_sess_title"), `<p class="sm mut">${esc(t("member.acct_sess_unset"))}</p>${accLine("sess")}`, helpTip("acc_sess_push"));
-  }
-  const st = P.session_status || {}, hs = st.holiday_status || {};
-  const d = sessEnsure(M), preset = sessPresetOf(d), dis = ACC.busy ? "disabled" : "";
-  const candProjs = [...new Set([...(M.admin ? (D.projects || []).map(p => p.id) : (M.own || [])), ...d.projects])];
-  const dirty = JSON.stringify(sessPayload(d)) !== d.src;
-  const q = P.session_quota || {};
-  const qLimit = Number.isFinite(Number(q.limit)) && Number(q.limit) > 0 ? Number(q.limit) : (M.admin ? 100 : 30);
-  const qUsed = Number.isFinite(Number(q.used)) && Number(q.used) >= 0 ? Number(q.used) : 0;
-  const qCls = qUsed >= qLimit ? "b-bad" : qUsed >= Math.ceil(qLimit * 0.8) ? "b-warn" : "b-mute";
-  const statusBar = `<div class="sess-bar"><span class="badge ${st.allowed ? "b-ok" : st.code === "muted" ? "b-warn" : "b-mute"}">${esc(t(st.allowed ? "member.acct_sess_allowed" : "member.acct_sess_blocked"))}</span>
-        <span>${esc(sessionStatusText(st, d))}</span>
-        ${st.day_kind ? `<span class="badge b-mute">${esc(sessDayKind(st.day_kind))}</span>` : ""}
-        <span class="badge ${qCls}">${esc(t("member.acct_sess_quota", {used: qUsed, limit: qLimit}))}</span></div>`;
-  const holWarnText = sessionHolidayWarn(hs, d);
-  const holWarn = holWarnText ? `<div class="sess-warn">${esc(holWarnText)}</div>` : "";
-  const modeBtns = [["off", t("member.acct_sess_mode_off")], ["all", t("member.acct_sess_mode_all")], ["pick", t("member.acct_sess_mode_pick")]].map(([k, label]) =>
-    `<button type="button" role="radio" aria-checked="${d.mode === k}" class="${d.mode === k ? "on" : ""}" data-sess="mode" data-val="${k}" ${dis}>${esc(label)}</button>`).join("");
-  const projPick = d.mode === "pick" ? `<div class="rg-tos sess-projs">${candProjs.length ? candProjs.map(pid =>
-    `<label class="rg-to"><input type="checkbox" data-sessproj="${esc(pid)}"${d.projects.has(pid) ? " checked" : ""} ${dis}><span><b>${esc(pid)}</b>${D.projects?.find(p => p.id === pid)?.title ? ` <span class="sm mut">${esc(D.projects.find(p => p.id === pid).title)}</span>` : ""}</span></label>`).join("")
-    : `<div class="sm mut">${esc(t("member.acct_sess_no_projs"))}</div>`}</div>` : "";
-  const presetBtns = ["offwork", "weekend", "always", "custom"].map(k =>
-    `<button type="button" role="radio" aria-checked="${preset === k}" class="${preset === k ? "on" : ""}" data-sess="preset" data-val="${k}" ${dis}>${esc(sessPresetLabel(k))}</button>`).join("");
-  const winRows = d.windows.map((w, i) => {
-    const allDay = w.start === "00:00" && w.end === "24:00";
-    const daysHtml = sessDays().map(([n, lb]) =>
-      `<button type="button" class="sess-day${w.days.includes(n) ? " on" : ""}" aria-pressed="${w.days.includes(n)}" data-sess="day" data-idx="${i}" data-day="${n}" ${dis}>${esc(lb)}</button>`).join("");
-    return `<div class="sess-win">
-      <div class="sess-days" role="group" aria-label="${esc(t("member.acct_sess_day_aria", {i: i + 1}))}">${daysHtml}</div>
-      <div class="sess-times">
-        <label class="sess-all sm"><input type="checkbox" data-sessall="${i}"${allDay ? " checked" : ""} ${dis}> ${esc(t("member.acct_sess_all_day"))}</label>
-        ${allDay ? `<span class="sm mut">00:00 – 24:00</span>`
-          : `<input type="time" class="ain sess-tin" aria-label="${esc(t("member.acct_sess_start_aria", {i: i + 1}))}" data-sesstime="${i}:start" value="${esc(w.start)}" ${dis}><span class="sm mut">${esc(t("member.acct_sess_to"))}</span><input type="time" class="ain sess-tin" aria-label="${esc(t("member.acct_sess_end_aria", {i: i + 1}))}" data-sesstime="${i}:end" value="${esc(w.end === "24:00" ? "00:00" : w.end)}" ${dis}>`}
-        <span class="sess-note">${sessWinNote(w)}</span>
-        <span class="sp"></span>
-        <button type="button" class="btn mini-btn" data-sess="rm-win" data-idx="${i}" ${dis}>${esc(t("member.acct_delete"))}</button>
-      </div></div>`;
-  }).join("");
-  const yearsNote = hs.years?.length ? t("member.acct_sess_years_known", {years: hs.years.join(t("member.acct_sep_enum"))}) : t("member.acct_sess_years_def");
-  const winsDetail = `<div class="field"><span>${esc(t("member.acct_sess_custom_hd", {max: SESS_MAX_WIN, tz: d.tz}))}</span>
-        <div class="sess-wins">${winRows || `<div class="sm mut">${esc(t("member.acct_sess_custom_empty"))}</div>`}</div>
-        <div class="row wrap" style="gap:8px;align-items:center;margin-top:4px">
-          <button type="button" class="btn mini-btn" data-sess="add-win" ${d.windows.length >= SESS_MAX_WIN || ACC.busy ? "disabled" : ""}>${esc(t("member.acct_sess_add_win"))}</button>
-          <span class="sm mut">${esc(t("member.acct_sess_win_cnt", {n: d.windows.length, max: SESS_MAX_WIN}))}</span>
-        </div></div>
-      <label class="rg-to sess-hol"><input type="checkbox" data-sesshol${d.cn_holidays ? " checked" : ""} ${dis}><span><b>${esc(t("member.acct_sess_hol_title"))}</b><div class="sm mut">${esc(t("member.acct_sess_hol_desc", {years: yearsNote}))}</div></span></label>`;
-  const winFoldOpen = preset === "custom" || !!ACC.sessWinOpen || ACC.err?.k === "sess";
-  const winSection = preset === "custom"
-    ? winsDetail
-    : `<details class="dfold sess-fold" data-sessfold${winFoldOpen ? " open" : ""}>
-        <summary><span class="sm">${esc(t("member.acct_sess_fold_sum"))}</span><span class="sm mut">${esc(t("member.acct_sess_fold_meta", {n: d.windows.length, tz: d.tz}))}</span></summary>
-        <div class="sess-fold-body">${winsDetail}</div>
-      </details>`;
-  const schedArea = d.mode === "off" ? "" : `<div class="sess-block">
-      <div class="field"><span>${esc(t("member.acct_sess_preset_lbl"))}</span><div class="seg form-seg sess-seg" role="radiogroup" aria-label="${esc(t("member.acct_sess_preset_lbl"))}">${presetBtns}</div>
-        <div class="sm mut sess-preset-sum">${esc(sessPresetDesc(preset))}${preset !== "custom" ? esc(t("member.acct_sess_preset_tz", {tz: d.tz})) : ""}</div></div>
-      ${winSection}
-    </div>`;
-  const saveDis = !P.set || ACC.busy ? "disabled" : "";
-  return dSec(t("member.acct_sess_title"), `${statusBar}${holWarn}
-    <div class="aform sess-form">
-      <div class="field"><span>${esc(t("member.acct_sess_projs_lbl"))}</span><div class="seg form-seg" role="radiogroup" aria-label="${esc(t("member.acct_sess_projs_lbl"))}">${modeBtns}</div>
-        <div class="sm mut">${esc(t("member.acct_sess_projs_desc", {limit: M.admin ? "100" : "30"}))}</div>
-        ${projPick}</div>
-      ${schedArea}
-      <div class="row wrap" style="gap:8px;align-items:center">
-        <button type="button" class="btn pri" data-sess="save" ${saveDis}>${esc(t(ACC.busy ? "member.acct_saving" : "member.acct_sess_save"))}</button>
-        ${dirty ? `<span class="sm mut">${esc(t("member.acct_sess_dirty"))}</span>` : ""}
-        <span class="sm mut">${esc(t("member.acct_sess_foot"))}</span>
-      </div>
-    </div>${accLine("sess")}`, helpTip("acc_sess_push"));
 }
 const PUSH_DEF_SERVERS = {bark: "https://api.day.app", ntfy: "https://ntfy.sh"};
 function pushDraft(kind = POP?.kind || "bark") {
@@ -1137,15 +855,8 @@ function pushSec(M) {
     <div class="rg-tos">${cats.map(c =>
       `<label class="rg-to"><input type="checkbox" data-pushcat="${esc(c.id)}"${!mutedSet.has(c.id) ? " checked" : ""} ${ACC.busy ? "disabled" : ""}><span><b>${esc(c.label)}</b><div class="sm mut">${esc(c.desc)}</div></span></label>`).join("")}</div>
   </div>` : `<div class="sm mut" style="margin-top:6px">${esc(t("member.acct_push_cats_unset"))}</div>`;
-  const sessOffNudge = P.set && sessModeOf(P) === "off"
-    ? `<div class="sess-nudge${ACC.msg?.k === "push" ? " hi" : ""}" role="status">
-        <div class="sess-nudge-txt"><b>${esc(t("member.acct_push_nudge_title"))}</b><span class="sm mut">${esc(t("member.acct_push_nudge_desc"))}</span></div>
-        <div class="row wrap sess-nudge-acts">
-          <button type="button" class="btn pri mini-btn" data-sess="quick-all" data-preset="offwork" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_push_nudge_offwork"))}</button>
-          <button type="button" class="btn mini-btn" data-sess="quick-all" data-preset="always" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_push_nudge_always"))}</button>
-        </div></div>` : "";
   return dSec(t("member.acct_push_title"), `<div class="row wrap account-push"><span class="account-target">${P.set ? esc(pushTargetText(P)) : esc(t("member.acct_push_unset"))}</span>
-    ${edit}${P.set ? b("pushtest", t("member.acct_push_test")) : ""}${rm}</div>${catCard}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}${sessOffNudge}`, helpTip("acc_push"));
+    ${edit}${P.set ? b("pushtest", t("member.acct_push_test")) : ""}${rm}</div>${catCard}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}`, helpTip("acc_push"));
 }
 function recentPushSec(M) {
   const f = {cat: "notify", to: M.name};
@@ -2756,7 +2467,7 @@ function mePage(tab, r = null) {
       <div class="sm mut acc-can">${esc(meCan(M, info))}</div>${sumParts.length ? `<div class="sm mut acc-summary">${esc(sumParts.join(" · "))}</div>` : ""}</div>
       ${M.account ? `<div class="acc-hd-actions">${accMenu}<button class="btn" data-acc="out">${icon("power")}${esc(t("member.acct_me_logout"))}</button></div>` : ""}</div>${avPrev}${accLine("av")}${accLine("pw")}${accLine("top")}${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}</section>`;
   if (!M.account) return head + clientSec(M) + `<div class="card"><div class="empty">${esc(t("member.acct_me_token_ro"))}</div></div>`;
-  if (tab === "push") return head + pushSec(M) + sessionPushSec(M) + recentPushSec(M);
+  if (tab === "push") return head + pushSec(M) + recentPushSec(M);
   if (tab === "security") {
     const ss = M.sessions || [], tk = M.tokens || [];
     const sess = dSec(t("member.acct_me_sess_title"), (ss.length ? `<div class="ulist">${ss.map(x => accItem(x, info)).join("")}</div>`

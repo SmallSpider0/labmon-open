@@ -1138,9 +1138,6 @@ export interface MeResp extends MeLangResp {
     token?: boolean;
     mute?: readonly string[];
     cats?: readonly {id: string; label: string; desc: string; configurable?: boolean; admin?: boolean}[];
-    session?: Record<string, unknown>;
-    session_status?: Record<string, unknown>;
-    session_quota?: Record<string, unknown>;
     error?: string;
   };
 }

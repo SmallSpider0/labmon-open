@@ -526,9 +526,9 @@ class SkillRewriteConsistencyTest(SmallTest):
             "From <who>", "Personal · Shared", "Timed return", "Metered", "Local disk", "Temp disk", "Agent link", "Push link",
             "Windows", "Mac MPS", "CPU only", "GPU idle keepalive", "Session/connection keepalive",
             "gpus=0",
-            "Exempt only during initial onboarding before `monitor.toml` is created and registered",
         ):
             self.assertIn(token, skill, f"SKILL.md 缺少关键内容：{token}")
+        self.assertNotIn("labmon notify send", skill)
         for token in (
             "My account → Account & setup", "Get-Command labmon", "$LABMON_PUBLIC/{datasets,weights,envs}",
             "ask_question", "AskUserQuestion", "request_user_input", "recommended option first", "plain-terminal Gemini CLI",

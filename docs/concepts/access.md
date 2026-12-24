@@ -12,7 +12,7 @@
 ### 51. 账号与组内人员绑定、主机使用人与人员名册
 
 - **唯一实现（全量）**：`users.resolve_accounts` / `effective_members` / `person_account` / `person_of` / `people_of` / `_check_bind` / `free_people` / `add` / `residual_references` / `bind_person` / `removing_person` / `remove`；`fleet.host_holder` / `legacy_person` / `account_person` / `project_people` / `share_key` / `pool_person_weights` / `registered_people`、`fleetboot.roster_name` / `set_person`；页面 `personCard` / `directoryDrawer`（overview_js/fleetops.js）
-- **口径**：**账号与组内人员绑定、主机使用人与人员名册**：账号与组内人员仅认账号库显式 `fleet_person` 绑定（不按同名猜），人员反查经 `person_account` 按 `casefold()` 匹配，冲突时不选。账号名单经 `resolve_accounts` 统一解析，等待队列由 `users._filter_queue_member` 区分账号和人员。`users.add` 与 `users.remove` 经 `_edit_account_resources` 依次锁主机配置、项目登记、账号。建号前由 `users.residual_references` 只读核查主机、共有池、项目（含归档）、存储域成员目录及 Colab 池显式引用。删号清理个人主机、授权、权重、项目归属及本进程的会话推送预占。主机与池共用 `config._table_path` / `_blocks` 定位表头，`_remove_account_refs` / `_check_removed` 清除并复核指定账号。人员名册与历史用量按登记人员统计，无主兜底走 `fleet.legacy_person`。
+- **口径**：**账号与组内人员绑定、主机使用人与人员名册**：账号与组内人员仅认账号库显式 `fleet_person` 绑定（不按同名猜），人员反查经 `person_account` 按 `casefold()` 匹配，冲突时不选。账号名单经 `resolve_accounts` 统一解析，等待队列由 `users._filter_queue_member` 区分账号和人员。`users.add` 与 `users.remove` 经 `_edit_account_resources` 依次锁主机配置、项目登记、账号。建号前由 `users.residual_references` 只读核查主机、共有池、项目（含归档）、存储域成员目录及 Colab 池显式引用。删号清理个人主机、授权、权重及项目归属。主机与池共用 `config._table_path` / `_blocks` 定位表头，`_remove_account_refs` / `_check_removed` 清除并复核指定账号。人员名册与历史用量按登记人员统计，无主兜底走 `fleet.legacy_person`。
 
 <a id="c70"></a>
 ### 70. 人员缩写、自定义头像与账号转人员名
@@ -54,7 +54,7 @@
 ### 150. 个人推送配置与发送及未配推送/未连 CLI 引导判定
 
 - **唯一实现（全量）**：`service.set_user_push` / `user_push` / `push_view` / `user_push_test` / `notify`（复用 `push.py`）；`isPushConfigured` / `activeCliTokens` / `hasActiveCliToken`（common.js）
-- **口径**：**个人推送配置与发送**：各账号独立配置 `notify.d/<账号>.toml`，页面仅显示打码目标，发送与防 SSRF 复用 `push.py`。`push.preferences` 校验例行回执与免打扰，`dnd_active` 复用 `_day_segments`，按北京时间每日判定，独立于会话节假日规则。字段见[推送接口](../api.md)。未配推送强引导复用 `common.js` 的 `isPushConfigured` / `pushRecommendBanner` / `pushRecommendDismissed` / `dismissPushRecommend`（支持 `ttlMs` 限时暂隐）：覆盖总览主页「新手上手清单」（`homeChecklistCard`，未配推送仅 24 小时暂隐）、侧边栏与移动端「更多」常驻红点（`navModel`）、Colab 共享池池主与本人项目页顶部轻引导条（`projectPushBanner`）。
+- **口径**：**个人推送配置与发送**：各账号独立配置 `notify.d/<账号>.toml`，页面仅显示打码目标，发送与防 SSRF 复用 `push.py`。`push.preferences` 校验例行回执与免打扰，`dnd_active` 按北京时间判定每日免打扰时段，支持跨午夜。字段见[推送接口](../api.md)。未配推送强引导复用 `common.js` 的 `isPushConfigured` / `pushRecommendBanner` / `pushRecommendDismissed` / `dismissPushRecommend`（支持 `ttlMs` 限时暂隐）：覆盖总览主页「新手上手清单」（`homeChecklistCard`，未配推送仅 24 小时暂隐）、侧边栏与移动端「更多」常驻红点（`navModel`）、Colab 共享池池主与本人项目页顶部轻引导条（`projectPushBanner`）。
 
 <a id="c151"></a>
 ### 151. 客户端分发、自动更新、旧版清理与 skill 同步/漂移体检

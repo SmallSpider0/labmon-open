@@ -10,7 +10,6 @@ import contextlib
 import io
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -24,7 +23,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import ROOT  # noqa: E402,F401
 from tests import _repo_scan  # noqa: E402
-from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
+from tests.sizes import LargeTest, MediumTest  # noqa: E402
 
 from labmon import push as P  # noqa: E402
 from labmon import service as S  # noqa: E402
@@ -313,7 +312,6 @@ class NotifyTest(NotifyBase, MediumTest):
         alt = self.d / "alt_cfg"
         with mock.patch.dict(os.environ, {"LABMON_NOTIFY_DIR": str(alt)}):
             self.assertEqual(S.user_push_file("Boss"), alt / "notify.d" / "boss.toml")
-            self.assertEqual(S.cn_holidays_file(), alt / "cn_holidays.toml")
 
     def test_no_notify_env_sends_nothing(self):
         # LABMON_NO_NOTIFY 一并管推送：弹窗、推送都不发
@@ -382,13 +380,13 @@ class EncryptedNotifyTest(NotifyBase, LargeTest):
         self.assertEqual(self.popups, ["a 掉线"])
         self.assertEqual(len(self.reqs), 1)
         conf = P.parse({"push": "bark", "bark": {"key": "K"}})
-        with self.assertRaises(ValueError):                              # 推送的汇合处同样不发空的（看门狗、会话推送也走它）
+        with self.assertRaises(ValueError):                              # 推送的汇合处同样不发空的（看门狗也走它）
             P.one(conf, " \t")
         self.assertEqual(len(self.reqs), 1)
 
     def test_long_message_cut_to_fit_apns(self):
         # 太长的截短并注明“详见看板”：加密后连同 bark-server 的外层仍在 APNs 4096 字节以内（#702）；
-        # 标题取会话推送允许的最长 80 字，正文全是汉字和换行（JSON 里最占地方）
+        # 标题取 80 字，正文全是汉字和换行（JSON 里最占地方）
         long = ("共享盘净增很多，大头在运行目录\n" * 400).strip()
         title = "标" * 80
         for enc in (ENC_KEY, None):
@@ -601,8 +599,8 @@ class PersonalNotifyTest(NotifyBase, MediumTest):
         v_user = S.push_view("amy", admin=False)
         v_admin = S.push_view("amy", admin=True)
         self.assertEqual(v_user["mute"], ["host_lease"])
-        self.assertEqual([c["id"] for c in v_user["cats"]], ["project_alert", "host_lease", "session_action"])
-        self.assertEqual([c["id"] for c in v_admin["cats"]], ["project_alert", "host_lease", "session_action", "fleet_ops", "service"])
+        self.assertEqual([c["id"] for c in v_user["cats"]], ["project_alert", "host_lease"])
+        self.assertEqual([c["id"] for c in v_admin["cats"]], ["project_alert", "host_lease", "fleet_ops", "service"])
         self.assertNotIn("secret-topic-99", str(v_user))
         self.assertNotIn("tk-secret-1", str(v_user))
 
@@ -630,33 +628,29 @@ class PersonalNotifyTest(NotifyBase, MediumTest):
 
     def test_same_channel_key_swap_keeps_secret_server_mute_and_clear_secret(self):
         from labmon import users as U
-        # 宿主机上管理员配置了自建 Bark server + 加密密钥 + mute + session
+        # 宿主机上管理员配置了自建 Bark server + 加密密钥 + mute
         custom_srv = "https://bark.lab.example/sub"
-        sess = {"projects": ["p1"], "tz": "Asia/Shanghai", "cn_holidays": True,
-                "windows": [{"days": [1, 2, 3, 4, 5], "start": "18:30", "end": "09:00"}]}
         f = S.user_push_file("boss")
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(P.dump({
             "push": "bark", "server": custom_srv, "key": "OLDKEY111", "encrypt_key": ENC_KEY,
-            "mute": ["service"], "session": sess,
+            "mute": ["service"],
         }), encoding="utf-8")
         with mock.patch.object(U, "admins", return_value=["boss"]):
-            # 1. 同渠道换新 key、留空加密密钥且不传 server/mute/session：全部保留不清空
+            # 1. 同渠道换新 key、留空加密密钥且不传 server/mute：全部保留不清空
             S.set_user_push("boss", {"push": "bark", "keep_credentials": True, "bark": {"key": "NEWKEY222"}})
             cur = S.user_push("boss")
             self.assertEqual(cur["key"], "NEWKEY222")
             self.assertEqual(cur["encrypt_key"], ENC_KEY)
             self.assertEqual(cur["server"], custom_srv)
             self.assertEqual(cur["mute"], ["service"])
-            self.assertEqual(cur["session"], sess)
-            # 2. 勾选 clear_secret=True 单独清除加密密钥，保留 key、自建 server、mute、session
+            # 2. 勾选 clear_secret=True 单独清除加密密钥，保留 key、自建 server、mute
             S.set_user_push("boss", {"push": "bark", "keep_credentials": True, "clear_secret": True, "bark": {}})
             cur2 = S.user_push("boss")
             self.assertEqual(cur2["key"], "NEWKEY222")
             self.assertIsNone(cur2.get("encrypt_key"))
             self.assertEqual(cur2["server"], custom_srv)
             self.assertEqual(cur2["mute"], ["service"])
-            self.assertEqual(cur2["session"], sess)
             v = S.push_view("boss", admin=True)
             self.assertFalse(v["encrypted"])
             self.assertEqual(v["server"], custom_srv)
@@ -705,22 +699,23 @@ class PersonalNotifyTest(NotifyBase, MediumTest):
                                          "bark": {"key": "https://api.day.app/WrongServerKey/hello"}})
             self.assertIn(custom_srv, str(cm.exception))
 
-    def test_push_view_session_quota_matches_records_and_include_flag(self):
-        from labmon import records as RC
-        t0 = _cn_ts(2026, 3, 2, 12, 0)
-        # 2 条 24h 内已发送、1 条拦截、1 条失败、1 条超过 24h 的旧发送
-        RC.commit_session_notify("p1", "amy", "amy", sent=True, suppressed=False, code="ok", text="m1", now=t0 - 3600)
-        RC.commit_session_notify("p2", "amy", "amy", sent=True, suppressed=False, code="ok", text="m2", now=t0 - 600)
-        RC.commit_session_notify("p1", "amy", "amy", sent=False, suppressed=True, code="outside_window", text="m3", now=t0 - 300)
-        RC.commit_session_notify("p1", "amy", "amy", sent=False, suppressed=False, code="send_failed", text="m4", now=t0 - 120)
-        RC.commit_session_notify("p1", "amy", "amy", sent=True, suppressed=False, code="ok", text="old", now=t0 - 90000)
-        v_user = S.push_view("amy", admin=False, now=t0)
-        self.assertEqual(v_user["session_quota"], {"used": 2, "limit": RC.NOTIFY_DAY_USER})
-        self.assertEqual(v_user["session_quota"], RC.session_notify_usage("amy", admin=False, now=t0))
-        v_adm = S.push_view("boss", admin=True, now=t0)
-        self.assertEqual(v_adm["session_quota"], {"used": 0, "limit": RC.NOTIFY_DAY_ADMIN})
-        v_noq = S.push_view("amy", admin=False, now=t0, include_quota=False)
-        self.assertNotIn("session_quota", v_noq)
+    def test_legacy_push_file_ignores_retired_settings(self):
+        path = S.user_push_file("amy")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for mute in ([], ["host_lease"]):
+            old = json.dumps(["session_action", *mute])
+            path.write_text(f'push = "ntfy"\nmute = {old}\ninclude_info = true\n'
+                            '[ntfy]\ntopic = "demo"\n[session]\nprojects = ["*"]\n')
+            view = S.push_view("amy")
+            self.assertTrue(view["set"])
+            self.assertTrue(view["include_info"])
+            self.assertEqual(view["mute"], mute)
+            self.assertFalse({"session", "session_status", "session_quota", "holidays"} & view.keys())
+            S.set_user_push("amy", {"dnd_enabled": True})
+            self.assertNotIn("session", path.read_text())
+            self.assertEqual(S.user_push("amy")["topic"], "demo")
+        with self.assertRaises(ConfigError):
+            S.set_user_push("amy", {"mute": ["session_action"]})
 
     def test_notify_filters_by_category_and_test_push_bypasses(self):
         from labmon import users as U
@@ -743,7 +738,7 @@ class PersonalNotifyTest(NotifyBase, MediumTest):
         self.assertEqual(json.loads(self.reqs[0][0].data)["message"], "srv-a 租期剩 6 小时")
         # 即使把全部类别都静音，测试推送 POST /api/push/test 依然正常发出
         self.reqs.clear()
-        S.set_user_push("amy", {"mute": ["project_alert", "host_lease", "session_action", "fleet_ops", "service"]})
+        S.set_user_push("amy", {"mute": ["project_alert", "host_lease", "fleet_ops", "service"]})
         out = S.user_push_test("amy")
         self.assertIn("已推到", out)
         self.assertEqual(len(self.reqs), 1)
@@ -876,417 +871,6 @@ class NotifyTestCommand(NotifyBase, LargeTest):
 def _cn_ts(year: int, month: int, day: int, hour: int, minute: int = 0) -> float:
     from datetime import datetime, timedelta, timezone
     return datetime(year, month, day, hour, minute, tzinfo=timezone(timedelta(hours=8))).timestamp()
-
-
-class SessionPushRuleTest(NotifyBase, SmallTest):
-    """Issue #370：实验会话主动推送规则解析、跨午夜、中国节假日/调休/跨年退化与局部保密钥更新。"""
-
-    def test_session_parse_dump_roundtrip_and_validation(self):
-        # 旧配置无 [session] 时 dump 不输出 [session]，不污染 notify.toml
-        plain = P.parse({"push": "ntfy", "ntfy": {"topic": "t1"}})
-        self.assertNotIn("session", plain)
-        self.assertNotIn("[session]", P.dump(plain))
-        # 完整 [session] 序列化并回读往返一致
-        sess = {
-            "projects": ["proj-a", "proj-b", "proj-a"],
-            "tz": "Asia/Shanghai",
-            "cn_holidays": True,
-            "windows": [
-                {"days": [5, 1, 2, 3, 4, 1], "start": "18:30", "end": "09:00"},
-                {"days": [7, 6], "start": "00:00", "end": "24:00"},
-            ],
-        }
-        parsed = P.parse({"push": "bark", "bark": {"key": "DEVK"}, "session": sess})
-        self.assertEqual(parsed["session"]["projects"], ["proj-a", "proj-b"])
-        self.assertEqual(parsed["session"]["windows"][0]["days"], [1, 2, 3, 4, 5])
-        dumped = P.dump(parsed)
-        self.assertIn("[session]", dumped)
-        self.assertIn("[[session.windows]]", dumped)
-        import tomllib
-        reloaded = P.parse(tomllib.loads(dumped))
-        self.assertEqual(reloaded["session"], parsed["session"])
-        # projects 含 "*" 归一化为 ["*"]
-        star = P.parse_session({"projects": ["proj-a", "*"]})
-        self.assertEqual(star["projects"], ["*"])
-        # 非法配置全部拒绝
-        bad_cases = [
-            "not-a-dict",
-            {"unknown_key": 1},
-            {"projects": "proj-a"},
-            {"projects": [""]},
-            {"tz": "Invalid/NoSuchZone"},
-            {"cn_holidays": "yes"},
-            {"windows": [{"days": [1], "start": "09:00", "end": "10:00"}] * 9},
-            {"windows": [{"days": [], "start": "09:00", "end": "10:00"}]},
-            {"windows": [{"days": [True], "start": "09:00", "end": "10:00"}]},
-            {"windows": [{"days": [8], "start": "09:00", "end": "10:00"}]},
-            {"windows": [{"days": [1], "start": "24:00", "end": "24:00"}]},
-            {"windows": [{"days": [1], "start": "09:00", "end": "09:00"}]},
-            {"windows": [{"days": [1], "start": "25:00", "end": "10:00"}]},
-        ]
-        for bad in bad_cases:
-            with self.subTest(bad=bad), self.assertRaises(P.ConfError):
-                P.parse_session(bad)
-
-    def test_allow_session_overnight_holidays_makeup_and_expiry(self):
-        base_conf = {"push": "ntfy", "server": "https://ntfy.sh", "topic": "t1", "mute": []}
-        # 1. 未配置通道 / 默认关闭 / 静音 / 项目白名单
-        self.assertEqual(P.allow_session(None, "proj-a", now=_cn_ts(2026, 3, 2, 20, 0))["code"], "no_push")
-        self.assertEqual(P.allow_session(base_conf, "proj-a", now=_cn_ts(2026, 3, 2, 20, 0))["code"], "disabled")
-        conf = {
-            **base_conf,
-            "session": {
-                "projects": ["proj-a"],
-                "tz": "Asia/Shanghai",
-                "cn_holidays": True,
-                "windows": [
-                    {"days": [1, 2, 3, 4, 5], "start": "18:30", "end": "09:00"},
-                    {"days": [6, 7], "start": "00:00", "end": "24:00"},
-                ],
-            },
-        }
-        self.assertEqual(P.allow_session({**conf, "mute": ["session_action"]}, "proj-a", now=_cn_ts(2026, 3, 2, 20, 0))["code"], "muted")
-        self.assertEqual(P.allow_session(conf, "proj-b", now=_cn_ts(2026, 3, 2, 20, 0))["code"], "project_not_allowed")
-
-        # 2. 普通工作日白天拦截并给出下次窗口，晚间放行
-        r_day = P.allow_session(conf, "proj-a", now=_cn_ts(2026, 3, 2, 14, 0))     # 周一 14:00
-        self.assertFalse(r_day["allowed"])
-        self.assertEqual(r_day["code"], "outside_window")
-        self.assertEqual(r_day["next_window_text"], "今日 18:30")
-        self.assertTrue(P.allow_session(conf, "proj-a", now=_cn_ts(2026, 3, 2, 19, 0))["allowed"])
-
-        # 3. 跨午夜按前一天日类型：2026-02-14（周六）是春节调休补班日，前一天 2026-02-13（周五）是普通工作日
-        # 周六凌晨 02:00 按前一天周五命中跨午夜尾部 -> 允许
-        r_sat_am = P.allow_session(conf, "proj-a", now=_cn_ts(2026, 2, 14, 2, 0))
-        self.assertTrue(r_sat_am["allowed"])
-        self.assertEqual(r_sat_am["day_kind"], "workday_makeup")
-        # 周六白天 10:00 是调休补班日，按工作日计，不命中周末窗口 -> 拦截且下次窗口今日 18:30
-        r_sat_day = P.allow_session(conf, "proj-a", now=_cn_ts(2026, 2, 14, 10, 0))
-        self.assertFalse(r_sat_day["allowed"])
-        self.assertEqual(r_sat_day["next_window_text"], "今日 18:30")
-        # 周六晚间 19:00 调休补班日按工作日命中 18:30–09:00 -> 允许
-        self.assertTrue(P.allow_session(conf, "proj-a", now=_cn_ts(2026, 2, 14, 19, 0))["allowed"])
-
-        # 4. 中国法定节假日全天允许：2026-10-01（周四国庆节）白天 14:00 -> 允许；关闭 cn_holidays 后拦截
-        r_hol = P.allow_session(conf, "proj-a", now=_cn_ts(2026, 10, 1, 14, 0))
-        self.assertTrue(r_hol["allowed"])
-        self.assertEqual(r_hol["day_kind"], "holiday")
-        conf_no_hol = {**conf, "session": {**conf["session"], "cn_holidays": False}}
-        self.assertFalse(P.allow_session(conf_no_hol, "proj-a", now=_cn_ts(2026, 10, 1, 14, 0))["allowed"])
-
-        # 5. 前一天是节假日（2026-05-05 周二劳动节）时，次日 2026-05-06（周三）02:00 不触发仅工作日的跨午夜尾部
-        conf_wd_only = {**conf, "session": {**conf["session"], "windows": [{"days": [1, 2, 3, 4, 5], "start": "22:00", "end": "06:00"}]}}
-        self.assertFalse(P.allow_session(conf_wd_only, "proj-a", now=_cn_ts(2026, 5, 6, 2, 0))["allowed"])
-
-        self._assert_holiday_expiry_and_override(conf)
-
-    def _assert_holiday_expiry_and_override(self, conf):
-        # 5b. 2027 年国务院放假表校验（国办发明电〔2026〕10号）：春节含 2/13、1/31 补班、端午仅 6/9、中秋仅 9/15
-        conf_hol_only = {**conf, "session": {**conf["session"], "windows": []}}
-        self.assertTrue(P.allow_session(conf_hol_only, "proj-a", now=_cn_ts(2027, 2, 13, 12, 0))["allowed"])
-        self.assertTrue(P.allow_session(conf_hol_only, "proj-a", now=_cn_ts(2027, 6, 9, 12, 0))["allowed"])
-        self.assertFalse(P.allow_session(conf_hol_only, "proj-a", now=_cn_ts(2027, 6, 10, 12, 0))["allowed"])
-        self.assertTrue(P.allow_session(conf_hol_only, "proj-a", now=_cn_ts(2027, 9, 15, 12, 0))["allowed"])
-        self.assertFalse(P.allow_session(conf_hol_only, "proj-a", now=_cn_ts(2027, 9, 16, 12, 0))["allowed"])
-        r_2027_makeup = P.allow_session(conf, "proj-a", now=_cn_ts(2027, 1, 31, 14, 0))
-        self.assertFalse(r_2027_makeup["allowed"])
-        self.assertEqual(r_2027_makeup["day_kind"], "workday_makeup")
-
-        # 6. 跨年超期（2028 年无覆写）：平滑退化为普通星期，并带 expired warning
-        r_exp = P.allow_session(conf, "proj-a", now=_cn_ts(2028, 10, 1, 14, 0))    # 2028-10-01 是周日
-        self.assertTrue(r_exp["allowed"])                                         # 退化为周日命中周末窗口
-        self.assertEqual(r_exp["day_kind"], "weekend")
-        self.assertTrue(r_exp["holiday_status"]["expired"])
-        self.assertIn("2028", r_exp["holiday_status"]["warning"])
-
-        # 7. 本地 cn_holidays.toml 覆写 2028 年（把 2028-10-01 设为调休补班，把 2028-03-01 周三设为节假日）
-        ov = self.d / "cn_holidays.toml"
-        ov.write_text('[2028]\nholidays = ["2028-03-01..2028-03-02"]\nworkdays = ["2028-10-01"]\n')
-        r_ov_hol = P.allow_session(conf, "proj-a", now=_cn_ts(2028, 3, 1, 14, 0), holiday_file=ov)
-        self.assertTrue(r_ov_hol["allowed"])
-        self.assertEqual(r_ov_hol["day_kind"], "holiday")
-        self.assertEqual(r_ov_hol["holiday_status"]["source"], "override")
-        self.assertFalse(r_ov_hol["holiday_status"]["expired"])
-        r_ov_wd = P.allow_session(conf, "proj-a", now=_cn_ts(2028, 10, 1, 14, 0), holiday_file=ov)
-        self.assertFalse(r_ov_wd["allowed"])
-        self.assertEqual(r_ov_wd["day_kind"], "workday_makeup")
-
-        # 8. 覆写文件损坏时平滑回退内置表并带告警提示，不崩
-        ov.write_text('[bad\n')
-        r_bad = P.allow_session(conf, "proj-a", now=_cn_ts(2026, 10, 1, 14, 0), holiday_file=ov)
-        self.assertTrue(r_bad["allowed"])
-        self.assertIn("回退内置表", r_bad["holiday_status"]["warning"])
-
-    def test_set_user_push_partial_session_preserves_credentials_and_vice_versa(self):
-        # 未配通道时仅保存 session 拒绝
-        with self.assertRaises(ConfigError):
-            S.set_user_push("amy", {"session": {"projects": ["*"], "windows": [{"days": [1], "start": "00:00", "end": "24:00"}]}})
-        S.set_user_push("amy", {"push": "bark", "bark": {"key": "SECRET_KEY_1", "encrypt_key": ENC_KEY}})
-        sess = {"projects": ["proj-a"], "tz": "Asia/Shanghai", "cn_holidays": True,
-                "windows": [{"days": [1, 2, 3, 4, 5], "start": "18:30", "end": "09:00"}]}
-        msg = S.set_user_push("amy", {"session": sess})
-        self.assertIn("保存", msg)
-        cur = S.user_push("amy")
-        self.assertEqual(cur["key"], "SECRET_KEY_1")
-        self.assertEqual(cur["encrypt_key"], ENC_KEY)
-        self.assertEqual(cur["session"], sess)
-        # 仅改 mute 或更换密钥不清空已保存的 session
-        S.set_user_push("amy", {"mute": ["host_lease"]})
-        self.assertEqual(S.user_push("amy")["session"], sess)
-        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "new-topic-secret"}})
-        self.assertEqual(S.user_push("amy")["session"], sess)
-        view = S.push_view("amy", now=_cn_ts(2026, 3, 2, 14, 0))
-        self.assertEqual(view["session"], sess)
-        self.assertFalse(view["session_status"]["allowed"])
-        self.assertEqual(view["session_status"]["next_window_text"], "今日 18:30")
-        self.assertNotIn("new-topic-secret", str(view))
-
-
-class _SessionFixture(NotifyBase):
-    """Issue #370：POST /api/notify/send、NotifyQuota 限流、接收对象路由、主备拦截、审计隔离与 labmon notify send CLI。"""
-
-    REAL_USERS = True
-
-    def setUp(self):
-        super().setUp()
-        from labmon import projects as PJ, records as RC, state as ST, users as U
-        self.root = self.d / "state"
-        self.root.mkdir()
-        RC._NOTIFY_INFLIGHT.clear()
-        self.addCleanup(RC._NOTIFY_INFLIGHT.clear)
-        # 初始化账号：管理员 boss1、boss2，普通用户 amy、bob
-        with mock.patch("labmon.fleet.registered_people", return_value={"BOSS1": {}, "BOSS2": {}, "AMY": {}, "BOB": {}}):
-            c1 = U.add("boss1", "admin", "cli", person="BOSS1")
-            U.setup("boss1", c1, "pass12345", "lan", "ua")
-            c2 = U.add("boss2", "admin", "boss1", person="BOSS2")
-            U.setup("boss2", c2, "pass12345", "lan", "ua")
-            c3 = U.add("amy", "user", "boss1", person="AMY")
-            U.setup("amy", c3, "pass12345", "lan", "ua")
-            c4 = U.add("bob", "user", "boss1", person="BOB")
-            U.setup("bob", c4, "pass12345", "lan", "ua")
-        # 登记项目：amy 的 proj-amy、bob 的 proj-bob、管理员的 proj-adm
-        for pid, owner in (("proj-amy", "amy"), ("proj-bob", "bob"), ("proj-adm", "boss1")):
-            PJ.put_config(pid, f'title = "{pid}"\nid = "{pid}"\n', {}, None, owner=owner, by="test", ops=True)
-        self.U, self.RC, self.ST = U, RC, ST
-        self.always_sess = {"projects": ["*"], "tz": "Asia/Shanghai", "cn_holidays": True,
-                            "windows": [{"days": [1, 2, 3, 4, 5, 6, 7], "start": "00:00", "end": "24:00"}]}
-
-    def _ident(self, name: str):
-        a = self.U.account(name)
-        return self.U.Ident(name, name.lower(), a["role"], frozenset({"project", "read"}), "token")
-
-
-class SessionNotifyAPITest(_SessionFixture, MediumTest):
-    def test_recipient_routing_admin_does_not_broadcast_and_user_goes_to_owner(self):
-        S.set_user_push("boss1", {"push": "ntfy", "ntfy": {"topic": "boss1-topic"}, "session": self.always_sess})
-        S.set_user_push("boss2", {"push": "ntfy", "ntfy": {"topic": "boss2-topic"}, "session": self.always_sess})
-        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-topic"}, "session": self.always_sess})
-        # 管理员项目由 boss1 触发：只推给 boss1，不群发 boss2
-        r1 = S.send_session_push(self._ident("boss1"), "proj-adm", "需确认下一步实验", now=_cn_ts(2026, 3, 2, 20, 0))
-        self.assertTrue(r1["sent"])
-        self.assertEqual(r1["to"], "boss1")
-        self.assertEqual([json.loads(req.data)["topic"] for req, _ in self.reqs], ["boss1-topic"])
-        # 普通用户项目即使管理员触发也推给项目主人 amy
-        self.reqs.clear()
-        r2 = S.send_session_push(self._ident("boss1"), "proj-amy", "需要输入验证码", now=_cn_ts(2026, 3, 2, 20, 1))
-        self.assertTrue(r2["sent"])
-        self.assertEqual(r2["to"], "amy")
-        self.assertEqual([json.loads(req.data)["topic"] for req, _ in self.reqs], ["amy-topic"])
-
-    def test_session_dnd_precedes_holiday_and_quota(self):
-        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "demo"}, "session": self.always_sess,
-                                "dnd_enabled": True})
-        now = _cn_ts(2026, 10, 1, 1)
-        r = S.send_session_push(self._ident("amy"), "proj-amy", "确认", now=now)
-        self.assertEqual((r["code"], r["suppressed"], self.reqs), ("dnd", True, []))
-        self.assertEqual(self.RC.records(cat="notify")[0]["reason_code"], "dnd")
-        self.assertEqual(S.push_view("amy", now=now)["session_quota"]["used"], 0)
-
-    def test_suppression_does_not_consume_quota_and_writes_isolated_audit(self):
-        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-secret-topic"},
-                                "session": {"projects": ["proj-amy"], "tz": "Asia/Shanghai", "cn_holidays": True,
-                                            "windows": [{"days": [1, 2, 3, 4, 5], "start": "18:30", "end": "24:00"}]}})
-        S.set_user_push("bob", {"push": "ntfy", "ntfy": {"topic": "bob-secret-topic"}, "session": self.always_sess})
-        # 白天 14:00 触发 -> 策略拦截，返回 rc=0, suppressed=True，不发 HTTP，不消耗配额
-        r_sup = S.send_session_push(self._ident("amy"), "proj-amy", "白天阻塞", now=_cn_ts(2026, 3, 2, 14, 0))
-        self.assertEqual(r_sup["rc"], 0)
-        self.assertTrue(r_sup["suppressed"])
-        self.assertFalse(r_sup["sent"])
-        self.assertEqual(r_sup["code"], "outside_window")
-        self.assertEqual(self.reqs, [])
-        # 紧接着进入窗口（18:31，距刚才不足 10 分钟但因为刚才被拦截不耗配额）应成功发出
-        r_ok = S.send_session_push(self._ident("amy"), "proj-amy", "晚间阻塞", now=_cn_ts(2026, 3, 2, 18, 31))
-        self.assertTrue(r_ok["sent"])
-        self.assertEqual(len(self.reqs), 1)
-        # bob 也发一条用于检验审计隔离
-        S.send_session_push(self._ident("bob"), "proj-bob", "bob 的消息", now=_cn_ts(2026, 3, 2, 18, 32))
-        # 校验审计：amy 只能看到自己项目的 2 条（1 拦截 + 1 发送），看不到 bob 的，且绝不含推送密钥
-        amy_rows = self.RC.records(see=self.U.visible(self._ident("amy")))
-        self.assertEqual(len([r for r in amy_rows if r["kind"] == "session_notify"]), 2)
-        self.assertTrue(all(r["project"] == "proj-amy" for r in amy_rows if r["kind"] == "session_notify"))
-        raw_ev = json.dumps(self.RC.records(), ensure_ascii=False)
-        self.assertNotIn("amy-secret-topic", raw_ev)
-        self.assertNotIn("bob-secret-topic", raw_ev)
-
-    def test_cooldown_and_daily_quota_user_30_admin_100(self):
-        t0 = _cn_ts(2026, 3, 2, 20, 0)
-        # 1. 同项目 10 分钟冷却，不同项目互不干扰
-        tok1 = self.RC.reserve_session_notify("amy", "proj-amy", admin=False, now=t0)
-        self.RC.commit_session_notify("proj-amy", "amy", "amy", sent=True, token=tok1, now=t0)
-        with self.assertRaises(self.RC.NotifyQuota) as cm:
-            self.RC.reserve_session_notify("amy", "proj-amy", admin=False, now=t0 + 599)
-        self.assertIn("10 分钟", str(cm.exception))
-        # 另一个项目立刻可发
-        tok2 = self.RC.reserve_session_notify("amy", "proj-other", admin=False, now=t0 + 10)
-        self.RC.release_session_notify(tok2)
-        # 满 10 分钟后同项目放行
-        tok3 = self.RC.reserve_session_notify("amy", "proj-amy", admin=False, now=t0 + 600)
-        self.RC.release_session_notify(tok3)
-
-        # 2. 普通用户 24 小时上限 30 条（已有 1 条，再补 29 条达 30 条，第 31 条拒）
-        for i in range(29):
-            ts = t0 + 700 + i * 10
-            self.RC.commit_session_notify(f"p-{i}", "amy", "amy", sent=True, now=ts)
-        with self.assertRaises(self.RC.NotifyQuota) as cm2:
-            self.RC.reserve_session_notify("amy", "p-new", admin=False, now=t0 + 4000)
-        self.assertIn("30", str(cm2.exception))
-
-        # 3. 管理员 24 小时上限 100 条（写 100 条，第 101 条拒）
-        for i in range(100):
-            self.RC.commit_session_notify(f"pa-{i}", "boss1", "boss1", sent=True, now=t0 + i * 10)
-        with self.assertRaises(self.RC.NotifyQuota) as cm3:
-            self.RC.reserve_session_notify("boss1", "pa-101", admin=True, now=t0 + 2000)
-        self.assertIn("100", str(cm3.exception))
-
-    def test_me_push_configured_readonly_and_redacted(self):
-        """#1213：_me() 复用 service.push_view 透出只读布尔字段 push_configured，浏览器与令牌会话均正确且零秘钥泄露。"""
-        import types
-        from labmon import serve as SV
-        h = SV.Handler.__new__(SV.Handler)
-        board = types.SimpleNamespace(ephemeral_urls=[], lan_hosts=[], public_hosts=[], public_url="", ca_cert="")
-        h.server = types.SimpleNamespace(entry="lan", board=board)
-        h._client_skill_changes = lambda _c: None
-        h._client_tokens = lambda _t: None
-        h._board_urls_info = lambda: {"lan": None, "public": None, "public_exact": False, "has_ca": False}
-        who_sess = self.U.Ident("amy", "user", frozenset({self.U.ACCOUNT, "project", "read"}), "session", "k-sess")
-        who_tok = self.U.Ident("amy", "user", frozenset({"project", "read"}), "token", "k-tok")
-        # 1. 未配置推送：浏览器与令牌会话均返回 push_configured=False
-        m_sess0 = h._me(who_sess)
-        m_tok0 = h._me(who_tok)
-        self.assertIs(m_sess0["push_configured"], False)
-        self.assertIs(m_sess0["push"]["set"], False)
-        self.assertIs(m_tok0["push_configured"], False)
-        self.assertNotIn("push", m_tok0)
-        # 2. 经真实上游 set_user_push 配置带加密密钥的 Bark：均返回 True 且严禁泄露密钥原文
-        S.set_user_push("amy", {"push": "bark", "bark": {"key": "BARK_SECRET_999", "encrypt_key": ENC_KEY}})
-        m_sess1 = h._me(who_sess)
-        m_tok1 = h._me(who_tok)
-        self.assertIs(m_sess1["push_configured"], True)
-        self.assertIs(m_sess1["push"]["set"], True)
-        self.assertIs(m_tok1["push_configured"], True)
-        self.assertNotIn("push", m_tok1)
-        for payload in (json.dumps(m_sess1, ensure_ascii=False), json.dumps(m_tok1, ensure_ascii=False)):
-            self.assertNotIn("BARK_SECRET_999", payload)
-            self.assertNotIn(ENC_KEY, payload)
-        # 3. 删除推送配置后立即恢复 False
-        S.set_user_push("amy", None)
-        self.assertIs(h._me(who_sess)["push_configured"], False)
-        self.assertIs(h._me(who_tok)["push_configured"], False)
-
-
-class SessionNotifyCliTest(_SessionFixture, LargeTest):
-    def test_http_api_and_cli_notify_send(self):
-        import urllib.request
-        from labmon import serve as SV
-        self._op_patch.stop()
-        with mock.patch.object(SV.Project, "start", lambda self, name: None), \
-                mock.patch.object(SV, "log", lambda msg: None):
-            srv = SV.Server(("127.0.0.1", 0))
-            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-            self.addCleanup(srv.server_close)
-            self.addCleanup(srv.shutdown)
-            base = f"http://127.0.0.1:{srv.server_address[1]}"
-            tok_amy, _ = self.U.token_add("amy", "cli", ["project"])
-            tok_boss, _ = self.U.token_add("boss1", "cli", ["project"])
-            local_open = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
-
-            def post(path: str, body: dict, tok: str):
-                req = urllib.request.Request(
-                    base + path,
-                    data=json.dumps(body, ensure_ascii=False).encode(),
-                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
-                    method="POST",
-                )
-                try:
-                    with local_open(req, timeout=5) as r:
-                        return r.status, json.loads(r.read())
-                except urllib.error.HTTPError as e:
-                    return e.code, json.loads(e.read())
-
-            sent_calls = []
-            with mock.patch.object(P, "one", side_effect=lambda c, m, title="labmon", **kw: sent_calls.append((c["topic"], title, m))):
-                self._assert_send_responses(post, tok_amy, tok_boss, sent_calls)
-                self._assert_cli_suppressed(base, tok_amy)
-                self._assert_send_retry(post, tok_boss)
-
-    def _assert_send_responses(self, post, tok_amy, tok_boss, sent_calls):
-        # 1. 普通用户跨项目越权 -> 403
-        code, js = post("/api/notify/send", {"project": "proj-bob", "message": "hi"}, tok_amy)
-        self.assertEqual(code, 403)
-        # 2. 管理员调用未登记项目 -> 404
-        code, js = post("/api/notify/send", {"project": "no-such-proj", "message": "hi"}, tok_boss)
-        self.assertEqual(code, 404)
-        # 3. amy 未配推送 -> 200 + suppressed: true
-        code, js = post("/api/notify/send", {"project": "proj-amy", "message": "需要登录"}, tok_amy)
-        self.assertEqual(code, 200)
-        self.assertEqual(js["rc"], 0)
-        self.assertTrue(js["suppressed"])
-        self.assertEqual(sent_calls, [])
-        # 4. 配好推送并开启白名单 -> 200 + sent: true
-        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-live"}, "session": self.always_sess})
-        code, js = post("/api/notify/send", {"project": "proj-amy", "message": "请确认重跑", "title": "需拍板"}, tok_amy)
-        self.assertEqual(code, 200)
-        self.assertTrue(js["sent"])
-        self.assertEqual(sent_calls, [("amy-live", "需拍板", "请确认重跑")])
-        # 5. 同项目 10 分钟内再发 -> 429
-        code, js = post("/api/notify/send", {"project": "proj-amy", "message": "再发一条"}, tok_amy)
-        self.assertEqual(code, 429)
-        self.assertIn("10 分钟", js["error"])
-        # 6. 备用看板节点 -> 409 standby
-        with mock.patch.object(LS, "primary", return_value=False):
-            code, js = post("/api/notify/send", {"project": "proj-amy", "message": "备用机"}, tok_amy)
-            self.assertEqual(code, 409)
-            self.assertTrue(js.get("standby"))
-
-    def _assert_cli_suppressed(self, base, tok_amy):
-        # 7. CLI labmon notify send：从 monitor.toml 读项目 id 并走看板接口
-        cdir = self.d / "cli_proj"
-        cdir.mkdir()
-        (cdir / "monitor.toml").write_text('title = "A"\nid = "proj-amy"\n')
-        cconf = self.d / "client.toml"
-        cconf.write_text(f'[[servers]]\nurl = "{base}"\n')
-        # 关闭 amy 的项目白名单验证 CLI 返回 rc 0 并打出拦截原因
-        S.set_user_push("amy", {"session": {**self.always_sess, "projects": []}})
-        out = io.StringIO()
-        with mock.patch.dict(os.environ, {"LABMON_CLIENT": str(cconf), "LABMON_TOKEN": tok_amy}), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            rc = main(["notify", "send", "请确认数据路径", "-c", str(cdir / "monitor.toml")])
-        self.assertEqual(rc, 0, out.getvalue())
-        self.assertIn("已按规则拦截", out.getvalue())
-
-    def _assert_send_retry(self, post, tok_boss):
-        # 8. 通道发送失败 -> HTTP 200 + rc=1（不触发 client 重试，不耗配额）
-        S.set_user_push("boss1", {"push": "ntfy", "ntfy": {"topic": "boss1-fail"}, "session": self.always_sess})
-        with mock.patch.object(P, "one", side_effect=OSError("boom")):
-            code, js = post("/api/notify/send", {"project": "proj-adm", "message": "失败测试"}, tok_boss)
-        self.assertEqual(code, 200)
-        self.assertEqual(js["rc"], 1)
-        self.assertFalse(js["sent"])
-        self.assertFalse(js["suppressed"])
-        # 刚才发送失败未消耗冷却配额，立刻重发成功
-        code, js = post("/api/notify/send", {"project": "proj-adm", "message": "恢复发送"}, tok_boss)
-        self.assertEqual(code, 200)
-        self.assertTrue(js["sent"])
 
 
 class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
@@ -1978,7 +1562,7 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
 
 
 class _AuditFixture(NotifyBase):
-    """#812：全仓推送类别强制校验与 AST 守卫、全量轻量审计入库（含 429 限流与 30 天保留）、角色隐私隔离与 /records.json 筛选。"""
+    """#812：全仓推送类别强制校验与 AST 守卫、全量轻量审计入库（保留 30 天）、角色隐私隔离与 /records.json 筛选。"""
 
     REAL_USERS = True
 
@@ -2065,10 +1649,13 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
             view = S.push_view("amy", now=_cn_ts(2026, 1, 1, hour, minute))
             self.assertEqual(view["dnd_active"], expected)
             self.assertTrue(view["include_info"])
+        S.set_user_push("amy", {"dnd_start": "06:00"})
+        for hour, expected in ((5, False), (6, True), (8, False), (23, False)):
+            self.assertEqual(S.push_view("amy", now=_cn_ts(2026, 1, 1, hour))["dnd_active"], expected)
         for bad in ({"dnd_enabled": 1}, {"include_info": "true"}, {"dnd_start": "08:00"}, {"dnd_end": "25:10"}):
             with self.assertRaises(ConfigError):
                 S.set_user_push("amy", bad)
-        self.assertEqual(S.user_push("amy")["dnd_start"], "22:30")
+        self.assertEqual(S.user_push("amy")["dnd_start"], "06:00")
 
     def test_severity_batch_and_receipt(self):
         from labmon import health, i18n
@@ -2203,56 +1790,12 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
                 if isinstance(key, ast.Constant):
                     self.assertIn(key.value, allowed, f"{filename}:{node.lineno} 推送类别错误")
 
-    def test_429_notify_quota_logged_and_does_not_consume_quota(self):
-        from labmon import serve as SV
-        always = {"projects": ["*"], "tz": "Asia/Shanghai", "cn_holidays": True,
-                  "windows": [{"days": [1, 2, 3, 4, 5, 6, 7], "start": "00:00", "end": "24:00"}]}
-        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-429-secret"}, "session": always})
-        t0 = _cn_ts(2026, 3, 2, 20, 0)
-        # 第 1 条正常发出
-        r1 = S.send_session_push(self._ident("amy"), "proj-amy", "第一条请求操作", title="阻塞1", now=t0)
-        self.assertTrue(r1["sent"])
-        # 第 2 条命中 10 分钟冷却 -> 抛 NotifyQuota(code="cooldown") 且落库 suppressed 审计、不消耗配额
-        with self.assertRaises(self.RC.NotifyQuota) as cm:
-            S.send_session_push(self._ident("amy"), "proj-amy", "第二条触发冷却", title="阻塞2", now=t0 + 60)
-        self.assertEqual(cm.exception.code, "cooldown")
-        self.assertEqual(self.RC.session_notify_usage("amy", admin=False, now=t0 + 61)["used"], 1)
-        rows = self.RC.records(cat="notify", to="amy", nres="suppressed")
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["kind"], "session_notify")
-        self.assertEqual(rows[0]["category"], "session_action")
-        self.assertEqual(rows[0]["channel"], "ntfy")
-        self.assertEqual(rows[0]["code"], "cooldown")
-        self.assertFalse(rows[0]["sent"])
-        self.assertTrue(rows[0]["suppressed"])
-        self.assertNotIn("amy-429-secret", json.dumps(rows, ensure_ascii=False))
-        # 走真实 HTTP POST /api/notify/send 验证 429 响应与审计落库（用 http.client 绕开 NotifyBase 对 urllib 的打桩）
-        import http.client
-        srv = SV.Server(("127.0.0.1", 0), [])
-        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        port = srv.server_address[1]
-        tok, _ = self.U.token_add("amy", "cli", ["project"])
-        # mock time.time 到 t0 + 120 让服务里命中同一冷却窗口
-        with mock.patch("time.time", return_value=t0 + 120):
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn.request("POST", "/api/notify/send",
-                         body=json.dumps({"project": "proj-amy", "message": "HTTP 冷却测试"}).encode(),
-                         headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
-            resp = conn.getresponse()
-            resp.read()
-            conn.close()
-        self.assertEqual(resp.status, 429)
-        rows2 = self.RC.records(cat="notify", to="amy", nres="suppressed")
-        self.assertEqual(len(rows2), 2)
-
     def test_30_day_retention_prunes_only_notify_kinds(self):
         now = 1800000000.0
         old_t = now - 31 * 86400
         self.RC.log_events([{"kind": "lease", "host": "g1", "msg": "31 天前租期"}], t=old_t)
         self.RC.log_notify("amy", "host_lease", result="sent", channel="bark", code="ok", text="31 天前系统推送", now=old_t)
-        self.RC.commit_session_notify("proj-amy", "amy", "amy", sent=True, code="ok", channel="ntfy", text="31 天前会话推送", now=old_t)
+        self.RC.log_events([{"kind": "session_notify", "to": "amy", "msg": "历史推送"}], t=old_t)
         # 写入新推送审计时自动清理超过 30 天的 notify / session_notify，但保留 31 天前的普通 lease 事件
         self.RC.log_notify("amy", "host_lease", result="sent", channel="bark", code="ok", text="今日推送", now=now)
         n_rows = self.RC.records(cat="notify")
@@ -2266,8 +1809,11 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
         self.RC.log_events([{"kind": "host_down", "host": "g1", "msg": "g1 掉线"}], t=now - 50)
         self.RC.log_notify("boss", "fleet_ops", result="sent", channel="bark", code="ok", title="续租完成", text="boss 运维消息", now=now - 40)
         self.RC.log_notify("amy", "host_lease", result="suppressed", channel="ntfy", code="muted", reason="已关闭", title="g1 掉线", text="amy 静音消息", now=now - 30)
-        self.RC.commit_session_notify("proj-amy", "amy", "amy", sent=True, code="ok", channel="ntfy", title="需拍板", text="amy 会话消息", now=now - 20)
-        self.RC.commit_session_notify("proj-bob", "bob", "bob", sent=False, suppressed=False, code="send_failed", error="HTTP 502", channel="bark", title="bob 阻塞", text="bob 机密内容", now=now - 10)
+        # 直接放入旧审计，覆盖缺少 category 和 result 的记录。
+        self.RC.log_events([{"kind": "session_notify", "to": "amy", "project": "proj-amy",
+                             "sent": True, "msg": "历史推送"}], t=now - 20)
+        self.RC.log_events([{"kind": "session_notify", "to": "bob", "project": "proj-bob",
+                             "sent": False, "error": "HTTP 502", "msg": "bob 机密内容"}], t=now - 10)
 
         # 1. 普通用户 amy：严格只能看到 to == amy 的 2 条，看不到 boss 与 bob；_cat_counts 增量计数与逐行完全一致
         amy_see = self.U.visible(self._ident("amy"))
@@ -2301,26 +1847,25 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
 
         self._assert_record_filters_and_accounts(now)
 
-    def _assert_record_filters_and_accounts(self, now):
-        from labmon import serve as SV
+    def test_removed_notify_route(self):
+        import fixtures
+        token = fixtures.make_token()
+        status, _, _ = fixtures.memory_request("/api/notify/send", token, body={"project": "proj-amy", "message": "测试"})
+        self.assertEqual(status, 404)
+        with self.assertRaises(ValueError):
+            self.RC.log_notify("amy", "session_action", result="sent")
+        self.assertEqual(self.RC.records(cat="notify"), [])
 
-        # 3. 真实 HTTP /records.json 缓存键隔离与 accounts 下发边界
-        import http.client
-        srv = SV.Server(("127.0.0.1", 0), [])
-        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        port = srv.server_address[1]
+    def _assert_record_filters_and_accounts(self, now):
+        import fixtures
+
+        # 通过真实路由核对缓存键隔离与账号可见范围。
         tok_boss, _ = self.U.token_add("boss", "r-boss", ["read"])
         tok_amy, _ = self.U.token_add("amy", "r-amy", ["read"])
 
         def get_json(path: str, tok: str) -> dict:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn.request("GET", path, headers={"Authorization": f"Bearer {tok}"})
-            resp = conn.getresponse()
-            raw = resp.read()
-            conn.close()
-            self.assertEqual(resp.status, 200, (path, raw))
+            status, _, raw = fixtures.memory_request(path, tok)
+            self.assertEqual(status, 200, (path, raw))
             return json.loads(raw)
 
         j_boss_all = get_json("/records.json?cat=notify&cats=1", tok_boss)
@@ -2332,6 +1877,9 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
         self.assertEqual(len(j_boss_amy["rows"]), 2)
         self.assertEqual([r["to"] for r in j_boss_fail["rows"]], ["bob"])
         self.assertEqual(len(j_amy_all["rows"]), 2)
+        legacy = [r for r in j_amy_all["rows"] if r["kind"] == "session_notify"]
+        self.assertEqual(legacy, [{"kind": "session_notify", "to": "amy", "t": round(now - 20), "msg": "个人推送回执"}])
+        self.assertNotIn("bob 机密内容", json.dumps(j_amy_all, ensure_ascii=False))
         self.assertEqual({r["to"] for r in j_amy_all["rows"]}, {"amy"})
         self.assertEqual(j_amy_bob["rows"], [])
         # users.view：管理员快照含 accounts（仅 name/person），普通用户不含 accounts
@@ -2488,7 +2036,7 @@ class EncryptedAuditTest(_AuditFixture, LargeTest):
                           by_key[("amy", "host_lease", "suppressed", "muted")].get("by_user")),
                          ("cat_disabled", "host_lease", None))
 
-    def test_target_meta_warning_code_and_english_push_helpers(self):
+    def test_target_meta_and_english_push_helpers(self):
         from labmon import i18n
         bark_enc = {"push": "bark", "server": "https://api.day.app", "key": "SECRET1234", "encrypt_key": ENC_KEY, "mute": []}
         meta = P.target_meta(bark_enc)
@@ -2508,11 +2056,6 @@ class EncryptedAuditTest(_AuditFixture, LargeTest):
         P.one(bark_enc, "body", title="labmon test", lang="en")
         form = urllib.parse.parse_qs(self.reqs[-1][0].data.decode())
         self.assertEqual(form["body"], [P.SEALED_EN])
-        self.assertEqual(P.holiday_table_status(now=_cn_ts(2026, 5, 1, 10, 0))["warning_code"], None)
-        self.assertEqual(P.holiday_table_status(now=_cn_ts(2028, 5, 1, 10, 0))["warning_code"], "expired")
-        bad_ov = self.d / "bad_hol.toml"
-        bad_ov.write_text("[bad\n")
-        self.assertEqual(P.holiday_table_status(now=_cn_ts(2026, 5, 1, 10, 0), holiday_file=bad_ov)["warning_code"], "read_failed")
         self.assertEqual(
             i18n.localize_response(200, {"msg": S.set_user_push("boss", {"push": "bark", "bark": {"key": "SECRET1234", "encrypt_key": ENC_KEY}})}, "en"),
             {"msg": "Saved: sending to Bark https://api.day.app, device key SEC…34, encrypted. Use Test push to verify delivery."},
@@ -2538,14 +2081,10 @@ class EncryptedAuditTest(_AuditFixture, LargeTest):
         self.assertEqual(json.loads(self.reqs[0][0].data)["title"], "labmon test")
         self.assertEqual(self.popups[-1], f"labmon test: {S._test_notice().render('en')}")
         self.RC.log_notify("amy", "host_lease", result="suppressed", code="no_push", reason=P.NO_PUSH_REASON)
-        self.RC.commit_session_notify("proj-a", "amy", "bob", sent=False, suppressed=True, code="muted", reason="已关闭")
         rows = self.RC.records(cat="notify")
         no_push_row = next(r for r in rows if r.get("code") == "no_push")
         self.assertEqual((no_push_row.get("reason_code"), no_push_row.get("reason_cat"), no_push_row.get("by_user")),
                          ("no_push", None, None))
-        sess_muted = next(r for r in rows if r["kind"] == "session_notify" and r.get("code") == "muted")
-        self.assertEqual((sess_muted.get("reason_code"), sess_muted.get("reason_cat"), sess_muted.get("by_user"), sess_muted.get("project")),
-                         ("cat_disabled", "session_action", "amy", "proj-a"))
 
     def test_ack_pending_no_work_no_rebound_and_new_batch(self):
         """#1526：ack_pending_no_work 清账与快照、不改 wait_t/holder，24h 内不反弹，新批次新时间戳仍正常提醒。"""

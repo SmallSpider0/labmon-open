@@ -557,7 +557,6 @@ class ServeApiMatrixTest(MediumTest):
             mock.patch.object(S.S, "set_user_push", return_value="ok"),
             mock.patch.object(S.S, "push_view", return_value={}),
             mock.patch.object(S.S, "user_push_test", return_value="ok"),
-            mock.patch.object(S.S, "send_session_push", return_value={"rc": 0, "code": 200, "sent": 1, "suppressed": 0}),
             mock.patch.object(S, "set_host_users", return_value="ok"),
             mock.patch.object(S, "save_pool", return_value={"msg": "ok", "changed": False, "pool": {"id": "p1"}}),
             mock.patch.object(S, "remove_pool", return_value="ok"),
@@ -642,7 +641,6 @@ class ServeApiMatrixTest(MediumTest):
             ("/api/host/return", {"id": "h1"}, adm_only),
             ("/api/host/restore", {"id": "h1"}, adm_only),
             ("/api/report", {"title": "t", "evidence": "e", "project": "p-alice"}, {"anon": 401, "alice": 201, "alice_ro": 403, "bob": 403, "admin": 201, "admin_ro": 403}),
-            ("/api/notify/send", {"project": "p-alice", "message": "hi"}, p_own),
             ("/api/ephemeral/push", {"project": "p-alice"}, p_own),
             ("/api/ephemeral/register", {"kind": "custom", "project": "p-alice"}, p_own),
             ("/api/ephemeral/colab", {"enabled": True}, {"anon": 401, "alice": 200, "alice_ro": 403, "bob": 200, "admin": 200, "admin_ro": 403}),
@@ -715,7 +713,6 @@ class ServeApiMatrixTest(MediumTest):
             ("/api/worker/start", {"host": "h-ext-alice"}, {"anon": 401, "alice": 200, "bob": 403, "admin": 404}),
             ("/api/report/triage", {"report_id": "R-1", "status": "accepted"}, {"anon": 401, "alice": 403, "admin": 200, "admin_ops": 200}),
             ("/api/report/fixed", {"issues": [1]}, {"anon": 401, "alice": 403, "admin": 200, "admin_ops": 200}),
-            ("/api/notify/send", {"project": "p-alice", "message": "hi"}, {"anon": 401, "alice": 200, "bob": 403, "admin": 200, "admin_ops": 200}),
             ("/api/no-such-act", {}, {"anon": 401, "alice": 403, "admin": 404, "admin_ops": 404}),
         ]
         with self._api_stubs():
@@ -759,7 +756,7 @@ class ServeApiMatrixTest(MediumTest):
         conn = http.client.HTTPConnection("127.0.0.1", self.lan_port, timeout=10)
         self.addCleanup(conn.close)
         seq = [
-            ("/api/notify/send", {"project": "p-alice", "message": "ok"}, self.toks["alice"], 200),
+            ("/api/ephemeral/push", {"project": "p-alice"}, self.toks["alice"], 200),
             ("/api/no-such-act", {}, self.toks["admin"], 404),
             ("/api/users/add", {"name": "u2"}, self.toks["alice"], 403),
             ("/api/report/fixed", {"issues": [1]}, self.toks["admin"], 200),

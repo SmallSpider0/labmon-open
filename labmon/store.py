@@ -2382,29 +2382,6 @@ def latest_report_triage() -> dict[str, JsonRow]:
     return _collect_triage(evs)
 
 
-def query_session_notify(to_user: str, since: float) -> list[JsonRow]:
-    """按 (kind='session_notify', to_user, t) 复合索引读取 24h 内已发出的会话推送事件。"""
-    migrate_events()
-    path = db_path()
-    if not _readable_db(path):
-        return []
-    to_k = to_user.lower()
-    with _read_conn(path) as conn:
-        rows = conn.execute(
-            "SELECT payload FROM events WHERE kind = 'session_notify' AND to_user = ? AND t >= ? ORDER BY id ASC",
-            (to_k, since),
-        ).fetchall()
-    out: list[JsonRow] = []
-    for (raw,) in rows:
-        try:
-            e = json.loads(raw)
-            if isinstance(e, dict):
-                out.append(e)
-        except ValueError:
-            continue
-    return out
-
-
 # 不指定分类、视图时不会命中“不可能匹配”的分支，按日统计可直接解包。
 @overload
 def _rec_from(table: str, *, since: float, before: float | None = None, host: str | None = None,
