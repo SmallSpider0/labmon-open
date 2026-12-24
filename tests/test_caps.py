@@ -1142,7 +1142,7 @@ class HostCapsRenderTest(_CapsFixture, LargeTest):
             ("h-drain", {"clock": T0, "status": {"t": T0 - 5, "pid": 102, "running": [{"project": "other-p", "name": secret_task, "gpus": []}], "external": [], "overrides": [{"kind": "drain", "why": secret_task}]}}, [], "draining", "暂停接新", "drain"),
             ("h-mgate", {"clock": T0, "status": {"t": T0 - 5, "pid": 103, "running": [], "external": [], "overrides": [], "gate": {"on": True}}}, [], "draining", "暂停接新", "内存闸门"),
             ("h-dgate", {"clock": T0, "status": {"t": T0 - 5, "pid": 104, "running": [], "external": [], "overrides": [], "disk_gate": {"on": True, "why": f"本地工作盘不足（{secret_path}）"}}}, [], "draining", "暂停接新", "本地工作盘"),
-            ("h-slow", {"clock": int(T0), "worker_alive": True, "status": {"t": T0 - 900, "pid": 105, "running": [], "external": [], "overrides": []}}, [], "prep", "准备中", "worker 慢"),
+            ("h-slow", {"clock": int(T0), "worker_alive": True, "status": {"t": T0 - 900, "pid": 105, "running": [], "external": [], "overrides": []}}, [], "prep", "worker 慢", "15 分钟未更新"),
             ("h-none", {"clock": T0, "status": None}, [], "down", "掉线", "无 worker"),
             ("h-idle", {"clock": T0, "status": {"t": T0 - 5, "pid": 107, "running": [], "external": [], "overrides": []}}, [{"pid": 999, "cmd": "ka.sh"}], "idle", "空闲", "空闲"),
         ]
