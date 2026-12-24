@@ -670,7 +670,7 @@ function thrTag(h, cls = "sm") {
   return `<span class="${cls}${th ? "" : " mut"}" style="${th ? `color:var(${th.alert ? "--bad" : "--warn"})` : ""}" ${tip(tipTxt)}>${esc(t("common.core_thr_badge", {pct: g1(thr)}))}</span>`;
 }        // 给用户的（总览红框与告警数）
 
-// worker 没在写状态时的短词（#599）：进程在、只是这一轮慢（overview.worker_slow）写「worker 慢」，其余「worker 不在」
+// worker 没在写状态时的短词（#599）：进程在、只是这一轮慢（config.worker_slow）写「worker 慢」，其余「worker 不在」
 const wkDownWord = h => t(h?.worker_slow ? "common.core_wk_slow" : "common.core_wk_down");
 // 租期格式化唯一实现已上移至 common.js（leaseLeft / leaseSoon / leaseRem / leaseText / leaseHtml），与 expiryOf / expiryHtml 共用（#690 U3a / #723）
 function hostDot(h) {

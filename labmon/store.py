@@ -24,6 +24,7 @@ import atexit
 from collections import OrderedDict
 from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 import contextlib
+from contextvars import ContextVar
 from functools import wraps
 import hashlib
 import json
@@ -89,6 +90,8 @@ class StoreStats(TypedDict):
     wal_bytes: int
     journal_mode: str | None
     rows: dict[str, int]
+    event_kinds: dict[str, int]
+    event_kinds_total: int
 
 
 SCHEMA_VERSION = 11
@@ -106,6 +109,7 @@ _MIGRATE_BATCH = 1000
 _INIT_CACHE_MAX = 32
 _CLEAN_DIR_CACHE_MAX = 64
 _TABLES = ("events", "hostlog", "usage", "history")
+DIAG_MAX_ITEMS = 100
 _MIN_SQLITE_VERSION = (3, 24, 0)  # WAL + UPSERT（ON CONFLICT ... DO UPDATE）最低 SQLite 版本
 
 
@@ -1896,11 +1900,24 @@ def _usage_params(hid: str, row: JsonRow) -> tuple[str, float, float, str, str, 
     )
 
 
+_NO_IMPORT = ContextVar("no_import", default=False)
+
+
+@contextlib.contextmanager
+def without_imports() -> Iterator[None]:
+    """诊断复用页面投影时只看已落库数据，不迁移旧文件，不影响并发采集。"""
+    token = _NO_IMPORT.set(True)
+    try:
+        yield
+    finally:
+        _NO_IMPORT.reset(token)
+
+
 def _can_auto_import() -> bool:
     """发现旧文件才检查。备用或只读目录延后导入，显式冷备仍须保证历史全部进包。"""
     from . import lease
     path = db_path()
-    return (lease.primary() and (not path.parent.exists() or os.access(path.parent, os.W_OK))
+    return (not _NO_IMPORT.get() and lease.primary() and (not path.parent.exists() or os.access(path.parent, os.W_OK))
             and (not path.exists() or os.access(path, os.W_OK)))
 
 
@@ -2460,9 +2477,10 @@ def iter_records_merged(
     """按严格倒序流式归并 hostlog 与 events（唯一实现，O(chunk) 内存，支持调用方命中 limit 后立即早停并关闭游标）。
     产出 (t, host_stem_or_none, event_dict)（hostlog 行第 2 项为非 None 主机名，events 行第 2 项为 None）：
     同秒排序与原实现逐条等价：hostlog（按 host DESC, id DESC）优先于 events（按 id DESC）。"""
-    migrate_events()
-    if include_hostlog:
-        migrate_hostlogs()
+    if not _NO_IMPORT.get():
+        migrate_events()
+        if include_hostlog:
+            migrate_hostlogs()
     path = db_path()
     if not _readable_db(path):
         return
@@ -3849,7 +3867,7 @@ def stats(root: Path | None = None) -> StoreStats:
     """只读返回 SQLite 混合存储诊断摘要（供 deploy._diag_caches，绝不暴露任何业务正文或凭据）。"""
     path = db_path(root)
     if not path.is_file():
-        return {"exists": False, "db_bytes": 0, "wal_bytes": 0, "journal_mode": None, "rows": {t: 0 for t in _TABLES}}
+        return {"exists": False, "db_bytes": 0, "wal_bytes": 0, "journal_mode": None, "rows": {t: 0 for t in _TABLES}, "event_kinds": {}, "event_kinds_total": 0}
     try:
         db_b = path.stat().st_size
     except OSError:
@@ -3861,19 +3879,23 @@ def stats(root: Path | None = None) -> StoreStats:
         wal_b = 0
     mode = None
     counts = {t: 0 for t in _TABLES}
+    kinds: dict[str, int] = {}
+    total = 0
     try:
         conn = _open_conn(path, readonly=True)
         try:
             row = conn.execute("PRAGMA journal_mode").fetchone()
             mode = str(row[0]).lower() if row and row[0] else None
-            for tb in _TABLES:
-                try:
-                    c = conn.execute(f"SELECT COUNT(*) FROM {tb}").fetchone()
-                    counts[tb] = int(c[0]) if c else 0
-                except sqlite3.Error:
-                    counts[tb] = 0
+            for tb, in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"):
+                quoted = tb.replace('"', '""')
+                counts[tb] = conn.execute(f'SELECT COUNT(*) FROM "{quoted}"').fetchone()[0]
+            for kind, n in conn.execute("SELECT kind, COUNT(*) AS n FROM events GROUP BY kind ORDER BY n DESC, kind"):
+                total += 1
+                if total <= DIAG_MAX_ITEMS:
+                    kinds[kind] = n
         finally:
             conn.close()
     except sqlite3.Error:
         pass
-    return {"exists": True, "db_bytes": db_b, "wal_bytes": wal_b, "journal_mode": mode, "rows": counts}
+    return {"exists": True, "db_bytes": db_b, "wal_bytes": wal_b, "journal_mode": mode, "rows": counts,
+            "event_kinds": kinds, "event_kinds_total": total}

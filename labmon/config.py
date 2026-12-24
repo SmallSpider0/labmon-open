@@ -1430,8 +1430,16 @@ def host_online(h: Mapping[str, Any]) -> bool:
     )
 
 
+def worker_slow(e: Mapping[str, Any]) -> bool:
+    """worker 慢的唯一判定（#599）：状态不新鲜（或还没有状态），但这一轮采集核实 worker 进程还在（worker_alive，fetch 的 _alive_sh 或 Agent 的 ls）。
+    连不上、状态读不出、本机不在内网（沿用旧数据，没核实进程）都不算。worker_up 仍只表示状态新鲜（调度判断照旧不信旧状态）；
+    慢的不自动拉起（config.relaunch_state 的 slow），页面写「worker 慢」不写「worker 不在」。"""
+    return (e.get("worker_alive") is True and not e.get("worker_up") and not e.get("error")
+            and not e.get("status_error") and not e.get("lan_off"))
+
+
 def worker_on(h: dict | None) -> bool:
-    """工作台快照里这台的 worker 进程在不在的唯一判定（#614）：状态新鲜（worker_up），或进程在、只是单轮慢（overview.worker_slow，#599）。
+    """工作台快照里这台的 worker 进程在不在的唯一判定（#614）：状态新鲜（worker_up），或进程在、只是单轮慢（config.worker_slow，#599）。
     连不上、状态过期且进程不在（或没核实）都算不在。看「worker 在不在管事」的都用它（api 的 status 写运行中、collect 判登记车道有没有 worker 在管）。"""
     return bool(h and (h.get("worker_up") or h.get("worker_slow")))
 
@@ -1450,7 +1458,7 @@ def relaunch_state(h: dict | None, *, member_auto: bool | None = None, relaunch_
         return {"can_relaunch": False, "blocked": False, "code": "ephemeral", "why": "临时主机不自动拉起"}
     if h.get("worker_up") and (h.get("status") or member_auto):
         return {"can_relaunch": False, "blocked": False, "code": "running", "why": "worker 运行中"}
-    if h.get("worker_slow"):                 # 进程在、这一轮还没写完状态（overview.worker_slow，#599）：替换也要等它这一轮跑完，不拉
+    if h.get("worker_slow"):                 # 进程在、这一轮还没写完状态（config.worker_slow，#599）：替换也要等它这一轮跑完，不拉
         st_t = (h.get("status") or {}).get("t")
         return {"can_relaunch": False, "blocked": False, "code": "slow",
                 "why": "worker 在但这一轮慢（" + (f"状态停在 {fmt_time(st_t)}" if st_t else "还没写出状态") + "），不替换"}

@@ -634,7 +634,7 @@ def _diag_caches(root: Path) -> dict:
     except Exception:  # noqa: BLE001
         pass
 
-    sqlite_info: DB.StoreStats = {"exists": False, "db_bytes": 0, "wal_bytes": 0, "journal_mode": None, "rows": {}}
+    sqlite_info: DB.StoreStats = {"exists": False, "db_bytes": 0, "wal_bytes": 0, "journal_mode": None, "rows": {}, "event_kinds": {}, "event_kinds_total": 0}
     try:
         sqlite_info = DB.stats(root)
     except Exception:  # noqa: BLE001

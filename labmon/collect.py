@@ -57,7 +57,7 @@ from .health import LEASE_WARN_H, job_needs_gpu, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, cached_json, file_sig, last_probe_path as _last_probe_path, load_json, probe_cleared_map as _cleared_map, project_state_lock as _project_state_lock, save_json, snapshot, state_dir, valid_probe_ts as _valid_probe_ts, write_atomic
 from .worker.measure import UNACCT_FIELDS
-from .worker.pure import override_hit, plan_skew, probe_hashes
+from .worker.pure import clean_dep_pairs, override_hit, plan_skew, probe_hashes
 from .worker.sched import dur_tier
 from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, crash_views, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
@@ -3010,6 +3010,51 @@ def project_job_counts(jobs: list[dict]) -> dict[str, int]:
         if status in PROJECT_JOB_STATES:
             counts[status] += 1
     return {"total": len(jobs), **counts}
+
+
+def project_lite_projection(view: dict, *, window_s: int = 48 * 3600) -> dict:
+    """只裁剪已授权的完整视图。窗口锚定采集时间，版本与完整视图一致。"""
+    jobs = view.get("jobs") or []
+    since = (view.get("generated") or 0) - window_s
+    lanes = {lane["id"]: dict(total=0, done=0, active=0) for lane in view.get("lanes") or [] if "id" in lane}
+    by_group: dict[str, list[dict]] = {}
+    deps: set[str] = set()
+    included = []
+    for j in jobs:
+        done = j.get("status") == "done"
+        if (lane := j.get("lane")) is not None:
+            if lane not in lanes:
+                lanes[lane] = dict(total=0, done=0, active=0)
+            lanes[lane]["total"] += 1
+            lanes[lane]["done" if done else "active"] += 1
+        if (gid := j.get("group")) is not None:
+            by_group.setdefault(gid, []).append(j)
+        keep = not done or any(j.get(k) is not None and j[k] >= since for k in ("start_ts", "end_ts", "log_mtime"))
+        included.append(keep)
+        if keep:
+            for key in ("deps", "wait"):
+                deps.update(name for p, name in clean_dep_pairs(j.get(key)) if p == view.get("id"))
+
+    groups = []
+    for g in view.get("groups") or []:
+        members = by_group.get(g["id"], [])
+        # 与 page.js 的 buildGroupFinMap 一致，取所有正结束时间中的最大值。
+        fin = max((j.get("end_ts") or 0 for j in members), default=0)
+        groups.append({**g, **project_job_counts(members), "fin_ts": max(0, fin)})
+    kept = []
+    for j, keep in zip(jobs, included):
+        if keep:
+            kept.append(j)
+        elif j.get("id") in deps:
+            ref = {k: j[k] for k in ("id", "lane", "host", "group", "hold", "status", "start_ts", "end_ts") if k in j}
+            kept.append(dict(ref, dep_ref=True))
+    curves = ("history", "util_hourly", "cpu_hourly")
+    meta = dict(window_s=window_s, timeline_since=since, jobs_total=len(jobs), jobs_included=len(kept),
+                jobs_omitted=len(jobs) - len(kept), history_omitted=any(view.get(k) for k in curves),
+                lane_job_counts=lanes, kpi_jobs=project_job_counts([j for j in jobs if not j.get("hold")]))
+    lite = {k: v for k, v in view.items() if k not in curves}
+    lite.update(jobs=kept, groups=groups, lite=True, lite_meta=meta)
+    return lite
 
 
 def _groups(cfg: dict, snap: dict, state: dict, ratios: dict, *, prev_groups: dict[str, dict] | None = None) -> None:

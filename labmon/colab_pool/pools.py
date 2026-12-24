@@ -142,7 +142,7 @@ def ensure_migrated() -> int:
     - 备机只读直接跳过；
     - 同事务记录源指纹 `colab_migrated_src:<pid>`，若提交后改名前崩溃，重启遇同源仅重试改名绝不重复合并；
     - 改名失败不缓存目录签名，保留下次自动重试资格。"""
-    if not LS.primary():
+    if DB._NO_IMPORT.get() or not LS.primary():
         return 0
     udir = _legacy_users_dir()
     dkey = str(udir)

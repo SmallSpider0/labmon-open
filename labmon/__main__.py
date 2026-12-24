@@ -68,6 +68,7 @@
     labmon server maint [30m | 2h | 18:30 | 明天 9:00 | off]  看板服务的计划维护：期间 TX 的看门狗与体检不推提醒（最长 1 天；不给参数看现在；见 maint.py）
     labmon server lease [--take | --release]                服务租约：这台看板服务是主还是备用；强制拿到（租约文件写坏了时）；释放（见 lease.py）
     labmon server restore <备份> [--port P] [--public-port Q]   从冷备恢复成这台的看板服务（原来的状态挪到旁边，见 backup.py）
+    labmon diag [sys|host <hid>|projection <target>|bundle]   内网管理员只读诊断，bundle 默认脱敏
     labmon backup make [--out 文件] | pull --to 看板地址 [--ca 证书] | schedule --to … [--ca …] | list   冷备：在看板这台打包；笔记本经 API 取、留 14 份、每天定时取
 """
 from __future__ import annotations
@@ -1990,6 +1991,46 @@ def _run_main_command(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int
     return cmd_wait(configs[0], jobs=[x.strip() for v in a.job or [] for x in v.split(",") if x.strip()], take=a.take)
 
 
+def cmd_diag(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="labmon diag", description="内网管理员只读诊断")
+    sub = ap.add_subparsers(dest="mode", required=True)
+    for mode in ("sys", "bundle", "host", "projection"):
+        p = sub.add_parser(mode)
+        p.add_argument("--limit", type=int, default=10 if mode == "projection" else 20)
+        p.add_argument("--redact", action=argparse.BooleanOptionalAction, default=mode == "bundle")
+        p.add_argument("--json", action="store_true")
+        if mode == "host":
+            p.add_argument("hid")
+        elif mode == "projection":
+            p.add_argument("target")
+            p.add_argument("--as", dest="as_user")
+            p.add_argument("--lite", action="store_true")
+        else:
+            p.add_argument("--sections")
+            p.add_argument("--since", type=int, default=3600)
+            p.add_argument("--all", action="store_true")
+    a = ap.parse_args(["sys", *argv] if not argv or argv[0].startswith("--") and argv[0] != "--help" else argv)
+    path = "/api/admin/diag"
+    q: dict[str, Any] = dict(limit=a.limit, redact=int(a.redact))
+    if a.mode == "host":
+        path += "/host/" + quote(a.hid, safe="")
+    elif a.mode == "projection":
+        path += "/projection"
+        q.update(target=a.target, lite=int(a.lite))
+        if a.as_user:
+            q["as_user"] = a.as_user
+    else:
+        from .diag import SECTIONS
+        q.update(sections=a.sections or (",".join(SECTIONS) if a.mode == "bundle" else ""),
+                 since_s=a.since, only_abnormal=int(not a.all))
+    result = _call("GET", path + "?" + urlencode(q), admin=True)
+    if isinstance(result, int):
+        return result
+    compact = a.json or a.mode == "bundle"
+    print(json.dumps(result, ensure_ascii=False, indent=None if compact else 2, separators=(",", ":") if compact else None))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     pref = "auto"
@@ -2011,6 +2052,8 @@ def _dispatch(argv: list[str]) -> int:
     if argv in (["--version"], ["-V"]):
         print(f"labmon {dist.version()}")
         return 0
+    if argv[:1] == ["diag"]:
+        return cmd_diag(argv[1:])
     if argv[:1] == ["pool"]:
         return cmd_pool(argv[1:])
     if argv[:1] == ["crash-hold"]:

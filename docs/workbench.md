@@ -6,6 +6,7 @@
 ## 看板服务
 
 ```bash
+labmon diag [sys|host <hid>|projection <target>|bundle]                  # 内网管理员只读排障，bundle 默认脱敏
 labmon serve [--port 8765] [--public-port 8766]                          # 内网与公网双入口（均绑 127.0.0.1，公网交隧道转发；项目按登记加载）
 labmon service install [--port 8765] [--public-port P] [--interval 秒]   # 托管到 macOS launchd 或 Linux systemd（见 docs/deploy.md）
 labmon service status                                                    # 查看服务状态、已登记项目与入口地址

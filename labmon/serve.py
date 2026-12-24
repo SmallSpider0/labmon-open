@@ -151,7 +151,7 @@ from . import renew as R
 from . import users as U
 from . import wait_hint, waits as WT
 from . import workerctl as W
-from .worker.pure import clean_dep_pairs
+from .collect import project_lite_projection
 from .worker import DOMAIN, queue_stop_path  # pyright: ignore[reportGeneralTypeIssues]  worker 门面按 _EXPORTS 动态导出
 from . import api as A
 from . import i18n
@@ -442,51 +442,6 @@ def _project_projection(snap: dict, viewer: U.Ident, pid: str) -> dict:
     return view
 
 
-def project_lite_projection(view: dict, *, window_s: int = 48 * 3600) -> dict:
-    """只裁剪已授权的完整视图。窗口锚定采集时间，版本与完整视图一致。"""
-    jobs = view.get("jobs") or []
-    since = (view.get("generated") or 0) - window_s
-    lanes = {lane["id"]: dict(total=0, done=0, active=0) for lane in view.get("lanes") or [] if "id" in lane}
-    by_group: dict[str, list[dict]] = {}
-    deps: set[str] = set()
-    included = []
-    for j in jobs:
-        done = j.get("status") == "done"
-        if (lane := j.get("lane")) is not None:
-            if lane not in lanes:
-                lanes[lane] = dict(total=0, done=0, active=0)
-            lanes[lane]["total"] += 1
-            lanes[lane]["done" if done else "active"] += 1
-        if (gid := j.get("group")) is not None:
-            by_group.setdefault(gid, []).append(j)
-        keep = not done or any(j.get(k) is not None and j[k] >= since for k in ("start_ts", "end_ts", "log_mtime"))
-        included.append(keep)
-        if keep:
-            for key in ("deps", "wait"):
-                deps.update(name for p, name in clean_dep_pairs(j.get(key)) if p == view.get("id"))
-
-    groups = []
-    for g in view.get("groups") or []:
-        members = by_group.get(g["id"], [])
-        # 与 page.js 的 buildGroupFinMap 一致，取所有正结束时间中的最大值。
-        fin = max((j.get("end_ts") or 0 for j in members), default=0)
-        groups.append({**g, **C.project_job_counts(members), "fin_ts": max(0, fin)})
-    kept = []
-    for j, keep in zip(jobs, included):
-        if keep:
-            kept.append(j)
-        elif j.get("id") in deps:
-            ref = {k: j[k] for k in ("id", "lane", "host", "group", "hold", "status", "start_ts", "end_ts") if k in j}
-            kept.append(dict(ref, dep_ref=True))
-    curves = ("history", "util_hourly", "cpu_hourly")
-    meta = dict(window_s=window_s, timeline_since=since, jobs_total=len(jobs), jobs_included=len(kept),
-                jobs_omitted=len(jobs) - len(kept), history_omitted=any(view.get(k) for k in curves),
-                lane_job_counts=lanes, kpi_jobs=C.project_job_counts([j for j in jobs if not j.get("hold")]))
-    lite = {k: v for k, v in view.items() if k not in curves}
-    lite.update(jobs=kept, groups=groups, lite=True, lite_meta=meta)
-    return lite
-
-
 def _project_jobs(view: dict, query: dict) -> dict:
     """先筛选再定位。定位与分页共用明细表顺序，等序项沿用快照次序。"""
     lane, group, status = query.get("lane"), query.get("group"), query.get("status")
@@ -775,6 +730,7 @@ class _Collector:
         self.runs = 0                # 已完成的采集轮数
         self.offline: _OfflineHTML | None = None
         self.html_written: tuple[float, tuple[str, str]] | None = None
+        self.last_elapsed: float | None = None
         self.last_end = 0.0
         self.generation = secrets.token_hex(8)  # 服务重启或同名项目重建后，旧页面不能认错轮次
         self._last_target = 0        # 异步已受理的最大轮号，排队中的下一轮也算
@@ -820,6 +776,7 @@ class _Collector:
                 if self.woken:
                     self.wake.clear()
             with self.round:
+                start = time.monotonic()
                 try:
                     error = self.once()
                 except Exception as exc:  # 读租约、重载配置或记录故障本身也可能失败，仍须结算这一轮
@@ -828,6 +785,7 @@ class _Collector:
                         log(f"采集轮次异常：{type(exc).__name__}")
             with self.cond:
                 self.runs += 1
+                self.last_elapsed = round(time.monotonic() - start, 3)
                 self.last_end = time.time()
                 self.progress.finish(self.last_end, error is None)
                 self._results[self.runs] = self.last_end, error
@@ -3250,6 +3208,34 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, PO.manage_data(snapshot(), who=who))
         except ConfigError as x:
             return self._json(409, {"error": str(x)})
+
+    def _get_admin_diag(self, who: U.Ident, path: str) -> None:
+        from . import diag
+
+        def current_snapshot():
+            # 在诊断的 without_imports 范围内读取，避免触发旧数据迁移。
+            return live_snapshot(self._live_overview)
+
+        q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        try:
+            projection = path == "/api/admin/diag/projection"
+            if any(q[k] not in ("0", "1", "false", "true") for k in ("redact", "lite", "only_abnormal") if k in q):
+                raise ValueError
+            redact = q.get("redact") in ("1", "true")
+            limit = int(q.get("limit", "10" if projection else "20"))
+            if "/host/" in path:
+                out = diag.host_diag(unquote(path.rsplit("/", 1)[1]), redact, limit)
+            elif projection:
+                out = diag.projection_diag(q.get("target", ""), q.get("as_user", who.name),
+                                           q.get("lite") in ("1", "true"), limit, redact, live_snapshot=current_snapshot)
+            else:
+                out = diag.system_diag(q.get("sections", ""), q.get("only_abnormal") not in ("0", "false"),
+                                       limit, int(q.get("since_s", "3600")), redact, board=self.board, live_snapshot=current_snapshot)
+        except ValueError:
+            return self._json(400, {"error": "诊断参数无效"})
+        except LookupError:
+            return self._json(404, {"error": "诊断对象不存在"})
+        return self._json(200, out)
 
     def _get_admin_deploy(self, who: U.Ident, path: str) -> None:
         qs = parse_qs(urlsplit(self.path).query)
@@ -6211,6 +6197,9 @@ ROUTES = [
     _R("GET", r"/api/colab/provider/poll", PROVIDER, handler="_get_colab_provider_poll"),                                      # Colab 供给侧出站 HTTPS 长轮询（#1170，专用 Provider 令牌）
     _R("POST", r"/api/colab/provider/heartbeat", PROVIDER, handler="_api_colab_provider_heartbeat"),                           # Colab 供给侧周期心跳与会话快照（#1170，专用 Provider 令牌）
     _R("POST", r"/api/colab/provider/ack", PROVIDER, handler="_api_colab_provider_ack"),                                       # Colab 供给侧白名单指令回执（#1170，专用 Provider 令牌）
+    _R("GET", r"/api/admin/diag", "admin", admin=True, lan=True, handler="_get_admin_diag"),
+    _R("GET", r"/api/admin/diag/projection", "admin", admin=True, lan=True, handler="_get_admin_diag"),
+    _R("GET", r"/api/admin/diag/host/([^/]+)", "admin", admin=True, lan=True, handler="_get_admin_diag"),
     _R("GET", r"/api/admin/deploy", "deploy", admin=True, lan=True, handler="_get_admin_deploy"),   # 部署与按需只读自诊（#164、#536）：只在内网入口
     _R("GET", r"/api/admin/backup", "backup", admin=True, lan=True, handler="_get_admin_backup"),   # 冷备（#163）：笔记本每天经内网入口来取一份（backup pull），不含秘密；公网入口不给（#17）
     _R("POST", r"/api/admin/deploy", "deploy", admin=True, lan=True, handler="_api_admin_deploy"),  # 收 git bundle 快进、重启：等于在这台上跑新代码，只在内网入口

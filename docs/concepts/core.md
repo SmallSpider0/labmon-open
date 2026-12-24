@@ -155,7 +155,7 @@
 <a id="c30"></a>
 ### 30. 主机缺省值、worker 过期门槛、进程存活与「worker 慢」
 
-- **唯一实现（全量）**：`config.host_defaults`、`config.PORT`、`worker.pure.STALE_S`（`config.STALE_S`、`STATUS_STALE_S` 共用）；进程探活 `worker.common.alive`、`overview._alive_sh` / `_clock_alive`、`labmon_agent._stale_alive` / `_worker_running`；慢与在线判定 `overview.worker_slow`、`config.worker_on` / `host_online`、worker `common.Laps`；页面 `wkDownWord`（overview_js/core.js）
+- **唯一实现（全量）**：`config.host_defaults`、`config.PORT`、`worker.pure.STALE_S`（`config.STALE_S`、`STATUS_STALE_S` 共用）；进程探活 `worker.common.alive`、`overview._alive_sh` / `_clock_alive`、`labmon_agent._stale_alive` / `_worker_running`；慢与在线判定 `config.worker_slow`、`config.worker_on` / `host_online`、worker `common.Laps`；页面 `wkDownWord`（overview_js/core.js）
 - **口径**：**主机缺省值、worker 过期门槛、进程存活与「worker 慢」**：状态过期统一用 `worker.pure.STALE_S`；过期时额外核对 `worker.pid` 存活（SSH 夹带在采集命令中，Agent 节流调 `ls`），进程仍存活则判为 `worker_slow`（页面标「worker 慢」，不触发自动拉起），并记单轮慢阶段日志；“worker 在管”统一调 `config.worker_on`（新鲜或慢）。
 
 <a id="c31"></a>
@@ -287,7 +287,7 @@
 <a id="c199"></a>
 ### 199. HTTP 静态哈希缓存、多级响应/ETag/304、Keep-Alive、gzip 与后台降频轮询
 
-- **唯一实现（全量）**：`collect.static_assets`、`collect.render_page`；`serve.Server` / `Listener` / `Handler`（`_send`、`_send_packed`、`_pack_response`、`_packed_raw`、`_ver_cache_get` / `_ver_cache_put` / `_ver_cache_load`、`_perm_sig`、`_overview_cache_parts`、`_vis_cache_parts`、`_proj_snap_entry`、`_project_projection`、`_OVERVIEW_CACHE` 等单版本缓存、`_make_etag`、`_etag_matches`）；`users.perm_sig`；项目内容版本与状态计数 `collect.project_revisions` / `collect.project_job_counts`，首屏与按需读取 `serve.project_lite_projection` / `_project_jobs` / `_project_resources`；前端 `etagFetch` / `etagClear` / `visPoll`（common.js）
+- **唯一实现（全量）**：`collect.static_assets`、`collect.render_page`；`serve.Server` / `Listener` / `Handler`（`_send`、`_send_packed`、`_pack_response`、`_packed_raw`、`_ver_cache_get` / `_ver_cache_put` / `_ver_cache_load`、`_perm_sig`、`_overview_cache_parts`、`_vis_cache_parts`、`_proj_snap_entry`、`_project_projection`、`_OVERVIEW_CACHE` 等单版本缓存、`_make_etag`、`_etag_matches`）；`users.perm_sig`；项目内容版本与状态计数 `collect.project_revisions` / `collect.project_job_counts`，首屏与按需读取 `collect.project_lite_projection` / `serve._project_jobs` / `_project_resources`；前端 `etagFetch` / `etagClear` / `visPoll`（common.js）
 - **口径**：**HTTP 静态哈希缓存、多级响应/ETag/304、Keep-Alive、gzip 与后台降频轮询**：HTTP 模式下大块 JS/CSS 拆为带 12 位内容哈希的内存白名单资源 `GET /assets/*`（`immutable` + 哈希作 `ETag`）；总览 HTTP 视图走 `lite=True` 剥离重字段并拆出单机曲线、算力池与共享主机 24h/7d/30d 历史曲线、7 天占用与共享盘明细 4 个按需只读接口。`overview.SERIES_KEEP_S` 保留 30 天资源采样，窗口由 `pool.POOL_SERIES_RANGES` 定义。总览占用仍用 7 天的 `overview.KEEP_S`。服务端启用 HTTP/1.1 Keep-Alive（15s）、原生 gzip（≥1024 B）与多级版本签名缓存（写回前复核版本防撤权穿透）实现 304 零重算短路；前端共用 `etagFetch` 与后台暂停轮询 `visPoll`。在线项目页、快照、任务和资源由 `serve._proj_snap_entry` 复核，按查看者、角色、语言及响应种类原地覆盖。`announcements.cache_sig(who)` 只取总览中影响公告的范围与暂停期限。事件接口另经 `_vis_cache_parts` 跟踪总览占用。`_project_projection` 复用 `colab_pool.views.filter_project_snapshot_for_viewer`，叠加本地化告警与公告。`collect.project_revisions` 统一计算[分区版本](../schema.md#项目内容版本)，`_project_scope` 供总版本与资源弱 ETag 共用。`project_lite_projection` 复用采集的 `collect.project_job_counts`，`_project_jobs_query` 复用 `_queue_page`。[任务和资源接口](../api.md#首屏与任务明细)只读完整授权视图。
 
 <a id="c206"></a>
@@ -331,3 +331,9 @@
 
 - **唯一实现（全量）**：`collect._host_sample` / `run_probe`、`probe._gpu_procs`、`agent.probe_for_project`、`collect._idle_inputs` / `_idle_probe_sig` / `_reuse_idle` / `_remember_idle`、`store.has_unsettled_usage`
 - **口径**：**项目空闲核对与同机公共采样**。后台 SSH 探针经 `collect.run_probe` 复用同一主机同代、同连接与挂载配置的公共样本，`probe._gpu_procs` 与项目检查、队列仍现场读取。Agent 经 `agent._load_state(readonly=True)` 复用同一文件版本，叠加心跳后由 `probe_for_project` 裁剪并复制。池入口沿用物理机代读。`collect._RoundState.read_locked` 在原有叶子锁内复核文件签名，整轮只在磁盘变化时重读。`_idle_inputs` 复用 `worker.pure.probe_hashes`、`_hist_gpu_active_mask`、`_probe_mounts`、`health.status_active_projects`、`_worker_has_work`、权限与事件版本和结算检查。`_remember_idle` 只记成功发布的无告警空闲快照，`_reuse_idle` 用 `_storage` 重算存储告警并核对磁盘版本与心跳期限。唤醒轮走完整发布，见[快照新鲜度](../api.md#项目快照新鲜度)。
+
+<a id="c249"></a>
+### 249. 内网只读诊断与脱敏
+
+- **唯一实现（全量）**：`diag.system_diag`、`projection_diag`、`host_diag`，共用 `_names`、`_tail`、`_events`、`_page`。
+- **口径**：进程与存储复用 `deploy.diag`、`store.stats`。投影复用 `users.view`、`users.visible` 与项目页投影，只比较计数与缺项。诊断期间 `store.without_imports` 禁止自动迁移。CLI 只传参和显示结果。

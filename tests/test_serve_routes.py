@@ -83,7 +83,8 @@ class ServeRoutesTableSmallTest(SmallTest):
 
     def test_routes_table_policies_and_order(self) -> None:
         lan_gets = {r.path.pattern for r in S.ROUTES if r.method == "GET" and r.lan}
-        self.assertEqual(lan_gets, {r"/api/host/maint", r"/api/admin/backup", r"/api/admin/deploy", r"/api/users", r"/api/pools/options"})
+        self.assertEqual(lan_gets, {r"/api/host/maint", r"/api/admin/diag", r"/api/admin/diag/projection", r"/api/admin/diag/host/([^/]+)",
+                          r"/api/admin/backup", r"/api/admin/deploy", r"/api/users", r"/api/pools/options"})
         for p in ("/login", "/favicon.ico", "/manifest.webmanifest", "/apple-touch-icon.png", "/healthz"):
             self.assertEqual(S.route_of("GET", p).scope, S.OPEN, p)
         for p in ("/api/agent/poll", "/api/agent/bundle"):

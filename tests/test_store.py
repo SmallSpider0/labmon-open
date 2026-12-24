@@ -136,7 +136,12 @@ class StoreSchemaAndIndexPlanTest(_IsolatedStoreCase, MediumTest):
         st = DB.stats()
         self.assertTrue(st["exists"])
         self.assertEqual(st["journal_mode"], "wal")
-        self.assertEqual(st["rows"], {"events": 5, "hostlog": 1, "usage": 2, "history": 1})
+        core = {"events": 5, "hostlog": 1, "usage": 2, "history": 1}
+        self.assertEqual({table: st["rows"][table] for table in core}, core)
+        for table in ("store_meta", "event_hosts", "project_totals"):
+            self.assertIn(table, st["rows"])
+        self.assertEqual(st["event_kinds"], {"report": 1, "report_triage": 1, "config": 1, "override": 1, "session_notify": 1})
+        self.assertEqual(st["event_kinds_total"], 5)
 
         # 验证关键查询全部命中复合索引，无全表 SCAN；且 events / hostlog 不含固化派生列 cat
         conn = sqlite3.connect(str(DB.db_path()))
