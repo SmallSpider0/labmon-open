@@ -1676,6 +1676,39 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
             self._check_owner_send(project, alert, 2001 + 2 * SV.PUSH_AGAIN_S)
             self.assertFalse(load_json(sf, {}).get("escalated_blocked"))
 
+    def test_dnd_end_retries_pending_owner_alerts(self):
+        from labmon import records as RC, serve as SV
+        from labmon.state import load_json
+
+        project, sf, alert = self._owner_alert()
+        S.set_user_push("boss1", {"dnd_enabled": True})
+        alerts = [alert, {"key": "disk_low:h", "msg": "磁盘不足", "to": "both"}]
+        t = _cn_ts(2026, 3, 2, 7, 59)
+        project.push_owner([], t - 60)
+        self.assertEqual(project.push_owner(alerts, t), ["任务失败", "磁盘不足"])
+        self.assertEqual(project.push_owner(alerts, t + 30), [])
+        self.assertEqual(SV.Project("demo").push_owner(alerts, t + 50), [])
+        S._pending.join()
+        self.assertFalse(self.reqs)
+        rows = RC.records(cat="notify", to="boss1", ncat="project_alert")
+        self.assertEqual([r["code"] for r in rows], ["dnd", "dnd"])
+        self.assertEqual(project.push_owner(alerts, t + 120), ["任务失败", "磁盘不足"])
+        S._pending.join()
+        self.assertEqual(len(self.reqs), 1)
+        self.assertFalse(load_json(sf, {}).get("escalated_blocked"))
+        self.assertEqual(project.push_owner(alerts, t + 180), [])
+
+    def test_dnd_keeps_single_receipt_past_six_hours(self):
+        from labmon import records as RC, serve as SV
+
+        project, _, alert = self._owner_alert()
+        S.set_user_push("boss1", {"dnd_enabled": True})
+        t = _cn_ts(2026, 3, 2, 0)
+        self.assertEqual(project.push_owner([alert], t), ["任务失败"])
+        self.assertEqual(project.push_owner([alert], t + SV.PUSH_AGAIN_S + 1), [])
+        self.assertEqual([r["code"] for r in RC.records(cat="notify", ncat="project_alert")], ["dnd"])
+        self._check_owner_send(project, alert, t + 8 * 3600)
+
     def test_blocked_reappearance_and_regular_config_change(self):
         from labmon import records as RC, serve as SV
         project, _, alert = self._owner_alert()

@@ -76,7 +76,7 @@ from pathlib import Path
 from . import lan as L
 from . import lease as LS
 from .config import GIB, LEGACY_POOL_KEYS, POOL, ConfigError, _read_toml, all_hosts, check_fleet_manage, check_legacy_pool, fmt_time, guest_host, host_defaults, hosts_file, is_pool_id, is_promoted_fleet, is_shared_host, member_manage_state, parse_time, set_fleet_keys  # noqa: F401
-from .health import down_notice, lease_notice, lease_severity, up_notice, container_step, lease_due, link_step
+from .health import down_notice, lease_notice, lease_severity, up_notice, container_step, lease_due, link_quiet, link_step
 from .health import lease_end as _lease_end
 from .records import log_events
 from .state import append_row, load_json, load_json_strict, save_json, snapshot, state_dir as _state_dir
@@ -1316,7 +1316,9 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
         st["error"] = err
         st["idle_since"] = None
         st.pop("idle_cards", None)
-        if link_step(cast("LinkState", st), False, t) == "down":
+        step = link_step(cast("LinkState", st), False, t)
+        maintenance = step in ("down", "retry") and _link_silenced(s, t)
+        if step == "down" or (step == "retry" and not maintenance):
             from .config import fleet_host_id
             last_ok = (st.get("sample") or {}).get("t") if isinstance(st.get("sample"), dict) else None
             if FO.host_op_grace(s["id"], fid=fleet_host_id(s), now=t, last_ok=last_ok) is None:
@@ -1326,17 +1328,17 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
                 why = notice("expired") if end and t >= end - 3600 else notice("connection_error", error=err)
                 st["down"] = why
                 msg = down_notice(label, st["since"], why)
-                _event("fleet_down", s["id"], msg, t, s["holder"])
-                if _link_silenced(s, t):
-                    st["link_muted"] = True
-                if not st.get("link_muted") and not FO.host_fault(s["id"]):
+                if step == "down":
+                    _event("fleet_down", s["id"], msg, t, s["holder"])
+                quiet = link_quiet(cast("LinkState", st), step, maintenance)
+                if not quiet and not FO.host_fault(s["id"]):
                     out.append(msg)
     else:
         FO.clear_host_fault(s["id"])
         if link_step(cast("LinkState", st), True, t, prior_ok=suppress_up) == "up":
             msg = up_notice(label, t - st["since"])
             _event("fleet_up", s["id"], msg, t, s["holder"])
-            if not suppress_up and not st.get("link_muted") and not _link_silenced(s, t):
+            if not link_quiet(cast("LinkState", st), "up", _link_silenced(s, t)) and not suppress_up:
                 out.append(msg)
         if a["started"] and st.get("started") != a["started"]:
             st.pop("guard_repair_at", None)

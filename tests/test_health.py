@@ -29,10 +29,41 @@ class LinkNotificationTest(SmallTest):
         self.assertEqual(len(self.sample(340, True)[1]), 1)
         self.sample(350, False)
         self.assertEqual(self.sample(550, False), ("down", []))
+        self.assertEqual(self.sample(555, False), ("down", []))
         self.sample(560, True)
         self.assertEqual(self.sample(570, True), ("ok", []))
         self.sample(340 + H.ALERT_COOLDOWN_S, False)
         self.assertEqual(len(self.sample(540 + H.ALERT_COOLDOWN_S, False)[1]), 1)
+
+    def test_maintenance_end_rechecks_failure_once(self):
+        for t, context in [(0, mock.patch.object(maint, "until", return_value=500)),
+                           (6000, mock.patch.object(O, "maintenance_hosts", return_value={"a"}))]:
+            with context:
+                self.sample(t + 100, False)
+                for dt in (300, 400):
+                    self.assertEqual(self.sample(t + dt, False), ("down", []))
+            state, msgs = self.sample(t + 600, False)
+            self.assertEqual((state, len(msgs)), ("down", 1))
+            self.assertIn("掉线", msgs[0])
+            self.assertEqual(self.sample(t + 2400, False), ("down", []))
+            self.sample(t + 2410, True)
+            self.assertIn("恢复", self.sample(t + 2420, True)[1][0])
+
+    def test_recovered_during_maintenance(self):
+        with mock.patch.object(maint, "until", return_value=500):
+            for t in (100, 300, 350, 400):
+                self.assertFalse(self.sample(t, t > 300)[1])
+        self.assertEqual(self.sample(600, True), ("ok", []))
+
+    def test_quiet_offline_survives_maintenance_end(self):
+        from labmon import config as CF
+        self.h = CF.host_defaults(dict(id="a", transport="agent", quiet_offline=True))
+        with mock.patch.object(O, "maintenance_hosts", return_value={"a"}):
+            self.sample(100, False)
+            self.assertEqual(self.sample(300, False), ("down", []))
+        self.assertEqual(self.sample(600, False), ("down", []))
+        self.sample(700, True)
+        self.assertEqual(self.sample(800, True), ("ok", []))
 
     def test_planned_and_draining(self):
         for t, context in [(100, mock.patch.object(maint, "until", return_value=500)),

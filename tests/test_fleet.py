@@ -360,6 +360,31 @@ class TickTest(SmallTest):
         r = self.out[s["id"]]
         return (r, None) if r else (None, "Connection refused")
 
+    def test_maintenance_end_rechecks_failure_once(self):
+        from labmon import maint
+        c = cfg()
+        self.out["a"] = None
+        with unittest.mock.patch.object(maint, "until", return_value=T0 + 500):
+            for dt in (100, 300, 400):
+                self.assertFalse(F.tick(T0 + dt, self.fetch, c, force="a"))
+        msgs = F.tick(T0 + 600, self.fetch, c, force="a")
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("掉线", msgs[0])
+        self.assertFalse(F.tick(T0 + 2400, self.fetch, c, force="a"))
+        self.assertEqual(sum(r["kind"] == "fleet_down" for r in records()), 1)
+        self.out["a"] = KA
+        self.assertFalse(F.tick(T0 + 2500, self.fetch, c, force="a"))
+        self.assertIn("恢复", F.tick(T0 + 2600, self.fetch, c, force="a")[0])
+
+    def test_recovered_during_maintenance(self):
+        from labmon import maint
+        c = cfg()
+        with unittest.mock.patch.object(maint, "until", return_value=T0 + 500):
+            for dt in (100, 300, 350, 400):
+                self.out["a"] = KA if dt > 300 else None
+                self.assertFalse(F.tick(T0 + dt, self.fetch, c, force="a"))
+        self.assertFalse(F.tick(T0 + 600, self.fetch, c, force="a"))
+
     def test_maintenance_suppresses_link_pair(self):
         from labmon import maint
         c = cfg()

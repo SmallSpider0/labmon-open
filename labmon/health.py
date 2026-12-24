@@ -332,7 +332,7 @@ def alert_summary(kind: str, phase: str, details: list[tuple[str, str]], *, lang
 class LinkState(TypedDict, total=False):
     ok_streak: int
     link_recovered: float
-    link_muted: bool
+    link_muted: bool | Literal["cooldown"]
     fails: int
     since: float | None
     down: str | None
@@ -360,9 +360,10 @@ def deploying(t: float) -> bool:
     return bool(started and 0 <= t - started < DEPLOY_GRACE_S)
 
 
-def link_step(hs: LinkState, ok: bool | None, t: float, down_s: float = DOWN_S, *, prior_ok: bool = False) -> Literal["down", "up"] | None:
+def link_step(hs: LinkState, ok: bool | None, t: float, down_s: float = DOWN_S, *, prior_ok: bool = False) -> Literal["down", "up", "retry"] | None:
     """连通状态（唯一一处）：记下这一次探测，返回 "down"（这次刚够掉线：连续至少 2 次、
     持续 down_s 秒连不上，缺省 DOWN_S）、"up"（掉线后连续两次连通）或 None。判掉线后由调用方写 hs["down"] = 原因；since 留到恢复后再清。
+    "retry" 表示维护时静音的掉线仍在持续，仅复核通知，不重复记事件。
     prior_ok 表示本次探测前已另行确认连通（平台操作善后），本次也成功才恢复。
     ok 为 None 是这次没探（本机不在内网）：不计连不上，还没判掉线的计数清零（离开内网前那一次连不上不算数，回来后重新计）。"""
     if not ok:
@@ -390,11 +391,23 @@ def link_step(hs: LinkState, ok: bool | None, t: float, down_s: float = DOWN_S, 
     if TYPE_CHECKING:
         # 首次失败写入 since，连续失败期间沿用。
         assert "since" in hs and hs["since"] is not None
+    if hs.get("down") and hs.get("link_muted") is True:
+        return "retry"
     if hs["fails"] >= 2 and t - hs["since"] >= down_s and not hs.get("down"):
         # 仍返回真实状态跃迁供事件和调度使用，同轮掉线、恢复成对静音。
-        hs["link_muted"] = "link_recovered" in hs and t - hs["link_recovered"] < ALERT_COOLDOWN_S
+        hs["link_muted"] = "cooldown" if "link_recovered" in hs and t - hs["link_recovered"] < ALERT_COOLDOWN_S else False
         return "down"
     return None
+
+
+def link_quiet(hs: LinkState, step: str, maintenance: bool) -> bool:
+    """维护只暂缓掉线推送，冷却期复发则整轮静音。恢复时清掉本轮标记。"""
+    if step == "up":
+        return bool(hs.pop("link_muted", False)) or maintenance
+    if hs.get("link_muted") == "cooldown":
+        return True
+    hs["link_muted"] = maintenance
+    return maintenance
 
 
 def host_down_why(caps: HostCaps, *, lease_expired: bool = False, platform_up: bool | None = None) -> str:

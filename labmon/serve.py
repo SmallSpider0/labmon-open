@@ -952,7 +952,7 @@ class Project(_Collector):
         if not private:
             account = U.account(U.owner_of(self.id))
         to = [account["name"]] if account else U.admins()
-        version = S.push_version(to) if versions and to else None
+        version = S.push_version(to, now=t) if versions and to else None
         blocked = {k for k, v in versions.items() if v == version and k in esc_pushed and k not in absent}
         retry = versions.keys() - blocked
         for key in retry:
@@ -1020,11 +1020,11 @@ class Project(_Collector):
         self.pushed = next_seen
         if not new_msgs or not to:
             return []
-        version = version or S.push_version(to)
+        version = version or S.push_version(to, now=t)
         handled: list[str] = []
         title = {"project": self.cfg.get("title") or self.id}
         messages: list[str] = [i18n.notice("project", title="project_title", title_params=title, message=m) for m in new_msgs]
-        delivery = notify(messages, to=to, cat="project_alert", handled=handled.extend)
+        delivery = notify(messages, to=to, cat="project_alert", handled=handled.extend, now=t)
         if delivery is None and not handled:
             for key in regular:
                 self.pushed.pop(key, None)

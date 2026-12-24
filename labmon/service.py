@@ -144,7 +144,7 @@ def _render(msgs: list[str], lang: str) -> _Rendered:
 
 def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *, cat: str,
            sent: _Receipt | None = None, only: tuple[str, ...] | None = None,
-           handled: _Receipt | None = None, severity: str = P.DEFAULT_SEVERITY) -> _Delivery | None:
+           handled: _Receipt | None = None, severity: str = P.DEFAULT_SEVERITY, now: float | None = None) -> _Delivery | None:
     """系统通知：只收给用户看的文字（掉线与恢复、租期、预备续租、借用、共享盘、平台操作结果；只给实验会话的项目告警与 wake 不进来，#142）。
     to=None 时广播给管理员，to=[] 不发送（现有的提醒都是）：macOS 上弹窗，推给已配置个人推送的管理员（#167、#405，同一目标同文只推一次）；
     to 给了几个账号（#167：主机掉线恢复给能用它的人、普通用户项目的告警给主人），只推到他们各自在「我的账号」填的，不弹窗。
@@ -218,7 +218,7 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
             code, reason = "muted", P.muted_reason(cat)
         elif level == "info" and not c.get("include_info"):
             code, reason = "info_muted", "未开启例行回执"
-        elif level != "urgent" and P.dnd_active(c):
+        elif level != "urgent" and P.dnd_active(c, now):
             code, reason = "dnd", P.DND_REASON
         else:
             targets.append((n, c, lang, batch, level))
@@ -393,15 +393,22 @@ def user_push_file(name: str) -> Path:
     return _notify_root() / "notify.d" / f"{name.lower()}.toml"
 
 
-def push_version(names: list[str]) -> str:
-    """配置原子替换时文件身份变化，签章只取账号和文件元数据。"""
+def push_version(names: list[str], *, now: float | None = None) -> str:
+    """按收件人、配置文件身份和项目告警免打扰状态去重。"""
     if os.environ.get("LABMON_NO_NOTIFY"):
         return ""
     versions = []
     for name in sorted(n.lower() for n in names):
         try:
             info = user_push_file(name).stat()
-            versions.append(f"{name}:{info.st_ino}:{info.st_mtime_ns}")
+            version = f"{name}:{info.st_ino}:{info.st_mtime_ns}"
+            try:
+                c = user_push(name)
+            except ConfigError:
+                c = None  # 配置错误由 notify 记审计，文件更新后重试。
+            if c and P.enabled(c, "project_alert") and P.dnd_active(c, now):
+                version += ":dnd"
+            versions.append(version)
         except OSError:
             versions.append(name)
     return "|".join(versions)
