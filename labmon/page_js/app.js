@@ -100,6 +100,7 @@ function resetPageProjectState(nextId = "") {
   if (JQ_T) { if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(JQ_T); JQ_T = 0; }
   clearTimeout(NETT); NETT = 0; NETN = 0;
   OFFLINE = null; BUSY = false; ACK_NW_ERR = "";
+  ESC_ERR = ""; ESC_MSG = ""; ESC_BUSY_KEYS.clear(); clearTimeout(ESC_MSG_T); ESC_MSG_T = 0;
   GF_AUTO_ALL = false;
   GSQ.id = null; GSQ.t = 0;
   JTAP.id = null; JTAP.t = 0;

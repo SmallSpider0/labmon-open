@@ -138,7 +138,8 @@ function render() {
   const colsFlip = prevCols && prevCols.nextFlipTs != null && NOW >= prevCols.nextFlipTs ? 1 : 0;
   let colsMeta = null;
   const annKey = canCache ? `${EMBED ? 1 : 0}|${D.id || ""}|${PG_DATA_VER}|${lang}|${wallMin}` : null;
-  const topKey = canCache ? `${EMBED ? 1 : 0}|${LIVE ? 1 : 0}|${D.id || ""}|${PG_DATA_VER}|${rev.summary || ""}|${rev.jobs || ""}|${nowMin}|${wallMin}|${stale ? 1 : 0}|${OFFLINE ? 1 : 0}|${BUSY ? 1 : 0}|${ACK_NW_ERR}|${SS.get("agal", false) ? 1 : 0}|${ME?.account || ""}|${ME?.name || ""}|${lang}|${theme}` : null;
+  const escKey = `${pgEscalationsKey(D)}|${SS.get("escFoldSig", "")}|${ESC_ERR}|${ESC_MSG}|${[...ESC_BUSY_KEYS].sort().join(",")}`;
+  const topKey = canCache ? `${EMBED ? 1 : 0}|${LIVE ? 1 : 0}|${D.id || ""}|${PG_DATA_VER}|${rev.summary || ""}|${rev.jobs || ""}|${nowMin}|${wallMin}|${stale ? 1 : 0}|${OFFLINE ? 1 : 0}|${BUSY ? 1 : 0}|${ACK_NW_ERR}|${escKey}|${SS.get("agal", false) ? 1 : 0}|${ME?.account || ""}|${ME?.name || ""}|${lang}|${theme}` : null;
   const pushDismissed = typeof pushRecommendDismissed === "function" ? (pushRecommendDismissed("project_push") ? 1 : 0) : 0;
   const pushKey = canCache ? `${EMBED ? 1 : 0}|${LIVE ? 1 : 0}|${D.id || ""}|${PG_DATA_VER}|${ME?.account || ""}|${ME?.name || ""}|${D.owner || ""}|${lang}|${wallMin}|${pushDismissed}` : null;
   const kpiKey = canCache ? `${D.id || ""}|${PG_DATA_VER}|${rev.summary || ""}|${rev.jobs || ""}|${rev.resources || ""}|${resStateKey()}|${KPI_OPEN || ""}|${lang}|${nowMin}|${pgNoWorkKey(D)}|${D.all_done_ts ?? ""}` : null;
@@ -380,10 +381,12 @@ onPage(document, "click", e => {
     return;
   }
   if (FMENU && !e.target.closest?.(".fmw")) closeFilterMenu(false);
-  const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-jstatus],[data-jlane],[data-jpage],[data-jretry],[data-res-retry],[data-switch-retry],[data-gid],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-ack-nw],[data-tlkey],[data-gsq],rect.j");
+  const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-jstatus],[data-jlane],[data-jpage],[data-jretry],[data-res-retry],[data-switch-retry],[data-gid],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-ack-nw],[data-esc-toggle],[data-esc-resolve],[data-tlkey],[data-gsq],rect.j");
   if (!t) { if (e.target.closest?.("#tlbox")) depHover(null); return; }      // 点时间线空白处：取消依赖高亮（触屏）
   if (t.matches("[data-switch-retry]")) { SWITCH_ERR = ""; render(); poll(); return; }
   if (t.matches("[data-ack-nw]")) { ackNoWorkClick(t); return; }
+  if (t.matches("[data-esc-toggle]")) { toggleEscalationsFold(); return; }
+  if (t.matches("[data-esc-resolve]")) { resolveEscalationClick(t); return; }
   else if (t.matches("[data-gsq]")) { e.preventDefault(); gsqClick(t.dataset.gsq); }      // 不让外面的 <details> 自己开合
   else if (t.matches("[data-gid]")) selectGroupFilter(t.dataset.gid);
   else if (t.matches("[data-now]")) collectNow();

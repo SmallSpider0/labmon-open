@@ -1223,6 +1223,57 @@ async function ackNoWorkRequest(pid, key) {
   if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
   return j;
 }
+// 项目人工介入待办共用映射、相对时间与请求（#1774）
+const ESCALATION_REASON_KEYS = {
+  auth_or_external: "common.esc_reason_auth",
+  decision_gate: "common.esc_reason_decision",
+  stalled: "common.esc_reason_stalled",
+  safety_stop: "common.esc_reason_safety",
+};
+const escalationReasonLabel = reason => {
+  const k = ESCALATION_REASON_KEYS[reason];
+  return k ? t(k) : String(reason || "");
+};
+const escalationHoldingMeta = holding => {
+  if (holding === "blocked") return {label: t("common.esc_holding_blocked"), cls: "b-warn", isBlocked: true};
+  if (holding === "partial") return {label: t("common.esc_holding_partial"), cls: "b-mute", isBlocked: false};
+  return {label: String(holding || ""), cls: "b-mute", isBlocked: false};
+};
+function escalationRelTime(tsSec, nowSec = Date.now() / 1000) {
+  const n = Number(tsSec);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  const ref = Number.isFinite(Number(nowSec)) && Number(nowSec) > 0 ? Number(nowSec) : Date.now() / 1000;
+  const diff = Math.max(0, Math.floor(ref - n));
+  if (diff < 60) return t("common.esc_rel_just");
+  const mins = Math.floor(diff / 60);
+  if (mins < 60) return t("common.esc_rel_min", {n: mins});
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return t("common.esc_rel_hr", {n: hrs});
+  return t("common.esc_rel_day", {n: Math.floor(hrs / 24)});
+}
+function openEscalations(list) {
+  if (!Array.isArray(list) || !list.length) return [];
+  return list
+    .filter(x => x && typeof x === "object" && (!x.status || x.status === "open") && typeof x.key === "string" && x.key)
+    .slice()
+    .sort((a, b) => {
+      const ba = a.holding === "blocked" ? 0 : 1, bb = b.holding === "blocked" ? 0 : 1;
+      if (ba !== bb) return ba - bb;
+      return (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0);
+    });
+}
+/**
+ * 标记项目人工介入待办为已处理（POST /api/projects/<id>/escalations/resolve）。
+ * @param {string} pid
+ * @param {string} key
+ */
+async function resolveEscalationRequest(pid, key) {
+  const url = `${apiRootPrefix()}api/projects/${encodeURIComponent(pid)}/escalations/resolve`;
+  const r = await postJSON(url, {key});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  return j;
+}
 // 告警栏：给用户的进红框；只给实验会话的收进紧跟着的一行「给实验会话的提示」，默认折叠（open 由页面记在本机设置里，details.agal 开合时存）
 /**
  * @param {any[]} al

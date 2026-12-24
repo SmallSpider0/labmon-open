@@ -197,6 +197,11 @@ function pgDepRefSig(js) {
   }
   return cnt ? `${cnt}:${h}` : "0";
 }
+function pgEscalationsKey(d) {
+  const list = openEscalations(d?.escalations);
+  if (!list.length) return "0";
+  return list.map(i => `${i.key}\t${i.holding || ""}\t${i.reason || ""}\t${i.updated_at ?? ""}\t${i.summary || ""}\t${i.ask || ""}`).join("\n");
+}
 // O(1) 提取快照内容结构键（不含 generated / spans[-1][1] / lite_meta.timeline_since / 随心跳前进的 no_work_since）：
 // 仅在服务端给出非空 content_rev 时返回有效键；滑窗裁剪导致 jobs 长度、首尾锚点、中间 dep_ref 替换或 lite_meta 裁剪计数变化时立即失配。
 function pgDataStructKey(d) {
@@ -215,6 +220,7 @@ function pgDataStructKey(d) {
     ls.length, gs.length, hs.length, ats.length, ms.length, als.length, sps.length,
     lm.jobs_total ?? "", lm.jobs_included ?? "", lm.jobs_omitted ?? "", lm.history_omitted ? 1 : 0,
     pgNoWorkKey(d),
+    pgEscalationsKey(d),
     histVer,
   ].join("\u0001");
 }

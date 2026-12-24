@@ -1,6 +1,6 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
-const ACC = {me: null, users: null, googleEmail: null, googleEmailUser: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, av: null, cliOs: null, tokOpen: false, guideLang: null, guideLangCtx: null};
+const ACC = {me: null, users: null, googleEmail: null, googleEmailUser: null, at: {}, load: {}, loadError: {}, busy: false, escBusy: false, escState: null, escTimer: null, msg: null, err: null, show: null, view: null, visit: 0, av: null, cliOs: null, tokOpen: false, guideLang: null, guideLangCtx: null};
 function accClearSensitive() {
   ACC.googleEmail = null;
   ACC.googleEmailUser = null;
@@ -23,6 +23,7 @@ function accLeave(r) {
   if (ACC.view === view) return;
   ACC.view = view; ACC.visit++;
   ACC.show = ACC.msg = ACC.err = ACC.av = null;
+  ACC.escBusy = false; ACC.escState = null; clearTimeout(ACC.escTimer); ACC.escTimer = null;
   ACC.guideLang = null; ACC.guideLangCtx = null;
   if (POP?.k.startsWith("acc-")) popClose();
   if (!directory) { delete ACC.at.users; }
@@ -794,6 +795,54 @@ function pushDraftInput(el) {
     if (hintEl) hintEl.textContent = pushBarkUrlHint(el.value, srv);
   }
 }
+function syncMyNotifyPrefs(prefs) {
+  if (!prefs || typeof prefs !== "object") return;
+  const patch = {};
+  for (const k of ["escalate_push", "include_info", "dnd_enabled", "dnd_start", "dnd_end", "dnd_active"]) {
+    if (k in prefs) patch[k] = prefs[k];
+  }
+  const cur = (ACC.me || ME)?.push || {set: false, mute: []};
+  const next = {...cur, ...patch};
+  if (ME) ME = {...ME, push: next};
+  if (ACC.me) ACC.me = {...ACC.me, push: next};
+}
+async function pushEscalateToggle(enabled) {
+  const M = ACC.me || ME, P = M?.push || {};
+  if (!LIVE || !ME?.account || ACC.busy || ACC.escBusy) return;
+  const prev = !!P.escalate_push, next = !!enabled;
+  if (prev === next) return;
+  const visit = ACC.visit;
+  ACC.escBusy = true; ACC.escState = "saving";
+  clearTimeout(ACC.escTimer); ACC.escTimer = null;
+  if (ACC.err?.k === "push") ACC.err = null;
+  if (ACC.msg?.k === "push") ACC.msg = null;
+  syncMyNotifyPrefs({escalate_push: next});
+  render(false);
+  let ok = false;
+  try {
+    const r = await postJSON("api/notify/prefs", {escalate_push: next});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    ok = true;
+    if (visit === ACC.visit) {
+      syncMyNotifyPrefs(j);
+      ACC.escState = "saved";
+      ACC.msg = {k: "push", m: t(j.escalate_push ? "member.acct_push_esc_saved_on" : "member.acct_push_esc_saved_off")};
+      ACC.escTimer = setTimeout(() => { ACC.escState = null; render(false); }, 3000);
+      clearTimeout(ACC.mt); ACC.mt = setTimeout(() => { if (ACC.msg?.k === "push") { ACC.msg = null; render(false); } }, 60000);
+    }
+  } catch (e) {
+    if (visit === ACC.visit) {
+      syncMyNotifyPrefs({escalate_push: prev});
+      ACC.escState = null;
+      ACC.err = {k: "push", m: e?.message || String(e)};
+    }
+  } finally {
+    ACC.escBusy = false;
+    if (visit === ACC.visit) render(false);
+  }
+  if (ok) accLoad("me");
+}
 function pushPrefSave(patch) {
   const M = ACC.me || ME, P = M?.push || {};
   if (!P.set || ACC.busy) return;
@@ -889,8 +938,24 @@ function pushSec(M) {
   const dndStart = typeof P.dnd_start === "string" && /^\d{2}:\d{2}$/.test(P.dnd_start) ? P.dnd_start : "23:00";
   const dndEnd = typeof P.dnd_end === "string" && /^\d{2}:\d{2}$/.test(P.dnd_end) ? P.dnd_end : "08:00";
   const dndBadge = P.dnd_active ? `<span class="badge b-mute tag-sm">${esc(t("member.acct_push_dnd_active"))}</span>` : "";
-  const prefRows = P.set ? `<div class="push-prefs">
-    <div class="push-pref-row">
+  const escOn = !!P.escalate_push;
+  const escDis = !LIVE || !ME?.account || ACC.busy || ACC.escBusy;
+  const escHint = ACC.escState === "saving"
+    ? `<span class="sm mut push-esc-st" role="status">${esc(t("member.acct_push_esc_saving"))}</span>`
+    : ACC.escState === "saved"
+      ? `<span class="sm push-esc-st is-ok" role="status">${esc(t("member.acct_push_esc_saved"))}</span>`
+      : "";
+  const escRow = `<div class="push-pref-row push-pref-esc">
+      <div class="push-pref-info">
+        <div class="push-dnd-line"><b>${esc(t("member.acct_push_esc_hd"))}</b>${escHint}</div>
+        <div class="sm mut">${esc(t("member.acct_push_esc_note"))}</div>
+      </div>
+      <div class="seg push-info-seg" role="radiogroup" aria-label="${esc(t("member.acct_push_esc_hd"))}">
+        <button type="button" role="radio" aria-checked="${!escOn}" class="${!escOn ? "on" : ""}" data-pushesc="0" ${escDis ? "disabled" : ""}>${esc(t("member.acct_push_esc_off"))}</button>
+        <button type="button" role="radio" aria-checked="${escOn}" class="${escOn ? "on" : ""}" data-pushesc="1" ${escDis ? "disabled" : ""}>${esc(t("member.acct_push_esc_on"))}</button>
+      </div>
+    </div>`;
+  const channelPrefs = P.set ? `<div class="push-pref-row">
       <div class="push-pref-info"><b>${esc(t("member.acct_push_info_hd"))}</b><div class="sm mut">${esc(t("member.acct_push_info_note"))}</div></div>
       <div class="seg push-info-seg" role="radiogroup" aria-label="${esc(t("member.acct_push_info_hd"))}">
         <button type="button" role="radio" aria-checked="${!incInfo}" class="${!incInfo ? "on" : ""}" data-pushinfo="0" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_push_info_off"))}</button>
@@ -910,8 +975,8 @@ function pushSec(M) {
         <span class="mut">–</span>
         <input type="time" class="ain push-time" data-pushdnd="end" value="${esc(dndEnd)}" aria-label="${esc(t("member.acct_push_dnd_end_aria"))}" ${ACC.busy ? "disabled" : ""}>
       </div>
-    </div>
-  </div>` : "";
+    </div>` : "";
+  const prefRows = `<div class="push-prefs">${channelPrefs}${escRow}</div>`;
   const catCard = P.set ? `<div class="push-cats">
     <div class="push-cats-hd"><b>${esc(t("member.acct_push_cats_hd"))}</b><span class="sm mut">${esc(mutedNames.length ? t("member.acct_push_cats_muted", {names: mutedNames.join(t("member.acct_sep_enum"))}) : t("member.acct_push_cats_all"))}</span></div>
     <div class="rg-tos">${cats.map(c =>
