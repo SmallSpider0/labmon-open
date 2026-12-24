@@ -1099,7 +1099,86 @@ class TestWorkflowAndDocsContract(SmallTest):
 
     def test_agents_md_under_20kb_limit(self) -> None:
         size = AGENTS_FILE.stat().st_size
-        self.assertLessEqual(size, 20000, f"AGENTS.md 字节数 {size} 超过 20000 字节上限")
+        self.assertLessEqual(size, 16000, f"AGENTS.md 字节数 {size} 超过 16000 字节上限")
+
+    def test_workflow_doc_budgets(self) -> None:
+        budgets = {
+            "AGENTS.md": 16000,
+            "docs/concepts.md": 56000,
+            "docs/dev-workflow.md": 14000,
+            "CONTRIBUTING.md": 8000,
+            ".github/pull_request_template.md": 3500,
+        }
+        for rel, limit in budgets.items():
+            size = (REPO / rel).stat().st_size
+            with self.subTest(doc=rel):
+                self.assertLessEqual(size, limit, f"{rel} 字节数 {size} 超过预算 {limit}")
+        for folder, limit in (("docs/workflow", 20000), ("docs/concepts", 80000)):
+            pages = sorted((REPO / folder).glob("*.md"))
+            self.assertTrue(pages, f"{folder} 下应至少有一个子页")
+            for p in pages:
+                with self.subTest(subdoc=str(p.relative_to(REPO))):
+                    self.assertLessEqual(p.stat().st_size, limit, f"{p.name} 超过单子页上限 {limit}")
+
+    def test_workflow_docs_no_date_or_issue_archaeology(self) -> None:
+        targets = [
+            REPO / "AGENTS.md",
+            REPO / "docs" / "dev-workflow.md",
+            REPO / "CONTRIBUTING.md",
+            REPO / ".github" / "pull_request_template.md",
+            *sorted((REPO / "docs" / "workflow").glob("*.md")),
+        ]
+        for path in targets:
+            text = path.read_text(encoding="utf-8")
+            rel = str(path.relative_to(REPO))
+            with self.subTest(doc=rel):
+                dates = re.findall(r"202\d-\d\d-\d\d", text)
+                self.assertEqual(dates, [], f"{rel} 含历史日期戳：{dates}")
+                issues = re.findall(r"#\d+", text)
+                self.assertEqual(issues, [], f"{rel} 含历史单号补丁引用：{issues}")
+
+    @staticmethod
+    def _md_anchors(text: str) -> set[str]:
+        anchors = set(re.findall(r'<a\s+id="([^"]+)"', text))
+        for raw in re.findall(r"(?m)^#{1,6}\s+(.+?)\s*$", text):
+            cleaned = re.sub(r"`([^`]*)`", r"\1", raw)
+            cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+            slug = re.sub(r"[^\w\u4e00-\u9fff\s-]", "", cleaned.lower())
+            slug = re.sub(r"\s+", "-", slug.strip())
+            if slug:
+                anchors.add(slug)
+        return anchors
+
+    def test_workflow_doc_relative_links_and_anchors(self) -> None:
+        targets = [
+            REPO / "AGENTS.md",
+            REPO / "docs" / "dev-workflow.md",
+            REPO / "CONTRIBUTING.md",
+            REPO / "docs" / "concepts.md",
+            *sorted((REPO / "docs" / "workflow").glob("*.md")),
+            *sorted((REPO / "docs" / "concepts").glob("*.md")),
+        ]
+        cache: dict[Path, set[str]] = {}
+        broken: list[str] = []
+        for path in targets:
+            text = path.read_text(encoding="utf-8")
+            rel = path.relative_to(REPO)
+            for link in re.findall(r"\[[^\]]+\]\(([^)]+)\)", text):
+                if link.startswith(("http://", "https://", "mailto:")):
+                    continue
+                file_part, _, frag = link.partition("#")
+                if ".md" not in file_part and file_part:
+                    continue
+                dest = (path.parent / file_part).resolve() if file_part else path.resolve()
+                if not dest.is_file():
+                    broken.append(f"{rel} -> 缺失文件 {link}")
+                    continue
+                if frag:
+                    if dest not in cache:
+                        cache[dest] = self._md_anchors(dest.read_text(encoding="utf-8"))
+                    if frag not in cache[dest]:
+                        broken.append(f"{rel} -> 缺失锚点 {link}")
+        self.assertEqual(broken, [], "工作流或唯一实现文档存在断链：\n" + "\n".join(broken))
 
     def test_workflow_docs_synchronized(self) -> None:
         docs = (

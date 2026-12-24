@@ -362,6 +362,31 @@ class SingleSourceContractTest(SmallTest):
                             and any(isinstance(c, ast.Call) and _name(c.func) == "primary" for c in ast.walk(n.test))
                             for n in need.body))
 
+    def test_concepts_index_and_domain_docs_in_sync(self):
+        main_path = ROOT / "docs" / "concepts.md"
+        self.assertLessEqual(main_path.stat().st_size, 56000, "docs/concepts.md 主索引超出 56 KB 上限")
+        main_lines = main_path.read_text(encoding="utf-8").splitlines()
+        idx_nums: list[int] = []
+        idx_links: dict[int, tuple[str, str]] = {}
+        for ln in main_lines:
+            m = re.match(r"^\| (\d+) \|.*\| \[[^]]+\]\((concepts/[^)#]+\.md)#(c\d+)\) \|$", ln)
+            if m:
+                n = int(m.group(1))
+                idx_nums.append(n)
+                idx_links[n] = (m.group(2), m.group(3))
+        self.assertEqual(len(idx_nums), len(set(idx_nums)), "docs/concepts.md 存在重复编号")
+        dom_nums: list[int] = []
+        dom_anchors: dict[str, set[str]] = {}
+        for p in sorted((ROOT / "docs" / "concepts").glob("*.md")):
+            rel = f"concepts/{p.name}"
+            ids = re.findall(r'<a id="(c(\d+))"></a>', p.read_text(encoding="utf-8"))
+            dom_anchors[rel] = {aid for aid, _ in ids}
+            dom_nums.extend(int(num) for _, num in ids)
+        self.assertEqual(len(dom_nums), len(set(dom_nums)), "docs/concepts/*.md 存在重复口径编号")
+        self.assertEqual(set(idx_nums), set(dom_nums), "主索引编号与分域口径编号不一致")
+        for n, (rel, aid) in idx_links.items():
+            self.assertIn(aid, dom_anchors.get(rel, set()), f"第 {n} 条详情链接失效：{rel}#{aid}")
+
     def test_every_exception_still_matches(self):
         definitions, hits = _repository()
         seen = {(key, rel, func) for key, rel, func, _ in hits}
