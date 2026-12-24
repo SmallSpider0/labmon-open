@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.sizes import LargeTest, MediumTest
+from tests.sizes import LargeTest, MediumTest, SmallTest
 from labmon import agent as AG
 from labmon import collect as C
 from labmon import config as CF
@@ -840,7 +840,7 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
         fake_home.mkdir(parents=True, exist_ok=True)
         with mock.patch.object(LA.sys, "platform", "linux"), \
                 mock.patch.dict(os.environ, {"HOME": str(fake_home)}), \
-                mock.patch.object(LA.subprocess, "run", side_effect=fake_run):
+                mock.patch.object(LA, "_run_child", side_effect=fake_run):
             rc = LA._install_service(args)
             self.assertEqual(rc, 0)
         self.assertTrue(
@@ -885,7 +885,7 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
         buf1 = io.StringIO()
         with mock.patch.object(LA.sys, "platform", "linux"), \
                 mock.patch.dict(os.environ, {"HOME": str(fake_home), "USER": "labuser"}), \
-                mock.patch.object(LA.subprocess, "run", side_effect=run_enable_ok), \
+                mock.patch.object(LA, "_run_child", side_effect=run_enable_ok), \
                 redirect_stdout(buf1):
             rc1 = LA._install_service(args)
         self.assertEqual(rc1, 0)
@@ -901,7 +901,7 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
         buf2 = io.StringIO()
         with mock.patch.object(LA.sys, "platform", "linux"), \
                 mock.patch.dict(os.environ, {"HOME": str(fake_home), "USER": "labuser"}), \
-                mock.patch.object(LA.subprocess, "run", side_effect=run_linger_fail), \
+                mock.patch.object(LA, "_run_child", side_effect=run_linger_fail), \
                 redirect_stdout(buf2):
             rc2 = LA._install_service(args)
         self.assertEqual(rc2, 0)
@@ -2092,7 +2092,7 @@ class AgentTlsServerNameTest(LargeTest):
         )
         with mock.patch.object(LA.sys, "platform", "linux"), \
                 mock.patch.dict(os.environ, {"HOME": str(linux_home)}), \
-                mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                mock.patch.object(LA, "_run_child", return_value=subprocess.CompletedProcess([], 0, "", "")):
             self.assertEqual(LA._install_service(args), 0)
         unit_txt = (linux_home / ".config" / "systemd" / "user" / "labmon-agent-ag-tls.service").read_text(encoding="utf-8")
         self.assertIn('"--tls-server-name" "192.0.2.10"', unit_txt)
@@ -2103,7 +2103,7 @@ class AgentTlsServerNameTest(LargeTest):
         with mock.patch.object(LA.sys, "platform", "darwin"), \
                 mock.patch.dict(os.environ, {"HOME": str(mac_home)}), \
                 mock.patch.object(LA.os, "getuid", return_value=501, create=True), \
-                mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                mock.patch.object(LA, "_run_child", return_value=subprocess.CompletedProcess([], 0, "", "")):
             self.assertEqual(LA._install_service(args), 0)
         plist_path = mac_home / "Library" / "LaunchAgents" / "com.labmon.agent.ag-tls.plist"
         plist_obj = plistlib.loads(plist_path.read_bytes())
@@ -2374,36 +2374,25 @@ class AgentWindowsNoWindowTest(MediumTest):
             (wh / "labmon_worker.py").write_text("print('ok')\n", encoding="utf-8")
             ag = LA.LabmonAgent(["https://127.0.0.1:8765"], "win-ag", "lma_test", data_root=td, worker_home=str(wh))
 
-            run_calls = []
-            chk_calls = []
-
-            def fake_run(cmd, **kw):
-                run_calls.append((list(cmd), dict(kw)))
-                r = mock.Mock()
-                r.returncode = 0
-                r.stderr = ""
-                if len(cmd) >= 3 and str(cmd[1]).endswith("probe.py"):
-                    r.stdout = '{"t": 1, "host": "win-ag"}\n'
-                elif len(cmd) >= 3 and cmd[2] == "ls":
-                    # 首次 if_missing 的 r_ls 返回未运行，后续 r_chk 返回运行中，覆盖 _op_worker_start 全部 3 处 subprocess.run
-                    r.stdout = "" if len(run_calls) == 2 else "worker：运行中 (pid 1234)\n"
-                else:
-                    r.stdout = "ok\n"
-                return r
-
-            def fake_check_output(cmd, **kw):
-                chk_calls.append((list(cmd), dict(kw)))
-                return "RTX 4090, 24564 MiB\n"
-
+            console = wh / "python.exe"
+            console.touch()
+            windowless = wh / "pythonw.exe"
+            windowless.touch()
+            ag._host_cfg["python"] = str(windowless)
             with mock.patch.object(LA.os, "name", "nt"), \
-                 mock.patch.object(LA.subprocess, "run", side_effect=fake_run), \
-                 mock.patch.object(LA.subprocess, "check_output", side_effect=fake_check_output), \
+                 mock.patch.object(LA.subprocess, "Popen") as spawn, \
                  mock.patch.object(LA.shutil, "which", return_value=r"C:\Windows\System32\nvidia-smi.exe"), \
                  mock.patch.object(LA.time, "sleep", return_value=None):
+                proc = spawn.return_value.__enter__.return_value
+                proc.returncode = 0
+                proc.communicate.side_effect = [(out, "") for out in (
+                    '{"t": 1, "host": "win-ag"}', "RTX 4090, 24564 MiB",
+                    "", "ok", "worker：运行中 (pid 1234)", "ok", "ok", "ok",
+                )]
                 # 1) _run_probe_spec
                 out = ag._run_probe_spec({"mounts": []})
                 self.assertEqual(out, {"t": 1, "host": "win-ag"})
-                # 2) _collect_meta (nvidia-smi check_output)
+                # 2) _collect_meta（显卡查询）
                 meta = ag._collect_meta()
                 self.assertEqual(meta["gpus"], ["RTX 4090, 24564 MiB"])
                 # 3-5) _op_worker_start (if_missing: r_ls, run --daemon, r_chk)
@@ -2419,11 +2408,52 @@ class AgentWindowsNoWindowTest(MediumTest):
                 res_ovr = ag._op_override({"action": "add", "kind": "pause", "target": "p1", "worker_home": str(wh)})
                 self.assertTrue(res_ovr["ok"], res_ovr)
 
-            # 合计 7 处 subprocess.run + 1 处 subprocess.check_output = 8 处全部携带 CREATE_NO_WINDOW
-            self.assertEqual(len(run_calls), 7)
-            self.assertEqual(len(chk_calls), 1)
-            for cmd, kw in run_calls + chk_calls:
-                self.assertEqual(kw.get("creationflags"), 0x08000000, f"未传 CREATE_NO_WINDOW：{cmd}")
+            self.assertEqual(spawn.call_count, 8)
+            for i, call in enumerate(spawn.call_args_list):
+                self.assertEqual(call.kwargs["creationflags"], 0x08000000)
+                self.assertEqual(call.kwargs["stdin"], LA.subprocess.DEVNULL)
+                if i != 1:  # 第二次是显卡查询
+                    self.assertEqual(call.args[0][0], str(console))
+
+
+class AgentChildTest(SmallTest):
+    def test_explicit_python_and_fallback(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(sys, "platform", "win32"):
+            pyw = Path(td) / "pythonw.exe"
+            py = Path(td) / "python.exe"
+            pyw.touch()
+            ag = LA.LabmonAgent(["https://example.invalid"], "demo", "demo", data_root=td, python_bin=str(pyw))
+            self.assertEqual(ag._effective_python(), str(pyw))
+            py.touch()
+            self.assertEqual(ag.python_bin, str(pyw))
+            self.assertEqual(ag._effective_python(), str(py))
+            self.assertEqual(ag._effective_python(str(pyw)), str(py))
+            ag._host_cfg["python"] = str(pyw)
+            self.assertEqual(ag._effective_python(), str(py))
+
+    def test_timeout_kills_tree_and_waits(self):
+        for platform, fallback in (("posix", False), ("nt", False), ("nt", True)):
+            with self.subTest(platform=platform, fallback=fallback), mock.patch.object(os, "name", platform), \
+                    mock.patch.object(LA.subprocess, "Popen") as spawn, \
+                    mock.patch.object(LA.subprocess, "run") as cleanup, \
+                    mock.patch.object(os, "killpg", create=True) as killpg:
+                proc = spawn.return_value.__enter__.return_value
+                proc.pid = 123
+                if fallback:
+                    cleanup.side_effect = OSError()
+                proc.communicate.side_effect = LA.subprocess.TimeoutExpired(["demo"], 1)
+                with self.assertRaises(LA.subprocess.TimeoutExpired):
+                    LA._run_child(["demo"], timeout=1)
+                self.assertEqual(spawn.call_args.kwargs["stdin"], LA.subprocess.DEVNULL)
+                proc.communicate.assert_called_once_with(timeout=1)
+                if platform == "nt":
+                    self.assertEqual(cleanup.call_args.args[0], ["taskkill", "/F", "/T", "/PID", "123"])
+                    self.assertEqual(cleanup.call_args.kwargs["creationflags"], 0x08000000)
+                else:
+                    self.assertTrue(spawn.call_args.kwargs["start_new_session"])
+                    killpg.assert_called_once_with(123, LA.signal.SIGKILL)
+                self.assertEqual(proc.kill.call_count, int(fallback))
+                proc.wait.assert_called_once_with()
 
 
 class AgentWorkerHandoffTest(MediumTest):
@@ -2462,7 +2492,7 @@ class AgentWorkerHandoffTest(MediumTest):
                 pidf.write_text("200", encoding="utf-8")
 
         with mock.patch.object(ag, "ensure_bundle", return_value=(True, "")), \
-                mock.patch.object(LA.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(LA, "_run_child", side_effect=fake_run), \
                 mock.patch.object(LA.time, "sleep", side_effect=fake_sleep):
             return ag._op_worker_start({"worker_home": str(wh)}), sleeps
 
@@ -4078,7 +4108,7 @@ class TestWindowsAgentInstallAndLog(LargeTest):
             with mock.patch.object(LA.sys, "platform", "darwin"), \
                     mock.patch.dict(os.environ, {"HOME": str(mac_home)}), \
                     mock.patch.object(LA.os, "getuid", return_value=501, create=True), \
-                    mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                    mock.patch.object(LA, "_run_child", return_value=subprocess.CompletedProcess([], 0, "", "")):
                 self.assertEqual(LA._install_service(argparse.Namespace(**base_args)), 0)
             plist = plistlib.loads((mac_home / "Library" / "LaunchAgents" / "com.labmon.agent.dev-01.plist").read_bytes())
             pa = plist["ProgramArguments"]
@@ -4094,7 +4124,7 @@ class TestWindowsAgentInstallAndLog(LargeTest):
             lin_args = dict(base_args, python="python3.11")
             with mock.patch.object(LA.sys, "platform", "linux"), \
                     mock.patch.dict(os.environ, {"HOME": str(lin_home)}), \
-                    mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                    mock.patch.object(LA, "_run_child", return_value=subprocess.CompletedProcess([], 0, "", "")):
                 self.assertEqual(LA._install_service(argparse.Namespace(**lin_args)), 0)
             unit_txt = (lin_home / ".config" / "systemd" / "user" / "labmon-agent-dev-01.service").read_text(encoding="utf-8")
             self.assertIn(f'"--worker-home" "{wh}"', unit_txt)
@@ -4129,7 +4159,7 @@ class TestWindowsAgentInstallAndLog(LargeTest):
 
         with mock.patch.object(LA.sys, "platform", "win32"), \
                 mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
-                mock.patch.object(LA.subprocess, "run", side_effect=fake_win_run):
+                mock.patch.object(LA, "_run_child", side_effect=fake_win_run):
             self.assertEqual(LA._install_service(argparse.Namespace(**base_args)), 0)
         self.assertEqual(len(captured_xml), 1)
         ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
@@ -4197,7 +4227,7 @@ class TestWindowsAgentInstallAndLog(LargeTest):
                     mock.patch.object(LA.sys, "executable", str(py_exe)), \
                     mock.patch.object(LA, "__file__", str(src_script)), \
                     mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
-                    mock.patch.object(LA.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(LA, "_run_child", side_effect=fake_run), \
                     redirect_stdout(buf):
                 self.assertEqual(LA._install_service(args), 0)
 
@@ -4211,7 +4241,7 @@ class TestWindowsAgentInstallAndLog(LargeTest):
                     mock.patch.object(LA.sys, "executable", str(py_exe)), \
                     mock.patch.object(LA, "__file__", str(src_script)), \
                     mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
-                    mock.patch.object(LA.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(LA, "_run_child", side_effect=fake_run), \
                     redirect_stdout(buf2):
                 self.assertEqual(LA._install_service(args_boot), 0)
             root2 = ET.fromstring(xmls[-1])
@@ -4384,7 +4414,7 @@ class TestWindowsAgentInstallAndLog(LargeTest):
                 mock.patch.object(LA.sys, "base_prefix", str(base_pyw.parent)), \
                 mock.patch.object(LA, "__file__", str(v1_agent)), \
                 mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
-                mock.patch.object(LA.subprocess, "run", side_effect=fake_run):
+                mock.patch.object(LA, "_run_child", side_effect=fake_run):
             self.assertEqual(LA._install_service(args), 0)
 
         launcher = win_local / "labmon" / "agent-launcher-win-upd.py"
@@ -4447,14 +4477,14 @@ class TestWindowsAgentInstallAndLog(LargeTest):
 
         # 合成 CP936 编码的中文用户名 + ASCII SID（在 UTF-8 环境下固定 UTF-8 解码会产出 \ufffd）
         cp936_out = '"DESK\\张三","S-1-5-21-8888-1001"\r\n'.encode("gbk")
-        with mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, cp936_out, b"")):
+        with mock.patch.object(LA, "_run_child", return_value=subprocess.CompletedProcess([], 0, cp936_out, b"")):
             acct, sid = LA._win_current_user()
         self.assertEqual(sid, "S-1-5-21-8888-1001")
         self.assertEqual(acct, "DESK\\张三")
 
         # 若出现不可识别代码页导致解码出 \ufffd，绝不把含 \ufffd 的损坏用户名当作有效身份，改从 Unicode 环境变量回退且 SID 仍优先
         bad_bytes = b'"DESK\\\x80\x81","S-1-5-21-8888-1002"\r\n'
-        with mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, bad_bytes, b"")), \
+        with mock.patch.object(LA, "_run_child", return_value=subprocess.CompletedProcess([], 0, bad_bytes, b"")), \
                 mock.patch.dict(os.environ, {"USERDOMAIN": "DESK", "USERNAME": "张三"}, clear=False):
             acct2, sid2 = LA._win_current_user()
         self.assertEqual(sid2, "S-1-5-21-8888-1002")
@@ -4484,7 +4514,7 @@ class TestWindowsAgentInstallAndLog(LargeTest):
             )
             with mock.patch.object(LA.sys, "platform", "win32"), \
                     mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
-                    mock.patch.object(LA.subprocess, "run", side_effect=fake_win_run):
+                    mock.patch.object(LA, "_run_child", side_effect=fake_win_run):
                 self.assertEqual(LA._install_service(args), 0)
             ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
             root = ET.fromstring(xmls[0])
@@ -4523,7 +4553,7 @@ class TestWindowsAgentInstallAndLog(LargeTest):
                     mock.patch.object(LA, "_win_proc_start", return_value=rec_start), \
                     mock.patch.object(LA, "_win_proc_cmdline", return_value='C:\\Python311\\pythonw.exe C:\\Users\\u\\AppData\\Local\\labmon\\agent-launcher-win-rm.py run --host win-rm'), \
                     mock.patch.object(LA.time, "sleep", return_value=None), \
-                    mock.patch.object(LA.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(LA, "_run_child", side_effect=fake_run), \
                     mock.patch.object(LA, "_stop_win_agent", lambda hid, tn, **kw: orig_stop(hid, tn, wait_s=0.0, **kw)):
                 rc = LA._uninstall_service(argparse.Namespace(host="win-rm"))
             self.assertEqual(rc, 0)
@@ -4631,7 +4661,7 @@ class TestWindowsAgentInstallAndLog(LargeTest):
                             mock.patch.object(LA, "_pid_alive", return_value=True), \
                             mock.patch.object(LA, "_win_proc_start", return_value=cur_start), \
                             mock.patch.object(LA, "_win_proc_cmdline", return_value=cmdline), \
-                            mock.patch.object(LA.subprocess, "run", side_effect=fake_run), \
+                            mock.patch.object(LA, "_run_child", side_effect=fake_run), \
                             mock.patch.object(LA, "_stop_win_agent", lambda hid, tn, **kw: orig_stop(hid, tn, wait_s=0.0, **kw)):
                         rc = LA._uninstall_service(argparse.Namespace(host="win-safe"))
                     self.assertEqual(rc, 0)
@@ -4676,7 +4706,7 @@ class TestWindowsAgentInstallAndLog(LargeTest):
             with mock.patch.object(LA.sys, "platform", "darwin"), \
                     mock.patch.dict(os.environ, {"HOME": str(mac_home)}), \
                     mock.patch.object(LA.os, "getuid", return_value=501, create=True), \
-                    mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                    mock.patch.object(LA, "_run_child", return_value=subprocess.CompletedProcess([], 0, "", "")):
                 self.assertEqual(LA._install_service(args), 0)
             self.assertTrue(custom_log.parent.is_dir(), "install 必须提前创建自定义 --log-file 的父目录")
             plist = plistlib.loads((mac_home / "Library" / "LaunchAgents" / "com.labmon.agent.mac-log.plist").read_bytes())

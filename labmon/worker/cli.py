@@ -471,7 +471,7 @@ def unready(h, pid, project):
 def _change_registration(a, p, root):
     # 核对项目、查状态目录、登记与搬走，整段经同一把登记锁。
     shared = _P.is_shared_host(a.host)       # 登记到共享清单入口（算力池或域 domain，#671 B4）：写进 hosts/<入口>/shared，几台逐行认领
-    with _Q.reg_lock(required=bool(a.expect_project) or shared):
+    with _Q.reg_lock(required=bool(a.expect_project) or shared, timeout=15.0):
         dirs = _Q.reg_dirs()
         # 共享清单入口的只认它的共享登记目录（#581），别的主机认自己的登记目录；rm、重登记就地改
         own = ([dirs[_P.shared_key(a.host)]] if _P.shared_key(a.host) in dirs else []) if shared else [p.queues]
@@ -759,7 +759,11 @@ def main(argv=None):
             except (OSError, ValueError) as e:
                 print(str(e), file=sys.stderr)
                 return 2
-        return _change_registration(a, p, root)
+        try:
+            return _change_registration(a, p, root)
+        except TimeoutError as e:
+            print(str(e), file=sys.stderr)
+            return 2
     os.makedirs(p.dir, exist_ok=True)
     if a.cmd == "thaw":                           # 还卡时（borrow.finish）恢复暂停的看门狗
         print(_K.thaw(p) or "没有暂停的看门狗")

@@ -368,7 +368,7 @@ class TestEphemeralAgentWarmReuse(LargeTest):
         path = Path(ag._host_dir()) / "overrides.json"
         manual = [dict(kind="drain", by="admin")]
         ST.write_atomic(path, json.dumps(manual))
-        with mock.patch.object(LA.subprocess, "run") as run:
+        with mock.patch.object(LA, "_run_child") as run:
             result = ag.execute_op("pool_lease_start", dict(lease_id="lease", attempt_id="att", gen=1,
                                    project="proj-a", job_name="j", line="j|echo ok", sync_wait=True))
         run.assert_not_called()
@@ -908,7 +908,7 @@ class TestRedteamP1AndP2Closures(MediumTest):
             ok_miss, _ = LA._check_vram_zero()
             self.assertFalse(ok_miss)
         with mock.patch.object(LA.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
-                mock.patch.object(LA.subprocess, "check_output", side_effect=["", "0, [N/A]\n"]):
+                mock.patch.object(LA, "_gpu_output", side_effect=["", "0, [N/A]\n"]):
             ok_na, _ = LA._check_vram_zero()
             self.assertFalse(ok_na)
         # P1-03 & P1-04：缺 gen 拒收、缺 labmon_worker.py 报 start_failed（不伪造 running）
@@ -1131,9 +1131,9 @@ class TestRedteamR2AndRealE2EClosures(LargeTest):
     def test_p0_d_p1_a_b_e_drive_sync_missing_blocks_vram_zero_and_auto_timeout(self):
         # P1-A：16 MiB 显存残留与不可解析 compute-apps 一律阻断复用
         with mock.patch.object(LA.shutil, "which", return_value="/usr/bin/nvidia-smi"):
-            with mock.patch.object(LA.subprocess, "check_output", side_effect=["", "0, 16\n"]):
+            with mock.patch.object(LA, "_gpu_output", side_effect=["", "0, 16\n"]):
                 self.assertFalse(LA._check_vram_zero()[0])
-            with mock.patch.object(LA.subprocess, "check_output", side_effect=["ERR_GARBAGE\n"]):
+            with mock.patch.object(LA, "_gpu_output", side_effect=["ERR_GARBAGE\n"]):
                 self.assertFalse(LA._check_vram_zero()[0])
         # P0-D & P1-B：启用 require_drive_sync 但缺 .sync_state.json 阻断删目录；空租约 reset / 错误 instance_id / 冲突参数均 rc=2
         with tempfile.TemporaryDirectory() as td:
@@ -1317,7 +1317,7 @@ class TestRedteamR3SurgicalClosures(LargeTest):
                 self.assertEqual(r_stale["data"]["warm_state"], "reset_blocked")
                 self.assertIn("drain", r_stale["data"]["reset_error"])
                 ag_e = LA.EphemeralAgent(urls=["http://127.0.0.1:1"], project="proj-a", host_id="h-e0", token="", agent_token="lma_e0", instance_id="inst-e0", worker_dir=td, worker_home=str(wh), leases_root=str(Path(td) / "leases"), colab_pool="colab:alice", vram_check_fn=lambda: (True, ""))
-                with mock.patch.object(LA.subprocess, "run", side_effect=LA.subprocess.TimeoutExpired(["py"], 25)):
+                with mock.patch.object(LA, "_run_child", side_effect=LA.subprocess.TimeoutExpired(["py"], 25)):
                     r_to = ag_e.execute_op("pool_lease_start", {"instance_id": "inst-e0", "lease_id": "l-e1", "attempt_id": "att-e1", "gen": 1, "project": "proj-a", "job_name": "j1", "line": "j1|echo 1", "sync_wait": True})
                 self.assertEqual((r_to["data"]["warm_state"], r_to["data"]["start_safe"]), ("start_uncertain", False))
                 ag_e2 = LA.EphemeralAgent(urls=["http://127.0.0.1:1"], project="proj-a", host_id="h-e2", token="", agent_token="lma_e2", instance_id="inst-e2", worker_dir=td, worker_home=str(wh), leases_root=str(Path(td) / "leases"), colab_pool="colab:alice", vram_check_fn=lambda: (True, ""))
