@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from labmon import __main__ as cli, agent, caps, config as C, fleetboot, fleetops, hostcheck, hostmaint as HM
-from labmon import lease, maint, overview, serve, service, state, users, winmaint, workerctl
+from labmon import lease, maint, overview, projects, serve, service, state, users, winmaint, workerctl
 from tests import fixtures
 from tests.sizes import MediumTest
 from tests.worker.helpers import gpu_info
@@ -251,6 +251,83 @@ members = ["alice"]
         self.tick()
         self.assertEqual(self.tick()["state"], "idle")
         self.assertEqual({o["target"] for o in self.a.load_overrides()}, {None, "lease", "borrow"})
+        self.notify.assert_not_called()
+        self.assertNotIn("wake", C.maintenance_rows()["a"])
+
+    def register_owner(self, pid, name):
+        projects.put_config(pid, f'id = "{pid}"\n', {}, None, owner=name, by="test", ops=True)
+
+    def test_active_then_drained(self):
+        self.register_owner("run", "alice")
+        self.register_owner("next", "boss")
+        HM.begin("a", by="boss")
+        e = self.tick(running=[fixtures.running_job("job", "run")],
+                      shared_lists=[dict(pool="lab", project="next")])
+        self.assertEqual(e["wake"]["projects"], ["next", "run"])
+        self.assertEqual(self.notify.call_args.kwargs["to"], ["alice", "boss"])
+        for _ in range(4):
+            e = self.tick()
+        self.assertEqual(e["state"], "executing")
+        self.assertNotIn("wake", e)
+        self.notify.assert_called_once()
+
+    def test_pool_queue_during_maintenance(self):
+        self.register_owner("queued", "alice")
+        HM.begin("a", by="boss")
+        regs = [dict(host="pool:lab", queues=[dict(project="queued")])]
+        t = self.hs.advance(60)
+        host = fixtures.host_entry(self.cfg["a"], fixtures.fake_status(host="a", t=t), now=t, pool_map=C.pools())
+        wakes = HM.tick([host], self.cfg, t, pool_map=C.pools(), regs=regs, projects=[], host_active={})
+        self.assertEqual(wakes[0]["projects"], ["queued"])
+        self.assertEqual(self.notify.call_args.kwargs["to"], ["alice"])
+
+    def transition(self, hid, result, running=()):
+        t = self.hs.advance(60)
+        st = fixtures.fake_status(host=hid, t=t, running=[fixtures.running_job(pid, pid) for pid in running])
+        entry = fixtures.host_entry(self.cfg[hid], st, now=t, pool_map=C.pools())
+        old = dict(id="test", state="draining", owner=C.host_owner(self.cfg[hid]))
+        HM._save(hid, old, t)
+        self.notify.reset_mock()
+        with mock.patch.object(HM, "_advance", return_value={**old, **result}):
+            return HM.tick([entry], self.cfg, t, pool_map=C.pools())
+
+    def test_snapshot_queue_and_unowned_fallback(self):
+        snap = dict(regs=[dict(host="a", queues=[dict(project="legacy")])])
+        with mock.patch.object(state, "snapshot", return_value=snap):
+            wakes = self.transition("a", dict(state="executing"))
+        self.assertEqual(wakes[0]["projects"], ["legacy"])
+        self.assertEqual(self.notify.call_args.kwargs["to"], ["boss", "owner"])
+
+    def test_personal_audience(self):
+        fixtures.add_account("outside", "admin")
+        for name in ("owner", "alice", "outside"):
+            self.register_owner("p-" + name, name)
+        progress = dict(state="executing")
+        self.assertFalse(self.transition("personal", progress, ["p-outside"]))
+        self.notify.assert_not_called()
+        wakes = self.transition("personal", progress, ["p-alice", "p-outside"])
+        self.assertEqual(wakes[0]["projects"], ["p-alice"])
+        self.assertEqual(self.notify.call_args.kwargs["to"], ["alice"])
+        self.transition("personal", progress, ["p-owner"])
+        self.assertEqual(self.notify.call_args.kwargs["to"], ["owner"])
+        self.transition("personal", progress, ["legacy"])
+        self.assertEqual(self.notify.call_args.kwargs["to"], ["boss", "owner"])
+
+    def test_incidents_always_reach_operators(self):
+        for hid, expected in (("a", ["boss", "owner"]), ("personal", ["owner"])):
+            for result in (dict(state="failed"), dict(state="blocked"), dict(overdue=True),
+                           dict(state="idle", result="failed")):
+                with self.subTest(hid=hid, result=result):
+                    self.assertFalse(self.transition(hid, result))
+                    self.notify.assert_called_once()
+                    self.assertEqual(self.notify.call_args.kwargs["to"], expected)
+        with mock.patch.object(users, "_read", return_value={"users": {}}):
+            self.transition("a", dict(state="failed"))
+            self.assertIsNone(self.notify.call_args.kwargs["to"])
+        self.register_owner("work", "alice")
+        self.register_owner("admin", "boss")
+        self.transition("a", dict(state="failed"), ["work", "admin"])
+        self.assertEqual(self.notify.call_args.kwargs["to"], ["alice", "boss", "owner"])
 
     def test_deadline_and_defer(self):
         t = self.hs.now()

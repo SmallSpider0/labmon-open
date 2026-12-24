@@ -8,7 +8,7 @@ import subprocess
 from datetime import datetime, timedelta
 from typing import Callable
 
-from . import i18n
+from . import health, i18n, users
 from . import caps, config as C, fleetboot, hostcheck, lease, maint, renew, service, state, util, workerctl
 from .worker.common import maintenance_override
 from .worker.measure import unacct_vram
@@ -479,7 +479,7 @@ def _advance(host: dict, cfg: dict, t: float, win: dict, pm: dict) -> dict:
         return nxt
 
 
-def _summary(old: dict, new: dict) -> str | None:
+def _summary(old: dict, new: dict) -> i18n.Notice | None:
     if new.get("deferred", 0) > old.get("deferred", 0):
         return i18n.notice("hm_later", time=C.fmt_time(new["window_start"]))
     if new.get("overdue") and not old.get("overdue") and not new.get("release") and not new.get("counted"):
@@ -494,7 +494,29 @@ def _summary(old: dict, new: dict) -> str | None:
     return None
 
 
-def tick(hosts: list, cfg: dict, t: float, *, lan_ok=True, pool_map=None) -> list[dict]:
+def _announce(host: dict, h: dict, new: dict, msg: i18n.Notice, t: float, snap: dict, pm: dict,
+              owner: str | None) -> None:
+    hid = host["id"]
+    pids = health.active_host_projects(hid, snap, pm)
+    affected, names = users.host_project_users(h, pids)
+    urgent = new["state"] in ("failed", "blocked") or msg.key in ("notify.hm_timeout", "notify.hm_partial")
+    if urgent:
+        names.extend([owner] if owner else users.admins())
+    if any(x.get("kind") == "drain" and not maintenance_override(x)
+           for x in (host.get("status") or {}).get("overrides") or []) and not _active(new):
+        msg = i18n.notice("hm_other", message=msg)
+    new.pop("wake", None)
+    if affected:
+        new["wake"] = {"host": hid, "projects": sorted(affected), "key": f"maint:{hid}:{t}", "msg": msg, "t": t}
+    _save(hid, new, t)
+    if names or urgent:
+        lease.need("维护通知")
+        to = sorted({name.lower(): name for name in names}.values())
+        service.notify([i18n.notice("hm_result", host=hid, message=msg)], cat="service", to=to or None)
+
+
+def tick(hosts: list, cfg: dict, t: float, *, lan_ok=True, pool_map=None,
+         regs=None, projects=None, host_active=None) -> list[dict]:
     """复用采集结果。普通轮次不发远程指令，不运行推演。"""
     rows = C.maintenance_rows()
     wakes = []
@@ -513,22 +535,21 @@ def tick(hosts: list, cfg: dict, t: float, *, lan_ok=True, pool_map=None) -> lis
         try:
             if lan_ok and lease.primary() and (_active(e) or trigger(h, w, t)):
                 with renew._host_lock(hid):
-                    new = _advance(host, cfg, t, w, C.pools() if pool_map is None else pool_map)
+                    pm = C.pools() if pool_map is None else pool_map
+                    new = _advance(host, cfg, t, w, pm)
                     if msg := _summary(e, new):
-                        if any(x.get("kind") == "drain" and not maintenance_override(x)
-                               for x in (host.get("status") or {}).get("overrides") or []) and not _active(new):
-                            msg = i18n.notice("hm_other", message=msg)
-                        new["wake"] = {"host": hid, "key": f"maint:{hid}:{t}", "msg": msg, "t": t}
-                        _save(hid, new, t)
-                        lease.need("维护通知")
-                        service.notify([i18n.notice("hm_result", host=hid, message=msg)], cat="service", to=[e["owner"]] if e.get("owner") else None)
+                        current = dict(regs=regs, projects=projects, host_active_projects=host_active)
+                        snap = state.snapshot() if None in current.values() else {}
+                        snap.update({k: v for k, v in current.items() if v is not None})
+                        snap["hosts"] = hosts
+                        _announce(host, h, new, msg, t, snap, pm, e.get("owner") or C.host_owner(h))
                     e = new
             elif observe(host, e, t)["foreign"]:
                 e = {"state": "foreign"}
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
             service.log(f"维护 {hid} 暂停推进（{type(err).__name__}）")
-        if e.get("wake") and t - e["wake"]["t"] < renew.WAKE_KEEP_S:
-            wakes.append({k: e["wake"][k] for k in ("key", "host", "msg")})
+        if e.get("wake", {}).get("projects") and t - e["wake"]["t"] < renew.WAKE_KEEP_S:
+            wakes.append({k: e["wake"][k] for k in ("key", "host", "msg", "projects")})
         if e or w:
             host["maintenance"] = view(hid, t, entry=e, win=w, running=len((host.get("status") or {}).get("running") or []))
     return wakes

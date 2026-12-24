@@ -133,7 +133,7 @@ from . import fleetgrab as FG
 from . import fleetops as FO
 from . import fleetview as FV
 from . import hostcheck as HC
-from .health import CollectionSample
+from .health import CollectionSample, active_host_projects
 from . import hostmaint as HM
 from . import lan as L
 from . import lease as LS
@@ -159,7 +159,7 @@ from . import client as CL
 from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, UI_VERSION_HEADER, server as server_conf
 from . import dist as DI
 from . import service as S
-from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
+from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (NotifyQuota, RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       events_sig, log_events, project_events_sig, project_timeline_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
@@ -1260,44 +1260,6 @@ class Overview(_Collector):
         return woke
 
 
-def _active_host_projects(hid: str, snap: dict | None) -> set[str]:
-    """公共主机或共有算力池物理机上当前有活跃任务（含 slot 单元申请）或未完成队列（含运行中/排队）的项目集合（唯一实现，#489）。
-    同时结合 hosts[].status（在线/刚恢复）、host_active_projects（health.json 保留的掉线前最后一次在线活跃项目，覆盖无清单登记的 slot 任务）、
-    regs（掉线时沿用的未完成登记队列）与 projects[].lanes（项目快照未完成/在跑车道），
-    确保主机连续多轮连不上触发掉线时仍能精准定位正在该机跑实验的成员。"""
-    if not isinstance(snap, dict):
-        return set()
-    pids: set[str] = set()
-    has_live_status = False
-    for e in snap.get("hosts") or []:
-        if not isinstance(e, dict) or str(e.get("id")) != hid:
-            continue
-        st = e.get("status")
-        if isinstance(st, dict):
-            has_live_status = True
-            pids.update(O.status_active_projects(st))
-    if not has_live_status:
-        # 掉线当轮 status 为 None：回退至 health.json 记录的掉线前最后一次在线活跃项目（含 slot 单元申请）
-        cached = (snap.get("host_active_projects") or {}).get(hid)
-        if isinstance(cached, list):
-            pids.update(str(p) for p in cached if p)
-    for r in snap.get("regs") or []:
-        if not isinstance(r, dict) or str(r.get("host")) != hid:
-            continue
-        for q in r.get("queues") or []:
-            if isinstance(q, dict) and q.get("project") and not q.get("empty") and not q.get("sleeping"):
-                pids.add(str(q["project"]))
-    for p in snap.get("projects") or []:
-        if not isinstance(p, dict) or not p.get("id"):
-            continue
-        for ln in p.get("lanes") or []:
-            if (isinstance(ln, dict) and str(ln.get("host")) == hid and not ln.get("returned")
-                    and ((ln.get("run") or 0) > 0 or (ln.get("unfinished") or 0) > 0)):
-                pids.add(str(p["id"]))
-                break
-    return pids
-
-
 def _notify_group(msgs: list[str], cat: str, to: list[str] | None = None) -> None:
     """带回执的同类摘要单独交给发送线程，普通通知仍按类别整批发送。"""
     plain = []
@@ -1322,42 +1284,9 @@ def push_host_users(per_host: dict[str, list[str]], per_user: dict[str, list[str
         if not msgs:
             continue
         h = hs.get(hid)
-        if is_personal_host(h):
-            who, seen = [], set()
-            own_name = host_owner(h)
-            if own_name and (acc := U.account(own_name)):
-                seen.add(acc["name"].lower())
-                who.append(acc["name"])
-            shared_set = set(host_shared_users(h))
-            if shared_set:
-                if cur_snap is None:
-                    cur_snap = snapshot()
-                shared_admins = [acc["name"] for u in host_shared_users(h)
-                                 if (acc := U.account(u)) and acc.get("role") == "admin"]
-                for pid in sorted(_active_host_projects(str(hid), cur_snap)):
-                    po = U.owner_of(pid)
-                    if po is None:
-                        for an in shared_admins:
-                            if an.lower() not in seen:
-                                seen.add(an.lower())
-                                who.append(an)
-                    else:
-                        acc = U.account(po)
-                        if acc and acc["name"].lower() in shared_set and acc["name"].lower() not in seen:
-                            seen.add(acc["name"].lower())
-                            who.append(acc["name"])
-        else:
-            if cur_snap is None:
-                cur_snap = snapshot()
-            who, seen = [], set()
-            for pid in sorted(_active_host_projects(str(hid), cur_snap)):
-                owner = U.owner_of(pid)
-                acc = U.account(owner) if owner else None
-                if acc and acc.get("role") == "user":
-                    low = acc["name"].lower()
-                    if low not in seen:
-                        seen.add(low)
-                        who.append(acc["name"])
+        if cur_snap is None:
+            cur_snap = snapshot()
+        _, who = U.host_project_users(h, active_host_projects(str(hid), cur_snap), lease_notice=True)
         if who:
             notify(msgs, to=who, cat="host_lease")
     for uname, msgs in (per_user or {}).items():

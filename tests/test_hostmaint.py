@@ -1,9 +1,9 @@
 """主机维护的所有权、风险与状态转移。"""
 from unittest import mock
 
-import fixtures
+from tests import fixtures
 from tests.sizes import SmallTest, MediumTest
-from labmon import config, hostcheck, maint
+from labmon import config, health, hostcheck, maint
 from labmon.worker import common
 
 
@@ -43,6 +43,24 @@ class Risk(SmallTest):
         self.assertIn("维护", common.ovr_text(o))
         self.assertIn("维护", common.deadline_name(o))
         self.assertEqual(common.deadline_name({}), "续租截止")
+
+
+class ActiveProjects(SmallTest):
+    def test_pool_and_offline_sources(self):
+        host = dict(id="a", pool_id="lab", status=None)
+        snap = dict(hosts=[host, dict(id="b", status=fixtures.fake_status(shared_lists=[
+            dict(pool="lab", project="shared"), dict(pool="other", project="other"),
+            dict(pool="lab", project="empty", empty=True)]))],
+            host_active_projects={"a": ["cached"]},
+            regs=[dict(host="a", queues=[dict(project="local"), dict(project="sleep", sleeping=True)]),
+                  dict(host="pool:lab", queues=[dict(project="registered")]),
+                  dict(pool="lab", queues=[dict(project="queued")])],
+            projects=[dict(id="lane", lanes=[dict(host="lab", unfinished=1)]),
+                      dict(id="done", lanes=[dict(host="a", run=1, returned=True)])])
+        expected = {"shared", "local", "registered", "queued", "lane"}
+        self.assertEqual(health.active_host_projects("a", snap), expected | {"cached"})
+        host["status"] = fixtures.fake_status(waiting=[fixtures.waiting_job("job", "live")])
+        self.assertEqual(health.active_host_projects("a", snap), expected | {"live"})
 
 
 class Transitions(SmallTest):

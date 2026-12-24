@@ -46,7 +46,7 @@ from . import lease as LS
 from . import projects as PJ
 from . import store as DB
 from . import util
-from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
+from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_shared_users, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, release_user_session_notifies, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import _rel_t1
@@ -1309,6 +1309,33 @@ def person_account(person: str | None, links: dict[str, tuple[str | None, str | 
     want = person.strip().casefold()
     matches = [k for k, (p, err) in links.items() if p and not err and p.casefold() == want]
     return matches[0] if len(matches) == 1 else None
+
+
+def host_project_users(h: dict | None, pids: set[str], *, lease_notice=False) -> tuple[set[str], list[str]]:
+    """私有机只认机主和显式共享账号。租期告警另含机主，公共机管理员已走全局通知。"""
+    owner = host_owner(h)
+    shared = set(host_shared_users(h))
+    if not pids and not (lease_notice and owner):
+        return set(), []
+    db = _read()
+    accounts = db["users"]
+    owners, _ = resolve_accounts([], users_map=accounts, owner=owner)
+    names = owners.copy() if lease_notice else []
+    affected = set()
+    for pid in sorted(pids):
+        user = owner_of(pid, accounts)
+        if user and owner and user not in owners and user.lower() not in shared:
+            continue
+        affected.add(pid)
+        if user:
+            if owner or not lease_notice or accounts[user].get("role") == "user":
+                names.append(user)
+        elif owner:
+            names.extend(owners)
+            names.extend(a for a in _admins(db) if a.lower() in shared)
+        elif not lease_notice:
+            names.extend(_admins(db))
+    return affected, list(dict.fromkeys(names))
 
 
 def person_notify_accounts(person: str | None) -> list[str]:
