@@ -3649,16 +3649,21 @@ function fleetOpLabelByName(name, names) {
   return raw;
 }
 const NOTIFY_CHAN_LABEL = {bark: "Bark", ntfy: "ntfy"};
+const NOTIFY_POLICY_CODES = new Set(["cat_disabled", "dnd", "info_muted", "outside_window", "disabled", "muted"]);
 const notifyResLabel = k => (k === "sent" || k === "suppressed" || k === "failed") ? t("common.nres_" + k) : String(k || "");
 const notifyResEntries = () => ["sent", "suppressed", "failed"].map(k => [k, t("common.nres_" + k)]);
 const notifyCategoryOf = e => e?.category || (e?.kind === "session_notify" ? "session_action" : "");
 const notifyResultOf = e => e?.result || (e?.sent ? "sent" : e?.suppressed ? "suppressed" : "failed");
+const notifyReasonCodeOf = e => e?.reason_code || (e?.code === "muted" ? "cat_disabled" : e?.code || "");
 function notifyResultMeta(e) {
   const r = notifyResultOf(e);
   if (r === "sent") return [t("common.nres_sent"), "ok"];
   if (r === "suppressed") {
-    const code = e?.code || "";
-    const lab = t(code === "muted" ? "common.nres_muted" : (code === "cooldown" || code === "quota_day") ? "common.nres_limited" : "common.nres_blocked");
+    const code = notifyReasonCodeOf(e);
+    if (NOTIFY_POLICY_CODES.has(code)) {
+      return [t(code === "cat_disabled" || code === "muted" ? "common.nres_muted" : "common.nres_blocked"), "mute"];
+    }
+    const lab = t((code === "cooldown" || code === "quota_day") ? "common.nres_limited" : "common.nres_blocked");
     return [lab, "warn"];
   }
   return [t("common.nres_failed"), "bad"];
@@ -3676,12 +3681,14 @@ function notifySummaryText(e) {
   return to ? t("common.nsum_sys_to", {cat, res: resLab, to}) : t("common.nsum_sys", {cat, res: resLab});
 }
 function notifyReasonText(e) {
-  const rawCode = e?.reason_code || (e?.code === "muted" ? "cat_disabled" : e?.code === "no_push" ? "no_push" : e?.code || "");
+  const rawCode = notifyReasonCodeOf(e);
   if (langResolved() !== "en" && (e?.reason || e?.error)) return String(e.reason || e.error);
   if (rawCode === "cat_disabled" || rawCode === "muted") {
     const rcat = e?.reason_cat || notifyCategoryOf(e);
     return rcat ? t("common.nwhy_cat_disabled", {cat: pushCatLabel(rcat)}) : t("common.nwhy_muted");
   }
+  if (rawCode === "dnd") return t("common.nwhy_dnd");
+  if (rawCode === "info_muted") return t("common.nwhy_info_muted");
   if (rawCode === "no_push") return t("common.nwhy_no_push");
   if (rawCode === "cooldown") return t("common.nwhy_cooldown");
   if (rawCode === "quota_day") return t("common.nwhy_quota_day");

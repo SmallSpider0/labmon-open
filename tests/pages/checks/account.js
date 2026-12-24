@@ -1065,6 +1065,15 @@ module.exports = function register(ctx) {
     const barkH = page(U, "#/me/push");
     clean(barkH, "#352 bark push popup");
     has(barkH, "App Store 下载 Bark App", "Bark 弹窗应有填写指引");
+    has(barkH, 'details class="dfold push-guide-fold"', "已配置通道再点更换时配置引导应默认折叠进 dfold");
+    ok(!/<details class="dfold push-guide-fold"[^>]*\bopen\b/.test(barkH), "已配置通道时配置引导默认不展开");
+    has(barkH, "data-pushinfo=\"0\"", "应含常规回执两档分段控件");
+    has(barkH, "仅异常与紧急", "常规回执默认档文案");
+    has(barkH, "含常规回执", "常规回执开启档文案");
+    has(barkH, 'data-pushdnd="enabled"', "应含夜间免打扰开关");
+    has(barkH, 'data-pushdnd="start"', "应含夜间免打扰开始时间控件");
+    has(barkH, 'data-pushdnd="end"', "应含夜间免打扰结束时间控件");
+    ok(!barkH.includes("<select"), "推送设置页不应使用原生 <select>");
     has(barkH, "测试推送", "推送页应有测试推送引导与按钮");
     has(barkH, 'data-pushcat="project_alert"'); has(barkH, 'data-pushcat="host_lease"');
     ok(!barkH.includes('data-pushcat="fleet_ops"'), "普通用户不应看到管理员专属推送类别");
@@ -1074,14 +1083,31 @@ module.exports = function register(ctx) {
     const ntfyH = el(U, "view").innerHTML;
     has(ntfyH, "ntfy App", "ntfy 弹窗应展示 ntfy 填写指引");
     has(ntfyH, "ntfy.sh", "ntfy 弹窗应说明公开服免令牌");
-    // 卡片内直接切换类别开关，立即调用 api/push 仅传 mute 保留原密钥；连续切换两个类别即使 /api/me 尚未返回也不互相覆盖
-    run(U, 'popClose(); SF = []; fetch = (u, o) => { if (u === "api/me") return new Promise(() => {}); SF.push([u, JSON.parse(o.body)]); const b = JSON.parse(o.body); return Promise.resolve({ok: true, status: 200, json: async () => ({msg: "已更新推送类别偏好", push: {...ACC.me.push, mute: b.mute}})}); };');
+    // 卡片内直接切换类别开关、常规回执与免打扰时间，立即调用 api/push 仅传对应偏好字段保留原密钥
+    run(U, 'popClose(); SF = []; fetch = (u, o) => { if (u === "api/me") return new Promise(() => {}); SF.push([u, JSON.parse(o.body)]); const b = JSON.parse(o.body); return Promise.resolve({ok: true, status: 200, json: async () => ({msg: "已更新推送偏好", push: {...ACC.me.push, ...b}})}); };');
     await run(U, 'pushCatToggle("project_alert", false)');
     await run(U, 'pushCatToggle("host_lease", true)');
+    await run(U, 'pushInfoToggle(true)');
+    await run(U, 'pushDndToggle(true)');
+    await run(U, 'pushDndTime("start", "22:30")');
+    await run(U, 'pushDndTime("end", "22:30")');
     const sent = run(U, "SF");
-    ok(sent.length === 2 && sent[0][0] === "api/push" && sent[1][0] === "api/push", "连续改开关应分别调用 api/push");
+    ok(sent.length === 5 && sent.every(x => x[0] === "api/push"), "偏好变更应分别调用 api/push 且起止相同时拦截不发请求");
     ok(JSON.stringify(sent[0][1]) === JSON.stringify({mute: ["host_lease", "project_alert"]}), "第一次改开关应保留原静音并追加 project_alert");
     ok(JSON.stringify(sent[1][1]) === JSON.stringify({mute: ["project_alert"]}), "第二次改开关在 /api/me 未返回前应基于首次结果同步更新，不覆盖已保存静音");
+    ok(JSON.stringify(sent[2][1]) === JSON.stringify({include_info: true}), "切换常规回执即时传 include_info");
+    ok(JSON.stringify(sent[3][1]) === JSON.stringify({dnd_enabled: true}), "切换夜间免打扰即时传 dnd_enabled");
+    ok(JSON.stringify(sent[4][1]) === JSON.stringify({dnd_start: "22:30"}), "修改免打扰开始时刻即时传 dnd_start");
+    has(run(U, "ACC.err?.m || ''"), "不能相同", "免打扰起止时间相同时应给出校验错误");
+    // 生效中展示轻量「免打扰中」徽标；未配置通道首次打开弹窗时引导默认展开不折进 dfold
+    run(U, 'ACC.err = null; ACC.me.push.dnd_active = true; render(false);');
+    has(el(U, "view").innerHTML, "免打扰中", "dnd_active 为真时显示免打扰中徽标");
+    const A0 = accCtx(OV, aMe, "#/me/push");
+    run(A0, "ACC.at.me = 1; ACC.me = " + JSON.stringify(aMe));
+    const firstH = page(A0, "#/me/push");
+    ok(run(A0, 'popIs("acc-push", ME.name)'), "未配置通道进入 #/me/push 应自动打开配置弹窗");
+    has(firstH, '<div class="push-guide" data-push-guide="bark">', "首次配置通道时拿值指引默认展开");
+    ok(!firstH.includes("push-guide-fold"), "首次配置通道时不应折叠拿值指引");
 
     // 2. 管理员推送卡片应看到管理员类别，且恶意类别文字被转义
     const A = accCtx(OV, aMe, "#/me/push");
@@ -1390,6 +1416,9 @@ module.exports = function register(ctx) {
     clean(mp, "#812 普通用户 #/me/push");
     has(mp, "最近推送", "显示最近推送卡片");
     has(mp, 'href="#/log?cat=notify"', "查看全部直达 #/log?cat=notify");
+    const ADMP = accCtx(JSON.parse(JSON.stringify(OV)), ADMIN_ME);
+    run(ADMP, `RECS[recQ({cat: "notify", to: "boss"}, 5)] = {rows: ${JSON.stringify(nRows)}, more: false, gen: D.generated}`);
+    has(page(ADMP, "#/me/push"), 'href="#/log?cat=notify&amp;to=boss"', "管理员最近推送「查看全部 →」默认筛本人");
     has(mp, "测试推送", "最近 5 条展示中文类别 tag 徽标");
     has(mp, "实验会话请求操作", "最近 5 条展示会话推送类别 tag");
     has(mp, "限流拦截", "最近 5 条展示限流拦截状态");
@@ -2196,6 +2225,8 @@ function registerAccountActions(ctx) {
     const nRows = [
       {t: T0 - 10, kind: "notify", category: "host_lease", channel: "ntfy", result: "suppressed", code: "muted", reason_code: "cat_disabled", reason_cat: "host_lease", reason: "已关闭「主机掉线与租期」推送类别", to: "amy", title: "srv-a 掉线", msg: "主机掉线与租期推送静音跳过（amy）", detail: "10:12 起连不上"},
       {t: T0 - 20, kind: "notify", category: "host_lease", result: "suppressed", code: "no_push", reason_code: "no_push", reason: "未配置个人推送通道", to: "carol", msg: "主机掉线与租期推送已拦截（carol）"},
+      {t: T0 - 25, kind: "notify", category: "project_alert", channel: "ntfy", result: "suppressed", code: "dnd", reason_code: "dnd", reason: "当前处于免打扰时段", to: "amy", msg: "项目异常与告警推送已拦截（amy）"},
+      {t: T0 - 27, kind: "notify", category: "fleet_ops", channel: "bark", result: "suppressed", code: "info_muted", reason_code: "info_muted", reason: "未开启例行回执", to: "boss", msg: "组内运维与平台操作推送已拦截（boss）"},
       {t: T0 - 30, kind: "session_notify", category: "session_action", channel: "ntfy", result: "suppressed", code: "cooldown", reason: "项目 proj-a 刚向 amy 发过推送", project: "proj-a", by: "amy", to: "amy", title: "Check run", msg: "proj-a 会话推送限流拦截（amy → amy）", detail: "waiting"},
       {t: T0 - 40, kind: "notify", category: "project_alert", channel: "bark", result: "suppressed", code: "muted", to: "bob", msg: "项目异常与告警推送静音跳过（bob）"},
     ];
@@ -2205,6 +2236,8 @@ function registerAccountActions(ctx) {
     clean(nHtml, "#1504 en notify rows");
     has(nHtml, "“Host offline &amp; leases” category is turned off", "cat_disabled 英文原因");
     has(nHtml, "No push channel configured", "no_push 英文原因");
+    has(nHtml, "Quiet hours (DND) active", "dnd 英文原因");
+    has(nHtml, "Routine notices are turned off", "info_muted 英文原因");
     has(nHtml, "Per-project 10 min cooldown active", "历史 cooldown 英文原因");
     has(nHtml, "“Project alerts” category is turned off", "历史缺 reason_code 的 muted 英文原因");
     has(nHtml, "Check run — waiting", "保留 title 与 detail 副行");

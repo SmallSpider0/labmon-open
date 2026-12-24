@@ -256,17 +256,13 @@ function logPage(f) {
       searchPlaceholder: t("member.home_log_ncat_search"),
       attrs: 'data-lg-dim="ncat"',
     });
-    const nresMenu = filterMenu({
-      key: "lg:nres",
-      prefix: t("member.home_log_status_prefix"),
-      allLabel: t("member.home_log_days_all"),
-      value: f.nres || "",
-      options: [{value: "", label: t("member.home_log_status_all")}, ...nresOpts.map(([id, nm]) => ({value: id, label: nm}))],
-      open: popIs("menu:fm:lg:nres", ""),
-      ariaLabel: t("member.home_log_status_aria"),
-      attrs: 'data-lg-dim="nres"',
-    });
-    dimMenusHtml = catMenu + toMenu + ncatMenu + nresMenu;
+    const curNres = f.nres || "";
+    const nresSeg = [["", t("member.home_log_days_all")], ...nresOpts.map(([id, nm]) => [id, id === "failed" ? t("member.home_log_nres_failed") : nm])];
+    if (curNres && !nresSeg.some(x => x[0] === curNres)) nresSeg.push([curNres, notifyResLabel(curNres)]);
+    const nresSegHtml = `<div class="seg lgdays lgnres" role="group" aria-label="${esc(t("member.home_log_status_aria"))}">${nresSeg.map(([v, nm]) =>
+      `<button type="button" class="${curNres === v ? "on" : ""}" data-lg="nres" data-v="${esc(v)}" aria-pressed="${curNres === v}">${esc(nm)}</button>`
+    ).join("")}</div>`;
+    dimMenusHtml = catMenu + toMenu + ncatMenu + nresSegHtml;
     on = [
       f.cat && chip("cat", "list", catLabel(f.cat)),
       hasPending && chip("pending", "flag", t("member.home_log_pending_only")),

@@ -3859,6 +3859,21 @@ async function reportTriageAct(act, rid) {
   }
   render(false);
 }
+function notifyDetailHtml(bodyDet, key) {
+  if (!bodyDet) return "";
+  const lines = bodyDet.split("\n");
+  const chars = Array.from(bodyDet);
+  if (lines.length <= 2 && chars.length <= 120) return `<div class="rr-d">${esc(bodyDet)}</div>`;
+  const open = REXP.has(key);
+  let shown = bodyDet;
+  if (!open) {
+    const two = lines.slice(0, 2).join("\n");
+    const twoChars = Array.from(two);
+    shown = twoChars.length > 120 ? twoChars.slice(0, 120).join("") + "…" : (lines.length > 2 ? two + "…" : two);
+  }
+  return `<div class="rr-d${open ? "" : " rr-d-clip"}">${esc(shown)}</div>`
+    + `<button type="button" class="rr-n rr-d-btn${open ? " on" : ""}" data-rexp="${esc(key)}" aria-expanded="${open}">${esc(t(open ? "common.notify_det_collapse" : "common.notify_det_expand"))}${icon("chev")}</button>`;
+}
 function recList(rows, o = {}) {
   const tm = sec => o.day ? tsHM(sec) : ts(sec);
   const chips = e => o.showHost ? hostsOf(e).map(id => `<button class="rchip" data-rf="${esc(id)}" ${tip(t("member.sh_rec_host_tip", {name: recName(id, e), id}))}>${esc(recName(id, e))}</button>`).join("") : "";
@@ -3870,7 +3885,7 @@ function recList(rows, o = {}) {
     return `<div class="rr ${r.tone}${r.tone === "mute" ? " dim" : ""}${r.cls ? " " + r.cls : ""}" data-mk="r:${esc(r.key)}" ${go}><span class="rr-tm">${r.time}</span><span class="rr-ic">${icon(RCAT[r.cat] || "list")}</span>
       <div class="rr-b"><div class="rr-m">${r.label ? `<span class="rr-k">${esc(r.label)}</span>` : ""}${r.chips}<span class="rr-x">${r.text}</span>${r.badge || ""}${r.kids
         ? `<button class="rr-n${open ? " on" : ""}" data-rexp="${esc(r.key)}" aria-expanded="${open}">${r.more}${icon("chev")}</button>` : ""}</div>
-      ${r.extra || ""}${r.detail ? `<div class="rr-d">${esc(r.detail)}</div>` : ""}${open ? `<div class="rr-kids">${r.kids}</div>` : ""}</div>${go ? icon("chevr") : ""}</div>`;
+      ${r.extra || ""}${r.detailHtml !== undefined ? r.detailHtml : (r.detail ? `<div class="rr-d">${esc(r.detail)}</div>` : "")}${open ? `<div class="rr-kids">${r.kids}</div>` : ""}</div>${go ? icon("chevr") : ""}</div>`;
   };
   return `<div class="rl${o.day ? "" : " long"}">` + recGroup(rows).map(it => {
     if (it.op) {
@@ -3882,8 +3897,17 @@ function recList(rows, o = {}) {
     const e = it.rows[0], [lab, tone, cat] = evk(e.kind), text = recText(e), n = it.rows.length;
     if (e.kind === "notify" || e.kind === "session_notify") {
       const [nLab, nTone] = notifyResultMeta(e), catId = notifyCategoryOf(e);
+      const sev = e.severity || "";
+      const sevBadge = sev === "urgent"
+        ? `<span class="badge b-bad tag-sm">${esc(t("common.notify_sev_urgent"))}</span>`
+        : sev === "info"
+          ? `<span class="badge b-mute tag-sm">${esc(t("common.notify_sev_info"))}</span>`
+          : "";
       const catBadge = pushCatBadge(catId);
       const chBadge = e.channel ? `<span class="badge b-mute">${esc(NOTIFY_CHAN_LABEL[e.channel] || e.channel)}</span>` : "";
+      const cnt = Number(e.count || 1);
+      const cntBadge = Number.isFinite(cnt) && cnt > 1
+        ? `<span class="rr-n rr-cnt">${esc(t("common.notify_merged_n", {n: cnt}))}</span>` : "";
       const toChip = !o.hideTo && ME?.admin && e.to
         ? `<button class="rchip" data-rto="${esc(e.to)}" ${tip(t("member.sh_rec_to_tip", {to: e.to}))}>→ ${esc(e.to)}</button>` : "";
       const rawDet = String(e.detail || "").trim();
@@ -3897,10 +3921,12 @@ function recList(rows, o = {}) {
         : (titleTxt ? rawDet : restLines);
       const why = notifyReasonText(e);
       const nExtra = why ? `<div class="rr-nwhy ${nTone}">${esc(why)}</div>` : "";
-      return row({tone: nTone, cat: "notify", label: nLab, chips: toChip,
+      const nKey = rowKey(e);
+      const cls = sev === "info" && nTone === "ok" ? "rr-info" : "";
+      return row({tone: nTone, cls, cat: "notify", label: nLab, chips: toChip,
                   text: proj(e) + (e.project ? " " : "") + esc(headTxt),
-                  badge: `${catBadge}${chBadge}`, extra: nExtra, detail: bodyDet,
-                  time: tm(e.t), key: rowKey(e), target: recTarget(e)});
+                  badge: `${sevBadge}${catBadge}${chBadge}${cntBadge}`, extra: nExtra, detailHtml: notifyDetailHtml(bodyDet, nKey),
+                  time: tm(e.t), key: nKey, target: recTarget(e)});
     }
     const isRep = e.kind === "report";
     const repBadge = isRep ? `${reportKindBadge(e.report_kind)}${reportTriagePop(e)}` : "";

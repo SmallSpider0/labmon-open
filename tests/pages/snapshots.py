@@ -797,6 +797,10 @@ def records() -> list[dict]:
             r(NOW - 240, "notify", "测试推送已发送（amy）：labmon 试推",
               category="test", channel="ntfy", result="sent", sent=True, suppressed=False, code="ok",
               to="amy", title="labmon 试推", detail="手机推送已连通（12-07 09:30:00）"),
+            r(NOW - 260, "notify", "组内运维与平台操作推送已发送（boss）：3 条提醒",
+              category="fleet_ops", severity="warn", count=3, channel="bark", result="sent", sent=True, suppressed=False, code="ok",
+              to="boss", title="3 条提醒 · srv-b 队列等待",
+              detail="• srv-b 队列等待超过 30 分钟，请检查当前占用\n• srv-c 共享盘写入延迟升高至 120 ms/次\n• srv-a 工作盘可用空间回落至 18 GiB，请及时清理临时日志"),
             r(NOW - 50 * H, "unknown_kind", "worker 新加的事件", host="srv-a")]
     return sorted(rows, key=lambda e: -e["t"])
 

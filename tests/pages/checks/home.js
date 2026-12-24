@@ -769,13 +769,20 @@ module.exports = function register(ctx) {
     has(aout, 'class="lgchip"', "已激活筛选应保留横向 .lgchip");
     has(aout, 'data-fmenu="lg:to"', "管理员直接见单层成员筛选按钮");
     has(aout, 'data-fmenu="lg:ncat"', "直接见单层推送类别筛选按钮");
-    has(aout, 'data-fmenu="lg:nres"', "直接见单层推送状态筛选按钮");
+    has(aout, 'class="seg lgdays lgnres"', "推送状态筛选改为 4 段 .seg 胶囊");
+    for (const [v, lab] of [["", "全部"], ["sent", "已发送"], ["suppressed", "已拦截"], ["failed", "失败"]]) {
+      has(aout, `data-lg="nres" data-v="${v}"`, `状态胶囊含 ${v || "all"}`);
+      has(aout, `>${lab}</button>`, `状态胶囊文案含 ${lab}`);
+    }
+    ok(!aout.includes('data-fmenu="lg:nres"'), "推送状态不再使用下拉筛选菜单");
+    ok(!aout.includes("已拦截/静音"), "缩短「已拦截/静音」文案为「已拦截」");
     ok(!aout.includes("<select"), "推送记录页不应包含原生 <select>");
     has(aout, "主机掉线与租期", "见中文类别 tag 徽标");
     has(aout, "实验会话请求操作", "见会话类别 tag 徽标");
     has(aout, "测试推送", "见测试推送类别 tag 徽标");
     has(aout, "rr ok", "成功行着色 ok");
-    has(aout, "rr warn", "静音/限流行着色 warn");
+    has(aout, "rr mute dim", "主动策略拦截（muted/dnd/info_muted）灰色淡显");
+    has(aout, "rr warn", "限流/非预期拦截行着色 warn");
     has(aout, "rr bad", "失败行着色 bad");
     has(aout, "静音跳过", "区分静音跳过状态名");
     has(aout, "限流拦截", "区分限流拦截状态名");
@@ -792,8 +799,49 @@ module.exports = function register(ctx) {
     ok(!uout.includes('data-fmenu="lg:to"'), "普通用户不应出现成员筛选按钮");
     ok(!uout.includes("data-rto="), "普通用户不应出现他人成员小签");
     has(uout, 'data-fmenu="lg:ncat"', "普通用户保留推送类别筛选");
-    has(uout, 'data-fmenu="lg:nres"', "普通用户保留状态筛选");
+    has(uout, 'class="seg lgdays lgnres"', "普通用户保留 4 段状态筛选");
     has(uout, "实验会话请求操作", "普通用户见类别徽标");
+    // #1767：色阶降噪、严重度徽标、合并 N 条、长正文折叠/展开、dnd/info_muted 双语及普通用户脱敏安全枚举渲染
+    const longDet = "第 1 行告警明细：srv-a 持续高负载\n第 2 行告警明细：共享盘写入延迟升高至 120 ms/次\n第 3 行告警明细：请检查正在运行的作业日志与临时文件占用情况";
+    const rows1767 = [
+      {t: NOW - 10, kind: "notify", nid: "u1", category: "host_lease", severity: "urgent", count: 2, channel: "bark", result: "sent", sent: true, code: "ok", to: "boss", title: "srv-a 掉线", detail: longDet},
+      {t: NOW - 20, kind: "notify", nid: "i1", category: "fleet_ops", severity: "info", channel: "bark", result: "sent", sent: true, code: "ok", to: "boss", title: "维护完成", detail: "例行巡检完成"},
+      {t: NOW - 30, kind: "notify", nid: "w1", category: "project_alert", severity: "warn", channel: "ntfy", result: "suppressed", suppressed: true, code: "dnd", reason_code: "dnd", reason: "当前处于免打扰时段", to: "amy"},
+      {t: NOW - 40, kind: "notify", nid: "m1", category: "fleet_ops", severity: "info", channel: "bark", result: "suppressed", suppressed: true, code: "info_muted", reason_code: "info_muted", reason: "未开启例行回执", to: "boss"},
+      {t: NOW - 50, kind: "notify", nid: "n1", category: "host_lease", result: "suppressed", suppressed: true, code: "no_push", reason_code: "no_push", reason: "未配置个人推送通道", to: "carol"},
+    ];
+    const c1767 = ovCtx(admSnap, rows1767);
+    run(c1767, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
+    const h1767 = page(c1767, "#/log?cat=notify");
+    clean(h1767, "#1767 推送记录降噪与折叠");
+    has(h1767, "rr ok rr-info", "sent 且 info 级轻淡展示");
+    has(h1767, '<span class="badge b-bad tag-sm">紧急</span>', "urgent 贴红色紧急徽标");
+    has(h1767, '<span class="badge b-mute tag-sm">常规</span>', "info 贴灰淡常规徽标");
+    ok(!h1767.includes(">警告<") && !h1767.includes(">warn<"), "warn 不堆严重度标签");
+    has(h1767, '<span class="rr-n rr-cnt">合并 2 条</span>', "count > 1 贴合并 N 条胶囊");
+    has(h1767, "rr-d rr-d-clip", "超 2 行正文默认折叠截断");
+    ok(!h1767.includes("第 3 行告警明细"), "折叠态不直接暴露第 3 行");
+    const longKey = run(c1767, `rowKey(${JSON.stringify(rows1767[0])})`);
+    run(c1767, `REXP.add(${JSON.stringify(longKey)}); render(false);`);
+    has(el(c1767, "view").innerHTML, "第 3 行告警明细", "复用 REXP 展开完整 detail");
+    // 普通用户接收 users.event_view 脱敏回执（无 code/reason/error/title/detail）
+    const safeRows = [
+      {t: NOW - 11, kind: "notify", to: "amy", category: "host_lease", result: "suppressed", reason_code: "cat_disabled", reason_cat: "host_lease", channel: "ntfy", severity: "warn", msg: "个人推送回执"},
+      {t: NOW - 12, kind: "notify", to: "amy", category: "project_alert", result: "suppressed", reason_code: "dnd", channel: "ntfy", severity: "warn", msg: "个人推送回执"},
+      {t: NOW - 13, kind: "notify", to: "amy", category: "host_lease", result: "suppressed", reason_code: "info_muted", channel: "ntfy", severity: "info", msg: "个人推送回执"},
+      {t: NOW - 14, kind: "notify", to: "amy", category: "host_lease", result: "sent", channel: "ntfy", severity: "urgent", count: 2, msg: "个人推送回执"},
+    ];
+    const uSafe = ovCtx(clone(OV), safeRows);
+    run(uSafe, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}');
+    const hSafe = page(uSafe, "#/log?cat=notify");
+    clean(hSafe, "#1767 普通用户脱敏推送回执");
+    ok(!hSafe.includes("发送失败"), "脱敏回执不应误标红发送失败");
+    has(hSafe, "已关闭「主机掉线与租期」推送类别", "安全枚举 cat_disabled 渲染中文原因");
+    has(hSafe, "当前处于免打扰时段", "安全枚举 dnd 渲染中文原因");
+    has(hSafe, "未开启常规回执", "安全枚举 info_muted 渲染中文原因");
+    has(hSafe, "合并 2 条", "脱敏回执保留合并条数");
+    has(hSafe, "rr mute dim", "脱敏策略拦截灰淡降噪");
+    has(hSafe, "rr ok", "脱敏成功行着色 ok");
     // 回归（#812 Codex P2）：同秒、同标题、不同正文的两条推送（无论带 nid 还是历史无 nid）rowKey 必须互异且不因 logLoad 去重丢失
     const sameSec = [
       {t: NOW - 15, kind: "notify", category: "project_alert", channel: "ntfy", result: "sent", sent: true, code: "ok",

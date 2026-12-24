@@ -1276,8 +1276,36 @@ class Handler(SimpleHTTPRequestHandler):
             return self._send_json(400, {"error": "无效 JSON"})
         return self._preview_save_host(req, hid=unquote(m[1]))
 
+    def _post_push_prefs(self, req: dict) -> None:
+        me_path = Path(self.translate_path(self.prefix + "/api/me.json"))
+        if not me_path.is_file():
+            return self._send_json(404, {"error": "离线预览未初始化账号信息"})
+        from labmon import push as P
+        me = json.loads(me_path.read_text(encoding="utf-8"))
+        cur = me.get("push") if isinstance(me.get("push"), dict) else {}
+        if not cur.get("set"):
+            return self._send_json(400, {"error": "还没填推送：先填写推送方式与密钥"})
+        if "push" in req or not ({"mute", *P.PREFERENCES} & req.keys()):
+            return self._send_json(501, {"error": "离线预览仅支持切换推送偏好"})
+        try:
+            prefs = P.preferences({**cur, **req})
+            mute = P.parse_mute(req["mute"], "推送") if "mute" in req else list(cur.get("mute") or [])
+        except P.ConfError as e:
+            return self._send_json(400, {"error": str(e)})
+        fake_conf = {"push": cur.get("kind") or "bark", "server": cur.get("server") or "https://api.day.app",
+                     "key": "demo", "encrypt_key": None, "mute": mute, **prefs}
+        nxt = {**cur, "mute": mute, **prefs, "dnd_active": P.dnd_active(fake_conf)}
+        me["push"] = nxt
+        me_path.write_text(json.dumps(me, ensure_ascii=False), encoding="utf-8")
+        return self._send_json(200, {"msg": "已更新推送偏好（离线预览）", "push": nxt})
+
     def do_POST(self):
         u = urlsplit(self.path)
+        if u.path == self.prefix + "/api/push":
+            req = self._read_json_body()
+            if req is None:
+                return self._send_json(400, {"error": "无效 JSON"})
+            return self._post_push_prefs(req)
         if u.path in (self.prefix + "/api/hosts", self.prefix + "/api/hosts/external"):
             req = self._read_json_body()
             if req is None:
