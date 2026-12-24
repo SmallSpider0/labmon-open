@@ -158,6 +158,7 @@ from . import client as CL
 from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, UI_VERSION_HEADER, server as server_conf
 from . import dist as DI
 from . import service as S
+from . import escalate as ES, push as PS
 from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
@@ -483,19 +484,25 @@ def _proj_snap_entry(proj: "Project", viewer: U.Ident, *, kind: str = "snapshot.
                      query: dict | None = None) -> tuple[U.Ident, _Packed | None, str | None]:
     """按当前项目归属、权限、池、公告和语言复核，返回最新身份及同一投影的响应和标题。"""
     path = proj.out / "snapshot.json"
+    pending: list[dict] = []
+    pending_sig: tuple = ()
 
     def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
+        nonlocal pending, pending_sig
         U.need_project(u, proj.id)
+        pending = ES.rows(proj.out, only_open=True)
+        # 待办字段均为标量，补推只改投递结果也要刷新快照。
+        pending_sig = tuple(tuple(item.items()) for item in pending)
         sig = file_sig(path)
         if sig is None:
             return None
         # 只有事件接口依赖总览占用。分页条件放入版本，同一查看者翻页只覆盖上一页。
         key = (str(path), u.name, u.role, u.lang, kind)
-        return key, (sig, _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u), query)
+        return key, (sig, _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u), pending_sig, tuple(query.items()) if query else None)
 
     def _build(u: U.Ident) -> tuple[_Packed, str | None] | None:
         vkey = (str(path), u.name, u.role, u.lang)
-        vver = (file_sig(path), _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u))
+        vver = (file_sig(path), _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u), pending_sig)
         if vver[0] is None:
             return None
         view = _ver_cache_get(_PROJ_VIEW_CACHE, vkey, vver)
@@ -504,11 +511,11 @@ def _proj_snap_entry(proj: "Project", viewer: U.Ident, *, kind: str = "snapshot.
             if not snap:
                 return None
             try:
-                view = _project_projection(snap, u, proj.id)
+                view = _project_projection(dict(snap, escalations=pending), u, proj.id)
             except ValueError:
                 # 已解析但无法投影的快照同样不可用，绝不将基础数据打包下发。
                 return None
-            vver_after = (file_sig(path), _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u))
+            vver_after = (file_sig(path), _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u), pending_sig)
             if vver_after == vver:
                 _ver_cache_put(_PROJ_VIEW_CACHE, vkey, vver, view, _PROJ_VIEW_CACHE_MAX)
         payload = view
@@ -894,6 +901,7 @@ class Project(_Collector):
             return "采集时已切换到备用看板"
         self._reload()
         try:
+            ES.rows(self.out, retry=True)
             snap = C.collect(self.cfg, self.out, write_html=False, force=self.woken, interval=self.interval)
             if self.offline:
                 self.offline.submit(self, snap)
@@ -3298,6 +3306,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get_external_candidates(self, who: U.Ident, path: str) -> None:
         return self._json(200, U.share_candidates())
+
+    def _get_escalations(self, who: U.Ident, path: str) -> None:
+        pid = unquote(path.split("/")[3])
+        try:
+            PJ.require(pid)
+        except PJ.Refused as x:
+            return self._json(x.code, {"error": x.msg})
+        only_open = parse_qs(urlsplit(self.path).query).get("open") == ["1"]
+        rows = ES.rows(PJ.out_dir(pid), only_open=only_open)
+        return self._json(200, dict(ok=True, project=pid, escalations=rows, open_count=sum(i["status"] == "open" for i in rows)))
+
+    def _api_escalations(self, act: str, body: dict, who: U.Ident) -> None:
+        pid = unquote(act.split("/")[1])
+        PJ.require(pid)
+        return self._json(200, ES.change(pid, PJ.out_dir(pid), body, who.name, self.guard, resolve=act.endswith("/resolve")))
+
+    def _get_notify_prefs(self, who: U.Ident, path: str) -> None:
+        view = S.push_view(who.name)
+        return self._json(200, {"ok": True, **{k: view[k] for k in PS.PREFERENCES}, "dnd_active": view["dnd_active"]})
+
+    def _api_notify_prefs(self, act: str, body: dict, who: U.Ident) -> None:
+        if not body or body.keys() - PS.PREFERENCES.keys():
+            raise U.Denied(400, "请提供个人推送偏好字段")
+        S.set_user_push(who.name, body)
+        return self._get_notify_prefs(who, act)
 
     def _get_api_projects(self, who: U.Ident, path: str) -> None:
         self._json(200, A.project_list(who))
@@ -6237,6 +6270,11 @@ ROUTES = [
     _R("POST", r"/api/project/init", "project", own="init", handler="_api_project_init"),
     _R("POST", PROJECT_CHECK_PATH.pattern, "project", own="new", handler="_api_project_check"),
     _R("POST", PROJECT_ACK_NO_WORK_PATH.pattern, "project", own="path", handler="_api_project_ack_no_work"),
+    _R("GET", r"/api/projects/[^/]+/escalations", "read", own="path", handler="_get_escalations"),
+    _R("POST", r"/api/projects/[^/]+/escalations", "project", own="path", handler="_api_escalations"),
+    _R("POST", r"/api/projects/[^/]+/escalations/resolve", "project", own="path", handler="_api_escalations"),
+    _R("GET", r"/api/notify/prefs", U.ACCOUNT, own="self", handler="_get_notify_prefs"),
+    _R("POST", r"/api/notify/prefs", U.ACCOUNT, own="self", handler="_api_notify_prefs"),
     _R("GET", r"/api/projects", "read", handler="_get_api_projects"),
     _R("GET", r"/api/hosts", "read", handler="_get_api_hosts"),                                  # 普通用户只列这人能用的（Handler._get_api_hosts）
     _R("POST", r"/api/fleet/manage", "project", own="fleet_manage", handler="_api_fleet_manage"),   # 组员服务器一键切换接入调度 / 仅监控（#224）
@@ -6329,7 +6367,7 @@ def route_of(method: str, path: str) -> Route:
     return r or Route(method, re.compile(re.escape(path)), "read" if method == "GET" else "admin", method != "GET")
 
 
-PATH_PID = re.compile(r"/(?:p|api/project)/([^/]+)(?:/.*)?")      # own="path"、"new"：地址里的项目 id
+PATH_PID = re.compile(r"/(?:p|api/projects?)/([^/]+)(?:/.*)?")      # own="path"、"new"：地址里的项目 id
 
 
 def _NO_GUARD(host: str | None = None) -> None:

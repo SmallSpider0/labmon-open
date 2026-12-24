@@ -1690,6 +1690,7 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
         handler = mock.Mock()
         who = self._ident("amy")
         for form in ({"push": "ntfy", "ntfy": {"topic": "test-private-topic"}},
+                     {"escalate_push": True},
                      {"dnd_enabled": True, "include_info": True, "dnd_end": "09:00"},
                      {"push": "ntfy", "keep_credentials": True, "mute": []}):
             self.SV.Handler._api_push(handler, "", form, who)
@@ -1697,7 +1698,7 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
             self.assertEqual(status, 200)
             self.assertNotIn("test-private-topic", json.dumps(response))
         view = response["push"]
-        self.assertTrue(view["include_info"] and view["dnd_enabled"])
+        self.assertTrue(view["include_info"] and view["dnd_enabled"] and view["escalate_push"])
         self.assertIsInstance(view["dnd_active"], bool)
         self.assertEqual((view["dnd_start"], view["dnd_end"]), ("23:00", "09:00"))
 
@@ -1715,7 +1716,7 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
         S.set_user_push("amy", {"dnd_start": "06:00"})
         for hour, expected in ((5, False), (6, True), (8, False), (23, False)):
             self.assertEqual(S.push_view("amy", now=_cn_ts(2026, 1, 1, hour))["dnd_active"], expected)
-        for bad in ({"dnd_enabled": 1}, {"include_info": "true"}, {"dnd_start": "08:00"}, {"dnd_end": "25:10"}):
+        for bad in ({"escalate_push": 1}, {"dnd_enabled": 1}, {"include_info": "true"}, {"dnd_start": "08:00"}, {"dnd_end": "25:10"}):
             with self.assertRaises(ConfigError):
                 S.set_user_push("amy", bad)
         self.assertEqual(S.user_push("amy")["dnd_start"], "06:00")

@@ -6,6 +6,7 @@
 
     labmon login [--name 名字] [--admin] [--never-expire]  输口令换一个令牌存进 client.token（--admin：默认 1 小时的 admin 令牌，存 admin.token；内网配 --never-expire 可长期有效）
     labmon url [项目 id] [--json]                           看板链接（每个入口一行；服务端配置了推模式边缘入口时自动输出 Colab LABMON_URL）
+    labmon escalate open|resolve|list [--project ID]       登记、处理或查看人工介入待办
     labmon report "现象" --evidence "证据" [--kind bug|friction|idea] [--project ID] [--host ID] [--at 时刻]  把 labmon 问题报给看板；管理员可用 triage 标定处置回执
     labmon tell <项目 id> <消息...>                         管理员向指定项目的实验会话发送定向提醒（目标会话的 labmon wait / check 下一轮即可收到；要 admin 令牌）
     labmon update                                           换成看板在跑的同一版本（看板发的客户端装的才用；#167）
@@ -1484,6 +1485,39 @@ def cmd_read(argv: list[str]) -> int:
 from .queuectl import parse_queue_target
 
 
+def cmd_escalate(argv: list[str]) -> int:
+    from .escalate import HOLDINGS, REASONS
+
+    ap = argparse.ArgumentParser(prog="labmon escalate", description="项目人工介入待办")
+    sub = ap.add_subparsers(dest="action", required=True)
+    for name in ("open", "resolve", "list"):
+        parser = sub.add_parser(name)
+        parser.add_argument("--project", help="项目 ID，默认读当前目录 monitor.toml")
+        if name == "list":
+            parser.add_argument("--open", action="store_true")
+        else:
+            parser.add_argument("--key", required=True)
+        if name == "open":
+            parser.add_argument("--reason", choices=REASONS, required=True)
+            parser.add_argument("--holding", choices=HOLDINGS, required=True)
+            parser.add_argument("--summary", required=True)
+            parser.add_argument("--ask", required=True)
+    args = vars(ap.parse_args(argv))
+    pid = _queue_project(args.pop("project"), None)
+    if not pid:
+        return 2
+    path = f"/api/projects/{quote(pid, safe='')}/escalations"
+    action = args.pop("action")
+    if action == "list":
+        result = _call("GET", path + ("?open=1" if args["open"] else ""))
+    else:
+        result = _call("POST", path + ("/resolve" if action == "resolve" else ""), args)
+    if isinstance(result, int):
+        return result
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
 def _queue_project(pid: str | None, cfg: str | None) -> str | None:
     if pid:
         return pid.strip()
@@ -1794,7 +1828,7 @@ def _main_parser() -> argparse.ArgumentParser:
     ap.add_argument("-V", "--version", action="version", version=f"labmon {dist.version()}", help=i18n.cli("version"))
     # pause 等临时指令、borrow、user、server、secret、backup、login、url、update、skill、status、disk、records 有自己的参数解析（上面先截走），列在这里只为 --help 能看到
     ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "worker", "queue", "pool", "project", "fleet", "notify", "tell", "hostcheck", *OVR, "borrow", "user",
-                                    "server", "secret", "backup", "login", "url", "update", "skill", "report", "colab", "announce", *READS],
+                                    "server", "secret", "backup", "login", "url", "update", "skill", "escalate", "report", "colab", "announce", *READS],
                     help=i18n.cli("commands"))
     ap.add_argument("sub", nargs="?", choices=["install", "add", "status", "restart", "stop", "list", "return", "restore", "start", "rm", "init", "limit", "probe", "boot", "import", "fit", "clean", "reset-hist",
                                                "archive", "push", "pull"],
@@ -2076,6 +2110,8 @@ def _dispatch(argv: list[str]) -> int:
         if la.never_expire and not la.admin:
             lp.error(i18n.cli("never_error"))
         return client.login(la.name, la.admin, never_expire=la.never_expire)
+    if argv[:1] == ["escalate"]:
+        return cmd_escalate(argv[1:])
     if argv[:1] == ["report"]:
         return cmd_report(argv[1:])
     if argv[:1] == ["notify"]:

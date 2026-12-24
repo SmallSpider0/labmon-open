@@ -259,6 +259,7 @@
 | 247 | 工作台有界项目页 iframe LRU 缓存 | `app.js`（`MAX_PROJ_FRAMES`、`FRAME_SNAP`、`sendFrame`） | [→](concepts/ui.md#c247) |
 | 248 | 项目空闲核对与同机公共采样 | `collect._host_sample` / `_idle_inputs`、`agent.probe_for_project` | [→](concepts/core.md#c248) |
 | 249 | 内网只读诊断与脱敏 | `diag.system_diag`、`projection_diag`、`host_diag` | [→](concepts/core.md#c249) |
+| 250 | 项目人工介入待办、定级、消警和补推 | `escalate.change` / `rows` / `_deliver` | [→](concepts/core.md#c250) |
 
 ## 现有的兼容代码
 

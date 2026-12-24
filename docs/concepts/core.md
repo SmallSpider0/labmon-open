@@ -337,3 +337,8 @@
 
 - **唯一实现（全量）**：`diag.system_diag`、`projection_diag`、`host_diag`，共用 `_names`、`_tail`、`_events`、`_page`。
 - **口径**：进程与存储复用 `deploy.diag`、`store.stats`。投影复用 `users.view`、`users.visible` 与项目页投影，只比较计数与缺项。诊断期间 `store.without_imports` 禁止自动迁移。CLI 只传参和显示结果。
+
+<a id="c250"></a>
+### 250. 项目人工介入待办
+
+`escalate.change` 按项目和键登记、定级、消警。`escalate.rows` 统一做过期处理和项目页投影，`Project.once` 调它巡检补推。项目输出目录下的 `.labmon/escalations.json` 独立加锁、原子写入。`_deliver` 只计成功投递，个人开关复用 `push.preferences`，类别、常规回执和免打扰沿用 `service.notify`。见[接口](../api.md#人工介入待办)。
