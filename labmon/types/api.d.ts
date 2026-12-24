@@ -916,6 +916,40 @@ export interface ProjectHistoryPoint {
   disk?: Readonly<Record<string, number>>;
 }
 
+export type EscalationReason = "auth_or_external" | "decision_gate" | "stalled" | "safety_stop";
+export type EscalationHolding = "blocked" | "partial";
+export type EscalationStatus = "open" | "resolved" | "expired";
+
+export interface EscalationItem {
+  id: string;
+  key: string;
+  project: string;
+  reason: EscalationReason;
+  holding: EscalationHolding;
+  severity: "warn" | "info";
+  summary: string;
+  ask: string;
+  status: EscalationStatus;
+  created_at: number;
+  updated_at: number;
+  resolved_at: number | null;
+  resolved_by: string | null;
+  last_pushed_at: number | null;
+  pending_push: boolean;
+  delivery_result: string;
+  suppressed_reason: string | null;
+}
+
+export interface NotifyPrefsResp {
+  ok: boolean;
+  escalate_push: boolean;
+  include_info: boolean;
+  dnd_enabled: boolean;
+  dnd_start: string;
+  dnd_end: string;
+  dnd_active: boolean;
+}
+
 export interface ProjectSnap {
   schema: number;
   id: string;
@@ -934,6 +968,7 @@ export interface ProjectSnap {
   util_hourly?: ProjectHourly;
   cpu_hourly?: ProjectHourly;
   alerts: readonly {key: string; to: string; msg: string; page?: string}[];
+  escalations?: readonly EscalationItem[];
   totals?: ProjectTotals;
   thresholds: {stale_s: number};
   announcements?: readonly AnnouncementItem[];
@@ -1137,6 +1172,7 @@ export interface MeResp extends MeLangResp {
     encrypted?: boolean;
     token?: boolean;
     mute?: readonly string[];
+    escalate_push?: boolean;
     include_info?: boolean;
     dnd_enabled?: boolean;
     dnd_start?: string;

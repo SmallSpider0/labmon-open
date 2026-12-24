@@ -2753,6 +2753,7 @@ body.more-open { overflow: hidden; }
 .push-info-seg button + button { border-left: 1px solid var(--line); }
 .push-info-seg button.on { background: color-mix(in srgb, var(--accent) 13%, var(--card)); color: var(--accent); font-weight: 600; }
 .push-dnd-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.push-esc-st.is-ok { color: var(--ok); }
 .push-dnd-sw { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .push-dnd-sw input { margin: 0; }
 .push-dnd-time { display: inline-flex; align-items: center; gap: 6px; flex: none; }

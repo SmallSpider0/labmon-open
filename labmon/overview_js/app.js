@@ -1429,6 +1429,8 @@ document.addEventListener("click", e => {
   if (pk && POP?.k === "acc-push") { POP.kind = pk.dataset.pushkind; ACC.err = null; return render(false); }
   const pif = e.target.closest?.("button[data-pushinfo]");
   if (pif && !pif.disabled) return pushInfoToggle(pif.dataset.pushinfo === "1");
+  const pes = e.target.closest?.("button[data-pushesc]");
+  if (pes && !pes.disabled) return pushEscalateToggle(pes.dataset.pushesc === "1");
   const upk = e.target.closest?.("button[data-upick]");
   if (upk && !upk.disabled) { userPickerToggle(upk.dataset.upick, upk.dataset.u, upk.dataset.upickMode); return; }
   const upa = e.target.closest?.("[data-upick-act]");

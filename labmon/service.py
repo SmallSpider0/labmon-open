@@ -39,6 +39,7 @@ from typing import Callable, Mapping, cast
 from . import i18n, push as P
 from .config import PORT, ConfigError, fmt_time, server
 from .state import state_root, write_atomic
+from .worker.osutil import file_lock
 
 MANAGER = "launchd" if sys.platform == "darwin" else "systemd"    # 谁托管看板服务（测试打桩）
 LABEL = "com.labmon.serve"
@@ -461,65 +462,68 @@ def set_user_push(name: str, form: dict | None) -> str:
     clear_secret=True 时清除已保存的 encrypt_key / token；更换通道或密钥未显式传偏好 时自动保留原有偏好，避免误清空。先照 push.parse 校验，不过抛 ConfigError、不写。"""
     f = user_push_file(name)
     if not form or ("push" in form and form.get("push") in (None, "")):
-        f.unlink(missing_ok=True)
+        if not f.parent.exists() and not f.exists():
+            return _error_notice("ok_push_removed")
+        with file_lock(f.with_suffix(".lock")):
+            f.unlink(missing_ok=True)
         return _error_notice("ok_push_removed")
-    if "push" not in form and ("mute" in form or P.PREFERENCES.keys() & form.keys()):
-        cur = user_push(name)
-        if not cur:
-            if "mute" in form:
-                raise ConfigError("还没填推送：先填写推送方式与密钥")
+    # 按用户锁文件串行化读改写，避免并发请求（如 /api/notify/prefs 与 /api/push）互覆盖字段
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(f.with_suffix(".lock")):
+        if "push" not in form and ("mute" in form or P.PREFERENCES.keys() & form.keys()):
+            cur = user_push(name)
+            if not cur:
+                if "mute" in form:
+                    raise ConfigError("还没填推送：先填写推送方式与密钥")
+                try:
+                    prefs = P.dump_preferences({**_saved_preferences(name), **form})
+                except P.ConfError as e:
+                    raise ConfigError(str(e)) from None
+                write_atomic(f, prefs, mode=0o600)
+                return _error_notice("ok_push_mute_saved")
+            c = dict(cur)
             try:
-                prefs = P.dump_preferences({**_saved_preferences(name), **form})
+                c.update(P.preferences({**cur, **form}))
+                if "mute" in form:
+                    c["mute"] = P.parse_mute(form.get("mute"), "推送")
             except P.ConfError as e:
                 raise ConfigError(str(e)) from None
-            f.parent.mkdir(parents=True, exist_ok=True)
-            write_atomic(f, prefs, mode=0o600)
+            write_atomic(f, P.dump(cast(P.PushConfig, c)), mode=0o600)
             return _error_notice("ok_push_mute_saved")
-        c = dict(cur)
         try:
-            c.update(P.preferences({**cur, **form}))
-            if "mute" in form:
-                c["mute"] = P.parse_mute(form.get("mute"), "推送")
+            prev_cur = user_push(name)
+            prefs_old = P.preferences(prev_cur) if prev_cur else _saved_preferences(name)
+        except ConfigError:
+            prev_cur, prefs_old = None, {}
+        merged = dict(form)
+        for key, value in prefs_old.items():
+            merged.setdefault(key, value)
+        if form.get("keep_credentials"):
+            kind = form.get("push")
+            if prev_cur and prev_cur.get("push") == kind:
+                sec = dict(form.get(kind) or {}) if isinstance(form.get(kind), dict) else {}
+                need = "key" if kind == "bark" else "topic"
+                opt = "encrypt_key" if kind == "bark" else "token"
+                if not (isinstance(sec.get(need), str) and sec[need].strip()):
+                    sec[need] = cast(Mapping[str, object], prev_cur)[need]
+                if not sec.get("server") and prev_cur.get("server"):
+                    sec["server"] = prev_cur["server"]
+                if form.get("clear_secret"):
+                    sec.pop(opt, None)
+                elif not sec.get(opt) and prev_cur.get(opt):
+                    sec[opt] = cast(Mapping[str, object], prev_cur)[opt]
+                merged[kind] = sec
+        if "mute" not in form and prev_cur and prev_cur.get("mute"):
+            merged["mute"] = list(prev_cur["mute"])
+        try:
+            parsed = P.parse(merged, "推送")
+            if parsed is None:
+                raise ConfigError("推送缺少 push，请选择推送方式")
+            c = _personal_push(parsed)
         except P.ConfError as e:
             raise ConfigError(str(e)) from None
-        f.parent.mkdir(parents=True, exist_ok=True)
-        write_atomic(f, P.dump(cast(P.PushConfig, c)), mode=0o600)
-        return _error_notice("ok_push_mute_saved")
-    try:
-        prev_cur = user_push(name)
-        prefs_old = P.preferences(prev_cur) if prev_cur else _saved_preferences(name)
-    except ConfigError:
-        prev_cur, prefs_old = None, {}
-    merged = dict(form)
-    for key, value in prefs_old.items():
-        merged.setdefault(key, value)
-    if form.get("keep_credentials"):
-        kind = form.get("push")
-        if prev_cur and prev_cur.get("push") == kind:
-            sec = dict(form.get(kind) or {}) if isinstance(form.get(kind), dict) else {}
-            need = "key" if kind == "bark" else "topic"
-            opt = "encrypt_key" if kind == "bark" else "token"
-            if not (isinstance(sec.get(need), str) and sec[need].strip()):
-                sec[need] = cast(Mapping[str, object], prev_cur)[need]
-            if not sec.get("server") and prev_cur.get("server"):
-                sec["server"] = prev_cur["server"]
-            if form.get("clear_secret"):
-                sec.pop(opt, None)
-            elif not sec.get(opt) and prev_cur.get(opt):
-                sec[opt] = cast(Mapping[str, object], prev_cur)[opt]
-            merged[kind] = sec
-    if "mute" not in form and prev_cur and prev_cur.get("mute"):
-        merged["mute"] = list(prev_cur["mute"])
-    try:
-        parsed = P.parse(merged, "推送")
-        if parsed is None:
-            raise ConfigError("推送缺少 push，请选择推送方式")
-        c = _personal_push(parsed)
-    except P.ConfError as e:
-        raise ConfigError(str(e)) from None
-    f.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(f, P.dump(c), mode=0o600)
-    return _error_notice("ok_push_saved", target=_push_target_notice(c))
+        write_atomic(f, P.dump(c), mode=0o600)
+        return _error_notice("ok_push_saved", target=_push_target_notice(c))
 
 
 def _test_notice() -> i18n.Notice:

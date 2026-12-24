@@ -4476,6 +4476,94 @@ function registerProjectIframeP1C(ctx) {
   });
 }
 
+function registerProjectEscalations1774(ctx) {
+  const {t, ta, ok, has, clean, mkCtx, pgSrc, PJ, EVN, NOW, ADMIN_ME, app, run, fire} = ctx;
+  t("project", "#1774 项目页人工介入待办条渲染、XSS 转义、缺省兜底与收起/权限", () => {
+    const P1 = mkCtx(pgSrc, PJ, {filename: "page.js", path: "/p/proj-a/", me: {...ADMIN_ME, own: []}});
+    P1.EV0 = EVN; run(P1, "EV = EV0; render();");
+    const h = app(P1);
+    clean(h, "#1774 项目页合成待办");
+    has(h, "等待人工处理（1 条）");
+    has(h, "停摆等待");
+    has(h, "等待决策");
+    has(h, "评估范围待定");
+    has(h, "是否加入对照组？");
+    has(h, "5 分钟前");
+    has(h, 'data-esc-resolve="1"');
+    // partial + XSS 注入字段必须纯文本转义
+    const xss = '<img src=x onerror=alert(1)>';
+    const snap2 = {...PJ, escalations: [
+      {...PJ.escalations[0], key: "p:1", holding: "partial", severity: "info", reason: "stalled", summary: "停滞" + xss, ask: "问" + xss, updated_at: NOW - 7200},
+      {...PJ.escalations[0], key: "closed:1", status: "resolved", summary: "已关旧单"},
+    ]};
+    const P2 = mkCtx(pgSrc, snap2, {filename: "page.js", path: "/p/proj-a/", me: {name: "viewer", admin: false, write: false, own: []}});
+    P2.EV0 = EVN; run(P2, "EV = EV0; render();");
+    const h2 = app(P2);
+    clean(h2, "#1774 partial XSS & readonly");
+    has(h2, "等待人工处理（1 条）"); has(h2, "部分暂停"); has(h2, "进展停滞"); has(h2, "2 小时前");
+    ok(!h2.includes("已关旧单"), "非 open 待办不应展示");
+    ok(!h2.includes("data-esc-resolve"), "只读访客不显示标记已处理按钮");
+    // 缺省 escalations 按空数组处理
+    const noEsc = {...PJ}; delete noEsc.escalations;
+    const P0 = mkCtx(pgSrc, noEsc, {filename: "page.js", path: "/p/proj-a/", me: {...ADMIN_ME, own: []}});
+    P0.EV0 = EVN; run(P0, "EV = EV0; render();");
+    ok(!app(P0).includes("esc-box"), "缺省 escalations 不渲染待办条");
+    // 英文切换与收起/展开交互
+    run(P1, 'ME.lang = "en"; ME.resolved_lang = "en"; rerender();');
+    const hEn = app(P1);
+    has(hEn, "Needs attention (1)"); has(hEn, "Blocked"); has(hEn, "Decision needed"); has(hEn, "Mark resolved");
+    run(P1, "toggleEscalationsFold();");
+    const hFold = app(P1);
+    has(hFold, "is-folded"); ok(!hFold.includes("评估范围待定"), "收起后隐藏明细保留标题栏");
+    run(P1, "toggleEscalationsFold();");
+    has(app(P1), "评估范围待定");
+  });
+  ta("project", "#1774 标记已处理请求、防连点、乐观移除与失败恢复", async () => {
+    const P1 = mkCtx(pgSrc, PJ, {filename: "page.js", path: "/p/proj-a/", me: {name: "amy", admin: false, write: true, own: ["proj-a"]}});
+    P1.EV0 = EVN;
+    run(P1, 'EV = EV0; ESC_CALLS = []; fetch = async (u, o) => { if (o?.method === "POST") { ESC_CALLS.push([u, o.method, o.headers, JSON.parse(o.body)]); return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({ok: true, key: "eval:scope", status: "resolved", already_resolved: false})}; } return {ok: true, status: 304, headers: {get: () => null}, json: async () => ({})}; }; render();');
+    const btn = {dataset: {escResolve: "1", pid: "proj-a", key: "eval:scope"}, disabled: false, tagName: "BUTTON", matches: q => q === "[data-esc-resolve]", closest: q => q.includes("[data-esc-resolve]") ? btn : null};
+    fire(P1, "click", btn);
+    fire(P1, "click", btn);
+    await new Promise(r => setTimeout(r, 10));
+    const calls = run(P1, "ESC_CALLS");
+    ok(calls.length === 1 && calls[0][0] === "../../api/projects/proj-a/escalations/resolve"
+      && calls[0][1] === "POST" && calls[0][3].key === "eval:scope", "应防连点并 POST 正确路径：" + JSON.stringify(calls));
+    ok(!app(P1).includes("评估范围待定"), "成功后应移除对应待办");
+    has(app(P1), "已标记处理");
+    // 失败时保留待办、恢复按钮可点并显示错误
+    const P2 = mkCtx(pgSrc, PJ, {filename: "page.js", path: "/p/proj-a/", me: {name: "amy", admin: false, write: true, own: ["proj-a"]}});
+    P2.EV0 = EVN;
+    run(P2, 'EV = EV0; fetch = async () => ({ok: false, status: 500, headers: {get: () => null}, json: async () => ({error: "处理失败"})}); render();');
+    const b2 = {dataset: {escResolve: "1", pid: "proj-a", key: "eval:scope"}, disabled: false, tagName: "BUTTON", matches: q => q === "[data-esc-resolve]", closest: q => q.includes("[data-esc-resolve]") ? b2 : null};
+    fire(P2, "click", b2);
+    await new Promise(r => setTimeout(r, 10));
+    has(app(P2), "评估范围待定");
+    has(app(P2), "处理失败");
+    ok(!/data-esc-resolve="1"[^>]*disabled/.test(app(P2)), "失败后按钮应恢复可点");
+  });
+  t("project", "#1774 待办折叠签名按实例 id 区分且空列表清除旧签名", () => {
+    const baseItem = {...PJ.escalations[0], key: "k1", id: "id1", summary: "同 key 旧待办"};
+    const P1 = mkCtx(pgSrc, {...PJ, escalations: [baseItem]}, {filename: "page.js", path: "/p/proj-a/", me: {...ADMIN_ME, own: []}});
+    P1.EV0 = EVN; run(P1, "EV = EV0; render();");
+    run(P1, "toggleEscalationsFold();");
+    has(app(P1), "is-folded");
+    ok(run(P1, 'SS.get("escFoldSig", "")') === "id1", "折叠签名应记录待办实例 id");
+    // 列表变空后清除签名，重新出现同 key/id 时自动展开
+    run(P1, "D.escalations = []; render();");
+    ok(run(P1, 'SS.get("escFoldSig", "")') === "", "空列表应清除已保存的 escFoldSig");
+    run(P1, `D.escalations = [${JSON.stringify(baseItem)}]; render();`);
+    ok(!app(P1).includes("is-folded"), "清空后重现的待办不应继承旧折叠态");
+    has(app(P1), "同 key 旧待办");
+    // 直接换成同 key 新实例 id2（其余字段保持相同）也应失效缓存并自动展开
+    run(P1, "toggleEscalationsFold();");
+    has(app(P1), "is-folded");
+    run(P1, `D.escalations = [${JSON.stringify({...baseItem, id: "id2"})}]; render();`);
+    ok(!app(P1).includes("is-folded"), "同 key 换成新实例 id2 后应自动展开");
+    has(app(P1), "同 key 旧待办");
+  });
+}
+
 module.exports = function register(ctx) {
   P = undefined;
   registerProjectOverview(ctx);
@@ -4504,4 +4592,5 @@ module.exports = function register(ctx) {
   registerProjectStateAtomicity1664(ctx);
   registerProjectLiteP1B2(ctx);
   registerProjectIframeP1C(ctx);
+  registerProjectEscalations1774(ctx);
 };

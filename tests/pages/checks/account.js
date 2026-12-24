@@ -1116,6 +1116,10 @@ module.exports = function register(ctx) {
     const admH = page(A, "#/me/push");
     clean(admH, "#352 admin push cats xss");
     has(admH, 'data-pushcat="fleet_ops"'); has(admH, 'data-pushcat="service"');
+    // 人工介入提醒默认关闭、已配通道下紧跟常规回执/免打扰渲染
+    ok(barkH.indexOf('data-pushdnd="enabled"') < barkH.indexOf('data-pushesc="0"'), "人工介入提醒应紧跟夜间免打扰");
+    has(barkH, 'aria-checked="true" class="on" data-pushesc="0"');
+    has(barkH, "人工介入提醒");
 
     // 2b. #811 同渠道换 key 传 keep_credentials、接通 clear_secret、切换保留草稿与人员抽屉推送状态
     const uMe811 = {
@@ -1160,6 +1164,45 @@ module.exports = function register(ctx) {
     const secOff = run(A8, `accountSections(${JSON.stringify(uPushOff)}, ${JSON.stringify(mockL)})`);
     has(secOn, "手机推送"); has(secOn, "已配置", "已配推送成员应展示手机推送：已配置");
     has(secOff, "手机推送"); has(secOff, "未配置", "未配推送成员应展示手机推送：未配置");
+
+    // 2c. #1774 未配推送通道也可查看并独立保存「人工介入提醒」，成功保留 push.set=false，失败自动回滚
+    const meNoPush = {...OWNER_ME, push: {set: false, escalate_push: false, mute: [], cats: userCats}};
+    const UN = accCtx(OVU, meNoPush, "#/me/push");
+    run(UN, "ACC.at.me = 1; ACC.me = " + JSON.stringify(meNoPush));
+    const hNoPush = page(UN, "#/me/push");
+    has(hNoPush, 'data-pushesc="0"', "未配推送通道也应显示人工介入提醒开关");
+    ok(!/data-pushesc="1"[^>]*disabled/.test(hNoPush), "未配推送通道时人工介入提醒开关不应禁用");
+    ok(!hNoPush.includes("data-pushinfo="), "未配推送通道时仍不展示渠道专属偏好");
+    run(UN, 'popClose(); ESC_CALLS = []; fetch = (u, o) => { if (u === "api/me") return new Promise(() => {}); ESC_CALLS.push([u, JSON.parse(o.body)]); return Promise.resolve({ok: true, status: 200, json: async () => ({ok: true, escalate_push: true, include_info: false, dnd_enabled: false, dnd_start: "23:00", dnd_end: "08:00", dnd_active: false})}); };');
+    await run(UN, "pushEscalateToggle(true)");
+    const ec1 = run(UN, "ESC_CALLS");
+    ok(ec1.length === 1 && ec1[0][0] === "api/notify/prefs" && JSON.stringify(ec1[0][1]) === JSON.stringify({escalate_push: true}),
+      "切换人工介入提醒应调用 api/notify/prefs：" + JSON.stringify(ec1));
+    ok(run(UN, "ACC.me.push.set === false && ACC.me.push.escalate_push === true"), "保存偏好后应保留 push.set=false 且更新 escalate_push");
+    has(el(UN, "view").innerHTML, 'aria-checked="true" class="on" data-pushesc="1"');
+    // 失败自动回滚
+    run(UN, 'fetch = (u, o) => Promise.resolve({ok: false, status: 500, json: async () => ({error: "保存失败"})});');
+    await run(UN, "pushEscalateToggle(false)");
+    ok(run(UN, "ACC.me.push.escalate_push === true"), "请求失败应回滚 escalate_push 至原值");
+    has(run(UN, "ACC.err?.m || ''"), "保存失败");
+    run(UN, 'clearTimeout(ACC.escTimer); clearTimeout(ACC.mt);');
+    // 2d. #1774 离开账号子页后响应失败仍回滚共享状态，且与 ACC.busy 写入互斥一致
+    const meMut = {...OWNER_ME, push: {set: true, kind: "bark", target: "Bark · x", escalate_push: false, include_info: false, dnd_enabled: false, dnd_start: "23:00", dnd_end: "08:00", mute: [], cats: userCats}};
+    const UM = accCtx(OVU, meMut, "#/me/push");
+    run(UM, "ACC.at.me = 1; ACC.me = " + JSON.stringify(meMut));
+    page(UM, "#/me/push");
+    run(UM, 'ACC.busy = true; ESC_MUT_CALLS = 0; fetch = () => { ESC_MUT_CALLS++; return Promise.resolve({ok: true, status: 200, json: async () => ({})}); };');
+    await run(UM, "pushEscalateToggle(true)");
+    ok(run(UM, "ESC_MUT_CALLS === 0 && ME.push.escalate_push === false"), "ACC.busy 为 true 时应阻止并发切换人工介入提醒");
+    run(UM, 'ACC.busy = false; ESC_FAIL = null; fetch = () => new Promise((_, rej) => { ESC_FAIL = rej; });');
+    const pEsc = run(UM, "pushEscalateToggle(true)");
+    ok(run(UM, "ACC.busy === true && ME.push.escalate_push === true && ACC.me.push.escalate_push === true"), "提交中应置位 ACC.busy 并乐观更新共享状态");
+    has(el(UM, "view").innerHTML, 'data-pushinfo="1" disabled', "提交中同卡其他推送偏好控件应随 ACC.busy 一并禁用");
+    run(UM, 'accLeave({kind: "home"}); ESC_FAIL(new Error("网络中断"));');
+    await pEsc;
+    ok(run(UM, "ACC.busy === false && ME.push.escalate_push === false && ACC.me.push.escalate_push === false"),
+      "离开账号子页后请求失败仍应回滚 ME.push / ACC.me.push 并释放 ACC.busy");
+    ok(run(UM, "ACC.err === null"), "离开子页后不应在当前页残留 push 错误提示");
 
     // 3. 令牌页灰字提示 & Colab 独立子页说明（#/me 不再重复 Colab 与外部主机）
     const tokH = page(U, "#/me/tokens");
