@@ -2670,7 +2670,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
 
 
 def _kill_down(hid: str, e: dict) -> str:
-    """受控终止时这台的 worker 收不了请求的原因：进程在、只是这一轮慢（overview.worker_slow，#599）时状态里的在跑任务是旧的，等它写完状态再终止。"""
+    """受控终止时这台的 worker 收不了请求的原因：进程在、只是这一轮慢（config.worker_slow，#599）时状态里的在跑任务是旧的，等它写完状态再终止。"""
     if not e.get("error") and e.get("worker_slow"):
         return f"主机 {hid} 的 worker 这一轮慢、状态还没更新，请等它写完状态再试"
     return f"主机 {hid} 当前离线或 worker 未运行"

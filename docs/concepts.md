@@ -4,7 +4,7 @@
 先在本表搜概念或主模块；完整符号与口径见 `docs/concepts/*.md`。
 [唯一入口棘轮](../tests/test_single_source_ratchet.py)校验高频入口及主表↔分域子页编号一致性。
 
-分域：[核心基建(55)](concepts/core.md) · [权限与存储(19)](concepts/access.md) · [Worker 与调度(62)](concepts/worker.md) · [组内与平台(46)](concepts/fleet.md) · [算力池(11)](concepts/pool.md) · [Colab 池(12)](concepts/colab.md) · [前端组件(43)](concepts/ui.md)
+分域：[核心基建(56)](concepts/core.md) · [权限与存储(19)](concepts/access.md) · [Worker 与调度(62)](concepts/worker.md) · [组内与平台(46)](concepts/fleet.md) · [算力池(11)](concepts/pool.md) · [Colab 池(12)](concepts/colab.md) · [前端组件(43)](concepts/ui.md)
 
 写法：`worker` 指 `labmon/worker/`（入口 `labmon_worker.py`）；JS 标文件；其余为 `labmon/<模块>.<名字>`。
 
@@ -258,6 +258,7 @@
 | 246 | 主机探针磁盘缓存清理与采集代际/新鲜度护栏 | `state.clear_host_probe_cache`、`collect._load_last_probe` | [→](concepts/fleet.md#c246) |
 | 247 | 工作台有界项目页 iframe LRU 缓存 | `app.js`（`MAX_PROJ_FRAMES`、`FRAME_SNAP`、`sendFrame`） | [→](concepts/ui.md#c247) |
 | 248 | 项目空闲核对与同机公共采样 | `collect._host_sample` / `_idle_inputs`、`agent.probe_for_project` | [→](concepts/core.md#c248) |
+| 249 | 内网只读诊断与脱敏 | `diag.system_diag`、`projection_diag`、`host_diag` | [→](concepts/core.md#c249) |
 
 ## 现有的兼容代码
 
