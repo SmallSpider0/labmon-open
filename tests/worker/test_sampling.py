@@ -94,6 +94,39 @@ class SmiGuardTest(SmallTest):
                 self.assertFalse(start.call_args.kwargs["shell"])
                 self.assertTrue(child.killed and child.stdout.closed and child.stderr.closed)
 
+    def test_cpu_only_host_exclusive_recheck(self):
+        for system in ("linux", "darwin"):
+            with self.subTest(system=system), tempfile.TemporaryDirectory() as td, Hosts(Path(td)) as h, \
+                    mock.patch.dict(os.environ, LABMON_OS=system, LABMON_NO_MPS="1"), \
+                    mock.patch.object(h.m.measure.shutil, "which", return_value=None), \
+                    mock.patch.object(h.m.measure, "smi", return_value=([], False)), \
+                    mock.patch.object(subprocess, "run", return_value=SimpleNamespace(stdout="", returncode=1)), \
+                    mock.patch.object(h.m.common, "posix_fallback_ok", return_value=system == "darwin"):
+                os.environ.pop("LABMON_GPUS", None)
+                os.environ.pop("LABMON_GPU_APPS", None)
+                w = h.worker("t")
+                qs = h.queues({"q": ["cpu|true # gpus=0 exclusive=host cpus=1 ram=1"]})
+                # 模拟停掉遗留保活后再复查卡表。
+                w.ka_reg = str(Path(td, "ka"))
+                listdir = os.listdir
+                with mock.patch.object(os, "listdir", lambda path=".": [] if path == "/dev" else listdir(path)), \
+                        mock.patch.object(w, "ka_groups_by_gpu", return_value={"*": {42: 1}}), \
+                        mock.patch.object(w, "ka_stop", return_value=None) as stop, \
+                        mock.patch.object(w, "gpu_now", wraps=w.gpu_now) as recheck, \
+                        mock.patch.object(w, "start", return_value=None) as start:
+                    self.assertEqual(h.m.measure.linux_no_nvidia(), system == "linux")
+                    w.tick(qs, False)
+                self.assertTrue(w.gp_ok)
+                self.assertTrue(w.gpu_sample_ok())
+                recheck.assert_called_once_with()
+                stop.assert_called_once()
+                st = json.loads(Path(w.p.status).read_text())
+                self.assertTrue(st["gpu_procs_ok"])
+                self.assertEqual(st["waiting"], [])
+                start.assert_called_once()
+                req = start.call_args.args[1]
+                self.assertEqual((req["ngpu"], req["excl"]), (0, "host"))
+
     def test_recheck_failure_before_admission(self):
         with tempfile.TemporaryDirectory() as td, Hosts(Path(td)) as h, \
                 mock.patch.dict(os.environ, LABMON_GPUS="A:40000:40000:50"):
@@ -109,6 +142,7 @@ class SmiGuardTest(SmallTest):
                 w.tick(qs, False)
             st = json.loads(Path(w.p.status).read_text())
             self.assertTrue(st["info"]["gpus_stale"])
+            self.assertFalse(st["gpu_procs_ok"])
             self.assertFalse(st["running"])
             self.assertEqual(st["room"]["gpus"], {})
 

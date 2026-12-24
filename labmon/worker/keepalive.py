@@ -826,7 +826,7 @@ class KeepaliveMixin:
                 if gpus_buf is not None:
                     fresh_g = self.refresh_gpus()
                     gpus_buf[:] = fresh_g
-                    if not fresh_g:
+                    if not fresh_g and not self.gpu_sample_ok():
                         return "停保活后 GPU 采样不可用，等待下轮复查", False
             else:
                 for c in stop_cards:

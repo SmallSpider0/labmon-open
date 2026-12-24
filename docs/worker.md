@@ -34,7 +34,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，同共享�
 | 文件 | 内容 |
 |---|---|
 | `queues/<目录哈希>.json` | 队列登记（目录、清单、项目、停法、限定的卡）；禁止两条不同清单共用同一 `QUEUE_STATE` |
-| `status.json` | 每轮写出的状态快照（容量、GPU 进程归属、在跑/等待/旧队列任务、推演 `plan`、待跑 `todo`、公平份额 `share`、本地依赖、存储、临时指令），为看板 ↔ worker 契约。卡表失败时 `info.gpus_stale=true`，旧卡仅供展示。进程查询失败时 `gpu_procs_ok=false`。任一失败仍更新心跳，暂停 GPU 和独占放行，不据此结束任务。探针遇到新鲜的失败状态或可见的 D 态 `nvidia-smi` 会跳过 GPU 查询。采样恢复后按新表调度，空表也生效 |
+| `status.json` | 每轮写出的状态快照（容量、GPU 进程归属、在跑/等待/旧队列任务、推演 `plan`、待跑 `todo`、公平份额 `share`、本地依赖、存储、临时指令），为看板 ↔ worker 契约。卡表失败时 `info.gpus_stale=true`，旧卡仅供展示。进程查询失败或放行前复查丢失卡表时 `gpu_procs_ok=false`。任一失败仍更新心跳，暂停 GPU 和独占放行，不据此结束任务。探针遇到新鲜的失败状态或可见的 D 态 `nvidia-smi` 会跳过 GPU 查询。采样恢复后按新表调度。Linux 和 macOS 确认无卡时，空表有效，纯 CPU 任务可整机独占 |
 | `usage.jsonl` | 任务结束记录，每行一条（供估时、峰值、时长、公平份额与时间线使用） |
 | `gang.json` | 本机成组成员状态与近 1 天结果，供同组跨主机读取（无成组行时不建） |
 | `press.jsonl` | 每 5 分钟一行主机 CPU/读写压力与外部占用采样，留 14 天 |

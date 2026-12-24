@@ -1891,6 +1891,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """放行前复查失败时立即撤下本轮卡表，后续请求和心跳都不能沿用。"""
         cards = _M.query_gpus(mps_vram_gb=self._mps_vram_gb)
         if not cards and self.info.get("gpus"):
+            self.gp_ok = False
             self._stale_cards()
         return cards
 
