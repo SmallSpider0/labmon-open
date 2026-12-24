@@ -783,7 +783,7 @@ def records() -> list[dict]:
             r(NOW - 200, "notify", "项目异常与告警推送发送失败（bob）：磁盘余量不足",
               category="project_alert", channel="bark", result="failed", sent=False, suppressed=False, code="send_failed",
               error="HTTP 502", to="bob", title="磁盘余量不足", detail="srv-b 工作盘仅剩 8 GiB"),
-            r(NOW - 240, "notify", "测试推送推送已发送（amy）：labmon 试推",
+            r(NOW - 240, "notify", "测试推送已发送（amy）：labmon 试推",
               category="test", channel="ntfy", result="sent", sent=True, suppressed=False, code="ok",
               to="amy", title="labmon 试推", detail="手机推送已连通（12-07 09:30:00）"),
             r(NOW - 50 * H, "unknown_kind", "worker 新加的事件", host="srv-a")]

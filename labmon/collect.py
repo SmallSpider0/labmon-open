@@ -2472,12 +2472,11 @@ def _lane_supports(ln: dict, hcfg: dict, snap_hosts: dict[str, dict], feature: s
 
 
 def _dep_stall_retry_plan(
-    ln: dict, cfg: dict, snap: dict, failed_lanes: dict[str, list[dict]],
+    deps: list[tuple[str, str]], cfg: dict, snap: dict, failed_lanes: dict[str, list[dict]],
     hcfg: dict, snap_hosts: dict[str, dict], lanes_by_id: dict[str, dict], labels: dict[str, str],
-    bad_deps: dict[str, str] | None = None,
     usage_cache: dict | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
-    """为并行窗口 failed 死依赖停摆生成上游恢复方案，返回 (可执行的 queue retry 命令列表, 不支持 job_retry 的上游恢复说明列表, 混合窗口内 dep=='missing' 的阻塞任务名列表)。
+    """为并行窗口 failed 死依赖停摆生成上游恢复方案，返回 (可执行的 queue retry 命令列表, 不支持 job_retry 的上游恢复说明列表, 已确认失败的本项目上游)。
 
     规则（#869）：
     - 当内存态 bad_deps 可用时，仅扫描 dep == "failed" 的阻塞任务收集 after= 硬依赖，绝不把混合窗口中 dep == "missing" 的任务（含跨项目缺失依赖）塞进 queue retry；
@@ -2489,10 +2488,10 @@ def _dep_stall_retry_plan(
     from . import waits as WT                    # waits 经 overview 在上层 import 本模块，这里延迟 import
 
     pid = cfg["id"]
-    deps, missing_bad_names = _stall_dependencies(ln, snap, bad_deps)
     resolved: dict[tuple[str, str, str, str], list[str]] = {}
     non_retry_by_host: dict[str, tuple[list[str], str]] = {}
     unresolved: list[tuple[str, str]] = []
+    confirmed = []
     for dp, dn in deps:
         if dp == pid:
             core = WT._job_state_core(snap, dn, [], lanes=lanes_by_id, labels=labels)
@@ -2513,6 +2512,7 @@ def _dep_stall_retry_plan(
                 # 经唯一实现归并后有效终态已非 failed（done/running/queued/blocked 或快照与历史均不存在的 missing），
                 # 绝不选中旧车道残留 failed 误导重跑，也不为 missing 任务生成不可执行的 queue retry
                 continue
+            confirmed.append(dn)
             up_lns = [x for x in failed_lanes.get(dn) or [] if x.get("host")]
             retry_lns = []
             no_retry_lns = []
@@ -2574,7 +2574,7 @@ def _dep_stall_retry_plan(
 
     if not retry_cmds and not non_retry_hints:
         retry_cmds.append("labmon queue retry <上游主机|pool> <上游清单> --project <上游项目> --job <上游任务>")
-    return retry_cmds, non_retry_hints, missing_bad_names
+    return retry_cmds, non_retry_hints, confirmed
 
 
 def _stall_dependencies(ln: dict, snap: dict, bad_deps: dict[str, str] | None) -> tuple[list[tuple[str, str]], list[str]]:
@@ -2623,6 +2623,8 @@ def _lane_dep_alerts(cfg: dict, snap: dict, work: dict) -> None:
         hlabel = (hcfg.get(ln.get("host")) or {}).get("label") or ln.get("host") or ""
         where = f"{hlabel} {ln.get('label') or ln.get('id')}"
         stall = par_dead_dep_stall(ln)
+        deps, missing_bad = _stall_dependencies(ln, snap, bad_deps_map.get(ln["id"])) if ln["dep"] == "failed" else ([], [])
+        upstream = [name for _, name in deps if name in failed_lanes]
         if stall:
             q_host = ln.get("host") or "<主机|pool>"
             q_file = ln.get("queue") or "<清单>"
@@ -2633,9 +2635,8 @@ def _lane_dep_alerts(cfg: dict, snap: dict, work: dict) -> None:
             rm_base = f"labmon queue rm {q_host} {q_file} --project {cfg['id']}{rm_root_arg}"
             rm_cmd = f"{rm_base} --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包）"
             if stall["dep"] == "failed":
-                retry_cmds, non_retry_hints, missing_bad = _dep_stall_retry_plan(
-                    ln, cfg, snap, failed_lanes, hcfg, snap_hosts, lanes_by_id, labels,
-                    bad_deps=bad_deps_map.get(ln["id"]), usage_cache=usage_cache,
+                retry_cmds, non_retry_hints, upstream = _dep_stall_retry_plan(
+                    deps, cfg, snap, failed_lanes, hcfg, snap_hosts, lanes_by_id, labels, usage_cache=usage_cache,
                 )
                 miss_tail = f"；另请核对 {'、'.join(missing_bad)} 所等缺失上游的清单是否已登记" if missing_bad else ""
                 if retry_cmds and non_retry_hints:
@@ -2659,6 +2660,9 @@ def _lane_dep_alerts(cfg: dict, snap: dict, work: dict) -> None:
         else:
             # key 带队首与依赖状态（#129）：处理完这一个、下一个队首又等不来是新的一件，6 小时内也叫醒；同一个队首卡着时不变
             alerts.append(alert(f"dep:{ln['id']}:{ln.get('head')}:{ln['dep']}", "agent", f"{where} 卡在依赖上：{ln['waiting']}") | {"lane": ln["id"]})
+        # 混有缺失或跨项目依赖时保留独立提醒。只关联当前项目尚在场的失败任务。
+        if upstream and not missing_bad and all(project == cfg["id"] for project, _ in deps):
+            alerts[-1]["failed_after"] = upstream
 
 
 def _silent_tier(silent_s: float, min_s: float = 0.0) -> str | None:
@@ -4345,7 +4349,7 @@ def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float, glob_snap: dict |
     3. 当项目曾挂过 wait 且此刻无活跃 wait（满 waits.WAIT_ALERT_GRACE_S）时，将尚未被会话领走（waits.alert_delivered 为 False）的告警升级：
        - 全暂停项目压制非 no_work 噪音升级，但有效未送达的 no_work（含上一批短暂跑空后新任务已开始的情形）仍单独兜底升级；
        - no_work:<起点> 升为 to="both"（标 wait_escalated=True），page 明确提示实验已跑完但 AI 会话未收到；
-       - 其余 to="agent" 告警升为 to="both"（标 wait_escalated=True），page 末尾附注未挂 labmon wait 提醒；
+       - 除 ram_high、cpu_high 调优建议外，其余 to="agent" 告警升为 to="both"（标 wait_escalated=True），page 末尾附注未挂 labmon wait 提醒；
        - to="both" 告警在原 page 末尾附注同一提醒（同 key 不重复推两条）；
        msg 保持原给会话文案不变，重挂 wait 领走后自动恢复。"""
     from . import waits as WT                     # waits 经 overview 在上层 import 本模块，这里只能延迟 import
@@ -4384,6 +4388,8 @@ def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float, glob_snap: dict |
         if to not in ("agent", "both"):
             continue
         key = str(a.get("key") or "")
+        if key.startswith(("ram_high:", "cpu_high:")):
+            continue  # 参数偏高只供会话调优，不随未挂 wait 升级。
         is_nw = key.startswith("no_work:")
         if proj_paused and not is_nw:
             continue

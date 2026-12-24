@@ -373,13 +373,7 @@ def ack_pending_no_work(
             esc.pop(acked_key, None)
             if not esc:
                 st.pop("escalated_pushed", None)
-        blk = st.get("escalated_blocked")
-        if isinstance(blk, list) and acked_key in blk:
-            left = [k for k in blk if k != acked_key]
-            if left:
-                st["escalated_blocked"] = left
-            else:
-                st.pop("escalated_blocked", None)
+        _forget_blocked(st, {acked_key})
         rep = set(st.get("reported", []))
         rep.add(acked_key)
         st["reported"] = sorted(rep)
@@ -397,21 +391,39 @@ def ack_pending_no_work(
     return acked_key
 
 
+def blocked_versions(st: Mapping[str, Any]) -> dict[str, str]:
+    """旧列表没有配置版本，下一次在场时重新核实。存量项目和备份迁完后可删列表转换。"""
+    raw = st.get("escalated_blocked", {})
+    return dict(raw) if isinstance(raw, dict) else dict.fromkeys(raw, "")
+
+
+def _forget_blocked(st: dict, keys: set[str]) -> None:
+    versions = blocked_versions(st)
+    for key in keys:
+        versions.pop(key, None)
+    if versions:
+        st["escalated_blocked"] = versions
+    else:
+        st.pop("escalated_blocked", None)
+
+
 def load_escalated_pushed(st: Mapping[str, Any], t: float, keep_s: float) -> dict[str, float]:
-    """读取 wait_state.json 中仍在 keep_s（PUSH_AGAIN_S）内已受理的升级与任务租期告警 {key: ts}（#1146）。"""
+    """保留时窗内的发送回执和仍在场的拦截回执。"""
     raw = st.get("escalated_pushed")
     if not isinstance(raw, Mapping):
         return {}
+    blocked = blocked_versions(st)
     return {
         str(k): float(v) for k, v in raw.items()
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > t - keep_s
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and (float(v) > t - keep_s or k in blocked)
     }
 
 
-def record_escalated_pushed(pid: str, out: Path, keys: Iterable[str], t: float, keep_s: float, *, blocked: bool = False) -> None:
-    """持久化记录已受理的升级与任务租期告警 key → t（自动清理超出 keep_s 的过期项），跨服务重启严格防重推（#1146）。"""
+def record_escalated_pushed(pid: str, out: Path, keys: Iterable[str], t: float, keep_s: float, *,
+                            blocked: str | None = None, absent: set[str] | None = None) -> None:
+    """拦截回执随告警消失清除。已发送的升级与租期回执沿用时间窗口。"""
     ks = [str(k) for k in keys if k]
-    if not ks:
+    if not ks and not absent:
         return
     sf = state_file(out)
     with PJ._reg_locked():
@@ -419,13 +431,13 @@ def record_escalated_pushed(pid: str, out: Path, keys: Iterable[str], t: float, 
         _recover_snapshot(sf, st)
         kept = load_escalated_pushed(st, t, keep_s)
         st["escalated_pushed"] = kept
+        expired = (absent or set()) & blocked_versions(st).keys()
+        for key in expired:
+            kept.pop(key, None)
         accepted = F.receipts(st, ks, "escalated_pushed")
-        retry = set(st.pop("escalated_blocked", [])) & kept.keys()
-        retry.difference_update(accepted)
-        if blocked:
-            retry.update(accepted)
-        if retry:
-            st["escalated_blocked"] = sorted(retry)
+        _forget_blocked(st, expired | accepted)
+        if blocked is not None and accepted:
+            st.setdefault("escalated_blocked", {}).update(dict.fromkeys(accepted, blocked))
         kept.update(dict.fromkeys(accepted, float(t)))
         save_json(sf, st)
 

@@ -25,7 +25,7 @@
 | 13 | 页面时刻格式化 | `ts`、`tsMD`、`tsHM`、`tsNear`（common.js） | [→](concepts/ui.md#c13) |
 | 14 | 时长文字格式化 | 页面 `dur`（common.js）；后端 `config.fmt_dur` | [→](concepts/ui.md#c14) |
 | 15 | 看板系统托管服务与 launchd bootstrap 重试 | `service._write_and_restart` | [→](concepts/core.md#c15) |
-| 16 | 服务日志、系统通知 | `service.notify`、`labmon/push.py`、`records.log_notify`、`health.active_host_projects` / `users.host_project_users` | [→](concepts/core.md#c16) |
+| 16 | 服务日志、系统通知 | `service.notify` / `_send_one`、`labmon/push.py`、`records._emit_notify_event`、`health.active_host_projects` / `users.host_project_users` | [→](concepts/core.md#c16) |
 | 17 | 秘密与外部机专用 SSH 密钥对 | `platform.secrets_root` / `secret` / `set_secret` / `del_secret` / `prompt_secret` / `password` | [→](concepts/core.md#c17) |
 | 18 | 看板宿主体检 | `hostcheck.enabled`、`hostcheck.tick` | [→](concepts/core.md#c18) |
 | 19 | 看板计划维护 | `maint.active`、`maint.until`、`maint.start` | [→](concepts/core.md#c19) |
@@ -261,6 +261,8 @@
 | 249 | 内网只读诊断与脱敏 | `diag.system_diag`、`projection_diag`、`host_diag` | [→](concepts/core.md#c249) |
 
 ## 现有的兼容代码
+
+- `waits.blocked_versions` 将旧版 `escalated_blocked` 列表视为配置版本未知。存量项目及可恢复备份均已写回新版回执后可删列表转换。
 
 - `WorkDisk.summary` 对缺 `ext_devs` 的旧扫描索引按挂点合并。存量工作盘索引刷新并过冷备保留期后可删。
 

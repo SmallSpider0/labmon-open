@@ -119,6 +119,8 @@ class LocalizedNotifyTest(NotifyBase, MediumTest):
     def assert_buckets(self, msg, cat, english):
         from labmon import i18n
         self.assertIsInstance(msg, i18n.Notice)
+        for name in ("Ann", "old", "auto"):
+            self.accounts[name]["role"] = "admin"
         self.one.reset_mock()
         S.notify([msg], cat=cat, to=["Ann", "old", "auto"]).join(5)
         self.assertEqual(self.one.call_count, 2)
@@ -166,9 +168,9 @@ class LocalizedNotifyTest(NotifyBase, MediumTest):
             host = {"id": "h", "status": {"waiting": [{"project": "queued"}]}}
             with mock.patch.object(projects, "owner", return_value=entry["owner"]):
                 hm.tick([host], {"h": {"owner": entry["owner"]}}, now, pool_map={})
-            self.assertEqual(send.call_args.kwargs, {"cat": "service", "to": ["Ann"]})
+            self.assertEqual(send.call_args.kwargs, {"cat": "host_lease", "to": ["Ann"]})
             msg = send.call_args.args[0][0]
-        self.assert_buckets(msg, "service", "h: Maintenance complete")
+        self.assert_buckets(msg, "host_lease", "h: Maintenance complete")
 
     def test_lease_and_deployed_reports(self):
         from labmon import projects, records
@@ -217,8 +219,9 @@ class LocalizedNotifyTest(NotifyBase, MediumTest):
         with mock.patch.object(i18n, "cached_json", side_effect=lambda path: {} if path.parent.name == "en" else
                                {"up": "离线 {minutes} 分钟", "up_title": "{host} 恢复连接"}):
             S.notify(msgs, cat="host_lease", to=["Ann", "auto"]).join(5)
-        self.assertEqual([c.args[1] for c in self.one.call_args_list], ["原文", old, "旧消息", "离线 4 分钟"])
-        self.assertEqual(self.audit.call_count, 8)
+        self.assertEqual([c.args[1] for c in self.one.call_args_list],
+                         [f"• 原文\n• {old}\n• 提醒: 旧消息\n• gpu1 恢复连接: 离线 4 分钟"])
+        self.assertEqual(self.audit.call_count, 2)
 
     def test_broadcast_only_force_and_disabled(self):
         from labmon import users
@@ -328,15 +331,14 @@ class NotifyTest(NotifyBase, MediumTest):
         self.write('push = "bark"\n[bark]\nkey = "DEVKEY"\n')
         self.send(["a 掉线", "b 恢复"])
         self.assertEqual(self.popups, ["a 掉线", "b 恢复"])             # 配了推送照样弹窗
-        self.assertEqual(len(self.reqs), 2)                              # 一条消息一次推送
+        self.assertEqual(len(self.reqs), 1)
         req, timeout = self.reqs[0]
         self.assertEqual(req.full_url, "https://api.day.app/push")
         self.assertEqual(req.get_method(), "POST")
         self.assertEqual(timeout, P.TIMEOUT_S)
         body = json.loads(req.data)
-        self.assertEqual(body, {"device_key": "DEVKEY", "title": "labmon", "body": "a 掉线", "group": "labmon"})
-        self.assertEqual(json.loads(self.reqs[1][0].data)["body"], "b 恢复")
-        self.assertEqual(len(self.logs), 2)                              # 推成功也记一行：账号与正文开头，不带设备 key（#702）
+        self.assertEqual(body, {"device_key": "DEVKEY", "title": "2 条提醒 · a 掉线", "body": "• a 掉线\n• b 恢复", "group": "labmon"})
+        self.assertEqual(len(self.logs), 1)                              # 推成功也记一行：账号与正文开头，不带设备 key（#702）
         self.assertIn("boss", self.logs[0])
         self.assertIn("a 掉线", self.logs[0])
         self.assertNotIn("DEVKEY", "".join(self.logs))
@@ -469,12 +471,39 @@ class NotifyDeliveryTest(NotifyBase, MediumTest):
         self.assertEqual(len(self.logs), 1)
         self.assertIn("推送失败", self.logs[0])
 
+    def test_queue_full_and_worker_survives_exception(self):
+        from labmon import records as RC
+        self.write('push = "ntfy"\n[ntfy]\ntopic = "demo"\n')
+        entered, release = threading.Event(), threading.Event()
+
+        def stuck(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            raise RuntimeError("异常")
+
+        with mock.patch.object(S._pending, "maxsize", 1), mock.patch.object(P, "one", side_effect=stuck) as send:
+            first = S.notify(["一"], cat="host_lease")
+            try:
+                self.assertTrue(entered.wait(5))
+                second = S.notify(["二"], cat="host_lease")
+                self.assertIsNone(S.notify(["三"], cat="host_lease"))
+                self.assertTrue(second.is_alive())
+                send.side_effect = None
+            finally:
+                release.set()
+            first.join(timeout=5)
+            second.join(timeout=5)
+            self.assertFalse(first.is_alive() or second.is_alive())
+            self.assertEqual(send.call_count, 2)
+        self.assertEqual(RC.records(cat="notify", nres="failed")[0]["code"], "queue_full")
+        self.assertEqual(RC.records(cat="notify", nres="sent")[0]["detail"], "二")
+
     def test_failure_logged_no_retry(self):
         self.resp = lambda req, timeout: _Resp(b'{"code":400,"message":"failed to get device token"}')
         self.write('push = "bark"\n[bark]\nkey = "SECRETKEY"\n')
         self.send(["a", "b"])
-        self.assertEqual(len(self.reqs), 2)                              # 每条一次，不重试
-        self.assertEqual(len(self.logs), 2)
+        self.assertEqual(len(self.reqs), 1)                              # 摘要一次，不重试
+        self.assertEqual(len(self.logs), 1)
         self.assertIn("推送失败", self.logs[0])
         self.assertNotIn("SECRETKEY", "".join(self.logs))                 # 日志里不写密钥
 
@@ -1469,13 +1498,8 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         self.assertIn("AMY 共享盘暴涨：近 24 小时", user_groups["project_alert"]["amy"][0])
         self.assertIn("in 24 hours", S._render(user_groups["project_alert"]["amy"], "en")[0][1])
         # 端到端推送校验：amy 收到 project_alert（静音后不收）
-        threads = []
-        orig_notify = S.notify
-        with mock.patch.object(S, "notify", side_effect=lambda *a, **kw: (th := orig_notify(*a, **kw), threads.append(th))[0]):
-            SV.push_host_users({}, {}, user_groups=user_groups)
-        for th in threads:
-            if th:
-                th.join(5)
+        SV.push_host_users({}, {}, user_groups=user_groups)
+        S._pending.join()
         self.assertEqual([t for t, _ in self._sent_topics_msgs()], ["amy-topic"])
         # users.view() 剔除 user_notice_groups，不泄露到前端快照
         ident_boss = self.U.Ident("boss1", "admin", frozenset(self.U.SCOPES), "session", "k")
@@ -1602,11 +1626,57 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         self.assertIn(alert["key"], load_json(sf, {})["escalated_pushed"])
         self.assertEqual(SV.Project("demo").push_owner([alert], t=2360), [])
         self.assertFalse(self.reqs)
+        self.assertEqual(SV.Project("demo").push_owner([alert], t=2000 + 2 * SV.PUSH_AGAIN_S), [])
+        self.assertEqual(len(RC.records(cat="notify", to="boss1", ncat="project_alert")), 1)
         if result == "suppressed":
             S.set_user_push("boss1", {"push": "ntfy", "ntfy": {"topic": "test-topic"}, "mute": []})
-            self.assertEqual(project.push_owner([alert], t=2000 + SV.PUSH_AGAIN_S - 1), [])
-            self._check_owner_send(project, alert, 2000 + SV.PUSH_AGAIN_S)
+            self._check_owner_send(project, alert, 2001 + 2 * SV.PUSH_AGAIN_S)
             self.assertFalse(load_json(sf, {}).get("escalated_blocked"))
+
+    def test_blocked_reappearance_and_regular_config_change(self):
+        from labmon import records as RC, serve as SV
+        project, _, alert = self._owner_alert()
+        S.set_user_push("boss1", {"mute": ["project_alert"]})
+        regular = {"key": "disk_low:h", "msg": "磁盘不足", "to": "both"}
+        project.push_owner([], t=1900)
+        for t in (2000, 2100):
+            self.assertEqual(project.push_owner([alert, regular], t=t), [alert["msg"], regular["msg"]])
+            self.assertEqual(project.push_owner([alert, regular], t=t + 1), [])
+            if t == 2000:
+                project.push_owner([], t=t + 2)
+        self.assertEqual(len(RC.records(cat="notify", nres="suppressed")), 4)
+        S.set_user_push("boss1", {"mute": []})
+        project = SV.Project("demo")
+        self.assertEqual(project.push_owner([alert, regular], t=2102), [alert["msg"], regular["msg"]])
+        S._pending.join()
+        self.assertEqual(len(self.reqs), 1)
+        self.assertEqual(project.push_owner([alert, regular], t=2103), [])
+
+    def test_dependency_only_inhibited_on_phone_and_tuning_never_escalates(self):
+        from labmon import collect as C, serve as SV
+        project, _, _ = self._owner_alert()
+        up = {"id": "q1", "host": "h"}
+        down = {"id": "q2", "host": "h", "unfinished": 1, "dep": "failed", "waiting": "等待上游", "bad": {"b": "失败"}, "head": "b"}
+        a = {"id": "a", "lane": "q1", "status": "failed"}
+        b = {"id": "b", "lane": "q2", "status": "queued", "deps": [["demo", "a"]]}
+        fail = C._failure_alert(a, up, "failed:a", "h", "demo")
+        tuning = [C.alert(k, "agent", k) for k in ("ram_high:tag:x", "cpu_high:tag:x")]
+        snap = {"lanes": [up, down], "jobs": [a, b], "alerts": [fail, *tuning]}
+        C._lane_dep_alerts(project.cfg, snap, {"hcfg": {}})
+        C._wait_gone(project.cfg, snap, project.out, 2000)
+        alerts = snap["alerts"]
+        self.assertEqual([x["to"] for x in alerts], ["both", "agent", "agent", "both"])
+        self.assertEqual(alerts[-1]["failed_after"], ["a"])
+        with mock.patch.object(SV, "notify", return_value=threading.Thread()):
+            self.assertEqual(project.push_owner(alerts, t=2000), [alerts[0]["page"]])
+            self.assertEqual(project.push_owner(alerts, t=2001), [])
+            self.assertEqual(project.push_owner([dict(alerts[0], to="agent"), *alerts[1:]], t=2002), [])
+            self.assertEqual(project.push_owner(alerts[1:], t=2003), [alerts[-1]["page"]])
+        self.assertEqual(len(alerts), 4)
+        for deps in ([["other", "a"]], [["demo", "a", "any"]]):
+            b["deps"] = deps
+            C._lane_dep_alerts(project.cfg, snap, {"hcfg": {}})
+            self.assertFalse(alerts[-1].get("failed_after"))
 
     def test_owner_no_push_once(self):
         S.user_push_file("boss1").unlink()
@@ -1870,7 +1940,7 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
                     with self.assertRaises(ValueError):
                         S.notify(["msg"], cat=bad)  # type: ignore[arg-type]
                 with self.assertRaises(ValueError):
-                    S._push_all([], ["msg"], bad)  # type: ignore[arg-type]
+                    S._deliver([], bad, None)  # type: ignore[arg-type]
         conf = P.parse({"push": "ntfy", "ntfy": {"topic": "t"}, "mute": ["host_lease"]})
         self.assertFalse(P.enabled(conf, "host_lease"))
         self.assertTrue(P.enabled(conf, "test"))
@@ -1878,22 +1948,66 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
             with self.assertRaises(ValueError):
                 P.enabled(conf, bad)  # type: ignore[arg-type]
 
+    def test_maintenance_audience_and_mute(self):
+        from labmon import hostmaint as hm, i18n
+        for name in ("amy", "boss"):
+            S.set_user_push(name, {"push": "ntfy", "ntfy": {"topic": name + "-topic"}})
+        self.assertIn("host_lease", {c["id"] for c in S.push_view("amy")["cats"]})
+        S.set_user_push("amy", {"mute": ["host_lease"]})
+        with mock.patch.object(hm, "_save"), mock.patch.object(hm.lease, "need"), \
+                mock.patch.object(hm.health, "active_host_projects", return_value={"proj-amy"}), \
+                mock.patch.object(self.U, "host_project_users", return_value=({"proj-amy"}, ["amy", "BOSS"])):
+            hm._announce({"id": "h"}, {}, {"state": "failed"}, i18n.notice("hm_partial"), 10, {}, {}, None)
+            S._pending.join()
+        self.assertEqual(len(self.reqs), 1)
+        self.assertEqual(json.loads(self.reqs[0][0].data)["topic"], "boss-topic")
+        rows = self.RC.records(cat="notify")
+        self.assertCountEqual([(r["to"], r["category"], r["code"]) for r in rows],
+                              [("amy", "host_lease", "muted"), ("boss", "service", "ok")])
+        for cat, _, _, admin in P.EVENT_CATS:
+            if admin:
+                self.assertIsNone(S.notify(["运维"], to=["amy"], cat=cat))
+        self.assertEqual(len(self.reqs), 1)
+        self.assertEqual(len(self.RC.records(cat="notify")), 2)
+
+    @staticmethod
+    def _direct_push(tree):
+        modules = {"P", "push"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                if (node.module or "").split(".")[-1] == "push" and any(a.name in ("one", "*") for a in node.names):
+                    yield node
+                modules.update(a.asname or a.name for a in node.names if a.name == "push")
+            elif isinstance(node, ast.Import):
+                modules.update(a.asname for a in node.names if a.asname and a.name == "labmon.push")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "one":
+                obj = node.value
+                if (isinstance(obj, ast.Name) and obj.id in modules) or (isinstance(obj, ast.Attribute) and obj.attr == "push"):
+                    yield node
+
+    def test_direct_push_aliases(self):
+        for code in ("from labmon.push import one as send", "from .push import one",
+                     "from . import push as x; x.one(conf, msg)", "import labmon.push as other; send = other.one", "labmon.push.one(conf, msg)"):
+            self.assertTrue(list(self._direct_push(ast.parse(code))), code)
+        self.assertFalse(list(self._direct_push(ast.parse("query.one()"))))
+
     def test_repo_wide_ast_guard_all_notify_calls_bound_to_valid_cat(self):
         """静态 AST 守卫：全仓 labmon/ 所有 notify(...) 调用必须显式传合法 cat=，且业务模块不得绕过 service.py 直调 push.one。"""
         pkg = ROOT / "labmon"
         allowed_dynamic_notify = {"serve.py", "fleet.py"}
+        public = {meta["id"] for meta in P.event_cats(admin=False)}
         for py, path in _repo_scan.iter_files(ROOT, "labmon"):
             rel = py.relative_to(pkg).as_posix()
             tree = _repo_scan.parse_ast(ROOT, path)
+            direct = list(self._direct_push(tree))
+            self.assertEqual(len(direct), int(rel == "service.py"), f"{rel} 推送出口异常")
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Call):
                     continue
                 fn = node.func
                 fname = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-                # 1. 除 service.py 唯一推送出口外，禁止任何业务模块直接调用 push.one / P.one
-                if fname == "one" and isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id in ("P", "push"):
-                    self.assertEqual(rel, "service.py", f"{rel}:{node.lineno} 绕过 service.py 直调 push.one")
-                # 2. 全仓所有 notify(...) 调用必须显式绑定 cat=
+                # 所有通知调用都须显式绑定类别。
                 if fname == "notify":
                     # 排除与推送无关的其它对象方法（如 threading.Condition.notify）
                     if isinstance(fn, ast.Attribute) and not (isinstance(fn.value, ast.Name) and fn.value.id in ("S", "SV", "service")):
@@ -1901,15 +2015,39 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
                     cat_kw = next((kw for kw in node.keywords if kw.arg == "cat"), None)
                     self.assertIsNotNone(cat_kw, f"{rel}:{node.lineno} 调用 notify() 未显式传 cat=")
                     if isinstance(cat_kw.value, ast.Constant):
+                        to = next((kw.value for kw in node.keywords if kw.arg == "to"), None)
+                        if to is not None and cat_kw.value.value not in public:
+                            self.assertEqual((rel, ast.unparse(to)), ("hostmaint.py", "operators or None"),
+                                             f"{rel}:{node.lineno} 管理员类别须核实收件人")
                         self.assertIn(cat_kw.value.value, P.EVENT_CAT_IDS,
                                       f"{rel}:{node.lineno} notify(cat={cat_kw.value.value!r}) 不在 push.EVENT_CAT_IDS")
                     else:
                         self.assertIn(rel, allowed_dynamic_notify,
                                       f"{rel}:{node.lineno} 使用非常量 cat= 且不在受审计动态分发白名单中")
-        # 3. 校验 overview.py 写入 notice_groups / user_notice_groups 的所有类别键均为合法 EVENT_CAT_IDS
-        ov_src = (pkg / "overview.py").read_text(encoding="utf-8")
-        for m in re.finditer(r"(?:notice_groups|user_groups|groups)\.setdefault\(\s*['\"]([^'\"]+)['\"]", ov_src):
-            self.assertIn(m.group(1), P.EVENT_CAT_IDS, f"overview.py 写入未知推送类别 {m.group(1)!r}")
+
+    def test_dynamic_category_keys(self):
+        pkg = ROOT / "labmon"
+        public = {meta["id"] for meta in P.event_cats(admin=False)}
+        for filename in ("overview.py", "fleet.py", "serve.py"):
+            tree = ast.parse((pkg / filename).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and node.target.id == "cat" and isinstance(node.iter, ast.Tuple):
+                    self.assertLessEqual(set(ast.literal_eval(node.iter)), P.EVENT_CAT_IDS)
+                if not isinstance(node, ast.Call) or not node.args:
+                    continue
+                fn = node.func
+                if isinstance(fn, ast.Attribute) and fn.attr == "setdefault" and isinstance(fn.value, ast.Name):
+                    if fn.value.id not in ("notice_groups", "user_groups", "groups", "user_notice_groups"):
+                        continue
+                    key = node.args[0]
+                    allowed = public if fn.value.id.startswith("user") else P.EVENT_CAT_IDS
+                elif isinstance(fn, ast.Name) and fn.id == "_notify_group":
+                    key = node.args[1]
+                    allowed = public if any(k.arg == "to" for k in node.keywords) else P.EVENT_CAT_IDS
+                else:
+                    continue
+                if isinstance(key, ast.Constant):
+                    self.assertIn(key.value, allowed, f"{filename}:{node.lineno} 推送类别错误")
 
     def test_429_notify_quota_logged_and_does_not_consume_quota(self):
         from labmon import serve as SV
@@ -2058,16 +2196,18 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
         S.set_user_push("bob", {"push": "ntfy", "ntfy": {"topic": "shared-team-topic"}})
         # 1. 成功发送：网络只发 1 次，amy 与 bob 均留 sent 审计
         S.notify(["项目告警：任务 A 失败", "项目告警：任务 B 磁盘不足"], to=["amy", "bob"], cat="project_alert").join(5)
-        self.assertEqual(len(self.reqs), 2)  # 2 条消息 × 1 次共用端点
-        amy_sent = self.RC.records(cat="notify", to="amy", nres="sent")
-        bob_sent = self.RC.records(cat="notify", to="bob", nres="sent")
-        self.assertEqual(len(amy_sent), 2)
-        self.assertEqual(len(bob_sent), 2)
-        self.assertEqual({r["detail"] for r in amy_sent}, {"任务 A 失败", "任务 B 磁盘不足"})
-        self.assertEqual({r["detail"] for r in bob_sent}, {"任务 A 失败", "任务 B 磁盘不足"})
-        # 同秒同标题不同正文必须有互异的 nid
-        self.assertEqual(len({r["nid"] for r in amy_sent}), 2)
-        self.assertEqual(len({r["nid"] for r in bob_sent}), 2)
+        self.assertEqual(len(self.reqs), 1)
+        payload = json.loads(self.reqs[0][0].data)
+        self.assertEqual(payload["title"], "2 条提醒 · 项目告警")
+        self.assertEqual(payload["message"], "• 项目告警：任务 A 失败\n• 项目告警：任务 B 磁盘不足")
+        rows = self.RC.records(cat="notify", nres="sent")
+        self.assertCountEqual([r["to"] for r in rows], ["amy", "bob"])
+        self.assertEqual({r["detail"] for r in rows}, {payload["message"]})
+        self.assertEqual(len({r["nid"] for r in rows}), 2)
+        now = time.time()
+        for text in ("A", "B"):
+            self.RC.log_notify("amy", "project_alert", result="sent", title="项目告警", text=text, now=now)
+        self.assertEqual(len({r["nid"] for r in self.RC.records(cat="notify", to="amy")}), 3)
         # 2. 失败发送：网络只发 1 次，amy 与 bob 均留 failed 审计
         self.reqs.clear()
         def fail_http(req, timeout):
@@ -2084,7 +2224,7 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
         S.notify(["节点恢复：已重新上线"], to=["amy", "bob"], cat="host_lease").join(5)
         self.assertEqual(len(self.reqs), 1)
         self.assertEqual(len(self.RC.records(cat="notify", to="amy", nres="suppressed")), 1)
-        self.assertEqual(len(self.RC.records(cat="notify", to="bob", nres="sent")), 3)
+        self.assertEqual(len(self.RC.records(cat="notify", to="bob", nres="sent")), 2)
 
     def test_explicit_to_no_push_writes_suppressed_audit_and_broadcast_skips(self):
         # 1. 显式指定收件人 amy（完全未配置推送通道）与 bob（配置文件存在但未选 push）-> 每条消息写入 suppressed/no_push
@@ -2172,8 +2312,7 @@ class EncryptedAuditTest(_AuditFixture, LargeTest):
             S.user_push_test("boss")
         self.resp = lambda req, timeout: _Resp()
         S.user_push_test("boss")
-        # 5. 直接调 _push_all 传已静音配置也记录 suppressed/muted
-        S._push_all([("amy", S.user_push("amy"))], ["直调静音测试"], "host_lease")
+        self.assertIsNone(S.notify(["静音测试"], to=["amy"], cat="host_lease"))
 
         rows = self.RC.records(cat="notify")
         self.assertGreaterEqual(len(rows), 6)
@@ -2188,7 +2327,7 @@ class EncryptedAuditTest(_AuditFixture, LargeTest):
         self.assertEqual(by_key[("amy", "host_lease", "suppressed", "muted")]["channel"], "ntfy")
         self.assertIn(("bob", "project_alert", "failed", "send_failed"), by_key)
         self.assertEqual(by_key[("bob", "project_alert", "failed", "send_failed")]["error"], "HTTP 500")
-        self.assertIn(("boss", "test", "sent", "ok"), by_key)
+        self.assertTrue(by_key[("boss", "test", "sent", "ok")]["msg"].startswith("测试推送已发送"))
         self.assertIn(("boss", "test", "failed", "send_failed"), by_key)
         self.assertEqual((by_key[("amy", "host_lease", "suppressed", "muted")].get("reason_code"),
                           by_key[("amy", "host_lease", "suppressed", "muted")].get("reason_cat"),
@@ -2235,8 +2374,7 @@ class EncryptedAuditTest(_AuditFixture, LargeTest):
         S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-topic"}})
         S.set_user_push("bob", {"push": "ntfy", "ntfy": {"topic": "amy-topic"}})
         with mock.patch.object(U, "notify_langs", return_value={"amy": "en", "bob": "zh-CN"}):
-            S._push_all([("amy", S.user_push("amy")), ("bob", S.user_push("bob"))],
-                        [S._test_notice()], "host_lease")
+            S.notify([S._test_notice()], to=["amy", "bob"], cat="host_lease").join(5)
         self.assertEqual(len(self.reqs), 2)
         titles = sorted(json.loads(req.data)["title"] for req, _ in self.reqs)
         self.assertEqual(titles, ["labmon test", "labmon 试推"])
