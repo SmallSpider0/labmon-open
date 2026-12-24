@@ -30,7 +30,7 @@ function setData(d) {
   if (sameContent) {
     // 仅心跳字段变化（content_rev 与结构指纹均未变）：复用 GROUPS、任务/尝试/结束时间索引与历史曲线索引
     const dJobs = d.jobs || [];
-    const useTlMerge = !!(d.lite && LIVE && TL_FULL_HIST.projectId === d.id && TL_FULL_HIST.jobs.length && TL_JOBS_CACHE.out);
+    const useTlMerge = !!(tlFullHistMatches(d) && TL_FULL_HIST.jobs.length && TL_JOBS_CACHE.out);
     if (useTlMerge) {
       TL_JOBS_CACHE.d = d; TL_JOBS_CACHE.jobs = dJobs; TL_JOBS_CACHE.len = dJobs.length;
     }

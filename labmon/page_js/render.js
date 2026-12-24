@@ -425,7 +425,7 @@ onPage(document, "click", e => {
     target?.scrollIntoView?.({behavior: "smooth", block: "start"});
   }
   else if (t.matches("[data-tl],[data-tz],[data-tlkey]")) {
-    if ((t.dataset.tl === "7d" || t.dataset.tl === "all") && !TL_FULL_HIST.loading && TL_FULL_HIST.errRev) {
+    if ((t.dataset.tl === "week" || t.dataset.tl === "all") && !TL_FULL_HIST.loading && TL_FULL_HIST.errRev) {
       TL_FULL_HIST.errRev = null;
       TL_FULL_HIST.errAt = 0;
     }
