@@ -867,6 +867,7 @@ class Project(_Collector):
         self.interval_arg = interval
         self.alerts: list[str] = []
         self.pushed: dict[str, float] | None = None      # 推给项目主人的告警：key → 最后一次看到（None：重启后第一轮，只记不推）
+        self._session_since: dict[str, float] = {}
         self._has_blocked = False
         self.html_path = self.out / "index.html"
 
@@ -926,6 +927,7 @@ class Project(_Collector):
         if private:
             allowed = CLP.user_pool_ids(account["name"]) if account else set()
             raw = [x for x in raw if CLP.target_allowed(x.get("pool_id"), allowed)]
+        self._session_since = {x["key"]: self._session_since.get(x["key"], t) for x in raw if C.session_first(x)}
         first = self.pushed is None
         seen = {k: v for k, v in (self.pushed or {}).items() if v > t - PUSH_AGAIN_S}
         if not raw and not first and not self._has_blocked:
@@ -981,6 +983,13 @@ class Project(_Collector):
                 if fresh:
                     new_msgs.append(WT.batch_notice(m, keys, fresh))
                     receipt_keys.extend(fresh)
+            elif k in self._session_since:
+                if k in seen or k in esc_pushed:
+                    if k not in blocked:
+                        ongoing.append(k)
+                elif not active or t - self._session_since[k] >= WT.WAIT_ALERT_GRACE_S:
+                    new_msgs.append(m)
+                    receipt_keys.append(k)
             elif raw_a.get("wait_escalated"):
                 if active or WT.unattached_since(self.out, t, pid=self.id, st=st, active=active) is None:
                     continue
@@ -4383,7 +4392,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"msg": U.revoke(who.name, who.name, ids=[_str_field(body, "id")])})
 
     def _api_push(self, act: str, body: dict, who: U.Ident) -> None:
-        # 自己的推送（#167、#352）：{"push": "bark"|"ntfy"|null, "bark"|"ntfy": {...}, "mute": [...]}，null 是删掉；仅传 mute 保留原密钥
+        # 自己的推送（#167、#352）：{"push": "bark"|"ntfy"|null, "bark"|"ntfy": {...}, "mute": [...]}，null 是删掉；仅传偏好保留原密钥，未传偏好保持原值
         msg = S.set_user_push(who.name, body)
         removed = not body or ("push" in body and body.get("push") in (None, ""))
         log(f"账号：{who.name} {'删了' if removed else '改了'}自己的推送")

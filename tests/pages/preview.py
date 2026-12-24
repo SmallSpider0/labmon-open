@@ -380,6 +380,7 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
     else:
         st = P.allow_session(None, None)
         push_obj = {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st}
+    push_obj.update(S.push_preferences(ident.name))
     me.update(commit="a1b2c3d000000000000000000000000000000000", push=push_obj)
     if ident.role != "admin" and isinstance(snap.get("fleet"), dict):
         # 普通用户预览：为本人持有的服务器写假曲线，抽屉内图表可直接渲染不报 404（#211）

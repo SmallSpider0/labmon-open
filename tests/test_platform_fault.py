@@ -297,6 +297,11 @@ class PlatformFaultTest(SmallTest):
         overview.health([e], {"srv-a": h}, self.now + 300, per_host=per_host)
         self.assertIsNone(fleetops.host_fault("srv-a"))
         self.assertNotIn("platform_fault", e)
+        self.assertEqual(e["health"]["state"], "down")
+        self.assertEqual(per_host, {})
+        e = overview._host_entry(h, {}, None, False, None, self.sd, self.now + 360)
+        overview.health([e], {"srv-a": h}, self.now + 360, per_host=per_host)
+        self.assertEqual(e["health"]["state"], "ok")
         self.assertIn("恢复连接", per_host["srv-a"][0])
 
     def assert_project_snapshot_mutes_drop(self, h, e):

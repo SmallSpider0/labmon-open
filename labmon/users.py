@@ -2067,7 +2067,8 @@ def event_view(who: Ident):
     def project(e):
         if e.get("kind") in ("notify", "session_notify"):
             # 个人收件回执只保留投递状态。审计原文、失败详情及内部关联标识仅管理员可查。
-            receipt = {k: e[k] for k in ("kind", "to", "t", "ncat", "nres") if k in e}
+            receipt = {k: e[k] for k in ("kind", "to", "t", "category", "result", "reason_code",
+                                         "reason_cat", "channel", "severity", "count") if k in e}
             return {**receipt, "msg": "个人推送回执"}
         # worker.note_waits 把同一条带有屏障项目和任务名的原因同时写到 msg 和 why。
         if e.get("kind") in ("wait", "dep"):

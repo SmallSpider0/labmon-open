@@ -63,7 +63,8 @@ from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, 
 from . import i18n
 from .i18n import Notice
 from .health import lease_notice, status_active_projects, up_notice
-from .health import ALERT_COOLDOWN_S, CollectionSample, alert_step, alert_summary, container_step, dur_notice, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step, worker_alerts
+from .health import DEPLOY_GRACE_S as DEPLOY_GRACE_S  # noqa: F401 — 兼容导出，唯一定义在 health.py
+from .health import ALERT_COOLDOWN_S, deploying, CollectionSample, alert_step, alert_summary, container_step, dur_notice, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step, worker_alerts
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
 from .store import USAGE_KEEP_S
@@ -1389,7 +1390,9 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
                        host_active=host_active, groups=worker_groups, user_groups=user_groups, lan_ok=lan_ok)
     if worker_groups:
         ops_msgs.extend(worker_groups["fleet_ops"])
-    host_msgs += R.check(hosts, hcfg, t, busy=set(FO.busy()))     # 预备续租：到期前自动预备、判断能否续租（正在做平台操作的不预备）
+    for msg in R.check(hosts, hcfg, t, busy=set(FO.busy())):
+        reservation = isinstance(msg, i18n.Notice) and msg.key in ("notify.renew_reserve_wrap", "notify.renew_reserve_fail")
+        (ops_msgs if reservation else host_msgs).append(msg)
     try:
         msgs, wake = B.check(hosts, t)                # 借来的主机：补齐指令、到点提醒、跑完归还；wake 给 labmon wait
     except Exception as x:  # noqa: BLE001
@@ -2443,15 +2446,11 @@ def _worker_notices(hosts: list[dict], cfg: dict, st: dict, t: float, paused: se
             groups.setdefault("fleet_ops", []).append(msg)
 
 
-DEPLOY_GRACE_S = 90
-
-
 def _deploy_grace(e: dict, t: float) -> bool:
-    """只暂缓展示启动后新发生的 SSH 瞬断。保留真实错误、上次连通时刻和连续失败计时。"""
-    started = DP.RUNNING.get("started")
+    """启动后新发生的 SSH 瞬断保留原始错误，不推进失败计数。"""
     hl = e["health"]
-    if not (started and 0 <= t - started < DEPLOY_GRACE_S and hl["state"] == "suspect"
-            and hl.get("last_ok") is not None and hl["since"] >= started and host_transport(e) == "ssh"):
+    if not (deploying(t) and hl["state"] == "suspect" and hl.get("last_ok") is not None
+            and hl["since"] >= DP.RUNNING["started"] and host_transport(e) == "ssh"):
         return False
     err = e["error"]
     return err in ("ssh 失败（退出码 255）", "ssh 超时") or err.startswith(("mux_client_", "Control socket connect(")) or any(
@@ -2479,12 +2478,12 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
     out, evs = [], []
     busy = FO.busy_ops()
     track = groups is not None and LS.primary()
-    paused: set[str] = set()
-    if track:
-        try:
-            paused = maintenance_hosts(draining=True, hosts=hosts)
-        except (ConfigError, OSError, ValueError):
-            paused = set(cfg)  # 维护记录异常交给维护流程报告，暂不推 worker。
+    from . import maint
+    planned = maint.until(t)
+    try:
+        paused = maintenance_hosts(draining=True, hosts=hosts)
+    except (ConfigError, OSError, ValueError):
+        paused = set(cfg)  # 维护记录异常交给维护流程报告。
     cur_op: dict | None = None
     renew_st: dict | None = None
     grace_loaded = False
@@ -2545,7 +2544,9 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
         if eff_days is not None and is_scm_managed:
             e["lease_days"] = eff_days  # 升格机可继承组内周期，任务提醒与下方到期时间同源
         is_priv = is_personal_host(c)
-        quiet = host_quiet_offline(c or e)
+        if step == "down" and (planned or e["id"] in paused):
+            hs["link_muted"] = True
+        quiet = host_quiet_offline(c or e) or planned or e["id"] in paused or hs.get("link_muted")
         had_down = bool(hs.get("down"))
         if e.get("lan_off"):
             pass
@@ -2594,6 +2595,8 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
         else:
             e["health"] = {"state": "down" if hs["down"] else "suspect" if hs["fails"] else "ok", "fails": hs["fails"],
                            "since": hs.get("since") if hs["fails"] else None, "why": hs["down"]}
+        if e.get("error") and e["health"]["state"] == "ok" and deploying(t):
+            e["health"].update(state="suspect", since=t)
         if last_ok_val is not None:
             e["health"]["last_ok"] = last_ok_val
             if _deploy_grace(e, t):
@@ -2628,7 +2631,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
 
 
 TICK_SLOW_MARK = "这一轮用了"                          # worker 单轮慢时写进 worker.log 的那一行的开头（worker.core.Worker.tick，#599）
-HEALTH_KEYS = ("fails", "down", "since", "warned", "started", "miss", "lease_end", "active_projects", "last_ok", "worker")
+HEALTH_KEYS = ("ok_streak", "link_muted", "link_recovered", "fails", "down", "since", "warned", "started", "miss", "lease_end", "active_projects", "last_ok", "worker")
 RELAUNCH_GAP = 600
 
 

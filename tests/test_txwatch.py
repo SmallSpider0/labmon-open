@@ -248,7 +248,7 @@ class WatchTest(MediumTest):
         self.assertEqual(len(self.sent), 4)
 
     def test_tls_handshake_error_dedup_push_retry_and_maint_silence(self):
-        """#863：TLS 握手失败立即报、同状态不刷屏、推送失败下一轮重推、maint_until 静默维护期间告警。"""
+        """#863：TLS 握手连续失败两次才报、同状态不刷屏、推送失败下一轮重推、maint_until 静默维护期间告警。"""
         # 1. maint_until 计划维护期间：临期、过期、握手失败一律静默不推
         end = T0 + 3600
         self.run_tls_at(T0, ok(T0, maint_until=end), {"ok": True, "expired": False, "not_after": T0 + 10 * 3600, "error": None})
@@ -281,6 +281,19 @@ class WatchTest(MediumTest):
         self.assertEqual(len(self.sent), 2)
         self.assertIn("TLS 证书已恢复正常", self.sent[1][1])
         self.assertIsNone(st["tls"]["alerted"])
+
+    def test_tls_flap_and_recovery_cooldown(self):
+        bad = {"ok": False, "error": "timeout"}
+        good = {"ok": True, "not_after": T0 + 5 * 86400}
+        for dt, sample in ((0, bad), (60, good), (120, bad)):
+            self.run_tls_at(T0 + dt, ok(T0 + dt), sample)
+        self.assertFalse(self.sent)
+        for dt, sample in ((180, bad), (240, good), (300, good), (360, bad), (420, bad)):
+            self.run_tls_at(T0 + dt, ok(T0 + dt), sample)
+        self.assertEqual(len(self.sent), 2)
+        t = T0 + 240 + W.TLS_RECOVERY_COOL_S
+        self.run_tls_at(t, ok(t), bad)
+        self.assertEqual(len(self.sent), 3)
 
     def test_tls_target_and_args_validation(self):
         """#863：校验 --tls-target 与 --tls-warn-hours 边界与常见格式。"""

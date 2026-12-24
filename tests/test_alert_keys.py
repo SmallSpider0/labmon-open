@@ -116,8 +116,8 @@ class AlertKeysUnificationTest(MediumTest):
             self.assertTrue(CF.host_quiet_offline(row))
         per_host = {}
         with mock.patch.object(O, "log_events") as events:
-            for dt, state in ((0, "suspect"), (DOWN_S + 1, "down"), (DOWN_S + 2, "ok")):
-                if state == "ok":
+            for dt, state in ((0, "suspect"), (DOWN_S + 1, "down"), (DOWN_S + 2, "down"), (DOWN_S + 3, "ok")):
+                if dt > DOWN_S + 1:
                     entry["error"] = None
                 self.assertEqual(O.health([entry], {"desk": h}, t + dt, per_host=per_host, fleet_ids=set()), [])
                 self.assertEqual(entry["health"]["state"], state)

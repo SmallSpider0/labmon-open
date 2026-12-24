@@ -401,23 +401,24 @@ def _notify_reason(code: str | None, category: str) -> dict:
     """新回执保留旧 code，类别静音另标出关闭的类别。"""
     if code == "muted":
         return {"reason_code": "cat_disabled", "reason_cat": category}
-    return {"reason_code": code if code == "no_push" else None, "reason_cat": None}
+    return {"reason_code": code if code in ("no_push", "dnd", "info_muted") else None, "reason_cat": None}
 
 
 def log_notify(to_user: str, category: str, *, result: str, channel: str | None = None,
                code: str | None = None, reason: str | None = None, error: str | None = None,
                title: str | None = None, text: str = "", project: str | None = None,
-               now: float | None = None) -> None:
+               now: float | None = None, severity: str | None = None, count: int = 1) -> None:
     """系统推送与测试推送统一轻量审计入库（唯一实现，#812，30 天保留）：
     强校验 category 合法性，绝不接受或落盘任何推送密钥、加密密码或访问令牌。"""
     _emit_notify_event(to_user, category, result=result, channel=channel, code=code, reason=reason,
-                       error=error, title=title, text=text, project=project, now=now)
+                       error=error, title=title, text=text, project=project, now=now, severity=severity, count=count)
 
 
 def _emit_notify_event(to_user: str, category: str, *, result: str, channel: str | None,
                        code: str | None, reason: str | None, error: str | None,
                        title: str | None, text: str, project: str | None,
-                       now: float | None, by_user: str | None = None) -> None:
+                       now: float | None, by_user: str | None = None,
+                       severity: str | None = None, count: int = 1) -> None:
     from . import push as P  # 延迟导入：tools/issue_watch.py 在 Python 3.8 下顶层导入 records，push 依赖 3.11+ tomllib
     cat = P.require_cat(category, allow_extra=True)
     if result not in NOTIFY_RESULTS:
@@ -448,6 +449,8 @@ def _emit_notify_event(to_user: str, category: str, *, result: str, channel: str
         "kind": "session_notify" if by_user is not None else "notify",
         "nid": uuid.uuid4().hex[:12],
         "category": cat,
+        "severity": P.severity(P.DEFAULT_SEVERITY if severity is None else severity),
+        **({"count": count} if count > 1 else {}),
         "by_user": by_user,
         **({"by": by_user} if by_user is not None else {}),
         **_notify_reason(code, cat),

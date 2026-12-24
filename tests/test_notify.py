@@ -114,7 +114,7 @@ class LocalizedNotifyTest(NotifyBase, MediumTest):
         self.one = self.enterContext(mock.patch.object(P, "one"))
         self.audit = self.enterContext(mock.patch.object(S, "_audit_notify"))
         for name in self.accounts:
-            self.write('push = "ntfy"\n[ntfy]\ntopic = "shared"\n', user=name)
+            self.write('push = "ntfy"\ninclude_info = true\n[ntfy]\ntopic = "shared"\n', user=name)
 
     def assert_buckets(self, msg, cat, english):
         from labmon import i18n
@@ -1093,6 +1093,15 @@ class SessionNotifyAPITest(_SessionFixture, MediumTest):
         self.assertEqual(r2["to"], "amy")
         self.assertEqual([json.loads(req.data)["topic"] for req, _ in self.reqs], ["amy-topic"])
 
+    def test_session_dnd_precedes_holiday_and_quota(self):
+        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "demo"}, "session": self.always_sess,
+                                "dnd_enabled": True})
+        now = _cn_ts(2026, 10, 1, 1)
+        r = S.send_session_push(self._ident("amy"), "proj-amy", "确认", now=now)
+        self.assertEqual((r["code"], r["suppressed"], self.reqs), ("dnd", True, []))
+        self.assertEqual(self.RC.records(cat="notify")[0]["reason_code"], "dnd")
+        self.assertEqual(S.push_view("amy", now=now)["session_quota"]["used"], 0)
+
     def test_suppression_does_not_consume_quota_and_writes_isolated_audit(self):
         S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-secret-topic"},
                                 "session": {"projects": ["proj-amy"], "tz": "Asia/Shanghai", "cn_holidays": True,
@@ -1372,6 +1381,8 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
                 self.assertEqual(u_down, {})
             # 恢复连接
             g_up, u_up = {}, {}
+            F.tick(t0 + 350, lambda s: (KA_PROBE, None), cfg, force=sid, groups=g_up, per_user=u_up)
+            self.assertFalse(g_up.get("host_lease") or u_up)
             F.tick(t0 + 400, lambda s: (KA_PROBE, None), cfg, force=sid, groups=g_up, per_user=u_up)
             self.assertEqual(len(g_up.get("host_lease") or []), 1)
             if want_user:
@@ -1423,6 +1434,18 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         self.assertIn(("boss2-topic", "保活守护失败测试"), sent)
         self.assertNotIn(("boss1-topic", "保活守护失败测试"), sent)
         self.assertIn(("amy-topic", "未入池租期测试"), sent)
+
+    def test_reservation_category(self):
+        from labmon import i18n, overview as O
+        groups = {}
+        ready = "可以续租"
+        reserve = [i18n.notice("renew_reserve_wrap", label="A", msg="已预备", tail=""),
+                   i18n.notice("renew_reserve_fail", label="B", reason="超时")]
+        with mock.patch.object(O.R, "check", return_value=[*reserve, ready]):
+            O._notices([], {}, 1800000000, groups=groups)
+        self.assertEqual(groups["host_lease"], [ready])
+        for msg in reserve:
+            self.assertIn(msg, groups["fleet_ops"])
 
     def test_shared_disk_personal_over_and_burst_alerts(self):
         from labmon import disk as DK
@@ -1610,6 +1633,26 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         self.assertIs(SV.notify, S.notify)
         self.enterContext(mock.patch.dict(DP.RUNNING, started=1000))
         return project, sf, alert
+
+    def test_session_first_until_grace_or_disconnect(self):
+        from labmon import collect as C, waits as WT
+        project, _, _ = self._owner_alert()
+        alerts = [C.alert(k + ":h", "both", k) for k in ("gpu_idle", "throttle", "colab_budget")]
+        alerts.append(C.host_cut_alert({"host": "h", "id": "q"}, "A", 1, "截止",
+                                       {"borrow": {"late": True, "late_do": "换机", "late_say": "等待换机"}}, {}))
+        with mock.patch.object(WT, "is_active", return_value=True) as active:
+            self.assertEqual(project.push_owner(alerts, 2000), [])
+            self.assertEqual(project.push_owner(alerts, 2000 + WT.WAIT_ALERT_GRACE_S - 1), [])
+            self.assertTrue(all(a["to"] == "both" for a in alerts))
+            self.assertEqual(len(project.push_owner(alerts, 2000 + WT.WAIT_ALERT_GRACE_S)), 4)
+            self.assertEqual(project.push_owner(alerts, 2300), [])
+            other = [C.alert("throttle:new", "both", "限速")]
+            self.assertEqual(project.push_owner(other, 2301), [])
+            active.return_value = False
+            self.assertEqual(project.push_owner(other, 2302), ["限速"])
+            self.assertEqual(project.push_owner(other, 2303), [])
+        S._pending.join()
+        self.assertEqual(len(self.reqs), 2)
 
     def _check_handled_alert(self, code, result="suppressed", *, lease=False):
         from labmon import records as RC, serve as SV
@@ -1947,6 +1990,84 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
         for bad in (None, "", "wild_cat"):
             with self.assertRaises(ValueError):
                 P.enabled(conf, bad)  # type: ignore[arg-type]
+
+    def test_reboot_risk_alone_bypasses_dnd(self):
+        from labmon import hostcheck as hc
+        S.set_user_push("boss", {"push": "ntfy", "ntfy": {"topic": "demo"}, "dnd_enabled": True})
+        now = _cn_ts(2026, 3, 2, 2)
+        st = {"win_sample_at": now, "win": {"pause_until": now - 1, "reboot_wu": True, "reboot_cbs": False}}
+        warn = hc.judge(st, now)
+        with mock.patch.object(hc, "daytime", return_value=False):
+            self.assertEqual(hc.due(st, warn, now), [warn["reboot_risk"]])
+        with mock.patch.object(hc, "daytime", return_value=True), mock.patch.object(P, "_timestamp", return_value=now):
+            hc._push_checks(hc.due({}, warn, now))
+            S._pending.join()
+        self.assertEqual(len(self.reqs), 1)
+        rows = self.RC.records(cat="notify")
+        self.assertCountEqual([(r["severity"], r["code"]) for r in rows], [("urgent", "ok"), ("warn", "dnd")])
+
+    def test_push_handler_keeps_partial_preferences(self):
+        handler = mock.Mock()
+        who = self._ident("amy")
+        for form in ({"push": "ntfy", "ntfy": {"topic": "test-private-topic"}},
+                     {"dnd_enabled": True, "include_info": True, "dnd_end": "09:00"},
+                     {"push": "ntfy", "keep_credentials": True, "mute": []}):
+            self.SV.Handler._api_push(handler, "", form, who)
+            status, response = handler._json.call_args.args
+            self.assertEqual(status, 200)
+            self.assertNotIn("test-private-topic", json.dumps(response))
+        view = response["push"]
+        self.assertTrue(view["include_info"] and view["dnd_enabled"])
+        self.assertIsInstance(view["dnd_active"], bool)
+        self.assertEqual((view["dnd_start"], view["dnd_end"]), ("23:00", "09:00"))
+
+    def test_preferences_legacy_partial_and_boundaries(self):
+        form = {"push": "ntfy", "ntfy": {"topic": "demo"}}
+        S.set_user_push("amy", form)
+        self.assertFalse(S.push_view("amy")["include_info"])
+        S.set_user_push("amy", {"dnd_enabled": True, "include_info": True, "dnd_start": "22:30"})
+        S.set_user_push("amy", {"mute": []})
+        S.set_user_push("amy", form)
+        for hour, minute, expected in ((22, 29, False), (22, 30, True), (0, 0, True), (7, 59, True), (8, 0, False)):
+            view = S.push_view("amy", now=_cn_ts(2026, 1, 1, hour, minute))
+            self.assertEqual(view["dnd_active"], expected)
+            self.assertTrue(view["include_info"])
+        for bad in ({"dnd_enabled": 1}, {"include_info": "true"}, {"dnd_start": "08:00"}, {"dnd_end": "25:10"}):
+            with self.assertRaises(ConfigError):
+                S.set_user_push("amy", bad)
+        self.assertEqual(S.user_push("amy")["dnd_start"], "22:30")
+
+    def test_severity_batch_and_receipt(self):
+        from labmon import health, i18n
+        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "demo"}})
+        def send(*msgs, severity="warn"):
+            S.notify(list(msgs), to=["amy"], cat="host_lease", severity=severity)
+            S._pending.join()
+            return self.RC.records(cat="notify")[0]
+        with self.assertRaises(ValueError):
+            send("标题", severity="bad")
+        self.assertEqual(send("例行", severity="info")["reason_code"], "info_muted")
+        S.set_user_push("amy", {"include_info": True, "dnd_enabled": True})
+        with mock.patch.object(P, "_timestamp", return_value=_cn_ts(2026, 3, 2, 2)):
+            self.assertEqual(send("例行", severity="info")["reason_code"], "dnd")
+            self.assertEqual(send("检查")["reason_code"], "dnd")
+            self.assertFalse(self.reqs)
+            row = send(i18n.notice("hm_done", severity="info"), health.down_notice("h", 100, "连接失败"), "检查")
+            self.assertEqual((row["severity"], row["count"], row["result"]), ("urgent", 3, "sent"))
+            S.user_push_test("amy")
+        self.assertEqual(len(self.reqs), 2)
+        S.set_user_push("amy", {"dnd_enabled": False})
+        self.assertEqual(send("例行", severity="info")["result"], "sent")
+        self.RC.log_notify("amy", "host_lease", result="suppressed", channel="ntfy", code="muted",
+                           reason="隐藏原因", title="隐藏标题", text="隐藏内容", error="隐藏错误")
+        project = self.U.event_view(self._ident("amy"))
+        muted = project(self.RC.records(cat="notify")[0])
+        self.assertEqual((muted["reason_code"], muted["reason_cat"]), ("cat_disabled", "host_lease"))
+        self.assertNotIn("隐藏", str(muted))
+        safe = project(row)
+        self.assertEqual(set(safe), {"kind", "to", "t", "msg", "category", "result", "channel", "severity", "count"})
+        self.assertEqual((safe["category"], safe["result"], safe["count"]), ("host_lease", "sent", 3))
+        self.assertNotIn("连接失败", str(safe))
 
     def test_maintenance_audience_and_mute(self):
         from labmon import hostmaint as hm, i18n

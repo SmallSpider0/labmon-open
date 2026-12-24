@@ -328,7 +328,7 @@ def judge(st: dict, t: float) -> dict[str, str]:
         security = i18n.notice("hc_security", count=ns) if ns else ""
         out["updates"] = i18n.notice("hc_updates", host=who, count=len(u["list"]), security=security, elapsed=_elapsed(max(a for _, a in hot)))
     if risk(st, t)["reboot_risk"]:
-        out["reboot_risk"] = i18n.notice("hc_risk")
+        out["reboot_risk"] = i18n.notice("hc_risk", severity="urgent")
     elif "reboot" in s and t - s["reboot"] > LIM["reboot_s"]:
         out["reboot"] = i18n.notice("hc_reboot", host=who, elapsed=_elapsed(t - s['reboot']))
     if w.get("boot") and t - w["boot"] > LIM["uptime_d"] * 86400:
@@ -386,7 +386,7 @@ def due(st: dict, warn: dict[str, str], t: float, maint_until: float | None = No
     out = []
     for k, m in warn.items():
         if k in ("reboot_risk", "pause_expired"):
-            if k not in sent:
+            if k not in sent and (k == "reboot_risk" or daytime(t)):
                 sent[k] = day
                 out.append(m)
         elif daytime(t) and k not in NO_PUSH and sent.get(k) != day:
@@ -422,12 +422,23 @@ def tick(t: float | None = None, maint_until: float | None = None, push: bool = 
     return msgs
 
 
+def _push_checks(msgs: list[str]) -> None:
+    # 紧急重启风险单独投递，避免把普通体检项一起带过免打扰。
+    normal: list[str] = []
+    urgent: list[str] = []
+    for msg in msgs:
+        (urgent if isinstance(msg, i18n.Notice) and msg.severity == "urgent" else normal).append(msg)
+    for batch in (urgent, normal):
+        if batch:
+            notify(batch, cat="service")
+
+
 def loop() -> None:
     """labmon serve 里的体检线程（serve 只在 enabled 时起它）。"""
     while True:
         try:
             msgs = tick(maint_until=MT.until(), push=LS.primary())   # 备用（#163）只记状态：主那台推，两台都推就重了
-            notify(msgs, cat="service")
+            _push_checks(msgs)
             for m in msgs:
                 log("体检：" + m)
         except Exception:  # noqa: BLE001 — 体检出错不影响看板

@@ -514,7 +514,7 @@ def _announce(host: dict, h: dict, new: dict, msg: i18n.Notice, t: float, snap: 
         lease.need("维护通知")
         to = sorted({name.lower(): name for name in names}.values())
         admin_names = {name.lower() for name in admins}
-        messages = [i18n.notice("hm_result", host=hid, message=msg)]
+        messages = [i18n.notice("hm_result", severity="urgent" if urgent else "info", host=hid, message=msg)]
         if members := [name for name in to if name.lower() not in admin_names]:
             service.notify(messages, cat="host_lease", to=members)
         operators = [name for name in to if name.lower() in admin_names]

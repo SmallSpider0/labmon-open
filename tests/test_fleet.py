@@ -360,6 +360,18 @@ class TickTest(SmallTest):
         r = self.out[s["id"]]
         return (r, None) if r else (None, "Connection refused")
 
+    def test_maintenance_suppresses_link_pair(self):
+        from labmon import maint
+        c = cfg()
+        self.out["a"] = None
+        with unittest.mock.patch.object(maint, "until", return_value=T0 + 300):
+            for dt in (0, 200):
+                self.assertFalse(F.tick(T0 + dt, self.fetch, c, force="a"))
+        self.out["a"] = KA
+        for dt in (400, 500):
+            self.assertFalse(F.tick(T0 + dt, self.fetch, c, force="a"))
+        self.assertEqual({r["kind"] for r in records() if r["kind"].startswith("fleet_")}, {"fleet_down", "fleet_up"})
+
     def test_round_robin_down_up(self):
         c = cfg()
         self.assertEqual(F.tick(T0, self.fetch, c), [])
@@ -379,13 +391,15 @@ class TickTest(SmallTest):
         self.out["a"] = KA
         msgs = F.tick(T0 + 1400, self.fetch, c)
         self.assertEqual(self.calls[-1], "a")
+        self.assertEqual(msgs, [])
+        msgs = F.tick(T0 + 2000, self.fetch, c, force="a")
         self.assertTrue(msgs and "恢复" in msgs[0])
         kinds = [e["kind"] for e in records()][::-1]
         self.assertEqual(kinds[-2:], ["fleet_down", "fleet_up"])
         self.assertEqual(records(who="AA")[0]["kind"], "fleet_up")             # 带上当时的使用人
         self.assertNotIn("fleet_unknown", kinds)
         rows = [json.loads(l) for l in (F.state_dir() / "series" / "a.jsonl").read_text().splitlines()]
-        self.assertEqual([r["st"] for r in rows], ["keepalive", "down", "keepalive"])   # 第一次连不上不记
+        self.assertEqual([r["st"] for r in rows], ["keepalive", "down", "keepalive", "keepalive"])   # 第一次连不上不记
 
     def test_off_same_hour_reopen_one_row(self):
         """#632：关机删了登记、同一小时又按原地址开回来（同一个 id）：这一小时的累计接着用，只出一行，人员统计这一小时算 1 小时。"""

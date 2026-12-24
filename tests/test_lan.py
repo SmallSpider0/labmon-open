@@ -93,12 +93,13 @@ class DeployGraceTest(_LanFixture, MediumTest):
         self.assertTrue(self.sample(1)["health"]["deploy_grace"])
         hl = self.sample(O.DEPLOY_GRACE_S)["health"]
         self.assertNotIn("deploy_grace", hl)
-        self.assertEqual((hl["state"], hl["fails"], hl["since"]), ("suspect", 2, T0 + 1))
-        O.DP.RUNNING["started"] = T0 + DOWN_S
-        for dt in (DOWN_S + 1, DOWN_S + 2):
+        self.assertEqual((hl["state"], hl["fails"], hl["since"]), ("suspect", 1, T0 + O.DEPLOY_GRACE_S))
+        self.sample(O.DEPLOY_GRACE_S + DOWN_S)
+        O.DP.RUNNING["started"] = T0 + DOWN_S + O.DEPLOY_GRACE_S
+        for dt in (DOWN_S + O.DEPLOY_GRACE_S + 1, DOWN_S + O.DEPLOY_GRACE_S + 2):
             hl = self.sample(dt)["health"]
             self.assertNotIn("deploy_grace", hl)
-            self.assertEqual((hl["state"], hl["since"]), ("down", T0 + 1))
+            self.assertEqual((hl["state"], hl["since"]), ("down", T0 + O.DEPLOY_GRACE_S))
         self.assertEqual([r["kind"] for r in records()], ["host_down"])
 
     def test_unknown_and_auth_failure_visible(self):

@@ -200,6 +200,7 @@ def text(v: LeaseView | None = None, *, lang: str = "zh-CN") -> str:
     from .service import standby_notice
     if v.get("bad"):
         msg = standby_notice("standby_bad", home=v["home"], reason=v["bad"])
+        msg.severity = "urgent"
     elif v.get("holder"):
         if TYPE_CHECKING:
             # 租约有效且有持有人时，view 同时给出续约和接管时刻。

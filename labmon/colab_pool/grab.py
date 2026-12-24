@@ -353,7 +353,7 @@ def _apply_grab_failure(
         reply.grab["error_streak"] = int(reply.grab.get("error_streak") or 0) + 1
         reply.out.update(action="tripped" if tripped else "error_retry", err_count=err_cnt, tripped=tripped)
         if tripped:
-            msg = notice("grab", pool=reply.pid, count=err_cnt, reason=detail or err_kind or notice("unknown"))
+            msg = notice("grab", severity="urgent", pool=reply.pid, count=err_cnt, reason=detail or err_kind or notice("unknown"))
             reply.events.append({"kind": "grab", "host": reply.pid, "who": reply.owner, "msg": msg})
             notify_msg = (reply.owner, msg)
     return notify_msg

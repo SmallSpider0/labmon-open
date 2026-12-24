@@ -657,7 +657,7 @@ class _RenewRound:
                     rmsg = reserve(hid, end, auto=True, ovr=self.ovr, drain_s=self.margin_s)
                 else:
                     rmsg = self.reserve_fn(hid, end, auto=True)
-                self.out.append(i18n.notice("renew_reserve_wrap", label=e["label"], msg=rmsg,
+                self.out.append(i18n.notice("renew_reserve_wrap", severity="info", label=e["label"], msg=rmsg,
                                             tail=i18n.notice("renew_reserve_tail", note=lt) if lt else ""))
                 st["res"][hid] = state()["res"].get(hid)      # reserve 自己写了文件：取它写的
             except P.PlatformError as x:

@@ -76,7 +76,7 @@ from pathlib import Path
 from . import lan as L
 from . import lease as LS
 from .config import GIB, LEGACY_POOL_KEYS, POOL, ConfigError, _read_toml, all_hosts, check_fleet_manage, check_legacy_pool, fmt_time, guest_host, host_defaults, hosts_file, is_pool_id, is_promoted_fleet, is_shared_host, member_manage_state, parse_time, set_fleet_keys  # noqa: F401
-from .health import down_notice, lease_notice, up_notice, container_step, lease_due, link_step
+from .health import down_notice, lease_notice, lease_severity, up_notice, container_step, lease_due, link_step
 from .health import lease_end as _lease_end
 from .records import log_events
 from .state import append_row, load_json, load_json_strict, save_json, snapshot, state_dir as _state_dir
@@ -1288,6 +1288,13 @@ def _brief_work(a: dict, but_ours: bool = False) -> str:
     return "、".join(f"{x['label']}" for x in w[:2]) + (f" 等 {len(w)} 组" if len(w) > 2 else "")
 
 
+def _link_silenced(s: dict, t: float) -> bool:
+    from . import maint
+    from .config import fleet_host_id, maintenance_hosts
+    paused = maintenance_hosts(draining=True)
+    return bool(maint.until(t) or s["id"] in paused or (paused and fleet_host_id(s) in paused))
+
+
 def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: float, *, suppress_up: bool = False) -> list[str]:
     """一次探测的结果：更新这台的状态、写曲线与小时累计、记事件。返回要弹通知的消息（只有掉线与恢复；suppress_up 时仅记 fleet_up 事件、不返恢复推送）。"""
     from . import fleetops as FO
@@ -1320,21 +1327,25 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
                 st["down"] = why
                 msg = down_notice(label, st["since"], why)
                 _event("fleet_down", s["id"], msg, t, s["holder"])
-                if not FO.host_fault(s["id"]):
+                if _link_silenced(s, t):
+                    st["link_muted"] = True
+                if not st.get("link_muted") and not FO.host_fault(s["id"]):
                     out.append(msg)
     else:
         FO.clear_host_fault(s["id"])
-        if link_step(cast("LinkState", st), True, t) == "up":
+        if link_step(cast("LinkState", st), True, t, prior_ok=suppress_up) == "up":
             msg = up_notice(label, t - st["since"])
             _event("fleet_up", s["id"], msg, t, s["holder"])
-            if not suppress_up:
+            if not suppress_up and not st.get("link_muted") and not _link_silenced(s, t):
                 out.append(msg)
         if a["started"] and st.get("started") != a["started"]:
             st.pop("guard_repair_at", None)
         ev = container_step(cast("LinkState", st), a["started"], label)
         if ev:
             log_events([{"host": s["id"], "who": s["holder"], **ev}], t)
-        st.update(error=None, since=None)
+        st["error"] = None
+        if not st.get("down"):
+            st["since"] = None
         seen = st.setdefault("seen", [])
         for w in a["work"]:
             if w["kind"] == "unknown" and w["label"] not in seen:     # 未识别的只记事件，不弹通知
@@ -1937,7 +1948,7 @@ def lease_notices(cfg: dict, sts: dict, t: float, per_user: dict[str, list[str]]
             i18n.notice("fleet_lease_item", holder=srv[i]["holder"], hours=f"{(ends[i][1] - t) / 3600:.0f}", at=fmt_time(ends[i][1]))
             for i in grp
         ]
-        msg = i18n.notice("fleet_lease_due", items=i18n.notice_parts(items, separator="list_parts"))
+        msg = i18n.notice("fleet_lease_due", severity=lease_severity(ends[grp[0]][1], t), items=i18n.notice_parts(items, separator="list_parts"))
         for i in grp:
             _event("lease", srv[i]["id"], msg, t, srv[i]["holder"])
             if per_user is not None:
@@ -1966,7 +1977,7 @@ def tick(t: float | None = None, fetch_fn: _Fetch | None = None, cfg: dict | Non
     再看租期提醒。返回要弹的通知（保持 list[str] 兼容）；groups / per_user 给了时同步按类别（host_lease / fleet_ops）与持有人定向拆分（#489）。
     force：立即探这一台（页面上点的）。busy：正在做平台操作的服务器（fleetops.busy()，调用方给）：不探（停机那几分钟不算掉线），
     守护也不动它。fetch_fn、ssh_fn：测试替换用（只换了 fetch_fn 时不动手）。
-    suppress_up：仅抑制当前被探主机的「恢复连接」推送（仍记 fleet_up 事件并清 down 状态），绝不影响其他主机的租期提醒或保活守护异常推送（#808）。
+    suppress_up：仅用于保活步骤已确认 SSH 连通后的复探，成功时抑制当前被探主机的「恢复连接」推送（仍记 fleet_up 事件并清 down 状态），绝不影响其他主机的租期提醒或保活守护异常推送（#808）。
     这台看板服务是备用（服务租约，#163）时什么都不做：看板线程、命令行 labmon fleet probe、平台操作后的探测都经这里。"""
     if not LS.primary():
         return []

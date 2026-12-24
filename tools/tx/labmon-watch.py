@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """TX 上的看门狗（#165、#863）：经隧道探 dashboard-host 看板服务的 /healthz，异常持续 15 分钟推到手机，恢复再推一条；
-可选同时对公网 HTTPS / 本机 443 发起只读 TLS 握手，检查服务端证书 notAfter 剩余有效期（临期提前预警并去重，已过期或握手失败立即报警，恢复再推一条）。
+可选同时对公网 HTTPS / 本机 443 发起只读 TLS 握手，检查服务端证书 notAfter 剩余有效期（临期提前预警并去重，过期立即报警，握手连续失败两次报警，恢复再推一条）。
 
 由 systemd 定时器每 5 分钟跑一次（labmon-watch.timer → labmon-watch.service，装法见 docs/deploy.md「TX」）：
 
@@ -11,7 +11,7 @@
   恢复时推一条：断了多久。异常中途换了种类不重推。
 - 可选 TLS 证书巡检（--tls-target）：纯标准库 ssl + socket 只读握手，不触碰证书私钥或 ACME 签发；
   剩余有效期不超过 --tls-warn-hours（缺省 36 小时，兼容 6 天短周期证书）时推临期提醒（同证书 12 小时内防刷屏去重），
-  已过期或握手/校验失败立即推紧急告警（同状态不重复刷屏），证书续期并 reload 恢复后推恢复通知；同样尊重 maint_until。
+  过期立即推，握手或校验连续失败两次推紧急告警（同状态不重复刷屏），证书续期并 reload 恢复后推恢复通知；同样尊重 maint_until。
 - 计划维护（labmon server maint）：记住最后一次探到的 maint_until（维护时服务多半连不上），这之前不推；
   维护结束后还异常的，从维护结束起再算 AFTER_S（TLS 异常/临期则在维护结束后按规则推）。
 - 推送：import 同目录下拷来的 push.py（仓库里是 labmon/push.py，与看板服务同一份），读 notify.toml（与 dashboard-host 上那份同一种写法；
@@ -44,6 +44,7 @@ TLS_WARN_S = TLS_WARN_HOURS * 3600
 TLS_WARN_REPEAT_S = 12 * 3600      # 同一张临期证书防刷屏去重间隔（12 小时）
 KEYS = {"ok", "primary", "last_collect", "maint_until"}
 WHAT = {"down": "连不上", "standby": "不是主（服务租约在别处）", "stale": "采集停了"}
+TLS_RECOVERY_COOL_S = 1800
 TLS_WHAT = {"expiring": "证书临期", "expired": "证书已过期", "error": "握手/校验失败"}
 
 
@@ -204,11 +205,12 @@ def step_tls(
     """TLS 证书巡检一轮状态机（纯函数，#863）：
     - 正常（剩余 > warn_s）：曾推过告警则发恢复通知，成功 commit_tls 后清状态；
     - 临期（0 < 剩余 <= warn_s）：不在 maint_until 内时推临期提醒，同证书在 repeat_s（默认 12h）内防刷屏去重；
-    - 已过期或握手/校验失败：不在 maint_until 内时立即推紧急告警（从临期升级立即补推，同类持续异常不刷屏）。"""
+    - 过期立即推，握手或校验连续失败两次才推，恢复后半小时内合并网络抖动（从临期升级立即补推，同类持续异常不刷屏）。"""
     st = dict(st)
     maint = st.get("maint") or 0
     tst = dict(st.get("tls") or {})
     kind, na, detail = judge_tls(res, now, warn_s)
+    tst["errors"] = tst.get("errors", 0) + 1 if kind == "error" else 0
     tst["kind"] = kind
     tst["not_after"] = na
     tst["detail"] = detail
@@ -220,13 +222,17 @@ def step_tls(
     if kind is None:
         if tst.get("alerted"):
             tst["pending"] = "ok"
+            tst["pending_at"] = now
             exp_s = time.strftime("%m-%d %H:%M", time.localtime(na)) if na else "未知"
             rem_s = _dur(na - now) if na else "未知"
             return {**st, "tls": tst}, f"TLS 证书已恢复正常：有效期至 {exp_s}（剩余约 {rem_s}）"
         clean = {"kind": None, "not_after": na, "detail": None, "alerted": None, "alert_at": None, "alert_na": None, "alert_kind": None, "pending": None}
+        if "recovered" in tst:
+            clean["recovered"] = tst["recovered"]
         return {**st, "tls": clean}, None
 
-    if now < maint:
+    if now < maint or (kind == "error" and (tst["errors"] < 2 or
+                                           ("recovered" in tst and now - tst["recovered"] < TLS_RECOVERY_COOL_S))):
         return {**st, "tls": tst}, None
 
     if kind == "expiring":
@@ -261,6 +267,7 @@ def commit_tls(st: dict) -> dict:
     tst = dict(st.get("tls") or {})
     pend = tst.get("pending")
     if pend == "ok":
+        tst["recovered"] = tst["pending_at"]
         tst.update(alerted=None, alert_at=None, alert_na=None, alert_kind=None, pending=None)
         tst.pop("pending_at", None)
         tst.pop("pending_na", None)

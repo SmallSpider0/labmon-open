@@ -1127,7 +1127,7 @@ def _hosts(
         if hcaps.link == "push":
             if h["id"] in cleared_set:
                 p, err = None, "主机已重置，忽略本轮旧探针"
-            hd, rec, online = _push_host_sample(h, hcaps, p, err, busy, alerts, raw_by_host, t)
+            hd, rec, online = _push_host_sample(h, hcaps, p, err, busy, alerts, raw_by_host, t, hstate.setdefault(h["id"], {}))
             if online:
                 if new_rows is not None and _should_persist_hist(
                     hist, rec, cfg["interval"],
@@ -1219,7 +1219,7 @@ def _hosts(
         rec = {"t": t, "host": h["id"], "ok": hd["ok"]}
         if p:
             _probe_resources(h, p, hd, rec, w_hosts, busy, hist, t, project=None if owner_admin else cfg["id"])
-            _probe_mounts(h, hcaps, p, hd, rec, alerts)
+            _probe_mounts(h, hcaps, p, hd, rec, alerts, hs)
             # 自定义检查
             ck = {c["id"]: c for c in p.get("checks") or []}
             hd["checks"] = [{"id": c["id"], "label": c["label"], **{k: ck.get(c["id"], {}).get(k) for k in
@@ -1241,7 +1241,7 @@ def _hosts(
 
 
 def _push_host_sample(h: dict, hcaps: HostCaps, p: dict | None, err: str | None, busy: dict, alerts: list[dict],
-                      raw_by_host: dict, t: float) -> tuple[dict, dict, bool]:
+                      raw_by_host: dict, t: float, hs: dict | None = None) -> tuple[dict, dict, bool]:
     # 推模式临时主机（#213、#366）：数据来自服务端状态文件，不走 SSH/link_step，掉线与云盘统一归并到 host_down / disk_low（#715）
     online = bool(p and p.get("online"))
     released = (not online) and bool(p and p.get("released"))
@@ -1304,7 +1304,7 @@ def _push_host_sample(h: dict, hcaps: HostCaps, p: dict | None, err: str | None,
             hd["mounts"].append(md)
             if online:
                 rec.setdefault("disk", {})[md["path"]] = round(av_gb, 2)
-                if kind == "cloud" and av_gb < EP.CLOUD_LOW_GB:
+                if kind == "cloud" and _mount_low(hs, md):
                     alerts.append(disk_low_alert(hcaps, h["id"], h["label"], md["path"], md["label"], av_gb, min_gb=EP.CLOUD_LOW_GB))
         hd["checks"] = []
     return hd, rec, online
@@ -1414,7 +1414,25 @@ def _probe_resources(h: dict, p: dict, hd: dict, rec: dict, w_hosts: dict, busy:
     hd["cpu_pct"] = rec.get("cpu_pct")
 
 
-def _probe_mounts(h: dict, hcaps: HostCaps, p: dict, hd: dict, rec: dict, alerts: list[dict]) -> None:
+def _mount_low(hs: dict | None, md: dict, max_pct: float | None = None) -> bool:
+    lows = hs.setdefault("disk_low", {}) if hs is not None else {}
+    path = md["path"]
+    limit = md.get("min_gb")
+    active = path in lows
+    # 文件系统可能有保留块，可用空间与实际占用率分别按探针原值判断。
+    low = limit is not None and md["avail_gb"] < DK.low_limit(limit, active)
+    if max_pct is not None and md["used_pct"] is not None:
+        total = md["total_gb"]
+        margin = DK.low_limit(total * (100 - max_pct) / 100, active)
+        low |= md["used_pct"] > 100 - margin * 100 / total
+    if low:
+        lows[path] = True
+        return True
+    lows.pop(path, None)
+    return False
+
+
+def _probe_mounts(h: dict, hcaps: HostCaps, p: dict, hd: dict, rec: dict, alerts: list[dict], hs: dict | None = None) -> None:
     """汇总探针挂载点和临时主机补报的存储，记录可用空间并检查余量。"""
     hd["mounts"] = []
     for m in h["mounts"]:
@@ -1426,8 +1444,7 @@ def _probe_mounts(h: dict, hcaps: HostCaps, p: dict, hd: dict, rec: dict, alerts
         hd["mounts"].append(md)
         if hd["ok"]:
             rec.setdefault("disk", {})[m["path"]] = round(md["avail_gb"], 2)
-        if hd["ok"] and ((m.get("min_gb") is not None and md["avail_gb"] < m["min_gb"]) or
-                         (m.get("max_used_pct") is not None and (md["used_pct"] or 0) > m["max_used_pct"])):
+        if hd["ok"] and _mount_low(hs, md, m.get("max_used_pct")):
             alerts.append(disk_low_alert(hcaps, h["id"], h["label"], m["path"], m["label"], md["avail_gb"], min_gb=m.get("min_gb")))
     if hcaps.source == "ephemeral":
         seen_mp = {m["path"] for m in hd["mounts"]}
@@ -1447,7 +1464,7 @@ def _probe_mounts(h: dict, hcaps: HostCaps, p: dict, hd: dict, rec: dict, alerts
             hd["mounts"].append(md)
             if hd["ok"]:
                 rec.setdefault("disk", {})[sp] = round(av_gb, 2)
-                if skind == "cloud" and av_gb < EP.CLOUD_LOW_GB:
+                if skind == "cloud" and _mount_low(hs, md):
                     alerts.append(disk_low_alert(hcaps, h["id"], h["label"], sp, md["label"], av_gb, min_gb=EP.CLOUD_LOW_GB))
 
 
@@ -4495,6 +4512,12 @@ def disk_low_alert(caps: HostCaps, hid: str, label: str, path: str, mount_label:
         "（是谁占的：本地盘看工作台主机页“本地盘”一行，共享盘看组内服务器页「共享盘」；不跑 du、find）",
         low,
     )
+
+
+def session_first(item: dict) -> bool:
+    """会话可先处理的双端告警，保持原受众及唤醒键。"""
+    return (item.get("to") == "both" and not item.get("wait_escalated")
+            and item["key"].startswith(("gpu_idle:", "throttle:", "host_cut:", "colab_budget:")))
 
 
 def alert(key: str, to: str, msg: str, page: str | None = None) -> dict:
