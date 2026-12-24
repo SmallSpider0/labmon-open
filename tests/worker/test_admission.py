@@ -17,7 +17,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 
 from fixtures import WORKER, running_job, usage_row, worker_module  # noqa: E402
 from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
-from helpers import WorkerBase, UnitBase, wait_until  # noqa: E402
+from helpers import WorkerBase, UnitBase, wait_job_done  # noqa: E402
 from tests.scenario import _fake_launch_for  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
@@ -2069,7 +2069,7 @@ class AdmissionProcessTest(UnitBase, LargeTest):
     def test_cpu_shrunk_admits_but_labmon_cpus_kept(self):
         # #91：清单写 cpus=4、同 tag 近 3 次峰值只有 1 核出头：排队的按 1 核记账（配额 5、别的任务记着 3 核时照样放得下），
         # 开跑导出的 LABMON_CPUS 仍是 4（线程数不因记账收小而变）；判给多给少、超核也按给的 4 核
-        q, = self.hosts.queues({"c": ["a_s9|echo $LABMON_CPUS > a.out   # gpus=0 cpus=4 tag=sm"]}, "p")
+        q, = self.hosts.queues({"c": ['a_s9|echo "${LABMON_CPUS:?未导出核数}" > a.out   # gpus=0 cpus=4 tag=sm']}, "p")
         for d in (q["state"], q["logs"]):
             os.makedirs(d)
         self.w.info = {"mem": {"limit": 100.0, "used": 5.0, "anon": 5.0}, "cpu_quota": 5.0}
@@ -2080,18 +2080,21 @@ class AdmissionProcessTest(UnitBase, LargeTest):
         r = self.w.prep(self.m.new_req("queue", "c", "p", q=q, root=q["root"], queue=q["jobs"], **dict(self.m.hints(cmd), name=name, cmd=cmd.strip())),
                         time.time(), {})
         self.assertEqual((r["est"]["cpus"], r["est"]["cpus_set"]), (1, 4))
-        self.assertIsNone(self.place(r))                                         # 记 1 核：配额 5 − 在跑 3 核还够
-        self.assertIsNotNone(self.place(dict(r, est=dict(r["est"], cpus=4))))    # 按手写的 4 核记就放不下（旧做法）
+        # place 放行就会启动任务。两次准入比较用同一份负载，避免重复启动截断 a.out。
+        with mock.patch.object(self.w, "launch", return_value=None) as launch:
+            self.assertIsNone(self.place(r))                                         # 记 1 核：配额 5 − 在跑 3 核还够
+            self.assertIsNotNone(self.place(dict(r, est=dict(r["est"], cpus=4))))    # 按手写的 4 核记就放不下（旧做法）
+            launch.assert_called_once_with(r, [])
         del self.w.running["j"]
         started = self.w.start(q, r, [])
         self.assertIsNone(started, f"任务启动失败：{started!r}")
-        rc_path = Path(q["state"], name + ".rc")
-        log_path = Path(q["logs"], name + ".log")
-        self.assertTrue(
-            wait_until(rc_path.exists, timeout=20.0),
-            f"任务没有写回退出码；日志：{log_path.read_text(encoding='utf-8', errors='replace') if log_path.exists() else '<缺失>'}",
-        )
-        self.assertEqual(Path(q["root"], "a.out").read_text().strip(), "4")
+        try:
+            self.assertEqual(wait_job_done(self.w, q, name), "0")
+            self.assertEqual(Path(q["root"], "a.out").read_text().strip(), "4")
+        except (AssertionError, OSError) as exc:
+            log_path = Path(q["logs"], name + ".log")
+            log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else "<缺失>"
+            self.fail(f"{exc}，任务日志为 {log}")
         self.assertIn("CPU 按实测记 1 核（清单 cpus=4", self.m.shrunk_text(r["est"]))
         # 用量行记下那次导出的核数（#99）：按配额封顶后的，cpu_shrink 按它认
         j = self.w.running[q["key"]]

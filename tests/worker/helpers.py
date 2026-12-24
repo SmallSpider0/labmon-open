@@ -31,6 +31,33 @@ def wait_until(condition, timeout=10.0, *, interval=0.05):
     return True
 
 
+def wait_job_done(w, q, name, timeout=20.0):
+    """先回收启动任务的子进程，再读非空退出码。外层 shell 的退出码不代表任务结果。"""
+    from labmon.worker.queue import rc_path, run_key
+
+    deadline = time.monotonic() + timeout
+    job = w.running[run_key(q, name)]
+    child = w._procs.get(job["pid"])
+    if child is not None:
+        try:
+            child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"任务 {name} 未在 {timeout} 秒内退出") from None
+
+    path = Path(rc_path(q["state"], name, job.get("attempt")))
+    rc = ""
+
+    def ready():
+        nonlocal rc
+        # shell 重定向先创建空文件，必须等到读出内容。
+        rc = path.read_text().strip() if path.is_file() else ""
+        return bool(rc)
+
+    if not wait_until(ready, timeout=deadline - time.monotonic()):
+        raise AssertionError(f"任务 {name} 没有写回退出码")
+    return rc
+
+
 def gpu_info(
     hid: str = "h",
     ngpus: int = 1,

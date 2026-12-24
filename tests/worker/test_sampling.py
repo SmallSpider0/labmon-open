@@ -22,7 +22,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 
 from fixtures import Clock, Hosts, running_job, usage_row, worker_module  # noqa: E402
 from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
-from helpers import UnitBase, gpu_info, running_entry, wait_until  # noqa: E402
+from helpers import UnitBase, gpu_info, running_entry, wait_job_done  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
@@ -1307,8 +1307,8 @@ class PressProcessTest(_PressBase, LargeTest):
         self.w.info = {"cpu_quota": 17.0}
         for name, cmd in self.m.list_jobs(q):
             r = self.w.prep(self.m.new_req("queue", "c", "p", q=q, root=q["root"], queue=q["jobs"], **dict(self.m.hints(cmd), name=name, cmd=cmd.strip())), time.time(), {})
-            self.w.start(q, r, [])
-            self.assertTrue(wait_until(Path(q["state"], name + ".rc").exists), "任务没有写回退出码")
+            self.assertIsNone(self.w.start(q, r, []))
+            self.assertEqual(wait_job_done(self.w, q, name), "0")
             Path(q["state"], "current").unlink()                         # 同 finish 收尾：start 见 current 还在就不放（#88）
         self.assertEqual([Path(q["root"], n + ".out").read_text().strip() for n in "abz"], ["1", "3", "1"])
         os.makedirs(self.m.SLOTS)
@@ -1332,8 +1332,8 @@ class PressProcessTest(_PressBase, LargeTest):
                 os.environ.pop(k, None)
             for name, cmd in self.m.list_jobs(q):
                 r = self.w.prep(self.m.new_req("queue", "t", "p", q=q, root=q["root"], queue=q["jobs"], **dict(self.m.hints(cmd), name=name, cmd=cmd.strip())), time.time(), {})
-                self.w.start(q, r, [])
-                self.assertTrue(wait_until(Path(q["state"], name + ".rc").exists), "任务没有写回退出码")
+                self.assertIsNone(self.w.start(q, r, []))
+                self.assertEqual(wait_job_done(self.w, q, name), "0")
                 Path(q["state"], "current").unlink()
         self.assertEqual([Path(q["root"], n + ".out").read_text().strip() for n in "ab"], ["3 3 4 6", "1 8 4 6"])
 
