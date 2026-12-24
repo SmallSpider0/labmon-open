@@ -678,7 +678,7 @@ class ColabPoolZeroVmQueueAndProjectionTest(MediumTest):
         self.assertEqual(U._clean_proj_compute(summary, my_colab_pools=set()), {"alerts": 0, "alert_msgs": []})
         self.assertNotIn(failure, CLP.filter_project_snapshot_for_viewer(snap, "bob")["alerts"])
         project = S.Project(pid)
-        project.pushed = {}
+        project.push_owner([])
         with mock.patch.object(S, "notify") as send:
             self.assertEqual(project.push_owner([dict(failure, to="both")]), [])
             send.assert_not_called()

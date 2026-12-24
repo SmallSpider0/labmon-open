@@ -18,7 +18,7 @@ from .billing import (
 )
 from .model import (
     slot_items, _json_dumps, _json_loads_dict, _mapping_or_empty, _norm_colab_grab, _provider_row,
-    _save_grab_in_tx, canonical_pool_id, colab_pool_owner,
+    _notify_colab_grab, _save_grab_in_tx, canonical_pool_id, colab_pool_owner,
 )
 from .pools import _POOL_SELECT, _pool_grab, ensure_migrated
 
@@ -146,16 +146,6 @@ def _claim_budget_warn(cand: dict[str, Any], now: float) -> bool:
             return False
         DB.colab_bump_gen(conn)
     return True
-
-
-def _notify_budget_warn(recipient: str, msg: str) -> None:
-    if not recipient:
-        return
-    try:
-        from .. import service as SV
-        SV.notify([msg], to=[recipient], cat="project_alert")
-    except Exception:  # noqa: BLE001 — 通知失败绝不阻断状态机
-        pass
 
 
 def _claim_budget_stop(cand: dict[str, Any], now: float) -> tuple[str, int, bool] | None:
@@ -346,7 +336,7 @@ def check_cu_budgets(
             est=f"{wc['est_cu']:.2f}",
             max=f"{wc['max_cu']:.2f}",
         )
-        _notify_budget_warn(wc["submitted_by"], msg)
+        _notify_colab_grab(wc["submitted_by"], msg, budget=True)
         log_events([{
             "kind": "budget", "host": pid, "project": wc["project"], "job": wc["job_name"],
             "actor": "budget_watchdog",

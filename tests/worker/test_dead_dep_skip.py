@@ -346,7 +346,7 @@ class DeadDepParallelWindowTest(MediumTest):
         wv_old = P.worker_view(str(old_sf), 180)
         k_par = os.path.normcase(os.path.normpath(os.path.join(str(qs[1].root), qs[1].jobs)))
         k_wl = os.path.normcase(os.path.normpath(os.path.join(str(qs[2].root), qs[2].jobs)))
-        self.assertEqual((wv_old[k_par]["win_deadlock"], wv_old[k_wl]["win_deadlock"]), (False, True))
+        self.assertEqual((wv_old[k_par]["win_deadlock"], wv_old[k_wl]["win_deadlock"]), (False, False))
 
     def test_waits_job_state_intrinsic_cycle_skip_vs_window_deadlock(self):
         cases = [
@@ -355,7 +355,7 @@ class DeadDepParallelWindowTest(MediumTest):
         ]
         for label, wait_txt, expect_u1_st, expect_sub in cases:
             with self.subTest(case=label):
-                ln = {"id": "p2", "host": "h1", "label": "p2", "par": 2, "dep": "cycle", "waiting": wait_txt, "bad": {"A": "环", "B": "环"}}
+                ln = {"id": "p2", "host": "h1", "label": "p2", "par": 2, "dep": "cycle", "waiting": wait_txt, "win_deadlock": label == "window_deadlock", "bad": {"A": "环", "B": "环"}}
                 snap = {"hosts": [{"id": "h1", "label": "h1"}], "lanes": [ln], "jobs": [{"id": n, "lane": "p2", "status": "queued"} for n in ("A", "B", "u1")]}
                 self.assertEqual(W.job_state(snap, "A", [])["st"], "blocked")
                 st_u1 = W.job_state(snap, "u1", [])

@@ -472,12 +472,17 @@ def tell_saved(pcfg: dict, *, create: bool, old_pool: dict | None = None,
         msg = f"{action}了共有算力池「{pcfg['label']}」（入口 {entry}，主机：{hosts_txt}，独占模式）：后续清单请改投 {entry}"
     else:
         msg = f"{action}了共有算力池「{pcfg['label']}」（入口 {entry}，主机：{hosts_txt}，开放模式）：可经 {entry} 提交，也可直投池内单机"
+    # 独占池新增或改变投递入口时需要会话改投，仅改名称、配色等说明不打断等待。
+    reroute = pcfg.get("exclusive", True) and (
+        not old_pool or not old_pool.get("exclusive", True) or set(pcfg["hosts"]) != set(old_pool["hosts"])
+        or entry != _pool_entry(old_pool, old_pools or {pcfg["id"]: old_pool})
+    )
     active_projs: set[str] = set()
     if not create and old_pool:
         _, active_projs = _scan_pool_activity(pcfg["id"], snap=snap, pool_map=old_pools or {pcfg["id"]: old_pool})
     for proj_id in PJ.project_ids():
         if _proj_member(proj_id, pcfg):
-            tell(proj_id, "pool", msg)
+            tell(proj_id, "pool", msg, quiet=not reroute)
         elif not create and old_pool and proj_id in active_projs and _proj_member(proj_id, old_pool):
             old_entry = _pool_entry(old_pool, old_pools or {pcfg["id"]: old_pool})
             tell(proj_id, "pool", f"共有算力池「{old_pool['label']}」（{old_entry}）已调整，当前账号已不在该池成员列表，请检查原池里还没跑完的清单")

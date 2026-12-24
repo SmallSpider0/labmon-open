@@ -1274,12 +1274,13 @@ def _annotate(e: CP.HostEntry | dict, h: Mapping[str, Any], projects: list[dict]
     e["worker_slow"] = worker_slow(e)
     ids = {p["id"] for p in projects}
     active_ids = [p["id"] for p in projects if p.get("id")]
-    for j in st["running"] + st["external"] + st["waiting"] + (e.get("done") or []):
+    waiting = st.get("waiting") or []  # 不回填缺失字段，健康判定要区分漏采和空队列。
+    for j in st["running"] + st["external"] + waiting + (e.get("done") or []):
         if j.get("project"):                  # worker 写的项目 id（就是看板的）：看板上有这个项目就链到项目页
             j["link"] = j["project"] if j["project"] in ids else None
             pick_color(colors, j["project"], active=_active_color_list(colors, active_ids, exclude=j["project"]))
     # 等待/排队条目的状态短码与所需卡数统一由唯一实现 worker.pure.wait_state / waiting_gpu_n 在服务端补齐（#859），前端不做平行推断
-    for w in st["waiting"]:
+    for w in waiting:
         if isinstance(w, dict):
             if w.get("state") not in WAIT_STATE_MAP:
                 w["state"] = wait_state(w)
@@ -2288,11 +2289,21 @@ def platform_ok(url: str) -> bool:
 
 
 def _missing_file_notices(e: dict, c: dict, hs: dict, label: str, is_priv: bool, evs: list, out: list,
-                          per_user: dict | None, per_host: dict | None) -> dict:
-    """按项目归属分发缺文件告警，返回本轮缺文件的任务供健康状态去重。"""
-    miss = {w["name"]: (w["why"], w.get("project")) for w in ((e.get("status") or {}).get("waiting") or []) if w.get("miss")}
-    for n, (why, proj) in miss.items():               # 声明的依赖文件缺了：任务挡在队首不放行，通知一次
-        if n not in hs.setdefault("miss", []):
+                          per_user: dict | None, per_host: dict | None) -> None:
+    """同机按项目和工作目录合并，只有完整的新等待列表能确认缺失已经解除。"""
+    waiting = (e.get("status") or {}).get("waiting")
+    previous = set(hs.setdefault("miss", []))
+    if not isinstance(waiting, list) or not host_online(e) or e.get("worker_alive") is False:
+        return
+    miss: dict[str, dict] = {}
+    for w in waiting:
+        if w.get("miss"):
+            key = json.dumps([w.get("project"), path_key(w.get("root")) or w["why"]], ensure_ascii=False)
+            miss.setdefault(key, w)
+    hs["miss"] = list(miss)
+    for key, w in miss.items():
+        if key not in previous:
+            n, why, proj = w["name"], w["why"], w.get("project")
             msg = i18n.notice("missing_file", label=label, name=n, why=why)
             ev = {"host": e["id"], "kind": "missing", "msg": msg}
             if proj:
@@ -2321,7 +2332,6 @@ def _missing_file_notices(e: dict, c: dict, hs: dict, label: str, is_priv: bool,
                         per_host.setdefault(e["id"], []).append(msg)
                 elif per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
-    return miss
 
 
 class AlertNotice(Notice):
@@ -2464,12 +2474,12 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
            host_active: dict[str, list[str]] | None = None,
            groups: dict | None = None, user_groups: dict | None = None, *, lan_ok: bool = True) -> list[str]:
     """连通状态与租期：给每台主机填 e["health"] 与 e["lease_end"]，掉线、恢复、换了容器、租期将到都记进本机 SQLite events 表。
-    worker 运维告警只写 groups / user_groups，返回值仍为主机连通与租期等原有通知。per_host 给了的，掉线、恢复的消息另按主机记进去（{主机: [消息]}：另推给主机清单里这台 users 列着的人，#167）。判定在 health.py（link_step、container_step、lease_due），与组内服务器、项目页共用。
+    worker 运维告警只写 groups / user_groups，返回值仍为主机连通与租期等原有通知。per_host 给了的，掉线、恢复的消息另按主机记进去（{主机: [消息]}：另推给机主和活跃成员）。判定在 health.py（link_step、container_step、lease_due），与组内服务器、项目页共用。
 
     连不上持续 health.DOWN_S 秒才算掉线，再按租期与平台能否打开判断原因；本机不在内网（e["lan_off"]）时不计连不上，租期照常提醒。
     正在做平台操作（fleetops.busy：续租、换人、关机）的主机连不上是预期的，不算掉线。
-    凡同时归属 [[fleet.servers]]（fleet_ids 或 member_auto）的主机，掉线/恢复/租期全局通知与 lease 事件统一由 fleet.tick 负责，
-    本处不再重复推送给管理员或重复记 lease 事件（保留 host_down/host_up 事件供项目页时间线画掉线带，保留 per_host 供普通持有人接收掉线/恢复，#486）。
+    凡同时归属 [[fleet.servers]]（fleet_ids 或 member_auto）的主机，掉线/恢复/租期通知与 lease 事件统一由 fleet.tick 负责，
+    本处保留 host_down/host_up 事件供项目页时间线画掉线带。
     租期（主机清单 lease_days）从容器启动时间算：
     这类平台到期后要停止再克隆作业，新容器的启动时间就是新租期的起点。"""
     sd = state_dir()
@@ -2567,9 +2577,9 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
                 msg = host_down_event_msg(ecaps, label, hs["since"], why)
                 if step == "down":
                     evs.append({"host": e["id"], "kind": "host_down", "msg": msg})
-                if not quiet and not fault and not in_fleet and not is_priv:     # 组内服务器由 fleet.tick 统一报给管理员（#486），个人私有主机只走 per_host 给机主本人（#479）
+                if not quiet and not fault and not in_fleet and not is_priv:
                     out.append(msg)
-                if not quiet and not fault and per_host is not None:
+                if not quiet and not fault and not in_fleet and per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
         else:
             hs["last_ok"] = round(t, 3)
@@ -2579,7 +2589,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
                 evs.append({"host": e["id"], "kind": "host_up", "msg": msg})
                 if not quiet and not in_fleet and not is_priv:
                     out.append(msg)
-                if not quiet and per_host is not None:
+                if not quiet and not in_fleet and per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
                 clear_relaunch(e["id"])
             ev = container_step(hs, started, label)
@@ -2613,9 +2623,8 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
                     out.append(msg)
                 elif per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
-        miss = _missing_file_notices(e, c, hs, label, is_priv, evs, out, per_user, per_host)
+        _missing_file_notices(e, c, hs, label, is_priv, evs, out, per_user, per_host)
         if e.get("status") is not None:
-            hs["miss"] = list(miss)
             hs["active_projects"] = sorted(status_active_projects(e["status"]))
         if host_active is not None and hs.get("active_projects"):
             host_active[str(e["id"])] = list(hs["active_projects"])

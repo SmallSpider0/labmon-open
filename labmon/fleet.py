@@ -1822,23 +1822,29 @@ def holder_notify_accounts(s: dict) -> list[str]:
     return person_notify_accounts(s.get("holder"))
 
 
-def _managed_private_host(sid: str) -> bool:
-    """该组内服务器是否已作为个人私有主机接入 active_hosts（如 member_auto 或私人 [[hosts]]），
-    其掉线/恢复已由 overview.health -> per_host -> push_host_users 推给机主本人，fleet.tick 不重复推（#489）。"""
-    from .config import active_hosts, is_other_private_host
+def _link_accounts(s: dict) -> list[str]:
+    """组内机的链路提醒合并持有人、机主和活跃成员。管理员已走全局通知。"""
+    from .config import active_hosts, fleet_host_id
+    from .health import active_host_projects
+    from .users import admins, host_project_users
+
+    names = holder_notify_accounts(s)
     try:
-        for h in active_hosts():
-            if str(h.get("id")) == str(sid):
-                return is_other_private_host(h, None)
+        hid = fleet_host_id(s)
+        h = next((h for h in active_hosts() if h["id"] == hid), None)
     except ConfigError:
-        pass
-    return False
+        return names
+    if h:
+        _, affected = host_project_users(h, active_host_projects(hid, snapshot()), lease_notice=True)
+        names.extend(affected)
+    admin = set(admins())
+    return [name for name in dict.fromkeys(names) if name not in admin]
 
 
 def notify_tick(groups: dict[str, list[str]], per_user: dict[str, list[str]]) -> None:
     """组内服务器一轮 tick 产出的通知唯一分发入口（serve.Fleet.tick / fleetops._probe / fleetview.show 共用，#489）：
     - host_lease（掉线/恢复/租期）与 fleet_ops（保活守护失败/接管异常）按类别分别推给管理员；
-    - per_user（未入池机持有人定向提醒）按 host_lease 推给对应非管理员账号。"""
+    - per_user（持有人及活跃成员定向提醒）按 host_lease 推给对应非管理员账号。"""
     from .service import notify
     for cat in ("host_lease", "fleet_ops"):
         msgs = (groups or {}).get(cat) or []
@@ -2011,8 +2017,8 @@ def _tick(t: float, fetch_fn: _Fetch, cfg: dict, force: str | None, probe: bool 
         out.extend(msgs)
         if groups is not None:
             groups.setdefault("host_lease", []).extend(msgs)
-        if per_user is not None and not _managed_private_host(srv["id"]):
-            for acct in holder_notify_accounts(srv):
+        if per_user is not None:
+            for acct in _link_accounts(srv):
                 per_user.setdefault(acct, []).extend(msgs)
 
     def due(s: dict[str, Any]) -> float:

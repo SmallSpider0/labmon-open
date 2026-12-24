@@ -399,6 +399,24 @@ class TellTest(SmallTest):
     def setUp(self):
         self.d = fixtures.isolated(self, lan="on")
 
+    def test_pool_note_and_urgent_tell(self):
+        from labmon import pool, records
+        (self.d / "m.toml").write_text(f'out_dir = "{self.d}/a1"\nid = "a1"\n')
+        cfg, out = load(self.d / "m.toml"), self.d / "a1"
+        out.mkdir()
+        save_json(out / "snapshot.json", {"generated": time.time(), "alerts": [], "hosts": []})
+        ov, sf = self.d / "ov.json", self.d / "w.json"
+        pcfg = dict(id="x", label="开放池", hosts=["h"], exclusive=False)
+        with mock.patch.object(PJ, "project_ids", return_value=["a1"]), mock.patch.object(pool, "_proj_member", return_value=True):
+            pool.tell_saved(pcfg, create=True)
+        save_json(ov, {"wake": told()})
+        notes = {}
+        self.assertEqual(wait_check(cfg, out, sf, ov, out_notes=notes), {})
+        self.assertEqual(list(notes), [told()[0]["key"]])
+        msg = records.tell("a1", "admin", "立即停跑")
+        save_json(ov, {"wake": told()})
+        self.assertEqual(list(wait_check(cfg, out, sf, ov).values()), [msg])
+
     def test_tell_wait_and_check(self):
         from labmon import records as RC
         from labmon.waits import check_told
@@ -672,6 +690,7 @@ class ProjectConfigRouteTest(_ProjectConfigFixture, MediumTest):
             self.assertEqual((proj.cfg["title"], proj.cfg["alerts"]["stale_min"]), ("新标题", 7))      # 当场重读，不等下一轮
             w = told()
             self.assertEqual([(x["key"].split(":")[:3], x["projects"]) for x in w], [(["page", "config", "pc"], ["pc"])])
+            self.assertTrue(w[0]["quiet"])
             self.assertIn("改的是看板上的那份；labmon wait 下一轮把它拉回项目目录", w[0]["msg"])
             self.assertEqual(PJ.get_config("pc")["text"], self.cfg.read_text())          # 改的是登记目录里那份（#161）
             for body, code, why in [({"project": "pc", "set": {"interval": 1}}, 409, "采集间隔"), ({"project": "zz", "set": {}}, 404, "没有项目 zz"),
@@ -3950,6 +3969,33 @@ class HealthTest(SmallTest):
         cfg = {"a": {"lease_days": 7, "platform": "http://p/"}}
         msgs = O.health([e], cfg, t, probe=lambda url: platform)
         return e, msgs
+
+    def test_missing_file_requires_fresh_waiting(self):
+        fixtures.isolated(self)
+        t = 1800000000
+        row = {"miss": True, "name": "任务", "root": "/a", "why": "缺文件"}
+        waiting = [row, dict(row, name="另一个任务", root="/a/"), dict(row, root="/b")]
+
+        def tick(status, **kw):
+            nonlocal t
+            t += 60
+            return O.health([dict(id="h", label="主机", status=status, **kw)], {"h": {}}, t)
+
+        self.assertEqual(len(tick({"waiting": waiting})), 2)
+        h = K.host_defaults({"id": "h", "ssh": "root@192.0.2.10"})
+        for fields in ({}, {"waiting": [], "t": t - 3600}):
+            status = {"running": [], "external": [], "t": t, **fields}
+            e = O._host_entry(h, {"status": status}, None, False, None, state_dir(), t)
+            O._annotate(e, h, [], {}, {}, t)
+            self.assertEqual(O.health([e], {"h": h}, t), [])
+            self.assertEqual(tick({"waiting": waiting}), [])
+        for status, flags in [(None, {}), ({}, {}), ({"waiting": None}, {}),
+                              ({"waiting": []}, {"worker_up": False}), ({"waiting": []}, {"stale": True}),
+                              ({"waiting": []}, {"status_error": "读取失败"}), ({"waiting": []}, {"error": "超时"})]:
+            self.assertEqual(tick(status, **flags), [])
+            self.assertEqual(tick({"waiting": waiting[::-1]}), [])
+        self.assertEqual(tick({"waiting": []}), [])
+        self.assertEqual(len(tick({"waiting": [row]})), 1)
 
     def test_down_reason_and_recover(self):
         td = fixtures.isolated(self) / "state"

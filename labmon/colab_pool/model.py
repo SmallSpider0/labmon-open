@@ -1831,11 +1831,16 @@ def _new_host_id_for_session(session_name: str) -> str:
     return slug
 
 
-def _notify_colab_grab(owner: str, msg: str) -> None:
-    """原样转交池主通知，保留按账号渲染所需的词条和参数。"""
+def _notify_colab_grab(owner: str, msg: str, *, budget: bool = False) -> None:
+    """抢卡和预算通知共用单账号发送入口，保留双语词条。"""
+    if not owner:
+        return
     try:
         from .. import service as SV
-        SV.notify([msg], to=[owner], cat="host_lease")
+        if budget:
+            SV.notify([msg], to=[owner], cat="project_alert")
+        else:
+            SV.notify([msg], to=[owner], cat="host_lease")
     except Exception:  # noqa: BLE001 — 通知失败绝不阻断状态机
         pass
 

@@ -45,7 +45,7 @@ from .records import log_events, tell
 from .renew import eta_of
 from .service import log
 from .state import load_json, read_rows_since, save_json, snapshot, state_dir
-from .users import people_of, person_account, person_of
+from .users import admins, people_of, person_account, person_of
 from .worker.pure import unacct_busy_cards
 from .workerctl import _clear_queues_cmd, clear_overrides, host_conf, override_each, run_out
 
@@ -494,6 +494,13 @@ def _return_queue_policy(s: dict) -> dict:
     return {"keep_projects": None, "drop_projects": drop, "since": parse_time(s.get("borrow_since")), "rm_sched": True}
 
 
+def _borrow_recipient(s: dict, cfg: dict) -> tuple[str, ...] | None:
+    """只在本次借用能唯一对应在任管理员时收窄通知。"""
+    person = F.borrower(s, cfg)
+    acct = person_account(person, people_of()) if person else None
+    return (acct,) if acct and acct in admins() else None
+
+
 def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = None,
            ka: Callable[[dict, dict, str], tuple[str, str]] | None = None, wrote: dict | None = None,
            kill: Iterable[int] = (), probe: Callable[[str], object] | None = None, gone: bool | Literal["stopped"] = False,
@@ -560,6 +567,8 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
             (probe or FO._probe)(sid)
         why_gone = i18n.notice("borrow_off" if stopped else "borrow_new")
         msg = i18n.notice("borrow_gone", id=sid, who=s["holder"], took=took, reason=why_gone, extra=ovr_note or "")
+        if not ovr_note:
+            msg.only = _borrow_recipient(s, cfg)
         _update(lambda st: st.setdefault(sid, {}).update(returning=None, done=round(time.time())))
         log_events([{"kind": "borrow_return", "host": sid, "who": s["holder"], "msg": msg}])
         return msg
@@ -584,6 +593,8 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
              i18n.notice("borrow_lost_ka", why=stuck["why"], since=fmt_time(stuck["t0"])) if stuck else None,
              wd, wrote_note(wrote, s["holder"])]
     msg = i18n.notice("borrow_ok", id=sid, who=s["holder"], took=took, details=i18n.notice_parts([x for x in notes if x]))
+    if res == "ok" and rc == 0 and not stuck and ad != "unsure":
+        msg.only = _borrow_recipient(s, cfg)
     _update(lambda st: st.setdefault(sid, {}).update(returning=None, done=round(time.time())))
     log_events([{"kind": "borrow_return", "host": sid, "who": s["holder"], "msg": msg}])
     return msg
@@ -857,15 +868,27 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn: _Fini
         boots = {}
     ar = FO.auto_recover_state()
     out, wake, evs, by, returned_any = [], [], [], {e["id"]: e for e in hosts}, False
+    servers = {s["id"]: s for s in cfg.get("servers", [])}
     for h in user_hosts():
         b, hid = h.get("borrow"), str(h.get("id"))
         if not b or h.get("returned") or hid not in by:
             continue
         e, swap = by[hid], bool(b.get("swap"))
         lease = None if swap else F.lease_end(fst.get(hid) or {}, cfg, host=e, boot_rec=boots.get(hid))
+        messages: list[str] = []
         if _check_borrowed_host(e, b, hid, t, lease, sts, swap=swap, finish_fn=finish_fn, ovr=ovr,
-                                evs=evs, out=out, wake=wake, cfg=cfg, boots=boots, ar=ar):
+                                evs=evs, out=messages, wake=wake, cfg=cfg, boots=boots, ar=ar):
             returned_any = True
+        # 归还回执在 finish 判定，保活、看门狗和资源故障仍通知全体管理员。
+        if messages and not swap:
+            only = _borrow_recipient(servers.get(hid, {}), cfg)
+            for msg in messages:
+                if isinstance(msg, i18n.Notice) and msg.key in (
+                    "notify.borrow_soon", "notify.borrow_due", "notify.borrow_over", "notify.borrow_early",
+                    "notify.borrow_excess",
+                ):
+                    msg.only = only
+        out.extend(messages)
     cfg_after = (F.conf() or {}) if (returned_any and cfg_arg is None) else cfg
     for s in cfg_after.get("servers", []):           # 还了的：一天内 wait 还报，登记在上面的队列要换主机
         rt = parse_time(s.get("borrow_returned"))

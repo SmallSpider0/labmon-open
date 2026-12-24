@@ -1272,7 +1272,7 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
     }[kind]
     if kind not in ("sync", "grab", "grab_reconcile", "grab_resolve"):
         kw["ids"] = ids
-    if fn in (run_sync, run_grab, run_grab_reconcile, run_grab_resolve, run_merge):
+    if fn in (run_sync, run_grab, run_grab_reconcile, run_grab_resolve, run_merge, run_renew):
         kw["account"] = account
     if fn is run_swap:
         kw.update(kind=kind, account=account)
@@ -4018,13 +4018,21 @@ def _renew_plan(r: _Run, cli: P.Client, ids: list[str], srv: dict, probe: _Probe
     return plan
 
 
+def _operation_receipt(account: str | None, msg: str) -> None:
+    """人工操作回执只给发起账号，自动操作和无账号操作由管理员接收。"""
+    if account:
+        notify([msg], only=(account,), cat="fleet_ops")
+    else:
+        notify([msg], cat="fleet_ops")
+
+
 def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[str] = (), password: Callable[[str], str] = P.password,
               pace: float = 3, poll: float = 20, wait_s: float = 900, ssh_poll: float = 30, ssh_wait_s: float = 900,
               probe: _Probe = _probe, probe_mine: _Probe = _probe_mine, ssh_fn: F.SSH | None = None, forget_fn: Callable[[dict], None] | None = None,
               start_worker: Callable[[str], tuple[int, str]] | None = None, ovr: R.Override | None = None, t: float | None = None,
               auto_mode: str | None = None, auto_end: int | None = None, auto_summary: str | None = None,
               ignore_lw: bool = False, client_factory: Callable[[str], P.Client] | None = None,
-              fast: float | None = None) -> None:
+              fast: float | None = None, account: str | None = None) -> None:
     """后台线程：批量续租，组内服务器与自用主机同一条流程。ack：页面上确认过“会中断在跑的实验”的服务器。
     auto_mode："gentle"（温和空闲自动续租）或 "force"（临期强续保卡），完成或失败后回写 auto_renew.json 按期熔断记录（绝不重试）。
     ignore_lw：仅对受管 SCM 常驻主机（C.is_scm_slot(s)，含自用主机与算力池升格常驻主机）跳过本地盘写入风险确认，仍严格拦截在跑任务与未识别占卡（#326/#908）。
@@ -4099,7 +4107,7 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
             if auto_mode:
                 _finish_auto_try(sid, auto_end, auto_mode, ok=True, err=None, t=t1)
                 if auto_mode == "force" and not F.borrowed(s):
-                    accts = _holder_notify_accounts(s)
+                    accts = F.holder_notify_accounts(s)
                     if accts:
                         notify([i18n.notice("force_ok", severity="info", holder=s['holder'], id=sid, note=note)], to=accts, cat="host_lease")
             if s is plan[-1][0]:
@@ -4108,7 +4116,7 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
                 r.step(note)
         cur = None
         key = {"force": "force_done", "gentle": "gentle_done"}.get(auto_mode or "", "renew_done")
-        notify([i18n.notice(key, severity="info", hosts=i18n.notice_parts(done, separator="list_parts"))], cat="fleet_ops")
+        _operation_receipt(account if not auto_mode else None, i18n.notice(key, severity="info", hosts=i18n.notice_parts(done, separator="list_parts")))
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面写明这一台此刻的状态
         note = _note("renew", cur, (cur["label"] if cur.get("mine") else cur["holder"]) if cur else None,
                      op().get("servers", {}).get(cur["id"], {}) if cur else {})
@@ -4133,7 +4141,7 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
         steps = op().get("steps") or []
         r.fail(x, note)
         step_name = _step_notice(steps[r.i]["name"]) if r.i < len(steps) else "?"
-        notify([i18n.notice("renew_fail", severity="urgent" if auto_mode else "warn", step=step_name, reason=x, note=note)], cat="fleet_ops")
+        _operation_receipt(account if not auto_mode else None, i18n.notice("renew_fail", severity="urgent" if auto_mode else "warn", step=step_name, reason=x, note=note))
 
 
 class _RecoverPoolFull(P.PlatformError):
@@ -4167,7 +4175,7 @@ def _check_recover_borrow_still_valid(s: dict, now: float) -> None:
 
 def _notify_recover_event(s: dict, msg: str, holder_msg: str | None = None) -> None:
     notify([msg], cat="fleet_ops")
-    accts = _holder_notify_accounts(s)
+    accts = F.holder_notify_accounts(s)
     if accts:
         notify([holder_msg or msg], to=accts, cat="host_lease")
 
@@ -5235,7 +5243,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
             _mark_off(hosts, old, oj, time.time() if t is None else t, drop=kind == "off")
             if kind == "off":
                 r.done("已停；自用主机已标成归还，看板不再连它" if old.get("mine") else "已停；已从清单删掉登记（开机参数、事件与用量留着）")
-                notify([i18n.notice("shutdown", holder=old['holder'], id=sid0)], cat="fleet_ops")
+                _operation_receipt(account, i18n.notice("shutdown", holder=old['holder'], id=sid0))
                 return
             r.step(f"{_created(cast(dict, oj))} 创建的已停")
         else:
@@ -5286,7 +5294,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
             _reset_member_host(new, conn, kind, ovr_fn, ovr_run)
         _mark_op_done_host(new["id"], board_now() if t is None else t)
         r.done(note)
-        notify([i18n.notice("power", severity="info", name=name, id=new['id'], action=i18n.notice("op_move" if kind == "move" else "op_open"), command=conn['cmd'])], cat="fleet_ops")
+        _operation_receipt(account, i18n.notice("power", severity="info", name=name, id=new['id'], action=i18n.notice("op_move" if kind == "move" else "op_open"), command=conn['cmd']))
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面写明这一台此刻的状态
         if stopped and not touched and not adopted_sids and kind in ("swap", "move") and not cast(dict, old).get("mine"):
             try:                                     # 旧作业停了、主机清单还没被 _adopt 动过：旧的那台与关机一样删掉登记，要接着开就在池里「+ 开新的」（#632）
@@ -5295,7 +5303,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
                 log(f"{OP_NAMES[kind]} {sid0} 停下后没删成登记：{y!r}")
         note = _note(kind, old, name, op().get("servers", {}).get(key, {}))
         r.fail(x, note)
-        notify([i18n.notice("power_fail", name=name or key, action=i18n.notice("op_" + kind), reason=x)], cat="fleet_ops")
+        _operation_receipt(account, i18n.notice("power_fail", name=name or key, action=i18n.notice("op_" + kind), reason=x))
 
 
 # ---------- 同物理节点多台单卡一键极速合并为多卡机（#1508） ----------
@@ -5778,7 +5786,7 @@ def _merge_finalize(
     hosts: _HostEdits, t1: float, ssh_fn: F.SSH, forget_fn: Callable[[dict], None],
     ssh_poll: float, ssh_wait_s: float, probe: _Probe, ovr_fn: _Clear, ovr_run: _RunSSH | None,
     start_worker: Callable[[str], tuple[int, str]] | None, ovr: R.Override | None,
-    track: Callable[..., Any], adopted_sids: set[str], dropped_sids: set[str],
+    track: Callable[..., Any], adopted_sids: set[str], dropped_sids: set[str], account: str | None = None,
 ) -> None:
     """合并成功或单卡保底后的收尾：登记新机、摘除多余旧机、等 SSH 与开保活/拉起 worker、发双语通知。"""
     primary, _, primary_roles, _ = old_items[0]
@@ -5832,9 +5840,9 @@ def _merge_finalize(
     _mark_op_done_host(new["id"], t1)
     r.done(note)
     if fallback_reason:
-        notify([i18n.notice("merge_fallback", target_gpus=target_gpus, gpus=conn["gpus"], name=name, id=new["id"], command=conn["cmd"])], cat="fleet_ops")
+        _operation_receipt(account, i18n.notice("merge_fallback", target_gpus=target_gpus, gpus=conn["gpus"], name=name, id=new["id"], command=conn["cmd"]))
     else:
-        notify([i18n.notice("merge_done", severity="info", name=name, id=new["id"], gpus=conn["gpus"], command=conn["cmd"])], cat="fleet_ops")
+        _operation_receipt(account, i18n.notice("merge_done", severity="info", name=name, id=new["id"], gpus=conn["gpus"], command=conn["cmd"]))
 
 
 def run_merge(
@@ -5941,7 +5949,7 @@ def run_merge(
             hosts=hosts, t1=t1, ssh_fn=ssh_fn, forget_fn=forget_fn, ssh_poll=ssh_poll,
             ssh_wait_s=ssh_wait_s, probe=probe, ovr_fn=ovr_fn, ovr_run=ovr_run,
             start_worker=start_worker, ovr=ovr, track=track,
-            adopted_sids=adopted_sids, dropped_sids=dropped_sids,
+            adopted_sids=adopted_sids, dropped_sids=dropped_sids, account=account,
         )
     except Exception as x:  # noqa: BLE001 — 停在出错步骤并安全善后已停旧机
         t_fail = board_now() if t is None else t
@@ -5961,7 +5969,7 @@ def run_merge(
         primary_key_f = str(old_items[0][0]["id"]) if old_items else (str(ids[0]) if ids else "")
         note = _note("merge", old_items[0][0] if old_items else None, name, op().get("servers", {}).get(primary_key_f, {}))
         r.fail(x, note)
-        notify([i18n.notice("merge_fail", name=name or primary_key_f or "?", reason=x)], cat="fleet_ops")
+        _operation_receipt(account, i18n.notice("merge_fail", name=name or primary_key_f or "?", reason=x))
     finally:
         _trigger_wake()
 
@@ -6023,11 +6031,6 @@ def task_lease_windows(snap: dict, t: float) -> dict[str, R.TaskLease]:
             warn = float(ar.get("force_warn_min") or 0) * 60
         windows[hid] = R.TaskLease(end, float(days) * 86400, force, warn)
     return windows
-
-
-def _holder_notify_accounts(s: dict) -> list[str]:
-    """复用 fleet.holder_notify_accounts 唯一实现（#486/#489）。"""
-    return F.holder_notify_accounts(s)
 
 
 def _fleet_low_load(smp: dict, cfg: dict) -> bool:
@@ -7046,7 +7049,7 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
 
     def _alert_holder_and_admin(s: dict, msg: str, holder_msg: str | None = None) -> None:
         out.append(msg)
-        accts = _holder_notify_accounts(s)
+        accts = F.holder_notify_accounts(s)
         if accts:
             hmsg = holder_msg or msg
             if notify_fn is not None:
@@ -8232,7 +8235,7 @@ def _recover_tick_locked(cfg: dict | None, hosts: list[dict] | None, *, t: float
 
     def _alert_holder_and_admin(s: dict, msg: str, holder_msg: str | None = None) -> None:
         out.append(msg)
-        accts = _holder_notify_accounts(s)
+        accts = F.holder_notify_accounts(s)
         if accts:
             hmsg = holder_msg or msg
             if notify_fn is not None:
@@ -8420,7 +8423,7 @@ def _grab_notify(task: dict[str, Any], msg: str, holder_msg: str | None = None, 
     holder = (s or {}).get("holder") or task.get("holder")
     if holder:
         target_s = s if (s is not None and "id" in s) else {"id": str(task.get("sid") or ""), "holder": holder}
-        accts = _holder_notify_accounts(target_s)
+        accts = F.holder_notify_accounts(target_s)
         if accts:
             hmsg = holder_msg or msg
             if notify_fn is not None:
