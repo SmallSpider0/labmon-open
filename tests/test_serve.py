@@ -39,6 +39,98 @@ from labmon import serve as S  # noqa: E402
 from labmon.serve import Handler, Listener, Overview, Project, Server  # noqa: E402
 
 
+WIN_HOST = '[[hosts]]\nid="h1"\nssh="h1.invalid"\nstandalone=true\nusers=["u1"]\ndata_root="D:/work"\n'
+
+
+class WindowsRouteTest(MediumTest):
+    def test_windows_list_routes(self):
+        fixtures.isolated(self, lan="on")
+        token = make_token("u1", role="user", scopes=("project",))
+        PJ.put_config("p1", 'id = "p1"\n', owner="u1")
+        K.hosts_file().write_text(WIN_HOST)
+        root = "D:/work/users/u1/projects/p1"
+        jobs = "queues/jobs.txt"
+        q = dict(root=root, jobs=jobs, project="p1")
+        save_json(state_dir() / "snapshot.json", {"regs": [{"host": "h1", "state": "active", "queues": [q]}]})
+        self.enterContext(mock.patch.object(S.L, "check", return_value={"ok": True}))
+        run = self.enterContext(mock.patch.object(S.W, "run_out", return_value=(0, "完成")))
+        for directory, expected in [(root, 200), (r"d:\work\users\u1\projects\p1", 200), ("projects/p1", 400), ("D:work", 400)]:
+            body = dict(host="h1", project="p1", args=[directory, jobs])
+            move = dict(to="h1", items=[dict(q, host="h1", root=directory)])
+            for path, data in [("/api/worker/fit", dict(body, list=True)), ("/api/worker/add", body), ("/reg/move", move)]:
+                with self.subTest(path=path, root=directory):
+                    run.reset_mock()
+                    st, _, resp = fixtures.memory_request(path, token, body=data)
+                    self.assertEqual(st, expected, resp.decode())
+                    self.assertEqual(run.call_count, int(expected == 200))
+        # 另一项目已经登记同一文件时，换写法也不能读或搬。
+        q.update(project="p2", root=root.lower())
+        save_json(state_dir() / "snapshot.json", {"regs": [{"host": "h1", "state": "active", "queues": [q]}]})
+        body = dict(host="h1", project="p1", args=[root, jobs])
+        move = dict(to="h1", items=[dict(q, host="h1", root=root, project="p1")])
+        run.reset_mock()
+        for path, data in [("/api/worker/fit", dict(body, list=True)), ("/api/worker/add", body), ("/reg/move", move)]:
+            self.assertEqual(fixtures.memory_request(path, token, body=data)[0], 403, path)
+        run.assert_not_called()
+
+
+class WindowsPathTest(SmallTest):
+    def setUp(self):
+        self.d = fixtures.isolated(self, lan="on")
+        K.hosts_file().write_text(WIN_HOST)
+        self.h = K.user_hosts()[0]
+        self.root = r"d:\work\P1"
+        self.jobs = r"queues\jobs.txt"
+
+    def entry(self, **kw):
+        return O._host_entry(self.h, {"status": fake_status(host="h1", **kw)}, None, False, None, state_dir(), time.time())
+
+    def test_running_blocks_remove(self):
+        job = running_job("j1", "p1", root=self.root, queue=self.jobs)
+        save_json(state_dir() / "snapshot.json", {"hosts": [self.entry(running=[job])]})
+        q = dict(root="D:/work/p1", jobs="queues/jobs.txt")
+        self.assertEqual(S._running("h1", **q), ["j1"])
+        self.assertEqual(S._qname(self.root, self.jobs), "D:/work/P1/queues/jobs.txt")
+        with self.assertRaisesRegex(K.ConfigError, "j1 正在跑"):
+            S.reg_rm("h1", [q])
+
+    def test_disk_absolute_dir(self):
+        from labmon import disk
+        work = dict(root="D:/work", projects={"p1": dict(dir=self.root, m=1, b=2 * K.GIB)})
+        e = self.entry(storage={"work": work})
+        self.assertEqual(disk.host_work_disk(e, t=30 * 86400)["reclaimable"][0]["path"], self.root)
+
+    def test_done_key(self):
+        for src in [r"d:\work\P1\done.txt", "D:/work/P1/done.txt"]:
+            self.assertRegex(K.done_key(src), r"^_abs/[0-9a-f]{10}-done\.txt$")
+        self.assertEqual(K.done_key("sub/done.txt"), "sub/done.txt")
+
+    def test_registration_and_probe(self):
+        cfg = load(self.d / "monitor.toml", text='id="p1"\n')
+        q = dict(root=self.root, jobs=self.jobs, project="p1")
+        other = dict(q, root="D:/WORK/p1", jobs="queues/jobs.txt")
+        regs = [dict(host="h1", state="active", queues=[q, other])]
+        e = C.lanes_cfg(cfg, {"regs": regs}, self.d, 100, apply_scope=False)
+        self.assertEqual([x["id"] for x in e["queues"]], ["P1/queues/jobs.txt"])
+        dup = dict(e["queues"][0], **other)
+        spec = C.probe_spec(dict(e, queues=[*e["queues"], dup]), e["hosts"][0])
+        self.assertEqual(spec["explicit_jobs"], ["D:/work/P1/queues/jobs.txt"])
+        old = {"D:/work/P1/queues/jobs.txt": dict(q, id="lane", host="h1", first=5)}
+        queues, mem = C.reg_queues(cfg, regs, old, 101)
+        self.assertEqual([x["id"] for x in queues], ["lane"])
+        self.assertEqual([m["first"] for m in mem.values()], [5])
+
+    def test_state_dir(self):
+        a = dict(host="h1", label="甲", root=self.root, queue=self.jobs, state_dir=r"d:\work\State")
+        b = dict(a, label="乙", root="D:/work/p1", queue="queues/jobs.txt", state_dir="D:/work/state/")
+        snap = dict(lanes=[a, b], alerts=[])
+        C._state_dir_dup_alerts(snap, {"hcfg": {"h1": self.h}})
+        self.assertEqual(snap["alerts"], [])
+        b["queue"] = "queues/other.txt"
+        C._state_dir_dup_alerts(snap, {"hcfg": {"h1": self.h}})
+        self.assertEqual([a["key"] for a in snap["alerts"]], ["state_dir_dup:d:/work/state"])
+
+
 class PersonShareTest(SmallTest):
     """按人的公平份额（#23）：项目算在谁名下（fleet.project_people）、调度卡的 person 与 pk、普通用户看不到别人项目的主人名。"""
 

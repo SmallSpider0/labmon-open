@@ -18,7 +18,6 @@ import hashlib
 import json
 import math
 import os
-import posixpath
 import re
 import shlex
 import statistics
@@ -57,7 +56,7 @@ from .health import LEASE_WARN_H, job_needs_gpu, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, cached_json, file_sig, last_probe_path as _last_probe_path, load_json, probe_cleared_map as _cleared_map, project_state_lock as _project_state_lock, save_json, snapshot, state_dir, valid_probe_ts as _valid_probe_ts, write_atomic
 from .worker.measure import UNACCT_FIELDS
-from .worker.pure import clean_dep_pairs, override_hit, plan_skew, probe_hashes
+from .worker.pure import clean_dep_pairs, list_key, norm_path, override_hit, path_key, plan_skew, probe_hashes
 from .worker.sched import dur_tier
 from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, crash_views, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
@@ -124,6 +123,11 @@ SHARED_DEAD_GRACE_S = 120     # 共享队列 worker 升级/拉起或单轮瞬时
 
 # ---------------- 探针 ----------------
 def probe_spec(cfg: dict, host: dict) -> dict:
+    explicit: dict[str, str] = {}
+    for q in cfg["queues"]:
+        if not q["discover"]:
+            path = list_path(q["root"], q["jobs"])
+            explicit.setdefault(path_key(path), path)
     return {"mounts": [m["path"] for m in host["mounts"]],
             "checks": [{k: c[k] for k in ("id", "if", "cmd", "detail", "timeout") if k in c} for c in host["checks"]],
             # 本机的队列，以及已归还主机上由本机经共享盘代读的队列（readonly：只读文件，PID 属于别的机器，不查进程；已确认全跑完的带 done_sig 短路，#164）；
@@ -135,7 +139,7 @@ def probe_spec(cfg: dict, host: dict) -> dict:
                        | ({"pool": True} if is_shared_host(q["host"]) else {})
                        for q in cfg["queues"] if (q["read_via"] or q["host"]) == host["id"]],
             # 所有主机上显式登记的清单：共享盘上别的主机登记过的，自动发现时也要跳过
-            "explicit_jobs": sorted({os.path.join(q["root"], q["jobs"]) for q in cfg["queues"] if not q["discover"]}),
+            "explicit_jobs": sorted(explicit.values()),
             # worker 的状态：它在管、空着等资源的队列没有锁，不算掉了，显示它说的等待原因；被临时指令挡住的按暂停算
             "worker_status": host["worker_home"] + f"/hosts/{host['id']}/status.json", "worker_stale": STALE_S,
             "host": host["id"]}                  # current 里放行的主机不是这台时探针不查 PID（清单刚搬来、那台还在跑，#95）
@@ -164,6 +168,8 @@ def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: se
     只在登记里有的车道带 reg（跑完久了收起，_quiet）、reg_t（在用主机上的登记时刻）与 reg_live（这一轮登记还在，或暂时看不到）；monitor.toml 写的、登记改了主机的也带 reg_live；登记了的都带 reg_stop（登记的停法：
     算力池借过的主机还掉后，池的清单（pool._ours）看板搬回池里，别的照报 returned_unfinished）。
     mem：{清单路径: {id（只在登记里有的车道定下的 id，之后一直沿用）, host, root, jobs, first, seen, reg_t, reg_stop}}（项目状态目录的 reg_lanes.json，看板的时刻）。"""
+    # 旧车道记忆保留了盘符和目录大小写，沿用原来的车道名与首次发现时间。
+    mem = {path_key(k): v for k, v in mem.items()}
     found: dict = {}
     for x in regs or []:
         if x.get("state") == "unlisted" or x.get("queues") is None:
@@ -173,7 +179,7 @@ def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: se
                 continue
             # 新旧：先比在不在用，同档内按 epoch 数值（优先 added_t，回退解析 added）比较，避免跨时区字符串字典序错排（#843）
             act = x.get("state") == "active"
-            k, rank = list_path(q["root"], q["jobs"]), (act, _reg_rank_ts(q))
+            k, rank = list_key(q["root"], q["jobs"]), (act, _reg_rank_ts(q))
             if k not in found or rank > found[k][0]:
                 found[k] = (rank, x["host"], x.get("state"), q, x.get("home"))
     new = {}
@@ -189,7 +195,7 @@ def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: se
                   **({"done_sig": om["done_sig"], "done_act": om.get("done_act")} if keep_done else {})}
     from .queuectl import removed_reg_key
     active_homes = {x["host"]: x["home"] for x in regs or [] if x.get("state") == "active" and x.get("home") and not x.get("standalone")}
-    static_paths = {list_path(q.get("root"), q.get("jobs")) for q in cfg["queues"] if not q["discover"]}
+    static_paths = {list_key(q.get("root"), q.get("jobs")) for q in cfg["queues"] if not q["discover"]}
     for k, m in mem.items():
         if k in new:
             continue
@@ -219,7 +225,7 @@ def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: se
         return {"reg_home": h} if h else {}
     out, used = [], set()
     for q in cfg["queues"]:
-        k = None if q["discover"] else list_path(q.get("root"), q.get("jobs"))
+        k = None if q["discover"] else list_key(q.get("root"), q.get("jobs"))
         used.add(k)
         out.append(dict(q, host=new[k]["host"], reg_stop=new[k].get("reg_stop"), reg_shared=new[k].get("reg_shared"), **rh(new[k]),
                         reg_live=live_of(k, new[k])) if k in new else q)
@@ -229,9 +235,9 @@ def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: se
     for k in extra:
         m = new[k]
         if not m.get("id") or m["id"] in {q["id"] for q in cfg["queues"]}:
-            lid = os.path.basename(os.path.normpath(m["root"])) + "/" + m["jobs"]
+            lid = os.path.basename(norm_path(m["root"])) + "/" + norm_path(m["jobs"])
             if lid in ids:
-                lid += "@" + hashlib.sha1(os.path.normpath(m["root"]).encode()).hexdigest()[:6]
+                lid += "@" + hashlib.sha1(path_key(m["root"]).encode()).hexdigest()[:6]
             ids.add(lid)
             new[k] = m = dict(m, id=lid)
         # reg：只在登记里有的车道，收起由 _quiet 判；reg_live：这一轮登记还在（确认撤登记或登记消失满 REG_GONE_S 为 False，收起见 _quiet，#164、#431、#463；
@@ -252,7 +258,7 @@ def reg_sig(regs: list[dict] | None) -> dict[str, frozenset[tuple[str, str]]]:
             continue
         for q in x["queues"]:
             if q.get("project") and q.get("root") and q.get("jobs"):
-                out.setdefault(q["project"], set()).add((x["host"], list_path(q["root"], q["jobs"])))
+                out.setdefault(q["project"], set()).add((x["host"], list_key(q["root"], q["jobs"])))
     return {k: frozenset(v) for k, v in out.items()}
 
 
@@ -629,7 +635,7 @@ def _sync_returned_done(cfg: dict, raw_by_host: dict, sd: Path, t: float) -> Non
         for q in cfg["queues"]:
             if not (q.get("reg") and q.get("read_via") and returned.get(q["host"])):
                 continue
-            k = list_path(q.get("root"), q.get("jobs"))
+            k = list_key(q.get("root"), q.get("jobs"))
             m = mem.get(k)
             if not isinstance(m, dict) or m.get("host") != q["host"]:
                 continue
@@ -669,7 +675,7 @@ def _prune_dead_reg_lanes(cfg: dict, probes: dict, sd: Path, t: float) -> None:
         if raw is None:
             continue
         if _quiet(q, raw, returned.get(q["host"], False), t):
-            dead[list_path(q.get("root"), q.get("jobs"))] = q["host"]
+            dead[list_key(q.get("root"), q.get("jobs"))] = q["host"]
     if not dead:
         return
     with _state_lock(f):
@@ -1839,8 +1845,8 @@ def _state_dir_dup_alerts(snap: dict, work: dict) -> None:
             scope = ("host", str(hid), "")
         else:
             scope = ("shared", "")
-        st_norm = posixpath.normpath(str(ln["state_dir"]))
-        lp = list_path(ln["root"], ln["queue"]) if ln.get("root") and ln.get("queue") else str(ln.get("id") or "")
+        st_norm = path_key(ln["state_dir"])
+        lp = list_key(ln["root"], ln["queue"]) if ln.get("root") and ln.get("queue") else str(ln.get("id") or "")
         by_dir.setdefault((scope, st_norm), {}).setdefault(lp, ln)
     seen_st: set[str] = set()
     for (scope, st_norm), items in by_dir.items():
@@ -1849,14 +1855,14 @@ def _state_dir_dup_alerts(snap: dict, work: dict) -> None:
         uniq = list(items.values())
         who = "、".join(
             f"{(hcfg.get(ln['host']) or {}).get('label', ln['host'])} {ln['label']}"
-            + (f"（{ln['root']}/{ln['queue']}）" if ln.get("root") and ln.get("queue") else "")
+            + (f"（{list_path(ln['root'], ln['queue'])}）" if ln.get("root") and ln.get("queue") else "")
             for ln in uniq
         )
         key = f"state_dir_dup:{st_norm}" if st_norm not in seen_st else f"state_dir_dup:{st_norm}:{scope[1]}"
         seen_st.add(st_norm)
         snap["alerts"].append(alert(
             key, "agent",
-            f"检测到 {len(uniq)} 条不同车道共用同一状态目录 {st_norm}：{who}。"
+            f"检测到 {len(uniq)} 条不同车道共用同一状态目录 {norm_path(uniq[0]['state_dir'])}：{who}。"
             f"共用状态目录会导致 current 与完成标记互相覆盖、时间线重复显示，请用 labmon worker rm 摘除多余登记，或修改清单旁 .env 中的 QUEUE_STATE 后重新登记",
         ))
 
@@ -3133,15 +3139,15 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list[dict], glob_snap
             if hid:
                 gpu_jobs_by_host.setdefault(hid, []).append(j)
     shared_lanes = [ln for ln in snap["lanes"] if (ln.get("shared") or ln.get("pool")) and not ln.get("stale") and ln.get("root") and ln.get("queue")]
-    shared_by_sq = {(ln.get("shared"), list_path(ln["root"], ln["queue"])): ln for ln in shared_lanes if ln.get("shared")}
-    shared_by_q = {list_path(ln["root"], ln["queue"]): ln for ln in shared_lanes}
+    shared_by_sq = {(ln.get("shared"), list_key(ln["root"], ln["queue"])): ln for ln in shared_lanes if ln.get("shared")}
+    shared_by_q = {list_key(ln["root"], ln["queue"]): ln for ln in shared_lanes}
     snap_host_ids = {hd["id"] for hd in snap["hosts"]}
 
     def _collect_fits(st_dict: dict | None, h_label: str, local_by_q: dict) -> None:
         for r in (st_dict or {}).get("running") or []:
             if r.get("kind") != "queue" or r.get("project") != cfg["id"]:
                 continue
-            lp = list_path(r.get("root"), r.get("queue"))
+            lp = list_key(r.get("root"), r.get("queue"))
             lane = local_by_q.get(lp)
             if lane is None and (shared_by_sq or shared_by_q):
                 sh = r.get("shared")
@@ -3383,7 +3389,7 @@ def _idle_job_indexes(snap: dict, hd: dict, lane_host_map: dict, proj_run_gpu: l
     lane_id_by_lp: dict[str, str] = {}
     for ln in snap["lanes"]:
         if ln.get("root") and ln.get("queue"):
-            lane_id_by_lp.setdefault(list_path(ln["root"], ln["queue"]), str(ln["id"]))
+            lane_id_by_lp.setdefault(list_key(ln["root"], ln["queue"]), str(ln["id"]))
     snap_run_by: dict[tuple[str, str], dict] = {}
     snap_run_by_name_list: dict[str, list[dict]] = {}
     for sj in snap["jobs"]:
@@ -3399,7 +3405,7 @@ def _idle_job_indexes(snap: dict, hd: dict, lane_host_map: dict, proj_run_gpu: l
             continue
         ln_s = lane_by_id.get(sj.get("lane")) or {}
         if ln_s.get("root") and ln_s.get("queue"):
-            snap_run_by[(list_path(ln_s["root"], ln_s["queue"]), sid)] = sj
+            snap_run_by[(list_key(ln_s["root"], ln_s["queue"]), sid)] = sj
         snap_run_by_name_list.setdefault(sid, []).append(sj)
     run_name_cnt: dict[str, int] = {}
     for j in proj_run_gpu:
@@ -3426,7 +3432,7 @@ def _multi_gpu_idle_alerts(hd: dict, hs: dict, st: dict, hd_gpus: list[dict], hd
         card_pos = sorted({u2pos[u] for u in jgpus if u in u2pos})
         if not card_pos:
             card_pos = list(range(len(hd_gpus)))
-        lp_j = list_path(j.get("root"), j.get("queue")) if j.get("root") and j.get("queue") else None
+        lp_j = list_key(j.get("root"), j.get("queue")) if j.get("root") and j.get("queue") else None
         if lp_j:
             scope_tag = lane_id_by_lp.get(lp_j) or f"q-{hashlib.sha1(lp_j.encode()).hexdigest()[:8]}"
             sj = snap_run_by.get((lp_j, jname))
@@ -3563,9 +3569,9 @@ def _worker_alerts(cfg: dict, snap: dict, hd: dict, hs: dict, st: dict | None, l
                             i18n.Notice(say, "notify.throttle", {"host": hd["label"], "rate": thr,
                                                                 "jobs": ", ".join(o["name"] for o in over)})))
     # 开跑给的核数给少了、给多了（#46）与手写 ram= 虚高（#873）：worker 判的（cpu_fit / ram_fit），本项目的清单任务才报、只给会话；
-    # 车道按清单认（目录 + 清单，list_path），同时支持共有池/同盘域共享清单车道（lane.host 为 pool/pool:<id>/domain）。
+    # 车道按清单认（目录 + 清单，list_key），同时支持共有池/同盘域共享清单车道（lane.host 为 pool/pool:<id>/domain）。
     # 按类（cls：tag，否则去种子号同名）跨主机合并、循环后一起报（#91）
-    by_q = {list_path(ln["root"], ln["queue"]): ln for ln in lanes if ln.get("root") and ln.get("queue")}
+    by_q = {list_key(ln["root"], ln["queue"]): ln for ln in lanes if ln.get("root") and ln.get("queue")}
     _collect_fits(st, hd["label"], by_q)
     # drain 是整台主机的（续租预备、跑完就还、别的会话手动下的）：挡住本项目的任务时报一次，免得会话一直睡着不知道
     dr = [ln for ln in lanes if ln.get("held") == "drain" and ln.get("unfinished")]

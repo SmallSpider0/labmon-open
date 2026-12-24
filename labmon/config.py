@@ -3787,8 +3787,9 @@ def sources(cfg: dict) -> list[str]:
 
 def done_key(src: str) -> str:
     """done_when 指的文件在登记目录 files/ 下的位置（#161）：monitor.toml 里写的相对路径原样用；绝对路径、~ 开头、带 .. 的换成 _abs/<哈希>-<文件名>，不会写出 files/。"""
-    p = PurePosixPath(src)
-    if src.startswith("~") or p.is_absolute() or ".." in p.parts or not p.parts:
+    absolute = is_abs_path(src)
+    p = PurePosixPath(norm_path(src) if absolute else src)
+    if src.startswith("~") or absolute or ".." in p.parts or not p.parts:
         return f"_abs/{hashlib.sha1(src.encode()).hexdigest()[:10]}-{p.name or 'file'}"
     return str(p)
 

@@ -236,7 +236,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.unsettled = {}                   # 共享清单收尾时清单锁不上、还没提交的结果 {(队列 key, 任务, attempt 或 PID): {j, marks, gang, done, mins, rec}}：drain_unsettled 每轮重试
         self.reg_idle = {}                    # 空置计时与休眠态 {队列 key: {since, sig, sleep}}（#164；重启经 load_prev 找回）
         self.sleep_marks = {}                 # 休眠队列的标记快照 {队列 key: {任务名: done|failed}}（转休眠时记，list_state 零 I/O 合入）
-        self.peer_regs = {}                   # 别的在用主机（peer_st）登记的清单 {(目录, 清单): [(登记文件修改时间, 主机)]}（peers 一起读，registry 认同一条清单归谁，#95）
+        self.peer_regs = {}                   # 别的在用主机（peer_st）登记的清单 {清单比较键: [(登记文件修改时间, 主机)]}（peers 一起读，registry 认同一条清单归谁，#95）
         self.yielded = {}                     # 本机登记着、但别的在用主机登记得更晚的清单 {队列 key: 那台主机}（registry 不交给 tick，变了才记事件）
 
     def allow_shared_gpu(self):
@@ -1768,9 +1768,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def rekey(self, q):
         """这条清单换了登记文件名、手上在跑的还记在旧名下时（11-06 前不带目录哈希的登记搬走再搬回来，搬回来的用 qslug，#95）：
         沿用那一项、改记到新名下，不再按新名接管一次（同一个任务盯两份，收尾时一份成功一份失败）。状态目录一条清单一个，按它认。"""
-        st = os.path.normpath(q["state"])
+        st = _P.path_key(q["state"])
         for k, j in list(self.running.items()):
-            if j.get("q") and j["q"]["key"] != q["key"] and os.path.normpath(j["q"]["state"]) == st:
+            if j.get("q") and j["q"]["key"] != q["key"] and _P.path_key(j["q"]["state"]) == st:
                 old = j["q"]["key"]
                 nk = self.free_key(q, j["name"])
                 if nk not in self.running:
@@ -1790,12 +1790,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         进程已死且无 current 时不误接管也不误报中断。第一轮在接管登记着的队列之前调。
         登记着的共享清单（#581）上一个 worker 放的、进程还在的也在这里接管：current 里已没有它（worker 停着时被 queue retry --force 收回、
         别的主机接着认领了）的，shared_round 只从 current 接管就找不到它；接进来后同一轮 shared_round 核对行身份，按隔离停下（fence_stop）。"""
-        mine = {(os.path.normpath(q["root"]), q["jobs"]): q for q in queues}
+        mine = {_P.list_key(q["root"], q["jobs"]): q for q in queues}
         for j in list(self.prev.values()):
             root, jobs = j.get("root"), j.get("queue")
             if j.get("kind") != "queue" or not root or not jobs or not j.get("project"):
                 continue
-            sq = mine.get((os.path.normpath(root), jobs))
+            sq = mine.get(_P.list_key(root, jobs))
             if sq is not None and sq.get("shared"):  # 共享清单（#581）：进程还在的先接管，这一轮 shared_round 照常核对；current 里已没有它的（被 --force 收回）按隔离停下
                 name, pid = j.get("name"), j.get("pid")
                 if (name and pid and not any(r.get("name") == name and r.get("pid") == pid for r in self.running.values())
@@ -2081,7 +2081,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         out, bad = [], []
         allowed = self.allowed_projects()
         seen_foreign = set()
-        prev_q = {(os.path.normpath(j.get("root") or ""), j.get("queue")) for j in getattr(self, "prev", {}).values() if j.get("kind") == "queue"}
+        prev_q = {_P.list_key(j.get("root"), j.get("queue")) for j in getattr(self, "prev", {}).values() if j.get("kind") == "queue"}
         for f, reg, rsig, mtime, changed in _Q.regs(self.p.queues, cache=self.reg_cache, with_meta=True):
             if isinstance(reg, Exception):
                 bad.append((f, reg))
@@ -2105,7 +2105,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self.sleep_marks.pop(key, None)
                 idle = None
             try:
-                if idle and idle.get("sleep") and not self.lane(key) and (os.path.normpath(root), jobs) not in prev_q:
+                if idle and idle.get("sleep") and not self.lane(key) and _P.list_key(root, jobs) not in prev_q:
                     jsig = _P.file_sig(os.path.join(root, jobs))
                     if jsig == idle.get("sig"):
                         q = dict(_Q.load_queue(reg, read_env=False), file=f, _mtime=mtime, _rsig=rsig, _reg=reg,
@@ -2130,7 +2130,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         keep, yielded = [], {}
         for q in out:
             mine = (q["_mtime"], self.host)
-            win = max(self.peer_regs.get((os.path.normpath(q["root"]), q["jobs"]), []) + [mine])
+            win = max(self.peer_regs.get(_P.list_key(q["root"], q["jobs"]), []) + [mine])
             if win == mine:
                 keep.append(q)
                 continue
@@ -2359,7 +2359,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if since is not None and now - float(since) >= _P.ANTI_FRAG_WAIT_S:
             return None
         pool_id = q["shared"]
-        list_pk = _P.path_key(_P.list_path(q.get("root"), q.get("jobs")))
+        list_pk = _P.list_key(q.get("root"), q.get("jobs"))
         cands = []
         for h, pst in sorted((self.peer_st or {}).items()):
             if h == self.host or not isinstance(pst, dict):
@@ -2659,13 +2659,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """在跑的清单任务所在清单这一轮已是共享清单（worker add 到共享清单入口原地转来的，#581、#671）：收尾前就换成共享的这份，
         finish 按共享的规矩在清单锁内核对行身份再写标记、删行，不再用整条清单不加锁的 drop_current 改 current（池内别的主机正在同一把锁里认领）。
         按状态目录认（同 rekey）；只往共享换。也管 worker add 把在跑的整条清单登记到池（池内成员原地接着跑）。"""
-        sq = {os.path.normpath(q["state"]): q for q in queues if q.get("shared")}
+        sq = {_P.path_key(q["state"]): q for q in queues if q.get("shared")}
         if not sq:
             return
         for j in self.running.values():
             q = j.get("q")
             if j.get("kind") == "queue" and q and not q.get("shared"):
-                j["q"] = sq.get(os.path.normpath(q["state"]), q)
+                j["q"] = sq.get(_P.path_key(q["state"]), q)
 
     def _idle_start(self, q, now, was_active=False):
         """首次见到空队列时推算空置起点（#164）：本轮刚跑完的从现在起算；重启或升级后首次见到的取登记时刻（added_t）与用量历史最晚结束（t1）
@@ -2673,8 +2673,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if was_active:
             return now
         t_add = q.get("added_t") or 0
-        rn = os.path.normpath(q["root"])
-        t_hist = max((h.get("t1") or 0 for h in self.hist if not h.get("shared_hist") and h.get("queue") == q["jobs"] and os.path.normpath(h.get("root") or "") == rn), default=0)
+        key = _P.list_key(q["root"], q["jobs"])
+        t_hist = max((h.get("t1") or 0 for h in self.hist if not h.get("shared_hist") and h.get("queue") and _P.list_key(h.get("root"), h["queue"]) == key), default=0)
         since = max(t_add, t_hist)
         return min(now, since) if since else now
 
@@ -2975,7 +2975,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         except FileNotFoundError:
             return None
         f = os.path.join(d, "usage.jsonl")
-        if any(h.get("project") == q["project"] and h.get("name") == name and h.get("root") == q["root"] and h.get("queue") == q["jobs"]
+        if any(h.get("project") == q["project"] and h.get("name") == name and _P.same_list(q, h.get("root"), h.get("queue"))
                and h.get("attempt") == att and (h.get("t0") or 0) >= t0 - 5 for h in _C.load_jsonl(f, strict=True)):
             return None
         try:

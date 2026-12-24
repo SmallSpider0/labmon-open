@@ -331,7 +331,7 @@ def external_run_dirs(data_root, project, root, jobs):
     j_str = str(jobs or "")
     stem_src = j_str[:-4] if j_str.lower().endswith(".txt") else j_str
     stem = re.sub(r"[^A-Za-z0-9_-]+", "_", stem_src).strip("_") or "queue"
-    digest = hashlib.sha1(path_key(list_path(root, j_str)).encode("utf-8")).hexdigest()[:6]
+    digest = hashlib.sha1(list_key(root, j_str).encode("utf-8")).hexdigest()[:6]
     slug = "%s_%s" % (stem, digest)
     base = list_path(data_root, "runs/%s/%s" % (project, slug))
     return list_path(base, "state"), list_path(base, "logs"), slug
@@ -1073,7 +1073,7 @@ def pool_hold_key(q, name):
     """共享清单单条任务的跨主机规范预约键 [list_pk, name]（#798）：按清单规整路径键 + 任务名认，不受各机 qslug 差异影响。"""
     if not isinstance(q, dict) or not q.get("root") or not q.get("jobs") or not name:
         return None
-    return [path_key(list_path(q["root"], q["jobs"])), str(name)]
+    return [list_key(q["root"], q["jobs"]), str(name)]
 
 
 def pool_hold_pick(cands, cur_holders=(), hyst=120, bucket=60):
@@ -1116,10 +1116,15 @@ def pool_hold_pick(cands, cur_holders=(), hyst=120, bucket=60):
     return best
 
 
+def list_key(root, jobs):
+    """清单比较键，登记、在跑任务与采集共用。"""
+    return path_key(list_path(root, jobs))
+
+
 def same_list(q, root, jobs):
     """登记 q（dict，含 root/jobs）是不是这条清单（ROOT、JOBS）：拼起来规整后是同一个清单文件就算
     （./q.txt、a/../q.txt 与 q.txt 是同一条，#18；ROOT/JOBS 从哪里断开都一样，#77；Windows 路径不区分大小写，#403）。"""
-    return bool(q.get("root") and q.get("jobs")) and path_key(list_path(q["root"], q["jobs"])) == path_key(list_path(root, jobs))
+    return bool(q.get("root") and q.get("jobs")) and list_key(q["root"], q["jobs"]) == list_key(root, jobs)
 
 
 _SENSITIVE_POSIX_ROOTS = (

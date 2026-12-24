@@ -1779,7 +1779,7 @@ def host_work_disk(e: DB.JsonRow, hcfg: DB.JsonRow | None = None, t: float | Non
         idle_days = int((t - m) // 86400) if m and t > m else 0
         # 优先使用 WorkDisk.summary 记录的真实目录 dir 或登记映射，绝不盲目用 pid 反推物理路径
         rel_dir = wp.get("dir") or reg_dir_by_pid.get(pid) or f"projects/{pid}"
-        full_dir = rel_dir if rel_dir.startswith("/") else f"{root_clean}/{rel_dir}" if root_clean else rel_dir
+        full_dir = rel_dir if WP.is_abs_path(rel_dir) else f"{root_clean}/{rel_dir}" if root_clean else rel_dir
         rec_proj = (not is_act) and bool(m) and (t - m >= RECLAIM_DAYS * 86400) and (b >= RECLAIM_MIN_B)
         if rec_proj:
             reclaimable.append({"u": rel_dir, "path": full_dir, "project": pid, "kind": "project",

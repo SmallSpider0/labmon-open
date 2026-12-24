@@ -18,8 +18,8 @@ from . import deps as _DP
 def known_lists(p):
     """fit 用：登记过的清单 [(主机, 队列, 清单行 list_jobs)]：本机（p）的在前，别的主机（共享 HOME 下的 hosts/*/queues）按主机名排在后面，
     各按登记文件名的顺序；最后是共享登记目录（hosts/<池伪主机或 domain>/shared，#581、#671 B4）里的，主机为入口 id、队列带 shared（认领来源 id）。一次 fit 调用只读一遍。"""
-    mine = os.path.normpath(p.queues)
-    dirs = [mine] + sorted(d for d in glob.glob(os.path.join(_C.HOME, "hosts", "*", "queues")) if os.path.normpath(d) != mine)
+    mine = _P.path_key(p.queues)
+    dirs = [p.queues] + sorted(d for d in glob.glob(os.path.join(_C.HOME, "hosts", "*", "queues")) if _P.path_key(d) != mine)
     out = [(os.path.basename(os.path.dirname(d)), q, _Q.list_jobs(q)) for d in dirs for q in _Q.registry(d)[0]]
     for d in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", _P.SHARED_SUB))):
         ph = os.path.basename(os.path.dirname(d))
@@ -439,10 +439,12 @@ def fit_list(p, root, jobs, project, hosts):
     状态过期的写明没算。按清单顺序逐行，每行先在这次分到车道最少的那台上试（一样少的按 hosts 的顺序），判断同单行的 fit（FitHost.open）；
     哪台都放不下的到此为止，其余排在后面。只回答此刻放得下多少：怎么拆清单、开不开由实验会话定。"""
     now = _C.time.time()
-    root = os.path.abspath(root)
-    path = os.path.normpath(os.path.join(root, jobs))
+    if not _P.is_abs_path(root):
+        root = os.path.abspath(root)
+    path = _P.list_path(root, jobs)
+    key = _P.path_key(path)
     lists = known_lists(p)
-    reg = next(((h, q) for h, q, _ in lists if os.path.normpath(os.path.join(q["root"], q["jobs"])) == path), None)
+    reg = next(((h, q) for h, q, _ in lists if _P.same_list(q, root, jobs)), None)
     if reg:
         q = dict(reg[1], _host=reg[0])
         if project and q["project"] != project:
@@ -473,7 +475,7 @@ def fit_list(p, root, jobs, project, hosts):
         if st is None:
             skip[h] = why
             continue
-        running |= {j["name"] for j in st.get("running") or [] if os.path.normpath(os.path.join(j.get("root") or "", j.get("queue") or "")) == path}
+        running |= {j["name"] for j in st.get("running") or [] if _P.list_key(j.get("root"), j.get("queue")) == key}
         fh = FitHost(h, st, hist, fit_eta(hp), resets=resets)
         hit = fh.project_hit(q["project"])
         if hit or not fh.cards:
