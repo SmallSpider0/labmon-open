@@ -42,7 +42,7 @@
 | 30 | 主机缺省值、worker 过期门槛 | `config.host_defaults`、`config.PORT` | [→](concepts/core.md#c30) |
 | 31 | 用户级主机清单（在用与全部） | `config.user_hosts`、`config.active_hosts` | [→](concepts/core.md#c31) |
 | 32 | 项目 ID 口径与核对 | `config.load`、`projects.project_ids` | [→](concepts/core.md#c32) |
-| 33 | 队列登记 | `worker.pure.list_path`、`worker.pure.same_list` | [→](concepts/worker.md#c33) |
+| 33 | 队列登记 | `worker.pure.list_path`、`worker.pure.list_key`、`worker.pure.same_list` | [→](concepts/worker.md#c33) |
 | 34 | 清单停止请求文件 | worker `queue_stop_path`、`write_queue_stop` | [→](concepts/worker.md#c34) |
 | 35 | 一条清单只归一台与改名重键 | worker `main`、`Worker.registry`、`Worker.adopt_left` | [→](concepts/worker.md#c35) |
 | 36 | 清单登记全局视图 | `overview._regs` | [→](concepts/worker.md#c36) |
@@ -206,7 +206,7 @@
 | 194 | 项目级「可用算力范围」动态求值与管理入口 | `projects.compute` / `compute_scope` / `compute_view` / `check_compute_target` / `set_compute` / `replace_compute_host` | [→](concepts/pool.md#c194) |
 | 195 | 全站分段进度条与主机页实测/记账竖标分离 | `segBar` | [→](concepts/ui.md#c195) |
 | 196 | GPU 竖柱阵列（组内页）与全站唯一主机卡片 | `gpuTiles`、唯一主机卡 `hostCard` + `hostGpuBlock` | [→](concepts/ui.md#c196) |
-| 197 | worker 跨平台薄 OS 适配层 | `worker.pure.norm_path`、`worker.osutil` | [→](concepts/worker.md#c197) |
+| 197 | worker 跨平台薄 OS 适配层 | `worker.pure.is_abs_path`、`norm_path`、`worker.osutil` | [→](concepts/worker.md#c197) |
 | 198 | 出站 HTTPS Agent 通道 | `config.TRANSPORT_MODES` / `host_transport` / `is_agent` / `share_host` | [→](concepts/worker.md#c198) |
 | 199 | HTTP 静态哈希缓存 | `collect.static_assets`、`collect.render_page` | [→](concepts/core.md#c199) |
 | 200 | 看板内嵌两层使用说明 | `overview_js/help.js`（`helpTip`） | [→](concepts/ui.md#c200) |

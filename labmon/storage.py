@@ -21,9 +21,15 @@ class HostStorage(TypedDict, total=False):
     read_storage: list[str]
 
 
+def _trim_root(path: str) -> str:
+    """去掉尾斜杠时保留 Windows 盘根。"""
+    trimmed = path.rstrip("/")
+    return path[:3] if len(trimmed) == 2 and WP.WIN_DRIVE_RE.match(path) else trimmed
+
+
 def mount_roots(shared: object) -> list[str]:
     values = shared if isinstance(shared, (list, tuple)) else [shared]
-    return [s.strip().rstrip("/") for s in values if isinstance(s, str) and s.strip()]
+    return [_trim_root(s.strip()) for s in values if isinstance(s, str) and s.strip()]
 
 
 def shared_mounts(shared: object) -> list[str]:
@@ -68,7 +74,7 @@ def public_root(h: Mapping[str, Any], *, home_kind: str | None = None) -> str:
     if h.get("data_root_defaulted"):
         return ""
     work = storage_root(h)
-    return shared_mount_for(_shared(h), work) or work.rstrip("/")
+    return shared_mount_for(_shared(h), work) or _trim_root(work)
 
 
 def host_storage(h: Mapping[str, Any], cfg: Mapping[str, Any] | None = None) -> HostStorage:

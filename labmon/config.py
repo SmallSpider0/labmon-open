@@ -20,7 +20,7 @@ import shlex
 import threading
 import time
 import tomllib
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, ParamSpec, Protocol, Sequence, TypeGuard, TypedDict, TypeVar, cast
 from urllib.parse import urlsplit
 
@@ -28,7 +28,7 @@ from . import storage
 from .records import log_events
 from .storage import mount_roots, public_root as public_resource_root, shared_mount_for, shared_mounts  # noqa: F401 — 共享挂载查询沿用原入口
 from .state import file_sig, state_root, write_atomic
-from .worker.pure import DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_abs_path, is_pool_id, is_shared_host, norm_path, parse_iso_time, parse_tz_offset, path_parts, path_under, pool_host_id, pool_id_of, tz_from_offset  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, has_path_anchor, is_abs_path, is_win_relative, is_pool_id, is_shared_host, norm_path, parse_iso_time, parse_tz_offset, path_parts, path_under, pool_host_id, pool_id_of, tz_from_offset  # noqa: F401 — 与 worker 共用唯一实现
 
 if TYPE_CHECKING:
     _P = ParamSpec("_P")
@@ -933,6 +933,8 @@ def host_defaults(h: dict) -> dict:
     if tr == "agent" and not h.get("worker"):
         h["worker"] = "auto"
     h.setdefault("label", h["id"])
+    if is_win_relative(h["data_root"]):
+        raise ConfigError(f"主机 {hid} 的 data_root 不能依赖当前盘符或盘内当前目录")
     dr_base = _norm_win_path(str(h["data_root"])).rstrip("/")
     h.setdefault("worker_home", dr_base + "/" + storage.DEFAULT_WORKER_HOME_DIR)
     if standalone:
@@ -3786,9 +3788,11 @@ def sources(cfg: dict) -> list[str]:
 
 
 def done_key(src: str) -> str:
-    """done_when 指的文件在登记目录 files/ 下的位置（#161）：monitor.toml 里写的相对路径原样用；绝对路径、~ 开头、带 .. 的换成 _abs/<哈希>-<文件名>，不会写出 files/。"""
-    p = PurePosixPath(src)
-    if src.startswith("~") or p.is_absolute() or ".." in p.parts or not p.parts:
+    """done_when 指的文件在登记目录 files/ 下的位置（#161）：monitor.toml 里写的相对路径原样用；带根分隔符或盘符、~ 开头、带 .. 的换成 _abs/<哈希>-<文件名>，不会写出 files/。"""
+    anchored = has_path_anchor(src)
+    path = norm_path(src) if anchored else src
+    p = PureWindowsPath(path) if is_win_relative(src) else PurePosixPath(path)
+    if src.startswith("~") or anchored or ".." in p.parts or not p.parts:
         return f"_abs/{hashlib.sha1(src.encode()).hexdigest()[:10]}-{p.name or 'file'}"
     return str(p)
 

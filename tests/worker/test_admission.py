@@ -22,6 +22,44 @@ from tests.scenario import _fake_launch_for  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
+class WindowsListPathTest(SmallTest):
+    def test_absolute_paths(self):
+        from labmon.worker import pure as P
+        for raw in ("D:", "D:work", r"\work\p1"):
+            with self.subTest(raw=raw):
+                self.assertFalse(P.is_abs_path(raw))
+                self.assertFalse(P.is_abs_path(P.norm_path(raw)))
+                self.assertFalse(P.is_abs_path(P.path_key(raw)))
+                self.assertFalse(P.is_abs_path(P.list_path(raw, "q.txt")))
+                self.assertTrue(P.sensitive_root_reason(raw))
+        for raw in ("D:/", "D:\\", r"\\srv\share", "/work"):
+            with self.subTest(raw=raw):
+                self.assertTrue(P.is_abs_path(raw))
+                self.assertTrue(P.is_abs_path(P.norm_path(raw)))
+        self.assertEqual(P.path_parts(r"D:\work\p1"), ["D:", "work", "p1"])
+        self.assertFalse(P.path_under("D:/work", "D:"))
+
+    def test_cli_rejects_incomplete_paths_before_lookup(self):
+        from labmon.worker import cli
+        with mock.patch.object(cli._C, "Paths") as paths, mock.patch("sys.stderr"):
+            for cmd in ("add", "rm", "fit"):
+                for root, jobs in [("D:", "q.txt"), (r"\work\p1", "q.txt"), ("D:/work", "D:q.txt")]:
+                    args = [cmd, root, jobs, "--host", "h1", "--project", "p1"]
+                    with self.subTest(args=args), self.assertRaises(SystemExit) as exc:
+                        cli.main(args + (["--list"] if cmd == "fit" else []))
+                    self.assertEqual(exc.exception.code, 2)
+            paths.assert_not_called()
+
+    def test_list_paths_and_stop(self):
+        from labmon.worker import common, ops
+        for raw in ("D:", "D:q.txt", r"\work\q.txt"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(ops._safe_list_paths("/work", raw))
+                self.assertIsNone(ops._safe_list_paths(raw, "q.txt"))
+                with self.assertRaises(ValueError):
+                    common.queue_stop_path("file:" + raw)
+
+
 class AdmissionTest(WorkerBase, LargeTest):
     """3b 准入：按记账放行、历史估计、tag 限额、单元申请、暂停与停法。"""
 
@@ -717,6 +755,37 @@ class AdmissionUnitTest(UnitBase, MediumTest):
         self.assertIn("可以开车道并行：卡 1", self.fit_out(["x_s1"])["x_s1"])
         self.fit_two_cards(running=[], info=gs, guest={"back": []}, room={"owner": ["GPU-a"], "gpus": {"GPU-a": 0.0, "GPU-b": 37300.0}, "keep": {"GPU-b": 10200}})
         self.assertIn("可以开车道并行：卡 1", self.fit_out(["b_s1"])["b_s1"])
+
+    def test_windows_rekey(self):
+        q, = self.hosts.queues({"L": ["j1|true"]}, project="bp")
+        old = dict(q, key="old", state=r"d:\Work\L\state")
+        self.w.running["old"] = dict(running_job("j1", "bp"), q=old, key="old")
+        self.w.active.add("old")
+        self.w.rekey(dict(q, key="new", state="D:/work/L/STATE"))
+        self.assertEqual(set(self.w.running), {"new"})
+        self.assertEqual(self.w.active, {"new"})
+        self.w.running.clear()
+
+    def test_windows_peer_and_idle_history(self):
+        q = dict(root="D:/work/L", jobs="jobs/q.txt")
+        job = running_job("j1", "bp", root=r"d:\WORK\l", queue=r"jobs\Q.txt")
+        self.hosts.status("u", running=[job])
+        cur = ("j1", 1, 10, None)
+        self.assertEqual(self.m.run_elsewhere("t", q, cur, set()), "u")
+        self.assertIsNone(self.m.run_elsewhere("t", dict(q, jobs="jobs/b.txt"), cur, set()))
+        self.w.hist = [dict(job, t1=20)]
+        self.assertEqual(self.w._idle_start(q, 30), 20)
+
+    def test_windows_fit_list(self):
+        self.hosts.queues({"L": ["j_s1|true", "j_s2|true"]}, project="bp")
+        self.hosts.register("t", "L", "bp")
+        lists = self.m.known_lists(self.m.Paths("t"))
+        lists[0][1].update(root=r"d:\Work\L", jobs=r"jobs\q.txt")
+        self.fit_two_cards(running=[running_job("j_s1", "bp", root="D:/WORK/L", queue=r"jobs\q.txt")])
+        with mock.patch.object(self.m, "known_lists", return_value=lists):
+            rc, out = self.fit_list_out("D:/work/L", project=None)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("还会跑 1 行，在跑 j_s1", out)
 
     def test_fit_list_skips_row_in_current(self):
         # Codex 审 #49：放行它的主机状态过期了，状态目录的 current 还写着它在跑：不再分给别的主机（旧代码只看新鲜主机状态里的 running）

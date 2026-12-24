@@ -642,8 +642,8 @@ def run_elsewhere(host, q, cur, gone):
             continue
         try:
             st = json.loads(_C.read(f, "{}") or "{}")
-            if any(j.get("kind") == "queue" and j.get("name") == name and j.get("queue") == q["jobs"]
-                   and os.path.normpath(j.get("root") or "") == os.path.normpath(q["root"]) for j in st.get("running") or []):
+            if any(j.get("kind") == "queue" and j.get("name") == name and _P.same_list(q, j.get("root"), j.get("queue"))
+                   for j in st.get("running") or []):
                 return h
         except (ValueError, TypeError, AttributeError):
             continue

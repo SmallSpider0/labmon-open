@@ -26,7 +26,6 @@ import hmac
 import json
 import math
 import os
-import posixpath
 import re
 import secrets
 import struct
@@ -49,7 +48,7 @@ from . import util
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_shared_users, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, release_user_session_notifies, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
-from .worker.pure import _rel_t1
+from .worker.pure import _rel_t1, is_abs_path, is_win_relative, norm_path
 from .worker.pure import CRASH_PREFIX, DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, target_pause_view, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import qslug  # noqa: F401 — 与 worker 共用队列 slug 唯一实现
 
@@ -1925,7 +1924,7 @@ def need_pause(who: Ident, pid: str, host: str | None = None, snap: dict | None 
 
 
 def _nrm(root: str) -> str:
-    return posixpath.normpath(str(root or ""))
+    return norm_path(root)
 
 
 def reg_projects(snap: dict, root: str, jobs: str, host: str | None = None) -> set:
@@ -1938,7 +1937,9 @@ def need_list(who: Ident, root: str, jobs: str, pid: str, snap: dict | None = No
     """worker add、搬登记（普通用户）：同一条清单已登记在别的项目名下时拒绝（worker add 会把别处的登记搬过来、改成这个项目）。"""
     if who.role == "admin":
         return
-    if not posixpath.isabs(root):
+    if is_win_relative(jobs):
+        raise Denied(400, "清单文件 JOBS 不能依赖当前盘符或盘内当前目录")
+    if not is_abs_path(root):
         raise Denied(400, "清单目录 ROOT 要用绝对路径")
     other = reg_projects(snapshot() if snap is None else snap, root, jobs) - {pid}
     if other:

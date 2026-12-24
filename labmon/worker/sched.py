@@ -3602,7 +3602,7 @@ class SchedMixin(_C.WorkerHomeMixin):
                         continue
                     try:
                         o = _Q.load_queue(reg, read_env=False)
-                        self.peer_regs.setdefault((os.path.normpath(o["root"]), o["jobs"]), []).append((mtime, h))
+                        self.peer_regs.setdefault(_P.list_key(o["root"], o["jobs"]), []).append((mtime, h))
                     except (OSError, ValueError, KeyError, TypeError, AttributeError):
                         continue
             for h in [h for h in rcache if h not in self.peer_st]:

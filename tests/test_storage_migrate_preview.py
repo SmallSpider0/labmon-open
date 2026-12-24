@@ -104,6 +104,15 @@ class ScanTests(MediumTest):
             self.assertEqual([r["path"] for r in preview.scan_history(root, report, "east")], ["stray_dir"])
             self.assertEqual([r["path"] for r in preview.scan_history(root, report, "west")], names)
 
+    def test_windows_link_targets(self):
+        with TemporaryDirectory() as tmp:
+            link = Path(tmp) / "link"
+            for target in ("D:", "D:work", r"\work\p1"):
+                with self.subTest(target=target):
+                    link.symlink_to(target)
+                    self.assertTrue(preview._risks(link, lambda: None))
+                    link.unlink()
+
     def test_layout_and_risks(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

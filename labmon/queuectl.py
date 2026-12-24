@@ -71,7 +71,7 @@ def check_queue_path(root: str, jobs: str) -> tuple[str, str]:
         raise QueueError(400, f"清单目录 root 必须是绝对路径：{r_raw}")
     if ".." in WP.path_parts(r_raw):
         raise QueueError(400, f"清单目录 root 不允许包含 .. 路径穿越：{r_raw}")
-    if WP.is_abs_path(j_raw):
+    if WP.has_path_anchor(j_raw):
         raise QueueError(400, f"清单文件 jobs 必须是相对 root 的路径：{j_raw}")
     if ".." in WP.path_parts(j_raw):
         raise QueueError(400, f"清单文件 jobs 不允许包含 .. 路径穿越：{j_raw}")
@@ -346,6 +346,8 @@ def check_user_root_fence(who: U.Ident | None, root: str, pool_cfg: dict | None 
     fence: tuple[str | None, bool] = (None, False)
     if who is None:
         return fence
+    if WP.is_win_relative(root) or WP.is_win_relative(jobs):
+        raise QueueError(400, "清单路径不能依赖当前盘符或盘内当前目录")
     nr = WP.norm_path(root)
     account = _directory_account(who, project, nr, jobs, existing=existing, source=registered_source)
     path = WP.list_path(nr, jobs) if jobs else nr
@@ -436,7 +438,7 @@ def validate_new_queue_name(jobs: str) -> str:
     if "\x00" in jobs or "\r" in jobs or "\n" in jobs:
         raise QueueError(400, "清单文件名包含非法控制字符")
     raw = jobs.strip()
-    if WP.is_abs_path(raw):
+    if WP.has_path_anchor(raw):
         raise QueueError(400, f"新清单文件名必须是相对路径：{raw}")
     parts = WP.path_parts(raw)
     if not parts or ".." in parts:
@@ -1024,7 +1026,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
         raise QueueError(400, "缺少清单文件名 jobs")
     if root is not None:
         check_queue_path(root, jobs)
-    elif "\x00" in jobs or "\r" in jobs or "\n" in jobs or WP.is_abs_path(jobs) or ".." in WP.path_parts(jobs):
+    elif "\x00" in jobs or "\r" in jobs or "\n" in jobs or WP.has_path_anchor(jobs) or ".." in WP.path_parts(jobs):
         raise QueueError(400, f"清单文件 jobs 路径无效：{jobs}")
 
     snap = snapshot() if snap is None else snap
@@ -1403,7 +1405,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
         if "\x00" in root or "\r" in root or "\n" in root or not WP.is_abs_path(root) or ".." in WP.path_parts(root):
             raise QueueError(400, f"清单目录 root 无效：{root}")
     elif jobs is not None:
-        if "\x00" in jobs or "\r" in jobs or "\n" in jobs or WP.is_abs_path(jobs) or ".." in WP.path_parts(jobs):
+        if "\x00" in jobs or "\r" in jobs or "\n" in jobs or WP.has_path_anchor(jobs) or ".." in WP.path_parts(jobs):
             raise QueueError(400, f"清单文件 jobs 无效：{jobs}")
 
     snap = snapshot() if snap is None else snap
@@ -2309,7 +2311,7 @@ def _resolve_env_disk_fallback(
     if "\x00" in src_jobs or "\r" in src_jobs or "\n" in src_jobs:
         raise QueueError(400, f"--env-from 清单路径包含非法控制字符：{src_jobs}")
     j_raw = src_jobs.strip()
-    if WP.is_abs_path(j_raw) or ".." in WP.path_parts(j_raw):
+    if WP.has_path_anchor(j_raw) or ".." in WP.path_parts(j_raw):
         raise QueueError(400, f"--env-from 清单路径无效：{src_jobs}")
     nj_chk = WP.norm_path(j_raw)
     if not nj_chk.endswith(".txt") or nj_chk == ".txt" or nj_chk.endswith("/.txt"):
@@ -2392,7 +2394,7 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
             return reg
         return _resolve_env_disk_fallback(who, project, sh, sj, root=root, snap=snap, ssh_fn=ssh_fn)
 
-    if WP.is_abs_path(raw) or ".." in WP.path_parts(raw):
+    if WP.has_path_anchor(raw) or ".." in WP.path_parts(raw):
         raise QueueError(400, f"--env-from 清单路径无效：{raw}")
     if root is not None:
         check_queue_path(root, raw)

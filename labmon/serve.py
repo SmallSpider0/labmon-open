@@ -100,7 +100,6 @@ import gzip
 import hashlib
 import json
 import math
-import os
 import re
 import secrets
 import signal
@@ -2711,8 +2710,8 @@ class Handler(BaseHTTPRequestHandler):
             for it in items:
                 pid, root, jobs, host = (it[k] for k in ("project", "root", "jobs", "host"))
                 U.need_project(who, pid)
-                U.need_reg(who, host, root, jobs, pid, snap)
                 U.need_list(who, root, jobs, pid, snap)
+                U.need_reg(who, host, root, jobs, pid, snap)
         else:
             pid_r, hid_r = _str_field(body, "project"), _str_field(body, "host")
             U.need_project(who, pid_r)
@@ -5767,14 +5766,14 @@ def _reg_items(body: dict, move: bool) -> list[dict]:
 
 
 def _qname(root: str, jobs: str) -> str:
-    return f"{root.rstrip('/')}/{jobs}"
+    return U.list_path(root, jobs)
 
 
 def _running(hid: str, root: str, jobs: str) -> list[str]:
     """全局快照里这台主机上这条清单正在跑的任务名（移除登记前查：在跑的不让移除）。"""
     e = next((x for x in (snapshot().get("hosts") or []) if x["id"] == hid), {})
-    same = lambda j: os.path.normpath(j.get("root") or "") == os.path.normpath(root) and j.get("queue") == jobs   # noqa: E731
-    return [j.get("name") or "?" for j in ((e.get("status") or {}).get("running") or []) if same(j)]
+    return [j.get("name") or "?" for j in ((e.get("status") or {}).get("running") or [])
+            if U.same_list({"root": j.get("root"), "jobs": j.get("queue")}, root, jobs)]
 
 
 def _qlist(qs: list[str]) -> str:
