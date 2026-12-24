@@ -901,10 +901,12 @@ function laneGaps(l, js, hb, dcArg = null, vp = null) {
   const att = rowAtt(l, l.host, "lane", dc);
   const run = [...js.filter(j => j.status !== "queued" && j.start_ts).map(j => [j.start_ts, j.status === "running" ? NOW : j.end_ts || NOW]),
     ...att.map(x => [x.t0, x.t1])].sort((x, y) => x[0] - y[0]);
+  const truncSince = tlHistTruncatedSince(D);
   const gaps = [];
   let end = null;
   for (const [a, b] of run) {
-    if (end != null && a - end > GAP_S) gaps.push([end, a, false]);
+    // 轻投影截断水位之前的历史区间可能夹杂被省略的已完成任务，不跨截断边界伪造历史空档
+    if (end != null && a - end > GAP_S && (truncSince == null || end >= truncSince)) gaps.push([end, a, false]);
     end = Math.max(end ?? b, b);
   }
   // 还有排队任务、却没有在跑的：从上一个结束到现在超过 600s 为当前空档；尚不足 600s 时记下失效时刻（#1726）

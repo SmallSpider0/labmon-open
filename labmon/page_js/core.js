@@ -346,9 +346,24 @@ function resetTlFullHist(pid = "") {
   TL_JOBS_CACHE = {d: null, jobs: null, len: -1, ver: -1, pid: "", out: null};
   etagClear("snapshot_full.json");
 }
+function tlFullHistMatches(d = D) {
+  return !!(d && d === D && d.lite && LIVE && TL_FULL_HIST.projectId === d.id);
+}
+function tlFullHistCovered(d = D) {
+  if (!tlFullHistMatches(d) || !TL_FULL_HIST.loaded) return false;
+  const curRev = d.revisions?.jobs || "";
+  return !curRev || TL_FULL_HIST.forRev === curRev;
+}
+// 仅在轻投影确实省略了任务且当前全量历史尚未覆盖该快照时返回截断水位（timeline_since）；否则返回 null
+function tlHistTruncatedSince(d = D) {
+  if (!d?.lite || !((d.lite_meta?.jobs_omitted || 0) > 0)) return null;
+  const since = d.lite_meta?.timeline_since;
+  if (!Number.isFinite(since)) return null;
+  return tlFullHistCovered(d) ? null : since;
+}
 function tlJobsOf(d = D) {
   const base = d?.jobs || [];
-  if (!d || d !== D || !d.lite || !LIVE || TL_FULL_HIST.projectId !== d.id || !TL_FULL_HIST.jobs.length) return base;
+  if (!tlFullHistMatches(d) || !TL_FULL_HIST.jobs.length) return base;
   if (TL_JOBS_CACHE.d === d && TL_JOBS_CACHE.jobs === base && TL_JOBS_CACHE.len === base.length
       && TL_JOBS_CACHE.ver === TL_FULL_HIST.ver && TL_JOBS_CACHE.pid === TL_FULL_HIST.projectId) {
     return TL_JOBS_CACHE.out;
@@ -371,7 +386,7 @@ function tlWantsFullHist(range) {
   if (!LIVE || !D?.lite || !((D.lite_meta?.jobs_omitted || 0) > 0)) return false;
   if (!TL.v) {
     const m = LS.get("tl", "near");
-    if (m === "7d" || m === "all") return true;
+    if (m === "week" || m === "all") return true;
   }
   const r = range || (typeof tlRange === "function" ? tlRange() : null);
   if (!r || !Number.isFinite(r.t0)) return false;
@@ -380,8 +395,8 @@ function tlWantsFullHist(range) {
 }
 function shouldFetchTlFullHist(range, opts = {}) {
   if (FRAME_DESTROYED || !tlWantsFullHist(range)) return false;
+  if (tlFullHistCovered(D)) return false;
   const curRev = D.revisions?.jobs || "";
-  if (TL_FULL_HIST.loaded && (!curRev || TL_FULL_HIST.forRev === curRev)) return false;
   const errKey = curRev || "__norev__";
   if (TL_FULL_HIST.errRev === errKey) {
     const backedOff = TL_FULL_HIST.errAt > 0 && (Date.now() - TL_FULL_HIST.errAt >= TL_HIST_RETRY_MS);
@@ -406,8 +421,14 @@ async function loadTlFullHist(range, opts = {}) {
     TL_FULL_HIST.errRev = null;
     TL_FULL_HIST.errAt = 0;
     if (res.notModified) {
+      const wasCovered = tlFullHistCovered(D);
       TL_FULL_HIST.loaded = true;
       TL_FULL_HIST.forRev = reqRev || null;
+      if (!wasCovered) {
+        TL_FULL_HIST.ver += 1;
+        if (FMENU === "tlhost" && filterMenuStillValid()) PENDING = true;
+        else drawTimeline();
+      }
       return false;
     }
     const body = res.body || {};

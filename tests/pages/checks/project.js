@@ -3760,10 +3760,10 @@ function registerProjectLiteP1B2(ctx) {
     run(P, 'LS.set("tl", "24h"); drawTimeline();');
     await new Promise(r => setImmediate(r));
     ok(fullCalls === 0, "近景/24h 不得提前拉取完整 snapshot.json");
-    // 切换 7d 触发一次完整 snapshot.json 拉取，并合入时间线且不修改 D.jobs / 不污染 JDET_NET
-    run(P, 'LS.set("tl", "7d"); drawTimeline();');
+    // 切换 week（7 天）触发一次完整 snapshot.json 拉取，并合入时间线且不修改 D.jobs / 不污染 JDET_NET
+    run(P, 'LS.set("tl", "week"); drawTimeline();');
     await new Promise(r => setImmediate(r));
-    ok(fullCalls === 1 && run(P, "TL_FULL_HIST.loaded"), "切 7d 应按需拉取完整 snapshot.json");
+    ok(fullCalls === 1 && run(P, "TL_FULL_HIST.loaded"), "切 week 应按需拉取完整 snapshot.json");
     ok(run(P, 'jobsOf(D.lanes[0].id).some(j => j.id === "old_pre") && jobsOf(D.lanes[0].id).some(j => j.id === "old_hist" && !j.dep_ref)'), "历史已完成任务应并入时间线");
     ok(run(P, 'depEdges(D).some(([a, b]) => a === "old_pre" && b === "old_hist")'), "历史任务间依赖连线应完整保留");
     ok(run(P, 'D.jobs.length === 2 && D.jobs.some(j => j.id === "old_hist" && j.dep_ref) && !JDET_NET.loaded'), "不得篡改 D.jobs、dep_ref 隔离或污染 JDET_NET");
@@ -3868,7 +3868,7 @@ function registerProjectLiteP1B2(ctx) {
 }
 
 function registerProjectIframeP1C(ctx) {
-  const {ok, t, ta, ovSrc, pgSrc, OV, RR, J, mkCtx, ovCtx, run, fire} = ctx;
+  const {ok, has, el, t, ta, ovSrc, pgSrc, OV, RR, J, mkCtx, ovCtx, run, fire} = ctx;
   const clone = x => JSON.parse(JSON.stringify(x));
   const mkResp = (status, body, etag = "") => ({
     ok: status >= 200 && status < 300,
@@ -4117,17 +4117,17 @@ function registerProjectIframeP1C(ctx) {
         return new Promise(() => {});
       },
     });
-    // P2-2: 失败后短期内不死循环；显式切 7d 可立即重试；退避满 30s 自动可重试
-    run(P, 'LS.set("tl", "7d"); drawTimeline();');
+    // P2-2: 失败后短期内不死循环；显式切 week 可立即重试；退避满 30s 自动可重试
+    run(P, 'LS.set("tl", "week"); drawTimeline();');
     await new Promise(r => setImmediate(r));
     ok(fullCalls === 1 && run(P, 'TL_FULL_HIST.errRev === "j1" && TL_FULL_HIST.errAt > 0'), "首次失败应记录 errRev 与 errAt");
     run(P, "drawTimeline();");
     await new Promise(r => setImmediate(r));
     ok(fullCalls === 1, "退避期内自动重绘不得死循环重试");
     failFull = false;
-    fire(P, "click", {dataset: {tl: "7d"}, matches: s => s.includes("[data-tl]"), closest: q => q.includes("[data-tl]") ? {dataset: {tl: "7d"}, matches: s => s.includes("[data-tl]")} : null});
+    fire(P, "click", {dataset: {tl: "week"}, matches: s => s.includes("[data-tl]"), closest: q => q.includes("[data-tl]") ? {dataset: {tl: "week"}, matches: s => s.includes("[data-tl]")} : null});
     await new Promise(r => setImmediate(r));
-    ok(fullCalls === 2 && run(P, "TL_FULL_HIST.loaded && !TL_FULL_HIST.errRev"), "显式切 7d 应清除 errRev 并成功重试");
+    ok(fullCalls === 2 && run(P, "TL_FULL_HIST.loaded && !TL_FULL_HIST.errRev"), "显式切 week 应清除 errRev 并成功重试");
     // 退避满 30s 自动重试
     failFull = true;
     run(P, 'TL_FULL_HIST.loaded = false; TL_FULL_HIST.errRev = "j1"; TL_FULL_HIST.errAt = Date.now() - 31000;');
@@ -4149,6 +4149,109 @@ function registerProjectIframeP1C(ctx) {
     ok(run(P, 'GF_AUTO_ALL === false && JDET_NET.status === "active"'), "取消后应恢复回 active");
     run(P, 'JDET_NET.status = "all"; selectGroupFilter("g-done-a"); selectGroupFilter("g-run-b");');
     ok(run(P, 'GF_AUTO_ALL === false && JDET_NET.status === "all"'), "手动切 all 后切换计划项不得被改回 active");
+  });
+
+  t("project", "#1741 lite 轻投影不跨 timeline_since 伪造历史空档、保留 48h 内与当前尾部空档、补拉后恢复及 week 键名修正", () => {
+    const base = clone(J("project_scale_lite.json"));
+    const lid = base.lanes[0].id, hid = base.hosts[0].id, gid = base.groups[0].id;
+    const nowTs = base.generated, since = nowTs - 48 * 3600;
+    const oldFailEnd = nowTs - 72 * 3600;
+    const oldAttEnd = nowTs - 60 * 3600;
+    const r1Start = nowTs - 10 * 3600, r1End = nowTs - 9 * 3600;
+    const r2Start = nowTs - 6 * 3600, r2End = nowTs - 5 * 3600;
+    const snap = {
+      ...base,
+      lite: true,
+      revisions: {summary: "s1", jobs: "j1", timeline: "t1", resources: "r1"},
+      content_rev: "c1",
+      lanes: [{...base.lanes[0], unfinished: 1}],
+      jobs: [
+        {id: "old_fail", lane: lid, host: hid, group: gid, status: "failed", start_ts: oldFailEnd - 3600, end_ts: oldFailEnd},
+        {id: "recent_1", lane: lid, host: hid, group: gid, status: "done", start_ts: r1Start, end_ts: r1End},
+        {id: "recent_2", lane: lid, host: hid, group: gid, status: "done", start_ts: r2Start, end_ts: r2End},
+        {id: "waiting_q", lane: lid, host: hid, group: gid, status: "queued"},
+      ],
+      attempts: [
+        {id: "old_fail", name: "old_fail", lane: lid, host: hid, t0: oldAttEnd - 1800, t1: oldAttEnd},
+      ],
+      lite_meta: {...base.lite_meta, jobs_total: 9, jobs_included: 4, jobs_omitted: 5, timeline_since: since},
+    };
+    const P = mkCtx(pgSrc, snap, {filename: "page.js"});
+    run(P, "EV = {events: {}, occ: {}, colors: {}, person_colors: {}}; render();");
+    // 1) tlWantsFullHist 识别实际周视图键名 "week"（传入 NaN 范围以单独命中预设分支），不再误认 "7d"
+    run(P, 'TL.v = null; LS.set("tl", "week");');
+    ok(run(P, "tlWantsFullHist({t0: NaN})") === true, "tlWantsFullHist 对预设 week 应返回 true");
+    run(P, 'LS.set("tl", "7d");');
+    ok(run(P, "tlWantsFullHist({t0: NaN})") === false, "tlWantsFullHist 不再识别错误键名 7d");
+    // 2) 截断态：不生成跨 timeline_since 的虚假空档，但保留 48h 内真实空档与当前尾部空档
+    ok(run(P, "tlHistTruncatedSince(D)") === since, "未补拉全量历史时应返回 timeline_since");
+    const gsLite = run(P, `laneGaps(D.lanes[0], jobsOf("${lid}"), hostBands("${hid}"))`);
+    ok(!gsLite.some(g => !g.now && !g.future && g.a < since), `轻投影不得生成跨截断边界的虚假历史空档: ${JSON.stringify(gsLite.map(g => [g.a, g.b, g.now]))}`);
+    const inner = gsLite.find(g => !g.now && !g.future && g.a === r1End && g.b === r2Start);
+    ok(!!inner && inner._explained, "48h 内真实历史空档应保留并完成归因");
+    const tail = gsLite.find(g => g.now);
+    ok(!!tail && tail.a === r2End && tail.b === nowTs, "有未完成任务且无在跑任务时当前尾部空档应保留");
+    // 渲染检查：视口覆盖 72h..now 时不应出现跨越旧失败任务的“原因未记录”
+    run(P, `TL.v = {a: ${oldFailEnd - 3600 - nowTs}, b: ${r1Start - nowTs}}; drawTimeline();`);
+    ok(!el(P, "tlbox").innerHTML.includes("原因未记录"), "轻投影跨截断边界视口不得画出原因未记录");
+    // 3) forRev 不匹配时仍视为未覆盖（防过期历史缓存提前放开截断）
+    run(P, `TL_FULL_HIST.projectId = D.id; TL_FULL_HIST.loaded = true; TL_FULL_HIST.forRev = "j0"; TL_FULL_HIST.ver += 1;`);
+    ok(run(P, "tlHistTruncatedSince(D)") === since, "TL_FULL_HIST.forRev 与当前 jobs_rev 不一致时仍视为截断态");
+    // 4) 全量历史补拉完成（forRev 匹配）后，若中间确实无任务，跨边界历史空档恢复显示
+    run(P, `TL_FULL_HIST.forRev = "j1"; TL_FULL_HIST.ver += 1; drawTimeline();`);
+    ok(run(P, "tlHistTruncatedSince(D)") === null, "全量历史覆盖当前快照后 tlHistTruncatedSince 应为 null");
+    const gsFull = run(P, `laneGaps(D.lanes[0], jobsOf("${lid}"), hostBands("${hid}"))`);
+    ok(gsFull.some(g => !g.now && !g.future && g.a === oldFailEnd && g.b === oldAttEnd - 1800)
+      && gsFull.some(g => !g.now && !g.future && g.a === oldAttEnd && g.b === r1Start),
+      "补拉全量历史后真实跨边界历史空档应完整恢复");
+    has(el(P, "tlbox").innerHTML, "原因未记录", "补拉全量历史后真实跨边界空档应重新渲染原因未记录");
+    // 5) 非 lite 全量快照到达后也恢复
+    const PFull = mkCtx(pgSrc, {...snap, lite: false, lite_meta: undefined}, {filename: "page.js"});
+    run(PFull, "EV = {events: {}, occ: {}, colors: {}, person_colors: {}};");
+    ok(run(PFull, "tlHistTruncatedSince(D)") === null, "非 lite 快照 tlHistTruncatedSince 应为 null");
+    ok(run(PFull, `laneGaps(D.lanes[0], jobsOf("${lid}"), hostBands("${hid}"))`).some(g => !g.now && g.a === oldAttEnd && g.b === r1Start),
+      "非 lite 全量快照应完整展示历史空档");
+  });
+
+  ta("project", "#1741 TL_FULL_HIST 304 确认覆盖后推进 ver 并恢复历史空档", async () => {
+    const base = clone(J("project_scale_lite.json"));
+    const lid = base.lanes[0].id, hid = base.hosts[0].id, gid = base.groups[0].id;
+    const nowTs = base.generated, since = nowTs - 48 * 3600;
+    const oldFailEnd = nowTs - 72 * 3600, r1Start = nowTs - 10 * 3600;
+    const liteSnap = {
+      ...base,
+      lite: true,
+      revisions: {summary: "s1", jobs: "j2", timeline: "t1", resources: "r1"},
+      content_rev: "c1",
+      jobs: [
+        {id: "old_fail", lane: lid, host: hid, group: gid, status: "failed", start_ts: oldFailEnd - 3600, end_ts: oldFailEnd},
+        {id: "recent_1", lane: lid, host: hid, group: gid, status: "done", start_ts: r1Start, end_ts: r1Start + 3600},
+      ],
+      attempts: [],
+      lite_meta: {...base.lite_meta, jobs_total: 3, jobs_included: 2, jobs_omitted: 1, timeline_since: since},
+    };
+    const P = mkCtx(pgSrc, liteSnap, {
+      filename: "page.js",
+      fetch: u => String(u) === "snapshot.json"
+        ? Promise.resolve(mkResp(304, null, '"full-j1"'))
+        : Promise.resolve(mkResp(304, null, '"ev"')),
+    });
+    run(P, "EV = {events: {}, occ: {}, colors: {}, person_colors: {}};");
+    run(P, `
+      ETAGS["snapshot_full.json"] = {etag: '"full-j1"', body: {id: D.id, jobs: []}};
+      TL_FULL_HIST.projectId = D.id;
+      TL_FULL_HIST.loaded = true;
+      TL_FULL_HIST.forRev = "j1";
+      TL.v = null;
+      LS.set("tl", "week");
+    `);
+    const v0 = run(P, "TL_FULL_HIST.ver");
+    ok(run(P, "tlHistTruncatedSince(D)") === since, "304 前 forRev=j1 未覆盖 j2");
+    await run(P, "loadTlFullHist();");
+    ok(run(P, "TL_FULL_HIST.ver") === v0 + 1 && run(P, 'TL_FULL_HIST.forRev === "j2" && tlHistTruncatedSince(D) === null'),
+      "304 确认覆盖后应推进 ver 并解除截断态");
+    ok(run(P, `laneGaps(D.lanes[0], jobsOf("${lid}"), hostBands("${hid}"))`).some(g => !g.now && g.a === oldFailEnd && g.b === r1Start),
+      "304 解除截断态后历史空档应恢复");
   });
 
   t("project", "#1727 P2-09 工作台连续切 5 个项目零重建热复用 iframe、命中 FRAME_SNAP 0ms 渲染且切账号/登出清空缓存", () => {
