@@ -108,7 +108,7 @@ def _safe_list_paths(root, rel):
         return None
     if any(c in root or c in rel for c in ("\x00", "\r", "\n")):
         return None
-    if _P.is_abs_path(rel) or ".." in _P.path_parts(rel):
+    if _P.is_win_relative(root) or _P.has_path_anchor(rel) or ".." in _P.path_parts(rel):
         return None
     rr = os.path.realpath(os.path.expanduser(root))
     logical = os.path.normpath(os.path.join(rr, rel))

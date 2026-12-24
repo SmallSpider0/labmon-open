@@ -517,10 +517,10 @@ def queue_stop_path(mode, root=None):
         return None
     if isinstance(mode, str) and mode.startswith("file:") and "\x00" not in mode:
         raw = mode[5:].replace("\\", "/")
-        if _P.WIN_DRIVE_RE.match(raw) or raw.startswith("//"):
+        if _P.has_path_anchor(raw):
             raise ValueError("stop 要用 boundary、term，或 file: 加清单目录内的相对路径")
         path = PurePosixPath(raw)
-        if path.parts and not path.is_absolute() and ".." not in path.parts:
+        if path.parts and ".." not in path.parts:
             if root is None:
                 return path
             base = os.path.realpath(root)

@@ -697,6 +697,9 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true", help="clean：仅预览可清理目录与大小（缺省行为）")
     ap.add_argument("--yes", action="store_true", help="clean：确认执行清理（否则仅预览）")
     a = ap.parse_args(argv)
+    if a.cmd in ("add", "rm") or (a.cmd == "fit" and a.list):
+        if any(_P.is_win_relative(arg) for arg in a.args):
+            ap.error("清单路径不能依赖当前盘符或盘内当前目录")
     if a.par is not None:
         if a.cmd != "add":
             ap.error("--par 只用于 add")

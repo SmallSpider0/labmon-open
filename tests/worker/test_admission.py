@@ -22,6 +22,44 @@ from tests.scenario import _fake_launch_for  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
+class WindowsListPathTest(SmallTest):
+    def test_absolute_paths(self):
+        from labmon.worker import pure as P
+        for raw in ("D:", "D:work", r"\work\p1"):
+            with self.subTest(raw=raw):
+                self.assertFalse(P.is_abs_path(raw))
+                self.assertFalse(P.is_abs_path(P.norm_path(raw)))
+                self.assertFalse(P.is_abs_path(P.path_key(raw)))
+                self.assertFalse(P.is_abs_path(P.list_path(raw, "q.txt")))
+                self.assertTrue(P.sensitive_root_reason(raw))
+        for raw in ("D:/", "D:\\", r"\\srv\share", "/work"):
+            with self.subTest(raw=raw):
+                self.assertTrue(P.is_abs_path(raw))
+                self.assertTrue(P.is_abs_path(P.norm_path(raw)))
+        self.assertEqual(P.path_parts(r"D:\work\p1"), ["D:", "work", "p1"])
+        self.assertFalse(P.path_under("D:/work", "D:"))
+
+    def test_cli_rejects_incomplete_paths_before_lookup(self):
+        from labmon.worker import cli
+        with mock.patch.object(cli._C, "Paths") as paths, mock.patch("sys.stderr"):
+            for cmd in ("add", "rm", "fit"):
+                for root, jobs in [("D:", "q.txt"), (r"\work\p1", "q.txt"), ("D:/work", "D:q.txt")]:
+                    args = [cmd, root, jobs, "--host", "h1", "--project", "p1"]
+                    with self.subTest(args=args), self.assertRaises(SystemExit) as exc:
+                        cli.main(args + (["--list"] if cmd == "fit" else []))
+                    self.assertEqual(exc.exception.code, 2)
+            paths.assert_not_called()
+
+    def test_list_paths_and_stop(self):
+        from labmon.worker import common, ops
+        for raw in ("D:", "D:q.txt", r"\work\q.txt"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(ops._safe_list_paths("/work", raw))
+                self.assertIsNone(ops._safe_list_paths(raw, "q.txt"))
+                with self.assertRaises(ValueError):
+                    common.queue_stop_path("file:" + raw)
+
+
 class AdmissionTest(WorkerBase, LargeTest):
     """3b 准入：按记账放行、历史估计、tag 限额、单元申请、暂停与停法。"""
 

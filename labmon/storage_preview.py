@@ -176,7 +176,7 @@ def _risks(path: Path, pace: Pace) -> list[str]:
             if item.name in ("pyvenv.cfg", "conda-meta") or (item.parent.name == "bin" and item.name in ("activate", "python")):
                 risks.add(item.name if item.parent.name != "bin" else f"bin/{item.name}")
             if osutil.is_reparse_point(item, st):
-                if pure.is_abs_path(os.readlink(item)):
+                if pure.has_path_anchor(os.readlink(item)):
                     risks.add("绝对路径符号链接")
             elif stat.S_ISDIR(st.st_mode):
                 pending.extend(item.iterdir())

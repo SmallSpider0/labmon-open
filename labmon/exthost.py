@@ -40,7 +40,7 @@ from .config import (
     remove_host, server as server_conf, shell_path, user_hosts,
 )
 from .state import snapshot
-from .worker.pure import is_wsl_mnt, norm_path, path_parts, wsl_mnt_warn
+from .worker.pure import WIN_DRIVE_RE, is_wsl_mnt, norm_path, path_parts, wsl_mnt_warn
 
 if TYPE_CHECKING:
     from .config import SshRunner
@@ -50,7 +50,6 @@ RESERVED_IDS = frozenset({"pool", "new", "all", "local-reserved", "candidates"})
 SSH_TARGET_RE = re.compile(r"^(?:([A-Za-z0-9._][A-Za-z0-9._-]{0,63})@)?([A-Za-z0-9._][A-Za-z0-9._-]{0,252}|\[[0-9A-Fa-f:.]+\])$")
 PYTHON_RE = re.compile(r"^[A-Za-z0-9._/~@-]+$")
 WIN_PYTHON_RE = re.compile(r"^[A-Za-z]:[\\/][A-Za-z0-9._/\\@-]*[A-Za-z0-9._@-]$")
-_WIN_ABS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _WIN_BAD_CHARS = frozenset('<>:"|?*')
 FORBIDDEN_KEY_FIELDS = frozenset({"private_key", "ssh_private_key", "identity_file", "key_pem", "pem", "key_content", "key_file"})
 EXT_PLATFORM_KINDS = tuple(k for k in PLATFORM_KINDS if k != "scm")
@@ -223,7 +222,7 @@ def _norm_path(raw: object, what: str, *, allow_win: bool = False) -> str | None
     s = str(raw).strip()
     if any(ord(c) < 32 or c == "\x7f" for c in s):
         raise U.Denied(400, f"{what}不能包含换行或控制字符：{raw!r}")
-    if _WIN_ABS_PATH_RE.match(s):
+    if WIN_DRIVE_RE.match(s):
         if not allow_win:
             raise U.Denied(400, f"{what}必须是绝对路径或以 ~/ 开头（SSH 主机不支持 Windows 盘符路径）：{raw!r}")
         if any(c in _WIN_BAD_CHARS for c in s[2:]):

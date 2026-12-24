@@ -206,7 +206,7 @@
 | 194 | 项目级「可用算力范围」动态求值与管理入口 | `projects.compute` / `compute_scope` / `compute_view` / `check_compute_target` / `set_compute` / `replace_compute_host` | [→](concepts/pool.md#c194) |
 | 195 | 全站分段进度条与主机页实测/记账竖标分离 | `segBar` | [→](concepts/ui.md#c195) |
 | 196 | GPU 竖柱阵列（组内页）与全站唯一主机卡片 | `gpuTiles`、唯一主机卡 `hostCard` + `hostGpuBlock` | [→](concepts/ui.md#c196) |
-| 197 | worker 跨平台薄 OS 适配层 | `worker.pure.norm_path`、`worker.osutil` | [→](concepts/worker.md#c197) |
+| 197 | worker 跨平台薄 OS 适配层 | `worker.pure.is_abs_path`、`norm_path`、`worker.osutil` | [→](concepts/worker.md#c197) |
 | 198 | 出站 HTTPS Agent 通道 | `config.TRANSPORT_MODES` / `host_transport` / `is_agent` / `share_host` | [→](concepts/worker.md#c198) |
 | 199 | HTTP 静态哈希缓存 | `collect.static_assets`、`collect.render_page` | [→](concepts/core.md#c199) |
 | 200 | 看板内嵌两层使用说明 | `overview_js/help.js`（`helpTip`） | [→](concepts/ui.md#c200) |

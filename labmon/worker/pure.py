@@ -8,6 +8,7 @@ import hashlib
 import heapq
 import json
 import math
+import ntpath
 import os
 import posixpath
 import re
@@ -434,7 +435,8 @@ def scan_jsonl(path, offset=0, expect_ino=None):
 
 
 # ---------- 清单与任务名 ----------
-WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:(?:[\\/]|$)")
+_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
+WIN_DRIVE_RE = re.compile(_DRIVE_PREFIX.pattern + r"[\\/]")
 
 
 def is_abs_path(path):
@@ -442,17 +444,32 @@ def is_abs_path(path):
     s = str(path or "").strip()
     if not s:
         return False
-    return s.startswith("/") or s.startswith("\\") or bool(WIN_DRIVE_RE.match(s))
+    return s.startswith(("/", "\\\\")) or bool(WIN_DRIVE_RE.match(s))
+
+
+def has_path_anchor(path):
+    """带根分隔符或盘符的路径不能作为目录内的相对文件名。"""
+    s = str(path or "").strip()
+    return s.startswith(("/", "\\")) or bool(_DRIVE_PREFIX.match(s))
+
+
+def is_win_relative(path):
+    """盘符相对或根相对路径依赖 Windows 当前目录或当前盘符。"""
+    return has_path_anchor(path) and not is_abs_path(path)
 
 
 def norm_path(path):
     """跨平台路径规整（唯一实现）：
+    - 盘符相对与根相对路径用 ntpath 保留相对语义；
     - 纯 POSIX 路径（不含反斜杠、无 Windows 盘符）：按 posixpath.normpath 原样规整，保持既有语义 100% 不变；
     - Windows 盘符路径（如 C:\\work\\proj、c:/work/proj/）与 UNC 路径（\\\\srv\\share\\a）：
       统一分隔符为 `/`、盘符字母大写、保留盘符根（C:/）与 UNC 前导（//），再经 posixpath.normpath 规整。"""
     s = str(path or "")
     if not s:
         return ""
+    if is_win_relative(s):
+        # 保留 Windows 相对语义，不能把 D: 或 \work 补成盘根或 POSIX 绝对路径。
+        return ntpath.normpath(s)
     if "\\" not in s and not WIN_DRIVE_RE.match(s):
         return posixpath.normpath(s)
     unc = s.startswith("\\\\") or s.startswith("//")
@@ -464,7 +481,7 @@ def norm_path(path):
     if WIN_DRIVE_RE.match(p):
         drv = p[0].upper() + ":"
         tail = p[2:]
-        if not tail or tail == "/":
+        if tail == "/":
             return drv + "/"
         norm = posixpath.normpath("/" + tail.lstrip("/"))
         return drv + (norm if norm.startswith("/") else "/" + norm)
@@ -492,7 +509,7 @@ def path_under(path, base):
     """判断 path 是否等于 base 或位于 base 目录之下（兼容 POSIX 与 Windows 盘符/反斜杠及大小写语义）。"""
     p = path_key(path)
     b = path_key(base)
-    if not p or not b:
+    if not p or not b or is_win_relative(b):
         return False
     if p == b:
         return True
@@ -517,6 +534,10 @@ def on_shared_disk(path, shared, shared_roots):
 def list_path(root, jobs):
     """认清单：目录 + 清单路径按跨平台规则规整后拼起来（兼容 POSIX 与 Windows 盘符/反斜杠路径）。"""
     r = norm_path(root)
+    if is_win_relative(jobs):
+        return norm_path(jobs)
+    if is_win_relative(r):
+        return norm_path(ntpath.join(r, str(jobs or "")))
     j = str(jobs or "").replace("\\", "/")
     if not r:
         return norm_path(j)
@@ -1151,6 +1172,8 @@ def sensitive_root_reason(path):
         return "清单目录不能包含换行或控制字符"
     if ".." in path_parts(raw):
         return "清单目录不允许包含 .. 路径穿越：%s" % raw
+    if is_win_relative(raw):
+        return "清单目录不能依赖当前盘符或盘内当前目录"
     norm = norm_path(raw)
     if not norm or norm in (".", "/"):
         return "禁止直接使用系统根目录作为清单目录：%s" % raw
@@ -1158,7 +1181,7 @@ def sensitive_root_reason(path):
         return "禁止直接使用网络根目录作为清单目录：%s" % raw
     if WIN_DRIVE_RE.match(norm):
         tail = norm[2:].lower()
-        if not tail or tail == "/":
+        if tail == "/":
             return "禁止直接使用盘符根目录作为清单目录：%s" % raw
         for bad in _SENSITIVE_WIN_TAILS:
             if tail == bad or tail.startswith(bad + "/"):

@@ -54,11 +54,14 @@ class WindowsRouteTest(MediumTest):
         save_json(state_dir() / "snapshot.json", {"regs": [{"host": "h1", "state": "active", "queues": [q]}]})
         self.enterContext(mock.patch.object(S.L, "check", return_value={"ok": True}))
         run = self.enterContext(mock.patch.object(S.W, "run_out", return_value=(0, "完成")))
-        for directory, expected in [(root, 200), (r"d:\work\users\u1\projects\p1", 200), ("projects/p1", 400), ("D:work", 400)]:
-            body = dict(host="h1", project="p1", args=[directory, jobs])
-            move = dict(to="h1", items=[dict(q, host="h1", root=directory)])
+        cases = [(root, jobs, 200), (r"d:\work\users\u1\projects\p1", jobs, 200), ("projects/p1", jobs, 400)]
+        for raw in ("D:", "D:work", r"\work\users\u1\projects\p1"):
+            cases.extend([(raw, jobs, 400), (root, raw, 400)])
+        for directory, filename, expected in cases:
+            body = dict(host="h1", project="p1", args=[directory, filename])
+            move = dict(to="h1", items=[dict(q, host="h1", root=directory, jobs=filename)])
             for path, data in [("/api/worker/fit", dict(body, list=True)), ("/api/worker/add", body), ("/reg/move", move)]:
-                with self.subTest(path=path, root=directory):
+                with self.subTest(path=path, root=directory, jobs=filename):
                     run.reset_mock()
                     st, _, resp = fixtures.memory_request(path, token, body=data)
                     self.assertEqual(st, expected, resp.decode())
@@ -99,6 +102,27 @@ class WindowsPathTest(SmallTest):
         work = dict(root="D:/work", projects={"p1": dict(dir=self.root, m=1, b=2 * K.GIB)})
         e = self.entry(storage={"work": work})
         self.assertEqual(disk.host_work_disk(e, t=30 * 86400)["reclaimable"][0]["path"], self.root)
+
+    def test_windows_incomplete_paths(self):
+        from labmon import disk, exthost, queuectl, storage, users
+        for raw in ("D:", "D:work", r"\work\p1"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(queuectl.QueueError):
+                    queuectl.check_queue_path(raw, self.jobs)
+                with self.assertRaises(queuectl.QueueError):
+                    queuectl.check_queue_path(self.root, raw)
+                with self.assertRaises(users.Denied):
+                    exthost._norm_path(raw, "data_root", allow_win=True)
+                with self.assertRaises(K.ConfigError):
+                    K.check_user_root_prefix(raw, "h1", allow_tilde=True)
+                with self.assertRaises(ValueError):
+                    storage._directory(raw, "work")
+                with self.assertRaises(K.ConfigError):
+                    K.host_defaults(dict(id="h1", transport="agent", standalone=True, data_root=raw))
+                self.assertRegex(K.done_key(raw), r"^_abs/[0-9a-f]{10}-[^/\\:]+$")
+                self.assertEqual(storage.shared_mounts([raw, "D:/"]), ["D:/"])
+                work = dict(root="D:/work", projects={"p1": dict(dir=raw, m=1, b=2 * K.GIB)})
+                self.assertFalse(disk.host_work_disk(self.entry(storage={"work": work}), t=30 * 86400)["reclaimable"])
 
     def test_done_key(self):
         for src in [r"d:\work\P1\done.txt", "D:/work/P1/done.txt"]:
