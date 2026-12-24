@@ -11,7 +11,7 @@ Use one project per topic and long-lived lists per resource class. Create lists,
 ```bash
 labmon project init <pool[:<id>]|host> <topic>                  # Create project dir and list shared resources
 labmon queue new <pool[:<id>]|domain|host> <list> [--env-from <existing>] [--par N] [--root <dir>] [--project <id>]
-labmon queue ls --project <id> [--host <host|pool>] [--jobs <list>]
+labmon queue ls --project <id> [--host <host|pool>] [--jobs <list>] [--all] [--full]  # Include completed jobs / show uncut commands
 labmon queue par <pool[:<id>]|domain|host> <list> <N> [--project <id>] [--root <dir>]
 labmon queue add <pool[:<id>]|domain|host> <list> --project <id> --line "name | cmd" [--before <job>]
 labmon queue rm <pool[:<id>]|domain|host> <list> --project <id> --job <job> [--cascade-after] [--dry-run] [--force]
@@ -33,7 +33,7 @@ labmon worker rm <pool[:<id>]|host> <dir> <list>                           # Rem
 
 ## Where files go
 
-Query `project_root` and `public_root` via `labmon host list --json`. Reference `$LABMON_PUBLIC/{datasets,weights,envs}` in scripts, `.env`, and `needs=`; when empty, prepare dependencies first instead of joining paths. Check `$LABMON_SHARED` only for cross-host sharing.
+Query `project_root` and `public_root` via `labmon host list --json`. Reference `$LABMON_PUBLIC/{datasets,weights,envs}` in scripts, `.env`, and `needs=`; when empty, prepare dependencies first instead of joining paths. Check `$LABMON_SHARED` and mounts only for cross-host sharing. Standalone hosts and managed Colab pools default to empty; manual agents require a verified `--drive-root`.
 
 | Category | Shared Drive (no disk tag: cluster / GPU Pool) | Local disk (`Local disk`: standalone SSH / Agent / personal) | Scratch/Temp disk (`Temp disk`: Colab and ephemeral) |
 |---|---|---|---|
@@ -48,6 +48,7 @@ Query `project_root` and `public_root` via `labmon host list --json`. Reference 
   - External large-disk `datasets/`, `weights/`, and `archive/` may be symlinked into `<data_root>/`; personal project dirs must pass scope checks. Cross-OS mounts (such as `/mnt/<drive>` on WSL2) are read-only sources or cold archives only — never pass them to `--root`. Warm up heavy small-file DataLoader reads onto native `$LABMON_CACHE` or `$LABMON_SCRATCH`.
 - **Isolated environment directories on every host**: on shared-drive, standalone, and personal hosts, never run `pip install` into system Python or `conda base` or modify system environments. Check existing `envs/` first; create missing ones via atomic reservation below. Put private incremental dependencies in a project `.venv` or isolated conda/venv directory, and specify `PY=` in the queue `.env`.
 - **Deduplicate public resources first**: fixed hosts and GPU Pools follow the public root reported by `labmon project init`. `needs=$LABMON_PUBLIC/datasets/demo` counts as local on standalone hosts and shared inside shared mounts. Never download public datasets or open-source pretrained base weights into personal projects by default, and never hard-depend on another member's personal directory. Existing subdirectories under `envs/`, `datasets/`, and `weights/` are shared read-only — never modify, delete, or overwrite an existing directory. Contact an admin if a shared drive is mounted read-only.
+  - Query `labmon disk public --domain bay --category datasets --json` first (omit `--domain` for all domains; paginate with `--offset` and `remaining_count`). Use returned `$LABMON_PUBLIC/...` paths. Prefer replacements for resources pending cleanup, which remain readable. Check missing entries in the public directory from `labmon project init` before creating anything.
   - **Open-source pretrained base weights**: check `$LABMON_PUBLIC/weights/` first; if absent, place them in public `weights/` as below (on cold/hot dual-disk fixed hosts, write to cold disk and symlink `weights/` into the work root). Never point `HF_HOME` or `TORCH_HOME` at `$LABMON_CACHE` (`.tmp/cache`) to store base weights long term.
   - **`datasets/`, `weights/` (static assets)**: write into a sibling `<name>.tmp`, verify integrity, then rename atomically without nesting — on Linux run `mv -Tn <name>.tmp <name> && test ! -e <name>.tmp` (`-T` prevents nesting into an existing directory, `-n` prevents overwriting, and `test ! -e` fails immediately if the target already existed so `.tmp` stays for cleanup; on macOS without `-T`, verify the target does not exist before renaming).
   - **`envs/` (absolute install prefixes)**: **never** create `.tmp` and rename (shebangs and hardcoded prefixes bake `.tmp`). After checking duplicates, reserve atomically with `mkdir envs/<name>` (fails if it exists), build directly at that final path (`uv venv envs/<name>` / `python3 -m venv`), and smoke-test entrypoints. Only run `rm -rf envs/<name>` if this session created the placeholder and creation then failed (for `conda-pack`, extract to the final path and run `conda-unpack`).

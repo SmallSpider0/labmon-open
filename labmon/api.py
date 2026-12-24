@@ -19,6 +19,7 @@ from . import borrow as B
 from . import collect as C
 from . import disk as DK
 from . import util
+from .util import clip_line as _clip_line
 from . import ephemeral as EP
 from . import fleet as F
 from . import i18n
@@ -1421,12 +1422,6 @@ def _gib(b: float | None) -> str:
     return "—" if b is None else f"{C.gb(b)} GiB"
 
 
-def _clip_line(s: str, limit: int = 100) -> str:
-    """将日志尾行压成单行并限制长度（<= limit 字符），防超长堆栈/参数刷屏。"""
-    line = " ".join(s.splitlines()).strip()
-    return line if len(line) <= limit else line[:limit - 1] + "…"
-
-
 def _delta(b: float | None) -> str:
     return "" if not b else f"{'+' if b > 0 else '−'}{C.gb(abs(b))} GiB"
 
@@ -1663,9 +1658,10 @@ def _status_jobs(o: Out, pid: str, snap: dict, lanes: dict, now: float, glob: di
         o.p(f"失败（{len(failed)} 个" + ("，列最近 5 个" if len(failed) > 5 else "") + "；修好后用 labmon queue retry <主机|pool> <清单> --job <任务名> 或 --all-failed 重跑）：")
         for j in failed[:5]:
             ln = lanes.get(j.get("lane")) or {}
+            tail = _clip_line(str(j.get("last_line") or ""), 160)
             log = f"{ln['logs_dir']}/{j['id']}.log" if ln.get("logs_dir") else ""
             o.p(f"  {j['id']}（{where(j)}）" + (f" {fmt_time(j['end_ts'])}" if j.get("end_ts") else "") + (f"，退出码 {j['killed']}（被信号终止）" if j.get("killed") else "")
-                + (f"：{j['last_line']}" if j.get("last_line") else "") + (f"；日志 {log}" if log else ""))
+                + (f"：{tail}" if tail else "") + (f"；日志 {log}" if log else ""))
             if (art_s := _art_line(j)):
                 o.p(f"      产物：{art_s}")
 
@@ -1942,7 +1938,7 @@ def my_disk(who: U.Ident, snap: dict | None = None) -> dict:
 
 
 def records(pid: str, host: str | None = None, cat: str | None = None, q: str | None = None, limit: int = 30,
-            see: Callable[[dict], bool] | None = None, *, who: U.Ident | None = None) -> dict:
+            see: Callable[[dict], bool] | None = None, *, who: U.Ident | None = None, full: bool = False) -> dict:
     """labmon records（#52）：本项目所用主机（含 compute_scope 可用共有池入口）上算它的记录（records.project_rows，与项目页时间线的事件同一规则），新的在前，最多 limit 条。
     see：看的人能看哪些（users.visible）。data 是记录行。"""
     o = Out()
@@ -1977,7 +1973,14 @@ def records(pid: str, host: str | None = None, cat: str | None = None, q: str | 
         on = e.get("host") or "、".join(e.get("hosts") or []) or "全部主机"
         o.p(f"{fmt_time(e['t'])} [{on}] {name}：{e.get('msg') or ''}")
         if e.get("detail"):
-            o.p("      " + str(e["detail"]).replace("\n", "\n      "))
+            detail = str(e["detail"])
+            if not full:
+                lines = detail.splitlines()
+                detail = "\n".join(lines[:3])
+                if len(lines) > 3 or len(detail) > 200:
+                    hint = "…（加 --full 查看全文）"
+                    detail = detail[:200 - len(hint)] + hint
+            o.p("      " + detail.replace("\n", "\n      "))
     return o.done(0, data=rows)
 
 

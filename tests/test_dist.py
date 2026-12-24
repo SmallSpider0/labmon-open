@@ -1688,6 +1688,7 @@ class SkillBilingualTest(SmallTest):
         self.assertIn("labmon skill sync", empty_lines)
 
     def test_win_skill_copy(self):
+        self.assertIn("skills/lab-experiments", dist.MIRROR)
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         # Windows 无软链权限回退复制：托管副本随版本自动更新、保留相对文档引用、不覆盖非托管固定入口，且漂移时 skill_status 报 stale_copy
         win_home = root / "win_home"
@@ -1701,6 +1702,7 @@ class SkillBilingualTest(SmallTest):
                 (pkg / rel).write_text(tag, encoding="utf-8")
             (pkg / "README.md").write_text(f"# README {tag}\n", encoding="utf-8")
             (pkg / "docs/api.md").write_text(f"# API {tag}\n", encoding="utf-8")
+            (pkg / "skills/lab-experiments/onboarding.md").write_text(tag, encoding="utf-8")
             (pkg / "skills/lab-experiments/SKILL.md").write_text(
                 f"# {tag}\n参见 [接口](../../docs/api.md) 与 [总览](../../README.md) [Guide](../../README.en.md) [Setup](../../docs/onboarding.en.md)\n", encoding="utf-8"
             )
@@ -1733,6 +1735,7 @@ class SkillBilingualTest(SmallTest):
             self.assertIn("# v2", (client_skill / "SKILL.md").read_text(encoding="utf-8"))
             for rel in ("README.en.md", "docs/onboarding.en.md"):
                 self.assertEqual((client_skill / "_refs" / rel).read_text(encoding="utf-8"), "v2")
+            self.assertEqual((client_skill / "onboarding.md").read_text(encoding="utf-8"), "v2")
             self.assertIn("# API v2", (client_skill / "_refs/docs/api.md").read_text(encoding="utf-8"))
             self.assertTrue(dist.skill_status()["ok"])
             # 若客户端副本停留在旧版本，skill_status 报告 stale_copy

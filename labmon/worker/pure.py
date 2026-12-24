@@ -3091,6 +3091,17 @@ def parse_phase(line):
     return m.group(1).lower()
 
 
+def log_lines(text):
+    """按换行分行，回车覆盖只保留最后一段非空内容。"""
+    lines = text.split("\n")
+    if not lines[-1]:
+        lines.pop()
+    for i, line in enumerate(lines):
+        if "\r" in line:
+            lines[i] = next((part for part in reversed(line.split("\r")) if part.strip()), "")
+    return lines
+
+
 def read_log_phase(path, *, block_bytes=65536, max_scan_bytes=64 * 1024 * 1024, end_pos=None):
     """从任务日志文件逆向分块读取最新一次开跑分隔行（LOG_START_RE）之后的最后一条合法 PHASE 行（唯一实现，#786）。
 

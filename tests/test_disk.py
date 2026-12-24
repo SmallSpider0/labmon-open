@@ -484,9 +484,11 @@ class PublicDirsPolicyTest(SmallTest):
                 tokens = ("已有子目录只读共用", ".tmp", "mv -Tn", "test ! -e", "mkdir envs/<名称>", "最终路径", "rm -rf envs/<名称>", "绝不覆盖已有目录")
                 self.assertNotIn("公共只读", text)
                 if label in ("skill", "lists"):
-                    text = text.split("## 中文速查")[0]
-                    tokens = ("Existing subdirectories", "are shared read-only", ".tmp", "mv -Tn", "test ! -e",
-                              "mkdir envs/<name>", "final path", "rm -rf envs/<name>")
+                    tokens = ("Existing subdirectories", "are shared read-only")
+                    if label == "lists":
+                        tokens += (".tmp", "mv -Tn", "test ! -e", "mkdir envs/<name>", "final path", "rm -rf envs/<name>")
+                    else:
+                        tokens += ("lists.md#where-files-go",)
                     self.assertRegex(text, r"never (?:modify, delete, or )?overwrite an existing directory")
                     self.assertNotIn("public read-only", text.lower())
                 for token in tokens:

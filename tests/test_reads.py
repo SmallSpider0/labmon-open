@@ -46,7 +46,6 @@ class SkillReadTest(SmallTest):
         for bad in ("curl", "#/log", "snapshot.json", "主机页", "组内服务器页", "记录页", "项目页「", "项目页车道", "项目页多", "项目页时间线", "labmon fleet", "labmon service"):
             self.assertFalse(bad in text, f"skill 里还有 {bad}")
         self.assertNotRegex(text, r"(?i)\b(?:hosts?|fleet|records?|project|team servers?) page\b")
-        text = "\n".join(doc.split("## 中文速查")[0] for doc in documents)
         for need in ("labmon status", "labmon disk", "labmon records", "$LABMON_CACHE"):
             self.assertTrue(need in text, f"skill 里没有 {need}")
 
@@ -99,6 +98,41 @@ class ReadsTest(MediumTest):
             {"id": "h2", "worker_up": False, "status": {"keepalive": {"ctl": True, "why": None}}}]}
         g.update(kw)
         save_json(state_dir() / "snapshot.json", g)
+
+    def _offline_reads(self):
+        who = U.Ident("amy", "admin", frozenset({"read", "project"}), "token", "test")
+
+        def call(method, path, body, **kwargs):
+            code, payload = self._request(who, path)
+            self.assertEqual(code, 200)
+            return payload
+
+        self.enterContext(mock.patch.object(M.client, "call", side_effect=call))
+
+    def test_failed_tail_limit(self):
+        self._offline_reads()
+        self.glob()
+        self.snap(jobs=[dict(id="bad", lane="L1", status="failed", last_line="错\n" + "字" * 300)])
+        rc, out, err = run(["status", "p1"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("错 " + "字" * 157 + "…；日志", out)
+        self.assertNotIn("字" * 158, out)
+
+    def test_records_detail_limits(self):
+        self._offline_reads()
+        details = ["甲\n乙\n丙\n丁", "长" * 210]
+        for i, detail in enumerate(details):
+            log_events([dict(kind="renew", hosts=["h1"], msg="续租", detail=detail)], self.now - 10 + i)
+        rc, out, err = run(["records", "p1"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.count("--full"), 2)
+        self.assertIn("甲\n      乙\n      丙…", out)
+        self.assertNotIn("丁", out)
+        self.assertLessEqual(len(next(x.strip() for x in out.splitlines() if "长" in x)), 200)
+        full = run(["records", "p1", "--full"])[1]
+        for detail in details:
+            self.assertIn(detail.replace("\n", "\n      "), full)
+        self.assertEqual([r["detail"] for r in json.loads(run(["records", "p1", "--json"])[1])], details[::-1])
 
     def test_status_prints_project_overview(self):
         board(self)
@@ -191,6 +225,7 @@ class ReadsTest(MediumTest):
     def _request(self, who, path):
         h = object.__new__(SV.Handler)
         h.path = path
+        path = path.partition("?")[0]
         h._json = mock.Mock()
         h._send = mock.Mock()
         route = SV.route_of("GET", path)

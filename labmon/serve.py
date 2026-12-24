@@ -3684,7 +3684,7 @@ class Handler(BaseHTTPRequestHandler):
                 host=(qs.get("host") or "").strip() or None,
                 jobs=(qs.get("jobs") or "").strip() or None,
                 root=(qs.get("root") or "").strip() or None,
-                snap=snapshot(),
+                snap=snapshot(), show_all=qs.get("all") == "1", full=qs.get("full") == "1",
             )
         except QCTL.QueueError as x:
             return self._json(x.code, {"error": x.msg, **({"maybe": True} if x.maybe else {})})
@@ -3991,7 +3991,7 @@ class Handler(BaseHTTPRequestHandler):
             n = max(1, min(int(q.get("limit") or 30), 1000))
         except ValueError:
             return self._json(400, {"error": "limit 要写数字"})
-        return self._json(200, A.records(pid, q.get("host") or None, q.get("cat") or None, q.get("q") or None, n, U.visible(who, project_id=pid), who=who))
+        return self._json(200, A.records(pid, q.get("host") or None, q.get("cat") or None, q.get("q") or None, n, U.visible(who, project_id=pid), who=who, full=q.get("full") == "1"))
 
     def _standby(self, path: str) -> bool:
         """备用（#163）：写请求（POST、PUT）到主那台做，回 409；登录、账号、部署照收（standby_ok）。回了就是 True。

@@ -519,20 +519,24 @@ class SkillRewriteConsistencyTest(SmallTest):
         skill = (ROOT / "skills" / "lab-experiments" / "SKILL.md").read_text(encoding="utf-8")
         self.assertNotIn("## 四类主机与独立主机规范", skill)
         self.assertNotIn("我的账号 → 命令行", skill)
-        skill = skill.split("## 中文速查")[0]
+        onboarding = (ROOT / "skills/lab-experiments/onboarding.md").read_text(encoding="utf-8")
         for token in (
             "## Unified experiment workflow", "## Extra steps by host tag", "$LABMON_PROJ", "$LABMON_SHARED",
-            "$LABMON_PUBLIC/{datasets,weights,envs}", "after=", "exclusive pools disallow direct single-host submission",
+            "onboarding.md", "after=", "exclusive pools disallow direct single-host submission",
             "From <who>", "Personal · Shared", "Timed return", "Metered", "Local disk", "Temp disk", "Agent link", "Push link",
             "Windows", "Mac MPS", "CPU only", "GPU idle keepalive", "Session/connection keepalive",
-            "My account → Account & setup", "Get-Command labmon", "gpus=0",
+            "gpus=0",
             "Exempt only during initial onboarding before `monitor.toml` is created and registered",
-            "ask_question", "AskUserQuestion", "request_user_input", "recommended option first", "plain-terminal Gemini CLI",
         ):
             self.assertIn(token, skill, f"SKILL.md 缺少关键内容：{token}")
-        # #825 Codex P1 回归：SKILL.md 内嵌的普通用户最小 monitor.toml 模板必须能通过真实 config.load() 校验
-        m_toml = re.search(r"```toml\s*\n(.*?)\n\s*```", skill, flags=re.S)
-        self.assertIsNotNone(m_toml, "SKILL.md 缺少最小 monitor.toml 模板代码块")
+        for token in (
+            "My account → Account & setup", "Get-Command labmon", "$LABMON_PUBLIC/{datasets,weights,envs}",
+            "ask_question", "AskUserQuestion", "request_user_input", "recommended option first", "plain-terminal Gemini CLI",
+        ):
+            self.assertIn(token, onboarding, f"onboarding.md 缺少关键内容：{token}")
+        # #825 Codex P1 回归：onboarding.md 内嵌的普通用户最小 monitor.toml 模板必须能通过真实 config.load() 校验
+        m_toml = re.search(r"```toml\s*\n(.*?)\n\s*```", onboarding, flags=re.S)
+        self.assertIsNotNone(m_toml, "onboarding.md 缺少最小 monitor.toml 模板代码块")
         tmpl = "\n".join(ln.lstrip() for ln in m_toml.group(1).splitlines()) + "\n"
         cfg = CF.load(Path("/tmp/skill_min_monitor.toml"), text=tmpl)
         self.assertEqual(cfg["id"], "demo-paper")

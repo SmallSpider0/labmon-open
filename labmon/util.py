@@ -121,3 +121,9 @@ def freeze_clock(t0: float | None = None, *, thread_local: bool = False) -> Iter
         yield clk
     finally:
         restore()
+
+
+def clip_line(s: str, limit: int = 100) -> str:
+    """将文本压成单行并限制长度（<= limit 字符），防超长堆栈/参数刷屏。"""
+    line = " ".join(s.splitlines()).strip()
+    return line if len(line) <= limit else line[:limit - 1] + "…"

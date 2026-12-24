@@ -1823,6 +1823,52 @@ class QueueOpsAndServerTest(LargeTest):
 class QueueCliTest(SmallTest):
     """本机 CLI 参数解析测试（labmon queue ls|add|rm|move）。"""
 
+    def test_ls_display_flags(self):
+        from labmon import colabpool
+
+        cmd = "run | " + "x" * 200
+        rows = [dict(status=s, line=cmd if s == "running" else s) for s in ("running", "done", "failed", "pending", "verify")]
+        queue = dict(host="colab:demo", pool="colab:demo", backend="colab_pool", root="/demo", jobs="q.txt", rows=rows,
+                     counts=dict(total=5, running=1, done=1, failed=1, pending=1, verify=1))
+
+        def call(method, path):
+            handler = object.__new__(SV.Handler)
+            handler.path = path
+            handler._json = mock.Mock()
+            with mock.patch.object(SV, "snapshot", return_value={}), mock.patch.object(colabpool, "queue_ls", return_value=[queue]):
+                handler._get_queue_ls(mock.Mock(), "/api/queue/ls")
+            code, result = handler._json.call_args.args
+            self.assertEqual(code, 200)
+            return result
+
+        def output(*options):
+            with mock.patch.object(CLI, "_call", side_effect=call), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(CLI.cmd_queue(["ls", "--project", "pa", "--host", "colab:demo", *options]), 0)
+                return out.getvalue()
+
+        brief = output()
+        for value in ("[failed]", "[pending]", "[verify]", "已完成 1 条", "--all", "[running] " + cmd[:159] + "…"):
+            self.assertIn(value, brief)
+        self.assertNotIn("[done]", brief)
+        self.assertNotIn(cmd, output("--all"))
+        self.assertIn("[done]", output("--all"))
+        self.assertIn(cmd, output("--full"))
+        self.assertNotIn("[done]", output("--full"))
+        payload = json.loads(output("--json"))
+        self.assertEqual(payload["queues"], [queue])
+        self.assertEqual(payload["out"], output("--all", "--full"))
+
+    def test_worker_progress_overwrites_before_tail(self):
+        from labmon.worker import ops
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "q.txt").write_text("job | echo 1\n")
+        logs = root / "results/_logs"
+        logs.mkdir(parents=True)
+        (logs / "job.log").write_bytes(b"old\nerror\r\n" + b"10%\r" * 300 + b"100%\r  \r\n\nend")
+        result = ops.op_job_log(dict(root=str(root), jobs="q.txt", job="job", lines=4))
+        self.assertEqual(result["lines"], ["error", "100%", "", "end"])
+
     def _retry_http(self, status, raw, *args):
         resp = mock.MagicMock(status=status, headers={})
         resp.read.return_value = raw

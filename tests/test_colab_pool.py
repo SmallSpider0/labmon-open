@@ -1200,6 +1200,17 @@ class ColabPoolRedTeamBillingQueueAndViewTest(MediumTest):
             QCTL.retry_jobs(alice, "proj-a", "colab:alice", "cyc.txt", all_failed=True, force=True)
         self.assertEqual(c_fa.exception.code, 400)
 
+    def test_progress_overwrites_before_log_tail(self) -> None:
+        alice = _ident("alice")
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["j1 | echo 1"])
+        CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "j1", host_id="vm-1", attempt_id="att-1", t=T0)
+        text = "old\nerror\r\n" + "10%\r" * 300 + "100%\r\n"
+        CLP.record_attempt_finish("att-1", status="failed", rc=2, log_text=text, t=T0 + 5)
+        result = QCTL.read_job_log(alice, "proj-a", "colab:alice", "q.txt", "j1", lines=2)
+        self.assertEqual(result["text"], "error\n100%")
+        self.assertTrue(result["truncated"])
+
     def test_attempt_history_isolation_log_truncation_and_sqlite_deps_precedence(self) -> None:
         alice = _ident("alice")
         QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")

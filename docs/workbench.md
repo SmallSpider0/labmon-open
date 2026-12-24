@@ -212,6 +212,8 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 
 对已登记清单增删未跑行、同清单重排或挪入共享清单，首选受控命令 `labmon queue ls / add / rm / move / par`（远端 `flock` 原子替换并记 `queue_edit` 审计）。
 
+`labmon queue ls` 列出所有待跑、在跑、失败和待核验任务。加 `--all` 展开已完成项，加 `--full` 看超过 160 字的命令，两项可合用。`queue log` 每行只保留进度条最后一次非空更新。`labmon status` 的失败尾行最多 160 字。`labmon records` 每条详情最多 3 行、200 字，加 `--full` 查看全文。队列列表和记录的 `--json` 保留完整数据。
+
 新项目以 `labmon project init <算力> <项目>` 返回的目录为准。首次 `queue new` 可省略 `--root`。共享盘默认用 `<共享根>/<本人目录>/projects/<项目>`，公共和个人独立机默认用 `<工作根>/users/<小写账号>/projects/<项目>`。管理员也遵守[项目目录规则](deploy.md#项目目录)。`host list` 列出本人项目父目录和公共资源根。任务用 `$LABMON_PUBLIC` 访问[公共资源](worker.md#共享盘)，独立机的 `$LABMON_SHARED` 为空。
 
 ### 项目的归档、恢复与永久删除
