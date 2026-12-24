@@ -146,7 +146,7 @@ class AsyncCollectTest(MediumTest):
         code, headers, body = _http_req(self.port, key, tok=self.owner)
         self.assertEqual(code, 200)
         got = json.loads(body)
-        base = {**self.proj.snapshot(), "announcements": []}
+        base = {**self.proj.snapshot(), "announcements": [], "escalations": []}
         self.assertIsInstance(got.get("content_rev"), str)
         self.assertTrue(got["content_rev"])
         self.assertEqual({k: v for k, v in got.items() if k != "content_rev"},

@@ -8,6 +8,27 @@ When `labmon wait` exits with code 1, **re-attach `wait` with the exact same com
 
 > **Per-key deduplication**: `labmon wait` deduplicates by alert key and will not wake you again within the window just because a value changes. Verify and close each alert when received.
 
+## 人工介入
+
+仅当下一步必须由人处理时登记。进度汇报、常规完工、可自愈报错和已有原生告警覆盖的情况禁用。不要填写凭据或原始日志。
+
+| 判断 | reason |
+|---|---|
+| 需本人授权、登录或操作外部系统 | `auth_or_external` |
+| 有多种可行方案，需负责人决定 | `decision_gate` |
+| 已尝试可行的恢复办法，仍无进展且需要人排障 | `stalled` |
+| 继续会越权或造成不可逆损失，已安全暂停 | `safety_stop` |
+
+全线受阻用 `blocked`，还有工作能继续用 `partial`。同一问题复用同一键，摘要限 80 字，确认事项限 120 字。处理后立即关闭。
+
+```sh
+labmon escalate open --project demo --reason decision_gate --key eval:scope --holding blocked --summary "评估范围待定" --ask "是否加入对照组？"
+labmon escalate list --project demo --open
+labmon escalate resolve --project demo --key eval:scope
+```
+
+默认只记看板待办。项目主人在「我的账号 → 推送」开启「人工介入提醒」后才可能收到手机通知。`partial` 还需开启常规回执。免打扰期间挂起，处理后或 24 小时未更新则取消补推。
+
 ## Changes made on the dashboard
 
 - `page:…`: a maintainer updated project state on the dashboard.

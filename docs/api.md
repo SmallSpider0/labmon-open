@@ -181,6 +181,8 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/override/target-pause`、`/api/override/target-resume` | 内网管理员（`admin=True, lan=True`），写入前复核登录、主机管理权及主租约。普通用户 403，公网入口 404。 |
 | `POST /api/override/(drain\|undrain)` | 双路径鉴权（`own="drain"`）：常驻主机仅给具备 `admin` 作用域的管理员（个人主机另核 `users.need_host_manage` 严格仅放行机主本人）；普通成员凭 `project` 令牌或浏览器会话可排空或恢复在线临时 Agent 主机，须拥有全部在用项目 |
 | `POST /api/borrow`、`/api/host/(return\|restore)` | `admin`，只给管理员；公网须开启账号许可；`/api/host/(return\|restore)` 对个人主机经 `users.need_host_manage` 严格仅放行机主本人 |
+| `GET /api/projects/<id>/escalations`、`POST /api/projects/<id>/escalations` 和 `POST /api/projects/<id>/escalations/resolve` | 项目主人或管理员，读需 `read`，写需 `project` 且限主服务 |
+| `GET /api/notify/prefs`、`POST /api/notify/prefs` | 本人浏览器会话（`account`），仅主服务可写 |
 | `POST /api/me/lang` | 本人浏览器会话（`account`），仅主服务可写，普通成员和管理员均可用 |
 | `POST /api/password`、`/api/tokens/add`、`POST /api/revoke`、`/api/push`、`/api/push/test`、`POST /api/account/avatar`、`DELETE /api/account/avatar` | 浏览器会话（`account`；头像写操作另过 `lease.need`，仅主服务可写） |
 | `GET /api/users`、`POST /api/users/…`（账号管理） | `admin`，只给管理员，只在内网入口；`POST /api/users/add` 接受可选布尔 `ssh_setup`（缺省 `false`），`POST /api/users/ssh-setup`（`{"name", "enabled"}`）切换「连服务器 SSH」开关并记入「配置改动」审计；`GET /api/users` 另透出看板双入口 `board: {"lan", "public", "public_exact", "has_ca"}`、各成员开关 `users[].ssh_setup` 与只读 `users[].has_lab_ssh`（复用 `users.accessible_ssh_hosts`，不暴露主机明细）、按 `queuectl.user_root_prefix_for` 展开的目录围栏摘要 `users[].root_prefixes` 与活跃池摘要 `pools`（供精简接入指引复用，绝不含设置码与私钥）；管理员从公网入口来时，人员页的「账号与权限」只说一句要从内网入口管理 |
@@ -500,6 +502,27 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 
 `GET /p/<id>/`、`/p/<id>/index.html` 与 `/p/<id>/snapshot.json` 共用当前查看者的完整项目视图。项目主人和管理员可读，无主项目限管理员。管理员查看成员项目时，`/p/<id>/events.json` 和 `/api/project/<id>/records` 返回该项目在授权主机上的事件和项目级暂停、优先指令。`/records.json` 仍按日常工作台范围过滤。Colab 池详情按实时成员资格裁剪，管理员也受此限制。快照缺失或无法解析时返回 503，页面只带当前账号信息和自动刷新提示，JSON 返回 `{}`。在线请求不读取离线 `out/index.html`。采集完成时无需等待[后台导出](workbench.md)。`labmon render` 每次都同步读取最新的 `snapshot.json`，立即重写供 `file://` 打开的单文件。
 
+#### 人工介入待办
+
+项目页首屏、`GET /p/<id>/snapshot.json` 和 `?lite=1` 都带 `escalations`，仅含未关闭项，空时为 `[]`。待办变化会更新 `content_rev` 和 ETag，无需等采集。
+
+| 请求 | 成功响应 |
+|---|---|
+| `GET /api/projects/<id>/escalations`，可加 `?open=1` 只看未关闭项 | `{ok, project, escalations, open_count}` |
+| `POST /api/projects/<id>/escalations` 提交 `{key, reason, holding, summary, ask}` | `{ok, id, key, status, reason, holding, severity, delivery_result, suppressed_reason, escalation}` |
+| `POST /api/projects/<id>/escalations/resolve` 提交 `{key}` | `{ok, key, status, already_resolved, escalation}`。不存在回 404，已关闭回 200 并保留原状态 |
+
+`key` 匹配 `^[A-Za-z0-9._:-]{1,64}$`。事由限 `auth_or_external`、`decision_gate`、`stalled`、`safety_stop`。`summary`、`ask` 清理空白后分别限 1–80、1–120 字。仅服务端定级，`blocked` 对应 `warn`，`partial` 对应 `info`。传入 `severity` 或字段无效回 400。
+
+每项含上述登记字段、`id/project/severity/status`、秒级 Unix 时间 `created_at/updated_at/resolved_at/last_pushed_at`、处理人 `resolved_by`、布尔值 `pending_push` 及投递回执。未处理或未发送的对应时间和处理人为空值。同项目同键只保留最新一项。`open` 满 24 小时未更新转 `expired`，处理后为 `resolved`，两者都取消补推。关闭后重新登记会换 ID。
+
+手机只发给项目主人，沿用 `project_alert`。回执 `delivery_result` 与 `suppressed_reason` 的组合如下。
+
+- `sent` 配空串。每项目滚动一小时最多成功两条，超限回 `suppressed/rate_limited`。
+- `suppressed` 的原因包括默认关闭 `escalate_disabled`、未配通道 `no_push`、类别关闭 `muted`、未开常规回执 `info_muted`。仅 `dnd` 挂起，免打扰结束后项目巡检重新核对开关和额度并补推一次。
+- 开关关闭时同键更新仍回 `suppressed/escalate_disabled` 并取消挂起。开启时同键更新回 `deduped/already_open`，保留原挂起状态。尚未送达的 `partial` 升为 `blocked` 可重新尝试。
+- `failed` 配 `send_failed` 或 `bad_config`。投递失败不影响登记。
+
 #### 项目快照新鲜度
 
 项目快照的 `generated` 记录最近一次完整发布的采集时间。后台仍按配置间隔核对现场，默认每 2 分钟一次。空闲且无变化时，成功核对计入采集线程的存活记录，磁盘沿用上次快照。下一次定时核对预计会超过 300 秒发布间隔，或逼近过期、归档门槛时，本轮提前发布。默认连续空闲时约每 4 分钟发布一次。跨进程读取仍按磁盘 `generated` 判断，默认超过 420 秒报过期，超过 600 秒阻止归档，工作台也须新鲜。手动唤醒、任务或状态变化立即完整采集，原有请求合并规则不变。
@@ -642,7 +665,8 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 | `POST /api/fleet/promote {"id", "confirmed": true}` | 将 `[[fleet.servers]]` 中未借用、尚未登记为常驻 `[[hosts]]` 的组内服务器一键登记为常驻主机（仅内网管理员、`admin=True, lan=True`，过服务租约 `lease.need` 与 `HOSTS_LOCK`，备用机回 409）；显式要求 `confirmed=true`（已与持有人说好），自动继承模板/`[fleet]`/`[[fleet.servers]]` 的 SSH、端口、显示名、`worker_home`、`ka_bin` 等字段与 `worker = "auto"`、`share = "pool"`，经 `config.add_host(..., allow_fleet_id=True)` 原子写入并记 `config` 审计事件、唤醒采集，回 `{"id", "msg", "host"}` |
 | `POST /api/fleet/demote {"id"}` | 撤回源自 `[[fleet.servers]]` 的常驻 `[[hosts]]` 登记（仅内网管理员、`admin=True, lan=True`，过服务租约 `lease.need` 与 `HOSTS_LOCK`，备用机回 409）；要求目标同时属于 `[[fleet.servers]]` 与 `[[hosts]]`、已不在任何共有算力池且无活跃在跑/排队任务或未完成登记队列，经 `config.remove_host` 原子移除并记 `config` 审计事件、唤醒采集，回 `{"id", "msg"}` |
 | `POST /project/owner {"project", "owner"}` | 换项目主人；`owner` 为空时归管理员 |
-| `POST /api/push {"push"?, "bark" 或 "ntfy"?, "mute"?, "include_info"?, "dnd_enabled"?, "dnd_start"?, "dnd_end"?, "keep_credentials"?, "clear_secret"?}` | 保存个人推送配置，回 `{msg, push}`；空表单或 `push` 为空时移除；省略 `push` 可单独修改偏好，换通道也保留未传偏好。`GET /api/me` 与保存响应的 `push` 均含布尔值 `include_info`（接收例行回执）、`dnd_enabled`（启用免打扰），默认均为 `false`，以及 `dnd_start`、`dnd_end`（默认 `23:00`、`08:00`）和只读布尔值 `dnd_active`。每日按北京时间取左闭右开区间，支持跨午夜，起止须为不同的 `HH:MM`（00:00–23:59）。免打扰拦截普通通知。`urgent` 穿透免打扰，仍受类别开关限制。试推始终放行。类别开关 `mute`（`project_alert`/`host_lease`，管理员另含 `fleet_ops`/`service`；[worker 与资源异常](workbench.md#系统通知与推送)按机主或管理员归入 `host_lease` 或 `fleet_ops`，共享盘采集失败归 `fleet_ops`，后台采集与维护异常归 `service`）。Bark 填 `key`（自动经 `push.normalize_bark_key` 提取设备 key）、可选 `server`/`encrypt_key`；ntfy 填 `topic`、可选 `server`/`token`。`keep_credentials: true` 保留原密钥与自建 `server`，`clear_secret: true` 仅清 `encrypt_key`/`token`，全程不回传密钥原文；`server` 限于官方地址或宿主机管理员 `notify.d/<管理员>.toml` 已配同渠道地址（页面交互与类别说明见 [workbench.md「系统通知与推送」](workbench.md#系统通知与推送)） |
+| `POST /api/push {"push"?, "bark" 或 "ntfy"?, "mute"?, "escalate_push"?, "include_info"?, "dnd_enabled"?, "dnd_start"?, "dnd_end"?, "keep_credentials"?, "clear_secret"?}` | 保存个人推送配置，回 `{msg, push}`；空表单或 `push` 为空时移除；省略 `push` 可单独修改偏好，换通道也保留未传偏好。`GET /api/me` 与保存响应的 `push` 均含布尔值 `include_info`（接收例行回执）、`dnd_enabled`（启用免打扰），默认均为 `false`，以及 `dnd_start`、`dnd_end`（默认 `23:00`、`08:00`）和只读布尔值 `dnd_active`。每日按北京时间取左闭右开区间，支持跨午夜，起止须为不同的 `HH:MM`（00:00–23:59）。免打扰拦截普通通知。`urgent` 穿透免打扰，仍受类别开关限制。试推始终放行。类别开关 `mute`（`project_alert`/`host_lease`，管理员另含 `fleet_ops`/`service`；[worker 与资源异常](workbench.md#系统通知与推送)按机主或管理员归入 `host_lease` 或 `fleet_ops`，共享盘采集失败归 `fleet_ops`，后台采集与维护异常归 `service`）。Bark 填 `key`（自动经 `push.normalize_bark_key` 提取设备 key）、可选 `server`/`encrypt_key`；ntfy 填 `topic`、可选 `server`/`token`。`keep_credentials: true` 保留原密钥与自建 `server`，`clear_secret: true` 仅清 `encrypt_key`/`token`，全程不回传密钥原文；`server` 限于官方地址或宿主机管理员 `notify.d/<管理员>.toml` 已配同渠道地址（页面交互与类别说明见 [workbench.md「系统通知与推送」](workbench.md#系统通知与推送)） |
+| `GET /api/notify/prefs`、`POST /api/notify/prefs` | 回 `{ok, escalate_push, include_info, dnd_enabled, dnd_start, dnd_end, dnd_active}`。POST 只传要改的偏好，`dnd_active` 只读。未配通道也可保存。人工介入提醒 `escalate_push` 默认关闭，旧配置同样关闭 |
 | `POST /api/push/test {}` | 用自己的推送配置试发一条（不受类别和免打扰限制），回 `{msg}` |
 
 ## 客户端分发

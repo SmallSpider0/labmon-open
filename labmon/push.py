@@ -23,7 +23,7 @@ from typing import IO, Literal, NotRequired, TypedDict, cast
 TIMEOUT_S = 10
 SEVERITIES = ("info", "warn", "urgent")
 DEFAULT_SEVERITY = "warn"
-PREFERENCES = {"include_info": False, "dnd_enabled": False, "dnd_start": "23:00", "dnd_end": "08:00"}
+PREFERENCES = {"escalate_push": False, "include_info": False, "dnd_enabled": False, "dnd_start": "23:00", "dnd_end": "08:00"}
 
 
 def severity(value: str) -> str:
@@ -36,6 +36,7 @@ class _PushBase(TypedDict):
     server: str
     mute: list[str]
     personal: NotRequired[bool]
+    escalate_push: NotRequired[bool]
     include_info: NotRequired[bool]
     dnd_enabled: NotRequired[bool]
     dnd_start: NotRequired[str]
@@ -108,7 +109,7 @@ def _hhmm(val: object, label: str, *, src: str = "推送配置") -> str:
 
 def preferences(data: Mapping[str, object], src: str = "推送配置") -> dict[str, object]:
     values = {k: data.get(k, default) for k, default in PREFERENCES.items()}
-    for k in ("include_info", "dnd_enabled"):
+    for k in ("include_info", "escalate_push", "dnd_enabled"):
         if not isinstance(values[k], bool):
             raise ConfError(f"{src} 的 {k} 要是布尔值")
     for k in ("dnd_start", "dnd_end"):
@@ -190,17 +191,22 @@ class ConfError(ValueError):
 def load(path: Path) -> PushConfig | None:
     """读推送配置：没有文件、没写 push 返回 None（只弹窗）；写错抛 ConfError。调用方每次发都重读，改了不用重启。
     返回 {push, server, key, encrypt_key}（bark）或 {push, server, topic, token}（ntfy）。"""
+    return parse(read_config(path), str(path))
+
+
+def read_config(path: Path) -> dict:
+    """未选通道也可单独保存偏好。"""
     try:
         with open(path, "rb") as f:
             d = tomllib.load(f)
     except FileNotFoundError:
-        return None
+        return {}
     except (OSError, tomllib.TOMLDecodeError) as e:
         raise ConfError(f"{path} 读不了：{e}") from None
     # 旧配置的 [session] 不再解析，旧静音项在存量配置全部重存后可删。
     if isinstance(d.get("mute"), list):
         d["mute"] = [cat for cat in d["mute"] if cat != "session_action"]
-    return parse(d, str(path))
+    return d
 
 
 def normalize_bark_key(raw: str, server: str, src: str = "推送配置") -> str:
@@ -271,11 +277,15 @@ def parse(d: Mapping[str, object], src: str = "推送配置") -> PushConfig | No
     return cast(PushConfig, out)
 
 
+def dump_preferences(conf: Mapping[str, object]) -> str:
+    return "".join(f"{k} = {json.dumps(v)}\n" for k, v in preferences(conf).items())
+
+
 def dump(conf: PushConfig) -> str:
     """parse 的结果写回成 notify.toml 的写法（页面上填的存成每人一份，#167）；字符串照 JSON 转义写（TOML 的基本字符串认同样的转义）。"""
     mute = parse_mute(conf.get("mute"), "推送配置")
     head = f"push = {json.dumps(conf['push'])}\n" + (f"mute = {json.dumps(mute, ensure_ascii=False)}\n" if mute else "")
-    head += "".join(f"{k} = {json.dumps(v)}\n" for k, v in preferences(conf).items())
+    head += dump_preferences(conf)
     sec = {k: v for k, v in conf.items() if k not in PREFERENCES and k not in ("push", "personal", "mute") and v}
     body = f"{head}\n[{conf['push']}]\n" + "".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in sec.items())
     return body

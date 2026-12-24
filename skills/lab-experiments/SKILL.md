@@ -14,6 +14,8 @@ Skip snapshot hashing and step-by-step confirmations.
 - **GPU idle keepalive** prevents cluster reclamation. Never touch it, kill it or run `ka.sh start/stop`.
 - **Session/connection keepalive** is automatic via the owner's local `labmon colab host`. Only running legacy instances need local background `labmon colab keepalive` exec pings.
 
+仅在确需人工介入时按[四类判定](alerts.md#人工介入)使用 `labmon escalate`。处理后立即用同一键消警。
+
 ## Non-negotiable rules
 
 - Queue all formal training, evaluation and batches via `labmon queue` and watch with `labmon wait`, including personal, non-SSH and Colab compute. Only seconds-long checks may run directly. Never bypass errors silently. If a tool defect forces a workaround, report it in the same turn [here](#reporting-labmon-issues-and-suggestions).

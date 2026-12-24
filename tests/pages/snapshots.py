@@ -727,7 +727,7 @@ def hostcheck() -> dict:
 
 
 def push_preferences(name: str) -> dict:
-    return {"include_info": name == "boss", "dnd_enabled": name == "amy", "dnd_active": False,
+    return {"escalate_push": False, "include_info": name == "boss", "dnd_enabled": name == "amy", "dnd_active": False,
             "dnd_start": "23:00", "dnd_end": "08:00"}
 
 
@@ -1039,6 +1039,10 @@ def project() -> dict:
               {"id": "old_", "label": "old_*", "color": "#0F9D9A", "status": "完成", "auto": True, "done_when": None, "total": 3, "done": 3, "failed": 0, "running": 0, "queued": 0, "ratios": [], "eta_ts": None}]
     return {"schema": 2, "id": "proj-a", "title": "Alpha 实验", "project_color": "#7F77DD", "generated": NOW, "refresh": 60, "interval": 120,
             "hosts": hosts, "lanes": lanes, "jobs": jobs, "groups": groups,
+            "escalations": [dict(id="demo-1", project="proj-a", key="eval:scope", status="open", reason="decision_gate",
+                                 holding="blocked", severity="warn", summary="评估范围待定", ask="是否加入对照组？",
+                                 created_at=NOW - 600, updated_at=NOW - 300, resolved_at=None, resolved_by=None,
+                                 pending_push=False, last_pushed_at=None, delivery_result="suppressed", suppressed_reason="escalate_disabled")],
             # 告警给谁看（collect.alert 的 to，#142）：失败、空转、调 par 提示只给实验会话（页面上折叠）；借用约定挡住两边都要（page 给用户）
             "alerts": [{"key": "failed:alpha_probe_s9", "to": "agent", "msg": "任务被终止（退出码 137）：alpha_probe_s9（srv-a 车道 1）；要重跑请执行 labmon queue retry srv-a jobs.txt --project proj-a --job alpha_probe_s9"},
                        {"key": "gpu_idle:srv-b:1793770000", "to": "agent", "msg": "srv-b：还有 1 个任务未完成，GPU 利用率已 15 分钟低于 5%（车道 1 等待中：等 beta_eval_s7 跑完）"},

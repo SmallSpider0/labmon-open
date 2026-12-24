@@ -124,6 +124,7 @@ def _render(msgs: list[str], lang: str) -> _Rendered:
 
 def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *, cat: str,
            sent: _Receipt | None = None, only: tuple[str, ...] | None = None,
+           escalation: dict | None = None,
            handled: _Receipt | None = None, severity: str = P.DEFAULT_SEVERITY, now: float | None = None) -> _Delivery | None:
     """系统通知：只收给用户看的文字（掉线与恢复、租期、预备续租、借用、共享盘、平台操作结果；只给实验会话的项目告警与 wake 不进来，#142）。
     to=None 时广播给管理员，to=[] 不发送（现有的提醒都是）：macOS 上弹窗，推给已配置个人推送的管理员（#167、#405，同一目标同文只推一次）；
@@ -133,7 +134,7 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
     同样写入 suppressed/no_push 审计（to=None 广播管理员时跳过未配通道者以免刷屏）；测试推送另经独立入口（category=test）不受静音影响。
     sent 在弹窗或端点发送成功后登记收件人（空串表示本机弹窗）；only 在本轮权限范围内进一步取交集。
     handled 记录已弹窗或整批无需入队时已处置的收件人，供调用方去重，不代表手机送达。
-    手机推送按批入队，返回可等待的句柄。队满或发送失败记日志与审计，不阻塞采集。
+    人工介入单传 escalation 时同步投递给单个主人，写回投递结果与原因。其他手机推送按批入队，返回可等待的句柄。队满或发送失败记日志与审计，不阻塞采集。
     设了 LABMON_NO_NOTIFY（测试）就什么都不做（仅保留入口 cat 校验），配置也不读。
     这台看板服务是备用（服务租约，#163）时不发：主那台照样发，两台都发就重了；force 是租约自己的那条（“这台成了备用”）。
     正文经 push.body：空的、纯空白的不弹也不推，记一行类别与调用位置；太长的截短（#702）。推成功、失败各记一行（类别、账号、正文开头）。"""
@@ -185,6 +186,8 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
         try:
             c = user_push(n)
         except ConfigError as e:
+            if escalation is not None:
+                escalation.update(delivery_result="failed", suppressed_reason="bad_config")
             log(f"推送没发给 {n}：{e}")
             for title, content in batch:
                 _audit_notify(n, cat, result="failed", code="bad_config", reason=str(e), title=title, text=content,
@@ -192,7 +195,9 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
             continue
         if not c and to is None:
             continue
-        if not c:
+        if escalation is not None and c and not c.get("escalate_push"):
+            code, reason = "escalate_disabled", "未开启人工介入提醒"
+        elif not c:
             code, reason = P.NO_PUSH_CODE, P.NO_PUSH_REASON
         elif not P.enabled(c, cat):
             code, reason = "muted", P.muted_reason(cat)
@@ -203,12 +208,21 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
         else:
             targets.append((n, c, lang, batch, level))
             continue
+        if escalation is not None:
+            escalation.update(delivery_result="suppressed", suppressed_reason=code)
         for title, content in batch:
             _audit_notify(n, cat, result="suppressed", channel=c["push"] if c else None, code=code, reason=reason,
                           title=title, text=content, severity=level)
     if not targets:
         if to is not None:
             _receipt(handled, list(recipients))
+        return None
+    if escalation is not None:
+        # 单个项目主人需要实际投递回执，避免在全局队列中等待时已被处理。
+        delivered: list[str] = []
+        _deliver(targets, cat, delivered.extend)
+        if delivered:
+            escalation.update(delivery_result="sent", suppressed_reason="")
         return None
     return _enqueue(targets, cat, sent)
 
@@ -379,6 +393,8 @@ def push_version(names: list[str], *, now: float | None = None) -> str:
                 c = user_push(name)
             except ConfigError:
                 c = None  # 配置错误由 notify 记审计，文件更新后重试。
+            if c and c.get("escalate_push"):
+                version += ":escalate"
             if c and P.enabled(c, "project_alert") and P.dnd_active(c, now):
                 version += ":dnd"
             versions.append(version)
@@ -414,12 +430,21 @@ def _personal_push(conf: P.PushConfig) -> P.PushConfig:
     return P.personal(conf, _trusted_servers(conf["push"]))
 
 
+def _saved_preferences(name: str) -> dict[str, object]:
+    try:
+        return P.preferences(P.read_config(user_push_file(name)))
+    except P.ConfError as e:
+        raise ConfigError(str(e)) from None
+
+
 def push_view(name: str, *, admin: bool = False, now: float | None = None, lang: str = "zh-CN") -> dict:
     """返回脱敏的个人推送通道、可选类别与免打扰状态。"""
     cats = P.event_cats(admin=admin)
     extra: dict = {**P.PREFERENCES, "dnd_active": False}
     try:
         c = user_push(name)
+        if not c:
+            extra.update(_saved_preferences(name))
     except ConfigError as e:
         return {"set": False, "mute": [], "cats": cats, "error": i18n.error_text(str(e), lang), **extra}
     if not c:
@@ -441,7 +466,15 @@ def set_user_push(name: str, form: dict | None) -> str:
     if "push" not in form and ("mute" in form or P.PREFERENCES.keys() & form.keys()):
         cur = user_push(name)
         if not cur:
-            raise ConfigError("还没填推送：先填写推送方式与密钥")
+            if "mute" in form:
+                raise ConfigError("还没填推送：先填写推送方式与密钥")
+            try:
+                prefs = P.dump_preferences({**_saved_preferences(name), **form})
+            except P.ConfError as e:
+                raise ConfigError(str(e)) from None
+            f.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(f, prefs, mode=0o600)
+            return _error_notice("ok_push_mute_saved")
         c = dict(cur)
         try:
             c.update(P.preferences({**cur, **form}))
@@ -454,12 +487,12 @@ def set_user_push(name: str, form: dict | None) -> str:
         return _error_notice("ok_push_mute_saved")
     try:
         prev_cur = user_push(name)
+        prefs_old = P.preferences(prev_cur) if prev_cur else _saved_preferences(name)
     except ConfigError:
-        prev_cur = None
+        prev_cur, prefs_old = None, {}
     merged = dict(form)
-    if prev_cur:
-        for key, value in P.preferences(prev_cur).items():
-            merged.setdefault(key, value)
+    for key, value in prefs_old.items():
+        merged.setdefault(key, value)
     if form.get("keep_credentials"):
         kind = form.get("push")
         if prev_cur and prev_cur.get("push") == kind:
