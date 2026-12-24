@@ -21,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -108,14 +109,17 @@ def _no_window_kwargs():
 
 
 def sh(cmd, timeout=20):
-    """运行 shell 命令，返回 (退出码, 标准输出)；出错记入 errors。"""
+    """检查命令保留 shell 语义，内置 GPU 查询直接执行。"""
+    shell = isinstance(cmd, str)
+    args = cmd.split() if shell else cmd
+    smi = bool(args and args[0] == "nvidia-smi")
     try:
-        r = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           timeout=timeout, universal_newlines=True, encoding="utf-8", errors="replace",
-                           **_no_window_kwargs())
+        r = run_bounded(cmd, timeout, shell=shell, smi=smi, stderr=subprocess.DEVNULL, **_no_window_kwargs())
         return r.returncode, r.stdout
     except Exception as e:  # noqa: BLE001
-        OUT["errors"].append("%s: %s" % (cmd.split()[0] if cmd.split() else cmd, e))
+        if smi and isinstance(e, FileNotFoundError):
+            return 127, ""
+        OUT["errors"].append("%s: %s" % (args[0] if args else "", e))
         return None, ""
 
 
@@ -134,8 +138,8 @@ def num(x):
 # ---------------- 硬件 ----------------
 def gpus(proc=None):
     proc = proc or _ProcSnapshot()
-    rc, txt = sh("nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,"
-                 "power.draw,power.limit,uuid --format=csv,noheader,nounits")
+    fields = "index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,uuid"
+    _, txt = sh(["nvidia-smi", "--query-gpu=" + fields, "--format=csv,noheader,nounits"])
     out = []
     for line in txt.splitlines():
         p = [x.strip() for x in line.split(",")]
@@ -150,7 +154,7 @@ def gpus(proc=None):
 
 def _gpu_procs(proc):
     procs = []
-    _, txt = sh("nvidia-smi --query-compute-apps=pid,used_memory,gpu_uuid --format=csv,noheader,nounits")
+    _, txt = sh(["nvidia-smi", "--query-compute-apps=pid,used_memory,gpu_uuid", "--format=csv,noheader,nounits"])
     for line in txt.splitlines():
         p = [x.strip() for x in line.split(",")]
         if len(p) in (2, 3) and p[0].isdigit():
@@ -309,11 +313,19 @@ class _ProcSnapshot:
 
     def __init__(self):
         self._cmdlines = {}
+        self._win_args = {}
 
     def cmdline(self, pid):
         if pid not in self._cmdlines:
             self._cmdlines[pid] = read("/proc/%d/cmdline" % pid)
         return self._cmdlines[pid]
+
+    def win_args(self, pid):
+        """独立 Windows 探针按锁 PID 只读核对命令行，同轮多个清单共用。"""
+        if pid not in self._win_args:
+            cmd = "(Get-CimInstance Win32_Process -Filter 'ProcessId=%d').CommandLine" % pid
+            self._win_args[pid] = sh(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd], 5)[1]
+        return self._win_args[pid]
 
     @functools.cached_property
     def stopped(self):
@@ -350,25 +362,8 @@ _WIN_K32_CACHE = None
 
 
 def _win_osutil():
-    """原生 Windows 上按需复用包内或同级 worker/osutil.py 的进程存活与命令行查询，不另写第二份 Win32 ctypes。"""
-    if os.name != "nt":
-        return None
-    if __package__:
-        try:
-            from .worker import osutil as _wos
-            return _wos
-        except Exception:  # noqa: BLE001
-            pass
-    try:
-        here = os.path.dirname(os.path.abspath(__file__))
-        if os.path.isfile(os.path.join(here, "worker", "osutil.py")):
-            if here not in sys.path:
-                sys.path.insert(0, here)
-            from worker import osutil as _wos
-            return _wos
-    except Exception:  # noqa: BLE001
-        return None
-    return None
+    """仅复用宿主已加载的模块，独立探针不导入仓库代码。"""
+    return sys.modules.get("labmon.worker.osutil") or sys.modules.get("worker.osutil")
 
 
 def _win_pid_alive_fallback(pid):
@@ -448,7 +443,10 @@ def _pid_alive(pid, match=None, proc=None):
         if not alive:
             return False
         if match:
-            args = wos.win_cmdline(pid) if (wos is not None and hasattr(wos, "win_cmdline")) else ""
+            if wos is not None and hasattr(wos, "win_cmdline"):
+                args = wos.win_cmdline(pid)
+            else:
+                args = (proc or _ProcSnapshot()).win_args(pid)
             return match in (args or "")
         return True
     if not os.path.exists("/proc/%d" % pid) and not _ps_alive(pid):
@@ -508,6 +506,70 @@ def is_windows():
     return os.name == "nt" or sys.platform == "win32"
 
 
+_smi_lock = threading.Lock()
+_smi_pending = None
+
+
+def smi_in_d_state(proc_dir="/proc"):
+    """只看可见 PID 的进程名与状态。进程随时会消失，非 Linux 通常没有 /proc。"""
+    try:
+        names = os.listdir(proc_dir)
+    except OSError:
+        return False
+    for pid in names:
+        if not pid.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc_dir, pid, "stat"), "rb") as f:
+                stat = f.read()
+            end = stat.rfind(b")")
+            if stat[stat.find(b"("):end + 1] == b"(nvidia-smi)" and stat[end + 1:end + 3] == b" D":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def run_bounded(cmd, timeout, *, smi=False, proc_dir="/proc", **kwargs):
+    """限时读取并回收。不能用 Popen 上下文管理器，退出时它还会无限等。"""
+    global _smi_pending
+    if smi and not _smi_lock.acquire(False):
+        raise OSError("已有 nvidia-smi 查询在执行")
+    try:
+        if smi:
+            if _smi_pending is not None:
+                if _smi_pending.poll() is None:
+                    raise OSError("上次 nvidia-smi 超时后仍未退出，跳过 GPU 采样")
+                _smi_pending = None
+            if smi_in_d_state(proc_dir):
+                raise OSError("已有 nvidia-smi 处于 D 态，跳过 GPU 采样")
+        # Windows 的 communicate 用读线程，避免关闭管道时等缓冲读锁。
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0, **kwargs)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                if smi:
+                    _smi_pending = proc
+            raise
+        finally:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+        return subprocess.CompletedProcess(cmd, proc.returncode, out.decode("utf-8", "replace"),
+                                           (err or b"").decode("utf-8", "replace"))
+    finally:
+        if smi:
+            _smi_lock.release()
+
+
+# ---------- 纯 Python .env 解析与 Windows 命令包装 ----------
 _DOTENV_KEY_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 _VAR_EXP_RE = re.compile(r"(?<!\\)(?:\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*))")
 
@@ -1076,7 +1138,15 @@ def par_dead_dep_stall(ln):
     }
 
 
-def worker_view(path, stale):
+def _fresh_status(path, stale):
+    try:
+        st = json.loads(read(path, "") or "{}") if path else {}
+    except ValueError:
+        return {}
+    return st if st.get("t") and time.time() - st["t"] < stale else {}
+
+
+def worker_view(path, stale, *, status=None):
     """worker 的 status.json：worker 在跑（状态 stale 秒内更新过，与工作台判 worker 在不在同一口径）时返回
     {清单路径: {"wait": 等待原因或 None, "held": 挡住它的临时指令种类或 None, "held_t": 那种指令最晚下的时刻（overrides 的 t）或 None,
     "dep": 依赖没满足（wait、failed、missing、cycle）或 None, "head": 队首等待项的任务名或 None,
@@ -1086,11 +1156,8 @@ def worker_view(path, stale):
     等待原因等复用 aggregate_lane_waiting（并行清单窗口里有几条，免得重复报）：优先报不可自愈依赖（cycle > failed > missing）；cpu 取各条里最久的。
     队列的锁只在 worker 跑这条队列的任务时才有，空着等资源的队列靠这个认。预计时长是 worker 的 duration 算的；
     plan 是 worker 推演（forecast）出的预计开始与结束（同机各项目一起排），看板按它排预计时间。"""
-    try:
-        st = json.loads(read(path, "") or "{}") if path else {}
-    except ValueError:
-        return {}
-    if not st.get("t") or time.time() - st["t"] >= stale:
+    st = _fresh_status(path, stale) if status is None else status
+    if not st:
         return {}
 
     def key(root, jobs):
@@ -1147,11 +1214,16 @@ def main():
     OUT["t"] = time.time()
     OUT["tz_offset"] = _local_tz_offset(OUT["t"])
     proc = _ProcSnapshot()
-    if spec.get("reuse_host") and spec["reuse_host"] == OUT["host"]:
+    path, stale = spec.get("worker_status"), spec.get("worker_stale", 180)
+    status = _fresh_status(path, stale)
+    degraded = (status.get("info") or {}).get("gpus_stale") or status.get("gpu_procs_ok") is False
+    if degraded:
+        OUT["errors"].append("worker 报告 GPU 采样不可用，跳过 nvidia-smi")
+    if not degraded and spec.get("reuse_host") and spec["reuse_host"] == OUT["host"]:
         # 仅复用公共仪表读数。进程、清单与检查仍取本次现场结果。
         OUT["gpu_procs"] = _gpu_procs(proc)
     else:
-        OUT["gpu"], OUT["gpu_procs"] = gpus(proc)
+        OUT["gpu"], OUT["gpu_procs"] = ([], []) if degraded else gpus(proc)
         OUT["cgroup"] = cgroup()
         la = read("/proc/loadavg", "")
         if la:
@@ -1166,7 +1238,7 @@ def main():
         OUT["mounts"] = mounts(spec.get("mounts", []))
     OUT["checks"] = checks(spec.get("checks", []))
     OUT["queues"] = {}
-    wv = worker_view(spec.get("worker_status"), spec.get("worker_stale", 180))
+    wv = worker_view(path, stale, status=status)
     for q in expand_queues(spec.get("queues", []), spec.get("explicit_jobs", [])):
         fn = QUEUE_ADAPTERS.get(q.get("type"))
         if fn is None:

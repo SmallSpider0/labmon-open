@@ -65,7 +65,7 @@ class MultiGpuRuntimeCoreTest(_FourGpuBase, MediumTest):
         enabled = subprocess.CompletedProcess([], 0, row + ", Enabled", "")
         legacy = subprocess.CompletedProcess([], 1, 'Field "mig.mode.current" is not a valid field to query.', "")
         with mock.patch.dict(os.environ), mock.patch.object(self.m.osutil, "find_nvidia_smi", return_value="nvidia-smi"), \
-                mock.patch.object(subprocess, "run", side_effect=[enabled, legacy, subprocess.CompletedProcess([], 0, row, "")]) as run:
+                mock.patch.object(self.m.osutil, "run_bounded", side_effect=[enabled, legacy, subprocess.CompletedProcess([], 0, row, "")]) as run:
             os.environ.pop("LABMON_GPUS", None)
             for expected in ("", "2"):
                 self.w.info["gpus"] = self.m.gpu_table()
@@ -242,7 +242,7 @@ class MultiGpuRuntimeCoreTest(_FourGpuBase, MediumTest):
             for i in range(4)
         ]
         live = [(7777, 10200.0 + i * 500, "GPU-c%d" % i) for i in range(4)]
-        with mock.patch.object(self.m, "gpu_procs", lambda: live):
+        with mock.patch.object(self.m, "gpu_procs", lambda with_ok: (live, True)):
             got = self.w.gpu_now()
         self.assertEqual(len(got), 4)
         self.assertEqual([g["uuid"] for g in got], ["GPU-c0", "GPU-c1", "GPU-c2", "GPU-c3"])
@@ -255,7 +255,7 @@ class MultiGpuRuntimeCoreTest(_FourGpuBase, MediumTest):
         # 己方运行中多卡任务在 sample 之后刚把显存分配到 GPU-c1：继承己方归属并保留新 uuid
         j_own = {"name": "own_mp", "gpus": ["GPU-c0", "GPU-c1"]}
         self.w.gp = [{"hpid": 8888, "pid": 88, "mb": 8000.0, "uuid": "GPU-c0", "comm": "python", "owner": "job", "job": "own_mp", "_j": j_own}]
-        with mock.patch.object(self.m, "gpu_procs", lambda: [(8888, 8100.0, "GPU-c0"), (8888, 6000.0, "GPU-c1")]):
+        with mock.patch.object(self.m, "gpu_procs", lambda with_ok: ([(8888, 8100.0, "GPU-c0"), (8888, 6000.0, "GPU-c1")], True)):
             got2 = self.w.gpu_now()
         self.assertEqual([(g["uuid"], g["owner"], g["job"], g["mb"]) for g in got2],
                          [("GPU-c0", "job", "own_mp", 8100.0), ("GPU-c1", "job", "own_mp", 6000.0)])
@@ -265,7 +265,7 @@ class MultiGpuRuntimeCoreTest(_FourGpuBase, MediumTest):
         self._set_4gpu()
         now = self.hosts.now()
         self.w.gp = []
-        with mock.patch.object(self.m, "gpu_procs", lambda: [(9876, 4096.0, "GPU-c0")]):
+        with mock.patch.object(self.m, "gpu_procs", lambda with_ok: ([(9876, 4096.0, "GPU-c0")], True)):
             got = self.w.gpu_now()
         self.assertEqual(len(got), 1)
         self.assertIs(got[0]["ka"], False)

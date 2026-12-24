@@ -43,9 +43,11 @@ def oom_of(j, rc):
 
 def smi(query, fields, *, strict=False, with_ok=False):
     try:
-        r = subprocess.run([_OS.find_nvidia_smi(), "--query-%s=%s" % (query, fields), "--format=csv,noheader,nounits"],
-                           capture_output=True, text=True, timeout=8 if strict else 30, check=strict,
-                           **_OS.no_window_kwargs())
+        cmd = [_OS.find_nvidia_smi(), "--query-%s=%s" % (query, fields), "--format=csv,noheader,nounits"]
+        r = _OS.run_bounded(cmd, 8 if strict else 30, smi=True, proc_dir=_C.PROC,
+                            stderr=subprocess.PIPE, **_OS.no_window_kwargs())
+        if strict:
+            r.check_returncode()
     except (OSError, subprocess.TimeoutExpired):
         if strict:
             raise
@@ -321,7 +323,7 @@ def sample_gpu_table(mps_vram_gb):
 
 def query_gpus(mps_vram_gb=None):
     """[(序号, UUID, 空闲 MB)]。"""
-    return [(g["i"], g["uuid"], g["free"]) for g in gpu_table(mps_vram_gb=mps_vram_gb)]
+    return [(g["i"], g["uuid"], g["free"]) for g in sample_gpu_table(mps_vram_gb) or ()]
 
 
 def gpu_procs(*, strict=False, with_ok=False):
@@ -1601,7 +1603,10 @@ class MeasureMixin:
 
     def gpu_now(self):
         """独占准入前复查。归属跟进程走，卡号与显存逐行取实测值；有新进程才重扫一次。"""
-        apps = gpu_procs()
+        apps, ok = gpu_procs(with_ok=True)
+        if not ok:
+            self.gp_ok = False
+            return []
         if not apps:
             return []
         known = {g["hpid"]: g for g in self.gp}

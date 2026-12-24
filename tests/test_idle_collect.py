@@ -172,6 +172,20 @@ class IdleCollectTest(SmallTest):
         self.assertEqual(self.publish.call_count, 2)
         self.assertEqual(len(self.samples), 16)
 
+    def test_degraded_worker_skips_both_probe_paths(self):
+        status = self.root / "status.json"
+        for reuse, fields in ((False, {"info": {"gpus_stale": True}}), (True, {"gpu_procs_ok": False})):
+            ST.write_atomic(status, json.dumps(dict(fields, t=probe.time.time())))
+            spec = {"worker_status": str(status), "reuse_host": "h" if reuse else None}
+            arg = base64.b64encode(json.dumps(spec).encode()).decode()
+            with mock.patch.object(probe, "OUT", {"host": "h", "errors": []}) as result, \
+                    mock.patch.object(probe.sys, "argv", ["probe.py", arg]), mock.patch("builtins.print"), \
+                    mock.patch.object(probe, "sh") as sh:
+                probe.main()
+                sh.assert_not_called()
+                self.assertEqual((result["gpu"], result["gpu_procs"]), ([], []))
+                self.assertIn("GPU 采样不可用", result["errors"][0])
+
     def test_real_probe_keeps_pid_checks_and_queue_on_resource_hit(self):
         q = self.root / "jobs.txt"
         ST.write_atomic(q, "demo|true\n")
@@ -185,7 +199,7 @@ class IdleCollectTest(SmallTest):
                 mock.patch.object(probe, "cgroup") as cpu, mock.patch.object(probe, "mounts") as mounts:
             probe.main()
         self.assertEqual(sh.call_count, 1)
-        self.assertIn("query-compute-apps", sh.call_args.args[0])
+        self.assertIn("query-compute-apps", sh.call_args.args[0][1])
         self.assertEqual(result["gpu_procs"][0]["pid"], 42)
         self.assertEqual(result["queues"]["q"]["jobs"][0]["name"], "demo")
         self.assertEqual(result["queues"]["q"]["jobs_sig"], list(ST.file_sig(q)))
