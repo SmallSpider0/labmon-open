@@ -867,6 +867,7 @@ class Project(_Collector):
         self.interval_arg = interval
         self.alerts: list[str] = []
         self.pushed: dict[str, float] | None = None      # 推给项目主人的告警：key → 最后一次看到（None：重启后第一轮，只记不推）
+        self._has_blocked = False
         self.html_path = self.out / "index.html"
 
     @property
@@ -925,24 +926,53 @@ class Project(_Collector):
         if private:
             allowed = CLP.user_pool_ids(account["name"]) if account else set()
             raw = [x for x in raw if CLP.target_allowed(x.get("pool_id"), allowed)]
-        cur = [(x["key"], x.get("page") or x["msg"], bool(x.get("wait_escalated")), x) for x in raw]
         first = self.pushed is None
         seen = {k: v for k, v in (self.pushed or {}).items() if v > t - PUSH_AGAIN_S}
-        st: dict | None = None
-        active = False
-        esc_pushed: dict[str, float] = {}
-        blocked: set[str] = set()
-        if any(esc or key.startswith("task_lease:") for key, _, esc, _ in cur):
-            st, active = WT.read_wait_snapshot(self.id, self.out)
-            esc_pushed = WT.load_escalated_pushed(st, t, PUSH_AGAIN_S)
-            # 被拦截的告警从处置时起计时，持续出现也不续期，方便补配推送后重试。
-            blocked = set(st.get("escalated_blocked", [])) & esc_pushed.keys()
+        if not raw and not first and not self._has_blocked:
+            self.pushed = seen
+            return []
+        st, active = WT.read_wait_snapshot(self.id, self.out)
+        esc_pushed = WT.load_escalated_pushed(st, t, PUSH_AGAIN_S)
+        versions = WT.blocked_versions(st)
+        self._has_blocked = False
+        absent: set[str] = set()
+        if versions:
+            present = {WT.F.canonical(st, key) for a in alerts for key in a.get("task_keys") or [a["key"]]}
+            absent = versions.keys() - present
+            self._has_blocked = len(absent) < len(versions)
+            if absent:
+                WT.record_escalated_pushed(self.id, self.out, [], t, PUSH_AGAIN_S, absent=absent)
+        if not raw:
+            for key in absent:
+                seen.pop(key, None)
+            self.pushed = seen
+            return []
+        if not private:
+            account = U.account(U.owner_of(self.id))
+        to = [account["name"]] if account else U.admins()
+        version = S.push_version(to) if versions and to else None
+        blocked = {k for k, v in versions.items() if v == version and k in esc_pushed and k not in absent}
+        retry = versions.keys() - blocked
+        for key in retry:
+            seen.pop(key, None)
+            esc_pushed.pop(key, None)
+        # 只考虑本轮仍在场且可推送或已记账的失败，不用历史同名任务压掉新提醒。
+        failed = {x["job"] for x in raw if x["key"].startswith(WT.F.PREFIX) and x.get("job")}
+        if any(x.get("failed_after") for x in raw):
+            for x in alerts:
+                key = x["key"]
+                if x.get("job") and key.startswith(WT.F.PREFIX) and (key in seen or WT.F.canonical(st, key) in esc_pushed):
+                    failed.add(x["job"])
         new_msgs: list[str] = []
         receipt_keys: list[str] = []
+        regular: list[str] = []
         ongoing: list[str] = []
         next_seen = dict(seen)
         snap_for_cycle: dict | None = None
-        for k, m, is_esc, raw_a in cur:
+        for raw_a in raw:
+            if raw_a.get("failed_after") and failed.issuperset(raw_a["failed_after"]):
+                continue
+            k, m = raw_a["key"], raw_a.get("page") or raw_a["msg"]
             if k.startswith("task_lease:"):
                 # 双端各自记账。会话先领取也不挡主人首推，持续在场刷新回执以跨重启去重。
                 keys = raw_a.get("task_keys") or [k]
@@ -951,8 +981,7 @@ class Project(_Collector):
                 if fresh:
                     new_msgs.append(WT.batch_notice(m, keys, fresh))
                     receipt_keys.extend(fresh)
-            elif is_esc:
-                assert st is not None
+            elif raw_a.get("wait_escalated"):
                 if active or WT.unattached_since(self.out, t, pid=self.id, st=st, active=active) is None:
                     continue
                 if k.startswith("dep:") and k.endswith(":cycle"):
@@ -966,35 +995,37 @@ class Project(_Collector):
                 canonical = WT.F.canonical(st, k)
                 if canonical in blocked:
                     continue
-                if k in seen or canonical in esc_pushed:
+                if (k in seen and canonical not in retry) or canonical in esc_pushed:
                     next_seen[k] = t
                     continue
                 new_msgs.append(m)
                 receipt_keys.append(k)
             else:
                 next_seen[k] = t
-                if not first and k not in seen:
+                if k in retry or (not first and k not in seen and k not in blocked):
                     new_msgs.append(m)
+                    regular.append(k)
         if ongoing:
             WT.record_escalated_pushed(self.id, self.out, ongoing, t, PUSH_AGAIN_S)
             next_seen.update(dict.fromkeys(ongoing, t))
         self.pushed = next_seen
-        if not new_msgs:
+        if not new_msgs or not to:
             return []
-        if not private:
-            account = U.account(U.owner_of(self.id))
-        to = [account["name"]] if account else U.admins()
-        if not to:
-            return []
+        version = version or S.push_version(to)
         handled: list[str] = []
         title = {"project": self.cfg.get("title") or self.id}
         messages: list[str] = [i18n.notice("project", title="project_title", title_params=title, message=m) for m in new_msgs]
-        thread = notify(messages, to=to, cat="project_alert", handled=handled.extend)
+        delivery = notify(messages, to=to, cat="project_alert", handled=handled.extend)
+        if delivery is None and not handled:
+            for key in regular:
+                self.pushed.pop(key, None)
+            return []
+        # 常规告警只持久化拦截及其重试，发送成功仍按原有在场规则去重。
+        receipt_keys.extend(key for key in regular if delivery is None or key in retry)
         if receipt_keys:
-            # 整批被拦截也记账，避免每轮重复审计。备用节点或禁用通知时留待重试。
-            if thread is None and not handled:
-                return []
-            WT.record_escalated_pushed(self.id, self.out, receipt_keys, t, PUSH_AGAIN_S, blocked=thread is None)
+            self._has_blocked |= delivery is None
+            WT.record_escalated_pushed(self.id, self.out, receipt_keys, t, PUSH_AGAIN_S,
+                                       blocked=version if delivery is None else None)
             self.pushed.update(dict.fromkeys(receipt_keys, t))
         return new_msgs
 

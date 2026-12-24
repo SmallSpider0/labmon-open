@@ -1174,7 +1174,7 @@
   "pcat_project_alert_label": "Project alerts",
   "pcat_project_alert_desc": "Alerts for project tasks, disk space, and waiting sessions",
   "pcat_host_lease_label": "Host offline & leases",
-  "pcat_host_lease_desc": "Offline, back online, lease, and keepalive alerts; personal host worker and resource alerts",
+  "pcat_host_lease_desc": "Host outages, recovery, maintenance, lease and keepalive alerts, plus personal host worker and resource alerts",
   "pcat_session_action_label": "Session action requests",
   "pcat_session_action_desc": "Pushes sent by experiment sessions when manual action or confirmation is needed",
   "pcat_fleet_ops_label": "Team ops & platform",

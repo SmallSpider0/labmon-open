@@ -410,6 +410,14 @@ def log_notify(to_user: str, category: str, *, result: str, channel: str | None 
                now: float | None = None) -> None:
     """系统推送与测试推送统一轻量审计入库（唯一实现，#812，30 天保留）：
     强校验 category 合法性，绝不接受或落盘任何推送密钥、加密密码或访问令牌。"""
+    _emit_notify_event(to_user, category, result=result, channel=channel, code=code, reason=reason,
+                       error=error, title=title, text=text, project=project, now=now)
+
+
+def _emit_notify_event(to_user: str, category: str, *, result: str, channel: str | None,
+                       code: str | None, reason: str | None, error: str | None,
+                       title: str | None, text: str, project: str | None,
+                       now: float | None, by_user: str | None = None) -> None:
     from . import push as P  # 延迟导入：tools/issue_watch.py 在 Python 3.8 下顶层导入 records，push 依赖 3.11+ tomllib
     cat = P.require_cat(category, allow_extra=True)
     if result not in NOTIFY_RESULTS:
@@ -420,15 +428,28 @@ def log_notify(to_user: str, category: str, *, result: str, channel: str | None 
     clean_detail = _clean_notify_text(text, 240)
     clean_reason = _clean_notify_text(reason, 200, single_line=True)
     clean_error = _clean_notify_text(error, 200, single_line=True)
-    state_say = "已发送" if result == "sent" else ("静音跳过" if code == "muted" else "已拦截" if result == "suppressed" else "发送失败")
-    cat_label = P.CAT_LABELS[cat]
-    head = clean_title if (clean_title and clean_title != "labmon") else (clean_detail.splitlines()[0][:40] if clean_detail else "")
-    suffix = f"：{head}" if head else (f"：{clean_reason or clean_error}" if (clean_reason or clean_error) else "")
+    state_say = {"sent": "已发送", "suppressed": "已拦截", "failed": "发送失败"}[result]
+    label = P.CAT_LABELS[cat]
+    if not label.endswith("推送"):
+        label += "推送"
+    audience = to_user
+    head = clean_title if clean_title and clean_title != "labmon" else (clean_detail.splitlines()[0][:40] if clean_detail else "")
+    head = head or clean_reason or clean_error
+    if by_user is not None:
+        label = f"{project} 会话推送"
+        audience = f"{by_user} → {to_user}"
+        head = (clean_reason or clean_error or clean_title) if result != "sent" else clean_title
+        if code in ("cooldown", "quota_day"):
+            state_say = "限流拦截"
+    elif code == "muted":
+        state_say = "静音跳过"
+    suffix = f"：{head}" if head else ""
     log_events([{
-        "kind": "notify",
+        "kind": "session_notify" if by_user is not None else "notify",
         "nid": uuid.uuid4().hex[:12],
         "category": cat,
-        "by_user": None,
+        "by_user": by_user,
+        **({"by": by_user} if by_user is not None else {}),
         **_notify_reason(code, cat),
         "channel": ch,
         "result": result,
@@ -440,7 +461,7 @@ def log_notify(to_user: str, category: str, *, result: str, channel: str | None 
         "to": to_user,
         "project": project,
         "title": clean_title or None,
-        "msg": f"{cat_label}推送{state_say}（{to_user}）{suffix}",
+        "msg": f"{label}{state_say}（{audience}）{suffix}",
         "detail": clean_detail or None,
     }], t, kind_keep_s=((NOTIFY_KINDS, NOTIFY_KEEP_S),))
 
@@ -524,38 +545,11 @@ def commit_session_notify(project: str, by_user: str, to_user: str, *, sent: boo
                           token: str | None = None, now: float | None = None) -> None:
     """原子释放预占位并写入 session_notify 审计记录（30 天保留；强绑定 session_action，不含任何推送密钥）。"""
     with _NOTIFY_LOCK:
-        from . import push as P  # 延迟导入：保持 records.py 顶层兼容 Python 3.8（tools/issue_watch.py）
         if token:
             _NOTIFY_INFLIGHT.pop(token, None)
-        t = time.time() if now is None else now
-        res = "sent" if sent else ("suppressed" if suppressed else "failed")
-        ch = channel if channel in P.KINDS else None
-        clean_title = _clean_notify_text(title, 80, single_line=True)
-        clean_detail = _clean_notify_text(text, 240)
-        clean_reason = _clean_notify_text(reason, 200, single_line=True)
-        clean_error = _clean_notify_text(error, 200, single_line=True)
-        state_say = "已发送" if sent else ("限流拦截" if code in ("cooldown", "quota_day") else "已拦截" if suppressed else "发送失败")
-        suffix = f"：{clean_reason or clean_error}" if not sent and (clean_reason or clean_error) else (f"：{clean_title}" if clean_title else "")
-        log_events([{
-            "kind": "session_notify",
-            "nid": uuid.uuid4().hex[:12],
-            "category": "session_action",
-            "channel": ch,
-            "result": res,
-            "project": project,
-            "by": by_user,
-            "by_user": by_user,
-            **_notify_reason(code, "session_action"),
-            "to": to_user,
-            "sent": bool(sent),
-            "suppressed": bool(suppressed),
-            "code": code,
-            "reason": clean_reason or None,
-            "error": clean_error or None,
-            "title": clean_title or None,
-            "msg": f"{project} 会话推送{state_say}（{by_user} → {to_user}）{suffix}",
-            "detail": clean_detail or None,
-        }], t, kind_keep_s=((NOTIFY_KINDS, NOTIFY_KEEP_S),))
+        result = "sent" if sent else ("suppressed" if suppressed else "failed")
+        _emit_notify_event(to_user, "session_action", by_user=by_user, project=project, result=result,
+                           channel=channel, code=code, reason=reason, error=error, title=title, text=text, now=now)
 
 
 def schedule_project(e: _Event) -> str | None:

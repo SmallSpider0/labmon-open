@@ -500,8 +500,9 @@ def _announce(host: dict, h: dict, new: dict, msg: i18n.Notice, t: float, snap: 
     pids = health.active_host_projects(hid, snap, pm)
     affected, names = users.host_project_users(h, pids)
     urgent = new["state"] in ("failed", "blocked") or msg.key in ("notify.hm_timeout", "notify.hm_partial")
+    admins = users.admins() if names or urgent else []
     if urgent:
-        names.extend([owner] if owner else users.admins())
+        names.extend([owner] if owner else admins)
     if any(x.get("kind") == "drain" and not maintenance_override(x)
            for x in (host.get("status") or {}).get("overrides") or []) and not _active(new):
         msg = i18n.notice("hm_other", message=msg)
@@ -512,7 +513,13 @@ def _announce(host: dict, h: dict, new: dict, msg: i18n.Notice, t: float, snap: 
     if names or urgent:
         lease.need("维护通知")
         to = sorted({name.lower(): name for name in names}.values())
-        service.notify([i18n.notice("hm_result", host=hid, message=msg)], cat="service", to=to or None)
+        admin_names = {name.lower() for name in admins}
+        messages = [i18n.notice("hm_result", host=hid, message=msg)]
+        if members := [name for name in to if name.lower() not in admin_names]:
+            service.notify(messages, cat="host_lease", to=members)
+        operators = [name for name in to if name.lower() in admin_names]
+        if operators or not to:
+            service.notify(messages, cat="service", to=operators or None)
 
 
 def tick(hosts: list, cfg: dict, t: float, *, lan_ok=True, pool_map=None,

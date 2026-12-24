@@ -527,7 +527,9 @@ class SharedDepStallIntegrationTest(MediumTest):
         glob = [{"id": "m1", "label": "m1（A100）", "ok": True, "worker_up": True, "status": m1.status_dict()}, {"id": "m2", "label": "m2（A100）", "ok": True, "worker_up": True, "status": m2.status_dict()}]
         snap = _build_collect_snap(w.root / "out_sup", hosts_toml=hosts_toml, queues=qs, probes=probes, glob_hosts=glob, t=T0, live_hosts={"m1", "m2"})
         self.assertEqual((W._job_state_core(snap, "prep_ok", [])["st"], W._job_state_core(snap, "prep_bad", [])["st"]), ("done", "failed"))
-        msg = next(a["msg"] for a in snap["alerts"] if a["key"] == "dep:dn_lane:b1:stall:failed")
+        dep = next(a for a in snap["alerts"] if a["key"] == "dep:dn_lane:b1:stall:failed")
+        self.assertEqual(dep["failed_after"], ["prep_bad"])
+        msg = dep["msg"]
         self.assertIn(f"labmon queue retry m1 jobs/q.txt --project p1 --root {shlex.quote(str(q_old.root))} --job prep_bad", msg)
         self.assertNotIn("--job prep_ok", msg)
 

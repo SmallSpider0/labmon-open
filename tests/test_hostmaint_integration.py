@@ -264,12 +264,13 @@ members = ["alice"]
         e = self.tick(running=[fixtures.running_job("job", "run")],
                       shared_lists=[dict(pool="lab", project="next")])
         self.assertEqual(e["wake"]["projects"], ["next", "run"])
-        self.assertEqual(self.notify.call_args.kwargs["to"], ["alice", "boss"])
+        self.assertEqual([(c.kwargs["cat"], c.kwargs["to"]) for c in self.notify.call_args_list],
+                         [("host_lease", ["alice"]), ("service", ["boss"])])
         for _ in range(4):
             e = self.tick()
         self.assertEqual(e["state"], "executing")
         self.assertNotIn("wake", e)
-        self.notify.assert_called_once()
+        self.assertEqual(self.notify.call_count, 2)
 
     def test_pool_queue_during_maintenance(self):
         self.register_owner("queued", "alice")
@@ -345,7 +346,8 @@ members = ["alice"]
         self.register_owner("work", "alice")
         self.register_owner("admin", "boss")
         self.transition("a", dict(state="failed"), ["work", "admin"])
-        self.assertEqual(self.notify.call_args.kwargs["to"], ["alice", "boss", "owner"])
+        self.assertEqual([(c.kwargs["cat"], c.kwargs["to"]) for c in self.notify.call_args_list],
+                         [("host_lease", ["alice"]), ("service", ["boss", "owner"])])
 
     def test_deadline_and_defer(self):
         t = self.hs.now()
