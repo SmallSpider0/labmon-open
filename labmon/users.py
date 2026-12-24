@@ -2070,8 +2070,13 @@ def _event_pool_allowed(e: dict, colab_pools: set[str] | None, pools: dict | Non
     return pools is None or pid in pools
 
 
-def _admin_event_filter(adm_projs: set[str], hidden: set[str], *, my_colab_pools: set[str] | None = None):
+def _admin_event_filter(adm_projs: set[str], hidden: set[str], *, my_colab_pools: set[str] | None = None,
+                        project_id: str | None = None):
     """管理员记录和项目时间线共用同一套事件权限（并按实时 Colab 池成员集合隔离他人私人池事件，R1 P1-1）。"""
+    # 单项目只扩展事件范围，主机权限、占用和配色仍按原项目集合计算。
+    if project_id:
+        adm_projs = adm_projs | {project_id}
+
     def _see_admin(e: dict) -> bool:
         k = e.get("kind")
         if k in _ADMIN_AUDIT_KINDS:
@@ -2101,19 +2106,19 @@ def can_see_report(who: Ident, e: Mapping[str, Any]) -> bool:
     return who.role == "admin" or e.get("reporter") == who.name
 
 
-def visible(who: Ident, acc: Access | None = None):
+def visible(who: Ident, acc: Access | None = None, *, project_id: str | None = None):
     """给 records(see=…) 的筛选（#167、#379、#479、#812、#939）：
     - 普通用户看不到平台操作、保活、借用、共享盘、账号、hostcheck/maint/server/report_triage、组内服务器掉线恢复及带 who 的记录；
       问题报告（report）仅看本人提交；推送审计（notify / session_notify）严格仅看推给本人（to == who.name，大小写不敏感）；
       其余仅留与本人主机或项目有关的（_related）。
     - 管理员保留问题报告、账号、看板服务与全员推送审计类事件；他人个人私有主机、非成员 Colab 池与他人临时主机的任何主机事件一律先过滤（含 disk/keepalive/op/borrow），
-      其余运维/组内/平台/共享盘事件放行；凡带项目归属的队列/调度/池/配置事件仅放行 admin_projects。"""
+      其余运维/组内/平台/共享盘事件放行；凡带项目归属的队列/调度/池/配置事件仅放行 admin_projects 和已授权单项目查询的 project_id。"""
     from . import colabpool as CLP
     mcp = CLP.user_pool_ids(who)
     if who.role == "admin":
         adm_projs = admin_projects(who)
         hidden, _ = _host_visibility(who, snapshot(), adm_projs, my_colab_pools=mcp)
-        return _admin_event_filter(adm_projs, hidden, my_colab_pools=mcp)
+        return _admin_event_filter(adm_projs, hidden, my_colab_pools=mcp, project_id=project_id)
     acc = acc or access(who)
     me_low = who.name.lower()
     pools = _visible_pools(who)
@@ -2135,7 +2140,8 @@ def visible(who: Ident, acc: Access | None = None):
     return _see
 
 
-def project_events_view(who: Ident, ev: dict, snap: dict, project_hosts: list[dict]) -> dict:
+def project_events_view(who: Ident, ev: dict, snap: dict, project_hosts: list[dict], *,
+                        project_id: str | None = None) -> dict:
     """项目快照可能早于撤权。按当前查看者同时筛选主机分组、跨机记录和占用，再计算配色。"""
     # 归属证据优先取当前配置与全局快照，已消失的主机再查项目快照。
     hosts = {h["id"]: h for h in project_hosts}
@@ -2145,7 +2151,7 @@ def project_events_view(who: Ident, ev: dict, snap: dict, project_hosts: list[di
     if acc is None:
         from . import colabpool as CLP
         keep: bool | set[str] = _admin_detail_hosts(who, scope_snap, vis_hosts)
-        see = _admin_event_filter(own, hidden, my_colab_pools=CLP.user_pool_ids(who))
+        see = _admin_event_filter(own, hidden, my_colab_pools=CLP.user_pool_ids(who), project_id=project_id)
     else:
         keep = False
         see = visible(who, acc)

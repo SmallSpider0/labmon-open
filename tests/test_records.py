@@ -403,6 +403,32 @@ class RecordsCacheAndBucketTest(_RecordsState, MediumTest):
             {"t": t0 + 10, "kind": "start", "project": "p1", "msg": "无关主机"},
         ])
 
+    def test_admin_reads_other_project_timeline_and_records(self):
+        from labmon import users as U
+        FX.add_account("boss", "admin")
+        FX.add_account("alice", "user")
+        pid = "other-proj"
+        PJ.put_config(pid, f'id = "{pid}"\n', owner="alice")
+        proj = S.Project(pid)
+        snap = {"hosts": [{"id": "node-1"}]}
+        ST.save_json(proj.out / "snapshot.json", snap)
+        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        admin = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k1")
+        RC.log_events([
+            {"kind": "qend", "host": "node-1", "project": pid, "msg": "队列结束"},
+            {"kind": "wait", "host": "node-1", "project": pid, "msg": "等待"},
+            {"kind": "override", "okind": "pause", "target": pid, "act": "add", "msg": "暂停"},
+        ], t=time.time() - 60)
+        ev = S.proj_events(proj, who=admin)
+        self.assertCountEqual([e["kind"] for e in ev["events"]["node-1"]], ["qend", "wait"])
+        self.assertEqual([(e["glob"], e["target"]) for e in ev["global_events"]], [(True, pid)])
+
+        handler = S.Handler.__new__(S.Handler)
+        handler.path = f"/api/project/{pid}/records"
+        with mock.patch.object(handler, "_json") as reply:
+            handler._project_read(pid, "records", admin)
+        self.assertCountEqual([e["kind"] for e in reply.call_args.args[1]["data"]], ["qend", "wait", "override"])
+
     def test_serve_proj_events_integration(self):
         """serve.proj_events() 真实调用 project_host_events() 并返回 events/occ/colors。"""
         now = time.time()
