@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import http.server
 import io
 import json
@@ -248,6 +249,36 @@ class MediumTestGuardsTest(sizes.MediumTest):
 class RunnerBehaviorTest(sizes.SmallTest):
     """验证 tests/run.py 的尺寸解析、过滤、报告写出、Markdown 摘要与环境隔离。"""
 
+    def test_buffer_keeps_only_failed_output_and_respects_redirects(self) -> None:
+        from labmon import service
+
+        class Sample(sizes.SmallTest):
+            def test_pass(self) -> None:
+                print("通过标准输出")
+                print("通过错误输出", file=sys.stderr)
+                with contextlib.redirect_stdout(io.StringIO()) as captured:
+                    service.log("显式捕获")
+                self.assertIn("显式捕获", captured.getvalue())
+
+            def test_fail(self) -> None:
+                print("失败标准输出")
+                print("失败错误输出", file=sys.stderr)
+                self.fail("合成失败")
+
+        for options in ([], ["--no-buffer"]):
+            out, err, report = io.StringIO(), io.StringIO(), io.StringIO()
+            suite = unittest.defaultTestLoader.loadTestsFromTestCase(Sample)
+            with mock.patch.object(runner, "discover_tests", return_value=suite), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(runner.main(["-j", "1", *options], stream=report), 1)
+            combined = out.getvalue() + err.getvalue() + report.getvalue()
+            self.assertEqual("通过标准输出" in combined, bool(options))
+            self.assertEqual("通过错误输出" in combined, bool(options))
+            self.assertNotIn("显式捕获", combined)
+            self.assertIn("失败标准输出", combined)
+            self.assertIn("失败错误输出", combined)
+            self.assertIn("FAILED (failures=1)", report.getvalue())
+
     def test_parse_size_spec(self) -> None:
         self.assertEqual(runner.parse_size_spec("all"), (True, frozenset(sizes.VALID_SIZES)))
         self.assertEqual(runner.parse_size_spec("small"), (False, frozenset({"small"})))
@@ -267,7 +298,7 @@ class RunnerBehaviorTest(sizes.SmallTest):
         class _U(unittest.TestCase):
             def test_c(self) -> None: ...
 
-        failed = unittest.loader._FailedTest("bad_mod", ImportError("boom"))
+        failed = unittest.TestLoader().loadTestsFromName("tests._missing_runner_fixture")
         raw = unittest.TestSuite([_S("test_a"), _M("test_b"), _U("test_c"), failed])
 
         s_all, drop_all = runner.filter_suite(raw, is_all=True, sizes=frozenset(sizes.VALID_SIZES))
