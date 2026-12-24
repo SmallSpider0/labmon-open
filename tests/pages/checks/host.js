@@ -21,14 +21,50 @@ module.exports = function register(ctx) {
     const S = ovCtx(OVS, RR), hs = run(S, "D.hosts"), slow = hs.find(h => h.id === "srv-slow");
     const al = run(S, `alertsOf(${JSON.stringify(slow)}).map(a => a.msg).join("\\n")`);
     has(al, "srv-slow：worker 在，但这一轮已 5 分钟没写完状态（看板不替换它"); ok(!al.includes("容器可能已重启") && !al.includes("看板会自动拉起"), al);
-    const b = run(S, `hostStateBadge(${JSON.stringify(slow)})`); has(b, "b-warn"); has(b, ">准备中</span>"); has(b, "worker 慢（5 分钟未更新）"); has(b, "PID 4321");
+    const b = run(S, `hostStateBadge(${JSON.stringify(slow)})`); has(b, "b-warn"); has(b, ">worker 慢</span>"); ok(!b.includes(">准备中</span>"), b); has(b, "worker 慢（5 分钟未更新）"); has(b, "PID 4321");
+    const stSlow = run(S, `hostState(${JSON.stringify(slow)})`);
+    ok(stSlow.code === "prep" && stSlow.label === "worker 慢" && stSlow.detail === "5 分钟未更新", JSON.stringify(stSlow));
+    ok(run(S, `hostState(${JSON.stringify({...slow, age: null})}).detail`) === "", "worker_slow 无 age 时 detail 应为空串");
     ok(run(S, `hostDot(${JSON.stringify(slow)})`) === "var(--warn)", "慢的该是黄点");
     const dead = {...slow, worker_alive: false, worker_slow: false};
     const bd = run(S, `hostStateBadge(${JSON.stringify(dead)})`); has(bd, "b-bad"); has(bd, ">掉线</span>"); has(bd, "worker 不在（5 分钟未更新）");
     has(run(S, `alertsOf(${JSON.stringify(dead)}).map(a => a.msg).join("\\n")`), "worker 不在，看板会自动拉起");
     ok(run(S, `hostDot(${JSON.stringify(dead)})`) === "var(--bad)", "进程不在的该是红点");
     const hp = page(S, "#/host/srv-slow"); clean(hp, "srv-slow"); has(hp, "worker 慢"); ok(!hp.includes("容器可能已重启"), "主机页不该说容器重启");
+    ok(!hp.includes("worker 慢 · worker 慢"), "主机页不应重复出现 worker 慢");
     has(run(S, `wkDownWord(${JSON.stringify(slow)})`), "worker 慢"); has(run(S, `wkDownWord(${JSON.stringify(dead)})`), "worker 不在");
+  });
+  t("overview", "worker_slow 时管理员内网视角在总览/主机页/抽屉与菜单中均不显示「启动 worker」，进程不在时照常显示（#1746）", () => {
+    const S = JSON.parse(JSON.stringify(OVS));
+    const C = ovCtx(S, RR);
+    run(C, 'ME = {name: "boss", role: "admin", role_name: "管理员", admin: true, ops: true, write: true, account: true, entry: "lan", entry_name: "内网入口", scopes: ["read", "project", "deploy", "admin"], own: [], hosts: []};');
+    const slow = run(C, 'D.hosts.find(h => h.id === "srv-slow")');
+    ok(slow && slow.worker_slow && !slow.worker_up, "快照中应含 worker_slow 主机 srv-slow");
+    ok(!run(C, 'canStartWorker(D.hosts.find(h => h.id === "srv-slow"))'), "worker_slow 主机 canStartWorker 应为 false");
+    ok(run(C, 'workerStartBtn(D.hosts.find(h => h.id === "srv-slow"))') === "", "worker_slow 主机 workerStartBtn 应为空");
+    ok(run(C, 'workerStartMenuItem(D.hosts.find(h => h.id === "srv-slow"))') === null, "worker_slow 主机 workerStartMenuItem 应为 null");
+    // 总览卡片墙、主机页与主机抽屉均不渲染「启动 worker」，且徽章为「worker 慢」、详情不重复
+    const wall = run(C, 'hostCard(D.hosts.find(h => h.id === "srv-slow"), {mode: "wall"})');
+    clean(wall, "worker_slow 总览卡片");
+    has(wall, ">worker 慢</span>"); has(wall, "5 分钟未更新"); ok(!wall.includes("data-wstart=") && !wall.includes("启动 worker"), "总览卡片不应显示启动 worker");
+    ok(!wall.includes("worker 慢 · worker 慢"), "总览卡片不应重复出现 worker 慢");
+    const hp = page(C, "#/host/srv-slow");
+    clean(hp, "worker_slow 主机页");
+    has(hp, ">worker 慢</span>"); ok(!hp.includes('data-wstart="srv-slow"') && !hp.includes("启动 worker"), "主机页不应显示启动 worker");
+    const drwHtml = run(C, 'hostDrawer("srv-slow")');
+    clean(drwHtml, "worker_slow 主机抽屉");
+    has(drwHtml, ">worker 慢</span>"); has(drwHtml, "5 分钟未更新"); ok(!drwHtml.includes('data-wstart="srv-slow"') && !drwHtml.includes("启动 worker"), "主机抽屉不应显示启动 worker");
+    // 独立主机 worker_slow 时菜单与独立按钮同样不出现「启动 worker」
+    run(C, '(() => { const h0 = D.hosts.find(h => h.id === "srv-slow"); h0.standalone = true; h0.owner = null; })()');
+    ok(run(C, 'standaloneWkBtn(D.hosts.find(h => h.id === "srv-slow"))') === "", "独立主机 worker_slow 时 standaloneWkBtn 应为空");
+    ok(run(C, 'standaloneWkMenuItems(D.hosts.find(h => h.id === "srv-slow")).length') === 0, "独立主机 worker_slow 时菜单应无启动 worker");
+    // worker 进程确实不在（worker_alive: false, worker_slow: false）时照常显示「启动 worker」
+    run(C, '(() => { const h0 = D.hosts.find(h => h.id === "srv-slow"); h0.standalone = false; h0.worker_alive = false; h0.worker_slow = false; })()');
+    ok(run(C, 'canStartWorker(D.hosts.find(h => h.id === "srv-slow"))') === true, "worker_alive=false 且 worker_slow=false 时 canStartWorker 应为 true");
+    has(run(C, 'workerStartBtn(D.hosts.find(h => h.id === "srv-slow"))'), 'data-wstart="srv-slow"');
+    ok(!!run(C, 'workerStartMenuItem(D.hosts.find(h => h.id === "srv-slow"))'), "worker 不在时菜单应保留启动 worker");
+    has(run(C, 'hostCard(D.hosts.find(h => h.id === "srv-slow"), {mode: "wall"})'), 'data-wstart="srv-slow"');
+    has(page(C, "#/host/srv-slow"), 'data-wstart="srv-slow"');
   });
   t("overview", "在跑的占位任务写了 after=：预计结束与依据取项目看板（来自推演），详情不再写清单估时", () => {
     const j = {...OV.hosts[0].status.running[1], h: OV.hosts[0]};

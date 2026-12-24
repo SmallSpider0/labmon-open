@@ -1492,7 +1492,8 @@ function hostState(h, now) {
   }
   if (!isEph && h?.worker_slow) {
     const ageTxt = h.age != null ? t("common.hst_wk_slow_age", {dur: dur(h.age)}) : "";
-    return {code: "prep", label: t("common.hst_prep"), cls: "b-warn", dot: "var(--warn)", detail: `${t("common.core_wk_slow")}${ageTxt}`, tip: t("common.hst_wk_slow_tip", {age: ageTxt, pid: st?.pid ? ` PID ${st.pid}` : ""})};
+    const detail = h.age != null ? t("common.hst_wk_stale_age", {dur: dur(h.age)}) : "";
+    return {code: "prep", label: t("common.core_wk_slow"), cls: "b-warn", dot: "var(--warn)", detail, tip: t("common.hst_wk_slow_tip", {age: ageTxt, pid: st?.pid ? ` PID ${st.pid}` : ""})};
   }
   if (!isEph && ((h && "status" in h && !st) || h?.worker_none)) {
     return {code: "down", label: t("common.hst_down"), cls: "b-mute", dot: "var(--bad)", detail: t("common.hst_no_wk"), tip: t("common.hst_no_wk_tip")};
