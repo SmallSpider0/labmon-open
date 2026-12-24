@@ -3928,6 +3928,7 @@ class LinkStepTest(SmallTest):
         hs["down"] = "连不上"
         self.assertIsNone(link_step(hs, False, t + DOWN_S + 100))         # 已判过：不再报
         self.assertEqual(hs["fails"], 4)
+        self.assertIsNone(link_step(hs, True, t + 3550))
         self.assertEqual(link_step(hs, True, t + 3600), "up")               # 连上：恢复，计数清零，since 留着给调用方算离线多久
         self.assertEqual((hs["fails"], hs["down"], hs["since"]), (0, None, t))
         self.assertIsNone(link_step(hs, True, t + 3700))                    # 一直连着：没事
@@ -3964,6 +3965,7 @@ class HealthTest(SmallTest):
         self.assertEqual(e["health"]["state"], "down")
         self.assertIn("作业可能已停", m[0])
         self.assertEqual(self.run_health("ssh 超时", t0 + 300)[1], [])     # 掉线只报一次
+        self.assertEqual(self.run_health(None, t0 + 3500)[0]["health"]["state"], "down")
         e, m = self.run_health(None, t0 + 3600, started=t0 + 3000)
         self.assertIn("恢复连接", m[0])
         evs = list(reversed(records()))

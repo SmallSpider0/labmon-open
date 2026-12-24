@@ -323,6 +323,8 @@ class WorkerAlertTest(MediumTest):
         self.assertFalse(self.sample(930, error="SSH 超时"))
         self.assertFalse(self.sample(1200, error="SSH 超时"))
         self.assertIn("掉线", self.link[0])
+        self.assertFalse(self.sample(1230, age=180))  # SSH 已通，worker 状态仍停滞
+        self.assertEqual(self.link, [])
         self.assertFalse(self.sample(1260))
         self.assertIn("恢复连接", self.link[0])
         self.assertIn("状态停滞已恢复", self.sample(1320)[0])

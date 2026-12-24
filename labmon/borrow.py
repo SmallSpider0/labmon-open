@@ -709,7 +709,7 @@ def _check_borrow_due(hid: str, st: dict, t: float, cut: float | None, why: str 
     if cut and cut - DUE_WARN_S <= t < cut:
         action = i18n.notice("borrow_swap" if swap else "borrow_running" if run else "borrow_stop", jobs=_jobs(run))
         say(f"soon:{round(cut)}", "borrow_due",
-            i18n.notice("borrow_soon", name=name, hours=f"{(cut - t) / 3600:.1f}", end=fmt_time(cut), who=who,
+            i18n.notice("borrow_soon", severity="info", name=name, hours=f"{(cut - t) / 3600:.1f}", end=fmt_time(cut), who=who,
                         why=why, action=action, late=_late_text(late, why, user=True)))
     if cut and t >= cut:
         if not swap and not st.get("returning"):

@@ -54,7 +54,7 @@
 ### 150. 个人推送配置与发送及未配推送/未连 CLI 引导判定
 
 - **唯一实现（全量）**：`service.set_user_push` / `user_push` / `push_view` / `user_push_test` / `notify`（复用 `push.py`）；`isPushConfigured` / `activeCliTokens` / `hasActiveCliToken`（common.js）
-- **口径**：**个人推送配置与发送**：各账号独立配置 `notify.d/<账号>.toml`，页面仅显示打码目标，发送与防 SSRF 复用 `push.py`。未配推送强引导复用 `common.js` 的 `isPushConfigured` / `pushRecommendBanner` / `pushRecommendDismissed` / `dismissPushRecommend`（支持 `ttlMs` 限时暂隐）：覆盖总览主页「新手上手清单」（`homeChecklistCard`，未配推送仅 24 小时暂隐）、侧边栏与移动端「更多」常驻红点（`navModel`）、Colab 共享池池主与本人项目页顶部轻引导条（`projectPushBanner`）。
+- **口径**：**个人推送配置与发送**：各账号独立配置 `notify.d/<账号>.toml`，页面仅显示打码目标，发送与防 SSRF 复用 `push.py`。`push.preferences` 校验例行回执与免打扰，`dnd_active` 复用 `_day_segments`，按北京时间每日判定，独立于会话节假日规则。字段见[推送接口](../api.md)。未配推送强引导复用 `common.js` 的 `isPushConfigured` / `pushRecommendBanner` / `pushRecommendDismissed` / `dismissPushRecommend`（支持 `ttlMs` 限时暂隐）：覆盖总览主页「新手上手清单」（`homeChecklistCard`，未配推送仅 24 小时暂隐）、侧边栏与移动端「更多」常驻红点（`navModel`）、Colab 共享池池主与本人项目页顶部轻引导条（`projectPushBanner`）。
 
 <a id="c151"></a>
 ### 151. 客户端分发、自动更新、旧版清理与 skill 同步/漂移体检
@@ -72,7 +72,7 @@
 ### 153. 共享盘用量扫描、默认公共目录、归属判定与按人投影
 
 - **唯一实现（全量）**：`worker.pure.project_root`、worker `Disk`（`step`/`start`/`done`/`want`/`forced`）、`Worker.disk_ends` / `scan_chain` / `disk_do`、`Pace`；看板 `disk.PUBLIC` / `PUBLIC_RES_DIRS` / `default_public_dirs` / `public_dirs_for` / `_worker_home_dirs` / `_sanitize_public_owner` / `owner_of` / `owners_sig` / `shared_root_for` / `shared_top_dir` / `_disk_dir_owners` / `disk_dir_relation` / `shared_project_root` / `update` / `project_storage` / `person_storage` / `person_disk_dir`、`api.my_disk`、`collect._storage` / `_person_disk_burst_alert` / `write_groups` / `write_text` / `gb` / `dir_name`；前端 `GB` / `dGB`（common.js）、`DKC` / `diskSelfOwners` / `diskBar` / `diskBarSelf` / `diskDomains` / `diskPublicSection` / `squarifyTreemap` / `diskWorkspaceSection` / `diskDrawer` / `diskOwner`（overview_js/storage.js）、`dirName` / `storageChip`（page_js/resources.js）
-- **口径**：**共享盘用量扫描、默认公共目录、归属判定与按人投影**：worker 限速串行扫描（共享盘与本地盘共用节奏与限速 `Pace`），`worker.common.project_dir` 与 `disk.shared_project_root` 共用 `worker.pure.project_root`，以项目根拆分统计和触发重扫。服务端 `_ours` 与 `project_storage` 通过 `disk.shared_project_root` 综合主机队列、全局 `regs`、近 7 天共享主机用量与扫描索引中归属一致的 `<shared_root>/<owner>/projects/<pid>` 发现所有成员共享盘项目根（不局限于单机 `data_root` 前缀），活跃共享盘项目未触发单项目 `disk:` 时由 `collect._person_disk_burst_alert` 将全局 `burst:<人>` 同步为会话告警 `disk_person:<项目>`。默认公共目录涵盖 `envs`/`datasets`/`weights` 及共享盘一级 `worker_home`（`owners.json` 覆盖优先）；普通用户按人投影经 `disk.person_storage` 白名单下发总盘概况、本人目录与脱敏公共分组（折叠 `worker_home` 与 `.` 并剥离 `top`，变更 `owners.json` 同步失效缓存），屏蔽他人与未认领目录。详见[组内服务器文档](../fleet.md#共享盘)。
+- **口径**：**共享盘用量扫描、默认公共目录、归属判定与按人投影**：`disk._alerts` 按存储域和告警键为管理员保留 6 小时冷却。低余量与项目挂载点共用 `disk.low_limit`，余量回升 5%（最多 10 GiB）解除。预计耗尽与暴涨也留 5% 恢复带。worker 限速串行扫描（共享盘与本地盘共用节奏与限速 `Pace`），`worker.common.project_dir` 与 `disk.shared_project_root` 共用 `worker.pure.project_root`，以项目根拆分统计和触发重扫。服务端 `_ours` 与 `project_storage` 通过 `disk.shared_project_root` 综合主机队列、全局 `regs`、近 7 天共享主机用量与扫描索引中归属一致的 `<shared_root>/<owner>/projects/<pid>` 发现所有成员共享盘项目根（不局限于单机 `data_root` 前缀），活跃共享盘项目未触发单项目 `disk:` 时由 `collect._person_disk_burst_alert` 将全局 `burst:<人>` 同步为会话告警 `disk_person:<项目>`。默认公共目录涵盖 `envs`/`datasets`/`weights` 及共享盘一级 `worker_home`（`owners.json` 覆盖优先）；普通用户按人投影经 `disk.person_storage` 白名单下发总盘概况、本人目录与脱敏公共分组（折叠 `worker_home` 与 `.` 并剥离 `top`，变更 `owners.json` 同步失效缓存），屏蔽他人与未认领目录。详见[组内服务器文档](../fleet.md#共享盘)。
 
 <a id="c154"></a>
 ### 154. 本地盘开机以来新写入扫描

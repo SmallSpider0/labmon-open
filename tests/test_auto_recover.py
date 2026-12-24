@@ -451,6 +451,19 @@ pool = "{PRIV}"
             self.assertNotIn("自动续登", sent_to[0][0][0])
             self.assertTrue(any("自动续登" in m for m in msgs))
 
+    def test_failed_followup_probe_still_needs_two_good_samples(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg()
+        F._save_state({"a": {"fails": 3, "since": now - 600, "down": "连不上"}})
+        F.tick(now, fetch_fn=lambda s: (None, "超时"), cfg=cfg, force="a", suppress_up=True)
+        self.assertEqual(F._load_state()["a"]["down"], "连不上")
+        raw = probe_out(clock=now + 60, started=now - 60)
+        F.tick(now + 60, fetch_fn=lambda s: (raw, None), cfg=cfg, force="a")
+        self.assertEqual(F._load_state()["a"]["down"], "连不上")
+        msgs = F.tick(now + 120, fetch_fn=lambda s: (raw, None), cfg=cfg, force="a")
+        self.assertIsNone(F._load_state()["a"]["down"])
+        self.assertEqual(sum("恢复连接" in m for m in msgs), 1)
+
     def test_probe_suppress_up_keeps_other_host_lease_and_fleet_ops(self):
         """#808：_probe(suppress_up=True) 仅抑制当前主机的恢复连接推送，仍记 fleet_up 并清 down，且不吞掉其他主机的租期提醒与保活异常。"""
         from labmon import records as RC
@@ -475,7 +488,12 @@ pool = "{PRIV}"
         self.assertIn("bb_user", per_user)
         self.assertTrue(any("租期将到" in m for m in per_user["bb_user"]), per_user)
         # a 的 down 状态已清除，且 fleet_up 事件仍落库
-        self.assertIsNone(F._load_state()["a"].get("down"))
+        st = F._load_state()["a"]
+        self.assertIsNone(st.get("down"))
+        self.assertEqual((st["fails"], st["link_recovered"]), (0, now))
+        self.assertNotEqual(FO._probe_sample("a", None)[0], "down")
+        again = F.tick(now + 60, fetch_fn=lambda s: (raw_a, None), cfg=cfg, force="a")
+        self.assertFalse(any("恢复连接" in m for m in again), again)
         evs = [e for e in RC.records(since=now - 60) if e.get("kind") == "fleet_up" and e.get("host") == "a"]
         self.assertEqual(len(evs), 1)
         # _probe(suppress_up=True) 会把 suppress_up 透传给 F.tick 并照常调 notify_tick

@@ -125,6 +125,7 @@ def _lookup(key: str, lang: str, params: Mapping[str, object], fallback: str) ->
 
 class Notice(str):
     """快照只保留中文。翻译参数与回执仅随本轮内存对象传递。"""
+    severity: str | None = None
     hosts: tuple[str, ...] = ()
     sent: Callable[[list[str]], None] | None = None
     only: tuple[str, ...] | None = None
@@ -192,7 +193,7 @@ def render_meta(meta: object, lang: str, fallback: str) -> str:
     return notice_obj.render(lang) if notice_obj is not None else fallback
 
 
-def notice(key: str, *, title: str = "", title_params: Mapping[str, object] | None = None,
+def notice(key: str, *, severity: str | None = None, title: str = "", title_params: Mapping[str, object] | None = None,
            **params: object) -> Notice:
     """从通知词典构造中文快照与可延迟渲染的标题、正文。"""
     key = "notify." + key
@@ -200,6 +201,7 @@ def notice(key: str, *, title: str = "", title_params: Mapping[str, object] | No
     head = _lookup(title_key, "zh-CN", title_params or {}, "") if title else ""
     text = _lookup(key, "zh-CN", params, "")
     msg = Notice(f"{head}：{text}" if head else text, key, params, title_key=title_key, title_params=title_params)
+    msg.severity = severity
     msg.fallback_body, msg.fallback_title = text, head or "labmon"
     return msg
 

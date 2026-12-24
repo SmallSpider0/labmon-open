@@ -295,7 +295,9 @@ class DomainIsolationTest(_SshKeyPaths, MediumTest):
         self.assertNotIn("外平台", per_down["s_pool"][0])
         self.assertIn("需在平台续租", per_down["s_pool"][0])
         per_up: dict[str, list[str]] = {}
-        up_msgs = O.health([e_pool], hcfg, t_down + 360, per_host=per_up)
+        self.assertEqual(O.health([e_pool], hcfg, t_down + 360, per_host=per_up), [])
+        self.assertEqual(per_up, {})
+        up_msgs = O.health([e_pool], hcfg, t_down + 420, per_host=per_up)
         self.assertEqual(up_msgs, [])
         self.assertEqual(len(per_up.get("s_pool") or []), 1)
         link_kinds = [ev.get("kind") for ev in RC.records(host="s_pool", since=t0 - 60)]

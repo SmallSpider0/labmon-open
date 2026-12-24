@@ -330,6 +330,9 @@ def alert_summary(kind: str, phase: str, details: list[tuple[str, str]], *, lang
 
 
 class LinkState(TypedDict, total=False):
+    ok_streak: int
+    link_recovered: float
+    link_muted: bool | Literal["cooldown"]
     fails: int
     since: float | None
     down: str | None
@@ -348,25 +351,63 @@ class ContainerEvent(TypedDict):
     started: int
 
 
-def link_step(hs: LinkState, ok: bool | None, t: float, down_s: float = DOWN_S) -> Literal["down", "up"] | None:
+DEPLOY_GRACE_S = 90
+
+
+def deploying(t: float) -> bool:
+    from . import deploy
+    started = deploy.RUNNING.get("started")
+    return bool(started and 0 <= t - started < DEPLOY_GRACE_S)
+
+
+def link_step(hs: LinkState, ok: bool | None, t: float, down_s: float = DOWN_S, *, prior_ok: bool = False) -> Literal["down", "up", "retry"] | None:
     """连通状态（唯一一处）：记下这一次探测，返回 "down"（这次刚够掉线：连续至少 2 次、
-    持续 down_s 秒连不上，缺省 DOWN_S）、"up"（掉线后这次连上了）或 None。判掉线后由调用方写 hs["down"] = 原因；since 留到恢复后再清。
+    持续 down_s 秒连不上，缺省 DOWN_S）、"up"（掉线后连续两次连通）或 None。判掉线后由调用方写 hs["down"] = 原因；since 留到恢复后再清。
+    "retry" 表示维护时静音的掉线仍在持续，仅复核通知，不重复记事件。
+    prior_ok 表示本次探测前已另行确认连通（平台操作善后），本次也成功才恢复。
     ok 为 None 是这次没探（本机不在内网）：不计连不上，还没判掉线的计数清零（离开内网前那一次连不上不算数，回来后重新计）。"""
+    if not ok:
+        hs["ok_streak"] = 0
+    if ok is False and deploying(t):
+        return None
     if ok is None:
         if not hs.get("down"):
             hs["fails"] = 0
         return None
     if ok:
-        was = hs.get("down")
-        hs.update(fails=0, down=None)
-        return "up" if was else None
+        if not hs.get("down"):
+            hs["fails"] = 0
+            return None
+        hs["ok_streak"] = (1 if prior_ok else hs.get("ok_streak", 0)) + 1
+        if hs["ok_streak"] < 2:
+            return None
+        hs.update(fails=0, down=None, ok_streak=0)
+        if not hs.get("link_muted"):
+            hs["link_recovered"] = t
+        return "up"
     hs["fails"] = hs.get("fails", 0) + 1
     if hs["fails"] == 1:
         hs["since"] = t
     if TYPE_CHECKING:
         # 首次失败写入 since，连续失败期间沿用。
         assert "since" in hs and hs["since"] is not None
-    return "down" if hs["fails"] >= 2 and t - hs["since"] >= down_s and not hs.get("down") else None
+    if hs.get("down") and hs.get("link_muted") is True:
+        return "retry"
+    if hs["fails"] >= 2 and t - hs["since"] >= down_s and not hs.get("down"):
+        # 仍返回真实状态跃迁供事件和调度使用，同轮掉线、恢复成对静音。
+        hs["link_muted"] = "cooldown" if "link_recovered" in hs and t - hs["link_recovered"] < ALERT_COOLDOWN_S else False
+        return "down"
+    return None
+
+
+def link_quiet(hs: LinkState, step: str, maintenance: bool) -> bool:
+    """维护只暂缓掉线推送，冷却期复发则整轮静音。恢复时清掉本轮标记。"""
+    if step == "up":
+        return bool(hs.pop("link_muted", False)) or maintenance
+    if hs.get("link_muted") == "cooldown":
+        return True
+    hs["link_muted"] = maintenance
+    return maintenance
 
 
 def host_down_why(caps: HostCaps, *, lease_expired: bool = False, platform_up: bool | None = None) -> str:
@@ -391,7 +432,7 @@ def host_down_event_msg(caps: HostCaps, label: str, since: float, why: str) -> s
 
 
 def down_notice(label: str, since: float, why: str, *, unreachable: bool = False) -> str:
-    return notice("unreachable" if unreachable else "down", title="down_title", title_params={"host": label},
+    return notice("unreachable" if unreachable else "down", severity="urgent", title="down_title", title_params={"host": label},
                   at=fmt_time(since, date=False), why=why)
 
 
@@ -399,8 +440,12 @@ def up_notice(label: str, seconds: float) -> str:
     return notice("up", title="up_title", title_params={"host": label}, minutes=round(seconds / 60))
 
 
+def lease_severity(end: float, t: float) -> str:
+    return "urgent" if end - t <= min(LEASE_WARN_H) * 3600 else "warn"
+
+
 def lease_notice(label: str, end: float, t: float, hint: str) -> str:
-    return notice("lease", title="lease_title", title_params={"host": label},
+    return notice("lease", severity=lease_severity(end, t), title="lease_title", title_params={"host": label},
                   hours=f"{(end - t) / 3600:.0f}", at=fmt_time(end), hint=notice(hint))
 
 

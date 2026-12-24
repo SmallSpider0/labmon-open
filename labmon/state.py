@@ -376,7 +376,7 @@ def append_row(path: Path, row: _JsonRow, keep: Optional[float] = None, t: float
 
 
 HOST_TRANSIENT_KEYS = (
-    "fails", "since", "down", "last_ok",
+    "fails", "since", "down", "last_ok", "ok_streak", "link_muted", "link_recovered", "disk_low",
     "work_since", "gpu_idle", "gpu_idle_jobs",
     "instance_id", "inst_since",
     "postprocess_jobs", "postprocess_exempt", "postprocess_since", "postprocess_key",

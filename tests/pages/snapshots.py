@@ -726,6 +726,11 @@ def hostcheck() -> dict:
             "lim": dict(HC.LIM), "day": list(HC.DAY), "tick": HC.TICK, "upd_every": HC.UPD_EVERY, "maint": None}
 
 
+def push_preferences(name: str) -> dict:
+    return {"include_info": name == "boss", "dnd_enabled": name == "amy", "dnd_active": False,
+            "dnd_start": "23:00", "dnd_end": "08:00"}
+
+
 def records() -> list[dict]:
     """给 /records.json 的记录（页面经 RECS 与 LOG 取）：平台操作一次（开始、登录、连接、完成合成一事）、同类同机几条合并（×N）、带项目的、带细节的。"""
     r = lambda t, kind, msg, **kw: {"t": t, "kind": kind, "msg": msg, **kw}  # noqa: E731
@@ -764,8 +769,14 @@ def records() -> list[dict]:
               project="proj-a", detail="重开浏览器后正常",
               triage={"status": "fixed", "issue": 381, "note": "关联公开单已关闭，修复已合并", "by": "boss", "t": NOW - 70}),
             r(NOW - 90, "notify", "主机掉线与租期推送已发送（boss）：srv-a 掉线",
-              category="host_lease", channel="bark", result="sent", sent=True, suppressed=False, code="ok",
+              category="host_lease", severity="urgent", count=2, channel="bark", result="sent", sent=True, suppressed=False, code="ok",
               to="boss", title="srv-a 掉线", detail="10:12 起连不上，租期还剩 2 天"),
+            r(NOW - 95, "notify", "项目异常与告警推送已拦截（amy）：免打扰",
+              category="project_alert", severity="warn", channel="ntfy", result="suppressed", sent=False,
+              suppressed=True, code="dnd", reason_code="dnd", reason="当前处于免打扰时段", to="amy"),
+            r(NOW - 100, "notify", "组内运维与平台操作推送已拦截（admin）：例行回执",
+              category="fleet_ops", severity="info", channel="bark", result="suppressed", sent=False,
+              suppressed=True, code="info_muted", reason_code="info_muted", reason="未开启例行回执", to="admin"),
             r(NOW - 110, "notify", "主机掉线与租期推送静音跳过（amy）：srv-a 掉线",
               category="host_lease", channel="ntfy", result="suppressed", sent=False, suppressed=True, code="muted",
               reason_code="cat_disabled", reason_cat="host_lease",

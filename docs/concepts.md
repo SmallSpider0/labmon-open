@@ -25,7 +25,7 @@
 | 13 | 页面时刻格式化 | `ts`、`tsMD`、`tsHM`、`tsNear`（common.js） | [→](concepts/ui.md#c13) |
 | 14 | 时长文字格式化 | 页面 `dur`（common.js）；后端 `config.fmt_dur` | [→](concepts/ui.md#c14) |
 | 15 | 看板系统托管服务与 launchd bootstrap 重试 | `service._write_and_restart` | [→](concepts/core.md#c15) |
-| 16 | 服务日志、系统通知 | `service.notify` / `_send_one`、`labmon/push.py`、`records._emit_notify_event`、`health.active_host_projects` / `users.host_project_users` | [→](concepts/core.md#c16) |
+| 16 | 服务日志、系统通知 | `service.notify` / `_send_one`、`push.SEVERITIES` / `push.dnd_active`、`records._emit_notify_event`、`health.active_host_projects` / `users.host_project_users` | [→](concepts/core.md#c16) |
 | 17 | 秘密与外部机专用 SSH 密钥对 | `platform.secrets_root` / `secret` / `set_secret` / `del_secret` / `prompt_secret` / `password` | [→](concepts/core.md#c17) |
 | 18 | 看板宿主体检 | `hostcheck.enabled`、`hostcheck.tick` | [→](concepts/core.md#c18) |
 | 19 | 看板计划维护 | `maint.active`、`maint.until`、`maint.start` | [→](concepts/core.md#c19) |
@@ -36,7 +36,7 @@
 | 24 | 服务端相对路径跳转回看板根 | `serve.root_rel`（`serve.login_url`） | [→](concepts/core.md#c24) |
 | 25 | PID 文件 | worker 的 `read_pid`、`read_current`、`drop_current` | [→](concepts/worker.md#c25) |
 | 26 | 跨平台文件锁 | `worker.osutil.lock_file` / `unlock_file` / `file_lock` | [→](concepts/core.md#c26) |
-| 27 | 告警受众、规范告警键、wait 唤醒 | `collect.alert`、`failures.alert_key`、`waits.wait_check` | [→](concepts/core.md#c27) |
+| 27 | 告警受众、规范告警键、wait 唤醒 | `collect.alert` / `session_first`、`serve.Project.push_owner`、`failures.alert_key`、`waits.wait_check` | [→](concepts/core.md#c27) |
 | 28 | 问题报告、处置回执自动推进 | `records.report` / `triage_report`、`tools/issue_watch.py` | [→](concepts/core.md#c28) |
 | 29 | 事件记录、种类/主视图降噪 | `records.log_events` / `records`、`store.iter_records_merged` | [→](concepts/core.md#c29) |
 | 30 | 主机缺省值、worker 过期门槛 | `config.host_defaults`、`config.PORT` | [→](concepts/core.md#c30) |
@@ -66,7 +66,7 @@
 | 54 | 旧借用池配置残留校验 | `config.LEGACY_POOL_KEYS`、`config.check_legacy_pool` | [→](concepts/fleet.md#c54) |
 | 55 | 服务器持有人鉴权 | `users.need_holder` | [→](concepts/fleet.md#c55) |
 | 56 | 租期到期、组内有效启动时间同步 | `health.lease_end`、`health.lease_deadline` | [→](concepts/fleet.md#c56) |
-| 57 | 持续异常推送、掉线/恢复判定 | 共用状态机 `health.alert_step`，主机判定 `health.worker_alerts` / `_resource_hits` / `_oom_window`，采集巡检 `serve.collection_tick` / `overview.collection_notices`，摘要与回执 `health.alert_summary` / `overview._alert_notice` / `_alert_sent` | [→](concepts/fleet.md#c57) |
+| 57 | 持续异常推送、掉线/恢复判定 | 共用状态机 `health.alert_step` / `link_step`，主机判定 `health.worker_alerts` / `_resource_hits` / `_oom_window`，采集巡检 `serve.collection_tick` / `overview.collection_notices`，摘要与回执 `health.alert_summary` / `overview._alert_notice` / `_alert_sent` | [→](concepts/fleet.md#c57) |
 | 58 | 平台操作、登录态续登、自动续租 | `fleetops.run_*`、`fleetops.tick_auto_renew` / `tick_auto_recover` | [→](concepts/fleet.md#c58) |
 | 59 | 组内服务器操作风险与二次确认 | `fleetops._risk`、`fleetops._need_ack` | [→](concepts/fleet.md#c59) |
 | 60 | 换人/换节点/开机参数校验 | `fleetboot.taken_jobs` / `job_name` / `back_port` / `pick_port` / `used_ports` / `parse_gpus` / `gpus_of_clone` / `server_gpus` / `pool_avail_gpus` / `quota_usage` / `pool_specs` / `spec_of` / `spec_name` / `specs_from_pools` / `merge_pool_rows` / `strict_spec_complete` / `check_spec` | [→](concepts/fleet.md#c60) |
@@ -159,10 +159,10 @@
 | 147 | 路由权限单源表、HTTP 分派 | `serve.ROUTES`、`serve.route_of` | [→](concepts/access.md#c147) |
 | 148 | 对象所有权 | `users.owner_of` / `need_room` / `can_manage_host` / `need_host_manage` / `is_non_owner_personal` / `can_host_project` / `need_host_project` / `need_project` / `need_host` / `need_list` / `need_reg` / `need_pause` / `need_holder` | [→](concepts/access.md#c148) |
 | 149 | 多用户/管理员快照投影 | `users.access`、`users.admin_projects` | [→](concepts/access.md#c149) |
-| 150 | 个人推送配置与发送及未配推送/未连 CLI 引导判定 | `service.set_user_push` / `user_push` / `push_view` / `user_push_test` / `notify` | [→](concepts/access.md#c150) |
+| 150 | 个人推送配置与发送及未配推送/未连 CLI 引导判定 | `push.preferences`、`service.set_user_push` / `user_push` / `push_view` / `user_push_test` / `notify` | [→](concepts/access.md#c150) |
 | 151 | 客户端分发、自动更新 | `dist.wheel` / `install_sh` / `skill_sync` | [→](concepts/access.md#c151) |
 | 152 | 页面身份裁剪 | `users.me` | [→](concepts/access.md#c152) |
-| 153 | 共享盘用量扫描、默认公共目录 | `worker.pure.project_root`、worker `Disk` | [→](concepts/access.md#c153) |
+| 153 | 共享盘用量扫描、默认公共目录 | `worker.pure.project_root`、worker `Disk`、`disk.low_limit` / `_alerts` | [→](concepts/access.md#c153) |
 | 154 | 本地盘开机以来新写入扫描 | worker `rootfs_info`、`LocalDisk` | [→](concepts/access.md#c154) |
 | 155 | 本地盘新写入汇总与提示文案 | `fleet.local_writes`、`fleet.lw_text` | [→](concepts/access.md#c155) |
 | 156 | 本地盘可视化画法 | `lwBar`、`lwSegs`、`lwVal`、`lwBlock`、`lwHeat` | [→](concepts/ui.md#c156) |

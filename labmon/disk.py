@@ -1621,9 +1621,14 @@ def _ours(hosts: list[DB.JsonRow], units: dict[str, DB.JsonRow], ser: dict[str, 
     return {"base": base, "dirs": sorted(dirs, key=lambda x: -x["b"]), "projects": out}
 
 
-def _burst(d24: float, v: DB.JsonRow) -> bool:
+def low_limit(limit: float, active: bool) -> float:
+    """余量回升 5%（最多 10 GiB）才解除低余量告警。"""
+    return limit + min(limit * .05, 10) if active else limit
+
+
+def _burst(d24: float, v: DB.JsonRow, active: bool = False) -> bool:
     """近 24 小时涨得太快（按人的 burst: 与按项目的 disk: 告警同一条线）：超过 burst_gb，且超过剩余的 BURST_FREE。"""
-    return d24 > v["burst_gb"] * GIB and d24 > BURST_FREE * v["df"]["free"]
+    return d24 > max(v["burst_gb"] * GIB, BURST_FREE * v["df"]["free"]) * (.95 if active else 1)
 
 
 def _write(sers: Sequence[tuple[str, _Series]], s: float, e: float, live: Container[str] = ()) -> _WriteResult:
@@ -1686,23 +1691,24 @@ def _alerts(v: DB.JsonRow, t: float, per_user: dict[str, list[str]] | None = Non
     （带 USER_ALERT_COOL_S 冷却防阈值边界抖动轰炸，同一人不重复，#489）。都记进组内事件，同一件事恢复以前不重报。v["alerts"] 是此刻还成立的。"""
     df, free = v["df"], v["df"]["free"]
     cur: dict[str, tuple[str, bool]] = {}
-    if free < v["warn_gb"] * GIB:
+    st = load_json(_f("state.json", scope), {})
+    was = set(st.get("alerts") or [])
+    if free < low_limit(v["warn_gb"], "low" in was) * GIB:
         cur["low"] = (notice("disk_low_alert", free=f"{free / GIB:.0f}", limit=v["warn_gb"]), True)
-    if v["eta"] is not None and v["eta"] < v["soon_days"] and free < SOON_FREE * df["total"]:
+    factor = 1.05 if "soon" in was else 1
+    if v["eta"] is not None and v["eta"] < v["soon_days"] * factor and free < SOON_FREE * df["total"] * factor:
         cur["soon"] = (notice("disk_soon_alert", days=v["eta"], free=f"{free / GIB:.0f}"), True)
     prefix = f"[{v['domain_id']}] " if v.get("domain_id") not in (None, LEGACY_DOMAIN) else ""
     if prefix:
         cur = {k: (notice("prefixed_notice", prefix=prefix, msg=m), n) for k, (m, n) in cur.items()}
     for o in v["owners"]:
         title = {"name": o["name"], "prefix": prefix}
-        if _burst(o["d24"], v):
+        if _burst(o["d24"], v, "burst:" + o["name"] in was):
             cur["burst:" + o["name"]] = (notice("burst", title="burst_title", title_params=title,
                                                 delta=f"{o['d24'] / GIB:.0f}", days=f"{free / o['d24']:.1f}", free=f"{free / GIB:.0f}"), True)
         if o["over"]:
             cur["over:" + o["name"]] = (notice("over", title="over_title", title_params=title,
                                                used=f"{o['b'] / GIB:.0f}", limit=f"{o['limit']:g}"), False)
-    st = load_json(_f("state.json", scope), {})
-    was = set(st.get("alerts") or [])
     evs = [{"kind": "disk", "who": k.split(":", 1)[1] if ":" in k else None, "msg": m} for k, (m, _) in cur.items() if k not in was]
     log_events(evs, t)
     if per_user is not None:
@@ -1727,10 +1733,13 @@ def _alerts(v: DB.JsonRow, t: float, per_user: dict[str, list[str]] | None = Non
             st["user_notified"] = un
         else:
             st.pop("user_notified", None)
+    recent = {k: ts for k, ts in st.get("admin_notified", {}).items() if t - ts < USER_ALERT_COOL_S}
+    fresh = {k: m for k, (m, n) in cur.items() if n and k not in was and k not in recent}
+    st["admin_notified"] = {**recent, **dict.fromkeys(fresh, t)}
     st["alerts"] = sorted(cur)
     save_json(_f("state.json", scope), st)
     v["alerts"] = [{"key": k, "msg": m, "notify": n} for k, (m, n) in cur.items()]
-    return [m for k, (m, n) in cur.items() if n and k not in was]
+    return list(fresh.values())
 
 
 def _work_projects(work: dict, local: dict) -> Iterable[tuple[str, dict, dict, int, int, int]]:

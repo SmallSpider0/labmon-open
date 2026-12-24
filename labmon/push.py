@@ -22,6 +22,18 @@ from typing import TYPE_CHECKING, IO, Literal, NotRequired, TypedDict, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 TIMEOUT_S = 10
+SEVERITIES = ("info", "warn", "urgent")
+DEFAULT_SEVERITY = "warn"
+PREFERENCES = {"include_info": False, "dnd_enabled": False, "dnd_start": "23:00", "dnd_end": "08:00"}
+
+
+def severity(value: str) -> str:
+    if value not in SEVERITIES:
+        raise ValueError("无效推送严重度")
+    return value
+
+
+
 class _Window(TypedDict):
     days: list[int]
     start: str
@@ -40,6 +52,10 @@ class _PushBase(TypedDict):
     mute: list[str]
     session: NotRequired[Session]
     personal: NotRequired[bool]
+    include_info: NotRequired[bool]
+    dnd_enabled: NotRequired[bool]
+    dnd_start: NotRequired[str]
+    dnd_end: NotRequired[str]
 
 
 class _Bark(_PushBase):
@@ -108,6 +124,7 @@ EVENT_CAT_IDS: frozenset[str] = frozenset(c[0] for c in EVENT_CATS)
 ALL_CAT_IDS: frozenset[str] = frozenset(c[0] for c in ALL_CATS)
 CAT_LABELS: dict[str, str] = {c[0]: c[1] for c in ALL_CATS}
 # 未配置个人推送通道的唯一错误码与原因文案（#370、#847）：供 allow_session 与 service.notify 共用
+DND_REASON = "当前处于免打扰时段"
 NO_PUSH_CODE = "no_push"
 NO_PUSH_REASON = "接收账号未配置个人推送通道"
 
@@ -362,9 +379,13 @@ def _holiday_status(year: int, table: dict[int, dict[str, frozenset[str]]], ov_y
     }
 
 
+def _timestamp(now: float | None) -> float:
+    return time.time() if now is None else now
+
+
 def holiday_table_status(now: float | None = None, *, tz: str = SESSION_DEFAULT_TZ, holiday_file: Path | None = None) -> _HolidayStatus:
     """返回当前年份的中国法定节假日表覆盖状态，超期时给出温和退化提示。"""
-    t = time.time() if now is None else now
+    t = _timestamp(now)
     tzobj = _tzinfo(tz)
     y = datetime.fromtimestamp(t, tz=tzobj).year
     table, ov_years, err_msg = load_cn_holidays(holiday_file)
@@ -391,6 +412,28 @@ def _day_segments(d: date, windows: list[_Window], *, cn_holidays: bool, table: 
             if e_min > 0 and _day_matches_window(prev_dk, prev_d, w["days"]):
                 segs.append((0, e_min))
     return sorted(segs)
+
+
+def preferences(data: Mapping[str, object], src: str = "推送配置") -> dict[str, object]:
+    values = {k: data.get(k, default) for k, default in PREFERENCES.items()}
+    for k in ("include_info", "dnd_enabled"):
+        if not isinstance(values[k], bool):
+            raise ConfError(f"{src} 的 {k} 要是布尔值")
+    for k in ("dnd_start", "dnd_end"):
+        values[k], _ = _hhmm_to_min(values[k], k, src=src)
+    if values["dnd_start"] == values["dnd_end"]:
+        raise ConfError(f"{src} 的免打扰起止时刻不能相同")
+    return values
+
+
+def dnd_active(conf: PushConfig, now: float | None = None) -> bool:
+    if not conf.get("dnd_enabled"):
+        return False
+    dt = datetime.fromtimestamp(_timestamp(now), _tzinfo(SESSION_DEFAULT_TZ))
+    prefs = preferences(conf)
+    window: _Window = {"days": list(range(1, 8)), "start": str(prefs["dnd_start"]), "end": str(prefs["dnd_end"])}
+    return any(a <= dt.hour * 60 + dt.minute < b
+               for a, b in _day_segments(dt.date(), [window], cn_holidays=False, table={}))
 
 
 def _next_window(dt: datetime, windows: list[_Window], *, cn_holidays: bool, table: dict[int, dict[str, frozenset[str]]]) -> tuple[float | None, str | None]:
@@ -421,7 +464,7 @@ def muted_reason(cat: str) -> str:
 def allow_session(conf: PushConfig | None, project: str | None = None, now: float | None = None, *, holiday_file: Path | None = None) -> SessionDecision:
     """实验会话主动推送唯一判定函数（#370）：统一处理通道、session_action 类别、项目白名单、跨午夜时段与中国法定节假日/调休。
     project=None 时仅校验全局开关与当前时段（供 push_view 实时状态条复用）。"""
-    t = time.time() if now is None else now
+    t = _timestamp(now)
     sess = cast(Session, conf.get("session")) if (conf and conf.get("session") is not None) else default_session()
     tz = sess.get("tz") or SESSION_DEFAULT_TZ
     tzobj = _tzinfo(tz)
@@ -446,6 +489,8 @@ def allow_session(conf: PushConfig | None, project: str | None = None, now: floa
         return _res(False, NO_PUSH_CODE, NO_PUSH_REASON)
     if not enabled(conf, "session_action"):
         return _res(False, "muted", muted_reason("session_action"))
+    if dnd_active(conf, t):
+        return _res(False, "dnd", DND_REASON)
     projs = sess.get("projects") or []
     if not projs:
         return _res(False, "disabled", "实验会话主动推送默认关闭（可在「我的账号 → 推送」开启）")
@@ -589,6 +634,7 @@ def parse(d: Mapping[str, object], src: str = "推送配置") -> PushConfig | No
         if tok is not None and not isinstance(tok, str):
             raise ConfError(f"{src} 的 [ntfy] token 要是字符串")
         out["token"] = tok
+    out.update(preferences(d, src))
     out["mute"] = parse_mute(d.get("mute"), src)
     if "session" in d and d.get("session") is not None:
         out["session"] = parse_session(d.get("session"), src)
@@ -599,7 +645,8 @@ def dump(conf: PushConfig) -> str:
     """parse 的结果写回成 notify.toml 的写法（页面上填的存成每人一份，#167）；字符串照 JSON 转义写（TOML 的基本字符串认同样的转义）。"""
     mute = parse_mute(conf.get("mute"), "推送配置")
     head = f"push = {json.dumps(conf['push'])}\n" + (f"mute = {json.dumps(mute, ensure_ascii=False)}\n" if mute else "")
-    sec = {k: v for k, v in conf.items() if k not in ("push", "personal", "mute", "session") and v}
+    head += "".join(f"{k} = {json.dumps(v)}\n" for k, v in preferences(conf).items())
+    sec = {k: v for k, v in conf.items() if k not in PREFERENCES and k not in ("push", "personal", "mute", "session") and v}
     body = f"{head}\n[{conf['push']}]\n" + "".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in sec.items())
     if conf.get("session") is not None:
         if TYPE_CHECKING:

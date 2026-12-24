@@ -57,7 +57,7 @@ from . import projects as PJ
 from . import renew as R
 from . import util as UT
 from .config import active_hosts, fmt_time, parse_time
-from .health import lease_end
+from .health import lease_end, lease_severity
 from .records import log_events
 from .service import log, notify
 from .state import cached_json, load_json, save_json, snapshot, write_atomic
@@ -4101,14 +4101,14 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
                 if auto_mode == "force" and not F.borrowed(s):
                     accts = _holder_notify_accounts(s)
                     if accts:
-                        notify([i18n.notice("force_ok", holder=s['holder'], id=sid, note=note)], to=accts, cat="host_lease")
+                        notify([i18n.notice("force_ok", severity="info", holder=s['holder'], id=sid, note=note)], to=accts, cat="host_lease")
             if s is plan[-1][0]:
                 r.done(note)
             else:
                 r.step(note)
         cur = None
         key = {"force": "force_done", "gentle": "gentle_done"}.get(auto_mode or "", "renew_done")
-        notify([i18n.notice(key, hosts=i18n.notice_parts(done, separator="list_parts"))], cat="fleet_ops")
+        notify([i18n.notice(key, severity="info", hosts=i18n.notice_parts(done, separator="list_parts"))], cat="fleet_ops")
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面写明这一台此刻的状态
         note = _note("renew", cur, (cur["label"] if cur.get("mine") else cur["holder"]) if cur else None,
                      op().get("servers", {}).get(cur["id"], {}) if cur else {})
@@ -4133,7 +4133,7 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
         steps = op().get("steps") or []
         r.fail(x, note)
         step_name = _step_notice(steps[r.i]["name"]) if r.i < len(steps) else "?"
-        notify([i18n.notice("renew_fail", step=step_name, reason=x, note=note)], cat="fleet_ops")
+        notify([i18n.notice("renew_fail", severity="urgent" if auto_mode else "warn", step=step_name, reason=x, note=note)], cat="fleet_ops")
 
 
 class _RecoverPoolFull(P.PlatformError):
@@ -5286,7 +5286,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
             _reset_member_host(new, conn, kind, ovr_fn, ovr_run)
         _mark_op_done_host(new["id"], board_now() if t is None else t)
         r.done(note)
-        notify([i18n.notice("power", name=name, id=new['id'], action=i18n.notice("op_move" if kind == "move" else "op_open"), command=conn['cmd'])], cat="fleet_ops")
+        notify([i18n.notice("power", severity="info", name=name, id=new['id'], action=i18n.notice("op_move" if kind == "move" else "op_open"), command=conn['cmd'])], cat="fleet_ops")
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面写明这一台此刻的状态
         if stopped and not touched and not adopted_sids and kind in ("swap", "move") and not cast(dict, old).get("mine"):
             try:                                     # 旧作业停了、主机清单还没被 _adopt 动过：旧的那台与关机一样删掉登记，要接着开就在池里「+ 开新的」（#632）
@@ -5834,7 +5834,7 @@ def _merge_finalize(
     if fallback_reason:
         notify([i18n.notice("merge_fallback", target_gpus=target_gpus, gpus=conn["gpus"], name=name, id=new["id"], command=conn["cmd"])], cat="fleet_ops")
     else:
-        notify([i18n.notice("merge_done", name=name, id=new["id"], gpus=conn["gpus"], command=conn["cmd"])], cat="fleet_ops")
+        notify([i18n.notice("merge_done", severity="info", name=name, id=new["id"], gpus=conn["gpus"], command=conn["cmd"])], cat="fleet_ops")
 
 
 def run_merge(
@@ -6704,7 +6704,7 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
         why = sess.get("tripped_why") or i18n.notice("login_unknown")
         return _emit(
             f"tripped:{round(sess.get('tripped_at') or 0)}",
-            i18n.notice("login_trip", reason=why, due=due_tail),
+            i18n.notice("login_trip", severity="urgent", reason=why, due=due_tail),
         )
     if rl_st == "backoff":
         bo = sess.get("backoff") or {}
@@ -6761,8 +6761,8 @@ def _force_renew(cfg: dict, candidate: _Candidate, sid: str, label: str, now: fl
             F.edit_state("auto_renew.json", lambda d, sid=sid, end=end: d.setdefault("warned", {}).__setitem__(
                 sid, {"lease_end": round(end), "kind": "auth_lost", "t": round(now)}))
             left_m = max(1, round(left / 60))
-            msg = i18n.notice("force_auth", label=label, minutes=left_m, end=fmt_time(end))
-            holder_msg = i18n.notice("force_auth_holder", label=label, minutes=left_m, end=fmt_time(end))
+            msg = i18n.notice("force_auth", severity=lease_severity(end, now), label=label, minutes=left_m, end=fmt_time(end))
+            holder_msg = i18n.notice("force_auth_holder", severity=lease_severity(end, now), label=label, minutes=left_m, end=fmt_time(end))
             log_events([{"kind": "lease", "host": sid, "who": s.get("holder"), "msg": msg}])
             alert(s, msg, holder_msg)
         return False
@@ -6780,7 +6780,7 @@ def _force_renew(cfg: dict, candidate: _Candidate, sid: str, label: str, now: fl
             log(f"自动强续 {label} 暂缓：{x}（保留本期强续机会，下一轮继续）")
             return not isinstance(x, MaintenanceBusyError)
         _finish_auto_try(sid, round(end), "force", ok=False, err=str(x), t=now)
-        err_msg = i18n.notice("force_fail", label=label, reason=x)
+        err_msg = i18n.notice("force_fail", severity="urgent", label=label, reason=x)
         log_events([{"kind": "auto_force_renew", "host": sid, "who": s.get("holder"), "msg": err_msg}])
         alert(s, err_msg)
         return True
@@ -6797,8 +6797,8 @@ def _warn_force_renew(cfg: dict, candidate: _Candidate, sid: str, label: str, no
     left_m = max(1, round(left / 60))
     fm = int(cfg.get("force_renew_min", 30))
     force_at = i18n.notice("force_at", time=fmt_time(end - force_s, date=False)) if force_s > 0 else ""
-    msg = i18n.notice("force_warn", label=label, left=left_m, end=fmt_time(end), summary=summary, minutes=fm, at=force_at)
-    holder_msg = i18n.notice("force_warn_holder", label=label, left=left_m, end=fmt_time(end), summary=summary, minutes=fm)
+    msg = i18n.notice("force_warn", severity=lease_severity(end, now), label=label, left=left_m, end=fmt_time(end), summary=summary, minutes=fm, at=force_at)
+    holder_msg = i18n.notice("force_warn_holder", severity=lease_severity(end, now), label=label, left=left_m, end=fmt_time(end), summary=summary, minutes=fm)
     log_events([{"kind": "lease", "host": sid, "who": s.get("holder"), "msg": msg}])
     alert(s, msg, holder_msg)
 
@@ -6969,7 +6969,7 @@ def _gentle_renew(cfg: dict, candidate: _Candidate, sid: str, hid: str, label: s
             log(f"自动续租 {label} 暂缓：{x}（保留本期尝试机会，下一轮继续）")
             return not isinstance(x, MaintenanceBusyError)
         _finish_auto_try(sid, round(end), "gentle", ok=False, err=str(x), t=now)
-        out.append(i18n.notice("renew_auto_fail", label=label, reason=x))
+        out.append(i18n.notice("renew_auto_fail", severity="urgent", label=label, reason=x))
         return True
     log_events([{"kind": "auto_renew", "host": sid, "who": s.get("holder"), "msg": msg}])
     return True
@@ -8690,7 +8690,7 @@ def _recover_orphaned_grab(
         note = task.get("last_note") or ""
         route = FG.format_targets_route(task)
         if st == "needs_reconcile":
-            msg = i18n.notice("grab_frozen", id=tid, holder=task.get('holder'), route=route, note=note)
+            msg = i18n.notice("grab_frozen", severity="urgent", id=tid, holder=task.get('holder'), route=route, note=note)
         else:
             msg = i18n.notice("grab_interrupted", id=tid, holder=task.get('holder'), route=route, note=note)
         log_events([{"kind": "grab", "host": task.get("sid"), "who": task.get("holder"), "msg": msg}], now)
@@ -8713,7 +8713,7 @@ def _grab_record_error_and_notify(
         expected_statuses=expected_statuses, expected_rev=expected_rev, expected_attempt_id=expected_attempt_id,
     )
     if tripped:
-        msg = i18n.notice("grab_trip", id=task_id, count=cnt, reason=err)
+        msg = i18n.notice("grab_trip", severity="urgent", id=task_id, count=cnt, reason=err)
         log_events([{"kind": "grab", "host": t_after.get("sid"), "who": t_after.get("holder"), "msg": msg}], now)
         _grab_notify(t_after, msg, s=s, notify_fn=notify_fn)
     return tripped, cnt, t_after
@@ -9218,7 +9218,7 @@ def _grab_handle_failure(
         ), now=now)
         r.fail(exc, "新机已登记就绪，旧机尚未完成停止/清理，当前两台并存，请到抢卡抽屉人工善后")
         if task is not None:
-            _grab_notify(task, i18n.notice("grab_cleanup", id=task_id, reason=msg),
+            _grab_notify(task, i18n.notice("grab_cleanup", severity="urgent", id=task_id, reason=msg),
                          s=old, notify_fn=notify_fn)
         return
     if isinstance(exc, _GrabNeedsReconcile) or submit_sent:
@@ -9229,7 +9229,7 @@ def _grab_handle_failure(
         ), now=now)
         r.fail(exc, "提交结果未知或新机未就绪，已自动停用绝不重提，旧机已保留，请先只读核对")
         if task is not None:
-            _grab_notify(task, i18n.notice("grab_check", id=task_id, reason=msg),
+            _grab_notify(task, i18n.notice("grab_check", severity="urgent", id=task_id, reason=msg),
                          s=old, notify_fn=notify_fn)
         return
     _, _, t_after = _grab_record_error_and_notify(
@@ -9323,7 +9323,7 @@ def run_grab(
         r.done(full_note)
         log_events([{"kind": "grab_done", "host": new_srv["id"], "who": task.get("holder"),
                      "msg": f"自动抢卡任务 {task_id} 完成：{full_note}"}], done_t)
-        _grab_notify(task, i18n.notice("grab_done", holder=task['holder'], note=full_note, port=ep['port'], node=ep['node']),
+        _grab_notify(task, i18n.notice("grab_done", severity="info", holder=task['holder'], note=full_note, port=ep['port'], node=ep['node']),
                      s=new_srv, notify_fn=notify_fn)
     except Exception as exc:  # noqa: BLE001
         _grab_handle_failure(
@@ -9753,7 +9753,7 @@ def _grab_owner_guard(now: float, notify_fn: _Notify | None = None) -> list[str]
         switched, affected = FG.check_lease_owner(LS.ident(), now)
     except FG.GrabCorruptError as exc:
         log(str(exc))
-        msg = i18n.notice("grab_corrupt")
+        msg = i18n.notice("grab_corrupt", severity="urgent")
         _grab_notify({}, msg, notify_fn=notify_fn)
         return [msg]
     if switched:
@@ -10190,7 +10190,7 @@ def _grab_pick_from_pools(
                 expected_statuses=("waiting",), expected_rev=t_obj.get("rev"),
             )
             if tripped and out is not None:
-                out.append(i18n.notice("grab_trip", id=tid, count=cnt, reason=rec["spec_err"]))
+                out.append(i18n.notice("grab_trip", severity="urgent", id=tid, count=cnt, reason=rec["spec_err"]))
         elif not auth_lost_any:
             if rec["effective_probed"]:
                 clean_probed_ids.add(tid)
@@ -10277,7 +10277,7 @@ def _grab_launch_selected(
                     expected_statuses=("running",), expected_attempt_id=run_att_id,
                 )
                 if tripped:
-                    out.append(i18n.notice("grab_trip", id=selected_task["id"], count=cnt, reason=exc))
+                    out.append(i18n.notice("grab_trip", severity="urgent", id=selected_task["id"], count=cnt, reason=exc))
         except Exception:  # noqa: BLE001
             pass
 
@@ -10432,7 +10432,7 @@ def _auto_grab_tick_locked(
 
             streak = FG.edit_state(_rec_glob_err)
             if tripped_ids:
-                tmsg = i18n.notice("grab_global", count=streak, tasks=len(tripped_ids))
+                tmsg = i18n.notice("grab_global", severity="urgent", count=streak, tasks=len(tripped_ids))
                 log_events([{"kind": "grab", "msg": tmsg}], now)
                 _grab_notify({}, tmsg, notify_fn=notify_fn)
                 out.append(tmsg)

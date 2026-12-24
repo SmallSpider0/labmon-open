@@ -144,12 +144,12 @@ def _render(msgs: list[str], lang: str) -> _Rendered:
 
 def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *, cat: str,
            sent: _Receipt | None = None, only: tuple[str, ...] | None = None,
-           handled: _Receipt | None = None) -> _Delivery | None:
+           handled: _Receipt | None = None, severity: str = P.DEFAULT_SEVERITY, now: float | None = None) -> _Delivery | None:
     """系统通知：只收给用户看的文字（掉线与恢复、租期、预备续租、借用、共享盘、平台操作结果；只给实验会话的项目告警与 wake 不进来，#142）。
     to=None 时广播给管理员，to=[] 不发送（现有的提醒都是）：macOS 上弹窗，推给已配置个人推送的管理员（#167、#405，同一目标同文只推一次）；
     to 给了几个账号（#167：主机掉线恢复给能用它的人、普通用户项目的告警给主人），只推到他们各自在「我的账号」填的，不弹窗。
     cat 为必填推送事件类别（push.EVENT_CATS，#352/#812）：入口最前强制校验，禁止漏传或野字符串逃逸类别开关；
-    按各配置的 mute 偏好过滤，关闭的类别静音跳过并写入轻量推送审计（30 天保留）；显式指定收件人（to 非空）但该账号未配置推送通道时
+    单条未标严重度时沿用 severity，同批取最高级。按各配置的 mute 偏好过滤，关闭的类别静音跳过并写入轻量推送审计（30 天保留）；显式指定收件人（to 非空）但该账号未配置推送通道时
     同样写入 suppressed/no_push 审计（to=None 广播管理员时跳过未配通道者以免刷屏）；测试推送另经独立入口（category=test）不受静音影响。
     sent 在弹窗或端点发送成功后登记收件人（空串表示本机弹窗）；only 在本轮权限范围内进一步取交集。
     handled 记录已弹窗或整批无需入队时已处置的收件人，供调用方去重，不代表手机送达。
@@ -158,6 +158,7 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
     这台看板服务是备用（服务租约，#163）时不发：主那台照样发，两台都发就重了；force 是租约自己的那条（“这台成了备用”）。
     正文经 push.body：空的、纯空白的不弹也不推，记一行类别与调用位置；太长的截短（#702）。推成功、失败各记一行（类别、账号、正文开头）。"""
     cat = P.require_cat(cat)
+    P.severity(severity)
     if not msgs or os.environ.get("LABMON_NO_NOTIFY"):
         return None
     from . import lease                                 # lease 在 decide 里延迟 import 本模块，这里同样延迟
@@ -170,6 +171,8 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
         log(f"空推送没发（{cat}，{blank} 条，来自 {Path(f.f_code.co_filename).name}:{f.f_lineno}）")
     if not valid:
         return None
+    level = max((P.severity(m.severity) if isinstance(m, i18n.Notice) and m.severity is not None else severity
+                 for m in valid), key=P.SEVERITIES.index)
     from . import users
     names = users.admins() if to is None else to
     allowed = None if only is None else {n.lower() for n in only}
@@ -197,21 +200,32 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
         if lang not in rendered:
             rendered[lang] = _render(valid, lang)
         batch = rendered[lang]
+        if not batch:
+            continue
         try:
             c = user_push(n)
         except ConfigError as e:
             log(f"推送没发给 {n}：{e}")
             for title, content in batch:
-                _audit_notify(n, cat, result="failed", code="bad_config", reason=str(e), title=title, text=content)
+                _audit_notify(n, cat, result="failed", code="bad_config", reason=str(e), title=title, text=content,
+                              severity=level)
+            continue
+        if not c and to is None:
             continue
         if not c:
-            if to is not None:
-                for title, content in batch:
-                    _audit_notify(n, cat, result="suppressed", code=P.NO_PUSH_CODE, reason=P.NO_PUSH_REASON,
-                                  title=title, text=content)
+            code, reason = P.NO_PUSH_CODE, P.NO_PUSH_REASON
+        elif not P.enabled(c, cat):
+            code, reason = "muted", P.muted_reason(cat)
+        elif level == "info" and not c.get("include_info"):
+            code, reason = "info_muted", "未开启例行回执"
+        elif level != "urgent" and P.dnd_active(c, now):
+            code, reason = "dnd", P.DND_REASON
+        else:
+            targets.append((n, c, lang, batch, level))
             continue
-        if batch and not _muted(n, c, cat, batch):
-            targets.append((n, c, lang, batch))
+        for title, content in batch:
+            _audit_notify(n, cat, result="suppressed", channel=c["push"] if c else None, code=code, reason=reason,
+                          title=title, text=content, severity=level)
     if not targets:
         if to is not None:
             _receipt(handled, list(recipients))
@@ -219,7 +233,7 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
     return _enqueue(targets, cat, sent)
 
 
-_Target = tuple[str, P.PushConfig, str, _Rendered]
+_Target = tuple[str, P.PushConfig, str, _Rendered, str]
 
 
 class _Delivery:
@@ -276,10 +290,10 @@ def _enqueue(targets: list[_Target], cat: str, sent: _Receipt | None) -> _Delive
         _pending.put_nowait((targets, cat, sent, delivery))
     except queue.Full:
         log(f"推送队列已满（{cat}）")
-        for name, conf, lang, batch in targets:
+        for name, conf, lang, batch, level in targets:
             title, content = _summary(batch, lang)
             _audit_notify(name, cat, result="failed", channel=conf["push"], code="queue_full",
-                          error="推送队列已满", title=title, text=content)
+                          error="推送队列已满", title=title, text=content, severity=level, count=len(batch))
         return None
     return delivery
 
@@ -317,23 +331,16 @@ def cn_holidays_file() -> Path:
 
 def _audit_notify(to_user: str, category: str, *, result: str, channel: str | None = None,
                   code: str | None = None, reason: str | None = None, error: str | None = None,
-                  title: str | None = None, text: str = "", project: str | None = None) -> None:
+                  title: str | None = None, text: str = "", project: str | None = None,
+                  severity: str = P.DEFAULT_SEVERITY, count: int = 1) -> None:
     """安全写入轻量推送审计记录（#812）：DB 异常仅记服务日志，绝不阻断推送投递。"""
     from . import records as RC
     try:
         RC.log_notify(to_user, category, result=result, channel=channel, code=code,
-                      reason=reason, error=error, title=title, text=text, project=project)
+                      reason=reason, error=error, title=title, text=text, project=project,
+                      severity=severity, count=count)
     except (OSError, sqlite3.Error) as e:
         log(f"推送审计入库失败（{category}，{to_user}）：{e}")
-
-
-def _muted(name: str, conf: P.PushConfig, cat: str, batch: _Rendered) -> bool:
-    if P.enabled(conf, cat):
-        return False
-    for title, content in batch:
-        _audit_notify(name, cat, result="suppressed", channel=conf["push"], code="muted",
-                      reason=P.muted_reason(cat), title=title, text=content)
-    return True
 
 
 def _summary(batch: _Rendered, lang: str) -> tuple[str, str]:
@@ -348,7 +355,7 @@ def _summary(batch: _Rendered, lang: str) -> tuple[str, str]:
 
 
 def _send_one(conf: P.PushConfig, title: str, content: str, lang: str, *,
-              names: list[str], cat: str, cli: bool = False) -> str | None:
+              names: list[str], cat: str, cli: bool = False, severity: str = P.DEFAULT_SEVERITY, count: int = 1) -> str | None:
     """一次网络发送。会话推送由调用方在释放配额时原子记账。"""
     error = detail = None
     try:
@@ -358,21 +365,22 @@ def _send_one(conf: P.PushConfig, title: str, content: str, lang: str, *,
         detail = (P.err(exc) or error) if cli else error
     for name in names:
         _audit_notify(name, cat, result="failed" if error else "sent", channel=conf["push"],
-                      code="send_failed" if error else "ok", error=error, title=title, text=content)
+                      code="send_failed" if error else "ok", error=error, title=title, text=content,
+                      severity=severity, count=count)
     return detail
 
 
 def _deliver(targets: list[_Target], cat: str, sent: _Receipt | None) -> None:
     """按端点与完整渲染内容去重，避免截断相同但明细不同的批次合并。"""
     P.require_cat(cat)
-    groups: dict[tuple[tuple[str, str, str], _Rendered, str], tuple[list[str], P.PushConfig, str]] = {}
-    for name, conf, lang, batch in targets:
-        key = (P.identity(conf), batch, lang if conf.get("encrypt_key") else "")
+    groups: dict[tuple[tuple[str, str, str], _Rendered, str, str], tuple[list[str], P.PushConfig, str]] = {}
+    for name, conf, lang, batch, level in targets:
+        key = (P.identity(conf), batch, lang if conf.get("encrypt_key") else "", level)
         groups.setdefault(key, ([], conf, lang))[0].append(name)
-    for (_, batch, _), (names, conf, lang) in groups.items():
+    for (_, batch, _, level), (names, conf, lang) in groups.items():
         title, content = _summary(batch, lang)
         what = f"{P.KINDS[conf['push']]}，{cat}，{'/'.join(names)}"
-        error = _send_one(conf, title, content, lang, names=names, cat=cat)
+        error = _send_one(conf, title, content, lang, names=names, cat=cat, severity=level, count=len(batch))
         if error:
             log(f"推送失败（{what}）：{error}；消息：{content[:80]}")
         else:
@@ -385,15 +393,22 @@ def user_push_file(name: str) -> Path:
     return _notify_root() / "notify.d" / f"{name.lower()}.toml"
 
 
-def push_version(names: list[str]) -> str:
-    """配置原子替换时文件身份变化，签章只取账号和文件元数据。"""
+def push_version(names: list[str], *, now: float | None = None) -> str:
+    """按收件人、配置文件身份和项目告警免打扰状态去重。"""
     if os.environ.get("LABMON_NO_NOTIFY"):
         return ""
     versions = []
     for name in sorted(n.lower() for n in names):
         try:
             info = user_push_file(name).stat()
-            versions.append(f"{name}:{info.st_ino}:{info.st_mtime_ns}")
+            version = f"{name}:{info.st_ino}:{info.st_mtime_ns}"
+            try:
+                c = user_push(name)
+            except ConfigError:
+                c = None  # 配置错误由 notify 记审计，文件更新后重试。
+            if c and P.enabled(c, "project_alert") and P.dnd_active(c, now):
+                version += ":dnd"
+            versions.append(version)
         except OSError:
             versions.append(name)
     return "|".join(versions)
@@ -436,7 +451,9 @@ def push_view(name: str, *, admin: bool = False, now: float | None = None, inclu
     if include_quota:
         from . import records as RC
         quota = RC.session_notify_usage(name, admin=admin, now=now)
-    extra = {"session_quota": quota} if quota is not None else {}
+    extra: dict = {**P.PREFERENCES, "dnd_active": False}
+    if quota is not None:
+        extra["session_quota"] = quota
     try:
         c = user_push(name)
     except ConfigError as e:
@@ -445,6 +462,7 @@ def push_view(name: str, *, admin: bool = False, now: float | None = None, inclu
     if not c:
         st = P.allow_session(None, None, now=now, holiday_file=hfile)
         return {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st, **extra}
+    extra.update(P.preferences(c), dnd_active=P.dnd_active(c, now))
     sess = c.get("session") if c.get("session") is not None else P.default_session()
     st = P.allow_session(c, None, now=now, holiday_file=hfile)
     return {"set": True, "target": P.target(c), "target_meta": P.target_meta(c), "kind": c["push"], "server": c["server"],
@@ -455,18 +473,19 @@ def push_view(name: str, *, admin: bool = False, now: float | None = None, inclu
 
 def set_user_push(name: str, form: dict | None) -> str:
     """存、删这人的推送（POST /api/push）。form 同 notify.toml 解析出的表（{push, bark: {key, server?, encrypt_key?}, mute?, session?} 或 {push, ntfy: {topic, server?, token?}, mute?, session?}）；
-    为空或显式传 push 为空是删掉；不含 push 仅含 mute / session、或同渠道带 keep_credentials=True 时保留已保存的密钥原文与自建 server，只更新对应字段；
-    clear_secret=True 时清除已保存的 encrypt_key / token；更换通道或密钥未显式传 mute / session 时自动保留原有偏好，避免误清空。先照 push.parse 校验，不过抛 ConfigError、不写。"""
+    为空或显式传 push 为空是删掉；不含 push 仅含个人偏好、或同渠道带 keep_credentials=True 时保留已保存的密钥原文与自建 server，只更新对应字段；
+    clear_secret=True 时清除已保存的 encrypt_key / token；更换通道或密钥未显式传偏好 时自动保留原有偏好，避免误清空。先照 push.parse 校验，不过抛 ConfigError、不写。"""
     f = user_push_file(name)
     if not form or ("push" in form and form.get("push") in (None, "")):
         f.unlink(missing_ok=True)
         return _error_notice("ok_push_removed")
-    if "push" not in form and ("mute" in form or "session" in form):
+    if "push" not in form and ("mute" in form or "session" in form or P.PREFERENCES.keys() & form.keys()):
         cur = user_push(name)
         if not cur:
             raise ConfigError("还没填推送：先填写推送方式与密钥")
         c = dict(cur)
         try:
+            c.update(P.preferences({**cur, **form}))
             if "mute" in form:
                 c["mute"] = P.parse_mute(form.get("mute"), "推送")
             if "session" in form:
@@ -486,6 +505,9 @@ def set_user_push(name: str, form: dict | None) -> str:
     except ConfigError:
         prev_cur = None
     merged = dict(form)
+    if prev_cur:
+        for key, value in P.preferences(prev_cur).items():
+            merged.setdefault(key, value)
     if form.get("keep_credentials"):
         kind = form.get("push")
         if prev_cur and prev_cur.get("push") == kind:

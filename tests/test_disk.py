@@ -131,6 +131,34 @@ class DiskPublicDirsTest(_DiskFixture, SmallTest):
 
 
 class DiskOwnerTest(_DiskFixture, MediumTest):
+    def test_admin_cooldown_and_hysteresis(self):
+        v = {"df": {"free": 99 * GIB, "total": 2000 * GIB}, "warn_gb": 100, "eta": 1.99,
+             "soon_days": 2, "burst_gb": 100, "owners": [{"name": "A", "d24": 101 * GIB, "over": False}]}
+        self.assertEqual(len(DK._alerts(v, 100)), 3)
+        v["df"]["free"], v["eta"], v["owners"][0]["d24"] = 102 * GIB, 2.01, 99 * GIB
+        self.assertFalse(DK._alerts(v, 200))
+        self.assertEqual(len(v["alerts"]), 3)
+        for t, count in ((300, 0), (300 + DK.USER_ALERT_COOL_S, 3)):
+            v["df"]["free"], v["eta"], v["owners"][0]["d24"] = 150 * GIB, 3, 0
+            self.assertFalse(DK._alerts(v, t))
+            self.assertFalse(v["alerts"])
+            v["df"]["free"], v["eta"], v["owners"][0]["d24"] = 99 * GIB, 1, 101 * GIB
+            self.assertEqual(len(DK._alerts(v, t + 1)), count)
+
+    def test_project_disk_hysteresis(self):
+        from labmon import collect as C
+        h = {"id": "h", "label": "H", "mounts": [{"path": "/data", "label": "盘", "min_gb": 100}]}
+        hs = {}
+        for free, low in ((99, True), (101, True), (105, False), (101, False)):
+            alerts = []
+            p = {"mounts": {"/data": {"avail": GIB * free, "total": 200 * GIB, "used": (200 - free) * GIB}}}
+            C._probe_mounts(h, C.host_caps(h), p, {"ok": True, "mounts": []}, {}, alerts, hs)
+            self.assertEqual(bool(alerts), low)
+        md = {"path": "/reserved", "avail_gb": 2, "used_pct": 80, "total_gb": 100}
+        self.assertFalse(C._mount_low(hs, md, 90))
+        self.assertTrue(C._mount_low(hs, dict(md, used_pct=91), 90))
+        self.assertTrue(C._mount_low(hs, dict(md, used_pct=89.8), 90))
+
     def _seed_public_dirs(self):
         self.hf.write_text(
             '[[hosts]]\n'

@@ -553,7 +553,7 @@ class WaitGoneTest(IdleCheckTest):
 
 class ProbeDownTest(_Isolated, SmallTest):
     """项目页的掉线判定与工作台同一处（health.link_step）：探针连不上要连续至少 2 次、持续 DOWN_S 秒才报 host_down；
-    本机不在内网那轮不计；连上了就清掉。"""
+    本机不在内网那轮不计；连续两次连上才清掉。"""
 
     def build(self, ok: bool, lan: dict | None = None) -> dict:
         (self.d / "hosts.toml").write_text("")
@@ -585,8 +585,11 @@ class ProbeDownTest(_Isolated, SmallTest):
         self.assertIn("SSH 采集连续失败 3 次", snap["alerts"][0]["msg"])
         self.assertEqual(self.state()["fails"], 3)
         self.assertEqual(self.build(False)["alerts"][0]["key"], "host_down:h")                   # 一直连不上：告警一直在
+        first = self.build(True)
+        self.assertTrue(first["hosts"][0]["ok"])
+        self.assertEqual([a["key"] for a in first["alerts"]], ["host_down:h"])
         snap = self.build(True)
-        self.assertEqual(snap["alerts"], [])                                                    # 连上：清掉
+        self.assertEqual(snap["alerts"], [])
         st = self.state()
         self.assertEqual((st["fails"], st["down"]), (0, None))
 
