@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 from labmon import api, colabpool as CLP, config as C, exthost as EH, fleet as F, fleetboot as FB
-from labmon import overview as O, platform, pool, projects as PJ, records as RC, store as DB, users as U
+from labmon import overview as O, platform, pool, projects as PJ, store as DB, users as U
 from labmon.state import save_json, state_dir
 from tests import fixtures
 from tests.sizes import SmallTest
@@ -72,21 +72,6 @@ class AccountReuseTest(SmallTest):
         with DB.colab_write_tx("清理遗留池") as conn:
             conn.execute("DELETE FROM colab_pools WHERE pool_id=?", (pid,))
         U.add("alice", "user", "boss", person="Alice")
-
-    def test_remove_releases_only_target_reservations(self):
-        U.add("Alice", "user", "boss", person="Alice")
-        for name in ("alice", "boss"):
-            token = RC.reserve_session_notify(name, "demo")
-            self.addCleanup(RC.release_session_notify, token)
-        with self.assertRaises(U.Denied):
-            U.remove("ALICE", "Alice")
-        self.assertEqual(RC.session_notify_usage("ALICE")["used"], 1)
-        U.remove("ALICE", "boss")
-        U.add("alice", "user", "boss", person="Alice")
-        self.assertEqual(RC.session_notify_usage("alice")["used"], 0)
-        self.assertEqual(RC.session_notify_usage("boss")["used"], 1)
-        token = RC.reserve_session_notify("alice", "demo")
-        self.addCleanup(RC.release_session_notify, token)
 
     def test_web_conflict(self):
         C.hosts_file().write_text('[[hosts]]\nid="demo"\nusers=["Alice"]', encoding="utf-8")

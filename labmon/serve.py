@@ -160,7 +160,7 @@ from . import dist as DI
 from . import service as S
 from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
-from .records import (NotifyQuota, RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
+from .records import (RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       events_sig, log_events, project_events_sig, project_timeline_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
 from .service import log, notify, rotate_log
 from .state import _lock as _state_lock, cached_json, file_sig, load_json, save_json, snapshot, state_dir, write_atomic
@@ -2100,14 +2100,6 @@ class Handler(BaseHTTPRequestHandler):
             if size < 0 or size > 160 * 1024:
                 self._json(400 if size < 0 else 413, {"error": "报告请求体长度无效或太大"})
                 return False
-        if path == "/api/notify/send":
-            try:
-                size = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                size = -1
-            if size < 0 or size > 16 * 1024:
-                self._json(400 if size < 0 else 413, {"error": "推送请求体长度无效或超过 16 KiB 上限"})
-                return False
         if path in ("/api/ephemeral/push", "/api/ephemeral/register"):
             try:
                 size = int(self.headers.get("Content-Length") or 0)
@@ -2873,7 +2865,7 @@ class Handler(BaseHTTPRequestHandler):
             out["push"] = S.push_view(who.name, admin=out["admin"], lang=who.lang)
             out["push_configured"] = bool(out["push"].get("set"))
         else:                                          # 非浏览器会话仅透出只读布尔值，绝不暴露推送密钥或地址（#1213）
-            out["push_configured"] = bool(S.push_view(who.name, include_quota=False).get("set"))
+            out["push_configured"] = bool(S.push_view(who.name).get("set"))
         out["colab"] = EP.get_colab(who.name)          # 个人 Colab 额度状态（#281，仅本人可见）
         out["ephemeral_urls"] = list(self.board.ephemeral_urls)   # 可选海外推模式边缘入口（#435，不含凭据）
         b_urls = self._board_urls_info()
@@ -3235,7 +3227,7 @@ class Handler(BaseHTTPRequestHandler):
         got = U.listing(directory=True)
         for u in got["users"]:                     # 各人填没填推送（#167；目标不给管理员看）
             self._client_tokens(u["tokens"])
-            u["push"] = S.push_view(u["name"], include_quota=False).get("set", False)
+            u["push"] = S.push_view(u["name"]).get("set", False)
         try:
             got["board"] = board_urls(server_conf(), lan_secure=self.board.secure)
         except ConfigError:
@@ -5018,19 +5010,6 @@ class Handler(BaseHTTPRequestHandler):
             + (f" force={len(res.get('forced') or [])}" if res.get("forced") else ""))
         return self._json(200, res)
 
-    def _api_notify_send(self, act: str, body: dict, who: U.Ident) -> None:
-        pid = _report_text(body, "project", "项目", 64, required=True)
-        msg = _report_text(body, "message", "消息", 1000, required=True)
-        title = _report_text(body, "title", "标题", 80)
-        PJ.require(pid)
-        try:
-            res = S.send_session_push(who, pid, msg, title=title)
-        except NotifyQuota as x:
-            log(f"会话推送限流（{who.name} / {pid}）：{x}")
-            raise U.Denied(429, str(x)) from x
-        log(f"会话推送（{who.name} / {pid}）：code={res.get('code')} sent={res.get('sent')} suppressed={res.get('suppressed')}")
-        return self._json(200, res)
-
     def _api_report(self, act: str, body: dict, who: U.Ident) -> None:
         title = _report_text(body, "title", "现象", 200, required=True)
         evidence = _report_text(body, "evidence", "证据", 12000, required=True)
@@ -6194,7 +6173,6 @@ ROUTES = [
     _R("POST", r"/api/report/triage", "reports", admin=True, handler="_api_report_triage"),            # 问题报告分诊回执：管理员的 reports 作用域（admin 令牌与页面会话兼容，#782）
     _R("POST", r"/api/report/fixed", "reports", admin=True, handler="_api_report_advance"),             # 总控等待按已关闭的公开单号把回执推进为已修复（#657）
     _R("POST", r"/api/report/deployed", "deploy", admin=True, lan=True, handler="_api_report_advance"),   # 部署脚本在服务核对通过后推进为已部署并告诉报告人（#657）
-    _R("POST", r"/api/notify/send", "project", own="body", handler="_api_notify_send"),             # 实验会话主动推送（#370）：project 作用域、核项目归属、仅主服务可发
     _R("POST", r"/api/ephemeral/push", "project", own="body", handler="_api_ephemeral_push"),          # 推模式临时主机心跳上报（#213，ephemeral.py）
     _R("POST", r"/api/ephemeral/register", ("project", U.ACCOUNT), own="body", handler="_api_ephemeral_register"),  # 临时 Agent 统一 worker 实例注册与受限令牌颁发（#690 C4 / #739）
     _R("GET", r"/api/ephemeral/colab", "read", handler="_get_ephemeral_colab"),                         # 个人 Colab 额度摘要读取（#281，仅本人）

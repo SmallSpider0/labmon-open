@@ -34,7 +34,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Literal, Mapping, NotRequired, Protocol, TypedDict, cast
+from typing import Callable, Mapping, cast
 
 from . import i18n, push as P
 from .config import PORT, ConfigError, fmt_time, server
@@ -50,26 +50,6 @@ LOG_MAX = 1 << 20
 DEFAULT_MALLOC_ARENA_MAX = 2    # Linux systemd 默认限制 glibc ptmalloc2 arena 数量，防长跑多线程碎片膨胀（#884）
 _ARENA_ENV_RE = re.compile(r'(?:^|[\s"\'])MALLOC_ARENA_MAX=[^\s"\']+')
 _ROT = [0.0]
-
-
-if TYPE_CHECKING:
-    class _Sender(Protocol):
-        @property
-        def name(self) -> str: ...
-
-    class _SessionPush(TypedDict):
-        rc: Literal[0, 1]
-        sent: bool
-        suppressed: bool
-        code: str
-        to: str
-        project: str
-        reason: NotRequired[str]
-        next_window: NotRequired[float | None]
-        next_window_text: NotRequired[str | None]
-        out: NotRequired[str]
-        error: NotRequired[str]
-        err: NotRequired[str]
 
 
 def log(msg: str) -> None:
@@ -313,20 +293,13 @@ def _popup(msgs: list[str], lang: str = "zh-CN") -> bool:
 
 # ---------------- 推到手机（#159、#167、#405；推送本身在 push.py，TX 的看门狗共用） ----------------
 def _notify_root() -> Path:
-    """推送与本地节假日配置根目录（缺省 ~/.config/labmon）：优先读 LABMON_NOTIFY_DIR，
+    """推送配置根目录（缺省 ~/.config/labmon）：优先读 LABMON_NOTIFY_DIR，
     兼容历史测试夹具设置的 LABMON_NOTIFY_CONF（取其父目录）。"""
     if d := os.environ.get("LABMON_NOTIFY_DIR"):
         return Path(d).expanduser()
     if p := os.environ.get("LABMON_NOTIFY_CONF"):
         return Path(p).expanduser().parent
     return Path("~/.config/labmon").expanduser()
-
-
-def cn_holidays_file() -> Path:
-    """可选本地中国法定节假日覆写表（~/.config/labmon/cn_holidays.toml，#370）；测试通过 LABMON_CN_HOLIDAYS / LABMON_NOTIFY_DIR / LABMON_NOTIFY_CONF 隔离。"""
-    if p := os.environ.get("LABMON_CN_HOLIDAYS"):
-        return Path(p).expanduser()
-    return _notify_root() / "cn_holidays.toml"
 
 
 def _audit_notify(to_user: str, category: str, *, result: str, channel: str | None = None,
@@ -356,7 +329,7 @@ def _summary(batch: _Rendered, lang: str) -> tuple[str, str]:
 
 def _send_one(conf: P.PushConfig, title: str, content: str, lang: str, *,
               names: list[str], cat: str, cli: bool = False, severity: str = P.DEFAULT_SEVERITY, count: int = 1) -> str | None:
-    """一次网络发送。会话推送由调用方在释放配额时原子记账。"""
+    """发送一次并记录各收件人的回执。"""
     error = detail = None
     try:
         P.one(conf, content, title=title, lang=lang)
@@ -441,45 +414,31 @@ def _personal_push(conf: P.PushConfig) -> P.PushConfig:
     return P.personal(conf, _trusted_servers(conf["push"]))
 
 
-def push_view(name: str, *, admin: bool = False, now: float | None = None, include_quota: bool = True, lang: str = "zh-CN") -> dict:
-    """「我的账号」的推送一节：{set 填了没有, target 打码的目标（push.target）, kind, server, encrypted / token 有没有,
-    mute 静音类别, cats 可选类别, session 实验会话主动推送规则, session_status 实时命中状态与节假日表状态,
-    session_quota 24h 会话推送已用量与上限（include_quota=True 时）, error 写坏了的原因}；密钥不出。"""
+def push_view(name: str, *, admin: bool = False, now: float | None = None, lang: str = "zh-CN") -> dict:
+    """返回脱敏的个人推送通道、可选类别与免打扰状态。"""
     cats = P.event_cats(admin=admin)
-    hfile = cn_holidays_file()
-    quota = None
-    if include_quota:
-        from . import records as RC
-        quota = RC.session_notify_usage(name, admin=admin, now=now)
     extra: dict = {**P.PREFERENCES, "dnd_active": False}
-    if quota is not None:
-        extra["session_quota"] = quota
     try:
         c = user_push(name)
     except ConfigError as e:
-        st = P.allow_session(None, None, now=now, holiday_file=hfile)
-        return {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st, "error": i18n.error_text(str(e), lang), **extra}
+        return {"set": False, "mute": [], "cats": cats, "error": i18n.error_text(str(e), lang), **extra}
     if not c:
-        st = P.allow_session(None, None, now=now, holiday_file=hfile)
-        return {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st, **extra}
+        return {"set": False, "mute": [], "cats": cats, **extra}
     extra.update(P.preferences(c), dnd_active=P.dnd_active(c, now))
-    sess = c.get("session") if c.get("session") is not None else P.default_session()
-    st = P.allow_session(c, None, now=now, holiday_file=hfile)
     return {"set": True, "target": P.target(c), "target_meta": P.target_meta(c), "kind": c["push"], "server": c["server"],
             "encrypted": bool(c.get("encrypt_key")), "token": bool(c.get("token")),
-            "mute": list(c.get("mute") or []), "cats": cats,
-            "session": sess, "session_status": st, **extra}
+            "mute": list(c.get("mute") or []), "cats": cats, **extra}
 
 
 def set_user_push(name: str, form: dict | None) -> str:
-    """存、删这人的推送（POST /api/push）。form 同 notify.toml 解析出的表（{push, bark: {key, server?, encrypt_key?}, mute?, session?} 或 {push, ntfy: {topic, server?, token?}, mute?, session?}）；
+    """存、删这人的推送（POST /api/push）。form 同 notify.toml 解析出的表（{push, bark: {key, server?, encrypt_key?}, mute?} 或 {push, ntfy: {topic, server?, token?}, mute?}）；
     为空或显式传 push 为空是删掉；不含 push 仅含个人偏好、或同渠道带 keep_credentials=True 时保留已保存的密钥原文与自建 server，只更新对应字段；
     clear_secret=True 时清除已保存的 encrypt_key / token；更换通道或密钥未显式传偏好 时自动保留原有偏好，避免误清空。先照 push.parse 校验，不过抛 ConfigError、不写。"""
     f = user_push_file(name)
     if not form or ("push" in form and form.get("push") in (None, "")):
         f.unlink(missing_ok=True)
         return _error_notice("ok_push_removed")
-    if "push" not in form and ("mute" in form or "session" in form or P.PREFERENCES.keys() & form.keys()):
+    if "push" not in form and ("mute" in form or P.PREFERENCES.keys() & form.keys()):
         cur = user_push(name)
         if not cur:
             raise ConfigError("还没填推送：先填写推送方式与密钥")
@@ -488,17 +447,10 @@ def set_user_push(name: str, form: dict | None) -> str:
             c.update(P.preferences({**cur, **form}))
             if "mute" in form:
                 c["mute"] = P.parse_mute(form.get("mute"), "推送")
-            if "session" in form:
-                if form.get("session") is None:
-                    c.pop("session", None)
-                else:
-                    c["session"] = P.parse_session(form.get("session"), "推送")
         except P.ConfError as e:
             raise ConfigError(str(e)) from None
         f.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(f, P.dump(cast(P.PushConfig, c)), mode=0o600)
-        if "session" in form and "mute" not in form:
-            return _error_notice("ok_push_session_saved")
         return _error_notice("ok_push_mute_saved")
     try:
         prev_cur = user_push(name)
@@ -525,8 +477,6 @@ def set_user_push(name: str, form: dict | None) -> str:
             merged[kind] = sec
     if "mute" not in form and prev_cur and prev_cur.get("mute"):
         merged["mute"] = list(prev_cur["mute"])
-    if "session" not in form and prev_cur and prev_cur.get("session") is not None:
-        merged["session"] = cast(Mapping[str, object], prev_cur)["session"]
     try:
         parsed = P.parse(merged, "推送")
         if parsed is None:
@@ -537,69 +487,6 @@ def set_user_push(name: str, form: dict | None) -> str:
     f.parent.mkdir(parents=True, exist_ok=True)
     write_atomic(f, P.dump(c), mode=0o600)
     return _error_notice("ok_push_saved", target=_push_target_notice(c))
-
-
-def send_session_push(who: _Sender, project: str, message: str, *, title: str | None = None, now: float | None = None) -> _SessionPush:
-    """POST /api/notify/send（#370）：实验会话主动推送唯一入口。
-    仅主节点发送（lease.need）；普通用户项目推给项目主人，管理员项目推给触发者本人（不群发全体管理员）；
-    经 push.allow_session 判定：策略拦截回 {rc:0, sent:False, suppressed:True, reason} 不耗配额；
-    放行则经 records.reserve_session_notify 核 10 分钟冷却与 24h 30/100 条限流后同步发一条（不重试），全量记 session_notify 审计。"""
-    from . import lease, records as RC, users as U
-    lease.need("发送实验会话推送")
-    owner = U.owner_of(project)
-    owner_acc = U.account(owner) if owner else None
-    if owner_acc and owner_acc.get("role") != "admin":
-        target_user = owner_acc["name"]
-        target_admin = False
-    else:
-        target_user = who.name
-        target_admin = (U.account(who.name) or {}).get("role") == "admin"
-    push_title = title or f"labmon · {project}"
-    try:
-        conf = user_push(target_user)
-    except ConfigError as e:
-        reason = f"接收账号的推送配置有误：{e}"
-        RC.commit_session_notify(project, who.name, target_user, sent=False, suppressed=True,
-                                 code="bad_config", reason=reason, title=push_title, text=message, now=now)
-        return {"rc": 0, "sent": False, "suppressed": True, "code": "bad_config", "reason": reason,
-                "to": target_user, "project": project, "out": f"[labmon] 已按规则拦截（未发送）：{reason}\n"}
-    verdict = P.allow_session(conf, project, now=now, holiday_file=cn_holidays_file())
-    ch = conf["push"] if isinstance(conf, dict) else None
-    if not verdict["allowed"]:
-        RC.commit_session_notify(project, who.name, target_user, sent=False, suppressed=True,
-                                 code=verdict["code"], reason=verdict["reason"], channel=ch,
-                                 title=push_title, text=message, now=now)
-        return {"rc": 0, "sent": False, "suppressed": True, "code": verdict["code"], "reason": verdict["reason"],
-                "next_window": verdict["next_window"], "next_window_text": verdict["next_window_text"],
-                "to": target_user, "project": project,
-                "out": f"[labmon] 已按规则拦截（未发送）：{verdict['reason']}\n"}
-    if os.environ.get("LABMON_NO_NOTIFY"):
-        raise ConfigError("看板设着 LABMON_NO_NOTIFY，推送都不发")
-    try:
-        tok = RC.reserve_session_notify(target_user, project, admin=target_admin, now=now)
-    except RC.NotifyQuota as e:
-        RC.commit_session_notify(project, who.name, target_user, sent=False, suppressed=True,
-                                 code=e.code, reason=str(e), channel=ch,
-                                 title=push_title, text=message, now=now)
-        raise
-    try:
-        err_msg = _send_one(cast(P.PushConfig, conf), push_title, message, U.notify_langs([target_user])[target_user],
-                            names=[], cat="session_action")
-    except BaseException:
-        RC.release_session_notify(tok)
-        raise
-    if err_msg:
-        log(f"会话推送失败（{target_user} / {project}）：{err_msg}")
-        RC.commit_session_notify(project, who.name, target_user, sent=False, suppressed=False,
-                                 code="send_failed", error=err_msg, channel=ch,
-                                 title=push_title, text=message, token=tok, now=now)
-        return {"rc": 1, "sent": False, "suppressed": False, "code": "send_failed", "error": err_msg,
-                "to": target_user, "project": project, "err": f"[labmon] 推送未发出：{err_msg}\n"}
-    log(f"会话推送了（{target_user} / {project}）：{P.body(message)[:40]}")
-    RC.commit_session_notify(project, who.name, target_user, sent=True, suppressed=False,
-                             code="ok", channel=ch, title=push_title, text=message, token=tok, now=now)
-    return {"rc": 0, "sent": True, "suppressed": False, "code": "ok",
-            "to": target_user, "project": project, "out": f"[labmon] 已推给 {target_user}（{project}）\n"}
 
 
 def _test_notice() -> i18n.Notice:

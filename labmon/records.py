@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable
 import json
-import math
 import re
 import threading
 import time
@@ -117,7 +116,7 @@ EVENT_KINDS = {
     "maint": ("计划维护", "mute", "board"),                               # labmon server maint 开关（maint.py，#165）
     "server": ("看板主备", "warn", "board"),                              # 服务租约：这台成为主、转为备用、改本机标记（lease.py，#163）
     "notify": ("系统推送", "mute", "notify"),                             # 系统与测试推送审计（sent/suppressed/failed，30 天保留，#812）
-    "session_notify": ("会话推送", "mute", "notify"),                     # 实验会话主动推送审计（含发出、策略拦截、429 限流与失败，30 天保留，#370/#812）
+    "session_notify": ("会话推送", "mute", "notify"),  # 仅读取历史审计
     "report_triage": ("报告处置", "mute", "board"),                        # 管理员标定问题报告处置回执的审计（#379）
     "admin_tell": ("定向提醒", "mute", "board"),                           # 管理员经 /api/admin/tell 向实验会话发送定向提醒（#1196）
 }
@@ -355,21 +354,6 @@ def report_summary(see: _See | None = None, *, now: float | None = None) -> dict
     return {"pending": pending, "total": total}
 
 
-NOTIFY_COOL_S = 600          # 同 (接收账号, 项目) 10 分钟冷却 1 条（#370）
-NOTIFY_DAY_USER = 30         # 普通接收账号 24 小时上限 30 条（#370）
-NOTIFY_DAY_ADMIN = 100       # 管理员接收账号 24 小时上限 100 条（#370）
-_NOTIFY_LOCK = threading.Lock()
-_NOTIFY_INFLIGHT: dict[str, tuple[str, str, float]] = {}
-
-
-class NotifyQuota(Exception):
-    """实验会话主动推送命中冷却或 24 小时配额上限：接口回 429。"""
-
-    def __init__(self, msg: str, *, code: str = "quota") -> None:
-        super().__init__(msg)
-        self.code = code
-
-
 def notify_category(e: _Event) -> str:
     """推送审计记录的规范类别 tag（唯一实现，#812）：兼容历史未写 category 的 session_notify 旧记录。"""
     c = e.get("category")
@@ -410,15 +394,6 @@ def log_notify(to_user: str, category: str, *, result: str, channel: str | None 
                now: float | None = None, severity: str | None = None, count: int = 1) -> None:
     """系统推送与测试推送统一轻量审计入库（唯一实现，#812，30 天保留）：
     强校验 category 合法性，绝不接受或落盘任何推送密钥、加密密码或访问令牌。"""
-    _emit_notify_event(to_user, category, result=result, channel=channel, code=code, reason=reason,
-                       error=error, title=title, text=text, project=project, now=now, severity=severity, count=count)
-
-
-def _emit_notify_event(to_user: str, category: str, *, result: str, channel: str | None,
-                       code: str | None, reason: str | None, error: str | None,
-                       title: str | None, text: str, project: str | None,
-                       now: float | None, by_user: str | None = None,
-                       severity: str | None = None, count: int = 1) -> None:
     from . import push as P  # 延迟导入：tools/issue_watch.py 在 Python 3.8 下顶层导入 records，push 依赖 3.11+ tomllib
     cat = P.require_cat(category, allow_extra=True)
     if result not in NOTIFY_RESULTS:
@@ -433,26 +408,17 @@ def _emit_notify_event(to_user: str, category: str, *, result: str, channel: str
     label = P.CAT_LABELS[cat]
     if not label.endswith("推送"):
         label += "推送"
-    audience = to_user
     head = clean_title if clean_title and clean_title != "labmon" else (clean_detail.splitlines()[0][:40] if clean_detail else "")
     head = head or clean_reason or clean_error
-    if by_user is not None:
-        label = f"{project} 会话推送"
-        audience = f"{by_user} → {to_user}"
-        head = (clean_reason or clean_error or clean_title) if result != "sent" else clean_title
-        if code in ("cooldown", "quota_day"):
-            state_say = "限流拦截"
-    elif code == "muted":
+    if code == "muted":
         state_say = "静音跳过"
     suffix = f"：{head}" if head else ""
     log_events([{
-        "kind": "session_notify" if by_user is not None else "notify",
+        "kind": "notify",
         "nid": uuid.uuid4().hex[:12],
         "category": cat,
         "severity": P.severity(P.DEFAULT_SEVERITY if severity is None else severity),
         **({"count": count} if count > 1 else {}),
-        "by_user": by_user,
-        **({"by": by_user} if by_user is not None else {}),
         **_notify_reason(code, cat),
         "channel": ch,
         "result": result,
@@ -464,95 +430,9 @@ def _emit_notify_event(to_user: str, category: str, *, result: str, channel: str
         "to": to_user,
         "project": project,
         "title": clean_title or None,
-        "msg": f"{label}{state_say}（{audience}）{suffix}",
+        "msg": f"{label}{state_say}（{to_user}）{suffix}",
         "detail": clean_detail or None,
     }], t, kind_keep_s=((NOTIFY_KINDS, NOTIFY_KEEP_S),))
-
-
-def _session_notify_window_ts(to_user: str, project: str | None = None, *, now: float | None = None) -> tuple[list[float], list[float], float]:
-    """在 _NOTIFY_LOCK 内统计过去 24 小时已发出（sent=True）及在途会话推送时间戳，供限流预占与页面展示共用（#370、#811）。"""
-    t = time.time() if now is None else now
-    to_k = to_user.lower()
-    since_day = t - 86400
-    rows = DB.query_session_notify(to_k, since_day)
-    day_ts: list[float] = []
-    proj_ts: list[float] = []
-    for e in rows:
-        et = e.get("t")
-        if not isinstance(et, (int, float)) or et < since_day or et > t + 300:
-            continue
-        if e.get("kind") != "session_notify" or e.get("sent") is not True:
-            continue
-        if str(e.get("to") or "").lower() != to_k:
-            continue
-        day_ts.append(float(et))
-        if project is not None and e.get("project") == project:
-            proj_ts.append(float(et))
-    for tok, (u, p, it) in list(_NOTIFY_INFLIGHT.items()):
-        if t - it > 120:
-            _NOTIFY_INFLIGHT.pop(tok, None)
-            continue
-        if u == to_k and it >= since_day:
-            day_ts.append(it)
-            if project is not None and p == project:
-                proj_ts.append(it)
-    return day_ts, proj_ts, t
-
-
-def session_notify_usage(to_user: str, *, admin: bool = False, now: float | None = None) -> dict[str, int]:
-    """返回该账号过去 24 小时实验会话主动推送已用量与上限（与 reserve_session_notify 同口径，#811）。"""
-    with _NOTIFY_LOCK:
-        day_ts, _, _ = _session_notify_window_ts(to_user, None, now=now)
-        cap = NOTIFY_DAY_ADMIN if admin else NOTIFY_DAY_USER
-        return {"used": len(day_ts), "limit": cap}
-
-
-def reserve_session_notify(to_user: str, project: str, *, admin: bool = False, now: float | None = None) -> str:
-    """锁内原子核验实验会话推送配额（同账号同项目 10 分钟冷却 + 24 小时 30/100 上限）并预占位，避免持锁等网络且无并发竞态。
-    仅统计已发出（sent=True）与在途请求；策略拦截与发送失败绝不消耗配额。"""
-    with _NOTIFY_LOCK:
-        day_ts, proj_ts, t = _session_notify_window_ts(to_user, project, now=now)
-        to_k = to_user.lower()
-        if proj_ts:
-            last_p = max(proj_ts)
-            if t - last_p < NOTIFY_COOL_S:
-                wait_m = max(1, math.ceil((last_p + NOTIFY_COOL_S - t) / 60))
-                raise NotifyQuota(f"项目 {project} 刚向 {to_user} 发过推送（每项目 10 分钟最多 1 条）：约 {wait_m} 分钟后再试", code="cooldown")
-        cap = NOTIFY_DAY_ADMIN if admin else NOTIFY_DAY_USER
-        if len(day_ts) >= cap:
-            wait_h = max(1, round((min(day_ts) + 86400 - t) / 3600))
-            raise NotifyQuota(f"{to_user} 24 小时内已收到 {len(day_ts)} 条实验会话推送（上限 {cap} 条）：约 {wait_h} 小时后再试", code="quota_day")
-        tok = uuid.uuid4().hex
-        _NOTIFY_INFLIGHT[tok] = (to_k, project, t)
-        return tok
-
-
-def release_session_notify(token: str) -> None:
-    """异常退出时释放预占位。"""
-    with _NOTIFY_LOCK:
-        _NOTIFY_INFLIGHT.pop(token, None)
-
-
-def release_user_session_notifies(name: str) -> None:
-    """删号时释放本进程给该账号预占的会话推送额度，保留已落库的审计。"""
-    low = name.lower()
-    with _NOTIFY_LOCK:
-        for token, (user, _, _) in list(_NOTIFY_INFLIGHT.items()):
-            if user == low:
-                del _NOTIFY_INFLIGHT[token]
-
-
-def commit_session_notify(project: str, by_user: str, to_user: str, *, sent: bool, suppressed: bool = False,
-                          code: str | None = None, reason: str | None = None, title: str | None = None,
-                          text: str = "", error: str | None = None, channel: str | None = None,
-                          token: str | None = None, now: float | None = None) -> None:
-    """原子释放预占位并写入 session_notify 审计记录（30 天保留；强绑定 session_action，不含任何推送密钥）。"""
-    with _NOTIFY_LOCK:
-        if token:
-            _NOTIFY_INFLIGHT.pop(token, None)
-        result = "sent" if sent else ("suppressed" if suppressed else "failed")
-        _emit_notify_event(to_user, "session_action", by_user=by_user, project=project, result=result,
-                           channel=channel, code=code, reason=reason, error=error, title=title, text=text, now=now)
 
 
 def schedule_project(e: _Event) -> str | None:

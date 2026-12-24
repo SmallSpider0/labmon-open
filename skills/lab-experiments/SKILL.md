@@ -73,14 +73,6 @@ Follow [Colab setup](colab.md) and [GPU, environment and release rules](colab.md
 
 *Add external hosts with `labmon host add <id> --ssh user@host` (zero private-key upload; authorizes the dashboard public key only) or `--transport agent`. For personal machines not kept on 24/7, add `--quiet-offline` to mute offline/recovery push alerts (toggle later with `labmon host edit <id> --quiet-offline|--no-quiet-offline`). Never read or upload a user's private key.*
 
-## Notifying the user
-
-Always send a short notification **when and only when the user must act or decide personally before work can proceed** (sign-in, initial questions, CAPTCHA, Drive OAuth, fallback approval, adding compute, borrowing, renewal, deleting large files, or fully blocked critical path). Exempt only during initial onboarding before `monitor.toml` is created and registered:
-```bash
-labmon notify send "One-line blocker summary and what the user needs to do" [--project <id>] [--title "Short title"]
-```
-Do not send routine progress, transient errors, or alerts already covered by `labmon wait`. On block or rate limit, do not retry in a loop or rename the project to bypass it.
-
 ## Reporting labmon issues and suggestions
 
 Report scheduler, ETA, alert, or CLI bugs (`--kind bug`) and friction or doc gaps (`--kind friction` / `--kind idea`) **as soon as you encounter them, without asking first** — especially after working around an issue manually:

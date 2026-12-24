@@ -767,7 +767,6 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("achost" in d && POP?.k === "acc-hosts") { t.checked ? POP.sel.add(d.achost) : POP.sel.delete(d.achost); return; }
   if ("pushcat" in d) return pushCatToggle(d.pushcat, t.checked);
   if ("pushclear" in d && POP?.k === "acc-push") { pushDraft().clear = t.checked; ACC.err = null; return render(false); }
-  if ("sessproj" in d || "sesshol" in d || "sessall" in d || "sesstime" in d) return sessInput(t);
   if ("popField" in d && POP?.draft && (t.type === "radio" || t.tagName === "SELECT" || t.type === "checkbox")) {
     POP.draft[d.popField] = t.type === "checkbox" ? !!t.checked : t.value;
     if (d.popField === "toks") tokAdminOptSync(t.value);
@@ -826,7 +825,6 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.cgrabf) colabGrabInput(e.target);
   if (e.target.dataset?.colabGeIn) colabGuideEmailInput(e.target);
   if (e.target.dataset?.coauth) colabDriveOauthInput(e.target);
-  if (e.target.dataset?.sesstime) sessInput(e.target, "input");
   if (e.target.dataset?.pushf && POP?.k === "acc-push") pushDraftInput(e.target);
   if (e.target.dataset?.popField && POP?.draft) {
     POP.draft[e.target.dataset.popField] = e.target.value;
@@ -917,7 +915,6 @@ document.addEventListener("toggle", e => {
     const pid = e.target.dataset.cfadv;
     if (pid) { if (e.target.open) CF_ADV_OPEN.add(pid); else CF_ADV_OPEN.delete(pid); }
   }
-  if (e.target.matches?.("details[data-sessfold]")) ACC.sessWinOpen = e.target.open;          // 实验会话主动推送时段折叠开合
   if (e.target.matches?.("details[data-tokfold]")) ACC.tokOpen = e.target.open;               // 「安全与令牌」手动脚本令牌区开合
   if (e.target.matches?.("details.fold")) {
     const f = ST.get("cardOpen", {}), k = e.target.dataset.fold;
@@ -1387,8 +1384,6 @@ document.addEventListener("click", e => {
   if (wg && FWIZ && !wg.disabled) { FWIZ = {...FWIZ, gpus: Number(wg.dataset.wg), err: null}; wizPreview(); return; }
   const ac = e.target.closest?.("[data-acc]");
   if (ac) { if (!ac.disabled && !ACC.busy) accAct(ac.dataset.acc, ac.dataset); return; }
-  const sb = e.target.closest?.("[data-sess]");
-  if (sb) { if (!sb.disabled && !ACC.busy) sessAct(sb.dataset.sess, sb.dataset); return; }
   const sc = e.target.closest?.("[data-sch]");
   if (sc) { if (!sc.disabled) schedAct(sc.dataset.sch, sc.dataset.p); return; }
   const sg = e.target.closest?.("[data-sch-grp]");

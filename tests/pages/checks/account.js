@@ -162,7 +162,6 @@ module.exports = function register(ctx) {
     ok(!okCli.includes("<code>a1b2c3d</code>"), "正常未落后客户端不应裸露 7 位 commit hash");
     has(tips(okCli), "客户端版本 a1b2c3d");
     const push = page(U, "#/me/push"); has(push, "Bark · abc…xyz"); has(push, 'data-acc="pushtest"');
-    ok(!push.includes("cn_holidays.toml"), "节假日说明不应暴露宿主机路径 cn_holidays.toml");
     has(m, "api/client/install.sh?base=http%3A%2F%2F127.0.0.1%3A8765%2Fpfx%2F");
     has(m, "无 GitHub / 离线环境备用");
     has(m, "https://raw.githubusercontent.com/SmallSpider0/labmon-open/main/install.sh");
@@ -1092,16 +1091,13 @@ module.exports = function register(ctx) {
     clean(admH, "#352 admin push cats xss");
     has(admH, 'data-pushcat="fleet_ops"'); has(admH, 'data-pushcat="service"');
 
-    // 2b. #811 同渠道换 key 传 keep_credentials、接通 clear_secret、切换保留草稿、24h 已用量与人员抽屉推送状态
+    // 2b. #811 同渠道换 key 传 keep_credentials、接通 clear_secret、切换保留草稿与人员抽屉推送状态
     const uMe811 = {
       ...OWNER_ME,
       push: {
         set: true, kind: "bark", server: "https://bark.lab.example", encrypted: true, token: false,
         target: "Bark https://bark.lab.example，设备 key abc…yz，推送加密",
         mute: [], cats: userCats,
-        session: {projects: ["*"], tz: "Asia/Shanghai", cn_holidays: true, windows: [{days: [1, 2, 3, 4, 5], start: "18:30", end: "09:00"}]},
-        session_status: {allowed: true, code: "ok", reason: "命中当前允许推送时段", day_kind: "weekday", holiday_status: {years: [2026, 2027]}},
-        session_quota: {used: 3, limit: 30},
       },
     };
     const U8 = accCtx(OVU, uMe811, "#/me/push");
@@ -1109,7 +1105,6 @@ module.exports = function register(ctx) {
     run(U8, 'accAct("push")');
     const h8 = page(U8, "#/me/push");
     clean(h8, "#811 push popup & card");
-    has(h8, "24 小时已用 3 / 30 条", "#/me/push 应展示 24 小时会话推送已用量");
     has(h8, "push-pop-form", "推送弹窗应使用 push-pop-form 样式类");
     has(h8, "data-pushclear", "已设加密密钥的同渠道弹窗应显示单独清除勾选框");
     has(h8, "https://bark.lab.example", "同渠道自建服弹窗应提示自动保留自建地址");
@@ -1173,7 +1168,7 @@ module.exports = function register(ctx) {
       ...uMe, own: [], tokens: [],
       pools: ["pool:a100"],
       pool_info: [{host_id: "pool:a100", label: "A100 公共池", user_root: "/data/alice"}],
-      push: {set: true, target: "Bark · ****1234", session: {projects: []}},
+      push: {set: true, target: "Bark · ****1234"},
     };
     const PU = accCtx(emptySnap, pMe, "#/");
     const ph = page(PU, "#/");
@@ -1181,7 +1176,7 @@ module.exports = function register(ctx) {
     has(ph, "进度 2 / 4", "算力+推送已完成应显示 2 / 4");
     has(ph, "A100 公共池", "应展示已分配共有池名称");
     has(ph, "/data/alice", "应展示目录围栏路径摘要");
-    has(ph, "实验会话主动推送」仍为关闭", "推送已通但会话推送关闭时应提示开启");
+    has(ph, "已配通（Bark · ****1234）", "推送已通时应展示已配通文案");
     // #825 Codex P2 回归：pool_info.label 必须经 esc() 转义，防止 XSS 注入
     const xssMe = {...pMe, pool_info: [{host_id: "pool:xss", label: '<img src=x onerror=alert(1)>', user_root: "/data/alice"}]};
     const xssH = page(accCtx(emptySnap, xssMe, "#/"), "#/");
@@ -1194,128 +1189,6 @@ module.exports = function register(ctx) {
     run(PU, `ACC.load.me = false; ACC.at.me = ${nowMs - 10000}; OB_CALLS = 0; fetch = u => { OB_CALLS++; return Promise.resolve({ok: true, status: 200, json: async () => (${JSON.stringify(pMeLoggedIn)})}); };`);
     ok(run(PU, `mePushRefreshIfDue(${nowMs})`) === false && run(PU, "OB_CALLS") === 0, "未满 30 秒不应重复拉 /api/me");
     ok(run(PU, `mePushRefreshIfDue(${nowMs + 31000})`) === true && run(PU, "OB_CALLS") === 1, "停在首页引导页满 30 秒应自动刷新 /api/me");
-  });
-
-  ta("auth", "#825 推送配通后若实验会话主动推送为 off，提供一键开启全部本人项目引导", async () => {
-    const pushState = {
-      set: true, kind: "bark", target: "Bark · ****1234", server: "https://api.day.app", encrypted: false,
-      mute: [], cats: [{id: "project_alert", label: "项目异常与告警", desc: "项目告警"}],
-      session: {projects: [], windows: [], cn_holidays: true, tz: "Asia/Shanghai"},
-      session_status: {allowed: false, code: "disabled", reason: "默认关闭"},
-      session_quota: {used: 0, limit: 30},
-    };
-    const M = {...OWNER_ME, push: pushState};
-    const C = accCtx(OVU, M, "#/me/push");
-    run(C, "ACC.at.me = 1; ACC.me = " + JSON.stringify(M));
-    const h0 = page(C, "#/me/push");
-    clean(h0, "#825 push nudge off");
-    has(h0, "顺手开启「实验会话主动推送」", "推送已通且会话推送关闭时应展示引导条");
-    has(h0, "一键开启全部本人项目（非工作时间）", "应有一键开启非工作时间按钮");
-    run(C, `SF = []; fetch = (u, o) => {
-      if (u === "api/push") {
-        const b = JSON.parse(o.body || "{}");
-        SF.push(b);
-        const np = {...ACC.me.push, session: b.session, session_status: {allowed: true, code: "ok", reason: "允许"}};
-        return Promise.resolve({ok: true, status: 200, json: async () => ({ok: true, msg: "已保存", push: np})});
-      }
-      return Promise.resolve({ok: true, status: 200, json: async () => ACC.me});
-    };`);
-    await run(C, `sessAct("quick-all", {preset: "offwork"})`);
-    const sent = run(C, "SF");
-    ok(sent.length === 1 && JSON.stringify(sent[0].session?.projects) === JSON.stringify(["*"]), "一键开启应直接保存 projects=['*']");
-    ok((sent[0].session?.windows || []).length > 0 && sent[0].session?.cn_holidays === true, "非工作时间预设应带时段与节假日");
-    const h1 = el(C, "view").innerHTML;
-    ok(!h1.includes("顺手开启「实验会话主动推送」"), "开启后引导条应收起");
-  });
-
-  /* ---------- 实验会话主动推送 GUI（#370） ---------- */
-  ta("auth", "#370 实验会话主动推送卡片、实时状态、节假日过期提示、跨午夜与局部保密钥保存", async () => {
-    const cats = [
-      {id: "project_alert", label: "项目异常与告警", desc: "项目告警"},
-      {id: "host_lease", label: "主机掉线与租期", desc: "掉线与租期"},
-      {id: "session_action", label: "实验会话请求操作", desc: "会话主动推送"},
-    ];
-    const uMe = {
-      ...OWNER_ME,
-      push: {
-        set: true, kind: "bark", target: "Bark https://api.day.app，设备 key abc…yz，推送加密",
-        mute: [], cats,
-        session: {projects: [], tz: "Asia/Shanghai", cn_holidays: true, windows: []},
-        session_status: {
-          allowed: false, code: "outside_window", reason: "当前不在允许推送时段内（下次窗口：今日 18:30）",
-          next_window_text: "今日 18:30", day_kind: "weekday",
-          holiday_status: {year: 2028, covered: false, years: [2026, 2027], expired: true,
-                           warning: "2028 年中国法定节假日表尚未配置，已平滑退化为普通星期" + BAD},
-        },
-      },
-    };
-    const U = accCtx(OVU, uMe, "#/me/push");
-    run(U, "ACC.at.me = 1; ACC.me = " + JSON.stringify(uMe));
-    const h0 = page(U, "#/me/push");
-    clean(h0, "#370 session push default closed");
-    has(h0, "实验会话主动推送", "应渲染实验会话主动推送卡片");
-    // #756 回归：未配置推送通道（!P.set）时收起实验会话主动推送大表单，只显示简明提示
-    const uNoPush = {...uMe, push: {set: false, cats}};
-    const UN = accCtx(OVU, uNoPush, "#/me/push");
-    run(UN, "ACC.at.me = 1; ACC.me = " + JSON.stringify(uNoPush));
-    const hNoPush = page(UN, "#/me/push");
-    clean(hNoPush, "#756 未配置推送通道收起实验会话表单");
-    has(hNoPush, "配置上方推送通道后，可在此设置实验会话主动推送时段");
-    ok(!hNoPush.includes('data-sess="mode"') && !hNoPush.includes('data-sess="save"'), "未配置推送通道时不应展开实验会话主动推送大表单");
-    has(h0, "当前拦截", "应展示顶部实时状态条");
-    has(h0, "下次窗口：今日 18:30", "应展示后端算好的下次窗口");
-    has(h0, "2028 年中国法定节假日表尚未配置", "节假日表过期时应展示温和提示且转义恶意文本");
-    has(h0, 'data-sess="mode" data-val="off"');
-    has(h0, 'data-sess="mode" data-val="all"');
-    has(h0, 'data-sess="mode" data-val="pick"');
-
-    // 切换到「指定项目」：自动填充推荐预设「非工作时间」，显示项目勾选框与预设按钮
-    run(U, 'sessAct("mode", {val: "pick"})');
-    const h1 = el(U, "view").innerHTML;
-    clean(h1, "#370 pick mode");
-    has(h1, 'data-sessproj="proj-a"', "指定项目模式应列出本人项目");
-    has(h1, "非工作时间（推荐）");
-    has(h1, "仅周末与节假日");
-    has(h1, "全天候");
-    has(h1, "跟随中国法定节假日与调休");
-
-    // 勾选项目并添加一条跨午夜时段（18:30 -> 09:00），验证跨午夜实时提示
-    run(U, 'ACC.sess.projects.add("proj-a"); sessAct("preset", {val: "custom"}); ACC.sess.windows = [{days: [1, 2, 3, 4, 5], start: "18:30", end: "09:00"}]; render(false)');
-    const h2 = el(U, "view").innerHTML;
-    clean(h2, "#370 overnight window");
-    has(h2, "跨午夜至次日 09:00（按前一天日类型）", "结束早于开始应实时提示跨午夜语义");
-
-    // 点击保存：仅提交 {session: ...}，不提交 push/key/mute
-    run(U, 'SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return Promise.resolve({ok: true, status: 200, json: async () => ({msg: "已保存实验会话主动推送规则"})}); };');
-    await run(U, 'sessAct("save")');
-    const sent = run(U, "SF");
-    ok(sent.length === 1 && sent[0][0] === "api/push", "保存规则应调用 api/push");
-    ok(Object.keys(sent[0][1]).join(",") === "session", "保存规则应只传 session 字段以保留原密钥");
-    ok(JSON.stringify(sent[0][1].session.projects) === JSON.stringify(["proj-a"]), "应提交勾选的项目白名单");
-    ok(sent[0][1].session.windows[0].start === "18:30" && sent[0][1].session.windows[0].end === "09:00", "应提交自定义跨午夜时段");
-
-    // 停留在 #/me/push 跨过 next_window 边界或满 60 秒时自动刷新 /api/me 更新状态条，同时保留未保存草稿
-    const boundarySec = 1796000000;
-    const uRefresh = {...uMe, push: {...uMe.push, session_status: {...uMe.push.session_status, next_window: boundarySec}}};
-    const UR = accCtx(OVU, uRefresh, "#/me/push");
-    run(UR, `ACC.load.me = false; ACC.at.me = ${(boundarySec - 10) * 1000}; ACC.me = ${JSON.stringify(uRefresh)}; render(false); sessAct("mode", {val: "all"});`);
-    run(UR, `ME_CALLS = []; api = u => { ME_CALLS.push(u); return Promise.resolve({ok: true, status: 200, json: async () => (${JSON.stringify({...uRefresh, push: {...uRefresh.push, session_status: {allowed: true, code: "ok", reason: "命中当前允许推送时段", day_kind: "weekday", holiday_status: {year: 2026, covered: true, years: [2026, 2027], expired: false, warning: null}}}})})}); };`);
-    // 边界前 5 秒不触发
-    ok(run(UR, `mePushRefreshIfDue(${(boundarySec - 5) * 1000})`) === false && run(UR, "ME_CALLS.length") === 0, "未跨边界且未满 60 秒不应重复拉 /api/me");
-    // 跨过 next_window 立即刷新并更新状态条，且未保存草稿 mode="all" 保留
-    ok(run(UR, `mePushRefreshIfDue(${(boundarySec + 1) * 1000})`) === true, "跨过 next_window 应触发刷新 /api/me");
-    await new Promise(r => setTimeout(r, 0));
-    ok(run(UR, "ME_CALLS.length") === 1 && run(UR, "ME_CALLS[0]") === "api/me", "应请求 api/me 刷新状态条");
-    const refreshedH = el(UR, "view").innerHTML;
-    has(refreshedH, "当前允许推送", "跨边界刷新后顶部状态条应更新为当前允许推送");
-    ok(run(UR, "ACC.sess.mode") === "all", "后台刷新 session_status 不应覆盖未保存草稿");
-    // 无 next_window 时满 60 秒也触发刷新（覆盖允许 -> 拦截及跨午夜日类型变化）
-    run(UR, `ME_CALLS = []; ACC.at.me = ${(boundarySec + 1) * 1000};`);
-    ok(run(UR, `mePushRefreshIfDue(${(boundarySec + 62) * 1000})`) === true && run(UR, "ME_CALLS.length") === 1, "满 60 秒应定期刷新 /api/me");
-    await new Promise(r => setTimeout(r, 0));
-    // 非 #/me/push 路由即使超过 60 秒也不刷新
-    run(UR, `location.hash = "#/"; ME_CALLS = [];`);
-    ok(run(UR, `mePushRefreshIfDue(${(boundarySec + 180) * 1000})`) === false && run(UR, "ME_CALLS.length") === 0, "离开推送页后不应触发状态条刷新");
   });
 
   ta("auth", "自定义头像渲染收口、#/me 裁剪预览上传与恢复默认（#458）", async () => {
@@ -2009,24 +1882,9 @@ function registerAccountActions(ctx) {
     ]), "授权接口写错：" + JSON.stringify(posts));
   });
 
-  t("auth", "#1110 批 B 账号推送与接入抽屉瘦身：会话推送内置预设折叠时段、新建抽屉 AI 预览默认折叠且按钮置顶、编辑态基本信息置顶与折叠", () => {
-    // 1. sessionPushSec：内置预设（offwork）一句话摘要回显并默认折叠 .sess-wins；修改任一项自动切自定义并展开
-    const U = accCtx(OVU, {...USER_ME, push: {channel: "bark", set: true, cats: ["alert"], session: {projects: [], cn_holidays: true, windows: []}}}, "#/me/push");
-    run(U, 'ACC.at.me = 1; sessAct("mode", {val: "all"})');
-    const p1 = page(U, "#/me/push"); clean(p1, "#1110 会话推送内置预设");
-    has(p1, 'class="dfold sess-fold" data-sessfold>', "内置预设下具体时段应默认折叠");
-    has(p1, "查看 / 微调具体时段", "应提供按需展开入口");
-    run(U, `(() => {
-      const inp = {tagName: "INPUT", type: "time", dataset: {sesstime: "0:start"}, value: "20:00",
-        closest(q) { return /input/.test(q) ? this : null; },
-        blur() { document.activeElement = document.body; }};
-      document.activeElement = inp;
-      sessInput(inp, "change");
-    })()`);
-    ok(run(U, "document.activeElement === document.body && PENDING === false"), "改时段触发切入自定义时应先失焦时间框并立即重绘");
-    const p2 = el(U, "view").innerHTML;
-    ok(!p2.includes('class="dfold sess-fold" data-sessfold>'), "改时段进入自定义后应自动展开明细区");
-    has(p2, 'class="sess-wins"', "自定义态直接展示具体时段编辑区");
+  t("auth", "#1110 批 B 账号与接入抽屉瘦身：忙碌态禁用头像菜单、新建抽屉 AI 预览默认折叠且按钮置顶、编辑态基本信息置顶与折叠", () => {
+    const U = accCtx(OVU, {...USER_ME, push: {channel: "bark", set: true, cats: ["alert"]}}, "#/me/push");
+    run(U, "ACC.at.me = 1;");
     // 忙碌态下头像入口、账号操作触发按钮与头像菜单项一致禁用且不消失抖动
     const busyMenu = run(U, '(() => { ACC.busy = true; POP = {k: "menu:acc-actions", id: ME.name}; const s = mePage(); POP = null; ACC.busy = false; return s; })()');
     ok(/class="acc-av-btn"[^>]*disabled/.test(busyMenu), "忙碌态头像按钮应禁用");
@@ -2300,17 +2158,9 @@ function registerAccountActions(ctx) {
         cats: [
           {id: "project_alert", label: "项目异常与告警", desc: "项目告警"},
           {id: "host_lease", label: "主机掉线与租期", desc: "掉线与租期"},
-          {id: "session_action", label: "实验会话请求操作", desc: "会话推送"},
           {id: "fleet_ops", label: "组内运维与平台操作", desc: "组内运维"},
           {id: "service", label: "看板服务与主备", desc: "服务主备"},
         ],
-        session: {projects: ["*"], tz: "Asia/Shanghai", cn_holidays: true, windows: [{days: [1, 2, 3, 4, 5], start: "18:30", end: "09:00"}]},
-        session_status: {
-          allowed: false, code: "outside_window", reason: "当前不在允许推送时段内（下次窗口：今日 18:30）",
-          next_window: 1796056200, next_window_text: "今日 18:30", day_kind: "weekday",
-          holiday_status: {year: 2028, covered: false, years: [2026, 2027], expired: true, warning_code: "expired", warning: "2028 年中国法定节假日表尚未配置"},
-        },
-        session_quota: {used: 1, limit: 100},
       },
     };
     const E = accCtx(OV, enMe, "#/me/push");
@@ -2320,19 +2170,13 @@ function registerAccountActions(ctx) {
     has(pushHtml, "Bark https://api.day.app · Device key eHh…Tf · Encrypted", "Bark target_meta 英文摘要");
     has(pushHtml, "Project alerts", "push cat project_alert 英文");
     has(pushHtml, "Host offline &amp; leases", "push cat host_lease 英文");
-    has(pushHtml, "Session action requests", "push cat session_action 英文");
     has(pushHtml, "Team ops &amp; platform", "push cat fleet_ops 英文");
     has(pushHtml, "Dashboard &amp; failover", "push cat service 英文");
     has(pushHtml, "Muted: Host offline &amp; leases", "静音摘要英文");
-    has(pushHtml, "Outside allowed hours (next window:", "session_status 英文");
-    ok(!pushHtml.includes("当前不在允许推送时段内"), "英文下不应直出中文 session_status.reason");
-    has(pushHtml, "CN public holiday data for 2028 is not configured yet", "holiday warning_code expired 英文");
-    ok(!pushHtml.includes("cn_holidays.toml"), "不暴露宿主机路径");
-    // ntfy target_meta 与 read_failed + 无 target_meta 回退
+    // ntfy target_meta 与无 target_meta 回退
     const ntfyTxt = run(E, 'pushTargetText({set: true, target: "old", target_meta: {kind: "ntfy", server: "https://ntfy.sh", key_preview: "", topic_preview: "lab…", encrypted: false, has_token: true}})');
     ok(ntfyTxt === "ntfy https://ntfy.sh · Topic lab… · Token auth", "ntfy target_meta 英文：" + ntfyTxt);
     ok(run(E, 'pushTargetText({set: true, target: "Legacy Target"})') === "Legacy Target", "缺 target_meta 应回退 target");
-    ok(run(E, 'sessionHolidayWarn({warning_code: "read_failed", warning: "bad toml"}, {cn_holidays: true})').includes("Failed to load local holiday override"), "read_failed 英文提示");
     // 历史默认 CLI Token 名英文友好展示
     const secHtml = page(E, "#/me/security");
     has(secHtml, "CLI (lab-box)", "全角括号管理员历史名");

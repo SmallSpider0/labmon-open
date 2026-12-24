@@ -155,7 +155,7 @@ class StoreSchemaAndIndexPlanTest(_IsolatedStoreCase, MediumTest):
                 ("SELECT payload FROM events WHERE t >= ? ORDER BY t DESC, id DESC LIMIT 10", (now - 3600,), "idx_events_t"),
                 ("SELECT payload FROM events WHERE kind IN ('report') AND t >= ? ORDER BY t DESC, id DESC", (now - 3600,), "idx_events_kind_t"),
                 ("SELECT payload FROM events WHERE kind = 'report' AND report_id = ? ORDER BY id DESC LIMIT 1", ("R-1",), "idx_events_report_id"),
-                ("SELECT payload FROM events WHERE kind = 'session_notify' AND to_user = ? AND t >= ?", ("amy", now - 86400), "idx_events_to_user"),
+                ("SELECT payload FROM events WHERE kind = 'notify' AND to_user = ? AND t >= ?", ("amy", now - 86400), "idx_events_to_user"),
                 ("SELECT e.payload FROM event_hosts eh JOIN events e ON e.id = eh.event_id WHERE eh.host = ? AND eh.t >= ? ORDER BY eh.t DESC", ("h1", now - 3600), "idx_event_hosts_host_t"),
                 ("SELECT payload FROM hostlog WHERE host = ? AND t >= ? ORDER BY t DESC, id DESC", ("h1", now - 3600), "idx_hostlog_host_t"),
                 ("SELECT payload FROM hostlog WHERE kind IN ('wait') AND t >= ? ORDER BY t DESC, host DESC, id DESC", (now - 3600,), "idx_hostlog_kind_t"),

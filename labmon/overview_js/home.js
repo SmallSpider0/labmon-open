@@ -1163,12 +1163,9 @@ function homeOnboardCard({noHost, poolAllReturned, colabPoolN = 0, colabInvN = 0
     : `<button type="button" class="btn pri mini-btn" data-copy="${esc(setupPrompt)}">${esc(t("member.home_ob_copy_ai_setup"))}</button><a class="btn mini-btn" href="#/me">${esc(t("member.home_ob_manual_install"))}</a>`;
 
   // 步骤 3：手机推送已配置
-  const sessOff = step3Ok && sessModeOf(pushCfg) === "off";
   const s3Target = pushCfg.target || t("member.home_ob_push_channel");
-  const s3Desc = esc(step3Ok
-    ? (sessOff ? t("member.home_ob_s3_sess_off", {target: s3Target}) : t("member.home_ob_s3_ok", {target: s3Target}))
-    : t("member.home_ob_s3_todo"));
-  const s3Acts = `<a class="btn ${sessOff ? "pri " : ""}mini-btn" href="#/me/push">${esc(t("member.home_ob_setup_push"))}</a>`;
+  const s3Desc = esc(step3Ok ? t("member.home_ob_s3_ok", {target: s3Target}) : t("member.home_ob_s3_todo"));
+  const s3Acts = `<a class="btn mini-btn" href="#/me/push">${esc(t("member.home_ob_setup_push"))}</a>`;
 
   // 步骤 4：首个项目已登记（步骤 2 未完成时置灰提示，避免同卡出现两个同名主按钮）
   const s4Locked = !step4Ok && !step2Ok;
