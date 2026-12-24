@@ -9,7 +9,7 @@ from unittest.mock import patch
 from labmon.colab_pool import model, pools
 from tests import fixtures
 from tests.sizes import MediumTest
-from labmon import __main__, deploy, diag, projects, serve, state, store
+from labmon import __main__, deploy, diag, ephemeral, projects, serve, state, store
 
 
 class DiagnosticTest(MediumTest):
@@ -66,6 +66,91 @@ class DiagnosticTest(MediumTest):
         for word in ("SECRET", "node-bad", "proj-x", "user-x"):
             self.assertNotIn(word, json.dumps(out))
         self.assertNotIn("SECRET", json.dumps(diag.system_diag("events")))
+
+    def test_hostlog_in_system_and_bundle(self):
+        token = fixtures.make_token("user-x")
+        for hid in ("node-ok", "node-bad"):
+            store.keep_hostlog(hid, [dict(t=self.now, kind="failed", msg="timeout SECRET")], t=self.now)
+        events = diag.system_diag("events")["events"]["items"]
+        self.assertEqual({e["target"] for e in events}, {"node-ok", "node-bad"})
+        self.assertEqual([e["target"] for e in diag.host_diag("node-ok")["events"]["items"]], ["node-ok"])
+
+        def call(method, path, body, *, admin):
+            code, data = self.request(path, token)
+            self.assertEqual(code, 200)
+            return data
+
+        buf = StringIO()
+        with redirect_stdout(buf), patch.object(__main__.client, "call", call):
+            self.assertEqual(__main__.main(["diag", "bundle"]), 0)
+        items = json.loads(buf.getvalue())["events"]["items"]
+        self.assertEqual({e["sample"]["error"] for e in items}, {"timeout"})
+        self.assertEqual(len(items), 2)
+        self.assertNotIn("node-", buf.getvalue())
+        self.assertNotIn("SECRET", buf.getvalue())
+
+    def test_live_overview_before_next_collection(self):
+        token = fixtures.make_token("user-x")
+        snap = state.snapshot()
+        snap["projects"] = [{"id": "old"}, {"id": "deleted"}]
+        state.save_json(state.state_dir() / "snapshot.json", snap)
+        overview = serve.Overview([SimpleNamespace(id="new")])
+        overview.deleted = frozenset({"deleted"})
+        with patch.object(serve.LS, "primary", return_value=True), \
+                patch.object(projects, "archived_rows", return_value=[{"id": "old"}]), \
+                patch.object(overview, "proj_info", return_value=[{"id": "new"}]):
+            live = serve.live_snapshot(overview)
+            self.assertEqual([p["id"] for p in live["projects"]], ["new"])
+            viewer = serve.U.ident({"Authorization": "Bearer " + token})
+            view = serve.U.view(viewer, live, lite=True)
+            code, out = self.request("/api/admin/diag/projection?target=overview&lite=1", token, overview=overview)
+            self.assertEqual(code, 200)
+            for key in ("projects", "archived"):
+                self.assertEqual(out["raw_counts"][key], len(live[key]))
+                self.assertEqual(out["view_counts"][key], len(view[key]))
+            self.assertEqual(self.request("/api/admin/diag", token, overview=overview)[1]["summary"]["projects"], 1)
+        self.assertEqual(state.snapshot(), snap)
+
+    def test_recovered_launch_and_keepalive(self):
+        card = dict(state="busy", agent_launched=True, warm_agent_ready=True, host_id="node-ok",
+                    instance_id="vm-x", launch_op_id="op-x", assigned_at=self.now - 100,
+                    last_probe_error="操作超时 SECRET", probe_error_count=1)
+        ops = {}
+        grab = dict(warm_cards={"session-x": card}, processed_ops=ops)
+
+        def inspect():
+            with store.colab_write_tx() as conn:
+                pid = pools._ensure_pool_row_in_tx(conn, "user-x", t=self.now)
+                conn.execute("UPDATE colab_pools SET provider_state=? WHERE pool_id=?", (json.dumps(dict(grab=grab)), pid))
+            with patch.object(diag.agent, "provider_status", return_value=dict(last_seen=self.now, reconciled=True)):
+                out = diag.system_diag("colab", only_abnormal=False)
+            instance = out["colab"]["items"][0]["instances"]["items"][0]
+            self.assertEqual(out["summary"]["pools_ok"], int(not instance["abnormal"]))
+            self.assertEqual(instance, diag.host_diag("node-ok")["instance"])
+            return instance
+
+        recovered = inspect()
+        self.assertEqual(recovered["error"], "超时")
+        self.assertFalse(recovered["abnormal"])
+        self.assertIsNone(recovered["stalled_s"])
+        card["last_probe_error_at"] = self.now - 30
+        self.assertGreaterEqual(inspect()["stalled_s"], 30)
+        ops["ka"] = dict(at=self.now - 60, op="keepalive", result=dict(session_name="session-x", status="alive"))
+        self.assertTrue(inspect()["abnormal"])
+        ops["ka"]["at"] = self.now
+        self.assertFalse(inspect()["abnormal"])
+        ops["ka"]["result"]["ignored_instance_mismatch"] = True
+        self.assertTrue(inspect()["abnormal"])
+        ops.clear()
+        rec = dict(instance_id="vm-x", state="online", synced_once=True, last_seen=self.now)
+        state.save_json(ephemeral._file("node-ok"), dict(rec, instance_id="vm-old"))
+        self.assertTrue(inspect()["abnormal"])
+        state.save_json(ephemeral._file("node-ok"), rec)
+        self.assertFalse(inspect()["abnormal"])
+        card.update(guard_state="rescuing", guard_reason="result_unconfirmed", rescue_started_at=self.now - 10)
+        rescue = inspect()
+        self.assertTrue(rescue["abnormal"])
+        self.assertLess(rescue["stalled_s"], 30)
 
     def test_host(self):
         self.assertEqual(set(diag.system_diag()), {"summary", "anomalies"})
@@ -132,11 +217,11 @@ class DiagnosticTest(MediumTest):
         for word in ("user-x", "vm-x", "session-x", "SECRET"):
             self.assertNotIn(word, json.dumps([host, data]))
 
-    def request(self, path, token, entry="lan"):
+    def request(self, path, token, entry="lan", overview=None):
         h = object.__new__(serve.Handler)
         h.path, h.command = path, "GET"
         h.headers = {"Authorization": "Bearer " + token}
-        h.server = SimpleNamespace(entry=entry, board=SimpleNamespace(min_client_commit=None, overview=serve.Overview([]), projects={}))
+        h.server = SimpleNamespace(entry=entry, board=SimpleNamespace(min_client_commit=None, overview=overview or serve.Overview([]), projects={}))
         result = []
         h._json = lambda code, data: result.append((code, data))
         route = path.partition("?")[0]

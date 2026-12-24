@@ -3211,6 +3211,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get_admin_diag(self, who: U.Ident, path: str) -> None:
         from . import diag
+
+        def current_snapshot():
+            # 在诊断的 without_imports 范围内读取，避免触发旧数据迁移。
+            return live_snapshot(self._live_overview)
+
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         try:
             projection = path == "/api/admin/diag/projection"
@@ -3222,10 +3227,10 @@ class Handler(BaseHTTPRequestHandler):
                 out = diag.host_diag(unquote(path.rsplit("/", 1)[1]), redact, limit)
             elif projection:
                 out = diag.projection_diag(q.get("target", ""), q.get("as_user", who.name),
-                                           q.get("lite") in ("1", "true"), limit, redact)
+                                           q.get("lite") in ("1", "true"), limit, redact, live_snapshot=current_snapshot)
             else:
                 out = diag.system_diag(q.get("sections", ""), q.get("only_abnormal") not in ("0", "false"),
-                                       limit, int(q.get("since_s", "3600")), redact, board=self.board)
+                                       limit, int(q.get("since_s", "3600")), redact, board=self.board, live_snapshot=current_snapshot)
         except ValueError:
             return self._json(400, {"error": "诊断参数无效"})
         except LookupError:

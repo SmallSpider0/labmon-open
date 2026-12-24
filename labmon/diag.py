@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 import re
 
-from . import agent, collect, config, deploy, fleetops, projects, records, state, store, users, util
+from . import agent, collect, config, deploy, ephemeral, fleetops, projects, records, state, store, users, util
 from .colab_pool import guard, model, pools as pool_data, views
 
 SECTIONS = ("process", "caches", "storage", "hosts", "forecast", "colab", "events")
@@ -107,8 +107,12 @@ def _pool_states():
 def _pools(now, name, limit, abnormal):
     rows = []
     for pid, owner, grab in _pool_states():
-        cards = [_card(c, now, name) for c in grab["warm_cards"].values()
-                 if c.get("state") not in ("released", "closed", "ended")]
+        cards = []
+        for session, c in grab["warm_cards"].items():
+            if c.get("state") in ("released", "closed", "ended"):
+                continue
+            receipts = _receipts(grab, session, c) if c.get("last_probe_error_at") else {}
+            cards.append(_card(c, now, name, receipts))
         health = guard.provider_health(agent.provider_status(pid, t=now), now=now)
         bad = [c for c in cards if c["abnormal"]]
         tasks = grab["tasks"]
@@ -123,13 +127,40 @@ def _pools(now, name, limit, abnormal):
     return rows
 
 
-def _card(c, now, name):
-    since = c.get("releasing_since") or c.get("last_probe_error_at") or c.get("assigned_at") or c.get("started_at") or c.get("created_at")
+def _probe_failed(c, receipts):
+    if not c.get("last_probe_error"):
+        return False
+    # 启动重试只记短因，保活失败才记时间。进入 busy 后 process_started 已清除。
+    failed_at = c.get("last_probe_error_at")
+    if not failed_at:
+        return c.get("state") == "launching" and not c.get("process_started")
+    ka = receipts.get("ka")
+    if ka and ka["at"] > failed_at and ka["result"].get("status") == "alive":
+        return False
+    if c.get("host_id") and c.get("instance_id"):
+        rec = state.cached_json(ephemeral._file(c["host_id"])) or {}
+        if (rec.get("instance_id") == c["instance_id"] and rec.get("synced_once")
+                and rec.get("state") == "online" and (rec.get("last_seen") or 0) > failed_at):
+            return False
+    return True
+
+
+def _card(c, now, name, receipts):
     error = _tail(c.get("last_stop_error") or c.get("last_probe_error") or c.get("last_error"))
     fields = guard.guard_fields(c)
-    late = c.get("state") == "launching" and now > (c.get("launch_deadline") or now)
-    releasing = c.get("state") == "releasing" and not guard.release_in_grace(c, now=now)
-    bad = bool(late or releasing or error or fields.get("guard_reason") or c.get("state") in ("failed", "lost", "probe_error"))
+    status = c.get("state")
+    late = status == "launching" and now > (c.get("launch_deadline") or now)
+    releasing = status == "releasing" and not guard.release_in_grace(c, now=now)
+    probe = _probe_failed(c, receipts)
+    guard_fault = fields.get("guard_reason") or fields.get("guard_state") in ("rescuing", "fallback")
+    bad = bool(late or releasing or probe or guard_fault or status in ("failed", "lost", "probe_error"))
+    since = c.get("assigned_at") or c.get("started_at") or c.get("created_at")
+    if releasing:
+        since = c.get("releasing_since") or since
+    elif guard_fault:
+        since = c.get("rescue_started_at") or since
+    elif probe:
+        since = c.get("last_probe_error_at") or since
     return dict(host=name("h", c.get("host_id")), instance=name("i", c.get("instance_id")),
                 state=_code(c.get("state")), guard_reason=fields.get("guard_reason"),
                 stalled_s=round(max(0, now - since)) if bad and since else None, error=error,
@@ -138,7 +169,7 @@ def _card(c, now, name):
 
 def _events(since, name, limit, hid=None):
     groups = {}
-    for t, stem, e in store.iter_records_merged(since=since, host=hid, include_hostlog=bool(hid)):
+    for t, stem, e in store.iter_records_merged(since=since, host=hid, include_hostlog=True):
         host = stem or e.get("host")
         target = e.get("target") or host or e.get("project")
         reason = e.get("reason_key") or e.get("reason") or e.get("status")
@@ -169,7 +200,7 @@ def _collectors(board, name, limit):
 
 
 @store.without_imports()
-def system_diag(sections="", only_abnormal=True, limit=20, since_s=3600, redact=False, *, board=None):
+def system_diag(sections="", only_abnormal=True, limit=20, since_s=3600, redact=False, *, board=None, live_snapshot=state.snapshot):
     _limit(limit)
     wanted = set(filter(None, sections.split(",")))
     if wanted.difference(SECTIONS) or since_s < 0:
@@ -179,7 +210,7 @@ def system_diag(sections="", only_abnormal=True, limit=20, since_s=3600, redact=
     base = deploy.diag()
     caches = base["caches"]
     db = caches["sqlite"]
-    snap = state.snapshot()
+    snap = live_snapshot()
     entries = snap.get("hosts") or []
     maint = config.maintenance_hosts(hosts=entries)
     hosts = [_host(h, maint, now, snap.get("generated"), name) for h in entries]
@@ -246,32 +277,39 @@ def host_diag(hid, redact=False, limit=20):
     for _, _, grab in _pool_states():
         for session, c in grab["warm_cards"].items():
             if c.get("host_id") == hid:
-                row["instance"] = _card(c, now, name)
+                receipts = _receipts(grab, session, c)
+                row["instance"] = _card(c, now, name, receipts)
                 row["probe_error"] = _tail(c.get("last_probe_error")) or row["probe_error"]
-                _receipts(row, grab, session, c)
+                for key, op in receipts.items():
+                    result = op.get("result") or {}
+                    row[key] = _tail(result) or ("ok" if result.get("launched") else _code(op.get("op")))
+                    row[key + "_at"] = op["at"]
                 return row
     return row
 
 
-def _receipts(row, grab, session, card):
+def _receipts(grab, session, card):
     latest = {}
     for oid, op in grab["processed_ops"].items():
         result = op.get("result") or {}
-        if oid == card.get("launch_op_id") or result.get("host_id") == card.get("host_id"):
-            key = "ack"
-        elif op.get("op") == "keepalive" and result.get("session_name") == session and not result.get("ignored_instance_mismatch"):
+        if op.get("op") == "keepalive":
+            if result.get("session_name") != session or result.get("ignored_instance_mismatch"):
+                continue
+            if result.get("instance_id") and result["instance_id"] != card.get("instance_id"):
+                continue
             key = "ka"
+        elif oid == card.get("launch_op_id") or (card.get("host_id") and result.get("host_id") == card["host_id"]):
+            key = "ack"
         else:
             continue
-        if op["at"] >= latest.get(key, 0):
-            latest[key] = op["at"]
-            row[key] = _tail(result) or ("ok" if result.get("launched") else _code(op.get("op")))
-            row[key + "_at"] = op["at"]
+        if key not in latest or op["at"] >= latest[key]["at"]:
+            latest[key] = op
+    return latest
 
 
-def _projection(target, viewer, lite):
+def _projection(target, viewer, lite, live_snapshot):
     if target == "overview":
-        raw = state.snapshot()
+        raw = live_snapshot()
         view = users.view(viewer, raw, lite=lite)
         return raw, view, view, "visibility"
     pid = target.removeprefix("project:")
@@ -317,7 +355,7 @@ def _diff(raw, authorized, view, reason, omit):
 
 
 @store.without_imports()
-def projection_diag(target, as_user, lite=False, limit=10, redact=False):
+def projection_diag(target, as_user, lite=False, limit=10, redact=False, *, live_snapshot=state.snapshot):
     _limit(limit)
     identity = users.account(as_user)
     if not identity:
@@ -346,7 +384,7 @@ def projection_diag(target, as_user, lite=False, limit=10, redact=False):
                 omit("records", total, "visibility")
         raw_counts["records"], view_counts["records"] = total, kept
     else:
-        raw, authorized, view, reason = _projection(target, viewer, lite)
+        raw, authorized, view, reason = _projection(target, viewer, lite, live_snapshot)
         meta = _numbers(view.get("lite_meta", {}), "window_s timeline_since jobs_total jobs_included jobs_omitted history_omitted")
         if lite and target == "overview":
             meta.update(_numbers(view, "occ_days"), series_omitted=sum(bool(h.get("series_omitted")) for h in view.get("hosts", [])))
