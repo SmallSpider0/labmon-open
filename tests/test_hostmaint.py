@@ -54,8 +54,8 @@ class ActiveProjects(SmallTest):
             host_active_projects={"a": ["cached"]},
             regs=[dict(host="a", queues=[dict(project="local"), dict(project="sleep", sleeping=True)]),
                   dict(host="pool:lab", queues=[dict(project="registered")]),
-                  dict(pool="lab", queues=[dict(project="queued")])],
-            projects=[dict(id="lane", lanes=[dict(host="lab", unfinished=1)]),
+                  dict(pool_id="lab", queues=[dict(project="queued")])],
+            projects=[dict(id="lane", lanes=[dict(host="pool:lab", unfinished=1)]),
                       dict(id="done", lanes=[dict(host="a", run=1, returned=True)])])
         expected = {"shared", "local", "registered", "queued", "lane"}
         self.assertEqual(health.active_host_projects("a", snap), expected | {"cached"})

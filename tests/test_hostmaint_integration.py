@@ -281,6 +281,24 @@ members = ["alice"]
         self.assertEqual(wakes[0]["projects"], ["queued"])
         self.assertEqual(self.notify.call_args.kwargs["to"], ["alice"])
 
+    def test_platform_pool_name_does_not_include_outside_queue(self):
+        self.register_owner("queued", "alice")
+        self.register_owner("outside", "boss")
+        HM.begin("a", by="boss")
+        t = self.hs.advance(60)
+        pm = C.pools()
+        host = fixtures.host_entry(self.cfg["a"], fixtures.fake_status(host="a", t=t), now=t, pool_map=pm)
+        outside = dict(self.cfg["personal"], platform_pool="lab")
+        st = fixtures.fake_status(host="personal", t=t, queues=[dict(project="outside")])
+        other = fixtures.host_entry(outside, st, now=t, pool_map=pm)
+        regs = overview._regs([other], {"personal": outside}, {"personal": (None, None)}, {}, t)
+        self.assertEqual(regs[0]["pool"], C.host_pool("a", pm)["id"])
+        self.assertEqual(regs[0]["queues"][0]["project"], "outside")
+        regs.append(dict(host="pool:lab", state="pool", pool_id="lab", queues=[dict(project="queued")]))
+        wakes = HM.tick([host], self.cfg, t, pool_map=pm, regs=regs, projects=[], host_active={})
+        self.assertEqual(wakes[0]["projects"], ["queued"])
+        self.assertEqual(self.notify.call_args.kwargs["to"], ["alice"])
+
     def transition(self, hid, result, running=()):
         t = self.hs.advance(60)
         st = fixtures.fake_status(host=hid, t=t, running=[fixtures.running_job(pid, pid) for pid in running])

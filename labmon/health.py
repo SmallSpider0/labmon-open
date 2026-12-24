@@ -73,12 +73,12 @@ def active_host_projects(hid: str, snap: dict | None, pool_map: dict | None = No
     pool = host.get("pool_id") or (host_pool(hid, pool_map or {}) or {}).get("id")
     targets = {hid}
     if pool:
-        targets.update((pool, source_host(pool)))
+        targets.add(source_host(pool))
         for h in hosts:
             shared = (h.get("status") or {}).get("shared_lists") or []
             pids.update(_queue_projects(q for q in shared if q.get("pool") == pool))
     for r in snap.get("regs") or []:
-        if r.get("host") in targets or (pool and r.get("pool") == pool):
+        if r.get("host") in targets or (pool and r.get("pool_id") == pool):
             pids.update(_queue_projects(r.get("queues") or []))
     for p in snap.get("projects") or []:
         if p.get("id") and any(ln.get("host") in targets and not ln.get("returned")
