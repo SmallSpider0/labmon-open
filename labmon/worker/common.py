@@ -596,15 +596,15 @@ def read_pid(p, *, strict=False):
 
 
 @contextlib.contextmanager
-def flock(path, *, required=False):
+def flock(path, *, required=False, timeout: "float | None" = None):
     """同一文件读改写的互斥（锁在旁边的 .lock 上，write 是整体替换、锁不能加在文件自己上；跨平台经 osutil.lock_file）：
     overrides.json 被命令行 override add/rm 与 worker（到期清理、pause --now 记 applied）同时改，events.jsonl 启动时截断与随时追加。"""
     with open(path + ".lock", "a+", encoding="utf-8") as f:
         tok = None
         try:
-            tok = _OS.lock_file(f)
-        except OSError:                           # 共享盘没起 lockd 时锁不上：已有操作沿用原口径
-            if required:
+            tok = _OS.lock_file(f, timeout=timeout)
+        except OSError as exc:                           # 共享盘没起 lockd 时锁不上：已有操作沿用原口径
+            if required or (timeout is not None and isinstance(exc, TimeoutError)):
                 raise
         try:
             yield

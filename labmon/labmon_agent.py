@@ -207,6 +207,39 @@ def _no_window_kwargs() -> dict:
     return {}
 
 
+def _run_child(argv, *, timeout=None, env=None, binary=False):
+    """同步执行子命令。超时先清理整棵进程树，避免虚拟环境启动器退出后仍有子进程持锁。"""
+    windows = os.name == "nt"
+    options = {} if binary else {"encoding": "utf-8", "errors": "replace"}
+    with subprocess.Popen(
+        argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=not windows, **_no_window_kwargs(), **options,
+    ) as proc:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                if windows:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)], timeout=3,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        check=True, **_no_window_kwargs(),
+                    )
+                else:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            except (OSError, subprocess.SubprocessError):
+                proc.kill()
+            proc.wait()
+            raise
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def _gpu_output(argv, *, env=None):
+    result = _run_child(argv, timeout=6, env=env)
+    result.check_returncode()
+    return result.stdout
+
+
 def _expand(p: str) -> str:
     return os.path.abspath(os.path.expanduser(str(p)))
 
@@ -859,11 +892,11 @@ class LabmonAgent:
         cand = requested or (self._host_cfg.get("python") if isinstance(self._host_cfg, dict) else None)
         if cand and cand != "python3":
             if os.path.isabs(cand) and os.path.exists(cand):
-                return cand
+                return _prefer_console_python(cand)
             found = shutil.which(cand)
             if found:
-                return found
-        return self.python_bin
+                return _prefer_console_python(found)
+        return _prefer_console_python(self.python_bin)
 
     # ---------------- 拉取与安装 worker bundle ----------------
     def ensure_bundle(self, expected_sha: Optional[str] = None, force: bool = False) -> Tuple[bool, str]:
@@ -1077,11 +1110,9 @@ class LabmonAgent:
         penv = self._clean_child_env()
         penv["PYTHONIOENCODING"] = "utf-8"
         try:
-            r = subprocess.run(
+            r = _run_child(
                 [self._effective_python(), ppath, arg],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                env=penv, timeout=60, shell=False,
-                **_no_window_kwargs(),
+                env=penv, timeout=60,
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -1164,10 +1195,9 @@ class LabmonAgent:
         nvs = shutil.which("nvidia-smi")
         try:
             if nvs:
-                out = subprocess.check_output(
+                out = _gpu_output(
                     [nvs, "--query-gpu=name,memory.total", "--format=csv,noheader"],
-                    text=True, env=self._clean_child_env(), timeout=6, shell=False,
-                    **_no_window_kwargs(),
+                    env=self._clean_child_env(),
                 )
                 gpus = [x.strip() for x in out.splitlines() if x.strip()]
             elif sys.platform == "darwin" and sys_arch == "arm64":
@@ -1553,8 +1583,7 @@ class LabmonAgent:
         if not os.path.isfile(wpath):
             return False
         try:
-            r = subprocess.run([py, wpath, "ls", "--host", self.host_id], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               env=env, timeout=15, shell=False, **_no_window_kwargs())
+            r = _run_child([py, wpath, "ls", "--host", self.host_id], env=env, timeout=15)
         except (OSError, subprocess.SubprocessError):
             return None
         out = (r.stdout or "").strip()
@@ -1590,7 +1619,7 @@ class LabmonAgent:
                 ok, msg = self.ensure_bundle(expected_sha=want_sha, force=True)
                 if not ok:
                     return {"ok": False, "rc": 1, "out": msg, "error": msg}
-            r_ls = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15, shell=False, **_no_window_kwargs())
+            r_ls = _run_child([py, wpath, "ls", "--host", hid], env=env, timeout=15)
             if (r_ls.stdout or "").strip().startswith("worker：运行中"):
                 return {"ok": True, "rc": 0, "out": r_ls.stdout}
             cmd = [py, wpath, "run", "--host", hid, "--daemon"]
@@ -1598,7 +1627,7 @@ class LabmonAgent:
             ok, msg = self.ensure_bundle(expected_sha=want_sha, force=not os.path.isfile(wpath))
             if not ok:
                 return {"ok": False, "rc": 1, "out": msg, "error": msg}
-            r_ls = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15, shell=False, **_no_window_kwargs())
+            r_ls = _run_child([py, wpath, "ls", "--host", hid], env=env, timeout=15)
             old = LS_PID_RE.match((r_ls.stdout or "").strip())     # 在跑的旧 worker：--replace 要等它交接（#686）
             old_pid = old.group(1) if old else ""
             cmd = [py, wpath, "run", "--host", hid, "--replace", "--daemon"]
@@ -1608,7 +1637,7 @@ class LabmonAgent:
 
         # 首次拉起也可能留有已退出进程的 PID。
         previous = int(old_pid) if old_pid else _read_pid_file(pidf)
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False, **_no_window_kwargs())
+        r = _run_child(cmd, env=env, timeout=20)
         if r.returncode != 0:
             return {"ok": False, "rc": r.returncode, "out": r.stdout + r.stderr, "error": (r.stderr or r.stdout).strip()}
         # 与 workerctl.run_out("start") 同步：先等新 PID，再留足启动即崩的复核时间。
@@ -1619,7 +1648,7 @@ class LabmonAgent:
                 break
             time.sleep(step)
         time.sleep(START_CHECK_S)
-        r_chk = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15, shell=False, **_no_window_kwargs())
+        r_chk = _run_child([py, wpath, "ls", "--host", hid], env=env, timeout=15)
         out = (r_chk.stdout or "") + (r_chk.stderr or "")
         m = LS_PID_RE.match(out.strip())
         stuck = bool(old_pid and m and m.group(1) == old_pid)
@@ -1640,7 +1669,7 @@ class LabmonAgent:
             tag = ("auto:%s %s" % (reason, time.strftime("%Y-%m-%d %H:%M:%S"))) if reason else ("manual:%s" % time.strftime("%Y-%m-%d %H:%M:%S"))
             _write_atomic(os.path.join(hdir, "stopped"), tag + "\n")
             return {"ok": True, "rc": 0, "out": "worker 未安装"}
-        r = subprocess.run([py, wpath, "stop", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False, **_no_window_kwargs())
+        r = _run_child([py, wpath, "stop", "--host", hid], env=env, timeout=20)
         if r.returncode == 0 or reason:
             hdir = os.path.join(wh, "hosts", hid)
             os.makedirs(hdir, exist_ok=True)
@@ -1675,7 +1704,7 @@ class LabmonAgent:
             if opts.get(k):
                 argv.extend([flag, str(opts[k])])
         argv.extend(["--host", self.host_id])
-        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=25, shell=False, **_no_window_kwargs())
+        r = _run_child(argv, env=env, timeout=25)
         return {"ok": r.returncode == 0, "rc": r.returncode, "out": r.stdout + r.stderr}
 
     def _op_override(self, p: dict) -> dict:
@@ -1709,7 +1738,7 @@ class LabmonAgent:
         if p.get("pool"):
             argv.extend(["--pool", str(p["pool"])])
         argv.extend(["--host", self.host_id])
-        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False, **_no_window_kwargs())
+        r = _run_child(argv, env=env, timeout=20)
         return {"ok": r.returncode == 0, "rc": r.returncode, "out": r.stdout + r.stderr}
 
     def _op_reset_hist(self, p: dict) -> dict:
@@ -2092,9 +2121,8 @@ def _detect_local_gpus() -> Tuple[List[Dict[str, Any]], str]:
     if not nvs:
         return [], "CPU"
     try:
-        out = subprocess.check_output(
+        out = _gpu_output(
             [nvs, "--query-gpu=index,uuid,name,memory.total,memory.used,utilization.gpu", "--format=csv,noheader,nounits"],
-            text=True, timeout=6, shell=False, **_no_window_kwargs(),
         )
     except Exception:  # noqa: BLE001
         return [], "CPU"
@@ -2349,9 +2377,8 @@ def _check_vram_zero(max_mb: float = _VRAM_ZERO_MAX_MB) -> Tuple[bool, str]:
     if not nvs:
         return False, "未找到 nvidia-smi，无法确认 GPU 显存归零"
     try:
-        apps = subprocess.check_output(
+        apps = _gpu_output(
             [nvs, "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
-            text=True, timeout=6, shell=False, **_no_window_kwargs(),
         )
     except Exception:  # noqa: BLE001
         return False, "nvidia-smi 进程探测失败，无法确认显存归零"
@@ -2365,9 +2392,8 @@ def _check_vram_zero(max_mb: float = _VRAM_ZERO_MAX_MB) -> Tuple[bool, str]:
             return False, "仍有残留 GPU 进程 PID %s（占用 %s MiB）" % (parts[0], mb)
         return False, "nvidia-smi 进程探测返回无法解析输出（%s），禁止复用" % s[:64]
     try:
-        mem_out = subprocess.check_output(
+        mem_out = _gpu_output(
             [nvs, "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
-            text=True, timeout=6, shell=False, **_no_window_kwargs(),
         )
     except Exception:  # noqa: BLE001
         return False, "nvidia-smi 显存探测失败，无法确认显存归零"
@@ -3226,10 +3252,9 @@ class EphemeralAgent(LabmonAgent):
         if len(self._active_slots) == 1:
             self._clear_pool_drain()
         try:
-            return subprocess.run(
-                [self.python_bin, wpath, "add", work_dir, jobs_name, "--project", proj, "--host", self.host_id],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                env=w_env, timeout=25, shell=False, **_no_window_kwargs(),
+            return _run_child(
+                [_prefer_console_python(self.python_bin), wpath, "add", work_dir, jobs_name, "--project", proj, "--host", self.host_id],
+                env=w_env, timeout=25,
             )
         except Exception as exc:  # noqa: BLE001 — 只有实际调用 add 后才可能已登记。
             setattr(exc, "uncertain", True)
@@ -3977,10 +4002,9 @@ class EphemeralAgent(LabmonAgent):
         env = self._build_worker_env()
         if self.jobs_file:
             root, rel = self._prepare_initial_queue()
-            r_add = subprocess.run(
-                [self.python_bin, wpath, "add", root, rel, "--project", self.project, "--host", self.host_id],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                env=env, timeout=25, shell=False, **_no_window_kwargs(),
+            r_add = _run_child(
+                [_prefer_console_python(self.python_bin), wpath, "add", root, rel, "--project", self.project, "--host", self.host_id],
+                env=env, timeout=25,
             )
             if r_add.returncode != 0:
                 raise RuntimeError("登记初始清单失败：%s" % (r_add.stderr or r_add.stdout).strip())
@@ -5215,12 +5239,9 @@ def _decode_win_output(raw: Any) -> str:
 
 def _run_win_cmd(argv: List[str], *, timeout: int = 30) -> Tuple[int, str, str]:
     """统一执行 Windows 原生系统工具（whoami/icacls/schtasks/taskkill）并按系统代码页安全解码输出。"""
-    r = subprocess.run(
+    r = _run_child(
         argv,
-        capture_output=True,
-        timeout=timeout,
-        shell=False,
-        **_no_window_kwargs(),
+        timeout=timeout, binary=True,
     )
     return r.returncode, _decode_win_output(r.stdout), _decode_win_output(r.stderr)
 
@@ -5435,10 +5456,10 @@ def _ensure_linux_linger() -> Optional[str]:
     if not user:
         return "未能识别当前用户名：若需无人登录时开机自启，请执行 sudo loginctl enable-linger <用户名>"
     try:
-        r = subprocess.run(["loginctl", "show-user", user, "--property=Linger"], capture_output=True, text=True, timeout=10, shell=False)
+        r = _run_child(["loginctl", "show-user", user, "--property=Linger"], timeout=10)
         if r.returncode == 0 and r.stdout.strip() == "Linger=yes":
             return None
-        r2 = subprocess.run(["loginctl", "enable-linger", user], capture_output=True, text=True, timeout=10, shell=False)
+        r2 = _run_child(["loginctl", "enable-linger", user], timeout=10)
         if r2.returncode == 0:
             return None
     except (OSError, subprocess.TimeoutExpired):
@@ -5495,8 +5516,8 @@ def _install_service(args: argparse.Namespace) -> int:
         with open(plist, "wb") as fh:
             plistlib.dump(obj, fh)
         uid = os.getuid()
-        subprocess.run(["launchctl", "bootout", "gui/%d/%s" % (uid, label)], capture_output=True, shell=False)
-        r = subprocess.run(["launchctl", "bootstrap", "gui/%d" % uid, plist], capture_output=True, text=True, shell=False)
+        _run_child(["launchctl", "bootout", "gui/%d/%s" % (uid, label)])
+        r = _run_child(["launchctl", "bootstrap", "gui/%d" % uid, plist])
         if r.returncode != 0:
             _log("launchctl bootstrap 失败：%s" % (r.stderr or r.stdout).strip())
             return 1
@@ -5517,13 +5538,13 @@ def _install_service(args: argparse.Namespace) -> int:
             "[Install]\nWantedBy=default.target\n"
         ) % (hid, exec_s)
         _write_atomic(unit_path, unit)
-        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, shell=False)
-        r_en = subprocess.run(["systemctl", "--user", "enable", unit_name], capture_output=True, text=True, shell=False)
+        _run_child(["systemctl", "--user", "daemon-reload"])
+        r_en = _run_child(["systemctl", "--user", "enable", unit_name])
         if r_en.returncode != 0:
             _log("systemctl --user enable 失败：%s" % (r_en.stderr or r_en.stdout).strip())
             return 1
         # 使用 restart 而非 enable --now，确保已运行的 Agent 在令牌轮换重装后立即重载新令牌与配置
-        r = subprocess.run(["systemctl", "--user", "restart", unit_name], capture_output=True, text=True, shell=False)
+        r = _run_child(["systemctl", "--user", "restart", unit_name])
         if r.returncode != 0:
             _log("systemctl --user restart 失败：%s" % (r.stderr or r.stdout).strip())
             return 1
@@ -5591,17 +5612,17 @@ def _uninstall_service(args: argparse.Namespace) -> int:
     if sys.platform == "darwin":
         label = "com.labmon.agent.%s" % hid
         plist = _expand(os.path.join("~/Library/LaunchAgents", label + ".plist"))
-        subprocess.run(["launchctl", "bootout", "gui/%d/%s" % (os.getuid(), label)], capture_output=True, shell=False)
+        _run_child(["launchctl", "bootout", "gui/%d/%s" % (os.getuid(), label)])
         if os.path.isfile(plist):
             os.unlink(plist)
         print("[labmon-agent] 已卸载 macOS LaunchAgent：%s" % label)
     elif sys.platform.startswith("linux"):
         unit_name = "labmon-agent-%s.service" % hid
         unit_path = _expand(os.path.join("~/.config/systemd/user", unit_name))
-        subprocess.run(["systemctl", "--user", "disable", "--now", unit_name], capture_output=True, shell=False)
+        _run_child(["systemctl", "--user", "disable", "--now", unit_name])
         if os.path.isfile(unit_path):
             os.unlink(unit_path)
-        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, shell=False)
+        _run_child(["systemctl", "--user", "daemon-reload"])
         print("[labmon-agent] 已卸载 systemd 用户服务：%s" % unit_name)
     elif sys.platform == "win32":
         task_name = _win_task_name(hid)

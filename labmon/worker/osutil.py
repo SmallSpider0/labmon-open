@@ -367,11 +367,22 @@ def _ft_u64(ft):
 
 
 # ---------- 跨平台文件锁与原子替换 ----------
-def lock_file(f, *, shared=False, nonblocking=False):
+def lock_file(f, *, shared=False, nonblocking=False, timeout: "float | None" = None):
     """对打开的文件对象加跨平台文件锁（唯一实现，供 worker 与看板各模块共用）：
     - POSIX：fcntl.flock(LOCK_SH/LOCK_EX | optional LOCK_NB)；
     - Windows：优先 Win32 LockFileEx（支持共享/独占与 LOCKFILE_FAIL_IMMEDIATELY 非阻塞），缺失句柄时回退 msvcrt.locking。
-    返回解锁所需的上下文对象（unlock_file 消费）；非阻塞冲突时抛出 BlockingIOError（OSError 子类）。"""
+    返回解锁所需的上下文对象（unlock_file 消费）；非阻塞冲突抛 BlockingIOError，限时等待超时关闭文件并抛 TimeoutError。"""
+    if timeout is not None and not nonblocking:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return lock_file(f, shared=shared, nonblocking=True)
+            except BlockingIOError:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    f.close()
+                    raise TimeoutError("等待文件锁 %s 超时（%g 秒）" % (f.name, timeout)) from None
+                time.sleep(min(0.05, left))
     if not is_windows():
         if _fcntl is None:
             raise OSError("当前环境不支持 fcntl.flock")

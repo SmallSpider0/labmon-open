@@ -131,8 +131,8 @@
 <a id="c26"></a>
 ### 26. 跨平台文件锁
 
-- **唯一实现（全量）**：`worker.osutil.lock_file` / `unlock_file` / `file_lock`（看板各状态锁与 worker `flock` 共用）
-- **口径**：**跨平台文件锁**：worker 的 `overrides.json`/`events.jsonl` 与看板各状态 `.lock` 统一经 `worker.osutil.lock_file` / `file_lock` 跨进程互斥（POSIX 走 `fcntl.flock`，Windows 走 Win32 `LockFileEx` 并回退 `msvcrt`）。
+- **唯一实现（全量）**：`worker.osutil.lock_file` / `unlock_file` / `file_lock`、`worker.common.flock`、`worker.queue.reg_lock`
+- **口径**：**跨平台文件锁**：worker 的 `overrides.json`/`events.jsonl` 与看板各状态 `.lock` 统一经 `worker.osutil.lock_file` / `file_lock` 跨进程互斥（POSIX 走 `fcntl.flock`，Windows 走 Win32 `LockFileEx` 并回退 `msvcrt`）。`reg_lock` 经 `flock` 将等待时限传给 `lock_file`。登记命令最多等 15 秒，超时关闭句柄并报锁路径，worker 开跑核验仍阻塞等锁。
 
 <a id="c27"></a>
 ### 27. 告警受众、规范告警键、wait 唤醒、静默阶梯升级与进度偏斜提醒

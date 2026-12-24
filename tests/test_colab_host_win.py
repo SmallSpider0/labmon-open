@@ -28,7 +28,7 @@ class WindowsHostTest(MediumTest):
         self.enterContext(mock.patch.object(win.dist, "installed", return_value=False))
         self.enterContext(mock.patch.object(host.DriveSetup, "probe", return_value={}))
         self.enterContext(mock.patch.object(host.CC, "probe_colab_cli_version", return_value=(None, None)))
-        self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.command))
+        self.enterContext(mock.patch.object(win.agent, "_run_child", side_effect=self.command))
         self.info = host.host_service_paths(self.pool)
         self.script = self.info["launcher"]
         self.task = None

@@ -353,6 +353,8 @@
 <a id="c198"></a>
 ### 198. 出站 HTTPS Agent 通道、两级哈希增量同步与防卡顿软上限
 
+- **子命令**：`labmon_agent._prefer_console_python` 为 Windows 子命令优先选同目录 `python.exe`，常驻 Agent 仍可用 `pythonw.exe`。`_run_child` 隔离标准输入，Windows 无窗执行，超时清理进程树，Unix 清理独立进程组。
+
 - **唯一实现（全量）**：`config.TRANSPORT_MODES` / `host_transport` / `is_agent` / `share_host`；增量哈希 `worker/pure.py` `sync_content_hash` / `probe_queue_hashes` / `probe_hashes` / `build_probe_delta` / `merge_probe_delta`；服务端 `agent.py`（`TOKEN_PREFIX`、`AGENT_STALE_S`、`ALLOWED_OPS`、`issue_token`、`revoke_token`、`token_info`、`auth`、`sync`、`sync_wakes`、`poll`、`ack`、`bundle`、`dispatch`、`fetch_overview`、`probe_for_project`、`project_init`、`override_one`、`clear_overrides`、`clear_stopped`、`reset_hist`、`stop_managed_worker`、`worker_run_out`、`start_guide`）；路由 `serve.AGENT`、`/api/agent/*`；客户端 `labmon/labmon_agent.py`（`LabmonAgent`）；防卡顿软上限 `worker/sched.py`（`mem_quota_gb`、`vram_quota_gb`）
 - **口径**：**出站 HTTPS Agent 通道、两级哈希增量同步与防卡顿软上限**：`transport = "agent"` 面向无入站 SSH 的固定机与个人机，复用全部上层调度与 UI。每机颁发绑定 `host_id` 的独立 `lma_...` 令牌（仅存 SHA-256，与用户令牌隔离），双端硬编码白名单 `ALLOWED_OPS` 禁任意 shell。`/api/agent/sync` 支持 gzip 限额解压与 `worker/pure.py` 两级零漂移增量同步（整份哈希跳过 + 清单级增量合并，失配自动回退全量）；可选主机软上限 `mem_quota_gb`/`vram_quota_gb` 防个人本机卡顿。详见[工作台文档](../workbench.md#连通内网与租期)。
 

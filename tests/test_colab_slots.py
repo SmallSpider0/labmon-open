@@ -2064,7 +2064,7 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         wh.mkdir(parents=True, exist_ok=True)
         (wh/"labmon_worker.py").touch()
         with patch.object(ag, "_worker_running", return_value=True), patch.object(
-                subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+                labmon_agent, "_run_child", return_value=subprocess.CompletedProcess([], 0)):
             slot = self.append_slot()
             self.start_request(slot)
             ack = ag.execute_op("pool_lease_start", dict(slot, sync_wait=True))
@@ -2889,7 +2889,7 @@ class AgentSlots(LargeTest):
         del self.ag._worker_running
         self.ag._read_status_local = lambda: dict(t=1, running=[])
         with patch.object(common, "alive", side_effect=subprocess.TimeoutExpired("查询", 1)), \
-                patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("查询", 1)):
+                patch.object(labmon_agent, "_run_child", side_effect=subprocess.TimeoutExpired("查询", 1)):
             self.assertIsNone(self.ag._worker_running())
             self.ag.execute_op("pool_lease_reset", dict(self.common, attempt_id="a", gen=2))
             self.assertIn("a", self.ag._active_slots)

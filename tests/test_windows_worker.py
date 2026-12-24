@@ -24,7 +24,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixtures as FX  # noqa: E402
-from sizes import MediumTest  # noqa: E402
+from sizes import MediumTest, SmallTest  # noqa: E402
 from labmon import worker as W  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 from labmon.worker import osutil as OS  # noqa: E402
@@ -380,6 +380,48 @@ class PathNormalizationTest(MediumTest):
             self.assertEqual(wk["common"]["datasets"], 8192)
             self.assertEqual(wk["common"]["tmp"], 2048)
             self.assertEqual(loc["proj-1"]["cache"], 2048)
+
+
+class RegistrationLockTest(SmallTest):
+    def test_registration_timeout_and_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "hosts" / "registry.lock"
+            with W.queue.reg_lock(home=td, timeout=1):
+                with self.assertRaises(TimeoutError) as caught:
+                    with W.queue.reg_lock(home=td, timeout=0):
+                        self.fail("冲突时不能无锁进入登记区")
+                self.assertIn(str(path), str(caught.exception))
+                self.assertIn("0 秒", str(caught.exception))
+                with path.open("ab") as other:
+                    with self.assertRaises(TimeoutError):
+                        OS.lock_file(other, timeout=0)
+                    self.assertTrue(other.closed)
+            with W.common.flock(str(path.with_suffix("")), required=True, timeout=1):
+                self.assertTrue(path.exists())
+
+    def test_windows_timed_lock_uses_immediate_flag(self):
+        kernel = _FakeKernel32()
+        kernel.lock_ok = False
+        kernel.last_error = OS.ERROR_LOCK_VIOLATION
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, LABMON_OS="windows"), \
+                mock.patch.object(OS, "_win_dll", return_value=kernel), \
+                mock.patch.object(OS, "_msvcrt", types.SimpleNamespace(get_osfhandle=lambda fd: 777)):
+            with self.assertRaises(TimeoutError):
+                with W.queue.reg_lock(home=td, timeout=0):
+                    self.fail("登记锁冲突")
+            flags = OS.LOCKFILE_EXCLUSIVE_LOCK | OS.LOCKFILE_FAIL_IMMEDIATELY
+            self.assertIn(("LockFileEx", 777, flags), kernel.calls)
+
+    def test_cli_reports_registration_timeout(self):
+        import io
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(W.common, "HOME", td), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            error = TimeoutError("等待 registry.lock 超时")
+            with mock.patch.object(OS, "lock_file", side_effect=error) as lock:
+                rc = W.cli.main(["rm", td, "jobs.txt", "--host", "demo"])
+            self.assertEqual(lock.call_args.kwargs["timeout"], 15.0)
+            self.assertEqual(rc, 2)
+            self.assertEqual(err.getvalue().strip(), str(error))
 
 
 class WindowsFileLockTest(MediumTest):

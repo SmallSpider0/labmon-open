@@ -35,7 +35,7 @@
 | 23 | 探活与 TX 公网/TLS 看门狗 | `serve.health`、`tools/tx/labmon-watch.py` | [→](concepts/core.md#c23) |
 | 24 | 服务端相对路径跳转回看板根 | `serve.root_rel`（`serve.login_url`） | [→](concepts/core.md#c24) |
 | 25 | PID 文件 | worker 的 `read_pid`、`read_current`、`drop_current` | [→](concepts/worker.md#c25) |
-| 26 | 跨平台文件锁 | `worker.osutil.lock_file` / `unlock_file` / `file_lock` | [→](concepts/core.md#c26) |
+| 26 | 跨平台文件锁 | `worker.osutil.lock_file` / `unlock_file` / `file_lock`、`worker.common.flock`、`worker.queue.reg_lock` | [→](concepts/core.md#c26) |
 | 27 | 告警受众、规范告警键、wait 唤醒 | `collect.alert` / `session_first`、`serve.Project.push_owner`、`failures.alert_key`、`waits.wait_check` | [→](concepts/core.md#c27) |
 | 28 | 问题报告、处置回执自动推进 | `records.report` / `triage_report`、`tools/issue_watch.py` | [→](concepts/core.md#c28) |
 | 29 | 事件记录、种类/主视图降噪 | `records.log_events` / `records`、`store.iter_records_merged` | [→](concepts/core.md#c29) |
@@ -207,7 +207,7 @@
 | 195 | 全站分段进度条与主机页实测/记账竖标分离 | `segBar` | [→](concepts/ui.md#c195) |
 | 196 | GPU 竖柱阵列（组内页）与全站唯一主机卡片 | `gpuTiles`、唯一主机卡 `hostCard` + `hostGpuBlock` | [→](concepts/ui.md#c196) |
 | 197 | worker 跨平台薄 OS 适配层 | `worker.pure.is_abs_path`、`norm_path`、`worker.osutil` | [→](concepts/worker.md#c197) |
-| 198 | 出站 HTTPS Agent 通道 | `config.TRANSPORT_MODES` / `host_transport` / `is_agent` / `share_host` | [→](concepts/worker.md#c198) |
+| 198 | 出站 HTTPS Agent 通道 | `config.TRANSPORT_MODES` / `host_transport` / `is_agent` / `share_host`、`labmon_agent._prefer_console_python` / `_run_child` | [→](concepts/worker.md#c198) |
 | 199 | HTTP 静态哈希缓存 | `collect.static_assets`、`collect.render_page` | [→](concepts/core.md#c199) |
 | 200 | 看板内嵌两层使用说明 | `overview_js/help.js`（`helpTip`） | [→](concepts/ui.md#c200) |
 | 201 | 前端版本指纹与长驻页面安全自动刷新 | `config.UI_VERSION_HEADER` | [→](concepts/ui.md#c201) |
