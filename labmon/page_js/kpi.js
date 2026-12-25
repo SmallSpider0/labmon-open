@@ -92,11 +92,35 @@ function kpiDoneCard(map) {
   const end = D.all_done_ts;
   const prepping = D.lanes.some(l => l.prep && l.unfinished && !l.paused);   // 临时主机还在准备（#576）：完成时刻未知
   const busy = D.lanes.filter(l => l.unfinished && l.eta_ts).sort((a, b) => b.eta_ts - a.eta_ts);
+  const noEta = D.lanes.filter(l => l.unfinished && !l.paused && !l.prep && !l.eta_ts);
+  const paused = D.lanes.filter(l => l.paused), holding = D.lanes.some(l => l.has_hold && l.unfinished);
+  const pausedUnfin = paused.filter(l => l.unfinished);
+  const noEtaJobs = sum(noEta.map(l => l.unfinished || 0));
+  const unfinishedJobs = sum(D.lanes.map(l => l.unfinished || 0));
+  const noEtaHzDays = noEta.map(l => horizonStuckDays(l.stuck, l.dep));
+  const hzNums = noEtaHzDays.filter(d => d !== null);
+  const allHorizon = noEta.length > 0 && hzNums.length === noEta.length;
+  const hzDays = allHorizon ? Math.min(...hzNums) : 7;
+  const showNoEtaState = !end && !prepping && !D.no_work_since;
+  const allPausedUnfin = showNoEtaState && !noEta.length && pausedUnfin.length > 0;
+  const stateInfo = showNoEtaState
+    ? (noEta.length
+      ? (allHorizon
+        ? {val: t("member.page_done_horizon_val", {days: hzDays}), sub: t("member.page_done_horizon_sub", {n: noEtaJobs, days: hzDays}), popSub: t("member.page_done_horizon_pop_sub", {n: noEtaJobs, days: hzDays}), note: t("member.page_done_horizon_note", {n: noEtaJobs, days: hzDays})}
+        : {val: t("member.page_done_no_eta_lbl"), sub: t("member.page_done_no_eta_sub", {n: noEtaJobs}), popSub: t("member.page_done_no_eta_pop_sub", {n: noEtaJobs}), note: t("member.page_done_no_eta_note", {n: noEtaJobs})})
+      : pausedUnfin.length
+        ? {val: t("member.page_done_all_paused_val"), sub: t("member.page_done_all_paused_sub", {n: unfinishedJobs, lanes: pausedUnfin.length}), popSub: t("member.page_done_all_paused_note", {n: unfinishedJobs}), note: t("member.page_done_all_paused_note", {n: unfinishedJobs})}
+        : null)
+    : null;
   const endHi = prepping || !end ? null
     : (etaHiValid(end, D.eta_hi) ?? busy.reduce((mx, l) => { const h = etaHiValid(end, laneEtaHi(l)); return h != null && (mx == null || h > mx) ? h : mx; }, null));
   const endParts = end ? etaRangeParts(end, endHi) : {base: "—", hi: ""};
   const endDur = end ? etaDurRangeText(end, endHi, NOW) : "";
-  let meter = "", sub = end ? esc(endDur) : prepping ? esc(t("member.page_done_prep")) : D.no_work_since ? `<span ${tip(noWorkTip(D.no_work_since))}>${esc(noWorkLabel())}</span>` : esc(t("member.page_done_none"));
+  const endBase = end ? endParts.base
+    : prepping ? "—"
+    : stateInfo ? (noEta.length ? t(allHorizon ? "member.page_done_horizon_val" : "member.page_done_no_eta_val", allHorizon ? {days: hzDays} : undefined) : t("member.page_done_all_paused_val"))
+    : "—";
+  let meter = "", sub = end ? esc(endDur) : prepping ? esc(t("member.page_done_prep")) : stateInfo ? esc(stateInfo.sub) : D.no_work_since ? `<span ${tip(noWorkTip(D.no_work_since))}>${esc(noWorkLabel())}</span>` : esc(t("member.page_done_none"));
   let mileNote = "", mileViz = "";
   if (next && end) {
     const f = (end - NOW) / (next.ts - NOW), late = f > 1;
@@ -107,10 +131,14 @@ function kpiDoneCard(map) {
     mileViz = `<div class="kpop-viz-hd"><span>${esc(t("member.page_done_mile_hd", {label: next.label, at: ts(next.ts)}))}</span><span style="color:${late ? "var(--bad)" : "var(--muted)"};font-weight:${late ? 600 : 400}">${esc(late ? t("member.page_done_mile_late_s", {dur: dur(end - next.ts)}) : t("member.page_done_mile_left_s", {dur: dur(next.ts - end)}))}</span></div>`
       + segBar([{w: Math.min(100, Math.max(0, f * 100)), bg: late ? "var(--bad)" : "var(--accent)"}], {cls: "meter", tip: mileNote});
   }
-  const paused = D.lanes.filter(l => l.paused), holding = D.lanes.some(l => l.has_hold && l.unfinished);
   const over = busy.filter(l => l.overrun);
   if (over.length) sub += ` · <span style="color:var(--warn)">${esc(t("member.page_done_over"))}</span>`;
-  if (paused.length) sub += ` · <span style="color:var(--warn)">${esc(t("member.page_done_paused_sub", {n: paused.length}))}</span>`;
+  if (end && noEta.length) {
+    sub += allHorizon
+      ? ` · ${esc(t("member.page_done_no_eta_more_hz", {n: noEta.length, days: hzDays}))}`
+      : ` · <span style="color:var(--warn)">${esc(t("member.page_done_no_eta_more", {n: noEta.length}))}</span>`;
+  }
+  if (paused.length && !allPausedUnfin) sub += ` · <span style="color:var(--warn)">${esc(t("member.page_done_paused_sub", {n: paused.length}))}</span>`;
   else if (holding) sub += ` · ${esc(t("member.page_done_has_hold"))}`;
   const holdNote = holding ? t("member.page_done_hold_note", {how: t(holdGuess(D.jobs) ? "member.page_done_hold_guess" : "member.page_done_hold_dep")}) : "";
   const rawProjReasons = prepping || (!end && !busy.length) ? []
@@ -118,12 +146,13 @@ function kpiDoneCard(map) {
       : (Array.isArray(busy[0]?.eta_reasons) ? busy[0].eta_reasons : []));
   const projReasons = rawProjReasons.map(r => ({r, text: etaReasonText(r)})).filter(x => x.text);
   const doneNotes = [
-    end ? t("member.page_done_note_eta", {eta: etaRangeText(end, endHi)}) + (endDur ? t("member.page_paren", {text: endDur}) : "") : prepping ? t("member.page_done_prep") : D.no_work_since ? noWorkTip(D.no_work_since) : t("member.page_done_note_none"),
+    end ? t("member.page_done_note_eta", {eta: etaRangeText(end, endHi)}) + (endDur ? t("member.page_paren", {text: endDur}) : "") : prepping ? t("member.page_done_prep") : stateInfo ? stateInfo.note : D.no_work_since ? noWorkTip(D.no_work_since) : t("member.page_done_note_none"),
     endParts.hi ? t("member.page_done_hi_note") : "",
     mileNote,
     busy.length ? t("member.page_done_busy_n", {n: busy.length}) + (busy.length > 1 ? t("member.page_done_busy_last", {lane: laneName(busy[0], D.hosts), eta: etaRangeText(busy[0].eta_ts, prepping ? null : laneEtaHi(busy[0]))}) : "") : "",
+    end && noEta.length ? t(allHorizon ? "member.page_done_no_eta_more_hz_note" : "member.page_done_no_eta_more_note", {n: noEta.length, jobs: noEtaJobs, days: hzDays}) : "",
     projReasons.length ? t("member.page_done_reasons_note", {list: projReasons.map(x => x.text).join(t("member.page_semi_sep"))}) : "",
-    paused.length ? t("member.page_done_paused_note", {n: paused.length}) : "",
+    paused.length && !allPausedUnfin ? t("member.page_done_paused_note", {n: paused.length}) : "",
     holdNote,
   ].filter(Boolean);
   const doneSections = [];
@@ -153,6 +182,19 @@ function kpiDoneCard(map) {
       });
     }).join(""), busy.length));
   }
+  if (noEta.length) {
+    doneSections.push(kpiSecHtml(t(allHorizon ? "member.page_done_no_eta_hz_h" : "member.page_done_no_eta_h", {days: hzDays}), noEta.map((l, i) => {
+      const isHz = noEtaHzDays[i] !== null;
+      const lvl = isHz ? "" : "warn";
+      return kpiItemHtml({
+        main: esc(laneName(l, D.hosts)),
+        val: esc(t("member.page_done_unfin_cnt", {n: l.unfinished})),
+        valCls: lvl,
+        sub: esc(l.stuck || l.waiting || laneState(l)),
+        level: lvl,
+      });
+    }).join(""), noEta.length));
+  }
   if (paused.length) {
     doneSections.push(kpiSecHtml(t("member.page_done_paused_h"), paused.map(l => kpiItemHtml({
       main: esc(laneName(l, D.hosts)),
@@ -168,12 +210,13 @@ function kpiDoneCard(map) {
       {label: t("member.page_done_rem_lbl"), val: esc(endDur || "—"), sub: busy.length ? t("member.page_done_busy_sub", {n: busy.length}) : ""},
     ]
     : [
-      {label: t("member.page_done_cur_lbl"), val: esc(prepping ? t("member.page_done_cur_prep") : D.no_work_since ? noWorkLabel() : t("member.page_done_title")),
-        sub: prepping ? t("member.page_done_prep") : D.no_work_since ? t("member.page_done_nowork_sub", {at: ts(D.no_work_since)}) : t("member.page_done_none")},
+      {label: t("member.page_done_cur_lbl"), val: esc(prepping ? t("member.page_done_cur_prep") : stateInfo ? stateInfo.val : D.no_work_since ? noWorkLabel() : t("member.page_done_title")),
+        sub: prepping ? t("member.page_done_prep") : stateInfo ? stateInfo.popSub : D.no_work_since ? t("member.page_done_nowork_sub", {at: ts(D.no_work_since)}) : t("member.page_done_none")},
       paused.length ? {label: t("member.page_done_paused_stat"), val: esc(t("member.page_cnt_lanes", {n: paused.length})), cls: "warn", valCls: "warn"} : null,
     ];
   const doneTags = [
     over.length ? {text: t("member.page_done_over_tag", {n: over.length}), cls: "b-warn"} : null,
+    noEta.length ? {text: t(allHorizon ? "member.page_done_no_eta_hz_tag" : "member.page_done_no_eta_tag", {n: noEta.length, days: hzDays}), cls: allHorizon ? "b-mute" : "b-warn"} : null,
     paused.length ? {text: t("member.page_done_paused_tag", {n: paused.length}), cls: "b-warn"} : null,
     holding ? {text: t("member.page_done_has_hold"), cls: "b-mute", tip: holdNote} : null,
     endParts.hi ? {text: t("member.page_done_cons", {hi: endParts.hi}), cls: "b-info"} : null,
@@ -189,7 +232,7 @@ function kpiDoneCard(map) {
     help: doneHelp,
     body: kpiOvHtml({stats: doneStats, tags: doneTags, viz: mileViz}) + doneSections.join(""),
   };
-  const endValHtml = endParts.hi ? `<span class="kpi-eta"><span>${esc(endParts.base)}</span><span class="kpi-hi"> ~ ${esc(endParts.hi)}</span></span>` : esc(endParts.base);
+  const endValHtml = end && endParts.hi ? `<span class="kpi-eta"><span>${esc(endParts.base)}</span><span class="kpi-hi"> ~ ${esc(endParts.hi)}</span></span>` : esc(endBase);
   return kpiCardHtml("done", esc(title), endValHtml, meter, sub, kpiTipText(doneNotes.join("\n")));
 }
 
