@@ -222,7 +222,7 @@ def _hi_ext_reg(sv, reg, now, cut=None, *, is_view=False):
                 else any(not c.get("ka") and c["uuid"] not in (set(sv.get("owner") or ()) | set(sv.get("unacct") or ()))
                          and max(0.0, c["total"] - c["other"] - c["keep"]) > 0 for c in sv.get("cards") or ())):
             return None
-    th = int(round(now + min(_C.FORECAST_S * 0.5, 2.0 * max(_C.EXT_DWELL_MIN_S, float(reg[0]) - now))))
+    th = int(round(now + min(2.0 * _C.EXT_DWELL_MAX_S, 2.0 * max(_C.EXT_DWELL_MIN_S, float(reg[0]) - now))))
     if cut and cut[0] is not None and th >= float(cut[0]):
         return [int(round(float(cut[0]))) + 60] + reg[1:] if reg[4] else None
     return [th] + reg[1:]

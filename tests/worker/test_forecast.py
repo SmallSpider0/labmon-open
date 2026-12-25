@@ -1551,7 +1551,7 @@ class PoolContentionForecastTest(UnitBase, MediumTest):
     def test_card_cap_releases_after_heavy_other_lane_exits(self):
         # 修复 1（旧代码必失败）：异车道重任务 b0（+10m 结束）令 GPU-a 记 card_cap=1，
         # 另一条并行车道 qa(par=4, par_lvl=0, 4 行×60m, 2G) 在 b0 在场期间不得加行，
-        # 一旦 b0 在 +10m 退出，qa 后续行逐分钟加到满并发（总完工 72m），绝不外推 7 天永久串行（240m）。
+        # 一旦 b0 在 +10m 退出，qa 后续行逐分钟加到满并发（总完工 72m），不会在整个视界内一直串行（240m）。
         now = 1_700_000_000.0
         snap1 = self._snap(now, [self._run_job("qb|b0", "qb", "b0", now - 600, now + 600)])
         qa = {"key": "qa", "kind": "queue", "project": "pa", "allowed": None, "par": 4, "par_lvl": 0,
@@ -1933,6 +1933,23 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase, SmallTest):
         return dict({"key": "r|" + name, "lane": "r", "name": name, "project": "pb", "t0": t0, "t1": t1,
                      "gpus": [gpu] if gpu else [], "vram": {gpu: vram_mb} if gpu else {}, "ram": ram, "cpu": cpu,
                      "excl": None, "tag": None, "hold": False, "ngpu": 1 if gpu else 0, "use": {}, "cards": 0.25}, **kw)
+
+    def test_default_forecast_horizon(self):
+        now = int(self.hosts.now())
+        for count, expected in ((14, {}), (32, {"q": "推演到 30 天后还没轮到"})):
+            with self.subTest(count=count):
+                q = dict(key="q", kind="queue", project="pa", allowed=None, since=now, par=1,
+                         jobs=[self._job(str(i), 24 * 60) for i in range(count)])
+                out, stuck = self.m.simulate(now, self._snap(now), [q], set())
+                self.assertEqual(stuck, expected)
+                # 第 30 天整仍可开跑，下一行才超出视界。
+                self.assertEqual([e["t1"] for e in out], [now + (i + 1) * 86400 for i in range(min(count, 31))])
+
+    def test_hi_ext_reg_caps_abnormal_dwell(self):
+        now = int(self.hosts.now())
+        reg = [now + 20 * 86400, [], 0, 0, 1]
+        hi = self.m.forecast._hi_ext_reg(self._snap(now), reg, now)
+        self.assertEqual(hi[0], now + 2 * self.m.common.EXT_DWELL_MAX_S)
 
     def test_ps_dynamic_speedup_slowdown_and_degenerate(self):
         now = 1_700_000_000.0
@@ -2432,7 +2449,7 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase, SmallTest):
         # 1) 真放行 place() 保持 100% 保守：大任务仍被 G0 外部占卡与低 CPU/RAM 拒放
         big = self._job("big", 30.0, vram=36.0, ram=20.0, cpus=4)
         self.assertIsNone(self.m.place(dict(big, key="q", project="pa", allowed=None), dict(snap, holds={}, gholds={}, cut=None, brief=False), now)[0])
-        # 2) 无回归时 7 天排不上；开启 ext_reg 后短期保留至 now+1800s，到达 t_reg=now+1800s 立即释放 G0/RAM/CPU 放行，G1(ka) 永不释放
+        # 2) 无回归时视界内排不上；开启 ext_reg 后短期保留至 now+1800s，到达 t_reg=now+1800s 立即释放 G0/RAM/CPU 放行，G1(ka) 永不释放
         q = {"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [big]}
         o_no, st_no = self.m.simulate(now, snap, [q], set())
         self.assertEqual((o_no, "q" in st_no), ([], True))

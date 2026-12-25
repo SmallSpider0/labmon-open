@@ -425,6 +425,13 @@ class BacklogSchedTest(UnitBase, SmallTest):
         out, stuck = self.m.backlog_sched(T, [dict({"project": "pa", "par": 1, "since": T, "run": [], "hosts": sorted(views)}, **L) for L in lists], views, **kw)
         return {e["name"]: (round((e["t0"] - T) / 60), e["t1"] and round((e["t1"] - T) / 60)) for e in out}, stuck
 
+    def test_cross_week_queue(self):
+        day = 24 * 60
+        jobs = [row(str(i), day) for i in range(14)]
+        got, stuck = self.sched([{"key": "q", "jobs": jobs}], {"a": view((0, 40))})
+        self.assertEqual(stuck, {})
+        self.assertEqual(got, {str(i): (i * day, (i + 1) * day) for i in range(14)})
+
     def test_earliest_free_host_takes_next_row(self):
         # 两台：a 的卡此刻空着，b 的 30 分钟后空出；一张 40G 的卡放一行 30G 的，par=3。最早空出的领下一行，到这一行跑完再空出来（列表调度）
         got, stuck = self.sched([{"key": "q", "par": 3, "jobs": [row("j%d" % i, 60, vram=30.0) for i in range(1, 6)]}],
@@ -1835,7 +1842,7 @@ class EtaP0HeteroAndFallbackTest(UnitBase, MediumTest):
         w1.running["q_unk"] = j_unk
         # 1) 真准入保守契约不变：run_end 仍返回 None
         self.assertIsNone(w1.run_end(j_unk, now))
-        # 2) 构造队列与排队任务，跑 forecast：下游排队任务在统计寿命 t0 + 40m（now + 30m）释放后正常排出，不再锁死 7 天
+        # 2) 构造队列与排队任务，跑 forecast：下游排队任务在统计寿命 t0 + 40m（now + 30m）释放后正常排出，不再锁死整个视界
         q = hs.queues({"q_unk": ["unk_run|true", "next_j|true   # vram=40 est_min=20"]}, project="pa")[0]
         Path(q["state"]).mkdir(parents=True, exist_ok=True)
         qk = q["key"]
@@ -2978,7 +2985,7 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
                 "unacct": {"G0"} if unacct else set(), "unacct_info": {"G0": {"busy": True}} if unacct else {}}
 
     def test_p2b_priv_unified_heap_fair_share_both_directions(self):
-        # 机制一：高 cuse 私有队列不再 7 天锁死低 cuse 共享队列；反之低 cuse 私有队列先于高 cuse 共享队列
+        # 机制一：高 cuse 私有队列不再长期锁死低 cuse 共享队列；反之低 cuse 私有队列先于高 cuse 共享队列
         now = T
         pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "ua", "pb": "ub"}, "pw": {}}
         p_jobs = [row(f"pa_{i}", 60, vram=30.0) for i in range(5)]
@@ -3681,7 +3688,7 @@ class EtaP2bPerfTest(UnitBase, MediumTest):
                "jobs": [row("down", 10.0, vram=20.0, deps=["pa/last"])]}]
         out, st = self.m.backlog_sched(now, sh, {"h0": v0})
         self.assertEqual((st, round((out[0]["t0"] - now) / 60, 1)), ({}, 6010.0))
-        # 防 OOM：超大折叠计数（10^8）按块惰性弹出并在 horizon=7 天自然停表，不分配巨型列表
+        # 防 OOM：超大折叠计数（10^8）按块惰性弹出并到视界末尾自然停表，不分配巨型列表
         pv_huge = [{"p": "pa", "s": now, "j": [[10**8, 1, 20.0, 2.0, 1.0, None, None, 60.0, 72.0, ""]]}]
         o_h, st_h = self.m.backlog_sched(now, [{"key": "q", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
                                                 "jobs": [row("s1", 30.0, vram=20.0)]}], {"h0": dict(view((0, 48)), nrun=0, priv=pv_huge)})

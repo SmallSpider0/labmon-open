@@ -329,7 +329,7 @@ NEAR_TOL = 0.25          # 按同卡并行数挑记录（near）：与 k 按比�
 
 
 
-FORECAST_S = 7 * 86400   # 推演（simulate）往后排多远
+FORECAST_S = 30 * 86400  # 为跨周长实验队列排出完整 ETA
 
 
 FORECAST_EVERY = 120     # 推演的输入没变时多久重算一次（在跑的超了预计，后面的跟着往后挪）
