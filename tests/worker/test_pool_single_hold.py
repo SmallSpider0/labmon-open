@@ -90,8 +90,8 @@ class PoolSingleHoldUnitTest(SmallTest):
         self.assertIsNone(self.m.host_ready_wait(s_mix, mk_req(2, 75.0, None), now))
         self.assertEqual(self.m.host_ready_wait(s_mix, mk_req(1, 10.0, "gpu"), now), (1, 1))
         self.assertEqual(self.m.host_ready_wait(s_mix, mk_req(1, 75.0, None), now), (1, 1))
-        j_25h = [now - 600, now + self.m.FORECAST_S + 3600, "known_25h", [0], [10240.0], 4.0, 2.0, 1, None, None, 0, 0, []]
-        self.assertIsNone(self.m.host_ready_wait(mk_snap([j_25h, j_unk], cut=None), x_host, now))
+        j_beyond = [now - 600, now + self.m.FORECAST_S + 3600, "known_beyond", [0], [10240.0], 4.0, 2.0, 1, None, None, 0, 0, []]
+        self.assertIsNone(self.m.host_ready_wait(mk_snap([j_beyond, j_unk], cut=None), x_host, now))
 
 
 @unittest.skipIf(sys.platform == "win32", "Windows 文件系统不允许共享目录名含冒号 pool:<id>")

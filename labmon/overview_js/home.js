@@ -2588,7 +2588,7 @@ const tkMore = (k, f, cols, what, link = "") => !f.hid ? "" : `<tr class="m-empt
 // 切到 7 天/全部或左拖超出 42h 时按需 etagFetch 拉取 api/overview/occ.json?days=7；
 // 右拖/缩放或切到 24 小时/7 天/全部超出 D.occ_plan_until 时按严格互斥视窗增量流式拉取未来推演并合并重绘（零条数上限）
 const isCpuOcc = x => !x.g || !x.g.length;
-const OCC_PLAN_STEPS_H = [36, 84, 168];
+const OCC_PLAN_STEPS_H = [36, 84, 168, 336, 720];
 const OCC_PLAN_OLD_S = 900;     // 常规每 2 分钟重推一次；超 15 分钟仅提示计划年龄，绝不推断为推演超时
 const TL_FAR_HORIZON_S = 12 * 3600; // 与后端首屏轻量视图一致：> now + 12h 的未来预测默认聚合展示（#1625）
 const TL_FAR_GAP_S = 3600;      // 远景连续忙段切分阈值（超过 1h 空窗分开聚合，保留真实空闲段）

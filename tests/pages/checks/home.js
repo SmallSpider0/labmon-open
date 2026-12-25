@@ -3201,6 +3201,18 @@ module.exports = function register(ctx) {
     has(dMulti, `剩 ${run(C, `dur(${8 * H})`)} · 另有待推演`, "poolDrainTs 与 poolDrainPrep 同时存在时须在副文案明示另有待推演");
   });
 
+  t("overview", "跨周拖动按需加载未来推演", () => {
+    const S = clone(OV);
+    S.occ_plan_until = NOW + 12 * H;
+    S.occ_plan_more = true;
+    S.occ_plan_end = NOW + 721 * H;
+    const C = accCtx(S, ADMIN_ME, "#/");
+    for (const [hours, step] of [[169, 336], [337, 720]]) {
+      const need = run(C, `occNeedPlanH({t0: D.generated + ${hours - 1} * 3600, t1: D.generated + ${hours} * 3600})`);
+      ok(need === step, `拖至 ${hours} 小时应按 ${step} 小时拉取，实际为 ${need}`);
+    }
+  });
+
   t("overview", "#1253 总览时间线未来视窗流式加载与等待表按需分页加载更多", async () => {
     const S = clone(OV);
     S.occ_days = 2;
