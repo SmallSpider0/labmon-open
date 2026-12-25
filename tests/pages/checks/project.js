@@ -2711,6 +2711,97 @@ function registerProjectBottleneck920(ctx) {
     ok(pshCard && !pshCard[0].includes(" ~ "), "暂停车道残留 eta_hi 不得污染回退聚合 endHi");
     ok(/\.kpi\s+\.v\s+\.kpi-eta\s*\{[^}]*flex-wrap:\s*wrap/.test(pgHtml), "项目页缺少 .kpi-eta 防破框换行样式");
   });
+  t("project", "#1780 all_done_ts 为空但仍有未完成任务时，KPI 卡片/悬停/弹窗不误报没有未完成的任务", () => {
+    const doneCardOf = html => (html.match(/<div class="kpi[^"]*" data-kpi="done"[\s\S]*?<\/div><\/div>/) || [""])[0];
+    // 1) 全超 7 天推演窗口
+    const Hz = clone(PJ);
+    Hz.all_done_ts = null;
+    Hz.no_work_since = null;
+    Hz.lanes = [{id: "L_hz", label: "超窗车道", host: "srv-a", queue: "jobs/hz.txt", alive: true, managed: true, total: 130, done: 6, failed: 0, unfinished: 124, eta_ts: null, stuck: "推演到 7 天后还没轮到"}];
+    const HZ = pjCtx(Hz, EVN), hhz = app(HZ), chz = doneCardOf(hhz);
+    clean(hhz, "全超 7 天 KPI");
+    has(chz, "超 7 天", "全超 7 天主值应显示超 7 天");
+    has(chz, "124 项未完成 · 超出 7 天推演窗口");
+    for (const s of ["没有未完成的任务", "当前没有未完成的任务"]) ok(!chz.includes(s) && !tips(chz).includes(s), `超 7 天不应出现「${s}」`);
+    run(HZ, 'openKpi("done")');
+    const modHz = el(HZ, "kpi-modal-bd").innerHTML;
+    clean(modHz, "全超 7 天弹窗");
+    has(modHz, "超 7 天"); has(modHz, "超出 7 天推演窗口"); has(modHz, "超窗车道"); has(modHz, "124 项未完成"); has(modHz, "推演到 7 天后还没轮到");
+    ok(!modHz.includes("没有未完成的任务") && !modHz.includes(">全部完成<"), "超 7 天弹窗不应显示全部完成或没有未完成的任务");
+    run(HZ, "closeKpi()");
+    // 2) 混合：超 7 天 + 依赖失败
+    const Mix = clone(Hz);
+    Mix.lanes.push({id: "L_dep", label: "依赖卡住", host: "srv-a", queue: "jobs/dep.txt", managed: true, total: 5, done: 1, failed: 0, unfinished: 4, eta_ts: null, stuck: "依赖失败：前置任务失败"});
+    const MX = pjCtx(Mix, EVN), hmx = app(MX), cmx = doneCardOf(hmx);
+    clean(hmx, "混合无 ETA KPI");
+    has(cmx, "待定"); has(cmx, "128 项未完成 · 暂无法推演");
+    ok(!cmx.includes("没有未完成的任务") && !tips(cmx).includes("没有未完成的任务"), "混合无 ETA 不应误报无任务");
+    run(MX, 'openKpi("done")');
+    const modMx = el(MX, "kpi-modal-bd").innerHTML;
+    clean(modMx, "混合无 ETA 弹窗");
+    has(modMx, "暂无法推演"); has(modMx, "暂无法推演的车道"); has(modMx, "超窗车道"); has(modMx, "依赖卡住"); has(modMx, "依赖失败：前置任务失败");
+    has(modMx, 'kpop-item warn', "依赖失败车道应标 warn");
+    ok(!modMx.includes("没有未完成的任务") && !modMx.includes(">全部完成<"), "混合无 ETA 弹窗不应显示全部完成或无任务");
+    run(MX, "closeKpi()");
+    // 3) 全暂停车道
+    const Pz = clone(PJ);
+    Pz.all_done_ts = null;
+    Pz.no_work_since = null;
+    Pz.lanes = [{id: "L_pz", label: "暂停车道", host: "srv-a", queue: "jobs/pz.txt", managed: true, paused: "手动暂停", total: 5, done: 2, failed: 0, unfinished: 3, eta_ts: null}];
+    const PZ = pjCtx(Pz, EVN), hpz = app(PZ), cpz = doneCardOf(hpz);
+    clean(hpz, "全暂停 KPI");
+    has(cpz, "已暂停"); has(cpz, "3 项未完成 · 1 条车道暂停");
+    ok(!cpz.includes("没有未完成的任务") && !cpz.includes("未计入"), "全暂停不应误报无任务或重复拼暂停提示");
+    ok(!tips(cpz).includes("没有未完成的任务"), "全暂停悬停不应误报无任务");
+    run(PZ, 'openKpi("done")');
+    const modPz = el(PZ, "kpi-modal-bd").innerHTML;
+    clean(modPz, "全暂停弹窗");
+    has(modPz, "已暂停"); has(modPz, "3 项未完成，所在车道均已暂停");
+    ok(!modPz.includes("没有未完成的任务") && !modPz.includes(">全部完成<"), "全暂停弹窗不应显示全部完成或无任务");
+    run(PZ, "closeKpi()");
+    // 4) 部分有 ETA + 另有 noEta 车道（保留 end 同时提示并在弹窗列出；PJ 自带 lc 这 1 条超窗 noEta 车道）
+    const Part = clone(PJ);
+    Part.lanes.push({id: "L_noeta", label: "无推演车道", host: "srv-a", queue: "jobs/n.txt", managed: true, total: 4, done: 0, failed: 0, unfinished: 4, eta_ts: null, stuck: "依赖失败：缺前置"});
+    const PT = pjCtx(Part, EVN), hpt = app(PT), cpt = doneCardOf(hpt);
+    clean(hpt, "部分有 ETA KPI");
+    has(cpt, run(PT, `ts(${Part.all_done_ts})`), "有 ETA 时应保留预计完成时刻");
+    has(cpt, "另有 2 条暂无法推演");
+    has(tips(cpt), "另有 2 条车道（5 项未完成）暂无法推演，未计入预计时刻");
+    run(PT, 'openKpi("done")');
+    const modPt = el(PT, "kpi-modal-bd").innerHTML;
+    has(modPt, "无推演车道"); has(modPt, "2 条无预计时刻"); has(modPt, "依赖失败：缺前置");
+    run(PT, "closeKpi()");
+    const PartHz = clone(PJ);
+    PartHz.lanes.push({id: "L_hz2", label: "超窗补充", host: "srv-a", queue: "jobs/h2.txt", managed: true, total: 4, done: 0, failed: 0, unfinished: 4, eta_ts: null, stuck: "推演到 7 天后还没轮到"});
+    const PHZ = pjCtx(PartHz, EVN), hphz = app(PHZ), cphz = doneCardOf(hphz);
+    has(cphz, "另有 2 条超 7 天");
+    has(tips(cphz), "另有 2 条车道（5 项未完成）超 7 天推演窗口，未计入预计时刻");
+    // 5) 真无未完成任务仍保持原有文案且不展示主要影响因素
+    const TrulyIdle = clone(PJ);
+    TrulyIdle.all_done_ts = null;
+    TrulyIdle.no_work_since = null;
+    TrulyIdle.lanes.forEach(l => { l.unfinished = 0; l.eta_ts = null; l.paused = null; });
+    TrulyIdle.eta_reasons = [{k: "ext_busy", n: 2}];
+    const TI = pjCtx(TrulyIdle, EVN), hti = app(TI), cti = doneCardOf(hti);
+    has(cti, "没有未完成的任务");
+    ok(!tips(cti).includes("主要影响因素"), "真无任务不应展示主要影响因素");
+    run(TI, 'openKpi("done")');
+    const modTi = el(TI, "kpi-modal-bd").innerHTML;
+    has(modTi, "没有未完成的任务"); ok(!modTi.includes("主要影响因素"), "真无任务弹窗不应展示主要影响因素");
+    run(TI, "closeKpi()");
+    // 6) 动态推演视界天数（30 天）不写死 7 天
+    const Hz30 = clone(Hz);
+    Hz30.lanes[0].stuck = "推演到 30 天后还没轮到";
+    const H30 = pjCtx(Hz30, EVN), h30 = app(H30), c30 = doneCardOf(h30);
+    has(c30, "超 30 天"); has(c30, "124 项未完成 · 超出 30 天推演窗口");
+    ok(!c30.includes("超 7 天"), "30 天视界不应硬编码 7 天");
+    run(H30, 'openKpi("done")');
+    has(el(H30, "kpi-modal-bd").innerHTML, "超出 30 天推演窗口");
+    run(H30, "closeKpi()");
+    // 英文动态天数
+    run(H30, 'ME.lang = "en"; ME.resolved_lang = "en"; rerender();');
+    has(doneCardOf(app(H30)), "&gt; 30d");
+  });
 }
 
 function registerProjectPlanCols(ctx) {

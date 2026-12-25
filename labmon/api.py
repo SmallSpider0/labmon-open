@@ -1741,6 +1741,13 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *,
         head += f"；预计全部跑完 {fmt_time(snap['all_done_ts'])}"
     elif any(ln.get("prep") and ln.get("unfinished") and not ln.get("paused") for ln in snap.get("lanes") or []):
         head += "；临时主机还在准备，全部跑完时刻暂不推演"   # #576：准备期完成时刻未知
+    elif not snap.get("no_work_since"):
+        unfin_lanes = [ln for ln in (snap.get("lanes") or []) if ln.get("unfinished")]
+        if unfin_lanes:
+            if all(ln.get("paused") for ln in unfin_lanes):
+                head += "；未完成车道均已暂停"
+            else:
+                head += "；尚有未完成任务，暂无法推演全部完成时刻"
     if snap.get("no_work_since"):
         head += f"；暂时没实验（{fmt_time(snap['no_work_since'])} 起）"
     o.p(head)

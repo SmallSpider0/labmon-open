@@ -644,6 +644,30 @@ class ReadsTest(MediumTest):
                 self.assertIn("pool:g，在 h2 运行", run_line)
                 self.assertIn("CPU 4.5 核", run_line)
 
+    def test_status_all_done_missing_with_unfinished_lanes(self):
+        """#1780：all_done_ts 为空且非准备/非跑空时，按未完成车道状态输出 CLI 头部提示。"""
+        self._offline_reads()
+        self.glob()
+        cases = (
+            ([{"id": "L1", "label": "车道 1", "host": "h1", "queue": "jobs/a.txt", "managed": True, "total": 5, "done": 1, "failed": 0, "unfinished": 4, "eta_ts": None, "stuck": "推演到 7 天后还没轮到"}],
+             "；尚有未完成任务，暂无法推演全部完成时刻", None),
+            ([{"id": "L1", "label": "车道 1", "host": "h1", "queue": "jobs/a.txt", "managed": True, "paused": "手动暂停", "total": 5, "done": 2, "failed": 0, "unfinished": 3, "eta_ts": None}],
+             "；未完成车道均已暂停", None),
+            ([{"id": "L1", "label": "车道 1", "host": "h1", "queue": "jobs/a.txt", "managed": True, "prep": True, "total": 2, "done": 0, "failed": 0, "unfinished": 2, "eta_ts": None}],
+             "；临时主机还在准备，全部跑完时刻暂不推演", None),
+            ([{"id": "L1", "label": "车道 1", "host": "h1", "queue": "jobs/a.txt", "managed": True, "total": 2, "done": 2, "failed": 0, "unfinished": 0, "eta_ts": None}],
+             None, ("尚有未完成任务", "未完成车道均已暂停", "临时主机还在准备")),
+        )
+        for lanes, expected, forbidden in cases:
+            self.snap(all_done_ts=None, no_work_since=None, lanes=lanes, jobs=[])
+            rc, out, err = run(["status", "p1"])
+            self.assertEqual(rc, 0, err)
+            head = out.splitlines()[0]
+            if expected:
+                self.assertIn(expected, head)
+            for s in forbidden or ():
+                self.assertNotIn(s, head)
+
 
 if __name__ == "__main__":
     unittest.main()
