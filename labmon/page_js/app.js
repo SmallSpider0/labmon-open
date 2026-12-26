@@ -119,8 +119,9 @@ function resetPageProjectState(nextId = "") {
   resetResState(nextId);
   resetJobsNetState(nextId);
   resetTlFullHist(nextId);
+  tlResetCache(PG_TL_CACHE);
   PG_DATA_CACHE = null;
-  PG_VP_CACHE = {key: "", rows: new Map()};
+  PG_VP_CACHE = PG_TL_CACHE.vp;
   EV_SOLO_CACHE = null;
   PG_DATA_VER += 1;
   PG_DATA_STRUCT_KEY = "";

@@ -583,7 +583,7 @@ module.exports = function register(ctx) {
     run(P2, "drawTimeline()"); const m = p.n(); run(P2, "drawTimeline(); drawTimeline()");
     ok(p.n() === m, `项目页图没变却重写了 ${p.n() - m} 次`);
   });
-  t("timeline", "时间线：拖动中每帧按当前窗口画（左右多画一个窗口宽），松手后照看的窗口整张画一次（#650）", () => {
+  t("timeline", "时间线：拖动中每帧按当前窗口画（左右各多画半个窗口宽），松手后照看的窗口整张画一次（#650/#1744）", () => {
     const C = ovCtx(clone(OV), RR, "#/");
     const c = tlCount(C);
     run(C, "render(true); flush()");
@@ -593,7 +593,7 @@ module.exports = function register(ctx) {
       c.L.pointermove[0]({clientX: 600 - 20 * i, pointerId: 1, target: tgt}); run(C, "flush()");
       const g = run(C, "[TL.g.t0, TL.g.t1, tlRange().t0, tlRange().t1, TL.pb.k]");
       ok(Math.abs(g[0] - g[2]) < 1 && Math.abs(g[1] - g[3]) < 1, `第 ${i} 帧画的窗口没跟上：${JSON.stringify(g)}`);
-      ok(g[4] === 1, `拖着平移时应左右各多画一个窗口宽：k=${g[4]}`);
+      ok(g[4] === 0.5, `拖着平移时应左右各多画半个窗口宽：k=${g[4]}`);
     }
     ok(c.n() >= n0 + 10, `拖动 10 帧应每帧都画：写了 ${c.n() - n0} 次`);
     const html = el(C, "tlbox").innerHTML;
@@ -745,12 +745,12 @@ module.exports = function register(ctx) {
     c.L.pointerdown[0](er);
     ok(er.prevented === false, "右键 pointerdown 不应拦默认行为");
   });
-  t("timeline", "#905 总览时间线拖动过画缓冲（B.k=1）照常多画缓冲区内容但不污染图例 seen", () => {
+  t("timeline", "#905 总览时间线拖动过画缓冲（B.k=0.5）照常多画缓冲区内容但不污染图例 seen", () => {
     const D0 = clone(OV);
-    D0.hosts[0].lease_end = NOW + 4 * H;
+    D0.hosts[0].lease_end = NOW + 3.5 * H;
     D0.occ = {
       "srv-a": [
-        {p: "proj-a", n: "buf_failed_job", lane: "车道 1", t0: NOW - 5 * H, t1: NOW - 4 * H, g: [0], st: "failed"},
+        {p: "proj-a", n: "buf_failed_job", lane: "车道 1", t0: NOW - 3.5 * H, t1: NOW - 2.5 * H, g: [0], st: "failed"},
         {p: "proj-a", n: "vis_run_job", lane: "车道 1", t0: NOW - H, t1: NOW + H, g: [0], st: "run"},
       ],
       "srv-b": [],
@@ -761,9 +761,9 @@ module.exports = function register(ctx) {
     const key0 = el(C, "tlkey").innerHTML;
     has(key0, "在跑", "静止帧图例应含当前可视窗口内的在跑条");
     ok(!key0.includes(">失败<") && !key0.includes("到期截止"), `静止帧图例不应含窗口外条目：${key0}`);
-    // 开启拖动过画缓冲（B.k = 1，缓冲区间 [NOW - 6H, NOW + 6H] 覆盖 buf_failed_job 与 lease_end）
+    // 开启拖动过画缓冲（B.k = 0.5，缓冲区间 [NOW - 4H, NOW + 4H] 覆盖 buf_failed_job 与 lease_end）
     run(C, "TL.d = {x: 0, r: tlRange(), moved: true}; tlLock(); drawTimeline()");
-    ok(run(C, "TL.pb.k") === 1, "拖动平移应启用过画缓冲");
+    ok(run(C, "TL.pb.k") === 0.5, "拖动平移应启用过画缓冲 B.k=0.5");
     const svg1 = el(C, "tlbox").innerHTML, key1 = el(C, "tlkey").innerHTML;
     has(svg1, "buf_failed_job", "过画缓冲仍应绘制缓冲区内的任务条以支持平滑平移");
     has(svg1, "tl-expiry", "过画缓冲仍应绘制缓冲区内的到期线");
@@ -1351,5 +1351,243 @@ module.exports = function register(ctx) {
     has(etl, "当前窗口暂无记录，可拖动查看其他时段");
     const hm = etl.match(/<svg[^>]*height="([\d.]+)"/);
     ok(hm && Number(hm[1]) === 68, `总览空行画布应与单行高度对齐（14+36+18=68）：height=${hm && hm[1]}`);
+  });
+  t("timeline", "#1744 区间二分索引与两层缓存下沉 common.js，timeline_model.js 无重复定义且 tlSpan 大数组不栈溢出", () => {
+    const fs = require("fs"), path = require("path");
+    const root = path.resolve(__dirname, "../../..");
+    const commonSrc = fs.readFileSync(path.join(root, "labmon/common.js"), "utf8");
+    const tmSrc = fs.readFileSync(path.join(root, "labmon/page_js/timeline_model.js"), "utf8");
+    for (const sym of ["IV_SHORT_SPAN", "lbNum", "ubNum", "buildIvIndex", "queryIvIndex", "createTlCache", "tlVpKey", "tlEnsureDataCache", "tlEnsureVpCache", "tlResetVpCache", "tlResetCache"]) {
+      ok(new RegExp(`\\b(?:const|function)\\s+${sym}\\b`).test(commonSrc), `common.js 缺少下沉符号 ${sym}`);
+      ok(!new RegExp(`\\b(?:const|function)\\s+${sym}\\b`).test(tmSrc), `timeline_model.js 不得保留重复定义 ${sym}`);
+    }
+    const C = ovCtx(clone(OV), RR, "#/");
+    const res = run(C, `(() => {
+      const items = [
+        {id: "s1", t0: 100, t1: 200},
+        {id: "zero", t0: 250, t1: 250},
+        {id: "s2", t0: 300, t1: 500},
+        {id: "long", t0: 0, t1: 50000},
+        {id: "bad", t0: 400, t1: 300},
+      ];
+      const idxDefault = buildIvIndex(items);
+      const idxKeepZero = buildIvIndex(items, IV_SHORT_SPAN, {keepZero: true});
+      const qDef = queryIvIndex(idxDefault, 210, 290).map(x => x.id).sort().join(",");
+      const qZero = queryIvIndex(idxKeepZero, 210, 290).map(x => x.id).sort().join(",");
+      const qEdge = queryIvIndex(idxKeepZero, 250, 290).map(x => x.id).sort().join(",");
+      const idxFn = buildIvIndex([{a: 10, b: 20, k: "ok"}, {a: null, b: 30, k: "skip"}], IV_SHORT_SPAN, {rangeFn: x => ({t0: x.a, t1: x.b})});
+      const qFn = queryIvIndex(idxFn, 12, 18).map(x => x.k).join(",");
+      const bigN = 200000;
+      const bigS = new Array(bigN), bigE = new Array(bigN);
+      for (let i = 0; i < bigN; i++) { bigS[i] = 1000000 - i; bigE[i] = 2000000 + i; }
+      bigS[5] = NaN; bigE[7] = Infinity;
+      const span = tlSpan(bigS, bigE);
+      const tc = createTlCache();
+      let builds = 0;
+      const d1 = tlEnsureDataCache(tc, cur => cur.v === 1, rev => { builds++; return {v: 1, rev}; });
+      const d2 = tlEnsureDataCache(tc, cur => cur.v === 1, rev => { builds++; return {v: 1, rev}; });
+      const vp1 = tlEnsureVpCache(tc, d1.rev, {t0: 0, t1: 100, vt0: 0, vt1: 100, L: 80, PW: 600});
+      const vp2 = tlEnsureVpCache(tc, d2.rev, {t0: 0, t1: 100, vt0: 0, vt1: 100, L: 80, PW: 600});
+      const d3 = tlEnsureDataCache(tc, cur => cur.v === 2, rev => { builds++; return {v: 2, rev}; });
+      return {
+        qDef, qZero, qEdge, qFn, span, ov: TL_OV,
+        builds, sameData: d1 === d2, sameVp: vp1 === vp2, dataHits: tc.dataHits, vpHits: tc.vpHits,
+        vpCleared: tc.vp.key === "", revBump: d3.rev === d1.rev + 1,
+      };
+    })()`);
+    ok(res.qDef === "long" && res.qZero === "long,zero" && res.qEdge === "long" && res.qFn === "ok", `区间索引结果异常：${JSON.stringify(res)}`);
+    ok(res.span[0] === 1000000 - 199999 && res.span[1] === 2000000 + 199999, `tlSpan 大数组边界错误：${JSON.stringify(res.span)}`);
+    ok(res.ov === 0.5, `TL_OV 应已压缩至 0.5（2× 总画幅）：${res.ov}`);
+    ok(res.builds === 2 && res.sameData && res.sameVp && res.dataHits === 1 && res.vpHits === 1 && res.vpCleared && res.revBump,
+      `通用两层缓存状态异常：${JSON.stringify(res)}`);
+  });
+  t("timeline", "#1744 总览大规模数据（32 行 / 3200+ 块）点「全部」并大跨度平移：虚拟滚动+LOD控DOM+缓存短路+无焦点零扫描+放大还原与离线可读", () => {
+    const base = clone(OV);
+    const now = base.generated;
+    const hosts = Array.from({length: 8}, (_, hi) => ({
+      ...base.hosts[0],
+      id: `srv-big-${hi}`,
+      label: `合成大机 ${hi}`,
+      online: true,
+      status: {...base.hosts[0].status, info: {...base.hosts[0].status.info, gpus: [0, 1, 2, 3].map(i => ({i, used: 1000, total: 24576, util: 50}))}},
+    }));
+    const occ = {};
+    const totalSpanDays = 20;
+    for (let hi = 0; hi < hosts.length; hi++) {
+      const list = [];
+      for (let gi = 0; gi < 4; gi++) {
+        // 每卡 90 个近/历史细碎块 + 20 个远景（> +12h）未来预测块 => 32 卡共 3520 块
+        for (let k = 0; k < 90; k++) {
+          const t0 = now - totalSpanDays * 86400 + k * Math.floor((totalSpanDays * 86400 - 3600) / 90);
+          list.push({p: k % 2 ? "proj-a" : "proj-b", n: `hist_${hi}_${gi}_${k}`, lane: `l${gi}`, t0, t1: t0 + 900, g: [gi], st: "done"});
+        }
+        // 在 now 附近放 1 条足够宽的清晰明细条（用于验证放大后还原与交互；首卡另放 proj-b 条以同时验证 tl-hit 与 tl-dim）
+        list.push({p: "proj-a", n: `focus_${hi}_${gi}`, lane: `l${gi}`, t0: now - 1800, t1: now + 1800, g: [gi], st: "run"});
+        if (hi === 0 && gi === 0) {
+          list.push({p: "proj-b", n: `focus_b_${hi}_${gi}`, lane: `l${gi}_b`, t0: now - 1200, t1: now + 1200, g: [gi], st: "run"});
+        }
+        for (let k = 0; k < 20; k++) {
+          const t0 = now + 14 * 3600 + k * 2400;
+          list.push({p: k % 3 ? "proj-b" : "proj-a", n: `far_${hi}_${gi}_${k}`, lane: `l${gi}`, t0, t1: t0 + 1800, g: [gi], st: "plan"});
+        }
+      }
+      occ[hosts[hi].id] = list;
+    }
+    const bigSnap = {...base, hosts, occ, occ_days: 7, occ_plan_more: false, projects: base.projects.slice(0, 2)};
+    const C = mkCtx(ovSrc, bigSnap, {hash: "#/", filename: "overview.js"});
+    // 禁用自动隐藏空闲卡以真实压测 32 行同时展示；并模拟带 DOM 查询桩以验证带外回收与零扫描
+    run(C, `ST.set("tlIdle", false);`);
+    page(C, "#/");
+    const perf = run(C, `(() => {
+      const box = document.getElementById("tlbox"), lg = document.getElementById("tllegend");
+      let occQueries = 0, lgQueries = 0, farCalls = 0, sameEqCalls = 0;
+      const origLgQ = lg.querySelectorAll.bind(lg);
+      lg.querySelectorAll = sel => { if (sel === "[data-tlf]") lgQueries++; return origLgQ(sel); };
+      const origFar = buildFarHorizonRow;
+      buildFarHorizonRow = (...a) => { farCalls++; return origFar(...a); };
+      const origSame = occSameRawRow;
+      occSameRawRow = (...a) => { sameEqCalls++; return origSame(...a); };
+      const mkPart = k => { let v = ""; return {dataset: {tp: k}, setAttribute() {}, removeAttribute() {}, get innerHTML() { return v; }, set innerHTML(x) { v = x; }}; };
+      const fakeParts = new Map();
+      box.querySelector = q => q === "svg" ? {setAttribute() {}} : null;
+      box.querySelectorAll = sel => {
+        if (sel === ".tl-occ") { occQueries++; return []; }
+        if (sel === "[data-tp]") {
+          const arr = [];
+          for (const m of box.innerHTML.matchAll(/data-tp="([^"]+)"/g)) {
+            const k = m[1];
+            if (!fakeParts.has(k)) fakeParts.set(k, mkPart(k));
+            arr.push(fakeParts.get(k));
+          }
+          return arr;
+        }
+        return [];
+      };
+      // 清空远景缓存以观测 all 视图首建 farCalls === 32
+      for (const e of TIMELINE_STORE.rowCache.values()) { e.farKey = ""; e.farView = null; }
+      TL.cfg.set("tl", "all"); TL.v = null;
+      innerHeight = 200;
+      box.getBoundingClientRect = () => ({left: 0, top: 0, width: 900, height: 400});
+      box._tle = null; box._tlh = null;
+      drawTimeline();
+      const rowEntries = [...box._tlp.entries()].filter(([k]) => /^r\\d+$/.test(k));
+      const allPartsHtml = rowEntries.map(([, v]) => v || "").join("");
+      const firstMore = (allPartsHtml.match(/class="tl-more"/g) || []).length;
+      const firstOcc = (allPartsHtml.match(/class="tl-occ\\b/g) || []).length;
+      const firstEmptyRows = rowEntries.filter(([, v]) => !v).length;
+      const firstNonEmptyRows = rowEntries.filter(([, v]) => !!v).length;
+      const far1 = farCalls, same1 = sameEqCalls, occQ1 = occQueries, lgQ1 = lgQueries;
+      const topFilled = rowEntries.filter(([, v]) => !!v).map(([k]) => k);
+      // 大跨度平移多次（同数据版本、无激活焦点态）
+      const rng = tlRange();
+      occQueries = 0; lgQueries = 0; farCalls = 0; sameEqCalls = 0;
+      for (let i = 1; i <= 5; i++) {
+        TL.v = {a: rng.t0 - D.generated - i * 3600, b: rng.t1 - D.generated - i * 3600};
+        drawTimeline();
+      }
+      const panStats = {farCalls, sameEqCalls, occQueries, lgQueries};
+      // 纵向滚到中段（模拟 top = -300）：新带补画且顶部旧带回收为空串
+      box.getBoundingClientRect = () => ({left: 0, top: -300, width: 900, height: 400});
+      drawTimeline();
+      const midTopRecycled = topFilled.filter(k => !box._tlp.get(k)).length;
+      const midFilled = [...box._tlp.entries()].filter(([k, v]) => /^r\\d+$/.test(k) && v).length;
+      // 放大回近景窗口（回到顶部）后独立明细条完整还原，且悬停 tooltip 保留
+      box.getBoundingClientRect = () => ({left: 0, top: 0, width: 900, height: 400});
+      TL.v = {a: -3600, b: 3600};
+      drawTimeline();
+      const zoomParts = [...box._tlp.entries()].filter(([k, v]) => /^r\\d+$/.test(k) && v).map(([, v]) => v).join("");
+      const zoomHasDetail = zoomParts.includes("focus_0_0");
+      // 点击图例聚焦高亮正常（仅在聚焦态时扫描 .tl-occ；同一行同时含 tl-hit 与 tl-dim）
+      tlToggleFocus("proj-a");
+      const focusedOccQ = occQueries;
+      const focusPart = box._tlp.get("r0") || "";
+      return {
+        firstMore, firstOcc, firstEmptyRows, firstNonEmptyRows,
+        far1, same1, occQ1, lgQ1, panStats,
+        topFilledN: topFilled.length, midTopRecycled, midFilled,
+        zoomHasDetail, focusedOccQ,
+        hasHit: focusPart.includes("tl-hit"),
+        hasDim: focusPart.includes("tl-dim"),
+        hasTip: zoomParts.includes("data-tip="),
+      };
+    })()`);
+    ok(perf.firstEmptyRows > 0 && perf.firstNonEmptyRows > 0 && perf.firstNonEmptyRows < 32,
+      `纵向虚拟滚动应裁剪带外行：${JSON.stringify(perf)}`);
+    ok(perf.firstMore > 0 && perf.firstOcc < 400,
+      `all 视图下 LOD 聚合应显著压低可见 .tl-occ 节点数（原始 3520 块）：${JSON.stringify(perf)}`);
+    ok(perf.far1 === 32 && perf.panStats.farCalls === 0,
+      `buildFarHorizonRow 应在同数据版本平移时 100% 命中缓存：${JSON.stringify(perf)}`);
+    ok(perf.panStats.sameEqCalls === 0,
+      `occSameRawRow 应在同引用平移时 0 次调用：${JSON.stringify(perf)}`);
+    ok(perf.occQ1 === 0 && perf.lgQ1 === 0 && perf.panStats.occQueries === 0 && perf.panStats.lgQueries === 0,
+      `无激活焦点态时 tlApplyFocus({fromDraw:true}) 须零 DOM 扫描：${JSON.stringify(perf)}`);
+    ok(perf.midTopRecycled > 0 && perf.midFilled > 0,
+      `纵向滚到中段后应补画新带并回收顶部旧带 DOM：${JSON.stringify(perf)}`);
+    ok(perf.zoomHasDetail && perf.hasTip,
+      `放大回近景后应完整还原独立明细条与悬停 tooltip：${JSON.stringify(perf)}`);
+    ok(perf.focusedOccQ > 0 && perf.hasHit && perf.hasDim,
+      `聚焦图例后应正常高亮目标条并淡化非目标条：${JSON.stringify(perf)}`);
+    // 离线 file: 单文件模式零退化校验
+    const OFF = mkCtx(ovSrc, bigSnap, {filename: "overview.js", protocol: "file:"});
+    page(OFF, "#/");
+    run(OFF, `TL.cfg.set("tl", "all"); TL.v = null; drawTimeline();`);
+    const offHtml = el(OFF, "tlbox").innerHTML;
+    clean(offHtml, "离线大规模总览时间线");
+    has(offHtml, 'class="tl-more"', "离线单文件模式同样应启用 LOD 摘要聚合");
+  });
+  t("timeline", "#1744 LOD 路径保留溢出轨道碰撞聚合（重叠宽条合并为簇），且 occCollectSeen 为唯一实现", () => {
+    const C = mkCtx(ovSrc, OV, {hash: "#/", filename: "overview.js"});
+    const res = run(C, `(() => {
+      const c = {t0: 0, t1: 1000, L: 0, PW: 1000, X: t => t, cl: t => Math.max(0, Math.min(1000, t)), win: (a, b) => b > 0 && a < 1000, vwin: (a, b) => b > 0 && a < 1000};
+      const tasks = [];
+      // 制造前 5 道占位（k=0..4），使溢出轨道 k>=5 且 totalN=8 > cap=6（over=true）
+      for (let k = 0; k < 5; k++) tasks.push({p: "proj-a", n: "base_" + k, t0: 0, t1: 900, st: "done", k});
+      // 溢出轨道含两个重叠宽条 [10,200] 与 [20,180]
+      tasks.push({p: "proj-a", n: "wide_a", t0: 10, t1: 200, st: "run", k: 5});
+      tasks.push({p: "proj-b", n: "wide_b", t0: 20, t1: 180, st: "run", k: 6});
+      // 另加 30 个细碎条（宽 2px < TL_LOD_TINY_PX），分散在 [260, 960] 触发 LOD 路径
+      for (let i = 0; i < 30; i++) {
+        const t0 = 260 + i * 22;
+        tasks.push({p: "proj-a", n: "tiny_" + i, t0, t1: t0 + 2, st: "done", k: 5 + (i % 3)});
+      }
+      const lay = tlRowLayout(8, OCC_CARD_LAY);
+      const rowLay = tlBuildRowLayout({rowKey: "card:lod:0", tasks, y: 0, h: lay.h, layout: lay, c, now: 100, lod: true});
+      const ovBars = rowLay.bars.filter(b => b.track === lay.n - 1).sort((a, b) => a.x - b.x);
+      const barA = [...rowLay.byKey.values()].find(b => b.members.some(m => m.name === "wide_a"));
+      const barB = [...rowLay.byKey.values()].find(b => b.members.some(m => m.name === "wide_b"));
+      let ovOverlap = 0;
+      for (let i = 1; i < ovBars.length; i++) {
+        if (ovBars[i].x < ovBars[i - 1].x + ovBars[i - 1].width - 1e-3) ovOverlap++;
+      }
+      // 校验 occCollectSeen 唯一实现与 tlMarkPreSeen 已移除
+      const hasPreSeen = typeof tlMarkPreSeen !== "undefined";
+      const hasCollect = typeof occCollectSeen === "function";
+      const seen = new Set();
+      occCollectSeen({t0: 10, t1: 20, item: {_farAgg: {t0: 10, t1: 20}}}, seen, {vwin: c.vwin});
+      occCollectSeen(occToTimelineTask({p: "proj-a", n: "pool_x", st: "plan", pool_plan: true, est_kind: "rough", t0: 10, t1: 20}, {rowKey: "pool:p1", generatedAt: 5}), seen, {vwin: c.vwin, isSelf: () => true});
+      occCollectSeen(occToTimelineTask({other: true, st: "run", t0: 10, t1: 20}, {rowKey: "card:0", generatedAt: 15}), seen, {vwin: c.vwin, isSelf: () => true});
+      occCollectSeen(occToTimelineTask({p: "proj-a", n: "out_x", st: "stop", t0: 1200, t1: 1300}, {rowKey: "card:0", generatedAt: 100}), seen, {vwin: c.vwin});
+      const seenAnon = new Set();
+      occCollectSeen(occToTimelineTask({other: true, st: "run", t0: 10, t1: 20}, {rowKey: "card:0", generatedAt: 15}), seenAnon, {vwin: c.vwin, isSelf: () => true});
+      return {
+        over: lay.over,
+        ovCount: ovBars.length,
+        sameCluster: !!(barA && barA === barB && barA.cluster),
+        ovOverlap,
+        hasPreSeen,
+        hasCollect,
+        seen: [...seen].sort(),
+        anonHasSelf: seenAnon.has("occ_self"),
+        anonHasRun: seenAnon.has("occ_run"),
+      };
+    })()`);
+    ok(res.over, `应进入溢出轨道：${JSON.stringify(res)}`);
+    ok(res.sameCluster, `LOD 路径下重叠宽条 [10,200] 与 [20,180] 必须合并为同一簇：${JSON.stringify(res)}`);
+    ok(res.ovOverlap === 0, `溢出轨道不应存在互相遮盖的条：${JSON.stringify(res)}`);
+    ok(res.ovCount < 20, `LOD 聚合后溢出轨道 DOM 节点数应远小于 32 条：${JSON.stringify(res)}`);
+    ok(!res.hasPreSeen && res.hasCollect, `应移除 tlMarkPreSeen 并提供 occCollectSeen：${JSON.stringify(res)}`);
+    ok(!res.anonHasSelf && res.anonHasRun, `匿名他人任务不应标 occ_self，但应标 occ_run：${JSON.stringify(res)}`);
+    ok(JSON.stringify(res.seen) === JSON.stringify(["occ_est_rough", "occ_far", "occ_pool_plan", "occ_run", "occ_self"]),
+      `occCollectSeen 图例键收集异常：${JSON.stringify(res.seen)}`);
   });
 };

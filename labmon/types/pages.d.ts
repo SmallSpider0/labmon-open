@@ -32,6 +32,28 @@ declare global {
     lastView: {occ: any; gen: any; planVersion: any; untilH: number; until: number; more: boolean; meta?: Record<string, any> | null; metaOwner?: string} | null;
     person_colors: Readonly<Record<string, string>> | null;
   }
+  interface TlIvIndex {
+    shortItems: any[];
+    t0s: number[];
+    t1s: number[];
+    maxSpan: number;
+    longItems: any[];
+    longT0s: number[];
+    longT1s: number[];
+  }
+  interface TlVpCache {
+    key: string;
+    rows: Map<string, any>;
+  }
+  interface TlCache {
+    data: any;
+    dataRev: number;
+    vpRev: number;
+    dataHits: number;
+    vpHits: number;
+    sigChecks: number;
+    vp: TlVpCache;
+  }
   interface TimelineStore {
     revision: number;
     visibilityVersion: number;
@@ -49,6 +71,9 @@ declare global {
     person_colors: Readonly<Record<string, string>> | null;
     rowCache: Map<string, any>;
     poolRowCache: Map<string, any>;
+    hostIndexCache: Map<string, any>;
+    tlCache: TlCache;
+    entryRev: number;
     _view: {key: string; baseOcc: any; baseSnap: any[]; occ: Record<string, any[]>; hostRefs: Record<string, any[]>} | null;
   }
   let TIMELINE_STORE: TimelineStore;
@@ -132,6 +157,11 @@ declare global {
     barH: number;
     bars: TimelineBarLayout[];
     byKey: Map<string, TimelineBarLayout>;
+  }
+  interface OccCollectSeenOpts {
+    now?: number;
+    vwin?: ((t0: number, t1: number) => boolean) | null;
+    isSelf?: ((raw: any) => boolean) | null;
   }
 
   // 工作台脚本提供的自动刷新互斥状态与跨脚本共用助手，其他页面由 typeof 守卫。
