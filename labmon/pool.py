@@ -1272,8 +1272,10 @@ class _PoolQueueIndex:
                 if not isinstance(j, dict) or not j.get("name"):
                     continue
                 p, n = str(j.get("project") or ""), str(j["name"])
-                self.run_pn_all.add((p, n))
                 pk = _list_pk(j.get("root"), j.get("queue"))
+                if not pk and not (j.get("shared") or j.get("joint")):
+                    continue
+                self.run_pn_all.add((p, n))
                 if pk:
                     self.run_pkn.add((p, pk, n))
                 else:
@@ -1527,7 +1529,7 @@ def _pool_waiting(index: _PoolQueueIndex, by_host: _Hosts, ordered_consumers: _R
         online_ok = not e.get("error") and bool(e.get("worker_up"))
         if not is_member and not online_ok:
             continue
-        for w in st.get("waiting") or []:
+        for i, w in enumerate(st.get("waiting") or []):
             if not isinstance(w, dict) or not w.get("name"):
                 continue
             p = str(w.get("project") or "")
@@ -1569,6 +1571,8 @@ def _pool_waiting(index: _PoolQueueIndex, by_host: _Hosts, ordered_consumers: _R
                     **({"hold": True} if U.job_is_hold(w) else {}),
                     **({"stale": True} if not online_ok else {}),
                 }
+                if not pk:
+                    item["_request"] = PV.queue_key(None, hid, w, w, i)
                 direct_items.append(item)
     return shared_cands, direct_items
 
@@ -1824,6 +1828,7 @@ def _rank_pool_items(items: list[dict], *, limit: int | None = POOL_QUEUE_ITEMS_
     sliced = items if limit is None else items[:max(0, limit)]
     for x in sliced:
         x.pop("_ord", None)
+        x.pop("_request", None)
         stc = x.get("state") or "other"
         if x.get("pos") is not None or stc not in _WAIT_BLOCKED_STATES:
             rank += 1
@@ -2804,7 +2809,8 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
         pcfg = {**pcfg, "member_weights": CF.effective_weights(pcfg, pcfg.get("member_weights") or {}, users_map=users_map)}
         raw_items = _collect_pool_queue_items(pid, pcfg, by_host, regs, hviews=hviews, now=t, joint_items=joint_items)
         home = next((CP.shared_home_of_entry(by_host[h]) for h in pcfg["hosts"] if h in by_host), None)
-        unique.update((home, PV.protocol.row_key(x, x)) for x in raw_items if not U.job_is_hold(x))
+        unique.update(x.get("_request") or PV.queue_key(home, x.get("host"), x, x)
+                      for x in raw_items if not U.job_is_hold(x))
         q_stats = _shared_stats(pid, pcfg, by_host, regs, hviews=hviews, now=t, raw_items=raw_items, rows=rows)
         u_stats, active_w, total_w, contended, crank_n, hl_h = _pool_user_stats(
             pcfg, by_host, hviews, raw_items, shares, projects=projects,

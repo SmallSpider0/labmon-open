@@ -309,6 +309,25 @@ class JointCommitTest(JointBase, LargeTest):
                 self.assertEqual({x["est_host"] for x in q["items"] if x.get("joint")}, {leader["id"]})
             hosts[0]["status"]["running"] = [dict(ab, name="row0", pool="A", attempt=1)]
 
+    def test_independent_slots_with_same_name(self):
+        from labmon import plan_view
+        hosts, _ = self.projections(1)
+        slot = dict(project="demo", kind="slot", name="row0", gpu_n=1)
+        for h in hosts:
+            h["status"]["waiting"].append(dict(slot, id="first"))
+        waiting = hosts[0]["status"]["waiting"]
+        for extra, count in (([], 4), ([dict(slot, id="second")], 5), ([slot, slot], 7)):
+            waiting.extend(extra)
+            data = PO.tick(hosts, self.snap["regs"], util.now())
+            queues = {p["id"]: p["queue"] for p in data["pools"]}
+            self.assertEqual((queues["A"]["queued_total"], queues["B"]["queued_total"]), (count, 3))
+            self.assertEqual(data["unique_queued"], count + 3 + 1)  # 联合清单只计一次
+            self.assertFalse(any("_request" in x for x in queues["A"]["items"]))
+        hosts[0]["status"]["running"] = [dict(slot, id="running")]
+        rows = plan_view.QueueRows({h["id"]: h for h in hosts})
+        self.assertEqual(sum(row["lane"].get("kind") == "slot" for row in rows.pending.values()), 5)
+        self.assertEqual(PO.tick(hosts, self.snap["regs"], util.now(), rows=rows)["unique_queued"], 11)
+
     def test_sched_counts_ordinary_rows_alongside_joint(self):
         hosts, _ = self.projections(4)
         st = hosts[0]["status"]

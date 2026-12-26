@@ -37,6 +37,17 @@ def version(st: dict) -> str | None:
     return None
 
 
+def queue_key(home: str | None, hid: str | None, lane: dict, job: dict, index: int | None = None) -> tuple:
+    """同盘清单按逻辑行归并。独立请求按主机和请求标识区分，缺标识时用本轮序号或对象标识。"""
+    project, path, name = protocol.row_key(lane, job)
+    if path:
+        return home, project, path, name
+    request = job.get("id") or job.get("key") or lane.get("id") or lane.get("key")
+    if not request:
+        request = ("waiting", index) if index is not None else id(job)
+    return (hid, request), project, path, name
+
+
 class QueueRows:
     """按盘归并未执行任务。保留各机等待证据，未来落点只取已选版本。"""
 
@@ -68,8 +79,7 @@ class QueueRows:
             self._scan(hid, e.get("status") or {})
 
     def key(self, hid: str, lane: dict, job: dict) -> tuple:
-        project, path, name = protocol.row_key(lane, job)
-        return (self._homes[hid] if path else hid, project, path, name)
+        return queue_key(self._homes[hid], hid, lane, job)
 
     def _row(self, key: tuple, lane: dict) -> dict | None:
         if key in self.blocked or not key[-1] or WP.is_hold(key[-1]):
@@ -82,7 +92,7 @@ class QueueRows:
 
     def _scan(self, hid: str, st: dict) -> None:
         for lane in st.get("todo") or ():
-            prefix = self.key(hid, lane, {})[:-1]
+            prefix = self.key(hid, lane, lane)[:-1]
             for name in lane.get("jobs") or ():
                 row = self._row((*prefix, name), lane)
                 if row is not None:
@@ -91,8 +101,8 @@ class QueueRows:
                         pid = lane["shared"]
                         self.backlog[pid] = self.backlog.get(pid, 0) + 1
                     row["todo"] = lane
-        for w in st.get("waiting") or ():
-            row = self._row(self.key(hid, w, w), w)
+        for i, w in enumerate(st.get("waiting") or ()):
+            row = self._row(queue_key(self._homes[hid], hid, w, w, i), w)
             if row is not None:
                 row["hosts"].add(hid)
                 row["waiting"].append((hid, w))

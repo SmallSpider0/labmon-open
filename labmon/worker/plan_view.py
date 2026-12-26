@@ -179,7 +179,7 @@ def _candidate(h, st, members, now, offline):
 
 def row_key(ln, job):
     root, queue = ln.get("root"), ln.get("queue")
-    path = P.list_key(root, queue) if root and queue else ""
+    path = P.list_key(root, queue) if root and queue else ln.get("joint") or ln.get("shared") or ""
     return ln.get("project"), path, job.get("name")
 
 
@@ -314,10 +314,15 @@ def _project_component(members, winner, meta, offline, skews):
                for h, rows in peers.items() if h in members and h not in offline}
     if any(private.get(h) is None for h in peers):
         meta = dict(meta, complete=False, stale_reason="peer_stale")
-    live = {row_key(j, j) for st in members.values() for j in st.get("running") or ()}
+    # 独立请求只参与本机运行比对，不能占用其他主机的同名清单行。
+    live = set()
     versions = joint_versions(members.values())
     for st in members.values():
-        live.update(unavailable_rows(st))
+        for j in st.get("running") or ():
+            key = row_key(j, j)
+            if key[1]:
+                live.add(key)
+        live.update(key for key in unavailable_rows(st) if key[1])
     projected = {h: _project_member(st, leader, h == winner, meta, live, versions, private.get(h))
                  for h, st in members.items()}
     if (len(members) > 1 or leader.get("plan_meta")) and _conflict(projected, skews):
