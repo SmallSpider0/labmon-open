@@ -71,7 +71,7 @@ if TYPE_CHECKING:
     _Args = TypeVarTuple("_Args")
     _Probe = Callable[[str], tuple[str | None, str]]
     _TCP = Callable[[str, int], bool]
-    _CapacityProbe = Callable[[float], Literal["abort", "retry"] | None]
+    _CapacityProbe = Callable[[float, float], Literal["abort", "retry"] | None]
     _RunSSH = Callable[[dict, str], tuple[int, str]]
     _HostEdits = dict[str, Callable[..., object]]
     _Counts = tuple[int, dict[str, int]]
@@ -161,6 +161,7 @@ FAST_CAPACITY_RETRY_INTERVAL_S = 0.4  # 上述短窗内的乐观重试间隔（�
 MERGE_STOP_POLL_S = 0.2          # 并发确认旧作业终态的间隔（秒）
 MERGE_CAPACITY_RETRY_INTERVAL_S = 0.15
 MERGE_TARGET_CAPACITY_RETRY_S = 1.5  # 开启单卡保底时给多卡提交的重试窗口
+MERGE_SPEC_PROBE_TIMEOUT_S = 0.4  # 单次余量探测最多占用的秒数
 MERGE_SPEC_PROBE_DELAY_S = 0.3   # 等待同节点各卡异步释放，也是两次探测的最短间隔
 _OP_GRACE_KINDS = frozenset({"renew", "recover", "swap", "move", "open", "grab", "merge"})
 _WAKE_HOOK: Callable[[], None] | None = None
@@ -3300,10 +3301,10 @@ def _send_submit_request(
             if retries == 0:
                 first_refusal = now
             action = None
-            if capacity_probe is not None and now < deadline:
-                action = capacity_probe(now - first_refusal)
-                now = monotonic()  # 查余量也计入重试窗口
             remaining = deadline - now
+            if capacity_probe is not None and remaining > 0:
+                action = capacity_probe(now - first_refusal, remaining)
+                remaining = deadline - monotonic()  # 查余量也计入重试窗口
             if action == "abort" or remaining <= 0:
                 _revert_guard()
                 raise
@@ -3314,6 +3315,9 @@ def _send_submit_request(
                 log(f"极速提交 {key}（{name}）：{note}")
             if interval > 0 and action != "retry":
                 sleep(min(interval, remaining))
+            if capacity_probe is not None and monotonic() >= deadline:
+                _revert_guard()
+                raise
             submit_t = now_fn()
 
 
@@ -5794,14 +5798,20 @@ def _merge_capacity_probe(cli: P.Client, plan: dict, fallback_single: bool) -> _
         return None
     next_probe, probes = MERGE_SPEC_PROBE_DELAY_S, 0
 
-    def probe(elapsed: float) -> Literal["abort", "retry"] | None:
+    def probe(elapsed: float, remaining: float) -> Literal["abort", "retry"] | None:
         nonlocal next_probe, probes
-        if elapsed < next_probe or probes >= 3:
+        if elapsed < next_probe or probes >= 3 or remaining <= 0.05:
             return None
         next_probe = elapsed + MERGE_SPEC_PROBE_DELAY_S
         probes += 1
         try:
-            spec = FB.spec_of(cli.specs(pool_id), plan["spec"])
+            timeout = min(remaining, MERGE_SPEC_PROBE_TIMEOUT_S)
+            supported = P.supported_kwargs(cli.specs)
+            if supported is not None and "timeout" not in supported:
+                rows = cli.specs(pool_id)  # 兼容只接收池 ID 的旧桩
+            else:
+                rows = cli.specs(pool_id, timeout=timeout)
+            spec = FB.spec_of(rows, plan["spec"])
             avail = (spec or {}).get("quantityAvailable")
         except Exception:  # 探测失败不改变原提交的重试策略
             return None

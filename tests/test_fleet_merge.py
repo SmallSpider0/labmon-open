@@ -360,7 +360,7 @@ pool = "{first['pool']}"
                                             {"specificationId": "sp-node1", "quantityAvailable": 1}])
         op = self._execute()
         self.assertIsNone(op.get("error"), op)
-        self.cli.specs.assert_called_once_with("p1")
+        self.cli.specs.assert_called_once_with("p1", timeout=0.4)
         self.assertEqual(self.sent, [(2, 0), (2, 0.15), (2, 0.3), (1, 0.3)])
         self.assertTrue(op["conn"]["fallback_single_used"])
         self.assertFalse(FG.load_state()["tasks"])
@@ -376,7 +376,33 @@ pool = "{first['pool']}"
                 self.assertIsNone(op.get("error"), op)
                 self.assertEqual(op["conn"]["gpus"], 2)
                 self.assertAlmostEqual(self.sent[-1][1], expected)
-                self.cli.specs.assert_called_once_with("p1")
+                self.cli.specs.assert_called_once_with("p1", timeout=0.4)
+
+    def test_probe_exhausts_window_before_single(self) -> None:
+        for transient in (False, True):
+            with self.subTest(transient=transient):
+                self._prepare([P.Refused("资源不足")] * 3 + [{"id": "new-single"}])
+
+                def slow_specs(pool_id, *, timeout=None):
+                    self.clock.advance(0.2)
+                    if transient:
+                        raise P.TransientError("规格查询超时")
+                    return [{"specificationId": "sp-node1", "quantityAvailable": 2}]
+
+                self.cli.specs = Mock(side_effect=slow_specs)
+                op = self._execute(wait_s=0.5)
+                self.cli.specs.assert_called_once_with("p1", timeout=0.5 - 0.3)
+                self.assertIsNone(op.get("error"), op)
+                self.assertEqual(self.sent, [(2, 0), (2, 0.15), (2, 0.3), (1, 0.5)])
+                self.assertTrue(op["conn"]["fallback_single_used"])
+
+    def test_skip_probe_and_late_retry_near_deadline(self) -> None:
+        self._prepare([P.Refused("资源不足")] * 3 + [{"id": "new-single"}])
+        op = self._execute(wait_s=0.34)
+        self.cli.specs.assert_not_called()
+        self.assertIsNone(op.get("error"), op)
+        self.assertEqual(self.sent, [(2, 0), (2, 0.15), (2, 0.3), (1, 0.34)])
+        self.assertTrue(op["conn"]["fallback_single_used"])
 
     def test_all_refused_queues_after_actual_release(self) -> None:
         self._prepare([P.Refused("资源不足")] * 50, mine=True)

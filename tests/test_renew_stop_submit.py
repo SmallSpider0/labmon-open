@@ -204,6 +204,13 @@ class PlatformStopTimeoutAndSubmittedIdTest(SmallTest):
         self.assertEqual(timeouts[1][1], 30)
         self.assertEqual(timeouts[2][1], 30)
 
+    def test_specs_timeout_only_applies_to_one_request(self) -> None:
+        cli = P.Client("https://example.invalid")
+        with patch.object(cli.http, "open", side_effect=lambda *a, **kw: io.BytesIO(b'{"code":0,"data":[]}')) as opened:
+            cli.specs("p1", timeout=0.2)
+            cli.specs("p1")
+        self.assertEqual([c.kwargs["timeout"] for c in opened.call_args_list], [0.2, 30])
+
     def test_submitted_job_id_filters_scalar_and_bad_dict_values(self) -> None:
         for bad in (None, "", 0, -1, 1, 2, 200, 99999, True, False,
                     "0", "1", "200", "99999", "-1", "-1234567", "ok", "OK", "success", "submitted", "created", "running", "abc",
