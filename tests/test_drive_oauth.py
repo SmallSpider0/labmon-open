@@ -334,6 +334,7 @@ class BoardDriveOAuthApiTest(MediumTest):
         url = "/api/colab/drive-oauth-client"
         # 未登录 401
         self.assertEqual(_http_call(self.port, "GET", url)[0], 401)
+        self.assertEqual(_http_call(self.port, "GET", f"{url}?for=cli")[0], 401)
         # 普通用户写/删 403
         self.assertEqual(_http_call(self.port, "POST", url, token=self.tok_user, body={"client_id": BOARD_CID, "client_secret": BOARD_SECRET})[0], 403)
         self.assertEqual(_http_call(self.port, "DELETE", url, token=self.tok_user)[0], 403)
@@ -361,6 +362,7 @@ class BoardDriveOAuthApiTest(MediumTest):
             self.assertEqual(st_g, 200)
             self.assertEqual(body_g["can_manage"], expect_manage)
             self.assertNotIn("client_secret", body_g)
+            self.assertEqual(body_g["client_id_masked"], DO.mask_client_id(BOARD_CID))
             self.assertNotIn("client_id", body_g)
             self.assertNotIn(BOARD_SECRET, json.dumps(body_g))
 

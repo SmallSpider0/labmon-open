@@ -386,10 +386,12 @@ class HostProjectionTest(MediumTest):
         self.assertEqual(self._get(path, reader, current), (304, current, None))
         code, _, admin = self._get(path, boss, current)
         self.assertEqual(code, 200)
-        self.assertEqual(set(admin["events"]), {"cluster", "shared", "pool-node"})
-        self.assertNotIn("owner-only", str(admin))
+        self.assertEqual(set(admin["events"]), {"cluster", "shared", "pool-node", "owner-only"})
+        self.assertTrue(admin["readonly"])
+        self.assertFalse(admin["can_manage"])
+        self.assertNotIn("owner-only", str(before))
 
-    def test_admin_project_events_keep_private_hosts_hidden(self):
+    def test_admin_project_events_show_private_hosts_readonly(self):
         snap = self._snapshot()
         member = next(h for h in snap["hosts"] if h["id"] == "member")
         snap["hosts"].remove(member)
@@ -405,11 +407,16 @@ class HostProjectionTest(MediumTest):
         token = fixtures.make_token("boss", "admin", ("read",))
         code, _, data = self._get("/p/other/events.json?days=2", token)
         self.assertEqual(code, 200)
-        self.assertEqual(set(data["events"]), {"cluster", "shared"})
+        self.assertEqual(set(data["events"]), {"cluster", "shared", "member", "retired", "owner-only"})
+        self.assertTrue(data["readonly"])
+        self.assertFalse(data["can_manage"])
+        self.assertEqual(data["events"]["owner-only"][0]["msg"], "owner-only")
+        reader = fixtures.make_token("reader", "user", ("read",))
+        self.assertEqual(self._get("/p/other/events.json?days=2", reader)[0], 403)
         self.assertEqual([e["msg"] for e in data["events"]["cluster"]], ["cluster"])
-        self.assertEqual(set(data["occ"]), {"cluster", "shared"})
+        self.assertEqual(set(data["occ"]), {"cluster", "shared", "owner-only"})
         self.assertEqual(data["occ"]["cluster"][0]["p"], "mine")
-        self.assertIsNone(data["occ"]["shared"][0]["p"])
+        self.assertEqual(data["occ"]["shared"][0]["p"], "mine")
 
     def test_read_only_host_inputs(self):
         cfg = MappingProxyType(self.cfg["cluster"])

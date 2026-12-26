@@ -303,7 +303,7 @@ class SlotVisibility(_SlotFixture, MediumTest):
         admin = users.Ident("boss", "admin", frozenset({"admin"}), "session", "test")
         with patch.object(leases, "slot_projects") as lookup:
             self.assertTrue(users.can_manage_host(self.owner, h))
-            self.assertTrue(users.can_host_project(admin, h, "proj-a"))
+            self.assertFalse(users.can_host_project(admin, h, "proj-a"))
             self.assertFalse(users.can_host_project(admin, h, "proj-b"))
             self.assertTrue(users.visible_ephemeral(self.owner, snap))
             self.assertFalse(users.visible_ephemeral(self.member, snap))
@@ -337,9 +337,9 @@ class SlotVisibility(_SlotFixture, MediumTest):
         self.assertEqual(visible["project"], "proj-a")
         self.assertEqual(visible["status"]["running"][0]["name"], "secret-job")
         h = snap["hosts"][0]
-        self.assertTrue(users.can_manage_host(admin, h))
+        self.assertFalse(users.can_manage_host(admin, h))
         self.assertTrue(users.can_host_project(admin, h, "proj-adm"))
-        self.assertTrue(users.can_host_project(admin, h, "proj-a"))
+        self.assertFalse(users.can_host_project(admin, h, "proj-a"))
         self.assertIn(self.hid, users._admin_detail_hosts(admin, snap, {self.hid}))
         with patch.object(users, "snapshot", return_value=snap):
             see = users.visible(admin)
@@ -347,7 +347,7 @@ class SlotVisibility(_SlotFixture, MediumTest):
             self.assertTrue(see(dict(event, colab_pool=self.pid)))
             self.assertFalse(see(dict(event, colab_pool="colab:elsewhere")))
             self.assertFalse(see(dict(event, pool_id="colab:elsewhere")))
-        with patch.object(ephemeral, "active_agent_host", return_value=h):
+        with patch.object(ephemeral, "active_agent_host", return_value=h), self.assertRaises(users.Denied):
             users.need_host_manage(admin, self.hid)
         cfg = ephemeral.active_agent_host(self.hid, t=self.now)
         with patch.object(ephemeral, "active_agent_host", return_value=cfg), patch.object(api, "snapshot", return_value=snap), \
@@ -365,7 +365,7 @@ class SlotVisibility(_SlotFixture, MediumTest):
                 self.assertFalse(users.visible_ephemeral(admin, snap))
                 self.assertFalse(users.can_host_project(admin, h, "proj-a"))
                 self.assertFalse(users.can_host_project(admin, h, "proj-adm"))
-                self.assertTrue(users.can_manage_host(admin, h))
+                self.assertFalse(users.can_manage_host(admin, h))
                 self.assertFalse(users.view(admin, snap)["hosts"])
                 self.assertNotEqual(api.worker("status", self.hid, [], who=admin)["rc"], 0)
             remote.assert_not_called()
@@ -1721,7 +1721,8 @@ class SlotLifecycle(_SlotFixture, MediumTest):
             self.pid, self.hid, self.iid, self.lid, "second", self.second, "proj-b", slot["gen"], self.now+1, "first")
         self.assertTrue(ok)
         self.finish(self.aid, self.first["gen"], False)
-        self.assertEqual(self.view()["attempt_id"], "second")
+        self.assertNotIn("attempt_id", self.view())
+        self.assertEqual(self.card_from_disk()["attempt_id"], "second")
         self.assertTrue(leases._reject_start_ack(self.start_identity(slot), self.now+70, self.refusal())["rolled_back"])
 
     def test_refused_last_append_does_not_pin_previous_vm_identity(self):
@@ -2480,9 +2481,11 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         pool.on_ephemeral_agent_synced(self.heartbeat(dict(third, warm_state="busy", stage="running")), t=self.now+1)
         self.assertEqual(self.view()["reserved_vram_gb"], 15)
         self.finish(self.aid, self.first["gen"], False)
-        card = self.view()
+        self.assertNotIn("attempt_id", self.view())
+        card = views.get_pool_host_view(self.pid, who=self.member, t=self.now)["warm_cards"][0]
         self.assertEqual(card["attempt_id"], "second")
-        self.assertEqual([s["attempt_id"] for s in card["slots"]], ["second", "third"])
+        self.assertEqual([s.get("attempt_id") for s in card["slots"]], ["second", None])
+        self.assertEqual([s["attempt_id"] for s in model.card_slots(self.card_from_disk())], ["second", "third"])
         self.finish("second", second["gen"], False)
         self.assertEqual(self.view()["reserved_vram_gb"], 3)
         self.finish("third", third["gen"], True)

@@ -1088,11 +1088,19 @@ def _agent_registration_ids(body: dict, who_role: str) -> tuple[str, str, str]:
     return pid, hid, iid
 
 
+def _can_change_instance(viewer, rec) -> bool:
+    """在实例锁内复核看板请求。内部供给协议另有实例凭证。"""
+    from . import users as U
+    return viewer is None or U.can_manage_host(viewer, _agent_host_cfg(rec))
+
+
 def _prepare_agent_instance_unlocked(hid: str, pid: str, iid: str, who: str | None, who_role: str,
-                                     t: float, AG: _AgentAPI, *, colab_pool_val: str | None = None) -> tuple[dict | None, bool]:
+                                     t: float, AG: _AgentAPI, *, colab_pool_val: str | None = None, viewer=None) -> tuple[dict | None, bool]:
     """检查重名和配额，处理旧实例接替，返回同项目旧记录与是否重连。"""
     recs = _expire_unlocked(t)
     old = next((r for r in recs if r["host_id"].lower() == hid.lower()), None)
+    if old and not _can_change_instance(viewer, old):
+        raise EphemeralError(403 if who_role == "admin" else 409, "临时主机标识不可用，请换一个标识")
     if old and old.get("state") == "releasing":
         raise EphemeralError(409, "临时主机尚未确认释卡，请先核实计费状态")
     if old and old["host_id"] != hid:
@@ -1178,6 +1186,7 @@ def register_agent(
     *,
     who: str | None = None,
     who_role: str = "admin",
+    viewer=None,
     t: float | None = None,
 ) -> tuple[dict, bool]:
     """为托管池或通用临时主机注册 Agent 并颁发绑定 (host_id, instance_id, project) 的临时 Agent 令牌（#690 C4 / #739）。
@@ -1221,7 +1230,7 @@ def register_agent(
     expected_launch_op_id = _clean_text(body.get("expected_launch_op_id"), "expected_launch_op_id", 80)
 
     with _locked():
-        old, same_inst = _prepare_agent_instance_unlocked(hid, pid, iid, who, who_role, t, AG, colab_pool_val=colab_pool_val)
+        old, same_inst = _prepare_agent_instance_unlocked(hid, pid, iid, who, who_role, t, AG, colab_pool_val=colab_pool_val, viewer=viewer)
 
         # same_inst 成立时，旧记录必定存在且实例编号一致。
         first_seen = cast(dict, old).get("first_seen", round(t, 3)) if same_inst else round(t, 3)
@@ -2521,9 +2530,11 @@ class _PushReport:
 
 
 def _push_instance_unlocked(hid: str, pid: str, iid: str, who: str | None, who_role: str, t: float,
-                            closing: bool) -> tuple[list[dict], dict | None, dict | None, bool]:
+                            closing: bool, viewer=None) -> tuple[list[dict], dict | None, dict | None, bool]:
     recs = _expire_unlocked(t)
     old = next((r for r in recs if r["host_id"].lower() == hid.lower()), None)
+    if old and not _can_change_instance(viewer, old):
+        raise EphemeralError(403 if who_role == "admin" else 409, "临时主机标识不可用，请换一个标识")
     # 按大小写不敏感语义检查标识冲突（兼容 macOS 大小写不敏感状态卷，防跨项目覆盖）
     if old and old.get("state") == "releasing":
         raise EphemeralError(409, "临时主机尚未确认释卡，请先核实计费状态")
@@ -2573,7 +2584,7 @@ def _retire_push_predecessor(hid: str, old: dict | None, same_inst: bool, raw_ol
         AG.clear_host(hid)
 
 
-def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: float | None = None) -> tuple[dict, bool]:
+def push(body: dict, *, who: str | None = None, who_role: str = "admin", viewer=None, t: float | None = None) -> tuple[dict, bool]:
     """处理 POST /api/ephemeral/push 心跳上报。返回 (响应体含 project 键, 是否触发立即刷新)。"""
     LS.need("上报临时主机状态")
     t = time.time() if t is None else float(t)
@@ -2581,7 +2592,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
     report = _PushReport(body, hid, t)
     closing = report.closing
     with _locked():
-        recs, raw_old, old, same_inst = _push_instance_unlocked(hid, pid, iid, who, who_role, t, closing)
+        recs, raw_old, old, same_inst = _push_instance_unlocked(hid, pid, iid, who, who_role, t, closing, viewer=viewer)
         # 已优雅 closing=True 关闭的同一实例：忽略乱序迟到的非 closing 心跳，防止把已结束任务翻活
         if same_inst and cast(dict, old).get("closing") and not closing:
             return {
@@ -4406,7 +4417,7 @@ def _mark_stop_unlocked(rec: dict, *, hid: str, who: str, t: float) -> tuple[dic
     return rec, is_ag
 
 
-def request_stop(hid: str, *, who: str, instance_id: str | None = None, t: float | None = None) -> dict:
+def request_stop(hid: str, *, who: str, instance_id: str | None = None, viewer=None, t: float | None = None) -> dict:
     """下发临时主机单向远程安全停止指令（走主备租约，等待下次心跳返回 action='stop' 生效）。"""
     LS.need("远程停止临时主机")
     t = time.time() if t is None else float(t)
@@ -4417,6 +4428,8 @@ def request_stop(hid: str, *, who: str, instance_id: str | None = None, t: float
         rec = next((r for r in recs if r["host_id"] == hid), None)
         if rec is None:
             raise EphemeralError(404, f"找不到临时主机 {hid}")
+        if not _can_change_instance(viewer, rec):
+            raise EphemeralError(403, "无权停止这台临时主机")
         if instance_id and rec.get("instance_id") != instance_id:
             raise EphemeralError(409, "实例已更换，请刷新后重新确认")
         if rec.get("state") != "online":
@@ -4499,6 +4512,7 @@ def cleanup(
     owned_projects: set[str] | None = None,
     confirm_released: bool = False,
     instance_id: str | None = None,
+    viewer=None,
     t: float | None = None,
 ) -> dict:
     """清理已结束（已释放或已离线）的临时主机记录（走主备租约，活跃在线实例拦截不删，保留 usage.jsonl）。
@@ -4522,7 +4536,7 @@ def cleanup(
             if rec is None or (pid is not None and rec.get("project") != pid):
                 raise EphemeralError(404, f"找不到临时主机 {hid}")
             if owned_projects is not None:
-                if rec.get("project") not in owned_projects:
+                if rec.get("project") not in owned_projects or not _can_change_instance(viewer, rec):
                     raise EphemeralError(403, f"无权清理项目 {rec.get('project')} 的临时主机 {hid}")
             elif who_role != "admin":
                 raise EphemeralError(403, f"无权清理项目 {rec.get('project')} 的临时主机 {hid}")
@@ -4573,7 +4587,7 @@ def cleanup(
                 if pid is not None and rpid != pid:
                     continue
                 if owned_projects is not None:
-                    if rpid not in owned_projects:
+                    if rpid not in owned_projects or not _can_change_instance(viewer, rec):
                         continue
                 elif who_role != "admin":
                     continue
@@ -5552,7 +5566,7 @@ def usage_summary(who: Actor, *, days: int = 7, now: float | None = None) -> dic
         raise EphemeralError(400, "days 只接受 7 或 30")
     t = float(time.time() if now is None else now)
     is_admin = getattr(who, "role", None) == "admin"
-    allowed_projects = U.admin_projects(cast(U.Ident, who)) if is_admin else set(U.access(cast(U.Ident, who)).projects)
+    allowed_projects = set(U.visible_project_owners(cast(U.Ident, who), include_unowned=is_admin, panoramic=True))
 
     buckets, daily = _usage_days(t, days)
     win_start = buckets[0][0]

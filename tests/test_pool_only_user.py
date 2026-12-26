@@ -500,7 +500,9 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
                 mock.patch.object(W, "override_each", side_effect=fake_ovr):
             r2 = self.request("/api/override/pause", tok_bob, {"target": "pb", "hosts": ["pool"]})
             r3 = self.request("/api/override/pause", tok_alice, {"target": "pa", "hosts": ["pool:a100"]})
-            r4 = self.request("/api/override/pause", tok_boss, {"target": "pa", "hosts": ["pool:a100"]})
+            self.request("/api/override/pause", tok_boss, {"target": "pa", "hosts": ["pool:a100"]}, expected=403)
+            PJ.put_config("pc", 'id = "pc"', owner="boss")
+            r4 = self.request("/api/override/pause", tok_boss, {"target": "pc", "hosts": ["pool:a100"]})
         self.assertEqual(r2["rc"], 0)
         self.assertEqual(seen_ovr[-3][3], ["h3"])
         self.assertEqual(r3["rc"], 0)

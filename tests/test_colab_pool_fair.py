@@ -6,7 +6,7 @@ import json
 from labmon import colabpool as CP
 from labmon import ephemeral as EP
 from labmon import store as DB
-from labmon import state, util
+from labmon import state, util, users
 from labmon.worker.common import WAIT_CAP_S
 from tests.fixtures import join_colab_pool, make_token, memory_request
 from tests.sizes import MediumTest
@@ -266,8 +266,9 @@ class ColabFairScheduleTest(MediumTest):
                 [(str(i), self.pid, str(i), "done", self.now - 1000 + i // 2, self.now) for i in range(1501)]
                 + [(k, self.pid, k, k, self.now - 90000, None) for k in ("running", "stopping")])
         snap = {"generated": self.now}
-        short = next(p["timeline"] for p in CP.overview_pools_for_user(self.owner, snap=snap) if p["pool_id"] == self.pid)
-        long = CP.views.pool_timeline(self.pid, self.owner, snap, days=60)
+        viewer = users.read_viewer(_ident("boss", "admin"), "all")
+        short = next(p["timeline"] for p in CP.overview_pools_for_user(viewer, snap=snap) if p["pool_id"] == self.pid)
+        long = CP.views.pool_timeline(self.pid, viewer, snap, days=60)
         for data, limit in ((short, 400), (long, 1500)):
             self.assertTrue(data["truncated"])
             self.assertEqual([b["job"] for b in data["items"][:2]], ["running", "stopping"])
@@ -299,7 +300,10 @@ class ColabFairScheduleTest(MediumTest):
             with self.assertRaises(CP.ColabPoolError) as cm:
                 CP.update_pool_config(self.pid, data, who=who)
             self.assertEqual(cm.exception.code, 403)
-        self.assertEqual(CP.update_pool_config(self.pid, body, who=admin), {"pool_id": self.pid})
+        with self.assertRaises(CP.ColabPoolError) as denied:
+            CP.update_pool_config(self.pid, body, who=admin)
+        self.assertEqual(denied.exception.code, 403)
+        CP.update_pool_config(self.pid, body, who=self.owner)
         CP.save_provider_state("alice", {"member_weights": {"bob": 8}})
         self.assertEqual(self.overview(self.member)["member_weights"], {"alice": 1000, "bob": 2.346})
         CP.remove_member(self.pid, "bob", who=self.owner)
@@ -347,8 +351,8 @@ class ColabFairScheduleTest(MediumTest):
         self.add(False, "wrong | echo ok # gpu=L4", "dep | echo ok # after=wrong")
         CP.record_attempt_start(self.pid, "proj-a", "jobs.txt", "run", host_id="vm-running",
                                 accel="A100", t=self.now - 600)
-        owner = self.overview()
-        rows = {j["name"]: j for j in owner["waiting"]}
+        self.assertNotIn("proj-b", json.dumps(self.overview()["waiting"]))
+        rows = {j["name"]: j for p in (self.overview(), self.overview(self.member)) for j in p["waiting"] if j["name"]}
         self.assertEqual(rows["next"]["est_start_ts"], self.now + 600)
         self.assertEqual(rows["last"]["est_start_ts"], self.now + 840)
         self.assertIsNone(rows["last"]["est_end_ts"])
@@ -392,7 +396,7 @@ class ColabFairScheduleTest(MediumTest):
         self.charge()
         self.add(True, "early | echo ok", age=40)
         self.add(False, "winner | echo ok")
-        first = self.overview()["waiting"][0]
+        first = self.overview(self.member)["waiting"][0]
         with DB.colab_read_conn() as conn:
             assert conn is not None
             job = CP._next_queued_job_in_conn(conn, self.pid, card={"accel": "T4"}, now=self.now)
@@ -400,7 +404,7 @@ class ColabFairScheduleTest(MediumTest):
             self.assertEqual(job["job_id"], first["job_id"])
         CP.handle_provider_heartbeat(self.pid, {**_sample(self.now), "reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
         CP.colab_grab_tick(self.pid, t=self.now + 1)
-        tasks = CP.get_pool_host_view(self.pid, who=self.owner, t=self.now + 1)["grab"]["tasks"]
+        tasks = CP.get_pool_host_view(self.pid, who=self.member, t=self.now + 1)["grab"]["tasks"]
         self.assertEqual(tasks[0]["job_name"], "winner")
 
     def test_recheck_after_cooldown_and_allocation(self) -> None:
@@ -421,7 +425,7 @@ class ColabFairScheduleTest(MediumTest):
             "ok": True, "session_name": retry["session_name"], "accel": retry["accel"], "endpoint": "demo",
         }, t=self.now + 3)
         self.assertEqual(result["action"], "reassigned")
-        first = self.overview()["waiting"][0]
+        first = self.overview(self.member)["waiting"][0]
         self.assertTrue(first["locked"])
         self.assertEqual(first["name"], "winner")
 
@@ -429,7 +433,7 @@ class ColabFairScheduleTest(MediumTest):
         self.charge()
         self.add(True, *[f"q{i} | echo ok # gpu=L4" for i in range(51)], age=30)
         self.add(False, "head | echo ok # gpu=A100", "costly | echo ok # max_cu=100")
-        pool = self.overview()
+        pool = self.overview(self.member)
         self.assertEqual((pool["waiting_total"], len(pool["waiting"])), (53, 50))
         self.assertEqual(pool["waiting"][0]["name"], "head")
         with DB.colab_read_conn() as conn:
@@ -447,7 +451,8 @@ class ColabFairScheduleTest(MediumTest):
         path = f"/api/colab/pools/{self.pid}"
         config = path + "/config"
         route = serve.route_of("POST", config)
-        self.assertTrue(handler._own_colab_pool_owner(route, config, admin))
+        with self.assertRaises(users.Denied):
+            handler._own_colab_pool_owner(route, config, admin)
         with self.assertRaises(users.Denied):
             handler._own_colab_pool_owner(route, config, self.member)
         with self.assertRaises(users.Denied):
@@ -652,14 +657,14 @@ class ColabFairScheduleTest(MediumTest):
     def _check_fresh_launch(self, minutes, delay):
         self.add(False, f"long | echo ok # est_min={minutes}")
         if minutes == 1411:
-            self.assertIn("超时", self.overview()["waiting"][0]["lifetime_warning"])
+            self.assertIn("超时", self.overview(self.member)["waiting"][0]["lifetime_warning"])
         op = CP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]["dispatched"][0]
         result = CP.handle_grab_new_result(self.pid, op["op_id"], {
             "ok": True, "session_name": op["session_name"], "accel": op["accel"], "high_mem": True,
         }, t=self.now+1)
         self.assertEqual(result["action"], "launched")
         if minutes == 1411:
-            self.assertIn("超时", self.overview()["warm_cards"][0]["slots"][0]["lifetime_warning"])
+            self.assertIn("超时", self.overview(self.member)["warm_cards"][0]["slots"][0]["lifetime_warning"])
         from labmon import agent
         t = self.now+1+delay
         agent.provider_record_heartbeat(self.pid, dict(_sample(t), sessions=[{"name": op["session_name"]}]),
@@ -723,7 +728,7 @@ class ColabFairScheduleTest(MediumTest):
         CP.record_attempt_start(self.pid, "proj-a", "jobs.txt", "live", host_id="busy", t=self.now)
         self.aged_card(1)
         self.add(False, "estimate | echo ok # est_min=60", "explicit | echo ok # max_cu=3 est_min=60")
-        estimate, explicit = self.overview()["waiting"]
+        estimate, explicit = self.overview(self.member)["waiting"]
         self.assertEqual((estimate["available_cu"], estimate["est_cu"]), (10, 11.77))
         self.assertTrue(estimate["budget_ddl"])
         self.assertEqual(estimate["eta_state"], "estimated")
@@ -736,7 +741,7 @@ class ColabFairScheduleTest(MediumTest):
         self.aged_card(1)
         self.add(True, "blocked | echo ok # est_min=15")
         self.add(False, "other | echo ok # est_min=60")
-        allowed, blocked = self.overview()["waiting"]
+        allowed, blocked = self.overview(self.member)["waiting"][0], self.overview()["waiting"][1]
         self.assertEqual((allowed["name"], allowed["available_cu"]), ("other", 2))
         self.assertEqual(allowed["est_cu"], 11.77)
         self.assertTrue(allowed["budget_ddl"])

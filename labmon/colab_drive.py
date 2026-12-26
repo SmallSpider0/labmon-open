@@ -1505,7 +1505,7 @@ def build_drive_parser() -> argparse.ArgumentParser:
         if action == "policy":
             from .colab_pool.contributions import POLICIES
             command.add_argument("policy", choices=POLICIES)
-            command.add_argument("--admin", action="store_true", help="管理员代改策略时使用 labmon login --admin 生成的令牌")
+            command.add_argument("--admin", action="store_true", help="使用当前池主的管理员令牌")
         elif action != "submissions":
             command.add_argument("resource")
             if action != "withdraw":

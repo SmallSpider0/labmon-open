@@ -1039,7 +1039,7 @@ class AuthTest(_AuthFixture, MediumTest):
         amy_rows = json.loads(self.call(rows_url, tok=amy)[2])["rows"]
         self.assertEqual([r["report_id"] for r in amy_rows], [rid])
         self.assertEqual(self.call(rows_url, tok=watcher)[0], 403)
-        row, = json.loads(self.call(rows_url + "&q=" + rid, tok=admin)[2])["rows"]
+        row, = json.loads(self.call(rows_url + "&scope=all&q=" + rid, tok=admin)[2])["rows"]
         self.assertEqual((row["reporter"], row["project"], row["host"], row["occurred"], row["detail"]),
                          ("amy", "owned", "a", 0, body["evidence"]))
         index = self.wan + "/api/reports"
@@ -1310,12 +1310,17 @@ class AuthTest(_AuthFixture, MediumTest):
             status, _, raw = put("e2")
             self.assertEqual(status, 409, raw)
             stub.assert_not_called()
+        self.assertEqual(self.call(self.lan + "/sched/pause", {"project": "exp"}, tok=admin)[0], 403)
+        PJ.set_owner("exp", "boss", "boss")
         self.assertEqual(self.call(self.lan + "/sched/pause", {"project": "exp"}, tok=admin)[0], 200)
+        PJ.set_owner("exp", "amy", "boss")
         with mock.patch.object(S.A, "override") as ov, mock.patch.object(S, "set_sched_ovr") as sso:
             for path, data in (("/api/override/resume", {"target": "exp"}), ("/sched/resume", {"project": "exp"})):
                 self.assertEqual(self.call(self.lan + path, data, tok=amy)[0], 403, path)
             ov.assert_not_called()
             sso.assert_not_called()
+        self.assertEqual(self.call(self.lan + "/api/override/resume", {"target": "exp"}, tok=admin)[0], 403)
+        PJ.set_owner("exp", "boss", "boss")
         self.assertEqual(self.call(self.lan + "/api/override/resume", {"target": "exp"}, tok=admin)[0], 200)
 
     def test_minimum_client_and_version_metadata(self):
@@ -1937,6 +1942,7 @@ class AuthTest(_AuthFixture, MediumTest):
         save_json(state_dir() / "snapshot.json", {"regs": [{"host": "a", "queues": [first]}]})
         with mock.patch.object(S.W, "run_out", return_value=(0, "完成")) as run, mock.patch.object(S.L, "check", return_value={"ok": True}):
             for token in (admin, amy):
+                PJ.set_owner("exp", "boss" if token == admin else "amy", "boss")
                 for stop in ("file:../outside", "file:/outside", "file:.", "file:", "file:a/../b", "file:a\x00b", 0, "other"):
                     item = dict(first, stop=stop)
                     data = {"host": "a", "project": "exp", "args": ["/root", "q.txt"], "stop": stop}
@@ -1944,6 +1950,7 @@ class AuthTest(_AuthFixture, MediumTest):
                     self.assertEqual(self.call(self.lan + "/reg/move", {"to": "b", "items": [first, item]}, tok=token)[0], 400)
             run.assert_not_called()
             for token in (admin, amy):
+                PJ.set_owner("exp", "boss" if token == admin else "amy", "boss")
                 data = {"host": "a", "project": "exp", "args": ["/root", "q.txt"], "stop": "file:signals/stop"}
                 self.assertEqual(self.call(self.lan + "/api/worker/add", data, tok=token)[0], 200)
                 self.assertEqual(run.call_args.kwargs["stop"], "file:signals/stop")
@@ -1968,16 +1975,17 @@ class AuthTest(_AuthFixture, MediumTest):
         self.assertEqual(self.call(self.lan + "/host/assign", {"host": "a", "project": "exp"}, tok=admin)[0], 403)
         self.assertEqual(self.call(self.lan + "/host/assign", {"host": "a", "project": "exp"}, tok=admin_full)[0], 404)
         # 2. 参数校验（缺 compute、类型错误、含空字符 -> 400）
+        PJ.put_config("ops", 'id = "ops"', owner="boss")
         for tok in (admin, amy):
             for bad in ({"project": "exp"}, {"project": "exp", "compute": "a"}, {"project": "exp", "compute": [1]},
                         {"project": "exp", "compute": ["a\x00"]}):
-                self.assertEqual(self.call(self.lan + "/project/compute", bad, tok=tok)[0], 400, bad)
+                self.assertEqual(self.call(self.lan + "/project/compute", dict(bad, project="ops" if tok == admin else "exp"), tok=tok)[0], 400, bad)
         # 3. 越权：普通用户改他人项目 -> 403；勾选无权主机 -> 409；新增借用机或已归还主机 -> 409
         self.assertEqual(self.call(self.lan + "/project/compute", {"project": "other", "compute": ["a"]}, tok=amy)[0], 403)
         self.assertEqual(self.call(self.lan + "/project/compute", {"project": "exp", "compute": ["a"]}, tok=bob)[0], 403)
         self.assertEqual(self.call(self.lan + "/project/compute", {"project": "exp", "compute": ["b"]}, tok=amy)[0], 409)
         for bad_c in (["lent1"], ["old"], ["nope"]):
-            self.assertEqual(self.call(self.lan + "/project/compute", {"project": "exp", "compute": bad_c}, tok=admin)[0], 409, bad_c)
+            self.assertEqual(self.call(self.lan + "/project/compute", {"project": "ops", "compute": bad_c}, tok=admin)[0], 409, bad_c)
         self.assertEqual(told(), [])
         # 4. 正常保存（含 swap 自用主机）：写 meta.json、记 config 审计、发 tell(compute) 并叫醒 overview
         n0 = len(records(cat="config"))
@@ -2009,7 +2017,7 @@ class AuthTest(_AuthFixture, MediumTest):
         self.assertIsNone(PJ.compute("exp"))
         # 7. 备用看板拒绝（HTTP 409 standby，直接调用 set_compute 也过 lease.need）
         with mock.patch.object(S.LS, "primary", return_value=False):
-            status, _, body = self.call(self.lan + "/project/compute", {"project": "exp", "compute": ["a"]}, tok=admin)
+            status, _, body = self.call(self.lan + "/project/compute", {"project": "exp", "compute": ["a"]}, tok=amy)
             self.assertEqual(status, 409, body)
             self.assertTrue(json.loads(body).get("standby"))
             with self.assertRaises(K.ConfigError):
@@ -2084,6 +2092,7 @@ class AuthTest(_AuthFixture, MediumTest):
             run.assert_not_called()
             # 管理员也不信请求里的 home：按 pool.domain_home 定的盘代办（#699）
             boss = make_token("boss", role="admin", scopes=("admin", "project"))
+            PJ.set_owner("exp", "boss", "boss")
             st, _, r = self.call(self.lan + "/reg/rm", {"host": "domain", "home": "/fake", "project": "exp",
                                                      "items": [{"root": "/disk2/exp", "jobs": "other.txt"}]}, tok=boss)
             self.assertEqual(st, 200, r)
@@ -2141,7 +2150,9 @@ class AuthTest(_AuthFixture, MediumTest):
             self.assertNotIn("other", json.loads(payload_u)["out"])
             self.assertEqual(each.call_count, 2)
 
-        # 3. 管理员仍可对任意项目设/撤优先
+        # 管理员只能给自己名下或无主项目设优先。
+        self.assertEqual(self.call(self.lan + "/sched/focus", {"project": "exp"}, tok=admin)[0], 403)
+        PJ.set_owner("exp", "boss", "boss")
         self.assertEqual(self.call(self.lan + "/sched/focus", {"project": "exp"}, tok=admin)[0], 200)
         self.assertIn("exp", K.sched()["focus"])
 
@@ -2291,6 +2302,7 @@ class AuthTest(_AuthFixture, MediumTest):
             self.assertEqual(code_r, 200, payload_r)
             self.assertNotIn("secret-bob", json.loads(payload_r)["out"])
             # 管理员保留全部指令回显
+            PJ.set_owner("exp", "boss", "boss")
             code_a, _, payload_a = self.call(self.lan + "/api/override/pause", {"target": "exp", "hosts": ["a"]}, tok=admin)
             self.assertEqual(code_a, 200, payload_a)
             self.assertIn("secret-bob", json.loads(payload_a)["out"])
@@ -2353,14 +2365,20 @@ class AuthTest(_AuthFixture, MediumTest):
         PJ.put_config("exp", 'id = "exp"\n', owner="amy")
         K.hosts_file().write_text('[[hosts]]\nid = "a"\nssh = "remote-a"\nusers = ["amy"]\n')
         later = time.time() + 3600
+        self.assertEqual(self.call(self.lan + "/sched/pause", {"project": "exp"}, tok=admin)[0], 403)
+        PJ.set_owner("exp", "boss", "boss")
         self.assertEqual(self.call(self.lan + "/sched/pause", {"project": "exp"}, tok=admin)[0], 200)
+        PJ.set_owner("exp", "amy", "boss")
         self.assertEqual(K.pause_by(), {"exp": "boss"})
         for path, data in (("/sched/resume", {"project": "exp"}), ("/api/override/resume", {"target": "exp"}),
                            ("/sched/pause", {"project": "exp", "until": later}), ("/api/override/pause", {"target": "exp", "until": later})):
             self.assertEqual(self.call(self.lan + path, data, tok=amy)[0], 403, path)
         self.assertEqual(K.sched()["pause"], {"exp": None})                  # 还是管理员那条：无期限、记着管理员
         self.assertEqual(K.pause_by(), {"exp": "boss"})
+        self.assertEqual(self.call(self.lan + "/sched/resume", {"project": "exp"}, tok=admin)[0], 403)
+        PJ.set_owner("exp", "boss", "boss")
         self.assertEqual(self.call(self.lan + "/sched/resume", {"project": "exp"}, tok=admin)[0], 200)
+        PJ.set_owner("exp", "amy", "boss")
         self.assertEqual(K.pause_by(), {})
         self.assertEqual(self.call(self.lan + "/sched/pause", {"project": "exp", "until": later}, tok=amy)[0], 200)
         self.assertEqual(K.pause_by(), {"exp": "amy"})
@@ -2401,7 +2419,10 @@ class AuthTest(_AuthFixture, MediumTest):
             self.assertEqual(self.call(self.lan + "/api/override/pause", {"target": "exp", "hosts": ["b"]}, tok=amy)[0], 200)   # once 不算
             self.assertEqual(each.call_args.args[:4], ("add", "pause", "exp", ["b"]))
             self.assertEqual((each.call_args.kwargs["by"], each.call_args.kwargs["expect_by"]), ("amy", "amy"))
+            self.assertEqual(self.call(self.lan + "/api/override/resume", {"target": "exp", "hosts": ["a"]}, tok=admin)[0], 403)
+            PJ.set_owner("exp", "boss", "boss")
             self.assertEqual(self.call(self.lan + "/api/override/resume", {"target": "exp", "hosts": ["a"]}, tok=admin)[0], 200)
+            PJ.set_owner("exp", "amy", "boss")
             self.assertEqual((each.call_args.kwargs["by"], each.call_args.kwargs["expect_by"]), ("boss", None))
         self.assertEqual(O.sched_view([{"id": h, "status": {"t": 1, "overrides": o, "share": {"weight": {}, "use": {}, "wait_cap_min": 30, "half_life_h": 24}}}
                                        for h, o in ov.items()], [{"id": "exp"}], time.time())["projects"][0]["paused"],
@@ -2645,8 +2666,8 @@ class AuthTest(_AuthFixture, MediumTest):
         st_a, _, bd_a = self.call(self.lan + "/p/own/events.json", tok=admin)
         self.assertEqual(st_a, 200, bd_a)
         ev_a = json.loads(bd_a)
-        # #479：管理员视角同样按 admin_projects 裁剪 colors 与 clean_occ（own 属 amy 被隐藏，secret-proj 因 bob 未开账号算无主项目保留）
-        self.assertEqual(ev_a["colors"], {"secret-proj": "#222222"})
+        # 项目直达保留关联项目和同机占用的配色。
+        self.assertEqual(ev_a["colors"], {"own": "#111111", "secret-proj": "#222222"})
         self.assertEqual({x["p"] for x in ev_a["occ"]["h-shared"]}, {"secret-proj"})
         self._check_record_and_borrow_visibility(amy, admin, now)
 
@@ -2729,7 +2750,8 @@ class AuthTest(_AuthFixture, MediumTest):
                 st, _, bd = self.call(self.lan + path, body=body, tok=admin)
                 self.assertEqual(st, 403, f"{path} 应 403 硬拦截他人私有机，实际 {st}: {bd}")
         st_qls, _, bd_qls = self.call(self.lan + "/api/queue/ls?project=p-boss&host=ext-amy", tok=admin)
-        self.assertEqual(st_qls, 403, bd_qls)
+        self.assertEqual(st_qls, 200, bd_qls)
+        self.assertEqual(json.loads(bd_qls)["queues"], [])
 
     def test_standby_precedes_object_permissions(self):
         amy = make_token("amy", role="user", scopes=("project",))
@@ -3508,6 +3530,7 @@ class RegRouteTest(_RegsFixture, MediumTest):
         threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         base = f"http://127.0.0.1:{srv.server_address[1]}"
         try:
+            save_json(state_dir() / "snapshot.json", {"regs": [{"host": "a", "queues": [{"root": "/r", "jobs": "q.txt", "project": "p1"}]}]})
             post = lambda act, b: urllib.request.urlopen(post_req(f"{base}/reg/{act}", json.dumps(b).encode()))  # noqa: E731
             with mock.patch.dict(os.environ, {"LABMON_LAN": "off"}), self.assertRaises(urllib.error.HTTPError) as e:
                 post("rm", {"host": "a", "project": "p1", "items": [{"root": "/r", "jobs": "q.txt"}]})
@@ -4774,6 +4797,9 @@ class ResetHistApiTest(LargeTest):
                          ("p_alice", "heavy", "train"))
 
         # 4. all 目标（#479）：管理员 reset-hist all 自动排除他人私有机 ext1（绝不写入 alice 私有机），同时核对 ext1 的 _hist_payload 只透传 p_alice 的 resets
+        st, _ = self._post(base, "/api/worker/reset-hist", admin_tok, {"host": "all", "project": "p_bob", "tag": "t_bob"})
+        self.assertEqual(st, 403)
+        PJ.set_owner("p_bob", "boss", "boss")
         with mock.patch.object(WC, "ssh", side_effect=spy_ssh):
             st, out = self._post(base, "/api/worker/reset-hist", admin_tok, {
                 "host": "all", "project": "p_bob", "tag": "t_bob",

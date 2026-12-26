@@ -850,7 +850,7 @@ class ColabHostDaemonAndAuthTest(MediumTest):
             token=prov_tok,
         )
         self.assertEqual((c_hb, hb["ok"]), (200, True))
-        # 第 4 名成员 dave 可见 /host 并可一键收编手工热卡；非成员 eve 与非成员管理员 boss 均 403
+        # 普通成员可查看供给状态，只有池主能收编。
         c_d, d_view = _http_json(port, "GET", f"/api/colab/pools/{pid}/host", token=t_dave)
         self.assertEqual(c_d, 200)
         self.assertNotIn("stoppable", d_view["manual_sessions"][0])
@@ -861,7 +861,9 @@ class ColabHostDaemonAndAuthTest(MediumTest):
         self.assertEqual(d_view["adoptable_sessions"][0]["name"], "manual-shared")
         self.assertEqual(_http_json(port, "GET", f"/api/colab/pools/{pid}/host", token=t_eve)[0], 403)
         self.assertEqual(_http_json(port, "GET", f"/api/colab/pools/{pid}/host", token=t_boss)[0], 403)
-        c_ad, ad = _http_json(port, "POST", f"/api/colab/pools/{pid}/adopt", {"session_name": "manual-shared"}, token=t_dave)
+        for token in (t_dave, t_boss):
+            self.assertEqual(_http_json(port, "POST", f"/api/colab/pools/{pid}/adopt", {"session_name": "manual-shared"}, token=token)[0], 403)
+        c_ad, ad = _http_json(port, "POST", f"/api/colab/pools/{pid}/adopt", {"session_name": "manual-shared"}, token=t_alice)
         self.assertEqual(c_ad, 200, ad)
         self.assertTrue(ad["ok"])
         # 仅池主可轮换令牌，普通成员 dave 403

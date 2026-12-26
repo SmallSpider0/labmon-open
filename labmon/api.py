@@ -456,6 +456,7 @@ def _ephemeral_host_rows(who: U.Ident | None, snap_raw: dict, project: str | Non
         e_gpus = e_info.get("gpus") if isinstance(e_info, dict) else None
         eph_out.append({
             **_host_gpu_notes(e),
+            **(U.host_permissions(who, e) if who and U.full_view(who) else {}),
             "public_root": storage.public_root(e, home_kind=ec.home[0]) if ec.runner == "worker" else "", "project_root": "",
             "id": str(e["id"]),
             "label": e.get("label") or str(e["id"]),
@@ -491,7 +492,7 @@ def _configured_host_rows(who: U.Ident | None, act: list[dict], full: dict, pm: 
     out = []
     for raw in user_hosts():
         hid = str(raw.get("id"))
-        if is_other_private_host(raw, who) or (allowed is not None and hid not in allowed):
+        if (not U.full_view(who) and is_other_private_host(raw, who)) or (allowed is not None and hid not in allowed):
             continue
         if scope is not None and (raw.get("returned") or hid not in scope["hosts"]):
             continue
@@ -552,6 +553,8 @@ def _configured_host_rows(who: U.Ident | None, act: list[dict], full: dict, pm: 
             "state_text": _host_state_text(raw, se),
             "gpus_text": "-" if raw.get("returned") else _gpus_summary(se_gpus, info=se_info),
         }
+        if who is not None and U.full_view(who):
+            row.update(U.host_permissions(who, h))
         if not raw.get("returned"):
             row.update(_host_gpu_notes(se))
         if can_mgr:
@@ -596,6 +599,7 @@ def _pool_row(p: dict, full: dict, snap_hosts: dict, who: U.Ident | None) -> dic
     host = next((full[k] for k in members if full.get(k, {}).get("data_root")), {})
     p_tags = [{"k": "pool", "text": "共有池·独占" if p["exclusive"] else "共有池·开放"}]
     return {
+        **(U.management_fields(p.get("owner"), U.can_manage_pool(who, p)) if U.full_view(who) else {}),
         "id": p["id"], "host_id": p["host_id"], "label": p["label"], "hosts": p["hosts"],
         "active_hosts": p["active_hosts"], "exclusive": p["exclusive"], "worker_home": p["worker_home"],
         "data_root": host.get("data_root"), **_directory_fields(who, host, p, full),
@@ -613,14 +617,14 @@ def _colab_pool_rows(who: U.Ident | None, scope: Mapping[str, Any] | None = None
     try:
         from . import colabpool as CLP
         raw = CLP.list_pools_for_user(who)
-        avail = filter_available_colab_pools(raw)
+        avail = raw if U.full_view(who) else filter_available_colab_pools(raw)
         if isinstance(scope, Mapping) and scope.get("restricted"):
             allowed = {str(x) for x in (scope.get("colab_pools") or []) if isinstance(x, str)}
             avail = [p for p in avail if str(p.get("pool_id") or "") in allowed]
         CLP.attach_my_drive(avail, who, links=False)
     except Exception:  # noqa: BLE001 — Colab 池读库异常时降级为空，不阻断主 hosts 列表
         return []
-    return [colab_pool_summary(p) for p in avail]
+    return [{**colab_pool_summary(p), **(U.management_fields(p["owner"], U.can_manage_pool(who, p["pool_id"])) if U.full_view(who) else {})} for p in avail]
 
 
 def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
@@ -655,12 +659,14 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
         allowed = U._storage_hosts(who, U.access(who, snap_raw), visible_pools)
         act = [h for h in act_all if str(h["id"]) in allowed]
     else:
-        act = own_hosts(who, hosts=act_all)
+        act = act_all if U.full_view(who) else own_hosts(who, hosts=act_all)
+        if who is not None:
+            visible_pools = {k: p for k, p in pm.items() if P.pool_visible(who, p)}
     scope = PJ.compute_scope(project, who=who, hosts=act_all, pool_map=pm) if project else None
     if scope is not None:
         act = [h for h in act if str(h.get("id")) in scope["hosts"]]
     snap_hosts = {str(e["id"]): e for e in snap_raw.get("hosts") or [] if isinstance(e, dict) and e.get("id")}
-    out = _configured_host_rows(who, act, full, pm, scope, allowed, snap_raw, snap_hosts)
+    out = _configured_host_rows(who, act, full, visible_pools, scope, allowed, snap_raw, snap_hosts)
     p_out = [_pool_row(p, full, snap_hosts, who) for p in visible_pools.values() if scope is None or p["id"] in scope["pools"]]
     cp_out = _colab_pool_rows(who, scope)
 
@@ -763,6 +769,8 @@ def controllable_hosts_for_project(who: U.Ident | None, project: str, *, may: _M
                 continue
         elif who is not None and who.role != "admin" and not U.may_host(who, hid):
             continue
+        if who is not None and who.role == "admin" and not U.can_manage_host(who, h):
+            continue
         if not U.can_host_project(who, h, project, own_projs=own_p):
             continue
         out.append(h)
@@ -791,9 +799,13 @@ def target_override(who: U.Ident, target: str, pause: bool, until: float | None,
     with HOSTS_LOCK:
         U.recheck(who, "admin", admin=True)
         LS.need("修改算力池或主机暂停")
+        from . import colabpool as CLP
+        if CLP.is_colab_pool_entry(target):
+            U.need_host_manage(who, target)
         try:
             pool = resolve_pool(target, who=who)
             if pool:
+                U.need_pool_manage(who, pool)
                 target = pool["host_id"]
             elif target not in {h["id"] for h in user_hosts()}:
                 raise ConfigError("请指定已登记的主机或算力池入口")
@@ -1681,7 +1693,7 @@ def _project_state(p: dict) -> str:
 def project_list(who: U.Ident) -> dict:
     """按工作台权限列出登记项目，快照只提供摘要，首次采集前也能查到 ID。"""
     snap = snapshot() or {}
-    visible = U.visible_project_owners(who, include_unowned=True)
+    visible = U.visible_project_owners(who, include_unowned=True, panoramic=True)
     active = {p["id"]: p for p in snap.get("projects") or []}
     archived = PJ.archived()
     rows: list[dict] = []
@@ -1698,7 +1710,11 @@ def project_list(who: U.Ident) -> dict:
                 title = pid
         state = "已归档" if pid in archived else _project_state(p)
         rows.append({"id": pid, "title": title, "owner": owner, "state": state})
-        relation = i18n.t("cli.reply_mine" if owner else "cli.reply_no_owner", who.lang)
+        if U.full_view(who):
+            rows[-1].update(U.project_permissions(who, pid), archived=pid in archived)
+            if pid in archived:
+                rows[-1]["revision"] = str(p.get("revision") or p["t"])
+        relation = owner if owner and owner != who.name else i18n.t("cli.reply_mine" if owner else "cli.reply_no_owner", who.lang)
         o.p(f"{pid}\t{title}\t{relation}\t{i18n.cli_label(state, who.lang)}")
     if not rows:
         o.p(i18n.t("cli.reply_empty", who.lang))
@@ -1714,7 +1730,7 @@ def announcement_fields(who: U.Ident, view: dict | None = None) -> dict:
 
 
 def status(pid: str, glob: dict | None = None, now: float | None = None, *,
-           viewer: str | None = None, raw_glob: dict | None = None) -> dict:
+           viewer: U.Ident | str | None = None, raw_glob: dict | None = None) -> dict:
     """labmon status（#52、#902）：项目快照（docs/schema.md）排成几段：各主机与卡、Colab 额度、各车道、运行中（进度、预计结束、此刻 CPU、日志最后一行）、
     排队的预计开始、最近失败、计划项、此刻的告警。glob：看的人能看的全局快照（users.view 过的），取各主机的保活与 CPU 配额（worker 状态，ka_lines、cpu_line）；
     raw_glob：可选未裁剪全局快照，仅用于按 r['project'] == pid 提取本项目自身在跑任务的实时 CPU 核数（解决删池/退池后无单机权限的普通用户漏显核数，绝不暴露他项或未授权主机信息）。
@@ -1732,6 +1748,9 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *,
     if viewer:
         from . import colabpool as CLP
         snap = CLP.filter_project_snapshot_for_viewer(snap, viewer)
+        if isinstance(viewer, U.Ident):
+            snap.update(U.project_permissions(viewer, pid))
+            viewer = viewer.name
     age = now - (snap.get("generated") or now)
     stale = (snap.get("thresholds") or {}).get("stale_s")
     head = f"[labmon] {snap.get('title') or pid}（{pid}）快照 {fmt_time(snap.get('generated') or now)}（{fmt_dur(age)}前）"
@@ -1950,6 +1969,9 @@ def records(pid: str, host: str | None = None, cat: str | None = None, q: str | 
     see：看的人能看哪些（users.visible）。data 是记录行。"""
     o = Out()
     psnap = load_json(PJ.out_dir(pid) / "snapshot.json", None) or {}
+    if who is not None and who.role != "admin":
+        from . import colabpool as CLP
+        psnap = CLP.filter_project_snapshot_for_viewer(psnap, who)
     sc = PJ.compute_scope(pid, who=who)
     pool_hids = sorted(sc.get("pool_host_ids") or ())
     hosts = list(dict.fromkeys([*(h["id"] for h in psnap.get("hosts") or [] if h.get("id")), *pool_hids]))

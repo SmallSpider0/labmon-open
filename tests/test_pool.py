@@ -1734,6 +1734,8 @@ class PoolGuiHttpTest(PoolHttpBase, PoolGuiBase, MediumTest):
         """HTTP 接口安全红线：内网管理员读写正常并唤醒采集；普通用户 403；公网（含开启 public_ops 管理员）一律 404；备用机写操作 409。"""
         # 开启 boss 的公网平台操作，验证池管理仍严格 lan=True 绝不随 public_ops 开放
         srv, call, lan_base, pub_base, admin_tok, user_tok = self._start_listeners(public_ops=True)
+        with U._edit() as d:
+            d["users"]["boss"]["fleet_person"] = "AA"
         with mock.patch.object(LS, "primary", return_value=True):
             # 1. 内网管理员读取 options、新建、编辑、删除
             st, data = call(lan_base, "GET", "/api/pools/options", admin_tok)

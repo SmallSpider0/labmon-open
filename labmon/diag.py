@@ -319,10 +319,10 @@ def _projection(target, viewer, lite, live_snapshot):
     if not raw:
         raise LookupError
     try:
-        users.need_project(viewer, pid)
+        users.need_project_read(viewer, pid)
     except users.Denied:
         return raw, {}, {}, "project_access"
-    view = views.filter_project_snapshot_for_viewer(raw, viewer)
+    view = views.filter_project_snapshot_for_viewer(raw, users.read_viewer(viewer, "all"))
     return raw, view, collect.project_lite_projection(view) if lite else view, "pool_visibility"
 
 

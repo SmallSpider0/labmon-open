@@ -2296,7 +2296,7 @@ def _guest_tpl(hosts: list[dict]) -> dict:
     return next((h for h in cand if not h.get("returned") and not h.get("borrow")), cand[0] if cand else {})
 
 
-POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "auto_renew")
+POOL_KEYS = ("owner", "label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "auto_renew")
 POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove", DOMAIN})   # DOMAIN：域的认领来源 id 与池 id 同一个命名空间（#671 B4）
 _UNSET = object()
 
@@ -2613,6 +2613,8 @@ def pools(data: dict | None = None) -> dict[str, dict]:
         bad = sorted(set(cast(dict[str, object], sec)) - set(POOL_KEYS))
         if bad:
             raise ConfigError(f"{hf} 的 [pools.{pid}] 不认识 {'、'.join(bad)}（能写的：{'、'.join(POOL_KEYS)}）")
+        if "owner" in sec and (not isinstance(sec["owner"], str) or not sec["owner"].strip()):
+            raise ConfigError(f"[pools.{pid}] owner 要写非空账号")
         raw_h = sec.get("hosts")
         if not isinstance(raw_h, list) or not raw_h or not all(isinstance(x, str) and x.strip() for x in raw_h):
             raise ConfigError(f"{hf} 的 [pools.{pid}] 必须写非空 hosts = [\"主机 id\", ...]")
@@ -2665,6 +2667,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
         out[pid] = {
             "id": pid,
             "host_id": pool_host_id(pid),
+            **({"owner": sec["owner"].strip()} if sec.get("owner") else {}),
             "label": label,
             "hosts": hids,
             "active_hosts": active_hids,

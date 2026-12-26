@@ -12,7 +12,7 @@
 作用域（SCOPES）：read 只读；project 项目的写操作（立即采集、调度、登记、归档、改配置），含 read；deploy 部署核对（读与立即采集，核对通过后推进问题报告为已部署，#657），含 read；
 backup 备份（#163），含 read；reports 总控的等待：读问题报告元数据（#200），按已关闭的公开单号把回执推进为已修复（#657）；admin 全部，默认 1 小时过期（内网显式签发可长期有效）。另有只给浏览器会话的 account：改自己的口令、管自己的令牌（令牌不能再造令牌）。
 实际权限 = 令牌的作用域（会话取角色的全部）∩ 角色能做的（ROLE_SCOPES：管理员全部，普通用户只读与项目）。
-普通用户的项目写操作另按对象核（#167）：只能动自己是主人的项目（owns，owner_of），只能用主机清单里列着他的主机（may_host，config.host_users），
+普通用户的项目写操作另按对象核（#167）：只能动自己是主人的项目（can_write_project，owner_of），只能用主机清单里列着他的主机（may_host，config.host_users），
 清单登记按全局快照的 regs 认是谁的（need_reg、need_list）；serve.Handler._own 按路由表的 own 列调这几个。看的也只有自己的（access、view、visible）。
 入口（ENTRIES）：lan 内网入口，public 公网入口（管理员可按账号允许平台操作）（只绑回环，给隧道接）。
 """
@@ -32,10 +32,10 @@ import struct
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
-from typing import Any, Iterable, Mapping, cast
+from typing import Any, Iterable, Mapping, TypeVar, cast
 
 from . import caps as CP
 from . import disk as DK
@@ -104,6 +104,17 @@ class Ident:
     key: str
     cookie: str | None = None
     lang: str = "auto"  # 鉴权时取账号偏好，HTTP 投影时使用本次协商值
+    view_scope: str = "default"
+
+
+def full_view(who: object) -> bool:
+    """仅管理员的只读投影可扩展范围。写守卫不读取此字段。"""
+    return getattr(who, "role", None) == "admin" and getattr(who, "view_scope", None) == "all"
+
+
+def read_viewer(who: Ident, scope: str) -> Ident:
+    """在请求内派生查看者，避免复用身份时把全景带到下一次请求。"""
+    return replace(who, view_scope="all" if who.role == "admin" and scope == "all" else "default")
 
 
 def path() -> Path:
@@ -1644,11 +1655,11 @@ def owner_of(pid: str, users: dict | None = None) -> str | None:
     return _key(_read()["users"] if users is None else users, o) if o else None
 
 
-def visible_project_owners(who: Ident, users: dict | None = None, *, include_unowned: bool = False) -> dict[str, str | None]:
+def visible_project_owners(who: Ident, users: dict | None = None, *, include_unowned: bool = False, panoramic: bool = False) -> dict[str, str | None]:
     """工作台与项目清单共用同一份登记归属。只有管理员日常视图还列无主项目。"""
     u_map = _read()["users"] if users is None else users
     owners = (who.name, None) if include_unowned and who.role == "admin" else (who.name,)
-    return {pid: owner for pid in PJ.registered() if (owner := owner_of(pid, u_map)) in owners}
+    return {pid: owner for pid in PJ.registered() if (owner := owner_of(pid, u_map)) in owners or (panoramic and full_view(who))}
 
 
 def admin_projects(who: Ident, users: dict | None = None) -> set[str]:
@@ -1658,9 +1669,42 @@ def admin_projects(who: Ident, users: dict | None = None) -> set[str]:
     return set(visible_project_owners(who, users, include_unowned=True))
 
 
-def owns(who: Ident, pid: str) -> bool:
-    """能不能动这个项目：管理员都能；普通用户要是它的主人（owner_of）。"""
-    return who.role == "admin" or owner_of(pid) == who.name
+def can_write_project(who: Ident, pid: str) -> bool:
+    """项目写权只认当前归属。无主项目由管理员负责。"""
+    owner = owner_of(pid.strip())
+    return _is(owner, who.name) or (owner is None and who.role == "admin")
+
+
+def can_manage_project_lifecycle(who: Ident, pid: str, action: str) -> bool:
+    """删除还须在登记锁内校验归档版本。"""
+    return who.role == "admin" and (action == "owner" or (action == "delete" and pid in PJ.archived()))
+
+
+def need_project_read(who: Ident, pid: str, *, new_ok: bool = False) -> None:
+    if who.role != "admin":
+        need_project(who, pid, new_ok=new_ok)
+
+
+def management_fields(owner: str | None, allowed: bool) -> dict:
+    return {"owner": owner, "can_manage": allowed, "readonly": not allowed}
+
+
+def project_permissions(who: Ident, pid: str) -> dict:
+    return management_fields(owner_of(pid), can_write_project(who, pid))
+
+
+def can_manage_pool(who, pool: Mapping[str, Any] | str) -> bool:
+    """Colab 以池号中的账号为准，算力池以当前登记的 owner 为准。无主池属实验室。"""
+    from . import colabpool as CLP
+    if isinstance(pool, str):
+        return CLP.is_owner(pool, who)
+    owner = pool.get("owner")
+    return _is(owner, who.name) if owner else who.role == "admin"
+
+
+def need_pool_manage(who: Ident, pool: Mapping[str, Any] | str) -> None:
+    if not can_manage_pool(who, pool):
+        raise Denied(403, "只有池主能管理这个池")
 
 
 def _ephemeral_member(who: Ident, h: Mapping[str, Any]) -> bool:
@@ -1676,11 +1720,11 @@ def ephemeral_projects(h: Mapping[str, Any], *, who: Ident | None = None) -> set
         from .colab_pool.leases import slot_projects
         slots = slot_projects(h["colab_pool"], h.get("id"), h.get("instance_id"))
         if slots is not None:
-            if who is None or who.role == "admin":
+            if who is None:
                 return slots
-            return {pid for pid in slots if owns(who, pid)}
+            return {pid for pid in slots if can_write_project(who, pid)}
     pid = str(h.get("project") or "")
-    return {pid} if pid and (who is None or owns(who, pid)) else set()
+    return {pid} if pid and (who is None or can_write_project(who, pid)) else set()
 
 
 def may_host(who: Ident, hid: str) -> bool:
@@ -1696,8 +1740,13 @@ def may_host(who: Ident, hid: str) -> bool:
         return CLP.is_member(str(hid), who)
     if who.role == "admin":
         if is_entry(str(hid)):
-            return True
+            pool = resolve_pool(str(hid), who=who)
+            return not pool or can_manage_pool(who, pool)
         raw = next((h for h in user_hosts() if str(h.get("id")) == str(hid)), None)
+        if raw is None:
+            from . import ephemeral as EP
+            if eph := EP.active_agent_host(str(hid)):
+                return can_manage_host(who, eph)
         return not is_other_private_host(raw, who)
     from .pool import member, user_pool_hosts         # pool 在顶层 import 本模块
     if is_entry(str(hid)):
@@ -1763,9 +1812,9 @@ def access(who: Ident, snap: dict | None = None) -> Access:
 
 def need_project(who: Ident, pid: str, new_ok: bool = False) -> None:
     """要动项目 pid：不是主人抛 Denied(403)。new_ok：还没登记的也放（第一次推就登记，主人是推的人）。"""
-    if who.role == "admin" or owns(who, pid) or (new_ok and not PJ.cfg_file(pid).is_file() if PJ.ID_RE.fullmatch(pid or "") else False):
+    if can_write_project(who, pid) or (new_ok and PJ.ID_RE.fullmatch(pid or "") and not PJ.cfg_file(pid).is_file()):
         return
-    raise Denied(403, f"项目 {pid} 不是你的：只有它的主人与管理员能动它（要接手找管理员在项目「管理」里换主人）")
+    raise Denied(403, f"项目 {pid} 不是你的：只有项目主人能修改（要接手找管理员在项目「管理」里换主人）")
 
 
 def need_room(who: Ident, pid: str) -> None:
@@ -1779,7 +1828,9 @@ def need_room(who: Ident, pid: str) -> None:
         raise Denied(409, f"你名下已有 {n} 个项目（含已归档的，上限 {USER_PROJECTS} 个）：用不着的先归档，再找管理员永久删除，或请管理员登记")
 
 
-def need_host(who: Ident, hid: str) -> None:
+def need_host(who: Ident, hid: str, *, write: bool = False) -> None:
+    if write and who.role == "admin" and hid != DOMAIN:
+        need_host_manage(who, hid)
     if not may_host(who, hid):
         if who.role == "admin":
             raise Denied(403, f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用")
@@ -1803,22 +1854,33 @@ def can_share_public_host(h: Mapping[str, Any]) -> bool:
 
 def can_manage_host(who: Ident | None, h: Mapping[str, Any] | None) -> bool:
     """主机管理权唯一判定（管理权与使用权彻底解耦，#481）：
-    - 临时 Agent 主机（source == 'ephemeral'）：管理员可管理，普通成员须拥有全部在用项目；
+    - 临时 Agent 主机须能写全部在用项目，绑定池时还须是池主；
     - 个人主机（is_personal_host，含已共享的个人独立机与 member_auto）：严格仅机主本人（host_owner == who.name）可管理，
       即便管理员被机主显式列入 users 白名单也一律无管理权；
     - 非个人主机（公共固定独立机、集群机、借用机）：仅管理员可管理。"""
     if who is None:
         return True
     if h is not None and CP.host_caps(h).source == "ephemeral":
-        if who.role == "admin":
-            return True
+        pool = h.get("colab_pool") or h.get("personal_pool")
+        if pool and not can_manage_pool(who, pool):
+            return False
         if not _ephemeral_member(who, h):
             return False
         bound = ephemeral_projects(h)
-        return bool(bound) and all(owns(who, pid) for pid in bound)
+        return bool(bound) and all(can_write_project(who, pid) for pid in bound)
     if is_personal_host(h):
         return _is(host_owner(h), who.name)
     return who.role == "admin"
+
+
+def host_permissions(who: Ident, h: Mapping[str, Any]) -> dict:
+    from . import colabpool as CLP
+    owner = host_owner(h)
+    if pool := h.get("colab_pool") or h.get("personal_pool"):
+        owner = CLP.colab_pool_owner(pool)
+    elif CP.host_caps(h).source == "ephemeral" and h.get("project"):
+        owner = owner_of(h["project"])
+    return management_fields(owner, can_manage_host(who, h))
 
 
 def is_non_owner_personal(who: Ident | str | None, h: Mapping[str, Any] | None) -> bool:
@@ -1834,7 +1896,7 @@ def is_non_owner_personal(who: Ident | str | None, h: Mapping[str, Any] | None) 
 
 def can_host_project(who: Ident | None, h: Mapping[str, Any] | None, pid: str, *, own_projs: set[str] | None = None) -> bool:
     """who 在主机 h 上是否允许操作项目 pid（唯一判定，#481）：
-    - 临时 Agent 主机（source == 'ephemeral'）：仅允许操作绑定项目，拼卡时普通成员仅限本人槽位，池内管理员可操作全部在用槽位；
+    - 临时 Agent 主机（source == 'ephemeral'）：仅允许操作绑定项目，拼卡时仅限有项目写权的槽位；
     - 非个人主机、who 为 None 或 who 为该机机主本人：返回 True；
     - who 为该个人主机的非机主使用者（含被共享管理员）：仅当 pid 归属 who 本人项目（管理员为 admin_projects，普通用户为 access.projects）返回 True。"""
     if h is not None and CP.host_caps(h).source == "ephemeral":
@@ -1864,7 +1926,21 @@ def need_host_project(who: Ident | None, hid: str, pid: str, *, host_cfg: dict |
 
 def need_host_manage(who: Ident, hid: str) -> None:
     """要求 who 对主机 hid 拥有管理权（worker start/stop/limit、整机 drain/undrain、host return/restore 共用，#481/#739）：
-    临时 Agent 主机放行全部在用项目的共同主人与管理员；个人主机严格仅放行 owner 本人（含被共享管理员在内一律 403）；非个人主机仅放行管理员。"""
+    临时 Agent 主机复核全部槽位和池归属；个人主机严格仅放行 owner 本人（含被共享管理员在内一律 403）；非个人主机仅放行管理员。"""
+    from . import colabpool as CLP
+    hid = hid.strip()
+    if CLP.is_colab_pool_entry(hid):
+        pool_id, _ = CLP.split_colab_target(hid)
+        need_pool_manage(who, pool_id)
+        return
+    if is_entry(hid):
+        try:
+            pool = resolve_pool(hid, who=who)
+        except ConfigError as exc:
+            raise Denied(400, str(exc)) from exc
+        if pool:
+            need_pool_manage(who, pool)
+        return
     raw = next((h for h in user_hosts() if str(h.get("id")) == str(hid)), None)
     if raw is None:
         from . import ephemeral as EP
@@ -1890,7 +1966,7 @@ def need_external_host(who: Ident, hid: str) -> dict:
     from .config import host_defaults
     raw = next((h for h in user_hosts() if str(h.get("id")) == str(hid)), None)
     if who.role != "admin":
-        if not raw or not is_external_host(raw) or not _is(host_owner(raw), who.name):
+        if not raw or not is_external_host(raw) or not can_manage_host(who, raw):
             raise Denied(403, "只能管理你自己名下的外部主机")
         return host_defaults(raw)
     if not raw:
@@ -1932,27 +2008,27 @@ def reg_projects(snap: dict, root: str, jobs: str, host: str | None = None) -> s
             for q in x.get("queues") or [] if same_list(q, root, jobs)}
 
 
-def need_list(who: Ident, root: str, jobs: str, pid: str, snap: dict | None = None) -> None:
+def need_list(who: Ident, root: str, jobs: str, pid: str, snap: dict | None = None, *,
+              host: str | None = None) -> None:
     """worker add、搬登记（普通用户）：同一条清单已登记在别的项目名下时拒绝（worker add 会把别处的登记搬过来、改成这个项目）。"""
-    if who.role == "admin":
-        return
     if is_win_relative(jobs):
         raise Denied(400, "清单文件 JOBS 不能依赖当前盘符或盘内当前目录")
     if not is_abs_path(root):
         raise Denied(400, "清单目录 ROOT 要用绝对路径")
-    other = reg_projects(snapshot() if snap is None else snap, root, jobs) - {pid}
+    # 独立主机的同名路径不共享文件。冲突信息不暴露另一项目名。
+    cfg = next((h for h in all_hosts() if h["id"] == host), None) if host else None
+    local = bool(cfg and CP.host_caps(cfg).home[0] != "shared")
+    other = reg_projects(snapshot() if snap is None else snap, root, jobs, host if local else None) - {pid}
     if other:
         raise Denied(403, f"{_nrm(root)}/{_nrm(jobs)} 已登记在别的项目名下：换一条清单，或找管理员")
 
 
 def need_reg(who: Ident, hid: str, root: str, jobs: str, pid: str | None = None, snap: dict | None = None) -> str | None:
     """worker rm、移除与搬走登记（普通用户）：看板上 hid 这台的这条登记要属于他的项目（pid 给了还要正是 pid）；看板还没看到的拒绝，下一轮采集后再试。"""
-    if who.role == "admin":
-        return
     ps = reg_projects(snapshot() if snap is None else snap, root, jobs, hid)
     if not ps:
         raise Denied(403, f"看板上 {hid} 还没有 {_nrm(root)}/{_nrm(jobs)} 这条登记（刚登记的等下一轮采集，约 1 分钟后再试）")
-    if len(ps) != 1 or (pid and ps != {pid}) or not all(p and owns(who, p) for p in ps):
+    if len(ps) != 1 or (pid and ps != {pid}) or not all(p and can_write_project(who, p) for p in ps):
         raise Denied(403, f"{hid} 上的 {_nrm(root)}/{_nrm(jobs)} 登记归属不一致或不属于你的项目")
     return next(iter(ps))
 
@@ -2036,6 +2112,9 @@ def _host_visibility(
         if not _host_colab_pool_allowed(h, mcp, hc=hc):
             hidden.add(hid)
             continue
+        # 虚拟池只核实时成员资格，项目绑定仅适用于实体卡。
+        if CLP.is_colab_pool_id(hid) and h.get("colab_pool") == hid:
+            continue
         if hc.source == "ephemeral":
             # 池主可只读查看供给的在线卡，项目明细与操作权限仍单独校验。
             bound = ephemeral_projects(h)
@@ -2058,10 +2137,61 @@ def _wait_summary(reason, *, dependency=False):
     return None
 
 
+_SECRET_FIELDS = frozenset({
+    "password", "passwd", "pw", "secret", "token", "api_key", "private_key", "ssh_key", "webhook",
+    "webhook_url", "oauth", "credentials", "authorization", "cookie", "push_key", "push_url",
+})
+_SECRET_TEXT = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
+    r"|\b(?:lm|lmcp|lma)_[\w-]{32,}|\bGOCSPX-[\w-]+|\bBearer\s+[\w.~+/=-]+"
+    r"|(?:\b[\w-]{0,48}(?:password|passwd|api[_-]?key|token|secret|webhook(?:_url)?)['\"]?\s*[:=]\s*|"
+    r"--(?:password|api-key|token|secret|webhook)\s+)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)", re.I | re.S)
+
+
+_T = TypeVar("_T")
+
+
+def observation(value: _T) -> _T:
+    """输出前清理凭据。只复制有变动的分支，不改写共享快照与原始事件。"""
+    if isinstance(value, str):
+        if len(value) < 6 or not any(c in value for c in ("=", ":", "-", " ", "_", "\t")):
+            return value
+        return cast(_T, _SECRET_TEXT.sub("[已隐藏]", value))
+    if isinstance(value, dict):
+        result: dict = value
+        for key, item in value.items():
+            field = str(key).lower().replace("-", "_")
+            remove = (field in _SECRET_FIELDS or field.endswith(("_token", "_secret", "_private_key", "_webhook"))) and isinstance(item, str)
+            if field == "provider_state" and isinstance(item, dict) and "grab" in item:
+                # 调度内部记录可能含待启动命令。观测只取已按提交者投影的卡和任务。
+                cleaned = observation({k: v for k, v in item.items() if k != "grab"})
+            else:
+                cleaned = None if remove else observation(item)
+            if remove or cleaned is not item:
+                if result is value:
+                    result = value.copy()
+                if remove:
+                    del result[key]
+                else:
+                    result[key] = cleaned
+        return cast(_T, result)
+    if isinstance(value, (list, tuple)):
+        rows: list | None = None
+        for i, item in enumerate(value):
+            cleaned = observation(item)
+            if cleaned is not item:
+                if rows is None:
+                    rows = list(value)
+                rows[i] = cleaned
+        if rows is not None:
+            return cast(_T, tuple(rows) if isinstance(value, tuple) else rows)
+    return value
+
+
 def event_view(who: Ident):
     """先用 visible 筛选，再对普通用户隐藏原始详情、推送审计内容和跨项目等待文案。"""
     if who is None or who.role == "admin":
-        return lambda e: e
+        return observation
 
     def project(e):
         if e.get("kind") in ("notify", "session_notify"):
@@ -2075,12 +2205,7 @@ def event_view(who: Ident):
             if why:
                 return {**{k: v for k, v in e.items() if k != "detail"}, "msg": why, "why": why}
         return {k: v for k, v in e.items() if k != "detail"} if e.get("kind") in RAW_DETAIL_KINDS else e
-    return project
-
-
-_ADMIN_AUDIT_KINDS = frozenset({"report", "report_triage", "account", "hostcheck", "maint", "server", "notify", "session_notify"})
-_ADMIN_HOST_OPS_KINDS = frozenset({"disk"})
-_ADMIN_OPS_CATS = frozenset({"op", "keepalive", "borrow"})
+    return lambda e: observation(project(e))
 
 
 # visible 给出的筛选只读记录的这几个字段（records 的分类计数按它们的投影分组、每个投影只筛一次，#639）；筛选要读新字段时一并加进来
@@ -2098,17 +2223,10 @@ def _event_pool_allowed(e: dict, colab_pools: set[str] | None, pools: dict | Non
     return pools is None or pid in pools
 
 
-def _admin_event_filter(adm_projs: set[str], hidden: set[str], *, my_colab_pools: set[str] | None = None,
-                        project_id: str | None = None):
-    """管理员记录和项目时间线共用同一套事件权限（并按实时 Colab 池成员集合隔离他人私人池事件，R1 P1-1）。"""
-    # 单项目只扩展事件范围，主机权限、占用和配色仍按原项目集合计算。
-    if project_id:
-        adm_projs = adm_projs | {project_id}
-
+def _admin_event_filter(adm_projs: set[str], hidden: set[str], *, my_colab_pools: set[str] | None = None, private_pools=()):
+    """管理员默认范围按资源归属筛选，运维事件同样检查关联对象。"""
     def _see_admin(e: dict) -> bool:
         k = e.get("kind")
-        if k in _ADMIN_AUDIT_KINDS:
-            return True
         ehs = _event_hosts(e)
         if not hidden.isdisjoint(ehs) or not _event_pool_allowed(e, my_colab_pools):
             return False
@@ -2116,13 +2234,13 @@ def _admin_event_filter(adm_projs: set[str], hidden: set[str], *, my_colab_pools
             from . import colabpool as CLP
             if any(not CLP.target_allowed(h, my_colab_pools) for h in ehs):
                 return False
-        if k in _ADMIN_HOST_OPS_KINDS or cat_of(k) in _ADMIN_OPS_CATS or str(k or "").startswith("fleet_"):
-            return True
+        if e.get("pool_id") in private_pools or any(pool_id_of(h) in private_pools for h in ehs if is_pool_id(h)):
+            return False
         if k == "pool":
             return e.get("project") in adm_projs
         ps = _event_projects(e)
         if ps:
-            return any(p in adm_projs for p in ps)
+            return all(p in adm_projs for p in ps)
         return True
     _see_admin.fields = SEE_FIELDS
     return _see_admin
@@ -2139,14 +2257,19 @@ def visible(who: Ident, acc: Access | None = None, *, project_id: str | None = N
     - 普通用户看不到平台操作、保活、借用、共享盘、账号、hostcheck/maint/server/report_triage、组内服务器掉线恢复及带 who 的记录；
       问题报告（report）仅看本人提交；推送审计（notify / session_notify）严格仅看推给本人（to == who.name，大小写不敏感）；
       其余仅留与本人主机或项目有关的（_related）。
-    - 管理员保留问题报告、账号、看板服务与全员推送审计类事件；他人个人私有主机、非成员 Colab 池与他人临时主机的任何主机事件一律先过滤（含 disk/keepalive/op/borrow），
-      其余运维/组内/平台/共享盘事件放行；凡带项目归属的队列/调度/池/配置事件仅放行 admin_projects 和已授权单项目查询的 project_id。"""
+    - 管理员默认按资源归属过滤，包括关联项目的推送审计。全景可读全部，单项目排障保留相关项目与无项目归属的事件。"""
     from . import colabpool as CLP
     mcp = CLP.user_pool_ids(who)
     if who.role == "admin":
+        if full_view(who) and not project_id:
+            return lambda e: True
+        if project_id:
+            return lambda e: not _event_projects(e) or project_id in _event_projects(e)
         adm_projs = admin_projects(who)
         hidden, _ = _host_visibility(who, snapshot(), adm_projs, my_colab_pools=mcp)
-        return _admin_event_filter(adm_projs, hidden, my_colab_pools=mcp, project_id=project_id)
+        from . import config as CF
+        private = {pid for pid, p in CF.pools().items() if not can_manage_pool(who, p)}
+        return _admin_event_filter(adm_projs, hidden, my_colab_pools=mcp, private_pools=private)
     acc = acc or access(who)
     me_low = who.name.lower()
     pools = _visible_pools(who)
@@ -2168,6 +2291,18 @@ def visible(who: Ident, acc: Access | None = None, *, project_id: str | None = N
     return _see
 
 
+def record_filter(who: Ident, host: str | None, project: str | None):
+    """记录行和分类计数共用。按主机查询时由 records 再作精确匹配。"""
+    see = visible(read_viewer(who, "all") if host or project else who)
+    if not project:
+        return see
+
+    def matches(event: dict) -> bool:
+        return project in _event_projects(event) and see(event)
+    matches.fields = SEE_FIELDS
+    return matches
+
+
 def project_events_view(who: Ident, ev: dict, snap: dict, project_hosts: list[dict], *,
                         project_id: str | None = None) -> dict:
     """项目快照可能早于撤权。按当前查看者同时筛选主机分组、跨机记录和占用，再计算配色。"""
@@ -2175,11 +2310,17 @@ def project_events_view(who: Ident, ev: dict, snap: dict, project_hosts: list[di
     hosts = {h["id"]: h for h in project_hosts}
     hosts.update((h["id"], h) for h in snap.get("hosts") or [] if h.get("id"))
     scope_snap = {**snap, "hosts": list(hosts.values())}
+    if project_id and who.role == "admin":
+        who = read_viewer(who, "all")
     own, vis_hosts, allowed, acc, hidden = _view_scope(who, scope_snap)
     if acc is None:
         from . import colabpool as CLP
         keep: bool | set[str] = _admin_detail_hosts(who, scope_snap, vis_hosts)
-        see = _admin_event_filter(own, hidden, my_colab_pools=CLP.user_pool_ids(who), project_id=project_id)
+        if project_id:
+            see = visible(who, project_id=project_id)
+            allowed = allowed | set(ev["events"])
+        else:
+            see = _admin_event_filter(own, hidden, my_colab_pools=CLP.user_pool_ids(who))
     else:
         keep = False
         see = visible(who, acc)
@@ -2187,7 +2328,7 @@ def project_events_view(who: Ident, ev: dict, snap: dict, project_hosts: list[di
     events = {}
     for hid, rows in ev["events"].items():
         if hid in allowed:
-            events[hid] = [project_row(e) for e in rows if see(e) and _event_hosts(e) <= allowed]
+            events[hid] = [project_row(e) for e in rows if see(e) and (full_view(who) or _event_hosts(e) <= allowed)]
         elif not snap.get("hosts") and hid not in hidden:
             # 首次采集前仅能显示项目级暂停、优先，不能由旧项目快照授予主机权限。
             glob = [project_row(e) for e in rows if e.get("glob") and not _event_hosts(e) and see(e)]
@@ -3759,7 +3900,7 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
     blocked = acc.hidden if acc is not None else hidden
     mcp = my_colab_pools
 
-    if blocked or mcp is not None:
+    if blocked or mcp is not None or p.get("pool_alerts"):
         p = dict(p)
         pool_meta = p.pop("pool_alerts_i18n", {})
         orig_msgs = p.get("alert_msgs") or []
@@ -3822,6 +3963,8 @@ def _admin_detail_hosts(who: Ident, snap: dict | None, vis_hosts: set[str]) -> s
     """管理员视角下允许保留各人项目占用明细的主机 ID 集合（唯一实现，#550）：
     严格限定为管理员具有管理权的可见公共主机、算力池主机、临时主机与本人主机（复用 can_manage_host，配置优先于快照）；
     他人显式共享给管理员的个人独立主机（owner 非空且非当前管理员）不在其中，继续按仅本人项目脱敏。"""
+    if full_view(who):
+        return vis_hosts
     cfg_by_id: dict[str, dict] = {}
     try:
         for h in user_hosts():
@@ -3837,7 +3980,7 @@ def _admin_detail_hosts(who: Ident, snap: dict | None, vis_hosts: set[str]) -> s
     out: set[str] = set()
     for hid in vis_hosts:
         ref = cfg_by_id.get(hid) or snap_by_id.get(hid)
-        if ref is None or can_manage_host(who, ref):
+        if ref is None or CP.caps_of_entry(ref).source == "ephemeral" or can_manage_host(who, ref):
             out.add(hid)
     return out
 
@@ -4245,8 +4388,8 @@ def _view_scope(who: Ident, snap: dict | None, acc: Access | None = None) -> tup
     """计算当前查看者在全局快照中的唯一可见范围（#528，view / view_host_series / view_occ / project_events_view 共用）：
     返回 (own_projects, vis_hosts, occ_hosts, acc_or_none, hidden)。"""
     if who.role == "admin":
-        adm_projs = admin_projects(who)
-        hidden, _ = _host_visibility(who, snap, adm_projs)
+        adm_projs = set(PJ.registered()) if full_view(who) else admin_projects(who)
+        hidden = set() if full_view(who) else _host_visibility(who, snap, adm_projs)[0]
         vis_hosts = {str(h.get("id")) for h in (snap or {}).get("hosts") or []
                      if isinstance(h, dict) and h.get("id") and str(h.get("id")) not in hidden}
         return adm_projs, vis_hosts, vis_hosts, None, hidden
@@ -4914,7 +5057,7 @@ def view_pool_series(
     except ConfigError:
         return None
     pcfg = pm.get(pid)
-    if pcfg is None:
+    if pcfg is None or (who.role == "admin" and not PO.pool_visible(who, pcfg)):
         return None
     if who.role == "admin":
         res = PO.pool_series(pid, snap, range_key=range_key, is_admin=True, own_projs=None, pcfg=pcfg)
@@ -4937,6 +5080,14 @@ def _visible_pools(who: Ident) -> dict:
         return {}
 
 
+def _admin_pool_filter(who: Ident, pool_map: dict) -> dict | None:
+    """全景或没有私有池时保留历史池占用。日常视图同步裁剪主机引用与虚拟入口。"""
+    if full_view(who):
+        return None
+    visible = {pid: p for pid, p in pool_map.items() if can_manage_pool(who, p)}
+    return visible if len(visible) < len(pool_map) else None
+
+
 def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=None, people=None, times=None,
                   plan_from: float | None = None, plan_until: float | None = None, plan_only: bool = False,
                   pin_plans: set[tuple[str | None, str | None]] | None = None, meta: dict | None = None):
@@ -4948,7 +5099,7 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
             meta["plan_end"] = None
         return {}
     slots = {p["host_id"] for p in (snap.get("pool") or {}).get("pools") or []
-             if is_pool_id(p.get("host_id")) and (detail is not None or p.get("id") in (pools or ()))}
+             if is_pool_id(p.get("host_id")) and (pools is None or p.get("id") in pools)}
     visible = {k: v for k, v in raw.items() if (k in slots if is_pool_id(k) else str(k) in hosts)}
     if meta is not None:
         from . import overview as OV
@@ -5007,7 +5158,7 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
     if who.role == "admin":
         detail = _admin_detail_hosts(who, snap, vis_hosts)
         cleaned = _overview_occ(
-            snap, own_projs, occ_hosts, since, detail=detail,
+            snap, own_projs, occ_hosts, since, detail=detail, pools=_admin_pool_filter(who, pools()),
             exclude=_admin_private_projects(snap, own_projs, detail),
             plan_from=pf, plan_until=pu, plan_only=plan_only, meta=meta,
         )
@@ -5095,7 +5246,7 @@ def view_pool_queue(
     except ConfigError:
         return None
     pcfg = pm.get(pid)
-    if pcfg is None:
+    if pcfg is None or (who.role == "admin" and not PO.pool_visible(who, pcfg)):
         return None
     is_admin = (who.role == "admin")
     allowed_pools: dict[str, dict]
@@ -5237,12 +5388,14 @@ class _ProjectPeople:
 
 
 def _pool_member_account(account: str, cfg: dict, users_map: dict | None = None) -> bool:
+    if _is(account, cfg.get("owner")):
+        return True
     if users_map is not None:
         key = _key(users_map, account)
         if not key:
             return False
         if users_map[key].get("role") == "admin":
-            return True
+            return not cfg.get("owner")
     members = cfg.get("members") or ()
     return "*" in members or account.strip().lower() in members
 
@@ -5303,10 +5456,17 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     detail_hosts = _admin_detail_hosts(who, snap, vis_hosts)
     shared_views = _member_boards(who, snap.get("hosts") or [], vis_hosts - detail_hosts)
     exclude_projs = _admin_private_projects(snap, adm_projs, detail_hosts)
-    pool_view = pool_module.summary(snap.get("pool"), who)
+    pool_map = pools()
+    pool_view = pool_module.summary(snap.get("pool"), who, pool_map=pool_map)
+    visible_map = _admin_pool_filter(who, pool_map)
+    pool_ids = set(visible_map) if visible_map is not None else None
+    entries = _pool_entries(visible_map) if visible_map is not None else None
+    if visible_map is not None:
+        hidden.update(p["host_id"] for pid, p in pool_map.items() if pid not in visible_map)
 
     out = {k: v for k, v in snap.items() if k not in ("access", "host_notices", "notice_groups", "occ_meta")}
-    out["target_pause"] = _pause_view(snap, vis_hosts)
+    out["scope"] = who.view_scope
+    out["target_pause"] = _pause_view(snap, vis_hosts, entries)
     if av_map:
         out["avatars"] = av_map
     if my_colab is not None:
@@ -5316,12 +5476,12 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     out["hosts"] = [
         _clean_host(h, adm_projs, admin=True, lite=lite, shared_views=shared_views,
                     keep_others=(str(h.get("id")) in detail_hosts), exclude_projs=exclude_projs,
-                    vis_hosts=vis_hosts, my_colab_pools=my_colab_pools)
+                    vis_hosts=vis_hosts, vis_pools=pool_ids, my_colab_pools=my_colab_pools)
         for h in snap.get("hosts") or []
         if isinstance(h, dict) and str(h.get("id")) in vis_hosts
     ]
     if isinstance(snap.get("projects"), list):
-        out["projects"] = [_clean_proj_compute(p, hidden=hidden, my_colab_pools=my_colab_pools, lang=who.lang) for p in snap["projects"]
+        out["projects"] = [_clean_proj_compute(p, hidden=hidden, my_pools=pool_ids, my_colab_pools=my_colab_pools, lang=who.lang) for p in snap["projects"]
                            if isinstance(p, dict) and p.get("id") in adm_projs]
     if isinstance(snap.get("archived"), list):
         out["archived"] = [a for a in snap["archived"] if isinstance(a, dict) and a.get("id") in adm_projs]
@@ -5338,14 +5498,21 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
             for x in snap["regs"]
             if isinstance(x, dict) and str(x.get("host")) not in hidden
         ]
+    if full_view(who):
+        for key in ("projects", "archived"):
+            out[key] = [{**p, **project_permissions(who, p["id"])} for p in out.get(key) or ()]
+        configured = {h["id"]: h for h in user_hosts()}
+        for h in out["hosts"]:
+            ref = configured.get(h["id"], h)
+            h.update(host_permissions(who, ref))
     raw_detail_occ: dict | None = None
     if isinstance(snap.get("occ"), dict):
-        raw_detail_occ = {k: v for k, v in snap["occ"].items() if str(k) in detail_hosts or is_pool_id(k)}
+        raw_detail_occ = {k: v for k, v in snap["occ"].items() if str(k) in detail_hosts or (is_pool_id(k) and str(k) not in hidden)}
         occ_plan_until = (_occ_now(snap) + VIEW_LITE_OCC_PLAN_HOURS * 3600.0) if lite else None
-        pin_plans = _occ_pin_plans(snap, vis_hosts) if lite else None
+        pin_plans = _occ_pin_plans(snap, vis_hosts, pool_ids) if lite else None
         occ_meta: dict = {}
         out["occ"] = _overview_occ(
-            snap, adm_projs, vis_hosts, occ_since, detail=detail_hosts, exclude=exclude_projs,
+            snap, adm_projs, vis_hosts, occ_since, pools=visible_map, detail=detail_hosts, exclude=exclude_projs,
             plan_until=occ_plan_until, pin_plans=pin_plans, meta=occ_meta,
         )
         if "occ_meta" in occ_meta:
@@ -5538,7 +5705,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     from . import overview as OV
     from . import pool as PO
     my_colab = EP.colab_view(who.name)
-    my_colab_pools = CLP.user_pool_ids(who)
+    my_colab_pools = None if full_view(who) else CLP.user_pool_ids(who)
     colab_pools = CLP.overview_pools_for_user(who, snap=snap)
     av_map = avatars_map(who)
     rep_summary = report_summary(see=lambda e: can_see_report(who, e))
@@ -5565,7 +5732,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         out["person_colors"] = _build_person_colors(snap, vis_p, vis_a)
         _sync_view_disk_colors(out, out["person_colors"])
         out.update(announcements.announcements_view(who, util.now(), overview_data=out))
-        return _localize_view(out, who.lang, raw_hosts=raw_hosts)
+        return observation(_localize_view(out, who.lang, raw_hosts=raw_hosts))
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
     assert acc is not None
     person, _ = person_of(who.name)
@@ -5643,7 +5810,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     out["person_colors"] = _build_person_colors(snap, vis_p, vis_a)
     _sync_view_disk_colors(out, out["person_colors"])
     out.update(announcements.announcements_view(who, util.now(), overview_data=out))
-    return _localize_view(out, who.lang, raw_hosts=raw_hosts)
+    return observation(_localize_view(out, who.lang, raw_hosts=raw_hosts))
 
 
 def visible_ephemeral(who: Ident | None, snap: dict | None, project: str | None = None) -> list[dict]:
@@ -5655,7 +5822,7 @@ def visible_ephemeral(who: Ident | None, snap: dict | None, project: str | None 
     ephs = [e for e in raw if isinstance(e, dict) and e.get("id") and CP.caps_of_entry(e).source == "ephemeral"]
     if not ephs:
         return []
-    if who is None:
+    if who is None or full_view(who):
         return [_host_view_fields(e, _HOST_KEYS, None) for e in ephs
                 if not project or project in ephemeral_projects(e)]
     from . import colabpool as CLP

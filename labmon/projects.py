@@ -1064,11 +1064,11 @@ def archive(pid: str, psnap: dict | None, glob: dict | None, interval: float = 6
     by：谁做的（「看板页面上」「用命令行」），记进条目，labmon wait 报“已归档”时写上（archived_msg）。返回说明；不能归档或没做完报 ConfigError。
     who：看板上谁做的（users.Ident；None 是本机命令行）。普通用户（#16、#27、#535）项目级与只在某几台下的暂停只撤 users.pause_ok 说他能动的，
     同时撤掉本人项目的项目级优先与有权主机上的单机优先；管理员定的权重、无权主机上的优先与别人下的暂停留着（恢复后照旧生效）；
-    按主机撤暂停时另带 expect_by，快照晚了、那台已换人下的 worker 不撤。管理员全撤。"""
+    按主机撤暂停时另带 expect_by，快照晚了、那台已换人下的 worker 不撤。管理员归档前须有相关主机的管理权。"""
     glob = glob or {}
+    from . import users  # users 在模块级导入本模块
     pause_ok, may_host = None, None
     if who is not None and who.role != "admin":
-        from . import users                             # users 在模块级 import 本模块
         pause_ok = lambda h: users.pause_ok(cast(users.Ident, who), pid, h, glob)  # noqa: E731
         may_host = lambda h: users.may_host(cast(users.Ident, who), h)             # noqa: E731
     with HOSTS_LOCK, _reg_locked(), _locked():
@@ -1082,6 +1082,9 @@ def archive(pid: str, psnap: dict | None, glob: dict | None, interval: float = 6
         hovr = host_ovr(pid, glob)
         ovr = [(h, k) for h, k, _ in hovr if pause_ok is None or (k == "pause" and pause_ok(h)) or (k == "focus" and cast(Callable[[str], bool], may_host)(h))]
         left = [f"{h} 上的{'暂停' if k == 'pause' else '优先'}" for h, k, _ in hovr if (h, k) not in ovr]
+        if who is not None and who.role == "admin":
+            for hid in {r["host"] for r in regs} | {h for h, _ in ovr}:
+                users.need_host_manage(cast("Ident", who), hid)
         if (regs or ovr) and not L.check(force=True)["ok"]:
             raise ConfigError("本机不在内网：移除登记要连服务器，回到内网再归档")
         done, bad, skip = _remove_regs(regs, cast("Ident | None", who), pid if own or pause_ok is not None else None)

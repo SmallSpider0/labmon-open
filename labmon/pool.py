@@ -362,29 +362,29 @@ def member_block(pid: str, project: str, pool_map: dict[str, dict] | None = None
 
 # ---------- 成员、池主机与权限查询 ----------
 def member(who: CF.Actor, pid: str | None = None, pool_map: dict[str, dict] | None = None) -> bool:
-    """who 是否为共有池成员：pid 给定时核指定池，未给时核是否属于至少一个共有池。管理员对已配置的任意池为真。"""
+    """who 是否为共有池成员：pid 给定时核指定池，未给时核是否属于至少一个共有池。管理员仅能使用实验室池和本人池。"""
     pm = CF.pools() if pool_map is None else pool_map
     if pid is not None:
         p = pm.get(pid)
-        if not p:
-            return False
-        if who.role == "admin":
-            return True
-        low = who.name.lower()
-        return U._pool_member_account(low, p)
+        return bool(p and _may_use_pool(who, p))
+    return any(_may_use_pool(who, p) for p in pm.values())
+
+
+def _may_use_pool(who: CF.Actor, pool: dict) -> bool:
     if who.role == "admin":
-        return True
-    low = who.name.lower()
-    return any(U._pool_member_account(low, p) for p in pm.values())
+        return U.can_manage_pool(who, pool)
+    return U._pool_member_account(who.name.lower(), pool)
+
+
+def pool_visible(who: CF.Actor, pool: dict) -> bool:
+    """只读列表、历史和排队共用，不能据此授予入池或管理权。"""
+    return U.full_view(who) or _may_use_pool(who, pool)
 
 
 def user_pools(who: CF.Actor, pool_map: dict[str, dict] | None = None) -> dict[str, dict]:
-    """who 有权使用的所有共有池 {pid: cfg}（管理员为全部，普通用户为自己是成员的池）。"""
+    """who 有权使用的所有共有池 {pid: cfg}（管理员为实验室池和本人池，普通用户为自己加入的池）。"""
     pm = CF.pools() if pool_map is None else pool_map
-    if who.role == "admin":
-        return dict(pm)
-    low = who.name.lower()
-    return {pid: p for pid, p in pm.items() if U._pool_member_account(low, p)}
+    return {pid: p for pid, p in pm.items() if _may_use_pool(who, p)}
 
 
 def user_pool_hosts(who: U.Ident, pool_map: dict[str, dict] | None = None) -> set[str]:
@@ -2939,6 +2939,8 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
         pm = CF.pools(raw)
     except CF.ConfigError as e:
         pm, pool_error = {}, str(e)
+    if who is not None:
+        pm = {pid: p for pid, p in pm.items() if pool_visible(who, p)}
     host_to_pool: dict[str, dict] = {}
     for pcfg in pm.values():
         for hid in pcfg["hosts"]:
@@ -2952,6 +2954,7 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
     for pid, pcfg in pm.items():
         act = pool_activity(pid, snap=snap, pool_map=pm)
         pools_out.append({
+            **(U.management_fields(pcfg.get("owner"), U.can_manage_pool(who, pcfg)) if U.full_view(who) else {}),
             "id": pid,
             "host_id": pcfg["host_id"],
             "label": pcfg["label"],
@@ -3050,6 +3053,8 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
     if not isinstance(snap_pool, dict):
         return None
     if who.role == "admin":
+        if pool_map is None:
+            pool_map = CF.pools()
         out = dict(snap_pool)
         raw_adm = snap_pool.get("pools")
         if isinstance(raw_adm, list):
@@ -3057,7 +3062,12 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
             for p in raw_adm:
                 if not isinstance(p, dict):
                     continue
+                cfg = pool_map.get(str(p.get("id") or ""), p)
+                if not pool_visible(who, cfg):
+                    continue
                 np = dict(p)
+                if U.full_view(who):
+                    np.update(U.management_fields(cfg.get("owner"), U.can_manage_pool(who, cfg)))
                 if _is_redacted_pool_stats(np):
                     np.pop("my_stat", None)
                     np.pop("idle_other_count", None)

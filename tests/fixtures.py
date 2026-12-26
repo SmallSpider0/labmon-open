@@ -567,8 +567,8 @@ def memory_get(path, token):
     return memory_request(path, token)
 
 
-def memory_request(path, token, *, body=None, etag=None, headers=None, entry="lan", board=None):
-    """内存流走真实 GET / POST 路由与响应头，不监听端口。"""
+def memory_request(path, token, *, body=None, etag=None, headers=None, entry="lan", board=None, method=None):
+    """内存流走真实读写路由与响应头，不监听端口。"""
     import io
     from http.client import HTTPMessage, parse_headers
     from threading import Event
@@ -576,9 +576,9 @@ def memory_request(path, token, *, body=None, etag=None, headers=None, entry="la
     from labmon import serve
     req = object.__new__(serve.Handler)
     board = board or SimpleNamespace(shutdown_ev=Event(), min_client_commit=None, ephemeral_urls=[], secure=False)
-    req.server = SimpleNamespace(entry=entry, dport=80, hosts={("localhost", 80)}, board=board)
+    req.server = SimpleNamespace(entry=entry, dport=80, hosts={("localhost", 80)}, board=board, secure=False)
     req.client_address = ("127.0.0.1", 0)
-    req.command, req.path, req.request_version = "GET" if body is None else "POST", path, "HTTP/1.1"
+    req.command, req.path, req.request_version = method or ("GET" if body is None else "POST"), path, "HTTP/1.1"
     req.headers = HTTPMessage()
     req.headers["Host"] = "localhost"
     if token is not None:
@@ -599,7 +599,7 @@ def memory_request(path, token, *, body=None, etag=None, headers=None, entry="la
         if not hasattr(board, "overview"):
             wake = Event()
             board.overview = SimpleNamespace(wake=wake, wake_dirty=wake.set)
-        req.do_POST()
+        getattr(req, "do_" + req.command)()
     req.wfile.seek(0)
     code = int(req.wfile.readline().split()[1])
     return code, parse_headers(req.wfile), req.wfile.read()

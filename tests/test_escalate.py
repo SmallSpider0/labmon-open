@@ -128,7 +128,9 @@ class EscalateTest(MediumTest):
     def test_muted_and_admin(self):
         self.enable(mute=["project_alert"])
         admin = fixtures.make_token()
-        result = self.request(body=BODY, token=admin)
+        self.request(body=BODY, token=admin, status=403)
+        result = self.request(body=BODY)
+        self.request(PATH + "/resolve", dict(key=BODY["key"]), 403, admin)
         self.assertEqual(result["suppressed_reason"], "muted")
         self.assertFalse(result["escalation"]["pending_push"])
         self.sent.assert_not_called()

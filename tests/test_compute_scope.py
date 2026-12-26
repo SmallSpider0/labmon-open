@@ -6,6 +6,7 @@ import json
 import os
 import time
 import unittest
+import urllib.error
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -640,7 +641,14 @@ users = ["amy"]
         op = FX.bearer_opener(tok)
         base = f"http://127.0.0.1:{srv.server_address[1]}"
         srv.projects["p1"].wake.clear()
-        with op.open(FX.post_req(f"{base}/project/compute", json.dumps({"project": "p1", "compute": ["srv-a"]}).encode())) as r:
+        req = FX.post_req(f"{base}/project/compute", json.dumps({"project": "p1", "compute": ["srv-a"]}).encode())
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            op.open(req)
+        self.assertEqual(denied.exception.code, 403)
+        denied.exception.close()
+        self.assertFalse(srv.projects["p1"].wake.is_set())
+        owner = FX.bearer_opener(FX.make_token("amy", "user", ("project",)))
+        with owner.open(FX.post_req(req.full_url, req.data)) as r:
             self.assertEqual(r.status, 200)
         self.assertTrue(srv.projects["p1"].wake.is_set())
         srv.projects["p1"].wake.clear()

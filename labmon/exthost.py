@@ -431,7 +431,7 @@ def _norm_worker_mode(data: dict, existing: dict | None, tr: str) -> str | None:
 
 
 def _norm_weight_policy(
-    data: dict, existing: dict | None, hid: str, owner: str | None, users: list[str] | None, is_admin: bool,
+    data: dict, existing: dict | None, hid: str, owner: str | None, users: list[str] | None, who: U.Ident,
 ) -> tuple[str | None, dict[str, int | float] | None, PoolWeightUpdate | None]:
     """校验并规范化公共固定独立主机的权重配置（锚定算力池 weight_pool 或本机 member_weights，#1260）：
     - 非管理员与个人主机（owner 非空）拒绝配置 weight_pool 与 member_weights；
@@ -439,7 +439,7 @@ def _norm_weight_policy(
     - 本机独立权重模式（weight_pool 为空）：复用 check_member_weights 并按授权成员+管理员过滤。"""
     has_wp_val = "weight_pool" in data and data.get("weight_pool") not in (None, "")
     has_mw_val = "member_weights" in data and data.get("member_weights") not in (None, {})
-    if not is_admin:
+    if who.role != "admin":
         if has_wp_val or has_mw_val:
             raise U.Denied(403, "仅管理员可配置公共固定独立主机的成员调度权重或锚定算力池")
         return None, None, None
@@ -469,6 +469,8 @@ def _norm_weight_policy(
             raise U.Denied(400, f"找不到要锚定的共有算力池：{wp}")
         wp = None
     if wp:
+        if "weight_pool" in data or "member_weights" in data:
+            U.need_pool_manage(who, pm[wp])
         if "member_weights" in data and data.get("member_weights") is not None:
             try:
                 checked_mw = check_member_weights(data.get("member_weights"), f"算力池 {wp}")
@@ -512,7 +514,7 @@ def _norm_fields(data: dict, who: U.Ident, *, entry_kind: str, existing: dict | 
     if existing and patch_keys and "quiet_offline" in patch_keys:
         return {**existing, "quiet_offline": quiet or None}, None
     owner, users = _norm_owner_users(data, existing, who, is_admin)
-    weight_pool, member_weights, pool_mw_update = _norm_weight_policy(data, existing, hid, owner, users, is_admin)
+    weight_pool, member_weights, pool_mw_update = _norm_weight_policy(data, existing, hid, owner, users, who)
     if pool_mw_update is not None and (entry_kind != "lan" or not U.can_ops(who, entry_kind)):
         raise U.Denied(403, "仅内网管理员可修改共有算力池成员权重")
 
