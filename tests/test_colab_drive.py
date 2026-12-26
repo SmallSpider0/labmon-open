@@ -6,6 +6,7 @@ import email.message
 import hashlib
 import io
 import json
+import ntpath
 import os
 import re
 import stat
@@ -345,6 +346,97 @@ class DriveV3ClientTest(SmallTest):
         kw.setdefault("sleep", lambda _s: None)
         kw.setdefault("max_workers", 1)
         return CDS.DriveV3Client(**kw)
+
+    def test_win_long_paths(self) -> None:
+        for raw, bare in (
+            ("C:/src/./old/../a", r"C:\src\a"),
+            ("C:\\", "C:\\"),
+            (r"\\?\D:\old\..\new", r"D:\new"),
+            (r"\??\C:\src", r"C:\src"),
+            (r"\\server\share\a\..\b", r"\\server\share\b"),
+            (r"\\?\UNC\server\share\b", r"\\server\share\b"),
+            (r"\??\UNC\server\share\b", r"\\server\share\b"),
+        ):
+            with self.subTest(raw=raw):
+                path = Path(raw)
+                self.assertIs(CDS.win_long_path(path, win=False), path)
+                long = CDS.win_long_path(path, win=True)
+                expected = "\\\\?\\" + ("UNC\\" + bare[2:] if bare.startswith("\\\\") else bare)
+                self.assertEqual(str(long), expected)
+                self.assertEqual(CDS.win_long_path(long, win=True), long)
+                self.assertEqual(CDS.strip_win_long_prefix(expected), bare)
+                self.assertEqual(CDS.strip_win_long_prefix(bare), bare)
+        # C: 指该盘当前目录，非 Windows 环境没有对应的盘符工作目录。
+        current = os.path.abspath("C:") if os.name == "nt" else "C:"
+        self.assertEqual(CDS.strip_win_long_prefix(str(CDS.win_long_path(Path("C:"), win=True))), current)
+
+    def test_path_under_mixed_prefixes(self) -> None:
+        for base, child, ok in (
+            (r"\\?\C:\root", r"C:\root\file", True),
+            (r"C:\root", r"\\?\C:\root2\file", False),
+            (r"C:\root", r"\\?\D:\root\file", False),
+            (r"\\server\share\root", r"\\?\UNC\server\share\root\file", True),
+        ):
+            with mock.patch.object(os.path, "realpath", side_effect=[base, child]), \
+                    mock.patch.object(os.path, "commonpath", ntpath.commonpath):
+                self.assertEqual(CDS._path_under(Path(base), Path(child)), ok)
+
+    def test_win_io_and_errors(self) -> None:
+        path = Path("D:/" + "nested/" * 40 + "input.bin")
+        long = CDS.win_long_path(path, win=True)
+        convert = CDS.win_long_path
+        with mock.patch.object(CDS, "win_long_path", lambda p: convert(p, win=True)), \
+                mock.patch.object(CDS, "open", create=True, return_value=io.BytesIO(b"ok")) as read:
+            self.assertEqual(CDS.compute_file_md5_and_size(path)[1], 2)
+            read.assert_called_once_with(long, "rb")
+        self.assertTrue(str(long).startswith("\\\\?\\D:\\"))
+        error = FileNotFoundError(2, "缺少文件", str(long))
+        self.assertNotIn("?", str(CDS.DriveSyncError(f"{long}：{error}")))
+        self.assertNotIn("?", CDS.redact_secrets(str(error)))
+
+    def test_download_local_missing_path_does_not_retry(self) -> None:
+        state = FakeDriveState()
+        fid = state.add_file("root", "data", b"ok")
+        cli = self._client(state, sleep=lambda _: self.fail("本地路径错误不应重试"))
+
+        def missing(path, mode):
+            raise FileNotFoundError(2, "缺少目录", str(path))
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(CDS, "open", missing, create=True):
+            with self.assertRaises(CDS.DriveSyncError) as caught:
+                cli.download_file(state.items[fid], Path(td) / "data")
+            self.assertEqual(caught.exception.kind, "io")
+
+    def test_long_path_package_pull_and_restore(self) -> None:
+        state = FakeDriveState()
+        cli = self._client(state)
+        with tempfile.TemporaryDirectory() as td:
+            root = CDS.win_long_path(Path(td)) / Path(*(["nested" * 8] * 6))
+            self.assertGreater(len(str(root)), 260)
+            src, tmp, dst = root / "src", root / "tmp", root / "dst"
+            (src / "code").mkdir(parents=True)
+            (src / "code/main.py").write_bytes(b"pass")
+            tmp.mkdir()
+            package = CD._package_input(src, tmp)
+            with tarfile.open(package) as archive:
+                self.assertEqual(archive.getnames(), ["code/main.py"])
+            folder = state.add_folder("root", "input")
+            state.add_file(folder, package.name, package.read_bytes())
+            result = CDS.action_pull(cli, dict(remote_spec="input", dest_dir=str(dst), automatic=True))
+            self.assertEqual(result["cwd_rel"], "code")
+            self.assertEqual((dst / "code/main.py").read_bytes(), b"pass")
+            self.assertFalse((dst / package.name).exists())
+            data = b"result"
+            fid = state.add_file(folder, "result", data)
+            entry = dict(id=fid, size=len(data), md5=hashlib.md5(data).hexdigest())
+            CDS._restore_from_manifest(cli, {"files": {"out/result": entry}}, dst, atomic_replace=False)
+            self.assertEqual((dst / "out/result").read_bytes(), data)
+            self.assertTrue((dst / "code/main.py").is_file())
+            with zipfile.ZipFile(tmp / "extra.zip", "w") as archive:
+                archive.writestr("code/extra.py", b"pass")
+            CDS.safe_extract_archive(tmp / "extra.zip", dst)
+            self.assertEqual((dst / "code/extra.py").read_bytes(), b"pass")
+            self.assertCountEqual(root.iterdir(), [src, tmp, dst])
 
     def test_zero_byte_multipart_and_colon_filename_preserved(self) -> None:
         self.assertEqual(CDS.strip_remote_prefix("pool/exp/12:30.ckpt"), ["pool", "exp", "12:30.ckpt"])

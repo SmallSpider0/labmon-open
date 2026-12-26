@@ -1589,6 +1589,7 @@ def resolve_pool_drive(pid, provider, *, push=False, public=False):
 
 
 def _package_input(source, tmp):
+    source, tmp = CDS.win_long_path(source), CDS.win_long_path(tmp)
     limit = 100 << 20
     if source.is_symlink():
         raise DriveAuthError("源码不能是链接")
@@ -1653,7 +1654,7 @@ def _personal_command(a, provider, opener):
                         print(f"{item['name']}{mark}\t{sz}")
             return 0
         project = CDS.validate_ident(a.project, "项目名")
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=CDS.win_long_path(Path(tempfile.gettempdir()))) as tmp:
             if a.action == "push":
                 rel = CDS.managed_input_dir(a.drive if a.drive is not None else "projects/" + project)
                 payload.update(relative_dir=rel, package=str(_package_input(a.source, Path(tmp))))
