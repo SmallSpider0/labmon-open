@@ -91,11 +91,11 @@ def _sim_dead_deps(queues, ends, dead, dead_deps):
     return set(_DP.dead_dep_closure(dep_idx, lanes_in, dep_where=active))
 
 
-def _resume_at(snapshot, lane, now):
+def _resume_at(snapshot, lane, now, pool=None):
     """模拟时间轴上的解禁事件。无限期不产生可放行时刻，实际放行仍须重新准入。"""
     rules = snapshot.get("target_pause")
     if rules:
-        hit = _P.target_pause_hit(rules, lane["project"], now, lane.get("shared"))
+        hit = _P.target_pause_hit(rules, lane["project"], now, pool if lane.get("joint") else lane.get("shared"))
         if hit:
             # 状态按整数秒输出，不能四舍五入到实际解除之前。
             return math.ceil(hit["until"]) if hit.get("until") else float("inf")

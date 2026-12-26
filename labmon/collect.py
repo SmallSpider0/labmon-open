@@ -1764,8 +1764,12 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     stale_hosts = {h["id"] for h in snap["hosts"] if h.get("stale")}
     specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t, stale_hosts=stale_hosts)
     work["lane_host"] = {q["id"]: q.get("host") for q in specs}
+    work["previous_nofit"] = state.pop("joint_nofit", {})
+    work["joint_nofit"] = {}
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)
+    if work["joint_nofit"]:
+        state["joint_nofit"] = work["joint_nofit"]
     # 先回填物理历史，再统一去重，避免混合车道把已归并的 done 任务重新补回来。
     _backfill_ephemeral_done(cfg, snap, work, t)
     _project_colab_pool_lanes(cfg, snap, work, t, ephs=ephs)
@@ -2244,6 +2248,10 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                       pool_map=work.get("pool_map"), all_hosts=work.get("all_hosts")) if q.get("reg_shared") else None
     if sv is not None:                               # 算力池共享队列（#581）：池内各台逐行认领，一条逻辑车道；预计时刻按各台 plan 合（在跑的取所在那台，积压只有推演机推）
         _apply_shared_view(q, lane, jobs, sv, cfg, work)
+        if q.get("joint"):
+            lane["joint"] = q["joint"]["id"]
+            if not lane.get("stale") and not lane.get("paused") and not lane.get("sync_cached") and not raw.get("jobs_err"):
+                _joint_limits(q, lane, jobs, raw, work, alerts, t)
     else:
         from . import overview as OV
         entry = work["wst"].get(q["host"]) or {}
@@ -2441,6 +2449,36 @@ def _private_plan(lane: dict, jobs: list[dict], entry: dict, project: str) -> No
             if row and job["status"] == "queued" and (skew := plan_skew(row, offset)):
                 row = dict(row, **{k: row[k] - skew for k in ("t0", "t1") if row.get(k) is not None})
             job["plan"] = row
+
+
+def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, alerts: list[dict], t: float) -> None:
+    """连续两次完整采集都证明规格不足才唤醒。未决认领与待核验行不参加。"""
+    rid = q["joint"]["id"]
+    consumers = lane["consumers"]
+    pending = {r["name"] for r in raw.get("current") or ()}
+    source = {j["name"]: j for j in raw.get("jobs") or ()}
+    for job in jobs:
+        name = job["id"]
+        if job["status"] != "queued" or name in pending or job.get("verify") or is_hold(name):
+            continue
+        hints = job_hints(source.get(name, {}).get("cmd") or "")
+        floor = hints.get("vram") or 0
+        gpu_n = job.get("ngpu")
+        reason, why = PO.joint_capacity(work["wst"], consumers, gpu_n, floor, t)
+        if not reason:
+            continue
+        job.update(nofit_reason=reason, plan=None)
+        if reason != "nofit":
+            continue
+        key = f"{rid}:{name}"
+        spec = [gpu_n, floor]
+        old = work["previous_nofit"].get(key) or {}
+        at = work["worker_board_t"]
+        first = old.get("first", at) if old.get("spec") == spec else at
+        work["joint_nofit"][key] = dict(first=first, spec=spec)
+        if at > first:
+            job["blocked_why"] = why
+            alerts.append(alert(f"nofit:{key}", "agent", f"{name} 等待调整规格或算力范围。{why}"))
 
 
 def _apply_shared_view(q: dict, lane: dict, jobs: list[dict], sv: dict, cfg: dict, work: dict) -> None:
@@ -2938,6 +2976,8 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
             out["up"] = True
             if e.get("worker_up"):
                 out["fresh_up"] = True
+        if q.get("joint") and (not sl or sl.get("joint") != q["joint"]["id"] or hid not in consumers):
+            continue
         if sl is None or not e.get("worker_up"):
             continue
         out["par"] = out["par"] or sl.get("par")
@@ -2951,6 +2991,8 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
         if cons_homes and CP.shared_home_of_entry(e) not in cons_homes:
             continue
         for ln in (st.get("plan") or {}).get("lanes") or ():
+            if q.get("joint") and ln.get("joint") != q["joint"]["id"]:
+                continue
             legacy = not ln.get("shared") and consumes(st, pid, proj, joint=q.get("joint")) and any(
                 x.get("fc") and x.get("pool", pid) == pid and same_list(x, q.get("root"), q.get("jobs"))
                 for x in st.get("shared_lists") or ())
@@ -2966,6 +3008,8 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
             if ln.get("eta_hi") is not None:
                 out["eta_hi"] = clean_eta_hi(ln.get("eta_hi"))
             for j in ln.get("jobs") or ():
+                if q.get("joint") and not j.get("run") and j.get("host") not in consumers:
+                    continue
                 if j.get("run") or j["name"] not in plans:
                     plans[j["name"]] = j
     agg = aggregate_lane_waiting(wait_items, shared=True)

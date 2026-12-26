@@ -1118,7 +1118,7 @@ def backlog_host(cands, hyst):
 
 
 def shared_components(edges):
-    """(共享组 ↔ 物理机) 二分图连通分量（#920）。"""
+    """按实际消费边划分连通分量。plan_view.topology 为每份联合登记单独建组。"""
     g2h = {g: sorted(set(hs)) for g, hs in (edges or {}).items() if g}
     h2g = {}
     for g, hs in g2h.items():

@@ -278,6 +278,79 @@ class JointWorkerTest(JointBase, LargeTest):
         w.write_status([r["q"]], [], {}, w.policy(), {}, self.now)
         return json.loads(Path(w.p.status).read_text())
 
+    def forecast_status(self, w, peers):
+        w.gp_ok = True
+        w.info = gpu_info(w.host, 1, total_mb=48000)
+        queues = w.registry()
+        w.queue_durs(queues)
+        w.peer_st = peers
+        w.list_state(queues)
+        pol = w.policy()
+        w.forecast(queues, [], {}, self.now, pol)
+        w.write_status(queues, [], {}, pol, {}, self.now)
+        return json.loads(Path(w.p.status).read_text())
+
+    def test_joint_forecast_and_budget(self):
+        self.register(*[f"item{i}|true # vram=4 est_min=10 excl=gpu" for i in range(10)], par=2, pools=["A", "B"])
+        peer = self.forecast_status(self.b, {})
+        with mock.patch.object(self.m.pure, "backlog_host", return_value=self.a.host):
+            solo = self.forecast_status(self.a, {})
+            self.assertEqual({j["host"] for j in solo["plan"]["lanes"][0]["jobs"]}, {self.a.host})
+            st = self.forecast_status(self.a, {self.b.host: peer})
+        ln, = st["plan"]["lanes"]
+        self.assertEqual(ln["joint"], self.rid)
+        self.assertEqual({j["host"] for j in ln["jobs"]}, {self.a.host, self.b.host})
+        self.assertEqual(len(ln["jobs"]), 10)
+        self.assertTrue(st["plan_meta"]["complete"])
+        with mock.patch.object(self.m.common, "FORECAST_BUDGET_S", 0):
+            st = self.forecast_status(self.b, {self.a.host: st})
+        self.assertFalse(st["plan_meta"]["complete"])
+        self.assertEqual(st["plan_meta"]["stale_reason"], "budget")
+
+    def test_worker_to_pool_without_prediction(self):
+        from labmon import pool
+        self.register("one|true # gpus=2 vram=80", pools=["A", "B"])
+        hosts = []
+        for w, cfg in zip((self.a, self.b), config.active_hosts()):
+            st = self.forecast_status(w, {})
+            self.assertEqual(st["todo"][0]["requirements"]["one"], [2, 80])
+            raw = ("\n" + overview.SEP + "\n").join([json.dumps(st), "", "", str(int(self.now)), "", "", "", "", ""])
+            entry = overview._host_entry(cfg, raw, None, False, None, state.state_dir(), self.now)
+            overview._annotate(entry, cfg, [], {}, {}, self.now)
+            hosts.append(entry)
+        data = pool.tick(hosts, [], self.now)
+        self.assertEqual(data["unique_queued"], 1)
+        for p in data["pools"][:2]:
+            q = p["queue"]
+            self.assertEqual((q["queued_total"], q["joint_eligible"]), (0, 1))
+            item, = q["items"]
+            self.assertEqual(item["nofit_reason"], "nofit")
+            self.assertIn("80 GiB", item["why"])
+            self.assertIsNone(item["start"])
+            self.assertEqual(item["state"], "nofit")
+        hosts[1]["worker_up"] = False
+        pending, = pool.pool_queue_all("A", config.pools()["A"], dict(hosts=hosts))
+        self.assertEqual((pending["state"], pending["nofit_reason"]), ("other", "offline"))
+
+    def test_component_proxy_only_receives_specs(self):
+        self.register("left|true # vram=4 est_min=10 excl=gpu", pools=["A", "B"])
+        other = self.root / "other.txt"
+        state.write_atomic(other, "right|echo synthetic # vram=30 est_min=10 excl=gpu\n")
+        from labmon import queuectl
+        state.write_atomic(other.with_suffix(".env"), queuectl.build_env_text(other.name)[0])
+        right = joint.register("demo", str(self.root), other.name, ["B", "C"])["joint"]["id"]
+        self.push()
+        self.assertEqual([q["key"] for q in self.a.registry()], [self.rid])
+        with mock.patch.object(self.m.pure, "backlog_host", return_value=self.a.host):
+            peer = self.forecast_status(self.b, {})
+            self.assertNotIn("synthetic", json.dumps(peer["shared_room"]["joint_lanes"]))
+            st = self.forecast_status(self.a, {self.b.host: peer})
+        by = {ln["joint"]: ln for ln in st["plan"]["lanes"]}
+        self.assertEqual(set(by), {self.rid, right})
+        self.assertTrue(by[right]["proxy"])
+        self.assertEqual(by[right]["jobs"][0]["host"], self.b.host)
+        self.assertFalse(any(q["key"] == right for q in self.a.registry()))
+
     def test_reservation_uses_eligible_peer_only(self):
         self.register("one|true # vram=30 gpus=2 exclusive=gpu")
         w = self.a

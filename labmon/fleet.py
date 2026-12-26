@@ -82,7 +82,8 @@ from .records import log_events
 from .state import append_row, load_json, load_json_strict, save_json, snapshot, state_dir as _state_dir
 from .worker.amd import has_rocm
 from .worker.measure import UNACCT_FIELDS, unacct_vram
-from .worker.pure import UNSPLIT_VRAM, _fin, admission_info, fair_ranks, is_hold, list_path, mem_unevictable, path_key, person_use, proc_tree, script_arg, wait_state, waiting_gpu_n
+from .worker.plan_view import row_key
+from .worker.pure import UNSPLIT_VRAM, _fin, admission_info, fair_ranks, is_hold, mem_unevictable, person_use, proc_tree, script_arg, wait_state, waiting_gpu_n
 from .worker.sched import contended_from
 
 if TYPE_CHECKING:
@@ -393,6 +394,8 @@ def scope_gpu_active_projects(
         for j in st.get("running") or ():
             if not isinstance(j, dict) or not j.get("project") or j.get("hold") or (j.get("name") and is_hold(str(j["name"]))):
                 continue
+            if pool_id and j.get("joint") and j.get("pool") != pool_id:
+                continue
             if j.get("excl") == "host" and (all_uuids or not gs):
                 gpu_run.add(str(j["project"]))
                 continue
@@ -404,17 +407,18 @@ def scope_gpu_active_projects(
             for r_item in sh.get("run") or ():
                 if isinstance(r_item, (list, tuple)) and len(r_item) >= 2 and r_item[0] and _fin(r_item[1]) and float(r_item[1]) > 0:
                     gpu_run.add(str(r_item[0]))
-        seen_wait: set[tuple[str, str, str]] = set()
+        seen_wait: set[tuple[Any, str, Any]] = set()
         for w in st.get("waiting") or ():
             if not isinstance(w, dict) or not w.get("project"):
                 continue
-            if pool_id is not None and w.get("shared") and str(w.get("shared")) != pool_id:
+            if w.get("joint"):
+                if not w.get("wait_pool") or (pool_id is not None and w["wait_pool"] != pool_id):
+                    continue
+            elif pool_id is not None and w.get("shared") and str(w.get("shared")) != pool_id:
                 continue
             wp = str(w["project"])
-            wn = str(w.get("name") or "")
-            lpk = path_key(list_path(w.get("root"), w.get("queue"))) if (w.get("root") and w.get("queue")) else ""
-            if wn:
-                seen_wait.add((wp, lpk, wn))
+            if w.get("name"):
+                seen_wait.add(row_key(w, w))
             if is_gpu_wait_item(w):
                 gpu_wait.add(wp)
         plan = st.get("plan")
@@ -422,15 +426,15 @@ def scope_gpu_active_projects(
         for ln in (lanes if isinstance(lanes, list) else ()):
             if not isinstance(ln, dict) or not ln.get("project"):
                 continue
+            if ln.get("joint"):
+                continue  # 预测落点不参与竞争记账。
             if pool_id is not None and ln.get("shared") and str(ln.get("shared")) != pool_id:
                 continue
             lp = str(ln["project"])
-            lpk = path_key(list_path(ln.get("root"), ln.get("queue"))) if (ln.get("root") and ln.get("queue")) else ""
             for j in ln.get("jobs") or ():
                 if not isinstance(j, dict) or j.get("run"):
                     continue
-                jn = str(j.get("name") or "")
-                if jn and (lp, lpk, jn) in seen_wait:
+                if j.get("name") and row_key(ln, j) in seen_wait:
                     continue
                 if is_gpu_wait_item(j):
                     gpu_wait.add(lp)

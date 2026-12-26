@@ -3480,7 +3480,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             "waiting": [{"public_refs": _P.public_refs(w, self.public_root()), "kind": w.get("kind", "queue"), "queue": w["q"]["jobs"] if w.get("q") else None, "root": w["q"]["root"] if w.get("q") else None,
                          "project": w.get("project") or (w["q"]["project"] if w.get("q") else None), "name": w["name"],
                          "shared": (w["q"].get("shared") if w.get("q") else None),
-                         **({"joint": w["q"]["key"], "generation": w["q"].get("generation"), "wait_pool": w.get("wait_pool")}
+                         **({"joint": w["q"]["key"], "generation": w["q"].get("generation"), "wait_pool": w.get("wait_pool"),
+                             "vram_floor": w.get("vram") or 0}
                             if (w.get("q") or {}).get("joint") else {}),
                          "gpu_n": (0 if _C.is_hold(w["name"]) else w.get("ngpu")) if w.get("name") else None,
                          "vram": w.get("vram"), "code": w.get("code"), **({"had_excl": True} if w.get("had_excl") else {}),

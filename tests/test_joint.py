@@ -262,6 +262,126 @@ class JointCommitTest(JointBase, LargeTest):
             with CF.HOSTS_LOCK:
                 self.assertTrue(U.account_uid("u1"))
 
+    def projections(self, n):
+        reg = self.register(["A", "B"])
+        self.snap["regs"] = [dict(host="domain", queues=[dict(reg, shared="domain")])]
+        rid = reg["joint"]["id"]
+        gen = self.auth()["generation"]
+        t = util.now()
+        def lane(pid, count, **extra):
+            return dict(project="demo", root=str(self.root), shared=pid, queue=pid + ".txt" if not extra else "general.txt",
+                        jobs=[f"row{i}" for i in range(count)], **extra)
+        ab = lane("domain", n, joint=rid, generation=gen)
+        a, b = lane("A", 3), lane("B", 2)
+        hosts = self.snap["hosts"][:2]
+        for h, local in zip(hosts, (a, b)):
+            pid = local["shared"]
+            share = dict(pool=pid, weight={}, use={}, cuse={}, half_life_h=24, wait_cap_min=30)
+            plans = [dict(x, proxy=x["shared"] not in (pid, "domain"),
+                          jobs=[dict(name=name, t0=t+i, t1=t+i+1, host=h["id"], gpu_n=1, gpus=[0])
+                                for i, name in enumerate(x["jobs"])]) for x in (a, b, ab)]
+            h.update(worker_up=True, pool_id=pid)
+            h["status"].update(share=share, info=dict(gpus=[dict(total=48000, i=0, uuid="card")]),
+                               shared_pools=[pid], shared_scope={pid: None}, joint_scope={rid: "demo"},
+                               shared_lists=[dict(x, pool=x["shared"], jobs=x["queue"], fc=True) for x in (local, ab)],
+                               waiting=[dict(ab, name="row0", wait_pool="A", pos=1, gpu_n=1, since=t)],
+                               todo=[local, ab], running=[], plan=dict(t=t, lanes=plans))
+        return hosts, ab
+
+    def test_unique_projection_and_switch(self):
+        hosts, ab = self.projections(4)
+        for i, leader in enumerate(hosts):
+            t = util.now()
+            leader["status"]["plan"]["t"] = t + i
+            data = PO.tick(hosts, self.snap["regs"], t)
+            self.assertEqual(data["unique_queued"], 9 - i)
+            view = OV.sched_view(hosts, [{"id": "demo"}], t, {}, {})
+            self.assertEqual(view["unique_queued"], 9 - i)
+            self.assertEqual(U._clean_sched(view, set())["unique_queued"], 0)
+            self.assertEqual(U._clean_sched(view, {"demo"})["unique_queued"], 9 - i)
+            proj, = view["projects"]
+            self.assertEqual((proj["queued"], proj["waiting"]), (9 - i, 1 - i))
+            for pool, count in zip(data["pools"], (3, 2)):
+                q = pool["queue"]
+                self.assertEqual((q["queued_total"], q["backlog"], q["joint_eligible"]), (count, count, 4 - i))
+                self.assertEqual(q["joint_waiting"], int(count == 3 and i == 0))
+                self.assertEqual(len(q["items"]), count + 4 - i)
+                self.assertEqual({x["est_host"] for x in q["items"] if x.get("joint")}, {leader["id"]})
+            hosts[0]["status"]["running"] = [dict(ab, name="row0", pool="A", attempt=1)]
+
+    def test_sched_counts_ordinary_rows_alongside_joint(self):
+        hosts, _ = self.projections(4)
+        st = hosts[0]["status"]
+        st["plan"]["t"] += 1
+        st["plan"]["lanes"].append(dict(project="demo", jobs=[{}, {}, dict(run=True)]))
+        st["plan"]["lanes"].append(dict(project="plan_only", jobs=[dict(name="extra")]))
+        st["waiting"].extend([dict(project="demo", pos=1), dict(project="demo", name="paused", held="pause")])
+        st["todo"].append(dict(project="demo", jobs=["later"]))
+        view = OV.sched_view(hosts, [{"id": "demo"}], util.now(), {}, {})
+        proj, = view["projects"]
+        self.assertEqual((proj["queued"], proj["waiting"], view["unique_queued"]), (11, 2, 11))
+
+    def test_full_page_and_timeline(self):
+        hosts, _ = self.projections(125)
+        self.snap["pool"] = data = PO.tick(hosts, [], util.now())
+        self.assertEqual(data["unique_queued"], 130)
+        q = data["pools"][0]["queue"]
+        items = PO.pool_queue_all("A", CF.pools()["A"], self.snap)
+        self.assertEqual((q["items_total"], len(items), len(q["items"])), (128, 128, 120))
+        self.assertEqual(items[:120], q["items"])
+        page = U.view_pool_queue(U.Ident("u1", "user", frozenset({"read"}), "session", ""), self.snap, "A", offset=120)
+        self.assertEqual((page["total"], len(page["items"]), page["has_more"]), (128, 8, False))
+        occupancy = OV.occupancy(hosts, [], util.now() - 100)
+        self.assertEqual(sum(len(rows) for rows in occupancy.values()), 130)
+        timeline = list(PO.timeline_plan("domain", {h["id"]: h for h in hosts}))
+        self.assertEqual(len(timeline), 125)
+        self.assertEqual({n for _, n, _ in timeline}, {x["name"] for x in items if x.get("joint")})
+
+    def test_unavailable_rows_and_old_version(self):
+        hosts, ab = self.projections(6)
+        st = hosts[1]["status"]
+        st["t"] += 1
+        st["todo"][1] = dict(ab, jobs=ab["jobs"][1:], requirements={}, verify=["row1"], frozen=["row2"], claimed=["row3"])
+        by_host = {h["id"]: h for h in hosts}
+        self.assertEqual({n for _, n, _ in PO.timeline_plan("domain", by_host)}, {"row4", "row5"})
+        self.assertEqual(PO.tick(hosts, [], util.now())["unique_queued"], 7)
+        st["shared_lists"][1]["generation"] += 1
+        self.assertFalse(list(PO.timeline_plan("domain", by_host)))
+        self.assertEqual(PO.tick(hosts, [], util.now())["unique_queued"], 5)
+
+    def test_hardware_blocked_and_recovery(self):
+        from labmon import collect, waits
+        hosts, ab = self.projections(1)
+        by_host = {h["id"]: h for h in hosts}
+        lane = dict(id="batch", consumers=list(by_host))
+        work = dict(wst=by_host, joint_nofit={})
+        raw = dict(jobs=[dict(name="row0", cmd="true # vram=80")])
+        def cycle(at, cards=1):
+            raw["jobs"][0]["cmd"] = f"true # vram=80 gpus={cards}"
+            _, jobs = collect.parse_gpu_queue(raw, at)
+            job, = jobs
+            job.update(lane="batch")
+            work.update(worker_board_t=at, previous_nofit=work["joint_nofit"], joint_nofit={})
+            collect._joint_limits(dict(joint=dict(id=ab["joint"])), lane, [job], raw, work, [], at)
+            return waits.job_state(dict(jobs=[job], lanes=[lane]), "row0", [])
+        self.assertEqual(cycle(1)["st"], "queued")
+        self.assertEqual(cycle(1)["st"], "queued")
+        self.assertIn("80 GiB", cycle(2)["text"])
+        self.assertEqual(cycle(3)["st"], "blocked")
+        b = hosts[1]
+        b.update(worker_up=False)
+        self.assertEqual(cycle(4)["st"], "queued")
+        self.assertEqual(cycle(5)["st"], "queued")
+        b.update(worker_up=True)
+        card, = b["status"]["info"]["gpus"]
+        card.pop("total")
+        self.assertEqual(cycle(6)["st"], "queued")
+        self.assertEqual(cycle(7)["st"], "queued")
+        card.update(total=96000, free=1000)
+        self.assertEqual(cycle(8)["st"], "queued")
+        self.assertEqual(cycle(9, 8)["st"], "queued")
+        self.assertEqual(cycle(10, 8)["st"], "blocked")
+
     def test_lists(self):
         reg = self.register(["A", "B"])
         self.register(["B", "C"], "large.txt")

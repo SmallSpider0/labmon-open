@@ -65,6 +65,9 @@
 <a id="c216"></a>
 ### 216. 统一排队任务视图、池级去重列表、按需分页与 6 列排队表
 
+- `worker.plan_view.row_key` 用项目、规范清单路径、任务名标识一行。`joint_versions` 与 `current_row` 排除旧代或已退出最新待办的行。`plan_view.QueueRows` 在同盘选版后归并等待、待办和预测，真实运行、未决认领、冻结与待核验优先。调度卡的普通任务按未开跑的推演行计排队，按有排位的等待行计等待。联合清单的排队和等待按该索引跨机去重，`pool._joint_items` 按已确认授权投影，分页前完成去重。等待归属只取 `wait_pool`，预测主机不参与竞争记账。
+- `pool.joint_capacity` 统一核对允许主机的单机卡数和每卡容量。`collect._joint_limits` 按采集轮次确认，`waits._job_state_core` 读取 `blocked_why`。详见[调度规则](../scheduler.md#联合推演与排队计数)。
+
 - **唯一实现（全量）**：`worker.pure.WAIT_STATES` / `WAIT_STATE_MAP` / `wait_states_meta` / `wait_state` / `wait_state_info` / `waiting_gpu_n`、`pool._pool_queue_items` / `pool_queue_all`、`users._anon_waiting` / `_clean_waiting_row` / `_enrich_waiting_row` / `view_pool_queue`、`collect._normalize_overview_waiting`；前端 `WAIT_STATES_DEF` / `waitStateCode` / `waitGpuN` / `waitStateMeta` / `waitCapsules` / `isWaitTask` / `isBlockedQueue`（common.js）、`POOL_Q_MORE` / `poolQueueView` / `loadPoolQueueMore` / `syncPoolQueueMore` / `homeWaitingData` / `homeWaitingList` / `waitingTable`（overview_js/home.js）
 - **口径**：**统一排队任务视图、池级去重列表、按需分页与 6 列排队表**：等待状态短码与卡数提取唯一收口于 `worker.pure.WAIT_STATES`/`wait_state`/`waiting_gpu_n`，由服务端统一写入规范化 `state` 与 `gpu_n` 并经 `_py_consts` 注入前端 `WAIT_STATES_DEF`（前端 `waitStateCode`/`waitGpuN` 纯读取不做平行推断）。`pool._pool_queue_items` 完成池级去重与积压推演融合（首屏保留前 120 项保轮询轻量，离线成员直投等待标 `stale`；池内存在活跃正式成员机时，`pool._shared_wait_item` 优先采用正式成员机非异常候选并剥离池外借用代领机的单机局部 `pos`，防止局部排位插队或伪造屏障，仅全池无活跃正式成员机时回退展示借用机排位），`pool.pool_queue_all` 与 `users.view_pool_queue` 驱动 `GET /api/pool/<id>/queue.json` 按需分页翻到底（复走同一排序、连续 `pool_rank` 与先脱敏后筛选隔离），`users._anon_waiting` 按严格白名单脱敏他人等待占位；前端由 `poolQueueView`/`loadPoolQueueMore`/`homeWaitingData` 与唯一 6 列排队表 `waitingTable` 供总览、算力池与主机页共用，在线表底支持流式加载更多并跨刷新保持已载入进度，离线快照安全降级。
 

@@ -775,6 +775,12 @@ class _RoomHost:
 _UNSET = object()
 
 
+def joint_host_pool(st, q, host):
+    """预约和联合推演只采纳登记允许且当前执行池一致的同伴。"""
+    pool = q["_hosts"].get(host)
+    return pool if pool and (st.get("share") or {}).get("pool") == pool else None
+
+
 def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_min=_UNSET, joint_q=None):
     """共有算力池/域单点预约排空（#798/#908）的候选主机资格唯一判定：
     主机状态 st 健康且正在消费来源 pid 下项目 project 的共享清单、已报 shared_room，无满盘闸门（disk_gate）、
@@ -785,8 +791,8 @@ def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_mi
     pool = pid
     meta = joint_q.get("joint") if isinstance(joint_q, dict) else None
     if meta and isinstance(joint_q, dict):
-        pool = joint_q["_hosts"].get(st.get("host"))
-        if (not pool or (st.get("share") or {}).get("pool") != pool
+        pool = joint_host_pool(st, joint_q, st.get("host"))
+        if (not pool
                 or (now is not None and now - (st.get("t") or 0) > _C.STATUS_STALE_S)):
             return False
     if not _P.consumes(st, pid, project, joint=meta) or _C.SHARED_CAP not in (st.get("caps") or ()):

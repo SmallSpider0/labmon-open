@@ -276,7 +276,7 @@ class GpuSeconds(UnitBase, SmallTest):
         snap = w.snapshot({}, now=now)
         sim = self.m.forecast._SimRunner(now, snap, [], set())
         pool = self.m.forecast._BacklogRunner(now, [], {}, peer_runs=w.own_runs(now))
-        for usage in (sim._used(), pool._compute_share(now, [])[0]):
+        for usage in (sim._used(), pool.local._compute_share(now, [])[0]):
             self.assertAlmostEqual(sum(usage.values()) * 3600, 10, delta=0.01)
 
     def test_large_sample(self):

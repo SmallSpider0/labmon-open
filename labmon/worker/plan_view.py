@@ -85,18 +85,20 @@ def _lanes(st):
     return (plan.get("lanes") or ()) if isinstance(plan, dict) else ()
 
 
-def backlog_group(sid, project):
-    """积压推演分组键（唯一实现，#671）：池按池 id，域按 'domain/<项目>'。"""
+def backlog_group(sid, project, joint=None):
+    """联合登记一份一组，普通域按项目、池按池名。"""
+    if joint:
+        return "joint/" + (joint["id"] if isinstance(joint, dict) else joint)
     return "%s/%s" % (sid, project) if sid == P.DOMAIN else sid
 
 
 def topology(sts, grp=None, published=False):
     """选主和读计划共用消费关系。读侧还认旧 worker 及跨池代理已经发布的车道。"""
     all_grp, edges = dict(grp or {}), {g: set() for g in (grp or ())}
-    def _add(pid, proj, h):
+    def _add(pid, proj, h, rid=None):
         if P.is_source(pid) and (pid != P.DOMAIN or proj):
-            g = backlog_group(pid, proj)
-            all_grp.setdefault(g, (pid, proj if pid == P.DOMAIN else None))
+            g = backlog_group(pid, proj, rid)
+            all_grp.setdefault(g, (pid, proj, rid) if rid else (pid, proj if pid == P.DOMAIN else None))
             edges.setdefault(g, set()).add(h)
     for h, st in (sts or {}).items():
         if not isinstance(st, dict) or (not published and C.SHARED_CAP not in (st.get("caps") or ())):
@@ -104,7 +106,10 @@ def topology(sts, grp=None, published=False):
         if published:
             for lane in _lanes(st):
                 if isinstance(lane, dict) and lane.get("shared"):
-                    _add(lane["shared"], lane.get("project"), h)
+                    _add(lane["shared"], lane.get("project"), h, lane.get("joint"))
+        for rid, project in (st.get("joint_scope") or {}).items():
+            if P.consumes(st, P.DOMAIN, project, joint={"id": rid}):
+                _add(P.DOMAIN, project, h, rid)
         sc = st.get("shared_scope")
         if isinstance(sc, dict):
             for pid, ps in sc.items():
@@ -114,7 +119,7 @@ def topology(sts, grp=None, published=False):
                 elif P.consumes(st, pid):
                     _add(pid, None, h)
         for x in st.get("shared_lists") or ():
-            if isinstance(x, dict) and not x.get("drain"):
+            if isinstance(x, dict) and not x.get("drain") and not x.get("joint"):
                 _add(x.get("pool"), x.get("project"), h)
         for pid in st.get("shared_pools") or ():
             if pid != P.DOMAIN and P.consumes(st, pid):
@@ -172,49 +177,95 @@ def _candidate(h, st, members, now, offline):
     return rank, meta
 
 
-def _key(ln, job):
+def row_key(ln, job):
     root, queue = ln.get("root"), ln.get("queue")
-    path = P.path_key(P.list_path(root, queue)) if root and queue else (root, queue)
+    path = P.list_key(root, queue) if root and queue else ""
     return ln.get("project"), path, job.get("name")
 
 
-def _project_member(st, leader, own, meta, live, private=None):
+def joint_versions(states):
+    """每份登记取最新代。完整待办比滞后的预测优先，空清单可撤掉上一版最后一行。"""
+    versions, latest, pending = {}, {}, {}
+    for st in states:
+        for sl in st.get("shared_lists") or ():
+            rid = sl.get("joint")
+            if rid:
+                gen = sl.get("generation") or 0
+                versions[rid] = max(gen, versions.get(rid, 0))
+                at = (gen, st.get("t") or 0)
+                if sl.get("empty") and at > latest.get(rid, (-1, 0)):
+                    latest[rid], pending[rid] = at, set()
+        for lane in st.get("todo") or ():
+            rid = lane.get("joint")
+            if rid and "requirements" in lane:
+                at = (lane.get("generation") or 0, st.get("t") or 0)
+                if at >= latest.get(rid, (-1, 0)):
+                    latest[rid], pending[rid] = at, set(lane["jobs"])
+    return versions, {rid: ns for rid, ns in pending.items() if latest[rid][0] >= versions.get(rid, 0)}
+
+
+def current_row(lane, name, versions):
+    rid = lane.get("joint")
+    if not rid:
+        return True
+    gens, pending = versions
+    return (lane.get("generation") or 0) >= gens.get(rid, 0) and (rid not in pending or name in pending[rid])
+
+
+def unavailable_rows(st):
+    """认领、冻结与待核验仍占用逻辑行，不能再次排期。"""
+    for lane in st.get("todo") or ():
+        for field in ("frozen", "verify", "claimed"):
+            for n in lane.get(field) or ():
+                yield row_key(lane, {"name": n})
+
+
+def _project_member(st, leader, own, meta, live, versions, private=None):
     plan = leader.get("plan") or {}
     lanes = []
     if own:
         lanes.extend(_lanes(st))
     else:
         lanes.extend(private or ())
-        queues = {_key(ln, {}): i for i, ln in enumerate(lanes) if ln.get("queue")}
+        queues = {row_key(ln, {}): i for i, ln in enumerate(lanes) if ln.get("queue")}
         for ln in _lanes(st):
             jobs = [j for j in ln.get("jobs") or () if j.get("run")]
             if not jobs:
                 continue
-            i = queues.get(_key(ln, {})) if not ln.get("shared") else None
+            i = queues.get(row_key(ln, {})) if not ln.get("shared") else None
             if i is None:
-                lanes.append(dict({k: ln[k] for k in ("project", "root", "queue", "kind", "shared") if k in ln}, jobs=jobs))
+                lanes.append(dict({k: ln[k] for k in ("project", "root", "queue", "kind", "shared", "joint", "generation") if k in ln}, jobs=jobs))
             elif lanes[i] is not ln:
                 lanes[i] = dict(lanes[i], jobs=jobs + lanes[i]["jobs"])
-    if live or isinstance(st.get("running"), list):
-        current = {_key(j, j): j for j in st.get("running") or ()}
+    if live or versions[0] or isinstance(st.get("running"), list):
+        seen = set()
+        current = {row_key(j, j): j for j in st.get("running") or ()}
         for i, ln in enumerate(lanes):
             jobs = []
             for j in ln.get("jobs") or ():
                 if j.get("run"):
-                    key = _key(ln, j)
+                    key = row_key(ln, j)
                     if key not in current and isinstance(st.get("running"), list):
                         continue
                     if current.get(key, {}).get("excl"):
                         j = dict(j, excl=current[key]["excl"])
-                elif live and _key(ln, j) in (live if ln.get("shared") else current):
-                    continue
+                else:
+                    key = row_key(ln, j)
+                    if not current_row(ln, key[-1], versions):
+                        continue
+                    if key in (live if ln.get("shared") else current):
+                        continue
+                    if ln.get("shared") and key[1]:
+                        if key in seen:
+                            continue
+                        seen.add(key)
                 jobs.append(j)
             lanes[i] = dict(ln, jobs=jobs)
     out = dict(st, plan=dict(plan, lanes=lanes), plan_meta=meta)
     if st.get("waiting") and not (own and not lanes and not st.get("plan_meta")):
-        starts = {_key(ln, j): j.get("t0")
+        starts = {row_key(ln, j): j.get("t0")
                   for ln in lanes for j in ln.get("jobs") or () if not j.get("run")}
-        out["waiting"] = [dict(w, start=starts.get(_key(w, w)))
+        out["waiting"] = [dict(w, start=starts.get(row_key(w, w)))
                           for w in st["waiting"]]
     return out
 
@@ -231,11 +282,11 @@ def _conflict(projected, skews):
 
     for h, st in projected.items():
         idx = {g["uuid"]: g["i"] for g in (st.get("info") or {}).get("gpus") or () if "uuid" in g and "i" in g}
-        live = {_key(j, j): j for j in st.get("running") or ()}
+        live = {row_key(j, j): j for j in st.get("running") or ()}
         for ln in _lanes(st):
             for job in ln.get("jobs") or ():
                 if job.get("run"):
-                    actual = live.pop(_key(ln, job), None)
+                    actual = live.pop(row_key(ln, job), None)
                     if actual:
                         job = dict(job, **actual)
                 add(job, job.get("host") or h, idx, P.plan_skew(job, skews.get(h, 0)))
@@ -263,13 +314,16 @@ def _project_component(members, winner, meta, offline, skews):
                for h, rows in peers.items() if h in members and h not in offline}
     if any(private.get(h) is None for h in peers):
         meta = dict(meta, complete=False, stale_reason="peer_stale")
-    live = {_key(j, j) for st in members.values() for j in st.get("running") or ()}
-    projected = {h: _project_member(st, leader, h == winner, meta, live, private.get(h))
+    live = {row_key(j, j) for st in members.values() for j in st.get("running") or ()}
+    versions = joint_versions(members.values())
+    for st in members.values():
+        live.update(unavailable_rows(st))
+    projected = {h: _project_member(st, leader, h == winner, meta, live, versions, private.get(h))
                  for h, st in members.items()}
     if (len(members) > 1 or leader.get("plan_meta")) and _conflict(projected, skews):
         # 拒绝整份冲突排期，保留真实占用和待办，不从落选版本找替代行。
         meta = dict(meta, complete=False, stale_reason="conflict")
-        projected = {h: _project_member(st, leader, False, meta, live) for h, st in members.items()}
+        projected = {h: _project_member(st, leader, False, meta, live, versions) for h, st in members.items()}
     return projected
 
 
