@@ -2676,7 +2676,33 @@ function registerSvgAndFilterMenu(ctx) {
       const txt = run(C, `gpuErrorText(${JSON.stringify(code)})`);
       ok(txt && !txt.includes("gpu_err_") && !txt.includes(code), `短码 ${code} 应映射为可读中文提示：${txt}`);
     }
-    has(run(C, 'gpuErrorText("cli_missing")'), "amd-smi");
+    has(run(C, 'gpuErrorText("cli_missing", "rocm")'), "amd-smi");
+    has(run(C, 'gpuErrorText("cli_missing", "cuda")'), "nvidia-smi");
+    const cliNeutral = run(C, 'gpuErrorText("cli_missing", null)');
+    has(cliNeutral, "GPU 监控工具");
+    ok(!cliNeutral.includes("amd-smi") && !cliNeutral.includes("nvidia-smi"), `未知后端 cli_missing 应为中性提示：${cliNeutral}`);
+    ok(run(C, 'gpuErrorText("cli_missing")') === cliNeutral, "缺省后端 cli_missing 应回退中性提示");
+    ok(run(C, 'gpuErrorText("cli_missing", "mps")') === cliNeutral, "mps 后端 cli_missing 应回退中性提示");
+    has(run(C, 'hostGpuDiag({status: {info: {gpu_backend: "rocm", gpu_error: "cli_missing", gpus_stale: true}}}).errorText'), "amd-smi");
+    has(run(C, 'hostGpuDiag({status: {info: {gpu_backend: "cuda", gpu_error: "cli_missing", gpus_stale: true}}}).errorText'), "nvidia-smi");
+    has(run(C, 'hostGpuDiag({status: {info: {gpu_error: "cli_missing", gpus: [{backend: "cuda"}]}}}).errorText'), "nvidia-smi");
+    ok(run(C, 'hostGpuDiag({status: {info: {gpu_error: "cli_missing", gpus_stale: true}}}).errorText') === cliNeutral, "未确定后端 hostGpuDiag 应显示中性提示");
+    const enCli = run(C, `(() => {
+      setLangPref("en");
+      try {
+        return {
+          rocm: gpuErrorText("cli_missing", "rocm"),
+          cuda: gpuErrorText("cli_missing", "cuda"),
+          none: gpuErrorText("cli_missing", null),
+        };
+      } finally {
+        setLangPref("zh-CN");
+      }
+    })()`);
+    has(enCli.rocm, "amd-smi");
+    has(enCli.cuda, "nvidia-smi");
+    has(enCli.none, "GPU CLI");
+    ok(!enCli.none.includes("amd-smi") && !enCli.none.includes("nvidia-smi"), `英文未知后端 cli_missing 应为中性提示：${enCli.none}`);
     ok(run(C, 'gpuErrorText("unexpected_code")') === "GPU 采样异常，暂停放行");
 
     const rocmOk = run(C, `hostGpuCards({status: {gpu_procs_ok: true, info: {gpu_backend: "rocm", gpus: [{i: 1, uuid: "rocm-1", name: "AMD Instinct MI300X", backend: "rocm", total: 196608, used: 8192, util: null}]}}})`);

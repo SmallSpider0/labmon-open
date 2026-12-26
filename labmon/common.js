@@ -4296,9 +4296,15 @@ const GPU_ERROR_CODES = new Set([
   "cli_missing", "timeout", "invalid", "process_unavailable",
   "identity_unverified", "mixed_backend", "borrow_unsupported",
 ]);
-function gpuErrorText(code) {
+function gpuErrorText(code, backend = "") {
   if (!code) return "";
   const k = String(code).trim();
+  if (k === "cli_missing") {
+    const b = String(backend || "").trim();
+    if (b === "rocm") return t("common.gpu_err_cli_missing_rocm");
+    if (b === "cuda") return t("common.gpu_err_cli_missing_cuda");
+    return t("common.gpu_err_cli_missing");
+  }
   return GPU_ERROR_CODES.has(k) ? t("common.gpu_err_" + k) : t("common.gpu_err_unknown");
 }
 // 主机 GPU 后端与采样异常唯一归一（消费 PR-1 status.info.gpu_backend / gpu_error / gpus_stale / gpu_procs_ok）
@@ -4310,12 +4316,13 @@ function hostGpuDiag(h) {
   }
   const gs = Array.isArray(info.gpus) ? info.gpus : [];
   const backend = info.gpu_backend === "rocm" || gs.some(g => g?.backend === "rocm") ? "rocm"
+    : info.gpu_backend === "cuda" || gs.some(g => g?.backend === "cuda") ? "cuda"
     : gs.length && gs.every(g => g?.backend === "mps") ? "mps" : "";
   const stale = !!info.gpus_stale;
   const error = typeof info.gpu_error === "string" ? info.gpu_error.trim() : "";
   const procsUnavail = st?.gpu_procs_ok === false;
-  const errorText = error ? gpuErrorText(error)
-    : procsUnavail ? gpuErrorText("process_unavailable") : "";
+  const errorText = error ? gpuErrorText(error, backend)
+    : procsUnavail ? gpuErrorText("process_unavailable", backend) : "";
   const parts = [];
   if (errorText) parts.push(errorText);
   if (stale) parts.push(t("common.gpu_stale_tip"));
