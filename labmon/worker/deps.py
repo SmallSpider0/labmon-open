@@ -411,8 +411,9 @@ class DepsMixin(_C.WorkerHomeMixin):
             hit = (_P.override_hit(ovr, q["project"], _C.time.time(), kinds=("pause", "target_pause"), shared=_P.pause_scope(q))
                    or _P.override_hit(ovr, q["project"], None, kinds=("drain",)))
             ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {},
-                  **({"joint": q["key"], "generation": q.get("generation"), "claimed": [x[0] for x in cl],
-                      "requirements": {n: _P.joint_spec(h, self.qest.get(q["key"], {}).get(n)) for n, h in left}} if q.get("joint") else {}),
+                  **({"joint": q["key"], "generation": q.get("generation"), "claimed": [x[0] for x in cl]} if q.get("joint") else {}),
+                  **({"requirements": {n: _P.joint_spec(h, self.qest.get(q["key"], {}).get(n)) for n, h in left}}
+                     if q.get("joint") or (q.get("_reg") or {}).get("auto_expand") else {}),
                   **({"shared": q["shared"]} if q.get("shared") else {}), **({"frozen": frozen} if frozen else {}), **({"verify": verify} if verify else {}),
                   **({"par": q["par"]} if (q.get("par") or 1) > 1 else {}),
                   "held": "paused" if "paused" in ms else _P.override_code(hit)}

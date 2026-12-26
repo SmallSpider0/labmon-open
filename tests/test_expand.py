@@ -289,6 +289,39 @@ class ExpandTest(JointWorkers, LargeTest):
         with mock.patch.object(joint, "_exchange", side_effect=AssertionError("无变化不查盘")):
             expand.tick(snap)
 
+    def test_auto_expand_invalidates_on_spec_fix(self):
+        self.local_worker()
+        projects.set_compute("demo", None, "u1")
+        CF.remove_pool("B")
+        CF.remove_pool("C")
+        q = dict(host="pool", project="demo", jobs="spec.txt", root=str(self.root))
+        self.assertTrue(self.api("queue/new", q, member=True)["auto_expand"])
+        self.api("queue/add", dict(q, line="work|true # gpu=L4 vram=2"), member=True)
+        CF.save_pool("B", hosts=["nodeB"], members=["u1"], user_root_prefix=self.prefix, create=True)
+
+        def collect_live():
+            self.push()
+            qs = self.a.registry()
+            self.a.queue_durs(qs)
+            self.a.list_state(qs)
+            st_a = fake_status(t=self.now, host=self.a.host, caps=list(self.m.CAPS), info=gpu_info(self.a.host, 1), todo=self.a.todo)
+            raw = "".join(f"{overview.REG} pool:A/shared {p.name} 1\n{p.read_text()}\n" for p in self.registry.glob("*.json"))
+            def fetch(h):
+                st = st_a if h["id"] == self.a.host else fake_status(t=self.now, host=h["id"], caps=list(self.m.CAPS), info=gpu_info(h["id"], 1))
+                return ("\n" + overview.SEP + "\n").join([json.dumps(st), "", "", str(int(self.now)), "", "", "",
+                                                          raw if h.get("regs") is not None else "", ""]), None
+            with mock.patch.object(overview, "fetch", side_effect=fetch), mock.patch.object(overview.LS, "decide", return_value="primary"), \
+                    mock.patch.object(overview.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
+                return overview.collect(use_ssh=True, write_html=False)
+
+        snap = collect_live()
+        self.assertEqual([x["host"] for x in snap["regs"] if x["queues"]], ["pool:A"])
+        with mock.patch.object(joint, "_exchange", side_effect=AssertionError("规格未变不查盘")):
+            expand.tick(snap)
+        (self.root / "spec.txt").write_text("work|true # vram=2\n", encoding="utf-8")
+        snap = collect_live()
+        self.assertEqual({q["jobs"]: x["host"] for x in snap["regs"] for q in x["queues"] or []}, {"spec.txt": "domain"})
+
     def test_handoff(self):
         self.add("batch")
         self.refresh()

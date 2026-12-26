@@ -96,7 +96,9 @@ class _Scan:
                 for lane in st.get(kind) or []:
                     if lane.get("root") and lane.get("queue"):
                         key = (e.get("worker_home") or e.get("home") or "").rstrip("/"), lane.get("project"), WP.list_key(lane["root"], lane["queue"])
-                        self.signals[key].append((kind, lane.get("name"), (lane.get("jobs"), lane.get("held")), lane.get("frozen"), lane.get("verify")))
+                        self.signals[key].append((kind, lane.get("name"),
+                                                  (lane.get("jobs"), lane.get("held"), lane.get("requirements"), lane.get("par")),
+                                                  lane.get("frozen"), lane.get("verify")))
         for x in snap.get("regs") or []:
             if x.get("standalone"):
                 continue
