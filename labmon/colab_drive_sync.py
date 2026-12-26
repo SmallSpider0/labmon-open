@@ -20,6 +20,7 @@ import hashlib
 import http.client
 import io
 import json
+import ntpath
 import os
 import random
 import re
@@ -55,7 +56,6 @@ MAX_RETRIES = 6
 MANIFEST_NAME = "_manifest.json"
 OUT_MANIFEST_NAME = "_out_manifest.json"
 GENERATIONS_DIR = "generations"
-VM_ROOT = Path("/tmp/labmon")
 PUBLIC_PREPARE_S = 1200
 FREE_RESERVE = 128 << 20
 SYNC_STATE_FILE = ".sync_state.json"
@@ -91,6 +91,45 @@ ClockFn = Callable[[], float]
 TokenProvider = Callable[[bool], str]
 
 
+# 本文件须能单独下发，不能导入 labmon.dist。本机打包也复用这里的路径规则。
+def strip_win_long_prefix(raw: str) -> str:
+    """还原盘符或 UNC 路径，供真实路径比较使用。"""
+    if raw[:4] in ("\\\\?\\", "\\??\\"):
+        if raw[4:8].upper() == "UNC\\":
+            return "\\\\" + raw[8:]
+        if raw[5:6] == ":":
+            return raw[4:]
+    return raw
+
+
+def win_long_path(path: Path, *, win: Optional[bool] = None) -> Path:
+    """在拼接临时文件名之前统一根路径。扩展路径要求绝对路径且不解析点段。"""
+    if win is None:
+        win = os.name == "nt"
+    if not win:
+        return path
+    raw = strip_win_long_prefix(str(path).replace("/", "\\"))
+    if os.name == "nt":
+        raw = os.path.abspath(raw)
+    raw = ntpath.normpath(raw)
+    if raw.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + raw[2:])
+    if raw[1:3] == ":\\":
+        return Path("\\\\?\\" + raw)
+    return Path(raw)
+
+
+VM_ROOT = win_long_path(Path("/tmp/labmon"))
+
+
+def _display_paths(text: str) -> str:
+    """同时处理直接拼入的路径和 OSError 中经 repr 转义的路径。"""
+    for slash in ("\\\\", "\\"):
+        for prefix in (slash * 2 + "?" + slash, slash + "??" + slash):
+            text = text.replace(prefix + "UNC" + slash, slash * 2).replace(prefix, "")
+    return text
+
+
 def _silent() -> None:
     pass
 
@@ -123,7 +162,7 @@ class DriveSyncError(RuntimeError):
         retry_after: Optional[str] = None,
         status: Optional[int] = None,
     ) -> None:
-        super().__init__(message)
+        super().__init__(_display_paths(message))
         self.kind = kind
         self.retryable = retryable
         self.retry_after = retry_after
@@ -311,7 +350,7 @@ def enforce_user_fence(
 def compute_file_md5_and_size(path: Path, progress: Callable[[], None] = _silent) -> Tuple[str, int]:
     h = hashlib.md5()
     total = 0
-    with open(path, "rb") as fp:
+    with open(win_long_path(path), "rb") as fp:
         while True:
             buf = fp.read(IO_BUF_BYTES)
             if not buf:
@@ -328,7 +367,7 @@ def redact_secrets(text: str, secrets_seq: Iterable[str] = ()) -> str:
     for sec in secrets_seq:
         if sec and len(sec) >= 6 and sec in out:
             out = out.replace(sec, "<REDACTED>")
-    return out
+    return _display_paths(out)
 
 
 def _is_retryable_http(code: int, body_text: str) -> bool:
@@ -430,6 +469,7 @@ def _resolve_shortcut(item: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path = win_long_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
     raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -471,6 +511,7 @@ def write_sync_state(
     """
     if state_path is None:
         return
+    state_path = win_long_path(state_path)
     prev: Dict[str, Any] = {}
     if state_path.is_file():
         try:
@@ -522,8 +563,8 @@ def write_sync_state(
 
 def _path_under(base_dir: Path, target_path: Path) -> bool:
     """基于 os.path.commonpath 的严格路径包含校验，防相对/符号链接穿越。"""
-    base_real = os.path.realpath(str(base_dir))
-    target_real = os.path.realpath(str(target_path))
+    base_real = strip_win_long_prefix(os.path.realpath(str(win_long_path(base_dir))))
+    target_real = strip_win_long_prefix(os.path.realpath(str(win_long_path(target_path))))
     try:
         return os.path.commonpath([base_real, target_real]) == base_real
     except ValueError:
@@ -572,6 +613,7 @@ def _assert_safe_dest_path(dest_dir: Path, rel: Path, *, is_dir: bool = False) -
 
 def _merge_dir_into(stage_dir: Path, dest_dir: Path) -> None:
     """将独立暂存目录内容安全发布至 dest_dir：先全量校验目标路径防已有目录 symlink 逃逸，再执行写盘。"""
+    stage_dir, dest_dir = win_long_path(stage_dir), win_long_path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     # 阶段 1：写盘前全量预检所有目标目录与目标文件，任何一处遇越界/目录 symlink 立即中止（零部分写入）
     for root, dirs, files in os.walk(stage_dir):
@@ -612,6 +654,7 @@ def _atomic_replace_dir(
     preserve_names: Sequence[str] = (SYNC_STATE_FILE,),
 ) -> None:
     """保留原目录内指定状态文件后，将同级暂存目录 stage 可回滚原子切换至 dest_dir（唯一实现）。"""
+    stage, dest_dir = win_long_path(stage), win_long_path(dest_dir)
     if dest_dir.is_dir():
         for pname in preserve_names:
             src_p = dest_dir / pname
@@ -637,6 +680,7 @@ def _atomic_replace_dir(
 
 def safe_extract_archive(archive_path: Path, dest_dir: Path, progress: Callable[[], None] = _silent) -> int:
     """在独立暂存目录完成全量核验与解压后再发布，严防路径/链接穿越并恢复普通文件可执行权限。"""
+    archive_path, dest_dir = win_long_path(archive_path), win_long_path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     name_low = archive_path.name.lower()
     budget = min(4 << 30, shutil.disk_usage(dest_dir).free - FREE_RESERVE)
@@ -1463,6 +1507,7 @@ class DriveV3Client:
 
     def download_file(self, item: Dict[str, Any], dest_path: Path) -> None:
         """下载文件：流式同步计算 MD5 与长度，双重校验通过后才 os.replace 发布。"""
+        dest_path = win_long_path(dest_path)
         resolved = _resolve_shortcut(item)
         file_id = str(resolved["id"])
         remote_size = int(resolved["size"]) if resolved.get("size") is not None else None
@@ -1557,6 +1602,8 @@ class DriveV3Client:
                 OSError,
             ) as exc:
                 tmp_path.unlink(missing_ok=True)
+                if isinstance(exc, (FileNotFoundError, NotADirectoryError)) and exc.filename in (str(tmp_path), str(dest_path)):
+                    raise DriveSyncError(f"下载目标路径不可用：{dest_path}", kind="io") from None
                 last_err = exc
                 if attempt < self.max_retries:
                     self._sleep_before_retry(_retry_delay(attempt))
@@ -1580,6 +1627,7 @@ class DriveV3Client:
         reserve=None,
     ) -> List[Path]:
         """递归下载目录下全部二进制文件到 dest_dir，返回已下载文件路径列表。"""
+        dest_dir = win_long_path(dest_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
         excl_top = set(exclude_top_dirs)
         excl_prefixes = tuple(p.strip("/") for p in exclude_rel_prefixes if p.strip("/"))
@@ -1902,6 +1950,7 @@ class DriveV3Client:
         on_created: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         """上传单文件（MD5+size 一致跳过；保护已提交 ID 严禁原地覆盖；小文件 multipart、大文件 308 续传）。"""
+        local_path = win_long_path(local_path)
         name = remote_name or local_path.name
         local_md5, file_size = compute_file_md5_and_size(local_path, self.progress)
         if create_only and existing_id:
@@ -2044,6 +2093,7 @@ def _snapshot_ckpt_dir(
     sleep: SleepFn = time.sleep,
 ) -> Optional[int]:
     """Seqlock 稳定偶数代次硬链快照：前后重新枚举文件集合、严验声明文件存在性与大小。"""
+    d, dst_d = win_long_path(d), win_long_path(dst_d)
     for _ in range(max_tries):
         if list(d.glob("*.tmp")):
             sleep(retry_delay)
@@ -2299,6 +2349,7 @@ def _restore_from_manifest(
     - `atomic_replace=True`（断点恢复）：默认拒绝空 files 替换已有目录；全检并还原 pruned_slots 标记后执行可回滚原子切换；
     - `atomic_replace=False`（产物拉取）：仅覆盖清单受管文件，绝不清空目标目录（如 /content/work）下无关代码与断点。
     """
+    dest_dir = win_long_path(dest_dir)
     files_map = manifest.get("files")
     if not isinstance(files_map, dict):
         raise DriveSyncError("远端清单缺少 files 映射", kind="manifest")
@@ -2381,12 +2432,12 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
     pool_root = str(cfg.get("pool_root") or "")
     user = str(cfg.get("user") or "")
     remote_spec = str(cfg.get("remote_spec") or "")
-    dest_dir = Path(cfg.get("dest_dir") or "/content/work")
+    dest_dir = win_long_path(Path(cfg.get("dest_dir") or "/content/work"))
     ckpt_remote_spec = str(cfg.get("ckpt_remote_spec") or "")
     ckpt_dest_raw = str(cfg.get("ckpt_dest_dir") or "").strip()
     if ckpt_remote_spec and not ckpt_dest_raw:
         raise DriveSyncError("指定了 --ckpt-remote 时必须同时提供 --ckpt-dir", kind="io")
-    ckpt_dest_dir = Path(ckpt_dest_raw) if ckpt_dest_raw else None
+    ckpt_dest_dir = win_long_path(Path(ckpt_dest_raw)) if ckpt_dest_raw else None
     automatic = bool(cfg.get("automatic"))
     cwd_rel = "."
     auto_extract = automatic or bool(cfg.get("auto_extract", False))
@@ -2537,6 +2588,7 @@ def _build_ckpt_snapshot(
     progress: Callable[[], None] = _silent,
 ) -> Tuple[int, str, Dict[str, Tuple[str, int]]]:
     """全树硬链快照并校验顶层 .sync_token 窗口前后一致，任何扫描异常立即中止。"""
+    src, snap = win_long_path(src), win_long_path(snap)
     tok_src = src / ".sync_token"
 
     def _raise_walk_err(err: OSError) -> None:
@@ -2838,8 +2890,8 @@ def _manual_destination(client, cfg, spec):
 def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
     """4-Pass Seqlock + 不可变 Generation Manifest 断点推送（中途崩溃保旧代、同代幂等、真实物理回收）。"""
     ckpt_remote_spec = str(cfg.get("ckpt_remote_spec") or "")
-    src = Path(cfg.get("ckpt_src_dir") or "/content/work/checkpoints")
-    snap = Path(cfg.get("snap_dir") or f"{src}._snap_{uuid.uuid4().hex[:6]}")
+    src = win_long_path(Path(cfg.get("ckpt_src_dir") or "/content/work/checkpoints"))
+    snap = win_long_path(Path(cfg.get("snap_dir") or f"{src}._snap_{uuid.uuid4().hex[:6]}"))
     if _path_under(src, snap):
         raise DriveSyncError(f"快照暂存目录不能位于源断点目录内部：{snap}", kind="io")
     max_tries = int(cfg.get("seqlock_tries") or 10)
@@ -3009,19 +3061,19 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
     """汇总日志与输出产物上传，严禁空交付误报成功，逐文件校验 MD5/size 并提交绑定 run_id 的最终清单。"""
     allow_empty = bool(cfg.get("allow_empty", False))
     dest_remote_spec = str(cfg.get("dest_remote_spec") or "")
-    base_dir = Path(cfg.get("base_dir") or "/content/work")
+    base_dir = win_long_path(Path(cfg.get("base_dir") or "/content/work"))
     explicit_out = cfg.get("out_dir")
     explicit_log = cfg.get("log_file")
-    out_dir = Path(explicit_out) if explicit_out else (base_dir / "output")
-    log_file = Path(explicit_log) if explicit_log else (base_dir / "job.log")
-    ckpt_dir = Path(cfg.get("ckpt_dir")) if cfg.get("ckpt_dir") else None
+    out_dir = win_long_path(Path(explicit_out)) if explicit_out else (base_dir / "output")
+    log_file = win_long_path(Path(explicit_log)) if explicit_log else (base_dir / "job.log")
+    ckpt_dir = win_long_path(Path(cfg.get("ckpt_dir"))) if cfg.get("ckpt_dir") else None
     run_id = str(cfg.get("run_id") or os.environ.get(INSTANCE_ENV_KEY) or "").strip() or None
     attempt_id = str(cfg.get("attempt_id") or os.environ.get(ATTEMPT_ENV_KEY) or "").strip() or None
     state_path = (ckpt_dir / SYNC_STATE_FILE) if ckpt_dir else None
 
     dest_segs = _manual_destination(client, cfg, dest_remote_spec)
     # 临时暂存目录统一建在系统 /tmp 下（脱离 base_dir/out_dir 源树，防 --out-dir 指向 base_dir 或祖先时递归复制自身）
-    stage = Path(tempfile.mkdtemp(prefix="labmon_drive_out_"))
+    stage = Path(tempfile.mkdtemp(prefix="labmon_drive_out_", dir=win_long_path(Path(tempfile.gettempdir()))))
     # P0-1 & R2-P1：上传前固定当前断点快照（含未恢复的 ckpt_err_kind），防旧产物覆盖新断点或抹除未恢复的断点同步错误
     snap_gen, snap_committed_tok, snap_obs_tok, snap_ckpt_err = _read_ckpt_snapshot(ckpt_dir)
     write_sync_state(
@@ -3208,7 +3260,7 @@ def action_push_input(client, cfg):
     name = "source.tar.gz"
     if set(children).difference(MANAGED_TOP_DIRS, {name}) or children.get(name, {}).get("mimeType") == FOLDER_MIME:
         raise DriveSyncError("已有手工输入，请选用独立的 --drive 子目录", kind="conflict")
-    path = Path(cfg["package"])
+    path = win_long_path(Path(cfg["package"]))
     md5, size = compute_file_md5_and_size(path)
     _check_uploaded_meta(client, client.upload_file(path, directory, name), name, size, md5)
     return dict(marker="SYNC_INPUT_OK", bytes=size, relative_dir=cfg["relative_dir"])
