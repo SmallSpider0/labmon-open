@@ -58,7 +58,7 @@ Check `labmon host list` and `labmon status` before submission:
 | Tag in `labmon host list` | Extra step / difference |
 |---|---|
 | (none) | Default persistent Shared Drive lab host; **GPU idle keepalive** is managed by the worker — do not touch it. |
-| `Pool · <name>` (exclusive / open) | 用 `pool` 登记，按回执用 `pool:<id>` 或 `domain` 管理。独占池禁止直投单机。整份清单共用 `par=N`，禁用 `--gpus` 和 `gang=`。经入口机同步代码。 |
+| `Pool · <name>` (exclusive / open) | Register via `pool` and operate via the returned `pool:<id>` or `domain` (exclusive pools disallow direct single-host submission). `par=N` covers the whole pool; `--gpus` and `gang=` are disallowed. Sync code via the entry SSH host. |
 | `From <who>` / `Borrowed` | Borrowing/returning is controlled on the dashboard. When on the same Shared Drive with no special hardware or multi-GPU needs, **submit to `pool[:<id>]` and raise `par` instead of adding a direct borrowed-host list** (the borrowed host claims jobs automatically and returns cleanly). Use a direct list only for different storage, unique hardware, or `gang=`/`--gpus`. The worker handles the owner's **GPU idle keepalive**. |
 | `Personal` / `Personal · Shared` | Available to the owner and invited members; owner has non-preemptive priority. Optional `--cpu-quota`/`--mem-quota`/`--vram-quota` prevent desktop lag. Running in place on a private local machine requires `--allow-outside-root`. |
 | `Timed return` / `External · Timed` / `External` | Always set `est_min=` for deadline admission. Pull and verify artifacts early before expiry. Renew with `labmon host edit --until`; before returning, run `worker rm` then `host return`. |

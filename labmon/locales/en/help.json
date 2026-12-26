@@ -78,7 +78,7 @@
   "sec_pool_b1_2": "Multi-GPU jobs (gpus=N) run on one physical host and never span across hosts.",
   "sec_pool_b1_3": "Jobs freeze after 10 minutes offline. For joint queues, use labmon queue retry --force only for unconfirmed starts after verifying the old process has exited.",
   "sec_pool_b1_4": "LAN admins can revoke fixed-host status in host details after removing it from the pool and letting jobs finish.",
-  "sec_pool_b1_5": "When two or more pools share the same drive, create a joint queue in project Manage to dispatch across them with deduplicated counts.",
+  "sec_pool_b1_5": "Run labmon queue new pool ... to cover eligible same-drive pools by default, or pool:<id> to pin one pool. Project Manage offers Auto, Single pool, and Multi-pool.",
   "sec_pool_b2_h": "Weights, usage & history",
   "sec_pool_b2_1": "Under Shared hosts click “+ Add shared host” to pick a server and members. Click Edit to adjust weights or revoke sharing without removing the host.",
   "sec_pool_b2_2": "The fair-share table shows rank, weight, average wait, and cumulative usage per pool or host.",
