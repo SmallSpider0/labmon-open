@@ -524,6 +524,8 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
 
     # ---------- 5. 队列与 worker 健壮性 ----------
     def test_queue_and_worker_robustness(self):
+        add_account(self.boss.name, "admin")
+        add_account(self.alice.name, "user")
         self.write_hosts()
         self._check_fallback_and_target()
         self._check_new_queue_root()
@@ -913,6 +915,7 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         self.assertEqual(cm.exception.code, 403)
 
     def test_admin_queue_default_and_explicit_maintenance(self):
+        add_account(self.boss.name, "admin")
         self.write_hosts()
         DK.set_owner("admin", "first")
         PJ.put_config("demo", 'id = "demo"\n', owner="boss")

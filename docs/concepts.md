@@ -62,7 +62,7 @@
 | 50 | 占位任务判定 | `worker.pure.is_hold`、`worker.pure.HOLD_RE` | [→](concepts/worker.md#c50) |
 | 51 | 账号与组内人员绑定 | `users.resolve_accounts` / `effective_members` / `person_account` / `person_of` / `people_of` / `_check_bind` / `free_people` / `add` / `residual_references` / `bind_person` / `removing_person` / `remove` | [→](concepts/access.md#c51) |
 | 52 | 组内服务器状态文件与借用状态 | `fleet.state_file`、`fleet.borrowed`、`fleet.borrower` | [→](concepts/fleet.md#c52) |
-| 53 | 共有型算力池 | `worker.pure.POOL`、`pool.may_use_pool`、`users.pool_members`、`sched.js:poolLoadSignal` | [→](concepts/pool.md#c53) |
+| 53 | 共有型算力池 | `worker.pure.POOL`、`pool.may_use_pool` / `submission_groups` / `submission_options`、`users.pool_members`、`sched.js:poolLoadSignal` | [→](concepts/pool.md#c53) |
 | 54 | 旧借用池配置残留校验 | `config.LEGACY_POOL_KEYS`、`config.check_legacy_pool` | [→](concepts/fleet.md#c54) |
 | 55 | 服务器持有人鉴权 | `users.need_holder` | [→](concepts/fleet.md#c55) |
 | 56 | 租期到期、组内有效启动时间同步 | `health.lease_end`、`health.lease_deadline` | [→](concepts/fleet.md#c56) |
@@ -120,7 +120,7 @@
 | 108 | 调度设置下发与权重写回 | `config.priority_admins` / `config.sched` / `set_pool_member_weight` | [→](concepts/pool.md#c108) |
 | 109 | 目标暂停、项目级暂停/优先 | `config.set_target_pause` / `worker.pure.target_pause_hit` | [→](concepts/worker.md#c109) |
 | 110 | 看板写给 worker 的文件下发通道 | `worker.queue.joint_update` / `joint_queues`、`worker.pure.joint_authorized`、`overview._to_worker`，经 `overview.fetch`或 `link.link_for(h).put`下发 | [→](concepts/worker.md#c110) |
-| 111 | 分量推演与分池记账 | `worker.plan_view.topology`、`worker.pure.shared_components`、`worker.forecast_input.ForecastInput` / `_SimInputs` / `_BacklogInputs`、`worker.forecast_pool.backlog_sched` / `_PoolLedger`、`fit` | [→](concepts/worker.md#c111) |
+| 111 | 分量推演与分池记账 | `worker.plan_view.topology`、`worker.pure.shared_components`、`worker.forecast_input.ForecastInput` / `_SimInputs` / `_BacklogInputs`、`worker.forecast_pool.backlog_sched` / `_BacklogRunner` / `_PoolLedger`、`fit` | [→](concepts/worker.md#c111) |
 | 112 | 依赖链空等唤醒 | `depchain.dep_chain_wakes` | [→](concepts/worker.md#c112) |
 | 113 | 工作台在跑任务预计结束 | `etaOf`（overview_js/home.js） | [→](concepts/ui.md#c113) |
 | 114 | 超时任务剩余时长兜底估计 | `worker.pure.overrun_left` | [→](concepts/worker.md#c114) |
@@ -219,7 +219,7 @@
 | 207 | 新用户上手引导、未接本机轻提示 | `account.js`（`aiOnboardPrompt`、`aiPromptBox`）、`common.js`（`activeCliTokens`、`hasActiveCliToken`） | [→](concepts/ui.md#c207) |
 | 208 | 工作台滚动容器 | `pageScroller`、`scrollDrawerTo`、`frameFit` | [→](concepts/ui.md#c208) |
 | 209 | 调 `par` 提示 | worker `forecast.par_hints` | [→](concepts/worker.md#c209) |
-| 210 | 同盘域与联合清单资格、撤权 | `worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of` / `joint_meta`、`pool.joint_ready` / `joint_eligibility`、`joint.register` / `reg_rows` / `remove_locked` / `change`、`worker.queue.joint_left` | [→](concepts/pool.md#c210) |
+| 210 | 同盘域与联合清单资格、撤权 | `worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of` / `joint_meta`、`pool.submission_target` / `Submission.verify` / `joint_ready` / `joint_eligibility`、`joint.register` / `reg_rows` / `remove_locked` / `change`、`worker.queue.joint_left` | [→](concepts/pool.md#c210) |
 | 211 | 主机能力模型、功能需求声明 | `labmon/caps.py`（`host_caps`、`caps_of_entry`、`host_runtime`、`FEATURE_NEEDS`（含 `rocm_gpu`）、`supports`、`host_tags`、`CAP_PROFILES`、`host_unsupported`、`render_caps_matrix_md`） | [→](concepts/fleet.md#c211) |
 | 212 | 任务统一只读环境变量 | `worker.pure.TASK_ENV_KEYS` / `COLAB_TASK_ENV_KEYS` / `task_env` / `apply_task_env` | [→](concepts/worker.md#c212) |
 | 213 | 统一主机传输适配层与唯一远端队列操作模块 | `labmon/link.py`、`lan.targets` | [→](concepts/worker.md#c213) |

@@ -185,7 +185,7 @@ def _source(snap: dict, home: str, reg: dict, who: U.Ident | None) -> str | None
 
 def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_from: str | None = None,
              who: U.Ident | None = None, create: dict | None = None, convert: bool = False,
-             stop: str | None = None, par: int | None = None) -> dict:
+             stop: str | None = None, par: int | None = None, submission: PO.Submission | None = None) -> dict:
     """只把待确认身份写入索引，环境内容仅在本次请求中发送。"""
     from . import queuectl as QC
     LS.need("登记联合清单")
@@ -194,6 +194,9 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
             U.need_project(who, project)
         snap = ST.snapshot()
         root, jobs = QC.check_queue_path(root, jobs)
+        if submission:
+            submission.verify(project, who)
+            pools = [pc["id"] for pc in submission.configs]
         elig = PO.joint_eligibility(project, pools, snap=snap, caps=worker_caps(snap), root=root, jobs=jobs, env_from=env_from)
         if who and not all(PO.may_use_pool(who, pc) for pc in elig["configs"]):
             raise CF.ConfigError("联合范围含未授权或不存在的算力池")
@@ -215,6 +218,8 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
         item = pending.get(key)
         if item:
             reg = item["reg"]
+            if item.get("source") and not convert:
+                raise CF.ConfigError("原登记正在转换，请按原操作重试")
             if item.get("action") != action or item.get("par") != requested_par:
                 raise CF.ConfigError("登记结果待确认，请按原操作和原并发数 par 重试")
             if (item["owner"] != owner or reg["project"] != project or reg["joint"]["pools"] != elig["pools"]

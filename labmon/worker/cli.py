@@ -506,8 +506,12 @@ def _change_registration(a, p, root):
             return 2
         # 同 worker_home 下同一规整清单只允许归属一个项目，禁止跨项目覆盖登记（#304）
         other_projs = []
+        auto = a.auto_expand and _P.is_pool_id(a.host) and a.expect_project == a.project
         for h_dir in dirs.values():
             for _, r_old in _Q.matching_regs(h_dir, root, a.args[1], by_file=True, aliases=True):
+                if auto and (h_dir not in own or r_old.get("auto_expand") is not True):
+                    print("清单已有固定或旧登记，请用原入口管理", file=sys.stderr)
+                    return 2
                 rp = r_old.get("project")
                 if rp and rp != a.project and rp not in other_projs:
                     other_projs.append(rp)
@@ -537,6 +541,8 @@ def _change_registration(a, p, root):
         now_t = _C.time.time()
         # 保留 added 为旧版 YYYY-MM-DD HH:MM:SS 确保共享盘滚动升级期间旧 worker reg_added() 仍可读，新读写方统一优先使用整型 epoch added_t（#843）
         reg = {"root": root, "jobs": a.args[1], "added": _C.now_str(now_t), "added_t": int(now_t), "project": a.project}
+        if auto:
+            reg["auto_expand"] = True
         lease = _Q.task_lease(os.environ)
         if lease:
             reg["lease"] = lease
@@ -680,6 +686,7 @@ def main(argv=None):
     ap.add_argument("--idle", action="store_true", help="add：仅在清单空闲时更换资源")
     ap.add_argument("--gpus", help="add：只用这些卡（物理卡序号，逗号分隔）")
     ap.add_argument("--project", help="add：看板的项目 id（必写）；fit：按这个项目的历史估（缺省取同名任务最近一次的项目）；clean：仅清理该项目")
+    ap.add_argument("--auto-expand", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--expect-project", help="add / rm：在登记锁内核对这条清单所属的项目")
     ap.add_argument("--stop", help="add：暂停时怎么停：boundary（缺省，等当前任务跑完）/ term / file:<相对 ROOT 的路径>")
     ap.add_argument("--par", type=int, help="add：登记后通过唯一 op_queue_par 写入清单头 # labmon: par=N（1..%d 正整数，不读 .env）" % _P.PAR_MAX)

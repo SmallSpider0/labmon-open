@@ -54,7 +54,7 @@
 
 #### 联合登记与撤权
 
-`queue new domain` 和 `worker add domain` 传 `--pools auto` 或 `--pools A,B` 时共用 `joint.register`。`projects.compute_view` 用 `pool.joint_ready` 按盘列出候选，提交用 `joint_eligibility` 和实盘目录再核对。纯池成员无需自用机。普通 `pool:<id>` 和 `domain` 保持原有范围。
+新建与登记共用 `pool.submission_target`。以项目主人 `compute_scope` 为上限，`submission_groups` 按操作人权限和共享盘分组，`submission_options` 汇总界面选项。裸 `pool` 先判跨盘，再判整池能力。同盘单池登记写 `auto_expand=true`，显式 `pool:<id>` 清除此标记，旧登记缺失时不推断意图。多池与 `domain --pools auto|A,B` 共用 `joint_eligibility` 和 `joint.register`，提交锁内 `Submission.verify` 复核原范围并校验实际目录。纯池成员无需自用机。普通 `domain` 保持原有范围。
 
 - `joint.reg_rows` 先读已提交的 `lists`，再读快照登记，供域定位、队列操作与清单归属核对共用。待确认的 `registering` 不参与定位，归档仍由 `joint.project_regs` 拦截。
 - `pool.joint_eligibility` 通过项目主人的 `projects.compute_scope` 取逻辑池，按当前成员资格、`config.home_key`、目录围栏和整池协议能力过滤。独占池也只走逻辑引用。账号失效不能按管理员求值，无主项目限实验室池。登记和显式换主通过 `users.account_uid` 绑定账号代次，换主需盘上确认资格和目录后才更新读取身份。有主人的旧登记缺少 UID 时无法证明账号连续性，停止授权和读取。同名重建不继承授权。

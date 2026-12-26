@@ -146,46 +146,56 @@ module.exports = function register(ctx) {
     ok(!app(PGC).includes("joint-hint"), "空 joint_hint 不得渲染提示条");
   });
 
-  ta("joint", "单组/多组 joint_groups 选池隔离与纯池用户提交校验", async () => {
+  ta("joint", "统一 pool_auto 选池（自动/单池/多池）、跨盘隔离与纯池提交校验", async () => {
     const calls = [];
+    let qnResp = {ok: true, host: "domain", entry: "domain", joint: "jreg-new", pools: ["pool-east", "pool-west"],
+      joint_state: "active", joint_hint: "", out: "已自动选择同盘算力池，后续使用 domain 管理清单。"};
     const pureSnap = JSON.parse(JSON.stringify(OV));
     pureSnap.hosts = [];
     const USR = mkCtx(ovSrc, pureSnap, {
       hash: "#/p/proj-a/manage",
       filename: "overview.js",
-      me: {...USER_ME, name: "amy", admin: false, account: true, write: true, hosts: [], pools: ["pool:pool-east", "pool:pool-west", "pool:pool-gpu2", "pool:pool-gpu3"], own: ["proj-a", "proj-b"]},
+      me: {...USER_ME, name: "amy", admin: false, account: true, write: true, hosts: [],
+           pools: ["pool:pool-east", "pool:pool-west", "pool:pool-gpu2", "pool:pool-gpu3"],
+           own: ["proj-a", "proj-b", "proj-s", "proj-u"]},
       fetch: async (url, opt) => {
         const body = opt?.body ? JSON.parse(opt.body) : null;
         calls.push({url, body});
         if (url === "api/worker/add") return {ok: true, status: 200, json: async () => ({rc: 1, err: "模拟失败"})};
         if (url.includes("overview.json")) return {ok: true, status: 200, json: async () => pureSnap};
-        return {ok: true, status: 200, json: async () => ({ok: true})};
+        return {ok: true, status: 200, json: async () => qnResp};
       },
     });
     const mHtml = page(USR, "#/p/proj-a/manage");
-    has(mHtml, "新建或登记联合清单");
-    has(mHtml, "全部可用池（推荐）");
-    has(mHtml, "指定算力池");
+    has(mHtml, "新建或登记清单");
+    has(mHtml, "自动分配");
+    has(mHtml, "指定单池");
+    has(mHtml, "指定多池");
     has(mHtml, "联合 东区 A 池、西区 B 池");
     has(mHtml, "西区 B 池权限已收回，当前仅由东区 A 池承接");
     ok(!mHtml.includes('data-reg="mv"'), "联合登记不应显示单机换迁按钮");
-    ok(!mHtml.includes("<select"), "联合创建表单不得使用原生 <select>");
+    ok(!mHtml.includes("<select"), "新建清单表单不得使用原生 <select>");
+    ok(!mHtml.includes("NaN") && !mHtml.includes("undefined"), "proj-a 管理页不得出现 NaN/undefined");
 
-    // 纯池用户单组一键选择应提交当前展示组的显式池 ID 列表，不发 "auto"
+    // joint 默认选中「自动分配」，提交裸 host:"pool"（不传 pools、不传 auto_expand）
     run(USR, 'QN["proj-a"].jobs = "batch2.txt"; QN["proj-a"].par = "2";');
     await run(USR, 'qnAct("submit", "proj-a")');
     const subCalls = () => calls.filter(c => c.url === "api/queue/new" || c.url === "api/worker/add");
     ok(subCalls().length === 1 && subCalls()[0].url === "api/queue/new", `应提交至 api/queue/new，实际 ${JSON.stringify(calls.map(c => c.url))}`);
-    ok(subCalls()[0].body.host === "domain" && Array.isArray(subCalls()[0].body.pools) && subCalls()[0].body.pools.join(",") === "pool-east,pool-west",
-      `单组默认应提交显式池 ID 数组，实际 ${JSON.stringify(subCalls()[0].body?.pools)}`);
+    ok(subCalls()[0].body.host === "pool" && !("pools" in subCalls()[0].body) && !("auto_expand" in subCalls()[0].body),
+      `joint 自动模式应发裸 host:"pool" 且不带 pools/auto_expand，实际 ${JSON.stringify(subCalls()[0].body)}`);
+    const rcptA = el(USR, "drwp").innerHTML;
+    has(rcptA, "东区 A 池、西区 B 池", "联合回执应展示可读池名");
+    has(rcptA, "domain", "联合回执应提示后续使用 domain 管理");
+    has(rcptA, "已自动选择同盘算力池", "联合回执应展示后端 out 提示");
 
-    // 切换指定算力池：少于 2 池拦截
-    run(USR, 'qnAct("scope:pick", "proj-a")');
+    // 显式「指定多池」少于 2 池拦截
+    run(USR, 'qnAct("mode:joint", "proj-a")');
     run(USR, 'QN["proj-a"].sel = new Set(["pool-east"]);');
     const badPl = run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-a"))');
-    ok(!!badPl.err, "指定模式仅选 1 个池必须被拦截");
+    ok(!!badPl.err, "指定多池仅选 1 个池必须被拦截");
 
-    // P2-1：新建模式残留非法 par 时，切到登记已有清单不得被隐藏的 par 阻断
+    // 新建模式残留非法 par 时，切到登记已有清单不得被隐藏的 par 阻断
     run(USR, 'QN["proj-a"].par = "0"; QN["proj-a"].sel = new Set(["pool-east", "pool-west"]); QN["proj-a"].jobs = "old.txt";');
     const badParNew = run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-a"))');
     ok(!!badParNew.err, "新建模式 par=0 必须被拦截");
@@ -194,27 +204,121 @@ module.exports = function register(ctx) {
     ok(!addWithBadPar.err && addWithBadPar.url === "api/worker/add" && addWithBadPar.body.pools === "pool-east,pool-west",
       `登记已有清单时隐藏的非法 par 不得阻断提交，实际 ${JSON.stringify(addWithBadPar)}`);
 
-    // 单组一键选择 + 登记已有清单也应传显式池 ID 逗号列表
-    run(USR, 'qnAct("scope:auto", "proj-a"); QN["proj-a"].root = "/shared/proj-a"; QN["proj-a"].jobs = "old-auto.txt";');
+    // 切回自动分配 + 登记已有清单应发裸 host:"pool"
+    run(USR, 'qnAct("mode:auto", "proj-a"); QN["proj-a"].root = "/shared/proj-a"; QN["proj-a"].jobs = "old-auto.txt";');
     const addAuto = run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-a"))');
-    ok(!addAuto.err && addAuto.url === "api/worker/add" && addAuto.body.pools === "pool-east,pool-west",
-      `登记已有清单单组默认应传显式池 ID，实际 ${JSON.stringify(addAuto)}`);
+    ok(!addAuto.err && addAuto.url === "api/worker/add" && addAuto.body.host === "pool" && !("pools" in addAuto.body),
+      `登记已有清单自动模式应发裸 host:"pool"，实际 ${JSON.stringify(addAuto)}`);
 
-    // 登记已有文件检查 rc != 0
-    run(USR, 'qnAct("scope:pick", "proj-a"); QN["proj-a"].root = "/shared/proj-a"; QN["proj-a"].jobs = "old.txt"; QN["proj-a"].sel = new Set(["pool-east", "pool-west"]);');
+    // 显式指定多池登记已有文件检查 rc != 0
+    run(USR, 'qnAct("mode:joint", "proj-a"); QN["proj-a"].root = "/shared/proj-a"; QN["proj-a"].jobs = "old.txt"; QN["proj-a"].sel = new Set(["pool-east", "pool-west"]);');
     await run(USR, 'qnAct("submit", "proj-a")');
     ok(subCalls()[1]?.url === "api/worker/add" && subCalls()[1]?.body.pools === "pool-east,pool-west", "worker/add 应传逗号拼接 pools");
     has(el(USR, "drwp").innerHTML, "模拟失败", "worker/add rc 非 0 必须展示错误");
 
-    // 多组隔离：切组后不允许跨组拼接
-    page(USR, "#/p/proj-b/manage");
-    run(USR, 'qnAct("grp:1", "proj-b"); QN["proj-b"].jobs = "multi.txt";');
+    // queue/new HTTP 200 但 ok:false 时必须报错且展示 out
+    qnResp = {ok: false, out: "模拟业务拒绝"};
+    run(USR, 'qnAct("act:new", "proj-a"); qnAct("mode:auto", "proj-a"); QN["proj-a"].jobs = "bad.txt"; QN["proj-a"].par = "1";');
+    await run(USR, 'qnAct("submit", "proj-a")');
+    has(el(USR, "drwp").innerHTML, "模拟业务拒绝", "queue/new ok:false 必须展示错误");
+
+    // choose 多盘隔离：绝不预选第一块盘，未选组时拦截提交
+    const bHtml = page(USR, "#/p/proj-b/manage");
+    ok(!bHtml.includes("NaN") && !bHtml.includes("undefined"), "proj-b 管理页不得出现 NaN/undefined");
+    ok(!bHtml.includes("<select"), "proj-b 表单不得使用原生 <select>");
+    run(USR, 'QN["proj-b"].jobs = "multi.txt";');
+    ok(!!run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-b"))').err, "choose 默认不得静默预选第一块盘");
+    run(USR, 'qnAct("mode:joint", "proj-b");');
+    ok(run(USR, 'QN["proj-b"].groupIdx') === -1, "choose 切到指定多池时仍不得静默预选第一组");
+    run(USR, 'qnAct("grp:1", "proj-b");');
     const multiPl = run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-b"))');
     ok(Array.isArray(multiPl.body.pools) && multiPl.body.pools.join(",") === "pool-gpu2,pool-gpu3", `多组应仅提交当前组显式数组，实际 ${JSON.stringify(multiPl.body?.pools)}`);
-    // 尝试注入第一组池 ID 会被 qnEnsure 裁剪隔离
     run(USR, 'QN["proj-b"].sel.add("pool-east");');
     const isoPl = run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-b"))');
     ok(!isoPl.body.pools.includes("pool-east"), "多组模式下严禁跨共享盘混选");
+  });
+
+  ta("joint", "pool_auto single/upgrade/choose-单组/none/旧快照缺字段与 pool:pool 回执", async () => {
+    const snap = JSON.parse(JSON.stringify(OV));
+    snap.hosts = [];
+    snap.projects.push(
+      {...snap.projects[0], id: "proj-cs", title: "跨盘单联合组", owner: "amy", lanes: [],
+       compute: {pools: ["pool-east", "pool-west", "pool-gpu2"], pool_groups: [["pool-east", "pool-west"], ["pool-gpu2"]],
+                 joint_groups: [["pool-east", "pool-west"]], pool_auto: "choose"}},
+      {...snap.projects[0], id: "proj-named", title: "默认命名池", owner: "amy", lanes: [],
+       compute: {pools: ["pool"], pool_groups: [["pool"]], joint_groups: [], pool_auto: "single"}},
+      {...snap.projects[0], id: "proj-none", title: "无池项目", owner: "amy", lanes: [],
+       compute: {pools: [], pool_groups: [], joint_groups: [], pool_auto: "none"}},
+      {...snap.projects[0], id: "proj-stale", title: "旧快照项目", owner: "amy", lanes: [],
+       compute: {pools: ["pool-east", "pool-west"], joint_groups: [["pool-east", "pool-west"]]}},
+    );
+    let lastBody = null;
+    const USR = mkCtx(ovSrc, snap, {
+      hash: "#/p/proj-s/manage",
+      filename: "overview.js",
+      me: {...USER_ME, name: "amy", admin: false, account: true, write: true, hosts: [],
+           pools: ["pool:pool-east", "pool:pool-west", "pool:pool-gpu2", "pool:pool"],
+           own: ["proj-s", "proj-u", "proj-cs", "proj-named", "proj-none", "proj-stale"]},
+      fetch: async (url, opt) => {
+        if (url === "api/queue/new") {
+          lastBody = JSON.parse(opt.body);
+          const fixed = lastBody.host === "pool:pool";
+          return {ok: true, status: 200, json: async () => ({
+            ok: true, host: fixed ? "pool" : "pool:pool-east",
+            entry: fixed ? "pool:pool" : "pool:pool-east",
+            auto_expand: !fixed,
+            out: fixed ? "后续使用 pool:pool 管理清单。" : "后续使用 pool:pool-east 管理清单。",
+          })};
+        }
+        if (url.includes("overview.json")) return {ok: true, status: 200, json: async () => snap};
+        return {ok: true, status: 200, json: async () => ({ok: true})};
+      },
+    });
+    // single 默认自动分配发送 host:"pool"，隐藏「指定多池」，回执展示 auto_expand
+    const sHtml = page(USR, "#/p/proj-s/manage");
+    has(sHtml, "自动分配");
+    has(sHtml, "指定单池");
+    ok(!sHtml.includes("指定多池"), "single 模式不应展示多余的指定多池选项");
+    ok(!sHtml.includes("NaN") && !sHtml.includes("undefined"), "proj-s 管理页不得出现 NaN/undefined");
+    run(USR, 'QN["proj-s"].jobs = "s1.txt";');
+    await run(USR, 'qnAct("submit", "proj-s")');
+    ok(lastBody?.host === "pool" && !("pools" in lastBody), `single 默认应发 host:"pool"，实际 ${JSON.stringify(lastBody)}`);
+    has(el(USR, "drwp").innerHTML, "同盘扩池自动覆盖", "auto_expand:true 回执应说明扩池行为");
+
+    // 名为 pool 的默认命名池：指定单池提交 host:"pool:pool" 且回执标明锁定
+    page(USR, "#/p/proj-named/manage");
+    run(USR, 'qnAct("mode:single", "proj-named"); QN["proj-named"].jobs = "p1.txt";');
+    await run(USR, 'qnAct("submit", "proj-named")');
+    ok(lastBody?.host === "pool:pool", `锁定名为 pool 的默认命名池必须发 host:"pool:pool"，实际 ${JSON.stringify(lastBody)}`);
+    has(el(USR, "drwp").innerHTML, "已锁定单池 pool:pool", "auto_expand:false 回执应明确锁定单池");
+
+    // upgrade 提示升级并禁用自动分配与指定多池，允许显式选单池
+    const uHtml = page(USR, "#/p/proj-u/manage");
+    has(uHtml, "未升级 worker");
+    ok(!uHtml.includes("NaN") && !uHtml.includes("undefined"), "proj-u 管理页不得出现 NaN/undefined");
+    run(USR, 'QN["proj-u"].jobs = "u1.txt";');
+    ok(!!run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-u"))').err, "upgrade 默认不得自动提交");
+    run(USR, 'qnAct("mode:single", "proj-u"); qnAct("single:pool-east", "proj-u");');
+    const uPl = run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-u"))');
+    ok(!uPl.err && uPl.body.host === "pool:pool-east", `upgrade 允许显式选单池，实际 ${JSON.stringify(uPl)}`);
+
+    // choose 但只有一个 joint_groups 时，严禁反推默认选盘
+    page(USR, "#/p/proj-cs/manage");
+    run(USR, 'QN["proj-cs"].jobs = "cs.txt";');
+    ok(run(USR, 'QN["proj-cs"].mode') === "", "choose（即使 joint_groups.length===1）严禁默认预选");
+    ok(!!run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-cs"))').err, "choose 单联合组未选前不得提交");
+
+    // none 隐藏表单；旧快照缺少 pool_auto 时不得反推 auto
+    const nHtml = page(USR, "#/p/proj-none/manage");
+    ok(!nHtml.includes('data-qn-fold="proj-none"'), "pool_auto=none 且无池时不应渲染选池表单");
+    const stHtml = page(USR, "#/p/proj-stale/manage");
+    has(stHtml, "待刷新");
+    run(USR, 'QN["proj-stale"].jobs = "st.txt";');
+    ok(run(USR, 'QN["proj-stale"].mode') === "" && !!run(USR, 'qnPayload(D.projects.find(x => x.id === "proj-stale"))').err,
+      "缺少 pool_auto 的旧快照不得反推默认选盘");
+    // 刷新后 pool_auto 由 joint 变为 choose 时必须收敛退出 auto
+    const sw = run(USR, '(() => { const p = D.projects.find(x => x.id === "proj-s"); QN["proj-s"].mode = "auto"; p.compute = {pool_groups: [["pool-east"], ["pool-west"]], joint_groups: [], pool_auto: "choose"}; return qnEnsure(p).st.mode; })()');
+    ok(sw === "", `pool_auto 变为 choose 后必须收敛退出 auto，实际 "${sw}"`);
   });
 
   t("joint", "P1-6：homeWaitingData 消费 pool.my_unique_queued 精确计算个人排队与遗漏量", () => {

@@ -255,6 +255,39 @@ class JointPolicyTest(UnitBase, MediumTest):
 
 
 class JointScaleTest(LargeTest):
+    @staticmethod
+    def stagger(n, m, k):
+        hosts = {f"h{i:02}": "AB"[i % 2] for i in range(k)}
+        views = {h: view((0, 48), (0, 48)) for h in hosts}
+        lists = [lane(str(i), f"p{i % 12}", [task(f"x{i}_{j}", dur=10 + ((i * 17 + j * 13) % 97) / 60)
+                                            for j in range(m)], hosts=list(hosts)) for i in range(n)]
+        return lists, views, dict(host_pool=hosts, pools={"B": ledger(policy("B"))}, **ledger(policy("A")))
+
+    def test_staggered_scale(self):
+        for n, m, k, limit in ((300, 10, 4, 2), (300, 10, 16, 2), (500, 20, 16, 5)):
+            lists, views, kw = self.stagger(n, m, k)
+            start = time.process_time()
+            out, stuck = forecast_pool.backlog_sched(T, lists, views, reasons={}, **kw)
+            self.assertLessEqual(time.process_time() - start, limit)
+            self.assertFalse(stuck)
+            self.assertEqual(len(out), n * m)
+            self.assertEqual({r["name"] for r in out}, {j["name"] for q in lists for j in q["jobs"]})
+            self.assertGreater(len({r["t1"] for r in out}), n * m * 0.9)
+
+    def test_indexed_matches_full_search(self):
+        lists, views, kw = self.stagger(39, 5, 4)
+        for i, q in enumerate(lists):
+            q.update(since=T - i, wait_pools={j["name"]: "AB"[i % 2] for j in q["jobs"]})
+        for i, b in enumerate((kw, kw["pools"]["B"])):
+            b["pol"].update(own={f"p{j}": f"u{j % 6}" for j in range(12)}, owner_projects=[f"p{i}"])
+        def solve(indexed):
+            why = {}
+            runner = forecast_pool._BacklogRunner(T, lists, views, reasons=why, **kw)
+            self.assertTrue(runner.indexed)
+            runner.indexed = indexed
+            return runner.run(), why
+        self.assertEqual(solve(True), solve(False))
+
     def test_replica_index(self):
         todo = [dict(project=f"p{i % 16}", joint=str(i), generation=1, root="/demo", queue=f"{i}.txt",
                      shared="domain", jobs=[str(n) for n in range(64)]) for i in range(128)]

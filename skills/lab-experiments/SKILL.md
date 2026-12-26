@@ -39,7 +39,7 @@ Reuse one project per topic across runs, ablations and sweeps. Check for it firs
 1. Run `labmon host list [--project <id>]` (alias `labmon hosts`). Respect project scope, recheck after `page:compute:` and apply tags below. SCM “Lease until” means periodic renewal (default 7 days). Container and local disk reset; Shared Drive persists. Restore with `needs=`.
 2. Read [lists.md](lists.md) before writing scripts. Check roots and `$LABMON_SHARED`. Shared lists require `needs=` or rebuild guards for local dependencies. Pin unique files to one host.
    - `gpus=N` stays on one host. For multiple Shared Drive hosts use `pool[:<id>]` or `domain`. Scale via `labmon worker fit … --list` then `labmon queue par` without splitting lists. Keep CPU summaries with training.
-   - 同盘多池优先复用联合清单，新建用 `domain --pools auto` 或指定同盘池。核对 `gpus`/`vram`，并发只调 `par`，不轮询搬任务。
+   - 优先复用已有清单。新建用 `pool` 自动选池，跨盘指定 `pool:<id>` 或 `domain --pools A,B`。后续沿用回执入口。核对 `gpus`/`vram`，并发只调 `par`，不轮询搬任务。
    - Order across workers via `after=`/`afterany=` (push instances may be upstream); use `gang=group:count` for multi-host DDP.
 3. Tar-sync code, then `labmon queue new / add / rm / par / retry`. See [queue move and worker add](lists.md#advanced-and-appendix).
 4. Background `labmon wait -c monitor.toml [--job <name>]`. Exit 1: **reattach first, resolve every [alert](alerts.md) this turn**. 0/4 finishes; 5: `labmon update` (source install exits 3: git pull).
@@ -58,7 +58,7 @@ Check `labmon host list` and `labmon status` before submission:
 | Tag in `labmon host list` | Extra step / difference |
 |---|---|
 | (none) | Default persistent Shared Drive lab host; **GPU idle keepalive** is managed by the worker — do not touch it. |
-| `Pool · <name>` (exclusive / open) | Register and operate via `pool[:<id>]` (exclusive pools disallow direct single-host submission). `par=N` covers the whole pool; `--gpus` and `gang=` are disallowed. Sync code via the entry SSH host. |
+| `Pool · <name>` (exclusive / open) | Register via `pool` and operate via the returned `pool:<id>` or `domain` (exclusive pools disallow direct single-host submission). `par=N` covers the whole pool; `--gpus` and `gang=` are disallowed. Sync code via the entry SSH host. |
 | `From <who>` / `Borrowed` | Borrowing/returning is controlled on the dashboard. When on the same Shared Drive with no special hardware or multi-GPU needs, **submit to `pool[:<id>]` and raise `par` instead of adding a direct borrowed-host list** (the borrowed host claims jobs automatically and returns cleanly). Use a direct list only for different storage, unique hardware, or `gang=`/`--gpus`. The worker handles the owner's **GPU idle keepalive**. |
 | `Personal` / `Personal · Shared` | Available to the owner and invited members; owner has non-preemptive priority. Optional `--cpu-quota`/`--mem-quota`/`--vram-quota` prevent desktop lag. Running in place on a private local machine requires `--allow-outside-root`. |
 | `Timed return` / `External · Timed` / `External` | Always set `est_min=` for deadline admission. Pull and verify artifacts early before expiry. Renew with `labmon host edit --until`; before returning, run `worker rm` then `host return`. |

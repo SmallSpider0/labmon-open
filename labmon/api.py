@@ -1111,14 +1111,14 @@ def _worker_add_error(hid: str, who: U.Ident | None, project: str | None) -> dic
 
 
 def _worker_queue_fence(sub: str, hid: str, rest: list[str], project: str | None, who: U.Ident | None,
-                        lst: bool, rm_home: str | None) -> tuple[dict, dict | None, dict | None]:
+                        lst: bool, rm_home: str | None, submission: P.Submission | None = None) -> tuple[dict, dict | None, dict | None]:
     """核对清单路径与项目归属，保留登记时要用的池或主机配置。"""
     add_fence: dict = {}
     add_pool, add_host_cfg = None, None
     snap = None
     if (sub == "add" or (sub == "fit" and lst)) and len(rest) == 2:
         QCTL.check_queue_path(rest[0], rest[1])
-        target_pool = QCTL.pool_for_target(hid, who=who)
+        target_pool = submission.configs[0] if submission else QCTL.pool_for_target(hid, who=who)
         if sub == "add" and project:
             if hid == DOMAIN:
                 t_home, t_sa = rm_home, False
@@ -1130,7 +1130,10 @@ def _worker_queue_fence(sub: str, hid: str, rest: list[str], project: str | None
                 t_home = add_host_cfg.get("worker_home") if add_host_cfg else None
                 t_sa = bool(add_host_cfg and host_caps(add_host_cfg).home[0] != "shared")
             snap = snapshot()
-            QCTL.check_cross_project(rest[0], rest[1], project, snap, home=t_home, host=hid, standalone=t_sa)
+            if submission and who:
+                U.need_list(who, rest[0], rest[1], project, snap, host=hid, pool_cfg=add_pool)
+            else:
+                QCTL.check_cross_project(rest[0], rest[1], project, snap, home=t_home, host=hid, standalone=t_sa)
         uf, uf_child = QCTL.check_user_root_fence(
             who, rest[0], target_pool, host_cfg=add_host_cfg, hid=hid, project=project, jobs=rest[1],
             home=rm_home, require_child=(sub == "add"), snap=snap,
@@ -1142,7 +1145,7 @@ def _worker_queue_fence(sub: str, hid: str, rest: list[str], project: str | None
 
 
 def _worker_record_reg(hid: str, rest: list[str], project: str, stop: str | None, rm_home: str | None,
-                       add_pool: dict | None, add_host_cfg: dict | None, par_val: int | None) -> dict | None:
+                       add_pool: dict | None, add_host_cfg: dict | None, par_val: int | None, auto_expand: bool) -> dict | None:
     """在登记锁内记录清单，按需返回锁外设置并行度用的快照。"""
     par_snap = None
     dom = hid == DOMAIN
@@ -1166,13 +1169,14 @@ def _worker_record_reg(hid: str, rest: list[str], project: str, stop: str | None
         is_pool=want_pool,
         pool_id=(DOMAIN if dom else add_pool["id"] if add_pool else None),
         platform_pool=(None if want_pool else (add_host_cfg.get("platform_pool") if add_host_cfg else None)),
-        stop=stop,
+        stop=stop, auto_expand=auto_expand,
     )
     return par_snap
 
 
 def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project: str | None = None, stop: str | None = None, own: bool = False,
            lst: bool = False, may: _May | None = None, who: U.Ident | None = None, *,
+           _locked_submission: P.Submission | None = None,
            par: str | float | None = None, pools: str | list[str] | None = None, cache: bool = False, scratch: bool = False, dry_run: bool = False, yes: bool = False) -> dict:
     """labmon worker start|stop|status|add|rm|limit|fit|clean：经 workerctl.run_out 一次 ssh；输出是 worker 打印的原文。
     status 成功时末尾补一行与这台共用 worker 目录的在用主机（home_text，#35 A）；may：普通用户能用哪台（None 不限），只列他能用的。
@@ -1198,12 +1202,27 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
         from . import colabpool as CLP
         if CLP.is_colab_pool_entry(hid):
             return usage(f"Colab 池 {hid} 使用原生队列管理，无需 worker {sub}；请直接执行 labmon queue new/add/ls {hid} <清单> --project <项目>")
-        if pools is not None:
-            if hid != DOMAIN or sub != "add" or not project or len(rest) != 2 or gpus or stop not in (None, "boundary", "term"):
-                return usage("labmon worker add domain ROOT JOBS --project P --pools auto|A,B")
-            JT.register(project, rest[0], rest[1], pools, who=who, convert=True, stop=stop, par=par_val)
-            return dict(rc=0, out=i18n.t("cli.joint_added", who.lang if who else "zh-CN") + "\n", err="")
-        if hid == DOMAIN:
+        if pools is not None and (hid != DOMAIN or sub != "add"):
+            return usage("labmon worker add domain ROOT JOBS --project P --pools auto|A,B")
+        submission = _locked_submission
+        if sub == "add" and (is_pool_id(hid) or pools is not None):
+            if not project or len(rest) != 2:
+                return usage("labmon worker add pool|pool:<id>|domain ROOT JOBS --project P")
+            if not submission:
+                # 显式联合沿用 worker 的 rc/err 错误回执。裸入口选盘冲突由 HTTP 返回 409。
+                submission = (P.submission_target(project, hid, pools, who, snapshot()) if pools is not None
+                              else QCTL.submission_target(who, project, hid, pools, snapshot()))
+            if submission.eligibility:
+                if gpus or stop not in (None, "boundary", "term"):
+                    return usage("联合清单不能指定卡号，停止策略只支持 boundary 或 term")
+                reg = JT.register(project, rest[0], rest[1], submission.eligibility["pools"], who=who,
+                                  convert=not submission.automatic, stop=stop, par=par_val, submission=submission)
+                note = i18n.t("cli.joint_added", who.lang if who else "zh-CN") + "\n"
+                return dict(rc=0, out=note + QCTL.registration_note(submission, who), err="",
+                            **QCTL.registration_receipt(submission, who, reg))
+            hid = submission.configs[0]["host_id"]
+            rm_home = submission.configs[0]["worker_home"]
+        elif hid == DOMAIN:
             if sub == "fit":
                 return _worker_pool_fit({"host_id": DOMAIN}, rest, project, lst, who)
             if sub not in ("add", "rm"):
@@ -1261,12 +1280,16 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                 error = _worker_add_error(hid, who, project)
                 if error is not None:
                     return error
-        if sub == "add" and project:
+        if sub == "add" and project and not submission:
             if err := PJ.check_compute_target(project, hid, who=who):
                 return {"rc": 2, "out": "", "err": f"[labmon] {err}\n"}
-        add_fence, add_pool, add_host_cfg = _worker_queue_fence(sub, hid, rest, project, who, lst, rm_home)
         par_snap: dict | None = None
-        with PJ._reg_locked() if sub in ("add", "rm") else nullcontext():
+        auto_expand = bool(submission and submission.auto_expand)
+        with HOSTS_LOCK if submission and not _locked_submission else nullcontext(), \
+                PJ._reg_locked() if sub in ("add", "rm") and not _locked_submission else nullcontext():
+            if submission and project and not _locked_submission:
+                submission.verify(project, who)
+            add_fence, add_pool, add_host_cfg = _worker_queue_fence(sub, hid, rest, project, who, lst, rm_home, submission)
             if project and sub not in ("rm", "clean") and (reason := unknown_project(project, require=sub == "add")):
                 return usage(reason)
             peer_pool = [h for h in active_hosts() if str(h["id"]) == str(hid) or not is_other_private_host(h, who)] if (who is None or who.role == "admin") else None
@@ -1275,12 +1298,13 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             rc, out = W.run_out(sub, hid, rest, gpus, project=project if sub != "rm" else None, stop=stop,
                                 **({"who": who} if who is not None and (sub in ("add", "rm") or (sub == "fit" and lst)) else {}),
                                 **({"home": rm_home} if rm_home else {}),
-                                **({"expect_project": project} if (own or non_owner_personal) and sub in ("add", "rm") and project else {}),
+                                **({"expect_project": project} if (own or non_owner_personal or auto_expand) and sub in ("add", "rm") and project else {}),
+                                **({"auto_expand": True} if auto_expand else {}),
                                 **fl, **cl, **add_fence)
             if sub == "add" and rc != 0:
                 QCTL.raise_add_conflict(out)
-            if sub == "add" and rc == 0 and len(rest) == 2 and project:
-                par_snap = _worker_record_reg(hid, rest, project, stop, rm_home, add_pool, add_host_cfg, par_val)
+            if sub == "add" and rc == 0 and len(rest) == 2 and project and not _locked_submission:
+                par_snap = _worker_record_reg(hid, rest, project, stop, rm_home, add_pool, add_host_cfg, par_val, auto_expand)
         if sub == "add" and rc == 0 and len(rest) == 2 and project and par_val is not None:
             try:
                 par_res = QCTL.set_par(who, project, hid, rest[1], par_val, root=rest[0], snap=par_snap)
@@ -1294,6 +1318,9 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                 out = out.rstrip("\n") + "\n" + par_res["out"]
     except ConfigError as e:
         return {"rc": 3, "out": "", "err": f"[labmon] {e}\n"}
+    if submission and rc == 0:
+        return dict(rc=rc, out=out.rstrip() + "\n" + QCTL.registration_note(submission, who), err="",
+                    **QCTL.registration_receipt(submission, who))
     extra = home_text(hid, may, who=who) if sub == "status" and rc == 0 else ""
     if extra:
         out = out.rstrip("\n") + "\n" + extra

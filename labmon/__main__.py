@@ -37,7 +37,7 @@
     labmon queue rm <host|pool> <jobs> --project P --job name [--job name2 ...] [--cascade-after] [--dry-run] [--root R]  受控原子移除未跑/失败任务行并清理残留状态标记（禁删运行中）
     labmon queue move --project P --from <host|pool>:<jobs> --to <host|pool>:<jobs> --job name [...] [--from-root R] [--to-root R] [--before job]  同项目跨清单安全挪行或同清单内原子重排（省 --before 置尾）
     labmon queue par <host|pool> <jobs> <N> [--project P] [--root R] [--json]  原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
-    labmon queue new <host|pool|domain|colab:池主> <jobs> [--pools auto|A,B] [--gpu L4,A100] [--env-from <existing_queue>] [--par N] [--root R] [--project P] [--stop boundary|term] [--json]  受控新建清单与配套 .env 并自动完成 worker add 登记
+    labmon queue new <host|pool|pool:<id>|domain|colab:池主> <jobs> [--pools auto|A,B] [--gpu L4,A100] [--env-from <existing_queue>] [--par N] [--root R] [--project P] [--stop boundary|term] [--json]  受控新建清单与配套 .env 并自动完成 worker add 登记
     labmon queue kill <host|pool> <job> [--project P] [--requeue] [--root R] [--json]  受控终止单个运行中任务（进程组优雅 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排）
     labmon queue retry <host|pool> <jobs> --project P (--job name [...] [--force] | --all-failed) [--root R] [--json]  受控重跑失败或待核验任务（锁内校验无环、删 .failed/.verify/.rc 并唤醒休眠清单；确认旧进程退出后用 --force 收回普通共享清单的失联行或联合清单的未决启动）
     labmon crash-hold extend|release <项目> --host id --id 预约标识  延长或释放修复缓冲期
@@ -1588,7 +1588,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_par.add_argument("--json", action="store_true", help="输出原始 JSON")
 
     p_new = sub.add_parser("new", help=i18n.cli("queue_new"))
-    p_new.add_argument("host", help="目标主机 id 或共有池入口（如 29、pool、pool:gpu）")
+    p_new.add_argument("host", help=i18n.cli("submission_host"))
     p_new.add_argument("jobs", help="新清单文件名（相对 root，必须以 .txt 结尾，如 queues/gpu_29.txt）")
     p_new.add_argument(
         "--env-from", dest="env_from",

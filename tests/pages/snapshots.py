@@ -4850,17 +4850,36 @@ def overview_joint() -> dict:
             {"id": "proj-b", "person": "ME", "pk": "ME", "puse": 0.5, "w": 1, "use": 0.5, "cards": 0, "queued": 4, "waiting": 4, "wait_avg": None, "wait_n": 0, "focus": None, "paused": None},
         ],
     }
+    d["colors"] = {**d.get("colors", {}), "proj-s": "#0ea5e9", "proj-u": "#8b5cf6"}
     d["projects"] = [
         {
             **d["projects"][0], "id": "proj-a", "title": "项目 A", "owner": "amy",
-            "compute": {"pools": ["pool-east", "pool-west"], "joint_groups": [["pool-east", "pool-west"]]},
+            "compute": {"pools": ["pool-east", "pool-west"],
+                        "pool_groups": [["pool-east", "pool-west"]],
+                        "joint_groups": [["pool-east", "pool-west"]],
+                        "pool_auto": "joint"},
             "lanes": [{"id": "lane-j", "host": "domain", "label": "联合批", "root": "/shared/proj-a", "queue": "jobs/batch.txt",
                        "shared": "domain", "joint": "jreg-a", "pools": ["pool-east", "pool-west"], "joint_state": "reduced",
                        "joint_hint": "西区 B 池权限已收回，当前仅由东区 A 池承接", "run": 1, "unfinished": 3, "total": 4, "done": 1}],
         },
         {
             **d["projects"][1], "id": "proj-b", "title": "项目 B", "owner": "amy",
-            "compute": {"pools": ["pool-east", "pool-west", "pool-gpu2", "pool-gpu3"], "joint_groups": [["pool-east", "pool-west"], ["pool-gpu2", "pool-gpu3"]]},
+            "compute": {"pools": ["pool-east", "pool-west", "pool-gpu2", "pool-gpu3"],
+                        "pool_groups": [["pool-east", "pool-west"], ["pool-gpu2", "pool-gpu3"]],
+                        "joint_groups": [["pool-east", "pool-west"], ["pool-gpu2", "pool-gpu3"]],
+                        "pool_auto": "choose"},
+            "lanes": [],
+        },
+        {
+            **d["projects"][0], "id": "proj-s", "title": "项目 S", "owner": "amy", "alerts": 0,
+            "compute": {"pools": ["pool-east"], "pool_groups": [["pool-east"]],
+                        "joint_groups": [], "pool_auto": "single"},
+            "lanes": [],
+        },
+        {
+            **d["projects"][1], "id": "proj-u", "title": "项目 U", "owner": "amy", "alerts": 0,
+            "compute": {"pools": ["pool-east", "pool-west"], "pool_groups": [["pool-east", "pool-west"]],
+                        "joint_groups": [], "pool_auto": "upgrade"},
             "lanes": [],
         },
     ]

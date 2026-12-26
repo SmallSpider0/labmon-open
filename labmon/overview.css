@@ -4105,6 +4105,7 @@ body.mini .sfoot .account-acts { flex-direction: column; gap: 2px; }
 .qn-pill input { margin: 0; flex: none; }
 .qn-pill.on { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: color-mix(in srgb, var(--accent) 12%, var(--card)); color: var(--fg); font-weight: 600; }
 .qn-note { line-height: 1.45; overflow-wrap: anywhere; }
+.qn-out { white-space: pre-line; overflow-wrap: anywhere; }
 .qn-warn { color: var(--warn); }
 .qn-opt { margin-top: 2px; }
 .qn-opt-body { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }

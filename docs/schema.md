@@ -2,6 +2,8 @@
 
 项目输出目录里的 `snapshot.json`（位于登记目录 `<状态根>/projects/<id>/out/`），也内联在 `index.html` 中。时刻一律为 Unix 秒（`*_ts`、`generated`、`t`、`t0`/`t1`、`last_ok`、`frozen_at`、`returned`），时长为分钟（`*_min`），容量为 GiB（`*_gb`，存储与本地盘扫描除外，使用字节）。不再成立或取不到的字段为 `null` 或缺省；改字段含义时递增 `collect.SCHEMA`。
 
+`projects[].compute` 的 `pool_groups` 按盘列出有权池，`joint_groups` 仅含可联合子集。默认入口看 [`pool_auto`](api.md)。普通单池登记文件与 `regs[].queues[]` 仅在自动选中单池时记录 `"auto_expand":true`。显式单池和历史登记缺省此字段，均不据此扩大范围。联合登记沿用 `joint`。
+
 联合清单只生成一条逻辑车道。`lanes[].joint` 标识登记，`plan_version` 标记推演版本。响应按查看者补 `pools/joint_state/joint_hint`，不公开原始登记或 `plan_meta`。`jobs[].exec_pool` 与 `host` 记录实际执行位置，未知或不可见时省略。`nofit_reason` 与 `blocked_why` 见[接口](api.md)。
 
 ```jsonc

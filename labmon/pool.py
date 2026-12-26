@@ -306,6 +306,91 @@ def config_change(old: str, new: str) -> Iterator[None]:
         yield
 
 
+def submission_groups(sc: dict, pm: dict, who: CF.Actor | None = None) -> list[list[str]]:
+    """按盘分组时保留未就绪池和单池盘。不能从可联合子集推断是否能默认选盘。"""
+    groups: dict[tuple, list[str]] = {}
+    for pid in sc["pools"]:
+        pc = pm[pid]
+        if who is None or may_use_pool(who, pc):
+            key = _dom_key(pc["worker_home"]) if pc.get("worker_home") else (None, pid)
+            groups.setdefault(key, []).append(pid)
+    return [sorted(ids) for ids in groups.values()]
+
+
+def submission_options(groups: list[list[str]], ready: Collection[str]) -> dict:
+    """项目算力和按查看者裁剪的快照共用，不下发共享盘路径。"""
+    joint = [ids for group in groups if len(ids := [p for p in group if p in ready]) >= 2]
+    mode = ("none" if not groups else "choose" if len(groups) > 1 else "single" if len(groups[0]) == 1
+            else "joint" if joint == groups else "upgrade")
+    return dict(pool_groups=groups, joint_groups=joint, pool_auto=mode)
+
+
+class Submission(NamedTuple):
+    """已选目标只在请求内部传递。锁内核实身份与原范围，不随配置变化改投。"""
+    automatic: bool
+    configs: list[dict]
+    actor: CF.Actor | None
+    owner_key: list[str | None] | None
+    eligibility: dict | None
+
+    @property
+    def entry(self) -> str:
+        return DOMAIN if self.eligibility else WP.POOL_PREFIX + self.configs[0]["id"]
+
+    @property
+    def auto_expand(self) -> bool:
+        return self.automatic and not self.eligibility
+
+    def verify(self, project: str, who: U.Ident | None) -> None:
+        from . import joint
+        if who:
+            U.need_project(who, project)
+        if not PJ.cfg_file(project).is_file() or project in PJ.archived() or joint._owner_key(project) != self.owner_key:
+            raise CF.ConfigError("项目或归属已变化，请刷新后重试")
+        pm = CF.pools()
+        scope = PJ.compute_scope(project, pool_map=pm)
+        allowed = {p for g in submission_groups(scope, pm, who) for p in g}
+        ids = {pc["id"] for pc in self.configs}
+        if (PJ._scope_actor(project, strict=True) != self.actor or not ids <= allowed
+                or (self.automatic and ids != allowed) or any(pm[pc["id"]] != pc for pc in self.configs)):
+            raise CF.ConfigError("项目或可用算力已变化，请刷新后重试")
+
+
+def submission_target(project: str, hid: str, pools: str | list[str] | None, who: U.Ident | None, snap: dict | None) -> Submission:
+    """只用于新建与登记。普通域、旧清单管理和配置引用仍沿用原入口。"""
+    from . import joint
+    if who:
+        U.need_project(who, project)
+    hs, pm = CF.active_hosts(), CF.pools()
+    snap = snapshot() if snap is None else snap
+    sc = PJ.compute_scope(project, hosts=hs, pool_map=pm)
+    actor = PJ._scope_actor(project, strict=True)
+    automatic = hid == POOL
+    if automatic and who is None:
+        raise U.Denied(403, "自动选池需要登录")
+    owner_key = joint._owner_key(project)
+    if pools is None:
+        groups = submission_groups(sc, pm, who)
+        if automatic and len(groups) > 1:
+            raise CF.ConfigError("可用算力池跨共享盘，请用 pool:<id> 指定单池，或用 domain --pools A,B 选择同盘池")
+        pid = WP.pool_id_of(hid)
+        if not automatic and (who is None or who.role == "admin") and pid not in pm:
+            raise U.Denied(400, f"找不到算力池 {hid}（hosts.toml 尚未配置 [pools.<id>]）")
+        if not groups or (not automatic and not any(pid in group for group in groups)):
+            raise U.Denied(403, "没有可用的算力池或不在项目可用算力范围内")
+        if not automatic or len(groups[0]) == 1:
+            pc = pm[groups[0][0] if automatic else str(pid)]
+            if not pc.get("active_hosts"):
+                raise CF.ConfigError("所选算力池目前没有在用主机")
+            return Submission(automatic, [pc], actor, owner_key, None)
+        pools = groups[0]
+    elig = joint_eligibility(project, pools, hosts=hs, pool_map=pm, scope=lambda _: sc,
+                             snap=snap, caps=joint.worker_caps(snap))
+    if who and not all(may_use_pool(who, pc) for pc in elig["configs"]):
+        raise U.Denied(403, "联合范围含未授权或不存在的算力池")
+    return Submission(automatic, elig["configs"], actor, owner_key, elig)
+
+
 def joint_ready(sc: dict, chosen: dict, hs: list[dict], pm: dict, caps: Mapping[str, Collection[str]] | None) -> dict:
     """登记与同盘候选共用整池检查，不能只凭一台可用主机开放整个池。"""
     active = {str(h["id"]): h for h in hs if not h.get("returned")}

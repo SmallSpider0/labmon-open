@@ -2032,7 +2032,7 @@ def conflicting_projects(snap: dict, root: str, jobs: str, pid: str, *, host: st
     return reg_projects(snap, root, jobs, host if home else None, home=home) - {pid}
 
 
-def need_list(who: Ident, root: str, jobs: str, pid: str, snap: dict | None = None, *, host: str) -> None:
+def need_list(who: Ident, root: str, jobs: str, pid: str, snap: dict | None = None, *, host: str, pool_cfg: dict | None = None) -> None:
     """登记与搬移前按目标文件系统检查清单归属，冲突信息不暴露另一项目名。"""
     from . import ephemeral as EP, pool as PO
 
@@ -2048,7 +2048,7 @@ def need_list(who: Ident, root: str, jobs: str, pid: str, snap: dict | None = No
         except ConfigError as e:
             raise Denied(409, str(e)) from e
     elif is_entry(host):
-        home = (resolve_pool(host, who=who) or {}).get("worker_home")
+        home = (pool_cfg or resolve_pool(host, who=who) or {}).get("worker_home")
     else:
         cfg = next((h for h in all_hosts() if h["id"] == host), None) or EP.active_agent_host(host)
         local = bool(cfg and CP.host_caps(cfg).home[0] != "shared")
@@ -3987,7 +3987,13 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
     if my_pools is not None and acc is None and "pools" in c:
         c = dict(c, pools=[x for x in c["pools"] if x in my_pools])
     if my_pools is not None and "joint_groups" in c:
-        c = dict(c, joint_groups=[ids for group in c["joint_groups"] if len(ids := [x for x in group if x in my_pools]) >= 2])
+        from . import pool as PO
+        if "pool_groups" in c:
+            ready = {pid for group in c["joint_groups"] for pid in group if pid in my_pools}
+            groups = [ids for group in c["pool_groups"] if (ids := [x for x in group if x in my_pools])]
+            c = dict(c, **PO.submission_options(groups, ready))
+        else:
+            c = dict(c, joint_groups=[ids for group in c["joint_groups"] if len(ids := [x for x in group if x in my_pools]) >= 2])
     if blocked or mcp is not None:
         c = dict(c)
         if blocked:

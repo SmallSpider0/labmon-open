@@ -2410,8 +2410,13 @@ class Handler(BaseHTTPRequestHandler):
         if not pid:
             raise U.Denied(400, "缺少 project 参数")
         U.need_project(who, pid)
+        if "auto_expand" in body:
+            raise U.Denied(400, "auto_expand 由登记入口决定")
         if "pools" in body and (path != "/api/queue/new" or body["pools"] is None):
             raise U.Denied(400, "--pools 仅用于 queue new domain 或 worker add domain")
+        if path == "/api/queue/new" and is_pool_id(_str_field(body, "host").strip()):
+            # 业务入口按项目主人和操作人共同鉴权，不能提前按单池解析。
+            return True
         if path == "/api/queue/move":
             _need_target_host(
                 _str_field(body, "from_host").strip(),
@@ -2540,6 +2545,10 @@ class Handler(BaseHTTPRequestHandler):
         # _worker_args 已保证 add、rm、fit --list 恰有 ROOT、JOBS 两个位置参数。
         args = _worker_args(sub, body)
         hid = _str_field(body, "host")
+        if sub == "add" and is_pool_id(hid):
+            U.need_project(who, _str_field(body, "project"))
+            # 选盘后再按实际盘核对清单，纯池成员不要求个人主机。
+            return True
         p, rm_checked = None, False
         if who.role == "admin" and sub in ("add", "rm", "clean", "reset-hist") and hid and hid != "all":
             U.need_host_manage(who, hid)
@@ -5701,6 +5710,8 @@ def _number(body: dict, key: str) -> float | None:
 def _worker_args(sub: str, body: dict) -> list[str]:
     """授权与 worker 必须对同一组位置参数达成一致；命令行选项单独从 JSON 字段取。"""
     args = _strings(body, "args")
+    if "auto_expand" in body:
+        raise U.Denied(400, "auto_expand 由登记入口决定")
     if "pools" in body and (sub != "add" or body.get("host") != DOMAIN or body["pools"] is None):
         raise U.Denied(400, "--pools 仅用于 queue new domain 或 worker add domain")
     if any(not x or x.startswith("-") for x in args):

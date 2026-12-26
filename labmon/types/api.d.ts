@@ -79,7 +79,9 @@ export interface JointList {
 }
 export interface JointCompute {
   pools?: readonly string[];
+  pool_groups?: readonly (readonly string[])[];
   joint_groups?: readonly (readonly string[])[];
+  pool_auto?: "none" | "single" | "joint" | "choose" | "upgrade";
 }
 export interface JointRegistration {
   host: "domain";

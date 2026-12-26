@@ -57,6 +57,27 @@ class JointScopeTest(JointBase, SmallTest):
         self.assertIsNotNone(PJ.check_compute_target("demo", WP.DOMAIN))
         self.assertIsNone(PJ.check_compute_target("demo", WP.DOMAIN, joint=["A", "B"]))
 
+    def test_owner_scope_and_locked_recheck(self):
+        admin = U.Ident("u0", "admin", frozenset(), "scope", "")
+        member = U.Ident("u1", "user", frozenset(), "scope", "")
+        PJ.set_compute("demo", None, "u1")
+        self.assertEqual(PJ.compute_view("demo", who=admin)["pool_groups"], [list("ABC")])
+        with self.assertRaises(U.Denied):
+            PO.submission_target("demo", "pool:D", None, admin, {})
+        PJ.set_compute("demo", ["pool:A"], "u1")
+        selected = PO.submission_target("demo", "pool", None, member, {})
+        fixed = PO.submission_target("demo", "pool:A", None, member, {})
+        self.assertTrue(selected.auto_expand)
+        self.assertFalse(fixed.auto_expand)
+        PJ.set_compute("demo", ["pool:A", "pool:B"], "u1")
+        with CF.HOSTS_LOCK, PJ._reg_locked():
+            fixed.verify("demo", member)
+            with self.assertRaisesRegex(CF.ConfigError, "已变化"):
+                selected.verify("demo", member)
+        PJ.put_config("free", 'id = "free"\n')
+        PJ.set_compute("free", ["pool:A"], "u0")
+        self.assertEqual(PO.submission_target("free", "pool", None, admin, {}).entry, "pool:A")
+
     def test_cross_disk_and_invalid(self):
         self.configure(other=True)
         for pools in ("auto", ["A", "C"]):
@@ -146,6 +167,91 @@ class JointCommitTest(JointBase, LargeTest):
         status, _, data = memory_request("/api/" + path, self.token, body=body, board=board)
         self.assertEqual(status, code, data[:300])
         return json.loads(data)
+
+    def test_single_registration_and_refresh(self):
+        self.token = make_token("u1", "user", ("read", "project"))
+        PJ.set_compute("demo", ["pool:A"], "u1")
+        self.assertEqual(PJ.compute_view("demo")["pool_auto"], "single")
+        with self.assertRaises(U.Denied):
+            PO.submission_target("demo", "pool", None, None, self.snap)
+        shutil.copy(Path(WQ.__file__).parents[1] / "labmon_worker.py", self.home)
+        host = dict(CF.active_hosts()[0], ssh=None, python=sys.executable, regs=[])
+        self.enterContext(mock.patch.object(W, "via_candidates", return_value=[host]))
+        self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=self.local_op))
+        args = dict(project="demo", host="pool", args=[str(self.root), "batch.txt"])
+        res = self.request("queue/new", dict(project="demo", host="pool", jobs="batch.txt", root=str(self.root)))
+        self.assertEqual((res["entry"], res["auto_expand"]), ("pool:A", True))
+        self.assertTrue(ST.snapshot()["regs"][0]["queues"][0]["auto_expand"])
+        stale = dict(ST.snapshot()["regs"][0], stale=True)
+        stale["queues"] = [dict(stale["queues"][0])]
+        stale["queues"][0].pop("auto_expand")
+        self.assertTrue(QC.merge_recent_regs([stale])[0]["queues"][0]["auto_expand"])
+        def refresh():
+            text = subprocess.check_output(["bash", "-c", OV._reg_cmd(host)], text=True)
+            raw = (OV.SEP + "\n").join([""] * 7 + [text])
+            regs = OV._regs([], {host["id"]: host}, {host["id"]: (raw, None)}, {}, util.now())
+            return next(r for r in QC.merge_recent_regs(regs) if r["host"] == "pool:A")["queues"][0]
+        self.assertTrue(refresh()["auto_expand"])
+        self.assertTrue(self.request("worker/add", args)["auto_expand"])
+        fixed = self.request("worker/add", dict(args, host="pool:A"))
+        self.assertFalse(fixed["auto_expand"])
+        self.assertNotIn("auto_expand", ST.snapshot()["regs"][0]["queues"][0])
+        self.assertNotIn("auto_expand", refresh())
+        self.assertNotEqual(self.request("worker/add", args)["rc"], 0)
+        PJ.set_compute("demo", ["pool:A", "pool:B"], "u1")
+        self.assertNotEqual(self.request("worker/add", args)["rc"], 0)
+        self.assertNotIn("auto_expand", refresh())
+        self.assertFalse(JT.projections())
+
+    def test_auto_joint_http_and_named_default(self):
+        self.token = make_token("u1", "user", ("read", "project"))
+        self.assertFalse(PJ.compute_scope("demo")["static_hosts"])
+        self.assertEqual(PJ.compute_view("demo")["pool_auto"], "joint")
+        q = dict(project="demo", host="pool", jobs="batch.txt")
+        res = self.request("queue/new", q)
+        self.assertEqual((res["host"], res["entry"], res["pools"]), ("domain", "domain", list("ABC")))
+        self.assertIn("domain", res["out"])
+        self.assertNotIn("auto_expand", res)
+        self.request("queue/new", dict(q, pools="auto"), 400)
+        self.request("queue/new", dict(q, host="pool:A", auto_expand=True), 400)
+        self.request("worker/add", dict(project="demo", host="pool:A", args=[str(self.root), "general.txt"], auto_expand=True), 400)
+        self.request("worker/add", dict(project="demo", host="pool", args=[str(self.root), "general.txt"], pools="auto"), 400)
+        CF.hosts_file().write_text(CF.hosts_file().read_text().replace("[pools.C]", "[pools.pool]"))
+        PJ.set_compute("demo", None, "u1")
+        self.assertEqual(CF.resolve_pool("pool")["id"], "pool")
+        member = U.Ident("u1", "user", frozenset(), "scope", "")
+        fixed = PO.submission_target("demo", "pool:pool", None, member, self.snap)
+        self.assertEqual((fixed.entry, fixed.auto_expand), ("pool:pool", False))
+        args = dict(project="demo", host="pool", args=[str(self.root), "general.txt"])
+        reg = self.request("worker/add", args)
+        self.assertEqual((reg["entry"], reg["pools"]), ("domain", ["A", "B", "pool"]))
+        self.assertIn("domain", reg["out"])
+
+    def test_auto_disks_before_caps_and_no_enumeration(self):
+        self.token = make_token("u1", "user", ("read", "project"))
+        self.configure(other=True)
+        self.snap["hosts"][2]["status"]["caps"] = []
+        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+        view = PJ.compute_view("demo")
+        self.assertEqual(view["joint_groups"], [["A", "B"]])
+        self.assertEqual(view["pool_auto"], "choose")
+        self.assertEqual(self.request("hosts?project=demo")["compute_scope"]["pool_groups"], [["A", "B"], ["C"]])
+        visible = U._clean_proj_compute({"compute": view}, my_pools={"B", "C"})["compute"]
+        self.assertEqual((visible["pool_groups"], visible["joint_groups"], visible["pool_auto"]), ([["B"], ["C"]], [], "choose"))
+        q = dict(project="demo", host="pool", jobs="batch.txt")
+        args = dict(project="demo", host="pool", args=[str(self.root), "general.txt"])
+        for path, data in (("queue/new", q), ("worker/add", args)):
+            self.assertIn("同盘", self.request(path, data, 409)["error"])
+        self.configure()
+        self.assertEqual(PJ.compute_view("demo")["pool_auto"], "upgrade")
+        self.assertIn("升级", self.request("queue/new", q, 409)["error"])
+        PJ.set_compute("demo", [], "u1")
+        self.assertEqual(PJ.compute_view("demo")["pool_auto"], "none")
+        for path, data in (("queue/new", q), ("worker/add", args)):
+            for host in ("pool", "pool:D", "pool:missing"):
+                err = self.request(path, dict(data, host=host), 403)["error"]
+                self.assertNotIn("pool:", err)
+        self.assertFalse(self.directory.exists())
 
     def test_pool_only_http(self):
         self.assertFalse(PJ.compute_scope("demo")["static_hosts"])

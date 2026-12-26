@@ -10,6 +10,8 @@ import re
 import threading
 import time
 import uuid
+from contextlib import nullcontext
+from functools import partial
 from typing import TYPE_CHECKING, Callable, Iterator, Literal, Protocol, cast, overload
 
 from . import agent as AG
@@ -518,6 +520,8 @@ def _merge_reg_into_regs(regs: list, entry: dict) -> None:
         for i, cur in enumerate(qs):
             if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
                 qs[i] = {**cur, **q}
+                if not q.get("auto_expand"):
+                    qs[i].pop("auto_expand", None)
                 return
         qs.append(q)
         return
@@ -543,7 +547,7 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
                home: str | None = None, standalone: bool = False, label: str | None = None,
                is_pool: bool = False, pool_id: str | None = None,
                platform_pool: str | None = None, stop: str | None = None, joint: dict | None = None,
-               now: float | None = None) -> None:
+               now: float | None = None, auto_expand: bool = False) -> None:
     """worker add / queue new 登记成功后立即同步写入内存快照、磁盘 snapshot.json 与短期保护窗口（#471、#560），
     确保紧随其后的 queue add / par / rm / ls / move / log 零延迟命中，且不被远端未刷新前的旧采集覆盖。"""
     t = time.time() if now is None else float(now)
@@ -561,6 +565,8 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
     if joint is not None:
         q_entry["joint"] = WP.joint_meta(joint)
     if is_pool and pool_id:
+        if auto_expand and pool_id != WP.DOMAIN and joint is None:
+            q_entry["auto_expand"] = True
         q_entry["shared"] = pool_id                 # 池里的清单只登记在共享队列（#671 PR4a），与采集到的共享登记同一个样子
     sd_key = str(ST.state_dir())
     entry = {
@@ -718,6 +724,14 @@ def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool
                     for cur in x.get("queues") or []:
                         if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
                             already = True
+                            if (cur.get("project") == q["project"] and cur.get("shared") == q.get("shared")
+                                    and cur.get("auto_expand") != q.get("auto_expand")
+                                    and (x_stale or (x.get("t") or 0) < entry["t"])):
+                                if q.get("auto_expand"):
+                                    cur["auto_expand"] = True
+                                else:
+                                    cur.pop("auto_expand", None)
+                                break
                             if not x_stale:
                                 fresh = True
                             break
@@ -2201,9 +2215,10 @@ def _resolve_queue_target(
     for_write: bool = False,
     nj_raw: str = "",
     check_may_host: bool = False,
-    eligibility: dict | None = None,
+    submission: PO.Submission | None = None,
 ) -> dict:
     """解析并校验新建队列或未登记 --env-from 回退读盘的目标主机/池/域及其权限与围栏元数据（唯一实现，#887）。"""
+    eligibility = submission.eligibility if submission else None
     want_pool = CF.is_entry(hid)
     if not want_pool and (why := U.check_host_feature(hid, "queue", who=who, snap=snap)):
         raise QueueError(400, why)
@@ -2223,7 +2238,7 @@ def _resolve_queue_target(
         target_hid, standalone = WP.DOMAIN, False
     elif want_pool:
         try:
-            pcfg = CF.resolve_pool(hid, who=who)
+            pcfg = submission.configs[0] if submission else CF.resolve_pool(hid, who=who)
         except CF.ConfigError as e:
             raise QueueError(400, str(e)) from e
         if pcfg is None:
@@ -2281,7 +2296,7 @@ def _resolve_queue_target(
             if not allow_outside:
                 data_root = host_data_root
 
-    if not eligibility and (err := PJ.check_compute_target(project, target_hid, who=who, snap=snap)):
+    if not submission and (err := PJ.check_compute_target(project, target_hid, who=who, snap=snap)):
         raise QueueError(403, err)
 
     host_urp = None if want_pool else (hc.get("user_root_prefix") if hc else None)
@@ -2646,6 +2661,27 @@ def _register_new_queue(who: U.Ident | None, project: str, hid: str, nr: str, nj
         raise QueueError(code, f"新建清单后自动登记失败，已回滚清理新建文件：{detail}")
 
 
+def submission_target(who: U.Ident | None, project: str, hid: str, pools: str | list[str] | None,
+                      snap: dict | None) -> PO.Submission:
+    try:
+        return PO.submission_target(project, hid, pools, who, snap)
+    except CF.ConfigError as exc:
+        raise QueueError(409, str(exc)) from exc
+
+
+def registration_receipt(target: PO.Submission, who: U.Ident | None, reg: dict | None = None) -> dict:
+    lang = who.lang if who else "zh-CN"
+    if reg:
+        view = JT.views(set(PO.user_pools(who)) if who else None, lang=lang)[reg["joint"]["id"]]
+        return dict(host=WP.DOMAIN, entry=target.entry, **view)
+    return dict(host=target.configs[0]["host_id"], entry=target.entry, auto_expand=target.auto_expand)
+
+
+def registration_note(target: PO.Submission, who: U.Ident | None) -> str:
+    key = "cli.pool_auto_joint" if target.automatic and target.eligibility else "cli.queue_entry"
+    return i18n.t(key, who.lang if who else "zh-CN", entry=target.entry) + "\n"
+
+
 def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
               root: str | None = None, par: int = 1, env_from: str | None = None, gpu: str | None = None,
               stop: str | None = None, snap: dict | None = None, pools: str | list[str] | None = None,
@@ -2679,15 +2715,11 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     nj_raw = validate_new_queue_name(jobs)
 
     snap = snapshot() if snap is None else snap
-    eligibility = None
-    if pools is not None:
-        if who:
-            U.need_project(who, project)
-        try:
-            eligibility = PO.joint_eligibility(project, pools, snap=snap, caps=JT.worker_caps(snap))
-        except CF.ConfigError as exc:
-            raise QueueError(409, str(exc)) from exc
-    tctx = _resolve_queue_target(who, project, hid, snap=snap, for_write=True, nj_raw=nj_raw, eligibility=eligibility)
+    submission = submission_target(who, project, hid, pools, snap) if WP.is_pool_id(hid) or pools is not None else None
+    eligibility = submission.eligibility if submission else None
+    if submission:
+        hid = submission.entry
+    tctx = _resolve_queue_target(who, project, hid, snap=snap, for_write=True, nj_raw=nj_raw, submission=submission)
     target = _NewQueueTarget(tctx)
 
     src_reg = _resolve_env_source(who, project, env_from, root=root, snap=snap, default_host=hid, ssh_fn=ssh_fn) if env_from else None
@@ -2725,45 +2757,56 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     }
     if external_runs is not None:
         new_spec["external_runs"] = external_runs
-    joint_view = {}
-    if pools is not None:
+    receipt = {}
+    if submission and eligibility:
         try:
-            reg = JT.register(project, nr, nj, pools, who=who, create=new_spec, env_from=env_path, stop=stop)
+            reg = JT.register(project, nr, nj, eligibility["pools"], who=who, create=new_spec,
+                              env_from=env_path, stop=stop, submission=submission)
         except CF.ConfigError as exc:
             raise QueueError(409, str(exc)) from exc
-        joint_view = JT.views(set(PO.user_pools(who)) if who else None, lang=who.lang if who else "zh-CN")[reg["joint"]["id"]]
+        receipt = registration_receipt(submission, who, reg)
     else:
-        try:
-            new_res = _run_remote(target.hid, target.home, "queue_new", new_spec, ssh_fn=ssh_fn, who=who)
-        except QueueError as e:
-            if auto_inferred and e.code == 404:
-                raise QueueError(
-                    400,
-                    f"请用 --root 明确指定新清单所在目录（规范目录 {inferred_root} 尚未初始化，例如 --root {inferred_root}；尚未建目录可先运行：labmon project init {target.hid} {project}）",
-                ) from e
-            raise
-        if isinstance(new_res, dict):
-            if new_res.get("queue_state"):
-                state_rel = str(new_res["queue_state"])
-            if new_res.get("queue_logs"):
-                logs_rel = str(new_res["queue_logs"])
+        wfn = worker_fn or API.worker
+        with CF.HOSTS_LOCK if submission else nullcontext(), PJ._reg_locked() if submission else nullcontext():
+            if submission:
+                try:
+                    submission.verify(project, who)
+                except CF.ConfigError as exc:
+                    raise QueueError(409, str(exc)) from exc
+                receipt = registration_receipt(submission, who)
+                if not worker_fn:
+                    wfn = partial(API.worker, _locked_submission=submission)
+            try:
+                new_res = _run_remote(target.hid, target.home, "queue_new", new_spec, ssh_fn=ssh_fn, who=who)
+            except QueueError as e:
+                if auto_inferred and e.code == 404:
+                    raise QueueError(
+                        400,
+                        f"请用 --root 明确指定新清单所在目录（规范目录 {inferred_root} 尚未初始化，例如 --root {inferred_root}；尚未建目录可先运行：labmon project init {target.hid} {project}）",
+                    ) from e
+                raise
+            if isinstance(new_res, dict):
+                if new_res.get("queue_state"):
+                    state_rel = str(new_res["queue_state"])
+                if new_res.get("queue_logs"):
+                    logs_rel = str(new_res["queue_logs"])
 
-        _register_new_queue(who, project, hid, nr, nj, stop, target, ssh_fn, worker_fn or API.worker)
+            _register_new_queue(who, project, hid, nr, nj, stop, target, ssh_fn, wfn)
 
-        record_reg(
-            snap,
-            host=target.hid,
-            root=nr,
-            jobs=nj,
-            project=project,
-            home=target.home,
-            standalone=target.standalone,
-            label=(CF.DOMAIN_LABEL if hid == WP.DOMAIN else target.eff_pool["label"] if target.want_pool else (target.hc.get("label") or target.hid)),
-            is_pool=target.want_pool,
-            pool_id=(WP.DOMAIN if hid == WP.DOMAIN else target.eff_pool["id"] if target.want_pool and target.eff_pool else None),
-            platform_pool=(None if target.want_pool else (target.hc.get("platform_pool") if target.hc else None)),
-            stop=stop,
-        )
+            record_reg(
+                snap,
+                host=target.hid,
+                root=nr,
+                jobs=nj,
+                project=project,
+                home=target.home,
+                standalone=target.standalone,
+                label=(CF.DOMAIN_LABEL if hid == WP.DOMAIN else target.eff_pool["label"] if target.want_pool else (target.hc.get("label") or target.hid)),
+                is_pool=target.want_pool,
+                pool_id=(WP.DOMAIN if hid == WP.DOMAIN else target.eff_pool["id"] if target.want_pool and target.eff_pool else None),
+                platform_pool=(None if target.want_pool else (target.hc.get("platform_pool") if target.hc else None)),
+                stop=stop, auto_expand=bool(submission and submission.auto_expand),
+            )
 
     actor = who.name if who else "system"
     src_desc = f"{src_reg['host']}:{src_reg['jobs']}" if src_reg else None
@@ -2777,8 +2820,9 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     return {
         "ok": True, "host": target.hid, "root": nr, "jobs": nj, "env": env_rel,
         "project": project, "par": par_val, "queue_state": state_rel, "queue_logs": logs_rel,
-        "env_from": src_desc, **joint_view,
-        "out": i18n.t("cli.joint_created", who.lang if who else "zh-CN", jobs=nj, par=par_val) + "\n" if joint_view else f"[labmon] {msg}\n",
+        "env_from": src_desc, **receipt,
+        "out": (i18n.t("cli.joint_created", who.lang if who else "zh-CN", jobs=nj, par=par_val) + "\n" if eligibility else f"[labmon] {msg}\n")
+               + (registration_note(submission, who) if submission else ""),
     }
 
 
