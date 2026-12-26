@@ -169,6 +169,17 @@ class QueueValidationTest(LargeTest):
             QCTL.check_cross_project("/workspace", "jobs.txt", "p2", snap, home="/ext1/labmon", host="ext1", standalone=True)
         self.assertEqual(cm.exception.code, 409)
 
+    def test_cross_project_host_and_domain_identity(self):
+        queue = {"root": "/workspace", "jobs": "jobs.txt", "project": "p1"}
+        snap = {"regs": [{"host": "h1", "home": "/old", "queues": [queue]}]}
+        # 实机的配置目录与快照不同，仍必须检查本机登记。
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.check_cross_project("/workspace", "jobs.txt", "p2", snap, host="h1", home="/new")
+        self.assertEqual(cm.exception.code, 409)
+        # 不同盘上的域入口都叫 domain。
+        snap["regs"][0]["host"] = "domain"
+        QCTL.check_cross_project("/workspace", "jobs.txt", "p2", snap, host="domain", home="/new")
+
     def test_worker_cli_add_blocks_cross_project(self):
         """worker/cli.py add 锁内禁止跨项目登记同一清单文件。"""
         with tempfile.TemporaryDirectory() as td:

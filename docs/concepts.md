@@ -42,7 +42,7 @@
 | 30 | 主机缺省值、worker 过期门槛 | `config.host_defaults`、`config.PORT` | [→](concepts/core.md#c30) |
 | 31 | 用户级主机清单（在用与全部） | `config.user_hosts`、`config.active_hosts` | [→](concepts/core.md#c31) |
 | 32 | 项目 ID 口径与核对 | `config.load`、`projects.project_ids` | [→](concepts/core.md#c32) |
-| 33 | 队列登记 | `worker.pure.list_path`、`worker.pure.list_key`、`worker.pure.same_list` | [→](concepts/worker.md#c33) |
+| 33 | 队列登记 | `worker.pure.list_path`、`worker.pure.list_key`、`worker.pure.same_list`、`users.reg_projects` / `conflicting_projects` | [→](concepts/worker.md#c33) |
 | 34 | 清单停止请求文件 | worker `queue_stop_path`、`write_queue_stop` | [→](concepts/worker.md#c34) |
 | 35 | 一条清单只归一台与改名重键 | worker `main`、`Worker.registry`、`Worker.adopt_left` | [→](concepts/worker.md#c35) |
 | 36 | 清单登记全局视图 | `overview._regs` | [→](concepts/worker.md#c36) |

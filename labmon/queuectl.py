@@ -91,11 +91,11 @@ def check_cross_project(root: str, jobs: str, project: str, snap: dict | None = 
                         home: str | None = None, host: str | None = None, standalone: bool = False) -> None:
     """跨项目互斥校验：同一文件系统作用域内同一规整 (root, jobs) 只允许归属一个项目，冲突抛 409。
     - 独立主机（standalone=True）：文件系统不共享，仅比对同一 host；
-    - 共享盘主机（给了 home）：仅比对同一 worker_home（跳过独立主机与其他共享盘域）。"""
+    - 共享盘主机（给了 home）：检查本机登记，跨主机按 worker_home 区分共享域。"""
     nr, nj = check_queue_path(root, jobs)
     snap = snapshot() if snap is None else snap
-    projects = U.reg_projects(snap or {}, nr, nj, host if standalone else None, home=None if standalone else home)
-    others = sorted(str(p) for p in projects if p and p != project)
+    projects = U.conflicting_projects(snap or {}, nr, nj, project, host=host, home=home, standalone=standalone)
+    others = sorted(str(p) for p in projects if p)
     if others:
         raise QueueError(409, f"清单 {nr}/{nj} 已登记在项目 {'、'.join(others)} 名下，禁止跨项目共用同一清单")
 

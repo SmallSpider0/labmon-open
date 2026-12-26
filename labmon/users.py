@@ -2005,16 +2005,28 @@ def _nrm(root: str) -> str:
 
 
 def reg_projects(snap: dict, root: str, jobs: str, host: str | None = None, *, home: str | None = None) -> set:
-    """按主机查具体登记，或按共享域查同一文件。缺少域信息的旧登记仍参与冲突检查。"""
+    """未给共享域时按主机查登记。给了共享域时同时检查本机和同盘登记，旧登记缺域信息也参与检查。"""
     shared = CP.norm_shared_home_path(home)
+    # 共享入口（如 domain）可在不同盘上同名，只有实机能凭主机名认定本机登记。
+    physical = host is not None and not is_entry(host)
     projects = set()
     for reg in snap.get("regs") or []:
-        if host is not None and reg.get("host") != host:
-            continue
-        if shared and (reg.get("standalone") or CP.norm_shared_home_path(reg.get("home")) not in (None, shared)):
+        same_host = reg.get("host") == host
+        if shared:
+            same_disk = not reg.get("standalone") and CP.norm_shared_home_path(reg.get("home")) in (None, shared)
+            if not (physical and same_host or same_disk):
+                continue
+        elif host is not None and not same_host:
             continue
         projects.update(q.get("project") for q in reg.get("queues") or [] if same_list(q, root, jobs))
     return projects
+
+
+def conflicting_projects(snap: dict, root: str, jobs: str, pid: str, *, host: str | None, home: str | None, standalone: bool) -> set:
+    """独立机只查本机。共享目标缺少目录时保留全局冲突检查。"""
+    if standalone:
+        return reg_projects(snap, root, jobs, host) - {pid}
+    return reg_projects(snap, root, jobs, host if home else None, home=home) - {pid}
 
 
 def need_list(who: Ident, root: str, jobs: str, pid: str, snap: dict | None = None, *, host: str) -> None:
@@ -2037,8 +2049,8 @@ def need_list(who: Ident, root: str, jobs: str, pid: str, snap: dict | None = No
     else:
         cfg = next((h for h in all_hosts() if h["id"] == host), None) or EP.active_agent_host(host)
         local = bool(cfg and CP.host_caps(cfg).home[0] != "shared")
-        home = cfg.get("worker_home") if cfg and not local else None
-    other = reg_projects(snap, root, jobs, host if local else None, home=home) - {pid}
+        home = cfg.get("worker_home") if cfg else None
+    other = conflicting_projects(snap, root, jobs, pid, host=host, home=home, standalone=local)
     if other:
         raise Denied(403, f"{_nrm(root)}/{_nrm(jobs)} 已登记在别的项目名下：换一条清单，或找管理员")
 
