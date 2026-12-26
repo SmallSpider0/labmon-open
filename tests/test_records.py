@@ -310,6 +310,10 @@ class RecordsCacheAndBucketTest(_RecordsState, MediumTest):
                       key=lambda e: e["t"])
             for h in hosts
         }
+        for rows in expected.values():
+            for row in rows:
+                if row["kind"] == "wait":
+                    row.update(first_t=row["t"], n=1, sample_name="")
         self.assertEqual(got, expected)
         for rows in got.values():
             for e in rows:
@@ -323,9 +327,9 @@ class RecordsCacheAndBucketTest(_RecordsState, MediumTest):
         self.assertEqual(got2, expected)
 
     def test_timeline_whitelist_slim_wait_agg_and_glob_dedup(self):
-        """#1589：白名单裁剪无关事件与 detail、wait 按 10 分钟桶保首末边界与计数等价、glob 仅返回一份。"""
+        """#1589：白名单裁剪无关事件与 detail、wait 区间保首末边界与计数、glob 仅返回一份。"""
         base = 1700400000  # 10 分钟整数倍
-        self.assertEqual(base % RC.WAIT_BUCKET_S, 0)
+        self.assertEqual(base % DB.WAIT_GAP_S, 0)
         RC.log_events([
             {"kind": "override", "okind": "pause", "target": "p1", "act": "add", "msg": "全局暂停", "detail": "big" * 50},
             {"kind": "worker", "host": "h1", "msg": "worker 启动"},
@@ -356,12 +360,19 @@ class RecordsCacheAndBucketTest(_RecordsState, MediumTest):
         waits_b0 = [e for e in by_host["h1"] if e["kind"] == "wait" and e["t"] < base + 600]
         self.assertEqual(len(waits_b0), 1)
         self.assertEqual(waits_b0[0]["t"], base + 540)
-        self.assertEqual(waits_b0[0]["dt"], [0, 240, 300, 360, 420, 480])
-        self.assertNotIn("n", waits_b0[0])
+        self.assertNotIn("dt", waits_b0[0])
+        self.assertEqual((waits_b0[0]["first_t"], waits_b0[0]["n"], waits_b0[0]["sample_name"]), (base + 60, 6, "j1"))
         self.assertNotIn("msg", waits_b0[0])
         self.assertEqual(waits_b0[0]["why"], why_long)
         waits_b1 = [e for e in by_host["h1"] if e["kind"] == "wait" and e["t"] >= base + 600]
-        self.assertEqual([(e["t"], "dt" in e, "n" in e) for e in waits_b1], [(base + 660, False, False)])
+        self.assertEqual([(e["t"], "dt" in e, "n" in e) for e in waits_b1], [(base + 660, False, True)])
+
+    def test_legacy_wait_offsets(self):
+        base = 1800000000
+        old = dict(kind="wait", t=base + 540, dt=[0, 240, 300, 360, 420, 480])
+        row, = DB.aggregate_wait_events([old])
+        self.assertEqual((row["first_t"], row["t"], row["n"]), (base + 60, base + 540, 6))
+        self.assertNotIn("dt", row)
         # 模拟 gapWhy 区间查询（含部分落桶边界）：次数与最新时刻与原始 6 条事件 100% 等价
         for a, b, want_t, want_n in (
             (base + 420, base + 1100, base + 540, 2),   # 查询 [base+300, base+1100]，精确命中 300/540
@@ -369,9 +380,22 @@ class RecordsCacheAndBucketTest(_RecordsState, MediumTest):
             (base + 250, base + 280, base + 240, 2),    # 查询 [base+130, base+280]，精确命中 180/240
             (base - 100, base + 700, base + 540, 6),    # 整桶覆盖，精确命中全部 6 条
         ):
-            hits = [waits_b0[0]["t"] - d for d in waits_b0[0]["dt"] if a - 120 <= waits_b0[0]["t"] - d <= b]
+            hits = [t for _, t, _ in DB._wait_parts(old) if a - 120 <= t <= b]
             self.assertEqual(max(hits), want_t)
             self.assertEqual(len(hits), want_n)
+
+    def test_wait_interval_boundaries_and_scope(self):
+        e = dict(kind="wait", t=599, name="a", root="/r", queue="q", why="余量 1.05 GiB")
+        rows = [e, dict(e, t=610, name="b", why="余量 11 GiB"), dict(e, t=1211),
+                dict(e, who="other"), dict(e, pool_id="pool"), dict(e, reason_code="cpu_other"),
+                dict(e, t=611, code="cpu_est", why="核不足"), dict(e, t=612, kind="dep")]
+        out = DB.aggregate_wait_events(rows)
+        self.assertEqual(len(out), 6)
+        self.assertEqual([(r["first_t"], r["t"], r["sample_name"]) for r in out if r.get("n") == 2],
+                         [(599, 610, "b"), (599, 611, "a")])
+        self.assertEqual(out[-1], rows[-1])
+        self.assertEqual(RC._slim_timeline_event(dict(rows[-1], n=9, reason_code="foo")), rows[-1])
+        self.assertEqual(DB.aggregate_wait_events(out), out)
 
     def _write_project_events(self, t0):
         ev_file = ST.state_dir() / "events.jsonl"

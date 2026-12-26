@@ -79,12 +79,15 @@ class HostlogKeepTest(LargeTest):
         self.sd = ST.state_dir()
         self.f = self.sd / "hostlog" / "h1.jsonl"
         self.f.parent.mkdir(parents=True)
+
+    def _write_legacy(self, kind="dep"):
         # 首行在保留期线前 5 轮多一点：第 5 轮起最早的几条过了保留期
         t0 = NOW - O.LOG_KEEP_S + 5 * 60 - 30
-        self.ev = [{"t": round(t0 + k * (NOW - t0) / NR, 3), "kind": "wait", "msg": f"等显存 j{k % 50}"} for k in range(NR)]
+        self.ev = [{"t": round(t0 + k * (NOW - t0) / NR, 3), "kind": kind, "msg": f"等待 j{k % 50}"} for k in range(NR)]
         self.f.write_text("".join(canon(e) + "\n" for e in self.ev))     # 升级前的旧文件
 
     def test_append_only_and_trim(self):
+        self._write_legacy()
         O._keep_log(self.sd, "h1", self.ev[-100:], NOW)          # 升级后第一轮：旧文件一次性迁入
         self.assertFalse(self.f.exists())
         self.assertTrue(Path(str(self.f) + DB.MIGRATED_SUFFIX).is_file())
@@ -92,7 +95,7 @@ class HostlogKeepTest(LargeTest):
         per_round = []
         for r in range(1, 11):
             t = NOW + 60 * r
-            self.ev.append({"t": t - 5, "kind": "wait", "msg": f"新事件 {r}"})
+            self.ev.append({"t": t - 5, "kind": "dep", "msg": f"新事件 {r}"})
             self.ev.append({"t": t - 4, "kind": "start", "msg": "起止不存"})
             with Count() as c:
                 O._keep_log(self.sd, "h1", self.ev[-100:], t)
@@ -105,11 +108,27 @@ class HostlogKeepTest(LargeTest):
         want = [canon(e) for e in self.ev if e["kind"] not in O.LOG_SKIP and e["t"] >= t_last - O.LOG_KEEP_S]
         self.assertEqual(sorted(canon(r) for r in rows), sorted(want))
 
+    def test_migrated_wait_intervals_survive_replay(self):
+        self._write_legacy("wait")
+        O._keep_log(self.sd, "h1", self.ev[-100:], NOW)
+        rows = hostlog_rows("h1")
+        # 24 小时前按整小时压缩，近期明细原样保留。
+        before = (NOW - 86400) // 3600 * 3600
+        recent = [e for e in self.ev if e["t"] >= before]
+        self.assertEqual([r for r in rows if r["t"] >= before], recent)
+        intervals = [r for r in rows if r["t"] < before]
+        self.assertEqual(len(intervals), len({e["t"] // 3600 for e in self.ev if e["t"] < before}))
+        self.assertEqual(sum(r["n"] for r in intervals) + len(recent), NR)
+        DB.close_all()
+        O._keep_log(self.sd, "h1", self.ev[NR // 2: NR // 2 + 50] + self.ev[-100:], NOW + 1)
+        self.assertEqual(hostlog_rows("h1"), rows)
+
     def test_replayed_old_events_not_duplicated(self):
         """Agent 重放、worker 重启后带回的旧事件（库里中段的、与写入顺序不一致的）照样认得出；库里没有的旧事件补上。"""
+        self._write_legacy()
         O._keep_log(self.sd, "h1", self.ev[-100:], NOW)
         mid = self.ev[NR // 2: NR // 2 + 50]
-        gap = {"t": self.ev[NR // 3]["t"] + 0.5, "kind": "wait", "msg": "中间漏掉的一条"}
+        gap = {"t": self.ev[NR // 3]["t"] + 0.5, "kind": "dep", "msg": "中间漏掉的一条"}
         O._keep_log(self.sd, "h1", self.ev[-100:] + mid + [gap] + self.ev[-103:-100], NOW + 1)
         rows = hostlog_rows("h1")
         self.assertEqual(len(rows), NR + 1)

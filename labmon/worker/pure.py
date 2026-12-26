@@ -3464,6 +3464,19 @@ WAIT_STATES = (
 WAIT_STATE_MAP = {k: {"code": k, "label": lab, "tone": tone, "why": safe} for k, lab, tone, safe in WAIT_STATES}
 _NOFIT_CODES = frozenset(("nofit_ram", "nofit_gpu_count", "nofit_vram_count", "nofit_vram", "nofit_cpu", "xgpu_nofit", "no_gpu", "no_gpu_darwin"))
 _EXCL_CODES = frozenset(("crash_hold", "xhost_run", "xhost_hold", "xhost_theirs", "xhost_wait", "xgpu_none", "xgpu_theirs", "xgpu_wait", "pool_hold_other"))
+CPU_CODES = ("cpu", "cpu_est", "cpu_other", "nofit_cpu")   # 算“因 CPU 被挡”的原因代码（WHY 的键）：记账不够、记账比实测多挡住的、labmon 之外占着、要的比配额还多
+RAM_CODES = ("ram", "ram_est")       # 算“因内存被挡”的原因代码（WHY 的键）：真内存不够、在跑手写 ram= 记账虚高挡住的；事件去重合为一类（#873）
+
+
+def wait_reason_code(code, why):
+    """等待事件共用分类。无结构化代码时抹平数字、符号和小数余量的变化。"""
+    if code in CPU_CODES:
+        return "cpu"
+    if code in RAM_CODES:
+        return "ram"
+    return str(code or re.sub(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)", "#", str(why or ""))[:160])
+
+
 _VRAM_CODES = frozenset(("vram", "mps_busy", "ext_gpu"))
 _CPU_CODES = frozenset(("cpu", "cpu_est", "cpu_other"))
 _RAM_CODES = frozenset(("ram", "ram_est"))

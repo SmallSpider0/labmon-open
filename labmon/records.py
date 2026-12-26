@@ -74,7 +74,7 @@ NOTIFY_RESULTS = frozenset({"sent", "suppressed", "failed"})
 # 记录里每种事件的中文名、色调与分类（页面上的标签与筛选都按这张表）
 EVENT_CATS = [("link", "连接"), ("op", "平台操作"), ("config", "配置改动"), ("lease", "租期"), ("borrow", "借用"), ("keepalive", "保活"), ("disk", "共享盘"),
               ("queue", "队列"), ("sched", "调度"), ("notify", "推送"), ("board", "看板"), ("report", "问题报告")]
-# 记录页主视图（#939、#1186，唯一实现）：key 默认排除高频常规 wait 噪音；report 专看问题报告；all 保留全部原始记录
+# 记录页主视图（#939、#1186，唯一实现）：key 默认排除高频常规 wait 噪音；report 专看问题报告；all 保留全部记录（含等待区间）
 RECORD_VIEWS = ("key", "alerts", "ops", "report", "all")
 NOISE_KINDS = frozenset({"wait"})
 _OPS_CATS = frozenset({"op", "config", "lease", "borrow", "board"})
@@ -481,7 +481,7 @@ def tone_of(kind: str | None) -> str:
 
 def view_matches(kind: str | None, view: str | None) -> bool:
     """记录主视图判定（唯一实现，与 store._view_kind_filter 严格等价，#939、#1186）：
-    - all / None / ""：全部原始记录；
+    - all / None / ""：全部记录（含等待区间）；
     - key：排除 NOISE_KINDS（高频常规 wait），保留故障/异常/运维/租期/借用/告警/高价值队列事件；
     - alerts：仅保留 bad / warn 级别；
     - ops：平台操作、配置改动、租期、借用、看板与人工队列干预事件；
@@ -514,111 +514,18 @@ PROJECT_TIMELINE_FIELDS = frozenset({
     "act", "until", "at", "glob", "now",
     "root", "queue", "name", "why", "dt",
 })
-# 与 page.js GAP_S=600 对齐：每 10 分钟桶仅保留 1 条代表记录，桶内条数 > 1 时附相对末时刻 t 的紧凑偏移 dt，确保任意窗口精确等价
-WAIT_BUCKET_S = 600
-_WAIT_LIST_RE = re.compile(r"(等(?:的)?\s*)([^，；：\n（()）]+?)(?=\s*(?:跑完|跑失败|已失败|没跑|（|\(|；|$))")
-_WAIT_RUN_RE = re.compile(r"([^、，；：\s（()）]+(?:、[^、，；：\s（()）]+){3,})")
-
-
-def _clip_names_key(items: list[str], max_n: int = 3) -> str:
-    uniq = list(dict.fromkeys(x for x in items if x))
-    return "、".join(uniq) if len(uniq) <= max_n else f"{'、'.join(uniq[:max_n])}#n={len(uniq)}"
-
-
-def _wait_why_key(s: object) -> str:
-    """与前端 page.js:clipWaitWhy 对齐的等待原因归一分组键（不改写回传原始 why，保留双语渲染）。"""
-    if not s:
-        return ""
-    txt = str(s)
-    if "、" not in txt and "；" not in txt and len(txt) <= 160:
-        return txt
-
-    def _rep_list(m: re.Match[str]) -> str:
-        items = [x.strip() for x in m.group(2).split("、") if x.strip()]
-        return m.group(1) + _clip_names_key(items) if len(items) > 3 else m.group(0)
-
-    txt = _WAIT_LIST_RE.sub(_rep_list, txt)
-    txt = _WAIT_RUN_RE.sub(lambda m: _clip_names_key(m.group(1).split("、")), txt)
-    ps = txt.split("；")
-    if len(ps) > 3:
-        txt = "；".join(ps[:2]) + f"#more={len(ps) - 2}"
-    return txt[:159] + "…" if len(txt) > 160 else txt
+_WAIT_TIMELINE_FIELDS = PROJECT_TIMELINE_FIELDS | {"first_t", "n", "sample_name", "reason_code", "code"}
 
 
 def _slim_timeline_event(e: _Event) -> _Event:
     """按 PROJECT_TIMELINE_FIELDS 白名单裁剪事件字段（剥离 detail 等大字段与 wait 重复 msg）。"""
-    out = {k: v for k, v in e.items() if k in PROJECT_TIMELINE_FIELDS}
+    fields = _WAIT_TIMELINE_FIELDS if e.get("kind") == "wait" else PROJECT_TIMELINE_FIELDS
+    out = {k: v for k, v in e.items() if k in fields}
     if out.get("kind") == "wait" and out.get("why"):
         out.pop("msg", None)
     if isinstance(out.get("hosts"), list):
         out["hosts"] = list(out["hosts"])
     return out
-
-
-def _wait_offsets(ts: list[float], last_t: float) -> list[int | float]:
-    out: list[int | float] = []
-    for ti in sorted(ts, reverse=True):
-        d = round(max(0.0, last_t - ti), 3)
-        out.append(int(d) if d.is_integer() else d)
-    return out
-
-
-def _aggregate_wait_events(items: list[_Event], *, bucket_s: int = WAIT_BUCKET_S) -> list[_Event]:
-    """按 (root, queue, name, norm_why, 权限字段, 时间桶) 聚合高频 wait 事件：
-    每桶仅留末条代表记录，条数 > 1 时附相对 t 的非负秒偏移列表 dt，确保任意空档区间次数与最新时刻 100% 等价并保持同秒原序。"""
-    indexed: list[tuple[int, _Event]] = []
-    groups: dict[tuple, list] = {}
-    why_memo: dict[str, str] = {}
-    for idx, e in enumerate(items):
-        if e.get("kind") != "wait":
-            indexed.append((idx, e))
-            continue
-        et = float(e["t"])
-        raw_dt = e.get("dt")
-        if isinstance(raw_dt, list) and raw_dt:
-            ev_ts = [et - float(d) for d in raw_dt if isinstance(d, (int, float)) and not isinstance(d, bool) and d >= 0]
-            if not ev_ts:
-                ev_ts = [et]
-        else:
-            raw_n = e.get("n")
-            cnt = raw_n if type(raw_n) is int and raw_n > 0 else 1
-            ev_ts = [et] * cnt
-        raw_hosts = e.get("hosts")
-        hosts_key = tuple(sorted(str(x) for x in raw_hosts)) if isinstance(raw_hosts, list) else ()
-        raw_why = e.get("why") or e.get("msg") or ""
-        wkey = why_memo.get(raw_why) if isinstance(raw_why, str) else None
-        if wkey is None:
-            wkey = _wait_why_key(raw_why)
-            if isinstance(raw_why, str) and len(why_memo) < 512:
-                why_memo[raw_why] = wkey
-        key = (
-            e.get("root") or "",
-            e.get("queue") or "",
-            e.get("name") or "",
-            wkey,
-            e.get("project") or "",
-            hosts_key,
-            e.get("pool_id") or "",
-            e.get("colab_pool") or "",
-            int(et // bucket_s),
-        )
-        g = groups.get(key)
-        if g is None:
-            groups[key] = [idx, e, et, ev_ts]
-        else:
-            if et >= g[2]:
-                g[0], g[1], g[2] = idx, e, et
-            g[3].extend(ev_ts)
-    for l_idx, last_ev, last_t, ev_ts in groups.values():
-        row = _copy_event(last_ev)
-        row.pop("n", None)
-        if len(ev_ts) > 1:
-            row["dt"] = _wait_offsets(ev_ts, last_t)
-        else:
-            row.pop("dt", None)
-        indexed.append((l_idx, row))
-    indexed.sort(key=lambda pair: pair[0])
-    return [ev for _, ev in indexed]
 
 
 def _carry_open_events(pre_events: list[_Event], since: float) -> list[_Event]:
@@ -683,7 +590,7 @@ def project_timeline_events(
     carry_since: float | None = None,
 ) -> tuple[dict[str, list[_Event]], list[_Event]]:
     """项目页时间线所需的 (按主机事件, 项目级全局指令事件)（serve.proj_events 唯一实现，#1589）：
-    SQL 层仅取 PROJECT_TIMELINE_KINDS 白名单事件，剥离 detail 等无关大字段，按 WAIT_BUCKET_S 聚合高频 wait，
+    SQL 层仅取 PROJECT_TIMELINE_KINDS 白名单事件，剥离 detail 等无关大字段，按连续区间聚合高频 wait，
     全局 override（glob=True）单独返回一份不再按主机数 N 倍复制。"""
     host_list = list(hosts)
     by_host: dict[str, list[_Event]] = {h: [] for h in host_list}
@@ -727,7 +634,7 @@ def project_timeline_events(
             (pre_by_host[h] if is_pre else by_host[h]).append(ev)
     out: dict[str, list[_Event]] = {}
     for h in host_list:
-        items = _aggregate_wait_events(by_host[h])
+        items = DB.aggregate_wait_events(by_host[h])
         if do_carry and pre_by_host[h]:
             items = _carry_open_events(pre_by_host[h], since) + items
         out[h] = sorted(items, key=lambda e: e["t"])
@@ -919,7 +826,7 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
             pending: bool = False, cats_only: bool = False) -> list[_Event]:
     """记录：SQLite events 表与各主机 worker 的 hostlog 表（补上 host）按时间严格倒序流式归并，新的在前。
     host 按 host 或 hosts；who 按 who，老记录没有 who 的按正文里有没有这个名字；cat 见 EVENT_CATS；
-    view 见 RECORD_VIEWS（None/all 查全部原始记录；key 排除高频 wait 噪音；alerts 仅 bad/warn；ops 仅运维与变更；report 仅问题报告，#939/#1186）；
+    view 见 RECORD_VIEWS（None/all 查全部记录（含等待区间）；key 排除高频 wait 噪音；alerts 仅 bad/warn；ops 仅运维与变更；report 仅问题报告，#939/#1186）；
     pending 为问题报告可选子筛选（仅留尚无有效处置回执的待处理报告，复用 report_is_pending，不影响 out_cats/out_views 计数）；
     to / ncat / nres 为推送分类（cat=notify）可选子筛选（目标账号、推送类别 tag、发送结果 sent/suppressed/failed），不影响 out_cats/out_views 计数；
     q 按空格分词，每个词都要在正文、细节、项目或指令目标里出现（不分大小写；worker 的事件正文里常没有项目名，搜项目 id 靠后两项）；

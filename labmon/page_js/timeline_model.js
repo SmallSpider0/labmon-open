@@ -4,7 +4,7 @@ const EPH_NEW_INST_RE = /(?:新实例上线|已注册)/;
 const EV_WAIT_SHORT_SPAN = 3600;
 let EV = {events: {}, occ: {}, colors: {}, person_colors: {}};   // 经 serve 打开时取 events.json：主机时间线事件（可选顶层 global_events 放项目级全局指令）、同机别的项目的占用、项目色与脱敏无碰撞人员色（本项目的存储在快照的 storage）；二分与区间索引原语复用 common.js 的 IV_SHORT_SPAN / lbNum / ubNum / buildIvIndex / queryIvIndex
 function evMaxWaitDt(e) {
-  if (!Array.isArray(e.dt) || !e.dt.length) return 0;
+  if (!Array.isArray(e.dt) || !e.dt.length) return Number.isFinite(e.first_t) ? Math.max(0, e.t - e.first_t) : 0;
   let mx = 0;
   for (let i = 0; i < e.dt.length; i++) {
     const d = e.dt[i];
@@ -633,11 +633,15 @@ function explainHistoricalGap({lane, a, b, hostBands: hb, histOutages = [], soft
     const hit = waitHitsIn(e, lo, b);
     if (!hit) return;
     const [cnt, latest, earliest] = hit;
-    const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
+    const why = clipWaitWhy(e.why || e.msg), key = e.reason_code || why, prev = waits.get(key);
+    const name = e.sample_name || e.name || "";
+    const approx = Number.isFinite(e.first_t) && (earliest > e.first_t || latest < e.t);
     if (prev) {
+      if (latest >= prev.t) { prev.name = name; prev.why = why; }
+      prev.approx ||= approx;
       prev.t = Math.max(prev.t, latest); prev.first = Math.min(prev.first, earliest); prev.n += cnt;
       if (hid) prev.hosts.add(hid);
-    } else waits.set(key, {t: latest, first: earliest, name: e.name || "", why, n: cnt, ...(hid ? {hosts: new Set([hid])} : {})});
+    } else waits.set(key, {t: latest, first: earliest, name, why, approx, n: cnt, ...(hid ? {hosts: new Set([hid])} : {})});
   };
   const scanWaitLane = (idx, hid) => {
     const w = idx.waitByLane.get(laneKey);
@@ -674,7 +678,7 @@ function explainHistoricalGap({lane, a, b, hostBands: hb, histOutages = [], soft
     }
     for (const w of waits.values()) {
       const hs = [...w.hosts].map(id => hostShort(getH(id)));
-      const meta = [clipNames(hs, 3, t("member.page_unit_host")), w.n > 1 ? t("member.page_gap_wait_cnt", {n: w.n}) : ""].filter(Boolean).join(" · ");
+      const meta = [clipNames(hs, 3, t("member.page_unit_host")), w.n > 1 ? t("member.page_gap_wait_cnt", {n: w.approx ? "≈" + w.n : w.n}) : ""].filter(Boolean).join(" · ");
       out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (meta ? t("member.page_paren", {text: meta}) : "")});
     }
   } else {
@@ -691,7 +695,7 @@ function explainHistoricalGap({lane, a, b, hostBands: hb, histOutages = [], soft
       scanWaitLane(idx, "");
     }
     for (const w of waits.values()) {
-      out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (w.n > 1 ? t("member.page_paren", {text: t("member.page_gap_wait_cnt", {n: w.n})}) : "")});
+      out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (w.n > 1 ? t("member.page_paren", {text: t("member.page_gap_wait_cnt", {n: w.approx ? "≈" + w.n : w.n})}) : "")});
     }
   }
   const fa = faIdx ? queryIvIndex(faIdx, a, b, visit) : (failedAttempts || []).filter(x => { visit(); return x.t1 > a && x.t0 < b; });
@@ -775,7 +779,7 @@ function segNonIvEvents(g, s0, s1, maxP) {
     return e0 <= s1 && e1 >= s0;
   });
 }
-// 还原服务端 wait 桶聚合的紧凑秒偏移 dt（向后兼容旧 n 字段），精确计算落入 [lo, hi] 的 (次数, 最新时刻, 最早时刻)
+// 闭区间返回次数、末时刻与首时刻。旧 dt 数据和备份滚出 30 天窗口后可删逐点分支。
 function waitHitsIn(e, lo, hi) {
   if (Array.isArray(e.dt) && e.dt.length) {
     let n = 0, latest = -Infinity, earliest = Infinity;
@@ -786,8 +790,13 @@ function waitHitsIn(e, lo, hi) {
     }
     return n ? [n, latest, earliest] : null;
   }
-  if (e.t < lo || e.t > hi) return null;
-  return [Number.isFinite(e.n) && e.n > 1 ? e.n : 1, e.t, e.t];
+  const start = Number.isFinite(e.first_t) ? Math.min(e.t, e.first_t) : e.t;
+  const a = Math.max(start, lo), b = Math.min(e.t, hi);
+  if (a > b) return null;
+  const n = Number.isFinite(e.n) && e.n > 1 ? e.n : 1;
+  if (a === start && b === e.t) return [n, b, a];
+  // 压缩后只知道首末命中点，局部窗口按重叠时长估算。
+  return [Math.round((n - 1) * (b - a) / (e.t - start)) + 1, b, a];
 }
 // 车道上相邻两次运行之间超过 10 分钟的空档，找能解释它的事件；委托三层纯数据管线（#1613/#1625）
 function gapWhy(l, a, b, hb, hbCache, opts, dcArg = null) {
