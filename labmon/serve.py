@@ -2751,6 +2751,11 @@ class Handler(BaseHTTPRequestHandler):
         me_sig = (who.name, who.role, self.entry, hashlib.sha256(me_json.encode("utf-8")).hexdigest())
         return me_json, me_sig
 
+    def _send_page(self, packed: _Packed) -> None:
+        bust = self._is_ui_bust()
+        return self._send_packed(packed, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache",
+                                 etag=not bust, extra={"Vary": "Cookie, Accept-Language, X-Labmon-Lang"})
+
     def _is_ui_bust(self) -> bool:
         """前端版本更新强制刷新（#823）：带 _ui 查询参数时强制 200 + no-store，跳过 304 与代理/浏览器缓存。"""
         q = urlsplit(self.path).query
@@ -3594,15 +3599,14 @@ class Handler(BaseHTTPRequestHandler):
         snapshot = C.asset_snapshot()
         self._page_version = snapshot.bundle.ui_version
         shell_sig = C.asset_sig(snapshot)
-        hkey = ("overview", str(state_dir()), str(hosts_file()), who.name, who.role, self.entry)
+        hkey = ("overview", str(state_dir()), str(hosts_file()), who.name, who.role, self.entry, self._lang)
         hver = (packed[2], me_sig, shell_sig)
         hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
         if hpacked is None:
-            html = C.fill_raw(C.render_page_raw("overview.html", _packed_raw(packed).decode("utf-8"), asset_prefix="assets/", snapshot=snapshot), "ME", me_json)
+            html = C.fill_raw(C.render_page_raw("overview.html", _packed_raw(packed).decode("utf-8"), asset_prefix="assets/", snapshot=snapshot, lang=self._lang), "ME", me_json)
             hpacked = _pack_response(html.encode("utf-8"))
             _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
-        bust = self._is_ui_bust()
-        return self._send_packed(hpacked, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache", etag=not bust)
+        return self._send_page(hpacked)
 
     def _get_records_json(self, who: U.Ident, path: str) -> None:
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -3814,15 +3818,14 @@ class Handler(BaseHTTPRequestHandler):
         snapshot = C.asset_snapshot()
         self._page_version = snapshot.bundle.ui_version
         shell_sig = C.asset_sig(snapshot)
-        hkey = ("page", str(proj.out / "snapshot.json"), who.name, who.role, self.entry)
+        hkey = ("page", str(proj.out / "snapshot.json"), who.name, who.role, self.entry, self._lang)
         hver = (packed[2], title, me_sig, shell_sig)
         hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
         if hpacked is None:
-            html = C.fill_raw(C.render_page_raw("page.html", _packed_raw(packed).decode("utf-8"), title=title, asset_prefix="../../assets/", snapshot=snapshot), "ME", me_json)
+            html = C.fill_raw(C.render_page_raw("page.html", _packed_raw(packed).decode("utf-8"), title=title, asset_prefix="../../assets/", snapshot=snapshot, lang=self._lang), "ME", me_json)
             hpacked = _pack_response(html.encode("utf-8"))
             _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
-        bust = self._is_ui_bust()
-        return self._send_packed(hpacked, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache", etag=not bust)
+        return self._send_page(hpacked)
 
     def _project_read(self, pid: str, what: str, who: U.Ident) -> None:
         """GET /api/project/<id>/(status|disk|records)（#52，api.status、api.disk、api.records）：回 {rc, out, err, data}；没登记 404。

@@ -81,33 +81,64 @@ def _scan_svg_non_scaling(html):
 class PageAssetsTest(SmallTest):
     def test_http_and_single_file_bytes(self):
         assets = C.static_assets()
-        self.assertEqual(len(assets), 7)
-        for stem, prefix in (("overview", "assets/"), ("page", "../../assets/")):
+        names = {n.split(".")[0]: n for n in assets}
+        for name, (raw, packed, _) in assets.items():
+            self.assertEqual(gzip.decompress(packed), raw)
+            self.assertRegex(name, rf"^[\w-]+\.{hashlib.sha256(raw).hexdigest()[:12]}\.(js|css)$")
+        expected = set()
+        for stem, prefix, short in (("overview", "assets/", "ov"), ("page", "../../assets/", "pg")):
             tpl = stem + ".html"
             data = {"text": "/*__JS:page.js__*//*__CSS__*/</script>"}
             inline = C.render_page(tpl, data)
-            http = C.render_page(tpl, data, asset_prefix=prefix)
             self.assertIn(r"/*__JS:page.js__*//*__CSS__*/\u003c/script>", inline)
-            self.assertNotIn("<style>", http)
             self.assertNotIn("<script src=", inline)
+            self.assertNotIn("window.__LABMON_I18N_ASSETS__ =", inline)
             self.assertNotIn('rel="stylesheet"', inline)
-            for src in (f"i18n-{stem}.js", "common.js", stem + ".css", stem + ".js"):
-                base, ext = src.split(".")
-                name, = [n for n in assets if n.startswith(base + ".") and n.endswith("." + ext)]
-                raw, packed, _ = assets[name]
-                self.assertEqual(gzip.decompress(packed), raw)
-                self.assertEqual(name, f"{base}.{hashlib.sha256(raw).hexdigest()[:12]}.{ext}")
-                self.assertIn(prefix + name, http)
-                self.assertIn(raw.decode(), inline)
-                if ext == "css":
-                    self.assertEqual(raw.decode(), (C.HERE / src).read_text(encoding="utf-8"))
-                    self.assertTrue(deploy.is_page("labmon/" + src))
-                elif src == "page.js":
-                    rels = [r for r in re.findall(r"/\*__JS:([A-Za-z0-9_./-]+\.js)__\*/", (C.HERE / tpl).read_text(encoding="utf-8")) if r != "common.js"]
-                    self.assertEqual(raw.decode(), "\n".join((C.HERE / r).read_text(encoding="utf-8") for r in rels))
-                    for r in rels:
-                        self.assertTrue(deploy.is_page("labmon/" + r))
-            self.assertIn("<style>" + (C.HERE / (stem + ".css")).read_text(encoding="utf-8") + "</style>", inline)
+            rels = C._JS_SLOT.findall((C.HERE / tpl).read_text(encoding="utf-8"))
+            modules = ["common" if r == "common.js" else f"{short}-{Path(r).stem}" for r in rels]
+            for rel in [*rels, stem + ".css"]:
+                self.assertTrue(deploy.is_page("labmon/" + rel))
+            for rel in rels:
+                self.assertIn(C._read_pkg_js(rel), inline)
+            self.assertIn("<style>" + C._page_css(tpl) + "</style>", inline)
+            self.assertIn(C._i18n_script(stem), inline)
+            urls = {lang: prefix + names[f"i18n-{stem}-{lang}"] for lang in ("zh-CN", "en")}
+            for lang, url in urls.items():
+                http = C.render_page(tpl, data, asset_prefix=prefix, lang=lang)
+                self.assertNotIn("<style>", http)
+                self.assertIn(f'href="{prefix}{names[stem]}"', http)
+                self.assertIn(f'window.__LABMON_I18N_ASSETS__ = {json.dumps(urls)};', http)
+                scripts = re.findall(r'<script src="([^"]+)" defer></script>', http)
+                self.assertEqual(scripts, [url, *(prefix + names[m] for m in modules)])
+                expected.update([names[stem], *(s.removeprefix(prefix) for s in scripts)])
+        self.assertEqual(expected, set(assets))
+
+    def test_light_minify(self):
+        literal = r'''` // 保留
+  ${{k: `嵌套 ${/[}/]/.test('/') /* 删除 */}`}.k}
+  /* 保留 */ `'''
+        js = r'''  const a = "a\\"; // 删除
+        if (a) /[/*'"]+\/\//.test(a); /* 删除 */
+        const n = a / 2 / 4; const r = a / /[/]/.test(a);
+        const d = {} / 2 /* 删除 */ / 3;
+        if (a) {} /[//]/.test(a);
+        function f(){ return/* 删除
+        */123 }
+        let/**/b = 1
+
+        ++b
+        ''' + literal
+        result = C._light_minify(js, "js")
+        self.assertNotIn("删除", result)
+        self.assertIn(literal.replace("/* 删除 */", ""), result)
+        self.assertIn(r"""/[/*'"]+\/\//.test(a);""", result)
+        self.assertIn("a / 2 / 4; const r = a / /[/]/.test(a);", result)
+        self.assertIn("const d = {} / 2  / 3;", result)
+        self.assertIn("if (a) {} /[//]/.test(a);", result)
+        self.assertIn("return\n123", result)
+        self.assertIn("let b = 1\n++b", result)
+        css = '  /* 删除 */\n  a { content: "/* 保留 */";  \n\n    color: red; }  '
+        self.assertEqual(C._light_minify(css, "css"), 'a { content: "/* 保留 */";\ncolor: red; }')
 
     def test_i18n_split_budgets_and_domain_isolation(self):
         """#1710：独立词典与按页拆域体积预算、域隔离及离线单文件自包含。"""
@@ -116,19 +147,21 @@ class PageAssetsTest(SmallTest):
         assets = C.static_assets()
         by_stem = {k.split(".", 1)[0]: assets[k] for k in assets}
         common_raw, common_gz, _ = by_stem["common"]
-        i18n_ov_raw, i18n_ov_gz, _ = by_stem["i18n-overview"]
-        i18n_pg_raw, i18n_pg_gz, _ = by_stem["i18n-page"]
         self.assertLess(len(common_gz), 200_000, f"common.js gzip 过大：{len(common_gz)} B")
         self.assertNotIn(b"/*__PY:locales__*/", common_raw)
-        self.assertLess(len(i18n_pg_gz), len(i18n_ov_gz))
 
         def _extract_dict(raw_bytes: bytes) -> dict:
             txt = raw_bytes.decode("utf-8")
             marker = "})("
             return json.loads(txt[txt.index(marker) + len(marker) : txt.rindex(");")])
 
-        ov_dict, pg_dict = _extract_dict(i18n_ov_raw), _extract_dict(i18n_pg_raw)
         for lang in i18n.SUPPORTED_LANGS:
+            ov_raw, ov_gz, _ = by_stem[f"i18n-overview-{lang}"]
+            pg_raw, pg_gz, _ = by_stem[f"i18n-page-{lang}"]
+            self.assertLess(len(pg_gz), len(ov_gz))
+            ov_dict, pg_dict = _extract_dict(ov_raw), _extract_dict(pg_raw)
+            self.assertEqual(set(ov_dict), {lang})
+            self.assertEqual(set(pg_dict), {lang})
             self.assertEqual(set(ov_dict[lang]), set(i18n.FRONTEND_NAMESPACES))
             self.assertEqual(set(pg_dict[lang]), {"common", "member"})
             for excluded in ("auth", "admin", "colab", "disk", "onboard", "help"):
@@ -150,8 +183,8 @@ class PageAssetsTest(SmallTest):
         self.assertIn("registerI18n", login_html)
 
         pg_inline = C.render_page("page.html", {})
-        self.assertIn(i18n_pg_raw.decode("utf-8"), pg_inline)
-        self.assertIn(common_raw.decode("utf-8"), pg_inline)
+        self.assertIn(C._i18n_script("page"), pg_inline)
+        self.assertIn(C._read_pkg_js("common.js"), pg_inline)
         self.assertNotIn('"admin":{', pg_inline)
         self.assertNotIn('"colab":{', pg_inline)
         self.assertNotIn('"help":{', pg_inline)
@@ -270,7 +303,94 @@ class PageAssetsTest(SmallTest):
             self.assertIsNone(re.search(r"@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{", txt), f"{rel} 存在裸 :root 媒体查询")
 
 
+class ScriptAssetsTest(LargeTest):
+    REQUIRES = frozenset({"node"})
+
+    def test_deferred_scripts_and_language_switch(self):
+        """逐文件编译真实产物，在同一页上下文按模板顺序独立执行。"""
+        from tests.pages import snapshots
+
+        fixtures.isolated(self, primary=True)
+        scripts = {name: raw.decode() for name, (raw, _, _) in C.static_assets().items() if name.endswith(".js")}
+        pages = []
+        for stem, data in (("overview", snapshots.overview()), ("page", snapshots.project())):
+            for lang in ("zh-CN", "en"):
+                html = C.render_page(stem + ".html", {}, asset_prefix="assets/", lang=lang)
+                init, = re.findall(r"<script>(.*?)</script>", html, re.S)
+                pages.append([init, data, lang, re.findall(r'<script src="assets/([^"]+)" defer>', html)])
+        code = """
+        const {mkCtx} = require("./tests/pages/dom.js");
+        const assert = require("node:assert/strict"), vm = require("node:vm");
+        const {scripts, pages} = JSON.parse(require("fs").readFileSync(0, "utf8"));
+        const compiled = new Map(Object.entries(scripts).map(([filename, src]) => [filename, new vm.Script(src, {filename})]));
+        for (const [init, data, lang, names] of pages) {
+          const ctx = mkCtx(init, data);
+          ctx.navigator.language = lang;
+          for (const name of names) compiled.get(name).runInContext(ctx);
+          assert.deepEqual(Object.keys(ctx.__LABMON_I18N__), [lang]);
+          const loads = [], other = lang === "en" ? "zh-CN" : "en";
+          ctx.document.head = {appendChild: el => loads.push(el)};
+          if (names[0].includes("overview")) {
+            const pool = {owner: "amy", is_owner: true};
+            for (const label of ["amy 的 Colab 池", "amy’s Colab pool"]) {
+              assert.equal(ctx.colabPoolIsUsable({...pool, label}), false, lang + ": " + label);
+            }
+            assert.equal(ctx.colabPoolIsUsable({...pool, label: "amy GPU"}), true);
+            if (lang === "en") {
+              assert.equal(ctx.diskNodeLabel(".tmp 临时"), ctx.t("disk.tmp_temp_name"));
+              assert.equal(ctx.fleetOpLabelByName("续租"), ctx.t("common.fop_renew"));
+            }
+          }
+          assert.equal(loads.length, 0);
+          ctx.setLangPref(other);
+          ctx.setLangPref(other);
+          assert.equal(ctx.langResolved(), lang);
+          assert.equal(loads.length, 1);
+          assert.equal(loads[0].src, ctx.__LABMON_I18N_ASSETS__[other]);
+          const cancel = names[0].includes("overview");
+          if (cancel) ctx.setLangPref(lang);
+          compiled.get(loads[0].src.split("/").pop()).runInContext(ctx);
+          loads[0].onload();
+          if (cancel) {
+            assert.equal(ctx.langResolved(), lang);
+            ctx.setLangPref(other);
+          }
+          assert.equal(ctx.langResolved(), other);
+          assert.ok(ctx.__LABMON_I18N__[other].common.language);
+          assert.equal(ctx.t("common.language"), ctx.__LABMON_I18N__[other].common.language);
+          ctx.setLangPref(lang);
+          assert.equal(ctx.langResolved(), lang);
+          assert.equal(loads.length, 1);
+        }
+        """
+        result = subprocess.run(["node", "-e", code], input=json.dumps(dict(scripts=scripts, pages=pages), ensure_ascii=False),
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr[-1800:])
+
+
 class PageVersionTest(MediumTest):
+    def test_language_cache_and_etags(self):
+        root = fixtures.isolated(self, primary=True, reset_overview=True)
+        proj = serve.Project(fixtures.register(fixtures.write_config(root, root / "demo", root / "out")))
+        board = SimpleNamespace(projects={proj.id: proj}, shutdown_ev=Event(),
+                                min_client_commit=None, ephemeral_urls=[], secure=False)
+        token = fixtures.make_token()
+        state.save_json(state.state_dir() / "snapshot.json", {"projects": [], "hosts": []})
+        state.save_json(proj.out / "snapshot.json", C.build(proj.cfg, {"here": ({}, None)}, proj.out, glob_snap={}))
+        for path, stem in (("/", "overview"), (f"/p/{proj.id}/", "page")):
+            tag = ""
+            for lang in ("zh-CN", "en", "zh-CN"):
+                headers = {"X-Labmon-Lang": lang, "If-None-Match": tag, "Accept-Encoding": "gzip"}
+                st, hd, body = fixtures.memory_request(path, token, board=board, headers=headers)
+                self.assertEqual(st, 200)
+                self.assertNotEqual(tag, hd["etag"])
+                tag = hd["etag"]
+                self.assertLessEqual({"Cookie", "Accept-Language", "X-Labmon-Lang", "Accept-Encoding"}, {v.strip() for v in hd["vary"].split(",")})
+                self.assertIn(f"assets/i18n-{stem}-{lang}.", gzip.decompress(body).decode().split("</head>")[0])
+                headers["If-None-Match"] = tag
+                st, cached, body = fixtures.memory_request(path, token, board=board, headers=headers)
+                self.assertEqual((st, body, cached["vary"]), (304, b"", hd["vary"]))
+
     def test_hot_window_skips_source_stats_and_refreshes_304(self):
         root = fixtures.isolated(self, primary=True)
         tok = fixtures.make_token()
@@ -332,9 +452,9 @@ class PageVersionTest(MediumTest):
         for snap, changed in ((old, False), (new, True)):
             bundle = snap.bundle
             name, = [n for n in bundle.assets if n.startswith("page.") and n.endswith(".css")]
-            self.assertIn(name, bundle.shells["page.html"])
-            self.assertIn(bundle.ui_version, bundle.shells["page.html"])
-            self.assertEqual("/* 新版 */".encode() in bundle.assets[name][0], changed)
+            self.assertIn(name, bundle.shells["page.html", "zh-CN"])
+            self.assertIn(bundle.ui_version, bundle.shells["page.html", "zh-CN"])
+            self.assertEqual(bundle.assets[name][0] == b"", changed)
             self.assertEqual("/* 新版 */" in bundle.inline["page.html"], changed)
 
     def test_changed_sources_refresh_both_caches_and_header(self):
@@ -347,10 +467,10 @@ class PageVersionTest(MediumTest):
                 tpl = stem + ".html"
                 before = C.ui_version()
                 old = set(C.static_assets())
-                marker = f"/* 测试 {src} */"
+                marker = "void 1796;" if ext == "js" else ".sample{color:teal}"
                 self.assertNotIn(marker, C.render_page(tpl, {}))
                 with (root / src).open("a", encoding="utf-8") as f:
-                    f.write(marker)
+                    f.write("\n" + marker)
                 code, headers, _ = fixtures.memory_get("/api/me", tok)
                 self.assertEqual(code, 200)
                 version = headers["x-labmon-ui-version"]
@@ -358,7 +478,8 @@ class PageVersionTest(MediumTest):
                 self.assertIn(f'name="labmon-ui-version" content="{version}"', C.render_page(tpl, {}, asset_prefix="assets/"))
                 self.assertIn(marker, C.render_page(tpl, {}))
                 new, = set(C.static_assets()) - old
-                self.assertRegex(new, rf"^{stem}\.[0-9a-f]{{12}}\.{ext}$")
+                base = "pg-core" if ext == "js" else stem
+                self.assertRegex(new, rf"^{base}\.[0-9a-f]{{12}}\.{ext}$")
                 code, headers, raw = fixtures.memory_get("/assets/" + new, tok)
                 self.assertEqual(code, 200)
                 self.assertEqual(headers["X-Labmon-UI-Version"], version)

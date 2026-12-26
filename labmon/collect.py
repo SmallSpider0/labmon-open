@@ -5179,7 +5179,7 @@ _AssetSig = tuple[tuple[int, int, int] | None, ...]
 
 class _AssetBundle(NamedTuple):
     assets: Mapping[str, tuple[bytes, bytes, str]]
-    shells: Mapping[str, str]
+    shells: Mapping[tuple[str, str], str]
     ui_version: str
     inline: Mapping[str, str]
 
@@ -5218,10 +5218,15 @@ def _read_pkg_js(rel: str) -> str:
     return _PY_SLOT.sub(lambda m: _script_json(consts[m.group(1)]), p.read_text(encoding="utf-8"))
 
 
-def _i18n_script(scope: str) -> str:
-    """生成独立双语词典脚本（按页分域，先于或后于 common.js 执行均可自动合并进唯一 I18N 表）。"""
-    payload = _script_json(json.dumps(i18n.frontend_bundle(HERE / "locales", scope=scope), ensure_ascii=False, separators=(",", ":")))
-    return (
+def _i18n_script(scope: str, language: str | None = None) -> str:
+    """生成单语或双语词典脚本（按页分域，先于或后于 common.js 执行均可自动合并进唯一 I18N 表）。"""
+    def encode(bundle: dict) -> str:
+        return _script_json(json.dumps(bundle, ensure_ascii=False, separators=(",", ":")))
+
+    root = HERE / "locales"
+    payload = encode(i18n.frontend_bundle(root, scope=scope, language=language))
+    canon = f"window.__LABMON_I18N_CANON__={encode(i18n.canonical_bundle(root, scope, language))};" if language else ""
+    return canon + (
         "(function(d){var w=window;if(typeof w.registerI18n==='function'){w.registerI18n(d);}"
         "else{var g=w.__LABMON_I18N__||(w.__LABMON_I18N__={});"
         "for(var l in d){var b=g[l]||(g[l]={});for(var n in d[l])b[n]=d[l][n];}}})"
@@ -5237,11 +5242,10 @@ def _login_common_js(common_src: str) -> str:
     return "\n".join(parts)
 
 
-def _inline_js(html: str, read_js: Callable[[str], str] = _read_pkg_js,
-               read_i18n: Callable[[str], str] = _i18n_script) -> str:
+def _inline_js(html: str, read_js: Callable[[str], str] = _read_pkg_js) -> str:
     """把模板里的 /*__JS:...__*/、/*__I18N:...__*/ 与登录极简底座替换成对应脚本原文（单文件渲染，file:// 打开也可用）。"""
     out = _JS_SLOT.sub(lambda m: read_js(m.group(1)), html)
-    out = _I18N_SLOT.sub(lambda m: read_i18n(m.group(1)), out)
+    out = _I18N_SLOT.sub(lambda m: _i18n_script(m.group(1)), out)
     if _LOGIN_COMMON_SLOT in out:
         out = out.replace(_LOGIN_COMMON_SLOT, _login_common_js(read_js("common.js")))
     return out
@@ -5280,40 +5284,119 @@ def _compute_ui_version(sources: list[Path] | None = None) -> str:
         h.update(p.read_bytes())
         h.update(b"\0")
     h.update(json.dumps(_py_consts(), sort_keys=True).encode("utf-8"))     # 注入页面的后端常量变了也算前端变了
-    h.update(json.dumps({"scopes": i18n.PAGE_I18N_SCOPES, "login_common": i18n.LOGIN_COMMON_KEYS}, sort_keys=True).encode("utf-8"))
+    h.update(json.dumps({"scopes": i18n.PAGE_I18N_SCOPES, "login_common": i18n.LOGIN_COMMON_KEYS, "canonical": i18n.CANONICAL_KEYS}, sort_keys=True).encode("utf-8"))
     return h.hexdigest()[:12]
+
+
+# 只在普通代码状态整理空白。字符串、正则、模板文本和 CSS 转义均原样复制。
+_LINE_END = re.compile(r"[\r\n\u2028\u2029]")
+_QUOTED = r"'(?:[^'\\]++|\\.)*'" + '|' + r'"(?:[^"\\]++|\\.)*"'
+_JS_TOKEN = re.compile(_QUOTED + r"|//[^\r\n\u2028\u2029]*|/\*.*?\*/|\s+|[\w$]+|\+\+|--|=>|\?\.|.", re.S)
+_JS_REGEX = re.compile(r"/(?:[^/\\[\r\n\u2028\u2029]++|\\.|\[(?:[^\]\\\r\n\u2028\u2029]++|\\.)*\])+/[dgimsuvy]*")
+_TEMPLATE_PART = re.compile(r"(?:[^$`\\]++|\$(?!\{)|\\.)*(?:`|\$\{)", re.S)
+_CSS_TOKEN = re.compile(_QUOTED + r"|url\((?:[^()'\"\\]++|\\.)*\)|\\.|/\*.*?\*/|[ \t\r\n\f]+|[^/'\"\\u \t\r\n\f]+|.", re.I | re.S)
+_JS_PREFIX = frozenset("return throw case delete void typeof new in instanceof yield await else do of default".split())
+_JS_OPERATORS = frozenset("[ = => , ; : ? ! ~ + - * / % & | ^ < >".split())
+_JS_CONTROL = frozenset("if while for with switch catch".split())
+
+
+def _light_minify(source: str, ext: str) -> str:
+    """HTTP 资产轻压缩。注释不能粘连词元，含换行的 JS 注释也参与自动分号插入。"""
+    js = ext == "js"
+    match = (_JS_TOKEN if js else _CSS_TOKEN).match
+    out: list[str] = []
+    pending = prev = ""
+    controls: list[bool] = []
+    blocks: list[bool] = []
+    templates: list[int] = []  # 每层模板插值开始时的大括号深度
+    expression = True
+    pos = 0
+    while pos < len(source):
+        m = match(source, pos)
+        assert m
+        token = m[0]
+        start, pos = pos, m.end()
+        if token in ("'", '"'):
+            return source
+        if token.startswith("/*") or (js and token.startswith("//")):
+            if js:
+                if _LINE_END.search(token):
+                    pending = "\n"
+                elif not pending:
+                    pending = " "
+            elif (not pending and out and out[-1][-1] not in "{}:;,(" and pos < len(source)
+                  and source[pos] not in " \t\r\n\f{}:;,)"):
+                # CSS 注释分隔词元但不产生后代选择器，紧邻两侧时保留空边界。
+                pending = "/**/"
+            continue
+        if token[0] in " \t\r\n\f" or (js and token.isspace()):
+            if _LINE_END.search(token) or pending == "\n":
+                pending = "\n"
+            else:
+                pending += token
+            continue
+        if pending and out:
+            out.append(pending)
+        pending = ""
+        if js:
+            if token == "`" or (token == "}" and templates and templates[-1] == len(blocks)):
+                if token == "}":
+                    templates.pop()
+                part = _TEMPLATE_PART.match(source, pos)
+                if not part:
+                    return source
+                pos = part.end()
+                token = source[start:pos]
+                expression = token.endswith("${")
+                if expression:
+                    templates.append(len(blocks))
+            elif token == "/" and expression:
+                literal = _JS_REGEX.match(source, start)
+                if literal:
+                    token, pos = literal[0], literal.end()
+                expression = literal is None
+            elif token == "(":
+                controls.append(prev in _JS_CONTROL)
+                expression = True
+            elif token == ")":
+                expression = bool(controls and controls.pop())
+            elif token == "{":
+                # 语句块结束可接正则，对象字面量结束则可接除法。
+                blocks.append(prev in ("", ")", "else", "do", "try", "finally", ";", "{", "}"))
+                expression = True
+            elif token == "}":
+                expression = bool(blocks and blocks.pop())
+            elif token not in ("++", "--"):
+                expression = (token in _JS_PREFIX and prev not in (".", "?.")) or token in _JS_OPERATORS
+            prev = token
+        out.append(token)
+    return "".join(out)
 
 
 def _build_static_assets() -> _AssetBundle:
     """HTTP 壳、带内容哈希的预压缩资源（含独立按页分域 i18n 词典）与离线模板共用同一批脚本和样式。"""
     read_js = functools.cache(_read_pkg_js)
-    read_i18n = functools.cache(_i18n_script)
     inline: dict[str, str] = {}
     assets: dict[str, tuple[bytes, bytes, str]] = {}
     ui_ver = _compute_ui_version()
 
-    def put(stem: str, ext: str, text: str, ctype: str) -> str:
-        raw = text.encode("utf-8")
+    def put(stem: str, ext: str, text: str) -> str:
+        raw = _light_minify(text, ext).encode("utf-8")
         h = hashlib.sha256(raw).hexdigest()[:12]
         name = f"{stem}.{h}.{ext}"
-        if name not in assets:
-            gz = gzip.compress(raw, compresslevel=6)
-            assets[name] = (raw, gz, ctype)
+        mime = "application/javascript" if ext == "js" else "text/css"
+        assets[name] = (raw, gzip.compress(raw, compresslevel=9, mtime=0), mime + "; charset=utf-8")
         return name
 
-    def make_shell(raw_html: str, css_name: str, i18n_name: str, js_name: str, head_js: str) -> str:
-        head_tags = (
-            f'<meta name="labmon-ui-version" content="{ui_ver}">\n'
-            f'<link rel="stylesheet" href="{_ASSET_PREFIX_SLOT}{css_name}">\n'
-            f'<script src="{_ASSET_PREFIX_SLOT}{i18n_name}" defer></script>\n'
-            f'<script src="{_ASSET_PREFIX_SLOT}{common_name}" defer></script>\n'
-            f'<script src="{_ASSET_PREFIX_SLOT}{js_name}" defer></script>'
-        )
-        shell = raw_html.replace(_STYLE_SLOT, head_tags, 1)
+    def make_shell(raw_html: str, css: str, scripts: list[str], head_js: str) -> str:
+        tags = [f'<meta name="labmon-ui-version" content="{ui_ver}">',
+                f'<link rel="stylesheet" href="{_ASSET_PREFIX_SLOT}{css}">']
+        tags.extend(f'<script src="{_ASSET_PREFIX_SLOT}{name}" defer></script>' for name in scripts)
+        shell = raw_html.replace(_STYLE_SLOT, "\n".join(tags), 1)
         return _SCRIPT_RE.sub(lambda _: _data_init_scripts(head_js), shell, count=1)
 
-    common_name = put("common", "js", read_js("common.js"), "application/javascript; charset=utf-8")
-    shells: dict[str, str] = {}
+    common_name = put("common", "js", read_js("common.js"))
+    shells: dict[tuple[str, str], str] = {}
 
     for tpl in _PAGE_TEMPLATES:
         stem = Path(tpl).stem
@@ -5322,17 +5405,21 @@ def _build_static_assets() -> _AssetBundle:
         if not script or _STYLE_SLOT not in raw:
             raise ValueError(f"{tpl} 缺少页面脚本或样式占位符")
         body = script.group(1)
-        parts = [read_js(rel) for rel in _JS_SLOT.findall(body) if rel != "common.js"]
+        prefix = "ov" if stem == "overview" else "pg"
+        scripts = [common_name if rel == "common.js" else put(f"{prefix}-{Path(rel).stem}", "js", read_js(rel))
+                   for rel in _JS_SLOT.findall(body)]
         style = _page_css(tpl)
-        inline[tpl] = _inline_js(raw, read_js, read_i18n).replace(_STYLE_SLOT, f"<style>{style}</style>", 1)
-        css = put(stem, "css", style, "text/css; charset=utf-8")
-        i18n_name = put(f"i18n-{stem}", "js", read_i18n(stem), "application/javascript; charset=utf-8")
-        js = put(stem, "js", "\n".join(parts), "application/javascript; charset=utf-8")
+        inline[tpl] = _inline_js(raw, read_js).replace(_STYLE_SLOT, f"<style>{style}</style>", 1)
+        css = put(stem, "css", style)
+        dictionaries = {lang: put(f"i18n-{stem}-{lang}", "js", _i18n_script(stem, lang)) for lang in i18n.SUPPORTED_LANGS}
+        urls = {lang: _ASSET_PREFIX_SLOT + name for lang, name in dictionaries.items()}
         head_js = _I18N_SLOT.sub("", _JS_SLOT.sub("", body)).strip()
-        shells[tpl] = make_shell(raw, css, i18n_name, js, head_js)
+        head_js += f"\nwindow.__LABMON_I18N_ASSETS__ = {json.dumps(urls)};"
+        for lang, name in dictionaries.items():
+            shells[tpl, lang] = make_shell(raw, css, [name, *scripts], head_js)
 
     # 登录前无法访问 /assets/，登录页始终内联极简运行时与 login 词典。
-    inline["login.html"] = _inline_js((HERE / "login.html").read_text(encoding="utf-8"), read_js, read_i18n)
+    inline["login.html"] = _inline_js((HERE / "login.html").read_text(encoding="utf-8"), read_js)
     return _AssetBundle(MappingProxyType(assets), MappingProxyType(shells), ui_ver, MappingProxyType(inline))
 
 
@@ -5444,10 +5531,10 @@ def _inline_template(tpl: str) -> str:
     return _asset_bundle().inline[tpl]
 
 
-def _page_shell(tpl: str, asset_prefix: str | None, snapshot: AssetSnapshot | None) -> str:
+def _page_shell(tpl: str, asset_prefix: str | None, snapshot: AssetSnapshot | None, lang: str) -> str:
     if asset_prefix is not None and tpl in _PAGE_TEMPLATES:
         shells = (snapshot or asset_snapshot()).bundle.shells
-        return shells[tpl].replace(_ASSET_PREFIX_SLOT, asset_prefix)
+        return shells[tpl, lang].replace(_ASSET_PREFIX_SLOT, asset_prefix)
     return _inline_template(tpl)
 
 
@@ -5469,9 +5556,9 @@ def fill(html: str, slot: str, data: Any, *, compact: bool = False) -> str:
 
 
 def render_page_raw(tpl: str, raw_json: str, title: str | None = None, asset_prefix: str | None = None, *,
-                    snapshot: AssetSnapshot | None = None) -> str:
+                    snapshot: AssetSnapshot | None = None, lang: str = "zh-CN") -> str:
     """用已序列化的 JSON 字符串填充页面模板（跳过 json.dumps），供 HTTP 首屏 HTML 缓存复用响应字节（#524）。"""
-    html = fill_raw(_page_shell(tpl, asset_prefix, snapshot), "DATA", raw_json)
+    html = fill_raw(_page_shell(tpl, asset_prefix, snapshot, lang), "DATA", raw_json)
     if title:
         html = html.replace("<title>labmon</title>", f"<title>{_esc(title)}</title>", 1)
     return html
@@ -5560,16 +5647,16 @@ def _normalize_overview_waiting(data: dict) -> dict:
     return out
 
 
-def render_page(tpl: str, data: dict, title: str | None = None, asset_prefix: str | None = None) -> str:
+def render_page(tpl: str, data: dict, title: str | None = None, asset_prefix: str | None = None, *, lang: str = "zh-CN") -> str:
     """把模板（page.html / overview.html / login.html）渲染成静态页：
     - asset_prefix 为 None（默认，file:// 离线导出与预览）：单文件内联所有脚本与样式；
-    - asset_prefix 非空（HTTP 服务模式，如 'assets/' 或 '../../assets/'，#460、#519）：拆出带内容哈希的静态 JS/CSS，仅内联紧凑 JSON DATA 与 ME。"""
+    - asset_prefix 非空（HTTP 服务模式，如 'assets/' 或 '../../assets/'，#460、#519）：拆出带内容哈希的静态 JS/CSS，内联紧凑 JSON DATA、ME 和词典地址表。"""
     if tpl == "overview.html" and isinstance(data, dict):
         data = _normalize_overview_waiting(data)
         if asset_prefix is None:
             data = DK.attach_offline_storage(data, now=data.get("generated"))
     dump = json.dumps(data, ensure_ascii=False, separators=(",", ":")) if asset_prefix is not None else json.dumps(data, ensure_ascii=False)
-    return render_page_raw(tpl, dump, title=title, asset_prefix=asset_prefix)
+    return render_page_raw(tpl, dump, title=title, asset_prefix=asset_prefix, lang=lang)
 
 
 def write_page(tpl: str, data: dict, f: Path, title: str | None = None) -> Path:

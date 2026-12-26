@@ -121,11 +121,11 @@ class PagesTest(LargeTest):
         """#460：HTTP 模式按相对前缀拆出带哈希静态 JS/CSS 且数据里的占位符不被误替换；file:// 默认模式保持单文件内联。"""
         assets = C.static_assets()
         common_js = next(k for k in assets if k.startswith("common.") and k.endswith(".js"))
-        ov_i18n = next(k for k in assets if k.startswith("i18n-overview.") and k.endswith(".js"))
-        pg_i18n = next(k for k in assets if k.startswith("i18n-page.") and k.endswith(".js"))
-        ov_js = next(k for k in assets if k.startswith("overview.") and k.endswith(".js"))
+        ov_i18n = next(k for k in assets if k.startswith("i18n-overview-zh-CN.") and k.endswith(".js"))
+        pg_i18n = next(k for k in assets if k.startswith("i18n-page-zh-CN.") and k.endswith(".js"))
+        ov_js = next(k for k in assets if k.startswith("ov-core.") and k.endswith(".js"))
         ov_css = next(k for k in assets if k.startswith("overview.") and k.endswith(".css"))
-        pg_js = next(k for k in assets if k.startswith("page.") and k.endswith(".js"))
+        pg_js = next(k for k in assets if k.startswith("pg-core.") and k.endswith(".js"))
         pg_css = next(k for k in assets if k.startswith("page.") and k.endswith(".css"))
         sentinel = "__LABMON_ASSET_PREFIX__keep"
         ov_ext = C.render_page("overview.html", {**S.overview(), "sentinel": sentinel}, asset_prefix="assets/")
