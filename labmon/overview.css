@@ -1052,6 +1052,7 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .rec-chip { flex: 0 0 auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .rec-meta-item { color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .rec-bar-links { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rec-unfreeze-btn { white-space: nowrap; }
 .rec-lnk { font-size: 12px; white-space: nowrap; }
 .rec-desc { color: var(--fg); line-height: 1.4; overflow-wrap: anywhere; }
 .rec-t1-hd { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }

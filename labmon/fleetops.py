@@ -2334,7 +2334,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
         F.state_dir().mkdir(parents=True, exist_ok=True)
         save_json(F.state_file("platform.json"), res)
         for sid in stopped:
-            _reset_recover_gate(sid, clear_fault=True, notify_wake=False)
+            _reset_recover_gate(sid, clear_fault=True, notify_wake=False, cfg=cfg)
         for sid, m in rec["changes"]:
             F._event("boot", sid, m, t)
         summary = "仅核对首页（统计可能不全）" if res["partial"] else "都对得上"
@@ -4651,7 +4651,7 @@ def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password: Calla
             raise TransientBusyError(i18n.notice("recover_offline"))
         r.cli = cli
         r.mark("ok")
-        _check_recover_owner(now_fn())
+        _check_recover_owner(now_fn(), cfg=cfg)
         usage: dict = {}
         backoff = False
         for idx, a in enumerate(attempts, 1):
@@ -4952,6 +4952,8 @@ def _mark_off(hosts: dict, old: dict, oj: dict | None, t1: float, *, drop: bool 
         if drop:
             _forget_id(sid)
         else:
+            if old.get("mine"):
+                _forget_recover_slot(sid, keep_unresolved=True)
             _clear_host_probe_cache(sid)
     F._event("fleet_off", sid, f"{old['holder']}（{sid}）关机：" + (f"{_created(oj)} 创建的作业已停" if oj else "平台上已没有它的作业")
              + ("，自用主机已标成归还" if old.get("mine") else "，已从清单删掉登记" if drop else ""), t1, old["holder"])
@@ -4970,26 +4972,34 @@ def _drop(hosts: dict, s: dict, rec: dict, oj: dict | None = None) -> None:
 
 
 def _forget_id(sid: str) -> None:
-    """这台已归还或从清单删掉了（关机删登记、换人换节点换了 id）：本机按它的 id 记的平台操作状态一并去掉——自动续租与自动拉起的豁免、熔断、提醒与冷却，
+    """这台已归还或从清单删掉了（关机删登记、换人换节点换了 id）：本机按它的 id 记的平台操作状态一并去掉——自动续租与自动拉起的豁免、提醒与冷却（仅跨池未决提交转入 detached），
     预备续租的进度（renew.json），上次平台核对里这台的 stopped 与提示（_clear_stopped，#640）。之后同一个 id 开回来（可能是别人、新作业）从头算，不沿用上一台的「本期不续」「不自动拉起」「预备续租」（#632）。
     使用记录（hours、series）、事件与审计不动；共享盘上这台目录下的临时指令与队列在开回来时清（run_swap 按 conn["reused"]）。"""
-    def forget(d: dict) -> None:
-        # 源机生命周期结束，目标池提交仍独立占卡和端口，不能跟随旧登记删除或绑定到复用的 ID。
-        tr = (d.get("tried") or {}).get(sid)
-        if tr and _pending_fallback(tr):
-            _normalize_fallback(tr)
-            d.setdefault("detached", {})[tr.get("attempt_id") or sid] = tr
-        for key, records in d.items():
-            if key != "detached" and isinstance(records, dict):
-                records.pop(sid, None)
-
     if F.state_file("auto_renew.json").exists():
         F.edit_state("auto_renew.json", lambda d: [v.pop(sid, None) for v in d.values() if isinstance(v, dict)])
-    if F.state_file("auto_recover.json").exists():
-        F.edit_state("auto_recover.json", forget, strict=True)
+    _forget_recover_slot(sid, keep_unresolved=False)
     R.forget(sid)
     _clear_stopped(sid)
     _clear_host_probe_cache(sid)
+
+
+def _forget_recover_slot(sid: str, *, keep_unresolved: bool) -> None:
+    """跨池未决提交转入 detached。仅在接管或复用槽位时保留其余未决提交的熔断。"""
+    def forget(d: dict) -> None:
+        # 源机生命周期结束，目标池提交仍独立占卡和端口，不能跟随旧登记删除或绑定到复用的 ID。
+        tried = d.get("tried") or {}
+        tr = tried.get(sid)
+        if tr and _pending_fallback(tr):
+            _normalize_fallback(tr)
+            d.setdefault("detached", {})[tr.get("attempt_id") or sid] = tried.pop(sid)
+        elif not keep_unresolved or not _is_unresolved_submit(tr):
+            tried.pop(sid, None)
+        for key, records in d.items():
+            if key not in ("detached", "tried") and isinstance(records, dict):
+                records.pop(sid, None)
+
+    if F.state_file("auto_recover.json").exists():
+        F.edit_state("auto_recover.json", forget, strict=True)
 
 
 def _mark_dropped(b: dict, s: dict, rec: dict, oj: dict | None = None, *, pending: bool) -> None:
@@ -5113,6 +5123,8 @@ def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[d
     previous = F.edit_state("boot.json", upd)
     if on_adopted is not None:
         on_adopted(nsid)
+    if reused or previous != P.job_id(nj):
+        _forget_recover_slot(nsid, keep_unresolved=True)
     if kind == "open":
         FG.refresh_source_job_id(dict(new, mine=to_me), P.job_id(nj), old_jid=previous, now=t1)
     if not to_me:
@@ -6349,14 +6361,18 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
     return end, True, summary, False, None
 
 
+def _registered_slots(cfg: dict, boots: dict) -> list[dict]:
+    """当前在用且没有待删标记的组内与自用槽位。"""
+    return [s for s in FB.slots(cfg) if not drop_pending(boots.get(s["id"]))]
+
+
 def _active_slots(cfg: dict, hosts: list[dict] | None = None) -> tuple[list[dict], dict[str, dict], dict[str, dict]]:
     """全部受管 SCM 主机（自用 + 组内；关了机的已从清单删掉，#632；还没删成的 drop_pending 也不算，自动续租、自动拉起都不碰它）、
     按 id 索引的快照 hosts 与组内探测 state。"""
     hosts_list = hosts if hosts is not None else (snapshot().get("hosts") or [])
     hosts_by_id = {e["id"]: e for e in hosts_list if e.get("id")}
     fleet_sts = F._load_state()
-    b = boot()
-    return [s for s in FB.slots(cfg) if not drop_pending(b.get(s["id"]))], hosts_by_id, fleet_sts
+    return _registered_slots(cfg, boot()), hosts_by_id, fleet_sts
 
 
 def auto_renew_state() -> dict:
@@ -7132,20 +7148,29 @@ def _recover_risks(d: dict) -> set[str]:
     return pending.union(d.get("platform_fault") or {}, d.get("retry") or {})
 
 
-def _check_recover_owner(now: float, notify_fn: _Notify | None = None) -> None:
+def _check_recover_owner(now: float, notify_fn: _Notify | None = None, *, cfg: dict | None = None) -> None:
     """按租约身份冻结受影响的登记。独立保存暂停原因，不覆盖旧的提交证据。"""
     owner = LS.ident()
     ar = auto_recover_state()
-    if ar["lease_owner"] == owner:
+    if ar["lease_owner"] == owner and not ar["paused"]:
+        return
+    cfg = cfg if cfg is not None else F.conf()
+    # 清单不可用时不能把在用槽位当成已归还，也不能提前认领旧风险。
+    if cfg is None and (ar["paused"] or _recover_risks(ar)):
+        return
+    active = {s["id"] for s in _registered_slots(cfg or {}, boot())}
+    if ar["lease_owner"] == owner and ar["paused"].keys() <= active:
         return
 
     def check(d: dict) -> int:
+        paused = d.setdefault("paused", {})
+        for sid in paused.keys() - active:
+            del paused[sid]
         if d.get("lease_owner") == owner:
             return 0
         # 旧冷备没有租约身份，按切主处理。空白初始化没有待冻结的登记。
-        risks = _recover_risks(d)
+        risks = _recover_risks(d) & active
         d["lease_owner"] = owner
-        paused = d.setdefault("paused", {})
         for sid in risks:
             paused[sid] = {"phase": "paused", "reason": "lease_changed", "t": round(now)}
         return len(risks)
@@ -7203,7 +7228,7 @@ def set_recover_policy(cfg: dict, body: dict, account: str) -> dict:
         rec = {**FG.source_identity(s), "enabled": enabled, "wait_s": wait, "force_ack": force,
                "fallback_targets": targets, "account": account}
         LS.need(i18n.notice("recover_policy"))
-        _check_recover_owner(board_now())
+        _check_recover_owner(board_now(), cfg=cfg)
 
         def save(d: dict) -> None:
             d.setdefault("policies", {})[sid] = rec
@@ -7219,20 +7244,23 @@ def set_recover_policy(cfg: dict, body: dict, account: str) -> dict:
 
 def recover_view(cfg: dict | None = None, *, t: float | None = None) -> dict:
     """管理员策略及进度。回迁任务直接引用抢卡队列，不复制队列状态。"""
+    cfg = cfg if cfg is not None else F.conf()
     now = board_now() if t is None else t
     ar = auto_recover_state()
     boots = boot()
-    policies = {s["id"]: _recover_policy(s, ar, boots) for s in FB.slots(cfg) if s.get("pool")} if cfg else {}
+    policies = {s["id"]: _recover_policy(s, ar, boots) for s in _registered_slots(cfg, boots) if s.get("pool")} if cfg else {}
     progress = {}
     for sid in ar["platform_fault"].keys() | ar["retry"].keys() | ar["tried"].keys() | ar["paused"].keys():
+        if sid not in policies:
+            continue
         fault = ar["platform_fault"].get(sid) or {}
         retry = ar["retry"].get(sid) or {}
         tr = ar["tried"].get(sid) or {}
         if tr.get("source") == "renew" and not fault and not retry and sid not in ar["paused"]:
             continue
-        policy = policies.get(sid) or {}
+        policy = policies[sid]
         phase = tr.get("phase") or ("watching" if retry.get("kind") == "pool_full" else "backoff" if retry else "detecting")
-        if sid in ar["paused"] or (not tr and (not (cfg or {}).get("auto_recover") or sid in ar["skip"] or sid not in policies)):
+        if sid in ar["paused"] or (not tr and (not (cfg or {}).get("auto_recover") or sid in ar["skip"])):
             phase = "paused"
         remaining = max(0, math.ceil(fault["t"] + policy["wait_s"] - now)) if (
             phase == "detecting" and policy.get("enabled") and fault.get("t")) else 0
@@ -7244,7 +7272,7 @@ def recover_view(cfg: dict | None = None, *, t: float | None = None) -> dict:
     grab = FG.load_state(strict=False)
     for task in grab["tasks"]:
         recovery = task.get("recovery")
-        if recovery and task["status"] not in FG.TERMINAL_STATUSES:
+        if recovery and task["sid"] in policies and task["status"] not in FG.TERMINAL_STATUSES:
             current = progress.setdefault(task["sid"], {
                 "phase": "upgrading", "remaining_s": 0, "tier": recovery["tier"],
                 "next_check_at": grab.get("next_check_at") if task["status"] == "waiting" else None,
@@ -7494,32 +7522,25 @@ def clear_host_fault(sid: str) -> None:
         F.edit_state("auto_recover.json", lambda d: d.get("platform_fault", {}).pop(sid, None))
 
 
-def _reset_recover_gate(sid: str, *, clear_fault: bool = False, unfreeze: bool = False, clear_unsubmitted_try: bool = True,
-                        mark_wake: bool = True, notify_wake: bool = True) -> bool:
+def _reset_recover_gate(sid: str, *, clear_fault: bool = False, unfreeze: bool = False, clear_skip: bool = False,
+                        mark_wake: bool = True, notify_wake: bool = True, cfg: dict | None = None) -> bool:
     """人工核对确认停机、解除故障待修、取消「不自动拉起」豁免的唯一门禁清理入口（#1096）：
     - 普通核对只清冷却和故障，人工解除才解冻切主暂停。
     - 仅清除确认未发送提交（not submit_sent）的已结束失败 tried 记录（绝不清除 submit_sent=True 或历史缺字段硬熔断）；
     - 对进行中的退避/候补记录保留累计次数防刷零，仅放行立即复检并按需触发唤醒。"""
     now = round(board_now())
-    if clear_fault:
-        _check_recover_owner(now)
+    if clear_fault or unfreeze:
+        _check_recover_owner(now, cfg=cfg)
 
     def f(d: dict[str, Any]) -> bool:
         changed = False
-        if sid in (d.get("cooldown") or {}):
-            d["cooldown"].pop(sid, None)
-            changed = True
-        if sid in (d.get("checked") or {}):
-            d["checked"].pop(sid, None)
-            changed = True
-        if unfreeze and sid in (d.get("paused") or {}):
-            d["paused"].pop(sid)
-            changed = True
-        if clear_fault and sid in (d.get("platform_fault") or {}):
-            d["platform_fault"].pop(sid, None)
-            changed = True
+        for key, clear in (("cooldown", True), ("checked", True), ("skip", clear_skip),
+                           ("paused", unfreeze), ("platform_fault", clear_fault)):
+            if clear and sid in (d.get(key) or {}):
+                d[key].pop(sid)
+                changed = True
         tr = (d.get("tried") or {}).get(sid)
-        if clear_unsubmitted_try and isinstance(tr, dict) and tr.get("ok") is False and not _is_submit_hard_tripped(tr):
+        if isinstance(tr, dict) and tr.get("ok") is False and not _is_submit_hard_tripped(tr):
             d["tried"].pop(sid, None)
             if sid in (d.get("retry") or {}):
                 d["retry"].pop(sid, None)
@@ -7559,7 +7580,7 @@ def set_host_fault(sid: str, marked: bool, *, cfg: dict) -> None:
         now = board_now()
         _mark_host_fault(sid, since or now, now, manual=True)
     else:
-        _reset_recover_gate(sid, clear_fault=True, unfreeze=True)
+        _reset_recover_gate(sid, clear_fault=True, unfreeze=True, cfg=cfg)
 
 
 def _same_down(rec: dict | None, since: float | None) -> bool:
@@ -7840,10 +7861,9 @@ def set_skip_recover(sid: str, skip: bool, *, cfg: dict | None = None, hosts: li
     if s is None:
         raise P.PlatformError(f"找不到在用的服务器 {sid}")
     now = round(time.time() if t is None else t)
-    def f(d: dict[str, Any]) -> None:
-        sk = d.setdefault("skip", {})
-        if skip:
-            sk[sid] = {"by": account, "t": now}
+    if skip:
+        def disable(d: dict[str, Any]) -> None:
+            d.setdefault("skip", {})[sid] = {"by": account, "t": now}
             # 手动关闭自动拉起时同步清理过期提交前失败/候补/冷却记录（严格保留 submit_sent 硬熔断，#1102）
             tr = (d.get("tried") or {}).get(sid)
             if isinstance(tr, dict) and not _is_submit_hard_tripped(tr):
@@ -7851,11 +7871,9 @@ def set_skip_recover(sid: str, skip: bool, *, cfg: dict | None = None, hosts: li
             for k in ("retry", "cooldown", "wake", "checked"):
                 if isinstance(d.get(k), dict):
                     d[k].pop(sid, None)
-        else:
-            sk.pop(sid, None)
-    F.edit_state("auto_recover.json", f)
-    if not skip:
-        _reset_recover_gate(sid, clear_fault=False, clear_unsubmitted_try=True, mark_wake=True, notify_wake=True)
+        F.edit_state("auto_recover.json", disable)
+    else:
+        _reset_recover_gate(sid, unfreeze=True, clear_skip=True, cfg=cfg)
     label = s["label"] if s.get("mine") else f"{s['holder']}（{sid}）"
     msg = f"{label} {'已设「不自动拉起」（异常停机时不再自动重新开机）' if skip else '已取消「不自动拉起」，恢复参与异常停机自动拉起'}"
     log_events([{"kind": "auto_recover", "host": sid, "who": account or s.get("holder"), "msg": msg}])
@@ -8209,7 +8227,7 @@ def _recover_tick_locked(cfg: dict | None, hosts: list[dict] | None, *, t: float
     # 巡检锁覆盖写入 preflight 至 start 登记操作的窗口。未见活跃操作才可回收。
     if any(_unsent_preflight(tr) for tr in auto_recover_state()["tried"].values()) and LS.primary():
         _interrupt_recover_batch({})
-    _check_recover_owner(now, notify_fn)
+    _check_recover_owner(now, notify_fn, cfg=cfg)
     down_s = float(cfg.get("auto_recover_min", 3)) * 60
     cool_s = float(cfg.get("auto_recover_cool_min", 30)) * 60
     slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
@@ -8648,6 +8666,7 @@ def _grab_register_new(
         )
 
     F.edit_state("boot.json", _upd_boot)
+    _forget_recover_slot(nsid, keep_unresolved=True)
     if not to_me:
         F.sync_started(nsid, parse_time(nj.get("createTime")) or t1)
     _clear_stopped(nsid)
@@ -10837,7 +10856,7 @@ def view(cfg: dict | None = None, *, hosts: list[dict] | None = None, t: float |
                "hard_tripped": _is_submit_hard_tripped(tr)} if isinstance(tr, dict) else tr)
         for sid, tr in rec["tried"].items()
     }
-    auto_recover = {**recover_view(cfg, t=now), "down_min": (cfg or {}).get("auto_recover_min", 3),
+    auto_recover = {**recover_view(cfg or {}, t=now), "down_min": (cfg or {}).get("auto_recover_min", 3),
                     "cool_min": (cfg or {}).get("auto_recover_cool_min", 30),
                     "skip": rec["skip"], "tried": tried_view, "retry": rec["retry"], "cooldown": rec["cooldown"]}
     auto_recover.pop("policies")  # 策略与强停授权仅由平台操作权限接口读取。

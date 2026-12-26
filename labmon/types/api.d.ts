@@ -1255,6 +1255,7 @@ export interface RecoverPolicy {
 export interface RecoverProgress {
   phase: "detecting" | "paused" | "preflight" | "submitting" | "submitted" | "restoring"
     | "uncertain" | "blocked" | "refused" | "succeeded" | "backoff" | "watching" | "upgrading";
+  reason?: "lease_changed";
   remaining_s: number;
   next_check_at: number | null;
   tier: number | null;
