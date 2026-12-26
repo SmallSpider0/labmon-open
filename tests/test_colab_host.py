@@ -3769,13 +3769,22 @@ class UnnamedSessionsTest(MediumTest):
         self.assertFalse(CLP._sessions_snapshot_trustworthy(True, [item], grab=dict(warm_cards=cards))[0])
 
     def test_launch_reclaimed_conflicts_with_live_snapshot(self):
-        from labmon.colab_pool import grab
         cmd = self._cold_launch()
         self.live = [("?", "managed")]
         self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
-        body = dict(session_name=self.name, instance_id=cmd["payload"]["instance_id"], error_kind="reclaimed")
-        ack = grab._handle_launch_worker_ack(self.pid, cmd["op_id"], body, self.now)
-        self.assertEqual(ack["status"], "probe_error")
+        oid = cmd["op_id"]
+        body = dict(op="launch_worker", op_id=oid, ok=False, session_name=self.name,
+                    instance_id=cmd["payload"]["instance_id"], error_kind="reclaimed")
+        ack = CLP.handle_provider_ack(self.pid, body, provider_id="p1", t=self.now)
+        self.assertEqual(ack["detail"]["action"], "probe_retry")
+        self.assertEqual(ack["detail"]["status"], "probe_error")
+        self.assertIn(oid, json.loads(AG._provider_outbox_file(self.pid).read_text())["items"])
+        AG._PROV_HUBS.clear()
+        probe = self._poll_launch()
+        self.assertEqual(probe["op_id"], oid)
+        self.assertTrue(probe["payload"]["probe_only"])
+        self.assertEqual(probe["payload"]["launch_retry"], 0)
+        self.assertNotIn("agent_token", probe["payload"])
         card = CLP.get_pool(self.pid)["provider_state"]["grab"]["warm_cards"][self.name]
         self.assertEqual((card["state"], card["last_probe_error"]), ("launching", "probe_error"))
         self.assertIsNotNone(AG.token_info(card["host_id"]))

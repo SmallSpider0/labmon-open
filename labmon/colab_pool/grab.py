@@ -1401,11 +1401,33 @@ def _record_probe_error(card, detail, now):
     card["last_probe_error_at"] = round(now, 3)
 
 
+def _launch_ack_card(grab, op_id, body):
+    sname = str(body.get("session_name") or "").strip()
+    iid = str(body.get("instance_id") or "").strip()
+    return next(((name, card) for name, card in (grab.get("warm_cards") or {}).items()
+                 if isinstance(card, dict) and op_id and str(card.get("launch_op_id") or "") == op_id
+                 and (not sname or name == sname)
+                 and (not iid or str(card.get("instance_id") or "") == iid)), None)
+
+
+def _launch_reclaimed_but_live(pid, op_id, body, now):
+    if str(body.get("error_kind") or "").strip().lower() != "reclaimed":
+        return False
+    with DB.colab_read_conn() as conn:
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+        if row is None:
+            return False
+        _, grab = _pool_grab(row)
+        hit = _launch_ack_card(grab, op_id, body)
+    return hit is not None and _reclaimed_but_live(pid, hit[1], now)
+
+
 def _handle_launch_worker_ack(
     pid: str,
     op_id: str,
     body: Mapping[str, Any],
     now: float,
+    *, reclaimed_but_live: bool,
 ) -> dict[str, Any]:
     """处理 launch_worker 阶段 B 回执（严格 AND 匹配 op_id+session+instance_id；未真上线保留 launching/deadline；单事务原子提交，P0-01/P1-N01/P1-N05）。"""
     from .. import agent as AG
@@ -1414,7 +1436,6 @@ def _handle_launch_worker_ack(
     ts = round(now)
     ok = bool(body.get("ok"))
     sname = str(body.get("session_name") or "").strip()
-    body_iid = str(body.get("instance_id") or "").strip()
     err_kind = str(body.get("error_kind") or "").strip().lower()
     detail = str(body.get("error") or body.get("detail") or "").strip()
     events: list[dict[str, Any]] = []
@@ -1443,24 +1464,14 @@ def _handle_launch_worker_ack(
                 sync_bind_info = (c_hid, c_iid, cached.get("job_id"), cached.get("attempt_id"), cached.get("job_name"))
             out = {**cached, "idempotent_replay": True}
         else:
-            hit = next(
-                (
-                    (k, c) for k, c in (grab.get("warm_cards") or {}).items()
-                    if isinstance(c, dict)
-                    and bool(op_id)
-                    and str(c.get("launch_op_id") or "") == op_id
-                    and (not sname or k == sname)
-                    and (not body_iid or str(c.get("instance_id") or "") == body_iid)
-                ),
-                None,
-            )
+            hit = _launch_ack_card(grab, op_id, body)
             if hit is None:
                 return {"ignored": True, "session_name": sname or None, "op_id": op_id}
             eff_sname, card = hit
             hid = str(card.get("host_id") or "")
             iid = str(card.get("instance_id") or "") or None
 
-            if err_kind == "reclaimed" and _reclaimed_but_live(pid, card, now):
+            if reclaimed_but_live:
                 _record_probe_error(card, "probe_error", now)
                 out.update(action="probe_retry", status="probe_error", session_name=eff_sname, host_id=hid, instance_id=iid)
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
@@ -1823,9 +1834,13 @@ def handle_provider_ack(
             raise ColabPoolError(403, "供给端身份已变更")
         sharing.apply_ack(pid, body, now)
         return AG.provider_ack(pid, body, provider_id=provider_id, t=now)
-    ack_res = AG.provider_ack(pid, body, provider_id=provider_id, t=now)
     op = str(body.get("op") or "").strip()
     op_id = str(body.get("op_id") or "").strip()
+    # 发件箱确认时就决定是否重投。原端点仍在时只复核，不能重启进程。
+    reclaimed_but_live = op == "launch_worker" and _launch_reclaimed_but_live(pid, op_id, body, now)
+    if reclaimed_but_live:
+        body = dict(body, ok=False, error_kind="probe_error", retryable=False)
+    ack_res = AG.provider_ack(pid, body, provider_id=provider_id, t=now)
     detail: dict[str, Any] = {}
 
     if op == "drive_sync":
@@ -1834,7 +1849,8 @@ def handle_provider_ack(
     elif op == "new":
         detail = handle_grab_new_result(pid, op_id, body, t=now, rng=rng)
     elif op == "launch_worker":
-        detail = {"ignored": True} if ack_res.get("ignored") else _handle_launch_worker_ack(pid, op_id, body, now)
+        detail = {"ignored": True} if ack_res.get("ignored") else _handle_launch_worker_ack(
+            pid, op_id, body, now, reclaimed_but_live=reclaimed_but_live)
     elif op == "sessions":
         ts = round(now)
         sessions_ok = bool(body.get("ok", True))
