@@ -6859,4 +6859,84 @@ module.exports = function register(ctx) {
     has(hEn, "Stopping…");
     ok(!/[\u4e00-\u9fff]/.test(hEn.split("Boss Pool").join("")), "英文模式 #1675 界面不应含裸中文");
   });
+
+  t("overview", "#1800 手工卡收编与停卡按钮及操作入口按池主能力收敛", async () => {
+    const now = 1770000000;
+    const ownerMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"], token_scopes: ["read", "project", "admin"]};
+    const memMe = {name: "amy", role: "user", role_name: "成员", account: true, admin: false, write: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"]};
+    const adminJoinedMe = {name: "ops", role: "admin", role_name: "管理员", account: true, admin: true, write: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"], token_scopes: ["read", "project", "admin"]};
+    const obsMe = {name: "adm", role: "admin", role_name: "管理员", account: true, admin: true, write: true, entry: "lan", entry_name: "内网", own: [], hosts: [], scopes: ["read", "project", "admin"], token_scopes: ["read", "project", "admin"]};
+    const roOwnerMe = {...ownerMe, write: false};
+    const makeManual = () => [
+      {source: "cli", name: "manual-cli-l4", session_name: "manual-cli-l4", endpoint: "ep-cli", adoptable: true, accel: "L4", high_mem: false, status: "ACTIVE", host_id: "h-c", instance_id: "i-c", queue_match: true, queue_targets_text: "", stoppable: true},
+      {source: "web", name: "?", session_name: "", endpoint: "m-s-web-11223344", adoptable: true, accel: "T4", high_mem: false, status: "ACTIVE", host_id: null, instance_id: null, queue_match: false, queue_targets_text: "L4", stoppable: true},
+    ];
+    const mkSnap = (poolOverrides = {}, members = ["boss", "amy", "ops"]) => ({
+      generated: now, hosts: [], projects: [], ephemeral_ended: [], colab_invitation_count: 0,
+      colab_pools: [{
+        pool_id: "colab:boss", owner: "boss", label: "Boss Pool", members, shared: members.length > 1, is_owner: true,
+        max_concurrent: 3, effective_cap: 3, gpu_order: ["L4"], high_mem: false,
+        provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
+        provider_info: {online: true, reconciled: true, configured: true, guard_version: 1, sessions_complete: true, last_seen: now - 5},
+        warm_cards_count: 0, warm_cards: [],
+        manual_sessions: structuredClone(makeManual()),
+        waiting: [], waiting_total: 0, job_counts: {queued: 0, running: 0, done: 0, failed: 0},
+        member_stats: members.map(u => ({user: u, role: u === "boss" ? "owner" : "member", cu_total: 0, running: 0, queued: 0})),
+        ...poolOverrides,
+      }],
+    });
+    const reqs = [];
+    const mkFetch = snap => async (u, opts) => {
+      if (u.endsWith("/adopt") || u.endsWith("/manual/stop")) {
+        reqs.push({u, body: JSON.parse(opts?.body || "{}")});
+        return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:boss", pending: true, msg: "ok"})};
+      }
+      return {ok: true, status: 200, json: async () => snap};
+    };
+
+    // 1. 池主（可写）正常看到并可触发收编与停卡
+    const ownerSnap = mkSnap();
+    const COwn = mkCtx(ovSrc, ownerSnap, {hash: "#/colab/mine/colab%3Aboss", filename: "overview.js", me: ownerMe, fetch: mkFetch(ownerSnap)});
+    const hOwn = page(COwn, "#/colab/mine/colab%3Aboss");
+    has(hOwn, 'data-colab-manual-banner="colab:boss"');
+    has(hOwn, 'data-cp-act="adopt"');
+    has(hOwn, 'data-cp-act="manual-stop-ask"');
+    ok(run(COwn, 'colabCanOwnerAct(D.colab_pools[0])') === true, "可写池主 colabCanOwnerAct 应为 true");
+    await run(COwn, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"web", ep:"m-s-web-11223344"})');
+    await run(COwn, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"web", ep:"m-s-web-11223344"})');
+    ok(reqs.length === 2, "池主触发收编与停卡应正常发出 2 个请求");
+
+    // 2. 普通共享池成员：保留只读信息，不显示收编/停卡按钮且操作入口拦截
+    const denyCases = [
+      {label: "普通共享池成员", me: memMe, hash: "#/colab/shared/colab%3Aboss", over: {is_owner: false, role: "member"}, expectBanner: true},
+      {label: "已加入共享池的管理员", me: adminJoinedMe, hash: "#/colab/shared/colab%3Aboss", over: {is_owner: false, role: "member"}, expectBanner: true},
+      {label: "未加入管理员观察者", me: obsMe, hash: "#/colab/shared/colab%3Aboss", over: {is_owner: false, role: "observer", readonly: true, can_manage: false}, expectBanner: false},
+      {label: "全站只读状态（池主）", me: roOwnerMe, hash: "#/colab/mine/colab%3Aboss", over: {is_owner: true}, expectBanner: true},
+      {label: "对象级只读状态（池主）", me: ownerMe, hash: "#/colab/mine/colab%3Aboss", over: {is_owner: true, readonly: true, can_manage: false}, expectBanner: true},
+    ];
+    for (const c of denyCases) {
+      reqs.length = 0;
+      const snap = mkSnap(c.over);
+      const C = mkCtx(ovSrc, snap, {hash: c.hash, filename: "overview.js", me: c.me, fetch: mkFetch(snap)});
+      const h = page(C, c.hash);
+      clean(h, `#1800 ${c.label}`);
+      if (c.expectBanner) {
+        has(h, 'data-colab-manual-banner="colab:boss"');
+        has(h, "manual-cli-l4");
+        has(h, "11223344");
+      } else {
+        ok(!h.includes("data-colab-manual-banner"), `${c.label} 不应渲染手工实例横幅`);
+      }
+      ok(!h.includes('data-cp-act="adopt"'), `${c.label} 不得显示收编按钮`);
+      ok(!h.includes('data-cp-act="manual-stop-ask"'), `${c.label} 不得显示停卡按钮`);
+      ok(!h.includes('data-cp-act="manual-stop-go"'), `${c.label} 不得显示确认停卡按钮`);
+      ok(!h.includes("colab-manual-act"), `${c.label} 不得渲染手工操作按钮栏`);
+      ok(run(C, 'colabCanOwnerAct(D.colab_pools[0])') === false, `${c.label} colabCanOwnerAct 应为 false`);
+      await run(C, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"cli", sname:"manual-cli-l4", ep:"ep-cli"})');
+      await run(C, 'colabPoolAct("adopt", {cpid:"colab:boss", msrc:"web", ep:"m-s-web-11223344"})');
+      await run(C, 'colabPoolAct("manual-stop-ask", {cpid:"colab:boss", msrc:"web", ep:"m-s-web-11223344"})');
+      await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"web", ep:"m-s-web-11223344"})');
+      ok(reqs.length === 0, `${c.label} 直接调用 colabPoolAct 也不得发出收编或停卡请求`);
+    }
+  });
 };
