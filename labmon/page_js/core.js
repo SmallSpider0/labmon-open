@@ -850,14 +850,15 @@ const barName = j => {
   const g = GROUPS[j.group], p = j.hold ? /^(hold|pause)[_-]+/i.exec(j.id)?.[0] : g?.auto ? g.id : null;
   return p && j.id.length > p.length && j.id.startsWith(p) ? j.id.slice(p.length) : j.id;
 };
-const jobT1 = j => j.status === "done" || j.status === "failed" ? j.end_ts : j.eta_ts;
+const jobEnded = j => j.status === "done" || j.status === "failed" || j.status === "unknown";
+const jobT1 = j => jobEnded(j) ? (j.end_ts ?? null) : j.eta_ts;
 // 只给时间线画占用条用：临时主机准备阶段（#576）不推演 eta_ts，在跑的条画到“现在”、不消失；明细表的“结束 / 预计”仍用 jobT1，保持未知
 const barT1 = j => jobT1(j) ?? (j.status === "running" ? NOW : null);
 const jobT0 = j => j.status === "queued" ? j.plan_start_ts : j.start_ts ?? (j.end_ts && j.est_min ? j.end_ts - j.est_min * 60 : null);
 // 项目页快照条目 → 统一 TimelineTask 薄适配器（#1624）：显式分离 actualEnd/estimatedEnd/plannedStart/plannedEnd、deps/after 与 lane/host
 function jobToTimelineTask(j, opts = {}) {
   const isQ = j.status === "queued";
-  const isDone = j.status === "done" || j.status === "failed";
+  const isDone = jobEnded(j);
   const isRun = j.status === "running";
   const state = j.status === "failed" && j.killed ? "stopped" : (j.status || "done");
   const lane = String(j.lane || "");

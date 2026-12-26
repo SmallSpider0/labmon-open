@@ -2915,7 +2915,7 @@ const TL_RUN_STROKE = 1.3;
 const TL_SELF_RUN_STROKE = 1.5;
 const TL_BAR_GAP = 3;
 const TL_BAR_GAP_X = 1.5;
-// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed / stopped；hold 占位任务画斜纹；other 为 true 时画无归属中性灰斜纹，为成员名字符串时自动取成员稳定色实色绘制；frac 运行中填色到哪；a 附加属性（class、提示）；self 为 true 时对正常态任务条施加本人轻量结构强调（左端满饱和 3px 实色竖杠 + 更清晰轮廓，不降他人透明度，#1255）；estKind 为 overrun / rough 时区分超预计外推与历史粗估边界（#1619）；staleAt 存在时在跑块右端画克制停滞标记（#1744）
+// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed / stopped / unknown；hold 占位任务画斜纹；other 为 true 时画无归属中性灰斜纹，为成员名字符串时自动取成员稳定色实色绘制；frac 运行中填色到哪；a 附加属性（class、提示）；self 为 true 时对正常态任务条施加本人轻量结构强调（左端满饱和 3px 实色竖杠 + 更清晰轮廓，不降他人透明度，#1255）；estKind 为 overrun / rough 时区分超预计外推与历史粗估边界（#1619）；staleAt 存在时在跑块右端画克制停滞标记（#1744）
 function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {boolean | string} */ (false), self = false, estKind = "", staleAt = /** @type {number | null} */ (null)) {
   if (hold) return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" stroke="${st === "running" ? "var(--fg)" : "var(--muted)"}"
     stroke-width="${st === "running" ? TL_RUN_STROKE : 1}" stroke-dasharray="${st === "queued" || st === "pool_plan" ? "3 2" : "none"}" ${a}/>`;
@@ -2954,6 +2954,12 @@ function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {bo
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatchw)"/>${bar}
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--warn)" stroke-width="1.3" stroke-dasharray="4 2" ${a}/>`;
   }
+  if (st === "unknown") {
+    const bar = w >= 6 ? `<rect x="${x}" y="${y}" width="2.5" height="${h}" rx="1.5" fill="var(--muted)"/>` : "";
+    return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".14"/>
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)"/>${bar}
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="3 2" ${a}/>`;
+  }
   const sw = self ? Math.min(3, Math.max(0, w)) : 0;
   const srx = sw > 0 ? Math.min(1.5, sw / 2) : 0;
   const selfBar = sw > 0 ? `<rect class="tl-self-bar" x="${x}" y="${y}" width="${sw}" height="${h}" rx="${srx}" fill="${c}" style="pointer-events:none"/>` : "";
@@ -2972,7 +2978,7 @@ const isTimelineTask = x => !!(x && (x.source === "project_job" || x.source === 
 /** @param {Record<string, any>} raw @returns {TimelineTask} */
 function makeTimelineTask(raw) {
   const st = raw.state;
-  const state = (st === "done" || st === "running" || st === "queued" || st === "pool_plan" || st === "failed" || st === "stopped") ? st : "done";
+  const state = (st === "done" || st === "running" || st === "queued" || st === "pool_plan" || st === "failed" || st === "stopped" || st === "unknown") ? st : "done";
   const ek = raw.estKind === "overrun" || raw.estKind === "rough" ? raw.estKind : "";
   /** @type {TimelineTask} */
   const task = {
@@ -3051,7 +3057,7 @@ function tlTaskRange(x, now = TL?.cfg?.now?.() ?? D?.generated ?? 0) {
   if (isTimelineTask(x)) {
     const t0 = (x.state === "queued" || x.state === "pool_plan") ? (x.plannedStart ?? x.start) : (x.start ?? x.plannedStart);
     let t1 = null;
-    if (x.state === "done" || x.state === "failed" || x.state === "stopped") t1 = x.actualEnd ?? x.estimatedEnd ?? x.plannedEnd;
+    if (x.state === "done" || x.state === "failed" || x.state === "stopped" || x.state === "unknown") t1 = x.actualEnd ?? x.estimatedEnd ?? x.plannedEnd;
     else if (x.state === "running") t1 = x.estimatedEnd ?? x.plannedEnd ?? (t0 != null ? Math.max(t0, now) : now);
     else t1 = x.plannedEnd ?? x.estimatedEnd;
     return {t0: tlNum(t0), t1: tlNum(t1)};
@@ -3816,8 +3822,8 @@ function tlMoreBar(xa, y, w, h, lines, totalN = lines.length) {
 }
 // 占用（工作台 overview.occupancy 给的：st 为 done / failed / stop / run / plan）画成任务条：已跑的实色，在跑的描边并填到现在，worker 推演的排队淡色；
 // 同一行里重叠的分道（先 tlPack + tlRowLayout）。o.color(项目)、o.text(条) 悬停、o.label(条) 条上的字（放不下省略中间）、o.pre(条) 可选的前缀（原样留着）
-const OCC_BAR = {done: "done", failed: "failed", stop: "stopped", run: "running", plan: "queued"};
-const OCC_ST_KEYS = {done: "common.occ_st_done", failed: "common.occ_st_failed", stop: "common.occ_st_stop", run: "common.occ_st_run", plan: "common.occ_st_plan"};
+const OCC_BAR = {done: "done", failed: "failed", stop: "stopped", run: "running", plan: "queued", unknown: "unknown"};
+const OCC_ST_KEYS = {done: "common.occ_st_done", failed: "common.occ_st_failed", stop: "common.occ_st_stop", run: "common.occ_st_run", plan: "common.occ_st_plan", unknown: "common.occ_st_unknown"};
 // 估时可信度枚举（#1619）：仅读后端透传的 est_kind，绝不按时长/空白/计划年龄反推；准备阶段保留 ph，匿名无 t1 的 rough 不暗示已有估计释放时刻
 const estKindOf = x => {
   if (!x || (x.st !== "run" && x.st !== "plan")) return "";
@@ -3878,7 +3884,7 @@ const _occBetterRun = (prev, next) => {
   if (occStaleAt(prev) == null && occStaleAt(next) != null) return next;
   return prev;
 };
-/** 按 (host, p, root, queue, n, t0) 去重同一主机的占用数组（保留 plan 条；同次运行优先采用结束记录）。
+/** 按 (host, p, root, queue, n, t0) 去重同一主机的占用数组（保留 plan 条与缺项目身份的脱敏条；同次运行优先采用结束记录）。
  * @param {string} hostId
  * @param {any[]} items
  * @returns {any[]}
@@ -3889,11 +3895,11 @@ function occDedupeRows(hostId, items) {
   let changed = false;
   for (let i = 0; i < items.length; i++) {
     const x = items[i];
-    if (!x || x.st === "plan" || typeof x.t0 !== "number" || !Number.isFinite(x.t0)) {
+    if (!x || x.st === "plan" || x.other || x.p == null || x.p === "" || typeof x.t0 !== "number" || !Number.isFinite(x.t0)) {
       out.push(x);
       continue;
     }
-    const k = occRunDedupKey(hostId, x.other ? "__other__" : (x.p || ""), x.root || "", x.queue || "", x.n || "", x.t0);
+    const k = occRunDedupKey(hostId, x.p, x.root || "", x.queue || "", x.n || "", x.t0);
     const idx = seen.get(k);
     if (idx == null) {
       seen.set(k, out.length);
@@ -4231,7 +4237,8 @@ const occItems = (c, pre = "", selfCol = null) => [
   ["occ_est_rough", t("common.occ_leg_rough", {pre}), tlSw(jobBar("running", false, 0, 1, 22, 10, c, .45, "", false, false, "rough")), t("common.occ_leg_rough_tip", {pre})],
   occStaleLegend(),
   ["occ_failed", t("common.occ_leg_failed", {pre}), tlSw(jobBar("failed", false, 0, 1, 22, 10, "var(--bad)"))],
-  ["occ_stop", t("common.occ_leg_stop", {pre}), tlSw(jobBar("stopped", false, 0, 1, 22, 10, "var(--warn)"))]];
+  ["occ_stop", t("common.occ_leg_stop", {pre}), tlSw(jobBar("stopped", false, 0, 1, 22, 10, "var(--warn)"))],
+  ["occ_unknown", t("common.occ_leg_unknown", {pre}), tlSw(jobBar("unknown", false, 0, 1, 22, 10, "var(--muted)"))]];
 /**
  * 占用条图例状态唯一收集实现（#1744）：统一处理远景聚合、池预计、状态映射、匿名斜纹、本人标记与估时可信度。
  * @param {any} task
@@ -4280,14 +4287,14 @@ function occBars(items, y, h, c, o) {
     const isSelf = !anonHatch && hasSelf && !!o.isSelf(raw);
     const st = task.state;
     occSeen(task);
-    const barCol = st === "failed" ? "var(--bad)" : st === "stopped" ? "var(--warn)"
+    const barCol = st === "failed" ? "var(--bad)" : st === "stopped" ? "var(--warn)" : st === "unknown" ? "var(--muted)"
       : isOther ? (otherPerson ? personColor(otherPerson) : "var(--muted)") : o.color(task.project);
     let r = jobBar(st, false, bar.x, bar.y, bar.width, bar.height, barCol,
       st === "running" ? (c.cl(now) - bar.x) / bar.width : 0, tip(o.text(raw)), anonHatch, isSelf, task.estKind, task.staleAt);
     if (bar.showLabel) {
-      const alertBar = !anonHatch && (st === "failed" || st === "stopped");
+      const alertBar = !anonHatch && (st === "failed" || st === "stopped" || st === "unknown");
       const padL = alertBar ? 6 : isSelf ? 7 : 4;
-      const stPre = !anonHatch ? (st === "failed" ? "✕ " : st === "stopped" ? "⊘ " : "") : "";
+      const stPre = !anonHatch ? (st === "failed" ? "✕ " : st === "stopped" ? "⊘ " : st === "unknown" ? "? " : "") : "";
       const rawPre = o.pre ? o.pre(raw) : "";
       const pre = stPre || rawPre ? stPre + rawPre : true;
       r += `<text x="${bar.x + padL}" y="${bar.y + bar.height / 2 + 3.5}" style="font-size:10px;pointer-events:none;fill:${!anonHatch && st === "done" ? "#fff" : "var(--fg)"}">${esc(fit(o.label(raw), bar.width - padL - 4, pre))}</text>`;

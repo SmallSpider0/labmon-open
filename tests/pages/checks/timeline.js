@@ -1741,6 +1741,88 @@ module.exports = function register(ctx) {
     })()`);
     ok(termRes.len === 1 && termRes.st === "done" && termRes.end === 2500 && termRes.replaced === 1 && termRes.grp === "g1",
       `同次运行应去重且终态优先并保留 group：${JSON.stringify(termRes)}`);
+
+    // 回归 P2-1：缺项目身份的脱敏他人记录（同主机同秒起跑、GPU 0 vs GPU 1）不得在 occDedupeRows / tlStoreMaterialize 中被吞掉
+    const CO_DED = mkCtx(ovSrc, clone(OV), {hash: "#/", filename: "overview.js"});
+    page(CO_DED, "#/");
+    const dedRes = run(CO_DED, `(() => {
+      const t0 = ${NOW - 1800}, t1 = ${NOW - 600};
+      const mixed = [
+        {p: null, other: true, person: null, n: "他人占用", lane: null, t0, t1, g: [0], st: "run"},
+        {p: null, other: true, person: null, n: "他人占用", lane: null, t0, t1, g: [1], st: "run"},
+        {p: null, other: true, person: null, n: "他人占用", lane: null, t0: t0 - 300, t1, g: [0], st: "done"},
+        {p: null, other: true, person: null, n: "他人占用", lane: null, t0: t0 - 300, t1: t1 + 60, g: [1], st: "done"},
+        {p: "", n: "legacy_anon", t0: t0 - 600, t1, g: [0], st: "done"},
+        {p: "", n: "legacy_anon", t0: t0 - 600, t1, g: [1], st: "done"},
+        {p: "proj-a", root: "/tmp/demo", queue: "active.txt", n: "dup_job", t0, t1: t0 + 900, g: [0], st: "run"},
+        {p: "proj-a", root: "/tmp/demo", queue: "active.txt", n: "dup_job", t0, t1: t0 + 600, g: [0], st: "done"},
+      ];
+      const dd = occDedupeRows("srv-a", mixed);
+      const mat = tlStoreMaterialize({"srv-a": mixed}, D.generated, {useChunks: false});
+      return {
+        ddLen: dd.length,
+        ddRunGpus: dd.filter(x => x.other && x.st === "run").map(x => x.g[0]),
+        ddDoneGpus: dd.filter(x => x.other && x.st === "done").map(x => x.g[0]),
+        ddEmptyPLen: dd.filter(x => x.p === "").length,
+        ddDupSt: dd.filter(x => x.n === "dup_job").map(x => x.st),
+        matLen: (mat["srv-a"] || []).length,
+        matRunGpus: (mat["srv-a"] || []).filter(x => x.other && x.st === "run").map(x => x.g[0]),
+      };
+    })()`);
+    ok(dedRes.ddLen === 7 && dedRes.matLen === 7
+      && dedRes.ddRunGpus.length === 2 && dedRes.ddRunGpus.includes(0) && dedRes.ddRunGpus.includes(1)
+      && dedRes.ddDoneGpus.length === 2 && dedRes.ddDoneGpus.includes(0) && dedRes.ddDoneGpus.includes(1)
+      && dedRes.ddEmptyPLen === 2
+      && dedRes.ddDupSt.length === 1 && dedRes.ddDupSt[0] === "done"
+      && dedRes.matRunGpus.length === 2 && dedRes.matRunGpus.includes(0) && dedRes.matRunGpus.includes(1),
+    `脱敏/无项目身份记录同秒起跑不得被吞掉，有效项目同次运行仍应终态优先去重：${JSON.stringify(dedRes)}`);
+
+    // 回归 P2-2：st="unknown"（及 stop）并入项目页后保留 actualEnd 且正常绘制，替换 running 时不消失，保留未知语义
+    const PUNK = pjCtx(clone(snap), EVN);
+    const unkOcc = {
+      "srv-a": [
+        {p: "proj-a", root: "/tmp/demo", queue: "active.txt", lane: "车道 1", n: "active", t0: NOW - 3 * H, t1: NOW - 300, g: [0], st: "unknown"},
+        {p: "proj-a", root: "/tmp/demo", queue: "old.txt", lane: null, n: "unk_hist", t0: NOW - 3600, t1: NOW - 1800, g: [0], st: "unknown"},
+        {p: "proj-a", root: "/tmp/demo", queue: "old.txt", lane: null, n: "stop_hist", t0: NOW - 5400, t1: NOW - 4000, g: [0], st: "stop"},
+      ],
+    };
+    run(PUNK, `TL_OCC_HIST = {projectId: "proj-a", rev: D.content_rev || "", days: 30, loaded: true, loading: false, err: null, occ: ${JSON.stringify(unkOcc)}, etag: '"u"', ver: TL_OCC_HIST.ver + 1, reqSeq: TL_OCC_HIST.reqSeq + 1, wanted: true, lastAt: 1, activeGen: 0}; TL_OCC_MERGE_CACHE.out = null; indexJobs(D); LS.set("tl", "all"); render(); drawTimeline();`);
+    const unkCheck = run(PUNK, `(() => {
+      const js = tlJobsOf(D);
+      const act = js.find(j => j.id === "active");
+      const uh = js.find(j => j.id === "unk_hist");
+      const sh = js.find(j => j.id === "stop_hist");
+      const tAct = jobToTimelineTask(act);
+      const tUh = jobToTimelineTask(uh);
+      const tSh = jobToTimelineTask(sh);
+      const rAct = tlTaskRange(tAct, NOW);
+      const rUh = tlTaskRange(tUh, NOW);
+      return {
+        actStatus: act?.status, actEnd: act?.end_ts, actJobT1: jobT1(act), actState: tAct.state, actActualEnd: tAct.actualEnd, actRange: rAct,
+        uhStatus: uh?.status, uhEnd: uh?.end_ts, uhJobT1: jobT1(uh), uhState: tUh.state, uhActualEnd: tUh.actualEnd, uhRange: rUh,
+        shStatus: sh?.status, shKilled: sh?.killed, shState: tSh.state, shActualEnd: tSh.actualEnd,
+        occStateUnk: occState({st: "unknown"}),
+        anonBar: jobBar("unknown", false, 0, 0, 40, 12, "var(--muted)", 0, "", true),
+        occHasUnkItem: occItems("var(--accent)").some(it => it[0] === "occ_unknown"),
+      };
+    })()`);
+    ok(unkCheck.actStatus === "unknown" && unkCheck.actEnd === NOW - 300 && unkCheck.actJobT1 === NOW - 300
+      && unkCheck.actState === "unknown" && unkCheck.actActualEnd === NOW - 300 && unkCheck.actRange.t1 === NOW - 300,
+    `unknown 替换同键 running 后必须保留 end_ts/actualEnd 与 unknown 语义：${JSON.stringify(unkCheck)}`);
+    ok(unkCheck.uhStatus === "unknown" && unkCheck.uhEnd === NOW - 1800 && unkCheck.uhJobT1 === NOW - 1800
+      && unkCheck.uhState === "unknown" && unkCheck.uhActualEnd === NOW - 1800 && unkCheck.uhRange.t1 === NOW - 1800,
+    `unknown 历史行并入项目页后必须保留 actualEnd 并可计算区间：${JSON.stringify(unkCheck)}`);
+    ok(unkCheck.shStatus === "failed" && unkCheck.shKilled === true && unkCheck.shState === "stopped" && unkCheck.shActualEnd === NOW - 4000,
+    `stop 历史行应保持 failed+killed -> stopped 且 actualEnd 正确：${JSON.stringify(unkCheck)}`);
+    ok(unkCheck.occStateUnk === "结果未知" && unkCheck.occHasUnkItem && !unkCheck.anonBar.includes("? "),
+    `unknown 语义文案/图例应完整且匿名斜纹不泄露标记：${JSON.stringify(unkCheck)}`);
+    const unkHtml = el(PUNK, "tlbox").innerHTML;
+    has(unkHtml, 'data-id="active"', "unknown 替换 running 后项目页时间线块不得消失");
+    has(unkHtml, 'data-id="unk_hist"', "unknown 历史块应正常绘制在项目页时间线");
+    has(unkHtml, 'data-id="stop_hist"', "stop 历史块应正常绘制在项目页时间线");
+    has(unkHtml, 'fill="url(#hatch)"', "unknown 历史块应使用中性斜纹区分于已完成实色块");
+    has(unkHtml, 'fill="url(#hatchw)"', "stop 历史块应使用琥珀斜纹");
+    has(el(PUNK, "tlkey").innerHTML, "未知", "存在 unknown 块时项目页图例应出现「未知」");
   });
 
   t("timeline", "#1744 双页统一 stale_at 停滞提示（不缩短条尾、悬停明确说明不代表已结束、无 stale_at 零误标）", () => {

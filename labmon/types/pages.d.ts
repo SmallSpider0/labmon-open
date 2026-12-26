@@ -111,7 +111,7 @@ declare global {
     onDragChange?: (dr: any) => void;
     onSwChange?: (sw: boolean) => void;
   }
-  type TimelineTaskState = "done" | "running" | "queued" | "pool_plan" | "failed" | "stopped";
+  type TimelineTaskState = "done" | "running" | "queued" | "pool_plan" | "failed" | "stopped" | "unknown";
   interface TimelineTask {
     key: string;
     id: string;

@@ -16,6 +16,7 @@ function tlItems(c, occCol = "var(--faint)") {
     ["hold", t("member.page_tl_leg_hold"), sw(jobBar("done", true, 0, 1, 22, 10, c))],
     ["failed", t("member.page_st_failed"), sw(jobBar("failed", false, 0, 1, 22, 10, "var(--bad)"))],
     ["killed", t("member.page_tl_leg_killed"), sw(jobBar("stopped", false, 0, 1, 22, 10, "var(--warn)"))],
+    ["unknown", t("member.page_st_unknown"), sw(jobBar("unknown", false, 0, 1, 22, 10, "var(--muted)"))],
     ["attempt", t("member.page_tl_leg_att"), sw(`<rect x="0" y="8" width="22" height="3" rx="1" fill="var(--bad)"/>` + attemptMark(11, 6, 1), 22), t("member.page_tl_leg_att_tip")],
     ["dep", t("member.page_tl_leg_dep"), sw(`<path d="M1 2H5V7H16V9" fill="none" stroke="var(--fg)" stroke-opacity=".4" stroke-dasharray="2 2"/><path d="M13 8L16 12L19 8Z" fill="var(--fg)" fill-opacity=".5"/>`),
       t("member.page_tl_leg_dep_tip")],
@@ -824,7 +825,7 @@ function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx, dcArg = null) {
     const task = bar.item, j = task.item;
     const {t0: a0, t1: e0} = tlTaskRange(task, NOW);
     const xa = bar.x, yy = bar.y, w = bar.width, bh = bar.height;
-    const col = j.status === "failed" ? (j.killed ? "var(--warn)" : "var(--bad)") : gcolor(j.group);
+    const col = j.status === "failed" ? (j.killed ? "var(--warn)" : "var(--bad)") : j.status === "unknown" ? "var(--muted)" : gcolor(j.group);
     const jHostGpus = hostOf(j.host || l.host)?.gpus || [];
     const jGpuTxt = (j.gpus?.length || (j.gpu_n != null && j.gpu_n !== 1)) ? gpuIndexText(j, jHostGpus) : "";
     const jVd = vramDistInfo(j, jHostGpus);
@@ -852,8 +853,8 @@ function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx, dcArg = null) {
     if (bar.showLabel) {     // 超 4 道压细后不写字，悬停照给完整信息（#178）
       // 占位任务的斜纹已表明暂停，只加 ⏸；挂起的是在跑的任务被 SIGSTOP，写明；失败/被终止加 ✕/⊘ 避开左侧强调边
       const lab = barName(j) + (stale ? ` · ${t("member.page_job_after_stale_tag")}` : j.status !== "running" || j.hold || j.suspended ? "" : j.overrun_min ? " · " + t("member.page_overrun") : j.eta_source === "无估时" ? " · " + t("member.page_no_est") : jPrep(j) ? ` · ${jPrep(j).label}` : ` · ${Math.round(runFrac(j) * 100)}%`);
-      const padL = !j.hold && j.status === "failed" ? 6 : 5;
-      const pre = j.hold ? "⏸ " : j.suspended ? t("member.page_bar_suspended_pre") : j.status === "failed" ? (j.killed ? "⊘ " : "✕ ") : true;
+      const padL = !j.hold && (j.status === "failed" || j.status === "unknown") ? 6 : 5;
+      const pre = j.hold ? "⏸ " : j.suspended ? t("member.page_bar_suspended_pre") : j.status === "failed" ? (j.killed ? "⊘ " : "✕ ") : j.status === "unknown" ? "? " : true;
       out += `<text x="${xa + padL}" y="${yy + bh / 2 + 4}" style="pointer-events:none;fill:${j.status === "done" && !j.hold ? "#fff" : "var(--fg)"}">${esc(fit(lab, w - padL - 5, pre))}</text>`;
     }
     return out + "</g>";
