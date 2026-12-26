@@ -299,16 +299,6 @@ def _actor_can_host(h: dict, actor: Actor | None) -> bool:
     return host_allows_user(h, actor.name)
 
 
-def _actor_can_pool(pool_id: str, actor: Actor | None, pm: dict[str, dict]) -> bool:
-    p = pm.get(pool_id)
-    if not p:
-        return False
-    if actor is None or actor.role == "admin":
-        return True
-    from . import pool as PO
-    return PO.member(actor, pool_id, pm)
-
-
 def compute(pid: str) -> list[str] | None:
     """meta.json 里记的项目可用算力配置（#357）：None（缺省）表示不限；list[str] 表示显式范围（仅静态主机 id 与 pool:<id>）。"""
     c = meta(pid).get("compute") if ID_RE.fullmatch(pid or "") else None
@@ -371,7 +361,7 @@ def compute_scope(pid: str, *, who: Actor | None = None, hosts: list[dict] | Non
                     pid_raw = pool_id_of(item) if item.startswith(POOL_PREFIX) else None
                     if not (pid_raw and pid_raw in pm):
                         stale.append(item)
-                elif _actor_can_pool(pcfg["id"], actor, pm) and pcfg["id"] not in matched_pools:
+                elif PO.may_use_pool(actor, pcfg) and pcfg["id"] not in matched_pools:
                     matched_pools.append(pcfg["id"])
             else:
                 h = act_by_id.get(item)
@@ -384,7 +374,7 @@ def compute_scope(pid: str, *, who: Actor | None = None, hosts: list[dict] | Non
             if not _is_direct_borrow(h) and not PO.exclusive_pool(hid, pm) and _actor_can_host(h, actor):
                 static_hosts.append(hid)
         for pool_id in pm:
-            if _actor_can_pool(pool_id, actor, pm):
+            if PO.may_use_pool(actor, pm[pool_id]):
                 matched_pools.append(pool_id)
         if actor is not None:
             colab_pools = sorted(CLP.user_pool_ids(actor))
@@ -706,7 +696,7 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who: Actor | None
                                 raise ConfigError(f"未配置共有算力池 {s}")
                         else:
                             pool_id = pcfg["id"]
-                            if who is not None and who.role != "admin" and not PO.member(who, pool_id, pm):
+                            if not PO.may_use_pool(_scope_actor(pid, who), pcfg):
                                 raise ConfigError(f"你不是共有算力池 {pcfg['host_id']} 的成员，不能将其加入项目可用算力")
                             key = f"{POOL_PREFIX}{pool_id}"
                 else:

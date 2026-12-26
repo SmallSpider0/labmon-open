@@ -453,13 +453,16 @@ class MemberAutoOnboardTest(LargeTest):
                 self.assertEqual(m_stop.call_count, 1)
                 self.assertNotIn("srv-alice", {h["id"] for h in C.active_hosts()})
 
+                code, _ = _post(f"{lan_url}/api/fleet/manage", {"id": "srv-alice", "on": True}, bearer_opener(self.adm_tok))
+                self.assertEqual(code, 403)
                 code, data = _post(f"{lan_url}/api/fleet/manage", {"id": "srv-alice", "on": True}, op_alice)
                 self.assertEqual(code, 200)
                 self.assertTrue(data["on"])
                 self.assertEqual(m_clear.call_count, 1)
                 self.assertIn("srv-alice", {h["id"] for h in C.active_hosts()})
 
-                self._assert_admin_manage_access(_post, pub_url)
+                self._assert_admin_manage_access(_post, pub_url, lan_url)
+                self.assertEqual((m_stop.call_count, m_clear.call_count), (2, 2))
                 # 4. 备用服务 → 409 standby
                 LS.set_marker(False, "测试备用")
                 code, data = _post(f"{lan_url}/api/fleet/manage", {"id": "srv-alice", "on": False}, op_alice)
@@ -471,18 +474,21 @@ class MemberAutoOnboardTest(LargeTest):
             srv.server_close()
             pub.server_close()
 
-    def _assert_admin_manage_access(self, _post, pub_url):
-        # 3. 管理员从公网无 public_ops 许可 → 403；开启 public_ops 后公网允许（仍不触发代码部署）；内网管理员 → 200
+    def _assert_admin_manage_access(self, _post, pub_url, lan_url):
         op_adm = bearer_opener(self.adm_tok)
-        code, _ = _post(f"{pub_url}/api/fleet/manage", {"id": "srv-alice", "on": False}, op_adm)
+        C.set_fleet_holder("srv-charlie", "ADMIN")
+        code, _ = _post(f"{pub_url}/api/fleet/manage", {"id": "srv-charlie", "on": False}, op_adm)
         self.assertEqual(code, 403)
         U.set_public_ops("admin", True, "admin")
-        code, data = _post(f"{pub_url}/api/fleet/manage", {"id": "srv-alice", "on": False}, op_adm)
-        self.assertEqual(code, 200)
-        self.assertFalse(data["on"])
-        code, data = _post(f"{pub_url}/api/fleet/manage", {"id": "srv-alice", "on": True}, op_adm)
-        self.assertEqual(code, 200)
-        self.assertTrue(data["on"])
+        body = {"id": "srv-alice", "on": False}
+        for url in (lan_url, pub_url):
+            code, _ = _post(f"{url}/api/fleet/manage", body, op_adm)
+            self.assertEqual(code, 403)
+        # 管理员本人持有的组员机仍可切换。
+        for on in (False, True):
+            code, data = _post(f"{pub_url}/api/fleet/manage", {"id": "srv-charlie", "on": on}, op_adm)
+            self.assertEqual(code, 200, data)
+            self.assertEqual(data["on"], on)
 
 
 class WorkerNoKeepaliveGuardTest(MediumTest):

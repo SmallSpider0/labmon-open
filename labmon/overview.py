@@ -994,7 +994,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
         except ConfigError:
             pool_map = {}
     accounts = U._read()["users"]
-    pw_by_pool = {pid: F.pool_person_weights(p.get("member_weights"), fcfg, members=p["members"], users_map=accounts)
+    pw_by_pool = {pid: F.pool_person_weights(p.get("member_weights"), fcfg, members=p, users_map=accounts)
                   for pid, p in (pool_map or {}).items() if p.get("member_weights")}
     caps = {str(e.get("id")): (e.get("status") or {}).get("caps") or () for e in (snap or {}).get("hosts") or []}
     windows = {e.get("id"): (e.get("renew") or {}).get("forecast_window") for e in (snap or {}).get("hosts") or []}
@@ -1799,19 +1799,19 @@ def _sched_person_weights(hosts: list[dict], pool_map: dict[str, dict] | None, f
     names = U.people_of(users_map) if users_map is not None else None
     for pid, pcfg in (pool_map or {}).items():
         mw = pcfg.get("member_weights") or {}
-        pw_map = F.pool_person_weights(mw, fcfg, members=pcfg.get("members") or [], users_map=users_map, names=names) if mw else {}
+        pw_map = F.pool_person_weights(mw, fcfg, members=pcfg, users_map=users_map, names=names) if mw else {}
         by_pool[pid] = {k: float(v) for k, v in pw_map.items()}
         gpus = sum(len(((by_host.get(hid) or {}).get("status") or {}).get("info", {}).get("gpus") or [])
                    for hid in pcfg.get("hosts") or [])
         cap_by_pool[pid] = float(gpus or len(pcfg.get("active_hosts") or pcfg.get("hosts") or []) or 1)
         mems = pcfg.get("members") or []
-        if "*" in mems:
+        if "*" in mems and not pcfg.get("owner"):
             star_pools.add(pid)
             mem_by_pool[pid] = set(by_pool[pid])
         else:
             pks = set(by_pool[pid])
             if users_map is not None:
-                for u in U.effective_members(mems, users_map):
+                for u in U.pool_members(pcfg, users_map):
                     p = F.account_person(u, fcfg, users_map=users_map, names=names)
                     if p:
                         pks.add(F.share_key(p))

@@ -70,6 +70,19 @@ class _Base(MediumTest):
         return e.exception
 
 
+class PullIntegrityTest(MediumTest):
+    def test_pull_rejects_mismatched_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "monitor.toml"
+            cfg.write_text(CFG)
+            bad = {"text": 'title = "[已隐藏]', "ver": PJ.ver_of(CFG)}
+            with mock.patch.object(PS.client, "call", return_value=bad), self.assertRaises(PJ.Refused) as err:
+                PS.pull(cfg)
+            self.assertEqual(err.exception.code, 502)
+            self.assertEqual(cfg.read_text(), CFG)
+            self.assertIsNone(PS.base_of(cfg, "pz"))
+
+
 class RegistryTest(_Base):
     def test_versions_and_refusals(self):
         # 第一次推就是登记；已登记的没带版本 428、版本对不上 412（都带上看板上现在的版本）；对上了才写；id 不对、配置不对 400，看板上那份不动

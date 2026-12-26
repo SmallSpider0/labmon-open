@@ -2,19 +2,21 @@
 import json
 import threading
 import time
+import tomllib
 from types import SimpleNamespace
+from unittest import mock
 
-from labmon import colabpool as CP, config, overview, projects, records, serve, state, users
+from labmon import colabpool as CP, config, overview, pool, projects, projsync, records, serve, state, users
 from tests import fixtures
 from tests.sizes import MediumTest
 
 
 class AuthScopeTest(MediumTest):
     def setUp(self):
-        fixtures.isolated(self, lan="off", primary=True)
+        self.tmp = fixtures.isolated(self, lan="off", primary=True)
         self.admin = fixtures.make_token("ops", "admin", ("admin", "deploy", "project", "read"))
         self.member = fixtures.make_token("reader", "user", ("project", "read"))
-        fixtures.make_token("maker", "user", ("project", "read"))
+        self.maker = fixtures.make_token("maker", "user", ("project", "read"))
         config.hosts_file().write_text(
             '[[hosts]]\nid = "public"\nssh = "public.example"\nusers = ["reader"]\n'
             '[[hosts]]\nid = "private"\nstandalone = true\nowner = "maker"\nshare = "private"\nssh = "private.example"\n'
@@ -95,6 +97,53 @@ class AuthScopeTest(MediumTest):
         self.assertIn("queued", str(self.request(path)))
         self.request("/api/queue/add?scope=all", body=dict(project="daily", host="colab:maker",
                      jobs="jobs.txt", lines=["extra | echo extra"]), code=403)
+
+    def test_pool_owner_claim_and_weight(self):
+        config.save_pool("team", hosts=["public"], members=[], member_weights={"maker": 3, "ops": 2})
+        pm = config.pools()
+        cfg = pm["team"]
+        actor = projects._scope_actor("hidden")
+        self.assertTrue(users.can_manage_pool(actor, cfg))
+        self.assertTrue(pool.member(actor, "team", pm))
+        self.assertNotIn("maker", cfg["members"])
+        self.assertIsNone(pool.member_block("team", "hidden", pm))
+        self.assertEqual(pool.member_block("team", "daily", pm), pool.POOL_NOT_MEMBER)
+        regs = [{"host": cfg["host_id"], "queues": [{"shared": "team", "project": p} for p in ("hidden", "daily", "lab")]}]
+        host = next(h for h in config.user_hosts() if h["id"] == "public")
+        self.assertEqual(pool.claim_sources(host, pm, regs), [{"pool": "team", "projects": ["hidden"]}])
+        borrowed = {"id": "borrowed", "borrow": {"for": ["hidden", "daily"]}, "worker_home": cfg["worker_home"]}
+        sources = pool.claim_sources(borrowed, pm, regs, caps=[pool.CLAIM_CAP], scope=lambda _: {"borrowed_hosts": ["borrowed"]})
+        self.assertEqual(sources, [{"pool": "team", "projects": ["hidden"]}])
+        self.assertEqual(projects.compute_scope("hidden")["pools"], ["team"])
+        self.assertEqual(projects.compute_scope("daily")["pools"], [])
+        self.assertEqual(projects.compute_scope("lab")["pools"], [])
+        _, for_host = overview._to_worker([], self.now, {}, dict(self.snap, regs=regs), pool_map=pm)
+        sched = for_host(host)["sched.json"]
+        self.assertEqual(sched["claim"], [{"pool": "team", "projects": ["hidden"]}])
+        self.assertEqual(list(sched["person_weight"].values()), [3])
+        self.assertEqual(cfg["member_weights"], {"maker": 3})
+        self.assertEqual([(r["user"], r["weight"]) for r in pool.pool_shares(cfg)], [("maker", 3)])
+
+    def test_config_sync_original(self):
+        path = "/api/project/hidden/config"
+        text = 'id = "hidden"\ntitle = "token=baseline"\n'
+        projects.put_config("hidden", text, base=projects.get_config("hidden")["ver"])
+        status, headers, raw = fixtures.memory_request(path, self.maker, board=self.board)
+        self.assertEqual(status, 200)
+        data = json.loads(raw)
+        self.assertEqual(data["text"], text)
+        self.assertEqual(tomllib.loads(data["text"])["title"], "token=baseline")
+        self.assertEqual(data["ver"], projects.ver_of(data["text"]))
+        self.assertEqual(headers["ETag"], f'"{data["ver"]}"')
+        local = self.tmp / "monitor.toml"
+        local.write_text('id = "hidden"\n')
+        with mock.patch.object(projsync.client, "call", return_value=data):
+            projsync.pull(local)
+        self.assertEqual(local.read_text(), text)
+        self.assertEqual(projsync.base_of(local, "hidden"), data["ver"])
+        for token in (self.member, self.admin):
+            denied = self.request(path + "?scope=all", token, code=403)
+            self.assertNotIn("baseline", str(denied))
 
     def test_pool_drilldown(self):
         base = "/api/colab/pools/colab:maker"

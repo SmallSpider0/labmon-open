@@ -217,7 +217,7 @@ GPU 长时间没在用（没跑实验也没开保活）的服务器会被平台�
   2. 未处于借用中（借用中走 `guest_host` 互斥，归还后按未退出状态自动恢复）；
   3. 未在该服务器块显式设为 `manage = false`（仅监控）。
 - **自动部署与跟随拉起**：主服务（过 `lease.primary()`）每轮采集经 `overview.relaunch` 以 `deploy = "if_missing"` 自动拉起 worker（共享盘已有 `labmon_worker.py` 时只拉起已部署代码，绝不覆盖代码或替换运行中 worker；代码部署升级仍仅限管理员在内网走 `/api/worker/start`）；新开、续租、换节点、重开账号或容器重启时自动清冷却（`overview.clear_relaunch`）跟随拉起；换人时自动清掉旧持有人的 `manage` 标记与前任遗留队列；删账号时尽力停掉已在线的 `member_auto` worker 并写 `auto:account_removed` 标记。`overview.relaunch` 与 `manage.why` 共用 `config.stopped_blocks_relaunch` / `config.relaunch_state`：仅显式 `manual:<ts>`（手动 `labmon worker stop`）阻断 `member_auto` 自动拉起，旧版借用归还留下的纯时间戳 `stopped` 与 `auto:*` 均自动放行；受阻或拉起失败时卡片与抽屉如实标「接入受阻 / 拉起失败」并写明原因，不再死写“等待自动拉起”。
-- **可单台退出 / 重新接入 / 恢复拉起**：持有人本人（经 `users.need_holder`）与具平台操作许可的管理员（经 `users.can_ops`）可在「我的账号 → 我的服务器」或服务器抽屉「调度接入」一键切换（`POST /api/fleet/manage`，严格只做开关状态、退出停进程与开启清停用标记，绝不推送或替换 worker 代码）：
+- **可单台退出 / 重新接入 / 恢复拉起**：仅持有人本人（`users.need_holder`，管理员还须通过 `users.can_ops`）可在「我的账号 → 我的服务器」或服务器抽屉「调度接入」一键切换（`POST /api/fleet/manage`，严格只做开关状态、退出停进程与开启清停用标记，绝不推送或替换 worker 代码）：
   - 切为「仅监控」：先停该台 worker 并记 `auto:monitor` 标记（运行中任务继续跑完，不再放新任务）再写 `manage = false` 撤出受管列表，保留只读监控；
   - 切回「接入调度」或「恢复拉起」：删掉 `manage` 键、清 `relaunch` 冷却并经 `workerctl.clear_stopped` 清理远端/共享盘 `stopped` 停用标记，由主服务下一轮采集按共享盘已部署 worker 自动拉起。
 - **安全护栏与归属隔离**：
@@ -650,7 +650,8 @@ labmon 提供基于常驻共有主机组的**共有型算力池**（[`labmon/poo
 [pools.a100]
 label = "A100 共有池"
 hosts = ["srv-a1", "srv-a2"]
-members = ["alice", "bob"]           # 账号名列表（不区分大小写），写 ["*"] 表示全体登录用户
+owner = "alice"                      # 可选。池主自动入池，省略时由实验室管理员管理
+members = ["bob"]                    # 账号名不区分大小写，["*"] 表示全体普通账号
 member_weights = { alice = 2 }       # 可选：池内成员调度权重（0 < w <= 1000，省略或 1 为均分）
 user_root_prefix = "/root/data1/{disk_dir}"  # 按共享盘个人目录隔离
 exclusive = true                     # 缺省 true：禁止直投单台，须经池入口提交；显式 false 才允许直投单台

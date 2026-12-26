@@ -62,7 +62,7 @@
 | 50 | 占位任务判定 | `worker.pure.is_hold`、`worker.pure.HOLD_RE` | [→](concepts/worker.md#c50) |
 | 51 | 账号与组内人员绑定 | `users.resolve_accounts` / `effective_members` / `person_account` / `person_of` / `people_of` / `_check_bind` / `free_people` / `add` / `residual_references` / `bind_person` / `removing_person` / `remove` | [→](concepts/access.md#c51) |
 | 52 | 组内服务器状态文件与借用状态 | `fleet.state_file`、`fleet.borrowed`、`fleet.borrower` | [→](concepts/fleet.md#c52) |
-| 53 | 共有型算力池 | `worker.pure.POOL`、`labmon/pool.py`、`sched.js:poolLoadSignal` | [→](concepts/pool.md#c53) |
+| 53 | 共有型算力池 | `worker.pure.POOL`、`pool.may_use_pool`、`users.pool_members`、`sched.js:poolLoadSignal` | [→](concepts/pool.md#c53) |
 | 54 | 旧借用池配置残留校验 | `config.LEGACY_POOL_KEYS`、`config.check_legacy_pool` | [→](concepts/fleet.md#c54) |
 | 55 | 服务器持有人鉴权 | `users.need_holder` | [→](concepts/fleet.md#c55) |
 | 56 | 租期到期、组内有效启动时间同步 | `health.lease_end`、`health.lease_deadline` | [→](concepts/fleet.md#c56) |

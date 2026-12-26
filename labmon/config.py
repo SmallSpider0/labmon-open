@@ -2315,14 +2315,18 @@ def _last_pool_end(lines: list[str]) -> int:
     return max(ends, default=len(lines))
 
 
-def weight_users(members: list[str], *, users_map: dict | None = None) -> set[str]:
-    """有使用权的现有账号，包括未显式列出的管理员。"""
-    from .users import _read, effective_members
+def weight_users(members: list[str] | dict, *, users_map: dict | None = None) -> set[str]:
+    """主机传授权名单，算力池传完整配置，以便区分池主和实验室管理员。"""
+    from .users import _read, effective_members, pool_members
     accounts = _read()["users"] if users_map is None else users_map
+    if isinstance(members, dict):
+        if members.get("owner"):
+            return set(pool_members(members, accounts))
+        members = members.get("members") or []
     return set(effective_members(members, accounts)) | {k.lower() for k, u in accounts.items() if u.get("role") == "admin"}
 
 
-def effective_weights(members: list[str], weights: dict, *, users_map: dict | None = None,
+def effective_weights(members: list[str] | dict, weights: dict, *, users_map: dict | None = None,
                       keep_unknown: bool = False) -> dict[str, int | float]:
     """权重本身不授权。仅在未提交权重、随名单更新旧配置时保留未知账号。"""
     from .users import _read
@@ -2390,15 +2394,16 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
         raise ConfigError(f"算力池 {pid} 已存在")
     if not create and pid not in existing:
         raise ConfigError(f"找不到算力池 {pid}")
+    pool_cfg = {**(existing.get(pid) or {}), "members": norm_members}
     norm_mw = _UNSET
     if member_weights is not _UNSET:
         checked_mw = check_member_weights(member_weights, f"算力池 {pid}")
-        norm_mw = effective_weights(norm_members, checked_mw, users_map=accounts) or None
+        norm_mw = effective_weights(pool_cfg, checked_mw, users_map=accounts) or None
     elif not create:
         prev_mw_raw = (existing.get(pid) or {}).get("member_weights")
         if isinstance(prev_mw_raw, dict) and prev_mw_raw:
             prev_checked = check_member_weights(prev_mw_raw, f"算力池 {pid}")
-            pruned = effective_weights(norm_members, prev_checked, users_map=accounts, keep_unknown=True)
+            pruned = effective_weights(pool_cfg, prev_checked, users_map=accounts, keep_unknown=True)
             if pruned != prev_checked:
                 norm_mw = pruned or None
     raw_hosts = raw.get("hosts") or []

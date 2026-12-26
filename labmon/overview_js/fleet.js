@@ -27,7 +27,7 @@ const manageBadge = x => !x || x.mine || !x.manage ? ""
     : `<span class="badge b-ok" ${tip(x.manage.why || t("admin.fleet_man_on_tip"))}>${esc(t("admin.fleet_man_on"))}</span>`)
   : x.manage.opt_out ? `<span class="badge b-mute" ${tip(x.manage.why || t("admin.fleet_man_opt_out_tip"))}>${esc(t("admin.fleet_man_opt_out"))}</span>` : "";
 const canToggleManage = x => !!(LIVE && ME && x && !x.mine && x.manage?.can_toggle
-  && (ME.admin ? canOps() : ME.write && ME.fleet_person === x.holder));
+  && ME.fleet_person === x.holder && (ME.admin ? canOps() : ME.write));
 function managePop(x, where = "drw") {
   if (!canToggleManage(x)) return "";
   const on = !!x.manage.on, needResume = on && x.manage.state === "manual_stopped";

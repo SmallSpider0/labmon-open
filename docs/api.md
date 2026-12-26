@@ -149,7 +149,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/worker/start` | 双路径鉴权（`own="worker_ctrl"`）：管理员须在内网入口且具 `deploy`（或 `admin`）作用域（公网回 404），且对个人主机经 `users.need_host_manage` 严格仅放行机主本人（被共享管理员同样 403）；普通用户可用 `project` 令牌或浏览器会话对本人名下独立外部主机（`users.need_external_host`）自助启动 worker（不限内网/公网入口），非本人主机/集群机/公共固定机一律 403；仅主服务可写（备用回 409） |
 | `GET /api/hosts`、`GET /api/client/ca.crt`、`GET /api/client/install.sh`、`GET /api/client/ephemeral.py`、`GET /api/client/agent.py` | `read` |
 | `POST /api/agent/sync`、`GET /api/agent/poll`、`POST /api/agent/ack`、`GET /api/agent/bundle`（出站 HTTPS Agent 主机通道） | 专用主机令牌（`lma_...`，常驻机绑定单台 `host_id`，临时 Agent 绑定 `(host_id, instance_id, project)` 且 25h 硬过期，与账号会话/用户令牌彻底隔离）；仅主服务可用，备用回 409 `standby`；`sync` 上限 16 MiB、`ack` 上限 512 KiB，均支持 `Content-Encoding: gzip` 限额解压（解压前后均不得超限，不支持编码回 415，损坏流回 400），`sync` 另支持两级内容哈希跳过、清单级增量合并与临时 Agent 的 `ephemeral_meta`；临时实例被请求停止时 `poll`/`sync` 秒级返回 `action: "stop"`，释卡待确认期间仅允许收尾 `sync`，确认后吊销临时令牌 |
-| `POST /api/fleet/manage`（组员服务器切换接入本人调度 / 仅监控） | `project`；`own="fleet_manage"`：普通用户仅限持有人本人（`users.need_holder`，非持有人或不存在 403），管理员须具平台操作许可（`users.can_ops`）；仅主服务可写 |
+| `POST /api/fleet/manage`（组员服务器切换接入本人调度 / 仅监控） | `project`；`own="fleet_manage"`：接入和退出均限持有人本人（`users.need_holder`，非持有人或不存在 403），管理员本人另须具平台操作许可（`users.can_ops`）；仅主服务可写 |
 | `POST /api/ephemeral/register`（通用临时 Agent 注册） | `project`；`own="body"`，单请求 ≤ 128 KiB，仅主服务可写（备用回 409 `standby`）；校验 `project` 归属（`users.need_project`），非 Colab 须传非空 `kind`（如 `custom`、`ephemeral`）。旧版缺省 `kind`、`kind=colab` 或自填 `colab_pool` 返回 410（`code=colab_launch_retired`，`error` 含迁移命令）。托管池由供给端校验后在服务内注册。通用实例写临时记录并预置初始 `sched.json`（`standalone=true`、`allowed_projects=[project]`、`lease_deadline=ttl_end`），颁发 25h 有效、绑定 `(host_id, instance_id, project)` 的临时受限 `lma_` Agent 令牌（绝不写入 `hosts.toml`） |
 | `POST /api/ephemeral/push`（推模式临时主机心跳上报） | `project`；校验 `project` 归属（`users.need_project`），单请求 ≤ 128 KiB，仅主服务可写 |
 | `GET /api/ephemeral/colab`、`POST /api/ephemeral/colab`（个人 Colab 额度摘要） | `GET` 要 `read`，`POST` 要 `project` 或浏览器会话（`own="self"`，单请求 ≤ 8 KiB，仅主服务可写）；按登录用户严格隔离，仅本人可见；底层统一落盘至本人默认 1 人池 `colab:<user>`（SQLite v6） |
@@ -730,7 +730,7 @@ GET 的 `scope` 只选数据范围。省略、未知值和普通成员传入的 
 
 | 请求 | 回 |
 |---|---|
-| `GET /api/project/<id>/config` | `{"id", "ver", "text", "files": {位置: 版本}, "archived"}`，头 `ETag: "<ver>"`；没登记 404 |
+| `GET /api/project/<id>/config` | `{"id", "ver", "text", "files": {位置: 版本}, "archived"}`，仅项目主人和负责无主项目的管理员可拉取。返回 `monitor.toml` 原文，`ver` 与 `ETag` 均按原文计算。只读排障他人项目回 403，没登记回 404 |
 | `PUT /api/project/<id>/config {"text", "files": {done_when 的路径: 内容或 null}}`，头 `If-Match: "<上次同步的版本>"` | 成功 `{"id", "ver", "created", "changed", "archived", "msg"}`，头 `ETag` |
 
 - `ver` 是 monitor.toml 文本的 SHA-256 前 16 位；`files` 的键是登记目录 `files/` 下的位置（`config.done_key`），值是内容的版本。

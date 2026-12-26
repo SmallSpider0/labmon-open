@@ -2222,17 +2222,15 @@ class Handler(BaseHTTPRequestHandler):
         raise U.Denied(403, "这件事只有管理员能做（普通用户仅可 drain 本人项目的临时 Agent 主机）")
 
     def _own_fleet_manage(self, r: Route, path: str, who: U.Ident) -> bool:
-        # 组员服务器切换接入调度 / 仅监控（#224）：持有人本人或具平台操作许可的管理员
+        # 组员服务器切换接入调度 / 仅监控（#224）：仅持有人本人，管理员另核平台操作许可
         if who.role == "admin":
             if not U.can_ops(who, self.entry):
-                raise U.Denied(403, "管理员代切换组员服务器接入需在内网入口或开启公网平台操作（命令行需 admin 令牌）")
+                raise U.Denied(403, "管理员切换本人服务器接入需在内网入口或开启公网平台操作（命令行需 admin 令牌）")
         body = self._body()
         if body is None:
             return False
-        if who.role == "admin":
-            U.need_host_manage(who, _str_field(body, "id"))
-        else:
-            U.need_holder(who, _str_field(body, "id"))
+        # 仅监控时主机已退出调度清单，两种状态都按 fleet 持有人核对。
+        U.need_holder(who, _str_field(body, "id"))
         return True
 
     def _own_ephemeral_stop(self, r: Route, path: str, who: U.Ident) -> bool:
@@ -3566,10 +3564,14 @@ class Handler(BaseHTTPRequestHandler):
         if not m:
             return self._get_not_found(path)
         try:
-            got = PJ.get_config(unquote(m[1]))
-        except PJ.Refused as x:
+            pid = unquote(m[1])
+            # 与换主人互斥。全景只读权限不含配置下载，同步原文必须与版本一致。
+            with PJ._reg_locked():
+                U.need_project(who, pid, new_ok=True)
+                got = PJ.get_config(pid)
+        except (PJ.Refused, U.Denied) as x:
             return self._json(x.code, {"error": x.msg})
-        return self._send(200, json.dumps(U.observation(got), ensure_ascii=False, separators=(",", ":")), "application/json", extra={"ETag": f'"{got["ver"]}"'})
+        return self._send(200, json.dumps(got, ensure_ascii=False, separators=(",", ":")), "application/json", extra={"ETag": f'"{got["ver"]}"'})
 
     def _get_project_read(self, who: U.Ident, path: str) -> None:
         m = PROJECT_READ_PATH.fullmatch(path)
@@ -6166,7 +6168,7 @@ ROUTES = [
     _R("GET", HOST_SERIES_PATH.pattern, "read", handler="_get_host_series"),                       # 单机 24h 原始曲线与共享主机历史曲线（#528，复走 users.view_host_series）
     _R("GET", POOL_SERIES_PATH.pattern, "read", handler="_get_pool_series"),                       # 算力池 24h/7d/30d 历史曲线与成员占用按需只读接口（#1153，复走 users.view_pool_series）
     _R("GET", POOL_QUEUE_PATH.pattern, "read", handler="_get_pool_queue"),                         # 算力池等待表按需分页只读接口（#1253，复走 users.view_pool_queue）
-    _R("GET", PROJECT_CONFIG_PATH.pattern, "read", own="new", handler="_get_project_config"),         # 取项目配置（#161、#819）：未登记新项目放行到 handler 回 404，他人已登记仍 403
+    _R("GET", PROJECT_CONFIG_PATH.pattern, "read", own="new", handler="_get_project_config"),         # 取项目配置（#161、#819）：未登记新项目放行到 handler 回 404，他人已登记含管理员只读排障均 403
     _R("GET", PROJECT_READ_PATH.pattern, "read", own="path", handler="_get_project_read"),         # labmon status|disk|records（#52）：只读，普通用户只看自己的项目
     _R("PUT", PROJECT_CONFIG_PATH.pattern, "project", own="new", handler="_put_project_config"),     # 推项目配置（#161）：第一次推的人是主人（#167）
     # 自己的语言、口令、令牌、推送、头像（#167、#458）：只认浏览器会话

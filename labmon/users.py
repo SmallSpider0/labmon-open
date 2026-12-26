@@ -1676,8 +1676,10 @@ def can_write_project(who: Ident, pid: str) -> bool:
 
 
 def can_manage_project_lifecycle(who: Ident, pid: str, action: str) -> bool:
-    """删除还须在登记锁内校验归档版本。"""
-    return who.role == "admin" and (action == "owner" or (action == "delete" and pid in PJ.archived()))
+    """他人项目仅放行已归档项。本人和无主项目由 delete 校验编号、归档状态与版本。"""
+    return who.role == "admin" and (
+        action == "owner" or (action == "delete" and (can_write_project(who, pid) or pid in PJ.archived()))
+    )
 
 
 def need_project_read(who: Ident, pid: str, *, new_ok: bool = False) -> None:
@@ -5398,6 +5400,13 @@ def _pool_member_account(account: str, cfg: dict, users_map: dict | None = None)
             return not cfg.get("owner")
     members = cfg.get("members") or ()
     return "*" in members or account.strip().lower() in members
+
+
+def pool_members(cfg: dict, users_map: dict) -> list[str]:
+    """份额名单含池主。实验室池的隐式管理员仅在另配权重时展示。"""
+    if not cfg.get("owner"):
+        return effective_members(cfg.get("members") or (), users_map)
+    return [name.lower() for name in users_map if _pool_member_account(name, cfg, users_map)]
 
 
 def _admin_proj_meta(snap: dict, pids: set[str]) -> dict[str, dict]:

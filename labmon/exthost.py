@@ -479,7 +479,7 @@ def _norm_weight_policy(
             current = pm[wp]["member_weights"]
             if checked_mw == current:
                 return wp, None, None
-            filtered = effective_weights(pm[wp]["members"], checked_mw)
+            filtered = effective_weights(pm[wp], checked_mw)
             if filtered != current:
                 return wp, None, (wp, filtered)
         return wp, None, None

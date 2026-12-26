@@ -324,7 +324,7 @@ class ServeGetMatrixTest(MediumTest):
             ("/api/queue/ls", {"anon": 401, "alice": 400, "admin": 400}),
             ("/api/queue/log?project=p-alice&host=h1&jobs=q.txt&job=j1", {"anon": 401, "bob": 403}),
             ("/api/projects", {"anon": 401, "alice": 200, "alice_ro": 200, "admin": 200}),
-            ("/api/project/p-alice/config", {"anon": 401, "alice": 200, "bob": 403, "admin": 200}),
+            ("/api/project/p-alice/config", {"anon": 401, "alice": 200, "alice_ro": 200, "bob": 403, "admin": 403}),
             ("/api/project/p-unreg/config", {"anon": 401, "alice": 404, "admin": 404}),
             *((f"/api/project/p-unreg/{cmd}", {"alice": 404, "admin": 404}) for cmd in ("status", "disk", "records")),
             ("/api/project/p-alice/status", {"anon": 401, "alice": 200, "bob": 403, "admin": 200}),

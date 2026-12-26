@@ -2156,7 +2156,7 @@ def _resolve_queue_target(
             if who is not None and who.role != "admin":
                 raise QueueError(403, f"你没有使用算力池 {hid} 的权限或尚未配置可用算力池")
             raise QueueError(404, f"未配置算力池 {hid}")
-        if who is not None and who.role != "admin" and not PO.member(who, pcfg["id"]):
+        if who is not None and (for_write or who.role != "admin") and not PO.may_use_pool(who, pcfg):
             raise QueueError(403, f"你没有使用算力池 {hid} 的权限")
         if not pcfg.get("active_hosts"):
             raise QueueError(409, f"算力池「{cast(dict, pcfg)['label']}」（{cast(dict, pcfg)['host_id']}）目前没有在用主机")
