@@ -540,8 +540,8 @@ pool = "{first['pool']}"
         ids = [f"10-{p1}", f"10-{p2}"]
         self._init_op(ids)
         events: list[str] = []
-        # 2 卡持续明确容量拒绝（wait_s=0.6 时共尝试 3 次后耗尽短窗重试），立即 0 休眠抢回 1 卡保底成功
-        effects: list[object] = [P.Refused("资源不足")] * 3 + [{"id": "j-fb-1g"}]
+        # 2 卡持续明确容量拒绝（wait_s=0.6 时共尝试 5 次后耗尽短窗重试），立即 0 休眠抢回 1 卡保底成功
+        effects: list[object] = [P.Refused("资源不足")] * 5 + [{"id": "j-fb-1g"}]
         cli, payloads = self._make_cli(p1, p2, events, submit_effects=effects)
         hosts_stub = {"holder": Mock(), "add": Mock(), "remove": Mock(), "add_mine": Mock(), "return_mine": Mock()}
         with patch.object(FO._Run, "human", side_effect=lambda: events.append("human")), \
@@ -555,7 +555,7 @@ pool = "{first['pool']}"
                          tcp=lambda *_: False, hosts=hosts_stub, clear_ovr=lambda *a, **k: (True, ""))
         op = FO.op()
         self.assertIsNone(op.get("error"), op)
-        self.assertEqual(payloads[-1]["cloneTaskRoleVOList"][0]["allocatedQuantity"], 1)
+        self.assertEqual([FB.gpus_of_clone(p) for p in payloads], [2] * 5 + [1])
         self.assertTrue(op["conn"]["fallback_single_used"])
         self.assertEqual((op["conn"]["gpus"], op["conn"]["target_gpus"]), (1, 2))
         self.assertEqual(self.notify.call_args[0][0][0].key, "notify.merge_fallback")

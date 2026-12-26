@@ -42,6 +42,7 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Container, Iterable, Iterator, Literal, Mapping, Protocol, Sequence, TypeVar, TypeVarTuple, TypedDict, Unpack, cast, overload
 
 from . import i18n
@@ -155,11 +156,11 @@ SYNC_UNLISTED_DETAIL_LIMIT = 20                         # 单次核对最多只�
 RECOVER_WAIT_POOL_DELAYS_S = (FAULT_RECHECK_S,)
 RECOVER_FALLBACK_S = 180
 OP_GRACE_S = 240                 # 平台操作刚收尾或中途已发停/提请求后的交接宽限窗（4 分钟，覆盖容器重启与首次采集交接，#1150）
-FAST_STOP_POLL_S = 1.0           # 续租/换人/换节点停旧确认的高频单作业轮询间隔（秒，仅用于 stop_job，#1507）
+FAST_STOP_POLL_S = 0.2           # 续租/换人/换节点停旧确认的高频单作业轮询间隔（秒，仅用于 stop_job，#1507）
 FAST_CAPACITY_RETRY_S = 4.0      # 停旧后 0 休眠直发遇平台池计数异步释放延迟导致明确容量拒绝的乐观重试短窗（秒，#1507）
-FAST_CAPACITY_RETRY_INTERVAL_S = 0.4  # 上述短窗内的乐观重试间隔（秒，#1507）
-MERGE_STOP_POLL_S = 0.2          # 并发确认旧作业终态的间隔（秒）
-MERGE_CAPACITY_RETRY_INTERVAL_S = 0.15
+FAST_CAPACITY_RETRY_INTERVAL_S = 0.15  # 上述短窗内的乐观重试间隔（秒，#1507）
+MERGE_STOP_POLL_S = FAST_STOP_POLL_S
+MERGE_CAPACITY_RETRY_INTERVAL_S = FAST_CAPACITY_RETRY_INTERVAL_S
 MERGE_TARGET_CAPACITY_RETRY_S = 1.5  # 开启单卡保底时给多卡提交的重试窗口
 MERGE_SPEC_PROBE_TIMEOUT_S = 0.4  # 单次余量探测最多占用的秒数
 MERGE_SPEC_PROBE_DELAY_S = 0.3   # 等待同节点各卡异步释放，也是两次探测的最短间隔
@@ -2924,13 +2925,14 @@ def find_old(cli: P.Client, s: dict, human: Callable[[], None]) -> tuple[dict | 
 
 
 def stop_job(r: _Run, cli: P.Client, key: str, j: dict, name: str, wait_s: float, poll: float, *,
-             hid: str | None = None, pool: str = "", before_stop: Callable[[], None] | None = None) -> None:
+             hid: str | None = None, pool: str = "", before_stop: Callable[[], None] | None = None,
+             record_stopped: bool = True) -> None:
     """停掉平台上的作业 j、等它停下（优先按原作业 ID 轮询 cli.roles 直至全部角色终态，角色空/404/未知时回退受控列表核实）。
     - 实际调用 cli.stop 前复核主备租约（LS.primary）；
     - cli.stop 遇 P.Refused 立即撤回 stop_sent 与 R.abort 并上抛；遇 P.AuthError 按原有 hid 语义撤回并上抛；
     - cli.stop 遇 P.TransientError/OSError（如多卡容器停机响应超时/连接断开）记 stop_ack=False、保留 stop_sent 并直接转入轮询确认，
       且在未收到停机确认（stop_ack=False）时严禁仅凭空列表判定已停，必须见到明确终态或超时报错（保留 stop_sent=True）；
-    续租与换人、关机、抢卡退役共用。进度记进 op.json 这一台（key）：stop_sent（停止请求已发）→ stopped（确认停下）。"""
+    默认在 op.json 依次记录 stop_sent、stopped。停旧后立即提交时由提交护栏合写 stopped。"""
     r.human()
     if before_stop is not None:
         before_stop()
@@ -3012,7 +3014,43 @@ def stop_job(r: _Run, cli: P.Client, key: str, j: dict, name: str, wait_s: float
         if last_transient and "还没停下" in str(exc):
             raise P.PlatformError(f"{exc}（期间停机确认查询遇瞬态异常：{last_transient[0]}）") from None
         raise
-    _srv(key, stopped=True)
+    if record_stopped:
+        _srv(key, stopped=True)
+
+
+@contextmanager
+def _stopped_handoff(
+    r: _Run, key: str, job: dict | None, mark_off: Callable[[], None] | None = None,
+) -> Iterator[tuple[tuple[str, ...], Callable[[str | None, float], None] | None]]:
+    """本次确实停旧时，把终态并入提交护栏，收到回执再推进步骤。"""
+    if job is None:
+        yield (), None
+        return
+    finished = False
+
+    def submitted(_jid: str | None = None, _sent_at: float = 0) -> None:
+        nonlocal finished
+        if finished:
+            return
+        finished = True
+        try:
+            if mark_off is not None:
+                mark_off()
+        finally:
+            r.step(f"{_created(job)} 创建的已停")
+
+    try:
+        yield (key,), submitted
+    except Exception:
+        if not finished:
+            # 提交前失租可能尚未写护栏。拒收或响应丢失时也要把错误留在提交步骤。
+            if not load_json(F.state_file("op.json"), {}).get("servers", {}).get(key, {}).get("stopped"):
+                _srv(key, stopped=True)
+            try:
+                submitted()
+            except Exception as exc:
+                log(f"停旧后补记 {key} 失败：{exc!r}")
+        raise
 
 
 def _fail_detail(d: dict, limit: int = 250) -> str:
@@ -3269,7 +3307,7 @@ def _send_submit_request(
     submit_t = now_fn()
     if on_before_submit is not None:
         on_before_submit()
-    # 合并只写一次。所有旧机的终态和新作业的防重提标记一起持久化。
+    # 旧机终态和新作业防重提标记在同一次写入中持久化。
     _srv(key, stopped_ids=stopped_ids, submit_sent=True)
 
     def _revert_guard() -> None:
@@ -4080,6 +4118,7 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
             hid = C.fleet_host_id(s) or sid
             scm_slot = C.is_scm_slot(s)
             before_inv: P.JobInventory | None = None
+            guard_token = secrets.token_hex(6)
             if stopped:
                 quota_notes: list[str] = []
                 if _pool_limit(cfg, s["pool"])[1] is not None:
@@ -4096,18 +4135,18 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
                 # 停旧前完成基线采样，停机终态确认后 0 休眠直发新作业，消除停旧到交新空档（#1507）
                 r.human()
                 before_inv = _snapshot_before_submit(r, cli, name, s["pool"])
-                stop_job(r, cli, sid, j, name, wait_s, stop_poll, hid=hid if scm_slot else None, pool=s["pool"])
-                r.step(f"{_created(j)} 创建的已停")
-            guard_token = secrets.token_hex(6)
-            new = submit_job(
-                r, cli, sid, c, name, s["pool"], wait_s, poll, old_jid=P.job_id(j), port=s["port"],
-                before_inv=before_inv,
-                retry_capacity_s=0.0 if stopped else min(wait_s, FAST_CAPACITY_RETRY_S),
-                on_before_submit=lambda _sid=sid, _tok=guard_token: _mark_recover_submitting(
-                    _sid, None, board_now() if t is None else t, source="renew", guard_token=_tok,
-                ),
-                on_refused=lambda _sid=sid, _tok=guard_token: _clear_renew_submit_guard(_sid, guard_token=_tok),
-            )
+                stop_job(r, cli, sid, j, name, wait_s, stop_poll, hid=hid if scm_slot else None,
+                         pool=s["pool"], record_stopped=False)
+            with _stopped_handoff(r, sid, None if stopped else j) as (stopped_ids, submitted):
+                new = submit_job(
+                    r, cli, sid, c, name, s["pool"], wait_s, poll, old_jid=P.job_id(j), port=s["port"],
+                    before_inv=before_inv, stopped_ids=stopped_ids, on_submitted=submitted,
+                    retry_capacity_s=0.0 if stopped else min(wait_s, FAST_CAPACITY_RETRY_S),
+                    on_before_submit=lambda _sid=sid, _tok=guard_token: _mark_recover_submitting(
+                        _sid, None, board_now() if t is None else t, source="renew", guard_token=_tok,
+                    ),
+                    on_refused=lambda _sid=sid, _tok=guard_token: _clear_renew_submit_guard(_sid, guard_token=_tok),
+                )
             t1 = board_now() if t is None else t
             marker = _record_running(s, new, c, "续租", t1, old_jid=P.job_id(j))
             _clear_renew_submit_guard(sid, guard_token=guard_token, on_success=True)
@@ -5216,7 +5255,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
     """后台线程：关机（off）、换人（swap：同一个池，停旧作业后立刻开新的，沿用端口，可选换规格）、
     换节点（move：同人同池，停旧作业后立刻按新规格开新的，端口按现有规则挑）、开机（open：在一个池开新的，可选规格；关了机的已删掉登记，#632）。
     登录 → 核对（_old_job：探旧服务器、在平台上找到旧作业；_new_job：拼好新作业并逐项核对），有一项不对就什么都不动 →
-    停旧前预采基线（swap/move）→ 停旧作业（stop_job，按 fast=1s 高频单作业确认终态；停下就记关机或归还，_mark_off）→ 关机到此为止（删掉登记）；
+    停旧前预采基线（swap/move）→ 停旧作业（stop_job）→ 关机立即记归还或删登记，换人、换节点等提交回执后再记旧机停机；
     0 休眠直发新作业（遇释放同步延迟容量拒绝在短窗内乐观重试）、等运行（submit_job）→ 登记新服务器（_adopt）→ 等 ssh、开保活 → 给出连接命令。出错停在那一步，不自动重试。
     旧服务器可以是自用主机：worker 有任务在跑就拒绝（先在主机页暂停队列），停了作业后标成已归还；
     新的使用人是自己时（或自用主机换节点），开好的服务器接成自用主机（也先开保活，worker 由看板下一轮采集拉起），并清掉同 id 遗留的借用指令（guest、target=borrow 的 deadline）。
@@ -5276,23 +5315,26 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
                 # 停旧前提前采样新作业名/目标池基线，停机确认后 0 休眠直发新作业（#1507）
                 r.human()
                 before_inv = _snapshot_before_submit(r, cli, cast(dict, plan)["job"], cast(dict, plan)["pool"])
-            stop_job(r, cli, key, cast(dict, oj), old["job"], wait_s, fast, pool=old["pool"])
+            stop_job(r, cli, key, cast(dict, oj), old["job"], wait_s, fast, pool=old["pool"], record_stopped=kind == "off")
             stopped = True
-            _mark_off(hosts, old, oj, time.time() if t is None else t, drop=kind == "off")
+            t_stop = time.time() if t is None else t
             if kind == "off":
+                _mark_off(hosts, old, oj, t_stop)
                 r.done("已停；自用主机已标成归还，看板不再连它" if old.get("mine") else "已停；已从清单删掉登记（开机参数、事件与用量留着）")
                 _operation_receipt(account, i18n.notice("shutdown", holder=old['holder'], id=sid0))
                 return
-            r.step(f"{_created(cast(dict, oj))} 创建的已停")
+            mark_off = partial(_mark_off, hosts, old, oj, t_stop, drop=False)
         else:
+            mark_off = None
             r.human()
         # 关机分支已返回，开机、换人和换节点都已完成新作业核对。
-        nj = submit_job(
-            r, cli, key, cast(dict, plan)["c"], cast(dict, plan)["job"], cast(dict, plan)["pool"], wait_s, poll,
-            old_jid=P.job_id(oj) if oj else None, port=cast(dict, plan)["port"],
-            before_inv=before_inv,
-            retry_capacity_s=min(wait_s, FAST_CAPACITY_RETRY_S) if (old and kind in ("swap", "move")) else 0.0,
-        )
+        with _stopped_handoff(r, key, oj, mark_off) as (stopped_ids, submitted):
+            nj = submit_job(
+                r, cli, key, cast(dict, plan)["c"], cast(dict, plan)["job"], cast(dict, plan)["pool"], wait_s, poll,
+                old_jid=P.job_id(oj) if oj else None, port=cast(dict, plan)["port"],
+                before_inv=before_inv, stopped_ids=stopped_ids, on_submitted=submitted,
+                retry_capacity_s=min(wait_s, FAST_CAPACITY_RETRY_S) if stopped_ids else 0.0,
+            )
         r.human()
         new, conn = _adopt(
             cli, cfg, kind, prev, roles, cast(dict, plan), nj, cast(str, name),
