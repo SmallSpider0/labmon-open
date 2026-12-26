@@ -2266,14 +2266,15 @@ function googleEmailSec(M) {
 }
 function accPushHintBanner() {
   if (!isPushMissing()) return "";
-  return `<div class="push-rec-bar account-push-hint" role="status" data-acc-push-hint="1">`
-    + `<div class="push-rec-body">`
-    + `<span class="push-rec-title">${esc(t("member.acct_push_hint_title"))}</span>`
-    + `<span class="push-rec-reason">${esc(t("member.acct_push_hint_reason"))}</span>`
-    + `</div>`
-    + `<div class="push-rec-acts">`
-    + `<a class="btn pri mini-btn" href="#/me/push">${esc(t("member.acct_push_hint_go"))}</a>`
-    + `</div></div>`;
+  return pushRecommendBanner({
+    scene: "account_overview",
+    title: t("member.acct_push_hint_title"),
+    reason: t("member.acct_push_hint_reason"),
+    ctaLabel: t("member.acct_push_hint_go"),
+    href: "#/me/push",
+    cls: "account-push-hint",
+    dismissible: false,
+  });
 }
 function mePage(tab, r = null) {
   if (!LIVE || !ME) return `<div class="card"><div class="empty">${esc(t("member.acct_me_offline"))}</div></div>`;

@@ -54,7 +54,7 @@
 ### 150. 个人推送配置与发送及未配推送/未连 CLI 引导判定
 
 - **唯一实现（全量）**：`service.set_user_push` / `user_push` / `push_view` / `user_push_test` / `notify`（复用 `push.py`）；`isPushConfigured` / `activeCliTokens` / `hasActiveCliToken`（common.js）；`isPushMissing`（overview_js/core.js）；`accPushHintBanner`（overview_js/account.js）
-- **口径**：**个人推送配置与发送**：各账号独立配置 `notify.d/<账号>.toml`，页面仅显示打码目标，发送与防 SSRF 复用 `push.py`。`push.preferences` 校验例行回执与免打扰，`dnd_active` 按北京时间判定每日免打扰时段，支持跨午夜。字段见[推送接口](../api.md)。未配推送提醒与强引导统一复用 `common.js` 的 `isPushConfigured` / `pushRecommendBanner` / `pushRecommendDismissed` / `dismissPushRecommend`（支持 `ttlMs` 限时暂隐）与 `overview_js/core.js` 的 `isPushMissing`：覆盖总览主页「新手上手清单」（`homeChecklistCard`，未配推送仅 24 小时暂隐）、侧边栏与移动端「更多」常驻红点（`navModel`）、「我的账号」顶部「通知推送」页签红点（`meTabs`）、「账号与安装」页内轻量引导条（`accPushHintBanner`）及进入 `#/me/push` 自动展开配置表单（`accLeave`）、Colab 共享池池主与本人项目页顶部轻引导条（`projectPushBanner`）。
+- **口径**：**个人推送配置与发送**：各账号独立配置 `notify.d/<账号>.toml`，页面仅显示打码目标，发送与防 SSRF 复用 `push.py`。`push.preferences` 校验例行回执与免打扰，`dnd_active` 按北京时间判定每日免打扰时段，支持跨午夜。字段见[推送接口](../api.md)。未配推送提醒与强引导统一复用 `common.js` 的 `isPushConfigured` / `pushRecommendBanner`（支持 `ttlMs` 限时暂隐与 `dismissible: false` 常驻无关闭态）/ `pushRecommendDismissed` / `dismissPushRecommend` 与 `overview_js/core.js` 的 `isPushMissing`：覆盖总览主页「新手上手清单」（`homeChecklistCard`，未配推送仅 24 小时暂隐）、侧边栏与移动端「更多」常驻红点（`navModel`）、「我的账号」顶部「通知推送」页签红点（`meTabs`）、「账号与安装」页内轻量引导条（`accPushHintBanner` 仅做场景判定并调用 `pushRecommendBanner({..., dismissible: false})`）及进入 `#/me/push` 自动展开配置表单（`accLeave`）、Colab 共享池池主与本人项目页顶部轻引导条（`projectPushBanner`）。
 
 <a id="c151"></a>
 ### 151. 客户端分发、自动更新、旧版清理与 skill 同步/漂移体检

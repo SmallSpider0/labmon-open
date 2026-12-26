@@ -342,6 +342,12 @@ module.exports = function register(ctx) {
     CExp.localStorage.setItem("labmon_push_dismiss_ttl_old", "1");
     ok(run(CExp, `pushRecommendDismissed("ttl_old", ${ttl})`) === false, "带 ttlMs 时旧永久标记 1 不应阻断恢复");
     ok(run(CExp, `pushRecommendDismissed("ttl_old")`) === true, "不传 ttlMs 时维持原有永久标记兼容");
+    // dismissible: false 忽略暂隐状态且不渲染关闭按钮
+    run(CExp, 'dismissPushRecommend("perm_demo")');
+    const hPerm = run(CExp, `pushRecommendBanner({scene: "perm_demo", reason: "常驻引导", ttlMs: ${ttl}, dismissible: false})`);
+    has(hPerm, 'data-push-rec="perm_demo"', "dismissible=false 即使已暂隐仍应展示");
+    ok(!hPerm.includes("data-push-rec-dismiss"), "dismissible=false 不得渲染关闭按钮");
+    ok(!hPerm.includes("data-push-rec-ttl"), "dismissible=false 不得附带 ttl 属性");
   });
   t("common", "#1251/#1266 全站 24 色高对比色板、活跃优先占前 12 主色、person_colors 优先消费与离线/旧快照无碰撞兜底", () => {
     once("personColor");
