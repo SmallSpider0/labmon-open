@@ -605,11 +605,32 @@ def host_check(snap: dict, started: dict) -> tuple[bool, str]:
     return good, "；".join(parts) or "没有主机"
 
 
+_SCRIPT_TAG_RE = re.compile(r"<script\b([^>]*)>([\s\S]*?)</script>", re.IGNORECASE)
 _ASSET_REF_RE = re.compile(r'''(?:src|href)="((?:\.\./)*assets/[A-Za-z0-9._-]+)"''')
+_ASSET_URL_RE = re.compile(r"^(?:\.\./)*assets/([A-Za-z0-9][A-Za-z0-9._-]*)$")
+_LAZY_MODULES_RE = re.compile(r"window\.__LABMON_LAZY_MODULES__\s*=\s*([^;]*);")
+
+
+def html_assets(html: str) -> set[str]:
+    """提取 HTML 中引用的带哈希静态资源文件名（src/href 与 __LABMON_LAZY_MODULES__，#460、#1796）。"""
+    assets = {ref.rsplit("/", 1)[-1] for ref in _ASSET_REF_RE.findall(html)}
+    for attrs, body in _SCRIPT_TAG_RE.findall(html):
+        if re.search(r'\btype\s*=\s*["\']?application/json\b|\bsrc\s*=', attrs, re.IGNORECASE):
+            continue
+        for raw in _LAZY_MODULES_RE.findall(body):
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("__LABMON_LAZY_MODULES__ 不是对象")
+            for rel in data.values():
+                m = _ASSET_URL_RE.match(rel) if isinstance(rel, str) else None
+                if not m:
+                    raise ValueError(f"非法的懒加载脚本地址：{rel!r}")
+                assets.add(m.group(1))
+    return assets
 
 
 def page_check(snap: dict) -> tuple[bool | None, str]:
-    """把看板上的工作台与各项目页（及其外链的带哈希静态资源，#460）下载到临时目录（布局同看板服务），交给 smoke.js 渲染。"""
+    """把看板上的工作台与各项目页（及其外链的带哈希静态资源，#460、#1796）下载到临时目录（布局同看板服务），交给 smoke.js 渲染。"""
     with tempfile.TemporaryDirectory(prefix="labmon-deploy-") as tmp:
         site = Path(tmp)
         want = {"index.html": "/", "overview.json": "/overview.json", "records.json": "/records.json?cats"}
@@ -624,8 +645,10 @@ def page_check(snap: dict) -> tuple[bool | None, str]:
             (site / f).parent.mkdir(parents=True, exist_ok=True)
             (site / f).write_bytes(body)
             if f.endswith(".html"):
-                for ref in _ASSET_REF_RE.findall(body.decode("utf-8", "ignore")):
-                    assets.add(ref.rsplit("/", 1)[-1])
+                try:
+                    assets.update(html_assets(body.decode("utf-8", "ignore")))
+                except ValueError as e:
+                    return False, f"解析 {u} 的静态资源清单失败：{e}"
         for name in sorted(assets):
             u = f"/assets/{name}"
             code, body = http("GET", u)
