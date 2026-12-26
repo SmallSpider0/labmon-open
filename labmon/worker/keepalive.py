@@ -1212,7 +1212,7 @@ class KeepaliveMixin:
         a = self.away()
         if a:
             self.away_end = {"until": a, "t": round(t), "why": why}
-            self.event("guest", "对方说好 %s 前不用，现在回来了（%s）：恢复按预留借卡" % (_C.now_str(a)[5:16], why), what=[why])
+            self.event("guest", "对方说好 %s 前不用，现在回来了（%s）：恢复按预留借卡" % (_C.short_tz(a), why), what=[why])
 
     def away_state(self):
         """状态的 guest.away：{until: 说好不用到几点, end: 作废的时刻（没作废为 None）, why}；指令没带 away 为 None。"""
@@ -1328,7 +1328,7 @@ class KeepaliveMixin:
         self.back_since = {key: self.back_since.get(key, t) for key in self.back_last}
         if bool(over) != bool(self.back):
             self.event("guest", "借来的主机上对方用得比预留多（%s）：这部分不再放新任务" % "；".join(over.values()) if over else
-                       "对方说好 %s 前不用：不再按预留挡，照常放行" % _C.now_str(away)[5:16] if away else
+                       "对方说好 %s 前不用：不再按预留挡，照常放行" % _C.short_tz(away) if away else
                        "对方回到预留以内，%d 分钟后恢复放行" % (_C.GUEST_QUIET_S / 60), what=list(over.values()))
         self.back = over
 

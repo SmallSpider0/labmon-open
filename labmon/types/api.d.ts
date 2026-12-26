@@ -219,7 +219,7 @@ export interface HostEntry extends HostDisplay {
     }[]} | null;
     running?: readonly WorkerJob[];
     external?: readonly WorkerJob[];
-    waiting?: readonly (WorkerJob & {state?: string; why?: string})[];
+    waiting?: readonly (WorkerJob & {state?: string; why?: string; held?: string | null; held_at?: number})[];
     gpu_procs?: readonly {uuid?: string; mb?: number; owner?: string; person?: string | null; job?: string; project?: string; pid?: number; hpid?: number; comm?: string; ka?: boolean; t0?: number}[];
   } | null;
 }

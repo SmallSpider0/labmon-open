@@ -271,7 +271,7 @@ class FitHost:
         return "这台%s已等 %d 分钟（等了 %d 分钟以上的不再被越过），%s → 排在它后面，此刻不放" % (
             " %s 的 %s " % (bp, bn) if bp == x["project"] else "他项任务",
             (t - b["since"]) / 60, pol["cap"] / 60,
-            "它预计 %s 能放行，这一行%s跑不完" % (_C.now_str(b["_until"])[5:16], "预计 %d 分钟、那之前" % x["dur"] if x["dur"] is not None else "不知道要跑多久、算作那之前")
+            "它预计 %s 能放行，这一行%s跑不完" % (_C.short_tz(b["_until"]), "预计 %d 分钟、那之前" % x["dur"] if x["dur"] is not None else "不知道要跑多久、算作那之前")
             if b["_until"] else "它何时能放行推不出，后面的一律让位")
 
     def open(self, r, e, x, t, row=True):

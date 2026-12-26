@@ -100,6 +100,23 @@ class DepsTest(UnitBase, LargeTest):
                          ("wait", "等 again 跑完（预计 %s）" % self.m.now_str(now + 3600)[5:16]))
 
     @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
+    @unittest.skipUnless(hasattr(time, "tzset"), "需要切换进程时区")
+    def test_utc_lease_deadline_waiting(self):
+        from tests.test_cross_timezone import _tz
+        from labmon import users
+        from labmon.worker import common
+        with _tz("UTC"):
+            at = self.hosts.freeze(1800000000) + 420 * 60
+            qs = self.hosts.queues({"a": ["long|true # gpus=0 est_min=364"]}, "pa")
+            write_atomic(Path(self.w.p.sched), json.dumps(dict(lease_deadline=at)))
+            self.w.tick(qs, True)
+            row, = json.loads(Path(self.w.p.status).read_text())["waiting"]
+            self.assertEqual((row["held"], row["held_at"]), ("deadline", at))
+            self.assertIn("+00:00", row["why"])
+            self.assertEqual(users._clean_waiting_row(row, {"pa"})["held_at"], at)
+            self.assertNotIn("held_at", users._anon_waiting(row))
+            self.assertIn("+00:00", common.ovr_text(dict(kind="deadline", target="lease", at=at)))
+
     def test_tick_holds_back_until_deps_done(self):
         # b1 等 a1：a1 在跑时 b1 不放行、不排位，等待项标 dep；a1 跑完（.done）后下一轮放行。c1 等的不存在：标 missing，记 dep 事件
         qs = self.hosts.queues({"a": ["a1|sleep 1   # gpus=0 est_min=1"], "b": ["b1|sleep 30   # gpus=0 after=a1"], "c": ["c1|true   # gpus=0 after=nope"]}, "pa")

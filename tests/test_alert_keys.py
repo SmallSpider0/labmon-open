@@ -249,6 +249,20 @@ class AlertKeysUnificationTest(MediumTest):
         self.assertIn("host_down:h-ag", keys_off)
         self.assertIn("host_down:colab-lost:i-lost", keys_off)
 
+    def test_hourly_agent_lease_cut(self):
+        host = EP._agent_host_cfg(dict(host_id="vm", project="p-u8", colab_pool="colab:demo"))
+        q = dict(id="q1", host="vm", name="训练", root="/work", jobs="jobs.txt", type="gpu_queue",
+                 discover=False, reg=False, hide_done_hours=24)
+        cfg = self._proj_cfg([host], [q])
+        now = time.time()
+        raw = dict(jobs=[dict(name="long", cmd="true", est_min=364)], marks={}, log_tail=[], lock_alive=False,
+                   current=[], activity=now, worker=dict(wait="租期截止前跑不完", held="deadline"))
+        probe = dict(t=now, gpu=[], gpu_procs=[], checks=[], queues=dict(q1=raw))
+        snap = C.build(cfg, {"vm": (probe, None)}, self.d / "hourly", dict(ok=True, since=None), {"hosts": []})
+        item, = [a for a in snap["alerts"] if a["key"] == "host_cut:q1:vm"]
+        self.assertEqual(item["to"], "both")
+        self.assertIn("按时计费", item["msg"])
+
     def test_external_lease_host_expiring_and_host_cut(self):
         """外租短租主机（platform_kind='other' + lease_until）触发 host_expiring（24h/6h 两档）与 host_cut；SCM 主机不触发。"""
         out_dir = self.d / "out_ext"

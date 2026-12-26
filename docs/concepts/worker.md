@@ -201,7 +201,7 @@
 ### 117. 等待原因结构化字段
 
 - **唯一实现（全量）**：`worker.queue.check_needs` / `need_mounts` / `local_need` / `local_deps`、`Worker.missing` / `scan_local`、`renew.loss_of`
-- **口径**：**等待原因结构化字段**：`miss` 标记放行前缺少且无法补齐的文件。`worker.queue.local_need` 按真实路径匹配最深的本地临时目录或共享挂载点，同根按共享盘处理，`local_deps` 只汇总现有本地文件及其补法。`renew.loss_of` 读取 `local.jobs` 的 `heal` 和 `how` 判断续租风险。
+- **口径**：**等待原因结构化字段**：`sched.override_reason` 附带命中的截止时刻，`write_status` 透传 `held_at`（Unix 秒），`common.short_tz` 保留文本时区偏移。`miss` 标记放行前缺少且无法补齐的文件。`worker.queue.local_need` 按真实路径匹配最深的本地临时目录或共享挂载点，同根按共享盘处理，`local_deps` 只汇总现有本地文件及其补法。`renew.loss_of` 读取 `local.jobs` 的 `heal` 和 `how` 判断续租风险。
 
 <a id="c122"></a>
 ### 122. 自动归组前缀正则
