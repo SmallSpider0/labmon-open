@@ -446,6 +446,7 @@ def fair_rank_state(
     *,
     gpu_run: Iterable[str] | None = None,
     gpu_wait: Iterable[str] | None = None,
+    priority_pks: Iterable[str] = (),
 ) -> dict[str, Any]:
     """基于 worker 公平份额 share 计算竞争期用量 puse、有效总账面 cuse_sum、竞争人数/总权重 cpeople_n/cpeople_w、顺位 ranks 与半衰期 hl_h（pool.tick 与 overview.sched_view 共用唯一实现，#1151）。
     - 当 sh 为空（本作用域尚无有效 share）时明确返回 has_share=False（不伪造 0 用量与虚假并列 #1），同时仍按实时 gpu_run/gpu_wait 返回 contended；
@@ -507,6 +508,9 @@ def fair_rank_state(
             if pk in corrupt_pks or pk in comp_entries:
                 continue
             comp_entries[pk] = (puse.get(pk, 0.0), _w_of(pk))
+    # 非抢占优先者保留真实用量，不参与公平顺位与应得比例。
+    for pk in priority_pks:
+        comp_entries.pop(pk, None)
     ranks = fair_ranks(comp_entries)
     crank_n = len(comp_entries) if len(comp_entries) >= 2 else 0
     raw_cuse_sum = sum(cuse_valid.values())

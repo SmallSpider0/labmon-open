@@ -829,10 +829,11 @@ function _ciKey(obj, n) {
 }
 /**
  * 共享主机与共有池共用的成员身份模型（唯一实现）：按小写账号去重；显式成员里的管理员只进管理员行；
- * 候选已正常加载（ready）时查无此人的显式成员才标 unknown，且不进权重条与预计卡数；全员开放时不再列查无此人的旧成员。
- * @param {{users?: any[], admins?: any[], members?: Iterable<string>, allMembers?: boolean, weights?: Record<string, number>, weightAdmins?: Set<string> | null, ready?: boolean}} [o]
+ * 候选已正常加载（ready）时查无此人的显式成员才标 unknown，且不进权重条与预计卡数；全员开放时不再列查无此人的旧成员；
+ * excludeAdmins 为 true 时（共有池开启管理员非抢占优先）权重列表与候选按钮排除管理员，份额仅在普通成员间归一化到 100%。
+ * @param {{users?: any[], admins?: any[], members?: Iterable<string>, allMembers?: boolean, weights?: Record<string, number>, weightAdmins?: Set<string> | null, ready?: boolean, excludeAdmins?: boolean}} [o]
  */
-function memberModel({users = [], admins = [], members = [], allMembers = false, weights = {}, weightAdmins = null, ready = true} = {}) {
+function memberModel({users = [], admins = [], members = [], allMembers = false, weights = {}, weightAdmins = null, ready = true, excludeAdmins = false} = {}) {
   const lowOf = x => String(x || "").trim().toLowerCase();
   const userBy = new Map(), admBy = new Map(), memBy = new Map();
   for (const a of admins) { const low = lowOf(a?.name); if (low && !admBy.has(low)) admBy.set(low, a); }
@@ -857,13 +858,13 @@ function memberModel({users = [], admins = [], members = [], allMembers = false,
   if (allMembers) for (const [low, u] of userBy) add(low, u, false);
   else for (const [low, nm] of memBy) {
     if (userBy.has(low)) add(low, userBy.get(low), false);
-    else if (admBy.has(low)) add(low, admBy.get(low), true);
+    else if (admBy.has(low)) { if (!excludeAdmins) add(low, admBy.get(low), true); }
     else if (!ready) add(low, {name: nm}, false);
   }
-  for (const [low, a] of admBy) if (weightAdmins?.has(low) || custom(low)) add(low, a, true);
+  if (!excludeAdmins) for (const [low, a] of admBy) if (weightAdmins?.has(low) || custom(low)) add(low, a, true);
   const totW = wRows.reduce((acc, r) => acc + r.weight, 0);
   wRows.forEach((r, i) => { r.idx = i; r.pct = totW > 0 ? +(100 * r.weight / totW).toFixed(1) : 0; });
-  const adminsLeft = [...admBy].filter(([low]) => !seen.has(low)).map(([low, a]) => item(a, low));
+  const adminsLeft = excludeAdmins ? [] : [...admBy].filter(([low]) => !seen.has(low)).map(([low, a]) => item(a, low));
   return {rows, wRows, totW, adminsLeft, adminLows: new Set(admBy.keys())};
 }
 /**
@@ -3180,15 +3181,17 @@ function poolUserViewData(p, hostsById = null) {
     }
     const isSelf = !!r?.self;
     const isOther = !isSelf && !!r?.other;
+    const isPri = !!r?.admin_priority;
     // 他人缺失 crank / puse 时严禁回退到本人数据（#1187）：缺项保持 null 显示「—」
-    const rCrank = Number.isInteger(r?.crank) && r.crank >= 1 && poolCrankN >= 2 ? r.crank : (isSelf ? myCrank : null);
+    const rCrank = isPri ? null : (Number.isInteger(r?.crank) && r.crank >= 1 && poolCrankN >= 2 ? r.crank : (isSelf ? myCrank : null));
     const rPuse = typeof r?.puse === "number" && Number.isFinite(r.puse) ? Math.max(0, r.puse) : (isSelf ? myPuse : null);
-    const rWeight = typeof r?.weight === "number" && Number.isFinite(r.weight) && r.weight > 0 ? r.weight : null;
-    const rDeserved = typeof r?.deserved === "number" && Number.isFinite(r.deserved) ? Math.max(0, r.deserved) : null;
+    const rWeight = isPri ? 0 : (typeof r?.weight === "number" && Number.isFinite(r.weight) && r.weight > 0 ? r.weight : null);
+    const rDeserved = isPri ? 0 : (typeof r?.deserved === "number" && Number.isFinite(r.deserved) ? Math.max(0, r.deserved) : null);
     return {
       anon: false,
       other: isOther,
       self: isSelf,
+      admin_priority: isPri,
       user: isSelf ? String(r?.user || "") : "",
       name: String(r?.name || (isSelf ? (r?.user || t("member.sh_me")) : t("member.sh_other_member"))),
       gpus,
@@ -3212,7 +3215,7 @@ function poolUserViewData(p, hostsById = null) {
     myGpus,
     myRunning: ms ? Number(ms.running || 0) : null,
     myQueued: ms ? Number(ms.queued || 0) : null,
-    myWeight: ms && Number(ms.weight) > 0 ? Number(ms.weight) : 1,
+    myWeight: ms?.admin_priority ? 0 : (ms && Number(ms.weight) > 0 ? Number(ms.weight) : 1),
     deservedAll: ms ? Math.max(0, Number(ms.deserved_all || 0)) : null,
     deservedActive: ms ? Math.max(0, Number(ms.deserved_active || 0)) : null,
     activeW: typeof p.active_w === "number" ? p.active_w : 0,

@@ -6158,4 +6158,235 @@ function registerRecoverPolicy(ctx) {
     ok(!/[\u4e00-\u9fff]/.test(enTxt) && !/[\u4e00-\u9fff]/.test(tips(enSch)),
       "英文模式单池调度表及悬停提示不得含汉字：" + enTxt.slice(0, 200));
   });
+
+  ta("overview", "#1817 算力池按池管理员非抢占优先：抽屉切换与清权重、池卡徽章、单池置顶无调权、分母排除与英文模式", async () => {
+    const mkPriSnap = () => {
+      const S = structuredClone(OV);
+      S.lan = {ok: true};
+      S.server = {role: "primary"};
+      S.projects = [
+        {...OV.projects[0], id: "proj-adm", title: "管理池项目", owner: "boss"},
+        {...OV.projects[0], id: "proj-a", title: "甲项目", owner: "alice"},
+        {...OV.projects[0], id: "proj-b", title: "乙项目", owner: "bob"},
+      ];
+      S.proj_meta = {
+        "proj-adm": {title: "管理池项目", person: "Boss"},
+        "proj-a": {title: "甲项目", person: "Alice"},
+        "proj-b": {title: "乙项目", person: "Bob"},
+      };
+      S.accounts = [
+        {name: "boss", person: "Boss", role: "admin"},
+        {name: "alice", person: "Alice", role: "user"},
+        {name: "bob", person: "Bob", role: "user"},
+      ];
+      S.sched = {
+        hl_h: 24, contended: true, cuse_sum: 10, people_n: 2, people_w: 3, cpeople_n: 2, cpeople_w: 3,
+        projects: [
+          {id: "proj-adm", pk: "k-boss", person: "Boss", w: 1, pw: 1, use: 10, puse: 10, cards: 2, queued: 0, waiting: 0, focus: null, paused: null},
+          {id: "proj-a", pk: "k-alice", person: "Alice", w: 1, pw: 2, use: 6, puse: 6, cards: 1, queued: 0, waiting: 0, focus: null, paused: null},
+          {id: "proj-b", pk: "k-bob", person: "Bob", w: 1, pw: 1, use: 4, puse: 4, cards: 1, queued: 0, waiting: 0, focus: null, paused: null},
+        ],
+      };
+      S.pool = {pools: [
+        {
+          id: "pool-pri", host_id: "pool:pool-pri", label: "优先池", exclusive: true, admin_priority: true,
+          online: 1, total: 1, gpus: 4, free_gpus: 0, sched_free_gpus: 0, running: 3, queued: 1,
+          hl_h: 24, contended: true, crank_n: 2, total_w: 3, active_w: 3,
+          members: ["alice", "bob"], member_weights: {alice: 2},
+          hosts: [{id: "hp", label: "HP", online: true, gpus: 4, free_gpus: 0, running: 3, queued: 1}],
+          shares: [
+            {user: "alice", name: "Alice", weight: 2, pct: 66.7},
+            {user: "bob", name: "Bob", weight: 1, pct: 33.3},
+          ],
+          user_stats: [
+            {user: "boss", name: "Boss", pk: "k-boss", admin: true, admin_priority: true, weight: 0, gpus: 2, running: 1, queued: 0, deserved: 0, deserved_pct: 0, active: true, puse: 8, cuse_sum: 10, used_pct: 80, crank: null, gpu_h: 12, cpu_h: 24, avg_wait_s: 90, projects: {"proj-adm": {running: 1, queued: 0}}},
+            {user: "alice", name: "Alice", pk: "k-alice", admin: false, weight: 2, gpus: 1, running: 1, queued: 1, deserved: 1.3, deserved_pct: 66.67, active: true, puse: 6, cuse_sum: 10, used_pct: 60, crank: 1, gpu_h: 10, cpu_h: 20, avg_wait_s: 120, projects: {"proj-a": {running: 1, queued: 1}}},
+            {user: "bob", name: "Bob", pk: "k-bob", admin: false, weight: 1, gpus: 1, running: 1, queued: 0, deserved: 0.7, deserved_pct: 33.33, active: true, puse: 4, cuse_sum: 10, used_pct: 40, crank: 2, gpu_h: 8, cpu_h: 16, avg_wait_s: 180, projects: {"proj-b": {running: 1, queued: 0}}},
+          ],
+          queue: {lists: 0, claims: {}, backlog: 0, items: []},
+        },
+        {
+          id: "pool-fair", host_id: "pool:pool-fair", label: "公平池", exclusive: true, admin_priority: false,
+          online: 1, total: 1, gpus: 4, free_gpus: 2, sched_free_gpus: 2, running: 1, queued: 0,
+          hl_h: 24, contended: false, crank_n: 0, total_w: 3, active_w: 1,
+          members: ["alice", "bob"], member_weights: {},
+          hosts: [{id: "hf", label: "HF", online: true, gpus: 4, free_gpus: 2, running: 1, queued: 0}],
+          shares: [
+            {user: "boss", name: "Boss", weight: 1, pct: 33.3, admin: true},
+            {user: "alice", name: "Alice", weight: 1, pct: 33.3},
+            {user: "bob", name: "Bob", weight: 1, pct: 33.3},
+          ],
+          user_stats: [
+            {user: "boss", name: "Boss", pk: "k-boss", admin: true, admin_priority: false, weight: 1, gpus: 0, running: 0, queued: 0, deserved: 1.3, active: false, projects: {}},
+            {user: "alice", name: "Alice", pk: "k-alice", admin: false, weight: 1, gpus: 1, running: 1, queued: 0, deserved: 1.3, active: true, projects: {}},
+            {user: "bob", name: "Bob", pk: "k-bob", admin: false, weight: 1, pct: 33.3, gpus: 0, running: 0, queued: 0, deserved: 1.3, active: false, projects: {}},
+          ],
+          queue: {lists: 0, claims: {}, backlog: 0, items: []},
+        },
+        {
+          id: "pool-priv-own", host_id: "pool:pool-priv-own", label: "本人私有池", owner: "boss", can_manage: true,
+          exclusive: true, admin_priority: false, online: 1, total: 1, gpus: 2, free_gpus: 1, sched_free_gpus: 1,
+          running: 1, queued: 0, members: ["boss"], member_weights: {},
+          hosts: [{id: "hpv", label: "HPV", online: true, gpus: 2, free_gpus: 1, running: 1, queued: 0}],
+          shares: [], user_stats: [], queue: {lists: 0, claims: {}, backlog: 0, items: []},
+        },
+      ]};
+      return S;
+    };
+    const admMe = {...ADMIN_ME, name: "boss", fleet_person: "Boss", account: true, write: true, ops: true, entry: "lan", scopes: ["admin"]};
+    const OPTS = {
+      pools: [
+        {id: "pool-pri", label: "优先池", hosts: ["hp"], members: ["alice", "bob", "boss"], member_weights: {alice: 2}, exclusive: true, admin_priority: true, worker_home: "/data/labmon", lists: 0},
+        {id: "pool-fair", label: "公平池", hosts: ["hf"], members: ["alice", "bob"], member_weights: {boss: 4, alice: 2}, exclusive: true, admin_priority: false, worker_home: "/data/labmon", lists: 0},
+        {id: "pool-priv-own", label: "本人私有池", owner: "boss", can_manage: true, label_opt: "", hosts: ["hpv"], members: ["boss"], member_weights: {}, exclusive: true, admin_priority: false, worker_home: "/data/labmon", lists: 0},
+      ],
+      hosts: [
+        {id: "hp", label: "HP", worker_home: "/data/labmon", shared_root: "/data", gpus: 4, eligible: true, pool_id: "pool-pri"},
+        {id: "hf", label: "HF", worker_home: "/data/labmon", shared_root: "/data", gpus: 4, eligible: true, pool_id: "pool-fair"},
+        {id: "hpv", label: "HPV", worker_home: "/data/labmon", shared_root: "/data", gpus: 2, eligible: true, pool_id: "pool-priv-own"},
+      ],
+      fleet_servers: [],
+      users: [{name: "alice", fleet_person: "Alice"}, {name: "bob", fleet_person: "Bob"}],
+      admins: [{name: "boss", fleet_person: "Boss"}],
+    };
+    const A = accCtx(mkPriSnap(), admMe, "#/pool/public/pool-pri");
+    const reqs = [];
+    run(A, "POSTED = []; collectNow = () => {};");
+    A.fetch = (u, o) => {
+      if (u.startsWith("api/pools/options")) return Promise.resolve({ok: true, status: 200, json: async () => structuredClone(OPTS)});
+      const body = o?.body ? JSON.parse(o.body) : null;
+      run(A, `POSTED.push(${JSON.stringify([u, body])})`);
+      if (u === "api/pools/weight") return new Promise(res => reqs.push({u, body, res}));
+      return Promise.resolve({ok: true, status: 200, json: async () => ({msg: "已保存", pool: {admin_priority: !!body?.admin_priority}})});
+    };
+    const tblOf = h => (h.split('<table class="schtbl">')[1] || "").split("</table>")[0];
+    const tick = () => new Promise(r => setTimeout(r, 0));
+
+    // 1. 池卡片徽章与成员排行（管理员 & 普通用户均可见；公平池不展示）
+    const priHtml = page(A, "#/pool/public/pool-pri");
+    clean(priHtml, "#1817 管理员优先池卡片与公平份额表");
+    has(priHtml, 'data-pool-pri="1"');
+    has(priHtml, "管理员优先");
+    has(priHtml, "管理员任务非抢占优先放行，空闲算力由成员按权重分配");
+    const priRank = (priHtml.split('<div class="pm-sec">')[1] || "").split('<div class="pool-res-box">')[0];
+    has(priRank, "管理员优先");
+    ok(!priRank.includes("×0") && !priRank.includes("Boss：权重"), "成员实时排行不得将优先管理员显示为 ×0：" + priRank);
+    const fairHtml = page(A, "#/pool/public/pool-fair");
+    ok(!fairHtml.includes('data-pool-pri="1"'), "公平池卡片不得展示管理员优先徽章");
+
+    // 2. 单池公平份额表：优先管理员置顶、无调权胶囊、无 ×0/×1/0% / 0%/未参与竞争、可展开项目
+    const priTbl = tblOf(priHtml);
+    const trRows = priTbl.match(/<tr class="sch-pp[\s\S]*?<\/tr>/g) || [];
+    ok(trRows.length === 3 && trRows[0].includes("Boss") && trRows[1].includes("Alice") && trRows[2].includes("Bob"), "优先管理员应置顶于成员调度表");
+    const bossRow = trRows[0];
+    has(bossRow, "最高优先（非抢占）");
+    has(bossRow, "最高优先 · 不占成员公平配额");
+    has(bossRow, "占 2 卡 · 运行 1");
+    has(bossRow, "12 卡·时 / 24 核·时");
+    ok(!bossRow.includes("data-pmw=") && !bossRow.includes("×0") && !bossRow.includes("×1") && !bossRow.includes("0% / 0%") && !bossRow.includes("未参与竞争") && !bossRow.includes("竞争账面"),
+      "优先管理员行不得渲染调权胶囊或误导性 0% / ×0 / ×1 / 竞争账面：" + bossRow);
+    has(bossRow, 'data-sch-grp="pool-pri:boss"');
+    page(A, "#/pool/public/pool-pri");
+    run(A, 'schedGrpToggle("pool-pri:boss")');
+    has(tblOf(el(A, "view").innerHTML), 'href="#/p/proj-adm"');
+    // 门控：畸形快照即使省略/篡改优先管理员 weight 也不得允许调权或返回 1
+    ok(run(A, 'poolStatWeight({admin_priority: true, weight: 5}) === 0 && poolStatWeight({admin_priority: true}) === 0'), "poolStatWeight 须始终为优先行返回 0");
+    ok(run(A, '!canPoolMemberWeight(D.pool.pools[0], {admin_priority: true, weight: 5})'), "canPoolMemberWeight 须禁止优先管理员调权");
+    run(A, 'poolMemWAct("pwu", {pid: "pool-pri", v: "boss"})');
+    await run(A, 'poolMemWSet("pool-pri", "boss", 3)');
+    ok(reqs.length === 0, "点击优先管理员调权不得发请求");
+
+    // 就地调普通成员权重：分母排除优先管理员，容量扣除优先管理员占卡 2 张（4-2=2），普通成员份额之和仍为 100%
+    run(A, 'poolMemWAct("pwu", {pid: "pool-pri", v: "alice"})');
+    ok(reqs.length === 1 && reqs[0].body.user === "alice" && reqs[0].body.weight === 3, "普通成员照常发起调权请求");
+    reqs.shift().res({ok: true, status: 200, json: async () => ({id: "pool-pri", user: "alice", weight: 3, member_weights: {alice: 3}, changed: true, msg: "已调权"})});
+    await new Promise(r => setImmediate(r));
+    const stAfter = run(A, '(() => { const p = D.pool.pools[0]; return {tw: p.total_w, boss: p.user_stats[0], alice: p.user_stats[1], bob: p.user_stats[2], shares: p.shares}; })()');
+    ok(stAfter.tw === 4 && stAfter.boss.weight === 0 && stAfter.boss.deserved === 0 && stAfter.boss.deserved_pct === 0
+      && stAfter.alice.deserved === 1.5 && stAfter.bob.deserved === 0.5
+      && Math.abs(stAfter.alice.deserved_pct + stAfter.bob.deserved_pct - 100) < 0.01
+      && stAfter.shares[0].pct === 75 && stAfter.shares[1].pct === 25,
+      "调权后应扣除优先占卡 2 卡并仅按普通成员归一化：" + JSON.stringify(stAfter));
+
+    // 3. 普通用户视角：同样看到池卡徽章与表内「最高优先（非抢占）」，但无编辑/调权/展开入口
+    const uSnap = mkPriSnap();
+    uSnap.pool.pools = [uSnap.pool.pools[0]];
+    uSnap.pool.pools[0].user_stats = [
+      {admin_priority: true, other: true, name: "Boss", weight: 0, gpus: 2, running: 1, queued: 0, deserved: 0, active: true, crank: null},
+      {self: true, user: "alice", name: "Alice", weight: 2, gpus: 1, running: 1, queued: 1, deserved: 1.3, deserved_pct: 66.67, active: true, puse: 6, cuse_sum: 10, used_pct: 60, crank: 1},
+    ];
+    const uHtml = page(accCtx(uSnap, {...OWNER_ME, name: "alice", fleet_person: "Alice", admin: false, own: ["proj-a"], pools: ["pool:pool-pri"], pool_member: true}, "#/pool/public/pool-pri"), "#/pool/public/pool-pri");
+    has(uHtml, 'data-pool-pri="1"');
+    has(uHtml, "最高优先（非抢占）");
+    has(uHtml, "最高优先 · 不占成员公平配额");
+    ok(!uHtml.includes("data-pmw=") && !uHtml.includes("data-sch-grp=") && !uHtml.includes('data-drw="#/pool/edit/'),
+      "普通用户不得出现调权、展开或编辑按钮");
+
+    // 4. 新建/编辑抽屉：共有池 .seg 切换、隐藏管理员权重与按钮、普通成员 100% 预览、关闭不恢复旧权重、私有池隐藏
+    page(A, "#/pool/new");
+    await tick();
+    const newDrw = el(A, "drwp").innerHTML;
+    clean(newDrw, "#1817 新建算力池抽屉");
+    has(newDrw, 'data-pl="admin_priority" data-v="0"');
+    has(newDrw, 'data-pl="admin_priority" data-v="1"');
+    has(newDrw, "公平份额（默认）"); has(newDrw, "管理员非抢占优先");
+    has(newDrw, "管理员提交任务非抢占优先放行（不打断在跑任务），有空算力时由其余成员按权重分配。");
+    ok(run(A, "PM.form.admin_priority === false"), "新建默认 admin_priority 应为 false");
+    ok(!/<select\b/i.test(newDrw), "抽屉不使用原生 <select>");
+
+    page(A, "#/pool/edit/pool-fair");
+    await tick();
+    ok(run(A, "PM.form.admin_priority === false && PM.form.weights.boss === 4"), "编辑公平池应载入原值与管理员权重");
+    has(el(A, "drwp").innerHTML, "Boss");
+    has(el(A, "drwp").innerHTML, 'data-pw-share="boss"');
+    run(A, 'poolAct("admin_priority", {v: "1"})');
+    const priOnDrw = el(A, "drwp").innerHTML;
+    ok(!priOnDrw.includes('data-pl="pwaddadm"') && !priOnDrw.includes('data-pl="pwrmadm"') && !priOnDrw.includes('data-pw-share="boss"'),
+      "开启优先后应隐藏管理员权重条目与 + 为管理员设权重按钮");
+    has(priOnDrw, 'data-pw-share="alice">67%'); has(priOnDrw, 'data-pw-share="bob">33%');
+    // 关闭优先不得恢复此前清理掉的管理员旧权重
+    run(A, 'poolAct("admin_priority", {v: "0"})');
+    ok(run(A, "!(" + JSON.stringify("boss") + " in PM.form.weights) && PM.form.weightAdmins.size === 0"), "关闭优先不得恢复旧管理员权重");
+    has(el(A, "drwp").innerHTML, 'data-pl="pwaddadm" data-v="boss"');
+    // 再开启并保存，验证请求体带 admin_priority: true 且不含 boss 权重
+    run(A, "POSTED = []");
+    run(A, 'poolAct("admin_priority", {v: "1"})');
+    await run(A, 'poolAct("save", {})');
+    const savedPri = run(A, 'POSTED.find(x => x[0] === "api/pools/save")');
+    ok(savedPri && savedPri[1].admin_priority === true && !("boss" in (savedPri[1].member_weights || {})) && savedPri[1].member_weights.alice === 2,
+      "开启优先保存请求体须带 admin_priority: true 并排除管理员权重：" + JSON.stringify(savedPri));
+
+    // 私有池不展示 admin_priority 开关且保存不提交 admin_priority
+    page(A, "#/pool/edit/pool-priv-own");
+    await tick();
+    ok(!el(A, "drwp").innerHTML.includes('data-pl="admin_priority"'), "私有池不得展示管理员优先开关");
+    run(A, "POSTED = []");
+    await run(A, 'poolAct("save", {})');
+    const savedPriv = run(A, 'POSTED.find(x => x[0] === "api/pools/save")');
+    ok(savedPriv && !savedPriv[1].admin_priority, "私有池保存不得开启 admin_priority：" + JSON.stringify(savedPriv));
+
+    // 5. 英文模式：池卡徽章、单池调度表、抽屉与悬停提示零汉字残留
+    const enSnap = mkPriSnap();
+    enSnap.pool.pools[0].label = "Priority Pool";
+    enSnap.pool.pools[1].label = "Fair Pool";
+    enSnap.pool.pools[2].label = "Private Pool";
+    enSnap.projects = [
+      {...enSnap.projects[0], title: "Admin Proj"},
+      {...enSnap.projects[1], title: "Alice Proj"},
+      {...enSnap.projects[2], title: "Bob Proj"},
+    ];
+    enSnap.proj_meta = {"proj-adm": {title: "Admin Proj", person: "Boss"}, "proj-a": {title: "Alice Proj", person: "Alice"}, "proj-b": {title: "Bob Proj", person: "Bob"}};
+    const E = mkCtx(ovSrc, enSnap, {hash: "#/pool/public/pool-pri", filename: "overview.js", me: {...admMe, lang: "en", resolved_lang: "en"}});
+    const enPage = page(E, "#/pool/public/pool-pri");
+    has(enPage, "Admin priority");
+    has(enPage, "Top priority (non-preemptive)");
+    has(enPage, "Top priority · outside member quota");
+    E.fetch = async u => ({ok: true, status: 200, json: async () => structuredClone({...OPTS, pools: OPTS.pools.map(p => ({...p, label: p.id}))})});
+    page(E, "#/pool/edit/pool-pri");
+    await tick();
+    const enDrw = el(E, "drwp").innerHTML;
+    has(enDrw, "Admin non-preemptive priority");
+    const enBlob = [enPage, enDrw].map(h => h.replace(/<[^>]+>/g, " ") + " " + tips(h)).join(" ");
+    ok(!/[\u4e00-\u9fff]/.test(enBlob), "英文模式管理员优先页面/抽屉/悬停提示不得含汉字：" + enBlob.match(/.{0,15}[\u4e00-\u9fff].{0,15}/)?.[0]);
+  });
 }
