@@ -149,11 +149,11 @@ def _queue_dirs(root, jobs):
     return _OS.queue_dirs(root, text)
 
 
-def joint_dirs(root, jobs, fences, env_from=None):
+def joint_dirs(root, jobs, fences, env_from=None, *, remove=False):
     """先核 .env 再读它。清单、环境、状态、日志均须同时满足所有围栏。"""
     jp = _safe_join(root, jobs)
     ep = _safe_join(root, re.sub(r"\.txt$", ".env", jobs))
-    if not jp or not ep or not os.path.isfile(jp) or _P.sensitive_root_reason(os.path.realpath(root)):
+    if not jp or not ep or (not remove and not os.path.isfile(jp)) or _P.sensitive_root_reason(os.path.realpath(root)):
         raise _OpError(403, "联合清单路径无效")
     for prefix in fences:
         if any(path and not _P.user_fence_inside(path, prefix, True) for path in (root, jp, ep, env_from)):

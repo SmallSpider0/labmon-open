@@ -182,23 +182,60 @@ def reg_lock(*, required=False, home=None, timeout: "float | None" = None):
     return _C.flock(os.path.join(hosts, "registry"), required=required, timeout=timeout)
 
 
-def joint_check(reg, fences, env_from=None):
+def joint_check(reg, fences, env_from=None, *, remove=False):
     """登记和发布都在登记锁内逐一复核实盘目录。"""
     root, jobs = reg["root"], reg["jobs"]
-    state, logs = _OP.joint_dirs(root, jobs, fences, env_from)
+    state, logs = _OP.joint_dirs(root, jobs, fences, env_from, remove=remove)
     return dict(root=root, jobs=jobs, jobs_path=os.path.join(root, jobs), state=state, logs=logs)
 
 
-def _joint_unsettled(q):
+def _joint_unsettled(q, entries=None):
     """清单锁内检查未核验结果。已结算后残留的退出码不阻止空闲转换。"""
-    entries = set(os.listdir(q["state"]))
+    if entries is None:
+        entries = set(os.listdir(q["state"]))
     if any(f.endswith(_P.VERIFY_EXT) for f in entries):
         return True
     if not any(f.endswith(".rc") for f in entries):
         return False
-    names = {name for name, _ in _P.parse_jobs(_C.read(q["jobs_path"], strict=True))}
+    text = _C.read(q["jobs_path"], strict=True)
+    if text is None and q.get("joint"):
+        # 清单已删，只有对应任务已结算的退出码可以放过。
+        for fn in entries:
+            if fn.endswith(".rc") and not marked(entries, fn[:-3]):
+                attempt = _OP._ATTEMPT_RC_RE.match(fn)
+                if not attempt or not marked(entries, attempt.group(1)):
+                    return True
+        return False
+    names = {name for name, _ in _P.parse_jobs(text)}
     pending = {name for name in names if not marked(entries, name)}
     return bool(_OP._list_removable_marks(q["state"], pending, shared=True, keep_names=names, entries=entries))
+
+
+def _joint_remove(path, reg, fences, meta):
+    """登记锁内复核原围栏。状态目录还在就用认领同一把清单锁，清单本身可以已删。"""
+    q = joint_check(reg, fences, remove=True)
+    if reg.get("gpus"):
+        return {"refused": "changed"}
+    st = q["state"]
+    try:
+        os.stat(st)
+    except FileNotFoundError:
+        os.unlink(path)
+        return {"registered": meta["id"]}
+    with list_lock(q, required=True):
+        marker = os.path.join(st, _P.JOINT_STATE)
+        if _C.read(marker, strict=True) not in (None, meta["id"]):
+            return {"refused": "changed"}
+        q["joint"] = meta
+        entries = set(os.listdir(st))
+        # 认领文件已被部分清理时，仍按 current 的每一条非空行拦截。
+        current = joint_current(q) if {"current", ATTEMPTS} <= entries else _cur_lines(st)
+        if current or _joint_unsettled(q, entries):
+            return {"refused": "busy"}
+        os.unlink(path)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(marker)
+    return {"registered": meta["id"]}
 
 
 def _joint_edit(directory, req):
@@ -210,15 +247,11 @@ def _joint_edit(directory, req):
     if os.path.lexists(path):
         if _read_reg(path) != reg:
             return {"refused": "changed"}
+        if remove:
+            return _joint_remove(path, reg, fences, meta)
         q = _joint_load(reg, fences)
         with list_lock(q, required=True):
-            if remove:
-                if joint_current(q) or _joint_unsettled(q):
-                    return {"refused": "busy"}
-                os.unlink(path)
-                os.unlink(os.path.join(q["state"], _P.JOINT_STATE))
-            else:
-                joint_check(reg, fences, req.get("env_from"))
+            joint_check(reg, fences, req.get("env_from"))
         return {"registered": meta["id"]}
     if remove:
         return {"registered": meta["id"]}

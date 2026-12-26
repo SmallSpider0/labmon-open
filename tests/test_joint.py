@@ -1,5 +1,6 @@
 """联合清单底座。临时共享盘上运行真实登记程序，代办连接只在本机执行。"""
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -313,6 +314,91 @@ class JointCommitTest(JointBase, LargeTest):
         host["worker_up"] = False
         ST.save_json(ST.state_dir() / "snapshot.json", snap)
         self.assertNotIn("nodeB", json.dumps(self.request("queue/kill", req, 409)))
+
+    def test_admin_remove_after_transfer_and_deleted_root(self):
+        rid = self.register()["joint"]["id"]
+        self.assertIn(rid, self.auth()["grants"])
+        PJ.set_owner("demo", "u0", "u0")
+        shutil.rmtree(self.root)
+        self.token = make_token("u0", "admin", ("read", "project", "admin"))
+        result = self.request("worker/rm", dict(host="domain", project="demo", args=[str(self.root), "general.txt"]))
+        self.assertEqual(result["rc"], 0, result)
+        self.assertFalse(self.root.exists())
+        self.assertFalse((self.directory / (rid + ".json")).exists())
+        self.assertFalse(list(JT.project_regs("demo")))
+        self.assertNotIn(rid, self.auth()["grants"])
+
+    def test_remove_missing_state(self):
+        rid = self.register()["joint"]["id"]
+        st = Path(WO.joint_dirs(str(self.root), "general.txt", [])[0])
+        shutil.rmtree(st)
+        self.assertTrue(JT.remove_locked("demo", str(self.root), "general.txt", str(self.home), None))
+        self.assertFalse(st.exists())
+        self.assertFalse((self.directory / (rid + ".json")).exists())
+        self.assertNotIn(rid, self.auth()["grants"])
+
+    def test_remove_busy_with_and_without_list(self):
+        rid = self.register()["joint"]["id"]
+        item = JT._index()[str(self.home)]["lists"][rid]
+        req = dict(op="remove", reg=item["reg"], fences=item["fences"])
+        st = Path(WO.joint_dirs(str(self.root), "general.txt", [])[0])
+        jobs = self.root / "general.txt"
+        jobs.write_text("r1 | true\n")
+        (st / WQ.ATTEMPTS).write_text('{"r1":1}')
+        marker = st / WP.JOINT_STATE
+        path = self.directory / (rid + ".json")
+        with mock.patch.object(WC, "HOME", str(self.home)):
+            def remove():
+                return WQ.joint_update(req, LS.ident(), util.now() + 60, util.now)
+
+            for pid, tail in ((123, ""), (0, ""), (0, " pending")):
+                (st / "current").write_text(f"r1 {pid} - - nodeB a1 t1700000000 B 1{tail}\n")
+                self.assertEqual(remove(), {"refused": "busy"})
+                self.assertTrue(path.exists())
+                self.assertEqual(marker.read_text(), rid)
+                jobs.unlink(missing_ok=True)
+            (st / "current").write_text("\n")
+            for name in ("r1.verify", "r1.a1.rc"):
+                (st / name).touch()
+                self.assertEqual(remove(), {"refused": "busy"})
+                (st / name).unlink()
+            self.assertEqual(remove(), {"registered": rid})
+            self.assertFalse(marker.exists())
+            self.assertFalse(path.exists())
+
+    def test_remove_missing_marker(self):
+        rid = self.register()["joint"]["id"]
+        st = Path(WO.joint_dirs(str(self.root), "general.txt", [])[0])
+        (st / WP.JOINT_STATE).unlink()
+        self.assertTrue(JT.remove_locked("demo", str(self.root), "general.txt", str(self.home), None))
+        self.assertFalse((self.directory / (rid + ".json")).exists())
+
+    def test_remove_checks_fences_and_identity(self):
+        rid = self.register()["joint"]["id"]
+        item = JT._index()[str(self.home)]["lists"][rid]
+        req = dict(op="remove", reg=item["reg"], fences=item["fences"])
+        path = self.directory / (rid + ".json")
+        st = Path(WO.joint_dirs(str(self.root), "general.txt", [])[0])
+        marker = st / WP.JOINT_STATE
+        (self.root / "general.txt").unlink()
+        with mock.patch.object(WC, "HOME", str(self.home)):
+            def remove(**changes):
+                return WQ.joint_update(dict(req, **changes), LS.ident(), util.now() + 60, util.now)
+
+            self.assertEqual(remove(reg=dict(item["reg"], project="other")), {"refused": "changed"})
+            with self.assertRaises(WO._OpError):
+                remove(fences=[str(self.tmp / "other")])
+            marker.write_text("other")
+            self.assertEqual(remove(), {"refused": "changed"})
+            self.assertEqual(marker.read_text(), "other")
+            marker.unlink()
+            (st / WQ.ATTEMPTS).unlink()
+            (st / "current").write_text("r1 0 - - nodeB a1 t1700000000 B 1 pending\n")
+            self.assertEqual(remove(), {"refused": "busy"})
+            self.assertTrue(path.exists())
+            (st / "current").unlink()
+            self.assertEqual(remove(), {"registered": rid})
+            self.assertFalse(path.exists())
 
     def test_conversion_and_archive(self):
         from labmon import api
