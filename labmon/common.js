@@ -31,6 +31,10 @@ function registerI18n(dict) {
   return I18N;
 }
 if (typeof window !== "undefined") /** @type {any} */ (window).registerI18n = registerI18n;
+// 匹配原文独立于完整词典，langLoad 仍只检查 I18N。
+function i18nDomain(code, ns) {
+  return I18N[code]?.[ns] ?? /** @type {any} */ (window).__LABMON_I18N_CANON__?.[code]?.[ns];
+}
 // 经 labmon serve（http）打开时原地取新快照；file:// 打开时整页重载
 const LIVE = location.protocol.startsWith("http");
 let OFFLINE = null, BUSY = false;
@@ -3948,7 +3952,7 @@ function fleetOpLabelByName(name, names) {
   const raw = String(name || "").trim();
   if (!raw) return "";
   if (hasI18nKey("common.fop_" + raw)) return t("common.fop_" + raw);
-  const zh = I18N?.["zh-CN"]?.common;
+  const zh = i18nDomain("zh-CN", "common");
   if (zh) {
     for (const key of Object.keys(zh)) {
       if (key.startsWith("fop_") && zh[key] === raw) {
@@ -6613,7 +6617,7 @@ function t(key, params, opts) {
   const cur = rawLang === "en" || rawLang === "zh-CN" ? rawLang : (rawLang !== undefined ? langResolved(rawLang) : langResolved());
   const order = cur === "en" ? ["en", "zh-CN"] : ["zh-CN", "en"];
   for (const code of order) {
-    const val = I18N[code]?.[ns]?.[name];
+    const val = i18nDomain(code, ns)?.[name];
     if (typeof val === "string" && val) {
       if (!params) return val;
       return val.replace(LANG_PLACEHOLDER_RE, (m, k) => (
@@ -6684,7 +6688,7 @@ function langBind(fn) {
  * @param {"zh-CN" | "en"} eff
  */
 function langDescText(pref, eff) {
-  const activeLbl = eff === "en" ? "EN" : (I18N?.["zh-CN"]?.common?.lang_zh || "ZH");
+  const activeLbl = eff === "en" ? "EN" : (i18nDomain("zh-CN", "common")?.lang_zh || "ZH");
   const modeLbl = pref === "auto" ? t("common.lang_auto", undefined, {lang: eff}) : activeLbl;
   if (pref === "auto") {
     const matched = langSystemMatch();
@@ -6711,7 +6715,7 @@ function langToggleHtml(opts) {
 /** 渲染极简语言切换菜单内容（3 项：自动 / 简体中文 / English）。 */
 function langPopHtml() {
   const pref = langPref();
-  const zhNative = I18N?.["zh-CN"]?.common?.lang_menu_zh || "ZH";
+  const zhNative = i18nDomain("zh-CN", "common")?.lang_menu_zh || "ZH";
   return LANG_PREFS.map(id => {
     const on = pref === id;
     const label = id === "auto" ? t("common.lang_menu_auto") : (id === "zh-CN" ? zhNative : "English");

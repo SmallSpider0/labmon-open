@@ -42,6 +42,20 @@ PAGE_I18N_SCOPES: dict[str, tuple[str, ...]] = {
     "page": ("common", "member"),
     "login": ("auth", "common"),
 }
+# 单语首屏仍要识别后端或历史快照中的原文。只取匹配用的键，不注册为完整词典。
+CANONICAL_KEYS = {
+    "zh-CN": {
+        "common": ("role_admin", "role_user", "entry_lan", "entry_public", "dashboard", "lang_zh", "lang_menu_zh",
+                   "htag_personal", "htag_personal_shared", "htag_colab_pool", "htag_eph", "htag_metered",
+                   "htag_ext_ddl", "htag_ext", "htag_ret_ddl", "htag_disk_eph", "htag_disk_local", "htag_link_agent",
+                   "htag_link_push", "htag_sys_win", "htag_sys_mps", "htag_sys_mac", "htag_sys_tpu", "htag_sys_cpu", "fop_*"),
+        "member": ("acct_lan_only",),
+        "colab": ("default_pool_label", "err_src_*", "err_word_*"),
+        "admin": ("grab_recover_priority", "fleet_off_absent", "fleet_off_returned", "fleet_off_removed", "fleet_off_conflict"),
+        "disk": ("bar_pub_res", "own_public_name", "tm_legend_misc", "tmp_cache_name", "tmp_temp_name"),
+    },
+    "en": {"member": ("acct_lan_only",), "colab": ("default_pool_label",)},
+}
 LOCALES = Path(__file__).resolve().parent / "locales"
 PLACEHOLDER = re.compile(r"\{([a-zA-Z_][a-zA-Z_0-9]*)\}")
 _LANGUAGE = re.compile(r"([a-z]+)(?:-[a-z0-9]+)*(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?|\.\d{1,3}))?", re.I)
@@ -227,6 +241,19 @@ def frontend_bundle(root: Path | None = None, *, scope: str | None = None, langu
             domains[ns] = words
         out[lang] = domains
     return out
+
+
+def canonical_bundle(root: Path, scope: str, language: str) -> dict[str, dict[str, dict[str, str]]]:
+    """仅补当前页面域中另一语言的匹配原文。"""
+    other = "zh-CN" if language == "en" else "en"
+    domains = {}
+    for ns, keys in CANONICAL_KEYS[other].items():
+        if ns not in PAGE_I18N_SCOPES[scope]:
+            continue
+        words = cached_json(root / other / (ns + ".json")) or {}
+        prefixes = tuple(k[:-1] for k in keys if k.endswith("*"))
+        domains[ns] = {k: v for k, v in words.items() if k in keys or k.startswith(prefixes)}
+    return {other: domains}
 
 
 CLI_PREF = ContextVar("cli_pref", default="auto")

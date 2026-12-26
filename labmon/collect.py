@@ -5220,8 +5220,13 @@ def _read_pkg_js(rel: str) -> str:
 
 def _i18n_script(scope: str, language: str | None = None) -> str:
     """生成单语或双语词典脚本（按页分域，先于或后于 common.js 执行均可自动合并进唯一 I18N 表）。"""
-    payload = _script_json(json.dumps(i18n.frontend_bundle(HERE / "locales", scope=scope, language=language), ensure_ascii=False, separators=(",", ":")))
-    return (
+    def encode(bundle: dict) -> str:
+        return _script_json(json.dumps(bundle, ensure_ascii=False, separators=(",", ":")))
+
+    root = HERE / "locales"
+    payload = encode(i18n.frontend_bundle(root, scope=scope, language=language))
+    canon = f"window.__LABMON_I18N_CANON__={encode(i18n.canonical_bundle(root, scope, language))};" if language else ""
+    return canon + (
         "(function(d){var w=window;if(typeof w.registerI18n==='function'){w.registerI18n(d);}"
         "else{var g=w.__LABMON_I18N__||(w.__LABMON_I18N__={});"
         "for(var l in d){var b=g[l]||(g[l]={});for(var n in d[l])b[n]=d[l][n];}}})"
@@ -5279,7 +5284,7 @@ def _compute_ui_version(sources: list[Path] | None = None) -> str:
         h.update(p.read_bytes())
         h.update(b"\0")
     h.update(json.dumps(_py_consts(), sort_keys=True).encode("utf-8"))     # 注入页面的后端常量变了也算前端变了
-    h.update(json.dumps({"scopes": i18n.PAGE_I18N_SCOPES, "login_common": i18n.LOGIN_COMMON_KEYS}, sort_keys=True).encode("utf-8"))
+    h.update(json.dumps({"scopes": i18n.PAGE_I18N_SCOPES, "login_common": i18n.LOGIN_COMMON_KEYS, "canonical": i18n.CANONICAL_KEYS}, sort_keys=True).encode("utf-8"))
     return h.hexdigest()[:12]
 
 

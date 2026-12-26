@@ -330,6 +330,18 @@ class ScriptAssetsTest(LargeTest):
           assert.deepEqual(Object.keys(ctx.__LABMON_I18N__), [lang]);
           const loads = [], other = lang === "en" ? "zh-CN" : "en";
           ctx.document.head = {appendChild: el => loads.push(el)};
+          if (names[0].includes("overview")) {
+            const pool = {owner: "amy", is_owner: true};
+            for (const label of ["amy 的 Colab 池", "amy’s Colab pool"]) {
+              assert.equal(ctx.colabPoolIsUsable({...pool, label}), false, lang + ": " + label);
+            }
+            assert.equal(ctx.colabPoolIsUsable({...pool, label: "amy GPU"}), true);
+            if (lang === "en") {
+              assert.equal(ctx.diskNodeLabel(".tmp 临时"), ctx.t("disk.tmp_temp_name"));
+              assert.equal(ctx.fleetOpLabelByName("续租"), ctx.t("common.fop_renew"));
+            }
+          }
+          assert.equal(loads.length, 0);
           ctx.setLangPref(other);
           ctx.setLangPref(other);
           assert.equal(ctx.langResolved(), lang);
@@ -344,6 +356,7 @@ class ScriptAssetsTest(LargeTest):
             ctx.setLangPref(other);
           }
           assert.equal(ctx.langResolved(), other);
+          assert.ok(ctx.__LABMON_I18N__[other].common.language);
           assert.equal(ctx.t("common.language"), ctx.__LABMON_I18N__[other].common.language);
           ctx.setLangPref(lang);
           assert.equal(ctx.langResolved(), lang);
