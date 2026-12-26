@@ -230,21 +230,99 @@ def spec_key(r):
                  for f, v in sorted(r.items()) if f not in SPEC_ID)
 
 
+class _PoolLedger:
+    """一个执行池的历史、在跑与模拟增量。只在这个池内比较公平份额。"""
+
+    def __init__(self, now, pol, use, cuse, peer_runs, peer_wait):
+        self.now, self.pol = now, pol
+        self.use0, self.cuse0 = use or {}, cuse
+        self.sim_uacc = _S.DecayAcc(pol["hl"], now)
+        self.sim_cacc = _S.DecayAcc(pol["hl"], now) if cuse is not None else None
+        self.pwait = set(peer_wait or ())
+        self.prev_contended = False
+        self.active_peer, self.active_sim = [], []
+        for row in peer_runs or ():
+            self.add_run(row)
+
+    def add_run(self, row):
+        if not (isinstance(row, (list, tuple)) and len(row) >= 4 and row[0]):
+            return
+        for part in _S.run_parts(row):
+            if part[1] <= 0:
+                continue
+            if part[3] is not None and part[3] <= self.now:
+                self.sim_uacc.add(*part, self.now)
+            else:
+                self.active_peer.append(part)
+
+    def advance(self, pt, t):
+        for rows in (self.active_sim, self.active_peer):
+            keep = []
+            for row in rows:
+                p, n, a, b = row[:4]
+                end = min(t, b) if b is not None else t
+                if self.prev_contended and self.sim_cacc is not None and end > max(pt, a):
+                    self.sim_cacc.add(p, n, max(pt, a), end, t)
+                if b is not None and b <= t:
+                    self.sim_uacc.add(p, n, a, b, t)
+                else:
+                    keep.append(row)
+            rows[:] = keep
+
+    def _cur_active_runs(self, cur_t):
+        return ([(p, n) for p, n, a, b in self.active_sim if a <= cur_t and (b is None or b > cur_t)]
+                + [(row[0], row[1]) for row in self.active_peer if row[2] <= cur_t and (row[3] is None or row[3] > cur_t)])
+
+    def _is_contended_at(self, cur_t, cur_cands):
+        pool = self.pol.get("pool")
+        wp = _S.wait_gpu_projs(c for c in cur_cands if not c["s"]["L"].get("joint")
+                              or (pool and c["s"]["L"].get("wait_pools", {}).get(c["name"]) == pool))
+        if cur_t <= self.now + 1e-6 and self.pwait:
+            wp |= self.pwait
+        return _S.contended_from(self.pol, self._cur_active_runs(cur_t), wp, now=cur_t)
+
+    def _charge_contended(self, t, cu):
+        fut = [(p, n, t, end, []) for p, n, start, end in self.active_sim if start <= t and (end is None or end > t)]
+        fut += [(r[0], r[1], t, r[3], []) for r in self.active_peer if r[2] <= t and (r[3] is None or r[3] > t)]
+        return _S.usage_cuse(fut, t, self.pol["hl"], base=cu, contended=True, default_min=_C.DEFAULT_CHARGE_MIN) if fut else cu
+
+    def _compute_share(self, t, cands):
+        pol = self.pol
+        d_fac = 0.5 ** ((t - self.now) / pol["hl"])
+        u = {p: v * d_fac for p, v in self.use0.items()}
+        for p, v in self.sim_uacc.value(t).items():
+            u[p] = u.get(p, 0.0) + v
+        started = [row for row in self.active_sim if row[2] <= t] + [row for row in self.active_peer if row[2] <= t]
+        if started:
+            u = _S.usage(started, t, pol["hl"], base=u, default_min=_C.DEFAULT_CHARGE_MIN)
+        cur_contended = self._is_contended_at(t, cands)
+        if self.cuse0 is not None and self.sim_cacc is not None:
+            cu = {p: v * d_fac for p, v in self.cuse0.items()}
+            for p, v in self.sim_cacc.value(t).items():
+                cu[p] = cu.get(p, 0.0) + v
+            if cur_contended:
+                cu = self._charge_contended(t, cu)
+        else:
+            cu = None
+        return u, cu, cur_contended
+
+
 class _BacklogRunner:
-    """算力池共享清单与私有队列统一堆多机推演状态机（backlog_sched 的纯结构拆分，行为严格等价，#920）。"""
+    """分量共用一个事件堆、物理机容量与清单窗口。公平份额按执行池分别推进。"""
 
     def __init__(self, now, lists, views, ends=None, dead=(), horizon=None, on_dep=None, pol=None, focus=None,
                  use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None,
-                 reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None):
+                 reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None, host_pool=None, pools=None):
         self.now, self.lists, self.views, self.dead = now, lists, views, dead
         self.prev_place = prev_place or {}
         self.horizon = _C.FORECAST_S if horizon is None else horizon
-        self.on_dep, self.pol = on_dep, pol or _C.POLICY
-        self.focus, self.use0 = set(focus or ()), dict(use or {})
-        self.cuse0 = None if cuse is None else dict(cuse)
-        self.sim_uacc = _S.DecayAcc(self.pol["hl"], now)
-        self.sim_cacc = _S.DecayAcc(self.pol["hl"], now) if self.cuse0 is not None else None
-        self.pwait = set(peer_wait or ())
+        self.on_dep, self.focus = on_dep, set(focus or ())
+        self.local = _PoolLedger(now, pol or _C.POLICY, use, cuse, peer_runs, peer_wait)
+        self.books = {self.local.pol.get("pool"): self.local}
+        for pid, b in (pools or {}).items():
+            self.books[pid] = _PoolLedger(now, b["pol"], b["use"], b["cuse"], b["peer_runs"], b["peer_wait"])
+        self.by_host = {h: self.books[host_pool[h]] if host_pool else self.local for h in views}
+        self.exact = len(self.books) > 1 or any(L.get("joint") for L in lists)
         self.live_ram, self.reasons, self.live_out = live_ram, reasons, live_out
         self.use_priv, self.priv_host = use_priv, priv_host
         self.private = {priv_host: priv_out} if priv_out is not None and priv_host else {}
@@ -253,16 +331,14 @@ class _BacklogRunner:
                 if h != priv_host and view and view.get("priv_key"):
                     self.private[h] = peer_out.setdefault(h, {})
         self.ends, self.out = dict(ends or {}), []
-        self.active_peer = []
-        self.active_sim = []
         self.first_tick, self.init_done = True, False
-        self.prev_t, self.prev_contended = now, False
+        self.prev_t = now
         self.launched_n, self.fluid_from = 0, None
         self.prev_hold, self.rmemo, self.ps_cache = {}, {}, {}
         self.host_order = {}
         self.fl_sig_memo, self.fl_fail = {}, None
         self.ev = []
-        all_lists = self._init_peers_and_priv(peer_runs)
+        all_lists = self._init_peers_and_priv()
         self.dep_targets = _fluid_dep_targets(all_lists)
         self.dset = _sim_dead_deps([dict(L, jobs=L["_priv_dep_rows"]) if L.get("_priv_dep_rows") else L for L in all_lists], self.ends, dead, dead_deps)
         self.has_repairs = any(v.repairs for v in self.H.values())
@@ -272,7 +348,7 @@ class _BacklogRunner:
         self.resume = []
         if any(v and v.get("target_pause") for v in views.values()):
             for s in self.st:
-                times = {h: _resume_at(views[h], s["L"], now) for h in s["hosts"]}
+                times = {h: _resume_at(views[h], s["L"], now, self.by_host[h].pol.get("pool")) for h in s["hosts"]}
                 if any(at > now for at in times.values()):
                     self.resume.append((s, times))
                     self.ev.extend(times.values())
@@ -286,28 +362,17 @@ class _BacklogRunner:
             return gu, None, None, False
         return gu, L.get("wpar"), L.get("gpar"), bool(L.get("gpar_empty"))
 
-    def _init_peers_and_priv(self, peer_runs):
-        now, views, pol = self.now, self.views, self.pol
-        sc = pol.get("pool_hosts")
-        sc_set = None if sc is None else set(sc)
-        all_peer = list(peer_runs or ())
+    def _init_peers_and_priv(self):
+        now, views = self.now, self.views
         has_priv = {h for h, v in views.items() if self.use_priv and isinstance(v, dict) and isinstance(v.get("priv"), list)}
         for h, v in views.items():
-            if not v or h in has_priv or (sc_set is not None and h not in sc_set):
+            book = self.by_host[h]
+            members = book.pol.get("pool_hosts")
+            if not v or h in has_priv or (members is not None and h not in members):
                 continue
             for row in v.get("plan_runs") or ():
                 if isinstance(row, (list, tuple)) and len(row) >= 4 and row[0] and row[1] and row[1] > 0:
-                    all_peer.append((row[0], row[1], row[2], row[3], []))
-        for row in all_peer:
-            if not (isinstance(row, (list, tuple)) and len(row) >= 4 and row[0]):
-                continue
-            for part in _S.run_parts(row):
-                if part[1] <= 0:
-                    continue
-                if part[3] is not None and part[3] <= now:
-                    self.sim_uacc.add(*part, now)
-                else:
-                    self.active_peer.append(part)
+                    book.add_run(row)
         self.H = {h: _RoomHost(v, drop_book=h in has_priv) for h, v in views.items() if v}
         all_lists, priv_lists = list(self.lists), []
         for h in sorted(has_priv):
@@ -315,14 +380,23 @@ class _BacklogRunner:
                 continue
             Vh = self.H[h]
             priv_lists.extend(_unpack_priv(h, views[h]["priv"], Vh, now))
-            if Vh.nrun is not None and len(Vh.own) > Vh.nrun and (sc_set is None or h in sc_set):
+            book = self.by_host[h]
+            members = book.pol.get("pool_hosts")
+            if Vh.nrun is not None and len(Vh.own) > Vh.nrun and (members is None or h in members):
                 for y in Vh.own[Vh.nrun:]:
                     t1_y = _rel_t1(y)
                     if y.get("hold") or not y.get("project") or not _S._is_gpu_req(y) or (t1_y is not None and t1_y <= now):
                         continue
                     rc = y["cards"]
                     if rc > 0:
-                        self.active_peer.append((y["project"], rc, now if y.get("t0") is None else y["t0"], t1_y, []))
+                        book.active_peer.append((y["project"], rc, now if y.get("t0") is None else y["t0"], t1_y, []))
+        if self.exact:
+            # 上一轮迭代的预测结束不能提前解锁本轮依赖。在跑任务按实测窗口推进。
+            for lane in all_lists:
+                for p, n, end, *_ in lane.get("run") or ():
+                    self.ends[p, n] = end
+                for job in lane["jobs"]:
+                    self.ends.pop((lane["project"], job["name"]), None)
         for L in priv_lists:
             for nm in L.get("_priv_nms") or ():
                 self.ends.pop((L["project"], nm), None)
@@ -335,8 +409,8 @@ class _BacklogRunner:
         ev = self.ev
         ev += [u for x in H.values() for u in x.times()]
         ev += [y["t0"] for x in H.values() for y in x.own if y.get("t0") is not None and now < y["t0"] < now + horizon]
-        ev += [row[2] for row in self.active_peer if row[2] is not None and now < row[2] < now + horizon]
-        ev += [row[3] for row in self.active_peer if row[3] is not None and now < row[3] < now + horizon]
+        ev += [at for book in self.books.values() for row in book.active_peer
+               for at in row[2:4] if at is not None and now < at < now + horizon]
         self.st = []
         for L in all_lists:
             run, r_hosts = [], L.get("run_hosts") or ()
@@ -450,16 +524,6 @@ class _BacklogRunner:
                     push(ts_p)
         return _upd
 
-    def _cur_active_runs(self, cur_t):
-        return ([(p, n) for p, n, a, b in self.active_sim if a <= cur_t and (b is None or b > cur_t)]
-                + [(row[0], row[1]) for row in self.active_peer if row[2] <= cur_t and (row[3] is None or row[3] > cur_t)])
-
-    def _is_contended_at(self, cur_t, cur_cands):
-        wp = _S.wait_gpu_projs(cur_cands)
-        if cur_t <= self.now + 1e-6 and self.pwait:
-            wp |= self.pwait
-        return _S.contended_from(self.pol, self._cur_active_runs(cur_t), wp, now=cur_t)
-
     def _cand_job(self, s_c, r_c, cur_t):
         L_c = s_c["L"]
         _, ew_c, eg_c, ege_c = self._pgate(L_c, cur_t)
@@ -510,19 +574,20 @@ class _BacklogRunner:
             return None
         return got
 
-    def _fit(self, s, x, t, k, end=None, barriers=None, res_hosts=None, bar_hits=None, bar_own=None, dyn_cands=None, yielded=None, pref=None):
+    def _fit(self, s, x, t, k, end=None, barriers=None, res_hosts=None, bar_hits=None, bar_own=None, dyn_cands=None, yielded=None, pref=None, scope=None):
         """x 此刻在哪台、哪几张卡放得下（经 _RoomHost.place 问准入核心 place，带单点屏障回填与纯 CPU 动态让核校验，#921）。"""
         H, reasons, ps_cache = self.H, self.reasons, self.ps_cache
         ng_need = int(x.get("ngpu") or 0)
         # 同轮池成员与物理卡数不变。恢复消费会改变候选集合，修复窗还须逐行匹配。
         need = 0 if x.get("hold") else ng_need
-        host_key = (tuple(s["hosts"]), need)
+        scope = s["hosts"] if scope is None else scope
+        host_key = (tuple(scope), need)
         hosts = None if self.has_repairs else self.host_order.get(host_key)
         if hosts is None:
             repair = (lambda h: _CR.match(H[h].repairs, x, t)) if self.has_repairs else None
-            hosts = _S.eligible_hosts(s["hosts"], need, lambda h: len(H[h].S["cards"]), repair=repair)
+            hosts = _S.eligible_hosts(scope, need, lambda h: len(H[h].S["cards"]), repair=repair)
             if not hosts:
-                hosts = s["hosts"][:1]  # 全部卡数不足时仍让 place 给出 nofit 原因。
+                hosts = scope[:1]  # 全部卡数不足时仍让 place 给出 nofit 原因。
             if not repair:
                 self.host_order[host_key] = hosts
         try_cut, try_caps = set(), {}
@@ -579,7 +644,7 @@ class _BacklogRunner:
                 # 已占用的单点仍参加选举，避免同一批后续行把屏障扩散到别台。
                 if res_hosts is not None:
                     res_hosts[h] = None
-                if bar_hits is None or not b[1] or _S.reason_owner(self.pol, b[1]) == bar_own:
+                if bar_hits is None or not b[1] or _S.reason_owner(self.by_host[h].pol, b[1]) == bar_own:
                     return None
             got = V.place(xh, t, end, _spec_done=True, cache=ps_cache, gpu_cpu_dyn=dyn,
                           bar_u=b[0] if b is not None and not blocked else None, indices=pref[1] if pref and h == pref[0] else None)
@@ -656,7 +721,7 @@ class _BacklogRunner:
         self.prev_hold[bk] = [h]
         if res_hosts[h]:
             self.H[h].reserved[x["key"]] = res_hosts[h]
-        if _S.reserve_barrier(best, t, self.pol, h in res_hosts, barriers.get(h)):
+        if _S.reserve_barrier(best, t, self.by_host[h].pol, h in res_hosts, barriers.get(h)):
             barriers[h] = (None if wait is None else t + wait, x["project"], x["lane"], x.get("excl"), x.get("ngpu") or 0)
 
     def _refill_priv(self, s, need):
@@ -763,34 +828,8 @@ class _BacklogRunner:
             ff = self.fluid_from
             self.fluid_from = None
             pt_ev = pt if ff is None else ff
-            if self.cuse0 is not None and self.prev_contended and t > pt:
-                for p, n, a, b in self.active_sim:
-                    s0 = max(pt, a)
-                    e = t if b is None else min(t, b)
-                    if e > s0:
-                        self.sim_cacc.add(p, n, s0, e, t)
-                for row in self.active_peer:
-                    p, n, a, b = row[:4]
-                    s0 = max(pt, a)
-                    e = t if b is None else min(t, b)
-                    if e > s0:
-                        self.sim_cacc.add(p, n, s0, e, t)
-            keep_sim = []
-            for row in self.active_sim:
-                p, n, a, b = row
-                if b is not None and b <= t:
-                    self.sim_uacc.add(p, n, a, b, t)
-                else:
-                    keep_sim.append(row)
-            self.active_sim[:] = keep_sim
-            keep_peer = []
-            for row in self.active_peer:
-                p, n, a, b = row[:4]
-                if b is not None and b <= t:
-                    self.sim_uacc.add(p, n, a, b, t)
-                else:
-                    keep_peer.append(row)
-            self.active_peer[:] = keep_peer
+            for book in self.books.values():
+                book.advance(pt, t)
             if t > pt_ev:
                 for s in self.st:
                     s["run"] = [x for x in s["run"] if x[2] is None or x[2] >= t]
@@ -866,31 +905,6 @@ class _BacklogRunner:
                 for rk in [rk for rk in self.rmemo if rk[0] == h_id]:
                     del self.rmemo[rk]
 
-    def _charge_contended(self, t, cu):
-        fut = [(p, n, t, end, []) for p, n, start, end in self.active_sim if start <= t and (end is None or end > t)]
-        fut += [(r[0], r[1], t, r[3], []) for r in self.active_peer if r[2] <= t and (r[3] is None or r[3] > t)]
-        return _S.usage_cuse(fut, t, self.pol["hl"], base=cu, contended=True, default_min=_C.DEFAULT_CHARGE_MIN) if fut else cu
-
-    def _compute_share(self, t, cands):
-        pol = self.pol
-        d_fac = 0.5 ** ((t - self.now) / pol["hl"])
-        u = {p: v * d_fac for p, v in self.use0.items()}
-        for p, v in self.sim_uacc.value(t).items():
-            u[p] = u.get(p, 0.0) + v
-        started = [row for row in self.active_sim if row[2] <= t] + [row for row in self.active_peer if row[2] <= t]
-        if started:
-            u = _S.usage(started, t, pol["hl"], base=u, default_min=_C.DEFAULT_CHARGE_MIN)
-        cur_contended = self._is_contended_at(t, cands)
-        if self.cuse0 is not None:
-            cu = {p: v * d_fac for p, v in self.cuse0.items()}
-            for p, v in self.sim_cacc.value(t).items():
-                cu[p] = cu.get(p, 0.0) + v
-            if cur_contended:
-                cu = self._charge_contended(t, cu)
-        else:
-            cu = None
-        return u, cu, cur_contended
-
     def _commit_launch(self, t, push, best, x, got, u, cu, cur_contended):
         s, i, r = best["s"], best["i"], best["r"]
         L = s["L"]
@@ -937,7 +951,7 @@ class _BacklogRunner:
         s["left"].remove(i)
         if cards_on > 0 and L["project"] and (t1 is None or t1 > t):
             yj["_asim"] = [L["project"], cards_on, t, t1]
-            self.active_sim.append(yj["_asim"])
+            self.by_host[h_id].active_sim.append(yj["_asim"])
         if not r["hold"] and cs:
             _ps_launch_hook(yj, r, cs, V.active_at(t) + V.jobs, t, t1, V.model, self.ps_cache, self._make_ps_updater(h_id, V, push))
         self.launched_n += 1
@@ -965,49 +979,98 @@ class _BacklogRunner:
                     push(at)
                     scheduled.add(last)
 
-    def _tick_dispatch(self, t, cands, u, cu, cur_contended, push):
-        pol, focus, reasons = self.pol, self.focus, self.reasons
-        tried, cpu_yielded, barriers, bar_fair, placed_owners = set(), set(), {}, set(), set()
-        cont_placed = False
+    def _partition(self, cands):
+        if len(self.books) == 1:
+            return {self.local: cands}
+        groups = {b: [] for b in self.books.values()}
+        for c in cands:
+            s = c["s"]
+            for book in s["scopes"]:
+                groups[book].append(c)
+        return groups
+
+    def _rank(self, t, book, avail, share):
+        def repair(c):
+            x = self._cand_job(c["s"], c["r"], t)
+            return any(_CR.match(self.H[h].repairs, x, t) for h in c["s"]["scopes"][book])
+        u, cu, _ = share
+        if self.exact and not self.has_repairs and len(avail) > 16:
+            # 项目内只比较入窗时间。首选放不下才展开其余行，平手仍按原顺序。
+            first = {}
+            for i, c in enumerate(avail):
+                p = c["project"]
+                if p not in first or c["since"] < first[p][1]["since"]:
+                    first[p] = (i, c)
+            head = _S.candidate_order([c for _, c in sorted(first.values())], self.focus, book.pol, u, cu)[0]
+            yield head
+            avail = [c for c in avail if c is not head[0]]
+        yield from _S.candidate_order(avail, self.focus, book.pol, u, cu, repair if self.has_repairs else None)
+
+    def _orders(self, t, groups, shares, tried):
+        """各池只提议本池首选。多池同时选同一行时，合并可用主机交给原装箱规则。"""
+        heads, orders = {}, {}
+        books = sorted(groups, key=lambda b: b.pol.get("pool") or "")
+        turn = self.launched_n % len(books)
+        for book in books[turn:] + books[:turn]:
+            avail = groups[book] if not tried else [c for c in groups[book] if (book, c["lkey"], c["i"]) not in tried]
+            if not avail:
+                continue
+            order = self._rank(t, book, avail, shares[book])
+            orders[book] = order
+            heads[book] = next(order)[0]
+        while heads:
+            best = next(iter(heads.values()))
+            group = [b for b, c in heads.items() if c is best]
+            yield best, group
+            for b in group:
+                del heads[b]
+                following = next(orders[b], None)
+                if following:
+                    heads[b] = following[0]
+
+    def _tick_dispatch(self, t, cands, groups, shares, push):
+        reasons = self.reasons
+        tried, cpu_yielded, barriers, bar_fair, placed_owners = set(), set(), {}, set(), {}
+        reserved = set()
+        free = sum(len(v.S["cards"]) for v in self.H.values())
         for v in self.H.values():
             v.reserved.clear()
-
-        def repair(c):
-            x0 = self._cand_job(c["s"], c["r"], t)
-            return any(_CR.match(self.H[h].repairs, x0, t) for h in c["s"]["hosts"])
-
-        ranked = None
+        ranked = self._orders(t, groups, shares, tried)
         while True:
             _check_budget()
-            if ranked is None:
-                avail = [c for c in cands if (c["lkey"], c["i"]) not in tried]
-                ranked = iter(_S.candidate_order(avail, focus, pol, u, cu, repair if self.has_repairs else None))
             chosen = next(ranked, None)
             if chosen is None:
                 break
-            best, _ = chosen
+            best, group = chosen
+            book = group[0]
+            pol, avail = book.pol, groups[book]
+            cur_contended = shares[book][2]
+            scope = None
+            if len(self.books) > 1:
+                scope = [h for b in group for h in best["s"]["scopes"][b]]
             s, i, r, d, dk = best["s"], best["i"], best["r"], best["d"], best["dk"]
             L = s["L"]
             x = self._cand_job(s, r, t)
-            res_hs = {} if _S.needs_reservation(best, t, pol) else None
+            res_hs = {} if _S.needs_reservation(best, t, pol) and (best["lkey"], i) not in reserved else None
             own_c = _S.reason_owner(pol, L["project"]) if (reasons is not None and L["project"]) else None
-            bhits = set() if (reasons is not None and barriers and cur_contended and own_c is not None and L["key"] not in bar_fair) else None
-            dyn_cs = ([c for c in avail if not c["hold"] and c["ngpu"] > 0 and (c["lkey"], c["i"]) not in tried]
+            bhits = set() if (reasons is not None and barriers and cur_contended and own_c is not None and (book, L["key"]) not in bar_fair) else None
+            dyn_cs = ([c for c in avail if not c["hold"] and c["ngpu"] > 0 and (book, c["lkey"], c["i"]) not in tried]
                       if (not r["hold"] and _S.job_ngpu(x) == 0) else None)
             y_box = [False] if dyn_cs else None
-            pref = self._preference(s, x, t) if self.prev_place else None
+            pref = self._preference(s, x, t) if self.prev_place and not self.exact else None
             got = self._fit(s, x, t, s["sk"][i], max(t, d) if r["hold"] and dk else None,
-                            barriers=barriers or None, res_hosts=res_hs, bar_hits=bhits, bar_own=own_c, dyn_cands=dyn_cs, yielded=y_box, pref=pref)
+                            barriers=barriers or None, res_hosts=res_hs, bar_hits=bhits, bar_own=own_c, dyn_cands=dyn_cs, yielded=y_box, pref=pref, scope=scope)
             if got is None:
                 if reasons is not None:
                     s["r_wait"] = True
                     if bhits and own_c is not None and any(_S.reason_owner(pol, bp) != own_c for bp in bhits if bp):
-                        bar_fair.add(L["key"])
+                        bar_fair.add((book, L["key"]))
                 if res_hs:
+                    reserved.add((best["lkey"], i))
                     self._pick_barrier(x, t, s["sk"][i], res_hs, (best["lkey"], i), barriers, best)
-                tried.add((best["lkey"], i))
+                tried.update((b, best["lkey"], i) for b in group)
                 if y_box and y_box[0]:
-                    cpu_yielded.add((best["lkey"], i))
+                    cpu_yielded.update((b, best["lkey"], i) for b in group)
                 continue
             if pref and not barriers:
                 can_wait = not tried and len(self.st) == 1 and all(s["sk"][c["i"]] == s["sk"][i] for c in avail)
@@ -1015,6 +1078,9 @@ class _BacklogRunner:
                 if got is None:
                     self.deferred = True
                     break
+            book = self.by_host[got[0]]
+            pol = book.pol
+            u, cu, cur_contended = shares[book]
             if cpu_yielded:
                 tried -= cpu_yielded
                 cpu_yielded.clear()
@@ -1024,30 +1090,50 @@ class _BacklogRunner:
                 if cur_contended and L["project"]:
                     own_p = _S.reason_owner(pol, L["project"])
                     if own_p is not None:
-                        placed_owners.add(own_p)
-                        cont_placed = True
+                        placed_owners.setdefault(book, set()).add(own_p)
+            if (best["lkey"], i) in reserved:
+                h = self.prev_hold.get((best["lkey"], i))
+                if h:
+                    self.H[h[0]].reserved.pop(x["key"], None)
+                    if h[0] in barriers and barriers[h[0]][2] == L["key"]:
+                        del barriers[h[0]]
+                        tried.clear()
             t1 = self._commit_launch(t, push, best, x, got, u, cu, cur_contended)
-            ranked = None
             if t1 is not None and t1 <= t:
                 tried.clear()
                 barriers.clear()
-            cands = self._collect_cands(t, push)
-            if not cur_contended and cands and self._is_contended_at(t, cands):
-                cur_contended = True
-                if cu is not None:
-                    cu = self._charge_contended(t, cu)
-        # 窗口已经排满时，下一次收尾才有新候选，不额外唤醒事件堆。
+                reserved.clear()
+            if self.exact and (t1 is None or t1 > t):
+                # 非瞬时任务正好占回一个窗口位置，其余候选保持原序。
+                cands.remove(best)
+                for b in s["scopes"]:
+                    if groups[b] is not cands:
+                        groups[b].remove(best)
+                if x.get("excl") == "gpu" and not x.get("hold"):
+                    free -= len(got[3])
+                    if free == 0 and all(c["ngpu"] and not c["hold"] for c in cands):
+                        break
+            else:
+                cands = self._collect_cands(t, push)
+                groups = self._partition(cands)
+            for b, rows in groups.items():
+                u, cu, cont = shares[b]
+                if not cont and rows and (b is book or not self.exact) and b._is_contended_at(t, rows):
+                    shares[b] = (u, b._charge_contended(t, cu) if cu is not None else None, True)
+            ranked = self._orders(t, groups, shares, tried)
         self._schedule_ramp(t, cands, push)
-        if reasons is not None and (cont_placed or bar_fair) and tried:
+        if reasons is not None and (placed_owners or bar_fair) and tried:
             bumped = set()
-            for c in cands:
-                if (c["lkey"], c["i"]) not in tried or c["lkey"] in bumped or not c["project"]:
-                    continue
-                own_c = _S.reason_owner(pol, c["project"])
-                if c["lkey"] in bar_fair or (cont_placed and own_c is not None and any(po != own_c for po in placed_owners)):
-                    c["s"]["r_fair"] += 1
-                    bumped.add(c["lkey"])
-        return cands, barriers, u, cu, cur_contended
+            for b, rows in groups.items():
+                for c in rows:
+                    lk = c["lkey"]
+                    if (b, lk, c["i"]) not in tried or lk in bumped or not c["project"]:
+                        continue
+                    owner = _S.reason_owner(b.pol, c["project"])
+                    if (b, lk) in bar_fair or (owner is not None and placed_owners.get(b, set()) - {owner}):
+                        c["s"]["r_fair"] += 1
+                        bumped.add(lk)
+        return cands, groups, barriers
 
     def _tick(self, t, push):
         _check_budget()
@@ -1058,19 +1144,27 @@ class _BacklogRunner:
             for v in self.H.values():
                 v.repairs = _CR.active(v.repairs, t)
             self.has_repairs = any(v.repairs for v in self.H.values())
+        for s in self.st:
+            scopes = s["scopes"] = {}
+            for h in s["hosts"]:
+                scopes.setdefault(self.by_host[h], []).append(h)
         cands = self._collect_cands(t, push)
-        if not cands:
-            if self.cuse0 is not None:
-                self.prev_contended = self._is_contended_at(t, ())
-            return self._keep_going(t)
-        u, cu, cur_contended = self._compute_share(t, cands)
+        groups = self._partition(cands)
         self.deferred = False
-        cands, barriers, u, cu, _cc = self._tick_dispatch(t, cands, u, cu, cur_contended, push)
-        if self.cuse0 is not None:
-            self.prev_contended = self._is_contended_at(t, cands)
+        shares = {b: b._compute_share(t, rows) for b, rows in groups.items()}
+        barriers = {}
+        dispatched = bool(cands)
+        if dispatched:
+            cands, groups, barriers = self._tick_dispatch(t, cands, groups, shares, push)
+        for b, rows in groups.items():
+            if b.cuse0 is not None:
+                b.prev_contended = b._is_contended_at(t, rows)
         if not self._keep_going(t):
             return False
-        tj = None if self.deferred else self._try_fluid_bl(t, barriers, cands, u, cu, push)
+        if self.exact or self.deferred or not dispatched:
+            return True
+        u, cu, _ = shares[self.local]
+        tj = self._try_fluid_bl(t, barriers, cands, u, cu, push)
         return tj if tj is not None else True
 
     def _bl_peek_hom(self, s, rem_i=None):
@@ -1232,7 +1326,7 @@ class _BacklogRunner:
                 for ev in y.get("reclaim") or ():
                     if ev[0] > t:
                         t_mile = min(t_mile, float(ev[0]))
-        for row in self.active_peer:
+        for row in self.local.active_peer:
             for ts_p in (row[2], row[3]):
                 if ts_p is not None and ts_p > t:
                     t_mile = min(t_mile, float(ts_p))
@@ -1328,7 +1422,7 @@ class _BacklogRunner:
             if res_d is None:
                 return None
             host_doms[h] = res_d
-        own_projs = set(self.pol.get("owner_projects") or ())
+        own_projs = set(self.local.pol.get("owner_projects") or ())
         fl_lanes, host_t0, dom_slots, dom_meta, dom_cut_s, ret_by_lane, host_max_cut = [], {}, {}, {}, {}, {}, {}
         for lk, fl_par_l in fl_par_map.items():
             s, sp, r0, _ep, avail_n, head_i = fl_info[lk]
@@ -1365,25 +1459,25 @@ class _BacklogRunner:
         return t_mile, fl_lanes, fl_par_map, host_t0, host_doms, dom_slots, dom_meta, dom_cut_s, ret_by_lane
 
     def _fluid_commit_bl(self, t, t_jump, fl_cont, fl_info, st_by_k, host_doms, per_dom_res, tot_emitted, push):
-        if self.cuse0 is not None and fl_cont:
-            _fluid_cacc_rows(self.sim_cacc, self.active_sim, t, t_jump)
-            _fluid_cacc_rows(self.sim_cacc, self.active_peer, t, t_jump)
+        if self.local.sim_cacc is not None and fl_cont:
+            _fluid_cacc_rows(self.local.sim_cacc, self.local.active_sim, t, t_jump)
+            _fluid_cacc_rows(self.local.sim_cacc, self.local.active_peer, t, t_jump)
         keep_sim = []
-        for row in self.active_sim:
+        for row in self.local.active_sim:
             p, n, a, b = row
             if b is not None and b <= t_jump:
-                self.sim_uacc.add(p, n, a, b, t_jump)
+                self.local.sim_uacc.add(p, n, a, b, t_jump)
             else:
                 keep_sim.append(row)
-        self.active_sim[:] = keep_sim
+        self.local.active_sim[:] = keep_sim
         keep_peer = []
-        for row in self.active_peer:
+        for row in self.local.active_peer:
             p, n, a, b = row[:4]
             if b is not None and b <= t_jump:
-                self.sim_uacc.add(p, n, a, b, t_jump)
+                self.local.sim_uacc.add(p, n, a, b, t_jump)
             else:
                 keep_peer.append(row)
-        self.active_peer[:] = keep_peer
+        self.local.active_peer[:] = keep_peer
         for s_all in self.st:
             s_all["run"] = [x for x in s_all["run"] if x[2] is None or x[2] > t_jump]
         for V in self.H.values():
@@ -1451,9 +1545,9 @@ class _BacklogRunner:
                 s_l["run"].append(rref)
                 if L_l["project"] and c_on > 0:
                     yj["_asim"] = [L_l["project"], c_on, t0_j, t1_j]
-                    self.active_sim.append(yj["_asim"])
-                    if self.cuse0 is not None and fl_cont and t_jump > max(t, t0_j):
-                        self.sim_cacc.add(L_l["project"], c_on, max(t, t0_j), t_jump, t_jump)
+                    self.local.active_sim.append(yj["_asim"])
+                    if self.local.sim_cacc is not None and fl_cont and t_jump > max(t, t0_j):
+                        self.local.sim_cacc.add(L_l["project"], c_on, max(t, t0_j), t_jump, t_jump)
                 if self.reasons is not None and t0_j > s_l["since"]:
                     s_l["r_wait"] = True
         for h_id in touched_h:
@@ -1462,15 +1556,15 @@ class _BacklogRunner:
             V.memo.clear()
             for rk in [rk for rk in self.rmemo if rk[0] == h_id]:
                 del self.rmemo[rk]
-        _fluid_agg_flush(proj_agg, self.sim_uacc, self.sim_cacc if self.cuse0 is not None else None, t, t_jump, fl_cont)
+        _fluid_agg_flush(proj_agg, self.local.sim_uacc, self.local.sim_cacc if self.local.cuse0 is not None else None, t, t_jump, fl_cont)
         if self.reasons is not None and fl_cont and len(fl_info) > 1:
             for lid in fl_info:
                 st_by_k[lid]["r_fair"] += 1
         self.launched_n += tot_emitted
         self.fluid_from = t
         self.prev_t = t_jump
-        if self.cuse0 is not None:
-            self.prev_contended = fl_cont
+        if self.local.cuse0 is not None:
+            self.local.prev_contended = fl_cont
         return t_jump
 
     def _try_fluid_bl(self, t, barriers, cands, cur_u, cur_cu, push):
@@ -1493,8 +1587,8 @@ class _BacklogRunner:
             return None
         self.fl_fail = None
         t_mile, fl_lanes, fl_par_map, host_t0, host_doms, dom_slots, dom_meta, dom_cut_s, ret_by_lane = probed
-        fl_cont = _S.contended_from(self.pol, self._cur_active_runs(t) + [(L["project"], 1.0) for L in fl_lanes if L["project"]], (), now=t)
-        plan = _P.fluid_plan(fl_lanes, host_t0, t, t_mile, self.pol, cur_u, cur_cu if self.cuse0 is not None else None)
+        fl_cont = _S.contended_from(self.local.pol, self.local._cur_active_runs(t) + [(L["project"], 1.0) for L in fl_lanes if L["project"]], (), now=t)
+        plan = _P.fluid_plan(fl_lanes, host_t0, t, t_mile, self.local.pol, cur_u, cur_cu if self.local.cuse0 is not None else None)
         if not plan:
             return None
         t_jump = plan["t_jump"]
@@ -1590,12 +1684,12 @@ class _BacklogRunner:
 
 
 def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=None,
-                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None):
+                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None, prev_place=None, peer_out=None, host_pool=None, pools=None):
     """算力池共享清单与私有队列统一堆多机推演（详述见 docs/scheduler.md）。"""
     return _BacklogRunner(now, lists, views, ends=ends, dead=dead, horizon=horizon, on_dep=on_dep, pol=pol, focus=focus,
                           use=use, cuse=cuse, peer_runs=peer_runs, peer_wait=peer_wait, dead_deps=dead_deps,
                           live_ram=live_ram, reasons=reasons, init_holds=init_holds,
-                          live_out=live_out, use_priv=use_priv, priv_out=priv_out, priv_host=priv_host, prev_place=prev_place, peer_out=peer_out).run()
+                          live_out=live_out, use_priv=use_priv, priv_out=priv_out, priv_host=priv_host, prev_place=prev_place, peer_out=peer_out, host_pool=host_pool, pools=pools).run()
 
 
 def backlog_next(now, q, view):
@@ -1624,13 +1718,14 @@ def lane_end(out, k, n):
     return None if len(ts) < n or None in ts else max(ts)
 
 
-def pool_cands(sts, pid, project=None):
+def pool_cands(sts, pid, project=None, rid=None):
     """来源 pid 的积压推演机候选 {主机: (最早 next 或 None, 是否报 fc)}（池优先 whole 成员，域按项目，#671）。"""
-    live = {h: st for h, st in sts.items() if _P.consumes(st, pid, project) and _C.SHARED_CAP in (st.get("caps") or ())}
+    joint = {"id": rid} if rid else None
+    live = {h: st for h, st in sts.items() if _P.consumes(st, pid, project, joint=joint) and _C.SHARED_CAP in (st.get("caps") or ())}
     out = {}
     whole = {} if project is not None else {h: st for h, st in live.items() if _P.consumes(st, pid, whole=True)}
     for h, st in (whole or live).items():
-        xs = [x for x in st.get("shared_lists") or () if x.get("pool") == pid and not x.get("drain") and (project is None or x.get("project") == project)]
+        xs = [x for x in st.get("shared_lists") or () if x.get("pool") == pid and x.get("joint") == rid and not x.get("drain") and (project is None or x.get("project") == project)]
         ns = [x["next"] for x in xs if x.get("next") is not None]
         out[h] = (min(ns) if ns else None, any(x.get("fc") for x in xs))
     return out
@@ -1646,9 +1741,15 @@ def comp_fc(sts, grp=None, hyst=_C.SHQ_FC_HYST_S):
             continue
         gc = {g: pool_cands(sts, *all_grp[g]) for g in c_gs}
         ne = [set(v) for v in gc.values() if v]
+        joint = [set(gc[g]) for g in c_gs if len(all_grp[g]) == 3 and gc[g]]
+        candidates = set.intersection(*ne) if ne else set()
+        if not candidates and joint:
+            candidates = set.intersection(*joint)
+        if not candidates and ne:
+            candidates = set.union(*ne)
         cc = {h: (min((gc[g][h][0] for g in c_gs if h in gc[g] and gc[g][h][0] is not None), default=None),
                   any(gc[g][h][1] for g in c_gs if h in gc[g]))
-              for h in ((set.intersection(*ne) or set.union(*ne)) if ne else ())}
+              for h in candidates}
         fh = _P.backlog_host(cc, hyst)
         for g in c_gs:
             fchs[g] = fh

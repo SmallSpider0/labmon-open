@@ -2698,6 +2698,8 @@ def _anon_waiting(w: dict, *, person=None, vis_hosts: set[str] | frozenset[str] 
     }
     if nofit_reason in _NOFIT_REASON_WHY:
         out["nofit_reason"] = nofit_reason
+    if w.get("joint"):
+        out["joint"] = True
     raw_sh = w.get("shared")
     if raw_sh:
         if isinstance(raw_sh, str):
@@ -3396,7 +3398,7 @@ def _clean_pool_refs(row: dict, vis_pools) -> dict:
     if vis_pools is None:
         return row
     return {k: (True if k in ("pool", "shared") and isinstance(v, str) and v != DOMAIN and v not in vis_pools else v)
-            for k, v in row.items()}
+            for k, v in row.items() if k != "wait_pool" or not v or v in vis_pools}
 
 
 def _clean_restricted_jobs(nst: dict, st: dict, own_set: set, own_run_names: set, own_all_names: set,
@@ -4144,6 +4146,47 @@ class _ScopedDict(dict):
         self._viewer = viewer
 
 
+def _hidden_sched_counts(snap: dict, detail_hosts: set[str], pool_only: bool) -> tuple[dict, dict, dict]:
+    """扣掉仅出现在不可见主机上的行。联合清单的另一份副本仍可见时保留。"""
+    hidden: set[str] = set()
+    priv_cards: dict[str, float] = {}
+    priv_queued: dict[str, int] = {}
+    priv_waiting: dict[str, int] = {}
+    for h in snap.get("hosts") or []:
+        if not isinstance(h, dict) or not h.get("id") or str(h["id"]) in detail_hosts or CP.caps_of_entry(h).source == "ephemeral":
+            continue
+        st = h.get("status")
+        if not isinstance(st, dict):
+            continue
+        if pool_only and not (h.get("pool_id") or (st.get("share") or {}).get("pool")):
+            continue
+        for r in (st.get("share") or {}).get("run") or []:
+            if isinstance(r, (list, tuple)) and len(r) >= 2 and r[0]:
+                pid = str(r[0])
+                priv_cards[pid] = priv_cards.get(pid, 0.0) + float(r[1] or 0)
+        hidden.add(str(h["id"]))
+    if hidden:
+        entries = {h["id"]: h for h in snap.get("hosts") or () if h.get("id")}
+        rows = PV.QueueRows(entries)
+        scope = hidden | detail_hosts
+        counts = rows.counts(scope, set())
+        visible = rows.counts(detail_hosts, set())
+        for pid, (queued, waiting) in counts.items():
+            q, w = visible.get(pid, (0, 0))
+            if queued > q:
+                priv_queued[pid] = queued - q
+            if waiting > w:
+                priv_waiting[pid] = waiting - w
+    return priv_cards, priv_queued, priv_waiting
+
+
+def _sched_rows(base: dict, projects: list[dict]) -> dict:
+    """汇总只计本次投影可见的项目。"""
+    if "unique_queued" in base:
+        base = dict(base, unique_queued=sum(p.get("queued") or 0 for p in projects))
+    return dict(base, projects=projects)
+
+
 def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool = False,
                  detail_hosts: set[str] | None = None, vis_hosts: set[str] | None = None,
                  snap: dict | None = None, exclude_projs: set[str] | None = None,
@@ -4205,11 +4248,11 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
                         _clean_sched_flags(np, vis_hosts)
                     _attach_sched_totals(np, snap_totals)
                     rows.append(np)
-                return _ScopedDict({**sc_base, "projects": rows, "redacted": True}, viewer=viewer_key)
+                return _ScopedDict({**_sched_rows(sc_base, rows), "redacted": True}, viewer=viewer_key)
         out_zero = {k: v for k, v in sc_base.items() if k not in ("people_w", "redacted")}
         if keep_others:
-            return {**out_zero, "projects": [], "people_n": 0, "cpeople_n": 0, "cpeople_w": 0.0, "crank_n": 0}
-        return _ScopedDict({**out_zero, "projects": [], "people_n": 0, "cpeople_n": 0, "cpeople_w": 0.0, "crank_n": 0, "redacted": True}, viewer=viewer_key)
+            return {**_sched_rows(out_zero, []), "people_n": 0, "cpeople_n": 0, "cpeople_w": 0.0, "crank_n": 0}
+        return _ScopedDict({**_sched_rows(out_zero, []), "people_n": 0, "cpeople_n": 0, "cpeople_w": 0.0, "crank_n": 0, "redacted": True}, viewer=viewer_key)
 
     people_n = len(act_pw)
     has_pw = any(abs(v - 1.0) >= 1e-6 for v in act_pw.values())
@@ -4249,7 +4292,7 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
                 _clean_sched_flags(np, vis_hosts)
             _attach_sched_totals(np, snap_totals)
             rows.append(np)
-        return _ScopedDict({**sc_base, "projects": rows, "people_n": people_n, **extra_sc, "redacted": True}, viewer=viewer_key)
+        return _ScopedDict({**_sched_rows(sc_base, rows), "people_n": people_n, **extra_sc, "redacted": True}, viewer=viewer_key)
     if detail_hosts is None or snap is None:
         rows = []
         for p in all_ps:
@@ -4262,35 +4305,11 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
             else:
                 np.pop("totals", None)
             rows.append(np)
-        return {**sc_base, "projects": rows, "people_n": people_n, **extra_sc}
+        return {**_sched_rows(sc_base, rows), "people_n": people_n, **extra_sc}
 
     exclude = _admin_private_projects(snap, own_projects, detail_hosts) if exclude_projs is None else exclude_projs
     pool_only = bool(sc.get("pool_only"))
-    priv_cards: dict[str, float] = {}
-    priv_queued: dict[str, int] = {}
-    priv_waiting: dict[str, int] = {}
-    for h in snap.get("hosts") or []:
-        if not isinstance(h, dict) or not h.get("id") or str(h["id"]) in detail_hosts or CP.caps_of_entry(h).source == "ephemeral":
-            continue
-        st = h.get("status")
-        if not isinstance(st, dict):
-            continue
-        if pool_only and not (h.get("pool_id") or (st.get("share") or {}).get("pool")):
-            continue
-        for r in (st.get("share") or {}).get("run") or []:
-            if isinstance(r, (list, tuple)) and len(r) >= 2 and r[0]:
-                pid = str(r[0])
-                priv_cards[pid] = priv_cards.get(pid, 0.0) + float(r[1] or 0)
-        for ln in (st.get("plan") or {}).get("lanes") or []:
-            if isinstance(ln, dict) and ln.get("project"):
-                pid = str(ln["project"])
-                n_q = sum(1 for j in (ln.get("jobs") or []) if isinstance(j, dict) and not j.get("run"))
-                if n_q:
-                    priv_queued[pid] = priv_queued.get(pid, 0) + n_q
-        for w in st.get("waiting") or []:
-            if isinstance(w, dict) and w.get("project") and w.get("pos"):
-                pid = str(w["project"])
-                priv_waiting[pid] = priv_waiting.get(pid, 0) + 1
+    priv_cards, priv_queued, priv_waiting = _hidden_sched_counts(snap, detail_hosts, pool_only)
 
     from . import fleet as F
 
@@ -4334,7 +4353,7 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
             _attach_sched_totals(np, snap_totals)
         kept_ps.append(np)
     if has_upstream_crank and not exclude and not priv_cards and not priv_queued and not priv_waiting and not gpu_active_changed:
-        return {**sc_base, "projects": kept_ps, "people_n": people_n, **extra_sc, "crank_n": all_crank_n}
+        return {**_sched_rows(sc_base, kept_ps), "people_n": people_n, **extra_sc, "crank_n": all_crank_n}
     vis_entries: dict[Any, tuple[float, float]] = {}
     for pk_a, pair_a in arch_comp.items():
         if pk_a in corrupt_pks:
@@ -4361,7 +4380,7 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
         np["crank"] = vis_ranks.get(np.get("pk")) if vis_crank_n >= 2 else None
     vis_cpeople_n = len(vis_entries)
     vis_cpeople_w = round(sum(w for _, w in vis_entries.values()), 3)
-    return {**sc_base, "projects": kept_ps, "people_n": people_n, **extra_sc,
+    return {**_sched_rows(sc_base, kept_ps), "people_n": people_n, **extra_sc,
             "cpeople_n": vis_cpeople_n, "cpeople_w": vis_cpeople_w, "crank_n": vis_crank_n}
 
 

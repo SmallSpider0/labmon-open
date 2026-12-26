@@ -120,7 +120,7 @@
 | 108 | 调度设置下发与权重写回 | `config.priority_admins` / `config.sched` / `set_pool_member_weight` | [→](concepts/pool.md#c108) |
 | 109 | 目标暂停、项目级暂停/优先 | `config.set_target_pause` / `worker.pure.target_pause_hit` | [→](concepts/worker.md#c109) |
 | 110 | 看板写给 worker 的文件下发通道 | `worker.queue.joint_update` / `joint_queues`、`worker.pure.joint_authorized`、`overview._to_worker`，经 `overview.fetch`或 `link.link_for(h).put`下发 | [→](concepts/worker.md#c110) |
-| 111 | 推演 | `worker.pure.event_sched`、`worker.forecast` / `fit` | [→](concepts/worker.md#c111) |
+| 111 | 分量推演与分池记账 | `worker.plan_view.topology`、`worker.pure.shared_components`、`worker.forecast_pool.backlog_sched` / `_PoolLedger`、`fit` | [→](concepts/worker.md#c111) |
 | 112 | 依赖链空等唤醒 | `depchain.dep_chain_wakes` | [→](concepts/worker.md#c112) |
 | 113 | 工作台在跑任务预计结束 | `etaOf`（overview_js/home.js） | [→](concepts/ui.md#c113) |
 | 114 | 超时任务剩余时长兜底估计 | `worker.pure.overrun_left` | [→](concepts/worker.md#c114) |
@@ -225,7 +225,7 @@
 | 213 | 统一主机传输适配层与唯一远端队列操作模块 | `labmon/link.py`、`lan.targets` | [→](concepts/worker.md#c213) |
 | 214 | 前端主机展示原语 | `common.js`、`hostCard` / `hostGpuBlock`、`hostDrawer` | [→](concepts/ui.md#c214) |
 | 215 | 全站统一存储展示组件 | `storage.js`（`storageBar`、`storageTrendSvg`、`storageOverviewCard`、`driveOwnerCard`、`driveTab`、`colabDriveResRow`、`colabDriveDrawer`） | [→](concepts/ui.md#c215) |
-| 216 | 统一排队任务视图、池级去重列表 | `worker.pure.WAIT_STATES` / `WAIT_STATE_MAP` / `wait_states_meta` / `wait_state` / `wait_state_info` / `waiting_gpu_n` | [→](concepts/pool.md#c216) |
+| 216 | 排队去重、单池投影与规格阻塞 | `worker.plan_view.row_key`、`plan_view.QueueRows`、`pool.pool_queue_all` / `joint_capacity`、`worker.pure.wait_state` | [→](concepts/pool.md#c216) |
 | 217 | Linux 看板进程 glibc 内存回收与 64 MiB arena 自诊 | `service.DEFAULT_MALLOC_ARENA_MAX` / `unit_text` / `_unit_has_arena_limit` | [→](concepts/core.md#c217) |
 | 218 | 单容器多卡模型并行运行时与异构混池调度收口 | `worker.pure.effective_excl` / `card_fit_rank` / `ANTI_FRAG_WAIT_S` / `shared_wait_tier` / `ext_other_vram_mb` / `ext_busy_cards` / `idle_gpu_cards` / `cfs_exempt_lane` / `SHM_MIN_GIB` / `shm_small_warn` | [→](concepts/pool.md#c218) |
 | 219 | 多卡主机与模型并行 GUI 展示 | `collect._enrich_job_gpu`、`common.js:gpuModelSummary` | [→](concepts/pool.md#c219) |

@@ -1,6 +1,6 @@
 """看板计划投影入口。只对同盘快照选版，保留原探针与 worker 状态。"""
 from . import caps
-from .worker import plan_view as protocol
+from .worker import plan_view as protocol, pure as WP
 from .worker.pure import _num
 
 
@@ -35,3 +35,105 @@ def version(st: dict) -> str | None:
     if meta.get("plan_version"):
         return protocol.digest([meta.get("component_id"), meta["plan_version"]])
     return None
+
+
+def queue_key(home: str | None, hid: str | None, lane: dict, job: dict, index: int | None = None) -> tuple:
+    """同盘清单按逻辑行归并。独立请求按主机和请求标识区分，缺标识时用本轮序号或对象标识。"""
+    project, path, name = protocol.row_key(lane, job)
+    if path:
+        return home, project, path, name
+    request = job.get("id") or job.get("key") or lane.get("id") or lane.get("key")
+    if not request:
+        request = ("waiting", index) if index is not None else id(job)
+    return (hid, request), project, path, name
+
+
+class QueueRows:
+    """按盘归并未执行任务。保留各机等待证据，未来落点只取已选版本。"""
+
+    def __init__(self, entries: dict) -> None:
+        self.hosts = by_host(entries)
+        self.pending: dict = {}
+        self.blocked: set = set()
+        self.consumers: dict = {}
+        self.versions = protocol.joint_versions((e.get("status") or {} for e in self.hosts.values()))
+        self.generation = self.versions[0]
+        self.backlog: dict = {}
+        self._homes = {h: caps.shared_home_of_entry(e) or (h if caps.caps_of_entry(e).home[0] == "local" else "")
+                       for h, e in self.hosts.items()}
+        for hid, e in sorted(self.hosts.items()):
+            st = e.get("status") or {}
+            for job in st.get("running") or ():
+                self.blocked.add(self.key(hid, job, job))
+            for project, path, name in protocol.unavailable_rows(st):
+                self.blocked.add((self._homes[hid] if path else hid, project, path, name))
+            for sl in st.get("shared_lists") or ():
+                rid = sl.get("joint")
+                if not rid or sl.get("drain") or not WP.consumes(st, WP.DOMAIN, sl.get("project"), joint={"id": rid}):
+                    continue
+                gen = sl.get("generation") or 0
+                self.consumers.setdefault(rid, {})[hid] = gen
+        for hid, e in sorted(self.hosts.items()):
+            if e.get("error") or e.get("worker_up") is False or e.get("returned") or e.get("stale"):
+                continue
+            self._scan(hid, e.get("status") or {})
+
+    def key(self, hid: str, lane: dict, job: dict) -> tuple:
+        return queue_key(self._homes[hid], hid, lane, job)
+
+    def _row(self, key: tuple, lane: dict) -> dict | None:
+        if key in self.blocked or not key[-1] or WP.is_hold(key[-1]):
+            return None
+        if not protocol.current_row(lane, key[-1], self.versions):
+            return None
+        if key not in self.pending:
+            self.pending[key] = dict(lane=lane, waiting=[], hosts=set())
+        return self.pending[key]
+
+    def _scan(self, hid: str, st: dict) -> None:
+        for lane in st.get("todo") or ():
+            prefix = self.key(hid, lane, lane)[:-1]
+            for name in lane.get("jobs") or ():
+                row = self._row((*prefix, name), lane)
+                if row is not None:
+                    row["hosts"].add(hid)
+                    if "todo" not in row and lane.get("shared"):
+                        pid = lane["shared"]
+                        self.backlog[pid] = self.backlog.get(pid, 0) + 1
+                    row["todo"] = lane
+        for i, w in enumerate(st.get("waiting") or ()):
+            row = self._row(queue_key(self._homes[hid], hid, w, w, i), w)
+            if row is not None:
+                row["hosts"].add(hid)
+                row["waiting"].append((hid, w))
+        for lane in (st.get("plan") or {}).get("lanes") or ():
+            for job in lane.get("jobs") or ():
+                if job.get("run"):
+                    continue
+                row = self._row(self.key(hid, lane, job), lane)
+                if row is not None:
+                    row["hosts"].add(hid)
+
+    def counts(self, members: set, pools: set, projects: set | None = None) -> dict:
+        """普通任务分别计未开跑的预测行和有排位的等待行，只有联合清单跨机归并。"""
+        counts: dict = {}
+        for (_, project, _, _), row in self.pending.items():
+            if not row["lane"].get("joint"):
+                continue
+            if not row["hosts"].intersection(members) and row["lane"].get("shared") not in pools:
+                continue
+            pair = counts.setdefault(project, [0, 0])
+            pair[0] += 1
+            pair[1] += any(w.get("pos") and (h in members or w.get("shared") in pools) for h, w in row["waiting"])
+        # 普通推演行不单独引入看板外的项目。
+        scope = projects.union(counts) if projects is not None else None
+        for hid in members:
+            st = self.hosts.get(hid, {}).get("status") or {}
+            for lane in (st.get("plan") or {}).get("lanes") or ():
+                if not lane.get("joint") and (scope is None or lane.get("project") in scope):
+                    counts.setdefault(lane.get("project"), [0, 0])[0] += sum(
+                        1 for job in lane.get("jobs") or () if not job.get("run"))
+            for w in st.get("waiting") or ():
+                if not w.get("joint") and w.get("pos") and (scope is None or w.get("project") in scope):
+                    counts.setdefault(w.get("project"), [0, 0])[1] += 1
+        return counts

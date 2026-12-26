@@ -203,6 +203,8 @@ def _hard_part(name, value):
         return value[:3], [(g, [r[0] for r in rows]) for g, rows in value[4]]
     if name == "peer_share":
         return _share_members(value)
+    if name == "pool_ledgers" and value:
+        return value[0], {pid: (row[0], _share_members(row[1]), row[-1]) for pid, row in value[1].items()}
     if name == "backlog_share" and value:
         return value[0], _share_members(value[1]), value[-1]
     if name == "shared":
@@ -334,8 +336,46 @@ def _share_signatures(worker):
     return worker.hacc.sig(), worker.hcacc.sig()
 
 
+def _component_pools(worker, now, pol, speers):
+    """按主机实际归属采样。份额总数含预记，历史和在跑必须分开取。"""
+    local = pol.get("pool")
+    hosts: dict = {worker.host: local}
+    for h in sorted({h for ps in speers.values() for h in ps} - {worker.host}):
+        hosts[h] = (worker.peer_st[h].get("share") or {}).get("pool", local)
+    others = set(hosts.values()) - {local}
+    if not others:
+        return None
+    pools: dict = {}
+    cache: dict = {}
+    for pid in sorted(others, key=str):
+        members = sorted(h for h, st in worker.peer_st.items() if (st.get("share") or {}).get("pool") == pid)
+        rep = next(h for h in members if h in hosts)
+        st = worker.peer_st[rep]
+        sh = st.get("share") or {}
+        policy: dict = dict(pool=pid, pool_hosts=members, hl=(sh.get("half_life_h") or pol["hl"] / 3600) * 3600,
+                      cap=(sh.get("wait_cap_min") or pol["cap"] / 60) * 60,
+                      own=(st.get("shared_room") or {}).get("owners", pol.get("own", {})),
+                      w=sh.get("weight", pol["w"]), pw=sh.get("person_weight") or {},
+                      owner_projects=sh.get("owner_projects") or [])
+        pool = copy(worker)
+        pool.hacc, pool.hcacc, pool.hacc_at, pool.hacc_hosts, pool.hacc_pool = getattr(worker, "_pool_acc", {}).get(pid, (None,) * 5)
+        _isolate_share(pool)
+        runs, use, cuse = pool.share_parts(now, policy)
+        cache[pid] = (pool.hacc, pool.hcacc, pool.hacc_at, pool.hacc_hosts, pool.hacc_pool)
+        runs = list(runs) + [r for h in members if h not in worker.peer_by
+                            for r in (worker.peer_st[h].get("share") or {}).get("run") or ()]
+        pools[pid] = dict(pol=policy, use=use, cuse=_S.usage_cuse(runs, now, policy["hl"], cuse),
+                          peer_runs=runs, peer_wait=pool.peer_wait_projs(policy), hist=_share_signatures(pool))
+    worker._pool_acc = cache
+    return dict(host_pool=hosts, pools=pools)
+
+
 def _backlog_share(worker, now, pol, speers) -> Optional[dict]:
     """扩展份额只采一次。在独立副本推进跨池累加器，不切换主池的历史游标。"""
+    if isinstance(pol, dict) and speers:
+        component = _component_pools(worker, now, pol, speers)
+        if component:
+            return component
     if not isinstance(pol, dict) or pol.get("pool_hosts") is None:
         return None
     orig = set(pol["pool_hosts"])
@@ -385,8 +425,8 @@ def _forecast_samples(worker, queues, wait, now, pol):
     peer_wait = worker.peer_wait_projs(pol)
     contended_now = worker.is_contended(now, pol, [r for r in wait if not r.get("held") and not r.get("dep")])
     peer_runs, hist_use, hist_cuse = worker.share_parts(now, pol)
-    extra = _backlog_share(worker, now, pol, speers)
-    expanded = extra and any(fchs.get(backlog_group(q["shared"], q["project"])) == worker.host for q in all_sh_qs)
+    extra = _backlog_share(worker, now, pol, speers) if planner == worker.host else None
+    expanded = extra and any(fchs.get(backlog_group(q["shared"], q["project"], q.get("joint"))) == worker.host for q in all_sh_qs)
     stale_cap_cards = worker._forecast_stale_cap_cards(now, shut, throttled)
     ext_prof = worker.ext_reg_profile(now) if hasattr(worker, "ext_reg_profile") else None
     ext_prof_key = (ext_prof["dwell"] // 600, tuple(sorted((k, v // 256) for k, v in (ext_prof.get("v") or {}).items())),
@@ -397,13 +437,18 @@ def _forecast_samples(worker, queues, wait, now, pol):
     ks_cur = worker.ka_stuck()
     ka_stuck_u = frozenset(g["uuid"] for g in (worker.info.get("gpus") or ()) if isinstance(g, dict) and g.get("uuid") and _K.ka_card_stuck(ks_cur, g.get("i")))
     ext_cpu_busy = bool(getattr(worker, "cpu_n", 0) >= 2 and float((worker.other.get("cpu") or 0.0)) > _C.VOID_CPU)
-    claims = {q["key"]: _Q.claims(q) for q in all_sh_qs}
-    shared = tuple((q["key"], q["project"], fchs.get(backlog_group(q["shared"], q["project"])),
+    claims = {q["key"]: q["_forward"]["claims"] if q.get("_forward") else _Q.claims(q) for q in all_sh_qs}
+    shared = tuple((q["key"], q["project"], fchs.get(backlog_group(q["shared"], q["project"], q.get("joint"))),
+                    q["_forward"] if q.get("_forward") else
                     (_P.file_sig(q["jobs_path"]), _P.file_sig(q["state"])) if q.get("_proxy") else None)
                    for q in all_sh_qs)
     events = {
+        "joint_wait": tuple(sorted((h, w["joint"], w["name"], w["wait_pool"])
+                                   for h in members if h != worker.host for w in worker.peer_st[h].get("waiting") or ()
+                                   if w.get("joint") and w.get("wait_pool") and w.get("name"))) if planner == worker.host else (),
+        "missing_joint": planner == worker.host and any(len(all_grp[g]) == 3 and all_grp[g][2] not in speers for g in groups),
         "component": (planner, tuple(members)),
-        "queues": tuple((q["key"], q.get("drain"), q.get("sleeping"), q.get("par"), tuple(q.get("gpus") or ())) for q in queues),
+        "queues": tuple((q["key"], q.get("drain"), q.get("sleeping"), q.get("generation"), q.get("par"), tuple(q.get("gpus") or ())) for q in queues),
         "todo": json.dumps(worker.todo),
         "ka": frozenset(worker.other["ka"]),
         "unacct": tuple(sorted((u, round((v.get("deduct") or 0.0) / 128), v.get("kind"), bool(v.get("busy"))) for u, v in (worker.other.get("unacct") or {}).items())),
@@ -475,10 +520,13 @@ def _forecast_plan_key(fc):
         k = (r["key"], r["name"])
         return _plan_sample((pa or {}).get("wait"), wait_next, k, r["dur"], RUN_TOT_PLAN_STEP_M)
 
-    key = {
+    key: dict = {
+        "pool_ledgers": (),
+        "missing_joint": fc.events.get("missing_joint", False),
+        "joint_wait": fc.events.get("joint_wait", ()),
         "wait": tuple(sorted((r["key"], r["name"], bool(r["held"]), wait_dur(r),
                               tuple((r.get("est") or {}).get(x) for x in ("vram", "ram", "cpus", "util")), bool(r.get("dep")),
-                              (r.get("ngpu"), r.get("excl"), r.get("share_gpu"), r.get("tag"))) for r in wait)),
+                              (r.get("ngpu"), r.get("excl"), r.get("share_gpu"), r.get("tag"), r.get("wait_pool"))) for r in wait)),
         "running": tuple(run_rows),
         "live_ram": live_ram_key,
         "ram_off": ram_off,
@@ -502,7 +550,17 @@ def _forecast_plan_key(fc):
     h1_key, h1_next = _hist_share_plan_key(share["hist"][1], (pa or {}).get("h1"), fresh=fresh)
     hist_share_key = (h0_key, h1_key)
     bl_extra_key, bh0_next, bh1_next = (), {}, {}
-    if share["expanded"]:
+    if share["expanded"] and "pools" in share["extra"]:
+        extra = share["extra"]
+        ledgers = {}
+        prior = (previous.get("pool_ledgers") or (None, {}))[1]
+        for pid, book in extra["pools"].items():
+            hist0, bh0_next[pid] = _hist_share_plan_key(book["hist"][0], (pa or {}).get("bh0", {}).get(pid), fresh=fresh)
+            hist1, bh1_next[pid] = _hist_share_plan_key(book["hist"][1], (pa or {}).get("bh1", {}).get(pid), fresh=fresh)
+            runs = _S.peer_runs_plan_key(book["peer_runs"], prior[pid][1] if pid in prior else ())
+            ledgers[pid] = (book["pol"], runs, hist0, hist1, tuple(sorted(book["peer_wait"])))
+        key["pool_ledgers"] = (extra["host_pool"], ledgers)
+    elif share["expanded"]:
         extra = share["extra"]
         bh0_key, bh0_next = _hist_share_plan_key(extra["hist"][0], (pa or {}).get("bh0"), fresh=fresh)
         bh1_key, bh1_next = _hist_share_plan_key(extra["hist"][1], (pa or {}).get("bh1"), fresh=fresh)
@@ -780,8 +838,8 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
                 running={(k, j["name"]): _DP.dep_keys(j) for k, j in w.running.items()},
                 lanes=getattr(w, "dep_lanes", None) or w.peer_todo)
     models = dict(key=w.durs_key, eta=(w.eta, w.eta_prog, w.eta_verified, w.eta_t))
-    rows = tuple(dict({k: r[k] for k in ("key", "name", "project", "held", "dur", "est", "dep", "ngpu", "excl", "share_gpu", "tag")
-                       if k in r}, lane=_C.lane_key(r)) for r in wait)
+    rows = tuple(dict({k: r[k] for k in ("key", "name", "project", "held", "wait_pool", "dur", "est", "dep", "ngpu", "excl", "share_gpu", "tag")
+                       if k in r}, lane=_C.lane_key(r), joint=bool((r.get("q") or {}).get("joint"))) for r in wait)
     data = dict(as_of=now, host=w.host, hosts=peers, reqs=rows, requests=requests,
                 shared=shared, claims=ctx["claims"], speers=ctx["speers"], dependencies=deps,
                 duration_models=models, fair_share=share, policy=pol,

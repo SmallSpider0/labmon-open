@@ -1685,6 +1685,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
                                                reserved_colors=manual_cols, lan_ok=lan["ok"])
     strip_renew_stuck(hosts)
     pm: dict = {}
+    queue_rows = None
     try:
         pm = pools()
         for e in hosts:
@@ -1693,7 +1694,8 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
                 e["pool_id"], e["pool_label"], e["pool_exclusive"] = hp["id"], hp["label"], bool(hp["exclusive"])
                 CP.attach_caps(e, pool_map=pm)
         hosts, _ = strip_paused_stuck(hosts, sw=sw)
-        pool_data = PO.tick(hosts, regs, t, lan_ok=lan["ok"], pool_map=pm, context=stats_ctx, projects=projects)
+        queue_rows = PV.QueueRows({h["id"]: h for h in hosts})
+        pool_data = PO.tick(hosts, regs, t, lan_ok=lan["ok"], pool_map=pm, context=stats_ctx, projects=projects, rows=queue_rows)
     except ConfigError as ex:
         hosts, _ = strip_paused_stuck(hosts, sw=sw)
         msg = f"共有算力池配置错误：{ex}"
@@ -1725,7 +1727,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     boards.extend(h["shared_board"] for h in hosts if h.get("shared_board"))
     waits = _recent_waits(hosts, t) if boards else None
     sched_data = sched_view(hosts, projects, t, {**sw, "weight": sw.get("weight") or {}}, people,
-                            pool_map=pm, fcfg=fleet_cfg or fcfg, recent_waits=waits)
+                            pool_map=pm, fcfg=fleet_cfg or fcfg, recent_waits=waits, rows=queue_rows)
     archived = archived_rows()
     all_pids = list(dict.fromkeys([
         *(p["id"] for p in projects if p.get("id")),
@@ -1895,7 +1897,8 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
                pool_map: dict[str, dict] | None = None, fcfg: dict | None = None,
                totals_map: Mapping[str, Any] | None = None,
                totals_by_host: Mapping[str, Mapping[str, Any]] | None = None,
-               recent_waits: list[tuple[str, str, float]] | None = None) -> dict | None:
+               recent_waits: list[tuple[str, str, float]] | None = None,
+               rows: PV.QueueRows | None = None) -> dict | None:
     """工作台的调度卡：生效的设置与各项目的用量经 merge_pool_shares 取（#683、#800）：
     有算力池口径（share.pool 非空）时聚合全部活跃算力池各自的池内用量（按开跑池分账），
     cards/queued/waiting/近 1 天等待均值与 eff_pw 同步限定在这些池成员主机与池配置范围内（不含借用机与池外主机），
@@ -1904,7 +1907,7 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
     看板上没有的项目两者都为 None（worker 里它们合起来算一份）；puse 是这人名下各项目的竞争期用量合计，优先取完整的 share.cuse（兼容旧 worker 回退 share.use，含已归档、卡上不列的项目，#797），
     pw 是这人当前生效的算力池调度权重（未配为 1，#455），
     与 worker 放行顺序共用 pure.person_use；use_sum 是 share.use 的总和，cuse_sum 是 share.cuse 的总和（人层竞争期占比分母），contended 表示此刻是否处于多人竞争态（#797/#832）；
-    各项目此刻占几张卡（同口径主机 share.run 加起来）、排队几个（推演里还没开始的）、在等几个（有排位的）、
+    各项目此刻占几张卡（同口径主机 share.run 加起来）、排队几个（普通任务计未开跑的推演行，联合清单按逻辑行去重）、在等几个（有排位的）、
     近 1 天平均等多久（放行时记的 wait，按开始时刻取窗口：跑完的取本机存的用量记录 _keep_usage，在跑的取状态）、
     优先、暂停：null 或 {until（None 为无期限）, hosts}：项目级的（sw，主机清单 [sched.focus]、[sched.pause]，缺省现读）hosts 为 None，
     项目级的暂停另带 by（谁下的，config.pause_by；没记的为 None，当管理员下的，#16）；
@@ -1940,6 +1943,9 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
             if j.get("project") and j.get("name") and j["project"] not in ids:
                 ids.append(j["project"])
     host_ids = {h["id"] for h in scope_hosts}
+    rows = rows or PV.QueueRows({h["id"]: h for h in hosts})
+    counts = rows.counts(host_ids, set(pool_ids), set(ids))
+    ids.extend(p for p in counts if p and p not in ids)
     samples = recent_waits if recent_waits is not None else _recent_waits(scope_hosts, t)
     recent = [(pid, w) for hid, pid, w in samples if hid in host_ids]
     sw_given = sw is not None
@@ -1991,9 +1997,8 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
         row: dict[str, Any] = {
             "id": pid, "person": who, "pk": pk, "puse": round(puse.get(pk, 0.0), 3), "pw": pw_out, "w": w, "use": u_val,
             "cards": round(sum(r[1] for st in allst for r in (st.get("share") or {}).get("run") or [] if r[0] == pid), 2),
-            "queued": sum(1 for st in allst for ln in (st.get("plan") or {}).get("lanes") or [] if ln.get("project") == pid
-                          for j in ln["jobs"] if not j.get("run")),
-            "waiting": sum(1 for st in allst for w in st.get("waiting") or [] if w.get("project") == pid and w.get("pos")),
+            "queued": counts.get(pid, (0, 0))[0],
+            "waiting": counts.get(pid, (0, 0))[1],
             "gpu_active": pid in gpu_active_projs,
             "crank": ranks.get(pk) if crank_n >= 2 else None,
             "wait_avg": round(sum(waits) / len(waits), 1) if waits else None, "wait_n": len(waits),
@@ -2013,7 +2018,7 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
     out_pks = {r["pk"] for r in out}
     arch_comp = {pk: pair for pk, pair in fr["comp_entries"].items() if pk not in out_pks}
     corrupt_pks = sorted(str(pk) for pk in fr["corrupt_pks"] if pk is not None)
-    return {"cap_min": sh["wait_cap_min"], "hl_h": sh["half_life_h"], "use_sum": use_sum,
+    return {"unique_queued": sum(x["queued"] for x in out), "cap_min": sh["wait_cap_min"], "hl_h": sh["half_life_h"], "use_sum": use_sum,
             "cuse_sum": fr["cuse_sum"], "contended": contended,
             "cpeople_n": fr["cpeople_n"], "cpeople_w": fr["cpeople_w"],
             "crank_n": crank_n, "pool_only": bool(sh.get("pool")), "projects": out,
@@ -3054,7 +3059,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
             rows.append({"p": r.get("p"), "n": r["n"], "lane": names.get((h["id"], r.get("root"), r.get("queue"))), "t0": r["s"], "t1": r["t"], "g": g, "st": r["st"],
                          **_occ_source(r, project)})
         plan_lanes = (st.get("plan") or {}).get("lanes", [])
-        planned = {(ln.get("project"), ln.get("root"), ln.get("queue"), j.get("name")): j
+        planned = {PV.protocol.row_key(ln, j): j
                    for ln in plan_lanes for j in ln.get("jobs") or [] if j.get("run")}
         has_live_running = isinstance(st.get("running"), list)
         live_running = st.get("running") or []
@@ -3066,7 +3071,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
         worker_now = host_now + skew
         stale = {"stale_at": stamp - skew} if stamp and (h.get("worker_slow") or worker_now - stamp >= STALE_S) else {}
         for j in live_running:
-            key = (j.get("project"), j.get("root"), j.get("queue"), j.get("name"))
+            key = PV.protocol.row_key(j, j)
             seen_run.add(key)
             if (project is not None and key[0] != project) or j.get("project") == skip or j.get("hold") or is_hold(j.get("name")):
                 continue
@@ -3087,7 +3092,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                 continue
             lab = names.get((h["id"], ln.get("root"), ln.get("queue")))
             for j in ln.get("jobs") or []:
-                key = (ln.get("project"), ln.get("root"), ln.get("queue"), j.get("name"))
+                key = PV.protocol.row_key(ln, j)
                 if key in seen_run or (project is not None and not j.get("run")):
                     continue
                 if j.get("run") and has_live_running:

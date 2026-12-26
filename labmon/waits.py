@@ -812,6 +812,8 @@ def _job_state_core(
 
     def stuck(j: DB.JsonRow) -> tuple[str | None, bool]:
         ln = job_lane(j)
+        if j.get("blocked_why"):
+            return str(j["blocked_why"]), False
         if (ln.get("par") or 1) > 1:         # 并行清单（#147、#869、#870）：单行等不来时别的行照跑；仅窗口被不可自愈依赖占满停摆或显式触发 #334 窗口死锁时窗口外行判 blocked
             if name in (ln.get("bad") or {}):
                 return f"不会再跑：{where(ln)} 卡在依赖上：{ln['bad'][name]}", False

@@ -411,7 +411,8 @@ class DepsMixin(_C.WorkerHomeMixin):
             hit = (_P.override_hit(ovr, q["project"], _C.time.time(), kinds=("pause", "target_pause"), shared=_P.pause_scope(q))
                    or _P.override_hit(ovr, q["project"], None, kinds=("drain",)))
             ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {},
-                  **({"joint": q["key"]} if q.get("joint") else {}),
+                  **({"joint": q["key"], "generation": q.get("generation"), "claimed": [x[0] for x in cl],
+                      "requirements": {n: [h["ngpu"], h.get("vram") or 0] for n, h in left}} if q.get("joint") else {}),
                   **({"shared": q["shared"]} if q.get("shared") else {}), **({"frozen": frozen} if frozen else {}), **({"verify": verify} if verify else {}),
                   **({"par": q["par"]} if (q.get("par") or 1) > 1 else {}),
                   "held": "paused" if "paused" in ms else _P.override_code(hit)}

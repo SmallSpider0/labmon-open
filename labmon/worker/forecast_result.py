@@ -18,7 +18,7 @@ from .forecast_rate import (
     _ps_cr_of,
 )
 from .forecast_room import (
-    _hi_ext_reg, _live_runs, _norm_ext_reg, _room_count, peer_room, shared_room, sim_snapshot,
+    _hi_ext_reg, _live_runs, _norm_ext_reg, _room_count, joint_host_pool, peer_room, shared_room, sim_snapshot,
 )
 from .forecast_engine import (
     simulate,
@@ -86,12 +86,17 @@ class ForecastMixin:
         """共享清单 q 的健康消费者上一轮 shared_lists 条目 {主机: 条目}（跳过 drain，本机取 self.shq，#581/#671）。"""
         out = {}
         for h, st in self.peer_st.items():
-            if not _P.consumes(st, q["shared"]) or _C.SHARED_CAP not in (st.get("caps") or []):
+            meta = q.get("joint")
+            if not _P.consumes(st, q["shared"], q["project"] if meta else None, joint=meta) or _C.SHARED_CAP not in (st.get("caps") or []):
                 continue
             s = next((x for x in st.get("shared_lists") or [] if _P.same_list(q, x.get("root"), x.get("jobs"))), None)
-            if s is not None and not s.get("drain"):
+            if meta and (not s or s.get("joint") != q["key"] or s.get("generation") != q["generation"]
+                         or not joint_host_pool(st, q, h)):
+                continue
+            if s is not None and not s.get("drain") and bool(s.get("joint")) == bool(meta):
                 out[h] = s
-        out[self.host] = (getattr(self, "shq", None) or {}).get(q["key"]) or {}
+        if not q.get("_proxy"):
+            out[self.host] = (getattr(self, "shq", None) or {}).get(q["key"]) or {}
         return out
 
     def _vtail_info(self, r):
@@ -214,6 +219,11 @@ class ForecastMixin:
                                 priv_refs.add((d[0], d[1]))
         own_map = []
         self.shv = view = self._make_room(base, book, now, cut, owner_extra, wait, _norm_ext_reg(ext_reg, bool(reg_lanes)), own_map, priv_qs=priv_qs, priv_refs=priv_refs, card_cap=card_cap, card_cap_until=card_cap_until, live_ram=live_ram)
+        if view and pol and pol.get("own"):
+            view["owners"] = pol["own"]
+        for k, v in shq.items():
+            if view and v.get("forward"):
+                view.setdefault("joint_lanes", {})[k] = v["forward"]
         peers = dict.fromkeys(h for ps in speers.values() for h in ps if h != self.host)
         views = dict(fc.views) if fc is not None else {h: self._peer_room_fallback(h, peer_room(self.peer_st[h]), now, pol) for h in peers}
         views[self.host] = view
@@ -236,14 +246,16 @@ class ForecastMixin:
             lists.append(dict(x, hosts=hosts, run=run, run_hosts=run_hosts, pk=v["pk"]))
         bl_pol, bl_use, bl_cuse, bl_pr, bl_pw = pol, use, cuse, peer_runs, peer_wait
         extra = fc.fair_share["extra"] if fc is not None else _backlog_share(self, now, pol, speers)
-        if extra:
+        if extra and "pools" not in extra:
             bl_pol, bl_use = extra["pol"], extra["use"]
             bl_pr = list(extra["runs"]) + list(extra["fallback"]) + _live_runs(base, now, bl_pol)
             if cuse is not None:
                 bl_cuse = _S.usage_cuse(bl_pr, now, bl_pol["hl"], extra["cuse"], contended=False)
             if peer_wait is not None:
                 bl_pw = set(peer_wait) | extra["wait"]
-        bl_kw = {"pol": bl_pol, "focus": focus, "use": bl_use, "cuse": bl_cuse, "peer_runs": bl_pr, "peer_wait": bl_pw, "dead_deps": dead_deps, "live_ram": live_ram, "init_holds": init_holds or None}
+        bl_kw: dict = {"pol": bl_pol, "focus": focus, "use": bl_use, "cuse": bl_cuse, "peer_runs": bl_pr, "peer_wait": bl_pw, "dead_deps": dead_deps, "live_ram": live_ram, "init_holds": init_holds or None}
+        if extra and "pools" in extra:
+            bl_kw.update(extra)
         self.blin = (lists, views, dict(ends), bl_kw)   # 这一遍积压推演的输入：调 par 提示照原样换掉 par 再推一次（par_hints）
         self._bl_wait = wait
         self._bl_priv_refs = priv_refs
@@ -354,20 +366,48 @@ class ForecastMixin:
         return hints
 
     def _comp_fc_info(self, queues, pol):
-        grp = {backlog_group(q["shared"], q["project"]): (q["shared"], q["project"] if q["shared"] == _P.DOMAIN else None)
-               for q in queues if q.get("shared") and not q.get("drain")}
+        grp = {backlog_group(q["shared"], q["project"], q.get("joint")): (q["shared"], q["project"] if q["shared"] == _P.DOMAIN else None)
+               for q in queues if q.get("shared") and not q.get("drain") and not q.get("joint")}
         sp = self.shared_pools(pol)
-        if not grp and not sp:
+        if not grp and not sp and not any(q.get("joint") for q in queues):
             return {}, {}, []
-        me = {"shared_pools": sp, "shared_scope": self.shared_scope(pol), "caps": list(_C.CAPS),
+        me = {"joint_scope": {q["key"]: q["project"] for q in queues if q.get("joint") and not q.get("drain")},
+              "shared_pools": sp, "shared_scope": self.shared_scope(pol), "caps": list(_C.CAPS),
               "shared_lists": list((getattr(self, "shq", None) or {}).values())}
         sts = dict(self.peer_st, **{self.host: me})
         return comp_fc(sts, grp, _C.SHQ_FC_HYST_S)
+
+    def _joint_proxy(self, pid, project, rid):
+        """无本地授权的推演机只读消费者上报的资源和依赖，不打开登记目录。"""
+        latest = None
+        stamp = (0, 0)
+        for h, st in sorted(self.peer_st.items()):
+            data = ((st.get("shared_room") or {}).get("joint_lanes") or {}).get(rid)
+            if not data or not _P.consumes(st, pid, project, joint={"id": rid}):
+                continue
+            sl = next((s for s in st.get("shared_lists") or () if s.get("joint") == rid), None)
+            if not sl or sl.get("drain") or sl.get("generation") != data["generation"]:
+                continue
+            if not joint_host_pool(st, data, h):
+                continue
+            at = (data["generation"], st["t"])
+            if at > stamp:
+                stamp = at
+                latest = dict(key=rid, project=project, shared=pid, joint={"id": rid},
+                              root=sl["root"], jobs=sl["jobs"], par=sl["par"], gpus=None,
+                              generation=at[0], _hosts=data["_hosts"], _proxy=True, _forward=data)
+        return latest
 
     def _proxy_shared_queues(self, queues, fchs, all_grp, pol):
         own_k, sc, out = {q["key"] for q in queues}, self.shared_scope(pol), []
         for g, fh in sorted(fchs.items()):
             if fh != self.host or g not in all_grp:
+                continue
+            if len(all_grp[g]) == 3:
+                if all_grp[g][2] not in own_k:
+                    proxy = self._joint_proxy(*all_grp[g])
+                    if proxy:
+                        out.append(proxy)
                 continue
             pid, proj = all_grp[g]
             if (pid in sc and sc[pid] is None) or (proj is not None and proj in (sc.get(pid) or ())):
@@ -417,16 +457,17 @@ class ForecastMixin:
         """汇总共享清单 q 在其他主机上的活跃认领，返回 (ext, ext_hosts)。"""
         ext, ext_hosts = [], []
         for c in cl:
-            if c[3] == self.host:
+            if c[3] == self.host and not q.get("joint"):
                 continue
             pend_c = None if c[3] not in self.peer_st else (self.peer_ends.get(c[3]) or {}).get((q["project"], c[0]))
-            ec = None
+            ec = pj = None
             est_c = False
             if c[3] in self.peer_st:
                 pst = self.peer_st[c[3]]
                 pj = next((j for j in pst.get("running") or ()
                            if isinstance(j, dict) and j.get("kind", "queue") == "queue"
                            and j.get("name") == c[0] and j.get("project") == q["project"]
+                           and (not q.get("joint") or (j.get("joint") == q["key"] and j.get("attempt") == c[4]))
                            and (not j.get("queue") or _P.same_list(q, j.get("root"), j.get("queue")))), None)
                 if pj is not None:
                     if _C.is_hold(c[0]):
@@ -469,6 +510,8 @@ class ForecastMixin:
                                 pend_c = _S.fallback_run_end(pj, now, self.hist, host=c[3], model=pm, pol=pol, resets=getattr(self, "hist_resets", None))
                             if pend_c is not None:
                                 est_c = True
+            if q.get("joint") and (c[3] not in self.peer_st or pj is None):
+                pend_c = None
             ext.append((q["project"], c[0], pend_c, ec, est_c) if est_c else ((q["project"], c[0], pend_c) if ec is None else (q["project"], c[0], pend_c, ec)))
             ext_hosts.append(c[3])
         return ext, ext_hosts
@@ -490,16 +533,19 @@ class ForecastMixin:
         shq, shl, full = {}, {}, {}
         for q in list(queues) + proxy_qs:
             k, is_prx = q["key"], bool(q.get("_proxy"))
-            fck = is_prx or (bool(q.get("shared")) and not q.get("drain") and fchs.get(backlog_group(q["shared"], q["project"])) == self.host)
+            fck = is_prx or (bool(q.get("shared")) and not q.get("drain") and fchs.get(backlog_group(q["shared"], q["project"], q.get("joint"))) == self.host)
             if not is_prx and ((k in held and not fck) or (k not in lanes and k not in heads and not q.get("shared")) or k not in self.qlists):
                 continue
             cur = [] if is_prx else lanes.get(k, [])
             cl = [c for c in ctx["claims"].get(k, ()) if c[0] not in cur]
-            qrows = [(n, _Q.row_hints(n, c)) for n, c in _Q.list_jobs(q)] if is_prx else self.qlists[k][1]
-            if is_prx and not q.get("_jobs_ok"):
-                continue
-            qrows = _CR.order(self.excl_hold, q, qrows, now)
-            marks, pend = _Q.rows_left(q["state"], qrows, list(cur) + [c[0] for c in cl], skip_verify=True)
+            if q.get("_forward"):
+                marks, pend = set(), q["_forward"]["rows"]
+            else:
+                qrows = [(n, _Q.row_hints(n, c)) for n, c in _Q.list_jobs(q)] if is_prx else self.qlists[k][1]
+                if is_prx and not q.get("_jobs_ok"):
+                    continue
+                qrows = _CR.order(self.excl_hold, q, qrows, now)
+                marks, pend = _Q.rows_left(q["state"], qrows, list(cur) + [c[0] for c in cl], skip_verify=True)
             if marks is None:
                 continue
             if "paused" in marks or q.get("drain"):
@@ -507,9 +553,14 @@ class ForecastMixin:
             ext, ext_hosts = None, None
             if q.get("shared") and not q.get("drain"):
                 ext, ext_hosts = self._forecast_ext_claims(q, cl, now, pol)
-                fch = fchs.get(backlog_group(q["shared"], q["project"]))
+                fch = fchs.get(backlog_group(q["shared"], q["project"], q.get("joint")))
                 shq[k] = {"next": None, "take": False, "fc": fch == self.host, "fch": fch, "pool": q["shared"], "project": q["project"],
                           "pk": _P.path_key(_P.list_path(q["root"], q["jobs"])), **({"_proxy": True} if is_prx else {})}
+                if q.get("joint") and not is_prx and fch and fch not in q["_hosts"]:
+                    # 不转发命令、环境和文件依赖。认领包含本机行，代理据此扣全局窗口。
+                    shq[k]["forward"] = dict(_hosts=q["_hosts"], generation=q["generation"],
+                                             claims=ctx["claims"][k],
+                                             rows=[(n, dict(h, needs=[])) for n, h in pend])
                 if not (cur or pend):
                     continue
             host_gated = ctx["disk_gate"] or ctx["gate"]
@@ -570,6 +621,15 @@ class ForecastMixin:
             info[k] = {"root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue",
                        **({"shared": q["shared"]} if q.get("shared") else {}),
                        **({"fc": True, "proxy": True} if is_prx else {})}
+            if q.get("joint") and k in shq:
+                binding = dict(joint=k, generation=q["generation"])
+                info[k].update(binding)
+                shq[k].update(binding)
+                owners = {r["name"]: r["wait_pool"] for h in ctx["speers"][k] if h != self.host
+                          for r in self.peer_st[h].get("waiting") or () if r.get("joint") == k
+                          and r.get("generation") == q["generation"] and r.get("wait_pool") == q["_hosts"][h]}
+                owners.update({r["name"]: r["wait_pool"] for r in wait if _C.lane_key(r) == k and r.get("wait_pool")})
+                qe.update(binding, wait_pools=owners)
             if k in shq:
                 shq[k]["take"] = take and bool(pend)
                 shl[k] = dict(qe, ext=ext, ext_hosts=ext_hosts)
@@ -1009,6 +1069,8 @@ class _ForecastRun(ForecastMixin):
                 if version:
                     peers.setdefault(h, {})[kind] = version
         reason = "budget" if over else "no_fc" if not planner else None
+        if not reason and fc.events.get("missing_joint"):
+            reason = "peer_stale"
         if not reason and any(not v or fc.as_of - v > _C.STATUS_STALE_S for v in inputs.values()):
             reason = "peer_stale"
         meta = _PV.metadata(fc.host, planner, inputs, fc.as_of, fc.hosts[fc.host]["epoch"], reason)
