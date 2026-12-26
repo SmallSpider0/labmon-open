@@ -48,7 +48,7 @@ if bad or not d or d['holder'] != me or not 0 <= now - d['renew'] < d['ttl']:
     sys.exit(3)
 from worker import queue
 req = json.load(sys.stdin)
-if req["op"] in ("register", "remove") and not hasattr(queue, "_joint_install" if req.get("par") is not None else "_joint_edit"):
+if req["op"] in ("register", "remove") and not hasattr(queue, "_joint_remove_states"):
     print(json.dumps({"refused": "upgrade"}))
 else:
     print(json.dumps(queue.joint_update(req, me, d['renew'] + d['ttl'], clock)))
@@ -241,7 +241,7 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
         rid = reg["joint"]["id"]
         item.pop("action")
         item.pop("par")
-        disk["lists"][rid] = dict(item, fences=fences)
+        disk["lists"][rid] = dict(item, fences=fences, state=reply["state"])
         _save(index)
         if par is not None:
             QC.record_par(who, project, dict(host=WP.DOMAIN, root=root, jobs=jobs), reply.get("old_par"), par)
@@ -276,7 +276,7 @@ def remove_locked(project: str, root: str, jobs: str, home: str, who: U.Ident | 
             read_fences(dict(reg, home=home))
         LS.need("移除联合清单")
         try:
-            _exchange(home, dict(op="remove", reg=reg, fences=item["fences"]))
+            _exchange(home, dict(op="remove", reg=reg, fences=item["fences"], state=item.get("state")))
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise CF.ConfigError("移除结果待确认，请重试移除登记") from exc
         del disk["lists"][rid]
