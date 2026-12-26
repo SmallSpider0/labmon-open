@@ -24,6 +24,7 @@ import secrets
 import subprocess
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,7 +39,7 @@ from .config import (
     STANDALONE_DATA_ROOT, STALE_S, active_hosts,
 )
 from .records import log_events
-from .state import cached_json, file_sig, load_json, save_json, state_dir, state_root, write_atomic
+from .state import cached_json, file_sig, load_json, load_json_strict, save_json, state_dir, state_root, write_atomic
 from .worker.pure import merge_probe_delta, probe_hashes, sync_content_hash
 
 if TYPE_CHECKING:
@@ -2155,6 +2156,13 @@ class _ProviderChan:
 
 _PROV_HUB_LOCK = threading.Lock()
 _PROV_HUBS: dict[tuple[str, str], _ProviderChan] = {}
+_PROVIDER_STATE_LOCKS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
+
+def _provider_state_lock(path: Path) -> threading.Lock:
+    """只在取锁时共用登记表。持有者和等待者都退出后自动回收。"""
+    with _PROV_HUB_LOCK:
+        return _PROVIDER_STATE_LOCKS.setdefault(path, threading.Lock())
 
 
 def _provider_slug(pool_id: str) -> str:
@@ -2292,12 +2300,16 @@ def clear_provider(pool_id: str) -> None:
                 pc.done.set()
             ch.inflight.clear()
             ch.cond.notify_all()
-    for sf in (_provider_state_file(pool_id), _provider_outbox_file(pool_id)):
+    path = _provider_state_file(pool_id)
+    with _provider_state_lock(path):
         try:
-            if sf.exists():
-                sf.unlink()
+            path.unlink(missing_ok=True)
         except OSError:
             pass
+    try:
+        _provider_outbox_file(pool_id).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def provider_cancel_op(pool_id: str, op_id: str) -> bool:
@@ -2792,58 +2804,57 @@ def provider_record_heartbeat(
     complete = bool(complete and isinstance(raw_sessions, list) and len(raw_sessions) == len(sessions)
                     and body.get("sessions_complete", True) is True)
     has_ambiguous |= sessions_ok and not complete
-    raw_inflight = body.get("inflight_ops")
-    inflight_ops = [str(x)[:80] for x in raw_inflight[:32]] if isinstance(raw_inflight, list) else []
-    control_gen = body.get("control_gen")
-    gen_val = int(control_gen) if isinstance(control_gen, int) and not isinstance(control_gen, bool) and control_gen >= 0 else 0
-    # 清单 5（P0-V05）：严格读取 Provider 状态文件，文件存在但读错/损坏时显式抛错绝不按空状态覆盖 inflight_ops
-    st_path = _provider_state_file(pid)
-    prev_dict: dict[str, Any] | None = None
-    if st_path.exists():
-        raw_prev = json.loads(st_path.read_text(encoding="utf-8"))
-        if not isinstance(raw_prev, dict):
-            raise ValueError(f"Provider 状态文件格式损坏：{st_path.name}")
-        prev_dict = raw_prev
-    prev_seq = int(prev_dict.get("snapshot_seq") or 0) if prev_dict else 0
-    prev_seen_raw = prev_dict.get("seen_samples") if prev_dict else None
+    capabilities = _sharing.capabilities(body)
+    if capabilities["drive_public_ready"] and not _sharing.public_root_matches(pid, body.get("public_binding")):
+        capabilities.update(drive_public_ready=False, drive_public_code="binding_conflict")
+    path = _provider_state_file(pid)
+    with _provider_state_lock(path):
+        return _commit_provider_heartbeat(path, pid, provider_id, now, body, sessions, sessions_ok,
+                                          complete, has_ambiguous, count, capabilities)
+
+
+def _commit_provider_heartbeat(st_path, pid, provider_id, now, body, sessions, sessions_ok,
+                               complete, has_ambiguous, count, capabilities):
+    """在单池锁内复核水位并替换文件。清单和目录绑定已在锁外核对。"""
+    prev = load_json_strict(st_path, {})
+    prev_seq = int(prev.get("snapshot_seq") or 0)
+    prev_seen_raw = prev.get("seen_samples")
     seen_samples = [str(x) for x in prev_seen_raw[-_PROVIDER_SEEN_SAMPLES_MAX:]] if isinstance(prev_seen_raw, list) else []
     raw_sid = str(body.get("sample_id") or "").strip()[:80]
     sample_key = f"{provider_id}:{raw_sid}" if raw_sid else ""
-    raw_sseq = body.get("sample_seq")
-    sample_seq = int(raw_sseq) if isinstance(raw_sseq, int) and not isinstance(raw_sseq, bool) and raw_sseq > 0 else None
-    raw_boot = str(body.get("boot_id") or "").strip()[:40] or None
-    raw_obs = body.get("observed_at")
-    has_explicit_obs = False
-    obs_at: float | None = None
-    if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0:
-        has_explicit_obs = True
-        obs_at = float(raw_obs)
-
-    prev_obs = float(prev_dict.get("observed_at") or 0.0) if prev_dict else 0.0
-    same_prov = bool(prev_dict and str(prev_dict.get("provider_id") or "") == str(provider_id))
-    prev_boot = str(prev_dict.get("boot_id") or "").strip() or None if prev_dict else None
+    from .colab_pool.model import _norm_provider_baseline
+    sample = _norm_provider_baseline(body)
+    raw_boot = sample["boot_id"]
+    sample_seq = sample["sample_seq"] or None
+    obs_at = sample["observed_at"] or None
+    has_sample_identity = bool(raw_sid and obs_at is not None)
+    prev_obs = float(prev.get("observed_at") or 0.0)
+    same_prov = prev.get("provider_id") == str(provider_id)
+    prev_boot = prev.get("boot_id") if same_prov else None
     same_boot_or_legacy = same_prov and (not raw_boot or not prev_boot or raw_boot == prev_boot)
-    prev_cseq = int(prev_dict.get("sample_seq") or 0) if same_boot_or_legacy and prev_dict else 0
+    prev_cseq = int(prev.get("sample_seq") or 0) if same_boot_or_legacy else 0
+    retired = prev.get("retired_boots", []) if same_prov else []
     duplicate_sample = bool(sample_key and sample_key in seen_samples)
     stale_sample = bool(
-        prev_dict is not None
-        and same_boot_or_legacy
-        and (
-            (sample_seq is not None and prev_cseq > 0 and sample_seq <= prev_cseq)
-            or (has_explicit_obs and obs_at is not None and prev_obs > 0.0 and obs_at < prev_obs)
-        )
+        raw_boot in retired
+        or (same_prov and prev.get("sample_seq") and not has_sample_identity)
+        or (same_boot_or_legacy and (
+            (sample_seq is not None and sample_seq <= prev_cseq)
+            or (obs_at is not None and obs_at < prev_obs)
+        ))
     )
-    # 铁律 1（P0-Q01/P0-Q02）：重复或迟到采样立即幂等返回，仅续在线时间，绝不覆盖 inflight_ops/sessions/水位线
-    if (duplicate_sample or stale_sample) and prev_dict is not None:
-        kept_rec = dict(prev_dict)
-        kept_rec["last_seen"] = max(float(prev_dict.get("last_seen") or 0.0), round(now, 3))
-        _agent_dir().mkdir(parents=True, exist_ok=True)
-        save_json(st_path, kept_rec)
-        return {**kept_rec, "duplicate_sample": duplicate_sample, "stale_sample": stale_sample}
+    last_seen = max(float(prev.get("last_seen") or 0.0), round(now, 3))
+    if duplicate_sample or stale_sample:
+        prev["last_seen"] = last_seen
+        save_json(st_path, prev)
+        return {**prev, "duplicate_sample": duplicate_sample, "stale_sample": stale_sample}
 
-    # 点 2（P0-V03）：普通心跳与 sessions ACK 统一采样身份口径——仅同时带 sample_id 与显式有效 observed_at 才具备破坏性采样身份
-    has_sample_identity = bool(raw_sid and has_explicit_obs and obs_at is not None)
-    prev = prev_dict or {}
+    if prev_boot and raw_boot and raw_boot != prev_boot and has_sample_identity:
+        retired = (retired + [prev_boot])[-_PROVIDER_SEEN_SAMPLES_MAX:]
+    raw_inflight = body.get("inflight_ops")
+    inflight_ops = [str(x)[:80] for x in raw_inflight[:32]] if isinstance(raw_inflight, list) else []
+    control_gen = body.get("control_gen")
+    gen_val = int(control_gen) if type(control_gen) is int and control_gen >= 0 else 0
     from .colab_pool.guard import provider_health, session_list_failure
     old_health = provider_health(prev, now=now)
     # 旧端明确对账的完整清单可维持在线，但不能替代采样身份解冻或推进水位。
@@ -2854,16 +2865,19 @@ def provider_record_heartbeat(
     valid_heartbeat = has_sample_identity or legacy_ready
     host_reconciled = bool(body.get("reconciled", True))
     reconciled = valid_heartbeat and complete and host_reconciled
+    # 未完成对账或无法复核序号时，只能补充在途操作，不能凭空列表冲掉旧记录。
+    if same_prov and (not reconciled or not has_sample_identity or (prev_cseq and sample_seq is None)):
+        inflight_ops = list(dict.fromkeys([*prev.get("inflight_ops", []), *inflight_ops]))[:32]
     if has_sample_identity:
         seen_samples = (seen_samples + [sample_key])[-_PROVIDER_SEEN_SAMPLES_MAX:]
     if sessions_ok and has_sample_identity:
         snap_seq = prev_seq + 1
     else:
         snap_seq = prev_seq
-    eff_sessions = sessions if sessions_ok else (list(prev_dict.get("sessions") or []) if prev_dict else [])
+    eff_sessions = sessions if sessions_ok and valid_heartbeat else prev.get("sessions", [])
     if sessions_ok and has_sample_identity and obs_at is not None:
         eff_obs: float | None = round(max(prev_obs, obs_at) if same_boot_or_legacy else obs_at, 6)
-    elif prev_obs > 0.0:
+    elif same_boot_or_legacy and prev_obs > 0.0:
         eff_obs = round(prev_obs, 6)
     else:
         eff_obs = None
@@ -2880,7 +2894,8 @@ def provider_record_heartbeat(
         "pool_id": pid,
         "provider_id": str(provider_id),
         "boot_id": raw_boot or prev_boot,
-        "last_seen": round(now, 3),
+        "retired_boots": retired,
+        "last_seen": last_seen,
         "observed_at": eff_obs,
         "snapshot_seq": snap_seq,
         "sample_seq": eff_sseq,
@@ -2902,7 +2917,7 @@ def provider_record_heartbeat(
         "guard_version": 1 if body.get("guard_version") == 1 else 0,
         "recovery_gen": body.get("recovery_gen") if type(body.get("recovery_gen")) is int else 0,
         "control_gen": gen_val,
-        **_sharing.capabilities(body),
+        **capabilities,
         "drive_available": bool(body.get("drive_available")),
         "inflight_ops": inflight_ops,
         "sessions_ok": sessions_ok,
@@ -2913,9 +2928,7 @@ def provider_record_heartbeat(
                                sessions_ok=sessions_ok, error=sessions_error),
         "sessions": eff_sessions,
     }
-    if rec["drive_public_ready"] and not _sharing.public_root_matches(pid, body.get("public_binding")):
-        rec.update(drive_public_ready=False, drive_public_code="binding_conflict")
-    _agent_dir().mkdir(parents=True, exist_ok=True)
+    st_path.parent.mkdir(parents=True, exist_ok=True)
     save_json(st_path, rec)
     return rec
 

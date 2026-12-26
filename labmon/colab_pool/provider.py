@@ -704,6 +704,19 @@ def _sample_fresh_for_destructive(
     """铁律 1 唯一破坏性采样守门函数（零旁路，合并落盘与进程内水位线）：
     任何会累计 missing_count、删除 releasing 热卡或解除 needs_reconcile 复位 waiting 的观测，
     必须同时满足：可信无歧义 + 携带稳定 sample_id 与 observed_at + 未曾消费 + 不早于全池单调水位线 last_observed_at / last_sample_seq（P0-Q01/P0-Q02/P0-Q03/P0-V03/P2-V01）。"""
+    fresh, reason = _sample_order(grab, pid, sample_key, sample_seq, provider_id, boot_id, observed_at,
+                                  has_sample_identity, allow_same_sample_key=allow_same_sample_key)
+    if not fresh:
+        return False, reason
+    trustworthy, why = _sessions_snapshot_trustworthy(sessions_ok, sessions, ambiguous=sessions_ambiguous, grab=grab)
+    if not trustworthy:
+        return False, why or "sessions_untrustworthy"
+    return True, "ok"
+
+
+def _sample_order(grab, pid, sample_key, sample_seq, provider_id, boot_id, observed_at, has_sample_identity,
+                  *, allow_same_sample_key=None, snapshot_seq=None):
+    """先判时序，再由各消费方复核会话。心跳等待写事务时可能已有下一份快照入盘。"""
     if not has_sample_identity or not str(sample_key or "").strip() or observed_at is None:
         return False, "missing_sample_identity"
     skey = str(sample_key).strip()
@@ -714,6 +727,8 @@ def _sample_fresh_for_destructive(
     prov_wm = _persisted_provider_watermark(pid)
     # 三源合并水位（SQLite + 内存 + 持久化 Provider 状态文件）；若 prov_wm 正是当前刚入盘的同一采样则跳过自比
     prov_is_self = bool(prov_wm and prov_wm.get("sample_key") and str(prov_wm["sample_key"]) == skey)
+    if snapshot_seq is not None and (not prov_is_self or prov_wm["last_consumed_snapshot_seq"] != snapshot_seq):
+        return False, "stale_snapshot"
     if not is_same_pass and not prov_is_self and prov_wm and skey in (prov_wm.get("seen_samples") or []):
         return False, "duplicate_sample"
     wm_sources = (grab, mem) if prov_is_self else (grab, mem, prov_wm)
@@ -736,9 +751,6 @@ def _sample_fresh_for_destructive(
                 and int(sample_seq) <= last_sseq
             ):
                 return False, "stale_sample_seq"
-    trustworthy, why = _sessions_snapshot_trustworthy(sessions_ok, sessions, ambiguous=sessions_ambiguous, grab=grab)
-    if not trustworthy:
-        return False, why or "sessions_untrustworthy"
     return True, "ok"
 
 

@@ -42,6 +42,37 @@ from labmon.serve import Handler, Listener, Overview, Project, Server  # noqa: E
 WIN_HOST = '[[hosts]]\nid="h1"\nssh="h1.invalid"\nstandalone=true\nusers=["u1"]\ndata_root="D:/work"\n'
 
 
+class ProviderHeartbeatTest(MediumTest):
+    def test_http_success_only_confirms_committed_exchange(self):
+        from labmon import agent, colabpool
+        fixtures.isolated(self)
+        fixtures.add_account("pool1", "admin")
+        colabpool.ensure_pool("pool1")
+        pid = "colab:pool1"
+        token, _ = agent.issue_provider_token(pid, "pool1")
+        agent.provider_record_heartbeat(pid, dict(sample_id="old", observed_at=1, sessions=[]), provider_id="old")
+
+        def post(body):
+            code, _, raw = fixtures.memory_request("/api/colab/provider/heartbeat", token, body=body)
+            self.assertEqual(code, 200)
+            return json.loads(raw)
+
+        legacy = post(dict(reconciled=True, sessions=[dict(name="manual", endpoint="ep-demo")]))
+        self.assertFalse(legacy.get("sync_exchange_ok"))
+        self.assertEqual(agent.provider_status(pid)["sessions"][0]["name"], "manual")
+
+        def send(seq, **extra):
+            return post(dict(sample_id=str(seq), sample_seq=seq, observed_at=seq, sessions=[], reconciled=True,
+                             sync_protocol=1, **extra))
+
+        self.assertFalse(send(1, sessions_complete=False).get("sync_exchange_ok"))
+        reply = send(2)
+        self.assertIs(reply["sync_exchange_ok"], True)
+        self.assertEqual(reply["sync_assignments"], [])
+        self.assertFalse(send(2).get("sync_exchange_ok"))
+        self.assertFalse(send(1).get("sync_exchange_ok"))
+
+
 class WindowsRouteTest(MediumTest):
     def test_windows_list_routes(self):
         fixtures.isolated(self, lan="on")

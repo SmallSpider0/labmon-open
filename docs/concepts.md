@@ -237,13 +237,13 @@
 | 225 | 本机 Colab CLI 子进程 | `colab_cli.py`、`colab_relay.build_colab_argv` | [→](concepts/colab.md#c225) |
 | 226 | Colab 纯 Python Google Drive OAuth 与本机授权生命周期 | `drive_oauth.save_local_token` / `commit_local_refresh` / `clear_local_token`、`colab_drive.DriveAuthProvider`、`colab_drive_setup.DriveSetup`、`colab_drive_sync.py` | [→](concepts/colab.md#c226) |
 | 227 | 统一 Colab 池模型 | `colab_pool/`、`store.py`、`storage.js:ephEndedMeta` | [→](concepts/colab.md#c227) |
-| 228 | Colab 池自动抢卡、会话身份与操作授权 | `colab_cli.new_refused`、`colab_host.ProviderLocalState`、`ColabHostDaemon._is_owned_locally`、`colab_pool/model.py`（`normalize_colab_targets`、`COLAB_ACCEL_SPECS`、`session_key`、`session_index`、`is_pool_owned_session`、`session_changes_blocked`）、`grab.py`、`sessions.py` | [→](concepts/colab.md#c228) |
+| 228 | Colab 池自动抢卡、心跳按池提交、会话身份与操作授权 | `agent.provider_record_heartbeat`、`colab_pool.provider._sample_order`、`colab_cli.new_refused`、`colab_host.ProviderLocalState`、`ColabHostDaemon._is_owned_locally`、`colab_pool/model.py`（`normalize_colab_targets`、`COLAB_ACCEL_SPECS`、`session_key`、`session_index`、`is_pool_owned_session`、`session_changes_blocked`）、`grab.py`、`sessions.py` | [→](concepts/colab.md#c228) |
 | 229 | Colab 池互信热卡连续复用 | `colab_pool/leases.py` / `attempts.py` | [→](concepts/colab.md#c229) |
 | 230 | Colab 池成员权重、公平选单 | `colab_pool/schedule.py` / `pools.py` | [→](concepts/colab.md#c230) |
 | 231 | Colab 池并发探测 | `colab_cli.classify_error`、`colab_pool/grab.py` | [→](concepts/colab.md#c231) |
 | 232 | Colab 供给侧四层鲁棒 | `colab_pool/guard.py`、`colab_vm_guard.py`、`colab.js:colabSupplyMeta` | [→](concepts/colab.md#c232) |
 | 233 | Colab 池成员邀请确认制 | `colab_pool/sharing.py`、`colab.js`（`colabDriveSetupMeta`、`colabDriveShareMeta`） | [→](concepts/colab.md#c233) |
-| 234 | Colab 池供给端全自动三段 Drive 同步 | `colab_pool/drive_plan.py` / `sync.py`、`colab_auto_sync.py` | [→](concepts/colab.md#c234) |
+| 234 | Colab 池三段 Drive 同步与回执确认 | `colab_pool/drive_plan.py`、`colab_pool.sync.exchange`、`ColabHostDaemon._apply_sync_reply`、`AutoSync.reconcile` | [→](concepts/colab.md#c234) |
 | 235 | 全站唯一共用可拖动时间轴组件与统一抢卡巡检间隔 | `common.js`，公共样式 `overview.css` | [→](concepts/ui.md#c235) |
 | 236 | 全站唯一 4 档浅深主题控制器 | `common.js`，首屏防闪白内联 `<script id="theme-init">`，样式驱动 `:root[data-theme="dark"]` + 无 JS 降级 | [→](concepts/ui.md#c236) |
 | 237 | 离线测试运行器 | `tests/run.py`、`tests/sizes.py` | [→](concepts/core.md#c237) |

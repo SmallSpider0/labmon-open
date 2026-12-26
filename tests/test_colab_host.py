@@ -3220,6 +3220,64 @@ class UnnamedSessionsTest(MediumTest):
         self.assertFalse(self.beats[-1][0]["sessions_ambiguous"])
         self.assertFalse(CH.ProviderLocalState(self.tmp / "host.json", self.pid).managed_sessions())
 
+    def pending_receipts(self):
+        self.daemon.reconciled = True
+        base = dict(instance_id="vm", vm_launch_op_id="launch", lease_id="lease", lease_gen=1)
+        ready = dict(base, state="ready", attempt_id="a", job_id=1, cwd_rel="src")
+        cancelled = dict(base, state="prepare_cancelled", attempt_id="b", job_id=2)
+        verified = dict(base, state="verified", attempt_id="c", job_id=3, folder_id="out", generation="g", final_gen="f")
+        self.daemon.state.note_managed_session(self.name, dict(endpoint="managed", sync_receipt=verified,
+                                               slot_receipts={"a": ready, "b": cancelled}))
+        return self.daemon.state.managed_sessions()
+
+    def test_session_failure_preserves_receipts_until_confirmed_empty_plan(self):
+        before = self.pending_receipts()
+        def unavailable(argv, timeout, stdin):
+            self.assertEqual(argv[1], "sessions")
+            return 1, "", "HTTP 503"
+        with mock.patch.object(self.daemon, "runner", unavailable):
+            code, reply = self.daemon.send_heartbeat()
+        body, _ = self.beats[-1]
+        self.assertEqual(code, 200)
+        self.assertFalse(body["sessions_complete"])
+        self.assertFalse(reply.get("sync_exchange_ok"))
+        self.assertEqual(len(body["sync_receipts"]), 3)
+        self.assertEqual(self.daemon.state.managed_sessions(), before)
+        _, reply = self.daemon.send_heartbeat(sessions=[dict(name=self.name, endpoint="managed")])
+        self.assertEqual(self.beats[-1][0]["sync_receipts"], body["sync_receipts"])
+        self.assertIs(reply["sync_exchange_ok"], True)
+        self.assertEqual(reply["sync_assignments"], [])
+        self.assertFalse(self.daemon.auto_sync.receipts())
+
+    def test_partial_exchange_preserves_deferred_and_unsent_receipts(self):
+        self.pending_receipts()
+        engine = self.daemon.auto_sync
+        sent = engine.receipts()
+        slots = self.daemon.state.managed_sessions()[self.name]["slot_receipts"]
+        late = dict(slots["a"], attempt_id="d", job_id=4)
+        self.daemon.state.note_managed_session(self.name, dict(slot_receipts={**slots, "d": late}))
+        reply = dict(ok=True, reconcile_accepted=True, sync_exchange_ok=True, sync_assignments=[], sync_deferred=["a"])
+        self.daemon._apply_sync_reply(reply, [], sent, complete=True, generation=self.daemon.recovery.generation)
+        self.assertEqual(engine.receipts(), [slots["a"], late])
+        engine.reconcile([], [], sent=engine.receipts())
+        self.assertFalse(engine.receipts())
+
+    def test_unknown_plan_cannot_prune_receipts_even_on_startup(self):
+        before = self.pending_receipts()
+        reply = dict(ok=True, reconcile_accepted=True, sync_assignments=[])
+        def respond(base, method, path, body, timeout):
+            return 200, reply
+        self.live = [("other", "other-ep")]
+        with mock.patch.object(self.daemon.transport, "_requester", respond):
+            self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
+            self.assertEqual(self.daemon.state.managed_sessions(), before)
+            for fields in (dict(sync_exchange_ok=False), dict(sync_exchange_ok=True, reconcile_accepted=False),
+                           dict(sync_exchange_ok=True, reconcile_accepted=True, sync_assignments=None),
+                           dict(sync_assignments=[{}])):
+                reply.update(fields)
+                self.daemon.send_heartbeat()
+                self.assertEqual(self.daemon.state.managed_sessions(), before)
+
     def test_heartbeat_prunes_only_confirmed_missing_sessions(self):
         self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
         state = self.daemon.state
