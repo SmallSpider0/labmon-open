@@ -2,7 +2,7 @@
 import time
 
 from labmon import plan_view, worker
-from labmon.worker import forecast_input
+from labmon.worker import forecast_input, forecast_pool, sched
 from tests.fixtures import usage_row
 from tests.worker.helpers import UnitBase
 from tests.sizes import LargeTest, MediumTest, SmallTest
@@ -23,6 +23,124 @@ def policy(pid, **kw):
 
 def ledger(pol, use=None):
     return dict(pol=pol, use=use or {}, cuse=use or {}, peer_runs=[], peer_wait=[])
+
+
+class PoolAdvanceTest(SmallTest):
+    def assert_usage(self, acc, t, rows):
+        expected = sched.usage(rows, t, acc.hl)
+        actual = acc.value(t)
+        self.assertEqual(set(actual), set(expected))
+        for project, amount in expected.items():
+            self.assertAlmostEqual(actual[project], amount, places=10)
+
+    def test_interval_boundaries_and_contention_switch(self):
+        peers = [("p", 2, T - 30, T + 60), ("q", 1, T + 90, None)]
+        for cuse in ({}, None):
+            book = forecast_pool._PoolLedger(T, policy("A"), {}, cuse, peers, [])
+            job = {}
+            book.add_sim(job, "s", 0.5, T, T + 150)
+            active = book.active_sim
+            book.advance(T, T + 60, True)
+            self.assertEqual(book.active_peer, peers[1:])
+            self.assertIs(book.active_sim, active)
+            self.assertIs(active[0], job["_asim"])
+            self.assert_usage(book.sim_uacc, T + 60, peers[:1])
+            first = [("p", 2, T, T + 60), ("s", 0.5, T, T + 60)]
+            if cuse is not None:
+                self.assert_usage(book.sim_cacc, T + 60, first)
+            book.advance(T + 60, T + 120, False)
+            book.advance(T + 120, T + 180, True)
+            self.assertFalse(active)
+            self.assertEqual(book.active_peer, peers[1:])
+            self.assert_usage(book.sim_uacc, T + 180, peers[:1] + [("s", 0.5, T, T + 150)])
+            if cuse is None:
+                self.assertIsNone(book.sim_cacc)
+            else:
+                self.assert_usage(book.sim_cacc, T + 180, first + [("q", 1, T + 120, T + 180), ("s", 0.5, T + 120, T + 150)])
+
+    def test_fluid_handoff_and_live_references(self):
+        q = dict(lane("x", "p", [task(str(i)) for i in range(3)], hosts=["a"]), joint=None)
+        peer = ("q", 1, T, T + 1500)
+        v = dict(view((0, 40)), job_util={"0": 60}, ps_d0={"0": 600}, nrun=0)
+        v["jobs"] = [[T + 1500, T + 2100, "future", [0], [4096], 1, 0, 1, None, None, 0, 0]]
+        runner = forecast_pool._BacklogRunner(T, [q], {"a": view((0, 40)), "b": v}, cuse={}, peer_runs=[peer])
+        events = []
+        runner._tick(T, events.append)
+        book, host, state = runner.local, runner.H["a"], runner.st[0]
+        self.assertIs(host.jobs[0]["_asim"], book.active_sim[0])
+        self.assertFalse(book.prev_contended)
+        jump = T + 1500
+        slots = {"s": [(T + 600, 600, host.S["cards"])]}
+        emitted = worker.fluid_emit_host(jump, slots, {"x": ("s", 600)}, {"x": 2}, {"x": 1})
+        domains = {"a": {"s": (None, None, {"cards": 1})}}
+        runner._fluid_commit_bl(T, jump, True, {"x": (None, "s")}, {"x": state}, domains, {("a", 0): emitted}, 2, events.append)
+        runner._tick_advance(jump, events.append)
+        self.assertIn("_ps", runner.H["b"].own[0])
+        self.assert_usage(book.sim_uacc, jump, [peer, ("p", 1, T, T + 1200)])
+        self.assert_usage(book.sim_cacc, jump, [peer, ("p", 1, T, jump)])
+        job, = host.jobs
+        self.assertIs(job["_asim"], book.active_sim[0])
+        self.assertIs(job["_run_ref"], state["run"][0])
+        end = T + 1900
+        runner._make_ps_updater("a", host, events.append)(job, end, None)
+        self.assertEqual((book.active_sim[0][3], state["run"][0][2], runner.out[-1]["t1"]), (end, end, end))
+        runner._tick_advance(end, events.append)
+        self.assertFalse(book.active_sim or book.active_peer or host.jobs)
+        self.assertEqual(state["run"], [job["_run_ref"]])
+        for acc in (book.sim_cacc, book.sim_uacc):
+            self.assert_usage(acc, end, [peer, ("p", 1, T, end)])
+
+    def test_ps_tail_reclaim_and_simultaneous_completion(self):
+        v = dict(view((0, 40)), job_util={"0": 60}, ps_d0={"0": 500}, nrun=0,
+                 reclaim={"0": [[T + 500, "vram", 0, 120]]})
+        v["jobs"] = [[T + 120, T + 620, "own", [0], [4096], 1, 0, 1, None, None, 0, 0]]
+        q = lane("x", "p", [dict(row("shared", 640 / 60), util=60), task("next")], hosts=["a"])
+        runner = forecast_pool._BacklogRunner(T, [q], {"a": v})
+        events = []
+        runner._tick(T, events.append)
+        host = runner.H["a"]
+        shared, = host.jobs
+        own, = host.own
+        events.clear()
+        runner._tick_advance(T + 120, events.append)
+        # 拼卡后先修正原机结束和尾段释放，再修正共享任务。
+        self.assertEqual(events, [T + 720, T + 600, T + 744])
+        self.assertEqual(own["reclaim"][0][0], T + 600)
+        runner._tick_advance(T + 600, events.append)
+        self.assertEqual(own["vrel"], T + 600)
+        self.assertEqual(shared["_asim"][3], own["t1"])
+        self.assertEqual(events[-1], T + 720)
+        runner._tick(T + 720, events.append)
+        self.assertEqual(runner.out[-1]["t0"], T + 720)
+        self.assertEqual(runner.out[-1]["after"], [["p", "shared"]])
+
+    def test_capacity_recovery_on_first_and_later_ticks(self):
+        for at in (T, T + 60):
+            v = dict(view((0, 40), cut=(0, False)), renew_resume=at, ext_reg=[at, [[0, 40960, 40960, 1]], 0, 0, 0])
+            v["cards"][0][2:] = [0, "uet"]
+            runner = forecast_pool._BacklogRunner(T, [], {"a": v})
+            host = runner.H["a"]
+            runner.rmemo["a", 0] = True
+            runner._tick_advance(T, self.fail)
+            if at > T:
+                self.assertTrue(host.S["cut"] and host.S["ext_busy"])
+                runner._tick_advance(at, self.fail)
+            self.assertIsNone(host.S["cut"])
+            self.assertIsNone(host.renew_resume)
+            self.assertIsNone(host.ext_t)
+            self.assertFalse(host.S["ext_busy"] or host.S["ext_theirs"] or runner.rmemo)
+            self.assertEqual(host.S["cards"][0]["free"], 40960)
+
+    def test_joint_or_multiple_pools_force_exact_ticks(self):
+        views = {"a": view((0, 40)), "b": view((0, 40))}
+        q = lane("x", "p", [task("one"), task("two")])
+        for joint, multi in ((True, False), (False, True), (False, False)):
+            extra = dict(host_pool={"a": "A", "b": "B"}, pools={"B": ledger(policy("B"))}) if multi else {}
+            runner = forecast_pool._BacklogRunner(T, [dict(q, joint="x" if joint else None)], views, pol=policy("A"), **extra)
+            self.assertEqual(runner.exact, joint or multi)
+            if runner.exact:
+                runner._try_fluid_bl = lambda *args: self.fail("精确推演不应尝试流体跳步")
+                self.assertTrue(runner._tick(T, [].append))
 
 
 class JointForecastTest(SmallTest):
