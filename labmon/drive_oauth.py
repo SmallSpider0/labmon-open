@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import hmac
 import html
@@ -28,14 +29,15 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
 from . import colab_cli as CC
 from . import colab_drive_sync as CDS
 from . import i18n
 from . import lease as LS
 from . import util
-from .state import load_json, state_root, write_atomic
+from .state import _lock as _state_lock, load_json, state_root, write_atomic
+from .worker.osutil import file_lock
 
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 DEFAULT_AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
@@ -394,13 +396,15 @@ def resolve_oauth_client(
     )
 
 
-def load_local_token(token_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
-    """只读加载本机个人 ~/.config/labmon/drive_oauth.json（含 refresh_token 与绑定 client 信息）。"""
-    if _no_keychain_blocked(token_path, ENV_TOKEN_PATH):
-        return None
-    p = local_token_path(token_path)
-    if not p.is_file():
-        return None
+@contextlib.contextmanager
+def _token_lock(p: Path) -> Iterator[None]:
+    # 锁文件随路径保留，授权文件原子替换或删除后，各进程仍锁同一个文件。
+    lock = p.with_name(p.name + ".lock")
+    with _state_lock(Path(os.path.normcase(lock.resolve()))), file_lock(lock):
+        yield
+
+
+def _read_local_token(p: Path) -> Optional[Dict[str, Any]]:
     raw = load_json(p, None)
     if not isinstance(raw, dict):
         return None
@@ -409,27 +413,86 @@ def load_local_token(token_path: Optional[Path] = None) -> Optional[Dict[str, An
     return raw
 
 
+def load_local_token(token_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """短锁内读取授权快照。缺失、不可读或损坏时均不得复用内存凭据。"""
+    if _no_keychain_blocked(token_path, ENV_TOKEN_PATH):
+        return None
+    p = local_token_path(token_path)
+    try:
+        if not p.is_file():
+            return None
+        with _token_lock(p):
+            return _read_local_token(p)
+    except OSError:
+        return None
+
+
 def has_local_token(token_path: Optional[Path] = None) -> bool:
     return load_local_token(token_path) is not None
 
 
-def save_local_token(data: Mapping[str, Any], *, token_path: Optional[Path] = None) -> Path:
-    """原子写入本机个人 Google Drive OAuth 凭据（严格 0600 权限，永不上传看板）。"""
-    p = local_token_path(token_path)
-    p.parent.mkdir(parents=True, exist_ok=True)
+def token_revision(data: Optional[Mapping[str, Any]]) -> bytes:
+    """内存只保存快照指纹，旧格式也能检测账号、权限或令牌变化。"""
+    if not data:
+        return b""
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).digest()
+
+
+def login_identity(data: Optional[Mapping[str, Any]]) -> bytes:
+    """同一次登录的正常刷新不改变目录绑定身份。"""
+    if not data:
+        return b""
+    return token_revision(dict(generation=data.get("generation"),
+                               credential=data.get("refresh_token") or data.get("access_token")))
+
+
+def _write_local_token(p: Path, data: Mapping[str, Any]) -> None:
     write_atomic(p, json.dumps(dict(data), ensure_ascii=False, indent=2) + "\n", mode=0o600)
+
+
+def save_local_token(data: Mapping[str, Any], *, token_path: Optional[Path] = None) -> Path:
+    """每次登录独立换代，即使同一账号重新取得完全相同的凭据。"""
+    p = local_token_path(token_path)
+    try:
+        with _token_lock(p):
+            _write_local_token(p, dict(data, generation=secrets.token_hex(16)))
+    except OSError:
+        raise DriveOAuthError("保存本机 Drive 授权失败，请检查文件权限。", code="save_failed") from None
     return p
 
 
-def clear_local_token(*, token_path: Optional[Path] = None) -> bool:
-    """清除本机个人 ~/.config/labmon/drive_oauth.json（保留 drive_oauth_client.json）。"""
+@contextlib.contextmanager
+def commit_local_refresh(snapshot: Mapping[str, Any], updates: Optional[Mapping[str, Any]],
+                         *, token_path: Optional[Path] = None) -> Iterator[Dict[str, Any]]:
+    """锁内复核整个快照，写回后只允许调用方发布内存缓存。网络刷新须在进入前完成。"""
     p = local_token_path(token_path)
-    existed = p.exists()
     try:
-        p.unlink(missing_ok=True)
+        with _token_lock(p):
+            current = _read_local_token(p)
+            if not current:
+                raise DriveOAuthError("本机 Drive 授权已失效，请检查登录状态。")
+            if current != snapshot:
+                raise DriveOAuthError("本机 Drive 授权已变更，请重试。", code="binding_conflict")
+            if updates:
+                current.update(updates)
+                _write_local_token(p, current)
+            yield current
     except OSError:
-        pass
-    return existed
+        raise DriveOAuthError("更新本机 Drive 授权失败，请检查文件权限。") from None
+
+
+def clear_local_token(*, token_path: Optional[Path] = None) -> bool:
+    """仅凭据已不存在时幂等成功，删除或加锁失败均不得通知看板已退出。"""
+    p = local_token_path(token_path)
+    try:
+        with _token_lock(p):
+            try:
+                p.unlink()
+            except FileNotFoundError:
+                return False
+            return True
+    except OSError:
+        raise DriveOAuthError("删除本机 Drive 授权失败，请检查文件权限或占用后重试。", code="logout_failed") from None
 
 
 def make_pkce_pair() -> Tuple[str, str]:
@@ -499,7 +562,6 @@ def _post_token_endpoint(
     opener: Optional[urllib.request.OpenerDirector] = None,
     sleep: Callable[[float], None] = time.sleep,
     deadline: Optional[float] = None,
-    secrets_to_redact: Sequence[str] = (),
 ) -> Dict[str, Any]:
     http_opener = opener or _default_opener()
     body = urllib.parse.urlencode(form).encode("utf-8")
@@ -537,14 +599,14 @@ def _post_token_endpoint(
                     pass
             if _is_invalid_grant(code, detail):
                 raise DriveOAuthError(INVALID_GRANT_GUIDE, code="token_expired") from None
-            safe_detail = CDS.redact_secrets(detail, secrets_to_redact)
-            last_err = f"HTTP {code}: {safe_detail}"
+            # 服务端和代理都可能回显表单或凭据，只返回状态码和已知诊断。
+            last_err = f"HTTP {code}"
             if code in (400, 401, 403):
                 raise DriveOAuthError(f"Google OAuth 令牌请求失败（{last_err}）", code="login_required") from None
         except DriveOAuthError:
             raise
-        except Exception as exc:
-            last_err = CDS.redact_secrets(str(exc), secrets_to_redact)
+        except Exception:
+            last_err = "无法取得有效响应"
     raise DriveOAuthError(f"Google OAuth 网络请求失败：{last_err or '未知错误'}", code="network")
 
 
@@ -574,7 +636,6 @@ def exchange_code(
         timeout=timeout,
         opener=opener,
         sleep=sleep,
-        secrets_to_redact=(csec, code, code_verifier),
     )
     access_token = str(data.get("access_token") or "").strip()
     refresh_token = str(data.get("refresh_token") or "").strip()
@@ -633,7 +694,6 @@ def refresh_access_token(
         timeout=timeout, deadline=deadline,
         opener=opener,
         sleep=sleep,
-        secrets_to_redact=(client_secret, refresh_token),
     )
     tok = str(data.get("access_token") or "").strip()
     exp_in = data.get("expires_in")
@@ -859,7 +919,14 @@ def drive_login_cli(
     a = ap.parse_args(list(argv))
 
     if a.logout:
-        removed = clear_local_token(token_path=token_path)
+        try:
+            removed = clear_local_token(token_path=token_path)
+        except DriveOAuthError as exc:
+            if a.json:
+                print(json.dumps(dict(ok=False, logged_out=False, code=exc.code, error=str(exc)), ensure_ascii=False))
+            else:
+                print(f"[labmon] {exc}", file=sys.stderr)
+            return 1
         _safe_notify(False)
         res = {"ok": True, "logged_out": True, "removed": removed, "token_path": str(local_token_path(token_path))}
         if a.json:

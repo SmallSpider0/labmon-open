@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import datetime
 import hashlib
 import inspect
@@ -75,11 +76,9 @@ def _check_managed_auth(managed_check, auth):
 class _InflightRefresh:
     """单次在途刷新状态，供并发普通刷新与强制刷新共享结果与异常（真 Singleflight）。"""
 
-    def __init__(self, base_gen: int, *, forced: bool = False) -> None:
-        self.base_gen = base_gen
+    def __init__(self, *, forced: bool) -> None:
         self.forced = forced
         self.done = threading.Event()
-        self.result: Optional[Dict[str, Any]] = None
         self.error: Optional[BaseException] = None
 
 
@@ -137,7 +136,7 @@ class DriveAuthProvider:
     - 唯一凭据源为本机 `~/.config/labmon/drive_oauth.json`（由 `labmon colab drive-login` 签发，仅含 Drive scope）；
     - 按真实到期时间与 min_ttl_s 校验复用，绝不伪造有效期，绝不返回过期令牌；
     - 真 Singleflight：普通刷新与并发强制刷新均共享同一在途刷新结果与失败；
-    - `export_vm_auth()` 严格校验 Drive-only 最小权限（`managed_scope()`）与短寿命上限（≤3700s），
+    - `export_vm_auth()` 严格校验当前登录的 Drive-only 最小权限与短寿命上限（≤3700s），
       仅输出白名单 `{access_token, root_folder_id, team_drive, expires_at}`，绝不含 `refresh_token` / `client_secret`；
     - 刷新命中 `invalid_grant` 时抛出 `DriveAuthError(..., code="token_expired")` 与一键重登/发布应用提示。
     """
@@ -175,7 +174,8 @@ class DriveAuthProvider:
 
         self._lock = threading.Lock()
         self._cached: Optional[Dict[str, Any]] = None
-        self._gen = 0
+        self._revision = b""
+        self._rejected = b""
         self._inflight: Optional[_InflightRefresh] = None
         self._secrets: List[str] = []
 
@@ -200,7 +200,7 @@ class DriveAuthProvider:
         exp = auth.get("expires_at")
         return isinstance(exp, (int, float)) and (float(exp) - now) >= min_ttl
 
-    def _refresh_from_credential_source(self, now: float, need_ttl: float) -> Dict[str, Any]:
+    def _refresh_from_credential_source(self, now: float, need_ttl: float) -> Tuple[Dict[str, Any], Any, None]:
         assert self.credential_source is not None
         try:
             data = self.credential_source()
@@ -208,27 +208,76 @@ class DriveAuthProvider:
             raise
         except DO.DriveOAuthError as exc:
             raise DriveAuthError(self.redact(str(exc)), code=exc.code) from None
-        except Exception as exc:
-            raise DriveAuthError(self.redact(f"获取 Google Drive 凭据失败：{exc}"), code="login_required") from None
+        except Exception:
+            raise DriveAuthError("获取 Google Drive 凭据失败。", code="login_required") from None
         tok = str(data.get("access_token") or "").strip()
         exp = data.get("expires_at")
         if not tok or not isinstance(exp, (int, float)) or isinstance(exp, bool) or (float(exp) - now) < need_ttl:
             raise DriveAuthError("刷新后的 Google Drive access_token 剩余有效期不足，请重新运行 `labmon colab drive-login`。", code="login_required")
-        self._note_secrets(tok)
-        self.granted_scopes = data.get("scope", data.get("granted_scopes"))
         return {
             "access_token": tok,
             "root_folder_id": self._override_root_folder_id or str(data.get("root_folder_id") or "").strip(),
             "team_drive": self._team_drive or str(data.get("team_drive") or "").strip(),
             "expires_at": round(float(exp), 3),
-        }
+        }, data.get("scope", data.get("granted_scopes")), None
 
-    def _do_refresh(self, *, force_refresh: bool, need_ttl: float, deadline: Optional[float]) -> Dict[str, Any]:
+    def _request_update(self, tok_obj: Dict[str, Any], deadline: Optional[float]) -> Dict[str, Any]:
+        refresh_token = str(tok_obj.get("refresh_token") or "").strip()
+        client_id = str(tok_obj.get("client_id") or "").strip()
+        client_secret = str(tok_obj.get("client_secret") or "").strip()
+        token_uri = str(tok_obj.get("token_uri") or OAUTH_TOKEN_URL).strip() or OAUTH_TOKEN_URL
+        if not refresh_token:
+            raise DriveAuthError(
+                "本机 Google Drive 凭据缺少 refresh_token，请重新运行 `labmon colab drive-login`。",
+                code="login_required",
+            )
+        if not client_id or not client_secret:
+            try:
+                resolved, _src = DO.resolve_oauth_client(
+                    client_path=self.client_path,
+                    board_fetcher=self.board_fetcher,
+                )
+            except DO.DriveOAuthError as exc:
+                raise DriveAuthError(str(exc), code=exc.code) from None
+            client_id = resolved["client_id"]
+            client_secret = resolved["client_secret"]
+            token_uri = resolved.get("token_uri") or token_uri
+            self._note_secrets(client_secret)
+        opener = self._opener or DO.oauth_opener_for_env(self._proc_env(deadline))
+        try:
+            fresh_tok, fresh_exp, new_scope = DO.refresh_access_token(
+                client_id=client_id,
+                client_secret=client_secret,
+                refresh_token=refresh_token,
+                token_uri=token_uri,
+                opener=opener,
+                clock=self._clock,
+                sleep=self._sleep,
+                timeout=self.oauth_timeout_s, deadline=deadline,
+            )
+        except DO.DriveOAuthError as exc:
+            if exc.code == "timeout":
+                raise CDS.DriveSyncError("刷新授权超时", kind="timeout") from None
+            raise DriveAuthError(self.redact(str(exc)), code=exc.code) from None
+        updates = {
+            "access_token": fresh_tok,
+            "expires_at": round(float(fresh_exp), 3),
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "token_uri": token_uri,
+            "updated_at": round(float(self._clock()), 3),
+        }
+        if new_scope:
+            updates["scope"] = new_scope
+        return updates
+
+    def _do_refresh(self, tok_obj: Optional[Dict[str, Any]], *, force_refresh: bool, need_ttl: float,
+                    deadline: Optional[float]) -> Tuple[Dict[str, Any], Any, Optional[Dict[str, Any]]]:
+        """从快照计算短寿命凭据、权限和待写字段。网络请求全程不持锁。"""
         now = float(self._clock())
         if self.credential_source is not None:
             return self._refresh_from_credential_source(now, need_ttl)
 
-        tok_obj = DO.load_local_token(self.token_path)
         if not tok_obj:
             try:
                 DO.resolve_oauth_client(client_path=self.client_path, board_fetcher=self.board_fetcher)
@@ -240,79 +289,27 @@ class DriveAuthProvider:
             )
 
         access_token = str(tok_obj.get("access_token") or "").strip()
-        refresh_token = str(tok_obj.get("refresh_token") or "").strip()
-        client_id = str(tok_obj.get("client_id") or "").strip()
-        client_secret = str(tok_obj.get("client_secret") or "").strip()
-        token_uri = str(tok_obj.get("token_uri") or OAUTH_TOKEN_URL).strip() or OAUTH_TOKEN_URL
         saved_scope = str(tok_obj.get("scope") or "").strip() or None
         exp_raw = tok_obj.get("expires_at")
         expiry_ts: Optional[float] = (
             float(exp_raw) if isinstance(exp_raw, (int, float)) and not isinstance(exp_raw, bool)
             else parse_iso_expiry(str(tok_obj.get("expiry") or ""))
         )
-        self._note_secrets(access_token, refresh_token, client_secret)
+        self._note_secrets(access_token, str(tok_obj.get("refresh_token") or ""), str(tok_obj.get("client_secret") or ""))
 
         root_folder_id = self._override_root_folder_id or str(tok_obj.get("root_folder_id") or "").strip()
         team_drive = self._team_drive or str(tok_obj.get("team_drive") or "").strip()
 
+        updates = None
         valid_disk = bool(access_token) and expiry_ts is not None and (expiry_ts - now) >= need_ttl and bool(saved_scope)
         if not force_refresh and valid_disk:
             assert expiry_ts is not None
             fresh_tok, fresh_exp = access_token, expiry_ts
-            self.granted_scopes = saved_scope
+            eff_scope = saved_scope
         else:
-            if not refresh_token:
-                raise DriveAuthError(
-                    "本机 Google Drive 凭据缺少 refresh_token，请重新运行 `labmon colab drive-login`。",
-                    code="login_required",
-                )
-            if not client_id or not client_secret:
-                try:
-                    resolved, _src = DO.resolve_oauth_client(
-                        client_path=self.client_path,
-                        board_fetcher=self.board_fetcher,
-                    )
-                except DO.DriveOAuthError as exc:
-                    raise DriveAuthError(str(exc), code=exc.code) from None
-                client_id = resolved["client_id"]
-                client_secret = resolved["client_secret"]
-                token_uri = resolved.get("token_uri") or token_uri
-                self._note_secrets(client_secret)
-            opener = self._opener or DO.oauth_opener_for_env(self._proc_env(deadline))
-            try:
-                fresh_tok, fresh_exp, new_scope = DO.refresh_access_token(
-                    client_id=client_id,
-                    client_secret=client_secret,
-                    refresh_token=refresh_token,
-                    token_uri=token_uri,
-                    opener=opener,
-                    clock=self._clock,
-                    sleep=self._sleep,
-                    timeout=self.oauth_timeout_s, deadline=deadline,
-                )
-            except DO.DriveOAuthError as exc:
-                if exc.code == "timeout":
-                    raise CDS.DriveSyncError("刷新授权超时", kind="timeout") from None
-                raise DriveAuthError(self.redact(str(exc)), code=exc.code) from None
-            self._note_secrets(fresh_tok)
-            eff_scope = new_scope or saved_scope
-            self.granted_scopes = eff_scope
-            # 将刷新后的短寿命 access_token 回写缓存至本机 0600 文件（保留 refresh_token）
-            try:
-                updated = dict(tok_obj)
-                updated.update({
-                    "access_token": fresh_tok,
-                    "expires_at": round(float(fresh_exp), 3),
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "token_uri": token_uri,
-                    "updated_at": round(float(self._clock()), 3),
-                })
-                if eff_scope:
-                    updated["scope"] = eff_scope
-                DO.save_local_token(updated, token_path=self.token_path)
-            except OSError:
-                pass
+            updates = self._request_update(tok_obj, deadline)
+            fresh_tok, fresh_exp = updates["access_token"], updates["expires_at"]
+            eff_scope = updates.get("scope") or saved_scope
 
         now_after = float(self._clock())
         if not fresh_tok or (fresh_exp - now_after) < need_ttl:
@@ -326,22 +323,56 @@ class DriveAuthProvider:
             "root_folder_id": root_folder_id,
             "team_drive": team_drive,
             "expires_at": round(float(fresh_exp), 3),
-        }
+        }, eff_scope, updates
+
+    def _drop_cache(self) -> None:
+        self._cached = None
+        self.granted_scopes = None
+        self._revision = b""
+        self._secrets.clear()
+
+    def _snapshot(self) -> Optional[Dict[str, Any]]:
+        """持实例锁调用。其他进程的退出、换号和刷新都会使本实例的旧缓存失效。"""
+        if self.credential_source is not None:
+            return None
+        snapshot = DO.load_local_token(self.token_path)
+        if self._cached and DO.token_revision(snapshot) != self._revision:
+            self._drop_cache()
+        return snapshot
 
     @property
     def scope_level(self) -> str:
-        if not self._cached or self._cached["expires_at"] <= self._clock():
-            return "none"
-        return drive_scope_level(self.granted_scopes)
+        with self._lock:
+            self._snapshot()
+            if not self._cached or self._cached["expires_at"] <= self._clock():
+                return "none"
+            return drive_scope_level(self.granted_scopes)
+
+    def _managed_scope(self) -> bool:
+        return bool(self._cached and self._cached["expires_at"] > self._clock() and self.managed_scopes(self.granted_scopes))
+
+    def managed_scope(self) -> bool:
+        with self._lock:
+            self._snapshot()
+            return self._managed_scope()
+
+    def managed_login(self, access_token: str) -> bytes:
+        """核对令牌与权限属于当前登录，供体检客户端固定账号。"""
+        with self._lock:
+            snapshot = self._snapshot()
+            if not self._cached or self._cached["access_token"] != access_token:
+                raise DriveAuthError("本机 Drive 授权已变更，请重试。", code="binding_conflict" if snapshot else "login_required")
+            if not self._managed_scope():
+                raise DriveAuthError(
+                    "当前 Google Drive 凭据不符合 Drive-only 最小权限要求，请运行 `labmon colab drive-login`。",
+                    code="scope_insufficient",
+                )
+            return DO.login_identity(snapshot)
 
     def export_vm_auth(self, **kwargs: Any) -> Dict[str, Any]:
         """导出仅用于远端 VM 内存消费的短寿命 access_token（严格校验 Drive-only scope 与 ≤3700s 有效期）。"""
         auth = self.local_auth(**kwargs)
-        if not self.managed_scope():
-            raise DriveAuthError(
-                "当前 Google Drive 凭据权限范围不符合 Drive-only 最小权限要求，拒绝下发至 VM；请运行 `labmon colab drive-login`。",
-                code="scope_insufficient",
-            )
+        self.managed_login(auth["access_token"])
         if auth["expires_at"] - float(self._clock()) > 3700:
             raise DriveAuthError("拒绝向 VM 下发超长寿命令牌", code="policy")
         return {
@@ -350,6 +381,29 @@ class DriveAuthProvider:
             "team_drive": str(auth.get("team_drive") or ""),
             "expires_at": float(auth["expires_at"]),
         }
+
+    def _finish_refresh(self, flight: _InflightRefresh, snapshot: Optional[Dict[str, Any]],
+                        need_ttl: float, deadline: Optional[float]) -> Dict[str, Any]:
+        auth, scopes, updates = self._do_refresh(
+            snapshot, force_refresh=flight.forced, need_ttl=need_ttl, deadline=deadline,
+        )
+        commit = (DO.commit_local_refresh(snapshot, updates, token_path=self.token_path)
+                  if snapshot else contextlib.nullcontext(None))
+        # 先取实例锁，再取文件锁。发布缓存与条件写回共用一个临界区。
+        with self._lock:
+            try:
+                with commit as current:
+                    self._revision = DO.token_revision(current)
+                    self._cached = auth
+                    self.granted_scopes = scopes
+                    if auth["access_token"] not in self._secrets:
+                        self._secrets.append(auth["access_token"])
+            except DO.DriveOAuthError as exc:
+                raise DriveAuthError(str(exc), code=exc.code) from None
+            self._rejected = b""
+            self._inflight = None
+            flight.done.set()
+        return dict(auth)
 
     def local_auth(
         self,
@@ -364,42 +418,44 @@ class DriveAuthProvider:
         while True:
             if deadline is not None and time.monotonic() >= deadline:
                 raise CDS.DriveSyncError("获取授权超时", kind="timeout")
+            snapshot = None
             with self._lock:
-                now = float(self._clock())
-                if self._cached is not None and self._is_fresh(self._cached, now, need_ttl):
-                    if not force_refresh:
-                        return dict(self._cached)
-                    if stale_token and self._cached.get("access_token") != stale_token:
-                        return dict(self._cached)
-                if self._inflight is not None:
-                    flight = self._inflight
-                    is_leader = False
-                else:
-                    flight = _InflightRefresh(self._gen, forced=force_refresh)
+                flight = self._inflight
+                is_leader = flight is None
+                if flight is None:
+                    had_cache = self._cached is not None
+                    snapshot = self._snapshot()
+                    if had_cache and not snapshot and self.credential_source is None:
+                        raise DriveAuthError("本机 Drive 授权已失效，请检查登录状态。")
+                    if stale_token and snapshot and snapshot.get("access_token") != stale_token:
+                        # 401 针对旧令牌，不能强制刷新另一进程刚写入的新授权。
+                        force_refresh = False
+                    if self._cached and self._is_fresh(self._cached, float(self._clock()), need_ttl):
+                        if not force_refresh or (stale_token and self._cached["access_token"] != stale_token):
+                            return dict(self._cached)
+                    # 401 后若刷新失败，下一次不能从原文件重新捡回仍在有效期内的旧令牌。
+                    revision = DO.token_revision(snapshot)
+                    if force_refresh:
+                        self._rejected = revision
+                    flight = _InflightRefresh(forced=force_refresh or bool(revision and revision == self._rejected))
+                    self._drop_cache()
                     self._inflight = flight
-                    is_leader = True
 
             if not is_leader:
                 if not flight.done.wait(None if deadline is None else deadline - time.monotonic()):
                     raise CDS.DriveSyncError("等待授权超时", kind="timeout")
                 if flight.error is not None:
                     raise flight.error
-                if flight.result is not None and self._is_fresh(flight.result, float(self._clock()), need_ttl):
-                    if not force_refresh or flight.forced or (stale_token and flight.result.get("access_token") != stale_token):
-                        return dict(flight.result)
+                # 唤醒时可能已经退出或换号，重新核对磁盘后才能复用结果。
+                if flight.forced:
+                    force_refresh = False
                 continue
 
             try:
-                vm_auth = self._do_refresh(force_refresh=force_refresh, need_ttl=need_ttl, deadline=deadline)
-                with self._lock:
-                    self._cached = vm_auth
-                    self._gen += 1
-                    flight.result = vm_auth
-                    self._inflight = None
-                    flight.done.set()
-                return dict(vm_auth)
+                return self._finish_refresh(flight, snapshot, need_ttl, deadline)
             except BaseException as exc:
                 with self._lock:
+                    self._drop_cache()
                     flight.error = exc
                     self._inflight = None
                     flight.done.set()
@@ -412,7 +468,8 @@ class DriveAuthProvider:
         return auth
 
     def make_token_provider(self) -> CDS.TokenProvider:
-        last_tok = [""]
+        with self._lock:
+            last_tok = [self._cached["access_token"] if self._cached else ""]
 
         def _provide(force_refresh: bool) -> str:
             auth = self.local_auth(force_refresh=force_refresh, stale_token=last_tok[0] if force_refresh else None)
@@ -421,9 +478,6 @@ class DriveAuthProvider:
             return tok
 
         return _provide
-
-    def managed_scope(self) -> bool:
-        return self.scope_level == "full" and self.managed_scopes(self.granted_scopes)
 
     @staticmethod
     def managed_scopes(scopes: Any) -> bool:

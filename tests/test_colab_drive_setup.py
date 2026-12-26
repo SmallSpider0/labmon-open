@@ -160,6 +160,43 @@ class DriveRestartTest(SmallTest):
             first.state.drive_probe(dict(ready, **change))
             self.assertEqual(self.daemon().sharing.report["drive_setup_code"], "pending")
 
+    def test_cached_setup_cannot_follow_new_login(self):
+        daemon = self.daemon()
+        ready = daemon.state.drive_probe(daemon.sharing.probe())
+        self.assertTrue(ready["drive_share_ready"])
+        before = len(self.fake.requests)
+        setup.DO.save_local_token(self.auth, token_path=self.token)
+        self.assertEqual(self.daemon().sharing.report["drive_setup_code"], "pending")
+        with self.assertRaises(drive.DriveAuthError) as ctx:
+            daemon.sharing.client.get_about_quota()
+        self.assertEqual(ctx.exception.code, "binding_conflict")
+        self.assertEqual(len(self.fake.requests), before)
+        self.assertTrue(daemon.sharing.probe()["drive_sync_ready"])
+
+    def test_probe_401_switch_during_refresh_discards_client(self):
+        self.auth.update(client_id="synthetic-client", client_secret="synthetic-secret")
+        setup.DO.save_local_token(self.auth, token_path=self.token)
+        daemon = self.daemon()
+        self.assertTrue(daemon.sharing.probe()["drive_sync_ready"])
+        self.fake.valid_tokens = {"synthetic-next"}
+        other = dict(self.auth, refresh_token="synthetic-other", access_token="synthetic-next")
+
+        def switch(**kwargs):
+            setup.DO.save_local_token(other, token_path=self.token)
+            return "synthetic-late", 1_700_003_000, setup.DO.DRIVE_SCOPE
+
+        with patch.object(setup.DO, "refresh_access_token", side_effect=switch) as refresh:
+            failed = daemon.sharing.probe()
+        self.assertEqual(refresh.call_count, 1)
+        self.assertFalse("synthetic-" in str(failed))
+        self.assertEqual(failed["drive_setup_code"], "binding_conflict")
+        self.assertFalse(failed["drive_share_ready"])
+        self.assertIsNone(daemon.sharing.client)
+        self.assertIsNone(daemon.sharing.runtime)
+        self.assertTrue(daemon.drive_auth._cached is None)
+        self.assertTrue(daemon.sharing.probe()["drive_sync_ready"])
+        self.assertTrue(daemon.sharing.client.access_token == other["access_token"])
+
 
 class DriveSetupTest(MediumTest):
     pid = "colab:alpha"

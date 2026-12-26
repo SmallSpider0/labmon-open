@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from unittest import mock
@@ -1368,6 +1369,131 @@ class DriveAuthAndBudgetTest(SmallTest):
         self.assertEqual(updated["trash"], 555)
         self.assertTrue(updated["by_user"]["u0"]["in_pool"])
         self.assertFalse(updated["by_user"]["u2"]["in_pool"])
+
+
+class DriveAuthorizationLifecycleTest(MediumTest):
+    def setUp(self):
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "auth.json"
+        self.original = dict(access_token="synthetic-first", refresh_token="synthetic-refresh",
+                             client_id="synthetic-client", client_secret="synthetic-secret",
+                             scope=DO.DRIVE_SCOPE, expires_at=3200)
+        # 无代次的存量授权也必须支持并发刷新。
+        self.path.write_text(json.dumps(self.original), encoding="utf-8")
+        self.next_login = dict(self.original, access_token="synthetic-next", refresh_token="synthetic-other")
+        self.entered, self.release = threading.Event(), threading.Event()
+        self.provider = self.make_provider(self.delayed)
+        self.provider.local_auth()
+
+    def make_provider(self, handler):
+        return CD.DriveAuthProvider(token_path=self.path, clock=lambda: 100, env={},
+                                    opener=_make_memory_opener(handler), board_fetcher=lambda: None)
+
+    def response(self, req, token):
+        data = dict(access_token=token, expires_in=3000, scope=DO.DRIVE_SCOPE)
+        return _http_resp(req.full_url, 200, json.dumps(data).encode(), {})
+
+    def delayed(self, req):
+        self.entered.set()
+        if not self.release.wait(5):
+            raise AssertionError("等待刷新期间的授权操作超时")
+        return self.response(req, "synthetic-late")
+
+    def while_refreshing(self, operation, code):
+        with ThreadPoolExecutor(max_workers=1) as pool, self.assertNoLogs(level="DEBUG"):
+            late = pool.submit(self.provider.local_auth, force_refresh=True)
+            try:
+                self.assertTrue(self.entered.wait(5))
+                operation()
+            finally:
+                self.release.set()
+            with self.assertRaises(CD.DriveAuthError) as ctx:
+                late.result(timeout=5)
+        self.assertFalse("synthetic-" in str(ctx.exception))
+        self.assertEqual(ctx.exception.code, code)
+        self.assertTrue(self.provider._cached is None)
+        self.assertIsNone(self.provider.granted_scopes)
+        self.assertEqual(self.provider.scope_level, "none")
+
+    def test_logout_during_refresh(self):
+        self.while_refreshing(lambda: DO.clear_local_token(token_path=self.path), "login_required")
+        self.assertFalse(self.path.exists())
+        with self.assertRaises(CD.DriveAuthError):
+            self.provider.local_auth()
+
+    def test_switch_during_refresh(self):
+        self.while_refreshing(lambda: DO.save_local_token(self.next_login, token_path=self.path), "binding_conflict")
+        saved = DO.load_local_token(self.path)
+        self.assertTrue(all(saved[k] == v for k, v in self.next_login.items()))
+        self.assertTrue(self.provider.export_vm_auth()["access_token"] == self.next_login["access_token"])
+
+    def test_two_providers_keep_first_committed_refresh(self):
+        other = self.make_provider(lambda req: self.response(req, "synthetic-winner"))
+        self.while_refreshing(lambda: other.local_auth(force_refresh=True), "binding_conflict")
+        self.assertTrue(DO.load_local_token(self.path)["access_token"] == "synthetic-winner")
+        self.assertTrue(self.provider.local_auth() == other.local_auth())
+        DO.clear_local_token(token_path=self.path)
+        for provider in (self.provider, other):
+            self.assertEqual(provider.scope_level, "none")
+            self.assertTrue(provider._cached is None)
+
+    def test_401_failed_refresh_cannot_reuse_disk_token_or_hide_switch(self):
+        def unauthorized(auth):
+            raise CDS.DriveSyncError("模拟拒绝", kind="auth", status=401)
+
+        error = DO.DriveOAuthError(" ".join(self.original[k] for k in ("access_token", "refresh_token", "client_secret")))
+        with mock.patch.object(DO, "refresh_access_token", side_effect=error) as refresh, self.assertNoLogs(level="DEBUG"):
+            with self.assertRaises(CD.DriveAuthError) as ctx:
+                self.provider.run_with_auth(unauthorized)
+            self.assertFalse("synthetic-" in str(ctx.exception))
+            self.assertTrue(self.provider._cached is None)
+            with self.assertRaises(CD.DriveAuthError):
+                self.provider.local_auth()
+            self.assertEqual(refresh.call_count, 2)
+            DO.save_local_token(self.next_login, token_path=self.path)
+            self.assertTrue(self.provider.local_auth()["access_token"] == self.next_login["access_token"])
+
+    def test_late_401_does_not_force_refresh_new_login(self):
+        provide = self.provider.make_token_provider()
+        DO.save_local_token(self.next_login, token_path=self.path)
+        with mock.patch.object(DO, "refresh_access_token") as refresh:
+            self.assertTrue(provide(True) == self.next_login["access_token"])
+            self.assertEqual(refresh.call_count, 0)
+
+    def test_failed_write_does_not_publish_fresh_token(self):
+        before = self.path.read_bytes()
+        self.release.set()
+        with mock.patch.object(DO, "write_atomic", side_effect=PermissionError(str(self.original))):
+            with self.assertRaises(CD.DriveAuthError) as ctx:
+                self.provider.export_vm_auth(force_refresh=True)
+        self.assertFalse("synthetic-" in str(ctx.exception))
+        self.assertTrue(self.path.read_bytes() == before)
+        self.assertTrue(self.provider._cached is None)
+        self.assertFalse(self.provider.managed_scope())
+
+    def test_waiter_rechecks_login_after_wakeup(self):
+        def switch():
+            flight = self.provider._inflight
+            waiting = threading.Event()
+            original_wait = flight.done.wait
+
+            def wake(timeout):
+                waiting.set()
+                ok = original_wait(timeout)
+                DO.save_local_token(self.next_login, token_path=self.path)
+                return ok
+
+            with mock.patch.object(flight.done, "wait", side_effect=wake):
+                follower = pool.submit(self.provider.local_auth)
+                self.assertTrue(waiting.wait(5))
+                self.release.set()
+                return follower.result(timeout=5)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            leader = pool.submit(self.provider.local_auth, force_refresh=True)
+            self.assertTrue(self.entered.wait(5))
+            result = switch()
+            leader.result(timeout=5)
+        self.assertTrue(result["access_token"] == self.next_login["access_token"])
 
 
 class ConcurrencyAndAgentHandshakeTest(MediumTest):

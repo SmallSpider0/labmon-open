@@ -118,6 +118,28 @@ def _fail(code):
     raise CD.DriveAuthError(code, code=code)
 
 
+class _SetupClient(DS.DriveV3Client):
+    """体检后长期复用，后续权限操作和 401 重试只能使用同一次登录。"""
+
+    def __init__(self, provider, auth):
+        self.provider = provider
+        self.login = provider.managed_login(auth["access_token"])
+        super().__init__(
+            auth["access_token"], auth["root_folder_id"], auth["team_drive"],
+            token_provider=provider.make_token_provider(), timeout=10, strict_paths=True,
+            sleep=provider._sleep, opener=provider._opener or CD._LocalDriveOpener(provider),
+        )
+
+    def _current_token(self):
+        with self._token_lock:
+            token = self._token_provider(False)
+            if self.provider.managed_login(token) != self.login:
+                _fail("binding_conflict")
+            self.access_token = token
+            self._seen_tokens.add(token)
+            return token
+
+
 class DriveSetup:
     def __init__(self, pid, *, root=None, provider=None, previous=None):
         self.pid = pid
@@ -147,7 +169,7 @@ class DriveSetup:
             pending["drive_setup_code"] = "login_required"
         elif not CD.DriveAuthProvider.managed_scopes(str(token.get("scope") or "")):
             pending["drive_setup_code"] = "scope_insufficient" if token.get("scope") else "scope_unknown"
-        else:
+        elif cfg.get("login_id") == DO.login_identity(token).hex():
             return cached
         return capabilities(pending)
 
@@ -163,18 +185,9 @@ class DriveSetup:
             provider = self.provider or CD.DriveAuthProvider()
             auth = provider.checked_auth()
             report["drive_scope_level"] = provider.scope_level
-            if provider.scope_level != "full" or not provider.managed_scope():
-                _fail("scope_insufficient" if provider.granted_scopes else "scope_unknown")
-            client = DS.DriveV3Client(
-                auth["access_token"],
-                auth["root_folder_id"],
-                auth["team_drive"],
-                token_provider=provider.make_token_provider(),
-                timeout=10,
-                strict_paths=True,
-                sleep=provider._sleep,
-                opener=provider._opener or CD._LocalDriveOpener(provider),
-            )
+            if not provider.granted_scopes:
+                _fail("scope_unknown")
+            client = _SetupClient(provider, auth)
             info = client._request_json("GET", DS.DRIVE_API_BASE + "/about?fields=user(permissionId)")
             # 仅在本机校验原登录身份，不把 Google 账号标识送上看板。
             identity = CD.drive_identity(info)
@@ -208,6 +221,7 @@ class DriveSetup:
                 root_folder_id=folder,
                 users_id=users,
                 identity=identity,
+                login_id=client.login.hex(),
             )
             # 体检失败也要保留上次绑定，避免下一次把替换目录当作首次初始化。
             config.update({k: cfg[k] for k in ("shared_id", "shared_category_ids") if k in cfg})
@@ -221,6 +235,7 @@ class DriveSetup:
                 report.update(drive_public_ready=True, drive_public_code="ready")
             except Exception as exc:
                 report["drive_public_code"] = classify(exc)
+            client._current_token()
             if config != cfg:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 write_atomic(self.path, json.dumps(config, ensure_ascii=False), mode=0o600)
@@ -230,11 +245,12 @@ class DriveSetup:
                 drive_setup_code="ready",
                 drive_share_ready=True,
                 sync_protocol=1,
-                drive_sync_ready=provider.managed_scope() and auth["expires_at"] - provider._clock() <= 3700,
+                drive_sync_ready=auth["expires_at"] - provider._clock() <= 3700,
             )
         except Exception as exc:
             self.public = {}
             self.client = self.runtime = None
+            report["drive_public_ready"] = False
             report["drive_setup_code"] = classify(exc)
         report["drive_checked_at"] = round(util.now())
         if publish:
