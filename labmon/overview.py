@@ -59,7 +59,7 @@ from .projects import archived_rows, registered
 from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
 from .worker.pure import normalize_hist_resets, plan_skew, renew_resume, target_pause_hit, target_pause_view
 from . import storage
-from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_quiet_offline, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts, worker_slow
+from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_quiet_offline, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, priority_admins, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts, worker_slow
 from . import i18n
 from .i18n import Notice
 from .health import lease_notice, status_active_projects, up_notice
@@ -969,6 +969,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     returned.json 是主机清单里已归还的主机（host return，平台上关了机的自用主机也标成归还）：它们放行、认领着的行由别的主机代收（#25、#581）。
     sched.json 是这一轮读的调度设置 sw（config.sched：权重与项目级的暂停、优先；collect 加上 owner：各项目算在谁名下，#23）；
     属于共有算力池的主机另带该池标识 pool（#498，供 worker 区分池内/池外机）与成员主机 pool_hosts（限定同伴与缺池标记的旧账），配了 member_weights 的另带 person_weight（键为 share_key 短哈希，与 owner 对齐，#455）；
+    仅开启管理员优先的池内主机将管理员项目并入 owner_projects，沿用 worker 的非抢占优先位。
     直接借用机外援共有算力池共享清单（claim 含池来源）时同步下发外援池的 person_weight（外援多池按池 GPU/主机数加权），但不下发 pool 与 pool_hosts，保留借用机用量不计入池内份额的既有设计（#683、#800）；其余池外主机维持均分且不下发 pool；
     要领共享清单的另带 claim：从哪几个池的共享清单逐行认领（pool.claim_sources，#671：池内成员领自己池的，同共享盘借来的主机领借用项目的，归还阶段起去掉）；
     独立主机（或配了磁盘水位/配额的主机）另随 sched.json 下发 standalone、disk_warn_gb、disk_stop_gb、disk_quota_gb（改配置免重启 worker 即时生效）。"""
@@ -996,6 +997,14 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
         except ConfigError:
             pool_map = {}
     accounts = U._read()["users"]
+    # 同一轮采集共用账号库，只解析一次管理员名下项目。
+    admin_projs: set[str] | None = None
+    priority_pools: set[str] = set()
+    for pid, cfg in pool_map.items():
+        if admins := priority_admins(cfg, accounts):
+            priority_pools.add(pid)
+            if admin_projs is None:
+                admin_projs = _projects_for_accounts(admins)
     pw_by_pool = {pid: F.pool_person_weights(p.get("member_weights"), fcfg, members=p, users_map=accounts)
                   for pid, p in (pool_map or {}).items() if p.get("member_weights")}
     caps = {str(e.get("id")): (e.get("status") or {}).get("caps") or () for e in (snap or {}).get("hosts") or []}
@@ -1051,6 +1060,8 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             if standalone or is_member:
                 sh["allowed_projects"] = None
         owner_projs = _host_owner_projects(h)
+        if hp and hp["id"] in priority_pools and admin_projs:
+            owner_projs = sorted((admin_projs if allowed is None else admin_projs & allowed).union(owner_projs or ()))
         if owner_projs is not None:
             sh["owner_projects"] = owner_projs
         elif standalone:

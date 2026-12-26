@@ -2298,7 +2298,7 @@ def _guest_tpl(hosts: list[dict]) -> dict:
     return next((h for h in cand if not h.get("returned") and not h.get("borrow")), cand[0] if cand else {})
 
 
-POOL_KEYS = ("owner", "label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "auto_renew")
+POOL_KEYS = ("owner", "label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "auto_renew", "admin_priority")
 POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove", DOMAIN})   # DOMAIN：域的认领来源 id 与池 id 同一个命名空间（#671 B4）
 _UNSET = object()
 
@@ -2328,12 +2328,20 @@ def weight_users(members: list[str] | dict, *, users_map: dict | None = None) ->
     return set(effective_members(members, accounts)) | {k.lower() for k, u in accounts.items() if u.get("role") == "admin"}
 
 
+def priority_admins(cfg: dict, accounts: dict) -> set[str]:
+    """共有池中享有非抢占优先的账号，沿用账号库原名。"""
+    from .users import _admins
+    return set(_admins({"users": accounts})) if cfg.get("admin_priority") and not cfg.get("owner") else set()
+
+
 def effective_weights(members: list[str] | dict, weights: dict, *, users_map: dict | None = None,
                       keep_unknown: bool = False) -> dict[str, int | float]:
     """权重本身不授权。仅在未提交权重、随名单更新旧配置时保留未知账号。"""
     from .users import _read
     accounts = _read()["users"] if users_map is None else users_map
     allowed = weight_users(members, users_map=accounts)
+    if isinstance(members, dict):
+        allowed.difference_update(k.lower() for k in priority_admins(members, accounts))
     if keep_unknown:
         allowed.update(weights.keys() - {k.lower() for k in accounts})
     return {k.strip().lower(): v for k, v in weights.items() if k.strip().lower() in allowed}
@@ -2342,7 +2350,7 @@ def effective_weights(members: list[str] | dict, weights: dict, *, users_map: di
 @_hosts_edit
 def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: list[str] | None = None,
               exclusive: bool = True, user_root_prefix: object = _UNSET, member_weights: object = _UNSET, auto_renew: object = _UNSET,
-              create: bool = False, by: str = "看板", snap: dict | None = None) -> dict:
+              admin_priority: object = _UNSET, create: bool = False, by: str = "看板", snap: dict | None = None) -> dict:
     """管理员新建或编辑共有型算力池 [pools.<id>]（#240/#330/#455，唯一落盘入口）：
     走 HOSTS_LOCK 原子改写 hosts.toml，复用 pools() 同套强校验（合法 id、非保留名、同 worker_home、
     单机单池互斥、禁独立机/借用机/本机入池、可选 user_root_prefix 路径校验、可选 member_weights 校验与归一化）并校验显式成员账号存在；
@@ -2397,6 +2405,10 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     if not create and pid not in existing:
         raise ConfigError(f"找不到算力池 {pid}")
     pool_cfg = {**(existing.get(pid) or {}), "members": norm_members}
+    if admin_priority is not _UNSET:
+        if not isinstance(admin_priority, bool):
+            raise ConfigError("管理员非抢占优先 admin_priority 要是布尔值")
+        pool_cfg["admin_priority"] = admin_priority
     norm_mw = _UNSET
     if member_weights is not _UNSET:
         checked_mw = check_member_weights(member_weights, f"算力池 {pid}")
@@ -2419,6 +2431,8 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
     kv: dict = {"label": label, "hosts": norm_hosts, "members": norm_members, "exclusive": exclusive}
+    if admin_priority is not _UNSET or pool_cfg.get("admin_priority") is False:
+        kv["admin_priority"] = pool_cfg.get("admin_priority") or None
     if norm_urp is not _UNSET:
         kv["user_root_prefix"] = norm_urp
     if norm_mw is not _UNSET:
@@ -2490,10 +2504,13 @@ def set_pool_member_weight(pid: str, user: str, weight: object, *, by: str = "�
         raise ConfigError("找不到算力池")
     accounts = _read()["users"]
     user = user.strip().lower()
+    priority = {k.lower() for k in priority_admins(cfg, accounts)}
+    if user in priority:
+        raise ConfigError("该池已开启管理员非抢占优先，无需为管理员设置公平权重")
     if user not in weight_users(cfg, users_map=accounts):
         raise ConfigError("该账号无权使用本池")
     value = _norm_weight_val(weight)
-    weights = dict(cfg["member_weights"])
+    weights = {k: v for k, v in cfg["member_weights"].items() if k not in priority}
     if value is None:
         weights.pop(user, None)
     else:
@@ -2700,6 +2717,11 @@ def pools(data: dict | None = None) -> dict[str, dict]:
         label = lbl.strip() if isinstance(lbl, str) else (POOL_LABEL if pid == POOL else pid)
         urp = check_user_root_prefix(sec.get("user_root_prefix"), f"{hf} 的 [pools.{pid}]", allow_tilde=False)
         mw = check_member_weights(sec.get("member_weights"), f"{hf} 的 [pools.{pid}]")
+        priority = sec.get("admin_priority", False)
+        if not isinstance(priority, bool):
+            raise ConfigError(f"[pools.{pid}] admin_priority 要写 true 或 false")
+        if priority and sec.get("owner"):
+            raise ConfigError("仅共有算力池支持管理员非抢占优先")
         ar = sec.get("auto_renew")
         if ar is not None and not isinstance(ar, bool):
             raise ConfigError(f"{hf} 的 [pools.{pid}] auto_renew 要写 true 或 false")
@@ -2713,6 +2735,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
             "members": members,
             "member_weights": mw,
             "exclusive": excl,
+            "admin_priority": priority,
             "worker_home": wh,
             "user_root_prefix": urp,
             "auto_renew": ar,

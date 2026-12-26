@@ -178,6 +178,7 @@ export interface HostEntry extends HostDisplay {
 }
 
 interface PoolMemberUsage {
+  admin_priority?: boolean;
   gpu_h?: number;
   cpu_h?: number;
   avg_wait_s?: number | null;
@@ -243,6 +244,7 @@ export interface PoolItem {
   host_id: string;
   label: string;
   exclusive: boolean;
+  admin_priority: boolean;
   auto_renew?: boolean | null;
   members?: readonly string[];
   member_weights?: Readonly<Record<string, number>>;

@@ -1911,6 +1911,146 @@ member_weights = { testmember = 4 }
         self.path = "/api/pools/weight"
         self.send = self.enterContext(mock.patch.object(S.O, "_write_host_sched", return_value=(True, "")))
 
+    def _priority_config(self, **kwargs):
+        return CF.save_pool("pa", hosts=["h1", "h2"], members=["testmember", "testpeer"], **kwargs)["pool"]
+
+    def test_priority_toggle_and_private_pool(self):
+        self.assertIs(CF.pools()["pa"]["admin_priority"], False)
+        CF.set_pool_member_weight("pa", "testadmin", 9)
+        enabled = self._priority_config(admin_priority=True)
+        self.assertEqual(enabled["member_weights"], {"testpeer": 2})
+        self.assertTrue(self._priority_config()["admin_priority"])
+        self.assertEqual(self._priority_config(member_weights={"TESTADMIN": 7, "testpeer": 3})["member_weights"], {"testpeer": 3})
+        self.assertTrue(P.manage_data({})["pools"][0]["admin_priority"])
+        self.assertFalse(self._priority_config(admin_priority=False)["admin_priority"])
+        self.assertNotIn("admin_priority", CF.hosts_file().read_text())
+        self.assertEqual(CF.set_pool_member_weight("pa", "testadmin", 4)["weight"], 4)
+        for invalid in (1, "true", None):
+            with self.assertRaisesRegex(CF.ConfigError, "布尔"):
+                self._priority_config(admin_priority=invalid)
+        path = CF.hosts_file()
+        path.write_text(path.read_text().replace("[pools.pa]", '[pools.pa]\nowner = "testmember"'))
+        before = path.read_bytes()
+        with self.assertRaisesRegex(CF.ConfigError, "仅共有"):
+            self._priority_config(admin_priority=True)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_priority_save_and_weight_api(self):
+        body = {"id": "pa", "hosts": ["h1", "h2"], "members": ["testmember", "testpeer"],
+                "admin_priority": True, "member_weights": {"testadmin": 9, "testpeer": 2}}
+        for invalid in (1, None, "false"):
+            code, _, _ = memory_request("/api/pools/save", self.admin, body={**body, "admin_priority": invalid})
+            self.assertEqual(code, 400)
+        code, _, raw = memory_request("/api/pools/save", self.admin, body=body)
+        self.assertEqual(code, 200, raw)
+        pool = json.loads(raw)["pool"]
+        self.assertTrue(pool["admin_priority"])
+        self.assertEqual(pool["member_weights"], {"testpeer": 2})
+        for value in (None, 3):
+            code, _, raw = memory_request(self.path, self.admin, body={**self.body, "user": "TESTADMIN", "weight": value})
+            self.assertEqual(code, 400)
+            self.assertIn("管理员非抢占优先", str(json.loads(raw)))
+        self.send.assert_not_called()
+        code, _, raw = memory_request(self.path, self.admin, body=self.body)
+        self.assertEqual(code, 200, raw)
+        self.assertEqual(json.loads(raw)["member_weights"], {"testpeer": 2, "testmember": 2.5})
+
+    def _priority_projects(self):
+        owners = {"high": "testadmin", "low": "testmember", "peer": "testpeer"}
+        for pid, user in owners.items():
+            PJ.put_config(pid, f'id = "{pid}"\n', owner=user)
+        return {pid: F.share_key(F.account_person(user)) for pid, user in owners.items()}
+
+    def test_priority_worker_policy_is_per_pool(self):
+        from fixtures import load_worker
+        owners = self._priority_projects()
+        self._priority_config(admin_priority=True)
+        pm = CF.pools()
+        self.assertEqual(pm["pa"]["worker_home"], pm["pb"]["worker_home"])
+        # 模拟手写配置或成员升为管理员后尚未清理的旧权重。
+        pm["pa"]["member_weights"]["testadmin"] = 99
+        _, put = S.O._to_worker([], 1700000000, {"owner": owners}, pool_map=pm)
+        module = load_worker({"LABMON_HOME": str(self.d)})
+        worker = object.__new__(module.Worker)
+        path = self.d / "sched.json"
+        worker.p = type("Paths", (), {"sched": str(path)})()
+        hosts = {h["id"]: h for h in CF.all_hosts()}
+        for hid, pid in (("h1", "pa"), ("h3", "pb")):
+            worker.host = hid
+            doc = put(hosts[hid])["sched.json"]
+            write_atomic(path, json.dumps(doc))
+            policy = worker.policy()
+            self.assertEqual(policy["pool"], pid)
+            self.assertEqual(policy["own"], owners)
+            self.assertEqual(policy["pw"], {owners["peer"]: 2} if pid == "pa" else {owners["low"]: 4})
+            self.assertEqual(policy.get("owner_projects", []), ["high"] if pid == "pa" else [])
+            use = {"high": 1000000, "low": 0}
+            def key(project):
+                return module.fair_key({"project": project, "since": 1}, {"low"}, policy, use)
+            self.assertGreater(key("high")[1], key("low")[1])
+            self.assertEqual(key("high") < key("low"), pid == "pa")
+            self._assert_non_preemptive(module, policy, use, "high" if pid == "pa" else "low")
+
+    def _assert_non_preemptive(self, module, policy, use, expected):
+        now = 1700000000
+        busy = {"key": "busy", "lane": "busy", "name": "busy", "project": "low", "t0": now - 60,
+                "t1": now + 600, "gpus": ["g0"], "vram": {"g0": 30000}, "ram": 1, "cpu": 1,
+                "excl": None, "tag": None, "hold": False, "ngpu": 1, "use": {}, "cards": 1}
+        snap = {"cards": [{"i": 0, "uuid": "g0", "total": 40000, "free": 40000, "keep": 0, "other": 0, "ka": False}],
+                "room": None, "margin": 8, "limit": None, "cpu_cap": None, "cpu_room": None, "jobs": [busy],
+                "ext": [], "gp": [], "cpu": 0, "holds": {}, "tags": {}, "owner": set(), "who": "对方",
+                "kept": False, "cut": None, "brief": True}
+        queues = []
+        for project in ("low", "high"):
+            row = {"key": project, "lane": project, "project": project, "allowed": None, "since": now - 10}
+            job = {**row, "name": project, "ngpu": 1, "vram": 30, "ram": 1, "cpus": 1, "src": "提示值",
+                   "ram_src": "提示值", "cpu_src": "提示值", "excl": None, "tag": None, "hold": False,
+                   "dur": 20, "cut": 24, "cards": 1, "charge": 0.33}
+            queues.append({**row, "kind": "queue", "par": 1, "jobs": [job]})
+        jobs, stuck = module.simulate(now, snap, queues, set(), pol=policy, use=use)
+        self.assertFalse(stuck)
+        starts = {j["name"]: j["t0"] for j in jobs if j["name"] in ("low", "high")}
+        self.assertEqual(sorted(starts.values()), [busy["t1"], busy["t1"] + 1200])
+        self.assertEqual(starts[expected], busy["t1"])
+
+    def test_priority_stats_and_summary(self):
+        self._priority_projects()
+        self._priority_config(admin_priority=True, member_weights={})
+        running = [{"project": p, "name": p, "gpus": [f"GPU-h1-{i}"]} for i, p in enumerate(("high", "low", "low", "peer"))]
+        waiting = [{"project": "high", "name": "next", "shared": "pa", "root": "/d/a", "queue": "q.txt", "pos": {"n": 1}}]
+        host = make_host_entry("h1", gpus=5, busy_gpus=4, running=running, waiting=waiting,
+                               share={"pool": "pa", "contended": True, "use": {}, "cuse": {"high": 98, "low": 2, "peer": 1}})
+        host["status"]["shared_scope"] = {"pa": None}
+        admin = who("testadmin", "admin")
+        snap = P.tick([host], [], 1700000000)
+        P.attach_member_usage(snap, {"high": {"h1": {"gpu_h": 5, "cpu_h": 7}}}, [])
+        pool = P.summary(snap, admin)["pools"][0]
+        self.assertTrue(pool["admin_priority"])
+        self.assertEqual((pool["total_w"], pool["active_w"], pool["crank_n"]), (2, 2, 2))
+        self.assertEqual([r["pct"] for r in pool["shares"]], [50, 50])
+        first, *others = pool["user_stats"]
+        self.assertTrue(first["admin_priority"])
+        self.assertEqual((first["weight"], first["deserved"], first["deserved_pct"], first["crank"]), (0, 0, 0, None))
+        self.assertEqual((first["running"], first["queued"], first["gpus"], first["gpu_h"], first["cpu_h"]), (1, 1, 1, 5, 7))
+        self.assertEqual(first["projects"], {"high": {"running": 1, "queued": 1}})
+        self.assertEqual(first["puse"], 98)
+        self.assertAlmostEqual(first["used_pct"], 9800 / 101)
+        self.assertEqual([(r["deserved"], r["deserved_pct"]) for r in others], [(2, 50), (2, 50)])
+        acc = U.Access({"low"}, {"h1"}, {"h1"})
+        with mock.patch.object(U, "people_of", return_value={"testadmin": ("示例甲", None)}):
+            view = P.summary(snap, who("testmember"), acc)["pools"][0]
+        self.assertTrue(view["admin_priority"])
+        self.assertEqual(view["my_stat"]["deserved_all"], 2)
+        top = view["user_stats"][0]
+        self.assertTrue(top["admin_priority"])
+        self.assertFalse({"projects", "user", "pk", "admin"} & top.keys())
+        self._priority_config(admin_priority=False)
+        off = P.summary(P.tick([host], [], 1700000000), admin)["pools"][0]
+        self.assertFalse(off["admin_priority"])
+        self.assertEqual((off["total_w"], off["active_w"]), (3, 3))
+        self.assertEqual([r["deserved"] for r in off["user_stats"]], [1.7] * 3)
+        self.assertFalse(any(r.get("admin_priority") for r in off["user_stats"]))
+
     def test_only_target_pool_sync_and_reset(self):
         before = CF.pools()["pb"]
         for value in (2.5, 1, 1000, None):

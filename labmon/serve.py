@@ -4387,6 +4387,10 @@ class Handler(BaseHTTPRequestHandler):
             if urp is not None and not isinstance(urp, str):
                 raise U.Denied(400, "user_root_prefix 要是字符串")
             extra_kw["user_root_prefix"] = urp
+        if "admin_priority" in body:
+            if not isinstance(body["admin_priority"], bool):
+                raise U.Denied(400, "admin_priority 要是布尔值")
+            extra_kw["admin_priority"] = body["admin_priority"]
         if "member_weights" in body:
             mw = body.get("member_weights")
             if mw is not None and not isinstance(mw, dict):

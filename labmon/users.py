@@ -3545,8 +3545,9 @@ def _clean_admin_status(nst: dict, st: dict, own_set: set, raw_run: list, raw_ex
         for dk in ("weight", "use", "cuse", "owner"):
             if isinstance(sh.get(dk), dict):
                 nsh[dk] = {k: v for k, v in sh[dk].items() if str(k) not in exclude_projs}
-        if isinstance(sh.get("wait"), list):
-            nsh["wait"] = [p for p in sh["wait"] if str(p) not in exclude_projs]
+        for key in ("wait", "owner_projects"):
+            if isinstance(sh.get(key), list):
+                nsh[key] = [p for p in sh[key] if str(p) not in exclude_projs]
         if isinstance(sh.get("run"), list):
             nsh["run"] = [r for r in sh["run"] if not (isinstance(r, (list, tuple)) and r and str(r[0]) in exclude_projs)]
         elif isinstance(sh.get("run"), dict):

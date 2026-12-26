@@ -1894,7 +1894,8 @@ def pool_shares(pcfg: dict, *, users_map: dict | None = None, links: dict | None
         low = k.lower()
         person = nmap.get(k, (None, None))[0]
         info[low] = (u.get("role") == "admin", person or k)
-    ordered = U.pool_members(pcfg, um)
+    priority = {k.lower() for k in CF.priority_admins(pcfg, um)}
+    ordered = [u for u in U.pool_members(pcfg, um) if u not in priority]
     mw = CF.effective_weights(pcfg, CF.check_member_weights(pcfg.get("member_weights"), "成员份额"), users_map=um)
     ordered.extend(sorted(mw.keys() - set(ordered)))
     rows = []
@@ -1964,7 +1965,13 @@ def _attach_pool_fair_ranks(
                         own_map[ps] = info[2]
     pw_map = F.pool_person_weights(pcfg.get("member_weights"), fcfg, users_map=users_map, names=links)
     eff_pw: dict[str, float] = {k: float(v) for k, v in pw_map.items()}
-    fr = F.fair_rank_state(sh, own_map, eff_pw, active_pks, gpu_run=gpu_run_projs, gpu_wait=gpu_wait_projs)
+    priority_pks: set[str] = set()
+    if pcfg.get("admin_priority"):
+        priority_pks = {r["pk"] for r in rows_by_user.values() if r["admin"]}
+        if legacy_pk:
+            priority_pks.add(legacy_pk)
+    fr = F.fair_rank_state(sh, own_map, eff_pw, active_pks, gpu_run=gpu_run_projs, gpu_wait=gpu_wait_projs,
+                           priority_pks=priority_pks)
     contended = bool(fr["contended"])
     if not fr["has_share"]:
         for r in rows_by_user.values():
@@ -2001,6 +2008,7 @@ def _attach_pool_fair_ranks(
         r["cuse_sum"] = fr["cuse_sum"]
         if eff_pk in fr["comp_entries"] and fr["cpeople_w"]:
             r["deserved_pct"] = 100 * fr["comp_entries"][eff_pk][1] / fr["cpeople_w"]
+        if eff_pk in fr["comp_entries"] or eff_pk in priority_pks:
             r["used_pct"] = 100 * r["puse"] / fr["cuse_sum"] if fr["cuse_sum"] else 0.0
     if need_extra_legacy and legacy_pk:
         leg_key = f"_{legacy_pk}"
@@ -2195,6 +2203,11 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
             rows_by_user[u] = row
         return row
 
+    # 管理员即使没有运行任务也可展开名下项目，不挤占公平份额。
+    for account in CF.priority_admins(pcfg, users_map):
+        pk = F.share_key(F.account_person(account, fcfg, names=links, users_map=users_map))
+        _ensure_row((account.lower(), links.get(account, (None, None))[0] or account, pk, True))
+
     def _count_job(info: tuple[str, str, str, bool], project: str, field: str) -> None:
         row = _ensure_row(info)
         row[field] += 1
@@ -2302,13 +2315,24 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
         legacy_adm=legacy_adm, legacy_pk=legacy_pk, admin_p=admin_p, pool_gpus=pool_gpus,
     )
     out_rows = list(rows_by_user.values())
+    if pcfg.get("admin_priority"):
+        for row in out_rows:
+            if row["admin"]:
+                row.update(admin_priority=True, weight=0, deserved_pct=0.0, crank=None)
     active_w, tot_w = _member_entitlements(out_rows, pool_gpus)
-    out_rows.sort(key=lambda r: (-float(r["gpus"]), -int(r["queued"]), -int(r["running"]), -float(r["weight"]), str(r["user"])))
+    out_rows.sort(key=lambda r: (not r.get("admin_priority"), -float(r["gpus"]), -int(r["queued"]),
+                                 -int(r["running"]), -float(r["weight"]), str(r["user"])))
     return out_rows, active_w, tot_w, contended, crank_n, hl_h
+
+
+def _fair_capacity(rows: list[dict], pool_gpus: float) -> float:
+    """普通成员按权重分配优先管理员占用以外的容量。"""
+    return max(0.0, pool_gpus - sum(float(r.get("gpus") or 0) for r in rows if r.get("admin_priority")))
 
 
 def _member_entitlements(rows: list[dict], pool_gpus: float) -> tuple[float, float]:
     """采集与撤权后的旧快照投影共用同一份额分母。"""
+    pool_gpus = _fair_capacity(rows, pool_gpus)
     tot_w = sum(float(r.get("weight") or 0) for r in rows)
     active_w = 0.0
     for r in rows:
@@ -2377,7 +2401,7 @@ def _derive_my_stat(p: dict, who_low: str) -> dict | None:
     my_gpus = round(max(0.0, float(me_row.get("gpus") or 0.0)), 2) if me_row else 0.0
     my_run = max(0, int(me_row.get("running") or 0)) if me_row else 0
     my_q = max(0, int(me_row.get("queued") or 0)) if me_row else 0
-    pool_gpus = float(p.get("gpus") or 0)
+    pool_gpus = _fair_capacity(raw_stats, float(p.get("gpus") or 0))
     tw_obj = p.get("total_w")
     tot_w = float(tw_obj) if isinstance(tw_obj, (int, float)) and not isinstance(tw_obj, bool) and tw_obj > 0 else 0.0
     if tot_w <= 0:
@@ -2530,8 +2554,10 @@ def _member_stats(p: dict, who_low: str, my_stat: dict | None, *, who_name: str 
         if not isinstance(name, str) or not name:
             continue
         row = {k: r[k] for k in ("gpus", "queued", "running", "weight", "deserved", "puse", "crank") if _fin(r.get(k))}
+        if r.get("admin_priority"):
+            row["admin_priority"] = True
         rows.append({**row, **_member_usage_fields(r), "name": name, "other": True, "active": bool(r.get("active"))})
-    rows.sort(key=lambda r: (-(r.get("gpus") or 0), -(r.get("queued") or 0), not r.get("self"), r["name"]))
+    rows.sort(key=lambda r: (not r.get("admin_priority"), -(r.get("gpus") or 0), -(r.get("queued") or 0), not r.get("self"), r["name"]))
     return rows
 
 
@@ -2605,6 +2631,7 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
             "label": pcfg["label"],
             "exclusive": pcfg["exclusive"],
             "auto_renew": pcfg.get("auto_renew"),
+            "admin_priority": bool(pcfg.get("admin_priority")),
             "members": list(pcfg["members"]),
             "member_weights": dict(pcfg.get("member_weights") or {}),
             "shares": shares,
@@ -2978,6 +3005,7 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
     snap_by_id = {str(e["id"]): e for e in (snap or {}).get("hosts") or [] if isinstance(e, dict) and e.get("id")}
     hosts_out = _manage_hosts(raw_hosts, who, host_to_pool, fleet_by_id, snap, snap_by_id)
     pools_out: list[dict] = []
+    users_map = U._read()["users"]
     for pid, pcfg in pm.items():
         act = pool_activity(pid, snap=snap, pool_map=pm)
         pools_out.append({
@@ -2987,14 +3015,14 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
             "label": pcfg["label"],
             "hosts": list(pcfg["hosts"]),
             "members": list(pcfg["members"]),
-            "member_weights": dict(pcfg.get("member_weights") or {}),
+            "member_weights": CF.effective_weights(pcfg, pcfg.get("member_weights") or {}, users_map=users_map, keep_unknown=True),
             "exclusive": bool(pcfg["exclusive"]),
             "auto_renew": pcfg.get("auto_renew"),
+            "admin_priority": bool(pcfg.get("admin_priority")),
             "worker_home": pcfg["worker_home"],
             "user_root_prefix": pcfg.get("user_root_prefix"),
             "lists": act["lists"],
         })
-    users_map = U._read()["users"]
     links = U.people_of(users_map)
     users_out = [
         {"name": k, "fleet_person": links.get(k, (None, None))[0]}
@@ -3094,6 +3122,7 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
                 if not pool_visible(who, cfg):
                     continue
                 np = dict(p)
+                np["admin_priority"] = bool(p.get("admin_priority"))
                 if U.full_view(who):
                     np.update(U.management_fields(cfg.get("owner"), U.can_manage_pool(who, cfg)))
                 if _is_redacted_pool_stats(np):
@@ -3109,7 +3138,7 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
                         for r in us_obj:
                             if not isinstance(r, dict):
                                 continue
-                            if r.get("user") not in allowed:
+                            if r.get("user") not in allowed and not (r.get("admin_priority") and r.get("user") == f'_{r.get("pk")}'):
                                 revoked = True
                                 # 退池前的快照仍有旧权重，只保留实际任务与占用。
                                 if not any((r.get(k) or 0) > 0 for k in ("running", "gpus", "queued")):
@@ -3158,6 +3187,7 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
             continue
         np = {k: p[k] for k in _USER_POOL_KEYS if k in p}
         cfg = pm[p["id"]]
+        np["admin_priority"] = bool(p.get("admin_priority"))
         visible = set(cfg.get("hosts") or ()) & vis_hosts
         if "hosts" in p:
             np["hosts"] = [h for h in p["hosts"] if h.get("id") in visible]
