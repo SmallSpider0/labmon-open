@@ -5312,7 +5312,7 @@ function registerGuiSimplificationA(ctx) {
         ok: true, ids, pool: "pool-public", private: false, spec: "s2a", spec_name: "Node-A", spec_max_gpus: 4,
         gpus: ids.length, holder: req.person || "PERSON3", person: req.person || "PERSON3", job: req.person || "PERSON3",
         to_me: false, mine: false, port: 15171, port_why: "keep", nodes: ["root@192.0.2.9"],
-        image: "reg/img:v1", image_src: "cfg", run_cmd: "sleep infinity", fallback_single: !!req.fallback_single,
+        image: "reg/img:v1", image_src: "cfg", run_cmd: "sleep infinity", fallback_single: !!req.fallback_single, fallback_grab: req.fallback_grab !== false,
         sources, need_ack_ids: blockedMode ? [] : needAck, unacked_ids: blockedMode ? [] : unacked,
         need_ack: !blockedMode && !!needAck.length, items, warnings: ["Concurrent stop"], can_merge: !blockedMode && !unacked.length,
         block_reason: blockedMode ? "worker running" : (unacked.length ? "need ack" : null),
@@ -5359,8 +5359,16 @@ function registerGuiSimplificationA(ctx) {
     ok(!html.includes("<select"), "合并多卡抽屉不得使用原生 <select>");
     has(html, 'data-fmenu="merge:person"', "持有人选择应复用 filterMenu");
     has(html, 'data-mfb checked', "默认开启单卡保底");
+    has(html, 'data-mfg checked', "默认开启全丢自动抢卡");
     has(html, 'data-fop="mergego" disabled', "未勾风险确认前开始合并按钮应禁用");
-    ok(calls.some(c => c[0] === "fleet/merge/preview"), "打开抽屉应自动调用预览接口");
+    ok(calls.some(c => c[0] === "fleet/merge/preview" && c[1].fallback_grab === true), "打开抽屉应自动调用预览接口并默认携带 fallback_grab=true");
+
+    // 切换自动抢卡开关应同步触发预览并携带 fallback_grab
+    run(C, 'mergeInput({checked: false}, {mfg: ""});');
+    await new Promise(r => setTimeout(r, 20));
+    ok(calls.some(c => c[0] === "fleet/merge/preview" && c[1].fallback_grab === false), "关闭自动抢卡应触发预览并携带 fallback_grab=false");
+    run(C, 'mergeInput({checked: true}, {mfg: ""});');
+    await new Promise(r => setTimeout(r, 20));
 
     // 勾选 srv-d（如有本地盘风险）与 srv-m2 风险确认后才放行
     run(C, 'mergeInput({checked: true}, {mack: "srv-d"}); mergeInput({checked: true}, {mack: "srv-m2"});');
@@ -5386,7 +5394,7 @@ function registerGuiSimplificationA(ctx) {
     await new Promise(r => setTimeout(r, 20));
     await run(C, 'fopAct("mergego")');
     const goCall = calls.find(c => c[0] === "fleet/op/merge");
-    ok(!!goCall && goCall[1].fallback_single === true && goCall[1].person === "PERSON3" && goCall[1].ids.length === 3,
+    ok(!!goCall && goCall[1].fallback_single === true && goCall[1].fallback_grab === true && goCall[1].person === "PERSON3" && goCall[1].ids.length === 3,
       "发起合并参数错误：" + JSON.stringify(goCall));
     has(el(C, "drwp").innerHTML, "并发停止旧作业", "发起后无缝复用 5 步进度条");
 
@@ -5409,7 +5417,31 @@ function registerGuiSimplificationA(ctx) {
     has(doneEn, "Target 3 GPU(s) refused; fell back to 1 GPU automatically", "英文保底提醒");
     has(doneEn, "Pre-flight checks", "英文核对标题");
     has(doneEn, "Node spec", "英文节点标题");
-    ok(!doneEn.includes("合并多卡") && !doneEn.includes("待合并机器") && !doneEn.includes("开始合并"), "英文模式不应残留新增中文文案");
+    has(doneEn, "Auto-queue high-priority Auto-Grab if all cards are lost", "英文自动抢卡开关");
+    ok(!doneEn.includes("合并多卡") && !doneEn.includes("待合并机器") && !doneEn.includes("开始合并") && !doneEn.includes("高优抢卡"), "英文模式不应残留新增中文文案");
+
+    // 8. 合并失败且已转入自动抢卡队列时展示补救提示与任务跳转链接（中文 + 英文）
+    run(C, `ME.lang = "zh-CN"; ME.resolved_lang = "zh-CN"; OPS = {t: D.generated + 30, op: {
+      kind: "merge", active: false, error: "capacity refused; grab queued", server: "Queued in Auto-Grab",
+      person: "PERSON3", gpus: 3, ids: ["srv-d", "srv-m1", "srv-m2"], t0: D.generated + 20,
+      fallback_single: true, fallback_grab: true, fallback_grab_task_id: "grab-1808",
+      steps: [{name: "Login", state: "ok"}, {name: "Probe", state: "ok"}, {name: "Stop", state: "ok"}, {name: "Submit", state: "err"}],
+    }}; render(false);`);
+    const grabZh = el(C, "drwp").innerHTML;
+    clean(grabZh, "合并转抢卡补救提示中文");
+    has(grabZh, "已自动转入高优抢卡队列", "应显示已自动转入高优抢卡队列");
+    has(grabZh, "任务 grab-1808 已排队，请勿重复手动开机。", "应提示任务编号并避免重复开机");
+    has(grabZh, 'data-drw="#/hosts/scm/grab/task%3Agrab-1808"', "应提供直达自动抢卡任务抽屉链接");
+    has(grabZh, "查看抢卡任务", "应显示跳转链接文案");
+
+    run(C, 'ME.lang = "en"; ME.resolved_lang = "en"; render(false);');
+    const grabEn = el(C, "drwp").innerHTML;
+    clean(grabEn, "合并转抢卡补救提示英文");
+    has(grabEn, "Queued in high-priority Auto-Grab", "英文补救横幅");
+    has(grabEn, "Task grab-1808 is queued; do not launch manually.", "英文任务提示");
+    has(grabEn, 'data-drw="#/hosts/scm/grab/task%3Agrab-1808"', "英文直达链接");
+    has(grabEn, "View Auto-Grab task", "英文跳转按钮");
+    ok(!/[\u4e00-\u9fff]/.test(grabEn.slice(grabEn.indexOf("Queued in high-priority Auto-Grab"), grabEn.indexOf("View Auto-Grab task") + 20)), "英文补救提示区域不应含任何汉字");
   });
 
   ta("overview", "合并多卡节点分组键不含 NUL 且在 HTML 属性编码往返后可准确切换（#1524）", async () => {

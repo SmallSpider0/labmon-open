@@ -603,10 +603,17 @@ function opProgress(op) {
       ? `<div class="${cls}">${fbHead}${esc(t("admin.scm_op_conn_mine", {holder: op.conn.holder, gpus: gpusParen}))}<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">${esc(t("common.copy"))}</button> · <a href="${esc(DH.host(op.conn.sid))}" data-drw="${esc(DH.host(op.conn.sid))}">${esc(t("admin.fops_conn_host_details"))}</a>${esc(t("admin.scm_op_conn_mine_tail"))}${fromTxt}${adoptHint(op.conn.sid)}</div>`
       : `<div class="${cls}">${fbHead}${esc(t("admin.scm_op_conn_other", {holder: op.conn.holder, gpus: gpusParen}))}<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">${esc(t("common.copy"))}</button>${fromTxt}</div>`;
   }
+  let grabHtml = "";
+  if (op.kind === "merge" && !op.active && op.fallback_grab_task_id) {
+    const gId = String(op.fallback_grab_task_id);
+    const gHref = DH.grab("task:" + gId);
+    grabHtml = `<div class="rn-state warn mg-fb"><div class="mg-fb-head"><b>⚠ ${esc(t("admin.fleet_merge_grab_banner"))}</b></div>${esc(t("admin.fleet_merge_grab_desc", {id: gId}))} <a class="lnk" href="${esc(gHref)}" data-drw="${esc(gHref)}">${esc(t("admin.fleet_merge_grab_link"))}</a></div>`;
+  }
   return `<div class="rn-note">${esc(head)}<span class="sm mut">${esc(t("admin.scm_op_started", {ts: ts(op.t0)}))}</span></div>
     <div class="steps">${op.steps.map(x => `<span class="i ${x.state}">${RICON[x.state]}</span><span class="${x.state === "err" ? "err" : ""}">${esc(x.name)}</span><span class="sm mut">${esc(fleetNoteText(x.note))}</span>`).join("")}</div>`
     + (op.server ? `<div class="rn-state${op.error ? " bad" : ""}">${esc(op.server)}</div>` : "")
     + (unlistedN ? `<div class="rn-state">${esc(t("admin.scm_op_unlisted_found", {n: unlistedN}))}</div>` : "")
+    + grabHtml
     + connHtml
     + (op.active ? "" : `<div class="rn">${fopBtn("dismiss", esc(t("member.acct_got_it")))}</div>`);
 }
@@ -743,6 +750,7 @@ function mergeEnsureDraft(sub, groups) {
     ids: new Set((g?.members || []).map(x => x.id)),
     person: "",
     fallbackSingle: true,
+    fallbackGrab: true,
     ack: new Set(),
     pv: null,
     err: null,
@@ -784,6 +792,8 @@ function mergeInput(el, d) {
     el.checked ? M.ack.add(d.mack) : M.ack.delete(d.mack);
   } else if ("mfb" in d) {
     M.fallbackSingle = !!el.checked;
+  } else if ("mfg" in d) {
+    M.fallbackGrab = !!el.checked;
   }
   if (LIVE && M.ids.size >= 2 && canOps()) mergePreview();
   else {
@@ -803,7 +813,7 @@ async function mergePreview() {
   const n = ++MSEQ;
   M.pvBusy = true; M.err = null;
   render(false);
-  const body = {ids, fallback_single: !!M.fallbackSingle, ack: ids.filter(id => M.ack.has(id))};
+  const body = {ids, fallback_single: !!M.fallbackSingle, fallback_grab: !!M.fallbackGrab, ack: ids.filter(id => M.ack.has(id))};
   if (M.person) body.person = M.person;
   try {
     const r = await postJSON("fleet/merge/preview", body);
@@ -856,7 +866,7 @@ async function mergeStart() {
   try {
     await dismissDone();
     if (MPICK !== M) return;
-    const body = {ids: gate.ids, ack: gate.ids.filter(id => M.ack.has(id)), fallback_single: !!M.fallbackSingle};
+    const body = {ids: gate.ids, ack: gate.ids.filter(id => M.ack.has(id)), fallback_single: !!M.fallbackSingle, fallback_grab: !!M.fallbackGrab};
     if (M.person) body.person = M.person;
     await startOp("merge", body, "merge");
   } finally {
@@ -948,7 +958,9 @@ function mergeDrawer(sub) {
     open: popIs("menu:fm:merge:person", ""),
     options: personOpts,
   })}<span class="sm mut">${esc(t("admin.fleet_merge_holder_hint"))}</span></div>
-    <label class="pop-ck"><input type="checkbox" data-mfb ${M.fallbackSingle ? "checked" : ""} ${lock ? "disabled" : ""}> ${esc(t("admin.fleet_merge_fallback_ck"))}</label></div>`;
+    <label class="pop-ck"><input type="checkbox" data-mfb ${M.fallbackSingle ? "checked" : ""} ${lock ? "disabled" : ""}> ${esc(t("admin.fleet_merge_fallback_ck"))}</label>
+    <div><label class="pop-ck"><input type="checkbox" data-mfg ${M.fallbackGrab ? "checked" : ""} ${lock ? "disabled" : ""}> ${esc(t("admin.fleet_merge_fallback_grab_ck"))}</label>
+      <div class="sm mut" style="margin-top:2px">${esc(t("admin.fleet_merge_fallback_grab_hint"))}</div></div></div>`;
   const foot = `<div class="rn"><button type="button" class="btn pri" data-fop="mergego" ${gate.ready && !M.busy ? "" : "disabled"}>${esc(M.busy ? t("admin.fleet_merge_go_busy") : t("admin.fleet_merge_go_btn"))}</button>
     <button type="button" class="btn" data-dclose>${esc(t("common.cancel"))}</button>${gate.why ? `<span class="sm" style="color:${gate.ids.length < 2 || M.pvBusy ? "var(--muted)" : "var(--warn)"}">${esc(gate.why)}</span>` : ""}</div>`;
   return dHead(`<span class="fav">${icon("sliders")}</span>`, esc(t("admin.fleet_merge_title")), esc(`${g.pool} · ${g.specName}`))
