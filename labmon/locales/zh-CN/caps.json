@@ -61,6 +61,7 @@
   "unsup_pool_claim_agent": "出站 Agent 主机不支持共享清单认领",
   "unsup_pool_claim_member": "组员本人自动接入主机仅运行本人项目，不认领共享清单",
   "unsup_pool_claim_local": "本机盘主机不共享集群目录，不支持算力池与同盘域共享清单认领",
+  "unsup_joint_claim": "仅共有算力池成员可接收联合授权",
   "unsup_pool_join_eph": "临时实例不可加入共有算力池",
   "unsup_pool_join_agent": "出站 Agent 主机不可加入共有算力池",
   "unsup_pool_join_local": "本机盘主机不共享集群目录，不可加入共有算力池",

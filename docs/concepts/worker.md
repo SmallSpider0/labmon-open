@@ -159,6 +159,14 @@
 - **唯一实现（全量）**：`overview._to_worker`（产出 `eta.json`、`sched.json`、`returned.json`、`hist_shared.json`、`deps_board.json`），经 `overview.fetch`（SSH）或 `link.link_for(h).put`（Agent）下发
 - **口径**：**看板写给 worker 的文件下发通道**：`overview._to_worker` 产出 `eta.json`、`sched.json`、`returned.json`、`hist_shared.json`、`deps_board.json`，内容变化时经 SSH 同连接 stdin 或 `AgentLink.put` 下发，均受主节点租约门控。
 
+#### 联合协议
+
+`worker.pure.joint_dir(home)` 返回 `<home>/hosts/domain/shared/joint-v1/`。`joint_meta` 校验版本 1、登记代次 `id` 与池上界 `pools`。文件名为 `<id>.json`。旧域扫描不递归。共享盘登记程序必须先升级，旧控制端调用同一程序时也会在 `reg_lock` 内检查重复、路径别名与状态目录冲突。
+
+- `joint.projections` 按盘和主机裁剪已确认的授权。`pool.claim_sources` 与 `overview._to_worker` 只给报告 `JOINT_CAP`（`joint1`）的合格主机写 `sched.json.joint[]`。每项含 `joint`、`generation`、`holder`、`project`、`path`、`pool`。旧 `claim` 不含联合授权。
+- `worker.queue.joint_update` 在租约锁和强制登记锁内原子替换同目录的 `authority`。代次 `generation` 随撤权或资格变动递增，发布须匹配上一回执的 `revision`。每份 `grants[id]` 含登记原文、主机到执行池的映射和目录围栏。授权最晚在 `until` 随主租约失效。
+- 当前 worker 不认领联合行。接入时须在强制登记锁内重读登记与授权，核实当前有效租约，调用 `worker.pure.joint_authorized` 和 `worker.queue.joint_check`，持锁到认领提交。状态查询 `consumes(..., joint=...)` 只认 `joint_scope[id]`，缺项不回退至普通域。
+
 <a id="c111"></a>
 ### 111. 推演（DES + 流体混合、PS 动态速率、外部占用回归、连通分量联合推演与准入一致性白名单）
 
@@ -343,8 +351,10 @@
 <a id="c193"></a>
 ### 193. 受控队列读写 API、路径围栏、跨项目互斥、编辑/终止/重跑与受限日志
 
-- **唯一实现（全量）**：`worker.pure.log_lines`（任务日志按回车折叠）、`util.clip_line`（队列命令与状态尾行）、`queuectl.py`（`QUEUE_MAX_BYTES`、`check_queue_path`、`check_cross_project`、`_target_dirs`、`project_layout`、`user_root_prefix_for`、`check_user_root_fence`、`pool_for_target`、`validate_job_name`、`validate_line`、`validate_par`、`rewrite_par_header`、`validate_new_queue_name`、`build_env_text`、`parse_queue_target`、`check_local_cycle`、`_resolve_queue_target`、`_resolve_env_source`、`_resolve_env_disk_fallback`、`ls_queues`、`add_jobs`、`rm_jobs`、`retry_jobs`、`move_jobs`、`set_par`、`new_queue`、`kill_job`、`read_job_log`）、`storage.project_dirs` / `projects_dir` / `project_fence` / `allow_outside_root`、`config.check_user_root_prefix`；重跑回执 `link._retry_receipt`、重跑审计 `records.retry_audit`；远端执行复用 `link.link_for(h).op` → `worker/ops.py`（第 213 条）；路由 `GET/POST /api/queue/*`、`__main__.cmd_queue`
+- **唯一实现（全量）**：`worker.pure.log_lines`（任务日志按回车折叠）、`util.clip_line`（队列命令与状态尾行）、`queuectl.py`（`QUEUE_MAX_BYTES`、`check_queue_path`、`check_cross_project`、`joint_fences`、`_target_dirs`、`project_layout`、`user_root_prefix_for`、`check_user_root_fence`、`pool_for_target`、`validate_job_name`、`validate_line`、`validate_par`、`rewrite_par_header`、`validate_new_queue_name`、`build_env_text`、`parse_queue_target`、`check_local_cycle`、`_resolve_queue_target`、`_resolve_env_source`、`_resolve_env_disk_fallback`、`ls_queues`、`add_jobs`、`rm_jobs`、`retry_jobs`、`move_jobs`、`set_par`、`new_queue`、`kill_job`、`read_job_log`）、`storage.project_dirs` / `projects_dir` / `project_fence` / `allow_outside_root`、`config.check_user_root_prefix`；重跑回执 `link._retry_receipt`、重跑审计 `records.retry_audit`；远端执行复用 `link.link_for(h).op` → `worker/ops.py`（第 213 条）；路由 `GET/POST /api/queue/*`、`__main__.cmd_queue`
 - **口径**：**受控队列读写 API、路径围栏、跨项目互斥、编辑/终止/重跑与受限日志**：`queuectl.py` 为全部 `GET/POST /api/queue/*` 与 `labmon queue` 入口提供统一校验：限制清单大小、由 `_target_dirs` 装配主机、模板和 `disk.member_dirs` 的结果。`storage.project_dirs` 与 `storage.projects_dir` 生成个人前缀和默认项目目录，`check_user_root_fence` 经 `_directory_account` 区分操作人与存量项目主人，逐目标调用 `storage.project_fence`。队列操作拦截跨项目路径冲突与本地环依赖，`--env-from` 优先读已登记队列未命中时经完整围栏校验受控回退读盘；远端读写统一经 `link.link_for(h).op` 调用 `worker/ops.py`（见第 213 条），写操作记 `queue_edit`/`kill` 审计事件。详见[接口文档](../api.md)。
+
+联合清单按项目主人展开每个允许池的实际前缀。`queuectl.joint_fences` 逐个核验交集，互斥时拒绝。`worker.ops.joint_dirs` 复核清单根、正文、环境文件及其来源、状态与日志的真实路径。
 
 <a id="c197"></a>
 ### 197. worker 跨平台薄 OS 适配层（原生 Windows）、路径归一化与 `.env` 解析

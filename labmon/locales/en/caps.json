@@ -61,6 +61,7 @@
   "unsup_pool_claim_agent": "Outbound agent hosts do not support shared queue claiming.",
   "unsup_pool_claim_member": "Member-connected hosts only run personal projects and do not claim shared queues.",
   "unsup_pool_claim_local": "Standalone hosts do not share cluster storage and cannot claim shared pool or domain queues.",
+  "unsup_joint_claim": "Only shared GPU pool members can receive joint queue grants.",
   "unsup_pool_join_eph": "Ephemeral instances cannot join a shared GPU Pool.",
   "unsup_pool_join_agent": "Outbound agent hosts cannot join a shared GPU Pool.",
   "unsup_pool_join_local": "Standalone hosts do not share cluster storage and cannot join a shared GPU Pool.",

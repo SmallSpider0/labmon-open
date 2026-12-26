@@ -3099,7 +3099,12 @@ def _write_checked(p: Path, text: str, why: str | None = None, ev: dict | None =
     except ConfigError as e:
         raise ConfigError(f"改完的 {p} 校验不过，未写入：{e}") from e
     old = p.read_text(encoding="utf-8") if p.exists() else ""
-    write_atomic(p, text)
+    if p == hosts_file():
+        from .pool import config_change
+        with config_change(old, text):
+            write_atomic(p, text)
+    else:
+        write_atomic(p, text)
     note, ids = _diff_note(old, text)
     if note:
         log_events([{"kind": "config", "host": ids[0] if len(ids) == 1 else None, "hosts": ids if len(ids) > 1 else None,

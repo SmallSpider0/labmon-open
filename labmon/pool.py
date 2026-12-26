@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import math
 import posixpath
+import tomllib
 from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
@@ -31,6 +33,7 @@ from . import users as U
 from . import util
 from .records import tell
 from .state import file_sig, iter_rows, load_json, read_rows_since, save_json, snapshot, state_dir
+from .worker import pure as WP
 from .worker.common import CLAIM_CAP, DOMAIN_CAP, ovr_text
 from .worker.keepalive import ka_card_stuck, ka_reclaim_vram
 from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, admission_info, consumes, gpu_shares, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, renew_resume, same_list, shared_wait_tier, target_pause_hit, wait_state, waiting_gpu_n  # noqa: F401
@@ -92,7 +95,7 @@ def frozen_claim(hid: str | None, view: dict[str, set[str]] | None = None) -> bo
 
 
 def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = None, *, caps: Collection[str] | None = (), returning: bool = False,
-                  scope: _Scope | None = None) -> list[dict]:
+                  scope: _Scope | None = None, joint: dict | None = None) -> list[dict]:
     """一台主机从哪几处共享清单逐行认领（#581、#671，唯一实现；overview._to_worker 写进它的 sched.json 的 claim，worker 的 shared_sources 读）：
     [{pool: 来源 id（池 id 或域 DOMAIN）, projects: 只领这些项目的行（排好序）或 None 不限}]。
     - 池内成员（config.host_pool，不是独立主机、不是自动接入的组员服务器）：领自己池的共享清单，项目主人已不是池成员的除外（_member_projects）；
@@ -121,6 +124,9 @@ def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = 
                     or (borrow and (bfor is None or p in bfor) and hid in (scope(p).get("borrowed_hosts") or ())))
         if ps:
             out.append({"pool": DOMAIN, "projects": ps})
+    # 联合授权必须由调用方分流，不能混进项目级 claim。
+    if hp and joint and WP.joint_capable(caps) and CP.supports(CP.host_caps(h, pool_map=pool_map), "joint_claim")[0]:
+        out.extend(g for g in joint.get((CF.home_key(h), hid), ()) if g["pool"] == hp["id"])
     return out
 
 
@@ -167,7 +173,7 @@ def _returned_matches_shared(h: dict, pid: str, project: str | None, pool_map: d
 
 def shared_consumer_view(pid: str, project: str | None, wst: dict[str, dict] | None = None, *,
                          regs: list[dict] | None = None, pool_map: dict[str, dict] | None = None,
-                         hosts: list[dict] | None = None, include_returned: bool = True) -> tuple[list[str], dict[str, list[float | None]]]:
+                         hosts: list[dict] | None = None, include_returned: bool = True, joint: dict | None = None) -> tuple[list[str], dict[str, list[float | None]]]:
     """会消费共享来源 pid（池 id 或 DOMAIN）下项目 project 的主机 id 列表与参与窗口 {hid: [since, returned]}（唯一实现，#875）：
     - 在用主机：直接复用 claim_sources（配置/权限/共享盘资格，含此刻掉线的池成员与尚未认领过任务的同盘借用机）
       与 worker.pure.consumes（工作台快照里在线 worker 实际在消费的来源）；
@@ -190,6 +196,13 @@ def shared_consumer_view(pid: str, project: str | None, wst: dict[str, dict] | N
     else:
         hs = hosts
     wst = wst or {}
+    if joint is not None:
+        from .joint import projections
+        grants = projections()
+        ids = [str(h["id"]) for h in hs if not h.get("returned") and any(
+            src.get("joint") == joint["id"] and src.get("project") == project
+            for src in claim_sources(h, pm, caps=(wst.get(h["id"], {}).get("status") or {}).get("caps"), joint=grants))]
+        return sorted(ids), {}
     out: set[str] = set()
     by_id: dict[str, dict] = {}
     scope_cache: dict[str, dict] = {}
@@ -257,7 +270,7 @@ def domain_projects(regs: list[dict] | None, hk: tuple) -> set[str]:
     """全局快照的登记视图里，worker_home 共享域 hk（config.home_key）的域登记（hosts/domain/shared，#671 B4）有共享清单的项目。"""
     return {str(q["project"]) for x in regs or [] if x.get("host") == DOMAIN and x.get("home")
             and _dom_key(x["home"]) == hk
-            for q in x.get("queues") or [] if q.get("shared") == DOMAIN and q.get("project")}
+            for q in x.get("queues") or [] if q.get("shared") == DOMAIN and "joint" not in q and q.get("project")}
 
 
 def domain_hosts(project: str, *, scope: dict | None = None, home: str | None = None) -> list[dict]:
@@ -272,6 +285,73 @@ def domain_hosts(project: str, *, scope: dict | None = None, home: str | None = 
 
 def _dom_key(home: str) -> tuple:
     return CF.home_key({"id": DOMAIN, "worker_home": home})
+
+
+@contextmanager
+def config_change(old: str, new: str) -> Iterator[None]:
+    """在唯一配置写口识别成员、池归属和目录变化。未启用联合登记的盘不增加远端操作。"""
+    from . import joint
+    if not joint.index_file().exists():
+        yield
+        return
+    before, after = tomllib.loads(old), tomllib.loads(new)
+    prev, curr = before.get("pools", {}), after.get("pools", {})
+    keys = ("hosts", "owner", "members", "user_root_prefix")
+    affected = {p for p in prev if any(prev[p].get(k) != curr.get(p, {}).get(k) for k in keys)}
+    hs = {h["id"]: h for h in after.get("hosts", [])}
+    changed = {h["id"] for h in before.get("hosts", []) if h != hs.get(h["id"])}
+    affected.update(p for p, cfg in prev.items() if changed.intersection(cfg["hosts"]))
+    with joint.change(pools=affected, deleted=prev.keys() - curr.keys()):
+        yield
+
+
+def joint_eligibility(project: str, requested: str | list[str], *, home: str | None = None,
+                      root: str | None = None, jobs: str | None = None, env_from: str | None = None,
+                      retired: Collection[str] = (), hosts: list[dict] | None = None,
+                      pool_map: dict[str, dict] | None = None, snap: dict | None = None,
+                      caps: Mapping[str, Collection[str]] | None = None, scope: _Scope | None = None) -> dict:
+    """按项目主人求清单资格。只有复核已有登记才传原盘 home，此时允许收缩到零池。"""
+    if not PJ.ID_RE.fullmatch(project) or not PJ.cfg_file(project).is_file() or project in PJ.archived():
+        raise CF.ConfigError("联合清单需要有效项目")
+    actor = PJ._scope_actor(project, strict=True)
+    pm = CF.pools() if pool_map is None else pool_map
+    hs = CF.active_hosts() if hosts is None else hosts
+    sc = scope(project) if scope else PJ.compute_scope(project, hosts=hs, pool_map=pm)
+    allowed = set(sc["pools"]) - set(retired)
+    try:
+        ids = WP.joint_pools(sorted(allowed) if requested == "auto" and not home else requested)
+    except ValueError as exc:
+        raise CF.ConfigError(str(exc)) from exc
+    chosen = {p: pm[p] for p in ids if p in allowed and p in pm and may_use_pool(actor, pm[p])
+              and (not home or _dom_key(pm[p]["worker_home"]) == _dom_key(home))}
+    if not home:
+        if len(chosen) != len(ids):
+            raise CF.ConfigError("联合范围含未授权或不存在的算力池")
+        disks = {_dom_key(p["worker_home"]): p["worker_home"] for p in chosen.values()}
+        if len(disks) != 1:
+            raise CF.ConfigError("所选算力池跨共享盘，请明确指定同盘池子集")
+        home_key, target = next(iter(disks.items()))
+        if set(domain_reg_homes(project, snap)) - {home_key}:
+            raise CF.ConfigError("项目已有域登记在另一共享盘")
+    else:
+        target = home
+    active = {str(h["id"]): h for h in hs if not h.get("returned")}
+    permitted = set(sc["pool_hosts"])
+    ready = {}
+    for pid, pc in chosen.items():
+        members = pc["active_hosts"]
+        if members and all(hid in permitted and hid in active and CF.home_key(active[hid]) == _dom_key(target)
+                           and CP.supports(CP.host_caps(active[hid], pool_map=pm), "joint_claim")[0]
+                           and (caps is None or WP.joint_capable(caps.get(hid))) for hid in members):
+            ready[pid] = pc
+    if not home and len(ready) != len(ids):
+        raise CF.ConfigError("所选算力池没有在用主机或尚未整池支持联合协议")
+    result = {"home": target, "pools": list(ready), "hosts": {h: p for p, pc in ready.items() for h in pc["active_hosts"]},
+              "configs": list(ready.values()), "actor": actor}
+    if root is not None or jobs is not None or env_from is not None:
+        from .queuectl import joint_fences
+        result["fences"] = joint_fences(result, root or "", jobs or "", env_from=env_from)
+    return result
 
 
 def domain_reg_homes(project: str, snap: dict | None = None, root: str | None = None, jobs: str | None = None) -> dict[tuple, str]:
@@ -291,7 +371,7 @@ def domain_reg_homes(project: str, snap: dict | None = None, root: str | None = 
 
 
 def domain_home(project: str, *, new: bool = False, root: str | None = None, jobs: str | None = None,
-                snap: dict | None = None, scope: dict | None = None) -> str:
+                snap: dict | None = None, scope: dict | None = None, joint: str | list[str] | None = None) -> str:
     """项目 project 的域在哪块共享盘（唯一实现，#671 B4）。一个项目的域登记只在一块盘上（总控 2026-12-05 定，#699 方向 A）：
     - 看板上已有它的域登记：就是登记所在的那块盘。看、调已有清单（queue ls/par/retry/rm/move/kill、worker rm、页面撤回与搬走）都走它，不看眼下的可用算力；
       新建（new：queue new、worker add、搬进域）也只落在这块盘上，可用算力里已没有这块盘上的主机时报错，先撤掉或搬走旧的；
@@ -299,6 +379,8 @@ def domain_home(project: str, *, new: bool = False, root: str | None = None, job
     登记分在几块盘上（只会是快照没跟上时两次新建撞在一起）不猜：报错说清楚；看已有清单时给了 jobs、这条清单只在其中一块盘上的取那块，好把多出来的撤掉或搬走。
     定不了时报 ConfigError（调用方按 409 报）。"""
     snap = snapshot() if snap is None else snap
+    if joint is not None:
+        return joint_eligibility(project, joint, snap=snap)["home"]
     have = domain_reg_homes(project, snap)
     fix = f"先撤掉（labmon worker rm {DOMAIN} <目录> <清单> --project {project}）或搬到别的主机，刚撤的等下一轮采集（约 1 分钟）"
     if len(have) > 1:
@@ -2678,6 +2760,11 @@ def _scan_pool_activity(pid: str, *, snap: dict | None = None,
             keys.add(key(q["root"], q["jobs"]))
             if q.get("project"):
                 projs.add(str(q["project"]))
+    # 只余这一池可认领时，删除或换盘沿用原有未完成清单的阻拦。
+    from .joint import last_consumer
+    for reg in last_consumer(pid):
+        keys.add(key(reg["root"], reg["jobs"]))
+        projs.add(reg["project"])
     return len(keys), projs
 
 

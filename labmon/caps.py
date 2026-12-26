@@ -18,6 +18,7 @@ from typing import Any, Callable, Mapping, TypedDict
 
 from . import config as CF, i18n, storage
 from .worker.amd import has_rocm
+from .worker.pure import JOINT_CAP as JOINT_CAP  # noqa: F401
 
 SOURCES = ("hosts", "member", "guest", "ephemeral")
 LINKS = ("ssh", "agent", "push")
@@ -1010,6 +1011,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "跨主机成组起跑（gang=）",
         "跨多台共享盘主机同步起跑与联动终止",
         _check_gang_cross_host,
+    ),
+    "joint_claim": FeatureSpec(
+        "联合清单授权",
+        "共有池成员可接收清单级授权，另需 worker 声明联合协议",
+        lambda c, rt: _check_pool_join(c, rt) if c.pool else (False, _cap_notice("unsup_joint_claim")),
     ),
     "pool_claim": FeatureSpec(
         "共享清单逐行认领",

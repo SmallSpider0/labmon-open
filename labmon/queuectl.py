@@ -262,6 +262,35 @@ def _target_dirs(who: U.Ident, pool_cfg: dict | None, hosts: list[dict], enforce
     return storage.ProjectDirs()
 
 
+def joint_fences(eligibility: dict, root: str, jobs: str, *, env_from: str | None = None) -> list[str]:
+    """只按项目主人的身份展开每个池的实际目录。保留全部前缀，供登记锁内逐一复核实盘。"""
+    nr, nj = check_queue_path(root, jobs)
+    who = eligibility["actor"]
+    fences: list[str] = []
+    for pool in eligibility["configs"]:
+        hosts = _directory_hosts(pool, None)
+        if not who:
+            if pool.get("user_root_prefix") or any(h.get("user_root_prefix") or storage.storage_domain_id(h) for h in hosts):
+                raise QueueError(403, "请先为项目指定目录所属账号")
+            continue
+        dirs = _target_dirs(who, pool, hosts, enforce=False, target=nr)
+        if dirs.prefix and dirs.prefix not in fences:
+            if any(not (WP.path_under(dirs.prefix, f) or WP.path_under(f, dirs.prefix)) for f in fences):
+                raise QueueError(403, "所选算力池没有共同可用的项目目录")
+            fences.append(dirs.prefix)
+        for path in (nr, WP.list_path(nr, nj), env_from):
+            if path and _foreign_root(who, path, hosts):
+                raise _DiskDirConflict(who)
+    for prefix in fences:
+        try:
+            storage.project_fence(storage.ProjectDirs(prefix, "联合清单"), nr, create=True)
+        except ValueError as exc:
+            raise QueueError(403, str(exc)) from exc
+        if env_from and not WP.path_under(env_from, prefix):
+            raise QueueError(403, "源 .env 超出联合清单目录范围")
+    return fences
+
+
 def user_root_prefix_for(who: U.Ident | None, *, pool_cfg: dict | None = None,
                          host_cfg: dict | None = None, hid: str | None = None, project: str | None = None,
                          enforce: bool = True, host_map: dict | None = None, home: str | None = None,
@@ -511,7 +540,7 @@ def _merge_reg_into_regs(regs: list, entry: dict) -> None:
 def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: str,
                home: str | None = None, standalone: bool = False, label: str | None = None,
                is_pool: bool = False, pool_id: str | None = None,
-               platform_pool: str | None = None, stop: str | None = None,
+               platform_pool: str | None = None, stop: str | None = None, joint: dict | None = None,
                now: float | None = None) -> None:
     """worker add / queue new 登记成功后立即同步写入内存快照、磁盘 snapshot.json 与短期保护窗口（#471、#560），
     确保紧随其后的 queue add / par / rm / ls / move / log 零延迟命中，且不被远端未刷新前的旧采集覆盖。"""
@@ -527,6 +556,8 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
         "sleeping": False,
         "added_t": int(t),
     }
+    if joint is not None:
+        q_entry["joint"] = WP.joint_meta(joint)
     if is_pool and pool_id:
         q_entry["shared"] = pool_id                 # 池里的清单只登记在共享队列（#671 PR4a），与采集到的共享登记同一个样子
     sd_key = str(ST.state_dir())
@@ -985,6 +1016,11 @@ def _host_matches(reg_host: str, reg_q: dict, want_host: str, pcfg: dict | None,
     return False
 
 
+def _ordinary_registration(reg: dict) -> None:
+    if "joint" in reg:
+        raise QueueError(409, "联合清单暂未开放操作")
+
+
 if TYPE_CHECKING:
     @overload
     def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
@@ -1048,6 +1084,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
             if not hit:
                 continue
             if qp == project:
+                _ordinary_registration(q)
                 matches.append((x_stale, {
                     "host": xh, "root": str(qr), "jobs": str(qj), "project": project,
                     "pool": _reg_pool_id(xh, q), "home": xhome, "standalone": bool(x.get("standalone")),
@@ -1105,6 +1142,13 @@ def _check_registered(who: U.Ident | None, chosen: dict, snap: dict | None, pcfg
     project = chosen["project"]
     nr, nj = check_queue_path(chosen["root"], chosen["jobs"])
     chosen["root"], chosen["jobs"] = nr, nj
+    if "joint" in chosen:
+        from . import joint
+        fences = joint.read_fences(chosen)
+        chosen["joint_fences"] = fences
+        if fences:
+            chosen.update(user_fence=max(fences, key=len), user_fence_child=True)
+        return
     if chosen.get("registered"):
         check_cross_project(nr, nj, project, snap, home=chosen["home"], host=chosen["host"], standalone=chosen.get("standalone", False))
     hid = WP.pool_host_id(chosen["pool"]) if chosen["pool"] else chosen["host"]
@@ -1116,7 +1160,7 @@ def _check_registered(who: U.Ident | None, chosen: dict, snap: dict | None, pcfg
 
 
 def _queue_path_spec(reg: dict) -> dict:
-    return {k: reg[k] for k in ("root", "jobs", "user_fence", "user_fence_child") if k in reg}
+    return {k: reg[k] for k in ("root", "jobs", "user_fence", "user_fence_child", "joint_fences") if k in reg}
 
 
 def _snap_running_names(snap: dict | None, root: str, jobs: str, *,
@@ -1451,6 +1495,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
             if prev_it is None or (prev_it[0] and not x_stale):
                 found_by_key[fk] = (x_stale, {
                     "host": xh, "root": nr_q, "jobs": nj_q,
+                    **({"joint": q["joint"]} if "joint" in q else {}),
                     "project": project, "pool": _reg_pool_id(xh, q), "home": xhome,
                     "standalone": bool(x.get("standalone")),
                 })
@@ -2401,6 +2446,7 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
             if WP.norm_path(str(qj)) != norm_j:
                 continue
             if qp == project:
+                _ordinary_registration(q)
                 if who is not None:
                     if who.role != "admin":
                         if not U.may_host(who, xh):
