@@ -443,7 +443,7 @@ function colabGrabStatusMeta(st, task = null) {
   return hit ? {label: t(hit.key), cls: hit.cls} : {label: String(st || t("colab.share_unknown_badge")), cls: "b-mute"};
 }
 
-/** 唯一判定单条抢卡任务是否需人工关注（排除在线 60s 内例行自动核对中）。 @param {any} task */
+/** 唯一判定单条抢卡任务是否需人工关注（排除在线 3 分钟内例行自动核对中）。 @param {any} task */
 function colabGrabTaskNeedsAttention(task) {
   const st = String(task?.status || "");
   if (st === "tripped" || st === "cleanup_failed") return true;
@@ -1950,14 +1950,55 @@ function colabManualKey(pid, s) {
 }
 
 /**
- * 唯一手工会话展示文案生成器（网页卡绝不把 "?" 当标题展示，且不暴露内部字段名）。
- * @param {{source: "cli" | "web", endpoint?: string, session_name?: string, name?: string, accel?: string, high_mem?: boolean, adoptable?: boolean, hasIdent?: boolean}} s
+ * 渲染池主可见的核对冲突卡型与短码对照标签（非池主视角严格返回空串，且不暴露内部字段名）。
+ * @param {string} accel
+ * @param {string} shortCode
+ * @param {boolean} isOwner
  */
-function colabManualDisplay(s) {
+function _colabManualMatchTagHtml(accel, shortCode, isOwner) {
+  if (!isOwner) return "";
+  const a = typeof accel === "string" ? accel.trim() : "";
+  const sc = typeof shortCode === "string" ? shortCode.trim() : "";
+  const lbl = [a, sc].filter(Boolean).join(" · ");
+  if (!lbl) return "";
+  const dataAttr = sc ? ` data-colab-short="${esc(sc)}"` : "";
+  const tipAttr = sc ? ` ${tip(t("colab.manual_short_tip"))}` : "";
+  return `<span class="badge b-mute tag-sm num colab-short-tag"${dataAttr}${tipAttr}>${esc(lbl)}</span>`;
+}
+
+/**
+ * 统一解析抢卡任务对应的核对卡型与短码（抽屉任务缺少顶层字段时按 task.id 回查 grab_progress.tasks）。
+ * @param {any} task
+ * @param {any[]} [gpTasks]
+ * @returns {{accel: string, shortCode: string}}
+ */
+function _colabGrabTaskMatchMeta(task, gpTasks = []) {
+  const ownA = typeof task?.manual_accel === "string" ? task.manual_accel.trim() : "";
+  const ownS = typeof task?.manual_endpoint_short === "string" ? task.manual_endpoint_short.trim() : "";
+  if (ownA || ownS) return {accel: ownA, shortCode: ownS};
+  if (task?.id && Array.isArray(gpTasks) && gpTasks.length) {
+    const hit = gpTasks.find(x => x && x.id === task.id);
+    if (hit) {
+      return {
+        accel: typeof hit.manual_accel === "string" ? hit.manual_accel.trim() : "",
+        shortCode: typeof hit.manual_endpoint_short === "string" ? hit.manual_endpoint_short.trim() : "",
+      };
+    }
+  }
+  return {accel: "", shortCode: ""};
+}
+
+/**
+ * 唯一手工会话展示文案生成器（网页卡绝不把 "?" 当标题展示，且不暴露内部字段名）。
+ * @param {{source: "cli" | "web", endpoint?: string, endpoint_short?: string, session_name?: string, name?: string, accel?: string, high_mem?: boolean, adoptable?: boolean, hasIdent?: boolean}} s
+ * @param {boolean} [showShort]
+ */
+function colabManualDisplay(s, showShort = true) {
   const isWeb = s.source === "web";
   const specTxt = [s.accel || "GPU", s.high_mem ? t("colab.rack_hm") : ""].filter(Boolean).join(" · ");
+  const shortCode = showShort && typeof s.endpoint_short === "string" ? s.endpoint_short.trim() : "";
   if (isWeb) {
-    const shortId = colabShortEndpoint(s.endpoint || "");
+    const shortId = shortCode || colabShortEndpoint(s.endpoint || "");
     const title = shortId ? t("colab.rack_web_title_id", {id: shortId}) : t("colab.rack_web_title");
     const tipTitle = s.endpoint ? t("colab.rack_web_title_id", {id: s.endpoint}) : title;
     const unavail = s.adoptable === false
@@ -1965,6 +2006,7 @@ function colabManualDisplay(s) {
       : "";
     return {
       isWeb: true,
+      shortId,
       title,
       tipTitle,
       specTxt,
@@ -1979,6 +2021,7 @@ function colabManualDisplay(s) {
     : "";
   return {
     isWeb: false,
+    shortId: shortCode,
     title,
     tipTitle: title,
     specTxt,
@@ -2138,25 +2181,31 @@ function _colabPruneManualStopState(pid, list, canOwnerAct) {
  * @param {string} pid
  * @param {{blocked?: boolean, title?: string}} sm
  * @param {boolean} [canOwnerAct]
+ * @param {boolean} [isOwner]
  */
-function colabManualRowsHtml(src, pid, sm, canOwnerAct = false) {
+function colabManualRowsHtml(src, pid, sm, canOwnerAct = false, isOwner = !!src?.is_owner) {
   const list = colabManualSessions(src);
   _colabPruneManualStopState(pid, list, canOwnerAct);
   if (!list.length) return "";
+  const showShort = isOwner || canOwnerAct;
   const rows = list.map(s => {
     const key = colabManualKey(pid, s);
-    const disp = colabManualDisplay(s);
+    const disp = colabManualDisplay(s, showShort);
     const asking = canOwnerAct && s.stoppable === true && !colabManualIsStopping(pid, s) && !COLAB_ADOPTING[key] && COLAB_MANUAL_STOP_ASK === key;
     const stopBtn = colabManualStopBtnHtml(pid, s, canOwnerAct);
     const adoptBtn = asking ? "" : colabManualAdoptBtnHtml(pid, s, sm, canOwnerAct);
     const actsHtml = adoptBtn + stopBtn;
     const badgeAttr = disp.badgeTip ? ` ${tip(disp.badgeTip)}` : "";
+    const sc = showShort ? s.endpoint_short : "";
+    const titleHasShort = disp.isWeb && !!sc && disp.shortId === sc;
+    const nmShortAttr = titleHasShort ? ` data-colab-short="${esc(sc)}"` : "";
+    const shortTagHtml = sc && !titleHasShort ? _colabManualMatchTagHtml("", sc, true) : "";
     const mismatchHtml = s.queue_match === false
       ? `<span class="badge b-warn tag-sm colab-manual-mismatch" data-colab-manual-mismatch="1">${esc(t("colab.manual_mismatch_badge", {targets: s.queue_targets_text || t("colab.gp_web_guide_target_fb")}))}</span>`
       : "";
     return `<div class="colab-manual-row" data-colab-manual-src="${esc(s.source)}">
       <div class="colab-manual-info">
-        <div class="colab-manual-hd"><span class="badge b-mute tag-sm"${badgeAttr}>${esc(disp.badge)}</span><b class="colab-manual-nm" title="${esc(disp.tipTitle)}">${esc(disp.title)}</b><span class="prc-sp num">${esc(disp.specTxt)}</span>${mismatchHtml}</div>
+        <div class="colab-manual-hd"><span class="badge b-mute tag-sm"${badgeAttr}>${esc(disp.badge)}</span><b class="colab-manual-nm"${nmShortAttr} title="${esc(disp.tipTitle)}">${esc(disp.title)}</b><span class="prc-sp num">${esc(disp.specTxt)}</span>${shortTagHtml}${mismatchHtml}</div>
         ${disp.unavail ? `<div class="sm mut colab-manual-desc">${esc(disp.unavail)}</div>` : ""}
       </div>
       ${actsHtml ? `<div class="colab-manual-act">${actsHtml}</div>` : ""}
@@ -2180,7 +2229,7 @@ function colabManualAdoptBanner(p, now = (D?.generated || Date.now() / 1000)) {
   }
   const sm = colabSupplyMeta(p, now);
   const adoptableN = list.filter(s => s.adoptable).length;
-  const rowsHtml = colabManualRowsHtml(p, p.pool_id, sm, canOwnerAct);
+  const rowsHtml = colabManualRowsHtml(p, p.pool_id, sm, canOwnerAct, !!p.is_owner);
   const subCnt = adoptableN < list.length
     ? `<span class="sm mut num">${esc(t("colab.rack_sum_adopt", {n: adoptableN}))}</span>`
     : "";
@@ -5386,12 +5435,15 @@ function colabGrabProgressSec(p, now) {
       : "";
     const actsHtml = colabGrabActionBtns(p.pool_id, task, actCtx, "card");
     const titleItem = task.project && task.job_name ? `${task.project} / ${task.job_name}` : (task.job_name || task.id);
+    const matchMeta = _colabGrabTaskMatchMeta(task);
+    const matchTagHtml = _colabManualMatchTagHtml(matchMeta.accel, matchMeta.shortCode, isOwner);
     return `<div class="colab-grab-task" data-cgrab-tid="${esc(task.id)}">
       <div class="colab-grab-task-main">
         <div class="colab-grab-task-top">
           <b>${esc(titleItem)}</b>
           <span class="badge ${stMeta.cls} tag-sm">${esc(stMeta.label)}</span>
           ${reasonTag}
+          ${matchTagHtml}
           <span class="sm mut num">${esc(tTargets)}</span>
           <span class="sm mut num">· ${esc(tryTxt)}</span>
           ${retryTxt ? `<span class="sm mut num">· ${esc(retryTxt)}</span>` : ""}
@@ -7880,12 +7932,17 @@ function colabGrabDrawer(pid) {
     busy: st.busy,
     now,
   };
+  const gpTasks = Array.isArray(d?.grab_progress?.tasks)
+    ? d.grab_progress.tasks
+    : (Array.isArray(pSnap?.grab_progress?.tasks) ? pSnap.grab_progress.tasks : []);
   const rows = tasks.length ? tasks.map(task => {
     const stMeta = colabGrabStatusMeta(task.status, task);
     const reasonMeta = colabGrabReasonMeta(task.last_reason);
     const reasonTag = reasonMeta && task.last_reason === "session_cap"
       ? `<span class="badge ${reasonMeta.cls} tag-sm">${esc(reasonMeta.label)}</span>`
       : "";
+    const matchMeta = _colabGrabTaskMatchMeta(task, gpTasks);
+    const matchTagHtml = _colabManualMatchTagHtml(matchMeta.accel, matchMeta.shortCode, isOwner);
     const att = colabGrabTaskNeedsAttention(task);
     const acts = colabGrabActionBtns(pid, task, actCtx, "drawer");
     const noteTxt = colabFriendlyErr(task.last_err || task.last_note || task.reason || (reasonMeta ? reasonMeta.note : ""), "");
@@ -7897,7 +7954,7 @@ function colabGrabDrawer(pid) {
       task.next_retry_at && Number(task.next_retry_at) > now ? t("colab.gp_next_retry", {ts: tsHM(Number(task.next_retry_at))}) : "",
     ].filter(Boolean).join(" · ");
     return `<div class="grab-card${att ? " grab-att" : ""}">
-      <div class="chd wrap"><b>${esc(task.job_name || task.accel || task.id)}</b><span class="badge ${stMeta.cls}">${esc(stMeta.label)}</span>${reasonTag}<span class="sp"></span>${acts}</div>
+      <div class="chd wrap"><b>${esc(task.job_name || task.accel || task.id)}</b><span class="badge ${stMeta.cls}">${esc(stMeta.label)}</span>${reasonTag}${matchTagHtml}<span class="sp"></span>${acts}</div>
       <div class="sm mut num" style="margin-top:3px">${esc(metaBits)}</div>
       ${noteTxt ? `<div class="sm mut" style="margin-top:4px">${esc(noteTxt)}</div>` : ""}
     </div>`;

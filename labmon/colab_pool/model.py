@@ -771,7 +771,8 @@ SINGLE_SHAPE_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items
 _ACCEL_CANON: dict[str, str] = {x.lower(): x for x in VALID_COLAB_ACCELS}
 MANAGED_SESSION_PREFIX = "labmon-pool-"
 GRAB_SUBMIT_TIMEOUT_S = 180.0
-GRAB_RECONCILE_ATTENTION_GRACE_S = 60
+GRAB_RECONCILE_ATTENTION_GRACE_S = 180
+CREATE_CONFLICTS = ("identity_conflict", "anonymous_endpoint")
 GRAB_LAUNCH_GRACE_S = 240.0
 GRAB_412_COOL_S = 30
 GRAB_503_COOL_S = 30
@@ -1040,7 +1041,7 @@ def is_quiet_reconciling_task(
         not lease_frozen
         and bool(provider_online)
         and task.get("status") == "needs_reconcile"
-        and task.get("last_reason") not in ("identity_conflict", "anonymous_endpoint")
+        and task.get("last_reason") not in CREATE_CONFLICTS
         and not grab_reconcile_overdue(task, now=now)
     )
 
@@ -1632,6 +1633,41 @@ def unnamed_session_count(sessions: Sequence[Mapping[str, Any]], cards=None) -> 
                and session_key(s, cards or {}) == "?")
 
 
+def anonymous_baseline(status, cards):
+    """只记录派单前完整、在线的采样。缺少基线时不排除任何端点。"""
+    sessions = status.get("sessions")
+    if (status.get("online") and status.get("reconciled") and status.get("sessions_ok")
+            and status.get("sessions_complete") and status.get("has_sample_identity")
+            and not status.get("sessions_ambiguous") and isinstance(sessions, list)
+            and session_index(sessions, cards) is not None):
+        return sorted({s["endpoint"] for s in sessions if session_key(s, cards) == "?"})
+    return None
+
+
+def conflicting_anonymous_sessions(sessions, cards, *, target_accel=None, baseline_endpoints=None):
+    """仅判断本次申请是否可能开出了未命名实例，不用于确权、容量或停卡。"""
+    target = _ACCEL_CANON.get(str(target_accel or "").strip().lower())
+    baseline = set(baseline_endpoints or ())
+    for item in sessions:
+        ep = item.get("endpoint")
+        if not valid_endpoint(ep) or ep in baseline or session_key(item, cards) != "?":
+            continue
+        status = str(item.get("status") or "").strip().upper()
+        if status and status not in ("ACTIVE", "RUNNING", "CONNECTED", "CONNECTING", "STARTING", "PENDING"):
+            continue
+        accel = _ACCEL_CANON.get(str(item.get("accel") or "").strip().lower())
+        if target and target != "CPU" and accel and accel != target:
+            continue
+        yield ep, accel
+
+
+def manual_endpoint_short(endpoint):
+    """长端点显示末八位，短端点用网页实例索引摘要，避免完整回显。"""
+    if valid_endpoint(endpoint):
+        return endpoint[-8:] if len(endpoint) > 8 else web_session_key(endpoint)[4:12]
+    return None
+
+
 def session_changes_blocked(status, grab, pid):
     """未认领端点不能当作空余容量，也不允许自动释放或替换实例。"""
     return bool(status.get("sessions_ambiguous") or any(
@@ -1759,10 +1795,12 @@ def manual_sessions(pid, grab, pstat, *, conn=None, targets=None, owner=False):
                    and not manual_stop_conflict(grab, name, "") and not manual_stop_conflict(grab, name, item["endpoint"])
                    and not (web and web_adoption_blocked(item, grab, pstat)))
         items.append(dict(name=name, session_name="" if web else name, source="web" if web else "cli",
-                          endpoint=item.get("endpoint") or "", adoptable=bool(allowed),
+                          adoptable=bool(allowed),
                           accel=item.get("accel") or "CPU", high_mem=bool(item.get("high_mem")),
                           status=item.get("status") or "ACTIVE", host_id=item.get("host_id"), instance_id=item.get("instance_id")))
         if owner:
+            items[-1]["endpoint"] = item.get("endpoint") or ""
+            items[-1]["endpoint_short"] = manual_endpoint_short(item.get("endpoint"))
             items[-1]["stoppable"] = manual_stoppable(item, grab, pstat)
             items[-1]["stop_pending"] = bool(stopping)
     if items:

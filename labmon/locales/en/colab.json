@@ -446,6 +446,7 @@
   "manual_stop_confirm_go": "Confirm stop",
   "manual_stopping_btn": "Stopping…",
   "manual_stopping_tip": "Stopping this runtime; cannot adopt",
+  "manual_short_tip": "Short runtime code for matching check alerts",
   "act_manual_stop": "Stop manual runtime",
   "msg_manual_stopping": "Stopping {name}…",
   "kill_accepted": "Stop requested",

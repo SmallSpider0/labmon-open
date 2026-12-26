@@ -3497,6 +3497,7 @@ body.more-open { overflow: hidden; }
 .colab-manual-info { flex: 1 1 160px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .colab-manual-hd { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
 .colab-manual-nm { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.colab-short-tag { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
 .colab-manual-desc { overflow-wrap: anywhere; }
 .colab-manual-act { flex: none; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-left: auto; }
 .colab-manual-stop-confirm { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }

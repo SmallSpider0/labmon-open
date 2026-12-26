@@ -652,6 +652,7 @@ export interface ColabManualSessionItem {
   readonly name?: string;
   readonly session_name?: string;
   readonly endpoint?: string;
+  readonly endpoint_short?: string | null;
   readonly adoptable?: boolean;
   readonly accel?: string;
   readonly high_mem?: boolean;
@@ -746,6 +747,28 @@ export interface ColabPoolMemberStat {
   queued: number;
 }
 
+export interface ColabGrabProgressTask {
+  readonly id?: string;
+  readonly status?: string;
+  readonly job_name?: string | null;
+  readonly project?: string | null;
+  readonly targets?: readonly Readonly<{accel?: string; high_mem?: boolean; tier?: string | null}>[];
+  readonly matched_target?: Readonly<{accel?: string; high_mem?: boolean; tier?: string | null}> | null;
+  readonly try_count?: number;
+  readonly err_count?: number;
+  readonly next_retry_at?: number | null;
+  readonly expires_at?: number | null;
+  readonly last_reason?: string | null;
+  readonly last_err?: string | null;
+  readonly last_note?: string | null;
+  readonly manual_accel?: string | null;
+  readonly manual_endpoint_short?: string | null;
+  readonly updated_at?: number | null;
+  readonly submit_sent?: boolean;
+  readonly reconciling_quiet?: boolean;
+  readonly [key: string]: unknown;
+}
+
 export interface ColabPoolItem {
   pool_id: string;
   owner: string;
@@ -820,7 +843,7 @@ export interface ColabPoolItem {
   manual_online?: readonly Readonly<{host_id?: string; metrics?: ColabLiveMetrics | null; [key: string]: unknown}>[];
   grab_summary?: Readonly<Record<string, number>>;
   grab_attention?: Readonly<Record<string, unknown>> | null;
-  grab_progress?: Readonly<Record<string, unknown> & { web_guide?: ColabWebGuide | null }> | null;
+  grab_progress?: Readonly<Record<string, unknown> & { tasks?: readonly ColabGrabProgressTask[]; web_guide?: ColabWebGuide | null }> | null;
   waiting?: readonly ColabWaitingItem[];
   waiting_total?: number;
   member_stats?: readonly ColabPoolMemberStat[];

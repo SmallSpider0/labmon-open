@@ -30,6 +30,7 @@ from .model import (
     _is_sample_before_provider_baseline, _mapping_or_empty, _mark_session_stopped_in_tx, _mem_watermark, _new_host_id_for_session,
     _norm_provider_baseline, _persisted_provider_watermark, _queue_cancel_in_tx, _queue_cleanup_in_tx,
     _record_processed_op, _record_session_cap, _same_sample_stream, _update_mem_watermark, colab_tier_key,
+    conflicting_anonymous_sessions, manual_endpoint_short,
     session_key, session_index, unnamed_session_count, valid_endpoint, is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
 )
 from .guard import delivery_deadline, supply_blocked, result_release_decision, enter_result_rescue
@@ -814,6 +815,7 @@ def _clear_create_conflict(task, att):
     if "manual_endpoint" in att:
         task["last_reason"] = None
         del att["manual_endpoint"]
+        att.pop("manual_accel", None)
 
 
 def _restore_waiting(conn, pid, task, grab, att, ts) -> bool:
@@ -850,14 +852,23 @@ def _restore_waiting(conn, pid, task, grab, att, ts) -> bool:
     return tier_cooled
 
 
-def _manual_create_conflict(task, reason, ts, endpoint=None):
+def _manual_create_conflict(task, reason, ts, endpoint=None, accel=None):
     """保留占槽与预算，只在冲突变化时改写任务，供池主按端点核对。"""
     att = task["attempt"]
-    why = "同名会话缺少本次开卡凭证" if reason == "identity_conflict" else "匿名端点归属不明"
-    note = f"{why}，需池主人工核对。请核实实例归属，处理后重新核对列表"
-    changed = (task.get("last_reason"), att.get("manual_endpoint"), task.get("last_note")) != (reason, endpoint, note)
+    if reason == "identity_conflict":
+        note = "同名实例缺少本次申请凭证，无法自动认领。请池主核实归属后点「重新核对」"
+    else:
+        target = _ACCEL_CANON.get(str(att.get("accel") or "").strip().lower())
+        short = manual_endpoint_short(endpoint)
+        label = " · ".join(x for x in (accel, short) if x)
+        detail = f"（{label}）" if label else ""
+        action = "（收编或停掉）" if short else ""
+        note = (f"申请 {target or '实例'} 期间新出现未命名的网页实例{detail}，无法确认是本次申请的还是池主手动开的。"
+                f"请池主确认归属{action}后点「重新核对」")
+    changed = (task.get("last_reason"), att.get("manual_endpoint"), att.get("manual_accel"), task.get("last_note")) != (
+        reason, endpoint, accel, note)
     if changed:
-        att.update(manual_endpoint=endpoint, stage="needs_reconcile")
+        att.update(manual_endpoint=endpoint, manual_accel=accel, stage="needs_reconcile")
         att.setdefault("reconcile_at", ts)
         task.update(status="needs_reconcile", last_note=note, last_err=None, last_reason=reason,
                     updated_at=ts, rev=task["rev"] + 1)
@@ -933,7 +944,9 @@ def _reconcile_task_with_sessions_in_tx(
         ep = found.get("endpoint")
         if (found.get("origin_op_id") != cur_att_op or not valid_endpoint(ep)
                 or any(c.get("endpoint") == ep for c in grab["warm_cards"].values()) or sname in grab["warm_cards"]):
-            return _manual_create_conflict(task, "identity_conflict", ts, ep if not found.get("origin_op_id") else None)
+            return _manual_create_conflict(
+                task, "identity_conflict", ts, endpoint=ep if valid_endpoint(ep) and not found.get("origin_op_id") else None,
+                accel=_ACCEL_CANON.get(str(found.get("accel") or "").strip().lower()))
         acc = _ACCEL_CANON.get(str(found.get("accel") or "CPU").strip().lower(), str(found.get("accel") or "CPU"))
         hm = bool(found.get("high_mem"))
         cur_base = _norm_provider_baseline({"boot_id": boot_id, "sample_seq": sample_seq, "observed_at": observed_at})
@@ -989,8 +1002,10 @@ def _reconcile_task_with_sessions_in_tx(
         # 已投递但缺失供给侧基线：拒绝普通心跳解冻，等待精准 reconcile_op_id 现采回执或供给侧建立新基线
         return {"action": "kept_reconcile", "task_id": task["id"], "found": False, "reason": "stale_snapshot_before_submit_or_delivery"}
 
-    if unnamed_session_count(sessions, grab["warm_cards"]):
-        return _manual_create_conflict(task, "anonymous_endpoint", ts)
+    for endpoint, accel in conflicting_anonymous_sessions(
+        sessions, grab["warm_cards"], target_accel=att.get("accel"), baseline_endpoints=att.get("baseline_endpoints"),
+    ):
+        return _manual_create_conflict(task, "anonymous_endpoint", ts, endpoint=endpoint, accel=accel)
 
     # 完整可信快照确认不存在且非在途：先作废未领取的旧 new 指令，再安全重置回 waiting 并清理旧尝试取消标志
     if cur_att_op:

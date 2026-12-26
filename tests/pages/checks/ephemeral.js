@@ -1744,7 +1744,7 @@ module.exports = function register(ctx) {
       "pre_open=false 且 lots 为空时 colabExpireFor 必须返回 null");
     const S0Exp = JSON.parse(JSON.stringify(snap));
     S0Exp.colab_pools = [{
-      ...snap.colab_pools[1], pool_id: "colab:alice", owner: "alice", balance: 0, rate: 0, active: 0,
+      ...snap.colab_pools[1], pool_id: "colab:alice", owner: "alice", is_owner: true, balance: 0, rate: 0, active: 0,
       pre_open: false, lots: [], next_lot: null, expire_at: "2020-01-01", effective_expire_at: null, grab_attention: null,
     }];
     const C0Exp = mkCtx(ovSrc, S0Exp, {hash: "#/colab", filename: "overview.js", me: meA});
@@ -6938,5 +6938,102 @@ module.exports = function register(ctx) {
       await run(C, 'colabPoolAct("manual-stop-go", {cpid:"colab:boss", msrc:"web", ep:"m-s-web-11223344"})');
       ok(reqs.length === 0, `${c.label} 直接调用 colabPoolAct 也不得发出收编或停卡请求`);
     }
+  });
+
+  t("overview", "#1813 侧栏 Colab 红点仅计池主与待接受邀请，核对提示与手工卡按短码对照且非池主不泄露", () => {
+    const now = 1770000000;
+    const ownerMe = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"]};
+    const sharedBadPool = {
+      pool_id: "colab:peer", owner: "peer", label: "Peer Pool", members: ["peer", "alice"], shared: true, is_owner: false,
+      max_concurrent: 2, effective_cap: 2, gpu_order: ["T4"], high_mem: false,
+      provider_online: false, provider_status: "offline", provider_frozen: true, lease_frozen: false,
+      supply_alert: "offline", managed_unconfirmed: 2,
+      balance: 3, rate: 5, active: 1, updated: now - 10, sync_stale: false,
+      pre_open: true, expire_at: now + 86400, effective_expire_at: now + 86400, lots: [{left: 3, exp: now + 86400}],
+      grab_attention: {tripped: true, needs_reconcile: true, frozen: false, paused: false, paused_only: false, count: 2, title: "有 Colab 实例需确认", msg: "有实例需要池主确认归属"},
+      grab_progress: {
+        active: true, lease_frozen: false, has_reconcile_block: true, has_reconcile_attention: true,
+        targets: [{accel: "T4", high_mem: false}], next_check_at: null, rate_limit_until: null, tier_cool: {}, ineligible_tiers: {},
+        tasks: [{
+          id: "cg-peer", status: "needs_reconcile", job_name: "j_peer", project: "proj-a",
+          targets: [{accel: "T4", high_mem: false}], try_count: 1, err_count: 0,
+          reconciling_quiet: false, last_reason: "anonymous_endpoint",
+          last_note: "有实例需要池主确认归属，确认后才能继续申请",
+          manual_accel: "T4", manual_endpoint_short: "deadbeef",
+        }],
+      },
+      manual_sessions: [{
+        source: "web", name: "?", session_name: "", adoptable: false, accel: "T4", high_mem: false, status: "ACTIVE",
+        queue_match: true, queue_targets_text: "", endpoint_short: "deadbeef",
+      }],
+    };
+    const sharedPeer2 = {
+      ...structuredClone(sharedBadPool),
+      pool_id: "colab:peer2", owner: "peer2", label: "Peer Pool 2", members: ["peer2", "alice"],
+    };
+    // 1. 仅他人共享池存在抢卡待核对/供给离线/低余额/即将到期：侧栏红点必须为 0；带 2 个待接受邀请时仅计 2
+    const CMem = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [sharedBadPool, sharedPeer2], colab_invitation_count: 0}, {hash: "#/colab/shared/colab%3Apeer", filename: "overview.js", me: ownerMe});
+    ok(run(CMem, "colabNavAlerts()") === 0, "他人共享池存在 grab_attention/供给故障/低余额/到期时不得计入侧栏红点");
+    ok(run(CMem, "D.colab_invitation_count = 2; colabNavAlerts()") === 2, "待接受邀请仍应照常计入侧栏红点");
+    // 进共享池页后切换栏圆点与池内只读状态条仍照常展示，且非池主不泄露短码对照标签
+    const hMem = page(CMem, "#/colab/shared/colab%3Apeer");
+    clean(hMem, "#1813 共享池非池主视图");
+    has(hMem, "ent-sw-dot-bad", "共享池切换栏异常圆点应照常展示");
+    has(hMem, "colab-grab-panel", "共享池内部抢卡状态区应照常展示");
+    has(hMem, "有实例需要池主确认归属");
+    ok(!hMem.includes("data-colab-short") && !hMem.includes("deadbeef"), "非池主视图不得渲染核对短码或实例短码");
+    // 2. 池主本人管理池：grab_attention + 供给故障 + 低余额 + 到期 + 邀请均照常计入红点
+    const ownPool = {
+      pool_id: "colab:alice", owner: "alice", label: "Alice Pool", members: ["alice", "peer"], shared: true, is_owner: true,
+      max_concurrent: 2, effective_cap: 2, gpu_order: ["A100"], high_mem: false,
+      provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
+      provider_info: {online: true, reconciled: true, configured: true, last_seen: now - 5},
+      balance: 5, rate: 1, active: 1, updated: now - 10, sync_stale: false,
+      pre_open: true, expire_at: now + 86400, effective_expire_at: now + 86400, lots: [{left: 5, exp: now + 86400}],
+      warm_cards: [], manual_online: [], waiting: [], waiting_total: 0,
+      grab_attention: {tripped: false, needs_reconcile: true, frozen: false, paused: false, paused_only: false, count: 1, title: "有 Colab 实例需确认", msg: "申请 A100 期间新出现未命名的网页实例（T4 · a1b2c3d4）"},
+      grab_progress: {
+        active: true, lease_frozen: false, has_reconcile_block: true, has_reconcile_attention: true,
+        targets: [{accel: "A100", high_mem: false}], next_check_at: null, rate_limit_until: null, tier_cool: {}, ineligible_tiers: {},
+        tasks: [{
+          id: "cg-own", status: "needs_reconcile", job_name: "j_own", project: "proj-a",
+          targets: [{accel: "A100", high_mem: false}], try_count: 1, err_count: 0,
+          reconciling_quiet: false, last_reason: "anonymous_endpoint",
+          last_note: "申请 A100 期间新出现未命名的网页实例（T4 · a1b2c3d4），无法确认是本次申请的还是池主手动开的。请池主确认归属（收编或停掉）后点「重新核对」",
+          manual_accel: "T4", manual_endpoint_short: "a1b2c3d4",
+        }],
+      },
+      manual_sessions: [
+        {
+          source: "web", name: "?", session_name: "", endpoint: "m-s-kkb-usw4a0-a1b2c3d4", endpoint_short: "a1b2c3d4",
+          adoptable: true, accel: "T4", high_mem: false, status: "ACTIVE", queue_match: false, queue_targets_text: "A100", stoppable: true,
+        },
+        {
+          source: "cli", name: "manual-cli-l4", session_name: "manual-cli-l4", endpoint: "ep-cli-long-99887766", endpoint_short: "99887766",
+          adoptable: true, accel: "L4", high_mem: false, status: "ACTIVE", queue_match: true, queue_targets_text: "", stoppable: true,
+        },
+      ],
+    };
+    const COwn = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [ownPool, sharedBadPool], colab_invitation_count: 1}, {hash: "#/colab/mine/colab%3Aalice", filename: "overview.js", me: ownerMe});
+    // 邀请 1 + 抢卡 1 + 低余额 1 + 到期 1 = 4（sharedBadPool 计 0）
+    ok(run(COwn, "colabNavAlerts()") === 4, `池主告警+邀请应计 4（共享池计 0），实际 ${run(COwn, "colabNavAlerts()")}`);
+    const hOwn = page(COwn, "#/colab/mine/colab%3Aalice");
+    clean(hOwn, "#1813 池主核对与短码对照");
+    has(hOwn, 'data-colab-short="a1b2c3d4"', "池主视图应在待核对任务与网页实例展示相同短码");
+    has(hOwn, "T4 · a1b2c3d4");
+    has(hOwn, "网页实例 · a1b2c3d4");
+    has(hOwn, 'data-colab-short="99887766"', "池主视图应在 CLI 手工卡展示短码标签");
+    ok(!hOwn.includes("endpoint") && !hOwn.includes("attach_by"), "页面不得暴露 endpoint/attach_by 内部术语");
+    // 抢卡抽屉同样可通过 grab_progress.tasks 回查短码对照标签
+    run(COwn, 'CGRAB = {pid: "colab:alice", loading: false, busy: false, err: null, note: null, cfg: null, data: {pool_id: "colab:alice", is_owner: true, targets: [{accel: "A100", high_mem: false}], provider: {online: true, reconciled: true}, grab_progress: D.colab_pools[0].grab_progress, grab: {lease_frozen: false, tasks: [{id: "cg-own", status: "needs_reconcile", job_name: "j_own", reconciling_quiet: false, try_count: 1, err_count: 0, last_note: "请确认归属后点「重新核对」"}]}}}');
+    const drwOwn = run(COwn, 'colabGrabDrawer("colab:alice")');
+    has(drwOwn, 'data-colab-short="a1b2c3d4"', "池主抢卡抽屉应展示核对冲突短码标签");
+    has(drwOwn, "T4 · a1b2c3d4");
+    // 英文模式零裸中文
+    const CE = mkCtx(ovSrc, {generated: now, hosts: [], projects: [], colab_pools: [{...ownPool, label: "Alice Pool", grab_progress: {...ownPool.grab_progress, tasks: [{...ownPool.grab_progress.tasks[0], last_note: "Check runtime ownership"}]}}], colab_invitation_count: 0}, {hash: "#/colab/mine/colab%3Aalice", filename: "overview.js", me: {...ownerMe, lang: "en", resolved_lang: "en"}});
+    const hOwnEn = page(CE, "#/colab/mine/colab%3Aalice");
+    has(hOwnEn, 'data-colab-short="a1b2c3d4"');
+    has(hOwnEn, "Web runtime · a1b2c3d4");
+    has(hOwnEn, 'data-colab-short="99887766"');
   });
 };
