@@ -2180,6 +2180,154 @@ module.exports = function register(ctx) {
   registerRecoverPolicy(ctx);
   registerGuiSimplificationA(ctx);
 
+  t("fleet", "#1749 PR-2 AMD ROCm 主机展示、缺值/缺 CLI/旧卡表与异构池卡型筛选（展示层隔离、重置、切池与权限清理）", () => {
+    const fs = require("fs"), path = require("path");
+    const css = fs.readFileSync(path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    has(css, ".pool-gf-bar {", "缺异构池筛选条样式");
+    has(css, ".pool-gpu-seg { flex-wrap: wrap; max-width: 100%; }", "筛选分段胶囊在窄屏应允许换行防溢出");
+
+    const base = JSON.parse(JSON.stringify(OV));
+    const mkHost = (id, label, gpus, extra = {}) => ({
+      ...JSON.parse(JSON.stringify(base.hosts[0])),
+      id, label, pool_id: extra.pool_id ?? "het", worker_up: true, error: null, busy: [], series: [],
+      status: {
+        ...JSON.parse(JSON.stringify(base.hosts[0].status)),
+        host: id, running: [], external: [], waiting: [], gpu_procs: [],
+        ...(extra.gpu_procs_ok !== undefined ? {gpu_procs_ok: extra.gpu_procs_ok} : {gpu_procs_ok: true}),
+        info: {
+          os: "linux", nproc: 32, cpu_used: 2, cpu_quota: 32, mem: {used: 16, limit: 128},
+          gpus,
+          ...(extra.info || {}),
+        },
+        room: {ram: 100, cpu: 28, gpus: Object.fromEntries(gpus.map(g => [g.uuid, g.free ?? 0]))},
+      },
+      ...(extra.host || {}),
+    });
+
+    const hNv = mkHost("nv-1", "NV-A100", [
+      {i: 0, uuid: "nv-g0", name: "NVIDIA A100-SXM4-80GB", total: 81920, used: 10240, free: 71680, util: 50},
+      {i: 1, uuid: "nv-g1", name: "NVIDIA A100-SXM4-40GB", total: 40960, used: 0, free: 40960, util: 0},
+    ]);
+    const hAmd = mkHost("amd-1", "AMD-MI300X", [
+      {i: 0, uuid: "amd-g0", name: "AMD Instinct MI300X", backend: "rocm", total: 196608, used: 8192, free: 188416, util: null},
+      {i: 1, uuid: "amd-g1", name: "AMD Instinct MI300A", backend: "rocm", total: 131072, used: 0, free: 131072, util: null},
+    ], {info: {gpu_backend: "rocm"}});
+    const hMissingCli = mkHost("amd-miss", "AMD-缺CLI", [], {
+      info: {gpu_backend: "rocm", gpu_error: "cli_missing", gpus_stale: true},
+      gpu_procs_ok: false, pool_id: null,
+    });
+    const hStale = mkHost("amd-stale", "AMD-旧卡表", [
+      {i: 0, uuid: "st-g0", name: "AMD Instinct MI250X", backend: "rocm", total: 131072, used: 4096, free: 126976, util: null},
+    ], {info: {gpu_backend: "rocm", gpus_stale: true, gpu_error: "timeout"}, gpu_procs_ok: false, pool_id: null});
+    const hSame = mkHost("nv-2", "NV-同构", [
+      {i: 0, uuid: "nv2-g0", name: "NVIDIA A100-SXM4-80GB", total: 81920, used: 0, free: 81920, util: 0},
+    ], {pool_id: "homo"});
+
+    const snap = {
+      ...base,
+      hosts: [hNv, hAmd, hMissingCli, hStale, hSame],
+      pool: {
+        pools: [
+          {
+            id: "het", host_id: "pool:het", label: "异构混池", exclusive: true, online: 2, total: 2, gpus: 4, free_gpus: 4,
+            running: 0, queued: 0, members: ["alice"], shares: [{user: "alice", name: "Alice", weight: 1, pct: 100}],
+            hosts: [
+              {id: "nv-1", label: "NV-A100", online: true, gpus: 2, free_gpus: 2, running: 0, queued: 0},
+              {id: "amd-1", label: "AMD-MI300X", online: true, gpus: 2, free_gpus: 2, running: 0, queued: 0},
+            ],
+            gpu_models: [
+              {name: "NVIDIA A100-SXM4-80GB", total_mb: 81920, count: 1},
+              {name: "NVIDIA A100-SXM4-40GB", total_mb: 40960, count: 1},
+              {name: "AMD Instinct MI300X", total_mb: 196608, count: 1},
+              {name: "AMD Instinct MI300A", total_mb: 131072, count: 1},
+            ],
+          },
+          {
+            id: "homo", host_id: "pool:homo", label: "同构池", exclusive: true, online: 1, total: 1, gpus: 1, free_gpus: 1,
+            running: 0, queued: 0, members: ["alice"], shares: [{user: "alice", name: "Alice", weight: 1, pct: 100}],
+            hosts: [{id: "nv-2", label: "NV-同构", online: true, gpus: 1, free_gpus: 1, running: 0, queued: 0}],
+          },
+        ],
+      },
+    };
+    const A = accCtx(snap, ADMIN_ME, "#/pool/public/het");
+
+    // 1. AMD 主机卡、紧凑行、resCard 与 hostNowSec 展示
+    const amdCard = run(A, 'hostCard(D.hosts.find(x => x.id === "amd-1"), {mode: "wall"})');
+    const amdCompact = run(A, 'hostCompactRow(D.hosts.find(x => x.id === "amd-1"))');
+    const amdRes = run(A, 'resCard(D.hosts.find(x => x.id === "amd-1"))');
+    const amdNow = run(A, 'hostNowSec(D.hosts.find(x => x.id === "amd-1")).h');
+    has(amdCard, ">ROCm<"); has(amdCompact, ">ROCm<");
+    has(amdRes, "利用率暂不可用"); ok(!amdRes.includes("width:0%"), "util=null 不应画假 0% 进度条");
+    has(amdNow, "利用率暂不可用"); has(amdNow, "ROCm");
+    ok(!amdCard.includes("0%") && !amdNow.includes("<b>0%</b>"), "缺利用率不得显示假 0%");
+
+    const missCard = run(A, 'hostCard(D.hosts.find(x => x.id === "amd-miss"), {mode: "wall"})');
+    const missCompact = run(A, 'hostCompactRow(D.hosts.find(x => x.id === "amd-miss"))');
+    const missRes = run(A, 'resCard(D.hosts.find(x => x.id === "amd-miss"))');
+    for (const frag of [missCard, missCompact, missRes]) {
+      ok(!frag.includes("无 GPU（仅 CPU）"), "首轮缺 CLI 的 AMD 机不得显示为纯 CPU");
+      has(frag, "ROCm");
+    }
+    has(missCard, "未找到 amd-smi");
+
+    const staleCard = run(A, 'hostCard(D.hosts.find(x => x.id === "amd-stale"), {mode: "wall"})');
+    has(staleCard, "上次采样"); has(staleCard, "超时");
+
+    // 2. 异构池（4 卡型：区分 40G/80G 与 MI300A/MI300X）筛选、高亮、重置、保持总计不变
+    run(A, 'poolRacksSetOpen("het", true)');
+    const pFull = page(A, "#/pool/public/het");
+    has(pFull, 'class="seg pool-gpu-seg"');
+    ok(!/<select\b/i.test(pFull), "异构池筛选禁用原生 <select>");
+    has(pFull, "A100 80G"); has(pFull, "A100 40G"); has(pFull, "MI300X 192G · ROCm"); has(pFull, "MI300A 128G · ROCm");
+    has(pFull, "在线 2/2 台 · 共 4 卡 · 空 4 卡");
+
+    run(A, 'poolSetGpuFilter("het", "rocm|AMD Instinct MI300X|192")');
+    const pFilt = el(A, "view").innerHTML;
+    has(pFilt, "AMD-MI300X"); ok(!pFilt.includes("NV-A100"), "筛选 MI300X 后不应显示仅含 NVIDIA 的主机");
+    has(pFilt, "显示 1/2 台"); has(pFilt, "匹配 1/2"); has(pFilt, "pslot free match"); has(pFilt, "pslot free dim");
+    has(pFilt, "在线 2/2 台 · 共 4 卡 · 空 4 卡", "筛选后池级总计须保持原范围");
+    has(pFilt, "重置筛选");
+
+    // 重置筛选恢复全量主机
+    run(A, 'poolSetGpuFilter("het", "")');
+    const pReset = el(A, "view").innerHTML;
+    has(pReset, "NV-A100"); has(pReset, "AMD-MI300X");
+
+    // 切池到同构池自动清理筛选且隐藏筛选条
+    run(A, 'poolSetGpuFilter("het", "rocm|AMD Instinct MI300X|192")');
+    const pHomo = page(A, "#/pool/public/homo");
+    ok(!pHomo.includes("pool-gf-bar"), "单卡型同构池不得渲染卡型筛选条");
+    ok(run(A, 'Object.keys(POOL_GPU_FILTERS).length === 0'), "切池后应清理旧池筛选状态");
+
+    // 3. ≥9 卡型复用 filterMenu 且带搜索框（无原生 <select>）
+    const manySnap = JSON.parse(JSON.stringify(snap));
+    const manyGpus = Array.from({length: 9}, (_, i) => ({
+      i, uuid: `m-${i}`, name: i < 5 ? `AMD Instinct MI30${i}X` : `NVIDIA RTX 409${i}`,
+      backend: i < 5 ? "rocm" : undefined, total: 24576 + i * 8192, used: 0, free: 24576 + i * 8192, util: null,
+    }));
+    manySnap.hosts = [mkHost("many-1", "ManyGPU", manyGpus, {pool_id: "many"})];
+    manySnap.pool = {pools: [{
+      id: "many", host_id: "pool:many", label: "多型号池", exclusive: true, online: 1, total: 1, gpus: 9, free_gpus: 9,
+      running: 0, queued: 0, hosts: [{id: "many-1", label: "ManyGPU", online: true, gpus: 9, free_gpus: 9, running: 0, queued: 0}],
+    }]};
+    const M = accCtx(manySnap, ADMIN_ME, "#/pool/public/many");
+    run(M, 'poolRacksSetOpen("many", true); popToggle("menu:fm:poolgf:many", "", {route: location.hash}); render(false)');
+    const pMany = el(M, "view").innerHTML;
+    ok(!/<select\b/i.test(pMany), "≥6 卡型筛选必须复用 filterMenu，禁用原生 <select>");
+    has(pMany, 'data-fmenu="poolgf:many"'); has(pMany, 'data-fmq="poolgf:many"', ">8 卡型时 filterMenu 应带搜索框");
+
+    // 4. 权限变化清理与纯池成员/个人共享访客隔离
+    run(A, 'poolRacksSetOpen("het", true)');
+    page(A, "#/pool/public/het");
+    run(A, 'poolSetGpuFilter("het", "rocm|AMD Instinct MI300X|192")');
+    run(A, 'ME = {...ME, admin: false, pools: ["pool:het"], pool_member: true}; delete D.pool.pools[0].members; delete D.pool.pools[0].shares;');
+    const pUsr = page(A, "#/pool/public/het");
+    ok(run(A, 'Object.keys(POOL_GPU_FILTERS).every(k => k.startsWith("user:"))'), "角色变化后应隔离并清理旧视角筛选");
+    ok(!pUsr.includes("Alice"), "纯池成员视图不得泄露管理员名册 Alice");
+    has(pUsr, "pool-gpu-seg", "纯池成员应可使用展示层卡型筛选");
+  });
+
   ta("overview", "#455 算力池多用户调度权重可视化 GUI（抽屉实时调权、池卡片只读/管理份额条与调度卡加权）", async () => {
     const OPTS = {
       pools: [{id: "shared", host_id: "pool", label: "共有算力池", hosts: ["srv-a"], members: ["amy", "bob"],

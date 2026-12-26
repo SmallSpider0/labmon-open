@@ -4276,9 +4276,59 @@ function gpuShortName(name) {
     .replace(/^GeForce\s+/i, "")
     .replace(/^Tesla\s+/i, "")
     .replace(/^RTX\s+(A\d{4}\b)/i, "$1")
+    .replace(/^AMD\s+Instinct\s+/i, "")
+    .replace(/^AMD\s+Radeon(?:\(TM\)|™)?\s+(?=RX\b)/i, "")
+    .replace(/^AMD\s+(?=Radeon\b)/i, "")
     .replace(/\s+\d+GB\b.*$/i, "")
     .replace(/-(SXM\d*|PCIE|PCIe)(-\d+GB)?$/i, "")
     .trim();
+}
+// 卡型紧凑标签（含显存档位与可选 ROCm/MPS 后端标识，供算力池汇总与筛选共用唯一实现）
+function gpuModelShortGb(name, totalMb = 0, backend = "") {
+  const short = gpuShortName(name) || "GPU";
+  const mb = finiteNum(totalMb);
+  const gb = mb != null && mb > 0 ? Math.round(mb / 1024) : 0;
+  const hasGb = /\b\d+\s*G(?:B|iB)?\b/i.test(short);
+  const base = gb > 0 && !hasGb ? `${short} ${gb}G` : short;
+  return backend === "rocm" ? `${base} · ROCm` : backend === "mps" ? `${base} · MPS` : base;
+}
+const GPU_ERROR_CODES = new Set([
+  "cli_missing", "timeout", "invalid", "process_unavailable",
+  "identity_unverified", "mixed_backend", "borrow_unsupported",
+]);
+function gpuErrorText(code, backend = "") {
+  if (!code) return "";
+  const k = String(code).trim();
+  if (k === "cli_missing") {
+    const b = String(backend || "").trim();
+    if (b === "rocm") return t("common.gpu_err_cli_missing_rocm");
+    if (b === "cuda") return t("common.gpu_err_cli_missing_cuda");
+    return t("common.gpu_err_cli_missing");
+  }
+  return GPU_ERROR_CODES.has(k) ? t("common.gpu_err_" + k) : t("common.gpu_err_unknown");
+}
+// 主机 GPU 后端与采样异常唯一归一（消费 PR-1 status.info.gpu_backend / gpu_error / gpus_stale / gpu_procs_ok）
+function hostGpuDiag(h) {
+  const st = h?.status;
+  const info = st?.info;
+  if (!info || typeof info !== "object") {
+    return {backend: "", stale: false, error: "", errorText: "", procsUnavail: false, hasIssue: false, badge: "", tip: ""};
+  }
+  const gs = Array.isArray(info.gpus) ? info.gpus : [];
+  const backend = info.gpu_backend === "rocm" || gs.some(g => g?.backend === "rocm") ? "rocm"
+    : info.gpu_backend === "cuda" || gs.some(g => g?.backend === "cuda") ? "cuda"
+    : gs.length && gs.every(g => g?.backend === "mps") ? "mps" : "";
+  const stale = !!info.gpus_stale;
+  const error = typeof info.gpu_error === "string" ? info.gpu_error.trim() : "";
+  const procsUnavail = st?.gpu_procs_ok === false;
+  const errorText = error ? gpuErrorText(error, backend)
+    : procsUnavail ? gpuErrorText("process_unavailable", backend) : "";
+  const parts = [];
+  if (errorText) parts.push(errorText);
+  if (stale) parts.push(t("common.gpu_stale_tip"));
+  else if (procsUnavail && !error) parts.push(t("common.gpu_procs_unavail_tip"));
+  const badge = stale ? t("common.gpu_stale_badge") : (errorText || procsUnavail) ? t("common.gcell_sample_fail") : "";
+  return {backend, stale, error, errorText, procsUnavail, hasIssue: !!(stale || error || procsUnavail), badge, tip: parts.join("\n")};
 }
 // 同构/异构卡型归并汇总（同构如 A100 ×4 / H100 ×8，异构如 2×A100 + 2×L40）；输入支持 GPU 对象数组或卡名字符串数组
 function gpuModelSummary(gpus, {singleCount = false, fallback = ""} = {}) {
@@ -4552,11 +4602,12 @@ function hostGpuCards(h, opts = {}) {
     const primaryHold = cardHolds[0] || null;
     const u = g.backend === "mps" ? {big: "MPS", v: null, span: "", sub: "", tip: "Apple Silicon (MPS)"} : utilText(busyObj, g.util);
     const vPct = g.total > 0 && g.used != null ? Math.round(100 * g.used / g.total) : 0;
-    const headLine = `GPU ${idx}${g.name ? " · " + g.name : ""}`;
+    const headLine = `GPU ${idx}${g.name ? " · " + g.name : ""}${g.backend === "rocm" ? " · ROCm" : ""}`;
     const listSep = langResolved() === "en" ? ", " : "、";
     const statLine = g.backend === "mps"
       ? t("common.gcell_uma_tip", {used: _fmtGib1(g.used), tot: _fmtGib1(g.total), pct: vPct})
-      : t("common.gcell_vram_tip", {used: _fmtGib1(g.used), tot: _fmtGib1(g.total), pct: vPct, u: u.big, sp: u.span ? (langResolved() === "en" ? ` (${u.span})` : `（${u.span}）`) : ""});
+      : t("common.gcell_vram_tip", {used: _fmtGib1(g.used), tot: _fmtGib1(g.total), pct: g.total > 0 && g.used != null ? vPct : "—", u: u.big, sp: u.span ? (langResolved() === "en" ? ` (${u.span})` : `（${u.span}）`) : ""});
+    const diag = hostGpuDiag(h);
     const holdNote = primaryHold ? holdSummaryText(primaryHold) : "";
 
     let state = "free", label = t("common.gcell_free"), bg = "var(--ok)", pid = null, pids = [], person = "";
@@ -4668,11 +4719,11 @@ function hostGpuCards(h, opts = {}) {
       label = t("common.gcell_drain_lbl");
       bg = "var(--warn)";
       detailLines = [holdNote + (hasKa ? t("common.gcell_ka_on") : "")];
-    } else if (st.info.gpus_stale) {
+    } else if (diag.hasIssue) {
       state = "ext";
-      label = t("common.gcell_sample_fail");
+      label = diag.stale ? t("common.gpu_stale_badge") : t("common.gcell_sample_fail");
       bg = "var(--muted)";
-      detailLines = [t("common.gcell_sample_fail_tip")];
+      detailLines = [diag.tip || t("common.gcell_sample_fail_tip")];
     } else if (hasKa) {
       state = "ka";
       label = t("common.keepalive");
@@ -4692,7 +4743,7 @@ function hostGpuCards(h, opts = {}) {
       hasKa, kaStuck: kaStuckCard, unacct, unacctKind: uInfo.kind, unacctInfo: uInfo, ownerPaused, hold: primaryHold, holds: cardHolds, holdText: holdNote,
       used: g.used || 0, total: g.total || 0, vPct,
       util: u.big, utilV: u.v, utilObj: u,
-      tip: [headLine, ...detailLines, statLine].filter(Boolean).join("\n"),
+      tip: [headLine, ...detailLines, ...(diag.stale && !detailLines.includes(diag.tip) && state !== "ext" ? [t("common.gpu_stale_tip")] : []), statLine].filter(Boolean).join("\n"),
     };
   });
 
