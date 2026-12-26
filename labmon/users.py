@@ -2004,23 +2004,41 @@ def _nrm(root: str) -> str:
     return norm_path(root)
 
 
-def reg_projects(snap: dict, root: str, jobs: str, host: str | None = None) -> set:
-    """全局快照的 regs 里这条清单（ROOT、JOBS，按 same_list 认）登记在哪些项目名下；host 给了只看那一台（不然换个写法就绕过 need_list）。"""
-    return {q.get("project") for x in snap.get("regs") or [] if host is None or x.get("host") == host
-            for q in x.get("queues") or [] if same_list(q, root, jobs)}
+def reg_projects(snap: dict, root: str, jobs: str, host: str | None = None, *, home: str | None = None) -> set:
+    """按主机查具体登记，或按共享域查同一文件。缺少域信息的旧登记仍参与冲突检查。"""
+    shared = CP.norm_shared_home_path(home)
+    projects = set()
+    for reg in snap.get("regs") or []:
+        if host is not None and reg.get("host") != host:
+            continue
+        if shared and (reg.get("standalone") or CP.norm_shared_home_path(reg.get("home")) not in (None, shared)):
+            continue
+        projects.update(q.get("project") for q in reg.get("queues") or [] if same_list(q, root, jobs))
+    return projects
 
 
-def need_list(who: Ident, root: str, jobs: str, pid: str, snap: dict | None = None, *,
-              host: str | None = None) -> None:
-    """worker add、搬登记（普通用户）：同一条清单已登记在别的项目名下时拒绝（worker add 会把别处的登记搬过来、改成这个项目）。"""
+def need_list(who: Ident, root: str, jobs: str, pid: str, snap: dict | None = None, *, host: str) -> None:
+    """登记与搬移前按目标文件系统检查清单归属，冲突信息不暴露另一项目名。"""
+    from . import ephemeral as EP, pool as PO
+
     if is_win_relative(jobs):
         raise Denied(400, "清单文件 JOBS 不能依赖当前盘符或盘内当前目录")
     if not is_abs_path(root):
         raise Denied(400, "清单目录 ROOT 要用绝对路径")
-    # 独立主机的同名路径不共享文件。冲突信息不暴露另一项目名。
-    cfg = next((h for h in all_hosts() if h["id"] == host), None) if host else None
-    local = bool(cfg and CP.host_caps(cfg).home[0] != "shared")
-    other = reg_projects(snapshot() if snap is None else snap, root, jobs, host if local else None) - {pid}
+    snap = snapshot() if snap is None else snap
+    local = False
+    if host == DOMAIN:
+        try:
+            home = PO.domain_home(pid, new=True, root=root, jobs=jobs, snap=snap)
+        except ConfigError as e:
+            raise Denied(409, str(e)) from e
+    elif is_entry(host):
+        home = (resolve_pool(host, who=who) or {}).get("worker_home")
+    else:
+        cfg = next((h for h in all_hosts() if h["id"] == host), None) or EP.active_agent_host(host)
+        local = bool(cfg and CP.host_caps(cfg).home[0] != "shared")
+        home = cfg.get("worker_home") if cfg and not local else None
+    other = reg_projects(snap, root, jobs, host if local else None, home=home) - {pid}
     if other:
         raise Denied(403, f"{_nrm(root)}/{_nrm(jobs)} 已登记在别的项目名下：换一条清单，或找管理员")
 

@@ -3072,6 +3072,7 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
     clean_jobs = _strip_legacy_queued(rec.get("jobs"))
     probe = {
         "t": rec["last_seen"],
+        "project": rec.get("project"),
         "ephemeral": True,
         **({"colab_pool": str(rec["colab_pool"])} if rec.get("colab_pool") else {}),
         "online": online,

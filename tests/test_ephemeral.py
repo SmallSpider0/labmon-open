@@ -150,6 +150,24 @@ class EphemeralUnitTest(MediumTest):
         _reg_project("proj-a", "boss", "项目 A")
         _reg_project("proj-b", "bob", "项目 B")
 
+    def test_push_project_visibility(self):
+        from labmon import colabpool as CLP
+
+        PJ.set_compute("proj-b", [], "bob")
+        EP.push(_sample_payload(host_id="push-b", project="proj-b"), who="bob", who_role="user")
+        snap = C.collect(PJ.load_cfg("proj-b"))
+        bob = U.Ident("bob", "user", frozenset({"read", "project"}), "token", "k")
+        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "token", "k")
+        own = CLP.filter_project_snapshot_for_viewer(snap, bob)
+        self.assertEqual([h["id"] for h in own["hosts"]], ["push-b"])
+        self.assertEqual([ln["host"] for ln in own["lanes"]], ["push-b"])
+        self.assertEqual([j["id"] for j in own["jobs"]], ["colab_s1"])
+        other = CLP.filter_project_snapshot_for_viewer(snap, amy)
+        for key in ("hosts", "lanes", "jobs"):
+            self.assertEqual(other[key], [], key)
+        for marker in ("push-b", "colab_s1"):
+            self.assertFalse([key for key, value in other.items() if marker in json.dumps(value)])
+
     def test_public_registration_rejects_old_cli_and_accepts_generic_agent(self):
         from labmon import agent, colab_launch as CL, labmon_agent as LA, serve
 

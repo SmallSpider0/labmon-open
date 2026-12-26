@@ -2614,7 +2614,7 @@ class Handler(BaseHTTPRequestHandler):
                 pid, root, jobs, host = (it[k] for k in ("project", "root", "jobs", "host"))
                 U.need_project(who, pid)
                 U.need_host(who, host, write=True)
-                U.need_list(who, root, jobs, pid, snap)
+                U.need_list(who, root, jobs, pid, snap, host=to_h)
                 U.need_reg(who, host, root, jobs, pid, snap)
         else:
             pid_r, hid_r = _str_field(body, "project"), _str_field(body, "host")

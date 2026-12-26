@@ -1612,6 +1612,25 @@ class QueueOpsAndServerTest(LargeTest):
                 QCTL.kill_job(amy, "pa", "h1", "j2", snap=snap)
             self.assertEqual(cm.exception.code, 409)
 
+    def test_worker_add_shared_home_scope(self):
+        # h2 和 h3 同盘，h1 在另一块盘。只有 h3 登记了这条清单。
+        second = self.base / "other" / "labmon"
+        self.hosts_path.write_text(self.hosts_path.read_text().replace(
+            f'worker_home = "{self.work_home}"', f'worker_home = "{second}"', 1))
+        self.snap["regs"] = [{"host": "h3", "home": str(self.work_home), "queues": [
+            {"root": str(self.pa_root), "jobs": "q2.txt", "project": "pb"},
+        ]}]
+        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+        body = {"project": "pa", "host": "h2", "args": [str(self.pa_root), "q2.txt"]}
+        with mock.patch.object(SV.W, "run_out", return_value=(0, "ok")) as run:
+            code, _, raw = fixtures.memory_request("/api/worker/add", self.amy_tok, body=body)
+            self.assertEqual(code, 403, raw)
+            self.assertNotIn("pb", json.loads(raw)["error"])
+            run.assert_not_called()
+            code, _, raw = fixtures.memory_request("/api/worker/add", self.amy_tok, body=dict(body, host="h1"))
+            self.assertEqual(code, 200, raw)
+            run.assert_called_once()
+
     def test_http_routes_permissions_and_body_limit(self):
         """端到端 HTTP 路由：未登录 401、跨人/跨项目/跨主机 403、超体 413、正常 200。"""
         srv = SV.Server(("127.0.0.1", 0), [])

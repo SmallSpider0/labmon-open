@@ -94,25 +94,8 @@ def check_cross_project(root: str, jobs: str, project: str, snap: dict | None = 
     - 共享盘主机（给了 home）：仅比对同一 worker_home（跳过独立主机与其他共享盘域）。"""
     nr, nj = check_queue_path(root, jobs)
     snap = snapshot() if snap is None else snap
-    wh_norm = home.rstrip("/") if isinstance(home, str) and home else None
-    others: list[str] = []
-    for x in (snap or {}).get("regs") or []:
-        xh = str(x.get("host") or "")
-        x_sa = bool(x.get("standalone"))
-        if standalone:
-            if host and xh != str(host):
-                continue
-        elif wh_norm:
-            if x_sa:
-                continue
-            xhome = x.get("home")
-            if isinstance(xhome, str) and xhome and xhome.rstrip("/") != wh_norm:
-                continue
-        for q in x.get("queues") or []:
-            if WP.same_list(q, nr, nj):
-                qp = q.get("project")
-                if qp and qp != project and qp not in others:
-                    others.append(str(qp))
+    projects = U.reg_projects(snap or {}, nr, nj, host if standalone else None, home=None if standalone else home)
+    others = sorted(str(p) for p in projects if p and p != project)
     if others:
         raise QueueError(409, f"清单 {nr}/{nj} 已登记在项目 {'、'.join(others)} 名下，禁止跨项目共用同一清单")
 

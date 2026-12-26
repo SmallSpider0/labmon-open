@@ -1250,6 +1250,7 @@ def _push_host_sample(h: dict, hcaps: HostCaps, p: dict | None, err: str | None,
     cp_id = h.get("colab_pool") or (p.get("colab_pool") if p else None)
     hd = {"id": h["id"], "label": h["label"], "ephemeral": True,
           **({"colab_pool": str(cp_id)} if cp_id else {}),
+          "project": p.get("project") if p else None,
           "ok": online,
           "released": released, "releasing": bool(p and p.get("releasing")), "release_reason": release_reason,
           "grace_until": grace_until,
