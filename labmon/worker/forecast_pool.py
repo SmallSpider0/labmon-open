@@ -14,7 +14,7 @@ from .forecast_base import (
     _priv_lanes, _refresh_parallel, _sticky_release,
 )
 from .forecast_rate import (
-    _cr_wire, _fluid_agg_add, _fluid_agg_flush, _fluid_attach_ps, _fluid_cacc_rows, _fluid_dep_targets,
+    _cr_wire, _fluid_agg_add, _fluid_agg_flush, _fluid_attach_ps, _fluid_dep_targets,
     _fluid_job_ok, _fluid_probe_host_domains, _fluid_spec_id, _make_pk_durk, _ps_apply_t1, _ps_cr_of, _ps_dur_info,
     _ps_factor, _ps_init_job, _ps_init_live, _ps_job_meta, _ps_k_of, _ps_launch_hook, _ps_needs_clock, _ps_recalc,
 )
@@ -255,13 +255,18 @@ class _PoolLedger:
             else:
                 self.active_peer.append(part)
 
-    def advance(self, pt, t):
+    def add_sim(self, job, project, cards, start, end):
+        # PS 调速时通过任务引用原地修正结束时间。
+        job["_asim"] = [project, cards, start, end]
+        self.active_sim.append(job["_asim"])
+
+    def advance(self, pt, t, contended):
         for rows in (self.active_sim, self.active_peer):
             keep = []
             for row in rows:
                 p, n, a, b = row[:4]
                 end = min(t, b) if b is not None else t
-                if self.prev_contended and self.sim_cacc is not None and end > max(pt, a):
+                if contended and self.sim_cacc is not None and end > max(pt, a):
                     self.sim_cacc.add(p, n, max(pt, a), end, t)
                 if b is not None and b <= t:
                     self.sim_uacc.add(p, n, a, b, t)
@@ -820,79 +825,91 @@ class _BacklogRunner:
         self.init_done = True
         return cands
 
-    def _tick_advance(self, t, push):
+    def _advance_lanes(self, t):
         if self.first_tick:
             self.first_tick = False
-        else:
-            pt = self.prev_t
-            ff = self.fluid_from
-            self.fluid_from = None
-            pt_ev = pt if ff is None else ff
-            for book in self.books.values():
-                book.advance(pt, t)
-            if t > pt_ev:
-                for s in self.st:
-                    s["run"] = [x for x in s["run"] if x[2] is None or x[2] >= t]
-                for h_id, V in self.H.items():
-                    done_v = [y for y in V.jobs if _rel_t1(y) is not None and _rel_t1(y) <= t]
+            return None
+        # 跳步已结账到 prev_t，主机事件仍从跳步起点算。
+        pt_ev = self.prev_t if self.fluid_from is None else self.fluid_from
+        self.fluid_from = None
+        for book in self.books.values():
+            book.advance(self.prev_t, t, book.prev_contended)
+        if t > pt_ev:
+            for s in self.st:
+                s["run"] = [x for x in s["run"] if x[2] is None or x[2] >= t]
+        return pt_ev
+
+    @staticmethod
+    def _release_host(V, pt_ev, t):
+        done_v = [y for y in V.jobs if _rel_t1(y) is not None and _rel_t1(y) <= t]
+        V.jobs = [y for y in V.jobs if _rel_t1(y) is None or _rel_t1(y) > t]
+        dirty = {u for y in done_v if not y.get("hold") for u in (y.get("gpus") or ())}
+        ch_j, vr_j = _S.apply_reclaims(V.jobs, t)
+        own_act = [y for y in V.own if (y["t0"] is None or y["t0"] <= t) and (_rel_t1(y) is None or _rel_t1(y) > t)]
+        ch_o, vr_o = _S.apply_reclaims(own_act, t)
+        dirty |= vr_j | vr_o
+        for y in V.own:
+            rt1, t0_y = _rel_t1(y), y.get("t0")
+            if rt1 == t and y.get("lane"):
+                done_v.append(y)
+            ended = rt1 is not None and pt_ev < rt1 <= t
+            started = t0_y is not None and pt_ev < t0_y <= t and (rt1 is None or rt1 > t)
+            if not y.get("hold") and (ended or started):
+                dirty.update(y.get("gpus") or ())
+        act_all = own_act + V.jobs
+        if done_v and (V.S["par_hi"] or V.own):
+            _refresh_parallel(V.S, act_all + done_v, t)
+        return own_act, act_all, dirty, ch_j or ch_o
+
+    def _init_own_ps(self, h_id, V, own_act, act_all, pt_ev, t, push):
+        for y in own_act:
+            t0_y, rt1 = y.get("t0"), _rel_t1(y)
+            if t0_y is None or not (pt_ev < t0_y <= t) or y.get("_ps") or y.get("hold") or y.get("vrel") or not y.get("gpus") or rt1 is None:
+                continue
+            if y.get("durk") is None and not y.get("_ps_k") and y.get("util") is None:
+                continue
+            f_own = _ps_factor(y, own_act, V.model, self.ps_cache)
+            d0 = float(y["_ps_d0"]) if (_fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0) else (rt1 - t0_y) / max(1.0, f_own)
+            f_now = _ps_factor(y, act_all, V.model, self.ps_cache)
+            _ps_init_job(y, t0_y, d0, f_now)
+            if t > t0_y:
+                y["_ps"][0], y["_ps"][1] = float(t), max(0.0, 1.0 - (t - t0_y) / (d0 * f_now))
+            new_t1 = float(t0_y) + d0 * f_now
+            if abs(new_t1 - rt1) > 1e-6:
+                self.prev_t = t
+                new_vt = None
+                if y.get("_vtail_s") and y.get("reclaim"):
+                    ev = next((ev for ev in y["reclaim"] if ev[1] == "vram"), None)
+                    if ev is not None:
+                        ev[0] = new_vt = max(float(t) + 1e-3, new_t1 - y["_vtail_s"])
+                self._make_ps_updater(h_id, V, push)(y, new_t1, new_vt)
+
+    def _advance_hosts(self, pt_ev, t, push):
+        for h_id, V in self.H.items() if pt_ev is not None and t > pt_ev else ():
+            own_act, act_all, dirty, own_ch = self._release_host(V, pt_ev, t)
+            self._init_own_ps(h_id, V, own_act, act_all, pt_ev, t, push)
+            if own_ch:
+                V.ver += 1
+                for rk in [rk for rk in self.rmemo if rk[0] == h_id]:
+                    del self.rmemo[rk]
+            while dirty:
+                _check_budget()
+                self.prev_t = t
+                d_now, dirty = dirty, set()
+                _ps_recalc(V.active_at(t) + V.jobs, t, d_now, model=V.model, cache=self.ps_cache, on_update=self._make_ps_updater(h_id, V, push))
+                done_e = [y for y in V.jobs if _rel_t1(y) is not None and _rel_t1(y) <= t]
+                if done_e:
+                    _refresh_parallel(V.S, V.jobs, t)
                     V.jobs = [y for y in V.jobs if _rel_t1(y) is None or _rel_t1(y) > t]
-                    dirty = {u for y in done_v if not y.get("hold") for u in (y.get("gpus") or ())}
-                    ch_j, vr_j = _S.apply_reclaims(V.jobs, t)
-                    own_act = [y for y in V.own if (y["t0"] is None or y["t0"] <= t) and (_rel_t1(y) is None or _rel_t1(y) > t)]
-                    ch_o, vr_o = _S.apply_reclaims(own_act, t)
-                    dirty |= vr_j | vr_o
-                    own_ch = ch_j or ch_o
-                    for y in V.own:
-                        rt1, t0_y = _rel_t1(y), y.get("t0")
-                        if rt1 == t and y.get("lane"):
-                            done_v.append(y)
-                        if not y.get("hold") and ((rt1 is not None and pt_ev < rt1 <= t) or (t0_y is not None and pt_ev < t0_y <= t and (rt1 is None or rt1 > t))):
-                            dirty.update(y.get("gpus") or ())
-                    act_all = own_act + V.jobs
-                    if done_v and (V.S["par_hi"] or V.own):
-                        _refresh_parallel(V.S, act_all + done_v, t)
-                    for y in own_act:
-                        t0_y, rt1 = y.get("t0"), _rel_t1(y)
-                        if t0_y is None or not (pt_ev < t0_y <= t) or y.get("_ps") or y.get("hold") or y.get("vrel") or not y.get("gpus") or rt1 is None:
-                            continue
-                        if y.get("durk") is None and not y.get("_ps_k") and y.get("util") is None:
-                            continue
-                        f_own = _ps_factor(y, own_act, V.model, self.ps_cache)
-                        d0 = float(y["_ps_d0"]) if (_fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0) else (rt1 - t0_y) / max(1.0, f_own)
-                        f_now = _ps_factor(y, act_all, V.model, self.ps_cache)
-                        _ps_init_job(y, t0_y, d0, f_now)
-                        if t > t0_y:
-                            y["_ps"][0], y["_ps"][1] = float(t), max(0.0, 1.0 - (t - t0_y) / (d0 * f_now))
-                        new_t1 = float(t0_y) + d0 * f_now
-                        if abs(new_t1 - rt1) > 1e-6:
-                            self.prev_t = t
-                            new_vt = None
-                            if y.get("_vtail_s") and y.get("reclaim"):
-                                for ev in y["reclaim"]:
-                                    if ev[1] == "vram":
-                                        ev[0] = new_vt = max(float(t) + 1e-3, new_t1 - y["_vtail_s"])
-                                        break
-                            self._make_ps_updater(h_id, V, push)(y, new_t1, new_vt)
-                    if own_ch:
-                        V.ver += 1
-                        for rk in [rk for rk in self.rmemo if rk[0] == h_id]:
-                            del self.rmemo[rk]
-                    while dirty:
-                        _check_budget()
-                        self.prev_t = t
-                        d_now, dirty = dirty, set()
-                        _ps_recalc(V.active_at(t) + V.jobs, t, d_now, model=V.model, cache=self.ps_cache, on_update=self._make_ps_updater(h_id, V, push))
-                        done_e = [y for y in V.jobs if _rel_t1(y) is not None and _rel_t1(y) <= t]
-                        if done_e:
-                            _refresh_parallel(V.S, V.jobs, t)
-                            V.jobs = [y for y in V.jobs if _rel_t1(y) is None or _rel_t1(y) > t]
-                            dirty |= {u for y in done_e if not y.get("hold") for u in (y.get("gpus") or ())}
-                        for y in own_act:
-                            rt1 = _rel_t1(y)
-                            if rt1 is not None and rt1 <= t and not y.get("hold"):
-                                dirty.update(y.get("gpus") or ())
-                        own_act = [y for y in own_act if _rel_t1(y) is None or _rel_t1(y) > t]
+                    dirty |= {u for y in done_e if not y.get("hold") for u in (y.get("gpus") or ())}
+                for y in own_act:
+                    rt1 = _rel_t1(y)
+                    if rt1 is not None and rt1 <= t and not y.get("hold"):
+                        dirty.update(y.get("gpus") or ())
+                own_act = [y for y in own_act if _rel_t1(y) is None or _rel_t1(y) > t]
+        if pt_ev is not None:
             self.prev_t = t
+        # 所有主机完成调速后再恢复容量，首轮也要处理。
         for h_id, V in self.H.items():
             changed = V.ext_t is not None and t >= V.ext_t and V.apply_ext_reg(t)
             if V.renew_resume and t >= V.renew_resume:
@@ -904,6 +921,10 @@ class _BacklogRunner:
             if changed:
                 for rk in [rk for rk in self.rmemo if rk[0] == h_id]:
                     del self.rmemo[rk]
+
+    def _tick_advance(self, t, push):
+        pt_ev = self._advance_lanes(t)
+        self._advance_hosts(pt_ev, t, push)
 
     def _commit_launch(self, t, push, best, x, got, u, cu, cur_contended):
         s, i, r = best["s"], best["i"], best["r"]
@@ -950,8 +971,7 @@ class _BacklogRunner:
         s["run"].append(rref)
         s["left"].remove(i)
         if cards_on > 0 and L["project"] and (t1 is None or t1 > t):
-            yj["_asim"] = [L["project"], cards_on, t, t1]
-            self.by_host[h_id].active_sim.append(yj["_asim"])
+            self.by_host[h_id].add_sim(yj, L["project"], cards_on, t, t1)
         if not r["hold"] and cs:
             _ps_launch_hook(yj, r, cs, V.active_at(t) + V.jobs, t, t1, V.model, self.ps_cache, self._make_ps_updater(h_id, V, push))
         self.launched_n += 1
@@ -1459,25 +1479,7 @@ class _BacklogRunner:
         return t_mile, fl_lanes, fl_par_map, host_t0, host_doms, dom_slots, dom_meta, dom_cut_s, ret_by_lane
 
     def _fluid_commit_bl(self, t, t_jump, fl_cont, fl_info, st_by_k, host_doms, per_dom_res, tot_emitted, push):
-        if self.local.sim_cacc is not None and fl_cont:
-            _fluid_cacc_rows(self.local.sim_cacc, self.local.active_sim, t, t_jump)
-            _fluid_cacc_rows(self.local.sim_cacc, self.local.active_peer, t, t_jump)
-        keep_sim = []
-        for row in self.local.active_sim:
-            p, n, a, b = row
-            if b is not None and b <= t_jump:
-                self.local.sim_uacc.add(p, n, a, b, t_jump)
-            else:
-                keep_sim.append(row)
-        self.local.active_sim[:] = keep_sim
-        keep_peer = []
-        for row in self.local.active_peer:
-            p, n, a, b = row[:4]
-            if b is not None and b <= t_jump:
-                self.local.sim_uacc.add(p, n, a, b, t_jump)
-            else:
-                keep_peer.append(row)
-        self.local.active_peer[:] = keep_peer
+        self.local.advance(t, t_jump, fl_cont)
         for s_all in self.st:
             s_all["run"] = [x for x in s_all["run"] if x[2] is None or x[2] > t_jump]
         for V in self.H.values():
@@ -1544,8 +1546,7 @@ class _BacklogRunner:
                 yj["_run_ref"] = rref
                 s_l["run"].append(rref)
                 if L_l["project"] and c_on > 0:
-                    yj["_asim"] = [L_l["project"], c_on, t0_j, t1_j]
-                    self.local.active_sim.append(yj["_asim"])
+                    self.local.add_sim(yj, L_l["project"], c_on, t0_j, t1_j)
                     if self.local.sim_cacc is not None and fl_cont and t_jump > max(t, t0_j):
                         self.local.sim_cacc.add(L_l["project"], c_on, max(t, t0_j), t_jump, t_jump)
                 if self.reasons is not None and t0_j > s_l["since"]:
