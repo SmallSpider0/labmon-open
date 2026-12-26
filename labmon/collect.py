@@ -4546,6 +4546,7 @@ def host_expiring_lease_alert(hid: str, label: str, lease_end_ts: float, t: floa
 def host_cut_alert(q: dict, where: str, unfinished: int, waiting: str, hd: dict, h_cfg: dict) -> dict | None:
     """车道队首被截止挡住不会再放行时的统一 host_cut 告警（唯一实现，#690 U8 / #715）：
     - 借来主机：borrow.late 非空（约定归还是最早截止）发 host_cut:<车道>:<主机>[:<借用起点>]，复用 borrow.late_do / late_say；
+    - 按时计费临时机：提醒核对回排与释放，避免持续计费。
     - 外租短租主机（caps.platform_ops == 'remind' 且 caps.deadline，非借来）：发 host_cut:<车道>:<主机>[:<到期时刻>]；
     - SCM 预备续租截止（续租后主机还会回来）：返回 None。"""
     head = f"{where} 还有 {unfinished} 个任务不会在这台放行：{waiting}"
@@ -4555,6 +4556,9 @@ def host_cut_alert(q: dict, where: str, unfinished: int, waiting: str, hd: dict,
         ep = f"{q['host']}:{round(bw['since'])}" if bw.get("since") else q["host"]
         return alert(f"host_cut:{q['id']}:{ep}", "both", f"{head}；{bw.get('late_do')}", i18n.Notice(f"{head}；{bw.get('late_say')}", "notify.cut", params))
     hcaps = host_caps(h_cfg)
+    if not bw and hcaps.source == "ephemeral" and hcaps.billing == "hourly":
+        msg = f"{head}；临时机租期不足，等待期间仍按时计费，请核对任务是否已重排、空闲实例是否已释放"
+        return alert(f"host_cut:{q['id']}:{q['host']}", "both", msg, i18n.Notice(msg, "notify.cut", params))
     if not bw and hcaps.platform_ops == "remind" and hcaps.deadline:
         le = hd.get("lease_end")
         if le is None and h_cfg.get("lease_until"):

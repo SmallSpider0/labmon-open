@@ -1082,7 +1082,7 @@ def place(x, S, t, pre=None):
     gh[x["key"]] = {"key": x["key"], "gang": gk, "name": x["name"], "x": x, "cards": cs, "until": until, "seen": t,
                     "t": mine["t"] if mine and mine["name"] == x["name"] else t,
                     "job": acct_job(x, cs, t, until + x["dur"] * 60 if x["dur"] is not None else None, S["cpu_cap"], snap_ngpus(S))}
-    return None, why_of(S, "gang_hold", gang=x["gang"], at=_C.now_str(until)[5:16]), False
+    return None, why_of(S, "gang_hold", gang=x["gang"], at=_C.short_tz(until)), False
 
 
 def pick_cards(cands, ngpu, key_fn, tier_fn=None, *, sim_prefer=None):
@@ -1310,7 +1310,7 @@ def _place(x, S, t, pre=None):
             return None, fail, False
     until = [v["until"] for v in rsv.values() if v["cards"] == ["*"]]
     if until:
-        return None, w("xhost_hold", note="预计 %s 腾空，这之前跑得完的才放" % _C.now_str(max(until))[5:16] if None not in until
+        return None, w("xhost_hold", note="预计 %s 腾空，这之前跑得完的才放" % _C.short_tz(max(until)) if None not in until
                        else "上面有任务不知道要跑多久，不回填"), True
     held = {u for v in rsv.values() for u in v["cards"] if u != "*"}
     unacct_set = set(S.get("unacct") or ())
@@ -1632,7 +1632,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             if barrier_blocks(r, now, until):
                 out.append((r, "让位：%s 的 %s 已等 %d 分钟（等了 %d 分钟以上的不再被越过%s）" % (
                     barrier["project"], barrier["name"], (now - barrier["since"]) / 60, pol["cap"] / 60,
-                    "；它预计 %s 能放行，这之前跑得完的才放" % _C.now_str(until)[5:16] if until else ""),
+                    "；它预计 %s 能放行，这之前跑得完的才放" % _C.short_tz(until) if until else ""),
                     dict(pos, behind=[barrier["project"], barrier["name"]])))
                 continue
             r["_bar_until"] = until
@@ -2742,12 +2742,14 @@ def override_reason(overrides, r, now, kinds, dur=(None, None), block=None, fore
     if k == "guest":
         ps = _P.guest_projects(o)
         return k, "借来的主机只给 %s 用" % "、".join(ps) if ps and project not in ps else block
-    lab, at = _C.deadline_name(o), _C.now_str(o["at"])[5:16]
+    lab, at = _C.deadline_name(o), _C.short_tz(o["at"])
     if now >= o["at"]:
-        return k, "%s %s 已到，不再放行" % (lab, at)
-    if d is None:
-        return k, "%s %s 前：没有估时，不放行" % (lab, at)
-    return k, "%s %s 前跑不完（估 %.0f 分钟 = %s）" % (lab, at, d, why)
+        msg = "%s %s 已到，不再放行" % (lab, at)
+    elif d is None:
+        msg = "%s %s 前：没有估时，不放行" % (lab, at)
+    else:
+        msg = "%s %s 前跑不完（估 %.0f 分钟 = %s）" % (lab, at, d, why)
+    return k, msg, o["at"]
 
 
 class SchedMixin(_C.WorkerHomeMixin):

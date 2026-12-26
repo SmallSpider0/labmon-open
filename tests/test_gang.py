@@ -60,7 +60,8 @@ class GangPureTest(SmallTest):
         S = self.snap([self.card(0)], [self.ran("r", ["GPU-a"], 20000.0, None)], {gk: {"at": self.NOW + 1800, "local": {}}})
         cards, why, res = self.m.place(self.job("a1", gang="g"), S, self.NOW)
         self.assertEqual((cards, res), (None, False))
-        self.assertEqual(why, "成组 g：资源已留好，等同组的一起开跑（预计 %s）；这之前跑得完的任务照样用这份资源" % self.m.now_str(self.NOW + 1800)[5:16])
+        at = self.m.now_tz(self.NOW + 1800)
+        self.assertEqual(why, f"成组 g：资源已留好，等同组的一起开跑（预计 {at[5:16]} {at[-6:]}）；这之前跑得完的任务照样用这份资源")
         h = S["gholds"]["a1"]
         self.assertEqual(([c["uuid"] for c in h["cards"]], h["until"], h["t"], S["gfirst"]), (["GPU-a"], self.NOW + 1800, self.NOW, {("a1", "a1"): self.NOW}))
         self.assertEqual([c["uuid"] for c in self.m.place(self.job("s", vram=12.0), S, self.NOW)[0]], ["GPU-a"])        # 回填：20 GiB 空着、a1 留了 10

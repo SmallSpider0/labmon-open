@@ -2037,7 +2037,7 @@ _SLOT_FIELDS = """
     attempt_id job_id job_name jobs_name project submitted_by assigned_at lease_gen state
     sync_mode require_drive_sync result_state compute_state guard_state guard_reason drive_stage
     drive_verified prepare_until prepare_failed delivery_until sync_failed sync_fail_count rescue_started_at rescue_until rescue_hard_until guard_alerted
-    reset_attempt_id reset_lease_id reset_gen execution_gen reset_release reset_since hold_from reconcile_reason
+    reset_attempt_id reset_lease_id reset_gen execution_gen reset_release reset_since reset_idle_only deadline_sample hold_from reconcile_reason
     start_op_payload start_deadline start_accepted_at start_fail_count start_binding start_requests
 """.split()
 

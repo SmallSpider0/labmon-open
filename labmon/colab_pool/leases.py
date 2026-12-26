@@ -351,6 +351,7 @@ def _reserve_warm_card_launch_in_tx(
             "lease_id": lid,
             "lease_gen": init_gen,
             "est_min": job.get("est_min"),
+            "cut_min": job.get("cut_min"),
             "timeout_min": eff_tm,
             "max_cu": max_cu_v,
             "par": int(job.get("par") or 1),
@@ -1717,7 +1718,7 @@ def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_i
     payload = dict(slot, pool_id=pid, gen=gen, append_slot=True, **_execution_copy(job), idle_release_s=effective_idle_release_s(slot, idle),
                 timeout_min=timeout, task_deadline_s=timeout*60+30 if timeout else None,
                 is_cpu_only=_is_cpu_only_hints(job["hints"]))
-    _reserve_start(slot, payload, now, job.get("est_min"))
+    _reserve_start(slot, payload, now, job)
     if plan["mode"] == "auto" and not prepared:
         DP.reserve(slot, plan, now, hot=True, conn=conn, pid=pid)
     return dict(payload)
@@ -1735,11 +1736,13 @@ def reserve_packed_in_tx(conn, pid, grab, card, now, board_jobs, history, *, job
     return None
 
 
-def _reserve_start(card, payload, now, est_min=None):
+def _reserve_start(card, payload, now, job=None):
     """把完整指令和截止时刻与任务绑定一同提交，初发中断后由巡检原样重派。"""
     DP.materialize(payload)
     card.pop("compute_state", None)
-    binding = dict(gen=payload["gen"], append=bool(payload.get("append_slot")), est_min=est_min)
+    job = job or {}
+    binding = dict(gen=payload["gen"], append=bool(payload.get("append_slot")),
+                   est_min=job.get("est_min"), cut_min=job.get("cut_min"))
     if not binding["append"]:
         binding["previous"] = dict(lease_id=card.get("lease_id"), lease_gen=card.get("lease_gen") or 0,
                                    cleaned_attempt_id=card.get("cleaned_attempt_id"))
@@ -1850,7 +1853,7 @@ def _reserve_online_warm_card_reuse_in_tx(
         "require_drive_sync": req_drive,
         **({"timeout_min": eff_tm, "task_deadline_s": round(float(eff_tm) * 60.0 + 30.0, 1)} if eff_tm is not None else {}),
     }
-    _reserve_start(card, payload, now, sched_job.get("est_min"))
+    _reserve_start(card, payload, now, sched_job)
     if plan["mode"] == "auto":
         card["previous_lease_id"] = card.get("lease_id")
     card.update(
@@ -2261,6 +2264,8 @@ def dispatch_pool_lease_reset(
         "reason": str(reason or ""),
         "who": str(who or "system"),
     }
+    if card.get("reset_idle_only"):
+        payload["idle_only"] = True
     if dispatch_fn is not None:
         return dict(dispatch_fn(hid, "pool_lease_reset", payload))
     ep_host = _online_pool_agent_host(hid, card["instance_id"], t=t)

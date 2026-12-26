@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 from ..state import snapshot
 from ..worker import pure as WP
 from ..worker import sched as WS, measure as WM
-from ..worker.common import WAIT_CAP_S, UTIL_FULL, STATUS_STALE_S
+from ..worker.common import CUT_EST_MARGIN, WAIT_CAP_S, UTIL_FULL, STATUS_STALE_S
 from .billing import _positive_finite_float
 from .guard import _vm_stopping, supply_blocked
 from .model import job_hardware_matches
@@ -67,24 +67,27 @@ def _continuous_minutes():
 
 
 def estimate_job(job, history):
-    """显式估时优先，未声明时仅借用 worker 同项目同类成功历史。"""
-    if not job.get("est_min") and history and history[0]:
-        d = WS.duration(history[0], dict(job["hints"], name=job["job_name"], project=job["project"]), resets=history[1])
-        if d and d.get("same"):
-            job["est_min"] = d["min"]
+    """显式估时用于排位。截止另取 worker 含余量和慢样本下限的时长。"""
+    if history and history[0]:
+        req = dict(job["hints"], name=job["job_name"], project=job["project"], est_min=job.get("est_min"))
+        d = WS.duration(history[0], req, resets=history[1])
+        if d and (job.get("est_min") or d.get("same")):
+            job["est_min"] = job.get("est_min") or d["min"]
+            job["cut_min"] = d["cut"]
     limit = _continuous_minutes()
     if (job.get("est_min") or 0) > limit:
         job["lifetime_warning"] = f"超过单卡 {limit / 60:g} 小时，可能中途需换卡或超时"
 
 
 def fits_lifetime(job, card, start, *, fresh=False):
-    minutes = job.get("est_min") or 0
+    # 历史估时已含同类慢样本下限，纯清单按 worker 的无历史余量。
+    minutes = job.get("cut_min") or (job.get("est_min") or 0) * CUT_EST_MARGIN
     deadline = card_deadline(card)
     if deadline is None:
         # 未知起点不能推断临期，复用时只检查单卡连续上限。
         return fresh or minutes <= _continuous_minutes()
     # 新卡首单仍受排空限制，但不因准备或投递耗时越过收尾线而反复抢卡。
-    return not draining(card, start) and (fresh or round(start + minutes * 60, 3) <= deadline)
+    return not draining(card, start) and (fresh or WP.fits_before(start, minutes, deadline, m=1))
 
 
 def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None,
@@ -104,13 +107,11 @@ def packing_history(pid, now):
     with store.colab_read_conn() as conn:
         if conn is None:
             return None
-        jobs = conn.execute("SELECT DISTINCT project,status,est_min IS NULL FROM colab_jobs WHERE pool_id=? "
+        jobs = conn.execute("SELECT DISTINCT project,status FROM colab_jobs WHERE pool_id=? "
                             "AND status IN ('queued','running')", (pid,)).fetchall()
-    if not any(s == "queued" for _, s, _ in jobs):
+    if not any(s == "queued" for _, s in jobs):
         return None
-    if not any(s == "running" or missing for _, s, missing in jobs):
-        return None
-    return resource_history("", {p for p, _, _ in jobs}, now)
+    return resource_history("", {p for p, _ in jobs}, now)
 
 
 def _pack_request(job, history):
@@ -174,21 +175,33 @@ def _worker_room(status, just_started):
     return PackRoom(free, limit - used - WS.ram_margin(limit), cap, set())
 
 
+def fresh_worker_status(card, now):
+    """拼卡和拒跑核实共用心跳与 worker 双重时效，返回折算到看板时钟的采样时刻。"""
+    from .. import agent
+    state = agent._load_state(card["host_id"], readonly=True) or {}
+    status = state.get("status")
+    if not isinstance(status, dict):
+        return None
+    last, sampled = state.get("last_sync"), status.get("t")
+    if (not WP._fin(last) or not WP._fin(sampled) or abs(now - last) > agent.AGENT_STALE_S
+            or state.get("stopped") or state.get("worker_alive") is False or state.get("status_error")):
+        return None
+    stamp = last + (sampled - (state.get("clock") or last))
+    if abs(now - stamp) <= STATUS_STALE_S:
+        return status, stamp
+
+
 def packing_room(conn, pid, grab, card, now, history):
     """仅为当前 Agent 的新鲜采样算余量。缺进程样本的在跑槽按全额预约。"""
-    from .. import agent
     policy = grab["pack_policy"]
     slots = card_slots(card)
     if (history is None or policy == "off" or len(slots) >= MAX_VM_SLOTS or not card.get("host_id")
             or any(s.get("state") != "busy" for s in slots)):
         return None
-    state = agent._load_state(card["host_id"]) or {}
-    status = state.get("status") or {}
-    last, sampled = state.get("last_sync"), status.get("t")
-    if (not last or not WP._fin(sampled) or now - last > agent.AGENT_STALE_S
-            or abs(now - last + (state.get("clock") or last) - sampled) > STATUS_STALE_S
-            or state.get("stopped") or state.get("worker_alive") is False or state.get("status_error")):
+    sample = fresh_worker_status(card, now)
+    if not sample:
         return None
+    status, _ = sample
     left = _worker_room(status, all(now - (s.get("assigned_at") or 0) < STATUS_STALE_S for s in slots))
     if left is None:
         return None

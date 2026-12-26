@@ -1299,6 +1299,55 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         self.change_card(lambda db, state, vm: sessions._inspect_orphaned_and_idle_cards_in_tx(
             db, self.pid, self.owner.name, 120, state, self.now+dt, events=[]))
 
+    def test_deadline_wait_reset_then_requeue(self):
+        wait = dict(root=f"/tmp/labmon/leases/{self.aid}/work", project="proj-a", name="a", held="deadline")
+        def inspect(dt, running=(), **changes):
+            status = dict(t=self.now+dt, running=list(running), waiting=[dict(wait, **changes)])
+            ephemeral.save_json(agent._state_file(self.hid), dict(last_sync=self.now+dt, status=status))
+            self.inspect_at(dt)
+            return self.card_from_disk()
+        for dt in (1, 2, 40, 40):
+            self.assertEqual(inspect(dt)["state"], "busy")
+        self.assertEqual(inspect(50, [dict(attempt_id=self.aid, pid=321)])["state"], "busy")
+        self.assertEqual(inspect(60, root="/other/work")["state"], "busy")
+        self.assertEqual(inspect(70, held="pause")["state"], "busy")
+        self.assertEqual(inspect(80)["state"], "busy")
+        card = inspect(90)
+        self.assertEqual(card["state"], "resetting")
+        self.assertTrue(card["reset_release"])
+        payload = leases.dispatch_pool_lease_reset(self.pid, self.hid, lease_id=self.lid, attempt_id=self.aid,
+            instance_id=self.iid, gen=card["reset_gen"], release=True, dispatch_fn=lambda hid, op, data: data)
+        self.assertTrue(payload["idle_only"])
+        self.assertEqual(inspect(91)["reset_gen"], card["reset_gen"])
+        def job():
+            with store.colab_read_conn() as db:
+                return tuple(db.execute("SELECT status,current_attempt_id FROM colab_jobs WHERE name='a'").fetchone())
+        self.assertEqual(job(), ("stopping", self.aid))
+        pl = dict(lease_id=self.lid, attempt_id=self.aid, lease_gen=card["reset_gen"],
+                  warm_state="releasing", stage="cleaned", drained=True)
+        rec = dict(self.heartbeat({}), pool_lease=pl, drained=True)
+        pool.on_ephemeral_agent_synced(rec, t=self.now+92)
+        self.assertEqual(job(), ("queued", None))
+        self.assertEqual(self.card_from_disk()["state"], "releasing")
+
+    def test_deadline_only_resets_waiting_slot(self):
+        self.append_slot()
+        self.start_running_second()
+        waiting = dict(attempt_id=self.aid, project="proj-a", name="a", held="deadline")
+        for dt in (50, 60):
+            status = dict(t=self.now+dt, running=[dict(attempt_id="second")], waiting=[waiting])
+            ephemeral.save_json(agent._state_file(self.hid), dict(last_sync=self.now+dt, status=status))
+            self.inspect_at(dt)
+        first, second = self.card_from_disk()["slot_states"]
+        self.assertEqual(first["state"], "resetting")
+        self.assertFalse(first["reset_release"])
+        self.assertEqual(second["state"], "busy")
+        self.assertEqual(second["attempt_id"], "second")
+        # 邻槽先清理，剩余槽恢复为单槽后仍不得发送终止信号。
+        vm = self.card_from_disk()
+        model.remove_cleaned_slot(vm, vm["slot_states"][1])
+        self.assertTrue(vm["reset_idle_only"])
+
     def test_old_agent_keeps_binding_and_tail(self):
         pl = self.heartbeat({})["pool_lease"]
         old = {k: v for k, v in pl.items() if k not in ("active_slots", "active_attempt_ids", "completed_slots", "slot_protocol")}
@@ -2960,6 +3009,17 @@ class AgentSlots(LargeTest):
             self.assertTrue(self.ag.execute_op("pool_lease_reset", payload)["data"]["idempotent"])
         self.assertEqual(set(self.ag._active_slots), {"b"})
         self.assertFalse((self.dirs/"a").exists())
+
+    def test_deadline_reset_does_not_signal_late_start(self):
+        self.start()
+        job = dict(attempt_id="a", pid=42, pstart=7)
+        write_atomic(self.hdir/"status.json", json.dumps(dict(t=time.time(), running=[job])))
+        payload = dict(self.common, attempt_id="a", gen=2, idle_only=True)
+        with patch.object(labmon_agent, "_kill_pgrp") as kill:
+            ack = self.ag.execute_op("pool_lease_reset", payload)
+            self.assertEqual(ack["data"]["stage"], "reset_blocked")
+            kill.assert_not_called()
+        self.assertTrue((self.dirs/"a/work").exists())
 
     def test_retry_rechecks_remembered_group_after_worker_restart(self):
         self.start()

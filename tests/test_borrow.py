@@ -1323,8 +1323,8 @@ class GuestWorkerTest(SmallTest):
         t = time.time()
         self.w.guest_scan(t)
         self.w.ovr += [{"kind": "deadline", "target": "borrow", "at": t - 60}, {"kind": "drain", "target": None}]
-        kind, why = self.w.override_hit(self.req())
-        self.assertEqual(kind, "deadline")
+        kind, why, at = self.w.override_hit(self.req())
+        self.assertEqual((kind, at), ("deadline", t - 60))
         self.assertIn("已到，不再放行", why)
 
     def test_guest_cpu_room(self):

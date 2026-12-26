@@ -315,7 +315,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 _S.place(h["x"], self.snapshot(limits, gpus, apps, reclaim_ka=True), _C.time.time())
 
     def override_hit(self, r, kinds=None, lasting=False, *, now=None, pol=None):
-        """挡住这个请求的临时指令：(指令种类, 原因)，没有为 None。看板据种类把车道标成暂停（drain 另报给同机各项目）。
+        """挡住这个请求的临时指令：(指令种类, 原因)，截止另附 epoch 秒，没有为 None。看板据种类把车道标成暂停（drain 另报给同机各项目）。
         kinds 只看这几种（list_state 标清单暂停只看 pause、drain）。截止（续租、约定归还）不挡占位任务：它不占资源，
         续租、归还打断它也只是重开后接着等（推演里同样不挡，place 先放占位任务再看截止）。
         lasting：只看持久的挡法（截止、drain、pause、借来的主机只给别的项目用），跳过对方此刻超出预留（guest_block）：
@@ -3496,6 +3496,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                          "cpu_wait": w.get("cpu_wait"),          # 一直因 CPU 被挡满 CPU_ALERT_S 后写已挡了多少秒（note_waits），看板据此告警；没满为 None
                          "miss": bool(w.get("miss")),            # 缺依赖文件又补不了（Worker.place 定的）：看板的提醒与主机页按它认
                          "held": (w.get("held") or [None])[0],   # 挡住它的临时指令种类（drain、pause、pool_pause、deadline、guest）：看板据此标暂停
+                         **({"held_at": w["held"][2]} if w.get("held") and len(w["held"]) > 2 else {}),
                          "dep": (w.get("dep") or [None])[0],     # 依赖没满足（dep_block）：wait 在等；failed 等的跑失败了、missing 找不到、cycle 成环，这三种看板出告警
                          **({"win_deadlock": True} if w.get("win_deadlock") else {}),   # 并行窗口死锁（#334 / #870）：明确区分固有环与整窗口卡死
                          "pos": w.get("pos"),                     # 排位（admit）：等待表的“排第几”与解释

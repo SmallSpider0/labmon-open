@@ -94,6 +94,8 @@ def _mark_card_resetting_in_tx(
     card["reset_attempt_id"] = r_aid
     card["reset_lease_id"] = r_lid
     card["reset_gen"] = r_gen
+    card.pop("deadline_sample", None)
+    card.pop("reset_idle_only", None)
     card["reset_release"] = bool(release)
     card["reset_since"] = round(now, 3)
     card.pop("start_op_payload", None)
@@ -103,7 +105,7 @@ def _mark_card_resetting_in_tx(
 
 def clear_reset(slot):
     """解绑指令和原执行身份一同失效。"""
-    for key in ("reset_attempt_id", "reset_lease_id", "reset_gen", "execution_gen", "reset_release", "reset_since"):
+    for key in ("reset_attempt_id", "reset_lease_id", "reset_gen", "execution_gen", "reset_release", "reset_since", "reset_idle_only", "deadline_sample"):
         slot.pop(key, None)
 
 
@@ -190,7 +192,7 @@ def unstarted_job(conn, slot):
         "SELECT j.status FROM colab_attempts a JOIN colab_jobs j ON j.current_attempt_id=a.attempt_id "
         "WHERE a.attempt_id=? AND j.job_id=? AND a.job_id=j.job_id AND a.status IN ('running','stopping') "
         "AND j.status IN ('running','stopping') AND (a.end_ts IS NULL OR (? AND a.end_ts=a.start_ts)) AND a.host_id=? AND a.instance_id IS ?",
-        (slot["attempt_id"], slot["job_id"], bool(slot["start_binding"].get("safe_failure")), slot["host_id"], slot.get("instance_id"))).fetchone()
+        (slot["attempt_id"], slot["job_id"], bool((slot.get("start_binding") or {}).get("safe_failure")), slot["host_id"], slot.get("instance_id"))).fetchone()
 
 
 def settle_unstarted(conn, vm, slot, now, *, safe_failure=False, lost=False):

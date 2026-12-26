@@ -147,7 +147,7 @@
 | 135 | 任务日志当次输出切片与探针尾读 | worker `START_RE`、`log_tail` | [→](concepts/worker.md#c135) |
 | 136 | 外来 GPU 进程检测与独占任务作废 | worker `Worker._classify_gp`、`sample`、`gpu_now` | [→](concepts/worker.md#c136) |
 | 137 | 停下重排 | worker `note_stop`、`send_signal`、`send_stop` | [→](concepts/worker.md#c137) |
-| 138 | 借用机与外租机截止挡住的清单与处置提示 | `borrow.late_jobs`、`borrow.late_do` | [→](concepts/fleet.md#c138) |
+| 138 | 借用机、外租机与计费临时机的截止告警 | `borrow.late_jobs`、`borrow.late_do`、`collect.host_cut_alert` | [→](concepts/fleet.md#c138) |
 | 139 | 对方轻用时可借判定与在用摘要 | `borrow.can_borrow`、`borrow.using` | [→](concepts/fleet.md#c139) |
 | 140 | 借用给对方的资源预留 | `borrow.reserve_for`、`borrow._keep` | [→](concepts/fleet.md#c140) |
 | 141 | 借用机对方用量、超预留让步 | worker `other`、`guest_scan`、`guest_block` | [→](concepts/fleet.md#c141) |

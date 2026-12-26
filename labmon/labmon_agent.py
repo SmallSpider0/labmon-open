@@ -2961,7 +2961,7 @@ class EphemeralAgent(LabmonAgent):
             return {"ok": False, "rc": 2, "data": {"unexecuted": True, "reason": "invalid_params"}, "error": "%s 缺少合法 lease_id 或 attempt_id" % op}
         done_ev = threading.Event() if p.get("sync_wait") else None
         op_key = (op, lid, aid, gen)
-        op_sig = (bool(p.get("release")), p.get("submitted_by"), str(p.get("project") or "").strip(), str(p.get("job_name") or "").strip())
+        op_sig = (bool(p.get("release")), bool(p.get("idle_only")), p.get("submitted_by"), str(p.get("project") or "").strip(), str(p.get("job_name") or "").strip())
         with self._lease_cv:
             cur = self._active_slots.get(aid)
             last_key, last_sig = self._slot_ops.get(aid, (None, None))
@@ -3475,6 +3475,9 @@ class EphemeralAgent(LabmonAgent):
                 jobs = _slot_evidence(status if _valid_slot_status(status) else {}, aid, al, al["work_dir"])
             except (OSError, ValueError):
                 return False, "无法核实槽位 current"
+            # 截止回排只撤登记。若采样后已起跑，等待自然退出，不向进程组发信号。
+            if p.get("idle_only") and jobs:
+                return False, "截止回排时发现任务已启动，等待退出"
             if not self._stop_slot_groups(jobs, groups, float(p.get("grace_s") or self.grace_s), checked, aid):
                 return False, "目标进程组未确认退出"
             if not _valid_slot_status(status):
@@ -3611,7 +3614,7 @@ class EphemeralAgent(LabmonAgent):
                 self.ckpt_dir = first.get("ckpt_dir")
                 self._require_drive_sync = bool(first.get("require_drive_sync"))
                 return
-            if not proc_ok and self._managed_release:
+            if not proc_ok and (self._managed_release or p.get("idle_only")):
                 # 保留原槽及停止证据，同代重派可在 worker 补齐结转后恢复。
                 self._lease_stage = self._warm_state = "reset_blocked"
                 self._lease_reset_error = proc_err

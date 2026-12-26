@@ -535,6 +535,27 @@ class ColabFairScheduleTest(MediumTest):
                                      provider_id="p1", t=self.now+1)
         return CP.adopt_manual_session(self.pid, "manual", who=self.owner, t=self.now+2)
 
+    def test_hot_card_cut_margin(self):
+        from labmon.colab_pool import schedule
+        from labmon.worker import sched
+        self.add(True, "too_long | echo ok # est_min=364")
+        card = self.adopt(born_at=self.now+2-17*3600)
+        self.assertIsNone(card["absorbed"])
+        for minutes in (260, 261, 364):
+            job = dict(est_min=minutes, project="proj-a", name="edge")
+            cut = sched.duration([], job)["cut"]
+            self.assertEqual(schedule.fits_lifetime(job, card["card"], self.now+2), cut <= 390)
+
+    def test_history_cut_keeps_slowest_sample(self):
+        from labmon.colab_pool import schedule
+        history = [dict(project="proj-a", name="edge", rc="0", min=m, t1=self.now-i)
+                   for i, m in enumerate((420, 300, 300))]
+        for estimate in (None, 300):
+            job = dict(project="proj-a", job_name="edge", hints={}, est_min=estimate)
+            schedule.estimate_job(job, (history, []))
+            self.assertEqual((job["est_min"], job["cut_min"]), (300, 420))
+            self.assertFalse(schedule.fits_lifetime(job, {"born_at": self.now-17*3600}, self.now))
+
     def test_adopt_old_card_keeps_physical_start(self):
         self.add(True, "short | echo ok # est_min=5")
         born = self.now - 22*3600
@@ -555,9 +576,9 @@ class ColabFairScheduleTest(MediumTest):
     def test_adopt_unknown_age_over_limit(self):
         from labmon.colab_pool import schedule
         card = self.adopt()["card"]
-        self.assertTrue(schedule.fits_lifetime({"est_min": 1410}, card, self.now))
-        self.assertFalse(schedule.fits_lifetime({"est_min": 1411}, card, self.now))
-        self.assertTrue(schedule.fits_lifetime({"est_min": 1411}, card, self.now, fresh=True))
+        self.assertTrue(schedule.fits_lifetime({"est_min": 940}, card, self.now))
+        self.assertFalse(schedule.fits_lifetime({"est_min": 941}, card, self.now))
+        self.assertTrue(schedule.fits_lifetime({"est_min": 941}, card, self.now, fresh=True))
         self.add(True, "long | echo ok # est_min=1411")
         CP.colab_grab_tick(self.pid, t=self.now+3)
         idle = self.overview()["warm_cards"][0]
@@ -603,7 +624,7 @@ class ColabFairScheduleTest(MediumTest):
 
     def test_launch_rechecks_estimate_after_reservation(self):
         from labmon import agent
-        self.add(True, "exact | echo ok # est_min=150")
+        self.add(True, "exact | echo ok # est_min=100")
         result = self.adopt(born_at=self.now+2-21*3600)
         self.assertEqual(result["absorbed"]["job_name"], "exact")
         poll = agent.provider_poll(self.pid, timeout=0, t=self.now+62)
@@ -641,13 +662,13 @@ class ColabFairScheduleTest(MediumTest):
     def test_forecast_boundary_and_single_cold_start(self):
         from labmon.colab_pool import schedule
         hid = self.aged_card(21)
-        self.add(True, "exact | echo ok # est_min=150", "next | echo ok # est_min=15", "last | echo ok # est_min=30")
+        self.add(True, "exact | echo ok # est_min=100", "next | echo ok # est_min=40", "last | echo ok # est_min=30")
         with DB.colab_read_conn() as conn:
             raw = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (self.pid,)).fetchone()
             rows, _, _ = CP._pool_waiting_preview(conn, self.pid, "测试", json.loads(raw[0])["grab"],
                                                    now=self.now, viewer=self.owner)
         first, second, third = rows
-        self.assertEqual((first["est_slot_host_id"], first["est_end_ts"]), (hid, self.now+9000))
+        self.assertEqual((first["est_slot_host_id"], first["est_end_ts"]), (hid, self.now+6000))
         self.assertEqual(second["est_switch_ts"], first["est_end_ts"])
         self.assertEqual(second["est_start_ts"], first["est_end_ts"]+schedule.COLD_START_S)
         self.assertIsNone(second["est_slot_host_id"])

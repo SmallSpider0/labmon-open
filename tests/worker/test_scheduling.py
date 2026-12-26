@@ -21,6 +21,7 @@ from fixtures import load_worker, usage_row  # noqa: E402
 from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from helpers import UnitBase, wait_job_done  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
+from labmon.worker.common import short_tz  # noqa: E402
 
 
 class AdmitTest(UnitBase, SmallTest):
@@ -206,7 +207,7 @@ class AdmitTest(UnitBase, SmallTest):
                                      "until": round(self.NOW + cap)})                       # 推出的预计放行时刻记在屏障的排位上（fit 判回填照它，#592）
         self.assertEqual(out[1][2]["behind"], ["a", "big"])
         self.assertEqual(out[1][1], "让位：a 的 big 已等 31 分钟（等了 30 分钟以上的不再被越过；它预计 %s 能放行，这之前跑得完的才放）"
-                         % self.m.now_str(self.NOW + cap)[5:16])
+                         % short_tz(self.NOW + cap))
         self.assertEqual(shadows, ["big"])                                                  # 后面有请求才推，且只推一次
         out = self.m.admit([big, self.rq("slow", "c", 30, dur=60)], set(), self.m.POLICY, {}, self.NOW, place, lambda r: None)
         self.assertEqual(out[1][1], "让位：a 的 big 已等 31 分钟（等了 30 分钟以上的不再被越过）")       # 推不出何时放行：一律让位
@@ -653,7 +654,7 @@ class PlaceTest(SmallTest):
         self.assertEqual(S["holds"], {"h": {"cards": ["*"], "until": self.NOW + 600}})
         self.assertEqual(self.both(self.job("s", dur=5.0), S)[0][0]["uuid"], "GPU-a")          # 10 分钟内跑得完：回填
         self.assertEqual(self.both(self.job("l", dur=30.0), S)[1:],
-                         ("主机留给等腾空的独占任务（预计 %s 腾空，这之前跑得完的才放）" % self.m.now_str(self.NOW + 600)[5:16], True))
+                         ("主机留给等腾空的独占任务（预计 %s 腾空，这之前跑得完的才放）" % short_tz(self.NOW + 600), True))
         S["jobs"] = [self.ran("sup", [], ngpu=0, use={"cores": 0.05})]
         self.assertEqual((self.both(x, S)[0], S["holds"]), ([], {}))
         S["gp"] = [{"hpid": 7, "pid": None, "mb": 100.0, "uuid": "GPU-a", "comm": "python", "owner": "other", "ka": False, "job": None, "_j": None}]

@@ -1177,20 +1177,26 @@ def sched_ovr(path, now=None):
     return out
 
 
+def short_tz(t):
+    """跨主机展示的截止时刻保留当地偏移。"""
+    value = now_tz(t)
+    return value[5:16] + " " + value[19:]
+
+
 def ovr_text(o):
     if o["kind"] == "target_pause":
         scope = "算力池" if o["scope"] == "pool" else "主机"
-        return scope + "已由管理员暂停放行" + ("至 " + now_str(o["until"])[11:16] if o.get("until") else "")
+        return scope + "已由管理员暂停放行" + ("至 " + short_tz(o["until"]) if o.get("until") else "")
     if o["kind"] == "deadline":
-        return "%s %s：之前跑不完的不放行" % (deadline_name(o), now_str(o.get("at") or 0)[5:16])
+        return "%s %s：之前跑不完的不放行" % (deadline_name(o), short_tz(o.get("at") or 0))
     if o["kind"] == "guest":
         k = o.get("keep")
         return "借来的主机：只给 %s 用，%s" % ("、".join((o.get("target") or "").split(",")) if o.get("target") else "自己的项目",
-                                         "对方说好 %s 前不用：不给对方留余量，对方有了新的 GPU 进程就恢复按预留" % now_str(k["away"])[5:16]
+                                         "对方说好 %s 前不用：不给对方留余量，对方有了新的 GPU 进程就恢复按预留" % short_tz(k["away"])
                                          if k and k.get("away") else
                                          "给对方留显存 %(vram).0f GiB、内存 %(ram).0f GiB、CPU %(cpu).0f 核，对方超出的部分不放新任务" % k
                                          if k and k.get("hold", True) else "对方有 GPU 进程的卡不放新任务"
                                          + ("，内存超过 %(ram).0f GiB、CPU 超过 %(cpu).0f 核整台不放" % k if k else ""))
     what = {"pause": "暂停 %s", "focus": "优先 %s", "drain": "维护排空" if maintenance_override(o) else "drain 主机"}[o["kind"]]
-    return (what % o.get("target") if "%s" in what else what) + ("，到 %s" % now_str(o["until"])[5:16] if o.get("until") else "，无期限") \
+    return (what % o.get("target") if "%s" in what else what) + ("，到 %s" % short_tz(o["until"]) if o.get("until") else "，无期限") \
         + ("，立即停" if o.get("now") else "") + ("，所有主机" if o.get("global") else "")

@@ -11,10 +11,10 @@ from .. import lease as LS
 from ..state import load_json
 from . import drive_plan as DP
 
-from .schedule import card_deadline, draining, fits_lifetime, _job_matches_card, refine_adopted_birth, session_born_at
+from .schedule import fresh_worker_status, card_deadline, draining, fits_lifetime, _job_matches_card, refine_adopted_birth, session_born_at
 from .attempts import (
     _queue_plan_in_conn,
-    may_have_started, settle_unstarted, start_excluded, _occupied_identities, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, _online_pool_agent_host,
+    unstarted_job, may_have_started, settle_unstarted, start_excluded, _occupied_identities, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, _online_pool_agent_host,
 )
 from .leases import (
     _running_lease_matches, cancel_unsent_append, confirm_running, consume_terminals, _card_matches_pool_lease_identity, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
@@ -33,7 +33,7 @@ from .model import (
     conflicting_anonymous_sessions, manual_endpoint_short,
     session_key, session_index, unnamed_session_count, valid_endpoint, is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
 )
-from .guard import delivery_deadline, supply_blocked, result_release_decision, enter_result_rescue
+from .guard import _vm_stopping, delivery_deadline, supply_blocked, result_release_decision, enter_result_rescue
 from .provider import _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
 
 
@@ -378,9 +378,23 @@ def _inspect_draining_in_tx(
     return changed
 
 
+def _slot_clear(card, status):
+    """独占卡须整机空闲，共享槽须能逐行排除本尝试。"""
+    rows = status.get("running")
+    return isinstance(rows, list) and all(
+        card.get("shared_slot") and isinstance(j, Mapping) and j.get("attempt_id")
+        and j["attempt_id"] != card["attempt_id"] for j in rows)
+
+
 def _reset_timed_out(card, now):
-    return (card.get("state") == "resetting" and card.get("reset_since") is not None
-            and now - card["reset_since"] >= 90.0 and not _awaiting_result(card, now))
+    if (card.get("state") != "resetting" or card.get("reset_since") is None
+            or now - card["reset_since"] < 90.0 or _awaiting_result(card, now)):
+        return False
+    if card.get("reset_idle_only"):
+        sample = fresh_worker_status(card, now)
+        if sample and not _slot_clear(card, sample[0]):
+            return False
+    return True
 
 
 def _inspect_resetting_in_tx(
@@ -529,6 +543,63 @@ def _inspect_launching_in_tx(
     return changed
 
 
+def _deadline_sample(card, rec, now):
+    """只认本代租约的单任务清单。等待行缺尝试编号时由槽位工作目录定位。"""
+    aid = card.get("attempt_id")
+    if (not aid or not card.get("job_id") or not card.get("assigned_at") or rec.get("state") != "online"
+            or _vm_stopping(card, rec) or card.get("identity_conflict") or card.get("compute_state") == "ended"
+            or card.get("drive_stage") in ("finishing", "finalizing", "rescuing")
+            or card.get("rescue_started_at") or card.get("delivery_until") or card.get("sync_failed")
+            or not _running_lease_matches(rec, card, card["host_id"], card.get("instance_id"))):
+        return None
+    sample = fresh_worker_status(card, now)
+    if not sample:
+        return None
+    status, stamp = sample
+    if (stamp < card["assigned_at"] + 30 or stamp > now + 1 or not _slot_clear(card, status)
+            or any(j.get("status") in ("running", "done", "failed", "killed")
+                   and j.get("attempt_id") in (None, aid) for j in rec.get("jobs") or [])):
+        return None
+    for w in status.get("waiting") or []:
+        if (isinstance(w, Mapping) and w.get("held") == "deadline" and w.get("project") == card.get("project")
+                and w.get("name") == card.get("job_name")
+                and (w.get("attempt_id") == aid if w.get("attempt_id") else
+                     str(w.get("root") or "").rstrip("/").endswith(f"/{aid}/work"))):
+            return status["t"]
+    return None
+
+
+def _inspect_deadline_in_tx(conn, check, card, rec):
+    """连续两份独立快照确认后只登记停止意图。等同代 Agent 排空或清理回执才回排。"""
+    from .queue import _StopTarget, _mark_stopping_in_tx
+    if check.grab.get("lease_frozen"):
+        return False
+    stamp = _deadline_sample(card, rec, check.now)
+    if stamp is None:
+        return card.pop("deadline_sample", None) is not None
+    aid = card["attempt_id"]
+    prev = card.get("deadline_sample") or {}
+    if prev.get("aid") != aid:
+        card["deadline_sample"] = dict(aid=aid, t=stamp)
+        return True
+    if stamp <= prev["t"]:
+        return False
+    row = unstarted_job(conn, card)
+    if not row or row[0] != "running":
+        return False
+    hid, iid = card["host_id"], card["instance_id"]
+    target = _StopTarget(check.pid, card["job_id"], aid, hid, iid, "scheduler", card["job_name"])
+    release = not card.get("shared_slot")
+    _, _, lid, _ = _mark_stopping_in_tx(conn, target, check.now, True, release, row[0])
+    _mark_card_resetting_in_tx(conn, card, hid=hid, now=check.now, release=release, lid=lid)
+    card["reset_idle_only"] = True
+    if release:
+        card["release_reason"] = "租期截止前无法放行，排空后回排并释放"
+        if check.pending_lease_resets is not None:
+            _enqueue_reset_retry(check.pid, card, check.pending_lease_resets, hid, iid, False)
+    return True
+
+
 def _inspect_busy_or_idle_in_tx(
     conn: sqlite3.Connection,
     check: _Inspection,
@@ -580,6 +651,8 @@ def _inspect_busy_or_idle_in_tx(
                 reason = "检测到已失联空卡仍在线烧 CU，自动停卡止损"
             elif tok_missing and past_launch_grace and st == "busy":
                 reason = "检测到实例 Agent 令牌已失效（401 失联空卡），自动停卡止损"
+            elif st == "busy":
+                changed |= _inspect_deadline_in_tx(conn, check, card, ep_rec)
 
     # 3) 检测 warm_idle 空闲超时释放（无匹配此卡的待跑可调度任务且空闲超过 idle_release_s）
     if reason is None and st == "warm_idle":
