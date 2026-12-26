@@ -3281,11 +3281,12 @@ function hostPage(id) {
     const e = (D.ephemeral_ended || []).find(x => x.id === id);
     return e ? ephEndedCard(e) : `<div class="card empty">${t("disk.host_not_found")}</div>`;
   }
-  const st = h.status, roPersonal = isOtherPersonalHost(h), roHost = isReadonlyHost(h);
+  const st = h.status, roHost = isReadonlyHost(h);
+  const admRoPersonal = isAdminRoPersonalHost(h), admRoHost = isAdminRoHost(h);
   const canQ = !roHost && !isEphemeralHost(h) && hostSupports(h, "queue").ok;
-  const roBar = roPersonal
+  const roBar = admRoPersonal
     ? `<div class="lanbar ro-notice" data-host-ro="1"><b>${esc(t("common.hst_other_ro_banner"))}</b></div>`
-    : roHost
+    : admRoHost
     ? `<div class="lanbar ro-notice" data-host-ro="1"><b>${esc(t("common.hst_other_ro_tag"))}</b></div>`
     : "";
   let s = roBar + alertBox(alertsOf(h), ST.get("agal", false)) + hostCard(h, {mode: "page", where: "host"}) + (!roHost && !isEphemeralHost(h) && hostSupports(h, "platform_renew").ok ? renewCard(h) : "");

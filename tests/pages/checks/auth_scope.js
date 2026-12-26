@@ -166,4 +166,128 @@ module.exports = function register(ctx) {
     has(lHtml, 'data-k="project"');
     has(lHtml, 'data-k="scope"');
   });
+
+  t("auth_scope", "普通用户查看公共池/公共主机/共享个人机/共享 Colab 池/只读项目零排障只读提示且仍无管理写权 (#1816)", () => {
+    const snap = JSON.parse(JSON.stringify(OV));
+    const pubPool = snap.pool.pools[0];
+    pubPool.owner = null;
+    pubPool.can_manage = false;
+    pubPool.readonly = true;
+
+    const pubHost = JSON.parse(JSON.stringify(snap.hosts[0]));
+    pubHost.id = "pub-ro-01";
+    pubHost.label = "公共算力机";
+    pubHost.owner = null;
+    pubHost.standalone = false;
+    pubHost.can_manage = false;
+    pubHost.readonly = true;
+    pubHost.maintenance = {state: "draining", reason: "例行升级", pause_until: snap.generated + 3600};
+
+    const sharedPersonal = JSON.parse(JSON.stringify(OV._auth_scope_all.hosts[0]));
+    sharedPersonal.id = "pc-bob-shared";
+    sharedPersonal.label = "Bob 共享工作站";
+    sharedPersonal.owner = "bob";
+    sharedPersonal.host_kind = "owner_shared";
+    sharedPersonal.can_manage = false;
+    sharedPersonal.readonly = true;
+    sharedPersonal.caps = {...sharedPersonal.caps, tenancy: "owner_shared"};
+
+    const namelessPersonal = JSON.parse(JSON.stringify(sharedPersonal));
+    namelessPersonal.id = "pc-noname-shared";
+    namelessPersonal.label = "无名共享机";
+    namelessPersonal.owner = "";
+
+    snap.hosts = [pubHost, sharedPersonal, namelessPersonal];
+    snap.colab_pools = [{
+      pool_id: "colab:owner", owner: "owner", label: "共享 Colab 池",
+      members: ["owner", "amy"], is_owner: false, can_manage: false, readonly: true,
+      max_parallel: 2, balance: 50.0, rate: 1.0,
+      active: 0, waiting_total: 0, waiting: [], warm_cards: [],
+      provider_online: true, provider_info: {online: true},
+      grab_summary: {submitting: 0, waiting: 0}, grab_progress: {active: false, tasks: []},
+      updated: snap.generated - 30,
+    }];
+    const roProj = snap.projects[0];
+    roProj.owner = "owner";
+    roProj.can_manage = false;
+    roProj.readonly = true;
+
+    const noAdminRoText = (html, label) => {
+      for (const bad of ["data-pool-ro", "data-pool-ro-note", "data-host-ro", "data-proj-ro", "data-colab-ro", "data-colab-ro-note", "他人私有池", "排障只读", "只读排障", "他人个人主机"]) {
+        ok(!html.includes(bad), `${label} 对普通用户不得出现 ${bad}`);
+      }
+    };
+
+    const uMe = {...USER_ME, name: "amy", admin: false, account: true, write: true, own: [], hosts: ["pub-ro-01", "pc-bob-shared", "pc-noname-shared"], pools: [pubPool.host_id]};
+    const USR = accCtx(snap, uMe, "#/pool");
+
+    // 1) 公共算力池（含显式 readonly:true 与缺省 readonly 两种情况）
+    const pHtml = page(USR, `#/pool/public/${encodeURIComponent(pubPool.id)}`);
+    noAdminRoText(pHtml, "普通用户公共算力池");
+    ok(!pHtml.includes(`#/pool/edit/${pubPool.id}`), "普通用户公共算力池不得出现编辑按钮");
+    ok(!run(USR, `canPoolManage(D.pool.pools[0])`), "普通用户 canPoolManage 必须为 false");
+    const pDrw = page(USR, `#/pool/edit/${encodeURIComponent(pubPool.id)}`);
+    noAdminRoText(pDrw, "普通用户直达算力池编辑路由");
+    const pDrwDirect = run(USR, `poolDrawer(${JSON.stringify(pubPool.id)})`);
+    noAdminRoText(pDrwDirect, "普通用户直调 poolDrawer");
+    has(pDrwDirect, "仅管理员");
+
+    const snapOmit = JSON.parse(JSON.stringify(snap));
+    delete snapOmit.pool.pools[0].can_manage;
+    delete snapOmit.pool.pools[0].readonly;
+    const USR_OMIT = accCtx(snapOmit, uMe, "#/pool");
+    noAdminRoText(page(USR_OMIT, `#/pool/public/${encodeURIComponent(pubPool.id)}`), "普通用户公共算力池（缺省 readonly 字段）");
+
+    // 2) 公共主机与被共享个人主机（列表卡片、抽屉、独立主机页）
+    const hWall = page(USR, "#/hosts");
+    noAdminRoText(hWall, "普通用户主机页卡片");
+    has(hWall, "个人 · bob", "被共享个人机应保留归属人徽标");
+    ok(!hWall.includes('data-wstart="pc-bob-shared"'), "普通用户不得对被共享个人机显示启动 worker");
+    ok(!hWall.includes('data-wstart="pub-ro-01"'), "普通用户不得对公共主机显示启动 worker");
+
+    for (const hid of ["pub-ro-01", "pc-bob-shared", "pc-noname-shared"]) {
+      const drwHtml = page(USR, `#/host-drw/${hid}`);
+      const pageHtml = page(USR, `#/host/${hid}`);
+      noAdminRoText(drwHtml, `普通用户主机抽屉 ${hid}`);
+      noAdminRoText(pageHtml, `普通用户独立主机页 ${hid}`);
+      for (const badAct of [`data-wstart="${hid}"`, 'data-swk="open-stop"', `#/ext/${hid}`, `#/ext/share/${hid}`, "data-hmaint-pop=", 'data-reg="adopt"', 'data-wclean="open"']) {
+        ok(!drwHtml.includes(badAct) && !pageHtml.includes(badAct), `普通用户 ${hid} 不得包含管理写按钮 ${badAct}`);
+      }
+      if (hid === "pub-ro-01") {
+        has(drwHtml, 'data-maint-banner="draining"', "公共主机维护横幅（只读）对普通用户应正常可见");
+      }
+      if (hid === "pc-bob-shared") {
+        has(drwHtml, "个人 · bob", "被共享个人机抽屉应保留归属人徽标");
+      }
+    }
+
+    // 3) 共享 Colab 池（即使携带 readonly:true 且缺省 role，普通用户也绝不进入管理员观察者态）
+    ok(!run(USR, 'colabIsObserver(D.colab_pools[0])'), "普通用户 colabIsObserver 必须为 false");
+    ok(!run(USR, 'colabCanOwnerAct(D.colab_pools[0])'), "普通用户 colabCanOwnerAct 必须为 false");
+    ok(!run(USR, 'colabCanManageWeights(D.colab_pools[0])'), "普通用户 colabCanManageWeights 必须为 false");
+    ok(!run(USR, 'colabCanEdit("colab:owner")'), "普通用户 colabCanEdit 必须为 false");
+    const cHtml = page(USR, "#/colab/shared/colab%3Aowner");
+    noAdminRoText(cHtml, "普通用户共享 Colab 池");
+    const cEd = page(USR, "#/colab/edit/colab%3Aowner");
+    noAdminRoText(cEd, "普通用户 Colab 池设置抽屉");
+    const cGr = page(USR, "#/colab/grab/colab%3Aowner");
+    noAdminRoText(cGr, "普通用户 Colab 池抢卡抽屉");
+    run(USR, 'CGRAB = {pid: "colab:owner", loading: false, busy: false, err: null, note: null, data: {is_owner: false, can_manage: false, readonly: true, grab: {tasks: [], history: []}}, cfg: {targets: []}};');
+    noAdminRoText(page(USR, "#/colab/grab/colab%3Aowner"), "普通用户 Colab 抢卡抽屉（响应含 readonly:true）");
+
+    // 4) 只读项目（工作台顶栏、管理抽屉、独立项目页）
+    page(USR, `#/p/${roProj.id}`);
+    noAdminRoText(el(USR, "top").innerHTML, "普通用户只读项目顶栏");
+    const prjDrw = page(USR, `#/p/${roProj.id}/manage`);
+    noAdminRoText(prjDrw, "普通用户只读项目管理抽屉");
+    ok(!prjDrw.includes('data-pj="a"'), "普通用户只读项目不得显示归档按钮");
+    ok(!run(USR, `canWrite(${JSON.stringify(roProj.id)})`), "普通用户只读项目 canWrite 必须为 false");
+
+    const PG_USR = pjCtx({...PJ_RO, id: roProj.id, owner: "owner", can_manage: false, readonly: true}, ctx.EVN);
+    run(PG_USR, `ME = ${JSON.stringify(uMe)}; render();`);
+    const pgHtml = app(PG_USR);
+    noAdminRoText(pgHtml, "普通用户独立项目页");
+    ok(!pgHtml.includes("data-now"), "普通用户独立只读项目页不得显示立即采集按钮");
+    ok(!pgHtml.includes(`#/p/${roProj.id}/manage`), "普通用户独立只读项目页不得显示管理抽屉链接");
+  });
 };

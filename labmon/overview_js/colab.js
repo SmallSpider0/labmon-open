@@ -618,7 +618,7 @@ function colabMemberLookup(map, user, fallback = 0) {
 }
 
 function colabIsObserver(p) {
-  return !!(p && (p.role === "observer" || (!p.is_owner && objReadonly(p) && p.role !== "member")));
+  return !!(p && isAdminView() && (p.role === "observer" || (!p.is_owner && objReadonly(p) && p.role !== "member")));
 }
 
 /**
@@ -7843,7 +7843,7 @@ function colabGrabDrawer(pid) {
   }
   const st = CGRAB, d = st.data, grab = d?.grab || {}, tasks = grab.tasks || [], history = grab.history || [];
   const pSnap = colabPoolsList().find(x => x.pool_id === pid);
-  if (colabIsObserver(pSnap) || d?.role === "observer" || (d && objReadonly(d))) {
+  if (colabIsObserver(pSnap) || (isAdminView() && (d?.role === "observer" || (d && objReadonly(d))))) {
     return dHead(`<span class="fav">${icon("zap")}</span>`, esc(t("common.auto_grab")), esc(t("colab.obs_ro_badge")))
       + `<div class="db"><div class="lanbar ro-notice" data-colab-ro-note="1">${esc(t("colab.obs_drw_ro"))}</div></div>`
       + `<footer class="dft"><div class="rn"><button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button></div></footer>`;

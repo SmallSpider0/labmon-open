@@ -735,9 +735,10 @@ function hostCard(h, opts = {}) {
     ? `<div class="hc-acts">${safeActs.join("")}${dangerActs.length ? `<span class="hc-danger">${dangerActs.join("")}</span>` : ""}</div>` : "";
   const sel = !isPage && opts.curDrw?.k === "host" && opts.curDrw.id === h.id ? " sel" : "";
   const offCls = !info || (!h.worker_up && !h.worker_slow) ? " off" : "";
-  const roTag = roPersonal
-    ? ` <span class="badge b-mute tag-sm" data-personal-owner-tag="1">${esc(t("common.hst_personal_owner_tag", {name: h.owner || t("common.hst_other_ro_tag")}))}</span>`
-    : (roHost && canUseFullScope() ? ` <span class="badge b-mute tag-sm">${esc(t("common.hst_other_ro_tag"))}</span>` : "");
+  const pTag = roPersonal ? personalOwnerTagHtml(h) : "";
+  const roTag = pTag
+    ? ` ${pTag}`
+    : (isAdminRoHost(h) && canUseFullScope() ? ` <span class="badge b-mute tag-sm">${esc(t("common.hst_other_ro_tag"))}</span>` : "");
   const clickTarget = DH.host(h.id);
   const mainAttr = isPage ? "" : ` tabindex="0" role="button" data-go="${esc(clickTarget)}" aria-label="${esc(t("member.home_host_detail_aria", {name: h.label || h.id}))}"`;
   const pinHtml = opts.pinnable ? pinBtn("host", h.id, h.label || h.id, !!opts.pinned) : "";
@@ -933,7 +934,7 @@ function hostCompactRow(h, opts = {}) {
   const offCls = !info || (!h.worker_up && !h.worker_slow) ? " off" : "";
   const clickTarget = DH.host(h.id);
   const roPersonal = isOtherPersonalHost(h);
-  const roTag = roPersonal ? `<span class="badge b-mute tag-sm" data-personal-owner-tag="1">${esc(t("common.hst_personal_owner_tag", {name: h.owner || t("common.hst_other_ro_tag")}))}</span>` : "";
+  const roTag = roPersonal ? personalOwnerTagHtml(h) : "";
   const pinHtml = opts.pinnable !== false ? pinBtn("host", h.id, h.label || h.id, !!opts.pinned) : "";
   return `<div class="hrow${offCls}${sel}${opts.pinned ? " pinned" : ""}" data-hid="${esc(h.id)}" data-mk="hr:${esc(h.id)}"><div class="hrow-main" tabindex="0" role="button" data-go="${esc(clickTarget)}" aria-label="${esc(t("member.home_host_detail_aria", {name: h.label || h.id}))}">`
     + `<div class="hrow-l">${pinHtml}<span class="cdot" style="background:${hostDot(h)}"></span><b class="hrow-name">${esc(h.label || h.id)}</b>${hostStateBadge(h, now)}${roTag}${tagsHtml ? `<span class="hrow-tags">${tagsHtml}</span>` : ""}</div>`

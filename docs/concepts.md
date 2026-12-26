@@ -158,7 +158,7 @@
 | 146 | 账号、会话、令牌 | `users.check` / `ident` / `can_ops` | [→](concepts/access.md#c146) |
 | 147 | 路由权限单源表、HTTP 分派 | `serve.ROUTES`、`serve.route_of` | [→](concepts/access.md#c147) |
 | 148 | 对象所有权 | `users.owner_of` / `can_write_project` / `can_manage_project_lifecycle` / `can_manage_pool` / `need_room` / `can_manage_host` / `need_host_manage` / `is_non_owner_personal` / `can_host_project` / `need_host_project` / `need_project_read` / `need_project` / `need_host` / `need_list` / `need_reg` / `need_pause` / `need_holder` | [→](concepts/access.md#c148) |
-| 149 | 多用户/管理员快照投影 | `users.access`、`users.read_viewer`、`users._view_scope`、`users.record_filter`、`users.observation`、`objReadonly`/`canWrite`（common.js）、`viewScope`/`withScope`/`OTHER_PROJS`（overview_js/core.js）、`otherProjsDrawer`（overview_js/project.js）、`colabIsObserver`（overview_js/colab.js） | [→](concepts/access.md#c149) |
+| 149 | 多用户/管理员快照投影 | `users.access`、`users.read_viewer`、`users._view_scope`、`users.record_filter`、`users.observation`、`objReadonly`/`isAdminRo*`/`personalOwnerTagHtml`/`canWrite`（common.js）、`viewScope`/`withScope`/`OTHER_PROJS`（overview_js/core.js）、`otherProjsDrawer`（overview_js/project.js）、`colabIsObserver`（overview_js/colab.js） | [→](concepts/access.md#c149) |
 | 150 | 个人推送配置与发送及未配推送/未连 CLI 引导判定 | `push.preferences`、`service.set_user_push` / `user_push` / `push_view` / `user_push_test` / `notify` | [→](concepts/access.md#c150) |
 | 151 | 客户端分发、自动更新 | `dist.wheel` / `install_sh` / `skill_sync` | [→](concepts/access.md#c151) |
 | 152 | 页面身份裁剪 | `users.me` | [→](concepts/access.md#c152) |
@@ -180,7 +180,7 @@
 | 168 | 页面渲染、数据注入与模块静态资源 | `collect.render_page`、`collect.static_assets` | [→](concepts/ui.md#c168) |
 | 169 | 页面租期文字与剩余时间格式化 | `leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText` | [→](concepts/ui.md#c169) |
 | 170 | 悬停提示与双页 KPI 明细抽屉 | `TIP` / `placeTip` / `viewBand` / `showTip` / `pinTip` / `flashTip` / `hideTip` / `tipCheck` / `tipBind` | [→](concepts/ui.md#c170) |
-| 171 | 工作台导航 | `isAdminView` / `navModel` / `addHostItem` / `canAddHost` / `tabbarDefaults` / `tabbarCatalog` / `tabbarSlots` / `tabbarEditAct` / `projPop` | [→](concepts/ui.md#c171) |
+| 171 | 工作台导航 | `isAdminView`（common.js）、`navModel` / `addHostItem` / `canAddHost` / `tabbarDefaults` / `tabbarCatalog` / `tabbarSlots` / `tabbarEditAct` / `projPop` | [→](concepts/ui.md#c171) |
 | 172 | 前端路由、历史记录与抽屉底页叠加 | `nav` / `route` / `parsePage` / `parseDrw` / `pageHref` / `baseRoute` / `BG` / `closeDrw` | [→](concepts/ui.md#c172) |
 | 173 | 测试多主机夹具与隔离缝 | `tests/fixtures.Hosts`、`touch_changed`、`no_host` | [→](concepts/core.md#c173) |
 | 174 | 测试看板鉴权与离线按身份预览 | `tests/fixtures.make_token` / `login` / `bearer_opener` | [→](concepts/core.md#c174) |

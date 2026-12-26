@@ -506,6 +506,15 @@ const isOtherPersonalHost = h => {
   return !!(h.owner && ME?.name && !_sameUser(h.owner, ME.name));
 };
 const isReadonlyHost = h => !!(h && (objReadonly(h) || isOtherPersonalHost(h)));
+const isAdminView = () => !LIVE || !!ME?.admin;    // 当前视角是否为管理员（离线静态快照按管理员视角展示）
+// 管理员排障只读提示门控：与 isReadonly*（「无管理写权」）严格分离，普通用户（LIVE && !ME?.admin）绝不显示排障只读徽章/横幅
+const isAdminRoProject = p => isAdminView() && isReadonlyProject(p);
+const isAdminRoPool = p => isAdminView() && isReadonlyPool(p);
+const isAdminRoPersonalHost = h => isAdminView() && isOtherPersonalHost(h);
+const isAdminRoHost = h => isAdminView() && isReadonlyHost(h);
+const personalOwnerTagHtml = h => h?.owner
+  ? `<span class="badge b-mute tag-sm" data-personal-owner-tag="1">${esc(t("common.hst_personal_owner_tag", {name: h.owner}))}</span>`
+  : "";
 const canOps = () => LIVE && !!ME?.ops;
 const canChangeProjectOwner = () => LIVE && !!ME?.admin && !!ME?.account;
 const canWrite = pid => {

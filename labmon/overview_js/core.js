@@ -1,5 +1,4 @@
 const LANOFF = () => D.lan?.ok === false;          // 本机不在内网（看板连不上平台与任何一台服务器）
-const isAdminView = () => !LIVE || !!ME?.admin;    // 当前视角是否为管理员（离线静态快照按管理员视角展示）
 const canUseFullScope = () => !!(LIVE && ME?.admin);
 let VIEW_SCOPE = "default";                        // 管理员两层只读排障范围（仅 "default" | "all"；普通用户始终 "default"）
 const viewScope = () => (canUseFullScope() && VIEW_SCOPE === "all" ? "all" : "default");
@@ -1454,10 +1453,11 @@ function topbar(r, colab = null) {
     const meta = !p ? D.proj_meta?.[r.id] : null;
     const op = otherProjOf(r.id);
     const isOtherProj = (!p && !!(meta || op)) || isReadonlyProject(p);
+    const isOtherProjRo = isAdminView() && isOtherProj;
     const writable = canWrite(r.id), busy = BUSY || fs?.busy;
     const ownerLbl = p?.owner || meta?.person || op?.owner || "";
     const pCrumbs = isOtherProj ? [{label: t("common.nav_home"), href: "#/"}, {label: t("common.nav_pool"), href: "#/pool"}] : [{label: t("common.nav_home"), href: "#/"}];
-    const otherBadge = isOtherProj
+    const otherBadge = isOtherProjRo
       ? `<span class="badge b-mute proj-other-tag" ${tip(t("common.core_other_proj_tip"))}>${esc(ownerLbl ? t("common.core_other_proj_ro_banner", {name: ownerLbl}) : t("common.core_other_proj_ro_unnamed"))}</span>`
       : "";
     return annHtml + `<div class="project-title">${crumbHtml(pCrumbs)}${projectColorDot(D.colors?.[r.id] || color(r.id))}<h1 ${tip(title)}>${esc(title)}</h1>${otherBadge}</div>
