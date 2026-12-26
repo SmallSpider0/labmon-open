@@ -151,6 +151,65 @@ class JointCommitTest(JointBase, LargeTest):
         self.assertFalse(PJ.compute_scope("demo")["static_hosts"])
         self._http_lifecycle("A,B")
 
+    def test_pool_only_before_collection(self):
+        PJ.set_compute("demo", ["pool:A", "pool:B"], "u1")
+        CF.save_pool("C", hosts=["nodeC"], members=[])
+        self.assertFalse(PO.domain_hosts("demo"))
+        self.token = make_token("u1", "user", ("read", "project"))
+        q = dict(project="demo", host="domain", jobs="batch.txt")
+        args = dict(host="domain", project="demo", args=[str(self.root), q["jobs"]])
+        path = "queue/ls?project=demo&host=domain&jobs=batch.txt"
+        self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=self.local_op))
+        for h in self.snap["hosts"]:
+            h.update(worker_up=True, error=None, home=str(self.home))
+            h["status"].update(info=dict(gpus=[dict(i=0, total=48000)]))
+        res = self.request("queue/new", dict(q, pools="auto"))
+        self.assertEqual(res["pools"], ["A", "B"])
+        # 模拟登记前开始的采集在登记后才落盘。
+        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+        self.assertEqual(ST.snapshot()["regs"], [])
+        self.request("queue/add", dict(q, line="run | true # vram=4"))
+        queue, = self.request(path)["queues"]
+        self.assertEqual((queue["root"], queue["jobs"], queue["joint"]), (str(self.root), q["jobs"], res["joint"]))
+        self.assertEqual([r["name"] for r in queue["rows"]], ["run"])
+        fit = self.request("worker/fit", dict(args, list=True))
+        self.assertEqual(fit["rows"][0]["fit"], {"A": "ok", "B": "ok"})
+        self.request("queue/par", dict(q, par=3))
+        self.assertEqual(self.request(path)["queues"][0]["par"], 3)
+        self.request("worker/rm", dict(args, project="other"), 403)
+        with mock.patch.object(self, "token", make_token("u2", "user", ("read", "project"))):
+            self.request(path, code=403)
+            self.request("worker/rm", args, 403)
+        self.assertEqual(ST.snapshot()["regs"], [])
+        self.assertEqual(self.request("worker/rm", args)["rc"], 0)
+        self.assertFalse(JT._index()[str(self.home)]["lists"])
+        self.assertFalse(self.auth()["grants"])
+        self.assertFalse(list(self.directory.glob("*.json")))
+
+    def test_worker_add_before_collection(self):
+        self.token = make_token("u1", "user", ("read", "project"))
+        self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=self.local_op))
+        root, jobs = str(self.root), "general.txt"
+        (self.root / jobs).write_text("one | true\ntwo | true\n")
+        args = dict(host="domain", args=[root, jobs])
+        self.assertEqual(self.request("worker/add", dict(args, project="demo", pools="auto"))["rc"], 0)
+        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+        with mock.patch.object(JT, "_exchange", side_effect=subprocess.TimeoutExpired("register", 1)):
+            with self.assertRaisesRegex(CF.ConfigError, "待确认"):
+                self.register(jobs="large.txt")
+        self.assertFalse(PO.domain_reg_homes("demo", self.snap, root, "large.txt"))
+        self.assertFalse(PO.domain_reg_homes("demo", self.snap, root + "/other", jobs))
+        self.assertFalse(PO.domain_reg_homes("other", self.snap, root, jobs))
+        self.assertEqual(PO.domain_home("demo", snap=self.snap), str(self.home))
+        with self.assertRaisesRegex(CF.ConfigError, "待确认"):
+            list(JT.project_regs("demo"))
+        self.request("queue/move", dict(project="demo", from_host="domain", to_host="domain",
+                                        from_jobs=jobs, to_jobs=jobs, names=["two"], before="one"))
+        queue, = self.request("queue/ls?project=demo")["queues"]
+        self.assertEqual([r["name"] for r in queue["rows"]], ["two", "one"])
+        self.assertEqual(self.request("worker/rm", args)["rc"], 0)
+        self.assertFalse(PO.domain_reg_homes("demo", self.snap))
+
     def test_user_http(self):
         self._with_personal_host()
         self._http_lifecycle("auto")
@@ -268,6 +327,7 @@ class JointCommitTest(JointBase, LargeTest):
         args = dict(host="domain", project="demo", args=[str(self.root), "batch.txt"])
         fit = self.request("worker/fit", dict(args, list=True))
         self.assertEqual(fit["rows"][0]["fit"], {"A": "nofit", "B": "ok"})
+        snap["regs"] = []  # 运行状态已到，登记采集仍滞后。
         run = snap["hosts"][1]["status"]
         run["running"] = [dict(name="r1", project="demo", pid=123, root=str(self.root), queue=q["jobs"],
                                shared="domain", joint=res["joint"], pool="B", t0=util.now())]

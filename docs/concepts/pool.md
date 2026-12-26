@@ -56,6 +56,7 @@
 
 `queue new domain` 和 `worker add domain` 传 `--pools auto` 或 `--pools A,B` 时共用 `joint.register`。`projects.compute_view` 用 `pool.joint_ready` 按盘列出候选，提交用 `joint_eligibility` 和实盘目录再核对。纯池成员无需自用机。普通 `pool:<id>` 和 `domain` 保持原有范围。
 
+- `joint.reg_rows` 先读已提交的 `lists`，再读快照登记，供域定位、队列操作与清单归属核对共用。待确认的 `registering` 不参与定位，归档仍由 `joint.project_regs` 拦截。
 - `pool.joint_eligibility` 通过项目主人的 `projects.compute_scope` 取逻辑池，按当前成员资格、`config.home_key`、目录围栏和整池协议能力过滤。独占池也只走逻辑引用。账号失效不能按管理员求值，无主项目限实验室池。登记和显式换主通过 `users.account_uid` 绑定账号代次，换主需盘上确认资格和目录后才更新读取身份。有主人的旧登记缺少 UID 时无法证明账号连续性，停止授权和读取。同名重建不继承授权。
 - `auto` 在登记时展开，显式列表不得夹带未授权池。新登记至少两个不同池，跨盘要指定同盘子集。每份清单独立保存上界，增池不扩大，撤权后可剩一个池或暂时没有消费机。删除池时在 `overview/joint.json` 按登记永久移除其资格，同名重建不继承。最后一个消费池沿用默认删除阻拦。
 - `pool.config_change` 识别配置变动。`joint.change` 在主节点持配置锁时先停止续发，对相关盘全部提交空授权，再写配置并重算剩余授权。盘不可达时不提交配置，报告尚未同步。配置已写但恢复失败时明确报告，旧授权已作废。索引记录确认回执，认领复核以[共享盘授权](worker.md#c110)为准。

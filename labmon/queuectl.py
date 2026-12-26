@@ -1075,7 +1075,8 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
     norm_j = WP.norm_path(jobs.strip())
     matches: list[tuple[bool, dict]] = []
     foreign: list[str] = []
-    for x in (snap or {}).get("regs") or []:
+    rows = JT.reg_rows(snap, project) if hid == WP.DOMAIN else (snap or {}).get("regs") or []
+    for x in rows:
         xh = str(x.get("host") or "")
         xhome = x.get("home") or None
         x_stale = bool(x.get("stale"))
@@ -1234,10 +1235,11 @@ def _peer_queues(src: dict, snap: dict | None) -> list[list[str]]:
 
     peer_queues: list[list[str]] = []
     seen_peers: set[tuple[str, str, str]] = set()
-    for x in (snap or {}).get("regs") or []:
+    for x in JT.reg_rows(snap):
         xh = str(x.get("host") or "")
         x_sa = bool(x.get("standalone"))
-        xhome = x.get("home").rstrip("/") if isinstance(x.get("home"), str) and x.get("home") else None
+        home = x.get("home")
+        xhome = home.rstrip("/") if isinstance(home, str) and home else None
         if src_sa:
             if xh != src_host:
                 continue
@@ -1491,7 +1493,8 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
     adm_projs = U.admin_projects(who) if (who is not None and who.role == "admin") else None
     blocked_personal = False
     found_by_key: dict[tuple[str, str, str], tuple[bool, dict]] = {}
-    for x in (snap or {}).get("regs") or []:
+    rows = JT.reg_rows(snap, project) if not host or host == WP.DOMAIN else (snap or {}).get("regs") or []
+    for x in rows:
         xh = str(x.get("host") or "")
         xhome = x.get("home") or None
         x_stale = bool(x.get("stale"))
@@ -2317,7 +2320,7 @@ def _infer_project_root(
         return source["root"], bool(source.get("auto_inferred"))
     cand_roots: set[str] = set()
     wh_norm = target_home.rstrip("/") if isinstance(target_home, str) and target_home else None
-    for x in (snap or {}).get("regs") or []:
+    for x in JT.reg_rows(snap, project):
         xh = str(x.get("host") or "")
         x_sa = bool(x.get("standalone"))
         if standalone:
@@ -2478,7 +2481,7 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
     norm_r = WP.norm_path(root.strip()) if root else None
     matches: list[tuple[bool, dict]] = []
     foreign: list[str] = []
-    for x in (snap or {}).get("regs") or []:
+    for x in JT.reg_rows(snap):
         xh = str(x.get("host") or "")
         xhome = x.get("home") or None
         x_stale = bool(x.get("stale"))
@@ -2801,7 +2804,7 @@ def _kill_targets(who: U.Ident | None, project: str, hid: str, snap: dict | None
             and CF.home_key({"id": WP.DOMAIN, "worker_home": e["home"]}) == dk
             and any(isinstance(j, dict) and j.get("project") == project and j.get("shared") == WP.DOMAIN for j in (e.get("status") or {}).get("running") or [])]))
         if not target_hosts and any(q.get("project") == project and q.get("joint")
-                                    for x in (snap or {}).get("regs") or [] for q in x.get("queues") or []):
+                                    for x in JT.reg_rows(snap, project) for q in x.get("queues") or []):
             raise QueueError(409, "没有找到正在运行的联合任务，请刷新清单状态")
         if not target_hosts:
             raise QueueError(409, f"项目 {project} 的可用算力里没有 {dom_home} 这块盘上的主机，也没有在跑它的域任务的主机")
