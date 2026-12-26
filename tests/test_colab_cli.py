@@ -280,6 +280,13 @@ class ColabCliVersionTest(SmallTest):
 class ColabNewTimeoutAndEnvTest(SmallTest):
     """#1561：区分 colab new 申请超时与网络瞬态抖动，并校验 CC.colab env 透传兼容性。"""
 
+    def test_new_only_retries_explicit_refusal(self):
+        for message in ("HTTP 412", "HTTP 429", "HTTP 400", "not authenticated",
+                        "Error: No such option: --bad", "too many active sessions"):
+            self.assertTrue(CC.new_refused(CC.classify_error(message, command="new")), message)
+        for message in ("ENOSPC", "failed to save session", "HTTP 503", "offline", "TimeoutExpired", ""):
+            self.assertFalse(CC.new_refused(CC.classify_error(message, command="new")), message)
+
     def test_classify_new_timeout_vs_transient(self) -> None:
         timeout_cases = (
             "TimeoutExpired: timed out after 90.0 seconds",

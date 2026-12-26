@@ -411,7 +411,7 @@ class ProviderLocalState:
             "control_gen": 0,
             "sample_seq": 0,
             "drive_attempts": {}, "drive_probe": {}, "colab_cli": {},
-            "inflight_ops": {},
+            "inflight_ops": {}, "pending_creates": {},
             "pending_acks": {},
             "completed_ops": {},
             "managed_sessions": {}, "web_bindings": {}, "guard_events": {}, "outage": {},
@@ -435,7 +435,7 @@ class ProviderLocalState:
         st["sample_seq"] = int(raw_sseq)
         if raw.get("pool_id", self.pool_id) != self.pool_id:
             raise ValueError("供给端状态不属于本池")
-        for field in ("drive_attempts", "drive_probe", "colab_cli", "inflight_ops", "pending_acks", "completed_ops", "managed_sessions", "web_bindings", "guard_events", "outage"):
+        for field in ("drive_attempts", "drive_probe", "colab_cli", "inflight_ops", "pending_creates", "pending_acks", "completed_ops", "managed_sessions", "web_bindings", "guard_events", "outage"):
             if field not in raw:
                 continue
             val = raw[field]
@@ -445,12 +445,26 @@ class ProviderLocalState:
             for k, v in val.items():
                 if not isinstance(v, dict):
                     raise ValueError(f"Provider 本地状态字段 {field}[{k!r}] 损坏（非对象）：{self.path}")
+                if field == "pending_creates" and (v.get("op") != "new" or not v.get("session_name")
+                                                    or not isinstance(v.get("ack"), dict) or v["ack"].get("op_id") != k):
+                    raise ValueError("供给端未决开卡记录损坏")
                 if field == "inflight_ops":
                     op_v = v.get("op")
                     if not isinstance(op_v, str) or not op_v.strip():
                         raise ValueError(f"Provider 本地状态 inflight_ops[{k!r}] 缺少合法 op：{self.path}")
                 parsed_map[str(k)] = dict(v)
             st[field] = parsed_map
+        # 旧版 CLI 成功即记托管，缺端点时只保留原操作的成功凭证，避免把匿名卡当成丢名热卡。
+        # 旧申请结清且备份过期后可删。
+        for oid, rec in st["inflight_ops"].items():
+            name = rec.get("session_name")
+            if rec["op"] != "new" or not name:
+                continue
+            local = st["managed_sessions"].get(name) or {}
+            if (local.get("origin_op_id") == oid and local.get("managed") and not local.get("adopted")
+                    and not local.get("endpoint") and not local.get("instance_id") and not local.get("launch_op_id")):
+                rec["cli_succeeded"] = True
+                del st["managed_sessions"][name]
         return st
 
     def web_bindings(self, bindings=None):
@@ -539,9 +553,11 @@ class ProviderLocalState:
                 self._save_unlocked()
             return True
 
-    def completed_result(self, op_id: str) -> dict[str, Any] | None:
+    def completed_result(self, op_id: str, *, include_pending: bool = False) -> dict[str, Any] | None:
         with self._lock:
             res = self.data["completed_ops"].get(op_id)
+            if include_pending and res is None:
+                res = self.data["pending_creates"].get(op_id, {}).get("ack")
             return dict(res) if isinstance(res, dict) else None
 
     def mark_inflight(self, op_id: str, rec: Mapping[str, Any]) -> None:
@@ -591,14 +607,40 @@ class ProviderLocalState:
     ) -> None:
         """持久化待确认回执（仅在收到看板确认后才清除；probe_error 等不确定态传 keep_inflight=True 保留在途记录防重投二次启动，P1-04/P1-Q04）。"""
         with self._lock:
-            if not keep_inflight:
-                self.data["inflight_ops"].pop(op_id, None)
+            rec = None if keep_inflight else self.data["inflight_ops"].pop(op_id, None)
             payload = dict(ack_body)
             payload.pop("_done_at", None)
             self.data["pending_acks"][op_id] = payload
-            if record_completed:
+            if (rec and rec["op"] == "new" and not payload.get("ok")
+                    and not CC.new_refused(payload.get("error_kind", ""))):
+                # 和待发回执一次落盘，网络确认只清回执，不能丢创建意图。
+                self.data["pending_creates"][op_id] = dict(rec, ack=payload)
+            elif record_completed:
                 self.data["drive_attempts"].pop(op_id, None)
                 self._complete_unlocked(op_id, payload, now)
+            self._save_unlocked()
+
+    def pending_creates(self, *, include_inflight=False):
+        with self._lock:
+            records = dict(self.data["pending_creates"])
+            if include_inflight:
+                records.update((oid, rec) for oid, rec in self.data["inflight_ops"].items() if rec["op"] == "new")
+            return {oid: dict(rec) for oid, rec in records.items()}
+
+    def bind_created(self, oid, intent, item):
+        """只把本次 CLI 成功保存的会话绑定到完整列表中的唯一端点。"""
+        with self._lock:
+            rec = self.data["pending_creates"].get(oid) or self.data["inflight_ops"].get(oid)
+            name, ep = item["name"], item.get("endpoint")
+            if not rec or rec["op"] != "new" or name != rec["session_name"] or not valid_endpoint(ep):
+                return
+            managed = self.data["managed_sessions"]
+            if name in managed or intent.get("cli_succeeded") is not True:
+                return
+            if any(c.get("endpoint") == ep for c in (*managed.values(), *self.data["web_bindings"].values())):
+                return
+            managed[name] = dict(managed=True, adopted=False, origin_op_id=oid, endpoint=ep,
+                                 started_at=rec.get("started_at"), accel=item["accel"], high_mem=item["high_mem"])
             self._save_unlocked()
 
     def get_inflight(self, op_id: str) -> dict[str, Any] | None:
@@ -606,10 +648,16 @@ class ProviderLocalState:
             rec = self.data["inflight_ops"].get(op_id)
             return dict(rec) if isinstance(rec, dict) else None
 
-    def clear_pending_ack(self, op_id: str) -> None:
+    def clear_pending_ack(self, op_id: str | None = None, *, resolved=(), now=0.0) -> None:
+        """心跳和只读回执都可带回原操作结论。只清已结案的意图，保留回执防重投。"""
         with self._lock:
-            if op_id in self.data["pending_acks"]:
-                self.data["pending_acks"].pop(op_id, None)
+            changed = op_id is not None and self.data["pending_acks"].pop(op_id, None) is not None
+            for oid in resolved:
+                rec = self.data["pending_creates"].pop(oid, None)
+                if rec:
+                    self._complete_unlocked(oid, rec["ack"], now)
+                    changed = True
+            if changed:
                 self._save_unlocked()
 
     def pending_ack_items(self, *, drive=False) -> list[tuple[str, dict[str, Any]]]:
@@ -670,7 +718,7 @@ class ProviderLocalState:
         with self._lock:
             managed = self.data["managed_sessions"]
             pending = set()
-            for field in ("inflight_ops", "pending_acks"):
+            for field in ("inflight_ops", "pending_creates", "pending_acks"):
                 for op_id, rec in self.data[field].items():
                     pending.add(op_id)
                     names.add(rec.get("session_name"))
@@ -1095,6 +1143,8 @@ class ColabHostDaemon:
 
     def _sample_sessions(self) -> tuple[list[dict[str, Any]], str | None, str, str, int, float]:
         """采集一次 `colab sessions` 并在采集瞬间固化 (sample_id, sample_seq, observed_at)（清单 3 / P0-V03）。"""
+        # 仅使用采样开始前已返回成功的申请，防止并行心跳拿旧列表补写归属。
+        creates = self.state.pending_creates(include_inflight=True)
         raw_s, ls_err, ls_kind = list_colab_sessions(
             self.runner, self.colab_bin, colab_config=self.colab_config, colab_auth=self.colab_auth, wait=self.sleep,
             on_notice=self._note_cli_update_notice,
@@ -1103,6 +1153,11 @@ class ColabHostDaemon:
         mono = time.monotonic()
         self.watchdog.observe_google(ok=ok, mono=mono)
         if ok:
+            if creates:
+                named = {s["name"]: s for s in raw_s if s["name"] != "?"}
+                for oid, rec in creates.items():
+                    if rec.get("session_name") in named:
+                        self.state.bind_created(oid, rec, named[rec["session_name"]])
             cards = self._session_cards()
             self._live_names = {session_key(s, cards) for s in raw_s}
             if not self._local_ambiguous(raw_s):
@@ -1227,13 +1282,16 @@ class ColabHostDaemon:
 
     def _enrich_sessions(self, raw_sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
         m_map = self.state.managed_sessions()
+        creates = self.state.pending_creates()
         pending = {x.get("session_name") for _, x in self.state.inflight_items() + self.state.pending_ack_items()}
         out: list[dict[str, Any]] = []
         for s in raw_sessions:
             item = dict(s)
             key = session_key(item, m_map)
             loc = m_map.get(key)
-            if loc:
+            if loc and loc.get("endpoint") and loc["endpoint"] != item.get("endpoint"):
+                item["local_busy"] = True
+            elif loc:
                 # 只沿用同一端点的开卡记录，收编后的进程启动时间不能代表 VM 出生时间。
                 if loc.get("endpoint") and loc["endpoint"] == item.get("endpoint") and not loc.get("adopted"):
                     item.setdefault("started_at", loc.get("started_at"))
@@ -1241,11 +1299,19 @@ class ColabHostDaemon:
                 item["host_id"] = loc.get("host_id")
                 item["instance_id"] = loc.get("instance_id")
                 item["remote_pid"] = loc.get("remote_pid")
-                item.update({k: loc.get(k) for k in ("origin_op_id", "lease_gen", "attempt_id")})
+                item.update({k: loc.get(k) for k in ("lease_gen", "attempt_id")})
+                if loc.get("endpoint"):
+                    item["origin_op_id"] = loc.get("origin_op_id")
+                    # 看板尚无热卡时，也只按本机已确权的原端点恢复丢失的名称。
+                    if item["name"] == "?" and key != "?" and item["origin_op_id"] in creates:
+                        item["name"] = key
                 item["guard_state"] = loc.get("last_guard_state") or ""
                 item["local_busy"] = bool(key in pending or (loc.get("launch_op_id") and item["guard_state"] != "idle") or not loc.get("endpoint")
                                           or loc["endpoint"] != item.get("endpoint"))
             else:
+                # 名称前缀只标记候选，不能替代本机托管凭证。
+                if any(rec["session_name"] == key for rec in creates.values()):
+                    item["managed"] = False
                 item.setdefault("adopted", False)
             out.append(item)
         return out
@@ -1469,10 +1535,16 @@ class ColabHostDaemon:
             )
         code, resp = self.transport.request("POST", "/api/colab/provider/ack", clean_ack, timeout=30.0)
         if op_id and (code == 200 or code in (400, 403)):
-            self.state.clear_pending_ack(op_id)
+            self._accept_ack(op_id, clean_ack, code, resp)
         elif code != 200:
             _host_log(f"ACK 投递暂未成功（op={clean_ack.get('op')} op_id={op_id} code={code}），已保留待重发")
         return code, resp
+
+    def _accept_ack(self, op_id, ack, code, resp):
+        detail = resp.get("detail") if code == 200 and ack.get("op") == "sessions" else None
+        resolved = detail.get("resolved_create_ids", ()) if isinstance(detail, Mapping) else ()
+        attempt = ack.get("attempt_op_id")
+        self.state.clear_pending_ack(op_id, resolved=[attempt] if attempt and attempt in resolved else (), now=self.clock())
 
     def _flush_pending_acks(self, *, drive=False) -> int:
         """冲刷本地持久化的未确认 pending_acks，返回本次成功送达数（P1-04）。"""
@@ -1480,7 +1552,7 @@ class ColabHostDaemon:
         for op_id, ack in self.state.pending_ack_items(drive=drive):
             code, _resp = self.transport.request("POST", "/api/colab/provider/ack", ack, timeout=30.0)
             if code == 200 or code in (400, 403):
-                self.state.clear_pending_ack(op_id)
+                self._accept_ack(op_id, ack, code, _resp)
                 if code == 200:
                     sent += 1
             elif code in _ACK_BOARD_DOWN_CODES:
@@ -1546,6 +1618,7 @@ class ColabHostDaemon:
             eff_sid = sample_id
             eff_sseq = sample_seq
             eff_obs = observed_at
+            pending_before = self.state.pending_creates()
             if sessions is None:
                 managed_before = self.state.managed_sessions()
                 raw_s, ls_err, _kind, eff_sid, eff_sseq, eff_obs = self._sample_sessions()
@@ -1567,6 +1640,10 @@ class ColabHostDaemon:
             ambiguous = self._local_ambiguous(sessions)
             if eff_ok and not ambiguous:
                 self._add_observed_births(sessions, eff_sseq, eff_obs)
+            # 采样中途才退出 CLI 的申请仍按在途上报，这份快照不能证明它未开卡。
+            inflight = {oid for oid, _ in self.state.inflight_items()}
+            pending_now = self.state.pending_creates()
+            inflight.update(pending_now.keys() - pending_before.keys())
             body: dict[str, Any] = {
                 "version": HOST_VERSION,
                 "os": f"{PYPLAT.system().lower()}/{PYPLAT.machine().lower()}",
@@ -1582,7 +1659,8 @@ class ColabHostDaemon:
                 "owner_folder_id": self.sharing.runtime[1]["owner_id"] if self.sharing.runtime else None,
                 "sync_receipts": self.auto_sync.receipts(),
                 "drive_available": bool(self.drive_auth is not None or self.sharing.runtime is not None or CD.has_local_drive_auth()),
-                "inflight_ops": [k for k, _ in self.state.inflight_items()],
+                "inflight_ops": sorted(inflight),
+                "pending_create_ids": list(pending_now),
                 "sessions_ok": eff_ok,
                 "sessions_ambiguous": ambiguous,
                 "unnamed_session_count": unnamed_session_count(sessions, self._session_cards()),
@@ -1613,6 +1691,8 @@ class ColabHostDaemon:
                 if not (resp.get("duplicate_sample") or resp.get("stale_sample")):
                     if (resp.get("ok") and body["sessions_complete"] and resp.get("reconcile_accepted")
                             and body["recovery_gen"] == self.recovery.generation):
+                        if resolved := resp.get("resolved_create_ids"):
+                            self.state.clear_pending_ack(resolved=pending_now.keys() & resolved, now=self.clock())
                         self.state.web_bindings(resp.get("web_bindings") or {})
                         if managed_before:
                             self.state.prune_managed_sessions(managed_before, sessions)
@@ -1661,27 +1741,14 @@ class ColabHostDaemon:
         has_amb = self._local_ambiguous(sessions)
         reconciled_ops: list[dict[str, Any]] = []
         mutated_sessions = False
-        now = self.clock()
-        for op_id, rec in ([] if has_amb else self.state.inflight_items()):
+        for op_id, rec in self.state.inflight_items():
             op = str(rec.get("op") or "")
+            if has_amb and (op != "new" or _has_ambiguous_sessions(sessions)):
+                continue
             sname = str(rec.get("session_name") or "")
             if op == "new":
-                found = by_name.get(sname)
-                if found is not None:
-                    self.state.note_managed_session(sname, {"managed": True, "adopted": False, "started_at": now, "origin_op_id": op_id, "endpoint": found["endpoint"]})
-                    ack_body: dict[str, Any] = {
-                        "op_id": op_id, "op": "new", "ok": True, "reconciled": True,
-                        "session_name": sname, "endpoint": found["endpoint"],
-                        "accel": found["accel"], "high_mem": found["high_mem"],
-                    }
-                else:
-                    ack_body = {
-                        "op_id": op_id, "op": "new", "ok": False, "reconciled": True,
-                        "session_name": sname, "error_kind": "lost",
-                        "sessions_ambiguous": has_amb,
-                        "error": f"供给侧重启对账确认会话 {sname} 未在 Colab 服务端创建",
-                    }
-                self._deliver_ack(op_id, ack_body, record_completed=True)
+                ack_body = dict(self._new_result(op_id, sname, by_name.get(sname)), reconciled=True)
+                self._deliver_ack(op_id, ack_body)
                 reconciled_ops.append(ack_body)
             elif op == "launch_worker":
                 # 重启与同编号重投共用只读复核，同批较早的停卡可能已撤销收编。
@@ -1778,19 +1845,28 @@ class ColabHostDaemon:
             self.auto_sync.reconcile(response.get("sync_assignments", []), hb_sessions)
         return {"ok": self.reconciled, "sessions": sessions, "reconciled_ops": reconciled_ops}
 
+    def _new_result(self, op_id, name, found):
+        local = self.state.managed_sessions().get(name) or {}
+        base = dict(op_id=op_id, op="new", session_name=name)
+        if (found and local.get("origin_op_id") == op_id and valid_endpoint(local.get("endpoint"))
+                and local["endpoint"] == found.get("endpoint")):
+            return dict(base, ok=True, endpoint=found["endpoint"], accel=found["accel"], high_mem=found["high_mem"])
+        return dict(base, ok=False, error_kind="unverified")
+
     def _exec_new(self, op_id: str, payload: Mapping[str, Any], control_gen: int | None) -> dict[str, Any]:
         sname = str(payload.get("session_name") or "").strip()
         accel = str(payload.get("accel") or "T4").strip()
         high_mem = bool(payload.get("high_mem"))
+        if accel.upper() not in GPU_ACCELS | TPU_ACCELS | {"CPU"}:
+            return dict(op_id=op_id, op="new", ok=False, session_name=sname, error_kind="preflight")
         if self._live_names is not None and sname in self._live_names:
             return {"op_id": op_id, "op": "new", "ok": False, "error_kind": "forbidden", "error": "已有同名会话，取消申请"}
         if not sname or not CLP.is_managed_session_name(sname, owner=CLP.colab_pool_owner(self.pool_id)):
             return {"op_id": op_id, "op": "new", "ok": False, "error_kind": "forbidden", "error": "新建托管会话名必须带 labmon-pool- 前缀"}
         now = self.clock()
-        self.state.mark_inflight(op_id, {
-            "op": "new", "session_name": sname, "accel": accel, "high_mem": high_mem,
-            "started_at": round(now, 3), "control_gen": control_gen,
-        })
+        intent = dict(op="new", session_name=sname, accel=accel, high_mem=high_mem,
+                      started_at=round(now, 3), control_gen=control_gen)
+        self.state.mark_inflight(op_id, intent)
         _host_log(f"执行抢卡 new：op_id={op_id} accel={accel} high_mem={high_mem}")
         argv = build_colab_new_argv(self.colab_bin, sname, accel=accel, high_mem=high_mem,
                                     colab_config=self.colab_config, colab_auth=self.colab_auth)
@@ -1801,11 +1877,15 @@ class ColabHostDaemon:
         new_env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", DEFAULT_NEW_REQUEST_TIMEOUT_S)
         try:
             rc, out, err = CC.colab(self.runner, argv, DEFAULT_NEW_TIMEOUT_S, wait=self.sleep, idempotent=False, env=new_env)
+        except (FileNotFoundError, PermissionError):
+            return dict(op_id=op_id, op="new", ok=False, session_name=sname, error_kind="preflight")
         except subprocess.TimeoutExpired as exc:
             to_s = f": timed out after {exc.timeout} seconds" if exc.timeout is not None else ""
             rc, out, err = 1, "", f"TimeoutExpired{to_s}"
         except (OSError, subprocess.SubprocessError) as exc:
             rc, out, err = 1, "", str(exc)
+        if rc == 0:
+            self.state.mark_inflight(op_id, dict(intent, cli_succeeded=True))
         cur_v, lat_v = CC.extract_update_notice("\n".join(x for x in (out, err) if x))
         if cur_v or lat_v:
             self._note_cli_update_notice(cur_v, lat_v)
@@ -1818,20 +1898,13 @@ class ColabHostDaemon:
                 "error": CC.failure_summary(combined, kind, command="new"), "error_kind": kind,
                 **({"http_code": code_map[kind]} if kind in code_map else {}),
             }
-        self.state.note_managed_session(sname, {"managed": True, "origin_op_id": op_id, "adopted": False, "accel": accel, "high_mem": high_mem, "started_at": round(now, 3)})
         sessions, ls_err, _k, sid, sseq, obs_at = self._sample_sessions()
+        if ls_err or _has_ambiguous_sessions(sessions):
+            return self._new_result(op_id, sname, None)
         found = next((s for s in sessions if s["name"] == sname), None)
-        if found and not ls_err and not _has_ambiguous_sessions(sessions):
-            self.state.note_managed_session(sname, {"endpoint": found["endpoint"]})
-        else:
-            self.reconciled = False
-            self.recovery.request_recovery("等待新会话身份确认")
-            return {"op_id": op_id, "op": "new", "ok": False, "session_name": sname,
-                    "status": "probe_error", "error_kind": "probe_error", "error": "新会话身份尚未确认"}
-        res = {
-            "op_id": op_id, "op": "new", "ok": True, "session_name": sname,
-            "endpoint": found["endpoint"], "accel": found["accel"], "high_mem": found["high_mem"],
-        }
+        res = self._new_result(op_id, sname, found)
+        if not res["ok"]:
+            return res
         # 有未命名会话时先送明确回执，再用原采样上报，避免本次操作被当作未决。
         if unnamed_session_count(sessions, self._session_cards()):
             return dict(res, _sample=(sessions, sid, sseq, obs_at))
@@ -2434,7 +2507,7 @@ class ColabHostDaemon:
             self._deliver_ack(op_id, ack, record_completed=False)
             return ack
 
-        prev = self.state.completed_result(op_id)
+        prev = self.state.completed_result(op_id, include_pending=op == "new")
         # 确认未启动的回执也要去重，只有看板签发的下一轮才能重新执行。
         if (prev and op == "launch_worker" and prev.get("op") == op and launch_action(prev) == "launch_retry"
                 and not payload.get("probe_only") and payload.get("launch_retry") == prev.get("launch_retry", 0) + 1
@@ -2540,7 +2613,7 @@ class ColabHostDaemon:
         else:
             ack = {"op_id": op_id, "op": op, "ok": False, "error_kind": "forbidden", "error": f"不支持的操作：{op}"}
 
-        if op in ("new", "launch_worker", "stop", "drive_sync") and ack.get("status") == "probe_error":
+        if op in ("launch_worker", "stop", "drive_sync") and ack.get("status") == "probe_error":
             if op == "launch_worker":
                 retry = bool(ack.get("retryable"))
                 self._deliver_ack(op_id, ack, record_completed=retry, keep_inflight=not retry)

@@ -46,7 +46,7 @@ _MESSAGES = {
     "stop_guard": "未能核实远端看门狗", "stop_claim": "看门狗尚未允许释放",
     "stop_guard_version": "远端看门狗版本未确认",
     "stop_missing": "缺少实例或启动编号", "stop_unconfirmed": "远端报告回收，列表尚未确认",
-    "other": "调用失败",
+    "other": "调用失败", "unverified": "尚未确认新会话身份", "preflight": "开卡前检查失败",
 }
 _LEGACY_TRANSIENT_PREFIX = "网络瞬态抖动"
 _UNAVAILABLE_503_LABEL = "Colab 暂不可用 (503)"
@@ -612,6 +612,11 @@ def _map_http_code(code: str, command: str) -> str:
     return "transient"
 
 
+def new_refused(kind: str) -> bool:
+    """只允许分配前失败或明确拒绝的申请直接重试。两端共用，未知分类须核对。"""
+    return kind in ("session_cap", "capacity", "ineligible", "limited", "auth", "preflight", "forbidden")
+
+
 def classify_error(detail: str, *, command: str = "", http_code: object = None, error_kind: str = "") -> str:
     """统一解析本机 CLI 与供给端回执。只有明确会话限制才能把普通 412 升为账号拒绝。"""
     s = strip_traceback_frames(detail).lower()
@@ -621,6 +626,8 @@ def classify_error(detail: str, *, command: str = "", http_code: object = None, 
         return "limited"
     # 兼容匹配旧版/历史 google-colab-cli 的 colab login 报错文本
     auth = re.search(r"not authenticated|please run [`'\"]?colab login|invalid_grant|oauth.{0,40}expired|authentication required", s)
+    if command == "new" and not code and re.search(r"(?m)^\s*(?:error: )?(?:no such option:|invalid value for |missing option )", s):
+        return "preflight"
     if command == "sessions":
         if auth or kind == "auth" or code in ("401", "403"):
             return "auth"

@@ -277,7 +277,11 @@ worker 启动、失败用量和重启接管共用尝试编号，带编号的用�
 | `error_kind=session_cap`，可带 412 | 账号并发会话已满，`last_reason=session_cap`。以已占槽数 k（排除在途申请）记录探测值，不冷却型号。暂停超额申请，撤销未领取指令并保留排队任务，已投递的等待回执或对账。k 为 0 时暂停新申请 60 秒，保留正数签租上限 |
 | `error_kind=capacity` 或未明确会话上限的 412（含并列用量或容量限制的通用提示） | `last_reason=capacity_412`。仅该型号与高内存组合默认冷却 30 秒，立即顺延下一合法档位，全冷却时等最早解冷 |
 | `error_kind=limited` 或 429 | `last_reason=limited_429`。全池按 60 至 900 秒带抖动指数退避，见 `rate_limit_until`。与档位冷却一样不修改探测值 |
-| `error_kind=timeout` / `transient` | `colab new` 默认注入 `COLAB_CLI_ASSIGN_RETRIES=0` 与 `COLAB_CLI_REQUEST_TIMEOUT=60`（不覆盖显式环境变量），关闭 CLI 内置盲重试并把单次读超时压在 90 秒强杀墙内，诊断区分「申请超时」「Colab 暂不可用 (503)」「Colab 服务异常 (<码>)」与「连接抖动」；先进入 `needs_reconcile` 只读对账。供给侧在线且未冻结、60 秒宽限窗（`GRAB_RECONCILE_ATTENTION_GRACE_S`）内不触发 `grab_attention` 与红框警告，仅显示中性灰徽章「确认中」，常规进入与未开卡自动恢复不刷 `events`（保留回执丢失、提交超时、发现已开会话、滞留满 60 秒去重告警与熔断日志）；HTTP `503` 对账确认未开卡后，单档池按 `interval_s` 重试，多档池将该档冷却 30 秒（`GRAB_503_COOL_S`）并由同一任务从下一档继续，扫到末档后回到最高可用顺位，全档冷却时 `next_check_at` 对齐 `tier_cool` 中最早的可用档解冷时间；其余超时或瞬态失败连续 2 次触发 90 秒冷却（`GRAB_TRANSIENT_TIER_COOL_S`） |
+| `error_kind=preflight` | 开卡前参数、可执行文件等检查失败，按原错误退避重试 |
+| `error_kind=other` / `unverified` 等结果未知 | 包括本地保存失败、异常退出、首次列表未能确权。进入 `needs_reconcile`，继续占用预算与槽位，禁止按失败计时重开 |
+| `error_kind=timeout` / `transient` | `colab new` 默认注入 `COLAB_CLI_ASSIGN_RETRIES=0` 与 `COLAB_CLI_REQUEST_TIMEOUT=60`（不覆盖显式环境变量），关闭 CLI 内置盲重试并把单次读超时压在 90 秒强杀墙内，诊断区分「申请超时」「Colab 暂不可用 (503)」「Colab 服务异常 (<码>)」与「连接抖动」；先进入 `needs_reconcile` 只读对账。无身份冲突、供给侧在线且未冻结、60 秒宽限窗（`GRAB_RECONCILE_ATTENTION_GRACE_S`）内不触发 `grab_attention` 与红框警告，仅显示中性灰徽章「确认中」，常规进入与未开卡自动恢复不刷 `events`（保留回执丢失、提交超时、发现已开会话、滞留满 60 秒去重告警与熔断日志）；HTTP `503` 对账确认未开卡后，单档池按 `interval_s` 重试，多档池将该档冷却 30 秒（`GRAB_503_COOL_S`）并由同一任务从下一档继续，扫到末档后回到最高可用顺位，全档冷却时 `next_check_at` 对齐 `tier_cool` 中最早的可用档解冷时间；其余超时或瞬态失败连续 2 次触发 90 秒冷却（`GRAB_TRANSIENT_TIER_COOL_S`） |
+
+供给端心跳可带 `pending_create_ids`。看板在心跳响应的 `resolved_create_ids` 或只读 `sessions` 回执响应的 `detail.resolved_create_ids` 中返回已结案的原申请号。缺字段不清理。收到 `new` 回执本身不能解除未决占用。缺少原操作凭证的同名会话记为 `identity_conflict`，未归属的匿名端点记为 `anonymous_endpoint`，立即提示池主核对。
 
 k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超过 k 张、配置允许且没有在途申请，才试探第 k+1 张。试探不提前扩大签租或预估窗口。成功回执或对账确认并发确有增加时上调一张，账号再次拒绝则按当时占用重估，两者都重新计时。型号和限流拒绝沿用各自退避。探测不跨池，重启后延续。旧供给端若只返回通用满卡摘要，需更新池主本机供给端才能识别账号限制。
 
@@ -325,7 +329,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 
 总览和供给详情仅对池主返回 `grab_progress.web_guide`，通常为 `null`。供给端在线且完成对账、池未冻结或熔断、余额及并发允许且没有待收编实例时，排除 `session_cap` 后最早的有效活跃申请连续等待满 20 分钟即返回 `{active:true,waited_s:1240,since:1700000000,targets:["A100"],targets_text:"A100"}`。`since` 为 Unix 秒。每轮只通知池主一次，抢到任一卡或活跃申请清空后重新计时。
 
-`POST /api/colab/pools/<pid>/manual/stop` 仅池主本人可用，需 `project` 或网页会话。网页传 `{"endpoint":"demo-web"}`，CLI 传 `{"session_name":"demo-cli"}`，可附端点。服务端从完整快照锁定端点，供给端再次核对名称和端点，按端点释放并复查。返回 `{ok:true,pool_id,op_id,pending:true,idempotent_replay,msg}` 表示已受理。在途重复请求沿用原指令并返回 `idempotent_replay:true`，期间禁止收编。参数无效回 400，非池主（含管理员）回 403，实例不存在回 404，冻结、快照不可信、已托管、身份不符或操作冲突回 409。停卡结果记入事件，不建托管卡或计入池 CU。
+`POST /api/colab/pools/<pid>/manual/stop` 仅池主本人可用，需 `project` 或网页会话。网页传 `{"endpoint":"demo-web"}`，CLI 传 `{"session_name":"demo-cli"}`，可附端点。若与未决申请同名且无归属凭证，池主核实后须同时传入核对记录中的完整端点。只凭名称不能停卡。停卡后仍须新鲜完整列表确认无冲突才解除占用。服务端从完整快照锁定端点，供给端再次核对名称和端点，按端点释放并复查。返回 `{ok:true,pool_id,op_id,pending:true,idempotent_replay,msg}` 表示已受理。在途重复请求沿用原指令并返回 `idempotent_replay:true`，期间禁止收编。参数无效回 400，非池主（含管理员）回 403，实例不存在回 404，冻结、快照不可信、已托管、身份不符或操作冲突回 409。停卡结果记入事件，不建托管卡或计入池 CU。
 
 `POST /api/colab/pools/<pid>/adopt` 需 `project` 或网页会话权限。CLI 传 `{"session_name":"demo-cli"}`（保留 `session` 别名），可附 `endpoint` 核对同一实例。网页卡只传 `{"endpoint":"demo-web"}`，不要传问号、主机或实例编号。无有效标识或格式错误回 400，非池主回 403，最新列表中找不到实例回 404。供给端离线、对账不完整、切主冻结、身份冲突或操作在途回 409。网页卡还要求带采样身份的新鲜完整心跳，收编前在事务内复核 `effective_cap`，满额回 409。
 

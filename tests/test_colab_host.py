@@ -363,14 +363,14 @@ class ColabGrabStateMachineTest(MediumTest):
         self.assertEqual(res429["action"], "backoff_429")
         self.assertGreaterEqual(res429["delay_s"], 60)
 
-        # 5) 其余异常累计 3 次熔断 tripped 并发通知
+        # 5) 调用前失败累计 3 次熔断 tripped 并发通知
         now_t = T0 + 2000
         with mock.patch.object(CLP, "_notify_colab_grab") as notify_mock:
             for idx in range(3):
                 CLP.handle_provider_heartbeat(pid, {**_sample(now_t), "reconciled": True, "sessions": []}, provider_id="p1", t=now_t, rng=rng)
                 view = CLP.get_pool_host_view(pid, who=alice, t=now_t)
                 op_id = view["grab"]["tasks"][0]["attempt"]["op_id"]
-                er = CLP.handle_grab_new_result(pid, op_id, {"ok": False, "error_kind": "other", "error": f"boom-{idx}"}, t=now_t + 2, rng=rng)
+                er = CLP.handle_grab_new_result(pid, op_id, {"ok": False, "error_kind": "preflight", "error": f"boom-{idx}"}, t=now_t + 2, rng=rng)
                 now_t += 600
             self.assertTrue(er["tripped"])
             self.assertEqual(notify_mock.call_count, 2)
@@ -792,7 +792,10 @@ class ColabHostDaemonAndAuthTest(MediumTest):
         pid, _alice, prov_tok = _seed_pool_env(self)
         st_path = self.tmp / "host_state.json"
         lstate = CH.ProviderLocalState(st_path, pid)
-        lstate.mark_inflight("op-new-1", {"op": "new", "session_name": "labmon-pool-alice-r1", "started_at": T0})
+        name = CLP.model.managed_session_prefix(_alice.name) + "r1"
+        lstate.mark_inflight("op-new-1", {"op": "new", "session_name": name, "started_at": T0})
+        # 旧版 CLI 成功、端点尚未写回时，沿用已落盘的原操作凭证。
+        lstate.note_managed_session(name, dict(managed=True, origin_op_id="op-new-1"))
         lstate.mark_inflight("op-stop-1", {"op": "stop", "session_name": "labmon-pool-alice-old", "host_id": "h-old"})
 
         acked: list[dict] = []
@@ -806,7 +809,7 @@ class ColabHostDaemonAndAuthTest(MediumTest):
         def fake_runner(argv, timeout, stdin_text):
             sub = argv[1]
             if sub == "sessions":
-                return 0, UPDATE_BANNER + "[labmon-pool-alice-r1] m-s-r1 | Hardware: L4 | Shape: STANDARD | Variant: GPU\n", ""
+                return 0, UPDATE_BANNER + f"[{name}] m-s-r1 | Hardware: L4 | Shape: STANDARD | Variant: GPU\n", ""
             if sub == "usage":
                 return 0, UPDATE_BANNER + "Current balance: 88.50 CU\nUsage rate: 2.10 CU/hr\nActive assignments: 1\n", ""
             return 0, "", ""
@@ -822,7 +825,7 @@ class ColabHostDaemonAndAuthTest(MediumTest):
         self.assertTrue(by_op["op-stop-1"]["ok"] and by_op["op-stop-1"]["confirmed"])
 
         # 幂等重投同 op_id 绝不重跑 colab new；拒绝停止未纳管个人手工会话；拒绝非白名单 op
-        replay = daemon.handle_command({"op_id": "op-new-1", "op": "new", "payload": {"session_name": "labmon-pool-alice-r1"}})
+        replay = daemon.handle_command({"op_id": "op-new-1", "op": "new", "payload": {"session_name": name}})
         self.assertTrue(replay["ok"])
         refused_stop = daemon.handle_command({"op_id": "op-s-man", "op": "stop", "payload": {"session_name": "my-personal-nb"}})
         self.assertFalse(refused_stop["ok"])
@@ -1023,7 +1026,8 @@ class ColabHostRedteamRegressionTest(MediumTest):
 
         out = CLP.handle_provider_heartbeat(pid, {**_sample(T0 + 21), "sessions": orph, "reconciled": True},
                                             provider_id="p1", t=T0 + 21)
-        self.assertFalse(out["reconcile_accepted"])
+        self.assertTrue(out["reconcile_accepted"])
+        self.assertEqual(out["reconciled"][0]["reason"], "anonymous_endpoint")
         self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 21)["grab"]["tasks"][0]["status"], "needs_reconcile")
 
     def test_p1_01_inflight_session_in_heartbeat_not_stolen_by_absorb(self) -> None:
@@ -3401,7 +3405,7 @@ class UnnamedSessionsTest(MediumTest):
         card = self.web_adopt()
         self.live = [("?", "personal-a")]
         self.daemon.send_heartbeat()
-        self.daemon.state.mark_inflight("new-demo", dict(op="new", session_name=self.name))
+        self.daemon.state.mark_inflight("new-demo", dict(op="new", session_name=self.name, cli_succeeded=True))
         self.live.append((self.name, "new-endpoint"))
         self.daemon.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
         self.assertFalse(self.daemon._is_owned_locally(card["session_name"]))
@@ -3669,8 +3673,9 @@ class UnnamedSessionsTest(MediumTest):
             self.daemon.state.mark_inflight(op, dict(op=op, session_name=self.name))
         rec = self.daemon.reconcile_on_startup()
         self.assertFalse(rec["ok"])
-        self.assertFalse(rec["reconciled_ops"])
-        self.assertEqual(len(self.daemon.state.inflight_items()), 3)
+        self.assertEqual([op["op"] for op in rec["reconciled_ops"]], ["new"])
+        self.assertIn("new", self.daemon.state.pending_creates())
+        self.assertEqual({op for op, _ in self.daemon.state.inflight_items()}, {"stop", "launch_worker"})
         self.assertFalse(self.calls)
 
     def test_server_checks_missing_and_inflight_independently(self):
@@ -4911,3 +4916,269 @@ class ColabHostWeaknetPolishTest(SmallTest):
             codes["op-1"] = 0
             self.assertEqual(d.poll_once(), [])
             self.assertEqual(seen, ["op-1"])
+
+
+class ColabPendingCreateTest(MediumTest):
+    """真实领单、供给端落盘、回执与看板事务，只替代 CLI 和 HTTP。"""
+
+    def setUp(self):
+        self.pid, self.owner, self.token = _seed_pool_env(self)
+        self.now = T0 + 1
+        self.path = self.tmp / "provider.json"
+        self.calls = []
+        self.live = []
+        self.result = (1, "", "ENOSPC: failed to save session")
+        self.drop_ack = self.list_failed = False
+        self.restart()
+        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "demo | echo ok # max_cu=3", self.owner, t=self.now)
+        CLP.colab_grab_tick(self.pid, t=self.now)
+        self.cmd = self.poll("new")
+        self.oid = self.cmd["op_id"]
+        self.name = self.cmd["payload"]["session_name"]
+
+    def restart(self):
+        self.daemon = CH.ColabHostDaemon(
+            pool_id=self.pid, urls=["http://127.0.0.1"], token=self.token, state_path=self.path,
+            runner=self.runner, requester=self.request, clock=lambda: self.now, sleep=lambda _: None)
+        self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
+
+    def runner(self, argv, timeout, stdin):
+        if argv[1] == "sessions":
+            if self.list_failed:
+                return 1, "", "invalid list"
+            return 0, "".join(f"[{name}] {ep} | Hardware: A100 | Shape: HIGH_RAM\n" for name, ep in self.live) or EMPTY, ""
+        if argv[1] == "usage":
+            return 0, "Current balance: 90 CU\n", ""
+        if argv[1] == "version":
+            return 0, "colab 0.8.1", ""
+        if "-c" in argv:
+            call = json.loads(stdin)
+            self.calls.append(call["action"])
+            self.assertEqual((call["action"], call["endpoint"]), ("stop", "ep-demo"))
+            self.live.clear()
+            return 0, json.dumps(["ok", ""]), ""
+        self.calls.append(argv[1])
+        self.assertEqual(argv[1], "new")
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+    def request(self, base, method, path, body, timeout):
+        self.now += 1
+        if path.endswith("/heartbeat"):
+            return 200, CLP.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=self.now)
+        self.assertTrue(path.endswith("/ack"))
+        reply = CLP.handle_provider_ack(self.pid, body, provider_id="p1", t=self.now)
+        return (503, {}) if self.drop_ack else (200, reply)
+
+    def poll(self, op):
+        cmds = AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"]
+        self.assertEqual([x["op"] for x in cmds], [op])
+        return cmds[0]
+
+    def task(self):
+        return CLP.get_provider_state(self.owner.name)["grab"]["tasks"][0]
+
+    def occupancy(self):
+        from labmon.colab_pool.billing import _reserved_cu_in_conn
+        grab = CLP.get_provider_state(self.owner.name)["grab"]
+        with DB.colab_read_conn() as conn:
+            return (CLP._occupied_pool_slots_in_conn(conn, self.pid, grab, self.now),
+                    _reserved_cu_in_conn(conn, self.pid, self.now))
+
+    def assert_pending(self):
+        state = CH.ProviderLocalState(self.path, self.pid)
+        self.assertFalse(state.inflight_items())
+        self.assertIsNone(state.completed_result(self.oid))
+        evidence = state.data["pending_creates"][self.oid]
+        self.assertEqual(evidence["session_name"], self.name)
+        self.assertEqual(evidence["ack"]["op_id"], self.oid)
+        self.assertTrue(evidence["ack"]["error_kind"])
+        self.assertTrue(evidence["started_at"])
+        task = self.task()
+        self.assertEqual(task["status"], "needs_reconcile")
+        self.assertTrue(task["attempt"]["submit_sent"])
+        self.assertFalse(task["attempt"]["refused"])
+        self.assertEqual(self.occupancy(), (1, 3))
+        self.assertEqual(self.calls, ["new"])
+
+    def test_invalid_accel_refused_before_cli(self):
+        self.cmd["payload"]["accel"] = "invalid"
+        self.assertEqual(self.daemon.handle_command(self.cmd)["error_kind"], "preflight")
+        self.assertFalse(self.calls)
+        self.assertTrue(self.task()["attempt"]["refused"])
+        self.assertFalse(self.daemon.state.pending_creates())
+        self.assertEqual(self.occupancy(), (0, 0))
+
+    def test_preflight_refusal_can_retry(self):
+        self.result = FileNotFoundError("CLI")
+        self.daemon.handle_command(self.cmd)
+        self.assertTrue(self.task()["attempt"]["refused"])
+        self.assertEqual(self.occupancy(), (0, 0))
+        self.assertTrue(self.daemon.state.completed_result(self.oid))
+        self.now += 181
+        self.daemon.send_heartbeat()
+        self.assertNotEqual(self.poll("new")["op_id"], self.oid)
+
+    def test_timeout_replay_and_confirmed_absence(self):
+        self.result = CH.subprocess.TimeoutExpired(["new"], 90)
+        self.drop_ack = True
+        self.daemon.handle_command(self.cmd)
+        self.assertTrue(self.daemon.state.pending_ack_items())
+        self.assert_pending()
+        self.drop_ack = False
+        self.daemon._flush_pending_acks()
+        self.daemon.handle_command(self.cmd)
+        self.assert_pending()
+        self.daemon.handle_command(self.poll("sessions"))
+        self.assertEqual(self.task()["status"], "waiting")
+        self.assertEqual(self.occupancy(), (0, 0))
+        self.assertFalse(self.daemon.state.pending_creates())
+        self.restart()
+        self.assertNotIn(self.oid, self.daemon.state.data["pending_creates"])
+        self.daemon.handle_command(self.cmd)
+        self.assertEqual(self.calls, ["new"])
+        self.assertEqual(self.task()["status"], "waiting")
+
+    def test_save_failure_requires_manual_stop_by_exact_endpoint(self):
+        self.live = [(self.name, "ep-demo")]
+        self.daemon.handle_command(self.cmd)
+        self.assert_pending()
+        self.daemon.handle_command(self.poll("sessions"))
+        self.now += 180
+        self.restart()
+        self.check_manual("同名")
+        with self.assertRaises(CLP.ColabPoolError):
+            CLP.stop_manual_session(self.pid, self.name, who=self.owner, t=self.now)
+        with self.assertRaises(CLP.ColabPoolError):
+            CLP.stop_manual_session(self.pid, self.name, endpoint="ep-other", who=self.owner, t=self.now)
+        self.manual_stop(self.name)
+
+    def check_manual(self, reason):
+        self.assert_pending()
+        self.assertIn("人工核对", self.task()["last_note"])
+        self.assertIn(reason, self.task()["last_note"])
+        self.assertFalse(self.daemon.state.managed_sessions())
+        self.assertFalse(CLP.get_provider_state(self.owner.name)["grab"]["warm_cards"])
+        view = CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)
+        self.assertTrue(view["manual_sessions"][0]["stoppable"])
+        self.assertTrue(view["grab_progress"]["has_reconcile_attention"])
+        self.assertFalse(AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"])
+
+    def manual_stop(self, name):
+        CLP.stop_manual_session(self.pid, name, endpoint="ep-demo", who=self.owner, t=self.now)
+        with mock.patch.object(CC, "assignment_python", return_value=Path("cli-python")):
+            self.assertTrue(self.daemon.handle_command(self.poll("stop"))["confirmed"])
+        self.assertEqual(self.calls, ["new", "stop"])
+        self.assertEqual(self.occupancy(), (0, 0))
+        self.assertFalse(self.daemon.state.data["pending_creates"])
+
+    def test_503_with_anonymous_endpoint_cannot_reopen(self):
+        self.result = (1, "", "HTTP 503")
+        self.live = [("?", "ep-demo")]
+        self.daemon.handle_command(self.cmd)
+        self.assert_pending()
+        self.daemon.handle_command(self.poll("sessions"))
+        self.now += 180
+        self.restart()
+        self.check_manual("匿名")
+
+    def test_success_with_only_anonymous_endpoint_can_recover(self):
+        self.result = (0, "", "")
+        self.live = [("?", "ep-demo")]
+        self.daemon.handle_command(self.cmd)
+        self.assert_pending()
+        self.restart()
+        self.daemon.handle_command(self.poll("sessions"))
+        self.daemon.send_heartbeat()
+        self.check_manual("匿名")
+        self.manual_stop("")
+
+    def test_success_first_list_failed_then_restart_binds_original_op(self):
+        self.result = (0, "", "")
+        self.list_failed = True
+        self.daemon.handle_command(self.cmd)
+        self.assert_pending()
+        self.list_failed = False
+        self.live = [(self.name, "ep-demo")]
+        self.restart()
+        self.assertEqual(self.calls, ["new"])
+        self.assertFalse(self.daemon.state.data["pending_creates"])
+        self.assertEqual(self.daemon.state.managed_sessions()[self.name]["origin_op_id"], self.oid)
+        card = CLP.get_provider_state(self.owner.name)["grab"]["warm_cards"][self.name]
+        self.assertEqual((card["origin_op_id"], card["endpoint"], card["state"]), (self.oid, "ep-demo", "launching"))
+        self.daemon.handle_command(self.cmd)
+        self.assertEqual(self.calls, ["new"])
+
+    def test_crash_before_result_is_not_creation_proof(self):
+        self.daemon.state.mark_inflight(self.oid, dict(op="new", session_name=self.name, started_at=self.now))
+        self.live = [(self.name, "ep-demo")]
+        self.restart()
+        self.assertFalse(self.daemon.state.managed_sessions())
+        self.assertIn("人工核对", self.task()["last_note"])
+        self.daemon.handle_command(self.cmd)
+        self.assertFalse(self.calls)
+
+    def test_legacy_success_without_endpoint_does_not_block_anonymous_recovery(self):
+        state = self.daemon.state
+        state.mark_inflight(self.oid, dict(op="new", session_name=self.name, started_at=self.now))
+        state.note_managed_session(self.name, dict(managed=True, origin_op_id=self.oid))
+        legacy = json.loads(self.path.read_text())
+        legacy.pop("pending_creates")
+        self.path.write_text(json.dumps(legacy))
+        self.live = [("?", "ep-demo")]
+        self.restart()
+        self.daemon.send_heartbeat()
+        self.assertIn("匿名", self.task()["last_note"])
+        self.assertTrue(self.daemon.state.pending_creates()[self.oid]["cli_succeeded"])
+        self.assertFalse(self.daemon.state.managed_sessions())
+        self.live = [(self.name, "ep-demo")]
+        self.daemon.send_heartbeat()
+        self.assertFalse(self.daemon.state.pending_creates())
+        self.assertEqual(self.daemon.state.managed_sessions()[self.name]["origin_op_id"], self.oid)
+        self.assertFalse(self.calls)
+
+    def test_unverified_success_ack_keeps_reservation(self):
+        reply = CLP.handle_provider_ack(self.pid, dict(op="new", op_id=self.oid, ok=True, session_name=self.name),
+                                        provider_id="p1", t=self.now)
+        self.assertEqual(reply["detail"]["action"], "needs_reconcile")
+        self.assertEqual(self.occupancy(), (1, 3))
+        self.assertFalse(CLP.get_provider_state(self.owner.name)["grab"]["warm_cards"])
+
+    def test_success_ack_lost_before_board_receives_it(self):
+        self.result = (0, "", "")
+        self.live = [(self.name, "ep-demo")]
+        self.daemon.transport._requester = lambda *args: (503, {})
+        self.assertTrue(self.daemon.handle_command(self.cmd)["ok"])
+        self.assertEqual(self.task()["status"], "submitting")
+        self.restart()
+        self.daemon.handle_command(self.cmd)
+        self.assertEqual(self.calls, ["new"])
+        self.assertEqual(self.poll("launch_worker")["payload"]["session_name"], self.name)
+        self.assertFalse(self.daemon.state.pending_ack_items())
+
+    def test_timeout_then_trusted_binding_cannot_transfer_to_replacement(self):
+        self.result = CH.subprocess.TimeoutExpired(["new"], 90)
+        self.daemon.handle_command(self.cmd)
+        self.assert_pending()
+        self.daemon.state.note_managed_session(self.name, dict(managed=True, endpoint="ep-original", origin_op_id=self.oid))
+        self.live = [(self.name, "ep-other")]
+        self.daemon.send_heartbeat()
+        self.assertIn("人工核对", self.task()["last_note"])
+        self.assert_pending()
+        self.live = [(self.name, "ep-original")]
+        self.daemon.send_heartbeat()
+        self.assertFalse(self.daemon.state.pending_creates())
+        card = CLP.get_provider_state(self.owner.name)["grab"]["warm_cards"][self.name]
+        self.assertEqual((card["origin_op_id"], card["endpoint"]), (self.oid, "ep-original"))
+        self.assertEqual(self.calls, ["new"])
+
+    def test_only_exact_saved_endpoint_can_recover_missing_name(self):
+        self.daemon.handle_command(self.cmd)
+        self.daemon.state.note_managed_session(self.name, dict(managed=True, endpoint="ep-known", origin_op_id=self.oid))
+        self.live = [("?", "ep-known")]
+        self.restart()
+        self.assertFalse(self.daemon.state.pending_creates())
+        card = CLP.get_provider_state(self.owner.name)["grab"]["warm_cards"][self.name]
+        self.assertEqual((card["origin_op_id"], card["endpoint"]), (self.oid, "ep-known"))
+        self.assertEqual(self.calls, ["new"])
