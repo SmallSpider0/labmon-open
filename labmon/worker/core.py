@@ -677,6 +677,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def launch(self, r, gpus, gpus_buf=None, apps_buf=None):
         """放行：gpus 是快照里选中的卡（place 给的）。多卡放行前先精准停目标卡保活（ka_stop_for_launch，#889）；
         保持 launch(r, gpus) 两参调用兼容：未显式传缓冲时自动取 tick() 的 _tick_ka_buf。"""
+        if self.disk_gate.get("on"):
+            return self.disk_wait(), False
+        if self._tmp_pressure(False, launch=True):
+            return self._tmp_failed(), False
         if r.get("ngpu", 1) > 0 or r.get("excl"):
             if self._tick_ka_buf and not self.gpu_sample_ok():
                 return _S.WHY["gpu_blocked"][0], False
@@ -887,6 +891,15 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self.qlog(q, "%s 刚起，状态目录的 current 读写不了（%s），进程已停，这次不放" % (job["name"], e))
                 return "状态目录的 current 读写不了（%s），这次不放" % e, False
 
+    def _scratch_failure(self, q, job, att):
+        """本机临时盘写失败不能把共享任务标成失败，按原认领代次释放。"""
+        if att:
+            try:
+                _Q.settle(q, job["name"], 0, self.host, att)
+            except OSError as e:
+                self.wlog("释放启动认领失败，下一轮复核：%s" % e)
+        return self._tmp_failed(), False
+
     def start(self, q, job, gpus):
         """开跑清单里的一个任务；返回 None。开跑前再核一次归属：这一轮收请求之后登记被 worker add 搬到别的主机或被移除（#95），
         或别的主机已放了这条清单（current 已在，#88），这次不放，返回 (等待原因, False)，下一轮按新的登记与 current 重来。
@@ -972,8 +985,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             start_err, log_written = None, False
             with _C.flock(self.p.scratch_lock):
                 try:
-                    for d in (sd, cd):
-                        os.makedirs(d, exist_ok=True)
+                    for preparing in (sd, cd):
+                        os.makedirs(preparing, exist_ok=True)
+                    preparing = None
                     with open(os.path.join(lg, job["name"] + ".log"), "a", encoding="utf-8") as out:
                         g_lbl = ",".join("%d (MPS)" % c["i"] if c.get("backend") == "mps" else str(c["i"]) for c in gpus) or "无"
                         out.write("===== %s labmon 开始（GPU %s）=====\n" % (_C.now_str(), g_lbl))   # 分隔行，见 START_RE
@@ -1020,6 +1034,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                                     _OS.resume_process_threads(pr.pid)
                     self._note_scratch(q["project"], job["name"], pr.pid)
             if start_err is not None:
+                if preparing and _P.path_under(preparing, "/tmp"):
+                    return self._scratch_failure(q, job, att)
                 return self._fail_start(q, job, start_err, log_written=log_written)
             if not _OS.is_windows() and nice_inc and not use_nice_cmd:
                 try:
@@ -1128,14 +1144,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         pool = self._job_pool(r)
         with _C.flock(self.p.scratch_lock):
             self._note_scratch(r.get("project"), r.get("name"), r.get("pid"))
-            _C.write(base + ".ok", json.dumps({"pool": pool, "gpus": [c["uuid"] for c in cards], "gpu_cards": cards,
-                                            "accel": _M.accel_kind(cards), "t": _C.time.time(), "cpus": self.cpus_for(r),
-                                            "ngpu": ng_run, "excl": r.get("excl"), "shared": self.shared_root(), "public": self.public_root(), "hw": hw,
-                                            **({"master_port": mport} if mport else {}),
-                                            **({"adj": _C.GUEST_ADJ} if self.guest() else {}),
-                                            **({"nice": nice_inc} if nice_inc else {})}))
-        if os.path.exists(base + ".why"):
-            os.remove(base + ".why")
+            ok = json.dumps({"pool": pool, "gpus": [c["uuid"] for c in cards], "gpu_cards": cards,
+                             "accel": _M.accel_kind(cards), "t": _C.time.time(), "cpus": self.cpus_for(r),
+                             "ngpu": ng_run, "excl": r.get("excl"), "shared": self.shared_root(), "public": self.public_root(), "hw": hw,
+                             **({"master_port": mport} if mport else {}),
+                             **({"adj": _C.GUEST_ADJ} if self.guest() else {}),
+                             **({"nice": nice_inc} if nice_inc else {})})
+            try:
+                _C.write(base + ".ok", ok)
+            except OSError:
+                return self._tmp_failed(), False
+        self._remove_slot(base, (".why",))
         self._add_running(dict(r, pool=pool, t0=_C.time.time(), mono_t0=_C.time.monotonic(), mono_base=0.0, gpus=[c["uuid"] for c in gpus], use={}, pstart=_C.pstart(r["pid"]), oom0=_M.oom_kills(),
                                       **({"master_port": mport} if mport else {})), new=True)
         shm_warn = _P.shm_small_warn((self.info or {}).get("rootfs"), ngpu=ng_run)
@@ -1244,13 +1263,19 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return _C.alive(j["pid"], match, strict=True) is not False
         return _C.alive(j["pid"], match)
 
+    def _remove_slot(self, base, extensions=(".req", ".ok", ".why")):
+        for ext in extensions:
+            try:
+                os.remove(base + ext)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                self._tmp_failed()
+
     def _finish_slot(self, j, name, ki, mins):
         is_to = bool(j.get("timeout_hit") or ((j.get("killing") or {}).get("kind") == "timeout"))
         requeue = False if is_to else (bool(ki.get("requeue")) if ki else bool(j.get("stopping")))
-        for ext in (".req", ".ok", ".why"):
-            f = os.path.join(_C.SLOTS, j["id"] + ext)
-            if os.path.exists(f):
-                os.remove(f)
+        self._remove_slot(os.path.join(_C.SLOTS, j["id"]))
         if is_to:
             lim = (j.get("timeout_hit") or {}).get("limit_min") or j.get("timeout_min") or 0
             self.event("timeout", "硬超时终止单元 %s（超过 timeout_min=%g，%.0f 分钟）" % (name, lim, mins),
@@ -1634,7 +1659,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.back_since = {str(k): float(v) for k, v in bs_old.items() if _f(v)}
             dg = og("disk_gate")
             if fresh and isinstance(dg, dict):
-                self.disk_gate = {k: dg.get(k) for k in ("on", "why", "free_gb", "stop_gb", "quota_gb", "work_gb")}
+                self.disk_gate = {k: dg.get(k) for k in ("on", "why", "free_gb", "stop_gb", "quota_gb", "work_gb", "tmp", "work")}
                 self.disk_gate["on"] = bool(self.disk_gate.get("on"))
             old_oom = _d(old_info.get("mem")).get("oom_kill")
             # 独立于短期 fresh 恢复上次 oom_kill 计数基线：重启首轮即可检出停机期间或导致 worker 被杀的容器 OOM（#873）
@@ -1887,9 +1912,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             ok = _C.read(base + ".ok")
             old = self.prev.get((None, None, req["name"], pid), {}) if ok else {}
             if _C.cmdline(pid) is None and not (ok and old.get("killing") and _OS.is_pgrp_alive(pid, is_slot=True, skip_pgids=self.ka_mine_pgids())):
-                for ext in (".req", ".ok", ".why"):
-                    if os.path.exists(base + ext):
-                        os.remove(base + ext)
+                self._remove_slot(base)
                 continue
             if ok:                                # 上一个 worker 放行过：接着盯，非占位单元保留原独占模式（防升级接管旧版多卡单元被新默认误作废，#889）
                 try:
@@ -2427,7 +2450,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 try:
                     out["r"] = _Q.stage(cp)
                 except OSError as x:
-                    out["err"] = str(x)
+                    out["err"] = x
             th = threading.Thread(target=run, daemon=True)
             s = self.stagers[key] = {"th": th, "t0": _C.time.time(), "n": len(cp), "out": out, "dst": dst}
             th.start()
@@ -2435,7 +2458,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return "正在从共享盘拷 %d 个本地依赖（已 %.0f 秒）" % (s["n"], _C.time.time() - s["t0"])
         self.stagers.pop(key)
         if "err" in s["out"]:
-            return "从共享盘拷本地依赖失败：%s" % s["out"]["err"]
+            err = s["out"]["err"]
+            if not isinstance(err, FileNotFoundError) and _P.path_under(err.filename2 or err.filename or "", "/tmp"):
+                return self._tmp_failed()
+            return "从共享盘拷本地依赖失败：%s" % err
         n, b = s["out"]["r"]
         self.event("stage", "%s：从共享盘拷了 %d 个本地依赖（%.0f MB，%.0f 秒）" % (r["name"], n, b / 1e6, _C.time.time() - s["t0"]),
                    name=r["name"], project=r.get("project"))
@@ -2502,7 +2528,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 return gate
             # 磁盘闸门必须在启动 needs 本地依赖拷贝之前拦截，避免空间不足时 stage_bg 继续拷贝写满磁盘
             if (self.disk_gate or {}).get("on"):
-                return self.disk_gate.get("why") or "磁盘闸门：本地盘空间不足，暂停放新任务；请运行 labmon disk 查看并清理缓存或旧运行目录"
+                return self.disk_wait()
             if not dry and r["kind"] == "queue" and r.get("needs"):
                 cp = [m for c in _Q.check_needs(r, self.qenv(r["q"])) for m in c["copy"]]
                 why = (cp or (r["key"], r["name"]) in self.stagers) and self.stage_bg(r, cp)   # 拷完的那一轮 cp 已空，也要收结果
@@ -2657,7 +2683,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         try:
             self.sample(queues)                   # 先读主机现状：准入要用当前的内存与各任务实测
             self.apply_cpu_quota(self.info, pol)  # 将外部主机配置的 cpu_quota 接入准入、推演与 fit 容量
-            self.disk_events(self.info, pol)      # 独立主机低水位/软配额磁盘闸门（不杀在跑任务，仅 pre() 拦截新任务）
             self.watch(_C.time.time())               # 借来的主机：找看门狗（在停保活之前，看得到是谁拉起的）
         except Exception as e:  # noqa: BLE001 — 统计出错不能拖垮调度
             if not self.gp_ok:
@@ -2667,6 +2692,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if self.noted.get("_sample") != str(e):
                 self.wlog("用量统计出错：%r" % e)
                 self.noted["_sample"] = str(e)
+        self.disk_events(self.info, pol)      # 临时盘与工作盘共用闸门，只拦新任务
         lap("采样")
         self.queue_durs(queues)                   # 截止前的准入（req_dur）也要用各清单的估时
         now = _C.time.time()
@@ -3227,7 +3253,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     continue
                 self.noted[w["key"]] = cat
                 if w.get("kind") == "slot":
-                    _C.write(os.path.join(_C.SLOTS, w["id"] + ".why"), w["why"])
+                    try:
+                        _C.write(os.path.join(_C.SLOTS, w["id"] + ".why"), w["why"])
+                    except OSError:
+                        self._tmp_failed()
             else:
                 key = (root, queue, code)
                 seen = key in active or key in self.wait_noted
@@ -3431,7 +3460,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                if any(q.get("joint") for q in queues) else {}),
             "shared_lists": [{"root": q["root"], "jobs": q["jobs"], "project": q["project"], "pool": q["shared"], "par": q.get("par") or 1,
                               **({"joint": q["key"], "generation": q.get("generation")} if q.get("joint") else {}),
-                              "empty": q.get("empty", False), "take": bool(sq.get("take")), "next": sq.get("next"),
+                              "empty": q.get("empty", False), "take": bool(sq.get("take") and not self.disk_gate.get("on")), "next": sq.get("next"),
                               "fc": bool(sq.get("fc")), **({"drain": True} if q.get("drain") else {}), **({"more": sq["more"]} if sq.get("more") else {})}
                              for q in queues if q.get("shared") for sq in [self.shq.get(q["key"]) or {}]],
             # 这台给积压推演机的容量快照（forecast.shared_room，#671 PR2）：place 要读的快照字段与本机 plan 还没跑完的各行记账，逐行原样报；

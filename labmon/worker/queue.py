@@ -1017,12 +1017,13 @@ def _wait_choice(q, choices, old, host, now, peers):
     for name, (cands, pick) in choices.items():
         prev = old.get(name) or {}
         owner = prev.get("host")
-        # 未收到对端同代状态时，给新发布的归属留一轮传播时间。受阻的本机只撤自己的预约。
+        # 未收到同代清单时给新归属留一轮传播时间，已知磁盘受限的同伴除外。
+        gated = ((peers.get(owner) or {}).get("disk_gate") or {}).get("on")
         unseen = owner not in peers or not any(sl.get("joint") == q["key"] and sl.get("generation") == q["generation"]
                                               for sl in peers[owner].get("shared_lists") or ())
         if (prev.get("revision") == q["_revision"] and prev.get("generation") == q["generation"]
                 and owner in q["_hosts"] and prev.get("pool") == q["_hosts"][owner]
-                and (owner in cands or (owner != host and (not pick or (unseen and now - prev["since"] < _C.STATUS_STALE_S))))):
+                and (owner in cands or (owner != host and not gated and (not pick or (unseen and now - prev["since"] < _C.STATUS_STALE_S))))):
             rows[name] = prev
         elif pick:
             rows[name] = dict(host=pick, pool=q["_hosts"][pick], revision=q["_revision"],

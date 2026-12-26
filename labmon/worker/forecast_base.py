@@ -15,7 +15,7 @@ FLUID_ENABLED = True    # 远景批聚合/流体混合推演开关（#920 P2c）
 SIM_ADMIT_SIMPLIFICATIONS = (
     ("needs_staging", "本地依赖拷贝（needs= / stage_bg 实时共享盘异步拷贝进度与瞬时失败）"),
     ("mem_gate_transient", "容器匿名页瞬时内存闸门（gate）对私有长时排期的阻塞（共享 take 已同步置 False）"),
-    ("disk_gate_local_plan", "独立主机本地盘闸门（disk_gate）对私有长时排期的阻塞（共享 take 已同步置 False）"),
+    ("disk_gate_local_plan", "本地盘闸门（disk_gate）对私有长时排期的阻塞（共享 take 已同步置 False）"),
     ("guest_short_jitter", "借用机未满 GUEST_STUCK_S 的瞬态超出预留抖动（sim_snapshot 与长时 forecast 默认仅留 ka 与 owner_extra=g_gpus 防误标 stuck；shadow 与 assign_pool_holds 经 keep_owner=True 在 t=now 严格拦截 S['owner']）"),
     ("anti_frag_grace", "异构混池多机异步认领的 30 秒反碎片宽限（ANTI_FRAG_WAIT_S）；推演在全局同步视角直接按 card_fit_rank 优先分配少卡机"),
     ("fallback_run_end_isolation", "无估时在跑任务的统计释放时刻 est_t1 仅用于推演释放层，真放行准入侧严格保持 t1=None 不乐观回填"),

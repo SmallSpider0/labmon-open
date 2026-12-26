@@ -448,6 +448,14 @@ class JointWorkerTest(JointWorkers, LargeTest):
         self.assertEqual(r["wait_pool"], "A")
         self.assertFalse(r.get("no_hold"))
 
+        # 已知原预约机临时盘受限，即使同代清单尚未传到，也不等传播宽限。
+        w._tmp_failed()
+        self.c.peer_st = {w.host: {"disk_gate": w.disk_gate}}
+        healthy = self.prep(self.c, 2)
+        self.c.assign_pool_holds([healthy], {}, self.now, self.c.policy())
+        self.assertEqual(healthy["wait_pool"], "C")
+        self.assertFalse(healthy.get("no_hold"))
+
     def test_unique_wait_and_non_owner_launch(self):
         self.register("one|true # vram=6 exclusive=gpu")
         rows = []

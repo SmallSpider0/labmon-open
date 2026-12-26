@@ -6,6 +6,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 
 from . import amd
 from . import common as _C
@@ -1661,6 +1662,51 @@ class MeasureMixin:
         if orig_src == "macos_default" or not orig or new_q < orig - 1e-9:
             info["cpu_quota_src"] = "config"
 
+    def disk_wait(self):
+        """等待行可见，临时盘原因不带路径。"""
+        dg = self.disk_gate
+        if dg.get("tmp"):
+            return self._TMP_WHY % ""
+        return dg.get("why") or "磁盘闸门：本地盘空间不足，暂停放新任务"
+
+    _TMP_WHY = "本地临时盘%s inode 不足或不可写，暂停放新任务"
+
+    def _tmp_pressure(self, gated, launch=False):
+        """每轮只读余量。命名文件能检出 overlay 有余量却建不了目录项的情况。"""
+        if _OS.is_windows():
+            return False
+        now = _C.time.monotonic()
+        try:
+            v = os.statvfs("/tmp")
+            if v.f_files > 0:
+                stop = max(1, min(v.f_files // 10, max(128, v.f_files // 100), 65536))
+                if v.f_favail < stop * (2 if gated else 1):
+                    return True
+            age = now - getattr(self, "_tmp_checked", -100)
+            if age < (30 if gated else 5 if launch else 60):
+                return gated
+            self._tmp_checked = now
+            with tempfile.NamedTemporaryFile(dir="/tmp") as f:
+                f.write(b".")
+            return False
+        except OSError:
+            return True
+
+    def _tmp_failed(self):
+        self._tmp_checked = _C.time.monotonic()
+        if not self.disk_gate.get("tmp"):
+            self._set_disk_gate(self.disk_gate, True)
+        return self.disk_wait()
+
+    def _set_disk_gate(self, gate, tmp):
+        prev = self.disk_gate or {}
+        if tmp:
+            gate = dict(gate, tmp=True, work=gate["on"], on=True,
+                        why=self._TMP_WHY % "（/tmp）")
+        self.disk_gate = gate
+        if bool(prev.get("on")) != gate["on"] or bool(prev.get("tmp")) != tmp:
+            self.event("disk_gate", gate["why"] or "磁盘闸门解除，恢复放行")
+
     def disk_events(self, info, pol):
         """本地盘低水位/软配额准入闸门（#114，复用内存闸门模式）：
         - 触发：data_root 所在卷 free < disk_stop_gb，或配置了 disk_quota_gb 且已扫描 <data_root> 总占用 > disk_quota_gb；
@@ -1672,7 +1718,9 @@ class MeasureMixin:
         free_gb = d0.get("free") if isinstance(d0, dict) else None
         wb = ((self.storage or {}).get("work") or {}).get("b")
         work_gb = (wb / _C.GIB) if wb is not None else None
-        was = bool((self.disk_gate or {}).get("on"))
+        prev = self.disk_gate or {}
+        was = prev.get("work") if prev.get("tmp") else prev.get("on")
+        tmp = self._tmp_pressure(bool(prev.get("tmp")))
         has_stop = stop_gb is not None and stop_gb > 0
         has_quota = quota_gb is not None and quota_gb > 0
         # 软配额滞回：默认 2 GiB，小配额时按配额的 20% 封顶，保证恢复水位始终 > 0 且可达（避免 <= 2 GiB 时归零无法恢复）
@@ -1699,12 +1747,7 @@ class MeasureMixin:
                 else:
                     bits.append("%s 已占 %.1f GiB（需降至 %g GiB 以下解除）" % (_C.DATA_ROOT, work_gb, quota_recover))
             why = "磁盘闸门：" + ("；".join(bits) or "本地盘空间不足") + "，暂停放新任务；请运行 labmon disk 查看并清理缓存或旧运行目录"
-        if on != was:
-            if on:
-                self.event("disk_gate", why)
-            else:
-                self.event("disk_gate", "磁盘闸门打开，恢复放行（本地盘剩 %s GiB）" % ("%.1f" % free_gb if free_gb is not None else "?"))
-        self.disk_gate = {
+        self._set_disk_gate({
             "on": on,
             "why": why,
             "free_gb": round(free_gb, 2) if free_gb is not None else None,
@@ -1713,7 +1756,7 @@ class MeasureMixin:
             "quota_gb": quota_gb,
             "quota_recover_gb": quota_recover,
             "work_gb": round(work_gb, 2) if work_gb is not None else None,
-        }
+        }, tmp)
 
     def gpu_now(self):
         """独占准入前复查。归属跟进程走，卡号与显存逐行取实测值；有新进程才重扫一次。"""

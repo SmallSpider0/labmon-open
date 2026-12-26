@@ -319,10 +319,10 @@
 - **口径**：**独立主机跨机历史转送与隔离**：看板经 `overview._keep_usage` 与 `_hist_payload`（按主机权限与归属过滤防跨人泄露）将同类历史通过 `overview.fetch` `put`（stdin 传参避 `ARG_MAX`）下发为独立机的 `hist_shared.json`；worker `load_hist` 将其标为 `shared_hist=True`，仅喂给资源估计 `estimate` 与时长估计 `duration`，在公平份额 `share`、依赖 `dep_state`、盘扫 `disk_ends` 与空闲休眠 `_idle_start` 中显式跳过防污染本机状态。
 
 <a id="c183"></a>
-### 183. 独立主机本地工作盘准入闸门（含滞回）
+### 183. 临时盘与工作盘准入闸门（含滞回）
 
-- **唯一实现（全量）**：`worker/measure.py` `MeasureMixin.disk_events`（`DISK_WARN_GB`、`DISK_STOP_GB`、`DISK_HYST_GB`）、`worker/core.py` `place`；看板 `collect._storage`；页面 `workDiskAlertState` / `alertsOf`（overview_js/core.js）
-- **口径**：**独立主机本地工作盘准入闸门（含滞回）**：worker `MeasureMixin.disk_events` 持续监测独立主机工作盘剩余空间（`DISK_WARN_GB=20`、`DISK_STOP_GB=10`、滞回 `DISK_HYST_GB=2`）并记 `disk_gate` 事件；低于停止线时在 `place` 前置 `pre()` 拦停新任务放行直至回升过滞回线；看板 `collect._storage` 生成 `disk_low:<hid>:<root>` 告警，前端由 `workDiskAlertState`/`alertsOf` 统一展示。
+- **唯一实现（全量）**：`worker/measure.py` `MeasureMixin.disk_events`（`DISK_WARN_GB`、`DISK_STOP_GB`、`DISK_HYST_GB`）、`worker/core.py` `place`；看板 `collect._storage`；脱敏 `disk.public_disk_gate`；页面 `diskGateWhy`（common.js）、`workDiskAlertState` / `alertsOf`（overview_js/core.js）
+- **口径**：**临时盘与工作盘准入闸门（含滞回）**：POSIX 主机检查 `/tmp` 的 inode 余量和可写性，独立机另查工作盘配额与剩余空间（`DISK_WARN_GB=20`、`DISK_STOP_GB=10`、滞回 `DISK_HYST_GB=2`）并记 `disk_gate` 事件。任一触发即暂停本机接新，共享和联合队列仍由健康主机认领。看板 `collect._storage` 生成 `disk_low:<hid>:<root>` 告警，前端由 `workDiskAlertState`/`alertsOf` 统一展示。
 
 <a id="c185"></a>
 ### 185. 自管本地缓存/临时目录清理

@@ -284,6 +284,8 @@ def _worker_detail(kind: str, ev: AlertEvent, e: dict, w: dict, t: float) -> Not
     elapsed = dur_notice(t - ev.since)
     if ev.phase == "recover":
         return notice("alert_dur", elapsed=elapsed)
+    if kind == "disk_gate":
+        return notice("alert_tmp_detail" if e["status"]["disk_gate"].get("tmp") else "alert_work_detail", elapsed=elapsed)
     if kind == "slow":
         age = dur_notice(e.get("age", t - ev.since))
         return notice("alert_slow_age", age=age)
