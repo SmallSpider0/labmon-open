@@ -1151,6 +1151,17 @@ _smi_lock = threading.Lock()
 _smi_pending = None
 
 
+def _amd_launcher(name, proc_dir, pid):
+    """仅对 D 态 Python 进程检查启动脚本，避免每轮读取所有命令行。"""
+    if name in (b"amd-smi", b"rocm-smi"):
+        return True
+    if not name.startswith(b"python"):
+        return False
+    with open(os.path.join(proc_dir, pid, "cmdline"), "rb") as f:
+        args = f.read(4096).split(b"\0")
+    return any(os.path.basename(a) in (b"amd-smi", b"rocm-smi") for a in args[:3])
+
+
 def smi_in_d_state(proc_dir="/proc"):
     """只看可见 PID 的进程名与状态。进程随时会消失，非 Linux 通常没有 /proc。"""
     try:
@@ -1164,7 +1175,10 @@ def smi_in_d_state(proc_dir="/proc"):
             with open(os.path.join(proc_dir, pid, "stat"), "rb") as f:
                 stat = f.read()
             end = stat.rfind(b")")
-            if stat[stat.find(b"("):end + 1] == b"(nvidia-smi)" and stat[end + 1:end + 3] == b" D":
+            if stat[end + 1:end + 3] != b" D":
+                continue
+            name = stat[stat.find(b"(") + 1:end]
+            if name == b"nvidia-smi" or _amd_launcher(name, proc_dir, pid):
                 return True
         except OSError:
             continue
@@ -1175,15 +1189,15 @@ def run_bounded(cmd, timeout, *, smi=False, proc_dir="/proc", **kwargs):
     """限时读取并回收。不能用 Popen 上下文管理器，退出时它还会无限等。"""
     global _smi_pending
     if smi and not _smi_lock.acquire(False):
-        raise OSError("已有 nvidia-smi 查询在执行")
+        raise OSError("已有 GPU 查询在执行")
     try:
         if smi:
             if _smi_pending is not None:
                 if _smi_pending.poll() is None:
-                    raise OSError("上次 nvidia-smi 超时后仍未退出，跳过 GPU 采样")
+                    raise OSError("上次 GPU 查询超时后仍未退出，跳过 GPU 采样")
                 _smi_pending = None
             if smi_in_d_state(proc_dir):
-                raise OSError("已有 nvidia-smi 处于 D 态，跳过 GPU 采样")
+                raise OSError("已有 GPU 查询处于 D 态，跳过 GPU 采样")
         # Windows 的 communicate 用读线程，避免关闭管道时等缓冲读锁。
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0, **kwargs)
         try:
@@ -1556,6 +1570,10 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
                 job_env = parse_dotenv(f.read(), job_env, case_insensitive=True)
         except OSError:
             pass
+    # 加载 .env 后仍须保留 accel_env 显式清掉的变量状态。
+    if "LABMON_ACCEL" in managed_vals:
+        removed = set(_P.ACCEL_ENV_KEYS).difference(managed_vals)
+        job_env = {k: v for k, v in job_env.items() if k.upper() not in removed}
     for mk, mv in managed_vals.items():
         _env_set(job_env, mk, mv, case_insensitive=True)
     job_env = inject_py_path(job_env)

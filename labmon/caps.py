@@ -7,7 +7,7 @@
 - `FEATURE_NEEDS` 与 `supports(caps, feature)` 集中登记每个主机功能所需能力及不支持时的自然中文原因；
 - `host_tags(caps)` 服务端一处生成展示标签（至多 4 个，固定顺序：归属 → 期限 → 盘 → 连通 → 系统，
   常见默认“共享盘常驻自用机”返回空列表）；
-- `CAP_PROFILES` 覆盖全部 11 类正交主机档案（含换人借用），供矩阵元测试与真实上游集成断言复用。
+- `CAP_PROFILES` 覆盖全部正交主机档案（含换人借用），供矩阵元测试与真实上游集成断言复用。
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, TypedDict
 
 from . import config as CF, i18n, storage
+from .worker.amd import has_rocm
 
 SOURCES = ("hosts", "member", "guest", "ephemeral")
 LINKS = ("ssh", "agent", "push")
@@ -251,8 +252,9 @@ class HostCaps:
 class HostRuntime:
     """主机运行时探测特征（独立于静态 HostCaps，随状态采集变化）。"""
     os: str | None = None       # "linux" | "darwin" | "windows" | None
-    accel: str | None = None    # "cuda" | "mps" | "tpu" | "cpu" | None
+    accel: str | None = None    # "cuda" | "rocm" | "mps" | "tpu" | "cpu" | None
     win_maint_ready: bool = False
+    gpu_error: str | None = None
 
 
 def caps_to_dict(caps: HostCaps) -> dict:
@@ -606,15 +608,24 @@ def host_runtime(entry: Mapping[str, Any] | None) -> HostRuntime:
             accel = "cpu"
         elif raw_acc:
             accel = "cuda"
+    elif has_rocm(info):
+        accel = "rocm"
     elif gpus is not None:
         if any(isinstance(g, dict) and g.get("backend") == "mps" for g in gpus):
             accel = "mps"
         elif gpus:
             accel = "cuda"
-        elif info:
+        elif not info.get("gpus_stale") and not info.get("gpu_error"):
             accel = "cpu"
 
-    return HostRuntime(os=os_name, accel=accel, win_maint_ready=entry.get("win_maint_ready") is True)
+    error = None
+    if accel == "rocm":
+        error = info.get("gpu_error")
+        if not error and (info.get("gpus_stale") or not gpus):
+            error = "invalid"
+        if not error and (not isinstance(st, dict) or st.get("gpu_procs_ok") is not True):
+            error = "process_unavailable"
+    return HostRuntime(os=os_name, accel=accel, gpu_error=error, win_maint_ready=entry.get("win_maint_ready") is True)
 
 
 def _cap_notice(key: str, **params: object) -> i18n.Notice:
@@ -691,6 +702,8 @@ def host_tags(caps: HostCaps, *, runtime: HostRuntime | None = None,
             _add("sys", "tag_sys_mps", "tag_sys_mps_tip")
         elif runtime.os == "darwin":
             _add("sys", "tag_sys_mac", "tag_sys_mac_tip")
+        elif runtime.accel == "rocm":
+            _add("sys", "tag_sys_rocm", "tag_sys_rocm_tip")
         elif runtime.accel == "tpu":
             _add("sys", "tag_sys_tpu", "tag_sys_tpu_tip")
         elif runtime.accel == "cpu":
@@ -860,7 +873,18 @@ def _check_lease_remind(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, 
     return False, _cap_notice("unsup_lease_owned")
 
 
+def _check_rocm(caps: HostCaps, rt: HostRuntime | None) -> tuple[bool, str]:
+    if not rt or rt.accel != "rocm" or caps.tenancy == "borrowed" or caps.source == "ephemeral":
+        return False, _cap_notice("unsup_rocm")
+    if rt.gpu_error:
+        key = {"cli_missing": "unsup_rocm_cli", "process_unavailable": "unsup_rocm_process"}
+        return False, _cap_notice(key.get(rt.gpu_error, "unsup_rocm_sample"))
+    return True, ""
+
+
 def _check_keepalive(caps: HostCaps, rt: HostRuntime | None) -> tuple[bool, str]:
+    if rt and rt.accel == "rocm":
+        return False, _cap_notice("unsup_ka_rocm")
     if caps.keepalive != "own":
         if caps.source == "member":
             return False, _cap_notice("unsup_ka_member")
@@ -1068,6 +1092,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "在到期前按阈值推送续租或保存产物提醒",
         _check_lease_remind,
     ),
+    "rocm_gpu": FeatureSpec(
+        "AMD GPU 调度",
+        "通过 AMD SMI 核实显存和进程后按物理卡放行",
+        _check_rocm,
+    ),
     "keepalive": FeatureSpec(
         "worker 自动 GPU 保活",
         "空闲时自动启保活、任务要卡时自动停保活",
@@ -1222,7 +1251,7 @@ def feature_meta() -> list[dict]:
     ]
 
 
-# 11 类正交主机档案在文档能力矩阵表头中的短名（顺序与 CAP_PROFILES 严格一致）
+# 正交主机档案在文档能力矩阵表头中的短名（顺序与 CAP_PROFILES 严格一致）
 CAP_PROFILE_SHORT: dict[str, str] = {
     "scm_self": "自用集群机",
     "member_auto": "组员自动机",
@@ -1236,6 +1265,9 @@ CAP_PROFILE_SHORT: dict[str, str] = {
     "colab_ephemeral": "Colab 临时机",
     "colab_agent": "Colab(Agent)",
     "colab_pool": "Colab 池实例",
+    "rocm_linux": "AMD Linux",
+    "rocm_windows": "AMD Win",
+    "rocm_partial": "AMD 缺进程",
 }
 
 
@@ -1513,3 +1545,19 @@ CAP_PROFILES: dict[str, CapProfile] = {
         runtime_status={"info": {"os": "linux", "nproc": 12, "gpus": [{"i": 0, "uuid": "GPU-CP", "name": "NVIDIA A100-SXM4-40GB"}]}},
     ),
 }
+
+# 静态接入形态相同，仅 GPU 遥测与系统不同。
+def _rocm_profile(name: str, base: str, system: str, ok: bool) -> CapProfile:
+    cfg = CAP_PROFILES[base].cfg.copy()
+    cfg.update(id=name.replace("_", "-"), label=CAP_PROFILE_SHORT[name])
+    card = {"i": 1, "name": "AMD Instinct MI300X", "uuid": "rocm-test", "backend": "rocm",
+            "total": 196608, "free": 196608, "used": 0, "util": None}
+    return CapProfile(name, CAP_PROFILE_SHORT[name], cfg,
+                      runtime_status={"info": {"os": system, "nproc": 16, "gpus": [card]}, "gpu_procs_ok": ok})
+
+
+CAP_PROFILES.update(
+    rocm_linux=_rocm_profile("rocm_linux", "pub_standalone_ssh", "linux", True),
+    rocm_windows=_rocm_profile("rocm_windows", "personal_agent_win", "windows", True),
+    rocm_partial=_rocm_profile("rocm_partial", "pub_standalone_ssh", "linux", False),
+)

@@ -737,7 +737,7 @@ class PlaceTest(SmallTest):
         self.assertEqual(self.m.ram_free(S), 40.0)
         self.assertEqual(self.both(self.job(ram=33.0), S)[1:], ("内存不够：要 33 GiB（提示值，另留 8），按记账只剩 40 GiB", True))
         self.assertEqual(self.m.place(self.job(ram=33.0), self.m.sim_snapshot(S, None), self.NOW)[1], "内存不够")
-        self.assertEqual(self.both(self.job(), self.snap([]))[1:], ("看不到 GPU（nvidia-smi 无输出）", False))
+        self.assertEqual(self.both(self.job(), self.snap([]))[1:], ("看不到可用 GPU", False))
         self.assertEqual(self.both(self.job(ngpu=0), self.snap([], room=None, margin=None, limit=None))[0], [])
         for code in self.m.WHY:                                                                    # 两种说法都能拼出来
             kw = {k: 1 for k in ("ram", "margin", "limit", "vram", "ngpu", "max", "n", "lim", "left", "cpus", "cap", "busy", "warm", "count")}

@@ -241,7 +241,7 @@ SQUEEZE_MAX = 2          # 同一任务被挤掉（借来的主机上被对方�
 GUEST_ADJ = 1000         # 借来的主机上我们任务的 oom_score_adj：撞容器内存上限时内核先杀我们的，不杀对方的
 
 
-CUDA_OOM = re.compile(r"CUDA out of memory|OutOfMemoryError|CUDA error: out of memory|CUBLAS_STATUS_ALLOC_FAILED|MPS backend out of memory")
+VRAM_OOM = re.compile(r"\b(?:HIP(?: error:)?|ROCm) out of memory\b|\bhipErrorOutOfMemory\b|CUDA out of memory|OutOfMemoryError|CUDA error: out of memory|CUBLAS_STATUS_ALLOC_FAILED|MPS backend out of memory")
 
 
 VOID_CPU = 1.0           # 整机独占时 labmon 之外的进程占这么多核算打扰
@@ -1076,7 +1076,7 @@ def load_hist_resets(cache, host=None, standalone=False, now=None):
 START_RE = re.compile(r"===== .* 开始（")
 
 
-OOM_SAY = {"vram": "CUDA 显存不够（OOM）", "ram": "容器内存撞上限被杀（OOM）"}   # 失败事件与队列日志句尾的说法（finish）
+OOM_SAY = {"vram": "显存不够（OOM）", "ram": "容器内存撞上限被杀（OOM）"}   # 失败事件与队列日志句尾的说法（finish）
 
 
 def log_tail(path, n=12, fold=True, nbytes=32768):

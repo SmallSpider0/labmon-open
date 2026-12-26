@@ -1,4 +1,6 @@
 {
+  "feat_rocm_gpu_label": "AMD GPU scheduling",
+  "feat_rocm_gpu_desc": "Verify VRAM and processes with AMD SMI before assigning physical GPUs",
   "language": "Language",
   "lang_auto": "System",
   "lang_zh": "Chinese",

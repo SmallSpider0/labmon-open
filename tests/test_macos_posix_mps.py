@@ -283,7 +283,7 @@ class MpsLaunchTest(LargeTest):
         e_cpu = W.accel_env({}, [])
         self.assertEqual((e_cpu["CUDA_VISIBLE_DEVICES"], e_cpu["LABMON_ACCEL"]), ("", "cpu"))
         # MPS OOM 匹配
-        self.assertIsNotNone(W.CUDA_OOM.search("RuntimeError: MPS backend out of memory (MPS allocated: 9.8 GB)"))
+        self.assertIsNotNone(W.VRAM_OOM.search("RuntimeError: MPS backend out of memory (MPS allocated: 9.8 GB)"))
 
         # 真启动清单任务：校验 CUDA_VISIBLE_DEVICES="" + LABMON_ACCEL=mps + LABMON_CPUS 与日志分隔行
         with tempfile.TemporaryDirectory() as td, _iso_worker(td) as d:

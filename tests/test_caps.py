@@ -241,6 +241,13 @@ EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
 }
 
 
+# 接入形态沿用独立 SSH 与个人 Windows 档案，只有 AMD 能力取决于进程采样。
+for _row in EXPECTED_MATRIX.values():
+    _row.update(rocm_linux=_row["pub_standalone_ssh"], rocm_partial=_row["pub_standalone_ssh"],
+                rocm_windows=_row["personal_agent_win"])
+EXPECTED_MATRIX["rocm_gpu"] = {n: n in ("rocm_linux", "rocm_windows") for n in CP.CAP_PROFILES}
+
+
 class _CapsFixture:
     def setUp(self):
         self.root = isolated(self, reset_overview=True)
@@ -1444,7 +1451,7 @@ class BackendCapsMigrationIntegrationTest(SmallTest):
                 self.assertEqual(PO.may_claim(c), CP.host_caps(c, pool_map=CP.CAP_PROFILES[pname].pool_map).claim)
 
         # 4. users.is_external_host 对全部 10 类档案精确分类
-        expected_ext = {"pub_standalone_ssh", "personal_agent_mac", "personal_agent_win", "leased_other"}
+        expected_ext = {"rocm_linux", "rocm_partial", "rocm_windows", "pub_standalone_ssh", "personal_agent_mac", "personal_agent_win", "leased_other"}
         for pname, c in cfgs.items():
             with self.subTest(step="is_external_host", profile=pname):
                 self.assertEqual(U.is_external_host(c), pname in expected_ext)

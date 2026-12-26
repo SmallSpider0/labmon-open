@@ -1,4 +1,11 @@
 {
+  "tag_sys_rocm": "AMD ROCm",
+  "tag_sys_rocm_tip": "按物理卡绑定 HIP 设备",
+  "unsup_ka_rocm": "AMD GPU 不支持现有保活",
+  "unsup_rocm": "仅支持配有 AMD GPU 的常驻自用主机",
+  "unsup_rocm_cli": "未找到 amd-smi，暂停 GPU 放行",
+  "unsup_rocm_process": "无法读取 GPU 进程，暂停 GPU 放行",
+  "unsup_rocm_sample": "AMD GPU 采样不可用，暂停 GPU 放行",
   "link_ssh": "SSH 长连接",
   "link_agent": "客户端直连",
   "link_push": "主动上报",

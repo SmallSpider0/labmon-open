@@ -25,6 +25,17 @@ import threading
 import time
 
 
+_amd = None  # 单文件注入点
+if _amd is None and __package__:
+    from .worker import amd as _amd
+elif _amd is None and os.path.isfile(os.path.join(os.path.dirname(__file__), "worker", "amd.py")):
+    import importlib.util
+    _spec = importlib.util.spec_from_file_location("amd", os.path.join(os.path.dirname(__file__), "worker", "amd.py"))
+    if _spec and _spec.loader:
+        _amd = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_amd)
+
+
 def _hostname():
     if hasattr(os, "uname"):
         return os.uname().nodename
@@ -136,8 +147,43 @@ def num(x):
 
 
 # ---------------- 硬件 ----------------
-def gpus(proc=None):
+def _amd_run(cmd, timeout):
+    return run_bounded(cmd, timeout, smi=True, stderr=subprocess.PIPE, **_no_window_kwargs())
+
+
+def _amd_gpus(proc, status):
+    """新鲜 worker 已核实身份时复用卡表和进程，避免每个项目重复启动 CLI。"""
+    info = status.get("info") or {}
+    cards = info.get("gpus") or []
+    apps = []
+    if cards and all(c.get("backend") == "rocm" for c in cards):
+        if status.get("gpu_procs_ok") is True:
+            apps = [(g["hpid"], g.get("mb"), g["uuid"]) for g in status.get("gpu_procs") or ()]
+        else:
+            OUT["gpu_error"] = info.get("gpu_error") or "process_unavailable"
+    else:
+        cards = []
+        sampler = _amd.Sampler(_amd.cli(), _amd_run)
+        try:
+            cards = sampler.cards()
+            apps = sampler.processes()
+        except _amd.SampleError as exc:
+            OUT["gpu_error"] = str(exc)
+            OUT["errors"].append("AMD GPU 采样失败：" + str(exc))
+    OUT["gpu_backend"] = "rocm"
+    OUT["gpu_procs_ok"] = "gpu_error" not in OUT
+    gpu = [dict(index=c["i"], uuid=c["uuid"], name=c["name"], backend="rocm", util=c.get("util"),
+                mem_used=c.get("used"), mem_total=c.get("total"), temp=None, power=None, power_limit=None) for c in cards]
+    procs = [dict(pid=pid, mem=mb, gpu_uuid=uid, cmd=(proc.cmdline(pid) or "").replace("\0", " ")[:200])
+             for pid, mb, uid in apps]
+    return gpu, procs
+
+
+def gpus(proc=None, status=None):
     proc = proc or _ProcSnapshot()
+    info = (status or {}).get("info") or {}
+    if _amd and _amd.detected(info):
+        return _amd_gpus(proc, status or {})
     fields = "index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,uuid"
     _, txt = sh(["nvidia-smi", "--query-gpu=" + fields, "--format=csv,noheader,nounits"])
     out = []
@@ -510,6 +556,17 @@ _smi_lock = threading.Lock()
 _smi_pending = None
 
 
+def _amd_launcher(name, proc_dir, pid):
+    """仅对 D 态 Python 进程检查启动脚本，避免每轮读取所有命令行。"""
+    if name in (b"amd-smi", b"rocm-smi"):
+        return True
+    if not name.startswith(b"python"):
+        return False
+    with open(os.path.join(proc_dir, pid, "cmdline"), "rb") as f:
+        args = f.read(4096).split(b"\0")
+    return any(os.path.basename(a) in (b"amd-smi", b"rocm-smi") for a in args[:3])
+
+
 def smi_in_d_state(proc_dir="/proc"):
     """只看可见 PID 的进程名与状态。进程随时会消失，非 Linux 通常没有 /proc。"""
     try:
@@ -523,7 +580,10 @@ def smi_in_d_state(proc_dir="/proc"):
             with open(os.path.join(proc_dir, pid, "stat"), "rb") as f:
                 stat = f.read()
             end = stat.rfind(b")")
-            if stat[stat.find(b"("):end + 1] == b"(nvidia-smi)" and stat[end + 1:end + 3] == b" D":
+            if stat[end + 1:end + 3] != b" D":
+                continue
+            name = stat[stat.find(b"(") + 1:end]
+            if name == b"nvidia-smi" or _amd_launcher(name, proc_dir, pid):
                 return True
         except OSError:
             continue
@@ -534,15 +594,15 @@ def run_bounded(cmd, timeout, *, smi=False, proc_dir="/proc", **kwargs):
     """限时读取并回收。不能用 Popen 上下文管理器，退出时它还会无限等。"""
     global _smi_pending
     if smi and not _smi_lock.acquire(False):
-        raise OSError("已有 nvidia-smi 查询在执行")
+        raise OSError("已有 GPU 查询在执行")
     try:
         if smi:
             if _smi_pending is not None:
                 if _smi_pending.poll() is None:
-                    raise OSError("上次 nvidia-smi 超时后仍未退出，跳过 GPU 采样")
+                    raise OSError("上次 GPU 查询超时后仍未退出，跳过 GPU 采样")
                 _smi_pending = None
             if smi_in_d_state(proc_dir):
-                raise OSError("已有 nvidia-smi 处于 D 态，跳过 GPU 采样")
+                raise OSError("已有 GPU 查询处于 D 态，跳过 GPU 采样")
         # Windows 的 communicate 用读线程，避免关闭管道时等缓冲读锁。
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0, **kwargs)
         try:
@@ -1212,14 +1272,23 @@ def main():
     proc = _ProcSnapshot()
     path, stale = spec.get("worker_status"), spec.get("worker_stale", 180)
     status = _fresh_status(path, stale)
-    degraded = (status.get("info") or {}).get("gpus_stale") or status.get("gpu_procs_ok") is False
+    info = status.get("info") or {}
+    degraded = info.get("gpus_stale") or status.get("gpu_procs_ok") is False
     if degraded:
-        OUT["errors"].append("worker 报告 GPU 采样不可用，跳过 nvidia-smi")
+        OUT["errors"].append("worker 报告 GPU 采样不可用，跳过 GPU 查询")
+        OUT.update({k: status["info"][k] for k in ("gpu_backend", "gpu_error", "gpus_stale") if k in info})
+        OUT["gpu_procs_ok"] = False
     if not degraded and spec.get("reuse_host") and spec["reuse_host"] == OUT["host"]:
         # 仅复用公共仪表读数。进程、清单与检查仍取本次现场结果。
-        OUT["gpu_procs"] = _gpu_procs(proc)
+        if _amd and _amd.detected(info):
+            OUT["gpu_procs"] = _amd_gpus(proc, status)[1]
+        else:
+            OUT["gpu_procs"] = _gpu_procs(proc)
     else:
-        OUT["gpu"], OUT["gpu_procs"] = ([], []) if degraded else gpus(proc)
+        # 进程查询失败时仍可复用本轮整卡读数，不重试 CLI 或把旧卡当作现场数据。
+        reuse_cards = (_amd and not info.get("gpus_stale") and info.get("gpus")
+                       and all(c.get("backend") == "rocm" for c in info["gpus"]))
+        OUT["gpu"], OUT["gpu_procs"] = ([], []) if degraded and not reuse_cards else gpus(proc, status)
         OUT["cgroup"] = cgroup()
         la = read("/proc/loadavg", "")
         if la:

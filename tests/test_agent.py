@@ -2381,7 +2381,7 @@ class AgentWindowsNoWindowTest(MediumTest):
             ag._host_cfg["python"] = str(windowless)
             with mock.patch.object(LA.os, "name", "nt"), \
                  mock.patch.object(LA.subprocess, "Popen") as spawn, \
-                 mock.patch.object(LA.shutil, "which", return_value=r"C:\Windows\System32\nvidia-smi.exe"), \
+                 mock.patch.object(LA.shutil, "which", side_effect=lambda name: r"C:\Windows\System32\nvidia-smi.exe" if name == "nvidia-smi" else None), \
                  mock.patch.object(LA.time, "sleep", return_value=None):
                 proc = spawn.return_value.__enter__.return_value
                 proc.returncode = 0

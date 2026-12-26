@@ -50,6 +50,7 @@ except ImportError:  # pragma: no cover — Windows 兼容回退
     fcntl = None  # type: ignore[assignment]
 
 AGENT_VERSION = "2"
+_amd = None  # 单文件注入点
 DEFAULT_DATA_ROOT = "~/.local/share/labmon/work"
 DEFAULT_INTERVAL = 15
 POLL_TIMEOUT_S = 25
@@ -1169,7 +1170,7 @@ class LabmonAgent:
                 if ph:
                     cur["phase"] = ph
 
-    def _collect_meta(self, data_root: Optional[str] = None) -> dict:
+    def _collect_meta(self, data_root: Optional[str] = None, *, status=None) -> dict:
         dr = _expand(data_root or self.data_root)
         try:
             os.makedirs(dr, exist_ok=True)
@@ -1194,7 +1195,21 @@ class LabmonAgent:
         gpus: List[str] = []
         nvs = shutil.which("nvidia-smi")
         try:
-            if nvs:
+            parser = _amd
+            if parser is None and __package__:
+                from .worker import amd as parser
+            elif parser is None and os.path.isfile(os.path.join(self.worker_home, "worker", "amd.py")):
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("amd", os.path.join(self.worker_home, "worker", "amd.py"))
+                if spec and spec.loader:
+                    parser = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(parser)
+            info = (status or {}).get("info") or {}
+            if parser and parser.has_rocm(info):
+                gpus = parser.labels(info.get("gpus") or ()) or ["AMD GPU"]
+            elif parser and parser.detected(info):
+                gpus = parser.describe(parser.cli(), lambda cmd, t: _run_child(cmd, timeout=t, env=self._clean_child_env()))
+            elif nvs:
                 out = _gpu_output(
                     [nvs, "--query-gpu=name,memory.total", "--format=csv,noheader"],
                     env=self._clean_child_env(),
@@ -1437,7 +1452,7 @@ class LabmonAgent:
             "usage": usage,
             "regs": regs,
             "put_sig": send_put_sig,
-            "meta": self._collect_meta(),
+            "meta": self._collect_meta(status=status),
         }
         extra = self._extra_sync_fields(status=status, probe=probe)
         if extra:

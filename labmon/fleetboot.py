@@ -146,7 +146,7 @@ def _active_gpu_people(st: dict, cfg: dict | None) -> list[str]:
     优先直接读取 worker gpu_owners() 写在每条 gpu_procs 上的 project 字段（避免跨项目同名任务冲突，
     同时覆盖 external 任务）；缺少 project 时回退按任务名反查。逐进程不可见的卡按在跑任务绑定补齐。"""
     gp = st.get("gpu_procs") or []
-    cards = admission_info(st.get("info") or {}).get("gpus") or ()
+    cards = admission_info(st.get("info") or {}, st.get("gpu_procs_ok")).get("gpus") or ()
     unseen = {g["uuid"] for g in cards if g.get("unacct_kind") == "unknown" and g.get("uuid")}
     pids: set[str] = set()
     runs_by_name: dict[str, set[str]] = {}

@@ -556,6 +556,9 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 
 ## GPU 用量字段
 
+- AMD 卡的 `backend="rocm"`，物理序号在 worker 中为 `i`，在项目探针中为 `index`。显存单位 MiB，`util=null` 表示利用率未知，进程 `mb=null` 表示只能确认 PID。旧卡表带 `info.gpus_stale=true`，仅供展示。进程不可核实时 `status.gpu_procs_ok=false`，暂停 GPU 和独占放行。
+- `status.info.gpu_backend="rocm"` 可在首轮失败时标明后端。`gpu_error` 只传短码，分别为缺 CLI `cli_missing`、超时 `timeout`、无效输出 `invalid`、进程不可查 `process_unavailable`、身份未核实 `identity_unverified`、同机混插 `mixed_backend` 或不支持借用 `borrow_unsupported`。恢复后省略。能力 `rocm_gpu` 表示 AMD 采样满足调度要求，具体任务仍须通过准入。AMD 的 `keepalive` 不可用。
+
 - `/overview.json` 的 `hosts[].status.info.gpus[]` 和 `/p/<id>/snapshot.json` 的 `hosts[].gpus[]` 共用 [逐卡归属字段](schema.md#工作台的全局快照与接口)。普通成员和池成员可读获准主机的归属、物理差额与暂停状态。总览中的他人任务保留匿名卡位，普通成员的项目快照只展示能核实属于本项目的 GPU 进程详情（`pid` 为 `null` 时页面显示「未核实归属进程」）。前端显存条统一消费 `unacct_kind` 区分外部占卡、仅整卡显存、进程不可见与查询失败。
 - `labmon status`、`labmon worker status`、`labmon worker fit` 和 `labmon host list` 都按卡说明显存归属。驱动只报整卡用量时，独用按增量估算，拼卡提示无法拆分，查询失败时说明是否维持原暂停。主机清单通过可选的 `gpu_notes` 字符串列表返回这些说明，不含任务名或路径。
 - worker 的 `status.json` 在首次推演后带 [`forecast_diag`](worker.md#推演缓存诊断)，仅保留最近一轮摘要。看板的主机状态白名单不下发该字段。

@@ -145,6 +145,7 @@ class ForecastSuite(FirstDispatchMixin, UnitBase, MediumTest):
         states = {}
         with patch.object(self.m.pure, "backlog_host", return_value=w.host):
             for host in (peer, w):
+                host.gp_ok = True
                 host.info = gpu_info(host.host, 2, total_mb=40000)
                 host.queue_durs([q])
                 host.peer_st = states.copy()

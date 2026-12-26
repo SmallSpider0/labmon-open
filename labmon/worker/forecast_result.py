@@ -18,7 +18,7 @@ from .forecast_rate import (
     _ps_cr_of,
 )
 from .forecast_room import (
-    _hi_ext_reg, _live_runs, _norm_ext_reg, _room_count, shared_room, sim_snapshot,
+    _hi_ext_reg, _live_runs, _norm_ext_reg, _room_count, peer_room, shared_room, sim_snapshot,
 )
 from .forecast_engine import (
     simulate,
@@ -215,7 +215,7 @@ class ForecastMixin:
         own_map = []
         self.shv = view = self._make_room(base, book, now, cut, owner_extra, wait, _norm_ext_reg(ext_reg, bool(reg_lanes)), own_map, priv_qs=priv_qs, priv_refs=priv_refs, card_cap=card_cap, card_cap_until=card_cap_until, live_ram=live_ram)
         peers = dict.fromkeys(h for ps in speers.values() for h in ps if h != self.host)
-        views = dict(fc.views) if fc is not None else {h: self._peer_room_fallback(h, self.peer_st[h].get("shared_room"), now, pol) for h in peers}
+        views = dict(fc.views) if fc is not None else {h: self._peer_room_fallback(h, peer_room(self.peer_st[h]), now, pol) for h in peers}
         views[self.host] = view
         init_holds = {}
         for h_k, item in _pool_reservations(self.host, self.pool_holds, self.peer_st, views):

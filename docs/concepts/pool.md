@@ -60,7 +60,7 @@
 ### 218. 单容器多卡模型并行运行时与异构混池调度收口
 
 - **唯一实现（全量）**：`worker.pure.effective_excl` / `card_fit_rank` / `ANTI_FRAG_WAIT_S` / `shared_wait_tier` / `ext_other_vram_mb` / `ext_busy_cards` / `idle_gpu_cards` / `cfs_exempt_lane` / `SHM_MIN_GIB` / `shm_small_warn`、`worker.sched.pick_cards` / `_peak_val`、`Worker._ext_busy_uuids` / `idle_gpu_cards` / `_arm_kill`、`collect._hist_gpu_active` / `_hist_gpu_active_mask` / `_host_alerts`、`probe.gpus`（`gpu_uuid`）、`fleet.analyze`（`card_non_ours`）
-- **口径**：**单容器多卡模型并行运行时与异构混池调度收口**：面向 2/4/8 卡单容器与异构混池收口全链路：`effective_excl` 约定 `gpus >= 2` 默认等效 `exclusive=gpu`（显式 `exclusive=none` 放开），`sched.pick_cards` 按物理卡序且 2 卡优先 `(2k, 2k+1)` 偶对；`card_fit_rank` 反碎片优先落少卡机（满 30s 或少卡全忙由大卡机兜底）；`par_gate` 对纯空卡免爬坡且外部 CFS 限流不连坐；`measure.gpu_now` 按宿主 PID 复用归属，逐行保留卡 UUID 与实测显存，`oom_of` 结合 cgroup 与强杀证据识别多 rank RAM OOM；采集与落盘单卡峰值 `vram_card_peak`，`/dev/shm < 2 GiB` 发 `shm_small_warn`；多卡按绑定卡集合整体判活防 PP 气泡误报。详见[worker 文档](../worker.md#准入)。
+- **口径**：**单容器多卡模型并行运行时与异构混池调度收口**：面向 2/4/8 卡单容器与异构混池收口全链路。共享房间保留 ROCm 标识与 `gpu_blocked`，池空卡和可放显存共用 `pure.admission_info`。`effective_excl` 约定 `gpus >= 2` 默认等效 `exclusive=gpu`（显式 `exclusive=none` 放开），`sched.pick_cards` 按物理卡序且 2 卡优先 `(2k, 2k+1)` 偶对；`card_fit_rank` 反碎片优先落少卡机（满 30s 或少卡全忙由大卡机兜底）；`par_gate` 对纯空卡免爬坡且外部 CFS 限流不连坐；`measure.gpu_now` 按宿主 PID 复用归属，逐行保留卡 UUID 与实测显存，`oom_of` 结合 cgroup 与强杀证据识别多 rank RAM OOM；采集与落盘单卡峰值 `vram_card_peak`，`/dev/shm < 2 GiB` 发 `shm_small_warn`；多卡按绑定卡集合整体判活防 PP 气泡误报。详见[worker 文档](../worker.md#准入)。
 
 <a id="c219"></a>
 ### 219. 多卡主机与模型并行 GUI 展示、留卡排空脱敏与异构混池容量聚合

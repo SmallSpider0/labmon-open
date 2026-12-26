@@ -43,7 +43,7 @@ def fit_snapshot(st):
     room、cpu_room 是 labmon 全停时能给的（room 加回在跑的记账：ram_need、cpu_need 按它封顶）；tag 上限照 limits；对方超出预留与有停不了保活的卡
     照 room.owner 不放（旧 worker 没写为空）。独占任务留着的卡、成组成员留着的资源照 room.holds、room.gholds 还原（place 按它们挡、按留到的时刻许回填，
     同真放行；旧 worker 没写为空，#592）。"""
-    room, info = st.get("room") or {}, _P.admission_info(st.get("info") or {})
+    room, info = st.get("room") or {}, _P.admission_info(st.get("info") or {}, st.get("gpu_procs_ok"))
     ka_st = st.get("keepalive") or {}
     ka_stuck = ka_st.get("stuck")
     ka_ctl = ka_st.get("ctl", True)
@@ -61,6 +61,8 @@ def fit_snapshot(st):
           for g in st.get("gpu_procs") or []
           if not _K.ka_proc_reclaimable(g, ka_ctl, ka_stuck, u2i)]
     unacct_set = set(room.get("unacct") or ())
+    paused = [c for c in (st.get("info") or {}).get("gpus") or () if c.get("uuid") in unacct_set]
+    pause_note = _S._retained_pause(paused)
     busy_cards = _P.unacct_busy_cards(st, maintenance=False)
     unacct_info = {g["uuid"]: {"mb": g.get("unacct_mb") or 0.0, "util": g.get("util"), "busy": True, "kind": g.get("unacct_kind", "external"),
                                "why": g.get("unacct_why") or "外部（如宿主机）占卡"}
@@ -75,7 +77,8 @@ def fit_snapshot(st):
               **({"hw_free": max(0.0, min(g["free"] - rkeep.get(g["uuid"], 0.0) + ka.get(g["uuid"], 0.0), vram_caps[g["uuid"]] if vram_caps.get(g["uuid"]) else 1e18))}
                  if g.get("free") is not None else {}),
               "free": (room.get("gpus") or {}).get(g["uuid"], g.get("free") or 0.0) + ka.get(g["uuid"], 0.0)} for g in info.get("gpus") or []]
-    return {"cards": cards, "ngpus": len(cards), "os": info.get("os"), "limit": mem_info.get("limit"),
+    return {"cards": cards, "gpu_blocked": bool(info.get("gpu_blocked")), "ngpus": len(cards), "os": info.get("os"), "limit": mem_info.get("limit"),
+            "gpu_pause": (",".join(str(c["i"]) for c in paused), pause_note) if pause_note else None,
             "mem_anon": mem_info.get("anon"), "oom_kill": mem_info.get("oom_kill"),
             "ram_oom_cool": _S.ram_in_oom_cool(room, st.get("t")), "ram_shrink_off": room.get("ram_shrink_off"),
             "room": None if room.get("ram") is None else room["ram"] + sum(j["ram"] for j in jobs), "margin": room.get("margin") or 0,
@@ -102,7 +105,7 @@ class FitHost:
 
     def __init__(self, host, st, hist, eta, resets=None):
         self.host, self.st, self.hist, self.eta, self.resets = host, st, hist, eta, resets
-        self.info, self.ovr = _P.admission_info(st.get("info") or {}), st.get("overrides") or []
+        self.info, self.ovr = _P.admission_info(st.get("info") or {}, st.get("gpu_procs_ok")), st.get("overrides") or []
         self.view = _FitView(_C.Paths(host), self.info, bool(st.get("standalone")))
         self.pol = self.view.policy()
         self.allowed = _P.allowed_projects(self.pol, os.environ.get("LABMON_RESTRICT_PROJECTS") == "1")
@@ -118,6 +121,8 @@ class FitHost:
         """各卡此刻的样子（可用显存、利用率、在跑谁、CPU 受限）、这台的 CPU 配额与记账（cpu_line，#112）与限流：fit 先列出来。
         给了 project（fit --list）时，非本项目的在跑任务只报聚合数（他项 N 跑），不输出他人任务名（#197）。"""
         free, out = _S.card_free(self.S), []
+        if self.S.get("gpu_blocked"):
+            out.extend(_M.unacct_lines(self.st) or [_S.WHY["gpu_blocked"][0]])
         by_proj = {j["name"]: j.get("project") for j in self.S["jobs"]} if project is not None else None
         for c in self.cards:
             if project is None:

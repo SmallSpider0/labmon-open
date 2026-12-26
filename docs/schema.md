@@ -25,7 +25,7 @@
     "lease_end": 1794200000.0,                  // 可选：有平台租期的自用/池内主机到期时刻
     "borrow": null,                             // 借来主机状态：{holder, since, until, for, light, away, swap, cutoff, why, returning, now, back, tight, overdue, keep, other {vram, ram, cpu}, late, late_do}
     "gpus": [{"index": 0, "name": "NVIDIA RTX A6000", "util": 99, "mem_used": 30720, "mem_total": 46068,
-              "temp": 84, "power": 284, "power_limit": 300}],          // 显存单位 MiB，Apple Silicon 另带 backend="mps"。逐卡归属与工作台同源，见下文。
+              "temp": 84, "power": 284, "power_limit": 300}],          // 显存单位 MiB，Apple Silicon 带 backend="mps"，AMD 带 backend="rocm"，未知利用率为 null。逐卡归属与工作台同源，见下文。
     "busy": [{"i": 0, "now": 0, "m10": 12.5, "h1": 40.2, "cov": 3600, "ka": 99, "d1": 55.0, "d1cov": 86400, "alloc10": 90.0, "alloc_d1": 85.0, "alloc_d1cov": 86400}],
                                                 // 各卡吃满程度（排除纯保活）；worker 不在时缺省，页面回退 gpus[].util
     "gpu_procs": [{"pid": 92352, "mem": 21197, "cmd": "…"}],

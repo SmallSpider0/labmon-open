@@ -1561,9 +1561,11 @@ def unacct_busy_cards(st, *, maintenance=True):
     return busy
 
 
-def admission_info(info: dict) -> dict:
-    """状态中的旧卡仅供展示，未标记过期的卡表直接用于准入。"""
-    return dict(info, gpus=[]) if info.get("gpus_stale") else info
+def admission_info(info: dict, gpu_procs_ok=None) -> dict:
+    """旧卡和进程不可核实的卡只供展示。保留阻断标记，零卡整机独占也要核实。"""
+    if info.get("gpus_stale") or info.get("gpu_error") or gpu_procs_ok is False:
+        return dict(info, gpus=[], gpu_blocked=True)
+    return info
 
 
 def gpu_model(info):
@@ -2949,7 +2951,8 @@ def merge_probe_delta(prev_probe, delta_probe, unchanged_queues, *, expected_pro
 
 
 # ---------- 统一任务只读环境变量（#690 E1 / #721，唯一实现，Python 3.8 纯函数） ----------
-TASK_ENV_KEYS = ("LABMON_PROJ", "LABMON_SHARED", "LABMON_PUBLIC", "LABMON_GPU_TYPE", "LABMON_VRAM_GIB", "LABMON_RAM_GIB", "LABMON_GPU_INDICES")
+ACCEL_ENV_KEYS = ("LABMON_ACCEL", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
+TASK_ENV_KEYS = ACCEL_ENV_KEYS + ("LABMON_PROJ", "LABMON_SHARED", "LABMON_PUBLIC", "LABMON_GPU_TYPE", "LABMON_VRAM_GIB", "LABMON_RAM_GIB", "LABMON_GPU_INDICES")
 COLAB_TASK_ENV_KEYS = ("LABMON_COLAB_POOL", "LABMON_HIGH_MEM", "LABMON_WORK_DIR", "LABMON_OUT_DIR", "LABMON_CKPT_DIR")
 
 
