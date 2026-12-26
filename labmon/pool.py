@@ -98,7 +98,7 @@ def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = 
     - 池内成员（config.host_pool，不是独立主机、不是自动接入的组员服务器）：领自己池的共享清单，项目主人已不是池成员的除外（_member_projects）；
     - 直接借来的组内服务器（borrow 不是 swap）：与池同一个 worker_home（config.home_key，共享盘上的清单锁、current 跨主机才认得）、
       worker 报了 CLAIM_CAP（caps：上一轮状态的；旧版 worker 不下发，免得它把借用来源当成整池来领）、还没进入归还阶段（returning：borrow.json 的要还、到了约定时间）时，
-      领各池里这几个项目的共享清单：regs（全局快照的登记视图，池伪主机下带 shared 的）里有共享清单、借给了它（borrow.for，不写为全部）、
+      领各池里仍有入池资格的项目的共享清单：regs（全局快照的登记视图，池伪主机下带 shared 的）里有共享清单、借给了它（borrow.for，不写为全部）、
       项目可用算力范围（projects.compute_scope 的 borrowed_hosts，scope(项目) 缺省现算）允许这台的。没有这样的项目不列这个池。
     - 域（DOMAIN，#671 B4）：不是出站 Agent 主机、报了 DOMAIN_CAP 时，同一 worker_home 的域登记（regs 里 host 为 DOMAIN、home 与它相同的）里有共享清单的项目，
       这台在项目可用算力里的（compute_scope 的 static_hosts：自用主机；借来的按上面同样的条件，在 borrowed_hosts 里、borrow.for 允许、没进归还阶段）就领。
@@ -160,7 +160,7 @@ def _returned_matches_shared(h: dict, pid: str, project: str | None, pool_map: d
                    and (not project or any(q.get("shared") == DOMAIN and q.get("project") == project for q in x.get("queues") or ()))
                    for x in regs or ())
     pcfg = pool_map.get(pid)
-    if not pcfg or not pcfg.get("worker_home"):
+    if not pcfg or not pcfg.get("worker_home") or (project and not may_use_pool(actor, pcfg)):
         return False
     return CF.home_key({"id": pcfg["host_id"], "worker_home": pcfg["worker_home"]}) == hk
 
@@ -332,7 +332,7 @@ def _borrow_sources(hid: str, bfor: set | None, hk: tuple, pool_map: dict[str, d
             continue
         cand = {str(q["project"]) for x in regs or [] if x.get("host") == pcfg["host_id"] for q in x.get("queues") or []
                 if q.get("shared") == pid and q.get("project")}
-        ps = sorted(p for p in cand if (bfor is None or p in bfor) and hid in (scope(p).get("borrowed_hosts") or ()))
+        ps = sorted(p for p in cand if (bfor is None or p in bfor) and _proj_member(p, pcfg) and hid in (scope(p).get("borrowed_hosts") or ()))
         if ps:
             out.append({"pool": pid, "projects": ps})
     return out
@@ -362,29 +362,32 @@ def member_block(pid: str, project: str, pool_map: dict[str, dict] | None = None
 
 # ---------- 成员、池主机与权限查询 ----------
 def member(who: CF.Actor, pid: str | None = None, pool_map: dict[str, dict] | None = None) -> bool:
-    """who 是否为共有池成员：pid 给定时核指定池，未给时核是否属于至少一个共有池。管理员对已配置的任意池为真。"""
+    """who 是否为共有池成员：pid 给定时核指定池，未给时核是否属于至少一个共有池。管理员仅能使用实验室池和本人池。"""
     pm = CF.pools() if pool_map is None else pool_map
     if pid is not None:
         p = pm.get(pid)
-        if not p:
-            return False
-        if who.role == "admin":
-            return True
-        low = who.name.lower()
-        return U._pool_member_account(low, p)
+        return bool(p and may_use_pool(who, p))
+    return any(may_use_pool(who, p) for p in pm.values())
+
+
+def may_use_pool(who: CF.Actor | None, pool: dict) -> bool:
+    """入口、项目算力范围和认领共用。无主项目只用实验室池。"""
+    if who is None:
+        return not pool.get("owner")
     if who.role == "admin":
-        return True
-    low = who.name.lower()
-    return any(U._pool_member_account(low, p) for p in pm.values())
+        return U.can_manage_pool(who, pool)
+    return U._pool_member_account(who.name.lower(), pool)
+
+
+def pool_visible(who: CF.Actor, pool: dict) -> bool:
+    """只读列表、历史和排队共用，不能据此授予入池或管理权。"""
+    return U.full_view(who) or may_use_pool(who, pool)
 
 
 def user_pools(who: CF.Actor, pool_map: dict[str, dict] | None = None) -> dict[str, dict]:
-    """who 有权使用的所有共有池 {pid: cfg}（管理员为全部，普通用户为自己是成员的池）。"""
+    """who 有权使用的所有共有池 {pid: cfg}（管理员为实验室池和本人池，普通用户为自己加入的池）。"""
     pm = CF.pools() if pool_map is None else pool_map
-    if who.role == "admin":
-        return dict(pm)
-    low = who.name.lower()
-    return {pid: p for pid, p in pm.items() if U._pool_member_account(low, p)}
+    return {pid: p for pid, p in pm.items() if may_use_pool(who, p)}
 
 
 def user_pool_hosts(who: U.Ident, pool_map: dict[str, dict] | None = None) -> set[str]:
@@ -439,16 +442,8 @@ def _has_override(st: dict, kind: str, t: float, *, skip_target: str | tuple[str
 
 
 def _proj_member(pid_proj: str, pcfg: dict) -> bool:
-    """项目主人是否仍是该共有池成员：归管理员（owner_of 为 None 或管理员账号）的始终为真；普通用户检查 members。"""
-    if "*" in pcfg["members"]:
-        return True
-    owner = U.owner_of(pid_proj)
-    if not owner:
-        return True
-    acc = U.account(owner)
-    if not acc or acc.get("role") == "admin":
-        return True
-    return owner.lower() in pcfg["members"]
+    """按项目主人核入池资格，无主项目归实验室管理员。"""
+    return may_use_pool(PJ._scope_actor(pid_proj), pcfg)
 
 
 def _pool_entry(pcfg: dict, pool_map: dict[str, dict]) -> str:
@@ -459,7 +454,7 @@ def _pool_entry(pcfg: dict, pool_map: dict[str, dict]) -> str:
 def tell_saved(pcfg: dict, *, create: bool, old_pool: dict | None = None,
                old_pools: dict[str, dict] | None = None, snap: dict | None = None) -> None:
     """共有池新建/修改成功后，经 records.tell 通知相关未归档项目的实验会话（#249）：
-    仅通知项目主人为管理员或属于该池 members 的未归档项目，严格不向非成员项目泄露；
+    仅通知项目主人有入池资格的未归档项目，严格不向非成员项目泄露；
     改池移除原成员时，若其名下未归档项目此刻在原池仍有没跑完的清单，仅发送脱敏提示告知原池已调整。"""
     try:
         pm = CF.pools()
@@ -1891,7 +1886,7 @@ def _load_metrics(cfg: dict, by_host: dict, views: list[dict], flags: dict, t: f
 def pool_shares(pcfg: dict, *, users_map: dict | None = None, links: dict | None = None) -> list[dict]:
     """计算共有算力池的完整成员权重份额分布（tick 与前端份额条唯一后端来源，#455）：
     返回 [{"user": 小写账号, "name": 展示名（绑定人员名或账号名）, "weight": 正数权重, "pct": 占比百分比, "admin": bool}, ...]。
-    成员范围：显式 members（或 "*" 展开为全部已开通普通账号）+ member_weights 中配置了非 1 权重的管理员账号。"""
+    成员范围：池主、显式 members（或 "*" 展开为全部已开通普通账号）+ member_weights 中配置了非 1 权重的管理员账号。"""
     um = (U._read().get("users") or {}) if users_map is None else users_map
     nmap = U.people_of(um) if links is None else links
     info: dict[str, tuple[bool, str]] = {}
@@ -1899,9 +1894,8 @@ def pool_shares(pcfg: dict, *, users_map: dict | None = None, links: dict | None
         low = k.lower()
         person = nmap.get(k, (None, None))[0]
         info[low] = (u.get("role") == "admin", person or k)
-    members = pcfg.get("members") or []
-    ordered = U.effective_members(members, um)
-    mw = CF.effective_weights(members, CF.check_member_weights(pcfg.get("member_weights"), "成员份额"), users_map=um)
+    ordered = U.pool_members(pcfg, um)
+    mw = CF.effective_weights(pcfg, CF.check_member_weights(pcfg.get("member_weights"), "成员份额"), users_map=um)
     ordered.extend(sorted(mw.keys() - set(ordered)))
     rows = []
     for low in ordered:
@@ -2572,7 +2566,7 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
                     flags_by_host[hid_s] = _host_gpu_card_flags(e_h["status"])
         hviews = [_host_view(hid, all_h, by_host, t, fl=flags_by_host.get(str(hid))) for hid in pcfg["hosts"]]
         shares = pool_shares(pcfg, users_map=users_map, links=links)
-        pcfg = {**pcfg, "member_weights": CF.effective_weights(pcfg["members"], pcfg.get("member_weights") or {}, users_map=users_map)}
+        pcfg = {**pcfg, "member_weights": CF.effective_weights(pcfg, pcfg.get("member_weights") or {}, users_map=users_map)}
         raw_items = _collect_pool_queue_items(pid, pcfg, by_host, regs, hviews=hviews, now=t)
         q_stats = _shared_stats(pid, pcfg, by_host, regs, hviews=hviews, now=t, raw_items=raw_items)
         u_stats, active_w, total_w, contended, crank_n, hl_h = _pool_user_stats(
@@ -2948,6 +2942,8 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
         pm = CF.pools(raw)
     except CF.ConfigError as e:
         pm, pool_error = {}, str(e)
+    if who is not None:
+        pm = {pid: p for pid, p in pm.items() if pool_visible(who, p)}
     host_to_pool: dict[str, dict] = {}
     for pcfg in pm.values():
         for hid in pcfg["hosts"]:
@@ -2961,6 +2957,7 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
     for pid, pcfg in pm.items():
         act = pool_activity(pid, snap=snap, pool_map=pm)
         pools_out.append({
+            **(U.management_fields(pcfg.get("owner"), U.can_manage_pool(who, pcfg)) if U.full_view(who) else {}),
             "id": pid,
             "host_id": pcfg["host_id"],
             "label": pcfg["label"],
@@ -3059,6 +3056,8 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
     if not isinstance(snap_pool, dict):
         return None
     if who.role == "admin":
+        if pool_map is None:
+            pool_map = CF.pools()
         out = dict(snap_pool)
         raw_adm = snap_pool.get("pools")
         if isinstance(raw_adm, list):
@@ -3066,7 +3065,12 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
             for p in raw_adm:
                 if not isinstance(p, dict):
                     continue
+                cfg = pool_map.get(str(p.get("id") or ""), p)
+                if not pool_visible(who, cfg):
+                    continue
                 np = dict(p)
+                if U.full_view(who):
+                    np.update(U.management_fields(cfg.get("owner"), U.can_manage_pool(who, cfg)))
                 if _is_redacted_pool_stats(np):
                     np.pop("my_stat", None)
                     np.pop("idle_other_count", None)

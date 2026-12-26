@@ -43,7 +43,10 @@ def _refused(e: client.Failed) -> PJ.Refused:
 def _get(pid: str, patience: float = client.PATIENCE) -> PJ.RemoteConfig | None:
     """看板上的配置（projects.get_config 的样子）；没登记返回 None。看板回了别的错抛 projects.Refused，连不上抛 client.Unreachable。"""
     try:
-        return cast("PJ.RemoteConfig", client.call("GET", f"/api/project/{quote(pid, safe='')}/config", patience=patience))
+        got = cast("PJ.RemoteConfig", client.call("GET", f"/api/project/{quote(pid, safe='')}/config", patience=patience))
+        if PJ.ver_of(got["text"]) != got["ver"]:
+            raise PJ.Refused(502, "看板返回的配置与版本不符，已停止同步")
+        return got
     except client.Failed as e:
         if e.code == 404:
             return None

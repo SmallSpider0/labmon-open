@@ -11,8 +11,8 @@
 <a id="c33"></a>
 ### 33. 队列登记、按清单文件认归属与状态目录唯一性校验
 
-- **唯一实现（全量）**：`worker.pure.list_path`、`worker.pure.list_key`、`worker.pure.same_list`；worker `qslug` / `reg_files` / `regs` / `registry` / `reg_dirs` / `queue_state_conflict`；看板 `queuectl.raise_add_conflict`、`collect._state_dir_dup_alerts`
-- **口径**：**队列登记、按清单文件认归属与状态目录唯一性校验**：登记与撤登记按 `ROOT/JOBS` 规整路径认同一清单；`worker add` 在登记锁内校验跨主机（含共享目录）状态目录唯一性，冲突转 409；采集侧另兜底检测同项目同盘域活跃车道状态目录重复并报 `state_dir_dup:`。
+- **唯一实现（全量）**：`worker.pure.list_path`、`worker.pure.list_key`、`worker.pure.same_list`；worker `qslug` / `reg_files` / `regs` / `registry` / `reg_dirs` / `queue_state_conflict`；看板 `users.reg_projects` / `conflicting_projects`、`queuectl.raise_add_conflict`、`collect._state_dir_dup_alerts`
+- **口径**：**队列登记、按清单文件认归属与状态目录唯一性校验**：登记与撤登记按 `ROOT/JOBS` 规整路径认同一清单。跨项目检查始终包含目标实机的登记，跨主机按 `worker_home` 区分共享域。独立机只查本机，`domain` 等共享入口按盘区分。`worker add` 在登记锁内校验跨主机（含共享目录）状态目录唯一性，冲突转 409；采集侧另兜底检测同项目同盘域活跃车道状态目录重复并报 `state_dir_dup:`。
 
 <a id="c34"></a>
 ### 34. 清单停止请求文件

@@ -340,7 +340,7 @@ class CrashHoldTest(SmallTest):
         with (
             mock.patch.object(cli.dist, "hold_version"),
             mock.patch.object(cli.client, "run", side_effect=dispatch),
-            mock.patch.object(users, "owns", return_value=True),
+            mock.patch.object(users, "can_write_project", return_value=True),
             mock.patch.object(users, "need_host"),
             mock.patch.object(users, "need_host_project"),
             mock.patch.object(users, "check_host_feature", return_value=None),
@@ -349,7 +349,7 @@ class CrashHoldTest(SmallTest):
             for action, expected in (("extend", 0), ("extend", 2), ("release", 0), ("release", 2)):
                 self.assertEqual(cli.main(["crash-hold", action, "alpha", "--host", "node", "--id", ident]), expected)
 
-    def test_owner_and_admin_only(self):
+    def test_only_project_owner(self):
         from labmon import api, serve, users
         for action in ("extend", "release"):
             route = serve.route_of("POST", "/api/override/crash-hold/" + action)
@@ -359,7 +359,7 @@ class CrashHoldTest(SmallTest):
         def invoke(name, role="user", extend=True):
             who = users.Ident(name, role, frozenset({"project"}), "token", "")
             return api.crash_hold(who, "alpha", ["node"], "crash:sample", extend)
-        with mock.patch.object(users, "owns", side_effect=lambda who, pid: who.name == "owner"), \
+        with mock.patch.object(users, "owner_of", return_value="owner"), \
                 mock.patch.object(users, "need_host"), mock.patch.object(users, "need_host_project"), \
                 mock.patch.object(users, "check_host_feature", return_value=None), \
                 mock.patch.object(api.W, "override_each", return_value=[dict(rc=0, out="已延长")]) as send:
@@ -369,5 +369,8 @@ class CrashHoldTest(SmallTest):
                 self.assertEqual(caught.exception.code, 403)
             send.assert_not_called()
             self.assertEqual(invoke("owner")["rc"], 0)
-            self.assertEqual(invoke("ops", "admin", extend=False)["rc"], 0)
+            with self.assertRaises(users.Denied) as caught:
+                invoke("ops", "admin", extend=False)
+            self.assertEqual(caught.exception.code, 403)
+            self.assertEqual(invoke("owner", extend=False)["rc"], 0)
             self.assertEqual(send.call_count, 2)

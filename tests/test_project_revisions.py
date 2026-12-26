@@ -274,7 +274,8 @@ class ProjectRevisionsTest(SmallTest):
         pool = "colab:bob"
         colabpool.ensure_pool("bob")
         fixtures.join_colab_pool(pool, "alice", who="bob")
-        snap = dict(id="demo", generated=10, hosts=[dict(id=pool, colab_pool=pool)],
+        from labmon.colab_pool.views import _build_pool_host_entry
+        snap = dict(id="demo", generated=10, hosts=[_build_pool_host_entry(pool, pool, 10)],
                     lanes=[dict(host=pool, id="q", type="colab_pool")],
                     jobs=[dict(lane="q", id="private-job", status="queued")],
                     history=[dict(host=pool, t=10)], util_hourly={pool: [[10, 20]]}, cpu_hourly={pool: [[10, 30]]})
@@ -284,12 +285,14 @@ class ProjectRevisionsTest(SmallTest):
         owner = self.read(self.owner)
         admin = self.read(self.admin)
         self.assertTrue(owner["jobs"])
-        self.assertFalse(admin["jobs"])
-        self.assertNotIn(pool, json.dumps(admin))
+        self.assertEqual(admin["jobs"], owner["jobs"])
+        self.assertTrue(admin["readonly"])
+        self.assertFalse(admin["can_manage"])
         snap["jobs"][0]["status"] = "running"
         collect.project_revisions(snap)
         state.save_json(self.path, snap)
-        self.assertEqual(admin["content_rev"], self.read(self.admin)["content_rev"])
+        updated = self.read(self.admin)
+        self.assertNotEqual(admin["content_rev"], updated["content_rev"])
         self.assertNotEqual(owner["content_rev"], admin["content_rev"])
         self.assertIn(b"private-job", self.request(self.owner, "")[2])
         paths = ("snapshot.json?lite=1", "jobs.json", "resources.json")
@@ -298,7 +301,7 @@ class ProjectRevisionsTest(SmallTest):
             _, headers, body = self.request(self.owner, path)
             tags[path] = headers["ETag"]
             self.assertIn(pool.encode() if path == "resources.json" else b"private-job", body)
-            self.assertNotIn(pool.encode(), self.request(self.admin, path)[2])
+            self.assertIn(pool.encode() if path == "resources.json" else b"private-job", self.request(self.admin, path)[2])
         colabpool.remove_member(pool, "alice", who="bob")
         for path in paths:
             code, _, body = self.request(self.owner, path, etag=tags[path])
@@ -309,13 +312,14 @@ class ProjectRevisionsTest(SmallTest):
         self.assertFalse(revoked["jobs"])
         self.assertNotEqual(owner["content_rev"], revoked["content_rev"])
         self.assertNotIn(b"private-job", self.request(self.owner, "")[2])
-        self.assertEqual(admin["content_rev"], self.read(self.admin)["content_rev"])
+        self.assertEqual(updated["content_rev"], self.read(self.admin)["content_rev"])
         self.assertEqual(self.proj.snapshot(), snap)
         projects.set_owner("demo", None, "boss")
         self.assertEqual(self.request(self.owner)[0], 403)
         unowned = self.read(self.admin)
-        self.assertFalse(unowned["jobs"])
-        self.assertNotEqual(admin["content_rev"], unowned["content_rev"])
+        self.assertEqual(unowned["jobs"], updated["jobs"])
+        self.assertTrue(unowned["can_manage"])
+        self.assertNotEqual(updated["content_rev"], unowned["content_rev"])
 
     def test_announcement_window(self):
         state.save_json(self.path, dict(id="demo", generated=10))

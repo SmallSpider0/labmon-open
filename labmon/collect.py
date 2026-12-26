@@ -1251,6 +1251,7 @@ def _push_host_sample(h: dict, hcaps: HostCaps, p: dict | None, err: str | None,
     cp_id = h.get("colab_pool") or (p.get("colab_pool") if p else None)
     hd = {"id": h["id"], "label": h["label"], "ephemeral": True,
           **({"colab_pool": str(cp_id)} if cp_id else {}),
+          "project": p.get("project") if p else None,
           "ok": online,
           "released": released, "releasing": bool(p and p.get("releasing")), "release_reason": release_reason,
           "grace_until": grace_until,
@@ -5593,7 +5594,7 @@ def _project_parts(snap: dict) -> dict[str, dict]:
     """每个字段只进入一个分区。新增展示字段默认归摘要，公告和权限在合成总版本时加入。"""
     parts: dict[str, dict] = {"jobs": {}, "timeline": {}, "resources": {}, "summary": {}}
     for key, value in snap.items():
-        if key in ("generated", "content_rev", "revisions", "announcements", "announcements_all"):
+        if key in ("generated", "content_rev", "revisions", "announcements", "announcements_all", "owner", "can_manage", "readonly"):
             continue
         # 连续采集区间的右端点及从未跑过任务时的空闲起点都随心跳前进。
         if key == "spans" and value:

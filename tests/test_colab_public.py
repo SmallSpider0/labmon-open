@@ -156,7 +156,9 @@ class PublicTest(MediumTest):
             client.token_file(True).write_text(self.tokens["admin1"])
             self.assertEqual(policy("owner_only"), 1)
             self.assertEqual(self.cli("bay", "submissions")["public_policy"], "auto_append")
-            self.assertEqual(policy("owner_only", "--admin"), 0)
+            self.assertEqual(policy("owner_only", "--admin"), 1)
+            client.token_file().write_text(self.tokens["bay"])
+            self.assertEqual(policy("owner_only"), 0)
             self.assertEqual(self.cli("bay", "submissions")["public_policy"], "owner_only")
 
     def test_policy_routes(self):
@@ -164,7 +166,8 @@ class PublicTest(MediumTest):
         self.cli("mira", "policy", "submit", ok=False)
         with self.assertRaises(pool.ColabPoolError):
             pool.update_pool_config(self.pid, {"public_policy": "bad"}, who="bay")
-        self.cli("admin1", "policy", "owner_only")
+        self.cli("admin1", "policy", "owner_only", ok=False)
+        self.cli("bay", "policy", "owner_only")
         self.assertIn("池主", self.push(ok=False))
         self.assertEqual(self.fake.upload_calls, 0)
         self.cli("bay", "policy", "auto_append")

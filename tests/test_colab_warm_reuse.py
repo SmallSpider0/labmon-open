@@ -64,6 +64,11 @@ def _setup_pool_env(tc: unittest.TestCase, *, now: float = 1796000000.0):
     return tmp, alice, bob, charlie, outsider
 
 
+def _admin_card(t: float):
+    boss = U.Ident("boss", "admin", frozenset({"read"}), "session", "kboss")
+    return CLP.get_pool_host_view("colab:alice", who=U.read_viewer(boss, "all"), t=t)["warm_cards"][0]
+
+
 def _register_online_pool_card(
     hid: str,
     iid: str,
@@ -809,7 +814,10 @@ class TestRedteamP0Closures(LargeTest):
             self.assertTrue(res["pool_lease"].get("ignored_identity_mismatch"))
         card = CLP.get_pool_host_view("colab:alice", who=alice, t=now + 6)["warm_cards"][0]
         self.assertEqual(card["state"], "busy")
+        self.assertNotIn("attempt_id", card)  # 缺少提交者，普通池主也不能查看尝试
+        card = _admin_card(now + 6)
         self.assertEqual(card["attempt_id"], "att-new")
+        self.assertEqual((card["lease_id"], card["lease_gen"]), ("lease-new", 5))
         self.assertEqual(card["instance_id"], "inst-new")
 
     def test_p0_03_sync_failed_keeps_dir_and_release_waits_for_drained(self):
@@ -1361,6 +1369,10 @@ class TestRedteamR3SurgicalClosures(LargeTest):
         CLP.colab_grab_tick("colab:alice", t=now + 110)
         c_h = CLP.get_pool_host_view("colab:alice", who=alice, t=now + 111)["warm_cards"][0]
         self.assertEqual((c_h["state"], c_h.get("hold_from")), ("reconcile_hold", "reset_timeout"))
+        self.assertNotIn("reset_lease_id", c_h)
+        self.assertNotIn("reset_attempt_id", c_h)
+        c_h = _admin_card(now + 111)
+        self.assertEqual((c_h["reset_lease_id"], c_h["reset_attempt_id"]), (r_sp["lease_id"], r_sp["attempt_id"]))
         CLP.on_ephemeral_agent_synced({
             "colab_pool": "colab:alice", "host_id": "labmon-pool-alice-r3f", "instance_id": "inst-r3f",
             "pool_lease": {"warm_state": "warm_idle", "stage": "cleaned", "lease_id": c_h["reset_lease_id"], "attempt_id": c_h["reset_attempt_id"], "lease_gen": c_h["reset_gen"]},

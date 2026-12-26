@@ -319,7 +319,7 @@ def project_people(pids: Iterable[str], cfg: dict | None = None) -> dict[str, st
 
 def pool_person_weights(member_weights: dict | None, cfg: dict | None = None, *,
                         users_map: dict | None = None, names: dict | None = None,
-                        members: list[str] | None = None) -> dict[str, int | float]:
+                        members: list[str] | dict | None = None) -> dict[str, int | float]:
     """算力池 member_weights（{账号名: 权重}）→ sched.json/fair_key 的 person_weight（{share_key: 权重}）唯一实现（#455）：
     - 复用 account_person + share_key，确保键与 sched.json 的 owner 100% 一致；
     - 忽略无效或等于 1 的默认项；

@@ -150,6 +150,24 @@ class EphemeralUnitTest(MediumTest):
         _reg_project("proj-a", "boss", "项目 A")
         _reg_project("proj-b", "bob", "项目 B")
 
+    def test_push_project_visibility(self):
+        from labmon import colabpool as CLP
+
+        PJ.set_compute("proj-b", [], "bob")
+        EP.push(_sample_payload(host_id="push-b", project="proj-b"), who="bob", who_role="user")
+        snap = C.collect(PJ.load_cfg("proj-b"))
+        bob = U.Ident("bob", "user", frozenset({"read", "project"}), "token", "k")
+        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "token", "k")
+        own = CLP.filter_project_snapshot_for_viewer(snap, bob)
+        self.assertEqual([h["id"] for h in own["hosts"]], ["push-b"])
+        self.assertEqual([ln["host"] for ln in own["lanes"]], ["push-b"])
+        self.assertEqual([j["id"] for j in own["jobs"]], ["colab_s1"])
+        other = CLP.filter_project_snapshot_for_viewer(snap, amy)
+        for key in ("hosts", "lanes", "jobs"):
+            self.assertEqual(other[key], [], key)
+        for marker in ("push-b", "colab_s1"):
+            self.assertFalse([key for key, value in other.items() if marker in json.dumps(value)])
+
     def test_public_registration_rejects_old_cli_and_accepts_generic_agent(self):
         from labmon import agent, colab_launch as CL, labmon_agent as LA, serve
 
@@ -1862,8 +1880,8 @@ class EphemeralSelfService288Test(_EphemeralSelfService, LargeTest):
         self.assertEqual(code, 200)
         self.assertTrue(body["want_stop"])
         self.assertEqual(body["stop_by"], "amy")
-        code2, _ = self._req("/api/ephemeral/colab-a1/stop", {}, token=self.boss_tok)
-        self.assertEqual(code2, 200)
+        for token, expected in ((self.boss_tok, 403), (self.amy_tok, 200)):
+            self.assertEqual(self._req("/api/ephemeral/colab-a1/stop", {}, token=token)[0], expected)
         ohs = EP.overview_hosts([{"id": "proj-a"}], {}, {}, time.time() + 1)[0]
         self.assertTrue(ohs[0]["want_stop"])
         self.assertEqual(ohs[0]["stop_by"], "amy")
@@ -1930,10 +1948,10 @@ class EphemeralSelfService288Test(_EphemeralSelfService, LargeTest):
             if bad_hid != "Colab-SecretA":
                 self.assertNotIn("Colab-SecretA", msg)
 
-        # 管理员 boss 仍保留精确报错（含 proj-a）
+        # 管理员同样不能代其他项目上报。
         code, err = self._req("/api/ephemeral/push", _sample_payload(host_id="colab-secreta", instance_id="inst-admin", project="proj-b"), token=self.boss_tok)
-        self.assertEqual(code, 409, err)
-        self.assertIn("proj-a", err.get("error") or "")
+        self.assertEqual(code, 403, err)
+        self.assertNotIn("proj-a", err.get("error") or "")
 
         # 3. amy 释放后（离线），bob 尝试同大小写/不同大小写复用 → 仍统一 409 且不含 proj-a / Colab-SecretA（防在线/离线状态枚举）
         p_sec_close = _sample_payload(host_id="Colab-SecretA", instance_id="inst-sec", project="proj-a", closing=True)

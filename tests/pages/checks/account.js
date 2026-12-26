@@ -872,13 +872,13 @@ module.exports = function register(ctx) {
     has(hp2, "处于仅监控状态"); has(hp2, "一键重新接入本人调度");
     has(page(UC2, "#/hosts/scm"), "仅监控");
     has(page(UC2, "#/hosts/scm/srv/srv-own"), "接入调度");
-    // 6. 管理员在组内页与抽屉可看到并代切换，恶意 why 必须转义
+    // 6. 管理员可查看其他持有人的状态，不能代切换，恶意 why 必须转义
     const S3 = JSON.parse(JSON.stringify(OV));
     S3.fleet.servers.find(x => x.id === "srv-d").manage.why = "原因" + BAD;
     const AC = accCtx(S3, ADMIN_ME);
     clean(page(AC, "#/hosts/scm"), "#224 管理员组内页转义");
     clean(page(AC, "#/hosts/scm/srv/srv-d"), "#224 管理员抽屉转义");
-    has(page(AC, "#/hosts/scm/srv/srv-d"), "接入调度");
+    ok(!page(AC, "#/hosts/scm/srv/srv-d").includes("data-fman="), "管理员不能代切换他人的组员机");
     // 7. #236：manage 受阻（manual_stopped）与拉起失败（relaunch_failed）徽标、恢复拉起弹窗，以及他人 member_auto 不进管理员可用算力/adoptCard/regTo
     const S4 = JSON.parse(JSON.stringify(OV));
     S4.fleet.servers.find(x => x.id === "srv-d").manage = {
@@ -893,7 +893,7 @@ module.exports = function register(ctx) {
       caps: {...OV.hosts[0].caps, source: "member", tenancy: "member_auto"}, status: {...JSON.parse(JSON.stringify(OV.hosts[0].status)), queues: []}};
     S4.hosts.push(maOther);
     S4.regs.push({host: "srv-other-ma", label: "node9（ALICE）", state: "active", home: S4.regs[0].home, standalone: false, stale: false, queues: []});
-    const AC4 = accCtx(S4, ADMIN_ME);
+    const AC4 = accCtx(S4, {...ADMIN_ME, fleet_person: S4.fleet.servers.find(x => x.id === "srv-d").holder});
     const fl4 = page(AC4, "#/hosts/scm"); clean(fl4, "#236 组内页受阻与拉起失败徽标");
     has(fl4, "接入受阻"); has(fl4, "拉起失败");
     const drw4 = page(AC4, "#/hosts/scm/srv/srv-d"); clean(drw4, "#236 手动停用抽屉含恢复拉起");

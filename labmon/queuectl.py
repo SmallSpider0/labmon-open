@@ -91,28 +91,11 @@ def check_cross_project(root: str, jobs: str, project: str, snap: dict | None = 
                         home: str | None = None, host: str | None = None, standalone: bool = False) -> None:
     """跨项目互斥校验：同一文件系统作用域内同一规整 (root, jobs) 只允许归属一个项目，冲突抛 409。
     - 独立主机（standalone=True）：文件系统不共享，仅比对同一 host；
-    - 共享盘主机（给了 home）：仅比对同一 worker_home（跳过独立主机与其他共享盘域）。"""
+    - 共享盘主机（给了 home）：检查本机登记，跨主机按 worker_home 区分共享域。"""
     nr, nj = check_queue_path(root, jobs)
     snap = snapshot() if snap is None else snap
-    wh_norm = home.rstrip("/") if isinstance(home, str) and home else None
-    others: list[str] = []
-    for x in (snap or {}).get("regs") or []:
-        xh = str(x.get("host") or "")
-        x_sa = bool(x.get("standalone"))
-        if standalone:
-            if host and xh != str(host):
-                continue
-        elif wh_norm:
-            if x_sa:
-                continue
-            xhome = x.get("home")
-            if isinstance(xhome, str) and xhome and xhome.rstrip("/") != wh_norm:
-                continue
-        for q in x.get("queues") or []:
-            if WP.same_list(q, nr, nj):
-                qp = q.get("project")
-                if qp and qp != project and qp not in others:
-                    others.append(str(qp))
+    projects = U.conflicting_projects(snap or {}, nr, nj, project, host=host, home=home, standalone=standalone)
+    others = sorted(str(p) for p in projects if p)
     if others:
         raise QueueError(409, f"清单 {nr}/{nj} 已登记在项目 {'、'.join(others)} 名下，禁止跨项目共用同一清单")
 
@@ -309,9 +292,9 @@ def project_layout(who: U.Ident | None, *, pool_cfg: dict | None = None, host_cf
     return storage.ProjectDirs(work=roots.pop() if len(roots) == 1 else "")
 
 
-def _registered_work_root(who: U.Ident, h: dict, project: str | None, root: str, snap: dict | None) -> bool:
+def _registered_work_root(account: str, h: dict, project: str | None, root: str, snap: dict | None) -> bool:
     """旧独立机登记只能证明本机本人项目的那个根，访客始终使用个人目录。"""
-    if not project or U.is_non_owner_personal(who, h) or U.owner_of(project) != who.name:
+    if not project or U.is_non_owner_personal(account, h) or U.owner_of(project) != account:
         return False
     current = snapshot() if snap is None else snap
     return any(q.get("project") == project and WP.path_key(q.get("root")) == WP.path_key(root)
@@ -350,6 +333,8 @@ def check_user_root_fence(who: U.Ident | None, root: str, pool_cfg: dict | None 
         raise QueueError(400, "清单路径不能依赖当前盘符或盘内当前目录")
     nr = WP.norm_path(root)
     account = _directory_account(who, project, nr, jobs, existing=existing, source=registered_source)
+    # 仅全景只读排障按项目主人核验旧根登记，不继承机主的根外访问权。
+    registered_account = account if existing and U.full_view(who) else who.name
     path = WP.list_path(nr, jobs) if jobs else nr
     hc = host_cfg if host_cfg is not None else _host_cfg_for(hid)
     for pcfg, hosts in _directory_targets(pool_cfg, hc, hid, project, home=home):
@@ -361,7 +346,7 @@ def check_user_root_fence(who: U.Ident | None, root: str, pool_cfg: dict | None 
         dirs = _target_dirs(who, pcfg, hosts, enforce=True, target=nr, account=account)
         try:
             pref, child = storage.project_fence(dirs, nr, create=require_child, init_base=init_base,
-                                                registered=lambda: _registered_work_root(who, hosts[0], project, nr, snap))
+                                                registered=lambda: _registered_work_root(registered_account, hosts[0], project, nr, snap))
         except ValueError as e:
             raise QueueError(403, str(e)) from e
         if pref and (not fence[0] or len(pref) > len(fence[0])):
@@ -864,7 +849,7 @@ def resolve_pool_target(who: U.Ident | None, project: str, hid: str, *,
         res_err = e
     if pcfg is not None:
         active = [str(x) for x in (pcfg.get("active_hosts") or [])]
-        can_drain = (who is None or who.role == "admin" or (bool(project) and U.owns(who, project)))
+        can_drain = (who is None or who.role == "admin" or (bool(project) and U.can_write_project(who, project)))
         draining = pool_running_hosts(project, pcfg["id"], snap, exclude=set(active), who=who) if (can_drain and project) else []
         if allow_orphan_paused and can_drain and project:
             draining = draining + pool_paused_hosts(
@@ -1004,17 +989,17 @@ if TYPE_CHECKING:
     @overload
     def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
                      root: str | None = None, snap: dict | None = None,
-                     allow_missing: Literal[False] = False, allow_orphan: bool = False) -> dict: ...
+                     allow_missing: Literal[False] = False, allow_orphan: bool = False, fence_viewer: U.Ident | None = None) -> dict: ...
 
     @overload
     def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
                      root: str | None = None, snap: dict | None = None,
-                     allow_missing: bool, allow_orphan: bool = False) -> dict | None: ...
+                     allow_missing: bool, allow_orphan: bool = False, fence_viewer: U.Ident | None = None) -> dict | None: ...
 
 
 def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
                  root: str | None = None, snap: dict | None = None,
-                 allow_missing: bool = False, allow_orphan: bool = False) -> dict | None:
+                 allow_missing: bool = False, allow_orphan: bool = False, fence_viewer: U.Ident | None = None) -> dict | None:
     """定位已登记队列并核对项目归属、路径围栏与用户目录围栏。
     allow_missing=True 时仅当入口校验通过且快照 regs 中既无同项目也无他项目匹配时返回 None（供 --env-from 受控回退读盘复用）。
     allow_orphan=True 时允许对已移除算力池/非成员的本项目残留登记执行只读/收尾操作（queue log/rm/move --from）。"""
@@ -1111,7 +1096,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
             hc = next((h for h in CF.user_hosts() if str(h.get("id")) == str(chosen["host"])), None)
             if CF.is_other_private_host(hc, who):
                 raise QueueError(403, f"主机 {chosen['host']} 是他人的个人私有主机，仅归机主本人独占使用")
-    _check_registered(who, chosen, snap, pcfg)
+    _check_registered(fence_viewer or who, chosen, snap, pcfg)
     return chosen
 
 
@@ -1123,7 +1108,7 @@ def _check_registered(who: U.Ident | None, chosen: dict, snap: dict | None, pcfg
     if chosen.get("registered"):
         check_cross_project(nr, nj, project, snap, home=chosen["home"], host=chosen["host"], standalone=chosen.get("standalone", False))
     hid = WP.pool_host_id(chosen["pool"]) if chosen["pool"] else chosen["host"]
-    eff_pool = pcfg or pool_for_target(hid, who=who)
+    eff_pool = pcfg or pool_for_target(hid, who=None if U.full_view(who) else who)
     prefix, child = check_user_root_fence(who, nr, eff_pool, hid=chosen["host"], project=project, jobs=nj,
                                           home=chosen["home"], snap=snap, existing=True)
     if prefix:
@@ -1393,6 +1378,9 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
     from . import colabpool as CLP
     if not project or not PJ.ID_RE.fullmatch(project):
         raise QueueError(400, "缺少或非法的项目 id")
+    fence_viewer = who
+    if U.full_view(who):
+        who = None  # 排障跳过使用权筛选，目录围栏仍按真实身份与登记归属核对。
     if host and CLP.is_colab_pool_entry(host):
         cp_pool, cp_jobs = _call_colab_pool(CLP.split_colab_target, host)
         if jobs and cp_jobs and WP.norm_path(jobs.strip()) != WP.norm_path(cp_jobs.strip()):
@@ -1443,7 +1431,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
                 continue
             if who is not None and not U.may_host(who, xh):
                 qp = _reg_pool_id(xh, q)
-                if who.role == "admin" or not (qp and (PO.member(who, qp) or (WP.is_pool_id(xh) and U.owns(who, project)))):
+                if who.role == "admin" or not (qp and (PO.member(who, qp) or (WP.is_pool_id(xh) and U.can_write_project(who, project)))):
                     continue
             if adm_projs is not None and not WP.is_shared_host(xh) and not U.can_host_project(who, cfg_by_id.get(xh), project, own_projs=adm_projs):
                 blocked_personal = True
@@ -1471,7 +1459,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
         raise QueueError(403, "在他人共享的个人主机上只能操作你自己名下的项目")
 
     for reg in found:
-        _check_registered(who, reg, snap)
+        _check_registered(fence_viewer, reg, snap)
     queues_out = _read_queue_groups(who, project, found, snap, ssh_fn)
     if not host:
         queues_out.extend(_call_colab_pool(CLP.queue_ls, who, project, jobs=jobs, root=root))
@@ -2151,7 +2139,7 @@ def _resolve_queue_target(
             if who is not None and who.role != "admin":
                 raise QueueError(403, f"你没有使用算力池 {hid} 的权限或尚未配置可用算力池")
             raise QueueError(404, f"未配置算力池 {hid}")
-        if who is not None and who.role != "admin" and not PO.member(who, pcfg["id"]):
+        if who is not None and (for_write or who.role != "admin") and not PO.may_use_pool(who, pcfg):
             raise QueueError(403, f"你没有使用算力池 {hid} 的权限")
         if not pcfg.get("active_hosts"):
             raise QueueError(409, f"算力池「{cast(dict, pcfg)['label']}」（{cast(dict, pcfg)['host_id']}）目前没有在用主机")
@@ -2939,6 +2927,9 @@ def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: s
                  root: str | None = None, lines: int = 200, attempt_id: str | None = None,
                  snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """读取已登记队列下指定任务的受限日志尾部（经 link.py 与 worker/ops.py 唯一实现，严守队列归属与日志目录围栏，#402/#725）。"""
+    fence_viewer = who
+    if U.full_view(who):
+        who = None
     job_name = validate_job_name(job)
     if isinstance(lines, bool) or not isinstance(lines, int) or lines < 1 or lines > 1000:
         raise QueueError(400, "lines 必须是 1..1000 之间的整数")
@@ -2952,7 +2943,7 @@ def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: s
     if host and not CF.is_entry(host) and (why := U.check_host_feature(host, "job_log", who=who, snap=snap)):
         raise QueueError(400, why)
     snap = snapshot() if snap is None else snap
-    target = _resolve_reg(who, project, host, jobs, root=root, snap=snap, allow_orphan=True)
+    target = _resolve_reg(who, project, host, jobs, root=root, snap=snap, allow_orphan=True, fence_viewer=fence_viewer)
     log_spec: dict = {
         **_queue_path_spec(target), "job": job_name,
         "lines": lines, "max_bytes": JOB_LOG_MAX_BYTES,

@@ -1951,7 +1951,10 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
         self.assertEqual(len(self.RC.records(cat="notify", nres="suppressed", see=amy_see)), 1)
 
         # 2. 管理员 boss：可见全部成员的 4 条推送（含普通用户 bob 的 session_notify），支持 to/ncat/nres 筛选且 out_cats 保留其它分类
-        boss_see = self.U.visible(self._ident("boss"))
+        boss = self._ident("boss")
+        daily = self.RC.records(cat="notify", see=self.U.visible(boss))
+        self.assertEqual([r["to"] for r in daily], ["amy", "boss"])
+        boss_see = self.U.visible(self.U.read_viewer(boss, "all"))
         boss_cats = Counter()
         boss_all = self.RC.records(cat="notify", see=boss_see, out_cats=boss_cats)
         self.assertEqual(len(boss_all), 4)
@@ -1987,11 +1990,14 @@ class NotifyAuditAndTagGuardTest(_AuditFixture, MediumTest):
             self.assertEqual(status, 200, (path, raw))
             return json.loads(raw)
 
-        j_boss_all = get_json("/records.json?cat=notify&cats=1", tok_boss)
-        j_boss_amy = get_json("/records.json?cat=notify&to=amy&cats=1", tok_boss)
-        j_boss_fail = get_json("/records.json?cat=notify&nres=failed", tok_boss)
+        daily = "/records.json?cat=notify&cats=1"
+        self.assertEqual(len(get_json(daily, tok_boss)["rows"]), 2)
+        j_boss_all = get_json(daily + "&scope=all", tok_boss)
+        self.assertEqual(len(get_json(daily, tok_boss)["rows"]), 2)
+        j_boss_amy = get_json("/records.json?cat=notify&to=amy&cats=1&scope=all", tok_boss)
+        j_boss_fail = get_json("/records.json?cat=notify&nres=failed&project=proj-bob", tok_boss)
         j_amy_all = get_json("/records.json?cat=notify&cats=1", tok_amy)
-        j_amy_bob = get_json("/records.json?cat=notify&to=bob", tok_amy)
+        j_amy_bob = get_json("/records.json?cat=notify&to=bob&scope=all", tok_amy)
         self.assertEqual(len(j_boss_all["rows"]), 4)
         self.assertEqual(len(j_boss_amy["rows"]), 2)
         self.assertEqual([r["to"] for r in j_boss_fail["rows"]], ["bob"])

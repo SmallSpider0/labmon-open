@@ -71,13 +71,13 @@ data_root = "{self.tmp}/personal"
                     self.assertEqual(err.exception.code, 403)
 
     def test_http_init_new_register_add(self):
+        self.post(self.admin, "project/init", 403, host="personal01", name="demoadmin1")
         for who, host, base in (
             (self.admin, "shared01", self.shared / "AdminLab"),
             (self.alice, "shared01", self.shared / "AliceLab"),
             (self.admin, "workstation01", self.work / "users/admin1"),
             (self.alice, "workstation01", self.work / "users/alice"),
             (self.alice, "personal01", self.tmp / "personal/users/alice"),
-            (self.admin, "personal01", self.tmp / "personal/users/admin1"),
         ):
             with self.subTest(host=host, user=who.name):
                 pid = "demo" + who.name
@@ -128,8 +128,9 @@ data_root = "{self.tmp}/personal"
         fixed = workerctl.host_conf("workstation01")
         self.assertTrue(workerctl._check_standalone_root(fixed, str(root), who=self.admin))
 
-    def test_admin_manages_registered_member_queues(self):
-        fixtures.make_token("bob", "user", ("read", "project"))
+    def test_admin_reads_owner_manages_registered_member_queues(self):
+        self.tokens["bob"] = fixtures.make_token("bob", "user", ("read", "project"))
+        bob = users.check({"Authorization": "Bearer " + self.tokens["bob"]}, "read")
         self.write_hosts(self.cfg.replace('users = ["alice"]', 'users = ["alice", "bob"]'))
         disk.set_member_dirs("bob", "shared01", "BobLab", who=self.admin)
         for pid, owner in (("p-bob", "bob"), ("mine", "admin1")):
@@ -156,16 +157,27 @@ data_root = "{self.tmp}/personal"
                 self.assertEqual(denied.exception.code, 403)
                 listed = queuectl.ls_queues(self.admin, "p-bob")
                 self.assertEqual([q["root"] for q in listed["queues"]], [str(root)])
-                self.post(self.admin, "queue/add", **body, line="train | echo demo")
+                self.assertEqual(fixtures.memory_request(url, self.tokens["admin1"])[0], 200)
+                log_url = f"/api/queue/log?project=p-bob&host={host}&jobs=jobs.txt&job=train"
+                with patch.object(queuectl, "_run_remote", return_value={"lines": ["ok"]}) as remote:
+                    self.assertEqual(fixtures.memory_request(log_url, self.tokens["alice"])[0], 403)
+                    self.assertEqual(fixtures.memory_request(log_url, self.tokens["admin1"])[0], 200)
+                    self.assertEqual(remote.call_args.args[3]["user_fence"], str(root.parent))
+                self.post(self.admin, "queue/add", 403, **body, line="bad | echo bad")
+                self.assertEqual(jobs.read_text(), "")
+                self.post(bob, "queue/add", **body, line="train | echo demo")
                 self.assertIn("train", jobs.read_text())
                 with patch.object(workerctl, "run_out", return_value=(0, "")) as run:
-                    self.post(self.admin, "worker/fit", project="p-bob", host=host, args=args, list=True)
+                    self.post(self.admin, "worker/fit", 403, project="p-bob", host=host, args=args, list=True)
+                    run.assert_not_called()
+                    self.post(bob, "worker/fit", project="p-bob", host=host, args=args, list=True)
                     self.assertEqual(run.call_args.kwargs["user_fence"], str(root.parent))
                     self.post(self.admin, "worker/fit", 403, project="p-bob", host=host, args=[str(root), "new.txt"], list=True)
                 reg["queues"][0]["root"] = str(admin_base / "projects/p-bob")
                 state.save_json(state.state_dir() / "snapshot.json", {"regs": [reg]})
                 with patch.object(queuectl, "_run_remote") as remote:
                     self.assertEqual(fixtures.memory_request(url, self.tokens["admin1"])[0], 403)
+                    self.assertEqual(fixtures.memory_request(log_url, self.tokens["admin1"])[0], 403)
                     self.post(self.admin, "queue/add", 403, **body, line="bad | echo bad")
                     remote.assert_not_called()
 

@@ -300,14 +300,13 @@ class PersonalHostShareP1Test(MediumTest):
         ):
             st, r = call("POST", p, b)
             self.assertEqual(st, 403, (p, r))
-        # worker clean 在他人共享个人机上：不带 --project 或指定机主项目均 403；指定管理员自己项目才放行
-        self.assertEqual(call("POST", "/api/worker/clean", {"host": "bob-shared"})[0], 403)
-        self.assertEqual(call("POST", "/api/worker/clean", {"host": "bob-shared", "project": "p-bob"})[0], 403)
+        # 管理员能按项目读取队列，不能借本人项目清理他人的共享机。
+        for extra in ({}, {"project": "p-bob"}, {"project": "p-boss"}):
+            self.assertEqual(call("POST", "/api/worker/clean", {"host": "bob-shared", **extra})[0], 403)
         with mock.patch.object(SV.W, "run_out", return_value=(0, "dry ok\n")):
-            st_ok, r_ok = call("POST", "/api/worker/clean", {"host": "bob-shared", "project": "p-boss"})
+            st_ok, r_ok = call("POST", "/api/worker/clean", {"host": "pub-fix", "project": "p-boss"})
             self.assertEqual(st_ok, 200, r_ok)
-        # 受控队列 API 在他人共享个人机上：查看/编辑机主项目一律 403
-        self.assertEqual(call("GET", "/api/queue/ls?project=p-bob&host=bob-shared")[0], 403)
+        self.assertEqual(call("GET", "/api/queue/ls?project=p-bob&host=bob-shared", tok=fixtures.make_token("alice", "user", ("read",)))[0], 403)
         self.assertEqual(call("POST", "/api/queue/add", {"project": "p-bob", "host": "bob-shared", "jobs": "q.txt", "lines": ["a | echo 1"]})[0], 403)
         # 机主 bob 编辑自己已共享主机 label 时，不误清空 users 白名单
         with mock.patch("labmon.exthost.PF.ensure_ssh_key", return_value={"pubkey": "ssh-ed25519 AAA", "fingerprint": "SHA256:fp", "auth_cmd": "ok"}), \
@@ -541,7 +540,7 @@ class PersonalHostShareP1Test(MediumTest):
 
     def test_codex_review_regressions_queue_reg_public_convert_and_unowned_notify(self):
         """回归验证（PR #500 复审 4 项）：
-        1. GET /api/queue/ls 省略 host 时不绕过他人共享个人机项目隔离；
+        1. GET /api/queue/ls 指定项目可只读排障，默认内部查询仍守共享个人机项目隔离；
         2. POST /reg/rm 伪造顶层 project 删除机主队列返回 403，删本人真实登记强绑 expect_project；
         3. 个人独立机转公共固定独立机时 sched.json 显式下发 allowed_projects=None，旧 LABMON_RESTRICT_PROJECTS=1 worker 免重启解限；
         4. 个人共享机上活跃无主项目掉线通知推给已获共享授权管理员（不推未共享管理员），缺文件 miss 仅推给该管理员不泄露给普通机主。"""
@@ -583,10 +582,18 @@ class PersonalHostShareP1Test(MediumTest):
         self._assert_private_list_fence()
 
     def _assert_queue_and_registration(self, call, snap):
-        # 1. GET /api/queue/ls 省略 host 查机主项目 p-bob（仅在 bob-shared 上）：返回 403 不泄露明细
-        st_ls, r_ls = call("GET", "/api/queue/ls?project=p-bob")
-        self.assertEqual(st_ls, 403, r_ls)
-        # 若 p-bob 同时在公共机 pub-fix 与 bob-shared 有登记，省略 host 时仅返回 pub-fix 绝不查 bob-shared
+        # 管理员指定项目直达，使用受控的队列读取桩验证目标。
+        with mock.patch.object(QCTL, "_run_remote", return_value={"items": []}) as read:
+            st_ls, r_ls = call("GET", "/api/queue/ls?project=p-bob")
+            self.assertEqual(st_ls, 200, r_ls)
+            self.assertEqual(read.call_args.args[0], "bob-shared")
+            listed = read.call_args.args[3]["items"][0]
+            st_log, r_log = call("GET", "/api/queue/log?project=p-bob&host=bob-shared&jobs=q_bob.txt&job=train")
+            self.assertEqual(st_log, 200, r_log)
+            for spec in (listed, read.call_args.args[3]):
+                self.assertEqual(spec["user_fence"], "/work/projects")
+                self.assertTrue(spec["user_fence_child"])
+        # 未开启全景的内部查询仍只返回公共机。
         snap_both = {
             **snap,
             "regs": snap["regs"] + [{"host": "pub-fix", "standalone": True, "state": "active", "queues": [
@@ -610,28 +617,30 @@ class PersonalHostShareP1Test(MediumTest):
             self.assertEqual(st_rm_bad, 403, r_rm_bad)
             self.assertEqual(ro.call_count, 0)
             # 移除本人真实登记 q_boss.txt：200 且强制传 expect_project="p-boss"
-            st_rm_ok, r_rm_ok = call("POST", "/reg/rm", {
-                "host": "bob-shared",
-                "project": "p-boss",
+            self.assertEqual(call("POST", "/reg/rm", {
+                "host": "bob-shared", "project": "p-boss",
                 "items": [{"root": "/work/users/boss/projects/p-boss", "jobs": "q_boss.txt"}],
+            })[0], 403)
+            ro.assert_not_called()
+            st_rm_ok, r_rm_ok = call("POST", "/reg/rm", {
+                "host": "pub-fix", "project": "p-boss2",
+                "items": [{"root": "/work/users/boss/projects/p-boss", "jobs": "q_same_path.txt"}],
             })
             self.assertEqual(st_rm_ok, 200, r_rm_ok)
             self.assertEqual(ro.call_count, 1)
-            self.assertEqual(ro.call_args.kwargs.get("expect_project"), "p-boss")
+            self.assertEqual(ro.call_args.kwargs.get("expect_project"), "p-boss2")
 
     def _assert_aggregate_targets(self, call):
         # 2b. POST /api/worker/reset-hist host="all" 与 POST /api/override/* 聚合展开鉴权
-        # 当同时存在公共机 pub-fix 与他人共享机 bob-shared 时，boss 重置机主项目 p-bob 只能触达 pub-fix
+        # 他人项目不可写，本人项目也不能借批量入口触及其他人的共享机。
         with mock.patch.object(API.W, "reset_hist", return_value=[{"hosts": ["pub-fix"], "via": "pub-fix", "home": "/tmp/lm", "rc": 0, "out": "ok", "t": T0}]) as rh:
             st_rh, r_rh = call("POST", "/api/worker/reset-hist", {"host": "all", "project": "p-bob", "tag": "exp"})
-            self.assertEqual(st_rh, 200, r_rh)
-            self.assertEqual(rh.call_count, 1)
-            self.assertEqual([h["id"] for h in rh.call_args.args[0]], ["pub-fix"])
-        # 若重置本人项目 p-boss，则 targets 正常包含 bob-shared
-        with mock.patch.object(API.W, "reset_hist", return_value=[{"hosts": ["bob-shared"], "via": "bob-shared", "home": "/tmp/lm", "rc": 0, "out": "ok", "t": T0}]) as rh:
+            self.assertEqual(st_rh, 403, r_rh)
+            rh.assert_not_called()
             st_rh_own, r_rh_own = call("POST", "/api/worker/reset-hist", {"host": "all", "project": "p-boss", "tag": "exp"})
             self.assertEqual(st_rh_own, 200, r_rh_own)
-            self.assertIn("bob-shared", [h["id"] for h in rh.call_args.args[0]])
+            self.assertEqual(rh.call_count, 1)
+            self.assertEqual([h["id"] for h in rh.call_args.args[0]], ["pub-fix"])
         # 仅存在他人共享个人机（无公共机）时，reset-hist host="all" 对机主项目返回 403 且绝不调 W.reset_hist
         only_shared = [h for h in CF.active_hosts() if h["id"] == "bob-shared"]
         with mock.patch.object(API, "own_hosts", return_value=only_shared), \
@@ -639,9 +648,9 @@ class PersonalHostShareP1Test(MediumTest):
             st_rh_deny, r_rh_deny = call("POST", "/api/worker/reset-hist", {"host": "all", "project": "p-bob", "tag": "exp"})
             self.assertEqual(st_rh_deny, 403, r_rh_deny)
             self.assertEqual(rh.call_count, 0)
-        # override/pause 省略 hosts 带 now=True：对 p-bob 下发立即暂停时不得波及 bob-shared
+        # override/pause 省略 hosts 带 now=True：对本人项目下发立即暂停时不得波及共享机
         with mock.patch.object(API.W, "override_each", return_value=[{"host": "pub-fix", "rc": 0, "out": "ok"}]) as oe:
-            st_ov, r_ov = call("POST", "/api/override/pause", {"target": "p-bob", "now": True})
+            st_ov, r_ov = call("POST", "/api/override/pause", {"target": "p-boss", "now": True})
             self.assertEqual(st_ov, 200, r_ov)
             self.assertEqual(oe.call_count, 1)
             self.assertEqual(oe.call_args.args[3], ["pub-fix"])
@@ -652,7 +661,7 @@ class PersonalHostShareP1Test(MediumTest):
             self.assertEqual(oe.call_count, 0)
 
     def _assert_worker_fences(self, call):
-        # 2c. 独立主机作用域清单互斥（复用 queuectl.check_cross_project，QueueError 显式转 U.Denied 不 500）：
+        # 独立主机按本机登记判断清单归属，跨项目操作返回 403。
         # pub-fix（另一台独立机）上已有同路径登记在 p-boss2 名下，在 bob-shared 上登记/评估 p-boss 绝不误拒
         with mock.patch.object(API.W, "run_out", return_value=(0, "ok\n")) as ro:
             st_add_ok, r_add_ok = call("POST", "/api/worker/add", {
@@ -670,14 +679,14 @@ class PersonalHostShareP1Test(MediumTest):
             # fit --list 必须将 user_fence / user_fence_child 透传至 worker 端做真实路径校验
             self.assertEqual(ro.call_args.kwargs.get("user_fence"), "/work/users/boss/projects")
             self.assertTrue(ro.call_args.kwargs.get("user_fence_child"))
-        # 同一独立机 bob-shared 上已有 p-bob 登记的同路径：worker add 拦 409、worker fit --list 拦 403，非法相对路径拦 400
+        # 同一独立机 bob-shared 上已有 p-bob 登记的同路径：worker add 与 worker fit --list 均拦 403，非法相对路径拦 400
         # 指向机主目录下未登记清单的 worker fit --list：被目录围栏拦截 403 且绝不调用 worker
         with mock.patch.object(API.W, "run_out", return_value=(0, "ok\n")) as ro:
             st_add_dup, r_add_dup = call("POST", "/api/worker/add", {
                 "host": "bob-shared", "project": "p-boss",
                 "args": ["/work/projects/p-bob", "q_bob.txt"],
             })
-            self.assertEqual(st_add_dup, 409, r_add_dup)
+            self.assertEqual(st_add_dup, 403, r_add_dup)
             st_fit_dup, r_fit_dup = call("POST", "/api/worker/fit", {
                 "host": "bob-shared", "project": "p-boss", "list": True,
                 "args": ["/work/projects/p-bob", "q_bob.txt"],
@@ -695,7 +704,7 @@ class PersonalHostShareP1Test(MediumTest):
             self.assertEqual(st_fit_bad, 400, r_fit_bad)
             self.assertEqual(ro.call_count, 0)
 
-        # 2d. 被共享管理员在他人共享个人机上对本人项目执行 override：响应必须脱敏过滤机主项目的暂停/优先回显
+        # 2d. 被共享普通成员在共享机上对本人项目执行 override：响应必须脱敏过滤机主项目的暂停/优先回显
         ovr_raw = "生效中：暂停 p-bob-private，无期限；优先 p-boss，无期限\n"
         with mock.patch.object(API.W, "override_each", return_value=[{"host": "bob-shared", "rc": 0, "out": ovr_raw}]):
             st_foc_own, r_foc_own = call("POST", "/api/override/focus", {"target": "p-boss", "hosts": ["bob-shared"]})
@@ -714,7 +723,13 @@ class PersonalHostShareP1Test(MediumTest):
         with mock.patch.object(SV.L, "check", return_value={"ok": True}), mock.patch.object(SV.LS, "primary", return_value=True):
             self._assert_queue_and_registration(call, snap)
             self._assert_aggregate_targets(call)
-            self._assert_worker_fences(call)
+            # 使用同一个账号切换到普通成员，验证共享使用权和响应脱敏。
+            U.set_role("boss", "user", "boss2")
+            try:
+                tok_boss = fixtures.make_token("boss", "user", ("project", "read"))
+                self._assert_worker_fences(call)
+            finally:
+                U.set_role("boss", "admin", "boss2")
 
     def _assert_public_conversion(self):
         # 3. 个人独立机转公共固定独立机：配置具体 users=["bob"] 时下发精确白名单；配置 users=["*"] 时显式下发 allowed_projects=None，旧带 LABMON_RESTRICT_PROJECTS=1 的 worker 免重启解限

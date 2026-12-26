@@ -42,7 +42,7 @@
 | 30 | 主机缺省值、worker 过期门槛 | `config.host_defaults`、`config.PORT` | [→](concepts/core.md#c30) |
 | 31 | 用户级主机清单（在用与全部） | `config.user_hosts`、`config.active_hosts` | [→](concepts/core.md#c31) |
 | 32 | 项目 ID 口径与核对 | `config.load`、`projects.project_ids` | [→](concepts/core.md#c32) |
-| 33 | 队列登记 | `worker.pure.list_path`、`worker.pure.list_key`、`worker.pure.same_list` | [→](concepts/worker.md#c33) |
+| 33 | 队列登记 | `worker.pure.list_path`、`worker.pure.list_key`、`worker.pure.same_list`、`users.reg_projects` / `conflicting_projects` | [→](concepts/worker.md#c33) |
 | 34 | 清单停止请求文件 | worker `queue_stop_path`、`write_queue_stop` | [→](concepts/worker.md#c34) |
 | 35 | 一条清单只归一台与改名重键 | worker `main`、`Worker.registry`、`Worker.adopt_left` | [→](concepts/worker.md#c35) |
 | 36 | 清单登记全局视图 | `overview._regs` | [→](concepts/worker.md#c36) |
@@ -62,7 +62,7 @@
 | 50 | 占位任务判定 | `worker.pure.is_hold`、`worker.pure.HOLD_RE` | [→](concepts/worker.md#c50) |
 | 51 | 账号与组内人员绑定 | `users.resolve_accounts` / `effective_members` / `person_account` / `person_of` / `people_of` / `_check_bind` / `free_people` / `add` / `residual_references` / `bind_person` / `removing_person` / `remove` | [→](concepts/access.md#c51) |
 | 52 | 组内服务器状态文件与借用状态 | `fleet.state_file`、`fleet.borrowed`、`fleet.borrower` | [→](concepts/fleet.md#c52) |
-| 53 | 共有型算力池 | `worker.pure.POOL`、`labmon/pool.py`、`sched.js:poolLoadSignal` | [→](concepts/pool.md#c53) |
+| 53 | 共有型算力池 | `worker.pure.POOL`、`pool.may_use_pool`、`users.pool_members`、`sched.js:poolLoadSignal` | [→](concepts/pool.md#c53) |
 | 54 | 旧借用池配置残留校验 | `config.LEGACY_POOL_KEYS`、`config.check_legacy_pool` | [→](concepts/fleet.md#c54) |
 | 55 | 服务器持有人鉴权 | `users.need_holder` | [→](concepts/fleet.md#c55) |
 | 56 | 租期到期、组内有效启动时间同步 | `health.lease_end`、`health.lease_deadline` | [→](concepts/fleet.md#c56) |
@@ -157,8 +157,8 @@
 | 145 | 看板请求来源校验与前端写请求封装 | `serve.Handler._gate`、页面 `postJSON` | [→](concepts/core.md#c145) |
 | 146 | 账号、会话、令牌 | `users.check` / `ident` / `can_ops` | [→](concepts/access.md#c146) |
 | 147 | 路由权限单源表、HTTP 分派 | `serve.ROUTES`、`serve.route_of` | [→](concepts/access.md#c147) |
-| 148 | 对象所有权 | `users.owner_of` / `need_room` / `can_manage_host` / `need_host_manage` / `is_non_owner_personal` / `can_host_project` / `need_host_project` / `need_project` / `need_host` / `need_list` / `need_reg` / `need_pause` / `need_holder` | [→](concepts/access.md#c148) |
-| 149 | 多用户/管理员快照投影 | `users.access`、`users.admin_projects` | [→](concepts/access.md#c149) |
+| 148 | 对象所有权 | `users.owner_of` / `can_write_project` / `can_manage_project_lifecycle` / `can_manage_pool` / `need_room` / `can_manage_host` / `need_host_manage` / `is_non_owner_personal` / `can_host_project` / `need_host_project` / `need_project_read` / `need_project` / `need_host` / `need_list` / `need_reg` / `need_pause` / `need_holder` | [→](concepts/access.md#c148) |
+| 149 | 多用户/管理员快照投影 | `users.access`、`users.read_viewer`、`users._view_scope`、`users.record_filter`、`users.observation` | [→](concepts/access.md#c149) |
 | 150 | 个人推送配置与发送及未配推送/未连 CLI 引导判定 | `push.preferences`、`service.set_user_push` / `user_push` / `push_view` / `user_push_test` / `notify` | [→](concepts/access.md#c150) |
 | 151 | 客户端分发、自动更新 | `dist.wheel` / `install_sh` / `skill_sync` | [→](concepts/access.md#c151) |
 | 152 | 页面身份裁剪 | `users.me` | [→](concepts/access.md#c152) |

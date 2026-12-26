@@ -142,7 +142,7 @@ class SharingTest(MediumTest):
         for name in ("gamma", "delta", "delta", "gamma", "alpha", "beta", "delta"):
             admin = name == "gamma"
             who = users.Ident(name, "admin" if admin else "user", frozenset(["admin"] if admin else ["read"]), "cookie", "session")
-            if admin or name == "alpha":
+            if name == "alpha":
                 data = pool.member_management(self.pid, who=who)
                 self.assertIn("beta@example.org", str(data))
             else:

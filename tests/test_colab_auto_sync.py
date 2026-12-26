@@ -901,6 +901,8 @@ class PoolFlow(MediumTest):
             return serve.Handler._get_colab_result(handler, who, path)
         admin = U.Ident(self.owner.name, "admin", frozenset({"read"}), "session", "h")
         self.assertEqual(read(admin)[0], 404)
+        outsider = U.Ident("outside", "admin", frozenset({"read"}), "session", "h")
+        self.assertEqual(read(U.read_viewer(outsider, "all"))[0], 403)
         self.assertEqual(read(self.member)[1]["attempt_id"], aid)
         self.assertEqual(read(self.member, "&attempt_id=unknown")[0], 404)
         self.assertEqual(read(self.member, "&attempt_id="+aid)[1]["drive_result"]["folder_id"], "private-folder")

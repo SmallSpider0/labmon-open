@@ -48,7 +48,7 @@ from .model import (
 )
 from .pools import (
     _POOL_SELECT, _ensure_pool_row_in_tx, _pool_grab, _require_member_in_tx, ensure_migrated, get_pool,
-    need_pool_member, need_pool_owner, save_drive_summary,
+    need_pool_owner, save_drive_summary,
 )
 from .provider import (
     public_assignment, launch_action,
@@ -2055,7 +2055,7 @@ def adopt_manual_session(
     """将本账号已有的在线手工热卡一键收编为池 `warm_idle` 热卡（防抢在途实例、幂等防覆盖、严守 effective_cap，P1-01/P1-02/P1-03）。"""
     LS.need("收编手工 Colab 热卡")
     ensure_migrated()
-    pid = need_pool_member(pool_id, who)
+    pid = need_pool_owner(pool_id, who)
     requested = _clean_str(session_name, "session_name", 80)
     if endpoint and not valid_endpoint(endpoint):
         raise ColabPoolError(400, "endpoint 格式无效")

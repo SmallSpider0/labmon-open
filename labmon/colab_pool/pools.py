@@ -350,7 +350,7 @@ def _member_fairness(
 def _visible_ledger(ledger: dict[str, Any], viewer: Actor | str | None) -> dict[str, Any]:
     """成员共享按人统计，明细隐去其他提交者的项目和任务。"""
     name = _actor_name(viewer)
-    if name and not is_owner(ledger["pool_id"], viewer):
+    if name and getattr(viewer, "role", None) != "admin":
         for row in ledger["rows"]:
             if row["user"].lower() != name.lower():
                 row.update(project=None, job_name=None)
@@ -411,8 +411,10 @@ def _row_to_pool(
         members.insert(0, str(owner))
     raw_ps = _json_loads_dict(pstate_s)
     synced_ps, drive_sum = _sync_pstate_drive_views(raw_ps, members)
+    from .. import users as U
     viewer_name = _actor_name(for_viewer)
-    if for_viewer is not None and (not viewer_name or viewer_name.lower() not in {m.lower() for m in members}):
+    joined = bool(viewer_name and viewer_name.lower() in {m.lower() for m in members})
+    if for_viewer is not None and not U.full_view(for_viewer) and not joined:
         raise ColabPoolError(403, _DENIED_MSG)
     is_viewer_owner = (viewer_name is None) or (viewer_name.lower() == str(owner).lower())
     folder_id = None if is_viewer_owner else sharing.shared_folder(conn, pid, viewer_name)
@@ -444,7 +446,7 @@ def _row_to_pool(
         **contributions.view(conn, pid, raw_ps, None if is_viewer_owner else viewer_name),
         "virtual": False,
         "is_owner": is_viewer_owner,
-        "role": "owner" if is_viewer_owner else "member",
+        "role": "owner" if is_viewer_owner else ("member" if joined else "observer"),
         "members": members,
         **_member_fairness(conn, str(pid), now, members, raw_ps),
         "member_details": [
@@ -666,6 +668,17 @@ def need_pool_member(pool_id: object, who: Actor | str | None) -> str:
     return pid
 
 
+def need_pool_read(pool_id: object, who: Actor | str | None) -> str:
+    """全景排障只放行已登记的池，不改变成员校验与写事务。"""
+    from .. import users as U
+    if U.full_view(who) and isinstance(pool_id, str) and is_colab_pool_id(pool_id):
+        pid = canonical_pool_id(pool_id)
+        with DB.colab_read_conn() as conn:
+            if conn is not None and _provider_row(conn, pid) is not None:
+                return pid
+    return need_pool_member(pool_id, who)
+
+
 def need_pool_owner(pool_id: object, who: Actor | str | None) -> str:
     """对象级池主权限校验（防枚举 403）：仅池主可改配置与增删成员。"""
     if not isinstance(pool_id, str) or not is_colab_pool_id(pool_id.strip()):
@@ -673,7 +686,8 @@ def need_pool_owner(pool_id: object, who: Actor | str | None) -> str:
             raise ColabPoolError(403, _DENIED_MSG)
         raise ColabPoolError(400, f"Colab 池标识格式不对：{pool_id!r}")
     pid = canonical_pool_id(pool_id)
-    if who is not None and not is_owner(pid, who):
+    from .. import users as U
+    if who is not None and not U.can_manage_pool(who, pid):
         raise ColabPoolError(403, _DENIED_MSG)
     return pid
 
@@ -699,7 +713,8 @@ def user_pool_ids(who: Actor | str) -> set[str]:
 
 
 def list_pools_for_user(who: Actor | str, *, include_ledger: bool = False, t: float | None = None) -> list[dict[str, Any]]:
-    """列出 who 为成员的全部 Colab 池。"""
+    """默认列出成员池，全景另含已登记的其他池。"""
+    from .. import users as U
     uname = _actor_name(who)
     if not uname:
         return []
@@ -709,14 +724,10 @@ def list_pools_for_user(who: Actor | str, *, include_ledger: bool = False, t: fl
     with DB.colab_read_conn() as conn:
         if conn is not None:
             rows = conn.execute(
-                "SELECT p.pool_id, p.owner, p.label, p.max_concurrent, p.gpu_order, p.high_mem, "
-                "p.default_timeout_min, p.default_max_cu, p.idle_release_s, p.provider_state, "
-                "p.members_ver, p.created_at, p.updated_at "
-                "FROM colab_pools p "
-                "JOIN colab_pool_members m ON p.pool_id = m.pool_id "
-                "WHERE LOWER(m.user) = ? "
-                "ORDER BY CASE WHEN LOWER(p.owner) = ? THEN 0 ELSE 1 END, p.pool_id ASC",
-                (uname.lower(), uname.lower()),
+                f"{_POOL_SELECT} WHERE ? OR pool_id IN "
+                "(SELECT pool_id FROM colab_pool_members WHERE LOWER(user) = ?) "
+                "ORDER BY CASE WHEN LOWER(owner) = ? THEN 0 ELSE 1 END, pool_id ASC",
+                (U.full_view(who), uname.lower(), uname.lower()),
             ).fetchall()
             for row in rows:
                 p = _row_to_pool(conn, row, include_ledger=include_ledger, for_viewer=who, t=t)
@@ -728,12 +739,10 @@ def list_pools_for_user(who: Actor | str, *, include_ledger: bool = False, t: fl
             legacy = _read_legacy_provider_state(uname)
             # 新用户尚未写库且无旧文件时也返回只读虚拟默认 1 人池（零写库、备机安全，与 user_pool_ids 口径对齐）
             out.insert(0, _virtual_default_pool(uname, legacy, include_ledger=include_ledger, t=t))
+    if U.full_view(who):
+        for pool in out:
+            pool.update(U.management_fields(pool["owner"], U.can_manage_pool(who, pool["pool_id"])))
     return out
-
-
-def can_manage_weights(who: Actor | str | None) -> bool:
-    """管理员代改权重须同时具有管理员角色和实际权限。"""
-    return getattr(who, "role", None) == "admin" and "admin" in getattr(who, "scopes", ())
 
 
 def _checked_weights(conn: sqlite3.Connection, pid: str, raw: object) -> dict[str, int | float]:
@@ -754,12 +763,11 @@ def _checked_weights(conn: sqlite3.Connection, pid: str, raw: object) -> dict[st
 
 
 def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | str | None, t: float | None = None) -> dict[str, Any]:
-    """更新 Colab 池配置（管理员可代改权重或公共资源策略，挂主备租约）。"""
+    """更新 Colab 池配置（仅池主，挂主备租约）。"""
     ensure_migrated()
     if not isinstance(body, Mapping):
         raise ColabPoolError(400, "请求体须为 JSON 对象")
-    delegated = can_manage_weights(who) and not is_owner(pool_id, who) and set(body) in ({"member_weights"}, {"public_policy"})
-    pid = need_pool_owner(pool_id, None if delegated else who)
+    pid = need_pool_owner(pool_id, who)
     owner = colab_pool_owner(pid)
     assert owner is not None
     now = util.now() if t is None else float(t)
@@ -820,8 +828,6 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
         new_req_drive = body["require_drive_sync"]
 
     with DB.colab_write_tx("更新 Colab 池配置") as conn:
-        if delegated and _provider_row(conn, pid) is None:
-            raise ColabPoolError(403, _DENIED_MSG)
         _ensure_pool_row_in_tx(conn, owner, t=now)
         if "pack_policy" in body or "max_concurrent" in updates:
             current = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
@@ -867,7 +873,7 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         assert row is not None
-        res = {"pool_id": pid} if delegated else _row_to_pool(conn, row, for_viewer=who)
+        res = _row_to_pool(conn, row, for_viewer=who)
     actor = _actor_name(who) or owner
     log_events([{"kind": "pool", "host": pid, "who": actor, "msg": f"{actor} 更新了 Colab 池 {pid} 的配置"}])
     return res
@@ -1151,7 +1157,7 @@ def cu_ledger(
 ) -> dict[str, Any]:
     """查询指定 Colab 池的按人 CU 拆账明细与汇总（任意多成员聚合，防枚举鉴权）。"""
     ensure_migrated()
-    pid = need_pool_member(pool_id, who)
+    pid = need_pool_read(pool_id, who)
     with DB.colab_read_conn() as conn:
         if conn is None:
             return _empty_cu_ledger(pid)

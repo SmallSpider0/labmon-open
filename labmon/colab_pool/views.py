@@ -32,7 +32,7 @@ from .model import (
     manual_sessions, session_key, unnamed_session_count, effective_cap, is_quiet_reconciling_task, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
 )
 from .pools import (
-    _POOL_SELECT, can_manage_weights, _is_member_in_conn, ensure_migrated, is_owner, list_pools_for_user, need_pool_member, pool_host_summary,
+    _POOL_SELECT, _is_member_in_conn, ensure_migrated, is_owner, list_pools_for_user, need_pool_owner, need_pool_read, pool_host_summary,
     get_pool, user_pool_ids,
 )
 from .queue import _check_queue_cycle, _load_queue_rows_in_conn
@@ -500,18 +500,17 @@ def _project_lane_jobs(
     return lane_jobs, counts
 
 
-def _filter_pool_entries(allowed: set[str], snap: dict[str, Any], out: dict[str, Any]) -> tuple[set[str], set[str]]:
+def _filter_pool_entries(allowed: set[str], snap: dict[str, Any], out: dict[str, Any], hidden_hids: set[str]) -> tuple[set[str], set[str]]:
     # 1. 过滤 hosts（含虚拟池主机及绑定了未授权池的物理临时主机；复用唯一 target_allowed）
     from .. import caps as CP
     kept_hosts: list[dict[str, Any]] = []
-    hidden_hids: set[str] = set()
     for h in snap.get("hosts") or ():
         if not isinstance(h, Mapping):
             continue
         hid = str(h.get("id") or "")
         cp = h.get("colab_pool")
         if (
-            not target_allowed(hid, allowed)
+            hid in hidden_hids or not target_allowed(hid, allowed)
             or (isinstance(cp, str) and cp and not target_allowed(cp, allowed))
             or (not cp and CP.caps_of_entry(h).tenancy == "colab_pool")
         ):
@@ -538,7 +537,10 @@ def _filter_pool_entries(allowed: set[str], snap: dict[str, Any], out: dict[str,
         if lh in hidden_hids or not target_allowed(lh, allowed) or (isinstance(sh, str) and is_colab_pool_entry(sh) and not target_allowed(sh, allowed)):
             hidden_lids.add(str(ln.get("id") or ""))
             continue
-        kept_lanes.append(dict(ln))
+        lane = dict(ln)
+        if isinstance(ln.get("consumers"), list):
+            lane["consumers"] = [h for h in ln["consumers"] if h not in hidden_hids and target_allowed(h, allowed)]
+        kept_lanes.append(lane)
     out["lanes"] = kept_lanes
 
     kept_jobs: list[dict[str, Any]] = []
@@ -738,18 +740,32 @@ def _filter_pool_alerts_and_events(
 def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str | None) -> dict[str, Any]:
     """项目快照读取时统一成员视图过滤与按需重建（P1-03/P1-9）：
     - 按查看者当前实时成员集合裁剪未授权 colab:<owner> 主机、车道、任务、告警、stale、compute、事件与 colab_budget；
-    - 即使查看者是管理员，也严格隐藏非其成员的私人 Colab 池明细；撤权后已有预生成快照立即收敛；
+    - 管理员排障保留项目关联的池，交付链接仍单独核对提交者和绑定；
     - 无主项目（或多成员项目）预生成快照缺失当前查看者有权池时，从 SQLite 实时叠加其已授权 Colab 池车道与任务。"""
     if viewer is None or not isinstance(snap, dict):
         return snap
+    from .. import users as U
     allowed = user_pool_ids(viewer)
+    if U.full_view(viewer):
+        with DB.colab_read_conn() as conn:
+            if conn is not None:
+                allowed.update(str(row[0]) for row in conn.execute("SELECT pool_id FROM colab_pools"))
+        for key in ("hosts", "lanes", "jobs"):
+            for row in snap.get(key) or ():
+                for val in (row.get("host"), row.get("id"), row.get("colab_pool"), row.get("shared")):
+                    if isinstance(val, str) and is_colab_pool_id(val):
+                        allowed.add(canonical_pool_id(val))
     out = dict(snap)
     # 基础版本可能包含不可见的任务。页面在本地化和公告投影后再合成，其他读取方不透传。
     out.pop("content_rev", None)
     out.pop("revisions", None)
 
-    hidden_hids, hidden_lids = _filter_pool_entries(allowed, snap, out)
     proj_id = snap.get("id") or snap.get("project")
+    hidden: set[str] = set()
+    if isinstance(viewer, U.Ident) and not U.full_view(viewer):
+        projects = {str(proj_id)} if proj_id and U.can_write_project(viewer, str(proj_id)) else set()
+        hidden, _ = U._host_visibility(viewer, snap, projects, my_colab_pools=allowed)
+    hidden_hids, hidden_lids = _filter_pool_entries(allowed, snap, out, hidden)
     added_pool_data, loaded_pcfg = _restore_visible_pools(out, proj_id, allowed, snap)
     kept_lanes, kept_jobs = out["lanes"], out["jobs"]
     # 4. 过滤 stale
@@ -761,15 +777,15 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
     if isinstance(comp, Mapping):
         c2 = dict(comp)
         if isinstance(c2.get("configured"), list):
-            c2["configured"] = [x for x in c2["configured"] if target_allowed(x, allowed)]
+            c2["configured"] = [x for x in c2["configured"] if str(x) not in hidden_hids and target_allowed(x, allowed)]
         if isinstance(c2.get("effective"), list):
-            c2["effective"] = [x for x in c2["effective"] if target_allowed(x, allowed)]
+            c2["effective"] = [x for x in c2["effective"] if str(x) not in hidden_hids and target_allowed(x, allowed)]
         if isinstance(c2.get("stale"), list):
             c2["stale"] = [x for x in c2["stale"] if str(x) not in hidden_hids and target_allowed(x, allowed)]
         if isinstance(c2.get("colab_pools"), list):
             c2["colab_pools"] = [x for x in c2["colab_pools"] if target_allowed(x, allowed)]
         if isinstance(c2.get("options"), list):
-            c2["options"] = [o for o in c2["options"] if not isinstance(o, Mapping) or target_allowed(o.get("id"), allowed)]
+            c2["options"] = [o for o in c2["options"] if not isinstance(o, Mapping) or (o.get("id") not in hidden_hids and target_allowed(o.get("id"), allowed))]
         if added_pool_data:
             cur_cp = list(c2.get("colab_pools") or [])
             for ln in kept_lanes:
@@ -2068,7 +2084,7 @@ def colab_pool_series(
     ensure_migrated()
     if range_key not in COLAB_SERIES_RANGES:
         raise ColabPoolError(400, "range 参数仅支持 24h、7d 或 30d")
-    pid = need_pool_member(pool_id, who)
+    pid = need_pool_read(pool_id, who)
     n_slots, step_s = COLAB_SERIES_RANGES[range_key]
     now = util.now() if t is None else float(t)
     tz_off = WP.local_tz_offset(now)
@@ -2187,7 +2203,7 @@ def _series_view(pid, range_key, step_s, ts_list, now, mem_series, cu_vals, tota
 
 
 def pool_queue(pool_id: str, who: Actor, offset: int, limit: int) -> dict:
-    pid = need_pool_member(pool_id, who)
+    pid = need_pool_read(pool_id, who)
     pool = get_pool(pid, default_if_missing=is_owner(pid, who), for_viewer=who)
     if pool is None:
         raise ColabPoolError(403, "无权查看此池")
@@ -2211,34 +2227,38 @@ def attach_pool_waiting(pools: list[dict[str, Any]], who: Actor, *, offset: int 
 
 
 def _can_view_all_jobs(pid: str, viewer: Actor | str | None) -> bool:
-    """判定查看者是否可查看该 Colab 池内全部成员的任务详情（池主或已加入的管理员；供给端私有字段仍仅池主可见）。"""
-    return is_owner(pid, viewer) or getattr(viewer, "role", None) == "admin"
+    """判定查看者是否可查看该 Colab 池内全部成员的任务详情（管理员只读排障，普通池主仍须遵守项目隔离）。"""
+    return viewer is None or getattr(viewer, "role", None) == "admin"
 
 
 def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewer: str,
                      attempts: Mapping[str, Mapping[str, Any]] | None = None,
-                     *, hide_others: bool = True) -> None:
+                     *, hide_others: bool = True, provider: bool = False) -> None:
     if hide_others:
         for task in grab["tasks"]:
             if str(task.get("submitted_by") or "").lower() != viewer.lower():
+                system_note = provider and not task.get("submitted_by") and grab.get("lease_frozen")
                 for key in ("job_id", "attempt_id", "job_name", "project", "jobs_name", "last_err", "last_note", "reason", "target_block_reason"):
-                    task.pop(key, None)
+                    if key != "last_note" or not system_note:
+                        task.pop(key, None)
     for card in cards:
         submitter = _card_submitter(card, attempts)
         if submitter:
             card["submitted_by"] = submitter
         for item in [card, *card.get("slots", [])]:
-            for key in (*RESCUE_KEYS, "release_alerted", "origin_op_id", "guard_state", "result_state", "guard_version",
+            for key in (() if provider else (*RESCUE_KEYS, "release_alerted", "origin_op_id", "guard_state", "result_state", "guard_version",
                         "drive_stage", "drive_verified", "sync_mode", "delivery_until", "cancel_prepare", "append_cancel",
                         "start_op_payload", "start_requests", "start_binding", "pending_job", "cleaned_attempt_id",
-                        "last_cleanup", "previous_lease_id", "vm_init_attempt_id", "prepared_launch", "launch_claimed", "sync_protocol"):
+                        "last_cleanup", "previous_lease_id", "vm_init_attempt_id", "prepared_launch", "launch_claimed", "sync_protocol")):
                 item.pop(key, None)
             if hide_others:
                 owner = submitter if item is card else item.get("owner")
                 if not owner or owner.lower() != viewer.lower():
-                    for key in ("lifetime_warning", "budget_block_reason", "attempt_id", "job_id", "progress", "reset_attempt_id", "lease_id",
+                    for key in ("start_op_payload", "start_requests", "start_binding", "pending_job", "prepared_launch",
+                                "lifetime_warning", "budget_block_reason", "attempt_id", "job_id", "progress", "reset_attempt_id", "lease_id",
                                 "reset_lease_id", "last_err", "last_note", "release_reason", "reconcile_reason", "last_launch_error"):
-                        item.pop(key, None)
+                        if key != "release_reason" or owner or not provider:
+                            item.pop(key, None)
                     for key in ("project", "jobs_name", "job_name", "current_project", "current_jobs", "current_job"):
                         if item is card or key in item:
                             item[key] = None
@@ -2322,7 +2342,7 @@ def _pool_schedule_preview(conn, p, who, now, grab, ep_by_hid, obs_rates_by_acce
 def pool_timeline(pool_id: str, who: Actor, snap: dict, days: int = 1) -> dict:
     from .. import ephemeral as EP
     from .. import users as U
-    pid = need_pool_member(pool_id, who)
+    pid = need_pool_read(pool_id, who)
     now = U._occ_now(snap) if "generated" in snap else int(util.now() // 10) * 10
     own = is_owner(pid, who)
     pool = get_pool(pid, default_if_missing=own, for_viewer=who, t=now)
@@ -2369,8 +2389,8 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
                 conn, p, who, now, grab, ep_by_hid, obs_rates_by_accel, specs, snap_hosts)
             eff_targets = _pool_effective_targets(p, grab)
             grab["next_check_at"] = _visible_next_check(conn, pid, grab, eff_targets, now, p["max_concurrent"], hsum["provider_online"])
-            if not is_own:
-                _hide_other_jobs(warm_cards, grab, who.name, hide_others=not _can_view_all_jobs(pid, who))
+            if not is_own or not _can_view_all_jobs(pid, who):
+                _hide_other_jobs(warm_cards, grab, who.name, hide_others=not _can_view_all_jobs(pid, who), provider=is_own)
             _card_admission(conn, p, raw_ps, warm_cards, now)
             grab["tasks"] = _ordered_intents(grab["tasks"], waiting)
             prov_on = bool(hsum["provider_online"])
@@ -2458,6 +2478,8 @@ def overview_pools_for_user(who: Actor, *, snap: dict | None = None) -> list[dic
                 "member_stats": _pool_member_stats(p, queued_by_user, warm_cards),
                 "timeline": _pool_timeline(conn, pid, who, now, warm_cards, projection),
             }
+            if U.full_view(who):
+                item.update(U.management_fields(p["owner"], U.can_manage_pool(who, pid)))
             if is_own:
                 _overview_owner_fields(item, p, raw_ps, lots, next_lot, pre_open)
             out.append(item)
@@ -2500,7 +2522,7 @@ def _manual_capacity(conn, pid, grab, now, limit, manual):
 def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None = None) -> dict[str, Any]:
     """返回 Colab 池供给侧与自动抢卡完整脱敏视图（仅池主与授权成员可见，不限成员人数；非成员 403）。"""
     ensure_migrated()
-    pid = need_pool_member(pool_id, who)
+    pid = need_pool_read(pool_id, who)
     now = util.now() if t is None else float(t)
     from .. import agent as AG
     pstat = AG.provider_status(pid, t=now)
@@ -2523,8 +2545,8 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         for card in cards:
             card.pop("slot_states", None)
             card.pop("slot_batch", None)
-        if not is_own:
-            _hide_other_jobs(cards, grab, _actor_name(who) or "", attempts, hide_others=not _can_view_all_jobs(pid, who))
+        if not is_own or not _can_view_all_jobs(pid, who):
+            _hide_other_jobs(cards, grab, _actor_name(who) or "", attempts, hide_others=not _can_view_all_jobs(pid, who), provider=is_own)
         manual = manual_sessions(pid, grab, pstat, conn=conn, targets=targets, owner=is_own)
         progress = _grab_progress_view(grab, targets, now, provider_online=summary["provider_online"])
         if is_own:
@@ -2637,9 +2659,7 @@ def attach_my_drive(pools, who, *, links=True):
 
 
 def member_management(pool_id, *, who):
-    pid = need_pool_member(pool_id, who)
-    if not (is_owner(pid, who) or can_manage_weights(who)):
-        raise ColabPoolError(403, "仅池主和本池管理员可查看")
+    pid = need_pool_owner(pool_id, who)
     info = pool_host_summary(pid)["provider_info"]
     with DB.colab_read_conn() as conn:
         if conn is None or not DB._has_table(conn, "colab_drive_shares"):

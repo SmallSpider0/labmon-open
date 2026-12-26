@@ -159,10 +159,10 @@ class ServeRoutesTableSmallTest(SmallTest):
             ("POST", "/fleet/probe/s-alice", "admin", True, False, None, True),
             ("POST", "/renew/h1/cancel", "admin", True, False, None, True),
             ("POST", "/renew/h1/release", "admin", True, False, None, True),
-            ("POST", "/sched/weight", "project", True, False, None, False),
+            ("POST", "/sched/weight", "project", True, False, "body", False),
             ("POST", "/sched/focus", "project", False, False, "body", False),
-            ("POST", "/project/owner", "admin", True, False, None, False),
-            ("POST", "/project/delete", "admin", True, False, None, False),
+            ("POST", "/project/owner", "admin", True, False, "body", False),
+            ("POST", "/project/delete", "admin", True, False, "body", False),
             ("POST", "/project/compute", "project", False, False, "body", False),
             ("POST", "/reg/move", "project", False, False, "reg", False),
             ("POST", "/reg/rm", "project", False, False, "reg", False),
@@ -324,7 +324,7 @@ class ServeGetMatrixTest(MediumTest):
             ("/api/queue/ls", {"anon": 401, "alice": 400, "admin": 400}),
             ("/api/queue/log?project=p-alice&host=h1&jobs=q.txt&job=j1", {"anon": 401, "bob": 403}),
             ("/api/projects", {"anon": 401, "alice": 200, "alice_ro": 200, "admin": 200}),
-            ("/api/project/p-alice/config", {"anon": 401, "alice": 200, "bob": 403, "admin": 200}),
+            ("/api/project/p-alice/config", {"anon": 401, "alice": 200, "alice_ro": 200, "bob": 403, "admin": 403}),
             ("/api/project/p-unreg/config", {"anon": 401, "alice": 404, "admin": 404}),
             *((f"/api/project/p-unreg/{cmd}", {"alice": 404, "admin": 404}) for cmd in ("status", "disk", "records")),
             ("/api/project/p-alice/status", {"anon": 401, "alice": 200, "bob": 403, "admin": 200}),
@@ -605,7 +605,7 @@ class ServeApiMatrixTest(MediumTest):
     def _lan_api_rows(self) -> list[tuple[str, dict, dict[str, int]]]:
         adm_only = {"anon": 401, "alice": 403, "alice_ro": 403, "bob": 403, "admin_ro": 403, "admin": 200, "admin_ops": 200}
         acct_tok = {"anon": 401, "alice": 403, "alice_ro": 403, "bob": 403, "admin": 403, "admin_ro": 403, "admin_ops": 403}
-        p_own = {"anon": 401, "alice": 200, "alice_ro": 403, "bob": 403, "admin": 200, "admin_ro": 403}
+        p_own = {"anon": 401, "alice": 200, "alice_ro": 403, "bob": 403, "admin": 403, "admin_ro": 403}
         q_base = {"project": "p-alice", "host": "h1", "jobs": "q.txt"}
         return [
             ("/api/login", {"name": "alice", "password": "pw"}, {"anon": 200, "alice": 200, "admin": 200}),
@@ -627,8 +627,8 @@ class ServeApiMatrixTest(MediumTest):
             ("/api/users/public-ops", {"name": "boss", "enabled": False}, adm_only),
             ("/api/pools/save", {"id": "p1", "hosts": ["h1"], "members": ["alice"]}, adm_only),
             ("/api/pools/remove", {"id": "p1"}, adm_only),
-            ("/api/fleet/promote", {"id": "s-alice"}, adm_only),
-            ("/api/fleet/demote", {"id": "s-alice"}, adm_only),
+            ("/api/fleet/promote", {"id": "s-alice"}, dict(adm_only, admin=403, admin_ops=403)),
+            ("/api/fleet/demote", {"id": "s-alice"}, dict(adm_only, admin=403, admin_ops=403)),
             ("/api/fleet/register", {"job_id": "123", "holder": "ALICE"}, adm_only),
             ("/api/fleet/adopt", {"job_id": "123"}, adm_only),
             ("/api/admin/deploy", {"bundle": "AAAA"}, adm_only),
@@ -637,7 +637,7 @@ class ServeApiMatrixTest(MediumTest):
             ("/api/report/deployed", {"before": 1700000000}, adm_only),
             ("/api/report/triage", {"report_id": "R-1", "status": "accepted"}, adm_only),
             ("/api/report/fixed", {"issues": [1]}, adm_only),
-            ("/api/borrow", {"id": "s-alice"}, adm_only),
+            ("/api/borrow", {"id": "s-alice"}, dict(adm_only, admin=403, admin_ops=403)),
             ("/api/host/return", {"id": "h1"}, adm_only),
             ("/api/host/restore", {"id": "h1"}, adm_only),
             ("/api/report", {"title": "t", "evidence": "e", "project": "p-alice"}, {"anon": 401, "alice": 201, "alice_ro": 403, "bob": 403, "admin": 201, "admin_ro": 403}),
@@ -657,7 +657,7 @@ class ServeApiMatrixTest(MediumTest):
             ("/api/hosts/external/h-ext-alice/test", {}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403}),
             ("/api/hosts/external/h-ext-alice/key", {}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403}),
             ("/api/hosts/external/h-ext-alice/token", {}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403}),
-            ("/api/fleet/manage", {"id": "s-alice", "on": True}, p_own),
+            ("/api/fleet/manage", {"id": "s-alice", "on": True}, dict(p_own, admin=403)),
             ("/api/worker/start", {"host": "h1"}, {"anon": 401, "alice": 403, "bob": 403, "admin": 200, "admin_ro": 403}),
             ("/api/worker/start", {"host": "h-ext-alice"}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403}),
             ("/api/worker/stop", {"host": "h1"}, {"anon": 401, "alice": 403, "admin": 200, "admin_ro": 403}),
@@ -705,10 +705,10 @@ class ServeApiMatrixTest(MediumTest):
             ("/api/deploy/tell", {"commit": "abc1234"}, lan_only),
             ("/api/admin/tell", {"project": "p-alice", "msg": "请暂缓提交"}, {"anon": 401, "alice": 403, "admin": 200, "admin_ro": 403, "admin_ops": 200}),
             ("/api/report/deployed", {"before": 1700000000}, lan_only),
-            ("/api/borrow", {"id": "s-alice"}, ops_pub),
+            ("/api/borrow", {"id": "s-alice"}, dict(ops_pub, admin_ops=403)),
             ("/api/host/return", {"id": "h1"}, ops_pub),
             ("/api/host/restore", {"id": "h1"}, ops_pub),
-            ("/api/fleet/manage", {"id": "s-alice", "on": True}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403, "admin_ops": 200}),
+            ("/api/fleet/manage", {"id": "s-alice", "on": True}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403, "admin_ops": 403}),
             ("/api/worker/start", {"host": "h1"}, {"anon": 401, "alice": 403, "admin": 404, "admin_ops": 404}),
             ("/api/worker/start", {"host": "h-ext-alice"}, {"anon": 401, "alice": 200, "bob": 403, "admin": 404}),
             ("/api/report/triage", {"report_id": "R-1", "status": "accepted"}, {"anon": 401, "alice": 403, "admin": 200, "admin_ops": 200}),
@@ -900,20 +900,20 @@ class ServeOwnMatrixTest(MediumTest):
 
     def _lan_non_api_rows(self) -> list[tuple[str, str, dict, dict[str, int]]]:
         adm = {"anon": 401, "alice": 403, "alice_ro": 403, "bob": 403, "admin_ro": 403, "admin": 200, "admin_ops": 200}
-        p_own = {"anon": 401, "alice": 200, "alice_ro": 403, "bob": 403, "admin": 200, "admin_ro": 403}
+        p_own = {"anon": 401, "alice": 200, "alice_ro": 403, "bob": 403, "admin": 403, "admin_ro": 403}
         priv_own = {"anon": 401, "alice": 200, "alice_ro": 403, "bob": 403, "admin": 403, "admin_ro": 403, "admin_ops": 403}
         mv = {"to": "h1", "items": [{"host": "h1", "root": "/r", "jobs": "q.txt", "project": "p-alice"}]}
         rm = {"host": "h1", "project": "p-alice", "items": [{"root": "/r", "jobs": "q.txt"}]}
         return [
             ("POST", "/fleet/pools/refresh", {}, {"anon": 401, "alice": 403, "bob": 403, "admin": 200, "admin_ro": 200, "admin_ops": 200}),
             ("POST", "/fleet/op/dismiss", {}, adm),
-            ("POST", "/fleet/probe/s-alice", {}, adm),
+            ("POST", "/fleet/probe/s-alice", {}, dict(adm, admin=403, admin_ops=403)),
             ("POST", "/renew/h1/cancel", {}, adm),
-            ("POST", "/sched/weight", {"project": "p-alice", "weight": 2}, adm),
+            ("POST", "/sched/weight", {"project": "p-alice", "weight": 2}, dict(adm, admin=403, admin_ops=403)),
             ("POST", "/sched/focus", {"project": "p-alice"}, p_own),
             ("POST", "/sched/pause", {"project": "p-alice"}, p_own),
             ("POST", "/project/owner", {"project": "p-alice", "owner": "alice"}, adm),
-            ("POST", "/project/delete", {"project": "p-alice", "revision": "r1"}, adm),
+            ("POST", "/project/delete", {"project": "p-alice", "revision": "r1"}, dict(adm, admin=403, admin_ops=403)),
             ("POST", "/project/compute", {"project": "p-alice", "compute": None}, p_own),
             ("POST", "/project/config", {"project": "p-alice", "set": {}}, p_own),
             ("POST", "/reg/move", mv, p_own),
@@ -947,17 +947,17 @@ class ServeOwnMatrixTest(MediumTest):
         rows = [
             ("POST", "/fleet/pools/refresh", {}, {"anon": 401, "alice": 403, "admin": 403, "admin_ro": 403, "admin_ops": 200}),
             ("POST", "/fleet/op/dismiss", {}, ops_pub),
-            ("POST", "/fleet/probe/s-alice", {}, ops_pub),
+            ("POST", "/fleet/probe/s-alice", {}, dict(ops_pub, admin_ops=403)),
             ("POST", "/renew/h1/cancel", {}, ops_pub),
-            ("POST", "/sched/focus", {"project": "p-alice"}, {"anon": 401, "alice": 200, "bob": 403, "admin": 200, "admin_ops": 200}),
-            ("POST", "/project/compute", {"project": "p-alice", "compute": None}, {"anon": 401, "alice": 200, "bob": 403, "admin": 200}),
-            ("POST", "/reg/rm", {"host": "h1", "project": "p-alice", "items": [{"root": "/r", "jobs": "q.txt"}]}, {"anon": 401, "alice": 200, "bob": 403, "admin": 200}),
-            ("POST", "/p/p-alice/collect", {}, {"anon": 401, "alice": 200, "bob": 403, "admin": 200}),
+            ("POST", "/sched/focus", {"project": "p-alice"}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403, "admin_ops": 403}),
+            ("POST", "/project/compute", {"project": "p-alice", "compute": None}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403}),
+            ("POST", "/reg/rm", {"host": "h1", "project": "p-alice", "items": [{"root": "/r", "jobs": "q.txt"}]}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403}),
+            ("POST", "/p/p-alice/collect", {}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403}),
             ("POST", "/collect", {}, {"anon": 401, "alice": 403, "admin": 200, "admin_ops": 200}),
             ("PUT", "/api/hosts/external/h-priv-alice", {"label": "x"}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403, "admin_ops": 403}),
             ("PATCH", "/api/hosts/external/h-priv-alice", {"label": "x"}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403, "admin_ops": 403}),
             ("DELETE", "/api/hosts/external/h-priv-alice", {}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403, "admin_ops": 403}),
-            ("PUT", "/api/project/p-alice/config", {"text": 'id = "p-alice"\n', "files": {}}, {"anon": 401, "alice": 200, "bob": 403, "admin": 200}),
+            ("PUT", "/api/project/p-alice/config", {"text": 'id = "p-alice"\n', "files": {}}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403}),
         ]
         with self._stubs():
             for method, path, payload, expects in rows:
@@ -969,7 +969,7 @@ class ServeOwnMatrixTest(MediumTest):
     def _own_boundary_rows(self) -> list[tuple[str, str, dict | None, str, int]]:
         return [
             # 管理员不得触碰他人私有机 h-priv-alice
-            ("GET", "/api/queue/ls?project=p-boss&host=h-priv-alice", None, "admin", 403),
+            ("GET", "/api/queue/ls?project=p-boss&host=h-priv-alice", None, "admin", 200),
             ("POST", "/api/queue/add", {"project": "p-boss", "host": "h-priv-alice", "jobs": "q.txt", "lines": ["echo 1"]}, "admin", 403),
             ("POST", "/api/worker/status", {"host": "h-priv-alice"}, "admin", 403),
             ("POST", "/api/project/init", {"host": "h-priv-alice", "name": "d1"}, "admin", 403),
@@ -977,26 +977,26 @@ class ServeOwnMatrixTest(MediumTest):
             ("POST", "/api/override/drain", {"target": "h-priv-alice"}, "admin", 403),
             ("POST", "/api/worker/stop", {"host": "h-priv-alice"}, "admin", 403),
             ("POST", "/reg/rm", {"host": "h-priv-alice", "project": "p-boss", "items": [{"root": "/rb", "jobs": "qb.txt"}]}, "admin", 403),
-            # 管理员在他人共享个人机 h-share-alice 上仅可操作本人项目 p-boss，操作 p-alice 一律 403
+            # 管理员排障可读两方项目，共享不授权代管或写入个人机
             ("GET", "/api/queue/ls?project=p-boss&host=h-share-alice", None, "admin", 200),
-            ("GET", "/api/queue/ls?project=p-alice&host=h-share-alice", None, "admin", 403),
-            ("POST", "/api/queue/add", {"project": "p-boss", "host": "h-share-alice", "jobs": "qb.txt", "lines": ["echo 1"]}, "admin", 200),
+            ("GET", "/api/queue/ls?project=p-alice&host=h-share-alice", None, "admin", 200),
+            ("POST", "/api/queue/add", {"project": "p-boss", "host": "h-share-alice", "jobs": "qb.txt", "lines": ["echo 1"]}, "admin", 403),
             ("POST", "/api/queue/add", {"project": "p-alice", "host": "h-share-alice", "jobs": "q.txt", "lines": ["echo 1"]}, "admin", 403),
-            ("POST", "/api/worker/clean", {"host": "h-share-alice", "project": "p-boss"}, "admin", 200),
+            ("POST", "/api/worker/clean", {"host": "h-share-alice", "project": "p-boss"}, "admin", 403),
             ("POST", "/api/worker/clean", {"host": "h-share-alice", "project": "p-alice"}, "admin", 403),
             ("POST", "/api/worker/fit", {"host": "h-share-alice", "project": "p-boss", "args": ["j1"]}, "admin", 200),
             ("POST", "/api/worker/fit", {"host": "h-share-alice", "project": "p-alice", "args": ["j1"]}, "admin", 403),
-            ("POST", "/api/worker/add", {"host": "h-share-alice", "project": "p-boss", "args": ["/rb", "qb2.txt"]}, "admin", 200),
+            ("POST", "/api/worker/add", {"host": "h-share-alice", "project": "p-boss", "args": ["/rb", "qb2.txt"]}, "admin", 403),
             ("POST", "/api/worker/add", {"host": "h-share-alice", "project": "p-alice", "args": ["/r", "q2.txt"]}, "admin", 403),
-            ("POST", "/api/worker/rm", {"host": "h-share-alice", "args": ["/rb", "qb.txt"]}, "admin", 200),
+            ("POST", "/api/worker/rm", {"host": "h-share-alice", "args": ["/rb", "qb.txt"]}, "admin", 403),
             ("POST", "/api/worker/rm", {"host": "h-share-alice", "args": ["/r", "q.txt"]}, "admin", 403),
-            ("POST", "/api/worker/reset-hist", {"host": "h-share-alice", "project": "p-boss", "tag": "t"}, "admin", 200),
+            ("POST", "/api/worker/reset-hist", {"host": "h-share-alice", "project": "p-boss", "tag": "t"}, "admin", 403),
             ("POST", "/api/worker/reset-hist", {"host": "h-share-alice", "project": "p-alice", "tag": "t"}, "admin", 403),
-            ("POST", "/api/override/pause", {"target": "p-boss", "hosts": ["h-share-alice"]}, "admin", 200),
+            ("POST", "/api/override/pause", {"target": "p-boss", "hosts": ["h-share-alice"]}, "admin", 403),
             ("POST", "/api/override/pause", {"target": "p-alice", "hosts": ["h-share-alice"]}, "admin", 403),
-            ("POST", "/reg/rm", {"host": "h-share-alice", "project": "p-boss", "items": [{"root": "/rb", "jobs": "qb.txt"}]}, "admin", 200),
+            ("POST", "/reg/rm", {"host": "h-share-alice", "project": "p-boss", "items": [{"root": "/rb", "jobs": "qb.txt"}]}, "admin", 403),
             ("POST", "/reg/rm", {"host": "h-share-alice", "project": "p-alice", "items": [{"root": "/r", "jobs": "q.txt"}]}, "admin", 403),
-            ("POST", "/reg/move", {"to": "h1", "items": [{"host": "h-share-alice", "root": "/rb", "jobs": "qb.txt", "project": "p-boss"}]}, "admin", 200),
+            ("POST", "/reg/move", {"to": "h1", "items": [{"host": "h-share-alice", "root": "/rb", "jobs": "qb.txt", "project": "p-boss"}]}, "admin", 403),
             ("POST", "/reg/move", {"to": "h1", "items": [{"host": "h-share-alice", "root": "/r", "jobs": "q.txt", "project": "p-alice"}]}, "admin", 403),
             # 普通用户对象隔离边界：drain/worker_ctrl 临时 Agent、ephemeral、report、wait
             ("POST", "/api/override/drain", {"target": "eph-a1"}, "alice", 200),
@@ -1092,7 +1092,7 @@ class ServeOwnMatrixTest(MediumTest):
         self.assertEqual((gs_after["alerts"], gs_after["alert_msgs"]), (0, []))
         self.assertNotIn("alert_items", gs_after)
         st_adm, _, raw_adm = _post_json(self.lan_port, path, {"key": nw_key}, tok=self.toks["admin"])
-        self.assertEqual((st_adm, json.loads(raw_adm)), (200, {"ok": True, "key": nw_key}))
+        self.assertEqual(st_adm, 403, raw_adm)
 
 
 if __name__ == "__main__":

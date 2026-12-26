@@ -710,7 +710,7 @@ class PeopleTest(UsersBase, SmallTest):
             U.bind_person("x2", "Pat", "本机命令行")                       # 已关联别人的不能改绑
 
     def test_owner_of_one_rule(self):
-        """项目主人只经 owner_of 判（#19）：大小写与账号不同的认作那个账号，账号已删的归管理员；owns、access、need_room、listing 同一结论。"""
+        """项目主人只经 owner_of 判（#19）：大小写与账号不同的认作那个账号，账号已删的归管理员；can_write_project、access、need_room、listing 同一结论。"""
         from labmon import projects as PJ
         self.admin()
         fixtures.add_account("amy", "user", "boss", t=T0)
@@ -719,7 +719,7 @@ class PeopleTest(UsersBase, SmallTest):
         PJ.put_config("p3", 'id = "p3"\n')
         self.assertEqual([U.owner_of(p) for p in ("p1", "p2", "p3", "bad/id")], ["amy", None, None, None])
         amy = U.Ident("amy", "user", frozenset({"read", "project"}), "token", "k")
-        self.assertEqual([U.owns(amy, p) for p in ("p1", "p2", "p3")], [True, False, False])
+        self.assertEqual([U.can_write_project(amy, p) for p in ("p1", "p2", "p3")], [True, False, False])
         self.assertEqual(U.access(amy, {}).projects, {"p1"})
         self.assertEqual({u["name"]: u["projects"] for u in U.listing(t=T0)["users"]}, {"boss": [], "amy": ["p1"]})
         with mock.patch.object(U, "USER_PROJECTS", 1), self.assertRaises(U.Denied) as e:
@@ -1786,13 +1786,13 @@ class AdminIsolation479Test(UsersBase, SmallTest):
               "global_events": [pause, {**pause, "project": "third-proj"}], "colors": {"other-proj": "#123456"}}
         default = U.project_events_view(admin, ev, snap, [])
         view = U.project_events_view(admin, ev, snap, [], project_id="other-proj")
-        self.assertEqual(view["events"], {"node-1": [end]})
+        self.assertEqual(view["events"], {"node-1": [end, *ev["events"]["node-1"][2:]], "node-2": ev["events"]["node-2"]})
         self.assertEqual(view["global_events"], [pause])
         self.assertEqual(default["events"], {"node-1": []})
-        self.assertEqual(view["occ"], default["occ"])
-        self.assertNotIn("node-2", view["occ"])
-        self.assertEqual(view["colors"], default["colors"])
-        self.assertNotIn("other-proj", view["colors"])
+        self.assertNotIn("node-2", default["occ"])
+        self.assertEqual(view["occ"]["node-2"], view["occ"]["node-1"])
+        self.assertEqual(view["colors"], ev["colors"])
+        self.assertNotIn("other-proj", default["colors"])
         self.assertFalse(U.visible(admin)(end))
         self.assertFalse(U.visible(bob, project_id="other-proj")(end))
         member = U.project_events_view(bob, ev, snap, [], project_id="other-proj")

@@ -2296,7 +2296,7 @@ def _guest_tpl(hosts: list[dict]) -> dict:
     return next((h for h in cand if not h.get("returned") and not h.get("borrow")), cand[0] if cand else {})
 
 
-POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "auto_renew")
+POOL_KEYS = ("owner", "label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "auto_renew")
 POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove", DOMAIN})   # DOMAIN：域的认领来源 id 与池 id 同一个命名空间（#671 B4）
 _UNSET = object()
 
@@ -2315,14 +2315,18 @@ def _last_pool_end(lines: list[str]) -> int:
     return max(ends, default=len(lines))
 
 
-def weight_users(members: list[str], *, users_map: dict | None = None) -> set[str]:
-    """有使用权的现有账号，包括未显式列出的管理员。"""
-    from .users import _read, effective_members
+def weight_users(members: list[str] | dict, *, users_map: dict | None = None) -> set[str]:
+    """主机传授权名单，算力池传完整配置，以便区分池主和实验室管理员。"""
+    from .users import _read, effective_members, pool_members
     accounts = _read()["users"] if users_map is None else users_map
+    if isinstance(members, dict):
+        if members.get("owner"):
+            return set(pool_members(members, accounts))
+        members = members.get("members") or []
     return set(effective_members(members, accounts)) | {k.lower() for k, u in accounts.items() if u.get("role") == "admin"}
 
 
-def effective_weights(members: list[str], weights: dict, *, users_map: dict | None = None,
+def effective_weights(members: list[str] | dict, weights: dict, *, users_map: dict | None = None,
                       keep_unknown: bool = False) -> dict[str, int | float]:
     """权重本身不授权。仅在未提交权重、随名单更新旧配置时保留未知账号。"""
     from .users import _read
@@ -2390,15 +2394,16 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
         raise ConfigError(f"算力池 {pid} 已存在")
     if not create and pid not in existing:
         raise ConfigError(f"找不到算力池 {pid}")
+    pool_cfg = {**(existing.get(pid) or {}), "members": norm_members}
     norm_mw = _UNSET
     if member_weights is not _UNSET:
         checked_mw = check_member_weights(member_weights, f"算力池 {pid}")
-        norm_mw = effective_weights(norm_members, checked_mw, users_map=accounts) or None
+        norm_mw = effective_weights(pool_cfg, checked_mw, users_map=accounts) or None
     elif not create:
         prev_mw_raw = (existing.get(pid) or {}).get("member_weights")
         if isinstance(prev_mw_raw, dict) and prev_mw_raw:
             prev_checked = check_member_weights(prev_mw_raw, f"算力池 {pid}")
-            pruned = effective_weights(norm_members, prev_checked, users_map=accounts, keep_unknown=True)
+            pruned = effective_weights(pool_cfg, prev_checked, users_map=accounts, keep_unknown=True)
             if pruned != prev_checked:
                 norm_mw = pruned or None
     raw_hosts = raw.get("hosts") or []
@@ -2613,6 +2618,8 @@ def pools(data: dict | None = None) -> dict[str, dict]:
         bad = sorted(set(cast(dict[str, object], sec)) - set(POOL_KEYS))
         if bad:
             raise ConfigError(f"{hf} 的 [pools.{pid}] 不认识 {'、'.join(bad)}（能写的：{'、'.join(POOL_KEYS)}）")
+        if "owner" in sec and (not isinstance(sec["owner"], str) or not sec["owner"].strip()):
+            raise ConfigError(f"[pools.{pid}] owner 要写非空账号")
         raw_h = sec.get("hosts")
         if not isinstance(raw_h, list) or not raw_h or not all(isinstance(x, str) and x.strip() for x in raw_h):
             raise ConfigError(f"{hf} 的 [pools.{pid}] 必须写非空 hosts = [\"主机 id\", ...]")
@@ -2665,6 +2672,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
         out[pid] = {
             "id": pid,
             "host_id": pool_host_id(pid),
+            **({"owner": sec["owner"].strip()} if sec.get("owner") else {}),
             "label": label,
             "hosts": hids,
             "active_hosts": active_hids,
