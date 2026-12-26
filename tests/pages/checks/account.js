@@ -2409,4 +2409,66 @@ function registerAccountActions(ctx) {
     const preMatch = extNew.match(/<pre class="account-ai-pre">([\s\S]*?)<\/pre>/);
     ok(!!preMatch && preMatch[1].includes("amd-smi static --json"), "接入主机抽屉预览应与提示词一致");
   });
+
+  t("auth", "#1815 未配推送时「通知推送」页签延续红点与「账号与安装」页内轻量引导闭环", () => {
+    const meNoPush = {...USER_ME, push_configured: false, push: {set: false}};
+    const U = accCtx(OVU, meNoPush, "#/me");
+    const ovHtml = page(U, "#/me");
+    clean(ovHtml, "#1815 overview no push");
+    const topOv = el(U, "top").innerHTML;
+    clean(topOv, "#1815 top no push");
+    has(el(U, "side").innerHTML, 'class="nav-dot"', "侧边栏账号入口应显示红点");
+    ok(/href="#\/me\/push"[^>]*>通知推送<span class="tab-dot" role="img" aria-label="未配置手机推送" title="未配置手机推送"><\/span><\/a>/.test(topOv), "顶部「通知推送」页签应显示延续红点与无障碍文案：" + topOv);
+    ok((topOv.match(/class="tab-dot"/g) || []).length === 1, "仅「通知推送」一个页签带红点");
+    has(ovHtml, 'data-acc-push-hint="1"', "「账号与安装」页应显示轻量引导条");
+    has(ovHtml, "未配置通知推送");
+    has(ovHtml, "实验异常与租期到期时无法提醒你");
+    has(ovHtml, 'href="#/me/push">去配置</a>');
+    ok(!ovHtml.includes("data-push-rec-dismiss"), "账号页推送引导条不应提供永久关闭按钮");
+
+    // 切到「通知推送」与「安全与令牌」：页签红点保留，页内引导条不重复出现，且进 #/me/push 自动展开表单
+    const pushHtml = page(U, "#/me/push");
+    has(el(U, "top").innerHTML, 'class="tab-dot"', "进入 #/me/push 后页签红点仍应与侧栏同口径");
+    ok(!pushHtml.includes('data-acc-push-hint="1"'), "#/me/push 不重复展示账号页引导条");
+    ok(run(U, 'popIs("acc-push", ME.name)'), "未配推送进入 #/me/push 应自动展开推送配置表单");
+    const secHtml = page(U, "#/me/security");
+    has(el(U, "top").innerHTML, 'class="tab-dot"', "进入 #/me/security 后页签红点仍应保持一致");
+    ok(!secHtml.includes('data-acc-push-hint="1"'), "#/me/security 不展示账号页引导条");
+
+    // 配好推送后（含 syncMyPush 与 ACC.me 覆盖 ME），侧栏红点、页签红点与页内引导条同步消失
+    run(U, 'ACC.me = {...ME, push_configured: true, push: {set: true, target: "Bark · abc…xyz"}}; render(false);');
+    const ovSynced = page(U, "#/me");
+    ok(!el(U, "side").innerHTML.includes('class="nav-dot"'), "ACC.me 已配推送时侧栏红点应消失");
+    ok(!el(U, "top").innerHTML.includes('class="tab-dot"'), "ACC.me 已配推送时页签红点应消失");
+    ok(!ovSynced.includes('data-acc-push-hint="1"'), "ACC.me 已配推送时引导条应消失");
+
+    const UP = accCtx(OVU, {...USER_ME, push_configured: false, push: {set: false}}, "#/me");
+    page(UP, "#/me");
+    run(UP, 'syncMyPush({set: true, target: "Bark · abc…xyz"}); render(false);');
+    ok(!el(UP, "side").innerHTML.includes('class="nav-dot"'), "syncMyPush 后侧栏红点应消失");
+    ok(!el(UP, "top").innerHTML.includes('class="tab-dot"'), "syncMyPush 后页签红点应消失");
+    ok(!el(UP, "view").innerHTML.includes('data-acc-push-hint="1"'), "syncMyPush 后引导条应消失");
+
+    // 非浏览器令牌会话与离线快照不显示红点与引导条
+    const UT = accCtx(OVU, {...meNoPush, account: false}, "#/me");
+    const tokHtml = page(UT, "#/me");
+    ok(!el(UT, "side").innerHTML.includes('class="nav-dot"'), "令牌会话侧栏无红点");
+    ok(!el(UT, "top").innerHTML.includes('class="tab-dot"'), "令牌会话页签无红点");
+    ok(!tokHtml.includes('data-acc-push-hint="1"'), "令牌会话无引导条");
+
+    // 英文模式零汉字残留
+    const enNoPush = {...meNoPush, lang: "en", resolved_lang: "en"};
+    const E = accCtx(OVU, enNoPush, "#/me");
+    run(E, `ACC.at.me = 1; ACC.me = ${JSON.stringify(enNoPush)}; ME.lang = "en"; ME.resolved_lang = "en";`);
+    const enOv = page(E, "#/me");
+    const enTop = el(E, "top").innerHTML;
+    clean(enOv, "#1815 en overview no push");
+    clean(enTop, "#1815 en top no push");
+    ok(/href="#\/me\/push"[^>]*>Push alerts<span class="tab-dot" role="img" aria-label="Push alerts not set up" title="Push alerts not set up"><\/span><\/a>/.test(enTop), "英文模式页签红点文案应为英文：" + enTop);
+    has(enOv, "Push alerts not set up");
+    has(enOv, "You won&#39;t be notified about job issues or expiring leases");
+    has(enOv, 'href="#/me/push">Set up</a>');
+    const enHintMatch = enOv.match(/<div class="push-rec-bar account-push-hint"[\s\S]*?<\/div><\/div>/);
+    ok(!!enHintMatch && !/[\u4e00-\u9fff]/.test(enHintMatch[0]), "英文模式引导条不得残留汉字");
+  });
 }

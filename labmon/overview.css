@@ -2213,6 +2213,7 @@ a.btn { display: inline-flex; align-items: center; }
 .ftab.on { color: var(--fg); border-bottom-color: var(--accent); }
 .ftab .ct { font-size: 11px; background: var(--soft); color: var(--muted); border-radius: 9px; padding: 0 6px; }
 .ftab .ct.bad { background: var(--bad); color: #fff; }
+.ftab .tab-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--bad); flex: none; }
 .fsum { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 18px; margin-bottom: 12px; padding: 8px 12px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; font-size: 12.5px; }
 .fs { display: inline-flex; align-items: baseline; gap: 6px; white-space: nowrap; }
 .fs b { font-weight: 650; font-variant-numeric: tabular-nums; }
@@ -2566,6 +2567,7 @@ body.more-open { overflow: hidden; }
 .account-ai-pre { margin: 8px 0 0; padding: 10px 12px; background: var(--soft); border-radius: 6px; font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 280px; overflow-y: auto; }
 .account-target { flex: 1 1 170px; min-width: 0; }
 .account-content .account-push { align-items: center; gap: 8px 12px; }
+.account-content .account-push-hint { margin: 12px 0 0; }
 /* 全站唯一「未配手机推送」场景化引导轻提示条（#1213） */
 .push-rec-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-bottom: 12px; padding: 9px 12px; border-radius: 9px; font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere;
                 border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line)); background: color-mix(in srgb, var(--accent) 6%, var(--card)); }
