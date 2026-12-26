@@ -191,6 +191,7 @@ def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: se
         new[k] = {"id": om.get("id"), "host": hid, "root": q["root"], "jobs": q["jobs"], "first": om.get("first", t), "seen": t,
                   "reg_t": q.get("added_t"), "reg_added": q.get("added"), "reg_stop": q.get("stop"),
                   "reg_shared": q.get("shared"),
+                  **({"joint": q["joint"]} if "joint" in q else {}),
                   **({"reg_home": xhome} if hid == DOMAIN else {}),   # 域每个 worker_home 一份（#671 B4）：config.with_queues 按它补域的合成主机
                   "sleeping": bool(q.get("sleeping")),
                   **({"done_sig": om["done_sig"], "done_act": om.get("done_act")} if keep_done else {})}
@@ -223,7 +224,7 @@ def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: se
     def rh(m: dict) -> dict:
         """车道带的 reg_home（只有域的车道带）：项目这一轮的域盘，没看到时沿用车道自己记的。"""
         h = (dom_home or m.get("reg_home")) if m["host"] == DOMAIN else None
-        return {"reg_home": h} if h else {}
+        return {**({"reg_home": h} if h else {}), **({"joint": m["joint"]} if "joint" in m else {})}
     out, used = [], set()
     for q in cfg["queues"]:
         k = None if q["discover"] else list_key(q.get("root"), q.get("jobs"))
@@ -2914,7 +2915,7 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
     proj = q.get("project") or project
     plans: dict = {}
     consumers, consumer_spans = PO.shared_consumer_view(
-        pid, proj, wst, regs=regs, pool_map=pool_map, hosts=all_hosts, include_returned=True,
+        pid, proj, wst, regs=regs, pool_map=pool_map, hosts=all_hosts, include_returned=True, joint=q.get("joint"),
     )
     wait_items: list[dict] = []
     out = {"plans": plans, "waiting": None, "dep": None, "head": None, "bad": {}, "cycles": [], "bad_deps": {},
@@ -2925,7 +2926,7 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
 
     for hid, e in sorted(wst.items()):
         st = e.get("status") or {}
-        if not worker_on(e) or e.get("error") or not consumes(st, pid):
+        if not worker_on(e) or e.get("error") or not consumes(st, pid, proj if q.get("joint") else None, joint=q.get("joint")):
             continue
         eh = CP.shared_home_of_entry(e)
         if reg_h and eh and reg_h != eh:
@@ -2933,7 +2934,7 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
         if eh:
             cons_homes.add(eh)
         sl = next((x for x in st.get("shared_lists") or [] if same_list(x, q.get("root"), q.get("jobs"))), None)
-        if consumes(st, pid, q.get("project")):   # 会读这个项目的共享登记才算在管：借来只领别的项目的、来源已撤只收尾的不算（#671）
+        if consumes(st, pid, proj if q.get("joint") else q.get("project"), joint=q.get("joint")):   # 会读这个项目的共享登记才算在管：借来只领别的项目的、来源已撤只收尾的不算（#671）
             out["up"] = True
             if e.get("worker_up"):
                 out["fresh_up"] = True
@@ -2950,7 +2951,7 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
         if cons_homes and CP.shared_home_of_entry(e) not in cons_homes:
             continue
         for ln in (st.get("plan") or {}).get("lanes") or ():
-            legacy = not ln.get("shared") and consumes(st, pid, proj) and any(
+            legacy = not ln.get("shared") and consumes(st, pid, proj, joint=q.get("joint")) and any(
                 x.get("fc") and x.get("pool", pid) == pid and same_list(x, q.get("root"), q.get("jobs"))
                 for x in st.get("shared_lists") or ())
             if not ((ln.get("shared") == pid or legacy) and proj in (None, ln.get("project")) and ln.get("root")

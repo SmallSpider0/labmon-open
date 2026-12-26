@@ -40,7 +40,7 @@ _LOCK = threading.Lock()
 
 # 服务器上跑的那段（主机的 python，与 worker 同一个，3.8 能跑）：参数 文件 实例id 动作(renew|release|take|read) ttl。
 # 打一行 JSON {"lease": 文件内容或 null, "bad": 写坏了的原因或 null, "now": 那台的 epoch 秒}；退出码 0 是“现在是我的”，3 不是。
-REMOTE_PY = r'''
+_REMOTE_LOCK = r'''
 import fcntl, json, os, sys, time
 p, me, mode, ttl = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 def rd():
@@ -60,7 +60,8 @@ lk = open(p + ".lock", "a")
 try:
     fcntl.flock(lk, fcntl.LOCK_EX)
 except OSError:
-    pass
+    if mode == "joint":
+        raise
 def clock():
     # 共享盘的时钟：同一个 worker_home 下几台的时钟未必一样，renew 与 now 都取它，比较才在同一个基准上。
     # 改锁文件的修改时刻为“现在”（NFS 上由服务器定时刻），再读回来；改不了的退回这台的时钟
@@ -71,6 +72,10 @@ def clock():
         return int(time.time())
 now = clock()
 d, bad = rd()
+'''
+
+
+REMOTE_PY = _REMOTE_LOCK + r'''
 free = bad is None and (d is None or not d["holder"] or now - d["renew"] > d["ttl"])
 w = None
 if mode == "take" or (mode == "renew" and (free or (d is not None and d["holder"] == me))):

@@ -119,7 +119,7 @@
 | 107 | 公平份额 | `worker.sched.same_pool` / `Worker.hist_share`、`worker.pure.merge_spans` / `host_cards` / `card_share` / `allocated_cards` / `solo_gpu` / `job_util` / `gpu_shares` / `pick_share(strict_scope)` / `merge_pool_shares` / `person_use` / `fair_ranks` / `pool._fair_capacity` | [→](concepts/pool.md#c107) |
 | 108 | 调度设置下发与权重写回 | `config.priority_admins` / `config.sched` / `set_pool_member_weight` | [→](concepts/pool.md#c108) |
 | 109 | 目标暂停、项目级暂停/优先 | `config.set_target_pause` / `worker.pure.target_pause_hit` | [→](concepts/worker.md#c109) |
-| 110 | 看板写给 worker 的文件下发通道 | `overview._to_worker`，经 `overview.fetch`或 `link.link_for(h).put`下发 | [→](concepts/worker.md#c110) |
+| 110 | 看板写给 worker 的文件下发通道 | `worker.queue.joint_update`、`worker.pure.joint_authorized`、`overview._to_worker`，经 `overview.fetch`或 `link.link_for(h).put`下发 | [→](concepts/worker.md#c110) |
 | 111 | 推演 | `worker.pure.event_sched`、`worker.forecast` / `fit` | [→](concepts/worker.md#c111) |
 | 112 | 依赖链空等唤醒 | `depchain.dep_chain_wakes` | [→](concepts/worker.md#c112) |
 | 113 | 工作台在跑任务预计结束 | `etaOf`（overview_js/home.js） | [→](concepts/ui.md#c113) |
@@ -219,7 +219,7 @@
 | 207 | 新用户上手引导、未接本机轻提示 | `account.js`（`aiOnboardPrompt`、`aiPromptBox`）、`common.js`（`activeCliTokens`、`hasActiveCliToken`） | [→](concepts/ui.md#c207) |
 | 208 | 工作台滚动容器 | `pageScroller`、`scrollDrawerTo`、`frameFit` | [→](concepts/ui.md#c208) |
 | 209 | 调 `par` 提示 | worker `forecast.par_hints` | [→](concepts/worker.md#c209) |
-| 210 | 同盘域 `domain` 共享清单入口 | `worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of` | [→](concepts/pool.md#c210) |
+| 210 | 同盘域与联合清单资格、撤权 | `worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of` / `joint_meta`、`pool.joint_eligibility`、`joint.change` | [→](concepts/pool.md#c210) |
 | 211 | 主机能力模型、功能需求声明 | `labmon/caps.py`（`host_caps`、`caps_of_entry`、`host_runtime`、`FEATURE_NEEDS`（含 `rocm_gpu`）、`supports`、`host_tags`、`CAP_PROFILES`、`host_unsupported`、`render_caps_matrix_md`） | [→](concepts/fleet.md#c211) |
 | 212 | 任务统一只读环境变量 | `worker.pure.TASK_ENV_KEYS` / `COLAB_TASK_ENV_KEYS` / `task_env` / `apply_task_env` | [→](concepts/worker.md#c212) |
 | 213 | 统一主机传输适配层与唯一远端队列操作模块 | `labmon/link.py`、`lan.targets` | [→](concepts/worker.md#c213) |

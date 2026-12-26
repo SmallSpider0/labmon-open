@@ -19,9 +19,17 @@ def qslug(root, jobs):
     return _C.NAME_RE.sub("_", tail + "__" + str(jobs).replace("\\", "/"))[:110] + "__" + hashlib.sha1(root.encode()).hexdigest()[:6]
 
 
+def _read_reg(path):
+    with open(path, encoding="utf-8") as fh:
+        reg = json.load(fh)
+    if not isinstance(reg, dict):
+        raise TypeError("登记文件不是 JSON 对象")
+    return reg
+
+
 def regs(qdir, *, cache=None, with_meta=False):
     """一台主机登记目录（Paths.queues）下的登记：[(文件, 登记内容（带 _slug）或读坏了时的异常)]，按登记文件名（qslug）的顺序，不是登记先后。
-    登记文件只在这里读：reg_files、registry（worker add 查状态目录、fit 找清单行）、Worker.registry 都经它（#164）。
+    登记目录只在这里扫描：reg_files、registry（worker add 查状态目录、fit 找清单行）、Worker.registry 都经它（#164）。
     cache：可选的 {文件: (rsig, st_mtime, reg)} 缓存；只缓存成功读到的 dict，临时读取失败或坏 JSON 不缓存，下一轮自动重试；已消失的文件一并清理。
     with_meta=True 时返回 [(文件, 登记内容或异常, rsig, st_mtime, changed)]（rsig 为文件签名，changed 表示相较缓存有更新）。"""
     out, seen = [], set()
@@ -39,10 +47,7 @@ def regs(qdir, *, cache=None, with_meta=False):
             else:
                 changed = cached is not None
                 try:
-                    with open(f, encoding="utf-8") as fh:
-                        reg = json.load(fh)
-                    if not isinstance(reg, dict):
-                        raise TypeError("登记文件不是 JSON 对象")
+                    reg = _read_reg(f)
                     reg["_slug"] = os.path.basename(f)[:-5]
                 except (OSError, ValueError, TypeError, AttributeError) as e:
                     reg = e
@@ -54,10 +59,7 @@ def regs(qdir, *, cache=None, with_meta=False):
             out.append((f, reg, rsig, mtime, changed) if with_meta else (f, reg))
         else:
             try:
-                with open(f, encoding="utf-8") as fh:
-                    reg = json.load(fh)
-                if not isinstance(reg, dict):
-                    raise TypeError("登记文件不是 JSON 对象")
+                reg = _read_reg(f)
                 reg["_slug"] = os.path.basename(f)[:-5]
                 out.append((f, reg))
             except (OSError, ValueError, TypeError, AttributeError) as e:
@@ -125,6 +127,9 @@ def reg_dirs():
         phid = os.path.basename(os.path.dirname(d))
         if _P.is_shared_host(phid) and os.path.isdir(d):
             out[_P.shared_key(phid)] = d
+    joint = _P.joint_dir(_C.HOME)
+    if os.path.isdir(joint):
+        out[_P.JOINT_KEY] = joint
     return out
 
 
@@ -144,6 +149,8 @@ def queue_state_conflict(queue, host, directories):
             if not o_state:
                 continue
             same_state = (_P.path_key(o_state) == st_key)
+            if not same_state and _P.JOINT_KEY in (host, h):
+                same_state = os.path.realpath(o_state) == os.path.realpath(q_state)
             if not same_state:
                 try:
                     same_state = os.path.samefile(o_state, q_state)
@@ -172,6 +179,72 @@ def reg_lock(*, required=False, home=None, timeout: "float | None" = None):
     hosts = os.path.join(home or _C.HOME, "hosts")
     os.makedirs(hosts, exist_ok=True)
     return _C.flock(os.path.join(hosts, "registry"), required=required, timeout=timeout)
+
+
+def joint_check(reg, fences, env_from=None):
+    """登记和发布都在登记锁内逐一复核实盘目录。"""
+    from .ops import joint_dirs
+    root, jobs = reg["root"], reg["jobs"]
+    state, logs = joint_dirs(root, jobs, fences, env_from)
+    return dict(root=root, jobs=jobs, jobs_path=os.path.join(root, jobs), state=state, logs=logs)
+
+
+def _joint_add(directory, reg, fences, env_from):
+    meta = _P.joint_meta(reg["joint"])
+    path = os.path.join(directory, meta["id"] + ".json")
+    dirs = reg_dirs()
+    if os.path.lexists(path) or any(matching_regs(d, reg["root"], reg["jobs"], by_file=True, aliases=True)
+                                    for d in dirs.values()):
+        raise ValueError("清单已有登记")
+    q = joint_check(reg, fences, env_from)
+    conflict = queue_state_conflict(q, _P.JOINT_KEY, dirs) or pool_refuse(q["jobs_path"], None, None)
+    if conflict or read_current(q["state"], strict=True):
+        raise ValueError(conflict or "清单仍在运行")
+    _C.write(path, json.dumps(reg))
+
+
+def joint_update(req, holder, until, clock):
+    """代办端在有效租约锁内调用。登记锁覆盖读代次到原子替换，延迟到达的旧发布不能越过拒绝屏障。"""
+    directory = _P.joint_dir(_C.HOME)
+    with reg_lock(required=True, timeout=10):
+        os.makedirs(directory, exist_ok=True)
+        op = req["op"]
+        if op == "register":
+            _joint_add(directory, req["reg"], req["fences"], req.get("env_from"))
+            return {"registered": req["reg"]["joint"]["id"]}
+        path = os.path.join(directory, "authority")
+        prev = json.loads(_C.read(path, '{"generation":0}', strict=True))
+        grants = {}
+        if op == "publish":
+            if req["revision"] != prev.get("revision"):
+                # 仅向同一主节点回报紧邻的发布版本。旧请求不能写盘，撤权清除上一版本。
+                if (prev.get("holder") == holder and "parent" in prev and prev["parent"] == req["revision"]
+                        and req.get("generation") == prev["generation"] - 1):
+                    return dict(conflict=True, revision=prev["revision"], generation=prev["generation"],
+                                holder=holder, until=prev["until"])
+                raise ValueError("授权已变，请重新同步")
+            for rid, grant in req["grants"].items():
+                reg = grant["reg"]
+                if _P.joint_meta(reg["joint"])["id"] != rid:
+                    raise ValueError("登记代次无效")
+                current = _read_reg(os.path.join(directory, rid + ".json"))
+                if current != reg:
+                    raise ValueError("联合登记已变化")
+                joint_check(reg, grant["fences"])
+                grants[rid] = grant
+        elif op != "deny":
+            raise ValueError("未知授权操作")
+        changed = op == "deny" or prev.get("grants") != grants or prev.get("holder") != holder
+        # 同一份授权只续期，回执丢失也能重试。重建授权文件不能回退到已确认过的代次。
+        generation = max(prev["generation"], req.get("floor", 0)) + int(changed)
+        auth = dict(generation=generation, revision=os.urandom(16).hex() if changed else prev["revision"],
+                    grants=grants, holder=holder, until=until)
+        if op == "publish" and (changed or "parent" in prev):
+            auth["parent"] = req["revision"] if changed else prev["parent"]
+        if clock() >= until:
+            raise ValueError("主租约过期")
+        _C.write(path, json.dumps(auth))
+        return {k: v for k, v in auth.items() if k not in ("grants", "parent")}
 
 
 def env_path(root, jobs):

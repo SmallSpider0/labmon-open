@@ -240,7 +240,7 @@ def owner(pid: str) -> str | None:
 def set_owner(pid: str, who: str | None, by: str, *, previous: str | None = None) -> str:
     """管理员换项目主人（#167，项目「管理」抽屉的「主人」；POST /project/owner）：who 为空回到归管理员。记一条配置改动、告诉实验会话一次。"""
     from . import users as U
-    with _reg_locked():
+    with HOSTS_LOCK, _reg_locked():
         if who:
             account = U.account(who)
             if not account:
@@ -261,7 +261,9 @@ def _set_owner(pid: str, who: str | None, by: str, *, previous: str | None = Non
         return ""
     if old.lower() == (who or "").strip().lower():
         return f"{pid} 的主人本来就是 {who or '管理员'}"
-    save_json(f, {**m, "owner": who or None})
+    from . import joint
+    with joint.change(project=pid, transfer=True):
+        save_json(f, {**m, "owner": who or None})
     msg = f"{by} 把项目 {pid} 的主人从 {old or '管理员'} 换成 {who or '管理员'}"
     log_events([{"kind": "config", "project": pid, "msg": msg}])
     tell(pid, "owner", f"{msg}：之后由 {who or '管理员'} 的账号与令牌管这个项目，别的普通用户的令牌做不了它的写操作", quiet=True)
@@ -278,15 +280,19 @@ def _is_pool_ref(item: str) -> bool:
     return is_entry(item)
 
 
-def _scope_actor(pid: str, who: Actor | None = None) -> Actor | None:
+def _scope_actor(pid: str, who: Actor | None = None, *, strict: bool = False) -> Actor | None:
     """解析 compute_scope 的有效权限主体：显式传入 who 时用 who，后台未传时按项目主人构造虚拟主体。"""
     if who is not None:
         return who
     from . import users as U
     own = U.owner_of(pid)
     if not own:
+        if strict and owner(pid):
+            raise ConfigError("项目主人账号已失效")
         return None
     acc = U.account(own)
+    if strict and (acc or {}).get("role") not in ("admin", "user"):
+        raise ConfigError("项目主人账号已失效")
     role = (acc or {}).get("role") or "admin"
     return U.Ident(own, role if role in ("admin", "user") else "admin", frozenset(), "scope", "")
 
@@ -462,9 +468,18 @@ def compute_view(pid: str, *, who: Actor | None = None, hosts: list[dict] | None
 
 
 def check_compute_target(pid: str, target: str, *, who: Actor | None = None, hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None,
-                         snap: dict | None = None) -> str | None:
+                         snap: dict | None = None, joint: str | list[str] | None = None) -> str | None:
     """登记/搬移目标（物理主机 id、pool / pool:<id> 或域 domain）是否满足项目可用算力硬约束（唯一判定，#357）：
     允许返回 None，拒绝返回清晰提示引导去项目抽屉「管理 → 主机与队列 → 可用算力」开启。snap：全局快照（域按它看项目已有的域登记在哪块盘，缺省现读）。"""
+    if joint is not None:
+        from . import pool as PO
+        if not pid or target != DOMAIN:
+            return "联合清单只能登记到域入口"
+        try:
+            PO.joint_eligibility(pid, joint, hosts=hosts, pool_map=pool_map, snap=snap)
+        except ConfigError as exc:
+            return str(exc)
+        return None
     if not pid or not target:
         return None
     t = str(target).strip()
@@ -551,7 +566,7 @@ def _write_compute_change(
     new_val: list[str] | None,
     *,
     msg: str,
-    tell_text: str,
+    tell_text: str | Callable[[bool], str],
     quiet: bool = False,
     src: str = "看板页面上",
     t: float | None = None,
@@ -562,7 +577,11 @@ def _write_compute_change(
         nm.pop("compute", None)
     else:
         nm["compute"] = new_val
-    save_json(root() / pid / "meta.json", nm)
+    from . import joint
+    with joint.change(project=pid) as has_joint:
+        save_json(root() / pid / "meta.json", nm)
+    if callable(tell_text):
+        tell_text = tell_text(has_joint)
     log_events([{"kind": "config", "project": pid, "msg": msg}], t=t)
     tell(pid, "compute", tell_text, t=t, src=src, quiet=quiet)
 
@@ -764,9 +783,10 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who: Actor | None
             new_val,
             msg=msg,
             quiet=True,
-            tell_text=(
-                f"{msg}。后续排任务前请先运行 labmon host list --project {pid} 核对当前可用主机、算力池与借用机；"
-                f"已有登记不受影响，新登记超出范围的主机或算力池将被拒绝"
+            tell_text=lambda has_joint: (
+                f"{msg}。后续排任务前请先运行 labmon host list --project {pid} 核对当前可用主机、算力池与借用机。"
+                + ("联合清单的后续任务按新范围认领，其他已有登记不受影响" if has_joint else "已有登记不受影响")
+                + "，新登记超出范围的主机或算力池将被拒绝"
             ),
         )
         return msg

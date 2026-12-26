@@ -52,6 +52,14 @@
 - **唯一实现（全量）**：`worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of`、`config.is_entry` / `DOMAIN_LABEL` / `reg_key` / `with_queues`、`pool.claim_sources` / `domain_projects` / `domain_home` / `domain_reg_homes` / `domain_hosts`、`queuectl._entry_target` / `_host_matches`、`worker.plan_view.backlog_group`、`worker.forecast.comp_fc`；前端 `DOMAIN_ID` / `sharedWhat` / `regOf`（common.js）
 - **口径**：**同盘域 `domain` 共享清单入口**：同一共享盘上项目可用算力（自用机与借用未进归还阶段主机，排除独立/Agent/组员自动接入机，需报 `dom1`）逐行认领的共享清单入口，登记在 `hosts/domain/shared/`，协议与算力池共享队列完全一致（见第 202 条）。每个项目的域只落在一块共享盘上，由 `pool.domain_home` 唯一确定；同盘多域或与算力池存在重叠物理机时由 `shared_components` + `comp_fc` 联合推演。详见[worker 文档](../worker.md#共享队列)。
 
+#### 联合登记与撤权
+
+`joint.register` 仅供内部调用。沿用同盘一份清单的模型，CLI 和页面尚未开放联合提交。普通 `pool:<id>` 和 `domain` 保持原有范围。
+
+- `pool.joint_eligibility` 通过项目主人的 `projects.compute_scope` 取逻辑池，按当前成员资格、`config.home_key`、目录围栏和整池协议能力过滤。独占池也只走逻辑引用。账号失效不能按管理员求值，无主项目限实验室池。登记和显式换主通过 `users.account_uid` 绑定账号代次，换主需盘上确认资格和目录后才更新读取身份。有主人的旧登记缺少 UID 时无法证明账号连续性，停止授权和读取。同名重建不继承授权。
+- `auto` 在登记时展开，显式列表不得夹带未授权池。新登记至少两个不同池，跨盘要指定同盘子集。每份清单独立保存上界，增池不扩大，撤权后可剩一个池或暂时没有消费机。删除池时在 `overview/joint.json` 按登记永久移除其资格，同名重建不继承。最后一个消费池沿用默认删除阻拦。
+- `pool.config_change` 识别配置变动。`joint.change` 在主节点持配置锁时先停止续发，对相关盘全部提交空授权，再写配置并重算剩余授权。盘不可达时不提交配置，报告尚未同步。配置已写但恢复失败时明确报告，旧授权已作废。索引记录确认回执，认领复核以[共享盘授权](worker.md#c110)为准。
+
 <a id="c216"></a>
 ### 216. 统一排队任务视图、池级去重列表、按需分页与 6 列排队表
 

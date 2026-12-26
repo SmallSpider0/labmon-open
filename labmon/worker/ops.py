@@ -149,6 +149,22 @@ def _queue_dirs(root, jobs):
     return _OS.queue_dirs(root, text)
 
 
+def joint_dirs(root, jobs, fences, env_from=None):
+    """先核 .env 再读它。清单、环境、状态、日志均须同时满足所有围栏。"""
+    jp = _safe_join(root, jobs)
+    ep = _safe_join(root, re.sub(r"\.txt$", ".env", jobs))
+    if not jp or not ep or not os.path.isfile(jp) or _P.sensitive_root_reason(os.path.realpath(root)):
+        raise _OpError(403, "联合清单路径无效")
+    for prefix in fences:
+        if any(path and not _P.user_fence_inside(path, prefix, True) for path in (root, jp, ep, env_from)):
+            raise _OpError(403, "清单或环境文件越界")
+    dirs = _queue_dirs(root, jobs)
+    for prefix in fences:
+        if any(not _P.path_under(d, prefix) or not _P.user_fence_inside(d, prefix, True) for d in dirs):
+            raise _OpError(403, "状态或日志目录越界")
+    return dirs
+
+
 def _soft(err, strict):
     """strict=True（锁内核对共享清单认领）时：只有文件/目录不存在算空，其它读错抛出，绝不把读不了当成没认领。"""
     if strict and not isinstance(err, FileNotFoundError):
@@ -344,7 +360,7 @@ def op_queue_ls(cfg, **_ctx):
         except OSError as e:
             out.append({"root": root, "jobs": jobs, "error": str(e), "rows": [], "par": 1})
             continue
-        st_dir = _queue_dirs(root, jobs)[0]
+        st_dir = (joint_dirs(root, jobs, item["joint_fences"]) if "joint_fences" in item else _queue_dirs(root, jobs))[0]
         cur, done, failed = _read_state(st_dir)
         claims, verify = _read_claims(st_dir)
         par = _P.list_par(txt)

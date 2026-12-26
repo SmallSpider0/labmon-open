@@ -2287,7 +2287,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return []
         out = []
         for f, reg, rsig, mtime, _changed in _Q.regs(d, cache=self.shared_cache, with_meta=True):
-            if isinstance(reg, Exception) or not isinstance(reg, dict) or not (reg.get("root") and reg.get("jobs") and reg.get("project")) or not keep(reg):
+            if isinstance(reg, Exception) or not isinstance(reg, dict) or "joint" in reg or not (reg.get("root") and reg.get("jobs") and reg.get("project")) or not keep(reg):
                 continue
             try:
                 out.append(dict(_Q.load_queue(reg), file=f, _mtime=mtime, _rsig=rsig, _reg=reg, shared=pid, pool=pid))

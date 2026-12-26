@@ -114,8 +114,41 @@ def shared_key(phid):
     return "%s/%s" % (phid, SHARED_SUB)
 
 
+JOINT_CAP = "joint1"
+JOINT_KEY = shared_key(DOMAIN) + "/joint-v1"
+
+
+def joint_capable(caps):
+    return isinstance(caps, (list, tuple, set, frozenset)) and JOINT_CAP in caps
+
+
+def joint_dir(home):
+    return os.path.join(home, "hosts", JOINT_KEY)
+
+
+def joint_pools(pools):
+    """只接收已展开的池名。空集和单池只允许作为撤权后的计算结果。"""
+    if not isinstance(pools, list) or any(not isinstance(p, str) or not POOL_ID_RE.fullmatch(p)
+                                          or p == DOMAIN for p in pools):
+        raise ValueError("联合范围必须是合法的算力池列表")
+    ids = sorted(set(pools))
+    if len(ids) < 2:
+        raise ValueError("联合登记至少需要两个不同的算力池")
+    return ids
+
+
+def joint_meta(raw):
+    """联合登记的不可变上界与登记代次。未知版本绝不按普通域解释。"""
+    if (not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 1
+            or not isinstance(raw.get("id"), str) or not re.fullmatch("[0-9a-f]{32}", raw["id"])):
+        raise ValueError("联合登记版本或代次无效")
+    return {"version": 1, "id": raw["id"], "pools": joint_pools(raw.get("pools"))}
+
+
 def shared_host_of(key):
     """登记目录表的键是共享登记目录（shared_key 的写法）时返回入口（池伪主机 id 或 DOMAIN），否则 None（#581、#671 B4）。"""
+    if key == JOINT_KEY:
+        return DOMAIN
     if not isinstance(key, str) or not key.endswith("/" + SHARED_SUB):
         return None
     base = key[:-len(SHARED_SUB) - 1]
@@ -555,13 +588,32 @@ def pool_backlog(ln, run=False):
     return bool(ln.get("shared")) and not run
 
 
-def consumes(st, pid, project=None, whole=False):
+def joint_authorized(auth, grant, reg, host, pool, holder, now):
+    """认领方在强制登记锁内用盘上登记和授权复核下发项。holder 必须来自仍有效的主租约。"""
+    try:
+        rid = joint_meta(reg["joint"])["id"]
+        entry = auth["grants"][rid]
+        return bool(holder and auth["holder"] == holder == grant["holder"] and now < auth["until"]
+                    and type(auth["generation"]) is int and auth["generation"] > 0 and type(grant["generation"]) is int
+                    and auth["generation"] == grant["generation"] and grant["joint"] == rid
+                    and entry["reg"] == {k: v for k, v in reg.items() if k != "_slug"}
+                    and entry["hosts"][host] == pool == grant["pool"]
+                    and pool in reg["joint"]["pools"] and grant["project"] == reg["project"]
+                    and grant["path"] == list_key(reg["root"], reg["jobs"]))
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def consumes(st, pid, project=None, whole=False, *, joint=None):
     """一台 worker 的状态 st 里报的是不是在按共享协议领、收尾算力池 pid 的共享清单（#581、#671，唯一判定）：状态 shared_pools 列着它。
     池内成员与借来认领这个池的主机都算；worker 的积压推演机候选、add 到共享清单入口的核对、看板池卡与共享车道都按它认。
     给了 project 时另问这台会不会读这个项目在这个池里的共享登记（Worker.shared_regs 的口径）：状态 shared_scope {池: 项目名单或 None 不限}
     是认领来源（shared_sources）与这台允许的项目（allowed_projects）的交集；来源已撤、只剩手上的认领行在收尾的池不在里面。
     借来的主机只领借用项目的，领着同一个池的别的项目不算（迁共享、add 到池、共享车道有没有人管、孤儿认领代收都按清单的项目问）。
     whole=True 时问这台是不是读这个池全部项目的共享登记（shared_scope 里这个池不限项目）：积压推演机要推池里每一条清单，按它选候选（forecast.pool_cands）。"""
+    if joint is not None:
+        return bool(not whole and pid == DOMAIN and project and joint_capable(st.get("caps"))
+                    and (st.get("joint_scope") or {}).get(joint["id"]) == project)
     if pid not in (st.get("shared_pools") or ()):
         return st.get("shared_pool") == pid      # 兼容：2026-12-04 以前的 worker 只报一个 shared_pool（池内成员领整池）；全部 worker 按新代码重拉起后不再产生，2026-12-18 可删
     sc = st.get("shared_scope")

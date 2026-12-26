@@ -44,6 +44,7 @@ from . import fleetops as FO
 from . import fleetview as FV
 from . import hostcheck as HC
 from . import lan as L
+from . import joint as JT
 from . import lease as LS
 from . import link as LK
 from . import pool as PO
@@ -71,7 +72,7 @@ from .store import USAGE_KEEP_S
 from .service import log
 from .worker_history import load_board_hist_resets, resource_history
 from .worker.pure import _rel_t1
-from .worker.pure import CRASH_PREFIX, DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, consumes, crash_views, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, same_list, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
+from .worker.pure import JOINT_KEY, joint_meta, CRASH_PREFIX, DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, consumes, crash_views, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, same_list, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
 from .workerctl import run_out, ssh
 
 if TYPE_CHECKING:
@@ -296,7 +297,9 @@ def _reg_cmd(h: dict) -> str:
             f"for f in \"$hd\"/queues/*.json; do [ -f \"$f\" ] || continue; "
             f"echo \"{REG} $id ${{f##*/}} $(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\" 2>/dev/null)\"; cat \"$f\"; echo; done; "
             f"[ -n \"$sh\" ] || continue; for f in \"$hd\"/{SHARED_SUB}/*.json; do [ -f \"$f\" ] || continue; "
-            f"echo \"{REG} $id/{SHARED_SUB} ${{f##*/}} $(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\" 2>/dev/null)\"; cat \"$f\"; echo; done; done; ")
+            f"echo \"{REG} $id/{SHARED_SUB} ${{f##*/}} $(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\" 2>/dev/null)\"; cat \"$f\"; echo; done; done; "
+            f"for f in {home}/hosts/{JOINT_KEY}/*.json; do [ -f \"$f\" ] || continue; "
+            f"echo \"{REG} {JOINT_KEY} ${{f##*/}}\"; cat \"$f\"; echo; done; ")
 
 
 REG_KEYS = ("root", "jobs", "project", "stop", "gpus")     # 登记的全局视图里一条登记带的字段（状态里的 queues 与登记文件共有的）
@@ -310,6 +313,7 @@ def _parse_regs(text: str, *, strict: bool = False) -> dict:
         head, _, body = chunk.partition("\n")
         hid, _, f = head.strip().partition(" ")
         f, _, mt = f.partition(" ")
+        joint = hid == JOINT_KEY
         sh = shared_host_of(hid)                  # 共享队列登记（#581、#671 B4）：归到池伪主机或域下，每条带 shared: <来源 id>
         if sh:
             hid = sh
@@ -320,6 +324,12 @@ def _parse_regs(text: str, *, strict: bool = False) -> dict:
             continue
         try:
             reg = json.loads(body)
+            if isinstance(reg, dict) and (joint or "joint" in reg):
+                if not joint:
+                    raise ValueError("联合登记位置错误")
+                reg["joint"] = joint_meta(reg.get("joint"))
+                if f != reg["joint"]["id"] + ".json":
+                    raise ValueError("联合登记代次不一致")
         except ValueError:
             if strict:
                 raise
@@ -330,6 +340,7 @@ def _parse_regs(text: str, *, strict: bool = False) -> dict:
             reg_at = reg.get("added_t")
             added_t = int(reg_at) if isinstance(reg_at, (int, float)) and not isinstance(reg_at, bool) else (int(mt) if mt.isdigit() else None)
             regs.append({**{k: reg.get(k) for k in REG_KEYS}, **({"shared": source_of(sh)} if sh else {}),
+                         **({"joint": reg["joint"]} if joint else {}),
                          "added": reg.get("added"), "added_t": added_t,
                          "key": f[:-5] if f.endswith(".json") else f})
     return out
@@ -1007,11 +1018,12 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
                 admin_projs = _projects_for_accounts(admins)
     pw_by_pool = {pid: F.pool_person_weights(p.get("member_weights"), fcfg, members=p, users_map=accounts)
                   for pid, p in (pool_map or {}).items() if p.get("member_weights")}
-    caps = {str(e.get("id")): (e.get("status") or {}).get("caps") or () for e in (snap or {}).get("hosts") or []}
+    caps = JT.worker_caps(snap or {})
     windows = {e.get("id"): (e.get("renew") or {}).get("forecast_window") for e in (snap or {}).get("hosts") or []}
     regs = (snap or {}).get("regs") or []
     borrow_st: list = []                  # 借用的要还状态（borrow.json）与项目可用范围：有借来的主机时才读，一轮一次
     scopes: dict = {}
+    joint = JT.projections()
 
     def returning(hid: str) -> bool:
         if not borrow_st:
@@ -1070,7 +1082,12 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             sh["standalone"] = True
         is_borrow = PJ._is_direct_borrow(h)
         claim = PO.claim_sources(h, pool_map or {}, regs, caps=caps.get(str(h["id"])) or (),
-                                 returning=is_borrow and returning(str(h["id"])), scope=scope)
+                                 returning=is_borrow and returning(str(h["id"])), scope=scope, joint=joint)
+        sh.pop("joint", None)
+        grants = [g for g in claim if "joint" in g and (allowed is None or g["project"] in allowed)]
+        if grants:
+            sh["joint"] = grants
+        claim = [c for c in claim if "joint" not in c]
         if claim:                         # 不领的不写：worker 没有 claim 又没有 pool 就不领（core.shared_sources）
             sh["claim"] = claim
             if not standalone and not is_member and not hp and is_borrow:
@@ -1649,6 +1666,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             e["shared_board"] = board
         hosts.append(e)
     hosts = PV.hosts(hosts)
+    JT.refresh({"hosts": hosts}, use_ssh=use_ssh)
     eph_regs: list[dict] = []
     eph_hosts, eph_ended = EP.overview_hosts(projects, prog, colors, t, put_fn=put, out_regs=eph_regs)     # 在线的是主机；刚结束的只留记录（#677/#739）
     per_host: dict[str, list[str]] = {}

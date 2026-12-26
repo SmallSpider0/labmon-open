@@ -341,7 +341,7 @@ def notify_langs(names: Iterable[str]) -> dict[str, str]:
 
 
 def account_uid(name: str) -> str:
-    """仅在管理员确认目录时为旧账号补代次。调用方持有 HOSTS_LOCK，直到绑定写回。"""
+    """确认成员目录或联合登记身份时为旧账号补代次。调用方持有 HOSTS_LOCK，直到绑定写回。"""
     users = _read()["users"]
     key = _key(users, name)
     if not key:
@@ -349,7 +349,8 @@ def account_uid(name: str) -> str:
     if uid := users[key].get("uid"):
         return uid
     with _edit() as data:
-        return data["users"][key].setdefault("uid", secrets.token_hex(16))
+        data["users"][key]["uid"] = uid = secrets.token_hex(16)
+        return uid
 
 
 # 常见 Gmail 域名拼写错误集合（仅拦截新写入/修改保存，不阻断合法 gmail.com 或学校/企业 Workspace 域名）
@@ -5470,6 +5471,13 @@ def pool_members(cfg: dict, users_map: dict) -> list[str]:
     return [name.lower() for name in users_map if _pool_member_account(name, cfg, users_map)]
 
 
+def _view_reg_queues(rows: list[dict] | None, projects: set[str] | None) -> list[dict] | None:
+    """联合登记仅用于内部授权，当前页面没有对应的操作和权限投影。"""
+    if rows is None:
+        return None
+    return [q for q in rows if "joint" not in q and (projects is None or q.get("project") in projects)]
+
+
 def _admin_proj_meta(snap: dict, pids: set[str]) -> dict[str, dict]:
     """仅管理员可获取项目元数据，普通用户只在可见资源行上获取 person。"""
     people = _ProjectPeople(snap)
@@ -5560,10 +5568,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
         out["regs"] = [
             {
                 **x,
-                "queues": None if x.get("queues") is None else (
-                    list(x["queues"]) if str(x.get("host")) in detail_hosts
-                    else [q for q in x["queues"] if q.get("project") in adm_projs]
-                ),
+                "queues": _view_reg_queues(x.get("queues"), None if str(x.get("host")) in detail_hosts else adm_projs),
             }
             for x in snap["regs"]
             if isinstance(x, dict) and str(x.get("host")) not in hidden
@@ -5827,7 +5832,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
     out["ephemeral_ended"] = _ended_view(snap, acc.projects, my_colab_pools=my_colab_pools)
     out["colors"] = {k: v for k, v in (snap.get("colors") or {}).items() if k in acc.projects}
-    out["regs"] = [{**x, "queues": None if x.get("queues") is None else [q for q in x["queues"] if q.get("project") in acc.projects]}
+    out["regs"] = [{**x, "queues": _view_reg_queues(x.get("queues"), acc.projects)}
                    for x in snap.get("regs") or [] if x.get("host") not in hidden
                    and _target_visible(x.get("host"), my_pool_ids, my_colab_pools)
                    and (x.get("host") in acc.hosts or any(q.get("project") in acc.projects for q in x.get("queues") or []))]

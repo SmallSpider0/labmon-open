@@ -471,8 +471,14 @@ def unready(h, pid, project):
 def _change_registration(a, p, root):
     # 核对项目、查状态目录、登记与搬走，整段经同一把登记锁。
     shared = _P.is_shared_host(a.host)       # 登记到共享清单入口（算力池或域 domain，#671 B4）：写进 hosts/<入口>/shared，几台逐行认领
-    with _Q.reg_lock(required=bool(a.expect_project) or shared, timeout=15.0):
+    required = bool(a.expect_project) or shared or os.path.isdir(_P.joint_dir(_C.HOME))
+    with _Q.reg_lock(required=required, timeout=15.0):
         dirs = _Q.reg_dirs()
+        # 旧看板同样调用共享盘上的登记程序，不能把联合登记当成可搬走的普通清单。
+        joint = dirs.get(_P.JOINT_KEY)
+        if joint and _Q.matching_regs(joint, root, a.args[1], by_file=True, aliases=True):
+            print("该清单已有联合登记，不能通过普通入口改动", file=sys.stderr)
+            return 2
         # 共享清单入口的只认它的共享登记目录（#581），别的主机认自己的登记目录；rm、重登记就地改
         own = ([dirs[_P.shared_key(a.host)]] if _P.shared_key(a.host) in dirs else []) if shared else [p.queues]
         old_regs = [x for d in own for x in _Q.matching_regs(d, root, a.args[1], by_file=a.cmd == "rm")]
