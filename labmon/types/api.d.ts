@@ -89,6 +89,34 @@ export interface JointRegistration {
   pools: "auto" | string | readonly string[];
   par?: number;
 }
+export type ExpandStatus = "ready" | "running" | "blocked" | "skipped" | "draining" | "pending" | "expanded" | "cancelled";
+export interface ExpandIdentity {
+  project: string;
+  pool: string;
+  root: string;
+  jobs: string;
+  target_pools: readonly string[];
+  revision: string | null;
+}
+export interface ExpandPreviewItem extends ExpandIdentity {
+  auto_expand: boolean;
+  status: ExpandStatus;
+  reason: string;
+}
+export interface ExpandPreviewResp {
+  limit: number;
+  items: readonly ExpandPreviewItem[];
+}
+export interface ExpandApplyResp {
+  items: readonly ExpandPreviewItem[];
+}
+export interface PoolRegQueue {
+  project?: string;
+  root?: string;
+  jobs?: string;
+  auto_expand?: boolean;
+  pool_locked?: boolean;
+}
 export interface JointQueue extends JointList {
   host: "domain";
   project: string;

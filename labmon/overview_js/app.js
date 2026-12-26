@@ -690,6 +690,7 @@ function canOpenDrawer(r) {
   if (k === "announce") return canAnnounceManage();
   if (k === "shared") return !!ME?.admin && canOps();
   if (k === "pool") return LIVE && !!ME?.admin;
+  if (k === "poolexpand") return typeof canPoolExpand === "function" ? canPoolExpand() : false;
   if (k === "srv") return !LIVE || ME?.admin ? !!(D.fleet && !D.fleet.error) : !!(D.fleet && !D.fleet.error && srvById(r.drw.id));
   if (k === "disk") return !!(D.disk?.df || D.disk?.domains?.length) && (!LIVE || !!ME?.admin || (r.drw.id === ME?.fleet_person || r.drw.id === ME?.name || r.drw.id === "公共" || !!diskOf(r.drw.id)));
   if (k === "person") return (!LIVE || ME?.admin) && (!!(D.fleet && !D.fleet.error) || !!ME?.scopes.includes("admin"));
@@ -711,6 +712,7 @@ function leaveDrawer(nextDrw, nextKey, {closing = false} = {}) {
     if (k.startsWith("grab:") && typeof grabLeave === "function") grabLeave();
     if ((k.startsWith("ext:") || (typeof EXT !== "undefined" && EXT)) && typeof extLeave === "function") extLeave();
     if ((k.startsWith("pool:") || (typeof PM !== "undefined" && PM)) && typeof poolLeave === "function") poolLeave();
+    if ((k === "poolexpand:" || (typeof PEX !== "undefined" && PEX)) && typeof poolExpandLeave === "function") poolExpandLeave();
     if ((k.startsWith("colabedit:") || (typeof CED !== "undefined" && CED)) && typeof colabEditLeave === "function") colabEditLeave();
     if ((k.startsWith("colabgrab:") || (typeof CGRAB !== "undefined" && CGRAB)) && typeof colabGrabLeave === "function") colabGrabLeave();
     if ((k.startsWith("logtail:") || (typeof WLT !== "undefined" && WLT)) && typeof logTailLeave === "function") logTailLeave();
@@ -729,6 +731,7 @@ function leaveDrawer(nextDrw, nextKey, {closing = false} = {}) {
   if (!keepDraft && k.startsWith("grab:") && nk !== "grab" && typeof grabLeave === "function") grabLeave();
   if (!keepDraft && typeof EXT !== "undefined" && EXT && (nk !== (EXT.team ? "shared" : "ext") || nid !== (EXT.origNew ? "" : EXT.id)) && typeof extLeave === "function") extLeave();
   if (!keepDraft && ((k.startsWith("pool:") && (nk !== "pool" || k !== nextKey)) || (typeof PM !== "undefined" && PM && nk !== "pool")) && typeof poolLeave === "function") poolLeave();
+  if (!keepDraft && ((k === "poolexpand:" && nk !== "poolexpand") || (typeof PEX !== "undefined" && PEX && nk !== "poolexpand")) && typeof poolExpandLeave === "function") poolExpandLeave();
   if (!keepDraft && ((k.startsWith("colabedit:") && (nk !== "colabedit" || k !== nextKey)) || (typeof CED !== "undefined" && CED && nk !== "colabedit")) && typeof colabEditLeave === "function") colabEditLeave();
   if (!keepDraft && ((k.startsWith("colabgrab:") && (nk !== "colabgrab" || k !== nextKey)) || (typeof CGRAB !== "undefined" && CGRAB && nk !== "colabgrab")) && typeof colabGrabLeave === "function") colabGrabLeave();
   if (!keepDraft && ((k.startsWith("logtail:") && (nk !== "logtail" || k !== nextKey)) || (typeof WLT !== "undefined" && WLT && nk !== "logtail")) && typeof logTailLeave === "function") logTailLeave();
@@ -765,7 +768,7 @@ function drawer(r) {
     delete el.dataset.dk;
     el.classList.remove("on"); el.setAttribute("aria-hidden", "true"); document.documentElement.classList.remove("drw-on");
     setTimeout(() => { if (!DKEY) { pane.innerHTML = ""; if (typeof helpPruneShadows === "function") helpPruneShadows(); } }, 320);
-    const i = k.indexOf(":"), dk = k.slice(0, i), dhMap = {homecust: DH.homeCustom, colabedit: DH.colabEdit, colabgrab: DH.colabGrab, colabcu: DH.colabCu, colabdrive: DH.colabDrive, colabevents: DH.colabEvents, logtail: DH.logtail};
+    const i = k.indexOf(":"), dk = k.slice(0, i), dhMap = {homecust: DH.homeCustom, colabedit: DH.colabEdit, colabgrab: DH.colabGrab, colabcu: DH.colabCu, colabdrive: DH.colabDrive, colabevents: DH.colabEvents, logtail: DH.logtail, poolexpand: DH.poolExpand};
     const rawId = k.slice(i + 1);
     const id = dk === "colabedit" && prevSec && rawId.endsWith(":" + prevSec) ? rawId.slice(0, -(prevSec.length + 1)) : rawId;
     const h = dk === "colabedit" && prevSec ? DH.colabEdit(id, prevSec) : (dhMap[dk] ? dhMap[dk](id) : (DH[dk] ? DH[dk](id) : "#/"));
@@ -775,7 +778,7 @@ function drawer(r) {
   const key = d.k === "colabedit" && d.section ? `${d.k}:${d.id}:${d.section}` : d.k === "disk" ? `disk:${d.domain || ""}:${d.id}:${d.nodeId || ""}` : `${d.k}:${d.id}`;
   leaveDrawer(d, key);
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "merge" ? mergeDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "recover" ? recoverDrawer(d.id) : d.k === "grab" ? grabDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
-    : d.k === "arch" ? archDrawer() : d.k === "otherproj" ? otherProjsDrawer() : d.k === "announce" ? announceDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colaboauth" ? colabDriveOauthDrawer() : d.k === "colabedit" ? colabEditDrawer(d.id, d.section) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "colabcu" ? colabCuDrawer(d.id) : d.k === "colabdrive" ? colabDriveDrawer(d.id) : d.k === "colabevents" ? colabEventsDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "shared" ? sharedDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "disk" ? diskDrawer(d) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
+    : d.k === "arch" ? archDrawer() : d.k === "otherproj" ? otherProjsDrawer() : d.k === "announce" ? announceDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colaboauth" ? colabDriveOauthDrawer() : d.k === "colabedit" ? colabEditDrawer(d.id, d.section) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "colabcu" ? colabCuDrawer(d.id) : d.k === "colabdrive" ? colabDriveDrawer(d.id) : d.k === "colabevents" ? colabEventsDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "shared" ? sharedDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "poolexpand" ? poolExpandDrawer() : d.k === "pool" ? poolDrawer(d.id) : d.k === "disk" ? diskDrawer(d) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   el.dataset.dk = d.k;
   const section = d.section || "";
   const previous = pane.dataset.section;
@@ -866,6 +869,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("extf" in d) return extInput(t, "change");
   if ("annf" in d) return announceInput(t, "change");
   if ("plf" in d) return poolInput(t, "change");
+  if ("pexf" in d) return poolExpandInput(t);
   if ("cedf" in d) return colabEditInput(t);
   if ("cedw" in d) return colabEditWeightInput(t, true);
   if ("cgrabf" in d) return colabGrabInput(t);
@@ -1631,6 +1635,8 @@ document.addEventListener("click", e => {
   }   // 共有池与 Colab 池等待表按需分页加载更多（#1253/#1646）
   const plb = e.target.closest?.("[data-pl]");
   if (plb) { if (!plb.disabled) poolAct(plb.dataset.pl, plb.dataset); return; }
+  const pexb = e.target.closest?.("[data-pex]");
+  if (pexb) { if (!pexb.disabled) poolExpandAct(pexb.dataset.pex, pexb.dataset); return; }
   const pmwb = e.target.closest?.("[data-pmw]");
   if (pmwb) { if (!pmwb.disabled) poolMemWAct(pmwb.dataset.pmw, pmwb.dataset); return; }
   const dm = e.target.closest?.("[data-dem]");

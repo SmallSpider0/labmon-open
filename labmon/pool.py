@@ -298,7 +298,7 @@ def config_change(old: str, new: str) -> Iterator[None]:
     affected = {p for p in prev if any(prev[p].get(k) != curr.get(p, {}).get(k) for k in keys)}
     hs = {h["id"]: h for h in after.get("hosts", [])}
     changed = {h["id"] for h in before.get("hosts", []) if h != hs.get(h["id"])}
-    affected.update(p for p, cfg in prev.items() if changed.intersection(cfg["hosts"]))
+    affected.update(p for p, cfg in prev.items() if isinstance(cfg, dict) and changed.intersection(cfg.get("hosts", ())))
     with joint.change(pools=affected, deleted=prev.keys() - curr.keys()):
         yield
         from . import expand

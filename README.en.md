@@ -64,7 +64,7 @@ Verify `lab-experiments` appears in your new session's skill list (Codex can inv
 
 ## Usage
 
-Hosts live in `~/.config/labmon/hosts.toml` ([example](examples/hosts.toml); override via `LABMON_HOSTS`). For multi-pool sharing on one drive, use `labmon queue new domain <list> --project P --pools auto|A,B` ([docs](docs/worker.md#同盘联合清单)).
+Hosts live in `~/.config/labmon/hosts.toml` ([example](examples/hosts.toml); override via `LABMON_HOSTS`). For multi-pool sharing on one drive, use `labmon queue new pool <list> --project P` (or `domain --pools A,B` across drives; [docs](docs/worker.md#同盘联合清单)).
 Use one project per topic with `monitor.toml` ([example](examples/monitor.toml)); lanes register via `labmon worker add --project <id>` (or `queue new`), and `[[hosts]] id = "…"` overrides merge with `hosts.toml`.
 
 ```bash
@@ -86,8 +86,9 @@ labmon wait    -c monitor.toml --take   # Only one wait session per project (con
 
 labmon worker start srv-a               # Deploy and start worker (self-service for private standalone hosts; admin for cluster hosts)
 labmon worker add srv-a ROOT JOBS --project <id>   # Register a queue; edit via labmon queue afterwards
-labmon worker add pool[:<pool-id>] ROOT JOBS --project <id>  # Submit to a GPU Pool (pool for single-pool setups; docs/fleet.md)
+labmon worker add pool[:<pool-id>] ROOT JOBS --project <id>  # Submit to a GPU Pool (bare pool auto-joins same-drive pools; docs/fleet.md)
 labmon worker status srv-a | fit srv-a job1… | fit srv-a ROOT JOBS --list --project P | limit srv-a heavy=2 | rm srv-a ROOT JOBS | stop srv-a
+labmon pool expand --preview              # LAN admin preview for expanding legacy single-pool lists (docs/api.md)
 labmon pool pause pool:lab --minutes 30 --allow proj-a --reason "Free 4 GPUs"  # LAN admin (omit --allow to block all; accepts host ID)
 labmon pool resume pool:lab                    # Resume target early without interrupting running jobs
 labmon pause <project> [--until 11-10] [--now] [--host srv-a] | resume | focus <project> --until … | unfocus | drain srv-a | undrain srv-a

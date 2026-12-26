@@ -339,7 +339,7 @@ def _expand_check(req, q, old):
         if not cur:
             return {"refused": "changed"}
         if "paused" not in entries:
-            with open(paused, "x") as f:
+            with open(paused, "x", encoding="utf-8") as f:
                 f.write(req["pause"])
         return {"draining": True}
     if cur:

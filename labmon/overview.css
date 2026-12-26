@@ -4086,6 +4086,41 @@ body.mini .sfoot .account-acts { flex-direction: column; gap: 2px; }
 @media (max-width: 640px) {
   .vscope-seg { max-width: 100%; overflow-x: auto; }
 }
+/* 存量单池扩池抽屉 */
+.pex-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.pex-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.pex-seg { flex-wrap: wrap; max-width: 100%; }
+.pex-sel-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
+.pex-err, .pex-prog { margin-top: 0; }
+.pex-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.pex-row { display: flex; align-items: flex-start; gap: 8px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); min-width: 0; }
+.pex-row.is-sel { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: color-mix(in srgb, var(--accent) 6%, var(--card)); }
+.pex-ck { margin: 3px 0 0; flex: none; }
+.pex-ck-sp { display: inline-block; width: 15px; flex: none; }
+.pex-main { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.pex-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 7px; min-width: 0; }
+.pex-hd b { overflow-wrap: anywhere; }
+.pex-path, .pex-reason { overflow-wrap: anywhere; word-break: break-word; line-height: 1.45; }
+.pex-path code { font-size: 11.5px; overflow-wrap: anywhere; }
+.pex-ops { flex: none; display: flex; align-items: center; margin-left: auto; }
+.pex-report { padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.pex-rep-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
+.pex-rep-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.pex-rep-fold { margin-top: 0; }
+.pex-rep-list { margin: 6px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.pex-rep-row { padding-top: 6px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.pex-rep-top { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 7px; min-width: 0; }
+.pex-drain-opt { display: flex; align-items: flex-start; gap: 7px; margin-bottom: 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); font-size: 12.5px; line-height: 1.45; cursor: pointer; }
+.pex-drain-opt.is-on { border-color: color-mix(in srgb, var(--warn) 50%, var(--line)); background: color-mix(in srgb, var(--warn) 10%, var(--card)); }
+.pex-drain-opt input { margin: 3px 0 0; flex: none; }
+.pex-drain-hint { margin: -3px 0 8px; color: var(--warn); line-height: 1.45; }
+.pex-foot { flex-wrap: wrap; gap: 6px 8px; }
+@media (max-width: 640px) {
+  .pex-seg button { padding: 4px 8px; font-size: 12px; }
+  .pex-row { flex-wrap: wrap; }
+  .pex-ops { width: 100%; justify-content: flex-end; margin-left: 0; margin-top: 4px; }
+  .pex-foot .btn { flex: 1 1 auto; justify-content: center; }
+}
 /* 同盘多池联合清单（排队分段筛选、撤权提示、新建表单） */
 .joint-badge, .joint-lane-badge { max-width: 100%; overflow-wrap: anywhere; }
 .joint-hint { margin: 6px 0; padding: 6px 10px; border-radius: 7px; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line)); background: color-mix(in srgb, var(--warn) 10%, var(--card)); color: var(--fg); }
