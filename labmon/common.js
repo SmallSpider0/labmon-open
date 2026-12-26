@@ -6216,7 +6216,8 @@ function dismissPushRecommend(scene, ttlMs = 0) {
  * 全站唯一「未配手机推送」场景化引导轻提示条（#1213、#1479）：
  * - 已配置手机推送、未登录（或离线 file://）、或当前 scene 处于暂隐期内时静默返回空串；
  * - 未配置时渲染视觉克制的轻提示条，含场景说明、「去配手机推送 →」（默认直达 #/me/push）与收起按钮（可选 ttlMs 限时暂隐、target="_top" 跨 iframe 跳顶层）。
- * @param {{scene: string, reason: string, title?: string, href?: string, target?: string, ctaLabel?: string, dismissLabel?: string, ttlMs?: number, cls?: string, me?: any}} opts
+ * - 传入 dismissible: false 时为常驻页内引导：不读取暂隐状态、不渲染收起按钮。
+ * @param {{scene: string, reason: string, title?: string, href?: string, target?: string, ctaLabel?: string, dismissLabel?: string, dismissible?: boolean, ttlMs?: number, cls?: string, me?: any}} opts
  * @returns {string}
  */
 function pushRecommendBanner(opts) {
@@ -6225,21 +6226,23 @@ function pushRecommendBanner(opts) {
   const reason = String(opts.reason || "").trim();
   if (!scene || !reason) return "";
   if (isPushConfigured(opts.me) !== false) return "";
-  const ttlMs = Number(opts.ttlMs) > 0 ? Math.floor(Number(opts.ttlMs)) : 0;
-  if (pushRecommendDismissed(scene, ttlMs)) return "";
+  const dismissible = opts.dismissible !== false;
+  const ttlMs = dismissible && Number(opts.ttlMs) > 0 ? Math.floor(Number(opts.ttlMs)) : 0;
+  if (dismissible && pushRecommendDismissed(scene, ttlMs)) return "";
   const title = opts.title === undefined ? t("common.push_rec_title") : String(opts.title || "").trim();
   const rawHref = String(opts.href || "#/me/push").trim();
   const href = /^(?:#\/|\/(?!\/)|\.{1,2}\/|https?:\/\/)/i.test(rawHref) ? rawHref : "#/me/push";
   const targetAttr = opts.target === "_top" ? ' target="_top"' : "";
   const ctaLabel = String(opts.ctaLabel || t("common.push_rec_cta")).trim() || t("common.push_rec_cta");
-  const dismissLabel = String(opts.dismissLabel || t("common.push_rec_dismiss")).trim() || t("common.push_rec_dismiss");
-  const ttlAttr = ttlMs > 0 ? ` data-push-rec-ttl="${ttlMs}"` : "";
   const extraCls = opts.cls ? " " + esc(opts.cls) : "";
+  const dismissBtn = dismissible
+    ? `<button type="button" class="btn mini-btn" data-push-rec-dismiss="${esc(scene)}"${ttlMs > 0 ? ` data-push-rec-ttl="${ttlMs}"` : ""}>${esc(String(opts.dismissLabel || t("common.push_rec_dismiss")).trim() || t("common.push_rec_dismiss"))}</button>`
+    : "";
   return `<div class="push-rec-bar${extraCls}" role="status" data-push-rec="${esc(scene)}">`
     + `<div class="push-rec-body">${title ? `<span class="push-rec-title">${esc(title)}</span>` : ""}<span class="push-rec-reason">${esc(reason)}</span></div>`
     + `<div class="push-rec-acts">`
     + `<a class="btn pri mini-btn" href="${esc(href)}"${targetAttr} data-push-rec-go="${esc(scene)}">${esc(ctaLabel)}</a>`
-    + `<button type="button" class="btn mini-btn" data-push-rec-dismiss="${esc(scene)}"${ttlAttr}>${esc(dismissLabel)}</button>`
+    + dismissBtn
     + `</div></div>`;
 }
 

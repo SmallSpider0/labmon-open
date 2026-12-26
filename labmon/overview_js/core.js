@@ -1013,6 +1013,8 @@ function reportsSummary() {
   const total = Math.max(pending, Number(s?.total) || 0);
   return {pending, total};
 }
+// 当前登录账号是否尚未配置通知推送（侧栏/移动端红点、页签红点、页内引导条与 #/me/push 自动展开表单唯一口径）
+const isPushMissing = () => !!(LIVE && ME && ME.account && isPushConfigured((typeof ACC !== "undefined" && ACC.me) || ME) === false);
 function navModel(r) {
   const selfView = !!(LIVE && ME && !ME.admin);
   const ka = homeKpiAlertData(selfView);
@@ -1090,7 +1092,7 @@ function navModel(r) {
       full: t("common.core_nav_log_full"), sub: t("common.core_nav_log_sub")});
   }
   if (manageItems.length) secs.push({id: "manage", name: t("common.nav_manage"), ct: "", sep: true, items: manageItems});
-  const pushMissing = !!(LIVE && ME && ME.account && isPushConfigured((typeof ACC !== "undefined" && ACC.me) || ME) === false);
+  const pushMissing = isPushMissing();
   const pushTip = pushMissing ? t("common.nav_push_unset") : "";
   const meRoleLbl = LIVE && ME ? roleDisplayName(ME.role, ME.role_name) : "";
   const meEntryLbl = LIVE && ME ? entryDisplayName(ME.entry, ME.entry_name) : "";
@@ -1671,7 +1673,7 @@ function accLeave(r) {
     ACC.googleEmailUser = null;
     ACC.tokOpen = false;
   }
-  if (r.kind === "me" && r.tab === "push" && LIVE && ME?.account && !POP && isPushConfigured(ACC.me || ME) === false) {
+  if (r.kind === "me" && r.tab === "push" && !POP && isPushMissing()) {
     const P = (ACC.me || ME).push || {};
     popToggle("acc-push", ME.name, {kind: P.kind || "bark", drafts: {bark: {key: "", secret: "", clear: false}, ntfy: {key: "", secret: "", clear: false}}});
   }
@@ -1917,8 +1919,14 @@ function aiOnboardPrompt(base, entry, opts = {}) {
 const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at || c.subscription || (c.drive && (c.drive.total_gb != null || c.drive.used_gb != null || c.drive.trash_gb != null || c.drive.free_gb != null))));
 const meTabsList = () => [["overview", t("member.acct_tab_overview")], ["push", t("member.acct_tab_push")], ["security", t("member.acct_tab_security")]];
 function meTabs(tab) {
-  return `<nav class="ftabs" aria-label="${esc(t("member.acct_tabs_aria"))}">${meTabsList().map(([k, label]) =>
-    `<a class="ftab${tab === k ? " on" : ""}" href="#/me${k === "overview" ? "" : "/" + k}"${tab === k ? ' aria-current="page"' : ""}>${esc(label)}</a>`).join("")}</nav>`;
+  const pushMissing = isPushMissing();
+  const pushTip = pushMissing ? t("common.nav_push_unset") : "";
+  return `<nav class="ftabs" aria-label="${esc(t("member.acct_tabs_aria"))}">${meTabsList().map(([k, label]) => {
+    const dot = k === "push" && pushMissing
+      ? `<span class="tab-dot" role="img" aria-label="${esc(pushTip)}" title="${esc(pushTip)}"></span>`
+      : "";
+    return `<a class="ftab${tab === k ? " on" : ""}" href="#/me${k === "overview" ? "" : "/" + k}"${tab === k ? ' aria-current="page"' : ""}>${esc(label)}${dot}</a>`;
+  }).join("")}</nav>`;
 }
 
 /* ---------- 首屏共用轻量原语（原自 overview_js/fleetgrab.js） ---------- */
