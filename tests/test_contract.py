@@ -219,7 +219,8 @@ class ContractTest(LargeTest):
         self.assertEqual((pr["name"], pr["run"]), (run["name"], True))
         self.assertEqual((pw["name"], pw["after"]), (wait["name"], [[run["project"], run["name"]]]))
         self.assertAlmostEqual(pw["t0"], w["start"], delta=1)                                             # 等待表的预计开始取自推演
-        self.assertEqual(set(st["share"]), {"wait_cap_min", "half_life_h", "weight", "use", "cuse", "contended", "wait", "run"})
+        self.assertEqual(set(st["share"]), {"pool", "wait_cap_min", "half_life_h", "weight", "use", "cuse", "contended", "wait", "run"})
+        self.assertIsNone(st["share"]["pool"])
         self.assertEqual(st["share"]["run"][0][0], run["project"])
         self.assertIsInstance(st["share"]["run"][0][4], list)
         self.assertIsInstance(st["share"]["contended"], bool)
