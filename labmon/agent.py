@@ -2778,15 +2778,15 @@ def provider_record_heartbeat(
                 "remote_pid": int(item["remote_pid"]) if isinstance(item.get("remote_pid"), int) and not isinstance(item.get("remote_pid"), bool) and item["remote_pid"] > 1 else None,
             })
     from .colab_pool.model import _sessions_snapshot_trustworthy, unnamed_session_count, _provider_row, _norm_colab_grab
-    count = unnamed_session_count(sessions) if sessions_ok else 0
+    count = 0
     grab = None
-    if count:
+    if sessions_ok and sessions:
         from . import store
         with store.colab_read_conn() as conn:
             row = _provider_row(conn, pid) if conn is not None else None
             if row:
                 grab = _norm_colab_grab(json.loads(row[0]).get("grab"))
-                count = unnamed_session_count(sessions, grab["warm_cards"])
+        count = unnamed_session_count(sessions, grab["warm_cards"] if grab else {})
     complete, _ = _sessions_snapshot_trustworthy(
         sessions_ok, sessions, ambiguous=has_ambiguous, grab=grab, inflight=bool(body.get("inflight_ops")))
     complete = bool(complete and isinstance(raw_sessions, list) and len(raw_sessions) == len(sessions)
