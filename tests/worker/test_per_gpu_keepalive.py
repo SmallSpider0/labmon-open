@@ -159,6 +159,7 @@ class PerGpuKeepaliveTest(LargeTest):
             "mem": {"limit": 128.0, "used": 8.0, "anon": 4.0},
             "cpu_quota": 32.0, "cpu_quota_src": "cfs", "nproc": 32, "os": "linux",
         }
+        w.gp_ok = True  # 夹具直接提供本轮卡表与进程，跳过 sample。
         return w
 
     def _calls(self):
@@ -393,6 +394,7 @@ class PerGpuKeepaliveTest(LargeTest):
                    "mem": {"limit": 128.0, "used": 8.0, "anon": 4.0}, "cpu_quota": 32.0, "cpu_quota_src": "cfs", "os": "linux"}
         w1.info = {"gpus": [{"i": 0, "uuid": "GPU-h1-0", "name": "G", "total": 24576.0, "used": 0.0, "free": 24576.0, "util": 0.0}],
                    "mem": {"limit": 64.0, "used": 4.0, "anon": 2.0}, "cpu_quota": 16.0, "cpu_quota_src": "cfs", "os": "linux"}
+        w4.gp_ok = w1.gp_ok = True
         w4.ka_stop_by = {0: hs.now()}
         w4.shv = hs.m.shared_room(hs.m.sim_snapshot(w4.snapshot({}), None), [], hs.now(), nrun=0)
         w4.write_status([], [], {}, hs.m.POLICY, {}, hs.now())
@@ -403,8 +405,10 @@ class PerGpuKeepaliveTest(LargeTest):
         st1 = json.loads(Path(w1.p.status).read_text())
         self.assertIn("ka_stop_gpus", st4)
         self.assertNotIn("ka_stop_gpus", st1)
-        self.assertIsNotNone(hs.m.room_run_snap(st4, st4["t"]))
-        self.assertIsNotNone(hs.m.room_run_snap(st1, st1["t"]))
+        for st, count in ((st4, 4), (st1, 1)):
+            snap = hs.m.room_run_snap(st, st["t"])
+            self.assertFalse(snap["gpu_blocked"])
+            self.assertEqual(len(snap["cards"]), count)
 
     def test_eight_cards_batch_perf_no_redundant_stops(self):
         """8 卡性能回归：全空批启只发 1 次 ka.sh start；放行 1 卡任务仅发 1 次 ka.sh stop，不扰动其余 7 张闲卡。"""

@@ -1,15 +1,17 @@
 """远端单文件脚本组装。脚本与 AMD 解析器必须来自同一来源。"""
 from __future__ import annotations
 
-from pathlib import Path
+import pkgutil
 from typing import Callable
 
-HERE = Path(__file__).resolve().parent
 _MARK = "_amd = None  # 单文件注入点"
 
 
 def _local(name: str) -> str:
-    return (HERE / name).read_text(encoding="utf-8")
+    data = pkgutil.get_data("labmon", name)
+    if data is None:
+        raise FileNotFoundError(name)
+    return data.decode("utf-8")
 
 
 def standalone(name: str, read: Callable[[str], str] = _local, *, script: str | None = None) -> str:

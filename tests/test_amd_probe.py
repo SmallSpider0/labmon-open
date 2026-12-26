@@ -65,7 +65,7 @@ class AmdProbeTest(LargeTest):
         self.check(json.loads(r.stdout))
 
     def test_meta(self):
-        cmd = [sys.executable, "-c", exthost._TEST_PY, str(self.root)]
+        cmd = [sys.executable, "-c", exthost._test_py(), str(self.root)]
         r = subprocess.run(cmd, text=True, capture_output=True, check=True)
         self.assertEqual(json.loads(r.stdout)["gpus"], ["AMD GPU 1, 24576 MiB"])
         agent = labmon_agent.LabmonAgent(["https://example.invalid"], "demo", "", data_root=str(self.root))

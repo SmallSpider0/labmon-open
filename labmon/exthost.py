@@ -57,7 +57,7 @@ EXT_PLATFORM_KINDS = tuple(k for k in PLATFORM_KINDS if k != "scm")
 TEST_TIMEOUT_S = 15
 
 # 只读连通性探测脚本：返回一行 JSON（os、is_wsl、py、gpus、data_root、free_gb、writable）
-_TEST_PY = standalone_source("接入自检", script=(
+_TEST_SCRIPT = (
     "_amd = None  # 单文件注入点\n"
     "import json,os,platform,shutil,subprocess,sys;"
     "dr=os.path.expanduser(sys.argv[1]);"
@@ -80,7 +80,11 @@ _TEST_PY = standalone_source("接入自检", script=(
     "except Exception:\n pass\n"
     "print(json.dumps({'os':platform.system(),'release':platform.release(),'arch':platform.machine(),"
     "'is_wsl':is_wsl,'py':'.'.join(map(str,sys.version_info[:3])),'gpus':gpus,'data_root':dr,'free_gb':free_gb,'writable':wr}))"
-))
+)
+
+
+def _test_py() -> str:
+    return standalone_source("接入自检", script=_TEST_SCRIPT)
 
 
 def _reject_private_key_upload(data: dict[str, object]) -> None:
@@ -1181,11 +1185,12 @@ def test_external(hid: str, who: U.Ident) -> dict:
     validate_target(h.get("ssh") or "", h.get("port", 22), is_admin=who.role == "admin", exclude_id=hid)
     py = h.get("python") or "python3"
     try:
+        script = _test_py()
         if not h.get("ssh"):
-            r = subprocess.run([py, "-c", _TEST_PY, dr], capture_output=True, text=True, timeout=TEST_TIMEOUT_S)
+            r = subprocess.run([py, "-c", script, dr], capture_output=True, text=True, timeout=TEST_TIMEOUT_S)
         else:
             argv = lan.host_ssh_argv(h, "-o", f"ConnectTimeout={TEST_TIMEOUT_S}")
-            remote_cmd = f"{shell_path(py)} -c {shlex.quote(_TEST_PY)} {shell_path(dr)}"
+            remote_cmd = f"{shell_path(py)} -c {shlex.quote(script)} {shell_path(dr)}"
             r = lan.ssh_run(argv + [remote_cmd], capture_output=True, text=True, timeout=TEST_TIMEOUT_S + 5)
     except ConfigError as e:
         return {"ok": False, "id": hid, "error": str(e), "hint": "请先生成专用公钥并授权到目标机"}
