@@ -5373,6 +5373,21 @@ def _light_minify(source: str, ext: str) -> str:
     return "".join(out)
 
 
+_LAZY_OVERVIEW_MODULES = (
+    "ov-help",
+    "ov-account",
+    "ov-sched",
+    "ov-storage",
+    "ov-fleet",
+    "ov-fleetops",
+    "ov-fleetgrab",
+    "ov-project",
+    "ov-colab",
+    "ov-announce",
+)
+_LAZY_OVERVIEW_SET = frozenset(_LAZY_OVERVIEW_MODULES)
+
+
 def _build_static_assets() -> _AssetBundle:
     """HTTP 壳、带内容哈希的预压缩资源（含独立按页分域 i18n 词典）与离线模板共用同一批脚本和样式。"""
     read_js = functools.cache(_read_pkg_js)
@@ -5406,8 +5421,15 @@ def _build_static_assets() -> _AssetBundle:
             raise ValueError(f"{tpl} 缺少页面脚本或样式占位符")
         body = script.group(1)
         prefix = "ov" if stem == "overview" else "pg"
-        scripts = [common_name if rel == "common.js" else put(f"{prefix}-{Path(rel).stem}", "js", read_js(rel))
+        entries = [("common", common_name) if rel == "common.js"
+                   else (f"{prefix}-{Path(rel).stem}", put(f"{prefix}-{Path(rel).stem}", "js", read_js(rel)))
                    for rel in _JS_SLOT.findall(body)]
+        if stem == "overview":
+            sync_scripts = [name for mod, name in entries if mod not in _LAZY_OVERVIEW_SET]
+            lazy_urls = {mod: _ASSET_PREFIX_SLOT + name for mod, name in entries if mod in _LAZY_OVERVIEW_SET}
+        else:
+            sync_scripts = [name for _, name in entries]
+            lazy_urls = {}
         style = _page_css(tpl)
         inline[tpl] = _inline_js(raw, read_js).replace(_STYLE_SLOT, f"<style>{style}</style>", 1)
         css = put(stem, "css", style)
@@ -5415,8 +5437,10 @@ def _build_static_assets() -> _AssetBundle:
         urls = {lang: _ASSET_PREFIX_SLOT + name for lang, name in dictionaries.items()}
         head_js = _I18N_SLOT.sub("", _JS_SLOT.sub("", body)).strip()
         head_js += f"\nwindow.__LABMON_I18N_ASSETS__ = {json.dumps(urls)};"
+        if lazy_urls:
+            head_js += f"\nwindow.__LABMON_LAZY_MODULES__ = {json.dumps(lazy_urls)};"
         for lang, name in dictionaries.items():
-            shells[tpl, lang] = make_shell(raw, css, [name, *scripts], head_js)
+            shells[tpl, lang] = make_shell(raw, css, [name, *sync_scripts], head_js)
 
     # 登录前无法访问 /assets/，登录页始终内联极简运行时与 login 词典。
     inline["login.html"] = _inline_js((HERE / "login.html").read_text(encoding="utf-8"), read_js)

@@ -2,39 +2,6 @@
 // 单一真相源（docs/concepts.md 第 200 条），由 CI 校验零死 key / 零孤儿 key、路由有效及权限隔离。
 const helpIsAdmin = () => isAdminView();
 
-// 新用户上手说法：首页「开始使用」、接入指引与帮助「快速开始」共用此对象。
-const ONBOARD_KEYS = {
-  account: "onboard.account",
-  hosts: "onboard.hosts",
-  ssh: "onboard.ssh",
-  projectRule: "onboard.project_rule",
-  projectReuse: "onboard.project_reuse",
-  projectGroups: "onboard.project_groups",
-  never: "onboard.never",
-  manual: "onboard.manual",
-};
-function onboardText(field, opts) {
-  const key = Object.prototype.hasOwnProperty.call(ONBOARD_KEYS, field) ? ONBOARD_KEYS[field] : `onboard.${field}`;
-  return t(key, undefined, opts);
-}
-function onboardAiItems(opts) {
-  return [
-    t("onboard.ai_1", undefined, opts),
-    t("onboard.ai_2", undefined, opts),
-    t("onboard.ai_3", undefined, opts),
-  ];
-}
-const ONBOARD = {
-  get account() { return onboardText("account"); },
-  get hosts() { return onboardText("hosts"); },
-  get ssh() { return onboardText("ssh"); },
-  get projectRule() { return onboardText("projectRule"); },
-  get projectReuse() { return onboardText("projectReuse"); },
-  get projectGroups() { return onboardText("projectGroups"); },
-  get ai() { return onboardAiItems(); },
-  get never() { return onboardText("never"); },
-  get manual() { return onboardText("manual"); },
-};
 
 // 页面上列出 ONBOARD 条目（首页「开始使用」用）；labmon login 按命令样式显示
 const onboardList = (items, tag = "ul") => `<${tag} class="onboard-list">${items.map(x => `<li>${esc(x).replace("labmon login", "<code>labmon login</code>")}</li>`).join("")}</${tag}>`;

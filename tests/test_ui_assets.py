@@ -93,9 +93,13 @@ class PageAssetsTest(SmallTest):
             self.assertIn(r"/*__JS:page.js__*//*__CSS__*/\u003c/script>", inline)
             self.assertNotIn("<script src=", inline)
             self.assertNotIn("window.__LABMON_I18N_ASSETS__ =", inline)
+            self.assertNotIn("window.__LABMON_LAZY_MODULES__ =", inline)
             self.assertNotIn('rel="stylesheet"', inline)
             rels = C._JS_SLOT.findall((C.HERE / tpl).read_text(encoding="utf-8"))
             modules = ["common" if r == "common.js" else f"{short}-{Path(r).stem}" for r in rels]
+            lazy_mods = list(C._LAZY_OVERVIEW_MODULES) if stem == "overview" else []
+            sync_mods = [m for m in modules if m not in C._LAZY_OVERVIEW_SET] if stem == "overview" else modules
+            lazy_urls = {m: prefix + names[m] for m in lazy_mods}
             for rel in [*rels, stem + ".css"]:
                 self.assertTrue(deploy.is_page("labmon/" + rel))
             for rel in rels:
@@ -108,9 +112,15 @@ class PageAssetsTest(SmallTest):
                 self.assertNotIn("<style>", http)
                 self.assertIn(f'href="{prefix}{names[stem]}"', http)
                 self.assertIn(f'window.__LABMON_I18N_ASSETS__ = {json.dumps(urls)};', http)
+                if lazy_urls:
+                    self.assertIn(f'window.__LABMON_LAZY_MODULES__ = {json.dumps(lazy_urls)};', http)
+                else:
+                    self.assertNotIn("window.__LABMON_LAZY_MODULES__ =", http)
                 scripts = re.findall(r'<script src="([^"]+)" defer></script>', http)
-                self.assertEqual(scripts, [url, *(prefix + names[m] for m in modules)])
-                expected.update([names[stem], *(s.removeprefix(prefix) for s in scripts)])
+                self.assertEqual(scripts, [url, *(prefix + names[m] for m in sync_mods)])
+                for lm in lazy_mods:
+                    self.assertNotIn(prefix + names[lm], scripts)
+                expected.update([names[stem], *(s.removeprefix(prefix) for s in scripts), *(u.removeprefix(prefix) for u in lazy_urls.values())])
         self.assertEqual(expected, set(assets))
 
     def test_light_minify(self):
@@ -303,6 +313,71 @@ class PageAssetsTest(SmallTest):
             self.assertIsNone(re.search(r"@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{", txt), f"{rel} 存在裸 :root 媒体查询")
 
 
+_LAZY_PROBE_JS = r"""
+const {mkCtx, run, leak} = require("./tests/pages/dom.js");
+const assert = require("node:assert/strict"), vm = require("node:vm");
+const {scripts, init, sync_names, lazy_map, inline_script, snaps} = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const compiled = new Map(Object.entries(scripts).map(([f, s]) => [f, new vm.Script(s, {filename: f})]));
+const tick = () => new Promise(r => setImmediate(r));
+(async () => {
+  for (const [data, me] of snaps) {
+    const ctx = mkCtx(init, data, {me, hash: "#/"});
+    ctx.navigator.language = "zh-CN";
+    const loads = [];
+    ctx.document.head = {appendChild: el => { if (el.tagName === "SCRIPT") loads.push(el); }};
+    for (const n of sync_names) compiled.get(n).runInContext(ctx);
+    assert.equal(loads.length, 0);
+    assert.equal(leak(ctx.document.getElementById("top").innerHTML + ctx.document.getElementById("view").innerHTML), null);
+  }
+  const idleCbs = [];
+  const ctx = mkCtx(init, snaps[0][0], {hash: "#/"});
+  ctx.navigator.language = "zh-CN";
+  ctx.requestIdleCallback = cb => { idleCbs.push(cb); return idleCbs.length; };
+  const loads = [], failedOnce = new Set();
+  ctx.document.head = {appendChild: el => {
+    if (el.tagName !== "SCRIPT") return;
+    loads.push(el);
+    const mod = el.dataset.ovLazy;
+    if (mod === "ov-help" && !failedOnce.has(mod)) {
+      failedOnce.add(mod);
+      queueMicrotask(() => el.onerror?.());
+      return;
+    }
+    const fname = el.src.split("/").pop();
+    queueMicrotask(() => { compiled.get(fname).runInContext(ctx); el.onload?.(); });
+  }};
+  for (const n of sync_names) compiled.get(n).runInContext(ctx);
+  assert.equal(loads.length, 0);
+  assert.ok(idleCbs.length > 0, "首屏后应登记空闲预热");
+  const p1 = ctx.ensureOverviewModules(["ov-help"]);
+  const p2 = ctx.ensureOverviewModules(["ov-help"]);
+  assert.equal(loads.filter(e => e.dataset.ovLazy === "ov-help").length, 1);
+  await assert.rejects(Promise.all([p1, p2]));
+  assert.ok(run(ctx, 'OV_LAZY_ERR.has("ov-help")'));
+  await ctx.retryOverviewLazyModules(["ov-help"]);
+  assert.equal(loads.filter(e => e.dataset.ovLazy === "ov-help").length, 2);
+  assert.equal(run(ctx, 'OV_LAZY_ERR.has("ov-help")'), false);
+  ctx.location.hash = "#/colab";
+  run(ctx, "render(true)");
+  assert.ok(loads.some(e => e.dataset.ovLazy === "ov-colab"));
+  await tick(); await tick();
+  assert.equal(run(ctx, "route().kind"), "colab");
+  while (idleCbs.length) {
+    idleCbs.shift()();
+    await new Promise(r => setTimeout(r, 5));
+  }
+  for (const mod of Object.keys(lazy_map)) {
+    assert.equal(loads.filter(e => e.dataset.ovLazy === mod).length, mod === "ov-help" ? 2 : 1, mod);
+  }
+  const off = mkCtx(inline_script, snaps[0][0], {hash: "#/"});
+  const offLoads = [];
+  off.document.head = {appendChild: el => { if (el.tagName === "SCRIPT") offLoads.push(el); }};
+  await off.ensureOverviewModules(Object.keys(lazy_map));
+  assert.equal(offLoads.length, 0);
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+
 class ScriptAssetsTest(LargeTest):
     REQUIRES = frozenset({"node"})
 
@@ -332,11 +407,10 @@ class ScriptAssetsTest(LargeTest):
           ctx.document.head = {appendChild: el => loads.push(el)};
           if (names[0].includes("overview")) {
             const pool = {owner: "amy", is_owner: true};
-            for (const label of ["amy 的 Colab 池", "amy’s Colab pool"]) {
-              assert.equal(ctx.colabPoolIsUsable({...pool, label}), false, lang + ": " + label);
-            }
+            for (const label of ["amy 的 Colab 池", "amy’s Colab pool"]) assert.equal(ctx.colabPoolIsUsable({...pool, label}), false, lang + ": " + label);
             assert.equal(ctx.colabPoolIsUsable({...pool, label: "amy GPU"}), true);
             if (lang === "en") {
+              compiled.get(ctx.__LABMON_LAZY_MODULES__["ov-storage"].split("/").pop()).runInContext(ctx);
               assert.equal(ctx.diskNodeLabel(".tmp 临时"), ctx.t("disk.tmp_temp_name"));
               assert.equal(ctx.fleetOpLabelByName("续租"), ctx.t("common.fop_renew"));
             }
@@ -366,6 +440,37 @@ class ScriptAssetsTest(LargeTest):
         result = subprocess.run(["node", "-e", code], input=json.dumps(dict(scripts=scripts, pages=pages), ensure_ascii=False),
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr[-1800:])
+
+    def test_overview_lazy_modules_and_preheat(self):
+        """#1796 PR-2：HTTP 首屏排除重模块、纯首屏 #/ 零报错、按需去重与失败重试、空闲预热及离线单文件零请求。"""
+        from tests.pages import snapshots
+
+        fixtures.isolated(self, primary=True)
+        assets = C.static_assets()
+        scripts = {name: raw.decode() for name, (raw, _, _) in assets.items() if name.endswith(".js")}
+        http = C.render_page("overview.html", {}, asset_prefix="assets/", lang="zh-CN")
+        css = re.findall(r'href="assets/([^"]+\.css)"', http)
+        sync_names = re.findall(r'<script src="assets/([^"]+)" defer></script>', http)
+        init, = re.findall(r"<script>(.*?)</script>", http, re.S)
+        lazy_map = json.loads(re.search(r"window\.__LABMON_LAZY_MODULES__ = (\{.*?\});", init).group(1))
+        for mod in C._LAZY_OVERVIEW_MODULES:
+            self.assertIn(mod, lazy_map)
+            self.assertNotIn(lazy_map[mod].removeprefix("assets/"), sync_names)
+        sync_gz = sum(len(assets[n][1]) for n in css + sync_names)
+        lazy_gz = sum(len(assets[v.removeprefix("assets/")][1]) for v in lazy_map.values())
+        self.assertGreaterEqual(lazy_gz, 250 * 1024, f"懒加载模块 gzip 总量不足 250 KiB：{lazy_gz}")
+        self.assertLess(sync_gz, 500 * 1024, f"首屏同步资产 gzip 仍过大：{sync_gz}")
+        inline_script, = re.findall(r"<script>(.*?)</script>", C.render_page("overview.html", snapshots.overview()), re.S)
+        self.assertNotIn("window.__LABMON_LAZY_MODULES__ =", inline_script)
+        empty_user = {"generated": 1795140000, "hosts": [], "projects": [], "colors": {}, "notices": [], "regs": [],
+                      "lan": {"ok": True, "since": None}, "fleet": None, "access": {"own": [], "hosts": [], "pools": []}}
+        user_me = {"name": "bob", "role": "user", "role_name": "用户", "scopes": ["read", "project"],
+                   "admin": False, "ops": False, "write": True, "account": True, "own": [], "hosts": [], "pools": [], "entry": "lan"}
+        payload = {"scripts": scripts, "init": init, "sync_names": sync_names, "lazy_map": lazy_map,
+                   "inline_script": inline_script, "snaps": [[snapshots.overview_colab(), None], [empty_user, user_me]]}
+        result = subprocess.run(["node", "-e", _LAZY_PROBE_JS], input=json.dumps(payload, ensure_ascii=False), text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr[-1800:])
+        print(f"[#1796 PR-2] overview gzip: total={(sync_gz+lazy_gz)/1024:.1f} KiB, sync={sync_gz/1024:.1f} KiB, lazy={lazy_gz/1024:.1f} KiB")
 
 
 class PageVersionTest(MediumTest):

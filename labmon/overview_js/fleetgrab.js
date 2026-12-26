@@ -1,26 +1,9 @@
 /* ---------- 目标池自动抢卡：状态入口、管理抽屉、创建向导与异常善后（见 fleetgrab.py / fleetops.py，#1098） ---------- */
 
-// 12 态唯一中文标签与视觉分级（与 labmon/fleetgrab.py 状态机严格一致）
-const GRAB_STATUS = {
-  waiting:         {get label() { return t("admin.grab_st_waiting"); },         cls: "b-ok",   cat: "active"},
-  paused:          {get label() { return t("common.ws_lbl_paused"); },          cls: "b-mute", cat: "active"},
-  running:         {get label() { return t("admin.grab_st_running"); },         cls: "b-warn", cat: "exec"},
-  submitting:      {get label() { return t("admin.grab_st_submitting"); },      cls: "b-warn", cat: "exec"},
-  handoff:         {get label() { return t("admin.grab_st_handoff"); },         cls: "b-warn", cat: "exec"},
-  retiring:        {get label() { return t("admin.grab_st_retiring"); },        cls: "b-warn", cat: "exec"},
-  needs_reconcile: {get label() { return t("colab.gnext_reconcile_lbl"); },     cls: "b-bad",  cat: "attention"},
-  cleanup_failed:  {get label() { return t("admin.grab_st_cleanup_failed"); },  cls: "b-bad",  cat: "attention"},
-  tripped:         {get label() { return t("admin.grab_st_tripped"); },         cls: "b-bad",  cat: "attention"},
-  done:            {get label() { return t("colab.grab_st_done"); },            cls: "b-ok",   cat: "history"},
-  cancelled:       {get label() { return t("colab.grab_st_cancelled"); },       cls: "b-mute", cat: "history"},
-  expired:         {get label() { return t("colab.grab_st_expired"); },         cls: "b-mute", cat: "history"},
-};
 const GRAB_EXEC_SET = new Set(["running", "submitting", "handoff", "retiring"]);
 const GRAB_EDITABLE_SET = new Set(["waiting", "paused", "tripped"]);
 const GRAB_ATT_SET = new Set(["needs_reconcile", "cleanup_failed", "tripped"]);
-const GRAB_TERM_SET = new Set(["done", "cancelled", "expired"]);
 const GRAB_OP_KINDS = new Set(["grab", "grab_reconcile", "grab_resolve"]);
-const GRAB_MAX_TARGETS = 5;
 const GRAB_DEFAULT_INTERVAL_S = 60;
 const GRAB_MIN_WAIT_H = 1;
 const GRAB_MAX_WAIT_H = 720;
@@ -43,75 +26,14 @@ const grabParen = s => (langResolved() === "en" ? ` (${s})` : `（${s}）`);
 
 const GRAB_FAIL_BACKOFF_MS = 15000;
 
-// etagFetch 在 api 返回后才解析响应体，截止计时需持续到整次读取结束。
-function grabReadDeadline() {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15000);
-  return {signal: ctrl.signal, clear: () => clearTimeout(timer)};
-}
 
-let GRAB = {
-  data: null,
-  at: 0,
-  retryAfter: 0,
-  offset: 0,
-  loading: false,
-  pendingReload: false,
-  busy: false,
-  err: null,
-  msg: null,
-  histOpen: false,
-  cfgOpen: false,
-  cfgDraft: null,
-  cfgBusy: false,
-  cfgErr: null,
-  cfgMsg: null,
-  edit: null,
-  routeInit: null,
-  focusId: "",
-};
 let GWIZ = null;
 let GRAB_PV_SEQ = 0;
 let GRAB_CLOCK = null;
 
-// 严格保留优先级 0（最高优先级），严禁使用 task.priority || 50 吞掉 0
-function grabPrio(t) {
-  const raw = t?.priority;
-  if (raw === 0 || raw === "0") return 0;
-  const n = finiteNum(raw);
-  return n == null ? 50 : Math.trunc(n);
-}
 
-function grabSortTasks(list) {
-  return [...(list || [])].sort((a, b) => {
-    const d = grabPrio(a) - grabPrio(b);
-    if (d !== 0) return d;
-    const t = (Number(a.created_at) || 0) - (Number(b.created_at) || 0);
-    return t !== 0 ? t : String(a.id || "").localeCompare(String(b.id || ""));
-  });
-}
 
-function grabView() {
-  return GRAB.data || fops().grab_view || null;
-}
 
-// 任务有序目标池数组唯一读取（兼容仅含 target_pool / target_spec 的历史记录，#1108）
-function grabTaskTargets(t) {
-  if (!t || typeof t !== "object") return [];
-  if (Array.isArray(t.targets) && t.targets.length) {
-    const out = [], seen = new Set();
-    for (const item of t.targets) {
-      const pool = String(item?.pool || "").trim();
-      if (!pool || seen.has(pool)) continue;
-      seen.add(pool);
-      out.push({pool, spec: String(item?.spec || "").trim()});
-      if (out.length >= GRAB_MAX_TARGETS) break;
-    }
-    if (out.length) return out;
-  }
-  const pool = String(t.target_pool || "").trim();
-  return pool ? [{pool, spec: String(t.target_spec || "").trim()}] : [];
-}
 
 // 统一生成多档位目标池路线文案、命中标注与 tooltip（队列、卡片、详情与历史共用唯一实现）
 function grabRouteSummary(task, {compact = false, includeSpec = false} = {}) {
@@ -155,40 +77,6 @@ function grabRouteSummary(task, {compact = false, includeSpec = false} = {}) {
   return {text, html, tipText: t("admin.grab_route_prio_tip", {seq: fullSeq}), matched: false, targets};
 }
 
-function grabSummary() {
-  const v = grabView();
-  if (v) {
-    const by_sid = {};
-    for (const x of grabSortTasks(v.tasks || [])) {
-      if (GRAB_TERM_SET.has(x.status)) continue;
-      const newSid = x.attempt?.new_sid ? String(x.attempt.new_sid) : null;
-      const entry = {
-        id: x.id,
-        status: x.status,
-        target_pool: x.target_pool,
-        targets: grabTaskTargets(x),
-        matched_target: x.matched_target || null,
-        parent_task_id: x.parent_task_id || null,
-        continue_upgrade: !!x.continue_upgrade,
-        mode: x.mode,
-        new_sid: newSid,
-      };
-      if (x.sid && !ownProp(by_sid, x.sid)) by_sid[x.sid] = entry;
-      if (newSid && GRAB_BLOCK_RENEW_SET.has(x.status) && !ownProp(by_sid, newSid)) by_sid[newSid] = {...entry};
-    }
-    return {
-      counts: v.summary || {waiting: 0, running: 0, paused: 0, attention: 0},
-      by_sid,
-      corrupt: v.corrupt_error || null,
-    };
-  }
-  const s = fops().grab;
-  return {
-    counts: s?.counts || {waiting: 0, running: 0, paused: 0, attention: 0},
-    by_sid: s?.by_sid || {},
-    corrupt: s?.corrupt || null,
-  };
-}
 
 const grabTaskForSrv = sid => (sid ? ownProp(grabSummary().by_sid, sid) || null : null);
 
@@ -264,20 +152,6 @@ function grabCountdownText(v = grabView()) {
   return m > 0 ? t("admin.grab_cd_ms", {m, s: r < 10 ? "0" + r : r}) : t("admin.grab_cd_s", {s: r});
 }
 
-// 复用秒钟，按实际时间限次补读。到顶后保留计数，直到下一轮才重新计时。
-function grabFollowClock() {
-  const delays = [2, 3, 5, 8, 12, 12];
-  let attempt = 0, next = 0;
-  return (due = false, busy = false) => {
-    if (!due) { attempt = next = 0; return false; }
-    if (document.hidden || attempt >= delays.length) return false;
-    const now = Date.now();
-    if (!next) next = now + delays[attempt] * 1000;
-    if (busy || now < next) return false;
-    next = now + (delays[++attempt] || 0) * 1000;
-    return true;
-  };
-}
 const grabFollow = grabFollowClock();
 
 function grabClockSync() {

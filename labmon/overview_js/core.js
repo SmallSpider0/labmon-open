@@ -1473,3 +1473,2559 @@ function topbar(r, colab = null) {
     ${canWrite() ? collectButton(BUSY) : ""}
     `;
 }
+
+/* ---------- 非首屏重模块按需懒加载与空闲预热（#1796 PR-2） ---------- */
+// HTTP 在线模式仅同步加载 i18n、common、ov-core、ov-home、ov-app，其余重模块经 __LABMON_LAZY_MODULES__ 并发去重懒加载并在首屏后空闲预热；
+// 离线单文件（inline=True）不注入清单，全部模块已就位，ensureOverviewModules 立即 resolve。
+const OV_LAZY_ALL = ["ov-help", "ov-account", "ov-sched", "ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-project", "ov-colab", "ov-announce"];
+const OV_LAZY_LOADED = new Set();
+const OV_LAZY_PROM = new Map();
+const OV_LAZY_ERR = new Set();
+let OV_LAZY_PREHEAT = false;
+
+function overviewLazyManifest() {
+  const m = typeof window !== "undefined" ? window.__LABMON_LAZY_MODULES__ : null;
+  return m && typeof m === "object" ? m : null;
+}
+function overviewMissingModules(names) {
+  const m = overviewLazyManifest();
+  if (!m) return [];
+  const out = [];
+  for (const n of Array.isArray(names) ? names : [names]) {
+    if (!n || !Object.prototype.hasOwnProperty.call(m, n) || OV_LAZY_LOADED.has(n) || out.includes(n)) continue;
+    out.push(n);
+  }
+  return out;
+}
+function overviewLoadOne(name, {silent = false} = {}) {
+  const m = overviewLazyManifest();
+  if (!m || !Object.prototype.hasOwnProperty.call(m, name) || OV_LAZY_LOADED.has(name)) return Promise.resolve();
+  const hit = OV_LAZY_PROM.get(name);
+  if (hit) return hit;
+  const src = m[name];
+  const prom = new Promise((resolve, reject) => {
+    const head = document.head || document.getElementsByTagName?.("head")?.[0] || document.documentElement;
+    if (!head || typeof document.createElement !== "function") {
+      OV_LAZY_PROM.delete(name);
+      if (!silent) OV_LAZY_ERR.add(name);
+      reject(new Error(name));
+      return;
+    }
+    const el = document.createElement("script");
+    el.src = src;
+    el.async = false;
+    el.dataset.ovLazy = name;
+    const cleanup = () => { el.onload = el.onerror = null; };
+    el.onload = () => {
+      cleanup();
+      OV_LAZY_LOADED.add(name);
+      OV_LAZY_ERR.delete(name);
+      OV_LAZY_PROM.delete(name);
+      resolve();
+    };
+    el.onerror = () => {
+      cleanup();
+      OV_LAZY_PROM.delete(name);
+      if (!silent) OV_LAZY_ERR.add(name);
+      try { el.remove?.(); } catch (e) {}
+      reject(new Error(name));
+    };
+    head.appendChild(el);
+  });
+  OV_LAZY_PROM.set(name, prom);
+  return prom;
+}
+function ensureOverviewModules(names, opts = {}) {
+  const need = overviewMissingModules(names);
+  if (!need.length) return Promise.resolve();
+  return Promise.all(need.map(n => overviewLoadOne(n, opts))).then(() => {});
+}
+function overviewModulesForPage(r) {
+  if (!r || r.kind === "home" || r.kind === "p") return [];
+  if (r.kind === "hosts") return ["ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-storage", "ov-sched", "ov-account", "ov-project"];
+  if (r.kind === "host") return ["ov-storage", "ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-sched", "ov-account", "ov-project"];
+  if (r.kind === "pool") return ["ov-sched", "ov-fleet", "ov-fleetops", "ov-storage", "ov-project"];
+  if (r.kind === "colab") return ["ov-colab", "ov-storage", "ov-fleet", "ov-fleetgrab", "ov-account", "ov-sched"];
+  if (r.kind === "disk") return ["ov-storage", "ov-fleet", "ov-colab", "ov-account"];
+  if (r.kind === "people") return ["ov-fleet", "ov-account", "ov-storage", "ov-fleetops", "ov-sched"];
+  if (r.kind === "me") return ["ov-account", "ov-fleet", "ov-storage", "ov-colab"];
+  if (r.kind === "log") return ["ov-sched", "ov-fleet", "ov-fleetops", "ov-storage", "ov-colab"];
+  return OV_LAZY_ALL;
+}
+function overviewModulesForDrawer(drw) {
+  const k = drw?.k;
+  if (!k || k === "homecust" || k === "kpi") return [];
+  if (k === "help") return ["ov-help"];
+  if (k === "announce") return ["ov-announce"];
+  if (k === "proj" || k === "arch" || k === "otherproj") return ["ov-project", "ov-fleet", "ov-sched", "ov-storage", "ov-account"];
+  if (k === "newproj" || k === "ext" || k === "shared") return ["ov-account", "ov-fleet", "ov-fleetops", "ov-sched"];
+  if (k === "srv" || k === "new" || k === "renew" || k === "merge" || k === "auto" || k === "recover" || k === "grab") {
+    return ["ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-sched", "ov-storage", "ov-account"];
+  }
+  if (k === "colabedit" || k === "colabgrab" || k === "colabcu" || k === "colabdrive" || k === "colabevents" || k === "colaboauth" || k === "logtail") {
+    return ["ov-colab", "ov-storage", "ov-fleet", "ov-fleetgrab", "ov-account", "ov-sched"];
+  }
+  if (k === "disk") return ["ov-storage", "ov-fleet", "ov-colab", "ov-account"];
+  if (k === "pool") return ["ov-sched", "ov-fleet", "ov-fleetops", "ov-storage", "ov-project"];
+  if (k === "person") return ["ov-fleet", "ov-fleetops", "ov-account", "ov-storage", "ov-sched"];
+  if (k === "host") return ["ov-fleet", "ov-storage", "ov-fleetops", "ov-fleetgrab", "ov-sched", "ov-account", "ov-project"];
+  return OV_LAZY_ALL;
+}
+function overviewModulesForRoute(r) {
+  return [...new Set([...overviewModulesForPage(r), ...overviewModulesForDrawer(r?.drw)])];
+}
+function retryOverviewLazyModules(names) {
+  for (const n of Array.isArray(names) ? names : [names]) OV_LAZY_ERR.delete(n);
+  return ensureOverviewModules(names);
+}
+function scheduleOverviewPreheat() {
+  if (OV_LAZY_PREHEAT || !overviewLazyManifest()) return;
+  OV_LAZY_PREHEAT = true;
+  const runBatch = idx => {
+    const rest = overviewMissingModules(OV_LAZY_ALL.slice(idx));
+    if (!rest.length) return;
+    const batch = rest.slice(0, 2);
+    const nextIdx = OV_LAZY_ALL.indexOf(batch[batch.length - 1]) + 1;
+    ensureOverviewModules(batch, {silent: true}).catch(() => {}).finally(() => {
+      if (nextIdx >= OV_LAZY_ALL.length) return;
+      if (typeof requestIdleCallback === "function") requestIdleCallback(() => runBatch(nextIdx), {timeout: 2000});
+      else setTimeout(() => runBatch(nextIdx), 800);
+    });
+  };
+  if (typeof requestIdleCallback === "function") requestIdleCallback(() => runBatch(0), {timeout: 2000});
+  else setTimeout(() => runBatch(0), 800);
+}
+
+const AI_HOST_SCENES = {
+  personal: {id: "personal", get desc() { return t("onboard.host_scene_personal_desc"); }},
+  server_temp: {id: "server_temp", get desc() { return t("onboard.host_scene_server_temp_desc"); }},
+  server_fixed: {id: "server_fixed", get desc() { return t("onboard.host_scene_server_fixed_desc"); }},
+};
+const PHKG = {};
+// 向用户提问确认时的跨客户端可点击选择题工具引导（#842）：aiOnboardPrompt 的 setup / project / host 共用唯一短句
+const aiQaToolHint = opts => t("onboard.ai_qa_tool_hint", undefined, opts);
+Object.defineProperty(globalThis, "AI_QA_TOOL_HINT", {get: () => aiQaToolHint(), configurable: true});
+const missW = h => (h.status?.waiting || []).filter(w => !w.other && w.miss);
+
+/* ---------- 首屏共用轻量原语（原自 overview_js/project.js） ---------- */
+// 能换去的主机：worker 目录相同（同一块共享盘，换过去时才删得掉原来那份）的别的在用主机；借来的只给别的项目用的置灰（worker 也会拒），drain、worker 没在跑的写在后面；
+// info 是给人挑的：空着几张卡、租期
+// 他人自动接入的组员服务器（#236）：前端双保险，不出现在 regTo / adoptCard / 可用算力勾选
+const isOtherMemberAuto = h => !!(isMemberHost(h) && (h.member_account ? h.member_account.toLowerCase() !== String(ME?.name || "").toLowerCase() : (!LIVE || !!ME?.admin)));
+
+/* ---------- 首屏共用轻量原语（原自 overview_js/help.js） ---------- */
+// 新用户上手说法：首页「开始使用」、接入指引与帮助「快速开始」共用此对象。
+const ONBOARD_KEYS = {
+  account: "onboard.account",
+  hosts: "onboard.hosts",
+  ssh: "onboard.ssh",
+  projectRule: "onboard.project_rule",
+  projectReuse: "onboard.project_reuse",
+  projectGroups: "onboard.project_groups",
+  never: "onboard.never",
+  manual: "onboard.manual",
+};
+function onboardText(field, opts) {
+  const key = Object.prototype.hasOwnProperty.call(ONBOARD_KEYS, field) ? ONBOARD_KEYS[field] : `onboard.${field}`;
+  return t(key, undefined, opts);
+}
+function onboardAiItems(opts) {
+  return [
+    t("onboard.ai_1", undefined, opts),
+    t("onboard.ai_2", undefined, opts),
+    t("onboard.ai_3", undefined, opts),
+  ];
+}
+const ONBOARD = {
+  get account() { return onboardText("account"); },
+  get hosts() { return onboardText("hosts"); },
+  get ssh() { return onboardText("ssh"); },
+  get projectRule() { return onboardText("projectRule"); },
+  get projectReuse() { return onboardText("projectReuse"); },
+  get projectGroups() { return onboardText("projectGroups"); },
+  get ai() { return onboardAiItems(); },
+  get never() { return onboardText("never"); },
+  get manual() { return onboardText("manual"); },
+};
+
+/* ---------- 首屏共用轻量原语（原自 overview_js/account.js） ---------- */
+const ACC = {me: null, users: null, googleEmail: null, googleEmailUser: null, at: {}, load: {}, loadError: {}, busy: false, escState: null, escTimer: null, msg: null, err: null, show: null, view: null, visit: 0, av: null, cliOs: null, tokOpen: false, guideLang: null, guideLangCtx: null};
+// show：刚拿到、只显示这一次的 {page, k: "tok" | "code", where, name, v, until}；msg、err：{k: 显示在哪, m}
+const accAv = (n, cls = "", verHint = null) => { const av = avatarInner(n, "", "user", verHint); return `<span class="uav${cls}${av.has ? " has-av" : ""}" aria-hidden="true">${av.html}</span>`; };
+function accLeave(r) {
+  const directory = r.kind === "people" || r.drw?.k === "person";
+  const colabView = r.kind === "colab" || r.drw?.k === "colabedit";
+  const view = directory || r.kind === "me" || colabView ? location.hash : null;
+  if (ACC.view === view) return;
+  ACC.view = view; ACC.visit++;
+  ACC.show = ACC.msg = ACC.err = ACC.av = null;
+  ACC.escState = null; clearTimeout(ACC.escTimer); ACC.escTimer = null;
+  ACC.guideLang = null; ACC.guideLangCtx = null;
+  if (POP?.k.startsWith("acc-")) popClose();
+  if (!directory) { delete ACC.at.users; }
+  if (r.kind !== "me" && !colabView) {
+    delete ACC.at.me;
+    delete ACC.at.googleEmail;
+    delete ACC.loadError.googleEmail;
+    ACC.googleEmail = null;
+    ACC.googleEmailUser = null;
+    ACC.tokOpen = false;
+  }
+  if (r.kind === "me" && r.tab === "push" && LIVE && ME?.account && !POP && isPushConfigured(ACC.me || ME) === false) {
+    const P = (ACC.me || ME).push || {};
+    popToggle("acc-push", ME.name, {kind: P.kind || "bark", drafts: {bark: {key: "", secret: "", clear: false}, ntfy: {key: "", secret: "", clear: false}}});
+  }
+}
+// 解析 SSH 地址（user@host / host / [ipv6]）与端口，生成跨平台 SSH 配置与清 HostKey 所需的干净字段（#822）
+function parseSshTarget(ssh, port = 22, id = "") {
+  const raw = String(ssh || "").trim();
+  if (!raw) return null;
+  const at = raw.lastIndexOf("@");
+  const user = at > 0 ? raw.slice(0, at).trim() : "";
+  const hostRaw = (at >= 0 ? raw.slice(at + 1) : raw).trim();
+  const host = hostRaw.replace(/^\[|\]$/g, "");
+  if (!host) return null;
+  const pNum = Number(port);
+  const p = Number.isInteger(pNum) && pNum >= 1 && pNum <= 65535 ? pNum : 22;
+  const alias = (String(id || host).trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")) || "lab-gpu";
+  const keyFile = `lab_${alias}`;
+  const hostKeySpec = p === 22 ? host : `[${host}]:${p}`;
+  return {user, host, port: p, alias, keyFile, hostKeySpec, raw};
+}
+// 汇总当前登录用户有权使用的活跃实验室 SSH 入口（受管理员开关 ssh_setup 门禁，仅消费后端 /api/me 权限过滤后的 ssh_hosts，结合快照在线状态按「所属算力池 > 可用主机 > 在线优先」排序，#861、#865）
+function mySshHosts(M) {
+  if (!M?.ssh_setup) return {list: [], defaultId: "", preferred: null};
+  const src = Array.isArray(M?.ssh_hosts) ? M.ssh_hosts : [];
+  const snapById = new Map((D.hosts || []).map(h => [String(h.id), h]));
+  const byId = new Map();
+  for (const h of src) {
+    if (!h?.id || !h?.ssh) continue;
+    const id = String(h.id);
+    if (byId.has(id)) continue;
+    const parsed = parseSshTarget(h.ssh, h.port, id);
+    if (!parsed) continue;
+    const snap = snapById.get(id);
+    const online = !!(snap && snap.worker_up && !snap.error);
+    const tier = Number.isInteger(h.tier) ? h.tier : (h.pool ? 0 : 1);
+    const tag = String(h.tag || (tier === 0 ? t("member.acct_ssh_tag_pool") : tier === 1 ? t("member.acct_ssh_tag_host") : tier === 2 ? t("member.acct_ssh_tag_lab") : t("member.acct_ssh_tag_ssh")));
+    byId.set(id, {
+      id,
+      label: String(h.label || snap?.label || id),
+      ssh: parsed.raw,
+      port: parsed.port,
+      pool: h.pool || null,
+      tier,
+      tag,
+      online,
+    });
+  }
+  const list = [...byId.values()].sort((a, b) =>
+    (a.tier - b.tier) || ((a.online ? 0 : 1) - (b.online ? 0 : 1)) || a.id.localeCompare(b.id)
+  );
+  return {list, defaultId: list.length ? list[0].id : "", preferred: list.length ? list[0] : null};
+}
+function guideBoardUrls(base, opts = {}) {
+  const explicitBase = base != null && String(base).trim() !== "";
+  const curUrl = String(explicitBase ? base : _boardBaseUrl()).trim().replace(/\/+$/, "");
+  const me = opts.me || (typeof ACC !== "undefined" && ACC.me) || (typeof ME !== "undefined" ? ME : null);
+  const board = opts.board || opts.listing?.board || (!explicitBase && me?.board_urls ? {lan: me.board_urls.lan, public: me.board_urls.public, public_exact: me.board_urls.public_exact, has_ca: me.has_ca} : null);
+  let lanUrl = String(board?.lan || "").trim().replace(/\/+$/, "");
+  let pubUrl = String(board?.public || "").trim().replace(/\/+$/, "");
+  let pubExact = !!board?.public_exact;
+  if (curUrl) {
+    if (me?.entry === "public" && pubUrl && !pubExact && curUrl.startsWith(pubUrl + "/")) {
+      pubUrl = curUrl;
+      pubExact = true;
+    }
+    if (!lanUrl && !pubUrl) {
+      if (me?.entry === "public" && !explicitBase) pubUrl = curUrl;
+      else lanUrl = curUrl;
+    } else if (!lanUrl && me?.entry === "lan" && !explicitBase && curUrl !== pubUrl) {
+      lanUrl = curUrl;
+    } else if (!pubUrl && me?.entry === "public" && !explicitBase && curUrl !== lanUrl) {
+      pubUrl = curUrl;
+    }
+  }
+  const hasCa = board ? !!board.has_ca : (opts.hasCa ?? (!explicitBase && me?.entry !== "public" && me?.has_ca !== false));
+  const primary = lanUrl || pubUrl || curUrl;
+  return {lanUrl, pubUrl, pubExact, primary, hasCa, dual: !!(lanUrl && pubUrl && lanUrl !== pubUrl)};
+}
+const _boardBaseUrl = () => typeof location !== "undefined" ? new URL(".", location.href).href : "";
+// 复制给 AI 的统一提示词生成函数（#655、#690 U3b、#754、#822、#842、#1184）：全站唯一实现，按 opts.kind 覆盖上手安装（setup）、接入主机（host）、登记新项目（project）、Colab 池主接入（colab）与 Colab 共享池成员使用（colab_member）；
+// 绝不附带口令、设置码、令牌或私钥，具体执行细节以 lab-experiments skill 为准
+function aiOnboardPrompt(base, entry, opts = {}) {
+  const gLang = opts?.lang === "en" || opts?.lang === "zh-CN" ? opts.lang : langResolved();
+  const gOpts = {lang: gLang};
+  const gt = (k, p) => t("onboard." + k, p, gOpts);
+  const qaHint = aiQaToolHint(gOpts);
+  const b = String(base || "").trim().replace(/\/+$/, "");
+  const lanUrl = String(opts?.lanUrl || "").trim().replace(/\/+$/, "");
+  const pubUrl = String(opts?.publicUrl || "").trim().replace(/\/+$/, "");
+  const hasDual = !!(lanUrl && pubUrl && lanUrl !== pubUrl);
+  const urlPart = hasDual
+    ? gt("ai_url_dual", {lanUrl, pubUrl})
+    : (b ? gt("ai_url_single", {url: b}) : "");
+  const peerLan = lanUrl || String(opts?.peerBase || "").trim().replace(/\/+$/, "");
+  const hasCa = opts?.hasCa != null
+    ? (!!opts.hasCa && (entry !== "public" || /^https:\/\//i.test(peerLan)))
+    : (entry !== "public");
+  const caPart = hasCa ? gt("ai_ca_part") : "";
+  const caBrowserExtra = (opts?.lanUrl || opts?.publicUrl || opts?.hasCa != null) && hasCa
+    ? gt("ai_ca_browser_extra") : "";
+  const kind = opts?.kind || "setup";
+  const projectScope = gt("ai_project_scope", {rule: onboardText("projectRule", gOpts)});
+
+  if (kind === "colab_drive_setup") {
+    const pid = String(opts?.poolId || "").trim() || gt("ai_default_colab_owner");
+    const label = String(opts?.poolLabel || "").trim();
+    const labelPart = label && label !== pid ? gt("ai_label_part", {label}) : "";
+    const poolRoot = String(opts?.poolRoot || "").trim();
+    const rootShow = poolRoot || "labmon_pool";
+    const driveSetupCmd = poolRoot
+      ? `labmon colab drive-setup --pool ${pid} --pool-root ${poolRoot} --json`
+      : `labmon colab drive-setup --pool ${pid} --json`;
+    const cliReady = opts?.cliReady === true;
+    const isSyncOnly = !!opts?.shareReady && !opts?.autoSyncReady;
+    const isUpgrade = !!opts?.upgradeRequired;
+    const goalKey = isUpgrade ? "ai_ds_goal_upgrade" : isSyncOnly ? "ai_ds_goal_sync" : "ai_ds_goal_default";
+    const actKey = isUpgrade ? "ai_ds_act_upgrade" : isSyncOnly ? "ai_ds_act_sync" : "ai_ds_act_default";
+    const cliLine = cliReady
+      ? gt("ai_ds_step2_ready", {pid})
+      : gt("ai_ds_step2_missing", {pid, caPart});
+    return [
+      gt(goalKey, {pid, labelPart, urlPart}),
+      cliLine,
+      gt(actKey, {pid, driveSetupCmd, rootShow}),
+      gt("ai_ds_step4"),
+    ].join("\n");
+  }
+
+  if (kind === "colab") {
+    const pid = String(opts?.poolId || "").trim() || gt("ai_default_colab_owner");
+    const label = String(opts?.poolLabel || "").trim();
+    const labelPart = label && label !== pid ? gt("ai_label_part", {label}) : "";
+    const poolRoot = String(opts?.poolRoot || "").trim();
+    const driveSetupCmd = poolRoot
+      ? `labmon colab drive-setup --pool ${pid} --pool-root ${poolRoot} --json`
+      : `labmon colab drive-setup --pool ${pid} --json`;
+    const cliReady = opts?.cliReady === true;
+    const cliLine = cliReady
+      ? gt("ai_colab_cli_ready")
+      : gt("ai_colab_cli_missing", {caPart});
+    return [
+      gt("ai_colab_goal", {urlPart, pid, labelPart}),
+      cliLine,
+      gt("ai_colab_steps", {driveSetupCmd, pid}),
+      gt("ai_colab_verify", {pid}),
+      gt("ai_colab_sec"),
+    ].join("\n");
+  }
+
+  if (kind === "colab_member") {
+    const pid = String(opts?.poolId || "").trim() || gt("ai_default_colab_host");
+    const label = String(opts?.poolLabel || "").trim();
+    const labelPart = label && label !== pid ? gt("ai_label_part", {label}) : "";
+    const member = String(opts?.member || "").trim() || gt("ai_default_member");
+    const poolRoot = String(opts?.poolRoot || "").trim();
+    const hasDrive = typeof opts?.hasDrive === "boolean" ? opts.hasDrive : !!poolRoot;
+    const rootShow = poolRoot || "labmon_pool";
+    const cliReady = opts?.cliReady === true;
+    const driveHint = hasDrive || opts?.driveShareReady || opts?.autoSyncReady
+      ? gt("ai_cm_drive_on", {rootShow, member})
+      : gt("ai_cm_drive_off");
+    const cliLine = cliReady
+      ? gt("ai_cm_cli_ready")
+      : gt("ai_cm_cli_missing", {caPart});
+    return [
+      gt("ai_cm_goal", {pid, labelPart, urlPart: cliReady ? "" : urlPart}),
+      gt("ai_cm_work", {driveHint}),
+      cliLine,
+      gt("ai_cm_sec"),
+    ].join("\n");
+  }
+
+  if (kind === "project") {
+    return [
+      gt("ai_proj_goal", {urlPart}),
+      "",
+      gt("ai_proj_step1"),
+      gt("ai_proj_step2", {projectScope, qaHint}),
+      gt("ai_proj_step3"),
+      gt("ai_proj_step4"),
+    ].join("\n");
+  }
+
+  if (kind === "host") {
+    const scene = Object.prototype.hasOwnProperty.call(AI_HOST_SCENES, opts?.scene) ? opts.scene : "auto";
+    const sceneQuestions = gt("ai_host_q_" + scene);
+    return [
+      gt("ai_host_goal", {urlPart}),
+      "",
+      gt("ai_host_step1", {caPart}),
+      gt("ai_host_step2", {sceneQuestions, qaHint}),
+      gt("ai_host_step3"),
+      gt("ai_host_step4"),
+    ].join("\n");
+  }
+
+  const listSep = gt("guide_list_sep"), semiSep = gt("guide_semi_sep"), childSuf = gt("ai_child_suffix");
+  const extraBits = [];
+  const pools = Array.isArray(opts?.pools) ? opts.pools.filter(Boolean) : [];
+  const hosts = Array.isArray(opts?.hosts) ? opts.hosts.filter(Boolean) : [];
+  const rps = Array.isArray(opts?.rootPrefixes) ? opts.rootPrefixes.filter(x => x?.prefix) : [];
+  if (pools.length) extraBits.push(gt("ai_setup_extra_pools", {items: pools.join(listSep)}));
+  if (hosts.length) extraBits.push(gt("ai_setup_extra_hosts", {items: hosts.join(listSep)}));
+  if (rps.length) {
+    extraBits.push(gt("ai_setup_extra_rp", {
+      items: rps.map(r => gt("ai_setup_rp_item", {label: r.label || r.target, prefix: r.prefix, suffix: r.require_child ? childSuf : "/"})).join(semiSep),
+    }));
+  }
+  const sshHost = opts?.sshHost || null;
+  const sshInfo = sshHost ? parseSshTarget(sshHost.ssh, sshHost.port, sshHost.id) : null;
+  const sshNote = sshInfo
+    ? gt("ai_setup_ssh_note_with_host", {alias: sshInfo.alias})
+    : gt("ai_setup_ssh_note_none");
+  const scopeNote = extraBits.length ? gt("ai_setup_scope_note", {items: extraBits.join(semiSep)}) : "";
+  const steps = [
+    gt("ai_setup_step_install", {caPart, caBrowserExtra}),
+    gt("ai_setup_step_login"),
+  ];
+  if (sshInfo) {
+    const userClause = sshInfo.user ? gt("ai_setup_ssh_user_clause", {user: sshInfo.user}) : "";
+    steps.push(gt("ai_setup_step_ssh", {
+      label: sshHost.label || sshHost.id,
+      raw: sshInfo.raw,
+      port: sshInfo.port,
+      alias: sshInfo.alias,
+      keyFile: sshInfo.keyFile,
+      host: sshInfo.host,
+      userClause,
+      hostKeySpec: sshInfo.hostKeySpec,
+    }));
+  }
+  steps.push(
+    gt("ai_setup_step_project", {scopeNote, projectScope, sshNote, qaHint}),
+    gt("ai_setup_step_done"),
+  );
+  return [
+    gt("ai_setup_goal", {urlPart}),
+    "",
+    ...steps.map((s, i) => `${i + 1}. ${s}`),
+  ].join("\n");
+}
+// Colab 额度有无同步判定与 90 天 FIFO 批次渲染（#700/#1173，供 #/colab 与 /api/me 同步共用）
+const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at || c.subscription || (c.drive && (c.drive.total_gb != null || c.drive.used_gb != null || c.drive.trash_gb != null || c.drive.free_gb != null))));
+const meTabsList = () => [["overview", t("member.acct_tab_overview")], ["push", t("member.acct_tab_push")], ["security", t("member.acct_tab_security")]];
+function meTabs(tab) {
+  return `<nav class="ftabs" aria-label="${esc(t("member.acct_tabs_aria"))}">${meTabsList().map(([k, label]) =>
+    `<a class="ftab${tab === k ? " on" : ""}" href="#/me${k === "overview" ? "" : "/" + k}"${tab === k ? ' aria-current="page"' : ""}>${esc(label)}</a>`).join("")}</nav>`;
+}
+
+/* ---------- 首屏共用轻量原语（原自 overview_js/fleetgrab.js） ---------- */
+// 12 态唯一中文标签与视觉分级（与 labmon/fleetgrab.py 状态机严格一致）
+const GRAB_STATUS = {
+  waiting:         {get label() { return t("admin.grab_st_waiting"); },         cls: "b-ok",   cat: "active"},
+  paused:          {get label() { return t("common.ws_lbl_paused"); },          cls: "b-mute", cat: "active"},
+  running:         {get label() { return t("admin.grab_st_running"); },         cls: "b-warn", cat: "exec"},
+  submitting:      {get label() { return t("admin.grab_st_submitting"); },      cls: "b-warn", cat: "exec"},
+  handoff:         {get label() { return t("admin.grab_st_handoff"); },         cls: "b-warn", cat: "exec"},
+  retiring:        {get label() { return t("admin.grab_st_retiring"); },        cls: "b-warn", cat: "exec"},
+  needs_reconcile: {get label() { return t("colab.gnext_reconcile_lbl"); },     cls: "b-bad",  cat: "attention"},
+  cleanup_failed:  {get label() { return t("admin.grab_st_cleanup_failed"); },  cls: "b-bad",  cat: "attention"},
+  tripped:         {get label() { return t("admin.grab_st_tripped"); },         cls: "b-bad",  cat: "attention"},
+  done:            {get label() { return t("colab.grab_st_done"); },            cls: "b-ok",   cat: "history"},
+  cancelled:       {get label() { return t("colab.grab_st_cancelled"); },       cls: "b-mute", cat: "history"},
+  expired:         {get label() { return t("colab.grab_st_expired"); },         cls: "b-mute", cat: "history"},
+};
+const GRAB_TERM_SET = new Set(["done", "cancelled", "expired"]);
+const GRAB_MAX_TARGETS = 5;
+// etagFetch 在 api 返回后才解析响应体，截止计时需持续到整次读取结束。
+function grabReadDeadline() {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  return {signal: ctrl.signal, clear: () => clearTimeout(timer)};
+}
+let GRAB = {
+  data: null,
+  at: 0,
+  retryAfter: 0,
+  offset: 0,
+  loading: false,
+  pendingReload: false,
+  busy: false,
+  err: null,
+  msg: null,
+  histOpen: false,
+  cfgOpen: false,
+  cfgDraft: null,
+  cfgBusy: false,
+  cfgErr: null,
+  cfgMsg: null,
+  edit: null,
+  routeInit: null,
+  focusId: "",
+};
+// 严格保留优先级 0（最高优先级），严禁使用 task.priority || 50 吞掉 0
+function grabPrio(t) {
+  const raw = t?.priority;
+  if (raw === 0 || raw === "0") return 0;
+  const n = finiteNum(raw);
+  return n == null ? 50 : Math.trunc(n);
+}
+function grabSortTasks(list) {
+  return [...(list || [])].sort((a, b) => {
+    const d = grabPrio(a) - grabPrio(b);
+    if (d !== 0) return d;
+    const t = (Number(a.created_at) || 0) - (Number(b.created_at) || 0);
+    return t !== 0 ? t : String(a.id || "").localeCompare(String(b.id || ""));
+  });
+}
+function grabView() {
+  return GRAB.data || fops().grab_view || null;
+}
+// 任务有序目标池数组唯一读取（兼容仅含 target_pool / target_spec 的历史记录，#1108）
+function grabTaskTargets(t) {
+  if (!t || typeof t !== "object") return [];
+  if (Array.isArray(t.targets) && t.targets.length) {
+    const out = [], seen = new Set();
+    for (const item of t.targets) {
+      const pool = String(item?.pool || "").trim();
+      if (!pool || seen.has(pool)) continue;
+      seen.add(pool);
+      out.push({pool, spec: String(item?.spec || "").trim()});
+      if (out.length >= GRAB_MAX_TARGETS) break;
+    }
+    if (out.length) return out;
+  }
+  const pool = String(t.target_pool || "").trim();
+  return pool ? [{pool, spec: String(t.target_spec || "").trim()}] : [];
+}
+function grabSummary() {
+  const v = grabView();
+  if (v) {
+    const by_sid = {};
+    for (const x of grabSortTasks(v.tasks || [])) {
+      if (GRAB_TERM_SET.has(x.status)) continue;
+      const newSid = x.attempt?.new_sid ? String(x.attempt.new_sid) : null;
+      const entry = {
+        id: x.id,
+        status: x.status,
+        target_pool: x.target_pool,
+        targets: grabTaskTargets(x),
+        matched_target: x.matched_target || null,
+        parent_task_id: x.parent_task_id || null,
+        continue_upgrade: !!x.continue_upgrade,
+        mode: x.mode,
+        new_sid: newSid,
+      };
+      if (x.sid && !ownProp(by_sid, x.sid)) by_sid[x.sid] = entry;
+      if (newSid && GRAB_BLOCK_RENEW_SET.has(x.status) && !ownProp(by_sid, newSid)) by_sid[newSid] = {...entry};
+    }
+    return {
+      counts: v.summary || {waiting: 0, running: 0, paused: 0, attention: 0},
+      by_sid,
+      corrupt: v.corrupt_error || null,
+    };
+  }
+  const s = fops().grab;
+  return {
+    counts: s?.counts || {waiting: 0, running: 0, paused: 0, attention: 0},
+    by_sid: s?.by_sid || {},
+    corrupt: s?.corrupt || null,
+  };
+}
+// 复用秒钟，按实际时间限次补读。到顶后保留计数，直到下一轮才重新计时。
+function grabFollowClock() {
+  const delays = [2, 3, 5, 8, 12, 12];
+  let attempt = 0, next = 0;
+  return (due = false, busy = false) => {
+    if (!due) { attempt = next = 0; return false; }
+    if (document.hidden || attempt >= delays.length) return false;
+    const now = Date.now();
+    if (!next) next = now + delays[attempt] * 1000;
+    if (busy || now < next) return false;
+    next = now + (delays[++attempt] || 0) * 1000;
+    return true;
+  };
+}
+
+/* ---------- 首屏共用轻量原语（原自 overview_js/fleetops.js） ---------- */
+let OPS = null, OPOLL = null, FERR = null, RCONN_BUSY = false;
+let FSCROLL = null;
+let FFOCUS = null;
+let FWIZ = null;
+const fopsListSep = () => (langResolved() === "en" ? ", " : "、");
+function fops(includeSelf = true) {
+  const ops = OPS && (!D.fleet?.ops || OPS.t >= D.fleet.ops.t) ? OPS : D.fleet?.ops || {};
+  const me = ME?.fleet_person, people = ops.people || {};
+  return includeSelf && me && !people[me] ? {...ops, people: {...people, [me]: {slots: []}}} : ops;
+}
+// 单台按期「本期不续」豁免（#319/#908）与窗口内暂未自动续租原因提示（#326）：卡片、详情抽屉、主机页、renewChip 唯一实现
+const skipInfo = x => { const r = x?.lease_end ? ownProp(fops().auto_renew?.skip, x.id) : null; return r && Math.abs(r.lease_end - x.lease_end) < 600 ? r : null; };
+const skipBadge = x => {
+  const r = skipInfo(x);
+  if (!r) return "";
+  const endTxt = safeTs(r.lease_end);
+  const tail = endTxt
+    ? (r.by ? t("admin.scm_skip_end_by", {ts: endTxt, by: actorDisplayName(r.by)}) : t("admin.scm_skip_end_only", {ts: endTxt}))
+    : (r.by ? t("admin.scm_skip_by_paren", {by: actorDisplayName(r.by)}) : "");
+  return `<span class="badge b-warn" ${tip(t("admin.scm_skip_badge_tip", {tail}))}>${esc(t("common.core_rb_skip"))}</span>`;
+};
+// 单算力池优雅自动续租生效判定（唯一实现，#908）：池级显式 bool 覆盖优先，否则跟随全局 auto_renew.pool_enabled === true
+function poolAutoRenewOn(pid) {
+  if (!pid) return false;
+  const p = (D.pool?.pools || []).find(item => item.id === pid);
+  if (typeof p?.auto_renew === "boolean") return p.auto_renew;
+  return fops().auto_renew?.pool_enabled === true;
+}
+// 单台主机/槽位自动续租实际生效判定（唯一实现，#908）：
+// 优先读取后端唯一实现 fleetops.slot_auto_renew_enabled 下发的权威 auto_renew.enabled_by_id（覆盖全局/池级/单机三层），
+// 仅在历史旧快照缺少 enabled_by_id 时回退全局 + 池级判定。
+function slotAutoRenewOn(x) {
+  if (!x || typeof x !== "object") return false;
+  const ar = fops().auto_renew || {}, map = ar.enabled_by_id;
+  const h = x.mine || isPromotedSrv(x) ? hostForSrv(x) : (D.hosts || []).find(item => item.id === x.id);
+  if (x.platform_kind === "other" || h?.platform_kind === "other") return false;
+  if (map && typeof map === "object") {
+    const mv = ownProp(map, x.id);
+    if (mv !== undefined) return mv === true;
+    const hv = h?.id ? ownProp(map, h.id) : undefined;
+    if (hv !== undefined) return hv === true;
+    return false;
+  }
+  const isScm = !!(x.mine || isPromotedSrv(x) || srvById(x.id) || (h?.platform && h.platform_kind !== "other") || (x.platform && x.platform_kind !== "other"));
+  if (!isScm) return false;
+  // 与后端 fleetops.slot_auto_renew_enabled 严格同序：池主机独立看池级/pool_enabled，绝不被非池全局 ar.enabled 覆盖
+  if (h?.pool_id) return poolAutoRenewOn(h.pool_id);
+  return ar.enabled === true;
+}
+const autoRenewBlockReason = x => x && !skipInfo(x) ? (ownProp(fops().auto_renew?.blocked, x.id) || "") : "";
+function autoRenewBlockText(x) {
+  const why = autoRenewBlockReason(x);
+  if (!why) return "";
+  const fm = Number(fops().auto_renew?.force_renew_min ?? 30);
+  return t("admin.scm_auto_renew_blocked", {why, tail: fm > 0 ? t("admin.scm_auto_renew_force_tail", {min: fm}) : ""});
+}
+function skipRenewItem(x) {
+  if (!canOps() || !x || !x.lease_end) return null;
+  const sk = skipInfo(x);
+  if (!slotAutoRenewOn(x) && !sk) return null;
+  return {
+    label: sk ? t("admin.scm_resume_renew") : t("admin.scm_skip_renew"),
+    sub: sk ? t("admin.scm_resume_renew_sub") : t("admin.scm_skip_renew_sub"),
+    checked: !!sk,
+    disabled: !!fops().op?.active,
+    attrs: `data-fop="skiprenew" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}"`,
+    tip: sk ? t("admin.scm_resume_renew_tip") : t("admin.scm_skip_renew_tip"),
+  };
+}
+const skipRecoverInfo = x => x ? (fops().auto_recover?.skip?.[x.id] || null) : null;
+// 与后端 fleetops._is_submit_hard_tripped 同源的硬熔断判定（唯一实现，#1102）：
+// 优先使用后端下发的 hard_tripped；离线或旧快照缺该字段时按同一保守口径判定（含缺 submit_sent 的旧格式 ok=false）。
+const RECOVER_HARD_PHASES = new Set(["submitting", "submitted", "uncertain", "restoring", "succeeded"]);
+function isRecoverHardTripped(tr) {
+  if (!tr || typeof tr !== "object") return false;
+  if (typeof tr.hard_tripped === "boolean") return tr.hard_tripped;
+  if (tr.submit_sent === true) return true;
+  if (RECOVER_HARD_PHASES.has(tr.phase)) return true;
+  if (tr.ok == null && tr.submit_sent !== false) return true;
+  if (!Object.prototype.hasOwnProperty.call(tr, "submit_sent") && tr.ok === false) return true;
+  return false;
+}
+function skipRecoverItem(x) {
+  if (!canOps() || !x) return null;
+  const sk = skipRecoverInfo(x), rec = fops().auto_recover;
+  if (!rec?.enabled && !sk) return null;
+  return {
+    label: sk ? t("admin.scm_skip_rec_resume") : t("admin.scm_skip_rec_badge"),
+    sub: sk ? t("admin.scm_skip_rec_sub_on") : t("admin.scm_skip_rec_sub_off"),
+    checked: !!sk,
+    disabled: !!fops().op?.active,
+    attrs: `data-fop="skiprecover" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}"`,
+    tip: sk ? t("admin.scm_skip_rec_tip_on") : t("admin.scm_skip_rec_tip_off"),
+  };
+}
+const skipExemptionItems = x => [skipRenewItem(x), skipRecoverItem(x)].filter(Boolean);
+const rpBorrowed = x => !x.mine && borrowOf(x);
+
+/* ---------- 首屏共用轻量原语（原自 overview_js/storage.js） ---------- */
+const STG_LEGACY_DOMAIN = "@shared";
+function diskDefaultDomainId(K = D.disk) {
+  return K?.domain_id || STG_LEGACY_DOMAIN;
+}
+/** 获取当前用户在「共享盘 → Google Drive」可见的 Colab 池（分个人/池主池与加入的他人共享池）。 */
+function driveStoragePools() {
+  const raw = typeof colabPoolsList === "function" ? colabPoolsList() : [];
+  /** @type {any[]} */
+  const hosts = D.hosts || [];
+  const hostsById = new Map(hosts.map(h => [h.id, h]));
+  /** @type {any[]} */
+  const mine = [];
+  /** @type {any[]} */
+  const sharedByOthers = [];
+  for (const p of raw) {
+    if (!p) continue;
+    const isShell = typeof colabIsUnactivatedShell === "function" && typeof colabPoolLiveEntries === "function"
+      && colabIsUnactivatedShell(p, colabPoolLiveEntries(p, hostsById));
+    const hasData = p.drive_storage != null || !!(p.drive && (p.drive.total_gb > 0 || p.drive.used_gb != null)) || !!p.drive_summary?.at;
+    if (isShell && !hasData) continue;
+    if (p.is_owner) mine.push(p);
+    else sharedByOthers.push(p);
+  }
+  return {mine, sharedByOthers, all: [...mine, ...sharedByOthers]};
+}
+function hasDriveDisk() {
+  return driveStoragePools().all.length > 0;
+}
+// 独立主机个人归属与管理权前端唯一判断（#481/#483，与后端 users.can_manage_host 严格对齐）：
+// 个人独立机严格仅机主本人有管理权（被共享管理员一律无管理权）；公共固定机仅管理员有管理权
+const isPersonalStandalone = h => !!(h?.standalone && (h.host_kind === "personal" || h.host_kind === "owner_shared" || !!h.owner));
+const isOwnStandalone = h => !!(h?.standalone && ME?.name && h.owner && h.owner.toLowerCase() === ME.name.toLowerCase());
+const isOtherPersonalStandalone = h => isReadonlyHost(h) && isPersonalStandalone(h);
+// 刚结束的临时实例（#677）：关掉的实例开不回来，不再作为主机（快照 ephemeral_ended，不在 hosts）。总览、「我的 Colab」与旧主机地址共用这一份列表：
+// 主名是规格，实例名只在悬停里；中断了任务的标红并列出任务与产物目录（意外掉线的提示也从这里出：endedAlerts）
+const ephEndedLost = e => !e?.released && !e?.releasing && !!(e?.lost_jobs || []).length;
+/**
+ * 已结束临时实例状态徽标、提示与结束原因的唯一投影实现（总览/主机页/详情抽屉 ephEndedRows 与 Colab 池近期历史 colabEndedListHtml 共用）。
+ * @param {any} e
+ * @param {number} [now]
+ */
+function ephEndedMeta(e, now = (D?.generated || Date.now() / 1000)) {
+  const st = hostState(e, now);
+  const lostRun = ephEndedLost(e);
+  const releasing = !!e?.releasing;
+  const released = !!e?.released;
+  const badgeCls = releasing ? "b-warn" : lostRun ? "b-bad" : st.cls;
+  const badgeLabel = releasing ? t("disk.eph_rel_pending") : lostRun ? t("disk.eph_lost_offline") : (st.detail || st.label);
+  const note = releasing
+    ? (e?.error || t("disk.eph_rel_err"))
+    : released
+      ? (e?.release_reason || t("disk.eph_released"))
+      : (e?.error || t("common.offline"));
+  const endVerb = releasing ? t("disk.eph_end_enter_rel") : t("disk.eph_end_verb");
+  return {st, lostRun, releasing, released, badgeCls, badgeLabel, tip: st.tip, note, endVerb};
+}
+const endedAlerts = () => (D.ephemeral_ended || []).filter(e => e?.releasing || ephEndedLost(e))
+  .map(e => ({to: "user", msg: e.releasing
+    ? t("disk.eph_alert_rel", {spec: ephemeralSpec(e), project: pname(e.project), error: e.error || t("disk.eph_rel_err")})
+    : t("disk.eph_alert_lost", {spec: ephemeralSpec(e), project: pname(e.project), error: e.error || t("disk.eph_alert_timeout")})}));
+function ephEndedRows(es, where) {
+  const now = D.generated || Date.now() / 1000;
+  return `<div class="ulist colab-inst-list">${es.map(e => {
+    const m = ephEndedMeta(e, now), up = ephemeralUptime(e, now), rt = ephemeralRateHtml(e, "");
+    const projHtml = e.project ? ` <span class="sm mut">· ${visibleProject(e.project) ? `<a href="#/p/${encodeURIComponent(e.project)}">${esc(e.project)}</a>` : esc(e.project)}</span>` : "";
+    const lost = (e.lost_jobs || []).map(j => `${esc(j.id)}${j.artifact_dir ? t("disk.eph_lost_dir", {code: `<code>${esc(j.artifact_dir)}</code>`}) : ""}`).join(t("disk.list_sep"));
+    const nameTip = t("disk.eph_name_tip", {id: e.id, inst: e.instance_id ? `（${e.instance_id}）` : ""});
+    return `<div class="urow sm-row"><div class="u">${icon("cloud")}<div class="t">
+      <b ${tip(nameTip)}>${esc(ephemeralSpec(e))}</b> <span class="badge ${m.badgeCls}" ${tip(m.tip)}>${esc(m.badgeLabel)}</span>${projHtml}
+      <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${e.down_at ? ` · ${tsNear(e.down_at)} ${esc(m.endVerb)}` : ""} · ${esc(m.note)}</div>
+      ${lost ? `<div class="sm eph-lost">${t("disk.eph_lost_line", {jobs: lost})}</div>` : ""}</div></div>
+      <div class="acts">${ephCleanPop(e, where, t("disk.eph_clean_btn"))}</div></div>`;
+  }).join("")}</div>`;
+}
+// 一段「刚结束的临时实例」：标题、清除全部、反馈与列表（总览与「我的 Colab」共用；总览的折叠标题已写了名字与个数，title=false 时只留中断数）
+function ephEndedSec(es, where, title = true, showInfo = true) {
+  if (!es.length) return "";
+  const relN = es.filter(e => e?.releasing).length;
+  const lostN = es.filter(ephEndedLost).length;
+  const parts = [];
+  if (relN) parts.push(`<span style="color:var(--warn)">${esc(t("disk.eph_rel_pending_n", {count: relN}))}</span>`);
+  if (lostN) parts.push(`<span style="color:var(--bad)">${esc(t("disk.eph_lost_n", {count: lostN}))}</span>`);
+  const tagHtml = parts.join(t("disk.eph_head_tags_sep"));
+  const headText = relN === es.length ? t("disk.eph_head_rel") : t("disk.eph_head_ended");
+  const cleanAll = ephCleanAllPop(es, where);
+  const showBar = title || tagHtml || showInfo || cleanAll;
+  const barHtml = showBar
+    ? `<div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px">${title ? `<b class="sm">${esc(headText)}</b><span class="sm mut">${t("disk.eph_head_count", {count: es.length, tags: tagHtml ? `${esc(t("disk.eph_head_tags_sep"))}${tagHtml}` : ""})}</span>` : tagHtml ? `<span class="sm">${tagHtml}</span>` : ""}
+      ${showInfo ? `<span class="sm mut" ${tip(t("disk.eph_info_tip"))}>ⓘ</span>` : ""}<span class="sp"></span>${cleanAll}</div>`
+    : "";
+  return `${barHtml}
+    ${EPH_CLEAN_MSG?.where === where ? `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>` : ""}
+    ${EPH_CLEAN_ERR?.where === where ? `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>` : ""}
+    ${ephEndedRows(es, where)}`;
+}
+// 清除刚结束临时实例的记录（POST /api/ephemeral/cleanup，#366）：只删看板上的状态与曲线文件，保留 30 天用量
+let EPH_CLEAN_MSG = null, EPH_CLEAN_ERR = null, EPH_CLEAN_T = 0;
+function canCleanEphemeral(e) {
+  if (!LIVE || !ME?.write || !e?.project || e?.releasing) return false;
+  if (ME.admin) return true;
+  return (ME.own || []).includes(e.project);
+}
+function ephCleanPop(e, where = "host", label = t("disk.eph_clean_btn")) {
+  if (!canCleanEphemeral(e)) return "";
+  const key = `${e.id}:${where}`, open = popIs("eph-clean", key);
+  const btn = `<button type="button" class="btn mini-btn" data-ephclean="open" data-host="${esc(e.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">${esc(label)}</button>`;
+  const body = open ? `<b>${esc(t("disk.eph_clean_title", {spec: ephemeralSpec(e)}))}</b>
+    <div class="rn-note">${t("disk.eph_clean_note", {id: esc(e.id)})}</div>
+    ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
+  const go = `<button type="button" class="btn pri" data-ephclean="go" data-host="${esc(e.id)}" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${esc(POP?.busy ? t("disk.eph_clean_busy") : t("disk.eph_clean_confirm"))}</button>`;
+  return popConfirm(btn, open, body, go, true);
+}
+function ephCleanAllPop(es, where = "home") {
+  const cands = (es || []).filter(canCleanEphemeral);
+  if (cands.length < 2) return "";
+  const key = `all:${where}`, open = popIs("eph-clean", key);
+  const btn = `<button type="button" class="btn mini-btn" data-ephclean="open-all" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">${esc(t("disk.eph_clean_all_btn", {count: cands.length}))}</button>`;
+  const body = open ? `<b>${esc(t("disk.eph_clean_all_title"))}</b>
+    <div class="rn-note">${t("disk.eph_clean_all_note")}</div>
+    ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
+  const go = `<button type="button" class="btn pri" data-ephclean="go-all" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${esc(POP?.busy ? t("disk.eph_clean_busy") : t("disk.eph_clean_confirm"))}</button>`;
+  return popConfirm(btn, open, body, go, true);
+}
+
+/* ---------- 首屏共用轻量原语（原自 overview_js/fleet.js） ---------- */
+const FSC = {job: "var(--accent)", unknown: "var(--warn)", keepalive: "color-mix(in srgb, var(--muted) 55%, transparent)",
+             idle: "color-mix(in srgb, var(--muted) 22%, transparent)", down: "var(--bad)"};
+const fName = x => `${x.holder}（${x.id}）`;
+const diskNotifyAlerts = () => {
+  const out = [];
+  for (const a of D.disk?.alerts || []) if (a.notify) out.push(a.msg);
+  if (D.disk?.error) out.push(D.disk.error);
+  return out;
+};
+// 组内服务器租期/续租告警同口径唯一判定（#1152）：复用 renewAlertMeta + formatRenewAlert，零重复优先级判断
+function fleetLeaseAlert(x) {
+  if (!x || typeof x !== "object" || x.platform_stopped) return null;
+  const selfView = !!(LIVE && ME && !ME.admin);
+  const h = hostForSrv(x);
+  if (selfView) {
+    // 真实 SELF_FLEET_KEYS 剥离了 pool_id/host_id/promoted，且已撤权池机在 D.hosts 中也被剥离 pool_id：
+    // 统一按 hostForSrv（含 platform.fleet_id）、isPromotedSrv(x) 与 manage.hosted 准确静默已入池/升格托管机
+    if (h?.pool_id || x.pool_id || isPromotedSrv(x) || h?.manage?.hosted) return null;
+    return leaseSoon(x.lease_end) ? t("member.sh_fleet_lease_alert", {name: fName(x), lease: leaseText(x), ts: ts(x.lease_end)}) : null;
+  }
+  return formatRenewAlert(renewAlertMeta(h, x), {prefix: fName(x), mode: "fleet"});
+}
+function fleetAlerts(mine = true, includeDisk = true) {      // mine=false：首页用，自用主机与升格常驻机的租期那里由主机自己的告警（alertsOf）报，不重复；includeDisk=false：共享盘独立顶层入口分流（#775）
+  const F = D.fleet, out = [], now = D.generated;
+  if (F) {
+    if (F.error) out.push(F.error);
+    const q = F.quota || {};
+    for (const x of [...F.servers, ...mine && F.mine || []]) {    // 平台页、抽屉也列自用主机的掉线、租期（守护不管它，不会没开成）
+      if (x.down && !x.platform_fault && !x.platform_stopped) out.push(t("member.sh_fleet_down_alert", {name: fName(x), dur: dur(now - (x.since || x.last)), reason: x.down}));
+      else if (x.platform_stopped && F.scope === "self") out.push(t("member.sh_fleet_plat_stopped_alert", {name: fName(x)}));
+      if (!(!mine && hostForSrv(x))) {
+        const fla = fleetLeaseAlert(x);
+        if (fla) out.push(fla);
+      }
+      if (x.guard?.status === "fail") out.push(t("member.sh_fleet_guard_fail_alert", {name: fName(x), text: guardText(x)}));
+    }
+    if (q.public_max != null && q.public > q.public_max) {
+      const srvN = q.public_servers ?? q.public;
+      out.push(t("member.sh_fleet_pub_quota_alert", {used: q.public, servers: srvN, max: q.public_max}));
+    }
+    for (const m of fops().platform?.issues || []) out.push(t("member.sh_fleet_plat_check_alert", {ts: ts(fops().platform.t), msg: m}));
+  }
+  if (includeDisk && (F || (LIVE && ME && !ME.admin && D.disk?.df))) {
+    out.push(...diskNotifyAlerts());
+  }
+  return out;
+}
+const srvById = id => D.fleet?.servers.find(s => s.id === id) || D.fleet?.mine.find(s => s.id === id);
+// 升格入池常驻 SCM 主机与平台服务器唯一关联/身份判定（与后端 config.is_promoted_fleet / is_scm_slot / is_fleet_worker_managed 同口径，#907）
+const srvForHost = h => !h ? null : (srvById(h.id) || (h.platform?.fleet_id ? srvById(h.platform.fleet_id) : null));
+const hostForSrv = x => !x ? null : (D.hosts || []).find(e => e.id === (x.host_id || x.id) || (e.platform?.fleet_id && e.platform.fleet_id === x.id)) || null;
+const renewOpForHost = h => !h ? null : renewOp(srvForHost(h)?.id || h.id);
+const isPromotedSrv = x => !!(!x?.mine && (x?.promoted !== undefined ? x.promoted : x?.manage?.hosted));
+const isManagedScmSrv = x => !!(x?.mine || isPromotedSrv(x));
+// 换人（含换给自己、自用主机换给别人）、开机换了 id：旧的从列表去掉、新的登记上（op.conn.sid）。开着旧那台的抽屉跟到新的那台，
+// 地址原地换掉、不记历史；不然抽屉停在“已经没有这一台”，要关掉重开（#72）。
+// 换地址的唯一例外：它在 render 里调，经 nav 会再走 onRoute → render 重入，所以直接 history.replaceState、改 RHASH
+function srvMoved() {
+  const d = route().drw, op = fops().op, to = op?.conn?.sid;
+  if (d?.k !== "srv" || srvById(d.id) || !(op?.ids || []).includes(d.id) || !to || !srvById(to)) return;
+  history.replaceState(history.state, "", DH.srv(to)); RHASH = location.hash;
+}
+// 池的顺序：专用在前；看板认得的池（核对过、有模板作业）没有服务器也列出来，好在里面开新的
+function fPools() {
+  const F = D.fleet;
+  if (!F) return [];
+  const pp = F.quota?.private_pools || [], m = new Map();
+  for (const x of [...F.servers, ...F.mine]) if (!m.has(x.pool || "")) m.set(x.pool || "", F.quota ? pp.includes(x.pool) : !x.public);
+  for (const [p, v] of Object.entries(fops().pools || {})) {
+    const pn = String(p || "").trim();
+    if (pn && !m.has(pn) && v?.known !== false) m.set(pn, !!v.private);
+  }
+  return [...m].sort((a, b) => b[1] - a[1] || byName(a[0], b[0]));
+}
+const byName = (a, b) => String(a).localeCompare(String(b), "en", {sensitivity: "base"});
+const poolMembers = p => [...D.fleet?.servers || [], ...D.fleet?.mine || []].filter(x => (x.pool || "") === p)
+  .sort((a, b) => byName(a.holder, b.holder) || byName(a.id, b.id));
+const srvOrder = () => fPools().flatMap(([p]) => poolMembers(p)).map(x => x.id);
+// 统一主机抽屉「上一台、下一台」顺序唯一实现（#780）：与当前底页视觉卡片顺序一致
+function hostOrder() {
+  const r = route();
+  if (r.kind === "hosts" && r.tab === "custom") return standaloneHosts().map(h => h.id);
+  if (r.kind === "colab") return (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).map(h => h.id);
+  const hs = D.hosts || [];
+  const grps = groupHostsByPool(hs);
+  return grps.some(g => g.pool) ? grps.flatMap(g => g.hosts.map(h => h.id)) : hs.map(h => h.id);
+}
+// 人员的顺序：有服务器的在前，再按名字首字母；人员卡与抽屉里的上一个、下一个照它
+const peopleOrder = () => { const ppl = fops().people || {}, none = n => !(ppl[n].slots || []).length;
+  return Object.keys(ppl).sort((a, b) => none(a) - none(b) || byName(a, b)); };
+const gdWhyText = k => ({
+  job: t("member.sh_gd_why_job"),
+  keepalive: t("member.sh_gd_why_keepalive"),
+  unknown: t("member.sh_gd_why_unknown"),
+})[k] || "";
+// GPU 现在的情况（设置页里没开守护的那几行只写这个）
+const gdSit = x => gdWhyText(x.state) || (x.guard?.since ? t("member.sh_gd_idle_for", {dur: dur(D.generated - x.guard.since)}) : t("member.sh_gd_idle_just"));
+// 守护只在探完一台时动手：t 之后（含 t）的第一次探测约在几点。每台按 interval 轮着探，已经过点的算现在
+const probeAt = (x, t) => { const iv = D.fleet?.interval || 600, l = x.last || D.generated; return Math.max(D.generated, l + Math.max(1, Math.ceil((t - l) / iv)) * iv); };
+function guardText(x) {
+  const g = x.guard || {}, now = D.generated;
+  if (g.status === "ours") return t("member.sh_gd_ours", {by: actorDisplayName(g.by), ts: tsHM(g.t)}) + (now < g.until ? t("member.sh_gd_ours_until", {ts: tsHM(g.until)}) : t("member.sh_gd_ours_watch"));
+  if (g.status === "wait") return g.act ? t("member.sh_gd_wait_next", {sit: gdSit(x), ts: tsHM(probeAt(x, now))}) : t("member.sh_gd_wait_at", {sit: gdSit(x), ts: tsHM(probeAt(x, g.at))});
+  if (g.status === "fail") return g.at ? t("member.sh_gd_fail_retry", {msg: g.fail.msg, ts: tsHM(probeAt(x, g.at))}) : g.fail.msg;
+  if (g.status === "busy") return g.why ? t("member.sh_gd_busy_why", {why: g.why}) : x.state === "idle" ? t("member.sh_gd_busy_idle") : t("member.sh_gd_busy_sit", {sit: gdSit(x)});
+  if (g.status === "off") return t("member.sh_gd_off");
+  if (g.status === "borrowed") return t("member.sh_gd_borrowed");
+  if (g.status === "worker") return t("member.sh_gd_worker");
+  return t("member.sh_gd_down");
+}
+// 独立主机元数据缓存（LIVE 下按需读 GET /api/hosts 补齐管理员可见的 users 与连接配置，供 hostDrawer「细节」与编辑抽屉使用）
+const standaloneHosts = () => (D.hosts || []).filter(isLocalDiskHost);
+const STANDALONE_META = {byId: {}, at: 0, load: false, err: null, gen: 0};
+// 独立主机元数据唯一失效与读取入口（#1260）：失效时同步清 byId / at / ETag 并推进 gen，防旧缓存或飞行中旧响应残留展示
+function standaloneMetaInvalidate() {
+  STANDALONE_META.gen += 1;
+  STANDALONE_META.byId = {};
+  STANDALONE_META.at = 0;
+  STANDALONE_META.load = false;
+  STANDALONE_META.err = null;
+  if (typeof etagClear === "function") {
+    etagClear("api/hosts");
+    etagClear("api/hosts:default");
+    etagClear("api/hosts:all");
+  }
+}
+function standaloneMetaOf(id) {
+  return (id && STANDALONE_META.at > 0 && STANDALONE_META.byId[id]) || null;
+}
+function standaloneLeave(r) {
+  const keepMeta = r.drw?.k === "host" || (r.kind === "hosts" && r.tab === "custom");
+  if (!keepMeta && (STANDALONE_META.at || STANDALONE_META.load || STANDALONE_META.err || Object.keys(STANDALONE_META.byId).length)) {
+    standaloneMetaInvalidate();
+  }
+  const keepPop = r.kind === "home" || r.kind === "host" || r.kind === "hosts" || r.drw?.k === "host";
+  if (!keepPop && POP?.k === "swk-stop") popClose();
+}
+// 统一主机右侧详情抽屉（#/host-drw/<id>，#690 U3a / U4）：
+// 只留一条统一分支：概况固定「状态 / 标签 / 到期 / 盘 / 归属与共享」，底层接入方式、平台、机主、防卡顿上限、实例号统一折进「细节」折叠
+function hostWeightSummary(h, meta = null) {
+  const src = meta ?? h;
+  const wp = src.weight_pool;
+  const pool = extPoolById(wp);
+  if (wp && (pool || !D.pool?.pools || !ME?.admin)) return t("member.sh_weight_synced", {pool: pool?.label || src.weight_pool_label || wp});
+  return t(src.custom_weights || Object.keys(src.member_weights || {}).length ? "member.sh_weight_local" : "member.sh_weight_equal");
+}
+function hostSharingSummary(h, meta = null) {
+  if (hostCaps(h).tenancy !== "public" || !isLocalDiskHost(h)) return "";
+  const board = h.shared_board;
+  if (!ME?.admin && !board) return "";
+  const all = meta?.users ? meta.users.includes("*") : h.all_users || board?.all_users;
+  const count = meta?.users ? extSharedFromHost({users: meta.users}).length : board?.member_count;
+  const open = all || count || (count == null && board);
+  const scope = all ? t("member.sh_share_all") : count ? t("member.sh_share_n", {n: count}) : open ? t("member.sh_share_yes") : t("member.sh_share_no");
+  const link = canShareHost(h) && meta?.can_share !== false
+    ? ` <a href="${open ? esc(DH.shared(h.id)) : "#/pool/shared"}">${esc(t("member.sh_share_cfg_link"))}</a>` : "";
+  return scope + (open ? " · " + esc(hostWeightSummary(board || h, meta)) : "") + link;
+}
+// 平台服务器选项卡可见性唯一判定（#775）：未配置 SCM 或普通用户名下无平台机时自动隐藏
+function hasScmTab() {
+  const F = D.fleet, selfView = LIVE && ME && !ME.admin;
+  return selfView ? !!(F && !F.error && (F.servers.length + F.mine.length > 0)) : !!F;
+}
+// 统一「主机」页选项卡栏（#/hosts、#/hosts/scm、#/hosts/custom，#775、#1173）：精简为 3 个，Colab 独立到一级入口 #/colab
+function hostsTabs(tab) {
+  const allN = (D.hosts || []).length;
+  const F = D.fleet;
+  const customN = standaloneHosts().length;
+  const flWarn = hasScmTab() && F && (!!F.error || fleetAlerts(true, false).length > 0);
+  const tabs = [
+    ["all", esc(t("common.core_htab_all")), `<span class="ct">${allN}</span>`],
+  ];
+  if (hasScmTab()) {
+    const scmN = F && !F.error ? F.servers.length + F.mine.length : (F?.error ? "!" : "");
+    tabs.push(["scm", esc(t("common.core_htab_scm")), scmN !== "" ? `<span class="ct${flWarn ? " bad" : ""}">${scmN}</span>` : ""]);
+  }
+  tabs.push(["custom", esc(t("common.core_htab_custom")), `<span class="ct">${customN}</span>`]);
+  return resourceTabs(t("admin.host_tabs_aria"), "#/hosts", tab, tabs);
+}
+function resourceTabs(label, base, tab, tabs) {
+  return `<nav class="ftabs" aria-label="${esc(label)}">${tabs.map(([k, n, c]) =>
+    `<a class="ftab${k === tab ? " on" : ""}" href="${base}${k === "all" ? "" : "/" + k}"${k === tab ? ' aria-current="page"' : ""}>${n}${c}</a>`
+  ).join("")}</nav>`;
+}
+const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n => "#/people/" + encodeURIComponent(n), new: p => "#/hosts/scm/new/" + encodeURIComponent(p), auto: () => "#/hosts/scm/auto",
+  recover: id => "#/hosts/scm/recover/" + encodeURIComponent(id),
+  grab: (sub = "") => "#/hosts/scm/grab" + (sub ? "/" + encodeURIComponent(sub) : ""),
+  renew: (id = "") => "#/hosts/scm/renew" + (id ? "/" + encodeURIComponent(id) : ""),
+  merge: (sub = "") => "#/hosts/scm/merge" + (sub ? "/" + encodeURIComponent(sub) : ""),
+            proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", otherProjs: () => "#/other-projects", newproj: () => "#/project/new", homeCustom: () => "#/home/custom",
+            kpi: id => "#/kpi/" + encodeURIComponent(id),
+            colabEdit: (id, section = "") => "#/colab/edit/" + encodeURIComponent(id) + (section ? "/" + encodeURIComponent(section) : ""),
+            colaboauth: () => "#/colab/drive-oauth",
+            colabGrab: id => "#/colab/grab/" + encodeURIComponent(id),
+            colabCu: id => "#/colab/cu/" + encodeURIComponent(id),
+            colabDrive: id => "#/colab/drive/" + encodeURIComponent(id),
+            colabEvents: id => "#/colab/events/" + encodeURIComponent(id),
+            logtail: q => "#/log-tail" + (q ? "?" + q : ""),
+            host: id => "#/host-drw/" + encodeURIComponent(id),
+            ext: (id = "") => id ? "#/ext/" + encodeURIComponent(id) : "#/ext/new",
+            shared: (id = "") => id ? "#/pool/shared/edit/" + encodeURIComponent(id) : "#/pool/shared/new",
+            extShare: id => "#/ext/share/" + encodeURIComponent(id),
+            pool: (id = "") => id ? "#/pool/edit/" + encodeURIComponent(id) : "#/pool/new",
+            announce: () => "#/announcements",
+            disk: (id, dom = "", nodeId = "") => "#/disk-drw/" + encodeURIComponent(dom || diskDefaultDomainId(D.disk)) + "/" + encodeURIComponent(id || "") + (nodeId ? "/" + encodeURIComponent(nodeId) : ""),
+            help: (sec = "") => sec ? "#/help/" + encodeURIComponent(sec) : "#/help"};
+let DKEY = null, DLAST = "";
+const dHead = (av, title, sub, right = "", mark = "", status = "") => { const b = dBack(), hov = !matchMedia("(hover: none)").matches;
+  const backTxt = b ? t("member.sh_drw_back", {name: b}) : "", backTip = b ? t("member.sh_drw_back_tip", {name: b}) : "";
+  return `<header class="dh">${b ? `<button type="button" class="btn mini-btn dback-btn" data-dback aria-label="${esc(backTxt)}"${hov ? " " + tip(backTip) : ""}>${icon("chevl")}<span>${esc(backTxt)}</span></button>` : ""}${av}
+  <div class="fc-t"><span class="fc-n"><b>${title}</b>${mark}</span>${sub ? `<span class="sm mut">${sub}</span>` : ""}${status}</div>${right}
+  <button class="ib" data-dclose aria-label="${esc(t("common.close"))}"${hov ? " " + tip(t("member.sh_drw_close_tip")) : ""}>${icon("x")}</button></header>`; };
+// 全站唯一抽屉返回名称表（#769，配合 core.js DSTACK 返回栈）：覆盖所有抽屉类型
+function dBackLabel(hash) {
+  const d = hash && route(hash).drw;
+  if (!d) return "";
+  if (d.k === "ext") return !d.id ? t("member.sh_db_ext_new") : d.mode === "share" ? t("member.sh_db_ext_share") : d.id;
+  if (d.k === "newproj") return t("common.nav_new_project");
+  if (d.k === "proj") return D.projects.find(x => x.id === d.id)?.title || D.proj_meta?.[d.id]?.title || t("member.sh_db_proj");
+  if (d.k === "pool") return d.id ? t("member.sh_db_pool_edit", {id: d.id}) : t("member.sh_db_pool_new");
+  if (d.k === "host") return D.hosts.find(x => x.id === d.id)?.label || d.id;
+  if (d.k === "srv") return srvById(d.id)?.holder || d.id;
+  if (d.k === "auto") return t("member.sh_db_auto");
+  if (d.k === "recover") return t("admin.rec_drw_title");
+  if (d.k === "grab") return t("common.auto_grab");
+  if (d.k === "renew") return t("member.sh_db_renew");
+  if (d.k === "merge") return t("admin.fleet_merge_title");
+  if (d.k === "new") return t("member.sh_db_new");
+  if (d.k === "colabedit") return t(d.section === "members" ? "member.sh_db_colab_members" : "common.settings");
+  if (d.k === "colaboauth") return t("member.sh_db_colab_oauth");
+  if (d.k === "colabgrab") return t("common.auto_grab");
+  if (d.k === "colabcu") return t("member.sh_db_colab_cu");
+  if (d.k === "colabdrive") return t("member.sh_db_colab_drive");
+  if (d.k === "colabevents") return t("member.sh_db_colab_events");
+  if (d.k === "logtail") return t("member.sh_db_logtail");
+  if (d.k === "arch") return t("common.nav_archive");
+  if (d.k === "otherproj") return t("common.nav_other_projects_short");
+  if (d.k === "announce") return t("common.nav_announcements");
+  if (d.k === "homecust") return t("member.sh_db_homecust");
+  if (d.k === "kpi") {
+    const selfView = !!(LIVE && ME && !ME.admin);
+    return ({
+      compute: t("member.sh_kpi_compute"),
+      work: t(selfView ? "member.sh_kpi_work_self" : "member.sh_kpi_work"),
+      lease: t("member.sh_kpi_lease"),
+      quota: t(selfView && !(D.pool?.pools?.length) ? "member.sh_kpi_lease" : "member.sh_kpi_quota"),
+      alerts: t(selfView ? "member.sh_kpi_alerts_self" : "member.sh_kpi_alerts"),
+    })[d.id] || t("member.sh_kpi_default");
+  }
+  if (d.k === "disk") return d.id ? t("member.sh_db_disk_of", {id: d.id}) : t("member.sh_db_disk");
+  if (d.k === "help") return t("common.nav_help");
+  return d.id === "+" ? t("member.sh_db_new_person") : (d.id || "");
+}
+// 清理返回栈中已失效或越权的抽屉项（例如数据刷新后无租期主机时清除旧 #/kpi/lease）
+function dStackPrune() {
+  for (let i = DSTACK.length - 1; i >= 0; i--) {
+    const h = DSTACK[i], r = h && route(h);
+    if (!r?.drw || !canOpenDrawer(r)) DSTACK.splice(i, 1);
+  }
+}
+const dBack = () => {
+  dStackPrune();
+  const h = DSTACK.length ? DSTACK[DSTACK.length - 1] : null;
+  return !h || h === location.hash ? "" : dBackLabel(h);
+};
+const dSec = (title, body, extra = "", id = "") => `<section class="card"${id ? ` id="${id}"` : ""}><div class="chd wrap"><b>${title}</b>${extra}</div>${body}</section>`;
+const fErr = () => FERR ? `<div class="rn-err">${esc(FERR)}</div>` : "";
+const borrowOf = x => x?.borrow?.since && !x.borrow.returned ? x.borrow : null;
+// 按钮旁的小弹窗：点按钮在它下面弹出说明与「确认 / 取消」，同一时间只开一个（POP 记着是哪个）。点外面或按 Esc 等于取消（closePop）；
+// 里面有输入的（表单：keep）点外面不关，只认 Esc 与「取消」。btn：触发按钮；open：开着；body：说明或表单；go：确认按钮。
+// 宽屏：弹窗超出所在区域（抽屉、主内容区，再与视口取交）左右边时 fitPops 往回挪。窄屏（≤860）弹窗贴在屏幕底部（CSS 定 position: fixed），fitPops 只量软键盘
+// 占掉的高度（--kb）与看得见的高度（--vvh），弹窗随之上移、变矮，确认键不被键盘挡住
+let POP = null;
+let POP_LOCK = false, POP_LOCK_T = 0;
+const POP_IN_SEL = "input:not([type=checkbox]):not([type=radio]), textarea";
+const POP_ACT_SEL = '.pop button, .pop [data-fop], .pop [data-pop-x], .pop [data-when], .pop [role="button"]';
+function isPopTapAct(target) {
+  const ae = document.activeElement, p = ae?.closest?.(".pop");
+  if (!p || !ae.matches?.(POP_IN_SEL)) return false;
+  const act = target?.closest?.(POP_ACT_SEL);
+  return !!(act && act !== ae && act.closest(".pop") === p);
+}
+function popTapLock() {
+  POP_LOCK = true;
+  if (POP_LOCK_T) { clearTimeout(POP_LOCK_T); POP_LOCK_T = 0; }
+  document.body?.classList?.add("pop-tap-lock");
+}
+function popTapUnlock(delay = 0, refit = true) {
+  if (POP_LOCK_T) { clearTimeout(POP_LOCK_T); POP_LOCK_T = 0; }
+  if (!POP_LOCK) return;
+  const done = () => {
+    POP_LOCK = false; POP_LOCK_T = 0;
+    document.body?.classList?.remove("pop-tap-lock");
+    if (refit) fitPops();
+  };
+  if (delay > 0) POP_LOCK_T = setTimeout(done, delay);
+  else done();
+}
+let POP_MENU_TRIGGER = "", FMENU_VP = null;
+const popIs = (k, id) => POP?.k === k && POP.id === id;
+function syncFilterMenuVp() {
+  FMENU_VP = filterMenuViewportBind(FMENU_VP, !!POP?.k?.startsWith("menu:fm:"), () => { if (POP?.k?.startsWith("menu:fm:")) fitPops(); });
+}
+function popClose() { POP = null; popTapUnlock(0, false); syncFilterMenuVp(); }
+const popXBtn = () => `<button type="button" class="btn" data-fop="popx" data-pop-x>${esc(t("common.cancel"))}</button>`;
+const popConfirm = (btn, open, body, go, keep = false, popCls = "") => `<div class="popw">${btn}${open ? `<div class="pop${keep ? " keep" : ""}${popCls ? " " + popCls : ""}" role="dialog">${body}${go == null ? "" : `<div class="pop-b">${go}${popXBtn()}</div>`}</div>` : ""}</div>`;
+// 轻量动作菜单唯一实现（#1109，复用 POP 单例、fitPops 定位与窄屏贴底弹层）：
+// triggerOpts: {label, cls, id, ico, badge, dot, tip, disabled, noCaret, ariaLabel}
+// items: [{group} | {sep: true} | {label, sub, ico, checked, active, badge, dot, danger, disabled, tip, href, drw, id, attrs}]
+// opts.subPops: [{open, body, go, keep, popCls}] —— 允许菜单内危险项或复杂项原地切换为同锚点二次确认/内容浮窗，绝不降低安全门槛
+function _popMenuDotPrio(dot) {
+  if (!dot) return 0;
+  if (String(dot).includes("--bad")) return 3;
+  if (String(dot).includes("--warn")) return 2;
+  return 1;
+}
+function popMenu(menuKey, id, triggerOpts, items, opts = {}) {
+  const trig = triggerOpts || {}, subPops = opts.subPops || [];
+  const clean = [];
+  let pendingGrp = null, hasEnabled = false;
+  for (const raw of items || []) {
+    if (!raw) continue;
+    if (raw.sep) {
+      if (clean.length && !clean[clean.length - 1].sep) clean.push({sep: true});
+      pendingGrp = null;
+      continue;
+    }
+    if (raw.group) {
+      pendingGrp = raw;
+      continue;
+    }
+    if (pendingGrp) {
+      if (clean.length && !clean[clean.length - 1].sep) clean.push({sep: true});
+      clean.push(pendingGrp);
+      pendingGrp = null;
+    }
+    clean.push(raw);
+    if (!raw.disabled) hasEnabled = true;
+  }
+  while (clean.length && clean[clean.length - 1].sep) clean.pop();
+  const activeSub = subPops.find(sp => sp && sp.open) || null;
+  if (!hasEnabled && !activeSub) return "";
+  const fullKey = "menu:" + menuKey, open = popIs(fullKey, id);
+  const triggerId = trig.id || ("pm-" + String(menuKey).replace(/[^a-zA-Z0-9_-]/g, "_") + (id ? "-" + String(id).replace(/[^a-zA-Z0-9_-]/g, "_") : ""));
+  let dot = trig.dot || "";
+  if (!dot) {
+    let bestP = 0;
+    for (const it of clean) {
+      const p = _popMenuDotPrio(it.dot);
+      if (p > bestP) { bestP = p; dot = it.dot; }
+    }
+  }
+  const hasCk = clean.some(it => typeof it.checked === "boolean");
+  const label = trig.label ?? t("common.nav_more");
+  const caret = trig.noCaret ? "" : `<span class="pm-caret" aria-hidden="true">▾</span>`;
+  const expanded = open || !!activeSub;
+  const btn = `<button type="button" class="btn${trig.cls ? " " + trig.cls : ""}" id="${esc(triggerId)}" data-popmenu="${esc(menuKey)}" data-id="${esc(id)}" aria-haspopup="menu" aria-expanded="${expanded}"${trig.ariaLabel ? ` aria-label="${esc(trig.ariaLabel)}"` : ""}${trig.disabled ? " disabled" : ""}${trig.tip && !expanded ? " " + tip(trig.tip) : ""}>${trig.ico ? icon(trig.ico) : ""}${esc(label)}${trig.badge ? " " + trig.badge : ""}${dot ? `<span class="cdot" style="background:${dot}"></span>` : ""}${caret}</button>`;
+  let popHtml = "";
+  if (open) {
+    const body = clean.map(it => {
+      if (it.sep) return `<div class="pm-sep" role="separator"></div>`;
+      if (it.group) return `<div class="pm-grp">${esc(it.group)}</div>`;
+      const cls = `pm-item${it.active || it.checked ? " on" : ""}${it.danger ? " danger" : ""}`;
+      const ck = hasCk ? `<span class="pm-ck" aria-hidden="true">${it.checked ? "✓" : ""}</span>` : "";
+      const ic = it.ico ? `<span class="pm-ico" aria-hidden="true">${icon(it.ico)}</span>` : "";
+      const txt = `<span class="pm-txt"><span class="pm-lbl">${esc(it.label)}</span>${it.sub ? `<span class="pm-sub">${esc(it.sub)}</span>` : ""}</span>`;
+      const tail = (it.badge || it.dot) ? `<span class="pm-tail">${it.badge || ""}${it.dot ? `<span class="cdot" style="background:${it.dot}"></span>` : ""}</span>` : "";
+      const common = `${it.id ? ` id="${esc(it.id)}"` : ""}${it.drw ? ` data-drw="${esc(it.drw)}"` : ""}${it.attrs ? " " + it.attrs : ""}${it.tip ? " " + tip(it.tip) : ""}`;
+      if (it.href && !it.disabled) {
+        return `<a class="${cls}" href="${esc(it.href)}" role="menuitem"${common}>${ck}${ic}${txt}${tail}</a>`;
+      }
+      return `<button type="button" class="${cls}" role="menuitem"${common}${it.disabled ? " disabled" : ""}>${ck}${ic}${txt}${tail}</button>`;
+    }).join("");
+    popHtml = `<div class="pop pop-menu" role="menu">${body}</div>`;
+  } else if (activeSub) {
+    const bHtml = typeof activeSub.body === "function" ? activeSub.body() : (activeSub.body || "");
+    const gHtml = typeof activeSub.go === "function" ? activeSub.go() : activeSub.go;
+    const pCls = `pop${activeSub.keep ? " keep" : ""}${activeSub.popCls ? " " + activeSub.popCls : ""}`;
+    popHtml = `<div class="${pCls}" role="dialog">${bHtml}${gHtml == null ? "" : `<div class="pop-b">${gHtml}${popXBtn()}</div>`}</div>`;
+  }
+  return `<div class="popw">${btn}${popHtml}</div>`;
+}
+// 弹窗里选一个将来的时刻（借卡的约定、改约定、优先的到期都用它）：日期框（type=date）+ 时、分两个下拉（分按 5 分钟一档；已有的值不在档上时另加它那一分），
+// 下面一排小签：「现在」、往后加的相对量（在当前的值上累加，可连点）、清空（不约定、无期限）；再一句“到几点、还有多久”（tsNear、dur）。
+// 不用 datetime-local：有的浏览器只弹日期、时分要手打（Issue #26）。
+// 值记在 POP.until：完整的是 dtLocal 的写法（YYYY-MM-DDTHH:MM），空串是不约定，没填完的是缺了几段的同一写法（如 "T15:25"）；提交时经 whenT 换成 epoch 秒。
+// 刚打开或点了「现在」时值是下一个 5 分钟档（whenNow），POP.wnow 为真：说明行写“请选一个将来的时刻”（不标红），点确认时照样拦下；手改或点 + 就清掉。
+// o.fresh：上面的 POP.wnow；o.cap：最晚截止（借用是对方租期截止），晚于它的说明行写按它截止。
+// 过去的、没填完的（日期只填一半时 value 为空、validity.badInput 为真，不能当成不约定）控件与说明行标红，点确认时 whenStop 拦下
+const dtLocal = t => { if (!t) return ""; const d = new Date(t * 1000); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const whenT = v => { const t = v ? new Date(v).getTime() / 1000 : NaN; return t > 0 ? t : null; };
+const whenHalf = v => !!v && !/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(v);
+const whenPast = v => !!v && !(whenT(v) > Date.now() / 1000);
+const WHEN_ADD = [["admin.fleet_when_add_1h", 1], ["admin.fleet_when_add_3h", 3], ["admin.fleet_when_add_1d", 24], ["admin.fleet_when_add_3d", 72]];
+const WHEN_COMPACT_PRESETS = [["admin.fleet_when_pre_2h", 2], ["admin.fleet_when_pre_1d", 24]];
+function whenSay(v, none, o = {}) {
+  const tv = whenT(v), now = Date.now() / 1000;
+  return whenHalf(v) ? `<span class="bad">${esc(t("admin.fleet_when_half", {empty: o.empty || ""}))}</span>` : !v ? `<span class="mut">${esc(none)}</span>`
+    : o.fresh ? `<span class="${o.stop ? "bad" : "mut"}">${esc(t("admin.fleet_when_fresh"))}</span>`
+    : tv <= now ? `<span class="bad">${esc(t("admin.fleet_when_past", {ts: tsNear(tv)}))}</span>`
+    : `${esc(t("admin.fleet_when_until_a"))}<b>${tsNear(tv)}</b>${esc(t("admin.fleet_when_until_b", {dur: dur(tv - now)}))}` + (o.cap && tv > o.cap ? `<span class="mut">${esc(t("admin.fleet_when_cap", {ts: tsNear(o.cap)}))}</span>` : "");
+}
+const whenBad = (v, o) => whenHalf(v) || (o.fresh ? !!o.stop : whenPast(v));
+function whenPick(id, label, v, empty, none, o = {}) {
+  const [, d = "", h = "", m = ""] = /^([\d-]*)T(\d*):(\d*)$/.exec(v || "") || [];
+  const mins = Array.from({length: 12}, (_, i) => pad(i * 5)).concat(m && +m % 5 ? [m] : []).sort();
+  const sel = (sfx, vals, cur, name) => `<select id="${id}-${sfx}" class="when-in when-t" aria-label="${esc(name)}">${cur ? "" : `<option value="" selected>--</option>`}${
+    vals.map(x => `<option${x === cur ? " selected" : ""}>${x}</option>`).join("")}</select>`;
+  const chip = (text, attr, on, cls = "") => `<button type="button" class="wq${cls}${on ? " on" : ""}" data-when="${id}" ${attr}>${esc(text)}</button>`;
+  const rowHtml = `<div class="when-row"><input type="date" id="${id}" class="when-in when-d" min="${dtLocal(Date.now() / 1000).slice(0, 10)}" value="${esc(d)}">
+      ${sel("h", Array.from({length: 24}, (_, i) => pad(i)), h, t("admin.fleet_when_hour"))}<span class="mut">:</span>${sel("m", mins, m, t("admin.fleet_when_min"))}</div>`;
+  if (o.compact) {
+    const customOpen = !!(o.customOpen || whenHalf(v) || whenPast(v) || o.fresh || (v && !o.preset));
+    const presetBar = `<div class="wqs">${chip(empty, `data-wq="clr"`, !v && !customOpen, " clr")}${WHEN_COMPACT_PRESETS.map(([key, n]) => chip(t(key), `data-preset="${n}"`, !customOpen && o.preset === n)).join("")}${chip(t("admin.fleet_when_custom"), `data-wq="custom"`, customOpen)}</div>`;
+    const customArea = customOpen
+      ? `${rowHtml}<div class="wqs when-add-row">${chip(t("common.tl_now"), `data-wq="now" ${tip(t("admin.fleet_when_now_tip"))}`, o.fresh)}${WHEN_ADD.map(([key, n]) => chip(t(key), `data-add="${n}"`, false)).join("")}</div>`
+      : "";
+    return `<div class="when when-compact${whenBad(v, o) ? " bad" : ""}"><span class="sm">${label}</span>${presetBar}${customArea}
+      <div class="when-say" data-none="${esc(none)}" data-empty="${esc(empty)}" data-cap="${o.cap || ""}">${whenSay(v, none, o)}</div></div>`;
+  }
+  return `<div class="when${whenBad(v, o) ? " bad" : ""}"><label class="sm" for="${id}">${label}</label>
+    ${rowHtml}
+    <div class="wqs">${chip(t("common.tl_now"), `data-wq="now" ${tip(t("admin.fleet_when_now_tip"))}`, o.fresh)}${WHEN_ADD.map(([key, n]) => chip(t(key), `data-add="${n}"`, false)).join("")}${chip(empty, `data-wq="clr"`, !v, " clr")}</div>
+    <div class="when-say" data-none="${esc(none)}" data-empty="${esc(empty)}" data-cap="${o.cap || ""}">${whenSay(v, none, o)}</div></div>`;
+}
+function fitPops() {
+  if (POP_LOCK) return;                                            // 手指正按在 .pop 按钮上：暂缓更新 --kb 与位置，等 click 触发或抬手解锁后再量（#750）
+  const vv = window.visualViewport, root = document.documentElement.style;
+  if (vv) { root.setProperty("--kb", `${Math.max(0, Math.round(innerHeight - vv.height - vv.offsetTop))}px`); root.setProperty("--vvh", `${Math.round(vv.height)}px`); }
+  const [vt, bottom] = visualViewBand();
+  for (const p of document.querySelectorAll(".pop")) {
+    p.style.left = p.style.right = p.style.top = p.style.bottom = p.style.maxHeight = "";           // 每次从没挪过的位置量：宽屏挪过又转到窄屏的，不留着盖过贴底的样式
+    if (getComputedStyle(p).position === "fixed") {
+      if (p.classList?.contains("fm-pop")) filterMenuPlace(p);
+      continue;                                                    // 窄屏贴底的普通弹窗走 CSS --kb/--vvh；筛选浮层统一经 filterMenuPlace 按 visualViewBand 落位
+    }
+    // 所在区域（抽屉、主内容区）与视口取交，左右各留 8px：超出右边往左挪，超出左边往右挪（两边都超出时贴左）。
+    // 统一改 left（right: auto）：向左开（right: 0）与向右开（.pop-l，left: 0）的都挪得动（#143）
+    const a = (p.closest(".db") || document.getElementById("main")).getBoundingClientRect(), r = p.getBoundingClientRect();
+    const lo = Math.max(a.left, 0) + 8, hi = Math.min(a.right, document.documentElement.clientWidth || innerWidth) - 8;
+    const dx = Math.max(lo - r.left, Math.min(0, hi - r.right));
+    const anchor = p.parentElement?.getBoundingClientRect();
+    placePopVert(p, anchor, vt, bottom, {limitHeight: !!p.classList?.contains("fm-pop")});
+    if (dx) { p.style.left = `${p.offsetLeft + dx}px`; p.style.right = "auto"; }
+  }
+}
+
+/* ---------- 首屏共用轻量原语（原自 overview_js/sched.js） ---------- */
+// 调度卡（总览）：放行规则一句话，各项目的份额（权重占比，按近期用了卡或此刻有任务的项目算）与近期用量占比、此刻占几张卡、排队与在等几个、
+// 近 1 天平均等多久（D.sched，overview.sched_view）。权重在胶囊上点 −、+ 直接改（schedW）；加撤优先与暂停在按钮旁的弹窗里，输入记在 POP。都经 POST /sched/…（schedPost）。
+// 优先、暂停（p.focus、p.paused）为 null 或 {until, hosts}：hosts 为 null 是项目级的（主机清单 [sched.focus]、[sched.pause]，所有主机），按钮撤的是它；
+// 只在几台单独下的（labmon pause … --host）列出主机，徽标悬停写撤销命令
+let SMSG = null;
+const wtxt = w => String(+(+w).toFixed(2));
+const pname = id => projName(id, {always: true, plain: true}).trim();
+const flagHosts = f => f.hosts.map(h => hostShort(D.hosts.find(x => x.id === h) || {id: h})).join(t("member.sh_sep_comma"));
+// 优先、暂停的说明：到期，或只在哪几台（单独下的）与撤销命令；暂停另写谁下的，普通用户恢复不了的写找管理员（项目级 #16；
+// 按主机的 paused.by 是 {主机: 谁下的}，#27：不是他下的那几台不给命令）
+function flagTip(k, p) {
+  const f = p[k], what = t(k === "focus" ? "member.sh_ovr_focus" : "member.sh_ovr_pause");
+  const blocked = !f.hosts ? []
+    : k === "focus" && canWrite(p.id) && !canWeight(p.id) ? f.hosts.filter(h => !canUseHost(h))
+    : k === "paused" && f.by && canWrite(p.id) && !canWeight(p.id) ? f.hosts.filter(h => h in f.by && !pauseMine({by: f.by[h]}))
+    : [];
+  if (f.hosts) {
+    const untilPart = f.until ? t("member.sh_flag_until_comma", {ts: tsNear(f.until)}) : "";
+    if (!canWrite(p.id)) {
+      return t("member.sh_flag_host_ro", {hosts: flagHosts(f), what, until: untilPart});
+    }
+    const mine = f.hosts.filter(h => !blocked.includes(h));
+    const parts = [];
+    if (mine.length) parts.push(t("member.sh_flag_host_undo", {hosts: flagHosts({hosts: mine})}));
+    if (blocked.length) parts.push(t(k === "focus" ? "member.sh_flag_host_blocked_focus" : "member.sh_flag_host_blocked_pause", {hosts: flagHosts({hosts: blocked})}));
+    return t("member.sh_flag_host_base", {hosts: flagHosts(f), what, until: untilPart}) + (parts.length ? t("member.sh_sep_semi") + parts.join(t("member.sh_sep_semi")) : "");
+  }
+  const base = f.until ? t("member.sh_flag_until", {ts: tsNear(f.until)}) : t("member.sh_no_expiry");
+  const byPart = k !== "paused" ? "" : (f.by ? t("member.sh_flag_by", {by: f.by}) : canWeight(p.id) ? t("member.sh_flag_by_unknown") : "")
+    + (canWrite(p.id) && !canWeight(p.id) && !pauseMine(f) ? t("member.sh_flag_not_mine") : "");
+  return t("member.sh_flag_global", {base}) + byPart;
+}
+const flagText = (k, p) => p[k].hosts ? t("member.sh_flag_only_hosts", {hosts: flagHosts(p[k])}) : p[k].until ? t("member.sh_flag_until_paren", {ts: tsNear(p[k].until)}) : "";
+const schSb = (p, act, cls, ic, text, hint) => `<button class="btn mini-btn ${cls}" data-sch="${act}" data-p="${esc(p.id)}" ${tip(hint)}>${ic ? icon(ic) : ""}${text}</button>`;
+const schGo = (p, act, text) => `<button class="btn pri" data-sch="${act}" data-p="${esc(p.id)}" ${POP?.busy ? "disabled" : ""}>${esc(POP?.busy ? t("member.sh_saving_now") : text)}</button>`;
+const schErr = () => POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "";
+// 一个项目的权重胶囊「权重 − ×1 +」（调度卡的权重格、项目「管理」抽屉的调度节同一个；#143、#280：不弹浮窗，点一下就改，点数值可内联输入）。
+// −、+ 在 W_STEPS 的相邻档间走（set_weight 认 0 到 1000），现值不在档上的往最近的那一档走；到头的那个键禁用。
+// 点击 −、+ 不锁按钮，立即乐观更新 SWB 并联动 schedOn / shareBar 的「应得份额」，连续点击按 W_DEBOUNCE_MS（350ms）防抖合并成一次 POST /sched/weight；
+// 请求期间若用户又改了新值，旧请求回包（按 seq 核对）不覆盖新值；失败时回滚到上一次已确认权重并提示。写回成功后不强制 collectNow(true)，避免整页闪卡。
+// 后端 sched_view 已优先合并主机清单 [sched.weight]，下次轮询快照确认后 swCur 自动收掉乐观值（最多留 W_HOLD_MS）。
+const W_HOLD_MS = 5 * 60000;
+const W_STEPS = [0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 50, 100, 200, 500, 1000];
+const wStep = (w, d) => d < 0 ? W_STEPS.filter(s => s < w - 1e-9).pop() : W_STEPS.find(s => s > w + 1e-9);
+const SWB = new Map();
+let WED = null;
+function swCur(p) {
+  const e = SWB.get(p.id);
+  if (e && !e.post && !e.timer && (Math.abs(p.w - e.w) < 1e-9 || Date.now() - e.t > W_HOLD_MS)) { SWB.delete(p.id); return null; }
+  return e;
+}
+const swVal = p => { const e = swCur(p); return e ? e.w : p.w; };
+function schedW(p, {compact = false} = {}) {
+  const allowW = canWeight(p?.id);
+  const w = swVal(p), ed = allowW && WED?.pid === p.id;
+  const wTip = t("member.sh_weight_tip");
+  const b = (act, d, ch, what) => { const to = wStep(w, d);
+    return `<button type="button" class="btn wb" data-sch="${act}" data-p="${esc(p.id)}" aria-label="${esc(t("member.sh_weight_aria", {what}))}" ${to == null ? "disabled" : ""} ${tip(to == null ? t(d < 0 ? "member.sh_weight_min" : "member.sh_weight_max") : t("member.sh_weight_to", {what, to: wtxt(to)}))}>${ch}</button>`; };
+  const mid = !allowW ? `<b class="num">×${wtxt(w)}</b>`
+    : ed ? `<input type="text" inputmode="decimal" class="num win" data-win="${esc(p.id)}" value="${esc(WED.val)}" aria-label="${esc(t("member.sh_weight_input_aria"))}" autocomplete="off">`
+    : `<button type="button" class="num wval" data-sch="we" data-p="${esc(p.id)}" aria-label="${esc(t("member.sh_weight_edit_aria"))}" ${tip(t("member.sh_weight_edit_tip"))}>×${wtxt(w)}</button>`;
+  const body = (allowW ? b("wd", -1, "−", t("member.sh_weight_down")) : "") + mid + (allowW ? b("wu", 1, "+", t("member.sh_weight_up")) : "");
+  return compact
+    ? `<span class="flag wcap wcap-c" ${tip(wTip)}>${body}</span>`
+    : `<span class="flag wcap"><span class="k" ${tip(wTip)}>${esc(t("member.sh_col_weight"))}</span>${body}</span>`;
+}
+// 一个项目的优先或暂停唯一规格（schedFlag、schedBtns、总览「调度 ▾」菜单共用，绝不复制状态判定、权限或确认文案）：
+// 优先、撤销优先向项目主人与管理员开放（仅在同一人名下项目间排前，#535）；项目级暂停有了时，「恢复」只给管理员与下暂停的本人（pauseMine，#16）
+function schedFlagSpec(p, k) {
+  if (!p || !canWrite(p.id)) return null;
+  const glob = !!(p[k] && !p[k].hosts);
+  if (k === "paused" && glob && !canWeight(p.id) && !pauseMine(p[k])) return null;
+  const isFocus = k === "focus";
+  const act = isFocus ? (glob ? "uf" : "f") : (glob ? "ur" : "p");
+  const goAct = isFocus ? (glob ? "ufgo" : "fgo") : (glob ? "urgo" : "pgo");
+  const popKey = isFocus ? (glob ? "su" : "sf") : (glob ? "sr" : "sp");
+  const label = isFocus ? t(glob ? "member.sh_act_unfocus" : "member.sh_ovr_focus") : t(glob ? "member.sh_act_resume" : "member.sh_ovr_pause");
+  const cls = glob ? "undo" : "";
+  const ico = isFocus ? (glob ? "undo" : "flag") : (glob ? "play" : "pause");
+  const hint = isFocus
+    ? t(glob ? "member.sh_hint_unfocus" : "member.sh_hint_focus")
+    : t(glob ? "member.sh_hint_resume" : "member.sh_hint_pause");
+  const keep = !glob;
+  const open = popIs(popKey, p.id);
+  const body = () => {
+    if (isFocus) {
+      if (glob) return `${esc(t("member.sh_pop_unfocus", {proj: pname(p.id)}))}${schErr()}`;
+      return `<div class="rn-note"><b>${esc(t("member.sh_pop_focus_title", {proj: pname(p.id)}))}</b>${esc(t("member.sh_pop_focus_note"))}</div>
+      ${whenPick("schu", t("member.sh_col_until"), POP.until, t("member.sh_no_expiry"), t("member.sh_pop_focus_until_tip"), {fresh: POP.wnow, compact: true, customOpen: !!POP.wcustom, preset: POP.wpreset})}${schErr()}`;
+    }
+    if (glob) return `${esc(t("member.sh_pop_resume", {proj: pname(p.id)}))}${schErr()}`;
+    return `<div class="rn-note"><b>${esc(t("member.sh_pop_pause_title", {proj: pname(p.id)}))}</b>${esc(t("member.sh_pop_pause_note"))}</div>
+      ${whenPick("schp", t("member.sh_col_until"), POP.until, t("member.sh_no_expiry"), t("member.sh_pop_pause_until_tip"), {fresh: POP.wnow, compact: true, customOpen: !!POP.wcustom, preset: POP.wpreset})}${schErr()}`;
+  };
+  const go = () => schGo(p, goAct, label);
+  const btnHtml = schSb(p, act, cls, ico, label, hint);
+  const menuItem = {
+    label,
+    ico,
+    attrs: `data-sch="${act}" data-p="${esc(p.id)}"`,
+    tip: hint,
+  };
+  const subPop = {open, keep, body, go};
+  return {glob, act, goAct, popKey, label, cls, ico, tip: hint, keep, open, body, go, btnHtml, menuItem, subPop};
+}
+// 总览「项目与调度」行尾精简控制（#1110）：复用 schedFlagSpec 与 schedW 唯一实现；
+// 常态行收敛进单个「调度 ▾」菜单，已优先或已暂停时外露 1 个紧急解除按钮方便一键解除
+function schedRowControls(p) {
+  if (!p || !canWrite(p.id)) return "";
+  const fSpec = schedFlagSpec(p, "focus"), pSpec = schedFlagSpec(p, "paused");
+  const quickSpec = pSpec?.glob ? pSpec : fSpec?.glob ? fSpec : null;
+  const quickBtn = quickSpec
+    ? popConfirm(quickSpec.btnHtml, quickSpec.open, quickSpec.open ? quickSpec.body() : "", quickSpec.open ? quickSpec.go() : "", quickSpec.keep)
+    : "";
+  const wSub = canWeight(p.id) ? {
+    open: popIs("sw", p.id),
+    keep: true,
+    body: () => `<div class="rn-note"><b>${esc(t("member.sh_pop_w_title", {proj: pname(p.id)}))}</b>${esc(t("member.sh_pop_w_note"))}</div>
+      <div class="row wrap" style="margin-top:8px">${schedW(p)}</div>`,
+    go: `<button type="button" class="btn pri" data-fop="popx" data-pop-x>${esc(t("member.sh_done"))}</button>`,
+  } : null;
+  const items = [];
+  const subPops = [];
+  if (canWeight(p.id)) {
+    items.push({
+      label: t("member.sh_act_adj_weight", {w: wtxt(swVal(p))}),
+      ico: "sliders",
+      attrs: `data-sch="wpop" data-p="${esc(p.id)}"`,
+      tip: t("member.sh_act_adj_weight_tip"),
+    });
+    subPops.push(wSub);
+  }
+  if (fSpec && quickSpec !== fSpec) {
+    items.push(fSpec.menuItem);
+    subPops.push(fSpec.subPop);
+  }
+  if (pSpec && quickSpec !== pSpec) {
+    items.push(pSpec.menuItem);
+    subPops.push(pSpec.subPop);
+  }
+  const menu = popMenu("proj-sched", p.id, {label: t("member.sh_act_sched"), cls: "mini-btn"}, items, {subPops});
+  return (quickBtn || menu) ? `<div class="prow-ctl">${quickBtn}${menu}</div>` : "";
+}
+// 份额（调度卡、总览「项目与调度」与项目「管理」抽屉共用；#23 按人，#455 池成员权重，#797/#832 人层竞争期与项目层本人内部分配解耦）：
+// - 全量活跃项目 on（用过卡、占着卡、排着队），全量活跃人数 n 与总权重 totW；
+// - 竞争期活跃项目 con（有竞争期用量 puse > 0.005，或当前 contended 态在跑/排队），竞争期活跃人数 cn 与总权重 ctotW（合并后端匿名 cpeople_n/cpeople_w）；
+// - 同一人（pk）的项目层 shareBar 只比本人名下多项目全量内部分配（p.use / myUse(pk) 对比 w / sw(pk)），单活跃项目收起项目条；
+// - 人层 personBar 只比竞争期用量占比（puse / cuse_sum 对比 pw / ctotW），低于有效基数 CUSE_MIN_BASE（2 卡·时）时降噪为中性文字。
+const pkOf = p => p.pk ?? null;
+const pwOf = p => (typeof p?.pw === "number" && Number.isFinite(p.pw) && p.pw > 0) ? p.pw : 1;
+const who = p => p.person || t(p.pk ? "member.sh_who_other" : "member.sh_who_unlisted");
+const CUSE_MIN_BASE = 2;
+function schedOn() {
+  const ps = D.sched?.projects || [], contended = !!D.sched?.contended;
+  const on = ps.filter(p => p.use > 0.005 || p.cards || p.queued || p.waiting);
+  const byPk = new Map();
+  for (const p of on) { const k = pkOf(p); if (!byPk.has(k)) byPk.set(k, pwOf(p)); }
+  const localN = byPk.size;
+  const localW = [...byPk.values()].reduce((a, v) => a + v, 0);
+  const n = Number.isInteger(D.sched?.people_n) && D.sched.people_n > 0 ? Math.max(D.sched.people_n, localN) : localN;
+  const totW = typeof D.sched?.people_w === "number" && Number.isFinite(D.sched.people_w) && D.sched.people_w > 0
+    ? Math.max(D.sched.people_w, localW) : (n > localN ? localW + (n - localN) : localW);
+  const isGpuBusy = p => typeof p.gpu_active === "boolean" ? p.gpu_active : !!(p.cards || p.queued || p.waiting);
+  const con = ps.filter(p => (p.puse || 0) > 0.005 || (contended && isGpuBusy(p)));
+  const cByPk = new Map();
+  for (const p of con) { const k = pkOf(p); if (!cByPk.has(k)) cByPk.set(k, pwOf(p)); }
+  const localCN = cByPk.size;
+  const localCW = [...cByPk.values()].reduce((a, v) => a + v, 0);
+  const cn = Number.isInteger(D.sched?.cpeople_n) && D.sched.cpeople_n >= 0 ? Math.max(D.sched.cpeople_n, localCN) : localCN;
+  const ctotW = typeof D.sched?.cpeople_w === "number" && Number.isFinite(D.sched.cpeople_w) && D.sched.cpeople_w > 0
+    ? Math.max(D.sched.cpeople_w, localCW) : (cn > localCN ? localCW + (cn - localCN) : localCW);
+  const myOn = pk => on.filter(p => pkOf(p) === pk);
+  const myUse = pk => ps.filter(p => pkOf(p) === pk).reduce((a, p) => a + (p.use || 0), 0);
+  return {on, su: D.sched?.use_sum || 0, n, totW, con, cn, ctotW, contended,
+          myOn, myUse,
+          sw: pk => myOn(pk).reduce((a, p) => a + swVal(p), 0)};
+}
+// 几个人在用卡（调度卡按人分组、排位解释写不写人都看它）：近期在用的人超过一个
+const schedPeople = () => schedOn().n > 1;
+// 本人名下存在 ≥2 个活跃项目时才展示项目层内部分配条（#832）
+function hasMultiProjShare(p) {
+  if (!p) return false;
+  const {on, myOn} = schedOn();
+  return on.some(x => x.id === p.id) && myOn(pkOf(p)).length > 1;
+}
+function shareBar(p) {
+  const {on, myOn, myUse, sw} = schedOn(), pk = pkOf(p);
+  if (!on.some(x => x.id === p.id)) return `<span class="sm mut">${esc(t("member.sh_no_recent_gpu"))}</span>`;
+  if (myOn(pk).length <= 1) {
+    return `<span class="sm mut" ${tip(t("member.sh_single_proj_tip", {who: who(p), use: g1(p.use)}))}>—</span>`;
+  }
+  const w = swVal(p), ws = sw(pk), pu = myUse(pk), u = pu > 0 ? 100 * p.use / pu : 0;
+  const d = ws > 0 ? 100 * w / ws : null;
+  return d == null ? `<span class="sm mut">${esc(t("member.sh_no_recent_gpu"))}</span>` : `<div class="row" style="flex-wrap:nowrap">${segBar([{w: u, bg: color(p.id)}], {
+    cls: "bar thin sch-sbar", style: "flex:1",
+    tip: t("member.sh_share_bar_tip", {who: who(p), use: g1(p.use), pu: g1(pu), u: Math.round(u), w: wtxt(w), d: Math.round(d), ws: wtxt(ws), ratio: g1(p.use / w)}),
+    marks: `<b class="due" style="left:${d}%"></b>`})}
+    <span class="sm num nw bar-val w-share">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
+}
+// 一个人的「已用 / 应得」（人层竞争期份额唯一实现，#797/#832）：
+// 分子分母严格按竞争期用量（puse / cuse_sum），应得竖线分母仅计竞争期活跃人员（cn / ctotW）；
+// cuse_sum == 0 显式提示独用免记账，低于 CUSE_MIN_BASE（2 卡·时）改中性文字避免小样本极度放大。
+function personBar(ps) {
+  const {su, con, cn, ctotW, contended} = schedOn(), csu = D.sched?.cuse_sum ?? su, use = ps[0].puse || 0, pw = pwOf(ps[0]);
+  const inComp = ps.some(p => con.includes(p));
+  if (csu <= 0.005) {
+    if (contended && inComp) {
+      return `<span class="sm mut num" ${tip(t("member.sh_comp_start_tip", {who: who(ps[0]), use: g1(use), csu: g1(csu), min: CUSE_MIN_BASE}))}>${esc(t("member.sh_comp_start_txt", {use: g1(use), csu: g1(csu)}))}</span>`;
+    }
+    return `<span class="sm mut" ${tip(t("member.sh_comp_none_tip", {who: who(ps[0])}))}>${esc(t("member.sh_comp_none_txt"))}</span>`;
+  }
+  if (!inComp || !ctotW) {
+    return `<span class="sm mut" ${tip(t("member.sh_comp_solo_tip", {who: who(ps[0])}))}>${esc(t("member.sh_comp_solo_txt"))}</span>`;
+  }
+  const d = 100 * pw / ctotW;
+  const weighted = Math.abs(pw - 1) > 1e-6 || (cn > 0 && Math.abs(ctotW - cn) > 1e-6);
+  const rule = weighted ? t("member.sh_comp_rule_weighted", {pw: wtxt(pw), cn, ctotW: wtxt(ctotW), d: Math.round(d)}) : t("member.sh_comp_rule_equal", {cn, d: Math.round(d)});
+  if (csu < CUSE_MIN_BASE) {
+    return `<span class="sm mut num" ${tip(t("member.sh_comp_low_tip", {who: who(ps[0]), use: g1(use), csu: g1(csu), min: CUSE_MIN_BASE, rule}))}>${esc(t("member.sh_comp_start_txt", {use: g1(use), csu: g1(csu)}))}</span>`;
+  }
+  return personShareBar(who(ps[0]), use, csu, 100 * use / csu, d, rule);
+}
+function personShareBar(name, use, csu, u, d, rule) {
+  return `<div class="row" style="flex-wrap:nowrap">${segBar([{w: u, bg: "var(--muted)"}], {
+    cls: "bar thin sch-sbar", style: "flex:1",
+    tip: t("member.sh_person_bar_tip", {name, use: g1(use), csu: g1(csu), u: Math.round(u), rule}),
+    marks: `<b class="due" style="left:${d}%"></b>`})}
+    <span class="sm num nw bar-val w-share">${Math.round(u)}% <span class="mut">/ ${Math.round(d)}%</span></span></div>`;
+}
+function mySchedGroup(ps) {
+  if (!ps?.length) return [];
+  const mePerson = String(ME?.fleet_person || "").trim().toLowerCase();
+  if (mePerson) {
+    const hit = ps.filter(p => String(p.person || "").trim().toLowerCase() === mePerson);
+    if (hit.length) return hit;
+    // 已绑定 fleet_person 的管理员若名下无匹配项目（仅有其他默认管理员/历史无主项目），绝不冒用首组
+    if (ME?.admin) return [];
+  }
+  // 普通用户（后端 _clean_sched 已裁剪仅含本人项目）或未绑定人员/离线预览：仅当列表只含单一人员键时返回该组
+  const pks = new Set(ps.map(pkOf));
+  if (pks.size === 1) return ps;
+  if (ME && !ME.admin) {
+    const first = ps.find(p => p.pk != null) || ps[0];
+    const pk = pkOf(first);
+    return ps.filter(p => pkOf(p) === pk);
+  }
+  return [];
+}
+// 竞争顺位唯一前端辅助（#1151）：优先消费后端 worker.pure.fair_ranks 算好的 crank / crank_n；
+// 旧快照缺少 crank 时用相同「竞争期衰减卡·时 ÷ 人员权重，同分并列（容差 1e-6）」兜底计算，确保算力池页与调度卡同一口径。
+function fairRanksFromEntries(entries) {
+  if (!Array.isArray(entries) || entries.length < 2) return new Map();
+  const scored = entries.map(([k, puse, pw]) => {
+    const rawU = Number(puse);
+    const u = Number.isFinite(rawU) && rawU > 0 ? rawU : 0;
+    const rawW = Number(pw);
+    const w = Number.isFinite(rawW) && rawW > 0 ? rawW : 1;
+    return {k, val: u / w, ks: k == null ? "" : String(k)};
+  });
+  scored.sort((a, b) => a.val - b.val || a.ks.localeCompare(b.ks));
+  const ranks = new Map();
+  let prev = null, rank = 0;
+  scored.forEach((it, idx) => {
+    if (prev == null || Math.abs(it.val - prev) > 1e-6) {
+      rank = idx + 1;
+      prev = it.val;
+    }
+    ranks.set(it.k, rank);
+  });
+  return ranks;
+}
+function schedFairRanks() {
+  const S = D.sched, ps = S?.projects || [];
+  if (!S || !ps.length) return {ranks: new Map(), total: 0};
+  if (typeof S.crank_n === "number") {
+    const total = Number.isInteger(S.crank_n) && S.crank_n >= 2 ? S.crank_n : 0;
+    const ranks = new Map();
+    if (total >= 2) {
+      for (const p of ps) {
+        if (Number.isInteger(p.crank) && p.crank >= 1) ranks.set(pkOf(p), p.crank);
+      }
+    }
+    return {ranks, total};
+  }
+  const {con} = schedOn();
+  const seen = new Map();
+  for (const p of con) {
+    const k = pkOf(p);
+    if (!seen.has(k)) seen.set(k, [k, p.puse || 0, pwOf(p)]);
+  }
+  const list = [...seen.values()];
+  return {ranks: fairRanksFromEntries(list), total: list.length >= 2 ? list.length : 0};
+}
+function fairRankTip(rank, total, puse, pw, hlH, scopeLabel = "") {
+  const hasPuse = typeof puse === "number" && Number.isFinite(puse);
+  const u = hasPuse ? Math.max(0, puse) : null;
+  const w = typeof pw === "number" && Number.isFinite(pw) && pw > 0 ? pw : 1;
+  const hl = wtxt(hlH || D.sched?.hl_h || 24);
+  const prefix = scopeLabel ? `${scopeLabel}` : "";
+  const curLine = u != null
+    ? t("member.sh_frank_cur", {u: g1(u), w: wtxt(w), val: g1(u / w)})
+    : t("member.sh_frank_cur_empty");
+  return t("member.sh_frank_tip", {scope: prefix, rank, total, hl, cur: curLine});
+}
+function fairRankBadge(rank, total, puse, pw, hlH, {prefix = "", cls = "", scopeLabel = ""} = {}) {
+  if (!(Number.isInteger(rank) && rank >= 1 && Number.isInteger(total) && total >= 2)) return "";
+  const tone = rank === 1 ? "b-ok" : "b-mute";
+  const txt = prefix ? `${prefix} #${rank} / ${total}` : `#${rank}`;
+  return `<span class="badge ${tone} num fair-rk${cls ? " " + cls : ""}" ${tip(fairRankTip(rank, total, puse, pw, hlH, scopeLabel))}>${txt}</span>`;
+}
+// 总览「项目与调度」卡与普通用户算力池页调度卡共用（#832/#1151）：多人活跃或存在竞争时顶部紧凑露出「我的竞争期份额」（复用唯一 personBar + 顺位与衰减账面）
+function myPersonShareStrip(ps) {
+  const S = D.sched;
+  if (!S || !ps?.length) return "";
+  const {n, cn} = schedOn();
+  if (!(n > 1 || cn > 1 || S.contended)) return "";
+  const g = mySchedGroup(ps);
+  if (!g.length) return "";
+  const pw = pwOf(g[0]), use = Number(g[0].puse || 0), hlH = S.hl_h ?? 24;
+  const pwBadge = Math.abs(pw - 1) > 1e-6 ? ` <span class="badge b-ok" ${tip(t("member.sh_my_pw_tip", {w: wtxt(pw)}))}>×${wtxt(pw)}</span>` : "";
+  const {ranks, total} = schedFairRanks();
+  const rk = ranks.get(pkOf(g[0]));
+  const rkBadge = rk != null ? ` ${fairRankBadge(rk, total, use, pw, hlH, {prefix: t("member.sh_comp_rank_lbl"), cls: "my-cshare-rk"})}` : "";
+  const cuseNote = `<span class="sm mut num nw my-cshare-use" ${tip(t("member.sh_my_cuse_tip", {u: g1(use), hl: wtxt(hlH)}))}>${esc(t("member.sh_my_cuse_txt", {u: g1(use), hl: wtxt(hlH)}))}</span>`;
+  return `<div class="my-cshare"><span class="sm nw"><b>${esc(t("member.sh_my_cshare_title"))}</b>${pwBadge}${rkBadge}</span><div class="my-cshare-bar">${personBar(g)}</div>${cuseNote}</div>`;
+}
+function canShareHost(h) {
+  return !!ME?.admin && canOps() && h.can_share !== false && !h.pool_id && !h.returned && isLocalDiskHost(h)
+    && hostCaps(h).tenancy === "public" && !hostCaps(h).pool && hostSupports(h, "shared_board").ok;
+}
+function poolMaxCardFreeMb(p) {
+  if (p && typeof p.max_card_free_mb === "number" && Number.isFinite(p.max_card_free_mb) && p.max_card_free_mb >= 0) {
+    return p.max_card_free_mb;
+  }
+  return null;
+}
+function floorGibText(mb) {
+  const v = Math.floor(Math.max(0, Number(mb) || 0) * 10 / 1024) / 10;
+  return v.toFixed(1);
+}
+// 算力池页双视角视图组件（#1120）：严格消费后端唯一聚合字段（user_stats / my_stat / active_w / contended / sched_free_gpus / queue.queued_total），不重复推导统计
+const gpuNum = v => { const n = Number(v || 0); return Number.isFinite(n) ? String(+(n.toFixed(2))) : "0"; };
+function poolQueuedTotal(p) {
+  const q = p?.queue || {};
+  if (typeof q.queued_total === "number") return q.queued_total;
+  if (typeof q.items_total === "number") return q.items_total;
+  if (Array.isArray(q.items)) return q.items.filter(w => !w?.hold).length;
+  return Number(p?.queued || 0);
+}
+function poolSchedFreeGpus(p) {
+  if (typeof p?.sched_free_gpus === "number") return Math.max(0, Math.min(Number(p.gpus || 0), p.sched_free_gpus));
+  const hs = Array.isArray(p?.hosts) ? p.hosts : [];
+  if (hs.length) return hs.reduce((a, h) => h.online && !h.drain && !h.returned ? a + Math.max(0, Number(h.free_gpus || 0)) : a, 0);
+  return Math.max(0, Number(p?.free_gpus || 0));
+}
+function poolFutureTs(t, now) {
+  return Number.isFinite(t) && t > now ? t : null;
+}
+function poolLoadSignal(p, now) {
+  const free = poolSchedFreeGpus(p), share = p.shareable_cards || 0, backlog = p.queue?.backlog || 0;
+  const next = poolFutureTs(p.next_free_ts, now), drain = poolFutureTs(p.drain_ts, now);
+  const queued = poolQueuedTotal(p);
+  const state = (level, label) => ({level, label, free, share, backlog, queued, next, drain});
+  if (!(p.online > 0) || !p.gpus || (!free && p.running === 0)) return state("off", t("member.sh_pl_off"));
+  if (free) return state("ok", t("member.sh_pl_ready"));
+  if (share > 0 && !(backlog > 0)) return state("ok", t("member.sh_pl_share"));
+  if (next && next - now <= 3600) return state("warn", t("member.sh_pl_free_soon", {dur: dur(next - now)}));
+  if (share > 0) return state("warn", t("member.sh_pl_share_q"));
+  if (drain && drain - now <= 7200) return state("warn", t("member.sh_pl_light_q"));
+  return state("bad", next ? t("member.sh_pl_busy") : queued || backlog ? t("member.sh_pl_full_q") : t("member.sh_pl_full"));
+}
+function poolLoadBadge(p, now, {showName = false} = {}) {
+  const {level, label, free, share, backlog, queued, next, drain} = poolLoadSignal(p, now);
+  const memory = p.shareable_max_free_mb;
+  const detail = [
+    t("member.sh_pl_tip_free", {prefix: showName ? p.label + " " : "", n: free}),
+    share > 0 ? t("member.sh_pl_tip_share", {n: share}) + (memory ? t("member.sh_pl_tip_mem", {gb: floorGibText(memory)}) : "") : "",
+    p.sharedHost ? t("member.sh_pl_tip_q_host", {q: queued}) : t("member.sh_pl_tip_q_pool", {q: queued, b: backlog}),
+    next ? t("member.sh_pl_tip_next", {ts: tsNear(next)}) : "",
+    drain ? t("member.sh_pl_tip_drain", {ts: tsNear(drain)}) : "",
+  ].filter(Boolean).join(t("member.sh_sep_comma_full"));
+  return `<span class="pool-load pool-load-${level}" ${tip(detail + t("member.sh_period"))}>${esc(label)}</span>`;
+}
+function poolUserViewData(p, hostsById = null) {
+  const totalGpus = Math.max(0, Number(p.gpus || 0));
+  const freeGpus = Math.max(0, Math.min(totalGpus, Number(p.free_gpus || 0)));
+  const schedFreeGpus = Math.min(freeGpus, poolSchedFreeGpus(p));
+  const usedGpus = Math.max(0, totalGpus - freeGpus);
+  const poolQueued = poolQueuedTotal(p);
+  const maxFree = p.max_free_gpus != null
+    ? Math.max(0, Number(p.max_free_gpus))
+    : (p.hosts || []).reduce((m, h) => h.online && !h.drain && !h.returned ? Math.max(m, Number(h.free_gpus || 0)) : m, 0);
+  const ms = p.my_stat && typeof p.my_stat === "object" ? p.my_stat : null;
+  const myGpus = ms ? Math.max(0, Math.min(usedGpus, Number(ms.gpus || 0))) : null;
+  const hlH = Number(p.hl_h) > 0 ? Number(p.hl_h) : (D.sched?.hl_h ?? 24);
+  const poolCrankN = Number.isInteger(p.crank_n) && p.crank_n >= 2 ? p.crank_n
+    : (ms && Number.isInteger(ms.crank_n) && ms.crank_n >= 2 ? ms.crank_n : 0);
+  const myCrank = ms && Number.isInteger(ms.crank) && ms.crank >= 1 && poolCrankN >= 2 ? ms.crank : null;
+  const myPuse = ms && typeof ms.puse === "number" && Number.isFinite(ms.puse) ? Math.max(0, ms.puse) : null;
+  const hasStats = Array.isArray(p.user_stats);
+  const stats = hasStats ? p.user_stats.map(r => {
+    const gpus = Math.max(0, Number(r?.gpus || 0));
+    const queued = Math.max(0, Number(r?.queued || 0));
+    if (r?.anon) {
+      return {
+        anon: true,
+        other: true,
+        self: false,
+        gpus,
+        queued,
+        active: typeof r.active === "boolean" ? r.active : gpus > 0,
+      };
+    }
+    const isSelf = !!r?.self;
+    const isOther = !isSelf && !!r?.other;
+    // 他人缺失 crank / puse 时严禁回退到本人数据（#1187）：缺项保持 null 显示「—」
+    const rCrank = Number.isInteger(r?.crank) && r.crank >= 1 && poolCrankN >= 2 ? r.crank : (isSelf ? myCrank : null);
+    const rPuse = typeof r?.puse === "number" && Number.isFinite(r.puse) ? Math.max(0, r.puse) : (isSelf ? myPuse : null);
+    const rWeight = typeof r?.weight === "number" && Number.isFinite(r.weight) && r.weight > 0 ? r.weight : null;
+    const rDeserved = typeof r?.deserved === "number" && Number.isFinite(r.deserved) ? Math.max(0, r.deserved) : null;
+    return {
+      anon: false,
+      other: isOther,
+      self: isSelf,
+      user: isSelf ? String(r?.user || "") : "",
+      name: String(r?.name || (isSelf ? (r?.user || t("member.sh_me")) : t("member.sh_other_member"))),
+      gpus,
+      running: Math.max(0, Number(r?.running || 0)),
+      queued,
+      weight: rWeight,
+      deserved: rDeserved,
+      active: typeof r?.active === "boolean" ? r.active : gpus > 0,
+      puse: rPuse,
+      crank: rCrank,
+    };
+  }) : [];
+  const idleOtherCount = typeof p.idle_other_count === "number" && p.idle_other_count > 0
+    ? Math.floor(p.idle_other_count) : 0;
+  const nextFreeTs = typeof p.next_free_ts === "number" && Number.isFinite(p.next_free_ts) ? p.next_free_ts : null;
+  const maxCardFreeMb = poolMaxCardFreeMb(p);
+  return {
+    totalGpus, freeGpus, schedFreeGpus, usedGpus, poolQueued, maxFree,
+    hasStat: !!ms,
+    hasStats, stats, idleOtherCount,
+    myGpus,
+    myRunning: ms ? Number(ms.running || 0) : null,
+    myQueued: ms ? Number(ms.queued || 0) : null,
+    myWeight: ms && Number(ms.weight) > 0 ? Number(ms.weight) : 1,
+    deservedAll: ms ? Math.max(0, Number(ms.deserved_all || 0)) : null,
+    deservedActive: ms ? Math.max(0, Number(ms.deserved_active || 0)) : null,
+    activeW: typeof p.active_w === "number" ? p.active_w : 0,
+    contended: !!p.contended,
+    crankN: poolCrankN,
+    myCrank,
+    myPuse,
+    hlH,
+    rankScope: t(p.sharedHost ? "member.sh_scope_host" : "member.sh_scope_pool"),
+    nextFreeTs,
+    maxCardFreeMb,
+    otherGpus: myGpus != null ? Math.max(0, +(usedGpus - myGpus).toFixed(2)) : usedGpus,
+  };
+}
+function sharedHosts() {
+  return (D.hosts || []).filter(h => h.shared_board && !h.pool_id && !hostCaps(h).pool && hostSupports(h, "shared_board").ok);
+}
+// 调度规则短句唯一生成（#789、#1159：总览「项目与调度」融合卡与算力池页「调度」卡共用；算法说明统一走 helpTip("sched")）
+function schedRuleMeta(ps) {
+  const {on: allOn} = schedOn();
+  const on = allOn.filter(p => ps.includes(p)), fo = ps.filter(p => p.focus), pa = ps.filter(p => p.paused), many = schedPeople();
+  // 按人分组（#23）：pk 相同的排在一起，组按这人近期用量合计从小到大（与放行的先后一致），组内照原顺序
+  // 普通用户只下发本人项目（#441），groups.length <= 1 时不再渲染多余的人分组头与空「按人轮流」副标题
+  const groups = [];
+  for (const p of ps) { const g = groups.find(g => pkOf(g[0]) === pkOf(p)); g ? g.push(p) : groups.push([p]); }
+  const grouped = many && groups.length > 1;
+  const gUse = g => g[0].puse;
+  if (grouped) groups.sort((a, b) => gUse(a) / pwOf(a[0]) - gUse(b) / pwOf(b[0]));
+  const list = g => (g.some(p => on.includes(p)) ? g.filter(p => on.includes(p)) : g).map(p => `${esc(pname(p.id))} ×${wtxt(swVal(p))}`).join(t("member.sh_sep_comma"));
+  const activeGroups = groups.filter(g => g.some(p => on.includes(p)));
+  const foJoined = fo.map(p => esc(pname(p.id) + flagText("focus", p))).join(t("member.sh_sep_comma"));
+  const paJoined = pa.map(p => esc(pname(p.id) + flagText("paused", p))).join(t("member.sh_sep_comma"));
+  const rule = [fo.length ? t(many ? "member.sh_rule_focus_many" : "member.sh_rule_focus", {list: foJoined}) : "",
+    grouped && activeGroups.length ? t("member.sh_rule_by_person", {list: activeGroups.map(g => `${esc(who(g[0]))}${Math.abs(pwOf(g[0]) - 1) > 1e-6 ? ` ×${wtxt(pwOf(g[0]))}` : ""}${t("member.sh_colon")}${list(g)}`).join(t("member.sh_sep_semi"))})
+      : t(fo.length ? "member.sh_rule_rest_share" : "member.sh_rule_share", {list: (on.length ? on : ps).map(p => `${esc(pname(p.id))} ×${wtxt(swVal(p))}`).join(t("member.sh_sep_comma"))}),
+    pa.length ? t("member.sh_rule_paused", {list: paJoined}) : ""].filter(Boolean).join(t("member.sh_sep_semi"));
+  const flagSummary = [
+    fo.length ? t("member.sh_flag_sum_focus", {list: foJoined}) : "",
+    pa.length ? t("member.sh_flag_sum_paused", {list: paJoined}) : "",
+  ].filter(Boolean).join(" · ");
+  return {on, fo, pa, many, groups, grouped, gUse, rule, flagSummary};
+}
+// 等待表的排位解释：worker 的 admit 逐条比的（fair_key：这人的用量、同一人里的优先、用量 ÷ 权重、先来先跑；屏障），同一台主机上排在它前面的是谁
+// 普通用户视角下 D.sched.projects 不含他人项目（#441）：元数据不可见时省略权重与归属，不误写默认「权重 1」或「看板上没有的项目」
+function rankTip(x, ws) {
+  if (x?.colab_wait && typeof colabRankTip === "function") return colabRankTip(x, D.generated || Date.now() / 1000);
+  const cap = D.sched?.cap_min ?? 30;
+  const isPoolRow = x.pool_id != null;
+  if (isOtherJob(x)) {
+    const sm = waitStateMeta(x);
+    const rN = isPoolRow ? (x.pool_rank ?? null) : (x.pos?.n ?? null);
+    const oLbl = otherJobLabel(x, "wait");
+    const lines = [rN != null ? t("member.sh_rt_other_rank", {lbl: oLbl, n: rN}) : oLbl];
+    if (x.pos?.barrier) lines.push(t("member.sh_rt_barrier_short", {cap}));
+    if (x.since) lines.push(t("member.sh_waited_dur", {dur: dur(D.generated - x.since)}));
+    lines.push(t("member.sh_rt_state", {why: sm.why}));
+    return lines.join("\n");
+  }
+  if (!x.pos) {
+    if (x.held) return t(x.held === "paused" ? "member.sh_rt_held_paused" : "member.sh_rt_held_ovr");
+    if (x.dep) return t("member.sh_rt_dep");
+    if (x.backlog) return t(x.pool_rank != null ? "member.sh_rt_backlog_rank" : "member.sh_rt_backlog", {n: x.pool_rank});
+    return "";
+  }
+  const P = x.pos;
+  const rankN = isPoolRow ? (x.pool_rank ?? P.n) : P.n;
+  const same = isPoolRow
+    ? ws.filter(y => y.pool_id === x.pool_id && (y.pool_rank != null || y.pos))
+    : ws.filter(y => !y.pool_id && y.h && y.h === x.h && y.pos);
+  const prev = isPoolRow && x.pool_rank != null
+    ? same.find(y => y.pool_rank === x.pool_rank - 1)
+    : same.find(y => y.pos?.n === P.n - 1);
+  const sp = y => !isOtherJob(y) && D.sched?.projects?.find(p => p.id === y.project), sx = sp(x), sprev = prev && sp(prev), many = schedPeople();
+  const mate = !!prev && !isOtherJob(prev) && (prev.project === x.project || (!!sx && !!sprev && pkOf(sprev) === pkOf(sx)));
+  const prevName = !prev ? "" : isOtherJob(prev) ? otherJobLabel(prev, "wait") : (prev.project === x.project ? prev.name : pname(prev.project));
+  const pp = prev?.pos;
+  const weighted = pp?.pw || P.pw ? t("member.sh_rt_weighted_note") : "";
+  const ahead = !prev ? t("member.sh_rt_none_ahead")
+    : isOtherJob(prev) ? t("member.sh_rt_ahead_other", {name: prevName, barrier: pp?.barrier ? t("member.sh_rt_barrier_paren") : ""})
+    : !pp ? t("member.sh_rt_ahead_simple", {name: prevName})
+    : pp.owner_prio && !P.owner_prio ? t("member.sh_rt_ahead_owner", {proj: pname(prev.project)})
+    : !mate && (pp.puse ?? 0) < (P.puse ?? 0) - 1e-9
+      ? (sprev ? t("member.sh_rt_ahead_person", {proj: pname(prev.project), who: who(sprev), weighted, a: g1(pp.puse), b: g1(P.puse)})
+               : t("member.sh_rt_ahead_member", {proj: pname(prev.project), weighted: P.pw ? t("member.sh_rt_weighted_note") : "", a: g1(pp.puse), b: g1(P.puse)}))
+    : pp.focus && !P.focus ? t("member.sh_rt_ahead_focus", {proj: pname(prev.project)})
+    : prev.project === x.project ? t("member.sh_rt_ahead_same", {name: prev.name}) : (pp.ratio != null && P.ratio != null && pp.ratio < P.ratio) ? t("member.sh_rt_ahead_ratio", {proj: pname(prev.project), r: pp.ratio}) : (pp.ratio ?? P.ratio) != null ? t("member.sh_rt_ahead_tie", {proj: pname(prev.project), r: pp.ratio ?? P.ratio}) : t("member.sh_rt_ahead_fifo", {proj: pname(prev.project)});
+  const hostObj = x.h || waitHostById(x.host);
+  const where = isPoolRow ? (x.pool_label || t("member.sh_pool_fallback")) : (hostObj ? hostShort(hostObj) : t("member.sh_host_fallback"));
+  const headLine = isPoolRow
+    ? t("member.sh_rt_head_pool", {where, rank: rankN, tot: same.length, hostRank: x.pool_rank != null && P.n != null && x.pool_rank !== P.n ? t("member.sh_rt_host_rank", {n: P.n}) : ""})
+    : t("member.sh_rt_head_host", {where, tot: same.length, rank: P.n});
+  const ownerTxt = sx ? who(sx) : t("member.sh_member_fallback");
+  return [headLine,
+    ...(P.owner_prio ? [t("member.sh_rt_owner_prio")] : []),
+    ...(many && P.puse != null ? [P.pw && Math.abs(P.pw - 1) > 1e-9
+      ? t("member.sh_rt_cmp_weighted", {who: ownerTxt, w: wtxt(P.pw), u: g1(P.puse)})
+      : t("member.sh_rt_cmp_plain", {who: ownerTxt, u: g1(P.puse)})] : []),
+    P.focus ? t(many ? "member.sh_rt_focus_many" : "member.sh_rt_focus", {proj: pname(x.project)}) : t("member.sh_rt_no_focus"),
+    ...(P.ratio != null ? [t("member.sh_rt_ratio_line", {proj: pname(x.project), r: P.ratio, w: sx ? t("member.sh_rt_w_paren", {w: wtxt(swVal(sx))}) : "", ahead})] : [ahead]),
+    t("member.sh_waited_dur", {dur: x.since ? dur(D.generated - x.since) : "—"})
+      + (P.barrier ? t("member.sh_rt_barrier_full", {cap})
+      : (P.behind || P.behind_person) ? t("member.sh_rt_behind", {who: behindDesc(P, pname), cap})
+      : P.hold_host ? t("member.sh_rt_hold_host", {host: P.hold_host})
+      : (x.since && D.generated - x.since < cap * 60) ? t("member.sh_rt_under_cap", {cap}) : ""),
+    t("member.sh_rt_waiting_for", {why: x.why})].join("\n");
+}
+// 批量 renew/ka 中单台是否已完整恢复成功（对应后端 fleetops._srv(sid, ka=True)）：
+// 已成功的单台在批操作继续处理后续主机或后续主机报错停下时，绝不继承整批 active / error 状态（#1152）
+function renewOpDone(op, id) {
+  if (!op || !id || !["renew", "ka"].includes(op.kind)) return false;
+  return !!ownProp(op.servers, id)?.ka;
+}
+// 判定单台在 renew/ka 批操作中是否属于本次报错的受影响主机（#1152）：
+// 后端 fleetops.start 会为全部 ids 预置空字典 {}（如 {A:{ka:true}, B:{stopped:true}, C:{}}），
+// 故仅当 op.servers[k] 存在非空进度键时才算已开始执行：
+// 1. 已 ka=true 恢复成功的单台不算失败；
+// 2. 已开始执行且未 ka 的单台算失败，尚未轮到的后续主机（空字典或缺失）不背锅；
+// 3. 已开始记录全为 ka=true（下一台在写 _srv 前即抛错）时，按 op.ids 顺序归因给首个未完成单台；
+// 4. 全部均为空字典/未开始时：run_ka 归因给首台 ids[0]，run_renew（登录/核对前置失败）归因给全批。
+function renewOpFailedFor(op, id) {
+  if (!op || !op.error || !id || !["renew", "ka"].includes(op.kind)) return false;
+  const ids = Array.isArray(op.ids) ? op.ids : [];
+  if (!ids.includes(id) || renewOpDone(op, id)) return false;
+  const srvs = op.servers && typeof op.servers === "object" ? op.servers : {};
+  const hasProgress = k => {
+    const rec = ownProp(srvs, k);
+    return !!(rec && typeof rec === "object" && Object.keys(rec).length > 0);
+  };
+  const started = ids.filter(hasProgress);
+  if (!started.length) return op.kind === "ka" ? ids[0] === id : true;
+  const inFlight = started.filter(k => !renewOpDone(op, k));
+  if (inFlight.length) return inFlight.includes(id);
+  const nextId = ids.find(k => !renewOpDone(op, k));
+  return nextId === id;
+}
+// 这台主机当前未完成或实际出错停下的续租/恢复操作（已成功单台与未轮到单台均不继承其他主机失败）
+function renewOp(id) {
+  const op = fops().op;
+  if (!id || !op?.steps || !["renew", "ka"].includes(op.kind) || !(op.ids || []).includes(id)) return null;
+  if (renewOpDone(op, id)) return null;
+  if (!op.active && op.error && !renewOpFailedFor(op, id)) return null;
+  return op;
+}
+function renewChip(h, {skipIncluded = true} = {}) {
+  if (!h || typeof h !== "object") return "";
+  const run = renewOpForHost(h), r = h.renew && typeof h.renew === "object" ? h.renew : null, sx = srvForHost(h);
+  if (run?.active) {
+    const lbl = t(run.auto_mode ? "member.sh_rn_auto_active" : "member.sh_rn_active");
+    return `<span class="badge b-warn" ${tip(t(run.auto_mode === "force" ? "member.sh_rn_tip_force" : run.auto_mode === "gentle" ? "member.sh_rn_tip_gentle" : "member.sh_rn_tip_manual"))}>${esc(lbl)}</span>`;
+  }
+  if (needsKa(sx)) return `<span class="badge b-warn">${esc(t("member.sh_rn_need_ka"))}</span>`;
+  if (run?.error) return `<span class="badge b-bad">${esc(t("member.sh_rn_stopped"))}</span>`;
+  if (skipIncluded) {
+    const skb = skipBadge(sx) || skipBadge(h);
+    if (skb) return skb;
+  }
+  if (!r) {
+    return h.auto_res?.off ? `<span class="badge b-mute" ${tip(t("member.sh_rn_no_autores_tip"))}>${esc(t("member.sh_rn_no_autores"))}</span>` : "";
+  }
+  const drainRaw = finiteNum(r.drain_s), endRaw = finiteNum(r.end), dlRaw = finiteNum(r.deadline);
+  const drainH = drainRaw != null && drainRaw > 0
+    ? +(drainRaw / 3600).toFixed(1)
+    : (endRaw != null && dlRaw != null && endRaw > dlRaw
+      ? +((endRaw - dlRaw) / 3600).toFixed(1)
+      : (finiteNum(fops().auto_renew?.drain_h) ?? 2));
+  const dlTxt = safeTs(r.deadline);
+  const why = `${t(r.auto ? "member.sh_rn_auto_res" : "member.sh_rn_manual_res")}${t("member.sh_colon")}${r.why || ""}${dlTxt && r.mode !== "deadline" ? "\n" + t("member.sh_rn_dl_note", {ts: dlTxt, h: drainH}) : ""}`;
+  const stage = typeof r.stage === "string" && r.stage
+    ? r.stage
+    : (r.state === "held" ? "held" : r.state === "ready" ? "ready" : r.mode === "drain" ? "draining" : r.mode === "deadline" ? "deadline" : "");
+  if (stage === "held" || r.state === "held") return `<span class="badge b-warn" ${tip(r.why || "")}>${esc(t("member.sh_rn_held"))}</span>`;
+  if (stage === "renewing") return `<span class="badge b-warn" ${tip(r.why || t("member.sh_rn_auto_active"))}>${esc(t("member.sh_rn_auto_active"))}</span>`;
+  if (stage === "grace_stop") return `<span class="badge b-warn" ${tip(r.why || t("member.sh_rn_grace_tip"))}>${esc(t("member.sh_rn_grace"))}</span>`;
+  if (stage === "draining") return `<span class="badge b-warn" ${tip(why)}>${esc(t("member.sh_rn_draining"))}</span>`;
+  if (stage === "ready" || r.state === "ready") return `<span class="badge b-warn" ${tip(r.why || "")}>${esc(t("member.sh_rn_ready"))}</span>`;
+  if (stage === "deadline") return `<span class="badge b-mute" ${tip(why)}>${esc(t("member.sh_rn_deadline"))}</span>`;
+  return `<span class="badge b-mute" ${tip(why)}>${esc(t("member.sh_rn_reserve"))}</span>`;
+}
+// 新作业已运行后，能否继续恢复只看当前登记的标记。操作回执可随时收起或被覆盖。
+const needsKa = x => !!(x && ownProp(fops().boot, x.id)?.needs_ka);
+
+/* ---------- 首屏共用轻量原语（原自 overview_js/colab.js） ---------- */
+/** @type {{user: string | null, scope: string, invitations: any[] | null, myDriveByPool: Record<string, any>, loading: boolean, loaded: boolean, err: string | null, at: number, reqId: number, busyKey: string | null, snapCount: number | null}} */
+const COLAB_LIVE = {user: null, scope: "", invitations: null, myDriveByPool: {}, loading: false, loaded: false, err: null, at: 0, reqId: 0, busyKey: null, snapCount: null};
+/** 读取 `/overview.json` 快照中的待接受邀请数（未提供时返回 null）。 */
+function colabSnapInvitationCount() {
+  return typeof D?.colab_invitation_count === "number" && Number.isFinite(D.colab_invitation_count)
+    ? Math.max(0, Math.floor(D.colab_invitation_count))
+    : null;
+}
+/** 获取当前用户待接受邀请数量（用于导航红点与提示；若快照计数已变动则立即以最新快照为准，不被旧缓存遮蔽）。 */
+function colabInvitationCount() {
+  const snapCnt = colabSnapInvitationCount();
+  if (LIVE && ME?.name && COLAB_LIVE.user === ME.name && Array.isArray(COLAB_LIVE.invitations)) {
+    if (snapCnt === null || COLAB_LIVE.snapCount === snapCnt) {
+      return COLAB_LIVE.invitations.length;
+    }
+    return snapCnt;
+  }
+  if (snapCnt !== null) return snapCnt;
+  if (Array.isArray(D?._colab_invitations)) return D._colab_invitations.length;
+  return 0;
+}
+/**
+ * 统一解析 Colab 池供给健康、冻结与结果抢救状态（唯一前端判定入口）：
+ * - 严格直接消费后端字段，不在前端重算阈值，也不为普通成员补齐池主专属字段；
+ * - 优先级：结果抢救 → 释放未确认且有计费风险 → 供给端离线且有托管卡 → 主备切换冻结 → 恢复核对中/离线无卡/短时异常 → 正常。
+ * @param {any} pool
+ * @param {number} [now]
+ */
+function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
+  const isOwner = !!pool?.is_owner;
+  const provInfo = pool?.provider_info || pool?.provider || null;
+  const providerOnline = pool?.provider_online === true;
+  const providerFrozen = pool?.provider_frozen === true;
+  const leaseFrozen = !!(pool?.lease_frozen ?? pool?.grab_progress?.lease_frozen ?? pool?.grab?.lease_frozen);
+  const rawStatus = typeof pool?.provider_status === "string" ? pool.provider_status : "";
+  const hasExplicitStatus = ["online", "stale", "offline", "reconciling"].includes(rawStatus);
+  const providerStatus = hasExplicitStatus ? rawStatus : (providerFrozen ? "offline" : (providerOnline ? "online" : "offline"));
+  const configured = provInfo && typeof provInfo.configured === "boolean" ? provInfo.configured : null;
+  const lastSeen = provInfo && typeof provInfo.last_seen === "number" && Number.isFinite(provInfo.last_seen) ? provInfo.last_seen : null;
+  const isUnconfigured = !providerOnline && !providerFrozen && configured === false && lastSeen == null;
+
+  // 普通成员严格不读池主风险字段，绝不从其他缓存推断或补齐
+  const supplyAlert = isOwner && typeof pool?.supply_alert === "string" ? pool.supply_alert : null;
+  const managedUnconfirmed = isOwner && typeof pool?.managed_unconfirmed === "number" && Number.isFinite(pool.managed_unconfirmed)
+    ? Math.max(0, Math.round(pool.managed_unconfirmed))
+    : 0;
+  const guardedCount = isOwner && typeof pool?.guarded_count === "number" && Number.isFinite(pool.guarded_count)
+    ? Math.max(0, Math.round(pool.guarded_count))
+    : 0;
+  const rescueCount = isOwner && typeof pool?.rescue_count === "number" && Number.isFinite(pool.rescue_count)
+    ? Math.max(0, Math.round(pool.rescue_count))
+    : 0;
+  const rescueUntil = isOwner && typeof pool?.rescue_until === "number" && Number.isFinite(pool.rescue_until) ? pool.rescue_until : null;
+  const rescueHardUntil = isOwner && typeof pool?.rescue_hard_until === "number" && Number.isFinite(pool.rescue_hard_until) ? pool.rescue_hard_until : null;
+
+  const hasProvVer = !!(provInfo && Object.prototype.hasOwnProperty.call(provInfo, "guard_version"));
+  const provGuardVer = hasProvVer && typeof provInfo.guard_version === "number" && Number.isFinite(provInfo.guard_version)
+    ? provInfo.guard_version
+    : null;
+  let upgradeHint = "";
+  if (isOwner && providerOnline && hasProvVer && (provGuardVer == null || provGuardVer < 1)) {
+    upgradeHint = t("colab.supply_upgrade_old");
+  } else if (isOwner && managedUnconfirmed > 0 && guardedCount > 0 && guardedCount < managedUnconfirmed) {
+    upgradeHint = t("colab.supply_upgrade_legacy_n", {n: managedUnconfirmed - guardedCount});
+  }
+
+  const unnamed = isOwner ? Number(provInfo?.unnamed_session_count) || 0 : 0;
+  let sessionHint = "";
+  const reconciling = providerStatus === "reconciling" || supplyAlert === "reconciling";
+  if (isOwner && reconciling) {
+    if (provInfo?.sessions_error) {
+      const cleanErr = colabFriendlyErr(String(provInfo.sessions_error).slice(0, 100), "");
+      sessionHint = t("colab.supply_sess_err", {err: cleanErr});
+    }
+    else if (provInfo?.sessions_ambiguous) sessionHint = unnamed
+      ? t("colab.supply_sess_ambig_unnamed")
+      : t("colab.supply_sess_ambig");
+  } else if (unnamed && providerOnline && providerStatus === "online" && !provInfo?.sessions_ambiguous) {
+    sessionHint = t("colab.supply_sess_skipped", {n: unnamed});
+  }
+  const blocked = !providerOnline || providerFrozen || leaseFrozen || providerStatus !== "online";
+  /** @param {Record<string, any>} fields */
+  const mk = fields => ({
+    kind: "ok",
+    level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("ok"),
+    label: t("colab.supply_ok_lbl"),
+    bannerBadge: "",
+    title: t("colab.supply_ok_lbl"),
+    message: "",
+    extra: "",
+    sessionHint,
+    upgradeHint,
+    attention: false,
+    blocked,
+    showBanner: false,
+    providerOnline,
+    providerFrozen,
+    leaseFrozen,
+    providerStatus,
+    until: /** @type {number | null} */ (null),
+    hardUntil: /** @type {number | null} */ (null),
+    ...fields,
+  });
+
+  /** @type {string[]} */
+  const extraParts = [];
+  if (providerFrozen) extraParts.push(t("colab.supply_extra_frozen"));
+  else if (reconciling) extraParts.push(sessionHint || t("colab.supply_extra_reconciling"));
+  else if (providerStatus === "stale" && !isUnconfigured) extraParts.push(t("colab.supply_extra_stale"));
+  if (leaseFrozen) extraParts.push(t("colab.supply_extra_lease_frozen"));
+
+  // 1. 结果抢救（仅池主）
+  if (isOwner && (supplyAlert === "rescuing" || rescueCount > 0)) {
+    const until = (rescueUntil != null && rescueUntil > now) ? rescueUntil : (rescueHardUntil ?? rescueUntil);
+    const msg = rescueCount > 1
+      ? t("colab.supply_rescuing_msg_n", {n: rescueCount})
+      : t("colab.supply_rescuing_msg_1");
+    return mk({
+      kind: "rescuing",
+      level: "bad",
+      label: t("colab.supply_rescuing_lbl"),
+      title: t("colab.supply_rescuing_title"),
+      message: msg,
+      extra: extraParts.join(t("colab.sep_semi")),
+      attention: true,
+      showBanner: true,
+      until,
+      hardUntil: rescueHardUntil,
+    });
+  }
+
+  // 2. 释放未确认且有计费风险（仅池主）
+  if (isOwner && supplyAlert === "release_unconfirmed") {
+    const msg = managedUnconfirmed > 0
+      ? t("colab.supply_rel_unconf_msg_n", {n: managedUnconfirmed})
+      : t("colab.supply_rel_unconf_msg_0");
+    return mk({
+      kind: "release_unconfirmed",
+      level: "bad",
+      label: t("colab.supply_rel_unconf_lbl"),
+      bannerBadge: t("colab.supply_billing_risk"),
+      title: t("colab.supply_rel_unconf_title"),
+      message: msg,
+      extra: extraParts.join(t("colab.sep_semi")),
+      attention: true,
+      showBanner: true,
+    });
+  }
+
+  // 3. 供给端离线且有托管卡（仅池主）
+  if (isOwner && (supplyAlert === "offline" || providerFrozen) && managedUnconfirmed > 0) {
+    /** @type {string[]} */
+    const offExtra = [];
+    if (leaseFrozen) offExtra.push(t("colab.supply_off_risk_lease"));
+    if (guardedCount < managedUnconfirmed) {
+      offExtra.push(guardedCount > 0
+        ? t("colab.supply_off_risk_guard_part", {guarded: guardedCount, total: managedUnconfirmed})
+        : t("colab.supply_off_risk_guard_none"));
+    }
+    return mk({
+      kind: "offline_risk",
+      level: "bad",
+      label: t("colab.supply_off_lbl"),
+      bannerBadge: t("colab.supply_billing_risk"),
+      title: t("colab.supply_off_3m_title"),
+      message: t("colab.supply_off_risk_msg", {n: managedUnconfirmed}),
+      extra: offExtra.join(t("colab.sep_semi")),
+      attention: true,
+      showBanner: true,
+    });
+  }
+
+  // 4. 主备切换冻结（由切主冻结条带人工解冻按钮承载，此处不重复出第二条红栏）
+  if (leaseFrozen) {
+    return mk({
+      kind: "lease_frozen",
+      level: "bad",
+      label: t("colab.supply_lease_frozen_lbl"),
+      title: t("colab.supply_lease_frozen_title"),
+      message: providerFrozen
+        ? t("colab.supply_lease_frozen_msg_off")
+        : t("colab.supply_lease_frozen_msg"),
+      extra: providerFrozen ? t("colab.supply_lease_frozen_extra_off") : "",
+      attention: true,
+      showBanner: false,
+    });
+  }
+
+  // 5a. 恢复核对中
+  if (reconciling) {
+    return mk({
+      kind: "reconciling",
+      level: "warn",
+      label: t("colab.supply_reconciling_lbl"),
+      bannerBadge: t("colab.supply_reconciling_badge"),
+      title: sessionHint ? t("colab.supply_reconciling_title_hint") : t("colab.supply_reconciling_title"),
+      message: isOwner
+        ? sessionHint || t("colab.supply_reconciling_msg_owner")
+        : t("colab.supply_reconciling_msg_mem"),
+      attention: false,
+      showBanner: true,
+    });
+  }
+
+  // 5b. 供给端离线冻结（池主无托管卡，或普通成员）
+  if (providerFrozen) {
+    return mk({
+      kind: "offline_frozen",
+      level: "warn",
+      label: isOwner ? t("colab.supply_off_frozen_lbl_owner") : t("colab.supply_off_frozen_lbl_mem"),
+      bannerBadge: isOwner ? t("colab.supply_off_frozen_badge_owner") : t("colab.supply_pause_dispatch"),
+      title: isOwner ? t("colab.supply_off_3m_title") : t("colab.supply_off_frozen_lbl_mem"),
+      message: isOwner
+        ? t("colab.supply_off_frozen_msg_owner")
+        : t("colab.supply_queue_paused_msg"),
+      attention: false,
+      showBanner: true,
+    });
+  }
+
+  // 5c. 短时连接异常（排除尚未配置供给端的新池）
+  if (!isUnconfigured && (providerStatus === "stale" || supplyAlert === "stale")) {
+    return mk({
+      kind: "stale",
+      level: "warn",
+      label: t("colab.supply_stale_lbl"),
+      bannerBadge: t("colab.supply_stale_badge"),
+      title: t("colab.supply_stale_title"),
+      message: isOwner
+        ? t("colab.supply_stale_msg_owner")
+        : t("colab.supply_stale_msg_mem"),
+      attention: false,
+      showBanner: true,
+    });
+  }
+
+  // 5d. 普通离线/未连入
+  if (!providerOnline && providerStatus !== "online") {
+    if (!isOwner && !isUnconfigured && hasExplicitStatus && providerStatus === "offline") {
+      return mk({
+        kind: "offline_member",
+        level: "warn",
+        label: t("colab.supply_off_frozen_lbl_mem"),
+        bannerBadge: t("colab.supply_pause_dispatch"),
+        title: t("colab.supply_off_frozen_lbl_mem"),
+        message: t("colab.supply_queue_paused_msg"),
+        attention: false,
+        showBanner: true,
+      });
+    }
+    return mk({
+      kind: isUnconfigured ? "unconfigured" : "offline_idle",
+      level: "mute",
+      label: t("colab.supply_unconf_lbl"),
+      title: t("colab.supply_unconf_lbl"),
+      message: isOwner ? t("colab.supply_unconf_msg_owner") : t("colab.supply_queue_paused_msg"),
+      attention: false,
+      showBanner: false,
+    });
+  }
+
+  // 6. 正常在线
+  return mk({});
+}
+/**
+ * 读取 Colab 池当前有效并发上限唯一入口（严格消费后端 effective_cap，绝不在前端重算）。
+ * @param {any} p
+ * @returns {number}
+ */
+function colabEffectiveCap(p) {
+  const eff = p?.effective_cap;
+  if (typeof eff === "number" && Number.isFinite(eff) && eff >= 1) return Math.round(eff);
+  const cfg = p?.max_concurrent;
+  if (typeof cfg === "number" && Number.isFinite(cfg) && cfg >= 1) return Math.round(cfg);
+  return 1;
+}
+/** @param {string} s */
+function _colabEscapeRe(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+/**
+ * 将后端错误消息温和包装为面向用户的中文表达，避免透出底层实现词与裸 HTTP 状态码。
+ * 兼容旧日志/已落盘记录中的历史短语归一化（如「网络瞬态抖动 · 503」「分配回执异常」等）。
+ * @param {any} raw
+ * @param {string} [fallback]
+ * @returns {string}
+ */
+function colabFriendlyErr(raw, fallback = t("colab.err_fallback")) {
+  const s = String(raw || "").trim();
+  if (!s) return fallback;
+  const zh = key => t(key, undefined, {lang: "zh-CN"});
+  const legacyAlloc = _colabEscapeRe(zh("colab.err_src_alloc_receipt"));
+  const legacyRecSess = _colabEscapeRe(zh("colab.err_src_reconciling_sess"));
+  const legacyTr = `(?:${_colabEscapeRe(zh("colab.err_src_legacy_transient"))}|${_colabEscapeRe(zh("colab.err_src_transient"))})`;
+  const unwrapAlloc = (_, inner) => {
+    const why = String(inner || "").trim();
+    return why ? t("colab.err_word_checking_join", {reason: why}) : t("colab.err_word_no_start_res");
+  };
+  let out = s
+    .replaceAll(zh("colab.err_src_provider_stopped_partial"), t("colab.err_word_stopped_partial"))
+    .replaceAll(zh("colab.err_src_provider_stopped"), t("colab.err_word_stopped"))
+    .replaceAll(zh("colab.err_src_submit_receipt_to"), t("colab.err_word_start_timeout_chk"))
+    .replaceAll(zh("colab.err_src_wait_receipt_to"), t("colab.err_word_start_timeout_chk"))
+    .replace(new RegExp(`${legacyAlloc}\uFF08([\\s\\S]*?)\uFF09[\uFF0C,]?\\s*${legacyRecSess}`), unwrapAlloc)
+    .replace(new RegExp(`${legacyAlloc}\\(([^()]*)\\)[\uFF0C,]?\\s*${legacyRecSess}`), unwrapAlloc)
+    .replace(new RegExp(`${legacyTr}((?: · [A-Za-z0-9_]+)*?) · (503|500|502|504)(?=$|[^0-9A-Za-z._-])`), (_, mid, code) =>
+      (code === "503" ? t("colab.err_src_unavail_503") : t("colab.err_src_svc_err", {code})) + mid
+    )
+    .replaceAll(zh("colab.err_src_legacy_transient"), t("colab.err_src_transient"))
+    .replace(/\bprovider\b/gi, t("colab.err_word_provider"))
+    .replace(/\bseqlock\b/gi, t("colab.err_word_seqlock"))
+    .replace(/\battempt(_id)?\b/gi, t("colab.err_word_attempt"))
+    .replace(/\boutbox\b/gi, t("colab.err_word_outbox"))
+    .replaceAll(zh("colab.err_src_probe"), t("colab.err_word_probe"))
+    .replaceAll(zh("colab.err_src_watchdog"), t("colab.err_word_watchdog"))
+    .replaceAll(zh("colab.err_src_lease"), t("colab.err_word_lease"))
+    .replace(/\b([A-Za-z0-9_-]+):hm\b/g, (_, a) => t("colab.tier_hm_lbl", {accel: a}))
+    .replace(/\b([A-Za-z0-9_-]+):std\b/g, "$1")
+    .replace(/\s*[（(]\s*(?:HTTP\s*)?(?:412|429|400)\s*[）)]/gi, "")
+    .replaceAll(zh("colab.err_src_full"), t("colab.err_word_full"))
+    .replaceAll(zh("colab.err_src_backoff"), t("colab.err_word_backoff"));
+  if (langResolved() === "en") {
+    if (out === zh("colab.err_word_stopped")) return t("colab.err_word_stopped");
+    const [svcPre, svcSfx] = zh("colab.err_src_svc_err").split("{code}");
+    if (svcPre && svcSfx !== undefined) {
+      out = out.replace(new RegExp(`${_colabEscapeRe(svcPre)}(\\d{3})${_colabEscapeRe(svcSfx)}`, "g"), (_, code) =>
+        t("colab.err_src_svc_err", {code})
+      );
+    }
+    const [nthPre, nthSfx] = zh("colab.err_word_tier_nth").split("{n}");
+    if (nthPre && nthSfx) {
+      out = out.replace(new RegExp(`${nthPre.trim()}\\s*(\\d+)\\s*${nthSfx.trim()}`, "g"), (_, n) => t("colab.err_word_tier_nth", {n}));
+    }
+    for (const k of [
+      "err_src_unavail_503", "err_src_transient",
+      "err_word_stopped_partial", "err_word_start_timeout_chk", "err_word_no_start_res",
+      "err_word_checking_started", "err_word_apply_timeout",
+      "err_word_no_elig_all_p", "err_word_no_elig_all", "err_word_no_elig_one",
+      "err_word_skipped_next", "err_word_wait_cool", "err_word_manual_paused",
+      "err_word_att_frozen", "err_word_att_paused", "err_word_att_default",
+      "err_word_no_match_pool", "err_word_tier_start_chg", "err_word_tier_changed",
+      "err_word_last_tier", "err_word_tier_pfx", "err_word_cool_prefix",
+      "err_word_cool_suffix", "err_word_paused", "err_word_target_fallback",
+    ]) {
+      const src = zh(`colab.${k}`);
+      if (src) out = out.replaceAll(src, t(`colab.${k}`));
+    }
+    out = out
+      .replace(/，\s*/g, ", ")
+      .replace(/；\s*/g, "; ")
+      .replace(/：\s*/g, ": ")
+      .replace(/（/g, " (")
+      .replace(/）/g, ")")
+      .replace(/,\s*([a-z])/g, ", $1")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+  }
+  return out;
+}
+/** 归一化 Colab 池列表：优先读 D.colab_pools，旧离线快照自动从 D.my_colab 适配为单人池。 */
+function colabPoolsList() {
+  if (Array.isArray(D.colab_pools) && D.colab_pools.length) return D.colab_pools;
+  const mc = D.my_colab || (ACC.me || ME)?.colab;
+  const allHosts = /** @type {any[]} */ (D.hosts || []);
+  const ephHosts = allHosts.filter(h => isEphemeralHost(h) && (h.kind === "colab" || h.colab_pool || !h.kind));
+  if (!mc && !ephHosts.length) return [];
+  const owner = String(ME?.name || "me");
+  const pid = `colab:${owner}`;
+  return [{
+    pool_id: pid,
+    _legacy_fallback: true,
+    owner,
+    label: t("colab.default_pool_label", {owner}),
+    members: [owner],
+    shared: false,
+    is_owner: true,
+    member_weights: {[owner]: 1},
+    member_cu_7d: {[owner]: 0},
+    max_concurrent: Math.max(1, ephHosts.filter(h => h.worker_up).length || 1),
+    effective_cap: Math.max(1, ephHosts.filter(h => h.worker_up).length || 1),
+    detected_cap: null,
+    detected_cap_at: null,
+    next_probe_at: null,
+    gpu_order: [],
+    high_mem: false,
+    default_timeout_min: 360,
+    default_max_cu: null,
+    idle_release_s: 300,
+    require_drive_sync: false,
+    queues_count: 0,
+    job_counts: {queued: 0, running: ephHosts.reduce((a, h) => a + jobsOf(h).length, 0), stopping: 0, done: 0, failed: 0, verify: 0},
+    active_leases: ephHosts.filter(h => h.worker_up).length,
+    drive_summary: {},
+    drive: mc?.drive || null,
+    cu_summary: {total_cu: 0, by_user: {}, rows: []},
+    balance: mc?.balance ?? null,
+    rate: mc?.rate ?? null,
+    active: mc?.active ?? ephHosts.filter(h => h.worker_up).length,
+    updated: mc?.updated ?? null,
+    sync_stale: mc?.sync_stale ?? null,
+    expire_at: mc?.expire_at ?? null,
+    next_lot: mc?.next_lot ?? null,
+    pre_open: mc?.pre_open ?? null,
+    lots: mc?.lots || [],
+    subscription: mc?.subscription || null,
+    provider_online: false,
+    provider_info: null,
+    warm_cards_count: 0,
+    warm_cards: [],
+    manual_sessions: [],
+    adoptable_sessions_count: 0,
+    adoptable_sessions: [],
+    grab_summary: {waiting: 0, submitting: 0, paused: 0, attention: 0},
+    grab_attention: null,
+    waiting: [],
+    waiting_total: 0,
+    member_stats: [{user: owner, role: "owner", cu_total: 0, running: ephHosts.filter(h => h.worker_up).length, queued: 0}],
+  }];
+}
+/** 聚合侧边栏 Colab 入口红点数（待接受邀请、池主供给高优故障、余额过低、到期提醒、24h 内将耗尽、自动抢卡暂停或待核对实例）。 */
+function colabNavAlerts() {
+  const pools = colabPoolsList();
+  const now = D.generated || Date.now() / 1000;
+  let bad = colabInvitationCount();
+  for (const p of pools) {
+    const grabAtt = !!(p.grab_attention && !p.grab_attention.paused_only);
+    if (grabAtt) bad += Math.max(1, Number(p.grab_attention.count) || 1);
+    const sm = colabSupplyMeta(p, now);
+    if (p.is_owner && sm.attention && !(sm.kind === "lease_frozen" && grabAtt && p.grab_attention.frozen)) {
+      bad += 1;
+    }
+    const bal = typeof p.balance === "number" && Number.isFinite(p.balance) ? p.balance : null;
+    const stale = colabSyncStale({updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active});
+    const rate = !stale && typeof p.rate === "number" && Number.isFinite(p.rate) && p.rate > 0 ? p.rate : null;
+    if (bal !== null && (bal < 10 || (rate && (bal / rate) < 24))) bad += 1;
+    const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
+    if (exp && (exp.level === "bad" || exp.level === "warn")) bad += 1;
+  }
+  return bad;
+}
+/** @param {any} p */
+function colabIsShared(p) {
+  return !!(p?.shared || (Array.isArray(p?.members) && p.members.length >= 2));
+}
+/**
+ * 合并属于该 Colab 池的在线实例（同时覆盖 D.hosts 快照与尚未出现在 D.hosts 里的受管 warm_cards）。
+ * @param {any} p
+ * @param {Map<string, any>} hostsById
+ */
+function colabPoolLiveEntries(p, hostsById) {
+  /** @type {Array<{host: any, wc: any, id: string}>} */
+  const out = [];
+  const seenHids = new Set();
+  const seenSessions = new Set();
+  const warmByHost = new Map();
+  for (const wc of p.warm_cards || []) {
+    if (wc?.host_id) warmByHost.set(wc.host_id, wc);
+  }
+  const warmMatchesHost = (wc, h) => {
+    if (!wc || !h) return false;
+    if (wc.instance_id && h.instance_id && String(wc.instance_id) !== String(h.instance_id)) return false;
+    return true;
+  };
+  for (const h of /** @type {any[]} */ (D.hosts || [])) {
+    if (!isEphemeralHost(h)) continue;
+    const boundPool = h.colab_pool || h.personal_pool || "";
+    const wcCand = warmByHost.get(h.id) || null;
+    const wc = warmMatchesHost(wcCand, h) ? wcCand : null;
+    const matchPool = boundPool === p.pool_id || !!wc || (!!p._legacy_fallback && !boundPool && (h.kind === "colab" || !h.kind));
+    if (!matchPool || seenHids.has(h.id)) continue;
+    seenHids.add(h.id);
+    if (wc?.session_name) seenSessions.add(wc.session_name);
+    out.push({host: h, wc, id: h.id});
+  }
+  for (const wc of p.warm_cards || []) {
+    const hid = wc?.host_id || "";
+    const sname = wc?.session_name || "";
+    if (hid && seenHids.has(hid)) continue;
+    if (sname && seenSessions.has(sname)) continue;
+    const hCand = hid ? (hostsById.get(hid) || null) : null;
+    const h = warmMatchesHost(wc, hCand) ? hCand : null;
+    if (hid) seenHids.add(hid);
+    if (sname) seenSessions.add(sname);
+    out.push({host: h, wc, id: hid || sname || "colab-card"});
+  }
+  // 受邀成员看不到池主私有项目的 D.hosts 时，展示池级脱敏手工在线实例摘要（不扩大跨项目权限）
+  for (const mo of p.manual_online || []) {
+    const hid = String(mo?.host_id || "").trim();
+    if (!hid || seenHids.has(hid)) continue;
+    seenHids.add(hid);
+    out.push({
+      host: {
+        id: hid,
+        label: mo.label || hid,
+        ephemeral: true,
+        kind: "colab",
+        personal_pool: p.pool_id,
+        accel: mo.accel,
+        spec: mo.spec,
+        cu_rate: mo.cu_rate,
+        instance_id: mo.instance_id,
+        started_at: mo.started_at,
+        worker_up: true,
+        status: null,
+        metrics: mo.metrics ?? null,
+      },
+      wc: null,
+      id: hid,
+    });
+  }
+  return out;
+}
+/**
+ * 唯一手工会话列表解析入口：严格优先消费 manual_sessions，仅当缺省或非数组时回退 adoptable_sessions（两者绝不相加）。
+ * @param {any} src
+ * @returns {Array<{source: "cli" | "web", name: string, session_name: string, endpoint: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string, queue_match: boolean | null, queue_targets_text: string, stoppable: boolean, stop_pending: boolean}>}
+ */
+function colabManualSessions(src) {
+  const raw = Array.isArray(src?.manual_sessions)
+    ? src.manual_sessions
+    : (Array.isArray(src?.adoptable_sessions) ? src.adoptable_sessions : []);
+  return raw
+    .filter(s => s && typeof s === "object")
+    .map(s => {
+      /** @type {"cli" | "web"} */
+      const source = s.source === "web" ? "web" : "cli";
+      const endpoint = typeof s.endpoint === "string" ? s.endpoint.trim() : "";
+      const rawName = typeof s.name === "string" ? s.name.trim() : "";
+      const rawSession = typeof s.session_name === "string" ? s.session_name.trim() : "";
+      const session_name = source === "web" ? "" : (rawSession || rawName);
+      const name = source === "web" ? "" : (rawName || rawSession);
+      const hasIdent = source === "web" ? !!endpoint : !!session_name;
+      const adoptable = hasIdent && (typeof s.adoptable === "boolean" ? s.adoptable : true);
+      const queue_match = s.queue_match === true ? true : (s.queue_match === false ? false : null);
+      return {
+        source,
+        name,
+        session_name,
+        endpoint,
+        adoptable,
+        hasIdent,
+        accel: typeof s.accel === "string" ? s.accel.trim() : "",
+        high_mem: !!s.high_mem,
+        status: typeof s.status === "string" ? s.status.trim() : "",
+        host_id: typeof s.host_id === "string" ? s.host_id.trim() : "",
+        instance_id: typeof s.instance_id === "string" ? s.instance_id.trim() : "",
+        queue_match,
+        queue_targets_text: typeof s.queue_targets_text === "string" ? s.queue_targets_text.trim() : "",
+        stoppable: s.stoppable === true,
+        stop_pending: s.stop_pending === true,
+      };
+    });
+}
+/** 与后端 labmon/colab_pool/model.py 对齐的 Colab 池默认策略常量（仅作离线/合成快照缺 has_custom_config 时的兜底比对）。 */
+const COLAB_POOL_DEFAULTS = {
+  pack_policy: "pool",
+  max_concurrent: 5,
+  default_timeout_min: 360,
+  idle_release_s: 300,
+};
+/**
+ * 判定 Colab 池本机供给端是否当前在线或曾成功接通过（唯一实现）：
+ * 仅认真实在线、历史心跳、已上报 guard_version 或云盘体检时间戳，
+ * 不将「仅签发令牌（configured=true）但从未上线」误判为已接通。
+ * @param {any} p
+ */
+function colabProviderEverConnected(p) {
+  if (!p || typeof p !== "object") return false;
+  const pi = p.provider_info || p.provider || null;
+  if (p.provider_online === true || pi?.online === true) return true;
+  if (pi && typeof pi.last_seen === "number" && Number.isFinite(pi.last_seen) && pi.last_seen > 0) return true;
+  if (pi && typeof pi.guard_version === "number" && Number.isFinite(pi.guard_version)) return true;
+  if (Number(pi?.drive_checked_at || 0) > 0) return true;
+  if (pi) return false;
+  return Number(p.drive_checked_at || 0) > 0;
+}
+/**
+ * 判定 Colab 池是否属于「已激活/可用算力」（唯一实现，供首页首屏联动与 #/colab 空壳分流共用）：
+ * 区分后端为新账号默认预建的未激活空壳个人池，与真实可用/已配置/已加入的共享池。
+ * @param {any} p
+ */
+function colabPoolIsUsable(p) {
+  if (!p) return false;
+  if (!p.is_owner) return true;
+  const pi = p.provider_info || null;
+  const jc = p.job_counts || {};
+  const hasJobs = Number(jc.queued || 0) > 0
+    || Number(jc.running || 0) > 0
+    || Number(jc.stopping || 0) > 0
+    || Number(jc.done || 0) > 0
+    || Number(jc.failed || 0) > 0
+    || Number(jc.verify || 0) > 0
+    || Number(p.waiting_total || 0) > 0
+    || (Array.isArray(p.waiting) && p.waiting.length > 0);
+  const dr = p.drive || null;
+  const ds = p.drive_summary || null;
+  const hasDriveData = !!(
+    (dr && (dr.total_gb != null || dr.used_gb != null || dr.trash_gb != null || dr.free_gb != null || dr.updated_at != null))
+    || (ds && (ds.at != null || Number(ds.shared || 0) > 0 || Number(ds.trash || 0) > 0 || (ds.by_user && Object.keys(ds.by_user).length > 0)))
+    || p.drive_share_ready === true
+    || p.drive_sync_ready === true
+  );
+  const hasCuOrSub = p.balance != null
+    || Number(p.cu_summary?.total_cu || 0) > 0
+    || !!p.subscription
+    || !!p.expire_at
+    || (Array.isArray(p.lots) && p.lots.length > 0);
+  const defaultLabels = p.owner
+    ? [
+        t("colab.default_pool_label", {owner: p.owner}, {lang: "zh-CN"}),
+        t("colab.default_pool_label", {owner: p.owner}, {lang: "en"}),
+        `${p.owner}'s Colab pool`,
+      ]
+    : [];
+  const cleanLabel = String(p.label || "").trim();
+  const hasManualCfg = p.has_custom_config === true
+    || (p.pack_policy && p.pack_policy !== COLAB_POOL_DEFAULTS.pack_policy)
+    || (typeof p.max_concurrent === "number" && p.max_concurrent !== COLAB_POOL_DEFAULTS.max_concurrent)
+    || (typeof p.default_timeout_min === "number" && p.default_timeout_min !== COLAB_POOL_DEFAULTS.default_timeout_min)
+    || (typeof p.idle_release_s === "number" && p.idle_release_s !== COLAB_POOL_DEFAULTS.idle_release_s)
+    || p.default_max_cu != null || p.min_balance_cu > 0 || p.member_cu_limit > 0
+    || colabHasFallback(p)
+    || typeof p.require_drive_sync === "boolean"
+    || !!(defaultLabels.length && cleanLabel && !defaultLabels.includes(cleanLabel));
+  const hasGrabOrAlerts = !!(
+    p.grab_progress?.active
+    || p.grab_attention
+    || p.lease_frozen
+    || p.provider_frozen
+    || Number(p.rescue_count || 0) > 0
+    || Number(p.managed_unconfirmed || 0) > 0
+  );
+  const hasInvites = Number(p.pending_invites_count || 0) > 0 || Number(p.revocations_count || 0) > 0;
+  return !!(
+    colabProviderEverConnected(p)
+    || pi?.configured
+    || Number(p.active_leases || 0) > 0
+    || Number(p.warm_cards_count || 0) > 0
+    || (Array.isArray(p.manual_online) && p.manual_online.length > 0)
+    || colabManualSessions(p).length > 0
+    || hasJobs
+    || hasDriveData
+    || hasCuOrSub
+    || hasManualCfg
+    || hasGrabOrAlerts
+    || hasInvites
+    || colabIsShared(p)
+  );
+}
+/**
+ * 判定 Colab 池是否为后端为当前用户预建、尚未激活的个人空壳池（唯一实现，供 #/colab 零池分流与多池空壳屏蔽共用）。
+ * 复用 colabPoolIsUsable，并附加 liveEntries 兜底确保有活跃会话时不误判。
+ * @param {any} p
+ * @param {Array<{host: any, wc: any, id: string}>} [liveEntries]
+ */
+function colabIsUnactivatedShell(p, liveEntries = []) {
+  if (!p || !p.is_owner) return false;
+  if (Array.isArray(liveEntries) && liveEntries.length > 0) return false;
+  return !colabPoolIsUsable(p);
+}
+// 顶栏计数与池卡共用同一份已激活池列表，按池主身份分组。
+function colabPageModel() {
+  /** @type {Map<string, any>} */
+  const hostsById = new Map();
+  for (const h of D.hosts || []) hostsById.set(h.id, h);
+  const realPools = [];
+  let shellPool = null;
+  for (const p of colabPoolsList()) {
+    if (colabIsUnactivatedShell(p, colabPoolLiveEntries(p, hostsById))) shellPool = p;
+    else realPools.push(p);
+  }
+  return {hostsById, realPools, shellPool, mine: realPools.filter(p => p.is_owner), sharedByOthers: realPools.filter(p => !p.is_owner)};
+}
+// /host 返回生效值。只有没有显式档位、也没有旧池回退时，默认 T4 才表示未限定。
+function colabHasFallback(pool) {
+  return !!(pool?.gpu_order?.length || pool?.high_mem);
+}

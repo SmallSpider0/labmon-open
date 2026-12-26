@@ -1,6 +1,5 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
-const ACC = {me: null, users: null, googleEmail: null, googleEmailUser: null, at: {}, load: {}, loadError: {}, busy: false, escState: null, escTimer: null, msg: null, err: null, show: null, view: null, visit: 0, av: null, cliOs: null, tokOpen: false, guideLang: null, guideLangCtx: null};
 function accClearSensitive() {
   ACC.googleEmail = null;
   ACC.googleEmailUser = null;
@@ -8,38 +7,12 @@ function accClearSensitive() {
   delete ACC.loadError.googleEmail;
   if (typeof colabClearSensitive === "function") colabClearSensitive();
 }
-// show：刚拿到、只显示这一次的 {page, k: "tok" | "code", where, name, v, until}；msg、err：{k: 显示在哪, m}
-const accAv = (n, cls = "", verHint = null) => { const av = avatarInner(n, "", "user", verHint); return `<span class="uav${cls}${av.has ? " has-av" : ""}" aria-hidden="true">${av.html}</span>`; };
 function uaName(ua) {                                  // 会话的浏览器写成「Safari · macOS」，全文在悬停里
   const s = ua || "", b = /Edg\//.test(s) ? "Edge" : /Firefox\//.test(s) ? "Firefox" : /Chrome\//.test(s) ? "Chrome" : /Safari\//.test(s) ? "Safari" : s ? t("member.acct_ua_other") : t("member.acct_ua_browser");
   const o = /iPhone/.test(s) ? "iPhone" : /iPad/.test(s) ? "iPad" : /Android/.test(s) ? "Android" : /Mac OS X|Macintosh/.test(s) ? "macOS" : /Windows/.test(s) ? "Windows" : /Linux/.test(s) ? "Linux" : "";
   return o ? `${b} · ${o}` : b;
 }
 const accLine = k => (ACC.msg?.k === k ? `<div class="rn-state">${esc(ACC.msg.m)}</div>` : "") + (ACC.err?.k === k ? `<div class="rn-err">${esc(ACC.err.m)}</div>` : "");
-function accLeave(r) {
-  const directory = r.kind === "people" || r.drw?.k === "person";
-  const colabView = r.kind === "colab" || r.drw?.k === "colabedit";
-  const view = directory || r.kind === "me" || colabView ? location.hash : null;
-  if (ACC.view === view) return;
-  ACC.view = view; ACC.visit++;
-  ACC.show = ACC.msg = ACC.err = ACC.av = null;
-  ACC.escState = null; clearTimeout(ACC.escTimer); ACC.escTimer = null;
-  ACC.guideLang = null; ACC.guideLangCtx = null;
-  if (POP?.k.startsWith("acc-")) popClose();
-  if (!directory) { delete ACC.at.users; }
-  if (r.kind !== "me" && !colabView) {
-    delete ACC.at.me;
-    delete ACC.at.googleEmail;
-    delete ACC.loadError.googleEmail;
-    ACC.googleEmail = null;
-    ACC.googleEmailUser = null;
-    ACC.tokOpen = false;
-  }
-  if (r.kind === "me" && r.tab === "push" && LIVE && ME?.account && !POP && isPushConfigured(ACC.me || ME) === false) {
-    const P = (ACC.me || ME).push || {};
-    popToggle("acc-push", ME.name, {kind: P.kind || "bark", drafts: {bark: {key: "", secret: "", clear: false}, ntfy: {key: "", secret: "", clear: false}}});
-  }
-}
 const ACC_LAN_KEY = "member.acct_lan_only";
 const isAccLanErr = e => e === ACC_LAN_KEY || e === t(ACC_LAN_KEY, undefined, {lang: "zh-CN"}) || e === t(ACC_LAN_KEY, undefined, {lang: "en"});
 const accLan = () => ME?.entry === "lan";
@@ -443,54 +416,6 @@ async function accAct(act, d = {}) {
   if (act === "prestore" && d.p) return projPost("project/restore", {project: d.p});
   if (act === "pdelgo" && popIs("acc-pdel", d.p)) return projPost("project/delete", {project: d.p, revision: POP.rev || d.rev || ""});
 }
-// 解析 SSH 地址（user@host / host / [ipv6]）与端口，生成跨平台 SSH 配置与清 HostKey 所需的干净字段（#822）
-function parseSshTarget(ssh, port = 22, id = "") {
-  const raw = String(ssh || "").trim();
-  if (!raw) return null;
-  const at = raw.lastIndexOf("@");
-  const user = at > 0 ? raw.slice(0, at).trim() : "";
-  const hostRaw = (at >= 0 ? raw.slice(at + 1) : raw).trim();
-  const host = hostRaw.replace(/^\[|\]$/g, "");
-  if (!host) return null;
-  const pNum = Number(port);
-  const p = Number.isInteger(pNum) && pNum >= 1 && pNum <= 65535 ? pNum : 22;
-  const alias = (String(id || host).trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")) || "lab-gpu";
-  const keyFile = `lab_${alias}`;
-  const hostKeySpec = p === 22 ? host : `[${host}]:${p}`;
-  return {user, host, port: p, alias, keyFile, hostKeySpec, raw};
-}
-// 汇总当前登录用户有权使用的活跃实验室 SSH 入口（受管理员开关 ssh_setup 门禁，仅消费后端 /api/me 权限过滤后的 ssh_hosts，结合快照在线状态按「所属算力池 > 可用主机 > 在线优先」排序，#861、#865）
-function mySshHosts(M) {
-  if (!M?.ssh_setup) return {list: [], defaultId: "", preferred: null};
-  const src = Array.isArray(M?.ssh_hosts) ? M.ssh_hosts : [];
-  const snapById = new Map((D.hosts || []).map(h => [String(h.id), h]));
-  const byId = new Map();
-  for (const h of src) {
-    if (!h?.id || !h?.ssh) continue;
-    const id = String(h.id);
-    if (byId.has(id)) continue;
-    const parsed = parseSshTarget(h.ssh, h.port, id);
-    if (!parsed) continue;
-    const snap = snapById.get(id);
-    const online = !!(snap && snap.worker_up && !snap.error);
-    const tier = Number.isInteger(h.tier) ? h.tier : (h.pool ? 0 : 1);
-    const tag = String(h.tag || (tier === 0 ? t("member.acct_ssh_tag_pool") : tier === 1 ? t("member.acct_ssh_tag_host") : tier === 2 ? t("member.acct_ssh_tag_lab") : t("member.acct_ssh_tag_ssh")));
-    byId.set(id, {
-      id,
-      label: String(h.label || snap?.label || id),
-      ssh: parsed.raw,
-      port: parsed.port,
-      pool: h.pool || null,
-      tier,
-      tag,
-      online,
-    });
-  }
-  const list = [...byId.values()].sort((a, b) =>
-    (a.tier - b.tier) || ((a.online ? 0 : 1) - (b.online ? 0 : 1)) || a.id.localeCompare(b.id)
-  );
-  return {list, defaultId: list.length ? list[0].id : "", preferred: list.length ? list[0] : null};
-}
 // 跨平台手动配置连服务器 SSH 命令片段（#861、#865，「我的 → 账号与安装」手动安装区默认折叠兜底，仅当管理员开启 ssh_setup 且有实验室 SSH 主机时渲染，复用唯一 parseSshTarget）
 function manualSshSetupText(sshHost, os = "unix") {
   const info = sshHost ? parseSshTarget(sshHost.ssh, sshHost.port, sshHost.id) : null;
@@ -537,32 +462,6 @@ function manualSshSetupText(sshHost, os = "unix") {
     `ssh ${info.alias} "echo ok"`,
     `# ssh-keygen -R "${info.hostKeySpec}"`,
   ].join("\n");
-}
-function guideBoardUrls(base, opts = {}) {
-  const explicitBase = base != null && String(base).trim() !== "";
-  const curUrl = String(explicitBase ? base : _boardBaseUrl()).trim().replace(/\/+$/, "");
-  const me = opts.me || (typeof ACC !== "undefined" && ACC.me) || (typeof ME !== "undefined" ? ME : null);
-  const board = opts.board || opts.listing?.board || (!explicitBase && me?.board_urls ? {lan: me.board_urls.lan, public: me.board_urls.public, public_exact: me.board_urls.public_exact, has_ca: me.has_ca} : null);
-  let lanUrl = String(board?.lan || "").trim().replace(/\/+$/, "");
-  let pubUrl = String(board?.public || "").trim().replace(/\/+$/, "");
-  let pubExact = !!board?.public_exact;
-  if (curUrl) {
-    if (me?.entry === "public" && pubUrl && !pubExact && curUrl.startsWith(pubUrl + "/")) {
-      pubUrl = curUrl;
-      pubExact = true;
-    }
-    if (!lanUrl && !pubUrl) {
-      if (me?.entry === "public" && !explicitBase) pubUrl = curUrl;
-      else lanUrl = curUrl;
-    } else if (!lanUrl && me?.entry === "lan" && !explicitBase && curUrl !== pubUrl) {
-      lanUrl = curUrl;
-    } else if (!pubUrl && me?.entry === "public" && !explicitBase && curUrl !== lanUrl) {
-      pubUrl = curUrl;
-    }
-  }
-  const hasCa = board ? !!board.has_ca : (opts.hasCa ?? (!explicitBase && me?.entry !== "public" && me?.has_ca !== false));
-  const primary = lanUrl || pubUrl || curUrl;
-  return {lanUrl, pubUrl, pubExact, primary, hasCa, dual: !!(lanUrl && pubUrl && lanUrl !== pubUrl)};
 }
 function accGuideLang(ctx = "") {
   if (ctx && ACC.guideLangCtx && ACC.guideLangCtx !== ctx) {
@@ -1024,178 +923,9 @@ const AI_SERVER_TYPES = [
   {id: "server_temp", get label() { return t("onboard.server_type_temp"); }},
   {id: "server_fixed", get label() { return t("onboard.server_type_fixed"); }},
 ];
-const AI_HOST_SCENES = {
-  personal: {id: "personal", get desc() { return t("onboard.host_scene_personal_desc"); }},
-  server_temp: {id: "server_temp", get desc() { return t("onboard.host_scene_server_temp_desc"); }},
-  server_fixed: {id: "server_fixed", get desc() { return t("onboard.host_scene_server_fixed_desc"); }},
-};
-const _boardBaseUrl = () => typeof location !== "undefined" ? new URL(".", location.href).href : "";
-// 向用户提问确认时的跨客户端可点击选择题工具引导（#842）：aiOnboardPrompt 的 setup / project / host 共用唯一短句
-const aiQaToolHint = opts => t("onboard.ai_qa_tool_hint", undefined, opts);
-Object.defineProperty(globalThis, "AI_QA_TOOL_HINT", {get: () => aiQaToolHint(), configurable: true});
 
-// 复制给 AI 的统一提示词生成函数（#655、#690 U3b、#754、#822、#842、#1184）：全站唯一实现，按 opts.kind 覆盖上手安装（setup）、接入主机（host）、登记新项目（project）、Colab 池主接入（colab）与 Colab 共享池成员使用（colab_member）；
-// 绝不附带口令、设置码、令牌或私钥，具体执行细节以 lab-experiments skill 为准
-function aiOnboardPrompt(base, entry, opts = {}) {
-  const gLang = opts?.lang === "en" || opts?.lang === "zh-CN" ? opts.lang : langResolved();
-  const gOpts = {lang: gLang};
-  const gt = (k, p) => t("onboard." + k, p, gOpts);
-  const qaHint = aiQaToolHint(gOpts);
-  const b = String(base || "").trim().replace(/\/+$/, "");
-  const lanUrl = String(opts?.lanUrl || "").trim().replace(/\/+$/, "");
-  const pubUrl = String(opts?.publicUrl || "").trim().replace(/\/+$/, "");
-  const hasDual = !!(lanUrl && pubUrl && lanUrl !== pubUrl);
-  const urlPart = hasDual
-    ? gt("ai_url_dual", {lanUrl, pubUrl})
-    : (b ? gt("ai_url_single", {url: b}) : "");
-  const peerLan = lanUrl || String(opts?.peerBase || "").trim().replace(/\/+$/, "");
-  const hasCa = opts?.hasCa != null
-    ? (!!opts.hasCa && (entry !== "public" || /^https:\/\//i.test(peerLan)))
-    : (entry !== "public");
-  const caPart = hasCa ? gt("ai_ca_part") : "";
-  const caBrowserExtra = (opts?.lanUrl || opts?.publicUrl || opts?.hasCa != null) && hasCa
-    ? gt("ai_ca_browser_extra") : "";
-  const kind = opts?.kind || "setup";
-  const projectScope = gt("ai_project_scope", {rule: onboardText("projectRule", gOpts)});
 
-  if (kind === "colab_drive_setup") {
-    const pid = String(opts?.poolId || "").trim() || gt("ai_default_colab_owner");
-    const label = String(opts?.poolLabel || "").trim();
-    const labelPart = label && label !== pid ? gt("ai_label_part", {label}) : "";
-    const poolRoot = String(opts?.poolRoot || "").trim();
-    const rootShow = poolRoot || "labmon_pool";
-    const driveSetupCmd = poolRoot
-      ? `labmon colab drive-setup --pool ${pid} --pool-root ${poolRoot} --json`
-      : `labmon colab drive-setup --pool ${pid} --json`;
-    const cliReady = opts?.cliReady === true;
-    const isSyncOnly = !!opts?.shareReady && !opts?.autoSyncReady;
-    const isUpgrade = !!opts?.upgradeRequired;
-    const goalKey = isUpgrade ? "ai_ds_goal_upgrade" : isSyncOnly ? "ai_ds_goal_sync" : "ai_ds_goal_default";
-    const actKey = isUpgrade ? "ai_ds_act_upgrade" : isSyncOnly ? "ai_ds_act_sync" : "ai_ds_act_default";
-    const cliLine = cliReady
-      ? gt("ai_ds_step2_ready", {pid})
-      : gt("ai_ds_step2_missing", {pid, caPart});
-    return [
-      gt(goalKey, {pid, labelPart, urlPart}),
-      cliLine,
-      gt(actKey, {pid, driveSetupCmd, rootShow}),
-      gt("ai_ds_step4"),
-    ].join("\n");
-  }
 
-  if (kind === "colab") {
-    const pid = String(opts?.poolId || "").trim() || gt("ai_default_colab_owner");
-    const label = String(opts?.poolLabel || "").trim();
-    const labelPart = label && label !== pid ? gt("ai_label_part", {label}) : "";
-    const poolRoot = String(opts?.poolRoot || "").trim();
-    const driveSetupCmd = poolRoot
-      ? `labmon colab drive-setup --pool ${pid} --pool-root ${poolRoot} --json`
-      : `labmon colab drive-setup --pool ${pid} --json`;
-    const cliReady = opts?.cliReady === true;
-    const cliLine = cliReady
-      ? gt("ai_colab_cli_ready")
-      : gt("ai_colab_cli_missing", {caPart});
-    return [
-      gt("ai_colab_goal", {urlPart, pid, labelPart}),
-      cliLine,
-      gt("ai_colab_steps", {driveSetupCmd, pid}),
-      gt("ai_colab_verify", {pid}),
-      gt("ai_colab_sec"),
-    ].join("\n");
-  }
-
-  if (kind === "colab_member") {
-    const pid = String(opts?.poolId || "").trim() || gt("ai_default_colab_host");
-    const label = String(opts?.poolLabel || "").trim();
-    const labelPart = label && label !== pid ? gt("ai_label_part", {label}) : "";
-    const member = String(opts?.member || "").trim() || gt("ai_default_member");
-    const poolRoot = String(opts?.poolRoot || "").trim();
-    const hasDrive = typeof opts?.hasDrive === "boolean" ? opts.hasDrive : !!poolRoot;
-    const rootShow = poolRoot || "labmon_pool";
-    const cliReady = opts?.cliReady === true;
-    const driveHint = hasDrive || opts?.driveShareReady || opts?.autoSyncReady
-      ? gt("ai_cm_drive_on", {rootShow, member})
-      : gt("ai_cm_drive_off");
-    const cliLine = cliReady
-      ? gt("ai_cm_cli_ready")
-      : gt("ai_cm_cli_missing", {caPart});
-    return [
-      gt("ai_cm_goal", {pid, labelPart, urlPart: cliReady ? "" : urlPart}),
-      gt("ai_cm_work", {driveHint}),
-      cliLine,
-      gt("ai_cm_sec"),
-    ].join("\n");
-  }
-
-  if (kind === "project") {
-    return [
-      gt("ai_proj_goal", {urlPart}),
-      "",
-      gt("ai_proj_step1"),
-      gt("ai_proj_step2", {projectScope, qaHint}),
-      gt("ai_proj_step3"),
-      gt("ai_proj_step4"),
-    ].join("\n");
-  }
-
-  if (kind === "host") {
-    const scene = Object.prototype.hasOwnProperty.call(AI_HOST_SCENES, opts?.scene) ? opts.scene : "auto";
-    const sceneQuestions = gt("ai_host_q_" + scene);
-    return [
-      gt("ai_host_goal", {urlPart}),
-      "",
-      gt("ai_host_step1", {caPart}),
-      gt("ai_host_step2", {sceneQuestions, qaHint}),
-      gt("ai_host_step3"),
-      gt("ai_host_step4"),
-    ].join("\n");
-  }
-
-  const listSep = gt("guide_list_sep"), semiSep = gt("guide_semi_sep"), childSuf = gt("ai_child_suffix");
-  const extraBits = [];
-  const pools = Array.isArray(opts?.pools) ? opts.pools.filter(Boolean) : [];
-  const hosts = Array.isArray(opts?.hosts) ? opts.hosts.filter(Boolean) : [];
-  const rps = Array.isArray(opts?.rootPrefixes) ? opts.rootPrefixes.filter(x => x?.prefix) : [];
-  if (pools.length) extraBits.push(gt("ai_setup_extra_pools", {items: pools.join(listSep)}));
-  if (hosts.length) extraBits.push(gt("ai_setup_extra_hosts", {items: hosts.join(listSep)}));
-  if (rps.length) {
-    extraBits.push(gt("ai_setup_extra_rp", {
-      items: rps.map(r => gt("ai_setup_rp_item", {label: r.label || r.target, prefix: r.prefix, suffix: r.require_child ? childSuf : "/"})).join(semiSep),
-    }));
-  }
-  const sshHost = opts?.sshHost || null;
-  const sshInfo = sshHost ? parseSshTarget(sshHost.ssh, sshHost.port, sshHost.id) : null;
-  const sshNote = sshInfo
-    ? gt("ai_setup_ssh_note_with_host", {alias: sshInfo.alias})
-    : gt("ai_setup_ssh_note_none");
-  const scopeNote = extraBits.length ? gt("ai_setup_scope_note", {items: extraBits.join(semiSep)}) : "";
-  const steps = [
-    gt("ai_setup_step_install", {caPart, caBrowserExtra}),
-    gt("ai_setup_step_login"),
-  ];
-  if (sshInfo) {
-    const userClause = sshInfo.user ? gt("ai_setup_ssh_user_clause", {user: sshInfo.user}) : "";
-    steps.push(gt("ai_setup_step_ssh", {
-      label: sshHost.label || sshHost.id,
-      raw: sshInfo.raw,
-      port: sshInfo.port,
-      alias: sshInfo.alias,
-      keyFile: sshInfo.keyFile,
-      host: sshInfo.host,
-      userClause,
-      hostKeySpec: sshInfo.hostKeySpec,
-    }));
-  }
-  steps.push(
-    gt("ai_setup_step_project", {scopeNote, projectScope, sshNote, qaHint}),
-    gt("ai_setup_step_done"),
-  );
-  return [
-    gt("ai_setup_goal", {urlPart}),
-    "",
-    ...steps.map((s, i) => `${i + 1}. ${s}`),
-  ].join("\n");
-}
 
 // 主机硬件摘要（GPU 卡型与显存 / CPU 核数与内存）
 function computeHostHwSummary(h) {
@@ -1319,8 +1049,6 @@ function clientSec(M) {
   return dSec(t("member.acct_cli_sec_title"), body,
     `${helpTip("acc_cli")}${M.commit ? `<span class="sm mut" ${tip(t("member.acct_cli_ver_tip_board", {ver: M.commit.slice(0, 7)}))}>${esc(t("member.acct_cli_tool_lbl"))}</span>` : ""}`);
 }
-// Colab 额度有无同步判定与 90 天 FIFO 批次渲染（#700/#1173，供 #/colab 与 /api/me 同步共用）
-const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at || c.subscription || (c.drive && (c.drive.total_gb != null || c.drive.used_gb != null || c.drive.trash_gb != null || c.drive.free_gb != null))));
 function colabLotsHtml(C, now) {
   const lots = Array.isArray(C.lots) ? C.lots : [];
   if (!lots.length || (!C.showSingle && !C.subscription && lots.length <= 1)) return "";
@@ -1344,11 +1072,6 @@ const poolEntryHtml = pid => {
   const entry = p?.host_id || (s === "pool" || s.startsWith("pool:") ? s : `pool:${s}`);
   return p?.label && p.label !== entry ? `${esc(p.label)}（<code>${esc(entry)}</code>）` : `<code>${esc(entry)}</code>`;
 };
-const meTabsList = () => [["overview", t("member.acct_tab_overview")], ["push", t("member.acct_tab_push")], ["security", t("member.acct_tab_security")]];
-function meTabs(tab) {
-  return `<nav class="ftabs" aria-label="${esc(t("member.acct_tabs_aria"))}">${meTabsList().map(([k, label]) =>
-    `<a class="ftab${tab === k ? " on" : ""}" href="#/me${k === "overview" ? "" : "/" + k}"${tab === k ? ' aria-current="page"' : ""}>${esc(label)}</a>`).join("")}</nav>`;
-}
 function accountFormSubPop(k, name, label, fields) {
   return {
     open: popIs("acc-" + k, name),

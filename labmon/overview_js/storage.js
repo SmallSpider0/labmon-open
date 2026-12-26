@@ -111,11 +111,7 @@ function diskNodeRoleTag(node, isExt = false, localProject = false) {
   if (node?.kind === "project") return `<span class="badge b-mute tag-sm nw">${esc(t("disk.role_project"))}</span>`;
   return "";
 }
-const STG_LEGACY_DOMAIN = "@shared";
 const STG_PAGE_LIMIT = 100;
-function diskDefaultDomainId(K = D.disk) {
-  return K?.domain_id || STG_LEGACY_DOMAIN;
-}
 function diskDomains(K = D.disk) {
   const raw = Array.isArray(K?.domains) ? K.domains : [];
   const seen = new Set(), out = [];
@@ -2106,31 +2102,7 @@ function driveFmtGb(v) {
   return n >= 100 ? String(Math.round(n)) : g1(n);
 }
 
-/** 获取当前用户在「共享盘 → Google Drive」可见的 Colab 池（分个人/池主池与加入的他人共享池）。 */
-function driveStoragePools() {
-  const raw = typeof colabPoolsList === "function" ? colabPoolsList() : [];
-  /** @type {any[]} */
-  const hosts = D.hosts || [];
-  const hostsById = new Map(hosts.map(h => [h.id, h]));
-  /** @type {any[]} */
-  const mine = [];
-  /** @type {any[]} */
-  const sharedByOthers = [];
-  for (const p of raw) {
-    if (!p) continue;
-    const isShell = typeof colabIsUnactivatedShell === "function" && typeof colabPoolLiveEntries === "function"
-      && colabIsUnactivatedShell(p, colabPoolLiveEntries(p, hostsById));
-    const hasData = p.drive_storage != null || !!(p.drive && (p.drive.total_gb > 0 || p.drive.used_gb != null)) || !!p.drive_summary?.at;
-    if (isShell && !hasData) continue;
-    if (p.is_owner) mine.push(p);
-    else sharedByOthers.push(p);
-  }
-  return {mine, sharedByOthers, all: [...mine, ...sharedByOthers]};
-}
 
-function hasDriveDisk() {
-  return driveStoragePools().all.length > 0;
-}
 
 /** 多共享盘顶栏选项卡模型（复用全站唯一 resourceTabs；仅一类存储域时不显冗余选项卡）。 */
 function diskTabsModel(r = route()) {
@@ -3093,11 +3065,6 @@ function workDiskBlock(wd, h) {
     + (rows ? `<div class="scroll" style="margin-top:8px"><table class="dku wdt"><tr><th>${esc(t("disk.wd_col_dir"))}</th><th class="r">${esc(t("disk.col_size"))}</th><th class="r">${esc(t("common.col_24h"))}</th><th class="r">${esc(t("disk.col_modified"))}</th></tr>${rows}</table></div>` : `<div class="empty" style="margin-top:6px">${esc(t("disk.wd_empty_dirs"))}</div>`)
     + foot;
 }
-// 独立主机个人归属与管理权前端唯一判断（#481/#483，与后端 users.can_manage_host 严格对齐）：
-// 个人独立机严格仅机主本人有管理权（被共享管理员一律无管理权）；公共固定机仅管理员有管理权
-const isPersonalStandalone = h => !!(h?.standalone && (h.host_kind === "personal" || h.host_kind === "owner_shared" || !!h.owner));
-const isOwnStandalone = h => !!(h?.standalone && ME?.name && h.owner && h.owner.toLowerCase() === ME.name.toLowerCase());
-const isOtherPersonalStandalone = h => isReadonlyHost(h) && isPersonalStandalone(h);
 const canEditExt = h => !!(h?.standalone && LIVE && ME && !isReadonlyHost(h) && !isOtherPersonalStandalone(h) && (ME.admin ? canOps() : ME.write && isOwnStandalone(h)));
 // 本人名下独立外部主机可自助启停 worker（#483，不限内网入口）；管理员仍受原内网 + deploy/admin 规则约束且对他人个人机无权
 const canCtrlOwnExtWorker = h => !!(h && !isEphemeralHost(h) && isOwnStandalone(h) && LIVE && ME && !ME.admin && (ME.write || ME.account));
@@ -3211,68 +3178,6 @@ async function ephStopAct(act, d = {}) {
     }
   }
 }
-// 刚结束的临时实例（#677）：关掉的实例开不回来，不再作为主机（快照 ephemeral_ended，不在 hosts）。总览、「我的 Colab」与旧主机地址共用这一份列表：
-// 主名是规格，实例名只在悬停里；中断了任务的标红并列出任务与产物目录（意外掉线的提示也从这里出：endedAlerts）
-const ephEndedLost = e => !e?.released && !e?.releasing && !!(e?.lost_jobs || []).length;
-/**
- * 已结束临时实例状态徽标、提示与结束原因的唯一投影实现（总览/主机页/详情抽屉 ephEndedRows 与 Colab 池近期历史 colabEndedListHtml 共用）。
- * @param {any} e
- * @param {number} [now]
- */
-function ephEndedMeta(e, now = (D?.generated || Date.now() / 1000)) {
-  const st = hostState(e, now);
-  const lostRun = ephEndedLost(e);
-  const releasing = !!e?.releasing;
-  const released = !!e?.released;
-  const badgeCls = releasing ? "b-warn" : lostRun ? "b-bad" : st.cls;
-  const badgeLabel = releasing ? t("disk.eph_rel_pending") : lostRun ? t("disk.eph_lost_offline") : (st.detail || st.label);
-  const note = releasing
-    ? (e?.error || t("disk.eph_rel_err"))
-    : released
-      ? (e?.release_reason || t("disk.eph_released"))
-      : (e?.error || t("common.offline"));
-  const endVerb = releasing ? t("disk.eph_end_enter_rel") : t("disk.eph_end_verb");
-  return {st, lostRun, releasing, released, badgeCls, badgeLabel, tip: st.tip, note, endVerb};
-}
-const endedAlerts = () => (D.ephemeral_ended || []).filter(e => e?.releasing || ephEndedLost(e))
-  .map(e => ({to: "user", msg: e.releasing
-    ? t("disk.eph_alert_rel", {spec: ephemeralSpec(e), project: pname(e.project), error: e.error || t("disk.eph_rel_err")})
-    : t("disk.eph_alert_lost", {spec: ephemeralSpec(e), project: pname(e.project), error: e.error || t("disk.eph_alert_timeout")})}));
-function ephEndedRows(es, where) {
-  const now = D.generated || Date.now() / 1000;
-  return `<div class="ulist colab-inst-list">${es.map(e => {
-    const m = ephEndedMeta(e, now), up = ephemeralUptime(e, now), rt = ephemeralRateHtml(e, "");
-    const projHtml = e.project ? ` <span class="sm mut">· ${visibleProject(e.project) ? `<a href="#/p/${encodeURIComponent(e.project)}">${esc(e.project)}</a>` : esc(e.project)}</span>` : "";
-    const lost = (e.lost_jobs || []).map(j => `${esc(j.id)}${j.artifact_dir ? t("disk.eph_lost_dir", {code: `<code>${esc(j.artifact_dir)}</code>`}) : ""}`).join(t("disk.list_sep"));
-    const nameTip = t("disk.eph_name_tip", {id: e.id, inst: e.instance_id ? `（${e.instance_id}）` : ""});
-    return `<div class="urow sm-row"><div class="u">${icon("cloud")}<div class="t">
-      <b ${tip(nameTip)}>${esc(ephemeralSpec(e))}</b> <span class="badge ${m.badgeCls}" ${tip(m.tip)}>${esc(m.badgeLabel)}</span>${projHtml}
-      <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${e.down_at ? ` · ${tsNear(e.down_at)} ${esc(m.endVerb)}` : ""} · ${esc(m.note)}</div>
-      ${lost ? `<div class="sm eph-lost">${t("disk.eph_lost_line", {jobs: lost})}</div>` : ""}</div></div>
-      <div class="acts">${ephCleanPop(e, where, t("disk.eph_clean_btn"))}</div></div>`;
-  }).join("")}</div>`;
-}
-// 一段「刚结束的临时实例」：标题、清除全部、反馈与列表（总览与「我的 Colab」共用；总览的折叠标题已写了名字与个数，title=false 时只留中断数）
-function ephEndedSec(es, where, title = true, showInfo = true) {
-  if (!es.length) return "";
-  const relN = es.filter(e => e?.releasing).length;
-  const lostN = es.filter(ephEndedLost).length;
-  const parts = [];
-  if (relN) parts.push(`<span style="color:var(--warn)">${esc(t("disk.eph_rel_pending_n", {count: relN}))}</span>`);
-  if (lostN) parts.push(`<span style="color:var(--bad)">${esc(t("disk.eph_lost_n", {count: lostN}))}</span>`);
-  const tagHtml = parts.join(t("disk.eph_head_tags_sep"));
-  const headText = relN === es.length ? t("disk.eph_head_rel") : t("disk.eph_head_ended");
-  const cleanAll = ephCleanAllPop(es, where);
-  const showBar = title || tagHtml || showInfo || cleanAll;
-  const barHtml = showBar
-    ? `<div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px">${title ? `<b class="sm">${esc(headText)}</b><span class="sm mut">${t("disk.eph_head_count", {count: es.length, tags: tagHtml ? `${esc(t("disk.eph_head_tags_sep"))}${tagHtml}` : ""})}</span>` : tagHtml ? `<span class="sm">${tagHtml}</span>` : ""}
-      ${showInfo ? `<span class="sm mut" ${tip(t("disk.eph_info_tip"))}>ⓘ</span>` : ""}<span class="sp"></span>${cleanAll}</div>`
-    : "";
-  return `${barHtml}
-    ${EPH_CLEAN_MSG?.where === where ? `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>` : ""}
-    ${EPH_CLEAN_ERR?.where === where ? `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>` : ""}
-    ${ephEndedRows(es, where)}`;
-}
 // 旧的主机地址（#/host/<已结束实例>）与抽屉已结束态共用
 function ephEndedCard(e, where = "host") {
   const isDrw = where === "host-drw";
@@ -3280,34 +3185,6 @@ function ephEndedCard(e, where = "host") {
   const hd = e?.releasing ? t("disk.eph_card_hd_rel") : t("disk.eph_card_hd_ended");
   return `<div class="card"><div class="chd wrap">${hd}</div>
     <div style="padding:${isDrw ? "0" : "0 14px 12px"}">${ephEndedSec([e], where, false, false)}${foot}</div></div>`;
-}
-// 清除刚结束临时实例的记录（POST /api/ephemeral/cleanup，#366）：只删看板上的状态与曲线文件，保留 30 天用量
-let EPH_CLEAN_MSG = null, EPH_CLEAN_ERR = null, EPH_CLEAN_T = 0;
-function canCleanEphemeral(e) {
-  if (!LIVE || !ME?.write || !e?.project || e?.releasing) return false;
-  if (ME.admin) return true;
-  return (ME.own || []).includes(e.project);
-}
-function ephCleanPop(e, where = "host", label = t("disk.eph_clean_btn")) {
-  if (!canCleanEphemeral(e)) return "";
-  const key = `${e.id}:${where}`, open = popIs("eph-clean", key);
-  const btn = `<button type="button" class="btn mini-btn" data-ephclean="open" data-host="${esc(e.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">${esc(label)}</button>`;
-  const body = open ? `<b>${esc(t("disk.eph_clean_title", {spec: ephemeralSpec(e)}))}</b>
-    <div class="rn-note">${t("disk.eph_clean_note", {id: esc(e.id)})}</div>
-    ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
-  const go = `<button type="button" class="btn pri" data-ephclean="go" data-host="${esc(e.id)}" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${esc(POP?.busy ? t("disk.eph_clean_busy") : t("disk.eph_clean_confirm"))}</button>`;
-  return popConfirm(btn, open, body, go, true);
-}
-function ephCleanAllPop(es, where = "home") {
-  const cands = (es || []).filter(canCleanEphemeral);
-  if (cands.length < 2) return "";
-  const key = `all:${where}`, open = popIs("eph-clean", key);
-  const btn = `<button type="button" class="btn mini-btn" data-ephclean="open-all" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">${esc(t("disk.eph_clean_all_btn", {count: cands.length}))}</button>`;
-  const body = open ? `<b>${esc(t("disk.eph_clean_all_title"))}</b>
-    <div class="rn-note">${t("disk.eph_clean_all_note")}</div>
-    ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
-  const go = `<button type="button" class="btn pri" data-ephclean="go-all" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${esc(POP?.busy ? t("disk.eph_clean_busy") : t("disk.eph_clean_confirm"))}</button>`;
-  return popConfirm(btn, open, body, go, true);
 }
 async function ephCleanAct(act, d = {}) {
   const host = d.host || "", where = d.where || "host";

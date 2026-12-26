@@ -36,8 +36,6 @@ const COLAB_MANUAL_STOPPING = {}; // manualKey -> 手工实例停止在途（sen
 let COLAB_MANUAL_STOP_ASK = null; // 当前展开内联二次确认的手工实例 key
 /** @type {any} */
 let COLAB_GRAB_CLOCK = null;
-/** @type {{user: string | null, scope: string, invitations: any[] | null, myDriveByPool: Record<string, any>, loading: boolean, loaded: boolean, err: string | null, at: number, reqId: number, busyKey: string | null, snapCount: number | null}} */
-const COLAB_LIVE = {user: null, scope: "", invitations: null, myDriveByPool: {}, loading: false, loaded: false, err: null, at: 0, reqId: 0, busyKey: null, snapCount: null};
 /** 零池双路径引导卡当前展开的角色（null=默认收起，"member"|"owner"=展开对应分步骤清单）。 @type {"member" | "owner" | null} */
 let COLAB_GUIDE_ROLE = null;
 /** 就地 Google 邮箱微表单状态（供零池引导卡与池内成员清单共用，退登/切号随 colabClearSensitive 清空）。 @type {{editingKey: string | null, drafts: Record<string, string>, touched: Record<string, boolean>}} */
@@ -301,12 +299,6 @@ function colabClearPoolCache(pid) {
   if (typeof colabTimelineClearPool === "function") colabTimelineClearPool(pid);
 }
 
-/** 读取 `/overview.json` 快照中的待接受邀请数（未提供时返回 null）。 */
-function colabSnapInvitationCount() {
-  return typeof D?.colab_invitation_count === "number" && Number.isFinite(D.colab_invitation_count)
-    ? Math.max(0, Math.floor(D.colab_invitation_count))
-    : null;
-}
 
 /**
  * `/overview.json` 快照更新后同步邀请缓存与导航红点：
@@ -354,19 +346,6 @@ function colabInvitationsList() {
   return [];
 }
 
-/** 获取当前用户待接受邀请数量（用于导航红点与提示；若快照计数已变动则立即以最新快照为准，不被旧缓存遮蔽）。 */
-function colabInvitationCount() {
-  const snapCnt = colabSnapInvitationCount();
-  if (LIVE && ME?.name && COLAB_LIVE.user === ME.name && Array.isArray(COLAB_LIVE.invitations)) {
-    if (snapCnt === null || COLAB_LIVE.snapCount === snapCnt) {
-      return COLAB_LIVE.invitations.length;
-    }
-    return snapCnt;
-  }
-  if (snapCnt !== null) return snapCnt;
-  if (Array.isArray(D?._colab_invitations)) return D._colab_invitations.length;
-  return 0;
-}
 
 /** 获取非池主成员当前池的本人 Drive 共享状态（合并 /api/colab/pools 返回的链接）。 @param {any} p */
 function colabMyDriveOf(p) {
@@ -509,249 +488,6 @@ function colabGuardReasonText(reason) {
     : "";
 }
 
-/**
- * 统一解析 Colab 池供给健康、冻结与结果抢救状态（唯一前端判定入口）：
- * - 严格直接消费后端字段，不在前端重算阈值，也不为普通成员补齐池主专属字段；
- * - 优先级：结果抢救 → 释放未确认且有计费风险 → 供给端离线且有托管卡 → 主备切换冻结 → 恢复核对中/离线无卡/短时异常 → 正常。
- * @param {any} pool
- * @param {number} [now]
- */
-function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
-  const isOwner = !!pool?.is_owner;
-  const provInfo = pool?.provider_info || pool?.provider || null;
-  const providerOnline = pool?.provider_online === true;
-  const providerFrozen = pool?.provider_frozen === true;
-  const leaseFrozen = !!(pool?.lease_frozen ?? pool?.grab_progress?.lease_frozen ?? pool?.grab?.lease_frozen);
-  const rawStatus = typeof pool?.provider_status === "string" ? pool.provider_status : "";
-  const hasExplicitStatus = ["online", "stale", "offline", "reconciling"].includes(rawStatus);
-  const providerStatus = hasExplicitStatus ? rawStatus : (providerFrozen ? "offline" : (providerOnline ? "online" : "offline"));
-  const configured = provInfo && typeof provInfo.configured === "boolean" ? provInfo.configured : null;
-  const lastSeen = provInfo && typeof provInfo.last_seen === "number" && Number.isFinite(provInfo.last_seen) ? provInfo.last_seen : null;
-  const isUnconfigured = !providerOnline && !providerFrozen && configured === false && lastSeen == null;
-
-  // 普通成员严格不读池主风险字段，绝不从其他缓存推断或补齐
-  const supplyAlert = isOwner && typeof pool?.supply_alert === "string" ? pool.supply_alert : null;
-  const managedUnconfirmed = isOwner && typeof pool?.managed_unconfirmed === "number" && Number.isFinite(pool.managed_unconfirmed)
-    ? Math.max(0, Math.round(pool.managed_unconfirmed))
-    : 0;
-  const guardedCount = isOwner && typeof pool?.guarded_count === "number" && Number.isFinite(pool.guarded_count)
-    ? Math.max(0, Math.round(pool.guarded_count))
-    : 0;
-  const rescueCount = isOwner && typeof pool?.rescue_count === "number" && Number.isFinite(pool.rescue_count)
-    ? Math.max(0, Math.round(pool.rescue_count))
-    : 0;
-  const rescueUntil = isOwner && typeof pool?.rescue_until === "number" && Number.isFinite(pool.rescue_until) ? pool.rescue_until : null;
-  const rescueHardUntil = isOwner && typeof pool?.rescue_hard_until === "number" && Number.isFinite(pool.rescue_hard_until) ? pool.rescue_hard_until : null;
-
-  const hasProvVer = !!(provInfo && Object.prototype.hasOwnProperty.call(provInfo, "guard_version"));
-  const provGuardVer = hasProvVer && typeof provInfo.guard_version === "number" && Number.isFinite(provInfo.guard_version)
-    ? provInfo.guard_version
-    : null;
-  let upgradeHint = "";
-  if (isOwner && providerOnline && hasProvVer && (provGuardVer == null || provGuardVer < 1)) {
-    upgradeHint = t("colab.supply_upgrade_old");
-  } else if (isOwner && managedUnconfirmed > 0 && guardedCount > 0 && guardedCount < managedUnconfirmed) {
-    upgradeHint = t("colab.supply_upgrade_legacy_n", {n: managedUnconfirmed - guardedCount});
-  }
-
-  const unnamed = isOwner ? Number(provInfo?.unnamed_session_count) || 0 : 0;
-  let sessionHint = "";
-  const reconciling = providerStatus === "reconciling" || supplyAlert === "reconciling";
-  if (isOwner && reconciling) {
-    if (provInfo?.sessions_error) {
-      const cleanErr = colabFriendlyErr(String(provInfo.sessions_error).slice(0, 100), "");
-      sessionHint = t("colab.supply_sess_err", {err: cleanErr});
-    }
-    else if (provInfo?.sessions_ambiguous) sessionHint = unnamed
-      ? t("colab.supply_sess_ambig_unnamed")
-      : t("colab.supply_sess_ambig");
-  } else if (unnamed && providerOnline && providerStatus === "online" && !provInfo?.sessions_ambiguous) {
-    sessionHint = t("colab.supply_sess_skipped", {n: unnamed});
-  }
-  const blocked = !providerOnline || providerFrozen || leaseFrozen || providerStatus !== "online";
-  /** @param {Record<string, any>} fields */
-  const mk = fields => ({
-    kind: "ok",
-    level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("ok"),
-    label: t("colab.supply_ok_lbl"),
-    bannerBadge: "",
-    title: t("colab.supply_ok_lbl"),
-    message: "",
-    extra: "",
-    sessionHint,
-    upgradeHint,
-    attention: false,
-    blocked,
-    showBanner: false,
-    providerOnline,
-    providerFrozen,
-    leaseFrozen,
-    providerStatus,
-    until: /** @type {number | null} */ (null),
-    hardUntil: /** @type {number | null} */ (null),
-    ...fields,
-  });
-
-  /** @type {string[]} */
-  const extraParts = [];
-  if (providerFrozen) extraParts.push(t("colab.supply_extra_frozen"));
-  else if (reconciling) extraParts.push(sessionHint || t("colab.supply_extra_reconciling"));
-  else if (providerStatus === "stale" && !isUnconfigured) extraParts.push(t("colab.supply_extra_stale"));
-  if (leaseFrozen) extraParts.push(t("colab.supply_extra_lease_frozen"));
-
-  // 1. 结果抢救（仅池主）
-  if (isOwner && (supplyAlert === "rescuing" || rescueCount > 0)) {
-    const until = (rescueUntil != null && rescueUntil > now) ? rescueUntil : (rescueHardUntil ?? rescueUntil);
-    const msg = rescueCount > 1
-      ? t("colab.supply_rescuing_msg_n", {n: rescueCount})
-      : t("colab.supply_rescuing_msg_1");
-    return mk({
-      kind: "rescuing",
-      level: "bad",
-      label: t("colab.supply_rescuing_lbl"),
-      title: t("colab.supply_rescuing_title"),
-      message: msg,
-      extra: extraParts.join(t("colab.sep_semi")),
-      attention: true,
-      showBanner: true,
-      until,
-      hardUntil: rescueHardUntil,
-    });
-  }
-
-  // 2. 释放未确认且有计费风险（仅池主）
-  if (isOwner && supplyAlert === "release_unconfirmed") {
-    const msg = managedUnconfirmed > 0
-      ? t("colab.supply_rel_unconf_msg_n", {n: managedUnconfirmed})
-      : t("colab.supply_rel_unconf_msg_0");
-    return mk({
-      kind: "release_unconfirmed",
-      level: "bad",
-      label: t("colab.supply_rel_unconf_lbl"),
-      bannerBadge: t("colab.supply_billing_risk"),
-      title: t("colab.supply_rel_unconf_title"),
-      message: msg,
-      extra: extraParts.join(t("colab.sep_semi")),
-      attention: true,
-      showBanner: true,
-    });
-  }
-
-  // 3. 供给端离线且有托管卡（仅池主）
-  if (isOwner && (supplyAlert === "offline" || providerFrozen) && managedUnconfirmed > 0) {
-    /** @type {string[]} */
-    const offExtra = [];
-    if (leaseFrozen) offExtra.push(t("colab.supply_off_risk_lease"));
-    if (guardedCount < managedUnconfirmed) {
-      offExtra.push(guardedCount > 0
-        ? t("colab.supply_off_risk_guard_part", {guarded: guardedCount, total: managedUnconfirmed})
-        : t("colab.supply_off_risk_guard_none"));
-    }
-    return mk({
-      kind: "offline_risk",
-      level: "bad",
-      label: t("colab.supply_off_lbl"),
-      bannerBadge: t("colab.supply_billing_risk"),
-      title: t("colab.supply_off_3m_title"),
-      message: t("colab.supply_off_risk_msg", {n: managedUnconfirmed}),
-      extra: offExtra.join(t("colab.sep_semi")),
-      attention: true,
-      showBanner: true,
-    });
-  }
-
-  // 4. 主备切换冻结（由切主冻结条带人工解冻按钮承载，此处不重复出第二条红栏）
-  if (leaseFrozen) {
-    return mk({
-      kind: "lease_frozen",
-      level: "bad",
-      label: t("colab.supply_lease_frozen_lbl"),
-      title: t("colab.supply_lease_frozen_title"),
-      message: providerFrozen
-        ? t("colab.supply_lease_frozen_msg_off")
-        : t("colab.supply_lease_frozen_msg"),
-      extra: providerFrozen ? t("colab.supply_lease_frozen_extra_off") : "",
-      attention: true,
-      showBanner: false,
-    });
-  }
-
-  // 5a. 恢复核对中
-  if (reconciling) {
-    return mk({
-      kind: "reconciling",
-      level: "warn",
-      label: t("colab.supply_reconciling_lbl"),
-      bannerBadge: t("colab.supply_reconciling_badge"),
-      title: sessionHint ? t("colab.supply_reconciling_title_hint") : t("colab.supply_reconciling_title"),
-      message: isOwner
-        ? sessionHint || t("colab.supply_reconciling_msg_owner")
-        : t("colab.supply_reconciling_msg_mem"),
-      attention: false,
-      showBanner: true,
-    });
-  }
-
-  // 5b. 供给端离线冻结（池主无托管卡，或普通成员）
-  if (providerFrozen) {
-    return mk({
-      kind: "offline_frozen",
-      level: "warn",
-      label: isOwner ? t("colab.supply_off_frozen_lbl_owner") : t("colab.supply_off_frozen_lbl_mem"),
-      bannerBadge: isOwner ? t("colab.supply_off_frozen_badge_owner") : t("colab.supply_pause_dispatch"),
-      title: isOwner ? t("colab.supply_off_3m_title") : t("colab.supply_off_frozen_lbl_mem"),
-      message: isOwner
-        ? t("colab.supply_off_frozen_msg_owner")
-        : t("colab.supply_queue_paused_msg"),
-      attention: false,
-      showBanner: true,
-    });
-  }
-
-  // 5c. 短时连接异常（排除尚未配置供给端的新池）
-  if (!isUnconfigured && (providerStatus === "stale" || supplyAlert === "stale")) {
-    return mk({
-      kind: "stale",
-      level: "warn",
-      label: t("colab.supply_stale_lbl"),
-      bannerBadge: t("colab.supply_stale_badge"),
-      title: t("colab.supply_stale_title"),
-      message: isOwner
-        ? t("colab.supply_stale_msg_owner")
-        : t("colab.supply_stale_msg_mem"),
-      attention: false,
-      showBanner: true,
-    });
-  }
-
-  // 5d. 普通离线/未连入
-  if (!providerOnline && providerStatus !== "online") {
-    if (!isOwner && !isUnconfigured && hasExplicitStatus && providerStatus === "offline") {
-      return mk({
-        kind: "offline_member",
-        level: "warn",
-        label: t("colab.supply_off_frozen_lbl_mem"),
-        bannerBadge: t("colab.supply_pause_dispatch"),
-        title: t("colab.supply_off_frozen_lbl_mem"),
-        message: t("colab.supply_queue_paused_msg"),
-        attention: false,
-        showBanner: true,
-      });
-    }
-    return mk({
-      kind: isUnconfigured ? "unconfigured" : "offline_idle",
-      level: "mute",
-      label: t("colab.supply_unconf_lbl"),
-      title: t("colab.supply_unconf_lbl"),
-      message: isOwner ? t("colab.supply_unconf_msg_owner") : t("colab.supply_queue_paused_msg"),
-      attention: false,
-      showBanner: false,
-    });
-  }
-
-  // 6. 正常在线
-  return mk({});
-}
 
 /**
  * 唯一供给风险与结果抢救横幅渲染（主卡与抢卡抽屉共用；自动恢复型供给冻结绝不展示人工解冻按钮）。
@@ -780,18 +516,6 @@ function colabSupplyBanner(pool, now = (D?.generated || Date.now() / 1000), opts
   </div>`;
 }
 
-/**
- * 读取 Colab 池当前有效并发上限唯一入口（严格消费后端 effective_cap，绝不在前端重算）。
- * @param {any} p
- * @returns {number}
- */
-function colabEffectiveCap(p) {
-  const eff = p?.effective_cap;
-  if (typeof eff === "number" && Number.isFinite(eff) && eff >= 1) return Math.round(eff);
-  const cfg = p?.max_concurrent;
-  if (typeof cfg === "number" && Number.isFinite(cfg) && cfg >= 1) return Math.round(cfg);
-  return 1;
-}
 
 /**
  * 统一生成 Colab 池自动探测并发摘要（主卡、编辑抽屉与只读详情共用唯一实现）。
@@ -1732,178 +1456,10 @@ function colabGrabAttTitle(att) {
   if (att.paused_only) return t("colab.gp_att_paused");
   return att.title || "";
 }
-/** @param {string} s */
-function _colabEscapeRe(s) {
-  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
-/**
- * 将后端错误消息温和包装为面向用户的中文表达，避免透出底层实现词与裸 HTTP 状态码。
- * 兼容旧日志/已落盘记录中的历史短语归一化（如「网络瞬态抖动 · 503」「分配回执异常」等）。
- * @param {any} raw
- * @param {string} [fallback]
- * @returns {string}
- */
-function colabFriendlyErr(raw, fallback = t("colab.err_fallback")) {
-  const s = String(raw || "").trim();
-  if (!s) return fallback;
-  const zh = key => t(key, undefined, {lang: "zh-CN"});
-  const legacyAlloc = _colabEscapeRe(zh("colab.err_src_alloc_receipt"));
-  const legacyRecSess = _colabEscapeRe(zh("colab.err_src_reconciling_sess"));
-  const legacyTr = `(?:${_colabEscapeRe(zh("colab.err_src_legacy_transient"))}|${_colabEscapeRe(zh("colab.err_src_transient"))})`;
-  const unwrapAlloc = (_, inner) => {
-    const why = String(inner || "").trim();
-    return why ? t("colab.err_word_checking_join", {reason: why}) : t("colab.err_word_no_start_res");
-  };
-  let out = s
-    .replaceAll(zh("colab.err_src_provider_stopped_partial"), t("colab.err_word_stopped_partial"))
-    .replaceAll(zh("colab.err_src_provider_stopped"), t("colab.err_word_stopped"))
-    .replaceAll(zh("colab.err_src_submit_receipt_to"), t("colab.err_word_start_timeout_chk"))
-    .replaceAll(zh("colab.err_src_wait_receipt_to"), t("colab.err_word_start_timeout_chk"))
-    .replace(new RegExp(`${legacyAlloc}\uFF08([\\s\\S]*?)\uFF09[\uFF0C,]?\\s*${legacyRecSess}`), unwrapAlloc)
-    .replace(new RegExp(`${legacyAlloc}\\(([^()]*)\\)[\uFF0C,]?\\s*${legacyRecSess}`), unwrapAlloc)
-    .replace(new RegExp(`${legacyTr}((?: · [A-Za-z0-9_]+)*?) · (503|500|502|504)(?=$|[^0-9A-Za-z._-])`), (_, mid, code) =>
-      (code === "503" ? t("colab.err_src_unavail_503") : t("colab.err_src_svc_err", {code})) + mid
-    )
-    .replaceAll(zh("colab.err_src_legacy_transient"), t("colab.err_src_transient"))
-    .replace(/\bprovider\b/gi, t("colab.err_word_provider"))
-    .replace(/\bseqlock\b/gi, t("colab.err_word_seqlock"))
-    .replace(/\battempt(_id)?\b/gi, t("colab.err_word_attempt"))
-    .replace(/\boutbox\b/gi, t("colab.err_word_outbox"))
-    .replaceAll(zh("colab.err_src_probe"), t("colab.err_word_probe"))
-    .replaceAll(zh("colab.err_src_watchdog"), t("colab.err_word_watchdog"))
-    .replaceAll(zh("colab.err_src_lease"), t("colab.err_word_lease"))
-    .replace(/\b([A-Za-z0-9_-]+):hm\b/g, (_, a) => t("colab.tier_hm_lbl", {accel: a}))
-    .replace(/\b([A-Za-z0-9_-]+):std\b/g, "$1")
-    .replace(/\s*[（(]\s*(?:HTTP\s*)?(?:412|429|400)\s*[）)]/gi, "")
-    .replaceAll(zh("colab.err_src_full"), t("colab.err_word_full"))
-    .replaceAll(zh("colab.err_src_backoff"), t("colab.err_word_backoff"));
-  if (langResolved() === "en") {
-    if (out === zh("colab.err_word_stopped")) return t("colab.err_word_stopped");
-    const [svcPre, svcSfx] = zh("colab.err_src_svc_err").split("{code}");
-    if (svcPre && svcSfx !== undefined) {
-      out = out.replace(new RegExp(`${_colabEscapeRe(svcPre)}(\\d{3})${_colabEscapeRe(svcSfx)}`, "g"), (_, code) =>
-        t("colab.err_src_svc_err", {code})
-      );
-    }
-    const [nthPre, nthSfx] = zh("colab.err_word_tier_nth").split("{n}");
-    if (nthPre && nthSfx) {
-      out = out.replace(new RegExp(`${nthPre.trim()}\\s*(\\d+)\\s*${nthSfx.trim()}`, "g"), (_, n) => t("colab.err_word_tier_nth", {n}));
-    }
-    for (const k of [
-      "err_src_unavail_503", "err_src_transient",
-      "err_word_stopped_partial", "err_word_start_timeout_chk", "err_word_no_start_res",
-      "err_word_checking_started", "err_word_apply_timeout",
-      "err_word_no_elig_all_p", "err_word_no_elig_all", "err_word_no_elig_one",
-      "err_word_skipped_next", "err_word_wait_cool", "err_word_manual_paused",
-      "err_word_att_frozen", "err_word_att_paused", "err_word_att_default",
-      "err_word_no_match_pool", "err_word_tier_start_chg", "err_word_tier_changed",
-      "err_word_last_tier", "err_word_tier_pfx", "err_word_cool_prefix",
-      "err_word_cool_suffix", "err_word_paused", "err_word_target_fallback",
-    ]) {
-      const src = zh(`colab.${k}`);
-      if (src) out = out.replaceAll(src, t(`colab.${k}`));
-    }
-    out = out
-      .replace(/，\s*/g, ", ")
-      .replace(/；\s*/g, "; ")
-      .replace(/：\s*/g, ": ")
-      .replace(/（/g, " (")
-      .replace(/）/g, ")")
-      .replace(/,\s*([a-z])/g, ", $1")
-      .replace(/\s{2,}/g, " ")
-      .trim();
-  }
-  return out;
-}
 
-/** 归一化 Colab 池列表：优先读 D.colab_pools，旧离线快照自动从 D.my_colab 适配为单人池。 */
-function colabPoolsList() {
-  if (Array.isArray(D.colab_pools) && D.colab_pools.length) return D.colab_pools;
-  const mc = D.my_colab || (ACC.me || ME)?.colab;
-  const allHosts = /** @type {any[]} */ (D.hosts || []);
-  const ephHosts = allHosts.filter(h => isEphemeralHost(h) && (h.kind === "colab" || h.colab_pool || !h.kind));
-  if (!mc && !ephHosts.length) return [];
-  const owner = String(ME?.name || "me");
-  const pid = `colab:${owner}`;
-  return [{
-    pool_id: pid,
-    _legacy_fallback: true,
-    owner,
-    label: t("colab.default_pool_label", {owner}),
-    members: [owner],
-    shared: false,
-    is_owner: true,
-    member_weights: {[owner]: 1},
-    member_cu_7d: {[owner]: 0},
-    max_concurrent: Math.max(1, ephHosts.filter(h => h.worker_up).length || 1),
-    effective_cap: Math.max(1, ephHosts.filter(h => h.worker_up).length || 1),
-    detected_cap: null,
-    detected_cap_at: null,
-    next_probe_at: null,
-    gpu_order: [],
-    high_mem: false,
-    default_timeout_min: 360,
-    default_max_cu: null,
-    idle_release_s: 300,
-    require_drive_sync: false,
-    queues_count: 0,
-    job_counts: {queued: 0, running: ephHosts.reduce((a, h) => a + jobsOf(h).length, 0), stopping: 0, done: 0, failed: 0, verify: 0},
-    active_leases: ephHosts.filter(h => h.worker_up).length,
-    drive_summary: {},
-    drive: mc?.drive || null,
-    cu_summary: {total_cu: 0, by_user: {}, rows: []},
-    balance: mc?.balance ?? null,
-    rate: mc?.rate ?? null,
-    active: mc?.active ?? ephHosts.filter(h => h.worker_up).length,
-    updated: mc?.updated ?? null,
-    sync_stale: mc?.sync_stale ?? null,
-    expire_at: mc?.expire_at ?? null,
-    next_lot: mc?.next_lot ?? null,
-    pre_open: mc?.pre_open ?? null,
-    lots: mc?.lots || [],
-    subscription: mc?.subscription || null,
-    provider_online: false,
-    provider_info: null,
-    warm_cards_count: 0,
-    warm_cards: [],
-    manual_sessions: [],
-    adoptable_sessions_count: 0,
-    adoptable_sessions: [],
-    grab_summary: {waiting: 0, submitting: 0, paused: 0, attention: 0},
-    grab_attention: null,
-    waiting: [],
-    waiting_total: 0,
-    member_stats: [{user: owner, role: "owner", cu_total: 0, running: ephHosts.filter(h => h.worker_up).length, queued: 0}],
-  }];
-}
 
-/** 聚合侧边栏 Colab 入口红点数（待接受邀请、池主供给高优故障、余额过低、到期提醒、24h 内将耗尽、自动抢卡暂停或待核对实例）。 */
-function colabNavAlerts() {
-  const pools = colabPoolsList();
-  const now = D.generated || Date.now() / 1000;
-  let bad = colabInvitationCount();
-  for (const p of pools) {
-    const grabAtt = !!(p.grab_attention && !p.grab_attention.paused_only);
-    if (grabAtt) bad += Math.max(1, Number(p.grab_attention.count) || 1);
-    const sm = colabSupplyMeta(p, now);
-    if (p.is_owner && sm.attention && !(sm.kind === "lease_frozen" && grabAtt && p.grab_attention.frozen)) {
-      bad += 1;
-    }
-    const bal = typeof p.balance === "number" && Number.isFinite(p.balance) ? p.balance : null;
-    const stale = colabSyncStale({updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active});
-    const rate = !stale && typeof p.rate === "number" && Number.isFinite(p.rate) && p.rate > 0 ? p.rate : null;
-    if (bal !== null && (bal < 10 || (rate && (bal / rate) < 24))) bad += 1;
-    const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
-    if (exp && (exp.level === "bad" || exp.level === "warn")) bad += 1;
-  }
-  return bad;
-}
 
-/** @param {any} p */
-function colabIsShared(p) {
-  return !!(p?.shared || (Array.isArray(p?.members) && p.members.length >= 2));
-}
 
 /**
  * 统一判定当前登录用户是否有权对 Colab 池内某条任务执行队列/停单/释卡写操作（严格对齐 serve._own_queue 与 ephemeral/stop）：
@@ -2348,74 +1904,6 @@ function colabHistPanel(p) {
   </div>`;
 }
 
-/**
- * 合并属于该 Colab 池的在线实例（同时覆盖 D.hosts 快照与尚未出现在 D.hosts 里的受管 warm_cards）。
- * @param {any} p
- * @param {Map<string, any>} hostsById
- */
-function colabPoolLiveEntries(p, hostsById) {
-  /** @type {Array<{host: any, wc: any, id: string}>} */
-  const out = [];
-  const seenHids = new Set();
-  const seenSessions = new Set();
-  const warmByHost = new Map();
-  for (const wc of p.warm_cards || []) {
-    if (wc?.host_id) warmByHost.set(wc.host_id, wc);
-  }
-  const warmMatchesHost = (wc, h) => {
-    if (!wc || !h) return false;
-    if (wc.instance_id && h.instance_id && String(wc.instance_id) !== String(h.instance_id)) return false;
-    return true;
-  };
-  for (const h of /** @type {any[]} */ (D.hosts || [])) {
-    if (!isEphemeralHost(h)) continue;
-    const boundPool = h.colab_pool || h.personal_pool || "";
-    const wcCand = warmByHost.get(h.id) || null;
-    const wc = warmMatchesHost(wcCand, h) ? wcCand : null;
-    const matchPool = boundPool === p.pool_id || !!wc || (!!p._legacy_fallback && !boundPool && (h.kind === "colab" || !h.kind));
-    if (!matchPool || seenHids.has(h.id)) continue;
-    seenHids.add(h.id);
-    if (wc?.session_name) seenSessions.add(wc.session_name);
-    out.push({host: h, wc, id: h.id});
-  }
-  for (const wc of p.warm_cards || []) {
-    const hid = wc?.host_id || "";
-    const sname = wc?.session_name || "";
-    if (hid && seenHids.has(hid)) continue;
-    if (sname && seenSessions.has(sname)) continue;
-    const hCand = hid ? (hostsById.get(hid) || null) : null;
-    const h = warmMatchesHost(wc, hCand) ? hCand : null;
-    if (hid) seenHids.add(hid);
-    if (sname) seenSessions.add(sname);
-    out.push({host: h, wc, id: hid || sname || "colab-card"});
-  }
-  // 受邀成员看不到池主私有项目的 D.hosts 时，展示池级脱敏手工在线实例摘要（不扩大跨项目权限）
-  for (const mo of p.manual_online || []) {
-    const hid = String(mo?.host_id || "").trim();
-    if (!hid || seenHids.has(hid)) continue;
-    seenHids.add(hid);
-    out.push({
-      host: {
-        id: hid,
-        label: mo.label || hid,
-        ephemeral: true,
-        kind: "colab",
-        personal_pool: p.pool_id,
-        accel: mo.accel,
-        spec: mo.spec,
-        cu_rate: mo.cu_rate,
-        instance_id: mo.instance_id,
-        started_at: mo.started_at,
-        worker_up: true,
-        status: null,
-        metrics: mo.metrics ?? null,
-      },
-      wc: null,
-      id: hid,
-    });
-  }
-  return out;
-}
 
 /**
  * 精简网页会话端点尾部短标识（用于卡片标题区分多张网页实例，避免超长字符串撑爆窄屏）。
@@ -2441,47 +1929,6 @@ function colabManualSourceOf(...sources) {
   return null;
 }
 
-/**
- * 唯一手工会话列表解析入口：严格优先消费 manual_sessions，仅当缺省或非数组时回退 adoptable_sessions（两者绝不相加）。
- * @param {any} src
- * @returns {Array<{source: "cli" | "web", name: string, session_name: string, endpoint: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string, queue_match: boolean | null, queue_targets_text: string, stoppable: boolean, stop_pending: boolean}>}
- */
-function colabManualSessions(src) {
-  const raw = Array.isArray(src?.manual_sessions)
-    ? src.manual_sessions
-    : (Array.isArray(src?.adoptable_sessions) ? src.adoptable_sessions : []);
-  return raw
-    .filter(s => s && typeof s === "object")
-    .map(s => {
-      /** @type {"cli" | "web"} */
-      const source = s.source === "web" ? "web" : "cli";
-      const endpoint = typeof s.endpoint === "string" ? s.endpoint.trim() : "";
-      const rawName = typeof s.name === "string" ? s.name.trim() : "";
-      const rawSession = typeof s.session_name === "string" ? s.session_name.trim() : "";
-      const session_name = source === "web" ? "" : (rawSession || rawName);
-      const name = source === "web" ? "" : (rawName || rawSession);
-      const hasIdent = source === "web" ? !!endpoint : !!session_name;
-      const adoptable = hasIdent && (typeof s.adoptable === "boolean" ? s.adoptable : true);
-      const queue_match = s.queue_match === true ? true : (s.queue_match === false ? false : null);
-      return {
-        source,
-        name,
-        session_name,
-        endpoint,
-        adoptable,
-        hasIdent,
-        accel: typeof s.accel === "string" ? s.accel.trim() : "",
-        high_mem: !!s.high_mem,
-        status: typeof s.status === "string" ? s.status.trim() : "",
-        host_id: typeof s.host_id === "string" ? s.host_id.trim() : "",
-        instance_id: typeof s.instance_id === "string" ? s.instance_id.trim() : "",
-        queue_match,
-        queue_targets_text: typeof s.queue_targets_text === "string" ? s.queue_targets_text.trim() : "",
-        stoppable: s.stoppable === true,
-        stop_pending: s.stop_pending === true,
-      };
-    });
-}
 
 /**
  * 构造手工会话收编防重键。
@@ -5162,116 +4609,9 @@ function colabDriveManualFold(pid, ds, opts = {}) {
   </details>`;
 }
 
-/** 与后端 labmon/colab_pool/model.py 对齐的 Colab 池默认策略常量（仅作离线/合成快照缺 has_custom_config 时的兜底比对）。 */
-const COLAB_POOL_DEFAULTS = {
-  pack_policy: "pool",
-  max_concurrent: 5,
-  default_timeout_min: 360,
-  idle_release_s: 300,
-};
 
-/**
- * 判定 Colab 池本机供给端是否当前在线或曾成功接通过（唯一实现）：
- * 仅认真实在线、历史心跳、已上报 guard_version 或云盘体检时间戳，
- * 不将「仅签发令牌（configured=true）但从未上线」误判为已接通。
- * @param {any} p
- */
-function colabProviderEverConnected(p) {
-  if (!p || typeof p !== "object") return false;
-  const pi = p.provider_info || p.provider || null;
-  if (p.provider_online === true || pi?.online === true) return true;
-  if (pi && typeof pi.last_seen === "number" && Number.isFinite(pi.last_seen) && pi.last_seen > 0) return true;
-  if (pi && typeof pi.guard_version === "number" && Number.isFinite(pi.guard_version)) return true;
-  if (Number(pi?.drive_checked_at || 0) > 0) return true;
-  if (pi) return false;
-  return Number(p.drive_checked_at || 0) > 0;
-}
 
-/**
- * 判定 Colab 池是否属于「已激活/可用算力」（唯一实现，供首页首屏联动与 #/colab 空壳分流共用）：
- * 区分后端为新账号默认预建的未激活空壳个人池，与真实可用/已配置/已加入的共享池。
- * @param {any} p
- */
-function colabPoolIsUsable(p) {
-  if (!p) return false;
-  if (!p.is_owner) return true;
-  const pi = p.provider_info || null;
-  const jc = p.job_counts || {};
-  const hasJobs = Number(jc.queued || 0) > 0
-    || Number(jc.running || 0) > 0
-    || Number(jc.stopping || 0) > 0
-    || Number(jc.done || 0) > 0
-    || Number(jc.failed || 0) > 0
-    || Number(jc.verify || 0) > 0
-    || Number(p.waiting_total || 0) > 0
-    || (Array.isArray(p.waiting) && p.waiting.length > 0);
-  const dr = p.drive || null;
-  const ds = p.drive_summary || null;
-  const hasDriveData = !!(
-    (dr && (dr.total_gb != null || dr.used_gb != null || dr.trash_gb != null || dr.free_gb != null || dr.updated_at != null))
-    || (ds && (ds.at != null || Number(ds.shared || 0) > 0 || Number(ds.trash || 0) > 0 || (ds.by_user && Object.keys(ds.by_user).length > 0)))
-    || p.drive_share_ready === true
-    || p.drive_sync_ready === true
-  );
-  const hasCuOrSub = p.balance != null
-    || Number(p.cu_summary?.total_cu || 0) > 0
-    || !!p.subscription
-    || !!p.expire_at
-    || (Array.isArray(p.lots) && p.lots.length > 0);
-  const defaultLabels = p.owner
-    ? [
-        t("colab.default_pool_label", {owner: p.owner}, {lang: "zh-CN"}),
-        t("colab.default_pool_label", {owner: p.owner}, {lang: "en"}),
-        `${p.owner}'s Colab pool`,
-      ]
-    : [];
-  const cleanLabel = String(p.label || "").trim();
-  const hasManualCfg = p.has_custom_config === true
-    || (p.pack_policy && p.pack_policy !== COLAB_POOL_DEFAULTS.pack_policy)
-    || (typeof p.max_concurrent === "number" && p.max_concurrent !== COLAB_POOL_DEFAULTS.max_concurrent)
-    || (typeof p.default_timeout_min === "number" && p.default_timeout_min !== COLAB_POOL_DEFAULTS.default_timeout_min)
-    || (typeof p.idle_release_s === "number" && p.idle_release_s !== COLAB_POOL_DEFAULTS.idle_release_s)
-    || p.default_max_cu != null || p.min_balance_cu > 0 || p.member_cu_limit > 0
-    || colabHasFallback(p)
-    || typeof p.require_drive_sync === "boolean"
-    || !!(defaultLabels.length && cleanLabel && !defaultLabels.includes(cleanLabel));
-  const hasGrabOrAlerts = !!(
-    p.grab_progress?.active
-    || p.grab_attention
-    || p.lease_frozen
-    || p.provider_frozen
-    || Number(p.rescue_count || 0) > 0
-    || Number(p.managed_unconfirmed || 0) > 0
-  );
-  const hasInvites = Number(p.pending_invites_count || 0) > 0 || Number(p.revocations_count || 0) > 0;
-  return !!(
-    colabProviderEverConnected(p)
-    || pi?.configured
-    || Number(p.active_leases || 0) > 0
-    || Number(p.warm_cards_count || 0) > 0
-    || (Array.isArray(p.manual_online) && p.manual_online.length > 0)
-    || colabManualSessions(p).length > 0
-    || hasJobs
-    || hasDriveData
-    || hasCuOrSub
-    || hasManualCfg
-    || hasGrabOrAlerts
-    || hasInvites
-    || colabIsShared(p)
-  );
-}
 
-/**
- * 判定 Colab 池是否为后端为当前用户预建、尚未激活的个人空壳池（唯一实现，供 #/colab 零池分流与多池空壳屏蔽共用）。
- * 复用 colabPoolIsUsable，并附加 liveEntries 兜底确保有活跃会话时不误判。
- * @param {any} p
- * @param {Array<{host: any, wc: any, id: string}>} [liveEntries]
- */
-function colabIsUnactivatedShell(p, liveEntries = []) {
-  if (!p || !p.is_owner) return false;
-  if (Array.isArray(liveEntries) && liveEntries.length > 0) return false;
-  return !colabPoolIsUsable(p);
-}
 
 /**
  * 判定 Colab 池是否已有使用记录（用于池主 4 步上手清单第 4 步自动打勾与收起）。
@@ -6459,19 +5799,6 @@ function colabPoolCard(p, hostsById, now) {
   </div>`;
 }
 
-// 顶栏计数与池卡共用同一份已激活池列表，按池主身份分组。
-function colabPageModel() {
-  /** @type {Map<string, any>} */
-  const hostsById = new Map();
-  for (const h of D.hosts || []) hostsById.set(h.id, h);
-  const realPools = [];
-  let shellPool = null;
-  for (const p of colabPoolsList()) {
-    if (colabIsUnactivatedShell(p, colabPoolLiveEntries(p, hostsById))) shellPool = p;
-    else realPools.push(p);
-  }
-  return {hostsById, realPools, shellPool, mine: realPools.filter(p => p.is_owner), sharedByOthers: realPools.filter(p => !p.is_owner)};
-}
 
 /** 唯一 Colab 池当前选项卡解析：默认落「我的池」，未开通个人池但有共享池时自动落「共享池」。 */
 function colabPageTab(r = route(), model = colabPageModel()) {
@@ -8129,10 +7456,6 @@ const COLAB_GRAB_DEFAULT_SETTINGS = {interval_s: 30, default_wait_h: null};
 /** @type {{pid: string, loading: boolean, refreshing?: boolean, pendingReload?: boolean, busy: boolean, err: string | null, note: string | null, data: any, cfg: ReturnType<typeof colabGrabSyncCfg> | null} | null} */
 let CGRAB = null;
 function colabGrabLeave() { CGRAB = null; colabGrabClockSync(); }
-// /host 返回生效值。只有没有显式档位、也没有旧池回退时，默认 T4 才表示未限定。
-function colabHasFallback(pool) {
-  return !!(pool?.gpu_order?.length || pool?.high_mem);
-}
 
 function colabConfiguredTargets(data, pool) {
   if (data?.grab?.explicit_targets === false && !colabHasFallback(pool) && data.targets?.length === 1

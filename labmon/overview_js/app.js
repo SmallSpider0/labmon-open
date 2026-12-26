@@ -477,31 +477,71 @@ function syncFrameActive(activeFrame, {justSwitched = false} = {}) {
   }
 }
 const selecting = () => editing("main", "drw");          // 正在操作：输入框里，或正文、抽屉里选着文字（common.js）
+function withLazyMods(names, fn) {
+  const miss = overviewMissingModules(names);
+  if (!miss.length) return fn();
+  return ensureOverviewModules(miss).then(fn, () => render(false));
+}
+function lazyWaitHtml(names, how) {
+  const failed = names.filter(n => OV_LAZY_ERR.has(n) && !OV_LAZY_PROM.has(n));
+  if (failed.length) {
+    return `<div class="card empty">${esc(t("common.loading").replace(/[…\.]+$/, ""))} <button type="button" class="btn mini-btn" data-ov-retry="${esc(names.join(","))}" data-ov-how="${how === true ? "1" : how === "keep" ? "keep" : ""}">${esc(t("common.retry"))}</button></div>`;
+  }
+  return `<div class="card empty">${esc(t("common.loading"))}</div>`;
+}
+function requestLazyMods(names, how, targetKey) {
+  const failed = names.filter(n => OV_LAZY_ERR.has(n) && !OV_LAZY_PROM.has(n));
+  if (failed.length) return;
+  ensureOverviewModules(names).then(() => {
+    if (rkey(route()) === targetKey || (route().drw && targetKey.startsWith("drw:"))) render(how);
+  }, () => {
+    if (rkey(route()) === targetKey || (route().drw && targetKey.startsWith("drw:"))) render(false);
+  });
+}
 function render(how) {
   // how：true 是换了页（滚回顶上），"keep" 是只开关了抽屉，false 是定时刷新。
   // 定时刷新时：用户正选着文字就先不重画，选区一取消再补；内容没变就不动页面
   if (!how && selecting()) {
     PENDING = true;
-    if (DKEY === "auto:") autoSyncSave();
-    if (DKEY?.startsWith("grab:")) { grabSyncCfgUi(); grabSyncEditUi(); }
+    if (DKEY === "auto:" && typeof autoSyncSave === "function") autoSyncSave();
+    if (DKEY?.startsWith("grab:")) {
+      if (typeof grabSyncCfgUi === "function") grabSyncCfgUi();
+      if (typeof grabSyncEditUi === "function") grabSyncEditUi();
+    }
     return;
   }
   PENDING = false;
   srvMoved();
   syncFrameOwner();
   const r = route(), view = document.getElementById("view"), frames = document.getElementById("frames");
-  if (r.kind !== "colab" && r.drw?.k !== "colabgrab") colabGrabClockStop();
+  const pageNeed = overviewMissingModules(overviewModulesForPage(r));
+  if (pageNeed.length) {
+    const nm = navModel(r);
+    const sideHtml = side(r, nm);
+    if (sideHtml !== SIDE_LAST) document.getElementById("side").innerHTML = SIDE_LAST = sideHtml;
+    drawNav(r, nm);
+    setTop(`<span class="sm mut">${esc(t("common.loading"))}</span><span class="sp"></span>`);
+    syncFrameActive(null);
+    FRAME = null; frameFit(); view.hidden = false; setFramesVisible(frames, false); TLH = null;
+    const html = standbyBar() + lanBar() + lazyWaitHtml(pageNeed, how);
+    view.innerHTML = LAST = html;
+    if (how === true) pageScroller().scrollTop = 0;
+    requestLazyMods(pageNeed, how, rkey(r));
+    return;
+  }
+  if (r.kind !== "colab" && r.drw?.k !== "colabgrab" && typeof colabGrabClockStop === "function") colabGrabClockStop();
   if (r.oldAccount !== undefined && (!LIVE || ME)) {
-    const L = r.oldAccount && r.oldAccount !== "+" ? directoryUsers() : null;
+    const L = r.oldAccount && r.oldAccount !== "+" && typeof directoryUsers === "function" ? directoryUsers() : null;
     if (L || !r.oldAccount || r.oldAccount === "+" || !ME?.scopes.includes("admin")) {
       const oldLow = String(r.oldAccount || "").toLowerCase();
       const u = L?.users.find(u => String(u.name).toLowerCase() === oldLow);
-      const person = directoryPeople(L).has(u?.fleet_person) ? u.fleet_person : null;
+      const person = typeof directoryPeople === "function" && directoryPeople(L).has(u?.fleet_person) ? u.fleet_person : null;
       history.replaceState(history.state, "", person ? DH.person(person) + (r.oldUsage ? "" : "/account") : "#/people");
       return render(how);
     }
   }
-  if (["kpi", "colaboauth"].includes(r.drw?.k) && !canOpenDrawer(r)) {
+  const drwNeed = overviewMissingModules(overviewModulesForDrawer(r.drw));
+  if (!drwNeed.length && ["kpi", "colaboauth"].includes(r.drw?.k) && !canOpenDrawer(r)) {
     const target = pageHref(r);
     dStackPrune();
     history.replaceState(withBg(history.state || {}, parsePage(target)), "", target);
@@ -520,9 +560,9 @@ function render(how) {
   if (r.kind !== "log" && POP?.k?.startsWith("menu:fm:lg:")) popClose();
   accLeave(r);
   standaloneLeave(r);
-  clearNewWizIfLeaving(canOpenDrawer(r) ? r.drw : null);
-  if (r.kind !== "pool") poolHistClear(true);
-  if (r.kind !== "colab") colabHistClear(true);
+  clearNewWizIfLeaving(!drwNeed.length && canOpenDrawer(r) ? r.drw : null);
+  if (r.kind !== "pool" && typeof poolHistClear === "function") poolHistClear(true);
+  if (r.kind !== "colab" && typeof colabHistClear === "function") colabHistClear(true);
   const nm = navModel(r);
   const sideHtml = side(r, nm);
   const sideChanged = sideHtml !== SIDE_LAST;
@@ -603,6 +643,7 @@ function render(how) {
   tipCheck();
   fitPops();
   drawTimeline();
+  if (r.kind === "home") scheduleOverviewPreheat();
 }
 // 窄屏的底栏、多项目浮层与「更多」面板：开关面板只重画这三处
 function drawNav(r = route(), nm = navModel(r)) {
@@ -624,7 +665,7 @@ function closeMobileNav() {
   return true;
 }
 // 抽屉只有一个，开关时加减 class 做滑入滑出；内容按 key 重画，同一个抽屉重画时保留它的滚动位置
-function renewLeave() { RPICK = null; }     // 离开续租抽屉：清掉勾选
+function renewLeave() { if (typeof RPICK !== "undefined") RPICK = null; }     // 离开续租抽屉：清掉勾选
 function clearNewWizIfLeaving(nextDrw) {
   if (DKEY?.startsWith("new:") && (!nextDrw || nextDrw.k !== "new") && FWIZ?.kind === "open" && !FWIZ.sid) FWIZ = null;
 }
@@ -648,26 +689,41 @@ function canOpenDrawer(r) {
   return false;
 }
 function drawer(r) {
-  const el = document.getElementById("drw"), pane = document.getElementById("drwp"), d = canOpenDrawer(r) ? r.drw : null;
+  const el = document.getElementById("drw"), pane = document.getElementById("drwp");
+  const drwNeed = overviewMissingModules(overviewModulesForDrawer(r.drw));
+  if (r.drw && drwNeed.length) {
+    const key = `loading:${r.drw.k}:${r.drw.id || ""}`;
+    el.dataset.dk = r.drw.k;
+    pane.innerHTML = DLAST = lazyWaitHtml(drwNeed, "keep");
+    if (!DKEY) {
+      void pane.offsetWidth;
+      el.classList.add("on"); el.setAttribute("aria-hidden", "false"); document.documentElement.classList.add("drw-on");
+      pane.focus({preventScroll: true}); hideTip(); helpTipClose();
+    }
+    DKEY = key;
+    requestLazyMods(drwNeed, "keep", "drw:" + r.drw.k);
+    return;
+  }
+  const d = canOpenDrawer(r) ? r.drw : null;
   clearNewWizIfLeaving(d);
-  if (DKEY === "colaboauth:" && d?.k !== "colaboauth") colabDriveOauthLeave();
+  if (DKEY === "colaboauth:" && d?.k !== "colaboauth" && typeof colabDriveOauthLeave === "function") colabDriveOauthLeave();
   if (!d) {
     if (!DKEY) return;
     const k = DKEY, prevSec = pane.dataset.section || "", back = pane.contains(document.activeElement) || document.activeElement === document.body;
-    if (k.startsWith("person:") || k.startsWith("disk:")) { FPED = null; FDK = {}; }
+    if (k.startsWith("person:") || k.startsWith("disk:")) { if (typeof FPED !== "undefined") FPED = null; FDK = {}; }
     if (k.startsWith("renew:")) renewLeave();
-    if (k.startsWith("merge:")) mergeLeave();
-    if (k === "auto:") autoOpsLeave();
-    if (k.startsWith("recover:")) recoverLeave();
-    if (k.startsWith("grab:")) grabLeave();
-    if (k.startsWith("ext:") || EXT) extLeave();
-    if (k.startsWith("pool:") || PM) poolLeave();
-    if (k.startsWith("colabedit:") || CED) colabEditLeave();
-    if (k.startsWith("colabgrab:") || CGRAB) colabGrabLeave();
-    if (k.startsWith("logtail:") || WLT) logTailLeave();
-    if (k === "arch:") archLeave();
-    if (k === "otherproj:") otherProjsLeave();
-    if (k === "announce:" || ANN_DRW) announceLeave();
+    if (k.startsWith("merge:") && typeof mergeLeave === "function") mergeLeave();
+    if (k === "auto:" && typeof autoOpsLeave === "function") autoOpsLeave();
+    if (k.startsWith("recover:") && typeof recoverLeave === "function") recoverLeave();
+    if (k.startsWith("grab:") && typeof grabLeave === "function") grabLeave();
+    if ((k.startsWith("ext:") || (typeof EXT !== "undefined" && EXT)) && typeof extLeave === "function") extLeave();
+    if ((k.startsWith("pool:") || (typeof PM !== "undefined" && PM)) && typeof poolLeave === "function") poolLeave();
+    if ((k.startsWith("colabedit:") || (typeof CED !== "undefined" && CED)) && typeof colabEditLeave === "function") colabEditLeave();
+    if ((k.startsWith("colabgrab:") || (typeof CGRAB !== "undefined" && CGRAB)) && typeof colabGrabLeave === "function") colabGrabLeave();
+    if ((k.startsWith("logtail:") || (typeof WLT !== "undefined" && WLT)) && typeof logTailLeave === "function") logTailLeave();
+    if (k === "arch:" && typeof archLeave === "function") archLeave();
+    if (k === "otherproj:" && typeof otherProjsLeave === "function") otherProjsLeave();
+    if ((k === "announce:" || (typeof ANN_DRW !== "undefined" && ANN_DRW)) && typeof announceLeave === "function") announceLeave();
     pane.querySelector(".secret")?.remove();
     DKEY = null; DLAST = ""; DSTACK = [];
     hideTip(); helpTipClose();
@@ -682,21 +738,21 @@ function drawer(r) {
     return;
   }
   const key = d.k === "colabedit" && d.section ? `${d.k}:${d.id}:${d.section}` : d.k === "disk" ? `disk:${d.domain || ""}:${d.id}:${d.nodeId || ""}` : `${d.k}:${d.id}`;
-  if (DKEY && DKEY !== key && (DKEY.startsWith("person:") || DKEY.startsWith("disk:"))) { FDK = {}; if (FPED && !FPED.isNew) FPED = null; }
+  if (DKEY && DKEY !== key && (DKEY.startsWith("person:") || DKEY.startsWith("disk:"))) { FDK = {}; if (typeof FPED !== "undefined" && FPED && !FPED.isNew) FPED = null; }
   if (DKEY?.startsWith("renew:") && d.k !== "renew") renewLeave();     // 切到别的抽屉也算离开续租
-  if (DKEY?.startsWith("merge:") && d.k !== "merge") mergeLeave();
-  if (DKEY === "auto:" && d.k !== "auto") autoOpsLeave();
+  if (DKEY?.startsWith("merge:") && d.k !== "merge" && typeof mergeLeave === "function") mergeLeave();
+  if (DKEY === "auto:" && d.k !== "auto" && typeof autoOpsLeave === "function") autoOpsLeave();
   const keepDraft = d.k === "help" && DSTACK.length > 0;                // 从表单抽屉去看帮助时不丢草稿，点返回继续填写（#769）
-  if (!keepDraft && DKEY?.startsWith("recover:") && (d.k !== "recover" || DKEY !== key)) recoverLeave();
-  if (!keepDraft && DKEY?.startsWith("grab:") && d.k !== "grab") grabLeave();
-  if (!keepDraft && EXT && (d.k !== (EXT.team ? "shared" : "ext") || d.id !== (EXT.origNew ? "" : EXT.id))) extLeave();
-  if (!keepDraft && ((DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) || (PM && d.k !== "pool"))) poolLeave();
-  if (!keepDraft && ((DKEY?.startsWith("colabedit:") && (d.k !== "colabedit" || DKEY !== key)) || (CED && d.k !== "colabedit"))) colabEditLeave();
-  if (!keepDraft && ((DKEY?.startsWith("colabgrab:") && (d.k !== "colabgrab" || DKEY !== key)) || (CGRAB && d.k !== "colabgrab"))) colabGrabLeave();
-  if (!keepDraft && ((DKEY?.startsWith("logtail:") && (d.k !== "logtail" || DKEY !== key)) || (WLT && d.k !== "logtail"))) logTailLeave();
-  if (!keepDraft && DKEY === "arch:" && d.k !== "arch") archLeave();
-  if (!keepDraft && DKEY === "otherproj:" && d.k !== "otherproj") otherProjsLeave();
-  if (!keepDraft && (DKEY === "announce:" || ANN_DRW) && d.k !== "announce") announceLeave();
+  if (!keepDraft && DKEY?.startsWith("recover:") && (d.k !== "recover" || DKEY !== key) && typeof recoverLeave === "function") recoverLeave();
+  if (!keepDraft && DKEY?.startsWith("grab:") && d.k !== "grab" && typeof grabLeave === "function") grabLeave();
+  if (!keepDraft && typeof EXT !== "undefined" && EXT && (d.k !== (EXT.team ? "shared" : "ext") || d.id !== (EXT.origNew ? "" : EXT.id)) && typeof extLeave === "function") extLeave();
+  if (!keepDraft && ((DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) || (typeof PM !== "undefined" && PM && d.k !== "pool")) && typeof poolLeave === "function") poolLeave();
+  if (!keepDraft && ((DKEY?.startsWith("colabedit:") && (d.k !== "colabedit" || DKEY !== key)) || (typeof CED !== "undefined" && CED && d.k !== "colabedit")) && typeof colabEditLeave === "function") colabEditLeave();
+  if (!keepDraft && ((DKEY?.startsWith("colabgrab:") && (d.k !== "colabgrab" || DKEY !== key)) || (typeof CGRAB !== "undefined" && CGRAB && d.k !== "colabgrab")) && typeof colabGrabLeave === "function") colabGrabLeave();
+  if (!keepDraft && ((DKEY?.startsWith("logtail:") && (d.k !== "logtail" || DKEY !== key)) || (typeof WLT !== "undefined" && WLT && d.k !== "logtail")) && typeof logTailLeave === "function") logTailLeave();
+  if (!keepDraft && DKEY === "arch:" && d.k !== "arch" && typeof archLeave === "function") archLeave();
+  if (!keepDraft && DKEY === "otherproj:" && d.k !== "otherproj" && typeof otherProjsLeave === "function") otherProjsLeave();
+  if (!keepDraft && (DKEY === "announce:" || (typeof ANN_DRW !== "undefined" && ANN_DRW)) && d.k !== "announce" && typeof announceLeave === "function") announceLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "merge" ? mergeDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "recover" ? recoverDrawer(d.id) : d.k === "grab" ? grabDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
     : d.k === "arch" ? archDrawer() : d.k === "otherproj" ? otherProjsDrawer() : d.k === "announce" ? announceDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colaboauth" ? colabDriveOauthDrawer() : d.k === "colabedit" ? colabEditDrawer(d.id, d.section) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "colabcu" ? colabCuDrawer(d.id) : d.k === "colabdrive" ? colabDriveDrawer(d.id) : d.k === "colabevents" ? colabEventsDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "shared" ? sharedDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "disk" ? diskDrawer(d) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   el.dataset.dk = d.k;
@@ -723,8 +779,8 @@ function drawer(r) {
   }
   DKEY = key;
 }
-document.addEventListener("dragover", colabDriveOauthDrop);
-document.addEventListener("drop", colabDriveOauthDrop);
+document.addEventListener("dragover", e => { if (typeof colabDriveOauthDrop === "function") colabDriveOauthDrop(e); });
+document.addEventListener("drop", e => { if (typeof colabDriveOauthDrop === "function") colabDriveOauthDrop(e); });
 document.addEventListener("selectionchange", () => { if (PENDING && !selecting()) render(false); });
 document.addEventListener("focusout", e => {
   if (e.target?.dataset?.win && WED?.pid === e.target.dataset.win) {
@@ -1012,8 +1068,16 @@ document.addEventListener("keydown", e => {
 document.addEventListener("click", e => {
   if (POP_LOCK) setTimeout(() => popTapUnlock(0), 0);    // 点击已命中：本轮事件链结束后立即解除底栏/--kb 锁定并重新量位（#750）
   const fromBar = !!e.target.closest?.("#side, #tabbar, #more, #projpop");
+  const ovRetry = e.target.closest?.("[data-ov-retry]");
+  if (ovRetry) {
+    e.preventDefault();
+    const names = (ovRetry.dataset.ovRetry || "").split(",").filter(Boolean);
+    const how = ovRetry.dataset.ovHow === "1" ? true : ovRetry.dataset.ovHow === "keep" ? "keep" : false;
+    retryOverviewLazyModules(names).then(() => render(how), () => render(false));
+    return render(false);
+  }
   const hb = e.target.closest?.("[data-help]");
-  if (hb) { e.preventDefault(); e.stopPropagation(); return helpTipToggle(hb); }
+  if (hb) { e.preventDefault(); e.stopPropagation(); return withLazyMods(["ov-help"], () => helpTipToggle(hb)); }
   if (e.target.closest?.("[data-help-close]")) { e.preventDefault(); return helpTipClose(); }
   const hgo = e.target.closest?.("[data-help-go]");
   if (hgo) { if (hgo.dataset?.helpDeep) HELP_AUTO_DEEP = hgo.dataset.helpDeep; helpTipClose(); if (POP) closePop(false); }
@@ -1074,7 +1138,7 @@ document.addEventListener("click", e => {
     }
   }
   const cpAct = e.target.closest?.("[data-cp-act]");
-  if (cpAct && !cpAct.disabled) { e.preventDefault(); e.stopPropagation(); return colabPoolAct(cpAct.dataset.cpAct, cpAct.dataset); }
+  if (cpAct && !cpAct.disabled) { e.preventDefault(); e.stopPropagation(); return withLazyMods(["ov-colab"], () => colabPoolAct(cpAct.dataset.cpAct, cpAct.dataset)); }
   const cedAct = e.target.closest?.("[data-ced]");
   if (cedAct && !cedAct.disabled) { e.preventDefault(); return colabEditAct(cedAct.dataset.ced, cedAct.dataset); }
   const cgrAct = e.target.closest?.("[data-cgrab]");
@@ -1352,7 +1416,7 @@ document.addEventListener("click", e => {
   }
   const rb = e.target.closest?.("[data-renew]");
   if (rb && LANOFF()) return noNet(e, rb);
-  if (rb) { if (rb.disabled) return; rb.disabled = true; POP = null; return renewAct(rb.dataset.renew, rb.dataset.host, rb.dataset.t); }
+  if (rb) { if (rb.disabled) return; rb.disabled = true; POP = null; return withLazyMods(["ov-sched", "ov-fleetops"], () => renewAct(rb.dataset.renew, rb.dataset.host, rb.dataset.t)); }
   if (e.target.closest?.("[data-side]")) {
     document.body.classList.toggle("mini"); ST.set("mini", document.body.classList.contains("mini")); hideTip();
     render(false);
@@ -1399,22 +1463,22 @@ document.addEventListener("click", e => {
   const ac = e.target.closest?.("[data-acc]");
   if (ac) { if (!ac.disabled && !ACC.busy) accAct(ac.dataset.acc, ac.dataset); return; }
   const sc = e.target.closest?.("[data-sch]");
-  if (sc) { if (!sc.disabled) schedAct(sc.dataset.sch, sc.dataset.p); return; }
+  if (sc) { if (!sc.disabled) withLazyMods(["ov-sched", "ov-fleet"], () => schedAct(sc.dataset.sch, sc.dataset.p)); return; }
   const sg = e.target.closest?.("[data-sch-grp]");
   if (sg && (sg.tagName === "BUTTON" || (!e.target.closest("a, button, input, .popw") && !selecting()))) {
-    schedGrpToggle(sg.dataset.schGrp);
+    withLazyMods(["ov-sched"], () => schedGrpToggle(sg.dataset.schGrp));
     return;
   }
   const ov = e.target.closest?.("[data-ovr]");
-  if (ov) { if (!ov.disabled) ovrUndoAct(ov.dataset.ovr, ov.dataset); return; }
+  if (ov) { if (!ov.disabled) withLazyMods(["ov-sched", "ov-fleet"], () => ovrUndoAct(ov.dataset.ovr, ov.dataset)); return; }
   const wc = e.target.closest?.("[data-wclean]");
-  if (wc) { if (!wc.disabled) wcleanAct(wc.dataset.wclean, wc.dataset); return; }
+  if (wc) { if (!wc.disabled) withLazyMods(["ov-storage"], () => wcleanAct(wc.dataset.wclean, wc.dataset)); return; }
   const wst = e.target.closest?.("button[data-wstart]");
-  if (wst) { if (!wst.disabled) startWorkerAct(wst.dataset.wstart); return; }
+  if (wst) { if (!wst.disabled) withLazyMods(["ov-storage"], () => startWorkerAct(wst.dataset.wstart)); return; }
   const ep = e.target.closest?.("[data-ephstop]");
-  if (ep) { if (!ep.disabled) ephStopAct(ep.dataset.ephstop, ep.dataset); return; }
+  if (ep) { if (!ep.disabled) withLazyMods(["ov-storage"], () => ephStopAct(ep.dataset.ephstop, ep.dataset)); return; }
   const ec = e.target.closest?.("[data-ephclean]");
-  if (ec) { e.stopPropagation(); if (!ec.disabled) ephCleanAct(ec.dataset.ephclean, ec.dataset); return; }
+  if (ec) { e.stopPropagation(); if (!ec.disabled) withLazyMods(["ov-storage"], () => ephCleanAct(ec.dataset.ephclean, ec.dataset)); return; }
   const pj = e.target.closest?.("[data-pj]");
   if (pj) { if (!pj.disabled) pjAct(pj.dataset.pj, pj.dataset.p); return; }
   const arch = e.target.closest?.("[data-arch]");
@@ -1510,8 +1574,8 @@ document.addEventListener("click", e => {
   const pqm = e.target.closest?.("[data-pqmore]");
   if (pqm) {
     const pqId = pqm.dataset.pqmore || "";
-    if (pqId.startsWith("colab:")) loadColabQueueMore(pqId, {foldKey: pqm.dataset.pqkey || ""});
-    else loadPoolQueueMore(pqId, {foldKey: pqm.dataset.pqkey || ""});
+    if (pqId.startsWith("colab:")) withLazyMods(["ov-colab"], () => loadColabQueueMore(pqId, {foldKey: pqm.dataset.pqkey || ""}));
+    else withLazyMods(["ov-sched"], () => loadPoolQueueMore(pqId, {foldKey: pqm.dataset.pqkey || ""}));
     return;
   }   // 共有池与 Colab 池等待表按需分页加载更多（#1253/#1646）
   const plb = e.target.closest?.("[data-pl]");
@@ -1527,7 +1591,7 @@ document.addEventListener("click", e => {
   if (fo) {
     if (fo.disabled) return;
     const d = fo.dataset, body = d.id || d.kind || d.pool || d.name || d.place ? {ids: d.id ? [d.id] : undefined, kind: d.kind, pool: d.pool, name: d.name, place: d.place} : undefined;
-    fo.disabled = true; fopAct(d.fop, body); return;
+    fo.disabled = true; withLazyMods(["ov-fleetops", "ov-fleet"], () => fopAct(d.fop, body)); return;
   }
   const mgr = e.target.closest?.("[data-mgrp]");
   if (mgr && !mgr.disabled) { mergeSelectGroupKey(mgr.dataset.mgrp); return; }
@@ -1546,8 +1610,8 @@ document.addEventListener("click", e => {
   if (pm) {
     if (pm.disabled) return;
     const k = "menu:" + pm.dataset.popmenu, id = pm.dataset.id || "";
-    popToggle(k, id, {route: location.hash, trigger: pm.id || ""});
-    return render(false);
+    withLazyMods(["ov-fleet"], () => { popToggle(k, id, {route: location.hash, trigger: pm.id || ""}); render(false); });
+    return;
   }
   const dw = e.target.closest?.("[data-drw]");
   if (dw && (!e.target.closest?.(".pop") || dw.closest?.(".pop-menu"))) {       // 卡片、服务器行、人名与动作菜单项：打开详情抽屉
@@ -1648,7 +1712,7 @@ async function poll(signal, grabOnly = false) {
   const repSum = JSON.stringify(D.reports_summary ?? null);
   const annSnap = JSON.stringify([D.announcements ?? null, D.announcements_all ?? null]);
   const occMetaSnap = JSON.stringify(D.occ_meta ?? null);
-  const drawerProgress = colabDrawerProgress();
+  const drawerProgress = typeof colabDrawerProgress === "function" ? colabDrawerProgress() : "";
   let unchanged = false;
   const deadline = grabOnly ? grabReadDeadline() : null;
   if (deadline) {
@@ -1681,7 +1745,7 @@ async function poll(signal, grabOnly = false) {
       }
       syncFrameOwner();
       pruneProjectFrames();
-      colabPruneAccess();
+      if (typeof colabPruneAccess === "function") colabPruneAccess();
       syncColabFromSnap();
       syncAvatarFromSnap();
       if (FKEEP) { if (D.generated < FKEEP.t) D.fleet = FKEEP.fleet; else FKEEP = null; }
@@ -1692,11 +1756,11 @@ async function poll(signal, grabOnly = false) {
     overviewReads--;
     if (grabOnly) grabPollPending = false;
   }
-  if (CGRAB && !OFFLINE && drawerProgress !== colabDrawerProgress()) colabGrabLoad(CGRAB.pid, true);
+  if (typeof CGRAB !== "undefined" && CGRAB && !OFFLINE && typeof colabDrawerProgress === "function" && drawerProgress !== colabDrawerProgress()) colabGrabLoad(CGRAB.pid, true);
   if (!grabOnly) {
-    mePushRefreshIfDue();
-    grabPollIfDue();
-    recoverClockSync();
+    if (typeof mePushRefreshIfDue === "function") mePushRefreshIfDue();
+    if (typeof grabPollIfDue === "function") grabPollIfDue();
+    if (typeof recoverClockSync === "function") recoverClockSync();
   }
   if (unchanged) {
     if (OFFLINE !== was || PENDING) render(false);
@@ -1756,10 +1820,10 @@ async function collectNow(fresh, targetPid) {
     return;
   }
   return triggerAsyncCollect(fresh, () => render(false), signal => {
-    TIMELINE_STORE.error.fullGen = null; TIMELINE_STORE.error.planGen = null; DISK_DET.errGen = null;
+    TIMELINE_STORE.error.fullGen = null; TIMELINE_STORE.error.planGen = null; if (typeof DISK_DET !== "undefined" && DISK_DET) DISK_DET.errGen = null;
     for (const v of Object.values(POOL_Q_MORE)) { v.err = null; v.syncErrGen = null; }
     for (const v of Object.values(HSER)) v.errGen = null;
-    for (const v of Object.values(PSER)) v.errGen = null;
+    if (typeof PSER !== "undefined" && PSER) for (const v of Object.values(PSER)) v.errGen = null;
     if (typeof colabTimelineResetErrs === "function") colabTimelineResetErrs();
     return poll(signal);
   });
@@ -1777,8 +1841,7 @@ langBind((pref, eff) => {
 });
 if (history.state?.bg) BG = parsePage(history.state.bg);
 RHASH = location.hash; render(true);
-if (LIVE && fops().op?.active) pollOps();
-if (LIVE && D.fleet?.ops?.op?.active) pollOps();                                  // 平台操作途中刷新了页面：接着看进度
+if (LIVE && (fops().op?.active || D.fleet?.ops?.op?.active)) withLazyMods(["ov-fleetops", "ov-fleet"], () => pollOps());                                  // 平台操作途中刷新了页面：接着看进度
 // 补读在途时跳过重叠的定时概览请求，保留用户操作后的主动刷新。
 if (LIVE) {
   visPoll(() => { if (!grabPollPending) poll(); }, 15000);
@@ -1839,7 +1902,7 @@ if (typeof matchMedia === "function" && matchMedia("(hover: hover) and (pointer:
       const to = e.relatedTarget?.closest?.(".pslot[data-jgrp]");
       if (!to || to.dataset.jgrp !== HI_GRP) setSlotGroupHi("");
     }
-    if (STG_TM_HI) {
+    if (typeof STG_TM_HI !== "undefined" && STG_TM_HI) {
       const toTm = e.relatedTarget?.closest?.("[data-tm-hl]");
       if (!toTm || toTm.dataset.tmHl !== STG_TM_HI) setTmHi("");
     }
