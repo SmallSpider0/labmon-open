@@ -415,7 +415,7 @@ def thaw(p):
 
 
 def gpu_owners(apps, procs, owner, ka_full=None, no_ka=False):
-    """GPU 进程的归属（gp）：nvidia-smi 给的宿主机 PID 经 /proc/<pid>/sched 对回容器 PID（scan_procs 的 hpid），再看它属于哪个任务
+    """GPU 进程的归属（gp）：GPU 工具给的宿主机 PID 经 /proc/<pid>/sched 对回容器 PID（scan_procs 的 hpid），再看它属于哪个任务
     （owner {pid: 任务}）、是不是保活（命令行里有 keep_alive），都不是的算 labmon 之外的。
     ka_full（借来的主机上给）：ka.sh 认的保活脚本。ka.sh 认不出（ka_owned：不是 python 跑它，相对路径按工作目录还原后也不是它）的保活
     worker 停不了（other，ka 为真）：那张卡不放；它整棵进程树不算对方的用量（sample 里扣，#37）。
@@ -572,6 +572,8 @@ class KeepaliveMixin:
 
     def ka(self, action, gpus=None):
         """调用 ka.sh（可选传物理卡序号列表）。"""
+        if _M.amd.has_rocm(self.info):
+            return subprocess.CompletedProcess([], 1, "", "AMD GPU 不支持保活")
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         env.update(KA_CALLER="labmon-worker:" + self.host, KA_ENV=_C.KA_ENV)
         cmd = ["bash", _C.KA_SH, action] + ([str(int(i)) for i in sorted({int(x) for x in gpus})] if gpus is not None else [])
@@ -778,7 +780,7 @@ class KeepaliveMixin:
 
     def ka_stop_for_launch(self, sel_cards, excl=None, gpus_buf=None, apps_buf=None):
         """放行前精准停选中卡保活（#889）；凡停前未 stuck 的目标卡停失败一律拒绝沿用过期快照放行防 OOM。"""
-        if not self.ka_reg:
+        if not self.ka_reg or _M.amd.has_rocm(self.info):
             return None
         all_set = set(self.ka_cards())
         target = set(all_set) if excl == "host" else ({int(c["i"]) for c in (sel_cards or ()) if isinstance(c, dict) and c.get("i") is not None} & all_set)
@@ -850,7 +852,7 @@ class KeepaliveMixin:
 
     def keepalive(self, need_gpu):
         """逐卡保活状态机（#889）：1 卡与 N 卡统一按卡集合管理，闲哪张保哪张。"""
-        if not self.ka_reg:
+        if not self.ka_reg or _M.amd.has_rocm(self.info):
             return
         all_cards = self.ka_cards()
         all_set = set(all_cards)
@@ -1101,7 +1103,7 @@ class KeepaliveMixin:
         return False
 
     def ka_gone(self):
-        """推迟暂停看门狗（ka_wait）时保活自己没了（例如同卡显存不够、CUDA OOM）：推迟到此为止，这次被拉起照样记一次；看门狗没暂停。"""
+        """推迟暂停看门狗（ka_wait）时保活自己没了（例如同卡显存不够）：推迟到此为止，这次被拉起照样记一次；看门狗没暂停。"""
         cards = self.ka_wait.get("cards")
         cgpu = cards[0] if cards and len(cards) == 1 else None
         now, caller = _C.time.time(), self.ka_caller(self.ka_wait["groups"], gpu=cgpu)
@@ -1366,18 +1368,18 @@ class KeepaliveMixin:
 
     def squeezed_by(self, j, oom):
         """失败的清单任务是不是被挤掉的（oom 是 oom_of 认出的这一次 OOM）。是就返回说明；被挤掉的不算我们的 OOM，不抬同类的估计，重新排队（finish）。
-        - 同卡让出显存的任务回到卡上（#582）：运行期间同卡有让出了显存的任务回卡（vram_release 记的 use.vback），这一次 CUDA OOM 是让出造成的，不是它自己要得多；
-        - 借来的主机上被对方挤掉：容器内存撞上限被内核杀掉——我们的 oom_score_adj 最高，先杀的是我们；或 CUDA OOM 且对方在它的卡上用过显存。"""
+        - 同卡让出显存的任务回到卡上（#582）：运行期间同卡有让出了显存的任务回卡（vram_release 记的 use.vback），这一次显存 OOM 是让出造成的，不是它自己要得多；
+        - 借来的主机上被对方挤掉：容器内存撞上限被内核杀掉——我们的 oom_score_adj 最高，先杀的是我们；或显存 OOM 且对方在它的卡上用过显存。"""
         vb = (j.get("use") or {}).get("vback")
         if oom == "vram" and vb:
-            return "同卡让出显存的%s回到卡上，显存不够（CUDA out of memory）" % ("别的项目的任务" if vb is True else "任务 %s " % vb)
+            return "同卡让出显存的%s回到卡上，显存不够（OOM）" % ("别的项目的任务" if vb is True else "任务 %s " % vb)
         if not self.guest():
             return None
         if oom == "ram":
             self.oom_ours += 1
             return "容器内存撞上限，被内核杀掉"
         if oom == "vram" and j.get("owner_gpu"):
-            return "对方在同一张卡上，显存不够（CUDA out of memory）"
+            return "对方在同一张卡上，显存不够（OOM）"
         return None
 
     def oom_check(self, t):

@@ -155,6 +155,12 @@ def committed(name: str) -> str:
     return subprocess.run(["git", "-C", str(HERE), "show", f"{DEPLOY_REF}:./{name}"], capture_output=True, text=True, encoding="utf-8", check=True).stdout
 
 
+def committed_probe() -> str:
+    """与 worker_bundle 一样只取部署分支，旧 worker 目录也能独立运行。"""
+    from .probe_source import standalone
+    return standalone("probe.py", committed)
+
+
 def committed_tree(subdir: str) -> list[str]:
     """本包里一个子目录在 main 上已提交的所有 .py 文件路径（相对本包目录，按字母序）。目录在 DEPLOY_REF 上还不存在时返回空表。"""
     r = subprocess.run(["git", "-C", str(HERE), "ls-tree", "-r", "--name-only", DEPLOY_REF, "--", subdir], capture_output=True, text=True, encoding="utf-8")

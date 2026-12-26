@@ -23,7 +23,7 @@ from . import sched as _S
 from . import fit as _FT
 
 def slot_main(argv):
-    """单元申请：阻塞到 worker 放行，设好 CUDA_VISIBLE_DEVICES 后 exec 原命令（进程号不变，退出码就是原命令的）。"""
+    """单元申请：阻塞到 worker 放行，设好加速卡环境后 exec 原命令（进程号不变，退出码就是原命令的）。"""
     ap = argparse.ArgumentParser(prog="labmon_worker.py slot")
     ap.add_argument("--host", required=True)
     ap.add_argument("--project", required=True)
@@ -672,7 +672,7 @@ def main(argv=None):
     ap.add_argument("args", nargs="*", help="add / rm：ROOT JOBS；limit：tag=N…；override：add|rm KIND [目标] 或 ls；fit：任务名…（--list 时 ROOT JOBS）")
     ap.add_argument("--host", required=True)
     ap.add_argument("--idle", action="store_true", help="add：仅在清单空闲时更换资源")
-    ap.add_argument("--gpus", help="add：只用这些卡（nvidia-smi 序号，逗号分隔）")
+    ap.add_argument("--gpus", help="add：只用这些卡（物理卡序号，逗号分隔）")
     ap.add_argument("--project", help="add：看板的项目 id（必写）；fit：按这个项目的历史估（缺省取同名任务最近一次的项目）；clean：仅清理该项目")
     ap.add_argument("--expect-project", help="add / rm：在登记锁内核对这条清单所属的项目")
     ap.add_argument("--stop", help="add：暂停时怎么停：boundary（缺省，等当前任务跑完）/ term / file:<相对 ROOT 的路径>")

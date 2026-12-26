@@ -114,7 +114,7 @@ class SmiGuardTest(SmallTest):
                         mock.patch.object(w, "ka_stop", return_value=None) as stop, \
                         mock.patch.object(w, "gpu_now", wraps=w.gpu_now) as recheck, \
                         mock.patch.object(w, "start", return_value=None) as start:
-                    self.assertEqual(h.m.measure.linux_no_nvidia(), system == "linux")
+                    self.assertEqual(h.m.measure.linux_no_gpu(), system == "linux")
                     w.tick(qs, False)
                 self.assertTrue(w.gp_ok)
                 self.assertTrue(w.gpu_sample_ok())

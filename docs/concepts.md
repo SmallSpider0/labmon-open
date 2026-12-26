@@ -140,7 +140,7 @@
 | 128 | 进程树归集、CPU/IO 与挂起测量 | `worker.pure.proc_tree`、worker `scan_procs` | [→](concepts/worker.md#c128) |
 | 129 | 主机 CPU/读写压力与共享盘慢基线 | worker `Worker.press`、`io_base`、`nfs_slow` | [→](concepts/worker.md#c129) |
 | 130 | 容器 CPU 限流与超核检测 | worker `thr_step`、`cpu_over`、`Worker.throttle` | [→](concepts/worker.md#c130) |
-| 131 | GPU 利用率双口径 | 无 NVIDIA 设备确认 `measure.linux_no_nvidia` / `measure.darwin_no_nvidia`，卡表采样 `measure.gpu_table` / `measure.sample_gpu_table` / `Worker.sample` / `Worker.write_status`，准入经 `pure.admission_info` 排除展示用旧卡 | [→](concepts/worker.md#c131) |
+| 131 | GPU 利用率双口径 | AMD CLI 解析 `worker.amd.Sampler`，单文件分发 `probe_source.standalone`，无 GPU 设备确认 `measure.linux_no_gpu` / `measure.darwin_no_nvidia`，卡表采样 `measure.gpu_table` / `measure.sample_gpu_table` / `Worker.sample` / `Worker.write_status`，准入经 `pure.admission_info` 排除旧卡与进程未核实的卡 | [→](concepts/worker.md#c131) |
 | 132 | 共享盘慢时推迟盘扫与后台任务 | worker `Worker.io_yield`、页面 `diskProg` | [→](concepts/worker.md#c132) |
 | 133 | 读写拥塞嫌疑判定 | worker `Worker.io_suspect`（事件种类 `io_suspect`） | [→](concepts/worker.md#c133) |
 | 134 | `cpus=`/`io=` 提示 | worker `hints`、`job_cpus`、`cpu_cap`、`cpu_env` | [→](concepts/worker.md#c134) |
@@ -196,11 +196,11 @@
 | 184 | 独立主机本地工作盘扫描、成员分组 | worker `worker/disk.py` `WorkDisk` | [→](concepts/access.md#c184) |
 | 185 | 自管本地缓存/临时目录清理 | `Worker.expire_scratch` | [→](concepts/worker.md#c185) |
 | 186 | 外部主机双入口配置 | `exthost.py`、`account.js` | [→](concepts/fleet.md#c186) |
-| 187 | 逐卡显存估算、归属与外部占卡 | `worker.measure.unacct_vram` | [→](concepts/worker.md#c187) |
+| 187 | 逐卡显存估算、归属与外部占卡 | `worker.amd.process_rows` / `worker.keepalive.gpu_owners` / `worker.measure.unacct_vram` | [→](concepts/worker.md#c187) |
 | 188 | WSL2 环境检测与 `/mnt/[a-z]/` 9p 路径预警 | `worker/pure.py` `is_wsl_mnt` / `wsl_mnt_warn` | [→](concepts/worker.md#c188) |
 | 189 | 组员服务器自动接入、他人私有机隔离 | `config.check_fleet_manage` / `member_manage_state` / `member_host` / `member_owner` / `host_owner` / `is_personal_host` / `host_shared_users` / `host_kind` / `is_other_member_auto` / `is_other_private_host` / `own_hosts` / `project_host_for_owner` / `stopped_blocks_relaunch` / `relaunch_state` / `set_fleet_holder` | [→](concepts/fleet.md#c189) |
 | 190 | macOS 轻量 POSIX 采集回退 | `worker/common.py` `posix_fallback_ok` / `parse_lstart` / `parse_boottime` / `MACOS_RESERVE_CPUS` | [→](concepts/worker.md#c190) |
-| 191 | 任务绑卡环境变量与 Apple Silicon MPS 单逻辑卡互斥 | `worker/measure.py` `gpu_table` / `mps_gpu` / `accel_kind` / `accel_env` | [→](concepts/worker.md#c191) |
+| 191 | 任务绑卡环境变量、ROCm 物理卡与 MPS 单逻辑卡互斥 | `worker/measure.py` `gpu_table` / `mps_gpu` / `accel_kind` / `recover_binding` / `accel_env` | [→](concepts/worker.md#c191) |
 | 192 | 项目页多主机/多卡调色板 | `CC`、`HIST_MAP`、`summaryChart`、`clipTipLines` | [→](concepts/ui.md#c192) |
 | 193 | 受控队列读写 API、路径围栏 | `storage.project_dirs` / `project_fence`、`queuectl.py` | [→](concepts/worker.md#c193) |
 | 194 | 项目级「可用算力范围」动态求值与管理入口 | `projects.compute` / `compute_scope` / `compute_view` / `check_compute_target` / `set_compute` / `replace_compute_host` | [→](concepts/pool.md#c194) |
@@ -220,7 +220,7 @@
 | 208 | 工作台滚动容器 | `pageScroller`、`scrollDrawerTo`、`frameFit` | [→](concepts/ui.md#c208) |
 | 209 | 调 `par` 提示 | worker `forecast.par_hints` | [→](concepts/worker.md#c209) |
 | 210 | 同盘域 `domain` 共享清单入口 | `worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of` | [→](concepts/pool.md#c210) |
-| 211 | 主机能力模型、功能需求声明 | `labmon/caps.py`（`host_caps`、`caps_of_entry`、`FEATURE_NEEDS`、`supports`、`host_tags`、`CAP_PROFILES`、`host_unsupported`、`render_caps_matrix_md`） | [→](concepts/fleet.md#c211) |
+| 211 | 主机能力模型、功能需求声明 | `labmon/caps.py`（`host_caps`、`caps_of_entry`、`host_runtime`、`FEATURE_NEEDS`（含 `rocm_gpu`）、`supports`、`host_tags`、`CAP_PROFILES`、`host_unsupported`、`render_caps_matrix_md`） | [→](concepts/fleet.md#c211) |
 | 212 | 任务统一只读环境变量 | `worker.pure.TASK_ENV_KEYS` / `COLAB_TASK_ENV_KEYS` / `task_env` / `apply_task_env` | [→](concepts/worker.md#c212) |
 | 213 | 统一主机传输适配层与唯一远端队列操作模块 | `labmon/link.py`、`lan.targets` | [→](concepts/worker.md#c213) |
 | 214 | 前端主机展示原语 | `common.js`、`hostCard` / `hostGpuBlock`、`hostDrawer` | [→](concepts/ui.md#c214) |

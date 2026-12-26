@@ -362,8 +362,11 @@ class ClientDistTest(LargeTest):
 import sys
 sys.path.insert(0, sys.argv[1])
 from unittest.mock import patch
-from labmon import client, i18n
+from labmon import client, i18n, probe_source
 from labmon.__main__ import main
+src = probe_source.standalone("probe.py")
+assert "types.ModuleType('amd')" in src
+compile(src, "probe.py", "exec")
 with patch.object(client, "servers", return_value=[{"url": "https://board.invalid"}]), patch.object(
         client, "_once", side_effect=client._Down(False, "CERTIFICATE_VERIFY_FAILED")):
     try:

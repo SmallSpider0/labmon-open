@@ -1,4 +1,11 @@
 {
+  "tag_sys_rocm": "AMD ROCm",
+  "tag_sys_rocm_tip": "HIP devices are bound by physical index",
+  "unsup_ka_rocm": "Keepalive is unavailable on AMD GPUs",
+  "unsup_rocm": "Requires a dedicated persistent host with AMD GPUs",
+  "unsup_rocm_cli": "amd-smi missing, GPU admission paused",
+  "unsup_rocm_process": "GPU processes unavailable, GPU admission paused",
+  "unsup_rocm_sample": "AMD GPU sampling failed, GPU admission paused",
   "link_ssh": "SSH",
   "link_agent": "Outbound agent",
   "link_push": "Push reporting",

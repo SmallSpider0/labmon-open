@@ -182,6 +182,7 @@ class PlanPublicationTest(UnitBase, SmallTest):
         w, now = self.w, self.hosts.freeze(T)
         peer = self.hosts.worker("node-b")
         pol = dict(self.m.POLICY, pool="pool", claim=[dict(pool="pool", projects=None)])
+        w.gp_ok = peer.gp_ok = True
         w.info, peer.info = gpu_info(w.host, free_mb=0), gpu_info(peer.host, total_mb=40000)
         q, = self.hosts.queues({"batch": ["first|true # vram=30 est_min=10"]}, "proj")
         q["shared"] = "pool"

@@ -1,4 +1,6 @@
 {
+  "feat_rocm_gpu_label": "AMD GPU 调度",
+  "feat_rocm_gpu_desc": "通过 AMD SMI 核实显存和进程后按物理卡放行",
   "language": "语言",
   "lang_auto": "跟随系统",
   "lang_zh": "中文",

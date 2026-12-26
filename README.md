@@ -6,7 +6,7 @@ labmon 帮实验室统一调度和监控 GPU 实验。[图文指南](docs/intro.
 
 - **项目看板**（`#/p/<id>`）按项目展示时间线、进度、等待原因和预计完成时间。
 - **工作台**（`#/`）汇总告警、项目与调度。点「主机」「算力池」「共享盘」或「记录」看明细。「算力池」可切换共有池和共享主机。
-- **服务器端 worker**（`labmon/worker/`）按主机调度各项目的队列，负责资源检查、公平分配和保活。
+- **服务器端 worker** 按主机检查资源、公平调度项目队列并保活。常驻机支持 CUDA、ROCm、MPS。ROCm 需 `amd-smi` 支持完整进程查询。
 - **组内服务器管理**按权限提供监控、平台续租和借还功能。SCM 长任务提单时会提示租期风险，排队和运行中同步提醒项目主人与实验会话。开通账号的组员机默认接入本人调度，可切回「仅监控」。
 
 看板服务可常驻在 Linux（含 WSL2，systemd 用户单元）或 macOS（launchd）。命令行通过看板接口工作；远端部署、HTTPS、公网反代及冷备见 [部署文档](docs/deploy.md)。仓库中的主机、人员、地址和项目均为示例。
@@ -143,7 +143,8 @@ labmon/store.py         SQLite 事件、主机日志、用量与历史数据的�
 labmon/records.py       记录：事件、平台操作、配置改动的写入（log_events）与按条件读取（records，底层走 store.py 索引与归并）；事件种类表 EVENT_KINDS / EVENT_CATS；页面改动给会话的消息 tell / told（tell.jsonl）
 labmon/health.py        持续异常与恢复 alert_step、worker 与资源告警 worker_alerts、掉线与恢复 link_step、换容器 container_step、到期时刻 lease_end、提醒档 lease_due
 labmon/lan.py           连服务器的 ssh（共用长连接）与“本机在不在内网”；按主机并行探测 gather
-labmon/probe.py         项目页的探针（在被监控主机上运行，只用标准库，兼容 3.8）：GPU、cgroup、磁盘、自定义检查、队列原始数据
+labmon/probe_source.py  复用 worker/amd.py 组装探针和接入自检脚本
+labmon/probe.py         项目页远端探针（Python 3.8 标准库）：GPU、cgroup、磁盘、自定义检查、队列原始数据
 labmon/collect.py       项目页：跑探针 → 统一快照（hosts / lanes / jobs / groups / alerts / history）→ 渲染 page.html
 labmon/page.html        项目页模板，样式和脚本在 page.css、page_js/*.js，离线导出为单文件
 labmon/overview.py      工作台的数据：读各主机 worker 的状态、连通与租期（health）、调度卡 sched_view、各卡被谁占着 occupancy；
@@ -176,7 +177,7 @@ labmon/waits.py         labmon wait 在看板这边：新告警与全局消息�
 labmon/lease.py         服务租约：每个 worker_home 下一份，只有主动 worker 的输入、平台与组内服务器、发通知；备用只读租约（labmon server lease）
 labmon/backup.py        冷备与恢复：打包状态根（SQLite 数据库经 sqlite3.backup() 在线一致导出）与主机清单（不含秘密），笔记本经 API 取、留 14 份，labmon server restore 验库后恢复并兼容旧纯 JSONL 冷备自动迁移
 labmon/hostcheck.py     看板服务跑在 WSL 里时体检所在的 Windows 机（待装更新、待重启、开机时长、内存、隧道），到时推提醒；总览的「看板服务」小卡（labmon hostcheck）
-labmon/labmon_worker.py 服务器端队列执行器的入口脚本（调用同目录的 worker/ 包，见 docs/worker.md）
+labmon/labmon_worker.py worker/ 入口
 labmon/labmon_agent.py  出站 HTTPS Agent 单文件客户端（零第三方依赖、兼容 Python 3.8+）：免开 SSH 穿透 NAT，承载个人电脑/外部机与 Colab 临时 Agent 双向长轮询
 labmon/labmon_ephemeral.py  Colab / 临时实例最薄 HTTPS Push 客户端（零第三方依赖）：用于 attach 补挂单进程、Notebook track() 与纯内网 colab relay 采样
 labmon/agent.py         服务端出站 Agent 管理（单台受限令牌签发/轮换、心跳与长轮询动作分发、安装命令生成）
@@ -185,7 +186,7 @@ labmon/ephemeral.py     Colab 与临时实例服务端汇聚（临时 Agent 注�
 labmon/colabpool.py     统一 Colab 池兼容入口，保留原有导入路径
 labmon/colab_pool/      池模型与邀请确认制成员管理、SQLite v9 原生队列与 Drive 自动共享/撤权（sharing.py）、自动同步计划与交付投影（drive_plan.py / sync.py）、公平排位与现卡推演、并发自适应探测、供给健康与结果抢救（guard.py）、按物理实例拆账与预算、抢卡、热卡租约与任务槽位、看板投影（模块索引见 docs/concepts.md 第 227–234、236 条）
 labmon/queuectl.py      统一队列 CLI（labmon queue new/ls/add/rm/move/par/kill/retry/log）与项目目录围栏校验
-labmon/worker/          队列执行器（仅用 Python 3.8 标准库，不依赖看板）：pure（看板与 worker 共用的纯函数与常量）/ osutil（跨平台薄 OS 适配）/ ops（SSH 与 Agent 共用的唯一远端队列操作）/ common / queue / disk / measure / keepalive / deps / sched / forecast（入口）/ forecast_* / core / fit / cli
+labmon/worker/          独立执行器（仅 Python 3.8 标准库）：pure（与看板共用纯函数和常量）、osutil（跨平台）、ops（SSH/Agent 共用远端队列操作）、common、queue、disk、amd（解析 AMD SMI）、measure、keepalive、deps、sched、forecast（入口）、forecast_*、core、fit、cli
 labmon/workerctl.py     在看板服务那台上部署、拉起、停止 worker，登记队列，下临时指令（每条命令一次 ssh，复用看板的连接）
 labmon/renew.py         平台主机预备续租、自动续租与续租后的恢复放行
 labmon/depchain.py      下游依赖链空等的提醒（dep_blocked:）：上游滞留在受阻车道、项目能用的别的主机空着时，建议拆进共享清单（池或同盘域 domain）

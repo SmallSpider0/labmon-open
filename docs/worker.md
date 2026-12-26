@@ -34,7 +34,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，同共享�
 | 文件 | 内容 |
 |---|---|
 | `queues/<目录哈希>.json` | 队列登记（目录、清单、项目、停法、限定的卡）；禁止两条不同清单共用同一 `QUEUE_STATE` |
-| `status.json` | 每轮写出的状态快照（容量、GPU 进程归属、在跑/等待/旧队列任务、推演 `plan`、待跑 `todo`、公平份额 `share`、本地依赖、存储、临时指令），为看板 ↔ worker 契约。卡表失败时 `info.gpus_stale=true`，旧卡仅供展示。进程查询失败或放行前复查丢失卡表时 `gpu_procs_ok=false`。任一失败仍更新心跳，暂停 GPU 和独占放行，不据此结束任务。探针遇到新鲜的失败状态或可见的 D 态 `nvidia-smi` 会跳过 GPU 查询。采样恢复后按新表调度。Linux 和 macOS 确认无卡时，空表有效，纯 CPU 任务可整机独占 |
+| `status.json` | 每轮写出的状态快照（容量、GPU 进程归属、在跑/等待/旧队列任务、推演 `plan`、待跑 `todo`、公平份额 `share`、本地依赖、存储、临时指令），为看板 ↔ worker 契约。卡表失败时 `info.gpus_stale=true`，旧卡仅供展示。进程查询失败或放行前复查丢失卡表时 `gpu_procs_ok=false`。任一失败仍更新心跳，暂停 GPU 和独占放行，不据此结束任务。探针遇到新鲜的失败状态或可见的 D 态 GPU 查询进程 会跳过 GPU 查询。采样恢复后按新表调度。Linux 和 macOS 确认无卡时，空表有效，纯 CPU 任务可整机独占 |
 | `usage.jsonl` | 任务结束记录，每行一条（供估时、峰值、时长、公平份额与时间线使用） |
 | `gang.json` | 本机成组成员状态与近 1 天结果，供同组跨主机读取（无成组行时不建） |
 | `press.jsonl` | 每 5 分钟一行主机 CPU/读写压力与外部占用采样，留 14 天 |
@@ -48,6 +48,13 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，同共享�
 
 容器本地盘由 labmon 管理的目录为 `/tmp/labmon/`（独立主机缺省 `<data_root>/.tmp/`），存放单格临时目录、项目缓存与单元申请交换文件。独立主机启用 `WorkDisk` 仅扫描 `<data_root>` 并开启 `disk_gate` 准入闸门（默认预警 `20 GiB`、停止线 `10 GiB` + `2 GiB` 滞回，触发时只拦新任务、不杀在跑任务）；独立模式下不扫同盘同行，跨主机 `after=`/`afterany=` 由看板中转 `deps_board.json` 放行与推演。WSL2 下若 `data_root` 位于 `/mnt/[a-z]/` 会提示性能风险。
 
+**AMD ROCm**
+
+- 在 worker 账户下核对 `amd-smi static --json`、`metric --json` 和 `process --json`。多卡、分区或容器环境还须逐卡核对 SMI 枚举与 HIP 设备映射。旧版 Linux 仅检测 `rocm-smi`，需升级到 `amd-smi`。worker 不安装驱动，也不从设备文件读遥测。
+- 首次读取静态型号与身份，必要时用 `list --json` 补 UUID 或 PCI BDF。每轮全卡各查一次显存与进程。单次最多 2 秒，同轮共用 6 秒。只缓存静态资料，身份冲突、缺卡或查询失败后重查。显存统一用 MiB，利用率缺失时保留未知。
+- 有 `/dev/kfd`、`/dev/dxg` 或上次有卡的证据时，缺 CLI 不能判纯 CPU。WSL2 和原生 Windows 按实际 CLI 能力验收。进程不可查时保留整卡读数，暂停 GPU 和独占放行，普通 `gpus=0` 任务继续。能查 PID 但缺显存时沿用逐卡归属与估算。
+- AMD 不参与借用和 CUDA 保活。同一主机不混用不同厂商的 GPU。异构池中 `gpus=N` 只限定卡数，提交前确认命令和环境兼容所有候选主机。
+
 **macOS 轻量 POSIX 与 Apple Silicon MPS**：
 - 启动经 `labmon_worker.py run --daemon`（无 Linux `setsid` 硬依赖）；无 `/proc`/cgroup/`nvidia-smi` 时回退 `ps` + `vm_stat` + `sysctl` + `os.statvfs`。
 - macOS 缺省为桌面留 2 核（`cpu_quota` 可覆盖），小于 64 GiB 内存机器按 `min(8, max(1, 0.125 × limit))` 适配内存余量；个人机与固定机可配 `mem_quota_gb`、`vram_quota_gb` 软上限（免重启即时生效）。
@@ -56,7 +63,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，同共享�
 **原生 Windows Worker（不依赖 WSL2）**：
 - 经薄适配层 `labmon/worker/osutil.py` 直接运行在原生 Windows：互斥锁走 Win32 `LockFileEx`，队列任务绑定 Win32 Job Object（优雅停发 `CTRL_BREAK_EVENT`，宽限满后 `TerminateJobObject` 清整棵子进程树，正常退出或 `--replace` 前 `detach()` 保活在跑任务）。
 - 纯 CPU 降优先级映射为 `BELOW_NORMAL_PRIORITY_CLASS`；纯 Python 解析 `.env`（大小写不敏感合并环境变量，`PY` 指向存在的 `python.exe` 时自动前置注入其目录及 `Scripts`/`Library\bin` 到 `Path`），默认经 PowerShell 执行（`LABMON_WIN_SHELL=cmd` 可切 `cmd.exe`；PowerShell 5.1 多步命令用 `;` 配合 `$LASTEXITCODE` 或拆行加 `after=`）。
-- GPU 复用 `nvidia-smi`，内存/CPU/进程树走 Win32 API，磁盘走 `shutil.disk_usage`，默认旁路 `keepalive`。常驻计划任务安装见 [deploy.md](deploy.md)。
+- GPU 按后端使用 `nvidia-smi` 或可用的 `amd-smi`，内存/CPU/进程树走 Win32 API，磁盘走 `shutil.disk_usage`，默认旁路 `keepalive`。常驻计划任务安装见 [deploy.md](deploy.md)。
 
 ## 清单与状态
 
@@ -68,19 +75,21 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，同共享�
 - **状态目录身份**：首次重跑前用目录路径、文件号和可用的创建时刻生成摘要。首次预留时在摘要后加入随机标识，写入 `state_id`。没有目录创建时刻时，零代任务另取失败标记的文件号、可用的创建时刻和修改时刻生成摘要，预留时按任务存入 `initial_ids`，避免目录文件号复用压住新失败。未重跑行保持原标识，重跑行的序号只在对应版本文件内比较。切换或重建目录允许从零开始。看板按来源保留历史代次，旧回执不能覆盖新目录。共享队列的 `attempts.json` 仍只管逐行认领。
 - **受控人工终止**：`labmon queue kill <host|pool> <job> [--requeue]` 写 `hosts/<主机>/kills.json`；worker 核对身份后向进程组发 `SIGTERM`，宽限 10 秒后发 `SIGKILL` 清孤儿子进程；默认写 `.failed` 防死循环重拉，带 `--requeue` 则按作废重排。
 - **跑空自动休眠**：清单连续空满 2 天（`IDLE_REG_S`，无在跑与待办且未暂停）在清单短锁内复核签名与待办后转休眠（`sleeping: true`）。锁忙时下一轮重查，避免重跑清理途中睡回去。休眠期间只用文件签名检查清单是否变化，不再扫 `.env` 与状态目录；清单变动或重新登记立即唤醒。
-- **日志与加速后端**：`<名称>.log` 追加写，每次开跑先写 `===== 时刻 labmon 开始（GPU …）=====` 分隔行；看板、进度与 OOM 检测只看本次分隔行之后，且界面展示折叠本次已逐字出现过的重复套话行。清单与 `slot` 统一导出 `LABMON_ACCEL`（`cuda` / `mps` / `cpu`）及下述绑卡变量。
+- **日志与加速后端**：`<名称>.log` 追加写，每次开跑先写 `===== 时刻 labmon 开始（GPU …）=====` 分隔行；看板、进度与 OOM 检测只看本次分隔行之后，且界面展示折叠本次已逐字出现过的重复套话行。清单与 `slot` 统一导出 `LABMON_ACCEL`（`cuda` / `rocm` / `mps` / `cpu`）及下述绑卡变量。
 
 ### GPU 绑卡与整数卡号
 
+AMD 任务导出 `LABMON_ACCEL=rocm`，`CUDA_VISIBLE_DEVICES` 为空。以分到物理卡 `1,3` 为例，`LABMON_GPU_INDICES=1,3`。Linux 设置 `ROCR_VISIBLE_DEVICES=1,3` 和重映射后的 `HIP_VISIBLE_DEVICES=0,1`。Windows 清除 ROCr 变量，只设置 `HIP_VISIBLE_DEVICES=1,3`。CPU、MPS 和 CUDA 任务屏蔽 AMD 卡。重启接管优先用原 UUID，绑定无法核实时暂停新 GPU 任务。
+
 NVIDIA 任务默认按分配顺序设置 `CUDA_VISIBLE_DEVICES=GPU-<UUID>,…`。CUDA 默认的 `FASTEST_FIRST` 枚举顺序可能与 `nvidia-smi` 不同，异构机上直接传整数可能跑到别人的卡。UUID 能指定物理卡，worker 重启缺少旧状态时也能据此接管。
 
-普通 NVIDIA 物理卡同时导出 `LABMON_GPU_INDICES`，按 `nvidia-smi` 的 index 升序与 UUID 逐项对应。单卡可以是 `0`，两卡可以是 `0,2`。整机独占也只列实际分配的卡。纯 CPU、Apple MPS、MIG、其他非 NVIDIA 后端或任一卡缺少有效序号时，整个变量为空。清单加载 `.env` 后会恢复这个值。
+普通 NVIDIA 物理卡同时导出 `LABMON_GPU_INDICES`，按 `nvidia-smi` 的 index 升序与 UUID 逐项对应。单卡可以是 `0`，两卡可以是 `0,2`。整机独占也只列实际分配的卡。纯 CPU、Apple MPS、MIG 或 NVIDIA 组内任一卡缺少有效序号时，整个变量为空。清单加载 `.env` 后会恢复这个值。
 
 - **一行任务拆子进程**时，按逗号拆原始 `CUDA_VISIBLE_DEVICES`，逐个把完整 UUID 传给对应子进程。进程继承整组绑定时，使用逻辑号 `0..N-1`。例如物理卡 `0,2` 在进程内是 `cuda:0` 和 `cuda:1`。
 - **只接受整数的框架**（如 vLLM 0.8.5 的部分路径用 `int()` 解析卡号）才需转换。在任务所在容器运行 `nvidia-smi --query-gpu=index,uuid,pci.bus_id --format=csv`，确认按 PCI 总线排序后从 0 开始的 CUDA 序号与 NVML index 一致，且各序号对应分配的 UUID。若容器重编号、顺序不符或无法确认，保留 UUID。核对通过后仅对该命令设置：
 
 ```bash
-test -n "$LABMON_GPU_INDICES" && CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$LABMON_GPU_INDICES" python infer.py
+test "$LABMON_ACCEL" = cuda && test -n "$LABMON_GPU_INDICES" && CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$LABMON_GPU_INDICES" python infer.py
 ```
 
 ### 共享队列
@@ -171,13 +180,13 @@ plot_all|python plot.py                    # gpus=0 est_min=5 after=eval_s42,eva
 
 - **预留扣减与退让**：对方轻用时借入的，放行扣减预留；对方用量（收不回内存 `anon` 与 CPU 均扣除己方任务及全部保活进程树，与探针同口径；对方另起、`ka.sh` 停不了的保活单卡禁放且其 CPU 另扣）超预留时：单卡超显存则该卡不放；内存连着两轮超 `keep.ram + max(0.5, 0.1 × keep.ram)` 或 CPU 连着两轮超 `keep.cpu + max(0.5, 0.2 × keep.cpu)`（且整机紧张或对方未轻载）时整机退让，回落至预留内 10 分钟后恢复；整机 `anon ≥ 95%` 硬底线立即生效。
 - **说好不用时段（`keep.away`）**：约定对方不用期间不预扣未用部分、不判内存/CPU 超出；仅在出现新的对方 GPU 进程连着两轮（不含停不了的保活）或发生 `owner_oom` 时作废 `away` 并恢复普通预留规则。
-- **快撞上限与被挤掉**：对方超预留且卡空闲 `< 1 GiB` 或容器 `anon ≥ 95%` 时标 `guest.tight` 提醒线下沟通，不强杀在跑任务。己方任务设 `oom_score_adj = 1000` 撞上限优先被内核牺牲；借用机上因容器 OOM 或对方同卡导致 CUDA OOM 失败的任务按被挤掉重排（同一任务最多 2 次，不记 `.failed` 与 `oom`）。`oom_kill` 增长且无己方任务在跑时记 `owner_oom` 提醒调高预留。
+- **快撞上限与被挤掉**：对方超预留且卡空闲 `< 1 GiB` 或容器 `anon ≥ 95%` 时标 `guest.tight` 提醒线下沟通，不强杀在跑任务。己方任务设 `oom_score_adj = 1000` 撞上限优先被内核牺牲；借用机上因容器 OOM 或对方同卡导致显存 OOM 失败的任务按被挤掉重排（同一任务最多 2 次，不记 `.failed` 与 `oom`）。`oom_kill` 增长且无己方任务在跑时记 `owner_oom` 提醒调高预留。
 
 ## 用量
 
-worker 每轮（10 秒）现读主机容量与各任务 PSS 内存、核数、显存（`nvidia-smi` 宿主机 PID 经 `/proc/<pid>/sched` 映射回容器 PID），按 PPID 树及独立 `sid`/`pgid` 归集任务进程树（排除 worker 与其他任务）。任务结束向 `usage.jsonl` 追加一行：含 `t0`/`t1`、项目、峰值显存（合计与单卡最高 `vram_card_peak`）、峰值内存、核数与读写峰值、平均 GPU 利用率、已扣 SIGSTOP 挂起时长的 `min` 与 `sus`、退出码、估时、GPU 型号、`cards`、竞争期切片 `c_spans`、`wait`、`requeued`/`fenced`/`attempt`、`oom`、GPU 离卡段 `v_back`/`v_tail` 及同卡/同机伴跑者。
+worker 每轮（10 秒）现读主机容量与各任务 PSS 内存、核数、显存（GPU CLI 的宿主机 PID 经 `/proc/<pid>/sched` 映射回容器 PID），按 PPID 树及独立 `sid`/`pgid` 归集任务进程树（排除 worker 与其他任务）。任务结束向 `usage.jsonl` 追加一行：含 `t0`/`t1`、项目、峰值显存（合计与单卡最高 `vram_card_peak`）、峰值内存、核数与读写峰值、平均 GPU 利用率、已扣 SIGSTOP 挂起时长的 `min` 与 `sus`、退出码、估时、GPU 型号、`cards`、竞争期切片 `c_spans`、`wait`、`requeued`/`fenced`/`attempt`、`oom`、GPU 离卡段 `v_back`/`v_tail` 及同卡/同机伴跑者。
 
-**OOM 识别**：非停下/作废的清单任务失败时，扫描本次分隔行后日志末尾 300 行 / 128 KiB 识别 CUDA OOM（`oom: "vram"`）；cgroup `oom_kill`/`failcnt` 增长且 `rc=137`、无退出码或日志含明确强杀证据（`SIGKILL`/`Signal 9`/`oom-killer`/`Killed`）且 `rc=1` 时记 `oom: "ram"`。被挤掉重排不记 `oom`。
+**OOM 识别**：非停下/作废的清单任务失败时，扫描本次分隔行后日志末尾 300 行 / 128 KiB 识别 CUDA、HIP、ROCm、MPS 的显存不足（`oom: "vram"`），单独出现 `out of memory` 不算；cgroup `oom_kill`/`failcnt` 增长且 `rc=137`、无退出码或日志含明确强杀证据（`SIGKILL`/`Signal 9`/`oom-killer`/`Killed`）且 `rc=1` 时记 `oom: "ram"`。被挤掉重排不记 `oom`。
 
 ### CPU 与读写
 
@@ -203,7 +212,7 @@ worker 每轮（10 秒）现读主机容量与各任务 PSS 内存、核数、�
 - **记账与运行中回收**：在跑任务按 `max(估计, 实测)` 记账。
   - **手写 `ram=` 保守收缩**：历史估或 OOM 下限内存绝不下调；仅手写 `ram=` 提示且同时满足全部 7 道防 OOM 护栏（扣挂起观察满 30 分钟且近 10 分钟稳定、目标 `max(peak × 1.5 + 2, 4, est × 0.25)` 且降幅 ≥ 4 GiB、实测突涨当轮撤销、整机物理水位 `0.75/0.65` 滞回熔断、容器 6 小时 OOM 冷却与本任务 OOM 永锁、借用机禁缩、不向未开排行传递）时保守收缩在跑记账，并给稳定峰值 `≤ 0.5 × ram`（差 ≥ 4 GiB）的任务出 `ram_high:` 提示。
   - **CPU 回收**：开跑满 3 分钟后，估计份替换为近 3 分钟窗口峰值（不超过导出核、不低于 1 核），与实测取大。
-  - **显存让出**。用卡进程全部退出满 3 分钟、无未归因显存，且同类近 5 次有记录的运行无回卡（至少 2 次完整成功），单卡任务才可按实测让出。独占、借用、Windows 和 MPS 不让出。空进程表还须核实先前的用卡进程已退出、物理占用已回落。失去观测时中断离卡计时，已让出的恢复保守记账。回卡后同类禁让出，同卡任务因此 CUDA OOM 按被挤掉重排。
+  - **显存让出**。用卡进程全部退出满 3 分钟、无未归因显存，且同类近 5 次有记录的运行无回卡（至少 2 次完整成功），单卡任务才可按实测让出。独占、借用、Windows 和 MPS 不让出。空进程表还须核实先前的用卡进程已退出、物理占用已回落。失去观测时中断离卡计时，已让出的恢复保守记账。回卡后同类禁让出，同卡任务因此显存 OOM 按被挤掉重排。
 - **放行条件与资源闸门**：
   - 显存够 `估计 + 1 GiB`；内存（按收不回 `anon`，不算页缓存）够 `估计 + max(8 GiB, 上限 5%)`（物理水位低且仅因在跑未收缩手写 `ram=` 占账受阻时标 `ram_est`）；`anon > 90%` 开启内存闸门停放行不杀任务；独立主机另受本地盘 `disk_gate` 约束。
   - CPU 记账上限（Linux CFS 配额在向下取整基础上另扣 `max(1, round(quota × 0.08))` 安全留白）扣外部占核与在跑记账后足够；带 GPU 主机为 GPU 保留静态保底核 `min(max(2, 卡数 × 2), cpu_cap // 4)` 及此刻待跑 GPU 动态核预留，纯 CPU 任务可用核扣除此预留；纯 CPU 超核挤满核数而 GPU 空闲时，允许低核非独占 GPU 任务在保底核内弹性放行。

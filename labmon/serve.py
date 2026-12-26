@@ -5341,7 +5341,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = src.replace(marker, "_EMBEDDED_PURE_Z: Optional[str] = {!r}".format(pure_z), 1).encode("utf-8")
                 return self._send(200, data, "text/x-python; charset=utf-8", extra={"Content-Disposition": 'attachment; filename="labmon_ephemeral.py"'})
             if what == "agent.py":
-                data = (C.HERE / "labmon_agent.py").read_bytes()
+                from .probe_source import standalone
+                data = standalone("labmon_agent.py").encode("utf-8")
                 return self._send(200, data, "text/x-python; charset=utf-8", extra={"Content-Disposition": 'attachment; filename="labmon_agent.py"'})
             if what == "ca.crt":
                 ca = server_conf()["ca_cert"]

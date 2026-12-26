@@ -1965,15 +1965,14 @@ def project_events_dense_gaps() -> dict:
 
 
 def overview_profiles() -> dict:
-    """全档案离线预览快照（#690 U2 + S5，离线预览 --kind profiles）：覆盖 labmon.caps.CAP_PROFILES 全部 10 类正交主机档案，
-    含共享盘自用、组员本人机、同盘借来、换人借用、公共独立 SSH、个人 Agent macOS MPS、个人共享 Agent Windows、
-    外租主机、共有算力池成员与 Colab 推模式临时实例，每台均带真实 caps 与 tags。"""
+    """离线预览所有 CAP_PROFILES 档案，按各自运行状态生成能力与标签。"""
     d = overview()
     hosts: list[dict] = []
     occ: dict[str, list[dict]] = {}
     for pname, prof in CP.CAP_PROFILES.items():
         raw_cfg = dict(prof.cfg, quiet_offline=pname == "personal_agent_mac")
-        rt_info = copy.deepcopy((prof.runtime_status or {}).get("info") or {})
+        runtime = prof.runtime_status or {}
+        rt_info = copy.deepcopy(runtime.get("info") or {})
         gpus_in = rt_info.get("gpus") or []
         gpus = []
         for idx, g in enumerate(gpus_in):
@@ -1985,8 +1984,8 @@ def overview_profiles() -> dict:
                 "total": float(g.get("total", 24576.0)),
                 "used": float(g.get("used", 4096.0)),
                 "free": float(g.get("free", 20480.0)),
-                "util": None if is_mps else float(g.get("util", 45.0)),
-                **({"backend": "mps"} if is_mps else {}),
+                "util": None if is_mps or g.get("util") is None else float(g["util"]),
+                **({"backend": g["backend"]} if g.get("backend") else {}),
             })
         info = {
             **rt_info,
@@ -2036,6 +2035,7 @@ def overview_profiles() -> dict:
             is_ma = bool(cfg.get("member_auto"))
             st = {
                 "t": NOW - 8, "pid": 5000 + len(hosts), "host": hid,
+                **({"gpu_procs_ok": runtime["gpu_procs_ok"]} if "gpu_procs_ok" in runtime else {}),
                 **({"standalone": True} if standalone else {}),
                 "info": info, "gpu_procs": [], "overrides": [], "waiting": [], "external": [],
                 "running": [], "queues": [], "plan": {"t": NOW - 8, "lanes": []},

@@ -775,11 +775,17 @@ module.exports = function register(ctx) {
     ok(n7.replaces.length === 1, "写请求完成后空闲应自动执行绕缓存刷新");
   });
 
-  t("common", "hostCaps(h) 为唯一前端能力读取入口且 12 类全档案快照契约完整可渲染（#690 U2 + S5 + C4 + #1169）", () => {
+  t("common", "hostCaps(h) 为唯一前端能力读取入口且全档案快照契约完整可渲染（#690 U2 + S5 + C4 + #1169）", () => {
     once("DEFAULT_HOST_CAPS");
     once("hostCaps");
     const OVP = J("overview_profiles.json");
-    ok(Array.isArray(OVP.hosts) && OVP.hosts.length === 12, `全档案快照应含 12 台主机，实际 ${OVP.hosts?.length}`);
+    ok(Array.isArray(OVP.hosts) && OVP.hosts.length === 15, `全档案快照应含 15 台主机，实际 ${OVP.hosts?.length}`);
+    for (const id of ["rocm-linux", "rocm-windows", "rocm-partial"]) {
+      const st = OVP.hosts.find(h => h.id === id)?.status;
+      const card = st?.info.gpus[0];
+      ok(card?.backend === "rocm" && card.util === null, `${id} 应保留未知利用率`);
+      ok(st.gpu_procs_ok === (id !== "rocm-partial"), `${id} 进程采样状态不符`);
+    }
     const KEYS = ["source", "link", "ops", "runner", "home", "disk_scan", "claim", "lifetime", "deadline", "billing", "platform_ops", "tenancy", "keepalive", "pool"];
     const C = ovCtx(OVP, RR, "#/");
     // 缺省/空值安全回退到冻结默认能力对象
@@ -793,7 +799,7 @@ module.exports = function register(ctx) {
       ok(run(C, `(() => { const h = D.hosts.find(x => x.id === ${JSON.stringify(h.id)}); return hostCaps(h) === h.caps; })()`),
         `hostCaps(${h.id}) 应直接返回 h.caps`);
     }
-    // 离线渲染首页与全部 10 台主机详情页零报错
+    // 离线渲染首页与全部主机详情页零报错
     run(C, 'location.hash = "#/"; render(true)');
     ok(el(C, "view").innerHTML.length > 0, "全档案快照首页渲染为空");
     for (const h of OVP.hosts) {

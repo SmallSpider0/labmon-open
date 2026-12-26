@@ -951,7 +951,8 @@ WHY = {
     "xgpu_theirs": ("独占：等%(who)s用完", "独占：%(who)s在用卡（%(names)s），等用完；不为它留卡，别的任务照常放"),
     "xgpu_nofit": ("独占：没有放得下的卡", "独占：没有放得下的卡（要显存 %(vram).0f GiB，另留 1 GiB%(kept)s）"),
     "xgpu_wait": ("独占：等卡腾空", "独占：等卡 %(idx)s 腾空（还在跑：%(names)s）"),
-    "no_gpu": ("看不到 GPU（nvidia-smi 无输出）", "看不到 GPU（nvidia-smi 无输出）"),
+    "gpu_blocked": ("GPU 采样不可用，等待下轮复查", "GPU 采样不可用，等待下轮复查"),
+    "no_gpu": ("看不到可用 GPU", "看不到可用 GPU"),
     "no_gpu_darwin": ("本机无可用 GPU（仅支持 gpus=0 纯 CPU 任务）", "本机无可用 GPU（仅支持 gpus=0 纯 CPU 任务）"),
     "mps_busy": ("MPS 逻辑卡被占用（默认单卡互斥）", "Apple Silicon MPS 逻辑卡默认单卡互斥，卡 %(idx)s 上正在跑 %(names)s，等跑完再放"),
     "ext_gpu": ("外部（如宿主机）占卡暂停放行",
@@ -1255,6 +1256,10 @@ def _place(x, S, t, pre=None):
             return None, w("pool_pause", note=_C.ovr_text(pause)), False
     if x["hold"]:
         return [], None, False
+    if S.get("gpu_blocked") and (x["ngpu"] or x.get("excl")):
+        if S.get("gpu_pause"):
+            return None, w("ext_gpu", idx=S["gpu_pause"][0], retained=S["gpu_pause"][1]), False
+        return None, w("gpu_blocked"), False
     eff_excl = _P.effective_excl(x.get("ngpu"), x.get("excl"), x.get("share_gpu"))
     if eff_excl != x.get("excl"):
         x = dict(x, excl=eff_excl)
@@ -2528,7 +2533,7 @@ def cpu_line(st):
         unit = "本机" if info.get("os") in ("darwin", "windows") else "容器"
         return "CPU：%s没设配额，不按核记账" % unit + ("（%s）" % host if host else "")
     cap = room.get("cpu_cap") or _M.cpu_cap(q, info.get("cpu_quota_src"))
-    cards = _P.admission_info(info).get("gpus") or ()
+    cards = _P.admission_info(info, st.get("gpu_procs_ok")).get("gpus") or ()
     rsv = gpu_cpu_reserve(cards, cap)
     run = [j for j in st.get("running") or [] if (j.get("acct") or {}).get("cpu")]
     used = sum(j["acct"]["cpu"] for j in run)
@@ -2739,10 +2744,14 @@ class SchedMixin(_C.WorkerHomeMixin):
         都按它，滞回状态 self.ufull 同一份。
         同一组利用率重复调结论不变（滞回对同一输入幂等），一轮里调几次都一致。"""
         now = _C.time.time() if now is None else now
-        gs = self.info.get("gpus") or []
+        info = self.info
+        live = _P.admission_info(info)
+        if live.get("gpu_blocked"):
+            return None, _retained_pause([g for g in info.get("gpus") or () if g.get("unacct_busy")]) or WHY["gpu_blocked"][0]
+        gs = live.get("gpus") or []
         u10 = self.refresh_ufull(gs, now)
         cards = [{"i": g["i"], "uuid": g["uuid"], "util": u10.get(g["uuid"]), "backend": g.get("backend")} for g in gs]
-        sl = gpu_slack(cards, list(self.running.values()), self.throttle(now), _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")),
+        sl = gpu_slack(cards, list(self.running.values()), self.throttle(now), _M.cpu_cap(info.get("cpu_quota"), info.get("cpu_quota_src")),
                           hist=self.hist, env_of=self.qenv, resets=getattr(self, "hist_resets", None))
         if sl["throttle"] is not None:
             return None, sl["throttle"] + "：先减线程，不再给这条清单加行"
@@ -2765,7 +2774,7 @@ class SchedMixin(_C.WorkerHomeMixin):
         for st in (self.peer_st or {}).values():
             info, room = st.get("info") or {}, st.get("room") or {}
             cap = room.get("cpu_cap") if room.get("cpu_cap") is not None else _M.cpu_cap(info.get("cpu_quota"), info.get("cpu_quota_src"))
-            rows.extend(live_cpu_rows(st.get("running") or (), cap, _P.admission_info(info).get("gpus") or ()))
+            rows.extend(live_cpu_rows(st.get("running") or (), cap, _P.admission_info(info, st.get("gpu_procs_ok")).get("gpus") or ()))
         return rows
 
     def ram_shrink_off_reason(self, now=None):
@@ -2811,7 +2820,7 @@ class SchedMixin(_C.WorkerHomeMixin):
         让出要同时满足：这一轮 sample 的 GPU 进程查询成功（gp_ok；没查成时已让出的也收回，回到 max(估计, 实测)）；本次运行用过卡、所有用卡的进程退出满 VRAM_REL_S（measure 的 v_off）；所在卡上没有未归因显存（other.unacct 的扣减不到 UNACCT_VRAM_MB，
         防 PID 映射不上把还在卡上的当成离卡）；不是独占、占位任务；不在借来的主机上（回卡会挤到对方）、不是 Windows 或 MPS（量不到单进程显存）；
         同类历史允许（vram_tail_ok）。回卡（measure 记的 v_back 涨了）：这一类本 worker 里不再让出（vback_keys，用量行要等那一行收尾才写）；这一行之前让出过的，
-        给同卡在跑的各任务（含它自己）的 use 记 vback（同项目记任务名，别的项目只记 True），这些任务之后 CUDA OOM 按被挤掉重排、不抬同类估计（squeezed_by），并记一条事件。"""
+        给同卡在跑的各任务（含它自己）的 use 记 vback（同项目记任务名，别的项目只记 True），这些任务之后显存 OOM 按被挤掉重排、不抬同类估计（squeezed_by），并记一条事件。"""
         getattr(self, "gpu_sample")(t)  # 按本轮实测和变更前的让卡状态一起结算，包含查询失败时收回让卡。
         if not self.gp_ok:                    # 这一轮 GPU 进程没查成（或 sample 出错）：vram_by 是空的、未归因也是旧的，让出的先收回、回到保守记账；
             for j in self.running.values():   # 记住让出过（_vrel0），查成的那一轮若认出回卡照样标同卡任务
@@ -2850,7 +2859,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             j["vrel"] = (prev or u["v_off"]) if ok else None
 
     def vram_defer(self, j):
-        """已退出的清单任务要不要晚一轮收尾（#582，settle 在 finish 之前问）：同卡有让出了显存的任务（vrel）、它又是 CUDA OOM 失败的，
+        """已退出的清单任务要不要晚一轮收尾（#582，settle 在 finish 之前问）：同卡有让出了显存的任务（vrel）、它又是显存 OOM 失败的，
         可能是那条在两轮采样之间回卡把它挤掉的；先留在 running 里一轮，等这一轮 sample 与 vram_release 认出回卡、给它记上 vback，
         下一轮 finish 才能按被挤掉重排、不抬同类估计。每个任务只晚一轮（_vwait）；已有 vback、停下的、人工终止的、单元不晚。"""
         if j.get("_vwait") or j.get("kind") == "slot" or j.get("stopping") or j.get("killing") or (j.get("use") or {}).get("vback"):
@@ -2923,8 +2932,13 @@ class SchedMixin(_C.WorkerHomeMixin):
         不预先撤掉其余闲卡保活（#889）；write_status 传 False 以保持 room.gpus 与 fit_snapshot 契约不变。
         holds 就是 excl_hold 本身：place 在里面留卡、清卡；gholds 同理是成组留的资源 gang_hold。"""
         now = _C.time.time() if now is None else now
-        m = self.info.get("mem") or {}
-        info = {g["uuid"]: g for g in _P.admission_info(self.info).get("gpus") or []}
+        host_info = self.info
+        m = host_info.get("mem") or {}
+        live = _P.admission_info(host_info)
+        # 进程不可读时仍按实测显存保守记账，放行与推演由 gpu_blocked 统一拦截。
+        info = {g["uuid"]: g for g in host_info.get("gpus") or [] if not host_info.get("gpus_stale")}
+        if host_info.get("gpus_stale"):
+            gpus = []
         if gpus is None:
             gpus = [(g["i"], g["uuid"], g["free"]) for g in info.values()]
         shares = self.live_cards()
@@ -3014,11 +3028,11 @@ class SchedMixin(_C.WorkerHomeMixin):
         mq = getattr(self, "_mem_quota_gb", None)
         mem_cap = float(mq) if (mq is not None and mq > 0 and m.get("limit") and float(mq) < float(m["limit"])) else None
         snap_gp = [g for g in gp if not (can_reclaim and g.get("owner") == "keepalive" and self.ka_card_reclaimable(u2i.get(g.get("uuid")), ks))]
-        return {"cards": cards, "ngpus": max(len(info), len(cards)), "os": self.info.get("os"), "limit": m.get("limit"), "mem_anon": m.get("anon"),
+        return {"cards": cards, "gpu_blocked": bool(live.get("gpu_blocked")), "ngpus": max(len(info), len(cards)), "os": host_info.get("os"), "limit": m.get("limit"), "mem_anon": m.get("anon"),
                 **({"mem_cap": mem_cap} if mem_cap is not None else {}),
                 "oom_kill": m.get("oom_kill"), "ram_oom_cool": (getattr(self, "ram_oom_until", 0.0) or 0.0) > now,
                 "ram_shrink_off": self.ram_shrink_off_reason(now), "room": mem_room, "margin": mem_margin,
-                "cpu_cap": _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")), "cpu_room": self.cpu_room(),
+                "cpu_cap": _M.cpu_cap(host_info.get("cpu_quota"), host_info.get("cpu_quota_src")), "cpu_room": self.cpu_room(),
                 "jobs": jobs, "ext": list(self.ext.values()), "gp": snap_gp, "ext_busy": self._ext_busy_uuids(gp),
                 **({"_ka_stuck_u": set(stuck)} if stuck else {}),
                 "cpu": self.other["cpu"] if self.cpu_n >= 2 else None,

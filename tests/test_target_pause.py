@@ -47,6 +47,7 @@ class TargetPauseTest(SmallTest):
         _, put = overview._to_worker([], self.hs.now(), sw, pool_map=pm, fcfg=fcfg)
         self.hs.sched(hid, put(self.hosts[hid])["sched.json"])
         w = self.hs.worker(hid)
+        w.gp_ok = True
         w.info = gpu_info(hid, 1)
         w.ovr = w.load_overrides()
         return w
