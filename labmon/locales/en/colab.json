@@ -1262,5 +1262,9 @@
   "w_step_up": "Increase",
   "w_step_min": "Minimum weight 0.1 reached",
   "w_step_max": "Maximum weight 1000 reached",
-  "w_edit_aria": "Edit weight for {user}"
+  "w_edit_aria": "Edit weight for {user}",
+  "obs_ro_badge": "Private pool · Read-only",
+  "obs_ro_note": "Viewing another member's private Colab pool read-only; grab policy, adopt, stop, member/weight management, config, and Drive credential controls are hidden.",
+  "obs_drw_ro": "Read-only troubleshooting for another member's private pool: settings, grab control, membership edits, and provider credentials are hidden.",
+  "obs_details_only": "Pool details (read-only)"
 }

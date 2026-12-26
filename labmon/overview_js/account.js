@@ -2452,7 +2452,8 @@ function extHostDrawer(id, mode = "") {
     const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
     const prompt = aiOnboardPrompt(urls.primary, ME?.entry, {kind: "host", scene: curScene.id, hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl});
     const colabBtn = LIVE && ME ? `<a class="btn mini-btn" href="#/colab">${esc(t("member.acct_ext_colab_btn"))}</a>` : "";
-    const colabNote = `<div class="ai-colab-note"><span>${esc(t("member.acct_ext_colab_note"))}</span>${colabBtn}</div>`;
+    const privacyNote = sceneId === "personal" ? `<div class="sm mut host-privacy-note" data-personal-privacy="1">${esc(t("onboard.host_scene_personal_privacy"))}</div>` : "";
+    const colabNote = `${privacyNote}<div class="ai-colab-note"><span>${esc(t("member.acct_ext_colab_note"))}</span>${colabBtn}</div>`;
     return dSec(t("member.acct_ext_ai_title"), aiPromptBox({
       prompt,
       copyLabel: t("member.acct_ext_ai_copy"),
@@ -2474,7 +2475,7 @@ function extHostDrawer(id, mode = "") {
   const extSubSec = (title, body, extra = "") => `<div class="ext-subsec"><div class="ext-subhd"><b>${esc(title)}</b>${extra}</div>${body}</div>`;
   const basicTitle = t("member.acct_ext_basic_title"), qTitle = t("member.acct_ext_q_title");
   const manualBody = st.isNew
-    ? `${revBox}${extSubSec(shareTitle, shareFormHtml)}${extSubSec(basicTitle, mainForm)}${extSubSec(qTitle, quotaBodyHtml, helpTip("ext_quota"))}<div class="ext-subsec">${adv}</div>`
+    ? `${revBox}${extSubSec(shareTitle, shareFormHtml)}${isPersonal ? `<div class="sm mut host-privacy-note" data-personal-privacy="1">${esc(t("onboard.host_scene_personal_privacy"))}</div>` : ""}${extSubSec(basicTitle, mainForm)}${extSubSec(qTitle, quotaBodyHtml, helpTip("ext_quota"))}<div class="ext-subsec">${adv}</div>`
     : `${revBox}${dSec(basicTitle, mainForm)}${shareFoldSec}${quotaSec}<section class="card">${adv}</section>`;
   const manualSaveRow = can
     ? `<div class="row wrap ext-manual-acts"><button class="btn pri" type="button" data-ext="save" ${dis || st.revokeConfirm ? "disabled" : ""}>${esc(saveTxt)}</button></div>`

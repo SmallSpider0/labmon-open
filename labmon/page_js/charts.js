@@ -160,8 +160,13 @@ function topline() {
   const hosts = hostParts.length ? hostParts.join(" ")
     : `<span class="nw mut" ${tip(t("member.page_no_hosts_tip"))}>${esc(t("member.page_no_hosts"))}</span>`;
   // 嵌在看板里：标题、更新时间、立即采集与连不上的提示都在看板顶栏上（看板经 embedState 取），这里只留主机与告警
-  const title = `<div class="project-title">${LIVE ? `<a class="sm" href="../../" style="color:var(--accent);text-decoration:none">${esc(t("member.page_back_overview"))}</a>` : ""}${projectColorDot(D.project_color)}<h1 ${tip(D.title)}>${esc(D.title)}</h1></div>`;
-  const actions = `<div class="project-actions">${themeToggleBtn({variant: "bar"})}${LIVE && canWrite(D.id) ? `<button class="btn" data-now ${BUSY ? "disabled" : ""}>${esc(t("member.page_collect_now"))}</button>` : ""}${LIVE ? `
+  const isOtherProjRo = LIVE && isReadonlyProject(D);
+  const roOwner = D.owner || "";
+  const roBadge = isOtherProjRo
+    ? `<span class="badge b-mute proj-other-tag" data-proj-ro="1">${esc(roOwner ? t("common.core_other_proj_ro_banner", {name: roOwner}) : t("common.core_other_proj_ro_unnamed"))}</span>`
+    : "";
+  const title = `<div class="project-title">${LIVE ? `<a class="sm" href="../../" style="color:var(--accent);text-decoration:none">${esc(t("member.page_back_overview"))}</a>` : ""}${projectColorDot(D.project_color)}<h1 ${tip(D.title)}>${esc(D.title)}</h1>${roBadge}</div>`;
+  const actions = `<div class="project-actions">${themeToggleBtn({variant: "bar"})}${LIVE && canWrite(D.id) ? `<button class="btn" data-now ${BUSY ? "disabled" : ""}>${esc(t("member.page_collect_now"))}</button>` : ""}${LIVE && (!isOtherProjRo || !!ME?.admin) ? `
     <a class="btn" href="../../#/p/${encodeURIComponent(D.id)}/manage" style="text-decoration:none" ${tip(t("member.page_manage_tip"))}>${esc(t("member.page_manage"))}</a>` : ""}</div>`;
   const update = `<span class="mut sm" style="${stale ? "color:var(--bad);font-weight:600" : ""}">${esc(t("member.page_updated", {at: tsNear(NOW)}))}${stale ? esc(t("member.page_stale_min", {n: Math.round(age / 60)})) : ""}</span>`;
   const alerts = al.length ? `<span class="sm" style="color:var(--bad);font-weight:600">⚠ ${esc(t("member.page_alerts_n", {n: al.length}))}</span>` : `<span class="sm" style="color:var(--ok)">✓ ${esc(t("member.page_alerts_ok"))}</span>`;

@@ -526,10 +526,12 @@ module.exports = function register(ctx) {
     const A = accCtx(OV, ADMIN_ME, "#/me"); run(A, "ACC.at.me = 1");
     has(page(A, "#/me"), "可以管理全部项目、主机与账号");
     ok(run(A, 'meCan({account: false, scopes: ["deploy", "read"]}, ME.scope_info)').startsWith("这个令牌能做：看页面与数据"), "令牌打开的说法");
-    run(A, `ACC.at.users = 1; ACC.users = ${JSON.stringify(USERS)}`);
-    const m = page(A, "#/p/proj-a/manage"); has(m, ">OWNER</b>", "项目归属写人员名"); has(m, "看板账号 amy");
-    run(A, 'popToggle("owner", "proj-a", {owner: "amy"})'); has(page(A, "#/p/proj-a/manage"), ">OWNER（账号 amy）</option>");
-    const N = accCtx(OV, ADMIN_ME, "#/p/proj-a/manage"); run(N, "ACC.at.users = 1; ACC.users = null");
+    const OVO = JSON.parse(JSON.stringify(OV)); OVO.projects.find(x => x.id === "proj-a").owner = "amy";
+    const AO = accCtx(OVO, ADMIN_ME, "#/p/proj-a/manage");
+    run(AO, `ACC.at.users = 1; ACC.users = ${JSON.stringify(USERS)}`);
+    const m = page(AO, "#/p/proj-a/manage"); has(m, ">OWNER</b>", "项目归属写人员名"); has(m, "看板账号 amy");
+    run(AO, 'popToggle("owner", "proj-a", {owner: "amy"})'); has(page(AO, "#/p/proj-a/manage"), ">OWNER（账号 amy）</option>");
+    const N = accCtx(OVO, ADMIN_ME, "#/p/proj-a/manage"); run(N, "ACC.at.users = 1; ACC.users = null");
     has(page(N, "#/p/proj-a/manage"), ">amy</b>", "读不到账号库时写账号名");
   });
 
@@ -930,9 +932,9 @@ module.exports = function register(ctx) {
     const S = JSON.parse(JSON.stringify(OV));
     const ext = JSON.parse(JSON.stringify(OV.hosts[0]));
     Object.assign(ext, {
-      id: "ext-1", label: "外租机-1", standalone: true, worker_up: true, error: null, owner: "alice",
+      id: "ext-1", label: "外租机-1", standalone: true, worker_up: true, error: null, owner: null,
       platform: null, platform_kind: "other", lw: null, lease_end: null, borrow: null,
-      caps: {...OV.hosts[0].caps, home: ["local", "ext-1"], disk_scan: "work", claim: false, lifetime: "leased", platform_ops: "remind", tenancy: "personal", keepalive: "none", pool: null},
+      caps: {...OV.hosts[0].caps, home: ["local", "ext-1"], disk_scan: "work", claim: false, lifetime: "leased", platform_ops: "remind", tenancy: "public", keepalive: "none", pool: null},
       work_disk: {root: "/data/work", total: 200 * 1024 ** 3, free: 80 * 1024 ** 3, work_b: 12 * 1024 ** 3, warn_gb: 20, stop_gb: 10, projects: {"proj-a": {b: 8 * 1024 ** 3}}, dirs: [], reclaimable: []},
     });
     S.hosts.push(ext);

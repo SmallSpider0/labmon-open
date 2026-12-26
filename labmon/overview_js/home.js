@@ -21,7 +21,7 @@ const rowKey = e => e.nid
 const logHref = f => { const q = new URLSearchParams(Object.entries(f).filter(([, v]) => v)).toString(); return "#/log" + (q ? "?" + q : ""); };
 async function logLoadCats(f, L, force) {   // 独立异步刷新角标计数（#1577）：递增序号防竞态覆盖，失败或取消绝不阻塞/覆盖已渲染的列表
   const q = {};
-  for (const k of ["view", "cat", "host", "who", "q", "days", "since"]) {
+  for (const k of ["view", "cat", "host", "project", "scope", "who", "q", "days", "since"]) {
     if (f[k]) q[k] = f[k];
   }
   q.cats_only = 1;
@@ -137,8 +137,8 @@ const logKeepText = () => t("member.home_log_keep");
 // 每次 render 之后 logSync 按天对齐：签名没变的块原样留着，变了的块内部经 morphHtml 局部更新（行带 data-mk，只插新来的），新的天插入、没了的删掉。
 // 来了新的一轮只动最前面那天，「加载更早」只动末尾；签名要包住影响这块输出的全部状态（行、展开、处置浮窗、服务器名与使用人、项目、哪几行正是开着的抽屉），漏一项就会显示旧的
 function logDays(f) {
-  const ctx = JSON.stringify([f.host || "", LIVE, !!ME?.admin, D.hosts.map(h => [h.id, h.label]), D.fleet ? [...D.fleet.servers, ...D.fleet.mine].map(x => [x.id, x.holder]) : 0,
-    Object.keys(fops().people || {}), D.projects.map(p => [p.id, p.title]), D.proj_meta || 0, D.colors, D.event_kinds || 0]);
+  const ctx = JSON.stringify([f.host || "", f.project || "", f.scope || "", LIVE, !!ME?.admin, D.hosts.map(h => [h.id, h.label]), D.fleet ? [...D.fleet.servers, ...D.fleet.mine].map(x => [x.id, x.holder]) : 0,
+    Object.keys(fops().people || {}), ownProjects().map(p => [p.id, p.title]), D.proj_meta || 0, D.colors, D.event_kinds || 0]);
   const out = [], pop = POP?.k === "rtriage" ? JSON.stringify([POP.draft, POP.err, POP.busy]) : "";
   const here = location.hash.startsWith("#/log") ? null : location.hash;        // 开着抽屉：指向它的那几行不再是链接（recTarget），只标这几行
   let day = null, cur = null;
@@ -217,6 +217,34 @@ function logPage(f) {
   const daysSegHtml = `<div class="seg lgdays" role="group" aria-label="${esc(t("member.home_log_range_aria"))}">${daysSeg.map(([v, nm]) =>
     `<button type="button" class="${curDays === v ? "on" : ""}" data-lg="days" data-v="${esc(v)}" aria-pressed="${curDays === v}">${esc(nm)}</button>`
   ).join("")}</div>`;
+  const scopeSegHtml = canUseFullScope()
+    ? `<div class="seg lgscope vscope-seg" role="radiogroup" aria-label="${esc(t("member.home_log_scope_aria"))}">${[
+      ["", "common.vscope_log_default"],
+      ["all", "common.vscope_log_all"],
+    ].map(([v, key]) => {
+      const active = (v === "all") === (f.scope === "all");
+      return `<button type="button" role="radio" aria-checked="${active}" class="${active ? "on" : ""}" data-lg="scope" data-v="${v}">${esc(t(key))}</button>`;
+    }).join("")}</div>`
+    : "";
+  const projMap = new Map();
+  for (const p of D.projects || []) if (p?.id && !projMap.has(p.id)) projMap.set(p.id, p.title || p.id);
+  if (canUseFullScope()) {
+    for (const [id, m] of Object.entries(D.proj_meta || {})) if (id && !projMap.has(id)) projMap.set(id, m?.title || id);
+    for (const op of OTHER_PROJS.items) if (op?.id && !projMap.has(op.id)) projMap.set(op.id, op.title || op.id);
+  }
+  if (f.project && !projMap.has(f.project)) projMap.set(f.project, f.project);
+  const projLabel = id => projMap.get(id) || id;
+  const projMenu = projMap.size > 1 || f.project ? filterMenu({
+    key: "lg:project",
+    prefix: t("member.home_log_proj_prefix"),
+    allLabel: t("member.home_log_days_all"),
+    value: f.project || "",
+    options: [{value: "", label: t("member.home_log_proj_all")}, ...[...projMap.entries()].sort((a, b) => byName(a[0], b[0])).map(([id, nm]) => ({value: id, label: nm, search: `${id} ${nm}`}))],
+    open: popIs("menu:fm:lg:project", ""),
+    ariaLabel: t("member.home_log_proj_aria"),
+    searchPlaceholder: t("member.home_log_proj_search"),
+    attrs: 'data-lg-dim="project"',
+  }) : "";
   const daysLabel = v => LOG_DAYS_LONG[v] ? t(LOG_DAYS_LONG[v]) : t("member.home_log_days_long_n", {n: v});
   let dimMenusHtml = "", on = [];
   if (isNotify) {
@@ -269,6 +297,8 @@ function logPage(f) {
       f.days && chip("days", "clock", daysLabel(f.days)),
       sinceChip,
       f.host && chip("host", "server", hostLabel(f.host)),
+      f.project && chip("project", "list", projLabel(f.project)),
+      f.scope === "all" && chip("scope", "users", t("common.vscope_log_all")),
       f.who && chip("who", "users", f.who),
       f.to && chip("to", "users", accMap.get(toLow)?.[1] || f.to),
       f.ncat && chip("ncat", "bell", pushCatLabel(f.ncat)),
@@ -313,24 +343,28 @@ function logPage(f) {
         const active = (v === "1") === pendingOn;
         return `<button type="button" class="${active ? "on" : ""}" data-lg="pending" data-v="${v}" aria-pressed="${active}">${esc(nm)}</button>`;
       }).join("")}</div>`;
-      dimMenusHtml = pendingSegHtml + hostMenu + whoMenu;
+      dimMenusHtml = pendingSegHtml + hostMenu + projMenu + whoMenu;
       on = [
         pendingOn && chip("pending", "flag", t("member.home_log_pending_only")),
         f.days && chip("days", "clock", daysLabel(f.days)),
         sinceChip,
         f.host && chip("host", "server", hostLabel(f.host)),
+        f.project && chip("project", "list", projLabel(f.project)),
+        f.scope === "all" && chip("scope", "users", t("common.vscope_log_all")),
         f.who && chip("who", "users", f.who),
         ...extraNotifyChips,
         f.q && chip("q", "search", t("member.home_log_quoted_q", {q: f.q})),
       ].filter(Boolean);
     } else {
-      dimMenusHtml = catMenu + hostMenu + whoMenu;
+      dimMenusHtml = catMenu + hostMenu + projMenu + whoMenu;
       on = [
         f.cat && chip("cat", "list", catLabel(f.cat)),
         hasPending && chip("pending", "flag", t("member.home_log_pending_only")),
         f.days && chip("days", "clock", daysLabel(f.days)),
         sinceChip,
         f.host && chip("host", "server", hostLabel(f.host)),
+        f.project && chip("project", "list", projLabel(f.project)),
+        f.scope === "all" && chip("scope", "users", t("common.vscope_log_all")),
         f.who && chip("who", "users", f.who),
         ...extraNotifyChips,
         f.q && chip("q", "search", t("member.home_log_quoted_q", {q: f.q})),
@@ -345,7 +379,7 @@ function logPage(f) {
   const hiddenWaits = !f.cat && L.views ? Math.max(0, (L.views.all || 0) - (L.views.key || 0)) : 0;
   let s = `<div class="lgbar-wrap"><div class="lgbar">
     <label class="lgq">${icon("search")}<input id="lgq" type="search" placeholder="${esc(isNotify ? t("member.home_log_search_notify") : isReport ? t("member.home_log_search_report") : t("member.home_log_search_default"))}" value="${esc(LGQ ?? f.q ?? "")}" aria-label="${esc(t("member.home_log_search_aria"))}" autocomplete="off"></label>
-    ${daysSegHtml}${dimMenusHtml}
+    ${daysSegHtml}${scopeSegHtml}${dimMenusHtml}
     <span class="sp"></span><span class="sm mut nw">${n != null && !L.stale ? esc(t("member.home_log_total_cnt", {n})) : ""}${helpTip("log_keep")}</span></div></div>`;
   if (on.length) s += `<div class="lgon"><span class="sm mut">${esc(t("member.home_log_filter_lbl"))}</span>${on.join("")}<button class="lglink" data-lg="clear">${esc(t("member.home_log_clear_all"))}</button></div>`;
   if (hiddenWaits > 0 && !L.stale && (effView === "key" || effView === "all")) {
@@ -378,7 +412,7 @@ function logPage(f) {
 const projAlerts = () => {
   const by = new Map();
   const ackRows = [];
-  for (const p of D.projects) {
+  for (const p of ownProjects()) {
     const msgs = p.alert_msgs || [];
     const items = Array.isArray(p.alert_items) ? p.alert_items : [];
     for (let i = 0; i < msgs.length; i++) {
@@ -397,7 +431,7 @@ const projAlerts = () => {
 const myHosts = () => [...new Set([...(ME?.hosts || []), ...D.hosts.map(h => h.id)])];
 // 普通用户是否属于至少一个有主机的共有型算力池（#212）：算作已有可用算力，不再弹无可用主机提示
 const hasPoolCompute = () => !!(ME?.pools?.length || (D.pool?.pools || []).some(p => (p.total ?? p.hosts?.length ?? 0) > 0));
-const visibleProject = id => !!id && (!LIVE || D.projects.some(p => p.id === id) || (!!ME?.admin && !!D.proj_meta?.[id]));
+const visibleProject = id => !!id && (!LIVE || D.projects.some(p => p.id === id) || (!!ME?.admin && !!(D.proj_meta?.[id] || (typeof otherProjOf === "function" && otherProjOf(id)))));
 const projName = (id, {always = false, plain = false} = {}) => {
   const ownP = id ? (D.projects || []).find(p => p.id === id) || (D.archived || []).find(p => p.id === id) : null;
   const meta = !ownP && id ? D.proj_meta?.[id] : null;
@@ -624,7 +658,10 @@ function hostCard(h, opts = {}) {
   }
   // 独立操作区（严格在 .hc-main 点击区之外，防误触；#1109：卡片墙/全部/独立主机页去除平铺管理与停 worker 按钮，仅留离线拉起与临时实例止损）
   const safeActs = [], dangerActs = [];
-  if (isPage) {
+  const roPersonal = isOtherPersonalHost(h), roHost = isReadonlyHost(h);
+  if (roHost) {
+    // 他人个人主机或只读排障主机：绝不渲染任何写操作按钮
+  } else if (isPage) {
     if (isEph) {
       const sp = ephStopPop(h, where);
       if (sp) dangerActs.push(sp);
@@ -698,12 +735,15 @@ function hostCard(h, opts = {}) {
     ? `<div class="hc-acts">${safeActs.join("")}${dangerActs.length ? `<span class="hc-danger">${dangerActs.join("")}</span>` : ""}</div>` : "";
   const sel = !isPage && opts.curDrw?.k === "host" && opts.curDrw.id === h.id ? " sel" : "";
   const offCls = !info || (!h.worker_up && !h.worker_slow) ? " off" : "";
+  const roTag = roPersonal
+    ? ` <span class="badge b-mute tag-sm" data-personal-owner-tag="1">${esc(t("common.hst_personal_owner_tag", {name: h.owner || t("common.hst_other_ro_tag")}))}</span>`
+    : (roHost && canUseFullScope() ? ` <span class="badge b-mute tag-sm">${esc(t("common.hst_other_ro_tag"))}</span>` : "");
   const clickTarget = DH.host(h.id);
   const mainAttr = isPage ? "" : ` tabindex="0" role="button" data-go="${esc(clickTarget)}" aria-label="${esc(t("member.home_host_detail_aria", {name: h.label || h.id}))}"`;
   const pinHtml = opts.pinnable ? pinBtn("host", h.id, h.label || h.id, !!opts.pinned) : "";
   return `<article class="hc${offCls}${isPage ? " hc-page" : ""}${sel}${opts.pinned ? " pinned" : ""}" data-hid="${esc(h.id)}" data-hcard="${esc(mode)}" data-mk="hc:${esc(h.id)}">`
     + `<div class="hc-main"${mainAttr}>`
-    + `<div class="hc-hd"><div class="hc-t">${pinHtml}<span class="cdot" style="background:${hostDot(h)}"></span><b class="hc-name">${esc(h.label || h.id)}</b>${hostStateBadge(h, now)}${maintBadge ? ` ${maintBadge}` : ""}${stNote}${tagsHtml ? `<span class="hc-tags">${tagsHtml}</span>` : ""}</div>`
+    + `<div class="hc-hd"><div class="hc-t">${pinHtml}<span class="cdot" style="background:${hostDot(h)}"></span><b class="hc-name">${esc(h.label || h.id)}</b>${hostStateBadge(h, now)}${roTag}${maintBadge ? ` ${maintBadge}` : ""}${stNote}${tagsHtml ? `<span class="hc-tags">${tagsHtml}</span>` : ""}</div>`
     + `<div class="hc-meta">${jobSum}${metaTail ? `<span class="hc-lease nw">${metaTail}</span>` : ""}</div></div>`
     + `${body}</div>${actsHtml}${fb ? `<div class="hc-fb">${fb}</div>` : ""}</article>`;
 }
@@ -892,9 +932,11 @@ function hostCompactRow(h, opts = {}) {
   const sel = opts.curDrw?.k === "host" && opts.curDrw.id === h.id ? " sel" : "";
   const offCls = !info || (!h.worker_up && !h.worker_slow) ? " off" : "";
   const clickTarget = DH.host(h.id);
+  const roPersonal = isOtherPersonalHost(h);
+  const roTag = roPersonal ? `<span class="badge b-mute tag-sm" data-personal-owner-tag="1">${esc(t("common.hst_personal_owner_tag", {name: h.owner || t("common.hst_other_ro_tag")}))}</span>` : "";
   const pinHtml = opts.pinnable !== false ? pinBtn("host", h.id, h.label || h.id, !!opts.pinned) : "";
   return `<div class="hrow${offCls}${sel}${opts.pinned ? " pinned" : ""}" data-hid="${esc(h.id)}" data-mk="hr:${esc(h.id)}"><div class="hrow-main" tabindex="0" role="button" data-go="${esc(clickTarget)}" aria-label="${esc(t("member.home_host_detail_aria", {name: h.label || h.id}))}">`
-    + `<div class="hrow-l">${pinHtml}<span class="cdot" style="background:${hostDot(h)}"></span><b class="hrow-name">${esc(h.label || h.id)}</b>${hostStateBadge(h, now)}${tagsHtml ? `<span class="hrow-tags">${tagsHtml}</span>` : ""}</div>`
+    + `<div class="hrow-l">${pinHtml}<span class="cdot" style="background:${hostDot(h)}"></span><b class="hrow-name">${esc(h.label || h.id)}</b>${hostStateBadge(h, now)}${roTag}${tagsHtml ? `<span class="hrow-tags">${tagsHtml}</span>` : ""}</div>`
     + gpuHtml
     + subHtml
     + `<div class="hrow-r">${jobSum}${metaTail ? `<span class="hc-lease nw">${metaTail}</span>` : ""}${icon("chevr")}</div>`
@@ -954,7 +996,8 @@ function projectsSchedCard() {
   const now = D.generated;
   const newProjBtn = canNewProject() ? `<button type="button" class="btn mini-btn" data-drw="#/project/new">${esc(t("member.home_new_proj_btn"))}</button>` : "";
   const S = D.sched, schedById = new Map((S?.projects || []).map(x => [x.id, x]));
-  const matchedSched = D.projects.map(p => schedById.get(p.id)).filter(Boolean);
+  const myPs = ownProjects();
+  const matchedSched = myPs.map(p => schedById.get(p.id)).filter(Boolean);
   const hasSched = matchedSched.length > 0;
   const hid = (S?.projects?.length || 0) > matchedSched.length;
   const meta = hasSched ? schedRuleMeta(matchedSched) : null;
@@ -972,7 +1015,7 @@ function projectsSchedCard() {
   }
   const showShare = sp => hasMultiProjShare(sp);
   const pins = homePins(), pinnedProjSet = new Set(pins.projects);
-  const orderedProjects = sortPinnedFirst(D.projects, pins.projects);
+  const orderedProjects = sortPinnedFirst(myPs, pins.projects);
   const rowsHtml = !orderedProjects.length
     ? `<div class="empty">${esc(t("member.home_no_projects"))}</div>`
     : `<div class="prows">` + orderedProjects.map(p => {
@@ -1093,8 +1136,9 @@ function homeHostsCard(opts = {}) {
     <div style="margin-top:8px">${ephEndedSec(endedEphs, "home", false)}</div></details></div>` : "";
   const modeSeg = mainHosts.length
     ? `<div class="seg home-hseg" role="group" aria-label="${esc(t("member.home_hosts_density_aria"))}"><button type="button" data-hact="host-mode" data-v="compact" class="${mode === "compact" ? "on" : ""}" aria-pressed="${mode === "compact"}">${esc(t("member.home_mode_compact"))}</button><button type="button" data-hact="host-mode" data-v="card" class="${mode === "card" ? "on" : ""}" aria-pressed="${mode === "card"}">${esc(t("member.home_mode_card"))}</button></div>` : "";
+  const scopeSeg = viewScopeSegHtml("common.vscope_hosts_all");
   const sumTxt = mainHosts.length ? `<span class="sm mut nw">${esc(t("member.home_hosts_online_cnt", {up: upN, total: mainHosts.length}))}</span>` : "";
-  return `<div class="card"><div class="chd wrap"><b>${esc(t("member.home_hosts_title"))}</b>${helpTip("home_hosts")}${sumTxt}<span class="sp"></span>${modeSeg}<a class="sm nw" href="#/hosts">${esc(t("member.home_all_hosts_more"))}</a></div>`
+  return `<div class="card"><div class="chd wrap"><b>${esc(t("member.home_hosts_title"))}</b>${helpTip("home_hosts")}${sumTxt}<span class="sp"></span>${scopeSeg}${modeSeg}<a class="sm nw" href="#/hosts">${esc(t("member.home_all_hosts_more"))}</a></div>`
     + homePoolStrip() + bodyHtml + endedFold + `</div>`;
 }
 // 首页是否需要展示普通用户「开始使用」4 步进度清单（唯一判定：home() 与 poll 定时刷新 /api/me 共用，#825、#1229）
@@ -1370,7 +1414,7 @@ function homeKpiData() {
   const allJobs = allHosts.flatMap(h => jobsOf(h).map(j => ({...j, h})));
   const waitMeta = homeWaitingData(allHosts), allw = waitMeta.items;
   const allWaits = allw.filter(isWaitTask), allBlocked = allw.filter(isBlockedQueue);
-  const myProjIds = new Set((D.projects || []).map(p => p.id));
+  const myProjIds = new Set(ownProjects().map(p => p.id));
   const jobs = selfView ? allJobs.filter(j => !isOtherJob(j)) : allJobs;
   const waits = selfView ? allWaits.filter(w => !isOtherJob(w)) : allWaits;
   const blocked = selfView ? allBlocked.filter(w => !isOtherJob(w)) : allBlocked;
@@ -1401,7 +1445,7 @@ function homeKpiData() {
     }
   }
   const last = !prepAll && fin && fin.t1 > now ? fin : null;
-  const mk = (D.projects || []).flatMap(p => (p.markers || []).map(m => ({...m, p}))).filter(m => m.ts > now).sort((a, b) => a.ts - b.ts)[0];
+  const mk = ownProjects().flatMap(p => (p.markers || []).map(m => ({...m, p}))).filter(m => m.ts > now).sort((a, b) => a.ts - b.ts)[0];
   const seenProj = new Set();
   const projWorkRows = [];
   for (const p of D.projects || []) {
@@ -2710,7 +2754,7 @@ const occPlanVersion = (meta, fallbackGen = D?.generated ?? null, body = null) =
   if (meta && typeof meta === "object" && meta.plan_t != null) return String(meta.plan_t);
   return fallbackGen != null ? String(fallbackGen) : null;
 };
-const currentOccOwner = () => (LIVE && ME ? `${ME.admin ? "a" : "u"}:${ME.name || ""}` : "");
+const currentOccOwner = () => (LIVE && ME ? `${ME.admin ? "a" : "u"}:${ME.name || ""}${isFullView() ? ":all" : ""}` : "");
 function tlStoreSyncOwner() {
   const who = currentOccOwner();
   if (TIMELINE_STORE.metaOwner === who) return who;
@@ -3150,9 +3194,9 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
   const reqDays = Math.max(1, Math.min(7, Math.ceil(days || 7)));
   const gen = D.generated;
   if (!LIVE) return Promise.resolve(false);
-  const who = tlStoreSyncOwner(), st = TIMELINE_STORE;
+  const who = tlStoreSyncOwner(), st = TIMELINE_STORE, sc = viewScope();
   if (!force && st.inFlight.fullProm && st.inFlight.fullDays >= reqDays && st.inFlight.fullReqGen === gen) return st.inFlight.fullProm;
-  const key = "occ:" + reqDays;
+  const key = `occ:${sc}:${reqDays}`;
   if (!st.fullOcc || st.history.days !== reqDays || st.metaOwner !== who) etagClear(key);
   const seq = ++st.inFlight.fullReq;
   const hadHint = !st.fullOcc || !!st.error.full;
@@ -3160,7 +3204,7 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
   st.inFlight.fullReqGen = gen;
   const p = (async () => {
     try {
-      const res = await etagFetch(`api/overview/occ.json?days=${reqDays}`, key, {retry: true});
+      const res = await etagFetch(withScope(`api/overview/occ.json?days=${reqDays}`, sc), key, {retry: true});
       if (seq !== TIMELINE_STORE.inFlight.fullReq) return false;
       const cur = TIMELINE_STORE;
       if (res.notModified) {
@@ -3249,8 +3293,8 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
   const mkQs = (fh, uh) => Number.isFinite(uh)
     ? `plan_only=1&plan_from_h=${fh}&plan_until_h=${uh}`
     : `plan_only=1&plan_from_h=${fh}`;
-  const qs = mkQs(fromH, reqH);
-  const key = `occ-plan:${fromH}:${Number.isFinite(reqH) ? reqH : "all"}`;
+  const qs = mkQs(fromH, reqH), sc = viewScope();
+  const key = `occ-plan:${sc}:${fromH}:${Number.isFinite(reqH) ? reqH : "all"}`;
   if (!sameGen || fromH >= st.forecast.untilH) etagClear(key);
   const seq = ++st.inFlight.planReq;
   const expectedGen = sameGen ? (st.forecast.dataGen ?? base.gen) : base.gen;
@@ -3273,7 +3317,7 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
   };
   const p = (async () => {
     try {
-      const res = await etagFetch(`api/overview/occ.json?${qs}`, key, {retry: true});
+      const res = await etagFetch(withScope(`api/overview/occ.json?${qs}`, sc), key, {retry: true});
       if (seq !== TIMELINE_STORE.inFlight.planReq) return false;
       const cur = TIMELINE_STORE;
       if (res.notModified) {
@@ -4413,10 +4457,10 @@ async function _fetchPoolQueueFromZero(pid, targetCount, seq, st, fallbackTotal,
     let batchGen = null;
     let genDrift = false;
     while (collected.length < targetCount) {
-      const lim = Math.min(500, targetCount - collected.length);
-      const key = `pq:${pid}:0:${curOff}:${lim}`;
+      const lim = Math.min(500, targetCount - collected.length), sc = viewScope();
+      const key = `pq:${sc}:${pid}:0:${curOff}:${lim}`;
       etagClear(key);
-      const res = await etagFetch(`api/pool/${encodeURIComponent(pid)}/queue.json?offset=${curOff}&limit=${lim}`, key, {retry: true});
+      const res = await etagFetch(withScope(`api/pool/${encodeURIComponent(pid)}/queue.json?offset=${curOff}&limit=${lim}`, sc), key, {retry: true});
       if (seq !== st.req) return null;
       const body = res.body || {};
       _mergePoolQueueMeta(body);
@@ -4474,9 +4518,9 @@ function loadPoolQueueMore(pid, {foldKey = "", sync = false} = {}) {
       const canAppend = !sync && (st.fullFromZero || st.snapGen === gen);
       if (canAppend) {
         const offset = curShown;
-        const limit = POOL_Q_PAGE;
-        const key = `pq:${pid}:${offset}:${limit}`;
-        const res = await etagFetch(`api/pool/${encodeURIComponent(pid)}/queue.json?offset=${offset}&limit=${limit}`, key, {retry: true});
+        const limit = POOL_Q_PAGE, sc = viewScope();
+        const key = `pq:${sc}:${pid}:${offset}:${limit}`;
+        const res = await etagFetch(withScope(`api/pool/${encodeURIComponent(pid)}/queue.json?offset=${offset}&limit=${limit}`, sc), key, {retry: true});
         if (seq !== st.req) return false;
         if (res.notModified) {
           st.snapGen = gen;
@@ -5138,30 +5182,30 @@ const nearest = (rows, t, k = r => r.t) => rows.reduce((b, r) => !b || Math.abs(
 let HSER = {};
 function ensureHostSeries(id) {
   if (!LIVE || !id) return;
-  const c = HSER[id], gen = D.generated;
+  const sc = viewScope(), hk = sc === "all" ? `${id}:all` : id, c = HSER[hk], gen = D.generated;
   if (c && (c.busy || c.gen === gen || (c.err && c.errGen === gen))) return;
   setTimeout(() => loadHostSeries(id));
 }
 async function loadHostSeries(id) {
-  const gen = D.generated, cur = HSER[id];
+  const sc = viewScope(), hk = sc === "all" ? `${id}:all` : id, gen = D.generated, cur = HSER[hk];
   if (!LIVE || !id || (cur && (cur.busy || cur.gen === gen || (cur.err && cur.errGen === gen)))) return;
-  const key = "hser:" + id;
+  const key = "hser:" + hk;
   if (!cur?.rows) etagClear(key);
   const prevRows = cur?.rows || null, hadErr = !!cur?.err;
-  HSER[id] = {rows: prevRows, gen: cur?.gen ?? null, busy: true, err: null, errGen: null};
+  HSER[hk] = {rows: prevRows, gen: cur?.gen ?? null, busy: true, err: null, errGen: null};
   let changed = false;
   try {
-    const res = await etagFetch(`api/host/${encodeURIComponent(id)}/series.json`, key, {retry: true});
+    const res = await etagFetch(withScope(`api/host/${encodeURIComponent(id)}/series.json`, sc), key, {retry: true});
     if (res.notModified) {
-      HSER[id] = {rows: prevRows || [], gen, busy: false, err: null, errGen: null};
+      HSER[hk] = {rows: prevRows || [], gen, busy: false, err: null, errGen: null};
       changed = prevRows == null || hadErr;
     } else {
       const rows = Array.isArray(res.body?.series) ? res.body.series : [];
-      HSER[id] = {rows, gen, busy: false, err: null, errGen: null};
+      HSER[hk] = {rows, gen, busy: false, err: null, errGen: null};
       changed = true;
     }
   } catch (e) {
-    HSER[id] = {rows: prevRows, gen: cur?.gen ?? null, busy: false, err: e.message || String(e), errGen: gen};
+    HSER[hk] = {rows: prevRows, gen: cur?.gen ?? null, busy: false, err: e.message || String(e), errGen: gen};
     changed = prevRows == null;
   }
   const cr = route();
@@ -5172,7 +5216,7 @@ function resCard(h) {
   const st = h.status, info = st.info, now = D.generated, t0 = now - RANGE * 3600;
   const lazySer = !Array.isArray(h.series) && !!h.series_omitted && LIVE;
   if (lazySer) ensureHostSeries(h.id);
-  const hser = HSER[h.id], serRows = Array.isArray(h.series) ? h.series : (hser?.rows || []);
+  const hser = HSER[viewScope() === "all" ? `${h.id}:all` : h.id], serRows = Array.isArray(h.series) ? h.series : (hser?.rows || []);
   const serLoading = lazySer && hser?.rows == null && !hser?.err, serErr = lazySer && hser?.rows == null && !!hser?.err;
   const rows = serRows.filter(r => r.t >= t0), grp = "h:" + h.id, gs = info.gpus || [];
   SPKG[grp] = {t0, t1: now, at: tv => { const r = nearest(rows, tv); return r ? `${ts(r.t)}\n${t("member.home_res_sp_mem", {mem: g1(r.mem), lim: g1(r.lim), anon: r.anon != null ? t("member.home_res_sp_anon", {anon: g1(r.anon)}) : ""})}`

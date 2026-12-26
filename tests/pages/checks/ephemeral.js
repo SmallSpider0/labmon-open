@@ -2685,7 +2685,7 @@ module.exports = function register(ctx) {
     clean(hSoloEdit, "#1207 单人池编辑抽屉");
     ok(!hSoloEdit.includes('data-colab-weights="1"'), "单人池编辑抽屉必须隐藏成员调度权重区块");
 
-    // 4. 非池主管理员（同为共享池成员，role=admin + scopes 含 admin）仅可代改权重，只提交 member_weights
+    // 4. 非池主管理员（#1750 PR-1/PR-2：池管理仅归池主，非池主管理员不得外露「成员」写入口或代改权重）
     calls.length = 0;
     const admMemberSnap = JSON.parse(JSON.stringify(snap));
     admMemberSnap.colab_pools = [{...snap.colab_pools[0], is_owner: false}];
@@ -2694,40 +2694,22 @@ module.exports = function register(ctx) {
     CA.RR = RR;
     const hAdmCard = page(CA, "#/colab");
     const admActs = (hAdmCard.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/) || [])[1] || "";
-    has(admActs, 'data-drw="#/colab/edit/colab%3Aboss/members"', "非池主管理员顶栏应外露独立「成员」按钮");
-    has(admActs, ">成员</button>", "非池主管理员顶栏应显示「成员」");
+    ok(!admActs.includes('data-drw="#/colab/edit/colab%3Aboss/members"'), "非池主管理员顶栏不得外露「成员」管理按钮");
     has(hAdmCard, 'data-popmenu="colab-pool-more"', "非池主管理员池头应保留「更多 ▾」");
     run(CA, 'popToggle("menu:colab-pool-more", "colab:boss", {route: location.hash}); render(false);');
     const hAdmMore = el(CA, "view").innerHTML;
-    ok(!hAdmMore.includes(">编辑权重<") && !hAdmMore.includes("调整本池成员调度权重"), "「成员」已外露为唯一入口，更多菜单不得再重复「编辑权重」");
+    ok(!hAdmMore.includes(">编辑权重<") && !hAdmMore.includes("调整本池成员调度权重"), "更多菜单不得出现「编辑权重」");
     has(hAdmMore, ">池详情<", "非池主管理员「更多 ▾」应保留只读「池详情」");
     run(CA, 'popClose(); render(false);');
-    // 旧书签误入综合 settings 分支：绝不双处重复渲染成员区或权重编辑区，提供跳往独立成员抽屉的入口
     run(CA, 'nav("#/colab/edit/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 15));
     const hAdmSettings = el(CA, "drwp").innerHTML;
-    clean(hAdmSettings, "#1207 非池主管理员综合详情抽屉无重复权重区");
+    clean(hAdmSettings, "#1207 非池主管理员综合详情抽屉无成员/权重编辑区");
     ok(!hAdmSettings.includes('data-colab-mem-sec="1"') && !hAdmSettings.includes('data-colab-weights="1"') && !hAdmSettings.includes("保存成员权重"),
-      "综合 settings 抽屉不得与独立成员抽屉双处重复渲染成员/权重编辑区");
-    has(hAdmSettings, 'data-drw="#/colab/edit/colab%3Aboss/members"', "误入 settings 分支应提供前往独立成员抽屉的入口");
-    // 唯一编辑入口：独立成员抽屉 #/colab/edit/<pid>/members
-    run(CA, 'nav("#/colab/edit/colab%3Aboss/members")');
-    await new Promise(r => setTimeout(r, 15));
-    const hAdmEdit = el(CA, "drwp").innerHTML;
-    clean(hAdmEdit, "#1207 非池主管理员独立成员与权重抽屉");
-    has(hAdmEdit, 'data-colab-mem-sec="1"');
-    has(hAdmEdit, 'data-colab-weights="1"');
-    has(hAdmEdit, "保存成员权重", "独立成员抽屉底栏应显示「保存成员权重」");
-    has(hAdmEdit, "管理员可调");
-    ok(!hAdmEdit.includes("<b>月度订阅与到期提醒</b>") && !hAdmEdit.includes("<b>本机供给端</b>") && !hAdmEdit.includes('data-ced="tok-issue"'),
-      "非池主管理员不得看到池主订阅与供给端配置");
-    run(CA, 'CED.form.weights.bob = "2.5";');
-    await run(CA, 'colabEditAct("save")');
-    const admCfgCalls = calls.filter(([u]) => u === "api/colab/pools/colab:boss/config");
-    ok(admCfgCalls.length === 1 && Object.keys(admCfgCalls[0][1]).length === 1 && admCfgCalls[0][1].member_weights?.bob === 2.5,
-      "非池主管理员保存必须仅提交 member_weights：" + JSON.stringify(admCfgCalls));
-    ok(!calls.some(([u]) => u.endsWith("/grab/settings") || u.includes("/members/") || u === "api/ephemeral/colab"),
-      "非池主管理员不得触发抢卡/成员/订阅写接口");
+      "非池主管理员综合 settings 抽屉不得渲染成员或权重编辑区");
+    ok(!run(CA, 'colabCanManageWeights(D.colab_pools.find(x => x.pool_id === "colab:boss"))'), "非池主管理员不得拥有权重修改权限");
+    ok(!calls.some(([u]) => u.endsWith("/config") || u.endsWith("/grab/settings") || u.includes("/members/") || u === "api/ephemeral/colab"),
+      "非池主管理员不得触发配置/权重/抢卡/成员/订阅写接口");
 
     // 5. 普通成员视图：他人排队行严格脱敏（无项目链接、无操作按钮、不落入队列受阻）+ 其余枚举态（direct / fifo / blocked / 未知时长 / XSS 转义）
     const memSnap = JSON.parse(JSON.stringify(snap));
@@ -3031,9 +3013,8 @@ module.exports = function register(ctx) {
       "非池主管理员抽屉严禁渲染并发编辑控件");
     run(CA, 'CED.form.max_concurrent = "8"; CED.form.weights.bob = "1.5";');
     await run(CA, 'colabEditAct("save")');
-    const admCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
-    ok(admCall && admCall[1]?.member_weights?.bob === 1.5 && admCall[1]?.concurrency_mode === undefined && admCall[1]?.max_concurrent === undefined,
-      "非池主管理员保存权重绝不得提交 concurrency_mode 或 max_concurrent：" + JSON.stringify(admCall));
+    ok(!calls.some(([u]) => u === "api/colab/pools/colab:boss/config"),
+      "非池主管理员不得向池主 config 提交任何修改：" + JSON.stringify(calls));
   });
 
   ta("overview", "#1214 Colab 供给健康四层鲁棒：6 级显示优先级、离线自动冻结无解冻按钮、结果抢救倒计时、result_held、guard_version 与普通成员隐私边界", async () => {
@@ -3436,8 +3417,7 @@ module.exports = function register(ctx) {
     await new Promise(r => setTimeout(r, 25));
     const hRO = el(CRO, "drwp").innerHTML;
     clean(hRO, "#1216 管理员只读成员视角");
-    has(hRO, "carol@example.test", "管理员只读视角应可见成员邮箱");
-    has(hRO, "仅池主可操作", "应提示邀请/撤回/移出/重试仅池主可操作");
+    ok(!hRO.includes("carol@example.test"), "非池主管理员不得查看成员邮箱（#1750 PR-1/PR-2）");
     ok(!hRO.includes('data-ced="send-invites"') && !hRO.includes('data-ced="withdraw-invite"') && !hRO.includes('data-ced="remove-member"') && !hRO.includes('data-ced="retry-share"'),
        "管理员只读视角不得渲染邀请/撤回/移除/重试写按钮");
 
@@ -5697,10 +5677,9 @@ module.exports = function register(ctx) {
       `普通成员不得显示「成员/邀请成员」按钮：${peerActs}`);
     run(C, 'ME = {name: "peer_adm", account: "peer_adm", role: "admin", admin: true, write: true, scopes: ["read", "project", "admin"]}; render(false);');
     const peerAdmActs = (el(C, "view").innerHTML.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/) || [])[1] || "";
-    has(peerAdmActs, `${usersIco}成员</button>`, "非池主管理员在共享池应外露「成员」");
-    has(peerAdmActs, `${zapIco}抢卡策略</button>`, "非池主管理员在共享池应外露「抢卡策略」");
-    ok(peerAdmActs.indexOf(">成员<") >= 0 && peerAdmActs.indexOf(">抢卡策略<") > peerAdmActs.indexOf(">成员<") && peerAdmActs.indexOf("更多") > peerAdmActs.indexOf(">抢卡策略<"),
-      `非池主管理员顶栏须按 [成员] [抢卡策略] [更多 ▾] 排布：${peerAdmActs}`);
+    ok(!peerAdmActs.includes(">成员<"), `非池主管理员不得外露「成员」管理按钮（#1750 PR-1/PR-2）：${peerAdmActs}`);
+    has(peerAdmActs, `${zapIco}抢卡策略</button>`, "非池主管理员在共享池应保留只读「抢卡策略」");
+    has(peerAdmActs, 'data-popmenu="colab-pool-more"', "非池主管理员在共享池应保留「更多 ▾」");
     run(C, 'ME = {name: "solo", account: "solo", admin: false, write: true};');
 
     // 5. #1426 独立「成员与邀请」抽屉（#/colab/edit/<pid>/members）与池主「设置」抽屉（#/colab/edit/<pid>）彻底分离

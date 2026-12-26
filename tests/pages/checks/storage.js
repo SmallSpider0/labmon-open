@@ -468,12 +468,12 @@ module.exports = function registerStorageChecks(ctx) {
     has(orbitRow, "已批准 · 待发");
     ok(!orbitRow.includes('data-ced="pub-approve"'), "乐观批准后应隐藏批准按钮");
 
-    // 管理员（非池主）仅可切策略，不展示批准/拒绝按钮
+    // 管理员（非池主，#1750 PR-1/PR-2）：无池管理权，不得切换公共策略、批准/拒绝或看到 publish 命令
     const admMe = {name: "admin1", role: "admin", admin: true, ops: true, write: true, account: true, own: [], hosts: [], scopes: ["read", "project", "admin"], entry: "lan"};
     const admCtx = mkCtx(ovSrc, SC, {hash: "#/colab", filename: "overview.js", me: admMe, fetch: fetchStub});
     run(admCtx, 'poll = () => {}; D.colab_pools.find(x => x.pool_id === "colab:boss").is_owner = false;');
     const admHtml = drw(admCtx, "#/colab/edit/colab%3Aboss");
-    has(admHtml, 'data-ced="public-policy"');
+    ok(!admHtml.includes('data-ced="public-policy"'), "管理员非池主不得看到公共策略写控件");
     ok(!admHtml.includes('data-ced="pub-approve"') && !admHtml.includes('data-ced="pub-reject"'), "管理员非池主不得看到批准/拒绝按钮");
     ok(!admHtml.includes("labmon colab drive publish"), "非池主不得看到本机 publish 命令提示");
 

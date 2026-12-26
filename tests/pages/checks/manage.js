@@ -952,22 +952,23 @@ module.exports = function register(ctx) {
     run(C, 'SCH_EXP.add("9c4d2a7e1f08")');
     const poolHtml = page(C, "#/pool"); clean(poolHtml, "管理员调度表他人项目链接");
     has(poolHtml, 'class="sch-proj-nm ell" href="#/p/proj-member"', "管理员调度表他人可见项目应渲染可点击链接");
-    // 打开他人项目页：iframe 正常载入，顶栏显示 proj_meta 标题 + 配色点 + 他人项目徽章 + 面包屑含算力池 + 隐藏管理按钮 + 保留立即采集
+    // 打开他人项目页（#1750 PR-2）：iframe 正常载入，顶栏显示 proj_meta 标题 + 配色点 + 只读排障徽章 + 面包屑含算力池 + 隐藏立即采集 + 保留管理员「管理」抽屉（用于更改归属）
     page(C, "#/p/proj-member");
     const topHtml = el(C, "top").innerHTML; clean(topHtml, "管理员打开他人项目顶栏");
     has(topHtml, ">Gamma 成员实验</h1>", "他人项目顶栏应优先展示 proj_meta 标题而非裸 ID");
-    has(topHtml, "PERSON3 · 他人项目", "他人项目顶栏应展示清晰轻徽章");
+    has(topHtml, "PERSON3 · 他人项目 · 只读排障", "他人项目顶栏应展示清晰只读排障徽章");
     has(topHtml, 'href="#/pool"', "他人项目顶栏面包屑应含算力池返回");
     has(topHtml, 'class="pcol-dot"', "他人项目顶栏应展示项目配色点");
-    has(topHtml, "data-now", "管理员打开他人项目保留立即采集按钮");
-    ok(!topHtml.includes('data-drw="#/p/proj-member/manage"'), "他人项目顶栏应隐藏「管理」按钮");
+    ok(!topHtml.includes("data-now"), "管理员打开他人项目不得显示立即采集写按钮");
+    has(topHtml, 'data-drw="#/p/proj-member/manage"', "管理员在他人项目顶栏应保留「管理」抽屉入口（仅生命周期操作）");
     ok(C.document.title === "Gamma 成员实验 · labmon", "document.title 应与标题一致：" + C.document.title);
     ok(run(C, 'FRAME === "proj-member" && document.getElementById("frames").children.some(f => f.dataset.p === "proj-member" && f.src === "p/proj-member/")'), "他人项目应正常挂载 iframe");
-    // 手动直达 #/p/proj-member/manage：清晰只读兜底，不再误报「看板服务里没有这个项目」
-    const dHtml = drw(C, "#/p/proj-member/manage"); clean(dHtml, "他人项目只读管理兜底抽屉");
-    has(dHtml, "Gamma 成员实验"); has(dHtml, "他人项目（只读查看）"); has(dHtml, "PERSON3");
-    has(dHtml, "96.8 卡·时 / 420 核·时"); has(dHtml, 'href="#/pool"'); has(dHtml, 'href="#/people"');
+    // 直达 #/p/proj-member/manage：只读排障生命周期管理抽屉，不显示常规写操作
+    const dHtml = drw(C, "#/p/proj-member/manage"); clean(dHtml, "他人项目只读管理抽屉");
+    has(dHtml, "Gamma 成员实验"); has(dHtml, "只读排障 · 生命周期管理"); has(dHtml, "PERSON3");
+    has(dHtml, "96.8 卡·时 / 420 核·时");
     ok(!dHtml.includes("看板服务里没有这个项目"), "直达他人项目 /manage 不得误报看板服务里没有这个项目");
+    ok(!dHtml.includes('data-pj="a"'), "他人项目 /manage 不得显示归档按钮");
     ok(run(C, 'dBackLabel("#/p/proj-member/manage")') === "Gamma 成员实验", "抽屉返回标签应优先取 proj_meta 标题");
     // 记录页跳转与项目列复用 visibleProject
     ok(run(C, 'recDest({kind: "sched", msg: "x", project: "proj-member"})') === "#/p/proj-member", "记录页他人可见项目行应可跳项目页");
