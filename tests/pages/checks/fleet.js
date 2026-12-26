@@ -4231,12 +4231,13 @@ function registerGuiSimplificationA(ctx) {
     has(tips(admHtml), "外部进程：jupyter_ext", "实时模式管理员应修复 showFull 正确展示外部进程提示");
     const aliceColor = run(A, 'poolMemColor("Alice")');
     has(admHtml, `style="--sc:${aliceColor}"`, "管理员机架卡槽应与顶部归属条统一使用 poolMemColor 按人着色");
-    has(admHtml, 'aria-expanded="false" aria-label="展开 1 个项目">1 项<span', "管理员调度卡默认折叠各人子项目");
-    has(admHtml, ">优先</span>", "人头行应提醒名下有优先项目");
-    has(admHtml, ">暂停</span>", "人头行应提醒名下有暂停项目");
-    ok(!admHtml.includes('data-sch="wu" data-p="proj-a"'), "未展开人头行时不展示子项目权重胶囊");
+    const admSched = run(A, "schedCard()");
+    has(admSched, 'aria-expanded="false" aria-label="展开 1 个项目">1 项<span', "管理员调度卡默认折叠各人子项目");
+    has(admSched, ">优先</span>", "人头行应提醒名下有优先项目");
+    has(admSched, ">暂停</span>", "人头行应提醒名下有暂停项目");
+    ok(!admSched.includes('data-sch="wu" data-p="proj-a"'), "未展开人头行时不展示子项目权重胶囊");
     run(A, 'schedGrpToggle("k-a")');
-    const admExp = el(A, "view").innerHTML;
+    const admExp = run(A, "schedCard()");
     has(admExp, 'data-sch="wu" data-p="proj-a"', "展开 Alice 后展示其子项目与权重控制");
     has(admExp, 'class="sch-child"');
     run(A, 'SCH_EXP.clear()');
@@ -4550,7 +4551,7 @@ function registerGuiSimplificationA(ctx) {
     const C1 = accCtx(S1, ADMIN_ME);
     const h1a = page(C1, "#/pool");
     has(h1a, `style="--sc:${run(C1, 'poolMemColor("Alice")')}"`, "无 proj_meta 时 owner 经 poolAccountLabel 映射为 Alice 保持顶部与机架同色");
-    has(tips(h1a), "Alice 名下竞争期用量合计", "schedCard 汇总条 tooltip 直接使用人员展示名 Alice");
+    has(tips(run(C1, "schedCard()")), "Alice 名下竞争期用量合计", "schedCard 汇总条 tooltip 直接使用人员展示名 Alice");
     // 重名防串人：账号 amy->Bob、账号 bob->Carol 时，已是人员展示名的 Bob 绝不二次映射到 Carol
     const SCol = structuredClone(S);
     SCol.accounts = [{name: "amy", person: "Bob"}, {name: "bob", person: "Carol"}];
@@ -4566,17 +4567,17 @@ function registerGuiSimplificationA(ctx) {
     const hCol = page(CCol, "#/pool");
     has(hCol, "成员：Bob、Carol", "池卡副标题登录账号经 poolAccountLabel 映射为人员展示名");
     ok(run(CCol, 'poolPersonOfProject("proj-a", D.pool.pools[0])') === "Bob", "proj_meta.person=Bob 绝不得被账号 bob->Carol 二次串人");
-    has(tips(hCol), "Bob 名下竞争期用量合计", "schedCard 的 who() 绝不得把人员名 Bob 二次串成 Carol");
+    has(tips(run(CCol, "schedCard()")), "Bob 名下竞争期用量合计", "schedCard 的 who() 绝不得把人员名 Bob 二次串成 Carol");
     run(C1, 'schedGrpToggle("k-b")');
-    has(el(C1, "view").innerHTML, "语言评测", "他人项目不在 D.projects 时应显示 proj_meta 中文标题而非裸 ID");
+    has(run(C1, "schedCard()"), "语言评测", "他人项目不在 D.projects 时应显示 proj_meta 中文标题而非裸 ID");
     run(C1, 'SCH_EXP.clear(); schedGrpToggle("k-a")');
-    run(C1, 'D.sched.projects = [D.sched.projects[0]]; D.sched.people_n = 1; D.sched.cpeople_n = 1; render(false);');
-    const afterDrop = el(C1, "view").innerHTML;
+    run(C1, 'D.sched.projects = [D.sched.projects[0]]; D.sched.people_n = 1; D.sched.cpeople_n = 1;');
+    const afterDrop = run(C1, "schedCard()");
     has(afterDrop, 'class="sch-pp open"', "活跃人从 2 降到 1 后管理员仍按人分组且保持 k-a 展开态");
     has(afterDrop, "视觉训练", "他人项目展开后应显示中文标题");
     ok(!afterDrop.includes('data-sch="wu" data-p="proj-a"'), "他人项目（owner=alice）管理员不得渲染调权按钮");
-    run(C1, 'SCH_EXP.clear(); render(false);');
-    has(el(C1, "view").innerHTML, 'aria-expanded="false" aria-label="展开 1 个项目">1 项<span', "仅 1 位成员时管理员调度卡收起后默认折叠子项目");
+    run(C1, 'SCH_EXP.clear();');
+    has(run(C1, "schedCard()"), 'aria-expanded="false" aria-label="展开 1 个项目">1 项<span', "仅 1 位成员时管理员调度卡收起后默认折叠子项目");
 
     // 6. 老快照降级 + active 严格判定欠用（纯 CPU/离线 stale/老快照缺 active 不误标欠用；0 卡在线 GPU 排队 active=true 正常标欠用）
     const SStale = structuredClone(S);
@@ -5543,7 +5544,7 @@ function registerGuiSimplificationA(ctx) {
 }
 
 function registerRecoverPolicy(ctx) {
-  const {ok, ta, clean, has, ovSrc, mkCtx, J, run, ADMIN_ME, OWNER_ME, el, drw, page, accCtx} = ctx;
+  const {ok, ta, clean, has, tips, ovSrc, mkCtx, OV, J, run, ADMIN_ME, OWNER_ME, el, drw, page, accCtx} = ctx;
 
   ta("overview", "#1509 平台故障自动拉起 13 态进度、保底回迁跳转与独立策略抽屉（中英双语、无 select）", async () => {
     const SR = JSON.parse(JSON.stringify(J("overview_recover.json")));
@@ -5971,5 +5972,174 @@ function registerRecoverPolicy(ctx) {
     const enTip = run(E, `recoverProgressText(${JSON.stringify(leaseProg["srv-d"])})`);
     const enMore = run(E, '[t("admin.rec_unfreeze_busy"), t("admin.rec_unfreeze_tip"), t("admin.rec_unfrozen_msg")].join(" ")');
     ok(!/[\u4e00-\u9fff]/.test(enBar.replace(/<[^>]+>/g, " ") + " " + enMeta.label + " " + enMeta.desc + " " + enTip + " " + enMore), "英文切主暂停进度条与提示文案不得含汉字");
+  });
+
+  ta("overview", "#1814 算力池管理员单池独立公平份额表、就地调权、项目展开与权限隔离", async () => {
+    const mkSnap = () => {
+      const S = structuredClone(OV);
+      S.lan = {ok: true};
+      S.server = {role: "primary"};
+      S.projects = [
+        {...OV.projects[0], id: "proj-own", title: "本人池项目", owner: "boss"},
+        {...OV.projects[0], id: "proj-ext", title: "成员池项目", owner: "alice"},
+      ];
+      S.proj_meta = {
+        "proj-ext": {title: "成员池项目", person: "Alice"},
+        "proj-ghost": {title: "无调度行项目", person: "Alice"},
+      };
+      S.accounts = [
+        {name: "boss", person: "Boss", role: "admin"},
+        {name: "alice", person: "Alice", role: "user"},
+        {name: "carol", person: "Carol", role: "user"},
+        {name: "outsider", person: "Outsider", role: "user"},
+      ];
+      S.sched = {
+        hl_h: 24,
+        contended: true,
+        cuse_sum: 20,
+        people_n: 3,
+        people_w: 4,
+        cpeople_n: 3,
+        cpeople_w: 4,
+        projects: [
+          {id: "proj-own", pk: "k-boss", person: "Boss", w: 1, pw: 9, use: 99, puse: 99, cards: 9, queued: 9, waiting: 0, wait_avg: 88, wait_n: 5, focus: null, paused: {until: null, hosts: null, by: "boss"}, totals: {gpu_h: 999, cpu_h: 888}},
+          {id: "proj-ext", pk: "k-alice", person: "Alice", w: 2, pw: 7, use: 50, puse: 50, cards: 5, queued: 5, waiting: 0, wait_avg: 55, wait_n: 4, focus: {until: null, hosts: null}, paused: null, totals: {gpu_h: 777, cpu_h: 666}},
+          {id: "proj-out", pk: "k-out", person: "Outsider", w: 1, pw: 1, use: 10, puse: 10, cards: 1, queued: 1, waiting: 0, wait_avg: 12, wait_n: 2, focus: null, paused: null},
+        ],
+      };
+      const mkPool = (id, label, hosts, users, memberWeights, stats, shares, extra = {}) => ({
+        id, host_id: "pool:" + id, label, exclusive: true, online: 1, total: 1, gpus: 4, free_gpus: 1, sched_free_gpus: 1,
+        running: 2, queued: 1, hl_h: 24, contended: true, crank_n: stats.length,
+        members: users, member_weights: memberWeights, hosts, shares, user_stats: stats,
+        queue: {lists: 0, claims: {}, backlog: 0, items: []}, ...extra,
+      });
+      S.pool = {pools: [
+        mkPool("pool-a", "池 A",
+          [{id: "ha", label: "HA", online: true, gpus: 4, free_gpus: 1, running: 2, queued: 1}],
+          ["alice"],
+          {alice: 2},
+          [
+            {user: "boss", name: "Boss", pk: "k-boss", weight: 1, gpus: 1, running: 1, queued: 0, deserved: 1.3, active: true, puse: 4, cuse_sum: 10, used_pct: 40, deserved_pct: 33.33, crank: 2, gpu_h: 12, cpu_h: 24, avg_wait_s: 300, projects: {"proj-own": {running: 1, queued: 0}}},
+            {user: "alice", name: "Alice", pk: "k-alice", weight: 2, gpus: 2, running: 1, queued: 1, deserved: 2.7, active: true, puse: 6, cuse_sum: 10, used_pct: 60, deserved_pct: 66.67, crank: 1, gpu_h: 30, cpu_h: 60, avg_wait_s: 120, projects: {"proj-ext": {running: 1, queued: 1}, "proj-ghost": {running: 0, queued: 0}}},
+          ],
+          [{user: "boss", name: "Boss", weight: 1, pct: 33.3, admin: true}, {user: "alice", name: "Alice", weight: 2, pct: 66.7}],
+        ),
+        mkPool("pool-b", "池 B",
+          [{id: "hb", label: "HB", online: true, gpus: 4, free_gpus: 2, running: 1, queued: 0}],
+          ["carol"],
+          {carol: 1.5},
+          [
+            {user: "boss", name: "Boss", pk: "k-boss", weight: 1, gpus: 0, running: 0, queued: 0, deserved: 1.6, active: false, puse: 1, cuse_sum: 10, used_pct: 10, deserved_pct: 40, crank: 1, gpu_h: 2, cpu_h: 4, avg_wait_s: null, projects: {}},
+            {user: "carol", name: "Carol", pk: "k-carol", weight: 1.5, gpus: 2, running: 1, queued: 0, deserved: 2.4, active: true, puse: 9, cuse_sum: 10, used_pct: 90, deserved_pct: 60, crank: 2, gpu_h: 18, cpu_h: 36, avg_wait_s: 60, projects: {}},
+          ],
+          [{user: "boss", name: "Boss", weight: 1, pct: 40, admin: true}, {user: "carol", name: "Carol", weight: 1.5, pct: 60}],
+        ),
+        mkPool("pool-ro", "私有池",
+          [{id: "hr", label: "HR", online: true, gpus: 2, free_gpus: 1, running: 1, queued: 0}],
+          ["carol"], {}, [{user: "carol", name: "Carol", pk: "k-carol", weight: 1, gpus: 1, running: 1, queued: 0, deserved: 2, active: true}],
+          [{user: "carol", name: "Carol", weight: 1, pct: 100}],
+          {readonly: true, owner: "carol"},
+        ),
+      ]};
+      return S;
+    };
+
+    const admMe = {...ADMIN_ME, name: "boss", fleet_person: "Boss", account: true, write: true, ops: true, entry: "lan", scopes: ["admin"]};
+    const A = accCtx(mkSnap(), admMe, "#/pool/public/pool-a");
+    const tblOf = h => (h.split('<table class="schtbl">')[1] || "").split("</table>")[0];
+
+    // 1. 切换池 A / 池 B：严格隔离成员、权重与份额，绝不混入无权外池成员或全站 D.sched 行
+    const htmlA = page(A, "#/pool/public/pool-a");
+    const schA = tblOf(htmlA);
+    has(schA, "Boss"); has(schA, "Alice");
+    ok(!schA.includes("Carol") && !schA.includes("Outsider") && !schA.includes("proj-out"), "池 A 表不得混入池 B 成员 Carol 或全站外池成员 Outsider");
+    has(schA, 'data-pmw="pwu" data-v="alice" data-pid="pool-a"');
+    const htmlB = page(A, "#/pool/public/pool-b");
+    const schB = tblOf(htmlB);
+    has(schB, "Boss"); has(schB, "Carol");
+    ok(!schB.includes("Alice") && !schB.includes("Outsider"), "池 B 表不得混入池 A 成员 Alice 或外池成员");
+    has(schB, 'data-pmw="pwu" data-v="carol" data-pid="pool-b"');
+
+    // 2. 展开成员旗下本池关联项目：展示链接、focus/paused 徽章、schedW、仅本池运行/排队数，且不泄露全站 pw/puse/wait_avg/totals
+    page(A, "#/pool/public/pool-a");
+    run(A, 'schedGrpToggle("pool-a:boss"); schedGrpToggle("pool-a:alice");');
+    const expA = tblOf(el(A, "view").innerHTML);
+    has(expA, 'href="#/p/proj-own"'); has(expA, "本人池项目");
+    has(expA, "暂停中");
+    has(expA, 'data-sch="wu" data-p="proj-own"');
+    has(expA, 'data-sch="ur" data-p="proj-own"');
+    has(expA, 'href="#/p/proj-ext"'); has(expA, "成员池项目");
+    has(expA, "优先");
+    has(expA, "运行 1 · 排队 1");
+    ok(!expA.includes("999") && !expA.includes("888") && !expA.includes("777") && !expA.includes("88 分钟") && !expA.includes("99.0") && !expA.includes("50.0"),
+      "展开子行严禁混入全站 D.sched 的 totals / wait_avg / puse");
+    ok(!expA.includes('data-sch="f" data-p="proj-ghost"') && !expA.includes('data-sch="wu" data-p="proj-ghost"'),
+      "未匹配 D.sched.projects 的子行不得渲染操作按钮");
+    // 在单池展开子行里复用现有 schedAct 触发 /sched/focus（或 /sched/resume）
+    run(A, `CALLS = []; fetch = (u, o) => { CALLS.push([u, o?.body ? JSON.parse(o.body) : null]); return Promise.resolve({ok: true, status: 200, json: async () => ({msg: "已恢复 proj-own"})}); };`);
+    run(A, 'schedAct("ur", "proj-own");');
+    await run(A, 'schedAct("urgo", "proj-own")');
+    ok(run(A, 'JSON.stringify(CALLS[0])') === JSON.stringify(["sched/resume", {project: "proj-own"}]),
+      "展开子行按钮应复用现有 POST sched/resume：" + run(A, "JSON.stringify(CALLS)"));
+
+    // 3. 就地调整当前池成员权重：校验、Esc、防重入、POST api/pools/weight {id, user, weight}、回执与仅更新当前池
+    const reqs = [];
+    run(A, `CALLS = []; REQS = []; collectNow = () => {};`);
+    A.fetch = (u, o) => {
+      const body = o?.body ? JSON.parse(o.body) : null;
+      run(A, `CALLS.push(${JSON.stringify([u, body])})`);
+      return new Promise(res => reqs.push({u, body, res}));
+    };
+    run(A, 'poolMemWAct("pwe", {pid: "pool-a", v: "alice"})');
+    has(tblOf(el(A, "view").innerHTML), 'data-pmwin="alice"');
+    run(A, 'poolMemWCancel()');
+    ok(run(A, "PMW_EDIT") === null, "Esc 取消应清空 PMW_EDIT");
+    run(A, 'poolMemWAct("pwe", {pid: "pool-a", v: "alice"}); poolMemWCommit("pool-a", "alice", "0")');
+    has(el(A, "view").innerHTML, "0 到 1000");
+    ok(reqs.length === 0, "非法权重不得发请求");
+    run(A, 'poolMemWAct("pwu", {pid: "pool-a", v: "alice"}); poolMemWAct("pwu", {pid: "pool-a", v: "alice"})');
+    ok(reqs.length === 1 && reqs[0].u === "api/pools/weight" && JSON.stringify(reqs[0].body) === JSON.stringify({id: "pool-a", user: "alice", weight: 3}),
+      "步进 + 应防重入并仅发一次 api/pools/weight：{id,user,weight}，实际：" + JSON.stringify(reqs.map(x => [x.u, x.body])));
+    has(tblOf(el(A, "view").innerHTML), 'data-pmw="pwu" data-v="alice" data-pid="pool-a" aria-label="调高权重" disabled');
+    reqs.shift().res({ok: true, status: 200, json: async () => ({id: "pool-a", user: "alice", weight: 3, member_weights: {alice: 3}, changed: true, msg: "算力池「池 A」成员 alice 权重调整为 3"})});
+    await new Promise(r => setImmediate(r));
+    const afterW = run(A, '({aMw: D.pool.pools[0].member_weights, aAlice: D.pool.pools[0].user_stats[1].weight, aDesPct: D.pool.pools[0].user_stats[1].deserved_pct, bMw: D.pool.pools[1].member_weights})');
+    ok(afterW.aMw.alice === 3 && afterW.aAlice === 3 && afterW.aDesPct === 75 && afterW.bMw.carol === 1.5,
+      "调权成功后应仅同步 pool-a 权重与份额占比、绝不污染 pool-b：" + JSON.stringify(afterW));
+    has(el(A, "view").innerHTML, "算力池「池 A」成员 alice 权重调整为 3");
+
+    // 4. 新建算力池默认权重为空 {}，绝不串入上一池
+    run(A, 'poolDrawer("pool-a")');
+    ok(run(A, "PM.form.weights.alice") === 3, "编辑池 A 应载入刚调整后的权重 3");
+    run(A, 'poolDrawer(null)');
+    ok(run(A, 'JSON.stringify(PM.form.weights)') === "{}" && run(A, "PM.form.weightAdmins.size") === 0,
+      "新建算力池 member_weights 初始必须为空 {}");
+
+    // 5. 权限边界：普通用户、公网管理员、只读私有池、备节点、无内网均不渲染 data-pmw
+    const uSnap = mkSnap();
+    uSnap.pool.pools[0].user_stats = [{self: true, user: "alice", name: "Alice", weight: 2, gpus: 1, running: 1, queued: 0, deserved: 2, active: true, projects: {"proj-ext": {running: 1, queued: 0}}}];
+    const uHtml = page(accCtx(uSnap, {...OWNER_ME, name: "alice", fleet_person: "Alice", admin: false, own: ["proj-ext"], pools: ["pool:pool-a"], pool_member: true}, "#/pool/public/pool-a"), "#/pool/public/pool-a");
+    ok(!uHtml.includes("data-pmw=") && !uHtml.includes("data-sch-grp="), "普通用户不得渲染调权控件或项目展开按钮");
+    const pubHtml = page(accCtx(mkSnap(), {...admMe, entry: "public"}, "#/pool/public/pool-a"), "#/pool/public/pool-a");
+    ok(!pubHtml.includes("data-pmw="), "公网管理员不得渲染单池调权控件");
+    const roHtml = page(accCtx(mkSnap(), admMe, "#/pool/public/pool-ro"), "#/pool/public/pool-ro");
+    ok(!roHtml.includes("data-pmw="), "只读私有池不得渲染单池调权控件");
+    const sbSnap = mkSnap(); sbSnap.server = {role: "standby"};
+    ok(!page(accCtx(sbSnap, admMe, "#/pool/public/pool-a"), "#/pool/public/pool-a").includes("data-pmw="), "备节点不得渲染单池调权控件");
+    const offSnap = mkSnap(); offSnap.lan = {ok: false};
+    ok(!page(accCtx(offSnap, admMe, "#/pool/public/pool-a"), "#/pool/public/pool-a").includes("data-pmw="), "断内网不得渲染单池调权控件");
+
+    // 6. 英文模式：单池表、就地调权控件与展开项目子行零汉字残留
+    const enSnap = mkSnap();
+    enSnap.pool.pools[0].label = "Pool A";
+    enSnap.projects = [{...enSnap.projects[0], title: "Owner Proj"}, {...enSnap.projects[1], title: "Member Proj"}];
+    enSnap.proj_meta = {"proj-ext": {title: "Member Proj", person: "Alice"}, "proj-ghost": {title: "Ghost Proj", person: "Alice"}};
+    const E = mkCtx(ovSrc, enSnap, {hash: "#/pool/public/pool-a", filename: "overview.js", me: {...admMe, lang: "en", resolved_lang: "en"}});
+    page(E, "#/pool/public/pool-a");
+    run(E, 'schedGrpToggle("pool-a:boss"); schedGrpToggle("pool-a:alice");');
+    const enSch = tblOf(el(E, "view").innerHTML);
+    const enTxt = enSch.replace(/<[^>]+>/g, " ");
+    ok(!/[\u4e00-\u9fff]/.test(enTxt) && !/[\u4e00-\u9fff]/.test(tips(enSch)),
+      "英文模式单池调度表及悬停提示不得含汉字：" + enTxt.slice(0, 200));
   });
 }

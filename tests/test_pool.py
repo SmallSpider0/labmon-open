@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import isolated, make_token  # noqa: E402
+from fixtures import isolated, make_token, memory_request  # noqa: E402
 from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from labmon import api as A  # noqa: E402
 from labmon import config as CF  # noqa: E402
@@ -1886,6 +1886,136 @@ class PoolWeightsHttpTest(PoolHttpBase, PoolWeightsBase, MediumTest):
             "id": "a100", "hosts": ["h1"], "members": ["alice"], "member_weights": [1, 2], "create": False,
         })
         self.assertEqual(c_bad, 400)
+
+
+class PoolInlineWeightTest(MediumTest):
+    def setUp(self):
+        self.d = isolated(self, lan="on", primary=True)
+        self.admin = make_token("testadmin")
+        self.member = make_token("testmember", role="user", scopes=("read", "project"))
+        for user in ("testpeer", "testother"):
+            make_token(user, role="user", scopes=("read",))
+        CF.hosts_file().write_text(SHARED_HOSTS.format(pools="""
+[pools.pa]
+hosts = ["h1", "h2"]
+members = ["testmember", "testpeer"]
+[pools.pa.member_weights]
+testpeer = 2
+
+[pools.pb]
+hosts = ["h3"]
+members = ["testmember", "testother"]
+member_weights = { testmember = 4 }
+"""))
+        self.body = {"id": "pa", "user": "testmember", "weight": 2.5}
+        self.path = "/api/pools/weight"
+        self.send = self.enterContext(mock.patch.object(S.O, "_write_host_sched", return_value=(True, "")))
+
+    def test_only_target_pool_sync_and_reset(self):
+        before = CF.pools()["pb"]
+        for value in (2.5, 1, 1000, None):
+            self.send.reset_mock()
+            code, _, raw = memory_request(self.path, self.admin, body={**self.body, "weight": value})
+            self.assertEqual(code, 200, raw)
+            out = json.loads(raw)
+            expected = {"testpeer": 2}
+            if value not in (1, None):
+                expected["testmember"] = value
+            self.assertEqual(out["weight"], value or 1)
+            self.assertEqual(out["member_weights"], expected)
+            self.assertEqual(CF.pools()["pa"]["member_weights"], expected)
+            self.assertEqual(CF.pools()["pb"], before)
+            self.assertCountEqual([c.args[0]["id"] for c in self.send.call_args_list], ["h1", "h2"])
+            for call in self.send.call_args_list:
+                self.assertEqual(call.args[1]["pool"], "pa")
+                self.assertEqual(call.args[1]["person_weight"], {F.share_key(F.account_person(u)): w for u, w in expected.items()})
+        self.send.reset_mock()
+        code, _, raw = memory_request(self.path, self.admin, body={**self.body, "weight": 1})
+        self.assertEqual(code, 200)
+        self.assertFalse(json.loads(raw)["changed"])
+        self.send.assert_not_called()
+
+    def test_denied_and_bad_input_never_write(self):
+        before = CF.hosts_file().read_bytes()
+        self.assertEqual(memory_request(self.path, self.member, body=self.body)[0], 403)
+        self.assertEqual(memory_request(self.path, self.admin, body=self.body, entry="public")[0], 404)
+        with mock.patch.dict(os.environ, LABMON_LAN="off"):
+            self.assertEqual(memory_request(self.path, self.admin, body=self.body)[0], 403)
+        with mock.patch.object(LS, "primary", return_value=False):
+            self.assertEqual(memory_request(self.path, self.admin, body=self.body)[0], 409)
+        for delta in ({"user": "testother"}, {"id": "missing"}, {"weight": 0}, {"weight": True}, {"weight": 1001}):
+            self.assertEqual(memory_request(self.path, self.admin, body={**self.body, **delta})[0], 400)
+        self.assertEqual(memory_request(self.path, self.admin, body={"id": "pa", "user": "testpeer"})[0], 400)
+        self.assertEqual(CF.hosts_file().read_bytes(), before)
+        self.send.assert_not_called()
+
+    def test_other_pool_owner_blocks_admin(self):
+        path = CF.hosts_file()
+        path.write_text(path.read_text().replace("[pools.pa]", '[pools.pa]\nowner = "testpeer"'))
+        self.assertEqual(memory_request(self.path, self.admin, body=self.body)[0], 403)
+        self.send.assert_not_called()
+
+    def test_queued_project_deduplicated_and_private_project_filtered(self):
+        PJ.put_config("pending", 'id = "pending"\n', owner="testmember")
+        wait = {"project": "pending", "name": "job", "shared": "pa", "root": "/data/test", "queue": "q.txt", "pos": {"n": 1}}
+        hosts = [make_host_entry(h, waiting=[wait]) for h in ("h1", "h2")]
+        for host in hosts:
+            host["status"]["shared_scope"] = {"pa": None}
+        snap = P.tick(hosts, [], 1700000000)
+        admin = who("testadmin", "admin")
+        rows = P.summary(snap, admin)["pools"][0]["user_stats"]
+        self.assertEqual(next(r for r in rows if r["user"] == "testmember")["projects"], {"pending": {"running": 0, "queued": 1}})
+        filtered = P.summary(snap, admin, exclude_projs={"pending"})
+        self.assertTrue(all(r["projects"] == {} for r in filtered["pools"][0]["user_stats"]))
+
+    def test_failed_sync_keeps_saved_weight(self):
+        self.send.side_effect = [(False, "失败"), (True, "")]
+        code, _, raw = memory_request(self.path, self.admin, body=self.body)
+        self.assertEqual(code, 200)
+        self.assertIn("1 台主机待同步", json.loads(raw)["msg"])
+        self.assertEqual(CF.pools()["pa"]["member_weights"]["testmember"], 2.5)
+
+    def test_remove_member_reports_weight_cleanup(self):
+        snap = P.tick([], [], 1700000000)
+        out = CF.save_pool("pa", hosts=["h1", "h2"], members=["testmember"])
+        self.assertIn("已同步清理移出成员的独立权重：testpeer", out["msg"])
+        self.assertEqual(CF.pools()["pa"]["member_weights"], {})
+        pool = P.summary(snap, who("testadmin", "admin"))["pools"][0]
+        self.assertEqual([row["user"] for row in pool["user_stats"]], ["testmember"])
+        self.assertEqual(pool["total_w"], 1)
+        self.assertEqual(pool["member_weights"], {})
+        self.assertEqual(snap["pools"][0]["total_w"], 3)
+
+    def test_projects_follow_effective_scope_and_live_jobs(self):
+        import time
+        now = time.time()
+        projects = []
+        for pid, owner, pool in (("idle", "testmember", "pa"), ("busy", "testmember", "pb"),
+                                 ("secret", "testpeer", "pa"), ("outside", "testother", "pb")):
+            PJ.put_config(pid, f'id = "{pid}"\n', owner=owner)
+            PJ.set_compute(pid, ["pool:" + pool], "测试")
+            projects.append({"id": pid, "compute": PJ.compute_view(pid)})
+
+        def fetch(h):
+            runs = [{"project": "busy", "name": "job", "gpus": [], "t0": now - 10}] if h["id"] == "h1" else []
+            st = make_host_entry(h["id"], t=now, running=runs)["status"]
+            st["share"]["wait_cap_min"] = 180
+            return (("\n" + S.O.SEP + "\n").join([json.dumps(st), "", "", str(int(now)), "", "", "", "", ""]), None)
+
+        with mock.patch.object(S.O, "fetch", side_effect=fetch), mock.patch.object(LS, "decide", return_value="primary"), \
+                mock.patch.object(S.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
+            snap = S.O.collect(projects, write_html=False)
+        admin = U.view(who("testadmin", "admin"), snap)
+        pools = {p["id"]: {r["user"]: r for r in p["user_stats"]} for p in admin["pool"]["pools"]}
+        self.assertEqual(set(pools["pa"]), {"testmember", "testpeer"})
+        self.assertEqual(set(pools["pb"]), {"testmember", "testother"})
+        self.assertEqual(pools["pa"]["testmember"]["projects"], {"idle": {"running": 0, "queued": 0}, "busy": {"running": 1, "queued": 0}})
+        self.assertEqual(pools["pb"]["testmember"]["projects"], {"busy": {"running": 0, "queued": 0}})
+        self.assertIn("secret", pools["pa"]["testpeer"]["projects"])
+        self.assertTrue({"idle", "busy", "secret"} <= {r["id"] for r in admin["sched"]["projects"]})
+        member = U.view(who("testmember"), snap)
+        self.assertNotIn("secret", json.dumps(member["pool"]))
+        self.assertTrue(all("projects" not in r for p in member["pool"]["pools"] for r in p["user_stats"]))
 
 
 class PoolMemberWeightsTest(PoolWeightsBase, SmallTest):

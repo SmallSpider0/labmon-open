@@ -229,6 +229,15 @@ export interface PoolMyStat {
   crank_n?: number;
 }
 
+export interface PoolWeightResp {
+  id: string;
+  user: string;
+  weight: number;
+  member_weights: Readonly<Record<string, number>>;
+  changed: boolean;
+  msg: string;
+}
+
 export interface PoolItem {
   id: string;
   host_id: string;

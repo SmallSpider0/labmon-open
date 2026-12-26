@@ -159,7 +159,7 @@ from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, UI_VERSI
 from . import dist as DI
 from . import service as S
 from . import escalate as ES, push as PS
-from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
+from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, set_pool_member_weight, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       events_sig, log_events, project_events_sig, project_timeline_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
@@ -4419,6 +4419,30 @@ class Handler(BaseHTTPRequestHandler):
         log(f"算力池：{out['msg']}（{who.name}）")
         return self._json(200, out)
 
+    def _api_pools_weight(self, act: str, body: dict, who: U.Ident) -> None:
+        LS.need("调整算力池成员权重")
+        if not L.check(force=True)["ok"]:
+            raise U.Denied(403, "调整算力池成员权重需要内网连接")
+        if "weight" not in body or not all(isinstance(body.get(k), str) for k in ("id", "user")):
+            raise U.Denied(400, "请提供算力池 ID、成员账号和权重")
+        pid = body["id"].strip()
+        with HOSTS_LOCK:
+            cfg = list_pools().get(pid, {})
+            U.need_pool_manage(who, cfg)
+            try:
+                out = set_pool_member_weight(pid, body["user"], body["weight"], by=who.name)
+            except ConfigError as exc:
+                raise U.Denied(400, str(exc)) from exc
+            targets = [h for h in active_hosts() if h["id"] in cfg["active_hosts"]]
+        if out["changed"]:
+            self.board.overview.wake_dirty()
+            results = O.sync_sched_now(targets)
+            failed = sum(not ok for ok, _ in results.values())
+            if failed:
+                out["msg"] += f"；配置已保存，{failed} 台主机待同步"
+        log(f"算力池：{out['msg']}（{who.name}）")
+        return self._json(200, out)
+
     def _api_pools_remove(self, act: str, body: dict, who: U.Ident) -> None:
         # 删除共有型算力池（#240）：仅内网管理员，严格 admin=True, lan=True
         LS.need("删除共有算力池")
@@ -6204,6 +6228,7 @@ ROUTES = [
     _R("POST", r"/api/users/ssh-setup", "admin", admin=True, lan=True, handler="_api_users_ssh_setup"),
     _R("GET", r"/api/pools/options", "admin", admin=True, lan=True, handler="_get_pools_options"),  # 共有算力池管理只在内网入口（#240），不随公网平台许可开放
     _R("POST", r"/api/pools/save", "admin", admin=True, lan=True, handler="_api_pools_save"),
+    _R("POST", r"/api/pools/weight", "admin", admin=True, lan=True, handler="_api_pools_weight"),
     _R("POST", r"/api/pools/remove", "admin", admin=True, lan=True, handler="_api_pools_remove"),
     _R("POST", r"/api/fleet/promote", "admin", admin=True, lan=True, handler="_api_fleet_promote"),  # 组内服务器一键登记常驻主机（#434），仅内网管理员
     _R("POST", r"/api/fleet/demote", "admin", admin=True, lan=True, handler="_api_fleet_demote"),    # 组内服务器撤回常驻主机（#434），仅内网管理员

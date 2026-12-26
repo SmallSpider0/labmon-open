@@ -113,6 +113,7 @@ class ServeRoutesTableSmallTest(SmallTest):
             ("/api/users/public-ops", "admin", True, True, None, False),
             ("/api/users/ssh-setup", "admin", True, True, None, False),
             ("/api/pools/save", "admin", True, True, None, False),
+            ("/api/pools/weight", "admin", True, True, None, False),
             ("/api/pools/remove", "admin", True, True, None, False),
             ("/api/fleet/promote", "admin", True, True, None, False),
             ("/api/fleet/demote", "admin", True, True, None, False),

@@ -5526,7 +5526,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     shared_views = _member_boards(who, snap.get("hosts") or [], vis_hosts - detail_hosts)
     exclude_projs = _admin_private_projects(snap, adm_projs, detail_hosts)
     pool_map = pools()
-    pool_view = pool_module.summary(snap.get("pool"), who, pool_map=pool_map)
+    pool_view = pool_module.summary(snap.get("pool"), who, pool_map=pool_map, exclude_projs=exclude_projs)
     visible_map = _admin_pool_filter(who, pool_map)
     pool_ids = set(visible_map) if visible_map is not None else None
     entries = _pool_entries(visible_map) if visible_map is not None else None
