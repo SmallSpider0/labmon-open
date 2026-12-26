@@ -307,6 +307,10 @@ class PagesTest(LargeTest):
         """管理员两层只读排障（Issue #1750 PR-2）：范围开关权限、他人个人机与私有池只读抽屉、他人项目抽屉及缺省数组防回退。"""
         self._group("auth_scope")
 
+    def test_joint_ui(self):
+        """同共享盘多算力池联合认领（Issue #1819 PR-4）：去重计数、分段筛选、状态标签、匿名零泄密、单车道撤权提示、纯池创建与英文零汉字。"""
+        self._group("joint")
+
     def test_help_source_contract(self):
         """#456 防过时静态契约：页面所有 helpTip(key) 引用与 help.js 字典双向匹配（零死 key、零孤儿 key），且登记进 docs/concepts.md 与 AGENTS.md。"""
         pkg = Path(ROOT, "labmon")

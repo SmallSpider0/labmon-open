@@ -1,4 +1,8 @@
 {
+  "joint_model": "{job} Joint queues do not support GPU model restrictions. Choose pools instead.",
+  "joint_profile": "{job} No memory profile is available. Set vram per GPU.",
+  "joint_spec": "No allowed pool fits {job}. Check the requirement for {count} GPUs on one host, {vram} GiB per GPU and reserved memory, or change the available pools.",
+  "joint_blocked": "No pool can claim jobs from {jobs}. Check project access, pool membership and the shared directory.",
   "test_title": "labmon test",
   "test": "Push notifications are working ({at}).",
   "burst_title": "{prefix}{name}: shared drive usage spike",

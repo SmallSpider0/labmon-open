@@ -23,6 +23,8 @@ from .util import clip_line as _clip_line
 from . import ephemeral as EP
 from . import fleet as F
 from . import i18n
+from . import joint as JT
+from .worker import pure as WP
 from . import lease as LS
 from . import platform as PF
 from . import pool as P
@@ -965,7 +967,58 @@ def _worker_pool_clean(pcfg: dict, rest: list[str], project: str | None, own: bo
     return {"rc": rc, "out": ("\n".join(lines) + "\n") if lines else "", "err": ""}
 
 
+def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
+    """同盘代办一次批量读取，按各池单机规格核对，不把瞬时空闲量当成硬件上限。"""
+    if who:
+        U.need_project_read(who, project)
+    snap = snapshot()
+    target = QCTL._resolve_reg(who, project, DOMAIN, rest[1], root=rest[0], snap=snap)
+    lang = who.lang if who else "zh-CN"
+    groups: dict[str, list[str]] = {}
+    if rid := target.get("joint_id"):
+        visible = set(P.user_pools(who)) if who else None
+        for (_, hid), grants in JT.projections().items():
+            for grant in grants:
+                if grant["joint"] == rid and (visible is None or grant["pool"] in visible):
+                    groups.setdefault(grant["pool"], []).append(hid)
+    else:
+        groups[DOMAIN] = [h["id"] for h in P.domain_hosts(project, home=target["home"]) if not who or U.may_host(who, h["id"])]
+    if not any(groups.values()):
+        return usage(i18n.t("cli.joint_blocked", lang))
+    queue, = QCTL._read_queue_groups(who, project, [target], snap, None)
+    if queue.get("error"):
+        return usage(queue["error"])
+    by_host = {h["id"]: h for h in snap.get("hosts") or []}
+    lines = [f"{rest[1]} · {' / '.join(sorted(groups))} · par={queue['par']}"]
+    rows = []
+    t = util.now()
+    checks = {}
+    for row in queue["rows"]:
+        if row["status"] != "pending":
+            continue
+        hints = WP.job_hints(row["line"])
+        n, floor = hints["ngpu"], hints.get("vram") or 0
+        check = P.joint_spec_key(WP.joint_spec(hints), rid, row["name"]) if rid and not WP.is_hold(row["name"]) else ()
+        lines.append(f"{row['name']}  gpus={n}  vram={floor:g} GiB")
+        fit = {}
+        for pid, hosts in sorted(groups.items()):
+            key = pid, n, floor, check
+            if key not in checks:
+                reason, _ = P.joint_capacity(by_host, hosts, n, floor, t, check)
+                if reason == "nofit" and floor and not P.joint_capacity(by_host, hosts, n, 0, t)[0]:
+                    reason = "vram"
+                checks[key] = reason or "ok"
+            fit[pid] = checks[key]
+            lines.append(f"  {pid}  " + i18n.t("cli.joint_fit_" + fit[pid], lang))
+        rows.append(dict(name=row["name"], gpu_n=n, vram=floor, fit=fit))
+    return dict(rc=0, out="\n".join(lines) + "\n", err="", rows=rows)
+
+
 def _worker_pool_fit(pcfg: dict, rest: list[str], project: str | None, lst: bool, who: U.Ident | None) -> dict:
+    if pcfg["host_id"] == DOMAIN:
+        if not lst or len(rest) != 2 or not project:
+            return usage("labmon worker fit domain ROOT JOBS --list --project P")
+        return _domain_fit(rest, project, who)
     if not lst:
         return usage(f"算力池评估请用：labmon worker fit {pcfg['host_id']} ROOT JOBS --list --project <项目>")
     if not pcfg["active_hosts"]:
@@ -1120,11 +1173,11 @@ def _worker_record_reg(hid: str, rest: list[str], project: str, stop: str | None
 
 def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project: str | None = None, stop: str | None = None, own: bool = False,
            lst: bool = False, may: _May | None = None, who: U.Ident | None = None, *,
-           par: str | float | None = None, cache: bool = False, scratch: bool = False, dry_run: bool = False, yes: bool = False) -> dict:
+           par: str | float | None = None, pools: str | list[str] | None = None, cache: bool = False, scratch: bool = False, dry_run: bool = False, yes: bool = False) -> dict:
     """labmon worker start|stop|status|add|rm|limit|fit|clean：经 workerctl.run_out 一次 ssh；输出是 worker 打印的原文。
     status 成功时末尾补一行与这台共用 worker 目录的在用主机（home_text，#35 A）；may：普通用户能用哪台（None 不限），只列他能用的。
     hid 是共有池入口（pool 或 pool:<id>，#212）时支持 add、rm、status、fit --list、clean（单池时 pool 自动指向该池）；
-    rm 在清单此刻登记的地方撤（pool.locate）；hid 是域 domain（#671 B4）时只支持 add、rm，都在项目的域盘上做（pool.domain_home：已有登记就是那块盘），
+    rm 在清单此刻登记的地方撤（pool.locate）；hid 是域 domain（#671 B4）支持 add、rm 和 fit --list，都在项目的域盘上做（pool.domain_home：已有登记就是那块盘），
     rm 不带 --project 时按看板上这条登记的项目定；独占共有池（exclusive=true）内的单台常驻主机禁止直接 worker add。
     fit --list（lst）：看与这台共用 worker 目录的在用主机（config.home_peers；池入口展开池内在用主机），在这台上读它们的状态（#35 B）。
     clean（#114、#535）：仅清理 <LABMON_LOCAL>/{cache,jobs} 自管缓存与已结束单格临时，默认 --dry-run，显式 --yes 才删，绝不触碰 projects/ 产物；
@@ -1145,13 +1198,27 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
         from . import colabpool as CLP
         if CLP.is_colab_pool_entry(hid):
             return usage(f"Colab 池 {hid} 使用原生队列管理，无需 worker {sub}；请直接执行 labmon queue new/add/ls {hid} <清单> --project <项目>")
+        if pools is not None:
+            if hid != DOMAIN or sub != "add" or not project or len(rest) != 2 or gpus or stop not in (None, "boundary", "term"):
+                return usage("labmon worker add domain ROOT JOBS --project P --pools auto|A,B")
+            JT.register(project, rest[0], rest[1], pools, who=who, convert=True, stop=stop, par=par_val)
+            return dict(rc=0, out=i18n.t("cli.joint_added", who.lang if who else "zh-CN") + "\n", err="")
         if hid == DOMAIN:
+            if sub == "fit":
+                return _worker_pool_fit({"host_id": DOMAIN}, rest, project, lst, who)
             if sub not in ("add", "rm"):
-                return usage(f"域 {DOMAIN} 只支持 worker add / rm（清单状态看 labmon queue ls {DOMAIN} --project <项目>）")
+                return usage(f"域 {DOMAIN} 只支持 worker add / rm / fit --list（清单状态看 labmon queue ls {DOMAIN} --project <项目>）")
             if sub == "add" and not project:
                 return usage(f"登记到域 {DOMAIN} 要带 --project <项目>：清单登记在这个项目所在的共享盘上，由它可用算力里那几台逐行认领")
             if len(rest) == 2:
                 rm_home = _worker_domain_home(sub, rest, project)
+                if sub == "rm":
+                    with HOSTS_LOCK, PJ._reg_locked():
+                        if not project:
+                            matches = U.reg_projects(snapshot(), rest[0], rest[1], DOMAIN)
+                            project = next(iter(matches)) if len(matches) == 1 else None
+                        if project and JT.remove_locked(project, rest[0], rest[1], rm_home, who):
+                            return dict(rc=0, out=i18n.t("cli.joint_removed", who.lang if who else "zh-CN") + "\n", err="")
         elif is_entry(hid):
             result = _worker_pool(sub, hid, rest, project, own, who, may, lst,
                                   cache=cache, scratch=scratch, dry_run=dry_run, yes=yes)

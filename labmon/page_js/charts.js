@@ -128,7 +128,8 @@ function topline() {
       const sh = shl.filter(l => l.host === h.id), dom = h.id === DOMAIN_ID;   // 域（#671 B4）：同一共享盘上项目可用的几台一起领
       const bad = h.ok ? "" : "\n" + (h.error || t("member.page_pool_read_err")), sty = h.ok ? "" : ` style="color:var(--bad)"`;
       const W = sharedWhat(h.id), what = t("member.page_pool_what", {name: W.name, who: W.who, scope: dom ? W.all : t("member.page_pool_scope_all")});
-      return `<span class="nw ${h.ok ? "mut" : ""}"${sty} ${tip(what + "\n" + sh.map(l => t("member.page_pool_par", {lane: laneName(l, D.hosts), par: l.par || 1})).join("\n") + bad)}>${esc(t("member.page_pool_shared_n", {who: dom ? t("member.page_same_drive") : (h.label || t("member.page_pool_fallback")), n: sh.length}))}</span>`;
+      const jHintTip = sh.map(l => l.joint_hint).filter(Boolean).join("\n");
+      return `<span class="nw ${h.ok ? "mut" : ""}"${sty} ${tip(what + "\n" + sh.map(l => t("member.page_pool_par", {lane: laneName(l, D.hosts), par: l.par || 1})).join("\n") + (jHintTip ? "\n" + jHintTip : "") + bad)}>${esc(t("member.page_pool_shared_n", {who: dom ? t("member.page_same_drive") : (h.label || t("member.page_pool_fallback")), n: sh.length}))}</span>`;
     }
     const shortName = hostShort(h, {top: true}), fullLine = h.label && h.label !== shortName ? h.label + "\n" : "";
     if (h.returned) return `<span class="nw mut" ${tip(t("member.page_top_ret_tip", {full: fullLine, at: ts(h.returned)}))}><span class="cdot" style="background:var(--faint)"></span> ${esc(t("member.page_top_ret", {name: shortName}))}</span>`;

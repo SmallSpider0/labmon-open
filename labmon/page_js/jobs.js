@@ -160,13 +160,16 @@ function jobDetailsBody(filt, gf, q, tables) {
         const out = jobOutCell(j, runIdx);
         const ltBtn = pageJobLogTailBtn(j, l);
         const drHtml = typeof colabDriveResultHtml === "function" ? colabDriveResultHtml(j, {compact: true}) : "";
-        return `<tr id="job-${esc(j.id)}" class="${j.status === "running" ? "run" : ""}"><td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${jGpuBadge}${ltBtn ? ` ${ltBtn}` : ""}${jVdCompact ? `<div class="sm jdet-vram">${jVdCompact}</div>` : ""}${drHtml}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip(t("member.page_job_art", {dir: j.artifact_dir}))}>${esc(t("member.page_jdet_art", {dir: j.artifact_dir}))}</div>` : ""}</td>
-        <td>${badge(...stOf(j))}${prog}${j.host ? ` <span class="sm mut nw">${esc(awayText(j))}</span>` : ""}</td><td class="r" data-label="${dlEst}">${est}</td><td class="r" data-label="${dlUsed}">${j.actual_min != null ? dur(j.actual_min * 60) : j.elapsed_min != null ? dur(j.elapsed_min * 60) : "—"}</td>
+        const execTxt = jobExecText(j, l);
+        const blkHtml = jobBlockedHtml(j);
+        return `<tr id="job-${esc(j.id)}" class="${j.status === "running" ? "run" : ""}"><td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${jGpuBadge}${ltBtn ? ` ${ltBtn}` : ""}${jVdCompact ? `<div class="sm jdet-vram">${jVdCompact}</div>` : ""}${drHtml}${blkHtml}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip(t("member.page_job_art", {dir: j.artifact_dir}))}>${esc(t("member.page_jdet_art", {dir: j.artifact_dir}))}</div>` : ""}</td>
+        <td>${badge(...stOf(j))}${prog}${execTxt ? ` <span class="sm mut nw"${j.exec_pool ? ' data-exec-loc="1"' : ""}>${esc(execTxt)}</span>` : ""}</td><td class="r" data-label="${dlEst}">${est}</td><td class="r" data-label="${dlUsed}">${j.actual_min != null ? dur(j.actual_min * 60) : j.elapsed_min != null ? dur(j.elapsed_min * 60) : "—"}</td>
         <td class="r hide-sm">${tsNear(jobT0(j))}</td><td class="r" data-label="${dlEnd}">${tsNear(jobT1(j))}</td><td class="mono ${out.cls} ell hide-sm" style="max-width:340px" ${out.tip ? tip(out.tip) : ""}>${esc(out.txt)}</td></tr>`; }).join("")}
       ${pager}</table>`;
     if (tables) tables.set(l.id, table);
-    return `<details class="lane" data-lane="${esc(l.id)}" data-mk="lane:${esc(l.id)}" ${opened ? (opened.includes(l.id) ? "open" : "") : "open"}><summary><b>${esc(laneName(l, D.hosts))}</b> <span class="sm mut">${esc(laneGroups(jobsOf(l.id)).map(gshort).map(g => g + " · ").join("") + t("member.page_jdet_lane_done", {done: lc.done, total: lc.total}))}</span></summary>
-      <div class="scroll"${tables ? " data-own" : ""}>${tables ? "" : table}</div></details>`;
+    const jBadge = laneJointBadge(l), jHint = laneJointHintHtml(l);
+    return `<details class="lane" data-lane="${esc(l.id)}" data-mk="lane:${esc(l.id)}" ${opened ? (opened.includes(l.id) ? "open" : "") : "open"}><summary><b>${esc(laneName(l, D.hosts))}</b>${jBadge ? ` ${jBadge}` : ""} <span class="sm mut">${esc(laneGroups(jobsOf(l.id)).map(gshort).map(g => g + " · ").join("") + t("member.page_jdet_lane_done", {done: lc.done, total: lc.total}))}</span></summary>
+      ${jHint}<div class="scroll"${tables ? " data-own" : ""}>${tables ? "" : table}</div></details>`;
   };
   const actL = D.lanes.filter(l => !l.done_lane), doneL = D.lanes.filter(l => l.done_lane);
   const foldDone = doneL.length && (actL.length || doneL.length > 3);
@@ -268,9 +271,11 @@ function jdetNetRowHtml(j, idx, runIdx) {
   const isHl = !!JDET_NET.focusHlKey && JDET_NET.focusHlKey === key && (JDET_NET.focusIdx == null || JDET_NET.focusIdx - JDET_NET.offset === idx);
   const cls = [j.status === "running" ? "run" : "", isHl ? "hl" : ""].filter(Boolean).join(" ");
   const laneSub = (D.lanes || []).length > 1 ? `<div class="sm mut ell jdet-lane">${esc(laneName(l, D.hosts))}</div>` : "";
+  const execTxt = jobExecText(j, l);
+  const blkHtml = jobBlockedHtml(j);
   return `<tr id="job-${esc(j.lane)}-${esc(j.id)}" data-jidx="${idx}" data-job-lane="${esc(j.lane)}" data-job-id="${esc(j.id)}"${cls ? ` class="${cls}"` : ""}>`
-    + `<td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${jGpuBadge}${ltBtn ? ` ${ltBtn}` : ""}${laneSub}${jVdCompact ? `<div class="sm jdet-vram">${jVdCompact}</div>` : ""}${drHtml}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip(t("member.page_job_art", {dir: j.artifact_dir}))}>${esc(t("member.page_jdet_art", {dir: j.artifact_dir}))}</div>` : ""}</td>`
-    + `<td>${badge(...stOf(j))}${prog}${j.host ? ` <span class="sm mut nw">${esc(awayText(j))}</span>` : ""}</td><td class="r" data-label="${dlEst}">${est}</td><td class="r" data-label="${dlUsed}">${j.actual_min != null ? dur(j.actual_min * 60) : j.elapsed_min != null ? dur(j.elapsed_min * 60) : "—"}</td>`
+    + `<td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${jGpuBadge}${ltBtn ? ` ${ltBtn}` : ""}${laneSub}${jVdCompact ? `<div class="sm jdet-vram">${jVdCompact}</div>` : ""}${drHtml}${blkHtml}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip(t("member.page_job_art", {dir: j.artifact_dir}))}>${esc(t("member.page_jdet_art", {dir: j.artifact_dir}))}</div>` : ""}</td>`
+    + `<td>${badge(...stOf(j))}${prog}${execTxt ? ` <span class="sm mut nw"${j.exec_pool ? ' data-exec-loc="1"' : ""}>${esc(execTxt)}</span>` : ""}</td><td class="r" data-label="${dlEst}">${est}</td><td class="r" data-label="${dlUsed}">${j.actual_min != null ? dur(j.actual_min * 60) : j.elapsed_min != null ? dur(j.elapsed_min * 60) : "—"}</td>`
     + `<td class="r hide-sm">${tsNear(jobT0(j))}</td><td class="r" data-label="${dlEnd}">${tsNear(jobT1(j))}</td><td class="mono ${out.cls} ell hide-sm" style="max-width:340px" ${out.tip ? tip(out.tip) : ""}>${esc(out.txt)}</td></tr>`;
 }
 function jdetNetBodyHtml() {

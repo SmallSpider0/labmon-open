@@ -145,6 +145,7 @@ from . import overview as O
 from . import platform as PF
 from . import pool as PO
 from . import projects as PJ
+from . import joint as JT
 from . import queuectl as QCTL
 from . import renew as R
 from . import users as U
@@ -310,6 +311,7 @@ def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple
         U.perm_sig(who),
         file_sig(PJ._file()),
         PJ.registry_sig(),
+        JT.cache_sig(),
         EP.colab_sig(who.name),
         file_sig(LS._file()),
         DK.owners_sig(),
@@ -349,6 +351,7 @@ def _perm_sig(hf: Path | None = None, *, who: U.Ident | None = None, for_etag: b
         None if for_etag else U.perm_sig(who),
         file_sig(PJ._file()),
         PJ.registry_sig(),
+        JT.cache_sig(),
         DK.owners_sig(),
         pools if include_queue else pools[1:],
     )
@@ -499,11 +502,11 @@ def _proj_snap_entry(proj: "Project", viewer: U.Ident, *, kind: str = "snapshot.
         if sig is None:
             return None
         # 只有事件接口依赖总览占用。分页条件放入版本，同一查看者翻页只覆盖上一页。
-        key = (str(path), u.name, u.role, u.lang, kind)
+        key = (str(path), u.name, u.role, u.lang, u.view_scope, kind)
         return key, (sig, _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u), pending_sig, tuple(query.items()) if query else None)
 
     def _build(u: U.Ident) -> tuple[_Packed, str | None] | None:
-        vkey = (str(path), u.name, u.role, u.lang)
+        vkey = (str(path), u.name, u.role, u.lang, u.view_scope)
         vver = (file_sig(path), _perm_sig(who=u, include_queue=True), U.owner_of(proj.id), u.scopes, AN.cache_sig(u), pending_sig)
         if vver[0] is None:
             return None
@@ -1138,6 +1141,7 @@ class Overview(_Collector):
                         # 项目「管理」抽屉按 主机 + root + 清单 对上登记（全局快照的 regs），另取未完成几个（unfinished）、在跑几个（run）、主机已归还（returned）；
                         # 探针没读到时两个数写空值；失联缓存保留 stale，供移除登记时区分实时运行状态。
                         "lanes": [{**{k: ln.get(k) for k in ("host", "root", "queue", "label", "returned")},
+                                   **({k: ln[k] for k in ("joint", "par", "shared", "plan_version") if k in ln} if ln.get("joint") else {}),
                                    **({"stale": True} if ln.get("stale") else {}),
                                    **({"unfinished": None, "run": None} if ln.get("missing") else
                                       {"unfinished": ln.get("unfinished"),
@@ -2406,6 +2410,8 @@ class Handler(BaseHTTPRequestHandler):
         if not pid:
             raise U.Denied(400, "缺少 project 参数")
         U.need_project(who, pid)
+        if "pools" in body and (path != "/api/queue/new" or body["pools"] is None):
+            raise U.Denied(400, "--pools 仅用于 queue new domain 或 worker add domain")
         if path == "/api/queue/move":
             _need_target_host(
                 _str_field(body, "from_host").strip(),
@@ -2566,7 +2572,8 @@ class Handler(BaseHTTPRequestHandler):
         if sub == "add":
             pid_a = _str_field(body, "project")
             U.need_project(who, pid_a)
-            U.need_list(who, *cast(tuple[str, str], args), pid_a, host=hid)
+            if "pools" not in body:
+                U.need_list(who, *cast(tuple[str, str], args), pid_a, host=hid)
         elif sub == "rm":                              # 共有池（#24、#212）：按清单此刻登记在哪核（池的共享队列或池入口；api.worker 同经 pool.locate）
             if not rm_checked:
                 target_h = PO.locate(*cast(tuple[str, str], args), pid=p["id"] if p else None) if (is_pool_id(hid) and len(args) == 2) else hid
@@ -2585,7 +2592,7 @@ class Handler(BaseHTTPRequestHandler):
             if not pid_f:
                 raise U.Denied(403, "普通用户运行 worker fit 必须通过 --project 指定自己的项目")
             U.need_project(who, pid_f)
-            if body.get("list"):         # fit --list 读这条清单：别的项目名下的清单不给看
+            if body.get("list") and hid != DOMAIN:         # fit --list 读这条清单：别的项目名下的清单不给看
                 U.need_list(who, *cast(tuple[str, str], args), pid_f, host=hid)
         elif sub == "reset-hist":
             U.need_project(who, _str_field(body, "project"))
@@ -3502,7 +3509,7 @@ class Handler(BaseHTTPRequestHandler):
                 missing_snap = True
                 return None
             vis_lkey, vis_ver = _vis_cache_parts(u, snap_sig)
-            return (vis_lkey, pid, offset, limit, proj_flt or "", (mem_flt or "").lower()), vis_ver
+            return (vis_lkey, u.lang, pid, offset, limit, proj_flt or "", (mem_flt or "").lower()), vis_ver
 
         def _build(u: U.Ident) -> _Packed | None:
             data = U.view_pool_queue(
@@ -4915,7 +4922,7 @@ class Handler(BaseHTTPRequestHandler):
         res = QCTL.new_queue(
             who, proj.strip(), _str_field(body, "host").strip(), _str_field(body, "jobs").strip(),
             root=_str_field(body, "root").strip() or None,
-            par=1 if raw_par is None else raw_par,
+            par=1 if raw_par is None else raw_par, pools=body.get("pools"),
             env_from=(env_from if env_from.strip() else None), gpu=body.get("gpu"),
             stop=_str_field(body, "stop").strip() or None,
             snap=snapshot(),
@@ -5160,7 +5167,7 @@ class Handler(BaseHTTPRequestHandler):
             with op_ctx:
                 r = A.worker(sub, host, args, body.get("gpus") or None, project=body.get("project") or None,
                              stop=body.get("stop") or None, own=who.role != "admin" or sub in ("add", "rm"), lst=bool(body.get("list")),
-                             may=may, who=who, par=body.get("par"),
+                             may=may, who=who, par=body.get("par"), pools=body.get("pools"),
                              cache=bool(body.get("cache")), scratch=bool(body.get("scratch")),
                              dry_run=bool(body.get("dry_run")), yes=bool(body.get("yes")))
             what = f"worker {sub} {host} {' '.join(args)}"
@@ -5693,6 +5700,8 @@ def _number(body: dict, key: str) -> float | None:
 def _worker_args(sub: str, body: dict) -> list[str]:
     """授权与 worker 必须对同一组位置参数达成一致；命令行选项单独从 JSON 字段取。"""
     args = _strings(body, "args")
+    if "pools" in body and (sub != "add" or body.get("host") != DOMAIN or body["pools"] is None):
+        raise U.Denied(400, "--pools 仅用于 queue new domain 或 worker add domain")
     if any(not x or x.startswith("-") for x in args):
         raise U.Denied(400, "args 只接受位置参数，选项请单独传")
     if body.get("list") not in (None, False, True) or (body.get("list") and (sub != "fit" or len(args) != 2 or not body.get("project"))):
@@ -5902,8 +5911,11 @@ def reg_rm(hid: str, items: list, home: str | None = None, project: str | None =
     done = []
     try:
         for root, jobs in qs:
-            with PJ._reg_locked():
-                rc, out = W.run_out("rm", hid, [root, jobs], home=home, who=who, **({"expect_project": project} if (own or non_owner_rm) else {}))
+            with HOSTS_LOCK, PJ._reg_locked():
+                if hid == DOMAIN and project and home and JT.remove_locked(project, root, jobs, home, who):
+                    rc, out = 0, i18n.t("cli.joint_removed", who.lang if who else "zh-CN")
+                else:
+                    rc, out = W.run_out("rm", hid, [root, jobs], home=home, who=who, **({"expect_project": project} if (own or non_owner_rm) else {}))
             text = " ".join(out.strip().splitlines()[-2:])
             if rc != 0 or "没登记过" in text:              # 已被别的页面、会话搬走或移除了：不记一条“移除了”
                 raise ConfigError(f"{_qname(root, jobs)} 没从 {hid} 上移除：{text}" + (f"（已移除 {len(done)} 条）" if done else ""))

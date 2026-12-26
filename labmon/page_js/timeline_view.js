@@ -717,6 +717,8 @@ function laneLab(l, gs, y, h, c, pk, dcArg = null) {
       + laneState(l)
       + (l.eta_ts ? "\n" + t("member.page_lane_eta", {eta: etaRangeText(l.eta_ts, laneEtaHi(l))}) + (l.has_hold ? t(holdGuess(js) ? "member.page_lane_hold_guess" : "member.page_lane_hold_dep") : "") + (l.overrun ? t("member.page_lane_over_sfx") : "") : "")
       + (laneWhy ? "\n" + t("member.page_done_reasons_note", {list: laneWhy}) : "")
+      + (l.joint ? "\n" + t("member.page_joint_lane_tip", {pools: jointPoolNames(l.pools, D.hosts).join(t("common.joint_pools_sep"))}) : "")
+      + (l.joint_hint ? "\n" + l.joint_hint : "")
       + (l.fs_skew ? "\n" + t(l.fs_skew > 0 ? "member.page_lane_skew_fast" : "member.page_lane_skew_slow", {min: f1(Math.abs(l.fs_skew) / 60)}) : "");
   const hasRun = (l.running_n || 0) > 0 || js.some(j => j.status === "running" && !j.hold);
   const dc = l._hist ? "var(--faint)" : l.shared && l.away ? (js.some(j => j.status === "running") ? "var(--ok)" : "var(--faint)") : l.away ? "var(--ok)" : l.eph_spec || l.returned ? "var(--faint)" : l.paused || l.holding ? "var(--warn)" : hasRun ? "var(--ok)" : l.waiting ? "var(--warn)" : l.alive || l.managed && l.unfinished ? "var(--ok)" : l.unfinished && l.started !== false ? "var(--bad)" : "var(--faint)";
@@ -842,7 +844,9 @@ function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx, dcArg = null) {
       + (stale ? "\n" + afterStaleTip(stale, j.plan_start_ts) : "")
       + (j.progress ? "\n" + t("member.page_job_prog", {cur: j.progress[0], tot: j.progress[1]}) : "")
       + (j.dur_min ? "\n" + t("member.page_job_est", {dur: dur(j.dur_min * 60)}) : "") + (j.overrun_min ? t("member.page_job_ovr_sfx", {dur: dur(j.overrun_min * 60)}) : "") + (j.actual_min != null ? t("member.page_job_act_sfx", {dur: dur(j.actual_min * 60)}) : "")
-      + (j.status === "running" && !j.hold && j.eta_source ? "\n" + t("member.page_job_eta_src", {src: j.eta_source}) : "") + (j.host && !l._hist ? "\n" + awayText(j) + t("member.page_paren", {text: l.shared ? t("member.page_lane_sh_by", {name: sharedWhat(l.shared).name, who: sharedWhat(l.shared).who}) : t("member.page_job_moved_to", {host: hostShort(hostOf(l.host))})}) : "")
+      + (j.status === "running" && !j.hold && j.eta_source ? "\n" + t("member.page_job_eta_src", {src: j.eta_source}) : "")
+      + ((j.exec_pool || j.host) && !l._hist ? "\n" + jobExecText(j, l) + t("member.page_paren", {text: l.shared ? t("member.page_lane_sh_by", {name: sharedWhat(l.shared).name, who: sharedWhat(l.shared).who}) : t("member.page_job_moved_to", {host: hostShort(hostOf(l.host))})}) : "")
+      + (j.blocked_why ? "\n" + j.blocked_why : "")
       + (j.verify ? "\n" + t("member.page_job_verify_tip") : "")
       + (l.eph_spec ? "\n" + t("member.page_job_eph_inst", {inst: l.inst.get(j.lane) || j.lane}) : "")
       + (j.artifact_dir ? "\n" + t("member.page_job_art", {dir: j.artifact_dir}) : "")

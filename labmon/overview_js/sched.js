@@ -1902,7 +1902,9 @@ function poolAdminGpuBar(p, info) {
     : schedFreeGpus < freeGpus
       ? t("admin.pool_free_partial_drain", {sched: schedFreeGpus, free: freeGpus})
       : t("admin.pool_free_plain", {free: freeGpus});
-  const statTxt = t("admin.pool_adm_stat_line", {used: gpuNum(usedGpus), tot: totalGpus, freeDesc, queued: poolQueued > 0 ? t("admin.pool_stat_queued_sfx", {n: poolQueued}) : ""});
+  const jointEl = poolJointEligible(p);
+  const jointSfx = jointEl > 0 ? t("admin.pool_q_joint_stat_sfx", {n: jointEl}) : "";
+  const statTxt = t("admin.pool_adm_stat_line", {used: gpuNum(usedGpus), tot: totalGpus, freeDesc, queued: poolQueued > 0 ? t("admin.pool_stat_queued_sfx", {n: poolQueued}) : ""}) + jointSfx;
   if (totalGpus <= 0) {
     return `<div class="pbar-box pool-slim-wrap"><div class="bar pool-own-bar pool-slim-bar empty-bar" ${tip(t(p.sharedHost ? "admin.pool_no_online_gpu_host" : "admin.pool_no_online_gpu_pool"))}></div><div class="pbar-leg sm mut"><span>${esc(t("admin.pool_no_online_gpu"))}</span><span class="sp"></span><span class="num">${esc(statTxt)}</span></div></div>`;
   }
@@ -2118,7 +2120,8 @@ function poolUserGpuBar(p, u) {
     : schedFreeGpus < freeGpus
       ? t("admin.pool_free_partial_drain", {sched: schedFreeGpus, free: freeGpus})
       : t("admin.pool_free_plain", {free: freeGpus});
-  const statTxt = t(p.sharedHost ? "admin.pool_usr_stat_host" : "admin.pool_usr_stat_pool", {used: gpuNum(usedGpus), tot: totalGpus, freeDesc, q: poolQueued});
+  const jointEl = poolJointEligible(p);
+  const statTxt = t(p.sharedHost ? "admin.pool_usr_stat_host" : "admin.pool_usr_stat_pool", {used: gpuNum(usedGpus), tot: totalGpus, freeDesc, q: poolQueued}) + (jointEl > 0 ? t("admin.pool_q_joint_stat_sfx", {n: jointEl}) : "");
   if (totalGpus <= 0) {
     return `<div class="pbar-box pool-slim-wrap"><div class="bar pool-own-bar pool-slim-bar empty-bar" ${tip(t(p.sharedHost ? "admin.pool_no_online_gpu_host" : "admin.pool_no_online_gpu_pool"))}></div><div class="pbar-leg sm mut"><span>${esc(t("admin.pool_no_online_gpu"))}</span><span class="sp"></span><span class="num">${esc(statTxt)}</span></div></div>`;
   }
@@ -2220,6 +2223,8 @@ function poolUserSummaryGrid(p, u, now = D.generated) {
   if (hasMultiCard && schedFreeGpus > 0) runSubParts.push(t("admin.pool_sum_max_contig", {n: maxFree}));
   if (freeGpus > schedFreeGpus) runSubParts.push(t("admin.pool_sum_extra_drain", {n: freeGpus - schedFreeGpus}));
   runSubParts.push(t(p.sharedHost ? "admin.pool_sum_q_host" : "admin.pool_sum_q_pool", {n: poolQueued}));
+  const jointEl = poolJointEligible(p);
+  if (jointEl > 0) runSubParts.push(t("admin.pool_q_joint_cnt", {n: jointEl}));
   if (schedFreeGpus > 0 && maxCardFreeMb != null && maxCardFreeMb >= 1024) {
     runSubParts.push(t("admin.pool_sum_max_free_chip", {gb: Math.floor(maxCardFreeMb / 1024)}));
   }
@@ -2244,6 +2249,13 @@ function poolQueueText(p) {
   return [t("admin.pool_q_lists", {n: q.lists || 0}), cl.length ? t("admin.pool_q_claiming", {items: cl.map(([h, n]) => t("admin.pool_q_claim_item", {h, n})).join(t("member.sh_sep_comma"))}) : "",
     q.aid ? t("admin.pool_q_aid", {n: q.aid.n, rows: q.aid.rows}) : "", q.backlog ? t("admin.pool_q_backlog", {n: q.backlog}) : ""].filter(Boolean).join(t("member.sh_sep_semi"));
 }
+// 算力池排队表本地分段筛选（"all" | "local" | "joint"，仅当存在联合任务时展示）
+const POOL_Q_FILTER = Object.create(null);
+function poolQueueFilterSet(pid, val) {
+  if (!pid) return;
+  POOL_Q_FILTER[pid] = (val === "local" || val === "joint") ? val : "all";
+  render(false);
+}
 function poolDetails(p, hostsById, racksRaw, candHtml) {
   const rfKey = `racks:${p.id}`;
   const racksHtml = poolFoldSec({
@@ -2260,15 +2272,48 @@ function poolDetails(p, hostsById, racksRaw, candHtml) {
   const qTotal = pqv.total;
   const qOther = qItems.filter(isOtherJob).length, qOwn = qItems.length - qOther;
   const qTrunc = !!(pqv.hasMore || qTotal > qItems.length);
+  const localCnt = poolQueuedTotal(p);
+  const jointEl = poolJointEligible(p);
+  const hasJoint = jointEl > 0 || qItems.some(isJointQueueRow);
+  const curFilt = hasJoint ? (POOL_Q_FILTER[p.id] || "all") : "all";
+  if (!hasJoint && POOL_Q_FILTER[p.id]) delete POOL_Q_FILTER[p.id];
+  const shownItems = curFilt === "local" ? qItems.filter(x => !isJointQueueRow(x))
+    : curFilt === "joint" ? qItems.filter(isJointQueueRow) : qItems;
   const qCntText = qOther > 0
     ? (qTrunc ? t("admin.pool_q_cnt_split_trunc", {tot: qTotal, shown: qItems.length, own: qOwn, other: qOther}) : t("admin.pool_q_cnt_split", {tot: qTotal, own: qOwn, other: qOther}))
     : (qTrunc ? t("admin.pool_q_cnt_trunc", {tot: qTotal, shown: qItems.length}) : t("admin.pool_q_cnt", {tot: qTotal}));
+  let cntBadges = `<span class="badge b-mute pq-cnt num">${esc(qCntText)}</span>`;
+  if (hasJoint) {
+    const jw = Number.isFinite(Number(q.joint_waiting)) && Number(q.joint_waiting) > 0 ? Math.floor(Number(q.joint_waiting)) : 0;
+    const jTip = t("admin.pool_q_joint_tip", {wait: jw > 0 ? t("admin.pool_q_joint_wait_sfx", {n: jw}) : ""});
+    cntBadges = `<span class="badge b-mute pq-cnt num" data-pq-local="${localCnt}">${esc(t("admin.pool_q_local_cnt", {n: localCnt}))}</span>`
+      + `<span class="badge b-acc pq-cnt num" data-pq-joint="${jointEl}" ${tip(jTip)}>${esc(t("admin.pool_q_joint_cnt", {n: jointEl}))}</span>`
+      + (qTrunc ? `<span class="sm mut num">${esc(t("admin.pool_q_trunc_loaded", {shown: qItems.length, tot: qTotal}))}</span>` : "");
+  }
+  const filtSeg = hasJoint
+    ? `<div class="seg pq-seg" role="group" aria-label="${esc(t("admin.pool_q_filter_aria"))}">`
+      + [["all", "admin.pool_q_filter_all"], ["local", "admin.pool_q_filter_local"], ["joint", "admin.pool_q_filter_joint"]].map(([k, lk]) =>
+        `<button type="button" data-pqf="${k}" data-pid="${esc(p.id)}" class="${curFilt === k ? "on" : ""}" aria-pressed="${curFilt === k ? "true" : "false"}">${esc(t(lk))}</button>`
+      ).join("") + `</div>`
+    : "";
   let queueHtml = "";
   if (qItems.length) {
-    const qRows = qItems.map(item => ({...item, h: item.host ? (hostsById.get(item.host) || {id: item.host, label: item.host}) : null, pool_id: p.id, pool_label: p.label}));
     const qMeta = qTrunc ? {truncatedPools: [{id: p.id, label: p.label || p.id, shown: qItems.length, total: qTotal, canLoadMore: true, loading: pqv.loading, err: pqv.err}]} : null;
-    queueHtml = `<div class="pq-sec"><div class="pq-hd"><span class="sub" style="margin:0">${esc(t("admin.pool_queued_hd"))}</span><span class="badge b-mute pq-cnt num">${esc(qCntText)}</span><span class="sp"></span><span class="sm mut">${esc(poolQueueText({queue: q}))}</span></div>`
-      + waitingTable(qRows, true, {fold: true, limit: 5, keyPrefix: "pq:" + p.id, flat: true, poolRank: true, waitMeta: qMeta}) + `</div>`;
+    const hd = `<div class="pq-hd"><span class="sub" style="margin:0">${esc(t("admin.pool_queued_hd"))}</span>${cntBadges}${filtSeg}<span class="sp"></span><span class="sm mut">${esc(poolQueueText({queue: q}))}</span></div>`;
+    if (shownItems.length) {
+      const kp = curFilt === "all" ? "pq:" + p.id : `pq:${p.id}:${curFilt}`;
+      const qRows = shownItems.map(item => ({...item, h: item.host ? (hostsById.get(item.host) || {id: item.host, label: item.host}) : null, pool_id: p.id, pool_label: p.label}));
+      queueHtml = `<div class="pq-sec">${hd}`
+        + waitingTable(qRows, true, {fold: true, limit: 5, keyPrefix: kp, flat: true, poolRank: true, waitMeta: qMeta}) + `</div>`;
+    } else {
+      const kLbl = t(curFilt === "local" ? "admin.pool_q_filter_local" : "admin.pool_q_filter_joint");
+      const moreBtn = qTrunc && LIVE
+        ? `${esc(t("admin.pool_q_filter_empty_more", {shown: qItems.length, tot: qTotal, kind: kLbl}))}<button class="lnk" type="button" data-pqmore="${esc(p.id)}" data-pqkey="${esc(`pq:${p.id}:${curFilt}`)}">${esc(pqv.loading ? t("admin.pool_q_filter_load_more") + "…" : t("admin.pool_q_filter_load_more"))}</button>`
+        : esc(t("admin.pool_q_filter_empty", {kind: kLbl}));
+      queueHtml = `<div class="pq-sec">${hd}<div class="pq-empty sm mut">${moreBtn}</div></div>`;
+    }
+  } else if (hasJoint) {
+    queueHtml = `<div class="pq-sec"><div class="pq-hd"><span class="sub" style="margin:0">${esc(t("admin.pool_queued_hd"))}</span>${cntBadges}${filtSeg}<span class="sp"></span><span class="sm mut">${esc(poolQueueText({queue: q}))}</span></div></div>`;
   } else if (q.lists || q.backlog) {
     queueHtml = `<div class="pq-empty sm mut">${esc(t("admin.pool_q_empty_with_lists", {text: poolQueueText({queue: q})}))}</div>`;
   } else {
@@ -2407,23 +2452,27 @@ function poolPageState(r) {
 }
 function poolSwitcherMeta(p, now) {
   const sig = poolLoadSignal(p, now);
-  const run = p.running || 0, q = sig.queued || 0;
+  const run = p.running || 0, q = sig.queued || 0, j = sig.jointEl || 0;
   let meta = "";
   if (sig.level === "off") meta = t("common.offline");
   else if (sig.free > 0) {
-    meta = !run && !q ? (p.gpus > 1 ? t("admin.pool_sw_free", {n: sig.free}) : t("common.hst_idle"))
+    meta = !run && !q && !j ? (p.gpus > 1 ? t("admin.pool_sw_free", {n: sig.free}) : t("common.hst_idle"))
       : (q ? t("admin.pool_sw_free_q", {free: sig.free, q}) : t("admin.pool_sw_free", {n: sig.free}));
-  } else if (run > 0 && q > 0) meta = t("admin.pool_sw_run_q", {run, q});
+  } else if (run > 0 && q > 0 && j > 0) meta = `${t("admin.pool_sw_run", {run})} · ${t("admin.pool_sw_q_joint", {q, j})}`;
+  else if (run > 0 && q > 0) meta = t("admin.pool_sw_run_q", {run, q});
+  else if (run > 0 && j > 0) meta = `${t("admin.pool_sw_run", {run})} · ${t("admin.pool_sw_joint_only", {n: j})}`;
   else if (run > 0) meta = t("admin.pool_sw_run", {run});
+  else if (q > 0 && j > 0) meta = t("admin.pool_sw_q_joint", {q, j});
   else if (q > 0) meta = t("admin.pool_sw_q", {q});
+  else if (j > 0) meta = t("admin.pool_sw_joint_only", {n: j});
   else meta = sig.label;
-  return {dot: sig.level, meta, tip: t("admin.pool_sw_tip", {label: p.label, state: sig.label, on: p.online, tot: p.total, free: sig.free, gpus: p.gpus, run, q})};
+  return {dot: sig.level, meta, tip: t("admin.pool_sw_tip", {label: p.label, state: sig.label, on: p.online, tot: p.total, free: sig.free, gpus: p.gpus, run, q}) + (j > 0 ? t("admin.pool_q_joint_tip_sfx", {n: j}) : "")};
 }
 function poolMultiSwitcher(ps, activeId, shared, now) {
   if (ps.length < 2) return "";
   const totOnline = ps.reduce((a, p) => a + (p.online || 0), 0), totHosts = ps.reduce((a, p) => a + (p.total || 0), 0);
   const totSchedFree = ps.reduce((a, p) => a + poolSchedFreeGpus(p), 0), totGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
-  const totRun = ps.reduce((a, p) => a + (p.running || 0), 0), totQ = ps.reduce((a, p) => a + poolQueuedTotal(p), 0);
+  const totRun = ps.reduce((a, p) => a + (p.running || 0), 0), totQ = shared ? ps.reduce((a, p) => a + poolQueuedTotal(p), 0) : poolUniqueQueued(ps);
   const totLists = ps.reduce((a, p) => a + (p.queue?.lists || 0), 0);
   const lists = shared ? "" : `<span class="mut">·</span><span>${t("admin.pool_sw_lists", {n: totLists})}</span>`;
   const headHtml = `<b>${esc(t(shared ? "admin.pool_sw_tot_shared" : "admin.pool_sw_tot_pool", {n: ps.length}))}</b>`

@@ -8,11 +8,18 @@ from unittest import mock
 from labmon import config as CF, disk as DK, joint as JT, lease as LS, overview as OV, pool as PO
 from labmon import projects as PJ, queuectl as QC, state as ST, users as U, util, workerctl as W
 from labmon.worker import common as WC, ops as WO, pure as WP, queue as WQ
-from tests.fixtures import add_account, isolated, make_token
+from tests.fixtures import add_account, isolated, make_token, memory_request
 from tests.sizes import LargeTest, SmallTest
 
 
 class JointBase:
+    @staticmethod
+    def local_op(op, spec, **kw):
+        result = WO.run_op(op, spec)
+        if not result.get("ok"):
+            raise QC.LK.LinkError(result["code"], result["error"])
+        return result
+
     def setUp(self):
         self.tmp = isolated(self).resolve()
         ST.save_json(ST.state_root() / "server.json", {"id": "test-instance", "primary": True})
@@ -98,6 +105,330 @@ class JointCommitTest(JointBase, LargeTest):
         _, put = OV._to_worker([], util.now(), {}, snap or ST.snapshot())
         return {h["id"]: put(h)["sched.json"] for h in CF.active_hosts()}
 
+    def test_register_lost_receipt(self):
+        exchange = JT._exchange
+        def lose(home, req):
+            exchange(home, req)
+            raise subprocess.TimeoutExpired("register", 1)
+        with mock.patch.object(JT, "_exchange", side_effect=lose), self.assertRaisesRegex(CF.ConfigError, "待确认"):
+            self.register()
+        pending, = JT._index()[str(self.home)]["registering"].values()
+        self.assertFalse(JT.projections())
+        reg = self.register()
+        self.assertEqual(reg, pending["reg"])
+        self.assertEqual(len(list(self.directory.glob("*.json"))), 1)
+        self.assertFalse(JT._index()[str(self.home)]["registering"])
+        self.assertIn(reg["joint"]["id"], self.auth()["grants"])
+
+    def test_transfer_empty_then_recover(self):
+        self.prefix = ""
+        self.configure()
+        add_account("u2", "user")
+        reg = self.register()
+        row = dict(reg, home=str(self.home))
+        PJ.set_owner("demo", "u2", "u0")
+        JT.refresh(self.snap)
+        with self.assertRaises(QC.QueueError):
+            JT.read_fences(row)
+        self.assertFalse(self.auth()["grants"])
+        CF.save_pool("A", hosts=["nodeA"], members=["u2"])
+        JT.refresh(self.snap)
+        self.assertEqual(JT.read_fences(row), [])
+        self.assertEqual(self.auth()["grants"][reg["joint"]["id"]]["hosts"], {"nodeA": "A"})
+
+    def request(self, path, body=None, code=200):
+        from types import SimpleNamespace
+        from threading import Event
+        board = SimpleNamespace(projects={}, min_client_commit=None, secure=False, shutdown_ev=Event(), ephemeral_urls=[])
+        status, _, data = memory_request("/api/" + path, self.token, body=body, board=board)
+        self.assertEqual(status, code, data[:300])
+        return json.loads(data)
+
+    def test_pool_only_http(self):
+        self.assertFalse(PJ.compute_scope("demo")["static_hosts"])
+        self._http_lifecycle("A,B")
+
+    def test_user_http(self):
+        self._with_personal_host()
+        self._http_lifecycle("auto")
+
+    def _with_personal_host(self):
+        with CF.hosts_file().open("a") as f:
+            f.write(f'[[hosts]]\nid="own"\nssh="own.invalid"\nusers=["u1"]\n'
+                    f'data_root="{self.tmp}"\nworker_home="{self.home}"\n')
+        PJ.set_compute("demo", ["own", "pool:A", "pool:B"], "u1")
+        self.assertTrue(PJ.compute_scope("demo")["static_hosts"])
+
+    def test_ordinary_domain_fit(self):
+        from labmon import api
+        self._with_personal_host()
+        (self.root / "general.txt").write_text("train | true # gpus=1 vram=60\n")
+        QC.record_reg(None, host="domain", home=str(self.home), project="demo", root=str(self.root),
+                      jobs="general.txt", is_pool=True, pool_id="domain")
+        snap = ST.snapshot()
+        snap["hosts"].append(dict(id="own", worker_up=True, status=dict(info=dict(gpus=[dict(i=0, total=48000)]))))
+        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        who = U.Ident("u1", "user", frozenset({"read", "project"}), "session", "", lang="en")
+        with mock.patch.object(QC.LK.SSHLink, "op", side_effect=lambda op, spec, **kw: WO.run_op(op, spec)) as read:
+            reply = api.worker("fit", "domain", [str(self.root), "general.txt"], lst=True, project="demo", who=who)
+        self.assertEqual(reply["rc"], 0, reply)
+        self.assertEqual(reply["rows"][0]["fit"], {"domain": "vram"})
+        self.assertIn("Insufficient", reply["out"])
+        self.assertEqual(read.call_count, 1)
+
+    def test_register_par_cycle_is_atomic(self):
+        from labmon import api
+        path = self.root / "general.txt"
+        text = "# labmon: par=3\none|true # after=two\ntwo|true\n"
+        path.write_text(text)
+        args = ("add", "domain", [str(self.root), path.name])
+        remote = self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=self.local_op))
+        reply = api.worker(*args, project="demo", pools="auto", par=1)
+        self.assertTrue(reply["rc"])
+        self.assertIn("依赖", reply["err"])
+        self.assertEqual(path.read_text(), text)
+        self.assertFalse(list(self.directory.glob("*.json")))
+        self.assertFalse(self.auth().get("grants"))
+        disk = JT._index()[str(self.home)]
+        self.assertFalse(disk["lists"] or disk["registering"] or JT.projections())
+        self.assertEqual(api.worker(*args, project="demo", pools="auto", par="2")["rc"], 0)
+        self.assertEqual(WP.list_par(path.read_text()), 2)
+        self.assertEqual(len(self.auth()["grants"]), 1)
+        remote.assert_not_called()
+
+    def test_joint_fit_spec(self):
+        from labmon import api
+        path = self.root / "general.txt"
+        path.write_text("big|true # vram=24\nmodel|true # gpu=ModelX vram=4\nsmall|true # vram=4\nmissing|true\n")
+        rid = self.register(["A", "B"])["joint"]["id"]
+        snap = ST.snapshot()
+        for h in snap["hosts"]:
+            h.update(worker_up=True, error=None)
+            h["status"].update(info=dict(gpus=[dict(uuid="card", i=0, total=48*1024)]), room=dict(vram_cap={"card": 16*1024}))
+        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=self.local_op))
+        result = api.worker("fit", "domain", [str(self.root), path.name], project="demo", lst=True)
+        self.assertEqual(result["rc"], 0, result)
+        for pid in ("A", "B"):
+            self.assertEqual({r["name"]: r["fit"][pid] for r in result["rows"]},
+                             dict(big="vram", model="model", small="ok", missing="unknown"))
+
+        for h, profile in zip(snap["hosts"], ({"vram": 6}, {"vram": 0})):
+            h["status"]["todo"] = [dict(joint=rid, requirements={"missing": WP.joint_spec(WP.job_hints("true"), profile)})]
+        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        result = api.worker("fit", "domain", [str(self.root), path.name], project="demo", lst=True)
+        self.assertEqual(result["rows"][-1]["fit"], {"A": "ok", "B": "profile"})
+
+    def test_registration_lost_after_creation(self):
+        self.token = make_token("u1", "user", ("read", "project"))
+        q = dict(project="demo", host="domain", jobs="batch.txt", pools=["A", "B"], par=3)
+        exchange = JT._exchange
+        def lose(home, req):
+            exchange(home, req)
+            raise subprocess.TimeoutExpired("register", 1)
+        with mock.patch.object(JT, "_exchange", side_effect=lose):
+            self.request("queue/new", q, 409)
+        pending, = JT._index()[str(self.home)]["registering"].values()
+        path = self.root / "batch.txt"
+        before = path.stat().st_ino, path.read_text()
+        self.request("queue/new", dict(q, par=1), 409)
+        self.assertFalse(JT.projections())
+        self.assertNotIn("env_text", json.dumps(pending))
+        with self.assertRaisesRegex(CF.ConfigError, "待确认"):
+            JT.register("demo", str(self.root), path.name, q["pools"], convert=True, par=3)
+        res = self.request("queue/new", q)
+        self.assertEqual((res["par"], WP.list_par(path.read_text())), (3, 3))
+        self.assertEqual(res["joint"], pending["reg"]["joint"]["id"])
+        self.assertEqual((path.stat().st_ino, path.read_text()), before)
+        self.assertEqual(len(list(self.directory.glob("*.json"))), 1)
+
+    def _http_lifecycle(self, pools):
+        self.token = make_token("u1", "user", ("read", "project"))
+        q = dict(project="demo", host="domain", jobs="batch.txt")
+        res = self.request("queue/new", dict(q, pools=pools, par=2))
+        self.assertEqual((res["pools"], res["root"]), (["A", "B"], str(self.root)))
+        def local(link, op, spec, **kw):
+            result = WO.run_op(op, spec)
+            self.assertTrue(result.get("ok"), result)
+            return result
+        self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", autospec=True, side_effect=local))
+        self.request("queue/add", dict(q, line="r1 | echo 1 # gpus=2 vram=30"))
+        self.request("queue/add", dict(q, line="r2 | echo 2", pools="auto"), 400)
+        self.request("queue/par", dict(q, par=3))
+        queue, = self.request("queue/ls?project=demo&host=domain")["queues"]
+        self.assertEqual((queue["par"], queue["counts"]["pending"], queue["pools"]), (3, 1, ["A", "B"]))
+        snap = ST.snapshot()
+        for i, h in enumerate(snap["hosts"]):
+            h.update(worker_up=True, error=None, home=str(self.home))
+            h["status"].update(info=dict(gpus=[dict(i=n, total=48000) for n in range(1+i)]))
+        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        args = dict(host="domain", project="demo", args=[str(self.root), "batch.txt"])
+        fit = self.request("worker/fit", dict(args, list=True))
+        self.assertEqual(fit["rows"][0]["fit"], {"A": "nofit", "B": "ok"})
+        run = snap["hosts"][1]["status"]
+        run["running"] = [dict(name="r1", project="demo", pid=123, root=str(self.root), queue=q["jobs"],
+                               shared="domain", joint=res["joint"], pool="B", t0=util.now())]
+        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        self.request("queue/kill", dict(q, job="r1"))
+        self.assertTrue((self.home / "hosts/nodeB/kills.json").exists())
+        run["running"] = []
+        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        state, logs = WO.joint_dirs(str(self.root), "batch.txt", [])
+        (Path(state) / "r1.failed").touch()
+        self.request("queue/retry", dict(q, names=["r1"]))
+        Path(logs).mkdir(parents=True, exist_ok=True)
+        (Path(logs) / "r1.log").write_text("ok\n")
+        self.assertIn("ok", self.request("queue/log?project=demo&host=domain&jobs=batch.txt&job=r1")["text"])
+        self.request("queue/rm", dict(q, names=["r1"]))
+        self.assertEqual(self.request("worker/rm", args)["rc"], 0)
+        self.assertFalse(self.auth()["grants"])
+        self.assertEqual(self.request("queue/ls?project=demo")["queues"], [])
+
+    def test_revoked_running_job(self):
+        self.token = make_token("u1", "user", ("read", "project"))
+        self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=lambda op, spec, **kw: WO.run_op(op, spec)))
+        reg = self.register(["A", "B"])
+        rid = reg["joint"]["id"]
+        (self.root / "general.txt").write_text("r1 | true\n")
+        st = Path(WO.joint_dirs(str(self.root), "general.txt", [])[0])
+        (st / "current").write_text("r1 123 - - nodeB a1 t1 B 1\n")
+        snap = ST.snapshot()
+        host = snap["hosts"][1]
+        host.update(worker_up=True, home=str(self.home))
+        host["status"]["running"] = [dict(name="r1", project="demo", pid=123, root=str(self.root),
+                                         queue=reg["jobs"], shared="domain", joint=rid, pool="B", t0=util.now())]
+        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        path = "queue/ls?project=demo&host=domain"
+        row, = self.request(path)["queues"][0]["rows"]
+        self.assertEqual((row["host"], row["exec_pool"], row["generation"]), ("nodeB", "B", 1))
+        CF.save_pool("B", hosts=["nodeB"], members=[])
+        row, = self.request(path)["queues"][0]["rows"]
+        self.assertEqual(row["status"], "running")
+        self.assertNotIn("host", row)
+        self.assertNotIn("exec_pool", row)
+        req = dict(host="domain", project="demo", job="r1")
+        result = self.request("queue/kill", req)
+        self.assertNotIn("nodeB", json.dumps(result))
+        self.assertTrue((self.home / "hosts/nodeB/kills.json").exists())
+        host["worker_up"] = False
+        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        self.assertNotIn("nodeB", json.dumps(self.request("queue/kill", req, 409)))
+
+    def test_conversion_and_archive(self):
+        from labmon import api
+        self.token = make_token("u1", "user", ("read", "project"))
+        old = self.directory.parent / "ordinary.json"
+        reg = dict(root=str(self.root), jobs="general.txt", project="demo")
+        ST.save_json(old, reg)
+        QC.record_reg(None, host="domain", home=str(self.home), **reg, is_pool=True, pool_id="domain")
+        args = dict(host="domain", project="demo", args=[str(self.root), "general.txt"], pools="auto")
+        state = Path(WO.joint_dirs(str(self.root), "general.txt", [])[0])
+        state.mkdir(parents=True, exist_ok=True)
+        (self.root / "general.txt").write_text("r1 | true\n")
+        for name, value in (("current", "r1 0"), ("current", "r1 42"), ("r1.verify", "{}"), ("r1.a1.rc", "0")):
+            mark = state / name
+            mark.write_text(value)
+            result = self.request("worker/add", args)
+            self.assertNotEqual(result["rc"], 0)
+            self.assertIn("待核验", result["err"])
+            self.assertTrue(old.exists())
+            mark.unlink()
+        self.assertEqual(self.request("worker/add", args)["rc"], 0)
+        self.assertFalse(old.exists())
+        self.assertEqual(len(self.auth()["grants"]), 1)
+        self.assertTrue(api.worker("fit", "domain", [], project="demo")["rc"])
+        t = util.now()
+        psnap = dict(generated=t, no_work_since=t)
+        with mock.patch.object(PJ.L, "check", return_value={"ok": True}):
+            PJ.archive("demo", psnap, dict(generated=t), who=U.ident({"Authorization": "Bearer " + self.token}))
+        self.assertFalse(self.auth()["grants"])
+        self.assertFalse(list(self.directory.glob("*.json")))
+        self.assertTrue((self.root / "general.txt").exists())
+
+    def test_joint_views_and_cache(self):
+        from labmon import serve
+        add_account("u2", "user")
+        CF.save_pool("A", hosts=["nodeA"], members=["u1", "u2"])
+        hosts, lane = self.projections(4)
+        rid = lane["joint"]
+        self.snap["regs"] = ST.snapshot()["regs"]
+        self.snap.update(pool=PO.tick(hosts, self.snap["regs"], util.now()), generated=util.now(),
+                         projects=[dict(id="demo", compute=PJ.compute_view("demo"), lanes=[dict(host="domain", joint=rid)])])
+        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+        def viewer(name, role):
+            return U.ident({"Authorization": "Bearer " + make_token(name, role, ("read",))})
+        admin = U.read_viewer(viewer("u0", "admin"), "all")
+        member = viewer("u2", "user")
+        owner = viewer("u1", "user")
+        def packed(who):
+            return json.loads(serve._packed_raw(serve._overview_packed(who)))
+        for who in (member, admin, owner, admin, member):
+            view = packed(who)
+            self.assertEqual(view["pool"]["my_unique_queued"], 9 if who == owner else 0)
+            self.assertNotIn("_queue_counts", view["pool"])
+            if who == member:
+                self.assertEqual(view["pool"]["unique_queued"], 7)
+                page = U.view_pool_queue(who, self.snap, "A")
+                self.assertTrue(any(row.get("joint") is True for row in page["items"]))
+                self.assertEqual(U.view_pool_queue(who, self.snap, "A", project="demo")["total"], 0)
+                for marker in ("nodeB", "pool:B", "demo", str(self.root), rid, "row0"):
+                    self.assertNotIn(marker, json.dumps([view, page]))
+            else:
+                self.assertEqual(view["pool"]["unique_queued"], 9)
+                self.assertEqual(view["regs"][0]["queues"][0]["pools"], ["A", "B"])
+        self.assertEqual(packed(owner)["projects"][0]["compute"]["joint_groups"], [["A", "B", "C"]])
+        CF.save_pool("B", hosts=["nodeB"], members=[])
+        view = packed(owner)
+        self.assertEqual(view["pool"]["my_unique_queued"], 7)
+        q = view["regs"][0]["queues"][0]
+        self.assertEqual((q["pools"], q["joint_state"]), (["A"], "reduced"))
+        self.assertNotIn("nodeB", json.dumps(view))
+        self.assertNotIn("pool:B", json.dumps(view))
+        self.assertEqual(self.snap["regs"][0]["queues"][0]["joint"]["pools"], ["A", "B"])
+
+    def test_expiry_and_alert(self):
+        from labmon import collect
+        reg = self.register()
+        rid = reg["joint"]["id"]
+        sig = JT.cache_sig()
+        with mock.patch.object(util, "now", return_value=self.auth()["until"] + 1):
+            self.assertNotEqual(JT.cache_sig(), sig)
+            self.assertEqual(JT.views()[rid]["pools"], [])
+        PJ.set_compute("demo", [], "u1")
+        alerts = []
+        jobs = [dict(id=n, status="queued") for n in ("train", "train2", "starting")]
+        collect._joint_limits(reg, dict(consumers=[]), jobs, dict(current=[dict(name="starting")]), {}, alerts, util.now())
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(jobs[0]["nofit_reason"], "no_consumer")
+        self.assertNotIn("blocked_why", jobs[-1])
+        msg = collect.localize_alert(alerts[0], "en")["msg"]
+        self.assertIn("No pool", msg)
+        self.assertNotIn(str(self.root), msg)
+
+    def test_project_revoked_location(self):
+        from labmon import serve
+        rid = self.register(["A", "B"])["joint"]["id"]
+        owner = U.Ident("u1", "user", frozenset({"read"}), "session", "", lang="en")
+        lane = dict(id="batch", host="domain", joint=rid, consumers=["nodeA", "nodeB"], consumer_spans={"nodeB": [0, 1]})
+        job = dict(lane="batch", id="r1", status="running", exec_pool="B", host="nodeB")
+        snap = dict(id="demo", generated=util.now(), lanes=[lane], jobs=[job, dict(lane="batch", id="r2", status="queued")])
+        snap.update(compute=PJ.compute_view("demo"), history=[dict(host="nodeB")],
+                    events=[dict(host="nodeB")], alerts=[dict(host="nodeB", key="hold", msg="nodeB")])
+        job["plan"] = dict(host="nodeB", est_host="nodeB", wait_pool="B")
+        self.assertEqual(serve._project_projection(snap, owner, "demo")["jobs"][0]["exec_pool"], "B")
+        CF.save_pool("B", hosts=["nodeB"], members=[])
+        view = serve._project_projection(snap, owner, "demo")
+        self.assertNotIn("nodeB", json.dumps(view))
+        self.assertNotIn("exec_pool", view["jobs"][0])
+        self.assertNotIn("B", view["compute"]["pools"])
+        self.assertNotIn("pool:B", json.dumps(view))
+        self.assertNotIn("wait_pool", view["jobs"][0]["plan"])
+        PJ.set_compute("demo", [], "u1")
+        view = serve._project_projection(snap, owner, "demo")
+        self.assertEqual(view["lanes"][0]["pools"], [])
+        self.assertIn("No pool", view["jobs"][1]["blocked_why"])
+        self.assertEqual(job["exec_pool"], "B")
+
     def test_lost_publish_receipt(self):
         rid = self.register()["joint"]["id"]
         prior = self.auth()
@@ -151,8 +482,8 @@ class JointCommitTest(JointBase, LargeTest):
         for _ in range(2):
             src = QC._resolve_env_source(None, "demo", "general.txt", root=str(other), snap=snap)
             self.assertEqual(src["root"], str(other))
-            with self.assertRaisesRegex(QC.QueueError, "暂未开放"):
-                QC._resolve_env_source(None, "demo", "general.txt", root=str(self.root), snap=snap)
+            src = QC._resolve_env_source(None, "demo", "general.txt", root=str(self.root), snap=snap)
+            self.assertTrue(src["joint_fences"])
             snap["regs"].reverse()
 
         def local(_h, _cmd, stdin=""):
@@ -207,7 +538,7 @@ class JointCommitTest(JointBase, LargeTest):
 
     def test_first_publish_and_holder_boundary(self):
         with self.lose_publish():
-            with self.assertRaises(subprocess.TimeoutExpired):
+            with self.assertRaisesRegex(CF.ConfigError, "授权待确认"):
                 self.register()
         committed = self.auth()
         ST.save_json(self.directory / "authority", dict(committed, holder="other"))
@@ -340,10 +671,35 @@ class JointCommitTest(JointBase, LargeTest):
         proj, = view["projects"]
         self.assertEqual((proj["queued"], proj["waiting"], view["unique_queued"]), (11, 2, 11))
 
+    def test_my_queue_before_pagination(self):
+        hosts, ab = self.projections(240)
+        who = U.Ident("u1", "user", frozenset({"read"}), "session", "")
+        for host in hosts:
+            st = host["status"]
+            st["todo"] = [ab]
+            st["plan"]["lanes"] = st["plan"]["lanes"][-1:]
+        for n in (240, 125):
+            ab["jobs"] = ab["jobs"][:n]
+            for host in hosts:
+                del host["status"]["plan"]["lanes"][0]["jobs"][n:]
+            data = json.loads(json.dumps(PO.tick(hosts, [], util.now())))
+            view = U.view(who, dict(self.snap, pool=data, generated=util.now()), lite=True)["pool"]
+            self.assertEqual(len(view["pools"][0]["queue"]["items"]), 120)
+            self.assertEqual(view["my_unique_queued"], n)
+            self.assertNotIn("_queue_counts", view)
+            self.assertEqual(sum(p["my_stat"]["queued"] for p in view["pools"]), 1)
+            acc = U.access(who)
+            acc.projects.clear()
+            self.assertEqual(PO.summary(data, who, acc)["my_unique_queued"], 0)
+
     def test_full_page_and_timeline(self):
         hosts, _ = self.projections(125)
         self.snap["pool"] = data = PO.tick(hosts, [], util.now())
         self.assertEqual(data["unique_queued"], 130)
+        owner = U.Ident("u1", "user", frozenset({"read"}), "session", "")
+        admin = U.Ident("u0", "admin", frozenset({"read"}), "session", "")
+        self.assertEqual(PO.summary(data, owner)["my_unique_queued"], 130)
+        self.assertEqual(PO.summary(data, admin)["my_unique_queued"], 0)
         q = data["pools"][0]["queue"]
         items = PO.pool_queue_all("A", CF.pools()["A"], self.snap)
         self.assertEqual((q["items_total"], len(items), len(q["items"])), (128, 128, 120))
@@ -367,6 +723,23 @@ class JointCommitTest(JointBase, LargeTest):
         st["shared_lists"][1]["generation"] += 1
         self.assertFalse(list(PO.timeline_plan("domain", by_host)))
         self.assertEqual(PO.tick(hosts, [], util.now())["unique_queued"], 5)
+
+    def test_project_joint_specs(self):
+        from labmon import collect
+        hosts, ab = self.projections(3)
+        for h in hosts:
+            h["status"]["room"] = dict(vram_cap={"card": 16384})
+        work = dict(wst={h["id"]: h for h in hosts}, joint_nofit={})
+        raw = dict(jobs=[dict(name="row0", cmd="true # vram=24"), dict(name="row1", cmd="true # gpu=ModelX vram=4"),
+                         dict(name="row2", cmd="true")])
+        for at in (1, 2):
+            _, jobs = collect.parse_gpu_queue(raw, at)
+            work.update(worker_board_t=at, previous_nofit=work["joint_nofit"], joint_nofit={})
+            collect._joint_limits(dict(joint=dict(id=ab["joint"])), dict(consumers=list(work["wst"])), jobs, raw, work, [], at)
+        self.assertIn("24 GiB", jobs[0]["blocked_why"])
+        self.assertIn("型号", jobs[1]["blocked_why"])
+        self.assertEqual(jobs[2]["nofit_reason"], "unknown")
+        self.assertFalse(jobs[2].get("blocked_why"))
 
     def test_hardware_blocked_and_recovery(self):
         from labmon import collect, waits
@@ -581,8 +954,7 @@ class JointCommitTest(JointBase, LargeTest):
         self.snap["hosts"][0]["status"]["caps"] = [WC.DOMAIN_CAP]
         JT.refresh(self.snap)
         self.assertNotIn("nodeA", self.auth()["grants"][grant["joint"]]["hosts"])
-        with self.assertRaisesRegex(QC.QueueError, "暂未开放"):
-            QC._resolve_reg(None, "demo", "domain", "general.txt")
+        self.assertEqual(QC._resolve_reg(None, "demo", "domain", "general.txt")["joint_id"], reg["joint"]["id"])
 
     def test_transfer_checks_new_owner_scope(self):
         self.prefix = ""

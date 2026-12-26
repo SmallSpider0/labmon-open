@@ -837,9 +837,41 @@ function poolHeadText(host) {
   return t("member.page_pool_head_ext", {name: hostShort(host), n: ext.length});
 }
 // 共享车道（#581）的运行行写认领它的那台；那台失联（frozen）时所有权冻结，项目方可强制收回重跑或作废移除
-const awayText = j => !j.host ? "" : D.lanes.find(l => l.id === j.lane)?.shared
-  ? t("member.page_away_claimed", {host: hostShort(hostOf(j.host))}) + (j.frozen ? t("member.page_away_frozen") : "") : t("member.page_away_done", {host: hostShort(hostOf(j.host))});
-const jobLane = (j, l) => laneName(l, D.hosts) + (j.host ? t("member.page_paren", {text: awayText(j)}) : "");
+const laneJointBadge = l => (l && (l.joint || (Array.isArray(l.pools) && l.pools.length)))
+  ? `<span class="badge b-acc tag-sm joint-lane-badge" data-joint-lane="1">${esc(jointLaneLabel(l.pools, D.hosts))}</span>` : "";
+const laneJointHintHtml = l => jointHintHtml(l?.joint_hint, l?.joint_state);
+// 任务实际执行池/主机文案（严格只读真实 j.exec_pool / j.host，绝不拿首个候选池、wait_pool 或预测填充）
+function jobExecText(j, l = null) {
+  if (!j) return "";
+  const lane = l || D.lanes.find(x => x.id === j.lane) || null;
+  const ep = typeof j.exec_pool === "string" && j.exec_pool.trim() ? j.exec_pool.trim() : "";
+  const pName = ep ? jointPoolLabel(ep, D.hosts) : "";
+  const hName = j.host ? hostShort(hostOf(j.host)) : "";
+  if (pName) {
+    if (j.status === "running") {
+      return (hName ? t("member.page_exec_pool_host_run", {pool: pName, host: hName}) : t("member.page_exec_pool_run", {pool: pName}))
+        + (j.frozen ? t("member.page_away_frozen") : "");
+    }
+    return hName ? t("member.page_exec_pool_host_done", {pool: pName, host: hName}) : t("member.page_exec_pool_done", {pool: pName});
+  }
+  if (!j.host) return "";
+  return lane?.shared
+    ? t("member.page_away_claimed", {host: hName}) + (j.frozen ? t("member.page_away_frozen") : "")
+    : t("member.page_away_done", {host: hName});
+}
+function jobBlockedHtml(j) {
+  if (!j) return "";
+  const why = typeof j.blocked_why === "string" ? j.blocked_why.trim() : "";
+  const fallback = !why && j.nofit_reason ? waitStateMeta({nofit_reason: j.nofit_reason}).why : "";
+  const msg = why || fallback;
+  if (!msg) return "";
+  return `<div class="sm j-blk" data-nofit="${esc(j.nofit_reason || "")}">${esc(msg)}</div>`;
+}
+const awayText = j => jobExecText(j);
+const jobLane = (j, l) => {
+  const ex = jobExecText(j, l);
+  return laneName(l, D.hosts) + (ex ? t("member.page_paren", {text: ex}) : "");
+};
 // 车道跑的计划项（按开始先后）：车道不绑定实验，跑什么从任务得出；gshort 是计划项的简称（自动分组去掉结尾的 _）
 const holdDepEta = j => !!(j.deps && j.dur_src && j.dur_src !== "清单估时");
 const holdGuess = js => js.some(j => j.hold && !holdDepEta(j) && (j.status === "running" || j.status === "queued"));   // 有没写 after= 或无推演的占位任务：时长按估时猜

@@ -189,29 +189,107 @@ def joint_check(reg, fences, env_from=None):
     return dict(root=root, jobs=jobs, jobs_path=os.path.join(root, jobs), state=state, logs=logs)
 
 
-def _joint_add(directory, reg, fences, env_from):
+def _joint_unsettled(q):
+    """清单锁内检查未核验结果。已结算后残留的退出码不阻止空闲转换。"""
+    entries = set(os.listdir(q["state"]))
+    if any(f.endswith(_P.VERIFY_EXT) for f in entries):
+        return True
+    if not any(f.endswith(".rc") for f in entries):
+        return False
+    names = {name for name, _ in _P.parse_jobs(_C.read(q["jobs_path"], strict=True))}
+    pending = {name for name in names if not marked(entries, name)}
+    return bool(_OP._list_removable_marks(q["state"], pending, shared=True, keep_names=names, entries=entries))
+
+
+def _joint_edit(directory, req):
+    """持登记锁，空闲转换只接受看板已核实的原登记。重试逐字段确认，绝不重新初始化已有状态。"""
+    reg, fences = req["reg"], req["fences"]
     meta = _P.joint_meta(reg["joint"])
     path = os.path.join(directory, meta["id"] + ".json")
+    remove = req["op"] == "remove"
+    if os.path.lexists(path):
+        if _read_reg(path) != reg:
+            return {"refused": "changed"}
+        q = _joint_load(reg, fences)
+        with list_lock(q, required=True):
+            if remove:
+                if joint_current(q) or _joint_unsettled(q):
+                    return {"refused": "busy"}
+                os.unlink(path)
+                os.unlink(os.path.join(q["state"], _P.JOINT_STATE))
+            else:
+                joint_check(reg, fences, req.get("env_from"))
+        return {"registered": meta["id"]}
+    if remove:
+        return {"registered": meta["id"]}
+    root, jobs = reg["root"], reg["jobs"]
     dirs = reg_dirs()
-    if os.path.lexists(path) or any(matching_regs(d, reg["root"], reg["jobs"], by_file=True, aliases=True)
-                                    for d in dirs.values()):
-        raise ValueError("清单已有登记")
-    q = joint_check(reg, fences, env_from)
-    conflict = queue_state_conflict(q, _P.JOINT_KEY, dirs) or pool_refuse(q["jobs_path"], None, None)
-    if conflict or read_current(q["state"], strict=True):
-        raise ValueError(conflict or "清单仍在运行")
-    # 仅登记时允许初始化。之后缺文件不能解释成首次运行。
-    with list_lock(q, required=True):
-        st = q["state"]
-        os.makedirs(st, exist_ok=True)
-        if read_current(st, strict=True):
-            raise ValueError("清单仍在运行")
-        af = os.path.join(st, ATTEMPTS)
-        if not os.path.exists(af):
-            _C.write(af, "{}")
-        _C.write(os.path.join(st, "current"), "\n")
-        _C.write(os.path.join(st, _P.JOINT_STATE), meta["id"])
+    old = [(key, f, r) for key, d in dirs.items()
+           for f, r in matching_regs(d, root, jobs, by_file=True, aliases=True)]
+    if old:
+        key, _, prev = old[0]
+        if (len(old) != 1 or key == _P.JOINT_KEY or key != req.get("source")
+                or prev.get("project") != reg["project"] or prev.get("gpus")
+                or (prev["root"], prev["jobs"]) != (root, jobs)):
+            return {"refused": "changed"}
+    elif req.get("source"):
+        return {"refused": "changed"}
+    create = req.get("create")
+    if create:
+        if (create["root"], create["jobs"]) != (root, jobs) or any(not _P.user_fence_inside(root, prefix, True) for prefix in fences):
+            return {"refused": "path"}
+        if not _OP.run_op("queue_new", create).get("ok"):
+            return {"refused": "exists"}
+    try:
+        q = joint_check(reg, fences, req.get("env_from"))
+        if queue_state_conflict(q, _P.JOINT_KEY, dirs) or pool_refuse(q["jobs_path"], None, None):
+            return {"refused": "path"}
+        with list_lock(q, required=True):
+            st = q["state"]
+            os.makedirs(st, exist_ok=True)
+            if _cur_lines(st) or _joint_unsettled(q):
+                return {"refused": "busy"}
+            if os.path.lexists(os.path.join(st, _P.JOINT_STATE)):
+                return {"refused": "changed"}
+            return _joint_install(q, path, reg, old, req.get("par"))
+    except _OP._OpError:
+        return {"refused": "path"}
+    finally:
+        if create and not os.path.lexists(path):
+            _OP.op_queue_rollback_new(create)
+
+
+def _joint_install(q, path, reg, old, par):
+    """登记锁和清单锁内先核并发，再安装登记。失败时恢复原清单。"""
+    st, rid = q["state"], reg["joint"]["id"]
+    jp = os.path.realpath(q["jobs_path"])
+    reply = {"registered": rid}
+    edit = None
+    if par is not None:
+        try:
+            edit = _OP.checked_par_edit(jp, st, reg["project"], par)
+        except _OP._OpError as exc:
+            if exc.code == 400:
+                return {"refused": "cycle"}
+            raise
+        reply["old_par"] = _P.list_par(edit[0])
+    af = os.path.join(st, ATTEMPTS)
+    if not os.path.exists(af):
+        _C.write(af, "{}")
+    _C.write(os.path.join(st, "current"), "\n")
+    marker = os.path.join(st, _P.JOINT_STATE)
+    _C.write(marker, rid)
+    with contextlib.ExitStack() as rollback:
+        rollback.callback(os.unlink, marker)
+        if edit:
+            _OP._write_atomic(jp, edit[1])
+            rollback.callback(_OP._write_atomic, jp, edit[0])
         _C.write(path, json.dumps(reg))
+        rollback.callback(os.unlink, path)
+        if old:
+            os.unlink(old[0][1])
+        rollback.pop_all()
+    return reply
 
 
 def joint_update(req, holder, until, clock):
@@ -220,9 +298,8 @@ def joint_update(req, holder, until, clock):
     with reg_lock(required=True, timeout=10):
         os.makedirs(directory, exist_ok=True)
         op = req["op"]
-        if op == "register":
-            _joint_add(directory, req["reg"], req["fences"], req.get("env_from"))
-            return {"registered": req["reg"]["joint"]["id"]}
+        if op in ("register", "remove"):
+            return _joint_edit(directory, req)
         path = os.path.join(directory, "authority")
         prev = json.loads(_C.read(path, '{"generation":0}', strict=True))
         grants = {}
@@ -779,7 +856,7 @@ def joint_waiting(reqs, pool, host):
 
 
 def _joint_state(q):
-    """联合 current 始终存在，尾两列固化执行池和授权代次。拒绝半行、重复行和回退计数。"""
+    """联合 current 始终存在，第八、九列固化执行池和授权代次，未决启动末尾附 pending。拒绝半行、重复行和回退计数。"""
     st = q["state"]
     seen = _read_reg(os.path.join(st, ATTEMPTS))
     if any(type(n) is not int or n < 1 for n in seen.values()):
@@ -794,7 +871,7 @@ def _joint_state(q):
     for line in lines:
         p = line.split()
         c = _parse_cur_line(line)
-        if (len(p) != 9 or not p[1].isascii() or not p[1].isdigit() or not c or c[0] in names
+        if ((len(p) != 9 and not _P.pending_start(p)) or not p[1].isascii() or not p[1].isdigit() or not c or c[0] in names
                 or not c[4] or seen.get(c[0]) != c[4] or not _P._fin(_P.parse_epoch_tok(p[6]))
                 or p[7] not in q["joint"]["pools"] or not p[8].isdigit() or int(p[8]) < 1):
             raise ValueError("认领状态损坏")
@@ -912,6 +989,18 @@ def claim(q, name, host, t0):
     return att, why
 
 
+def mark_pending_start(q, cur):
+    """本机接管时只标记仍属于这次启动的 PID 0。正常握手中的行不能被人工收回。"""
+    with list_lock(q, required=True):
+        lines, bindings, _ = _joint_checked(q)
+        for i, claim in enumerate(bindings):
+            if claim == cur and not _P.pending_start(lines[i].split()):
+                lines[i] += " pending"
+                _put_cur(q["state"], lines)
+                return True
+    return False
+
+
 def confirm_claim(q, name, host, attempt, pid):
     """启动握手：起了进程后把自己那行启动中的 PID 0 换成真 PID（清单锁内；已换过的不再写，握手锁不上时下一轮 shared_round 补做）。
     行已不在（被 queue retry --force 隔离）返回 False，调用方停掉刚起的进程。"""
@@ -922,6 +1011,8 @@ def confirm_claim(q, name, host, attempt, pid):
             p = l.split()
             if is_claim(p, name, pid, host, attempt):
                 if p[1] != str(pid):
+                    if _P.pending_start(p):
+                        p.pop()
                     lines[i] = " ".join([p[0], str(pid)] + p[2:])
                     _put_cur(st, lines)
                 return True

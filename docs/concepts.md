@@ -55,7 +55,7 @@
 | 43 | 本地 `monitor.toml` 与看板同步 | `projsync.status` / `push` / `pull` / `sync` / `say` / `mark` / `base_of` | [→](concepts/core.md#c43) |
 | 44 | 项目归档、恢复与永久删除 | `projects.archive_block` / `archive` / `restore` / `archived` / `archived_msg` / `archived_rows` / `delete` | [→](concepts/core.md#c44) |
 | 45 | 等待放行请求：清单解析 | `worker.pure.parse_job_lines` / `parse_jobs` / `job_body` / `job_hints` / `NAME_RE` / `normalize_hold` | [→](concepts/worker.md#c45) |
-| 46 | 并行清单与并发窗口 | `worker.pure.PAR_RE` / `PAR_MAX` / `list_par` | [→](concepts/worker.md#c46) |
+| 46 | 并行清单与并发窗口 | `worker.pure.PAR_RE` / `PAR_MAX` / `list_par`、`worker.ops.checked_par_edit` | [→](concepts/worker.md#c46) |
 | 47 | 临时指令阻挡与截止检查 | `worker.pure.allowed_projects` / `project_hit` / `override_hit` / `cut_block` / `fits_before` / `cutoff` | [→](concepts/worker.md#c47) |
 | 48 | 项目暂时没实验（空闲告警） | worker 队列 `empty`、`collect._no_work` | [→](concepts/worker.md#c48) |
 | 49 | 配置文件安全写回与主机清单锁 | `config._blocks` / `_set_keys` / `_write_checked` | [→](concepts/core.md#c49) |
@@ -158,7 +158,7 @@
 | 146 | 账号、会话、令牌 | `users.check` / `ident` / `can_ops` | [→](concepts/access.md#c146) |
 | 147 | 路由权限单源表、HTTP 分派 | `serve.ROUTES`、`serve.route_of` | [→](concepts/access.md#c147) |
 | 148 | 对象所有权 | `users.owner_of` / `can_write_project` / `can_manage_project_lifecycle` / `can_manage_pool` / `need_room` / `can_manage_host` / `need_host_manage` / `is_non_owner_personal` / `can_host_project` / `need_host_project` / `need_project_read` / `need_project` / `need_host` / `need_list` / `need_reg` / `need_pause` / `need_holder` | [→](concepts/access.md#c148) |
-| 149 | 多用户/管理员快照投影 | `users.access`、`users.read_viewer`、`users._view_scope`、`users.record_filter`、`users.observation`、`objReadonly`/`isAdminRo*`/`personalOwnerTagHtml`/`canWrite`（common.js）、`viewScope`/`withScope`/`OTHER_PROJS`（overview_js/core.js）、`otherProjsDrawer`（overview_js/project.js）、`colabIsObserver`（overview_js/colab.js） | [→](concepts/access.md#c149) |
+| 149 | 多用户/管理员快照投影 | `joint.views`、`users.project_joint_view`、`users.access`、`users.read_viewer`、`users._view_scope`、`users.record_filter`、`users.observation`、`objReadonly`/`isAdminRo*`/`personalOwnerTagHtml`/`canWrite`（common.js）、`viewScope`/`withScope`/`OTHER_PROJS`（overview_js/core.js）、`otherProjsDrawer`（overview_js/project.js）、`colabIsObserver`（overview_js/colab.js） | [→](concepts/access.md#c149) |
 | 150 | 个人推送配置与发送及未配推送/未连 CLI 引导判定 | `push.preferences`、`service.set_user_push` / `user_push` / `push_view` / `user_push_test` / `notify` | [→](concepts/access.md#c150) |
 | 151 | 客户端分发、自动更新 | `dist.wheel` / `install_sh` / `skill_sync` | [→](concepts/access.md#c151) |
 | 152 | 页面身份裁剪 | `users.me` | [→](concepts/access.md#c152) |
@@ -202,7 +202,7 @@
 | 190 | macOS 轻量 POSIX 采集回退 | `worker/common.py` `posix_fallback_ok` / `parse_lstart` / `parse_boottime` / `MACOS_RESERVE_CPUS` | [→](concepts/worker.md#c190) |
 | 191 | 任务绑卡环境变量、ROCm 物理卡与 MPS 单逻辑卡互斥 | `worker/measure.py` `gpu_table` / `mps_gpu` / `accel_kind` / `recover_binding` / `accel_env` | [→](concepts/worker.md#c191) |
 | 192 | 项目页多主机/多卡调色板 | `CC`、`HIST_MAP`、`summaryChart`、`clipTipLines` | [→](concepts/ui.md#c192) |
-| 193 | 受控队列读写 API、路径围栏 | `storage.project_dirs` / `project_fence`、`queuectl.py` | [→](concepts/worker.md#c193) |
+| 193 | 受控队列读写 API、路径围栏 | `storage.project_dirs` / `project_fence`、`queuectl._check_registered` / `joint_fences`、`api._worker_pool_fit` | [→](concepts/worker.md#c193) |
 | 194 | 项目级「可用算力范围」动态求值与管理入口 | `projects.compute` / `compute_scope` / `compute_view` / `check_compute_target` / `set_compute` / `replace_compute_host` | [→](concepts/pool.md#c194) |
 | 195 | 全站分段进度条与主机页实测/记账竖标分离 | `segBar` | [→](concepts/ui.md#c195) |
 | 196 | GPU 竖柱阵列（组内页）与全站唯一主机卡片 | `gpuTiles`、唯一主机卡 `hostCard` + `hostGpuBlock` | [→](concepts/ui.md#c196) |
@@ -219,13 +219,13 @@
 | 207 | 新用户上手引导、未接本机轻提示 | `account.js`（`aiOnboardPrompt`、`aiPromptBox`）、`common.js`（`activeCliTokens`、`hasActiveCliToken`） | [→](concepts/ui.md#c207) |
 | 208 | 工作台滚动容器 | `pageScroller`、`scrollDrawerTo`、`frameFit` | [→](concepts/ui.md#c208) |
 | 209 | 调 `par` 提示 | worker `forecast.par_hints` | [→](concepts/worker.md#c209) |
-| 210 | 同盘域与联合清单资格、撤权 | `worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of` / `joint_meta`、`pool.joint_eligibility`、`joint.change`、`worker.queue.joint_left` | [→](concepts/pool.md#c210) |
+| 210 | 同盘域与联合清单资格、撤权 | `worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of` / `joint_meta`、`pool.joint_ready` / `joint_eligibility`、`joint.register` / `remove_locked` / `change`、`worker.queue.joint_left` | [→](concepts/pool.md#c210) |
 | 211 | 主机能力模型、功能需求声明 | `labmon/caps.py`（`host_caps`、`caps_of_entry`、`host_runtime`、`FEATURE_NEEDS`（含 `rocm_gpu`）、`supports`、`host_tags`、`CAP_PROFILES`、`host_unsupported`、`render_caps_matrix_md`） | [→](concepts/fleet.md#c211) |
 | 212 | 任务统一只读环境变量 | `worker.pure.TASK_ENV_KEYS` / `COLAB_TASK_ENV_KEYS` / `task_env` / `apply_task_env` | [→](concepts/worker.md#c212) |
 | 213 | 统一主机传输适配层与唯一远端队列操作模块 | `labmon/link.py`、`lan.targets` | [→](concepts/worker.md#c213) |
 | 214 | 前端主机展示原语 | `common.js`、`hostCard` / `hostGpuBlock`、`hostDrawer` | [→](concepts/ui.md#c214) |
 | 215 | 全站统一存储展示组件 | `storage.js`（`storageBar`、`storageTrendSvg`、`storageOverviewCard`、`driveOwnerCard`、`driveTab`、`colabDriveResRow`、`colabDriveDrawer`） | [→](concepts/ui.md#c215) |
-| 216 | 排队去重、单池投影与规格阻塞 | `worker.plan_view.row_key`、`plan_view.QueueRows`、`pool.pool_queue_all` / `joint_capacity`、`worker.pure.wait_state` | [→](concepts/pool.md#c216) |
+| 216 | 排队去重、单池投影与规格阻塞 | `worker.plan_view.row_key`、`plan_view.QueueRows`、`pool.pool_queue_all` / `_visible_count` / `joint_capacity`、`worker.pure.joint_spec` / `wait_state` | [→](concepts/pool.md#c216) |
 | 217 | Linux 看板进程 glibc 内存回收与 64 MiB arena 自诊 | `service.DEFAULT_MALLOC_ARENA_MAX` / `unit_text` / `_unit_has_arena_limit` | [→](concepts/core.md#c217) |
 | 218 | 单容器多卡模型并行运行时与异构混池调度收口 | `worker.pure.effective_excl` / `card_fit_rank` / `ANTI_FRAG_WAIT_S` / `shared_wait_tier` / `ext_other_vram_mb` / `ext_busy_cards` / `idle_gpu_cards` / `cfs_exempt_lane` / `SHM_MIN_GIB` / `shm_small_warn` | [→](concepts/pool.md#c218) |
 | 219 | 多卡主机与模型并行 GUI 展示 | `collect._enrich_job_gpu`、`common.js:gpuModelSummary` | [→](concepts/pool.md#c219) |

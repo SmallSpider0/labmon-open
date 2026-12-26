@@ -15,9 +15,9 @@ labmon queue ls --project <id> [--host <host|pool>] [--jobs <list>] [--all] [--f
 labmon queue par <pool[:<id>]|domain|host> <list> <N> [--project <id>] [--root <dir>]
 labmon queue add <pool[:<id>]|domain|host> <list> --project <id> --line "name | cmd" [--before <job>]
 labmon queue rm <pool[:<id>]|domain|host> <list> --project <id> --job <job> [--cascade-after] [--dry-run] [--force]
-labmon queue kill <pool[:<id>]|host> <job> [--project <id>] [--requeue]
+labmon queue kill <pool[:<id>]|domain|host> <job> [--project <id>] [--requeue]
 labmon queue retry <pool[:<id>]|domain|host> <list> --project <id> (--job <job> [...] [--force] | --all-failed)
-labmon queue log <pool[:<id>]|host> <list> <job> --project <id>
+labmon queue log <pool[:<id>]|domain|host> <list> <job> --project <id>
 labmon worker status <pool[:<id>]|host>
 labmon worker fit <pool[:<id>]|host> <dir> <list> --list --project <id>   # Check how many lanes fit
 labmon worker fit <host> <job>…                                            # Check whether jobs fit
@@ -26,9 +26,25 @@ labmon worker clean <host> [--project <id>] [--cache|--scratch] [--yes]    # Def
 labmon worker rm <pool[:<id>]|host> <dir> <list>                           # Remove stale registration
 ```
 
+### 同盘多池
+
+先用 `labmon host list --project P` 核对项目可用池，`labmon queue ls --project P` 找同类清单。已有联合清单只用 `domain` 和原清单名。没有自用机也能用。以下示例用同一份清单。
+
+```bash
+labmon queue new domain batch.txt --project P --pools auto --par 2
+labmon queue add domain batch.txt --project P --line "train1 | python train.py # gpus=2 vram=24"
+labmon queue ls domain --project P --jobs batch.txt
+labmon worker fit domain <dir> batch.txt --list --project P
+labmon queue par domain batch.txt 3 --project P
+```
+
+- `auto` 一次选定项目可用的共有池。跨盘时改用 `--pools A,B`，至少选两个同盘池。确保代码、数据、环境及状态目录在各池均可用，本机缓存用 `needs=` 准备。`gpus` 是单机卡数，`vram` 是每卡需求。`fit` 按待跑行列各池规格，不保证立即开跑。
+- 登记已有文件或把空闲的普通清单转成联合清单用 `labmon worker add domain <dir> batch.txt --project P --pools A,B`。有认领或待核验结果时先完成收尾。`worker rm domain <dir> batch.txt --project P` 仅撤登记。
+- `add/par/rm/retry/kill/log` 沿用登记，不再传 `--pools`。用原项目的一条 `labmon wait` 接收提醒，不复制任务、不分池轮询。见[联合清单诊断](alerts.md#联合清单)。
+
 - **Make all queue changes via `labmon queue *`**: validates syntax, duplicates, cycles, and window deadlocks, enforces directory scope, wakes sleeping workers, and writes atomically under lock. Never edit `.txt`/`.env` or delete `.failed` manually. After `project restore` or `worker rm`, `queue new --env-from <src>:<old.txt>` reuses the on-disk `.env` inside the same project scope and isolates `QUEUE_STATE`/`QUEUE_LOGS` (404 if absent).
 - **Failures and dropped rows**: failures leave `.failed` and are skipped; fix and run `labmon queue retry`. When dropping a row with `after=` downstreams, use `labmon queue rm ... --cascade-after` (preview with `--dry-run`) to remove transitive downstreams and stale markers while keeping `.done` and `afterany=` rows.
-- **Frozen claims on shared lists (offline/returned host)**: after verifying outputs, rerun with `labmon queue retry --force` or drop with `labmon queue rm --force` (supports `--cascade-after`/`--dry-run`). For active claims, run `labmon queue kill` first.
+- **Frozen claims on shared lists (offline/returned host，联合清单除外)**: after verifying outputs, rerun with `labmon queue retry --force` or drop with `labmon queue rm --force` (supports `--cascade-after`/`--dry-run`). For active claims, run `labmon queue kill` first.
 - For in-list reordering, legacy single-host migrations (`queue move`), and manual registration (`worker add`), see [Advanced and appendix](#advanced-and-appendix).
 
 ## Where files go

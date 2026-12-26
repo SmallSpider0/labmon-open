@@ -2600,7 +2600,7 @@ def _clean_plan_lane(ln: dict, own: set, *, people=None, hid=None, vis_hosts=Non
     if isinstance(jobs, list):
         out["jobs"] = [_clean_waiting_row(j, own, people=people, hid=hid, vis_hosts=vis_hosts,
                                           vis_pools=vis_pools, barriers=barriers)
-                       if isinstance(j.get("pos"), dict) else _clean_dependencies(j, own)
+                       if ln.get("joint") or isinstance(j.get("pos"), dict) else _clean_dependencies(j, own)
                        for j in jobs if isinstance(j, dict)]
     if "eta_reasons" in out:
         ers = clean_eta_reasons(out.get("eta_reasons"))
@@ -2700,6 +2700,8 @@ def _anon_waiting(w: dict, *, person=None, vis_hosts: set[str] | frozenset[str] 
         out["nofit_reason"] = nofit_reason
     if w.get("joint"):
         out["joint"] = True
+        if w.get("joint_status") in ("expected", "shared", "eligible", "nofit"):
+            out["joint_status"] = w["joint_status"]
     raw_sh = w.get("shared")
     if raw_sh:
         if isinstance(raw_sh, str):
@@ -3397,6 +3399,13 @@ def _clean_pool_refs(row: dict, vis_pools) -> dict:
     """本人清单在撤权后仍可能出现在主机快照。只保留共享标志，去掉无权限的池标识。"""
     if vis_pools is None:
         return row
+    if row.get("joint"):
+        row = {k: v for k, v in row.items() if k not in ("pools", "hosts", "joint_scope", "plan_meta", "fences",
+                                                          "joint_fences", "hold_key", "candidates", "allowed_pools")}
+        if isinstance(row["joint"], dict):
+            row["joint"] = row["joint"].get("id") or True
+        if row.get("exec_pool") not in vis_pools:
+            row.pop("exec_pool", None)
     return {k: (True if k in ("pool", "shared") and isinstance(v, str) and v != DOMAIN and v not in vis_pools else v)
             for k, v in row.items() if k != "wait_pool" or not v or v in vis_pools}
 
@@ -3745,7 +3754,8 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
 def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since: float | None = None, people=None, times=None,
               keep_others: bool | set[str] | frozenset[str] = False, exclude_projs: set[str] | None = None,
               plan_from: float | None = None, plan_until: float | None = None, plan_only: bool = False,
-              pin_plans: set[tuple[str | None, str | None]] | None = None, meta: dict | None = None) -> dict:
+              pin_plans: set[tuple[str | None, str | None]] | None = None, meta: dict | None = None,
+              vis_pools: set[str] | None = None) -> dict:
     """时间线占卡/纯 CPU 占用投影的唯一实现（#442/#528/#550/#1187/#1235/#1253，/overview.json、/api/overview/occ.json 与 /p/<id>/events.json 共用）：
     - keep_others=False（普通用户缺省）：本人项目条目原样保留；非本人项目条目保留时间区间、卡位、状态与协作可见成员名 person（无法解析时为 None），
       将 p/n/lane 脱敏为 None/「他人占用」/None 并剥离 after 等依赖明细，绝不泄露他人项目/任务/车道名。
@@ -3804,7 +3814,7 @@ def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since
                     item["pinned"] = True
                 cleaned.append(item)
             elif r.get("p") in own:
-                item = _clean_dependencies(r, own)
+                item = _clean_pool_refs(_clean_dependencies(r, own), vis_pools)
                 if is_pinned:
                     item["pinned"] = True
                 cleaned.append(item)
@@ -3936,13 +3946,13 @@ def _target_visible(target, pools, colab_pools):
 
 def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access | None = None,
                         my_pools: set[str] | None = None, my_colab_pools: set[str] | None = None,
-                        lang: str = "zh-CN") -> dict:
+                        lang: str = "zh-CN", joint_views: dict | None = None) -> dict:
     """先清除旧车道与算力摘要中的隐藏主机与未授权 Colab 池，再按成员权限裁剪池与静态主机（P1-9）。"""
     from . import colabpool as CLP
     blocked = acc.hidden if acc is not None else hidden
     mcp = my_colab_pools
 
-    if blocked or mcp is not None or p.get("pool_alerts"):
+    if blocked or mcp is not None or p.get("pool_alerts") or joint_views:
         p = dict(p)
         pool_meta = p.pop("pool_alerts_i18n", {})
         orig_msgs = p.get("alert_msgs") or []
@@ -3960,7 +3970,7 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
         for key in ("lanes", "quiet"):
             if isinstance(p.get(key), list):
                 p[key] = [
-                    ln for ln in p[key]
+                    _joint_row(ln, joint_views or {}, acc.hosts if acc else None) if isinstance(ln, dict) else ln for ln in p[key]
                     if not isinstance(ln, dict) or (
                         (not blocked or str(ln.get("host")) not in blocked)
                         and all(_target_visible(ln.get(k), my_pools, mcp) for k in ("host", "shared", "id"))
@@ -3972,6 +3982,10 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
     c = p.get("compute")
     if not isinstance(c, dict):
         return p
+    if my_pools is not None and acc is None and "pools" in c:
+        c = dict(c, pools=[x for x in c["pools"] if x in my_pools])
+    if my_pools is not None and "joint_groups" in c:
+        c = dict(c, joint_groups=[ids for group in c["joint_groups"] if len(ids := [x for x in group if x in my_pools]) >= 2])
     if blocked or mcp is not None:
         c = dict(c)
         if blocked:
@@ -5180,7 +5194,7 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
         visible, own, now=snap.get("generated"), since=since, people=people, times=times,
         keep_others=detail | slots if detail is not None else False,
         exclude_projs=exclude, plan_from=plan_from, plan_until=plan_until,
-        plan_only=plan_only, pin_plans=pin_plans, meta=meta,
+        plan_only=plan_only, pin_plans=pin_plans, meta=meta, vis_pools=set(pools) if pools is not None else None,
     )
 
 
@@ -5236,7 +5250,8 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
         rows = OV.occupancy(hosts, snap.get("projects") or [], since, now=_occ_now(snap), project=project)
         snap = {**snap, "occ": rows}
     if project is not None:
-        cleaned = clean_occ(snap["occ"], {project}, since=since)
+        cleaned = clean_occ({h: rows for h, rows in snap["occ"].items() if h in occ_hosts}, {project}, since=since,
+                            vis_pools=None if full_view(who) else set(_visible_pools(who)))
     elif who.role == "admin":
         detail = _admin_detail_hosts(who, snap, vis_hosts)
         cleaned = _overview_occ(
@@ -5371,7 +5386,7 @@ def view_pool_queue(
     has_more = (eff_offset + len(page)) < total
     out: dict = {
         "pool_id": pid,
-        "items": page,
+        "items": _joint_labels(page, who.lang),
         "total": total,
         "offset": eff_offset,
         "limit": eff_limit,
@@ -5490,11 +5505,92 @@ def pool_members(cfg: dict, users_map: dict) -> list[str]:
     return [name.lower() for name in users_map if _pool_member_account(name, cfg, users_map)]
 
 
-def _view_reg_queues(rows: list[dict] | None, projects: set[str] | None) -> list[dict] | None:
-    """联合登记仅用于内部授权，当前页面没有对应的操作和权限投影。"""
+def _joint_views(visible: set[str] | None, lang: str) -> dict:
+    from . import joint
+    return joint.views(visible, lang=lang) if joint.index_file().exists() else {}
+
+
+def _joint_row(row: dict, views: dict, hosts: set | None = None) -> dict:
+    meta = row.get("joint")
+    if not meta:
+        return row
+    rid = meta.get("id") if isinstance(meta, dict) else meta
+    clean = {k: v for k, v in row.items() if k not in ("pools", "allowed_pools", "joint_fences", "fences", "hosts", "plan_meta")}
+    clean.update(views.get(rid, dict(joint=rid, pools=[], joint_state="blocked")))
+    if rid not in views:
+        for key in ("root", "queue", "jobs", "read_via", "where"):
+            clean.pop(key, None)
+    if hosts is not None:
+        if clean.get("read_via") not in hosts:
+            clean.pop("read_via", None)
+        if "consumers" in clean:
+            clean["consumers"] = [h for h in clean["consumers"] if h in hosts]
+        if "consumer_spans" in clean:
+            clean["consumer_spans"] = {h: span for h, span in clean["consumer_spans"].items() if h in hosts}
+    return clean
+
+
+def project_joint_view(snap: dict, viewer: Ident, hidden: set[str]) -> dict:
+    """保留本人任务，先裁剪执行位置，再让项目统一过滤隐藏主机的告警、事件和历史。"""
+    if not any(ln.get("joint") for key in ("lanes", "quiet") for ln in snap.get(key) or [] if isinstance(ln, dict)):
+        return snap
+    visible = None if full_view(viewer) else set(_visible_pools(viewer))
+    acc = access(viewer) if viewer.role != "admin" else None
+    hosts = acc.hosts if acc else None
+    views = _joint_views(visible, viewer.lang)
+    out = dict(snap)
+    for key in ("lanes", "quiet"):
+        if key in snap:
+            out[key] = [_joint_row(ln, views, hosts) for ln in snap[key]]
+    lanes = {ln["id"]: ln for ln in out.get("lanes") or [] if ln.get("joint")}
+    if hosts is not None:
+        hidden.update(h for ln in snap.get("lanes") or [] if ln.get("joint") for h in ln.get("consumers") or () if h not in hosts)
+        hidden.update(h["id"] for h in snap.get("hosts") or () if h.get("pool_id") and h.get("id") not in (None, DOMAIN) and h["id"] not in hosts)
+        if isinstance(snap.get("compute"), dict):
+            comp = _clean_proj_compute({"compute": snap["compute"]}, acc=acc, my_pools=visible)["compute"]
+            if isinstance(comp.get("effective"), list):
+                comp["effective"] = [v for v in comp["effective"] if _target_visible(v, visible, None) and v not in hidden]
+            if isinstance(comp.get("options"), list):
+                comp["options"] = [o for o in comp["options"] if _target_visible(o.get("id"), visible, None) and o.get("id") not in hidden]
+            out["compute"] = comp
+    out["jobs"] = [dict(j) if j.get("lane") in lanes else j for j in snap.get("jobs") or []]
+    for job in out["jobs"]:
+        lane = lanes.get(job.get("lane"))
+        if not lane:
+            continue
+        if hosts is not None:
+            if job.get("host") and job["host"] != DOMAIN and job["host"] not in hosts:
+                hidden.add(job.pop("host"))
+            if isinstance(job.get("plan"), dict):
+                job["plan"] = _clean_waiting_row(job["plan"], {snap.get("id")}, vis_hosts=hosts, vis_pools=visible)
+        if visible is not None:
+            for key in ("exec_pool", "wait_pool", "pool_id"):
+                if job.get(key) not in visible:
+                    job.pop(key, None)
+        if job.get("status") == "queued" and not job.get("verify") and lane.get("joint_state") == "blocked":
+            job.update(blocked_why=i18n.t("cli.joint_blocked", viewer.lang), nofit_reason="no_consumer")
+        elif job.get("nofit_reason") == "no_consumer":
+            job.pop("blocked_why", None)
+            job.pop("nofit_reason", None)
+        elif job.get("blocked_why") and job.get("nofit_reason") in ("model", "profile"):
+            job["blocked_why"] = i18n.t("cli.joint_fit_" + job["nofit_reason"], viewer.lang)
+        elif viewer.lang == "en" and job.get("blocked_why") and job.get("nofit_reason") == "nofit":
+            job["blocked_why"] = i18n.t("cli.joint_spec", viewer.lang, count=job.get("ngpu") or job.get("gpu_n"), vram=job.get("vram_floor", 0))
+    return out
+
+
+def _view_reg_queues(rows: list[dict] | None, projects: set[str] | None, views: dict) -> list[dict] | None:
     if rows is None:
         return None
-    return [q for q in rows if "joint" not in q and (projects is None or q.get("project") in projects)]
+    out = []
+    for q in rows:
+        if projects is not None and q.get("project") not in projects:
+            continue
+        meta = q.get("joint")
+        if meta and (meta.get("id") if isinstance(meta, dict) else meta) not in views:
+            continue
+        out.append(_joint_row(q, views))
+    return out
 
 
 def _admin_proj_meta(snap: dict, pids: set[str]) -> dict[str, dict]:
@@ -5557,6 +5653,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     pool_view = pool_module.summary(snap.get("pool"), who, pool_map=pool_map, exclude_projs=exclude_projs)
     visible_map = _admin_pool_filter(who, pool_map)
     pool_ids = set(visible_map) if visible_map is not None else None
+    joint_views = _joint_views(pool_ids, who.lang)
     entries = _pool_entries(visible_map) if visible_map is not None else None
     if visible_map is not None:
         hidden.update(p["host_id"] for pid, p in pool_map.items() if pid not in visible_map)
@@ -5578,7 +5675,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
         if isinstance(h, dict) and str(h.get("id")) in vis_hosts
     ]
     if isinstance(snap.get("projects"), list):
-        out["projects"] = [_clean_proj_compute(p, hidden=hidden, my_pools=pool_ids, my_colab_pools=my_colab_pools, lang=who.lang) for p in snap["projects"]
+        out["projects"] = [_clean_proj_compute(p, hidden=hidden, my_pools=pool_ids, my_colab_pools=my_colab_pools, lang=who.lang, joint_views=joint_views) for p in snap["projects"]
                            if isinstance(p, dict) and p.get("id") in adm_projs]
     if isinstance(snap.get("archived"), list):
         out["archived"] = [a for a in snap["archived"] if isinstance(a, dict) and a.get("id") in adm_projs]
@@ -5587,7 +5684,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
         out["regs"] = [
             {
                 **x,
-                "queues": _view_reg_queues(x.get("queues"), None if str(x.get("host")) in detail_hosts else adm_projs),
+                "queues": _view_reg_queues(x.get("queues"), None if str(x.get("host")) in detail_hosts else adm_projs, joint_views),
             }
             for x in snap["regs"]
             if isinstance(x, dict) and str(x.get("host")) not in hidden
@@ -5742,6 +5839,24 @@ def _localize_project_alerts(projects: list, lang: str) -> list:
     return [_localize_project_alert(p, lang) if isinstance(p, dict) else p for p in projects]
 
 
+def _joint_labels(items: list[dict], lang: str) -> list[dict]:
+    """只翻译联合清单的系统状态。避免把匿名行的原始阻塞详情写回响应。"""
+    if lang != "en":
+        return items
+    out = []
+    labels = {}
+    for row in items:
+        if row.get("joint"):
+            reason = row.get("nofit_reason")
+            key = "joint_fit_" + reason if reason in ("offline", "drain", "unknown", "model", "profile") else (
+                "joint_nofit" if reason == "nofit" or row.get("state") == "nofit" else "joint_wait")
+            if key not in labels:
+                labels[key] = i18n.t("cli." + key, lang)
+            row = dict(row, why=labels[key])
+        out.append(row)
+    return out
+
+
 def _localize_view(out: dict, lang: str, *, raw_hosts: Iterable[Mapping[str, Any]] | None = None) -> dict:
     """按请求语言统一本地化总览视图的系统展示字段，并剥离内部 *_i18n 元数据（不修改原快照对象）。"""
     if isinstance(out.get("projects"), list):
@@ -5757,6 +5872,15 @@ def _localize_view(out: dict, lang: str, *, raw_hosts: Iterable[Mapping[str, Any
             out["fleet"] = {**fl, "ops": new_ops}
     if lang != "en":
         return out
+    pool = out.get("pool")
+    if isinstance(pool, dict) and pool.get("pools"):
+        cards = []
+        for card in pool["pools"]:
+            queue = card.get("queue")
+            if queue and queue.get("items"):
+                card = dict(card, queue=dict(queue, items=_joint_labels(queue["items"], lang)))
+            cards.append(card)
+        out["pool"] = dict(pool, pools=cards)
     if isinstance(out.get("hosts"), list):
         raw_by_id = {
             str(rh["id"]): rh
@@ -5832,6 +5956,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     person, _ = person_of(who.name)
     u_pools = _visible_pools(who)
     my_pool_ids = set(u_pools)
+    joint_views = _joint_views(my_pool_ids, who.lang)
     my_pools = _pool_entries(u_pools)
     people = _ProjectPeople(snap, u_pools)
     pool_view = PO.summary(snap.get("pool"), who, acc, pool_map=u_pools, people=people)
@@ -5847,16 +5972,16 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     storage_hosts.update(h["id"] for h in raw_hosts or () if member_owner(h) == who.name.lower())
     out["hosts"] = [_clean_host(h, acc.projects, lite=lite, show_storage=h["id"] in storage_hosts, vis_hosts=acc.hosts, vis_pools=my_pool_ids, my_colab_pools=my_colab_pools,
                                 shared_views=shared_views, people=people, times=times[h["id"]]) for h in snap.get("hosts") or [] if str(h.get("id")) in vis_hosts]
-    out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids, my_colab_pools=my_colab_pools, lang=who.lang) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
+    out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids, my_colab_pools=my_colab_pools, lang=who.lang, joint_views=joint_views) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
     out["ephemeral_ended"] = _ended_view(snap, acc.projects, my_colab_pools=my_colab_pools)
     out["colors"] = {k: v for k, v in (snap.get("colors") or {}).items() if k in acc.projects}
-    out["regs"] = [{**x, "queues": _view_reg_queues(x.get("queues"), acc.projects)}
+    out["regs"] = [{**x, "queues": _view_reg_queues(x.get("queues"), acc.projects, joint_views)}
                    for x in snap.get("regs") or [] if x.get("host") not in hidden
                    and _target_visible(x.get("host"), my_pool_ids, my_colab_pools)
                    and (x.get("host") in acc.hosts or any(q.get("project") in acc.projects for q in x.get("queues") or []))]
     for reg in out["regs"]:
-        if reg.get("host") not in storage_hosts and not is_entry(reg.get("host")):
+        if reg.get("host") == DOMAIN or (reg.get("host") not in storage_hosts and not is_entry(reg.get("host"))):
             reg.pop("home", None)
     occ = snap.get("occ")
     if isinstance(occ, dict):

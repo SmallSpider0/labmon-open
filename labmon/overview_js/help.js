@@ -202,6 +202,7 @@ const HELP_SECTIONS = [
             t("help.sec_pool_b1_2"),
             t("help.sec_pool_b1_3"),
             t("help.sec_pool_b1_4"),
+            t("help.sec_pool_b1_5"),
           ],
         },
         {

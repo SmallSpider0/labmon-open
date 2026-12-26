@@ -4086,3 +4086,31 @@ body.mini .sfoot .account-acts { flex-direction: column; gap: 2px; }
 @media (max-width: 640px) {
   .vscope-seg { max-width: 100%; overflow-x: auto; }
 }
+/* 同盘多池联合清单（排队分段筛选、撤权提示、新建表单） */
+.joint-badge, .joint-lane-badge { max-width: 100%; overflow-wrap: anywhere; }
+.joint-hint { margin: 6px 0; padding: 6px 10px; border-radius: 7px; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line)); background: color-mix(in srgb, var(--warn) 10%, var(--card)); color: var(--fg); }
+.joint-hint.is-blocked { border-color: color-mix(in srgb, var(--bad) 42%, var(--line)); background: color-mix(in srgb, var(--bad) 9%, var(--card)); }
+.rg-jhint { grid-column: 1 / -1; }
+.pq-seg { margin-left: 0; max-width: 100%; }
+.qn-fold { margin: 0 0 12px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); }
+.qn-fold > summary { cursor: pointer; user-select: none; }
+.qn-body { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; min-width: 0; }
+.qn-seg { flex-wrap: wrap; max-width: 100%; }
+.qn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
+.qn-fld { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 140px; }
+.qn-fld .ain { width: 100%; max-width: 100%; box-sizing: border-box; }
+.qn-par { flex: 0 1 92px; }
+.qn-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.qn-pill { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); font-size: 12.5px; cursor: pointer; user-select: none; max-width: 100%; overflow-wrap: anywhere; }
+.qn-pill input { margin: 0; flex: none; }
+.qn-pill.on { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: color-mix(in srgb, var(--accent) 12%, var(--card)); color: var(--fg); font-weight: 600; }
+.qn-note { line-height: 1.45; overflow-wrap: anywhere; }
+.qn-warn { color: var(--warn); }
+.qn-opt { margin-top: 2px; }
+.qn-opt-body { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+.qn-acts { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+@media (max-width: 640px) {
+  .qn-par { flex: 1 1 100%; }
+  .qn-acts .btn { flex: 1 1 100%; justify-content: center; }
+  .pq-seg button { padding: 4px 8px; font-size: 12px; }
+}

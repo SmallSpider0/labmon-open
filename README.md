@@ -64,8 +64,9 @@ ln -s /path/to/labmon/skills/lab-experiments ~/.claude/skills/lab-experiments
 
 ## 用法
 
-主机写在用户级主机清单 `~/.config/labmon/hosts.toml`（各项目共用，示例见 [examples/hosts.toml](examples/hosts.toml)；环境变量 `LABMON_HOSTS` 可改路径）。
-一篇论文 / 一个研究课题建一个项目，同课题的实验追加到原项目。课题代码根目录放一份 `monitor.toml`（逐项说明见 [examples/monitor.toml](examples/monitor.toml)）；项目页的车道按 `labmon worker add --project <id>`（或 `labmon queue new`）动态登记生成；项目特有的主机覆盖项写在 `[[hosts]] id = "…"` 下与主机清单合并（标量覆盖、`mounts` 按 `path`、`checks` 按 `id` 合并）。
+主机写在 `~/.config/labmon/hosts.toml`（示例见 [examples/hosts.toml](examples/hosts.toml)，可用 `LABMON_HOSTS` 覆盖）。同盘多池联合用 `labmon queue new domain <list> --project P --pools auto|A,B`（[联合清单](docs/worker.md#同盘联合清单)）。
+
+一篇论文 / 课题建一个项目，根目录放 `monitor.toml`（见 [examples/monitor.toml](examples/monitor.toml)）；车道由 `labmon worker add --project <id>`（或 `queue new`）动态登记；项目覆盖项写在 `[[hosts]] id = "…"` 下合并。
 
 ```bash
 labmon update                           # 从看板下载当前版本并更新命令行

@@ -4787,6 +4787,119 @@ def project_auth_scope_ro() -> dict:
     return p
 
 
+def overview_joint() -> dict:
+    """同共享盘多算力池联合认领合成快照（#1819 PR-4 离线预览与回归测试）。"""
+    d = overview()
+    d["hosts"] = [
+        _with_caps({
+            "id": "srv-east-1", "label": "东区节点 1", "pool_id": "pool-east", "pool_label": "东区 A 池",
+            "worker_up": True, "pool_exclusive": False, "lease_end": None, "done": [], "log": [],
+            "status": {"t": NOW, "info": {"gpus": [{"i": 0, "name": "RTX 4090", "used": 8000, "total": 24564, "util": 40}]},
+                       "running": [], "waiting": [], "overrides": [], "todo": []},
+        }, pool_label="东区 A 池"),
+        _with_caps({
+            "id": "srv-west-1", "label": "西区节点 1", "pool_id": "pool-west", "pool_label": "西区 B 池",
+            "worker_up": True, "pool_exclusive": False, "lease_end": None, "done": [], "log": [],
+            "status": {"t": NOW, "info": {"gpus": [{"i": 0, "name": "RTX 4090", "used": 2000, "total": 24564, "util": 10}]},
+                       "running": [], "waiting": [], "overrides": [], "todo": []},
+        }, pool_label="西区 B 池"),
+    ]
+    def _mk_wait(name, proj, rank, **extra):
+        return {"name": name, "project": proj, "root": "/shared/proj-a", "queue": "jobs/batch.txt",
+                "pool_rank": rank, "state": "wait", "gpu_n": 1, "since": NOW - 300, **extra}
+    east_items = [
+        _mk_wait("e1", "proj-a", 1, shared="pool-east"),
+        _mk_wait("e2", "proj-a", 2, shared="pool-east"),
+        _mk_wait("e3", "proj-a", 3, shared="pool-east"),
+        _mk_wait("j-exp", "proj-a", 4, shared="domain", joint="jreg-a", joint_status="expected", wait_pool="pool-east", generation=7),
+        _mk_wait("j-sh", "proj-a", 5, shared="domain", joint="jreg-a", joint_status="shared", generation=7),
+    ]
+    west_items = [
+        _mk_wait("w1", "proj-b", 1, shared="pool-west"),
+        _mk_wait("w2", "proj-b", 2, shared="pool-west"),
+        _mk_wait("w3", "proj-b", 3, shared="pool-west"),
+        _mk_wait("w4", "proj-b", 4, shared="pool-west"),
+        _mk_wait("j-exp", "proj-a", 5, shared="domain", joint="jreg-a", joint_status="eligible", generation=7),
+        _mk_wait("j-sh", "proj-a", 6, shared="domain", joint="jreg-a", joint_status="nofit", wait_pool="pool-west", generation=7),
+    ]
+    d["pool"] = {
+        "unique_queued": 9,
+        "pools": [
+            {
+                "id": "pool-east", "host_id": "pool:pool-east", "label": "东区 A 池", "exclusive": True, "admin_priority": False,
+                "online": 1, "total": 1, "gpus": 1, "free_gpus": 0, "sched_free_gpus": 0, "max_free_gpus": 0, "running": 1, "queued": 3,
+                "hosts": [{"id": "srv-east-1", "label": "东区节点 1", "online": True, "gpus": 1, "free_gpus": 0, "running": 1, "queued": 3}],
+                "queue": {"lists": 2, "claims": {"srv-east-1": 1}, "backlog": 5, "queued_total": 3, "joint_eligible": 2, "joint_waiting": 1,
+                          "items": east_items, "items_total": 5},
+                "my_stat": {"gpus": 1, "running": 1, "queued": 5, "weight": 1, "deserved_all": 0.5, "deserved_active": 0.5},
+            },
+            {
+                "id": "pool-west", "host_id": "pool:pool-west", "label": "西区 B 池", "exclusive": True, "admin_priority": False,
+                "online": 1, "total": 1, "gpus": 1, "free_gpus": 1, "sched_free_gpus": 1, "max_free_gpus": 1, "running": 0, "queued": 4,
+                "hosts": [{"id": "srv-west-1", "label": "西区节点 1", "online": True, "gpus": 1, "free_gpus": 1, "running": 0, "queued": 4}],
+                "queue": {"lists": 2, "claims": {}, "backlog": 6, "queued_total": 4, "joint_eligible": 2, "joint_waiting": 1,
+                          "items": west_items, "items_total": 6},
+                "my_stat": {"gpus": 0, "running": 0, "queued": 2, "weight": 1, "deserved_all": 0.5, "deserved_active": 0.5},
+            },
+        ],
+    }
+    d["sched"] = {
+        "unique_queued": 9, "cap_min": 30, "hl_h": 24, "use_sum": 1.0, "cuse_sum": 1.0, "contended": False, "crank_n": 1,
+        "projects": [
+            {"id": "proj-a", "person": "OWNER", "pk": "OWNER", "puse": 0.5, "w": 1, "use": 0.5, "cards": 1, "queued": 5, "waiting": 5, "wait_avg": None, "wait_n": 0, "focus": None, "paused": None},
+            {"id": "proj-b", "person": "ME", "pk": "ME", "puse": 0.5, "w": 1, "use": 0.5, "cards": 0, "queued": 4, "waiting": 4, "wait_avg": None, "wait_n": 0, "focus": None, "paused": None},
+        ],
+    }
+    d["projects"] = [
+        {
+            **d["projects"][0], "id": "proj-a", "title": "项目 A", "owner": "amy",
+            "compute": {"pools": ["pool-east", "pool-west"], "joint_groups": [["pool-east", "pool-west"]]},
+            "lanes": [{"id": "lane-j", "host": "domain", "label": "联合批", "root": "/shared/proj-a", "queue": "jobs/batch.txt",
+                       "shared": "domain", "joint": "jreg-a", "pools": ["pool-east", "pool-west"], "joint_state": "reduced",
+                       "joint_hint": "西区 B 池权限已收回，当前仅由东区 A 池承接", "run": 1, "unfinished": 3, "total": 4, "done": 1}],
+        },
+        {
+            **d["projects"][1], "id": "proj-b", "title": "项目 B", "owner": "amy",
+            "compute": {"pools": ["pool-east", "pool-west", "pool-gpu2", "pool-gpu3"], "joint_groups": [["pool-east", "pool-west"], ["pool-gpu2", "pool-gpu3"]]},
+            "lanes": [],
+        },
+    ]
+    d["regs"] = [
+        {"host": "domain", "label": "同盘联合", "state": "pool", "home": "/shared", "queues": [
+            {"project": "proj-a", "root": "/shared/proj-a", "jobs": "jobs/batch.txt", "joint": "jreg-a",
+             "pools": ["pool-east", "pool-west"], "joint_state": "reduced",
+             "joint_hint": "西区 B 池权限已收回，当前仅由东区 A 池承接"},
+        ]},
+    ]
+    return d
+
+
+def project_joint() -> dict:
+    """同共享盘多算力池联合认领项目页合成快照（单车道、实际 exec_pool 与阻塞原因）。"""
+    p = project()
+    p["hosts"] = [
+        {"id": "domain", "label": "同共享盘", "ok": True, "pool": True},
+        {"id": "srv-east-1", "label": "东区节点 1", "pool_id": "pool-east", "pool_label": "东区 A 池", "ok": True, "gpus": [{"i": 0, "name": "RTX 4090"}]},
+        {"id": "srv-west-1", "label": "西区节点 1", "pool_id": "pool-west", "pool_label": "西区 B 池", "ok": True, "gpus": [{"i": 0, "name": "RTX 4090"}]},
+    ]
+    p["lanes"] = [
+        {"id": "lane-j", "host": "domain", "label": "联合批", "type": "gpu_queue", "root": "/shared/proj-a", "queue": "jobs/batch.txt",
+         "shared": "domain", "joint": "jreg-a", "pools": ["pool-east", "pool-west"], "joint_state": "reduced",
+         "joint_hint": "西区 B 池权限已收回，当前仅由东区 A 池承接", "consumers": ["srv-east-1", "srv-west-1"],
+         "stale": False, "alive": True, "total": 3, "done": 0, "unfinished": 3, "running_n": 1, "par": 2},
+    ]
+    p["jobs"] = [
+        {"id": "j_run", "lane": "lane-j", "host": "srv-west-1", "exec_pool": "pool-west", "group": None, "hold": False,
+         "status": "running", "gpu_n": 1, "start_ts": NOW - 600, "elapsed_min": 10, "remaining_min": 20, "dur_min": 30, "eta_ts": NOW + 1200, "eta_source": "估时"},
+        {"id": "j_no_exec", "lane": "lane-j", "group": None, "hold": False, "status": "queued", "gpu_n": 1, "dur_min": 15, "est_min": 15, "dur_src": "清单估时"},
+        {"id": "j_blocked", "lane": "lane-j", "group": None, "hold": False, "status": "queued", "gpu_n": 2, "nofit_reason": "unknown",
+         "blocked_why": "当前未采集到目标池规格信息，稍后自动重试", "dur_min": 20, "est_min": 20, "dur_src": "清单估时"},
+    ]
+    p["groups"] = []
+    p["alerts"] = []
+    return p
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
@@ -4806,4 +4919,5 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "timeline_history_occ": timeline_history_occ,
          "overview_merge": overview_merge,
          "overview_auth_scope": overview_auth_scope, "project_auth_scope_ro": project_auth_scope_ro,
+         "overview_joint": overview_joint, "project_joint": project_joint,
          "overview_vram_unacct": overview_vram_unacct, "project_vram_unacct": project_vram_unacct}

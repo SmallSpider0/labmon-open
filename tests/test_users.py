@@ -3566,8 +3566,7 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
                 self.assertEqual(vu2["pool"], vu["pool"])
                 vc = U.view(bob, vu, acc_b)
                 self.assertEqual((vc["sched"]["projects"], vc["sched"]["crank_n"], vc["sched"]["cpeople_w"]), ([], 0, 0.0))
-                self.assertNotIn("people_w", vc["sched"])
-                self.assertNotIn("my_stat", vc["pool"]["pools"][0])
+                self.assertEqual(("people_w" in vc["sched"], "my_unique_queued" in vc["pool"], "my_stat" in vc["pool"]["pools"][0]), (False, False, False))
                 self.assertNotIn("Amy", json.dumps(vc["pool"], ensure_ascii=False))
                 # 无 user_stats 的旧格式快照严禁盲目透传原 my_stat 给其他查看者
                 bare = {"pools": [{"id": "p1", "host_id": "pool:p1", "label": "池1", "exclusive": True,
@@ -3661,18 +3660,17 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
             carol = U.Ident("carol", "user", frozenset({"read", "project"}), "session", "kc")
             boss = U.Ident("boss", "admin", frozenset({"read", "admin"}), "session", "ka")
             # 1. 归档独占 pk（bob 仅有 p-arch）保留在 cpeople_n=2, cpeople_w=3.0；仅归档项目二次投影同查看者幂等、跨 0 项目查看者归零
+            snap["pool"].update(unique_queued=1, _queue_counts=[(("p1",), {"p-arch": 1})])
             vb1 = U.view(bob, snap, U.Access({"p-arch"}, {"h-pub"}, {"h-pub"}))
-            self.assertEqual((vb1["sched"]["cpeople_n"], vb1["sched"]["cpeople_w"], vb1["sched"]["crank_n"]), (2, 3.0, 2))
+            self.assertEqual((vb1["pool"]["my_unique_queued"], vb1["sched"]["cpeople_n"], vb1["sched"]["cpeople_w"], vb1["sched"]["crank_n"]), (1, 2, 3.0, 2))
             vb2 = U.view(bob, vb1, U.Access({"p-arch"}, {"h-pub"}, {"h-pub"}))
-            self.assertEqual((vb2["sched"]["cpeople_n"], vb2["sched"]["cpeople_w"], vb2["sched"]["crank_n"]), (2, 3.0, 2))
+            self.assertEqual((vb2["pool"]["my_unique_queued"], vb2["sched"]["cpeople_n"], vb2["sched"]["cpeople_w"], vb2["sched"]["crank_n"]), (1, 2, 3.0, 2))
             vc = U.view(carol, vb1, U.Access(set(), {"h-pub"}, {"h-pub"}))
             self.assertEqual((vc["sched"]["cpeople_n"], vc["sched"]["cpeople_w"], vc["sched"]["crank_n"]), (0, 0.0, 0))
             self.assertNotIn("people_w", vc["sched"])
             # 2. 跨角色：管理员二次投影普通用户快照时剥离 my_stat/user_stats 与 sched 脱敏统计
             va_from_u = U.view(boss, vb1)
-            self.assertEqual(va_from_u["sched"]["crank_n"], 0)
-            self.assertNotIn("my_stat", va_from_u["pool"]["pools"][0])
-            self.assertNotIn("user_stats", va_from_u["pool"]["pools"][0])
+            self.assertEqual((va_from_u["sched"]["crank_n"], "my_unique_queued" in va_from_u["pool"], "my_stat" in va_from_u["pool"]["pools"][0], "user_stats" in va_from_u["pool"]["pools"][0]), (0, False, False, False))
             # 3. 管理员裁剪隐藏私有机重算：gpu_active 归 False，同时保留归档竞争者分母且绝不让 NaN 污染者重获 #1
             sc_priv = O.sched_view([h_pub, h_priv], [{"id": "p-amy"}], t_now, sw={"weight": {}}, pool_map={}, fcfg=None)
             sc_priv["pool_only"] = False

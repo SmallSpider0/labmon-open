@@ -34,7 +34,7 @@ from . import util
 from .records import tell
 from .state import file_sig, iter_rows, load_json, read_rows_since, save_json, snapshot, state_dir
 from .worker import pure as WP
-from .worker.sched import need_mb
+from .worker.sched import _card_cap, need_mb
 from .worker.common import CLAIM_CAP, DOMAIN_CAP, ovr_text
 from .worker.keepalive import ka_card_stuck, ka_reclaim_vram
 from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, admission_info, consumes, gpu_shares, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, renew_resume, same_list, shared_wait_tier, target_pause_hit, wait_state, waiting_gpu_n  # noqa: F401
@@ -306,6 +306,20 @@ def config_change(old: str, new: str) -> Iterator[None]:
         yield
 
 
+def joint_ready(sc: dict, chosen: dict, hs: list[dict], pm: dict, caps: Mapping[str, Collection[str]] | None) -> dict:
+    """登记与同盘候选共用整池检查，不能只凭一台可用主机开放整个池。"""
+    active = {str(h["id"]): h for h in hs if not h.get("returned")}
+    permitted = set(sc["pool_hosts"])
+    ready = {}
+    for pid, pc in chosen.items():
+        members = pc["active_hosts"]
+        if members and all(hid in permitted and hid in active and CF.home_key(active[hid]) == _dom_key(pc["worker_home"])
+                           and CP.supports(CP.host_caps(active[hid], pool_map=pm), "joint_claim")[0]
+                           and (caps is None or WP.joint_capable(caps.get(hid))) for hid in members):
+            ready[pid] = pc
+    return ready
+
+
 def joint_eligibility(project: str, requested: str | list[str], *, home: str | None = None,
                       root: str | None = None, jobs: str | None = None, env_from: str | None = None,
                       retired: Collection[str] = (), hosts: list[dict] | None = None,
@@ -319,6 +333,8 @@ def joint_eligibility(project: str, requested: str | list[str], *, home: str | N
     hs = CF.active_hosts() if hosts is None else hosts
     sc = scope(project) if scope else PJ.compute_scope(project, hosts=hs, pool_map=pm)
     allowed = set(sc["pools"]) - set(retired)
+    if isinstance(requested, str) and requested != "auto":
+        requested = [p.strip() for p in requested.split(",")]
     try:
         ids = WP.joint_pools(sorted(allowed) if requested == "auto" and not home else requested)
     except ValueError as exc:
@@ -330,23 +346,15 @@ def joint_eligibility(project: str, requested: str | list[str], *, home: str | N
             raise CF.ConfigError("联合范围含未授权或不存在的算力池")
         disks = {_dom_key(p["worker_home"]): p["worker_home"] for p in chosen.values()}
         if len(disks) != 1:
-            raise CF.ConfigError("所选算力池跨共享盘，请明确指定同盘池子集")
+            raise CF.ConfigError("所选算力池跨共享盘，请用 --pools A,B 指定同盘池子集")
         home_key, target = next(iter(disks.items()))
         if set(domain_reg_homes(project, snap)) - {home_key}:
             raise CF.ConfigError("项目已有域登记在另一共享盘")
     else:
         target = home
-    active = {str(h["id"]): h for h in hs if not h.get("returned")}
-    permitted = set(sc["pool_hosts"])
-    ready = {}
-    for pid, pc in chosen.items():
-        members = pc["active_hosts"]
-        if members and all(hid in permitted and hid in active and CF.home_key(active[hid]) == _dom_key(target)
-                           and CP.supports(CP.host_caps(active[hid], pool_map=pm), "joint_claim")[0]
-                           and (caps is None or WP.joint_capable(caps.get(hid))) for hid in members):
-            ready[pid] = pc
+    ready = joint_ready(sc, chosen, hs, pm, caps)
     if not home and len(ready) != len(ids):
-        raise CF.ConfigError("所选算力池没有在用主机或尚未整池支持联合协议")
+        raise CF.ConfigError("请确认所选池都有在用主机，并请管理员升级池内所有 worker")
     result = {"home": target, "pools": list(ready), "hosts": {h: p for p, pc in ready.items() for h in pc["active_hosts"]},
               "configs": list(ready.values()), "actor": actor}
     if root is not None or jobs is not None or env_from is not None:
@@ -1341,12 +1349,36 @@ def _held_why(held_v: str, rule: dict | None) -> str:
     return "池内节点均已暂停放行，恢复后继续认领"
 
 
+JOINT_NOFIT = frozenset(("nofit", *WP.JOINT_ERRORS))
+
+
+def joint_spec_key(spec: list, rid: str, name: str) -> tuple:
+    """硬件相同的任务共用诊断。依赖历史画像的任务须逐行、逐机核实。"""
+    if len(spec) > 2 and spec[2] == "model":
+        return ("model",)
+    if spec[0] and not spec[1]:
+        return ("profile", rid, name, spec[3] if len(spec) > 3 else None)
+    return ()
+
+
+def _profile_status(st: dict, check: tuple, count: int) -> str:
+    _, rid, name, tag = check
+    for lane in st.get("todo") or ():
+        if lane.get("joint") == rid:
+            req = (lane.get("requirements") or {}).get(name)
+            if req and len(req) == 4 and req[:2] == [count, 0] and req[3] == tag:
+                return req[2]
+    return "unknown"
+
+
 def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | None, floor: float,
-                   now: float) -> tuple[str | None, str | None]:
-    """只按允许主机的单机物理规格判定。空闲显存、临时占用和失联都不能证明永久不足。"""
+                   now: float, check: tuple = ()) -> tuple[str | None, str | None]:
+    """按允许主机的单机有效容量判定。临时占用和失联不能证明永久不足。"""
+    if check == ("model",):
+        return "model", WP.JOINT_ERRORS["model"]
     if not gpu_n or gpu_n <= 0 or not consumers:
         return None, None
-    unknown = offline = drain = False
+    unknown = offline = drain = missing = False
     for h in consumers:
         e = by_host.get(h) or {}
         st = e.get("status") or {}
@@ -1354,11 +1386,19 @@ def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | Non
             offline = True
             continue
         cards = _sched_gpus(st)
-        totals = [_num_or_none(c.get("total")) or 0 for c in cards]
-        if not cards or (floor and len(cards) >= gpu_n and not all(totals)):
+        caps = (st.get("room") or {}).get("vram_cap") or {}
+        totals = [_card_cap(dict(total=v, vram_cap=_num_or_none(caps.get(c.get("uuid")))))
+                  if (v := _num_or_none(c.get("total"))) else 0 for c in cards]
+        if not cards or (len(cards) >= gpu_n and not all(totals)):
             unknown = True
-        if len(cards) < gpu_n or (floor and sum(v >= need_mb(floor) for v in totals) < gpu_n):
+        if sum(1 for v in totals if v and (not floor or v >= need_mb(floor))) < gpu_n:
             continue
+        if check:
+            profile = _profile_status(st, check, gpu_n)
+            if profile != "history":
+                missing |= profile == "profile"
+                unknown |= profile != "profile"
+                continue
         if not _has_override(st, "drain", now):
             return None, None
         drain = True
@@ -1367,7 +1407,9 @@ def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | Non
     if offline:
         return "offline", "有允许的主机离线，等待恢复"
     if unknown:
-        return "unknown", "部分主机规格尚未确认"
+        return "unknown", "显存画像尚未确认，请填写每卡 vram 或等待采集" if check else "部分主机规格尚未确认"
+    if missing:
+        return "profile", WP.JOINT_ERRORS["profile"]
     spec = f"同机 {gpu_n} 张卡" + (f"，每卡至少 {floor:g} GiB，另留 1 GiB" if floor else "")
     return "nofit", f"所有允许池均无匹配主机，需要{spec}"
 
@@ -1892,6 +1934,14 @@ def _joint_items(rows: PV.QueueRows, regs: list[dict], now: float | None) -> dic
     _, plan, stuck, order = _pool_queue_plan(index, by_host)
     out: dict = {}
     t = now if now is not None else util.now()
+    # 同一份快照中相同登记、同池、同规格只判定一次。
+    checks: dict = {}
+    def capacity(rid, pid, members, count, floor, check):
+        key = rid, pid, count, floor, check
+        if key not in checks:
+            checks[key] = joint_capacity(by_host, members, count, floor, t, check)
+        return checks[key]
+
     for (_, p, pk, n), row in rows.pending.items():
         lane = row["lane"]
         rid = lane.get("joint")
@@ -1917,16 +1967,21 @@ def _joint_items(rows: PV.QueueRows, regs: list[dict], now: float | None) -> dic
         floor = req[1] if req else max((w.get("vram_floor", w.get("vram")) or 0 for _, w in cands), default=0)
         if req:
             item["gpu_n"] = req[0]
-        reason, why = joint_capacity(by_host, hosts, item.get("gpu_n"), floor, t)
+        check = joint_spec_key(req or [item.get("gpu_n"), floor], rid, n) if req or not item.get("est_host") else ()
+        reason, why = capacity(rid, None, hosts, item.get("gpu_n"), floor, check)
         if reason and not item.get("dep") and not item.get("held"):
-            state = "nofit" if reason == "nofit" else "paused" if reason == "drain" else "other"
+            state = "nofit" if reason in JOINT_NOFIT else "paused" if reason == "drain" else "other"
             item.update(state=state, backlog=False, nofit_reason=reason, why=why, start=None, pos=None, est_host=None)
         elif not reason and item.get("state") == "nofit":
             # 单台放不下不能覆盖同登记的其他可用主机。
             item.update(state="backlog", backlog=True, why="等待允许池认领")
         for pid in dests:
             if pid:
-                out.setdefault(pid, []).append(item)
+                local = [h for h in hosts if hosts[h] == pid]
+                local_reason, _ = capacity(rid, pid, local, item.get("gpu_n"), floor, check)
+                state = ("nofit" if local_reason in JOINT_NOFIT else "expected" if item.get("est_host") in local
+                         else "shared" if len(dests) > 1 else "eligible")
+                out.setdefault(pid, []).append(dict(item, joint_status=state))
     return out
 
 
@@ -2539,6 +2594,17 @@ def _is_redacted_pool_stats(p: dict) -> bool:
     return False
 
 
+def _redacted_self(p: dict, who_low: str) -> dict | None:
+    """仅当脱敏池中唯一的本人行属于当前查看者时返回该行。"""
+    rows = p.get("user_stats")
+    if not isinstance(rows, list) or not _is_redacted_pool_stats(p):
+        return None
+    matches = [r for r in rows if isinstance(r, dict) and r.get("self") is True]
+    if len(matches) == 1 and str(matches[0].get("user") or "").strip().lower() == who_low:
+        return matches[0]
+    return None
+
+
 def _derive_my_stat(p: dict, who_low: str) -> dict | None:
     """从单池完整快照提取普通成员本人的单池统计 my_stat（严格零他人明细，#1120/#1130）。
     若老格式快照缺少 user_stats 列表，返回 None 避免伪造 0 占用统计（前端自然降级为待刷新）；
@@ -2546,10 +2612,9 @@ def _derive_my_stat(p: dict, who_low: str) -> dict | None:
     raw_stats_obj = p.get("user_stats")
     if not isinstance(raw_stats_obj, list):
         return None
-    raw_stats: list[dict] = [r for r in raw_stats_obj if isinstance(r, dict)]
     if _is_redacted_pool_stats(p):
-        prev_self = next((r for r in raw_stats if r.get("self") is True), None)
-        if prev_self is None or str(prev_self.get("user") or "").strip().lower() != who_low:
+        prev_self = _redacted_self(p, who_low)
+        if prev_self is None:
             return None
         ms_obj = p.get("my_stat")
         if isinstance(ms_obj, dict):
@@ -2575,6 +2640,7 @@ def _derive_my_stat(p: dict, who_low: str) -> dict | None:
             out_red["crank"] = cr_r
             out_red["crank_n"] = cn_v
         return out_red
+    raw_stats: list[dict] = [r for r in raw_stats_obj if isinstance(r, dict)]
     me_row = next((r for r in raw_stats if str(r.get("user") or "").strip().lower() == who_low), None)
     shares_obj = p.get("shares")
     shares_list: list[dict] = [s for s in shares_obj if isinstance(s, dict)] if isinstance(shares_obj, list) else []
@@ -2793,7 +2859,7 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
     users_map, links, fcfg, owner_cache = context or stats_context()
 
     joint_items = _joint_items(rows, regs, t)
-    unique: set = set()
+    unique: dict[tuple, set[str]] = {}
     out_pools: list[dict] = []
     flags_by_host: dict[str, dict] = {}
     for pid, pcfg in pool_map.items():
@@ -2809,8 +2875,9 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
         pcfg = {**pcfg, "member_weights": CF.effective_weights(pcfg, pcfg.get("member_weights") or {}, users_map=users_map)}
         raw_items = _collect_pool_queue_items(pid, pcfg, by_host, regs, hviews=hviews, now=t, joint_items=joint_items)
         home = next((CP.shared_home_of_entry(by_host[h]) for h in pcfg["hosts"] if h in by_host), None)
-        unique.update(x.get("_request") or PV.queue_key(home, x.get("host"), x, x)
-                      for x in raw_items if not U.job_is_hold(x))
+        for x in raw_items:
+            if not U.job_is_hold(x):
+                unique.setdefault(x.get("_request") or PV.queue_key(home, x.get("host"), x, x), set()).add(pid)
         q_stats = _shared_stats(pid, pcfg, by_host, regs, hviews=hviews, now=t, raw_items=raw_items, rows=rows)
         u_stats, active_w, total_w, contended, crank_n, hl_h = _pool_user_stats(
             pcfg, by_host, hviews, raw_items, shares, projects=projects,
@@ -2847,7 +2914,38 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
             "queued": sum(h["queued"] for h in hviews if h["online"]),
             "queue": q_stats,
         })
-    return {"pools": out_pools, "unique_queued": len(unique)}
+    # 分页前按可见池组合和项目汇总，查看时按当前项目权限计数。
+    buckets: dict[tuple, dict[str, int]] = {}
+    for (_, project, _, _), ids in unique.items():
+        counts = buckets.setdefault(tuple(sorted(ids)), {})
+        counts[project or ""] = counts.get(project or "", 0) + 1
+    return {"pools": out_pools, "unique_queued": len(unique), "_queue_counts": list(buckets.items())}
+
+
+def _visible_count(source: dict, rows: list[dict], own: set[str], *, who_low: str | None = None) -> dict:
+    if "unique_queued" not in source:
+        return {}
+    visible = {p["id"] for p in rows}
+    if "_queue_counts" in source:
+        total = mine = 0
+        complete = True
+        for ids, counts in source["_queue_counts"]:
+            if not visible.intersection(ids):
+                continue
+            if isinstance(counts, int):  # 旧快照只有各池组合总数，不能推断个人排队
+                total += counts
+                complete = False
+            else:
+                total += sum(counts.values())
+                mine += sum(n for project, n in counts.items() if project in own)
+        return {"unique_queued": total, **({"my_unique_queued": mine} if complete else {})}
+    pools = source.get("pools") or []
+    if len(visible) == len(pools):
+        out = {"unique_queued": source["unique_queued"]}
+        if who_low and pools and "my_unique_queued" in source and all(_redacted_self(p, who_low) for p in pools):
+            out["my_unique_queued"] = source["my_unique_queued"]
+        return out
+    return {}
 
 
 def _scan_pool_activity(pid: str, *, snap: dict | None = None,
@@ -3308,7 +3406,7 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
     if who.role == "admin":
         if pool_map is None:
             pool_map = CF.pools()
-        out = dict(snap_pool)
+        out = {k: v for k, v in snap_pool.items() if k not in ("_queue_counts", "unique_queued", "my_unique_queued")}
         raw_adm = snap_pool.get("pools")
         if isinstance(raw_adm, list):
             pools_adm = []
@@ -3359,6 +3457,7 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
                     np["queue"] = nq
                 pools_adm.append(np)
             out["pools"] = pools_adm
+            out.update(_visible_count(snap_pool, pools_adm, U.admin_projects(who, accounts)))
         return out
     if snap_pool.get("error"):
         return None
@@ -3402,7 +3501,7 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
                 nq["items"] = U._waiting_rows(items, own_projs, people, None, vis_hosts, allowed_ids, shared=p["id"])
             np["queue"] = nq
         pools_out.append(np)
-    return {"pools": pools_out} if pools_out else None
+    return {"pools": pools_out, **_visible_count(snap_pool, pools_out, own_projs, who_low=who_low)} if pools_out else None
 
 
 # ---------- 算力池历史用量曲线（GET /api/pool/<id>/series.json，#1153） ----------

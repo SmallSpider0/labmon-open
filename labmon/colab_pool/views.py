@@ -766,6 +766,9 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
     if isinstance(viewer, U.Ident) and not U.full_view(viewer):
         projects = {str(proj_id)} if proj_id and U.can_write_project(viewer, str(proj_id)) else set()
         hidden, _ = U._host_visibility(viewer, snap, projects, my_colab_pools=allowed)
+    if isinstance(viewer, U.Ident):
+        snap = U.project_joint_view(snap, viewer, hidden)
+        out.update({k: snap[k] for k in ("quiet", "compute") if k in snap})
     hidden_hids, hidden_lids = _filter_pool_entries(allowed, snap, out, hidden)
     added_pool_data, loaded_pcfg = _restore_visible_pools(out, proj_id, allowed, snap)
     kept_lanes, kept_jobs = out["lanes"], out["jobs"]

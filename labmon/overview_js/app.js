@@ -861,6 +861,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("regto" in d && POP) { POP.to = d.regto; POP.err = null; return render(false); }   // 换到哪台
   if ("csmode" in d) return csAct("mode:" + t.value, d.p);                             // 项目可用算力：不限 / 指定范围
   if ("csel" in d) return csInput(t);                                                  // 项目可用算力：勾选主机或算力池
+  if ("qnSel" in d || "qnSingle" in d) return qnInput(t);                              // 同盘联合清单选池
   if ("adopt" in d && typeof ADOPT !== "undefined" && ADOPT) { ADOPT.sel[d.adopt] = t.checked; return render(false); }    // 接上卡的勾选
   if ("extf" in d) return extInput(t, "change");
   if ("annf" in d) return announceInput(t, "change");
@@ -903,6 +904,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.recp) return recoverInput(e.target, "input");
   if (e.target.classList?.contains("when-in")) whenInput(e.target);
   if (e.target.dataset?.cf && e.target.type !== "checkbox") cfgInput(e.target, "input");
+  if (e.target.dataset?.qnf) return qnInput(e.target);
   if (e.target.dataset?.extf && e.target.type !== "checkbox") extInput(e.target, "input");
   if (e.target.dataset?.upickQ) userPickerSearch(e.target);
   if (e.target.dataset?.plf && e.target.type !== "checkbox") poolInput(e.target, "input");
@@ -986,6 +988,11 @@ document.addEventListener("toggle", e => {
   if (e.target.matches?.("details[data-extshare]") && typeof EXT !== "undefined" && EXT) EXT.shareOpen = e.target.open;  // 外部主机抽屉「归属与共享成员」开合
   if (e.target.matches?.("details[data-extkey]") && typeof EXT !== "undefined" && EXT) EXT.keyOpen = e.target.open;  // 外部主机抽屉「安装命令 / 公钥授权」开合
   if (e.target.matches?.("details[data-extmanual]") && typeof EXT !== "undefined" && EXT) EXT.manualOpen = e.target.open;  // 接入主机抽屉「手动填写主机配置」开合
+  if (e.target.matches?.("details[data-qn-fold]")) {
+    const pid = e.target.dataset.qnFold;
+    if (pid && typeof QN !== "undefined" && QN[pid]) QN[pid].open = e.target.open;
+    return;
+  }
   if (e.target.matches?.("details[data-pfold]")) {
     const k = e.target.dataset.pfold;
     if (k) {
@@ -1142,6 +1149,8 @@ document.addEventListener("click", e => {
   if (phRetry) return poolHistAct("retry", phRetry.dataset.pid, "1");
   const pgf = e.target.closest?.("[data-pool-gf]");
   if (pgf) return poolSetGpuFilter(pgf.dataset.pid, pgf.dataset.poolGf || "");
+  const pqf = e.target.closest?.("[data-pqf]");
+  if (pqf) return poolQueueFilterSet(pqf.dataset.pid, pqf.dataset.pqf || "all");
   const chTab = e.target.closest?.("[data-ch-tab]");
   if (chTab) return colabHistAct("tab", chTab.dataset.cpid, chTab.dataset.chTab);
   const chRng = e.target.closest?.("[data-ch-range]");
@@ -1250,6 +1259,14 @@ document.addEventListener("click", e => {
         render("keep");
       }
       return;
+    }
+    if (key.startsWith("qn:grp:")) {
+      FFOCUS = trig;
+      return qnAct("grp:" + val, key.slice(7));
+    }
+    if (key.startsWith("qn:pool:")) {
+      FFOCUS = trig;
+      return qnAct("single:" + val, key.slice(8));
     }
     if (key === "ann:scope") {
       FFOCUS = trig;
@@ -1532,6 +1549,8 @@ document.addEventListener("click", e => {
   if (rgb) { if (!rgb.disabled) regAct(rgb.dataset.reg, rgb.dataset); return; }
   const csb = e.target.closest?.("[data-cs]");
   if (csb) { if (!csb.disabled) csAct(csb.dataset.cs, csb.dataset.p); return; }
+  const qnb = e.target.closest?.("[data-qn-act]");
+  if (qnb) { if (!qnb.disabled) qnAct(qnb.dataset.qnAct, qnb.dataset.p); return; }
   const exb = e.target.closest?.("[data-ext]");
   if (exb) { if (!exb.disabled) extAct(exb.dataset.ext, exb.dataset); return; }
   const swk = e.target.closest?.("[data-swk]");

@@ -176,6 +176,62 @@ class JointWorkerTest(JointBase, LargeTest):
         self.assertTrue((self.st / "one.done").exists())
         self.assertFalse(self.m.queue.joint_current(q))
 
+    def test_unconfirmed_launch_keeps_window(self):
+        self.register("one|while [ ! -f release ]; do sleep 0.05; done # gpus=0", "two|true # gpus=0")
+        with mock.patch.object(self.a, "_confirm_start", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.a.tick([self.q], True)
+        child, = self.a._procs.values()
+        try:
+            self.assertIsNone(child.poll())
+            restarted = self.hosts.worker(self.a.host)
+            q, = restarted.registry()
+            other, = self.b.registry()
+            (self.st / "one.a2.rc").write_text("0")
+            for code in (None, "", "--1"):
+                if code is not None:
+                    (self.st / "one.a1.rc").write_text(code)
+                restarted.shared_round(q, self.m.list_jobs(q))
+                self.assertIsNone(self.m.claim(other, "two", self.b.host, self.now)[0])
+                cur, = self.m.queue.joint_current(q)
+                self.assertEqual((cur[0], cur[1], cur[4]), ("one", 0, 1))
+                self.assertFalse((self.st / "one.verify").exists())
+        finally:
+            (self.root / "release").touch()
+            child.wait(timeout=10)
+        restarted.shared_round(q, self.m.list_jobs(q))
+        self.assertTrue((self.st / "one.done").exists())
+        self.assertEqual(self.m.claim(other, "two", self.b.host, self.now)[0], 1)
+
+    def test_unconfirmed_manual_retry(self):
+        from labmon import queuectl
+        self.register("one|true # gpus=0", "two|true # gpus=0")
+        self.assertEqual(self.m.claim(self.q, "one", self.a.host, self.now)[0], 1)
+        self.enterContext(mock.patch.object(queuectl.LK.SSHLink, "op", side_effect=self.local_op))
+        args = (None, "demo", "domain", "jobs.txt", ["one"])
+        with self.assertRaises(queuectl.QueueError):
+            queuectl.retry_jobs(*args, force=True)
+        restarted = self.hosts.worker(self.a.host)
+        q, = restarted.registry()
+        restarted.shared_round(q, self.m.list_jobs(q))
+        listing = queuectl.ls_queues(None, "demo", host="domain")
+        self.assertTrue(listing["queues"][0]["rows"][0]["pending_start"])
+        self.assertIn("启动未决", listing["out"])
+        with self.assertRaisesRegex(queuectl.QueueError, "确认.*退出"):
+            queuectl.retry_jobs(*args)
+        with self.assertRaises(queuectl.QueueError):
+            queuectl.rm_jobs(*args, force=True)
+        self.assertIsNone(self.m.claim(q, "two", self.a.host, self.now)[0])
+        code = self.st / "one.a1.rc"
+        code.write_text("0")
+        with self.assertRaisesRegex(queuectl.QueueError, "已收到本次退出码"):
+            queuectl.retry_jobs(*args, force=True)
+        code.unlink()
+        result = queuectl.retry_jobs(*args, force=True)
+        self.assertEqual(result["forced"][0]["attempt"], "a1")
+        self.assertFalse(self.m.queue.joint_current(q))
+        self.assertEqual(self.m.claim(q, "two", self.a.host, self.now)[0], 1)
+        self.assertFalse(self.m.settle(q, "one", 0, self.a.host, 1, [(".done", "")]))
+
     def test_restart_before_first_status(self):
         self.register("one|true # gpus=0", "two|true # gpus=0")
         self.assertEqual(self.m.claim(self.q, "one", self.a.host, self.now)[0], 1)
@@ -332,6 +388,20 @@ class JointWorkerTest(JointBase, LargeTest):
         pending, = pool.pool_queue_all("A", config.pools()["A"], dict(hosts=hosts))
         self.assertEqual((pending["state"], pending["nofit_reason"]), ("other", "offline"))
 
+    def test_joint_spec_to_pool(self):
+        from labmon import pool
+        self.register("big|true # vram=24", "model|true # gpu=ModelX vram=4", "missing|true", pools=["A", "B"])
+        hosts = []
+        for w in (self.a, self.b):
+            st = self.forecast_status(w, {})
+            st["room"]["vram_cap"] = {st["info"]["gpus"][0]["uuid"]: 16 * 1024}
+            hosts.append(dict(id=w.host, status=st, worker_up=True, home=str(self.home)))
+        for entry in pool.tick(hosts, [], self.now)["pools"][:2]:
+            items = {r["name"]: r for r in entry["queue"]["items"]}
+            self.assertEqual(items["big"]["joint_status"], "nofit")
+            self.assertIn("型号", items["model"]["why"])
+            self.assertEqual(items["missing"]["nofit_reason"], "profile")
+
     def test_component_proxy_only_receives_specs(self):
         self.register("left|true # vram=4 est_min=10 excl=gpu", pools=["A", "B"])
         other = self.root / "other.txt"
@@ -430,7 +500,12 @@ class JointWorkerTest(JointBase, LargeTest):
         rec = short("first")
         self.assertEqual(rec["c_spans"], [[rec["t0"], rec["t0"] + 5]])
         self.assertEqual(rec["c_gpu_s"], 5)
-        rec = short("second", claim=True)
+        w._add_running(running_entry("one", "demo", ["second-card"], t0=self.hosts.now()), new=True)
+        rec = short("running", claim=True)
+        self.assertEqual(rec["c_spans"], [[rec["t0"], rec["t0"] + 5]])
+        self.assertEqual(rec["c_gpu_s"], 5)
+        w.running.clear()
+        rec = short("second")
         self.assertEqual(rec["c_spans"], [])
         self.assertEqual(rec.get("c_gpu_s", 0), 0)
 

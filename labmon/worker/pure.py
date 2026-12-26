@@ -157,6 +157,16 @@ def shared_host_of(key):
     return base if is_shared_host(base) else None
 
 
+def pending_start(fields):
+    """只有接管方标过的联合 PID 0 行才可人工收回。"""
+    return len(fields) == 10 and fields[1] == "0" and fields[9] == "pending"
+
+
+def valid_exit(rc):
+    """空文件或写到一半的退出码不能证明本次进程已结束。"""
+    return bool(rc and re.fullmatch(r"-?[0-9]+", rc))
+
+
 def attempt_tok(n):
     """current 一行第 6 段：共享认领是这一行的第几次（attempt），写成 a<N>（#581）；普通清单不写这一段。"""
     return "a%d" % int(n)
@@ -1665,6 +1675,24 @@ def _norm_cr_spec(raw):
     return round(min(float(CONC_MAX), float(raw)), 2) if (_fin(raw) and float(raw) > 1.05) else None
 
 
+JOINT_ERRORS = {
+    "model": "联合清单不支持 gpu 型号限制，请按池限定",
+    "profile": "缺少显存画像，请填写每卡 vram",
+}
+
+
+def joint_spec(h, est=None):
+    """联合规格。前两项保留卡数和声明下限，只有限制型号或需要画像时附加判定。"""
+    count, floor = h["ngpu"], h.get("vram") or 0
+    gpu = h.get("gpu")
+    if h.get("gpu_conflict") or (isinstance(gpu, str) and gpu.lower() not in ("", "cpu", "none")):
+        return [count, floor, "model"]
+    if count and not floor:
+        state = "unknown" if est is None else "history" if est.get("vram") else "profile"
+        return [count, floor, state, h.get("tag")]
+    return [count, floor]
+
+
 def job_spec(info, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
     """构造准入核心 place 认的任务规格 dict（as_job 与推演队列共用，含 dur/durk/cut/util/c_ref/v_tail/deps/gang）。"""
     hold = is_hold(n)
@@ -1676,14 +1704,11 @@ def job_spec(info, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
     q_meta = h.get("q")
     ngpu = h["ngpu"]
     if isinstance(q_meta, dict) and q_meta.get("joint") and not hold:
-        gpu_hint = h.get("gpu")
-        gpu_txt = gpu_hint.lower() if isinstance(gpu_hint, str) else ""
-        if h.get("gpu_conflict") or gpu_txt not in ("", "cpu", "none"):
-            extra["joint_error"] = "联合清单不支持 gpu 型号限制，请按池限定"
-        elif isinstance(ngpu, int) and ngpu > 0:
-            extra["vram_floor"] = h.get("vram") or 0.0
-            if not extra["vram_floor"] and not est.get("vram"):
-                extra["joint_error"] = "缺少显存画像，请填写每卡 vram"
+        spec = joint_spec(h, est)
+        if ngpu:
+            extra["vram_floor"] = spec[1]
+        if len(spec) > 2 and spec[2] in JOINT_ERRORS:
+            extra["joint_error"] = JOINT_ERRORS[spec[2]]
     u_val = _positive_util(est.get("util")) if isinstance(ngpu, int) and ngpu > 0 else None
     cr_val = _norm_cr_spec(c_ref) if isinstance(ngpu, int) and ngpu > 0 else None
     return {**extra, "name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,

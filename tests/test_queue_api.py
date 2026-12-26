@@ -1994,6 +1994,25 @@ class QueueCliTest(SmallTest):
             with self.assertRaises(ValueError):
                 CLI.parse_queue_target(bad)
 
+    def test_joint_cli(self):
+        with mock.patch.object(CLI, "_call", return_value={"ok": True, "out": ""}) as call:
+            for pools in ("auto", "A,B"):
+                self.assertEqual(CLI.cmd_queue(["new", "domain", "batch.txt", "--project", "demo", "--pools", pools, "--par", "2"]), 0)
+                self.assertEqual(call.call_args.args[2]["pools"], pools)
+            self.assertEqual(CLI.cmd_queue(["ls", "domain", "--project", "demo"]), 0)
+            self.assertIn("host=domain", call.call_args.args[1])
+
+    def test_joint_worker_cli(self):
+        with mock.patch.object(CLI.dist, "version", return_value="test"):
+            parser = CLI._main_parser()
+        with mock.patch.object(CLI.client, "run", return_value=0) as run:
+            for cmd, flags, field, value in (("add", ["--pools", "A,B"], "pools", "A,B"), ("fit", ["--list"], "list", True)):
+                args = parser.parse_args(["worker", cmd, "domain", "/shared/demo", "batch.txt", "--project", "demo", *flags])
+                self.assertEqual(CLI._cmd_worker(parser, args), 0)
+                verb, path, body = run.call_args.args
+                self.assertEqual((verb, path, body[field]), ("POST", "/api/worker/" + cmd, value))
+                self.assertEqual(body["args"], ["/shared/demo", "batch.txt"])
+
     def test_cmd_queue_calls(self):
         calls = []
 
