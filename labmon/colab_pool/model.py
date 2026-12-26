@@ -1556,14 +1556,21 @@ def web_binding(name, card):
 
 
 def session_key(item, cards):
-    """从供给侧原始会话恢复池内键。名称相同不能替代已绑定的网页端点。"""
+    """网页卡沿用收编证明，普通托管卡仅在丢名且完整端点唯一时恢复原键。"""
+    raw_name = str(item.get("name") or "").strip()
     endpoint = item.get("endpoint")
-    if valid_endpoint(endpoint):
-        key = web_session_key(endpoint)
-        card = cards.get(key) or {}
-        if web_binding(key, card) and card["endpoint"] == endpoint:
+    if not valid_endpoint(endpoint):
+        return raw_name
+    matches = [(k, c) for k, c in cards.items() if c.get("endpoint") == endpoint]
+    if len(matches) == 1:
+        key, card = matches[0]
+        if web_binding(key, card):
             return key
-    return str(item.get("name") or "").strip()
+        if (raw_name == "?" and is_managed_session_name(key) and not card.get("adopted")
+                and not card.get("identity_conflict") and card.get("attach_by") != "endpoint"
+                and not any(card.get(k) and item.get(k) and card[k] != item[k] for k in ("instance_id", "origin_op_id"))):
+            return key
+    return raw_name
 
 
 def unnamed_session_count(sessions: Sequence[Mapping[str, Any]], cards=None) -> int:
@@ -1744,7 +1751,8 @@ def _sessions_snapshot_trustworthy(
         if instance:
             instances.add(instance)
         if name == "?":
-            if not endpoint or any(item.get(k) for k in ("origin_op_id", "managed", "adopted")):
+            if not endpoint or any(item.get(k) for k in ("origin_op_id", "managed", "adopted")) or any(
+                    c.get("endpoint") == endpoint for c in cards.values()):
                 return reject
         else:
             named[name] = item

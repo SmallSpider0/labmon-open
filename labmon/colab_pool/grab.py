@@ -1384,6 +1384,23 @@ def _remove_warm_card(conn, grab, name, now):
     return card
 
 
+def _reclaimed_but_live(pid, card, now):
+    """旧守护可能只丢了本地名称，当前列表仍见原端点时保留租约等待复核。"""
+    from .. import agent as AG
+
+    endpoint = card.get("endpoint")
+    if not valid_endpoint(endpoint):
+        return False
+    pstat = AG.provider_status(pid, t=now, strict_read=True)
+    return any(s.get("endpoint") == endpoint for s in pstat.get("sessions") or ())
+
+
+def _record_probe_error(card, detail, now):
+    card["probe_error_count"] = int(card.get("probe_error_count") or 0) + 1
+    card["last_probe_error"] = detail or "probe_error"
+    card["last_probe_error_at"] = round(now, 3)
+
+
 def _handle_launch_worker_ack(
     pid: str,
     op_id: str,
@@ -1443,7 +1460,11 @@ def _handle_launch_worker_ack(
             hid = str(card.get("host_id") or "")
             iid = str(card.get("instance_id") or "") or None
 
-            if ok and card.get("state") == "launching":
+            if err_kind == "reclaimed" and _reclaimed_but_live(pid, card, now):
+                _record_probe_error(card, "probe_error", now)
+                out.update(action="probe_retry", status="probe_error", session_name=eff_sname, host_id=hid, instance_id=iid)
+                _save_grab_in_tx(conn, pid, pstate, grab, now)
+            elif ok and card.get("state") == "launching":
                 ep_rec = load_json(EP._file(hid), None) if hid else None
                 # 彻底删除 body.get("online") 旁路，仅认服务端真实落盘且凭证匹配的 _ephemeral_matches_launch_card
                 agent_online = _ephemeral_matches_launch_card(ep_rec, card)
@@ -1677,12 +1698,10 @@ def _handle_keepalive_ack(pid: str, op_id: str, body: Mapping[str, Any], now: fl
             if id_mismatch:
                 out["ignored_instance_mismatch"] = True
                 out["action"] = "ignored_instance_mismatch"
-            elif ka_status == "probe_error":
+            elif ka_status == "probe_error" or (ka_status == "reclaimed" and _reclaimed_but_live(pid, card, now)):
                 # 网络/代理/API 探测瞬断：绝不停掉正在训练的实例，仅记录观测与计数等待退避复核
-                card["probe_error_count"] = int(card.get("probe_error_count") or 0) + 1
-                card["last_probe_error"] = detail or err_kind or "probe_error"
-                card["last_probe_error_at"] = round(now, 3)
-                out["action"] = "probe_retry"
+                _record_probe_error(card, "probe_error" if ka_status == "reclaimed" else detail or err_kind, now)
+                out.update(action="probe_retry", status="probe_error", alive=None)
             elif ka_status == "reclaimed":
                 popped = _remove_warm_card(conn, grab, sname, now)
                 grab.get("adopted_sessions", {}).pop(sname, None)
