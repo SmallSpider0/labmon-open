@@ -12,15 +12,17 @@ from unittest.mock import Mock, patch
 from labmon import collect as COL
 from labmon import config as C
 from labmon import fleet as F
+from labmon import fleetboot as FB
 from labmon import fleetgrab as FG
 from labmon import fleetops as FO
 from labmon import lease as LS
 from labmon import overview as O
 from labmon import platform as P
+from labmon import records as REC
 from labmon import renew as R
 from labmon import users as U
 from labmon import util as UT
-from labmon.state import save_json
+from labmon.state import load_json, save_json
 from tests.fixtures import NO_HOSTS, add_account, isolated
 from tests.sizes import SmallTest
 
@@ -1247,11 +1249,10 @@ class FastRenewSwapHandoffTest(SmallTest):
         i_stop, i_sub = events.index("stop:j-old"), events.index("submit")
         self.assertEqual(events[i_stop + 1:i_sub], ["roles:j-old"])
         self.assertIn("jobs:ALICE:pool-a", events[:i_stop])
-        self.assertIn(("停下", FO.FAST_STOP_POLL_S), until_polls)
+        self.assertIn(("停下", 0.2), until_polls)
         self.assertIn(("运行", 20), until_polls)
 
     def test_run_swap_and_move_zero_list_zero_human_and_pre_stop_baseline(self) -> None:
-        from labmon import fleetboot as FB
         for kind, person, spec, want_job in (("swap", "BOB", None, "BOB"), ("move", None, "sp2", "ALICE")):
             with self.subTest(kind=kind):
                 srv = {"id": f"20-{self.port}", "holder": "ALICE", "job": "ALICE", "ssh": "root@192.0.2.10", "port": self.port, "pool": "pool-a"}
@@ -1279,6 +1280,109 @@ class FastRenewSwapHandoffTest(SmallTest):
                 self.assertIn(f"jobs:{want_job}:pool-a", events[:i_stop])
                 self.assertIn(("停下", FO.FAST_STOP_POLL_S), until_polls)
 
+    def _handoff(self, kind, mine=False, error=None, lose_lease=False):
+        sid = f"20-{self.port}"
+        job = self.clone["taskName"]
+        srv = dict(id=sid, holder=job, job=job, ssh="root@192.0.2.10", port=self.port, pool="pool-a")
+        cfg = dict(platform="https://example.invalid", platform_user="sample", lease_days=7,
+                   private_pools=["pool-a"], keepalive_cmd="bash /x/ka.sh", servers=[] if mine else [srv])
+        hosts = {k: Mock() for k in ("holder", "add", "remove", "add_mine", "return_mine")}
+        old = dict(id="j-old", taskName=job, poolName="pool-a", runningCount=1, createTime="2026-11-01 08:00:00")
+        cli = self._make_handoff_cli([], old)
+        save_json(F.state_file("boot.json"), {})
+        save_json(F.state_file("platform.json"), {"running": [{"id": old["id"]}]})
+        edits, sent = [], []
+        edit, submit, roles = F.edit_state, cli.submit, cli.roles
+
+        def off_count():
+            return sum(row["kind"] == "fleet_off" for row in REC.records(limit=50))
+
+        initial = off_count()
+
+        def record(file, *args, **kwargs):
+            result = edit(file, *args, **kwargs)
+            if file == "op.json" and not sent:
+                edits.append(load_json(F.state_file(file), {})["servers"][sid])
+            return result
+
+        def send(c):
+            sent.append((FO.platform_state()["running"], hosts["return_mine"].call_count, off_count() - initial,
+                         FO.auto_recover_state()["tried"].get(sid)))
+            if error:
+                raise error
+            return submit(c)
+
+        def check_roles(jid):
+            rows = roles(jid)
+            if jid == "j-new-1":
+                steps_now = load_json(F.state_file("op.json"), {})["steps"]
+                self.assertEqual([step["state"] for step in steps_now[2:4]], ["ok", "run"])
+                self.assertEqual(off_count() - initial, int(kind == "swap"))
+            if lose_lease and rows[0]["status"] == "5":
+                primary.return_value = False
+            return rows
+
+        cli.submit, cli.roles = send, check_roles
+        active = [dict(srv, platform_job=job, platform_pool=srv["pool"])] if mine else []
+        opts = dict(pace=0, poll=0, wait_s=0, ssh_poll=0, probe=lambda _: ("keepalive", ""),
+                    probe_mine=lambda _: ("keepalive", ""), ssh_fn=lambda *a, **k: (0, "", ""), forget_fn=lambda _: None)
+        with patch.object(FB, "active_hosts", return_value=active), patch.object(LS, "primary", return_value=True) as primary, \
+             patch.object(FB, "check", return_value=[]), patch.object(FO, "person_of", return_value=("sample", None)), \
+             patch.object(F, "ka_start", return_value=("ok", "started")), patch.object(F, "edit_state", side_effect=record):
+            steps = FO.steps_of(kind, cfg, [sid], "next")
+            save_json(F.state_file("op.json"), dict(kind=kind, ids=[sid], active=True, servers={sid: {}},
+                                                    steps=[dict(name=n, state="wait") for n in steps]))
+            if kind == "renew":
+                FO.run_renew(cfg, cli, [sid], **opts)
+            else:
+                FO.run_swap(cfg, cli, [sid], kind=kind, person="next", hosts=hosts, tcp=lambda *_: False, **opts)
+        return sid, hosts, edits, sent, off_count() - initial
+
+    def _check_handoff(self, kind, mine=False, error=None, lose_lease=False):
+        sid, hosts, edits, sent, count = self._handoff(kind, mine, error, lose_lease)
+        op = FO.op()
+        failed = bool(error or lose_lease)
+        self.assertEqual(bool(op.get("error")), failed, op.get("error"))
+        self.assertEqual([s["state"] for s in op["steps"]], ["ok"] * 3 + (["err", "wait"] if failed else ["ok", "ok"]))
+        self.assertIn("创建的已停", op["steps"][2]["note"])
+        if not failed:
+            self.assertIn("创建", op["steps"][3]["note"])
+        server = op["servers"][sid]
+        self.assertTrue(server["stopped"])
+        self.assertEqual(bool(server.get("submit_sent")), not (lose_lease or isinstance(error, P.Refused)))
+        self.assertEqual(len(sent), int(not lose_lease))
+        if sent:
+            self.assertEqual([s for s in edits if s.get("stop_sent")],
+                             [dict(stop_sent=True), dict(stop_sent=True, stopped=True, submit_sent=True)])
+            self.assertEqual(sent[0][:3], ([{"id": "j-old"}], 0, 0))
+        if kind == "renew":
+            if sent:
+                guard = sent[0][3]
+                self.assertEqual((guard["source"], guard["phase"]), ("renew", "submitting"))
+            self.assertEqual(sid in FO.auto_recover_state()["tried"], isinstance(error, P.TransientError))
+        else:
+            self.assertEqual(count, 1)
+            self.assertEqual(FO.platform_state()["running"], [])
+            self.assertEqual(hosts["return_mine"].call_count, int(mine))
+            if failed:
+                self.assertEqual(hosts["remove"].call_count, int(not mine))
+
+    def test_swap_atomic_handoff_and_cleanup(self):
+        for mine in (False, True):
+            for error in (None, P.Refused("资源不足"), P.TransientError("响应丢失")):
+                with self.subTest(mine=mine, error=error):
+                    self._check_handoff("swap", mine, error)
+
+    def test_renew_atomic_handoff_and_guard(self):
+        for error in (None, P.Refused("资源不足"), P.TransientError("响应丢失")):
+            with self.subTest(error=error):
+                self._check_handoff("renew", error=error)
+
+    def test_lost_lease_before_submit_records_stop(self):
+        for kind in ("swap", "renew"):
+            with self.subTest(kind=kind):
+                self._check_handoff(kind, lose_lease=True)
+
     def test_fast_submit_capacity_retry_and_hard_trip_invariants(self) -> None:
         new_row = {"id": "j-retry-ok", "taskName": "ALICE", "poolName": "pool-a", "runningCount": 1, "createTime": "2026-11-06 10:00:02"}
         base_inv = P.JobInventory(rows=[{"id": "j-old", "taskName": "ALICE", "poolName": "pool-a", "createTime": "2026-11-05 09:00:00"}],
@@ -1302,7 +1406,9 @@ class FastRenewSwapHandoffTest(SmallTest):
             FO.submit_job(FO._Run(0), cli_ex, "s1", self.clone, "ALICE", "pool-a", wait_s=5, poll=0,
                           old_jid="j-old", port=self.port, before_inv=base_inv, retry_capacity_s=0.8,
                           retry_interval_s=0.0, on_refused=r_ex)
-        self.assertEqual((cli_ex.submit.call_count, FO.op()["servers"]["s1"]["submit_sent"], r_ex.call_count), (3, False, 1))
+        # 关闭实际休眠时仍按默认间隔限次，0.8 秒内最多追加 6 次。
+        self.assertEqual(FO.FAST_CAPACITY_RETRY_INTERVAL_S, 0.15)
+        self.assertEqual((cli_ex.submit.call_count, FO.op()["servers"]["s1"]["submit_sent"], r_ex.call_count), (7, False, 1))
         # 3) 非容量 Refused 与 TransientError 绝不重试；TransientError 必须保留 submit_sent=True 硬熔断
         for err, want_sent, want_ref in (
             ([P.Refused("配额已满")], False, 1),
