@@ -57,6 +57,72 @@ class AuthScopeTest(MediumTest):
                     self.assertEqual((row["owner"], row["readonly"], row["can_manage"]), ("maker", True, False))
                 self.assertTrue(all(p["can_manage"] for p in index if p["id"] != "hidden"))
 
+    def _timeline(self, hid):
+        from tests.pages.snapshots import timeline_history
+        raw = timeline_history(self.now, "hidden")
+        raw["usage"][0]["queue"] = "token=demo-value"
+        raw["usage"].append(dict(raw["usage"][1], project="daily", name="outside"))
+        cfg = next(h for h in config.user_hosts() if h["id"] == hid)
+        host = overview._host_entry(cfg, raw, None, False, None, state.state_dir(), self.now)
+        overview._annotate(host, cfg, self.snap["projects"], {}, {}, self.now)
+        self.assertTrue(host["worker_slow"])
+        self.snap["hosts"] = [host]
+        self.snap["occ"] = overview.occupancy([host], [], self.now - overview.KEEP_S, now=self.now)
+        state.save_json(state.state_dir() / "snapshot.json", self.snap)
+
+    def test_project_history_scope_and_window(self):
+        self._timeline("private")
+        path = "/api/overview/occ.json?project=hidden"
+        self.assertNotIn("private", self.request("/api/overview/occ.json?days=30")["occ"])
+        for suffix in ("", "&scope=all"):
+            data = self.request(path + "&days=99" + suffix)
+            self.assertEqual((data["days"], data["readonly"], data["can_manage"]), (30, True, False))
+            self.assertNotIn("demo-value", str(data))
+            rows = data["occ"]["private"]
+            self.assertEqual({r["n"] for r in rows}, {"old-30", "old-12", "old-3", "active"})
+            self.assertTrue(all(r["p"] == "hidden" and r["g"] == [0] for r in rows))
+            self.request(path + "&days=99" + suffix, self.member, code=403)
+        own = self.request(path + "&days=12", self.maker)
+        self.assertFalse(own["readonly"])
+        by_name = {r["n"]: r for r in own["occ"]["private"]}
+        self.assertEqual(set(by_name), {"old-12", "old-3", "active"})
+        old = by_name["old-12"]
+        self.assertEqual((old["root"], old["queue"], old["lane"], old["st"]), ("/tmp/demo", "old.txt", None, "done"))
+        run = by_name["active"]
+        self.assertEqual((run["t1"], run["stale_at"], run["st"]), (self.now, self.now - 3600, "run"))
+        self.assertEqual([r["n"] for r in self.request(path)["occ"]["private"]], ["old-3", "active"])
+        self.request(path + "&plan_only=1", code=400)
+        self.request("/api/overview/occ.json?project=missing", code=404)
+
+    def test_stale_status_with_clock_skew(self):
+        from tests.pages.snapshots import timeline_history
+        st = timeline_history(self.now)["status"]
+        st["t"] += 90
+        job = st["running"][0]
+        job.update(t0=job["t0"] + 90, est_min=240)
+        host = dict(id="public", status=st, clock_skew=90)
+        row, = overview.occupancy([host], [], self.now, now=self.now)["public"]
+        self.assertEqual((row["stale_at"], row["t1"]), (self.now - 3600, self.now + 3600))
+        st["t"] = self.now + 90
+        row, = overview.occupancy([host], [], self.now, now=self.now)["public"]
+        self.assertNotIn("stale_at", row)
+
+    def test_overview_history_and_stale_projection(self):
+        self._timeline("public")
+        path = "/api/overview/occ.json"
+        for query, count in (("", 2), ("?days=30", 5)):
+            data = self.request(path + query, self.member)
+            rows = data["occ"]["public"]
+            self.assertEqual(len(rows), count)
+            self.assertTrue(all(r["other"] and r["p"] is None and "root" not in r for r in rows))
+            run, = [r for r in rows if r["st"] == "run"]
+            self.assertEqual((run["t1"], run["stale_at"]), (self.now, self.now - 3600))
+        path += "?days=30&project=daily"
+        self.assertEqual([r["n"] for r in self.request(path)["occ"]["public"]], ["outside"])
+        overview._keep_usage(state.state_dir(), "public", [dict(name="extra", project="daily", rc="0",
+                             t0=self.now - 900000, t1=self.now - 899000)], self.now, {})
+        self.assertEqual({r["n"] for r in self.request(path)["occ"]["public"]}, {"outside", "extra"})
+
     def test_project_read_and_records(self):
         state.save_json(self.project.out / "snapshot.json", dict(
             id="hidden", generated=self.now, hosts=[{"id": "private"}, {"id": "colab:maker", "colab_pool": "colab:maker"}],

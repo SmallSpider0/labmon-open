@@ -647,7 +647,7 @@ class ProjectConfigTest(_ProjectConfigFixture, SmallTest):
         host = {"id": "host-a", "status": {"running": [job], "external": [], "waiting": [], "t": 1000,
                 "plan": {"t": 990, "lanes": [{"project": proj.id, "jobs": [{**job, "t1": 1600, "run": True}]}]}}}
         O._annotate(host, {"id": "host-a"}, projects, prog, {}, 1000)
-        row, = O.occupancy([host], projects, 0)["host-a"]
+        row, = O.occupancy([host], projects, 0, now=1000)["host-a"]
         self.assertEqual((row["t1"], row["est_kind"]), (1600, "overrun"))
 
     def test_proj_info_groups(self):
@@ -4201,7 +4201,7 @@ class StateFilesTest(SmallTest):
                           ("b2", "车道 2", [0], "plan", [["a", "a2"]])])
         self.assertEqual([r["n"] for r in O.occupancy(hosts, projects, 250, skip="a")["h"]], ["theirs", "b2"])
         self.assertEqual([r["n"] for r in O.occupancy(hosts, projects, 250, skip="a", cpu=True)["h"]], ["theirs", "cpu", "b2"])
-        self.assertEqual(O.occupancy(hosts, [], 1000)["h"], [{"p": "a", "n": "a2", "lane": None, "t0": 700, "t1": 800, "g": [0], "st": "plan"},
+        self.assertEqual(O.occupancy(hosts, [], 1000, now=700)["h"], [{"p": "a", "n": "a2", "lane": None, "t0": 700, "t1": 800, "g": [0], "st": "plan"},
                                                              {"p": "a", "n": "cpu_run", "lane": None, "t0": 680, "t1": 740, "g": [], "st": "run"},
                                                              {"p": "a", "n": "cpu_plan", "lane": None, "t0": 740, "t1": 820, "g": [], "st": "plan", "after": [["a", "cpu_run"]]},
                                                              {"p": "b", "n": "b2", "lane": None, "t0": 700, "t1": 900, "g": [0], "st": "plan", "after": [["a", "a2"]]}])
@@ -4219,7 +4219,7 @@ class StateFilesTest(SmallTest):
     def test_occupancy_prefers_live_running_and_fallbacks(self):
         # #305：occupancy 优先从实时 status.running 生成在跑条目，避免 plan 滞后或无估时（t1=None）丢弃；同任务与 plan 去重，保留 skip/cpu/hold 过滤
         hosts, projects = self._live_and_planned_jobs()
-        occ = O.occupancy(hosts, projects, 0)["h"]
+        occ = O.occupancy(hosts, projects, 0, now=1000)["h"]
         self.assertEqual(
             [(r["p"], r["n"], r["lane"], r["t0"], r["t1"], r["g"], r["st"]) for r in occ],
             [
@@ -4263,7 +4263,7 @@ class StateFilesTest(SmallTest):
                 "running": [
                     # 1. plan 尚未更新的新开跑 GPU 任务（按 est_min 算 t1）
                     {"project": "a", "root": "/r", "queue": "q.txt", "name": "fresh_est", "gpus": ["G0"], "t0": 950, "est_min": 10},
-                    # 2. 无估时在跑任务（plan 里 t1=None），兜底 max(status.t, t0+60)
+                    # 2. 无估时在跑任务（plan 里 t1=None），兜底 max(now, t0+60)
                     {"project": "a", "root": "/r", "queue": "q.txt", "name": "no_est_old", "gpus": ["G1"], "t0": 800},
                     # 3. 刚起跑无估时任务（t0+60 > status.t），兜底 t0+60；且兼容整数卡号
                     {"project": "b", "root": "/o", "queue": "q.txt", "name": "no_est_new", "gpus": [1], "t0": 990},
@@ -6782,9 +6782,9 @@ class ServeLazyOverview528Test(MediumTest):
         self.assertIn("old_6d", [x["n"] for x in do7["occ"]["pub-1"]])
         self.assertIn("alice_secret_5d", [x["n"] for x in do7["occ"]["pub-1"]], "#550 管理员在公共机 7 天占用保留真实他人任务名")
         self.assertNotIn("他人占用", [x["n"] for x in do7["occ"]["pub-1"]])
-        # days 钳位：0→1、99→7、NaN/abc/inf→7、3.5→3.5
+        # days 钳位：0→1、99→30、NaN/abc/inf→7、3.5→3.5
         self.assertEqual(json.loads(self._req(lan, "/api/overview/occ.json?days=0", tok=tok_boss)[2])["days"], 1.0)
-        self.assertEqual(json.loads(self._req(lan, "/api/overview/occ.json?days=99", tok=tok_boss)[2])["days"], 7.0)
+        self.assertEqual(json.loads(self._req(lan, "/api/overview/occ.json?days=99", tok=tok_boss)[2])["days"], 30.0)
         for bad in ("NaN", "inf", "-inf", "abc"):
             self.assertEqual(json.loads(self._req(lan, f"/api/overview/occ.json?days={bad}", tok=tok_boss)[2])["days"], 7.0)
         d35 = json.loads(self._req(lan, "/api/overview/occ.json?days=3.5", tok=tok_boss)[2])

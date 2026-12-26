@@ -2857,7 +2857,7 @@ def _clean_host_borrow(b: dict, own: set, *, admin: bool = False) -> dict:
 
 
 VIEW_DONE_MAX = 20          # 视图层每台主机最多下发最近 20 条已完成记录（覆盖首页 10 条与主机页 15 条，不改落盘快照，#518）
-VIEW_LITE_OCC_DAYS = 2      # HTTP 轻量化总览视图默认内联近 48 小时占用（完整 7 天经 /api/overview/occ.json 按需拉取，#528）
+VIEW_LITE_OCC_DAYS = 2      # HTTP 轻量化总览视图默认内联近 48 小时占用（最长 30 天经 /api/overview/occ.json 按需拉取，#528）
 VIEW_LITE_OCC_PLAN_HOURS = 12  # HTTP 轻量化总览视图默认内联未来 12 小时全量推演（更远未来经 /api/overview/occ.json 按视窗流式拉取，#1253）
 
 
@@ -3738,7 +3738,7 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     return cast(HostView, nh)
 
 
-def clean_occ(occ: dict | None, own_projects, *, since: float | None = None, people=None, times=None,
+def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since: float | None = None, people=None, times=None,
               keep_others: bool | set[str] | frozenset[str] = False, exclude_projs: set[str] | None = None,
               plan_from: float | None = None, plan_until: float | None = None, plan_only: bool = False,
               pin_plans: set[tuple[str | None, str | None]] | None = None, meta: dict | None = None) -> dict:
@@ -3807,7 +3807,13 @@ def clean_occ(occ: dict | None, own_projects, *, since: float | None = None, peo
             else:
                 timing = (times or {}).get(hid)
                 eta = timing.occ(r) if timing and st == "run" else r.get("t1")
+                if st == "run" and now is not None:
+                    if r.get("stale_at"):
+                        eta = t1
+                    elif isinstance(eta, (int, float)) and _fin(eta):
+                        eta = max(now, eta)
                 item = {
+                    **({"stale_at": r["stale_at"]} if st == "run" and "stale_at" in r else {}),
                     "person": people.person(r.get("p"), hid) if people else None,
                     "p": None,
                     "n": "他人占用",
@@ -5150,27 +5156,44 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
         if times is None:
             times = {h["id"]: _RunTimes(h.get("status") or {}) for h in snap.get("hosts") or [] if h.get("id") in visible}
     return clean_occ(
-        visible, own, since=since, people=people, times=times,
+        visible, own, now=snap.get("generated"), since=since, people=people, times=times,
         keep_others=detail | slots if detail is not None else False,
         exclude_projs=exclude, plan_from=plan_from, plan_until=plan_until,
         plan_only=plan_only, pin_plans=pin_plans, meta=meta,
     )
 
 
-def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None = None, *,
-             plan_only: bool = False, plan_from: float | None = None, plan_until: float | None = None) -> dict:
-    """总览时间线占用按需投影（GET /api/overview/occ.json，#528/#550/#1253）：
-    - 默认（plan_only=False）：days 钳位 [1, 7]，复用 _view_scope 与 clean_occ 同口径投影历史 + 在跑 + 未来推演（默认全量未来，也可传 plan_until）；
-    - plan_only=True：仅流式返回 [plan_from, plan_until) 区间内的未来推演增量片段（零重复传输历史，无条数上限）；
-    - 返回附带 plan_more 与 plan_end（严格按当前查看者可见主机/池计算）。"""
+def occ_days(days) -> float:
+    """请求和缓存键共用同一历史窗口。"""
     try:
         d = float(days)
-        if not math.isfinite(d):
-            d = 7.0
     except (TypeError, ValueError):
-        d = 7.0
-    d = max(1.0, min(7.0, d))
-    days_out: int | float = int(d) if d == int(d) else round(d, 3)
+        return 7.0
+    return round(max(1.0, min(DB.USAGE_KEEP_S / 86400, d)), 3) if math.isfinite(d) else 7.0
+
+
+def occ_needs_usage(days: float, project: str | None) -> bool:
+    """查库和缓存失效用相同条件。仅推演时传零天。"""
+    from . import overview as OV
+    return project is not None or days * 86400 > OV.KEEP_S
+
+
+def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None = None, *,
+             project: str | None = None, plan_only: bool = False, plan_from: float | None = None, plan_until: float | None = None) -> dict:
+    """总览时间线占用按需投影（GET /api/overview/occ.json，#528/#550/#1253）：
+    - 默认（plan_only=False）：days 钳位 [1, 30]，复用 _view_scope 与 clean_occ 同口径投影历史 + 在跑 + 未来推演（默认全量未来，也可传 plan_until）；
+    - plan_only=True：仅流式返回 [plan_from, plan_until) 区间内的未来推演增量片段（零重复传输历史，无条数上限）；
+    - 返回附带 plan_more 与 plan_end（严格按当前查看者可见主机/池计算）。"""
+    from . import overview as OV
+    d = occ_days(days)
+    if project is not None:
+        need_project_read(who, project)
+        if project not in PJ.registered():
+            raise Denied(404, "未登记的项目")
+        if plan_only:
+            raise Denied(400, "单项目历史不支持仅查推演")
+        who = read_viewer(who, "all")
+    days_out: int | float = int(d) if d.is_integer() else d
     pf = float(plan_from) if isinstance(plan_from, (int, float)) and not isinstance(plan_from, bool) and math.isfinite(plan_from) else None
     pu = float(plan_until) if isinstance(plan_until, (int, float)) and not isinstance(plan_until, bool) and math.isfinite(plan_until) else None
     if not snap:
@@ -5187,7 +5210,13 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
     own_projs, vis_hosts, occ_hosts, _, _ = _view_scope(who, snap, acc)
     since = None if plan_only else _occ_since(snap, d)
     meta: dict = {}
-    if who.role == "admin":
+    if since is not None and occ_needs_usage(d, project):
+        hosts = [h for h in snap.get("hosts") or [] if h["id"] in occ_hosts]
+        rows = OV.occupancy(hosts, snap.get("projects") or [], since, now=_occ_now(snap), project=project)
+        snap = {**snap, "occ": rows}
+    if project is not None:
+        cleaned = clean_occ(snap["occ"], {project}, since=since)
+    elif who.role == "admin":
         detail = _admin_detail_hosts(who, snap, vis_hosts)
         cleaned = _overview_occ(
             snap, own_projs, occ_hosts, since, detail=detail, pools=_admin_pool_filter(who, pools()),
@@ -5203,6 +5232,7 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
     _collect_occ_people(cleaned, vis_people)
     res: dict = {
         "occ": cleaned,
+        **({"project": project, **project_permissions(who, project)} if project is not None else {}),
         **({"occ_meta": meta["occ_meta"]} if "occ_meta" in meta else {}),
         "generated": snap.get("generated"),
         "plan_more": bool(meta.get("plan_more")),

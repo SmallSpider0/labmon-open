@@ -28,7 +28,8 @@ function setViewScope(next) {
   if (typeof standaloneMetaInvalidate === "function") standaloneMetaInvalidate();
   if (typeof invalidateOverviewPoll === "function") invalidateOverviewPoll();
   if (typeof COLAB_LIVE === "object" && COLAB_LIVE) { COLAB_LIVE.loaded = false; COLAB_LIVE.at = 0; }
-  if (typeof TIMELINE_STORE === "object" && TIMELINE_STORE) {
+  if (typeof tlStoreSyncOwner === "function") tlStoreSyncOwner();
+  else if (typeof TIMELINE_STORE === "object" && TIMELINE_STORE) {
     TIMELINE_STORE._view = null;
     TIMELINE_STORE.fullOcc = null;
   }

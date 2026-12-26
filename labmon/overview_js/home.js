@@ -2654,8 +2654,8 @@ const tkMore = (k, f, cols, what, link = "") => !f.hid ? "" : `<tr class="m-empt
 // 任务卡里的占用时间线（common.js 的时间线引擎）：每台主机每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色。已跑的是工作台存的用量记录，往后是 worker 推演（overview.occupancy）。
 // TLH 是 tasksCard 定的这次画哪些主机；render 之后调；TL_POOL 记总览时间线按算力池筛选的当前组（"" 全部、"__other__" 未入池、或 pool_id）
 // HTTP 轻量化视图（D.occ_days = 2，#528）默认秒画近 48h 历史 + 未来 12h 全量推演（#1253）；
-// 切到 7 天/全部或左拖超出 42h 时按需 etagFetch 拉取 api/overview/occ.json?days=7；
-// 右拖/缩放或切到 24 小时/7 天/全部超出 D.occ_plan_until 时按严格互斥视窗增量流式拉取未来推演并合并重绘（零条数上限）
+// 切到 7 天/30 天/全部或左拖超出已加载范围时按需 etagFetch 拉取 api/overview/occ.json?days=7|30（#1744）；
+// 右拖/缩放或切到 24 小时/7 天/30 天/全部超出 D.occ_plan_until 时按严格互斥视窗增量流式拉取未来推演并合并重绘（零条数上限）
 const isCpuOcc = x => !x.g || !x.g.length;
 const OCC_PLAN_STEPS_H = [36, 84, 168, 336, 720];
 const OCC_PLAN_OLD_S = 900;     // 常规每 2 分钟重推一次；超 15 分钟仅提示计划年龄，绝不推断为推演超时
@@ -2680,7 +2680,7 @@ function createTimelineStore() {
     metaOwner: "",
     coverage: {baseDays: 0, fullDays: 0, basePlanH: Infinity, untilH: 0, until: 0, more: false, end: null, planComplete: false},
     inFlight: {fullDays: 0, fullReq: 0, fullReqGen: null, fullProm: null, planH: 0, planReq: 0, planReqGen: null, planProm: null, syncingGen: null},
-    error: {full: null, fullGen: null, plan: null, planGen: null},
+    error: {full: null, fullGen: null, fullDays: 0, plan: null, planGen: null},
     person_colors: null,
     rowCache: new Map(),
     poolRowCache: new Map(),
@@ -2728,8 +2728,9 @@ const occItemEq = (a, b) => a === b || !!(a && b
   && a.st === b.st && a.t0 === b.t0 && a.t1 === b.t1
   && a.p === b.p && a.n === b.n && a.lane === b.lane
   && a.other === b.other && a.person === b.person
-  && a.pool_plan === b.pool_plan && a.est_kind === b.est_kind
+  && a.pool_plan === b.pool_plan && a.est_kind === b.est_kind && a.stale_at === b.stale_at
   && a.ph === b.ph && a.gpu_n === b.gpu_n && a.host === b.host
+  && a.root === b.root && a.queue === b.queue
   && (a.uid ?? a.task_uid) === (b.uid ?? b.task_uid)
   && occArrEq(a.g, b.g) && occArrEq(a.after, b.after));
 const occHostListSame = (a, b) => {
@@ -2929,13 +2930,16 @@ function tlMetaBarHtml(hs, range, now) {
 }
 function occNeedDays() {
   const base = D.occ_days;
-  if (base == null || base >= 7) return base || 7;
+  if (base == null || base >= OCC_MAX_DAYS) return base || OCC_MAX_DAYS;
   if (TL.v) {
     const back = Math.max(0, -TL.v.a / 86400);
-    return back > Math.max(0.5, base - 0.25) ? 7 : base;
+    if (back <= Math.max(0.5, base - 0.25)) return base;
+    const probe = back + 0.25;
+    return OCC_DAYS_STEPS.find(d => d >= probe) || OCC_MAX_DAYS;
   }
   const mode = TL.cfg ? TL.cfg.get("tl", "near") : ST.get("ovtl", "near");
-  return mode === "week" || mode === "all" ? 7 : base;
+  if (mode === "week") return 7;
+  return mode === "month" || mode === "all" ? OCC_MAX_DAYS : base;
 }
 function occBasePlanHours() {
   if (!D.occ_plan_more) return Infinity;
@@ -2968,7 +2972,7 @@ function occPlanAligned(srcGen, srcMeta = null) {
 }
 function occUsingFull() {
   const base = D.occ_days, st = TIMELINE_STORE;
-  if (base == null || base >= 7 || !st.fullOcc) return false;
+  if (base == null || base >= OCC_MAX_DAYS || !st.fullOcc) return false;
   if (!(st.history.days > base || st.forecast.planComplete)) return false;
   if (occFullMatchesGen(D.generated)) return true;
   if (occNeedDays() > base && st.history.days > base) return true;
@@ -3073,11 +3077,9 @@ function tlStoreMaterialize(baseOcc, baseGen = null, opts = {}) {
   for (const ch of chunks) for (const k of Object.keys(ch.occ || {})) keys.add(k);
   const out = {}, hostRefs = {};
   for (const hid of keys) {
-    const kept = [];
     const hHist = st.history.byHost[hid] || [];
     const hRun = st.running.byHost[hid] || [];
-    for (const x of hHist) kept.push(x);
-    for (const x of hRun) kept.push(x);
+    const kept = occDedupeRows(hid, [...hHist, ...hRun]).slice();
     for (const x of baseOcc?.[hid] || []) {
       if (!occIsPlan(x)) continue;
       // 同代次下 baseOcc 中落入已有分段 [minFrom, maxUntil) 的 plan 条（含首屏 pinned 保底）跳过，避免双份
@@ -3151,7 +3153,7 @@ function occStaleAgeText(oldGen) {
 }
 function occStatusHint() {
   const st = TIMELINE_STORE;
-  const baseDays = D.occ_days || 7;
+  const baseDays = D.occ_days || OCC_MAX_DAYS;
   const needDays = occNeedDays();
   const needHist = needDays > baseDays;
   const needFar = occNeedPlanH() > occBasePlanHours();
@@ -3159,8 +3161,8 @@ function occStatusHint() {
   const planPending = st.inFlight.planH > 0;
   const dispGen = occDisplayedGen();
   const showingStale = dispGen != null && D.generated != null && dispGen !== D.generated;
-  if (fullPending && needHist && !st.fullOcc) {
-    return `<span class="sm mut">${esc(t("member.home_tl_loading_7d"))}</span>`;
+  if (fullPending && needHist && (!st.fullOcc || st.history.days < needDays)) {
+    return `<span class="sm mut">${esc(t("member.home_tl_loading_days", {n: st.inFlight.fullDays || needDays}))}</span>`;
   }
   const syncingNew = (planPending && st.inFlight.syncingGen != null)
     || (planPending && showingStale)
@@ -3171,8 +3173,8 @@ function occStatusHint() {
   if (planPending && !st.forecast.chunks.length && !st.forecast.lastView && !(st.fullOcc && st.forecast.planComplete)) {
     return `<span class="sm mut">${esc(t("member.home_tl_loading_plan"))}</span>`;
   }
-  if (st.error.full && needHist && (!st.fullOcc || st.history.days < needDays)) {
-    return `<span class="sm mut">${esc(t("member.home_tl_err_7d"))}</span>`;
+  if (st.error.full && needHist && (!st.fullOcc || st.history.days < needDays) && (st.error.fullDays || 0) >= needDays) {
+    return `<span class="sm mut">${esc(t("member.home_tl_err_days", {n: needDays}))}</span>`;
   }
   const planFailed = needFar && (
     (st.error.plan && occNeedPlanH() > occCoveredPlanH())
@@ -3191,7 +3193,7 @@ function occStatusHint() {
 }
 const occOf = hid => occSource()[hid] || [];
 function loadOverviewOcc(days = 7, {force = false} = {}) {
-  const reqDays = Math.max(1, Math.min(7, Math.ceil(days || 7)));
+  const reqDays = Math.max(1, Math.min(OCC_MAX_DAYS, Math.ceil(days || 7)));
   const gen = D.generated;
   if (!LIVE) return Promise.resolve(false);
   const who = tlStoreSyncOwner(), st = TIMELINE_STORE, sc = viewScope();
@@ -3199,12 +3201,12 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
   const key = `occ:${sc}:${reqDays}`;
   if (!st.fullOcc || st.history.days !== reqDays || st.metaOwner !== who) etagClear(key);
   const seq = ++st.inFlight.fullReq;
-  const hadHint = !st.fullOcc || !!st.error.full;
+  const hadHint = !st.fullOcc || st.history.days < reqDays || !!st.error.full;
   st.inFlight.fullDays = reqDays;
   st.inFlight.fullReqGen = gen;
   const p = (async () => {
     try {
-      const res = await etagFetch(withScope(`api/overview/occ.json?days=${reqDays}`, sc), key, {retry: true});
+      const res = await etagFetch(withScope(occApiUrl({days: reqDays}), sc), key, {retry: true});
       if (seq !== TIMELINE_STORE.inFlight.fullReq) return false;
       const cur = TIMELINE_STORE;
       if (res.notModified) {
@@ -3212,12 +3214,14 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
           etagClear(key);
           cur.error.full = t("member.home_tl_err_304_empty");
           cur.error.fullGen = gen;
+          cur.error.fullDays = reqDays;
           return false;
         }
         cur.history.gen = gen;
         cur.history.lastAt = Date.now();
         cur.error.full = null;
         cur.error.fullGen = null;
+        cur.error.fullDays = 0;
         return hadHint;
       }
       const body = res.body || {};
@@ -3228,6 +3232,7 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
       if (respNum != null && dNum != null && respNum < dNum) {
         cur.error.full = t("member.home_tl_err_plan_gen");
         cur.error.fullGen = gen;
+        cur.error.fullDays = reqDays;
         return false;
       }
       const bodyOcc = body.occ || {};
@@ -3246,6 +3251,7 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
       tlStoreIngestRunning(bodyOcc, {gen: hasRespGen ? respGen : gen, lastAt: Date.now()});
       cur.error.full = null;
       cur.error.fullGen = null;
+      cur.error.fullDays = 0;
       if (complete) {
         // 完整快照已覆盖全量未来推演：原子替换 forecast 并递增 req，作废在途 plan_only 避免回写污染
         tlStoreResetPlan({keepLastView: false, bumpReq: true});
@@ -3267,6 +3273,7 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
       if (seq === TIMELINE_STORE.inFlight.fullReq) {
         TIMELINE_STORE.error.full = e.message || String(e);
         TIMELINE_STORE.error.fullGen = gen;
+        TIMELINE_STORE.error.fullDays = reqDays;
       }
       return false;
     } finally {
@@ -3290,16 +3297,13 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
   const sameGen = occPlanAligned(base.gen, base.meta) && st.forecast.untilH > baseH;
   const fromH = sameGen ? st.forecast.untilH : baseH;
   if (sameGen && fromH >= reqH) return Promise.resolve(false);
-  const mkQs = (fh, uh) => Number.isFinite(uh)
-    ? `plan_only=1&plan_from_h=${fh}&plan_until_h=${uh}`
-    : `plan_only=1&plan_from_h=${fh}`;
-  const qs = mkQs(fromH, reqH), sc = viewScope();
+  const sc = viewScope();
   const key = `occ-plan:${sc}:${fromH}:${Number.isFinite(reqH) ? reqH : "all"}`;
   if (!sameGen || fromH >= st.forecast.untilH) etagClear(key);
   const seq = ++st.inFlight.planReq;
   const expectedGen = sameGen ? (st.forecast.dataGen ?? base.gen) : base.gen;
   const expectedPlanVer = sameGen ? st.forecast.planVersion : occExplicitPlanVersion(base.meta);
-  const needDays = Math.max(1, Math.min(7, Math.ceil(occNeedDays() || D.occ_days || 2)));
+  const needDays = Math.max(1, Math.min(OCC_MAX_DAYS, Math.ceil(occNeedDays() || D.occ_days || 2)));
   st.inFlight.planH = reqH;
   st.inFlight.planReqGen = gen;
   st.inFlight.syncingGen = null;
@@ -3317,7 +3321,7 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
   };
   const p = (async () => {
     try {
-      const res = await etagFetch(withScope(`api/overview/occ.json?${qs}`, sc), key, {retry: true});
+      const res = await etagFetch(withScope(occApiUrl({planOnly: true, planFromH: fromH, planUntilH: reqH}), sc), key, {retry: true});
       if (seq !== TIMELINE_STORE.inFlight.planReq) return false;
       const cur = TIMELINE_STORE;
       if (res.notModified) {
@@ -3427,13 +3431,13 @@ function ensureOverviewOcc(range = null) {
   const baseH = occBasePlanHours();
   const needH = Number.isFinite(baseH) ? occNeedPlanH(range) : baseH;
   const needFar = Number.isFinite(baseH) && needH > baseH;
-  if (base != null && base < 7) {
+  if (base != null && base < OCC_MAX_DAYS) {
     const need = occNeedDays();
     const refreshFullComplete = !!(st.fullOcc && st.forecast.planComplete && (needFar || need > base) && !occFullMatchesGen(gen));
     const wantDays = refreshFullComplete ? Math.max(need, st.history.days) : need;
     if ((need > base || refreshFullComplete)
         && !(st.fullOcc && st.history.days >= wantDays && occFullMatchesGen(gen))
-        && !(st.error.full && st.error.fullGen === gen)
+        && !(st.error.full && st.error.fullGen === gen && (st.error.fullDays || 0) >= wantDays)
         && !(st.inFlight.fullProm && st.inFlight.fullDays >= wantDays && st.inFlight.fullReqGen === gen)) {
       loadOverviewOcc(wantDays).then(changed => {
         if ((changed || TIMELINE_STORE.error.full) && TLH) drawTimeline();     // 拖着时也马上画上（#650）
@@ -3792,7 +3796,7 @@ function drawTimeline() {
   const hasOmittedCpu = visHs.some(h => h.occ_cpu_omitted) && !TIMELINE_STORE.fullOcc && LIVE;
   const emptyText = !rows.length
     ? (!hiddenIdle && hasOmittedCpu
-      ? (TIMELINE_STORE.inFlight.fullDays > 0 ? t("member.home_tl_loading_7d_full") : TIMELINE_STORE.error.full ? t("member.home_tl_err_7d") : t("member.home_tl_empty_48h"))
+      ? (TIMELINE_STORE.inFlight.fullDays > 0 ? t("member.home_tl_loading_days_full", {n: TIMELINE_STORE.inFlight.fullDays}) : TIMELINE_STORE.error.full ? t("member.home_tl_err_days", {n: TIMELINE_STORE.error.fullDays || occNeedDays() || 7}) : t("member.home_tl_empty_48h"))
       : t("common.tl_empty_window"))
     : "";
   const more = !rows.length && hiddenIdle
@@ -4184,7 +4188,8 @@ function poolWaitRow(p, view, y, hh, c, farLine = "", vpDataRev = "", entryRev =
     label: x => x._farAgg ? tlFarLabel(x._farAgg) : (x.other || !x.p ? otherJobLabel(x) : (x.n || "")),
     text: x => x._farAgg ? tlFarTip(x._farAgg) : (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
       + `\n${t("member.home_tl_pool_wait_bar_tip", {time: occTimeText(x, D.generated), gpu: poolWaitGpuDesc(x)})}`
-      + (occEstNote(x) ? ` · ${occEstNote(x)}` : "")});
+      + (occEstNote(x) ? ` · ${occEstNote(x)}` : "")
+      + (occStaleNote(x) ? ` · ${occStaleNote(x)}` : "")});
   s += tlFarBarsSvg(aggs, lay, y, hh, c, af, aggIdx || null);
   return s;
 }

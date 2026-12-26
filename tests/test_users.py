@@ -3705,7 +3705,7 @@ class CollaborationViewTest(UsersBase, SmallTest):
     def snapshot(self, st):
         from labmon import overview as O
         h = fixtures.host_entry({"id": "node", "label": "节点"}, {"t": T0, "info": {"gpus": []}, **st})
-        return {"hosts": [h], "generated": T0, "occ": O.occupancy([h], [], T0 - 3600),
+        return {"hosts": [h], "generated": T0, "occ": O.occupancy([h], [], T0 - 3600, now=T0),
                 "projects": [{"id": "secret-id", "title": "secret-title", "owner": "bob"}]}
 
     def test_occ_estimates_and_plan_evidence_are_anonymous(self):
@@ -3782,7 +3782,7 @@ class CollaborationViewTest(UsersBase, SmallTest):
                     if tier <= 1:
                         run = st["plan"]["lanes"][0]["jobs"][0]
                         self.assertEqual((run["person"], run["t1"]), ("Bob", expected))
-                    self.assertEqual((v["occ"]["node"][0]["person"], v["occ"]["node"][0]["t1"]), ("Bob", expected))
+                    self.assertEqual((v["occ"]["node"][0]["person"], v["occ"]["node"][0]["t1"]), ("Bob", max(T0, expected)))
                     self.assertEqual(v["occ"], U.view_occ(self.who, snap, acc=self.acc)["occ"])
                     self.assertNotIn("secret-", json.dumps(v))
                     self.assertNotIn("9876543", json.dumps(v))

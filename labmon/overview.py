@@ -1727,7 +1727,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             "user_notice_groups": user_notice_groups,  # 按推送类别拆分的定向用户通知（如共享盘个人超线/暴涨，#489）
             "event_kinds": EVENT_KINDS, "event_cats": EVENT_CATS,
             "ephemeral_ended": eph_ended,           # 刚结束的临时实例（#677）：关掉开不回来，不是主机；users.view 按项目权限过滤
-            "fleet": fleet, "disk": disk, "pool": pool_data, "occ": occupancy(all_view_hosts, projects, t - KEEP_S),
+            "fleet": fleet, "disk": disk, "pool": pool_data, "occ": occupancy(all_view_hosts, projects, t - KEEP_S, now=t),
             "sched": sched_data, "target_pause": sw.get("target_pause", {}),
             "regs": regs,   # 登记的全局视图：项目「管理」抽屉的主机与队列
             # 各项目的摘要：页面要的字段只在 serve.Overview.proj_info 一处定，这里照带；running 只给 _to_worker 写 eta.json，不进快照（#139）；totals 统一按唯一口径附挂（#1128/#1131）
@@ -2985,24 +2985,30 @@ def occ_meta(host: dict, rows: list) -> dict:
     return meta
 
 
-def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str | None = None, *, cpu: bool | None = None) -> dict:
+def _occ_source(row: dict, project: str | None) -> dict:
+    return {"root": row.get("root"), "queue": row.get("queue")} if project is not None else {}
+
+
+def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str | None = None, *, cpu: bool | None = None,
+              now: float | None = None, project: str | None = None) -> dict:
     """各主机各卡（及非占位纯 CPU 任务）被谁占着（时间线用）：已跑的经 SQLite usage 的 (host, t) 索引逐台取窗口内的行（_keep_usage 存的），
     在跑的优先取实时 status.running（预计结束优先复用 status.plan 对应条目，无估时兜底至当前或起跑+60s，#305），
     排队的取 worker 推演（status.plan）；status.running 为空时兼容仅含 status.plan 的旧夹具。
     占位任务（is_hold）不画；skip：不给这个项目的（cpu 缺省随 skip is None；项目页经 serve.proj_events 传 cpu=True 以对称显示其他项目的纯 CPU 任务，#244）。
     返回 {主机: [{p 项目, n 任务, lane 车道名, t0, t1, g [卡序号，纯 CPU 为空列表], st done/failed/stop/run/plan, after}]}；
     总览另含 pool_plan 预计块，未定位的按池伪主机分组。车道名取项目看板登记的标签，单元申请没有。"""
+    # 单项目只取历史和在跑，附清单定位字段，不扩大常驻快照。
     hosts = PV.hosts(hosts)
     pools = set()
     include_cpu = (skip is None) if cpu is None else cpu
-    names = {(ln.get("host"), ln.get("root"), ln.get("queue")): ln.get("label") for p in projects for ln in p.get("lanes") or []}
+    names = {(ln.get("host"), ln.get("root"), ln.get("queue")): ln.get("label") for p in projects if project is None or p.get("id") == project for ln in p.get("lanes") or []}
     out = {}
     for h in hosts:
         st = h.get("status") or {}
         idx = {g["uuid"]: g["i"] for g in (st.get("info") or {}).get("gpus") or []}
         rows = []
         # 逐台按 (host, t) 索引取窗口内的行、用完即弃：40 台一次全取时 2.8 万个字典同时活着，分代 GC 反复扫它们，比解析本身还慢（#625 实测）
-        for _, r in DB.query_usage(host=h["id"], since_t=since, exclude_project=skip):
+        for _, r in DB.query_usage(host=h["id"], since_t=since, exclude_project=skip, project=project):
             raw_g = r.get("g") or []
             gi = r.get("gi") or []
             if raw_g or gi:
@@ -3014,7 +3020,8 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                 if not include_cpu or is_hold(r.get("n")):
                     continue
                 g = []
-            rows.append({"p": r.get("p"), "n": r["n"], "lane": names.get((h["id"], r.get("root"), r.get("queue"))), "t0": r["s"], "t1": r["t"], "g": g, "st": r["st"]})
+            rows.append({"p": r.get("p"), "n": r["n"], "lane": names.get((h["id"], r.get("root"), r.get("queue"))), "t0": r["s"], "t1": r["t"], "g": g, "st": r["st"],
+                         **_occ_source(r, project)})
         plan_lanes = (st.get("plan") or {}).get("lanes", [])
         planned = {(ln.get("project"), ln.get("root"), ln.get("queue"), j.get("name")): j
                    for ln in plan_lanes for j in ln.get("jobs") or [] if j.get("run")}
@@ -3022,11 +3029,15 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
         live_running = st.get("running") or []
         skew = PV.clock_skew(h)
         seen_run: set[tuple] = set()
-        now = st.get("t") or time.time()
+        stamp = st.get("t")
+        # 未指定采集时刻时按各主机的状态时间回放，避免把历史快照误判为停滞。
+        host_now = now if now is not None else (stamp - skew if stamp else time.time())
+        worker_now = host_now + skew
+        stale = {"stale_at": stamp - skew} if stamp and (h.get("worker_slow") or worker_now - stamp >= STALE_S) else {}
         for j in live_running:
             key = (j.get("project"), j.get("root"), j.get("queue"), j.get("name"))
             seen_run.add(key)
-            if j.get("project") == skip or j.get("hold") or is_hold(j.get("name")):
+            if (project is not None and key[0] != project) or j.get("project") == skip or j.get("hold") or is_hold(j.get("name")):
                 continue
             raw_g = j.get("gpus") or []
             g = [u if isinstance(u, int) and not isinstance(u, bool) else idx[u]
@@ -3036,17 +3047,17 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                     continue
             t0 = j.get("t0")
             if t0 is None:
-                t0 = now
-            t1, marks = _occ_run_end(j, planned.get(key, {}), t0, now)
+                t0 = stamp or worker_now
+            t1, marks = _occ_run_end(j, planned.get(key, {}), t0, worker_now)
             rows.append({"p": j.get("project"), "n": j["name"], "lane": names.get((h["id"], j.get("root"), j.get("queue"))),
-                         "t0": t0 - skew, "t1": t1 - skew, "g": g, "st": "run", **marks})
+                         "t0": t0 - skew, "t1": t1 - skew, "g": g, "st": "run", **marks, **stale, **_occ_source(j, project)})
         for ln in plan_lanes:
-            if ln.get("project") == skip:
+            if ln.get("project") == skip or (project is not None and ln.get("project") != project):
                 continue
             lab = names.get((h["id"], ln.get("root"), ln.get("queue")))
             for j in ln.get("jobs") or []:
                 key = (ln.get("project"), ln.get("root"), ln.get("queue"), j.get("name"))
-                if key in seen_run:
+                if key in seen_run or (project is not None and not j.get("run")):
                     continue
                 if j.get("run") and has_live_running:
                     continue
@@ -3055,7 +3066,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                         pools.add(ln["shared"])
                     continue
                 end = _rel_t1(j)
-                if not _fin(end) or not end:
+                if not j.get("run") and (not _fin(end) or not end):
                     continue
                 raw_g = j.get("gpus") or []
                 g = [i for i in raw_g if i is not None]
@@ -3063,9 +3074,16 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                     if raw_g or not include_cpu or is_hold(j.get("name")):
                         continue
                 offset = plan_skew(j, skew)
+                marks = _occ_est(j)
+                if j.get("run"):
+                    end, marks = _occ_run_end(j, j, j["t0"], host_now + offset)
+                    marks.update(stale)
+                elif not isinstance(end, (int, float)):
+                    continue
                 rows.append({"p": ln.get("project"), "n": j["name"], "lane": lab, "t0": j["t0"] - offset, "t1": end - offset, "g": g, "st": "run" if j.get("run") else "plan",
-                             **_occ_est(j), **({"after": j["after"]} if j.get("after") else {})})
-        out[h["id"]] = rows
+                             **marks, **_occ_source(ln, project), **({"after": j["after"]} if not project and j.get("after") else {})})
+        if rows or project is None:
+            out[h["id"]] = rows
     if pools:
         _pool_occupancy(out, hosts, pools, names, include_cpu)
     return out

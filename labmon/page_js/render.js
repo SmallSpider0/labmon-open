@@ -428,9 +428,15 @@ onPage(document, "click", e => {
     target?.scrollIntoView?.({behavior: "smooth", block: "start"});
   }
   else if (t.matches("[data-tl],[data-tz],[data-tlkey]")) {
-    if ((t.dataset.tl === "week" || t.dataset.tl === "all") && !TL_FULL_HIST.loading && TL_FULL_HIST.errRev) {
-      TL_FULL_HIST.errRev = null;
-      TL_FULL_HIST.errAt = 0;
+    if (t.dataset.tl === "week" || t.dataset.tl === "month" || t.dataset.tl === "all") {
+      if (!TL_FULL_HIST.loading && TL_FULL_HIST.errRev) {
+        TL_FULL_HIST.errRev = null;
+        TL_FULL_HIST.errAt = 0;
+      }
+      if (!TL_OCC_HIST.loading && TL_OCC_HIST.errKey) {
+        TL_OCC_HIST.errKey = "";
+        TL_OCC_HIST.errAt = 0;
+      }
     }
     tlClick(t);
   }
@@ -463,6 +469,7 @@ onPage(document, "click", e => {
     const j = (lane ? tlJobsOf(D).find(x => x.lane === lane && x.id === id && !x.dep_ref) : null) || tlJobsOf(D).find(x => x.id === id && !x.dep_ref);
     if (!j) return;
     if (!tapTwice(JTAP, id)) return depHover(id);      // 触屏第一次点：高亮它的上下游，再点才跳到任务明细
+    if (j._fromOcc && !D.jobs.some(x => x.lane === j.lane && x.id === j.id && !x.dep_ref)) return;
     focusJob(j.lane, j.id);
   }
 });

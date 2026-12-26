@@ -212,6 +212,7 @@ function pgDataStructKey(d) {
   const ats = d.attempts || [], ms = d.markers || [], als = d.alerts || [], sps = d.spans || [];
   const lm = d.lite_meta || {};
   const histVer = typeof TL_FULL_HIST !== "undefined" ? TL_FULL_HIST.ver : 0;
+  const occHistVer = typeof TL_OCC_HIST !== "undefined" ? TL_OCC_HIST.ver : 0;
   return [
     d.id || "", crev,
     rev.jobs || "", rev.summary || "", rev.timeline || "", rev.resources || "",
@@ -222,6 +223,7 @@ function pgDataStructKey(d) {
     pgNoWorkKey(d),
     pgEscalationsKey(d),
     histVer,
+    occHistVer,
   ].join("\u0001");
 }
 const pgCanUseContentCache = (d = D) => {
@@ -337,7 +339,49 @@ let TL_FULL_HIST = {
   jobs: [],
 };
 let TL_JOBS_CACHE = {d: null, jobs: null, len: -1, ver: -1, pid: "", out: null};
+// 按需拉取项目级 30 天占用历史（GET /api/overview/occ.json?project=<id>&days=30，#1744）：
+// 独立于 D.jobs/D.lanes/JDET_NET，专门补齐已收起清单与 stale_at 停滞标记，绝不覆盖未来推演与 ETA。
+let TL_OCC_HIST = {
+  projectId: D?.id || "",
+  loaded: false,
+  loading: false,
+  forGen: null,
+  loadedAt: 0,
+  days: 0,
+  errKey: "",
+  errAt: 0,
+  reqSeq: 0,
+  inflightDays: 0,
+  ver: 0,
+  occ: null,
+};
+let TL_OCC_MERGE_CACHE = {d: null, base: null, baseLen: -1, lanes: null, fullVer: -1, occVer: -1, lang: "", out: null, allLanes: null};
 const tlJobKey = j => `${j.lane || ""}\0${j.id || ""}`;
+const tlOccEtagKey = (pid, days) => `occ_hist:${pid}:${days}`;
+function resetTlOccHist(pid = "") {
+  if (TL_OCC_HIST.projectId) {
+    etagClear(tlOccEtagKey(TL_OCC_HIST.projectId, OCC_MAX_DAYS));
+  }
+  if (pid && pid !== TL_OCC_HIST.projectId) {
+    etagClear(tlOccEtagKey(pid, OCC_MAX_DAYS));
+  }
+  TL_OCC_HIST.projectId = pid;
+  TL_OCC_HIST.loaded = false;
+  TL_OCC_HIST.loading = false;
+  TL_OCC_HIST.forGen = null;
+  TL_OCC_HIST.loadedAt = 0;
+  TL_OCC_HIST.days = 0;
+  TL_OCC_HIST.errKey = "";
+  TL_OCC_HIST.errAt = 0;
+  TL_OCC_HIST.reqSeq += 1;
+  TL_OCC_HIST.inflightDays = 0;
+  TL_OCC_HIST.ver += 1;
+  TL_OCC_HIST.occ = null;
+  TL_OCC_MERGE_CACHE = {d: null, base: null, baseLen: -1, lanes: null, fullVer: -1, occVer: -1, lang: "", out: null, allLanes: null};
+}
+function tlOccHistMatches(d = D) {
+  return !!(d && d === D && LIVE && d.id && TL_OCC_HIST.projectId === d.id);
+}
 function resetTlFullHist(pid = "") {
   TL_FULL_HIST.projectId = pid;
   TL_FULL_HIST.loaded = false;
@@ -367,7 +411,7 @@ function tlHistTruncatedSince(d = D) {
   if (!Number.isFinite(since)) return null;
   return tlFullHistCovered(d) ? null : since;
 }
-function tlJobsOf(d = D) {
+function tlFullJobsBase(d = D) {
   const base = d?.jobs || [];
   if (!tlFullHistMatches(d) || !TL_FULL_HIST.jobs.length) return base;
   if (TL_JOBS_CACHE.d === d && TL_JOBS_CACHE.jobs === base && TL_JOBS_CACHE.len === base.length
@@ -388,11 +432,140 @@ function tlJobsOf(d = D) {
   TL_JOBS_CACHE = {d, jobs: base, len: base.length, ver: TL_FULL_HIST.ver, pid: TL_FULL_HIST.projectId, out};
   return out;
 }
+function tlOccHistMerged(d = D) {
+  const base = tlFullJobsBase(d);
+  const lanes = d?.lanes || [];
+  if (!tlOccHistMatches(d) || !TL_OCC_HIST.occ) {
+    return {jobs: base, histLanes: [], allLanes: lanes};
+  }
+  const lang = typeof langResolved === "function" ? langResolved() : "zh-CN";
+  if (TL_OCC_MERGE_CACHE.d === d && TL_OCC_MERGE_CACHE.base === base && TL_OCC_MERGE_CACHE.baseLen === base.length
+      && TL_OCC_MERGE_CACHE.lanes === lanes && TL_OCC_MERGE_CACHE.fullVer === TL_FULL_HIST.ver
+      && TL_OCC_MERGE_CACHE.occVer === TL_OCC_HIST.ver && TL_OCC_MERGE_CACHE.lang === lang && TL_OCC_MERGE_CACHE.out) {
+    return {jobs: TL_OCC_MERGE_CACHE.out.jobs, histLanes: TL_OCC_MERGE_CACHE.out.histLanes, allLanes: TL_OCC_MERGE_CACHE.allLanes};
+  }
+  const merged = occProjectMerge({
+    projectId: d.id,
+    baseJobs: base,
+    baseLanes: lanes,
+    occByHost: TL_OCC_HIST.occ,
+    histLaneLabel: t("member.page_tl_hist_lane"),
+  });
+  const allLanes = merged.histLanes.length ? [...lanes, ...merged.histLanes] : lanes;
+  TL_OCC_MERGE_CACHE = {
+    d, base, baseLen: base.length, lanes, fullVer: TL_FULL_HIST.ver, occVer: TL_OCC_HIST.ver, lang,
+    out: merged, allLanes,
+  };
+  return {jobs: merged.jobs, histLanes: merged.histLanes, allLanes};
+}
+const tlJobsOf = (d = D) => tlOccHistMerged(d).jobs;
+const tlLanesOf = (d = D) => tlOccHistMerged(d).allLanes;
+function tlActiveStart(d = D) {
+  const base = d?.jobs || [];
+  let mn = Infinity;
+  for (let i = 0; i < base.length; i++) {
+    const j = base[i];
+    if (!j || j.dep_ref) continue;
+    const t0 = jobT0(j);
+    if (typeof t0 === "number" && Number.isFinite(t0) && t0 < mn) mn = t0;
+  }
+  return mn === Infinity ? null : mn;
+}
+function tlWantsOccHist(range) {
+  if (!LIVE || !D?.id) return false;
+  if (!TL.v) {
+    const m = LS.get("tl", "near");
+    return m === "week" || m === "month" || m === "all";
+  }
+  const r = range || (typeof tlRange === "function" ? tlRange() : null);
+  if (!r || !Number.isFinite(r.t0)) return false;
+  const anchor = Number.isFinite(D.generated) ? D.generated : (NOW || Date.now() / 1000);
+  if (r.t0 < anchor - TL_HIST_MARGIN_S) return true;
+  const activeStart = tlActiveStart(D);
+  return activeStart != null && r.t0 < activeStart;
+}
+function shouldFetchTlOccHist(range, opts = {}) {
+  if (FRAME_DESTROYED || !tlWantsOccHist(range)) return false;
+  const reqDays = OCC_MAX_DAYS;
+  const curId = D.id;
+  if (TL_OCC_HIST.loading && TL_OCC_HIST.projectId === curId && TL_OCC_HIST.inflightDays >= reqDays) return false;
+  if (TL_OCC_HIST.loaded && TL_OCC_HIST.projectId === curId && TL_OCC_HIST.days >= reqDays) {
+    if (!opts?.force && (TL_OCC_HIST.forGen === D.generated || (TL_OCC_HIST.loadedAt > 0 && Date.now() - TL_OCC_HIST.loadedAt < 60000))) {
+      return false;
+    }
+  }
+  const errKey = `${curId}:${reqDays}`;
+  if (TL_OCC_HIST.errKey === errKey && TL_OCC_HIST.errAt > 0 && Date.now() - TL_OCC_HIST.errAt < TL_HIST_RETRY_MS) {
+    if (!opts?.retry) return false;
+    TL_OCC_HIST.errKey = "";
+    TL_OCC_HIST.errAt = 0;
+  }
+  return true;
+}
+async function loadTlOccHist(range, opts = {}) {
+  if (!shouldFetchTlOccHist(range, opts)) return false;
+  const projId = D.id, reqDays = OCC_MAX_DAYS, reqGen = D.generated ?? null, gen = FRAME_GEN, reqAc = FRAME_AC;
+  const seq = ++TL_OCC_HIST.reqSeq;
+  TL_OCC_HIST.projectId = projId;
+  TL_OCC_HIST.loading = true;
+  TL_OCC_HIST.inflightDays = reqDays;
+  const eKey = tlOccEtagKey(projId, reqDays);
+  const url = projUrl("../../" + occApiUrl({project: projId, days: reqDays}));
+  try {
+    const res = await etagFetch(url, eKey, reqAc ? {signal: reqAc.signal} : undefined, () => !FRAME_DESTROYED && gen === FRAME_GEN && seq === TL_OCC_HIST.reqSeq && D?.id === projId);
+    if (FRAME_DESTROYED || gen !== FRAME_GEN || res.stale || seq !== TL_OCC_HIST.reqSeq || D?.id !== projId) return false;
+    TL_OCC_HIST.loading = false;
+    TL_OCC_HIST.inflightDays = 0;
+    TL_OCC_HIST.errKey = "";
+    TL_OCC_HIST.errAt = 0;
+    if (res.notModified) {
+      const wasLoaded = TL_OCC_HIST.loaded && TL_OCC_HIST.days >= reqDays;
+      TL_OCC_HIST.loaded = true;
+      TL_OCC_HIST.days = Math.max(TL_OCC_HIST.days, reqDays);
+      TL_OCC_HIST.forGen = reqGen;
+      TL_OCC_HIST.loadedAt = Date.now();
+      if (!wasLoaded) {
+        TL_OCC_HIST.ver += 1;
+        if (FMENU === "tlhost" && filterMenuStillValid()) PENDING = true;
+        else drawTimeline();
+      }
+      return false;
+    }
+    const body = res.body || {};
+    if (body.project && body.project !== projId) {
+      TL_OCC_HIST.errKey = `${projId}:${reqDays}`;
+      TL_OCC_HIST.errAt = Date.now();
+      return false;
+    }
+    TL_OCC_HIST.occ = body.occ && typeof body.occ === "object" ? body.occ : {};
+    TL_OCC_HIST.days = Math.max(reqDays, Number(body.days) || 0);
+    TL_OCC_HIST.forGen = body.generated ?? reqGen;
+    TL_OCC_HIST.loadedAt = Date.now();
+    TL_OCC_HIST.loaded = true;
+    TL_OCC_HIST.ver += 1;
+    indexJobs(D);
+    if (FMENU === "tlhost" && filterMenuStillValid()) PENDING = true;
+    else drawTimeline();
+    return true;
+  } catch (e) {
+    if (FRAME_DESTROYED || gen !== FRAME_GEN || reqAc?.signal?.aborted || seq !== TL_OCC_HIST.reqSeq || D?.id !== projId) return false;
+    TL_OCC_HIST.loading = false;
+    TL_OCC_HIST.inflightDays = 0;
+    TL_OCC_HIST.errKey = `${projId}:${reqDays}`;
+    TL_OCC_HIST.errAt = Date.now();
+    if (!TL_OCC_HIST.loaded) etagClear(eKey);
+    return false;
+  }
+}
+function ensureTlOccHist(range, opts = {}) {
+  if (!shouldFetchTlOccHist(range, opts)) return;
+  loadTlOccHist(range, opts);
+}
 function tlWantsFullHist(range) {
   if (!LIVE || !D?.lite || !((D.lite_meta?.jobs_omitted || 0) > 0)) return false;
   if (!TL.v) {
     const m = LS.get("tl", "near");
-    if (m === "week" || m === "all") return true;
+    if (m === "week" || m === "month" || m === "all") return true;
   }
   const r = range || (typeof tlRange === "function" ? tlRange() : null);
   if (!r || !Number.isFinite(r.t0)) return false;
@@ -677,14 +850,15 @@ const barName = j => {
   const g = GROUPS[j.group], p = j.hold ? /^(hold|pause)[_-]+/i.exec(j.id)?.[0] : g?.auto ? g.id : null;
   return p && j.id.length > p.length && j.id.startsWith(p) ? j.id.slice(p.length) : j.id;
 };
-const jobT1 = j => j.status === "done" || j.status === "failed" ? j.end_ts : j.eta_ts;
+const jobEnded = j => j.status === "done" || j.status === "failed" || j.status === "unknown";
+const jobT1 = j => jobEnded(j) ? (j.end_ts ?? null) : j.eta_ts;
 // 只给时间线画占用条用：临时主机准备阶段（#576）不推演 eta_ts，在跑的条画到“现在”、不消失；明细表的“结束 / 预计”仍用 jobT1，保持未知
 const barT1 = j => jobT1(j) ?? (j.status === "running" ? NOW : null);
 const jobT0 = j => j.status === "queued" ? j.plan_start_ts : j.start_ts ?? (j.end_ts && j.est_min ? j.end_ts - j.est_min * 60 : null);
 // 项目页快照条目 → 统一 TimelineTask 薄适配器（#1624）：显式分离 actualEnd/estimatedEnd/plannedStart/plannedEnd、deps/after 与 lane/host
 function jobToTimelineTask(j, opts = {}) {
   const isQ = j.status === "queued";
-  const isDone = j.status === "done" || j.status === "failed";
+  const isDone = jobEnded(j);
   const isRun = j.status === "running";
   const state = j.status === "failed" && j.killed ? "stopped" : (j.status || "done");
   const lane = String(j.lane || "");
@@ -708,6 +882,7 @@ function jobToTimelineTask(j, opts = {}) {
     dependencies: j.deps,
     after: j.after,
     estKind,
+    staleAt: isRun ? occStaleAt({st: "run", stale_at: j.stale_at}) : null,
     source: "project_job",
     generatedAt: opts.generatedAt !== undefined ? opts.generatedAt : D?.generated,
     item: j,

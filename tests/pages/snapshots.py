@@ -1459,6 +1459,33 @@ def project_par10() -> dict:
     return d
 
 
+def timeline_history(now: float = NOW, project: str = "proj-a") -> dict:
+    """合成采集输入。旧清单已收起，当前任务估时已过，状态停在一小时前。"""
+    base = dict(project=project, root="/tmp/demo", queue="old.txt", gpus=["GPU-demo"])
+    usage = [dict(base, name=f"old-{days}", t0=now - days * 86400 - H, t1=now - days * 86400, rc="0")
+             for days in (30, 12, 3)]
+    run = dict(base, queue="active.txt", name="active", t0=now - 3 * H, est_min=60)
+    return dict(worker_alive=True, usage=usage, status=dict(t=now - H, running=[run], external=[],
+                info=dict(gpus=[dict(i=0, uuid="GPU-demo")])))
+
+
+def timeline_history_occ(now: float = NOW, project: str = "proj-a") -> dict:
+    """复用 timeline_history() 合成 30 天占用与 stale_at 停滞响应（供前端单测与预览共用）。"""
+    raw = timeline_history(now=now, project=project)
+    st_t = raw["status"]["t"]
+    rows = [
+        {"p": r["project"], "root": r["root"], "queue": r["queue"], "lane": None,
+         "n": r["name"], "t0": r["t0"], "t1": r["t1"], "g": [0], "st": "done"}
+        for r in raw["usage"]
+    ]
+    run = raw["status"]["running"][0]
+    rows.append({"p": run["project"], "root": run["root"], "queue": run["queue"], "lane": "车道 1",
+                 "n": run["name"], "t0": run["t0"], "t1": now, "g": [0], "st": "run",
+                 "stale_at": st_t, "est_kind": "overrun"})
+    return {"generated": now, "days": 30, "project": project, "occ": {"srv-a": rows},
+            "owner": "alice", "readonly": False, "can_manage": True, "plan_more": False, "plan_end": None}
+
+
 def overview_timeline_trust() -> dict:
     """双卡机并行受限、统计释放和另一台机超时后沿用旧计划。"""
     d = overview()
@@ -4776,6 +4803,7 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_grab": overview_grab, "overview_member_colors": overview_member_colors, "project_member_colors": project_member_colors, "events_member_colors": project_events_member_colors,
          "overview_announcements": overview_announcements, "project_announcements": project_announcements,
          "overview_host_maint": overview_host_maint, "overview_timeline_trust": overview_timeline_trust,
+         "timeline_history_occ": timeline_history_occ,
          "overview_merge": overview_merge,
          "overview_auth_scope": overview_auth_scope, "project_auth_scope_ro": project_auth_scope_ro,
          "overview_vram_unacct": overview_vram_unacct, "project_vram_unacct": project_vram_unacct}

@@ -1434,6 +1434,13 @@ function registerProjectHistoryAndOps(ctx) {
       drawTimeline = () => { TL_DRAWS++; return _draw0(); };
       EVOK = false; EV_DAYS = 0; EV_INFLIGHT = 0; etagClear();
       fetch = (u, o) => {
+        if (String(u).includes("api/overview/occ.json")) {
+          return Promise.resolve({
+            ok: true, status: 200,
+            headers: {get: k => k.toLowerCase() === "etag" ? '"occ-empty"' : null},
+            json: async () => ({project: "proj-a", occ: {}, days: 30, generated: D.generated}),
+          });
+        }
         CALLS.push([u, o?.headers?.["If-None-Match"] || null]);
         if (u === "events.json?days=2" && o?.headers?.["If-None-Match"] === '"e2"') {
           return Promise.resolve({ok: false, status: 304, headers: {get: () => '"e2"'}, json: async () => { throw new Error("304"); }});
