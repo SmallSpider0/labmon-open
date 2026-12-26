@@ -5853,4 +5853,123 @@ function registerRecoverPolicy(ctx) {
     page(U, "#/hosts/scm/recover/srv-e");
     ok(!run(U, "DKEY"), "普通用户直访 #/hosts/scm/recover/srv-e 不得打开抽屉");
   });
+
+  ta("overview", "#1807 自动拉起切主暂停原因展示与一键解除暂停（中英双语、防重入、同秒缓存同步）", async () => {
+    const mkData = (prog, withRecoverView = true) => {
+      const s = JSON.parse(JSON.stringify(J("overview_recover.json")));
+      s.fleet.ops.t = s.generated;
+      s.fleet.ops.auto_recover.server_time = s.generated;
+      s.fleet.ops.auto_recover.progress = prog;
+      if (withRecoverView && s.fleet.ops.recover_view) {
+        s.fleet.ops.recover_view.server_time = s.generated;
+        s.fleet.ops.recover_view.progress = JSON.parse(JSON.stringify(prog));
+      } else {
+        delete s.fleet.ops.recover_view;
+      }
+      return s;
+    };
+    const leaseProg = {"srv-d": {phase: "paused", reason: "lease_changed", remaining_s: 0, next_check_at: null, tier: null, new_sid: null, followup_task_id: null}};
+    const plainProg = {"srv-d": {phase: "paused", remaining_s: 0, next_check_at: null, tier: null, new_sid: null, followup_task_id: null}};
+    const otherReasonProg = {"srv-d": {phase: "paused", reason: "manual", remaining_s: 0, next_check_at: null, tier: null, new_sid: null, followup_task_id: null}};
+
+    // 1. 普通暂停与非 lease_changed 原因保持原语义，不误显切主文案或解冻按钮
+    for (const pr of [plainProg, otherReasonProg]) {
+      const P0 = mkCtx(ovSrc, mkData(pr), {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME});
+      const d0 = drw(P0, "#/hosts/scm/srv/srv-d");
+      has(d0, "已暂停");
+      has(d0, "自动拉起已暂停");
+      ok(!d0.includes("切主已暂停") && !d0.includes("主备切换已暂停"), "非切主暂停不得误显切主文案");
+      ok(!d0.includes('data-fop="skiprecover"'), "非切主暂停不得渲染解除暂停按钮");
+      ok(run(P0, 'recoverPhaseMeta("paused").label') === "已暂停", "字符串 paused 应保持原语义");
+    }
+
+    // 2. 切主暂停在卡片（compact）仅体现原因与警告态，不渲染操作按钮；详情与策略抽屉渲染一键解除按钮
+    let resolvePost = null, failPost = false;
+    const posts = [];
+    const baseData = mkData(leaseProg);
+    const rvRef = JSON.parse(JSON.stringify(baseData.fleet.ops.recover_view));
+    const fetchFn = async (u, opts) => {
+      const url = String(u || "");
+      const body = opts?.body ? JSON.parse(opts.body) : null;
+      if (url === "fleet/recover.json") return {ok: true, status: 200, headers: {get: () => null}, json: async () => JSON.parse(JSON.stringify(rvRef))};
+      if (url === "fleet/op/skip_recover") {
+        posts.push(body);
+        if (resolvePost) await new Promise(res => { resolvePost = res; });
+        if (failPost) return {ok: false, status: 409, headers: {get: () => null}, json: async () => ({error: "主备状态未就绪"})};
+        const ops = JSON.parse(JSON.stringify(baseData.fleet.ops));
+        ops.t = baseData.generated; // 同秒响应，验证 RECOVER.data 不残留旧 badge
+        ops.auto_recover.server_time = baseData.generated;
+        ops.auto_recover.progress = {};
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => ops};
+      }
+      return {ok: false, status: 501, headers: {get: () => null}, json: async () => ({error: "unsupported"})};
+    };
+    const A = mkCtx(ovSrc, baseData, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, fetch: fetchFn});
+    const scmHtml = page(A, "#/hosts/scm");
+    clean(scmHtml, "#1807 scm 切主暂停卡片");
+    const cardBar = (scmHtml.match(/<div class="rec-bar compact[\s\S]*?<\/div><\/div>/) || [""])[0];
+    has(cardBar, "tone-warn");
+    has(cardBar, 'data-rec-reason="lease_changed"');
+    has(cardBar, "切主已暂停");
+    has(cardBar, "主备切换已暂停自动拉起，核对平台作业后可解除");
+    ok(!cardBar.includes('data-fop="skiprecover"'), "compact 卡片不得渲染解除暂停按钮");
+    const srvDrw = drw(A, "#/hosts/scm/srv/srv-d");
+    has(srvDrw, "切主已暂停");
+    has(srvDrw, "主备切换已暂停自动拉起，核对平台作业后可解除");
+    has(srvDrw, 'data-fop="skiprecover" data-id="srv-d" data-kind="0"');
+    has(srvDrw, "解除暂停");
+
+    // 3. 策略抽屉：先加载 RECOVER.data（同秒 server_time），再测在途防重入 + 失败恢复 + 成功清旧缓存
+    await run(A, "recoverLoad(true)");
+    const recDrw = drw(A, "#/hosts/scm/recover/srv-d");
+    has(recDrw, "切主已暂停");
+    has(recDrw, 'data-fop="skiprecover" data-id="srv-d" data-kind="0"');
+    resolvePost = true;
+    const inflight = run(A, 'fopAct("skiprecover", {ids: ["srv-d"], kind: "0"})');
+    const busyDrw = el(A, "drwp").innerHTML;
+    has(busyDrw, "解除中…");
+    ok(/data-fop="skiprecover"[^>]*disabled/.test(busyDrw), "解除在途时按钮必须 disabled 防重入");
+    await run(A, 'fopAct("skiprecover", {ids: ["srv-d"], kind: "0"})');
+    ok(posts.length === 1, "在途重复调用不得发第二次 skip_recover");
+    failPost = true;
+    resolvePost();
+    await inflight;
+    has(el(A, "drwp").innerHTML, "主备状态未就绪");
+    ok(!/data-fop="skiprecover"[^>]*disabled/.test(el(A, "drwp").innerHTML), "失败后须释放 disabled 以便重试");
+    failPost = false;
+    resolvePost = null;
+    await run(A, 'fopAct("skiprecover", {ids: ["srv-d"], kind: "0"})');
+    ok(posts.length === 2 && posts[1].id === "srv-d" && posts[1].skip === false, "skip_recover 必须显式传布尔 skip: false");
+    const afterDrw = el(A, "drwp").innerHTML;
+    ok(!afterDrw.includes("切主已暂停") && !afterDrw.includes('data-fop="skiprecover"'), "同秒响应后不得残留旧切主暂停 badge 或按钮");
+    has(afterDrw, "已解除切主暂停");
+    ok(run(A, "!!RECOVER.data?.policies?.['srv-d']"), "同步进度时须保留 RECOVER.data.policies");
+
+    // 4. 权限门控：公网无 public_ops、无内网、备节点、离线均不显示按钮
+    const pubMe = {...ADMIN_ME, entry: "public", ops: false};
+    const P1 = mkCtx(ovSrc, mkData(leaseProg), {hash: "#/hosts/scm", filename: "overview.js", me: pubMe});
+    ok(!drw(P1, "#/hosts/scm/srv/srv-d").includes('data-fop="skiprecover"'), "公网只读管理员不得渲染解除暂停按钮");
+    const noLan = mkData(leaseProg); noLan.lan = {ok: false};
+    const P2 = mkCtx(ovSrc, noLan, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME});
+    ok(!drw(P2, "#/hosts/scm/srv/srv-d").includes('data-fop="skiprecover"'), "无内网时不得渲染解除暂停按钮");
+    const sb = mkData(leaseProg); sb.server = {...(sb.server || {}), role: "standby"};
+    const P3 = mkCtx(ovSrc, sb, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME});
+    ok(!drw(P3, "#/hosts/scm/srv/srv-d").includes('data-fop="skiprecover"'), "备节点不得渲染解除暂停按钮");
+    const P4 = mkCtx(ovSrc, mkData(leaseProg), {hash: "#/hosts/scm", filename: "overview.js", protocol: "file:", me: ADMIN_ME});
+    ok(!run(P4, "LIVE"), "离线夹具环境 LIVE 应为 false");
+    ok(!drw(P4, "#/hosts/scm/srv/srv-d").includes('data-fop="skiprecover"'), "非 LIVE 模式不得渲染解除暂停按钮");
+
+    // 5. 英文模式：切主暂停进度条、tooltip 与操作文案零汉字残留
+    const enMe = {...ADMIN_ME, lang: "en", resolved_lang: "en"};
+    const E = mkCtx(ovSrc, mkData(leaseProg), {hash: "#/hosts/scm", filename: "overview.js", me: enMe});
+    const enDrw = drw(E, "#/hosts/scm/srv/srv-d");
+    const enBar = (enDrw.match(/<div class="rec-bar[\s\S]*?<\/div><\/div>/) || [""])[0];
+    has(enBar, "Paused (failover)");
+    has(enBar, "Auto-recover paused after failover. Check platform jobs, then resume.");
+    has(enBar, "Resume");
+    const enMeta = run(E, `recoverPhaseMeta(${JSON.stringify(leaseProg["srv-d"])})`);
+    const enTip = run(E, `recoverProgressText(${JSON.stringify(leaseProg["srv-d"])})`);
+    const enMore = run(E, '[t("admin.rec_unfreeze_busy"), t("admin.rec_unfreeze_tip"), t("admin.rec_unfrozen_msg")].join(" ")');
+    ok(!/[\u4e00-\u9fff]/.test(enBar.replace(/<[^>]+>/g, " ") + " " + enMeta.label + " " + enMeta.desc + " " + enTip + " " + enMore), "英文切主暂停进度条与提示文案不得含汉字");
+  });
 }
