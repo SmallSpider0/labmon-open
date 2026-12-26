@@ -68,7 +68,54 @@ interface HostDisplay {
   tags?: readonly {k: string; text: string; tip?: string}[];
 }
 
+/** 只读展示字段。联合标识在匿名行中仅为 true，允许池已按查看者裁剪。 */
+export interface JointList {
+  joint?: string;
+  pools?: readonly string[];
+  joint_state?: "active" | "reduced" | "blocked";
+  joint_hint?: string;
+  par?: number;
+  plan_version?: string;
+}
+export interface JointCompute {
+  pools?: readonly string[];
+  joint_groups?: readonly (readonly string[])[];
+}
+export interface JointRegistration {
+  host: "domain";
+  project: string;
+  pools: "auto" | string | readonly string[];
+  par?: number;
+}
+export interface JointQueue extends JointList {
+  host: "domain";
+  project: string;
+  jobs: string;
+  root: string;
+  rows: readonly {
+    name: string;
+    status: "pending" | "running" | "done" | "failed" | "verify";
+    pending_start?: boolean;
+    line: string;
+    host?: string;
+    exec_pool?: string;
+    generation?: number;
+  }[];
+}
+export interface DomainFitRow {
+  name: string;
+  gpu_n: number;
+  vram: number;
+  fit: Readonly<Record<string, "ok" | "nofit" | "vram" | "model" | "profile" | "unknown" | "offline" | "drain">>;
+}
 interface WorkerJob {
+  joint?: string | true;
+  generation?: number;
+  wait_pool?: string | null;
+  pool?: string | boolean;
+  plan_version?: string;
+  nofit_reason?: string;
+  joint_status?: "expected" | "shared" | "eligible" | "nofit";
   other?: boolean;
   person?: string | null;
   t1?: number;
@@ -310,14 +357,19 @@ export interface PoolItem {
     claims: Readonly<Record<string, number>>;
     backlog: number;
     queued_total?: number;
+    joint_eligible?: number;
+    joint_waiting?: number;
     aid?: {n: number; rows: number};
-    items?: readonly Record<string, unknown>[];
+    items?: readonly (Record<string, unknown> & WorkerJob)[];
     items_total?: number;
     items_truncated?: boolean;
   };
 }
 
 export interface PoolSnap {
+  /** 可见池内本人项目的普通排队与联合待领，分页前跨池去重。 */
+  my_unique_queued?: number;
+  unique_queued?: number;
   error?: string;
   pools: readonly PoolItem[];
 }
@@ -430,6 +482,7 @@ export interface SchedProject {
 }
 
 export interface SchedSnap {
+  unique_queued?: number;
   cap_min: number;
   hl_h: number;
   use_sum: number;
@@ -877,7 +930,8 @@ export interface OverviewSnap {
     owner?: string | null;
     generated: number | null;
     alerts: number;
-    lanes: readonly Pick<LaneSnap, "host" | "label" | "queue">[];
+    compute?: JointCompute;
+    lanes: readonly (Pick<LaneSnap, "host" | "label" | "queue"> & JointList)[];
     totals?: ProjectTotals;
   }[];
   archived?: readonly ArchivedProject[];
@@ -885,7 +939,7 @@ export interface OverviewSnap {
   colors: Readonly<Record<string, string>>;
   person_colors?: Readonly<Record<string, string>>;
   notices: readonly string[];
-  regs: readonly {host: string; queues: readonly {project?: string | null}[] | null}[];
+  regs: readonly {host: string; queues: readonly (JointList & {project?: string | null; root?: string; jobs?: string})[] | null}[];
   lan: {ok: boolean; since: number | null};
   fleet: FleetView | null;
   pool?: PoolSnap | null;
@@ -1072,7 +1126,9 @@ export interface ProjectEvents {
   person_colors?: Readonly<Record<string, string>>;
 }
 
-export interface LaneSnap {
+export interface LaneSnap extends JointList {
+  root?: string;
+  consumers?: readonly string[];
   id: string;
   host: string;
   label: string;
@@ -1100,6 +1156,11 @@ export interface LaneSnap {
 }
 
 export interface JobSnap {
+  exec_pool?: string;
+  generation?: number;
+  blocked_why?: string;
+  nofit_reason?: string;
+  vram_floor?: number;
   id: string;
   job_id?: number;
   attempt_id?: string | null;

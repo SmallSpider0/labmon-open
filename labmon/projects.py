@@ -436,7 +436,20 @@ def compute_view(pid: str, *, who: Actor | None = None, hosts: list[dict] | None
     """供全局快照 projects[].compute 与接口 JSON 返回的序列化视图（唯一口径，复用 compute_scope）。
     当传入 who 时，configured 仅保留其有权或已失效的项，绝不暴露他人私有主机与未授权 Colab 池 ID。"""
     from . import colabpool as CLP
+    from . import pool as PO
+    from .joint import worker_caps
+    if pool_map is None:
+        try:
+            pool_map = pools()
+        except ConfigError:
+            pool_map = {}
+    hosts = active_hosts() if hosts is None else hosts
     sc = compute_scope(pid, who=who, hosts=hosts, pool_map=pool_map)
+    groups: dict[tuple, list[str]] = {}
+    if len(sc["pools"]) >= 2:
+        candidates = {i: pool_map[i] for i in sc["pools"] if pool_map[i].get("worker_home")}
+        for pool_id, pc in PO.joint_ready(sc, candidates, hosts, pool_map, worker_caps(snapshot())).items():
+            groups.setdefault(PO._dom_key(pc["worker_home"]), []).append(pool_id)
     cfg = sc["configured"]
     if cfg is not None and who is not None:
         keep_static = set(sc["static_hosts"])
@@ -459,6 +472,7 @@ def compute_view(pid: str, *, who: Actor | None = None, hosts: list[dict] | None
         "configured": cfg,
         "static_hosts": sc["static_hosts"],
         "pools": sc["pools"],
+        "joint_groups": [sorted(ids) for ids in groups.values() if len(ids) >= 2],
         "colab_pools": sc["colab_pools"],
         "pool_hosts": sc["pool_hosts"],
         "borrowed_hosts": sc["borrowed_hosts"],
@@ -1088,6 +1102,10 @@ def archive(pid: str, psnap: dict | None, glob: dict | None, interval: float = 6
         if why:
             raise ConfigError(f"{pid} 现在不能归档：{why}")
         regs, unread = _regs_of(pid, glob)
+        from . import joint
+        joint_regs = list(joint.project_regs(pid))
+        joint_keys = {(r["home"], r["root"], r["jobs"]) for r in joint_regs}
+        regs = [r for r in regs if r["host"] != DOMAIN or (r["home"], r["root"], r["jobs"]) not in joint_keys]
         mine = None if pause_ok is None else cast("Actor", who).name
         hovr = host_ovr(pid, glob)
         ovr = [(h, k) for h, k, _ in hovr if pause_ok is None or (k == "pause" and pause_ok(h)) or (k == "focus" and cast(Callable[[str], bool], may_host)(h))]
@@ -1095,9 +1113,12 @@ def archive(pid: str, psnap: dict | None, glob: dict | None, interval: float = 6
         if who is not None and who.role == "admin":
             for hid in {r["host"] for r in regs} | {h for h, _ in ovr}:
                 users.need_host_manage(cast("Ident", who), hid)
-        if (regs or ovr) and not L.check(force=True)["ok"]:
+        if (regs or ovr or joint_regs) and not L.check(force=True)["ok"]:
             raise ConfigError("本机不在内网：移除登记要连服务器，回到内网再归档")
+        for reg in joint_regs:
+            joint.remove_locked(pid, reg["root"], reg["jobs"], reg["home"], cast("Ident | None", who))
         done, bad, skip = _remove_regs(regs, cast("Ident | None", who), pid if own or pause_ok is not None else None)
+        done.extend({k: r[k] for k in ("host", "root", "jobs")} for r in joint_regs)
         for hid, kind in ovr:
             try:
                 rs = W.override_each("rm", kind, pid, [hid], expect_by=mine if kind == "pause" else None)

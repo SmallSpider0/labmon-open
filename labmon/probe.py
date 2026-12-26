@@ -1156,6 +1156,8 @@ def queue_gpu_queue(q, proc=None):
         if who:
             c["host"] = who                      # 在哪台跑：清单搬走后原主机接着跑完手上那一格，项目页画到那台（#100）
         am = re.match(r"^a(\d{1,9})$", p[5]) if len(p) > 5 else None
+        if am and len(p) >= 9 and p[8].isdigit():
+            c.update(pool=p[7], generation=int(p[8]))
         if am:
             c["attempt"] = int(am.group(1))      # 共享队列认领的第几次（#581，worker.pure.parse_attempt 同一写法）
         lf = os.path.join(logs, p[0] + ".log")

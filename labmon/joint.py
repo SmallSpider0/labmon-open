@@ -1,4 +1,4 @@
-"""联合登记与授权提交。看板索引只记经锁内确认的登记和回执，认领以共享盘为准。"""
+"""联合登记与授权提交。待确认身份仅供重试，认领以共享盘为准。"""
 from __future__ import annotations
 
 import json
@@ -35,6 +35,10 @@ def _save(index: dict) -> None:
     ST.save_json(index_file(), index)
 
 
+class _Rejected(CF.ConfigError):
+    """远端明确拒绝，未写入登记。"""
+
+
 def _exchange(home: str, req: dict) -> dict:
     """使用盘上已部署的登记程序。旧代办不认识协议时整次失败。"""
     LS.need("同步联合授权")
@@ -42,8 +46,12 @@ def _exchange(home: str, req: dict) -> dict:
     script = LS._REMOTE_LOCK + """
 if bad or not d or d['holder'] != me or not 0 <= now - d['renew'] < d['ttl']:
     sys.exit(3)
-from worker.queue import joint_update
-print(json.dumps(joint_update(json.load(sys.stdin), me, d['renew'] + d['ttl'], clock)))
+from worker import queue
+req = json.load(sys.stdin)
+if req["op"] in ("register", "remove") and not hasattr(queue, "_joint_install" if req.get("par") is not None else "_joint_edit"):
+    print(json.dumps({"refused": "upgrade"}))
+else:
+    print(json.dumps(queue.joint_update(req, me, d['renew'] + d['ttl'], clock)))
 """
     cmd = (f"cd {CF.shell_path(home)} && LABMON_HOME=$PWD {shlex.quote(h['python'])} -c {shlex.quote(script)} "
            f"{shlex.quote('./' + LS.FILE)} {shlex.quote(LS.ident())} joint {LS.TTL}")
@@ -53,7 +61,15 @@ print(json.dumps(joint_update(json.load(sys.stdin), me, d['renew'] + d['ttl'], c
     reply = json.loads(out)
     if not isinstance(reply, dict):
         raise CF.ConfigError("联合授权回执无效")
-    if req["op"] == "register":
+    if reply.get("refused"):
+        raise _Rejected({
+            "upgrade": "请先让管理员升级共享盘上的 worker，再重试登记或移除",
+            "cycle": "调整并行数后依赖成环或窗口死锁，未登记清单",
+            "busy": "清单仍有运行、启动中或待核验任务，请先等任务结束并核对结果",
+            "exists": "无法创建清单，请核对项目目录、清单和配套环境文件是否已存在",
+            "path": "请核对各池共用的清单、环境和状态目录，勿与其他清单共用状态目录",
+        }.get(reply["refused"], "联合登记已变化，请刷新后重试"))
+    if req["op"] in ("register", "remove"):
         if reply.get("registered") != req["reg"]["joint"]["id"]:
             raise CF.ConfigError("联合登记未确认")
     elif not (reply.get("revision") and type(reply.get("generation")) is int and reply["generation"] > 0
@@ -136,39 +152,152 @@ def _publish(index: dict, home: str, snap: dict, *, transfer: str | None = None)
         reply = _exchange(home, dict(op="publish", revision=disk["revision"], grants=grants))
     # 只有显式换主且新主人通过盘上围栏校验，才更换登记的读取身份。
     for rid, item in disk["lists"].items():
-        owner = item.pop("next_owner", None)
-        if owner and rid in grants:
-            item.update(owner=owner, fences=grants[rid]["fences"])
+        if rid in grants:
+            item["fences"] = grants[rid]["fences"]
+            if "next_owner" in item:
+                item["owner"] = item.pop("next_owner")
     disk.update(reply, grants=grants)
     _save(index)
 
 
-def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_from: str | None = None) -> dict:
-    """内部登记已备好的清单。env_from 是已解析的同盘源文件路径，不接收用户请求。"""
+def _entries(disk: dict) -> Iterator[dict]:
+    yield from disk["lists"].values()
+    yield from disk.get("registering", {}).values()
+
+
+def _source(snap: dict, home: str, reg: dict, who: U.Ident | None) -> str | None:
+    from . import queuectl as QC
+    for x in snap.get("regs") or []:
+        if x.get("standalone") or (x.get("home") or "").rstrip("/") != home:
+            continue
+        for q in x.get("queues") or []:
+            if "joint" in q or not WP.same_list(q, reg["root"], reg["jobs"]):
+                continue
+            hid = x["host"]
+            if who:
+                U.need_host(who, hid)
+            QC._resolve_reg(who, reg["project"], hid, reg["jobs"], root=reg["root"], snap=snap)
+            if QC._snap_running_names(snap, reg["root"], reg["jobs"], host=hid, home=home):
+                raise CF.ConfigError("清单仍有运行、启动中或待核验任务，请先等任务结束并核对结果")
+            return WP.shared_key(hid) if q.get("shared") else hid
+    return None
+
+
+def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_from: str | None = None,
+             who: U.Ident | None = None, create: dict | None = None, convert: bool = False,
+             stop: str | None = None, par: int | None = None) -> dict:
+    """只把待确认身份写入索引，环境内容仅在本次请求中发送。"""
     from . import queuectl as QC
     LS.need("登记联合清单")
     with CF.HOSTS_LOCK, PJ._reg_locked():
+        if who:
+            U.need_project(who, project)
         snap = ST.snapshot()
         root, jobs = QC.check_queue_path(root, jobs)
         elig = PO.joint_eligibility(project, pools, snap=snap, caps=worker_caps(snap), root=root, jobs=jobs, env_from=env_from)
+        if who and not all(PO.may_use_pool(who, pc) for pc in elig["configs"]):
+            raise CF.ConfigError("联合范围含未授权或不存在的算力池")
         fences = elig["fences"]
-        home, rid = elig["home"].rstrip("/"), uuid.uuid4().hex
+        home = elig["home"].rstrip("/")
+        if U.conflicting_projects(snap, root, jobs, project, host=WP.DOMAIN, home=home, standalone=False):
+            raise CF.ConfigError("清单已登记在别的项目名下，请换一份清单")
         index = _index()
-        if any(h != home and any(i["reg"]["project"] == project for i in d["lists"].values()) for h, d in index.items()):
+        if any(h != home and any(i["reg"]["project"] == project for i in _entries(d)) for h, d in index.items()):
             raise CF.ConfigError("项目已有联合登记在另一共享盘")
         disk = index.setdefault(home, {"lists": {}})
         if disk.get("pending"):
             raise CF.ConfigError("该盘撤权尚未同步")
-        meta = WP.joint_meta({"version": 1, "id": rid, "pools": elig["pools"]})
-        reg = dict(root=root, jobs=jobs, project=project, added_t=int(util.now()), joint=meta)
         owner = _owner_key(project, bind=True)
-        _exchange(home, dict(op="register", reg=reg, fences=fences, env_from=env_from))
-        disk["lists"][rid] = {"reg": reg, "retired": [], "fences": fences, "owner": owner}
+        key = WP.list_key(root, jobs)
+        pending = disk.setdefault("registering", {})
+        action = "new" if create else "add"
+        requested_par = WP.list_par(create["jobs_text"]) if create else par
+        item = pending.get(key)
+        if item:
+            reg = item["reg"]
+            if item.get("action") != action or item.get("par") != requested_par:
+                raise CF.ConfigError("登记结果待确认，请按原操作和原并发数 par 重试")
+            if (item["owner"] != owner or reg["project"] != project or reg["joint"]["pools"] != elig["pools"]
+                    or (root, jobs) != (reg["root"], reg["jobs"]) or reg.get("stop") != stop):
+                raise CF.ConfigError("登记结果待确认，请按原项目和池范围重试")
+        else:
+            meta = WP.joint_meta({"version": 1, "id": uuid.uuid4().hex, "pools": elig["pools"]})
+            reg = dict(root=root, jobs=jobs, project=project, added_t=int(util.now()), joint=meta)
+            if stop:
+                reg["stop"] = stop
+            source = _source(snap, home, reg, who) if convert else None
+            pending[key] = item = dict(reg=reg, owner=owner, source=source, retired=[], action=action, par=requested_par)
+            _save(index)
+        try:
+            reply = _exchange(home, dict(op="register", reg=reg, fences=fences, env_from=env_from,
+                                         create=create, source=item["source"], par=par))
+        except _Rejected:
+            del pending[key]
+            _save(index)
+            raise
+        except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+            raise CF.ConfigError("登记结果待确认，请按原项目和池范围重试") from exc
+        del pending[key]
+        rid = reg["joint"]["id"]
+        item.pop("action")
+        item.pop("par")
+        disk["lists"][rid] = dict(item, fences=fences)
         _save(index)
+        if par is not None:
+            QC.record_par(who, project, dict(host=WP.DOMAIN, root=root, jobs=jobs), reply.get("old_par"), par)
+        if item["source"]:
+            old_host = WP.shared_host_of(item["source"]) or item["source"]
+            if old_host != WP.DOMAIN:
+                QC.forget_reg(old_host, root, jobs, home=home, remember_removal=True, prune_snapshot=True)
         QC.record_reg(snap, host=WP.DOMAIN, root=root, jobs=jobs, project=project, home=home,
-                      is_pool=True, pool_id=WP.DOMAIN, joint=meta, now=reg["added_t"])
-        _publish(index, home, snap)
+                      is_pool=True, pool_id=WP.DOMAIN, joint=reg["joint"], now=reg["added_t"], stop=stop)
+        try:
+            _publish(index, home, snap)
+        except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+            raise CF.ConfigError("清单已登记，授权待确认，请稍后查看清单状态") from exc
         return reg
+
+
+def remove_locked(project: str, root: str, jobs: str, home: str, who: U.Ident | None) -> bool:
+    """调用者持主机和登记锁。盘上登记一旦撤掉，旧授权立即无法通过认领复核。"""
+    from . import queuectl as QC
+    home = home.rstrip("/")
+    index = _index()
+    disk = index.get(home, {})
+    for rid, item in disk.get("lists", {}).items():
+        reg = item["reg"]
+        if reg["project"] != project or not WP.same_list(reg, root, jobs):
+            continue
+        if who:
+            U.need_project(who, project)
+        if disk.get("pending"):
+            raise CF.ConfigError("该盘撤权尚未同步")
+        if who and who.role != "admin":
+            read_fences(dict(reg, home=home))
+        LS.need("移除联合清单")
+        try:
+            _exchange(home, dict(op="remove", reg=reg, fences=item["fences"]))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise CF.ConfigError("移除结果待确认，请重试移除登记") from exc
+        del disk["lists"][rid]
+        disk.get("grants", {}).pop(rid, None)
+        disk["until"] = 0
+        _save(index)
+        QC.forget_reg(WP.DOMAIN, root, jobs, home=home, remember_removal=True, prune_snapshot=True)
+        _publish(index, home, ST.snapshot())
+        return True
+    return False
+
+
+def project_regs(project: str) -> Iterator[dict]:
+    for home, disk in _index().items():
+        for item in disk.get("registering", {}).values():
+            if item["reg"]["project"] == project:
+                raise CF.ConfigError("登记结果待确认，请按原项目和池范围重试")
+        for item in disk["lists"].values():
+            reg = item["reg"]
+            if reg["project"] == project:
+                yield dict(host=WP.DOMAIN, home=home, root=reg["root"], jobs=reg["jobs"], joint=reg["joint"])
 
 
 def read_fences(row: dict) -> list[str]:
@@ -178,16 +307,48 @@ def read_fences(row: dict) -> list[str]:
     item = disk.get("lists", {}).get(row["joint"]["id"])
     owner = _owner_key(row["project"])
     if (not item or item["reg"]["project"] != row["project"] or owner is None or item["owner"] != owner
-            or not WP.same_list(item["reg"], row["root"], row["jobs"])):
+            or item["reg"]["joint"] != row["joint"] or (item["reg"]["root"], item["reg"]["jobs"]) != (row["root"], row["jobs"])):
         raise QC.QueueError(409, "无法核实联合登记")
     return item["fences"]
+
+
+def _valid(disk: dict) -> bool:
+    return not disk.get("pending") and disk.get("holder") == LS.ident() and disk.get("until", 0) > util.now()
+
+
+def cache_sig() -> tuple:
+    """授权到期不一定伴随文件改写，过期时也要使旧响应失效。"""
+    path = index_file()
+    sig = WP.file_sig(path)
+    index = ST.cached_json(path) if sig else None
+    return sig, tuple(_valid(disk) for disk in (index or {}).values())
+
+
+def views(visible: set[str] | None = None, *, lang: str = "zh-CN") -> dict:
+    """从已提交授权推导展示范围。未确认、失效或被撤回的池不再展示。"""
+    from . import i18n
+    result = {}
+    for disk in _index().values():
+        valid = _valid(disk)
+        for rid, item in disk["lists"].items():
+            if "next_owner" in item:
+                continue
+            reg = item["reg"]
+            grant = disk.get("grants", {}).get(rid) if valid else None
+            pools = set(grant["hosts"].values()) if grant else set()
+            if visible is not None:
+                pools.intersection_update(visible)
+            state = "blocked" if not pools else "reduced" if len(pools) < len(reg["joint"]["pools"]) else "active"
+            result[rid] = dict(joint=rid, pools=sorted(pools), joint_state=state,
+                               joint_hint=i18n.t("cli.joint_" + state, lang) if state != "active" else "")
+    return result
 
 
 def projections() -> dict:
     """仅下发已确认的正向资格，按盘和主机建索引，旧 claim 不承载联合清单。"""
     result: dict = {}
     for home, disk in _index().items():
-        if disk.get("pending") or disk.get("holder") != LS.ident() or disk.get("until", 0) <= util.now():
+        if not _valid(disk):
             continue
         for rid, grant in disk.get("grants", {}).items():
             reg = grant["reg"]
@@ -205,7 +366,7 @@ def change(*, project: str | None = None, pools: set[str] | None = None,
     index = _index()
     homes = [h for h, d in index.items() if any(
         (project is None or i["reg"]["project"] == project)
-        and (pools is None or pools.intersection(i["reg"]["joint"]["pools"])) for i in d["lists"].values())]
+        and (pools is None or pools.intersection(i["reg"]["joint"]["pools"])) for i in _entries(d))]
     if not homes:
         yield False
         return
@@ -220,7 +381,7 @@ def change(*, project: str | None = None, pools: set[str] | None = None,
         raise CF.ConfigError("撤权尚未同步，未提交配置，已停止续发相关授权") from exc
     # 删除池永久切断旧登记的引用。同名重建也不能恢复。
     for home in homes:
-        for item in index[home]["lists"].values():
+        for item in _entries(index[home]):
             item["retired"] = sorted(set(item["retired"]) | set(item["reg"]["joint"]["pools"]).intersection(deleted or ()))
     _save(index)
     yield True

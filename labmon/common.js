@@ -4130,6 +4130,9 @@ const NOFIT_REASON_KEYS = {
   no_host: {code: "nofit", lk: "common.ws_no_host", tone: "bad", wk: "common.ws_no_host_why"},
   drain: {code: "nofit", lk: "common.ws_drain", tone: "warn", wk: "common.ws_drain_why"},
   offline: {code: "nofit", lk: "common.ws_offline", tone: "warn", wk: "common.ws_offline_why"},
+  model: {code: "nofit", lk: "common.ws_joint_model", tone: "bad", wk: "common.ws_joint_model_why"},
+  profile: {code: "nofit", lk: "common.ws_joint_profile", tone: "bad", wk: "common.ws_joint_profile_why"},
+  unknown: {code: "nofit", lk: "common.ws_joint_unknown", tone: "warn", wk: "common.ws_joint_unknown_why"},
 };
 function waitStateMeta(w) {
   if (w && typeof w === "object" && w.nofit_reason && Object.prototype.hasOwnProperty.call(NOFIT_REASON_KEYS, w.nofit_reason)) {
@@ -4155,6 +4158,68 @@ function waitCapsules(w, {anon = false} = {}) {
     if (w.excl) out.push(`<span class="badge b-warn w-cap">${esc(t("common.wcap_excl"))}</span>`);
   }
   return out.join("");
+}
+const isJointQueueRow = w => !!(w && w.joint);
+const JOINT_STATUS_KEYS = {
+  expected: {tone: "ok", lk: "common.joint_st_expected", tk: "common.joint_st_expected_tip"},
+  shared: {tone: "info", lk: "common.joint_st_shared", tk: "common.joint_st_shared_tip"},
+  eligible: {tone: "info", lk: "common.joint_st_eligible", tk: "common.joint_st_eligible_tip"},
+  nofit: {tone: "warn", lk: "common.joint_st_nofit", tk: "common.joint_st_nofit_tip"},
+};
+function jointStatusMeta(status, {anon = false} = {}) {
+  if (anon) return {code: "anon", label: t("common.joint_badge"), tone: "mute", tip: t("common.joint_badge_anon_tip")};
+  const m = status && Object.prototype.hasOwnProperty.call(JOINT_STATUS_KEYS, status) ? JOINT_STATUS_KEYS[status] : null;
+  if (!m) return {code: "joint", label: t("common.joint_badge"), tone: "mute", tip: t("common.joint_badge_anon_tip")};
+  return {code: status, label: t(m.lk), tone: m.tone, tip: t(m.tk)};
+}
+function jointQueueBadge(w, {anon = false} = {}) {
+  if (!isJointQueueRow(w)) return "";
+  const isAnon = anon || w.joint === true;
+  const m = jointStatusMeta(w.joint_status, {anon: isAnon});
+  return `<span class="badge b-${m.tone} w-cap joint-badge" data-joint="${esc(isAnon ? "anon" : m.code)}" ${tip(m.tip)}>${esc(m.label)}</span>`;
+}
+function jointPoolLabel(pid, sources = null) {
+  const raw = String(pid || "").trim();
+  if (!raw) return "";
+  const norm = raw.startsWith("pool:") ? raw.slice(5) : raw;
+  const list = Array.isArray(sources) ? sources
+    : (typeof D !== "undefined" && Array.isArray(D?.pool?.pools) ? D.pool.pools : []);
+  for (const x of list) {
+    if (!x || typeof x !== "object") continue;
+    if (x.id === norm || x.pool_id === norm || x.id === `pool:${norm}`) {
+      if (x.pool_label) return String(x.pool_label);
+      if (x.label) return String(x.label);
+    }
+  }
+  const hosts = (typeof D !== "undefined" && Array.isArray(D?.hosts)) ? D.hosts : [];
+  for (const h of hosts) {
+    if (!h || typeof h !== "object") continue;
+    if (h.pool_id === norm && h.pool_label) return String(h.pool_label);
+    if (h.id === `pool:${norm}` && h.label) return String(h.label);
+  }
+  return norm;
+}
+function jointPoolNames(poolIds, sources = null) {
+  if (!Array.isArray(poolIds)) return [];
+  const out = [], seen = new Set();
+  for (const raw of poolIds) {
+    const id = String(raw || "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(jointPoolLabel(id, sources));
+  }
+  return out;
+}
+function jointLaneLabel(poolIds, sources = null) {
+  const names = jointPoolNames(poolIds, sources);
+  if (!names.length) return t("common.joint_badge");
+  return t("common.joint_lane_badge", {pools: names.join(t("common.joint_pools_sep"))});
+}
+function jointHintHtml(hint, state = "") {
+  const msg = typeof hint === "string" ? hint.trim() : "";
+  if (!msg) return "";
+  const cls = state === "blocked" ? "is-blocked" : "is-reduced";
+  return `<div class="joint-hint ${cls}" role="status" data-joint-state="${esc(state || "")}">${esc(msg)}</div>`;
 }
 const pushCatLabel = (id, fallback = "") => {
   if (!id) return t("common.push_uncat");

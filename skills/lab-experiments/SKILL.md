@@ -39,6 +39,7 @@ Reuse one project per topic across runs, ablations and sweeps. Check for it firs
 1. Run `labmon host list [--project <id>]` (alias `labmon hosts`). Respect project scope, recheck after `page:compute:` and apply tags below. SCM “Lease until” means periodic renewal (default 7 days). Container and local disk reset; Shared Drive persists. Restore with `needs=`.
 2. Read [lists.md](lists.md) before writing scripts. Check roots and `$LABMON_SHARED`. Shared lists require `needs=` or rebuild guards for local dependencies. Pin unique files to one host.
    - `gpus=N` stays on one host. For multiple Shared Drive hosts use `pool[:<id>]` or `domain`. Scale via `labmon worker fit … --list` then `labmon queue par` without splitting lists. Keep CPU summaries with training.
+   - 同盘多池优先复用联合清单，新建用 `domain --pools auto` 或指定同盘池。核对 `gpus`/`vram`，并发只调 `par`，不轮询搬任务。
    - Order across workers via `after=`/`afterany=` (push instances may be upstream); use `gang=group:count` for multi-host DDP.
 3. Tar-sync code, then `labmon queue new / add / rm / par / retry`. See [queue move and worker add](lists.md#advanced-and-appendix).
 4. Background `labmon wait -c monitor.toml [--job <name>]`. Exit 1: **reattach first, resolve every [alert](alerts.md) this turn**. 0/4 finishes; 5: `labmon update` (source install exits 3: git pull).

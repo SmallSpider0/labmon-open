@@ -165,6 +165,21 @@ def joint_dirs(root, jobs, fences, env_from=None):
     return dirs
 
 
+def _checked_dirs(item):
+    if "joint_fences" not in item:
+        return _queue_dirs(item["root"], item["jobs"])
+    dirs = joint_dirs(item["root"], item["jobs"], item["joint_fences"])
+    if item.get("joint_id"):
+        try:
+            with open(os.path.join(dirs[0], _P.JOINT_STATE), encoding="utf-8") as f:
+                if f.read() == item["joint_id"]:
+                    return dirs
+        except OSError:
+            pass
+        raise _OpError(409, "联合登记已变化，请刷新后重试")
+    return dirs
+
+
 def _soft(err, strict):
     """strict=True（锁内核对共享清单认领）时：只有文件/目录不存在算空，其它读错抛出，绝不把读不了当成没认领。"""
     if strict and not isinstance(err, FileNotFoundError):
@@ -194,7 +209,7 @@ def _read_state(st_dir, strict=False):
     return cur, done, failed
 
 
-def _read_claims(st_dir, strict=False):
+def _read_claims(st_dir, strict=False, bindings=None):
     """读取 current 里每行的放行主机与 attempt 段（{任务: (主机, attempt)}）以及待核验 .verify 集合。"""
     claims, verify = {}, set()
     cf = os.path.join(st_dir, "current")
@@ -206,6 +221,10 @@ def _read_claims(st_dir, strict=False):
                     if p:
                         att_tok = p[5] if (len(p) > 5 and _P.parse_attempt(p[5]) is not None) else ""
                         claims[p[0]] = (p[4] if len(p) > 4 else "", att_tok)
+                        if bindings is not None and (len(p) == 9 or _P.pending_start(p)) and p[8].isdigit():
+                            bindings[p[0]] = dict(exec_pool=p[7], generation=int(p[8]))
+                            if _P.pending_start(p):
+                                bindings[p[0]]["pending_start"] = True
         except OSError as e:
             _soft(e, strict)
     try:
@@ -215,11 +234,11 @@ def _read_claims(st_dir, strict=False):
     return claims, verify
 
 
-def _locked_state(st_dir):
+def _locked_state(st_dir, bindings=None):
     """清单锁内改清单前严格读取状态：只有不存在才算空，其余 I/O 错误返回 503 拒绝改动。"""
     try:
         cur, done, failed = _read_state(st_dir, strict=True)
-        claims, verify = _read_claims(st_dir, strict=True)
+        claims, verify = _read_claims(st_dir, strict=True, bindings=bindings)
         return cur, done, failed, claims, verify
     except OSError as e:
         raise _OpError(503, "读不了清单的状态目录（%s），这次不改" % e)
@@ -354,15 +373,16 @@ def op_queue_ls(cfg, **_ctx):
         if not jp or not os.path.isfile(jp):
             out.append({"root": root, "jobs": jobs, "error": "清单文件不存在：%s" % (jp or jobs), "rows": [], "par": 1})
             continue
+        st_dir = _checked_dirs(item)[0]
         try:
             with open(jp, "r", encoding="utf-8", errors="replace") as fh:
                 txt = fh.read()
         except OSError as e:
             out.append({"root": root, "jobs": jobs, "error": str(e), "rows": [], "par": 1})
             continue
-        st_dir = (joint_dirs(root, jobs, item["joint_fences"]) if "joint_fences" in item else _queue_dirs(root, jobs))[0]
         cur, done, failed = _read_state(st_dir)
-        claims, verify = _read_claims(st_dir)
+        bindings = {} if item.get("joint_id") else None
+        claims, verify = _read_claims(st_dir, bindings=bindings)
         par = _P.list_par(txt)
         rows = []
         for _, nm, _, raw in _P.parse_job_lines(txt):
@@ -375,6 +395,8 @@ def op_queue_ls(cfg, **_ctx):
             row = {"name": nm, "status": st, "line": raw.strip()}
             if st == "running" and claims.get(nm, ("", ""))[0]:
                 row["host"] = claims[nm][0]
+                if bindings:
+                    row.update(bindings.get(nm, {}))
             rows.append(row)
         out.append({
             "root": root, "jobs": jobs, "par": par, "rows": rows,
@@ -396,7 +418,7 @@ def op_queue_add(cfg, *, allow_shared=True, **_ctx):
     with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
-        st_dir = _queue_dirs(root, jobs)[0]
+        st_dir = _checked_dirs(cfg)[0]
         cur, done, failed, _cl, _vf = _locked_state(st_dir)
         parsed = _P.parse_job_lines(txt)
         existing = {nm for _, nm, _, _ in parsed} | cur
@@ -514,14 +536,15 @@ def _is_shared_claim(claim, shared):
     return bool(attempt or (shared and host))
 
 
-def _force_claims(st_dir, busy, claims, shared, alive, act_hint):
-    if busy and os.path.lexists(os.path.join(st_dir, _P.JOINT_STATE)):
-        raise _OpError(409, "联合认领尚未结清，不能强制收回")
+def _force_claims(st_dir, busy, claims, shared, alive, act_hint, *, pending=()):
+    joint = bool(busy) and os.path.lexists(os.path.join(st_dir, _P.JOINT_STATE))
+    if joint and not all(n in pending and claims[n][1] for n in busy):
+        raise _OpError(409, "联合认领尚未结清，只能在确认旧进程已退出后收回未决启动")
     not_claim = [n for n in busy if not _is_shared_claim(claims.get(n, ("", "")), shared)]
     if not_claim:
         raise _OpError(409, "--force 只用于共享清单认领行：%s" % "、".join(not_claim))
     live = ["%s（主机 %s）" % (n, claims[n][0]) for n in busy if claims[n][0] in alive]
-    if live:
+    if live and not joint:
         raise _OpError(409, "所在主机还在线，不能 --force %s：%s；要停先用 labmon queue kill" % (act_hint, "、".join(live)))
     forced = []
     for n in busy:
@@ -530,8 +553,10 @@ def _force_claims(st_dir, busy, claims, shared, alive, act_hint):
         try:
             with open(os.path.join(st_dir, "%s.%s.rc" % (n, attempt)), encoding="utf-8", errors="replace") as fh:
                 item["rc"] = fh.read().strip()
-        except OSError:
-            pass
+                if joint and _P.valid_exit(item["rc"]):
+                    raise _OpError(409, "已收到本次退出码，请等待结算")
+        except OSError as exc:
+            _soft(exc, joint)
         forced.append(item)
     return forced
 
@@ -543,7 +568,7 @@ def _drop_current(st_dir, drop_names):
     cf = os.path.join(st_dir, "current")
     with open(cf, encoding="utf-8", errors="replace") as fh:
         keep = [line for line in fh.read().splitlines() if line.split() and line.split()[0] not in drop_names]
-    if keep:
+    if keep or os.path.lexists(os.path.join(st_dir, _P.JOINT_STATE)):
         _write_atomic(cf, "\n".join(keep) + "\n")
     else:
         os.remove(cf)
@@ -568,7 +593,7 @@ def op_queue_rm(cfg, **_ctx):
     with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
-        st_dir = _queue_dirs(root, jobs)[0]
+        st_dir = _checked_dirs(cfg)[0]
         cur, done, _failed, claims, _vf = _locked_state(st_dir)
         direct_busy = [n for n in names if n in cur]
         if not force and direct_busy and not cascade_after:
@@ -713,8 +738,10 @@ def op_queue_retry(cfg, **_ctx):
     with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
-        st_dir = _queue_dirs(root, jobs)[0]
-        cur, done, failed, claims, verify = _locked_state(st_dir)
+        st_dir = _checked_dirs(cfg)[0]
+        bindings = {} if cfg.get("joint_id") and "joint_fences" in cfg else None
+        cur, done, failed, claims, verify = _locked_state(st_dir, bindings)
+        pending = {n for n, b in (bindings or {}).items() if b.get("pending_start")}
         parsed = _P.parse_job_lines(txt)
         present_order = list(dict.fromkeys(nm for _, nm, _, _ in parsed))
         present = set(present_order)
@@ -729,6 +756,10 @@ def op_queue_retry(cfg, **_ctx):
                 return _err(404, "清单中找不到任务：%s" % "、".join(missing))
             busy = [n for n in names if n in cur]
             if busy and not force:
+                if bindings is not None:
+                    if pending.intersection(busy):
+                        return _err(409, "启动未决。请核对输出，确认旧进程已退出后再用 queue retry --force 收回")
+                    return _err(409, "联合任务正在启动或运行，不能收回")
                 held = [
                     "%s（主机 %s）" % (n, claims[n][0])
                     for n in busy
@@ -736,7 +767,7 @@ def op_queue_retry(cfg, **_ctx):
                 ]
                 tip = "；共享清单的行所在主机失联、确认那台不在跑了，可加 --force 收回：%s" % "、".join(held) if held else ""
                 return _err(409, "任务正在运行中，禁止重跑：%s%s" % ("、".join(busy), tip))
-            forced = _force_claims(st_dir, busy, claims, shared, alive, "重跑")
+            forced = _force_claims(st_dir, busy, claims, shared, alive, "重跑", pending=pending)
             already_done = [n for n in names if n in done]
             if already_done:
                 return _err(409, "任务已完成（.done），不能用 queue retry 重跑：%s" % "、".join(already_done))
@@ -770,7 +801,7 @@ def op_queue_extract(cfg, *, allow_shared=True, **_ctx):
     with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
-        st_dir = _queue_dirs(root, jobs)[0]
+        st_dir = _checked_dirs(cfg)[0]
         cur, done, failed, _cl, verify = _locked_state(st_dir)
         busy = [n for n in names if n in cur]
         if busy:
@@ -827,7 +858,7 @@ def op_queue_reorder(cfg, **_ctx):
     with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
-        st_dir = _queue_dirs(root, jobs)[0]
+        st_dir = _checked_dirs(cfg)[0]
         cur, done, failed, _cl, _vf = _locked_state(st_dir)
         busy = [n for n in names if n in cur]
         if busy:
@@ -901,6 +932,18 @@ def op_queue_reorder(cfg, **_ctx):
     }
 
 
+def checked_par_edit(jp, st_dir, project, par):
+    """清单锁内生成并发变更，单独调并发和联合登记共用依赖检查。"""
+    with open(jp, "r", encoding="utf-8", errors="replace") as fh:
+        txt = fh.read()
+    new_txt = rewrite_par_header(txt, par)
+    cur, done, failed, _cl, _vf = _locked_state(st_dir)
+    cyc = check_cycle(new_txt, project, done, failed, cur)
+    if cyc:
+        raise _OpError(400, "调整并行数后依赖成环或窗口死锁，已拒绝落盘：%s" % cyc)
+    return txt, new_txt
+
+
 def op_queue_par(cfg, **_ctx):
     root, jobs, project, par = cfg["root"], cfg["jobs"], cfg["project"], int(cfg["par"])
     paths = _safe_list_paths(root, jobs)
@@ -908,15 +951,8 @@ def op_queue_par(cfg, **_ctx):
     if not jp or not os.path.isfile(jp):
         return _err(404, "清单文件不存在：%s" % (jp or jobs))
     with _ListLock(paths[1]):
-        with open(jp, "r", encoding="utf-8", errors="replace") as fh:
-            txt = fh.read()
+        txt, new_txt = checked_par_edit(jp, _checked_dirs(cfg)[0], project, par)
         old_par = _P.list_par(txt)
-        new_txt = rewrite_par_header(txt, par)
-        st_dir = _queue_dirs(root, jobs)[0]
-        cur, done, failed, _cl, _vf = _locked_state(st_dir)
-        cyc = check_cycle(new_txt, project, done, failed, cur)
-        if cyc:
-            return _err(400, "调整并行数后依赖成环或窗口死锁，已拒绝落盘：%s" % cyc)
         _write_atomic(jp, new_txt)
     return {"ok": True, "old_par": old_par, "par": par}
 
@@ -1156,6 +1192,8 @@ def run_op(op, cfg, *, allow_shared=True, default_host=None, default_worker_home
                 item["root"], item["user_fence"], require_child=bool(item.get("user_fence_child"))):
             return _err(403, "清单目录真实路径越出你的受控用户目录，请检查符号链接")
     try:
+        if op in ("job_log", "queue_read_env") and "joint_fences" in cfg:
+            _checked_dirs(cfg)
         return fn(
             cfg,
             allow_shared=allow_shared,

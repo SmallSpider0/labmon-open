@@ -163,13 +163,14 @@
 
 `worker.pure.joint_dir(home)` 返回 `<home>/hosts/domain/shared/joint-v1/`。`joint_meta` 校验版本 1、登记代次 `id` 与池上界 `pools`。文件名为 `<id>.json`。旧域扫描不递归。共享盘登记程序必须先升级，旧控制端调用同一程序时也会在 `reg_lock` 内检查重复、路径别名与状态目录冲突。
 
+- `joint.register` 发出写请求前按清单路径保存待确认 ID、操作类型和规范化的 `par`，不保存环境正文。回执丢失须按原操作、并发数与完整登记重试，确认前不下发。`worker.queue._joint_edit` 在登记锁和清单锁内处理空闲转换与移除。带 `--par` 时先用 `worker.ops.checked_par_edit` 校验依赖和窗口，写好清单才安装登记。`joint.remove_locked` 同步撤下快照，归档共用。换主时保留 `next_owner`，直到新主人至少有一个合格池且通过盘上目录核验才提交读取身份。
 - `joint.projections` 按盘和主机裁剪已确认的授权。`pool.claim_sources` 与 `overview._to_worker` 只给报告 `JOINT_CAP`（`joint1`）的合格主机写 `sched.json.joint[]`。每项含 `joint`、`generation`、`holder`、`project`、`path`、`pool`。旧 `claim` 不含联合授权。
 - `worker.queue.joint_update` 在租约锁和强制登记锁内原子替换同目录的 `authority`。代次 `generation` 随撤权或资格变动递增，写入须匹配盘上 `revision`。发布变更保留上一版本，撤权清除它。回执丢失时，只有同一主节点持紧邻的上一版本和代次才能取回当前版本，再按最新资格重新发布。每份 `grants[id]` 含登记原文、主机到执行池的映射和目录围栏。授权最晚在 `until` 随主租约失效。
 - `worker.queue.joint_queues` 仅按本机下发项点读登记。`Worker.shared_regs` 合并清单，`consumes(..., joint=...)` 只认 `joint_scope[id]`。登记时初始化状态目录的 `.joint-id`、`attempts.json` 和 `current`。空窗口写一个换行，认领期间丢失或截断均拒绝放行。
 - `claim_try` 依次强制取得租约锁、登记锁、清单锁。`_joint_recheck` 重读调度设置、租约、授权与登记，经 `joint_authorized` 和 `joint_check` 核执行池、代次和目录。锁内核对行内容、标记与全局 `par`，写入 PID 0 后释放清单锁，外层两把锁持至启动握手结束。
-- `joint_current` 按原五元组索引认领。联合行在 `t<epoch>` 后追加执行池和授权代次。`joint_left` 根据本机 `joint-running/<id>.json` 找回未收尾认领，撤权后只排空。`joint_binding` 供接管与代收恢复执行归属，`settle` 只提交匹配的 attempt。
-- `worker.pure.job_spec` 保留每卡申报值 `vram_floor`。`worker.sched.card_need` 在画像折算后取申报值加余量与估计需求的较大值，真放行、预约和 `fit` 共用。无显存申报且无画像、指定不支持的型号或单机卡数不足时不放行。
-- `Worker.assign_pool_holds` 以 `host_can_hold`、`host_ready_wait`、`pool_hold_pick` 选机。`joint_wait` 只在归属变化时加清单锁，按行写 `joint-wait.json`，认领时删除。`competition` 用 `joint_waiting` 复核本轮有效归属后交给 `contended_from`。普通 `share.wait` 排除联合副本，切换后从新归属生效时间起算。
+- `joint_current` 按原五元组索引认领。联合行在 `t<epoch>` 后追加执行池和授权代次。本机接管 PID 0 缺本次有效退出码时，`mark_pending_start` 在原行末尾标 `pending`，继续占用窗口。只有这一状态允许人工确认后用 `queue retry --force` 收回，锁内再核对退出码。`joint_left` 根据本机 `joint-running/<id>.json` 找回未收尾认领，撤权后只排空。`joint_binding` 供接管与代收恢复执行归属，`settle` 只提交匹配的 attempt。
+- `worker.pure.joint_spec` 供准入和诊断共用。`todo[].requirements` 按行记录卡数和每卡下限，型号受限时附 `model`，需画像时附画像状态与任务标签。`job_spec` 保留每卡申报值 `vram_floor`。`worker.sched.card_need` 在画像折算后取申报值加余量与估计需求的较大值，真放行、预约和 `fit` 共用。无显存申报且无画像、指定不支持的型号或单机卡数不足时不放行。
+- `Worker.assign_pool_holds` 以 `host_can_hold`、`host_ready_wait`、`pool_hold_pick` 选机。`joint_wait` 只在归属变化时加清单锁，按行写 `joint-wait.json`，认领时删除。`competition` 用 `joint_waiting` 复核本轮有效归属后交给 `contended_from`。普通 `share.wait` 排除联合副本，切换后从新归属生效时间起算。`usage_rec` 收尾按竞争布尔值结清，联合等待转为实际运行仍计费。
 
 <a id="c111"></a>
 ### 111. 推演（DES + 流体混合、PS 动态速率、外部占用回归、连通分量联合推演与准入一致性白名单）
@@ -358,7 +359,7 @@
 - **唯一实现（全量）**：`worker.pure.log_lines`（任务日志按回车折叠）、`util.clip_line`（队列命令与状态尾行）、`queuectl.py`（`QUEUE_MAX_BYTES`、`check_queue_path`、`check_cross_project`、`joint_fences`、`_target_dirs`、`project_layout`、`user_root_prefix_for`、`check_user_root_fence`、`pool_for_target`、`validate_job_name`、`validate_line`、`validate_par`、`rewrite_par_header`、`validate_new_queue_name`、`build_env_text`、`parse_queue_target`、`check_local_cycle`、`_resolve_queue_target`、`_resolve_env_source`、`_resolve_env_disk_fallback`、`ls_queues`、`add_jobs`、`rm_jobs`、`retry_jobs`、`move_jobs`、`set_par`、`new_queue`、`kill_job`、`read_job_log`）、`storage.project_dirs` / `projects_dir` / `project_fence` / `allow_outside_root`、`config.check_user_root_prefix`；重跑回执 `link._retry_receipt`、重跑审计 `records.retry_audit`；远端执行复用 `link.link_for(h).op` → `worker/ops.py`（第 213 条）；路由 `GET/POST /api/queue/*`、`__main__.cmd_queue`
 - **口径**：**受控队列读写 API、路径围栏、跨项目互斥、编辑/终止/重跑与受限日志**：`queuectl.py` 为全部 `GET/POST /api/queue/*` 与 `labmon queue` 入口提供统一校验：限制清单大小、由 `_target_dirs` 装配主机、模板和 `disk.member_dirs` 的结果。`storage.project_dirs` 与 `storage.projects_dir` 生成个人前缀和默认项目目录，`check_user_root_fence` 经 `_directory_account` 区分操作人与存量项目主人，逐目标调用 `storage.project_fence`。队列操作拦截跨项目路径冲突与本地环依赖，`--env-from` 优先读已登记队列未命中时经完整围栏校验受控回退读盘；远端读写统一经 `link.link_for(h).op` 调用 `worker/ops.py`（见第 213 条），写操作记 `queue_edit`/`kill` 审计事件。详见[接口文档](../api.md)。
 
-联合清单按项目主人展开每个允许池的实际前缀。`queuectl.joint_fences` 逐个核验交集，互斥时拒绝。`worker.ops.joint_dirs` 复核清单根、正文、环境文件及其来源、状态与日志的真实路径。
+`queuectl._check_registered` 核对原登记与读取身份。`api._worker_pool_fit` 的域分支经 `_read_queue_groups` 批量代读，按 `pool.joint_capacity` 评估。联合清单按项目主人展开每个允许池的实际前缀。`queuectl.joint_fences` 逐个核验交集，互斥时拒绝。`worker.ops.joint_dirs` 复核清单根、正文、环境文件及其来源、状态与日志的真实路径。
 
 <a id="c197"></a>
 ### 197. worker 跨平台薄 OS 适配层（原生 Windows）、路径归一化与 `.env` 解析

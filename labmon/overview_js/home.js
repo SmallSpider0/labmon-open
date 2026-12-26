@@ -960,12 +960,13 @@ function homePoolStrip() {
       ? specs.map(x => t("member.home_pool_spec_item", {total: x.total, gpus: x.gpus})).join(" + ") : "";
     const maxFree = p.max_free_gpus != null ? p.max_free_gpus : null;
     const maxFreeHtml = maxFree != null && (specs.some(x => x.gpus > 1) || maxFree > 1) ? `<span class="sm mut nw">${t("member.home_pool_max_free", {n: `<b>${maxFree}</b>`})}</span>` : "";
+    const jointEl = poolJointEligible(p);
     const tipTxt = t("member.home_pool_strip_tip", {
       label: p.label, id: p.host_id, online: p.online, total: p.total, free, gpus,
       maxFree: maxFree != null ? t("member.home_pool_tip_max_free", {n: maxFree}) : "",
       spec: specTxt ? t("member.home_pool_tip_spec", {spec: specTxt}) : "",
       run: p.running, q: p.queued, lists: q.lists || 0, backlog: q.backlog || 0,
-    });
+    }) + (jointEl > 0 ? t("admin.pool_q_joint_tip_sfx", {n: jointEl}) : "");
     return `<a class="hp-item" href="#/pool/public/${encodeURIComponent(p.id)}" ${tip(tipTxt)}><b>${esc(p.label)}</b>${modeTag}${poolLoadBadge(p, D.generated, {showName: true})}<span class="num">${t("member.home_pool_free_cards", {free: `<b>${free}</b>`, gpus})}</span>${maxFreeHtml}${bar}<span class="sm mut nw">${esc(t("member.home_online_ratio", {online: p.online, total: p.total}))}${specTxt ? ` · ${esc(specTxt)}` : ""}</span></a>`;
   });
   const hostsById = new Map((D.hosts || []).map(h => [h.id, h]));
@@ -1382,7 +1383,7 @@ function homeKpiData() {
   const poolSchedFree = poolViews.reduce((s, x) => s + x.u.schedFreeGpus, 0);
   const poolTotalGpus = poolViews.reduce((s, x) => s + x.u.totalGpus, 0);
   const poolMaxFree = poolViews.reduce((m, x) => Math.max(m, x.u.maxFree), 0);
-  const poolQueued = poolViews.reduce((s, x) => s + x.u.poolQueued, 0);
+  const poolQueued = poolUniqueQueued(pools);
   const usePoolCompute = selfView && pools.length > 0 && (poolTotalGpus > 0 || totalGpus === 0);
   const poolAvail = usePoolCompute
     ? poolComputeAvailability(poolViews, now)
@@ -1743,9 +1744,11 @@ function kpiComputeDrawer(kd) {
           pa?.nextFreeTs ? t("member.home_kpi_next_free_short", {dur: dur(pa.nextFreeTs - now)}) : "",
           pShareGib > 0 ? t("member.home_kpi_share_short", {n: pa.shareableCards, gb: pShareGib}) : "",
         ].filter(Boolean).join(" · ") || t("member.home_kpi_full_now");
+      const pJoint = poolJointEligible(p);
+      const pJointTxt = pJoint > 0 ? t("admin.pool_q_joint_cnt", {n: pJoint}) : "";
       const pSub = selfView
-        ? [pLead, u.hasStat ? t("member.home_kpi_my_used_cards", {n: gpuNum(u.myGpus)}) : "", t("member.home_kpi_pool_q_only", {q: u.poolQueued})].filter(Boolean)
-        : [t("member.home_kpi_pool_row_online", {online: p.online, total: p.total}), t("member.home_kpi_stat_max_contig", {n: u.maxFree}), t("member.home_kpi_pool_row_q", {q: u.poolQueued})];
+        ? [pLead, u.hasStat ? t("member.home_kpi_my_used_cards", {n: gpuNum(u.myGpus)}) : "", t("member.home_kpi_pool_q_only", {q: u.poolQueued}), pJointTxt].filter(Boolean)
+        : [t("member.home_kpi_pool_row_online", {online: p.online, total: p.total}), t("member.home_kpi_stat_max_contig", {n: u.maxFree}), t("member.home_kpi_pool_row_q", {q: u.poolQueued}), pJointTxt].filter(Boolean);
       const targetId = p.host_id || p.id;
       return `<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><b>${esc(p.label || p.id)}</b>${busyTag}${modeTag}</span><span class="kdrw-val num">${right}</span></div>`
         + `<div class="kdrw-sub sm mut">${esc(pSub.join(" · "))}</div>`
@@ -4606,6 +4609,7 @@ function homeWaitingData(hs) {
   let omitted = 0, myOmitted = 0, myTruncUnknown = false;
   const normListKey = normQueueListKey;
   const out = [];
+  const jointIdx = new Map();
   for (const p of pools) {
     const pHids = (p.hosts || []).map(x => x.id).filter(Boolean);
     for (const hid of pHids) poolHostIds.add(hid);
@@ -4632,7 +4636,17 @@ function homeWaitingData(hs) {
           if (lk) managedSharedLists.add(lk);
         }
         const h = item.host ? hostMap.get(item.host) || {id: item.host, label: item.host} : null;
-        out.push({...item, h, pool_id: p.id, pool_label: p.label});
+        const row = {...item, h, pool_id: p.id, pool_label: p.label};
+        if (!isOtherJob(item) && typeof item.joint === "string" && item.joint) {
+          const jk = [item.joint, item.project || "", normListKey(item.root, item.queue), item.name || ""].join("\0");
+          const prevI = jointIdx.get(jk);
+          if (prevI != null) {
+            if (item.joint_status === "expected" && out[prevI].joint_status !== "expected") out[prevI] = row;
+            continue;
+          }
+          jointIdx.set(jk, out.length);
+        }
+        out.push(row);
       }
       const total = pqv.total > shownTasks ? pqv.total : shownTasks;
       const isTrunc = total > shownTasks || pqv.hasMore;
@@ -4655,8 +4669,22 @@ function homeWaitingData(hs) {
       }
     }
   }
+  const managedJointIds = new Set();
+  if (poolHasItems.size > 0) {
+    for (const rg of D.regs || []) {
+      if (rg.host !== DOMAIN_ID) continue;
+      for (const q of rg.queues || []) {
+        // 仅收录已授权到至少一个已加载可见池的联合登记（避免多清单分页截断时主机等待行被重复计入，且不影响普通 domain 清单）
+        if (!q?.joint || !Array.isArray(q.pools) || !q.pools.some(pid => poolHasItems.has(pid))) continue;
+        if (typeof q.joint === "string") managedJointIds.add(q.joint);
+        const lk = normListKey(q.root, q.jobs || q.queue);
+        if (lk) managedSharedLists.add(lk);
+      }
+    }
+  }
   const seenBlocked = new Set();
   const seenFallback = new Set();
+  let nonPoolWait = 0, myNonPoolWait = 0;
   for (const h of hs || []) {
     const ws = h.status?.waiting || [];
     const inPool = poolHostIds.has(h.id);
@@ -4664,7 +4692,8 @@ function homeWaitingData(hs) {
     for (const w of ws) {
       const shPid = typeof w.shared === "string" ? w.shared : "";
       const lk = (!isOtherJob(w) && w.root && w.queue) ? normListKey(w.root, w.queue) : "";
-      const managedShared = (shPid && poolHasItems.has(shPid)) || (lk && managedSharedLists.has(lk));
+      const managedJoint = typeof w.joint === "string" && w.joint && managedJointIds.has(w.joint);
+      const managedShared = managedJoint || (shPid && poolHasItems.has(shPid)) || (lk && managedSharedLists.has(lk));
       if (isBlockedQueue(w)) {
         const bk = (inPool || shPid || managedShared)
           ? [shPid || h.pool_id || "", w.project || "", lk || `${w.root || ""}|${w.queue || ""}`, w.why || ""].join("|")
@@ -4680,15 +4709,39 @@ function homeWaitingData(hs) {
           if (seenFallback.has(fk)) continue;
           seenFallback.add(fk);
         }
+        nonPoolWait++;
+        if (!isOtherJob(w)) myNonPoolWait++;
         out.push({...w, h});
       }
     }
   }
   const shownWait = out.filter(isWaitTask).length;
   const myShownWait = out.filter(x => isWaitTask(x) && !isOtherJob(x)).length;
+  const hasPoolUQ = typeof D.pool?.unique_queued === "number" && Number.isFinite(D.pool.unique_queued) && D.pool.unique_queued >= 0;
+  const waitTotal = (hasPoolUQ && poolHasItems.size === pools.length)
+    ? Math.floor(D.pool.unique_queued) + nonPoolWait
+    : shownWait + omitted;
+  const hasPoolMyUQ = typeof D.pool?.my_unique_queued === "number"
+    && Number.isFinite(D.pool.my_unique_queued)
+    && D.pool.my_unique_queued >= 0;
+  const myShownPoolWait = myShownWait - myNonPoolWait;
+  let myWaitTotal;
+  if (hasPoolMyUQ && poolHasItems.size === pools.length) {
+    // 分页前跨池去重的本人池内排队总数（0 也有效）；仅缺字段的旧快照回退 my_stat.queued / sched.unique_queued。
+    const poolMyUQ = Math.floor(D.pool.my_unique_queued);
+    myOmitted = Math.max(0, poolMyUQ - myShownPoolWait);
+    myTruncatedPools.length = 0;
+    myTruncUnknown = false;
+    myWaitTotal = Math.max(myShownPoolWait, poolMyUQ) + myNonPoolWait;
+  } else {
+    const sUQ = schedUniqueQueued();
+    myWaitTotal = (sUQ != null && myOmitted > 0)
+      ? Math.max(myShownWait, sUQ)
+      : myShownWait + myOmitted;
+  }
   return {
-    items: out, waitTotal: shownWait + omitted, omitted, truncatedPools,
-    myShownWait, myWaitTotal: myShownWait + myOmitted, myOmitted, myTruncatedPools, myTruncUnknown,
+    items: out, waitTotal, omitted, truncatedPools,
+    myShownWait, myWaitTotal, myOmitted, myTruncatedPools, myTruncUnknown,
   };
 }
 const homeWaitingList = hs => homeWaitingData(hs).items;
@@ -4706,6 +4759,26 @@ function waitHostById(hid) {
 
 function waitWhereCell(x) {
   const lbl = esc(t("member.home_lbl_dest"));
+  const anon = isOtherJob(x);
+  if (isJointQueueRow(x)) {
+    if (anon || x.joint === true) {
+      return `<td class="nw sm mut" data-label="${lbl}">${esc(t("common.joint_dest_anon"))}</td>`;
+    }
+    if (x.host) {
+      const h = x.h || waitHostById(x.host);
+      return `<td class="nw" data-label="${lbl}">${h ? esc(hostShort(h)) : `<span class="mut">—</span>`}</td>`;
+    }
+    if (x.joint_status === "nofit") {
+      return `<td class="nw sm mut" data-label="${lbl}">${esc(t("common.joint_dest_other_pool"))}</td>`;
+    }
+    if (x.est_host) {
+      return `<td class="nw sm" data-label="${lbl}"><span class="mut">${esc(t("member.home_wait_est_host"))}</span> ${esc(hostShort(waitHostById(x.est_host)))}</td>`;
+    }
+    if (x.joint_status === "expected") {
+      return `<td class="nw sm mut" data-label="${lbl}">${esc(t("common.joint_dest_expected"))}</td>`;
+    }
+    return `<td class="nw sm mut" data-label="${lbl}">${esc(t("common.joint_dest_auto"))}</td>`;
+  }
   if (x.shared) {
     if (x.est_host) return `<td class="nw sm" data-label="${lbl}"><span class="mut">${esc(t("member.home_wait_est_host"))}</span> ${esc(hostShort(waitHostById(x.est_host)))}</td>`;
     return `<td class="nw sm mut" data-label="${lbl}">${esc(t("member.home_wait_pool_auto"))}</td>`;
@@ -4717,9 +4790,10 @@ function waitWhereCell(x) {
 function waitTaskCell(x, opts = {}) {
   const anon = isOtherJob(x);
   const caps = waitCapsules(x, {anon});
+  const jBadge = jointQueueBadge(x, {anon});
   if (anon) {
     const hasP = !!otherPersonName(x);
-    return `<td><div class="w-task"><span class="dot" style="background:${otherPersonColor(x)}"></span><span${hasP ? "" : ` class="mut"`}>${esc(otherJobLabel(x, "wait"))}</span>${caps}</div></td>`;
+    return `<td><div class="w-task"><span class="dot" style="background:${otherPersonColor(x)}"></span><span${hasP ? "" : ` class="mut"`}>${esc(otherJobLabel(x, "wait"))}</span>${caps}${jBadge}</div></td>`;
   }
   const tp = x.est ? tip(t("member.home_wait_est_tip", {est: estText(x.est), hint: hintText(x) ? t("member.home_wait_hint_line", {hint: hintText(x), note: hintNote()}) : ""})) : "";
   const pLbl = x.project ? pname(x.project) : "";
@@ -4740,7 +4814,7 @@ function waitTaskCell(x, opts = {}) {
       `data-cp-act="q-rm" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-jid="${esc(x.job_id)}"${locked ? " disabled" : ""}${lockTip ? ` ${lockTip}` : ""}`, t("member.home_wait_cancel_btn"), t("member.home_wait_cancel_confirm", {proj: x.project, name: x.name}));
     cpBtns = `<span class="w-acts"><button type="button" class="btn mini-btn" data-cp-act="q-top" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-before="${esc(firstBefore)}"${topDis ? " disabled" : ""}${topTip ? ` ${topTip}` : ""}>${esc(t("member.home_wait_top_btn"))}</button>${cancel}</span>`;
   }
-  return `<td ${tp}><div class="w-task"><div class="w-task-main"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}${cpBtns}</div></div></td>`;
+  return `<td ${tp}><div class="w-task"><div class="w-task-main"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}${jBadge}${cpBtns}</div></div></td>`;
 }
 
 function waitingTable(w, showHost, foldOrOpts = false) {
@@ -4834,7 +4908,7 @@ function waitingTable(w, showHost, foldOrOpts = false) {
       ? `${anon ? "wa" : "w"}:colab:${x.pool_id || ""}:${x.job_id}`
       : anon
         ? `wa:${idx}:${x.pool_id || x.h?.id || x.host || ""}:${rankNum ?? ""}`
-        : `w:${[x.pool_id || x.h?.id || x.host, x.root, x.queue, x.name].map(v => v ?? "").join("|")}`;
+        : `w:${[x.pool_id || x.h?.id || x.host, typeof x.joint === "string" ? x.joint : "", x.root, x.queue, x.name].map(v => v ?? "").join("|")}`;
     return `<tr data-mk="${esc(mk)}">`
       + `<td class="sm nw num" ${rTip ? tip(rTip) : ""}>${rankHtml}</td>`
       + waitTaskCell(x, {firstByQueue})

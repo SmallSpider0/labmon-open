@@ -1696,5 +1696,21 @@
   "grab_card_recovery_tip": "源故障机 {sid}（第 {tier} 档保底已就绪），等待更优档位（原池 {pool}）{live}",
   "grab_card_recovery_live": "；原作业仍活跃，回迁前复核",
   "pool_private_ro_badge": "他人私有池 · 仅排障只读",
-  "pool_private_ro_note": "当前以排障只读视角查看他人自建池，所有控制、配置、成员与权重编辑已隐藏。"
+  "pool_private_ro_note": "当前以排障只读视角查看他人自建池，所有控制、配置、成员与权重编辑已隐藏。",
+  "pool_q_local_cnt": "本池排队 {n}",
+  "pool_q_joint_cnt": "联合待领 {n}",
+  "pool_q_joint_tip": "同时面向多个同盘池的联合待领任务，跨池总计已去重{wait}",
+  "pool_q_joint_wait_sfx": "（其中预计归本池排位 {n} 行，请勿与待领数相加）",
+  "pool_q_trunc_loaded": "已载入 {shown}/{tot}",
+  "pool_q_filter_aria": "筛选排队任务类型",
+  "pool_q_filter_all": "全部",
+  "pool_q_filter_local": "本池",
+  "pool_q_filter_joint": "联合",
+  "pool_q_filter_empty": "当前已载入的排队任务中没有{kind}任务。",
+  "pool_q_filter_empty_more": "已载入 {shown}/{tot} 条中暂无{kind}任务，",
+  "pool_q_filter_load_more": "继续加载更多",
+  "pool_q_joint_stat_sfx": " · 联合待领 {n}",
+  "pool_q_joint_tip_sfx": "，联合待领 {n} 个",
+  "pool_sw_joint_only": "联合 {n}",
+  "pool_sw_q_joint": "排 {q} · 联 {j}"
 }

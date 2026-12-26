@@ -63,7 +63,8 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "announcements": ("overview_announcements", "project_announcements", "records", "project_events"),     # #1291：全站公告三档顶栏横幅、系统暂停联动与三态管理抽屉预览
          "host_maint": ("overview_host_maint", "project", "records", "project_events"),     # #1369：主机优雅维护全状态（待重启风险、预约、排空、熔断与管理抽屉）双视角预览
          "vram_unacct": ("overview_vram_unacct", "project_vram_unacct", "records", "project_events"),     # #1443 PR 3b：逐卡显存归属（unknown / external / unavailable）同框对照预览
-         "auth_scope": ("overview_auth_scope", "project_auth_scope_ro", "records", "project_events")}     # #1750 PR-2：管理员两层只读排障、他人项目抽屉与只读个人机/私有池预览
+         "auth_scope": ("overview_auth_scope", "project_auth_scope_ro", "records", "project_events"),     # #1750 PR-2：管理员两层只读排障、他人项目抽屉与只读个人机/私有池预览
+         "joint": ("overview_joint", "project_joint", "records", "project_events")}     # #1819 PR-4：同共享盘多算力池联合认领预览
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来
@@ -260,6 +261,11 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
         }
         for p in snap_pools if isinstance(p, dict) and p.get("id")
     }
+    if kind == "joint":
+        # 联合预览普通用户 amy 具备同盘两池成员资格（pool-east/pool-west），他人项目 proj-b 与未授权池继续隔离。
+        for _pid in ("pool-east", "pool-west"):
+            if _pid in pm_mock and "amy" not in pm_mock[_pid]["members"]:
+                pm_mock[_pid]["members"].append("amy")
     orig_colab_pools = snap.get("colab_pools")
     orig_cser = snap.get("_colab_series")
     orig_chost = snap.get("_colab_host")

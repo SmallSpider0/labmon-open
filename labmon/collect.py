@@ -59,7 +59,7 @@ from .state import _lock as _state_lock, cached_json, file_sig, last_probe_path 
 from .worker.measure import UNACCT_FIELDS
 from .worker.pure import clean_dep_pairs, list_key, norm_path, override_hit, path_key, plan_skew, probe_hashes
 from .worker.sched import dur_tier
-from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, crash_views, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import JOINT_ERRORS, joint_spec, DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, crash_views, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 if TYPE_CHECKING:
     class _AgentHost(CP.HostConfig, total=False):
@@ -416,6 +416,8 @@ def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None
         elif name in curs:
             cur = curs[name]
             row["status"] = "running"
+            if cur.get("pool"):
+                row.update(exec_pool=cur["pool"], generation=cur.get("generation"))
             row["where"] = cur.get("host")               # current 里放行的主机（#95），_lane 定画到哪台
             # 运行中任务优先采用探针远端算好的可靠 epoch cur["t0"]，避免旧版 naive log_tail 跨时区错偏覆盖（#843）
             row["start_ts"] = cur.get("t0") or lj.get("start") or t
@@ -599,7 +601,8 @@ def _lane_specs(cfg: dict, raw_by_host: dict, t: float, *, stale_hosts: set[str]
             if not (is_stale and not ret):
                 last = max(last, act)
             if q.get("reg"):
-                hid.append({"host": q["host"], "root": q["root"], "queue": q["jobs"], "last": round(act), "sleeping": _sleeping_of(q, raw)})
+                hid.append({"host": q["host"], "root": q["root"], "queue": q["jobs"], "last": round(act),
+                            "sleeping": _sleeping_of(q, raw), **({"joint": q["joint"]["id"]} if q.get("joint") else {})})
         else:
             out.append((q, _is_done_lane(q, raw, ret, t)))
     for q in cfg["queues"]:
@@ -1984,6 +1987,8 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
         matched_hid, matched_e, matched_j = _find_running_worker_job(j, pid, work, cand_hids, lroot, lqueue)
         if matched_j is not None:
             exec_host = matched_hid
+            if lane.get("joint") and matched_j.get("joint") == lane["joint"] and matched_j.get("pool"):
+                j.update(exec_pool=matched_j["pool"], host=matched_hid)
             if DB.row_attempt_id(matched_j):
                 j.setdefault("attempt_id", matched_j["attempt_id"])
             info_gpus = (((matched_e or {}).get("status") or {}).get("info") or {}).get("gpus") or []
@@ -2221,6 +2226,8 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         lane.update(returned=returned, read_via=q.get("read_via"))
         if not q.get("read_via"):
             lane["frozen_at"] = hp["t"] if hp and hp.get("t") else None   # 归还前最后一次采到的时刻
+    if q.get("joint"):
+        lane["joint"] = q["joint"]["id"]
     if raw is None:
         lane.update(missing=True, alive=False, total=0, done=0, unfinished=0)
         snap["lanes"].append(lane)
@@ -2249,7 +2256,6 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     if sv is not None:                               # 算力池共享队列（#581）：池内各台逐行认领，一条逻辑车道；预计时刻按各台 plan 合（在跑的取所在那台，积压只有推演机推）
         _apply_shared_view(q, lane, jobs, sv, cfg, work)
         if q.get("joint"):
-            lane["joint"] = q["joint"]["id"]
             if not lane.get("stale") and not lane.get("paused") and not lane.get("sync_cached") and not raw.get("jobs_err"):
                 _joint_limits(q, lane, jobs, raw, work, alerts, t)
     else:
@@ -2307,7 +2313,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                                 i18n.notice("returned", host=hcfg[q["host"]]["label"], queue=q["name"], count=unfinished)))
     elif cut_a is not None:
         alerts.append(cut_a)
-    elif dead_cond and not suppressed:
+    elif dead_cond and not suppressed and not any(j.get("nofit_reason") == "no_consumer" for j in jobs):
         alerts.append(_lock_dead_alert(q, lane, where, unfinished))
 
 
@@ -2453,32 +2459,46 @@ def _private_plan(lane: dict, jobs: list[dict], entry: dict, project: str) -> No
 
 def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, alerts: list[dict], t: float) -> None:
     """连续两次完整采集都证明规格不足才唤醒。未决认领与待核验行不参加。"""
+    from . import joint
     rid = q["joint"]["id"]
     consumers = lane["consumers"]
+    if not consumers and "joint_views" not in work:
+        work["joint_views"] = joint.views()
+    blocked = not consumers and work["joint_views"].get(rid, {}).get("joint_state") == "blocked"
+    notified = False
     pending = {r["name"] for r in raw.get("current") or ()}
     source = {j["name"]: j for j in raw.get("jobs") or ()}
     for job in jobs:
         name = job["id"]
         if job["status"] != "queued" or name in pending or job.get("verify") or is_hold(name):
             continue
+        if blocked:
+            job.update(nofit_reason="no_consumer", blocked_why=i18n.t("cli.joint_blocked", "zh-CN"), plan=None)
+            if not notified:
+                alerts.append(alert(f"no_consumer:{rid}", "both", i18n.notice("joint_blocked", jobs=q["jobs"])))
+                notified = True
+            continue
         hints = job_hints(source.get(name, {}).get("cmd") or "")
         floor = hints.get("vram") or 0
         gpu_n = job.get("ngpu")
-        reason, why = PO.joint_capacity(work["wst"], consumers, gpu_n, floor, t)
+        check = PO.joint_spec_key(joint_spec(hints), rid, name)
+        reason, why = PO.joint_capacity(work["wst"], consumers, gpu_n, floor, t, check)
         if not reason:
             continue
-        job.update(nofit_reason=reason, plan=None)
-        if reason != "nofit":
+        job.update(nofit_reason=reason, plan=None, vram_floor=floor)
+        if reason not in PO.JOINT_NOFIT:
             continue
         key = f"{rid}:{name}"
-        spec = [gpu_n, floor]
+        spec = [gpu_n, floor, reason]
         old = work["previous_nofit"].get(key) or {}
         at = work["worker_board_t"]
         first = old.get("first", at) if old.get("spec") == spec else at
         work["joint_nofit"][key] = dict(first=first, spec=spec)
         if at > first:
             job["blocked_why"] = why
-            alerts.append(alert(f"nofit:{key}", "agent", f"{name} 等待调整规格或算力范围。{why}"))
+            notice = (i18n.notice("joint_" + reason, job=name) if reason in JOINT_ERRORS else
+                      i18n.notice("joint_spec", job=name, count=gpu_n, vram=f"{floor:g}"))
+            alerts.append(alert(f"nofit:{key}", "both", notice))
 
 
 def _apply_shared_view(q: dict, lane: dict, jobs: list[dict], sv: dict, cfg: dict, work: dict) -> None:
@@ -4790,10 +4810,13 @@ def _attempts(snap: dict, pid: str, t: float, *, eph_hids: set[str] | None = Non
         out += [{"name": r["n"], "lane": ln["id"], "t0": r["s"], "t1": r["t"], **({"host": h} if ln.get("pool") else {})}
                 for h, r in mine if r.get("st") == "failed" and r["t"] >= t - KEEP_LONG_S]
         if ln.get("pool"):
-            last.update({(ln["id"], r["n"]): h for h, r in sorted(mine, key=lambda x: x[1]["t"]) if r.get("st") in ("done", "failed")})   # 最后一次的那台
+            last.update({(ln["id"], r["n"]): (h, r.get("pool")) for h, r in sorted(mine, key=lambda x: x[1]["t"]) if r.get("st") in ("done", "failed")})   # 最后一次的那台
+    joint_ids = {ln["id"] for ln in root_lanes if ln.get("joint")}
     for j in snap["jobs"]:
         if j["status"] in ("done", "failed") and not j.get("host") and (j["lane"], j["id"]) in last:
-            j["host"] = last[(j["lane"], j["id"])]
+            j["host"], exec_pool = last[(j["lane"], j["id"])]
+            if exec_pool and j["lane"] in joint_ids:
+                j["exec_pool"] = exec_pool
     return out
 
 

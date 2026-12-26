@@ -764,7 +764,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         写 .failed、qlog、failed 事件、0 分钟用量行（rc 为 null），成组任务同步写 gang_end("fail")。
         共享清单的一格（#581，shared_row）结果都在清单锁内提交：本机认领了的（启动失败）核对启动中的那一行还在才记 .failed 并删行（settle）；
         没认领过的（成组的同伴失败了、这一行还在队首等着）核对此刻没有主机认领、也没标完才记（mark_free）。没提交的（已被收回、已被别的主机认领或标完、锁不上：
-        认领了的那一行留着，下一轮接管时记待核验）不记失败事件：用量行按停下重排记（requeued），成组按停下算，不让依赖与同伴当它失败了。"""
+        认领了的那一行留着，下一轮复核认领）不记失败事件：用量行按停下重排记（requeued），成组按停下算，不让依赖与同伴当它失败了。"""
         st, name = q["state"], job["name"]
         shared = _Q.shared_row(q, job.get("attempt"))
         state_ok = shared or os.path.isdir(st)   # 共享清单的一格不靠 isdir（共享盘一时读不了会当成没有）：锁内提交自己核
@@ -865,7 +865,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             try:
                 fenced = not _Q.confirm_claim(q, job["name"], self.host, att, pr.pid)
             except OSError as e:
-                self.wlog("启动握手锁不上（%s）：认领行留着 PID 0，下一轮接管时记待核验" % e)
+                self.wlog("启动握手锁不上（%s）：认领行留着 PID 0，下一轮复核认领" % e)
             if fenced:
                 try:
                     _OS.stop_process_tree(pr.pid, force=True)
@@ -1510,10 +1510,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             # finish 已移出任务。带回收尾时的份额，重读联合等待归属，不能沿用上轮起点。
             pol = self.policy()
             if _S.same_pool(j, pol.get("pool")):
-                _, since = self.competition(now, pol, self._joint_reqs, [(j["project"], live)])
-                active = since is not None and max(joint, since) < now
+                active, since = self.competition(now, pol, self._joint_reqs, [(j["project"], live)])
                 if active:
-                    since = max(j["t0"], joint, since)
+                    since = max(joint, since) if since is not None else joint
+                    active = since < now
         self.charge_competition(final, j["t0"], now, live, active, gpu_s, since)
         # 池尝试保留两端精度，极短任务取整结束时刻可能早于开始。
         t0, t1 = (j["t0"], now) if j.get("attempt_id") else (round(j["t0"]), round(now))
@@ -1681,6 +1681,16 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if uk in self.unsettled:                  # 这一格本 worker 已收过尾、只是结果还没提交：由 drain_unsettled 补写，不再接管、不再收尾一遍
             return False
         local = not who or who == self.host       # 别的主机放的（那台已归还，run_elsewhere 才放过来）：PID 是另一个容器的，这里同号的进程不是它
+        gone = bool(state_gone or not os.path.isdir(q["state"]))
+        try:                                      # 本次退出码：读不了（不是没有）的这一轮不接管，免得当成没留退出码记中断或待核验
+            rc = None if gone else _C.read(_Q.rc_path(q["state"], name, att), None, True)
+            if q.get("joint") and not pid and not _P.valid_exit(rc):
+                if local and not gone and _Q.mark_pending_start(q, cur):
+                    self.qlog(q, "%s 启动未决，保留并发名额。确认旧进程已退出后可用 queue retry --force 收回" % name)
+                return False
+        except OSError as e:
+            self.wlog("%s 的启动或退出状态不可核实，这一轮不接管：%s" % (name, e))
+            return False
         old = self.prev.get((q["root"], q["jobs"], name, pid), {})
         cmd = _Q.job_cmd(q, name) or old.get("cmd") or ""
         jh = _Q.hints(cmd)
@@ -1695,7 +1705,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             gtab = _M.gpu_table(mps_vram_gb=self._mps_vram_gb)
             gpus = _M.recover_binding(pid, gtab, jh.get("ngpu", 1)) if local else []
         use = _M.resume_use(old, t0, self._prev_status_t)
-        gone = bool(state_gone or not os.path.isdir(q["state"]))
         now_ad = _C.time.time() if now is None else float(now)
         mn_ad = _C.time.monotonic() if mono_now is None else float(mono_now)
         prev_me = old.get("mono_elapsed")
@@ -1743,11 +1752,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if (job["gang_stop"] and job["gang_stop"].get("sent")) or (job.get("killing") and job["killing"].get("kind") != "orphan"):
             job["stopping"] = True
         job["est"] = old.get("est") or _S.estimate(self.hist, dict(job, root=q["root"], queue=q["jobs"]), resets=getattr(self, "hist_resets", None))
-        try:                                      # 本次退出码：读不了（不是没有）的这一轮不接管，免得当成没留退出码记中断或待核验
-            rc = None if gone else _C.read(_Q.rc_path(q["state"], name, att), None, True)
-        except OSError as e:
-            self.wlog("%s 的退出码读不了，这一轮不接管：%s" % (name, e))
-            return False
         k = job["key"] = self.free_key(q, name)
         match = ("labmon-job:" + name,)
         alive = local and (_C.alive(pid, match, strict=True) if q.get("joint") else _C.alive(pid, match))
@@ -3028,8 +3032,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     pending_settle = True
             elif _Q.run_elsewhere(self.host, q, c, self.gone):
                 others.append(c)
-            else:
-                if self.adopt(q, c) is False:
+            elif self.adopt(q, c) is False:
+                if q.get("joint") and not c[1]:
+                    others.append(c)  # 未决启动只占自己的名额
+                else:
                     pending_settle = True
         if q.get("joint") and pending_settle:
             return None, []
@@ -3087,7 +3093,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             why = "原机失联，已收到本次退出码"
         try:                                      # 退出码与原主机的用量记录在提交之前读：读不了（不是没有）的这一轮不代收，不当成没留退出码记待核验
             rc = _C.read(_Q.rc_path(q["state"], name, att), None, True)
-            if q.get("joint") and rc is not None and not rc.lstrip("-").isdigit():
+            if q.get("joint") and rc is not None and not _P.valid_exit(rc):
                 return "retry"
             if offline and rc is None:
                 return "retry"

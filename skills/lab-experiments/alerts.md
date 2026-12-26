@@ -8,6 +8,12 @@ When `labmon wait` exits with code 1, **re-attach `wait` with the exact same com
 
 > **Per-key deduplication**: `labmon wait` deduplicates by alert key and will not wake you again within the window just because a value changes. Verify and close each alert when received.
 
+## 联合清单
+
+- 无池能接或范围缩小，查 `labmon host list --project P` 与 `labmon queue ls domain --project P`。确认项目算力、池成员资格、共同项目目录和环境来源。旧版本请管理员升级共享盘程序与池内 worker。剩余池继续领，在跑任务按原机收尾。
+- 规格不足，运行 `labmon worker fit domain <dir> <list> --list --project P`，核对单机 `gpus` 和每卡 `vram`。离线、排空或规格未知时等状态恢复。不要靠提高 `par` 或复制任务解决。
+- 登记待确认，按原项目、清单与池范围重试原命令。若已登记但授权待确认，等同步后查一次列表。冻结或待核验先查 `queue log` 与产物，核实原执行机已收尾再重试。不要强收认领或改共享盘状态文件。
+
 ## 人工介入
 
 仅当下一步必须由人处理时登记。进度汇报、常规完工、可自愈报错和已有原生告警覆盖的情况禁用。不要填写凭据或原始日志。

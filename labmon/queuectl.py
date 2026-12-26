@@ -16,6 +16,8 @@ from . import agent as AG
 from . import caps as CP
 from . import config as CF
 from . import disk as DK
+from . import joint as JT
+from . import i18n
 from . import lease as LS
 from . import link as LK
 from . import pool as PO
@@ -651,7 +653,8 @@ def removed_regs(regs: list[dict], t: float, *, grace: float, confirm: bool = Fa
         return out, set(active)
 
 
-def forget_reg(host: str, root: str, jobs: str, *, home: str | None = None, peer_only: bool = False, remember_removal: bool = False) -> None:
+def forget_reg(host: str, root: str, jobs: str, *, home: str | None = None, peer_only: bool = False,
+               remember_removal: bool = False, prune_snapshot: bool = False) -> None:
     """撤登记（worker rm）或同共享盘搬移登记（worker add，peer_only=True）后清除短期保护窗口中的对应条目。
     在用共享盘主机成功撤登记时（remember_removal）持久记录摘除，重新登记成功时清除该记录。"""
     try:
@@ -675,6 +678,13 @@ def forget_reg(host: str, root: str, jobs: str, *, home: str | None = None, peer
                 _RECENT_REGS.pop(k, None)
     if remember_removal or peer_only:
         _write_removed_reg(host, home, nr, nj, remove=remember_removal)
+    if prune_snapshot:
+        path = ST.state_dir() / "snapshot.json"
+        with ST._lock(path):
+            disk = ST.load_json(path, None)
+            if isinstance(disk, dict) and disk.get("regs"):
+                disk["regs"], _ = removed_regs(disk["regs"], now(), grace=0)
+                ST.save_json(path, disk)
 
 
 def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool = True) -> list[dict]:
@@ -1016,11 +1026,6 @@ def _host_matches(reg_host: str, reg_q: dict, want_host: str, pcfg: dict | None,
     return False
 
 
-def _ordinary_registration(reg: dict) -> None:
-    if "joint" in reg:
-        raise QueueError(409, "联合清单暂未开放操作")
-
-
 if TYPE_CHECKING:
     @overload
     def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
@@ -1084,8 +1089,8 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
             if not hit:
                 continue
             if qp == project:
-                _ordinary_registration(q)
                 matches.append((x_stale, {
+                    **({"joint": q["joint"]} if "joint" in q else {}),
                     "host": xh, "root": str(qr), "jobs": str(qj), "project": project,
                     "pool": _reg_pool_id(xh, q), "home": xhome, "standalone": bool(x.get("standalone")),
                     "is_pool": bool(WP.is_shared_host(xh)),
@@ -1143,8 +1148,12 @@ def _check_registered(who: U.Ident | None, chosen: dict, snap: dict | None, pcfg
     nr, nj = check_queue_path(chosen["root"], chosen["jobs"])
     chosen["root"], chosen["jobs"] = nr, nj
     if "joint" in chosen:
-        from . import joint
-        fences = joint.read_fences(chosen)
+        if chosen["host"] != WP.DOMAIN:
+            raise QueueError(409, "无法核实联合登记")
+        if who:
+            U.need_project_read(who, project)
+        fences = JT.read_fences(chosen)
+        chosen["joint_id"] = chosen["joint"]["id"]
         chosen["joint_fences"] = fences
         if fences:
             chosen.update(user_fence=max(fences, key=len), user_fence_child=True)
@@ -1160,7 +1169,7 @@ def _check_registered(who: U.Ident | None, chosen: dict, snap: dict | None, pcfg
 
 
 def _queue_path_spec(reg: dict) -> dict:
-    return {k: reg[k] for k in ("root", "jobs", "user_fence", "user_fence_child", "joint_fences") if k in reg}
+    return {k: reg[k] for k in ("root", "jobs", "user_fence", "user_fence_child", "joint_fences", "joint_id") if k in reg}
 
 
 def _snap_running_names(snap: dict | None, root: str, jobs: str, *,
@@ -1352,6 +1361,12 @@ def _read_queue_groups(who: U.Ident | None, project: str, found: list[dict], sna
         gkey = ("home", it["home"].rstrip("/")) if it["home"] and not it.get("standalone") else ("host", it["host"])
         groups.setdefault(gkey, []).append(it)
 
+    joint_views = {}
+    allowed_hosts = allowed_pools = None
+    if any(it.get("joint") for it in found):
+        allowed_hosts = U.access(who, snap).hosts if who and who.role != "admin" else None
+        allowed_pools = set(PO.user_pools(who)) if who else None
+        joint_views = JT.views(allowed_pools, lang=who.lang if who else "zh-CN")
     queues_out: list[dict] = []
     for _gk, items in groups.items():
         rep = items[0]
@@ -1370,10 +1385,17 @@ def _read_queue_groups(who: U.Ident | None, project: str, found: list[dict], sna
             for row in raw.get("rows") or []:
                 st = "running" if row["name"] in snap_run else row["status"]
                 rows.append({"name": row["name"], "status": st, "line": row["line"],
-                             **({"host": row["host"]} if st == "running" and row.get("host") else {})})
+                             **({"host": row["host"]} if st == "running" and row.get("host")
+                                and (not it.get("joint") or allowed_hosts is None or row["host"] in allowed_hosts) else {})})
+                if it.get("joint") and row.get("pending_start"):
+                    rows[-1]["pending_start"] = True
+                if (it.get("joint") and st == "running" and row.get("exec_pool")
+                        and (allowed_pools is None or row["exec_pool"] in allowed_pools)):
+                    rows[-1].update(exec_pool=row["exec_pool"], generation=row.get("generation"))
                 counts["total"] += 1
                 counts[st] = counts.get(st, 0) + 1
             queues_out.append({
+                **joint_views.get(it.get("joint_id"), {}),
                 "host": it["host"], "root": it["root"], "jobs": it["jobs"],
                 "project": project, "pool": it["pool"], "par": raw.get("par", 1),
                 "error": raw.get("error"), "rows": rows, "counts": counts,
@@ -1391,17 +1413,24 @@ def _call_colab_pool(fn, *args, **kwargs):
         raise QueueError(409, str(e)) from e
 
 
-def _format_ls_queues(project: str, queues_out: list[dict], *, show_all: bool = False, full: bool = False) -> dict:
+def _format_ls_queues(project: str, queues_out: list[dict], *, show_all: bool = False, full: bool = False, lang: str = "zh-CN") -> dict:
     lines_out = []
     if not queues_out:
         lines_out.append(f"项目 {project} 当前没有匹配的已登记队列")
     else:
         for q in queues_out:
             tag = f" [{q['pool']}]" if q.get("backend") == "colab_pool" else (f" [pool:{q['pool']}]" if q.get("pool") else "")
+            if q.get("joint"):
+                tag = " " + i18n.t("cli.joint_label", lang) + " " + ",".join(q["pools"]) + f" par={q['par']}"
+                if q.get("joint_hint"):
+                    lines_out.append(q["joint_hint"])
             c = q["counts"]
             vtxt = f" / 待核验 {c['verify']}" if c.get("verify") else ""
             done = f"完成 {c['done']}" if show_all or not c["done"] else f"已完成 {c['done']} 条（加 --all 查看全部）"
-            lines_out.append(f"[{q['host']}{tag}] {q['root']}/{q['jobs']}（共 {c['total']}：待跑 {c['pending']} / 在跑 {c['running']} / {done} / 失败 {c['failed']}{vtxt}）")
+            if q.get("joint"):
+                lines_out.append(f"[{q['host']}{tag}] {q['root']}/{q['jobs']}  " + i18n.t("cli.joint_counts", lang, **c))
+            else:
+                lines_out.append(f"[{q['host']}{tag}] {q['root']}/{q['jobs']}（共 {c['total']}：待跑 {c['pending']} / 在跑 {c['running']} / {done} / 失败 {c['failed']}{vtxt}）")
             if q.get("gpu"):
                 lines_out.append(f"  默认 gpu={q['gpu']}")
             if q.get("error"):
@@ -1411,7 +1440,8 @@ def _format_ls_queues(project: str, queues_out: list[dict], *, show_all: bool = 
                     continue
                 at = f"@{r['host']}" if r.get("host") and (WP.is_shared_host(q["host"]) or q.get("backend") == "colab_pool") else ""
                 line = r["line"] if full else clip_line(r["line"], 160)
-                lines_out.append(f"  [{r['status']}{at}] {line}")
+                status = i18n.t("cli.joint_pending_start", lang) if r.get("pending_start") else r["status"]
+                lines_out.append(f"  [{status}{at}] {line}")
     return {"ok": True, "project": project, "queues": queues_out, "out": "\n".join(lines_out) + "\n"}
 
 
@@ -1508,7 +1538,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
     queues_out = _read_queue_groups(who, project, found, snap, ssh_fn)
     if not host:
         queues_out.extend(_call_colab_pool(CLP.queue_ls, who, project, jobs=jobs, root=root))
-    return _format_ls_queues(project, queues_out, show_all=show_all, full=full)
+    return _format_ls_queues(project, queues_out, show_all=show_all, full=full, lang=fence_viewer.lang if fence_viewer else "zh-CN")
 
 
 def _task_lease_warnings(target: dict, items: list[dict], snap: dict, t: float) -> list[dict]:
@@ -1694,7 +1724,7 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
                root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """受控重跑已登记队列中的失败任务（#409）：
     - 在远端清单 flock 内校验任务在清单中、未运行、未 .done 且存在 .failed 或待核验 .verify（all_failed=True 时只扫全表 .failed）；
-    - force=True（只配具体任务名，#581）：算力池共享清单里所在主机失联满 POOL_DOWN_S 或已归还（不在 pool.live_hosts）的认领行，
+    - force=True 只配具体任务名。联合清单仅允许人工确认进程已退出的未决启动，普通共享清单限主机失联满 POOL_DOWN_S 或已归还的认领行，
       在锁内删掉它在 current 里那一行收回重排，旧 owner 回来时核不到自己的行、结果作废（attempt 隔离），另记 retry_force 审计；
     - 复用 worker.ops.check_cycle 复核恢复待跑后的依赖无环；
     - 预留代次并唤醒，原子移走 .failed、清理 .verify 及旧 .rc，退出时再次唤醒，成功后记审计。"""
@@ -1756,7 +1786,7 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
     msg = (f"{actor} 重跑 {target['host']} 的 {target['jobs']} 中 {len(retried)} 条失败任务：{'、'.join(retried[:5])}"
            + (f" 等 {len(retried)} 条" if len(retried) > 5 else ""))
     if forced:                                 # 收回的认领行另写清楚从哪台、第几次认领收回，那台留没留下退出码
-        msg += "；其中收回失联主机上的认领行：" + _forced_details(forced)
+        msg += ("；已人工确认旧进程退出，收回未决启动：" if target.get("joint_id") else "；其中收回失联主机上的认领行：") + _forced_details(forced)
     audit = retry_audit(log_events, {
         "kind": "queue_edit", "host": target["host"], "project": project,
         "action": "retry_force" if forced else "retry", "actor": actor, "queue": f"{target['root']}/{target['jobs']}",
@@ -2138,8 +2168,15 @@ def set_par(who: U.Ident | None, project: str, host: str, jobs: str, par: str | 
     }, ssh_fn=ssh_fn, who=who)
 
     old_par = int(res.get("old_par") or 1)
+    return record_par(who, project, target, old_par, par_val)
+
+
+def record_par(who: U.Ident | None, project: str, target: dict, old_par: int | None, par_val: int) -> dict:
+    """登记回执丢失后无法还原旧并发数，审计只写已知值。"""
     actor = who.name if who else "system"
-    msg = f"{actor} 将 {target['host']} 的 {target['jobs']} 并行数调整为 par={par_val}（原 par={old_par}）"
+    msg = f"{actor} 将 {target['host']} 的 {target['jobs']} 并行数调整为 par={par_val}"
+    if old_par is not None:
+        msg += f"（原 par={old_par}）"
     log_events([{
         "kind": "queue_edit", "host": target["host"], "project": project,
         "action": "par", "actor": actor, "queue": f"{target['root']}/{target['jobs']}",
@@ -2161,6 +2198,7 @@ def _resolve_queue_target(
     for_write: bool = False,
     nj_raw: str = "",
     check_may_host: bool = False,
+    eligibility: dict | None = None,
 ) -> dict:
     """解析并校验新建队列或未登记 --env-from 回退读盘的目标主机/池/域及其权限与围栏元数据（唯一实现，#887）。"""
     want_pool = CF.is_entry(hid)
@@ -2173,7 +2211,12 @@ def _resolve_queue_target(
     non_owner_personal = False
     eff_pool: dict | None = None
     if hid == WP.DOMAIN:                     # 域（#671 B4）：登记在项目的域盘（pool.domain_home new：已有登记的那块盘，没有时按可用算力）下的 hosts/domain/shared
-        _, target_home = _entry_target(who, project, hid, new=True, snap=snap)
+        if eligibility:
+            target_home = eligibility["home"]
+            eff_pool = max(eligibility["configs"], key=lambda pc: len(project_layout(
+                eligibility["actor"], pool_cfg=pc).prefix or ""))
+        else:
+            _, target_home = _entry_target(who, project, hid, new=True, snap=snap)
         target_hid, standalone = WP.DOMAIN, False
     elif want_pool:
         try:
@@ -2235,7 +2278,7 @@ def _resolve_queue_target(
             if not allow_outside:
                 data_root = host_data_root
 
-    if err := PJ.check_compute_target(project, target_hid, who=who, snap=snap):
+    if not eligibility and (err := PJ.check_compute_target(project, target_hid, who=who, snap=snap)):
         raise QueueError(403, err)
 
     host_urp = None if want_pool else (hc.get("user_root_prefix") if hc else None)
@@ -2495,7 +2538,6 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
         dirs = "、".join(sorted({m["root"] for _, m in uniq.values()}))
         raise QueueError(400, f"匹配到多条源清单 {raw}（目录：{dirs}），请用 --root 或 <主机>:<清单> 明确指定")
     chosen = next(iter(uniq.values()))[1]
-    _ordinary_registration(chosen)
     _check_registered(who, chosen, snap)
     return chosen
 
@@ -2603,11 +2645,13 @@ def _register_new_queue(who: U.Ident | None, project: str, hid: str, nr: str, nj
 
 def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
               root: str | None = None, par: int = 1, env_from: str | None = None, gpu: str | None = None,
-              stop: str | None = None, snap: dict | None = None,
+              stop: str | None = None, snap: dict | None = None, pools: str | list[str] | None = None,
               ssh_fn: CF.SshRunner | None = None, worker_fn: _Worker | None = None) -> dict:
     """受控新建清单与配套 .env 并自动完成 worker add 登记（防覆盖、路径围栏、跨项目互斥与失败回滚）。"""
     from . import api as API
     from . import colabpool as CLP
+    if pools is not None and host != WP.DOMAIN:
+        raise QueueError(400, "--pools 仅用于 queue new domain 或 worker add domain")
     if host and isinstance(host, str) and CLP.is_colab_pool_entry(host.strip()):
         return _call_colab_pool(
             CLP.queue_new, who, project, host.strip(), jobs,
@@ -2632,19 +2676,39 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     nj_raw = validate_new_queue_name(jobs)
 
     snap = snapshot() if snap is None else snap
-    tctx = _resolve_queue_target(who, project, hid, snap=snap, for_write=True, nj_raw=nj_raw)
+    eligibility = None
+    if pools is not None:
+        if who:
+            U.need_project(who, project)
+        try:
+            eligibility = PO.joint_eligibility(project, pools, snap=snap, caps=JT.worker_caps(snap))
+        except CF.ConfigError as exc:
+            raise QueueError(409, str(exc)) from exc
+    tctx = _resolve_queue_target(who, project, hid, snap=snap, for_write=True, nj_raw=nj_raw, eligibility=eligibility)
     target = _NewQueueTarget(tctx)
 
     src_reg = _resolve_env_source(who, project, env_from, root=root, snap=snap, default_host=hid, ssh_fn=ssh_fn) if env_from else None
 
-    eff_root, auto_inferred, inferred_root = _new_queue_root(who, project, root, src_reg, snap, target, ssh_fn)
+    actor_id = eligibility["actor"] if eligibility else who
+    eff_root, auto_inferred, inferred_root = _new_queue_root(actor_id, project, root, src_reg, snap, target, ssh_fn)
     nr, nj = check_queue_path(eff_root, nj_raw)
-    user_fence, user_fence_child = check_user_root_fence(
-        who, nr, target.eff_pool, host_cfg=None if target.want_pool else target.hc, hid=target.hid, project=project,
-        jobs=nj, home=target.home, require_child=True, automatic=auto_inferred, snap=snap,
-    )
-    _check_standalone_data_root(nr, target.data_root, target.host_urp)
-    check_cross_project(nr, nj, project, snap, home=target.home, host=target.hid, standalone=target.standalone)
+    env_path = None
+    if eligibility:
+        if src_reg:
+            if src_reg.get("standalone") or (src_reg.get("home") or "").rstrip("/") != target.home.rstrip("/"):
+                raise QueueError(403, "联合清单只能复用同盘的环境文件")
+            env_path = WP.list_path(src_reg["root"], re.sub(r"\.txt$", ".env", src_reg["jobs"]))
+        fences = joint_fences(eligibility, nr, nj, env_from=env_path)
+        if src_reg:
+            src_reg["joint_fences"] = list(dict.fromkeys([*src_reg.get("joint_fences", []), *fences]))
+        user_fence, user_fence_child = max(fences, key=len, default=None), True
+    else:
+        user_fence, user_fence_child = check_user_root_fence(
+            who, nr, target.eff_pool, host_cfg=None if target.want_pool else target.hc, hid=target.hid, project=project,
+            jobs=nj, home=target.home, require_child=True, automatic=auto_inferred, snap=snap,
+        )
+        _check_standalone_data_root(nr, target.data_root, target.host_urp)
+        check_cross_project(nr, nj, project, snap, home=target.home, host=target.hid, standalone=target.standalone)
 
     base_env = _read_new_queue_env(who, src_reg, ssh_fn)
     env_text, state_rel, logs_rel, external_runs = _build_new_queue_env(project, nr, nj, base_env, target)
@@ -2658,37 +2722,45 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     }
     if external_runs is not None:
         new_spec["external_runs"] = external_runs
-    try:
-        new_res = _run_remote(target.hid, target.home, "queue_new", new_spec, ssh_fn=ssh_fn, who=who)
-    except QueueError as e:
-        if auto_inferred and e.code == 404:
-            raise QueueError(
-                400,
-                f"请用 --root 明确指定新清单所在目录（规范目录 {inferred_root} 尚未初始化，例如 --root {inferred_root}；尚未建目录可先运行：labmon project init {target.hid} {project}）",
-            ) from e
-        raise
-    if isinstance(new_res, dict):
-        if new_res.get("queue_state"):
-            state_rel = str(new_res["queue_state"])
-        if new_res.get("queue_logs"):
-            logs_rel = str(new_res["queue_logs"])
+    joint_view = {}
+    if pools is not None:
+        try:
+            reg = JT.register(project, nr, nj, pools, who=who, create=new_spec, env_from=env_path, stop=stop)
+        except CF.ConfigError as exc:
+            raise QueueError(409, str(exc)) from exc
+        joint_view = JT.views(set(PO.user_pools(who)) if who else None, lang=who.lang if who else "zh-CN")[reg["joint"]["id"]]
+    else:
+        try:
+            new_res = _run_remote(target.hid, target.home, "queue_new", new_spec, ssh_fn=ssh_fn, who=who)
+        except QueueError as e:
+            if auto_inferred and e.code == 404:
+                raise QueueError(
+                    400,
+                    f"请用 --root 明确指定新清单所在目录（规范目录 {inferred_root} 尚未初始化，例如 --root {inferred_root}；尚未建目录可先运行：labmon project init {target.hid} {project}）",
+                ) from e
+            raise
+        if isinstance(new_res, dict):
+            if new_res.get("queue_state"):
+                state_rel = str(new_res["queue_state"])
+            if new_res.get("queue_logs"):
+                logs_rel = str(new_res["queue_logs"])
 
-    _register_new_queue(who, project, hid, nr, nj, stop, target, ssh_fn, worker_fn or API.worker)
+        _register_new_queue(who, project, hid, nr, nj, stop, target, ssh_fn, worker_fn or API.worker)
 
-    record_reg(
-        snap,
-        host=target.hid,
-        root=nr,
-        jobs=nj,
-        project=project,
-        home=target.home,
-        standalone=target.standalone,
-        label=(CF.DOMAIN_LABEL if hid == WP.DOMAIN else target.eff_pool["label"] if target.want_pool else (target.hc.get("label") or target.hid)),
-        is_pool=target.want_pool,
-        pool_id=(WP.DOMAIN if hid == WP.DOMAIN else target.eff_pool["id"] if target.want_pool and target.eff_pool else None),
-        platform_pool=(None if target.want_pool else (target.hc.get("platform_pool") if target.hc else None)),
-        stop=stop,
-    )
+        record_reg(
+            snap,
+            host=target.hid,
+            root=nr,
+            jobs=nj,
+            project=project,
+            home=target.home,
+            standalone=target.standalone,
+            label=(CF.DOMAIN_LABEL if hid == WP.DOMAIN else target.eff_pool["label"] if target.want_pool else (target.hc.get("label") or target.hid)),
+            is_pool=target.want_pool,
+            pool_id=(WP.DOMAIN if hid == WP.DOMAIN else target.eff_pool["id"] if target.want_pool and target.eff_pool else None),
+            platform_pool=(None if target.want_pool else (target.hc.get("platform_pool") if target.hc else None)),
+            stop=stop,
+        )
 
     actor = who.name if who else "system"
     src_desc = f"{src_reg['host']}:{src_reg['jobs']}" if src_reg else None
@@ -2702,7 +2774,8 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     return {
         "ok": True, "host": target.hid, "root": nr, "jobs": nj, "env": env_rel,
         "project": project, "par": par_val, "queue_state": state_rel, "queue_logs": logs_rel,
-        "env_from": src_desc, "out": f"[labmon] {msg}\n",
+        "env_from": src_desc, **joint_view,
+        "out": i18n.t("cli.joint_created", who.lang if who else "zh-CN", jobs=nj, par=par_val) + "\n" if joint_view else f"[labmon] {msg}\n",
     }
 
 
@@ -2727,6 +2800,9 @@ def _kill_targets(who: U.Ident | None, project: str, hid: str, snap: dict | None
             str(e["id"]) for e in (snap or {}).get("hosts") or [] if e.get("id") and e.get("home")
             and CF.home_key({"id": WP.DOMAIN, "worker_home": e["home"]}) == dk
             and any(isinstance(j, dict) and j.get("project") == project and j.get("shared") == WP.DOMAIN for j in (e.get("status") or {}).get("running") or [])]))
+        if not target_hosts and any(q.get("project") == project and q.get("joint")
+                                    for x in (snap or {}).get("regs") or [] for q in x.get("queues") or []):
+            raise QueueError(409, "没有找到正在运行的联合任务，请刷新清单状态")
         if not target_hosts:
             raise QueueError(409, f"项目 {project} 的可用算力里没有 {dom_home} 这块盘上的主机，也没有在跑它的域任务的主机")
         target_label = CF.DOMAIN_LABEL
@@ -2788,7 +2864,7 @@ def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | N
         if in_active:
             for w in st.get("waiting") or []:
                 if isinstance(w, dict) and w.get("project") == project and w.get("name") == job_name:
-                    if th not in waiting_hosts:
+                    if th not in waiting_hosts and (not w.get("joint") or not who or U.may_host(who, th)):
                         waiting_hosts.append(th)
 
     if not matches:
@@ -2803,6 +2879,8 @@ def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | N
         raise QueueError(404, f"{target_label} 上未找到项目 {project} 正在运行的任务 {job_name}")
 
     if len(matches) > 1:
+        if who and any(m["job"].get("joint") and not U.may_host(who, m["host"]) for m in matches):
+            raise QueueError(400, "有多个同名任务，请用 --root 指定清单目录")
         hints = "、".join(f"{m['host']}:{m['root'] or '?'}" for m in matches)
         raise QueueError(400, f"匹配到多个正在运行的同名任务 {job_name}（{hints}），请指定具体主机或 --root 消歧")
 
@@ -2810,18 +2888,27 @@ def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | N
     th = chosen["host"]
     e = chosen["entry"]
     j = chosen["job"]
+    hidden = j.get("joint") and who and not U.may_host(who, th)
+    if hidden and (e.get("error") or not e.get("worker_up") or not isinstance(j.get("pid"), int) or j["pid"] <= 1):
+        raise QueueError(409, "暂时无法停止联合任务，请刷新状态后重试")
     if e.get("error") or not e.get("worker_up"):
         raise QueueError(409, f"{_kill_down(th, e)}，无法经 worker 受控终止任务 {job_name}")
     pid = j.get("pid")
     if not isinstance(pid, int) or pid <= 1:
         raise QueueError(409, f"主机 {th} 上任务 {job_name} 缺少有效的运行进程 PID，无法下发终止")
 
-    if chosen["root"]:
+    if j.get("joint"):
+        target = _resolve_reg(who, project, WP.DOMAIN, j["queue"], root=chosen["root"], snap=snap)
+        if target.get("joint_id") != j["joint"]:
+            raise QueueError(409, "联合登记已变化，请刷新后重试")
+    elif chosen["root"]:
         eff_pool = pcfg or (pool_for_target(WP.pool_host_id(pool_id)) if pool_id else pool_for_target(th, who=who))
         check_user_root_fence(who, chosen["root"], eff_pool, hid=th, project=project, snap=snap, existing=True)
 
     hc = next((CF.host_defaults(h) for h in CF.active_hosts() if str(h.get("id")) == th), None) or _host_cfg_for(th)
     target_home = (hc or {}).get("worker_home") or e.get("home") or (pcfg.get("worker_home") if pcfg else None)
+    if hidden and not target_home:
+        raise QueueError(409, "暂时无法停止联合任务，请刷新状态后重试")
     if not target_home:
         raise QueueError(409, f"无法确定主机 {th} 的 worker_home，无法写入终止请求")
     return chosen, pid, target_home, pcfg, pool_host
@@ -2887,9 +2974,15 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         "by": actor,
         "t": now,
     }
-    res = _run_remote(th, target_home, "queue_kill", {
-        "worker_home": target_home, "host": th, "req": req,
-    }, ssh_fn=ssh_fn, who=who)
+    hidden = j.get("joint") and who and not U.may_host(who, th)
+    try:
+        res = _run_remote(th, target_home, "queue_kill", {
+            "worker_home": target_home, "host": th, "req": req,
+        }, ssh_fn=ssh_fn, who=who)
+    except QueueError as exc:
+        if hidden:
+            raise QueueError(exc.code, "停止请求未确认，请先刷新清单状态", maybe=exc.maybe) from exc
+        raise
 
     mode_txt = "按作废重排（不写 .failed）" if requeue else "记为人工终止（写 .failed，不自动重拉）"
     if pcfg and chosen.get("draining"):
@@ -2909,6 +3002,9 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         "queue": f"{chosen['root']}/{chosen['queue']}" if chosen["root"] and chosen["queue"] else None,
         "msg": msg,
     }])
+    if hidden and who:
+        return dict(ok=True, host=WP.DOMAIN, project=project, job=job_name, requeue=requeue,
+                    dedup=bool(res.get("dedup")), out=i18n.t("cli.joint_kill", who.lang) + "\n")
     return {
         "ok": True, "host": th, "project": project, "job": job_name,
         "pid": pid, "t0": j.get("t0"), "root": chosen["root"], "queue": chosen["queue"],

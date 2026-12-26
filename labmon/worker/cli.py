@@ -612,7 +612,7 @@ def _change_registration(a, p, root):
     print("已登记 %s/%s → 主机 %s" % (root, a.args[1], a.host)
           + ("（从主机 %s 搬过来，那边不再跑它%s）" % ("、".join(moved), "；主机 %s 上正在跑的 %s 跑完后这台接着跑" % (busy, "、".join(n for n, _ in away)) if busy else "") if moved else ""))
     if a.par is not None:
-        res = _OPS.op_queue_par({"root": root, "jobs": a.args[1], "project": a.project, "par": a.par})
+        res = _OPS.run_op("queue_par", {"root": root, "jobs": a.args[1], "project": a.project, "par": a.par})
         if not res.get("ok"):
             print("清单已登记，但设置 --par %d 失败（原清单未修改）：%s" % (a.par, res.get("error") or "未知错误"), file=sys.stderr)
             return 2

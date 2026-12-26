@@ -1,4 +1,8 @@
 {
+  "joint_model": "{job} 联合清单不支持 gpu 型号限制，请按池限定",
+  "joint_profile": "{job} 缺少显存画像，请填写每卡 vram",
+  "joint_spec": "{job} 在所有允许池都放不下。请核对同机 {count} 张卡、每卡 {vram} GiB 和预留空间，或调整可用池。",
+  "joint_blocked": "{jobs} 暂无可接单的池，请核对项目可用算力、池成员资格和共用目录。",
   "test_title": "labmon 试推",
   "test": "手机推送已连通（{at}）",
   "burst_title": "{prefix}{name} 共享盘暴涨",

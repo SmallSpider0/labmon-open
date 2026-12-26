@@ -661,7 +661,7 @@ exclusive = true                     # 缺省 true：禁止直投单台，须经
 - 池 id 仅允许小写字母、数字、`-`、`_`，不得与任何 `[[hosts]]` 或 `[[fleet.servers]]` 重名；`[[hosts]]` 与 `[[fleet.servers]]` 同样禁止以 `pool` 或 `pool:*` 命名。
 - 池内主机必须是已在 `[[hosts]]` 声明的常驻远端主机（非本机/回环、非 `standalone` 独立主机、非借用机），且同一池内全部主机必须共用同一个 `worker_home`（同一块共享盘）。
 - **单机单池互斥**：一台主机至多属于一个共有池。
-- **池只用共享队列**：池里的清单一律登记在 `hosts/<池伪主机 id>/shared/`，由池内各台逐行认领（认领、待核验、推演与重试见 [worker.md「共享队列」](worker.md#共享队列)）；没有调度方式开关，`config.pools` 按 `POOL_KEYS` 严格校验，不再接受旧 `shared` 字段（含未知键直接报 `ConfigError`）。
+- **池只用共享队列**：同盘多池可用[联合清单](worker.md#同盘联合清单)，只由选定池的合格成员机认领，不向借用机扩散。各池独立核算实际执行用量。单池清单登记在 `hosts/<池伪主机 id>/shared/`，由池内各台逐行认领（认领、待核验、推演与重试见 [worker.md「共享队列」](worker.md#共享队列)）；没有调度方式开关，`config.pools` 按 `POOL_KEYS` 严格校验，不再接受旧 `shared` 字段（含未知键直接报 `ConfigError`）。
 - **出站 Agent 主机不能入池**：它们不在共享盘上逐行认领，池里列了 Agent 主机时 `config.pools` 报错（`config.POOL_AGENT_WHY`），页面的配置错误与新建/编辑抽屉写同一句原因；这类主机按独立主机使用。
 - **成员权重（`member_weights`）**：可选映射 `{ 账号名 = 正数权重 }`，权重范围 `0 < w <= 1000`（省略或等于 `1` 表示均分；内网管理员通过算力池或锚定主机修改池权重时自动移除非池成员与等于 `1` 的默认项，删除账号时同步清理）。看板按主机所属池将其转为 `share_key` 短哈希 `person_weight` 随 `sched.json` 下发给池内主机，同时对经 `claim` 外援该池共享清单的直接借用机同步下发（不下发 `pool`/`pool_hosts`，保留借用机用量不计入池内份额的既有设计）；公共固定独立主机（`is_public_standalone`）同样支持 `weight_pool = "<pool_id>"` 直接锚定某共有算力池权重（双侧修改权重实时双向联动并同步刷新 `sched.json`，删池时自动解除锚定，本机沿用删除前生效的池权重，均分时清除旧本机权重）或配置本机独立 `member_weights`，且独立主机历史用量始终 100% 独立统计、绝不与共有算力池串账；其余池外主机维持按人均分。池内、外援及公共固定独立机 worker 的真放行/推演共用 `worker.sched.fair_key` 的 `person_use / person_weight` 公式。
 - **公共资源**。直接指定共享盘主机或经 `pool:demo` 执行 `project init`，均按执行主机的[公共资源根](worker.md#共享盘)列出环境、数据集和权重。成员与管理员的任务都用 `$LABMON_PUBLIC` 访问这些目录。

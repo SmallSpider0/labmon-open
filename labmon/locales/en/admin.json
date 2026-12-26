@@ -1696,5 +1696,21 @@
   "grab_card_recovery_tip": "Recovered from {sid} (tier {tier} fallback), waiting for a higher-priority tier (primary pool: {pool}){live}",
   "grab_card_recovery_live": "; original job still active, rechecked before return",
   "pool_private_ro_badge": "Private pool · Read-only",
-  "pool_private_ro_note": "Viewing another member's private pool read-only; all control, config, member, and weight edits are hidden."
+  "pool_private_ro_note": "Viewing another member's private pool read-only; all control, config, member, and weight edits are hidden.",
+  "pool_q_local_cnt": "Pool queue {n}",
+  "pool_q_joint_cnt": "Joint eligible {n}",
+  "pool_q_joint_tip": "Joint tasks eligible on multiple pools on the same drive; deduplicated across pools{wait}",
+  "pool_q_joint_wait_sfx": " ({n} expected for this pool's rank; do not add to eligible count)",
+  "pool_q_trunc_loaded": "Loaded {shown}/{tot}",
+  "pool_q_filter_aria": "Filter queued job type",
+  "pool_q_filter_all": "All",
+  "pool_q_filter_local": "Pool",
+  "pool_q_filter_joint": "Joint",
+  "pool_q_filter_empty": "No {kind} jobs in the loaded queue rows.",
+  "pool_q_filter_empty_more": "No {kind} jobs in the first {shown}/{tot} loaded rows; ",
+  "pool_q_filter_load_more": "Load more",
+  "pool_q_joint_stat_sfx": " · {n} joint",
+  "pool_q_joint_tip_sfx": ", {n} joint eligible",
+  "pool_sw_joint_only": "{n} joint",
+  "pool_sw_q_joint": "{q} q · {j} joint"
 }

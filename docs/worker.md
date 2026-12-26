@@ -105,9 +105,15 @@ test "$LABMON_ACCEL" = cuda && test -n "$LABMON_GPU_INDICES" && CUDA_DEVICE_ORDE
 
 ### 同盘联合清单
 
-仅供内部登记。支持 `joint1` 的 worker 按 `sched.json.joint[]` 逐条读取[联合授权](concepts/worker.md#c110)。无下发项不扫描联合目录。启动时在租约锁、登记锁和清单锁内复核授权，各池共用一份 `current` 和 `attempts.json`，启动中的 PID 0 也占 `par`。锁或状态不可核实时暂停新认领。
+用 `labmon queue new domain batch.txt --project P --pools auto` 新建。也可指定 `--pools A,B`。每条任务在单机满足卡数与每卡显存的池中认领，所有池共用 `par`。用 `labmon worker fit domain <dir> batch.txt --list --project P` 查规格，后续只用原项目与 `domain` 操作。详见[接口](api.md)与[权限](concepts/pool.md#联合登记与撤权)。
 
-多卡必须由同一台主机提供。每卡显存至少满足申报值加 1 GiB，历史画像不能降低下限。低配机不留卡、不设屏障、不计竞争。同一行只在一个池计等待，其他合格主机仍可先跑。管理员优先只影响本池下一次放行。
+先升级共享盘登记程序和所选池的全部 worker。已有普通清单用 `worker add domain <dir> <list> --project P --pools A,B` 空闲转换。若仍有运行、启动、冻结或待核验任务，先等原机结清并核对结果。回滚前停止追加、排空并逐份 `worker rm domain <dir> <list> --project P`，确认没有联合登记后再降级。撤登记保留文件、状态和结果，改范围时空闲撤下再登记。
+
+支持 `joint1` 的 worker 按 `sched.json.joint[]` 逐条读取[联合授权](concepts/worker.md#c110)。无下发项不扫描联合目录。启动时在租约锁、登记锁和清单锁内复核授权，各池共用一份 `current` 和 `attempts.json`，启动中的 PID 0 也占 `par`。锁或状态不可核实时暂停新认领。
+
+若 worker 重启时尚未确认 PID，且本次退出码缺失或无效，`labmon queue ls domain --project P` 会显示「启动未决」。收到本次退出码后自动结算。没有退出码时，先在原机核实旧进程已退出并检查输出，确需重跑才用 `labmon queue retry domain batch.txt --project P --job train --force`。普通重试和强制删除均不能收回未决启动。
+
+多卡必须由同一台主机提供。物理显存与每卡配额取小，至少满足申报值加 1 GiB。历史画像不能降低下限。联合清单不能用 `gpu=` 指定型号，无画像时要填写 `vram`。低配机不留卡、不设屏障、不计竞争。同一行只在一个池计等待，其他合格主机仍可先跑。管理员优先只影响本池下一次放行。
 
 换池或撤权后，原机按认领时的执行池和代次接管、排空。单纯失联保留认领，禁止强制收回。原机状态过期且认领已超过新鲜期时，其他消费机可凭本次退出码代收。确认已归还但缺退出码时记 `.verify`，两类依赖都继续等待。旧 attempt 的结果不能覆盖新一轮。
 

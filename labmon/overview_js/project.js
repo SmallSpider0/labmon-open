@@ -28,9 +28,12 @@ const regGpus = q => q.gpus == null || q.gpus === "" ? "" : [].concat(q.gpus).jo
 function regRow(x, q, p) {
   const L = regLeft(x, q, p), so = stopText(q.stop), gp = regGpus(q);
   const name = L.ln ? `<b>${esc(L.ln.label)}</b>` : `<span class="mut" ${tip(t("member.proj_reg_next_poll_tip"))}>${esc(t("member.proj_reg_next_poll"))}</span>`;
+  const jPools = Array.isArray(q.pools) && q.pools.length ? q.pools : (Array.isArray(L.ln?.pools) ? L.ln.pools : []);
+  const jBadge = (q.joint || L.ln?.joint) ? ` <span class="badge b-acc tag-sm joint-lane-badge" data-joint-lane="1">${esc(jointLaneLabel(jPools, D.pool?.pools))}</span>` : "";
+  const jHint = jointHintHtml(q.joint_hint || L.ln?.joint_hint, q.joint_state || L.ln?.joint_state);
   const ex = [so ? esc(so) : "", gp ? esc(t("member.proj_reg_gpus", {gpus: gp})) : "", q.added ? esc(t("member.proj_reg_added", {at: q.added})) : ""].filter(Boolean);
-  return `<div class="rg-row"><span class="ln">${name}</span><span class="rq"><code>${esc(nrm(q.root))}/<b>${esc(q.jobs)}</b></code></span><span class="rs">${regState(L)}</span>`
-    + (ex.length ? `<span class="sm mut rx">${ex.join(" · ")}</span>` : "") + `</div>`;
+  return `<div class="rg-row"><span class="ln">${name}${jBadge}</span><span class="rq"><code>${esc(nrm(q.root))}/<b>${esc(q.jobs)}</b></code></span><span class="rs">${regState(L)}</span>`
+    + (ex.length ? `<span class="sm mut rx">${ex.join(" · ")}</span>` : "") + (jHint ? `<div class="rg-jhint">${jHint}</div>` : "") + `</div>`;
 }
 // 一台主机上这个项目的清单按状态数（每条按 regLeft 归一类）：在跑、在等（还有没跑的）、跑完（空着）、说不出
 function regTally(x, qs, p) {
@@ -89,14 +92,15 @@ function regHostBtns(x, qs, p) {
   const open = popIs("rmv", id), tgt = open && to.find(opt => opt.id === POP.to), tn = tgt ? `<b>${esc(tgt.name)}</b>` : esc(t("member.proj_reg_chosen_host"));
   const why = x.standalone ? t("member.proj_reg_mv_standalone")
     : !to.length ? t("member.proj_reg_mv_none") : t("member.proj_reg_mv_blocked", {list: to.map(opt => t("member.proj_reg_mv_blocked_item", {name: opt.name, note: opt.note})).join(t("member.proj_list_sep"))});
-  const mvBtn = ok.length ? b("mv", ok.length === 1 ? esc(t("member.proj_reg_mv_one", {host: ok[0].name})) : esc(t("member.proj_reg_mv_other")), t("member.proj_reg_mv_tip", {n}), false) : b("mv", esc(t("member.proj_reg_mv_other")), why, true);
+  const hasJoint = qs.some(q => !!q.joint);
+  const mvBtn = hasJoint ? "" : (ok.length ? b("mv", ok.length === 1 ? esc(t("member.proj_reg_mv_one", {host: ok[0].name})) : esc(t("member.proj_reg_mv_other")), t("member.proj_reg_mv_tip", {n}), false) : b("mv", esc(t("member.proj_reg_mv_other")), why, true));
   const pick = to.length > 1 ? `<div class="rg-tos">${to.map(opt => `<label class="rg-to${opt.no ? " mut" : ""}"><input type="radio" name="regto" data-regto="${esc(opt.id)}"${POP?.to === opt.id ? " checked" : ""}${opt.no ? " disabled" : ""}>`
     + `<b>${esc(opt.name)}</b><span class="sm mut">${esc([opt.info, opt.note].filter(Boolean).join(" · "))}</span></label>`).join("")}</div>` : tgt?.info || tgt?.note ? `<div class="sm mut">${esc([tgt.info, tgt.note].filter(Boolean).join(" · "))}</div>` : "";
   const mvNote = to.length > 1 ? t("member.proj_reg_mv_note_pick", {who: `<b>${who}</b>`, from: `<b>${from}</b>`, n}) : t("member.proj_reg_mv_note_to", {who: `<b>${who}</b>`, from: `<b>${from}</b>`, n, to: tn});
   const mvSub = [run ? t("member.proj_reg_mv_run", {from, run, to: tn}) : t("member.proj_reg_mv_pending", {to: tn}), gp ? t("member.proj_reg_mv_gpus", {n: gp, from}) : "",
     t("member.proj_reg_mv_stop_notify")].filter(Boolean).join(t("member.proj_sent_sep"));
-  const mv = popConfirm(mvBtn, open, !open ? "" :
-    `<div class="rn-note">${mvNote}</div>${pick}<div class="sm mut">${mvSub}${t("member.proj_sent_end")}</div>${err()}`, go("mvgo", t("member.proj_reg_mv_go")), true);
+  const mv = mvBtn ? popConfirm(mvBtn, open, !open ? "" :
+    `<div class="rn-note">${mvNote}</div>${pick}<div class="sm mut">${mvSub}${t("member.proj_sent_end")}</div>${err()}`, go("mvgo", t("member.proj_reg_mv_go")), true) : "";
   const proxyRm = !x.standalone && x.state === "active" && x.stale;
   const blocking = proxyRm
     ? qs.reduce((a, q) => a + (regLeft(x, q, p, {liveOnly: true}).run || 0), 0) : run;
@@ -104,7 +108,8 @@ function regHostBtns(x, qs, p) {
   const rmNote = dom ? t("member.proj_reg_rm_note_dom", {who: `<b>${who}</b>`, n})
     : pool ? t("member.proj_reg_rm_note_pool", {who: `<b>${who}</b>`, n})
     : t("member.proj_reg_rm_note_host", {from: `<b>${from}</b>`, who: `<b>${who}</b>`, n, proxy: proxyRm ? t("member.proj_reg_rm_proxy_stale") : x.state === "active" ? "" : t("member.proj_reg_rm_proxy")});
-  const rm = !canUseHost(x.host) ? "" : popConfirm(b("rm", esc(rmText), blocking ? t("member.proj_reg_rm_busy_tip", {n: blocking}) : t("member.proj_reg_rm_tip", {from: regHost(x.host), n}), !!blocking), popIs("rrm", id), !popIs("rrm", id) ? "" :
+  const rmTip = blocking ? t("member.proj_reg_rm_busy_tip", {n: blocking}) : hasJoint ? t("member.proj_reg_joint_rm_tip") : t("member.proj_reg_rm_tip", {from: regHost(x.host), n});
+  const rm = !canUseHost(x.host) ? "" : popConfirm(b("rm", esc(rmText), rmTip, !!blocking), popIs("rrm", id), !popIs("rrm", id) ? "" :
     `<div class="rn-note">${rmNote}</div><div class="sm mut">${esc(t("member.proj_reg_rm_keep"))}</div>${err()}`, go("rmgo", rmText));
   return `<div class="rg-b">${mv}${rm}</div>`;
 }
@@ -376,11 +381,263 @@ async function csAct(act, pid) {
   }
   render(false);
 }
+/* 清单新建/登记表单（同盘联合，内嵌于项目「管理 → 主机与队列」，不另造重复抽屉）：
+   - 仅当项目 compute.joint_groups 非空时展示「同盘联合」选项；
+   - 单组支持「全部可用池（推荐）」或勾选 ≥2 池，提交时始终传当前展示组的显式池 ID 列表；多组先选组再选组内 ≥2 池（严禁跨组混选）；
+   - 不依赖物理主机列表判断纯池用户能否提交；worker/add 显式核查 rc 与 usage。 */
+const QN = Object.create(null);
+function projJointGroups(p) {
+  const raw = p?.compute?.joint_groups;
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const g of raw) {
+    if (!Array.isArray(g)) continue;
+    const ids = [...new Set(g.map(x => String(x || "").trim()).filter(Boolean))];
+    if (ids.length >= 2) out.push(ids);
+  }
+  return out;
+}
+function qnSinglePoolIds(p, groups) {
+  const seen = new Set(), out = [];
+  for (const g of groups) for (const id of g) if (!seen.has(id)) { seen.add(id); out.push(id); }
+  for (const pl of csPoolOpts()) {
+    const id = String(pl?.id || "").trim();
+    if (id && !seen.has(id)) { seen.add(id); out.push(id); }
+  }
+  return out;
+}
+function qnEnsure(p) {
+  const pid = p.id, groups = projJointGroups(p), singles = qnSinglePoolIds(p, groups);
+  let st = QN[pid];
+  if (!st) {
+    const g0 = groups[0] || [];
+    st = QN[pid] = {
+      open: false, mode: groups.length ? "joint" : "single", act: "new",
+      scope: groups.length === 1 ? "auto" : "pick", groupIdx: 0,
+      sel: new Set(g0), singlePool: singles[0] || "",
+      jobs: "", root: "", par: "1", envFrom: "", stop: "boundary",
+      busy: false, err: null, msg: null,
+    };
+  }
+  if (!groups.length) st.mode = "single";
+  else if (st.groupIdx >= groups.length) { st.groupIdx = 0; st.sel = new Set(groups[0]); }
+  else {
+    const allowed = new Set(groups[st.groupIdx]);
+    for (const id of [...st.sel]) if (!allowed.has(id)) st.sel.delete(id);
+  }
+  if (singles.length && !singles.includes(st.singlePool)) st.singlePool = singles[0];
+  return {st, groups, singles};
+}
+function qnPayload(p) {
+  const {st, groups} = qnEnsure(p);
+  const jobs = String(st.jobs || "").trim(), root = String(st.root || "").trim();
+  const envFrom = String(st.envFrom || "").trim();
+  const parRaw = String(st.par || "1").trim();
+  const parNum = Number(parRaw);
+  const isJoint = st.mode === "joint" && groups.length > 0;
+  if (!jobs) return {err: t("member.proj_qn_jobs_need")};
+  if (st.act === "add" && !root) return {err: t("member.proj_qn_root_need")};
+  if (st.act === "new" && (!Number.isInteger(parNum) || parNum < 1)) return {err: t("member.proj_qn_par_bad")};
+  if (isJoint) {
+    const g = groups[st.groupIdx] || [];
+    const useAuto = groups.length === 1 && st.scope === "auto";
+    // 单组一键选择也提交当前展示组的显式池 ID 列表，避免混版或跨盘灰度期后端按 "auto" 重展开被拒。
+    const picked = useAuto ? [...g] : [...st.sel].filter(id => g.includes(id));
+    if (picked.length < 2) return {err: t("member.proj_qn_pick_need2")};
+    if (st.act === "add") {
+      return {url: "api/worker/add", body: {host: DOMAIN_ID, project: p.id, args: [root, jobs], pools: picked.join(",")}, jobs, act: "add"};
+    }
+    const body = {project: p.id, host: DOMAIN_ID, jobs, pools: picked, par: parNum};
+    if (root) body.root = root;
+    if (envFrom) body.env_from = envFrom;
+    if (st.stop === "term") body.stop = "term";
+    return {url: "api/queue/new", body, jobs, act: "new"};
+  }
+  const sp = String(st.singlePool || "").trim();
+  if (!sp) return {err: t("member.proj_qn_single_need")};
+  const host = sp.startsWith("pool:") ? sp : `pool:${sp}`;
+  if (st.act === "add") {
+    return {url: "api/worker/add", body: {host, project: p.id, args: [root, jobs]}, jobs, act: "add"};
+  }
+  const body = {project: p.id, host, jobs, par: parNum};
+  if (root) body.root = root;
+  if (envFrom) body.env_from = envFrom;
+  if (st.stop === "term") body.stop = "term";
+  return {url: "api/queue/new", body, jobs, act: "new"};
+}
+function projQueueNewSec(p) {
+  if (!LIVE || !canWrite(p.id)) return "";
+  const groups = projJointGroups(p);
+  if (!groups.length) return "";
+  const {st, singles} = qnEnsure(p);
+  const da = `data-p="${esc(p.id)}"`, dis = st.busy ? " disabled" : "";
+  const isJoint = st.mode === "joint";
+  const curGroup = groups[st.groupIdx] || [];
+  const foldTitle = t(groups.length ? "member.proj_qn_fold" : "member.proj_qn_fold_single");
+  const isOpen = !!(st.open || st.err || st.msg);
+  const modeSeg = `<div class="seg form-seg qn-seg" role="group" aria-label="${esc(t("member.proj_qn_mode_aria"))}">`
+    + `<button type="button" data-qn-act="mode:joint" ${da} class="${isJoint ? "on" : ""}" aria-pressed="${isJoint ? "true" : "false"}"${dis}>${esc(t("member.proj_qn_mode_joint"))}</button>`
+    + `<button type="button" data-qn-act="mode:single" ${da} class="${!isJoint ? "on" : ""}" aria-pressed="${!isJoint ? "true" : "false"}"${dis}>${esc(t("member.proj_qn_mode_single"))}</button></div>`;
+  const actSeg = `<div class="seg form-seg qn-seg" role="group" aria-label="${esc(t("member.proj_qn_act_aria"))}">`
+    + `<button type="button" data-qn-act="act:new" ${da} class="${st.act === "new" ? "on" : ""}" aria-pressed="${st.act === "new" ? "true" : "false"}"${dis}>${esc(t("member.proj_qn_act_new"))}</button>`
+    + `<button type="button" data-qn-act="act:add" ${da} class="${st.act === "add" ? "on" : ""}" aria-pressed="${st.act === "add" ? "true" : "false"}"${dis}>${esc(t("member.proj_qn_act_add"))}</button></div>`;
+  let targetHtml = "";
+  let canSubmitPools = true;
+  if (isJoint) {
+    if (groups.length === 1) {
+      const gNames = jointPoolNames(curGroup, D.pool?.pools).join(t("common.joint_pools_sep"));
+      const useAuto = st.scope === "auto";
+      targetHtml += `<div class="seg form-seg qn-seg" role="group" aria-label="${esc(t("member.proj_qn_scope_aria"))}">`
+        + `<button type="button" data-qn-act="scope:auto" ${da} class="${useAuto ? "on" : ""}" aria-pressed="${useAuto ? "true" : "false"}"${dis}>${esc(t("member.proj_qn_scope_auto"))}</button>`
+        + `<button type="button" data-qn-act="scope:pick" ${da} class="${!useAuto ? "on" : ""}" aria-pressed="${!useAuto ? "true" : "false"}"${dis}>${esc(t("member.proj_qn_scope_pick"))}</button></div>`;
+      if (useAuto) {
+        targetHtml += `<div class="sm mut qn-note">${esc(t("member.proj_qn_auto_desc", {pools: gNames}))}</div>`;
+      } else {
+        const pickedN = [...st.sel].filter(id => curGroup.includes(id)).length;
+        canSubmitPools = pickedN >= 2;
+        targetHtml += `<div class="qn-pills" role="group" aria-label="${esc(t("member.proj_qn_scope_pick"))}">`
+          + curGroup.map(id => `<label class="qn-pill${st.sel.has(id) ? " on" : ""}"><input type="checkbox" data-qn-sel="${esc(id)}" ${da}${st.sel.has(id) ? " checked" : ""}${dis}><span>${esc(jointPoolLabel(id, D.pool?.pools))}</span></label>`).join("") + `</div>`
+          + `<div class="sm ${canSubmitPools ? "mut" : "qn-warn"} qn-note">${esc(t(canSubmitPools ? "member.proj_qn_pick_hint" : "member.proj_qn_pick_need2"))}</div>`;
+      }
+    } else {
+      const grpOpts = groups.map((g, i) => ({
+        value: String(i),
+        label: t("member.proj_qn_group_name", {pools: jointPoolNames(g, D.pool?.pools).join(t("common.joint_pools_sep"))}),
+      }));
+      const grpCtl = groups.length <= 5
+        ? `<div class="seg form-seg qn-seg" role="group" aria-label="${esc(t("member.proj_qn_group_aria"))}">`
+          + grpOpts.map(o => `<button type="button" data-qn-act="grp:${o.value}" ${da} class="${String(st.groupIdx) === o.value ? "on" : ""}" aria-pressed="${String(st.groupIdx) === o.value ? "true" : "false"}"${dis}>${esc(o.label)}</button>`).join("") + `</div>`
+        : filterMenu({
+            key: `qn:grp:${p.id}`,
+            prefix: t("member.proj_qn_group_prefix"),
+            allLabel: grpOpts[st.groupIdx]?.label || "",
+            value: String(st.groupIdx),
+            active: false,
+            options: grpOpts.map(o => ({value: o.value, label: o.label, search: o.label})),
+            open: POP?.k === `menu:fm:qn:grp:${p.id}`,
+            ariaLabel: t("member.proj_qn_group_aria"),
+            searchPlaceholder: t("member.proj_qn_group_search"),
+          });
+      const pickedN = [...st.sel].filter(id => curGroup.includes(id)).length;
+      canSubmitPools = pickedN >= 2;
+      targetHtml += `<div class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_group_lbl"))}</span>${grpCtl}</div>`
+        + `<div class="qn-pills" role="group" aria-label="${esc(t("member.proj_qn_scope_pick"))}">`
+        + curGroup.map(id => `<label class="qn-pill${st.sel.has(id) ? " on" : ""}"><input type="checkbox" data-qn-sel="${esc(id)}" ${da}${st.sel.has(id) ? " checked" : ""}${dis}><span>${esc(jointPoolLabel(id, D.pool?.pools))}</span></label>`).join("") + `</div>`
+        + `<div class="sm ${canSubmitPools ? "mut" : "qn-warn"} qn-note">${esc(t(canSubmitPools ? "member.proj_qn_pick_hint" : "member.proj_qn_pick_need2"))}</div>`;
+    }
+  } else {
+    const sOpts = singles.map(id => ({value: id, label: jointPoolLabel(id, D.pool?.pools)}));
+    const sCtl = sOpts.length <= 4
+      ? `<div class="qn-pills" role="radiogroup" aria-label="${esc(t("member.proj_qn_single_lbl"))}">`
+        + sOpts.map(o => `<label class="qn-pill${st.singlePool === o.value ? " on" : ""}"><input type="radio" name="qnpool-${esc(p.id)}" value="${esc(o.value)}" data-qn-single ${da}${st.singlePool === o.value ? " checked" : ""}${dis}><span>${esc(o.label)}</span></label>`).join("") + `</div>`
+      : filterMenu({
+          key: `qn:pool:${p.id}`,
+          prefix: t("member.proj_qn_single_prefix"),
+          allLabel: jointPoolLabel(st.singlePool, D.pool?.pools),
+          value: st.singlePool,
+          active: false,
+          options: sOpts.map(o => ({value: o.value, label: o.label, search: `${o.label} ${o.value}`})),
+          open: POP?.k === `menu:fm:qn:pool:${p.id}`,
+          ariaLabel: t("member.proj_qn_single_lbl"),
+          searchPlaceholder: t("member.proj_qn_single_search"),
+        });
+    targetHtml = `<div class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_single_lbl"))}</span>${sCtl}</div>`;
+  }
+  const moreParts = [];
+  if (st.root) moreParts.push(nrm(st.root));
+  if (st.envFrom) moreParts.push(st.envFrom);
+  if (st.stop === "term") moreParts.push(t("member.proj_qn_stop_term"));
+  const moreSum = moreParts.join(" · ") || t("member.proj_qn_more_def");
+  const rootRow = st.act === "add"
+    ? `<label class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_root_lbl"))}</span><input type="text" class="ain" data-qnf="root" ${da} value="${esc(st.root)}" placeholder="${esc(t("member.proj_qn_root_ph"))}"${dis}></label>`
+    : "";
+  const parRow = st.act === "new"
+    ? `<label class="qn-fld qn-par"><span class="sm mut">${esc(t("member.proj_qn_par_lbl"))}</span><input type="number" min="1" step="1" class="ain" data-qnf="par" ${da} value="${esc(st.par)}"${dis}></label>`
+    : "";
+  const optFold = st.act === "new"
+    ? `<details class="dfold qn-opt"${moreParts.length ? " open" : ""}><summary class="sm mut">${esc(t("member.proj_qn_more_lbl", {summary: moreSum}))}</summary>`
+      + `<div class="qn-opt-body">`
+      + `<label class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_root_lbl"))}</span><input type="text" class="ain" data-qnf="root" ${da} value="${esc(st.root)}" placeholder="${esc(t("member.proj_qn_root_ph"))}"${dis}></label>`
+      + `<label class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_env_lbl"))}</span><input type="text" class="ain" data-qnf="envFrom" ${da} value="${esc(st.envFrom)}" placeholder="${esc(t("member.proj_qn_env_ph"))}"${dis}></label>`
+      + `<div class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_stop_lbl"))}</span><div class="seg form-seg qn-seg" role="group">`
+      + `<button type="button" data-qn-act="stop:boundary" ${da} class="${st.stop !== "term" ? "on" : ""}"${dis}>${esc(t("member.proj_qn_stop_boundary"))}</button>`
+      + `<button type="button" data-qn-act="stop:term" ${da} class="${st.stop === "term" ? "on" : ""}"${dis}>${esc(t("member.proj_qn_stop_term"))}</button></div></div></div></details>`
+    : "";
+  const btnLbl = st.busy ? t("member.proj_qn_submitting") : t(st.act === "add" ? "member.proj_qn_submit_add" : "member.proj_qn_submit_new");
+  const canSub = !st.busy && canSubmitPools;
+  return `<details class="dfold qn-fold" data-qn-fold="${esc(p.id)}"${isOpen ? " open" : ""}><summary class="sm"><b>${esc(foldTitle)}</b></summary>`
+    + `<div class="qn-body" id="qnbox-${esc(p.id)}">${modeSeg}${actSeg}${targetHtml}`
+    + `<div class="qn-row"><label class="qn-fld qn-jobs"><span class="sm mut">${esc(t("member.proj_qn_jobs_lbl"))}</span><input type="text" class="ain" data-qnf="jobs" ${da} value="${esc(st.jobs)}" placeholder="${esc(t("member.proj_qn_jobs_ph"))}"${dis}></label>${parRow}</div>`
+    + `${rootRow}${optFold}`
+    + `<div class="sm mut qn-note">${esc(t("member.proj_qn_ro_hint"))}</div>`
+    + `${st.err ? `<div class="rn-err" role="alert">${esc(st.err)}</div>` : ""}${st.msg ? `<div class="rn-state" role="status">${esc(st.msg)}</div>` : ""}`
+    + `<div class="qn-acts"><button type="button" class="btn pri" data-qn-act="submit" ${da}${canSub ? "" : " disabled"}>${esc(btnLbl)}</button></div></div></details>`;
+}
+function qnInput(el) {
+  const pid = el.dataset.p, p = D.projects.find(x => x.id === pid);
+  if (!p || !canWrite(pid)) return;
+  const {st, groups} = qnEnsure(p);
+  if (st.busy) return;
+  st.err = null; st.msg = null; st.open = true;
+  if ("qnSel" in el.dataset) {
+    const id = el.dataset.qnSel, g = new Set(groups[st.groupIdx] || []);
+    if (!g.has(id)) return;
+    if (el.checked) st.sel.add(id); else st.sel.delete(id);
+    return render(false);
+  }
+  if ("qnSingle" in el.dataset) {
+    st.singlePool = el.value;
+    return render(false);
+  }
+  const f = el.dataset.qnf;
+  if (f && f in st) st[f] = el.value;
+}
+async function qnAct(act, pid) {
+  const p = D.projects.find(x => x.id === pid);
+  if (!p || !canWrite(pid)) return;
+  const {st, groups} = qnEnsure(p);
+  if (st.busy) return;
+  st.open = true; st.err = null; st.msg = null;
+  if (act.startsWith("mode:")) { st.mode = act.slice(5) === "single" ? "single" : "joint"; return render(false); }
+  if (act.startsWith("act:")) { st.act = act.slice(4) === "add" ? "add" : "new"; return render(false); }
+  if (act.startsWith("scope:")) { st.scope = act.slice(6) === "pick" ? "pick" : "auto"; return render(false); }
+  if (act.startsWith("stop:")) { st.stop = act.slice(5) === "term" ? "term" : "boundary"; return render(false); }
+  if (act.startsWith("grp:")) {
+    const idx = Number(act.slice(4));
+    if (Number.isInteger(idx) && idx >= 0 && idx < groups.length) {
+      st.groupIdx = idx;
+      st.sel = new Set(groups[idx]);
+    }
+    return render(false);
+  }
+  if (act.startsWith("single:")) { st.singlePool = act.slice(7); return render(false); }
+  if (act === "submit") {
+    const pl = qnPayload(p);
+    if (pl.err) { st.err = pl.err; return render(false); }
+    st.busy = true; render(false);
+    try {
+      const r = await postJSON(pl.url, pl.body);
+      const j = await r.json().catch(() => ({}));
+      const badWorker = pl.url === "api/worker/add" && ((j.rc != null && j.rc !== 0) || !!j.usage);
+      if (!r.ok || j.error || badWorker) {
+        throw new Error(j.error || (j.err || "").trim() || (j.usage || "").trim() || (j.out || "").trim() || ("HTTP " + r.status) || t("member.proj_qn_fail_fallback"));
+      }
+      st.busy = false;
+      st.jobs = ""; st.envFrom = "";
+      st.msg = t(pl.act === "add" ? "member.proj_qn_ok_add" : "member.proj_qn_ok_new", {jobs: pl.jobs});
+      render(false);
+      return collectNow(true, pid);
+    } catch (e) {
+      if (QN[pid] === st) { st.busy = false; st.err = e.message || String(e); }
+      return render(false);
+    }
+  }
+}
 // 「主机与队列」：上半区「可用算力」（项目级三层动态范围配置，#357），下半区「已登记清单」（这个项目的清单登记在哪几台，在用的在前，每台一行 .rg，逐条清单折在「展开 N 条」里只读）。
 // monitor.toml 列着、哪台都没登记的车道单列“只显示”；车道所在主机这轮登记没读到（regs 里没有这台，或 queues 为空值）的不算没登记
 function projRegSec(p) {
   const R = D.regs, note = `${helpTip("proj_queues")}<span class="sm mut">${esc(t("member.proj_queues_note"))}</span>`;
-  const top = projComputeSec(p);
+  const top = projComputeSec(p) + projQueueNewSec(p);
   if (!R) return dSec(t("member.proj_queues_title"), top + `<div class="cs-subh"><b>${esc(t("member.proj_reg_list_title"))}</b></div><div class="empty">${esc(t("member.proj_reg_no_data"))}</div>`, note);
   const grp = R.map(x => ({x, qs: (x.queues || []).filter(q => q.project === p.id)})).filter(g => g.qs.length);
   const known = l => R.some(x => x.host === l.host && x.queues), reg = l => R.some(x => x.host === l.host && (x.queues || []).some(q => sameQ(l, q.root, q.jobs)));
@@ -399,9 +656,19 @@ function projRegSec(p) {
     const sleepN = qs.filter(q => regQuiet(p, x, q) && (q.sleeping || (p?.quiet || []).some(l => l.sleeping && l.host === x.host && sameQ(l, q.root, q.jobs)))).length;   // 空满 2 天已自动休眠（#164）
     const hidTip = t("member.proj_reg_hid_tip") + (sleepN ? "\n" + t("member.proj_reg_hid_sleep_tip", {n: sleepN}) : "");
     const hidNote = hid ? `<div class="sm mut rg-hid" ${tip(hidTip)}>${esc(t("member.proj_reg_hid", {n: hid}) + (sleepN ? t("member.proj_reg_hid_sleep", {n: sleepN}) : ""))}</div>` : "";
+    const jHints = [];
+    for (const q of qs) {
+      const L = regLeft(x, q, p);
+      const jh = q.joint_hint || L.ln?.joint_hint || "";
+      const js = q.joint_state || L.ln?.joint_state || "";
+      if (jh && !jHints.some(h => h.msg === jh)) jHints.push({msg: jh, state: js});
+    }
+    const jGroupBadge = qs.some(q => q.joint)
+      ? ` <span class="badge b-acc tag-sm joint-lane-badge" data-joint-lane="1">${esc(jointLaneLabel(qs.flatMap(q => Array.isArray(q.pools) ? q.pools : []), D.pool?.pools))}</span>` : "";
+    const jHintStrip = jHints.map(h => jointHintHtml(h.msg, h.state)).join("");
     const body = shown.length ? `<details class="dfold rg-q"><summary class="sm">${esc(t("member.proj_reg_expand", {n: shown.length}))}</summary>${shown.map(q => regRow(x, q, p)).join("")}${hidNote}</details>` : hidNote;
-    return `<div class="rg${off ? " rg-off" : ""}"><div class="rg-i"><div class="rg-nm">${name} ${tags.join(" ")}</div><div class="rg-tl">${tallyBar(n, qs.length)}${tallyHtml(n, qs.length)}</div></div>`
-      + `${regHostBtns(x, qs, p)}${body ? `<div class="rg-x">${body}</div>` : ""}</div>`;
+    return `<div class="rg${off ? " rg-off" : ""}"><div class="rg-i"><div class="rg-nm">${name} ${tags.join(" ")}${jGroupBadge}</div><div class="rg-tl">${tallyBar(n, qs.length)}${tallyHtml(n, qs.length)}</div></div>`
+      + `${regHostBtns(x, qs, p)}${jHintStrip ? `<div class="rg-x">${jHintStrip}</div>` : ""}${body ? `<div class="rg-x">${body}</div>` : ""}</div>`;
   }).join("") || `<div class="empty">${esc(t("member.proj_reg_empty"))}</div>`;
   const legend = grp.length ? `<div class="rg-lg">${REG_ST.slice(0, 3).map(([, lk, c]) => `<span><i style="background:${c}"></i>${esc(t(lk))}</span>`).join("")}</div>` : "";
   const lrow = l => `<div class="rg-row"><span class="ln">${esc(l.label)}</span><span class="rq"><code>${esc(nrm(l.root))}/<b>${esc(l.queue)}</b></code></span><span class="sm mut">${esc(hn(l.host))}</span></div>`;

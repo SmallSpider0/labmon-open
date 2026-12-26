@@ -1035,7 +1035,7 @@ function navModel(r) {
   const sharedN = sharedHosts().length;
   if (sharedN || D.pool?.pools?.length || poolErr || (LIVE && ME?.admin)) {
     const ps = D.pool?.pools || [], pbad = poolErr ? 1 : 0;
-    const pPend = ps.reduce((a, p) => a + (p.queue?.backlog || 0), 0), pFree = ps.reduce((a, p) => a + (p.free_gpus || 0), 0), pGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
+    const pPend = D.pool?.unique_queued != null ? poolUniqueQueued(ps) : ps.reduce((a, p) => a + (p.queue?.backlog || 0), 0), pFree = ps.reduce((a, p) => a + (p.free_gpus || 0), 0), pGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
     top.push({k: "pool", href: "#/pool", ico: icon("zap"), label: t("common.nav_pool"), ab: t("common.nav_pool"), on: r.kind === "pool", bad: pbad,
       full: poolErr ? t("common.core_nav_pool_err_full") : ps.length ? t("common.core_nav_pool_full", {n: ps.length, free: pFree, gpus: pGpus, pend: pPend}) : sharedN ? t("common.core_nav_pool_shared", {n: sharedN}) : t("common.core_nav_pool_none_full"),
       sub: poolErr ? t("common.core_nav_pool_err_sub") : ps.length ? t("common.core_nav_pool_sub", {n: ps.length, free: pFree, gpus: pGpus, pend: pPend}) : sharedN ? t("common.core_nav_pool_shared", {n: sharedN}) : t("common.core_nav_pool_none_sub")});
@@ -3115,6 +3115,19 @@ function poolQueuedTotal(p) {
   if (Array.isArray(q.items)) return q.items.filter(w => !w?.hold).length;
   return Number(p?.queued || 0);
 }
+function poolJointEligible(p) {
+  const n = Number(p?.queue?.joint_eligible);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+function poolUniqueQueued(ps = (D.pool?.pools || [])) {
+  const uq = D.pool?.unique_queued;
+  if (typeof uq === "number" && Number.isFinite(uq) && uq >= 0) return Math.floor(uq);
+  return (ps || []).reduce((a, p) => a + poolQueuedTotal(p), 0);
+}
+function schedUniqueQueued() {
+  const uq = D.sched?.unique_queued;
+  return typeof uq === "number" && Number.isFinite(uq) && uq >= 0 ? Math.floor(uq) : null;
+}
 function poolSchedFreeGpus(p) {
   if (typeof p?.sched_free_gpus === "number") return Math.max(0, Math.min(Number(p.gpus || 0), p.sched_free_gpus));
   const hs = Array.isArray(p?.hosts) ? p.hosts : [];
@@ -3127,23 +3140,24 @@ function poolFutureTs(t, now) {
 function poolLoadSignal(p, now) {
   const free = poolSchedFreeGpus(p), share = p.shareable_cards || 0, backlog = p.queue?.backlog || 0;
   const next = poolFutureTs(p.next_free_ts, now), drain = poolFutureTs(p.drain_ts, now);
-  const queued = poolQueuedTotal(p);
-  const state = (level, label) => ({level, label, free, share, backlog, queued, next, drain});
+  const queued = poolQueuedTotal(p), jointEl = poolJointEligible(p);
+  const state = (level, label) => ({level, label, free, share, backlog, queued, jointEl, next, drain});
   if (!(p.online > 0) || !p.gpus || (!free && p.running === 0)) return state("off", t("member.sh_pl_off"));
   if (free) return state("ok", t("member.sh_pl_ready"));
-  if (share > 0 && !(backlog > 0)) return state("ok", t("member.sh_pl_share"));
+  if (share > 0 && !(backlog > 0) && !(jointEl > 0)) return state("ok", t("member.sh_pl_share"));
   if (next && next - now <= 3600) return state("warn", t("member.sh_pl_free_soon", {dur: dur(next - now)}));
   if (share > 0) return state("warn", t("member.sh_pl_share_q"));
   if (drain && drain - now <= 7200) return state("warn", t("member.sh_pl_light_q"));
-  return state("bad", next ? t("member.sh_pl_busy") : queued || backlog ? t("member.sh_pl_full_q") : t("member.sh_pl_full"));
+  return state("bad", next ? t("member.sh_pl_busy") : queued || jointEl || backlog ? t("member.sh_pl_full_q") : t("member.sh_pl_full"));
 }
 function poolLoadBadge(p, now, {showName = false} = {}) {
-  const {level, label, free, share, backlog, queued, next, drain} = poolLoadSignal(p, now);
+  const {level, label, free, share, backlog, queued, jointEl, next, drain} = poolLoadSignal(p, now);
   const memory = p.shareable_max_free_mb;
+  const jointTip = jointEl > 0 ? t("admin.pool_q_joint_tip_sfx", {n: jointEl}) : "";
   const detail = [
     t("member.sh_pl_tip_free", {prefix: showName ? p.label + " " : "", n: free}),
     share > 0 ? t("member.sh_pl_tip_share", {n: share}) + (memory ? t("member.sh_pl_tip_mem", {gb: floorGibText(memory)}) : "") : "",
-    p.sharedHost ? t("member.sh_pl_tip_q_host", {q: queued}) : t("member.sh_pl_tip_q_pool", {q: queued, b: backlog}),
+    (p.sharedHost ? t("member.sh_pl_tip_q_host", {q: queued}) : t("member.sh_pl_tip_q_pool", {q: queued, b: backlog})) + jointTip,
     next ? t("member.sh_pl_tip_next", {ts: tsNear(next)}) : "",
     drain ? t("member.sh_pl_tip_drain", {ts: tsNear(drain)}) : "",
   ].filter(Boolean).join(t("member.sh_sep_comma_full"));
@@ -3275,10 +3289,11 @@ function rankTip(x, ws) {
     return lines.join("\n");
   }
   if (!x.pos) {
+    const jTip = !isOtherJob(x) && isJointQueueRow(x) && x.joint_status ? jointStatusMeta(x.joint_status).tip : "";
     if (x.held) return t(x.held === "paused" ? "member.sh_rt_held_paused" : "member.sh_rt_held_ovr");
     if (x.dep) return t("member.sh_rt_dep");
-    if (x.backlog) return t(x.pool_rank != null ? "member.sh_rt_backlog_rank" : "member.sh_rt_backlog", {n: x.pool_rank});
-    return "";
+    if (x.backlog) return [t(x.pool_rank != null ? "member.sh_rt_backlog_rank" : "member.sh_rt_backlog", {n: x.pool_rank}), jTip].filter(Boolean).join("\n");
+    return jTip;
   }
   const P = x.pos;
   const rankN = isPoolRow ? (x.pool_rank ?? P.n) : P.n;

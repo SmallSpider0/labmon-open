@@ -64,8 +64,8 @@ Verify `lab-experiments` appears in your new session's skill list (Codex can inv
 
 ## Usage
 
-Hosts live in `~/.config/labmon/hosts.toml` (shared across projects; see [examples/hosts.toml](examples/hosts.toml); override with `LABMON_HOSTS`).
-Use one project per paper or topic and append related experiments to that project. Place `monitor.toml` at the topic root (see [examples/monitor.toml](examples/monitor.toml)). Project lanes register dynamically via `labmon worker add --project <id>` (or `labmon queue new`). Per-project host overrides sit under `[[hosts]] id = "…"` and merge with the host list (scalars override, `mounts` merge by `path`, `checks` merge by `id`).
+Hosts live in `~/.config/labmon/hosts.toml` ([example](examples/hosts.toml); override via `LABMON_HOSTS`). For multi-pool sharing on one drive, use `labmon queue new domain <list> --project P --pools auto|A,B` ([docs](docs/worker.md#同盘联合清单)).
+Use one project per topic with `monitor.toml` ([example](examples/monitor.toml)); lanes register via `labmon worker add --project <id>` (or `queue new`), and `[[hosts]] id = "…"` overrides merge with `hosts.toml`.
 
 ```bash
 labmon update                           # Download and install the current CLI version from the dashboard

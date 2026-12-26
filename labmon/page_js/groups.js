@@ -147,12 +147,14 @@ function runningCard() {
   const run = D.jobs.filter(j => !j.dep_ref && j.status === "running"), many = run.length > COMPACT.run, compact = many && LS.get("runview", "compact") === "compact";
   const items = compact ? "" : D.lanes.map(l => {
     const rs = jobsOf(l.id).filter(x => x.status === "running");
-    if (!rs.length) return l.unfinished ? `<div class="job sm" style="color:${l.paused ? "var(--warn)" : l.alive || l.managed || l.started === false ? "var(--muted)" : "var(--bad)"}">${esc(laneName(l, D.hosts))}${t("member.page_colon")}${l.paused ? "⏸ " + esc(laneState(l)) : l.alive ? esc(t("member.page_run_wait_next")) : esc(laneState(l))}</div>` : "";
-    return rs.map(j => runItem(j, l)).join("");
+    const jBadge = laneJointBadge(l), jHint = laneJointHintHtml(l);
+    if (!rs.length) return l.unfinished ? `<div class="job sm" style="color:${l.paused ? "var(--warn)" : l.alive || l.managed || l.started === false ? "var(--muted)" : "var(--bad)"}">${esc(laneName(l, D.hosts))}${jBadge ? ` ${jBadge}` : ""}${t("member.page_colon")}${l.paused ? "⏸ " + esc(laneState(l)) : l.alive ? esc(t("member.page_run_wait_next")) : esc(laneState(l))}${jHint}</div>` : (jHint ? `<div class="job sm">${esc(laneName(l, D.hosts))}${jBadge ? ` ${jBadge}` : ""}${jHint}</div>` : "");
+    return jHint + rs.map(j => runItem(j, l)).join("");
   }).join("");
+  const compactHints = compact ? D.lanes.map(laneJointHintHtml).filter(Boolean).join("") : "";
   const sw = many ? `<div class="seg">${[["compact", t("member.page_run_compact")], ["full", t("member.page_run_full")]].map(([k, v]) => `<button data-rv="${k}" class="${(compact ? "compact" : "full") === k ? "on" : ""}">${esc(v)}</button>`).join("")}</div>` : "";
   return `<div class="card"><div class="row"><span class="hd">${esc(t("member.page_st_running"))}</span>${helpTip("p_running")}${many ? `<span class="sm mut">${esc(t("member.page_n_items", {n: run.length}))}</span>` : ""}<span class="sp"></span>${sw || `<span class="sm mut">${esc(t("member.page_run_hdr"))}</span>`}</div>
-    ${compact ? runCompact(run) : items ? `<div class="rfull">${items}</div>` : `<div class="sm mut">${esc(t("member.page_run_empty"))}</div>`}</div>`;
+    ${compactHints}${compact ? runCompact(run) : items ? `<div class="rfull">${items}</div>` : `<div class="sm mut">${esc(t("member.page_run_empty"))}</div>`}</div>`;
 }
 // 运行中卡详细视图的一条在跑任务
 function runItem(j, l) {
