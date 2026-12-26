@@ -8,7 +8,59 @@ def clock_skew(entry: dict) -> float:
     return _num(entry.get("clock_skew")) or 0
 
 
+def _handoff(entries: dict) -> tuple[dict, set]:
+    """选版前撤掉已转换清单的旧来源，防止旧行先占去重键。不同盘的同名任务互不影响。"""
+    from . import joint, state
+    index = state.cached_json(joint.index_file()) or {}
+    converted = {(caps.norm_shared_home_path(home), reg["project"], WP.list_key(reg["root"], reg["jobs"])): rid
+                 for home, disk in index.items() for rid, item in disk["lists"].items()
+                 if item.get("source") for reg in (item["reg"],)}
+    if not converted:
+        return entries, set()
+    old: dict = {}
+    current: set = set()
+    out = dict(entries)
+    for hid, entry in entries.items():
+        home = caps.shared_home_of_entry(entry) or caps.norm_shared_home_path(entry.get("home"))
+        if not home or not entry.get("status"):
+            continue
+
+        def target(lane: dict) -> str | None:
+            jobs = lane.get("queue") or lane.get("jobs")
+            if not lane.get("root") or not isinstance(jobs, str):
+                return None
+            return converted.get((home, lane.get("project"), WP.list_key(lane["root"], jobs)))
+
+        def keep(lane: dict) -> bool:
+            rid = target(lane)
+            return not rid or lane.get("joint") == rid
+
+        st = entry["status"]
+        updates = {}
+        for field in ("todo", "waiting", "shared_lists"):
+            if st.get(field):
+                kept = [lane for lane in st[field] if keep(lane)]
+                if len(kept) != len(st[field]):
+                    updates[field] = kept
+        plan = st.get("plan") or {}
+        lanes = []
+        for lane in plan.get("lanes") or ():
+            rid = target(lane)
+            if rid and lane.get("joint") != rid:
+                old.setdefault(hid, set()).add(rid)
+                continue
+            if rid:
+                current.add(rid)
+            lanes.append(lane)
+        if hid in old:
+            updates["plan"] = dict(plan, lanes=lanes)
+        if updates:
+            out[hid] = dict(entry, status=dict(st, **updates))
+    return out, {h for h, ids in old.items() if ids & current}
+
+
 def by_host(entries: dict, skews: dict | None = None) -> dict:
+    entries, superseded = _handoff(entries)
     states = {h: e["status"] for h, e in entries.items() if isinstance(e.get("status"), dict)
               and not e.get("_plan_selected")}
     if not states:
@@ -18,7 +70,7 @@ def by_host(entries: dict, skews: dict | None = None) -> dict:
                or any(entries[h].get(k) for k in ("stale", "error", "returned", "stopped", "lan_off"))}
     out = dict(entries)
     offsets = {h: (skews or {}).get(h, clock_skew(entries[h])) for h in states}
-    for h, st in protocol.project(states, homes, offline, offsets).items():
+    for h, st in protocol.project(states, homes, offline, offsets, superseded=superseded).items():
         view = {k: v for k, v in st.items() if k not in ("plan_peers", "plan_index")}
         out[h] = dict(entries[h], status=view, _plan_selected=True)
     return out

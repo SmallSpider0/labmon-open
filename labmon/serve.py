@@ -3133,6 +3133,19 @@ class Handler(BaseHTTPRequestHandler):
             got["board"] = {"lan": None, "public": None, "public_exact": False, "has_ca": False}
         return self._json(200, got)
 
+    def _get_expand(self, who: U.Ident, path: str) -> None:
+        from . import expand
+        try:
+            return self._json(200, expand.preview(who))
+        except ConfigError as exc:
+            return self._json(409, {"error": str(exc)})
+
+    def _api_expand(self, act: str, body: dict, who: U.Ident) -> None:
+        from . import expand
+        result = expand.apply(body, who=who, cancel=act.endswith("/cancel"))
+        self.board.overview.wake.set()
+        return self._json(200, result)
+
     def _get_pools_options(self, who: U.Ident, path: str) -> None:
         try:
             return self._json(200, PO.manage_data(snapshot(), who=who))
@@ -6057,7 +6070,7 @@ HOST_SERIES_PATH = re.compile(r"/api/host/([^/]+)/series\.json")                
 POOL_SERIES_PATH = re.compile(r"/api/pool/([^/]+)/series\.json")                # 算力池 24h/7d/30d 历史曲线与成员用量按需只读接口（#1153）：GET，复用 pool.user_pools 权限隔离与脱敏
 POOL_QUEUE_PATH = re.compile(r"/api/pool/([^/]+)/queue\.json")                  # 算力池等待表分页按需只读接口（#1253）：GET，复用 pool.user_pools 与 users._waiting_rows 权限脱敏
 AVATAR_BODY_MAX_BYTES = 200 * 1024                                              # 头像上传 JSON 请求体上限（128 KiB 原图 Base64 约 171 KiB）
-CLI_READS = re.compile(r"/api/(hosts|projects|disk|disk/public|account/google-email|colab/invitations|colab/drive-oauth-client|colab/pools(?:/colab:[^/]+(?:/members)?)?|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
+CLI_READS = re.compile(r"/api/(pools/expand/preview|hosts|projects|disk|disk/public|account/google-email|colab/invitations|colab/drive-oauth-client|colab/pools(?:/colab:[^/]+(?:/members)?)?|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
 STANDBY_OK = re.compile(r"/api/(login|setup|logout|password|tokens/add|revoke|users/.*|admin/deploy)")
 
 
@@ -6254,6 +6267,8 @@ ROUTES = [
     _R("POST", r"/api/users/remove", "admin", admin=True, lan=True, handler="_api_users_remove"),
     _R("POST", r"/api/users/hosts", "admin", admin=True, lan=True, handler="_api_users_hosts"),
     _R("POST", r"/api/users/ssh-setup", "admin", admin=True, lan=True, handler="_api_users_ssh_setup"),
+    _R("GET", r"/api/pools/expand/preview", "admin", admin=True, lan=True, handler="_get_expand"),
+    _R("POST", r"/api/pools/expand/(apply|cancel)", "admin", admin=True, lan=True, handler="_api_expand"),
     _R("GET", r"/api/pools/options", "admin", admin=True, lan=True, handler="_get_pools_options"),  # 共有算力池管理只在内网入口（#240），不随公网平台许可开放
     _R("POST", r"/api/pools/save", "admin", admin=True, lan=True, handler="_api_pools_save"),
     _R("POST", r"/api/pools/weight", "admin", admin=True, lan=True, handler="_api_pools_weight"),

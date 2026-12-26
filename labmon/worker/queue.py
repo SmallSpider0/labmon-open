@@ -134,13 +134,16 @@ def reg_dirs():
     return out
 
 
-def queue_state_conflict(queue, host, directories):
+def queue_state_conflict(queue, host, directories, *, states=None, source=None):
     """登记锁内检查状态目录唯一（worker add 用，#314）：
     复用 worker.pure.same_list（加 samefile 软链兜底）排除同一清单的重登记/搬主机，
     若同 worker_home（含算力池的共享登记目录）已有另一条不同清单使用相同规整 state 目录，返回中文拒绝原因。"""
     q_state = queue.get("state")
     if not q_state:
         return None
+    if states is not None:
+        # 批内只有已核实的原登记可以共用该目录，另一个别名也须拒绝。
+        return any(states.get(k, set()) - {source} for k in _aliases(q_state))
     st_norm = _P.norm_path(q_state)
     st_key = _P.path_key(q_state)
     q_path = queue.get("jobs_path") or os.path.join(queue["root"], queue["jobs"])
@@ -189,7 +192,7 @@ def joint_check(reg, fences, env_from=None, *, remove=False, saved_state=None):
     return dict(root=root, jobs=jobs, jobs_path=os.path.join(root, jobs), state=state, logs=logs)
 
 
-def _joint_unsettled(q, entries=None):
+def _joint_unsettled(q, entries=None, *, strict=False):
     """清单锁内检查未核验结果。已结算后残留的退出码不阻止空闲转换。"""
     if entries is None:
         entries = set(os.listdir(q["state"]))
@@ -198,12 +201,13 @@ def _joint_unsettled(q, entries=None):
     if not any(f.endswith(".rc") for f in entries):
         return False
     text = _C.read(q["jobs_path"], strict=True)
-    if text is None and q.get("joint"):
-        # 清单已删，只有对应任务已结算的退出码可以放过。
+    if strict or (text is None and q.get("joint")):
+        # 批量转换和清单已删时，只有对应任务已结算的退出码可以放过。
+        names = {name for name, _ in _P.parse_jobs(text or "")}
         for fn in entries:
             if fn.endswith(".rc") and not marked(entries, fn[:-3]):
                 attempt = _OP._ATTEMPT_RC_RE.match(fn)
-                if not attempt or not marked(entries, attempt.group(1)):
+                if fn[:-3] in names or not attempt or not marked(entries, attempt.group(1)):
                     return True
         return False
     names = {name for name, _ in _P.parse_jobs(text)}
@@ -254,12 +258,153 @@ def _joint_remove(path, reg, fences, meta, saved_state):
     return {"registered": meta["id"]}
 
 
-def _joint_edit(directory, req):
+def _aliases(path):
+    yield _P.path_key(path)
+    yield os.path.realpath(path)
+    try:
+        st = os.stat(path)
+        yield st.st_dev, st.st_ino
+    except FileNotFoundError:
+        pass
+
+
+def _joint_index():
+    """登记锁内按盘建一次。转换不移动清单和状态目录，批内索引一直有效。"""
+    files, states = {}, {}
+    for key, directory in reg_dirs().items():
+        for path, r in regs(directory):
+            if not isinstance(r, dict) or not all(isinstance(r.get(k), str) and r[k] for k in ("root", "jobs")):
+                continue
+            for k in _aliases(os.path.join(r["root"], r["jobs"])):
+                files.setdefault(k, {})[path] = (key, path, r)
+            if r.get("project"):
+                for k in _aliases(load_queue(r)["state"]):
+                    states.setdefault(k, set()).add(path)
+    return files, states
+
+
+def _resume(req):
+    if os.path.realpath(req["state"]) != req["state"]:
+        raise ValueError()
+    path = os.path.join(req["state"], "paused")
+    if _C.read(path, strict=True) == req["pause"]:
+        os.unlink(path)
+
+
+def _expand_specs(q, entries, active):
+    specs = set()
+    for name, cmd in parse_jobs(_C.read(q["jobs_path"], strict=True)):
+        if marked(entries, name) or name in active:
+            continue
+        spec = [0, 0] if _P.is_hold(name) else _P.joint_spec(hints(cmd))
+        if len(spec) > 2:
+            return spec[2], None
+        specs.add(tuple(spec))
+    return None, specs
+
+
+def _expand_check(req, q, old):
+    _, path, prev = old[0]
+    st = q["state"]
+    sig = list(_P.file_sig(path, strict=True)) + [os.path.realpath(st), os.path.realpath(q["logs"])]
+    if (prev.get("pool_locked") or prev.get("lease") or prev.get("stop") != req["reg"].get("stop")
+            or req["auto"] != (prev.get("auto_expand") is True) or req.get("sig", sig) != sig):
+        return {"refused": "changed"}
+    try:
+        entries = set(os.listdir(st))
+    except FileNotFoundError:
+        entries = set()
+    if _P.JOINT_STATE in entries:
+        return {"refused": "changed"}
+    paused = os.path.join(st, "paused")
+    if (("paused" in entries and (not req.get("pause") or _C.read(paused, strict=True) != req["pause"]))
+            or (req.get("pause") and req["op"] != "drain" and "paused" not in entries)):
+        return {"refused": "paused"}
+    cur = [_parse_cur_line(line) for line in _cur_lines(st)]
+    if any(c[1] <= 1 or c[3] not in req["live"] for c in cur) or _joint_unsettled(q, entries, strict=True):
+        return {"refused": "busy"}
+    if ATTEMPTS in entries and any(type(n) is not int or n < 1 for n in _read_reg(os.path.join(st, ATTEMPTS)).values()):
+        return {"refused": "busy"}
+    active = {c[0] for c in cur}
+    refused, specs = _expand_specs(q, entries, active)
+    if refused:
+        return {"refused": refused}
+    if not specs:
+        return {"refused": "empty"}
+    if req["op"] == "preview":
+        return dict(sig=sig, running=bool(cur), specs=sorted(specs))
+    if not specs.issubset(map(tuple, req["specs"])):
+        return {"refused": "changed"}
+    if req["op"] == "drain":
+        if not cur:
+            return {"refused": "changed"}
+        if "paused" not in entries:
+            with open(paused, "x") as f:
+                f.write(req["pause"])
+        return {"draining": True}
+    if cur:
+        return {"refused": "busy"}
+
+
+def _joint_batch(directory, req, until, clock):
+    rows = []
+    index = None
+    for item in req["items"]:
+        try:
+            if clock() >= until:
+                raise ValueError()
+            if item["op"] == "cancel":
+                with contextlib.ExitStack() as locks:
+                    for _ in _joint_remove_states(item, item["state"], locks):
+                        _resume(item)
+                row = {"cancelled": True}
+            else:
+                index = index or _joint_index()
+                row = _joint_edit(directory, item, index, lambda: clock() < until)
+        except _JOINT_ERRORS:
+            row = {"refused": "error"}
+        rows.append(row)
+    return {"items": rows}
+
+
+def _recover_expansion(req, path, index):
+    """安装被中断时只收尾已落盘的同一代，未安装则撤掉本次标记，保留原登记。"""
+    reg = req["reg"]
+    rid = reg["joint"]["id"]
+    q = joint_check(reg, req["fences"])
+    with list_lock(q, required=True):
+        marker = os.path.join(q["state"], _P.JOINT_STATE)
+        installed = os.path.lexists(path)
+        if _C.read(marker, strict=True) != rid:
+            if installed:
+                raise ValueError()
+            return {"refused": "changed"}
+        if not installed:
+            if _cur_lines(q["state"]):
+                raise ValueError()
+            os.unlink(marker)
+            return {"refused": "changed"}
+        if _read_reg(path) != reg:
+            raise ValueError()
+        for key, old, prev in index[0].get(_P.path_key(q["jobs_path"]), {}).values():
+            if key == req["source"]:
+                if (prev.get("project") != reg["project"] or _cur_lines(q["state"])
+                        or list(_P.file_sig(old, strict=True)) != req["sig"][:3]):
+                    raise ValueError()
+                os.unlink(old)
+        if req.get("pause"):
+            _resume(req)
+        return {"registered": rid, "state": os.path.realpath(q["state"])}
+
+
+def _joint_edit(directory, req, index=None, valid=None):
     """持登记锁，空闲转换只接受看板已核实的原登记。重试逐字段确认，绝不重新初始化已有状态。"""
     reg, fences = req["reg"], req["fences"]
     meta = _P.joint_meta(reg["joint"])
     path = os.path.join(directory, meta["id"] + ".json")
     remove = req["op"] == "remove"
+    if req["op"] == "recover":
+        return _recover_expansion(req, path, index)
     if os.path.lexists(path):
         if _read_reg(path) != reg:
             return {"refused": "changed"}
@@ -272,9 +417,12 @@ def _joint_edit(directory, req):
     if remove:
         return {"registered": meta["id"]}
     root, jobs = reg["root"], reg["jobs"]
-    dirs = reg_dirs()
-    old = [(key, f, r) for key, d in dirs.items()
-           for f, r in matching_regs(d, root, jobs, by_file=True, aliases=True)]
+    if index:
+        old = list({f: row for k in _aliases(os.path.join(root, jobs)) for f, row in index[0].get(k, {}).items()}.values())
+    else:
+        dirs = reg_dirs()
+        old = [(key, f, r) for key, d in dirs.items()
+               for f, r in matching_regs(d, root, jobs, by_file=True, aliases=True)]
     if old:
         key, _, prev = old[0]
         if (len(old) != 1 or key == _P.JOINT_KEY or key != req.get("source")
@@ -291,16 +439,39 @@ def _joint_edit(directory, req):
             return {"refused": "exists"}
     try:
         q = joint_check(reg, fences, req.get("env_from"))
-        if queue_state_conflict(q, _P.JOINT_KEY, dirs) or pool_refuse(q["jobs_path"], None, None):
+        if index:
+            if not old or queue_state_conflict(q, _P.JOINT_KEY, None, states=index[1], source=old[0][1]):
+                return {"refused": "path"}
+        elif queue_state_conflict(q, _P.JOINT_KEY, dirs):
             return {"refused": "path"}
         with list_lock(q, required=True):
             st = q["state"]
+            if pool_refuse(q["jobs_path"], None, None):
+                return {"refused": "path"}
+            if index:
+                if not valid() or joint_check(reg, fences) != q:
+                    return {"refused": "changed"}
+                result = _expand_check(req, q, old)
+                if result:
+                    return result
             os.makedirs(st, exist_ok=True)
-            if _cur_lines(st) or _joint_unsettled(q):
+            if _cur_lines(st) or _joint_unsettled(q, strict=bool(old)):
                 return {"refused": "busy"}
+            if not index and old and _P.is_pool_id(_P.shared_host_of(old[0][0])):
+                entries = set(os.listdir(st))
+                if "paused" in entries:
+                    return {"refused": "paused"}
+                refused, _ = _expand_specs(q, entries, ())
+                if refused:
+                    return {"refused": refused}
             if os.path.lexists(os.path.join(st, _P.JOINT_STATE)):
                 return {"refused": "changed"}
-            return _joint_install(q, path, reg, old, req.get("par"))
+            if valid and not valid():
+                raise ValueError()
+            reply = _joint_install(q, path, reg, old, req.get("par"))
+            if reply.get("registered") and req.get("pause"):
+                _resume(req)
+            return reply
     except _OP._OpError:
         return {"refused": "path"}
     finally:
@@ -345,8 +516,11 @@ def joint_update(req, holder, until, clock):
     """代办端在有效租约锁内调用。登记锁覆盖读代次到原子替换，延迟到达的旧发布不能越过拒绝屏障。"""
     directory = _P.joint_dir(_C.HOME)
     with reg_lock(required=True, timeout=10):
-        os.makedirs(directory, exist_ok=True)
         op = req["op"]
+        if op != "batch" or any(i["op"] == "register" for i in req["items"]):
+            os.makedirs(directory, exist_ok=True)
+        if op == "batch":
+            return _joint_batch(directory, req, until, clock)
         if op in ("register", "remove"):
             return _joint_edit(directory, req)
         path = os.path.join(directory, "authority")
@@ -998,6 +1172,8 @@ def _claim_locked(q, name, host, t0, cmd):
                 return None, "联合清单已暂停或含成组任务", False
         else:
             os.makedirs(st, exist_ok=True)
+            if {"paused", _P.JOINT_STATE}.intersection(os.listdir(st)):
+                return None, "清单已暂停或转换", True
             lines = _cur_lines(st)
             parsed = [c for c in (_parse_cur_line(l) for l in lines) if c is not None]
         hit = next((c for c in parsed if c[0] == name), None)

@@ -42,6 +42,7 @@
     labmon queue retry <host|pool> <jobs> --project P (--job name [...] [--force] | --all-failed) [--root R] [--json]  受控重跑失败或待核验任务（锁内校验无环、删 .failed/.verify/.rc 并唤醒休眠清单；确认旧进程退出后用 --force 收回普通共享清单的失联行或联合清单的未决启动）
     labmon crash-hold extend|release <项目> --host id --id 预约标识  延长或释放修复缓冲期
     labmon pool pause <pool:id|主机> [--minutes N | --until TS] [--allow 项目1,项目2] [--reason 原因]  管理员暂停新放行
+    labmon pool expand --preview | --apply [--drain-running] | --cancel  确认和取消从标准输入读取选中的预览项
     labmon pool resume <pool:id|主机>  提前恢复
     labmon pause|resume|focus|unfocus <项目> [--host id] [--until 11-10|+3h] [--now]  临时指令（项目的不带 --host 记在主机清单、所有主机生效；--now 只用于 pause）
     labmon drain|undrain <主机> [--until …]                  这台主机不再放行新任务（要 admin 令牌）
@@ -708,6 +709,11 @@ def parse_until(s: str | None, *, base: float | None = None) -> float | None:
 def cmd_pool(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="labmon pool", description="内网管理员暂停或恢复池、主机的新任务放行")
     sub = ap.add_subparsers(dest="action", required=True)
+    expand = sub.add_parser("expand", help="预览扩池，或从标准输入读取选中的预览项")
+    mode = expand.add_mutually_exclusive_group(required=True)
+    for action in ("preview", "apply", "cancel"):
+        mode.add_argument("--" + action, dest="operation", action="store_const", const=action)
+    expand.add_argument("--drain-running", action="store_true", help="停止补位，在跑任务结束后自动扩池")
     pause = sub.add_parser("pause")
     for parser in (pause, sub.add_parser("resume")):
         parser.add_argument("target", help="pool、pool:<池 id> 或主机 id")
@@ -717,6 +723,23 @@ def cmd_pool(argv: list[str]) -> int:
     pause.add_argument("--allow", default="", help="仅放行这些项目，多个用逗号分隔")
     pause.add_argument("--reason", default="", help="公开的暂停原因")
     a = ap.parse_args(argv)
+    if a.action == "expand":
+        if a.drain_running and a.operation != "apply":
+            ap.error("--drain-running 仅用于 --apply")
+        payload = None
+        if a.operation != "preview":
+            try:
+                selected = json.load(sys.stdin)
+            except ValueError:
+                ap.error("请从标准输入提供选中的预览项 JSON")
+            payload = dict(items=selected.get("items") if isinstance(selected, dict) else selected,
+                           drain_running=a.drain_running)
+        response = _call("GET" if payload is None else "POST", "/api/pools/expand/" + a.operation,
+                         payload, admin=True, timeout=120)
+        if isinstance(response, int):
+            return response
+        print(json.dumps(response, ensure_ascii=False, indent=2))
+        return 0
     body = {"target": a.target}
     if a.action == "pause":
         if a.minutes is not None and a.minutes <= 0:

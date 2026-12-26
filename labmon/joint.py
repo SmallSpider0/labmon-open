@@ -5,7 +5,7 @@ import json
 import shlex
 import subprocess
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Iterator
 
@@ -48,7 +48,8 @@ if bad or not d or d['holder'] != me or not 0 <= now - d['renew'] < d['ttl']:
     sys.exit(3)
 from worker import queue
 req = json.load(sys.stdin)
-if req["op"] in ("register", "remove") and not hasattr(queue, "_joint_remove_states"):
+if (req["op"] == "batch" and not hasattr(queue, "_joint_batch") or
+        req["op"] in ("register", "remove") and not hasattr(queue, "_joint_remove_states")):
     print(json.dumps({"refused": "upgrade"}))
 else:
     print(json.dumps(queue.joint_update(req, me, d['renew'] + d['ttl'], clock)))
@@ -64,12 +65,18 @@ else:
     if reply.get("refused"):
         raise _Rejected({
             "upgrade": "请先让管理员升级共享盘上的 worker，再重试登记或移除",
+            "model": WP.JOINT_ERRORS["model"],
+            "unknown": "未完成任务缺少每卡显存声明，请填写 vram",
+            "paused": "请先核实并解除原清单暂停",
             "cycle": "调整并行数后依赖成环或窗口死锁，未登记清单",
             "busy": "清单仍有运行、启动中或待核验任务，请先等任务结束并核对结果",
             "exists": "无法创建清单，请核对项目目录、清单和配套环境文件是否已存在",
             "path": "请核对各池共用的清单、环境和状态目录，勿与其他清单共用状态目录",
         }.get(reply["refused"], "联合登记已变化，请刷新后重试"))
-    if req["op"] in ("register", "remove"):
+    if req["op"] == "batch":
+        if not isinstance(reply.get("items"), list) or len(reply["items"]) != len(req["items"]):
+            raise CF.ConfigError("扩池回执不完整")
+    elif req["op"] in ("register", "remove"):
         if reply.get("registered") != req["reg"]["joint"]["id"]:
             raise CF.ConfigError("联合登记未确认")
     elif not (reply.get("revision") and type(reply.get("generation")) is int and reply["generation"] > 0
@@ -165,8 +172,14 @@ def _entries(disk: dict) -> Iterator[dict]:
     yield from disk.get("registering", {}).values()
 
 
-def _source(snap: dict, home: str, reg: dict, who: U.Ident | None) -> str | None:
+def _source(snap: dict, home: str, reg: dict, who: U.Ident | None, *, candidate: dict | None = None) -> str | None:
     from . import queuectl as QC
+    if candidate:
+        # 批内已按盘和规范路径查过唯一归属，远端在登记锁内再次比对原文件代次。
+        if (candidate["home"] != home or candidate["project"] != reg["project"]
+                or not WP.same_list(candidate, reg["root"], reg["jobs"])):
+            raise CF.ConfigError("原登记已变化")
+        return WP.shared_key(candidate["host"])
     for x in snap.get("regs") or []:
         if x.get("standalone") or (x.get("home") or "").rstrip("/") != home:
             continue
@@ -185,32 +198,34 @@ def _source(snap: dict, home: str, reg: dict, who: U.Ident | None) -> str | None
 
 def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_from: str | None = None,
              who: U.Ident | None = None, create: dict | None = None, convert: bool = False,
-             stop: str | None = None, par: int | None = None, submission: PO.Submission | None = None) -> dict:
+             stop: str | None = None, par: int | None = None, submission: PO.Submission | None = None,
+             batch: dict | None = None) -> dict:
     """只把待确认身份写入索引，环境内容仅在本次请求中发送。"""
     from . import queuectl as QC
     LS.need("登记联合清单")
-    with CF.HOSTS_LOCK, PJ._reg_locked():
+    # 批量调用者在同一组锁内完成资格检查、准备、提交和按盘发布。
+    with CF.HOSTS_LOCK, (nullcontext() if batch else PJ._reg_locked()):
         if who:
             U.need_project(who, project)
-        snap = ST.snapshot()
+        snap = batch["snap"] if batch else ST.snapshot()
         root, jobs = QC.check_queue_path(root, jobs)
         if submission:
             submission.verify(project, who)
             pools = [pc["id"] for pc in submission.configs]
-        elig = PO.joint_eligibility(project, pools, snap=snap, caps=worker_caps(snap), root=root, jobs=jobs, env_from=env_from)
+        elig = batch["elig"] if batch else PO.joint_eligibility(project, pools, snap=snap, caps=worker_caps(snap), root=root, jobs=jobs, env_from=env_from)
         if who and not all(PO.may_use_pool(who, pc) for pc in elig["configs"]):
             raise CF.ConfigError("联合范围含未授权或不存在的算力池")
         fences = elig["fences"]
         home = elig["home"].rstrip("/")
-        if U.conflicting_projects(snap, root, jobs, project, host=WP.DOMAIN, home=home, standalone=False):
+        if not batch and U.conflicting_projects(snap, root, jobs, project, host=WP.DOMAIN, home=home, standalone=False):
             raise CF.ConfigError("清单已登记在别的项目名下，请换一份清单")
-        index = _index()
+        index = batch["index"] if batch else _index()
         if any(h != home and any(i["reg"]["project"] == project for i in _entries(d)) for h, d in index.items()):
             raise CF.ConfigError("项目已有联合登记在另一共享盘")
         disk = index.setdefault(home, {"lists": {}})
         if disk.get("pending"):
             raise CF.ConfigError("该盘撤权尚未同步")
-        owner = _owner_key(project, bind=True)
+        owner = batch["owner"] if batch else _owner_key(project, bind=True)
         key = WP.list_key(root, jobs)
         pending = disk.setdefault("registering", {})
         action = "new" if create else "add"
@@ -218,6 +233,8 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
         item = pending.get(key)
         if item:
             reg = item["reg"]
+            if item.get("expansion") or batch:
+                raise CF.ConfigError("原登记正在确认，请等下一轮采集")
             if item.get("source") and not convert:
                 raise CF.ConfigError("原登记正在转换，请按原操作重试")
             if item.get("action") != action or item.get("par") != requested_par:
@@ -230,8 +247,12 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
             reg = dict(root=root, jobs=jobs, project=project, added_t=int(util.now()), joint=meta)
             if stop:
                 reg["stop"] = stop
-            source = _source(snap, home, reg, who) if convert else None
+            source = _source(snap, home, reg, who, candidate=batch) if convert else None
             pending[key] = item = dict(reg=reg, owner=owner, source=source, retired=[], action=action, par=requested_par)
+            if batch:
+                item.update(expansion=batch["revision"], fences=fences,
+                            recovery={k: batch["checks"][k] for k in ("sig", "state", "pause") if k in batch["checks"]})
+                return dict(op="register", reg=reg, fences=fences, source=source, **batch["checks"])
             _save(index)
         try:
             reply = _exchange(home, dict(op="register", reg=reg, fences=fences, env_from=env_from,
@@ -242,25 +263,38 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
             raise
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
             raise CF.ConfigError("登记结果待确认，请按原项目和池范围重试") from exc
-        del pending[key]
-        rid = reg["joint"]["id"]
-        item.pop("action")
-        item.pop("par")
-        disk["lists"][rid] = dict(item, fences=fences, state=reply["state"])
-        _save(index)
-        if par is not None:
-            QC.record_par(who, project, dict(host=WP.DOMAIN, root=root, jobs=jobs), reply.get("old_par"), par)
-        if item["source"]:
-            old_host = WP.shared_host_of(item["source"]) or item["source"]
-            if old_host != WP.DOMAIN:
-                QC.forget_reg(old_host, root, jobs, home=home, remember_removal=True, prune_snapshot=True)
-        QC.record_reg(snap, host=WP.DOMAIN, root=root, jobs=jobs, project=project, home=home,
-                      is_pool=True, pool_id=WP.DOMAIN, joint=reg["joint"], now=reg["added_t"], stop=stop)
+        _finish(index, home, snap, key, fences, reply, who=who)
         try:
             _publish(index, home, snap)
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
             raise CF.ConfigError("清单已登记，授权待确认，请稍后查看清单状态") from exc
         return reg
+
+
+def _finish(index: dict, home: str, snap: dict, key: str, fences: list, reply: dict, *,
+            who: U.Ident | None = None, bulk: bool = False) -> None:
+    from . import queuectl as QC
+    disk = index[home]
+    pending = disk["registering"]
+    item = pending[key]
+    reg, par = item["reg"], item["par"]
+    project, root, jobs = reg["project"], reg["root"], reg["jobs"]
+    del pending[key]
+    rid = reg["joint"]["id"]
+    item.pop("action")
+    item.pop("recovery", None)
+    item.pop("par")
+    disk["lists"][rid] = dict(item, fences=fences, state=reply["state"])
+    if not bulk:
+        _save(index)
+    if par is not None:
+        QC.record_par(who, project, dict(host=WP.DOMAIN, root=root, jobs=jobs), reply.get("old_par"), par)
+    if item["source"]:
+        old_host = WP.shared_host_of(item["source"]) or item["source"]
+        if old_host != WP.DOMAIN:
+            QC.forget_reg(old_host, root, jobs, home=home, remember_removal=True, prune_snapshot=not bulk)
+    QC.record_reg(snap, host=WP.DOMAIN, root=root, jobs=jobs, project=project, home=home,
+                  is_pool=True, pool_id=WP.DOMAIN, joint=reg["joint"], now=reg["added_t"], stop=reg.get("stop"), persist=not bulk)
 
 
 def remove_locked(project: str, root: str, jobs: str, home: str, who: U.Ident | None) -> bool:

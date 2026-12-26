@@ -181,6 +181,10 @@ def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: se
             # 新旧：先比在不在用，同档内按 epoch 数值（优先 added_t，回退解析 added）比较，避免跨时区字符串字典序错排（#843）
             act = x.get("state") == "active"
             k, rank = list_key(q["root"], q["jobs"]), (act, _reg_rank_ts(q))
+            if k in found and x.get("home") and x.get("home") == found[k][4] and bool(q.get("joint")) != bool(found[k][3].get("joint")):
+                if q.get("joint"):
+                    found[k] = (rank, x["host"], x.get("state"), q, x.get("home"))
+                continue
             if k not in found or rank > found[k][0]:
                 found[k] = (rank, x["host"], x.get("state"), q, x.get("home"))
     new = {}

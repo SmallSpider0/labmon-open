@@ -332,7 +332,7 @@ def _project_component(members, winner, meta, offline, skews):
     return projected
 
 
-def project(states, homes=None, offline=(), skews=None):
+def project(states, homes=None, offline=(), skews=None, *, superseded=()):
     """一次选择一个发布者。只投影同源未来行，各机真实运行行保留在原机。"""
     result = {}
     for _, hosts in _components(states, homes or {}):
@@ -344,7 +344,7 @@ def project(states, homes=None, offline=(), skews=None):
             continue
         online = [h for h in candidates if h not in offline]
         ranked = {h: _candidate(h, members[h], members, now, offline) for h in online or candidates}
-        winner = max(ranked, key=lambda h: ranked[h][0])
+        winner = max(ranked, key=lambda h: (h not in superseded, ranked[h][0]))
         meta = ranked[winner][1]
         result.update(_project_component(members, winner, meta, offline, skews or {}))
     return result

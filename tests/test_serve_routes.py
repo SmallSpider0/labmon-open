@@ -84,7 +84,7 @@ class ServeRoutesTableSmallTest(SmallTest):
     def test_routes_table_policies_and_order(self) -> None:
         lan_gets = {r.path.pattern for r in S.ROUTES if r.method == "GET" and r.lan}
         self.assertEqual(lan_gets, {r"/api/host/maint", r"/api/admin/diag", r"/api/admin/diag/projection", r"/api/admin/diag/host/([^/]+)",
-                          r"/api/admin/backup", r"/api/admin/deploy", r"/api/users", r"/api/pools/options"})
+                          r"/api/admin/backup", r"/api/admin/deploy", r"/api/users", r"/api/pools/options", r"/api/pools/expand/preview"})
         for p in ("/login", "/favicon.ico", "/manifest.webmanifest", "/apple-touch-icon.png", "/healthz"):
             self.assertEqual(S.route_of("GET", p).scope, S.OPEN, p)
         for p in ("/api/agent/poll", "/api/agent/bundle"):
@@ -112,6 +112,8 @@ class ServeRoutesTableSmallTest(SmallTest):
             ("/api/users/add", "admin", True, True, None, False),
             ("/api/users/public-ops", "admin", True, True, None, False),
             ("/api/users/ssh-setup", "admin", True, True, None, False),
+            ("/api/pools/expand/apply", "admin", True, True, None, False),
+            ("/api/pools/expand/cancel", "admin", True, True, None, False),
             ("/api/pools/save", "admin", True, True, None, False),
             ("/api/pools/weight", "admin", True, True, None, False),
             ("/api/pools/remove", "admin", True, True, None, False),
