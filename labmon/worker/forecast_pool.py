@@ -1,5 +1,6 @@
 """推演：共享积压、同伴私有行编解码、联合调度与分量选主。"""
 import bisect
+import heapq
 import re
 from . import common as _C
 from . import crash as _CR
@@ -358,6 +359,78 @@ class _BacklogRunner:
                     self.resume.append((s, times))
                     self.ev.extend(times.values())
 
+        self.failed, self.ready = {}, {}
+        self.indexed = self._indexable()
+        if self.indexed:
+            self.windows, self.wake, self.fair = {}, {now: self.st}, {}
+            for n, s in enumerate(self.st):
+                s["order"] = n
+
+    def _indexable(self):
+        """独占单卡串行窗口。只有任一空卡都能放下任一行，才可跳过满池的整段搜索。
+
+        满池的独占卡都已被占用，无法再留实体卡。屏障仅在本轮有效，空卡释放后直接试放。
+        视界可能截断时也保留原搜索，以记录最后一次试放的具体原因。
+        """
+        if not self.exact or not self.H or self.resume or self.has_repairs or self.live_ram or self.dset:
+            return False
+        hosts = sorted(self.H)
+        total = longest = ram = cpu = mem = 0
+        for s in self.st:
+            L = s["L"]
+            if (s["hosts"] != hosts or s["run"] or not L["project"] or s.get("chunks") or L.get("cap_new")
+                    or L.get("_priv") or L.get("allowed") is not None
+                    or (L.get("par") or 1) != 1 or any(s["dk"])):
+                return False
+            length = 0
+            _check_budget()
+            for r in L["jobs"]:
+                if (r["hold"] or _C.is_hold(r["name"]) or r["ngpu"] != 1 or r["excl"] != "gpu"
+                        or _P.effective_excl(1, r["excl"], r.get("share_gpu")) != "gpu" or r.get("gang") or r.get("miss")
+                        or r.get("joint_error") or r.get("durk") or not _fin(r["dur"]) or r["dur"] < 1e-6):
+                    return False
+                length += r["dur"] * 60
+                cpu, ram = max(cpu, r["cpus"]), max(ram, r["ram"])
+                mem = max(mem, _S.need_mb(max(r["vram"], r.get("vram_floor") or 0)))
+            total += length
+            longest = max(longest, length)
+        capacity = 0
+        for v in self.H.values():
+            S = v.S
+            n = len(S["cards"])
+            if (not n or len({c["uuid"] for c in S["cards"]}) != n or v.own or v.ext_n or v.unk_n
+                    or v.ext_reg or v.card_cap or S["tags"] or S["cut"] or S["gpu_blocked"]
+                    or S["owner"] or S["ext"] or S["unacct"] or S["unacct_info"] or S["ext_busy"] or S["ext_theirs"]
+                    or (S["cpu_room"] is not None and n * cpu > S["cpu_room"])
+                    or (S["room"] is not None and n * ram + S["margin"] > S["room"])
+                    or any(min(c["free"], _S._card_avail_cap(c)) < mem for c in S["cards"])):
+                return False
+            capacity += n
+        # 满载时间不超过总卡秒 / 卡数，非满载时最后完成的那份清单必在跑。
+        return total / capacity + longest + 1 < self.horizon
+
+    def _index_heads(self, cands):
+        """同项目、同等待归属只取最早行，平手按原清单序。"""
+        for c in cands:
+            s, p = c["s"], c["project"]
+            L = s["L"]
+            wait = L.get("wait_pools", {}).get(c["name"]) if L.get("joint") else False
+            key = p, wait
+            c["bucket"] = key
+            c["fair"] = self.fair.setdefault(p, 0)
+            heapq.heappush(self.windows.setdefault(key, []), (c["since"], s["order"], c))
+
+    def _heads(self, t, push):
+        self._index_heads(self._collect_cands(t, push, self.wake.pop(t, ())))
+        return [c for _, c in sorted(heap[0][1:] for heap in self.windows.values() if heap)]
+
+    def _pop_head(self, best, end):
+        heapq.heappop(self.windows[best["bucket"]])
+        s = best["s"]
+        s["r_fair"] += self.fair[best["project"]] - best["fair"]
+        if s["left"]:
+            self.wake.setdefault(end, []).append(s)
+
     @staticmethod
     def _pgate(L, cur_t):
         if not L.get("_priv"):
@@ -593,12 +666,23 @@ class _BacklogRunner:
             hosts = _S.eligible_hosts(scope, need, lambda h: len(H[h].S["cards"]), repair=repair)
             if not hosts:
                 hosts = scope[:1]  # 全部卡数不足时仍让 place 给出 nofit 原因。
-            if not repair:
+            if not repair and not self.indexed:
                 self.host_order[host_key] = hosts
+        # 只合并原本就会逐机命中 memo 的失败。留卡、让核、并发门槛和依赖跳过仍逐行试放。
+        al_k = None if x.get("allowed") is None else tuple(x["allowed"])
+        cache_key = None
+        if (self.exact and not self.has_repairs and not dyn_cands and (x.get("par") or 1) == 1 and not x.get("cap_new")
+                and not x.get("gpar") and x.get("wpar_lim") is None
+                and not x.get("durk") and not x.get("hold") and not pref):
+            cache_key = (host_key, k, al_k)
+            cached = self.failed.get(cache_key)
+            if cached is not None:
+                if res_hosts is not None:
+                    res_hosts.update(cached)
+                return None
         try_cut, try_caps = set(), {}
         has_md = bool(x.get("durk") and getattr(x["durk"], "_has_model", False))
         ug_k = x.get("lane") if (x.get("par") or 1) > 1 or x.get("cap_new") else None
-        al_k = None if x.get("allowed") is None else tuple(x["allowed"])
         nrun_l = sum(1 for rx in s["run"] if rx[2] is None or rx[2] > t) if (x.get("gpar") or x.get("wpar_lim") is not None) else 0
         if x.get("gpar") and ng_need > 0 and nrun_l >= x["gpar"]:
             s["why"] = "并行清单的门槛此刻不给加要卡的行（卡吃满）"
@@ -680,18 +764,35 @@ class _BacklogRunner:
         got = _S.select_placement(hosts, probe)
         if got is not None:
             return got
+        if cache_key is not None and all(not H[h].waiters and not H[h].reserved and not H[h].cap_self_lanes for h in hosts):
+            hits = {}
+            for h in hosts:
+                v = H[h]
+                fail = v.memo.get((k, (), None, al_k))
+                if not fail or fail[0] != v.ver or t >= fail[1]:
+                    break
+                if fail[2]:
+                    hits[h] = None
+            else:
+                self.failed[cache_key] = hits
         if reasons is not None:
             s["r_cut"].update(try_cut)
             for sub, cnt in try_caps.items():
                 s["r_caps"][sub] = s["r_caps"].get(sub, 0) + cnt
         return None
 
-    def _pick_barrier(self, x, t, sk_i, res_hosts, bk, barriers, best):
-        """单点预约屏障选举（复用 pool_hold_pick + RESERVE_REUSE，每机至多承接最高优屏障，#921）。"""
+    def _reservation_times(self, x, t, sk_i, res_hosts):
         has_md = bool(x.get("durk") and getattr(x["durk"], "_has_model", False))
         dk_id = id(x["durk"]) if x.get("durk") else None
         ug_k = x.get("lane") if (x.get("par") or 1) > 1 or x.get("cap_new") else None
         al_k = None if x.get("allowed") is None else tuple(x["allowed"])
+        # 同一轮同范围的同规格请求共用候选等待表，仍各自按上轮预约选举。
+        key = None
+        if RESERVE_REUSE and self.exact and not ug_k and not dk_id and all(
+                not self.H[h].waiters and not self.H[h].cap_self_lanes for h in res_hosts):
+            key = (tuple(res_hosts), sk_i, al_k, x.get("dur"), x.get("cut"))
+            if key in self.ready:
+                return self.ready[key]
         cands_h = {}
         for h in res_hosts:
             V = self.H[h]
@@ -720,12 +821,21 @@ class _BacklogRunner:
         # 已确认资源受阻，但视界内推不出腾空时刻。照 admit 的未知 shadow 收紧回填，仍只留一台。
         if not cands_h:
             cands_h = dict.fromkeys(res_hosts, (1, 0))
+        if key:
+            self.ready[key] = cands_h
+        return cands_h
+
+    def _pick_barrier(self, x, t, sk_i, res_hosts, bk, barriers, best):
+        """每台主机至多承接最高优先级屏障。"""
+        cands_h = self._reservation_times(x, t, sk_i, res_hosts)
         h, wait = _S.pool_reservation(cands_h, self.prev_hold.get(bk) or ())
         if h is None:
             return
         self.prev_hold[bk] = [h]
         if res_hosts[h]:
             self.H[h].reserved[x["key"]] = res_hosts[h]
+            self.failed.clear()
+            self.ready.clear()
         if _S.reserve_barrier(best, t, self.by_host[h].pol, h in res_hosts, barriers.get(h)):
             barriers[h] = (None if wait is None else t + wait, x["project"], x["lane"], x.get("excl"), x.get("ngpu") or 0)
 
@@ -777,9 +887,9 @@ class _BacklogRunner:
             return True
         return any(_ps_needs_clock(V.jobs, cur_t, V.own) or _ps_needs_clock(V.own, cur_t, V.jobs) for V in self.H.values())
 
-    def _collect_cands(self, t, push):
+    def _collect_cands(self, t, push, lanes=None):
         cands = []
-        for s in self.st:
+        for s in self.st if lanes is None else lanes:
             L = s["L"]
             par_l = L.get("par") or 1
             if s.get("chunks"):
@@ -835,7 +945,7 @@ class _BacklogRunner:
         for book in self.books.values():
             book.advance(self.prev_t, t, book.prev_contended)
         if t > pt_ev:
-            for s in self.st:
+            for s in self.wake.get(t, ()) if self.indexed else self.st:
                 s["run"] = [x for x in s["run"] if x[2] is None or x[2] >= t]
         return pt_ev
 
@@ -1032,6 +1142,8 @@ class _BacklogRunner:
         books = sorted(groups, key=lambda b: b.pol.get("pool") or "")
         turn = self.launched_n % len(books)
         for book in books[turn:] + books[:turn]:
+            if self.prune and not self.open_hosts[book]:
+                continue
             avail = groups[book] if not tried else [c for c in groups[book] if (book, c["lkey"], c["i"]) not in tried]
             if not avail:
                 continue
@@ -1051,10 +1163,19 @@ class _BacklogRunner:
     def _tick_dispatch(self, t, cands, groups, shares, push):
         reasons = self.reasons
         tried, cpu_yielded, barriers, bar_fair, placed_owners = set(), set(), {}, set(), {}
+        self.failed.clear()
+        self.ready.clear()
         reserved = set()
         free = sum(len(v.S["cards"]) for v in self.H.values())
         for v in self.H.values():
             v.reserved.clear()
+        if self.prune:
+            # 每次释放后按当前实际占用重建。轮内只有放行会改变容量。
+            self.open_hosts = {b: [] for b in groups}
+            for h in sorted(self.H):
+                v = self.H[h]
+                if len(v.jobs) < len(v.S["cards"]):
+                    self.open_hosts[self.by_host[h]].append(h)
         ranked = self._orders(t, groups, shares, tried)
         while True:
             _check_budget()
@@ -1066,7 +1187,9 @@ class _BacklogRunner:
             pol, avail = book.pol, groups[book]
             cur_contended = shares[book][2]
             scope = None
-            if len(self.books) > 1:
+            if self.prune:
+                scope = [h for b in group for h in self.open_hosts[b]]
+            elif len(self.books) > 1:
                 scope = [h for b in group for h in best["s"]["scopes"][b]]
             s, i, r, d, dk = best["s"], best["i"], best["r"], best["d"], best["dk"]
             L = s["L"]
@@ -1119,11 +1242,26 @@ class _BacklogRunner:
                         del barriers[h[0]]
                         tried.clear()
             t1 = self._commit_launch(t, push, best, x, got, u, cu, cur_contended)
+            self.failed.clear()
+            self.ready.clear()
             if t1 is not None and t1 <= t:
                 tried.clear()
                 barriers.clear()
                 reserved.clear()
-            if self.exact and (t1 is None or t1 > t):
+            if self.prune:
+                self._pop_head(best, t1)
+                if len(got[1].jobs) == len(got[1].S["cards"]):
+                    self.open_hosts[book].remove(got[0])
+                cands = self._heads(t, push)
+                groups = self._partition(cands)
+                if not any(self.open_hosts.values()):
+                    # 此轮开始时已有占用，原搜索会试遍所有剩余行，再按执行池归因。
+                    if placed_owners:
+                        for p in self.fair:
+                            if any(owners - {_S.reason_owner(b.pol, p)} for b, owners in placed_owners.items()):
+                                self.fair[p] += 1
+                    break
+            elif self.exact and (t1 is None or t1 > t):
                 # 非瞬时任务正好占回一个窗口位置，其余候选保持原序。
                 cands.remove(best)
                 for b in s["scopes"]:
@@ -1164,11 +1302,17 @@ class _BacklogRunner:
             for v in self.H.values():
                 v.repairs = _CR.active(v.repairs, t)
             self.has_repairs = any(v.repairs for v in self.H.values())
-        for s in self.st:
+        for s in self.st if not self.init_done or self.resume else ():
             scopes = s["scopes"] = {}
             for h in s["hosts"]:
                 scopes.setdefault(self.by_host[h], []).append(h)
-        cands = self._collect_cands(t, push)
+        # 从全空到满载，原算法只给实际试过的行记公平等待。保留这轮的逐行搜索，随后重建窗口。
+        self.prune = self.indexed and (self.reasons is None or any(v.jobs for v in self.H.values()))
+        if self.indexed and not self.prune:
+            for heap in self.windows.values():
+                for _, _, c in heap:
+                    c["s"]["r_fair"] += self.fair[c["project"]] - c["fair"]
+        cands = self._heads(t, push) if self.prune else self._collect_cands(t, push)
         groups = self._partition(cands)
         self.deferred = False
         shares = {b: b._compute_share(t, rows) for b, rows in groups.items()}
@@ -1179,6 +1323,15 @@ class _BacklogRunner:
         for b, rows in groups.items():
             if b.cuse0 is not None:
                 b.prev_contended = b._is_contended_at(t, rows)
+        if self.indexed:
+            if not self.prune:
+                self.windows.clear()
+                self.wake.clear()
+                self._index_heads(cands)
+                for s in self.st:
+                    if s["left"] and s["run"] and s["run"][-1][2] > t:
+                        self.wake.setdefault(s["run"][-1][2], []).append(s)
+            return bool(cands or self.wake)
         if not self._keep_going(t):
             return False
         if self.exact or self.deferred or not dispatched:

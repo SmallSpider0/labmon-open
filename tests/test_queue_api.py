@@ -1996,6 +1996,12 @@ class QueueCliTest(SmallTest):
 
     def test_joint_cli(self):
         with mock.patch.object(CLI, "_call", return_value={"ok": True, "out": ""}) as call:
+            for host in ("pool", "pool:pool", "pool:A"):
+                self.assertEqual(CLI.cmd_queue(["new", host, "batch.txt", "--project", "demo"]), 0)
+                body = call.call_args.args[2]
+                self.assertEqual(body["host"], host)
+                self.assertNotIn("pools", body)
+                self.assertNotIn("auto_expand", body)
             for pools in ("auto", "A,B"):
                 self.assertEqual(CLI.cmd_queue(["new", "domain", "batch.txt", "--project", "demo", "--pools", pools, "--par", "2"]), 0)
                 self.assertEqual(call.call_args.args[2]["pools"], pools)
@@ -2006,6 +2012,13 @@ class QueueCliTest(SmallTest):
         with mock.patch.object(CLI.dist, "version", return_value="test"):
             parser = CLI._main_parser()
         with mock.patch.object(CLI.client, "run", return_value=0) as run:
+            for host in ("pool", "pool:pool", "pool:A"):
+                args = parser.parse_args(["worker", "add", host, "/shared/demo", "batch.txt", "--project", "demo"])
+                self.assertEqual(CLI._cmd_worker(parser, args), 0)
+                body = run.call_args.args[2]
+                self.assertEqual(body["host"], host)
+                self.assertNotIn("pools", body)
+                self.assertNotIn("auto_expand", body)
             for cmd, flags, field, value in (("add", ["--pools", "A,B"], "pools", "A,B"), ("fit", ["--list"], "list", True)):
                 args = parser.parse_args(["worker", cmd, "domain", "/shared/demo", "batch.txt", "--project", "demo", *flags])
                 self.assertEqual(CLI._cmd_worker(parser, args), 0)

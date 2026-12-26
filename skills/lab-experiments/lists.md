@@ -28,18 +28,18 @@ labmon worker rm <pool[:<id>]|host> <dir> <list>                           # Rem
 
 ### 同盘多池
 
-先用 `labmon host list --project P` 核对项目可用池，`labmon queue ls --project P` 找同类清单。已有联合清单只用 `domain` 和原清单名。没有自用机也能用。以下示例用同一份清单。
+先用 `labmon host list --project P` 核对项目可用池，`labmon queue ls --project P` 找同类清单。已有联合清单只用 `domain` 和原清单名。没有自用机也能用。以下示例假设 `pool` 自动联合了同盘多池。若只选到单池，把后续命令的 `domain` 换成回执中的 `pool:<id>`。
 
 ```bash
-labmon queue new domain batch.txt --project P --pools auto --par 2
+labmon queue new pool batch.txt --project P --par 2
 labmon queue add domain batch.txt --project P --line "train1 | python train.py # gpus=2 vram=24"
 labmon queue ls domain --project P --jobs batch.txt
 labmon worker fit domain <dir> batch.txt --list --project P
 labmon queue par domain batch.txt 3 --project P
 ```
 
-- `auto` 一次选定项目可用的共有池。跨盘时改用 `--pools A,B`，至少选两个同盘池。确保代码、数据、环境及状态目录在各池均可用，本机缓存用 `needs=` 准备。`gpus` 是单机卡数，`vram` 是每卡需求。`fit` 按待跑行列各池规格，不保证立即开跑。
-- 登记已有文件或把空闲的普通清单转成联合清单用 `labmon worker add domain <dir> batch.txt --project P --pools A,B`。有认领或待核验结果时先完成收尾。`worker rm domain <dir> batch.txt --project P` 仅撤登记。
+- `pool` 一次选定同盘有权池。跨盘时用 `pool:<id>` 锁定单池，或用 `domain --pools A,B` 选至少两个同盘池。确保代码、数据、环境及状态目录在各池均可用，本机缓存用 `needs=` 准备。`gpus` 是单机卡数，`vram` 是每卡需求。`fit` 按待跑行列各池规格，不保证立即开跑。
+- 登记已有文件用 `labmon worker add pool <dir> batch.txt --project P`。重试沿用原入口。把空闲的普通清单转成联合清单用 `labmon worker add domain <dir> batch.txt --project P --pools A,B`。有认领或待核验结果时先完成收尾。`worker rm domain <dir> batch.txt --project P` 仅撤登记。
 - `add/par/rm/retry/kill/log` 沿用登记，不再传 `--pools`。用原项目的一条 `labmon wait` 接收提醒，不复制任务、不分池轮询。见[联合清单诊断](alerts.md#联合清单)。
 
 - **Make all queue changes via `labmon queue *`**: validates syntax, duplicates, cycles, and window deadlocks, enforces directory scope, wakes sleeping workers, and writes atomically under lock. Never edit `.txt`/`.env` or delete `.failed` manually. After `project restore` or `worker rm`, `queue new --env-from <src>:<old.txt>` reuses the on-disk `.env` inside the same project scope and isolates `QUEUE_STATE`/`QUEUE_LOGS` (404 if absent).

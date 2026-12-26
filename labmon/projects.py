@@ -445,11 +445,10 @@ def compute_view(pid: str, *, who: Actor | None = None, hosts: list[dict] | None
             pool_map = {}
     hosts = active_hosts() if hosts is None else hosts
     sc = compute_scope(pid, who=who, hosts=hosts, pool_map=pool_map)
-    groups: dict[tuple, list[str]] = {}
-    if len(sc["pools"]) >= 2:
-        candidates = {i: pool_map[i] for i in sc["pools"] if pool_map[i].get("worker_home")}
-        for pool_id, pc in PO.joint_ready(sc, candidates, hosts, pool_map, worker_caps(snapshot())).items():
-            groups.setdefault(PO._dom_key(pc["worker_home"]), []).append(pool_id)
+    owner_scope = compute_scope(pid, hosts=hosts, pool_map=pool_map) if who else sc
+    groups = PO.submission_groups(owner_scope, pool_map, who)
+    candidates = {i: pool_map[i] for g in groups if len(g) >= 2 for i in g}
+    ready = PO.joint_ready(owner_scope, candidates, hosts, pool_map, worker_caps(snapshot())) if candidates else {}
     cfg = sc["configured"]
     if cfg is not None and who is not None:
         keep_static = set(sc["static_hosts"])
@@ -472,7 +471,7 @@ def compute_view(pid: str, *, who: Actor | None = None, hosts: list[dict] | None
         "configured": cfg,
         "static_hosts": sc["static_hosts"],
         "pools": sc["pools"],
-        "joint_groups": [sorted(ids) for ids in groups.values() if len(ids) >= 2],
+        **PO.submission_options(groups, ready),
         "colab_pools": sc["colab_pools"],
         "pool_hosts": sc["pool_hosts"],
         "borrowed_hosts": sc["borrowed_hosts"],
