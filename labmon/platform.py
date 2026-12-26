@@ -604,8 +604,8 @@ class JobInventory:
         ]
 
 
-def _jobs_supported_kwargs(fn: Any) -> set[str] | None:
-    """返回 cli.jobs 支持的关键字集合；含 **kwargs 或无法解析签名时返回 None。"""
+def supported_kwargs(fn: Any) -> set[str] | None:
+    """返回调用对象支持的关键字集合；含 **kwargs 或无法解析签名时返回 None。"""
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
@@ -619,7 +619,7 @@ def _call_jobs_meta(cli: Any, task_name: str = "", *, pool_name: str = "",
                     page_num: int = 1, page_size: int = JOB_PAGE_SIZE) -> tuple[list[dict], bool]:
     """兼容真实 Client.jobs 与旧签名 stub 客户端；返回 (页列表, 是否实际向服务端传了 pool_name)。"""
     fn = cli.jobs
-    supported = _jobs_supported_kwargs(fn)
+    supported = supported_kwargs(fn)
     kw: dict[str, Any] = {}
     if pool_name and (supported is None or "pool_name" in supported):
         kw["pool_name"] = pool_name
@@ -942,9 +942,9 @@ class Client:
         """各资源池（每行 poolId、poolName、host、specificationId、specificationName、quantityAvailable）。"""
         return self.call("GET", "/submitWork/getResourcePool/1") or []
 
-    def specs(self, pool_id: str | int) -> list[dict]:
+    def specs(self, pool_id: str | int, *, timeout: float | None = None) -> list[dict]:
         """池里的规格：specificationId、specificationName、quantityAvailable、specificationAmount、isSchedule、queueNum。"""
-        return self.call("GET", f"/submitWork/getResourceSpecification/{urllib.parse.quote(str(pool_id))}") or []
+        return self.call("GET", f"/submitWork/getResourceSpecification/{urllib.parse.quote(str(pool_id))}", timeout=timeout) or []
 
     def volumes(self) -> list[dict]:
         """账号能挂的存储卷：fullPath、volumeName。"""

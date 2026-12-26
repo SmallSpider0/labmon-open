@@ -873,7 +873,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if (d.hcm === "tl" || d.hcm === "task-list") return homeCustomAct(d.hcm, {on: t.checked});
   if ("avfile" in d) { const f = t.files?.[0]; t.value = ""; if (f) avatarPickFile(f); return; }
   if ("coauthFile" in d) { const f = t.files?.[0]; t.value = ""; if (f) colabDriveOauthPickFile(f); return; }
-  if (d.msel || d.mack || "mfb" in d) return mergeInput(t, d);
+  if (d.msel || d.mack || "mfb" in d || "mfg" in d) return mergeInput(t, d);
   const sel = d.rsel, ack = d.rack;
   if (typeof RPICK === "undefined" || !RPICK || (!sel && !ack) || RPICK.busy) return;      // 提交中不改（同 renewDrawer 的 lock）
   const set = sel ? RPICK.sel : RPICK.ack, id = sel || ack;

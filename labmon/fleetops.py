@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     _Args = TypeVarTuple("_Args")
     _Probe = Callable[[str], tuple[str | None, str]]
     _TCP = Callable[[str, int], bool]
+    _CapacityProbe = Callable[[float, float], Literal["abort", "retry"] | None]
     _RunSSH = Callable[[dict, str], tuple[int, str]]
     _HostEdits = dict[str, Callable[..., object]]
     _Counts = tuple[int, dict[str, int]]
@@ -157,8 +158,11 @@ OP_GRACE_S = 240                 # 平台操作刚收尾或中途已发停/提�
 FAST_STOP_POLL_S = 1.0           # 续租/换人/换节点停旧确认的高频单作业轮询间隔（秒，仅用于 stop_job，#1507）
 FAST_CAPACITY_RETRY_S = 4.0      # 停旧后 0 休眠直发遇平台池计数异步释放延迟导致明确容量拒绝的乐观重试短窗（秒，#1507）
 FAST_CAPACITY_RETRY_INTERVAL_S = 0.4  # 上述短窗内的乐观重试间隔（秒，#1507）
-MERGE_STOP_POLL_S = 0.5          # 合并多卡并发双停的高频单作业终态侦测间隔（秒，#1508）
-MERGE_CAPACITY_RETRY_INTERVAL_S = 0.3  # 合并多卡 0 休眠直发短窗乐观重试间隔（秒，#1508）
+MERGE_STOP_POLL_S = 0.2          # 并发确认旧作业终态的间隔（秒）
+MERGE_CAPACITY_RETRY_INTERVAL_S = 0.15
+MERGE_TARGET_CAPACITY_RETRY_S = 1.5  # 开启单卡保底时给多卡提交的重试窗口
+MERGE_SPEC_PROBE_TIMEOUT_S = 0.4  # 单次余量探测最多占用的秒数
+MERGE_SPEC_PROBE_DELAY_S = 0.3   # 等待同节点各卡异步释放，也是两次探测的最短间隔
 _OP_GRACE_KINDS = frozenset({"renew", "recover", "swap", "move", "open", "grab", "merge"})
 _WAKE_HOOK: Callable[[], None] | None = None
 
@@ -1192,6 +1196,7 @@ def _check_start(kind: str, cfg: dict, ids: list[str], kw: dict, *, account: str
         info = _merge_validate_local(cfg, ids, person=cast(str | None, kw.get("person")), account=account)
         kw["person"] = info["holder"]
         kw["fallback_single"] = bool(kw.get("fallback_single", True))
+        kw["fallback_grab"] = bool(kw.get("fallback_grab", True))
         return info
     if kind == "open" and ids:
         raise P.PlatformError(FB.OPEN_POOL_ONLY)
@@ -1315,7 +1320,7 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
         st.update(kind=kind, t0=round(now), active=True, error=None, pid=os.getpid(), ids=ids, what=what,
                   person=who, pool=op_pool, spec=op_spec, spec_name=spec_label, gpus=op_gpus,
                   auto_mode=kw.get("auto_mode"), task_id=kw.get("task_id"),
-                  **({"fallback_single": bool(kw.get("fallback_single", True))} if kind == "merge" else {}),
+                  **({k: kw[k] for k in ("fallback_single", "fallback_grab")} if kind == "merge" else {}),
                   servers={i: {} for i in cast(list[str], ids)}, steps=[{"name": n, "state": "wait", "note": None} for n in steps])
         return reserved, st, prev_op
 
@@ -1380,11 +1385,11 @@ class _Run:
         self.i += 1
         self.mark("run")
 
-    def fail(self, x: Exception, server: str | None = None) -> None:
+    def fail(self, x: Exception | str, server: str | None = None, **flags: object) -> None:
         """停在这一步；server 是这几台此刻状态的说明（写给人看，也进记录）。"""
         if isinstance(x, P.AuthError) and self.cli is not None:
             logout(f"平台登录失效，已退出：{x}", mark_expired=True, lost_why=str(x), expect_cli=self.cli)
-        self.mark("err", str(x))
+        self.mark("err", str(x), **flags)
         now_f = round(board_now(), 3)
         st = F.edit_state("op.json", lambda st: st.update(active=False, error=str(x), server=server, ended=now_f, updated=now_f) or st)
         steps = st.get("steps") or []
@@ -2749,9 +2754,12 @@ def _until(fn: Callable[[], _T | Literal[False] | None], what: str, wait_s: floa
         time.sleep(poll)
 
 
-def _srv(sid: str, **flags: object) -> None:
+def _srv(sid: str, *, stopped_ids: Iterable[str] = (), **flags: object) -> None:
     def upd(st: dict[str, Any]) -> None:
-        st.setdefault("servers", {}).setdefault(sid, {}).update(flags)
+        servers = st.setdefault("servers", {})
+        for old_id in stopped_ids:
+            servers.setdefault(old_id, {})["stopped"] = True
+        servers.setdefault(sid, {}).update(flags)
         st["updated"] = round(board_now(), 3)
     F.edit_state("op.json", upd)
 
@@ -3244,9 +3252,12 @@ def _send_submit_request(
     r: _Run, cli: P.Client, key: str, c: dict, name: str, *,
     on_before_submit: Callable[[], None] | None = None,
     on_refused: Callable[[], None] | None = None,
+    stopped_ids: Iterable[str] = (),
+    capacity_probe: _CapacityProbe | None = None,
     retry_capacity_s: float = 0.0,
     retry_interval_s: float = FAST_CAPACITY_RETRY_INTERVAL_S,
     now_fn: Callable[[], float] = board_now,
+    monotonic: Callable[[], float] = time.monotonic, sleep: Callable[[float], object] = time.sleep,
 ) -> tuple[Any, float]:
     """复核主备租约、落盘提交护栏并发送 cli.submit(c)（#1507）。
     - 仅在启用极速衔接（retry_capacity_s > 0）且遇明确容量拒绝（P.Refused + _is_capacity_refusal）时，
@@ -3258,7 +3269,8 @@ def _send_submit_request(
     submit_t = now_fn()
     if on_before_submit is not None:
         on_before_submit()
-    _srv(key, submit_sent=True)
+    # 合并只写一次。所有旧机的终态和新作业的防重提标记一起持久化。
+    _srv(key, stopped_ids=stopped_ids, submit_sent=True)
 
     def _revert_guard() -> None:
         _srv(key, submit_sent=False)
@@ -3269,8 +3281,9 @@ def _send_submit_request(
     interval = max(0.0, float(retry_interval_s))
     step_for_cap = interval if interval > 0 else FAST_CAPACITY_RETRY_INTERVAL_S
     max_retries = max(1, int(math.ceil(retry_win / step_for_cap))) if retry_win > 0 else 0
-    deadline = time.monotonic() + retry_win if retry_win > 0 else 0.0
+    deadline = monotonic() + retry_win if retry_win > 0 else 0.0
     retries = 0
+    first_refusal = 0.0
 
     while True:
         # 回调可能跨过多次平台查询和落盘。每次发单前都要重新确认主租约。
@@ -3284,8 +3297,15 @@ def _send_submit_request(
             if retries >= max_retries or not _is_capacity_refusal(str(exc)):
                 _revert_guard()
                 raise
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            now = monotonic()
+            if retries == 0:
+                first_refusal = now
+            action = None
+            remaining = deadline - now
+            if capacity_probe is not None and remaining > 0:
+                action = capacity_probe(now - first_refusal, remaining)
+                remaining = deadline - monotonic()  # 查余量也计入重试窗口
+            if action == "abort" or remaining <= 0:
                 _revert_guard()
                 raise
             retries += 1
@@ -3293,8 +3313,11 @@ def _send_submit_request(
                 note = f"停机刚完成，平台资源池计数尚未释放同步，短窗快速重试提交（{exc}）"
                 r.mark("run", note)
                 log(f"极速提交 {key}（{name}）：{note}")
-            if interval > 0:
-                time.sleep(min(interval, remaining))
+            if interval > 0 and action != "retry":
+                sleep(min(interval, remaining))
+            if capacity_probe is not None and monotonic() >= deadline:
+                _revert_guard()
+                raise
             submit_t = now_fn()
 
 
@@ -3305,6 +3328,8 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
                unique_name: bool = False,
                retry_capacity_s: float = 0.0,
                retry_interval_s: float = FAST_CAPACITY_RETRY_INTERVAL_S,
+               stopped_ids: Iterable[str] = (),
+               capacity_probe: _CapacityProbe | None = None,
                on_before_submit: Callable[[], None] | None = None,
                on_submitted: Callable[[str | None, float], None] | None = None,
                on_refused: Callable[[], None] | None = None) -> dict:
@@ -3328,6 +3353,7 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
     submit_resp, submit_t = _send_submit_request(
         r, cli, key, c, name,
         on_before_submit=on_before_submit, on_refused=on_refused,
+        stopped_ids=stopped_ids, capacity_probe=capacity_probe,
         retry_capacity_s=retry_capacity_s, retry_interval_s=retry_interval_s,
     )
     ret_id = P.submitted_job_id(submit_resp)
@@ -5451,7 +5477,7 @@ def _merge_validate_local(cfg: dict, ids: Sequence[str], *, person: str | None =
 
 
 def merge_preview(cfg: dict, ids: Sequence[str], *, person: str | None = None,
-                  fallback_single: bool = True, ack: Iterable[str] = (),
+                  fallback_single: bool = True, fallback_grab: bool = True, ack: Iterable[str] = (),
                   account: str | None = None, tcp: _TCP = FB.tcp_open) -> dict[str, Any]:
     """同物理节点多卡合并本地只读预览（不连平台，供 POST /fleet/merge/preview 使用，#1508）。"""
     v = _merge_validate_local(cfg, ids, person=person, account=account)
@@ -5513,7 +5539,9 @@ def merge_preview(cfg: dict, ids: Sequence[str], *, person: str | None = None,
         "合并将并发停止全部所选旧机并清空各自本地盘；停旧后 0 休眠直发多卡，但在极短释放窗口内仍存在被同池其他作业抢占的风险。",
     ]
     if fallback_single:
-        warnings.append("已启用单卡保底：若多卡因瞬间竞争被平台明确拒绝，将 0 休眠自动抢回 1 张单卡。")
+        warnings.append("多卡提交因余量不足被拒时，会短暂重试。若只剩部分卡或重试仍被拒，立即尝试补开 1 卡。")
+    if fallback_grab:
+        warnings.append(f"若旧机全部停下且最终提交因余量不足被拒，将在原池原规格自动创建高优先级抢卡任务，目标 {1 if fallback_single else total_gpus} 卡。提交结果不明时不会建单。")
     other_holders = sorted({str(s["holder"]) for s in selected if str(s["holder"]).casefold() != holder.casefold()})
     if other_holders:
         warnings.append(f"包含他人持有的服务器（{'、'.join(other_holders)}），确认已沟通后再合并。")
@@ -5530,6 +5558,7 @@ def merge_preview(cfg: dict, ids: Sequence[str], *, person: str | None = None,
         "spec_max_gpus": v["spec_max_gpus"], "gpus": total_gpus, "holder": holder, "person": holder,
         "job": job_n, "to_me": to_me, "mine": to_me, "port": port, "port_why": port_why, "nodes": nodes,
         "image": img, "image_src": img_src, "run_cmd": cmd, "fallback_single": bool(fallback_single),
+        "fallback_grab": bool(fallback_grab),
         "sources": sources, "need_ack_ids": need_ack_ids, "unacked_ids": unacked_ids,
         "need_ack": bool(need_ack_ids), "items": items, "warnings": warnings,
         "can_merge": can_merge, "block_reason": block_reason, "after": after,
@@ -5640,7 +5669,7 @@ def _merge_prepare_plan(
     sp_note = sp_chk["note"] if sp_chk and sp_chk.get("ok") is True else None
     sp_label = sp_note.split("，", 1)[0] if sp_note and "，" in sp_note else FB.spec_name(FB.pool_specs(pool), target_spec)
     return {
-        "job": job, "pool": pool, "port": port, "c": merge_c, "single_c": single_c,
+        "job": job, "pool": pool, "pool_id": expected_pool_id, "port": port, "c": merge_c, "single_c": single_c,
         "nodes": nodes, "spec": target_spec, "spec_name": sp_label, "gpus": total_gpus,
         "old_jids": old_jids,
         "note": f"合并为 {name} {total_gpus} 卡" + (f"（作业名 {job}）" if job != name else "")
@@ -5755,38 +5784,62 @@ def _merge_stop_concurrent(
         try:
             _until(_poll_all_stopped, "全部停下", wait_s, fast)
         except P.PlatformError as exc:
-            if stopped_out:
-                F.edit_state("op.json", lambda st: [st.setdefault("servers", {}).setdefault(sid, {}).update(stopped=True) for sid in stopped_out])
             if last_transient and "还没全部停下" in str(exc):
                 raise P.PlatformError(f"{exc}（期间停机确认查询遇瞬态异常：{last_transient[0]}）") from None
             raise
 
-    F.edit_state("op.json", lambda st: [st.setdefault("servers", {}).setdefault(sid, {}).update(stopped=True) for sid in stopped_out])
     return stopped_out
+
+
+def _merge_capacity_probe(cli: P.Client, plan: dict, fallback_single: bool) -> _CapacityProbe | None:
+    """仅在明确容量拒绝后探测原规格。余量为零时可能还没释放，继续按原间隔重试。"""
+    pool_id, target = plan["pool_id"], plan["gpus"]
+    if not fallback_single or target <= 1 or pool_id in (None, ""):
+        return None
+    next_probe, probes = MERGE_SPEC_PROBE_DELAY_S, 0
+
+    def probe(elapsed: float, remaining: float) -> Literal["abort", "retry"] | None:
+        nonlocal next_probe, probes
+        if elapsed < next_probe or probes >= 3 or remaining <= 0.05:
+            return None
+        next_probe = elapsed + MERGE_SPEC_PROBE_DELAY_S
+        probes += 1
+        try:
+            timeout = min(remaining, MERGE_SPEC_PROBE_TIMEOUT_S)
+            supported = P.supported_kwargs(cli.specs)
+            if supported is not None and "timeout" not in supported:
+                rows = cli.specs(pool_id)  # 兼容只接收池 ID 的旧桩
+            else:
+                rows = cli.specs(pool_id, timeout=timeout)
+            spec = FB.spec_of(rows, plan["spec"])
+            avail = (spec or {}).get("quantityAvailable")
+        except Exception:  # 探测失败不改变原提交的重试策略
+            return None
+        if type(avail) is int and avail > 0:
+            return "abort" if avail < target else "retry"
+        return None
+
+    return probe
+
+
+def _merge_capacity_refused(exc: Exception, server: dict) -> bool:
+    """确认查询也可能被拒，只有提交本身明确被拒才会撤回标记。"""
+    return isinstance(exc, P.Refused) and server.get("submit_sent") is False and _is_capacity_refusal(str(exc))
 
 
 def _merge_fallback_single(
     r: _Run, cli: P.Client, primary_key: str, plan: dict[str, Any], primary_oj: dict,
-    before_inv: P.JobInventory, orig_exc: P.Refused, *,
+    before_inv: P.JobInventory, *, on_submitted: Callable[[str | None, float], None],
     wait_s: float, poll: float, retry_interval_s: float,
 ) -> tuple[dict, dict[str, Any]]:
     """极端竞争失败保底：仅在多卡明确容量拒绝且仍持主租约时，0 休眠抢回 1 张单卡（#1508）。"""
-    target_gpus = int(plan["gpus"])
-    note = f"目标 {target_gpus} 卡因瞬间竞争被截胡（{orig_exc}），立即 0 休眠抢回 1 张单卡保底"
-    r.mark("run", note)
-    log(f"合并多卡 {primary_key}：{note}")
-    try:
-        nj = submit_job(
-            r, cli, primary_key, plan["single_c"], plan["job"], plan["pool"], wait_s, poll,
-            old_jid=P.job_id(primary_oj), port=plan["port"],
-            before_inv=before_inv,
-            retry_capacity_s=min(wait_s, FAST_CAPACITY_RETRY_S),
-            retry_interval_s=retry_interval_s,
-        )
-    except P.Refused as fb_exc:
-        raise P.PlatformError(
-            f"合并目标 {target_gpus} 卡因瞬间竞争被拒（{orig_exc}），自动抢回单卡保底也失败（{fb_exc}）"
-        ) from None
+    nj = submit_job(
+        r, cli, primary_key, plan["single_c"], plan["job"], plan["pool"], wait_s, poll,
+        old_jid=P.job_id(primary_oj), port=plan["port"],
+        before_inv=before_inv, on_submitted=on_submitted,
+        retry_capacity_s=min(wait_s, FAST_CAPACITY_RETRY_S),
+        retry_interval_s=retry_interval_s,
+    )
     return nj, {**plan, "c": plan["single_c"], "gpus": 1}
 
 
@@ -5857,9 +5910,23 @@ def _merge_finalize(
         _operation_receipt(account, i18n.notice("merge_done", severity="info", name=name, id=new["id"], gpus=conn["gpus"], command=conn["cmd"]))
 
 
+def _merge_grab(cfg: dict, plan: dict, stopped_ids: set[str], name: str, gpus: int,
+                account: str | None, reason: str | Exception) -> tuple[str, str | None]:
+    """按已释放的登记建空位补开单。抢卡创建事务负责校验模板、落盘和唤醒。"""
+    released = {**cfg, "servers": [s for s in cfg["servers"] if s["id"] not in stopped_ids]}
+    try:
+        task, _ = FG.create_task(released, {
+            "mode": "open", "person": name, "gpus": gpus, "priority": 0,
+            "targets": [{"pool": plan["pool"], "spec": plan["spec"]}],
+        }, account=account)
+    except Exception as exc:  # 建单失败保留合并主因
+        return i18n.notice("merge_grab_failed", reason=reason, error=exc), None
+    return i18n.notice("merge_grab_created", reason=reason, task=task["id"], gpus=gpus), task["id"]
+
+
 def run_merge(
     cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), *,
-    person: str | None = None, fallback_single: bool = True, ack: Container[str] = (),
+    person: str | None = None, fallback_single: bool = True, fallback_grab: bool = True, ack: Container[str] = (),
     password: Callable[[str], str] = P.password, pace: float = 3, poll: float = 20,
     fast: float = MERGE_STOP_POLL_S, retry_interval_s: float = MERGE_CAPACITY_RETRY_INTERVAL_S,
     wait_s: float = 900, ssh_poll: float = 30, ssh_wait_s: float = 900,
@@ -5872,7 +5939,7 @@ def run_merge(
     """后台线程：同物理节点多台单卡一键极速合并为多卡机（#1508）。
     登录 → 探测与全量核对（停前完成所有旧作业核实、多卡/单卡保底 payload 拼装与基线预采）→
     并发双停 + 高频终态侦测（零 r.human、零翻页）→ 0 休眠直发多卡（短窗乐观重试）→
-    极端明确容量拒绝时 0 休眠抢回单卡保底（绝不对 TransientError / AuthError 重提）→ 登记新机、摘除旧机、拉起保活/worker。"""
+    仅在明确容量拒绝时尝试单卡保底。最终仍因容量被拒可转入自动抢卡，结果不明时绝不重提。"""
     ssh_fn, forget_fn, tcp = ssh_fn or F.ssh, forget_fn or F.forget, tcp or FB.tcp_open
     ovr_run = (lambda h, cmd: ssh_fn(h, cmd)[:2]) if ssh_fn is not F.ssh else None
     ovr_fn = clear_ovr or clear_overrides
@@ -5889,6 +5956,9 @@ def run_merge(
     dropped_sids: set[str] = set()
     touched: list[object] = []
     name: str | None = person
+    plan: dict[str, Any] = {}
+    fallback_reason: str | None = None
+    t_stop = t
 
     def track(f: Callable[[Unpack[_Args]], _T]) -> Callable[[Unpack[_Args]], _T]:
         def g(*a: Unpack[_Args]) -> _T:
@@ -5896,6 +5966,21 @@ def run_merge(
             touched.append(f)
             return out
         return g
+
+    def mark_off(s: dict, oj: dict, at: float) -> None:
+        sid = str(s["id"])
+        if sid not in marked_off:
+            marked_off.add(sid)
+            _mark_off(hosts, s, oj, at, drop=False)
+
+    def stopped_step() -> None:
+        r.step(f"已并发停止 {len(old_items)} 台旧机（{'、'.join(s['id'] for s, _, _, _ in old_items)}）")
+
+    def submitted(_jid: str | None, _sent_at: float) -> None:
+        assert t_stop is not None
+        stopped_step()
+        for s, oj, _, _ in old_items:
+            mark_off(s, oj, t_stop)
 
     try:
         platform_conf(cfg)
@@ -5923,34 +6008,31 @@ def run_merge(
             _snapshot_before_submit(r, cli, plan["job"], plan["pool"]),
             plan["old_jids"],
         )
-        r.step("；".join(notes))
-
-        _merge_stop_concurrent(r, cli, old_items, wait_s=wait_s, fast=fast, stopped_out=stopped_ids)
-        t_stop = board_now() if t is None else t
-        for s, oj, _, _ in old_items:
-            _mark_off(hosts, s, oj, t_stop, drop=False)
-            marked_off.add(str(s["id"]))
-        r.step(f"已并发停止 {len(old_items)} 台旧机（{'、'.join(s['id'] for s, _, _, _ in old_items)}）")
+        r.step("；".join(notes), fallback_single=fallback_single, fallback_grab=fallback_grab)
 
         primary, primary_oj, _, _ = old_items[0]
         primary_key = str(primary["id"])
         target_gpus = int(plan["gpus"])
         effective_plan = plan
-        fallback_reason: str | None = None
+        window = MERGE_TARGET_CAPACITY_RETRY_S if fallback_single else FAST_CAPACITY_RETRY_S
+        capacity_probe = _merge_capacity_probe(cli, plan, fallback_single)
+        _merge_stop_concurrent(r, cli, old_items, wait_s=wait_s, fast=fast, stopped_out=stopped_ids)
+        t_stop = board_now() if t is None else t
         try:
             nj = submit_job(
                 r, cli, primary_key, plan["c"], plan["job"], plan["pool"], wait_s, poll,
                 old_jid=P.job_id(primary_oj), port=plan["port"],
-                before_inv=before_inv,
-                retry_capacity_s=min(wait_s, FAST_CAPACITY_RETRY_S),
+                before_inv=before_inv, stopped_ids=stopped_ids, on_submitted=submitted,
+                capacity_probe=capacity_probe, retry_capacity_s=min(wait_s, window),
                 retry_interval_s=retry_interval_s,
             )
         except P.Refused as exc:
-            if not (fallback_single and _is_capacity_refusal(str(exc)) and LS.primary()):
+            server = load_json(F.state_file("op.json"), {}).get("servers", {}).get(primary_key, {})
+            if not (fallback_single and _merge_capacity_refused(exc, server) and LS.primary()):
                 raise
             fallback_reason = str(exc)
             nj, effective_plan = _merge_fallback_single(
-                r, cli, primary_key, plan, primary_oj, before_inv, exc,
+                r, cli, primary_key, plan, primary_oj, before_inv, on_submitted=submitted,
                 wait_s=wait_s, poll=poll, retry_interval_s=retry_interval_s,
             )
         r.human()
@@ -5964,24 +6046,48 @@ def run_merge(
             adopted_sids=adopted_sids, dropped_sids=dropped_sids, account=account,
         )
     except Exception as x:  # noqa: BLE001 — 停在出错步骤并安全善后已停旧机
-        t_fail = board_now() if t is None else t
+        t_fail = board_now() if t_stop is None else t_stop
+        primary_key_f = str(old_items[0][0]["id"]) if old_items else (str(ids[0]) if ids else "")
+        all_stopped = bool(stopped_ids) and len(stopped_ids) == len(old_items)
+        servers = load_json(F.state_file("op.json"), {}).get("servers", {})
+        if any(not servers.get(sid, {}).get("stopped") for sid in stopped_ids):
+            # 部分停机或提交前失租，尚未进入原子提交护栏。
+            _srv(primary_key_f, stopped_ids=stopped_ids)
+            servers = load_json(F.state_file("op.json"), {}).get("servers", {})
+        server = servers.get(primary_key_f, {})
+        if all_stopped and not marked_off:
+            # 提交被拒或响应丢失，未进入回执回调。把错误留在提交步骤。
+            stopped_step()
+        cleanup_ok = True
         if stopped_ids and not touched:
             for s, oj, _, _ in old_items:
                 sid = str(s["id"])
                 if sid not in stopped_ids or sid in adopted_sids or sid in dropped_sids:
                     continue
                 try:
-                    if s.get("mine"):
-                        if sid not in marked_off:
-                            _mark_off(hosts, s, oj, t_fail, drop=False)
-                    else:
+                    mark_off(s, oj, t_fail)
+                    if not s.get("mine"):
                         _drop(hosts, s, {"t": round(t_fail), "holder": s["holder"]}, oj)
                 except Exception as y:  # noqa: BLE001 — 清理异常不掩盖主报错
+                    cleanup_ok = False
                     log(f"合并多卡 {sid} 停下后清理登记出错：{y!r}")
-        primary_key_f = str(old_items[0][0]["id"]) if old_items else (str(ids[0]) if ids else "")
-        note = _note("merge", old_items[0][0] if old_items else None, name, op().get("servers", {}).get(primary_key_f, {}))
-        r.fail(x, note)
-        _operation_receipt(account, i18n.notice("merge_fail", name=name or primary_key_f or "?", reason=x))
+        note = _note("merge", old_items[0][0] if old_items else None, name, server)
+        reason: str | Exception = x
+        if fallback_reason and isinstance(x, P.Refused) and server.get("submit_sent") is False:
+            reason = i18n.notice("merge_single_failed", target=plan["gpus"], reason=fallback_reason, error=x)
+        flags = {}
+        if not cleanup_ok:
+            note = "旧机登记未清理完，请先与平台核对，勿重复开机。"
+        elif (fallback_grab and name and all_stopped
+              and not touched and not adopted_sids and _merge_capacity_refused(x, server) and LS.primary()):
+            reason, task_id = _merge_grab(cfg, plan, stopped_ids, name, 1 if fallback_single else plan["gpus"], account, reason)
+            if task_id:
+                flags["fallback_grab_task_id"] = task_id
+                note = "旧机已停，自动抢卡任务已排队，请勿重复开机。"
+            else:
+                note = "旧机已停，请先核对自动抢卡队列。"
+        r.fail(reason, note, **flags)
+        _operation_receipt(account, i18n.notice("merge_fail", name=name or primary_key_f or "?", reason=reason))
     finally:
         _trigger_wake()
 

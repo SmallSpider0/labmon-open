@@ -3965,6 +3965,16 @@ class Handler(BaseHTTPRequestHandler):
     def _post_fleet_op(self, path: str, who: U.Ident) -> None:
         return self._fleet_op(path[len("/fleet/op/"):], who)
 
+    def _merge_options(self, body: dict) -> dict[str, bool] | None:
+        options = {}
+        for key in ("fallback_single", "fallback_grab"):
+            value = body.get(key, True)
+            if not isinstance(value, bool):
+                self._json(400, {"error": f"{key} 须为布尔值 true/false"})
+                return None
+            options[key] = value
+        return options
+
     def _post_fleet_merge_preview(self, path: str, who: U.Ident) -> None:
         body = self._body()
         if body is None:
@@ -3975,9 +3985,9 @@ class Handler(BaseHTTPRequestHandler):
         ack = body.get("ack")
         if ack is not None and not isinstance(ack, list):
             return self._json(400, {"error": "ack 要是字符串列表"})
-        fb = body.get("fallback_single", True)
-        if not isinstance(fb, bool):
-            return self._json(400, {"error": "fallback_single 须为布尔值 true/false"})
+        options = self._merge_options(body)
+        if options is None:
+            return
         try:
             cfg = F.conf()
             if not cfg:
@@ -3985,7 +3995,7 @@ class Handler(BaseHTTPRequestHandler):
             out = FO.merge_preview(
                 cfg, [str(x) for x in ids],
                 person=body.get("person"),
-                fallback_single=fb,
+                fallback_single=options["fallback_single"], fallback_grab=options["fallback_grab"],
                 ack=[str(x) for x in (ack or [])],
                 account=who.name,
             )
@@ -5375,10 +5385,11 @@ class Handler(BaseHTTPRequestHandler):
                     kw["ack"] = [str(x) for x in body.get("ack") or []]
                 if act in ("swap", "open", "merge"):       # 新的使用人（合并多卡可省，默认主选机/本人自用机持有人）
                     kw["person"] = body.get("person")
-                if act == "merge" and "fallback_single" in body:
-                    if not isinstance(body.get("fallback_single"), bool):
-                        return self._json(400, {"error": "fallback_single 须为布尔值 true/false"})
-                    kw["fallback_single"] = body["fallback_single"]
+                if act == "merge":
+                    options = self._merge_options(body)
+                    if options is None:
+                        return
+                    kw.update(options)
                 if act in ("swap", "move", "open"):        # 规格（物理节点）：换人、开机可省（沿用原规格），换节点必选
                     kw["spec"] = body.get("spec")
                 if act == "open":

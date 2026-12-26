@@ -1388,6 +1388,7 @@ export interface FleetMergePreview {
   image_src: string;
   run_cmd: string;
   fallback_single: boolean;
+  fallback_grab: boolean;
   sources: readonly FleetMergeSource[];
   need_ack_ids: readonly string[];
   unacked_ids: readonly string[];
@@ -1413,6 +1414,22 @@ export interface FleetOpConn {
   target_gpus?: number;
   fallback_single_used?: boolean;
   fallback_reason?: string | null;
+}
+
+export interface FleetOp {
+  kind: string;
+  active: boolean;
+  error?: string | null;
+  server?: string | null;
+  ids?: readonly string[];
+  person?: string | null;
+  gpus?: number | null;
+  t0?: number;
+  steps?: readonly {name: string; state: string; note?: string | null}[];
+  fallback_single?: boolean;
+  fallback_grab?: boolean;
+  fallback_grab_task_id?: string | null;
+  conn?: FleetOpConn | null;
 }
 
 export interface GrabEditResp {
