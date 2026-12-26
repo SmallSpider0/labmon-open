@@ -2084,7 +2084,7 @@ _ADMIN_OPS_CATS = frozenset({"op", "keepalive", "borrow"})
 
 
 # visible 给出的筛选只读记录的这几个字段（records 的分类计数按它们的投影分组、每个投影只筛一次，#639）；筛选要读新字段时一并加进来
-SEE_FIELDS = ("kind", "host", "hosts", "project", "projects", "okind", "target", "reporter", "who", "to", "pool_id", "colab_pool")
+SEE_FIELDS = DB.SEE_FIELDS
 
 
 def _event_pool_allowed(e: dict, colab_pools: set[str] | None, pools: dict | None = None) -> bool:

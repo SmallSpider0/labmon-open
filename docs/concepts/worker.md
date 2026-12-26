@@ -125,8 +125,8 @@
 <a id="c102"></a>
 ### 102. 放不下原因代码、CPU/RAM 记账占用与阻塞告警
 
-- **唯一实现（全量）**：worker `WHY` / `why_text` / `why_of`、`cpu_held`、`ram_held`、`nofit`、`tag_full`、`Worker.note_waits`（`CPU_ALERT_S`、`CPU_CODES`、`RAM_CODES`）；看板 `collect._lane`；页面 `alertsOf`
-- **口径**：**放不下原因代码、CPU/RAM 记账占用与阻塞告警**：短句、整句与结构化原因代码收口于 `WHY`；区分实测不足与记账估高（`cpu_est`/`ram_est`）；因 CPU 阻塞满 10 分钟且非自身任务用满时发 `cpu:` 告警。
+- **唯一实现（全量）**：worker `WHY` / `why_text` / `why_of`、`cpu_held`、`ram_held`、`nofit`、`tag_full`、`pure.wait_reason_code` / `Worker.note_waits`（`CPU_ALERT_S`、`CPU_CODES`、`RAM_CODES`）；看板 `collect._lane`；页面 `alertsOf`
+- **口径**：**放不下原因代码、CPU/RAM 记账占用与阻塞告警**：队列按根目录、清单和原因去重，任务换名不重记。CPU、内存各自合并同类代码，缺码时忽略原因中的数字变化。死依赖和单元仍按请求记录。短句、整句与结构化原因代码收口于 `WHY`；区分实测不足与记账估高（`cpu_est`/`ram_est`）；因 CPU 阻塞满 10 分钟且非自身任务用满时发 `cpu:` 告警。
 
 <a id="c103"></a>
 ### 103. 调度决策、单点预约与屏障回填

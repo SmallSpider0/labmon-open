@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Tuple, Ty
 
 from . import util
 from .state import file_sig, iter_rows, state_dir, state_root
-from .worker.pure import gpu_model, host_cards, is_hold, job_gpu_model_counts
+from .worker.pure import gpu_model, host_cards, is_hold, job_gpu_model_counts, wait_reason_code
 
 # issue_watch 经 records 在 Python 3.8 导入本模块，运行期别名也须兼容。
 # payload 保留各事件、用量与历史记录的原始 JSON，索引列和查询结果另行约束。
@@ -94,7 +94,7 @@ class StoreStats(TypedDict):
     event_kinds_total: int
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 _ACTIVE_VM_INDEX = "CREATE INDEX IF NOT EXISTS idx_colab_attempts_vm_active ON colab_attempts(host_id, instance_id) WHERE status IN ('running', 'stopping')"
 UNKNOWN_GPU_LABEL = "未知型号"
 _TOTALS_EPS = 1e-12              # 微量副卡型与归零判定阈值，防吞掉微量混卡贡献（#1131）
@@ -713,6 +713,18 @@ _SCHEMA_STEPS = {
             WHERE state IN ('finalizing','uncertain','published')""",
     ),
     11: (),
+    12: (
+        """CREATE TABLE IF NOT EXISTS wait_seen (
+            host TEXT NOT NULL, t REAL NOT NULL, dedup TEXT NOT NULL,
+            PRIMARY KEY(host,t,dedup)
+        ) WITHOUT ROWID""",
+        """CREATE INDEX IF NOT EXISTS idx_hostlog_wait_raw ON hostlog(host,t)
+           WHERE kind='wait' AND dedup<'wait:'""",
+        """CREATE TRIGGER IF NOT EXISTS skip_compacted_wait BEFORE INSERT ON hostlog
+           WHEN NEW.kind='wait' AND EXISTS (
+               SELECT 1 FROM wait_seen WHERE host=NEW.host AND t=NEW.t AND dedup=NEW.dedup
+           ) BEGIN SELECT RAISE(IGNORE); END""",
+    ),
 }
 
 
@@ -2686,7 +2698,7 @@ def query_project_events(
 def _recent_split(pool: _Pool, table: str, hid: str, items: Sequence[tuple[tuple[object, ...], JsonRow, float]]) -> tuple[list[JsonRow], _Recent]:
     """worker 每轮带回最后 100 条事件、60 条用量，绝大多数上一轮已写过（#639，同 #609 旧版的「上一批」）：
     items 是 [(预键, 行, t)]，返回 (要写的行, 本批的备忘)。和上一批里同预键的一行内容相同、且 t 不早于上一批那次保留期界的，
-    写上一批时已插入或已有同键行，此刻仍在表里（hostlog 只按保留期删旧行；usage 按键删行时备忘作废；换库时连接池连同备忘一起换掉），
+    写上一批时已插入或已有同键行，此刻仍在表里（hostlog 压缩后由 wait_seen 去重；usage 按键删行时备忘作废；换库时连接池连同备忘一起换掉），
     不再编码、不再插入，结果与再插一遍（INSERT OR IGNORE）相同。持按库写锁调用。"""
     floor, prev = pool.recent.get((table, hid), (float("inf"), {}))
     todo: list[JsonRow] = []
@@ -2704,7 +2716,85 @@ def _recent_save(pool: _Pool, table: str, hid: str, memo: _Recent, cutoff: float
     pool.recent[(table, hid)] = (float("-inf") if cutoff is None else cutoff, memo)
 
 
-def _write_hostlog_batch(tx: sqlite3.Connection, hid: str, todo: list[JsonRow], cutoff: float | None) -> int:
+WAIT_RAW_S = 86400
+# 等待聚合与用户可见性筛选共用同一组记录字段。
+SEE_FIELDS = ("kind", "host", "hosts", "project", "projects", "okind", "target", "reporter", "who", "to", "pool_id", "colab_pool")
+WAIT_GAP_S = 600  # 与项目页 GAP_S 一致，超过空档门槛就另起一段。
+
+
+def _wait_parts(e: JsonRow) -> Iterator[tuple[float, float, int]]:
+    t = _num_ts(e.get("t"))
+    # 旧 dt 数据及可恢复备份滚出 30 天窗口后可删。
+    offsets = e.get("dt")
+    if isinstance(offsets, list) and offsets:
+        valid = [d for d in offsets if type(d) in (int, float) and math.isfinite(d) and d >= 0]
+        if valid:
+            for d in valid:
+                yield t - d, t - d, 1
+            return
+    n = e.get("n")
+    yield min(t, _num_ts(e.get("first_t"), t)), t, n if type(n) is int and n > 0 else 1
+
+
+def aggregate_wait_events(items: Iterable[JsonRow]) -> list[JsonRow]:
+    """明细与已压缩区间共用。按起点归并重叠或连续段，展示末条样本，权限投影必须相同。"""
+    parts: list[tuple[float, float, int, int, JsonRow]] = []
+    out: list[tuple[int, JsonRow]] = []
+    for i, e in enumerate(items):
+        if e.get("kind") != "wait":
+            out.append((i, e))
+            continue
+        parts.extend((a, b, i, n, e) for a, b, n in _wait_parts(e))
+    active: dict[tuple, tuple[int, JsonRow]] = {}
+    for a, b, i, n, e in sorted(parts, key=lambda p: p[:3]):
+        code = e.get("reason_code") or e.get("code")
+        why = e.get("why") or e.get("msg") or ""
+        scope = tuple(tuple(v) if isinstance(v, list) else v for v in (e.get(k) for k in SEE_FIELDS))
+        key = (scope, e.get("root"), e.get("queue"), wait_reason_code(code, why))
+        prev = active.get(key)
+        if prev:
+            _, row = prev
+            if a > row["t"] + WAIT_GAP_S:
+                out.append(prev)
+            elif b < row["t"]:
+                row["n"] += n
+                continue
+            else:
+                a, n = row["first_t"], row["n"] + n
+        row = dict(e, first_t=a, t=b, n=n, sample_name=e.get("sample_name") or e.get("name") or "")
+        row.pop("dt", None)
+        row.pop("name", None)
+        if code:
+            row["reason_code"] = key[-1]
+        active[key] = (i, row)
+    out.extend(active.values())
+    return [row for _, row in sorted(out, key=lambda p: p[0])]
+
+
+def _compact_waits(tx: sqlite3.Connection, hid: str, before: float, cutoff: float) -> bool:
+    """按整小时压缩过期明细。仅留去重摘要防旧批重放，压缩行用独立前缀避开明细索引。"""
+    tx.execute("DELETE FROM wait_seen WHERE host=? AND t<?", (hid, cutoff))
+    changed = False
+    while True:
+        first = tx.execute("SELECT t,id FROM hostlog WHERE host=? AND kind='wait' AND dedup<'wait:' AND t<? ORDER BY t LIMIT 1",
+                           (hid, before)).fetchone()
+        if not first:
+            return changed
+        end = min(before, (first[0] // 3600 + 1) * 3600)
+        args = (hid, end)
+        where = "host=? AND kind='wait' AND dedup<'wait:' AND t<?"
+        rows = tx.execute(f"SELECT payload FROM hostlog WHERE {where} ORDER BY t,id", args)
+        intervals = aggregate_wait_events(json.loads(raw) for (raw,) in rows)
+        tx.execute(f"INSERT OR IGNORE INTO wait_seen SELECT host,t,dedup FROM hostlog WHERE {where}", args)
+        tx.execute(f"DELETE FROM hostlog WHERE {where}", args)
+        for i, row in enumerate(intervals):
+            row.pop("detail", None)
+            params = _hostlog_params(hid, row)
+            tx.execute(_HOSTLOG_INSERT, (*params[:6], f"wait:{first[1]}:{i}", params[7]))
+        changed = True
+
+
+def _write_hostlog_batch(tx: sqlite3.Connection, hid: str, todo: list[JsonRow], cutoff: float | None, now: float) -> int:
     """在当前事务内按去重键合批，插入和裁剪共用一次版本推进。"""
     batch: list[tuple] = []
     seen_dedup: set[str] = set()
@@ -2721,10 +2811,13 @@ def _write_hostlog_batch(tx: sqlite3.Connection, hid: str, todo: list[JsonRow], 
         tx.executemany(_HOSTLOG_INSERT, batch)
         inserted = tx.total_changes - before_changes
     deleted = 0
+    compacted = False
     if cutoff is not None:
         del_cur = tx.execute("DELETE FROM hostlog WHERE host = ? AND t < ?", (hid, cutoff))
         deleted = max(0, del_cur.rowcount)
-    if inserted > 0 or deleted > 0:
+        if _has_table(tx, "wait_seen"):
+            compacted = _compact_waits(tx, hid, (now - WAIT_RAW_S) // 3600 * 3600, cutoff)
+    if inserted > 0 or deleted > 0 or compacted:
         _bump_gen(tx, "hostlog")
         _bump_gen(tx, f"hostlog:{hid}")
     return inserted
@@ -2742,21 +2835,21 @@ def keep_hostlog(
 ) -> int:
     """将 worker 事件去重写入 hostlog（UNIQUE(host, dedup)）并按保留期索引裁剪旧行（keep_s=None 时不裁剪）。
     自管单批写入复用上一批备忘。传入连接时以该事务内的实际数据为准。"""
-    if not events and conn is None:
+    if not events and conn is None and keep_s is None:
         return 0
     if conn is None:
         migrate_hostlogs()
     cutoff = None if keep_s is None else (t - keep_s)
     items = [((_num_ts(e.get("t")), e.get("kind")), e, _num_ts(e.get("t"))) for e in events
              if isinstance(e, dict) and e.get("kind") not in skip_kinds and (cutoff is None or _num_ts(e.get("t")) >= cutoff)]
-    if not items and conn is None:
+    if not items and conn is None and keep_s is None:
         return 0
     path = db_path()
     with _write_tx(path, conn=conn) as tx:
         if conn is not None:
             try:
                 # 游标空闲时也按保留期裁剪，删除仍由同一批写入口推进版本。
-                return _write_hostlog_batch(tx, hid, [row for _, row, _ in items], cutoff)
+                return _write_hostlog_batch(tx, hid, [row for _, row, _ in items], cutoff, t)
             finally:
                 # 延迟事务在首条写语句前仍可能有普通批次提交，须在写后作废备忘。
                 # 调用方也可能已自行删行，空批次同样作废。只查现有池，避免换池反抢按库写锁。
@@ -2769,9 +2862,9 @@ def keep_hostlog(
         with _LOCKS_GUARD:
             pool = _POOLS.get(str(path))
         if pool is None or pool.writer is not tx:
-            return _write_hostlog_batch(tx, hid, [row for _, row, _ in items], cutoff)
+            return _write_hostlog_batch(tx, hid, [row for _, row, _ in items], cutoff, t)
         todo, memo = _recent_split(pool, "hostlog", hid, items)
-        inserted = _write_hostlog_batch(tx, hid, todo, cutoff)
+        inserted = _write_hostlog_batch(tx, hid, todo, cutoff, t)
         # 提交后外部事务就能删行，不能在它作废备忘后再写回。提交失败由 _immediate 清理。
         _recent_save(pool, "hostlog", hid, memo, cutoff)
         return inserted

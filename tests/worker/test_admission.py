@@ -244,6 +244,22 @@ class AdmissionUnitTest(UnitBase, MediumTest):
         """挡住这个请求的临时指令的原因（override_hit 的第二项），没有为 None。"""
         return (self.w.override_hit(r) or (None, None))[1]
 
+    def test_wait_per_queue_and_reason(self):
+        now = self.hosts.now()
+        a = dict(key="a", name="sample_a", kind="queue", q=dict(root="/r", jobs="q"), why="余量 1.2 GiB")
+        b = dict(a, key="b", name="sample_b", why="余量 2.05 GiB")
+        c = dict(b, key="c", code="cpu_other")
+        d = dict(c, key="d", q=dict(root="/r", jobs="other"))
+        self.w.note_waits([a, b, c, d], [], now)
+        self.w.note_waits([b, dict(c, code="cpu_est", why="核不足")], [], now + 1)
+        self.w.note_waits([], [], now + 2)
+        self.w.note_waits([b], [], now + 3)
+        rows = self.m.load_jsonl(self.w.p.events)
+        self.assertEqual([(e["queue"], e["sample_name"], e["reason_code"]) for e in rows],
+                         [("q", "sample_a", ""), ("q", "sample_b", "cpu"),
+                          ("other", "sample_b", "cpu"), ("q", "sample_b", "")])
+        self.assertEqual(b["since"], now)
+
     def test_crash_logged(self):
         # 输出接的是 /dev/null：崩之前把出错位置记进 worker.log，主机页看得到
         def boom(*_):

@@ -402,7 +402,7 @@ CPU_ONLY_NICE = 10             # GPU 主机上纯 CPU 任务启动时的 nice �
 CPU_ALERT_S = 600        # 请求一直因 CPU 被挡满这么久，等待项才写 cpu_wait（看板据此告警）
 
 
-CPU_CODES = ("cpu", "cpu_est", "cpu_other", "nofit_cpu")   # 算“因 CPU 被挡”的原因代码（WHY 的键）：记账不够、记账比实测多挡住的、labmon 之外占着、要的比配额还多
+CPU_CODES = _P.CPU_CODES
 
 
 CPU_ALERT_CODES = ("cpu_est", "cpu_other", "nofit_cpu")   # 其中要告警的（cpu_wait）：核真被我们自己的任务用着的（cpu）是正常排队，不报（#65 维护者定）
@@ -422,7 +422,7 @@ CPU_FIT_WARM_S = 600     # cpu_fit 核数给多/给少告警与 gpu_slack 的防
 CPU_LIVE_SHRINK_S = CPU_FIT_WARM_S   # 同变体在跑任务作为排队 cpu_shrink 实测峰值轨迹的稳定观察期（秒，#292）
 
 
-RAM_CODES = ("ram", "ram_est")       # 算“因内存被挡”的原因代码（WHY 的键）：真内存不够、在跑手写 ram= 记账虚高挡住的；事件去重合为一类（#873）
+RAM_CODES = _P.RAM_CODES
 RAM_SHRINK_WARM_S = 1800             # 在跑手写 ram= 提示允许保守收缩的有效观察期（秒，30 分钟，扣除 SIGSTOP 挂起，#873）
 RAM_STABLE_S = 600                   # 收缩前要求实测峰值 ram_peak 最近这么久（10 分钟）未再显著攀升（#873）
 RAM_PEAK_STEP_GB = 0.25              # 显著新高绝对涨幅门槛（GiB）：较基准涨 >= max(0.25, 5%) 刷新 ram_peak_t（#873）

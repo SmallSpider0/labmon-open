@@ -38,7 +38,7 @@
 | 26 | 跨平台文件锁 | `worker.osutil.lock_file` / `unlock_file` / `file_lock`、`worker.common.flock`、`worker.queue.reg_lock` | [→](concepts/core.md#c26) |
 | 27 | 告警受众、规范告警键、wait 唤醒 | `collect.alert` / `session_first`、`serve.Project.push_owner`、`failures.alert_key`、`waits.wait_check` | [→](concepts/core.md#c27) |
 | 28 | 问题报告、处置回执自动推进 | `records.report` / `triage_report`、`tools/issue_watch.py` | [→](concepts/core.md#c28) |
-| 29 | 事件记录、种类/主视图降噪 | `records.log_events` / `records`、`store.iter_records_merged` | [→](concepts/core.md#c29) |
+| 29 | 事件记录、种类/主视图降噪 | `records.log_events` / `records`、`store.iter_records_merged` / `aggregate_wait_events`、`waitHitsIn` | [→](concepts/core.md#c29) |
 | 30 | 主机缺省值、worker 过期门槛 | `config.host_defaults`、`config.PORT` | [→](concepts/core.md#c30) |
 | 31 | 用户级主机清单（在用与全部） | `config.user_hosts`、`config.active_hosts` | [→](concepts/core.md#c31) |
 | 32 | 项目 ID 口径与核对 | `config.load`、`projects.project_ids` | [→](concepts/core.md#c32) |
@@ -111,7 +111,7 @@
 | 99 | 准入判断 `place` | `worker.pure.job_spec`、`worker.sched.place` | [→](concepts/worker.md#c99) |
 | 100 | 容器不可回收内存与页面内存五段拆分 | `worker.pure.mem_unevictable`、页面 `memParts` | [→](concepts/worker.md#c100) |
 | 101 | GPU 吃不满与核数适配建议 | worker `gpu_slack`、`cpu_fit`、`cpu_from_peak` | [→](concepts/worker.md#c101) |
-| 102 | 放不下原因代码 | worker `WHY` / `why_text` / `why_of`、`cpu_held` | [→](concepts/worker.md#c102) |
+| 102 | 放不下原因代码 | worker `WHY` / `why_text` / `why_of`、`cpu_held`、`pure.wait_reason_code` / `Worker.note_waits` | [→](concepts/worker.md#c102) |
 | 103 | 调度决策、单点预约与屏障回填 | `worker.sched` 的 `candidate_order`、`eligible_hosts` | [→](concepts/worker.md#c103) |
 | 104 | 等待任务排位与解释 | worker `admit`、`forecast`、`cli.format_status` | [→](concepts/worker.md#c104) |
 | 105 | 任务放行前等待时长 | worker `tick`、`launch` | [→](concepts/worker.md#c105) |
@@ -262,6 +262,8 @@
 | 250 | 项目人工介入待办、定级、消警和补推 | `escalate.change` / `rows` / `_deliver` | [→](concepts/core.md#c250) |
 
 ## 现有的兼容代码
+
+- 旧 `wait.dt` 是相对末时刻的秒偏移。`store._wait_parts` 还原旧点，`page_js/timeline_model.js` 的 `evMaxWaitDt` / `waitHitsIn` 按偏移索引和精确裁剪。旧写端退出、存量数据滚过 30 天且备份恢复窗口关闭后可删这三处偏移分支。
 
 - `waits.blocked_versions` 将旧版 `escalated_blocked` 列表视为配置版本未知。存量项目及可恢复备份均已写回新版回执后可删列表转换。
 

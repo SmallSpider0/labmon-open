@@ -643,6 +643,23 @@ function registerProjectHostBands(ctx) {
     // 归还只关这台的指令（finish 删的是这台的文件），项目级的照旧开着（Codex 审查）
     ok(JSON.stringify(r) === JSON.stringify([[NOW - 2 * H, NOW - H, false], [NOW - 3 * H, NOW, true]]), JSON.stringify(r));
   });
+  t("project", "等待区间按闭区间裁剪，跨小时索引能找到末端在窗口外的样本", () => {
+    const hits = run(P, `(() => {
+      const e = {first_t: 10, t: 110, n: 11};
+      return [waitHitsIn(e, 0, 120), waitHitsIn(e, 30, 60), waitHitsIn(e, 110, 110),
+              waitHitsIn(e, 0, 9), waitHitsIn(e, 111, 120), waitHitsIn({t: 100, dt: [0, 50, 90]}, 20, 90)];
+    })()`);
+    ok(JSON.stringify(hits) === JSON.stringify([[11,110,10],[4,60,30],[1,110,110],null,null,[1,50,50]]), JSON.stringify(hits));
+    const why = run(P, `(() => {
+      const old = EV, ln = D.lanes.find(l => l.host === "srv-a");
+      EV = {...EV, events: {"srv-a": [{kind: "wait", root: ln.root, queue: ln.queue,
+        t: ${NOW}, first_t: ${NOW - 4 * H}, n: 241, sample_name: "sample_a", why: "等资源"}]}};
+      const w = gapWhy(ln, ${NOW - 3 * H}, ${NOW - 2 * H}, hostBands("srv-a"));
+      EV = old;
+      return w.find(x => x.text.includes("sample_a"));
+    })()`);
+    ok(why && why.t === NOW - 2 * H && why.text.includes("≈"), JSON.stringify(why));
+  });
   t("project", "#1589 evs/gapWhy：合并顶层 global_events、按 dt 精确裁剪空档并兼容旧 wait.n", () => {
     const b0 = Math.floor((NOW - 5 * H) / 600) * 600;
     const r = run(P, `(() => { const E0 = EV;

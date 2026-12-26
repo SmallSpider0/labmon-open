@@ -5,7 +5,6 @@ import glob
 import json
 import math
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -99,6 +98,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.par_t = {}       # 队列 key → 这条清单上次往上加行的时刻（并行清单两次加行至少隔 PAR_STEP_S，par_gate；补位不算，#176）
         self.par_hi = {}      # 队列 key → (近来同时跑到过的行数, 最后一次跑着这么多行的时刻)：补到它以内是补位（par_level、par_note，#176）
         self.active = set()   # 本次已写 lock、记过“队列启动”的队列
+        self.wait_noted = set()  # 上轮仍在等待的队列与原因
         self.noted = {}       # 请求 key → 上次写进 worker.log 的等待原因（只在变化时记）
         self.ext = {}         # 旧 gpu_queue.sh 正在跑的任务（只统计用量，不管）
         self.excl_hold = {}   # 请求 key → {cards: 为等腾空的独占任务留着的卡（UUID 列表；整机独占为 ["*"]），until: 预计腾空的时刻（hold_until）}
@@ -3098,22 +3098,35 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         一直因 CPU 被挡、而且该告警（place 的原因代码 CPU_ALERT_CODES：核真被我们自己的任务用着的 cpu 是正常排队，不算）从何时起记在 cpu_block：
         满 CPU_ALERT_S 才在等待项写 cpu_wait（秒），看板据此告警；
         中间换了原因、换了任务就重新计时。"""
-        for w in waiting:                         # 原因里的数字（已等几分钟、剩几 GiB）每轮都变，按去掉数字后的类别去重
-            # 因 CPU 被挡的算一类：可放核数随 labmon 之外的占用抖动，原因会在“按记账只剩”“labmon 之外占着”、带不带“封顶为”之间来回换
-            cat = ("cpu" if w.get("code") in _C.CPU_CODES
-                   else "ram" if w.get("code") in _C.RAM_CODES
-                   else ("pool_hold:" + str((w.get("pos") or {}).get("hold_host") or "")) if w.get("code") == "pool_hold_other"
-                   else re.sub(r"[\d.]+", "#", w["why"]))
-            if self.noted.get(w["key"]) != cat:
-                q = w.get("q") or {}
-                bad = (w.get("dep") or [None])[0] in _P.DEAD_DEPS               # 依赖等不来（失败、找不到、成环）：另记一类，记录页标红
-                self.event("dep" if bad else "wait", "等待 %s%s：%s" % (q.get("jobs") or "单元", " 的 " + w["name"] if w["name"] else "", w["why"]),
-                           name=w["name"], project=w.get("project") or q.get("project"), root=w.get("root") or q.get("root"),
-                           queue=q.get("jobs"), why=w["why"])
+        active, keys = set(), set()
+        for w in waiting:
+            q = w.get("q") or {}
+            root, queue = w.get("root") or q.get("root"), q.get("jobs")
+            bad = (w.get("dep") or [None])[0] in _P.DEAD_DEPS
+            code = _P.wait_reason_code(w.get("code"), w["why"])
+            reason_code = code if w.get("code") else ""
+            if code == "pool_hold_other":
+                code += ":" + str((w.get("pos") or {}).get("hold_host") or "")
+            # 死依赖和单元仍逐请求记录，单元申请方各有自己的 .why。
+            if bad or not queue:
+                keys.add(w["key"])
+                cat = ("dep" if bad else "wait", code, w["name"] if bad else None)
+                if self.noted.get(w["key"]) == cat:
+                    continue
                 self.noted[w["key"]] = cat
                 if w.get("kind") == "slot":
                     _C.write(os.path.join(_C.SLOTS, w["id"] + ".why"), w["why"])
-        keys = {w["key"] for w in waiting}
+            else:
+                key = (root, queue, code)
+                seen = key in active or key in self.wait_noted
+                active.add(key)
+                if seen:
+                    continue
+            why = w["why"] if bad or "/" in w["why"] else w["why"][:160]
+            extra = {} if bad else {"reason_code": reason_code, "sample_name": w["name"]}
+            self.event("dep" if bad else "wait", "等待 %s%s：%s" % (queue or "单元", " 的 " + w["name"] if w["name"] else "", why),
+                       name=w["name"], project=w.get("project") or q.get("project"), root=root, queue=queue, why=why, **extra)
+        self.wait_noted = active
         self.noted = {k: v for k, v in self.noted.items() if k in keys or k.startswith("_")}
         for w in waiting:                         # 同一个任务一直在等就沿用开始等的时刻
             old = self.wsince.get(w["key"])
