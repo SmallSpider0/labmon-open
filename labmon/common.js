@@ -2116,6 +2116,152 @@ function fit(s, px, mid = false) {
   return a.slice(0, i).join("") + "…" + a.slice(b).join("");
 }
 
+// 升序数组二分定位：lbNum 取第一个 >= x 的下标，ubNum 取第一个 > x 的下标；常规短区间按 t0 升序 + maxSpan 二分裁剪，超长区间独立存放
+const IV_SHORT_SPAN = 6 * 3600;
+/** @param {ArrayLike<number>} arr @param {number} x @returns {number} */
+function lbNum(arr, x) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid] < x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+/** @param {ArrayLike<number>} arr @param {number} x @returns {number} */
+function ubNum(arr, x) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid] <= x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+/**
+ * 构建区间二分裁剪索引（项目页与总览页共用唯一实现）。
+ * 默认读取每项的 {t0, t1}；可选传入 opts = {rangeFn, keepZero}（总览页用 tlTaskRange 并保留零长度点）。
+ * @param {any[]} items
+ * @param {number} [maxShortSpan]
+ * @param {{rangeFn?: (x: any) => {t0: number | null; t1: number | null}; keepZero?: boolean} | null} [opts]
+ * @returns {TlIvIndex}
+ */
+function buildIvIndex(items, maxShortSpan = IV_SHORT_SPAN, opts = null) {
+  const rangeFn = opts?.rangeFn || null;
+  const keepZero = !!opts?.keepZero;
+  /** @type {Array<[number, number, any]>} */
+  const shortPairs = [];
+  /** @type {any[]} */
+  const longItems = [], longT0s = [], longT1s = [];
+  let maxSpan = 0;
+  for (let i = 0; i < (items?.length || 0); i++) {
+    const x = items[i];
+    if (!x) continue;
+    const r = rangeFn ? rangeFn(x) : x;
+    if (r?.t0 == null || r?.t1 == null) continue;
+    const t0 = Number(r.t0), t1 = Number(r.t1);
+    if (!Number.isFinite(t0) || !Number.isFinite(t1) || (keepZero ? t1 < t0 : t1 <= t0)) continue;
+    const span = t1 - t0;
+    if (span <= maxShortSpan) {
+      shortPairs.push([t0, t1, x]);
+      if (span > maxSpan) maxSpan = span;
+    } else {
+      longItems.push(x);
+      longT0s.push(t0);
+      longT1s.push(t1);
+    }
+  }
+  shortPairs.sort((a, b) => a[0] - b[0]);
+  const n = shortPairs.length;
+  const shortItems = new Array(n), t0s = new Array(n), t1s = new Array(n);
+  for (let i = 0; i < n; i++) {
+    t0s[i] = shortPairs[i][0];
+    t1s[i] = shortPairs[i][1];
+    shortItems[i] = shortPairs[i][2];
+  }
+  return {shortItems, t0s, t1s, maxSpan, longItems, longT0s, longT1s};
+}
+/**
+ * 查询与半开区间 (a, b) 相交的所有条目（严格等价 t0 < b && t1 > a）。
+ * @param {TlIvIndex | null | undefined} idx
+ * @param {number} a
+ * @param {number} b
+ * @param {(() => void) | null} [onVisit]
+ * @returns {any[]}
+ */
+function queryIvIndex(idx, a, b, onVisit = null) {
+  const out = [];
+  if (!idx) return out;
+  const lo = lbNum(idx.t0s, a - idx.maxSpan);
+  const hi = lbNum(idx.t0s, b);
+  for (let i = lo; i < hi; i++) {
+    if (onVisit) onVisit();
+    if (idx.t1s[i] > a) out.push(idx.shortItems[i]);
+  }
+  for (let i = 0; i < idx.longItems.length; i++) {
+    if (onVisit) onVisit();
+    if (idx.longT0s[i] < b && idx.longT1s[i] > a) out.push(idx.longItems[i]);
+  }
+  return out;
+}
+/** 创建通用时间线两层缓存（数据层 + 视口层），供项目页与总览页共用唯一实现。 @returns {TlCache} */
+function createTlCache() {
+  return {
+    data: null,
+    dataRev: 0,
+    vpRev: 0,
+    dataHits: 0,
+    vpHits: 0,
+    sigChecks: 0,
+    vp: {key: "", rows: new Map()},
+  };
+}
+/** @param {number} dataRev @param {any} c @param {string} [extra] @returns {string} */
+function tlVpKey(dataRev, c, extra = "") {
+  return `${dataRev}|${c.t0}|${c.t1}|${c.vt0}|${c.vt1}|${c.L}|${c.PW}${extra ? "|" + extra : ""}`;
+}
+/**
+ * 数据层通用复用入口：shouldReuse 返回真则命中 dataHits，否则重建并递增 dataRev、清空视口层。
+ * @template T
+ * @param {TlCache} cache
+ * @param {(cur: T) => boolean} shouldReuse
+ * @param {(rev: number, prev: T | null) => T} build
+ * @param {((cur: T) => void) | null} [onReuse]
+ * @returns {T}
+ */
+function tlEnsureDataCache(cache, shouldReuse, build, onReuse = null) {
+  cache.sigChecks++;
+  if (cache.data && shouldReuse(cache.data)) {
+    cache.dataHits++;
+    if (onReuse) onReuse(cache.data);
+    return cache.data;
+  }
+  cache.dataRev++;
+  cache.data = build(cache.dataRev, cache.data);
+  cache.vp = {key: "", rows: new Map()};
+  return cache.data;
+}
+/** @param {TlCache} cache @param {number} dataRev @param {any} c @param {string} [extra] */
+function tlEnsureVpCache(cache, dataRev, c, extra = "") {
+  const key = tlVpKey(dataRev, c, extra);
+  if (cache.vp.key === key) {
+    cache.vpHits++;
+    return cache.vp;
+  }
+  cache.vpRev++;
+  cache.vp = {key, rows: new Map()};
+  return cache.vp;
+}
+/** @param {TlCache} cache */
+function tlResetVpCache(cache) {
+  cache.vp = {key: "", rows: new Map()};
+}
+/** @param {TlCache} cache */
+function tlResetCache(cache) {
+  cache.data = null;
+  cache.vp = {key: "", rows: new Map()};
+}
+
 /* ---------- 时间线（项目页与工作台共用）：视图（预设窗口、拖动、缩放）、刻度、里程碑与现在线、任务条与占用条 ---------- */
 // 预设窗口：相对现在的小时数（近景按现在前后的任务定宽，见 tlFit；全部包住所有任务），每次重画按页面上的“现在”重算。
 // 拖动或缩放后视图仅在内存记成相对现在的偏移（TL.v = {a, b}：开始、结束减去现在，秒；不存本机，刷新/切页/后台久置回前台自动归位），宽度不变、随现在往右平移，现在线停在屏幕上原来的位置；
@@ -2128,20 +2274,26 @@ const TL_MIN = 1800, TL_MAX = 60 * 86400, TL_MAX_FUTURE = 30 * 86400, TL_AWAY_MS
 // wh：滚轮平移缩放中，rz/rzt：窗口缩放中（tlResize）；raf：已排了下一帧；full：下一帧要重画（不只是挪）；seen：上次整张画时图上出现过的画法（只画看得见的行时图例照它）；
 // pb：上次画的窗口 {t0, span, k}（k 是左右各多画了几个窗口宽）与 dx：之后只挪没画时绘图区平移了多少像素（#650）；vis/hidAt：后台久置 5 分钟回前台自动归位（#1118）
 const TL = {cfg: null, v: null, g: null, d: null, sw: false, raf: 0, full: false, key: false, fw: 0, lk: null, lkt: 0, last: null, cur: null, wh: 0, rz: 0, rzt: 0,
-  box: null, seen: null, pb: null, dx: 0, sc: 0, vis: 0, hidAt: 0, cv: null, cancelDrag: null, bl: 0};
+  box: null, seen: null, pb: null, dx: 0, sc: 0, vis: 0, hidAt: 0, cv: null, cancelDrag: null, bl: 0, virt: false, lastBand: null};
 /** @type {Array<() => void>} */
 const TL_OFF = [];
 function tlInit(cfg) {
   TL.cfg = cfg;
-  clearTimeout(TL.lkt); clearTimeout(TL.rzt); TL.lkt = TL.rzt = 0; TL.lk = null; TL.wh = TL.rz = 0; TL.last = null; TL.cur = null; TL.seen = null; TL.pb = null;
+  clearTimeout(TL.lkt); clearTimeout(TL.rzt); TL.lkt = TL.rzt = 0; TL.lk = null; TL.wh = TL.rz = 0; TL.last = null; TL.cur = null; TL.seen = null; TL.pb = null; TL.virt = false; TL.lastBand = null;
   TL.cancelDrag?.(false); TL.cancelDrag = null; TL.d = null; tlCover(false);
   TL.v = null;
   cfg.set("tlv", null);                                                  // 清理历史残留的拖拽偏移缓存，刷新/重开始终回到现在
   if (cfg.get("tl", "near") === "all") cfg.set("tl", "near");            // 「全部」不跨刷新锁住，自动复位回近景（day/week 保留）
-  // 拖着、滚着时页面上下滚动（滚轮缩放后接着滚页面）：新滚进视口的行下一帧补画（tlShow 只画看得见的行）
+  // 拖着、滚着或常态化纵向虚拟滚动时页面上下滚动：新滚进视口的行下一帧补画并回收带外行
   if (!TL.sc) {
     TL.sc = 1;
-    const onSc = () => { if (tlBusy()) tlReq(); };
+    const onSc = () => {
+      if (tlBusy()) { tlReq(); return; }
+      if (TL.virt && TL.box) {
+        const b = tlBand(TL.box), prev = TL.lastBand;
+        if (!b || !prev || Math.abs(b[0] - prev[0]) >= 40 || Math.abs(b[1] - prev[1]) >= 40) tlReq();
+      }
+    };
     document.addEventListener("scroll", onSc, {capture: true, passive: true});
     TL_OFF.push(() => { document.removeEventListener?.("scroll", onSc, {capture: true}); TL.sc = 0; });
   }
@@ -2171,7 +2323,7 @@ function tlDispose() {
     const off = TL_OFF.pop();
     try { off?.(); } catch (e) {}
   }
-  TL.box = null; TL.last = null; TL.cur = null; TL.seen = null; TL.pb = null; TL.cfg = null; TL.cv = null;
+  TL.box = null; TL.last = null; TL.cur = null; TL.seen = null; TL.pb = null; TL.cfg = null; TL.cv = null; TL.virt = false; TL.lastBand = null;
 }
 // 排下一帧（#650）：同一帧里多次拖动、滚轮只处理一次。full 为假（tlView 平移、缩放）时，拖着平移且上次多画的还够用就只挪不画（tlTick）。
 // 页面在后台时 rAF 不触发，用定时器
@@ -2182,7 +2334,7 @@ function tlReq(full = true) {
 }
 // 拖着平移（窗口宽度不变）时：上次左右各多画了 k 个窗口宽（TL_OV），挪出去不到它的 TL_OV_USE 就只给绘图区改平移（不重拼、不重排），
 // 新露出的一段是已画好的真实内容；用到这一步或缩放了（宽度变了）才重画（借地图瓦片与虚拟滚动的 overscan，#650）
-const TL_OV = 1, TL_OV_USE = .7;
+const TL_OV = 0.5, TL_OV_USE = .7;
 // 这一帧画的范围（#650）：拖着平移、窗口宽度与上次画的相同时左右各多画 TL_OV 个窗口宽（k），缩放、静止时 k 为 0。
 // {t0, t1} 是看的窗口，[bt0, bt1] 是画的范围；页面按窗口挑要画的东西时（项目页「别的项目」那一行）按 bt0、bt1 挑，tlShow 照同一个画
 function tlBuf(r = tlRange()) {
@@ -2249,8 +2401,19 @@ function tlLockLw(lw) {
   if (TL.lk) TL.lk.lw = out;
   return out;
 }
-// 「全部」要包住的区间：各起点里最早的、各终点里最晚的；没有数据的一端为 null（tlRange 按现在算）
-const tlSpan = (starts, ends) => [starts.length ? Math.min(...starts) : null, ends.length ? Math.max(...ends) : null];
+// 「全部」要包住的区间：循环扫描各起点最小值与各终点最大值（避免大数组 ... 展开栈溢出），跳过非有限值
+function tlSpan(starts, ends) {
+  let mn = Infinity, mx = -Infinity;
+  for (let i = 0; i < (starts?.length || 0); i++) {
+    const v = starts[i];
+    if (typeof v === "number" && Number.isFinite(v) && v < mn) mn = v;
+  }
+  for (let i = 0; i < (ends?.length || 0); i++) {
+    const v = ends[i];
+    if (typeof v === "number" && Number.isFinite(v) && v > mx) mx = v;
+  }
+  return [mn === Infinity ? null : mn, mx === -Infinity ? null : mx];
+}
 // 近景（Issue #49）：现在线放在左起 1/3，往后包住在跑与排队的任务里最晚的结束、右边留 5%；最晚的离现在超过 90% 分位的 2 倍时算长尾，改取 90% 分位。
 // 预计结束不晚于现在的（无估时的预计结束就是现在）说不准，不进分位：否则分位压到现在，往后真有的排队都会被当成长尾截掉。
 // 宽度向上取到 TL_FIT.lad 的一档（1 到 24 小时）；放大立即放，缩小要等要的宽度不超过下一档的 85%（TL.fw 记上一档），刷新时不来回跳。
@@ -2663,16 +2826,27 @@ function tlSvg(box, rows, o = {}) {
 // 拖着平移（tlTick 判宽度没变）时左右各多画 TL_OV 个窗口宽，之后几帧只挪不画
 function tlShow(box, rows, o = {}) {
   TL.box = box;
-  const busy = tlBusy(), seen = new Set(busy && TL.seen || []), more = o.more || "", out = {}, B = tlBuf(), range = {t0: B.t0, t1: B.t1}, span = B.t1 - B.t0, ov = B.k;
+  const busy = tlBusy(), useBand = busy || !!o.virtual, band = useBand ? tlBand(box) : null;
+  const seen = new Set([...(o.seen || []), ...(busy && TL.seen || [])]);
+  const more = o.more || "", out = {}, B = tlBuf(), range = {t0: B.t0, t1: B.t1}, span = B.t1 - B.t0, ov = B.k;
+  TL.virt = !!o.virtual;
+  TL.lastBand = band;
   const html = tlSvg(box, rows, {markers: o.markers, seen, under: o.under, lw: o.lw, sepGap: o.sepGap, grpBar: o.grpBar, range, ov,
-    emptyText: o.emptyText, emptyH: o.emptyH, band: busy ? tlBand(box) : null, prev: null, out});
+    emptyText: o.emptyText, emptyH: o.emptyH, band, prev: null, out});
   const emptyHtml = !rows.length && o.emptyText ? tlEmptyOverlayHtml(o.emptyText, out.L, out.R, out.W, {attrs: 'data-tl-empty="1"'}) : "";
   const tail = emptyHtml + more;
   const ok = !!box._tle && box._tlm === tail;
   const bodyHtml = emptyHtml ? `<div class="tl-stage">${html}${emptyHtml}</div>` : html;
   if (ok && box._tls === out.sig) {
     if (box._tlW !== out.W) { const sv = box._tle.get(""); sv.setAttribute("viewBox", `0 0 ${out.W} ${out.H}`); sv.setAttribute("width", out.W); box._tlW = out.W; }
-    for (const [k, s] of out.parts) if (s != null && box._tlp.get(k) !== s) { box._tle.get(k).innerHTML = s; box._tlp.set(k, s); }
+    for (const [k, s] of out.parts) {
+      if (s != null) {
+        if (box._tlp.get(k) !== s) { box._tle.get(k).innerHTML = s; box._tlp.set(k, s); }
+      } else if (o.virtual && /^[rl]\d+$/.test(k) && box._tlp.get(k) != null && box._tlp.get(k) !== "") {
+        box._tle.get(k).innerHTML = "";
+        box._tlp.set(k, null);
+      }
+    }
   } else if (box._tlh !== bodyHtml + more) {          // 图没变（开关抽屉、点浮窗）就不动它（#602）；box 换了新的（换页、整块重画）照画
     // 行增减或图下注记变化时也保留 SVG 根，重建内部骨架后重新索引各块。
     const root = box._tle?.get("");
@@ -3459,14 +3633,91 @@ function tlOverflow(items, c, gap = TL_BAR_GAP_X, minGap = gap) {
   }
   return cs;
 }
+// 高密长跨度细碎任务像素级 LOD 桶聚合常量：仅当单轨细碎条 (< 10px) 达到阈值时按像素桶归并，放大后自动无缝还原明细
+const TL_LOD_TINY_PX = 10, TL_LOD_MIN_TINY = 24, TL_LOD_MIN_ITEMS = 48;
 /**
- * 单个子轨的公共几何投影与像素碰撞聚合（#1624）。
+ * 将高密细碎任务分段按像素桶归并（保留宽高 ≥ TL_LOD_TINY_PX 的清晰任务条不吞并，桶内保留真实 [min(xa), max(xe)] 不跨大空窗）。
  * @param {Array<{task: TimelineTask; t0: number; t1: number; track: number; vis: boolean}>} laneItems
  * @param {any} c
- * @param {{rowKey: string; track: number; y: number; bh: number; th: number; gapX: number; minGap: number; minLabelW: number; minLabelTh: number}} geom
+ * @param {{rowKey: string; track: number; y: number; bh: number; th: number; gapX: number; minGap: number; minLabelW: number; minLabelTh: number; tracks?: number}} geom
+ * @returns {TimelineBarLayout[]}
+ */
+function tlLodBucket(laneItems, c, geom) {
+  const {rowKey, track, y, bh, th, gapX, minLabelW, minLabelTh, tracks = 1} = geom;
+  const pw = Math.max(1, c.PW || 600);
+  const maxBuckets = Math.max(8, Math.min(20, Math.floor(pw / Math.max(36, 24 * Math.min(tracks, 3)))));
+  const bucketPx = Math.max(12, Math.ceil(pw / maxBuckets));
+  const proj = laneItems.map(it => {
+    const rx0 = c.X(it.t0), rx1 = c.X(it.t1);
+    const xa = c.cl(it.t0), xe = Math.max(xa + 1.5, c.cl(it.t1) - gapX);
+    return {it, rx0, rx1, xa, xe, rawW: rx1 - rx0};
+  }).sort((a, b) => (a.xa - b.xa) || (a.xe - b.xe));
+  /** @type {TimelineBarLayout[]} */
+  const out = [];
+  let curB = -1;
+  /** @type {{xa: number; xe: number; rawX0: number; rawX1: number; vis: boolean; members: TimelineTask[]} | null} */
+  let acc = null;
+  const flush = () => {
+    if (!acc) return;
+    const cluster = acc.members.length > 1;
+    const width = Math.max(1.5, acc.xe - acc.xa);
+    const key = cluster ? `cluster:${rowKey}:${track}:${acc.xa.toFixed(1)}:${acc.members.length}` : acc.members[0].key;
+    out.push({
+      key, track, x: acc.xa, y, width, height: bh,
+      showLabel: !cluster && width > minLabelW && th >= minLabelTh,
+      members: acc.members, item: cluster ? null : acc.members[0],
+      cluster, vis: acc.vis, rawX0: acc.rawX0, rawX1: acc.rawX1,
+    });
+    acc = null;
+    curB = -1;
+  };
+  for (const p of proj) {
+    if (p.rawW >= TL_LOD_TINY_PX) {
+      flush();
+      const width = Math.max(1.5, p.xe - p.xa);
+      out.push({
+        key: p.it.task.key, track, x: p.xa, y, width, height: bh,
+        showLabel: width > minLabelW && th >= minLabelTh,
+        members: [p.it.task], item: p.it.task,
+        cluster: false, vis: p.it.vis, rawX0: p.rx0, rawX1: p.rx1,
+      });
+      continue;
+    }
+    const b = Math.floor((p.xa - (c.L || 0)) / bucketPx);
+    if (acc && b === curB) {
+      if (p.xa < acc.xa) acc.xa = p.xa;
+      if (p.xe > acc.xe) acc.xe = p.xe;
+      if (p.rx0 < acc.rawX0) acc.rawX0 = p.rx0;
+      if (p.rx1 > acc.rawX1) acc.rawX1 = p.rx1;
+      if (p.it.vis) acc.vis = true;
+      acc.members.push(p.it.task);
+    } else {
+      flush();
+      curB = b;
+      acc = {xa: p.xa, xe: p.xe, rawX0: p.rx0, rawX1: p.rx1, vis: p.it.vis, members: [p.it.task]};
+    }
+  }
+  flush();
+  return out;
+}
+/**
+ * 单个子轨的公共几何投影与像素碰撞聚合（#1624、#1744）。
+ * 启用 geom.lod 且单轨细碎条密度过高时切换像素桶 LOD 聚合，放大后自动还原明细。
+ * @param {Array<{task: TimelineTask; t0: number; t1: number; track: number; vis: boolean}>} laneItems
+ * @param {any} c
+ * @param {{rowKey: string; track: number; y: number; bh: number; th: number; gapX: number; minGap: number; minLabelW: number; minLabelTh: number; lod?: boolean; tracks?: number}} geom
  * @returns {TimelineBarLayout[]}
  */
 function tlLayoutTrack(laneItems, c, geom) {
+  if (geom.lod && laneItems.length >= TL_LOD_MIN_TINY) {
+    let tiny = 0;
+    for (let i = 0; i < laneItems.length; i++) {
+      if (c.X(laneItems[i].t1) - c.X(laneItems[i].t0) < TL_LOD_TINY_PX) tiny++;
+    }
+    if (tiny >= TL_LOD_MIN_TINY || (laneItems.length >= TL_LOD_MIN_ITEMS && (c.PW || 0) / laneItems.length < 18)) {
+      return tlLodBucket(laneItems, c, geom);
+    }
+  }
   const {rowKey, track, y, bh, th, gapX, minGap, minLabelW, minLabelTh} = geom;
   const out = [];
   for (const m of tlOverflow(laneItems, c, gapX, minGap)) {
@@ -3500,14 +3751,18 @@ function tlLayoutTrack(laneItems, c, geom) {
   return out;
 }
 /**
- * 项目页 laneRow 与总览/他项 occBars 共用的行级几何布局唯一实现（#1624）。
+ * 项目页 laneRow 与总览/他项 occBars 共用的行级几何布局唯一实现（#1624、#1744）。
  * 输出统一 `{rowKey, height, tracks, trackH, barH, bars, byKey}` 供渲染、依赖连线与避让消费。
- * @param {{rowKey: string; tasks: any[]; y: number; h: number; layout: any; c: any; now?: number; trackOf?: (task: TimelineTask, lay: any) => number}} cfg
+ * 可选传入 ivIdx 先按 [c.t0, c.t1) 二分裁剪候选任务，并支持 lod 开启高密细碎条像素级聚合。
+ * @param {{rowKey: string; tasks: any[]; y: number; h: number; layout: any; c: any; now?: number; trackOf?: (task: TimelineTask, lay: any) => number; ivIdx?: TlIvIndex | null; lod?: boolean}} cfg
  * @returns {TimelineRowLayout}
  */
-function tlBuildRowLayout({rowKey, tasks, y, h, layout, c, now = TL.cfg.now(), trackOf}) {
-  const norm = (tasks || []).map(x => asTimelineTask(x, {rowKey, generatedAt: now}));
-  const lay = layout || {n: Math.max(1, ...norm.map(t => (t.k || 0) + 1)), over: false};
+function tlBuildRowLayout({rowKey, tasks, y, h, layout, c, now = TL.cfg.now(), trackOf, ivIdx = null, lod = false}) {
+  const src = ivIdx ? queryIvIndex(ivIdx, c.t0, c.t1) : (tasks || []);
+  const norm = src.map(x => asTimelineTask(x, {rowKey, generatedAt: now}));
+  let maxK = 0;
+  if (!layout) for (let i = 0; i < norm.length; i++) { const k = norm[i].k || 0; if (k > maxK) maxK = k; }
+  const lay = layout || {n: Math.max(1, maxK + 1), over: false};
   const n = Math.max(1, lay.n || 1);
   const pad = lay.pad ?? 4;
   const th = (h - pad) / n;
@@ -3530,7 +3785,7 @@ function tlBuildRowLayout({rowKey, tasks, y, h, layout, c, now = TL.cfg.now(), t
   const byKey = new Map();
   for (const [track, laneItems] of [...byTrack.entries()].sort((a, b) => a[0] - b[0])) {
     const yy = y + pad / 2 + track * th + gap / 2;
-    const tBars = tlLayoutTrack(laneItems, c, {rowKey, track, y: yy, bh, th, gapX, minGap: gapX, minLabelW, minLabelTh});
+    const tBars = tlLayoutTrack(laneItems, c, {rowKey, track, y: yy, bh, th, gapX, minGap: gapX, minLabelW, minLabelTh, lod, tracks: n});
     for (const bar of tBars) {
       bars.push(bar);
       for (const m of bar.members) byKey.set(m.key, bar);
@@ -3538,8 +3793,8 @@ function tlBuildRowLayout({rowKey, tasks, y, h, layout, c, now = TL.cfg.now(), t
   }
   return {rowKey, height: h, tracks: n, trackH: th, barH: bh, bars, byKey};
 }
-function tlMoreBar(xa, y, w, h, lines) {
-  const n = lines.length, show = lines.slice(0, 12);
+function tlMoreBar(xa, y, w, h, lines, totalN = lines.length) {
+  const n = totalN, show = lines.slice(0, 12);
   const tt = t("common.occ_more_tip", {n}) + show.join("\n") + (n > show.length ? t("common.occ_more_tail", {n: n - show.length}) : "");
   const lab = w >= 36 ? t("common.occ_more_lbl", {n}) : w >= 20 ? `+${n}` : "";
   let badge = "";
@@ -3789,6 +4044,8 @@ function occBars(items, y, h, c, o) {
     rowKey: o.rowKey || "occ",
     tasks: items,
     y, h, layout: o.layout, c, now,
+    ivIdx: o.ivIdx || null,
+    lod: !!o.lod,
   });
   const hasSelf = typeof o.isSelf === "function", hasFocus = typeof o.focusKey === "function";
   const activeFocus = o.activeFocus || null;
@@ -3840,34 +4097,41 @@ function occBars(items, y, h, c, o) {
   let s = "";
   for (const bar of rowLay.bars) {
     if (!bar.cluster) { s += drawOne(bar); continue; }
-    for (const task of bar.members) occSeen(task);
-    const lines = bar.members.map(task => {
-      const raw = task.item ?? task;
+    const members = bar.members, lim = Math.min(12, members.length);
+    const lines = [];
+    for (let i = 0; i < lim; i++) {
+      const task = members[i], raw = task.item ?? task;
       if (raw?._farAgg) {
         const fa = raw._farAgg;
-        return t("common.occ_more_item", {
-          pre: "",
-          lbl: o.label(raw),
-          st: occState(raw),
-          t0: tsHM(fa.t0),
-          t1: tsHM(fa.t1),
-        });
+        lines.push(t("common.occ_more_item", {
+          pre: "", lbl: o.label(raw), st: occState(raw), t0: tsHM(fa.t0), t1: tsHM(fa.t1),
+        }));
+      } else {
+        const t0 = task.start ?? task.plannedStart, rawT1 = task.actualEnd ?? task.estimatedEnd ?? task.plannedEnd;
+        lines.push(t("common.occ_more_item", {
+          pre: o.pre ? o.pre(raw) : task.project ? task.project + " " : "",
+          lbl: o.label(raw), st: occState(raw),
+          t0: t0 != null ? tsHM(t0) : "—", t1: rawT1 != null ? tsHM(rawT1) : t("common.occ_now"),
+        }));
       }
-      const t0 = task.start ?? task.plannedStart, rawT1 = task.actualEnd ?? task.estimatedEnd ?? task.plannedEnd;
-      return t("common.occ_more_item", {
-        pre: o.pre ? o.pre(raw) : task.project ? task.project + " " : "",
-        lbl: o.label(raw),
-        st: occState(raw),
-        t0: t0 != null ? tsHM(t0) : "—",
-        t1: rawT1 != null ? tsHM(rawT1) : t("common.occ_now"),
-      });
-    });
-    const mb = tlMoreBar(bar.x, bar.y, bar.width, bar.height, lines);
-    if (hasFocus) {
-      const fks = [...new Set(bar.members.flatMap(task => {
+    }
+    const fkSet = hasFocus ? new Set() : null;
+    for (let i = 0; i < members.length; i++) {
+      const task = members[i];
+      if (i < 64 || c.seen.size < 9) occSeen(task);
+      if (fkSet) {
         const raw = task.item ?? task;
-        return raw?._farAgg?.keys?.length ? raw._farAgg.keys : [String(o.focusKey(raw) || "")];
-      }).filter(Boolean))];
+        if (raw?._farAgg?.keys?.length) {
+          for (const k of raw._farAgg.keys) if (k) fkSet.add(k);
+        } else {
+          const fk = String(o.focusKey(raw) || "");
+          if (fk) fkSet.add(fk);
+        }
+      }
+    }
+    const mb = tlMoreBar(bar.x, bar.y, bar.width, bar.height, lines, members.length);
+    if (fkSet) {
+      const fks = [...fkSet];
       const cls = `tl-occ tl-occ-more${activeFocus ? (fks.includes(activeFocus) ? " tl-hit" : " tl-dim") : ""}`;
       s += `<g class="${cls}" data-tlks="${esc(JSON.stringify(fks))}">${mb}</g>`;
     } else s += mb;

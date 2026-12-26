@@ -2499,32 +2499,32 @@ function registerProjectMultiGpuAndDepBtn(ctx) {
   t("project", "#905 项目页「依赖线」按钮按同项目依赖稳定常驻，拖动过画缓冲不污染图例", () => {
     const S = clone(PJ);
     const l0 = S.lanes[0].id, l1 = (S.lanes[1] || S.lanes[0]).id;
-    S.hosts[0].lease_end = NOW + 4 * H;
+    S.hosts[0].lease_end = NOW + 3.5 * H;
     S.jobs = [
-      {id: "dep_up", lane: l0, group: "alpha_", status: "done", start_ts: NOW - 5 * H, end_ts: NOW - 4 * H, dur_min: 60},
-      {id: "dep_fail_buf", lane: l0, group: "alpha_", status: "failed", start_ts: NOW - 4.5 * H, end_ts: NOW - 4 * H, dur_min: 30},
+      {id: "dep_up", lane: l0, group: "alpha_", status: "done", start_ts: NOW - 3.5 * H, end_ts: NOW - 2.5 * H, dur_min: 60},
+      {id: "dep_fail_buf", lane: l0, group: "alpha_", status: "failed", start_ts: NOW - 3.2 * H, end_ts: NOW - 2.7 * H, dur_min: 30},
       {id: "dep_dn", lane: l1, group: "alpha_", status: "running", start_ts: NOW - H, eta_ts: NOW + H, elapsed_min: 60, remaining_min: 60, dur_min: 120, deps: [[S.id, "dep_up"]]},
     ];
-    S.attempts = [{lane: l0, name: "dep_fail_buf", t0: NOW - 4.8 * H, t1: NOW - 4.6 * H}];
+    S.attempts = [{lane: l0, name: "dep_fail_buf", t0: NOW - 3.4 * H, t1: NOW - 3.3 * H}];
     const ev = clone(EVN);
     ev.events = {
       [S.hosts[0].id]: [
-        {t: NOW - 5 * H, kind: "override", okind: "drain", act: "add", msg: "缓冲区 drain"},
-        {t: NOW - 4 * H, kind: "override", okind: "drain", act: "del", msg: "撤销 drain"},
-        {t: NOW - 3.5 * H, kind: "renew", msg: "缓冲区续租"},
+        {t: NOW - 3.8 * H, kind: "override", okind: "drain", act: "add", msg: "缓冲区 drain"},
+        {t: NOW - 2.5 * H, kind: "override", okind: "drain", act: "del", msg: "撤销 drain"},
+        {t: NOW - 3 * H, kind: "renew", msg: "缓冲区续租"},
         {t: NOW - 1.5 * H, kind: "host_down", msg: "可视窗口掉线"},
         {t: NOW - H, kind: "host_up", msg: "恢复"},
       ],
     };
     ev.occ = {
       [S.hosts[0].id]: [
-        {p: "proj-b", n: "buf_fail", lane: "车道 1", t0: NOW - 5 * H, t1: NOW - 4 * H, g: [0], st: "failed"},
+        {p: "proj-b", n: "buf_fail", lane: "车道 1", t0: NOW - 3.5 * H, t1: NOW - 2.5 * H, g: [0], st: "failed"},
         {p: "proj-b", n: "vis_run", lane: "车道 1", t0: NOW - H, t1: NOW + H, g: [0], st: "run"},
       ],
     };
     S.history = [
-      {t: NOW - 5 * H, host: S.hosts[0].id, ok: true, util: [80], busy: [80], cpu_pct: 50},
-      {t: NOW - 4.5 * H, host: S.hosts[0].id, ok: true, util: [82], busy: [82], cpu_pct: 55},
+      {t: NOW - 3.5 * H, host: S.hosts[0].id, ok: true, util: [80], busy: [80], cpu_pct: 50},
+      {t: NOW - 3 * H, host: S.hosts[0].id, ok: true, util: [82], busy: [82], cpu_pct: 55},
     ];
     S.util_hourly = {}; S.cpu_hourly = {};
     const A = pjCtx(S, ev); app(A);
@@ -2536,9 +2536,9 @@ function registerProjectMultiGpuAndDepBtn(ctx) {
     for (const label of ["依赖（after=）", ">失败<", "重开/重排", "暂停/drain/续租", "到期截止", "他项失败", "失败尝试", "GPU 利用率", "CPU 占用"]) {
       ok(!key0.includes(label), `静止帧窗口外缓冲元素不应进图例：${label}`);
     }
-    // 开启拖动过画缓冲（B.k = 1，左/右各多画 4H，覆盖 [NOW - 6H, NOW + 6H]）
+    // 开启拖动过画缓冲（B.k = 0.5，左/右各多画 2H，覆盖 [NOW - 4H, NOW + 4H]）
     run(A, "TL.d = {x: 0, r: tlRange(), moved: true}; tlLock(); drawTimeline()");
-    ok(run(A, "TL.pb.k") === 1, "拖动平移应启用过画缓冲 B.k=1");
+    ok(run(A, "TL.pb.k") === 0.5, "拖动平移应启用过画缓冲 B.k=0.5");
     const svg1 = el(A, "tlbox").innerHTML, bar1 = el(A, "tlbar").innerHTML, key1 = el(A, "tlkey").innerHTML;
     has(svg1, 'data-a="dep_up" data-b="dep_dn"', "拖动过画缓冲应照常绘制缓冲区内依赖边供平移层露出");
     has(svg1, "buf_fail", "拖动过画缓冲应照常绘制缓冲区内他项占用条");
