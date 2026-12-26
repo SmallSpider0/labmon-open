@@ -543,4 +543,118 @@ module.exports = function register(ctx) {
       ok(widths.every(w => w <= 300), `${cssFile} 联合清单样式不得含超宽固定像素（375px 溢出风险）: ${widths.join(",")}`);
     }
   });
+
+  const EXPAND_FIXTURE = {
+    limit: 20,
+    items: [
+      {project: "proj-a", pool: "pool-east", root: "/example/proj-a", jobs: "r1.txt", target_pools: ["pool-east", "pool-west"], auto_expand: false, revision: "rev-r1", status: "ready", reason: "可立即扩池"},
+      {project: "proj-a", pool: "pool-west", root: "/example/proj-a", jobs: "r2.txt", target_pools: ["pool-east", "pool-west"], auto_expand: true, revision: "rev-r2", status: "ready", reason: "可立即扩池"},
+      {project: "proj-b", pool: "pool-east", root: "/example/proj-b", jobs: "run1.txt", target_pools: ["pool-east", "pool-west"], auto_expand: false, revision: "rev-run1", status: "running", reason: "在跑任务结束后可扩池"},
+      {project: "proj-b", pool: "pool-west", root: "/example/proj-b", jobs: "dr1.txt", target_pools: ["pool-east", "pool-west"], auto_expand: false, revision: "rev-dr1", status: "draining", reason: "停止补位，等待在跑任务结束"},
+      {project: "proj-a", pool: "pool-east", root: "/example/proj-a", jobs: "blk1.txt", target_pools: ["pool-east", "pool-west"], auto_expand: false, revision: null, status: "blocked", reason: "请先升级池内所有 worker，再扩池"},
+      {project: "proj-b", pool: "pool-east", root: "/example/proj-b", jobs: "skp1.txt", target_pools: [], auto_expand: false, revision: null, status: "skipped", reason: "已明确锁定单池"},
+    ],
+  };
+
+  t("joint", "存量扩池入口按内网管理员显隐，普通用户与公网只读隐藏且禁开抽屉", () => {
+    const adm = accCtx(OV, {...ADMIN_ME, name: "boss", entry: "lan", scopes: ["admin"], account: true, write: true, ops: true});
+    const admHtml = page(adm, "#/pool");
+    has(admHtml, 'data-drw="#/pool/expand"');
+    ok(run(adm, 'canOpenDrawer({drw: {k: "poolexpand", id: ""}})'), "内网管理员应允许打开存量扩池抽屉");
+    const pub = accCtx(OV, {...ADMIN_ME, name: "boss", entry: "public", scopes: ["admin"], account: true, write: true, ops: false});
+    ok(!page(pub, "#/pool").includes('data-drw="#/pool/expand"'), "公网视图不应显示存量扩池按钮");
+    ok(!run(pub, 'canOpenDrawer({drw: {k: "poolexpand", id: ""}})'), "公网视图不得打开存量扩池抽屉");
+    const usr = accCtx(OV, {...USER_ME, name: "amy", admin: false, entry: "lan", scopes: ["read"], pools: ["pool:pool-east", "pool:pool-west"]});
+    ok(!page(usr, "#/pool").includes('data-drw="#/pool/expand"'), "普通用户不应显示存量扩池按钮");
+    ok(!run(usr, 'canOpenDrawer({drw: {k: "poolexpand", id: ""}})'), "普通用户不得打开存量扩池抽屉");
+    const empty = JSON.parse(JSON.stringify(OV));
+    empty.pool = {pools: []};
+    const admEmpty = accCtx(empty, {...ADMIN_ME, name: "boss", entry: "lan", scopes: ["admin"], account: true, write: true, ops: true});
+    ok(!page(admEmpty, "#/pool").includes('data-drw="#/pool/expand"'), "零池空态不显示存量扩池按钮");
+  });
+
+  ta("joint", "存量扩池抽屉预览分组、默认仅勾 ready、软排空开关及取消排空", async () => {
+    const calls = [];
+    const previewData = structuredClone(EXPAND_FIXTURE);
+    const fetch = async (url, opts) => {
+      const body = opts?.body ? JSON.parse(opts.body) : null;
+      calls.push({url, method: opts?.method || "GET", body});
+      if (url === "api/pools/expand/preview") return {ok: true, status: 200, json: async () => structuredClone(previewData)};
+      if (url === "api/pools/expand/apply") {
+        const res = body.items.map(it => it.jobs === "run1.txt"
+          ? {...it, auto_expand: false, status: body.drain_running ? "draining" : "running", reason: body.drain_running ? "停止补位，等待在跑任务结束" : "在跑任务结束后可扩池"}
+          : {...it, auto_expand: it.jobs === "r2.txt", status: "expanded", reason: "已扩池"});
+        return {ok: true, status: 200, json: async () => ({items: res})};
+      }
+      if (url === "api/pools/expand/cancel") {
+        return {ok: true, status: 200, json: async () => ({items: body.items.map(it => ({...it, auto_expand: false, status: "cancelled", reason: "已取消排空"}))})};
+      }
+      return {ok: true, status: 200, json: async () => structuredClone(OV)};
+    };
+    const C = mkCtx(ovSrc, OV, {filename: "overview.js", me: {...ADMIN_ME, name: "boss", entry: "lan", scopes: ["admin"], account: true, write: true, ops: true}, live: true, fetch});
+    page(C, "#/pool/expand");
+    await new Promise(r => setTimeout(r, 15));
+    const html = el(C, "drwp").innerHTML;
+    ok(!html.includes("<select"), "存量扩池抽屉不得使用原生 <select>");
+    clean(html, "存量扩池抽屉");
+    has(html, "全部"); has(html, "可扩池"); has(html, "运行中"); has(html, "排空中"); has(html, "受阻/跳过");
+    has(html, "已选 2 份"); has(html, "自动扩池"); has(html, "已明确锁定单池");
+    ok(run(C, "PEX.drainRunning === false"), "软排空开关默认必须关闭");
+    ok(run(C, "PEX.sel.size === 2"), "默认仅应勾选 2 份 ready 项");
+    run(C, 'poolExpandInput({dataset: {pexf: "item", key: pexKey(PEX.items[2])}, checked: true})');
+    has(el(C, "drwp").innerHTML, "未启用软排空时");
+    run(C, 'poolExpandInput({dataset: {pexf: "drainRunning"}, checked: true})');
+    await run(C, 'poolExpandAct("apply")');
+    const applyCall = calls.find(c => c.url === "api/pools/expand/apply");
+    ok(applyCall && applyCall.body.drain_running === true && applyCall.body.items.length === 3, "提交载荷应带 drain_running: true 且含 3 份");
+    ok(Object.keys(applyCall.body.items[0]).sort().join(",") === "jobs,pool,project,revision,root,target_pools", "仅回传完整六身份字段");
+    ok(applyCall.body.items[0].target_pools.join(",") === "pool-east,pool-west", "不得修改 target_pools");
+    const afterApply = el(C, "drwp").innerHTML;
+    has(afterApply, "最近一次扩池回执"); has(afterApply, "已扩池 2"); has(afterApply, "排空中 1");
+    ok(calls.filter(c => c.url === "api/pools/expand/preview").length >= 2, "写操作完成后应重新拉取预览");
+    await run(C, 'poolExpandAct("cancelone", {key: pexKey(PEX.items[3])})');
+    const cancelCall = calls.find(c => c.url === "api/pools/expand/cancel");
+    ok(cancelCall && !("drain_running" in cancelCall.body) && cancelCall.body.items.length === 1, "取消排空不应传 drain_running 且回传单份六字段");
+    has(el(C, "drwp").innerHTML, "最近一次取消排空回执"); has(el(C, "drwp").innerHTML, "已取消 1");
+    run(C, 'poolExpandLeave()');
+    ok(run(C, "PEX === null"), "离开抽屉应清理 PEX 状态");
+  });
+
+  ta("joint", "存量扩池按 limit 串行分批并保留混合状态回执与部分失败错误", async () => {
+    let inFlight = 0, maxInFlight = 0, applySeq = 0;
+    const batches = [];
+    const many = {
+      limit: 2,
+      items: [0, 1, 2, 3, 4].map(i => ({
+        project: "proj-a", pool: "pool-east", root: "/example/proj-a", jobs: `b${i}.txt`,
+        target_pools: ["pool-east", "pool-west"], auto_expand: false, revision: `rev-${i}`, status: "ready", reason: "可立即扩池",
+      })),
+    };
+    const fetch = async (url, opts) => {
+      if (url === "api/pools/expand/preview") return {ok: true, status: 200, json: async () => structuredClone(many)};
+      if (url === "api/pools/expand/apply") {
+        const body = JSON.parse(opts.body);
+        inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+        batches.push(body.items.map(x => x.jobs));
+        await new Promise(r => setTimeout(r, 8));
+        inFlight--;
+        const idx = applySeq++;
+        if (idx === 0) return {ok: true, status: 200, json: async () => ({items: [{...body.items[0], status: "expanded", reason: "已扩池"}, {...body.items[1], status: "blocked", reason: "有认领"}]})};
+        if (idx === 1) return {ok: true, status: 200, json: async () => ({items: [{...body.items[0], status: "pending", reason: "授权待确认"}, {...body.items[1], status: "skipped", reason: "资格变化"}]})};
+        return {ok: false, status: 409, json: async () => ({error: "登记状态冲突"})};
+      }
+      return {ok: true, status: 200, json: async () => structuredClone(OV)};
+    };
+    const C = mkCtx(ovSrc, OV, {filename: "overview.js", me: {...ADMIN_ME, name: "boss", entry: "lan", scopes: ["admin"], account: true, write: true, ops: true}, live: true, fetch});
+    page(C, "#/pool/expand");
+    await new Promise(r => setTimeout(r, 15));
+    await run(C, 'poolExpandAct("apply")');
+    ok(maxInFlight === 1, `分批必须严格串行（maxInFlight=1），实际 ${maxInFlight}`);
+    ok(JSON.stringify(batches) === JSON.stringify([["b0.txt", "b1.txt"], ["b2.txt", "b3.txt"], ["b4.txt"]]), `应按 limit=2 分 3 批，实际 ${JSON.stringify(batches)}`);
+    const html = el(C, "drwp").innerHTML;
+    clean(html, "分批回执");
+    has(html, "已完成前 4 份回执"); has(html, "登记状态冲突");
+    has(html, "已扩池 1"); has(html, "暂时阻止 1"); has(html, "等待确认 1"); has(html, "已跳过 1");
+    has(html, "有认领"); has(html, "授权待确认"); has(html, "资格变化");
+  });
 };

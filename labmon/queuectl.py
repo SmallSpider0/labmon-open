@@ -520,8 +520,9 @@ def _merge_reg_into_regs(regs: list, entry: dict) -> None:
         for i, cur in enumerate(qs):
             if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
                 qs[i] = {**cur, **q}
-                if not q.get("auto_expand"):
-                    qs[i].pop("auto_expand", None)
+                for flag in ("auto_expand", "pool_locked"):
+                    if not q.get(flag):
+                        qs[i].pop(flag, None)
                 return
         qs.append(q)
         return
@@ -547,7 +548,7 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
                home: str | None = None, standalone: bool = False, label: str | None = None,
                is_pool: bool = False, pool_id: str | None = None,
                platform_pool: str | None = None, stop: str | None = None, joint: dict | None = None,
-               now: float | None = None, auto_expand: bool = False) -> None:
+               now: float | None = None, auto_expand: bool = False, persist: bool = True) -> None:
     """worker add / queue new 登记成功后立即同步写入内存快照、磁盘 snapshot.json 与短期保护窗口（#471、#560），
     确保紧随其后的 queue add / par / rm / ls / move / log 零延迟命中，且不被远端未刷新前的旧采集覆盖。"""
     t = time.time() if now is None else float(now)
@@ -565,8 +566,8 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
     if joint is not None:
         q_entry["joint"] = WP.joint_meta(joint)
     if is_pool and pool_id:
-        if auto_expand and pool_id != WP.DOMAIN and joint is None:
-            q_entry["auto_expand"] = True
+        if pool_id != WP.DOMAIN and joint is None:
+            q_entry["auto_expand" if auto_expand else "pool_locked"] = True
         q_entry["shared"] = pool_id                 # 池里的清单只登记在共享队列（#671 PR4a），与采集到的共享登记同一个样子
     sd_key = str(ST.state_dir())
     entry = {
@@ -591,6 +592,8 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
             snap["regs"] = regs
         _merge_reg_into_regs(regs, entry)
 
+    if not persist:
+        return
     snap_path = ST.state_dir() / "snapshot.json"
     with ST._lock(snap_path):
         if snap_path.exists():
@@ -725,12 +728,13 @@ def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool
                         if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
                             already = True
                             if (cur.get("project") == q["project"] and cur.get("shared") == q.get("shared")
-                                    and cur.get("auto_expand") != q.get("auto_expand")
+                                    and any(cur.get(k) != q.get(k) for k in ("auto_expand", "pool_locked"))
                                     and (x_stale or (x.get("t") or 0) < entry["t"])):
-                                if q.get("auto_expand"):
-                                    cur["auto_expand"] = True
-                                else:
-                                    cur.pop("auto_expand", None)
+                                for flag in ("auto_expand", "pool_locked"):
+                                    if q.get(flag):
+                                        cur[flag] = True
+                                    else:
+                                        cur.pop(flag, None)
                                 break
                             if not x_stale:
                                 fresh = True
@@ -1022,6 +1026,38 @@ def _entry_target(who: U.Ident | None, project: str, hid: str, *, new: bool = Fa
     return pt["pcfg"], None
 
 
+def _converted(project: str, hid: str | None, pcfg: dict | None, who: U.Ident | None) -> dict[str, dict]:
+    """旧池入口只认从本池转换、仍获本池授权的清单。原生联合清单没有这个别名。"""
+    if not hid or not hid.startswith(WP.POOL_PREFIX) or not pcfg or not JT.index_file().exists():
+        return {}
+    pid = pcfg["id"]
+    home = pcfg["worker_home"].rstrip("/")
+    disk = JT._index().get(home)
+    if not disk or not JT._valid(disk) or (who and not PO.may_use_pool(who, pcfg)):
+        return {}
+    out = {}
+    for rid, item in disk["lists"].items():
+        reg = item["reg"]
+        if (reg["project"] != project or item.get("source") != WP.shared_key(pcfg["host_id"])
+                or pid not in reg["joint"]["pools"] or pid in item["retired"]
+                or pid not in disk.get("grants", {}).get(rid, {}).get("hosts", {}).values()):
+            continue
+        if not out and pid not in PJ.compute_scope(project)["pools"]:
+            raise QueueError(403, "原池已不在项目算力范围，请用 domain 核对")
+        out[rid] = dict(reg, shared=WP.DOMAIN)
+    return out
+
+
+def _queue_regs(snap: dict, project: str, hid: str | None, pcfg: dict | None, who: U.Ident | None) -> Iterator[dict]:
+    if not hid or hid == WP.DOMAIN:
+        yield from JT.reg_rows(snap, project)
+        return
+    aliases = _converted(project, hid, pcfg, who)
+    if aliases and pcfg:
+        yield dict(host=WP.DOMAIN, home=pcfg["worker_home"], queues=list(aliases.values()), converted=True)
+    yield from snap.get("regs") or []
+
+
 def _host_matches(reg_host: str, reg_q: dict, want_host: str, pcfg: dict | None,
                   dom_home: str | None = None, reg_home: str | None = None) -> bool:
     if reg_host == WP.DOMAIN or want_host == WP.DOMAIN:   # 域每个 worker_home 一份，一个项目只在一块盘上（_entry_target 定的 dom_home）：只认那块盘上的
@@ -1089,7 +1125,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
     norm_j = WP.norm_path(jobs.strip())
     matches: list[tuple[bool, dict]] = []
     foreign: list[str] = []
-    rows = JT.reg_rows(snap, project) if hid == WP.DOMAIN else (snap or {}).get("regs") or []
+    rows = _queue_regs(snap, project, hid, pcfg, fence_viewer or who)
     for x in rows:
         xh = str(x.get("host") or "")
         xhome = x.get("home") or None
@@ -1098,7 +1134,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
             qr, qj, qp = q.get("root"), q.get("jobs"), q.get("project")
             if not (qr and qj):
                 continue
-            if not _host_matches(xh, q, hid, pcfg if want_pool_entry else None, dom_home, xhome):
+            if not x.get("converted") and not _host_matches(xh, q, hid, pcfg if want_pool_entry else None, dom_home, xhome):
                 continue
             hit = WP.same_list(q, root, jobs) if root else (WP.norm_path(str(qj)) == norm_j)
             if not hit:
@@ -1115,6 +1151,8 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
             elif qp:
                 foreign.append(str(qp))
 
+    if WP.is_pool_id(hid) and any(m.get("joint") for _, m in matches) and (len(matches) > 1 or foreign):
+        raise QueueError(409, "旧池入口匹配不唯一，请用 domain 和 --root 指明清单")
     if not matches:
         if foreign:
             if who is not None and who.role != "admin":
@@ -1123,7 +1161,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
         if allow_missing:
             return None
         code = 403 if (who is not None and who.role != "admin") else 404
-        raise QueueError(code, f"看板上未找到项目 {project} 在 {hid} 上的队列登记 {jobs}（请先 worker add 登记，或等下一轮采集）")
+        raise QueueError(code, f"看板上未找到项目 {project} 在 {hid} 上的队列登记 {jobs}（请先 worker add 登记，或等下一轮采集。联合清单请用 domain）")
 
     # 同清单在池入口与某台主机上同时出现（登记刚搬、快照还没跟上）时优先取非池主机；同级冲突优先取非 stale 项（#853）
     uniq: dict[tuple[str, str], tuple[bool, dict]] = {}
@@ -1507,7 +1545,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
     adm_projs = U.admin_projects(who) if (who is not None and who.role == "admin") else None
     blocked_personal = False
     found_by_key: dict[tuple[str, str, str], tuple[bool, dict]] = {}
-    rows = JT.reg_rows(snap, project) if not host or host == WP.DOMAIN else (snap or {}).get("regs") or []
+    rows = _queue_regs(snap, project, host, pcfg, fence_viewer)
     for x in rows:
         xh = str(x.get("host") or "")
         xhome = x.get("home") or None
@@ -1518,7 +1556,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
             qr, qj = q.get("root"), q.get("jobs")
             if not (qr and qj):
                 continue
-            if host and not _host_matches(xh, q, host, pcfg if want_pool else None, dom_home, xhome):
+            if host and not x.get("converted") and not _host_matches(xh, q, host, pcfg if want_pool else None, dom_home, xhome):
                 continue
             if who is not None and not U.may_host(who, xh):
                 qp = _reg_pool_id(xh, q)
@@ -1547,6 +1585,13 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
                     "standalone": bool(x.get("standalone")),
                 })
     found = [it for _, it in found_by_key.values()]
+    if host and WP.is_pool_id(host) and jobs and any(m.get("joint") for m in found) and len(found) > 1:
+        raise QueueError(409, "旧池入口匹配不唯一，请用 domain 和 --root 指明清单")
+    if (host and host.startswith(WP.POOL_PREFIX) and jobs and not found and JT.index_file().exists()
+            and (not who or U.can_write_project(who, project))):
+        if any(WP.same_list(r, root, jobs) if root else WP.norm_path(r["jobs"]) == norm_j
+               for disk in JT._index().values() for r in JT._committed(disk, project)):
+            raise QueueError(403, "该池不能定位这份联合清单，请用 domain 核对")
     if blocked_personal and not found:
         raise QueueError(403, "在他人共享的个人主机上只能操作你自己名下的项目")
 
@@ -2885,6 +2930,11 @@ def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | N
                      job_name: str, norm_r: str | None) -> tuple[dict, int, str, dict | None, str | None]:
     pcfg, pool_id, pool_host, active_set, target_hosts, target_label = _kill_targets(who, project, hid, snap, want_pool)
     snap_hosts = {str(e.get("id")): e for e in (snap or {}).get("hosts") or []}
+    aliases = _converted(project, hid, pcfg, who)
+    if aliases and pcfg:
+        target_hosts = list(dict.fromkeys(target_hosts + [
+            h for h, e in snap_hosts.items() if (e.get("home") or e.get("worker_home") or "").rstrip("/") == pcfg["worker_home"].rstrip("/")
+            and any(j.get("joint") in aliases for j in (e.get("status") or {}).get("running") or [])]))
     matches: list[dict] = []
     waiting_hosts: list[str] = []
     foreign_projs: set[str] = set()
@@ -2899,7 +2949,13 @@ def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | N
                 continue
             if hid == WP.DOMAIN and j.get("shared") != WP.DOMAIN:   # 域只认域清单的行
                 continue
-            if pool_id and not in_active and j.get("shared") != pool_id:   # 退池/借用/孤儿池收尾宿主机只认该池 shared==pool_id 的行，不碰同机其他任务
+            if pool_id and j.get("joint"):
+                reg = aliases.get(j["joint"])
+                if (not reg or not pcfg or not j.get("root") or not j.get("queue")
+                        or (e.get("home") or e.get("worker_home") or "").rstrip("/") != pcfg["worker_home"].rstrip("/")
+                        or not WP.same_list(reg, j["root"], j["queue"])):
+                    continue
+            elif pool_id and not in_active and j.get("shared") != pool_id:   # 退池/借用/孤儿池收尾宿主机只认该池 shared==pool_id 的行，不碰同机其他任务
                 continue
             jr = WP.norm_path(str(j["root"])) if j.get("root") else None
             if norm_r and jr and WP.path_key(jr) != WP.path_key(norm_r):
@@ -2923,9 +2979,12 @@ def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | N
             e0 = snap_hosts.get(hid)
             if e0 and (e0.get("error") or not e0.get("worker_up")):
                 raise QueueError(409, f"{_kill_down(hid, e0)}，无法经 worker 受控终止任务 {job_name}")
-        raise QueueError(404, f"{target_label} 上未找到项目 {project} 正在运行的任务 {job_name}")
+        hint = "，联合清单请用 domain 核对" if pool_id else ""
+        raise QueueError(404, f"{target_label} 上未找到项目 {project} 正在运行的任务 {job_name}{hint}")
 
     if len(matches) > 1:
+        if pool_id and any(m["job"].get("joint") for m in matches):
+            raise QueueError(409, "旧池入口匹配不唯一，请用 domain 和 --root 指明清单")
         if who and any(m["job"].get("joint") and not U.may_host(who, m["host"]) for m in matches):
             raise QueueError(400, "有多个同名任务，请用 --root 指定清单目录")
         hints = "、".join(f"{m['host']}:{m['root'] or '?'}" for m in matches)

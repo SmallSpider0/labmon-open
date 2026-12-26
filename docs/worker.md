@@ -107,9 +107,11 @@ test "$LABMON_ACCEL" = cuda && test -n "$LABMON_GPU_INDICES" && CUDA_DEVICE_ORDE
 
 新建用 `labmon queue new pool batch.txt --project P`，登记已有文件用 `labmon worker add pool <dir> batch.txt --project P`。有权池都在一块盘时，单池直接登记，多池自动联合。跨盘须用 `pool:<id>` 固定单池，或用 `domain --pools A,B` 选同盘池。回执给出后续入口。裸 `pool` 重试不能覆盖固定或旧登记。
 
-`domain --pools auto` 仍要求至少两个同盘池。每条任务在单机满足卡数与每卡显存的池中认领，所有池共用 `par`。用 `labmon worker fit domain <dir> batch.txt --list --project P` 查规格，后续只用原项目与 `domain` 操作。详见[接口](api.md)与[权限](concepts/pool.md#联合登记与撤权)。
+`domain --pools auto` 仍要求至少两个同盘池。每条任务在单机满足卡数与每卡显存的池中认领，所有池共用 `par`。用 `labmon worker fit domain <dir> batch.txt --list --project P` 查规格，后续用原项目与 `domain` 操作。由单池转换的清单也可继续用原 `pool:<id>` 执行 `ls/add/rm/par/retry/kill/log`。仅在原池仍获授权、项目与同盘清单路径唯一匹配时有效。重名时用 `domain` 和 `--root` 指明清单。
 
-先升级共享盘登记程序和所选池的全部 worker。已有普通清单用 `worker add domain <dir> <list> --project P --pools A,B` 空闲转换。若仍有运行、启动、冻结或待核验任务，先等原机结清并核对结果。回滚前停止追加、排空并逐份 `worker rm domain <dir> <list> --project P`，确认没有联合登记后再降级。撤登记保留清单、任务状态和结果。项目目录、清单或环境文件已删也可撤登记。若改过 `QUEUE_STATE`，登记时和当前的状态目录都须结清任务。改范围时空闲撤下再登记。
+裸 `pool` 只命中一个池时，后续获得同盘池资格会在安全空闲时自动扩池。显式指定单池会锁定范围。历史无标记清单只接受[逐份确认](api.md#存量单池扩池)。软排空只暂停该清单补位，原任务继续跑。认领归零且结果已结算后，剩余任务共用原状态、日志和并发上限。撤销排空恢复旧池补位。详见[接口](api.md)与[权限](concepts/pool.md#联合登记与撤权)。
+
+先升级共享盘登记程序和所选池的全部 worker。批量与自动扩池要求整池上报 `expand1`，保证旧池认领在锁内复查暂停和转换标记。已有普通清单用 `worker add domain <dir> <list> --project P --pools A,B` 空闲转换。若仍有运行、启动、冻结或待核验任务，先等原机结清并核对结果。回滚前停止追加、排空并逐份 `worker rm domain <dir> <list> --project P`，确认没有联合登记后再降级。撤登记保留清单、任务状态和结果。项目目录、清单或环境文件已删也可撤登记。若改过 `QUEUE_STATE`，登记时和当前的状态目录都须结清任务。改范围时空闲撤下再登记。
 
 支持 `joint1` 的 worker 按 `sched.json.joint[]` 逐条读取[联合授权](concepts/worker.md#c110)。无下发项不扫描联合目录。启动时在租约锁、登记锁和清单锁内复核授权，各池共用一份 `current` 和 `attempts.json`，启动中的 PID 0 也占 `par`。锁或状态不可核实时暂停新认领。
 

@@ -705,6 +705,9 @@ GET 的 `scope` 只选数据范围。省略、未知值和普通成员传入的 
 | `POST /api/users/remove {"name"}` | 删账号，同时撤销会话、令牌、人员绑定、推送与项目归属，移除个人主机及主机和池中的显式授权、权重。保留存储域目录绑定，同名重建将返回 409 并列出域、主目录和别名，须先解绑或迁移。历史报告、推送回执和已用额度仍按账号名关联。清理个人主机失败或无法定位待改的配置时返回错误，保留账号供重试。已完成的清理不会自动回滚 |
 | `POST /api/users/hosts {"name", "hosts": [...]}` | 更新这名普通用户可用的主机。人员页传 `keep_standalone: true`，保留独立机当前授权 |
 | `GET /api/pools/options` | 共有型算力池管理候选数据（仅内网管理员、`admin=True, lan=True`，不随公网平台许可开放）：最新池定义（含 `admin_priority`、`user_root_prefix`、`member_weights` 与没跑完的清单条数 `lists`：共享队列里的加还没迁的整条清单，`pool.pool_activity`）、`[[hosts]]` 候选主机（含 `worker_home`、预填模板用的 `shared_root`、`gpus`、已属池、不可入池原因及是否源自组内服务器/可否撤回常驻 `from_fleet`/`can_demote`/`demote_why`）、尚未接入 `[[hosts]]` 的 `[[fleet.servers]]` 组内服务器只读摘要（`fleet_servers`，含持有人、平台池、状态、原因与可否登记常驻 `can_promote`，零 SSH）与已开通普通账号 `users` 及管理员列表 `admins`；绝不向普通用户下发 |
+| `GET /api/pools/expand/preview` | 内网管理员只读[预览存量单池扩池](#存量单池扩池)，按原池管理权过滤。 |
+| `POST /api/pools/expand/apply` | 按预览逐份确认，可选软排空。 |
+| `POST /api/pools/expand/cancel` | 撤销尚未完成的软排空。 |
 | `POST /api/pools/save {"id", "label"?, "hosts": [...], "members": [...], "admin_priority"?: bool, "member_weights"?: {user: weight}\|null, "exclusive": bool, "auto_renew"?: bool\|null, "user_root_prefix"?: str\|null, "create": bool}` | 新建或编辑 `hosts.toml` 的 `[pools.<id>]`（仅内网管理员、`admin=True, lan=True`，过服务租约 `lease.need`，备用机回 409）；复用 `config.pools` 强校验（含 `user_root_prefix` 绝对路径校验、`member_weights` 范围 `0 < w <= 1000` 校验，提交权重时只保留参与公平分配的有效账号的非默认项、可选池级优雅自动续租 `auto_renew` 覆盖项 `true`/`false`/`null`（跟随全局 `[fleet].pool_auto_renew`），以及同 `worker_home` 提示）、核对成员账号存在并拦截仍有未完成清单时的跨 `worker_home` 切域；池只用共享队列，没有调度方式开关（`config.pools` 按 `POOL_KEYS` 严格校验，不再接受旧 `shared` 字段）；不支持入池的主机（独立/出站 Agent/借用机等）统一由 `caps.supports(..., "pool_join")` 返回自然中文拒绝原因（[workbench.md「主机能力对照表」](workbench.md#主机详情抽屉这台能做什么与主机能力对照表690-u4)），成功后若有实际变动则按权限隔离经 `records.tell(project, "pool", …)` 通知该池成员与管理员名下未归档项目（绝不向非成员普通用户项目泄露），唤醒全局采集并记 `config` 事件，回 `{"pool", "changed", "msg"}`。`admin_priority` 仅共有池可开启，新建默认关闭，编辑省略保持原值。开启时清除管理员旧权重并忽略同次提交的管理员权重。关闭后不恢复旧权重。移出成员导致自定义权重失效时，回执与配置记录列出已清理权重的账号 |
 | `POST /api/pools/weight {"id", "user", "weight"}` | 仅内网主节点、有本池管理权的管理员可调。三个字段必填，`id` 为池 ID，`user` 为有效成员账号，`weight` 取 (0, 1000]，保留三位小数后须大于零，1 或 `null` 恢复默认。开启 `admin_priority` 后，对管理员设置或重置权重均回 400，普通成员照常调整。仅更新本池该成员，返回 `{id, user, weight, member_weights, changed, msg}`。账号转小写，`weight` 为生效值，`member_weights` 为本池全部有效非默认项。有改动时立即同步本池在用主机，部分失败仍回 200，`msg` 提示待同步台数。池不存在、成员无使用权或参数错误回 400，非管理员、无管理权或内网断开回 403，公网入口回 404，备用节点回 409 |
 | `POST /api/pools/remove {"id", "force"?: bool}` | 删除 `hosts.toml` 的 `[pools.<id>]`（仅内网管理员、`admin=True, lan=True`，备用机回 409）；共享队列里仍有没跑完的清单时默认拒绝（409），`force=true` 可移除段落而不中断在跑任务（残留的在跑任务与清单仍可经 `pool:<id>` 入口在严格核验项目归属与 `shared == <id>` 后执行 `labmon queue kill / ls / log / rm / move --from`、`pause / resume --host pool:<id>` 与 `worker rm` 收尾，禁止新投/迁入），成功后经 `records.tell(project, "pool", …)` 仅通知原池成员或管理员名下未归档项目，唤醒全局采集并记 `config` 事件，回 `{"msg"}` |
@@ -714,6 +717,18 @@ GET 的 `scope` 只选数据范围。省略、未知值和普通成员传入的 
 | `POST /api/push {"push"?, "bark" 或 "ntfy"?, "mute"?, "escalate_push"?, "include_info"?, "dnd_enabled"?, "dnd_start"?, "dnd_end"?, "keep_credentials"?, "clear_secret"?}` | 保存个人推送配置，回 `{msg, push}`；空表单或 `push` 为空时移除；省略 `push` 可单独修改偏好，换通道也保留未传偏好。`GET /api/me` 与保存响应的 `push` 均含布尔值 `include_info`（接收例行回执）、`dnd_enabled`（启用免打扰），默认均为 `false`，以及 `dnd_start`、`dnd_end`（默认 `23:00`、`08:00`）和只读布尔值 `dnd_active`。每日按北京时间取左闭右开区间，支持跨午夜，起止须为不同的 `HH:MM`（00:00–23:59）。免打扰拦截普通通知。`urgent` 穿透免打扰，仍受类别开关限制。试推始终放行。类别开关 `mute`（`project_alert`/`host_lease`，管理员另含 `fleet_ops`/`service`；[worker 与资源异常](workbench.md#系统通知与推送)按机主或管理员归入 `host_lease` 或 `fleet_ops`，共享盘采集失败归 `fleet_ops`，后台采集与维护异常归 `service`）。Bark 填 `key`（自动经 `push.normalize_bark_key` 提取设备 key）、可选 `server`/`encrypt_key`；ntfy 填 `topic`、可选 `server`/`token`。`keep_credentials: true` 保留原密钥与自建 `server`，`clear_secret: true` 仅清 `encrypt_key`/`token`，全程不回传密钥原文；`server` 限于官方地址或宿主机管理员 `notify.d/<管理员>.toml` 已配同渠道地址（页面交互与类别说明见 [workbench.md「系统通知与推送」](workbench.md#系统通知与推送)） |
 | `GET /api/notify/prefs`、`POST /api/notify/prefs` | 回 `{ok, escalate_push, include_info, dnd_enabled, dnd_start, dnd_end, dnd_active}`。POST 只传要改的偏好，`dnd_active` 只读。未配通道也可保存。人工介入提醒 `escalate_push` 默认关闭，旧配置同样关闭 |
 | `POST /api/push/test {}` | 用自己的推送配置试发一条（不受类别和免打扰限制），回 `{msg}` |
+
+## 存量单池扩池
+
+三个接口均限内网主节点管理员，沿用原池管理权。目标范围取项目主人有权使用、在项目算力范围内的同盘池。先升级共享盘登记程序与池内 worker。
+
+- `GET /api/pools/expand/preview` 返回 `{items, limit: 20}`。每项含项目 `project`、原池 `pool`、目录 `root`、清单 `jobs`、含原池的目标数组 `target_pools`（池均用裸 ID）、自动扩池标志 `auto_expand`、不透明版本 `revision`、状态 `status` 和中文说明 `reason`。无法执行的项可能没有可用版本或目标。
+- `ready` 可立即扩池。`running` 可选软排空。`blocked` 等待未决启动、冻结、核验或结算等问题消除。`skipped` 见具体原因。`draining` 已停补位，可取消。`pending` 等待共享盘确认。
+- `POST /api/pools/expand/apply` 接收 `{"items":[...],"drain_running":false}`。每批选 1 至 20 份，不能重复。原样回传所选项，必填 `project,pool,root,jobs,target_pools,revision`。服务端重查原登记代次、主人、权限、目录、规格和认领。变更后重新预览。`drain_running` 可省略，默认保留在跑清单，设为 `true` 才停止其补位。批准只对本次所选登记有效。
+- `POST /api/pools/expand/cancel` 接收 `{"items":[...]}`，原样回传要取消的排空项。只解除该次排空设置的暂停。转换完成后不能用取消退回单池。
+- 两个写接口按请求顺序返回 `{items}`。逐项检查 `status`。`expanded` 表示扩池成功或已经完成，`cancelled` 表示已取消，其余状态同预览。`pending` 时等待下一轮采集。请求格式错误回 400，无权回 403，备用节点回 409。完成后刷新预览，已转换项从单池列表消失。
+
+命令行用 `labmon pool expand --preview`。将所选项组成 JSON 数组或 `{"items":[...]}`，从标准输入传给 `labmon pool expand --apply [--drain-running]` 或 `labmon pool expand --cancel`。输出与接口一致。
 
 ## 客户端分发
 

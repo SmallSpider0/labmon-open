@@ -543,6 +543,8 @@ def _change_registration(a, p, root):
         reg = {"root": root, "jobs": a.args[1], "added": _C.now_str(now_t), "added_t": int(now_t), "project": a.project}
         if auto:
             reg["auto_expand"] = True
+        elif _P.is_pool_id(a.host):
+            reg["pool_locked"] = True
         lease = _Q.task_lease(os.environ)
         if lease:
             reg["lease"] = lease

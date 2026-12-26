@@ -13,7 +13,7 @@ from tests.test_joint import JointBase
 from tests.worker.helpers import gpu_info, running_entry, wait_job_done
 
 
-class JointWorkerTest(JointBase, LargeTest):
+class JointWorkers(JointBase):
     def configure(self, **kwargs):
         self.home = self.tmp / "home"
         self.home.mkdir(exist_ok=True)
@@ -68,6 +68,8 @@ class JointWorkerTest(JointBase, LargeTest):
         with ThreadPoolExecutor(max_workers=len(names)) as workers:
             return list(workers.map(run, zip((self.a, self.b, self.c), names)))
 
+
+class JointWorkerTest(JointWorkers, LargeTest):
     def test_single_attempt(self):
         self.register("one|true # gpus=0", pools=["A", "B"])
         self.assertFalse(self.c.registry())

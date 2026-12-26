@@ -264,6 +264,8 @@ def _set_owner(pid: str, who: str | None, by: str, *, previous: str | None = Non
     from . import joint
     with joint.change(project=pid, transfer=True):
         save_json(f, {**m, "owner": who or None})
+        from . import expand
+        expand.invalidate({"project:" + pid})
     msg = f"{by} 把项目 {pid} 的主人从 {old or '管理员'} 换成 {who or '管理员'}"
     log_events([{"kind": "config", "project": pid, "msg": msg}])
     tell(pid, "owner", f"{msg}：之后由 {who or '管理员'} 的账号与令牌管这个项目，别的普通用户的令牌做不了它的写操作", quiet=True)
@@ -593,6 +595,8 @@ def _write_compute_change(
     from . import joint
     with joint.change(project=pid) as has_joint:
         save_json(root() / pid / "meta.json", nm)
+        from . import expand
+        expand.invalidate({"project:" + pid})
     if callable(tell_text):
         tell_text = tell_text(has_joint)
     log_events([{"kind": "config", "project": pid, "msg": msg}], t=t)

@@ -54,8 +54,9 @@
 
 #### 联合登记与撤权
 
-新建与登记共用 `pool.submission_target`。以项目主人 `compute_scope` 为上限，`submission_groups` 按操作人权限和共享盘分组，`submission_options` 汇总界面选项。裸 `pool` 先判跨盘，再判整池能力。同盘单池登记写 `auto_expand=true`，显式 `pool:<id>` 清除此标记，旧登记缺失时不推断意图。多池与 `domain --pools auto|A,B` 共用 `joint_eligibility` 和 `joint.register`，提交锁内 `Submission.verify` 复核原范围并校验实际目录。纯池成员无需自用机。普通 `domain` 保持原有范围。
+新建与登记共用 `pool.submission_target`。以项目主人 `compute_scope` 为上限，`submission_groups` 按操作人权限和共享盘分组，`submission_options` 汇总界面选项。裸 `pool` 先判跨盘，再判整池能力。同盘单池登记写 `auto_expand=true`，显式 `pool:<id>` 写 `pool_locked=true`，旧登记缺失时不推断意图。多池与 `domain --pools auto|A,B` 共用 `joint_eligibility` 和 `joint.register`，提交锁内 `Submission.verify` 复核原范围并校验实际目录。纯池成员无需自用机。普通 `domain` 保持原有范围。
 
+- `expand.preview`、`apply` 和采集中的 `tick` 共用 `_Scan`，按盘核对登记、项目主人及代次、权限、暂停与未完成行规格。显式锁定、可能失去借用代领、指定型号、缺可靠显存或原暂停范围不明时跳过。`invalidate` 只记本地代次。自动扩池只处理正向标记。软排空按预览版本绑定，换主、撤权、归档或原登记失效时撤销。见[接口](../api.md#存量单池扩池)。
 - `joint.reg_rows` 先读已提交的 `lists`，再读快照登记，供域定位、队列操作与清单归属核对共用。待确认的 `registering` 不参与定位，归档仍由 `joint.project_regs` 拦截。
 - `pool.joint_eligibility` 通过项目主人的 `projects.compute_scope` 取逻辑池，按当前成员资格、`config.home_key`、目录围栏和整池协议能力过滤。独占池也只走逻辑引用。账号失效不能按管理员求值，无主项目限实验室池。登记和显式换主通过 `users.account_uid` 绑定账号代次，换主需盘上确认资格和目录后才更新读取身份。有主人的旧登记缺少 UID 时无法证明账号连续性，停止授权和读取。同名重建不继承授权。
 - `auto` 在登记时展开，显式列表不得夹带未授权池。新登记至少两个不同池，跨盘要指定同盘子集。每份清单独立保存上界，增池不扩大，撤权后可剩一个池或暂时没有消费机。删除池时在 `overview/joint.json` 按登记永久移除其资格，同名重建不继承。最后一个消费池沿用默认删除阻拦。
@@ -66,7 +67,7 @@
 <a id="c216"></a>
 ### 216. 统一排队任务视图、池级去重列表、按需分页与 6 列排队表
 
-- `worker.plan_view.row_key` 用项目、规范清单路径、任务名标识一行。共享清单缺路径时用联合登记或共享来源区分。`plan_view.queue_key` 按主机和请求标识区分独立请求，缺标识的等待项按本轮序号区分。`joint_versions` 与 `current_row` 排除旧代或已退出最新待办的行。`plan_view.QueueRows` 在同盘选版后归并等待、待办和预测，真实运行、未决认领、冻结与待核验优先。调度卡的普通任务按未开跑的推演行计排队，按有排位的等待行计等待。联合清单的排队和等待按该索引跨机去重，`pool._joint_items` 按已确认授权投影，分页前完成去重。内部 `_queue_counts` 按池组合和项目汇总，`_visible_count` 按本次可见池与本人项目计算 `pool.my_unique_queued`，不下发内部明细。等待归属只取 `wait_pool`，预测主机不参与竞争记账。
+- `plan_view._handoff` 在选版前按同盘、项目和规范清单路径排除已转换清单的旧普通计划。`worker.plan_view.row_key` 用项目、规范清单路径、任务名标识一行。共享清单缺路径时用联合登记或共享来源区分。`plan_view.queue_key` 按主机和请求标识区分独立请求，缺标识的等待项按本轮序号区分。`joint_versions` 与 `current_row` 排除旧代或已退出最新待办的行。`plan_view.QueueRows` 在同盘选版后归并等待、待办和预测，真实运行、未决认领、冻结与待核验优先。调度卡的普通任务按未开跑的推演行计排队，按有排位的等待行计等待。联合清单的排队和等待按该索引跨机去重，`pool._joint_items` 按已确认授权投影，分页前完成去重。内部 `_queue_counts` 按池组合和项目汇总，`_visible_count` 按本次可见池与本人项目计算 `pool.my_unique_queued`，不下发内部明细。等待归属只取 `wait_pool`，预测主机不参与竞争记账。
 - `pool.joint_spec_key` 按 `worker.pure.joint_spec` 区分型号限制与待核实画像。`pool.joint_capacity` 按允许主机核单机卡数，复用 `worker.sched._card_cap` 取物理容量与配额的小值。没有声明时按登记、任务、卡数和标签核对各机画像。`collect._joint_limits` 按采集轮次确认，`waits._job_state_core` 读取 `blocked_why`。详见[调度规则](../scheduler.md#联合推演与排队计数)。
 
 - **唯一实现（全量）**：`worker.pure.WAIT_STATES` / `WAIT_STATE_MAP` / `wait_states_meta` / `wait_state` / `wait_state_info` / `waiting_gpu_n`、`pool._pool_queue_items` / `pool_queue_all`、`users._anon_waiting` / `_clean_waiting_row` / `_enrich_waiting_row` / `view_pool_queue`、`collect._normalize_overview_waiting`；前端 `WAIT_STATES_DEF` / `waitStateCode` / `waitGpuN` / `waitStateMeta` / `waitCapsules` / `isWaitTask` / `isBlockedQueue` / `isJointQueueRow` / `jointStatusMeta` / `jointQueueBadge` / `jointPoolLabel` / `jointPoolNames` / `jointLaneLabel` / `jointHintHtml`（common.js）、`poolJointEligible` / `poolUniqueQueued` / `schedUniqueQueued`（overview_js/core.js）、`POOL_Q_MORE` / `poolQueueView` / `loadPoolQueueMore` / `syncPoolQueueMore` / `homeWaitingData` / `homeWaitingList` / `waitingTable`（overview_js/home.js）、`POOL_Q_FILTER` / `poolQueueFilterSet`（overview_js/sched.js）、`projJointGroups` / `projQueueNewSec`（overview_js/project.js）、`laneJointBadge` / `laneJointHintHtml` / `jobExecText` / `jobBlockedHtml`（page_js/core.js）

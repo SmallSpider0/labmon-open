@@ -154,6 +154,7 @@ function parseDrw(h) {
   if (h === "#/pool/shared/new" || (d = h.match(/^#\/pool\/shared\/edit\/([^/]+)$/))) {
     return {drw: {k: "shared", id: d ? dec(d[1]) : ""}, fallback: {kind: "pool", tab: "shared"}, pin: true};
   }
+  if (h === "#/pool/expand") return {drw: {k: "poolexpand", id: ""}, fallback: {kind: "pool", tab: "all"}};
   if (h === "#/pool/new") return {drw: {k: "pool", id: ""}, fallback: {kind: "pool"}};
   if ((d = h.match(/^#\/pool\/edit\/([^/]+)$/))) return {drw: {k: "pool", id: dec(d[1])}, fallback: {kind: "pool"}};
   if (h === "#/hosts/scm/auto") return {drw: {k: "auto", id: ""}, fallback: {kind: "hosts", tab: "scm"}};
@@ -1420,7 +1421,7 @@ function topbar(r, colab = null) {
       ]);
     }
     extra += viewScopeSegHtml("common.vscope_pools_all");
-    if (tab === "all") rightAct = poolNewBtn("mini-btn pri");
+    if (tab === "all") rightAct = (typeof poolExpandBtn === "function" ? poolExpandBtn("mini-btn") : "") + poolNewBtn("mini-btn pri");
     else if (LIVE && ME?.admin) rightAct = `<button class="btn mini-btn pri" type="button" ${canOps() ? 'data-drw="#/pool/shared/new"' : `disabled ${tip(t("common.core_no_host_perm"))}`}>${esc(t("common.core_add_shared_host"))}</button>`;
   } else if (r.kind === "colab") {
     title = t("common.nav_colab");
@@ -1569,7 +1570,7 @@ function overviewModulesForDrawer(drw) {
     return ["ov-colab", "ov-storage", "ov-fleet", "ov-fleetgrab", "ov-account", "ov-sched"];
   }
   if (k === "disk") return ["ov-storage", "ov-fleet", "ov-colab", "ov-account"];
-  if (k === "pool") return ["ov-sched", "ov-fleet", "ov-fleetops", "ov-storage", "ov-project"];
+  if (k === "pool" || k === "poolexpand") return ["ov-sched", "ov-fleet", "ov-fleetops", "ov-storage", "ov-project"];
   if (k === "person") return ["ov-fleet", "ov-fleetops", "ov-account", "ov-storage", "ov-sched"];
   if (k === "host") return ["ov-fleet", "ov-storage", "ov-fleetops", "ov-fleetgrab", "ov-sched", "ov-account", "ov-project"];
   return OV_LAZY_ALL;
@@ -2502,6 +2503,7 @@ const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n =>
             shared: (id = "") => id ? "#/pool/shared/edit/" + encodeURIComponent(id) : "#/pool/shared/new",
             extShare: id => "#/ext/share/" + encodeURIComponent(id),
             pool: (id = "") => id ? "#/pool/edit/" + encodeURIComponent(id) : "#/pool/new",
+            poolExpand: () => "#/pool/expand",
             announce: () => "#/announcements",
             disk: (id, dom = "", nodeId = "") => "#/disk-drw/" + encodeURIComponent(dom || diskDefaultDomainId(D.disk)) + "/" + encodeURIComponent(id || "") + (nodeId ? "/" + encodeURIComponent(nodeId) : ""),
             help: (sec = "") => sec ? "#/help/" + encodeURIComponent(sec) : "#/help"};

@@ -85,13 +85,14 @@ labmon wait    -c monitor.toml          # 每轮先与看板同步配置，再�
 labmon wait    -c monitor.toml --job 任务   # 同时等任务跑完（问看板、不连服务器）：都有结果时退出，全成功 0、其余 4（>5 个任务时打汇总并仅列变动/异常项）
 labmon wait    -c monitor.toml --take   # 一个项目只让一个会话等：别的会话已在等时 wait 以 3 退出；--take 改由本会话等（那边下一轮退出）
 
-labmon worker start srv-a               # 部署并启动 worker。本人私有独立机可自助操作，集群主机需要管理员令牌
-labmon worker add srv-a ROOT JOBS --project <id>   # 登记一条队列；之后改清单即可
-labmon worker add pool[:<池id>] ROOT JOBS --project <id>  # 交给共有型算力池（单池写 pool，docs/fleet.md「算力池」）
-labmon worker status srv-a | fit srv-a 任务名… | fit srv-a ROOT JOBS --list --project P | limit srv-a heavy=2 | rm srv-a ROOT JOBS | stop srv-a   # 查状态、试排、限流、移除登记或停止
-labmon pool pause pool:lab --minutes 30 --allow proj-a --reason "腾空四卡"  # 内网管理员，省略 --allow 全拦，也可把池入口换成主机 ID
-labmon pool resume pool:lab                    # 提前恢复该目标，在跑任务不受影响
-labmon pause <项目> [--until 11-10] [--now] [--host srv-a] | resume | focus <项目> --until … | unfocus | drain srv-a | undrain srv-a   # 临时指令（项目的缺省所有主机；--until：11-10、11-10 18:30、明天 9:00、+30m、+3h）
+labmon worker start srv-a               # 启 worker（私有独立机可自助，集群主机需管理员令牌）
+labmon worker add srv-a ROOT JOBS --project <id>   # 登记队列；之后改清单即可
+labmon worker add pool[:<池id>] ROOT JOBS --project <id>  # 算力池登记（裸 pool 自动同盘联合，docs/fleet.md）
+labmon worker status srv-a | fit srv-a 任务名… | fit srv-a ROOT JOBS --list --project P | limit srv-a heavy=2 | rm srv-a ROOT JOBS | stop srv-a   # 查状态、试排、限流、移除或停止
+labmon pool expand --preview              # 预览存量扩池（内网管理员，docs/api.md）
+labmon pool pause pool:lab --minutes 30 --allow proj-a --reason "腾空四卡"  # 暂停池/主机（内网管理员）
+labmon pool resume pool:lab                    # 提前恢复，不中断在跑任务
+labmon pause <项目> [--until 11-10] [--now] [--host srv-a] | resume | focus <项目> --until … | unfocus | drain srv-a | undrain srv-a   # 临时指令（缺省全部主机；--until 支持时刻或 +30m/+3h）
 labmon disk migrate-preview               # 只读预览命名存储域迁移，见 docs/deploy.md
 labmon disk public --json                  # 查可见存储域的公共资源和待清理标记
 labmon project init shared01 [项目]        # 建个人项目目录，列出公共资源

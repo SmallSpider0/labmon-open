@@ -179,6 +179,15 @@ def _preview_ext_hosts(ident) -> list[dict]:
     return ext_demo
 
 
+def _preview_pool_expand(snap: dict) -> dict:
+    """构造内网管理员离线预览 /api/pools/expand/preview 的合成数据（#1836 PR-2）。"""
+    from pages import snapshots as _sn
+    p_list = (snap.get("pool") or {}).get("pools") or []
+    p0 = p_list[0]["id"] if len(p_list) >= 1 else "pool-east"
+    p1 = p_list[1]["id"] if len(p_list) >= 2 else "pool-west"
+    return _sn.pool_expand_preview(p0, p1)
+
+
 def _preview_pool_options(kind: str, snap: dict, listing: dict) -> dict:
     """构造内网管理员离线预览 /api/pools/options.json 的假数据（#240）。"""
     p_list = (snap.get("pool") or {}).get("pools") or []
@@ -430,9 +439,11 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
             listing["people"] = sorted(registered)
         (out / "api" / "users.json").write_text(json.dumps(listing, ensure_ascii=False), encoding="utf-8")
         if entry == "lan":
-            # 仅内网管理员离线预览提供 /api/pools/options 假数据，验证新建/编辑抽屉交互且零 404（#240）
+            # 仅内网管理员离线预览提供 /api/pools/options 与 /api/pools/expand/preview 假数据，验证抽屉交互且零 404（#240、#1836）
             (out / "api" / "pools").mkdir(parents=True, exist_ok=True)
             (out / "api" / "pools" / "options.json").write_text(json.dumps(_preview_pool_options(kind, snap, listing), ensure_ascii=False), encoding="utf-8")
+            (out / "api" / "pools" / "expand").mkdir(parents=True, exist_ok=True)
+            (out / "api" / "pools" / "expand" / "preview.json").write_text(json.dumps(_preview_pool_expand(snap), ensure_ascii=False), encoding="utf-8")
             # 内网管理员离线预览提供 /api/host/maint 合成管理详情（#1369）
             hm_map = {}
             for h in snap.get("hosts") or []:
@@ -795,7 +806,9 @@ class Handler(SimpleHTTPRequestHandler):
              "/api/colab/drive-oauth-client": "/api/colab/drive-oauth-client.json",
              "/api/hosts": "/api/hosts.json",
              "/api/hosts/external/candidates": "/api/hosts/external/candidates.json",
-             "/api/pools/options": "/api/pools/options.json", "/api/ephemeral/usage": "/api/ephemeral/usage.json"}
+             "/api/pools/options": "/api/pools/options.json",
+             "/api/pools/expand/preview": "/api/pools/expand/preview.json",
+             "/api/ephemeral/usage": "/api/ephemeral/usage.json"}
     prefix = ""                                     # --prefix：上面几条也挂在前缀下
 
     def _send_json(self, status: int, obj: dict, *, etag_prefix: str = "") -> None:
@@ -1368,8 +1381,65 @@ class Handler(SimpleHTTPRequestHandler):
         me_path.write_text(json.dumps(me, ensure_ascii=False), encoding="utf-8")
         return self._send_json(200, {"msg": "已更新推送偏好（离线预览）", "push": nxt})
 
+    def _post_pool_expand(self, req: dict, *, cancel: bool = False) -> None:
+        fp = Path(self.translate_path(self.prefix + "/api/pools/expand/preview.json"))
+        if not fp.is_file():
+            return self._send_json(404, {"error": "当前入口不提供内网管理操作"})
+        items = req.get("items")
+        drain_running = req.get("drain_running", False)
+        if not isinstance(items, list) or not 1 <= len(items) <= 20 or type(drain_running) is not bool:
+            return self._send_json(400, {"error": "每批须选 1 至 20 份，drain_running 须为布尔值"})
+        seen: set[tuple] = set()
+        for it in items:
+            if (not isinstance(it, dict)
+                    or not all(isinstance(it.get(k), str) and it[k] for k in ("project", "pool", "root", "jobs", "revision"))
+                    or not isinstance(it.get("target_pools"), list) or not it["target_pools"]
+                    or not all(isinstance(pid, str) and pid for pid in it["target_pools"])):
+                return self._send_json(400, {"error": "请提交不重复的完整预览身份"})
+            key = (it["project"], it["pool"], it["root"], it["jobs"])
+            if key in seen:
+                return self._send_json(400, {"error": "请提交不重复的完整预览身份"})
+            seen.add(key)
+        data = json.loads(fp.read_text(encoding="utf-8"))
+        cur_items = data.get("items") or []
+        by_key = {(x["project"], x["pool"], x["root"], x["jobs"]): x for x in cur_items}
+        results, remove_keys = [], set()
+        for it in items:
+            key = (it["project"], it["pool"], it["root"], it["jobs"])
+            cur = by_key.get(key)
+            if not cur or cur.get("revision") != it["revision"] or cur.get("target_pools") != it["target_pools"]:
+                results.append({**it, "auto_expand": False, "status": "skipped", "reason": "登记或资格已变化，请重新预览"})
+                continue
+            if cancel:
+                if cur.get("status") == "draining":
+                    cur["status"] = "running"
+                    cur["reason"] = "在跑任务结束后可扩池"
+                    results.append({**cur, "status": "cancelled", "reason": "已取消排空"})
+                else:
+                    results.append({**cur, "status": "skipped", "reason": "登记或资格已变化，请重新预览"})
+            elif cur.get("status") == "ready":
+                remove_keys.add(key)
+                results.append({**cur, "status": "expanded", "reason": "已扩池"})
+            elif cur.get("status") == "running":
+                if drain_running:
+                    cur["status"] = "draining"
+                    cur["reason"] = "停止补位，等待在跑任务结束"
+                    results.append({**cur})
+                else:
+                    results.append({**cur})
+            else:
+                results.append({**cur})
+        data["items"] = [x for x in cur_items if (x["project"], x["pool"], x["root"], x["jobs"]) not in remove_keys]
+        fp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        return self._send_json(200, {"items": results})
+
     def do_POST(self):
         u = urlsplit(self.path)
+        if u.path in (self.prefix + "/api/pools/expand/apply", self.prefix + "/api/pools/expand/cancel"):
+            req = self._read_json_body()
+            if req is None:
+                return self._send_json(400, {"error": "无效 JSON"})
+            return self._post_pool_expand(req, cancel=u.path.endswith("/cancel"))
         if u.path == self.prefix + "/api/push":
             req = self._read_json_body()
             if req is None:

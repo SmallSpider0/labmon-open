@@ -4919,6 +4919,34 @@ def project_joint() -> dict:
     return p
 
 
+def pool_expand_preview(p0: str = "pool-east", p1: str = "pool-west") -> dict:
+    """存量单池扩池预览合成数据（#1836 PR-2 离线预览与回归测试复用）。"""
+    target = [p0, p1]
+    return {
+        "limit": 20,
+        "items": [
+            {"project": "proj-a", "pool": p0, "root": "/example/proj-a", "jobs": "exp_ready.txt",
+             "target_pools": target, "auto_expand": False, "revision": "rev-ready-01",
+             "status": "ready", "reason": "可立即扩池"},
+            {"project": "proj-a", "pool": p1, "root": "/example/proj-a", "jobs": "exp_auto.txt",
+             "target_pools": target, "auto_expand": True, "revision": "rev-ready-02",
+             "status": "ready", "reason": "可立即扩池"},
+            {"project": "proj-b", "pool": p0, "root": "/example/proj-b", "jobs": "exp_running.txt",
+             "target_pools": target, "auto_expand": False, "revision": "rev-run-01",
+             "status": "running", "reason": "在跑任务结束后可扩池"},
+            {"project": "proj-b", "pool": p1, "root": "/example/proj-b", "jobs": "exp_draining.txt",
+             "target_pools": target, "auto_expand": False, "revision": "rev-drain-01",
+             "status": "draining", "reason": "停止补位，等待在跑任务结束"},
+            {"project": "proj-a", "pool": p0, "root": "/example/proj-a", "jobs": "exp_blocked.txt",
+             "target_pools": target, "auto_expand": False, "revision": None,
+             "status": "blocked", "reason": "请先升级池内所有 worker，再扩池"},
+            {"project": "proj-b", "pool": p0, "root": "/example/proj-b", "jobs": "exp_locked.txt",
+             "target_pools": [], "auto_expand": False, "revision": None,
+             "status": "skipped", "reason": "已明确锁定单池"},
+        ],
+    }
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,

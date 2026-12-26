@@ -292,18 +292,17 @@ def _dom_key(home: str) -> tuple:
 def config_change(old: str, new: str) -> Iterator[None]:
     """在唯一配置写口识别成员、池归属和目录变化。未启用联合登记的盘不增加远端操作。"""
     from . import joint
-    if not joint.index_file().exists():
-        yield
-        return
     before, after = tomllib.loads(old), tomllib.loads(new)
     prev, curr = before.get("pools", {}), after.get("pools", {})
     keys = ("hosts", "owner", "members", "user_root_prefix")
     affected = {p for p in prev if any(prev[p].get(k) != curr.get(p, {}).get(k) for k in keys)}
     hs = {h["id"]: h for h in after.get("hosts", [])}
     changed = {h["id"] for h in before.get("hosts", []) if h != hs.get(h["id"])}
-    affected.update(p for p, cfg in prev.items() if changed.intersection(cfg["hosts"]))
+    affected.update(p for p, cfg in prev.items() if isinstance(cfg, dict) and changed.intersection(cfg.get("hosts", ())))
     with joint.change(pools=affected, deleted=prev.keys() - curr.keys()):
         yield
+        from . import expand
+        expand.invalidate(affected | (curr.keys() - prev.keys()))
 
 
 def submission_groups(sc: dict, pm: dict, who: CF.Actor | None = None) -> list[list[str]]:

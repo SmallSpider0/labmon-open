@@ -302,11 +302,11 @@ def _reg_cmd(h: dict) -> str:
             f"echo \"{REG} {JOINT_KEY} ${{f##*/}}\"; cat \"$f\"; echo; done; ")
 
 
-REG_KEYS = ("root", "jobs", "project", "stop", "gpus", "auto_expand")     # 登记的全局视图里一条登记带的字段（状态里的 queues 与登记文件共有的）
+REG_KEYS = ("root", "jobs", "project", "stop", "gpus", "auto_expand", "pool_locked")     # 登记的全局视图里一条登记带的字段（状态里的 queues 与登记文件共有的）
 
 
 def _reg_fields(reg: dict) -> dict:
-    return {k: reg.get(k) for k in REG_KEYS if k != "auto_expand" or reg.get(k) is True}
+    return {k: reg.get(k) for k in REG_KEYS if k not in ("auto_expand", "pool_locked") or reg.get(k) is True}
 
 
 def _parse_regs(text: str, *, strict: bool = False) -> dict:
@@ -1669,8 +1669,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         if board := PO.shared_board(h, e, t, context=stats_ctx, pool_map=pm_init):
             e["shared_board"] = board
         hosts.append(e)
-    hosts = PV.hosts(hosts)
-    JT.refresh({"hosts": hosts}, use_ssh=use_ssh)
+
     eph_regs: list[dict] = []
     eph_hosts, eph_ended = EP.overview_hosts(projects, prog, colors, t, put_fn=put, out_regs=eph_regs)     # 在线的是主机；刚结束的只留记录（#677/#739）
     per_host: dict[str, list[str]] = {}
@@ -1684,6 +1683,16 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         t,
     )
     regs, _ = QCTL.removed_regs(regs, t, grace=REG_GONE_S, confirm=True)
+    if use_ssh and lan["ok"]:
+        from . import expand
+        batch_snap = dict(hosts=hosts, regs=regs)
+        try:
+            expand.tick(batch_snap)
+            regs = batch_snap["regs"]
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            log("扩池状态未确认，等待下一轮采集")
+    JT.refresh({"hosts": hosts}, use_ssh=use_ssh)
+    hosts = PV.hosts(hosts)
     _, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups, per_user=per_user,
                                                user_groups=user_notice_groups, host_active=host_active, regs=regs,
                                                reserved_colors=manual_cols, lan_ok=lan["ok"])
