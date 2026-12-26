@@ -94,7 +94,7 @@
 | 82 | 弹窗选将来时刻控件 | `whenPick` | [→](concepts/ui.md#c82) |
 | 83 | 主机名三种写法 | `hostShort`、`h.label`、`fName` | [→](concepts/ui.md#c83) |
 | 84 | 工作台项目名与主机操作波及项目 | `projName`、`affects` | [→](concepts/ui.md#c84) |
-| 85 | 项目车道来源 | `collect.reg_queues` / `reg_sig` / `lanes_cfg` / `_prune_out_of_scope_hosts` / `_quiet` / `_is_done_lane` / `_sync_returned_done` / `_prune_dead_reg_lanes` | [→](concepts/worker.md#c85) |
+| 85 | 项目车道来源、收起与终态缓存 | `probe._terminal_state`、`collect.reg_queues` / `reg_sig` / `lanes_cfg` / `_prune_out_of_scope_hosts` / `_quiet` / `_is_done_lane` / `_sync_returned_done` / `_prune_dead_reg_lanes` | [→](concepts/worker.md#c85) |
 | 86 | 车道名与车道所属计划项 | `collect._lane_specs` | [→](concepts/worker.md#c86) |
 | 87 | 运行格/池车道实际落机归属 | `probe.py` | [→](concepts/pool.md#c87) |
 | 88 | 给 `labmon wait` 的全局唤醒消息与非阻塞通知分类 | 全局快照 `wake` | [→](concepts/core.md#c88) |
