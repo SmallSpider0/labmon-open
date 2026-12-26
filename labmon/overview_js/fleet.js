@@ -550,7 +550,11 @@ function standaloneMetaInvalidate() {
   STANDALONE_META.at = 0;
   STANDALONE_META.load = false;
   STANDALONE_META.err = null;
-  if (typeof etagClear === "function") etagClear("api/hosts");
+  if (typeof etagClear === "function") {
+    etagClear("api/hosts");
+    etagClear("api/hosts:default");
+    etagClear("api/hosts:all");
+  }
 }
 function standaloneMetaOf(id) {
   return (id && STANDALONE_META.at > 0 && STANDALONE_META.byId[id]) || null;
@@ -569,12 +573,12 @@ function standaloneMetaNeed() {
 }
 async function standaloneLoad() {
   if (STANDALONE_META.load || !LIVE || !ME) return;
-  const gen = STANDALONE_META.gen;
+  const gen = STANDALONE_META.gen, sc = viewScope();
   STANDALONE_META.load = true;
   STANDALONE_META.at = Date.now();
   let unchanged = false;
   try {
-    const res = await etagFetch("api/hosts", "api/hosts", {retry: true});
+    const res = await etagFetch(withScope("api/hosts", sc), `api/hosts:${sc}`, {retry: true});
     if (gen !== STANDALONE_META.gen) return;
     if (res.notModified) {
       unchanged = true;
@@ -980,7 +984,7 @@ function hostSharingSummary(h, meta = null) {
 const HMAINT = {byHost: {}, busy: "", msg: null, err: null};
 const HMAINT_LAN_TIP_KEY = "admin.host_maint_lan_tip";
 function canHostMaint(h) {
-  if (!h || isEphemeralHost(h) || !hostSupports(h, "host_maint").ok) return false;
+  if (!h || isEphemeralHost(h) || isReadonlyHost(h) || !hostSupports(h, "host_maint").ok) return false;
   if (!LIVE || !ME?.admin || ME.entry !== "lan" || !ME.scopes?.includes("admin")) return false;
   if (h.owner && String(ME.name || "").toLowerCase() !== String(h.owner).toLowerCase()) return false;
   return true;
@@ -1190,11 +1194,12 @@ function hostDrawer(id) {
   const now = D.generated || Date.now() / 1000;
   const c = hostCaps(h), isEph = c.source === "ephemeral", isLoc = c.home?.[0] === "local";
   const selfView = LIVE && ME && !ME.admin, isAdm = !LIVE || !!ME?.admin;
+  const roPersonal = isOtherPersonalHost(h), roHost = isReadonlyHost(h);
   const info = h.status?.info || {}, run = jobsOf(h), wait = h.status?.waiting || [];
   if (isLoc) standaloneMetaNeed();
-  if (canHostMaint(h)) hostMaintNeed(h.id);
+  if (!roHost && canHostMaint(h)) hostMaintNeed(h.id);
   const meta = isLoc ? standaloneMetaOf(h.id) : null;
-  const srv = !isEph && !isLoc ? srvForHost(h) : null;
+  const srv = !roHost && !isEph && !isLoc ? srvForHost(h) : null;
   const canSrv = !!(srv && (!selfView || !h.pool_id));
 
   // 1. 概况固定 5 项：状态 / 标签 / 到期 / 盘 / 归属与共享
@@ -1282,7 +1287,9 @@ function hostDrawer(id) {
   const fullPageHref = `#/host/${encodeURIComponent(h.id)}`;
   const fullPageLbl = t("member.sh_hd_open_page");
   const fullPageItem = {label: fullPageLbl, ico: "server", href: fullPageHref};
-  if (isEph) {
+  if (roHost) {
+    acts.push(`<a class="btn mini-btn" href="${fullPageHref}">${esc(fullPageLbl)}</a>`);
+  } else if (isEph) {
     const sp = ephStopPop(h, "host-drw");
     if (sp) acts.push(sp);
     acts.push(`<a class="btn mini-btn" href="${fullPageHref}">${esc(fullPageLbl)}</a>`);
@@ -1364,15 +1371,20 @@ function hostDrawer(id) {
     else if (scm || h.borrow) feedback += fErr();
   }
 
-  const canQ = !isEph && hostSupports(h, "queue").ok;
+  const canQ = !roHost && !isEph && hostSupports(h, "queue").ok;
+  const roBanner = roPersonal
+    ? `<div class="lanbar ro-notice" data-host-ro="1"><b>${esc(t("common.hst_other_ro_banner"))}</b></div>`
+    : roHost
+    ? `<div class="lanbar ro-notice" data-host-ro="1"><b>${esc(t("common.hst_other_ro_tag"))}</b></div>`
+    : "";
   const alHtml = alertBox(alertsOf(h), ST.get("agal", false));
-  const rnHtml = !isEph && hostSupports(h, "platform_renew").ok ? renewCard(h) : "";
-  const hmHtml = hostMaintSec(h, now);
-  const adHtml = h.status && canQ ? adoptCard(h) : "";
+  const rnHtml = !roHost && !isEph && hostSupports(h, "platform_renew").ok ? renewCard(h) : "";
+  const hmHtml = !roHost ? hostMaintSec(h, now) : "";
+  const adHtml = !roHost && h.status && canQ ? adoptCard(h) : "";
   const av = `<span class="fav">${icon(c.link === "push" ? "cloud" : "server")}<span class="cdot" style="background:${hostDot(h)}"></span></span>`;
-  return dHead(av, esc(h.label || h.id), esc(h.id), dNav(hostOrder(), h.id), ` ${hostStateBadge(h, now)}`)
+  return dHead(av, esc(h.label || h.id), esc(h.id), dNav(hostOrder(), h.id), ` ${hostStateBadge(h, now)}${roPersonal ? ` <span class="badge b-mute tag-sm">${esc(t("common.hst_personal_owner_tag", {name: h.owner || t("common.hst_other_ro_tag")}))}</span>` : ""}`)
     + `<div class="db">
-      ${alHtml}${rnHtml}${hmHtml}${adHtml}
+      ${roBanner}${alHtml}${rnHtml}${hmHtml}${adHtml}
       ${dSec(esc(t("member.sh_sec_summary")), kvHtml(kv) + detailFold + `<div class="rn">${acts.join("")}</div>` + feedback)}
       ${canSrv ? srvNowSec(srv) : hostNowSec(h)}
       ${hostWorkSec(h, {srv: canSrv ? srv : null})}
@@ -1667,7 +1679,7 @@ const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n =>
   grab: (sub = "") => "#/hosts/scm/grab" + (sub ? "/" + encodeURIComponent(sub) : ""),
   renew: (id = "") => "#/hosts/scm/renew" + (id ? "/" + encodeURIComponent(id) : ""),
   merge: (sub = "") => "#/hosts/scm/merge" + (sub ? "/" + encodeURIComponent(sub) : ""),
-            proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", newproj: () => "#/project/new", homeCustom: () => "#/home/custom",
+            proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", otherProjs: () => "#/other-projects", newproj: () => "#/project/new", homeCustom: () => "#/home/custom",
             kpi: id => "#/kpi/" + encodeURIComponent(id),
             colabEdit: (id, section = "") => "#/colab/edit/" + encodeURIComponent(id) + (section ? "/" + encodeURIComponent(section) : ""),
             colaboauth: () => "#/colab/drive-oauth",
@@ -1714,6 +1726,7 @@ function dBackLabel(hash) {
   if (d.k === "colabevents") return t("member.sh_db_colab_events");
   if (d.k === "logtail") return t("member.sh_db_logtail");
   if (d.k === "arch") return t("common.nav_archive");
+  if (d.k === "otherproj") return t("common.nav_other_projects_short");
   if (d.k === "announce") return t("common.nav_announcements");
   if (d.k === "homecust") return t("member.sh_db_homecust");
   if (d.k === "kpi") {

@@ -36,8 +36,8 @@ const COLAB_MANUAL_STOPPING = {}; // manualKey -> 手工实例停止在途（sen
 let COLAB_MANUAL_STOP_ASK = null; // 当前展开内联二次确认的手工实例 key
 /** @type {any} */
 let COLAB_GRAB_CLOCK = null;
-/** @type {{user: string | null, invitations: any[] | null, myDriveByPool: Record<string, any>, loading: boolean, loaded: boolean, err: string | null, at: number, reqId: number, busyKey: string | null, snapCount: number | null}} */
-const COLAB_LIVE = {user: null, invitations: null, myDriveByPool: {}, loading: false, loaded: false, err: null, at: 0, reqId: 0, busyKey: null, snapCount: null};
+/** @type {{user: string | null, scope: string, invitations: any[] | null, myDriveByPool: Record<string, any>, loading: boolean, loaded: boolean, err: string | null, at: number, reqId: number, busyKey: string | null, snapCount: number | null}} */
+const COLAB_LIVE = {user: null, scope: "", invitations: null, myDriveByPool: {}, loading: false, loaded: false, err: null, at: 0, reqId: 0, busyKey: null, snapCount: null};
 /** 零池双路径引导卡当前展开的角色（null=默认收起，"member"|"owner"=展开对应分步骤清单）。 @type {"member" | "owner" | null} */
 let COLAB_GUIDE_ROLE = null;
 /** 就地 Google 邮箱微表单状态（供零池引导卡与池内成员清单共用，退登/切号随 colabClearSensitive 清空）。 @type {{editingKey: string | null, drafts: Record<string, string>, touched: Record<string, boolean>}} */
@@ -247,6 +247,7 @@ function colabDriveShareMeta(ds) {
 function colabClearSensitive() {
   COLAB_LIVE.reqId += 1;
   COLAB_LIVE.user = null;
+  COLAB_LIVE.scope = "";
   COLAB_LIVE.invitations = null;
   COLAB_LIVE.myDriveByPool = {};
   COLAB_LIVE.loading = false;
@@ -379,8 +380,8 @@ function colabMyDriveOf(p) {
 /** 在 #/colab 按需拉取实时邀请与本人目录链接（GET /api/colab/pools，失败回落 /api/colab/invitations）。 @param {boolean} [force] */
 async function colabEnsureLive(force = false) {
   if (!LIVE || !ME?.name) return;
-  const reqUser = ME.name;
-  if (COLAB_LIVE.user && COLAB_LIVE.user !== reqUser) {
+  const reqUser = ME.name, reqScope = viewScope();
+  if ((COLAB_LIVE.user && COLAB_LIVE.user !== reqUser) || (COLAB_LIVE.scope && COLAB_LIVE.scope !== reqScope)) {
     COLAB_LIVE.invitations = null;
     COLAB_LIVE.myDriveByPool = {};
     COLAB_LIVE.loaded = false;
@@ -390,18 +391,19 @@ async function colabEnsureLive(force = false) {
   const now = Date.now();
   const snapCnt = colabSnapInvitationCount();
   if (!force) {
-    if (COLAB_LIVE.loading && COLAB_LIVE.user === reqUser) return;
+    if (COLAB_LIVE.loading && COLAB_LIVE.user === reqUser && COLAB_LIVE.scope === reqScope) return;
     const snapFresh = snapCnt === null || COLAB_LIVE.snapCount === snapCnt;
-    if ((COLAB_LIVE.loaded || COLAB_LIVE.at > 0) && COLAB_LIVE.user === reqUser && snapFresh && now - COLAB_LIVE.at < 15000) return;
+    if ((COLAB_LIVE.loaded || COLAB_LIVE.at > 0) && COLAB_LIVE.user === reqUser && COLAB_LIVE.scope === reqScope && snapFresh && now - COLAB_LIVE.at < 15000) return;
   }
   const reqId = ++COLAB_LIVE.reqId;
   COLAB_LIVE.user = reqUser;
+  COLAB_LIVE.scope = reqScope;
   COLAB_LIVE.loading = true;
   COLAB_LIVE.err = null;
   try {
-    let r = await api("api/colab/pools", {cache: "no-store"});
+    let r = await api(withScope("api/colab/pools", reqScope), {cache: "no-store"});
     let j = await r.json().catch(() => ({}));
-    if (COLAB_LIVE.reqId !== reqId || ME?.name !== reqUser) return;
+    if (COLAB_LIVE.reqId !== reqId || ME?.name !== reqUser || viewScope() !== reqScope) return;
     if (!r.ok && r.status !== 409 && r.status !== 401) {
       r = await api("api/colab/invitations", {cache: "no-store"});
       j = await r.json().catch(() => ({}));
@@ -891,15 +893,17 @@ function colabMemberLookup(map, user, fallback = 0) {
   return fallback;
 }
 
+function colabIsObserver(p) {
+  return !!(p && (p.role === "observer" || (!p.is_owner && objReadonly(p) && p.role !== "member")));
+}
+
 /**
- * 统一判定当前登录用户是否有权修改 Colab 池成员权重（对齐后端 pools.can_manage_weights）。
+ * 统一判定当前登录用户是否有权修改 Colab 池成员权重（严格对齐后端 can_manage_pool：仅池主本人）。
  * @param {any} p
  */
 function colabCanManageWeights(p) {
-  if (!p) return false;
-  if (p.is_owner) return true;
-  if (!LIVE || !ME || ME.write === false) return false;
-  return ME.role === "admin" && Array.isArray(ME.scopes) && ME.scopes.includes("admin");
+  if (!p || objReadonly(p) || colabIsObserver(p)) return false;
+  return !!p.is_owner && (!LIVE || (!!ME && ME.write !== false));
 }
 
 /**
@@ -1962,10 +1966,8 @@ function colabPruneAccess() {
   }
   if (WLT && !logTailVisible(WLT.q)) logTailLeave();
   for (const key of Object.keys(COLAB_SER)) {
-    if (!colabPoolVisible(key.slice(0, key.lastIndexOf(":")))) delete COLAB_SER[key];
-  }
-  for (const key of Object.keys(COLAB_SER)) {
-    if (!colabPoolVisible(key.slice(0, key.lastIndexOf(":")))) {
+    const rest = key.replace(/^(?:default|all):/, "");
+    if (!colabPoolVisible(rest.slice(0, rest.lastIndexOf(":")))) {
       delete COLAB_SER[key];
       if (typeof etagClear === "function") etagClear(`cser:${key}`);
     }
@@ -2014,7 +2016,7 @@ function colabHistClear(resetFocus = false) {
 function colabSeriesData(pid, range) {
   const offline = D?._colab_series?.[pid]?.[range];
   if (offline) return {data: offline, busy: false, err: null};
-  const e = COLAB_SER[`${pid}:${range}`];
+  const e = COLAB_SER[`${viewScope()}:${pid}:${range}`];
   return e ? {data: e.data, busy: !!e.busy, err: e.err} : {data: null, busy: false, err: null};
 }
 /**
@@ -2023,7 +2025,7 @@ function colabSeriesData(pid, range) {
  */
 function scheduleColabSeriesPrewarm(pid) {
   if (!LIVE || !pid || D?._colab_series?.[pid]?.["7d"]) return;
-  const k7 = `${pid}:7d`, cur7 = COLAB_SER[k7];
+  const k7 = `${viewScope()}:${pid}:7d`, cur7 = COLAB_SER[k7];
   if (cur7 && (cur7.busy || (cur7.data && Date.now() - cur7.at < 60000))) return;
   if (COLAB_SER_PREWARM[pid]) clearTimeout(COLAB_SER_PREWARM[pid]);
   const delay = typeof PSER_PREWARM_DELAY_MS === "number" ? PSER_PREWARM_DELAY_MS : 180;
@@ -2042,7 +2044,7 @@ function scheduleColabSeriesPrewarm(pid) {
 function ensureColabSeries(pid, range, force = false, opts = {}) {
   if (D?._colab_series?.[pid]?.[range]) return;
   if (!LIVE) return;
-  const key = `${pid}:${range}`, etagKey = `cser:${key}`, now = Date.now(), cur = COLAB_SER[key];
+  const sc = viewScope(), key = `${sc}:${pid}:${range}`, etagKey = `cser:${key}`, now = Date.now(), cur = COLAB_SER[key];
   if (!force && cur) {
     if (cur.busy) return;
     if (cur.data && now - cur.at < 60000) return;
@@ -2053,7 +2055,7 @@ function ensureColabSeries(pid, range, force = false, opts = {}) {
   const seq = ++COLAB_SER_SEQ;
   const request = {data: prevData, busy: true, err: null, at: now, seq};
   COLAB_SER[key] = request;
-  const url = `${colabPoolApi(pid, "/series")}?range=${encodeURIComponent(range)}`;
+  const url = withScope(`${colabPoolApi(pid, "/series")}?range=${encodeURIComponent(range)}`, sc);
   etagFetch(url, etagKey, {retry: true}).then(res => {
     if (COLAB_SER[key] !== request) return;
     COLAB_SER[key] = {data: res.notModified ? prevData : (res.body || null), busy: false, err: null, at: Date.now(), seq};
@@ -2713,6 +2715,7 @@ function colabManualRowsHtml(src, pid, sm, isOwner = false) {
  * @param {number} [now]
  */
 function colabManualAdoptBanner(p, now = (D?.generated || Date.now() / 1000)) {
+  if (colabIsObserver(p)) return "";
   const list = colabManualSessions(p);
   const isOwner = !!p?.is_owner;
   if (!list.length) {
@@ -3382,7 +3385,7 @@ function colabRacksSec(p, liveEntries, now) {
     const {ltBtn, stopKeepBtn, canPoolKill, relBtn: taskRelease} = colabRackActions(p, hid,
       {qProj, qJobs, qJob, qAid, isManaged, wcActive, curJ, h, shared});
     let relBtn = taskRelease;
-    if (isManaged && wc?.state === "warm_idle" && LIVE && p.is_owner && ME?.write !== false) {
+    if (isManaged && wc?.state === "warm_idle" && LIVE && p.is_owner && !colabIsObserver(p) && ME?.write !== false) {
       const wSpec = colabWarmReleaseSpec(p, wc, hid, label);
       if (wSpec) {
         relBtn = popMenu(
@@ -3401,7 +3404,7 @@ function colabRacksSec(p, liveEntries, now) {
       relBtn = `<button type="button" class="btn mini-btn" disabled ${tip(t("colab.rack_draining_btn_tip"))}>${esc(t("colab.rack_st_draining"))}</button>`;
     } else if (isManaged && !canPoolKill && wc?.state !== "warm_idle" && LIVE && p.is_owner) {
       relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip(t("colab.rack_unk_btn_tip"))}>${esc(t("colab.rack_release"))}</button>`;
-    } else if (!isManaged && h && !h.colab_pool && D.hosts?.includes(h)) {
+    } else if (!isManaged && !colabIsObserver(p) && h && !h.colab_pool && !isReadonlyHost(h) && D.hosts?.includes(h)) {
       relBtn = ephStopPop(h, "colab", t("colab.rack_release"));
     }
     // 运行中热卡：直接展示估算单价 CU/h 与 max_cu / timeout_min 保护余量；空闲热卡展示参考单价与空闲自动释卡余量；池主附加实例离线兜底与抢救状态
@@ -3568,7 +3571,7 @@ async function loadColabLedger(pid, opts = {}) {
   const qs = new URLSearchParams({limit: String(limit)});
   if (winSec > 0) qs.set("since", String(Math.floor(now - winSec)));
   try {
-    const r = await api(`${colabPoolApi(pid, "/ledger")}?${qs.toString()}`, {cache: "no-store"});
+    const r = await api(withScope(`${colabPoolApi(pid, "/ledger")}?${qs.toString()}`), {cache: "no-store"});
     const j = await r.json().catch(() => ({}));
     if (COLAB_LEDGER[pid] !== st || st.reqId !== reqId) return;
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
@@ -3783,7 +3786,7 @@ function loadColabQueueMore(pid, {foldKey = "", sync = false} = {}) {
         : Math.max(st.wantCount || baseLen, curShown + COLAB_Q_PAGE);
       if (!sync) st.wantCount = targetCount;
       const fetchJson = async (off, lim) => {
-        const r = await api(`${colabPoolApi(pid, "/queue")}?offset=${off}&limit=${lim}`, {cache: "no-store"});
+        const r = await api(withScope(`${colabPoolApi(pid, "/queue")}?offset=${off}&limit=${lim}`), {cache: "no-store"});
         const j = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
         return j;
@@ -3860,7 +3863,7 @@ const COLAB_TL_MODE = Object.create(null);
 const COLAB_TL_FIT_W = Object.create(null);
 /** @type {Record<string, {a: number, b: number}>} */
 const COLAB_TL_VIEW = Object.create(null);
-/** @type {Record<string, {data: any | null, loadedDays: number, reqDays: number, busy: boolean, err: string | null, req: number, snapGen: any, loadedGen: any, at: number, failedDays: number | null, failedAt: number, failedGen: any}>} */
+/** @type {Record<string, {data: any | null, loadedDays: number, reqDays: number, busy: boolean, err: string | null, req: number, snapGen: any, loadedGen: any, at: number, failedDays: number | null, failedAt: number, failedGen: any, scope: string}>} */
 const COLAB_TL_HIST = Object.create(null);
 /** @type {Record<string, {L: number, PW: number, W: number, t0: number, t1: number}>} */
 const COLAB_TL_GEOM = Object.create(null);
@@ -4109,7 +4112,7 @@ function ensureColabTimeline(p, needDays, force = false) {
     st = COLAB_TL_HIST[pid] = {
       data: null, loadedDays: 0, reqDays: 0, busy: false, err: null, req: 0,
       snapGen: null, loadedGen: null, at: 0,
-      failedDays: null, failedAt: 0, failedGen: null,
+      failedDays: null, failedAt: 0, failedGen: null, scope: "",
     };
   }
   if (!force) {
@@ -4117,18 +4120,19 @@ function ensureColabTimeline(p, needDays, force = false) {
     if (st.data && st.loadedDays >= tier && st.snapGen === gen) return;
     if (st.failedDays === tier && st.failedGen === gen && nowMs - st.failedAt < 15000) return;
   }
-  const etagKey = `ctl:${pid}:${tier}`;
-  if (force || !st.data || st.loadedDays !== tier) etagClear(etagKey);
+  const sc = viewScope(), etagKey = `ctl:${sc}:${pid}:${tier}`;
+  if (force || !st.data || st.loadedDays !== tier || st.scope !== sc) etagClear(etagKey);
   const req = ++COLAB_TL_FETCH_SEQ;
   st.req = req;
   st.reqDays = tier;
+  st.scope = sc;
   st.busy = true;
   st.err = null;
   st.snapGen = gen;
   const prevData = st.data;
   const prevLoaded = st.loadedDays;
   const prevLoadedGen = st.loadedGen;
-  const url = `${colabPoolApi(pid, "/timeline")}?days=${encodeURIComponent(String(tier))}`;
+  const url = withScope(`${colabPoolApi(pid, "/timeline")}?days=${encodeURIComponent(String(tier))}`, sc);
   etagFetch(url, etagKey, {retry: true}).then(res => {
     if (COLAB_TL_HIST[pid] !== st || st.req !== req || !colabPoolVisible(pid)) return;
     st.busy = false;
@@ -5706,7 +5710,7 @@ function colabOwnerChecklistSec(p, liveEntries, now) {
  * @param {Array<{host: any, wc: any, id: string}>} liveEntries
  */
 function colabMemberChecklistSec(p, liveEntries) {
-  if (!p || p.is_owner) return "";
+  if (!p || p.is_owner || colabIsObserver(p)) return "";
   const myDrive = colabMyDriveOf(p);
   const dm = myDrive ? colabDriveShareMeta(myDrive) : null;
   const hasAct = colabMemberHasActivity(p, liveEntries);
@@ -5800,6 +5804,30 @@ function colabMemberChecklistSec(p, liveEntries) {
  * @param {any} p
  */
 function colabPoolHeaderActs(p) {
+  if (colabIsObserver(p)) {
+    const pid = p.pool_id;
+    const obsItems = [
+      {
+        label: t("colab.obs_details_only"),
+        sub: t("colab.hd_pool_details_sub"),
+        ico: "list",
+        drw: DH.colabEdit(pid),
+      },
+      {
+        label: t("colab.hd_cu_detail"),
+        sub: t("colab.hd_cu_detail_sub_mem"),
+        ico: "list",
+        drw: DH.colabCu(pid),
+      },
+      {
+        label: t("colab.ev_drw_title"),
+        sub: t("colab.hd_events_sub"),
+        ico: "clock",
+        drw: DH.colabEvents(pid),
+      },
+    ];
+    return popMenu("colab-pool-more", pid, {label: t("colab.btn_more"), cls: "mini-btn", ariaLabel: t("colab.hd_pool_more_aria", {label: p.label || pid})}, obsItems);
+  }
   const shared = colabIsShared(p);
   const pid = p.pool_id;
   const grabBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}${esc(t("colab.hd_grab_policy"))}</button>`;
@@ -5927,7 +5955,8 @@ function colabGrabProgressSec(p, now) {
     return `<div class="lanbar${att.tripped ? " bad" : ""} colab-att-bar"><b>${esc(colabGrabAttTitle(att))}</b><span>${esc(colabFriendlyErr(att.msg, t("colab.gp_fallback_tip")))}</span><span class="sp"></span><button type="button" class="btn mini-btn pri" data-drw="${esc(DH.colabGrab(p.pool_id))}">${esc(t("colab.gp_view_recover"))}</button></div>`;
   }
   const isOwner = !!p.is_owner;
-  const canWriteGrab = isOwner && LIVE && ME?.write !== false;
+  const isObs = colabIsObserver(p);
+  const canWriteGrab = isOwner && !isObs && LIVE && ME?.write !== false;
   const busy = !!COLAB_GRAB_BUSY[p.pool_id];
   const nextInfo = colabGrabNextInfo(gp, now, p);
   const hasAtt = !!(att && !att.paused_only) || gp.lease_frozen || gp.has_reconcile_attention;
@@ -5979,7 +6008,7 @@ function colabGrabProgressSec(p, now) {
   const unfreezeBtn = gp.lease_frozen && canWriteGrab
     ? `<button type="button" class="btn mini-btn pri" data-cp-act="grab-unfreeze" data-cpid="${esc(p.pool_id)}"${busy ? " disabled" : ""}>${esc(t("colab.gp_unfreeze"))}</button>`
     : "";
-  const drawerBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(p.pool_id))}">${isOwner ? `${icon("zap")}${esc(t("colab.hd_grab_policy"))}` : esc(t("colab.gp_view_detail"))}</button>`;
+  const drawerBtn = isObs ? "" : `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(p.pool_id))}">${isOwner ? `${icon("zap")}${esc(t("colab.hd_grab_policy"))}` : esc(t("colab.gp_view_detail"))}</button>`;
   const sm = colabSupplyMeta(p, now);
   const actCtx = {
     canManage: canWriteGrab,
@@ -6113,7 +6142,7 @@ function colabInvitationsSec() {
  * @param {any} p
  */
 function colabMyDriveStrip(p) {
-  if (!p || p.is_owner) return "";
+  if (!p || p.is_owner || colabIsObserver(p)) return "";
   const myDrive = colabMyDriveOf(p);
   if (!myDrive) return "";
   const dm = colabDriveShareMeta(myDrive);
@@ -6261,7 +6290,7 @@ function colabDriveSetupStrip(p) {
  * @param {any} p
  */
 function colabLeavePoolSpec(p) {
-  if (!p || p.is_owner) return null;
+  if (!p || p.is_owner || colabIsObserver(p)) return null;
   const canLeave = !LIVE || !!ME?.account;
   const popKey = JSON.stringify(["leave-pool", p.pool_id]);
   const attrs = `data-cp-act="leave-pool" data-cpid="${esc(p.pool_id)}"`;
@@ -6330,10 +6359,13 @@ function colabPoolCard(p, hostsById, now) {
   const modeTxt = shared ? t("colab.pc_mode_shared", {n: p.members.length}) : t("colab.pc_mode_solo");
   const driveSetup = colabDriveSetupMeta(p);
   const upgradeSt = colabProviderUpgradeState(p, driveSetup);
-  const ownerUpgradeTop = !!p.is_owner && upgradeSt.needed;
-  const driveNeedsTop = !!p.is_owner && (ownerUpgradeTop || (driveSetup.known && !driveSetup.ready));
-  // 顶栏严格仅留 1 个最关键标识（池主待升级/未就绪云盘优先；普通成员/非池主管理员不展示不可操作的技术黄标，安静展示池类型）
-  const topKeyTag = ownerUpgradeTop
+  const isObs = colabIsObserver(p);
+  const ownerUpgradeTop = !isObs && !!p.is_owner && upgradeSt.needed;
+  const driveNeedsTop = !isObs && !!p.is_owner && (ownerUpgradeTop || (driveSetup.known && !driveSetup.ready));
+  // 顶栏严格仅留 1 个最关键标识（观察者显示只读排障徽标；池主待升级/未就绪云盘优先）
+  const topKeyTag = isObs
+    ? `<span class="badge b-mute tag-sm" data-colab-ro="1">${esc(t("colab.obs_ro_badge"))}</span>`
+    : ownerUpgradeTop
     ? `<span class="badge b-warn tag-sm" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.upgradeRequired ? driveSetup.label : t("colab.supply_upgrade_old"))}>${esc(t("colab.drive_badge_upgrade"))}</span>`
     : driveNeedsTop
       ? `<span class="badge b-${driveSetup.level} tag-sm" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.label)}>${esc(driveSetup.badge)}</span>`
@@ -6386,12 +6418,12 @@ function colabPoolCard(p, hostsById, now) {
   const manualBannerHtml = colabManualAdoptBanner(p, now);
 
   // 供给健康 / 离线冻结 / 结果抢救高优横幅，以及池主旧版供给端黄色操作横幅（绝不被新手清单吞掉）
-  const supplyBannerHtml = colabSupplyBanner(p, now, {surface: "card"});
-  const upgradeBannerHtml = p.is_owner ? colabProviderUpgradeBanner(p, driveSetup) : "";
-  const driveStripHtml = checklistHtml
+  const supplyBannerHtml = isObs ? `<div class="lanbar ro-notice" style="margin:8px 14px 0" data-colab-ro-note="1">${esc(t("colab.obs_ro_note"))}</div>` : colabSupplyBanner(p, now, {surface: "card"});
+  const upgradeBannerHtml = !isObs && p.is_owner ? colabProviderUpgradeBanner(p, driveSetup) : "";
+  const driveStripHtml = isObs || checklistHtml
     ? ""
     : (p.is_owner ? colabDriveSetupStrip(p) : colabMyDriveStrip(p));
-  const cliHintHtml = p.is_owner ? colabCliVersionStrip(p) : "";
+  const cliHintHtml = !isObs && p.is_owner ? colabCliVersionStrip(p) : "";
 
   // 自动抢卡进度直显面板（无活跃抢卡/冷却/冻结时不渲染，零空噪声）
   const grabPanelHtml = colabGrabProgressSec(p, now);
@@ -6444,6 +6476,7 @@ function colabPageModel() {
 /** 唯一 Colab 池当前选项卡解析：默认落「我的池」，未开通个人池但有共享池时自动落「共享池」。 */
 function colabPageTab(r = route(), model = colabPageModel()) {
   if (r?.tab === "mine" || r?.tab === "shared") return r.tab;
+  if (isFullView() && model.sharedByOthers.some(colabIsObserver)) return "shared";
   return !model.mine.length && model.sharedByOthers.length ? "shared" : "mine";
 }
 
@@ -6516,7 +6549,9 @@ function colabPage(model = colabPageModel()) {
     || (curDrw?.k === "colabgrab" && !!(CGRAB?.note || CGRAB?.err));
   const msg = CMSG && !hideBgMsg ? `<div class="rn-state" style="margin-bottom:12px">${esc(CMSG)}</div>` : "";
   const invSec = colabInvitationsSec();
-  const oauthAdminSec = colabDriveOauthAdminBar();
+  const curPre = realPools.length ? pickEntityItem(realPools, r.item, p => p.pool_id) : null;
+  const hideOauthForObs = isFullView() || !!(curPre && colabIsObserver(curPre));
+  const oauthAdminSec = hideOauthForObs ? "" : colabDriveOauthAdminBar();
   let s = msg + invSec + oauthAdminSec;
   if (!realPools.length) {
     if (COLAB_TL_LAST_PID) {
@@ -6649,10 +6684,11 @@ function colabEditInit(pid, section = "") {
     sub_start_date: String(sub.start_date || ""),
   };
   const preMembers = D?._colab_members?.[pid] || null;
-  const isOwner = !!p.is_owner;
+  const isObs = colabIsObserver(p);
+  const isOwner = !isObs && !!p.is_owner;
   const canManageW = colabCanManageWeights(p);
-  const needMembers = mode === "members" || !isOwner;
-  const needHost = mode === "settings";
+  const needMembers = !isObs && (mode === "members" || !isOwner);
+  const needHost = !isObs && mode === "settings";
   const initActive = Array.isArray(preMembers?.active)
     ? preMembers.active.filter(m => m && m.role !== "owner" && String(m.user || "").toLowerCase() !== ownerLow).map(m => String(m.user))
     : [...extraMems];
@@ -6690,7 +6726,7 @@ function colabEditInit(pid, section = "") {
 }
 async function colabLoadHostView(st) {
   try {
-    const r = await api(colabPoolApi(st.pid, "/host"), {cache: "no-store"});
+    const r = await api(withScope(colabPoolApi(st.pid, "/host")), {cache: "no-store"});
     const j = await r.json();
     if (CED !== st) return;
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
@@ -6929,7 +6965,8 @@ function colabAdvSummary(f) {
 }
 function colabCanEdit(pid) {
   const p = colabPoolsList().find(x => x.pool_id === pid);
-  return p ? !!p.is_owner : !LIVE || pid.toLowerCase() === `colab:${ME?.name}`.toLowerCase();
+  if (p) return !!p.is_owner && !objReadonly(p) && !colabIsObserver(p);
+  return !LIVE || pid.toLowerCase() === `colab:${ME?.name}`.toLowerCase();
 }
 /**
  * 统一解析编辑抽屉当前正式成员权重行与均分状态（严禁把待接受邀请或邀请草稿计入权重）。
@@ -7283,6 +7320,15 @@ function colabEditDrawer(pid, section = "") {
   const p = colabPoolsList().find(x => x.pool_id === pid);
   const now = D.generated || Date.now() / 1000;
   const owner = st.owner || p?.owner || pid.replace(/^colab:/, "");
+  if (colabIsObserver(p)) {
+    const roInfo = [
+      [esc(t("colab.ed_basic_title")), `<code>${esc(pid)}</code>`],
+      [esc(t("member.proj_owner_lbl")), esc(owner)],
+    ];
+    return dHead(`<span class="fav">${icon("cloud")}</span>`, `${esc(t("colab.obs_details_only"))} · ${esc(f.label || pid)}`, esc(t("colab.obs_ro_badge")))
+      + `<div class="db"><div class="lanbar ro-notice" data-colab-ro-note="1">${esc(t("colab.obs_drw_ro"))}</div>${dSec(esc(t("colab.ed_basic_title")), kvHtml(roInfo))}</div>`
+      + `<footer class="dft"><div class="rn"><button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
+  }
   const isOwner = colabCanEdit(pid);
   const canEditWeights = isOwner || colabCanManageWeights(p);
   const canViewAdminMembers = isOwner || colabCanManageWeights(p);
@@ -7379,8 +7425,8 @@ function colabEditDrawer(pid, section = "") {
   </section>`;
 
   const hasMemEntry = isOwner || colabHasMembersEntry(p);
-  const memSec = hasMemEntry ? "" : colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers);
-  const weightSec = hasMemEntry ? "" : colabWeightSec(st, p, owner, isOwner, canEditWeights);
+  const memSec = hasMemEntry || !canViewAdminMembers ? "" : colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers);
+  const weightSec = hasMemEntry || colabIsObserver(p) || (!!ME?.admin && !isOwner) ? "" : colabWeightSec(st, p, owner, isOwner, canEditWeights);
   const pubSec = colabPublicSec(st, p, owner, isOwner, canEditWeights);
 
   const showManualExp = p?.pre_open !== false;
@@ -8184,7 +8230,7 @@ async function colabGrabLoad(pid, background = false) {
   st.pendingReload = false;
   const deadline = grabReadDeadline();
   try {
-    const r = await api(colabPoolApi(pid, "/host"), {cache: "no-store"}, {signal: deadline.signal});
+    const r = await api(withScope(colabPoolApi(pid, "/host")), {cache: "no-store"}, {signal: deadline.signal});
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
     if (background && (st.busy || st.loading || st.data !== before)) return;
@@ -8399,6 +8445,12 @@ sortBind({handle: ".colab-gpu-hd[data-cgrab-sort]", row: ".colab-gpu-row[data-cg
 
 /** @param {string} pid */
 function colabGrabDrawer(pid) {
+  const pSnapPre = colabPoolsList().find(x => x.pool_id === pid);
+  if (colabIsObserver(pSnapPre)) {
+    return dHead(`<span class="fav">${icon("zap")}</span>`, esc(t("common.auto_grab")), esc(t("colab.obs_ro_badge")))
+      + `<div class="db"><div class="lanbar ro-notice" data-colab-ro-note="1">${esc(t("colab.obs_drw_ro"))}</div></div>`
+      + `<footer class="dft"><div class="rn"><button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
+  }
   if (!CGRAB || CGRAB.pid !== pid) {
     const pre = D?._colab_host?.[pid] || null;
     CGRAB = {pid, loading: !pre, busy: false, err: null, note: null, data: pre, cfg: pre ? colabGrabSyncCfg(pre) : null};
@@ -8407,6 +8459,11 @@ function colabGrabDrawer(pid) {
   }
   const st = CGRAB, d = st.data, grab = d?.grab || {}, tasks = grab.tasks || [], history = grab.history || [];
   const pSnap = colabPoolsList().find(x => x.pool_id === pid);
+  if (colabIsObserver(pSnap) || d?.role === "observer" || (d && objReadonly(d))) {
+    return dHead(`<span class="fav">${icon("zap")}</span>`, esc(t("common.auto_grab")), esc(t("colab.obs_ro_badge")))
+      + `<div class="db"><div class="lanbar ro-notice" data-colab-ro-note="1">${esc(t("colab.obs_drw_ro"))}</div></div>`
+      + `<footer class="dft"><div class="rn"><button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
+  }
   const isOwner = !!(d?.is_owner ?? pSnap?.is_owner);
   const canWriteGrab = !!d?.is_owner && LIVE && ME?.write !== false;
   const provObj = d?.provider;
@@ -9065,7 +9122,12 @@ function colabDriveOauthInfo() {
  * Colab 页顶栏右侧二级按钮（仅管理员且已配置时渲染，紧邻「立即采集」，点击打开抽屉）。
  * @returns {string}
  */
-function colabDriveOauthTopBtn() {
+function colabDriveOauthTopBtn(model = null, activeTab = "", r = null) {
+  if (isFullView()) return "";
+  if (model && activeTab === "shared") {
+    const cur = pickEntityItem(model.sharedByOthers || [], r?.item, p => p.pool_id);
+    if (cur && colabIsObserver(cur)) return "";
+  }
   const info = colabDriveOauthInfo();
   if (!info?.configured) return "";
   const masked = String(info.client_id_masked || "");

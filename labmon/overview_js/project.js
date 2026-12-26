@@ -757,7 +757,7 @@ function cfgPatch(pid) {
 }
 // 项目归属写组内人员名，账号放悬停（#15：与人员页、人员卡同一口径）；人员名取账号库的 fleet_person（只有管理员读得到，读不到的写账号名）
 const acctPerson = (a, L = directoryUsers()) => { const low = String(a || "").toLowerCase(), u = L?.users.find(x => String(x.name).toLowerCase() === low); return u?.fleet_person || a; };
-function projOwnerSec(p) {
+function projOwnerSec(p, {ro = false} = {}) {
   const open = popIs("owner", p.id), who = p.owner ? acctPerson(p.owner) : "";
   const mine = !!p.owner && String(p.owner).toLowerCase() === String(ME?.name || "").toLowerCase();
   const label = p.owner ? `<b ${tip(t("member.proj_owner_acct_tip", {acct: p.owner}))}>${esc(who)}</b>${mine ? ` <span class="chip">${esc(t("member.proj_owner_me"))}</span>` : ""}` : `<b>${esc(t("member.proj_owner_admin"))}</b>`;
@@ -766,29 +766,41 @@ function projOwnerSec(p) {
     <option value="">${esc(t("member.proj_owner_admin"))}</option>${(ACC.users?.users || []).map(u => `<option value="${esc(u.name)}"${u.name === POP.owner ? " selected" : ""}>${esc(u.fleet_person && u.fleet_person !== u.name ? t("member.proj_owner_opt", {person: u.fleet_person, acct: u.name}) : u.name)}</option>`).join("")}
     </select></label></div>${accErr(ACC.loadError.users, false)}${accLine("load")}${pjErr()}`;
   const go = ACC.load.users || !ACC.users ? "" : pjGo("ownergo", p.id, t("member.proj_save"));
-  const edit = canWrite() && ME.account ? popConfirm(b, open, form, go, true) : "";
+  const edit = canChangeProjectOwner() ? popConfirm(b, open, form, go, true) : "";
   const totHtml = projTotalsHtml(p.totals, {sep: " / ", cls: "proj-tot num", empty: t("member.proj_tot_empty")});
-  return dSec(t("member.proj_owner_title"), `${permissionRow(t("member.proj_owner_lbl"), label, edit)}${permissionRow(t("member.proj_tot_lbl"), totHtml)}${PJMSG && PJMSG.pid === p.id ? `<div class="rn-state">${esc(PJMSG.msg)}</div>` : ""}`, helpTip("proj_owner"));
+  const note = ro ? `<div class="sm mut" style="margin-top:8px">${esc(t("member.otherp_ro_note"))}</div>` : "";
+  return dSec(t("member.proj_owner_title"), `${permissionRow(t("member.proj_owner_lbl"), label, edit)}${permissionRow(t("member.proj_tot_lbl"), totHtml)}${note}${PJMSG && PJMSG.pid === p.id ? `<div class="rn-state">${esc(PJMSG.msg)}</div>` : ""}`, helpTip("proj_owner"));
 }
 function projDrawer(id) {
   const p = D.projects.find(x => x.id === id);
+  const meta = !p ? D.proj_meta?.[id] : null;
+  const op = typeof otherProjOf === "function" ? otherProjOf(id) : null;
   if (!p) {
-    const meta = D.proj_meta?.[id];
-    if (meta) {
-      const title = meta.title || id;
+    if (meta || op) {
+      const title = meta?.title || op?.title || id;
       const sp = (D.sched?.projects || []).find(x => x.id === id);
-      const person = meta.person || sp?.person || "";
-      const totHtml = sp?.totals
-        ? projTotalsHtml(sp.totals, {sep: " / ", cls: "proj-tot num", empty: t("member.proj_tot_empty")})
-        : `<span class="mut">${esc(t("member.proj_member_no_tot"))}</span>`;
-      const body = `${permissionRow(t("member.proj_owner_lbl"), `<b>${esc(person || t("member.proj_member_other"))}</b>`)}`
-        + `${permissionRow(t("member.proj_tot_lbl"), totHtml)}`
-        + `<div class="sm mut" style="margin-top:8px">${t("member.proj_member_note", {pool: `<a href="#/pool">${esc(t("member.proj_link_pool"))}</a>`, people: `<a href="#/people">${esc(t("member.proj_link_people"))}</a>`})}</div>`;
-      return dHead(`<span class="fav">${esc(title.slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(title), t("member.proj_member_sub", {id}))
-        + `<div class="db">${dSec(t("member.proj_member_title"), body)}</div>`;
+      const ownerAcct = op?.owner || null;
+      const person = meta?.person || sp?.person || op?.owner || "";
+      const roObj = {id, title, owner: ownerAcct || person || null, totals: sp?.totals || null, readonly: true, can_manage: false};
+      const ownerSec = canChangeProjectOwner()
+        ? projOwnerSec(roObj, {ro: true})
+        : dSec(t("member.proj_member_title"),
+          `${permissionRow(t("member.proj_owner_lbl"), `<b>${esc(person || t("member.proj_member_other"))}</b>`)}`
+          + `${permissionRow(t("member.proj_tot_lbl"), sp?.totals ? projTotalsHtml(sp.totals, {sep: " / ", cls: "proj-tot num", empty: t("member.proj_tot_empty")}) : `<span class="mut">${esc(t("member.proj_member_no_tot"))}</span>`)}`
+          + `<div class="sm mut" style="margin-top:8px">${t("member.proj_member_note", {pool: `<a href="#/pool">${esc(t("member.proj_link_pool"))}</a>`, people: `<a href="#/people">${esc(t("member.proj_link_people"))}</a>`})}</div>`);
+      const roBanner = `<div class="lanbar ro-notice" data-proj-ro="1"><b>${esc(person ? t("common.core_other_proj_ro_banner", {name: person}) : t("common.core_other_proj_ro_unnamed"))}</b></div>`;
+      return dHead(`<span class="fav">${esc(title.slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(title), t("member.otherp_ro_manage_sub", {id}))
+        + `<div class="db">${roBanner}${ownerSec}</div>`;
     }
     return dHead(`<span class="fav">?</span>`, esc(id), t("member.proj_missing_sub")) + `<div class="db"><div class="card empty">${(D.archived || []).some(e => e.id === id)
       ? t("member.proj_missing_arch", {link: `<a href="${DH.arch()}" data-drw="${DH.arch()}">${esc(t("member.proj_link_arch"))}</a>`}) : esc(t("member.proj_missing_gone"))}</div></div>`;
+  }
+  const roProj = isReadonlyProject(p);
+  if (roProj) {
+    const ownerLbl = p.owner || "";
+    const roBanner = `<div class="lanbar ro-notice" data-proj-ro="1"><b>${esc(ownerLbl ? t("common.core_other_proj_ro_banner", {name: ownerLbl}) : t("common.core_other_proj_ro_unnamed"))}</b></div>`;
+    return dHead(`<span class="fav">${esc((p.title || id).slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(p.title || id), t("member.otherp_ro_manage_sub", {id}))
+      + `<div class="db">${roBanner}${projOwnerSec(p, {ro: true})}${projRegSec(p)}${projSchedSec(p)}${projCfgSec(p)}</div>`;
   }
   return dHead(`<span class="fav">${esc((p.title || id).slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(p.title || id), t("member.proj_manage_sub", {id}))
     + `<div class="db">${projOwnerSec(p)}${projRegSec(p)}${projSchedSec(p)}${projCfgSec(p)}${projArchSec(p)}</div>`;
@@ -941,10 +953,105 @@ function archDrawer() {
   return dHead(`<span class="fav">${icon("archive")}</span>`, t("member.proj_arch_drw_title"), t("member.proj_arch_drw_sub"))
     + `<div class="db">${typeof PJMSG === "string" ? `<div class="rn-state">${esc(PJMSG)}</div>` : ""}${bar}<div id="arch-list">${archListHtml(A, list)}</div></div>`;
 }
+// 独立单一职责抽屉：「他人项目」（#/other-projects，仅管理员，只读排障；按成员分组 + 实时关键词搜索 + 状态/告警徽标）
+let OTHERP_UI = {q: ""};
+function otherProjsLeave() { OTHERP_UI = {q: ""}; }
+function otherProjsView(items) {
+  const q = OTHERP_UI.q.trim().toLowerCase();
+  const list = (items || []).filter(e => !q
+    || String(e.title || "").toLowerCase().includes(q)
+    || String(e.id || "").toLowerCase().includes(q)
+    || String(e.owner || "").toLowerCase().includes(q)
+    || String(e.state || "").toLowerCase().includes(q));
+  const groups = new Map();
+  for (const e of list) {
+    const k = String(e.owner || "").trim() || "__unowned__";
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(e);
+  }
+  const ordered = [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0], langResolved(), {numeric: true, sensitivity: "base"}));
+  return {q, list, groups: ordered};
+}
+function otherProjMeta(e) {
+  const liveP = (D.projects || []).find(x => x.id === e.id);
+  const meta = D.proj_meta?.[e.id];
+  const st = String(e.state || "");
+  const isRun = !!liveP?.running || st === t("member.otherp_running") || st === t("member.otherp_running", undefined, {lang: "zh-CN"}) || /run/i.test(st);
+  const alerts = Number(liveP?.alerts ?? meta?.alerts ?? 0) || 0;
+  return {isRun, alerts, state: st};
+}
+function otherProjsListHtml(items, view) {
+  if (OTHER_PROJS.err && !items.length) {
+    return `<div class="card empty"><div class="rn-err">${esc(t("member.otherp_err", {err: OTHER_PROJS.err}))}</div><button type="button" class="btn mini-btn" data-otherp="retry">${esc(t("member.otherp_retry"))}</button></div>`;
+  }
+  if (!OTHER_PROJS.loaded && OTHER_PROJS.busy) return `<div class="card empty">${esc(t("member.otherp_loading"))}</div>`;
+  if (!items.length) return `<div class="card empty">${esc(t("member.otherp_empty"))}</div>`;
+  if (!view.list.length) {
+    return `<div class="card empty arch-empty"><div>${esc(t("member.otherp_no_match", {q: OTHERP_UI.q.trim()}))}</div>`
+      + `<button type="button" class="btn mini-btn" data-otherp="clear">${esc(t("member.proj_arch_clear_filt"))}</button></div>`;
+  }
+  return view.groups.map(([ownerKey, rows]) => {
+    const grpLabel = ownerKey === "__unowned__" ? t("member.otherp_group_unowned") : ownerKey;
+    const body = rows.map(e => {
+      const m = otherProjMeta(e), title = e.title || e.id;
+      const badges = [
+        m.isRun ? `<span class="badge b-ok tag-sm">${esc(t("member.otherp_running"))}</span>` : (m.state ? `<span class="badge b-mute tag-sm">${esc(m.state)}</span>` : ""),
+        m.alerts > 0 ? `<span class="badge b-bad tag-sm">${esc(t("member.otherp_alerts", {n: m.alerts}))}</span>` : "",
+      ].filter(Boolean).join("");
+      return `<div class="arch-row otherp-row" data-otherp-id="${esc(e.id)}">`
+        + `<div class="arch-top"><div class="arch-ident"><span class="dot" style="background:${color(e.id)}"></span><b class="arch-title" ${tip(title)}>${esc(title)}</b><code class="arch-id">${esc(e.id)}</code>${badges}</div>`
+        + `<div class="arch-acts"><a class="btn mini-btn" href="#/p/${encodeURIComponent(e.id)}">${esc(t("member.otherp_open_btn"))}</a></div></div></div>`;
+    }).join("");
+    return `<div class="card arch-list otherp-grp" data-otherp-owner="${esc(ownerKey)}"><div class="chd wrap"><b>${esc(grpLabel)}</b><span class="sm mut num">${rows.length}</span></div>${body}</div>`;
+  }).join("");
+}
+function otherProjsCountText(shown, total, q) {
+  return q ? t("member.otherp_match", {shown, total}) : t("member.otherp_count", {n: total});
+}
+function otherProjsPatch() {
+  const pane = document.getElementById("drwp");
+  const box = pane?.querySelector?.("#otherp-list");
+  if (!box) return false;
+  const items = OTHER_PROJS.items, view = otherProjsView(items);
+  box.innerHTML = otherProjsListHtml(items, view);
+  const cnt = pane.querySelector("#otherp-cnt");
+  if (cnt) cnt.textContent = otherProjsCountText(view.list.length, items.length, view.q);
+  const clr = /** @type {HTMLElement | null} */ (pane.querySelector("#otherp-clr"));
+  if (clr) clr.hidden = !OTHERP_UI.q;
+  return true;
+}
+function otherProjsInput(el) {
+  OTHERP_UI.q = String(el?.value ?? "");
+  if (!otherProjsPatch()) render("keep");
+}
+function otherProjsAct(act) {
+  if (act === "clear") {
+    OTHERP_UI.q = "";
+    const pane = document.getElementById("drwp");
+    const inp = /** @type {HTMLInputElement | null} */ (pane?.querySelector?.("#otherp-q") || null);
+    if (inp) inp.value = "";
+    if (!otherProjsPatch()) { FFOCUS = "otherp-q"; render("keep"); }
+    else inp?.focus?.({preventScroll: true});
+  } else if (act === "retry") {
+    otherProjsNeed(true);
+  }
+}
+function otherProjsDrawer() {
+  if (canUseFullScope()) otherProjsNeed();
+  const items = OTHER_PROJS.items, view = otherProjsView(items);
+  const bar = `<div class="arch-bar">`
+    + `<label class="lgq arch-qbox">${icon("search")}<input id="otherp-q" type="search" data-otherpq placeholder="${esc(t("member.otherp_search_ph"))}" value="${esc(OTHERP_UI.q)}" aria-label="${esc(t("member.otherp_search_aria"))}" autocomplete="off">`
+    + `<button type="button" id="otherp-clr" class="arch-clr" data-otherp="clear" aria-label="${esc(t("member.otherp_clear_aria"))}"${OTHERP_UI.q ? "" : " hidden"}>×</button></label>`
+    + `<span id="otherp-cnt" class="arch-cnt sm mut num">${esc(otherProjsCountText(view.list.length, items.length, view.q))}</span></div>`;
+  return dHead(`<span class="fav">${icon("users")}</span>`, esc(t("member.otherp_drw_title")), esc(t("member.otherp_drw_sub")))
+    + `<div class="db">${bar}<div id="otherp-list">${otherProjsListHtml(items, view)}</div></div>`;
+}
 async function pjAct(act, pid) {
-  if (!canWrite(pid)) return;
-  if (act === "owner" && canWrite()) {
-    const p = D.projects.find(x => x.id === pid);
+  const isOwnerAct = (act === "owner" || act === "ownergo") && canChangeProjectOwner();
+  const isDelAct = (act === "d" || act === "dgo") && canDeleteProject();
+  if (!isOwnerAct && !isDelAct && !canWrite(pid)) return;
+  if (act === "owner" && canChangeProjectOwner()) {
+    const p = D.projects.find(x => x.id === pid) || (typeof otherProjOf === "function" ? otherProjOf(pid) : null);
     popToggle("owner", pid, {owner: p?.owner || ""});
     if (POP) accLoad("users");
     return render(false);
@@ -965,7 +1072,7 @@ async function pjAct(act, pid) {
     const P = POP, action = {ago: "archive", rgo: "restore", ownergo: "owner", dgo: "delete"}[act];
     const popup = {archive: "pa", restore: "pr", owner: "owner", delete: "pd"}[action];
     if (!action || !popIs(popup, pid) || P.busy ||
-        (action === "owner" && !canWrite()) || (action === "delete" && !canDeleteProject())) return;
+        (action === "owner" && !canChangeProjectOwner()) || (action === "delete" && !canDeleteProject())) return;
     P.busy = true; P.err = null; render(false);
     try {
       const r = await postJSON(`project/${action}`, {project: pid, ...(action === "owner" ? {owner: P.owner} : {}),
@@ -998,7 +1105,11 @@ async function pjAct(act, pid) {
       }
       if (action === "owner") {
         const p = D.projects.find(x => x.id === pid);
-        if (p) p.owner = P.owner;
+        if (p) p.owner = P.owner || null;
+        if (typeof otherProjsNeed === "function") otherProjsNeed(true);
+        invalidateOverviewPoll();
+        render(false);
+        return poll();
       }
       return collectNow(true, pid);
     } catch (e) { if (POP === P) { P.busy = false; P.err = e.message || String(e); } }

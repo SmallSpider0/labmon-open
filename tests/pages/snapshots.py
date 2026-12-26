@@ -653,7 +653,7 @@ def overview() -> dict:
                                     "srv-b": {"gpu_h": 23.2, "cpu_h": 112.5, "jobs": 5, "gpu_since": int(NOW - 15 * 86400), "cpu_since": int(NOW - 15 * 86400),
                                               "by_gpu": [{"gpu": "NVIDIA RTX 4090", "gpu_h": 23.2}]}}}]},
             "projects": [
-                {"id": "proj-a", "title": "Alpha 实验", "owner": "amy", "alerts": 1, "alert_msgs": ["srv-a 数据盘 只剩 12.5 GiB"],
+                {"id": "proj-a", "title": "Alpha 实验", "owner": "boss", "alerts": 1, "alert_msgs": ["srv-a 数据盘 只剩 12.5 GiB"],
                  "generated": NOW - 120, "no_work_since": None, "wait_gone_since": None,
                  "lanes": [{"host": "srv-a", "root": "/data/me/proj-a/q1", "queue": "jobs/q1.txt", "label": "车道 1", "unfinished": 4, "run": 2, "returned": None}],
                  "markers": [{"label": "开题", "ts": NOW - 3 * 86400}, {"label": "投稿截止", "ts": NOW + 3 * 86400}], "cfg": CFG_A, "groups": GROUPS_A, "ungrouped": 2,
@@ -4687,6 +4687,106 @@ def overview_merge() -> dict:
     return d
 
 
+def overview_auth_scope() -> dict:
+    """管理员两层只读排障离线预览快照（#1750 PR-2）：默认视角仅含本人/无主项目与公共资源，
+    ?scope=all 时附带他人个人机 pc-amy-01、他人私有池 pool-amy、他人私人 Colab 池 colab:amy 与他人项目 proj-amy/proj-bob。"""
+    d = overview()
+    d["scope"] = "default"
+    for p in d.get("projects") or []:
+        p.setdefault("owner", "boss")
+        p["can_manage"] = True
+        p["readonly"] = False
+    for a in d.get("archived") or []:
+        a.setdefault("owner", "boss")
+        a["can_manage"] = True
+        a["readonly"] = False
+        a["archived"] = True
+        a.setdefault("revision", str(a.get("t") or 1))
+    d.setdefault("colab_pools", []).append({
+        "pool_id": "colab:boss", "owner": "boss", "label": "Boss Colab",
+        "members": ["boss"], "is_owner": True, "can_manage": True, "readonly": False,
+        "role": "owner", "max_parallel": 2, "balance": 120.5, "rate": 2.4,
+        "active": 0, "waiting_total": 0, "waiting": [], "warm_cards": [],
+        "provider_online": True, "provider_info": {"online": True, "configured": True},
+        "grab_summary": {"submitting": 0, "waiting": 0}, "grab_progress": {"active": False, "tasks": []},
+        "updated": NOW - 30,
+    })
+    amy_host = copy.deepcopy(local_disk_host("pc-amy-01"))
+    amy_host.update(
+        label="Amy 个人工作站", owner="amy", host_kind="personal", standalone=True,
+        can_manage=False, readonly=True, worker_up=True, worker_alive=True, age=12,
+        error=None, status_error=None, log=[], done=[],
+        caps={**amy_host.get("caps", {}), "source": "hosts", "link": "agent", "tenancy": "personal"},
+    )
+    amy_host["status"].update({
+        "t": NOW - 12,
+        "info": {
+            "gpus": [{"i": 0, "uuid": "GPU-amy-0", "name": "NVIDIA GeForce RTX 4090", "total": 24564.0, "used": 12288.0, "free": 12276.0, "util": 78.0}],
+            "nproc": 32,
+            "cpu_quota": 16.0,
+            "cpu_used": 4.2,
+            "mem": {"limit": 64.0, "used": 21.5, "anon": 6.4, "src": "cgroup"},
+            "started": NOW - 86400 * 3,
+        },
+        "gate": {"on": False, "at": 0.9},
+        "disk_gate": None,
+        "overrides": [],
+        "queues": [],
+        "external": [],
+        "running": [{
+            "name": "train_amy", "project": "proj-amy", "root": "/work/proj-amy", "queue": "jobs.txt",
+            "gpus": ["GPU-amy-0"], "t0": NOW - 1800,
+            "use": {"vram": 12288.0, "cores": 4.0, "ram": 16.0},
+            "prog": {"progress": [42, 100]},
+        }],
+        "waiting": [],
+    })
+    amy_host["series"] = _series(24, 52.0, 1)
+    amy_pool = {
+        "id": "pool-amy", "host_id": "pool:pool-amy", "label": "Amy 私有池",
+        "owner": "amy", "can_manage": False, "readonly": True, "exclusive": True,
+        "members": ["amy"], "hosts": [], "online": 1, "total": 1, "gpus": 2,
+        "free_gpus": 1, "running": 1, "queued": 0, "queue": {"lists": 0, "items": [], "items_total": 0},
+        "user_stats": [{"user": "amy", "name": "Amy", "weight": 1, "gpus": 1, "running": 1, "queued": 0, "puse": 12.0}],
+    }
+    amy_colab = {
+        "pool_id": "colab:amy", "owner": "amy", "label": "Amy 私人 Colab",
+        "members": ["amy"], "is_owner": False, "can_manage": False, "readonly": True,
+        "role": "observer", "max_parallel": 2, "balance": 80.0, "rate": 1.9,
+        "active": 0, "waiting_total": 1, "waiting": [], "warm_cards": [],
+        "provider_online": True, "provider_info": {"online": True},
+        "grab_summary": {"submitting": 0, "waiting": 1},
+        "grab_progress": {"active": True, "tasks": [{"id": "g1", "status": "waiting", "targets": ["L4:std"], "attempts": 2}]},
+        "updated": NOW - 20,
+    }
+    other_projects = [
+        {"id": "proj-amy", "title": "Amy 视觉微调", "owner": "amy", "state": "在跑", "alerts": 1, "running": 1,
+         "can_manage": False, "readonly": True, "archived": False, "generated": NOW - 60, "lanes": [], "markers": []},
+        {"id": "proj-bob", "title": "Bob 语音基线", "owner": "bob", "state": "等待", "alerts": 0, "running": 0,
+         "can_manage": False, "readonly": True, "archived": False, "generated": NOW - 120, "lanes": [], "markers": []},
+        {"id": "proj-other-arch", "title": "Amy 归档实验", "owner": "amy", "state": "已归档", "alerts": 0,
+         "can_manage": False, "readonly": True, "archived": True, "revision": "rev-arch-1", "t": NOW - 86400 * 5},
+    ]
+    d["_auth_scope_all"] = {
+        "hosts": [amy_host],
+        "pools": [amy_pool],
+        "colab_pools": [amy_colab],
+        "projects": other_projects,
+        "records": [
+            {"t": NOW - 120, "kind": "job_start", "host": "pc-amy-01", "project": "proj-amy", "msg": "Amy 的合成任务开始运行"},
+            {"t": NOW - 360, "kind": "alert", "host": "pc-amy-01", "project": "proj-amy", "msg": "Amy 个人机合成磁盘提醒"},
+        ],
+    }
+    return d
+
+
+def project_auth_scope_ro() -> dict:
+    """管理员只读排障打开的他人项目快照（#1750 PR-2）。"""
+    p = project()
+    p.update(id="proj-amy", title="Amy 视觉微调", owner="amy", can_manage=False, readonly=True)
+    return p
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
@@ -4705,4 +4805,5 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_host_maint": overview_host_maint, "overview_timeline_trust": overview_timeline_trust,
          "timeline_history_occ": timeline_history_occ,
          "overview_merge": overview_merge,
+         "overview_auth_scope": overview_auth_scope, "project_auth_scope_ro": project_auth_scope_ro,
          "overview_vram_unacct": overview_vram_unacct, "project_vram_unacct": project_vram_unacct}

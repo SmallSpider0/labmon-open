@@ -969,7 +969,7 @@ module.exports = function register(ctx) {
     // 编辑态抽屉：独立危险区 .card.dz + popConfirm 删除
     const S = JSON.parse(JSON.stringify(OV));
     const ext = JSON.parse(JSON.stringify(OV.hosts[0]));
-    Object.assign(ext, {id: "ext-4090", label: "ext-4090", standalone: true, platform: null, platform_kind: "other", owner: "admin",
+    Object.assign(ext, {id: "ext-4090", label: "ext-4090", standalone: true, platform: null, platform_kind: "other", owner: ADMIN_ME.name,
       work_disk: {root: "/home/u/work", total: 500 * 2 ** 30, free: 8 * 2 ** 30, work_b: 120 * 2 ** 30, warn_gb: 20, stop_gb: 10, low: true,
         disk_gate: {on: true, why: "剩余不足"}, dirs: [], projects: {}, reclaimable: [{u: "projects/old"}]}});
     ext.caps = {...OV.hosts[0].caps, home: ["local", "ext-4090"], disk_scan: "work", claim: false, platform_ops: "none", keepalive: "none", pool: null};

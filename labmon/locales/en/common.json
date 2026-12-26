@@ -1440,5 +1440,19 @@
   "nwhy_proj_denied": "Project {project} is not in the allowed list",
   "nwhy_proj_denied_gen": "Project is not in the allowed list",
   "nwhy_outside_window": "Outside allowed push hours",
-  "nwhy_send_failed": "Push delivery failed"
+  "nwhy_send_failed": "Push delivery failed",
+  "vscope_aria": "View scope",
+  "vscope_default": "Mine & shared",
+  "vscope_hosts_all": "All (incl. personal)",
+  "vscope_pools_all": "All (incl. private)",
+  "vscope_log_all": "All (incl. others)",
+  "vscope_log_default": "Default view",
+  "hst_personal_owner_tag": "Personal · {name}",
+  "hst_other_ro_banner": "Personal host of another member · Read-only troubleshooting (owner retains control)",
+  "hst_other_ro_tag": "Read-only",
+  "nav_other_projects": "Others' projects ({n})",
+  "nav_other_projects_short": "Others' projects",
+  "nav_other_projects_tip": "Browse other members' projects read-only for troubleshooting",
+  "core_other_proj_ro_banner": "{name} · Others' project · Read-only troubleshooting",
+  "core_other_proj_ro_unnamed": "Others' project · Read-only troubleshooting"
 }

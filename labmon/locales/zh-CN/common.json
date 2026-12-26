@@ -1440,5 +1440,19 @@
   "nwhy_proj_denied": "项目 {project} 不在允许推送白名单中",
   "nwhy_proj_denied_gen": "项目不在允许推送白名单中",
   "nwhy_outside_window": "当前不在允许推送时段内",
-  "nwhy_send_failed": "推送发送失败"
+  "nwhy_send_failed": "推送发送失败",
+  "vscope_aria": "查看范围",
+  "vscope_default": "我的与公共",
+  "vscope_hosts_all": "全部（含他人个人机）",
+  "vscope_pools_all": "全部（含他人私有）",
+  "vscope_log_all": "全部（含他人）",
+  "vscope_log_default": "默认视图",
+  "hst_personal_owner_tag": "个人 · {name}",
+  "hst_other_ro_banner": "他人个人主机 · 仅排障只读（控制权归机主）",
+  "hst_other_ro_tag": "只读排障",
+  "nav_other_projects": "他人项目 ({n})",
+  "nav_other_projects_short": "他人项目",
+  "nav_other_projects_tip": "只读查看组内其他成员的项目（仅用于排障）",
+  "core_other_proj_ro_banner": "{name} · 他人项目 · 只读排障",
+  "core_other_proj_ro_unnamed": "他人项目 · 只读排障"
 }

@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {J, ok, t, ta, text, tips, clean, has, clone, ovSrc, pgSrc, pgHtml, OV, PJ, RR, EVN, NOW, H, mkCtx, run, fire, ovCtx, pjCtx, el, app, page, O, P} = ctx;
+  const {J, ok, t, ta, text, tips, clean, has, clone, ovSrc, pgSrc, pgHtml, OV, PJ, RR, EVN, NOW, H, mkCtx, run, fire, ovCtx, accCtx, pjCtx, el, app, page, O, P, ADMIN_ME, USER_ME} = ctx;
 
   t("overview", "时间线：里程碑在视野内画线、在视野外写「远处」；全部视图没有数据时范围照样有限", () => {
     O.location.hash = "#/"; run(O, "render(true)");
@@ -1910,5 +1910,53 @@ module.exports = function register(ctx) {
     // 保守阈值避免 CI 抖动：确保 LOD + 二分索引 + 虚拟滚动仍处在可用交互区间
     ok(bench.firstMs < 1500 && bench.avgDragMs < 800,
       `30 天 6400+ 任务布局耗时异常：${JSON.stringify(bench)}`);
+  });
+
+  t("timeline", "管理员切换 scope 时 occ.json 请求携带 scope=all 并立即重置 TIMELINE_STORE 30 天历史缓存（#1744 × #1750）", async () => {
+    const snap = clone(OV);
+    snap.occ_days = 2;
+    snap.occ_plan_until = snap.generated + 12 * 3600;
+    snap.occ_plan_more = true;
+    const ADM = accCtx(snap, {...ADMIN_ME, name: "boss", account: true, write: true, ops: true});
+    run(ADM, `
+      globalThis.__OCC_URLS = [];
+      globalThis.etagFetch = async (url, key) => {
+        globalThis.__OCC_URLS.push({url, key});
+        const isPlan = url.includes("plan_only=1");
+        return {
+          notModified: false,
+          body: isPlan
+            ? {occ: {}, generated: D.generated, plan_only: true, plan_from: D.generated + 12 * 3600, plan_more: false}
+            : {occ: {"srv-a": [{p: "proj-a", n: "h_old", t0: D.generated - 20 * 86400, t1: D.generated - 20 * 86400 + 3600, g: [0], st: "done"}]}, generated: D.generated, days: 30, plan_more: true},
+        };
+      };
+      globalThis.poll = () => Promise.resolve();
+      globalThis.render = () => {};
+    `);
+    await run(ADM, "loadOverviewOcc(30, {force: true})");
+    await run(ADM, "loadOverviewOccPlan(36, {force: true})");
+    const sDef = run(ADM, `({urls: globalThis.__OCC_URLS.splice(0), hasHist: TIMELINE_STORE.history.byHost["srv-a"]?.length || 0, fullReq: TIMELINE_STORE.inFlight.fullReq})`);
+    ok(sDef.urls.length === 2 && sDef.urls.every(x => !x.url.includes("scope=all")), `default 视角不应带 scope=all：${JSON.stringify(sDef.urls)}`);
+    ok(sDef.hasHist === 1, "default 视角拉取后应写入 30 天历史缓存");
+
+    run(ADM, 'setViewScope("all")');
+    const afterAll = run(ADM, `({fullOcc: TIMELINE_STORE.fullOcc, histKeys: Object.keys(TIMELINE_STORE.history.byHost).length, fullReq: TIMELINE_STORE.inFlight.fullReq})`);
+    ok(afterAll.fullOcc === null && afterAll.histKeys === 0 && afterAll.fullReq > sDef.fullReq,
+      `切到 all 后应立即清空 TIMELINE_STORE 历史缓存并递增 inFlight.fullReq：${JSON.stringify(afterAll)}`);
+
+    await run(ADM, "loadOverviewOcc(30, {force: true})");
+    await run(ADM, "loadOverviewOccPlan(36, {force: true})");
+    const sAll = run(ADM, "globalThis.__OCC_URLS.splice(0)");
+    ok(sAll.length === 2 && sAll.every(x => x.url.includes("scope=all") && x.key.includes(":all:")),
+      `all 视角拉取与 ETag key 均应带 scope=all：${JSON.stringify(sAll)}`);
+
+    const USR = accCtx(snap, {...USER_ME, name: "amy", admin: false, account: true, write: true});
+    run(USR, `
+      globalThis.__OCC_URLS = [];
+      globalThis.etagFetch = async (url, key) => { globalThis.__OCC_URLS.push({url, key}); return {notModified: false, body: {occ: {}, generated: D.generated, days: 30, plan_more: false}}; };
+    `);
+    await run(USR, "loadOverviewOcc(30, {force: true})");
+    const sUsr = run(USR, "globalThis.__OCC_URLS.splice(0)");
+    ok(sUsr.length === 1 && !sUsr[0].url.includes("scope=all"), `普通用户请求绝不应带 scope=all：${JSON.stringify(sUsr)}`);
   });
 };

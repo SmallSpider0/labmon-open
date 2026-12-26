@@ -1,5 +1,78 @@
 const LANOFF = () => D.lan?.ok === false;          // 本机不在内网（看板连不上平台与任何一台服务器）
 const isAdminView = () => !LIVE || !!ME?.admin;    // 当前视角是否为管理员（离线静态快照按管理员视角展示）
+const canUseFullScope = () => !!(LIVE && ME?.admin);
+let VIEW_SCOPE = "default";                        // 管理员两层只读排障范围（仅 "default" | "all"；普通用户始终 "default"）
+const viewScope = () => (canUseFullScope() && VIEW_SCOPE === "all" ? "all" : "default");
+const isFullView = () => viewScope() === "all";
+function withScope(url, scope = viewScope()) {
+  if (scope !== "all" || !canUseFullScope()) return url;
+  const s = String(url || "");
+  if (/[?&]scope=/.test(s)) return s;
+  return s + (s.includes("?") ? "&" : "?") + "scope=all";
+}
+function viewScopeSegHtml(allLabelKey = "common.vscope_hosts_all", opts = {}) {
+  if (!canUseFullScope()) return "";
+  const cur = viewScope();
+  const defKey = opts.defaultLabelKey || "common.vscope_default";
+  const ariaKey = opts.ariaKey || "common.vscope_aria";
+  const attr = opts.attr || "data-vscope";
+  const cls = opts.cls ? ` ${opts.cls}` : "";
+  const btn = (v, key) => `<button type="button" role="radio" aria-checked="${cur === v}" class="${cur === v ? "on" : ""}" ${attr}="${v}">${esc(t(key))}</button>`;
+  return `<div class="seg vscope-seg${cls}" role="radiogroup" aria-label="${esc(t(ariaKey))}">${btn("default", defKey)}${btn("all", allLabelKey)}</div>`;
+}
+function setViewScope(next) {
+  if (!canUseFullScope()) return;
+  const val = next === "all" ? "all" : "default";
+  if (VIEW_SCOPE === val) return;
+  VIEW_SCOPE = val;
+  if (typeof standaloneMetaInvalidate === "function") standaloneMetaInvalidate();
+  if (typeof invalidateOverviewPoll === "function") invalidateOverviewPoll();
+  if (typeof COLAB_LIVE === "object" && COLAB_LIVE) { COLAB_LIVE.loaded = false; COLAB_LIVE.at = 0; }
+  if (typeof tlStoreSyncOwner === "function") tlStoreSyncOwner();
+  else if (typeof TIMELINE_STORE === "object" && TIMELINE_STORE) {
+    TIMELINE_STORE._view = null;
+    TIMELINE_STORE.fullOcc = null;
+  }
+  if (typeof CGRAB === "object" && CGRAB) CGRAB = null;
+  if (typeof CED === "object" && CED) CED = null;
+  render(false);
+  if (typeof poll === "function") void poll();
+}
+const ownProjects = () => (D.projects || []).filter(p => !isReadonlyProject(p));
+const OTHER_PROJS = {items: [], loaded: false, busy: false, err: null, at: 0, gen: null, reqId: 0};
+const otherProjOf = id => id ? OTHER_PROJS.items.find(x => x?.id === id) || null : null;
+function otherProjsNeed(force = false) {
+  if (!canUseFullScope() || typeof api !== "function") return;
+  const gen = D?.generated;
+  const stale = !OTHER_PROJS.at || OTHER_PROJS.gen !== gen || Date.now() - OTHER_PROJS.at >= 30000;
+  if (!force && (OTHER_PROJS.busy || !stale)) return;
+  const reqId = ++OTHER_PROJS.reqId;
+  OTHER_PROJS.busy = true;
+  OTHER_PROJS.at = Date.now();
+  OTHER_PROJS.gen = gen;
+  if (force) OTHER_PROJS.err = null;
+  const prevSig = JSON.stringify(OTHER_PROJS.items);
+  let changed = false;
+  api("api/projects?scope=all", {cache: "no-store"}).then(async r => {
+    const j = await r.json().catch(() => ({}));
+    if (OTHER_PROJS.reqId !== reqId) return;
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    const rows = Array.isArray(j.data) ? j.data : [];
+    const next = rows.filter(x => x && x.readonly === true && !x.archived);
+    changed = JSON.stringify(next) !== prevSig || !OTHER_PROJS.loaded;
+    OTHER_PROJS.items = next;
+    OTHER_PROJS.loaded = true;
+    OTHER_PROJS.err = null;
+  }).catch(e => {
+    if (OTHER_PROJS.reqId !== reqId) return;
+    OTHER_PROJS.err = e?.message || String(e);
+    changed = route().drw?.k === "otherproj";
+  }).finally(() => {
+    if (OTHER_PROJS.reqId !== reqId) return;
+    OTHER_PROJS.busy = false;
+    if (changed) render(false);
+  });
+}
 const g1 = x => x == null ? "—" : (+x).toFixed(1);
 const mb2g = x => x == null ? "—" : (x / 1024).toFixed(1);
 // 任务用量（核、GiB）：大于 0 但不到 0.1 的写「<0.1」，不写成「0.0」让人读成没在用（#695）；返回纯文字，拼进 HTML 时过 esc
@@ -54,6 +127,7 @@ function parseDrw(h) {
   let d = h.match(/^#\/p\/([^/]+)\/manage$/);
   if (d) return {drw: {k: "proj", id: dec(d[1])}, fallback: {kind: "p", id: dec(d[1])}, pin: true};
   if (h === "#/archived") return {drw: {k: "arch", id: ""}, fallback: {kind: "home"}};
+  if (h === "#/other-projects") return {drw: {k: "otherproj", id: ""}, fallback: {kind: "home"}};
   if (h === "#/announcements") return {drw: {k: "announce", id: ""}, fallback: {kind: "home"}};
   if (h === "#/project/new") return {drw: {k: "newproj", id: ""}, fallback: {kind: "home"}};
   if (h === "#/home/custom") return {drw: {k: "homecust", id: ""}, fallback: {kind: "home"}, pin: true};
@@ -990,11 +1064,12 @@ function navModel(r) {
     top.push({k: "disk", href: "#/disk", ico: icon("db"), label: t("common.nav_disk"), ab: t("common.nav_disk"), on: r.kind === "disk", bad: dkN,
       full: dkN ? t("common.core_nav_disk_full_al", {sub: diskSubTxt, n: dkN}) : t("common.core_nav_disk_full", {sub: diskSubTxt}), sub: diskSubTxt});
   }
+  const myProjs = ownProjects();
   const secs = [
-    {id: "proj", name: t("common.nav_projects"), ct: D.projects.length, empty: t("common.no_data"), items: D.projects.map(p => ({id: p.id, href: `#/p/${encodeURIComponent(p.id)}`, on: r.kind === "p" && r.id === p.id,
+    {id: "proj", name: t("common.nav_projects"), ct: myProjs.length, empty: t("common.no_data"), items: myProjs.map(p => ({id: p.id, href: `#/p/${encodeURIComponent(p.id)}`, on: r.kind === "p" && r.id === p.id,
       ico: `<span class="av" style="background:${color(p.id)};color:${inkOn(D.colors[p.id])}">${esc(abbr(p.id))}</span>`, label: p.title || p.id, bad: p.alerts || 0,
       full: `${p.title || p.id}${p.alerts ? t("common.core_nav_proj_al", {n: p.alerts}) : ""}${p.no_work_since ? (langResolved() === "en" ? ` (${noWorkLabel()})` : `（${noWorkLabel()}）`) : ""}`,
-      sub: p.no_work_since ? noWorkLabel() : p.generated ? t("common.core_nav_proj_upd", {ts: ts(p.generated)}) : ""})).concat(archItem(r), newProjItem(r))},
+      sub: p.no_work_since ? noWorkLabel() : p.generated ? t("common.core_nav_proj_upd", {ts: ts(p.generated)}) : ""})).concat(archItem(r), otherProjItem(r), newProjItem(r))},
   ];
   const manageItems = [];
   if (!selfView) {
@@ -1036,6 +1111,15 @@ function archItem(r) {
   const A = D.archived || [];
   return A.length ? [{href: DH.arch(), on: r.drw?.k === "arch", ico: `<span class="hico">${icon("archive")}</span>`, label: t("common.core_nav_arch_lbl", {n: A.length}), ab: t("common.nav_archive_short"),
     full: `${t("common.nav_archive")}: ${A.map(e => e.title || e.id).join(langResolved() === "en" ? ", " : "、")}`, sub: A.map(e => e.title || e.id).join(langResolved() === "en" ? ", " : "、")}] : [];
+}
+// 管理员侧栏轻量只读入口「他人项目 (M)」（数据取 /api/projects?scope=all 中 readonly && !archived 按条目计数）
+function otherProjItem(r) {
+  if (!canUseFullScope()) return [];
+  const n = OTHER_PROJS.items.length;
+  if (!n) return [];
+  return [{href: DH.otherProjs(), drw: DH.otherProjs(), on: r.drw?.k === "otherproj", ico: `<span class="hico">${icon("users")}</span>`,
+    label: t("common.nav_other_projects", {n}), ab: t("common.nav_other_projects_short"),
+    full: t("common.nav_other_projects_tip"), sub: OTHER_PROJS.items.map(e => e.title || e.id).slice(0, 4).join(langResolved() === "en" ? ", " : "、")}];
 }
 // 常驻「新项目」入口权限与侧栏项（#690 U3b / Q16、#754）：点击打开 AI 登记项目轻量抽屉，不新增网页直建项目的后端写接口
 const canNewProject = () => !LIVE || !!(ME && (ME.admin || ME.write));
@@ -1100,17 +1184,18 @@ function tabbarDefaults(byId = null) {
 function tabbarCatalog(r, nm = navModel(r)) {
   const {top, secs, me} = nm;
   const fsec = secs.find(g => g.id === "manage");
-  const pBad = (D.projects || []).reduce((a, p) => a + (p.alerts || 0), 0);
+  const myPs = ownProjects();
+  const pBad = myPs.reduce((a, p) => a + (p.alerts || 0), 0);
   const items = [];
   const push = (id, grp, x) => items.push({...x, id, grp});
   const commonGrp = t("common.core_grp_common");
   const home = top.find(x => x.k === "home");
   if (home) push("home", commonGrp, {...home, tbLabel: t("common.nav_home")});
   push("projects", commonGrp, {
-    href: D.projects.length === 1 ? `#/p/${encodeURIComponent(D.projects[0].id)}` : "#",
+    href: myPs.length === 1 ? `#/p/${encodeURIComponent(myPs[0].id)}` : "#",
     ico: icon("list"), label: t("common.core_proj_agg"), tbLabel: t("common.nav_projects"), on: r.kind === "p", bad: pBad,
-    sub: D.projects.length
-      ? t(D.projects.length > 1 ? "common.core_proj_cnt_multi" : "common.core_proj_cnt_one", {n: D.projects.length})
+    sub: myPs.length
+      ? t(myPs.length > 1 ? "common.core_proj_cnt_multi" : "common.core_proj_cnt_one", {n: myPs.length})
       : t(canNewProject() ? "common.core_proj_empty_new" : "common.core_proj_empty"),
     isProjAgg: true,
   });
@@ -1179,7 +1264,7 @@ function tabbarEditAct(act, id) {
   }
 }
 function projPop(r) {
-  const ps = D.projects || [];
+  const ps = ownProjects();
   if (!PROJ_POP || ps.length === 1) return "";
   const rows = ps.length
     ? ps.map(p => `<a class="pp-row${r.kind === "p" && r.id === p.id ? " on" : ""}" href="#/p/${encodeURIComponent(p.id)}" role="menuitem">
@@ -1316,7 +1401,7 @@ function topbar(r, colab = null) {
     rightAct = `<button type="button" class="btn home-cust-btn" data-drw="${esc(DH.homeCustom())}" ${tip(t("common.core_cust_tip"))} aria-label="${esc(t("common.core_cust_aria"))}">${icon("sliders")}<span class="dsk">${esc(t("common.core_cust_btn"))}</span></button>`;
   } else if (r.kind === "hosts") {
     title = t("common.nav_hosts");
-    extra = hostsTabs(r.tab);
+    extra = hostsTabs(r.tab) + viewScopeSegHtml("common.vscope_hosts_all");
     if (canAddHost() && (!r.tab || r.tab === "all" || r.tab === "custom")) {
       rightAct = `<button type="button" class="btn pri mini-btn hosts-add-btn" data-drw="#/ext/new" ${tip(t("common.core_add_host_tip"))}>${icon("plus")}<span>${esc(t("common.core_add_host"))}</span></button>`;
     }
@@ -1332,6 +1417,7 @@ function topbar(r, colab = null) {
         ["shared", t("common.core_res_pool_shared"), `<span class="ct">${shared.length}</span>`],
       ]);
     }
+    extra += viewScopeSegHtml("common.vscope_pools_all");
     if (tab === "all") rightAct = poolNewBtn("mini-btn pri");
     else if (LIVE && ME?.admin) rightAct = `<button class="btn mini-btn pri" type="button" ${canOps() ? 'data-drw="#/pool/shared/new"' : `disabled ${tip(t("common.core_no_host_perm"))}`}>${esc(t("common.core_add_shared_host"))}</button>`;
   } else if (r.kind === "colab") {
@@ -1342,8 +1428,8 @@ function topbar(r, colab = null) {
     extra = resourceTabs(t("common.core_res_cb_type"), "#/colab", activeTab, [
       ["mine", t("common.core_res_cb_mine"), mine.length ? `<span class="ct">${mine.length}</span>` : ""],
       ["shared", t("common.core_res_cb_shared"), `<span class="ct">${sharedByOthers.length}</span>`],
-    ]);
-    rightAct = colabDriveOauthTopBtn();
+    ]) + viewScopeSegHtml("common.vscope_pools_all");
+    rightAct = colabDriveOauthTopBtn(model, activeTab, r);
   } else if (r.kind === "disk") {
     title = t("common.nav_disk");
     extra = typeof diskTabsHtml === "function" ? diskTabsHtml(r) : "";
@@ -1354,7 +1440,8 @@ function topbar(r, colab = null) {
   } else if (r.kind === "p") {
     const p = D.projects.find(x => x.id === r.id);
     const meta = !p ? D.proj_meta?.[r.id] : null;
-    title = p?.title || meta?.title || r.id;
+    const op = otherProjOf(r.id);
+    title = p?.title || meta?.title || op?.title || r.id;
   } else if (r.kind === "me") {
     TOP_TITLE = t("common.nav_account");
     return annHtml + `<div class="account-content account-top"><h1>${esc(TOP_TITLE)}</h1>${LIVE && ME?.account ? meTabs(r.tab) : ""}
@@ -1365,16 +1452,18 @@ function topbar(r, colab = null) {
   if (r.kind === "p") {
     const p = D.projects.find(x => x.id === r.id);
     const meta = !p ? D.proj_meta?.[r.id] : null;
-    const isOtherProj = !p && !!meta;
+    const op = otherProjOf(r.id);
+    const isOtherProj = (!p && !!(meta || op)) || isReadonlyProject(p);
     const writable = canWrite(r.id), busy = BUSY || fs?.busy;
+    const ownerLbl = p?.owner || meta?.person || op?.owner || "";
     const pCrumbs = isOtherProj ? [{label: t("common.nav_home"), href: "#/"}, {label: t("common.nav_pool"), href: "#/pool"}] : [{label: t("common.nav_home"), href: "#/"}];
     const otherBadge = isOtherProj
-      ? `<span class="badge b-mute proj-other-tag" ${tip(t("common.core_other_proj_tip"))}>${esc(meta.person ? t("common.core_other_proj_who", {name: meta.person}) : t("common.core_other_proj"))}</span>`
+      ? `<span class="badge b-mute proj-other-tag" ${tip(t("common.core_other_proj_tip"))}>${esc(ownerLbl ? t("common.core_other_proj_ro_banner", {name: ownerLbl}) : t("common.core_other_proj_ro_unnamed"))}</span>`
       : "";
     return annHtml + `<div class="project-title">${crumbHtml(pCrumbs)}${projectColorDot(D.colors?.[r.id] || color(r.id))}<h1 ${tip(title)}>${esc(title)}</h1>${otherBadge}</div>
       ${upd}
       <div class="project-actions">${writable ? `<button class="btn" data-now ${busy ? "disabled" : ""} ${tip(t("common.core_collect_tip"))} aria-label="${esc(t("common.core_collect_now"))}">${icon("renew")}<span class="dsk">${esc(t("common.core_collect_now"))}</span></button>` : ""}
-        ${LIVE && !isOtherProj ? `<button class="btn" data-drw="${esc(DH.proj(r.id))}" aria-label="${esc(t("common.core_manage"))}" ${tip(t("common.core_manage_tip"))}>${icon("gear")}<span class="dsk">${esc(t("common.core_manage"))}</span></button>` : ""}</div>
+        ${LIVE && (!isOtherProj || !!ME?.admin) ? `<button class="btn" data-drw="${esc(DH.proj(r.id))}" aria-label="${esc(t("common.core_manage"))}" ${tip(t("common.core_manage_tip"))}>${icon("gear")}<span class="dsk">${esc(t("common.core_manage"))}</span></button>` : ""}</div>
       <div class="project-feedback" role="status">${offBadge(off) || (busy ? `<span class="sm mut">${esc(t("common.core_collect_ing"))}</span>` : "")}</div>`;
   }
   return annHtml + `${crumbHtml(crumbs)}<h1>${esc(title)}</h1>${extra}<span class="sp"></span>

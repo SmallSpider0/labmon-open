@@ -303,6 +303,10 @@ class PagesTest(LargeTest):
         """全站公告（Issue #1291）：双页唯一顶栏横幅、多条折叠、三档色与系统横幅不可关、按账号关闭提位、防 XSS、管理抽屉与普通用户零入口泄露。"""
         self._group("announcements")
 
+    def test_auth_scope(self):
+        """管理员两层只读排障（Issue #1750 PR-2）：范围开关权限、他人个人机与私有池只读抽屉、他人项目抽屉及缺省数组防回退。"""
+        self._group("auth_scope")
+
     def test_help_source_contract(self):
         """#456 防过时静态契约：页面所有 helpTip(key) 引用与 help.js 字典双向匹配（零死 key、零孤儿 key），且登记进 docs/concepts.md 与 AGENTS.md。"""
         pkg = Path(ROOT, "labmon")

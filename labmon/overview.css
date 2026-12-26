@@ -4071,3 +4071,11 @@ body.mini .sfoot .account-acts { flex-direction: column; gap: 2px; }
   .stg-pub-fseg { width: 100%; }
   .stg-pub-fseg button { flex: 1; }
 }
+.vscope-seg { flex: 0 0 auto; white-space: nowrap; }
+.ro-notice { margin-bottom: 10px; font-size: 13px; color: var(--muted); }
+.host-privacy-note { margin: 8px 0 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; line-height: 1.5; }
+.otherp-grp + .otherp-grp { margin-top: 10px; }
+.otherp-row .arch-ident { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+@media (max-width: 640px) {
+  .vscope-seg { max-width: 100%; overflow-x: auto; }
+}

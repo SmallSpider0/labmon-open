@@ -233,6 +233,7 @@ declare global {
   function helpTip(key: string): string;
   function dHead(iconHtml: string, title: string, sub?: string, right?: string, mark?: string, status?: string): string;
   function dSec(title: string, body: string, headRight?: string): string;
+  function kvHtml(kv: ReadonlyArray<ReadonlyArray<string>>): string;
   function guideBoardUrls(base?: string | null, opts?: Record<string, any>): {lanUrl: string; pubUrl: string; pubExact: boolean; primary: string; hasCa: boolean; dual: boolean};
   function aiOnboardPrompt(base: string, entry?: string, opts?: Record<string, any>): string;
   function activeCliTokens(me?: any): any[];
@@ -535,6 +536,21 @@ declare global {
   function driveTab(targetPoolId?: string): string;
   function colabDriveResRow(pool: any): string;
   function colabDriveDrawer(pid: string): string;
+  function colabIsObserver(p: any): boolean;
+  function canUseFullScope(): boolean;
+  function viewScope(): "default" | "all";
+  function isFullView(): boolean;
+  function withScope(url: string, scope?: string): string;
+  function setViewScope(next: string): void;
+  function viewScopeSegHtml(allLabelKey?: string, opts?: Record<string, any>): string;
+  function ownProjects(): any[];
+  const OTHER_PROJS: {items: any[]; loaded: boolean; busy: boolean; err: string | null; at: number; gen: any; reqId: number};
+  function otherProjOf(id: string): any | null;
+  function otherProjsNeed(force?: boolean): void;
+  function otherProjsLeave(): void;
+  function otherProjsInput(el: any): void;
+  function otherProjsAct(act: string, d?: Record<string, any>): void;
+  function otherProjsDrawer(): string;
   function inkOn(hex: string): string;
   interface Window {
     uiVerSeen?: (version: string) => boolean;

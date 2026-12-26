@@ -4573,7 +4573,8 @@ function registerGuiSimplificationA(ctx) {
     run(C1, 'D.sched.projects = [D.sched.projects[0]]; D.sched.people_n = 1; D.sched.cpeople_n = 1; render(false);');
     const afterDrop = el(C1, "view").innerHTML;
     has(afterDrop, 'class="sch-pp open"', "活跃人从 2 降到 1 后管理员仍按人分组且保持 k-a 展开态");
-    has(afterDrop, 'data-sch="wu" data-p="proj-a"');
+    has(afterDrop, "视觉训练", "他人项目展开后应显示中文标题");
+    ok(!afterDrop.includes('data-sch="wu" data-p="proj-a"'), "他人项目（owner=alice）管理员不得渲染调权按钮");
     run(C1, 'SCH_EXP.clear(); render(false);');
     has(el(C1, "view").innerHTML, 'aria-expanded="false" aria-label="展开 1 个项目">1 项<span', "仅 1 位成员时管理员调度卡收起后默认折叠子项目");
 

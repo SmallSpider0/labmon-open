@@ -2556,6 +2556,7 @@ function driveTab(_targetPoolId = "") {
 
 /** Colab 池左中栏资源水位框内的紧凑 Drive 资源摘要行（与 CU 行同款样式，打开独立侧滑抽屉 #/colab/drive/<pid>）。 @param {any} pool */
 function colabDriveResRow(pool) {
+  if (typeof colabIsObserver === "function" && colabIsObserver(pool)) return "";
   const pid = String(pool?.pool_id || "");
   const href = DH.colabDrive(pid);
   const ds = driveStorageForPool(pool);
@@ -2983,7 +2984,7 @@ function cleanProjectsOf(h) {
   return pref.length ? [...pref, ...own.filter(p => !pref.includes(p))] : own;
 }
 function canWorkClean(h) {
-  if (!LIVE || !ME?.write || !h?.standalone) return false;
+  if (!LIVE || !ME?.write || !h?.standalone || isReadonlyHost(h)) return false;
   if (ME.admin) return true;
   return canUseHost(h.id) && cleanProjectsOf(h).length > 0;
 }
@@ -3096,13 +3097,13 @@ function workDiskBlock(wd, h) {
 // 个人独立机严格仅机主本人有管理权（被共享管理员一律无管理权）；公共固定机仅管理员有管理权
 const isPersonalStandalone = h => !!(h?.standalone && (h.host_kind === "personal" || h.host_kind === "owner_shared" || !!h.owner));
 const isOwnStandalone = h => !!(h?.standalone && ME?.name && h.owner && h.owner.toLowerCase() === ME.name.toLowerCase());
-const isOtherPersonalStandalone = h => isPersonalStandalone(h) && !isOwnStandalone(h);
-const canEditExt = h => !!(h?.standalone && LIVE && ME && !isOtherPersonalStandalone(h) && (ME.admin ? canOps() : ME.write && isOwnStandalone(h)));
+const isOtherPersonalStandalone = h => isReadonlyHost(h) && isPersonalStandalone(h);
+const canEditExt = h => !!(h?.standalone && LIVE && ME && !isReadonlyHost(h) && !isOtherPersonalStandalone(h) && (ME.admin ? canOps() : ME.write && isOwnStandalone(h)));
 // 本人名下独立外部主机可自助启停 worker（#483，不限内网入口）；管理员仍受原内网 + deploy/admin 规则约束且对他人个人机无权
 const canCtrlOwnExtWorker = h => !!(h && !isEphemeralHost(h) && isOwnStandalone(h) && LIVE && ME && !ME.admin && (ME.write || ME.account));
 // 主机页手动拉起 worker（POST /api/worker/start，#445、#483、#481）：与后端双路径鉴权严格对齐
 let WSTART_BUSY = null, WSTART_MSG = null, WSTART_ERR = null, WSTART_T = 0;
-const canStartWorker = h => !!(h && !isEphemeralHost(h) && !needsKa(srvForHost(h)) && hostSupports(h, "worker_ctrl").ok && !h.worker_up && !h.worker_slow && LIVE && ME && !isOtherPersonalStandalone(h) && (
+const canStartWorker = h => !!(h && !isEphemeralHost(h) && !needsKa(srvForHost(h)) && hostSupports(h, "worker_ctrl").ok && !h.worker_up && !h.worker_slow && LIVE && ME && !isReadonlyHost(h) && (
   (ME.admin && ME.entry === "lan" && (ME.scopes?.includes("deploy") || ME.scopes?.includes("admin")))
   || canCtrlOwnExtWorker(h)
 ));
@@ -3359,9 +3360,9 @@ function depsTable(h) {
   if (!deps.length && !miss.length) return `<div class="empty">${esc(t("disk.dep_empty"))}</div>`;
   return `<div class="scroll"><table class="deptbl"><tr class="m-hd"><th>${esc(t("disk.dep_col_task"))}</th><th class="r">${esc(t("disk.dep_col_files"))}</th><th class="r">${esc(t("disk.col_size"))}</th><th>${esc(t("disk.dep_col_after_renew"))}</th></tr>
     ${miss.map(w => `<tr class="dep-miss"><td>${projCell(w)} <b>${esc(w.name)}</b></td><td colspan="2" class="sm mut">${esc(t("disk.dep_miss_row"))}</td><td><span class="badge b-bad">${esc(t("disk.dep_miss_badge"))}</span></td></tr>`).join("")}
-    ${deps.map(j => `<tr><td>${esc(j.project)} <b>${esc(j.job)}</b></td><td class="r" data-label="${esc(t("disk.dep_col_files"))}" ${tip(j.files.join("\n"))}>${j.files.length}</td><td class="r num" data-label="${esc(t("disk.col_size"))}">${G(j.bytes)}</td>
+    ${deps.map(j => { const files = Array.isArray(j.files) ? j.files : []; return `<tr><td>${esc(j.project)} <b>${esc(j.job)}</b></td><td class="r" data-label="${esc(t("disk.dep_col_files"))}" ${tip(files.join("\n"))}>${files.length}</td><td class="r num" data-label="${esc(t("disk.col_size"))}">${G(j.bytes)}</td>
       <td data-label="${esc(t("disk.dep_col_after_renew"))}">${j.heal ? `<span class="badge b-mute" ${tip(j.how === "redo" ? t("disk.dep_heal_redo_tip") : t("disk.dep_heal_copy_tip", {extra: j.how === "copy" ? "" : t("disk.dep_heal_copy_extra")}))}>${esc(healText([j]))}</span>`
-        : `<span class="badge b-bad" ${tip(t("disk.dep_fail_tip"))}>${esc(t("disk.dep_fail_badge"))}</span>`}</td></tr>`).join("")}</table></div>`;
+        : `<span class="badge b-bad" ${tip(t("disk.dep_fail_tip"))}>${esc(t("disk.dep_fail_badge"))}</span>`}</td></tr>`; }).join("")}</table></div>`;
 }
 // 主机页「队列」的一行（只读）：项目、清单（限定卡）、状态；按项目换到别的主机、不用这台在项目的「管理」抽屉里（#121、#133）
 function queueRow(h, q) {
@@ -3389,8 +3390,11 @@ function hostRecTabs(h) {
           : (h.lw?.ok ? t("disk.lw_val_outside", {val: `${g1(h.lw.user)} GiB`}) : h.lw ? t("disk.lw_val_inaccurate") : none),
         body: () => isLoc ? workDiskBlock(h.work_disk, h)
           : lwBlock(hostLw(h), {started: st.info?.started, loc: st.storage?.local, why: t("disk.rec_lw_why")})});
-    if (!(LIVE && ME && !ME.admin)) tabs.push(
-      {id: "log", name: t("disk.rec_tab_log"), note: h.log.length ? t("disk.rec_log_n", {count: Math.min(40, h.log.length)}) : none, body: () => h.log.length ? `<pre>${esc(h.log.slice(-40).join("\n"))}</pre>` : `<div class="empty">${esc(t("disk.rec_log_empty"))}</div>`});
+    if (!(LIVE && ME && !ME.admin)) {
+      const logs = Array.isArray(h.log) ? h.log : [];
+      tabs.push(
+        {id: "log", name: t("disk.rec_tab_log"), note: logs.length ? t("disk.rec_log_n", {count: Math.min(40, logs.length)}) : none, body: () => logs.length ? `<pre>${esc(logs.slice(-40).join("\n"))}</pre>` : `<div class="empty">${esc(t("disk.rec_log_empty"))}</div>`});
+    }
   }
   return tabs;
 }
@@ -3400,8 +3404,14 @@ function hostPage(id) {
     const e = (D.ephemeral_ended || []).find(x => x.id === id);
     return e ? ephEndedCard(e) : `<div class="card empty">${t("disk.host_not_found")}</div>`;
   }
-  const st = h.status, canQ = !isEphemeralHost(h) && hostSupports(h, "queue").ok;
-  let s = alertBox(alertsOf(h), ST.get("agal", false)) + hostCard(h, {mode: "page", where: "host"}) + (!isEphemeralHost(h) && hostSupports(h, "platform_renew").ok ? renewCard(h) : "");
+  const st = h.status, roPersonal = isOtherPersonalHost(h), roHost = isReadonlyHost(h);
+  const canQ = !roHost && !isEphemeralHost(h) && hostSupports(h, "queue").ok;
+  const roBar = roPersonal
+    ? `<div class="lanbar ro-notice" data-host-ro="1"><b>${esc(t("common.hst_other_ro_banner"))}</b></div>`
+    : roHost
+    ? `<div class="lanbar ro-notice" data-host-ro="1"><b>${esc(t("common.hst_other_ro_tag"))}</b></div>`
+    : "";
+  let s = roBar + alertBox(alertsOf(h), ST.get("agal", false)) + hostCard(h, {mode: "page", where: "host"}) + (!roHost && !isEphemeralHost(h) && hostSupports(h, "platform_renew").ok ? renewCard(h) : "");
   const opL = hostOpLabel(h);
   if (!st) return s + `<div class="card empty">${esc(h.error && opL ? t("disk.host_op_wait", {op: opL}) : h.error || h.status_error || t("disk.host_no_worker_st"))}</div>` + recCard("host", hostRecTabs(h));
   s += (canQ ? adoptCard(h) : "") + resCard(h);

@@ -470,9 +470,58 @@ async function triggerAsyncCollect(fresh, repaint, refresh, base = "") {
    canWrite：项目的写操作（project 作用域，普通用户只改自己的，含本人项目优先与暂停）；canWeight：调度权重（管理员，#16、#535）。
    opsNote：管理员从公网入口来时，平台操作按钮的位置换成的那句；别的人那里什么都不出。
    会话过期、被吊销或退出了：取数据拿到 401 就回登录页（toLogin），带着当前地址与视图；嵌在工作台里的项目页带着工作台一起回 ---------- */
+const objReadonly = x => !!(x && (x.readonly === true || x.can_manage === false));
+const objCanManage = (x, fallback = false) => !x ? fallback
+  : typeof x.can_manage === "boolean" ? x.can_manage
+  : typeof x.readonly === "boolean" ? !x.readonly : fallback;
+const _sameUser = (a, b) => !!a && !!b && String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+const isReadonlyProject = p => {
+  if (!p) return false;
+  if (typeof p.can_manage === "boolean") return !p.can_manage;
+  if (typeof p.readonly === "boolean") return p.readonly;
+  if (!LIVE || !ME) return false;
+  if (ME.admin) return !!p.owner && !_sameUser(p.owner, ME.name);
+  return !(Array.isArray(ME.own) && ME.own.includes(p.id));
+};
+const isReadonlyPool = p => {
+  if (!p) return false;
+  if (typeof p.can_manage === "boolean") return !p.can_manage;
+  if (typeof p.readonly === "boolean") return p.readonly;
+  if (!LIVE || !ME) return false;
+  if (p.pool_id && String(p.pool_id).startsWith("colab:")) return !p.is_owner;
+  if (p.owner) return !_sameUser(p.owner, ME.name);
+  return !ME.admin;
+};
+const isOtherPersonalHost = h => {
+  if (!h) return false;
+  const personal = !!(h.host_kind === "personal" || h.host_kind === "owner_shared"
+    || (h.standalone && (!!h.owner || h.caps?.tenancy === "personal" || h.caps?.tenancy === "owner_shared"))
+    || (!h.pool_id && !isEphemeralHost(h) && (h.caps?.tenancy === "personal" || h.caps?.tenancy === "owner_shared" || h.caps?.source === "member")));
+  if (!personal) return false;
+  if (objReadonly(h)) return true;
+  return !!(h.owner && ME?.name && !_sameUser(h.owner, ME.name));
+};
+const isReadonlyHost = h => !!(h && (objReadonly(h) || isOtherPersonalHost(h)));
 const canOps = () => LIVE && !!ME?.ops;
-const canWrite = pid => LIVE && !!ME?.write && (!!ME.admin || !!ME.own?.includes(pid));
-const canWeight = () => canWrite();
+const canChangeProjectOwner = () => LIVE && !!ME?.admin && !!ME?.account;
+const canWrite = pid => {
+  if (!LIVE || !ME?.write) return false;
+  if (pid === undefined || pid === null || pid === "") return !!ME.admin;
+  if (typeof D === "object" && D) {
+    if (!Array.isArray(D.projects) && D.id === pid) return !isReadonlyProject(D);
+    if (Array.isArray(D.projects)) {
+      const p = D.projects.find(x => x?.id === pid) || (D.archived || []).find(x => x?.id === pid);
+      if (p) return !isReadonlyProject(p);
+      if (ME.admin) {
+        if (D.proj_meta?.[pid]) return false;
+        if (typeof otherProjOf === "function" && otherProjOf(pid)) return false;
+        return true;
+      }
+    }
+  }
+  return !!ME.admin || !!ME.own?.includes(pid);
+};
+const canWeight = pid => pid === undefined ? canWrite() : (canWrite() && canWrite(pid));
 const isPoolId = id => id === "pool" || String(id || "").startsWith("pool:");
 // 主机能力唯一读取入口（#690 U2）：优先直接读快照下发的 h.caps，缺省时回退到冻结默认对象
 const DEFAULT_HOST_CAPS = Object.freeze({

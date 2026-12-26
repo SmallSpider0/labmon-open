@@ -1675,5 +1675,7 @@
   "rec_retry_btn": "Retry",
   "grab_card_recovery_badge": "Fallback return",
   "grab_card_recovery_tip": "Recovered from {sid} (tier {tier} fallback), waiting for a higher-priority tier (primary pool: {pool}){live}",
-  "grab_card_recovery_live": "; original job still active, rechecked before return"
+  "grab_card_recovery_live": "; original job still active, rechecked before return",
+  "pool_private_ro_badge": "Private pool · Read-only",
+  "pool_private_ro_note": "Viewing another member's private pool read-only; all control, config, member, and weight edits are hidden."
 }
