@@ -593,7 +593,7 @@ function hostCard(h, opts = {}) {
   const st = hostState(h, now), tagsHtml = hostTags(h, {now});
   const maintBadge = !isEph ? hostMaintBadge(h, now, {compact: !isPage, noRiskExtra: !isPage}) : "";
   const maintBanner = !isEph ? hostMaintBanner(h, now) : "";
-  const sx = (isEph || isLoc) ? null : (opts.shared !== undefined ? opts.shared : sharedParts());
+  const sx = (isEph || isLoc) ? null : (opts.shared !== undefined ? opts.shared : (typeof sharedParts === "function" ? sharedParts() : null));
   const dl = diskLine(h, {shared: sx, compact: !isPage});
   const cpuTot = info ? (info.cpu_quota || info.nproc || 0) : 0, cpuThr = thrTag(h);
   const cpuSpan = info ? `<span class="hc-rv num"><b>CPU</b> ${info.cpu_used != null ? g1(info.cpu_used) : "—"}/${cpuTot ? g1(cpuTot) : "—"}${cpuThr ? ` ${cpuThr}` : ""}</span>` : "";
@@ -635,7 +635,7 @@ function hostCard(h, opts = {}) {
       const sharing = isLoc && hostSharingSummary(h, standaloneMetaOf(h.id));
       if (sharing) notes.push(it("users", sharing));
       if (h.borrow) notes.push(it("users", `${esc(borrowText(h.borrow, now, (h.status?.info?.gpus || []).length || 1))}${!h.borrow.swap && LIVE && srvById(h.id) ? ` <a href="${DH.srv(h.id)}">${esc(t("member.home_borrow_detail"))}</a>` : ""}`
-        + (BMSG?.id === h.id ? `<span class="mut">${esc(t("member.home_paren_msg", {msg: BMSG.msg}))}</span>` : ""),
+        + (typeof BMSG !== "undefined" && BMSG?.id === h.id ? `<span class="mut">${esc(t("member.home_paren_msg", {msg: BMSG.msg}))}</span>` : ""),
         h.borrow.swap ? t("member.home_borrow_swap_tip") : ""));
       const arBlk = !(LIVE && ME && !ME.admin) ? renewAlertMeta(h).note : "";
       if (arBlk) notes.push(it("clock", `<span style="color:var(--warn)">${esc(arBlk)}</span>`));
@@ -663,7 +663,7 @@ function hostCard(h, opts = {}) {
     // 他人个人主机或只读排障主机：绝不渲染任何写操作按钮
   } else if (isPage) {
     if (isEph) {
-      const sp = ephStopPop(h, where);
+      const sp = typeof ephStopPop === "function" ? ephStopPop(h, where) : null;
       if (sp) dangerActs.push(sp);
     } else {
       const srv = !isLoc ? srvForHost(h) : null;
@@ -672,7 +672,7 @@ function hostCard(h, opts = {}) {
       if (scm) {
         const rb = renewBtns(h);
         if (rb) safeActs.push(rb);
-        const ws = workerStartBtn(h);
+        const ws = typeof workerStartBtn === "function" ? workerStartBtn(h) : null;
         if (ws) safeActs.push(ws);
         const exItems = skipExemptionItems(srv || h);
         const canSrv = !!(srv && (!(LIVE && ME && !ME.admin) || !h.pool_id));
@@ -685,7 +685,7 @@ function hostCard(h, opts = {}) {
         const bb = borrowBtns(lent);
         if (bb) dangerActs.push(bb);
         if (canOps() && lent.state !== "down") { const gr = goRenew(lent); if (gr) safeActs.push(gr); }
-        const ws = workerStartBtn(h);
+        const ws = typeof workerStartBtn === "function" ? workerStartBtn(h) : null;
         if (ws) safeActs.push(ws);
       } else if (isLoc) {
         if (canEditExt(h)) {
@@ -702,30 +702,30 @@ function hostCard(h, opts = {}) {
           }
         }
       } else {
-        const ws = workerStartBtn(h);
+        const ws = typeof workerStartBtn === "function" ? workerStartBtn(h) : null;
         if (ws) safeActs.push(ws);
       }
     }
   } else if (mode === "colab") {
-    const sp = ephStopPop(h, where);
+    const sp = typeof ephStopPop === "function" ? ephStopPop(h, where) : null;
     if (sp) dangerActs.push(sp);
   } else {
     // 总览墙、#/hosts、#/hosts/custom：卡片仅保留紧急止损（临时实例停止）与离线拉起 worker，常规管理统一进 hostDrawer
     if (isEph) {
-      const sp = ephStopPop(h, where);
+      const sp = typeof ephStopPop === "function" ? ephStopPop(h, where) : null;
       if (sp) dangerActs.push(sp);
     } else if (!h.worker_up) {
-      const ws = workerStartBtn(h);
+      const ws = typeof workerStartBtn === "function" ? workerStartBtn(h) : null;
       if (ws) safeActs.push(ws);
     }
   }
   const fb = [
-    isEph && EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === where ? `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>` : "",
-    isEph && EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === where ? `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>` : "",
-    !isEph && WSTART_MSG?.host === h.id ? `<div class="rn-state">${esc(WSTART_MSG.m)}</div>` : "",
-    !isEph && WSTART_ERR?.host === h.id ? `<div class="rn-err">${esc(WSTART_ERR.m)}</div>` : "",
-    isLoc && SWK_MSG?.id === h.id ? `<div class="rn-state">${esc(SWK_MSG.m)}</div>` : "",
-    isLoc && SWK_ERR?.id === h.id ? `<div class="rn-err">${esc(SWK_ERR.m)}</div>` : "",
+    isEph && typeof EPH_STOP_MSG !== "undefined" && EPH_STOP_MSG?.host === h.id && EPH_STOP_MSG?.where === where ? `<div class="rn-state">${esc(EPH_STOP_MSG.m)}</div>` : "",
+    isEph && typeof EPH_STOP_ERR !== "undefined" && EPH_STOP_ERR?.host === h.id && EPH_STOP_ERR?.where === where ? `<div class="rn-err">${esc(EPH_STOP_ERR.m)}</div>` : "",
+    !isEph && typeof WSTART_MSG !== "undefined" && WSTART_MSG?.host === h.id ? `<div class="rn-state">${esc(WSTART_MSG.m)}</div>` : "",
+    !isEph && typeof WSTART_ERR !== "undefined" && WSTART_ERR?.host === h.id ? `<div class="rn-err">${esc(WSTART_ERR.m)}</div>` : "",
+    isLoc && typeof SWK_MSG !== "undefined" && SWK_MSG?.id === h.id ? `<div class="rn-state">${esc(SWK_MSG.m)}</div>` : "",
+    isLoc && typeof SWK_ERR !== "undefined" && SWK_ERR?.id === h.id ? `<div class="rn-err">${esc(SWK_ERR.m)}</div>` : "",
     isPage && RERR[h.id] ? `<div class="rn-err">${esc(RERR[h.id])}</div>`
       : isPage && !isEph && (c.platform_ops === "scm" || h.borrow) ? fErr() : "",
   ].filter(Boolean).join("");
@@ -1081,7 +1081,7 @@ function homeHostsCard(opts = {}) {
   const mainHosts = sortPinnedFirst(rawHosts, pins.hosts);
   const upN = mainHosts.filter(h => h.worker_up).length;
   const mode = opts.hostMode === "card" || opts.hostMode === "compact" ? opts.hostMode : homeHostMode();
-  const sharedDk = mode === "card" ? sharedParts() : null;
+  const sharedDk = mode === "card" && typeof sharedParts === "function" ? sharedParts() : null;
   const curDrw = route().drw;
   const narrow = isNarrowView();
   const renderList = (hs, {inPoolGroup = false} = {}) => mode === "card"
@@ -2137,8 +2137,8 @@ function home(opts = {}) {
       .filter((o, i, a) => !o.global || a.findIndex(x => x.global && x.kind === o.kind && x.target === o.target) === i);
     return recCard("home", [
       {id: "done", name: t("member.home_rec_done_tab"), note: d.length ? `${ts(d[0].t1)} ${esc(d[0].name || "")}` : esc(t("member.home_rec_none")), body: () => doneTable(d, true)},
-      {id: "events", name: t("member.home_rec_events_tab"), note: recNote({}, 20), body: () => recSlice({}, 20)},
-      {id: "ovr", name: t("member.home_rec_ovr_tab"), note: ovr.length ? esc(t("member.home_rec_ovr_cnt", {n: ovr.length})) : esc(t("member.home_rec_none")), body: () => ovrTable(ovr, true)}]);
+      {id: "events", name: t("member.home_rec_events_tab"), note: typeof recNote === "function" ? recNote({}, 20) : "", body: () => typeof recSlice === "function" ? recSlice({}, 20) : `<div class="empty">${esc(t("common.loading"))}</div>`},
+      {id: "ovr", name: t("member.home_rec_ovr_tab"), note: ovr.length ? esc(t("member.home_rec_ovr_cnt", {n: ovr.length})) : esc(t("member.home_rec_none")), body: () => typeof ovrTable === "function" ? ovrTable(ovr, true) : `<div class="empty">${esc(t("common.loading"))}</div>`}]);
   };
   const renderMod = {
     kpi: () => kpiHtml,
@@ -4726,7 +4726,7 @@ function waitTaskCell(x, opts = {}) {
   const pHtml = pLbl
     ? (pLink ? `<a class="w-proj sm" href="#/p/${encodeURIComponent(pLink)}">${esc(pLbl)}</a>` : `<span class="w-proj sm mut">${esc(pLbl)}</span>`)
     : "";
-  const canCpAct = !!(x.colab_actions && x.project && x.queue && x.name && typeof canControlPoolJob === "function" && canControlPoolJob(x));
+  const canCpAct = !!(x.colab_actions && x.project && x.queue && x.name && typeof canControlPoolJob === "function" && canControlPoolJob(x) && typeof colabConfirmBtn === "function" && typeof colabJobKey === "function");
   let cpBtns = "";
   if (canCpAct) {
     const locked = !!x.locked;

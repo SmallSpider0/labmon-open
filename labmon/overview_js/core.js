@@ -2411,6 +2411,22 @@ function standaloneLeave(r) {
   const keepPop = r.kind === "home" || r.kind === "host" || r.kind === "hosts" || r.drw?.k === "host";
   if (!keepPop && POP?.k === "swk-stop") popClose();
 }
+function extSharedFromHost(h) {
+  const raw = Array.isArray(h?.users) ? h.users.map(x => String(x).trim()).filter(Boolean) : [];
+  const ownerLow = String(h?.owner || "").trim().toLowerCase();
+  const out = [], seen = new Set();
+  for (const u of raw) {
+    if (u === "*") continue;
+    const low = u.toLowerCase();
+    if (ownerLow && low === ownerLow) continue;
+    if (!seen.has(low)) { out.push(u); seen.add(low); }
+  }
+  return out;
+}
+function extPoolById(pid) {
+  if (!pid) return null;
+  return (D.pool?.pools || []).find(p => p && p.id === pid) || null;
+}
 // 统一主机右侧详情抽屉（#/host-drw/<id>，#690 U3a / U4）：
 // 只留一条统一分支：概况固定「状态 / 标签 / 到期 / 盘 / 归属与共享」，底层接入方式、平台、机主、防卡顿上限、实例号统一折进「细节」折叠
 function hostWeightSummary(h, meta = null) {
@@ -2578,6 +2594,24 @@ function syncFilterMenuVp() {
   FMENU_VP = filterMenuViewportBind(FMENU_VP, !!POP?.k?.startsWith("menu:fm:"), () => { if (POP?.k?.startsWith("menu:fm:")) fitPops(); });
 }
 function popClose() { POP = null; popTapUnlock(0, false); syncFilterMenuVp(); }
+function popToggle(k, id, extra = {}) {
+  const prevMenuTrig = POP?.k?.startsWith("menu:") ? (POP.trigger || "") : POP_MENU_TRIGGER;
+  POP_MENU_TRIGGER = "";
+  const same = popIs(k, id);
+  popClose();
+  if (typeof hideTip === "function") hideTip();
+  if (!same) POP = {k, id, ack: false, ...(prevMenuTrig && !extra.trigger ? {trigger: prevMenuTrig} : {}), ...extra};
+  syncFilterMenuVp();
+}
+const closePop = (all = true) => {
+  const x = document.querySelector(`.pop${all ? "" : ":not(.keep)"} [data-pop-x]`);
+  if (x) return x.click();
+  if (POP && (String(POP.k || "").startsWith("menu:") || document.querySelector(`.pop.pop-menu${all ? "" : ":not(.keep)"}`))) {
+    if (POP.trigger) { document.activeElement?.blur(); FFOCUS = POP.trigger; }
+    popClose();
+    render(false);
+  }
+};
 const popXBtn = () => `<button type="button" class="btn" data-fop="popx" data-pop-x>${esc(t("common.cancel"))}</button>`;
 const popConfirm = (btn, open, body, go, keep = false, popCls = "") => `<div class="popw">${btn}${open ? `<div class="pop${keep ? " keep" : ""}${popCls ? " " + popCls : ""}" role="dialog">${body}${go == null ? "" : `<div class="pop-b">${go}${popXBtn()}</div>`}</div>` : ""}</div>`;
 // 轻量动作菜单唯一实现（#1109，复用 POP 单例、fitPops 定位与窄屏贴底弹层）：
@@ -2729,6 +2763,7 @@ function fitPops() {
 let SMSG = null;
 const wtxt = w => String(+(+w).toFixed(2));
 const pname = id => projName(id, {always: true, plain: true}).trim();
+const pauseMine = f => !!f?.by && String(f.by).toLowerCase() === String(ME?.name || "").toLowerCase();
 const flagHosts = f => f.hosts.map(h => hostShort(D.hosts.find(x => x.id === h) || {id: h})).join(t("member.sh_sep_comma"));
 // 优先、暂停的说明：到期，或只在哪几台（单独下的）与撤销命令；暂停另写谁下的，普通用户恢复不了的写找管理员（项目级 #16；
 // 按主机的 paused.by 是 {主机: 谁下的}，#27：不是他下的那几台不给命令）

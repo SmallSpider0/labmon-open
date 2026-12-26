@@ -41,19 +41,22 @@ function script(f) {               // 兼容离线单文件内联（1 个 <scrip
     }
   }
   const lazyParts = [];
+  let hasLazyManifest = false;
   for (const part of syncParts) {
     const lm = /window\.__LABMON_LAZY_MODULES__\s*=\s*(\{[^;]*\});/.exec(part);
     if (!lm) continue;
+    hasLazyManifest = true;
     const map = JSON.parse(lm[1]);
     for (const rel of Object.values(map)) {
       const p = path.resolve(dir, rel);
       if (!seen.has(p)) lazyParts.push(readAsset(rel));
     }
   }
+  const clearLazy = hasLazyManifest ? ["delete window.__LABMON_LAZY_MODULES__;"] : [];
   const appIdx = deferParts.findIndex((_, i) => /\bov-app\./.test(deferSrcs[i] || ""));
   const ordered = appIdx >= 0
-    ? [...deferParts.slice(0, appIdx), ...lazyParts, ...deferParts.slice(appIdx)]
-    : [...deferParts, ...lazyParts];
+    ? [...deferParts.slice(0, appIdx), ...lazyParts, ...clearLazy, ...deferParts.slice(appIdx)]
+    : [...deferParts, ...lazyParts, ...clearLazy];
   const parts = [...syncParts, ...ordered];
   if (!parts.length) throw new Error(`${f} 有 0 个 <script>，至少应有 1 个`);
   return parts.join("\n");
@@ -84,8 +87,19 @@ if (O) {
   for (const r of routes) t("工作台 " + r, () => {
     O.location.hash = r;
     run(O, "render(true)");
+    const miss = run(O, "overviewMissingModules(overviewModulesForRoute(route())).length");
+    if (miss) throw new Error(`${r} 仍有 ${miss} 个懒加载模块未就位`);
     const g = id => O.document.getElementById(id).innerHTML;
-    return [g("top"), g("view"), run(O, 'DKEY ? document.getElementById("drwp").innerHTML : ""')].join("\n");
+    const top = g("top"), view = g("view"), drw = run(O, 'DKEY ? document.getElementById("drwp").innerHTML : ""');
+    if (r !== "#/") {
+      if (/<div class="card empty">加载中[….]*(?:\s*<button[^>]*data-ov-retry=|<\/div>)/.test(view) || top.includes('<span class="sm mut">加载中…</span>')) {
+        throw new Error(`${r} 仍渲染懒加载占位符`);
+      }
+      if (/<div class="card empty">加载中[….]*(?:\s*<button[^>]*data-ov-retry=|<\/div>)/.test(drw)) {
+        throw new Error(`${r} 抽屉仍渲染懒加载占位符`);
+      }
+    }
+    return [top, view, drw].join("\n");
   });
 }
 

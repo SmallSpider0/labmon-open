@@ -1292,22 +1292,6 @@ function userPickerAct(act, key) {
 
 let EXT = null;   // {id, mode, isNew, origNew, visit, loading, busy, testing, form, origShared, origAllMembers, userActivity, revokeConfirm, pickQ, key, agentTok, agentInfo, agentGuide, agentRT, test, msg, err, forceDel, advOpen}
 function extLeave() { if (POP?.k === "ext-del") popClose(); EXT = null; }
-function extSharedFromHost(h) {
-  const raw = Array.isArray(h?.users) ? h.users.map(x => String(x).trim()).filter(Boolean) : [];
-  const ownerLow = String(h?.owner || "").trim().toLowerCase();
-  const out = [], seen = new Set();
-  for (const u of raw) {
-    if (u === "*") continue;
-    const low = u.toLowerCase();
-    if (ownerLow && low === ownerLow) continue;
-    if (!seen.has(low)) { out.push(u); seen.add(low); }
-  }
-  return out;
-}
-function extPoolById(pid) {
-  if (!pid) return null;
-  return (D.pool?.pools || []).find(p => p && p.id === pid) || null;
-}
 // 判断公共固定机的 member_weights 是否代表完整锚定池权重（未受指定成员名单裁剪，与后端 config.host_member_weights 一致）
 function extHostHasFullPoolWeights(h) {
   if (!h) return false;

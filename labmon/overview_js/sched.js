@@ -94,7 +94,6 @@ function ovrTable(rows, showHost) {
 
                    // 调度卡刚做完的说明
 // 项目级暂停是不是看页面的人自己下的（快照 paused.by，#16）：普通用户只能恢复、改自己下的；没记是谁的当管理员下的
-const pauseMine = f => !!f?.by && String(f.by).toLowerCase() === String(ME?.name || "").toLowerCase();
 const W_DEBOUNCE_MS = 350;
                     // 正在内联输入权重的项目：{pid, val}
 function schedFlag(p, k) {

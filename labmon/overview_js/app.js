@@ -612,6 +612,7 @@ function render(how) {
     if (how === true) pageScroller().scrollTop = 0;
     if (back && !justSwitched) try { if (typeof f.contentWindow?.projectFrame !== "function") f.contentWindow?.drawTimeline?.(); } catch (e) {}       // 兼容旧测试桩
     drawer(r);
+    scheduleOverviewPreheat();
     return fitPops();                                   // 项目页的「管理」抽屉里也有弹窗（#143：以前这条路不量，靠右的伸出屏幕）
   }
   syncFrameActive(null);
@@ -643,7 +644,14 @@ function render(how) {
   tipCheck();
   fitPops();
   drawTimeline();
-  if (r.kind === "home") scheduleOverviewPreheat();
+  if (r.kind === "home") {
+    scheduleOverviewPreheat();
+    const homeNeed = overviewMissingModules([
+      ...(homeHostMode() === "card" ? ["ov-storage"] : []),
+      ...(!homePrefs().hidden.includes("rec") ? ["ov-sched"] : []),
+    ]);
+    if (homeNeed.length) ensureOverviewModules(homeNeed, {silent: true}).then(() => { if (route().kind === "home") render(false); }, () => {});
+  }
 }
 // 窄屏的底栏、多项目浮层与「更多」面板：开关面板只重画这三处
 function drawNav(r = route(), nm = navModel(r)) {
@@ -688,28 +696,13 @@ function canOpenDrawer(r) {
   if (k === "auto" || k === "recover" || k === "grab" || k === "renew" || k === "merge" || k === "new") return (!LIVE || ME?.admin) && !!(D.fleet && !D.fleet.error);
   return false;
 }
-function drawer(r) {
-  const el = document.getElementById("drw"), pane = document.getElementById("drwp");
-  const drwNeed = overviewMissingModules(overviewModulesForDrawer(r.drw));
-  if (r.drw && drwNeed.length) {
-    const key = `loading:${r.drw.k}:${r.drw.id || ""}`;
-    el.dataset.dk = r.drw.k;
-    pane.innerHTML = DLAST = lazyWaitHtml(drwNeed, "keep");
-    if (!DKEY) {
-      void pane.offsetWidth;
-      el.classList.add("on"); el.setAttribute("aria-hidden", "false"); document.documentElement.classList.add("drw-on");
-      pane.focus({preventScroll: true}); hideTip(); helpTipClose();
-    }
-    DKEY = key;
-    requestLazyMods(drwNeed, "keep", "drw:" + r.drw.k);
-    return;
-  }
-  const d = canOpenDrawer(r) ? r.drw : null;
-  clearNewWizIfLeaving(d);
-  if (DKEY === "colaboauth:" && d?.k !== "colaboauth" && typeof colabDriveOauthLeave === "function") colabDriveOauthLeave();
-  if (!d) {
-    if (!DKEY) return;
-    const k = DKEY, prevSec = pane.dataset.section || "", back = pane.contains(document.activeElement) || document.activeElement === document.body;
+function leaveDrawer(nextDrw, nextKey, {closing = false} = {}) {
+  clearNewWizIfLeaving(nextDrw);
+  // 切入尚未加载的抽屉或帮助抽屉前也须先清理敏感草稿（如 colaboauth 的 clientSecret/rawJson）
+  if (DKEY === "colaboauth:" && nextDrw?.k !== "colaboauth" && typeof colabDriveOauthLeave === "function") colabDriveOauthLeave();
+  if (!DKEY && closing) return;
+  const k = DKEY || "";
+  if (closing) {
     if (k.startsWith("person:") || k.startsWith("disk:")) { if (typeof FPED !== "undefined") FPED = null; FDK = {}; }
     if (k.startsWith("renew:")) renewLeave();
     if (k.startsWith("merge:") && typeof mergeLeave === "function") mergeLeave();
@@ -724,6 +717,48 @@ function drawer(r) {
     if (k === "arch:" && typeof archLeave === "function") archLeave();
     if (k === "otherproj:" && typeof otherProjsLeave === "function") otherProjsLeave();
     if ((k === "announce:" || (typeof ANN_DRW !== "undefined" && ANN_DRW)) && typeof announceLeave === "function") announceLeave();
+    return;
+  }
+  const nk = nextDrw?.k || "", nid = nextDrw?.id;
+  if (k && k !== nextKey && (k.startsWith("person:") || k.startsWith("disk:"))) { FDK = {}; if (typeof FPED !== "undefined" && FPED && !FPED.isNew) FPED = null; }
+  if (k.startsWith("renew:") && nk !== "renew") renewLeave();     // 切到别的抽屉也算离开续租
+  if (k.startsWith("merge:") && nk !== "merge" && typeof mergeLeave === "function") mergeLeave();
+  if (k === "auto:" && nk !== "auto" && typeof autoOpsLeave === "function") autoOpsLeave();
+  const keepDraft = nk === "help" && DSTACK.length > 0;                // 从表单抽屉去看帮助时不丢草稿，点返回继续填写（#769）
+  if (!keepDraft && k.startsWith("recover:") && (nk !== "recover" || k !== nextKey) && typeof recoverLeave === "function") recoverLeave();
+  if (!keepDraft && k.startsWith("grab:") && nk !== "grab" && typeof grabLeave === "function") grabLeave();
+  if (!keepDraft && typeof EXT !== "undefined" && EXT && (nk !== (EXT.team ? "shared" : "ext") || nid !== (EXT.origNew ? "" : EXT.id)) && typeof extLeave === "function") extLeave();
+  if (!keepDraft && ((k.startsWith("pool:") && (nk !== "pool" || k !== nextKey)) || (typeof PM !== "undefined" && PM && nk !== "pool")) && typeof poolLeave === "function") poolLeave();
+  if (!keepDraft && ((k.startsWith("colabedit:") && (nk !== "colabedit" || k !== nextKey)) || (typeof CED !== "undefined" && CED && nk !== "colabedit")) && typeof colabEditLeave === "function") colabEditLeave();
+  if (!keepDraft && ((k.startsWith("colabgrab:") && (nk !== "colabgrab" || k !== nextKey)) || (typeof CGRAB !== "undefined" && CGRAB && nk !== "colabgrab")) && typeof colabGrabLeave === "function") colabGrabLeave();
+  if (!keepDraft && ((k.startsWith("logtail:") && (nk !== "logtail" || k !== nextKey)) || (typeof WLT !== "undefined" && WLT && nk !== "logtail")) && typeof logTailLeave === "function") logTailLeave();
+  if (!keepDraft && k === "arch:" && nk !== "arch" && typeof archLeave === "function") archLeave();
+  if (!keepDraft && k === "otherproj:" && nk !== "otherproj" && typeof otherProjsLeave === "function") otherProjsLeave();
+  if (!keepDraft && (k === "announce:" || (typeof ANN_DRW !== "undefined" && ANN_DRW)) && nk !== "announce" && typeof announceLeave === "function") announceLeave();
+}
+function drawer(r) {
+  const el = document.getElementById("drw"), pane = document.getElementById("drwp");
+  const drwNeed = overviewMissingModules(overviewModulesForDrawer(r.drw));
+  if (r.drw && drwNeed.length) {
+    const key = `loading:${r.drw.k}:${r.drw.id || ""}`;
+    leaveDrawer(r.drw, key);
+    pane.querySelector(".secret")?.remove();
+    el.dataset.dk = r.drw.k;
+    pane.innerHTML = DLAST = lazyWaitHtml(drwNeed, "keep");
+    if (!DKEY) {
+      void pane.offsetWidth;
+      el.classList.add("on"); el.setAttribute("aria-hidden", "false"); document.documentElement.classList.add("drw-on");
+      pane.focus({preventScroll: true}); hideTip(); helpTipClose();
+    }
+    DKEY = key;
+    requestLazyMods(drwNeed, "keep", "drw:" + r.drw.k);
+    return;
+  }
+  const d = canOpenDrawer(r) ? r.drw : null;
+  if (!d) {
+    if (!DKEY) { leaveDrawer(null, null, {closing: true}); return; }
+    const k = DKEY, prevSec = pane.dataset.section || "", back = pane.contains(document.activeElement) || document.activeElement === document.body;
+    leaveDrawer(null, null, {closing: true});
     pane.querySelector(".secret")?.remove();
     DKEY = null; DLAST = ""; DSTACK = [];
     hideTip(); helpTipClose();
@@ -738,21 +773,7 @@ function drawer(r) {
     return;
   }
   const key = d.k === "colabedit" && d.section ? `${d.k}:${d.id}:${d.section}` : d.k === "disk" ? `disk:${d.domain || ""}:${d.id}:${d.nodeId || ""}` : `${d.k}:${d.id}`;
-  if (DKEY && DKEY !== key && (DKEY.startsWith("person:") || DKEY.startsWith("disk:"))) { FDK = {}; if (typeof FPED !== "undefined" && FPED && !FPED.isNew) FPED = null; }
-  if (DKEY?.startsWith("renew:") && d.k !== "renew") renewLeave();     // 切到别的抽屉也算离开续租
-  if (DKEY?.startsWith("merge:") && d.k !== "merge" && typeof mergeLeave === "function") mergeLeave();
-  if (DKEY === "auto:" && d.k !== "auto" && typeof autoOpsLeave === "function") autoOpsLeave();
-  const keepDraft = d.k === "help" && DSTACK.length > 0;                // 从表单抽屉去看帮助时不丢草稿，点返回继续填写（#769）
-  if (!keepDraft && DKEY?.startsWith("recover:") && (d.k !== "recover" || DKEY !== key) && typeof recoverLeave === "function") recoverLeave();
-  if (!keepDraft && DKEY?.startsWith("grab:") && d.k !== "grab" && typeof grabLeave === "function") grabLeave();
-  if (!keepDraft && typeof EXT !== "undefined" && EXT && (d.k !== (EXT.team ? "shared" : "ext") || d.id !== (EXT.origNew ? "" : EXT.id)) && typeof extLeave === "function") extLeave();
-  if (!keepDraft && ((DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) || (typeof PM !== "undefined" && PM && d.k !== "pool")) && typeof poolLeave === "function") poolLeave();
-  if (!keepDraft && ((DKEY?.startsWith("colabedit:") && (d.k !== "colabedit" || DKEY !== key)) || (typeof CED !== "undefined" && CED && d.k !== "colabedit")) && typeof colabEditLeave === "function") colabEditLeave();
-  if (!keepDraft && ((DKEY?.startsWith("colabgrab:") && (d.k !== "colabgrab" || DKEY !== key)) || (typeof CGRAB !== "undefined" && CGRAB && d.k !== "colabgrab")) && typeof colabGrabLeave === "function") colabGrabLeave();
-  if (!keepDraft && ((DKEY?.startsWith("logtail:") && (d.k !== "logtail" || DKEY !== key)) || (typeof WLT !== "undefined" && WLT && d.k !== "logtail")) && typeof logTailLeave === "function") logTailLeave();
-  if (!keepDraft && DKEY === "arch:" && d.k !== "arch" && typeof archLeave === "function") archLeave();
-  if (!keepDraft && DKEY === "otherproj:" && d.k !== "otherproj" && typeof otherProjsLeave === "function") otherProjsLeave();
-  if (!keepDraft && (DKEY === "announce:" || (typeof ANN_DRW !== "undefined" && ANN_DRW)) && d.k !== "announce" && typeof announceLeave === "function") announceLeave();
+  leaveDrawer(d, key);
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "merge" ? mergeDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "recover" ? recoverDrawer(d.id) : d.k === "grab" ? grabDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
     : d.k === "arch" ? archDrawer() : d.k === "otherproj" ? otherProjsDrawer() : d.k === "announce" ? announceDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colaboauth" ? colabDriveOauthDrawer() : d.k === "colabedit" ? colabEditDrawer(d.id, d.section) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "colabcu" ? colabCuDrawer(d.id) : d.k === "colabdrive" ? colabDriveDrawer(d.id) : d.k === "colabevents" ? colabEventsDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "shared" ? sharedDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "disk" ? diskDrawer(d) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   el.dataset.dk = d.k;
@@ -787,17 +808,17 @@ document.addEventListener("focusout", e => {
     const pid = e.target.dataset.win, val = e.target.value;
     setTimeout(() => { if (WED?.pid === pid) schedWCommit(pid, val); }, 0);
   }
-  if (e.target?.dataset?.plwin && PM?.form?.editW?.user === e.target.dataset.plwin) {
+  if (e.target?.dataset?.plwin && typeof PM !== "undefined" && PM?.form?.editW?.user === e.target.dataset.plwin) {
     const u = e.target.dataset.plwin, val = e.target.value;
-    setTimeout(() => { if (PM?.form?.editW?.user === u) poolWCommit(u, val); }, 0);
+    setTimeout(() => { if (typeof PM !== "undefined" && PM?.form?.editW?.user === u) poolWCommit(u, val); }, 0);
   }
-  if (e.target?.dataset?.cedwin && CED?.form?.editW?.user === e.target.dataset.cedwin.toLowerCase()) {
+  if (e.target?.dataset?.cedwin && typeof CED !== "undefined" && CED?.form?.editW?.user === e.target.dataset.cedwin.toLowerCase()) {
     const u = e.target.dataset.cedwin, val = e.target.value;
-    setTimeout(() => { if (CED?.form?.editW?.user === u.toLowerCase()) colabWeightCommit(u, val); }, 0);
+    setTimeout(() => { if (typeof CED !== "undefined" && CED?.form?.editW?.user === u.toLowerCase()) colabWeightCommit(u, val); }, 0);
   }
-  if (e.target?.dataset?.extwin && EXT?.form?.editW?.user === e.target.dataset.extwin) {
+  if (e.target?.dataset?.extwin && typeof EXT !== "undefined" && EXT?.form?.editW?.user === e.target.dataset.extwin) {
     const u = e.target.dataset.extwin, val = e.target.value;
-    setTimeout(() => { if (EXT?.form?.editW?.user === u) extWCommit(u, val); }, 0);
+    setTimeout(() => { if (typeof EXT !== "undefined" && EXT?.form?.editW?.user === u) extWCommit(u, val); }, 0);
   }
   setTimeout(() => { if (PENDING && !selecting()) render(false); });
 });
@@ -836,14 +857,14 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("regto" in d && POP) { POP.to = d.regto; POP.err = null; return render(false); }   // 换到哪台
   if ("csmode" in d) return csAct("mode:" + t.value, d.p);                             // 项目可用算力：不限 / 指定范围
   if ("csel" in d) return csInput(t);                                                  // 项目可用算力：勾选主机或算力池
-  if ("adopt" in d && ADOPT) { ADOPT.sel[d.adopt] = t.checked; return render(false); }    // 接上卡的勾选
+  if ("adopt" in d && typeof ADOPT !== "undefined" && ADOPT) { ADOPT.sel[d.adopt] = t.checked; return render(false); }    // 接上卡的勾选
   if ("extf" in d) return extInput(t, "change");
   if ("annf" in d) return announceInput(t, "change");
   if ("plf" in d) return poolInput(t, "change");
   if ("cedf" in d) return colabEditInput(t);
   if ("cedw" in d) return colabEditWeightInput(t, true);
   if ("cgrabf" in d) return colabGrabInput(t);
-  if (d.ltAct === "autoscroll" && WLT) {
+  if (d.ltAct === "autoscroll" && typeof WLT !== "undefined" && WLT) {
     WLT.autoScroll = !!t.checked;
     if (WLT.autoScroll) { const pre = document.getElementById("logtail-pre"); if (pre) pre.scrollTop = pre.scrollHeight; }
     return;
@@ -854,7 +875,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("coauthFile" in d) { const f = t.files?.[0]; t.value = ""; if (f) colabDriveOauthPickFile(f); return; }
   if (d.msel || d.mack || "mfb" in d) return mergeInput(t, d);
   const sel = d.rsel, ack = d.rack;
-  if (!RPICK || (!sel && !ack) || RPICK.busy) return;      // 提交中不改（同 renewDrawer 的 lock）
+  if (typeof RPICK === "undefined" || !RPICK || (!sel && !ack) || RPICK.busy) return;      // 提交中不改（同 renewDrawer 的 lock）
   const set = sel ? RPICK.sel : RPICK.ack, id = sel || ack;
   t.checked ? set.add(id) : set.delete(id);
   render(false);
@@ -862,13 +883,13 @@ document.addEventListener("change", e => {               // 批量续租的勾�
 let FDK = {};              // 人员抽屉里还没保存的共享盘提醒线（limit → 输入框里的字）
 const FIN = {fwnew: ["W", "newp"], fwgpus: ["W", "gpus"], fpname: ["P", "name"], fpimg: ["P", "image"], fpcmd: ["P", "run_cmd"], fpnote: ["P", "note"],
              dklim: ["K", "limit"]};
-const finOf = f => ({W: FWIZ, P: ["pdef", "pedit"].includes(POP?.k) ? POP.draft : FPED, K: FDK})[f[0]];     // 输入框的值记在哪个状态里
+const finOf = f => ({W: FWIZ, P: ["pdef", "pedit"].includes(POP?.k) ? POP.draft : (typeof FPED !== "undefined" ? FPED : null), K: FDK})[f[0]];     // 输入框的值记在哪个状态里
 document.addEventListener("input", e => {               // 输入框的值先记下：重画后照样填回去
   const id = e.target.id, f = FIN[id], o = f && finOf(f);
   if (id === "lgq") { LGQ = e.target.value; clearTimeout(LGT); LGT = setTimeout(() => logSet({q: LGQ.trim()}), 300); }    // 边打边筛：停手 0.3 秒再取
   if (id === "arch-q" || "archq" in (e.target.dataset || {})) return archInput(e.target);
   if (id === "otherp-q" || "otherpq" in (e.target.dataset || {})) return otherProjsInput(e.target);
-  if (id === "dkclean-reason" && STG_CLEAN_DRAFT) { STG_CLEAN_DRAFT.reason = e.target.value; }
+  if (id === "dkclean-reason" && typeof STG_CLEAN_DRAFT !== "undefined" && STG_CLEAN_DRAFT) { STG_CLEAN_DRAFT.reason = e.target.value; }
   if (e.target.dataset?.stgQ) { STG_PUB_Q = e.target.value; return render("keep"); }
   if (e.target.dataset?.fmq) return filterMenuSearch(e.target);
   if (o) o[f[1]] = e.target.value;
@@ -883,7 +904,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.plf && e.target.type !== "checkbox") poolInput(e.target, "input");
   if (e.target.dataset?.annf && e.target.type !== "checkbox") announceInput(e.target, "input");
   if (e.target.dataset?.cedf && e.target.type !== "checkbox") colabEditInput(e.target);
-  if (e.target.dataset?.cedwin && CED?.form?.editW?.user === e.target.dataset.cedwin.toLowerCase()) colabEditWeightInput(e.target, false);
+  if (e.target.dataset?.cedwin && typeof CED !== "undefined" && CED?.form?.editW?.user === e.target.dataset.cedwin.toLowerCase()) colabEditWeightInput(e.target, false);
   if (e.target.dataset?.cgrabf) colabGrabInput(e.target);
   if (e.target.dataset?.colabGeIn) colabGuideEmailInput(e.target);
   if (e.target.dataset?.coauth) colabDriveOauthInput(e.target);
@@ -893,8 +914,8 @@ document.addEventListener("input", e => {               // 输入框的值先记
     if (POP.k === "colab-inv-accept" || POP.k === "acc-gemail") { POP.touched = true; POP.err = null; }
   }
   if (e.target.dataset?.win && WED?.pid === e.target.dataset.win) WED.val = e.target.value;
-  if (e.target.dataset?.plwin && PM?.form?.editW?.user === e.target.dataset.plwin) PM.form.editW.val = e.target.value;
-  if (e.target.dataset?.extwin && EXT?.form?.editW?.user === e.target.dataset.extwin) EXT.form.editW.val = e.target.value;
+  if (e.target.dataset?.plwin && typeof PM !== "undefined" && PM?.form?.editW?.user === e.target.dataset.plwin) PM.form.editW.val = e.target.value;
+  if (e.target.dataset?.extwin && typeof EXT !== "undefined" && EXT?.form?.editW?.user === e.target.dataset.extwin) EXT.form.editW.val = e.target.value;
   if (e.target.dataset?.extq) extSearchInput(e.target);
 });
 
@@ -948,32 +969,34 @@ tipBind({
 });
 document.addEventListener("toggle", e => {
   if (e.target.matches?.("details.agal")) ST.set("agal", e.target.open);        // 主机页「给实验会话的提示」的开合（common.js 的 alertBox）
-  if (e.target.matches?.("details[data-aorec]")) { if (AO_REC_OPEN !== e.target.open) { AO_REC_OPEN = e.target.open; render(false); } }
-  if (e.target.matches?.("details[data-aofold]")) { const k = e.target.dataset.aofold; if (k) AO_FOLDS[k] = e.target.open; }
+  if (e.target.matches?.("details[data-aorec]") && typeof AO_REC_OPEN !== "undefined") { if (AO_REC_OPEN !== e.target.open) { AO_REC_OPEN = e.target.open; render(false); } }
+  if (e.target.matches?.("details[data-aofold]") && typeof AO_FOLDS !== "undefined") { const k = e.target.dataset.aofold; if (k) AO_FOLDS[k] = e.target.open; }
   if (e.target.matches?.("details[data-grabhist]")) { if (GRAB.histOpen !== e.target.open) { GRAB.histOpen = e.target.open; render(false); } }
   if (e.target.matches?.("details[data-grabcfgfold]")) GRAB.cfgOpen = e.target.open;
-  if (e.target.id === "ann-adv" && ANN_DRW) ANN_DRW.form.advOpen = e.target.open;
-  if (e.target.matches?.("details[data-gwadv]") && GWIZ) GWIZ.advOpen = e.target.open;
+  if (e.target.id === "ann-adv" && typeof ANN_DRW !== "undefined" && ANN_DRW) ANN_DRW.form.advOpen = e.target.open;
+  if (e.target.matches?.("details[data-gwadv]") && typeof GWIZ !== "undefined" && GWIZ) GWIZ.advOpen = e.target.open;
   if (e.target.matches?.("details[data-geadv]") && GRAB.edit) GRAB.edit.advOpen = e.target.open;
   if (e.target.matches?.("details.rk-more") && POP) POP.more = e.target.open;          // 弹窗里「细节」的开合（riskMore）
-  if (e.target.matches?.("details[data-extadv]") && EXT) EXT.advOpen = e.target.open;  // 外部主机抽屉「高级选项」开合
-  if (e.target.matches?.("details[data-extshare]") && EXT) EXT.shareOpen = e.target.open;  // 外部主机抽屉「归属与共享成员」开合
-  if (e.target.matches?.("details[data-extkey]") && EXT) EXT.keyOpen = e.target.open;  // 外部主机抽屉「安装命令 / 公钥授权」开合
-  if (e.target.matches?.("details[data-extmanual]") && EXT) EXT.manualOpen = e.target.open;  // 接入主机抽屉「手动填写主机配置」开合
+  if (e.target.matches?.("details[data-extadv]") && typeof EXT !== "undefined" && EXT) EXT.advOpen = e.target.open;  // 外部主机抽屉「高级选项」开合
+  if (e.target.matches?.("details[data-extshare]") && typeof EXT !== "undefined" && EXT) EXT.shareOpen = e.target.open;  // 外部主机抽屉「归属与共享成员」开合
+  if (e.target.matches?.("details[data-extkey]") && typeof EXT !== "undefined" && EXT) EXT.keyOpen = e.target.open;  // 外部主机抽屉「安装命令 / 公钥授权」开合
+  if (e.target.matches?.("details[data-extmanual]") && typeof EXT !== "undefined" && EXT) EXT.manualOpen = e.target.open;  // 接入主机抽屉「手动填写主机配置」开合
   if (e.target.matches?.("details[data-pfold]")) {
     const k = e.target.dataset.pfold;
     if (k) {
-      if (k.startsWith("racks:")) poolRacksSetOpen(k.slice(6), e.target.open);
-      else if (e.target.open) POOL_FOLDS.add(k);
-      else POOL_FOLDS.delete(k);
+      if (k.startsWith("racks:")) { if (typeof poolRacksSetOpen === "function") poolRacksSetOpen(k.slice(6), e.target.open); }
+      else if (typeof POOL_FOLDS !== "undefined") {
+        if (e.target.open) POOL_FOLDS.add(k);
+        else POOL_FOLDS.delete(k);
+      }
     }
   }
-  if (e.target.matches?.("details[data-plfold]") && PM) {
+  if (e.target.matches?.("details[data-plfold]") && typeof PM !== "undefined" && PM) {
     const k = e.target.dataset.plfold;
     if (k === "adv") PM.advOpen = e.target.open;
     else if (k === "fleet") PM.fleetOpen = e.target.open;
   }
-  if (e.target.matches?.("details[data-cfadv]")) {
+  if (e.target.matches?.("details[data-cfadv]") && typeof CF_ADV_OPEN !== "undefined") {
     const pid = e.target.dataset.cfadv;
     if (pid) { if (e.target.open) CF_ADV_OPEN.add(pid); else CF_ADV_OPEN.delete(pid); }
   }
@@ -1034,10 +1057,10 @@ document.addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.isComposing && e.target.dataset?.recp === "wait_s") { e.preventDefault(); return recoverSave(); }
   if (e.key === "Enter" && ["schu", "schp"].includes(e.target.id) && POP) { e.preventDefault(); return schedAct({schu: "fgo", schp: "pgo"}[e.target.id], POP.id); }
   if (e.key === "Enter" && e.target.id === "dklim") { e.preventDefault(); return fopAct("dklim"); }
-  if (e.key === "Enter" && e.target.id === "dkclean-reason" && STG_CLEAN_DRAFT) { e.preventDefault(); return diskCleanupAct("mark", {dom: STG_CLEAN_DRAFT.dom, rel: STG_CLEAN_DRAFT.rel}); }
+  if (e.key === "Enter" && e.target.id === "dkclean-reason" && typeof STG_CLEAN_DRAFT !== "undefined" && STG_CLEAN_DRAFT) { e.preventDefault(); return diskCleanupAct("mark", {dom: STG_CLEAN_DRAFT.dom, rel: STG_CLEAN_DRAFT.rel}); }
   if (e.key === "Escape" && HTIP) { e.preventDefault(); return helpTipClose(); }
   if (e.key === "Escape" && (POP?.k?.startsWith("menu:") || document.querySelector(".pop:not([data-stg-clean-pop])"))) { e.preventDefault(); closePop(); return; }     // 先关弹窗/菜单（有输入的也关），不连带关抽屉
-  if (e.key === "Escape" && STG_CLEAN_DRAFT && !STG_CLEAN_DRAFT.busy) { e.preventDefault(); STG_CLEAN_DRAFT = null; return render(false); }
+  if (e.key === "Escape" && typeof STG_CLEAN_DRAFT !== "undefined" && STG_CLEAN_DRAFT && !STG_CLEAN_DRAFT.busy) { e.preventDefault(); STG_CLEAN_DRAFT = null; return render(false); }
   if (e.key === "Escape" && PROJ_POP) { e.preventDefault(); PROJ_POP = false; return drawNav(); }
   if (e.key === "Escape" && MORE) { e.preventDefault(); MORE = false; MORE_EDIT = false; MORE_ERR = ""; return drawNav(); }
   if (e.key === "Enter" && e.target.id === "lgq") { e.preventDefault(); return logSet({q: e.target.value.trim()}); }
@@ -1058,7 +1081,7 @@ document.addEventListener("keydown", e => {
     e.preventDefault();
     return tlClearFocus();
   }
-  if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && STG_TM_SEL && !typingEl(e.target)) {
+  if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && typeof STG_TM_SEL !== "undefined" && STG_TM_SEL && !typingEl(e.target)) {
     e.preventDefault();
     STG_TM_SEL = "";
     return render("keep");
@@ -1748,7 +1771,7 @@ async function poll(signal, grabOnly = false) {
       if (typeof colabPruneAccess === "function") colabPruneAccess();
       syncColabFromSnap();
       syncAvatarFromSnap();
-      if (FKEEP) { if (D.generated < FKEEP.t) D.fleet = FKEEP.fleet; else FKEEP = null; }
+      if (typeof FKEEP !== "undefined" && FKEEP) { if (D.generated < FKEEP.t) D.fleet = FKEEP.fleet; else FKEEP = null; }
     }
   } catch (e) { if (signal?.aborted || seq < overviewApplied) return; OFFLINE = pollNet(e, poll); }
   finally {
@@ -1865,7 +1888,7 @@ window.addEventListener("resize", () => {
 });     // 时间线随窗口宽度每帧跟着画（#650）；跨过窄屏断点时项目页 iframe 定不定高、移动端专属弹层收口与总览端形态默认折叠跟着变（#660、#789、#1125）
 document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" && !e.target?.closest?.("#htip")) helpTipClose(); }, true);
 document.addEventListener("toggle", e => {
-  if (e.target?.matches?.("details.help-deep")) helpDeepOnToggle(e.target);
+  if (e.target?.matches?.("details.help-deep") && typeof helpDeepOnToggle === "function") helpDeepOnToggle(e.target);
   const cf = e.target?.dataset?.cfold;
   if (cf) {
     const f = ST.get("cardOpen", {});
@@ -1874,8 +1897,8 @@ document.addEventListener("toggle", e => {
     f[cf] = nextOpen;
     ST.set("cardOpen", f);
   }
-  if (e.target?.dataset?.cedfold === "adv" && CED) CED.advOpen = !!e.target.open;
-  if (e.target?.dataset?.cedfold === "cu_guard" && CED) CED.cuGuardOpen = !!e.target.open;
+  if (e.target?.dataset?.cedfold === "adv" && typeof CED !== "undefined" && CED) CED.advOpen = !!e.target.open;
+  if (e.target?.dataset?.cedfold === "cu_guard" && typeof CED !== "undefined" && CED) CED.cuGuardOpen = !!e.target.open;
 }, true);
 // 算力池多卡任务同组卡槽悬停联动高亮（#889，仅精确指针桌面端启用）
 let HI_GRP = "";
@@ -1909,6 +1932,7 @@ if (typeof matchMedia === "function" && matchMedia("(hover: hover) and (pointer:
   });
 }
 function setTmHi(key) {
+  if (typeof STG_TM_HI === "undefined") return;
   if (key === STG_TM_HI) return;
   if (STG_TM_HI) document.querySelectorAll?.(`[data-tm-hl].is-hl`).forEach(el => el.classList.remove("is-hl"));
   STG_TM_HI = key || "";

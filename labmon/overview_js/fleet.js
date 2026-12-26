@@ -1568,25 +1568,7 @@ function borrowSec(x) {
 }
     // 开着的弹窗 {k: 哪种, id: 哪台, ack: 勾了「可以中断」}；借用表单的输入也记在这里
    // 移动端 .pop 输入聚焦时按下弹窗内按钮：短时锁定底栏与 --kb，防第一下 click 因失焦位移被吞（#750）
-function popToggle(k, id, extra = {}) {
-  const prevMenuTrig = POP?.k?.startsWith("menu:") ? (POP.trigger || "") : POP_MENU_TRIGGER;
-  POP_MENU_TRIGGER = "";
-  const same = popIs(k, id);
-  popClose();
-  if (typeof hideTip === "function") hideTip();
-  if (!same) POP = {k, id, ack: false, ...(prevMenuTrig && !extra.trigger ? {trigger: prevMenuTrig} : {}), ...extra};
-  syncFilterMenuVp();
-}   // 再点一下收起
 Object.defineProperty(globalThis, "popX", {configurable: true, get: popXBtn});
-const closePop = (all = true) => {
-  const x = document.querySelector(`.pop${all ? "" : ":not(.keep)"} [data-pop-x]`);
-  if (x) return x.click();
-  if (POP && (String(POP.k || "").startsWith("menu:") || document.querySelector(`.pop.pop-menu${all ? "" : ":not(.keep)"}`))) {
-    if (POP.trigger) { document.activeElement?.blur(); FFOCUS = POP.trigger; }
-    popClose();
-    render(false);
-  }
-};
    // epoch 秒 → 控件的值
    // 没填完：日期、时、分缺了几段
        // 填了、但没填完或已经过去

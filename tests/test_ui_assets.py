@@ -374,6 +374,46 @@ const tick = () => new Promise(r => setImmediate(r));
   off.document.head = {appendChild: el => { if (el.tagName === "SCRIPT") offLoads.push(el); }};
   await off.ensureOverviewModules(Object.keys(lazy_map));
   assert.equal(offLoads.length, 0);
+
+  // P2-1：直开 #/p/<id> 未加载懒模块时 poll() 非 304 不抛 FKEEP ReferenceError、不误判 OFFLINE，且登记空闲预热
+  const projId = snaps[0][0].projects[0].id;
+  const pIdle = [];
+  const pCtx = mkCtx(init, snaps[0][0], {hash: "#/p/" + projId});
+  pCtx.navigator.language = "zh-CN";
+  pCtx.requestIdleCallback = cb => { pIdle.push(cb); return pIdle.length; };
+  pCtx.document.head = {appendChild: () => {}};
+  for (const n of sync_names) compiled.get(n).runInContext(pCtx);
+  assert.ok(pIdle.length > 0, "直开 #/p/<id> 后应登记空闲预热");
+  pCtx.fetch = async () => ({ok: true, status: 200, headers: {get: () => null}, json: async () => ({...snaps[0][0], generated: snaps[0][0].generated + 1})});
+  await pCtx.poll();
+  assert.equal(run(pCtx, "OFFLINE"), null);
+  assert.doesNotThrow(() => run(pCtx, 'setTmHi("x"); closePop(false);'));
+  // P2-1：#/ 卡片模式与显示记录卡在未加载懒模块时均不抛 ReferenceError
+  const hCtx = mkCtx(init, snaps[0][0], {hash: "#/"});
+  hCtx.navigator.language = "zh-CN";
+  hCtx.document.head = {appendChild: () => {}};
+  for (const n of sync_names) compiled.get(n).runInContext(hCtx);
+  assert.doesNotThrow(() => run(hCtx, 'setHomeHostMode("card"); render(true);'));
+  assert.doesNotThrow(() => run(hCtx, 'saveHomePrefs({...homePrefs(), hidden: []}); render(true);'));
+
+  // P2-2：从 colaboauth 抽屉切到尚未加载的 help 抽屉前，必须先执行 colabDriveOauthLeave() 清空敏感草稿
+  const adminMe = {name: "admin", role: "admin", role_name: "管理员", scopes: ["admin", "read", "project"], admin: true, ops: true, write: true, account: true, own: [], hosts: [], pools: [], entry: "lan"};
+  const oCtx = mkCtx(init, snaps[0][0], {me: adminMe, hash: "#/colab"});
+  oCtx.navigator.language = "zh-CN";
+  oCtx.document.head = {appendChild: () => {}};
+  for (const n of sync_names) compiled.get(n).runInContext(oCtx);
+  compiled.get(lazy_map["ov-colab"].split("/").pop()).runInContext(oCtx);
+  run(oCtx, 'OV_LAZY_LOADED.add("ov-colab");');
+  run(oCtx, 'DKEY = "colaboauth:"; COLAB_OAUTH.rawJson = "{\\"secret\\":1}"; COLAB_OAUTH.clientId = "cid"; COLAB_OAUTH.clientSecret = "csec"; COLAB_OAUTH.appName = "app";');
+  const prevDraftId = run(oCtx, "COLAB_OAUTH.draftId");
+  oCtx.location.hash = "#/help";
+  run(oCtx, "drawer(route())");
+  assert.equal(run(oCtx, "DKEY"), "loading:help:");
+  assert.equal(run(oCtx, "COLAB_OAUTH.rawJson"), "");
+  assert.equal(run(oCtx, "COLAB_OAUTH.clientId"), "");
+  assert.equal(run(oCtx, "COLAB_OAUTH.clientSecret"), "");
+  assert.equal(run(oCtx, "COLAB_OAUTH.appName"), "");
+  assert.equal(run(oCtx, "COLAB_OAUTH.draftId"), prevDraftId + 1);
 })().catch(e => { console.error(e); process.exit(1); });
 """
 
