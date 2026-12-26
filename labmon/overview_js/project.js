@@ -764,7 +764,7 @@ function projOwnerSec(p, {ro = false} = {}) {
   const go = ACC.load.users || !ACC.users ? "" : pjGo("ownergo", p.id, t("member.proj_save"));
   const edit = canChangeProjectOwner() ? popConfirm(b, open, form, go, true) : "";
   const totHtml = projTotalsHtml(p.totals, {sep: " / ", cls: "proj-tot num", empty: t("member.proj_tot_empty")});
-  const note = ro ? `<div class="sm mut" style="margin-top:8px">${esc(t("member.otherp_ro_note"))}</div>` : "";
+  const note = ro && isAdminView() ? `<div class="sm mut" style="margin-top:8px">${esc(t("member.otherp_ro_note"))}</div>` : "";
   return dSec(t("member.proj_owner_title"), `${permissionRow(t("member.proj_owner_lbl"), label, edit)}${permissionRow(t("member.proj_tot_lbl"), totHtml)}${note}${PJMSG && PJMSG.pid === p.id ? `<div class="rn-state">${esc(PJMSG.msg)}</div>` : ""}`, helpTip("proj_owner"));
 }
 function projDrawer(id) {
@@ -784,8 +784,9 @@ function projDrawer(id) {
           `${permissionRow(t("member.proj_owner_lbl"), `<b>${esc(person || t("member.proj_member_other"))}</b>`)}`
           + `${permissionRow(t("member.proj_tot_lbl"), sp?.totals ? projTotalsHtml(sp.totals, {sep: " / ", cls: "proj-tot num", empty: t("member.proj_tot_empty")}) : `<span class="mut">${esc(t("member.proj_member_no_tot"))}</span>`)}`
           + `<div class="sm mut" style="margin-top:8px">${t("member.proj_member_note", {pool: `<a href="#/pool">${esc(t("member.proj_link_pool"))}</a>`, people: `<a href="#/people">${esc(t("member.proj_link_people"))}</a>`})}</div>`);
-      const roBanner = `<div class="lanbar ro-notice" data-proj-ro="1"><b>${esc(person ? t("common.core_other_proj_ro_banner", {name: person}) : t("common.core_other_proj_ro_unnamed"))}</b></div>`;
-      return dHead(`<span class="fav">${esc(title.slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(title), t("member.otherp_ro_manage_sub", {id}))
+      const admRo = isAdminView();
+      const roBanner = admRo ? `<div class="lanbar ro-notice" data-proj-ro="1"><b>${esc(person ? t("common.core_other_proj_ro_banner", {name: person}) : t("common.core_other_proj_ro_unnamed"))}</b></div>` : "";
+      return dHead(`<span class="fav">${esc(title.slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(title), t(admRo ? "member.otherp_ro_manage_sub" : "member.proj_manage_sub", {id}))
         + `<div class="db">${roBanner}${ownerSec}</div>`;
     }
     return dHead(`<span class="fav">?</span>`, esc(id), t("member.proj_missing_sub")) + `<div class="db"><div class="card empty">${(D.archived || []).some(e => e.id === id)
@@ -793,9 +794,10 @@ function projDrawer(id) {
   }
   const roProj = isReadonlyProject(p);
   if (roProj) {
+    const admRo = isAdminRoProject(p);
     const ownerLbl = p.owner || "";
-    const roBanner = `<div class="lanbar ro-notice" data-proj-ro="1"><b>${esc(ownerLbl ? t("common.core_other_proj_ro_banner", {name: ownerLbl}) : t("common.core_other_proj_ro_unnamed"))}</b></div>`;
-    return dHead(`<span class="fav">${esc((p.title || id).slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(p.title || id), t("member.otherp_ro_manage_sub", {id}))
+    const roBanner = admRo ? `<div class="lanbar ro-notice" data-proj-ro="1"><b>${esc(ownerLbl ? t("common.core_other_proj_ro_banner", {name: ownerLbl}) : t("common.core_other_proj_ro_unnamed"))}</b></div>` : "";
+    return dHead(`<span class="fav">${esc((p.title || id).slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(p.title || id), t(admRo ? "member.otherp_ro_manage_sub" : "member.proj_manage_sub", {id}))
       + `<div class="db">${roBanner}${projOwnerSec(p, {ro: true})}${projRegSec(p)}${projSchedSec(p)}${projCfgSec(p)}</div>`;
   }
   return dHead(`<span class="fav">${esc((p.title || id).slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(p.title || id), t("member.proj_manage_sub", {id}))

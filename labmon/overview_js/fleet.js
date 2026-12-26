@@ -1039,6 +1039,7 @@ function hostDrawer(id) {
   const c = hostCaps(h), isEph = c.source === "ephemeral", isLoc = c.home?.[0] === "local";
   const selfView = LIVE && ME && !ME.admin, isAdm = !LIVE || !!ME?.admin;
   const roPersonal = isOtherPersonalHost(h), roHost = isReadonlyHost(h);
+  const admRoPersonal = isAdminRoPersonalHost(h), admRoHost = isAdminRoHost(h);
   const info = h.status?.info || {}, run = jobsOf(h), wait = h.status?.waiting || [];
   if (isLoc) standaloneMetaNeed();
   if (!roHost && canHostMaint(h)) hostMaintNeed(h.id);
@@ -1216,17 +1217,18 @@ function hostDrawer(id) {
   }
 
   const canQ = !roHost && !isEph && hostSupports(h, "queue").ok;
-  const roBanner = roPersonal
+  const roBanner = admRoPersonal
     ? `<div class="lanbar ro-notice" data-host-ro="1"><b>${esc(t("common.hst_other_ro_banner"))}</b></div>`
-    : roHost
+    : admRoHost
     ? `<div class="lanbar ro-notice" data-host-ro="1"><b>${esc(t("common.hst_other_ro_tag"))}</b></div>`
     : "";
   const alHtml = alertBox(alertsOf(h), ST.get("agal", false));
   const rnHtml = !roHost && !isEph && hostSupports(h, "platform_renew").ok ? renewCard(h) : "";
-  const hmHtml = !roHost ? hostMaintSec(h, now) : "";
+  const hmHtml = (!roHost || !isAdminView()) ? hostMaintSec(h, now) : "";
   const adHtml = !roHost && h.status && canQ ? adoptCard(h) : "";
+  const pTag = roPersonal ? personalOwnerTagHtml(h) : "";
   const av = `<span class="fav">${icon(c.link === "push" ? "cloud" : "server")}<span class="cdot" style="background:${hostDot(h)}"></span></span>`;
-  return dHead(av, esc(h.label || h.id), esc(h.id), dNav(hostOrder(), h.id), ` ${hostStateBadge(h, now)}${roPersonal ? ` <span class="badge b-mute tag-sm">${esc(t("common.hst_personal_owner_tag", {name: h.owner || t("common.hst_other_ro_tag")}))}</span>` : ""}`)
+  return dHead(av, esc(h.label || h.id), esc(h.id), dNav(hostOrder(), h.id), ` ${hostStateBadge(h, now)}${pTag ? ` ${pTag}` : ""}`)
     + `<div class="db">
       ${roBanner}${alHtml}${rnHtml}${hmHtml}${adHtml}
       ${dSec(esc(t("member.sh_sec_summary")), kvHtml(kv) + detailFold + `<div class="rn">${acts.join("")}</div>` + feedback)}

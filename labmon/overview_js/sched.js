@@ -2352,8 +2352,9 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
     : `${copyIdCode(p.host_id, "sm")}${modeTag}`;
   const hostMaintHtml = host ? hostMaintBanner(host, now) : "";
   const roPool = !host && isReadonlyPool(p);
-  const roPoolBadge = roPool ? `<span class="badge b-mute tag-sm" data-pool-ro="1">${esc(t("admin.pool_private_ro_badge"))}</span>` : "";
-  const roPoolNote = roPool ? `<div class="lanbar ro-notice" style="margin:8px 14px 0" data-pool-ro-note="1">${esc(t("admin.pool_private_ro_note"))}</div>` : "";
+  const admRoPool = !host && isAdminRoPool(p);
+  const roPoolBadge = admRoPool ? `<span class="badge b-mute tag-sm" data-pool-ro="1">${esc(t("admin.pool_private_ro_badge"))}</span>` : "";
+  const roPoolNote = admRoPool ? `<div class="lanbar ro-notice" style="margin:8px 14px 0" data-pool-ro-note="1">${esc(t("admin.pool_private_ro_note"))}</div>` : "";
   const action = host
     ? `<span class="pool-host-actions">${poolEditBtn(p.id, host, p)}<a class="pool-host-link sm" href="${esc(DH.host(host.id))}" data-drw="${esc(DH.host(host.id))}">${esc(t("member.home_kpi_host_detail_btn"))}</a></span>`
     : roPool ? "" : `<span class="pool-host-actions">${poolEditBtn(p.id, null, p)}</span>`;
@@ -2630,8 +2631,13 @@ function poolDrawer(id) {
   const st = PM, f = st.form;
   const curPool = !isNew ? ((st.opts?.pools || []).find(x => x.id === id) || (D.pool?.pools || []).find(x => x.id === id)) : null;
   if (!isNew && curPool && isReadonlyPool(curPool)) {
-    return dHead(`<span class="fav">${icon("zap")}</span>`, esc(curPool.label || id), esc(t("admin.pool_private_ro_badge")))
-      + `<div class="db"><div class="lanbar ro-notice">${esc(t("admin.pool_private_ro_note"))}</div></div>`
+    if (isAdminRoPool(curPool)) {
+      return dHead(`<span class="fav">${icon("zap")}</span>`, esc(curPool.label || id), esc(t("admin.pool_private_ro_badge")))
+        + `<div class="db"><div class="lanbar ro-notice">${esc(t("admin.pool_private_ro_note"))}</div></div>`
+        + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
+    }
+    return dHead(`<span class="fav">${icon("zap")}</span>`, esc(curPool.label || id), esc(t("admin.pool_mem_admin_only")))
+      + `<div class="db"><div class="card empty">${esc(t("admin.pool_mem_admin_only"))}</div></div>`
       + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
   }
   const can = canPoolManage(curPool), dis = !can || st.busy || st.loading ? " disabled" : "";
