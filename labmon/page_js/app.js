@@ -20,11 +20,13 @@ function setData(d) {
     resetResState(d.id);
     resetJobsNetState(d.id);
     resetTlFullHist(d.id);
+    resetTlOccHist(d.id);
     etagClear("snapshot.json");
   } else if (d?.id) {
     RES_STATE.projectId = d.id;
     JDET_NET.projectId = d.id;
     TL_FULL_HIST.projectId = d.id;
+    TL_OCC_HIST.projectId = d.id;
   }
   D = d; NOW = d.generated;
   if (sameContent) {
@@ -34,7 +36,14 @@ function setData(d) {
     if (useTlMerge) {
       TL_JOBS_CACHE.d = d; TL_JOBS_CACHE.jobs = dJobs; TL_JOBS_CACHE.len = dJobs.length;
     }
-    const merged = useTlMerge ? TL_JOBS_CACHE.out : dJobs;
+    const useOccMerge = !!(tlOccHistMatches(d) && TL_OCC_HIST.occ && TL_OCC_MERGE_CACHE.out);
+    if (useOccMerge) {
+      TL_OCC_MERGE_CACHE.d = d;
+      TL_OCC_MERGE_CACHE.base = useTlMerge ? TL_JOBS_CACHE.out : dJobs;
+      TL_OCC_MERGE_CACHE.baseLen = TL_OCC_MERGE_CACHE.base.length;
+      TL_OCC_MERGE_CACHE.lanes = d.lanes || [];
+    }
+    const merged = useOccMerge ? TL_OCC_MERGE_CACHE.out.jobs : (useTlMerge ? TL_JOBS_CACHE.out : dJobs);
     REAL_JOBS_D = d; REAL_JOBS_ARR = merged; REAL_JOBS_LEN = merged.length;
     GROUP_FIN_D = d; GROUP_FIN_JOBS = merged; GROUP_FIN_LEN = merged.length;
     return;
@@ -93,6 +102,7 @@ function abortInflightReads({recreateAc = false} = {}) {
   RES_STATE.reqSeq += 1; RES_STATE.loading = false; RES_STATE.inflightRev = null;
   JDET_NET.reqSeq += 1; JDET_NET.loading = false; JDET_NET.inflightRev = null;
   TL_FULL_HIST.reqSeq += 1; TL_FULL_HIST.loading = false; TL_FULL_HIST.inflightRev = null;
+  TL_OCC_HIST.reqSeq += 1; TL_OCC_HIST.loading = false; TL_OCC_HIST.inflightDays = 0;
 }
 function resetPageProjectState(nextId = "") {
   clearPgTimers();
@@ -119,6 +129,7 @@ function resetPageProjectState(nextId = "") {
   resetResState(nextId);
   resetJobsNetState(nextId);
   resetTlFullHist(nextId);
+  resetTlOccHist(nextId);
   tlResetCache(PG_TL_CACHE);
   PG_DATA_CACHE = null;
   PG_VP_CACHE = PG_TL_CACHE.vp;
@@ -464,6 +475,9 @@ async function poll(signal) {
     }
     if (jobsRevChanged && tlWantsFullHist()) {
       ensureTlFullHist();
+    }
+    if (jobsRevChanged && tlWantsOccHist()) {
+      ensureTlOccHist();
     }
     if (resRevChanged && resAreaActive()) {
       maybeLoadResources();

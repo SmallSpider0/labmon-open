@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {J, ok, t, text, tips, clean, has, clone, ovSrc, pgHtml, OV, PJ, RR, EVN, NOW, H, mkCtx, run, fire, ovCtx, pjCtx, el, app, page, O, P} = ctx;
+  const {J, ok, t, ta, text, tips, clean, has, clone, ovSrc, pgSrc, pgHtml, OV, PJ, RR, EVN, NOW, H, mkCtx, run, fire, ovCtx, pjCtx, el, app, page, O, P} = ctx;
 
   t("overview", "时间线：里程碑在视野内画线、在视野外写「远处」；全部视图没有数据时范围照样有限", () => {
     O.location.hash = "#/"; run(O, "render(true)");
@@ -1589,5 +1589,244 @@ module.exports = function register(ctx) {
     ok(!res.anonHasSelf && res.anonHasRun, `匿名他人任务不应标 occ_self，但应标 occ_run：${JSON.stringify(res)}`);
     ok(JSON.stringify(res.seen) === JSON.stringify(["occ_est_rough", "occ_far", "occ_pool_plan", "occ_run", "occ_self"]),
       `occCollectSeen 图例键收集异常：${JSON.stringify(res.seen)}`);
+  });
+
+  ta("timeline", "#1744 总览 30 天按需扩展（7→30 阶梯、左滑越过 7 天、scope=all 透传与终态优先去重）", async () => {
+    const H30 = J("timeline_history_occ.json");
+    const base = clone(OV);
+    base.occ_days = 2;
+    base.occ_plan_more = false;
+    base.occ = {"srv-a": [
+      {p: "proj-a", root: "/tmp/demo", queue: "active.txt", lane: "车道 1", n: "active", t0: NOW - 3 * H, t1: NOW, g: [0], st: "run"},
+    ]};
+    const fullOcc30 = {
+      "srv-a": [
+        ...H30.occ["srv-a"],
+        // 同次运行同时存在 run 与 done 记录，去重后必须优先保留 done 终态
+        {p: "proj-a", root: "/tmp/demo", queue: "active.txt", lane: "车道 1", n: "active", t0: NOW - 3 * H, t1: NOW - 600, g: [0], st: "done"},
+      ],
+    };
+    const calls = [];
+    const C = mkCtx(ovSrc, base, {
+      hash: "#/", filename: "overview.js", search: "?scope=all",
+      fetch: async url => {
+        const u = String(url);
+        calls.push(u);
+        if (u.startsWith("api/overview/occ.json")) {
+          const days = u.includes("days=30") ? 30 : 7;
+          const rows = days === 30 ? fullOcc30["srv-a"] : fullOcc30["srv-a"].filter(r => r.st === "run" || r.t1 >= NOW - 7 * 86400);
+          return {ok: true, status: 200, headers: {get: k => k.toLowerCase() === "etag" ? `"occ-${days}"` : null},
+            json: async () => ({occ: {"srv-a": rows}, days, generated: base.generated, plan_more: false, plan_end: null})};
+        }
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({})};
+      },
+    });
+    page(C, "#/");
+    await new Promise(r => setImmediate(r));
+    ok(calls.filter(u => u.includes("api/overview/occ.json")).length === 0, "首屏近景不应主动请求 occ.json");
+
+    // 切 week → 仅拉 7 天且透传 scope=all
+    run(C, 'TL.cfg.set("tl", "week"); TL.v = null; drawTimeline();');
+    await new Promise(r => setImmediate(r));
+    ok(calls.includes("api/overview/occ.json?days=7&scope=all"), `切 week 应透传 scope=all 请求 7 天：${JSON.stringify(calls)}`);
+    ok(!el(C, "tlbox").innerHTML.includes("old-30"), "7 天窗口不应包含 30 天前记录");
+
+    // 左滑越过 7 天 → 升级拉取 days=30&scope=all，展示 old-30 / old-12 并去重 active 为终态 done
+    run(C, `tlView({t0: ${NOW - 31 * 86400}, t1: ${NOW - 28 * 86400}}); drawTimeline();`);
+    await new Promise(r => setImmediate(r));
+    ok(calls.includes("api/overview/occ.json?days=30&scope=all"), `左滑越过 7 天应升级请求 30 天并透传 scope=all：${JSON.stringify(calls)}`);
+    run(C, 'TL.cfg.set("tl", "month"); TL.v = null; drawTimeline();');
+    const monthHtml = el(C, "tlbox").innerHTML;
+    has(monthHtml, "old-12", "30 天视图应展示 12 天前历史块");
+    has(monthHtml, "old-3", "30 天视图应展示 3 天前历史块");
+    run(C, 'TL.cfg.set("tl", "all"); TL.v = null; drawTimeline();');
+    const allHtml = el(C, "tlbox").innerHTML;
+    has(allHtml, "old-30", "全部视图应完整展示 30 天边界历史块");
+    const dedupCheck = run(C, `occOf("srv-a").filter(x => x.n === "active" && x.t0 === ${NOW - 3 * H}).map(x => x.st)`);
+    ok(JSON.stringify(dedupCheck) === JSON.stringify(["done"]), `同次运行去重后应优先保留 done 终态：${JSON.stringify(dedupCheck)}`);
+
+    // 切回 7 天直接复用内存 30 天缓存，不再发起新请求
+    const countBefore = calls.filter(u => u.includes("api/overview/occ.json")).length;
+    run(C, 'TL.cfg.set("tl", "week"); TL.v = null; drawTimeline();');
+    await new Promise(r => setImmediate(r));
+    ok(calls.filter(u => u.includes("api/overview/occ.json")).length === countBefore, "已加载 30 天后切回 7 天不应重复请求");
+  });
+
+  ta("timeline", "#1744 项目页接入 30 天历史接口（终态优先去重、lane=null 归组、保留未来推演与防重入）", async () => {
+    const H30 = J("timeline_history_occ.json");
+    const snap = clone(PJ);
+    snap.id = "proj-a";
+    snap.lite = true;
+    snap.lite_meta = {jobs_omitted: 0, jobs_total: snap.jobs.length, jobs_included: snap.jobs.length, timeline_since: NOW - 48 * H};
+    snap.lanes = [{id: "l1", host: "srv-a", root: "/tmp/demo", queue: "active.txt", label: "车道 1", unfinished: 2, alive: true, managed: true, done_lane: false, running_n: 1}];
+    snap.hosts = [snap.hosts.find(h => h.id === "srv-a") || snap.hosts[0]];
+    snap.hosts[0].id = "srv-a";
+    snap.jobs = [
+      {id: "active", lane: "l1", host: "srv-a", root: "/tmp/demo", queue: "active.txt", status: "running", group: "alpha_", start_ts: NOW - 3 * H, eta_ts: NOW + H, hold: false},
+      {id: "future_q", lane: "l1", host: "srv-a", root: "/tmp/demo", queue: "active.txt", status: "queued", group: "alpha_", plan_start_ts: NOW + H, eta_ts: NOW + 3 * H, after: [["proj-a", "active"]], deps: [["proj-a", "active"]], hold: false},
+    ];
+    snap.attempts = [{lane: "l1", host: "srv-a", name: "retry_fail", t0: NOW - 2 * H, t1: NOW - 2 * H + 30}];
+    const occPayload = {
+      ...H30,
+      occ: {
+        "srv-a": [
+          ...H30.occ["srv-a"],
+          // 额外一条 lane=null 且无 root/queue 的旧记录，必须保留历史块
+          {p: "proj-a", root: "", queue: "", lane: null, n: "legacy_old", t0: NOW - 15 * 86400, t1: NOW - 15 * 86400 + 3600, g: [0], st: "done"},
+          // 试图混入 plan 记录也绝不能覆盖项目页未来推演 future_q
+          {p: "proj-a", root: "/tmp/demo", queue: "active.txt", lane: "车道 1", n: "bogus_plan", t0: NOW + 2 * H, t1: NOW + 4 * H, g: [0], st: "plan"},
+        ],
+      },
+    };
+    let occCalls = 0;
+    const calledUrls = [];
+    const P30 = mkCtx(pgSrc, snap, {
+      filename: "page.js", path: "/p/proj-a/",
+      fetch: async url => {
+        const u = String(url);
+        calledUrls.push(u);
+        if (u.includes("api/overview/occ.json")) {
+          occCalls++;
+          return {ok: true, status: 200, headers: {get: k => k.toLowerCase() === "etag" ? '"p-occ-30"' : null},
+            json: async () => occPayload};
+        }
+        if (u.includes("events.json")) return {ok: true, status: 304, headers: {get: () => '"ev"'}, json: async () => { throw new Error("304"); }};
+        return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({})};
+      },
+    });
+    run(P30, 'LS.set("tl", "near"); render();');
+    await new Promise(r => setImmediate(r));
+    ok(occCalls === 0, "项目页首屏 near 不得主动拉取 occ.json");
+
+    // 向左拖动越过活跃车道起点（active.start_ts = NOW - 3h，但未越过 46h）立即触发 1 次，连续重画防重入不重复请求
+    run(P30, `tlView({t0: ${NOW - 6 * H}, t1: ${NOW + 2 * H}}); drawTimeline(); drawTimeline();`);
+    await new Promise(r => setImmediate(r));
+    ok(occCalls === 1, `左滑越过活跃车道起点应只发 1 次 occ.json 请求，实际 ${occCalls}`);
+    ok(calledUrls.some(u => u.includes("api/overview/occ.json?project=proj-a&days=30")),
+      `项目页请求 URL 应带 project 与 days=30：${JSON.stringify(calledUrls)}`);
+
+    // 切 all 视图检查：① old-30 / old-12 / old-3 / legacy_old 均已归组显示 ② bogus_plan 未混入 ③ future_q 与依赖/尝试保留 ④ active 补上 stale_at 且不修改 D.jobs
+    run(P30, 'LS.set("tl", "all"); TL.v = null; drawTimeline();');
+    const html = el(P30, "tlbox").innerHTML;
+    has(html, "old-30", "项目页 all 视图应展示已收起清单 30 天前任务");
+    has(html, "legacy_old", "lane=null 且缺 root/queue 的旧历史块应保留");
+    ok(!html.includes("bogus_plan"), "单项目历史不得混入或覆盖未来推演");
+    has(html, "future_q", "项目页现有未来推演 future_q 必须保留");
+    ok(run(P30, 'D.jobs.length === 2 && !D.jobs.some(j => j.id === "old-30") && !D.jobs[0].stale_at'),
+      "合并历史与 stale_at 不得篡改 D.jobs 原对象");
+    ok(run(P30, 'tlJobsOf(D).find(j => j.id === "active")?.stale_at === ' + H30.occ["srv-a"].find(x => x.n === "active").stale_at),
+      "项目页时间线视图应从 occ 合并 stale_at");
+    ok(run(P30, 'tlJobsOf(D).find(j => j.id === "future_q")?.eta_ts === ' + (NOW + 3 * H)),
+      "项目页未来推演 ETA 不得被覆盖");
+    ok(run(P30, 'depEdges(D).some(([a, b]) => a === "active" && b === "future_q")'), "依赖连线应继续保留");
+    ok(html.includes('class="dl') && html.includes("retry_fail"), "项目页专属 depLines 与 attemptMark 叠加层应保留");
+    ok(run(P30, 'tlLanesOf(D).some(l => l._hist && l.queue === "old.txt")'), "已收起清单应生成只读历史车道");
+    has(html, 'data-stale="1"', "项目页在跑停滞块应展示 data-stale 标记");
+    has(html, 'class="tl-stale-mark"', "项目页在跑停滞块应展示右端停滞竖标");
+    has(el(P30, "tlkey").innerHTML, "状态停滞", "存在停滞块时项目页图例应出现「状态停滞」");
+
+    // 校验同次运行 (host, p, root, queue, n, t0) 终态优先替换运行态
+    const termRes = run(P30, `(() => {
+      const m = occProjectMerge({
+        projectId: "proj-a",
+        baseJobs: [{id: "job_x", lane: "l1", host: "srv-a", root: "/tmp/demo", queue: "active.txt", status: "running", start_ts: 1000, eta_ts: 5000, group: "g1"}],
+        baseLanes: [{id: "l1", host: "srv-a", root: "/tmp/demo", queue: "active.txt", label: "车道 1"}],
+        occByHost: {"srv-a": [
+          {p: "proj-a", root: "/tmp/demo", queue: "active.txt", lane: "车道 1", n: "job_x", t0: 1000, t1: 2500, g: [0], st: "done"},
+          {p: "proj-a", root: "/tmp/demo", queue: "active.txt", lane: "车道 1", n: "job_x", t0: 1000, t1: 4000, g: [0], st: "run"},
+        ]},
+        histLaneLabel: "已收起清单",
+      });
+      return {len: m.jobs.length, st: m.jobs[0].status, end: m.jobs[0].end_ts, replaced: m.replaced, grp: m.jobs[0].group};
+    })()`);
+    ok(termRes.len === 1 && termRes.st === "done" && termRes.end === 2500 && termRes.replaced === 1 && termRes.grp === "g1",
+      `同次运行应去重且终态优先并保留 group：${JSON.stringify(termRes)}`);
+  });
+
+  t("timeline", "#1744 双页统一 stale_at 停滞提示（不缩短条尾、悬停明确说明不代表已结束、无 stale_at 零误标）", () => {
+    const H30 = J("timeline_history_occ.json");
+    const S1 = clone(OV);
+    S1.occ_days = 7;
+    S1.occ = {"srv-a": [H30.occ["srv-a"].find(r => r.n === "active")]};
+    const C1 = mkCtx(ovSrc, S1, {hash: "#/", filename: "overview.js"});
+    page(C1, "#/");
+    const h1 = el(C1, "tlbox").innerHTML;
+    has(h1, 'data-stale="1"', "总览停滞在跑块应标 data-stale");
+    has(h1, 'class="tl-stale-mark"', "总览停滞在跑块应绘制右端停滞竖标");
+    has(h1, "状态停滞于", "总览悬停应说明状态停滞时刻");
+    has(h1, "不代表已结束", "总览悬停应明确提示不代表已结束");
+    has(el(C1, "tlkey").innerHTML, "状态停滞", "总览有停滞块时图例应展示「状态停滞」");
+
+    // 无 stale_at 时零误标、零停滞图例
+    const S0 = clone(OV);
+    S0.occ_days = 7;
+    S0.occ = {"srv-a": [{p: "proj-a", n: "healthy_run", lane: "车道 1", t0: NOW - 1800, t1: NOW + 1800, g: [0], st: "run"}]};
+    const C0 = mkCtx(ovSrc, S0, {hash: "#/", filename: "overview.js"});
+    page(C0, "#/");
+    ok(!el(C0, "tlbox").innerHTML.includes('data-stale="1"'), "无 stale_at 不得误标 data-stale");
+    ok(!el(C0, "tlkey").innerHTML.includes("状态停滞"), "无 stale_at 不得出现停滞图例");
+  });
+
+  t("timeline", "#1744 30 天大跨度多机多任务布局耗时基准（评估 PR-5 Canvas）", () => {
+    const base = clone(OV);
+    const hosts = [];
+    const occ = {};
+    let totalBars = 0;
+    for (let hi = 0; hi < 8; hi++) {
+      const hid = `srv30-${hi}`;
+      const h = clone(base.hosts[0]);
+      h.id = hid;
+      h.label = `bench30-${hi}`;
+      h.status.info.gpus = [0, 1, 2, 3].map(i => ({i, uuid: `GPU-${hid}-${i}`, total: 48000, used: 12000}));
+      hosts.push(h);
+      const list = [];
+      for (let gi = 0; gi < 4; gi++) {
+        // 每卡 30 天内 180 条历史 + 1 条在跑 + 20 条远景预测 = 6432 条
+        for (let k = 0; k < 180; k++) {
+          const t0 = NOW - 30 * 86400 + k * Math.floor((30 * 86400 - 3600) / 180);
+          list.push({p: k % 2 ? "proj-a" : "proj-b", n: `h30_${hi}_${gi}_${k}`, lane: `l${gi}`, t0, t1: t0 + 1800, g: [gi], st: "done"});
+        }
+        list.push({p: "proj-a", n: `r30_${hi}_${gi}`, lane: `l${gi}`, t0: NOW - 1800, t1: NOW + 1800, g: [gi], st: "run"});
+        for (let k = 0; k < 20; k++) {
+          const t0 = NOW + 14 * 3600 + k * 2400;
+          list.push({p: k % 3 ? "proj-b" : "proj-a", n: `f30_${hi}_${gi}_${k}`, lane: `l${gi}`, t0, t1: t0 + 1800, g: [gi], st: "plan"});
+        }
+      }
+      occ[hid] = list;
+      totalBars += list.length;
+    }
+    const bigSnap = {...base, hosts, occ, occ_days: 30, occ_plan_more: false, projects: base.projects.slice(0, 2)};
+    const C = mkCtx(ovSrc, bigSnap, {hash: "#/", filename: "overview.js"});
+    run(C, 'ST.set("tlIdle", false);');
+    page(C, "#/");
+    run(C, `(() => {
+      const box = document.getElementById("tlbox");
+      innerHeight = 760;
+      box.getBoundingClientRect = () => ({left: 0, top: 0, width: 1200, height: 760});
+      box._tle = null; box._tlh = null;
+      TL.cfg.set("tl", "month"); TL.v = null;
+    })()`);
+    const nowMs = () => Number(process.hrtime.bigint()) / 1e6;
+    const t0 = nowMs();
+    run(C, "drawTimeline()");
+    const firstMs = Number((nowMs() - t0).toFixed(2));
+    const dragMs = [];
+    for (let i = 1; i <= 5; i++) {
+      run(C, `tlView({t0: ${NOW - 29 * 86400} + ${i * 3600 * 12}, t1: ${NOW + 86400} + ${i * 3600 * 12}})`);
+      const ds = nowMs();
+      run(C, "drawTimeline()");
+      dragMs.push(nowMs() - ds);
+    }
+    const bench = {
+      firstMs,
+      avgDragMs: Number((dragMs.reduce((a, b) => a + b, 0) / dragMs.length).toFixed(2)),
+      maxDragMs: Number(Math.max(...dragMs).toFixed(2)),
+      svgLen: el(C, "tlbox").innerHTML.length,
+    };
+    process.stderr.write(`[bench-30d] bars=${totalBars} rows=32 firstMs=${bench.firstMs}ms avgDragMs=${bench.avgDragMs}ms maxDragMs=${bench.maxDragMs}ms svgBytes=${bench.svgLen}\n`);
+    ok(bench.svgLen > 0, "30 天基准渲染应输出有效 SVG");
+    // 保守阈值避免 CI 抖动：确保 LOD + 二分索引 + 虚拟滚动仍处在可用交互区间
+    ok(bench.firstMs < 1500 && bench.avgDragMs < 800,
+      `30 天 6400+ 任务布局耗时异常：${JSON.stringify(bench)}`);
   });
 };

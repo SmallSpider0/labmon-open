@@ -2266,7 +2266,9 @@ function tlResetCache(cache) {
 // 预设窗口：相对现在的小时数（近景按现在前后的任务定宽，见 tlFit；全部包住所有任务），每次重画按页面上的“现在”重算。
 // 拖动或缩放后视图仅在内存记成相对现在的偏移（TL.v = {a, b}：开始、结束减去现在，秒；不存本机，刷新/切页/后台久置回前台自动归位），宽度不变、随现在往右平移，现在线停在屏幕上原来的位置；
 // 点预设恢复按预设定视图，点“回到现在”回到近景视图
-const TL_WIN = {near: [null, null], day: [-6, 18], week: [-6 * 24, 24], all: [null, null]};
+const TL_WIN = {near: [null, null], day: [-6, 18], week: [-6 * 24, 24], month: [-30 * 24, 24], all: [null, null]};
+const OCC_DAYS_STEPS = [7, 30];
+const OCC_MAX_DAYS = 30;
 const TL_MIN = 1800, TL_MAX = 60 * 86400, TL_MAX_FUTURE = 30 * 86400, TL_AWAY_MS = 5 * 60 * 1000, TL_EMPTY_H = 36;
 // 每页调一次 tlInit：get、set 读写本机存的预设（tl；刷新时清理旧 tlv 并把 all 复位回 near），now() 是页面上的“现在”，all() 给「全部」要包住的 [最早, 最晚]（经 tlSpan 算），
 // near() 给近景定宽用的任务 [[开始, 结束, 在跑或推演里排队], …]（经 tlFit 算），draw() 重画
@@ -2283,7 +2285,8 @@ function tlInit(cfg) {
   TL.cancelDrag?.(false); TL.cancelDrag = null; TL.d = null; tlCover(false);
   TL.v = null;
   cfg.set("tlv", null);                                                  // 清理历史残留的拖拽偏移缓存，刷新/重开始终回到现在
-  if (cfg.get("tl", "near") === "all") cfg.set("tl", "near");            // 「全部」不跨刷新锁住，自动复位回近景（day/week 保留）
+  const initTl = cfg.get("tl", "near");
+  if (initTl === "all" || initTl === "month") cfg.set("tl", "near");     // 「30 天」「全部」不跨刷新锁住，自动复位回近景（day/week 保留）
   // 拖着、滚着或常态化纵向虚拟滚动时页面上下滚动：新滚进视口的行下一帧补画并回收带外行
   if (!TL.sc) {
     TL.sc = 1;
@@ -2912,20 +2915,25 @@ const TL_RUN_STROKE = 1.3;
 const TL_SELF_RUN_STROKE = 1.5;
 const TL_BAR_GAP = 3;
 const TL_BAR_GAP_X = 1.5;
-// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed / stopped；hold 占位任务画斜纹；other 为 true 时画无归属中性灰斜纹，为成员名字符串时自动取成员稳定色实色绘制；frac 运行中填色到哪；a 附加属性（class、提示）；self 为 true 时对正常态任务条施加本人轻量结构强调（左端满饱和 3px 实色竖杠 + 更清晰轮廓，不降他人透明度，#1255）；estKind 为 overrun / rough 时区分超预计外推与历史粗估边界（#1619）
-function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {boolean | string} */ (false), self = false, estKind = "") {
+// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed / stopped；hold 占位任务画斜纹；other 为 true 时画无归属中性灰斜纹，为成员名字符串时自动取成员稳定色实色绘制；frac 运行中填色到哪；a 附加属性（class、提示）；self 为 true 时对正常态任务条施加本人轻量结构强调（左端满饱和 3px 实色竖杠 + 更清晰轮廓，不降他人透明度，#1255）；estKind 为 overrun / rough 时区分超预计外推与历史粗估边界（#1619）；staleAt 存在时在跑块右端画克制停滞标记（#1744）
+function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {boolean | string} */ (false), self = false, estKind = "", staleAt = /** @type {number | null} */ (null)) {
   if (hold) return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" stroke="${st === "running" ? "var(--fg)" : "var(--muted)"}"
     stroke-width="${st === "running" ? TL_RUN_STROKE : 1}" stroke-dasharray="${st === "queued" || st === "pool_plan" ? "3 2" : "none"}" ${a}/>`;
   const est = (st === "running" || st === "queued" || st === "pool_plan") && (estKind === "overrun" || estKind === "rough") ? estKind : "";
   const over = est === "overrun", rough = est === "rough";
-  const ea = est ? ` data-est-kind="${est}"` : "";
+  const stale = st === "running" && typeof staleAt === "number" && Number.isFinite(staleAt) && staleAt > 0;
+  const ea = (est ? ` data-est-kind="${est}"` : "") + (stale ? ` data-stale="1"` : "");
   const tailW = over && w >= 8 ? Math.min(8, w * 0.28) : 0;
   const tailFade = tailW > 0 ? `<rect x="${x + w - tailW}" y="${y}" width="${tailW}" height="${h}" rx="2" fill="var(--warn)" fill-opacity=".16" style="pointer-events:none"/>` : "";
+  const staleW = stale ? (w >= 6 ? 2.5 : 1.5) : 0;
+  const staleMark = staleW > 0 ? `<rect class="tl-stale-mark" x="${x + w - staleW}" y="${y}" width="${staleW}" height="${h}" rx="1.2" fill="var(--warn)" fill-opacity=".92" style="pointer-events:none"/>` : "";
+  const runStroke = (over || stale) ? "var(--warn)" : "var(--fg)";
+  const runDash = (over || stale) ? ` stroke-dasharray="${over ? "3 2" : "4 2"}"` : rough ? ` stroke-dasharray="4 2"` : "";
   if (other === true) {
     if (st === "running") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".10"/>
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)"/>
-      <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="url(#hatch-run)"/>${tailFade}
-      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="${over ? "var(--warn)" : "var(--fg)"}" stroke-opacity="${over ? ".92" : rough ? ".62" : ".72"}" stroke-width="${TL_RUN_STROKE}"${est ? ` stroke-dasharray="${over ? "3 2" : "4 2"}"` : ""}${ea} ${a}/>`;
+      <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="url(#hatch-run)"/>${tailFade}${staleMark}
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="${runStroke}" stroke-opacity="${(over || stale) ? ".92" : rough ? ".62" : ".72"}" stroke-width="${TL_RUN_STROKE}"${runDash}${ea} ${a}/>`;
     if (st === "queued" || st === "pool_plan") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".06"/>${tailFade}
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" fill-opacity=".78" stroke="${over ? "var(--warn)" : "var(--muted)"}" stroke-opacity="${over ? ".92" : rough ? ".62" : ".75"}" stroke-width="1" stroke-dasharray="${over ? "3 2" : rough ? "2 2" : "3 2"}"${ea} ${a}/>`;
     return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".16"/>
@@ -2951,8 +2959,8 @@ function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {bo
   const selfBar = sw > 0 ? `<rect class="tl-self-bar" x="${x}" y="${y}" width="${sw}" height="${h}" rx="${srx}" fill="${c}" style="pointer-events:none"/>` : "";
   const selfGap = sw >= 2.5 && w >= 6 ? `<rect class="tl-self-gap" x="${x + sw}" y="${y + 1}" width="1" height="${Math.max(1, h - 2)}" fill="var(--card)" fill-opacity=".68" style="pointer-events:none"/>` : "";
   if (st === "running") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${est ? ".18" : (self ? ".34" : ".28")}"/>
-    <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="${c}"/>${tailFade}${selfBar}${selfGap}
-    <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="${over ? "var(--warn)" : "var(--fg)"}"${rough ? ` stroke-opacity=".68"` : ""}${est ? ` stroke-dasharray="${over ? "3 2" : "4 2"}"` : ""} stroke-width="${self ? TL_SELF_RUN_STROKE : TL_RUN_STROKE}"${ea} ${a}/>`;
+    <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="${c}"/>${tailFade}${staleMark}${selfBar}${selfGap}
+    <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="${runStroke}"${rough && !stale ? ` stroke-opacity=".68"` : ""}${runDash} stroke-width="${self ? TL_SELF_RUN_STROKE : TL_RUN_STROKE}"${ea} ${a}/>`;
   if (st === "pool_plan") return `${tailFade}<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${rough ? (self ? ".18" : ".11") : (self ? ".22" : ".14")}" stroke="${over ? "var(--warn)" : c}" stroke-opacity="${over ? ".92" : rough ? (self ? ".8" : ".6") : (self ? ".95" : ".8")}"${self ? ` stroke-width="1.2"` : ""} stroke-dasharray="${rough ? "2 2" : "3 2"}"${ea} ${a}/>${selfBar}`;
   if (st === "queued") return `${tailFade}<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${rough ? (self ? ".2" : ".13") : (self ? 0.28 : 0.2)}" stroke="${over ? "var(--warn)" : c}" stroke-opacity="${over ? ".92" : rough ? (self ? ".78" : ".5") : (self ? ".9" : ".55")}"${self ? ` stroke-width="1.2"` : ""}${est ? ` stroke-dasharray="${over ? "3 2" : "2 2"}"` : ""}${ea} ${a}/>${selfBar}`;
   return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="0.85"${self ? ` stroke="var(--fg)" stroke-opacity=".45" stroke-width="1.1"` : ""} ${a}/>${selfBar}${selfGap}`;
@@ -2984,6 +2992,7 @@ function makeTimelineTask(raw) {
     dependencies: Array.isArray(raw.dependencies) ? raw.dependencies : [],
     after: Array.isArray(raw.after) ? raw.after : [],
     estKind: ek,
+    staleAt: state === "running" ? tlNum(raw.staleAt) : null,
     source: raw.source === "project_job" ? "project_job" : "occ",
     generatedAt: tlNum(raw.generatedAt),
   };
@@ -3022,6 +3031,7 @@ function occToTimelineTask(x, opts = {}) {
     dependencies: [],
     after: x?.after,
     estKind: estKindOf(x),
+    staleAt: occStaleAt(x),
     source: "occ",
     generatedAt: genAt,
     k,
@@ -3823,6 +3833,182 @@ const occEstNote = x => {
   const k = estKindOf(x);
   return k ? t(k === "overrun" ? "common.occ_est_overrun" : "common.occ_est_rough") : "";
 };
+const occStaleAt = x => (x && x.st === "run" && typeof x.stale_at === "number" && Number.isFinite(x.stale_at) && x.stale_at > 0) ? x.stale_at : null;
+const occStaleNote = x => {
+  const s = occStaleAt(x);
+  return s != null ? t("common.occ_stale_note", {hm: tsHM(s)}) : "";
+};
+const occTerminal = st => st === "done" || st === "failed" || st === "stop" || st === "unknown";
+const occStatusToJobStatus = st => st === "done" ? "done" : st === "failed" || st === "stop" ? "failed" : st === "run" ? "running" : "unknown";
+/** 统一拼装 /api/overview/occ.json 请求地址，当前页面带 scope=all 时透传（兼容 #1750）。
+ * @param {{days?: number | null; project?: string; planOnly?: boolean; planFromH?: number | null; planUntilH?: number | null}} [opts]
+ * @returns {string}
+ */
+function occApiUrl({days = null, project = "", planOnly = false, planFromH = null, planUntilH = null} = {}) {
+  const qs = [];
+  if (planOnly) {
+    qs.push("plan_only=1");
+    if (planFromH != null) qs.push(`plan_from_h=${encodeURIComponent(String(planFromH))}`);
+    if (planUntilH != null && Number.isFinite(planUntilH)) qs.push(`plan_until_h=${encodeURIComponent(String(planUntilH))}`);
+  } else {
+    if (project) qs.push(`project=${encodeURIComponent(project)}`);
+    if (days != null) qs.push(`days=${encodeURIComponent(String(Math.max(1, Math.min(OCC_MAX_DAYS, Math.ceil(days || 7)))))}`);
+  }
+  try {
+    const sp = typeof location !== "undefined" && location?.search ? new URLSearchParams(location.search) : null;
+    if (sp?.get("scope") === "all") qs.push("scope=all");
+  } catch (e) {}
+  return `api/overview/occ.json?${qs.join("&")}`;
+}
+/** 单次运行去重键：(host, p, root, queue, n, t0)；t0 按秒取整避免跨端时差校正浮点抖动。
+ * @param {unknown} host @param {unknown} project @param {unknown} root @param {unknown} queue @param {unknown} name @param {unknown} t0
+ * @returns {string}
+ */
+function occRunDedupKey(host, project, root, queue, name, t0) {
+  const tsVal = typeof t0 === "number" && Number.isFinite(t0) ? String(Math.round(t0)) : "";
+  return `${host || ""}\0${project || ""}\0${root || ""}\0${queue || ""}\0${name || ""}\0${tsVal}`;
+}
+const _occBetterRun = (prev, next) => {
+  const pt = occTerminal(prev?.st), nt = occTerminal(next?.st);
+  if (nt && !pt) return next;
+  if (pt && !nt) return prev;
+  const p1 = tlNum(prev?.t1) ?? -Infinity, n1 = tlNum(next?.t1) ?? -Infinity;
+  if (n1 !== p1) return n1 > p1 ? next : prev;
+  if (!prev?.lane && next?.lane) return next;
+  if (occStaleAt(prev) == null && occStaleAt(next) != null) return next;
+  return prev;
+};
+/** 按 (host, p, root, queue, n, t0) 去重同一主机的占用数组（保留 plan 条；同次运行优先采用结束记录）。
+ * @param {string} hostId
+ * @param {any[]} items
+ * @returns {any[]}
+ */
+function occDedupeRows(hostId, items) {
+  if (!Array.isArray(items) || items.length < 2) return Array.isArray(items) ? items : [];
+  const out = [], seen = new Map();
+  let changed = false;
+  for (let i = 0; i < items.length; i++) {
+    const x = items[i];
+    if (!x || x.st === "plan" || typeof x.t0 !== "number" || !Number.isFinite(x.t0)) {
+      out.push(x);
+      continue;
+    }
+    const k = occRunDedupKey(hostId, x.other ? "__other__" : (x.p || ""), x.root || "", x.queue || "", x.n || "", x.t0);
+    const idx = seen.get(k);
+    if (idx == null) {
+      seen.set(k, out.length);
+      out.push(x);
+    } else {
+      changed = true;
+      out[idx] = _occBetterRun(out[idx], x);
+    }
+  }
+  return changed ? out : items;
+}
+/** 将单项目 /api/overview/occ.json 历史合并到项目快照视图副本（不修改原数组与对象，不覆盖未来推演与 ETA）。
+ * @param {{projectId: string; baseJobs: any[]; baseLanes: any[]; occByHost: Record<string, any[]> | null; histLaneLabel: string}} cfg
+ * @returns {{jobs: any[]; histLanes: any[]; replaced: number; added: number}}
+ */
+function occProjectMerge({projectId, baseJobs, baseLanes, occByHost, histLaneLabel}) {
+  const jobs = Array.isArray(baseJobs) ? baseJobs : [];
+  const lanes = Array.isArray(baseLanes) ? baseLanes : [];
+  if (!occByHost || typeof occByHost !== "object") return {jobs, histLanes: [], replaced: 0, added: 0};
+  const laneById = new Map(), laneByKey = new Map(), labelHits = new Map();
+  for (const ln of lanes) {
+    if (!ln || !ln.id) continue;
+    laneById.set(ln.id, ln);
+    if (ln.host && (ln.root || ln.queue)) laneByKey.set(`${ln.host}\0${ln.root || ""}\0${ln.queue || ""}`, ln);
+    if (ln.host && ln.label) {
+      const lk = `${ln.host}\0${ln.label}`;
+      labelHits.set(lk, labelHits.has(lk) ? null : ln);
+    }
+  }
+  const outJobs = jobs.slice();
+  const byFull = new Map(), looseHits = new Map();
+  for (let i = 0; i < outJobs.length; i++) {
+    const j = outJobs[i];
+    if (!j || j.dep_ref || j.status === "queued" || typeof j.start_ts !== "number" || !Number.isFinite(j.start_ts)) continue;
+    const ln = laneById.get(j.lane);
+    const hid = j.host || ln?.host || "";
+    const root = j.root ?? ln?.root ?? "", queue = j.queue ?? ln?.queue ?? "";
+    byFull.set(occRunDedupKey(hid, projectId, root, queue, j.id || "", j.start_ts), i);
+    const lk = `${hid}\0${projectId}\0${j.id || ""}\0${Math.round(j.start_ts)}`;
+    looseHits.set(lk, looseHits.has(lk) ? -1 : i);
+  }
+  const histMap = new Map(), histRun = new Set();
+  const extra = [];
+  let replaced = 0, added = 0;
+  for (const hid of Object.keys(occByHost)) {
+    const rows = occDedupeRows(hid, occByHost[hid] || []);
+    for (const r of rows) {
+      if (!r || r.st === "plan" || (r.p && projectId && r.p !== projectId)) continue;
+      const root = r.root || "", queue = r.queue || "", name = r.n || "", t0 = tlNum(r.t0), t1 = tlNum(r.t1);
+      const fk = occRunDedupKey(hid, projectId, root, queue, name, t0);
+      let idx = byFull.has(fk) ? byFull.get(fk) : -1;
+      if (idx < 0 && !root && !queue && t0 != null) {
+        const lk = `${hid}\0${projectId}\0${name}\0${Math.round(t0)}`;
+        const hit = looseHits.get(lk);
+        if (hit != null && hit >= 0) idx = hit;
+      }
+      if (idx >= 0) {
+        const cur = outJobs[idx];
+        const stale = occStaleAt(r);
+        if (cur.status === "running" && occTerminal(r.st)) {
+          const endTs = t1 ?? tlNum(cur.end_ts) ?? tlNum(cur.eta_ts);
+          outJobs[idx] = {
+            ...cur,
+            status: occStatusToJobStatus(r.st),
+            killed: r.st === "stop",
+            end_ts: endTs,
+            eta_ts: null,
+            actual_min: (t0 != null && endTs != null && endTs >= t0) ? (endTs - t0) / 60 : cur.actual_min,
+            stale_at: null,
+            _fromOcc: true,
+          };
+          replaced++;
+        } else if (cur.status === "running" && r.st === "run" && stale != null && occStaleAt({st: "run", stale_at: cur.stale_at}) == null) {
+          outJobs[idx] = {...cur, stale_at: stale};
+        }
+        continue;
+      }
+      let targetLane = (root || queue) ? laneByKey.get(`${hid}\0${root}\0${queue}`) : null;
+      if (!targetLane && r.lane) targetLane = labelHits.get(`${hid}\0${r.lane}`) || null;
+      let laneId = targetLane ? targetLane.id : "";
+      if (!laneId) {
+        laneId = `hist:${hid}\0${root}\0${queue}`;
+        if (!histMap.has(laneId)) {
+          histMap.set(laneId, {
+            id: laneId, host: hid, root, queue,
+            label: r.lane || queue || histLaneLabel,
+            done_lane: true, unfinished: false, alive: false, managed: false, _hist: true,
+          });
+        }
+        if (r.st === "run") histRun.add(laneId);
+      }
+      const term = occTerminal(r.st);
+      extra.push({
+        id: name, lane: laneId, host: hid, root, queue,
+        status: occStatusToJobStatus(r.st),
+        killed: r.st === "stop",
+        start_ts: t0,
+        end_ts: term ? t1 : null,
+        eta_ts: r.st === "run" ? t1 : null,
+        actual_min: (term && t0 != null && t1 != null && t1 >= t0) ? (t1 - t0) / 60 : null,
+        gpus: Array.isArray(r.g) ? r.g : [],
+        est_kind: estKindOf(r),
+        stale_at: occStaleAt(r),
+        group: "", hold: false, _fromOcc: true, _occ: r,
+      });
+      added++;
+    }
+  }
+  const histLanes = [];
+  for (const [lid, ln] of histMap) {
+    if (histRun.has(lid)) { ln.done_lane = false; ln.unfinished = true; }
+    histLanes.push(ln);
+  }
+  return {jobs: extra.length ? [...outJobs, ...extra] : outJobs, histLanes, replaced, added};
+}
 const occState = x => {
   const ph = x.st === "run" && x.ph ? ephemeralPhase({phase: x.ph}) : null;
   if (ph && ph.key !== "running") return t("common.occ_st_phase", {ph: ph.label});
@@ -3830,8 +4016,12 @@ const occState = x => {
     ? t("common.occ_st_run_no_eta")
     : (x.st === "plan" && x.pool_plan) ? t("common.occ_st_pool_plan")
     : (OCC_ST_KEYS[x.st] ? t(OCC_ST_KEYS[x.st]) : x.st);
+  const parts = [base];
   const note = occEstNote(x);
-  return note ? `${base} · ${note}` : base;
+  if (note) parts.push(note);
+  const stale = occStaleNote(x);
+  if (stale) parts.push(stale);
+  return parts.join(" · ");
 };
 // 名字列表去重截断（超过上限只保留前 max 项并标注总数，afterText 与等待原因共用）
 function clipNames(names, max = 3, unit = t("common.clip_unit_dep")) {
@@ -4024,6 +4214,12 @@ function reportTriageHtml(tr, {showPending = false} = {}) {
     + (tr.note ? `<span class="rr-tn">${esc(tr.note)}</span>` : "")
     + (who ? `<span class="sm mut nw">${who}</span>` : "");
 }
+const occStaleLegend = () => [
+  "occ_stale",
+  t("common.occ_leg_stale"),
+  tlSw(jobBar("running", false, 0, 1, 22, 10, "var(--muted)", 0.55, "", false, false, "", 1)),
+  t("common.occ_leg_stale_tip"),
+];
 // 占用条的图例条目（接进 tlShow 的 items）；pre 是说明前缀；selfCol 可选用于展示本人任务左端实色竖杠样例
 const occItems = (c, pre = "", selfCol = null) => [
   ["occ_self", t("common.occ_leg_self", {pre}), tlSw(jobBar("queued", false, 0, 1, 22, 10, selfCol || c, 0, "", false, true)), t("common.occ_leg_self_tip", {pre})],
@@ -4033,6 +4229,7 @@ const occItems = (c, pre = "", selfCol = null) => [
   ["occ_pool_plan", t("common.occ_leg_pool", {pre}), tlSw(jobBar("pool_plan", false, 0, 1, 22, 10, c)), t("common.occ_leg_pool_tip", {pre})],
   ["occ_est_overrun", t("common.occ_leg_overrun", {pre}), tlSw(jobBar("running", false, 0, 1, 22, 10, c, .45, "", false, false, "overrun")), t("common.occ_leg_overrun_tip", {pre})],
   ["occ_est_rough", t("common.occ_leg_rough", {pre}), tlSw(jobBar("running", false, 0, 1, 22, 10, c, .45, "", false, false, "rough")), t("common.occ_leg_rough_tip", {pre})],
+  occStaleLegend(),
   ["occ_failed", t("common.occ_leg_failed", {pre}), tlSw(jobBar("failed", false, 0, 1, 22, 10, "var(--bad)"))],
   ["occ_stop", t("common.occ_leg_stop", {pre}), tlSw(jobBar("stopped", false, 0, 1, 22, 10, "var(--warn)"))]];
 /**
@@ -4057,6 +4254,7 @@ function occCollectSeen(task, seen, opts = {}) {
   seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + (raw.st || (task.state === "running" ? "run" : task.state === "stopped" ? "stop" : task.state === "queued" ? "plan" : task.state)));
   if (isSelf) seen.add("occ_self");
   if (task.estKind) seen.add("occ_est_" + task.estKind);
+  if (task.staleAt != null) seen.add("occ_stale");
 }
 function occBars(items, y, h, c, o) {
   const now = TL.cfg.now();
@@ -4085,7 +4283,7 @@ function occBars(items, y, h, c, o) {
     const barCol = st === "failed" ? "var(--bad)" : st === "stopped" ? "var(--warn)"
       : isOther ? (otherPerson ? personColor(otherPerson) : "var(--muted)") : o.color(task.project);
     let r = jobBar(st, false, bar.x, bar.y, bar.width, bar.height, barCol,
-      st === "running" ? (c.cl(now) - bar.x) / bar.width : 0, tip(o.text(raw)), anonHatch, isSelf, task.estKind);
+      st === "running" ? (c.cl(now) - bar.x) / bar.width : 0, tip(o.text(raw)), anonHatch, isSelf, task.estKind, task.staleAt);
     if (bar.showLabel) {
       const alertBar = !anonHatch && (st === "failed" || st === "stopped");
       const padL = alertBar ? 6 : isSelf ? 7 : 4;

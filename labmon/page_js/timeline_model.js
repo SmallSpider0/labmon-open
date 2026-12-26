@@ -145,7 +145,7 @@ function pgEvSigSame(a, b) {
   return true;
 }
 function pgLaneSig(d) {
-  const ls = d?.lanes || [];
+  const ls = typeof tlLanesOf === "function" ? tlLanesOf(d) : (d?.lanes || []);
   let s = `${ls.length}`;
   for (let i = 0; i < ls.length; i++) {
     const l = ls[i];
@@ -181,6 +181,7 @@ function ensurePgDataCache() {
   const structKey = pgDataStructKey(D);
   const jLen = tlJobsOf(D).length, lLen = D?.lanes?.length || 0, aLen = D?.attempts?.length || 0;
   const tlHistVer = TL_FULL_HIST.ver;
+  const tlOccHistVer = typeof TL_OCC_HIST !== "undefined" ? TL_OCC_HIST.ver : 0;
   const spLen = D?.spans?.length || 0, spTail = spLen ? (D.spans[spLen - 1]?.[1] ?? 0) : 0;
   let evSame = false;
   const dc = tlEnsureDataCache(
@@ -188,7 +189,7 @@ function ensurePgDataCache() {
     cur => {
       evSame = cur.evRef === EV && pgEvSigSame(cur.evSig, evSig);
       const fullSame = evSame && cur.mode === mode && cur.lang === lang
-        && cur.tlHistVer === tlHistVer && cur.laneSig === laneSig
+        && cur.tlHistVer === tlHistVer && cur.tlOccHistVer === tlOccHistVer && cur.laneSig === laneSig
         && cur.jLen === jLen && cur.lLen === lLen && cur.aLen === aLen && cur.spLen === spLen;
       const heartbeatHit = fullSame && !!structKey && cur.structKey === structKey;
       return fullSame && (heartbeatHit || (cur.dRef === D && cur.now === NOW && cur.spTail === spTail));
@@ -197,7 +198,7 @@ function ensurePgDataCache() {
       PG_PERF_STATS.depEdgeBuilds++;
       const hostById = new Map((D?.hosts || []).map(h => [h.id, h]));
       const lanesByHost = new Map();
-      for (const l of D?.lanes || []) {
+      for (const l of (typeof tlLanesOf === "function" ? tlLanesOf(D) : (D?.lanes || []))) {
         let arr = lanesByHost.get(l.host);
         if (!arr) lanesByHost.set(l.host, arr = []);
         arr.push(l);
@@ -216,7 +217,7 @@ function ensurePgDataCache() {
       return {
         rev,
         dRef: D, evRef: EV, now: NOW, mode, lang, structKey, dataVer: PG_DATA_VER,
-        evSig, laneSig, tlHistVer, jLen, lLen, aLen, spLen, spTail,
+        evSig, laneSig, tlHistVer, tlOccHistVer, jLen, lLen, aLen, spLen, spTail,
         hostById, lanesByHost, awayLanesByHost: null, extraHosts: null,
         rowSplit: new Map(),
         jobIds, failedJobIds, jobsById,
@@ -843,6 +844,7 @@ function ensureGapExplained(l, g, hb, hbCache, dcArg = null) {
   return g;
 }
 function laneGaps(l, js, hb, dcArg = null, vp = null) {
+  if (l._hist) return [];
   const dc = dcArg || ensurePgDataCache();
   const cKey = `${l.id}\0${l.away || l.host || ""}`;
   let cached = dc.gapsByLane.get(cKey);

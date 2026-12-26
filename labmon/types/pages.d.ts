@@ -67,7 +67,7 @@ declare global {
     metaOwner: string;
     coverage: {baseDays: number; fullDays: number; basePlanH: number; untilH: number; until: number; more: boolean; end: any; planComplete: boolean};
     inFlight: {fullDays: number; fullReq: number; fullReqGen: any; fullProm: any; planH: number; planReq: number; planReqGen: any; planProm: any; syncingGen: any};
-    error: {full: any; fullGen: any; plan: any; planGen: any};
+    error: {full: any; fullGen: any; fullDays: number; plan: any; planGen: any};
     person_colors: Readonly<Record<string, string>> | null;
     rowCache: Map<string, any>;
     poolRowCache: Map<string, any>;
@@ -129,6 +129,7 @@ declare global {
     dependencies: Array<[string, string]>;
     after: Array<[string | null, string | null]>;
     estKind: "" | "overrun" | "rough";
+    staleAt?: number | null;
     source: "project_job" | "occ";
     generatedAt: number | null;
     k?: number;

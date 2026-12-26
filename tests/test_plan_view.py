@@ -329,6 +329,6 @@ class PlanClockTest(SmallTest):
             payload = overview._deps_board_payload(dict(id="node-c", worker_home="/other"), deps, [], T,
                                                    dict(snap, regs=[dict(host="node-c", queues=[QUEUE])]), allowed={"proj"})
             self.assertEqual(payload["jobs"]["proj"]["private"]["e"], T + 120)
-            occ = overview.occupancy(hosts, [], T - 300)["node-b"]
+            occ = overview.occupancy(hosts, [], T - 300, now=T)["node-b"]
             self.assertEqual({j["n"]: (j["t0"], j["t1"]) for j in occ},
                              {"live": (T - 120, T + 60), "private": (T + 60, T + 120)})

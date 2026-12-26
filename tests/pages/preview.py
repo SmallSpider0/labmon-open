@@ -939,14 +939,9 @@ class Handler(SimpleHTTPRequestHandler):
                 qs = {k: v[0] for k, v in parse_qs(u.query).items()}
                 plan_only = (qs.get("plan_only") or "").strip().lower() in ("1", "true", "yes")
                 gen = float(data.get("generated") or 0)
-                days = 7.0
-                if "days" in qs:
-                    try:
-                        dv = float(qs["days"])
-                        if _math.isfinite(dv):
-                            days = max(1.0, min(7.0, dv))
-                    except (ValueError, TypeError):
-                        pass
+                from labmon.users import occ_days
+                days = occ_days(qs.get("days"))
+                project = qs.get("project")
                 fh = None
                 if "plan_from_h" in qs:
                     try:
@@ -972,6 +967,8 @@ class Handler(SimpleHTTPRequestHandler):
                     for r in rows or []:
                         st = r.get("st")
                         is_plan = (st == "plan")
+                        if project and (r.get("p") != project or is_plan):
+                            continue
                         if plan_only and not is_plan:
                             continue
                         if is_plan:
@@ -989,7 +986,7 @@ class Handler(SimpleHTTPRequestHandler):
                             if isinstance(t1, (int, float)) and t1 < since:
                                 continue
                         kept.append(r)
-                    if not plan_only or kept:
+                    if kept or not (plan_only or project):
                         out_occ[hid] = kept
                 resp: dict = {"occ": out_occ, "generated": data.get("generated"), "plan_more": plan_more, "plan_end": plan_end}
                 if plan_only:

@@ -225,7 +225,7 @@ _PROJ_VIEW_CACHE: OrderedDict[tuple, tuple[tuple, dict]] = OrderedDict()
 _HTML_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _RECORDS_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _EVENTS_RESP_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
-# 按需总览重字段只读响应缓存（#528/#530/#1153）：单机 24h 曲线、算力池 24h/7d/30d 曲线、总览 7 天 occ、共享盘明细与趋势
+# 按需总览重字段只读响应缓存（#528/#530/#1153）：单机 24h 曲线、算力池 24h/7d/30d 曲线、时间线 30 天 occ、共享盘明细与趋势
 _HOST_SERIES_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _POOL_SERIES_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _POOL_QUEUE_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
@@ -3304,15 +3304,9 @@ class Handler(BaseHTTPRequestHandler):
         r = self._matched_route
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         plan_only = (q.get("plan_only") or "").strip().lower() in ("1", "true", "yes")
-        days: float = 7.0
-        if "days" in q:
-            try:
-                d = float(q["days"])
-                if math.isfinite(d):
-                    days = max(1.0, min(7.0, d))
-            except (ValueError, TypeError):
-                pass
-        days_key: float | int = 0 if plan_only else round(days, 3)
+        project = q.get("project")
+        days = U.occ_days(q.get("days"))
+        days_key = 0 if plan_only else days
 
         def _parse_float(key: str) -> float | None:
             raw_v = q.get(key)
@@ -3357,13 +3351,15 @@ class Handler(BaseHTTPRequestHandler):
             vis_lkey, ver = _vis_cache_parts(u, snap_sig)
             snap_obj = snapshot() if (raw_ft is not None or raw_ut is not None) else None
             fh, uh, _, _ = _plan_bucket(snap_obj)
-            return (vis_lkey, days_key, plan_only, fh, uh), ver
+            if U.occ_needs_usage(days_key, project):
+                ver = (*ver, DB.usage_rev())
+            return (vis_lkey, project, days_key, plan_only, fh, uh), ver
 
         def _build(u: U.Ident) -> _Packed:
             snap_obj = snapshot()
             _, _, eff_from, eff_until = _plan_bucket(snap_obj)
             raw = json.dumps(
-                U.observation(U.view_occ(u, snap_obj, days=days, plan_only=plan_only, plan_from=eff_from, plan_until=eff_until)),
+                U.observation(U.view_occ(u, snap_obj, days=days, project=project, plan_only=plan_only, plan_from=eff_from, plan_until=eff_until)),
                 ensure_ascii=False, separators=(",", ":"),
             ).encode("utf-8")
             return _pack_response(raw)
@@ -6165,7 +6161,7 @@ ROUTES = [
     _R("POST", r"/api/disk/cleanup", "admin", admin=True, handler="_api_disk_cleanup"),
     _R("GET", r"/api/disk", "read", handler="_get_api_disk"),                                   # 本人共享盘用量汇总与总盘余量（#211，api.my_disk）
     _R("GET", r"/api/disk/detail\.json", "read", handler="_get_disk_detail"),                      # 共享盘目录明细与 30 天趋势按需只读接口（#528，复走 users.view_disk）
-    _R("GET", r"/api/overview/occ\.json", "read", handler="_get_overview_occ"),                     # 总览时间线 1..7 天占用按需只读接口（#528，复走 users.view_occ）
+    _R("GET", r"/api/overview/occ\.json", "read", handler="_get_overview_occ"),                     # 两页时间线 1..30 天占用按需只读接口（#528，复走 users.view_occ）
     _R("GET", HOST_SERIES_PATH.pattern, "read", handler="_get_host_series"),                       # 单机 24h 原始曲线与共享主机历史曲线（#528，复走 users.view_host_series）
     _R("GET", POOL_SERIES_PATH.pattern, "read", handler="_get_pool_series"),                       # 算力池 24h/7d/30d 历史曲线与成员占用按需只读接口（#1153，复走 users.view_pool_series）
     _R("GET", POOL_QUEUE_PATH.pattern, "read", handler="_get_pool_queue"),                         # 算力池等待表按需分页只读接口（#1253，复走 users.view_pool_queue）

@@ -80,7 +80,8 @@ function ensureAwayAndExtraIdx(dc, mode) {
     if (!arr) awayMap.set(hid, arr = []);
     arr.push(l);
   };
-  for (const l of D.lanes || []) {
+  const allLanes = typeof tlLanesOf === "function" ? tlLanesOf(D) : (D.lanes || []);
+  for (const l of allLanes) {
     if (!l.pool && l.host && !hostSet.has(l.host)) extraSet.add(l.host);
     const b = laneRowBuckets(l, mode, dc);
     for (const hid of b.jobsByHost.keys()) {
@@ -100,19 +101,20 @@ function timelineShownHosts(t0, t1, {mode, showAll, foldDone}, dcArg = null) {
   let hidden = 0;
   const hiddenDoneIds = new Set();
   if (dcArg) ensureAwayAndExtraIdx(dcArg, mode);
+  const allLanes = typeof tlLanesOf === "function" ? tlLanesOf(D) : (D.lanes || []);
   const extra = dcArg?.extraHosts || [...new Set([
-    ...D.lanes.filter(l => !l.pool).map(l => l.host),
+    ...allLanes.filter(l => !l.pool).map(l => l.host),
     ...realJobsOf(D).map(j => j.host),
     ...(D.attempts || []).map(j => j.host),
   ].filter(id => id && !D.hosts.some(h => h.id === id)))].map(hostOf);
   const poolHasShared = dcArg
     ? hid => (dcArg.lanesByHost.get(hid) || []).some(l => l.shared)
-    : hid => D.lanes.some(l => l.shared && l.host === hid);
+    : hid => allLanes.some(l => l.shared && l.host === hid);
   // 算力池伪主机那一组只放共享清单（#581、#671）；「按主机」视图下伪主机只保留未认领排队任务，已认领任务按 x.host 展开到对应物理机行（#732）
   // 已关闭的临时实例按规格归组画（EPH_GRP，#674），不各占一行
   const allShown = [...D.hosts.filter(h => !ephemeralClosed(h) && (!h.pool || poolHasShared(h.id))), ...[...EPH_GRP.values()].map(g => g.host), ...extra].map(h => {
     const lanes = h.eph_spec ? [EPH_GRP.get(h.id).lane]
-      : (dcArg ? (dcArg.lanesByHost.get(h.id) || []) : D.lanes.filter(l => l.host === h.id)).filter(l => !l.missing && (!h.pool || l.shared));
+      : (dcArg ? (dcArg.lanesByHost.get(h.id) || []) : allLanes.filter(l => l.host === h.id)).filter(l => !l.missing && (!h.pool || l.shared));
     const ran = (l, hid) => rowAtt(l, hid, mode, dcArg).some(x => win(x.t0, x.t1));
     const vis = [];
     for (const l of lanes) {
@@ -121,20 +123,20 @@ function timelineShownHosts(t0, t1, {mode, showAll, foldDone}, dcArg = null) {
         if (!rj.length && !ra.length) continue;
         const inWin = rj.some(j => j.status === "queued" || win(jobT0(j), barT1(j))) || ran(l, h.id);
         if (showAll) vis.push(l);
-        else if (foldDone && l.done_lane) hiddenDoneIds.add(l.id);
+        else if (foldDone && l.done_lane && !l._hist) hiddenDoneIds.add(l.id);
         else if (tlLockFlag(`lane:${h.id}:${l.id}`, inWin)) vis.push(l);
         else hidden++;
         continue;
       }
       const inWin = l.unfinished || rowJobs(l, h.id, mode, dcArg).some(j => win(jobT0(j), barT1(j))) || ran(l, h.id);
       if (showAll) vis.push(l);
-      else if (foldDone && l.done_lane) hiddenDoneIds.add(l.id);
+      else if (foldDone && l.done_lane && !l._hist) hiddenDoneIds.add(l.id);
       else if (tlLockFlag(`lane:${h.id}:${l.id}`, inWin)) vis.push(l);
       else hidden++;
     }
     // 清单已搬到别的主机、这台还在跑完手上那一格（#100），或「按主机」视图下物理机认领的共享清单任务（#732）：挂在这台物理机下面
     const left = dcArg ? (dcArg.awayLanesByHost.get(h.id) || [])
-      : D.lanes.filter(l => l.host !== h.id && (rowJobs(l, h.id, mode).length || rowAtt(l, h.id, mode).length));
+      : allLanes.filter(l => l.host !== h.id && (rowJobs(l, h.id, mode).length || rowAtt(l, h.id, mode).length));
     const away = [];
     for (const l of left) {
       const rj = rowJobs(l, h.id, mode, dcArg), hasRun = rj.some(j => j.status === "running");
@@ -241,6 +243,7 @@ function drawTimeline() {
   }   // 只列这段时间图上有的；拖着时每帧都调，没变不写
   ensureEvents();
   ensureTlFullHist();
+  ensureTlOccHist();
 }
 function timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning, hf, depShow, edges}) {
   let pre = "";
@@ -698,7 +701,8 @@ function laneLab(l, gs, y, h, c, pk, dcArg = null) {
   const runHosts = l.shared && !l.away && !isSharedWait(l) ? sharedRunHosts(l) : [];
   const laneWhy = !l.done_lane && Array.isArray(l.eta_reasons) && l.eta_reasons.length ? l.eta_reasons.map(etaReasonText).filter(Boolean).join(t("member.page_semi_sep")) : "";
   const lc = laneCounts(l);
-  const lt = l.eph_spec ? t("member.page_lane_eph_tip", {host: hostOf(l.host).label || l.host, inst: [...new Set(l.inst.values())].join(t("member.page_list_sep")), done: lc.done, total: lc.total}) + (l.failed ? t("member.page_tl_cl_fail_sfx", {n: l.failed}) : "")
+  const lt = l._hist ? t("member.page_tl_hist_lane_tip", {lane: laneName(l, D.hosts)})
+    : l.eph_spec ? t("member.page_lane_eph_tip", {host: hostOf(l.host).label || l.host, inst: [...new Set(l.inst.values())].join(t("member.page_list_sep")), done: lc.done, total: lc.total}) + (l.failed ? t("member.page_tl_cl_fail_sfx", {n: l.failed}) : "")
     : l.shared && l.away ? (() => {
         const rn = js.filter(j => j.status === "running").length, dn = js.filter(j => j.status === "done").length, fn = js.filter(j => j.status === "failed").length;
         const W = sharedWhat(l.shared);
@@ -714,7 +718,7 @@ function laneLab(l, gs, y, h, c, pk, dcArg = null) {
       + (laneWhy ? "\n" + t("member.page_done_reasons_note", {list: laneWhy}) : "")
       + (l.fs_skew ? "\n" + t(l.fs_skew > 0 ? "member.page_lane_skew_fast" : "member.page_lane_skew_slow", {min: f1(Math.abs(l.fs_skew) / 60)}) : "");
   const hasRun = (l.running_n || 0) > 0 || js.some(j => j.status === "running" && !j.hold);
-  const dc = l.shared && l.away ? (js.some(j => j.status === "running") ? "var(--ok)" : "var(--faint)") : l.away ? "var(--ok)" : l.eph_spec || l.returned ? "var(--faint)" : l.paused || l.holding ? "var(--warn)" : hasRun ? "var(--ok)" : l.waiting ? "var(--warn)" : l.alive || l.managed && l.unfinished ? "var(--ok)" : l.unfinished && l.started !== false ? "var(--bad)" : "var(--faint)";
+  const dc = l._hist ? "var(--faint)" : l.shared && l.away ? (js.some(j => j.status === "running") ? "var(--ok)" : "var(--faint)") : l.away ? "var(--ok)" : l.eph_spec || l.returned ? "var(--faint)" : l.paused || l.holding ? "var(--warn)" : hasRun ? "var(--ok)" : l.waiting ? "var(--warn)" : l.alive || l.managed && l.unfinished ? "var(--ok)" : l.unfinished && l.started !== false ? "var(--bad)" : "var(--faint)";
   // 车道名缩进挂在主机表头下面，一行；跑的计划项是标签栏右端的小圆点（各车道对齐，最多 4 个），名字见悬停。
   // 车道名放不下时圆点收成一个点加个数，车道名按 laneFit 截（留住「车道 N · 」与清单名的头尾，#108）
   const two = pk.n > 1 && !!parTag(l), ly = y + 12 + 4, tail = laneTail(l, two), full = laneLabel(l) + tail;
@@ -753,7 +757,7 @@ function laneMeasure(l, js, pk, y, h, c, used, visible, dcArg = null) {
     for (const task of bar.members) {
       const j = task.item, {t0, t1} = tlTaskRange(task, NOW);
       if (t0 == null || t1 == null) continue;
-      if (t1 > c.vt0 && t0 < c.vt1) used.add(j.group);
+      if (j.group && t1 > c.vt0 && t0 < c.vt1) used.add(j.group);
       const rawX0 = c.X(t0), rawX1 = c.X(t1);
       pos[j.id] = {
         x0: bar.cluster ? bar.x : rawX0,
@@ -776,7 +780,7 @@ function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx, dcArg = null) {
   let s = "";
   const dc = dcArg || ensurePgDataCache();
   // 空档先按视口裁剪，仅对进入 [c.t0, c.t1] 的历史空档执行二分事件解释，且只消费 buildGapVisualPlan 产出的纯数据计划（#1625）
-  for (const g of l.away || l.eph_spec || isSharedWait(l) ? [] : laneGaps(l, js, hb, dc, c)) {     // 已关闭实例的归组车道、物理机共享认领行与待认领行不画车道空档
+  for (const g of l._hist || l.away || l.eph_spec || isSharedWait(l) ? [] : laneGaps(l, js, hb, dc, c)) {     // 已收起历史车道、已关闭实例的归组车道、物理机共享认领行与待认领行不画车道空档
     if (!c.win(g.a, g.b)) continue;
     ensureGapExplained(l, g, hb, null, dc);
     const xa = c.cl(g.a), xb = c.cl(g.b), gw = xb - xa;
@@ -825,22 +829,26 @@ function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx, dcArg = null) {
     const jGpuTxt = (j.gpus?.length || (j.gpu_n != null && j.gpu_n !== 1)) ? gpuIndexText(j, jHostGpus) : "";
     const jVd = vramDistInfo(j, jHostGpus);
     const stale = afterStaleInfo(j, runIdx);
+    const barSt = j.status === "failed" && j.killed ? "stopped" : j.status;
+    const staleAt = barSt === "running" ? occStaleAt({st: "run", stale_at: j.stale_at}) : null;
+    const staleNote = staleAt != null ? occStaleNote({st: "run", stale_at: j.stale_at}) : "";
     const tt = `${j.id}\n${stOf(j)[0]} · ${ts(a0)} → ${ts(e0)}` + (j.hold && j.status !== "done" ? t("member.page_paren", {text: holdDepEta(j) ? clipWaitWhy(j.dur_src) : t("member.page_job_hold_guess")}) : "")
+      + (staleNote ? `\n${staleNote}` : "")
+      + (j._fromOcc && j.status !== "running" ? "\n" + t("member.page_tl_hist_occ_note") : "")
       + (jGpuTxt ? "\n" + t("member.page_job_gpu_slot", {gpus: jGpuTxt}) : "")
       + (jVd?.tip ? `\n${jVd.tip}` : "")
       + (j.deps && !j.hold ? "\n" + (j.status === "queued" && j.wait ? t("member.page_job_wait_after", {list: afterText(j.wait, D.id)}) : t("member.page_job_deps", {list: afterText(j.deps, D.id)})) : "")
       + (stale ? "\n" + afterStaleTip(stale, j.plan_start_ts) : "")
       + (j.progress ? "\n" + t("member.page_job_prog", {cur: j.progress[0], tot: j.progress[1]}) : "")
       + (j.dur_min ? "\n" + t("member.page_job_est", {dur: dur(j.dur_min * 60)}) : "") + (j.overrun_min ? t("member.page_job_ovr_sfx", {dur: dur(j.overrun_min * 60)}) : "") + (j.actual_min != null ? t("member.page_job_act_sfx", {dur: dur(j.actual_min * 60)}) : "")
-      + (j.status === "running" && !j.hold && j.eta_source ? "\n" + t("member.page_job_eta_src", {src: j.eta_source}) : "") + (j.host ? "\n" + awayText(j) + t("member.page_paren", {text: l.shared ? t("member.page_lane_sh_by", {name: sharedWhat(l.shared).name, who: sharedWhat(l.shared).who}) : t("member.page_job_moved_to", {host: hostShort(hostOf(l.host))})}) : "")
+      + (j.status === "running" && !j.hold && j.eta_source ? "\n" + t("member.page_job_eta_src", {src: j.eta_source}) : "") + (j.host && !l._hist ? "\n" + awayText(j) + t("member.page_paren", {text: l.shared ? t("member.page_lane_sh_by", {name: sharedWhat(l.shared).name, who: sharedWhat(l.shared).who}) : t("member.page_job_moved_to", {host: hostShort(hostOf(l.host))})}) : "")
       + (j.verify ? "\n" + t("member.page_job_verify_tip") : "")
       + (l.eph_spec ? "\n" + t("member.page_job_eph_inst", {inst: l.inst.get(j.lane) || j.lane}) : "")
       + (j.artifact_dir ? "\n" + t("member.page_job_art", {dir: j.artifact_dir}) : "")
       + (j.last_line ? "\n" + j.last_line.slice(0, 90) : "");
-    if (bar.vis) c.seen.add(jobSeenKey(j));
-    const barSt = j.status === "failed" && j.killed ? "stopped" : j.status;
+    if (bar.vis) { c.seen.add(jobSeenKey(j)); if (staleAt != null) c.seen.add("occ_stale"); }
     // 运行中的填色到“现在”：条从开始画到预计结束，条上的百分比也是现在线在条上的位置（runFrac）；按步数比例会因启动、加载那段没有步数、多段任务只报当前这段而对不上（Issue #33），步数进度写在悬停里
-    let out = `<g class="jg${DEPH.ch?.has(j.id) ? " on" : ""}" data-j="${esc(j.id)}">` + jobBar(barSt, j.hold, xa, yy, w, bh, col, j.status === "running" ? (c.cl(NOW) - xa) / w : 0, `class="j" data-id="${esc(j.id)}" data-lane="${esc(j.lane)}" ${tip(tt)}`);
+    let out = `<g class="jg${DEPH.ch?.has(j.id) ? " on" : ""}" data-j="${esc(j.id)}">` + jobBar(barSt, j.hold, xa, yy, w, bh, col, j.status === "running" ? (c.cl(NOW) - xa) / w : 0, `class="j" data-id="${esc(j.id)}" data-lane="${esc(j.lane)}" ${tip(tt)}`, false, false, task.estKind, staleAt);
     if (bar.showLabel) {     // 超 4 道压细后不写字，悬停照给完整信息（#178）
       // 占位任务的斜纹已表明暂停，只加 ⏸；挂起的是在跑的任务被 SIGSTOP，写明；失败/被终止加 ✕/⊘ 避开左侧强调边
       const lab = barName(j) + (stale ? ` · ${t("member.page_job_after_stale_tag")}` : j.status !== "running" || j.hold || j.suspended ? "" : j.overrun_min ? " · " + t("member.page_overrun") : j.eta_source === "无估时" ? " · " + t("member.page_no_est") : jPrep(j) ? ` · ${jPrep(j).label}` : ` · ${Math.round(runFrac(j) * 100)}%`);
@@ -854,7 +862,10 @@ function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx, dcArg = null) {
     if (!bar.cluster) { s += drawJob(bar); continue; }
     for (const task of bar.members) {
       const {t0, t1} = tlTaskRange(task, NOW);
-      if (t0 != null && t1 != null && c.vwin(t0, t1)) c.seen.add(jobSeenKey(task.item));
+      if (t0 != null && t1 != null && c.vwin(t0, t1)) {
+        c.seen.add(jobSeenKey(task.item));
+        if (task.staleAt != null) c.seen.add("occ_stale");
+      }
     }
     s += tlMoreBar(bar.x, bar.y, bar.width, bar.height, bar.members.map(task => {
       const j = task.item, {t0, t1} = tlTaskRange(task, NOW);
@@ -864,7 +875,7 @@ function laneRow(l, hb, y, h, c, {js, rowLay}, runIdx, dcArg = null) {
     }));
   }
   // 失败的尝试（后来重跑成功的也留着）：车道底部细红条＋圆标，横向相距不到 14px 的合成一个标
-  const fa = rowAtt(l, l.away || l.host, tlMode(), dc).filter(x => c.win(x.t0, x.t1)).sort((a, b) => a.t0 - b.t0), cs = [];
+  const fa = l._hist ? [] : rowAtt(l, l.away || l.host, tlMode(), dc).filter(x => c.win(x.t0, x.t1)).sort((a, b) => a.t0 - b.t0), cs = [];
   for (const x of fa) {
     const xa = c.cl(x.t0);
     s += `<rect x="${xa}" y="${y + h - 4}" width="${Math.max(2.5, c.cl(x.t1) - xa)}" height="3" rx="1" fill="var(--bad)"/>`;

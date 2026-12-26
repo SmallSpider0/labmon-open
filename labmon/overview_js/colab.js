@@ -4079,8 +4079,8 @@ function colabTimelineSource(p, now) {
     roughNeedDays = colabTimelineNeedDays(tlNow + v.a, tlNow, baseDays);
   } else if (mode === "all") {
     roughNeedDays = COLAB_TL_MAX_DAYS;
-  } else if (mode === "week") {
-    roughNeedDays = colabTimelineNeedDays(tlNow + TL_WIN.week[0] * 3600, tlNow, baseDays);
+  } else if (TL_WIN[mode]?.[0] != null) {
+    roughNeedDays = colabTimelineNeedDays(tlNow + TL_WIN[mode][0] * 3600, tlNow, baseDays);
   }
   const useHist = !!(st?.data && roughNeedDays > baseDays && st.loadedDays > baseDays);
   const tl = useHist ? st.data : baseTl;
