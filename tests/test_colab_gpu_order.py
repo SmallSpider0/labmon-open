@@ -334,8 +334,17 @@ class ColabGpuOrderTest(MediumTest):
 
     def test_late_reconciled_success(self):
         op = self.shrink_after_poll()
-        self.reconcile(op, [dict(name=op["session_name"], origin_op_id=op["op_id"], accel="A100", high_mem=True)])
+        self.reconcile(op, [dict(name=op["session_name"], origin_op_id=op["op_id"], endpoint="ep-late",
+                                 accel="A100", high_mem=True)])
         self.assert_released(op)
+
+    def test_late_reconcile_without_endpoint_requires_manual_check(self):
+        op = self.shrink_after_poll()
+        self.reconcile(op, [dict(name=op["session_name"], origin_op_id=op["op_id"], accel="A100", high_mem=True)])
+        grab = CP.get_provider_state("alice")["grab"]
+        self.assertNotIn(op["session_name"], grab["warm_cards"])
+        task = grab["tasks"][0]
+        self.assertEqual((task["status"], task["last_reason"]), ("needs_reconcile", "identity_conflict"))
 
     def test_reconcile_reparses_inflight_hints(self):
         op = self.shrink_after_poll()

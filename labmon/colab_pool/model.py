@@ -857,7 +857,7 @@ def is_pool_owned_session(session_name: object, grab: Mapping[str, Any] | None, 
         att = task.get("attempt") or {}
         if att.get("session_name") == session_name and att.get("op_id") and not att.get("refused"):
             if (not origin_op_id or att["op_id"] == origin_op_id) and (
-                task.get("status") in ("submitting", "needs_reconcile", "done") or att.get("reconcile_found")
+                task.get("status") == "done" or att.get("reconcile_found")
             ):
                 return True
     return False
@@ -1034,6 +1034,7 @@ def is_quiet_reconciling_task(
         not lease_frozen
         and bool(provider_online)
         and task.get("status") == "needs_reconcile"
+        and task.get("last_reason") not in ("identity_conflict", "anonymous_endpoint")
         and not grab_reconcile_overdue(task, now=now)
     )
 
@@ -1653,7 +1654,16 @@ def manual_stop_conflict(grab, name, endpoint):
     for records in (grab["warm_cards"], grab["adopted_sessions"]):
         if name in records or (endpoint and any(c.get("endpoint") == endpoint for c in records.values())):
             return True
-    pending = [t.get("attempt") or {} for t in grab["tasks"] if t.get("status") in INFLIGHT_GRAB_STATES]
+    pending = []
+    for task in grab["tasks"]:
+        if task.get("status") not in INFLIGHT_GRAB_STATES:
+            continue
+        att = task.get("attempt") or {}
+        # 同名无归属时仅放行池主核对过的完整端点，名称单独不能授权。
+        if (task["status"] == "needs_reconcile" and task.get("last_reason") == "identity_conflict"
+                and att.get("session_name") == name and endpoint and att.get("manual_endpoint") == endpoint):
+            continue
+        pending.append(att)
     pending.extend(x.get("payload") or {} for x in grab.get("pending_outbox", []) if not (x.get("payload") or {}).get("manual_stop"))
     return name in grab["recently_stopped"] or any(
         p.get("session_name") == name or (endpoint and p.get("endpoint") == endpoint) for p in pending)
@@ -1685,7 +1695,9 @@ def manual_sessions(pid, grab, pstat, *, conn=None, targets=None, owner=False):
         if web and (not web_candidate(item) or any(c.get("endpoint") == item["endpoint"] for c in cards.values())):
             continue
         stopping = pending_manual_stop(grab, name, item.get("endpoint"))
-        allowed = ready and not stopping and not item.get("local_busy") and not (web and web_adoption_blocked(item, grab, pstat))
+        allowed = (ready and not stopping and not item.get("local_busy")
+                   and not manual_stop_conflict(grab, name, "")
+                   and not (web and web_adoption_blocked(item, grab, pstat)))
         items.append(dict(name=name, session_name="" if web else name, source="web" if web else "cli",
                           endpoint=item.get("endpoint") or "", adoptable=bool(allowed),
                           accel=item.get("accel") or "CPU", high_mem=bool(item.get("high_mem")),
@@ -1758,7 +1770,10 @@ def _sessions_snapshot_trustworthy(
             named[name] = item
     if len(named) != len(sessions):
         state = grab or {}
-        if inflight or any(t.get("status") in ("submitting", "needs_reconcile") for t in state.get("tasks", ())):
+        # 待核对的申请逐笔处理匿名冲突，不能因此拒收整份心跳。
+        if inflight or any(t.get("status") == "submitting" or (
+                t.get("status") == "needs_reconcile" and not (t.get("attempt") or {}).get("op_id")
+        ) for t in state.get("tasks", ())):
             return reject
         for name, card in state.get("warm_cards", {}).items():
             live = named.get(name)

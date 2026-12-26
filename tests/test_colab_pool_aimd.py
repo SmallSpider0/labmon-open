@@ -284,7 +284,7 @@ class ColabConcurrencyTest(MediumTest):
 
     def test_old_retry_cannot_use_fresh_intent_and_reconcile_blocks_next(self):
         op = self.tick(0)[0]
-        self.ack(op, 1, error_kind="other")
+        self.ack(op, 1, error_kind="preflight")
         second = self.tick(2)[0]
         self.assertNotEqual(op["task_id"], second["task_id"])
         self.ack(second, 3, error_kind="lost")
@@ -353,7 +353,8 @@ class ColabConcurrencyTest(MediumTest):
         self.assertFalse(self.tick(1803))
         CP.handle_provider_ack(self.pid, {
             "op": "sessions", "op_id": rec["reconcile_op_id"], "ok": True,
-            "sessions": [{"name": trial["session_name"], "origin_op_id": trial["op_id"], "accel": trial["accel"], "high_mem": True}],
+            "sessions": [{"name": trial["session_name"], "origin_op_id": trial["op_id"], "endpoint": "ep-probe",
+                          "accel": trial["accel"], "high_mem": True}],
             "boot_id": "boot", "sample_seq": 2, "sample_id": "sample", "observed_at": T0 + 1804,
         }, provider_id="p1", t=T0 + 1804)
         self.assertEqual(self.pool()["effective_cap"], 2)

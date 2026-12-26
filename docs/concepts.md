@@ -237,7 +237,7 @@
 | 225 | 本机 Colab CLI 子进程 | `colab_cli.py`、`colab_relay.build_colab_argv` | [→](concepts/colab.md#c225) |
 | 226 | Colab 纯 Python Google Drive OAuth | `drive_oauth.py`、`colab_drive.py`、`colab_drive_sync.py` | [→](concepts/colab.md#c226) |
 | 227 | 统一 Colab 池模型 | `colab_pool/`、`store.py`、`storage.js:ephEndedMeta` | [→](concepts/colab.md#c227) |
-| 228 | Colab 池自动抢卡状态机 | `colab_pool/model.py`（`normalize_colab_targets`、`COLAB_ACCEL_SPECS`）、`grab.py` | [→](concepts/colab.md#c228) |
+| 228 | Colab 池自动抢卡状态机与开卡核对 | `colab_cli.new_refused`、`colab_host.ProviderLocalState`、`colab_pool/model.py`（`normalize_colab_targets`、`COLAB_ACCEL_SPECS`）、`grab.py`、`sessions.py` | [→](concepts/colab.md#c228) |
 | 229 | Colab 池互信热卡连续复用 | `colab_pool/leases.py` / `attempts.py` | [→](concepts/colab.md#c229) |
 | 230 | Colab 池成员权重、公平选单 | `colab_pool/schedule.py` / `pools.py` | [→](concepts/colab.md#c230) |
 | 231 | Colab 池并发探测 | `colab_cli.classify_error`、`colab_pool/grab.py` | [→](concepts/colab.md#c231) |
@@ -262,6 +262,8 @@
 | 250 | 项目人工介入待办、定级、消警和补推 | `escalate.change` / `rows` / `_deliver` | [→](concepts/core.md#c250) |
 
 ## 现有的兼容代码
+
+- 旧供给端在开卡成功后先记 `origin_op_id`，再查端点。`ProviderLocalState._load` 将仍在途的同一操作的无端点记录还原为 `cli_succeeded`，等完整列表确权。旧申请全部结清且备份过期后可删此分支。
 
 - 旧 `wait.dt` 是相对末时刻的秒偏移。`store._wait_parts` 还原旧点，`page_js/timeline_model.js` 的 `evMaxWaitDt` / `waitHitsIn` 按偏移索引和精确裁剪。旧写端退出、存量数据滚过 30 天且备份恢复窗口关闭后可删这三处偏移分支。
 

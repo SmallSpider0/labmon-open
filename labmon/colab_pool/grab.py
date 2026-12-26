@@ -238,7 +238,7 @@ def _apply_grab_failure(
         reply.grab["next_probe_at"] = att["probe_due"]
     pool_targets = _pool_effective_targets(row, reply.grab)
     jid = reply.task.get("job_id")
-    if isinstance(jid, int) and err_kind not in ("timeout", "lost", "transient"):
+    if isinstance(jid, int) and CC.new_refused(err_kind):
         # 在途期间可能调整过池或移过队列。仅在确认拒绝后替换本次申请快照。
         queued_targets(conn, reply.pid, jid, pool_targets, task=reply.task)
     if err_kind in ("session_cap", "capacity", "ineligible", "limited") and tk:
@@ -306,7 +306,7 @@ def _apply_grab_failure(
         reply.task["updated_at"] = ts
         reply.task["rev"] = int(reply.task.get("rev") or 0) + 1
         reply.out.update(action="skipped_400", skipped_tier=tk, next_tier=next_tier)
-    elif err_kind in ("timeout", "lost", "transient"):
+    elif not CC.new_refused(err_kind):
         reply.task["status"] = "needs_reconcile"
         reply.task["last_reason"] = f"reconcile_{err_kind}"
         att["failure_kind"] = err_kind
@@ -451,6 +451,9 @@ def handle_grab_new_result(
                 else:
                     reply = _GrabReply(pid, owner, op_id, now, grab, task, out, events)
                     err_kind = CC.classify_error(detail, command="new", http_code=http_code, error_kind=err_kind)
+                    if not CC.new_refused(err_kind) and result.get("provider_observed_at"):
+                        # 迟到的开卡前空列表不能证明本次申请落空。
+                        att["prov_base"] = _merge_provider_baseline(att.get("prov_base"), _ack_provider_baseline(pid, grab, result))
                     notify_msg = _apply_grab_failure(conn, reply, err_kind, tk, ts, att, row, rng, detail, http_code=http_code)
 
                 _record_processed_op(grab, op_id, "new", out, ts)
@@ -1226,6 +1229,41 @@ def _reschedule_after_reconcile(
         )
 
 
+def _resolved_create_ids(grab, pending):
+    """只确认看板已有结论的原申请，不能把未收回执、切主缺记录当作结案。"""
+    tasks = {(t.get("attempt") or {}).get("op_id"): t for t in grab["tasks"]}
+    created = {card.get("origin_op_id") for card in grab["warm_cards"].values()}
+    resolved = []
+    for oid in pending:
+        if not isinstance(oid, str) or not oid:
+            continue
+        task = tasks.get(oid)
+        if task and (task["status"] in FG.TERMINAL_STATUSES or task["attempt"].get("refused")):
+            resolved.append(oid)
+        elif oid in created:
+            resolved.append(oid)
+        elif not task and grab["processed_ops"].get(oid, {}).get("resolved"):
+            resolved.append(oid)
+    return resolved
+
+
+def _save_reconciled_sample_in_tx(
+    conn, pid, pstate, grab, now, *, changed, has_sample_identity, provider_id,
+    snapshot_seq, sample_key, sample_seq, boot_id, observed_at,
+):
+    """心跳和列表回执完成对账后，有变更才落盘，否则只更新内存水位。"""
+    if changed:
+        if has_sample_identity:
+            _advance_sample_watermark_in_tx(
+                grab, pid=pid, snapshot_seq=snapshot_seq, sample_key=sample_key, sample_seq=sample_seq,
+                provider_id=provider_id, boot_id=boot_id, observed_at=observed_at, has_sample_identity=True,
+            )
+        _save_grab_in_tx(conn, pid, pstate, grab, now)
+    elif has_sample_identity:
+        _update_mem_watermark(pid, snapshot_seq=snapshot_seq, observed_at=observed_at, sample_seq=sample_seq,
+                              provider_id=provider_id, boot_id=boot_id)
+
+
 def handle_provider_heartbeat(
     pool_id: str,
     body: Mapping[str, Any],
@@ -1261,6 +1299,7 @@ def handle_provider_heartbeat(
     bindings, web_bindings = [], {}
     accepted: list[str] = []
     reconciled_results: list[dict[str, Any]] = []
+    resolved_creates: list[str] = []
     sessions_ok = bool(hb_rec.get("sessions_ok", True))
     sessions_ambiguous = bool(hb_rec.get("sessions_ambiguous", False))
     hb_inflight = frozenset(str(x) for x in (hb_rec.get("inflight_ops") or []) if x)
@@ -1325,32 +1364,17 @@ def handle_provider_heartbeat(
                             events=events,
                         )
                         reconciled_results.append(r_out)
-                        if r_out.get("action") not in ("kept_reconcile", "ignored_stale_reconcile"):
+                        if r_out.get("changed") or r_out.get("action") not in ("kept_reconcile", "ignored_stale_reconcile"):
                             rec_changed = True
+                pending = body.get("pending_create_ids")
+                if isinstance(pending, list) and pending:
+                    resolved_creates = _resolved_create_ids(grab, pending)
                 _reschedule_after_reconcile(grab, row, reconciled_results, now)
-                if sw_hb or sync_changed or rec_changed:
-                    if hb_has_id:
-                        _advance_sample_watermark_in_tx(
-                            grab,
-                            pid=pid,
-                            snapshot_seq=hb_snap_seq,
-                            sample_key=hb_skey,
-                            sample_seq=hb_sseq,
-                            provider_id=str(provider_id),
-                            boot_id=hb_boot,
-                            observed_at=hb_obs,
-                            has_sample_identity=True,
-                        )
-                    _save_grab_in_tx(conn, pid, pstate, grab, now)
-                elif hb_has_id:
-                    _update_mem_watermark(
-                        pid,
-                        snapshot_seq=hb_snap_seq,
-                        observed_at=hb_obs,
-                        sample_seq=hb_sseq,
-                        provider_id=str(provider_id),
-                        boot_id=hb_boot,
-                    )
+                _save_reconciled_sample_in_tx(
+                    conn, pid, pstate, grab, now, changed=sw_hb or sync_changed or rec_changed,
+                    has_sample_identity=hb_has_id, provider_id=str(provider_id), snapshot_seq=hb_snap_seq,
+                    sample_key=hb_skey, sample_seq=hb_sseq, boot_id=hb_boot, observed_at=hb_obs,
+                )
         flush_pool_side_effects(pid, t=now)
         if events:
             log_events(events, now)
@@ -1365,6 +1389,7 @@ def handle_provider_heartbeat(
         "usage_saved": usage_saved,
         "drive_saved": drive_saved,
         "reconciled": reconciled_results,
+        "resolved_create_ids": resolved_creates,
         "reconcile_accepted": bool(hb_rec.get("reconciled")),
         "guard_bindings": bindings, "web_bindings": web_bindings,
         "accepted_guard_event_ids": accepted, "sync_assignments": assignments,
@@ -1847,6 +1872,8 @@ def handle_provider_ack(
         # 上传回执只表示本次传输结束，最终交付由同代 VM 的同步标记确认。
         detail = {"matched": ack_res["matched"], "awaiting_confirmation": bool(ack_res["matched"] and body.get("ok"))}
     elif op == "new":
+        if body.get("ok") and (not body.get("session_name") or not valid_endpoint(body.get("endpoint"))):
+            body = dict(body, ok=False, error_kind="unverified")
         detail = handle_grab_new_result(pid, op_id, body, t=now, rng=rng)
     elif op == "launch_worker":
         detail = {"ignored": True} if ack_res.get("ignored") else _handle_launch_worker_ack(
@@ -1926,29 +1953,14 @@ def handle_provider_ack(
                             ))
                     _reschedule_after_reconcile(grab, row, reconciled, now)
                     detail = {"reconciled": reconciled, "sessions_ok": sessions_ok, "sessions_ambiguous": sessions_amb}
+                    if attempt_oid:
+                        detail["resolved_create_ids"] = _resolved_create_ids(grab, [attempt_oid])
                     _record_processed_op(grab, op_id, "sessions", detail, ts)
-                    if sw_ack or sync_changed or reconciled or op_id:
-                        if ack_has_sid:
-                            _advance_sample_watermark_in_tx(
-                                grab,
-                                pid=pid,
-                                snapshot_seq=None,
-                                sample_key=ack_sample_key,
-                                sample_seq=ack_sseq,
-                                provider_id=str(provider_id),
-                                boot_id=ack_boot,
-                                observed_at=ack_obs_at,
-                                has_sample_identity=True,
-                            )
-                        _save_grab_in_tx(conn, pid, pstate, grab, now)
-                    elif ack_has_sid:
-                        _update_mem_watermark(
-                            pid,
-                            observed_at=ack_obs_at,
-                            sample_seq=ack_sseq,
-                            provider_id=str(provider_id),
-                            boot_id=ack_boot,
-                        )
+                    _save_reconciled_sample_in_tx(
+                        conn, pid, pstate, grab, now, changed=bool(sw_ack or sync_changed or reconciled or op_id),
+                        has_sample_identity=ack_has_sid, provider_id=str(provider_id), snapshot_seq=None,
+                        sample_key=ack_sample_key, sample_seq=ack_sseq, boot_id=ack_boot, observed_at=ack_obs_at,
+                    )
         flush_pool_side_effects(pid, t=now)
         if replayed is not None:
             detail = replayed

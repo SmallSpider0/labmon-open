@@ -29,8 +29,8 @@ from .model import (
     _ACCEL_CANON, _clear_tier_transient_streak, _has_provider_baseline, _is_sample_after_provider_baseline,
     _is_sample_before_provider_baseline, _mapping_or_empty, _mark_session_stopped_in_tx, _mem_watermark, _new_host_id_for_session,
     _norm_provider_baseline, _persisted_provider_watermark, _queue_cancel_in_tx, _queue_cleanup_in_tx,
-    _record_session_cap, _same_sample_stream, _update_mem_watermark, colab_tier_key,
-    session_key, is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
+    _record_processed_op, _record_session_cap, _same_sample_stream, _update_mem_watermark, colab_tier_key,
+    session_key, unnamed_session_count, valid_endpoint, is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
 )
 from .guard import delivery_deadline, supply_blocked, result_release_decision, enter_result_rescue
 from .provider import _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
@@ -801,6 +801,12 @@ def _record_reconcile_tier_failure(
     return True, f"档位 {tk} 连续超时/网络异常（{reason}），已暂避该档位 {cool_s} 秒{tail}"
 
 
+def _clear_create_conflict(task, att):
+    if "manual_endpoint" in att:
+        task["last_reason"] = None
+        del att["manual_endpoint"]
+
+
 def _restore_waiting(conn, pid, task, grab, att, ts) -> bool:
     """确认未开卡后，用当前池配置替换旧申请的档位快照；同档连续超时/瞬态时短冷却该档。"""
     att_target = att if (isinstance(att, Mapping) and att.get("accel")) else task.get("matched_target")
@@ -829,9 +835,39 @@ def _restore_waiting(conn, pid, task, grab, att, ts) -> bool:
     if isinstance(att, dict):
         att["submit_sent"] = False
         att["refused"] = True
+        _clear_create_conflict(task, att)
         att["reconciled_at"] = ts
         att["reconcile_found"] = False
     return tier_cooled
+
+
+def _manual_create_conflict(task, reason, ts, endpoint=None):
+    """保留占槽与预算，只在冲突变化时改写任务，供池主按端点核对。"""
+    att = task["attempt"]
+    why = "同名会话缺少本次开卡凭证" if reason == "identity_conflict" else "匿名端点归属不明"
+    note = f"{why}，需池主人工核对。请核实实例归属，处理后重新核对列表"
+    changed = (task.get("last_reason"), att.get("manual_endpoint"), task.get("last_note")) != (reason, endpoint, note)
+    if changed:
+        att.update(manual_endpoint=endpoint, stage="needs_reconcile")
+        att.setdefault("reconcile_at", ts)
+        task.update(status="needs_reconcile", last_note=note, last_err=None, last_reason=reason,
+                    updated_at=ts, rev=task["rev"] + 1)
+    return dict(action="kept_reconcile", task_id=task["id"], reason=reason, changed=changed)
+
+
+def _keep_pending_reconcile(task: dict[str, Any], reason: str, now: float) -> dict[str, Any]:
+    """未找到会话时，只有开卡在途或列表不可用才更新任务，过期采样不改状态。"""
+    if reason in ("still_inflight", "sessions_query_failed", "ambiguous_orphan_sessions"):
+        if task.get("status") != "needs_reconcile":
+            task.pop("reconcile_warned", None)
+            task.setdefault("attempt", {}).setdefault("reconcile_at", round(now, 3))
+        if reason == "still_inflight":
+            note = "仍在等待本次开卡结果，暂不重复申请"
+        else:
+            why = "暂无法查询运行实例列表" if reason == "sessions_query_failed" else "实例列表不完整，暂无法确认"
+            note = f"暂未确认开卡结果（{why}），暂不重复申请"
+        task.update(status="needs_reconcile", updated_at=round(now), rev=int(task.get("rev") or 0) + 1, last_note=note)
+    return {"action": "kept_reconcile", "task_id": task["id"], "found": False, "reason": reason}
 
 
 def _reconcile_task_with_sessions_in_tx(
@@ -883,10 +919,12 @@ def _reconcile_task_with_sessions_in_tx(
         None,
     ) if (sessions_ok and sname) else None
     if found is not None:
-        if not fresh_ok or not cur_att_op or (found.get("origin_op_id") and found["origin_op_id"] != cur_att_op):
-            return {"action": "kept_reconcile", "reason": fresh_why or "identity_conflict"}
-        if not found.get("origin_op_id") or cur_att_op in inflight_ops:
-            return {"action": "kept_reconcile", "reason": "identity_conflict"}
+        if not fresh_ok or not cur_att_op or cur_att_op in inflight_ops:
+            return {"action": "kept_reconcile", "reason": fresh_why if not fresh_ok else "still_inflight"}
+        ep = found.get("endpoint")
+        if (found.get("origin_op_id") != cur_att_op or not valid_endpoint(ep)
+                or any(c.get("endpoint") == ep for c in grab["warm_cards"].values()) or sname in grab["warm_cards"]):
+            return _manual_create_conflict(task, "identity_conflict", ts, ep if not found.get("origin_op_id") else None)
         acc = _ACCEL_CANON.get(str(found.get("accel") or "CPU").strip().lower(), str(found.get("accel") or "CPU"))
         hm = bool(found.get("high_mem"))
         cur_base = _norm_provider_baseline({"boot_id": boot_id, "sample_seq": sample_seq, "observed_at": observed_at})
@@ -907,37 +945,18 @@ def _reconcile_task_with_sessions_in_tx(
         }
         if _has_provider_baseline(cur_base):
             card_init["created_prov_base"] = cur_base
-        card = grab.setdefault("warm_cards", {}).setdefault(sname, card_init)
+        card = grab["warm_cards"][sname] = card_init
         task.pop("reconcile_op_id", None)
         task.pop("reconcile_warned", None)
         return _converge_allocated_session_in_tx(
             conn, pid, owner, task, grab, card, now, board_jobs=board_jobs, events=events, reconciled=True,
         )
 
-    # 若供给侧仍在执行该笔 new（inflight_ops 含 cur_att_op），绝不可用空列表解除冻结
+    # 开卡仍在途时，即使列表为空也不能解冻。
     if cur_att_op and cur_att_op in inflight_ops:
-        if task.get("status") != "needs_reconcile":
-            task.pop("reconcile_warned", None)
-            att_ref = task.setdefault("attempt", {}) if not isinstance(task.get("attempt"), dict) else task["attempt"]
-            att_ref.setdefault("reconcile_at", round(now, 3))
-        task["status"] = "needs_reconcile"
-        task["updated_at"] = ts
-        task["rev"] = int(task.get("rev") or 0) + 1
-        task["last_note"] = "仍在等待本次开卡结果，暂不重复申请"
-        return {"action": "kept_reconcile", "task_id": task["id"], "found": False, "reason": "still_inflight"}
-
+        return _keep_pending_reconcile(task, "still_inflight", now)
     if not fresh_ok:
-        if fresh_why in ("sessions_query_failed", "ambiguous_orphan_sessions"):
-            if task.get("status") != "needs_reconcile":
-                task.pop("reconcile_warned", None)
-                att_ref = task.setdefault("attempt", {}) if not isinstance(task.get("attempt"), dict) else task["attempt"]
-                att_ref.setdefault("reconcile_at", round(now, 3))
-            task["status"] = "needs_reconcile"
-            task["updated_at"] = ts
-            task["rev"] = int(task.get("rev") or 0) + 1
-            note = "暂无法查询运行实例列表" if fresh_why == "sessions_query_failed" else "实例列表不完整，暂无法确认"
-            task["last_note"] = f"暂未确认开卡结果（{note}），暂不重复申请"
-        return {"action": "kept_reconcile", "task_id": task["id"], "found": False, "reason": fresh_why}
+        return _keep_pending_reconcile(task, fresh_why, now)
 
     # 彻底消除跨机墙钟比较！全量基于供给侧同源逻辑基线 (boot_id, sample_seq, observed_at) 与精准 reconcile_op_id 确权
     prov_base = att.get("prov_base") if isinstance(att.get("prov_base"), Mapping) else None
@@ -961,9 +980,17 @@ def _reconcile_task_with_sessions_in_tx(
         # 已投递但缺失供给侧基线：拒绝普通心跳解冻，等待精准 reconcile_op_id 现采回执或供给侧建立新基线
         return {"action": "kept_reconcile", "task_id": task["id"], "found": False, "reason": "stale_snapshot_before_submit_or_delivery"}
 
+    if unnamed_session_count(sessions, grab["warm_cards"]):
+        return _manual_create_conflict(task, "anonymous_endpoint", ts)
+
     # 完整可信快照确认不存在且非在途：先作废未领取的旧 new 指令，再安全重置回 waiting 并清理旧尝试取消标志
     if cur_att_op:
         _queue_cancel_in_tx(grab, cur_att_op)
+        # 先对账、后收到原回执时也要去重。任务换轮后仍能补发原操作的结论。
+        if cur_att_op not in grab["processed_ops"]:
+            _record_processed_op(grab, cur_att_op, "new", dict(action="reset_waiting", task_id=task["id"]), ts)
+        if processed := grab["processed_ops"].get(cur_att_op):
+            processed["resolved"] = True
     was_warned = bool(task.get("reconcile_warned"))
     prev_reason = str(task.get("last_reason") or "")
     fail_kind = str(att.get("failure_kind") or "").strip().lower()
@@ -1002,6 +1029,7 @@ def _converge_allocated_session_in_tx(
         _clear_tier_transient_streak(grab, colab_tier_key(card))
     if isinstance(attempt, Mapping) and attempt.get("accel"):
         _clear_tier_transient_streak(grab, colab_tier_key(attempt))
+    _clear_create_conflict(task, attempt)
     card["origin_op_id"] = attempt.get("op_id")
     probe = attempt.get("probe_from")
     if probe is not None and probe == grab.get("detected_cap") and not attempt.get("cap_reset"):
