@@ -1,4 +1,11 @@
 {
+  "maintenance_reduced": "当前仅在剩余有效池运行",
+  "maintenance_effect": "重新排队，不修改实验命令。将通知原主人与实验会话。",
+  "maintenance_lan": "未找到可用的内网主看板",
+  "maintenance_args": "代操作须指定项目、目录、单个任务、--as-maintainer 和 --admin-reason，禁止批量或强制重跑",
+  "maintenance_confirm": "确认已核对任务和输出，代为重跑？[y/N] ",
+  "maintenance_noninteractive": "非交互代操作须指定 --confirm-maintenance",
+  "maintenance_status": "操作 {operation}，结果 {result}，个人推送 {notification}",
   "joint_label": "联合",
   "joint_pending_start": "启动未决，确认旧进程退出后可用 retry --force",
   "joint_counts": "共 {total}，待跑 {pending} / 在跑 {running} / 完成 {done} / 失败 {failed} / 待核验 {verify}",

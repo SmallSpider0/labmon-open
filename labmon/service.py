@@ -125,7 +125,7 @@ def _render(msgs: list[str], lang: str) -> _Rendered:
 
 def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *, cat: str,
            sent: _Receipt | None = None, only: tuple[str, ...] | None = None,
-           escalation: dict | None = None,
+           escalation: dict | None = None, maintenance: dict | None = None,
            handled: _Receipt | None = None, severity: str = P.DEFAULT_SEVERITY, now: float | None = None) -> _Delivery | None:
     """系统通知：只收给用户看的文字（掉线与恢复、租期、预备续租、借用、共享盘、平台操作结果；只给实验会话的项目告警与 wake 不进来，#142）。
     to=None 时广播给管理员，to=[] 不发送（现有的提醒都是）：macOS 上弹窗，推给已配置个人推送的管理员（#167、#405，同一目标同文只推一次）；
@@ -140,6 +140,9 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
     这台看板服务是备用（服务租约，#163）时不发：主那台照样发，两台都发就重了；force 是租约自己的那条（“这台成了备用”）。
     正文经 push.body：空的、纯空白的不弹也不推，记一行类别与调用位置；太长的截短（#702）。推成功、失败各记一行（类别、账号、正文开头）。"""
     cat = P.require_cat(cat)
+    receipt = escalation if escalation is not None else maintenance
+    if maintenance is not None and (not to or len(to) != 1 or not maintenance.get("owner_uid")):
+        raise ValueError("运维通知需要唯一原主人")
     P.severity(severity)
     if not msgs or os.environ.get("LABMON_NO_NOTIFY"):
         return None
@@ -175,6 +178,7 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
         if _popup(valid, popup_lang):
             _receipt(sent, [""])
             _receipt(handled, [""])
+    private = maintenance is not None
     rendered: dict[str, _Rendered] = {}
     targets = []
     for n in recipients.values():
@@ -187,12 +191,12 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
         try:
             c = user_push(n)
         except ConfigError as e:
-            if escalation is not None:
-                escalation.update(delivery_result="failed", suppressed_reason="bad_config")
+            if receipt is not None:
+                receipt.update(delivery_result="failed", suppressed_reason="bad_config")
             log(f"推送没发给 {n}：{e}")
             for title, content in batch:
                 _audit_notify(n, cat, result="failed", code="bad_config", reason=str(e), title=title, text=content,
-                              severity=level)
+                              severity=level, private=private)
             continue
         if not c and to is None:
             continue
@@ -209,21 +213,26 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
         else:
             targets.append((n, c, lang, batch, level))
             continue
-        if escalation is not None:
-            escalation.update(delivery_result="suppressed", suppressed_reason=code)
+        if receipt is not None:
+            receipt.update(delivery_result="suppressed", suppressed_reason=code)
         for title, content in batch:
             _audit_notify(n, cat, result="suppressed", channel=c["push"] if c else None, code=code, reason=reason,
-                          title=title, text=content, severity=level)
+                          title=title, text=content, severity=level, private=private)
     if not targets:
         if to is not None:
             _receipt(handled, list(recipients))
         return None
-    if escalation is not None:
+    if receipt is not None:
+        if maintenance is not None:
+            if users.current_uid(targets[0][0]) != maintenance["owner_uid"] or not lease.primary():
+                receipt.update(delivery_result="skipped")
+                return None
+            receipt.update(delivery_result="failed")
         # 单个项目主人需要实际投递回执，避免在全局队列中等待时已被处理。
         delivered: list[str] = []
-        _deliver(targets, cat, delivered.extend)
+        _deliver(targets, cat, delivered.extend, private=private)
         if delivered:
-            escalation.update(delivery_result="sent", suppressed_reason="")
+            receipt.update(delivery_result="sent", suppressed_reason="")
         return None
     return _enqueue(targets, cat, sent)
 
@@ -320,10 +329,13 @@ def _notify_root() -> Path:
 def _audit_notify(to_user: str, category: str, *, result: str, channel: str | None = None,
                   code: str | None = None, reason: str | None = None, error: str | None = None,
                   title: str | None = None, text: str = "", project: str | None = None,
-                  severity: str = P.DEFAULT_SEVERITY, count: int = 1) -> None:
+                  severity: str = P.DEFAULT_SEVERITY, count: int = 1, private: bool = False) -> None:
     """安全写入轻量推送审计记录（#812）：DB 异常仅记服务日志，绝不阻断推送投递。"""
     from . import records as RC
     try:
+        if private:
+            # 通知审计按账号名过滤，运维原因只留在按账号代次授权的项目事件里。
+            title, text = None, "运维代操作通知"
         RC.log_notify(to_user, category, result=result, channel=channel, code=code,
                       reason=reason, error=error, title=title, text=text, project=project,
                       severity=severity, count=count)
@@ -343,7 +355,8 @@ def _summary(batch: _Rendered, lang: str) -> tuple[str, str]:
 
 
 def _send_one(conf: P.PushConfig, title: str, content: str, lang: str, *,
-              names: list[str], cat: str, cli: bool = False, severity: str = P.DEFAULT_SEVERITY, count: int = 1) -> str | None:
+              names: list[str], cat: str, cli: bool = False, severity: str = P.DEFAULT_SEVERITY, count: int = 1,
+              private: bool = False) -> str | None:
     """发送一次并记录各收件人的回执。"""
     error = detail = None
     try:
@@ -354,11 +367,11 @@ def _send_one(conf: P.PushConfig, title: str, content: str, lang: str, *,
     for name in names:
         _audit_notify(name, cat, result="failed" if error else "sent", channel=conf["push"],
                       code="send_failed" if error else "ok", error=error, title=title, text=content,
-                      severity=severity, count=count)
+                      severity=severity, count=count, private=private)
     return detail
 
 
-def _deliver(targets: list[_Target], cat: str, sent: _Receipt | None) -> None:
+def _deliver(targets: list[_Target], cat: str, sent: _Receipt | None, *, private: bool = False) -> None:
     """按端点与完整渲染内容去重，避免截断相同但明细不同的批次合并。"""
     P.require_cat(cat)
     groups: dict[tuple[tuple[str, str, str], _Rendered, str, str], tuple[list[str], P.PushConfig, str]] = {}
@@ -368,7 +381,9 @@ def _deliver(targets: list[_Target], cat: str, sent: _Receipt | None) -> None:
     for (_, batch, _, level), (names, conf, lang) in groups.items():
         title, content = _summary(batch, lang)
         what = f"{P.KINDS[conf['push']]}，{cat}，{'/'.join(names)}"
-        error = _send_one(conf, title, content, lang, names=names, cat=cat, severity=level, count=len(batch))
+        error = _send_one(conf, title, content, lang, names=names, cat=cat, severity=level, count=len(batch), private=private)
+        if private:
+            content = "运维代操作通知"
         if error:
             log(f"推送失败（{what}）：{error}；消息：{content[:80]}")
         else:

@@ -18,6 +18,8 @@ Skip snapshot hashing and step-by-step confirmations.
 
 ## Non-negotiable rules
 
+实验会话只用项目权限。遇到 403 先核对项目和算力授权，禁止自动切换管理员令牌或使用 `--as-maintainer`。收到运维代操作提醒时按[告警处理](alerts.md#changes-made-on-the-dashboard)核对，避免重复提交。
+
 - Queue all formal training, evaluation and batches via `labmon queue` and watch with `labmon wait`, including personal, non-SSH and Colab compute. Only seconds-long checks may run directly. Never bypass errors silently. If a tool defect forces a workaround, report it in the same turn [here](#reporting-labmon-issues-and-suggestions).
 - Respect `$LABMON_CPUS` for threads and workers. Reserve `cpus=0` for near-idle watchers.
 - Stop jobs only via `labmon queue kill`, never SSH. Manage lists, `.env` and frozen shared claims (`--force`) via [queue commands](lists.md#commands). Never edit `.txt`/`.env` or delete `.failed` manually.

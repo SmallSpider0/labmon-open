@@ -1057,6 +1057,12 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "清除失败/冻结标记使任务重新进入排队",
         _check_job_retry,
     ),
+    "maintenance_retry": FeatureSpec(
+        "运维代操作",
+        "内网管理员代为重跑公共资源上的单条失败任务",
+        lambda c, rt: _check_job_retry(c, rt) if c.source == "hosts" and c.tenancy == "public" and c.link == "ssh"
+        else (False, _cap_notice("unsup_maintenance_retry")),
+    ),
     "job_log": FeatureSpec(
         "在线查看任务日志（queue log）",
         "远程读取指定任务的完整或尾部日志",

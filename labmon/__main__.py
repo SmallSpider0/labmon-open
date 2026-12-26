@@ -1638,7 +1638,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_kill.add_argument("--root", help="清单所在目录（同主机/池多条目录跑同名任务时消歧）")
     p_kill.add_argument("--json", action="store_true", help="输出原始 JSON")
 
-    p_retry = sub.add_parser("retry", help=i18n.cli("queue_retry"))
+    p_retry = sub.add_parser("retry", allow_abbrev=False, help=i18n.cli("queue_retry"))
     p_retry.add_argument("host", help="目标主机 id 或共有池入口（如 29、pool、pool:gpu）")
     p_retry.add_argument("jobs", help="清单文件名（相对 root，如 jobs.txt）")
     p_retry.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
@@ -1648,6 +1648,9 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_retry.add_argument("--force", action="store_true",
                          help="确认旧进程已退出后收回重排。普通共享清单限失联满 10 分钟或已归还的行，联合清单只限启动未决的行")
     p_retry.add_argument("--root", help="清单所在目录（同主机多条同名清单时必写）")
+    p_retry.add_argument("--as-maintainer", action="store_true", help="运维代操作，仅限内网管理员")
+    p_retry.add_argument("--admin-reason", help="向原主人公开的原因，4–200 字")
+    p_retry.add_argument("--confirm-maintenance", action="store_true", help="非交互时确认已核对任务和输出")
     p_retry.add_argument("--json", action="store_true", help="输出原始 JSON")
 
     p_log = sub.add_parser("log", help=i18n.cli("queue_log"))
@@ -1678,10 +1681,86 @@ def _queue_output(a: argparse.Namespace, r: dict | int, field: str = "out") -> i
     return 0
 
 
+def _maintenance_request(a: argparse.Namespace, ap: argparse.ArgumentParser, *, status: bool = False) -> int:
+    from .maintenance import ID, validate_reason
+    from .users import Denied
+    from .worker.osutil import valid_state_id
+    if status:
+        if not re.fullmatch(ID, a.operation_id):
+            ap.error("操作编号无效")
+        oid = a.operation_id
+    else:
+        if (not a.as_maintainer or not a.project or not a.root or not (a.admin_reason or "").strip()
+                or a.all_failed or a.force or len(a.job_names or []) != 1):
+            ap.error(i18n.cli("maintenance_args"))
+        try:
+            a.admin_reason = validate_reason(a.admin_reason)
+        except Denied as exc:
+            ap.error(str(exc))
+        if not sys.stdin.isatty() and not a.confirm_maintenance:
+            ap.error(i18n.cli("maintenance_noninteractive"))
+        oid = uuid.uuid4().hex
+    submitted = False
+    try:
+        url = client.maintenance_primary()
+        if status:
+            r = client.call("GET", "/api/maintenance/operations/" + oid, admin=True, patience=0, only=url)
+        else:
+            body = dict(action="retry", project=a.project, root=a.root, host=a.host, jobs=a.jobs, job=a.job_names[0])
+            p = client.call("POST", "/api/maintenance/preview", body, admin=True, patience=0, only=url)
+            if (p.get("ok") is not True or not isinstance(p.get("preview_id"), str) or not re.fullmatch(ID, p["preview_id"])
+                    or not p.get("actor") or not p.get("effect") or not p.get("owner") or p.get("status") != "failed" or p.get("eligible") is not True
+                    or p.get("queue") != a.jobs or any(p.get(k) != body[k] for k in ("project", "host", "job", "action", "root"))):
+                raise client.Failed(409, "预览不完整或目标已变化")
+            if sys.stdin.isatty():
+                print(f"{p['project']} · {p['owner']} · {a.host} · {a.root}/{a.jobs} · {p['job']}\n"
+                      f"{a.admin_reason}\n{p['effect']} {p.get('joint_hint', '')} {' '.join(p.get('active_pools', []))}",
+                      file=sys.stderr)
+                print(i18n.cli("maintenance_confirm"), end="", file=sys.stderr, flush=True)
+                if sys.stdin.readline().strip().lower() not in ("y", "yes", "是"):
+                    return 1
+            submitted = True
+            r = client.call("POST", "/api/maintenance/retry", dict(preview_id=p["preview_id"], operation_id=oid,
+                            confirmed=True, reason=a.admin_reason), admin=True, only=url, patience=0)
+            if (r.get("ok") is not True or r.get("maybe") is not False or r.get("result") != "succeeded"
+                    or r.get("error") or any(r.get(k) != p[k] for k in ("actor", "owner", "host", "action"))
+                    or r.get("retried") != [a.job_names[0]] or r.get("project") != a.project
+                    or r.get("queue") != a.jobs or r.get("job") != a.job_names[0] or not valid_state_id(r.get("state_id"))
+                    or type(r.get("retry_seq")) is not int or r["retry_seq"] <= 0):
+                raise client.Failed(502, RETRY_UNCERTAIN)
+        if r.get("operation_id") != oid or r.get("result") not in ("succeeded", "unknown", "in_progress", "rejected"):
+            raise client.Failed(502, RETRY_UNCERTAIN)
+    except (client.Failed, client.Unreachable, ConfigError) as exc:
+        print(str(exc), file=sys.stderr)
+        if submitted:
+            print(f"labmon maintenance status {oid}", file=sys.stderr)
+            if a.json:
+                data = exc.data if isinstance(exc, client.Failed) and exc.data.get("operation_id") == oid else {}
+                print(json.dumps(data or dict(operation_id=oid, error=str(exc)), ensure_ascii=False))
+        return 2 if isinstance(exc, client.Unreachable) else 3
+    print(json.dumps(r, ensure_ascii=False) if a.json else i18n.cli("maintenance_status", operation=oid,
+          result=r["result"], notification=r.get("notification", "pending")))
+    if not a.json:
+        for key in ("audit_warning", "state_warning", "error"):
+            if r.get(key):
+                print(r[key], file=sys.stderr)
+    return 0
+
+
+def cmd_maintenance(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="labmon maintenance")
+    ap.add_argument("action", choices=["status"])
+    ap.add_argument("operation_id")
+    ap.add_argument("--json", action="store_true")
+    return _maintenance_request(ap.parse_args(argv), ap, status=True)
+
+
 def cmd_queue(argv: list[str]) -> int:
     """受控队列操作命令行（#304、#336、#340、#409）：labmon queue ls|add|rm|move|par|new|kill|retry，经看板 /api/queue/* 原子校验与读写/受控终止/重跑。"""
     ap = _queue_parser()
     a = ap.parse_args(argv)
+    if a.sub == "retry" and (a.as_maintainer or a.admin_reason is not None or a.confirm_maintenance):
+        return _maintenance_request(a, ap)
     pid = _queue_project(a.project, a.config)
     if not pid:
         return 3
@@ -2157,6 +2236,8 @@ def _dispatch(argv: list[str]) -> int:
         return cmd_tell(argv[1:])
     if argv[:1] == ["colab"]:
         return cmd_colab(argv[1:])
+    if argv[:1] == ["maintenance"]:
+        return cmd_maintenance(argv[1:])
     if argv[:1] == ["queue"]:
         return cmd_queue(argv[1:])
     if argv[:1] and argv[0] in READS:

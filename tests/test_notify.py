@@ -435,6 +435,26 @@ class EncryptedNotifyTest(NotifyBase, LargeTest):
 
 
 class NotifyDeliveryTest(NotifyBase, MediumTest):
+    def test_maintenance_uid_and_private_audit(self):
+        from labmon import i18n, records, users
+        self.write('push = "ntfy"\n[ntfy]\ntopic = "isolated"\n', user="u1")
+        receipt = {"owner_uid": "original"}
+        msg = i18n.notice("maintenance_succeeded", actor="operator", project="demo", job="task", reason="synthetic reason")
+        with mock.patch.object(users, "_read", return_value={"users": {"u1": {"uid": "original", "lang": "en"}}}), \
+                mock.patch.object(records, "log_notify") as audit:
+            S.notify([msg], cat="project_alert", to=["u1"], maintenance=receipt)
+            self.assertEqual(receipt["delivery_result"], "sent")
+            self.assertIn("synthetic reason", json.loads(self.reqs[0][0].data)["message"])
+            self.assertNotIn("synthetic reason", str(audit.call_args))
+            self.assertNotIn("synthetic reason", str(self.logs))
+            receipt["owner_uid"] = "replaced"
+            S.notify([msg], cat="project_alert", to=["u1"], maintenance=receipt)
+            self.assertEqual(receipt["delivery_result"], "skipped")
+            with self.assertRaises(ValueError):
+                S.notify([msg], cat="project_alert", maintenance=receipt)
+        self.assertEqual(len(self.reqs), 1)
+        self.assertFalse(self.popups)
+
     def test_ntfy(self):
         self.write('push = "ntfy"\n[ntfy]\ntopic = "labmon-abc"\ntoken = "tk_test"\n')
         self.send(["共享盘快满"])

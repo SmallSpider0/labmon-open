@@ -159,10 +159,10 @@ labmon/overview_js/     工作台脚本。core 管路由和导航，app 处理�
 labmon/overview_js/help.js  问号微提示和使用说明抽屉，按需加载 docs/intro.html 的图文
 labmon/types/           接口与页面的类型声明
 labmon/common.js        两页共用的时间线、提示、请求与后台采集逻辑
-labmon/serve.py         看板服务：项目、工作台、组内服务器的采集线程、独立采集巡检与 HTTP（路由全表见文件头部注释）；内网与公网两个入口，路由表 ROUTES 定每条要的权限（docs/api.md）；
-                        只认 JSON 类型与同源的 POST、校验 Host（防跨站，docs/workbench.md「防跨站请求」）
-labmon/users.py         看板的账号、会话与令牌：口令哈希、登录限速、作用域、普通用户看到的快照与记录（docs/api.md）
-labmon/deploy.py        看板服务收部署（快进只放 main 的 checkout、按改动等平台操作做完再重启）、在跑哪个提交；部署脚本与它共用的判断（is_doc、日志 Traceback）
+labmon/serve.py         看板服务：采集线程、独立巡检与 HTTP；内/公网入口与 ROUTES 权限见 docs/api.md，POST 校验同源与 Host（防跨站见 docs/workbench.md）
+labmon/maintenance.py   内网管理员代重跑的预览、意图防重、结果与原主人通知（docs/api.md）
+labmon/users.py         看板账号、会话与令牌：口令哈希、登录限速、作用域、普通用户快照与记录投影（docs/api.md）
+labmon/deploy.py        看板收部署（快进 main checkout、等平台操作完重启）、运行提交及共用判断（is_doc、Traceback）
 labmon/service.py       service install 托管 serve（launchd/systemd）、日志、弹窗与手机推送
 labmon/push.py          Bark/ntfy 配置、地址白名单与推送，纯标准库，TX 看门狗复用
 labmon/escalate.py      人工介入待办与免打扰补推

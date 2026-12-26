@@ -128,6 +128,34 @@ def joint_dir(home):
     return os.path.join(home, "hosts", JOINT_KEY)
 
 
+def read_reg(path):
+    with open(path, encoding="utf-8") as fh:
+        reg = json.load(fh)
+    if not isinstance(reg, dict):
+        raise TypeError("登记文件不是 JSON 对象")
+    return reg
+
+
+def lease_snapshot(home):
+    path = os.path.join(home, LEASE_FILE)
+    lease = read_reg(path)
+    os.utime(path + ".lock", None)
+    now = int(os.stat(path + ".lock").st_mtime)
+    if not (isinstance(lease["holder"], str) and all(_fin(v) for v in (lease["renew"], lease["ttl"]))
+            and 0 <= now - lease["renew"] < lease["ttl"]):
+        raise ValueError("主租约无效")
+    return lease["holder"], now
+
+
+def joint_snapshot(home):
+    """认领和重跑均按共享盘锁文件时钟核租约。"""
+    auth = read_reg(os.path.join(joint_dir(home), "authority"))
+    holder, now = lease_snapshot(home)
+    if not (_fin(auth["until"]) and auth["revision"]):
+        raise ValueError("联合授权无效")
+    return auth, holder, now
+
+
 def joint_pools(pools):
     """只接收已展开的池名。空集和单池只允许作为撤权后的计算结果。"""
     if not isinstance(pools, list) or any(not isinstance(p, str) or not POOL_ID_RE.fullmatch(p)

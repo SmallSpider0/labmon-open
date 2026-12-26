@@ -274,7 +274,7 @@ def _once(srv: _Server, method: str, path: str, body: dict[str, Any] | None, hea
     req = urllib.request.Request(srv["url"] + path, data=data, method=method, headers=hd)
     try:
         # 跳转后的建连失败不能证明原写请求未送达。登录流程显式传入自己的 opener。
-        handlers = (_NoRedirect(),) if data is not None else ()
+        handlers = (_NoRedirect(),) if data is not None or path.startswith(("/api/maintenance/", "/api/me?primary=")) else ()
         with (op or opener(srv["ctx"], *handlers)).open(req, timeout=timeout) as r:
             raw, code, rh = r.read(), r.status, r.headers
     except urllib.error.HTTPError as e:
@@ -290,7 +290,7 @@ def _once(srv: _Server, method: str, path: str, body: dict[str, Any] | None, hea
     except (http.client.HTTPException, OSError) as e:  # 发出去之后等回话时断了、超时了
         raise _Down(True, repr(e)) from e
     try:
-        hook = unique_reply_fields if code == 409 or path == "/api/queue/retry" else None
+        hook = unique_reply_fields if code == 409 or path == "/api/queue/retry" or path.startswith(("/api/maintenance/", "/api/me?primary=")) else None
         js = json.loads(raw, object_pairs_hook=hook) if raw else None
     except (ValueError, RecursionError):
         js = None
@@ -654,6 +654,27 @@ def _is_public_url(url: str) -> bool:
     except ValueError:
         return "." in host and not host.endswith(_LOCAL_SUFFIXES)
     return not (ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or any(ip in net for net in _PRIVATE_NETS))
+
+
+def maintenance_primary() -> str:
+    """只探测内网候选。主备与实际权限均由该入口确认，后续请求固定到同一地址。"""
+    for srv in servers():
+        url = srv["url"]
+        parts = urlsplit(url)
+        if (not parts.hostname or parts.username or parts.query or parts.fragment
+                or _is_public_url(parts._replace(scheme="https").geturl())):
+            continue
+        try:
+            me = call("GET", "/api/me?primary=1", admin=True, only=url, patience=0, timeout=4)
+        except Unreachable:
+            continue
+        except Failed as exc:
+            if exc.code == 409 and exc.data.get("standby") is True:
+                continue
+            raise
+        if me.get("entry") == "lan" and me.get("maintenance_retry") is True:
+            return url
+    raise Failed(403, i18n.cli("maintenance_lan"))
 
 
 def _clean_push_url(raw: object, *, require_public: bool = False) -> str | None:

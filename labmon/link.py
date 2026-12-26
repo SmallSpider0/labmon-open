@@ -106,6 +106,9 @@ else:
         sys.exit(0)
     pkg.__path__=[path]
     import worker.ops
+if req.get('spec',{}).get('maintenance') and getattr(pkg.ops,'MAINTENANCE_VERSION',None)!=1:
+    print(json.dumps({'ok':False,'code':409,'error':'请先升级远端队列模块'}))
+    sys.exit(2)
 res=pkg.ops.run_op(req['op'],req.get('spec') or {},allow_shared=req.get('allow_shared',True))
 print(json.dumps(res,ensure_ascii=False))
 sys.exit(0 if res.get('ok') else 2)
@@ -280,6 +283,14 @@ def _retry_receipt(spec: dict, data: object, rc: object, ok: object, error: obje
                 or data.keys() - {"ok", "code", "error"}):
             raise unknown
         raise LinkError(code, data["error"], maybe=code >= 500)
+    if m := spec.get("maintenance"):
+        if m["phase"] == "preview":
+            if rc == 0 and isinstance(data.get("failure_version"), str) and len(data["failure_version"]) == 64:
+                return data
+            raise unknown
+        if (data.get("operation_id") != m["operation_id"] or not isinstance(data.get("previous_mtimes"), dict)
+                or data["previous_mtimes"].keys() != set(spec["names"])):
+            raise unknown
     if rc != 0 or error not in (None, "") or not valid_retry_success(spec, data):
         raise unknown
     return data
@@ -437,6 +448,8 @@ class SSHLink(Link):
                 # 仅在远端明确尚未执行业务时补传，禁止重放结果不明的写入。
                 if retry or type(rc) is not int or rc != 0 or parsed is None or "need_bundle" not in parsed:
                     break
+                if spec.get("maintenance"):
+                    raise LinkError(409, "请先升级远端队列模块")
             if name == "queue_retry":
                 return _retry_receipt(spec, parsed, rc, rc == 0)
             if parsed is not None:

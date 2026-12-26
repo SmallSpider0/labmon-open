@@ -127,6 +127,96 @@ class JointCommitTest(JointBase, LargeTest):
         _, put = OV._to_worker([], util.now(), {}, snap or ST.snapshot())
         return {h["id"]: put(h)["sched.json"] for h in CF.active_hosts()}
 
+    def maintenance_setup(self):
+        self.token = make_token("u0")
+        self.configure(suffix="/projects")
+        reg = self.register("A,B")
+        (self.root / "general.txt").write_text("task | true # vram=1\n")
+        state = Path(WO.joint_dirs(str(self.root), "general.txt", [])[0])
+        self.mark = state / "task.failed"
+        self.mark.touch()
+        self.target = dict(project="demo", action="retry", host="domain", root=str(self.root), jobs="general.txt", job="task")
+        self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=self.local_op))
+        return reg["joint"]["id"]
+
+    def test_maintenance_active_and_reduced(self):
+        rid = self.maintenance_setup()
+        for n, expected in enumerate((["A", "B"], ["A"])):
+            if n:
+                self.mark.touch()
+                CF.save_pool("B", hosts=["nodeB"], members=[])
+            before = JT.index_file().read_bytes(), self.auth()
+            item = JT._index()[str(self.home)]["lists"][rid]
+            self.assertEqual(len(item["fences"]), len(expected))
+            self.assertTrue(all("u1" in f and "u0" not in f for f in item["fences"]))
+            preview = self.request("maintenance/preview", self.target)
+            self.assertEqual(preview["joint_state"], "reduced" if n else "active")
+            self.assertEqual(preview["active_pools"], expected)
+            self.assertEqual(preview["joint_hint"], "当前仅在剩余有效池运行" if n else "")
+            body = dict(preview_id=preview["preview_id"], operation_id=f"operation-{n}", reason="故障已排除", confirmed=True)
+            result = self.request("maintenance/retry", body)
+            self.assertEqual((result["actor"], result["owner"]), ("u0", "u1"))
+            self.assertFalse(self.mark.exists())
+            self.assertEqual((JT.index_file().read_bytes(), self.auth()), before)
+            self.assertEqual(PJ.owner("demo"), "u1")
+
+    def test_maintenance_invalid_grant(self):
+        rid = self.maintenance_setup()
+        initial = JT._index()
+        for change in (dict(pending=True), dict(until=0), dict(grants={}), dict(holder="other")):
+            JT._save({str(self.home): dict(initial[str(self.home)], **change)})
+            self.request("maintenance/preview", self.target, 409)
+        JT._save(initial)
+        d = JT._index()
+        d[str(self.home)]["lists"][rid]["next_owner"] = ["u1", U.current_uid("u1")]
+        JT._save(d)
+        self.request("maintenance/preview", self.target, 409)
+        JT._save(initial)
+        with U._edit() as data:
+            data["users"]["u1"]["uid"] = "different"
+        self.request("maintenance/preview", self.target, 409)
+        self.assertTrue(self.mark.exists())
+
+    def test_maintenance_remote_authority_and_paths(self):
+        self.maintenance_setup()
+        preview = self.request("maintenance/preview", self.target)
+        body = dict(preview_id=preview["preview_id"], operation_id="operation-1", reason="故障已排除", confirmed=True)
+        auth = self.auth()
+        ST.save_json(self.directory / "authority", dict(auth, generation=auth["generation"] + 1))
+        self.request("maintenance/retry", body, 409)
+        ST.save_json(self.directory / "authority", auth)
+        (self.mark.parent / "current").write_text("task 0 - - nodeA a1 t0 A 1 pending\n")
+        self.request("maintenance/preview", self.target, 409)
+        (self.mark.parent / "current").unlink()
+        (self.mark.parent / WP.JOINT_STATE).write_text("different")
+        self.request("maintenance/preview", self.target, 409)
+        self.assertTrue(self.mark.exists())
+
+    def test_maintenance_no_admin_substitution_or_alias(self):
+        self.maintenance_setup()
+        saved = CF.hosts_file().read_text()
+        CF.hosts_file().write_text(saved.replace("{user}", "u0"))
+        self.request("maintenance/preview", self.target, 403)
+        CF.hosts_file().write_text(saved)
+        snap = ST.snapshot().copy()
+        reg = dict(project="demo", root=str(self.root), jobs="general.txt", shared="A")
+        snap["regs"] = [dict(host="pool:A", home=str(self.home), queues=[reg])]
+        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        self.request("maintenance/preview", self.target, 409)
+        self.assertTrue(self.mark.exists())
+
+    def test_maintenance_concurrent_retries(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from labmon import maintenance as ma
+        self.maintenance_setup()
+        admins = [U.check({"Authorization": "Bearer " + make_token(n)}, "admin") for n in ("u0", "u3")]
+        bodies = [dict(preview_id=ma.preview(w, self.target)["preview_id"], operation_id=f"operation-{i}",
+                       reason="故障已排除", confirmed=True) for i, w in enumerate(admins)]
+        with ThreadPoolExecutor(2) as pool:
+            results = [pool.submit(ma.execute, w, b, lambda pid: None) for w, b in zip(admins, bodies)]
+        self.assertEqual(sorted(f.result()[0] for f in results), [200, 409])
+        self.assertFalse(self.mark.exists())
+
     def test_register_lost_receipt(self):
         exchange = JT._exchange
         def lose(home, req):

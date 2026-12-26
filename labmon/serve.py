@@ -147,6 +147,7 @@ from . import pool as PO
 from . import projects as PJ
 from . import joint as JT
 from . import queuectl as QCTL
+from . import maintenance as MA
 from . import renew as R
 from . import users as U
 from . import wait_hint, waits as WT
@@ -325,7 +326,7 @@ def _vis_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int] | None = None)
     sd = state_dir()
     hf = hosts_file()
     ss = file_sig(sd / "snapshot.json") if snap_sig is None else snap_sig
-    lkey = (str(sd), str(hf), who.name, who.role, who.view_scope)
+    lkey = (str(sd), str(hf), who.name, who.role, who.view_scope, who.lang, who.scopes, U.current_uid(who.name))
     ver = (
         ss,
         *_perm_sig(hf, who=who),
@@ -1189,6 +1190,7 @@ class Overview(_Collector):
                     trouble("工作台", None)
                     return "采集时已切换到备用看板"
             start_migrate()                     # 可删（#511 迁移，2027-01-15 后可删）：持租约后后台一次迁完旧 JSONL（#641）
+            MA.recover()
             deleted = self.deleted
             snap = O.collect(self.proj_info(), write_html=False)
             if snap is None:                    # 这一轮读出租约在别人手里：已转为备用，什么都不做
@@ -1524,6 +1526,9 @@ def proj_events(proj: Project, days: int | float = 30, *, who: U.Ident | None = 
         occ = O.occupancy(vis_hosts, ov.get("projects", []), since, skip=proj.id, cpu=True, now=now)
     ev_by_host, glob_evs = project_timeline_events(proj.id, ev_hosts, since, carry_since=carry_since)
     ev: dict[str, Any] = {"events": ev_by_host, "occ": occ, "colors": ov.get("colors") or {}}
+    if who is None:
+        # 离线导出没有可复核的查看者身份。
+        glob_evs = [row for row in glob_evs if row.get("kind") != "project_maintenance"]
     if glob_evs:
         ev["global_events"] = glob_evs
     if who is not None:
@@ -1965,6 +1970,8 @@ class Handler(BaseHTTPRequestHandler):
         if code != 200 or self.command in ("POST", "PUT", "PATCH", "DELETE"):
             obj = i18n.localize_response(code, obj, self._lang)
         pool_path = self.path.partition("?")[0]
+        if pool_path.startswith("/api/maintenance/"):
+            cache = "private, no-store"
         if pool_path.startswith("/api/colab/pools") and not pool_path.endswith("/provider/token"):
             obj = U.observation(obj)
         elif code >= 400 or (self.command == "GET" and not pool_path.startswith(("/api/agent/", "/api/colab/provider/"))) or pool_path.startswith(("/api/worker/", "/api/queue/")):
@@ -2087,7 +2094,7 @@ class Handler(BaseHTTPRequestHandler):
         # 备用的项目与主机权限可能落后于主看板，先让客户端切换入口。
         me_primary = (m == "GET" and path == "/api/me" and query.get("primary") == ["1"])
         needs_primary = (m in ("POST", "PUT", "PATCH", "DELETE") or (m == "GET" and CLI_READS.fullmatch(path)) or me_primary
-                         or r.handler == "_get_collect_status")
+                         or r.handler == "_get_collect_status" or r.own == "maintenance")
         if needs_primary and self._standby(path):
             return False
         minimum = self.board.min_client_commit
@@ -2356,7 +2363,33 @@ class Handler(BaseHTTPRequestHandler):
             raise U.Denied(e.code, e.msg) from e
         return True
 
+    def _own_maintenance(self, r: Route, path: str, who: U.Ident) -> bool:
+        if urlsplit(self.path).query:
+            raise U.Denied(400, "运维代操作不接受查询参数")
+        def check(host: str | None = None) -> None:
+            U.recheck(who, "admin", admin=True)
+        self._guard(check)
+        return True
+
+    def _get_maintenance_status(self, who: U.Ident, path: str) -> None:
+        self._json(200, MA.status(who, path.rsplit("/", 1)[1]))
+
+    def _api_maintenance_preview(self, act: str, body: dict, who: U.Ident) -> None:
+        self._json(200, MA.preview(who, body))
+
+    def _api_maintenance_retry(self, act: str, body: dict, who: U.Ident) -> None:
+        def wake(pid: str) -> None:
+            if p := self.board.projects.get(pid):
+                p.wake.set()
+            self.board.overview.wake.set()
+        self._json(*MA.execute(who, body, wake))
+
     def _own_queue(self, r: Route, path: str, who: U.Ident) -> bool:
+        query = urlsplit(getattr(self, "path", None) or path).query
+        path = path.partition("?")[0]
+        fields = parse_qs(query, keep_blank_values=True).keys()
+        if MA.RESERVED.intersection(fields) or (r.method == "POST" and MA.RESERVED.intersection(self._body() or {})):
+            raise U.Denied(400, "普通队列接口不接受运维代操作字段")
         # 指定项目只读排障不会赋予成员资格，也不改变任何写入检查。
         def _need_target_host(hid: str, *, allow_orphan_running: bool = False, allow_orphan_reg: bool = False,
                               root: str | None = None, jobs: str | None = None) -> None:
@@ -2389,7 +2422,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 U.need_host(who, hid)
         if r.method == "GET":
-            qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            qs = {k: v[0] for k, v in parse_qs(query).items()}
             pid = (qs.get("project") or "").strip()
             if not pid:
                 raise U.Denied(400, "缺少 project 参数")
@@ -2670,7 +2703,10 @@ class Handler(BaseHTTPRequestHandler):
             return None
         path = urlsplit(self.path).path
         enc = (self.headers.get("Content-Encoding") or "").strip().lower()
-        hook = LK.unique_reply_fields if path == "/api/agent/ack" else None
+        if path.startswith("/api/maintenance/") and n > MA.MAX_BYTES:
+            self._json(413, {"error": "运维代操作请求体不能超过 8 KiB"})
+            return None
+        hook = LK.unique_reply_fields if path == "/api/agent/ack" or path.startswith(("/api/maintenance/", "/api/queue/")) else None
         if path in ("/api/agent/sync", "/api/agent/ack") and enc == "gzip":
             limit = AG.SYNC_MAX_BYTES if path == "/api/agent/sync" else AG.ACK_MAX_BYTES
             if n > limit:
@@ -6100,6 +6136,7 @@ PROVIDER = "__colab_provider__"  # Colab 池供给侧本机守护专用鉴权（
 # worker、override、init、wait、reg 见对应 _own_*；self 只动自己的账号；fleet_srv 本人持有服务器的曲线（#211）；
 # fleet_manage 切换本人服务器接入（#224）；ext_host 外部主机（#114）。
 OWN_HANDLERS: dict[str, str] = {
+    "maintenance": "_own_maintenance",
     "path": "_own_path",
     "new": "_own_path",
     "body": "_own_body",
@@ -6201,6 +6238,9 @@ ROUTES = [
     _R("POST", r"/api/agent/ack", AGENT, handler="_api_agent_ack"),    # 出站 HTTPS Agent 指令回执（#402，绑定单台 host_id）
     _R("GET", r"/api/agent/poll", AGENT, handler="_get_agent_poll"),   # 出站 HTTPS Agent 长轮询（#402）
     _R("GET", r"/api/agent/bundle", AGENT, handler="_get_agent_bundle"),  # 出站 HTTPS Agent worker 代码包拉取（#402）
+    _R("POST", r"/api/maintenance/preview", "admin", admin=True, lan=True, own="maintenance", handler="_api_maintenance_preview"),
+    _R("POST", r"/api/maintenance/retry", "admin", admin=True, lan=True, own="maintenance", handler="_api_maintenance_retry"),
+    _R("GET", r"/api/maintenance/operations/" + MA.ID, "admin", admin=True, lan=True, own="maintenance", handler="_get_maintenance_status"),
     _R("GET", r"/api/queue/ls", "read", own="queue", handler="_get_queue_ls"),            # 受控队列查询（#304、#402）：普通用户仅看本人项目与可用主机/池
     _R("GET", r"/api/queue/log", "read", own="queue", handler="_get_queue_log"),          # 受限任务日志读取（#304、#402）
     # 受控队列增删挪行、调并行度、新建登记、终止与重跑失败任务（#304、#336、#340、#409）：严格权限隔离、路径围栏与 flock 原子写
