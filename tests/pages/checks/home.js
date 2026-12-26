@@ -272,13 +272,13 @@ module.exports = function register(ctx) {
     has(tips(run(A, "shareBar(D.sched.projects[0])")), "本人内应得 33%", "项目层 shareBar 应按本人名下多项目内部分配（1 ÷ 3）");
     has(tips(run(A, "personBar([D.sched.projects[0]])")), "竞争期活跃的 2 人各应得 50%", "人层 personBar 应按竞争期活跃两人算 50%");
     ok(run(A, "D.sched.projects.length") === 3, "快照里的调度数据不能被裁剪");
-    const pool = page(A, "#/pool"); clean(pool, "管理员算力池页");
+    const pool = run(A, "schedCard()"); clean(pool, "管理员全量调度表");
     has(pool, ">bob</b>", "sched.projects.person 已是展示名，绝不二次按登录账号映射");
     has(pool, 'aria-expanded="false" aria-label="展开 1 个项目">1 项<span', "管理员调度卡默认折叠各人名下子项目");
     ok(!pool.includes('data-sch="wu" data-p="proj-x"'), "未展开成员行前不应平铺子项目权重控制");
     run(A, 'schedGrpToggle("kb")');
-    const poolExp = el(A, "view").innerHTML; clean(poolExp, "展开 bob 子项目后");
-    has(poolExp, 'data-sch="wu" data-p="proj-x"', "展开成员行后算力池页调度卡仍能改他人项目的权重");
+    const poolExp = run(A, "schedCard()"); clean(poolExp, "展开 bob 子项目后");
+    has(poolExp, 'data-sch="wu" data-p="proj-x"', "展开成员行后全量调度卡仍能改他人项目的权重");
     run(A, 'SCH_EXP.clear()');
     ok(!run(accCtx(OV, ADMIN_ME), "projectsSchedCard()").includes("全部项目 →</a>"), "没藏项目时不写入口");
     // #832：真实 /api/me 字段为 fleet_person（无 person）：管理员总览含排在前面的历史无主项目（归属另一默认管理员人员）时，

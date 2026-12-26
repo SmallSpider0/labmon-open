@@ -1664,7 +1664,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
                 e["pool_id"], e["pool_label"], e["pool_exclusive"] = hp["id"], hp["label"], bool(hp["exclusive"])
                 CP.attach_caps(e, pool_map=pm)
         hosts, _ = strip_paused_stuck(hosts, sw=sw)
-        pool_data = PO.tick(hosts, regs, t, lan_ok=lan["ok"], pool_map=pm, context=stats_ctx)
+        pool_data = PO.tick(hosts, regs, t, lan_ok=lan["ok"], pool_map=pm, context=stats_ctx, projects=projects)
     except ConfigError as ex:
         hosts, _ = strip_paused_stuck(hosts, sw=sw)
         msg = f"共有算力池配置错误：{ex}"

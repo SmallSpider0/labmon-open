@@ -797,7 +797,7 @@ module.exports = function register(ctx) {
     const aTip = tips(aHtml);
     ok(aTip.includes("累计用量：36.2 卡·时（共 5 次任务，CPU 核·时待新任务累计）") && aTip.includes("尚未采到实测 CPU 核·时") && aTip.includes("A100 36.2 卡·时"), "已归档项目缺实测 CPU 时应诚实注明并展示卡型拆分");
     run(C, 'SCH_EXP.add("5a1c0e7d9b2f"); SCH_EXP.add("9c4d2a7e1f08")');
-    const pHtml = page(C, "#/pool"); clean(pHtml, "算力池调度表含普通成员累计用量");
+    const pHtml = run(C, "schedCard()"); clean(pHtml, "全量调度表含普通成员累计用量");
     has(pHtml, "累计用量");
     has(pHtml, "142.5 卡·时 / 680 核·时", "老快照兜底 D.projects[].totals 应生效");
     has(pHtml, "68.4 卡·时 / 312.5 核·时");
@@ -842,7 +842,7 @@ module.exports = function register(ctx) {
     };
     // 1. 有写权限管理员（edit=true，7 列），保持默认折叠态（不展开 SCH_EXP）
     const C = ovCtx(ov, RR);
-    const h7 = page(C, "#/pool"); clean(h7, "折叠态调度表（7 列）");
+    const h7 = run(C, "schedCard()"); clean(h7, "折叠态调度表（7 列）");
     const pps7 = checkCols(h7, 7, "有编辑列");
     // 顶部标题栏不再铺放全员「按人轮流/按份额轮流」罗列；无优先/暂停时仅留「调度 ?」
     ok(!h7.includes("按人轮流（") && !h7.includes("按份额轮流（"), "调度卡顶部不应铺放冗长的全员项目罗列");
@@ -859,7 +859,7 @@ module.exports = function register(ctx) {
     const ownerTogFold = togText(rowOwner);
     ok(ownerTogFold === "3 项 ▾", "折叠态按钮文案应为紧凑定宽格式，实得：" + ownerTogFold);
     run(C, 'schedGrpToggle("5a1c0e7d9b2f")');
-    const h7Open = el(C, "view").innerHTML;
+    const h7Open = run(C, "schedCard()");
     const pps7Open = checkCols(h7Open, 7, "展开态有编辑列");
     const rowOwnerOpen = pps7Open.find(r => r.includes("OWNER"));
     ok(rowOwnerOpen.includes('class="sch-pp open"') && rowOwnerOpen.includes('aria-expanded="true"'), "展开后人头行应带 open 类与 aria-expanded=true");
@@ -876,8 +876,7 @@ module.exports = function register(ctx) {
     ok(!rowNone.includes("proj-tot") && rowNone.includes('<span class="mut">—</span>'), "全部无 totals 的成员人头行应展示 —");
     // 2. 无写权限/离线视图（edit=false，6 列）
     const F = mkCtx(ovSrc, ov, {hash: "#/pool", filename: "overview.js", protocol: "file:"});
-    run(F, "render(true)");
-    const h6 = el(F, "view").innerHTML; clean(h6, "折叠态调度表（6 列只读）");
+    const h6 = run(F, "schedCard()"); clean(h6, "折叠态调度表（6 列只读）");
     checkCols(h6, 6, "无编辑列");
     // 3. sumProjectTotals / projTotalsHtml / projTotalsTip 边界单测与移动端 CSS 守卫
     ok(run(C, "sumProjectTotals([null, undefined, 42, []])") === null, "全无效项应返回 null");
@@ -950,7 +949,7 @@ module.exports = function register(ctx) {
     });
     const C = ovCtx(ov, RR);
     run(C, 'SCH_EXP.add("9c4d2a7e1f08")');
-    const poolHtml = page(C, "#/pool"); clean(poolHtml, "管理员调度表他人项目链接");
+    const poolHtml = run(C, "schedCard()"); clean(poolHtml, "管理员调度表他人项目链接");
     has(poolHtml, 'class="sch-proj-nm ell" href="#/p/proj-member"', "管理员调度表他人可见项目应渲染可点击链接");
     // 打开他人项目页（#1750 PR-2）：iframe 正常载入，顶栏显示 proj_meta 标题 + 配色点 + 只读排障徽章 + 面包屑含算力池 + 隐藏立即采集 + 保留管理员「管理」抽屉（用于更改归属）
     page(C, "#/p/proj-member");

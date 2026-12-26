@@ -2160,12 +2160,14 @@ def _norm_weight_val(w: object, what: str = "权重") -> int | float | None:
     允许 (0, 1000] 的有限正数；等于 1 返回 None（默认均分，省略落盘），其余整数去小数点、小数保留 3 位。"""
     if w is None:
         return None
-    if not (isinstance(w, (int, float)) and not isinstance(w, bool) and math.isfinite(w) and 0 < w <= 1000):
+    if not (isinstance(w, (int, float)) and not isinstance(w, bool) and 0 < w <= 1000 and math.isfinite(w)):
         raise ConfigError(f"{what}要写 0 到 1000 之间的正数")
-    fw = float(w)
-    if abs(fw - 1.0) < 1e-9:
+    fw = round(float(w), 3)
+    if fw == 0:
+        raise ConfigError(f"{what}保留三位小数后须大于 0")
+    if fw == 1:
         return None
-    return int(round(fw)) if abs(fw - round(fw)) < 1e-9 else round(fw, 3)
+    return int(fw) if fw.is_integer() else fw
 
 
 def check_member_weights(raw: object, where: str) -> dict[str, int | float]:
@@ -2443,6 +2445,7 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     new_text = "".join(new_lines)
     parsed = _check_pools_toml(new_text)
     saved = pools(parsed)[pid]
+    old_pool = None
     if not create:
         try:
             old_pm = pools(raw)
@@ -2466,16 +2469,46 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     mw_saved = saved.get("member_weights") or {}
     mw_txt = f"，权重：{'、'.join(f'{k}×{v:g}' for k, v in sorted(mw_saved.items()))}" if mw_saved else ""
     why = f"{by} {action}了共有算力池「{saved['label']}」（{saved['host_id']}，{mode_txt}，主机：{'、'.join(norm_hosts)}，成员：{mem_txt}{mw_txt}）"
-    _write_checked(p, new_text, why, {"host": None, "hosts": None}, check=_check_pools_toml)
+    cleared = sorted((old_pool["member_weights"].keys() - weight_users(pool_cfg, users_map=accounts))
+                     & weight_users(old_pool, users_map=accounts)) if old_pool else []
+    cleanup = f"；已同步清理移出成员的独立权重：{'、'.join(cleared)}" if cleared else ""
+    _write_checked(p, new_text, why + cleanup, {"host": None, "hosts": None}, check=_check_pools_toml)
     removed_hosts = [h for h in (existing.get(pid) or {}).get("hosts", []) if h not in norm_hosts] if not create else []
     extra = f"；移出的主机 {'、'.join(removed_hosts)} 不再认领本池的行（在跑的照常跑完）" if removed_hosts else ""
-    return {"pool": saved, "changed": True, "msg": f"已{action}算力池「{saved['label']}」（{saved['host_id']}）{extra}"}
+    return {"pool": saved, "changed": True, "msg": f"已{action}算力池「{saved['label']}」（{saved['host_id']}）{extra}{cleanup}"}
 
 
 PoolWeightUpdate = tuple[str, dict[str, int | float]]
 
 
-def _write_host(p: Path, lines: list[str], hid: str, why: str, pool_update: PoolWeightUpdate | None) -> Path:
+@_hosts_edit
+def set_pool_member_weight(pid: str, user: str, weight: object, *, by: str = "看板") -> dict:
+    """锁内只改本池一个成员，保留其余配置，返回当前有效权重。"""
+    from .users import _read
+    cfg = pools().get(pid)
+    if not cfg:
+        raise ConfigError("找不到算力池")
+    accounts = _read()["users"]
+    user = user.strip().lower()
+    if user not in weight_users(cfg, users_map=accounts):
+        raise ConfigError("该账号无权使用本池")
+    value = _norm_weight_val(weight)
+    weights = dict(cfg["member_weights"])
+    if value is None:
+        weights.pop(user, None)
+    else:
+        weights[user] = value
+    changed = weights != cfg["member_weights"]
+    action = "恢复默认权重 1" if value is None else f"权重调整为 {value:g}"
+    msg = f"算力池「{cfg['label']}」成员 {user} " + (action if changed else "权重没有变动")
+    if changed:
+        p = hosts_file()
+        _write_host(p, p.read_text(encoding="utf-8").splitlines(keepends=True), None, f"{by} {msg}", (pid, weights))
+    return {"id": pid, "user": user, "weight": value or 1, "changed": changed, "msg": msg,
+            "member_weights": effective_weights(cfg, weights, users_map=accounts)}
+
+
+def _write_host(p: Path, lines: list[str], hid: str | None, why: str, pool_update: PoolWeightUpdate | None) -> Path:
     """在同一份候选文本中合并主机和锚定池修改，全部校验通过后只写一次。"""
     if pool_update is not None:
         pid, weights = pool_update
@@ -2485,7 +2518,8 @@ def _write_host(p: Path, lines: list[str], hid: str, why: str, pool_update: Pool
         start, end, _ = blocks[0]
         body = _strip_pool_subtable(lines[start + 1:end], pid, "member_weights")
         lines[start + 1:end] = _set_keys(body, {"member_weights": weights or None}, p)
-        why += f"，同步更新共有算力池 {pid} 成员权重"
+        if hid is not None:
+            why += f"，同步更新共有算力池 {pid} 成员权重"
     check = _check_pools_toml if pool_update is not None else _check_hosts_toml
     return _write_checked(p, "".join(lines), why, {"host": hid, "hosts": None}, check=check)
 

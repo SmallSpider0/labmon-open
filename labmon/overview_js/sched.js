@@ -105,11 +105,17 @@ const schedBtns = p => { const bs = [schedFlag(p, "focus"), schedFlag(p, "paused
 // 共有型算力池：独立页（poolPage，#/pool）与管理员新建/编辑抽屉（poolDrawer，#/pool/new、#/pool/edit/<id>）；总览页水位条并入「主机概况」（home.js 的 homePoolStrip）。
 // 池管理严格仅限内网管理员（canPoolManage），公网灰显提示不开放；非池成员普通用户 D.pool 为 null 且隐藏入口。
 const canPoolManage = (p = null) => LIVE && !!ME?.admin && ME.entry === "lan" && !!ME.scopes?.includes("admin") && (!p || !isReadonlyPool(p));
+// 退池后仍有任务的行权重为 0，缺权重才按默认值展示。
+const poolStatWeight = r => r?.weight === 0 ? 0 : (Number(r?.weight) > 0 ? Number(r.weight) : 1);
+const canPoolMemberWeight = p => !!(p && !p.sharedHost && canPoolManage(p) && !LANOFF() && D.server?.role !== "standby");
 const poolLanTip = () => t("admin.pool_lan_tip");
 const demoteLanTip = () => t("admin.sched_dem_lan_tip");
 const POOL_ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
 const POOL_RESERVED = new Set(["new", "edit", "options", "save", "remove"]);
 let PM = null, PMSG = null, PM_TMR = 0;
+let PMW_EDIT = null;
+const PMW_BUSY = new Set();
+const poolMemWKey = (pid, user) => `${pid}:${String(user || "").toLowerCase()}`;
 let DEM_ST = {busy: false, id: null, where: null, msg: null, err: null};
 
 // 源自组内服务器的常驻主机「撤回常驻」状态判定与交互唯一实现（#901：poolDrawer、srvDrawer、hostDrawer 与 offAsk 共用）
@@ -1855,7 +1861,7 @@ function poolAdminViewData(p) {
       gpus,
       running,
       queued,
-      weight: Number(r.weight) > 0 ? Number(r.weight) : 1,
+      weight: poolStatWeight(r),
       deserved: Math.max(0, Number(r.deserved || 0)),
       active: typeof r.active === "boolean" ? r.active : gpus > 0,
       admin: !!r.admin,
@@ -2447,8 +2453,7 @@ function poolPage() {
   const candInline = poolCandBar(admin, {inline: true});
   let s = msg + poolMultiSwitcher(ps, cur.id, false, now);
   s += poolCard(cur, hostsById, adminView, now, {candHtml: candInline});
-  if (!adminView) s += schedCard(cur);
-  return s + (adminView ? schedCard() : "");
+  return s + schedCard(cur);
 }
 
 function poolLeave() {
@@ -2585,16 +2590,19 @@ function poolAdvSummary(f) {
   const urp = (f.user_root_prefix || "").trim();
   return t("admin.pool_adv_sum", {ar: arTxt, urp: urp || t("admin.pool_urp_by_drive")});
 }
-// 成员权重行尾胶囊（份额占比 + [−] ×w [+] 步进/直输），poolDrawer 与公共固定独立机 extHostDrawer 共用唯一实现（#1260）
-function memberWeightCapHtml(r, {totW = 0, gpus = 0, editW = null, can = true, busy = false, dataAttr = "data-pl", winAttr = "data-plwin"} = {}) {
+// 成员权重行尾胶囊（份额占比 + [−] ×w [+] 步进/直输），poolDrawer、公共固定独立机 extHostDrawer 与算力池单池表共用唯一实现（#1260/#1814）
+function memberWeightCapHtml(r, {totW = 0, gpus = 0, editW = null, can = true, busy = false, dataAttr = "data-pl", winAttr = "data-plwin", compact = false, showShare = !compact, pid = ""} = {}) {
   const w = r.weight > 0 ? r.weight : 1, dis = !can || busy ? " disabled" : "";
   const pctTxt = totW > 0 ? `${Math.round(100 * w / totW)}%` : "0%";
   const est = gpus > 0 && totW > 0 ? esc(t("admin.pool_w_est", {n: (gpus * w / totW).toFixed(1)})) : "";
-  const ed = editW?.user === r.user, dnTo = wStep(w, -1), upTo = wStep(w, 1);
+  const pidAttr = pid ? ` data-pid="${esc(pid)}"` : "";
+  const ed = pid ? (editW?.pid === pid && editW?.user === r.user) : (editW?.user === r.user);
+  const dnTo = wStep(w, -1), upTo = wStep(w, 1);
   const mid = ed
-    ? `<input type="text" inputmode="decimal" class="num win" ${winAttr}="${esc(r.user)}" value="${esc(editW.val)}" aria-label="${esc(t("admin.pool_w_input_aria", {name: r.name}))}" autocomplete="off">`
-    : `<button type="button" class="num wval" ${dataAttr}="pwe" data-v="${esc(r.user)}" aria-label="${esc(t("admin.pool_w_edit_aria", {name: r.name}))}"${dis} ${tip(t("member.sh_weight_edit_tip"))}>×${wtxt(w)}</button>`;
-  const cap = `<span class="flag wcap pw-cap"><button type="button" class="btn wb" ${dataAttr}="pwd" data-v="${esc(r.user)}" aria-label="${esc(t("admin.pool_w_aria_down"))}"${!can || busy || dnTo == null ? " disabled" : ""} ${tip(dnTo == null ? t("admin.pool_w_min") : t("member.sh_weight_to", {what: t("member.sh_weight_down"), to: wtxt(dnTo)}))}>−</button>${mid}<button type="button" class="btn wb" ${dataAttr}="pwu" data-v="${esc(r.user)}" aria-label="${esc(t("admin.pool_w_aria_up"))}"${!can || busy || upTo == null ? " disabled" : ""} ${tip(upTo == null ? t("member.sh_weight_max") : t("member.sh_weight_to", {what: t("member.sh_weight_up"), to: wtxt(upTo)}))}>+</button></span>`;
+    ? `<input type="text" inputmode="decimal" class="num win" ${winAttr}="${esc(r.user)}"${pidAttr} value="${esc(editW.val)}" aria-label="${esc(t("admin.pool_w_input_aria", {name: r.name}))}" autocomplete="off"${busy ? " disabled" : ""}>`
+    : `<button type="button" class="num wval" ${dataAttr}="pwe" data-v="${esc(r.user)}"${pidAttr} aria-label="${esc(t("admin.pool_w_edit_aria", {name: r.name}))}"${dis} ${tip(t("member.sh_weight_edit_tip"))}>×${wtxt(w)}</button>`;
+  const cap = `<span class="flag wcap pw-cap${compact ? " wcap-c" : ""}"><button type="button" class="btn wb" ${dataAttr}="pwd" data-v="${esc(r.user)}"${pidAttr} aria-label="${esc(t("admin.pool_w_aria_down"))}"${!can || busy || dnTo == null ? " disabled" : ""} ${tip(dnTo == null ? t("admin.pool_w_min") : t("member.sh_weight_to", {what: t("member.sh_weight_down"), to: wtxt(dnTo)}))}>−</button>${mid}<button type="button" class="btn wb" ${dataAttr}="pwu" data-v="${esc(r.user)}"${pidAttr} aria-label="${esc(t("admin.pool_w_aria_up"))}"${!can || busy || upTo == null ? " disabled" : ""} ${tip(upTo == null ? t("member.sh_weight_max") : t("member.sh_weight_to", {what: t("member.sh_weight_up"), to: wtxt(upTo)}))}>+</button></span>`;
+  if (!showShare) return cap;
   return `<span class="pw-inline"><span class="pw-share num" data-pw-share="${esc(r.user)}">${pctTxt}${est}</span>${cap}</span>`;
 }
 // 成员勾选行与管理员权重行（poolDrawer 与共享主机抽屉共用）：u / r 来自 memberModel 的 rows / wRows
@@ -2981,6 +2989,7 @@ async function poolAct(act, d) {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
       if (PM === st && st.visit === visit) {
+        if (PMW_EDIT?.pid === payload.id) PMW_EDIT = null;
         if (typeof extSyncPoolWeights === "function") extSyncPoolWeights(payload.id, mw);
         if (typeof standaloneMetaInvalidate === "function") standaloneMetaInvalidate();
         poolLeave();
@@ -3036,13 +3045,131 @@ function schedNowText(cards, queued, waiting = 0, running = 0) {
   ].filter(Boolean).join(" · ");
 }
 
+function poolApplyMemberWeight(pool, userLow, effW, memberWeights) {
+  if (!pool) return;
+  if (memberWeights && typeof memberWeights === "object") {
+    pool.member_weights = {...memberWeights};
+  } else {
+    const mw = {...(pool.member_weights || {})};
+    if (Math.abs(effW - 1) < 1e-9) delete mw[userLow];
+    else mw[userLow] = effW;
+    pool.member_weights = mw;
+  }
+  if (Array.isArray(pool.user_stats)) {
+    const poolGpus = Number(pool.gpus || 0);
+    let totW = 0, actW = 0;
+    const compByKey = new Map();
+    for (const r of pool.user_stats) {
+      if (!r || typeof r !== "object") continue;
+      if (String(r.user || "").toLowerCase() === userLow) r.weight = effW;
+      const rw = poolStatWeight(r);
+      totW += rw;
+      if (r.active) actW += rw;
+      if (r.deserved_pct != null) {
+        const ck = r.pk != null ? `pk:${r.pk}` : `u:${String(r.user || "").toLowerCase()}`;
+        compByKey.set(ck, Math.max(compByKey.get(ck) || 0, rw));
+      }
+    }
+    pool.total_w = +(totW.toFixed(3));
+    pool.active_w = +(actW.toFixed(3));
+    const cTotW = [...compByKey.values()].reduce((a, v) => a + v, 0);
+    for (const r of pool.user_stats) {
+      if (!r || typeof r !== "object") continue;
+      const rw = poolStatWeight(r);
+      r.deserved = poolGpus > 0 && totW > 0 ? +(poolGpus * rw / totW).toFixed(1) : 0;
+      if (r.deserved_pct != null && cTotW > 0) r.deserved_pct = +(100 * rw / cTotW).toFixed(2);
+    }
+  }
+  if (Array.isArray(pool.shares)) {
+    const mw = pool.member_weights || {};
+    let sTot = 0;
+    for (const s of pool.shares) {
+      const su = String(s.user || "").toLowerCase();
+      s.weight = Number(mw[su]) > 0 ? Number(mw[su]) : 1;
+      sTot += s.weight;
+    }
+    for (const s of pool.shares) s.pct = sTot > 0 ? +(100 * s.weight / sTot).toFixed(1) : 0;
+  }
+}
+async function poolMemWSet(pid, user, w) {
+  const low = String(user || "").toLowerCase();
+  const key = poolMemWKey(pid, low);
+  const pool = (D.pool?.pools || []).find(x => x && x.id === pid);
+  if (!low || !pool || !canPoolMemberWeight(pool) || PMW_BUSY.has(key)) return;
+  const norm = +(Number(w).toFixed(3));
+  if (!Number.isFinite(norm) || norm <= 0 || norm > 1000) return;
+  const curRow = (pool.user_stats || []).find(r => String(r.user || "").toLowerCase() === low);
+  if (!poolStatWeight(curRow)) return;
+  const curW = Number(curRow?.weight) > 0 ? Number(curRow.weight) : (Number(pool.member_weights?.[low]) > 0 ? Number(pool.member_weights[low]) : 1);
+  if (Math.abs(norm - curW) < 1e-9) return;
+  PMW_BUSY.add(key);
+  render(false);
+  try {
+    const r = await postJSON("api/pools/weight", {id: pid, user: low, weight: norm});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    const effW = Number(j.weight) > 0 ? +(Number(j.weight).toFixed(3)) : norm;
+    const nextPool = (D.pool?.pools || []).find(x => x && x.id === pid);
+    if (nextPool) poolApplyMemberWeight(nextPool, low, effW, j.member_weights);
+    if (typeof extSyncPoolWeights === "function") extSyncPoolWeights(pid, (nextPool || pool).member_weights || {});
+    smsg(j.msg || t("admin.pool_w_saved_msg", {pool: (nextPool || pool).label || pid, user: low, w: wtxt(effW)}));
+    if (j.changed && typeof collectNow === "function") collectNow(false);
+  } catch (e) {
+    smsg(t("member.sh_weight_save_err", {err: e.message || e}));
+  } finally {
+    PMW_BUSY.delete(key);
+    render(false);
+  }
+}
+function poolMemWCancel() {
+  if (!PMW_EDIT) return;
+  PMW_EDIT = null;
+  render(false);
+}
+function poolMemWCommit(pid, user, raw) {
+  const low = String(user || "").toLowerCase();
+  if (!PMW_EDIT || PMW_EDIT.pid !== pid || PMW_EDIT.user !== low) return;
+  PMW_EDIT = null;
+  const s = String(raw ?? "").trim().replace(/^[×xX]\s*/, "");
+  if (!s) return render(false);
+  const v = Number(s);
+  const norm = +(v.toFixed(3));
+  if (!Number.isFinite(v) || v <= 0 || v > 1000 || norm <= 0) {
+    smsg(t("admin.pool_err_weight_range"));
+    return render(false);
+  }
+  return poolMemWSet(pid, low, norm);
+}
+function poolMemWAct(act, d) {
+  const pid = d?.pid || "", low = String(d?.v || "").toLowerCase();
+  if (!pid || !low || PMW_BUSY.has(poolMemWKey(pid, low))) return;
+  const pool = (D.pool?.pools || []).find(x => x && x.id === pid);
+  if (!pool || !canPoolMemberWeight(pool)) return;
+  const row = (pool.user_stats || []).find(r => String(r.user || "").toLowerCase() === low);
+  if (!poolStatWeight(row)) return;
+  const curW = Number(row?.weight) > 0 ? Number(row.weight) : (Number(pool.member_weights?.[low]) > 0 ? Number(pool.member_weights[low]) : 1);
+  if (act === "pwe") {
+    PMW_EDIT = {pid, user: low, val: wtxt(curW)};
+    render(false);
+    const cssEsc = s => (typeof CSS !== "undefined" && CSS.escape ? CSS.escape(s) : s);
+    const inp = document.querySelector?.(`input[data-pid="${cssEsc(pid)}"][data-pmwin="${cssEsc(low)}"]`);
+    if (inp) { inp.focus?.(); inp.select?.(); }
+    return;
+  }
+  if (act === "pwd" || act === "pwu") {
+    PMW_EDIT = null;
+    const to = wStep(curW, act === "pwd" ? -1 : 1);
+    if (to != null) return poolMemWSet(pid, low, to);
+  }
+}
+
 function schedPersonRow({whoName, pw, use, rk, fairRankTot, hlH, gk = "", open = false, flagBadges = "", togBtn = "",
-                         bar, nowTxt, waitTipAttr, waitSeconds, grpTotHtml, edit = false}) {
+                         bar, nowTxt, waitTipAttr, waitSeconds, grpTotHtml, edit = false, pwCellHtml = ""}) {
   const bg = poolMemColor(whoName);
   const avIn = avatarInner(whoName);
   const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(bg)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(whoName))}</span>`;
   const rkBadge = fairRankBadge(rk, fairRankTot, use, pw, hlH, {cls: "sch-rk"});
-  const pwCell = `<span class="badge ${Math.abs(pw - 1) > 1e-6 ? "b-ok" : "b-mute"} num" ${tip(t("member.sh_pw_member_tip", {w: wtxt(pw)}))}>${esc(t("member.sh_pw_member_lbl", {w: wtxt(pw)}))}</span>`;
+  const pwCell = pwCellHtml || `<span class="badge ${Math.abs(pw - 1) > 1e-6 ? "b-ok" : "b-mute"} num" ${tip(t("member.sh_pw_member_tip", {w: wtxt(pw)}))}>${esc(t("member.sh_pw_member_lbl", {w: wtxt(pw)}))}</span>`;
   const cuseSub = use == null ? "" : `<div class="sch-cuse-sub sm mut num" ${tip(t("member.sh_cuse_sub_tip", {u: g1(use), hl: wtxt(hlH)}))}>${esc(t("member.sh_my_cuse_txt", {u: g1(use), hl: wtxt(hlH)}))}</div>`;
   return `<tr class="sch-pp${open ? " open" : ""}"${gk ? ` data-sch-grp="${esc(gk)}"` : ""}>
     <td><div class="sch-pp-who">${av}${rkBadge}<b class="sch-pp-nm ell" ${tip(whoName)}>${esc(whoName)}</b>${flagBadges}${togBtn}</div></td>
@@ -3055,28 +3182,70 @@ function schedPersonRow({whoName, pw, use, rk, fairRankTot, hlH, gk = "", open =
 }
 
 function memberSchedCard(pool) {
-  const host = pool.sharedHost, admin = host && poolViewAdmin(), scope = t(host ? "member.sh_scope_host" : "member.sh_scope_pool");
+  const host = pool.sharedHost, admin = poolViewAdmin(), scope = t(host ? "member.sh_scope_host" : "member.sh_scope_pool");
   const rows = (pool.user_stats || []).filter(r => r.name && (admin || r.self || r.other));
   if (!rows.length && (!host || !pool.user_stats)) return "";
+  const canEditMemW = !host && admin && canPoolMemberWeight(pool);
+  const schedById = admin ? new Map((D.sched?.projects || []).map(p => [p.id, p])) : null;
+  const hasProj = admin && rows.some(r => Object.keys(r.projects || {}).length > 0);
+  const edit = admin && rows.some(r => Object.keys(r.projects || {}).some(pid => schedById.has(pid) && canWrite(pid)));
+  const isGrpOpen = (gk, projects) => !!gk && (SCH_EXP.has(gk) || projects.some(([pid]) =>
+    (POP && ["sf", "su", "sp", "sr", "sw"].includes(POP.k) && POP.id === pid) || WED?.pid === pid));
+  const sortProjects = projects => projects.sort(([aId, a], [bId, b]) => {
+    const aRun = Number(a?.running) || 0, bRun = Number(b?.running) || 0;
+    const aQ = Number(a?.queued) || 0, bQ = Number(b?.queued) || 0;
+    return (bRun + bQ > 0 ? 1 : 0) - (aRun + aQ > 0 ? 1 : 0) || bRun - aRun || bQ - aQ || aId.localeCompare(bId);
+  });
+  const colW = esc(t("member.sh_col_weight")), colBar = esc(t("member.sh_col_used_deserved")),
+    colNow = esc(t("member.sh_col_now")), colWait = esc(t("member.sh_col_avg_wait")), colTot = esc(t("member.sh_col_tot_scope", {scope}));
+  // 本池子行严禁混入全站 D.sched 的 pw/puse/wait_avg/totals，仅匹配项目级 w/focus/paused 与操作按钮
+  const childRow = ([id, jobs]) => {
+    const sp = schedById?.get(id) || null;
+    const rawName = pname(id);
+    const nameHtml = visibleProject(id)
+      ? `<a class="sch-proj-nm ell" href="#/p/${encodeURIComponent(id)}" ${tip(rawName)}>${esc(rawName)}</a>`
+      : `<span class="sch-proj-nm ell" ${tip(rawName)}>${esc(rawName)}</span>`;
+    const badges = sp
+      ? `${sp.focus ? `<span class="badge b-ok" ${tip(flagTip("focus", sp))}>${esc(t("member.sh_ovr_focus"))}${sp.focus.hosts ? esc(t("member.sh_partial_hosts")) : ""}</span>` : ""}${sp.paused ? `<span class="badge b-mute" ${tip(flagTip("paused", sp))}>${esc(t("member.sh_paused_badge"))}${sp.paused.hosts ? esc(t("member.sh_partial_hosts")) : ""}</span>` : ""}`
+      : "";
+    const wHtml = sp ? schedW(sp, {compact: true}) : `<span class="mut">—</span>`;
+    const nowTxt = schedNowText(0, Number(jobs?.queued) || 0, 0, Number(jobs?.running) || 0);
+    const actHtml = edit ? `<td class="r sch-act">${sp && canWrite(id) ? `<span class="sch-act-in">${schedBtns(sp)}</span>` : ""}</td>` : "";
+    return `<tr class="sch-child"><td><div class="sch-proj-cell"><span class="dot" style="background:${color(id)}"></span>${nameHtml}${badges}</div></td>`
+      + `<td class="nw" data-label="${colW}">${wHtml}</td>`
+      + `<td class="sm mut" data-label="${colBar}">—</td>`
+      + `<td class="sm sch-now" data-label="${colNow}">${nowTxt || `<span class="mut">—</span>`}</td>`
+      + `<td class="sm mut nw" data-label="${colWait}">—</td>`
+      + `<td class="r sm mut nw" data-label="${colTot}">—</td>${actHtml}</tr>`;
+  };
   const body = rows.map(r => {
-    const w = Number(r.weight) > 0 ? Number(r.weight) : 1;
+    const w = poolStatWeight(r);
+    const userLow = String(r.user || "").toLowerCase();
+    const pwCellHtml = canEditMemW && w > 0 && userLow
+      ? memberWeightCapHtml({user: userLow, name: r.name, weight: w}, {
+        editW: PMW_EDIT, can: true, busy: PMW_BUSY.has(poolMemWKey(pool.id, userLow)),
+        dataAttr: "data-pmw", winAttr: "data-pmwin", compact: true, pid: pool.id,
+      })
+      : "";
     const bar = r.puse == null ? "—" : r.deserved_pct == null ? esc(t("member.sh_no_comp"))
       : r.cuse_sum < CUSE_MIN_BASE ? esc(t("member.sh_comp_just_started"))
       : personShareBar(r.name, r.puse, r.cuse_sum, r.used_pct, r.deserved_pct, t("member.sh_pw_short", {w: wtxt(w)}));
     const totals = r.gpu_h == null || r.cpu_h == null ? "—"
       : `<span class="proj-tot num">${esc(t("member.sh_tot_gpu_cpu", {gpu: fmtUsageHrs(r.gpu_h), cpu: fmtUsageHrs(r.cpu_h)}))}</span>`;
-    const projects = admin ? Object.entries(r.projects || {}) : [];
-    const gk = projects.length ? pool.id + ":" + r.user : "", open = !!gk && SCH_EXP.has(gk);
+    const projects = admin ? sortProjects(Object.entries(r.projects || {})) : [];
+    const gk = projects.length ? pool.id + ":" + (r.user || userLow) : "", open = isGrpOpen(gk, projects);
     const togBtn = gk ? schedGroupButton(gk, open, projects.length) : "";
-    const children = open ? projects.map(([id, jobs]) =>
-      `<tr class="sch-child"><td colspan="3">${projCell({project: id, link: id}, {title: true})}</td><td colspan="3" class="sm">${schedNowText(0, jobs.queued, 0, jobs.running)}</td></tr>`).join("") : "";
+    const children = open ? projects.map(childRow).join("") : "";
     return schedPersonRow({gk, open, togBtn, whoName: r.name, pw: w, use: r.puse, rk: r.crank, fairRankTot: pool.crank_n,
       hlH: pool.hl_h ?? 24, flagBadges: r.self ? `<span class="badge b-ok">${esc(t("member.sh_you"))}</span>` : "", bar,
       nowTxt: schedNowText(r.gpus, r.queued, 0, r.running), waitSeconds: r.avg_wait_s, waitTipAttr: tip(t("member.sh_avg_wait_scope_tip", {scope})),
-      grpTotHtml: totals}) + children;
-  }).join("") || `<tr><td class="mut" colspan="6">${esc(t("member.sh_no_members"))}</td></tr>`;
+      grpTotHtml: totals, edit, pwCellHtml}) + children;
+  }).join("") || `<tr><td class="mut" colspan="${edit ? 7 : 6}">${esc(t("member.sh_no_members"))}</td></tr>`;
   const summary = host ? hostWeightSummary(pool) + " · " + t("member.sh_comp_host_only") : pool.label;
-  return schedTable(body, {member: true, scope, flagSummary: esc(summary)});
+  const wTip = canEditMemW
+    ? t(hasProj ? "admin.pool_w_col_tip_edit_proj" : "admin.pool_w_col_tip_edit", {scope})
+    : t("member.sh_col_w_tip_member", {scope});
+  return schedTable(body, {member: true, scope, showGrouped: hasProj, edit, showMsg: admin, wTip, flagSummary: esc(summary)});
 }
 
 function schedGroupButton(gk, open, count) {
@@ -3145,12 +3314,14 @@ function schedCard(pool = null) {
   return schedTable(body, {showGrouped, edit, flagSummary, strip: showGrouped ? "" : myPersonShareStrip(ps)});
 }
 
-function schedTable(body, {member = false, scope = t("member.sh_scope_pool"), showGrouped = true, edit = false, flagSummary = "", strip = ""}) {
+function schedTable(body, {member = false, scope = t("member.sh_scope_pool"), showGrouped = true, edit = false, showMsg = false, wTip = "", flagSummary = "", strip = ""}) {
   const colgroup = `<colgroup><col class="sch-c-who"><col class="sch-c-w"><col class="sch-c-bar"><col class="sch-c-now"><col class="sch-c-wait"><col class="sch-c-tot">${edit ? '<col class="sch-c-act">' : ""}</colgroup>`;
+  const whoHd = esc(t(member && !showGrouped ? "member.sh_col_member" : (!member && !showGrouped) ? "member.sh_col_proj" : "member.sh_col_member_proj"));
+  const wHdTip = wTip || (member ? t("member.sh_col_w_tip_member", {scope}) : t(showGrouped ? "member.sh_col_w_tip_grp" : "member.sh_col_w_tip_proj"));
   return `<div class="card"><div class="chd wrap"><b>${esc(t("member.sh_schtbl_title"))}</b>${helpTip("sched")}${flagSummary ? `<span class="sm mut">${flagSummary}</span>` : ""}</div>
-    ${!member && SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
+    ${(!member || showMsg) && SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
     ${strip}
-    <div class="scroll sch-scroll"><table class="schtbl">${colgroup}<tr class="m-hd"><th>${esc(t(member ? "member.sh_col_member" : showGrouped ? "member.sh_col_member_proj" : "member.sh_col_proj"))}</th><th ${tip(member ? t("member.sh_col_w_tip_member", {scope}) : t(showGrouped ? "member.sh_col_w_tip_grp" : "member.sh_col_w_tip_proj"))}>${esc(t("member.sh_col_weight"))}</th><th ${tip(member ? t("member.sh_col_bar_tip_member", {scope}) : t("member.sh_col_bar_tip_grp"))}>${esc(t("member.sh_col_used_deserved"))}</th><th>${esc(t("member.sh_col_now"))}</th><th>${esc(t("member.sh_col_avg_wait"))}</th><th class="r" ${tip(member ? t("member.sh_col_tot_tip_member", {scope}) : t("member.sh_col_tot_tip_proj"))}>${esc(member ? t("member.sh_col_tot_scope", {scope}) : t("member.sh_col_tot_usage"))}</th>${edit ? `<th class="r">${esc(t("member.sh_col_action"))}</th>` : ""}</tr>
+    <div class="scroll sch-scroll"><table class="schtbl">${colgroup}<tr class="m-hd"><th>${whoHd}</th><th ${tip(wHdTip)}>${esc(t("member.sh_col_weight"))}</th><th ${tip(member ? t("member.sh_col_bar_tip_member", {scope}) : t("member.sh_col_bar_tip_grp"))}>${esc(t("member.sh_col_used_deserved"))}</th><th>${esc(t("member.sh_col_now"))}</th><th>${esc(t("member.sh_col_avg_wait"))}</th><th class="r" ${tip(member ? t("member.sh_col_tot_tip_member", {scope}) : t("member.sh_col_tot_tip_proj"))}>${esc(member ? t("member.sh_col_tot_scope", {scope}) : t("member.sh_col_tot_usage"))}</th>${edit ? `<th class="r">${esc(t("member.sh_col_action"))}</th>` : ""}</tr>
     ${body}</table></div></div>`;
 }
 // 调度的写回（POST /sched/<what>）：回执写进 SMSG（smsg），1 分钟后收起

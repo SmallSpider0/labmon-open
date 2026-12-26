@@ -812,6 +812,10 @@ document.addEventListener("focusout", e => {
     const u = e.target.dataset.plwin, val = e.target.value;
     setTimeout(() => { if (typeof PM !== "undefined" && PM?.form?.editW?.user === u) poolWCommit(u, val); }, 0);
   }
+  if (e.target?.dataset?.pmwin && typeof PMW_EDIT !== "undefined" && PMW_EDIT?.pid === e.target.dataset.pid && PMW_EDIT?.user === e.target.dataset.pmwin) {
+    const pid = e.target.dataset.pid, u = e.target.dataset.pmwin, val = e.target.value;
+    setTimeout(() => { if (typeof PMW_EDIT !== "undefined" && PMW_EDIT?.pid === pid && PMW_EDIT?.user === u) poolMemWCommit(pid, u, val); }, 0);
+  }
   if (e.target?.dataset?.cedwin && typeof CED !== "undefined" && CED?.form?.editW?.user === e.target.dataset.cedwin.toLowerCase()) {
     const u = e.target.dataset.cedwin, val = e.target.value;
     setTimeout(() => { if (typeof CED !== "undefined" && CED?.form?.editW?.user === u.toLowerCase()) colabWeightCommit(u, val); }, 0);
@@ -915,6 +919,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   }
   if (e.target.dataset?.win && WED?.pid === e.target.dataset.win) WED.val = e.target.value;
   if (e.target.dataset?.plwin && typeof PM !== "undefined" && PM?.form?.editW?.user === e.target.dataset.plwin) PM.form.editW.val = e.target.value;
+  if (e.target.dataset?.pmwin && typeof PMW_EDIT !== "undefined" && PMW_EDIT?.pid === e.target.dataset.pid && PMW_EDIT?.user === e.target.dataset.pmwin) PMW_EDIT.val = e.target.value;
   if (e.target.dataset?.extwin && typeof EXT !== "undefined" && EXT?.form?.editW?.user === e.target.dataset.extwin) EXT.form.editW.val = e.target.value;
   if (e.target.dataset?.extq) extSearchInput(e.target);
 });
@@ -1041,6 +1046,10 @@ document.addEventListener("keydown", e => {
   if (e.target.dataset?.plwin) {
     if (e.key === "Enter") { e.preventDefault(); return poolWCommit(e.target.dataset.plwin, e.target.value); }
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return poolWCancel(); }
+  }
+  if (e.target.dataset?.pmwin) {
+    if (e.key === "Enter") { e.preventDefault(); return poolMemWCommit(e.target.dataset.pid, e.target.dataset.pmwin, e.target.value); }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return poolMemWCancel(); }
   }
   if (e.target.dataset?.cedwin) {
     if (e.key === "Enter") { e.preventDefault(); return colabWeightCommit(e.target.dataset.cedwin, e.target.value); }
@@ -1488,7 +1497,7 @@ document.addEventListener("click", e => {
   const sc = e.target.closest?.("[data-sch]");
   if (sc) { if (!sc.disabled) withLazyMods(["ov-sched", "ov-fleet"], () => schedAct(sc.dataset.sch, sc.dataset.p)); return; }
   const sg = e.target.closest?.("[data-sch-grp]");
-  if (sg && (sg.tagName === "BUTTON" || (!e.target.closest("a, button, input, .popw") && !selecting()))) {
+  if (sg && (sg.tagName === "BUTTON" || (!e.target.closest("a, button, input, .popw, .wcap") && !selecting()))) {
     withLazyMods(["ov-sched"], () => schedGrpToggle(sg.dataset.schGrp));
     return;
   }
@@ -1603,6 +1612,8 @@ document.addEventListener("click", e => {
   }   // 共有池与 Colab 池等待表按需分页加载更多（#1253/#1646）
   const plb = e.target.closest?.("[data-pl]");
   if (plb) { if (!plb.disabled) poolAct(plb.dataset.pl, plb.dataset); return; }
+  const pmwb = e.target.closest?.("[data-pmw]");
+  if (pmwb) { if (!pmwb.disabled) poolMemWAct(pmwb.dataset.pmw, pmwb.dataset); return; }
   const dm = e.target.closest?.("[data-dem]");
   if (dm && LANOFF() && dm.dataset.dem === "go") return noNet(e, dm);
   if (dm) { if (!dm.disabled) fleetDemoteAct(dm.dataset.dem, dm.dataset); return; }

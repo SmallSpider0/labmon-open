@@ -2083,8 +2083,40 @@ def _make_proj_member_resolver(
     return _resolve
 
 
+def _split_legacy_subject(legacy_adm: str | None, legacy_pk: str, fcfg: dict | None, links: dict, pool_sts: list[dict],
+                          raw_items: list[dict], sh: dict, users_map: dict) -> bool:
+    from . import fleet as F
+    # 未绑定单管理员若同时拥有本人项目与无主历史项目（双调度主体 pk），需在汇总实时占卡前就分属各自真实主体行，杜绝占卡错行
+    split_legacy_subject = False
+    if legacy_adm is not None:
+        adm_own_pk = F.share_key(F.account_person(legacy_adm, fcfg, names=links, users_map=users_map))
+        if adm_own_pk != legacy_pk:
+            cand_projs: set[str] = set()
+            for st_h in pool_sts:
+                for j in st_h.get("running") or ():
+                    if isinstance(j, dict) and j.get("project") and not U.job_is_hold(j):
+                        cand_projs.add(str(j["project"]))
+            for it in raw_items:
+                if isinstance(it, dict) and it.get("project") and not U.job_is_hold(it):
+                    cand_projs.add(str(it["project"]))
+            raw_c_pre = (sh.get("cuse") if isinstance(sh.get("cuse"), dict) else sh.get("use")) if sh else None
+            if isinstance(raw_c_pre, dict):
+                cand_projs.update(str(k) for k in raw_c_pre)
+            has_adm_own = False
+            has_unowned = False
+            for ps in cand_projs:
+                o = U.owner_of(ps, users_map)
+                if o is None:
+                    has_unowned = True
+                elif (U._key(users_map, o) or o).lower() == legacy_adm.lower():
+                    has_adm_own = True
+            split_legacy_subject = has_adm_own and has_unowned
+
+    return split_legacy_subject
+
+
 def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
-                     raw_items: list[dict], shares: list[dict], *,
+                     raw_items: list[dict], shares: list[dict], *, projects: list[dict] | None = None,
                      users_map: dict, links: dict, fcfg: dict | None,
                      owner_cache: dict[str, tuple[str, str, str, bool]]) -> tuple[list[dict], float, float, bool, int, float | None]:
     """按单池在线主机 running 与本池去重排队列表 raw_items 聚合每位成员的实时统计（唯一实现，#1120/#1151）：
@@ -2113,32 +2145,7 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
                 pool_sts.append(st_h)
     sh = pick_share(pool_sts, pid, strict_scope=True) if pool_sts else {}
 
-    # 未绑定单管理员若同时拥有本人项目与无主历史项目（双调度主体 pk），需在汇总实时占卡前就分属各自真实主体行，杜绝占卡错行
-    split_legacy_subject = False
-    if legacy_adm is not None:
-        adm_own_pk = F.share_key(F.account_person(legacy_adm, fcfg, names=links, users_map=users_map))
-        if adm_own_pk != legacy_pk:
-            cand_projs: set[str] = set()
-            for st_h in pool_sts:
-                for j in st_h.get("running") or ():
-                    if isinstance(j, dict) and j.get("project") and not U.job_is_hold(j):
-                        cand_projs.add(str(j["project"]))
-            for it in raw_items:
-                if isinstance(it, dict) and it.get("project") and not U.job_is_hold(it):
-                    cand_projs.add(str(it["project"]))
-            raw_c_pre = (sh.get("cuse") if isinstance(sh.get("cuse"), dict) else sh.get("use")) if sh else None
-            if isinstance(raw_c_pre, dict):
-                cand_projs.update(str(k) for k in raw_c_pre)
-            has_adm_own = False
-            has_unowned = False
-            for ps in cand_projs:
-                o = U.owner_of(ps, users_map)
-                if o is None:
-                    has_unowned = True
-                elif (U._key(users_map, o) or o).lower() == legacy_adm.lower():
-                    has_adm_own = True
-            split_legacy_subject = has_adm_own and has_unowned
-
+    split_legacy_subject = _split_legacy_subject(legacy_adm, legacy_pk, fcfg, links, pool_sts, raw_items, sh, users_map)
     pw_map_pre = F.pool_person_weights(pcfg.get("member_weights"), fcfg, users_map=users_map, names=links)
     _proj_member_info = _make_proj_member_resolver(
         users_map, links, fcfg,
@@ -2191,9 +2198,8 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
     def _count_job(info: tuple[str, str, str, bool], project: str, field: str) -> None:
         row = _ensure_row(info)
         row[field] += 1
-        if pid is None:
-            jobs = row.setdefault("projects", {}).setdefault(project, {"running": 0, "queued": 0})
-            jobs[field] += 1
+        jobs = row.setdefault("projects", {}).setdefault(project, {"running": 0, "queued": 0})
+        jobs[field] += 1
         raw_gpus.setdefault(info[0], 0.0)
         proj_pk_map[project] = info[2]
 
@@ -2273,6 +2279,17 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
             raw_gpus.setdefault(info[0], 0.0)
             live_gpu_wait_users.add(info[0])
 
+    # 只用已求值的算力范围。改过范围但仍在跑或排队的项目保留上面的实际计数。
+    if pid is not None:
+        host_ids = set(pcfg["hosts"])
+        for project in projects or ():
+            scope = project.get("compute") or {}
+            if pid not in (scope.get("pools") or ()) and host_ids.isdisjoint(scope.get("hosts") or ()):
+                continue
+            info = _proj_member_info(project["id"])
+            if info and info[0] in rows_by_user:
+                rows_by_user[info[0]].setdefault("projects", {}).setdefault(project["id"], {"running": 0, "queued": 0})
+
     rounded_gpus = _alloc_rounded_gpus(raw_gpus)
     pool_gpus = float(sum(int(h.get("gpus") or 0) for h in hviews if h.get("online")))
     for u, r in rows_by_user.items():
@@ -2284,15 +2301,21 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
         _proj_member_info, users_map=users_map, links=links, fcfg=fcfg,
         legacy_adm=legacy_adm, legacy_pk=legacy_pk, admin_p=admin_p, pool_gpus=pool_gpus,
     )
-    tot_w = sum(float(r["weight"]) for r in rows_by_user.values())
-    active_w = 0.0
-    for r in rows_by_user.values():
-        r["deserved"] = round(pool_gpus * float(r["weight"]) / tot_w, 1) if pool_gpus > 0 and tot_w > 0 else 0.0
-        if r.get("active"):
-            active_w += float(r["weight"])
     out_rows = list(rows_by_user.values())
+    active_w, tot_w = _member_entitlements(out_rows, pool_gpus)
     out_rows.sort(key=lambda r: (-float(r["gpus"]), -int(r["queued"]), -int(r["running"]), -float(r["weight"]), str(r["user"])))
-    return out_rows, round(active_w, 3), round(tot_w, 3), contended, crank_n, hl_h
+    return out_rows, active_w, tot_w, contended, crank_n, hl_h
+
+
+def _member_entitlements(rows: list[dict], pool_gpus: float) -> tuple[float, float]:
+    """采集与撤权后的旧快照投影共用同一份额分母。"""
+    tot_w = sum(float(r.get("weight") or 0) for r in rows)
+    active_w = 0.0
+    for r in rows:
+        r["deserved"] = round(pool_gpus * float(r.get("weight") or 0) / tot_w, 1) if pool_gpus > 0 and tot_w > 0 else 0.0
+        if r.get("active"):
+            active_w += float(r.get("weight") or 0)
+    return round(active_w, 3), round(tot_w, 3)
 
 
 def _is_redacted_pool_stats(p: dict) -> bool:
@@ -2514,7 +2537,8 @@ def _member_stats(p: dict, who_low: str, my_stat: dict | None, *, who_name: str 
 
 # ---------- 每轮主循环 ----------
 def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
-         pool_map: dict[str, dict] | None = None, context: _StatsContext | None = None) -> dict | None:
+         pool_map: dict[str, dict] | None = None, context: _StatsContext | None = None,
+         projects: list[dict] | None = None) -> dict | None:
     """共有型算力池每轮的看板一侧（overview.collect 调）：池里的清单只登记在共享队列（hosts/<池>/shared），由池内各台逐行认领，看板不落机、不搬（#671 PR4a）。
     这里只做两件事：记可能认领共享清单的主机的连续失联（claim_view 冻结认领行用；池与同盘域 domain 都要，没配池也记）、
     出全局快照 snap["pool"] = {pools: [...]}（主机水位、份额、共享队列统计）。未配置任何池时快照返回 None。"""
@@ -2570,7 +2594,7 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
         raw_items = _collect_pool_queue_items(pid, pcfg, by_host, regs, hviews=hviews, now=t)
         q_stats = _shared_stats(pid, pcfg, by_host, regs, hviews=hviews, now=t, raw_items=raw_items)
         u_stats, active_w, total_w, contended, crank_n, hl_h = _pool_user_stats(
-            pcfg, by_host, hviews, raw_items, shares,
+            pcfg, by_host, hviews, raw_items, shares, projects=projects,
             users_map=users_map, links=links, fcfg=fcfg, owner_cache=owner_cache,
         )
         gpu_models = _pool_gpu_models(pcfg, by_host, hviews)
@@ -3048,7 +3072,7 @@ def member_stats_view(p: dict, who_low: str, who_name: str, cfg: dict, people) -
 
 
 def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
-            pool_map: dict[str, dict] | None = None, *, people=None) -> dict | None:
+            pool_map: dict[str, dict] | None = None, *, people=None, exclude_projs: set[str] | None = None) -> dict | None:
     """按查看者身份投影全局快照的 pool 字段（users.view 唯一实现，#212/#479/#550/#859/#1120/#1130）：
     - 管理员保留所有共有池的完整视图（主机水位、成员列表、权重分布、user_stats、共享队列统计与全量排队明细，返回浅拷贝不原地改原对象）；
     - 普通池成员只看同池各人用量与权重，排队行逐项脱敏，不返回成员账号列表与他人项目明细；
@@ -3062,6 +3086,7 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
         raw_adm = snap_pool.get("pools")
         if isinstance(raw_adm, list):
             pools_adm = []
+            accounts = U._read()["users"]
             for p in raw_adm:
                 if not isinstance(p, dict):
                     continue
@@ -3078,7 +3103,26 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
                 else:
                     us_obj = p.get("user_stats")
                     if isinstance(us_obj, list):
-                        np["user_stats"] = [dict(r) for r in us_obj if isinstance(r, dict)]
+                        allowed = CF.weight_users(cfg, users_map=accounts)
+                        rows = []
+                        revoked = False
+                        for r in us_obj:
+                            if not isinstance(r, dict):
+                                continue
+                            if r.get("user") not in allowed:
+                                revoked = True
+                                # 退池前的快照仍有旧权重，只保留实际任务与占用。
+                                if not any((r.get(k) or 0) > 0 for k in ("running", "gpus", "queued")):
+                                    continue
+                                r = {**r, "weight": 0}
+                            rows.append({**r, "projects": {k: v for k, v in (r.get("projects") or {}).items()
+                                                           if not exclude_projs or k not in exclude_projs}})
+                        np["user_stats"] = rows
+                        if revoked:
+                            np["active_w"], np["total_w"] = _member_entitlements(np["user_stats"], p.get("gpus") or 0)
+                            np["shares"] = pool_shares(cfg, users_map=accounts)
+                            np["member_weights"] = CF.effective_weights(cfg, cfg.get("member_weights") or {}, users_map=accounts)
+                            np["members"] = list(cfg.get("members") or ())
                 q_obj = p.get("queue")
                 if isinstance(q_obj, dict):
                     nq = dict(q_obj)
