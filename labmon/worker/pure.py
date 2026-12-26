@@ -2576,8 +2576,8 @@ def fair_ranks(entries):
 
 
 def pick_share(sts, scope=None, *, strict_scope=False):
-    """看板从几台 worker 状态里取一份公平份额 share（#683）：池成员算的只含池成员主机的用量（share 带 pool：池 id），
-    池外主机算的含同一 worker_home 下所有主机（不带 pool），几处各取“最新一份”会在两种口径之间来回跳，所以按口径取。
+    """看板从几台 worker 状态里取一份公平份额 share（#683）：池成员按开跑池记账，
+    池外主机只算同盘池外用量（pool 为空），几处各取“最新一份”会在两种口径之间来回跳，所以按口径取。
     scope：池 id 取这个池的；None 取池外口径的；"*" 有池口径的取报的主机最多的那个池（相同按池 id），没有再取池外口径。
     同口径里取 t 最新的一份；strict_scope=True 时只认严格匹配 scope 的条目、找不到返回 {}（禁止回退到异池或池外 share，#1151）；
     strict_scope=False 时没有同口径的（旧 worker 还没写 pool）退回全部里最新的一份；都没带 share 时为 {}。"""
@@ -2602,7 +2602,7 @@ def pick_share(sts, scope=None, *, strict_scope=False):
 def merge_pool_shares(sts):
     """合并多算力池的公平份额 share（#800，复用 pick_share）：
     - 若 sts 中存在带非空 share.pool 的主机，按池 id 去重取每个池最新一份 share，
-      因单机单池互斥、各池 pool_hosts 两两不相交，各池 share.use 按项目累加得到全池聚合 use，
+      各池份额独立记账，share.use 按项目累加得到全池聚合 use，
       wait_cap_min / half_life_h / weight 取这些池最新一份 share，返回 (merged_share, sorted_pool_ids, by_pool)；
     - 若没有任何带 share.pool 的主机，退回 pick_share(sts, None)，返回 (share, [], {})。"""
     sts = [s for s in sts if isinstance(s, dict) and isinstance(s.get("share"), dict)]

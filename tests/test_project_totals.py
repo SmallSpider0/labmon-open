@@ -260,6 +260,7 @@ class ProjectTotalsIntegrationTest(MediumTest):
         j = {"t0": 1795000000.0, "kind": "queue", "q": {"root": "/r", "jobs": "q.txt"}, "project": "p1",
              "name": "t1", "gpus": ["GPU-0"], "est": {"vram": 40.0}, "use": {"cpu_s": 5400.0, "wall_s": 1800.0, "sus_s": 60.0}}
         rec = w.usage_rec(j, "0", None, False, now=j["t0"] + 1860)
+        self.assertIsNone(rec["pool"])
         self.assertEqual(rec["gpu_s"], 900)
         self.assertAlmostEqual(rec["cards"], 0.5, places=3)
         self.assertEqual(rec["cpu_s"], 5400.0)

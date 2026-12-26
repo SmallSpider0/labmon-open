@@ -234,14 +234,13 @@ class FitHost:
                          "_until": float(u) if isinstance(u, (int, float)) and not isinstance(u, bool) else None})
         w, pol = self.view, self.pol
         sh = self.st.get("share") or {}
+        if not _S.same_pool(sh, pol.get("pool")):
+            sh = {}
         use = {k: float(v) for k, v in (sh.get("use") or {}).items() if isinstance(v, (int, float))}
         cuse = {k: float(v) for k, v in sh["cuse"].items() if isinstance(v, (int, float))} if isinstance(sh.get("cuse"), dict) else None
         contended = sh.get("contended") if "contended" in sh else None
         w.peers(t, every=0)
-        sc = pol.get("pool_hosts")
-        sc_set = None if sc is None else set(sc)
-        peer_runs = w.peer if sc_set is None else [row for h, rows in w.peer_by.items() if h in sc_set for row in rows]
-        all_runs = [row for row in (sh.get("run") or ()) if isinstance(row, (list, tuple)) and len(row) >= 4] + peer_runs
+        all_runs = [row for row in (sh.get("run") or ()) if isinstance(row, (list, tuple)) and len(row) >= 4] + w.peer_runs(pol)
         if cuse is not None:
             # 加入新请求 me 后用唯一 contended_from 重算竞争态：若因此从独用跃迁为竞争，经唯一 usage_cuse 补记同口径在跑任务的未来段
             wait_projs = (set(sh["wait"]) if isinstance(sh.get("wait"), list)

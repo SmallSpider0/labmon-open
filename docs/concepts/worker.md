@@ -199,8 +199,8 @@
 <a id="c127"></a>
 ### 127. worker 增量读用量历史与记录写入
 
-- **唯一实现（全量）**：worker `load_hist`（`worker.pure.scan_jsonl`、`HistRows`、`Worker.hist_since`）、`Worker._add_running` / `Worker.gpu_sample` / `measure.gpu_seconds` / `resume_use`、`Worker.usage_rec`、`Worker.usage_add`
-- **口径**：**worker 增量读用量历史与记录写入**：按 `(inode, offset)` 增量扫 `usage.jsonl` 维护 `HistRows`（换 inode 或截短才整份重读）；任务正常结束、成组未跑连带失败与共享清单代收统一走 `Worker.usage_rec`。
+- **唯一实现（全量）**：worker `load_hist`（`worker.pure.scan_jsonl`、`HistRows`、`Worker.hist_since`）、`Worker._job_pool` / `Worker._add_running` / `Worker.gpu_sample` / `measure.gpu_seconds` / `resume_use`、`Worker.usage_rec`、`Worker.usage_add`
+- **口径**：**worker 增量读用量历史与记录写入**：按 `(inode, offset)` 增量扫 `usage.jsonl` 维护 `HistRows`（换 inode 或截短才整份重读）；任务结束、成组未跑连带失败与共享清单代收统一走 `Worker.usage_rec`。队列与单元在放行时固定执行机的 `pool`，池外写 `null`。接管沿用快照，缺归属才取当前策略。代收行只记结果，零卡秒。
 
 <a id="c128"></a>
 ### 128. 进程树归集、CPU/IO 与挂起测量

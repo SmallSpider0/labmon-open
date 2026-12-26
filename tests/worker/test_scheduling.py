@@ -436,9 +436,9 @@ class ShareTest(UnitBase, SmallTest):
 
 class PoolShareProcessTest(UnitBase, LargeTest):
     def test_pool_share_only_counts_pool_members(self):
-        """#683 多主机：池的份额只算池成员主机（sched.json 的 pool_hosts）。本机 t 与 p2 是池成员，x1 是同盘未入池的自用机，
+        """缺池标记的旧记录与旧同伴快照按当前成员兼容。本机 t 与 p2 是池成员，x1 是同盘未入池的自用机，
         g1 是借来的卡（不入池）：x1、g1 上项目 pa 跑完的（usage.jsonl）与在跑的（share.run）都不进本机的份额，pa 因此排在 pb 前面；
-        推演（share_base）与真放行同一口径；状态 share 带 pool；名单变了 DecayAcc 当轮整份重算；池外主机（没有 pool_hosts）照旧算整盘。"""
+        推演与放行共用份额。名单变了 DecayAcc 当轮重算，池外主机仍计同盘缺键记录。"""
         now = self.hosts.now()
         for h, p, n in (("x1", "pa", 4.0), ("g1", "pa", 2.0), ("p2", "pb", 1.0)):
             self.hosts.usage(h, [usage_row("j-" + h, p, now - 3 * 3600, now - 2 * 3600, cards=n, host=h)])
@@ -469,7 +469,7 @@ class PoolShareProcessTest(UnitBase, LargeTest):
         self.assertIsNot(self.w.hacc, acc)
         self.assertGreater(use2["pa"], 4.0)
         self.assertEqual(len(self.w.share_base(now, self.w.policy())[0]), 2)              # 在跑的：p2、x1 的，借来的 g1 仍不算
-        # 池外主机（看板不写 pool_hosts）照旧算同一 worker_home 下所有主机，状态不带 pool
+        # 池外主机没有 pool_hosts，同盘的旧记录和旧快照都计入。
         write_atomic(Path(self.w.p.sched), json.dumps({}))
         pol_out = self.w.policy()
         self.assertNotIn("pool_hosts", pol_out)

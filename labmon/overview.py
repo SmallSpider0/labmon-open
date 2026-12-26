@@ -968,7 +968,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     整分钟取整，免得每轮都写。写的时刻 t 是 worker 拿来与任务开始时刻（服务器时钟）比的，按这台的时钟差换算（第一轮还不知道，按本机的）。
     returned.json 是主机清单里已归还的主机（host return，平台上关了机的自用主机也标成归还）：它们放行、认领着的行由别的主机代收（#25、#581）。
     sched.json 是这一轮读的调度设置 sw（config.sched：权重与项目级的暂停、优先；collect 加上 owner：各项目算在谁名下，#23）；
-    属于共有算力池的主机另带该池标识 pool（#498，供 worker 区分池内/池外机）与成员主机 pool_hosts（份额只算它们的用量，#683），配了 member_weights 的另带 person_weight（键为 share_key 短哈希，与 owner 对齐，#455）；
+    属于共有算力池的主机另带该池标识 pool（#498，供 worker 区分池内/池外机）与成员主机 pool_hosts（限定同伴与缺池标记的旧账），配了 member_weights 的另带 person_weight（键为 share_key 短哈希，与 owner 对齐，#455）；
     直接借用机外援共有算力池共享清单（claim 含池来源）时同步下发外援池的 person_weight（外援多池按池 GPU/主机数加权），但不下发 pool 与 pool_hosts，保留借用机用量不计入池内份额的既有设计（#683、#800）；其余池外主机维持均分且不下发 pool；
     要领共享清单的另带 claim：从哪几个池的共享清单逐行认领（pool.claim_sources，#671：池内成员领自己池的，同共享盘借来的主机领借用项目的，归还阶段起去掉）；
     独立主机（或配了磁盘水位/配额的主机）另随 sched.json 下发 standalone、disk_warn_gb、disk_stop_gb、disk_quota_gb（改配置免重启 worker 即时生效）。"""
@@ -1028,7 +1028,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             hp = host_pool(h["id"], pool_map)
             if hp:
                 sh["pool"] = hp["id"]
-                sh["pool_hosts"] = sorted(str(x) for x in hp["hosts"])   # 池的份额只算池成员主机（#683）
+                sh["pool_hosts"] = sorted(str(x) for x in hp["hosts"])
                 if pw_by_pool.get(hp["id"]):
                     sh["person_weight"] = dict(pw_by_pool[hp["id"]])
         elif standalone and is_public_standalone(h):
@@ -1868,9 +1868,9 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
                totals_by_host: Mapping[str, Mapping[str, Any]] | None = None,
                recent_waits: list[tuple[str, str, float]] | None = None) -> dict | None:
     """工作台的调度卡：生效的设置与各项目的用量经 merge_pool_shares 取（#683、#800）：
-    有算力池口径（share.pool 非空）时聚合全部活跃算力池各自的池内用量（各池 pool_hosts 互斥不重复），
+    有算力池口径（share.pool 非空）时聚合全部活跃算力池各自的池内用量（按开跑池分账），
     cards/queued/waiting/近 1 天等待均值与 eff_pw 同步限定在这些池成员主机与池配置范围内（不含借用机与池外主机），
-    pool_only 为真（不写池 id，普通用户也看得到这张卡）；没有池口径时取池外主机算的整盘口径；缺省值只在 worker）；
+    pool_only 为真（不写池 id，普通用户也看得到这张卡）；没有池口径时取同盘池外用量；缺省值只在 worker）；
     各项目算在谁名下（people：fleet.project_people，缺省现算；#23 份额按人）：person 是名字、pk 是 sched.json 里的人员键（同一个 pk 的合起来算一份），
     看板上没有的项目两者都为 None（worker 里它们合起来算一份）；puse 是这人名下各项目的竞争期用量合计，优先取完整的 share.cuse（兼容旧 worker 回退 share.use，含已归档、卡上不列的项目，#797），
     pw 是这人当前生效的算力池调度权重（未配为 1，#455），

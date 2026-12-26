@@ -574,6 +574,7 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 - `labmon status`、`labmon worker status`、`labmon worker fit` 和 `labmon host list` 都按卡说明显存归属。驱动只报整卡用量时，独用按增量估算，拼卡提示无法拆分，查询失败时说明是否维持原暂停。主机清单通过可选的 `gpu_notes` 字符串列表返回这些说明，不含任务名或路径。
 - worker 的 `status.json` 在首次推演后带 [`forecast_diag`](worker.md#推演缓存诊断)，仅保留最近一轮摘要。看板的主机状态白名单不下发该字段。
 - worker 状态 `running[].cards` 表示当前分摊的卡数，`gpu_s` 是已累计卡秒。离卡或挂起后当前卡数为零，累计值保留。`shared_room.live_cards` 按运行行号给出推演用的即时卡数。
+- worker 的 `running[].pool` 和 `usage.jsonl` 的 `pool` 记录开跑时的池 ID，池外为 `null`。`share.pool` 表示当前份额所属池，`share.run` 只列归属相符的在跑任务。主机换池不转移[历史份额](worker.md#准入)。
 - `share.run` 保留前五项 `[项目, 当前卡数, 起点, 预计结束, c_spans]`，有积分时追加 `[gpu_s, 积分截止时刻, c_gpu_s]`。末项是竞争期卡秒，缺测可为 `null`。读取端兼容四、五项旧行。
 - 完成记录 `usage.jsonl` 的 `cards` 是扣除挂起后每秒平均占卡数，保留三位小数。看板按 `gpu_s / 3600` 累计 `gpu_h`，旧记录沿用原卡数与时长。项目 `gpu_mine.card_s` 按任务在近 24 小时内的时长比例折算，利用率样本仍是整卡读数。详见[调度记账](scheduler.md#资源模型)。
 
