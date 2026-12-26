@@ -165,7 +165,11 @@
 
 - `joint.projections` 按盘和主机裁剪已确认的授权。`pool.claim_sources` 与 `overview._to_worker` 只给报告 `JOINT_CAP`（`joint1`）的合格主机写 `sched.json.joint[]`。每项含 `joint`、`generation`、`holder`、`project`、`path`、`pool`。旧 `claim` 不含联合授权。
 - `worker.queue.joint_update` 在租约锁和强制登记锁内原子替换同目录的 `authority`。代次 `generation` 随撤权或资格变动递增，写入须匹配盘上 `revision`。发布变更保留上一版本，撤权清除它。回执丢失时，只有同一主节点持紧邻的上一版本和代次才能取回当前版本，再按最新资格重新发布。每份 `grants[id]` 含登记原文、主机到执行池的映射和目录围栏。授权最晚在 `until` 随主租约失效。
-- 当前 worker 不认领联合行。接入时须在强制登记锁内重读登记与授权，核实当前有效租约，调用 `worker.pure.joint_authorized` 和 `worker.queue.joint_check`，持锁到认领提交。状态查询 `consumes(..., joint=...)` 只认 `joint_scope[id]`，缺项不回退至普通域。
+- `worker.queue.joint_queues` 仅按本机下发项点读登记。`Worker.shared_regs` 合并清单，`consumes(..., joint=...)` 只认 `joint_scope[id]`。登记时初始化状态目录的 `.joint-id`、`attempts.json` 和 `current`。空窗口写一个换行，认领期间丢失或截断均拒绝放行。
+- `claim_try` 依次强制取得租约锁、登记锁、清单锁。`_joint_recheck` 重读调度设置、租约、授权与登记，经 `joint_authorized` 和 `joint_check` 核执行池、代次和目录。锁内核对行内容、标记与全局 `par`，写入 PID 0 后释放清单锁，外层两把锁持至启动握手结束。
+- `joint_current` 按原五元组索引认领。联合行在 `t<epoch>` 后追加执行池和授权代次。`joint_left` 根据本机 `joint-running/<id>.json` 找回未收尾认领，撤权后只排空。`joint_binding` 供接管与代收恢复执行归属，`settle` 只提交匹配的 attempt。
+- `worker.pure.job_spec` 保留每卡申报值 `vram_floor`。`worker.sched.card_need` 在画像折算后取申报值加余量与估计需求的较大值，真放行、预约和 `fit` 共用。无显存申报且无画像、指定不支持的型号或单机卡数不足时不放行。
+- `Worker.assign_pool_holds` 以 `host_can_hold`、`host_ready_wait`、`pool_hold_pick` 选机。`joint_wait` 只在归属变化时加清单锁，按行写 `joint-wait.json`，认领时删除。`competition` 用 `joint_waiting` 复核本轮有效归属后交给 `contended_from`。普通 `share.wait` 排除联合副本，切换后从新归属生效时间起算。
 
 <a id="c111"></a>
 ### 111. 推演（DES + 流体混合、PS 动态速率、外部占用回归、连通分量联合推演与准入一致性白名单）

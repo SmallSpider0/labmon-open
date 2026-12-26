@@ -108,18 +108,18 @@
 | 96 | 预计时长、同卡并发 `k` | worker `duration` | [→](concepts/worker.md#c96) |
 | 97 | 任务依赖 | `worker.pure.job_hints` / `dep_keys` / `clean_dep_pairs` / `clean_dep_lane` / `filter_todo_lanes` / `peer_dep_view` / `terminal_supersedes` / `pick_newer_pending` / `after_closure` / `par_window_blocks` / `PAR_WIN_DEADLOCK_MARK` / `DEAD_DEPS` / `lane_file_key` / `lane_authority_rank` / `dedup_lane_replicas` / `on_shared_disk` / `encode_deps_board` / `parse_deps_board` / `merge_dep_state` | [→](concepts/worker.md#c97) |
 | 98 | 成组起跑 | worker `hints` | [→](concepts/worker.md#c98) |
-| 99 | 准入判断 `place` | `worker.pure.job_spec`、`worker.sched.place` | [→](concepts/worker.md#c99) |
+| 99 | 准入判断与每卡显存下限 | `worker.pure.job_spec`、`worker.sched.card_need` / `place` | [→](concepts/worker.md#c99) |
 | 100 | 容器不可回收内存与页面内存五段拆分 | `worker.pure.mem_unevictable`、页面 `memParts` | [→](concepts/worker.md#c100) |
 | 101 | GPU 吃不满与核数适配建议 | worker `gpu_slack`、`cpu_fit`、`cpu_from_peak` | [→](concepts/worker.md#c101) |
 | 102 | 放不下原因代码 | worker `WHY` / `why_text` / `why_of`、`cpu_held`、`pure.wait_reason_code` / `Worker.note_waits` | [→](concepts/worker.md#c102) |
-| 103 | 调度决策、单点预约与屏障回填 | `worker.sched` 的 `candidate_order`、`eligible_hosts` | [→](concepts/worker.md#c103) |
+| 103 | 调度决策、单点预约与屏障回填 | `worker.sched` 的 `candidate_order`、`eligible_hosts`、`worker.queue.joint_wait` | [→](concepts/worker.md#c103) |
 | 104 | 等待任务排位与解释 | worker `admit`、`forecast`、`cli.format_status` | [→](concepts/worker.md#c104) |
 | 105 | 任务放行前等待时长 | worker `tick`、`launch` | [→](concepts/worker.md#c105) |
 | 106 | 调度卡、权重调节与竞争期配额条 | `overview.sched_view`、`users._clean_sched` | [→](concepts/pool.md#c106) |
 | 107 | 公平份额 | `worker.sched.same_pool` / `Worker.hist_share`、`worker.pure.merge_spans` / `host_cards` / `card_share` / `allocated_cards` / `solo_gpu` / `job_util` / `gpu_shares` / `pick_share(strict_scope)` / `merge_pool_shares` / `person_use` / `fair_ranks` / `pool._fair_capacity` | [→](concepts/pool.md#c107) |
 | 108 | 调度设置下发与权重写回 | `config.priority_admins` / `config.sched` / `set_pool_member_weight` | [→](concepts/pool.md#c108) |
 | 109 | 目标暂停、项目级暂停/优先 | `config.set_target_pause` / `worker.pure.target_pause_hit` | [→](concepts/worker.md#c109) |
-| 110 | 看板写给 worker 的文件下发通道 | `worker.queue.joint_update`、`worker.pure.joint_authorized`、`overview._to_worker`，经 `overview.fetch`或 `link.link_for(h).put`下发 | [→](concepts/worker.md#c110) |
+| 110 | 看板写给 worker 的文件下发通道 | `worker.queue.joint_update` / `joint_queues`、`worker.pure.joint_authorized`、`overview._to_worker`，经 `overview.fetch`或 `link.link_for(h).put`下发 | [→](concepts/worker.md#c110) |
 | 111 | 推演 | `worker.pure.event_sched`、`worker.forecast` / `fit` | [→](concepts/worker.md#c111) |
 | 112 | 依赖链空等唤醒 | `depchain.dep_chain_wakes` | [→](concepts/worker.md#c112) |
 | 113 | 工作台在跑任务预计结束 | `etaOf`（overview_js/home.js） | [→](concepts/ui.md#c113) |
@@ -136,7 +136,7 @@
 | 124 | 编辑态防刷与点击空白失焦 | `editing`与捕获阶段 click 监听 | [→](concepts/ui.md#c124) |
 | 125 | 拖拽排序 | `sortBind`（`SORT`、`sortMove`、`sortEnd`，common.js） | [→](concepts/ui.md#c125) |
 | 126 | 前端本地存储封装 | `mkStore(前缀, 存储)`（common.js） | [→](concepts/ui.md#c126) |
-| 127 | worker 增量读用量历史与记录写入 | worker `load_hist` / `Worker._job_pool` / `Worker.usage_rec` | [→](concepts/worker.md#c127) |
+| 127 | worker 增量读用量历史与记录写入 | worker `load_hist` / `Worker._job_pool` / `Worker.usage_rec` / `overview._keep_usage` | [→](concepts/worker.md#c127) |
 | 128 | 进程树归集、CPU/IO 与挂起测量 | `worker.pure.proc_tree`、worker `scan_procs` | [→](concepts/worker.md#c128) |
 | 129 | 主机 CPU/读写压力与共享盘慢基线 | worker `Worker.press`、`io_base`、`nfs_slow` | [→](concepts/worker.md#c129) |
 | 130 | 容器 CPU 限流与超核检测 | worker `thr_step`、`cpu_over`、`Worker.throttle` | [→](concepts/worker.md#c130) |
@@ -211,7 +211,7 @@
 | 199 | HTTP 静态哈希缓存 | `collect.static_assets`、`collect.render_page` | [→](concepts/core.md#c199) |
 | 200 | 看板内嵌两层使用说明 | `overview_js/help.js`（`helpTip`） | [→](concepts/ui.md#c200) |
 | 201 | 前端版本指纹与长驻页面安全自动刷新 | `config.UI_VERSION_HEADER` | [→](concepts/ui.md#c201) |
-| 202 | 共享队列：逻辑身份、逐行认领 | `worker.pure.ROOM_JOB`、`queuectl.py` | [→](concepts/pool.md#c202) |
+| 202 | 共享队列：逻辑身份、逐行认领 | `worker.pure.ROOM_JOB`、`queuectl.py`、`worker.queue.claim_try` / `joint_current` / `settle` | [→](concepts/pool.md#c202) |
 | 203 | 组内页池类 GPU 卡数配额核算与开新可用性 | `fleetboot.server_gpus` / `_clone_gpu_info` / `pool_avail_gpus` / `quota_usage` | [→](concepts/fleet.md#c203) |
 | 204 | 页面局部 DOM 差异更新与记录按天对齐 | `morphHtml` | [→](concepts/ui.md#c204) |
 | 205 | 总览任务卡行数折叠上限与必显行置顶 | `tkFold`、`tkMore`、`TK_WAIT`、`TK_RUN`、`tkPinW` | [→](concepts/ui.md#c205) |
@@ -219,7 +219,7 @@
 | 207 | 新用户上手引导、未接本机轻提示 | `account.js`（`aiOnboardPrompt`、`aiPromptBox`）、`common.js`（`activeCliTokens`、`hasActiveCliToken`） | [→](concepts/ui.md#c207) |
 | 208 | 工作台滚动容器 | `pageScroller`、`scrollDrawerTo`、`frameFit` | [→](concepts/ui.md#c208) |
 | 209 | 调 `par` 提示 | worker `forecast.par_hints` | [→](concepts/worker.md#c209) |
-| 210 | 同盘域与联合清单资格、撤权 | `worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of` / `joint_meta`、`pool.joint_eligibility`、`joint.change` | [→](concepts/pool.md#c210) |
+| 210 | 同盘域与联合清单资格、撤权 | `worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of` / `joint_meta`、`pool.joint_eligibility`、`joint.change`、`worker.queue.joint_left` | [→](concepts/pool.md#c210) |
 | 211 | 主机能力模型、功能需求声明 | `labmon/caps.py`（`host_caps`、`caps_of_entry`、`host_runtime`、`FEATURE_NEEDS`（含 `rocm_gpu`）、`supports`、`host_tags`、`CAP_PROFILES`、`host_unsupported`、`render_caps_matrix_md`） | [→](concepts/fleet.md#c211) |
 | 212 | 任务统一只读环境变量 | `worker.pure.TASK_ENV_KEYS` / `COLAB_TASK_ENV_KEYS` / `task_env` / `apply_task_env` | [→](concepts/worker.md#c212) |
 | 213 | 统一主机传输适配层与唯一远端队列操作模块 | `labmon/link.py`、`lan.targets` | [→](concepts/worker.md#c213) |

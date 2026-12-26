@@ -1,0 +1,354 @@
+"""联合清单跨池认领。使用临时共享盘、真实登记发布和看板下发。"""
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest import mock
+
+from labmon import config, joint, lease, overview, projects, state, store
+from tests.fixtures import Hosts, usage_row
+from tests.sizes import LargeTest
+from tests.test_joint import JointBase
+from tests.worker.helpers import gpu_info, running_entry, wait_job_done
+
+
+class JointWorkerTest(JointBase, LargeTest):
+    def configure(self, **kwargs):
+        self.home = self.tmp / "home"
+        self.home.mkdir(exist_ok=True)
+        super().configure(**kwargs)
+
+    def setUp(self):
+        super().setUp()
+        self.hosts = self.enterContext(Hosts(self.tmp))
+        self.m = self.hosts.m
+        self.a, self.b, self.c = (self.hosts.worker("node" + p) for p in "ABC")
+        self.now = self.hosts.now()
+        self.lease = self.home / lease.FILE
+        state.save_json(self.lease, dict(holder=lease.ident(), renew=int(self.now) - 1, ttl=lease.TTL))
+        Path(str(self.lease) + ".lock").touch()
+        snap = {"hosts": [], "regs": []}
+        for h in config.active_hosts():
+            status = dict(t=self.now, host=h["id"], caps=list(self.m.CAPS))
+            raw = ("\n" + overview.SEP + "\n").join([json.dumps(status), "", "", str(int(self.now)), "", "", "", "", ""])
+            snap["hosts"].append(overview._host_entry(h, raw, None, False, None, state.state_dir(), self.now))
+        state.save_json(state.state_dir() / "snapshot.json", snap)
+        self.enterContext(mock.patch.object(joint, "_exchange", self.exchange))
+
+    def exchange(self, home, req):
+        self.assertEqual(home, str(self.home))
+        return self.m.queue.joint_update(req, lease.ident(), self.now + lease.TTL, self.hosts.now)
+
+    def register(self, *lines, par=1, pools="auto"):
+        self.path = self.root / "jobs.txt"
+        state.write_atomic(self.path, f"# labmon: par={par}\n" + "\n".join(lines) + "\n")
+        reg = joint.register("demo", str(self.root), self.path.name, pools)
+        self.rid = reg["joint"]["id"]
+        self.push()
+        self.q, = self.a.registry()
+        self.st = Path(self.q["state"])
+
+    def push(self, pool_map=None):
+        owners = {"owner": {"demo": "x", "other": "y"}}
+        _, put = overview._to_worker([], self.now, owners, state.snapshot(), pool_map=pool_map)
+        for h in config.active_hosts():
+            w = self.hosts.ws.get(h["id"])
+            if w:
+                sched = put(h)["sched.json"]
+                state.save_json(Path(w.p.sched), sched)
+
+    def race(self, *names):
+        barrier = threading.Barrier(len(names))
+        def run(pair):
+            w, name = pair
+            q, = w.registry()
+            barrier.wait(timeout=5)
+            return self.m.claim_try(q, name, w.host, self.now)
+        with ThreadPoolExecutor(max_workers=len(names)) as workers:
+            return list(workers.map(run, zip((self.a, self.b, self.c), names)))
+
+    def test_single_attempt(self):
+        self.register("one|true # gpus=0", pools=["A", "B"])
+        self.assertFalse(self.c.registry())
+        results = self.race("one", "one")
+        self.assertCountEqual([(att, raced) for att, _, raced in results], [(1, False), (None, True)])
+        self.assertEqual(json.loads((self.st / "attempts.json").read_text()), {"one": 1})
+        cur, = self.m.read_current(self.q["state"])
+        self.assertEqual(cur[1], 0)
+        self.assertIn(cur[3], [self.a.host, self.b.host])
+        self.assertTrue(self.m.confirm_claim(self.q, "one", cur[3], 1, 123))
+        self.assertFalse(self.m.confirm_claim(self.q, "one", self.c.host, 1, 456))
+
+    def test_parallel_start_and_lower_limit(self):
+        self.register("one|true", "two|true", "three|true", par=2)
+        results = self.race("one", "two", "three")
+        self.assertEqual(sum(bool(a) for a, _, _ in results), 2)
+        cur = self.m.read_current(self.q["state"])
+        self.assertEqual([c[1] for c in cur], [0, 0])
+        state.write_atomic(self.path, self.path.read_text().replace("par=2", "par=1"))
+        name, _, _, host, att = cur[0]
+        self.assertTrue(self.m.settle(self.q, name, 0, host, att))
+        self.assertTrue(self.m.claim_try(self.q, name, self.a.host, self.now)[2])
+        self.assertEqual(len(self.m.read_current(self.q["state"])), 1)
+
+    def test_recheck_lease_lock_and_revoked_grant(self):
+        self.register("one|true # gpus=0", "two|true # gpus=0")
+        def blocked():
+            files = [self.st / k for k in ("current", "attempts.json")]
+            before = [f.read_bytes() for f in files]
+            self.assertIsNone(self.m.claim_try(self.q, "two", self.a.host, self.now)[0])
+            self.assertEqual(before, [f.read_bytes() for f in files])
+        with mock.patch.object(self.m.osutil, "lock_file", side_effect=OSError("锁不可用")):
+            blocked()
+        with mock.patch.object(self.m.queue, "reg_lock", side_effect=OSError("登记锁不可用")) as lock:
+            blocked()
+            self.assertTrue(lock.call_args.kwargs["required"])
+        before = self.lease.read_text()
+        state.save_json(self.lease, dict(holder=lease.ident(), renew=1, ttl=1))
+        blocked()
+        state.write_atomic(self.lease, before)
+        for path in (self.st / "current", self.st / "attempts.json", Path(self.q["file"])):
+            text = path.read_text()
+            state.write_atomic(path, "损坏")
+            blocked()
+            state.write_atomic(path, text)
+        with joint.change(pools={"A"}):
+            blocked()
+            r = self.m.queue_req(self.q, self.m.next_jobs(self.q)[0])
+            self.assertIsNotNone(self.a.start(self.q, r, []))
+            self.assertFalse(self.a.running)
+        blocked()
+        self.push()
+        fresh, = self.a.registry()
+        self.assertGreater(fresh["generation"], self.q["generation"])
+        self.assertEqual(self.m.claim_try(fresh, "one", self.a.host, self.now)[0], 1)
+
+    def test_authorization_cannot_fall_back_to_domain(self):
+        self.register("one|true # gpus=0", pools=["A", "B"])
+        with mock.patch.object(self.m.common, "CAPS", []):
+            self.assertFalse(self.a.registry())
+            self.assertIsNone(self.m.claim(self.q, "one", self.a.host, self.now)[0])
+        with joint.change(pools={"A"}, deleted={"A"}):
+            pass
+        self.assertFalse(self.a.registry())
+        self.assertIsNone(self.m.claim(self.q, "one", self.a.host, self.now)[0])
+        self.push()
+        self.assertFalse(self.a.registry())
+        q, = self.b.registry()
+        self.assertEqual(self.m.claim(q, "one", self.b.host, self.now)[0], 1)
+
+    def test_frozen_verify_and_late_result(self):
+        self.register("one|true # gpus=0", "two|true # gpus=0 after=one", "three|true # gpus=0 afterany=one")
+        self.assertEqual(self.m.claim(self.q, "one", self.a.host, self.now)[0], 1)
+        q, = self.b.registry()
+        self.b.peer_st = {self.a.host: {"t": self.now + 3600, "running": []}}
+        self.assertEqual(self.b.shared_round(q, self.m.list_jobs(q)), (None, []))
+        cfg = dict(root=q["root"], jobs=q["jobs"], project="demo", shared=True, force=True, names=["one"])
+        for op in ("queue_retry", "queue_rm"):
+            self.assertEqual(self.m.ops.run_op(op, cfg)["code"], 409)
+        self.assertTrue(self.m.claim_try(q, "two", self.b.host, self.now)[2])
+        self.b.gone = {self.a.host}
+        self.b.shared_round(q, self.m.list_jobs(q))
+        self.assertTrue((self.st / "one.verify").exists())
+        self.b.queue_durs([q])
+        self.b.dep_state([q], self.now)
+        for any_ok in (True, False):
+            self.assertFalse(self.b.dep_met(("demo", "one", any_ok)))
+        self.assertTrue(self.m.ops.run_op("queue_retry", dict(cfg, force=False))["ok"])
+        self.assertEqual(self.m.claim(q, "one", self.b.host, self.now)[0], 2)
+        (self.st / "one.a1.rc").write_text("1")
+        self.assertFalse(self.m.settle(q, "one", 0, self.a.host, 1, [(".failed", "旧结果")]))
+        self.assertTrue(self.m.settle(q, "one", 0, self.b.host, 2, [(".done", "")]))
+        self.assertFalse((self.st / "one.failed").exists())
+        self.assertTrue((self.st / "one.done").exists())
+
+    def test_offline_requires_matching_exit_code(self):
+        self.register("one|true # gpus=0")
+        self.assertEqual(self.m.claim(self.q, "one", self.a.host, self.now - 600)[0], 1)
+        q, = self.b.registry()
+        for suffix, code in (("a2", "0"), ("a1", "")):
+            (self.st / ("one." + suffix + ".rc")).write_text(code)
+            self.b.shared_round(q, self.m.list_jobs(q))
+            self.assertEqual(len(self.m.queue.joint_current(q)), 1)
+        (self.st / "one.a1.rc").write_text("0")
+        self.b.shared_round(q, self.m.list_jobs(q))
+        self.assertTrue((self.st / "one.done").exists())
+        self.assertFalse(self.m.queue.joint_current(q))
+
+    def test_restart_before_first_status(self):
+        self.register("one|true # gpus=0", "two|true # gpus=0")
+        self.assertEqual(self.m.claim(self.q, "one", self.a.host, self.now)[0], 1)
+        self.assertTrue(self.m.confirm_claim(self.q, "one", self.a.host, 1, 99991))
+        state.save_json(Path(self.a.p.sched), {"pool": "B", "claim": []})
+        w = self.hosts.worker(self.a.host)
+        q, = w.registry()
+        self.assertTrue(q["drain"])
+        with mock.patch.object(self.m.common, "alive", return_value=None):
+            self.assertEqual(w.shared_round(q, self.m.list_jobs(q)), (None, []))
+        self.assertFalse((self.st / "one.verify").exists())
+        with mock.patch.object(self.m.common, "alive", return_value=True):
+            self.assertEqual(w.shared_round(q, self.m.list_jobs(q)), (None, []))
+        j, = w.running.values()
+        self.assertEqual((j["pool"], j["generation"], j["attempt"]), ("A", self.q["generation"], 1))
+        self.assertIsNone(self.m.claim(q, "two", w.host, self.now)[0])
+        w.running.clear()
+
+    def test_launch_restart_after_revocation_and_proxy(self):
+        self.register("one|true # gpus=0", "two|true # gpus=0")
+        self.a.tick(self.a.registry(), True)
+        self.assertEqual(wait_job_done(self.a, self.q, "one"), "0")
+        st = json.loads(Path(self.a.p.status).read_text())
+        self.assertTrue(self.m.consumes(st, "domain", "demo", joint=self.q["joint"]))
+        self.assertEqual(st["running"][0]["pool"], "A")
+        state.save_json(Path(self.a.p.sched), {"pool": "B", "claim": []})
+        restarted = self.hosts.worker(self.a.host)
+        drain, = restarted.registry()
+        self.assertTrue(drain["drain"])
+        restarted.tick([drain], True)
+        self.assertTrue((self.st / "one.done").exists())
+        self.assertFalse(self.m.read_current(self.q["state"]))
+        r = json.loads(Path(restarted.p.usage).read_text())
+        self.assertEqual((r["pool"], r["generation"], r["attempt"]), ("A", self.q["generation"], 1))
+        self.assertFalse(restarted.registry())
+        q, = self.b.registry()
+        self.assertEqual(self.m.claim(q, "two", self.b.host, self.now)[0], 1)
+        (self.st / "two.a1.rc").write_text("0")
+        qc, = self.c.registry()
+        self.c.gone = {self.b.host}
+        self.c.shared_round(qc, self.m.list_jobs(q))
+        proxy = json.loads(Path(self.b.p.usage).read_text())
+        self.assertEqual((proxy["pool"], proxy["proxy"], proxy["joint"]), ("B", self.c.host, self.rid))
+
+    def prep(self, w, ngpu=1, gb=48):
+        w.info = gpu_info(w.host, ngpu, total_mb=gb * 1024)
+        q, = w.registry()
+        _, reqs = w.requests([q], False, pol=w.policy())
+        r, = reqs
+        w.queue_durs([q])
+        return w.prep(r, self.hosts.now(), {})
+
+    def test_floor_history_and_fit(self):
+        self.register("one|true # vram=30 tag=train")
+        w = self.a
+        self.assertTrue(self.prep(w, gb=11)["stall"])
+        for peak in (4, 40):
+            w.hist = [usage_row("one", "demo", self.now - 600, self.now - 5, tag="train", gpus=["card"],
+                                vram_peak=peak * 1024, vram_card_peak=peak * 1024)]
+            r = self.prep(w, gb=11)
+            self.assertAlmostEqual(r["est"]["vram"], peak * 1.1)
+            self.assertTrue(r["stall"])
+            self.assertIsNotNone(w.place(r, w.snapshot({})))
+            host, q, cmd = self.m.list_row(self.m.known_lists(w.p), "one", "demo")
+            self.assertEqual(host, "domain")
+            fh = self.m.FitHost(w.host, {"info": w.info, "gpu_procs_ok": True}, w.hist, {})
+            self.assertIsNone(fh.open(*fh.req(q, "one", cmd, None), self.now)[0])
+            self.assertTrue(fh.last_nofit)
+        self.assertFalse(self.prep(self.b)["stall"])
+
+    def test_missing_vram_or_model_restriction(self):
+        self.register("one|true")
+        self.assertIn("vram", self.prep(self.a)["stall"])
+        state.write_atomic(self.path, "one|true # gpu=ModelX vram=4\n")
+        self.assertIn("型号", self.prep(self.a)["stall"])
+
+    def test_multicard_and_single_reservation(self):
+        self.register("one|true # vram=30 gpus=2")
+        for w, n, gb in ((self.a, 1, 48), (self.b, 2, 11)):
+            r = self.prep(w, n, gb)
+            r["since"] -= 7200
+            self.assertTrue(r["stall"])
+            pol = w.policy()
+            w.assign_pool_holds([r], {}, self.now, pol)
+            out = self.m.admit([r], set(), pol, {}, self.now, lambda x: w.place(x, w.snapshot({})))
+            self.assertFalse(out[0][2].get("barrier"))
+            self.assertFalse(w.excl_hold)
+            self.assertFalse(r.get("wait_pool"))
+        r = self.prep(self.c, 2)
+        self.c.assign_pool_holds([r], {}, self.now, self.c.policy())
+        self.assertEqual(r["wait_pool"], "C")
+        cards, _, _ = self.m.place(self.c.as_job(r), self.c.snapshot({}), self.now)
+        self.assertEqual(len(cards), 2)
+
+    def peer(self, w, gb):
+        r = self.prep(w, 2, gb)
+        w.gp_ok = True
+        w.shv = w._make_room(w.snapshot({}), [], self.now, None, set(), {}, None)
+        w.shq = {self.rid: {"take": True}}
+        w.write_status([r["q"]], [], {}, w.policy(), {}, self.now)
+        return json.loads(Path(w.p.status).read_text())
+
+    def test_reservation_uses_eligible_peer_only(self):
+        self.register("one|true # vram=30 gpus=2 exclusive=gpu")
+        w = self.a
+        r = self.prep(w, 2)
+        r["since"] -= 7200
+        w._add_running(running_entry("busy", "other", [w.info["gpus"][0]["uuid"]], t0=self.now), new=True)
+        w.peer_st = {self.b.host: self.peer(self.b, 11), self.c.host: self.peer(self.c, 48)}
+        pol = w.policy()
+        st = w.peer_st[self.c.host]
+        pk, _ = self.m.pool_hold_key(self.q, "one")
+        self.assertTrue(self.m.host_can_hold(st, "domain", "demo", pk, "one", now=self.now, joint_q=self.q))
+        self.assertEqual(self.m.host_ready_wait(self.m.room_run_snap(st, self.now), w.as_job(r), self.now), (0, 0))
+        w.assign_pool_holds([r], {}, self.now, pol)
+        self.assertEqual((r.get("no_hold"), r.get("wait_pool")), (self.c.host, "C"))
+        self.assertIsNotNone(w.place(r, w.snapshot({})))
+        self.assertFalse(w.excl_hold)
+        low = self.prep(self.b, 2, 11)
+        self.b.assign_pool_holds([low], {}, self.now, self.b.policy())
+        self.assertFalse(low["wait_pool"])
+        self.assertEqual(self.m.queue._read_wait(self.q)["one"]["pool"], "C")
+        w.peer_st[self.c.host]["gate"]["on"] = True
+        w.assign_pool_holds([r], {}, self.now, pol)
+        self.assertEqual(r["wait_pool"], "A")
+        self.assertFalse(r.get("no_hold"))
+
+    def test_unique_wait_and_non_owner_launch(self):
+        self.register("one|true # vram=6 exclusive=gpu")
+        rows = []
+        for w in (self.a, self.b):
+            r = self.prep(w)
+            pol = w.policy()
+            j = running_entry("busy", "other", [w.info["gpus"][0]["uuid"]], t0=self.now)
+            w._add_running(j, new=True)
+            w.assign_pool_holds([r], {}, self.now, pol)
+            rows.append((w, r, pol, j))
+        self.assertEqual([r.get("wait_pool") for _, r, _, _ in rows], ["A", "A"])
+        self.assertEqual(rows[1][1]["no_hold"], self.a.host)
+        self.assertFalse(self.m.wait_gpu_projs([rows[0][1]]))
+        self.hosts.advance(20)
+        for w, r, pol, j in rows:
+            active, w._joint_since = w.competition(self.hosts.now(), pol, [r])
+            w.update_cspans(self.hosts.now(), active)
+            self.assertEqual(active, w is self.a)
+            self.assertEqual(bool(j["use"]["c_spans"]), w is self.a)
+        self.b.running.clear()
+        self.assertIsNone(self.b.place(rows[1][1], self.b.snapshot({})))
+        self.assertEqual(wait_job_done(self.b, self.q, "one"), "0")
+        self.assertFalse(self.a.is_contended(self.hosts.now(), rows[0][2], [rows[0][1]]))
+        self.b.finish(self.q["key"])
+        self.assertEqual(json.loads(Path(self.b.p.usage).read_text())["pool"], "B")
+
+    def test_pool_priority_and_history(self):
+        self.register("one|true # vram=6")
+        projects.put_config("other", 'id = "other"\n', owner="u0")
+        pm = config.pools()
+        pm["B"]["admin_priority"] = True
+        self.push(pm)
+        for w in (self.a, self.b):
+            r = self.prep(w)
+            self.assertEqual(w.policy().get("owner_projects", []), [] if w is self.a else ["other"])
+            other = dict(r, project="other", key="other", name="other", q={})
+            use = {"demo": 1, "other": 10}
+            order = self.m.admit([r, other], set(), w.policy(), use, self.now, lambda _: ("忙", True), cuse=use)
+            self.assertEqual(order[0][0]["project"], "demo" if w is self.a else "other")
+        q = self.q
+        j = running_entry("one", "demo", ["card"], t0=self.now - 60, root=q["root"], jobs=q["jobs"])
+        j.update(pool="A", generation=q["generation"], joint=q["key"], attempt=3)
+        j["use"].update(gpu_s=60, gpu_t=self.now, c_spans=[[self.now - 60, self.now]], c_gpu_s=60)
+        rec = self.b.usage_rec(j, "0", None, False, now=self.now)
+        self.b.hist = [rec]
+        self.assertTrue(all(x["demo"] > 0 for x in self.b.hist_share(self.now, 3600, (), "A")))
+        self.assertEqual(self.b.hist_share(self.now, 3600, (self.b.host,), "B"), ({}, {}))
+        overview._keep_usage(state.state_dir(), self.b.host, [rec], self.now, {})
+        (_, row), = store.query_usage(project="demo")
+        self.assertEqual((row["pool"], row["generation"], row["attempt"], row["c_gpu_s"]), ("A", q["generation"], 3, 60))

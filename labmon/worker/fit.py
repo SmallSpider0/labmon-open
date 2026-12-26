@@ -25,6 +25,10 @@ def known_lists(p):
         ph = os.path.basename(os.path.dirname(d))
         if _P.is_shared_host(ph):
             out += [(ph, dict(q, shared=_P.source_of(ph)), _Q.list_jobs(q)) for q in _Q.registry(d)[0]]
+    view = _FitView(p, {})
+    pol = view.policy()
+    allowed = _P.allowed_projects(pol, os.environ.get("LABMON_RESTRICT_PROJECTS") == "1")
+    out.extend((_P.DOMAIN, q, _Q.list_jobs(q)) for q in _Q.joint_queues(p.host, pol, allowed))
     return out
 
 
@@ -338,8 +342,9 @@ class FitHost:
             k = _P.k_now([c], S["jobs"])     # 与 worker 同口径：这台的型号、在跑同类按进度估的（eta.json）
             d = _S.duration(self.hist, r, self.model(), k, self.runs(r), resets=self.resets)
             util = next(y["util"] for y in self.cards if y["uuid"] == c["uuid"])
+            need_mb = _S.card_need(x, c) if x.get("vram_floor") else _S.need_mb(x["vram"])
             say = "卡 %s 可用 %.1f GiB，要 %.1f GiB（%s，含另留的 1 GiB）；近 10 分钟利用率 %s%s%s" % (
-                ",".join(str(y["i"]) for y in cs), free[c["uuid"]] / 1024, _S.need_mb(x["vram"]) / 1024, x["src"], "%d%%" % util if util is not None else "—",
+                ",".join(str(y["i"]) for y in cs), free[c["uuid"]] / 1024, need_mb / 1024, x["src"], "%d%%" % util if util is not None else "—",
                 "；它单跑时利用率约 %d%%" % e["util"] if e["util"] is not None else "", "；同卡 %d 条时约要 %.0f 分钟（%s）" % (k, d["min"], d["src"]) if d else "")
         else:
             say = "不用 GPU，内存要 %.0f GiB（%s）、%d 核（%s）" % (rneed, rsrc, need, csrc)
