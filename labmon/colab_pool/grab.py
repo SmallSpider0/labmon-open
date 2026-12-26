@@ -51,7 +51,7 @@ from .pools import (
     need_pool_owner, save_drive_summary,
 )
 from .provider import (
-    public_assignment, launch_action,
+    public_assignment, launch_action, _sample_order,
     _advance_sample_watermark_in_tx, _ensure_lease_owner_checked_in_tx, flush_pool_side_effects,
     is_pool_dispatch_frozen,
 )
@@ -1194,6 +1194,7 @@ def _repeat_heartbeat_reply(pid: str, owner: str, now: float, hb_rec: Mapping[st
         "server_t": round(now, 3),
         "usage_saved": None,
         "drive_saved": None,
+        "sync_exchange_ok": False,
         "duplicate_sample": bool(hb_rec.get("duplicate_sample")),
         "stale_sample": bool(hb_rec.get("stale_sample")),
         "reconciled": [],
@@ -1269,6 +1270,23 @@ def _save_reconciled_sample_in_tx(
                               provider_id=provider_id, boot_id=boot_id)
 
 
+def _merge_inflight_baselines(grab, inflight, heartbeat):
+    """已核对的采样仍有在途申请，后续须用更新的列表证明申请落空。"""
+    if not inflight:
+        return False
+    baseline = _norm_provider_baseline(heartbeat)
+    changed = False
+    for task in grab["tasks"]:
+        attempt = task.get("attempt")
+        if not isinstance(attempt, dict) or attempt.get("op_id") not in inflight:
+            continue
+        merged = _merge_provider_baseline(attempt.get("prov_base"), baseline)
+        if _has_provider_baseline(merged) and merged != attempt.get("prov_base"):
+            attempt["prov_base"] = merged
+            changed = True
+    return changed
+
+
 def handle_provider_heartbeat(
     pool_id: str,
     body: Mapping[str, Any],
@@ -1301,6 +1319,8 @@ def handle_provider_heartbeat(
     usage_saved, drive_saved = _save_heartbeat_metrics(pid, owner, now, body)
 
     assignments: list[dict[str, Any]] = []
+    deferred: set[str] = set()
+    exchange_changed = None
     accepted: list[str] = []
     reconciled_results: list[dict[str, Any]] = []
     resolved_creates: list[str] = []
@@ -1314,14 +1334,17 @@ def handle_provider_heartbeat(
             row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
             if row is not None:
                 pstate, grab = _pool_grab(row)
-                # 心跳处理前先执行统一切主检测，彻底堵死新主首次心跳先于 tick 完成对账放行
-                sw_hb, _ = _ensure_lease_owner_checked_in_tx(grab, LS.ident(), now, pid=pid, owner=str(row[1]), events=events)
                 hb_snap_seq = int(hb_rec.get("snapshot_seq") or 0) or None
                 hb_skey = str(hb_rec.get("sample_key") or "") or None
                 hb_sseq = int(hb_rec.get("sample_seq") or 0) or None
                 hb_boot = str(hb_rec.get("boot_id") or "") or None
                 hb_obs = hb_rec.get("observed_at")
                 hb_has_id = bool(hb_rec.get("has_sample_identity"))
+                fresh, _ = _sample_order(grab, pid, hb_skey, hb_sseq, provider_id, hb_boot, hb_obs, hb_has_id,
+                                         snapshot_seq=hb_snap_seq)
+            if row is not None and fresh:
+                # 心跳处理前先执行统一切主检测，彻底堵死新主首次心跳先于 tick 完成对账放行
+                sw_hb, _ = _ensure_lease_owner_checked_in_tx(grab, LS.ident(), now, pid=pid, owner=str(row[1]), events=events)
                 _, sync_changed, _gone = _sync_warm_cards_from_sessions(
                     grab, hb_rec.get("sessions") or [], now,
                     pid=pid,
@@ -1339,16 +1362,9 @@ def handle_provider_heartbeat(
                 )
                 accepted, rec_changed = _consume_guard_events(grab, body, events, pid)
                 from . import sync
-                rec_changed |= sync.exchange(conn, pid, grab, hb_rec, body, now, assignments, events)
-                if hb_inflight and hb_has_id:
-                    hb_cur_base = _norm_provider_baseline({"boot_id": hb_boot, "sample_seq": hb_sseq, "observed_at": hb_obs})
-                    for gt in grab["tasks"]:
-                        att_i = gt.get("attempt") if isinstance(gt, dict) and isinstance(gt.get("attempt"), dict) else None
-                        if att_i is not None and str(att_i.get("op_id") or "").strip() in hb_inflight:
-                            merged_i = _merge_provider_baseline(att_i.get("prov_base"), hb_cur_base)
-                            if _has_provider_baseline(merged_i) and merged_i != att_i.get("prov_base"):
-                                att_i["prov_base"] = merged_i
-                                rec_changed = True
+                exchange_changed = sync.exchange(conn, pid, grab, hb_rec, body, now, assignments, events, deferred=deferred)
+                rec_changed |= bool(exchange_changed)
+                rec_changed |= _merge_inflight_baselines(grab, hb_inflight, hb_rec)
                 for gt in grab["tasks"]:
                     if gt.get("status") == "needs_reconcile":
                         r_out = _reconcile_task_with_sessions_in_tx(
@@ -1378,6 +1394,8 @@ def handle_provider_heartbeat(
                     has_sample_identity=hb_has_id, provider_id=str(provider_id), snapshot_seq=hb_snap_seq,
                     sample_key=hb_skey, sample_seq=hb_sseq, boot_id=hb_boot, observed_at=hb_obs,
                 )
+        if row is not None and not fresh:
+            return _repeat_heartbeat_reply(pid, owner, now, dict(hb_rec, stale_sample=True))
         flush_pool_side_effects(pid, t=now)
         if events:
             log_events(events, now)
@@ -1400,6 +1418,7 @@ def handle_provider_heartbeat(
         "reconcile_accepted": bool(hb_rec.get("reconciled")),
         "guard_bindings": bindings, "web_bindings": adopted,
         "accepted_guard_event_ids": accepted, "sync_assignments": assignments,
+        "sync_exchange_ok": exchange_changed is not None, "sync_deferred": sorted(deferred),
         **public_assignment(pool, hb_rec),
         "tick": (tick_out.get("pools") or {}).get(pid),
         "pool_members": list(pool["members"]) if pool else [owner],

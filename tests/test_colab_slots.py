@@ -1387,8 +1387,7 @@ class SlotLifecycle(_SlotFixture, MediumTest):
 
     def test_prepared_append_cancel_after_first_exits(self):
         from labmon.colab_pool import sync
-        from labmon.colab_auto_sync import AutoSync
-        from unittest.mock import Mock
+        from tests.test_colab_auto_sync import _cancel_client
         self.change_card(lambda db, state, vm: vm.update(vm_launch_op_id="launch"))
         plan = dict(mode="auto", version=1, relative_dir="demo", binding_id="key", binding_generation=1, pull=True)
         with patch.object(leases.DP, "plan_for", return_value=plan):
@@ -1411,19 +1410,14 @@ class SlotLifecycle(_SlotFixture, MediumTest):
                 db, self.pid, state, dict(sync_protocol=1), dict(sync_receipts=receipts), self.now+70, jobs))
             return jobs
         job, = exchange([])
-        host = Mock()
-        local = {}
-        host.state.managed_sessions.side_effect = lambda: {self.hid: local}
-        host.state.note_managed_session.side_effect = lambda name, data: local.update(data)
+        host, cancel = _cancel_client(self, job, root)
         def remote(name, current, *, deadline=None, **control):
             if not control:
                 return guard.read_guard_state(root)
             return dict(accepted=guard.update_control(root, dict(current, **control), 71))
-        host._vm_status.side_effect = remote
-        client = AutoSync(host)
-        self.addCleanup(client.pool.shutdown)
-        client.step(job)
-        receipt, = client.receipts()
+        host._vm_status = remote
+        host.auto_sync.step(cancel)
+        receipt, = host.auto_sync.receipts()
         self.assertEqual(exchange([dict(receipt, lease_gen=7)]), [job])
         self.assertFalse(exchange([receipt]))
         self.assertNotIn("append_cancel", self.card_from_disk())

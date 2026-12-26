@@ -4,6 +4,8 @@ from __future__ import annotations
 import http.client
 import json
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from unittest import mock
@@ -60,6 +62,88 @@ def _seed_accounts_and_projects(tc) -> None:
     write_atomic(CF.hosts_file(), '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.1"\nusers = ["alice", "bob"]\n')
     PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "项目 A"\n', owner="alice")
     PJ.put_config("proj-b", 'id = "proj-b"\ntitle = "项目 B"\n', owner="bob")
+
+
+class ProviderCommitTest(MediumTest):
+    pid = "colab:pool1"
+
+    def setUp(self):
+        fixtures.isolated(self)
+        self.beat(1)
+
+    def beat(self, seq, *, pid=None, boot="a", **fields):
+        body = dict(sessions=[], sample_id=f"{boot}-{seq}", sample_seq=seq, boot_id=boot,
+                    observed_at=T0 + seq, inflight_ops=["launch"] if seq == 3 else [])
+        return AG.provider_record_heartbeat(pid or self.pid, {**body, **fields}, provider_id="p", t=T0 + seq)
+
+    def race(self, first, second):
+        """阻塞首次原子替换。另一池须先完成，同池第二次写须看到首次提交。"""
+        paused, resume, entered = threading.Event(), threading.Event(), threading.Event()
+        path = AG._provider_state_file(self.pid)
+
+        def save(target, value):
+            if target == path and not paused.is_set():
+                paused.set()
+                self.assertTrue(resume.wait(5))
+            save_json(target, value)
+
+        def overlap():
+            entered.set()
+            return self.beat(second)
+
+        with mock.patch.object(AG, "save_json", save), ThreadPoolExecutor(max_workers=3) as pool:
+            early = pool.submit(self.beat, first)
+            try:
+                self.assertTrue(paused.wait(3))
+                late = pool.submit(overlap)
+                self.assertTrue(entered.wait(3))
+                other = pool.submit(self.beat, 1, pid="colab:pool2")
+                self.assertEqual(other.result(timeout=3)["snapshot_seq"], 1)
+            finally:
+                resume.set()
+            records = early.result(), late.result()
+        current = AG.provider_status(self.pid, t=T0 + 4, strict_read=True)
+        self.assertEqual((current["sample_seq"], current["inflight_ops"]), (3, ["launch"]))
+        self.assertEqual(current["snapshot_seq"], records[1]["snapshot_seq"])
+        return records
+
+    def test_late_sample_cannot_replace_newer_inflight(self):
+        new, late = self.race(3, 2)
+        self.assertTrue(late["stale_sample"])
+        self.assertEqual((new["snapshot_seq"], late["snapshot_seq"]), (2, 2))
+
+    def test_concurrent_replay_counts_once(self):
+        new, replay = self.race(3, 3)
+        self.assertTrue(replay["duplicate_sample"])
+        self.assertEqual((new["snapshot_seq"], replay["snapshot_seq"]), (2, 2))
+
+    def test_online_refresh_cannot_replace_new_sample(self):
+        replay, new = self.race(1, 3)
+        self.assertTrue(replay["duplicate_sample"])
+        self.assertEqual((replay["snapshot_seq"], new["snapshot_seq"]), (1, 2))
+
+    def test_distinct_samples_advance_snapshot_once_each(self):
+        old, new = self.race(2, 3)
+        self.assertEqual((old["snapshot_seq"], new["snapshot_seq"]), (2, 3))
+
+    def test_unconfirmed_sample_cannot_erase_inflight(self):
+        self.beat(3)
+        missing = self.beat(4, sample_id=None)
+        self.assertEqual((missing["sample_seq"], missing["inflight_ops"]), (3, ["launch"]))
+        failed = self.beat(5, sessions_ok=False, sessions_complete=False)
+        self.assertEqual((failed["snapshot_seq"], failed["inflight_ops"]), (2, ["launch"]))
+        pending = self.beat(6, reconciled=False, inflight_ops=["stop"])
+        self.assertEqual(set(pending["inflight_ops"]), {"launch", "stop"})
+        self.assertEqual(self.beat(7)["inflight_ops"], [])
+
+    def test_restart_resets_clock_and_rejects_retired_boot(self):
+        self.beat(3)
+        fresh = self.beat(1, boot="b", observed_at=T0 - 60, inflight_ops=["stop"])
+        self.assertEqual((fresh["sample_seq"], fresh["snapshot_seq"]), (1, 3))
+        late = self.beat(4)
+        self.assertTrue(late["stale_sample"])
+        self.assertEqual((late["boot_id"], late["inflight_ops"]), ("b", ["stop"]))
+        self.assertEqual(self.beat(2, boot="b")["snapshot_seq"], 4)
 
 
 class SessionIdentityTest(MediumTest):

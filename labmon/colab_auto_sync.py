@@ -44,13 +44,15 @@ def _same_assignment(current, job):
 
 
 def _pending(receipt, job):
-    if not job or any(receipt.get(k) != job.get(k) for k in (*IDENTITY, "vm_launch_op_id", "job_id")):
+    if not job or job.get("drive_stage") in ("expired", "confirmed"):
+        return False
+    if any(receipt.get(k) != job.get(k) for k in (*IDENTITY, "vm_launch_op_id", "job_id")):
         return False
     if receipt["state"] == "ready" and job.get("public"):
         if receipt.get("public_key") != DS.public_key(job["pool_id"], job["public_binding"]):
             return False
     if receipt["state"] == "verified":
-        return (job["drive_stage"] not in ("preparing", "cancel_prepare", "confirmed")
+        return (job["drive_stage"] not in ("preparing", "cancel_prepare")
                 and _same_assignment(receipt.get("assignment"), job) and DS.valid_delivery(receipt))
     return job["drive_stage"] == ("cancel_prepare" if receipt["state"] == "prepare_cancelled" else "preparing")
 
@@ -61,8 +63,20 @@ def _saved_receipt(local, job):
     return receipt if receipt and _pending(receipt, job) else None
 
 
+def _same_grant(current, job):
+    """普通续期沿用授权，撤销、暂停或切换准备阶段后不再沿用。"""
+    return (_same_assignment(current, job)
+            and (current["drive_stage"] == "cancel_prepare") == (job["drive_stage"] == "cancel_prepare")
+            and (current["drive_stage"] == "preparing") == (job["drive_stage"] == "preparing"))
+
+
+def _wire_receipt(receipt):
+    return {k: v for k, v in receipt.items() if k != "assignment"}
+
+
 def _same_stage(current, job):
-    return _same_assignment(current, job) and all(current.get(k) == job.get(k) for k in ("verified", "drive_stage"))
+    return (_same_assignment(current, job) and current.get("_grant") is job.get("_grant")
+            and all(current.get(k) == job.get(k) for k in ("verified", "drive_stage")))
 
 
 def _sync_key(job):
@@ -185,11 +199,28 @@ class AutoSync:
             return name in self.current or (name, aid) in self.current
 
     def receipts(self):
-        return [{k: v for k, v in receipt.items() if k != "assignment"} for r in self.host.state.managed_sessions().values()
+        return [_wire_receipt(receipt) for r in self.host.state.managed_sessions().values()
                 for receipt in [r.get("sync_receipt"), *(r.get("slot_receipts") or {}).values()] if receipt][:16]
 
-    def reconcile(self, jobs, sessions):
-        """只信任最新获准的会话、端点和租约，不从磁盘上的旧计划自行派发。"""
+    def _consume_receipts(self, local, plans, sent, deferred):
+        """只清本轮已上报、已结清或撤销的回执。传输授权另按本地会话复核。"""
+        def keep(receipt, key):
+            return (receipt["attempt_id"] in deferred or (sent is not None and _wire_receipt(receipt) not in sent)
+                    or _pending(receipt, plans.get(key)))
+
+        for name, here in local.items():
+            slots = here.get("slot_receipts") or {}
+            pending = {aid: r for aid, r in slots.items() if keep(r, (name, aid))}
+            updates = {}
+            if pending != slots:
+                updates["slot_receipts"] = pending
+            if here.get("sync_receipt") and not keep(here["sync_receipt"], name):
+                updates["sync_receipt"] = None
+            if updates:
+                self.host.state.note_managed_session(name, updates)
+
+    def _allowed_jobs(self, jobs, sessions, deferred):
+        """本地会话身份只决定能否执行，不能用于推断看板已消费回执。"""
         host = self.host
         local = host.state.managed_sessions()
         cards = {**{job["session_name"]: job for job in jobs if job.get("pool_id") == host.pool_id}, **host._session_cards()}
@@ -199,7 +230,7 @@ class AutoSync:
             name = job["session_name"]
             here = local.get(name, {})
             endpoint = here.get("endpoint") or job.get("endpoint")
-            if job.get("mode") != "auto" or job.get("drive_stage") in ("expired", "confirmed"):
+            if job.get("attempt_id") in deferred or job.get("mode") != "auto" or job.get("drive_stage") in ("expired", "confirmed"):
                 continue
             if (not host._is_owned_locally(name, job) or not endpoint or endpoint != indexed.get(name, {}).get("endpoint")
                     or not job.get("vm_launch_op_id") or job.get("pool_id") != host.pool_id):
@@ -210,26 +241,31 @@ class AutoSync:
             if indexed[name].get("name") == "?":
                 host._remember_endpoint(name, endpoint, cards)
             allowed[_sync_key(job)] = dict(job, deadline=time.monotonic()+job.get("remaining_s", 1800))
+        return allowed
+
+    def reconcile(self, jobs, sessions, *, sent=None, deferred=()):
+        """None 暂停授权并保留回执，已确认的列表才可结清旧计划。"""
+        host = self.host
+        allowed = self._allowed_jobs(jobs, sessions, deferred) if jobs and host.reconciled else {}
         with self.lock:
+            if jobs is None or not host.reconciled:
+                self.current = {}
+                self.retry.clear()
+                self._finishing_since.clear()
+                return
+            for key, job in allowed.items():
+                previous = self.current.get(key)
+                job["_grant"] = previous.get("_grant") if _same_grant(previous, job) else object()
             self.retry = {name: value for name, value in self.retry.items()
                           if name in allowed and _same_stage(self.current.get(name), allowed[name])}
             self._finishing_since = {name: value for name, value in self._finishing_since.items() if name in allowed}
             self.current = allowed
             # 与上传落盘串行，避免旧快照覆盖刚写入的邻槽回执。
             local = host.state.managed_sessions()
-            for name, here in local.items():
-                slots = here.get("slot_receipts") or {}
-                pending = {aid: r for aid, r in slots.items() if _pending(r, allowed.get((name, aid)))}
-                if pending != slots:
-                    host.state.note_managed_session(name, dict(slot_receipts=pending))
-                receipt = here.get("sync_receipt")
-                if receipt and not _pending(receipt, allowed.get(name)):
-                    host.state.note_managed_session(name, {"sync_receipt": None})
-            if not host.reconciled:
-                return
+            self._consume_receipts(local, {_sync_key(job): job for job in jobs}, sent, deferred)
             for name, job in sorted(allowed.items(), key=lambda pair: pair[1]["drive_stage"] == "running"):
                 pending = _saved_receipt(local.get(job["session_name"], {}), job)
-                if pending and (job["drive_stage"] == "preparing" or
+                if pending and (job["drive_stage"] in ("preparing", "cancel_prepare") or
                                 pending["state"] == "verified" and job.get("verified") != self.proof(pending)):
                     continue
                 accept_only = bool(pending and pending["state"] == "verified" and job.get("verified") == self.proof(pending))
@@ -251,9 +287,7 @@ class AutoSync:
         now = self.current.get(_sync_key(job))
         return (self.host.reconciled and not self.host.stop_ev.is_set() and now is not None
                 and time.monotonic() < min(now["deadline"], job["deadline"])
-                and (now["drive_stage"] == "cancel_prepare") == (job["drive_stage"] == "cancel_prepare")
-                and (now["drive_stage"] == "preparing") == (job["drive_stage"] == "preparing")
-                and _same_assignment(now, job))
+                and now.get("_grant") is job.get("_grant") and _same_grant(now, job))
 
     def _work(self, key, job):
         name = job["session_name"]
@@ -302,9 +336,9 @@ class AutoSync:
         receipt = dict(info, state=state, **fields)
         name = job["session_name"]
         with self.lock:
+            if not self._authorized(job):
+                return False
             if state == "verified":
-                if not self._authorized(job):
-                    return False
                 # 计划绑定的成员根与产物目录是两个不同的 folder_id。前者只留在本地。
                 receipt["assignment"] = {k: job.get(k) for k in _ASSIGNMENT}
             if job.get("shared_slot"):
@@ -354,7 +388,7 @@ class AutoSync:
         name = job["session_name"]
         with self.lock:
             current = self.current.get(_sync_key(job))
-            if not _same_assignment(current, job) or current.get("verified") != proof:
+            if not self._authorized(job) or current.get("verified") != proof:
                 return
             local = self.host.state.managed_sessions().get(name, {})
             saved = _saved_receipt(local, current)
@@ -398,6 +432,8 @@ class AutoSync:
                     if prev.get("lease_id") != job["lease_id"] or (not cancel and prev.get("guard_state") != "active"):
                         return
                     control["append_slot"] = True
+                if not self._authorized(job):
+                    return
                 ack = vm_status(dict(local, **prev), "guard_reserve", next_gen=job["lease_gen"], **control)
                 if not ack.get("accepted"):
                     return

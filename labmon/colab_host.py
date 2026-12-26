@@ -736,6 +736,8 @@ class ProviderLocalState:
                     continue
                 if card.get("origin_op_id") in pending or card.get("launch_op_id") in pending:
                     continue
+                if card.get("sync_receipt") or card.get("slot_receipts"):
+                    continue
                 del managed[name]
                 changed = True
             if changed:
@@ -1619,6 +1621,21 @@ class ColabHostDaemon:
         self._public_thread = threading.Thread(target=work, name="colab-public", daemon=True)
         self._public_thread.start()
 
+    def _apply_sync_reply(self, response, sessions, sent, *, complete, generation):
+        """周期心跳和启动对账共用。传输成功、会话对账和同步交换分别确认。"""
+        jobs = response.get("sync_assignments")
+        deferred = response.get("sync_deferred", [])
+        required = (*IDENTITY, "job_id", "session_name", "vm_launch_op_id", "drive_stage")
+        trusted = (complete and self.reconciled and generation == self.recovery.generation
+                   and response.get("ok") is True and response.get("reconcile_accepted") is True
+                   and response.get("sync_exchange_ok") is True
+                   and not response.get("duplicate_sample") and not response.get("stale_sample")
+                   and isinstance(deferred, list) and all(isinstance(aid, str) for aid in deferred)
+                   and isinstance(jobs, list) and all(
+                       isinstance(job, dict) and job.get("pool_id") == self.pool_id and job.get("mode") == "auto"
+                       and all(job.get(k) is not None for k in required) for job in jobs))
+        self.auto_sync.reconcile(jobs if trusted else None, sessions, sent=sent, deferred=deferred)
+
     def send_heartbeat(
         self,
         *,
@@ -1632,6 +1649,7 @@ class ColabHostDaemon:
         sample_seq: int | None = None,
         observed_at: float | None = None,
         managed_before: dict[str, dict[str, Any]] | None = None,
+        sync_receipts: list[dict[str, Any]] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         # Codex R3-P2：慢统计采集（colab usage / Drive 空间扫描）绝不在 _hb_lock 临界区内执行，防止阻塞独立周期心跳保在线
         if include_usage:
@@ -1687,7 +1705,7 @@ class ColabHostDaemon:
                 **self.sharing.report, "sync_protocol": 1,
                 "public_binding": self.sharing.public,
                 "owner_folder_id": self.sharing.runtime[1]["owner_id"] if self.sharing.runtime else None,
-                "sync_receipts": self.auto_sync.receipts(),
+                "sync_receipts": self.auto_sync.receipts() if sync_receipts is None else sync_receipts,
                 "drive_available": bool(self.drive_auth is not None or self.sharing.runtime is not None or CD.has_local_drive_auth()),
                 "inflight_ops": sorted(inflight),
                 "pending_create_ids": list(pending_now),
@@ -1716,7 +1734,13 @@ class ColabHostDaemon:
             cli_info = self._cli_version_snapshot()
             if cli_info:
                 body["colab_cli"] = cli_info
-            code, resp = self.transport.request("POST", "/api/colab/provider/heartbeat", body, timeout=30.0)
+            try:
+                code, resp = self.transport.request("POST", "/api/colab/provider/heartbeat", body, timeout=30.0)
+            except (OSError, ValueError):
+                self.auto_sync.reconcile(None, [])
+                raise
+            if not isinstance(resp, dict):
+                resp = {}
             if code == 200:
                 if not (resp.get("duplicate_sample") or resp.get("stale_sample")):
                     if (resp.get("ok") and eff_ok and "web_bindings" in resp
@@ -1737,7 +1761,6 @@ class ColabHostDaemon:
                         if resp.get("guard_bindings"):
                             self._restore_guard_bindings(resp["guard_bindings"], sessions)
                     self._publish_next(resp.get("public_assignment"))
-                    self.auto_sync.reconcile(resp.get("sync_assignments", []) if body["sessions_complete"] else [], sessions)
                 self.state.guard_events(accepted=resp.get("accepted_guard_event_ids") or ())
                 # P2-1 + Codex R3-P2：仅在服务端显式返回 True 且缓存版本仍匹配本次发送快照时才清除，防误删并发新采样
                 u_ok = resp.get("usage_saved") is True
@@ -1758,6 +1781,9 @@ class ColabHostDaemon:
                         self._targets_at = self.clock()
                     if isinstance(resp.get("pool_members"), list):
                         self._pool_members = [str(m) for m in resp["pool_members"] if m]
+            if not reconciling:
+                self._apply_sync_reply(resp, sessions, body["sync_receipts"], complete=code == 200 and body["sessions_complete"],
+                                       generation=body["recovery_gen"])
         if check_update and code == 200 and body["sessions_complete"]:
             self._try_update(resp)
         return code, resp
@@ -1765,6 +1791,7 @@ class ColabHostDaemon:
     def reconcile_on_startup(self) -> dict[str, Any]:
         """进程启动/重启后先冲刷未送达 ACK，再只读核对 `colab sessions`（采样时刻即刻固化，执行过停卡等变更则强制重采新快照，P0-V03/P1-V10）。"""
         self.reconciled = False
+        self.auto_sync.reconcile(None, [])
         generation, reason = self.recovery.begin_reconcile()
         self._flush_pending_acks()
         managed_before = self.state.managed_sessions()
@@ -1852,8 +1879,9 @@ class ColabHostDaemon:
                 hb_ok = False
                 hb_err = fresh_err
                 _host_log(f"reconcile 停卡后复核失败 error_kind={_fresh_kind}，{fresh_err}")
+        sent = self.auto_sync.receipts()
         code, response = self.send_heartbeat(
-            sessions=hb_sessions, reconciling=True,
+            sessions=hb_sessions, reconciling=True, sync_receipts=sent,
             managed_before=managed_before,
             sessions_ok=hb_ok,
             sessions_error=hb_err,
@@ -1882,7 +1910,7 @@ class ColabHostDaemon:
         _host_log(f"reconcile 供给端对账{outcome}（{reason} sessions={len(hb_sessions)} unnamed={unnamed_session_count(hb_sessions, self._session_cards())} "
                   f"reconciled_ops={len(reconciled_ops)}）")
         if self.reconciled:
-            self.auto_sync.reconcile(response.get("sync_assignments", []), hb_sessions)
+            self._apply_sync_reply(response, hb_sessions, sent, complete=True, generation=generation)
         return {"ok": self.reconciled, "sessions": sessions, "reconciled_ops": reconciled_ops}
 
     def _new_result(self, op_id, name, found):

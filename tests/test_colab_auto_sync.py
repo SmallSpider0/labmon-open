@@ -6,8 +6,10 @@ import tarfile
 import time
 import tempfile
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -298,6 +300,23 @@ class DriveFlow(MediumTest):
             self.assertIn(text, stream.getvalue())
 
 
+def _cancel_client(case, plan, root):
+    """给合成收编卡补齐本机凭证，经真实对账取得撤销任务，测试控制执行时机。"""
+    from labmon.colab_host import ColabHostDaemon
+    host = ColabHostDaemon(pool_id=plan["pool_id"], urls=["https://board.invalid"], token="合成",
+                           state_path=root / "provider.json")
+    case.addCleanup(host.auto_sync.pool.shutdown)
+    name, endpoint = plan["session_name"], plan.get("endpoint") or "ep-demo"
+    host.state.note_managed_session(name, dict(adopted=True, endpoint=endpoint, instance_id=plan["instance_id"],
+                                               launch_op_id=plan["vm_launch_op_id"]))
+    host.reconciled = True
+    with patch.object(host.auto_sync.pool, "submit") as submit:
+        job = dict(plan, adopted=True, attach_by="name", endpoint=endpoint)
+        host.auto_sync.reconcile([job], [dict(name=name, endpoint=endpoint)])
+        submit.assert_called_once()
+        return host, submit.call_args.args[-1]
+
+
 class PoolFlow(MediumTest):
     pid = "colab:alice"
     proj = "proj-b"
@@ -577,17 +596,10 @@ class PoolFlow(MediumTest):
 
     def cancel_on_vm(self, cancel, reservation=None):
         from labmon import colab_relay, labmon_ephemeral
-        from labmon.colab_auto_sync import AutoSync
-        from labmon.colab_host import ColabHostDaemon
         root, prev, old, origin = reservation or self.reserve_on_vm(cancel)
         script = root / "guard.py"
-        local = dict(instance_id=prev["instance_id"], launch_op_id=prev["vm_launch_op_id"])
-        host = SimpleNamespace(colab_bin="", runner=None, colab_config=None, colab_auth=None, sleep=None)
-        host.state = SimpleNamespace(managed_sessions=lambda: {self.name: local},
-                                     note_managed_session=lambda name, fields: local.update(fields))
-        host._vm_status = ColabHostDaemon._vm_status.__get__(host)
-        engine = AutoSync(host)
-        self.addCleanup(engine.pool.shutdown)
+        host, cancel = _cancel_client(self, cancel, root)
+        engine = host.auto_sync
         def remote(runner, binary, entry, args, **kwargs):
             self.assertEqual(entry, "guard_status")
             return labmon_ephemeral.guard_status(args)
@@ -1047,6 +1059,57 @@ class PoolFlow(MediumTest):
         self.assertEqual(result["status"], "killed")
         self.assert_cancelled(job)
 
+    def test_exchange_confirms_ready_only_after_commit(self):
+        self.reserve()
+        live = [dict(name=self.name, endpoint="test", instance_id="inst-1", accel="A100", high_mem=True)]
+        def beat(n, **fields):
+            body = dict(self.hb, sessions=live, sample_id=str(n), observed_at=self.now+n, **fields)
+            return CLP.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=self.now+n)
+        self.assertFalse(beat(1, sync_protocol=0).get("sync_exchange_ok"))
+        offer = beat(2)
+        self.assertIs(offer["sync_exchange_ok"], True)
+        job, = offer["sync_assignments"]
+        receipt = dict(job, state="ready", cwd_rel="src")
+        paused = beat(3, drive_sync_ready=False, sync_receipts=[receipt])
+        self.assertEqual(paused["sync_deferred"], [job["attempt_id"]])
+        self.assertEqual(self.transaction(lambda conn, grab, card: card["drive_stage"]), "preparing")
+        reply = beat(4, sync_receipts=[receipt])
+        self.assertIs(reply["sync_exchange_ok"], True)
+        self.assertEqual(reply["sync_assignments"], [])
+        self.assertEqual(reply["sync_deferred"], [])
+        self.assertEqual(self.transaction(lambda conn, grab, card: card["drive_stage"]), "ready")
+
+    def test_delayed_transaction_cannot_consume_ready_from_superseded_sample(self):
+        self.reserve()
+        job, = self.exchange()
+        live = [dict(name=self.name, endpoint="test", instance_id="inst-1", accel="A100", high_mem=True)]
+        paused, resume = Event(), Event()
+        from labmon.colab_pool import grab as grab_module
+        save = grab_module._save_heartbeat_metrics
+
+        def delay(pid, owner, now, body):
+            if body["sample_seq"] == 2:
+                paused.set()
+                self.assertTrue(resume.wait(5))
+            return save(pid, owner, now, body)
+
+        def beat(seq, receipts):
+            body = dict(self.hb, sessions=live, sample_id=str(seq), observed_at=self.now+seq,
+                        sample_seq=seq, boot_id="a", sync_receipts=receipts)
+            return CLP.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=self.now+seq)
+
+        with patch.object(grab_module, "_save_heartbeat_metrics", delay), ThreadPoolExecutor(max_workers=1) as pool:
+            old = pool.submit(beat, 2, [dict(job, state="ready", cwd_rel="src")])
+            try:
+                self.assertTrue(paused.wait(3))
+                self.assertTrue(beat(3, [])["sync_exchange_ok"])
+            finally:
+                resume.set()
+            late = old.result()
+        self.assertTrue(late["stale_sample"])
+        self.assertFalse(late["sync_exchange_ok"])
+        self.assertEqual(self.transaction(lambda conn, grab, card: card["drive_stage"]), "preparing")
+
     def test_heartbeat(self):
         self.reserve(hot=False)
         body = dict(self.hb, observed_at=self.now+1, sample_id="新样本", reconciled=True, sessions_complete=True,
@@ -1273,10 +1336,14 @@ class ManagedSession(MediumTest):
         return dict(state, accepted=ok, drive_public_protocol=1)
 
     def step(self):
-        self.host.reconciled = False
-        self.engine.reconcile([self.job], [dict(name=self.name, endpoint="ep-demo")])
         self.host.reconciled = True
-        self.engine.step(self.engine.current[self.name])
+        # 本线程执行该槽，不向线程池重复派发。
+        self.engine.active.add(self.name)
+        try:
+            self.engine.reconcile([self.job], [dict(name=self.name, endpoint="ep-demo")])
+            self.engine.step(self.engine.current[self.name])
+        finally:
+            self.engine.active.discard(self.name)
 
     def launch(self):
         self.step()
@@ -1491,6 +1558,43 @@ class ManagedSession(MediumTest):
         key, = self.engine.current
         if key in self.engine.active:
             self.engine._work(key, self.engine.current[key])
+
+    def test_unknown_exchange_and_revocation_invalidate_old_workers(self):
+        live = [dict(name=self.name, endpoint="ep-demo")]
+        self.host.reconciled = True
+        with patch.object(self.engine.pool, "submit") as submit:
+            self.engine.reconcile([self.job], live)
+            old = self.engine.current[self.name]
+            self.assertTrue(self.engine._authorized(old))
+            self.engine._receipt(old, "ready", cwd_rel="src")
+            saved = self.engine.receipts()
+            self.engine.reconcile(None, [])
+            self.assertFalse(self.engine._authorized(old))
+            self.assertEqual(self.engine.receipts(), saved)
+            self.engine.reconcile([self.job], live)
+            resumed = self.engine.current[self.name]
+            self.assertTrue(self.engine._authorized(resumed))
+            self.assertFalse(self.engine._authorized(old))
+            self.engine.reconcile([], live)
+            self.assertFalse(self.engine.receipts())
+            self.engine.reconcile([self.job], live)
+            self.assertFalse(self.engine._authorized(resumed))
+            self.assertFalse(self.engine._receipt(resumed, "ready", cwd_rel="late"))
+            self.assertFalse(self.engine.receipts())
+            submit.assert_called_once()
+
+    def test_unreconciled_host_keeps_verified_receipt(self):
+        self.finish_upload(shared=True)
+        saved = self.engine.receipts()
+        self.assertEqual(saved[0]["state"], "verified")
+        self.host.reconciled = False
+        self.engine.reconcile([self.job], [dict(name=self.name, endpoint="ep-demo")])
+        self.assertFalse(self.engine.current)
+        self.engine.reconcile([], [])
+        self.assertEqual(self.engine.receipts(), saved)
+        self.host.reconciled = True
+        self.engine.reconcile([], [])
+        self.assertFalse(self.engine.receipts())
 
     def test_direct_delivery(self):
         self.finish_upload()
@@ -2357,7 +2461,6 @@ class ManagedSession(MediumTest):
             ag._lease_cv.notify_all()
 
     def test_three_sources_resume_only_the_bound_transfer(self):
-        self.host.reconciled = False
         for i, name in enumerate((model.managed_session_prefix("alpha") + "demo", "manual", model.web_session_key("ep-2"))):
             with self.subTest(name=name):
                 ep = f"ep-{i}"
@@ -2365,6 +2468,8 @@ class ManagedSession(MediumTest):
                            endpoint=ep, drive_stage="running", origin_op_id=None if i else "create")
                 self.host.state.note_managed_session(name, dict(job, launch_op_id="launch"))
                 self.restart()
+                self.host.reconciled = True
+                self.engine.active.add(name)
                 live = [dict(name="?", endpoint=ep), dict(name="?", endpoint="external")]
                 self.engine.reconcile([job], live)
                 self.assertEqual(set(self.engine.current), {name})

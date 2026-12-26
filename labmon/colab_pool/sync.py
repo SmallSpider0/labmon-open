@@ -168,14 +168,18 @@ def _exchange_cancel(pid, name, card, receipts, jobs, now, grab, events):
     return False
 
 
-def exchange(conn, pid, grab, hb, body, now, jobs, events=None):
-    if not hb.get("sync_protocol") or grab.get("lease_frozen"):
-        return False
+def exchange(conn, pid, grab, hb, body, now, jobs, events=None, *, deferred=None):
+    """跳过返回 None，完成则返回是否改动池状态。暂不能核对的尝试不视为撤销。"""
+    if (not hb.get("sync_protocol") or grab.get("lease_frozen")
+            or not hb.get("reconciled", True) or not hb.get("sessions_complete", True)):
+        return None
     # 在写事务内复核，避免心跳入盘后新增的待核对任务或缺失卡被漏掉。
     if not _sessions_snapshot_trustworthy(hb.get("sessions_ok", True), hb.get("sessions") or [],
                                           ambiguous=bool(hb.get("sessions_ambiguous")), grab=grab,
                                           inflight=bool(hb.get("inflight_ops")))[0]:
-        return False
+        return None
+    if deferred is None:
+        deferred = set()
     if hb.get("drive_share_ready"):
         _owner_binding(conn, pid, body.get("owner_folder_id"), now)
         if hb.get("drive_public_ready"):
@@ -194,6 +198,9 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None):
     for name, card in slot_items(grab):
         vm = grab["warm_cards"][name]
         if not is_pool_owned_session(name, grab, pool_id=pid) or vm.get("missing_count") or vm.get("identity_conflict"):
+            for pending in (card, card.get("cancel_prepare"), vm.get("append_cancel")):
+                if pending and pending.get("attempt_id"):
+                    deferred.add(pending["attempt_id"])
             continue
         if card["state"] == "reconcile_hold" and card.get("hold_from") == "cancel_prepare":
             if card.get("cancel_prepare") and not card.get("identity_conflict"):
@@ -201,11 +208,16 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None):
             continue
         accept_only = bool(card.get("drive_verified") and card.get("drive_stage", "running") != "preparing")
         if not sync_ready and not accept_only:
+            if card.get("sync_mode") == "auto" and card.get("attempt_id"):
+                deferred.add(card["attempt_id"])
             continue
         if shares is None:
             shares = DP.bindings(conn, pid)
         job = _assignment(conn, pid, card, shares, now)
-        if not job or (job.get("public") and not hb.get("drive_public_ready")):
+        if not job:
+            continue
+        if job.get("public") and not hb.get("drive_public_ready"):
+            deferred.add(job["attempt_id"])
             continue
         if not sync_ready:
             jobs.append(job)
@@ -226,6 +238,8 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None):
                 job["verified"] = card.get("drive_verified", False)
         else:
             jobs.append(job)
+    deferred.intersection_update(r.get("attempt_id") for r in receipts
+                                 if isinstance(r, dict) and isinstance(r.get("attempt_id"), str))
     return changed
 
 
