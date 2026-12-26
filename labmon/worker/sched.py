@@ -3449,11 +3449,12 @@ class SchedMixin(_C.WorkerHomeMixin):
         组装本机/同口径在跑非占位 GPU 任务与排队要卡项目后委托唯一纯函数 contended_from 判定。"""
         return self.competition(now, pol, reqs)[0]
 
-    def competition(self, now, pol, reqs):
+    def competition(self, now, pol, reqs, finishing=()):
         """联合等待单独从盘上取，普通竞争保持旧口径。返回竞争态及仅靠联合等待触发的起点。"""
         shares = self.live_cards()
         runs = [(j["project"], shares[id(j)]) for j in getattr(self, "running").values()
                 if j.get("project") and not _C.is_hold(j["name"]) and same_pool(j, pol.get("pool"))]
+        runs.extend(finishing)
         runs.extend(self.peer_runs(pol))
         waits = wait_gpu_projs(reqs) | self.peer_wait_projs(pol)
         if contended_from(pol, runs, waits):

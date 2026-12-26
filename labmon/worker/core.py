@@ -1504,7 +1504,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         gmc = _P.job_gpu_model_counts((self.info or {}).get("gpus"), j["gpus"], j.get("excl"))
         gpu_main = next(iter(gmc), self.model() if (j["gpus"] or (j.get("excl") == "host" and cards > 0)) else None)
         final = dict(u)
-        self.charge_competition(final, j["t0"], now, live, u.get("c_on"), gpu_s)
+        active, since = u.get("c_on"), None
+        joint = getattr(self, "_joint_since", None)
+        if joint is not None and gpu_s and "c_t" in u:
+            # finish 已移出任务。带回收尾时的份额，重读联合等待归属，不能沿用上轮起点。
+            pol = self.policy()
+            if _S.same_pool(j, pol.get("pool")):
+                _, since = self.competition(now, pol, self._joint_reqs, [(j["project"], live)])
+                active = since is not None and max(joint, since) < now
+                if active:
+                    since = max(j["t0"], joint, since)
+        self.charge_competition(final, j["t0"], now, live, active, gpu_s, since)
         # 池尝试保留两端精度，极短任务取整结束时刻可能早于开始。
         t0, t1 = (j["t0"], now) if j.get("attempt_id") else (round(j["t0"]), round(now))
         refs = _P.public_refs(j, self.public_root())
@@ -2540,6 +2550,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         其余 M-1 台标记 r["no_hold"] = holder（不留卡、不成屏障、不闪停保活，但若此刻直接放得下仍照常抢跑）。
         被选主机中途掉线、满盘（disk_gate）、开内存闸门、drain/pause 或遇外部进程时自动切到次快主机。"""
         joint, cands_reqs = {}, []
+        self._joint_reqs = []
         for r in admit_reqs:
             q = r.get("q") or {}
             if r.get("kind") != "queue" or not q.get("shared"):
@@ -2623,6 +2634,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             for r in reqs:
                 row = (rows.get(r["name"]) or {}) if choices[r["name"]][1] else {}
                 r["wait_pool"] = row.get("pool")
+                if r["wait_pool"] == pol.get("pool") and r["wait_pool"]:
+                    self._joint_reqs.append(r)
                 if row.get("host") != self.host:
                     self.excl_hold.pop(r["key"], None)
                     if row:

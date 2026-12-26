@@ -1,5 +1,6 @@
 """联合清单跨池认领。使用临时共享盘、真实登记发布和看板下发。"""
 import json
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -327,6 +328,38 @@ class JointWorkerTest(JointBase, LargeTest):
         self.assertFalse(self.a.is_contended(self.hosts.now(), rows[0][2], [rows[0][1]]))
         self.b.finish(self.q["key"])
         self.assertEqual(json.loads(Path(self.b.p.usage).read_text())["pool"], "B")
+
+    def test_joint_wait_short_job_finishes_before_next_tick(self):
+        self.register("one|true # vram=6 exclusive=gpu")
+        w = self.a
+        r = self.prep(w)
+        pol = w.policy()
+        gpu = w.info["gpus"][0]
+        busy = running_entry("busy", "other", [gpu["uuid"]], t0=self.now)
+        w._add_running(busy, new=True)
+        w.assign_pool_holds([r], {}, self.now, pol)
+        w._contended, w._joint_since = w.competition(self.now, pol, [r])
+        self.assertEqual((w._contended, w._joint_since), (True, self.now))
+        w.update_cspans(self.now, w._contended)
+        w.running.pop(busy["key"])
+        Path(self.m.SLOTS).mkdir(exist_ok=True, parents=True)
+
+        def short(name, claim=False):
+            key = "slot:" + name
+            w.grant(dict(kind="slot", key=key, id=name, pid=os.getpid(), project="other", name=name, ngpu=1,
+                         vram=6, ram=1, cpus=1, excl="gpu", tag=None, est={"vram": 6, "ram": 1, "cpus": 1}), [gpu])
+            if claim:
+                self.assertEqual(self.m.claim_try(self.b.registry()[0], "one", self.b.host, self.hosts.now())[0], 1)
+            self.hosts.advance(5)
+            w.finish(key)
+            return json.loads(Path(w.p.usage).read_text().splitlines()[-1])
+
+        rec = short("first")
+        self.assertEqual(rec["c_spans"], [[rec["t0"], rec["t0"] + 5]])
+        self.assertEqual(rec["c_gpu_s"], 5)
+        rec = short("second", claim=True)
+        self.assertEqual(rec["c_spans"], [])
+        self.assertEqual(rec.get("c_gpu_s", 0), 0)
 
     def test_pool_priority_and_history(self):
         self.register("one|true # vram=6")
