@@ -8,6 +8,8 @@ import json
 import os
 import re
 import stat
+import subprocess
+import sys
 import types
 import urllib.error
 import urllib.parse
@@ -17,7 +19,7 @@ from unittest.mock import patch
 
 from labmon import backup, colab_drive, colab_drive_sync as CDS, drive_oauth as DO, ephemeral as EP
 from tests import fixtures
-from tests.sizes import MediumTest, SmallTest
+from tests.sizes import LargeTest, MediumTest, SmallTest
 from tests.test_colab_drive import FakeDriveState, _make_drive_opener
 
 SAMPLE_CID = "123456789012-syntheticoauthclient.apps.googleusercontent.com"
@@ -78,10 +80,98 @@ def _http_call(port: int, method: str, path: str, *, token: str = "", body: dict
         conn.close()
 
 
+class DriveOAuthLockTest(LargeTest):
+    def test_commit_excludes_other_process_until_cache_publication(self):
+        path = fixtures.mkdtemp(self, prefix="labmon-oauth-lock-") / "auth.json"
+        DO.save_local_token(dict(refresh_token="synthetic-refresh"), token_path=path)
+        snapshot = DO.load_local_token(path)
+        # 子进程只探测空锁文件，不传递授权内容。
+        program = """
+import sys
+from labmon.worker.osutil import file_lock
+try:
+    with file_lock(sys.argv[1], nonblocking=True):
+        pass
+except BlockingIOError:
+    sys.exit(3)
+"""
+
+        def probe():
+            return subprocess.run(
+                [sys.executable, "-c", program, str(path) + ".lock"], cwd=Path(__file__).resolve().parents[1],
+                timeout=10, capture_output=True,
+            ).returncode
+
+        with DO.commit_local_refresh(snapshot, dict(access_token="synthetic-fresh"), token_path=path):
+            self.assertEqual(probe(), 3)
+        self.assertEqual(probe(), 0)
+
+
 class DriveOAuthParseAndDiscoveryTest(SmallTest):
     def setUp(self) -> None:
         self.tmp = fixtures.mkdtemp(self, prefix="labmon-doauth-")
         DO.invalidate_board_client_cache()
+
+    def test_logout_delete_failure_is_private_and_does_not_notify(self):
+        path = self.tmp / "auth.json"
+        record = dict(refresh_token="synthetic-refresh", client_secret="synthetic-secret")
+        DO.save_local_token(record, token_path=path)
+        called = []
+        for failure in (PermissionError, OSError):
+            out, err = io.StringIO(), io.StringIO()
+            with (patch.object(Path, "unlink", side_effect=failure(str(record))),
+                  contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+                  self.assertNoLogs(level="DEBUG")):
+                with self.assertRaises(DO.DriveOAuthError) as ctx:
+                    DO.clear_local_token(token_path=path)
+                for args in (["--logout"], ["--logout", "--json"]):
+                    rc = DO.drive_login_cli(args, token_path=path, notify_board_auth=called.append)
+                    self.assertNotEqual(rc, 0)
+            output = str(ctx.exception) + out.getvalue() + err.getvalue()
+            self.assertFalse(any(value in output for value in record.values()))
+            result = json.loads(out.getvalue())
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["logged_out"])
+            self.assertEqual(result["code"], "logout_failed")
+            self.assertIn("失败", err.getvalue())
+            self.assertTrue(path.is_file())
+            self.assertFalse(called)
+
+    def test_refresh_http_error_does_not_echo_response(self):
+        def reject(url, form):
+            body = json.dumps(dict(access_token="synthetic-unknown", **form)).encode()
+            raise urllib.error.HTTPError(url, 401, "拒绝", {}, io.BytesIO(body))
+
+        with self.assertRaises(DO.DriveOAuthError) as ctx, self.assertNoLogs(level="DEBUG"):
+            DO.refresh_access_token(client_id="synthetic-client", client_secret="synthetic-secret",
+                                    refresh_token="synthetic-refresh", opener=_MockTokenOpener(reject))
+        self.assertFalse("synthetic-" in str(ctx.exception))
+        self.assertIn("401", str(ctx.exception))
+
+    def test_logout_missing_is_idempotent(self):
+        path = self.tmp / "missing" / "auth.json"
+        calls = []
+        for _ in range(2):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = DO.drive_login_cli(["--logout", "--json"], token_path=path, notify_board_auth=calls.append)
+            result = json.loads(out.getvalue())
+            self.assertEqual(rc, 0)
+            self.assertTrue(result["ok"] and result["logged_out"])
+            self.assertFalse(result["removed"])
+        self.assertEqual(calls, [False, False])
+        self.assertFalse(path.exists())
+
+    def test_same_login_after_logout_fences_old_snapshot(self):
+        path = self.tmp / "auth.json"
+        record = dict(refresh_token="synthetic-refresh")
+        DO.save_local_token(record, token_path=path)
+        before = DO.load_local_token(path)
+        self.assertTrue(DO.clear_local_token(token_path=path))
+        DO.save_local_token(record, token_path=path)
+        with self.assertRaises(DO.DriveOAuthError):
+            with DO.commit_local_refresh(before, dict(access_token="synthetic-late"), token_path=path):
+                self.fail("旧登录不能发布缓存")
+        self.assertFalse("access_token" in DO.load_local_token(path))
 
     def test_callback_theme(self) -> None:
         for ok, color in ((True, "#4cc38a"), (False, "#ff6b6b")):

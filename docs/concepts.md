@@ -235,7 +235,7 @@
 | 223 | 项目永久累计卡·时与 CPU 核·时统计与展示 | `store.py` `project_totals` | [→](concepts/core.md#c223) |
 | 224 | 前端轻量自绘单选筛选菜单 | `common.js` | [→](concepts/ui.md#c224) |
 | 225 | 本机 Colab CLI 子进程 | `colab_cli.py`、`colab_relay.build_colab_argv` | [→](concepts/colab.md#c225) |
-| 226 | Colab 纯 Python Google Drive OAuth | `drive_oauth.py`、`colab_drive.py`、`colab_drive_sync.py` | [→](concepts/colab.md#c226) |
+| 226 | Colab 纯 Python Google Drive OAuth 与本机授权生命周期 | `drive_oauth.save_local_token` / `commit_local_refresh` / `clear_local_token`、`colab_drive.DriveAuthProvider`、`colab_drive_setup.DriveSetup`、`colab_drive_sync.py` | [→](concepts/colab.md#c226) |
 | 227 | 统一 Colab 池模型 | `colab_pool/`、`store.py`、`storage.js:ephEndedMeta` | [→](concepts/colab.md#c227) |
 | 228 | Colab 池自动抢卡状态机 | `colab_pool/model.py`（`normalize_colab_targets`、`COLAB_ACCEL_SPECS`）、`grab.py` | [→](concepts/colab.md#c228) |
 | 229 | Colab 池互信热卡连续复用 | `colab_pool/leases.py` / `attempts.py` | [→](concepts/colab.md#c229) |
