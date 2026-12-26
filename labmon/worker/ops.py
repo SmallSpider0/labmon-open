@@ -515,6 +515,8 @@ def _is_shared_claim(claim, shared):
 
 
 def _force_claims(st_dir, busy, claims, shared, alive, act_hint):
+    if busy and os.path.lexists(os.path.join(st_dir, _P.JOINT_STATE)):
+        raise _OpError(409, "联合认领尚未结清，不能强制收回")
     not_claim = [n for n in busy if not _is_shared_claim(claims.get(n, ("", "")), shared)]
     if not_claim:
         raise _OpError(409, "--force 只用于共享清单认领行：%s" % "、".join(not_claim))

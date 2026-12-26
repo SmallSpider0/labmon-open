@@ -11,6 +11,7 @@ import subprocess
 
 from . import common as _C
 from . import osutil as _OS
+from . import ops as _OP
 from . import pure as _P
 
 def qslug(root, jobs):
@@ -183,9 +184,8 @@ def reg_lock(*, required=False, home=None, timeout: "float | None" = None):
 
 def joint_check(reg, fences, env_from=None):
     """登记和发布都在登记锁内逐一复核实盘目录。"""
-    from .ops import joint_dirs
     root, jobs = reg["root"], reg["jobs"]
-    state, logs = joint_dirs(root, jobs, fences, env_from)
+    state, logs = _OP.joint_dirs(root, jobs, fences, env_from)
     return dict(root=root, jobs=jobs, jobs_path=os.path.join(root, jobs), state=state, logs=logs)
 
 
@@ -200,7 +200,18 @@ def _joint_add(directory, reg, fences, env_from):
     conflict = queue_state_conflict(q, _P.JOINT_KEY, dirs) or pool_refuse(q["jobs_path"], None, None)
     if conflict or read_current(q["state"], strict=True):
         raise ValueError(conflict or "清单仍在运行")
-    _C.write(path, json.dumps(reg))
+    # 仅登记时允许初始化。之后缺文件不能解释成首次运行。
+    with list_lock(q, required=True):
+        st = q["state"]
+        os.makedirs(st, exist_ok=True)
+        if read_current(st, strict=True):
+            raise ValueError("清单仍在运行")
+        af = os.path.join(st, ATTEMPTS)
+        if not os.path.exists(af):
+            _C.write(af, "{}")
+        _C.write(os.path.join(st, "current"), "\n")
+        _C.write(os.path.join(st, _P.JOINT_STATE), meta["id"])
+        _C.write(path, json.dumps(reg))
 
 
 def joint_update(req, holder, until, clock):
@@ -245,6 +256,100 @@ def joint_update(req, holder, until, clock):
             raise ValueError("主租约过期")
         _C.write(path, json.dumps(auth))
         return {k: v for k, v in auth.items() if k not in ("grants", "parent")}
+
+
+_JOINT_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, _OP._OpError)
+
+
+def _joint_snapshot():
+    """一次扫描只读一份授权。与发布端同用租约锁文件的共享盘时钟。"""
+    path = os.path.join(_C.HOME, _P.LEASE_FILE)
+    lease = _read_reg(path)
+    auth = _read_reg(os.path.join(_P.joint_dir(_C.HOME), "authority"))
+    os.utime(path + ".lock", None)
+    now = int(os.stat(path + ".lock").st_mtime)
+    if not (isinstance(lease["holder"], str) and all(_P._fin(v) for v in (lease["renew"], lease["ttl"], auth["until"]))
+            and 0 <= now - lease["renew"] < lease["ttl"] and auth["revision"]):
+        raise ValueError("主租约无效")
+    return auth, lease["holder"], now
+
+
+def _joint_queue(snapshot, host, pol, grant):
+    auth, holder, now = snapshot
+    rid = grant["joint"]
+    entry = auth["grants"][rid]
+    if entry["hosts"].get(host) != pol["pool"] or _P.joint_meta(entry["reg"]["joint"])["id"] != rid:
+        raise ValueError("主机无授权")
+    path = os.path.join(_P.joint_dir(_C.HOME), rid + ".json")
+    reg = _read_reg(path)
+    if not _P.joint_authorized(auth, grant, reg, host, pol["pool"], holder, now):
+        raise ValueError("联合授权已失效")
+    q = _joint_load(reg, entry["fences"])
+    return dict(q, file=path, _grant=grant, _hosts=entry["hosts"], _revision=auth["revision"],
+                generation=grant["generation"])
+
+
+def _joint_load(reg, fences):
+    meta = _P.joint_meta(reg["joint"])
+    checked = joint_check(reg, fences)
+    q = load_queue(dict(reg, _slug=meta["id"]), read_env=False)
+    if q["gpus"] or _C.read(os.path.join(checked["state"], _P.JOINT_STATE), strict=True) != meta["id"]:
+        raise ValueError("联合清单状态目录不符")
+    env = env_path(reg["root"], reg["jobs"])
+    q.update(checked, shared=_P.DOMAIN, pool=_P.DOMAIN, joint=meta, _reg=reg, _fences=fences,
+             env=env if os.path.isfile(env) else None)
+    return q
+
+
+def joint_queues(host, pol, allowed):
+    """只按本机下发项点读。无资格时不访问联合目录。"""
+    if not pol.get("joint") or not pol.get("pool") or pol.get("standalone") or not _P.joint_capable(_C.CAPS):
+        return []
+    try:
+        snap = _joint_snapshot()
+    except _JOINT_ERRORS:
+        return []
+    out = {}
+    for grant in pol["joint"]:
+        try:
+            if not _P.project_hit(allowed, grant["project"]):
+                q = _joint_queue(snap, host, pol, grant)
+                out[q["key"]] = q
+        except _JOINT_ERRORS:
+            continue
+    return list(out.values())
+
+
+def _joint_recheck(q, host):
+    """调用方已持租约锁、登记锁和清单锁，禁止旧轮次换用新的授权。"""
+    pol = _read_reg(_C.Paths(host).sched)
+    grant = q["_grant"]
+    if (q.get("drain") or not _P.joint_capable(_C.CAPS) or pol.get("standalone") or grant not in pol["joint"]
+            or _P.project_hit(_P.allowed_projects(pol, os.environ.get("LABMON_RESTRICT_PROJECTS") == "1"), q["project"])):
+        raise ValueError("联合授权已撤销")
+    fresh = _joint_queue(_joint_snapshot(), host, pol, grant)
+    if any(q[k] != fresh[k] for k in ("key", "project", "root", "jobs", "state", "logs", "env", "jobs_path", "joint", "generation", "_revision")):
+        raise ValueError("联合登记已变化")
+
+
+def _drain_path(host, key):
+    return os.path.join(_C.Paths(host).dir, "joint-running", key + ".json")
+
+
+def joint_left(host, taken):
+    """只读本机认领前留下的定位，覆盖握手后尚未发布首份状态就重启的窗口。"""
+    for path in glob.glob(_drain_path(host, "*")):
+        if os.path.basename(path)[:-5] in taken:
+            continue
+        try:
+            item = _read_reg(path)
+            q = _joint_load(item["reg"], item["fences"])
+            if any(c[3] == host for c in joint_current(q)):
+                yield dict(q, drain=True)
+            else:
+                os.remove(path)
+        except _JOINT_ERRORS:
+            continue
 
 
 def env_path(root, jobs):
@@ -473,6 +578,8 @@ def _parse_cur_line(line):
 
 def is_orphan_claim(host, q, cur, peer_st):
     """共享清单 current 别机认领是否已成孤儿（Worker.orphan_claim / start 共用）。"""
+    if q.get("joint"):
+        return False  # 撤权、换池、状态过期均不能证明进程已退出
     name, _pid, t0, who = cur[:4]
     st = (peer_st or {}).get(who) if who and who != host else None
     if not st or (st.get("t") or 0) < (t0 or 0) + 60 or _P.consumes(st, q.get("shared"), q.get("project")):
@@ -581,13 +688,160 @@ def holds(q, name, pid, host, attempt):
     if not os.path.isdir(q["state"]):
         return True
     try:
-        lines = _cur_lines(q["state"])
+        lines = _claim_lines(q)
     except OSError:
         return True
     return any(is_claim(l.split(), name, pid, host, attempt) for l in lines)
 
 
-def claim_try(q, name, host, t0):
+def _wait_path(q):
+    return os.path.join(q["state"], "joint-wait.json")
+
+
+def _read_wait(q):
+    try:
+        return _read_reg(_wait_path(q))
+    except FileNotFoundError:
+        return {}
+
+
+def _drop_joint_wait(q, name):
+    rows = _read_wait(q)
+    if name in rows:
+        del rows[name]
+        _C.write(_wait_path(q), json.dumps(rows))
+
+
+def _wait_choice(q, choices, old, host, now, peers):
+    rows = {}
+    for name, (cands, pick) in choices.items():
+        prev = old.get(name) or {}
+        owner = prev.get("host")
+        # 未收到对端同代状态时，给新发布的归属留一轮传播时间。受阻的本机只撤自己的预约。
+        unseen = owner not in peers or not any(sl.get("joint") == q["key"] and sl.get("generation") == q["generation"]
+                                              for sl in peers[owner].get("shared_lists") or ())
+        if (prev.get("revision") == q["_revision"] and prev.get("generation") == q["generation"]
+                and owner in q["_hosts"] and prev.get("pool") == q["_hosts"][owner]
+                and (owner in cands or (owner != host and (not pick or (unseen and now - prev["since"] < _C.STATUS_STALE_S))))):
+            rows[name] = prev
+        elif pick:
+            rows[name] = dict(host=pick, pool=q["_hosts"][pick], revision=q["_revision"],
+                              generation=q["generation"], since=now)
+    return rows
+
+
+def _wait_authorized(q, host, snapshot):
+    auth, holder, clock = snapshot
+    return auth["revision"] == q["_revision"] and _P.joint_authorized(
+        auth, q["_grant"], q["_reg"], host, q["_grant"]["pool"], holder, clock)
+
+
+def joint_wait(q, choices, host, now, peers):
+    """按清单批量裁决，稳定轮只读。选举不能在已认领行上复活等待，旧版本不能覆盖新版本。"""
+    try:
+        old = _read_wait(q)
+        if old == _wait_choice(q, choices, old, host, now, peers):
+            return old
+        with list_lock(q, required=True):
+            old = _read_wait(q)
+            rows = _wait_choice(q, choices, old, host, now, peers)
+            if not _wait_authorized(q, host, _joint_snapshot()):
+                return {}
+            busy = {c[0] for c in joint_current(q)}
+            ms = set(os.listdir(q["state"]))
+            rows = {n: v for n, v in rows.items() if n not in busy and not marked(ms, n) and "paused" not in ms}
+            if old != rows:
+                _C.write(_wait_path(q), json.dumps(rows))
+            return rows
+    except _JOINT_ERRORS:
+        return {}
+
+
+def joint_waiting(reqs, pool, host):
+    """仅按本轮请求与权威归属的交集计费。同行 share.wait 和预测落点均不能续用旧等待。"""
+    cache, snapshot = {}, None
+    for r in reqs:
+        q = r.get("q") or {}
+        if not q.get("joint") or r.get("wait_pool") != pool or not pool or r.get("stall") or r.get("held") or r.get("dep"):
+            continue
+        try:
+            if q["key"] not in cache:
+                snapshot = snapshot or _joint_snapshot()
+                if q["_grant"]["pool"] != pool or not _wait_authorized(q, host, snapshot):
+                    continue
+                cache[q["key"]] = _read_wait(q)
+            owner = cache[q["key"]].get(r["name"]) or {}
+            if (owner.get("pool") == pool == q["_hosts"].get(owner.get("host")) and owner.get("revision") == q["_revision"]
+                    and owner["generation"] == q["generation"] and _P._fin(owner["since"])):
+                yield r["project"], owner["since"]
+        except _JOINT_ERRORS:
+            continue
+
+
+def _joint_state(q):
+    """联合 current 始终存在，尾两列固化执行池和授权代次。拒绝半行、重复行和回退计数。"""
+    st = q["state"]
+    seen = _read_reg(os.path.join(st, ATTEMPTS))
+    if any(type(n) is not int or n < 1 for n in seen.values()):
+        raise ValueError("认领次数损坏")
+    with open(os.path.join(st, "current"), encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    if lines == [""]:
+        return [], {}, seen
+    if not lines:
+        raise ValueError("认领状态截断")
+    bindings, names = {}, set()
+    for line in lines:
+        p = line.split()
+        c = _parse_cur_line(line)
+        if (len(p) != 9 or not p[1].isascii() or not p[1].isdigit() or not c or c[0] in names
+                or not c[4] or seen.get(c[0]) != c[4] or not _P._fin(_P.parse_epoch_tok(p[6]))
+                or p[7] not in q["joint"]["pools"] or not p[8].isdigit() or int(p[8]) < 1):
+            raise ValueError("认领状态损坏")
+        names.add(c[0])
+        bindings[c] = dict(pool=p[7], generation=int(p[8]), joint=q["joint"]["id"])
+    return lines, bindings, seen
+
+
+def _joint_checked(q):
+    try:
+        return _joint_state(q)
+    except _JOINT_ERRORS as exc:
+        raise OSError("联合认领状态不可核实") from exc
+
+
+def joint_current(q):
+    return _joint_checked(q)[1]
+
+
+def _claim_lines(q):
+    return _joint_checked(q)[0] if q.get("joint") else _cur_lines(q["state"])
+
+
+def joint_binding(q, cur):
+    if not q.get("joint"):
+        return {}
+    for c, binding in joint_current(q).items():
+        if is_claim(c, cur[0], cur[1], cur[3], cur[4]):
+            return binding
+    raise OSError("联合认领已变化")
+
+
+def claim_try(q, name, host, t0, *, stack=None, cmd=None):
+    """启动方传入外层栈，租约锁与登记锁持续到握手结束。直接调用同样强制加锁。"""
+    if not q.get("joint"):
+        return _claim_locked(q, name, host, t0, cmd)
+    try:
+        with contextlib.ExitStack() as local:
+            locks = stack if stack is not None else local
+            locks.enter_context(_C.flock(os.path.join(_C.HOME, _P.LEASE_FILE), required=True, timeout=10))
+            locks.enter_context(reg_lock(required=True, timeout=10))
+            return _claim_locked(q, name, host, t0, cmd)
+    except _JOINT_ERRORS:
+        return None, "联合授权、锁或认领状态不可核实，这轮不放行", False
+
+
+def _claim_locked(q, name, host, t0, cmd):
     """共享清单认领一行（清单锁内，锁不上抛 OSError，唯一实现；claim 委托它）：
     锁内重读清单正文、current 与标记（这一轮开头读的都可能已过时：`labmon queue` 改清单、改 par 与别的主机认领都在同一把锁里），
     核对这一行还在清单里、没被领走、没标完（.done / .failed / .verify），全池已认领行数（current 的行数，含原地转来的旧行）小于清单此刻声明的 par；
@@ -598,6 +852,9 @@ def claim_try(q, name, host, t0):
     - 真实故障（清单读不到、attempts.json 读不了或写坏了）：(None, 原因, False)，照常报等待供排查。"""
     st = q["state"]
     with list_lock(q, required=True):
+        joint = q.get("joint")
+        if joint:
+            _joint_recheck(q, host)
         text = _C.read(q["jobs_path"], None)
         if text is None:
             return None, "清单读不到，这轮不认领 %s" % name, False
@@ -605,9 +862,18 @@ def claim_try(q, name, host, t0):
         if name not in rmap:
             return None, "%s 已不在清单里" % name, True
         par = list_par(text)
-        os.makedirs(st, exist_ok=True)
-        lines = _cur_lines(st)
-        parsed = [c for c in (_parse_cur_line(l) for l in lines) if c is not None]
+        seen = {}
+        if joint:
+            if cmd is not None and cmd != rmap[name].strip():
+                return None, "清单行已变化", True
+            lines, bindings, seen = _joint_state(q)
+            parsed = list(bindings)
+            if "paused" in os.listdir(st) or hints(rmap[name]).get("gang"):
+                return None, "联合清单已暂停或含成组任务", False
+        else:
+            os.makedirs(st, exist_ok=True)
+            lines = _cur_lines(st)
+            parsed = [c for c in (_parse_cur_line(l) for l in lines) if c is not None]
         hit = next((c for c in parsed if c[0] == name), None)
         if hit is not None:
             return None, "%s 刚被主机 %s 领走" % (name, hit[3] or "?"), True
@@ -617,7 +883,8 @@ def claim_try(q, name, host, t0):
             return None, "全池已有 %d 行在跑（par=%d），等有行收尾" % (len(lines), par), True
         af = os.path.join(st, ATTEMPTS)
         try:                                      # 计数读不了或写坏了：这一轮不认领，不从 1 重数、不覆盖（attempt 隔离靠它单调）
-            seen = json.loads(_C.read(af, "{}", strict=True) or "{}")
+            if not joint:
+                seen = json.loads(_C.read(af, "{}", strict=True) or "{}")
         except OSError as e:
             return None, "认领次数 %s 读不了（%s），这轮不认领 %s" % (ATTEMPTS, e, name), False
         except ValueError:
@@ -628,7 +895,14 @@ def claim_try(q, name, host, t0):
         att = (n or 0) + 1
         seen[name] = att
         _C.write(af, json.dumps(seen, ensure_ascii=False))
-        _put_cur(st, lines + [cur_line(name, 0, t0, host, att)])
+        line = cur_line(name, 0, t0, host, att)
+        if joint:
+            path = _drain_path(host, q["key"])
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            _C.write(path, json.dumps(dict(reg=q["_reg"], fences=q["_fences"])))
+            line += " %s %d" % (q["_grant"]["pool"], q["generation"])
+            _drop_joint_wait(q, name)
+        _put_cur(st, lines + [line])
         return att, None, False
 
 
@@ -643,7 +917,7 @@ def confirm_claim(q, name, host, attempt, pid):
     行已不在（被 queue retry --force 隔离）返回 False，调用方停掉刚起的进程。"""
     st = q["state"]
     with list_lock(q, required=True):
-        lines = _cur_lines(st)
+        lines = _claim_lines(q)
         for i, l in enumerate(lines):
             p = l.split()
             if is_claim(p, name, pid, host, attempt):
@@ -661,13 +935,13 @@ def settle(q, name, pid, host, attempt, marks=()):
     接着重试或接管、代收时按同一个退出码再提交一次（结果一样）；退出码在删行之后才清，清不掉不影响已提交的结果。"""
     st = q["state"]
     with list_lock(q, required=True):
-        lines = _cur_lines(st)
+        lines = _claim_lines(q)
         keep = [l for l in lines if not is_claim(l.split(), name, pid, host, attempt)]
         if len(keep) == len(lines):
             return False
         for ext, text in marks:
             _C.write(os.path.join(st, name + ext), text)
-        _put_cur(st, keep)
+        _put_cur(st, [""] if q.get("joint") and not keep else keep)
         for f in {rc_path(st, name, attempt), rc_path(st, name)}:
             try:
                 os.remove(f)
@@ -682,7 +956,7 @@ def mark_free(q, name, marks):
     锁不上、current 读不了抛 OSError（不写）。"""
     st = q["state"]
     with list_lock(q, required=True):
-        if any(l.split()[0] == name for l in _cur_lines(st)) or marked(set(os.listdir(st)), name):
+        if any(l.split()[0] == name for l in _claim_lines(q)) or marked(set(os.listdir(st)), name):
             return False
         for ext, text in marks:
             _C.write(os.path.join(st, name + ext), text)

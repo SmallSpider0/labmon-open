@@ -550,7 +550,7 @@ class ForecastMixin:
                     dur_r, cut_r = self.req_dur(x_r, now=now), self.req_dur(x_r, cut=True, now=now)
                     cr_r = 1.0 if _C.is_hold(n) else _S.dur_c_ref(self.durs.get(k, {}).get(n))
                 est_r = self.qest.get(k, {}).get(n) or _S.estimate(self.hist, dict(h, name=n, project=q["project"]), live=self.live_cpu(), resets=getattr(self, "hist_resets", None))
-                jobs.append(self.job_spec(n, h, est_r, dur_r, dk_r, cut_r, v_tail=_vtail_for(n, h), c_ref=cr_r))
+                jobs.append(self.job_spec(n, dict(h, q=q) if q.get("joint") else h, est_r, dur_r, dk_r, cut_r, v_tail=_vtail_for(n, h), c_ref=cr_r))
             par, wpar, allowed, gpar, gpar_until, gpar_empty, par_lvl = q.get("par") or 1, None, q["gpus"], None, None, False, 0
             if par > 1 and not is_prx:
                 if cur and shut and throttled:

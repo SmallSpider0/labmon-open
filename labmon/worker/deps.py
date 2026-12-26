@@ -400,11 +400,18 @@ class DepsMixin(_C.WorkerHomeMixin):
             frozen = [x[0] for x in cl if x[3] and x[3] != self.host and x[3] not in self.peer_st and x[3] not in self.gone]
             ms, left = _Q.rows_left(q["state"], c[1], cur + [x[0] for x in cl if x[0] not in frozen])
             ms = ms or set()
+            if q.get("joint"):
+                # 锁内提交可能只写了标记，尚未删 current。旧用量与标记不能越过未决认领。
+                pending = {x[0] for x in cl} | {n for n, _ in c[1] if n + _P.VERIFY_EXT in ms}
+                ms -= {n + ext for n in pending for ext in (".done", ".failed")}
+                visible = set(cur) | {n for n, _ in left}
+                left.extend((n, h) for n, h in c[1] if n in pending and n not in visible)
             # 待核验的行（#581）：依赖照样按还会跑认，但项目方重试之前不会开跑，推演不排它（rows_left 的 skip_verify）；另列出来
             verify = [n for n, _ in left if n + _P.VERIFY_EXT in ms]
-            hit = (_P.override_hit(ovr, q["project"], _C.time.time(), kinds=("pause", "target_pause"), shared=q.get("shared"))
+            hit = (_P.override_hit(ovr, q["project"], _C.time.time(), kinds=("pause", "target_pause"), shared=_P.pause_scope(q))
                    or _P.override_hit(ovr, q["project"], None, kinds=("drain",)))
             ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {},
+                  **({"joint": q["key"]} if q.get("joint") else {}),
                   **({"shared": q["shared"]} if q.get("shared") else {}), **({"frozen": frozen} if frozen else {}), **({"verify": verify} if verify else {}),
                   **({"par": q["par"]} if (q.get("par") or 1) > 1 else {}),
                   "held": "paused" if "paused" in ms else _P.override_code(hit)}
@@ -689,6 +696,12 @@ class DepsMixin(_C.WorkerHomeMixin):
         want, closure_want, want_p, board_lanes = self._dep_reach_closure(lanes, bd, reqs, peer_hosts)
         self._load_sleep_dep_marks(queues, want_p, last, where, loc_idx)
         idx, board_ends, board_stale_map = self._merge_board_deps(loc_idx, last, where, lanes, bd, board_lanes, peer_hosts, now)
+        for lane in self.todo:
+            if lane.get("joint"):
+                for name in lane["jobs"]:
+                    key = lane["project"], name
+                    idx[key] = "pending"
+                    board_ends.pop(key, None)
         self.dep_idx = idx
         self.dead = {k for k, v in idx.items() if v == "failed" and k not in board_stale_map}
         self.dep_where = where

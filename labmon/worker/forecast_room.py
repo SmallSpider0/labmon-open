@@ -775,14 +775,21 @@ class _RoomHost:
 _UNSET = object()
 
 
-def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_min=_UNSET):
+def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_min=_UNSET, joint_q=None):
     """共有算力池/域单点预约排空（#798/#908）的候选主机资格唯一判定：
     主机状态 st 健康且正在消费来源 pid 下项目 project 的共享清单、已报 shared_room，无满盘闸门（disk_gate）、
     内存闸门（gate）、借用整机退让（guest.block）或挡住该项目的持久临时指令（drain / pause / guest target / 已过或不足以跑完的 deadline），
     且该清单与该行在 st 上未被整条阻塞或行级前置条件挡住（shared_lists.drain / !take、waiting 的 miss / held / dep / elsewhere）时返回 True。"""
     if not isinstance(st, dict) or not st.get("shared_room"):
         return False
-    if not _P.consumes(st, pid, project) or _C.SHARED_CAP not in (st.get("caps") or ()):
+    pool = pid
+    meta = joint_q.get("joint") if isinstance(joint_q, dict) else None
+    if meta and isinstance(joint_q, dict):
+        pool = joint_q["_hosts"].get(st.get("host"))
+        if (not pool or (st.get("share") or {}).get("pool") != pool
+                or (now is not None and now - (st.get("t") or 0) > _C.STATUS_STALE_S)):
+            return False
+    if not _P.consumes(st, pid, project, joint=meta) or _C.SHARED_CAP not in (st.get("caps") or ()):
         return False
     if (st.get("disk_gate") or {}).get("on") or (st.get("gate") or {}).get("on"):
         return False
@@ -791,7 +798,7 @@ def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_mi
     raw_t = now if now is not None else st.get("t")
     t_ref = float(raw_t) if _fin(raw_t) and raw_t > 0 else 0.0
     overrides = [o for o in st.get("overrides") or () if isinstance(o, dict)]
-    if _P.override_hit(overrides, project, t_ref, shared=pid, skip_deadline=True):
+    if _P.override_hit(overrides, project, t_ref, shared=pool, skip_deadline=True):
         return False
     cut = _P.cutoff(o for o in overrides if _fin(o.get("at")) and o["at"] > 0)
     if cut:
@@ -805,9 +812,14 @@ def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_mi
     if list_pk:
         for sl in st.get("shared_lists") or ():
             if isinstance(sl, dict) and sl.get("pool") == pid and _P.path_key(_P.list_path(sl.get("root"), sl.get("jobs"))) == list_pk:
+                if meta and isinstance(joint_q, dict) and (sl.get("joint") != meta["id"] or sl.get("generation") != joint_q["generation"]):
+                    return False
                 if sl.get("drain") or (not sl.get("take") and not sl.get("empty")):
                     return False
                 break
+        else:
+            if meta:
+                return False
         for w in st.get("waiting") or ():
             if not isinstance(w, dict) or w.get("kind", "queue") != "queue":
                 continue

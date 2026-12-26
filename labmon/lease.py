@@ -1,6 +1,6 @@
 """服务租约（#163，#157 B 节）：两个看板服务实例同时跑时（冷备恢复了一台、原来那台其实还活着），只有一台（主）动 worker 的输入、平台、组内服务器与通知。
 
-    远端：每个 worker_home 下的 labmon_server.json {"holder": 实例 id, "renew": 那台主机的 epoch 秒, "ttl": 秒}（worker 不读它）
+    远端：每个 worker_home 下的 labmon_server.json {"holder": 实例 id, "renew": 那台主机的 epoch 秒, "ttl": 秒}（联合认领时复核）
     本机：状态根下的 server.json {"id", "primary"（本机标记）, "role", "since", "t", "homes": {worker_home: 最近一次读到的}}（不进备份：每台机器各一份）
 
 - 续约夹在 overview.fetch 那条 ssh 里（remote_sh）：先读改写租约，再按它的退出码决定写不写给 worker 的文件（put），不加连接。
@@ -31,9 +31,9 @@ from . import util
 from .config import ConfigError, active_hosts, fmt_time, shell_path
 from .records import log_events
 from .state import load_json, save_json, state_root
+from .worker.pure import LEASE_FILE as FILE
 
 TTL = 600                           # 租约多久不续就算没人持有（秒，按共享盘的时钟：远端脚本的 clock）
-FILE = "labmon_server.json"
 TIMEOUT = 30                        # 备用时读一次、释放、强制拿的 ssh 限时
 RELEASE_S = 10                      # 停服务时释放租约最多等多久（systemd 缺省 90 秒、launchd 20 秒后就硬杀）
 _LOCK = threading.Lock()

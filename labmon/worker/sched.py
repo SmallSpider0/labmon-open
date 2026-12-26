@@ -34,6 +34,8 @@ def wait_gpu_projs(reqs):
             continue
         p = r.get("project") or (r["q"]["project"] if isinstance(r.get("q"), dict) else None)
         n = r.get("name")
+        if r.get("joint") or (isinstance(r.get("q"), dict) and r["q"].get("joint")):
+            continue
         if not p or not n or r.get("held") or r.get("dep") or r.get("hold") or _C.is_hold(n):
             continue
         if r.get("ngpu", 1) > 0 or r.get("excl") == "host":
@@ -589,7 +591,8 @@ def card_need(x, c):
     （一次 OOM 的峰值就是整张卡）；配置没改的会再 OOM 一次、记失败。运行中的记账照估计值（整卡以上），这张卡上不再放别的。"""
     n = need_mb(x["vram"])
     avail = _card_avail_cap(c)
-    return n if is_hint_src(x["src"]) or not avail else min(n, avail - 1024)
+    need = n if is_hint_src(x["src"]) or not avail else min(n, avail - 1024)
+    return max(need, need_mb(x["vram_floor"])) if x.get("vram_floor") else need
 
 
 def ram_need(x, S):
@@ -931,6 +934,7 @@ WHY = {
     "pool_pause": ("%(note)s", "%(note)s"),
     "nofit_ram": ("放不下（要的比容器内存还大）",
                   "放不下：要内存 %(ram).0f GiB（%(src)s，另留 %(margin).0f），这台容器上限 %(limit).0f GiB%(taken)s，labmon 的任务全停也不够；换内存大的主机或拆小"),
+    "nofit_joint": ("%(note)s", "%(note)s"),
     "nofit_gpu_count": ("放不下（GPU 卡数不足：要 %(ngpu)d 张，只有 %(count)d 张）",
                         "放不下：要 %(ngpu)d 张 GPU，%(available)s；%(advice)s或减少用卡数"),
     "nofit_vram_count": ("放不下（显存够的卡数不足：要 %(ngpu)d 张，只有 %(count)d 张）",
@@ -968,6 +972,7 @@ WHY = {
     "gang_hold": ("成组 %(gang)s：已留好资源，等一起开跑",
                   "成组 %(gang)s：资源已留好，等同组的一起开跑（预计 %(at)s）；这之前跑得完的任务照样用这份资源"),
     "gang_unk": ("成组 %(gang)s：同组有成员不知道何时能放行", "成组 %(gang)s：放得下，但同组有成员说不出何时能放行，先不留资源"),
+    "pool_hold_pending": ("等待空卡", "联合预约尚未确认，等待空卡"),
     "pool_hold_other": ("由主机 %(host)s 预约排空", "由主机 %(host)s 预约排空%(eta)s，本机不陪等、照常运行其他任务"),
     "card_cap": ("卡算力已吃满", f"各卡算力利用率已达吃满门槛（>= {_C.UTIL_FULL}%%），暂不继续拼卡"),
     "vram": ("显存不够%(ka_s)s", "没有可用显存够 %(vram).0f GiB 的卡（%(src)s，另留 1 GiB%(kept)s）%(left)s%(held)s%(ka)s%(owner)s%(note)s"),
@@ -992,6 +997,8 @@ def why_of(S, code, **kw):
 def nofit(x, S):
     """labmon 的任务全停也放不下（估计值加余量超过容器内存、卡数或总显存不够、或要的核数超过全停时能给的）：返回原因。
     这类请求每轮照样再试，但不算“卡在资源上”，不会成为不让越过的那一个，免得整台主机的所有项目都停住。"""
+    if x.get("joint_error"):
+        return why_of(S, "nofit_joint", note=x["joint_error"])
     ram, rsrc = ram_need(x, S)
     if S["room"] is not None and ram + S["margin"] > S["room"]:
         return why_of(S, "nofit_ram", ram=ram, src=rsrc, margin=S["margin"], limit=S["limit"],
@@ -999,6 +1006,8 @@ def nofit(x, S):
     if x["ngpu"] > 0:
         cards = [c for c in S["cards"] if c["total"]]
         cs = [c for c in cards if x["allowed"] is None or c["i"] in x["allowed"]]
+        if not cs and "vram_floor" in x:
+            return why_of(S, "nofit_joint", note="本机没有可核实规格的 GPU")
         if cs:
             ngpu = x["ngpu"]
             if len(cs) < ngpu:
@@ -1011,6 +1020,8 @@ def nofit(x, S):
                 return why_of(S, "nofit_gpu_count", ngpu=ngpu, count=count, available=available, advice=advice)
             enough = sum(_card_cap(c) >= card_need(x, c) for c in cs)
             if enough < ngpu:
+                if x.get("vram_floor") and sum(_card_cap(c) >= need_mb(x["vram_floor"]) for c in cs) < ngpu:
+                    return why_of(S, "nofit_joint", note="显存不足：需要 %d 张卡，每卡至少 %g GiB，另留 1 GiB" % (ngpu, x["vram_floor"]))
                 if enough:
                     return why_of(S, "nofit_vram_count", vram=x["vram"], src=x["src"], ngpu=ngpu, count=enough)
                 return why_of(S, "nofit_vram", vram=x["vram"], src=x["src"], ngpu=ngpu, max=max(_card_cap(c) for c in cs) / 1024)
@@ -1125,6 +1136,13 @@ def _place_ext_detail(cs):
     return "；".join(dict.fromkeys(bits))
 
 
+def _other_reservation(x, S, w):
+    S["holds"].pop(x["key"], None)
+    if x.get("skip_reservation"):
+        return None, w("pool_hold_pending"), False
+    return None, w("pool_hold_other", host=x["no_hold"], eta=x.get("hold_eta") or ""), False
+
+
 def _place_check_host_excl(x, S, t, all_jobs, unacct_info, w):
     """检查整机独占（excl == 'host'）的前置打扰与留机；通过返回 None，拦截返回 (None, 原因, res)。
     建立或刷新预约时总是写入新字典对象，供 admit 识别本轮是否重新确认预约。"""
@@ -1133,9 +1151,8 @@ def _place_check_host_excl(x, S, t, all_jobs, unacct_info, w):
         S["holds"].pop(x["key"], None)
         return None, w("xhost_theirs", who=S["who"], names="、".join(theirs[:3])), False
     if ours:
-        if x.get("no_hold"):
-            S["holds"].pop(x["key"], None)
-            return None, w("pool_hold_other", host=x["no_hold"], eta=x.get("hold_eta") or ""), False
+        if x.get("no_hold") or x.get("skip_reservation"):
+            return _other_reservation(x, S, w)
         S["holds"][x["key"]] = {"cards": ["*"], "until": hold_until(S, None, t, request=x)}
         return None, w("xhost_wait", names="、".join(ours)), True
     S["holds"].pop(x["key"], None)
@@ -1165,9 +1182,8 @@ def _place_pick_excl_gpu(x, S, t, mine, all_jobs, unacct_info, flex_note, kept, 
         S["holds"].pop(x["key"], None)
         theirs = sorted({n for c in mine for n in occ[c["uuid"]][1]})
         return None, (w("xgpu_theirs", who=S["who"], names="、".join(theirs[:3])) if theirs else w("xgpu_nofit", vram=x["vram"], kept=kept)), False
-    if x.get("no_hold"):
-        S["holds"].pop(x["key"], None)
-        return None, w("pool_hold_other", host=x["no_hold"], eta=x.get("hold_eta") or ""), False
+    if x.get("no_hold") or x.get("skip_reservation"):
+        return _other_reservation(x, S, w)
     if len(keep) < x["ngpu"]:             # 留下上面任务最少、最快能腾空的卡
         keep = [c["uuid"] for c in sorted(cand, key=lambda c: (len(occ[c["uuid"]][0]), c["keep"]))[:x["ngpu"]]]
     S["holds"][x["key"]] = {"cards": keep, "until": hold_until(S, keep, t, request=x)}
@@ -1504,7 +1520,7 @@ def evaluate_candidate(x, S, t, pre=None, *, probe=False, dyn=None):
 
 
 def _barrier_due(r, now, pol):
-    return now - r["since"] >= pol["cap"] and not r.get("no_hold") and not _is_hold_req(r)
+    return now - r["since"] >= pol["cap"] and not r.get("no_hold") and not r.get("skip_reservation") and not _is_hold_req(r)
 
 
 def reserve_barrier(r, now, pol, blocked, current):
@@ -1518,7 +1534,7 @@ def barrier_blocks(r, now, until):
 
 def needs_reservation(r, now, pol):
     """独占请求可以提前留卡，只有等满上限才能拦住其他卡上的回填。"""
-    return _barrier_due(r, now, pol) or (not r.get("no_hold") and not _is_hold_req(r) and
+    return _barrier_due(r, now, pol) or (not r.get("no_hold") and not r.get("skip_reservation") and not _is_hold_req(r) and
             _P.effective_excl(r.get("ngpu"), r.get("excl"), r.get("share_gpu")) in ("gpu", "host"))
 
 
@@ -2713,7 +2729,7 @@ def override_reason(overrides, r, now, kinds, dur=(None, None), block=None, fore
     d, why = dur
     project = r.get("project")
     o = _P.override_hit(overrides, project, now, d, kinds=kinds, guest_block=block, forecast=forecast,
-                        shared=(r.get("q") or {}).get("shared"), skip_deadline=_C.is_hold(r.get("name")))
+                        shared=_P.pause_scope(r.get("q") or {}), skip_deadline=_C.is_hold(r.get("name")))
     if not o:
         return None
     k = _P.override_code(o)
@@ -3310,6 +3326,8 @@ class SchedMixin(_C.WorkerHomeMixin):
             if isinstance(ph, list):
                 out["pool_hosts"] = sorted({str(x) for x in ph if x} | {self.host})   # 列表：pol 要能进推演的 json 键
         self._sched_pool = out.get("pool")
+        if self._sched_pool and not st and isinstance(d.get("joint"), list):
+            out["joint"] = d["joint"]
         if isinstance(d.get("claim"), list):    # 从哪几个池的共享清单逐行认领（#671，看板 pool.claim_sources 写；逐条在 core.shared_sources 里核）
             out["claim"] = d["claim"]
         if "allowed_projects" in d:
@@ -3429,11 +3447,28 @@ class SchedMixin(_C.WorkerHomeMixin):
     def is_contended(self, now, pol, reqs=()):
         """同一份额范围（本池、同盘池外或独立机本机）此刻是否处于竞争态（#797）：
         组装本机/同口径在跑非占位 GPU 任务与排队要卡项目后委托唯一纯函数 contended_from 判定。"""
+        return self.competition(now, pol, reqs)[0]
+
+    def competition(self, now, pol, reqs, finishing=()):
+        """联合等待单独从盘上取，普通竞争保持旧口径。返回竞争态及仅靠联合等待触发的起点。"""
         shares = self.live_cards()
-        runs = [(j["project"], shares[id(j)]) for j in self.running.values()
+        runs = [(j["project"], shares[id(j)]) for j in getattr(self, "running").values()
                 if j.get("project") and not _C.is_hold(j["name"]) and same_pool(j, pol.get("pool"))]
+        runs.extend(finishing)
         runs.extend(self.peer_runs(pol))
-        return contended_from(pol, runs, wait_gpu_projs(reqs) | self.peer_wait_projs(pol))
+        waits = wait_gpu_projs(reqs) | self.peer_wait_projs(pol)
+        if contended_from(pol, runs, waits):
+            return True, None
+        joint = sorted(_Q.joint_waiting(reqs, pol.get("pool"), self.host), key=lambda x: x[1])
+        if not joint or not contended_from(pol, runs, waits | {p for p, _ in joint}):
+            return False, None
+        for project, since in joint:
+            if project in waits:
+                continue
+            waits.add(project)
+            if contended_from(pol, runs, waits):
+                return True, since
+        return False, None
 
     def update_cspans(self, now, contended):
         """按本轮竞争态推进本机所有在跑非占位 GPU 任务的动态竞争切片 use["c_spans"]（#797）：
@@ -3442,10 +3477,11 @@ class SchedMixin(_C.WorkerHomeMixin):
         for j in getattr(self, "running", {}).values():
             u = j["use"]
             active = contended and same_pool(j, getattr(self, "_sched_pool", None))
-            self.charge_competition(u, j["t0"], now, shares[id(j)], active, u["gpu_s"])
+            since = getattr(self, "_joint_since", None) if active else None
+            self.charge_competition(u, j["t0"], now, shares[id(j)], active, u["gpu_s"], since)
 
     @staticmethod
-    def charge_competition(u, start, now, cards, contended, gpu_s):
+    def charge_competition(u, start, now, cards, contended, gpu_s, since=None):
         # 离卡与挂起也要推进游标，回卡后不能把空白期补进竞争段。
         prev = u.get("c_t", start)
         # 本轮刚让卡时瞬时份额已为零，仍须入账让卡前结清的增量。
@@ -3455,9 +3491,12 @@ class SchedMixin(_C.WorkerHomeMixin):
                 u["c_gpu_s"] = cards * sum(b - a for a, b in spans)
             # 同轮收尾可能改变同卡人数，取两次积分的差值，避免按最后一条独占整段。
             base = u.get("c_base", max(0.0, gpu_s - cards * (now - prev)))
+            if since is not None and since > prev:
+                base += (gpu_s - base) * min(1.0, (since - prev) / (now - prev))
+                prev = min(now, since)
             u["c_gpu_s"] = min(gpu_s, u["c_gpu_s"] + max(0.0, gpu_s - base))
             u["c_spans"] = _P.merge_spans(spans, prev, now)
-        u.update(c_t=now, c_on=bool(cards and contended), c_base=gpu_s)
+        u.update(c_t=now, c_on=bool(cards and contended and since is None), c_base=gpu_s)
 
     def share_pair(self, now, pol, contended=False):
         """项目层全量与人层竞争期两份衰减 GPU 用量 (use, cuse)（卡·时，#797）：

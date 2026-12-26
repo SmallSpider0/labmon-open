@@ -830,7 +830,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         att = None
         if q.get("shared"):                      # 共享清单：清单锁内认领这一行（全池 par 核对、attempt 加一、写启动中的一行）
             try:
-                att, why, raced = _Q.claim_try(q, job["name"], self.host, _C.time.time())
+                if q.get("joint") and (self.guest() or self.local_home()):
+                    return None, ("此主机不能认领联合清单", False)
+                att, why, raced = _Q.claim_try(q, job["name"], self.host, _C.time.time(), stack=stack, cmd=job["cmd"])
             except OSError as e:
                 return None, ("清单锁不上或状态读不了（%s），这次不放" % e, False)
             if raced:                            # 多机并发认领撞车：静默跳过继续看下一行，不写 waiting 或发瞬态事件
@@ -891,10 +893,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         核归属、起进程、写 current 在登记归属的锁里（reg_lock，与 worker add 同一把）。"""
         st, lg = q["state"], q["logs"]
         tmp_scripts = []
-        with _Q.reg_lock(), contextlib.ExitStack() as stack:  # 核归属到写下 current 一气做完：搬登记（worker add）插不进来（Codex 审查 #120）
+        with contextlib.ExitStack() as stack:
+            if not q.get("joint"):  # 联合清单由 claim_try 先取主租约锁
+                stack.enter_context(_Q.reg_lock())
             att, blocked = self._claim_for_start(q, job, st, stack)
             if blocked is not None:
                 return blocked
+            if q.get("joint"):
+                job = dict(job, pool=q["_grant"]["pool"], generation=q["generation"], joint=q["joint"]["id"])
             if q["key"] not in self.active:
                 _C.write(os.path.join(st, "lock"), str(os.getpid()))
                 self.qlog(q, "队列启动 PID=%d 清单=%s（labmon worker）" % (os.getpid(), q["jobs"]))
@@ -1104,7 +1110,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def _init_cspan(self, j):
         """放行新任务（start / grant）时同步初始化竞争记账起点，确保两轮 tick 之间跑完的竞争期短任务也能经 usage_rec 补齐 c_spans（#797）。"""
         if self.job_cards(j) > 0:
-            j.setdefault("use", {}).update(c_spans=[], c_t=j["t0"], c_on=bool(getattr(self, "_contended", False)),
+            j.setdefault("use", {}).update(c_spans=[], c_t=j["t0"], c_on=bool(getattr(self, "_contended", False) and getattr(self, "_joint_since", None) is None),
                                             gpu_s=0.0, gpu_t=j["t0"], c_base=0.0)
 
     def grant(self, r, gpus):
@@ -1233,7 +1239,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         child = self._procs.get(j["pid"])
         if child is not None and child.poll() is None:
             return True
-        return _C.alive(j["pid"], ("labmon-job:" + j["name"],))
+        match = ("labmon-job:" + j["name"],)
+        if j.get("joint"):
+            return _C.alive(j["pid"], match, strict=True) is not False
+        return _C.alive(j["pid"], match)
 
     def _finish_slot(self, j, name, ki, mins):
         is_to = bool(j.get("timeout_hit") or ((j.get("killing") or {}).get("kind") == "timeout"))
@@ -1495,13 +1504,24 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         gmc = _P.job_gpu_model_counts((self.info or {}).get("gpus"), j["gpus"], j.get("excl"))
         gpu_main = next(iter(gmc), self.model() if (j["gpus"] or (j.get("excl") == "host" and cards > 0)) else None)
         final = dict(u)
-        self.charge_competition(final, j["t0"], now, live, u.get("c_on"), gpu_s)
+        active, since = u.get("c_on"), None
+        joint = getattr(self, "_joint_since", None)
+        if joint is not None and gpu_s and "c_t" in u:
+            # finish 已移出任务。带回收尾时的份额，重读联合等待归属，不能沿用上轮起点。
+            pol = self.policy()
+            if _S.same_pool(j, pol.get("pool")):
+                _, since = self.competition(now, pol, self._joint_reqs, [(j["project"], live)])
+                active = since is not None and max(joint, since) < now
+                if active:
+                    since = max(j["t0"], joint, since)
+        self.charge_competition(final, j["t0"], now, live, active, gpu_s, since)
         # 池尝试保留两端精度，极短任务取整结束时刻可能早于开始。
         t0, t1 = (j["t0"], now) if j.get("attempt_id") else (round(j["t0"]), round(now))
         refs = _P.public_refs(j, self.public_root())
         return {**({"public_refs": refs} if refs else {}), "t0": t0, "t1": t1, "min": round(wall / 60, 1), "sus": sus, "kind": j.get("kind", "queue"),   # min 已扣 SIGSTOP 挂起，sus 另记挂起秒数（#149）
                "root": j["q"]["root"] if j.get("q") else None, "queue": j["q"]["jobs"] if j.get("q") else None,
                **({"attempt_id": j["attempt_id"]} if j.get("attempt_id") else {}),
+               **({"shared": _P.DOMAIN, "joint": j["joint"], "generation": j["generation"]} if j.get("joint") else {}),
                "project": j.get("project"), "pool": self._job_pool(j), "name": j["name"], "tag": j.get("tag"), "rc": rc, "gpus": j["gpus"],
                "vram": j.get("vram"), "est": j.get("est"), "excl": j.get("excl"),
                # 失败是不是 OOM（oom_of："vram" / "ram"，不是为 None；被挤掉的不算）：estimate 不把它的峰值当历史，按 est 与峰值抬高同类的估计（#62）
@@ -1706,6 +1726,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                    **({"master_port": old["master_port"]} if old.get("master_port") else {}))
         if att:
             job["attempt"] = att
+            try:
+                job.update(_Q.joint_binding(q, cur))
+            except OSError:
+                return False
         env_aid = self._queue_attempt_id(q, old)
         if env_aid:
             job["attempt_id"] = env_aid
@@ -1725,7 +1749,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.wlog("%s 的退出码读不了，这一轮不接管：%s" % (name, e))
             return False
         k = job["key"] = self.free_key(q, name)
-        if local and (_C.alive(pid, ("labmon-job:" + name,)) or (job.get("killing") and self._pgrp_alive(job))):
+        match = ("labmon-job:" + name,)
+        alive = local and (_C.alive(pid, match, strict=True) if q.get("joint") else _C.alive(pid, match))
+        if alive is None and rc is None:
+            return False
+        if alive or (local and job.get("killing") and self._pgrp_alive(job)):
             self._add_running(job)
             if (job.get("ngpu", 1) or 0) == 0 and not _C.is_hold(name) and job.get("cpus") is not None and job["cpus"] >= 1:
                 avail, _ = self._cpu_affinity_pool()
@@ -1816,7 +1844,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     t0 = j.get("t0") if isinstance(j.get("t0"), (int, float)) else _C.time.time()
                     self.adopt(sq, (name, pid, t0, self.host, j.get("attempt")))
                 continue
-            if sq is not None:
+            if sq is not None or j.get("joint"):
                 continue
             q = _Q.load_queue({"_slug": _Q.qslug(root, jobs), "root": root, "jobs": jobs, "project": j["project"], "stop": j.get("stop")})
             _Q.list_jobs(q)                          # 并行数（q["par"]）：key 照它定
@@ -2144,6 +2172,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if isinstance(reg, Exception):
                 bad.append((f, reg))
                 continue
+            if isinstance(reg, dict) and "joint" in reg:
+                continue
             try:
                 key, root, jobs = reg["_slug"], reg["root"], reg["jobs"]
                 proj = reg["project"]
@@ -2247,7 +2277,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """状态 shared_pools：这台此刻按共享规矩领、收尾哪几处的清单（认领来源：池 id 或域 DOMAIN，加上来源已撤、手上还有认领行在跑的），排好序。
         别的成员（积压推演机候选、pure.consumes）与看板按它认这台是不是在领这个池。"""
         return sorted({pid for pid, _ in self.shared_sources(pol)}
-                      | {j["q"]["shared"] for j in self.running.values() if (j.get("q") or {}).get("shared")})
+                      | {j["q"]["shared"] for j in self.running.values() if (j.get("q") or {}).get("shared") and not j["q"].get("joint")})
 
     def shared_regs(self, allowed, taken):
         """各认领来源（shared_sources）的共享登记目录（hosts/<池伪主机 id 或 domain>/shared，#581、#671 B4）里的清单：每条带 shared 与 pool（来源 id），几台逐行认领，
@@ -2256,7 +2286,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         在跑的照常核对身份、收尾，不再认领新行（shared_round），也不当积压推演机（forecast）。重启后还没接管时按上一份状态（running[].shared）
         认这样的行（进程还在的），adopt_left 才能按共享身份与 attempt 接管、被收回的按隔离停下，不当成普通清单记 .failed。"""
         out = []
-        for pid, ps in self.shared_sources():
+        pol = self.policy()
+        if not self.guest() and not self.local_home():
+            out.extend(q for q in _Q.joint_queues(self.host, pol, allowed) if q["key"] not in taken)
+        for pid, ps in self.shared_sources(pol):
             out += self.shared_dir(pid, lambda reg, ps=ps: (allowed is None or reg["project"] in allowed) and (ps is None or reg["project"] in ps)
                                    and reg.get("_slug") not in taken)
         have = {q["key"] for q in out}
@@ -2265,11 +2298,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if q.get("shared") and q["key"] not in have and q["key"] not in taken:
                 have.add(q["key"])
                 out.append(dict(q, drain=True))
+        for q in _Q.joint_left(self.host, have | taken):
+            have.add(q["key"])
+            out.append(q)
         # 重启时（还没接管）上一份状态里共享清单的认领行进程还在、来源已撤的：照样带成收尾车道，adopt_left 按共享身份接管、核对 current
         left = {}
         for j in (getattr(self, "prev", None) or {}).values():
             sh, root, jobs = j.get("shared"), j.get("root"), j.get("queue")
-            if (_P.is_source(sh) and root and jobs and not any(_P.same_list(q, root, jobs) for q in out)
+            if (not j.get("joint") and _P.is_source(sh) and root and jobs and not any(_P.same_list(q, root, jobs) for q in out)
                     and not any(r.get("name") == j.get("name") and r.get("pid") == j.get("pid") for r in self.running.values())
                     and j.get("pid") and _C.alive(j["pid"], ("labmon-job:" + str(j.get("name")),))):
                 left.setdefault(sh, []).append((root, jobs))
@@ -2429,7 +2465,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if p_ng >= my_ng:
                 continue
             if not _FC.host_can_hold(pst, pool_id, q.get("project"), list_pk, r.get("name"),
-                                     now=now, dur_min=self.req_dur(r, cut=True)):
+                                     now=now, dur_min=self.req_dur(r, cut=True), joint_q=q):
                 continue
             cands.append((p_ng, h, pst))
 
@@ -2450,6 +2486,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         now_t = _C.time.time()
         x = dict(self.as_job(r), miss=self.missing(r),
                  **({"no_hold": r["no_hold"], "hold_eta": r.get("hold_eta") or ""} if r.get("no_hold") else {}))
+        if r.get("skip_reservation"):
+            x["skip_reservation"] = True
         r["miss"] = x["miss"] is not None            # 缺依赖文件又补不了：等待项带着它（状态里的 miss），看板按字段认，不按文字
         ok, gate = self.par_gate(r, now_t)           # 并行清单加行（已有行在跑）：只放在没吃满的卡上，限流、刚加过时不加（#147/#889）
         if ok is not None:
@@ -2511,10 +2549,26 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         做确定性选举（pure.pool_hold_pick + host_ready_wait）：仅全池预计最早能满足它的 1 台主机承接预约排空，
         其余 M-1 台标记 r["no_hold"] = holder（不留卡、不成屏障、不闪停保活，但若此刻直接放得下仍照常抢跑）。
         被选主机中途掉线、满盘（disk_gate）、开内存闸门、drain/pause 或遇外部进程时自动切到次快主机。"""
-        cands_reqs = [r for r in admit_reqs
-                      if r.get("kind") == "queue" and (r.get("q") or {}).get("shared") and not r.get("stall")
-                      and (_S.needs_reservation(r, now, pol) or r["key"] in self.excl_hold)]
-        if not cands_reqs:
+        joint, cands_reqs = {}, []
+        self._joint_reqs = []
+        for r in admit_reqs:
+            q = r.get("q") or {}
+            if r.get("kind") != "queue" or not q.get("shared"):
+                continue
+            if q.get("joint"):
+                if not _S._is_gpu_req(r):
+                    continue
+                r.pop("no_hold", None)
+                r.pop("skip_reservation", None)
+                joint.setdefault(q["key"], ({}, []))[1].append(r)
+                if r.get("stall") or r.get("dep") or r.get("held"):
+                    joint[q["key"]][0][r["name"]] = ({}, None)
+                    continue
+            elif (r.get("held") or r.get("dep") or r.get("stall")
+                  or not (_S.needs_reservation(r, now, pol) or r["key"] in self.excl_hold)):
+                continue
+            cands_reqs.append(r)
+        if not cands_reqs and not joint:
             return
         me_ok = not (self.disk_gate or {}).get("on") and not self.gate
         S_me = None
@@ -2532,8 +2586,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             list_pk = pk_pair[0] if pk_pair else None
             r_dur = self.req_dur(r, cut=True)
             peers_ok = [h for h, st in sorted((self.peer_st or {}).items())
-                        if _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur)]
-            if not peers_ok:
+                        if _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur, joint_q=q)]
+            if not peers_ok and not q.get("joint"):
                 continue                          # 单机池或无其他健康候选：本机直接承接，零模拟开销
             x = self.as_job(r)
             sk = _FC.spec_key({k: v for k, v in x.items() if k not in ("key", "project", "allowed")})
@@ -2568,9 +2622,26 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 if pk_pair and (pk_pair[0], pk_pair[1]) in peer_holds_map[h]:
                     cur_holders.append(h)
             holder, wait = _S.pool_reservation(cands, cur_holders)
-            if holder is not None and holder != self.host:
+            if q.get("joint"):
+                joint[q["key"]][0][r["name"]] = (cands, holder)
+            elif holder is not None and holder != self.host:
                 r["no_hold"] = holder
                 r["hold_eta"] = "（预计约 %d 分钟后腾空）" % max(1, round(wait / 60)) if wait else ""
+
+        for choices, reqs in joint.values():
+            q = reqs[0]["q"]
+            rows = _Q.joint_wait(q, choices, self.host, now, self.peer_st)
+            for r in reqs:
+                row = (rows.get(r["name"]) or {}) if choices[r["name"]][1] else {}
+                r["wait_pool"] = row.get("pool")
+                if r["wait_pool"] == pol.get("pool") and r["wait_pool"]:
+                    self._joint_reqs.append(r)
+                if row.get("host") != self.host:
+                    self.excl_hold.pop(r["key"], None)
+                    if row:
+                        r["no_hold"] = row["host"]
+                    else:
+                        r["skip_reservation"] = True
 
     def tick(self, queues, first):
         """一轮：收尾跑完的、读指令与设置 → 收集各队列队首与单元申请 → 采样、补全请求 → 保活与 GPU 现状 → 按 admit 放行 → 推演 → 记等待 → 扫本地与共享盘 → 写状态。"""
@@ -2607,8 +2678,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.prep(r, now, limits, snap=prep_snap)
         lap("依赖与预处理")
         admit_reqs = [r for r in reqs if not r["held"] and not r["dep"]]
-        self.assign_pool_holds(admit_reqs, limits, now, pol)
-        contended = self.is_contended(now, pol, admit_reqs)
+        self.assign_pool_holds(reqs, limits, now, pol)
+        contended, self._joint_since = self.competition(now, pol, admit_reqs)
         self._contended = contended
         self.update_cspans(now, contended)        # 按本轮全池竞争态推进在跑 GPU 任务的动态切片 c_spans（#797）
         # 采样不完整时冻结保活，旧卡表只供展示。纯 CPU 请求照常准入。
@@ -2804,7 +2875,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self.sleep_marks.pop(q["key"], None)
                 waiting.append({"key": q["key"], "q": q, "name": None, "why": "目录不存在：" + q["root"]})
                 continue
-            os.makedirs(q["state"], exist_ok=True)
+            if not q.get("joint"):
+                os.makedirs(q["state"], exist_ok=True)
             os.makedirs(q["logs"], exist_ok=True)
             jsig0 = _P.file_sig(q["jobs_path"])      # 读清单前的签名：进休眠前复核一致，避免读后追加的新行被旧判定吞掉（#164）
             rows = _Q.list_jobs(q)                   # 清单（每轮重读）与并行数 q["par"]：换名、接管来的任务 key 照它定（run_key）
@@ -2922,16 +2994,20 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         仅当全池无待办且无任何主机认领、且清单/状态目录/current 均读成功时，与普通队列共用 _emit_qend 发出结束边沿（#943）；
         共享清单几台逐行认领、刻意不走单机 reg_idle 休眠（见 shared_regs 注释）。"""
         try:
-            cur = _Q.read_current(q["state"], strict=True)
+            cur = list(_Q.joint_current(q)) if q.get("joint") else _Q.read_current(q["state"], strict=True)
             cur_ok = True
         except OSError:
+            if q.get("joint"):
+                return {"key": q["key"], "q": q, "name": None, "why": "联合认领状态不可核实"}, []
             cur, cur_ok = [], False
         lane = self.lane(q["key"])
         for j in lane:                            # 车道里的清单换成这一轮的共享这份（原地转来的行 settle 开头的 shared_bind 已换过）
             j["q"] = q
-            if not _Q.holds(q, j["name"], j["pid"], self.host, j.get("attempt")):
+            identity = (j["name"], j["pid"], self.host, j.get("attempt"))
+            held = any(_Q.is_claim(c, *identity) for c in cur) if q.get("joint") else _Q.holds(q, *identity)
+            if not held:
                 self.fence_stop(j)
-            elif any(c[1] == 0 and _Q.is_claim(c, j["name"], j["pid"], self.host, j.get("attempt")) for c in cur):
+            elif any(c[1] == 0 and _Q.is_claim(c, *identity) for c in cur):
                 try:                              # 启动握手上一轮锁不上：补做
                     _Q.confirm_claim(q, j["name"], self.host, j["attempt"], j["pid"])
                 except OSError:
@@ -2941,7 +3017,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         for c in cur:
             if any(_Q.is_claim(c, j["name"], j["pid"], self.host, j.get("attempt")) for j in lane):
                 continue
-            if c[3] and c[3] != self.host and c[3] in self.gone:
+            if q.get("joint") and c[3] != self.host:
+                if self.settle_gone(q, c) == "retry":
+                    others.append(c)
+            elif c[3] and c[3] != self.host and c[3] in self.gone:
                 if self.settle_gone(q, c) == "retry":
                     pending_settle = True
             elif self.orphan_claim(q, c):
@@ -2952,6 +3031,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             else:
                 if self.adopt(q, c) is False:
                     pending_settle = True
+        if q.get("joint") and pending_settle:
+            return None, []
         _CR.consume_started(self, q, rows, others)
         run = self.lane(q["key"])
         if q.get("drain"):                        # 认领来源已撤（#671）：手上在跑的照常核对、收尾，不再认领新行
@@ -2997,8 +3078,19 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         没有的记 .verify 等项目方重试；锁内重核这一行还在，几台同时做也只做一次。记下了结果的另补一行结果记录（proxy_usage），池外主机的依赖据此认它。
         返回 "done"（本次代收成功并记入 self.active）、"gone"（已被别机代收或已不在 current）或 "retry"（临时 I/O/锁失败，留待下轮）。"""
         name, pid, _t0, who, att = c
+        offline = q.get("joint") and who not in self.gone
+        if q.get("joint") and (q.get("drain") or who == self.host):
+            return "retry"
+        if offline:
+            if who in self.peer_st or _C.time.time() - _t0 < _C.STATUS_STALE_S:
+                return "retry"
+            why = "原机失联，已收到本次退出码"
         try:                                      # 退出码与原主机的用量记录在提交之前读：读不了（不是没有）的这一轮不代收，不当成没留退出码记待核验
             rc = _C.read(_Q.rc_path(q["state"], name, att), None, True)
+            if q.get("joint") and rc is not None and not rc.lstrip("-").isdigit():
+                return "retry"
+            if offline and rc is None:
+                return "retry"
             px = self.proxy_usage(q, c, rc) if rc is not None else None
         except OSError as e:
             self.wlog("读不了 %s 的退出码或原主机的用量记录，这轮不代收：%s" % (name, e))
@@ -3042,6 +3134,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         except OSError:
             t1 = _C.time.time()
         j = {"kind": "queue", "q": q, "project": q["project"], "name": name, "t0": t1, "gpus": [], "use": {}, "est": None, "excl": None, "attempt": att}
+        j.update(_Q.joint_binding(q, c))
         return f, dict(self.usage_rec(j, rc, None, False), t0=round(t0), t1=round(t1), min=0, sus=0, cards=0, proxy=self.host)
 
     def gpu_state(self, reqs, now=None):
@@ -3080,7 +3173,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             need_cards |= {int(c["i"]) for c in (h.get("cards") or ()) if isinstance(c, dict) and c.get("i") is not None}
         for r in reqs:
             if not ((r["ngpu"] > 0 or r["excl"]) and not r["held"] and not r.get("dep") and not r["stall"]
-                    and not r.get("no_hold") and self.gang_soon(r, now)):
+                    and not r.get("no_hold") and not r.get("skip_reservation") and self.gang_soon(r, now)):
                 continue
             if r["excl"] == "host" or len(all_cards) <= 1:
                 need_cards |= all_set
@@ -3100,7 +3193,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         gpus = self.refresh_gpus() if self.info.get("gpus") and any(r["ngpu"] > 0 or r["excl"] for r in reqs) else []
         apps = self.gpu_now() if self.gpu_sample_ok() and any(r["excl"] for r in reqs) else []
         live = [r for r in reqs if not r["held"] and not r.get("dep")]
-        excl = {r["key"] for r in live if r["excl"] and not r.get("no_hold")}
+        excl = {r["key"] for r in live if r["excl"] and not r.get("no_hold") and not r.get("skip_reservation")}
         self.excl_hold = {k: v for k, v in self.excl_hold.items() if k in excl or (v.get("crash") and v["until"] > now)}
         names = {r["key"]: r["name"] for r in live if r.get("gang")}
         self.gang_hold = {k: h for k, h in self.gang_hold.items() if names.get(k) == h["name"]}
@@ -3328,7 +3421,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             # fc：这台是这个池的积压推演机，池里各条还没认领的行由它合上各消费者的容量快照（shared_room）一起推进自己的 plan（按池选一台，forecast.pool_cands、pure.backlog_host；forecast.backlog_sched 推）；
             # drain：认领来源已撤（借用进入归还阶段等，#671），只等手上在跑的行收尾，不再认领、不当积压推演机；
             # more：全池并行窗口占满、这台此刻还能再放几行（forecast.par_more，有才带）：积压推演机合各台的出调 par 提示（#671 PR3）
+            **({"joint_scope": {q["key"]: q["project"] for q in queues if q.get("joint") and not q.get("drain")}}
+               if any(q.get("joint") for q in queues) else {}),
             "shared_lists": [{"root": q["root"], "jobs": q["jobs"], "project": q["project"], "pool": q["shared"], "par": q.get("par") or 1,
+                              **({"joint": q["key"], "generation": q.get("generation")} if q.get("joint") else {}),
                               "empty": q.get("empty", False), "take": bool(sq.get("take")), "next": sq.get("next"),
                               "fc": bool(sq.get("fc")), **({"drain": True} if q.get("drain") else {}), **({"more": sq["more"]} if sq.get("more") else {})}
                              for q in queues if q.get("shared") for sq in [self.shq.get(q["key"]) or {}]],
@@ -3384,6 +3480,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             "waiting": [{"public_refs": _P.public_refs(w, self.public_root()), "kind": w.get("kind", "queue"), "queue": w["q"]["jobs"] if w.get("q") else None, "root": w["q"]["root"] if w.get("q") else None,
                          "project": w.get("project") or (w["q"]["project"] if w.get("q") else None), "name": w["name"],
                          "shared": (w["q"].get("shared") if w.get("q") else None),
+                         **({"joint": w["q"]["key"], "generation": w["q"].get("generation"), "wait_pool": w.get("wait_pool")}
+                            if (w.get("q") or {}).get("joint") else {}),
                          "gpu_n": (0 if _C.is_hold(w["name"]) else w.get("ngpu")) if w.get("name") else None,
                          "vram": w.get("vram"), "code": w.get("code"), **({"had_excl": True} if w.get("had_excl") else {}),
                          **({"tag": w["tag"]} if w.get("tag") else {}),
@@ -3418,6 +3516,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         a = self.acct(j, detail=True, now=now) if not j.get("ext") else None
         return {"kind": j.get("kind", "queue"), "queue": q["jobs"] if q else None, "root": q["root"] if q else None,
                 **({"attempt_id": j["attempt_id"]} if j.get("attempt_id") else {}),
+                **({k: j[k] for k in ("pool", "joint", "generation")} if j.get("joint") else {}),
                 "project": j.get("project"), "name": j["name"], "pid": j["pid"], "gpus": j["gpus"], "tag": j.get("tag"),
                 "hold": _C.is_hold(j["name"]),
                 "stop": j.get("stop"), "use": j.get("use", {}), "cmd": j.get("cmd", ""), "public_refs": _P.public_refs(j, self.public_root()), "est": j.get("est"),

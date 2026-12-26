@@ -115,6 +115,8 @@ def shared_key(phid):
 
 
 JOINT_CAP = "joint1"
+JOINT_STATE = ".joint-id"
+LEASE_FILE = "labmon_server.json"
 JOINT_KEY = shared_key(DOMAIN) + "/joint-v1"
 
 
@@ -1670,9 +1672,21 @@ def job_spec(info, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
         h = normalize_hold(n, h)
     share_gpu = bool(h.get("share_gpu") or h.get("excl") == "none")
     excl = effective_excl(h["ngpu"], h.get("excl"), share_gpu)
-    u_val = _positive_util(est.get("util")) if h["ngpu"] > 0 else None
-    cr_val = _norm_cr_spec(c_ref) if h["ngpu"] > 0 else None
-    return {"name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,
+    extra = {}
+    q_meta = h.get("q")
+    ngpu = h["ngpu"]
+    if isinstance(q_meta, dict) and q_meta.get("joint") and not hold:
+        gpu_hint = h.get("gpu")
+        gpu_txt = gpu_hint.lower() if isinstance(gpu_hint, str) else ""
+        if h.get("gpu_conflict") or gpu_txt not in ("", "cpu", "none"):
+            extra["joint_error"] = "联合清单不支持 gpu 型号限制，请按池限定"
+        elif isinstance(ngpu, int) and ngpu > 0:
+            extra["vram_floor"] = h.get("vram") or 0.0
+            if not extra["vram_floor"] and not est.get("vram"):
+                extra["joint_error"] = "缺少显存画像，请填写每卡 vram"
+    u_val = _positive_util(est.get("util")) if isinstance(ngpu, int) and ngpu > 0 else None
+    cr_val = _norm_cr_spec(c_ref) if isinstance(ngpu, int) and ngpu > 0 else None
+    return {**extra, "name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,
             "share_gpu": share_gpu, "cpus": 0 if hold else est["cpus"], "cpu_src": est["cpu_src"],
             "tag": h["tag"], "dur": dur, "durk": durk, "cut": dur and dur * DUR_MARGIN if cut is None else cut, "hold": hold, "deps": h["deps"], "deps_any": h["deps_any"], "gang": h.get("gang"),
             **({"util": u_val} if u_val is not None else {}),
@@ -1731,6 +1745,11 @@ def target_pause_view(rule, own):
         reason = "原因已隐藏"
     visible = {k: rule[k] for k in ("kind", "scope", "target", "until", "claim_only") if k in rule}
     return dict(visible, allow_projects=allowed, allowed_for_me=bool(allowed), reason=reason, by=None)
+
+
+def pause_scope(q):
+    """联合行受实际消费池的暂停约束，逻辑来源仍为域。"""
+    return (q.get("_grant") or {}).get("pool") or q.get("shared")
 
 
 def target_pause_hit(overrides, project, now, shared=None):
