@@ -1535,4 +1535,59 @@ module.exports = function register(ctx) {
     clean(offHtml, "离线大规模总览时间线");
     has(offHtml, 'class="tl-more"', "离线单文件模式同样应启用 LOD 摘要聚合");
   });
+  t("timeline", "#1744 LOD 路径保留溢出轨道碰撞聚合（重叠宽条合并为簇），且 occCollectSeen 为唯一实现", () => {
+    const C = mkCtx(ovSrc, OV, {hash: "#/", filename: "overview.js"});
+    const res = run(C, `(() => {
+      const c = {t0: 0, t1: 1000, L: 0, PW: 1000, X: t => t, cl: t => Math.max(0, Math.min(1000, t)), win: (a, b) => b > 0 && a < 1000, vwin: (a, b) => b > 0 && a < 1000};
+      const tasks = [];
+      // 制造前 5 道占位（k=0..4），使溢出轨道 k>=5 且 totalN=8 > cap=6（over=true）
+      for (let k = 0; k < 5; k++) tasks.push({p: "proj-a", n: "base_" + k, t0: 0, t1: 900, st: "done", k});
+      // 溢出轨道含两个重叠宽条 [10,200] 与 [20,180]
+      tasks.push({p: "proj-a", n: "wide_a", t0: 10, t1: 200, st: "run", k: 5});
+      tasks.push({p: "proj-b", n: "wide_b", t0: 20, t1: 180, st: "run", k: 6});
+      // 另加 30 个细碎条（宽 2px < TL_LOD_TINY_PX），分散在 [260, 960] 触发 LOD 路径
+      for (let i = 0; i < 30; i++) {
+        const t0 = 260 + i * 22;
+        tasks.push({p: "proj-a", n: "tiny_" + i, t0, t1: t0 + 2, st: "done", k: 5 + (i % 3)});
+      }
+      const lay = tlRowLayout(8, OCC_CARD_LAY);
+      const rowLay = tlBuildRowLayout({rowKey: "card:lod:0", tasks, y: 0, h: lay.h, layout: lay, c, now: 100, lod: true});
+      const ovBars = rowLay.bars.filter(b => b.track === lay.n - 1).sort((a, b) => a.x - b.x);
+      const barA = [...rowLay.byKey.values()].find(b => b.members.some(m => m.name === "wide_a"));
+      const barB = [...rowLay.byKey.values()].find(b => b.members.some(m => m.name === "wide_b"));
+      let ovOverlap = 0;
+      for (let i = 1; i < ovBars.length; i++) {
+        if (ovBars[i].x < ovBars[i - 1].x + ovBars[i - 1].width - 1e-3) ovOverlap++;
+      }
+      // 校验 occCollectSeen 唯一实现与 tlMarkPreSeen 已移除
+      const hasPreSeen = typeof tlMarkPreSeen !== "undefined";
+      const hasCollect = typeof occCollectSeen === "function";
+      const seen = new Set();
+      occCollectSeen({t0: 10, t1: 20, item: {_farAgg: {t0: 10, t1: 20}}}, seen, {vwin: c.vwin});
+      occCollectSeen(occToTimelineTask({p: "proj-a", n: "pool_x", st: "plan", pool_plan: true, est_kind: "rough", t0: 10, t1: 20}, {rowKey: "pool:p1", generatedAt: 5}), seen, {vwin: c.vwin, isSelf: () => true});
+      occCollectSeen(occToTimelineTask({other: true, st: "run", t0: 10, t1: 20}, {rowKey: "card:0", generatedAt: 15}), seen, {vwin: c.vwin, isSelf: () => true});
+      occCollectSeen(occToTimelineTask({p: "proj-a", n: "out_x", st: "stop", t0: 1200, t1: 1300}, {rowKey: "card:0", generatedAt: 100}), seen, {vwin: c.vwin});
+      const seenAnon = new Set();
+      occCollectSeen(occToTimelineTask({other: true, st: "run", t0: 10, t1: 20}, {rowKey: "card:0", generatedAt: 15}), seenAnon, {vwin: c.vwin, isSelf: () => true});
+      return {
+        over: lay.over,
+        ovCount: ovBars.length,
+        sameCluster: !!(barA && barA === barB && barA.cluster),
+        ovOverlap,
+        hasPreSeen,
+        hasCollect,
+        seen: [...seen].sort(),
+        anonHasSelf: seenAnon.has("occ_self"),
+        anonHasRun: seenAnon.has("occ_run"),
+      };
+    })()`);
+    ok(res.over, `应进入溢出轨道：${JSON.stringify(res)}`);
+    ok(res.sameCluster, `LOD 路径下重叠宽条 [10,200] 与 [20,180] 必须合并为同一簇：${JSON.stringify(res)}`);
+    ok(res.ovOverlap === 0, `溢出轨道不应存在互相遮盖的条：${JSON.stringify(res)}`);
+    ok(res.ovCount < 20, `LOD 聚合后溢出轨道 DOM 节点数应远小于 32 条：${JSON.stringify(res)}`);
+    ok(!res.hasPreSeen && res.hasCollect, `应移除 tlMarkPreSeen 并提供 occCollectSeen：${JSON.stringify(res)}`);
+    ok(!res.anonHasSelf && res.anonHasRun, `匿名他人任务不应标 occ_self，但应标 occ_run：${JSON.stringify(res)}`);
+    ok(JSON.stringify(res.seen) === JSON.stringify(["occ_est_rough", "occ_far", "occ_pool_plan", "occ_run", "occ_self"]),
+      `occCollectSeen 图例键收集异常：${JSON.stringify(res.seen)}`);
+  });
 };

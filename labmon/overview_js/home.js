@@ -3591,23 +3591,12 @@ function tlBindLegend(lg) {
     if (TL_FOCUS.hover != null) tlHoverFocus(null);
   });
 }
-function tlMarkPreSeen(task, preSeen) {
-  const raw = task.item ?? task;
-  if (raw?._farAgg) { preSeen.add("occ_far"); return; }
-  const isPoolPlan = task.state === "pool_plan";
-  const isOther = !task.project || !!raw.other;
-  const anonHatch = isOther && !otherPersonName(raw);
-  const isSelf = !anonHatch && isSelfOcc(raw);
-  preSeen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + (raw.st || (task.state === "running" ? "run" : task.state === "stopped" ? "stop" : task.state === "queued" ? "plan" : task.state)));
-  if (isSelf) preSeen.add("occ_self");
-  if (task.estKind) preSeen.add("occ_est_" + task.estKind);
-}
 function tlCollectWinEntry(entry, view, t0, t1, used, preSeen) {
   const hits = queryIvIndex(entry.ivIdx, t0, t1);
   for (let i = 0; i < hits.length; i++) used.add(tlLegendKey(hits[i].item ?? hits[i]));
   if (view) {
     const nearHits = view.nearIdx === entry.ivIdx ? hits : queryIvIndex(view.nearIdx, t0, t1);
-    for (let i = 0; i < nearHits.length; i++) tlMarkPreSeen(nearHits[i], preSeen);
+    for (let i = 0; i < nearHits.length; i++) occCollectSeen(nearHits[i], preSeen, {isSelf: isSelfOcc});
     if (view.aggIdx && queryIvIndex(view.aggIdx, t0, t1).length) preSeen.add("occ_far");
   }
   return hits.length > 0;

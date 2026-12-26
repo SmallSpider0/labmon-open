@@ -3636,96 +3636,24 @@ function tlOverflow(items, c, gap = TL_BAR_GAP_X, minGap = gap) {
 // 高密长跨度细碎任务像素级 LOD 桶聚合常量：仅当单轨细碎条 (< 10px) 达到阈值时按像素桶归并，放大后自动无缝还原明细
 const TL_LOD_TINY_PX = 10, TL_LOD_MIN_TINY = 24, TL_LOD_MIN_ITEMS = 48;
 /**
- * 将高密细碎任务分段按像素桶归并（保留宽高 ≥ TL_LOD_TINY_PX 的清晰任务条不吞并，桶内保留真实 [min(xa), max(xe)] 不跨大空窗）。
- * @param {Array<{task: TimelineTask; t0: number; t1: number; track: number; vis: boolean}>} laneItems
+ * 将同轨像素碰撞聚合簇转为统一的 TimelineBarLayout 列表。
+ * @param {Array<{xa: number; xe: number; items: any[]}>} clusters
  * @param {any} c
- * @param {{rowKey: string; track: number; y: number; bh: number; th: number; gapX: number; minGap: number; minLabelW: number; minLabelTh: number; tracks?: number}} geom
+ * @param {{rowKey: string; track: number; y: number; bh: number; th: number; minLabelW: number; minLabelTh: number}} geom
+ * @param {boolean} [flatten]
  * @returns {TimelineBarLayout[]}
  */
-function tlLodBucket(laneItems, c, geom) {
-  const {rowKey, track, y, bh, th, gapX, minLabelW, minLabelTh, tracks = 1} = geom;
-  const pw = Math.max(1, c.PW || 600);
-  const maxBuckets = Math.max(8, Math.min(20, Math.floor(pw / Math.max(36, 24 * Math.min(tracks, 3)))));
-  const bucketPx = Math.max(12, Math.ceil(pw / maxBuckets));
-  const proj = laneItems.map(it => {
-    const rx0 = c.X(it.t0), rx1 = c.X(it.t1);
-    const xa = c.cl(it.t0), xe = Math.max(xa + 1.5, c.cl(it.t1) - gapX);
-    return {it, rx0, rx1, xa, xe, rawW: rx1 - rx0};
-  }).sort((a, b) => (a.xa - b.xa) || (a.xe - b.xe));
-  /** @type {TimelineBarLayout[]} */
+function tlBarsFromClusters(clusters, c, geom, flatten = false) {
+  const {rowKey, track, y, bh, th, minLabelW, minLabelTh} = geom;
   const out = [];
-  let curB = -1;
-  /** @type {{xa: number; xe: number; rawX0: number; rawX1: number; vis: boolean; members: TimelineTask[]} | null} */
-  let acc = null;
-  const flush = () => {
-    if (!acc) return;
-    const cluster = acc.members.length > 1;
-    const width = Math.max(1.5, acc.xe - acc.xa);
-    const key = cluster ? `cluster:${rowKey}:${track}:${acc.xa.toFixed(1)}:${acc.members.length}` : acc.members[0].key;
-    out.push({
-      key, track, x: acc.xa, y, width, height: bh,
-      showLabel: !cluster && width > minLabelW && th >= minLabelTh,
-      members: acc.members, item: cluster ? null : acc.members[0],
-      cluster, vis: acc.vis, rawX0: acc.rawX0, rawX1: acc.rawX1,
-    });
-    acc = null;
-    curB = -1;
-  };
-  for (const p of proj) {
-    if (p.rawW >= TL_LOD_TINY_PX) {
-      flush();
-      const width = Math.max(1.5, p.xe - p.xa);
-      out.push({
-        key: p.it.task.key, track, x: p.xa, y, width, height: bh,
-        showLabel: width > minLabelW && th >= minLabelTh,
-        members: [p.it.task], item: p.it.task,
-        cluster: false, vis: p.it.vis, rawX0: p.rx0, rawX1: p.rx1,
-      });
-      continue;
-    }
-    const b = Math.floor((p.xa - (c.L || 0)) / bucketPx);
-    if (acc && b === curB) {
-      if (p.xa < acc.xa) acc.xa = p.xa;
-      if (p.xe > acc.xe) acc.xe = p.xe;
-      if (p.rx0 < acc.rawX0) acc.rawX0 = p.rx0;
-      if (p.rx1 > acc.rawX1) acc.rawX1 = p.rx1;
-      if (p.it.vis) acc.vis = true;
-      acc.members.push(p.it.task);
-    } else {
-      flush();
-      curB = b;
-      acc = {xa: p.xa, xe: p.xe, rawX0: p.rx0, rawX1: p.rx1, vis: p.it.vis, members: [p.it.task]};
-    }
-  }
-  flush();
-  return out;
-}
-/**
- * 单个子轨的公共几何投影与像素碰撞聚合（#1624、#1744）。
- * 启用 geom.lod 且单轨细碎条密度过高时切换像素桶 LOD 聚合，放大后自动还原明细。
- * @param {Array<{task: TimelineTask; t0: number; t1: number; track: number; vis: boolean}>} laneItems
- * @param {any} c
- * @param {{rowKey: string; track: number; y: number; bh: number; th: number; gapX: number; minGap: number; minLabelW: number; minLabelTh: number; lod?: boolean; tracks?: number}} geom
- * @returns {TimelineBarLayout[]}
- */
-function tlLayoutTrack(laneItems, c, geom) {
-  if (geom.lod && laneItems.length >= TL_LOD_MIN_TINY) {
-    let tiny = 0;
-    for (let i = 0; i < laneItems.length; i++) {
-      if (c.X(laneItems[i].t1) - c.X(laneItems[i].t0) < TL_LOD_TINY_PX) tiny++;
-    }
-    if (tiny >= TL_LOD_MIN_TINY || (laneItems.length >= TL_LOD_MIN_ITEMS && (c.PW || 0) / laneItems.length < 18)) {
-      return tlLodBucket(laneItems, c, geom);
-    }
-  }
-  const {rowKey, track, y, bh, th, gapX, minGap, minLabelW, minLabelTh} = geom;
-  const out = [];
-  for (const m of tlOverflow(laneItems, c, gapX, minGap)) {
-    const members = m.items.map(it => it.task);
+  for (const m of clusters) {
+    const laneItems = flatten ? [] : m.items;
+    if (flatten) for (const g of m.items) for (const it of g.items) laneItems.push(it);
+    const members = laneItems.map(it => it.task);
     const cluster = members.length > 1;
     const width = Math.max(1.5, m.xe - m.xa);
     let rawX0 = Infinity, rawX1 = -Infinity, vis = false;
-    for (const it of m.items) {
+    for (const it of laneItems) {
       const rx0 = c.X(it.t0), rx1 = c.X(it.t1);
       if (rx0 < rawX0) rawX0 = rx0;
       if (rx1 > rawX1) rawX1 = rx1;
@@ -3749,6 +3677,75 @@ function tlLayoutTrack(laneItems, c, geom) {
     });
   }
   return out;
+}
+/**
+ * 将高密细碎任务分段按像素桶归并（保留宽高 ≥ TL_LOD_TINY_PX 的宽条不吞入细碎桶），
+ * 再统一经 tlOverflow 保留重叠宽条与簇的像素碰撞聚合，防止溢出轨道同轨宽条互相遮盖。
+ * @param {Array<{task: TimelineTask; t0: number; t1: number; track: number; vis: boolean}>} laneItems
+ * @param {any} c
+ * @param {{rowKey: string; track: number; y: number; bh: number; th: number; gapX: number; minGap: number; minLabelW: number; minLabelTh: number; tracks?: number}} geom
+ * @returns {TimelineBarLayout[]}
+ */
+function tlLodBucket(laneItems, c, geom) {
+  const {gapX, minGap = gapX, tracks = 1} = geom;
+  const pw = Math.max(1, c.PW || 600);
+  const maxBuckets = Math.max(8, Math.min(20, Math.floor(pw / Math.max(36, 24 * Math.min(tracks, 3)))));
+  const bucketPx = Math.max(12, Math.ceil(pw / maxBuckets));
+  const proj = laneItems.map(it => {
+    const rx0 = c.X(it.t0), rx1 = c.X(it.t1);
+    const xa = c.cl(it.t0);
+    return {it, xa, xe: Math.max(xa + 1.5, c.cl(it.t1) - gapX), rawW: rx1 - rx0};
+  }).sort((a, b) => (a.xa - b.xa) || (a.xe - b.xe));
+  /** @type {Array<{t0: number; t1: number; items: Array<{task: TimelineTask; t0: number; t1: number; track: number; vis: boolean}>}>} */
+  const groups = [];
+  let curB = -1;
+  /** @type {{t0: number; t1: number; items: Array<{task: TimelineTask; t0: number; t1: number; track: number; vis: boolean}>} | null} */
+  let acc = null;
+  const flush = () => {
+    if (!acc) return;
+    groups.push(acc);
+    acc = null;
+    curB = -1;
+  };
+  for (const p of proj) {
+    if (p.rawW >= TL_LOD_TINY_PX) {
+      flush();
+      groups.push({t0: p.it.t0, t1: p.it.t1, items: [p.it]});
+      continue;
+    }
+    const b = Math.floor((p.xa - (c.L || 0)) / bucketPx);
+    if (acc && b === curB) {
+      if (p.it.t0 < acc.t0) acc.t0 = p.it.t0;
+      if (p.it.t1 > acc.t1) acc.t1 = p.it.t1;
+      acc.items.push(p.it);
+    } else {
+      flush();
+      curB = b;
+      acc = {t0: p.it.t0, t1: p.it.t1, items: [p.it]};
+    }
+  }
+  flush();
+  return tlBarsFromClusters(tlOverflow(groups, c, gapX, minGap), c, geom, true);
+}
+/**
+ * 单个子轨的公共几何投影与像素碰撞聚合（#1624、#1744）。
+ * 启用 geom.lod 且单轨细碎条密度过高时切换像素桶 LOD 聚合，放大后自动还原明细。
+ * @param {Array<{task: TimelineTask; t0: number; t1: number; track: number; vis: boolean}>} laneItems
+ * @param {any} c
+ * @param {{rowKey: string; track: number; y: number; bh: number; th: number; gapX: number; minGap: number; minLabelW: number; minLabelTh: number; lod?: boolean; tracks?: number}} geom
+ * @returns {TimelineBarLayout[]}
+ */
+function tlLayoutTrack(laneItems, c, geom) {
+  if (geom.lod && laneItems.length >= TL_LOD_MIN_TINY) {
+    let tiny = 0;
+    for (let i = 0; i < laneItems.length; i++) {
+      if (c.X(laneItems[i].t1) - c.X(laneItems[i].t0) < TL_LOD_TINY_PX) tiny++;
+    }
+    if (tiny >= TL_LOD_MIN_TINY || (laneItems.length >= TL_LOD_MIN_ITEMS && (c.PW || 0) / laneItems.length < 18)) {
+      return tlLodBucket(laneItems, c, geom);
+    }
+  }
+  return tlBarsFromClusters(tlOverflow(laneItems, c, geom.gapX, geom.minGap), c, geom, false);
 }
 /**
  * 项目页 laneRow 与总览/他项 occBars 共用的行级几何布局唯一实现（#1624、#1744）。
@@ -4038,6 +4035,29 @@ const occItems = (c, pre = "", selfCol = null) => [
   ["occ_est_rough", t("common.occ_leg_rough", {pre}), tlSw(jobBar("running", false, 0, 1, 22, 10, c, .45, "", false, false, "rough")), t("common.occ_leg_rough_tip", {pre})],
   ["occ_failed", t("common.occ_leg_failed", {pre}), tlSw(jobBar("failed", false, 0, 1, 22, 10, "var(--bad)"))],
   ["occ_stop", t("common.occ_leg_stop", {pre}), tlSw(jobBar("stopped", false, 0, 1, 22, 10, "var(--warn)"))]];
+/**
+ * 占用条图例状态唯一收集实现（#1744）：统一处理远景聚合、池预计、状态映射、匿名斜纹、本人标记与估时可信度。
+ * @param {any} task
+ * @param {Set<string>} seen
+ * @param {OccCollectSeenOpts} [opts]
+ * @returns {void}
+ */
+function occCollectSeen(task, seen, opts = {}) {
+  const raw = task.item ?? task;
+  const vwin = typeof opts.vwin === "function" ? opts.vwin : null;
+  if (vwin) {
+    const rng = tlTaskRange(task, opts.now);
+    if (rng.t0 == null || rng.t1 == null || !vwin(rng.t0, rng.t1)) return;
+  }
+  if (raw?._farAgg) { seen.add("occ_far"); return; }
+  const isPoolPlan = task.state === "pool_plan";
+  const isOther = !task.project || !!raw.other;
+  const anonHatch = isOther && !otherPersonName(raw);
+  const isSelf = !anonHatch && typeof opts.isSelf === "function" && !!opts.isSelf(raw);
+  seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + (raw.st || (task.state === "running" ? "run" : task.state === "stopped" ? "stop" : task.state === "queued" ? "plan" : task.state)));
+  if (isSelf) seen.add("occ_self");
+  if (task.estKind) seen.add("occ_est_" + task.estKind);
+}
 function occBars(items, y, h, c, o) {
   const now = TL.cfg.now();
   const rowLay = o.rowLayout || tlBuildRowLayout({
@@ -4049,22 +4069,7 @@ function occBars(items, y, h, c, o) {
   });
   const hasSelf = typeof o.isSelf === "function", hasFocus = typeof o.focusKey === "function";
   const activeFocus = o.activeFocus || null;
-  const occSeen = task => {
-    const raw = task.item ?? task, rng = tlTaskRange(task, now);
-    if (raw?._farAgg) {
-      if (rng.t0 != null && rng.t1 != null && c.vwin(rng.t0, rng.t1)) c.seen.add("occ_far");
-      return;
-    }
-    const isPoolPlan = task.state === "pool_plan";
-    const isOther = !task.project || !!raw.other;
-    const anonHatch = isOther && !otherPersonName(raw);
-    const isSelf = !anonHatch && hasSelf && !!o.isSelf(raw);
-    if (rng.t0 != null && rng.t1 != null && c.vwin(rng.t0, rng.t1)) {
-      c.seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + (raw.st || (task.state === "running" ? "run" : task.state === "stopped" ? "stop" : task.state === "queued" ? "plan" : task.state)));
-      if (isSelf) c.seen.add("occ_self");
-      if (task.estKind) c.seen.add("occ_est_" + task.estKind);
-    }
-  };
+  const occSeen = task => occCollectSeen(task, c.seen, {now, vwin: c.vwin, isSelf: hasSelf ? o.isSelf : null});
   const drawOne = bar => {
     const task = bar.item, raw = task.item ?? task;
     if (raw?._farAgg && typeof o.drawFar === "function") {

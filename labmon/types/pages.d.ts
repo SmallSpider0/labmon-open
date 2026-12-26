@@ -158,6 +158,11 @@ declare global {
     bars: TimelineBarLayout[];
     byKey: Map<string, TimelineBarLayout>;
   }
+  interface OccCollectSeenOpts {
+    now?: number;
+    vwin?: ((t0: number, t1: number) => boolean) | null;
+    isSelf?: ((raw: any) => boolean) | null;
+  }
 
   // 工作台脚本提供的自动刷新互斥状态与跨脚本共用助手，其他页面由 typeof 守卫。
   const SWB: Map<string, {timer?: number; post?: boolean}>;
