@@ -738,6 +738,123 @@ function poolRacksSetOpen(pid, open) {
   else delete next[pid];
   ST.set("poolRacksOpen", next);
 }
+// 异构池展示层卡型筛选（仅过滤可见成员主机列表，不改池配置、认领条件、公平份额与池级总计）
+const POOL_GPU_FILTERS = Object.create(null);
+function poolGpuFilterKey(pid, adminView = poolViewAdmin()) {
+  return `${poolSerViewerKey(adminView)}:${pid}`;
+}
+function poolGpuCardModelKey(g) {
+  if (!g || typeof g !== "object") return "";
+  const nm = String(g.name || "").trim();
+  const mb = finiteNum(g.total);
+  const gb = mb != null && mb > 0 ? Math.round(mb / 1024) : 0;
+  if (!nm && gb <= 0) return "";
+  const bk = String(g.backend || (nm ? "cuda" : "")).toLowerCase();
+  return `${bk}|${nm}|${gb}`;
+}
+function poolGpuModelOptions(p, hostsById) {
+  const buckets = new Map();
+  for (const h of p?.hosts || []) {
+    if (!h || h.returned) continue;
+    const eh = hostsById?.get(h.id);
+    const gs = eh?.status?.info?.gpus;
+    if (Array.isArray(gs) && gs.length) {
+      for (const g of gs) {
+        const key = poolGpuCardModelKey(g);
+        if (!key) continue;
+        const nm = String(g.name || "").trim();
+        const mb = Math.max(0, finiteNum(g.total) || 0);
+        const bk = String(g.backend || (nm ? "cuda" : "")).toLowerCase();
+        const cur = buckets.get(key);
+        if (cur) { cur.count += 1; if (mb > cur.totalMb) cur.totalMb = mb; }
+        else buckets.set(key, {key, name: nm, totalMb: mb, backend: bk, count: 1});
+      }
+    } else if (Array.isArray(h.gpu_names) && h.gpu_names.length) {
+      for (const raw of h.gpu_names) {
+        const nm = String(raw || "").trim();
+        if (!nm) continue;
+        const key = poolGpuCardModelKey({name: nm, total: 0, backend: ""});
+        if (!key) continue;
+        const cur = buckets.get(key);
+        if (cur) cur.count += 1;
+        else buckets.set(key, {key, name: nm, totalMb: 0, backend: "", count: 1});
+      }
+    }
+  }
+  return [...buckets.values()].map(b => ({
+    ...b,
+    label: gpuModelShortGb(b.name, b.totalMb, b.backend),
+  })).sort((a, b) => b.count - a.count || b.totalMb - a.totalMb || a.label.localeCompare(b.label) || a.key.localeCompare(b.key));
+}
+function poolActiveGpuFilter(p, options, adminView = poolViewAdmin()) {
+  if (!p?.id || !Array.isArray(options) || options.length < 2) {
+    if (p?.id) delete POOL_GPU_FILTERS[poolGpuFilterKey(p.id, adminView)];
+    return "";
+  }
+  const fk = poolGpuFilterKey(p.id, adminView);
+  const cur = POOL_GPU_FILTERS[fk] || "";
+  if (cur && !options.some(o => o.key === cur)) {
+    delete POOL_GPU_FILTERS[fk];
+    return "";
+  }
+  return cur;
+}
+function poolCleanupGpuFilters(activePid, adminView = poolViewAdmin()) {
+  const keep = activePid ? poolGpuFilterKey(activePid, adminView) : "";
+  for (const k of Object.keys(POOL_GPU_FILTERS)) {
+    if (k !== keep) delete POOL_GPU_FILTERS[k];
+  }
+}
+function poolSetGpuFilter(pid, val, adminView = poolViewAdmin()) {
+  if (!pid) return;
+  const fk = poolGpuFilterKey(pid, adminView);
+  if (val) POOL_GPU_FILTERS[fk] = String(val);
+  else delete POOL_GPU_FILTERS[fk];
+  render("keep");
+}
+function poolHostMatchesGpuFilter(h, eh, cards, filterKey) {
+  if (!filterKey) return {matched: true, matchIndices: null, matchCount: 0, totalCards: cards?.length || 0};
+  const gs = cards?.length ? cards.map(c => c.g || c) : (eh?.status?.info?.gpus || []);
+  const hit = new Set();
+  if (Array.isArray(gs) && gs.length) {
+    gs.forEach((g, pos) => {
+      if (poolGpuCardModelKey(g) === filterKey) hit.add(g.i ?? g.index ?? pos);
+    });
+  } else if (Array.isArray(h?.gpu_names) && h.gpu_names.length) {
+    h.gpu_names.forEach((nm, pos) => {
+      if (poolGpuCardModelKey({name: nm, total: 0, backend: ""}) === filterKey) hit.add(pos);
+    });
+  }
+  return {matched: hit.size > 0, matchIndices: hit, matchCount: hit.size, totalCards: gs.length || (h?.gpu_names?.length || 0)};
+}
+function poolGpuFilterBar(p, options, activeKey, shownCount, totalCount) {
+  if (!Array.isArray(options) || options.length < 2) return "";
+  const lbl = esc(t("admin.pool_gf_label"));
+  const allLbl = esc(t("admin.pool_gf_all"));
+  const ctrl = options.length <= 5
+    ? `<div class="seg pool-gpu-seg" role="radiogroup" aria-label="${esc(t("admin.pool_gf_aria"))}">`
+      + `<button type="button" role="radio" aria-checked="${!activeKey}" class="${!activeKey ? "on" : ""}" data-pool-gf="" data-pid="${esc(p.id)}">${allLbl}</button>`
+      + options.map(o => `<button type="button" role="radio" aria-checked="${activeKey === o.key}" class="${activeKey === o.key ? "on" : ""}" data-pool-gf="${esc(o.key)}" data-pid="${esc(p.id)}">${esc(o.label)}<span class="pool-gf-n num">×${o.count}</span></button>`).join("")
+      + `</div>`
+    : filterMenu({
+      key: "poolgf:" + p.id,
+      prefix: t("admin.pool_gf_label"),
+      ariaLabel: t("admin.pool_gf_aria"),
+      allLabel: t("admin.pool_gf_all"),
+      value: activeKey,
+      open: popIs("menu:fm:poolgf:" + p.id, ""),
+      searchThreshold: 8,
+      options: [
+        {value: "", label: t("admin.pool_gf_all")},
+        ...options.map(o => ({value: o.key, label: o.label, count: `×${o.count}`, search: `${o.label} ${o.name} ${o.backend} ${o.totalMb}`})),
+      ],
+    });
+  const sub = activeKey
+    ? `<span class="sm mut num pool-gf-sub">${esc(t("admin.pool_gf_shown", {shown: shownCount, tot: totalCount}))}</span>`
+      + `<button type="button" class="btn mini-btn" data-pool-gf="" data-pid="${esc(p.id)}">${esc(t("admin.pool_gf_reset"))}</button>`
+    : "";
+  return `<div class="pool-gf-bar"><span class="sm mut pool-gf-lbl">${lbl}</span>${ctrl}${sub}</div>`;
+}
 function poolHistState(pid) {
   if (!PHIST_UI[pid]) PHIST_UI[pid] = {tab: "usage", range: "24h", metric: "gpu", focus: null};
   return PHIST_UI[pid];
@@ -1342,10 +1459,7 @@ function poolGpuModelText(p, hostsById) {
   if (!rows.length) return "";
   const merged = new Map();
   for (const r of rows) {
-    const short = gpuShortName(r.name) || "GPU";
-    const gb = r.totalMb > 0 ? Math.round(r.totalMb / 1024) : 0;
-    const hasGb = /\b\d+\s*G(?:B|iB)?\b/i.test(short);
-    const lbl = gb > 0 && !hasGb ? `${short} ${gb}G` : short;
+    const lbl = gpuModelShortGb(r.name, r.totalMb, "");
     const cur = merged.get(lbl);
     if (cur) { cur.count += r.count; if (r.totalMb > cur.totalMb) cur.totalMb = r.totalMb; }
     else merged.set(lbl, {lbl, count: r.count, totalMb: r.totalMb});
@@ -1893,20 +2007,26 @@ function poolHistPanel(p, adminView) {
   }
   return `<div class="pool-hist-panel" data-ph-pool="${esc(p.id)}"><div class="ph-hd"><div class="ph-tabs" role="tablist" aria-label="${esc(t("member.sh_ph_tabs_aria"))}">${tabBtns}</div><span class="sp"></span><div class="ph-rngs" role="group" aria-label="${esc(t("member.sh_ph_rngs_aria"))}">${rngBtns}</div></div>${errNote}${bodyHtml}${footHtml}</div>`;
 }
-function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
+function poolRackCard(h, eh, cards, cpu, mem, admin, now, gpuMatch = null) {
   const canGo = !!eh;
   const goAttr = canGo ? ` data-go="${esc(DH.host(h.id))}" tabindex="0" role="button" aria-label="${esc(t("admin.pool_rack_aria", {name: h.label || h.id}))}"` : "";
   const dotBg = eh ? hostDot(eh) : h.returned ? "var(--faint)" : h.online ? "var(--ok)" : "var(--bad)";
+  const gpuDiag = eh ? hostGpuDiag(eh) : null;
   const specSrc = cards?.length ? cards : (eh?.status?.info?.gpus?.length ? eh.status.info.gpus : (h.gpu_names || []));
-  const specTxt = specSrc.length
+  const specBase = specSrc.length
     ? gpuModelSummary(specSrc, {singleCount: specSrc.length > 1, fallback: h.gpus > 0 ? t("admin.pool_n_cards", {n: h.gpus}) : ""})
     : (h.gpus > 0 ? t("admin.pool_n_cards", {n: h.gpus}) : "");
+  const specTxt = specBase && gpuDiag?.backend === "rocm" ? `${specBase} · ${t("common.gpu_rocm_badge")}` : specBase;
+  const matchTag = gpuMatch?.matchIndices && gpuMatch.totalCards > 0
+    ? `<span class="badge b-info tag-sm num">${esc(t("admin.pool_gf_host_match", {m: gpuMatch.matchCount, tot: gpuMatch.totalCards}))}</span>` : "";
   const isWide = (cards?.length || h.gpus || 0) > 4;
   const rnBadge = eh ? renewChip(eh) : "";
   const mtBadge = eh ? hostMaintBadge(eh, now, {compact: true, noRiskExtra: true}) : "";
   const stBadge = h.returned ? `<span class="badge b-mute">${esc(t("common.hst_returned"))}</span>`
     : !h.online ? (mtBadge || `<span class="badge b-bad">${esc(t("common.offline"))}</span>`)
-    : mtBadge || rnBadge || (h.drain ? `<span class="badge b-warn">${esc(t("admin.pool_rack_draining"))}</span>`
+    : mtBadge || rnBadge || (gpuDiag?.stale ? `<span class="badge b-warn" ${tip(gpuDiag.tip)}>${esc(t("common.gpu_stale_badge"))}</span>`
+    : gpuDiag?.errorText ? `<span class="badge b-warn" ${tip(gpuDiag.tip)}>${esc(gpuDiag.badge)}</span>`
+    : h.drain ? `<span class="badge b-warn">${esc(t("admin.pool_rack_draining"))}</span>`
     : h.deadline ? `<span class="badge b-mute">${esc(t("admin.pool_rack_deadline"))}</span>` : "");
   const etaTag = h.online && h.gpus > 0
     ? (h.free_gpus > 0
@@ -1918,34 +2038,41 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
   let slotsHtml = "";
   if (h.returned) slotsHtml = `<div class="prc-empty sm mut">${esc(t("admin.pool_rack_empty_returned"))}</div>`;
   else if (!h.online) slotsHtml = `<div class="prc-empty sm mut">${esc(t("admin.pool_rack_empty_offline"))}</div>`;
-  else if (cards && !cards.length) slotsHtml = `<div class="prc-empty sm mut">${esc(t("admin.pool_rack_empty_cpu_only"))}</div>`;
-  else if (cards && cards.length) {
+  else if (cards && !cards.length) {
+    slotsHtml = gpuDiag?.hasIssue
+      ? `<div class="prc-empty sm mut" ${tip(gpuDiag.tip)}>${esc(gpuDiag.errorText || t("common.gpu_stale_tip"))}</div>`
+      : `<div class="prc-empty sm mut">${esc(t("admin.pool_rack_empty_cpu_only"))}</div>`;
+  } else if (cards && cards.length) {
     const colCls = cards.length <= 2 ? " c2" : cards.length <= 4 ? " c4" : " c8";
+    const slotHitCls = c => !gpuMatch?.matchIndices ? "" : (gpuMatch.matchIndices.has(c.i) ? " match" : " dim");
     slotsHtml = `<div class="pslots${colCls}">${cards.map(c => {
+      const mCls = slotHitCls(c);
       if (c.state === "hold") {
         const eta = c.hold?.until ? `<span class="ps-eta num">${tsHM(c.hold.until)}</span>` : "";
         const sub = c.hold?.label || t("common.hold_default");
-        return `<div class="pslot hold" ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">${esc(t("common.gcell_drain_lbl"))}</span>${eta}</div><div class="ps-hsub ell">${esc(sub)}</div></div>`;
+        return `<div class="pslot hold${mCls}" ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">${esc(t("common.gcell_drain_lbl"))}</span>${eta}</div><div class="ps-hsub ell">${esc(sub)}</div></div>`;
       }
       if (c.kind === "free") {
-        return `<div class="pslot free" ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">${esc(t("common.gcell_free"))}</span>${c.hasKa ? `<span class="ps-ka">${esc(t("common.keepalive"))}</span>` : ""}</div></div>`;
+        return `<div class="pslot free${mCls}" ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">${esc(t("common.gcell_free"))}</span>${c.hasKa ? `<span class="ps-ka">${esc(t("common.keepalive"))}</span>` : ""}</div></div>`;
       }
       const namedOther = c.kind === "other_proj" && !!c.person;
       const cls = c.kind === "run" ? "run" : c.kind === "other_proj" ? (namedOther ? "other named" : "other") : "ext";
       const grpAttr = c.groupKey ? ` data-jgrp="${esc(h.id + ":" + c.groupKey)}"` : "";
       const mgBadge = c.groupSize > 1 ? `<span class="ps-mg num">${esc(t("admin.pool_n_cards_tight", {n: c.groupSize}))}</span>` : "";
       const sty = c.kind === "run" || namedOther ? ` style="--sc:${c.bg}"` : "";
-      const memTxt = c.total
-        ? (cards.length > 4 ? `${Math.round((c.used || 0) / 1024)}G` : `${Math.round((c.used || 0) / 1024)}/${Math.round(c.total / 1024)}G`)
+      const memTxt = finiteNum(c.g?.total) > 0
+        ? (cards.length > 4
+          ? `${finiteNum(c.g?.used) != null ? Math.round(c.g.used / 1024) + "G" : "—"}`
+          : `${finiteNum(c.g?.used) != null ? Math.round(c.g.used / 1024) : "—"}/${Math.round(c.g.total / 1024)}G`)
         : "—";
       const uPct = c.utilV != null ? Math.max(0, Math.min(100, c.utilV)) : 0;
       const utilTxt = c.utilV != null ? c.util : "—";
-      const ubar = segBar([{w: uPct, bg: c.bg}], {cls: "bar ps-bar ps-bar-u"});
-      const vbar = segBar([{w: c.vPct, bg: c.bg, op: 0.52}], {cls: "bar ps-bar"});
+      const ubar = segBar(c.utilV != null ? [{w: uPct, bg: c.bg}] : [], {cls: "bar ps-bar ps-bar-u"});
+      const vbar = segBar(finiteNum(c.g?.total) > 0 && finiteNum(c.g?.used) != null ? [{w: c.vPct, bg: c.bg, op: 0.52}] : [], {cls: "bar ps-bar"});
       const ltBtn = c.kind === "run" && c.job?.project && c.job?.name && visibleProject(c.job.project)
         ? jobLogTailBtn(c.job, {hostObj: eh || h, cls: "ps-lt"})
         : "";
-      return `<div class="pslot ${cls}"${sty}${grpAttr} ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">${esc(c.label)}</span>${mgBadge}${ltBtn}</div><div class="ps-bars"><div class="ps-brow"><span class="ps-blbl">${esc(t("colab.rack_bar_compute"))}</span>${ubar}<span class="ps-bval num">${utilTxt}</span></div><div class="ps-brow"><span class="ps-blbl">${esc(t("colab.rack_bar_vram"))}</span>${vbar}<span class="ps-bval num">${memTxt}</span></div></div></div>`;
+      return `<div class="pslot ${cls}${mCls}"${sty}${grpAttr} ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">${esc(c.label)}</span>${mgBadge}${ltBtn}</div><div class="ps-bars"><div class="ps-brow"><span class="ps-blbl">${esc(t("colab.rack_bar_compute"))}</span>${ubar}<span class="ps-bval num">${utilTxt}</span></div><div class="ps-brow"><span class="ps-blbl">${esc(t("colab.rack_bar_vram"))}</span>${vbar}<span class="ps-bval num">${memTxt}</span></div></div></div>`;
     }).join("")}</div>`;
   } else {
     slotsHtml = `<div class="prc-empty sm mut">${esc(t("admin.pool_rack_empty_online_free", {free: h.free_gpus, tot: h.gpus}))}</div>`;
@@ -2007,7 +2134,7 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
   const footR = h.lease_end ? `<span class="sm nw">${leaseHtml(h.lease_end, t("common.exp_lease_pre"))}</span>` : "";
   const hostTitle = h.label || h.id;
   return `<div class="prc${!h.online || h.returned ? " off" : ""}${isWide ? " prc-wide" : ""}"${goAttr}>
-    <div class="prc-hd"><span class="prc-title"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm" title="${esc(hostTitle)}">${esc(hostTitle)}</b></span><span class="prc-meta">${specTxt ? `<span class="prc-sp num">${esc(specTxt)}</span>` : ""}${stBadge}${etaTag}</span></div>
+    <div class="prc-hd"><span class="prc-title"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm" title="${esc(hostTitle)}">${esc(hostTitle)}</b></span><span class="prc-meta">${specTxt ? `<span class="prc-sp num">${esc(specTxt)}</span>` : ""}${matchTag}${stBadge}${etaTag}</span></div>
     ${slotsHtml}${cpuHtml}
     <div class="prc-ft">${footL}${footR}</div></div>`;
 }
@@ -2628,8 +2755,19 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   }
   const wd = poolWaterData(p, hostsById, cpuByHost, memByHost, adminView);
   const resBarsHtml = poolCompactResBars(p, wd);
+  const gfOpts = host ? [] : poolGpuModelOptions(p, hostsById);
+  const gfActive = host ? "" : poolActiveGpuFilter(p, gfOpts, adminView);
+  const hostEntries = host ? [] : (p.hosts || []).map(h => {
+    const eh = hostsById.get(h.id);
+    const cards = cardsByHost.get(h.id);
+    return {h, eh, cards, match: poolHostMatchesGpuFilter(h, eh, cards, gfActive)};
+  });
+  const shownEntries = gfActive ? hostEntries.filter(x => x.match.matched) : hostEntries;
+  const gfBarHtml = host ? "" : poolGpuFilterBar(p, gfOpts, gfActive, shownEntries.length, hostEntries.length);
   const racksRaw = host ? "" : (p.hosts || []).length
-    ? `<div class="pracks">${(p.hosts || []).map(h => poolRackCard(h, hostsById.get(h.id), cardsByHost.get(h.id), cpuByHost.get(h.id), memByHost.get(h.id), adminView, now)).join("")}</div>`
+    ? gfBarHtml + (shownEntries.length
+      ? `<div class="pracks">${shownEntries.map(x => poolRackCard(x.h, x.eh, x.cards, cpuByHost.get(x.h.id), memByHost.get(x.h.id), adminView, now, gfActive ? x.match : null)).join("")}</div>`
+      : `<div class="empty">${esc(t("admin.pool_gf_empty"))} <button type="button" class="btn mini-btn" data-pool-gf="" data-pid="${esc(p.id)}">${esc(t("admin.pool_gf_reset"))}</button></div>`)
     : `<div class="empty">${esc(t("admin.pool_no_hosts_cfg"))}</div>`;
   let slimBarHtml = "", leftBodyHtml = "";
   if (adminView) {
@@ -2740,6 +2878,7 @@ function poolPage() {
   const {shared, tab} = poolPageState(r);
   const hostsById = new Map((D.hosts || []).map(h => [h.id, h]));
   if (tab === "shared") {
+    poolCleanupGpuFilters("", adminView);
     const boards = shared.map(h => {
       const b = h.shared_board;
       return {...b, id: "host:" + h.id, label: h.label || h.id, hosts: [b], sharedHost: h,
@@ -2761,6 +2900,7 @@ function poolPage() {
     + (admin ? `<div class="card"><div class="rn">${poolNewBtn("pri")}<span class="sm mut">${esc(canPoolManage() ? t("admin.pool_page_fix_lan") : poolLanTip())}</span></div></div>` : "");
   const ps = P.pools || [], now = D.generated;
   const cur = pickEntityItem(ps, r.item, p => p.id);
+  poolCleanupGpuFilters(cur.id, adminView);
   const candInline = poolCandBar(admin, {inline: true});
   let s = msg + poolMultiSwitcher(ps, cur.id, false, now);
   s += poolCard(cur, hostsById, adminView, now, {candHtml: candInline});

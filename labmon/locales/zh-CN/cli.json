@@ -47,7 +47,7 @@
   "actions": "service 的动作（install/status/restart/stop），host 的动作（list/return/restore/add/edit/test/key/rm），worker 的动作（start/stop/status/add/rm/limit/fit/clean/reset-hist），project 的动作（list/push/pull/init/archive/restore，每篇论文或每个研究课题一个项目），fleet 的动作（status/probe/boot/import）",
   "target": "host / worker / fleet 的主机 id；project init 的主机或算力池（<主机|pool|pool:<id>>）；project archive / restore 的项目 id；notify test 的文字",
   "rest": "worker add / rm 的 ROOT JOBS；worker fit 的任务名；project init 的项目名；fleet import 的 Json 文件",
-  "gpus": "worker add：这条队列只用这些卡（nvidia-smi 序号，逗号分隔）",
+  "gpus": "worker add：这条队列只用这些卡（物理卡序号，逗号分隔）",
   "project": "worker add / reset-hist 必写（worker clean 可选）：看板的项目 id（monitor.toml 里的 id；pause、focus、借卡的“只给谁用”都按它认）",
   "tag": "worker reset-hist：按任务 tag 重置历史资源峰值与 OOM 下限（与 --all-tags 互斥）",
   "job_name": "worker reset-hist：按任务名或去种子前缀重置历史资源峰值与 OOM 下限（与 --all-tags 互斥）",

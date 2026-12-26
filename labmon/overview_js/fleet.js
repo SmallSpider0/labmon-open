@@ -751,26 +751,30 @@ function hostNowSec(h) {
   }
   const sp = (f, opt = {}, fb = "") => rows.length > 1 ? spark(grp, t0, now, rows.map(x => [x.t, f(x)]), opt)
     : serLoading ? `<span class="sm mut">${esc(t("member.sh_spark_loading"))}</span>` : serErr ? `<span class="sm mut">${esc(t("member.sh_spark_err"))}</span>` : fb || `<span class="sm mut">${esc(t("member.sh_spark_wait"))}</span>`;
+  const gpuDiag = hostGpuDiag(h);
   let r = "", cardDetailHtml = "", gpuSumTxt = "";
   if (gs.length) {
     const allMps = gs.every(g => g.backend === "mps");
-    const vUsed = gs.reduce((a, g) => a + (g.used || 0), 0);
-    const vTot = gs.reduce((a, g) => a + (g.total || 0), 0);
+    const isRocm = gpuDiag.backend === "rocm";
+    const hasUsed = gs.some(g => finiteNum(g.used) != null);
+    const hasTot = gs.some(g => finiteNum(g.total) > 0);
+    const vUsed = gs.reduce((a, g) => a + (finiteNum(g.used) || 0), 0);
+    const vTot = gs.reduce((a, g) => a + (finiteNum(g.total) || 0), 0);
     const uInfos = gs.map(g => gpuUnacctInfo(h, g));
     const anyExtPaused = uInfos.some(u => u.isExternal && u.paused);
     const anyUnavailPaused = uInfos.some(u => u.isUnavailable && u.paused);
     const unsplitBadges = gpuUnsplitBadges(uInfos, t("member.sh_proc_invisible"));
     const anyUnavail = uInfos.some(u => u.isUnavailable);
     const nmSummary = gpuModelSummary(gs, {singleCount: gs.length > 1, fallback: "GPU"});
-    gpuSumTxt = nmSummary;
-    const nmHtml = `<b>${esc(nmSummary)}</b>`;
+    gpuSumTxt = isRocm ? `${nmSummary} · ${t("common.gpu_rocm_badge")}` : nmSummary;
+    const nmHtml = `<b>${esc(nmSummary)}</b>${isRocm ? ` <span class="badge b-mute tag-sm">${esc(t("common.gpu_rocm_badge"))}</span>` : ""}`;
     const hc = hostGpuCards(h, {isOtherJob, visibleProject, projLabel: p => pname(p), projColor: p => color(p), etaOf, admin: !LIVE});
     const gpuTip = (hc?.cards || []).map(c => c.tip).join("\n\n") || gs.map((g, pos) => {
       const mps = g.backend === "mps";
       const u = mps ? null : utilText(gpuBusy(h, g.i), g.util);
       const nm = gpuShortName(g.name) || `GPU ${g.i}`;
       const uNote = uInfos[pos].line ? (langResolved() === "en" ? ` (${uInfos[pos].line})` : `（${uInfos[pos].line}）`) : "";
-      return t("member.sh_hd_gpu_line", {i: g.i, name: nm, used: mb2g(g.used), tot: mb2g(g.total)}) + (u ? t("member.sh_hd_gpu_util", {util: u.big}) : t("member.sh_hd_gpu_umem")) + uNote;
+      return t("member.sh_hd_gpu_line", {i: g.i, name: nm + (g.backend === "rocm" ? " · ROCm" : ""), used: finiteNum(g.used) != null ? mb2g(g.used) : "—", tot: finiteNum(g.total) > 0 ? mb2g(g.total) : "—"}) + (u ? t("member.sh_hd_gpu_util", {util: u.big}) : t("member.sh_hd_gpu_umem")) + uNote;
     }).join("\n");
     if (hc?.cards?.length && (hc.cards.length > 1 || hc.summary.hasHold)) {
       const stMeta = {
@@ -788,6 +792,8 @@ function hostNowSec(h) {
           ? [t("member.sh_st_paused"), "b-warn"]
           : c.state === "ext" && c.unacctKind === "unavailable" && !c.ownerPaused
           ? [t("member.sh_st_query_fail"), "b-mute"]
+          : c.state === "ext" && gpuDiag.stale
+          ? [t("common.gpu_stale_badge"), "b-warn"]
           : (c.state === "ext" && c.kaStuck && !c.unacct && !c.ownerPaused ? [t("common.keepalive"), "b-warn"] : (stMeta[c.state] || [t("member.sh_fsn_idle"), "b-ok"]));
         const who = c.state === "run" ? `${esc(c.label)}${c.groupSize > 1 ? ` <span class="badge b-mute tag-sm num">${esc(t("member.sh_n_gpu", {n: c.groupSize}))}</span>` : ""}`
           : c.state === "other_proj"
@@ -797,29 +803,36 @@ function hostNowSec(h) {
           : c.state === "ka" ? `<span class="mut">${esc(t("member.sh_idle_ka_running"))}</span>`
           : `<span class="mut">${esc(t("member.sh_idle_schedulable"))}</span>`;
         const cModel = gpuShortName(c.name);
-        return `<div class="hc-card-row" ${tip(c.tip)}><span class="hc-ci num">#${c.i}</span><span class="badge ${stCls} tag-sm">${esc(stTxt)}</span><span class="hc-cm num">${mb2g(c.used)}/${mb2g(c.total)}G</span><span class="hc-cu num">${esc(c.util)}</span><span class="hc-cw ell">${who}</span>${cModel && hc.cards.some(x => x.name !== c.name) ? `<span class="sm mut nw">${esc(cModel)}</span>` : ""}</div>`;
+        const cMem = finiteNum(c.g?.total) > 0 ? `${finiteNum(c.g?.used) != null ? mb2g(c.g.used) : "—"}/${mb2g(c.g.total)}G` : "—";
+        return `<div class="hc-card-row" ${tip(c.tip)}><span class="hc-ci num">#${c.i}</span><span class="badge ${stCls} tag-sm">${esc(stTxt)}</span><span class="hc-cm num">${cMem}</span><span class="hc-cu num">${esc(c.util)}</span><span class="hc-cw ell">${who}</span>${cModel && hc.cards.some(x => x.name !== c.name) ? `<span class="sm mut nw">${esc(cModel)}</span>` : ""}</div>`;
       }).join("")}</div>`;
     }
     if (!allMps) {
       const avg = utilAvg(gs.map(g => gpuBusy(h, g.i)), gs.map(g => g.util));
       const u = utilText(avg);
-      const uNum = Math.max(0, Math.min(100, u.v != null ? u.v : (gs.reduce((a, g) => a + (g.util || 0), 0) / gs.length)));
+      const uBars = u.v != null ? [[Math.max(0, Math.min(100, u.v)), "var(--accent)", t("member.sh_res_util_val", {v: u.big})]] : [];
       const uSpk = hasSerCap ? sp(x => {
         const vs = (x.gpu || []).map(g => g?.[3]).filter(v => v != null);
         return vs.length ? vs.reduce((a, b) => a + b, 0) / vs.length : null;
       }, {}, nmHtml) : nmHtml;
-      r += resBarRow(esc(t("member.sh_res_util")), fbar([[uNum, "var(--accent)", t("member.sh_res_util_val", {v: u.big})]], 100, "big"),
-        `${esc(u.big)}${u.sub ? `<span class="mut">${esc(u.sub)}</span>` : ""}`, uSpk, u.tip + "\n" + gpuTip);
+      const uVal = u.v != null
+        ? `${esc(u.big)}${u.sub ? `<span class="mut">${esc(u.sub)}</span>` : ""}`
+        : `—<span class="mut"> ${esc(t("common.gpu_util_unavail"))}</span>`;
+      r += resBarRow(esc(t("member.sh_res_util")), fbar(uBars, 100, "big"), uVal, uSpk, u.tip + "\n" + gpuTip);
     }
     const extN = (h.status?.external || []).length;
+    const diagTxt = gpuDiag.stale ? ` · <span style="color:var(--warn)">${esc(t("common.gpu_stale_badge"))}</span>`
+      : gpuDiag.errorText && !anyUnavailPaused ? ` · <span class="mut">${esc(gpuDiag.errorText)}</span>` : "";
+    const diagBadge = gpuDiag.stale ? ` <span class="badge b-warn" ${tip(gpuDiag.tip)}>${esc(t("common.gpu_stale_badge"))}</span>`
+      : gpuDiag.errorText && !anyUnavailPaused ? ` <span class="badge b-warn" ${tip(gpuDiag.tip)}>${esc(gpuDiag.errorText)}</span>` : "";
     const vStatusTxt = anyExtPaused ? ` · <span style="color:var(--warn)">${esc(t("member.sh_ext_gpu_busy"))}</span>`
       : anyUnavailPaused ? ` · <span class="mut">${esc(t("member.sh_query_fail_paused"))}</span>`
       : unsplitBadges ? ` · ${unsplitBadges}`
-      : anyUnavail ? ` · <span class="mut">${esc(t("member.sh_st_query_fail"))}</span>` : "";
-    const vStatusBadge = anyExtPaused ? ` <span class="badge b-warn">${esc(t("member.sh_ext_gpu_busy"))}</span>`
+      : anyUnavail ? ` · <span class="mut">${esc(t("member.sh_st_query_fail"))}</span>` : diagTxt;
+    const vStatusBadge = (anyExtPaused ? ` <span class="badge b-warn">${esc(t("member.sh_ext_gpu_busy"))}</span>`
       : anyUnavailPaused ? ` <span class="badge b-mute">${esc(t("member.sh_query_fail_paused"))}</span>`
-      : unsplitBadges || (anyUnavail ? ` <span class="badge b-mute">${esc(t("member.sh_st_query_fail"))}</span>` : "");
-    const vFb = allMps ? nmHtml : `${esc(t("member.sh_n_gpu_sp", {n: gs.length}))}${extN ? ` · ${esc(t("member.sh_ext_count", {n: extN}))}` : ""}${vStatusTxt}`;
+      : unsplitBadges || (anyUnavail ? ` <span class="badge b-mute">${esc(t("member.sh_st_query_fail"))}</span>` : "")) + diagBadge;
+    const vFb = allMps ? nmHtml : `${isRocm ? `<span class="badge b-mute tag-sm">${esc(t("common.gpu_rocm_badge"))}</span> ` : ""}${esc(t("member.sh_n_gpu_sp", {n: gs.length}))}${extN ? ` · ${esc(t("member.sh_ext_count", {n: extN}))}` : ""}${vStatusTxt}`;
     const vSpk = hasSerCap ? sp(x => {
       const gt = (x.gpu || []).reduce((a, g) => a + (g?.[1] || 0), 0);
       const gu = (x.gpu || []).reduce((a, g) => a + (g?.[0] || 0), 0);
@@ -838,10 +851,13 @@ function hostNowSec(h) {
           ...(naM > 0 ? [[naM, "var(--vram-unavail)", t("member.sh_res_query_fail_gib", {v: mb2g(naM)}), "hatch-soft"]] : []),
         ];
       }
-      return [[vUsed, anyExtPaused ? "var(--warn)" : "var(--accent)", t("member.sh_res_used_gib", {v: mb2g(vUsed)})]];
+      return hasTot && hasUsed ? [[vUsed, anyExtPaused ? "var(--warn)" : "var(--accent)", t("member.sh_res_used_gib", {v: mb2g(vUsed)})]] : [];
     })();
     r += resBarRow(esc(t(allMps ? "member.sh_res_umem" : "member.sh_res_vram")), fbar(vBarSegs, vTot || Math.max(vUsed, 1), "big"),
-      vTot ? `${mb2g(vUsed)} / ${mb2g(vTot)} GiB${vStatusBadge}` : "—", vSpk, gpuTip);
+      hasTot ? `${hasUsed ? mb2g(vUsed) : "—"} / ${mb2g(vTot)} GiB${vStatusBadge}` : `—${vStatusBadge}`, vSpk, gpuTip + (gpuDiag.hasIssue ? "\n" + gpuDiag.tip : ""));
+  } else if (gpuDiag.hasIssue) {
+    const bkBadge = gpuDiag.backend === "rocm" ? `<span class="badge b-mute tag-sm">${esc(t("common.gpu_rocm_badge"))}</span> ` : "";
+    r += resBarRow("GPU", fbar([], 1, "big"), `${bkBadge}<span class="badge b-warn tag-sm">${esc(gpuDiag.badge)}</span>`, `<span class="mut">${esc(gpuDiag.errorText || t("common.gpu_stale_tip"))}</span>`, gpuDiag.tip);
   } else if (isEph && h.accel) {
     r += resBarRow(esc(t("member.sh_res_accel")), fbar([[0, "var(--accent)"]], 1, "big"), `<b>${esc(h.accel)}</b>`, `<span class="mut">${esc(t("member.sh_wait_sample"))}</span>`);
   }

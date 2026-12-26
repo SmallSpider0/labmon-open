@@ -97,7 +97,7 @@
   "ai_host_goal": "请帮我把一台算力主机接入 labmon 看板{urlPart}：",
   "ai_host_step1": "1. 确认环境：检查本机 `labmon --version` 与 `labmon skill status`（未安装或未登录时先帮我安装{caPart}，并停下来让我本人在终端运行 `labmon login`）。读已安装的 `lab-experiments` skill（SKILL.md）。",
   "ai_host_step2": "2. 交互式确认信息：{sceneQuestions}{qaHint}",
-  "ai_host_step3": "3. 自动完成接入与自检：全部确认后，按 skill 与 `labmon host` 命令自动完成主机接入、连通测试与 worker 拉起，确认 `labmon host list` 中状态正常。",
+  "ai_host_step3": "3. 完成接入与自检。先确认目标机的系统和显卡。若有 AMD GPU，检查 worker 运行账户能否使用 `amd-smi`；缺少时，按 AMD 官方支持范围安装对应 CLI（WSL2 与原生 Windows 须按实际 CLI 能力核验，不承诺未经验证的安装方式），验证 `amd-smi static --json`、`amd-smi metric --json` 与 `amd-smi process --json` 的显存和进程输出，并核对型号、卡号与 HIP 可见设备；遇不支持、权限不足或采样失败须说明原因，勿登记为已验证纯 CPU 主机。确认通过后再完成接入、连通测试与 worker 拉起，核对 `labmon host list` 中状态正常。",
   "ai_host_step4": "4. 安全边界：绝不要向我索要看板口令、设置码、令牌或任何 SSH 私钥（我会自己保留私钥并在终端完成授权）。",
   "ai_setup_goal": "请帮我在这台电脑上安装 labmon，并用它接入当前课题{urlPart}：",
   "ai_setup_extra_pools": "已开通共有算力池：{items}",
