@@ -8,7 +8,6 @@ import json
 import os
 import re
 import stat
-import threading
 import types
 import urllib.error
 import urllib.parse
@@ -207,15 +206,15 @@ class DriveOAuthPkceCliTest(MediumTest):
             self.assertEqual(qs["scope"], [DO.DRIVE_SCOPE])
             redirect, state = qs["redirect_uri"][0], qs["state"][0]
 
-            def _hit() -> None:
-                try:
-                    urllib.request.urlopen(f"{redirect}?state=wrong&code=bad", timeout=5)
-                except urllib.error.HTTPError as exc:
-                    seen.append(exc.code)
-                with urllib.request.urlopen(f"{redirect}?state={urllib.parse.quote(state)}&code=auth-code-ok", timeout=5) as r:
-                    seen.append(r.status)
-
-            threading.Thread(target=_hit, daemon=True).start()
+            # 回环服务已在独立线程运行，同步记完两次响应再返回，避免断言抢先读取 seen。
+            try:
+                urllib.request.urlopen(f"{redirect}?state=wrong&code=bad", timeout=5)
+            except urllib.error.HTTPError as exc:
+                exc.read()
+                seen.append(exc.code)
+            with urllib.request.urlopen(f"{redirect}?state={urllib.parse.quote(state)}&code=auth-code-ok", timeout=5) as r:
+                r.read()
+                seen.append(r.status)
             return True
 
         return _fake_browser
