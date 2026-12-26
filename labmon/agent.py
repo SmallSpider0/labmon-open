@@ -2774,7 +2774,7 @@ def provider_record_heartbeat(
                 "name": sname[:80],
                 "born_at": session_born_at(item, now),
                 "endpoint": str(item.get("endpoint") or "")[:120],
-                "accel": str(item.get("accel") or "CPU")[:32],
+                "accel": str(item.get("accel") or ("UNKNOWN" if sname == "?" else "CPU"))[:32],
                 "high_mem": bool(item.get("high_mem")),
                 "variant": str(item.get("variant") or "")[:32],
                 "status": str(item.get("status") or "ACTIVE")[:32],

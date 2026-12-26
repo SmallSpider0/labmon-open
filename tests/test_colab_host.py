@@ -1006,7 +1006,7 @@ class ColabHostRedteamRegressionTest(MediumTest):
     def test_p0_03_sessions_failure_and_orphan_keep_needs_reconcile(self) -> None:
         _, err_bad = CH.parse_colab_sessions("unexpected garbage output\n", rc=0)
         self.assertIsNotNone(err_bad)
-        orph, err_o = CH.parse_colab_sessions("[?] m-s-x | Hardware: T4 | Shape: STANDARD | Variant: GPU\n", rc=0)
+        orph, err_o = CH.parse_colab_sessions("[?] m-s-x | Hardware: A100 | Shape: STANDARD | Variant: GPU\n", rc=0)
         self.assertIsNone(err_o)
         self.assertEqual((len(orph), orph[0]["name"]), (1, "?"))
 
@@ -1017,9 +1017,9 @@ class ColabHostRedteamRegressionTest(MediumTest):
         # 1) sessions 查询失败（ok=False）不得解除冻结
         CLP.handle_provider_ack(pid, {"op_id": "rec-f", "op": "sessions", "ok": False, "sessions": []}, provider_id="p1", t=T0 + 15)
         self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 15)["grab"]["tasks"][0]["status"], "needs_reconcile")
-        # 2) 含 ? 孤儿会话也不得解除冻结重开第二台 VM
+        # 2) 含同卡型未命名会话也不得解除冻结重开第二台 VM
         CLP.handle_provider_ack(
-            pid, {"op_id": "rec-q", "op": "sessions", "ok": True, "sessions": [{"name": "?", "endpoint": "m-s-q", "accel": "T4"}]},
+            pid, {"op_id": "rec-q", "op": "sessions", "ok": True, "sessions": [{"name": "?", "endpoint": "m-s-q", "accel": "A100"}]},
             provider_id="p1", t=T0 + 20,
         )
         self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 20)["grab"]["tasks"][0]["status"], "needs_reconcile")
@@ -4558,6 +4558,126 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
             ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (pid,)).fetchone()[0])
         self.assertEqual(ps["grab"]["tier_transient_streak"], {})
 
+    def _pending_a100(self, existing=None):
+        pid, owner, _ = self._setup_pool([{"accel": "A100", "high_mem": False}])
+        if existing:
+            AG.provider_record_heartbeat(pid, {**_sample(T0 + 1), "reconciled": True, "sessions": existing},
+                                         provider_id="p1", t=T0 + 1)
+            self.assertFalse(CLP.colab_grab_tick(pid, t=T0 + 1)["pools"][pid]["dispatched"])
+            # 实际容量门禁会阻止派单。仅在此构造携带既有端点的申请，后续核对走真实心跳。
+            with mock.patch.object(CLP.grab, "_new_occupancy", return_value=0):
+                dispatched = CLP.colab_grab_tick(pid, t=T0 + 2)["pools"][pid]["dispatched"]
+        else:
+            dispatched = CLP.colab_grab_tick(pid, t=T0 + 2)["pools"][pid]["dispatched"]
+        op, = dispatched
+        self.assertEqual(op["accel"], "A100")
+        CLP.handle_grab_new_result(pid, op["op_id"], {"ok": False, "error_kind": "timeout"}, t=T0 + 3)
+        return pid, owner
+
+    def _sessions_beat(self, pid, rows, age=4):
+        now = T0 + age
+        return CLP.handle_provider_heartbeat(pid, {**_sample(now), "reconciled": True, "sessions": rows},
+                                              provider_id="p1", t=now)
+
+    def test_prior_web_sessions_do_not_block_reconcile(self):
+        rows = [dict(name="?", endpoint=ep, accel="A100") for ep in ("web-b", "web-a")]
+        pid, owner = self._pending_a100(rows)
+        task, = CLP.get_pool_host_view(pid, who=owner, t=T0 + 3)["grab"]["tasks"]
+        self.assertEqual(task["attempt"]["baseline_endpoints"], ["web-a", "web-b"])
+        status = AG.provider_status(pid, t=T0 + 3)
+        for flag in ("sessions_ok", "online", "has_sample_identity", "sessions_complete"):
+            self.assertIsNone(CLP.model.anonymous_baseline({**status, flag: False}, {}))
+        self._sessions_beat(pid, rows)
+        task, = CLP.get_pool_host_view(pid, who=owner, t=T0 + 4)["grab"]["tasks"]
+        self.assertEqual(task["status"], "waiting")
+
+    def test_other_hardware_and_ended_web_sessions_do_not_block_reconcile(self):
+        pid, owner = self._pending_a100()
+        rows = [dict(name="?", endpoint=f"web-{i}", accel=accel, status=status)
+                for i, (accel, status) in enumerate([("CPU", "ACTIVE"), ("T4", "RUNNING"),
+                                                      ("A100", "STOPPED"), ("A100", "disconnected")])]
+        self._sessions_beat(pid, rows)
+        task, = CLP.get_pool_host_view(pid, who=owner, t=T0 + 4)["grab"]["tasks"]
+        self.assertEqual(task["status"], "waiting")
+        self.assertFalse(CLP.colab_grab_tick(pid, t=T0 + 5)["pools"][pid]["dispatched"])
+
+    def test_new_matching_web_session_is_private_and_clears_after_recheck(self):
+        pid, owner = self._pending_a100()
+        member = _ident("bob")
+        join_colab_pool(pid, member.name, who=owner, t=T0 + 3)
+        ep = "web-synthetic-12345678"
+        rows = [dict(name="?", endpoint="web-cpu", accel="CPU"),
+                dict(name="?", endpoint=ep, accel="a100", status="connecting")]
+        self._sessions_beat(pid, rows)
+        rows[-1]["status"] = "ACTIVE"
+        self._sessions_beat(pid, rows, 5)
+        view = CLP.get_pool_host_view(pid, who=owner, t=T0 + 5)
+        task, = view["grab"]["tasks"]
+        self.assertEqual((task["status"], task["last_reason"]), ("needs_reconcile", "anonymous_endpoint"))
+        att = task["attempt"]
+        self.assertEqual((att["manual_endpoint"], att["manual_accel"], att["baseline_endpoints"]), (ep, "A100", []))
+        self.assertIn("未命名的网页实例（A100 · 12345678）", task["last_note"])
+        self.assertIn("「重新核对」", task["last_note"])
+        self.assertTrue(view["grab_progress"]["has_reconcile_attention"])
+        progress, = view["grab_progress"]["tasks"]
+        self.assertEqual((progress["manual_accel"], progress["manual_endpoint_short"]), ("A100", "12345678"))
+        self.assertNotIn(ep, json.dumps(progress))
+        self.assertEqual(view["manual_sessions"][0]["endpoint_short"], progress["manual_endpoint_short"])
+        for viewer in (owner, member):
+            pool = next(x for x in CLP.overview_pools_for_user(viewer) if x["pool_id"] == pid)
+            note = pool["grab_progress"]["tasks"][0]["last_note"]
+            self.assertEqual(pool["grab_attention"]["msg"], note)
+            if viewer == owner:
+                self.assertEqual(note, task["last_note"])
+            else:
+                self.assertIn("池主确认归属", note)
+                for data in (pool, CLP.get_pool_host_view(pid, who=viewer, t=T0 + 5)):
+                    for key in ("manual_accel", "manual_endpoint", "baseline_endpoints", "12345678"):
+                        self.assertNotIn(key, json.dumps(data))
+        self._sessions_beat(pid, [], 6)
+        task, = CLP.get_pool_host_view(pid, who=owner, t=T0 + 6)["grab"]["tasks"]
+        self.assertEqual(task["status"], "waiting")
+        self.assertNotIn("manual_endpoint", task["attempt"])
+        self.assertNotIn("manual_accel", task["attempt"])
+
+    def test_unreported_web_hardware_still_blocks(self):
+        pid, owner = self._pending_a100()
+        self._sessions_beat(pid, [dict(name="?", endpoint="short")])
+        progress = CLP.get_pool_host_view(pid, who=owner, t=T0 + 4)["grab_progress"]
+        task, = progress["tasks"]
+        self.assertEqual(task["last_reason"], "anonymous_endpoint")
+        self.assertFalse(task["reconciling_quiet"])
+        self.assertIsNone(task["manual_accel"])
+        self.assertNotIn("short", task["last_note"])
+        self.assertEqual(len(task["manual_endpoint_short"]), 8)
+
+    def test_reconcile_alerts_immediately_once_for_conflicts_and_offline(self):
+        pid, owner = self._pending_a100()
+        view = CLP.get_pool_host_view(pid, who=owner, t=T0 + 4)
+        task, = view["grab"]["tasks"]
+        for online, reason in ((False, "reconcile_timeout"), (True, "anonymous_endpoint"), (True, "identity_conflict")):
+            current = dict(task, last_reason=reason)
+            events = []
+            for age in (4, 5):
+                CLP.grab._expire_pending_grabs(pid, {"tasks": [current]}, T0 + age, T0 + age, online, events=events)
+            event, = events
+            self.assertIn("确认归属" if online else "供给端离线", event["msg"])
+            self.assertNotIn("180 秒", event["msg"])
+        with mock.patch.object(LS, "ident", return_value="alternate"), mock.patch.object(CLP.grab, "log_events") as log:
+            CLP.colab_grab_tick(pid, t=T0 + 5)
+            self.assertTrue(any("整池冻结" in event["msg"] for event in log.call_args.args[0]))
+
+    def test_anonymous_hardware_and_status_rules(self):
+        rows = [dict(name="?", endpoint=f"web-{i}", accel=accel, status=status)
+                for i, (accel, status) in enumerate([("T4", "PENDING"), ("UNKNOWN", "starting"), ("v5e1", ""),
+                                                      ("CPU", "connected"), ("A100", "ended")])]
+        def candidates(target):
+            return list(CLP.model.conflicting_anonymous_sessions(rows, {}, target_accel=target))
+
+        self.assertEqual(candidates("V5E1"), [("web-1", None), ("web-2", "v5e1")])
+        self.assertEqual(candidates(None), candidates("CPU"))
+        self.assertEqual(len(candidates("CPU")), 4)
+
     def test_quiet_reconcile_suppresses_events_until_overdue(self) -> None:
         pid, alice, _ = self._setup_pool([{"accel": "A100", "high_mem": False}])
         logged: list[dict[str, Any]] = []
@@ -4566,20 +4686,21 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
             op1 = CLP.colab_grab_tick(pid, t=T0)["pools"][pid]["dispatched"][0]["op_id"]
             self._fail_and_reconcile(pid, op1, T0 + 2, T0 + 5, "transient", "Service Unavailable")
             self.assertEqual(logged, [])
-            # 2) 例行 timeout 进入不写 events；59s 内不报；满 60s 去重只报 1 次；恢复时补 1 条
+            # 2) 例行 timeout 进入不写 events；179 秒 内不报；满 180 秒 去重只报 1 次；恢复时补 1 条
             AG.provider_record_heartbeat(pid, {**_sample(T0 + 185), "reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 185)
             op2 = CLP.colab_grab_tick(pid, t=T0 + 185)["pools"][pid]["dispatched"][0]["op_id"]
             CLP.handle_grab_new_result(pid, op2, {"ok": False, "error_kind": "timeout", "error": "Timeout"}, t=T0 + 187)
-            CLP.colab_grab_tick(pid, t=T0 + 246)
+            AG.provider_record_heartbeat(pid, {**_sample(T0 + 365), "reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 365)
+            CLP.colab_grab_tick(pid, t=T0 + 366)
             self.assertEqual(logged, [])
-            CLP.colab_grab_tick(pid, t=T0 + 247)
-            CLP.colab_grab_tick(pid, t=T0 + 260)
+            CLP.colab_grab_tick(pid, t=T0 + 367)
+            CLP.colab_grab_tick(pid, t=T0 + 380)
             self.assertEqual(len(logged), 1)
-            self.assertIn("滞留待核对已满 60 秒", logged[0]["msg"])
-            self.assertTrue(CLP.get_pool_host_view(pid, who=alice, t=T0 + 260)["grab"]["tasks"][0].get("reconcile_warned"))
+            self.assertIn("等待核对已满 180 秒", logged[0]["msg"])
+            self.assertTrue(CLP.get_pool_host_view(pid, who=alice, t=T0 + 380)["grab"]["tasks"][0].get("reconcile_warned"))
             CLP.handle_provider_heartbeat(
-                pid, {**_sample(T0 + 265), "reconciled": True, "sessions_ok": True, "sessions": []},
-                provider_id="p1", t=T0 + 265,
+                pid, {**_sample(T0 + 385), "reconciled": True, "sessions_ok": True, "sessions": []},
+                provider_id="p1", t=T0 + 385,
             )
             self.assertEqual(len(logged), 2)
             self.assertIn("已安全重置回守候", logged[1]["msg"])
@@ -4623,16 +4744,18 @@ class ColabGrabTimeoutFallbackTest(MediumTest):
             ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (pid,)).fetchone()[0])
         grab = ps["grab"]
         eff = [{"accel": "A100", "high_mem": False}]
-        # 在线 <60s：attention 为 None，summary.attention=0，progress 保留 block 但 attention=False、quiet=True
-        self.assertIsNone(_grab_attention_view(grab, now=T0 + 10, provider_online=True))
-        self.assertEqual(CLP.pools.pool_host_summary(pid, pstate=ps, t=T0 + 10)["grab_summary"]["attention"], 0)
-        prog_q = _grab_progress_view(grab, eff, T0 + 10, provider_online=True)
-        self.assertEqual((prog_q["has_reconcile_block"], prog_q["has_reconcile_attention"], prog_q["tasks"][0]["reconciling_quiet"]), (True, False, True))
-        self.assertTrue(CLP.get_pool_host_view(pid, who=alice, t=T0 + 10)["grab"]["tasks"][0]["reconciling_quiet"])
-        # 满 60s / 离线 / lease_frozen / 缺 reconcile_at / cleanup_failed 均触发 attention
-        self.assertIsNotNone(_grab_attention_view(grab, now=T0 + 62, provider_online=True))
-        self.assertEqual(CLP.pools.pool_host_summary(pid, pstate=ps, t=T0 + 62)["grab_summary"]["attention"], 1)
-        self.assertTrue(_grab_progress_view(grab, eff, T0 + 62, provider_online=True)["has_reconcile_attention"])
+        for age in (10, 60, 120, 179, 180):
+            now = T0 + 2 + age
+            AG.provider_record_heartbeat(pid, {**_sample(now), "reconciled": True, "sessions": []}, provider_id="p1", t=now)
+            quiet = age < 180
+            self.assertEqual(_grab_attention_view(grab, now=now, provider_online=True) is None, quiet)
+            self.assertEqual(CLP.pools.pool_host_summary(pid, pstate=ps, t=now)["grab_summary"]["attention"], int(not quiet))
+            progress = _grab_progress_view(grab, eff, now, provider_online=True)
+            self.assertTrue(progress["has_reconcile_block"])
+            self.assertEqual(progress["has_reconcile_attention"], not quiet)
+            self.assertEqual(progress["tasks"][0]["reconciling_quiet"], quiet)
+            self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=now)["grab"]["tasks"][0]["reconciling_quiet"], quiet)
+        # 离线、冻结、缺少核对时间或清理失败时立即提示。
         self.assertIsNotNone(_grab_attention_view(grab, now=T0 + 10, provider_online=False))
         self.assertIsNotNone(_grab_attention_view({**grab, "lease_frozen": True}, now=T0 + 10, provider_online=True))
         self.assertIsNotNone(_grab_attention_view({"tasks": [{"id": "old", "status": "needs_reconcile"}]}, now=T0 + 10, provider_online=True))
@@ -5215,7 +5338,8 @@ class ColabPendingCreateTest(MediumTest):
 
     def check_manual(self, reason):
         self.assert_pending()
-        self.assertIn("人工核对", self.task()["last_note"])
+        self.assertIn("请池主", self.task()["last_note"])
+        self.assertIn("「重新核对」", self.task()["last_note"])
         self.assertIn(reason, self.task()["last_note"])
         self.assertFalse(self.daemon.state.managed_sessions())
         self.assertFalse(CLP.get_provider_state(self.owner.name)["grab"]["warm_cards"])
@@ -5240,7 +5364,7 @@ class ColabPendingCreateTest(MediumTest):
         self.daemon.handle_command(self.poll("sessions"))
         self.now += 180
         self.restart()
-        self.check_manual("匿名")
+        self.check_manual("未命名的网页实例")
 
     def test_success_with_only_anonymous_endpoint_can_recover(self):
         self.result = (0, "", "")
@@ -5250,7 +5374,7 @@ class ColabPendingCreateTest(MediumTest):
         self.restart()
         self.daemon.handle_command(self.poll("sessions"))
         self.daemon.send_heartbeat()
-        self.check_manual("匿名")
+        self.check_manual("未命名的网页实例")
         self.manual_stop("")
 
     def test_success_first_list_failed_then_restart_binds_original_op(self):
@@ -5274,7 +5398,8 @@ class ColabPendingCreateTest(MediumTest):
         self.live = [(self.name, "ep-demo")]
         self.restart()
         self.assertFalse(self.daemon.state.managed_sessions())
-        self.assertIn("人工核对", self.task()["last_note"])
+        self.assertIn("请池主", self.task()["last_note"])
+        self.assertIn("「重新核对」", self.task()["last_note"])
         self.daemon.handle_command(self.cmd)
         self.assertFalse(self.calls)
 
@@ -5288,7 +5413,7 @@ class ColabPendingCreateTest(MediumTest):
         self.live = [("?", "ep-demo")]
         self.restart()
         self.daemon.send_heartbeat()
-        self.assertIn("匿名", self.task()["last_note"])
+        self.assertIn("未命名的网页实例", self.task()["last_note"])
         self.assertTrue(self.daemon.state.pending_creates()[self.oid]["cli_succeeded"])
         self.assertFalse(self.daemon.state.managed_sessions())
         self.live = [(self.name, "ep-demo")]
@@ -5323,7 +5448,8 @@ class ColabPendingCreateTest(MediumTest):
         self.daemon.state.note_managed_session(self.name, dict(managed=True, endpoint="ep-original", origin_op_id=self.oid))
         self.live = [(self.name, "ep-other")]
         self.daemon.send_heartbeat()
-        self.assertIn("人工核对", self.task()["last_note"])
+        self.assertIn("请池主", self.task()["last_note"])
+        self.assertIn("「重新核对」", self.task()["last_note"])
         self.assert_pending()
         self.live = [(self.name, "ep-original")]
         self.daemon.send_heartbeat()

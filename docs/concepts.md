@@ -237,7 +237,7 @@
 | 225 | 本机 Colab CLI 子进程 | `colab_cli.py`、`colab_relay.build_colab_argv` | [→](concepts/colab.md#c225) |
 | 226 | Colab 纯 Python Google Drive OAuth 与本机授权生命周期 | `drive_oauth.save_local_token` / `commit_local_refresh` / `clear_local_token`、`colab_drive.DriveAuthProvider`、`colab_drive_setup.DriveSetup`、`colab_drive_sync.py` | [→](concepts/colab.md#c226) |
 | 227 | 统一 Colab 池模型 | `colab_pool/`、`store.py`、`storage.js:ephEndedMeta` | [→](concepts/colab.md#c227) |
-| 228 | Colab 池自动抢卡、心跳按池提交、会话身份与操作授权 | `agent.provider_record_heartbeat`、`colab_pool.provider._sample_order`、`colab_cli.new_refused`、`colab_host.ProviderLocalState`、`ColabHostDaemon._is_owned_locally`、`colab_pool/model.py`（`normalize_colab_targets`、`COLAB_ACCEL_SPECS`、`session_key`、`session_index`、`is_pool_owned_session`、`session_changes_blocked`）、`grab.py`、`sessions.py` | [→](concepts/colab.md#c228) |
+| 228 | Colab 池自动抢卡、心跳按池提交、会话身份与操作授权 | `agent.provider_record_heartbeat`、`colab_pool.provider._sample_order`、`colab_cli.new_refused`、`colab_host.ProviderLocalState`、`ColabHostDaemon._is_owned_locally`、`colab_pool/model.py`（`normalize_colab_targets`、`COLAB_ACCEL_SPECS`、`session_key`、`session_index`、`anonymous_baseline`、`conflicting_anonymous_sessions`、`is_pool_owned_session`、`session_changes_blocked`）、`grab.py`、`sessions.py` | [→](concepts/colab.md#c228) |
 | 229 | Colab 池互信热卡连续复用 | `colab_pool/leases.py` / `attempts.py` | [→](concepts/colab.md#c229) |
 | 230 | Colab 池成员权重、公平选单 | `colab_pool/schedule.py` / `pools.py` | [→](concepts/colab.md#c230) |
 | 231 | Colab 池并发探测 | `colab_cli.classify_error`、`colab_pool/grab.py` | [→](concepts/colab.md#c231) |

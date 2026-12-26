@@ -279,9 +279,9 @@ worker 启动、失败用量和重启接管共用尝试编号，带编号的用�
 | `error_kind=limited` 或 429 | `last_reason=limited_429`。全池按 60 至 900 秒带抖动指数退避，见 `rate_limit_until`。与档位冷却一样不修改探测值 |
 | `error_kind=preflight` | 开卡前参数、可执行文件等检查失败，按原错误退避重试 |
 | `error_kind=other` / `unverified` 等结果未知 | 包括本地保存失败、异常退出、首次列表未能确权。进入 `needs_reconcile`，继续占用预算与槽位，禁止按失败计时重开 |
-| `error_kind=timeout` / `transient` | `colab new` 默认注入 `COLAB_CLI_ASSIGN_RETRIES=0` 与 `COLAB_CLI_REQUEST_TIMEOUT=60`（不覆盖显式环境变量），关闭 CLI 内置盲重试并把单次读超时压在 90 秒强杀墙内，诊断区分「申请超时」「Colab 暂不可用 (503)」「Colab 服务异常 (<码>)」与「连接抖动」；先进入 `needs_reconcile` 只读对账。无身份冲突、供给侧在线且未冻结、60 秒宽限窗（`GRAB_RECONCILE_ATTENTION_GRACE_S`）内不触发 `grab_attention` 与红框警告，仅显示中性灰徽章「确认中」，常规进入与未开卡自动恢复不刷 `events`（保留回执丢失、提交超时、发现已开会话、滞留满 60 秒去重告警与熔断日志）；HTTP `503` 对账确认未开卡后，单档池按 `interval_s` 重试，多档池将该档冷却 30 秒（`GRAB_503_COOL_S`）并由同一任务从下一档继续，扫到末档后回到最高可用顺位，全档冷却时 `next_check_at` 对齐 `tier_cool` 中最早的可用档解冷时间；其余超时或瞬态失败连续 2 次触发 90 秒冷却（`GRAB_TRANSIENT_TIER_COOL_S`） |
+| `error_kind=timeout` / `transient` | `colab new` 默认注入 `COLAB_CLI_ASSIGN_RETRIES=0` 与 `COLAB_CLI_REQUEST_TIMEOUT=60`（不覆盖显式环境变量），关闭 CLI 内置盲重试并把单次读超时压在 90 秒强杀墙内，诊断区分「申请超时」「Colab 暂不可用 (503)」「Colab 服务异常 (<码>)」与「连接抖动」；先进入 `needs_reconcile` 只读对账。无身份冲突、供给侧在线且未冻结、180 秒宽限窗（`GRAB_RECONCILE_ATTENTION_GRACE_S`）内不触发 `grab_attention` 与红框警告，仅显示中性灰徽章「确认中」，常规进入与未开卡自动恢复不刷 `events`（保留回执丢失、提交超时、发现已开会话、滞留满 180 秒去重告警与熔断日志）；HTTP `503` 对账确认未开卡后，单档池按 `interval_s` 重试，多档池将该档冷却 30 秒（`GRAB_503_COOL_S`）并由同一任务从下一档继续，扫到末档后回到最高可用顺位，全档冷却时 `next_check_at` 对齐 `tier_cool` 中最早的可用档解冷时间；其余超时或瞬态失败连续 2 次触发 90 秒冷却（`GRAB_TRANSIENT_TIER_COOL_S`） |
 
-供给端心跳可带 `pending_create_ids`。看板在心跳响应的 `resolved_create_ids` 或只读 `sessions` 回执响应的 `detail.resolved_create_ids` 中返回已结案的原申请号。缺字段不清理。收到 `new` 回执本身不能解除未决占用。缺少原操作凭证的同名会话记为 `identity_conflict`，未归属的匿名端点记为 `anonymous_endpoint`，立即提示池主核对。
+供给端心跳可带 `pending_create_ids`。看板在心跳响应的 `resolved_create_ids` 或只读 `sessions` 回执响应的 `detail.resolved_create_ids` 中返回已结案的原申请号。缺字段不清理。收到 `new` 回执本身不能解除未决占用。缺少原操作凭证的同名会话记为 `identity_conflict`，[可能属于本次申请的未命名实例](concepts/colab.md#c228)记为 `anonymous_endpoint`，均立即提示。池主在 `grab_progress.tasks[]` 可读 `manual_accel` 与 `manual_endpoint_short`，未知值为 `null`。短码仅供辨认。成员省略两字段和手工卡端点。`grab_attention.msg` 复用首条待处理任务按身份裁剪后的说明。
 
 k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超过 k 张、配置允许且没有在途申请，才试探第 k+1 张。试探不提前扩大签租或预估窗口。成功回执或对账确认并发确有增加时上调一张，账号再次拒绝则按当时占用重估，两者都重新计时。型号和限流拒绝沿用各自退避。探测不跨池，重启后延续。旧供给端若只返回通用满卡摘要，需更新池主本机供给端才能识别账号限制。
 
@@ -320,7 +320,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 | 字段 | 含义 |
 | --- | --- |
 | `source`、`name`、`session_name` | `cli` 的两个名称相同。网页卡为 `web`，原始名 `name="?"`，`session_name=""`。 |
-| `endpoint` | 供给账号下的完整实例标识。网页卡按此值区分，禁止传入 URL 或查询串。 |
+| `endpoint`、`endpoint_short` | 仅池主可见。前者为完整实例标识，网页卡操作按此值区分，禁止传入 URL 或查询串。后者与核对提示的短码一致，仅供辨认。 |
 | `accel`、`high_mem`、`status` | 供给端实报的卡型、内存档和状态。网页卡只列在线且型号可识别的 GPU。 |
 | `adoptable`、`host_id`、`instance_id` | 当前可否请求收编。后两项在手工卡上可为空，网页卡由服务端分配身份。 |
 | `queue_match`、`queue_targets_text` | 按全池排队任务的有效机型和内存档匹配。至少一条匹配为 `true`，无任务为 `null`，均返回空串。仅 `false` 时列出所需型号，如 `A100 / L4`。 |

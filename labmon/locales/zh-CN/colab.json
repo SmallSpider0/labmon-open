@@ -446,6 +446,7 @@
   "manual_stop_confirm_go": "确认停止",
   "manual_stopping_btn": "停止中…",
   "manual_stopping_tip": "该实例正在停止，暂不可收编",
+  "manual_short_tip": "实例短码，用于与核对提示对照",
   "act_manual_stop": "停止手工实例",
   "msg_manual_stopping": "正在停止 {name}…",
   "kill_accepted": "已受理停止",

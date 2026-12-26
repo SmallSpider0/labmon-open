@@ -34,7 +34,7 @@ from .model import (
     ColabPoolError, DEFAULT_IDLE_RELEASE_S, GRAB_412_COOL_S, GRAB_429_BASE_S, GRAB_429_CAP_S, GRAB_DEFAULT_SETTINGS,
     GRAB_RECONCILE_ATTENTION_GRACE_S, GRAB_STOP_ALERT_STREAK, GRAB_STOP_RETRY_BASE_S, GRAB_STOP_RETRY_CAP_S, GRAB_SUBMIT_TIMEOUT_S, _ACCEL_CANON,
     tier_eligible, grab_web_guide_state, manual_sessions, manual_stoppable, pending_manual_stop, manual_stop_conflict, GRAB_WEB_GUIDE_WAIT_S,
-    grab_reconcile_overdue, session_index, web_session_key, web_binding, adopted_binding, web_candidate, web_adoption_blocked, valid_endpoint, session_changes_blocked,
+    anonymous_baseline, CREATE_CONFLICTS, is_quiet_reconciling_task, session_index, web_session_key, web_binding, adopted_binding, web_candidate, web_adoption_blocked, valid_endpoint, session_changes_blocked,
     _is_sample_before_provider_baseline,
     _probe_delay, effective_cap, _record_session_cap, _ack_provider_baseline, _actor_name, _clean_str,
     _clear_tier_transient_streak, _has_provider_baseline, _json_loads_dict,
@@ -512,14 +512,22 @@ def _expire_pending_grabs(
                         rec_op, now,
                     )
         elif gt.get("status") == "needs_reconcile":
-            if not gt.get("reconcile_warned") and not grab.get("lease_frozen") and grab_reconcile_overdue(gt, now=now):
-                gt["reconcile_warned"] = True
-                changed = True
-                if events is not None:
-                    events.append({
-                        "kind": "grab", "host": pid, "who": owner,
-                        "msg": f"Colab 池 {pid} 抢卡任务 {gt['id']} 滞留待核对已满 {GRAB_RECONCILE_ATTENTION_GRACE_S} 秒，需人工关注或等待供给端核对",
-                    })
+            # 切主时已记录整池冻结事件，不再逐条重复提醒。
+            if gt.get("reconcile_warned") or grab.get("lease_frozen") or is_quiet_reconciling_task(
+                gt, now=now, provider_online=prov_online,
+            ):
+                continue
+            gt["reconcile_warned"] = True
+            changed = True
+            if events is not None:
+                if gt.get("last_reason") in CREATE_CONFLICTS:
+                    why = "有实例需要池主确认归属"
+                elif not prov_online:
+                    why = "供给端离线或尚未就绪，暂时无法确认是否已开卡"
+                else:
+                    why = f"等待核对已满 {GRAB_RECONCILE_ATTENTION_GRACE_S} 秒，请池主确认是否已开卡"
+                events.append({"kind": "grab", "host": pid, "who": owner,
+                               "msg": f"Colab 池 {pid} 抢卡任务 {gt['id']} {why}"})
         elif gt.get("status") in FG.EDITABLE_STATUSES and FG.is_expired(gt, now):
             att = _mapping_or_empty(gt.get("attempt"))
             if not (att.get("submit_sent") and not att.get("refused")):
@@ -903,6 +911,7 @@ def _tick_pool_dispatch_new_in_tx(
     targets: list[dict[str, Any]],
     grab: dict[str, Any],
     *,
+    pstat: Mapping[str, Any],
     prov_online: bool,
     occupied: int | None,
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None,
@@ -956,6 +965,9 @@ def _tick_pool_dispatch_new_in_tx(
         **({"max_cu": eff_max_cu} if eff_max_cu is not None else {}),
         **({"reserved_cu": res_cu} if res_cu > 0.0 else {}),
     }
+    baseline = anonymous_baseline(pstat, grab["warm_cards"])
+    if baseline is not None:
+        cand["attempt"]["baseline_endpoints"] = baseline
     if occupied == grab.get("detected_cap"):
         cand["attempt"]["probe_from"] = occupied
         cand["attempt"]["probe_due"] = grab["next_probe_at"]
@@ -1062,7 +1074,7 @@ def colab_grab_tick(
             )
             c2 = _tick_pool_dispatch_new_in_tx(
                 conn, pid, owner, max_c, targets, grab,
-                prov_online=prov_online, occupied=occupied,
+                pstat=pstat, prov_online=prov_online, occupied=occupied,
                 board_jobs=board_jobs, now=now, pool_res=pool_res,
             )
             guide = None

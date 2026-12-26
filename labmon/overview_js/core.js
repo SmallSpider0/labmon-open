@@ -3806,16 +3806,17 @@ function colabPoolsList() {
     member_stats: [{user: owner, role: "owner", cu_total: 0, running: ephHosts.filter(h => h.worker_up).length, queued: 0}],
   }];
 }
-/** 聚合侧边栏 Colab 入口红点数（待接受邀请、池主供给高优故障、余额过低、到期提醒、24h 内将耗尽、自动抢卡暂停或待核对实例）。 */
+/** 聚合侧边栏 Colab 入口红点数（本人待接受邀请，及本人管理池的抢卡异常、供给高优故障、余额过低、到期提醒与 24h 内将耗尽）。 */
 function colabNavAlerts() {
   const pools = colabPoolsList();
   const now = D.generated || Date.now() / 1000;
   let bad = colabInvitationCount();
   for (const p of pools) {
+    if (!p?.is_owner) continue;
     const grabAtt = !!(p.grab_attention && !p.grab_attention.paused_only);
     if (grabAtt) bad += Math.max(1, Number(p.grab_attention.count) || 1);
     const sm = colabSupplyMeta(p, now);
-    if (p.is_owner && sm.attention && !(sm.kind === "lease_frozen" && grabAtt && p.grab_attention.frozen)) {
+    if (sm.attention && !(sm.kind === "lease_frozen" && grabAtt && p.grab_attention.frozen)) {
       bad += 1;
     }
     const bal = typeof p.balance === "number" && Number.isFinite(p.balance) ? p.balance : null;
@@ -3902,7 +3903,7 @@ function colabPoolLiveEntries(p, hostsById) {
 /**
  * 唯一手工会话列表解析入口：严格优先消费 manual_sessions，仅当缺省或非数组时回退 adoptable_sessions（两者绝不相加）。
  * @param {any} src
- * @returns {Array<{source: "cli" | "web", name: string, session_name: string, endpoint: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string, queue_match: boolean | null, queue_targets_text: string, stoppable: boolean, stop_pending: boolean}>}
+ * @returns {Array<{source: "cli" | "web", name: string, session_name: string, endpoint: string, endpoint_short: string, adoptable: boolean, hasIdent: boolean, accel: string, high_mem: boolean, status: string, host_id: string, instance_id: string, queue_match: boolean | null, queue_targets_text: string, stoppable: boolean, stop_pending: boolean}>}
  */
 function colabManualSessions(src) {
   const raw = Array.isArray(src?.manual_sessions)
@@ -3914,6 +3915,7 @@ function colabManualSessions(src) {
       /** @type {"cli" | "web"} */
       const source = s.source === "web" ? "web" : "cli";
       const endpoint = typeof s.endpoint === "string" ? s.endpoint.trim() : "";
+      const endpoint_short = typeof s.endpoint_short === "string" ? s.endpoint_short.trim() : "";
       const rawName = typeof s.name === "string" ? s.name.trim() : "";
       const rawSession = typeof s.session_name === "string" ? s.session_name.trim() : "";
       const session_name = source === "web" ? "" : (rawSession || rawName);
@@ -3926,6 +3928,7 @@ function colabManualSessions(src) {
         name,
         session_name,
         endpoint,
+        endpoint_short,
         adoptable,
         hasIdent,
         accel: typeof s.accel === "string" ? s.accel.trim() : "",

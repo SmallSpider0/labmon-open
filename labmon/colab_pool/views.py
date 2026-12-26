@@ -29,6 +29,7 @@ from .model import (
     card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
+    CREATE_CONFLICTS, manual_endpoint_short,
     manual_sessions, session_key, unnamed_session_count, effective_cap, is_quiet_reconciling_task, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
 )
 from .pools import (
@@ -1524,6 +1525,9 @@ def _grab_progress_view(
             "last_reason": t.get("last_reason"),
             "last_err": t.get("last_err"),
             "last_note": t.get("last_note"),
+            **({"manual_accel": att.get("manual_accel"),
+                "manual_endpoint_short": manual_endpoint_short(att.get("manual_endpoint"))}
+               if att and "manual_endpoint" in att else {}),
             "updated_at": t.get("updated_at"),
             "submit_sent": sent,
             "reconciling_quiet": is_quiet_reconciling_task(t, now=now, provider_online=provider_online, lease_frozen=frozen),
@@ -2234,13 +2238,19 @@ def _can_view_all_jobs(pid: str, viewer: Actor | str | None) -> bool:
 def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewer: str,
                      attempts: Mapping[str, Mapping[str, Any]] | None = None,
                      *, hide_others: bool = True, provider: bool = False) -> None:
-    if hide_others:
-        for task in grab["tasks"]:
-            if str(task.get("submitted_by") or "").lower() != viewer.lower():
-                system_note = provider and not task.get("submitted_by") and grab.get("lease_frozen")
-                for key in ("job_id", "attempt_id", "job_name", "project", "jobs_name", "last_err", "last_note", "reason", "target_block_reason"):
-                    if key != "last_note" or not system_note:
-                        task.pop(key, None)
+    for task in grab["tasks"]:
+        conflict = task.get("last_reason") in CREATE_CONFLICTS
+        if hide_others and str(task.get("submitted_by") or "").lower() != viewer.lower():
+            system_note = provider and (conflict or (not task.get("submitted_by") and grab.get("lease_frozen")))
+            for key in ("job_id", "attempt_id", "job_name", "project", "jobs_name", "last_err", "last_note", "reason", "target_block_reason"):
+                if key != "last_note" or not system_note:
+                    task.pop(key, None)
+        if not provider:
+            attempt = task.get("attempt") or {}
+            for key in ("baseline_endpoints", "manual_endpoint", "manual_accel"):
+                attempt.pop(key, None)
+            if conflict:
+                task["last_note"] = "有实例需要池主确认归属，确认后才能继续申请"
     for card in cards:
         submitter = _card_submitter(card, attempts)
         if submitter:
