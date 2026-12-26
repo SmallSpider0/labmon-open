@@ -1949,6 +1949,31 @@ class SlotLifecycle(_SlotFixture, MediumTest):
                 pool.on_ephemeral_agent_synced(self.heartbeat(dict(slot, reset_error=error)), t=self.now+1)
             self.assertEqual((notify.call_count, save.call_count), (2, 2))
 
+    def test_lost_cli_name_preserves_running_neighbor_and_physical_lease(self):
+        self.start_request(self.append_slot())
+
+        def observe(db, state, vm):
+            vm.update(adopted=True, attach_by="name", endpoint="ep-live", missing_count=1)
+            state["adopted_sessions"][self.hid].update(attach_by="name", endpoint="ep-live")
+            before = [(s["attempt_id"], s["lease_gen"], s["state"]) for s in model.card_slots(vm)]
+            self.assertEqual(len(before), 2)
+            rows = [dict(name="?", endpoint="ep-live", instance_id=self.iid, accel=vm["accel"]),
+                    dict(name="?", endpoint="unknown")]
+            for seq in (1, 2):
+                live, _, gone = sessions._sync_warm_cards_from_sessions(
+                    state, rows, self.now+seq, pid=self.pid, conn=db, sessions_ambiguous=True,
+                    sample_key=f"probe-{seq}", observed_at=self.now+seq, sample_seq=seq, boot_id="boot",
+                    orphan_context=(frozenset({"new"}), []))
+                self.assertEqual([c["name"] for c in live], [self.hid])
+                self.assertFalse(gone or state["orphan_candidates"] or vm.get("missing_count"))
+                self.assertEqual(before, [(s["attempt_id"], s["lease_gen"], s["state"]) for s in model.card_slots(vm)])
+                self.assertFalse(any(c["op"] == "stop" for c in state["pending_outbox"]))
+            lease, = db.execute("SELECT lease_id,instance_id,state FROM colab_leases WHERE pool_id=?", (self.pid,))
+            self.assertEqual(tuple(lease), (self.lid, self.iid, "active"))
+
+        self.change_card(observe)
+        self.assertEqual(len(model.card_slots(self.card_from_disk())), 2)
+
     def test_recovery_inspects_each_slot_and_protects_live_neighbor(self):
         self.start_request(self.append_slot())
         retry = []

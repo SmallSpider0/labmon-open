@@ -30,7 +30,7 @@ from .model import (
     _is_sample_before_provider_baseline, _mapping_or_empty, _mark_session_stopped_in_tx, _mem_watermark, _new_host_id_for_session,
     _norm_provider_baseline, _persisted_provider_watermark, _queue_cancel_in_tx, _queue_cleanup_in_tx,
     _record_processed_op, _record_session_cap, _same_sample_stream, _update_mem_watermark, colab_tier_key,
-    session_key, unnamed_session_count, valid_endpoint, is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
+    session_key, session_index, unnamed_session_count, valid_endpoint, is_managed_session_name, is_pool_owned_session, next_colab_check_at, task_targets,
 )
 from .guard import delivery_deadline, supply_blocked, result_release_decision, enter_result_rescue
 from .provider import _ensure_lease_owner_checked_in_tx, _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
@@ -56,6 +56,7 @@ def _merge_live_sessions(
     adopted_map: dict[str, Any],
     warm: dict[str, Any],
     pid: str,
+    *, presence_only: bool,
 ) -> tuple[set[str], list[dict[str, Any]], bool]:
     """刷新受管热卡，按供给侧基线拦截停卡前的迟到快照。"""
     seen_names: set[str] = set()
@@ -89,18 +90,17 @@ def _merge_live_sessions(
             continue
         cur = warm.get(sname)
         if isinstance(cur, dict):
-            if any(cur.get(k) and s.get(k) and cur[k] != s[k] for k in ("endpoint", "instance_id", "origin_op_id")):
-                cur["identity_conflict"] = True
+            if cur.get("missing_count") or cur.get("missing_since") is not None:
+                cur.pop("missing_count", None)
+                cur.pop("missing_since", None)
                 changed = True
+            cur["last_seen"] = round(now, 3)
+            if presence_only:
                 continue
             changed |= refine_adopted_birth(cur, born)
             ep_s = str(s.get("endpoint") or cur.get("endpoint") or "")
             if cur.get("endpoint") != ep_s or cur.get("accel") != acc or bool(cur.get("high_mem")) != hm:
                 cur["endpoint"], cur["accel"], cur["high_mem"] = ep_s, acc, hm
-                changed = True
-            if cur.get("missing_count") or cur.get("missing_since") is not None:
-                cur.pop("missing_count", None)
-                cur.pop("missing_since", None)
                 changed = True
             if s.get("host_id") and not cur.get("host_id"):
                 cur["host_id"] = str(s["host_id"])
@@ -108,7 +108,6 @@ def _merge_live_sessions(
             if s.get("instance_id") and not cur.get("instance_id"):
                 cur["instance_id"] = str(s["instance_id"])
                 changed = True
-            cur["last_seen"] = round(now, 3)
     return seen_names, live_list, changed
 
 
@@ -237,10 +236,18 @@ def _sync_warm_cards_from_sessions(
         observed_at=observed_at,
         has_sample_identity=eff_has_id,
     )
+    # 有在途操作和未认领端点时，只允许新采样确认原卡仍在线，不据此补身份或推断消失。
+    visible = warm if fresh_dest else {}
+    if _dest_why == "ambiguous_orphan_sessions" and unnamed_session_count(sessions, warm):
+        indexed = session_index(sessions, warm) or {}
+        visible = {k: c for k, c in warm.items() if valid_endpoint(c.get("endpoint"))
+                   and indexed.get(k, {}).get("endpoint") == c["endpoint"]}
     seen_names, live_list, changed = _merge_live_sessions(
-        sample, grab, now, sessions, adopted_map, warm if fresh_dest else {}, pid or "")
+        sample, grab, now, sessions, adopted_map, visible, pid or "", presence_only=not fresh_dest)
     if fresh_dest:
-        if conn is not None and orphan_context and pid and from_reconciled:
+        if unnamed_session_count(sessions, warm):
+            seen_names.update(k for k, c in warm.items() if c.get("state") == "releasing")
+        elif conn is not None and orphan_context and pid and from_reconciled:
             inflight, events = orphan_context
             changed |= _reconcile_orphans(conn, pid, grab, sessions, sample, now, inflight, events)
         if _collect_missing_cards(sample, pid, grab, now, warm, seen_names, adopted_map, gone_cards):
@@ -307,7 +314,7 @@ class _Inspection:
     idle_release_s: int
     grab: dict[str, Any]
     now: float
-    prov_online: bool
+    can_release: bool
     events: list[dict[str, Any]]
     idle_candidates: list[dict[str, Any]]
     pending_bindings: list[tuple[str, str | None, int | None, str | None, str | None]] | None
@@ -348,7 +355,7 @@ def _inspect_draining_in_tx(
     if ep_drained:
         card["agent_drained"] = True
         card["abnormal_release"] = False
-        if check.prov_online:
+        if check.can_release:
             _enter_releasing_in_tx(
                 check.pid, check.owner, sname, card, check.grab, check.now,
                 reason=str(card.get("release_reason") or "任务完成，正在停止"),
@@ -361,7 +368,7 @@ def _inspect_draining_in_tx(
         card["agent_drained"] = False
         card["abnormal_release"] = True
         card["abnormal_release_at"] = round(check.now, 3)
-        if check.prov_online:
+        if check.can_release:
             _enter_releasing_in_tx(check.pid, check.owner, sname, card, check.grab, check.now, reason=why_abn, events=check.events)
         check.events.append({"kind": "release_abnormal", "host": check.pid, "project": str(card.get("project") or ""), "msg": f"Colab 池 {check.pid} 热卡 {sname} 异常强制释放：{why_abn}"})
         changed = True
@@ -385,7 +392,7 @@ def _inspect_resetting_in_tx(
     changed = False
     if _reset_timed_out(card, check.now):
         card["abnormal_release"] = True
-        if check.prov_online:
+        if check.can_release:
             _enter_releasing_in_tx(
                 check.pid, check.owner, sname, card, check.grab, check.now,
                 reason="重置超时，正在停止",
@@ -460,7 +467,7 @@ def _inspect_held_card_in_tx(
     from .. import ephemeral as EP
     changed = False
     hf = str(card.get("hold_from") or "")
-    if hf == "reset_timeout" and check.prov_online:
+    if hf == "reset_timeout" and check.can_release:
         card["abnormal_release"] = True
         card.pop("hold_from", None)
         card.pop("reconcile_reason", None)
@@ -503,7 +510,7 @@ def _inspect_launching_in_tx(
                 check.pending_finish_recs.append((hid, iid, dict(ep_rec)))
         return True
     dl = float(card.get("launch_deadline") or 0)
-    if dl and check.now >= dl:
+    if check.can_release and dl and check.now >= dl:
         if card.get("sync_mode") == "auto":
             card.setdefault("delivery_until", check.now)
         if hid:
@@ -590,7 +597,7 @@ def _inspect_busy_or_idle_in_tx(
             and "delivery_until" not in card):
         DP.start_delivery(card, check.now)
         changed = True
-    if reason is not None and result_release_decision(card, now=check.now) != "hold":
+    if check.can_release and reason is not None and result_release_decision(card, now=check.now) != "hold":
         _enter_releasing_in_tx(check.pid, check.owner, sname, card, check.grab, check.now, reason=reason, events=check.events)
         changed = True
     return changed
@@ -620,7 +627,7 @@ def _inspect_shared_in_tx(conn, check, name, vm, hid, iid):
         changed = True
     decision = result_release_decision(vm, now=check.now)
     timed_out = decision == "allow" and all(_reset_timed_out(s, check.now) for s in vm["slot_states"])
-    if check.prov_online and (decision == "force_expired" or timed_out):
+    if check.can_release and (decision == "force_expired" or timed_out):
         if timed_out:
             vm["abnormal_release"] = True
         _enter_releasing_in_tx(check.pid, check.owner, name, vm, check.grab, check.now,
@@ -643,6 +650,7 @@ def _inspect_orphaned_and_idle_cards_in_tx(
     now: float,
     *,
     prov_online: bool = True,
+    allow_release: bool = True,
     events: list[dict[str, Any]],
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
     history=None,
@@ -661,8 +669,9 @@ def _inspect_orphaned_and_idle_cards_in_tx(
     candidates = []
     if any(c.get("state") == "warm_idle" for c in warm.values()):
         candidates = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, now=now, history=history)
+    can_release = prov_online and allow_release
     check = _Inspection(
-        pid, owner, idle_release_s, grab, now, prov_online, events, candidates,
+        pid, owner, idle_release_s, grab, now, can_release, events, candidates,
         pending_bindings, pending_finish_recs, pending_lease_starts, pending_lease_resets,
     )
     for sname, card in list(warm.items()):
@@ -684,13 +693,13 @@ def _inspect_orphaned_and_idle_cards_in_tx(
                 card.get("sync_mode") != "auto" or result_release_decision(card, now=now) == "force_expired"):
             if not card.get("rescue_started_at"):
                 changed |= enter_result_rescue(card, now=now, reason="result_unconfirmed")
-            if result_release_decision(card, now=now) == "force_expired" and prov_online:
+            if result_release_decision(card, now=now) == "force_expired" and can_release:
                 _enter_releasing_in_tx(pid, owner, sname, card, grab, now, reason="结果抢救期满", events=events)
                 changed = True
             continue
         # releasing 状态两阶段停卡重试恢复路径
         if st == "releasing":
-            if prov_online:
+            if can_release:
                 nxt_retry = float(card.get("next_stop_retry_at") or 0)
                 if now >= nxt_retry:
                     _enter_releasing_in_tx(
@@ -1100,7 +1109,7 @@ def _reconcile_orphans(conn, pid, grab, sessions, sample, now, inflight, events)
                 if task.get("status") in ("submitting", "running", "needs_reconcile")}
     occupied = None
     for session in sessions:
-        name = session["name"]
+        name = session_key(session, grab["warm_cards"])
         if (inflight or grab["lease_frozen"] or name in reserved or name in grab["warm_cards"]
                 or name in grab["adopted_sessions"] or name in grab["recently_stopped"]
                 or session.get("local_busy") is not False or not session.get("endpoint")

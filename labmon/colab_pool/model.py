@@ -830,13 +830,19 @@ def is_pool_owned_session(session_name: object, grab: Mapping[str, Any] | None, 
     if not grab or not isinstance(session_name, str) or session_name in ("", "?"):
         return False
     card = (grab.get("warm_cards") or {}).get(session_name) or {}
-    if card.get("identity_conflict"):
+    if card.get("identity_conflict") or card.get("pool_id", pool_id) != pool_id:
         return False
-    if session_name in (grab.get("adopted_sessions") or {}):
-        proof = grab["adopted_sessions"][session_name]
-        if card.get("attach_by") == "endpoint" or proof.get("attach_by") == "endpoint":
-            return web_binding(session_name, card) and proof.get("endpoint") == card["endpoint"]
-        return True
+    proof = (grab.get("adopted_sessions") or {}).get(session_name)
+    if card.get("adopted") or card.get("attach_by") == "endpoint" or proof is not None:
+        if not proof or not card or origin_op_id or proof.get("pool_id", pool_id) != pool_id:
+            return False
+        # 收编时的实例号会在冷启时换代，只有完整端点和收编方式贯穿整个生命周期。
+        if card.get("attach_by") or proof.get("attach_by") or proof.get("endpoint"):
+            return (adopted_binding(session_name, card) and proof.get("endpoint") == card["endpoint"]
+                    and proof.get("attach_by", "name") == card.get("attach_by", "name")
+                    and proof.get("session_name", session_name) == session_name)
+        # 仅有收编人的旧记录须已有物理绑定，不能据此找回新端点。
+        return bool(proof.get("adopted_by") and not card.get("adopted") and card.get("host_id") and card.get("instance_id"))
     owner = colab_pool_owner(pool_id)
     if not owner or not is_managed_session_name(session_name, owner=owner):
         return False
@@ -1556,27 +1562,81 @@ def web_binding(name, card):
             and valid_endpoint(endpoint) and name == web_session_key(endpoint))
 
 
+def adopted_binding(name, card):
+    """核对收编键的形式，不替代池内收编记录或本机操作凭证。"""
+    return (card.get("adopted") is True and valid_endpoint(card.get("endpoint"))
+            and (web_binding(name, card) or (card.get("attach_by", "name") == "name" and name and name != "?")))
+
+
+def session_conflict(card, item):
+    return any(card.get(k) and item.get(k) and card[k] != item[k]
+               for k in ("endpoint", "instance_id", "origin_op_id"))
+
+
 def session_key(item, cards):
-    """网页卡沿用收编证明，普通托管卡仅在丢名且完整端点唯一时恢复原键。"""
-    raw_name = str(item.get("name") or "").strip()
-    endpoint = item.get("endpoint")
-    if not valid_endpoint(endpoint):
-        return raw_name
-    matches = [(k, c) for k, c in cards.items() if c.get("endpoint") == endpoint]
-    if len(matches) == 1:
-        key, card = matches[0]
-        if web_binding(key, card):
-            return key
-        if (raw_name == "?" and is_managed_session_name(key) and not card.get("adopted")
-                and not card.get("identity_conflict") and card.get("attach_by") != "endpoint"
-                and not any(card.get(k) and item.get(k) and card[k] != item[k] for k in ("instance_id", "origin_op_id"))):
-            return key
-    return raw_name
+    """三类卡都只按唯一完整端点找回原键。具名卡不能借此改名或转移归属。"""
+    raw = str(item.get("name") or "").strip()
+    ep = item.get("endpoint")
+    if not valid_endpoint(ep):
+        return raw
+    matches = [(key, c) for key, c in cards.items() if c.get("endpoint") == ep]
+    if len(matches) != 1:
+        return raw
+    key, card = matches[0]
+    if card.get("identity_conflict") or session_conflict(card, item):
+        return raw
+    if web_binding(key, card):
+        return key
+    if raw == "?" and card.get("attach_by", "name") == "name" and (
+            is_managed_session_name(key) or adopted_binding(key, card)):
+        return key
+    return raw
+
+
+def session_index(sessions, cards):
+    """核实列表结构与逐卡身份。返回具名和已恢复的行，不用未知行推断任何卡消失。"""
+    if len(sessions) > 64:
+        return None
+    named = {}
+    raw_names, endpoints, instances = set(), set(), set()
+    for item in sessions:
+        if not isinstance(item, Mapping):
+            return None
+        raw = str(item.get("name") or "").strip()
+        ep = item.get("endpoint")
+        iid = str(item.get("instance_id") or "").strip()
+        if not raw or raw in raw_names or iid in instances or (ep and (not valid_endpoint(ep) or ep in endpoints)):
+            return None
+        if raw != "?":
+            raw_names.add(raw)
+        if ep:
+            endpoints.add(ep)
+        if iid:
+            instances.add(iid)
+        key = session_key(item, cards)
+        card = cards.get(key, {})
+        if (key in named or session_conflict(card, item) or (raw != key and raw in cards and raw != "?")
+                or (card.get("endpoint") and not ep)
+                or (ep and any(k != key and c.get("endpoint") == ep for k, c in cards.items()))):
+            return None
+        if key == "?":
+            if not ep:
+                return None
+        else:
+            named[key] = item
+    return named
 
 
 def unnamed_session_count(sessions: Sequence[Mapping[str, Any]], cards=None) -> int:
     return sum(1 for s in sessions if isinstance(s, Mapping) and s.get("endpoint")
                and session_key(s, cards or {}) == "?")
+
+
+def session_changes_blocked(status, grab, pid):
+    """未认领端点不能当作空余容量，也不允许自动释放或替换实例。"""
+    return bool(status.get("sessions_ambiguous") or any(
+        item.get("name") == "?" and not is_pool_owned_session(session_key(item, grab["warm_cards"]), grab, pool_id=pid)
+        for item in status.get("sessions") or ()))
 
 
 def web_candidate(item):
@@ -1695,8 +1755,8 @@ def manual_sessions(pid, grab, pstat, *, conn=None, targets=None, owner=False):
         if web and (not web_candidate(item) or any(c.get("endpoint") == item["endpoint"] for c in cards.values())):
             continue
         stopping = pending_manual_stop(grab, name, item.get("endpoint"))
-        allowed = (ready and not stopping and not item.get("local_busy")
-                   and not manual_stop_conflict(grab, name, "")
+        allowed = (ready and not stopping and valid_endpoint(item.get("endpoint")) and not item.get("local_busy")
+                   and not manual_stop_conflict(grab, name, "") and not manual_stop_conflict(grab, name, item["endpoint"])
                    and not (web and web_adoption_blocked(item, grab, pstat)))
         items.append(dict(name=name, session_name="" if web else name, source="web" if web else "cli",
                           endpoint=item.get("endpoint") or "", adoptable=bool(allowed),
@@ -1734,59 +1794,22 @@ def _sessions_snapshot_trustworthy(
     if not sessions_ok:
         return False, "sessions_query_failed"
     reject = (False, "ambiguous_orphan_sessions")
-    if ambiguous or len(sessions) > 64:
-        return reject
     cards = (grab or {}).get("warm_cards", {})
-    named: dict[str, Mapping[str, Any]] = {}
-    endpoints: set[str] = set()
-    instances: set[str] = set()
-    raw_names: set[str] = set()
-    for item in sessions:
-        if not isinstance(item, Mapping):
-            return reject
-        raw_name = str(item.get("name") or "").strip()
-        if not raw_name or raw_name in raw_names:
-            return reject
-        if raw_name != "?":
-            raw_names.add(raw_name)
-        name = session_key(item, cards)
-        endpoint = str(item.get("endpoint") or "")
-        if endpoint and not valid_endpoint(endpoint):
-            return reject
-        if (cards.get(name) or {}).get("attach_by") == "endpoint" and cards[name].get("endpoint") != endpoint:
-            return reject
-        instance = str(item.get("instance_id") or "").strip()
-        if not name or name in named or endpoint in endpoints or instance in instances:
-            return reject
-        if endpoint:
-            endpoints.add(endpoint)
-        if instance:
-            instances.add(instance)
-        if name == "?":
-            if not endpoint or any(item.get(k) for k in ("origin_op_id", "managed", "adopted")) or any(
-                    c.get("endpoint") == endpoint for c in cards.values()):
-                return reject
-        else:
-            named[name] = item
+    named = None if ambiguous else session_index(sessions, cards)
+    if named is None:
+        return reject
     if len(named) != len(sessions):
+        if any(session_key(item, cards) == "?" and any(item.get(k) for k in ("origin_op_id", "managed", "adopted"))
+               for item in sessions):
+            return reject
         state = grab or {}
         # 待核对的申请逐笔处理匿名冲突，不能因此拒收整份心跳。
         if inflight or any(t.get("status") == "submitting" or (
                 t.get("status") == "needs_reconcile" and not (t.get("attempt") or {}).get("op_id")
         ) for t in state.get("tasks", ())):
             return reject
-        for name, card in state.get("warm_cards", {}).items():
-            live = named.get(name)
-            endpoint = card.get("endpoint")
-            if not live:
-                # 全部问号均已核实端点，原端点也不在线时可排除托管卡丢名。
-                if not valid_endpoint(endpoint) or endpoint in endpoints:
-                    return reject
-                continue
-            if endpoint and endpoint != live.get("endpoint"):
-                return reject
-            if any(card.get(k) and live.get(k) and card[k] != live[k] for k in ("instance_id", "origin_op_id")):
-                return reject
+        if any(name not in named and not valid_endpoint(card.get("endpoint")) for name, card in cards.items()):
+            return reject
     return True, None
 
 

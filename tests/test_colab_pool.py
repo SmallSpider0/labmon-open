@@ -62,6 +62,80 @@ def _seed_accounts_and_projects(tc) -> None:
     PJ.put_config("proj-b", 'id = "proj-b"\ntitle = "项目 B"\n', owner="bob")
 
 
+class SessionIdentityTest(MediumTest):
+    def sources(self):
+        endpoint = "ep-full"
+        for name, adopted, via in ((CLP.model.managed_session_prefix("demo") + "test", False, "name"),
+                                   ("manual", True, "name"), (CLP.model.web_session_key(endpoint), True, "endpoint")):
+            yield name, dict(session_name=name, endpoint=endpoint, instance_id="vm", adopted=adopted, attach_by=via)
+
+    def test_identity_does_not_grant_ownership(self):
+        for name, card in self.sources():
+            with self.subTest(name=name):
+                cards = {name: card}
+                grab = dict(warm_cards=cards)
+                row = dict(name="?", endpoint=card["endpoint"])
+                self.assertEqual(CLP.model.session_key(row, cards), name)
+                self.assertEqual(CLP.model.unnamed_session_count([row], cards), 0)
+                self.assertFalse(CLP.model.is_pool_owned_session(name, grab, pool_id="colab:demo"))
+                status = dict(sessions=[row])
+                self.assertTrue(CLP.model.session_changes_blocked(status, grab, "colab:demo"))
+                if card["adopted"]:
+                    grab["adopted_sessions"] = {name: dict(card, endpoint="other")}
+                    self.assertFalse(CLP.model.is_pool_owned_session(name, grab, pool_id="colab:demo"))
+                    grab["adopted_sessions"][name] = dict(card)
+                else:
+                    card["origin_op_id"] = "create"
+                self.assertTrue(CLP.model.is_pool_owned_session(name, grab, pool_id="colab:demo"))
+                self.assertFalse(CLP.model.session_changes_blocked(status, grab, "colab:demo"))
+                card["pool_id"] = "colab:other"
+                self.assertFalse(CLP.model.is_pool_owned_session(name, grab, pool_id="colab:demo"))
+
+    def test_partial_sample_only_confirms_existing_endpoint(self):
+        fixtures.isolated(self)
+        for name, card in self.sources():
+            with self.subTest(name=name):
+                card.update(state="releasing", missing_count=1, accel="T4")
+                grab = CLP._norm_colab_grab({})
+                grab["warm_cards"][name] = card
+                if card["adopted"]:
+                    grab["adopted_sessions"][name] = dict(card)
+                else:
+                    card.update(origin_op_id="created")
+                known = dict(name="?", endpoint=card["endpoint"])
+                outside = dict(name="?", endpoint="external")
+                grab["tasks"] = [dict(status="submitting", attempt=dict(op_id="pending"))]
+                self.assertFalse(CLP._sessions_snapshot_trustworthy(True, [known, outside], grab=grab)[0])
+                self.assertTrue(CLP.model.session_changes_blocked(dict(sessions=[known, outside]), grab, "colab:demo"))
+                live, changed, gone = CLP.sessions._sync_warm_cards_from_sessions(
+                    grab, [known, outside], 100, pid="colab:demo", sample_key="probe-" + name,
+                    observed_at=100, sample_seq=1, boot_id=name, defer_watermark=True)
+                self.assertTrue(changed)
+                self.assertEqual([s["name"] for s in live], [name])
+                self.assertFalse(gone or card.get("missing_count"))
+                self.assertEqual((card["state"], card["accel"], card["instance_id"]), ("releasing", "T4", "vm"))
+
+    def test_snapshot_identity_matrix(self):
+        for name, card in self.sources():
+            with self.subTest(name=name):
+                cards = {name: card}
+
+                def trusted(*items):
+                    return CLP._sessions_snapshot_trustworthy(True, items, grab=dict(warm_cards=cards))[0]
+                anon = dict(name="?", endpoint=card["endpoint"])
+                named = dict(anon, name=name)
+                self.assertTrue(trusted(named))
+                self.assertTrue(trusted(anon))
+                self.assertFalse(trusted(anon, dict(anon, name="duplicate")))
+                self.assertFalse(trusted(anon, dict(named, endpoint="replacement")))
+                self.assertFalse(trusted(dict(named, endpoint="replacement")))
+                self.assertFalse(trusted(dict(named, instance_id="other")))
+                self.assertFalse(trusted(dict(anon, instance_id="other")))
+                self.assertEqual(CLP.model.session_key(dict(anon, endpoint="ep"), cards), "?")
+                cards["duplicate"] = dict(card)
+                self.assertFalse(trusted(anon))
+
+
 class ColabPoolMigrationAndStandbyTest(MediumTest):
     def setUp(self) -> None:
         _seed_accounts_and_projects(self)

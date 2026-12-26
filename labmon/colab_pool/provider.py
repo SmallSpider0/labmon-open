@@ -13,7 +13,7 @@ from ..records import log_events
 from .guard import guard_view, provider_health, supply_blocked, rescue_notice, result_release_decision
 from .attempts import may_have_started, _occupied_identities, _enter_releasing_in_tx, confirm_instance_stopped
 from .model import (
-    manual_stop_conflict,
+    manual_stop_conflict, session_changes_blocked, session_conflict,
     _grab_already_delivered, _withdraw_unclaimed, _session_matches_targets, card_slots, slot_items, GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
     _merge_provider_baseline, _norm_colab_grab, _notify_colab_grab, _persisted_provider_watermark,
     _provider_row, _provider_sample_baseline, _same_sample_stream, _save_grab_in_tx,
@@ -73,6 +73,10 @@ def record_grab_op_delivered(
                 _withdraw_unclaimed(grab, task, round(now))
                 task.update(current, rev=task["rev"] + 1, updated_at=round(now))
                 _save_grab_in_tx(conn, pid, ps, grab, now)
+            return False
+        if session_changes_blocked(agent.provider_status(pid, t=now), grab, pid):
+            if defer:
+                raise DispatchFrozen
             return False
         if not _provider_admitted(conn, pid, now, ps, task.get("submitted_by"), defer):
             return False
@@ -489,7 +493,17 @@ def launch_followup(cmd, body, now):
     return updated
 
 
-def _launch_admitted(pid, oid, sname, iid, now, defer, *, claim=False):
+def _command_matches_card(card, payload):
+    """投递时重读热卡，拒绝被换掉的实例及丢失收编证明的指令。"""
+    if session_conflict(card, payload) or bool(card.get("adopted")) != bool(payload.get("adopted")):
+        return False
+    if card.get("attach_by", "name") != payload.get("attach_by", "name"):
+        return False
+    return not card.get("adopted") or all(
+        card.get(k) and card[k] == payload.get(k) for k in ("endpoint", "instance_id", "host_id"))
+
+
+def _launch_admitted(pid, oid, sname, payload, now, defer, *, claim=False):
     """冷启签发前与返回前复核预约，未执行的禁用实例走两阶段释放。"""
     with DB.colab_write_tx("复核 Colab 启动预约") as conn:
         pool = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
@@ -498,7 +512,8 @@ def _launch_admitted(pid, oid, sname, iid, now, defer, *, claim=False):
         ps, grab = _pool_grab(pool)
         card = grab["warm_cards"].get(sname)
         if (not card or grab["lease_frozen"] or card.get("state") != "launching"
-                or card.get("launch_op_id") != oid or card.get("instance_id") != iid):
+                or card.get("launch_op_id") != oid or card.get("instance_id") != payload.get("instance_id")
+                or not _command_matches_card(card, payload) or not is_pool_owned_session(sname, grab, pool_id=pid)):
             return False
         targets = queued_targets(conn, pid, card["job_id"], _pool_effective_targets(pool, grab))
         if not _session_matches_targets(card, targets):
@@ -571,8 +586,11 @@ def materialize_provider_command(
         return None
     ps = _json_loads_dict(row[0])
     grab = _norm_colab_grab(ps.get("grab"))
+    sname = str(payload.get("session_name") or "").strip()
+    card = grab["warm_cards"].get(sname)
+    if payload.get("pool_id", pid) != pid or (card and not _command_matches_card(card, payload)):
+        return None
     if op == "stop":
-        sname = str(payload.get("session_name") or "").strip()
         if payload.get("manual_stop") is True:
             if grab.get("manual_stops", {}).get(oid) != payload or manual_stop_conflict(grab, sname, payload["endpoint"]):
                 return None
@@ -580,10 +598,14 @@ def materialize_provider_command(
         if not sname:
             return out
         # 仅当目标热卡仍处于 releasing 且当前 stop_op_id 精确匹配时才放行投递；若热卡已删或已换新 stop_op_id 则作废过时指令
-        card = (grab.get("warm_cards") or {}).get(sname)
         if not isinstance(card, Mapping) or card.get("state") != "releasing":
             return None
         if not is_pool_owned_session(sname, grab, pool_id=pid) or result_release_decision(card, now=now) in ("hold", "rescue"):
+            return None
+        from .. import agent
+        if session_changes_blocked(agent.provider_status(pid, t=now), grab, pid):
+            if defer_frozen:
+                raise DispatchFrozen
             return None
         if card.get("orphan"):
             with DB.colab_read_conn() as conn:
@@ -598,10 +620,8 @@ def materialize_provider_command(
     if grab.get("lease_frozen"):
         return None
     # op == "launch_worker"：仅在对应热卡仍处于 launching 且 op_id 精确匹配时才在内存签发临时 agent_token 并绑定 expected_launch_op_id（铁律 2 / P0-Q04）
-    sname = str(payload.get("session_name") or "").strip()
     hid = str(payload.get("host_id") or "").strip()
     iid = str(payload.get("instance_id") or "").strip()
-    card = (grab.get("warm_cards") or {}).get(sname)
     if not (isinstance(card, Mapping) and card.get("state") == "launching" and str(card.get("launch_op_id") or "") == oid):
         return None
     if not is_pool_owned_session(sname, grab, pool_id=pid) or (iid and str(card.get("instance_id") or "") != iid):
@@ -614,7 +634,7 @@ def materialize_provider_command(
         return out
     if deadline:
         payload["launch_budget_s"] = deadline - now
-    if not _launch_admitted(pid, oid, sname, iid, now, defer_frozen):
+    if not _launch_admitted(pid, oid, sname, payload, now, defer_frozen):
         return None
     if card.get("sync_mode") == "auto" and not _can_start_prepared(pid, card):
         return None
@@ -649,7 +669,7 @@ def materialize_provider_command(
         _rollback_launch_reservation(pid, sname, hid, iid, now, reason=str(exc), launch_op_id=oid)
         return None
 
-    if not _launch_admitted(pid, oid, sname, iid, now, defer_frozen, claim=True):
+    if not _launch_admitted(pid, oid, sname, payload, now, defer_frozen, claim=True):
         return None
     data_root = str(reg_resp.get("data_root") or pl_data_root)
     jobs_name = str(payload.get("jobs_name") or "jobs.txt").strip().lstrip("/")
@@ -684,9 +704,6 @@ def _sample_fresh_for_destructive(
     """铁律 1 唯一破坏性采样守门函数（零旁路，合并落盘与进程内水位线）：
     任何会累计 missing_count、删除 releasing 热卡或解除 needs_reconcile 复位 waiting 的观测，
     必须同时满足：可信无歧义 + 携带稳定 sample_id 与 observed_at + 未曾消费 + 不早于全池单调水位线 last_observed_at / last_sample_seq（P0-Q01/P0-Q02/P0-Q03/P0-V03/P2-V01）。"""
-    trustworthy, why = _sessions_snapshot_trustworthy(sessions_ok, sessions, ambiguous=sessions_ambiguous, grab=grab)
-    if not trustworthy:
-        return False, why or "sessions_untrustworthy"
     if not has_sample_identity or not str(sample_key or "").strip() or observed_at is None:
         return False, "missing_sample_identity"
     skey = str(sample_key).strip()
@@ -719,6 +736,9 @@ def _sample_fresh_for_destructive(
                 and int(sample_seq) <= last_sseq
             ):
                 return False, "stale_sample_seq"
+    trustworthy, why = _sessions_snapshot_trustworthy(sessions_ok, sessions, ambiguous=sessions_ambiguous, grab=grab)
+    if not trustworthy:
+        return False, why or "sessions_untrustworthy"
     return True, "ok"
 
 

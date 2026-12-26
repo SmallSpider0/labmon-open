@@ -10,7 +10,7 @@ import time
 
 from . import colab_cli as CC, colab_drive as CD, colab_drive_sync as DS, colab_relay as CR
 from .colab_vm_guard import IDENTITY
-from .colab_pool.model import session_key
+from .colab_pool.model import session_index
 
 
 UPDATE_DEFER_S = 120.0
@@ -192,8 +192,8 @@ class AutoSync:
         """只信任最新获准的会话、端点和租约，不从磁盘上的旧计划自行派发。"""
         host = self.host
         local = host.state.managed_sessions()
-        cards = {**{job["session_name"]: job for job in jobs}, **local}
-        endpoints = {session_key(s, cards): s.get("endpoint") for s in sessions}
+        cards = {**{job["session_name"]: job for job in jobs if job.get("pool_id") == host.pool_id}, **host._session_cards()}
+        indexed = session_index(sessions, cards) or {}
         allowed = {}
         for job in jobs:
             name = job["session_name"]
@@ -201,12 +201,14 @@ class AutoSync:
             endpoint = here.get("endpoint") or job.get("endpoint")
             if job.get("mode") != "auto" or job.get("drive_stage") in ("expired", "confirmed"):
                 continue
-            if (not host._is_owned_locally(name, job) or not endpoint or endpoint != endpoints.get(name)
+            if (not host._is_owned_locally(name, job) or not endpoint or endpoint != indexed.get(name, {}).get("endpoint")
                     or not job.get("vm_launch_op_id") or job.get("pool_id") != host.pool_id):
                 continue
             cold = job["drive_stage"] == "preparing" and "previous_gen" not in job
             if not cold and (here.get("launch_op_id") != job["vm_launch_op_id"] or here.get("instance_id") != job["instance_id"]):
                 continue
+            if indexed[name].get("name") == "?":
+                host._remember_endpoint(name, endpoint, cards)
             allowed[_sync_key(job)] = dict(job, deadline=time.monotonic()+job.get("remaining_s", 1800))
         with self.lock:
             self.retry = {name: value for name, value in self.retry.items()

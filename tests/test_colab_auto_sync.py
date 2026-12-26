@@ -1231,7 +1231,7 @@ class ManagedSession(MediumTest):
         self.actions = []
         self.name = "card-1"
         self.job = dict(instance_id="vm", attempt_id="att-1", lease_id="lease", lease_gen=1, session_name=self.name,
-                        pool_id="colab:alpha", mode="auto", adopted=True, endpoint="端点", vm_launch_op_id="launch",
+                        pool_id="colab:alpha", mode="auto", adopted=True, endpoint="ep-demo", vm_launch_op_id="launch",
                         job_name="train", jobs_name="jobs.txt", job_id=17, assigned_at=1, submitted_by="member",
                         project="proj", relative_dir="projects/proj", drive_stage="preparing", pull=True)
         self.restart()
@@ -1242,7 +1242,7 @@ class ManagedSession(MediumTest):
         with zipfile.ZipFile(data, "w") as archive:
             archive.writestr("src/start.py", "print(1)")
         self.drive.add_file(self.folder, "src.zip", data.getvalue())
-        self.host.state.note_managed_session(self.name, dict(adopted=True, endpoint="端点"))
+        self.host.state.note_managed_session(self.name, dict(adopted=True, endpoint="ep-demo"))
 
     def restart(self):
         from labmon.colab_host import ColabHostDaemon
@@ -1274,7 +1274,7 @@ class ManagedSession(MediumTest):
 
     def step(self):
         self.host.reconciled = False
-        self.engine.reconcile([self.job], [dict(name=self.name, endpoint="端点")])
+        self.engine.reconcile([self.job], [dict(name=self.name, endpoint="ep-demo")])
         self.host.reconciled = True
         self.engine.step(self.engine.current[self.name])
 
@@ -1487,7 +1487,7 @@ class ManagedSession(MediumTest):
         self.tick_delivery()
 
     def tick_delivery(self):
-        self.engine.reconcile([self.job], [dict(name=self.name, endpoint="端点")])
+        self.engine.reconcile([self.job], [dict(name=self.name, endpoint="ep-demo")])
         key, = self.engine.current
         if key in self.engine.active:
             self.engine._work(key, self.engine.current[key])
@@ -1586,7 +1586,7 @@ class ManagedSession(MediumTest):
         self.probe.assert_called_once()
         self.assertEqual(self.probe.call_args.kwargs["drive_action"], "accept")
         self.job.update(binding_generation=2)
-        self.engine.reconcile([self.job], [dict(name=self.name, endpoint="端点")])
+        self.engine.reconcile([self.job], [dict(name=self.name, endpoint="ep-demo")])
         self.assertFalse(self.engine.receipts())
 
     def test_old_upload_rechecks_manifest(self):
@@ -2355,6 +2355,29 @@ class ManagedSession(MediumTest):
         ag.stop()
         with ag._lease_cv:
             ag._lease_cv.notify_all()
+
+    def test_three_sources_resume_only_the_bound_transfer(self):
+        self.host.reconciled = False
+        for i, name in enumerate((model.managed_session_prefix("alpha") + "demo", "manual", model.web_session_key("ep-2"))):
+            with self.subTest(name=name):
+                ep = f"ep-{i}"
+                job = dict(self.job, session_name=name, adopted=i != 0, attach_by="endpoint" if i == 2 else "name",
+                           endpoint=ep, drive_stage="running", origin_op_id=None if i else "create")
+                self.host.state.note_managed_session(name, dict(job, launch_op_id="launch"))
+                self.restart()
+                live = [dict(name="?", endpoint=ep), dict(name="?", endpoint="external")]
+                self.engine.reconcile([job], live)
+                self.assertEqual(set(self.engine.current), {name})
+                if i != 2:
+                    self.assertEqual(self.host._recovered_endpoints[name], ep)
+                for bad in (dict(job, endpoint="external"), dict(job, pool_id="colab:other"),
+                            dict(job, instance_id="other"), dict(job, vm_launch_op_id="old")):
+                    self.engine.reconcile([bad], live)
+                    self.assertFalse(self.engine.current)
+                for conflict in ([dict(name=name, endpoint="changed")], live + [dict(name="copy", endpoint=ep)],
+                                 [dict(live[0], instance_id="other")]):
+                    self.engine.reconcile([job], conflict)
+                    self.assertFalse(self.engine.current)
 
     def test_auto_sync_recovers_managed_endpoint(self):
         from labmon import colab_cli as cli
