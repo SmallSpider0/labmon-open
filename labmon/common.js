@@ -11,7 +11,7 @@
 var I18N = (typeof window !== "undefined" && /** @type {any} */ (window).__LABMON_I18N__) || {};
 if (typeof window !== "undefined") /** @type {any} */ (window).__LABMON_I18N__ = I18N;
 /**
- * 合并前端双语词典到唯一全局 I18N 表（由独立词典脚本 i18n-<scope>.<hash>.js 或离线内联脚本调用）。
+ * 合并前端双语词典到唯一全局 I18N 表（由独立词典脚本 i18n-<scope>-<lang>.<hash>.js 或离线内联脚本调用）。
  * @param {Record<string, Record<string, Record<string, string>>> | null | undefined} dict
  */
 function registerI18n(dict) {
@@ -1048,12 +1048,12 @@ const roleDisplayName = (role, fallback = "") => langResolved() !== "en" ? (fall
 const entryDisplayName = (entry, fallback = "") => langResolved() !== "en" ? (fallback || (entry === "lan" ? t("common.entry_lan") : entry === "public" ? t("common.entry_public") : entry || "")) : (entry === "lan" ? t("common.entry_lan") : entry === "public" ? t("common.entry_public") : (fallback === t("common.entry_lan", undefined, {lang: "zh-CN"}) ? t("common.entry_lan") : fallback === t("common.entry_public", undefined, {lang: "zh-CN"}) ? t("common.entry_public") : (fallback || entry || "")));
 const scopeDisplayName = (scope, fallback = "") => {
   const k = `common.scope_${scope}`;
-  const has = typeof scope === "string" && !!I18N?.["zh-CN"]?.common?.[`scope_${scope}`];
+  const has = typeof scope === "string" && hasI18nKey(k);
   return langResolved() !== "en" ? (fallback || (has ? t(k) : scope || "")) : (has ? t(k) : (fallback || scope || ""));
 };
 const scopeDisplayHelp = (scope, fallback = "") => {
   const k = `common.scope_${scope}_help`;
-  const has = typeof scope === "string" && !!I18N?.["zh-CN"]?.common?.[`scope_${scope}_help`];
+  const has = typeof scope === "string" && hasI18nKey(k);
   return langResolved() !== "en" ? (fallback || (has ? t(k) : "")) : (has ? t(k) : (fallback || ""));
 };
 const actorDisplayName = by => {
@@ -6625,9 +6625,36 @@ function t(key, params, opts) {
   return key;
 }
 
+// 只在 HTTP 壳缺词典时等待下载。连续切换只应用最后一次选择。
+/** @type {{code: string, apply: () => void} | null} */
+let langPending = null;
+/** @param {string} code @param {() => void} apply */
+function langLoad(code, apply) {
+  const url = /** @type {any} */ (window).__LABMON_I18N_ASSETS__?.[code];
+  if (!url || I18N[code]) { langPending = null; return false; }
+  if (langPending?.code === code) { langPending.apply = apply; return true; }
+  const pending = langPending = {code, apply};
+  const script = document.createElement("script");
+  script.src = url;
+  script.onload = script.onerror = () => {
+    if (pending !== langPending) return;
+    langPending = null;
+    if (I18N[code]) pending.apply();
+    else if (LANG_INITED && langResolved() !== code) location.reload();
+  };
+  document.head.appendChild(script);
+  return true;
+}
+
 /** @returns {"zh-CN" | "en"} */
 function langSyncDom() {
   const code = langResolved();
+  // 首次自动识别与请求头不同，或项目页收到父页同步。
+  if (langLoad(code, () => {
+    langSyncDom();
+    langSyncBtns();
+    LANG_ON_CHANGE?.(langPref(), code);
+  })) return code;
   const root = document.documentElement;
   if (root) {
     root.lang = code;
@@ -6834,8 +6861,9 @@ function langSyncDetected(force = false) {
  */
 function setLangPref(pref) {
   const next = langNormPref(pref);
-  LANG_STO.set(LANG_STORAGE_KEY, next);
   const eff = langResolved(next);
+  if (langLoad(eff, () => setLangPref(next))) return eff;
+  LANG_STO.set(LANG_STORAGE_KEY, next);
   if (typeof ME !== "undefined" && ME && typeof ME === "object") {
     ME.lang = next;
     ME.resolved_lang = eff;
@@ -6867,6 +6895,7 @@ function setLangPref(pref) {
 /** @type {Array<() => void>} */
 const LANG_OFF = [];
 function langDispose() {
+  langPending = null;
   LANG_ON_CHANGE = null;
   while (LANG_OFF.length) {
     const off = LANG_OFF.pop();
@@ -6887,9 +6916,10 @@ function langInit() {
     tgt.addEventListener(type, fn);
     LANG_OFF.push(() => tgt.removeEventListener?.(type, fn));
   };
-  listen(window, "languagechange", () => {
+  listen(window, "languagechange", function changed() {
     if (langPref() !== "auto") return;
     const eff = langResolved("auto");
+    if (langLoad(eff, changed)) return;
     const defer = /** @type {any} */ (window).projectFrameDefer;
     if (typeof defer === "function" && defer("lang", {pref: "auto", eff})) return;
     if (typeof ME !== "undefined" && ME && typeof ME === "object") ME.resolved_lang = eff;
@@ -6899,10 +6929,11 @@ function langInit() {
     if (typeof themeSyncUi === "function") themeSyncUi();
     LANG_ON_CHANGE?.("auto", eff);
   });
-  listen(window, "storage", e => {
+  listen(window, "storage", function syncedLang(e) {
     if (!e || (e.key !== null && e.key !== LANG_STORAGE_KEY)) return;
     const synced = langNormPref(LANG_STO.get(LANG_STORAGE_KEY, "auto"));
     const eff = langResolved(synced);
+    if (langLoad(eff, () => syncedLang(e))) return;
     const defer = /** @type {any} */ (window).projectFrameDefer;
     if (typeof defer === "function" && defer("lang", {pref: synced, eff})) return;
     if (typeof ME !== "undefined" && ME && typeof ME === "object") {
@@ -6920,6 +6951,11 @@ function langInit() {
   });
   listen(document, "click", e => {
     const target = /** @type {Element | null} */ (e.target);
+    const guide = /** @type {HTMLElement | null} */ (target?.closest?.('[data-acc="guide-lang"]'));
+    if (guide && langLoad(guide.dataset.lang || "", () => guide.click())) {
+      e.stopImmediatePropagation();
+      return;
+    }
     const btn = /** @type {HTMLElement | null} */ (target?.closest?.("[data-lang-btn]"));
     if (btn) {
       e.preventDefault();

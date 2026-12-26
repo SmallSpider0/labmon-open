@@ -206,8 +206,8 @@ def notice(key: str, *, severity: str | None = None, title: str = "", title_para
     return msg
 
 
-def frontend_bundle(root: Path | None = None, *, scope: str | None = None) -> dict[str, dict[str, dict[str, str]]]:
-    """按页面域导出前端词典（默认返回全量 8 域）。cached_json 按文件签名失效，返回副本。"""
+def frontend_bundle(root: Path | None = None, *, scope: str | None = None, language: str | None = None) -> dict[str, dict[str, dict[str, str]]]:
+    """按页面域和语言导出前端词典（默认双语全量 8 域）。cached_json 按文件签名失效，返回副本。"""
     root = root or LOCALES
     if scope is None:
         namespaces = FRONTEND_NAMESPACES
@@ -217,6 +217,8 @@ def frontend_bundle(root: Path | None = None, *, scope: str | None = None) -> di
             raise ValueError(f"未知前端词典域：{scope}")
     out: dict[str, dict[str, dict[str, str]]] = {}
     for lang in SUPPORTED_LANGS:
+        if language is not None and lang != language:
+            continue
         domains: dict[str, dict[str, str]] = {}
         for ns in namespaces:
             words = cached_json(root / lang / (ns + ".json")) or {}

@@ -177,7 +177,7 @@
 | 165 | 组内 GPU 负载归类与按路径归人 | `fleet.classify`、`fleet.mark_keepalive`、`disk.whose` | [→](concepts/fleet.md#c165) |
 | 166 | 进程脚本解析 | `worker.pure.script_arg`、`ka.sh` `ka_procs` | [→](concepts/fleet.md#c166) |
 | 167 | 固定配色分配 | `config.PALETTE`、`config.PRIMARY_PALETTE_SIZE` | [→](concepts/ui.md#c167) |
-| 168 | 页面渲染、数据注入 | `collect.render_page`、`collect.static_assets` | [→](concepts/ui.md#c168) |
+| 168 | 页面渲染、数据注入与模块静态资源 | `collect.render_page`、`collect.static_assets` | [→](concepts/ui.md#c168) |
 | 169 | 页面租期文字与剩余时间格式化 | `leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText` | [→](concepts/ui.md#c169) |
 | 170 | 悬停提示与双页 KPI 明细抽屉 | `TIP` / `placeTip` / `viewBand` / `showTip` / `pinTip` / `flashTip` / `hideTip` / `tipCheck` / `tipBind` | [→](concepts/ui.md#c170) |
 | 171 | 工作台导航 | `isAdminView` / `navModel` / `addHostItem` / `canAddHost` / `tabbarDefaults` / `tabbarCatalog` / `tabbarSlots` / `tabbarEditAct` / `projPop` | [→](concepts/ui.md#c171) |
@@ -254,7 +254,7 @@
 | 242 | 按存储域绑定成员目录与账号代次 | `storage.resolve_member_dirs` | [→](concepts/access.md#c242) |
 | 243 | 多域磁盘与目录树 | `disk.storage_tree`、`users.storage_views`、`api.disk_query_result` | [→](concepts/access.md#c243) |
 | 244 | 公共资源查询与待清理 | `worker.pure.public_refs`、`disk.keep_public_refs` / `mark_cleanup` | [→](concepts/access.md#c244) |
-| 245 | 语言偏好、双语词典 | `labmon/i18n.py`、`common.js:t` | [→](concepts/access.md#c245) |
+| 245 | 语言偏好与词典分包 | `labmon/i18n.py`、`common.js:t` | [→](concepts/access.md#c245) |
 | 246 | 主机探针磁盘缓存清理与采集代际/新鲜度护栏 | `state.clear_host_probe_cache`、`collect._load_last_probe` | [→](concepts/fleet.md#c246) |
 | 247 | 工作台有界项目页 iframe LRU 缓存 | `app.js`（`MAX_PROJ_FRAMES`、`FRAME_SNAP`、`sendFrame`） | [→](concepts/ui.md#c247) |
 | 248 | 项目空闲核对与同机公共采样 | `collect._host_sample` / `_idle_inputs`、`agent.probe_for_project` | [→](concepts/core.md#c248) |

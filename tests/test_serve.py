@@ -5083,9 +5083,9 @@ class CacheGzipEtagTest(MediumTest):
     def _check_page_assets_and_etags(self, pid, sid, tok, base, assets, common_js):
         import gzip
 
-        ov_js = next(k for k in assets if k.startswith("overview.") and k.endswith(".js"))
+        ov_js = next(k for k in assets if k.startswith("ov-core.") and k.endswith(".js"))
         ov_css = next(k for k in assets if k.startswith("overview.") and k.endswith(".css"))
-        pg_js = next(k for k in assets if k.startswith("page.") and k.endswith(".js"))
+        pg_js = next(k for k in assets if k.startswith("pg-core.") and k.endswith(".js"))
         pg_css = next(k for k in assets if k.startswith("page.") and k.endswith(".css"))
 
         # 2. 工作台 / 与项目页 /p/<id>/ 使用相对路径引用外链资源（兼容反代前缀），并支持 private, no-cache + ETag/304
