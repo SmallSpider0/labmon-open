@@ -228,7 +228,7 @@ async function fopAct(act, body) {
     else if (act === "rmstopped-pick") popToggle("rmstopped", `${body?.place || "drw"}:${body?.ids?.[0] || ""}`, {busy: false, err: null});
     else if (act === "rmstopped-go") await fopRemoveStopped(body?.ids?.[0] || "");
     else if (act === "skiprecover") {
-      OPS = await fleetPost("skip_recover", {id: body.ids[0], skip: body.kind === "1"});
+      await fopSkipRecover(body.ids[0], body.kind === "1");
     }
     else if (act === "renewone") popToggle("renew", body.ids[0]);
     else if (act === "renew1") { await dismissDone(); await startOp("renew", {ids: [POP.id], ack: POP.ack ? [POP.id] : []}, true); }
@@ -1844,12 +1844,68 @@ let RECOVER = {
 };
 let RECOVER_CLOCK = null;
 let RECOVER_FOLLOW = null;
+const RECOVER_UNFREEZING = new Set();
+const isRecoverLeasePaused = prog => !!(prog && prog.phase === "paused" && prog.reason === "lease_changed");
+const recoverCanUnfreeze = () => !!(LIVE && ME?.admin && canOps() && !LANOFF() && D.server?.role !== "standby");
 
-function recoverPhaseMeta(phase) {
-  const k = String(phase || "");
+function recoverPhaseMeta(progOrPhase) {
+  const isObj = progOrPhase && typeof progOrPhase === "object";
+  if (isObj && isRecoverLeasePaused(progOrPhase)) {
+    return {
+      phase: "paused",
+      reason: "lease_changed",
+      label: t("admin.rec_ph_lease_paused"),
+      desc: t("admin.rec_desc_lease_paused"),
+      cls: "b-warn",
+      tone: "warn",
+    };
+  }
+  const k = String(isObj ? progOrPhase.phase || "" : progOrPhase || "");
   const spec = ownProp(RECOVER_PHASE_META, k);
   if (spec) return {phase: k, label: t(spec.labelKey), desc: t(spec.descKey), cls: spec.cls, tone: spec.tone};
   return {phase: k, label: k || "—", desc: "", cls: "b-mute", tone: "mute"};
+}
+
+function recoverSyncOpsProgress(ar) {
+  if (!RECOVER.data || !ar || typeof ar.progress !== "object" || !ar.progress) return;
+  RECOVER.seq++;
+  const st = finiteNum(ar.server_time) ?? RECOVER.data.server_time;
+  const nextData = {
+    ...RECOVER.data,
+    enabled: ar.enabled ?? RECOVER.data.enabled,
+    server_time: st,
+    progress: ar.progress,
+  };
+  RECOVER.data = nextData;
+  RECOVER.at = 0;
+  RECOVER.retryAfter = 0;
+  const nowMs = Date.now();
+  RECOVER_ANCHORS.set(nextData, {serverTime: st, atMs: nowMs, offset: st != null ? st - nowMs / 1000 : 0});
+}
+
+async function fopSkipRecover(sid, skip) {
+  if (!sid) return;
+  if (!skip && RECOVER_UNFREEZING.has(sid)) return;
+  const wasLeasePaused = !skip && isRecoverLeasePaused(recoverProgressOf(sid));
+  if (!skip) {
+    RECOVER_UNFREEZING.add(sid);
+    if (RECOVER.sid === sid) { RECOVER.err = null; RECOVER.msg = null; }
+    render(false);
+  }
+  try {
+    const nextOps = await fleetPost("skip_recover", {id: sid, skip: !!skip});
+    OPS = nextOps;
+    recoverSyncOpsProgress(nextOps?.auto_recover);
+    if (!skip && wasLeasePaused && RECOVER.sid === sid) {
+      RECOVER.err = null;
+      RECOVER.msg = t("admin.rec_unfrozen_msg");
+    }
+  } catch (e) {
+    if (RECOVER.sid === sid) RECOVER.err = e.message || String(e);
+    throw e;
+  } finally {
+    if (!skip) RECOVER_UNFREEZING.delete(sid);
+  }
 }
 
 function recoverView() {
@@ -1973,7 +2029,7 @@ function recoverTierText(prog) {
 
 function recoverProgressText(prog) {
   if (!prog) return "";
-  const meta = recoverPhaseMeta(prog.phase);
+  const meta = recoverPhaseMeta(prog);
   const parts = [meta.label];
   const tierTxt = recoverTierText(prog);
   if (tierTxt) parts.push(tierTxt);
@@ -1982,7 +2038,9 @@ function recoverProgressText(prog) {
   const nextTxt = recoverNextCheckText(prog);
   if (nextTxt) parts.push(nextTxt);
   if (prog.followup_task_id) parts.push(t("admin.rec_view_followup", {id: prog.followup_task_id}));
-  if (prog.phase === "uncertain" && meta.desc) return `${meta.label} · ${meta.desc}`;
+  if ((prog.phase === "uncertain" || isRecoverLeasePaused(prog)) && meta.desc) {
+    return [meta.label, meta.desc, ...parts.slice(1)].join(" · ");
+  }
   if (parts.length === 1 && meta.desc) parts.push(meta.desc);
   return parts.join(" · ");
 }
@@ -2003,7 +2061,8 @@ function recoverProgressBar(x, {compact = false, inPolicy = false} = {}) {
   const entry = recoverProgressEntry(sid);
   const prog = entry?.prog;
   if (!prog) return "";
-  const meta = recoverPhaseMeta(prog.phase);
+  const leasePaused = isRecoverLeasePaused(prog);
+  const meta = recoverPhaseMeta(prog);
   const rem = recoverRemainSec(prog, entry);
   const nextTxt = recoverNextCheckText(prog, entry);
   const tierTxt = recoverTierText(prog);
@@ -2023,14 +2082,20 @@ function recoverProgressBar(x, {compact = false, inPolicy = false} = {}) {
     setTimeout(recoverClockSync, 0);
   }
   const descHtml = !compact && meta.desc ? `<div class="sm rec-desc">${esc(meta.desc)}</div>` : "";
-  const linksHtml = links.length ? `<span class="rec-bar-links">${links.join("")}</span>` : "";
+  const unfreezeBusy = RECOVER_UNFREEZING.has(sid);
+  const actHtml = !compact && leasePaused && recoverCanUnfreeze()
+    ? `<button type="button" class="btn mini-btn rec-unfreeze-btn" data-fop="skiprecover" data-id="${esc(sid)}" data-kind="0"${unfreezeBusy ? " disabled" : ""} ${tip(t("admin.rec_unfreeze_tip"))}>${esc(unfreezeBusy ? t("admin.rec_unfreeze_busy") : t("admin.rec_unfreeze_btn"))}</button>`
+    : "";
+  const tailHtml = links.length || actHtml ? `<span class="rec-bar-links">${links.join("")}${actHtml}</span>` : "";
+  const reasonAttr = leasePaused ? ' data-rec-reason="lease_changed"' : "";
   if (compact) {
-    return `<div class="rec-bar compact tone-${esc(meta.tone)}" data-rec-bar="${esc(sid)}" data-rec-phase="${esc(meta.phase)}" ${tip(recoverProgressText(prog))}>`
+    const linksHtml = links.length ? `<span class="rec-bar-links">${links.join("")}</span>` : "";
+    return `<div class="rec-bar compact tone-${esc(meta.tone)}" data-rec-bar="${esc(sid)}" data-rec-phase="${esc(meta.phase)}"${reasonAttr} ${tip(recoverProgressText(prog))}>`
       + `<div class="rec-bar-top"><span class="badge ${meta.cls}">${esc(meta.label)}</span>${chunks.join("")}${linksHtml}</div>`
-      + `${prog.phase === "uncertain" ? `<div class="sm rec-desc">${esc(meta.desc)}</div>` : ""}</div>`;
+      + `${prog.phase === "uncertain" || leasePaused ? `<div class="sm rec-desc">${esc(meta.desc)}</div>` : ""}</div>`;
   }
-  return `<div class="rec-bar tone-${esc(meta.tone)}" data-rec-bar="${esc(sid)}" data-rec-phase="${esc(meta.phase)}">`
-    + `<div class="rec-bar-top"><span class="badge ${meta.cls}">${esc(meta.label)}</span>${chunks.join("")}${linksHtml}</div>`
+  return `<div class="rec-bar tone-${esc(meta.tone)}" data-rec-bar="${esc(sid)}" data-rec-phase="${esc(meta.phase)}"${reasonAttr}>`
+    + `<div class="rec-bar-top"><span class="badge ${meta.cls}">${esc(meta.label)}</span>${chunks.join("")}${tailHtml}</div>`
     + `${descHtml}</div>`;
 }
 

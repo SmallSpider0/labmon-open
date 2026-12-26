@@ -5356,9 +5356,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.board.overview.wake.set()
                 return self._json(200, {"ok": True})
             if act == "skip_recover":                      # 单台切换「不自动拉起」豁免（#321/#1096）
-                res = FO.set_skip_recover(str(body.get("id") or ""), bool(body.get("skip")),
-                                          cfg=cfg, account=who.name)
-                if not bool(body.get("skip")):
+                if not isinstance(body.get("skip"), bool):
+                    return self._json(400, {"error": "skip 须为布尔值"})
+                res = FO.set_skip_recover(str(body.get("id") or ""), body["skip"], cfg=cfg, account=who.name)
+                if not body["skip"]:
                     self.board.overview.wake.set()
                 return self._json(200, res)
             if act == "remove":                            # 一键移除已确认平台停机的组内服务器登记（#1102）

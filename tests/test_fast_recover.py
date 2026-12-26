@@ -413,6 +413,97 @@ class RecoveryTest(_RecoveryFixture, SmallTest):
 
 
 class RecoveryGuardTest(_RecoveryFixture, SmallTest):
+    def test_takeover_ignores_returned_and_pending_drop(self):
+        self.hosts_file.write_text(CONFIG + """
+[[hosts]]
+id = "retired"
+ssh = "root@192.0.2.20"
+platform_job = "old"
+platform_pool = "pool-main"
+returned = "2020-01-01 00:00"
+""")
+        F.edit_state("boot.json", lambda b: FO._mark_dropped(
+            b, self.slots[1], {"t": NOW}, None, pending=True))
+        for owner in (None, "previous", lease.ident()):
+            paused = {"phase": "paused", "reason": "lease_changed", "t": NOW - 10}
+            save_json(F.state_file("auto_recover.json"), {
+                "lease_owner": owner, "paused": {"retired": paused, "slot-a": paused},
+                "policies": {"slot-a": {"enabled": True}, "retired": {"enabled": True}},
+                "retry": {"slot-b": {"kind": "pool_full"}}, "platform_fault": {"gone": {"t": NOW}}})
+            cfg = F.conf()
+            self.assertEqual(set(FO.recover_view(cfg)["progress"]), {"slot-a"})
+            FO._check_recover_owner(NOW)
+            self.assertEqual(set(FO.auto_recover_state()["paused"]), {"slot-a"})
+            self.assertEqual(FO.recover_view()["progress"]["slot-a"]["reason"], "lease_changed")
+
+    def test_unskip_confirms_only_one_slot_and_keeps_submit_guard(self):
+        FO.set_recover_policy(self.cfg, SETTINGS, "admin")
+        FO._mark_recover_submitting("slot-b", NOW - 300, NOW)
+        for slot in self.slots:
+            FO.set_skip_recover(slot["id"], True, cfg=self.cfg)
+        before = FO.auto_recover_state()
+        with patch.object(lease, "ident", return_value="successor"):
+            FO.set_skip_recover("slot-a", False, cfg=self.cfg)
+            self.assertTrue(FO._mark_recover_try("slot-a", NOW - 300, NOW))
+            row = FO.recover_view(self.cfg)["progress"]["slot-b"]
+            self.assertEqual((row["phase"], row["reason"]), ("paused", "lease_changed"))
+            FO.set_skip_recover("slot-b", False, cfg=self.cfg)
+            state = FO.auto_recover_state()
+            self.assertFalse(state["paused"])
+            self.assertFalse(state["skip"])
+            self.assertEqual(state["policies"], before["policies"])
+            self.assertEqual(state["tried"]["slot-b"], before["tried"]["slot-b"])
+            self.assertFalse(FO._mark_recover_try("slot-b", NOW + 100, NOW + 500))
+
+    def test_unfreeze_requires_explicit_boolean_and_preserves_policy(self):
+        token = make_token()
+        path = "/fleet/op/skip_recover"
+        policy = FO.set_recover_policy(self.cfg, SETTINGS, "admin")["policies"]
+        F.edit_state("auto_recover.json", lambda d: d.pop("lease_owner"))
+        FO._check_recover_owner(NOW)
+        for body in ({"id": "slot-a"}, {"id": "slot-a", "skip": 0}):
+            self.assertEqual(memory_request(path, token, body=body)[0], 400)
+        data = json.loads(memory_request("/fleet/recover.json", token)[2])
+        self.assertEqual(data["progress"]["slot-a"]["reason"], "lease_changed")
+        code, _, raw = memory_request(path, token, body={"id": "slot-a", "skip": False})
+        self.assertEqual(code, 200)
+        self.assertNotIn("slot-a", json.loads(raw)["auto_recover"]["progress"])
+        self.assertEqual(FO.recover_view(self.cfg)["policies"], policy)
+
+    def test_new_job_resets_reused_slot_only(self):
+        slot = self.slots[0]
+        plan = {"pool": ORIGIN, "job": slot["job"], "port": slot["port"], "nodes": [slot["ssh"]],
+                "c": FO.boot()[slot["id"]]["clone"]}
+        nj = {"id": "replacement", "port": slot["port"], "poolName": ORIGIN}
+        self.jobs[nj["id"]] = nj
+        hosts = FO._host_edits(lambda: NOW)
+        grab = {"id": "grab-new", "port": slot["port"] + 10, "poolName": ORIGIN}
+        self.jobs[grab["id"]] = grab
+        target = {**plan, "port": grab["port"], "job": "new-job", "c": _clone("new-job", grab["port"], ORIGIN)}
+        ep = FO._grab_resolve_new_endpoint(self.cli, self.cfg, target, grab, None, lambda: None)
+        F.edit_state("boot.json", lambda b: b.update({ep["sid"]: {"dropped": {"t": NOW}, "job_id": "grab-old"}}))
+        keys = ("paused", "skip", "platform_fault", "retry", "cooldown", "warned", "checked", "wake")
+        for sid, job in ((slot["id"], nj), (ep["sid"], grab)):
+            guard = {"submit_sent": True, "phase": "uncertain", "ok": False}
+            detached = {sid: {**guard, "tier": 2, "target_pool": BACKUP}}
+            save_json(F.state_file("auto_recover.json"), {
+                **{k: {sid: {"t": NOW}, "slot-b": {"t": NOW}} for k in keys},
+                "tried": {sid: guard}, "detached": detached})
+            if sid == slot["id"]:
+                FO._adopt(self.cli, self.cfg, "move", slot, [], plan, nj, slot["holder"], hosts, NOW, False)
+            else:
+                FO._grab_register_new(self.cfg, slot, target, grab, ep, hosts, False, NOW)
+            self.assertEqual(FO.boot()[sid]["job_id"], job["id"])
+            state = FO.auto_recover_state()
+            for key in keys:
+                self.assertEqual(set(state[key]), {"slot-b"}, key)
+            self.assertEqual(state["tried"][sid], guard)
+            self.assertEqual(state["detached"], detached)
+            FO._forget_id(sid)
+            state = FO.auto_recover_state()
+            self.assertNotIn(sid, state["tried"])
+            self.assertEqual(state["detached"], detached)
+
     def test_legacy_backup_freezes_once_before_new_fault(self):
         FO.set_recover_policy(self.cfg, SETTINGS, "admin")
         cold = FO.auto_recover_state()
