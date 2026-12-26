@@ -1262,5 +1262,9 @@
   "w_step_up": "调高",
   "w_step_min": "已达最小权重 0.1",
   "w_step_max": "已达最大权重 1000",
-  "w_edit_aria": "编辑 {user} 权重"
+  "w_edit_aria": "编辑 {user} 权重",
+  "obs_ro_badge": "他人私有池 · 仅排障只读",
+  "obs_ro_note": "当前以排障只读视角查看他人私人 Colab 池，已隐藏抢卡策略、收编、停实例、成员与权重管理、配置及 Drive 凭据入口。",
+  "obs_drw_ro": "他人私有池只读排障：不开放设置、抢卡控制、成员变更或供给端凭据。",
+  "obs_details_only": "池详情（只读）"
 }

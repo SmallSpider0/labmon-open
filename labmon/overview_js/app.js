@@ -637,6 +637,7 @@ function canOpenDrawer(r) {
   if (k === "logtail") return logTailVisible(logTailNorm(Object.fromEntries(new URLSearchParams(r.drw.id))));
   if (k === "kpi") return canOpenKpiDrawer(r.drw.id);
   if (k === "proj" || k === "arch" || k === "newproj" || k === "homecust" || k === "ext" || k === "host" || k === "help") return true;
+  if (k === "otherproj") return canUseFullScope();
   if (k === "announce") return canAnnounceManage();
   if (k === "shared") return !!ME?.admin && canOps();
   if (k === "pool") return LIVE && !!ME?.admin;
@@ -665,6 +666,7 @@ function drawer(r) {
     if (k.startsWith("colabgrab:") || CGRAB) colabGrabLeave();
     if (k.startsWith("logtail:") || WLT) logTailLeave();
     if (k === "arch:") archLeave();
+    if (k === "otherproj:") otherProjsLeave();
     if (k === "announce:" || ANN_DRW) announceLeave();
     pane.querySelector(".secret")?.remove();
     DKEY = null; DLAST = ""; DSTACK = [];
@@ -693,9 +695,10 @@ function drawer(r) {
   if (!keepDraft && ((DKEY?.startsWith("colabgrab:") && (d.k !== "colabgrab" || DKEY !== key)) || (CGRAB && d.k !== "colabgrab"))) colabGrabLeave();
   if (!keepDraft && ((DKEY?.startsWith("logtail:") && (d.k !== "logtail" || DKEY !== key)) || (WLT && d.k !== "logtail"))) logTailLeave();
   if (!keepDraft && DKEY === "arch:" && d.k !== "arch") archLeave();
+  if (!keepDraft && DKEY === "otherproj:" && d.k !== "otherproj") otherProjsLeave();
   if (!keepDraft && (DKEY === "announce:" || ANN_DRW) && d.k !== "announce") announceLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "merge" ? mergeDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "recover" ? recoverDrawer(d.id) : d.k === "grab" ? grabDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
-    : d.k === "arch" ? archDrawer() : d.k === "announce" ? announceDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colaboauth" ? colabDriveOauthDrawer() : d.k === "colabedit" ? colabEditDrawer(d.id, d.section) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "colabcu" ? colabCuDrawer(d.id) : d.k === "colabdrive" ? colabDriveDrawer(d.id) : d.k === "colabevents" ? colabEventsDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "shared" ? sharedDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "disk" ? diskDrawer(d) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
+    : d.k === "arch" ? archDrawer() : d.k === "otherproj" ? otherProjsDrawer() : d.k === "announce" ? announceDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colaboauth" ? colabDriveOauthDrawer() : d.k === "colabedit" ? colabEditDrawer(d.id, d.section) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "colabcu" ? colabCuDrawer(d.id) : d.k === "colabdrive" ? colabDriveDrawer(d.id) : d.k === "colabevents" ? colabEventsDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "shared" ? sharedDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "disk" ? diskDrawer(d) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   el.dataset.dk = d.k;
   const section = d.section || "";
   const previous = pane.dataset.section;
@@ -808,6 +811,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   const id = e.target.id, f = FIN[id], o = f && finOf(f);
   if (id === "lgq") { LGQ = e.target.value; clearTimeout(LGT); LGT = setTimeout(() => logSet({q: LGQ.trim()}), 300); }    // 边打边筛：停手 0.3 秒再取
   if (id === "arch-q" || "archq" in (e.target.dataset || {})) return archInput(e.target);
+  if (id === "otherp-q" || "otherpq" in (e.target.dataset || {})) return otherProjsInput(e.target);
   if (id === "dkclean-reason" && STG_CLEAN_DRAFT) { STG_CLEAN_DRAFT.reason = e.target.value; }
   if (e.target.dataset?.stgQ) { STG_PUB_Q = e.target.value; return render("keep"); }
   if (e.target.dataset?.fmq) return filterMenuSearch(e.target);
@@ -1094,7 +1098,7 @@ document.addEventListener("click", e => {
   if (tbp) {
     e.preventDefault();
     if (tbp.dataset.tbproj === "close") { PROJ_POP = false; return drawNav(); }
-    const ps = D.projects || [];
+    const ps = ownProjects();
     if (ps.length === 1) { closeMobileNav(); return nav(`#/p/${encodeURIComponent(ps[0].id)}`, true); }
     MORE = false; MORE_EDIT = false; MORE_ERR = ""; PROJ_POP = !PROJ_POP; return drawNav();
   }
@@ -1197,6 +1201,7 @@ document.addEventListener("click", e => {
     if (lg.disabled) return;
     const k = lg.dataset.lg;
     if (k === "days") return logSet({days: lg.dataset.v || ""});
+    if (k === "scope") return logSet({scope: lg.dataset.v === "all" ? "all" : ""});
     if (k === "view") return logSet({view: lg.dataset.v});
     if (k === "pending") return logSet({pending: lg.dataset.v || ""});
     if (k === "nres") return logSet({nres: lg.dataset.v || ""});
@@ -1414,6 +1419,10 @@ document.addEventListener("click", e => {
   if (pj) { if (!pj.disabled) pjAct(pj.dataset.pj, pj.dataset.p); return; }
   const arch = e.target.closest?.("[data-arch]");
   if (arch) { if (!arch.disabled) archAct(arch.dataset.arch, arch.dataset); return; }
+  const othp = e.target.closest?.("[data-otherp]");
+  if (othp) { if (!othp.disabled) otherProjsAct(othp.dataset.otherp, othp.dataset); return; }
+  const vsc = e.target.closest?.("[data-vscope]");
+  if (vsc) { if (!vsc.disabled) setViewScope(vsc.dataset.vscope); return; }
   const annTpl = e.target.closest?.("[data-ann-tpl]");
   if (annTpl) { if (!annTpl.disabled) announceApplyTemplate(annTpl.dataset.annTpl); return; }
   const annAct = e.target.closest?.("[data-ann-act]");
@@ -1627,10 +1636,12 @@ let overviewReads = 0, overviewSeq = 0, overviewApplied = 0, grabPollPending = f
 function invalidateOverviewPoll() {
   overviewSeq = overviewApplied = Math.max(overviewSeq, overviewApplied) + 1;
   etagClear("overview.json");
+  etagClear("overview:default");
+  etagClear("overview:all");
 }
 async function poll(signal, grabOnly = false) {
   if (TL.d && !signal) return;                            // 拖动期间跳过定时刷新，立即采集仍取回新数据
-  const seq = ++overviewSeq;
+  const seq = ++overviewSeq, reqScope = viewScope();
   const gen = D.generated, was = OFFLINE, me = ME, archived = JSON.stringify(D.archived), projects = JSON.stringify(D.projects);
   const myColab = JSON.stringify(D.my_colab ?? null), colabPools = JSON.stringify(D.colab_pools ?? null), avatars = JSON.stringify(D.avatars ?? null);
   const colabInvCnt = typeof D.colab_invitation_count === "number" ? D.colab_invitation_count : null;
@@ -1646,8 +1657,9 @@ async function poll(signal, grabOnly = false) {
   }
   overviewReads++;
   try {
-    const res = await etagFetch("overview.json", "overview.json", {signal}, () => seq >= overviewApplied);
-    if (res.stale || seq < overviewApplied) return;
+    const etagKey = reqScope === "all" ? "overview:all" : "overview.json";
+    const res = await etagFetch(withScope("overview.json", reqScope), etagKey, {signal}, () => seq >= overviewApplied && reqScope === viewScope());
+    if (res.stale || seq < overviewApplied || reqScope !== viewScope()) return;
     overviewApplied = seq;
     OFFLINE = pollNet(null);
     if (res.notModified) {
@@ -1718,6 +1730,8 @@ async function ackNoWorkClick(btn) {
       }
     }
     etagClear("overview.json");
+    etagClear("overview:default");
+    etagClear("overview:all");
     render(false);
     poll();
   } catch (e) {
@@ -1766,7 +1780,13 @@ RHASH = location.hash; render(true);
 if (LIVE && fops().op?.active) pollOps();
 if (LIVE && D.fleet?.ops?.op?.active) pollOps();                                  // 平台操作途中刷新了页面：接着看进度
 // 补读在途时跳过重叠的定时概览请求，保留用户操作后的主动刷新。
-if (LIVE) visPoll(() => { if (!grabPollPending) poll(); }, 15000);
+if (LIVE) {
+  visPoll(() => { if (!grabPollPending) poll(); }, 15000);
+  if (canUseFullScope()) {
+    requestAnimationFrame(() => otherProjsNeed());
+    setInterval(() => { if (!document.hidden && canUseFullScope()) otherProjsNeed(); }, 30000);
+  }
+}
 else setTimeout(() => location.reload(), 60000);
 let LAST_VP = homeViewportKind();
 window.addEventListener("resize", () => {

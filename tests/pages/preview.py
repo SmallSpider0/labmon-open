@@ -62,7 +62,8 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "member_colors": ("overview_member_colors", "project_member_colors", "records", "project_events_member_colors"),     # #1235/#1251：双视角全站成员唯一高对比配色、项目锚定人主色、明文进度与无名灰斜纹对照预览
          "announcements": ("overview_announcements", "project_announcements", "records", "project_events"),     # #1291：全站公告三档顶栏横幅、系统暂停联动与三态管理抽屉预览
          "host_maint": ("overview_host_maint", "project", "records", "project_events"),     # #1369：主机优雅维护全状态（待重启风险、预约、排空、熔断与管理抽屉）双视角预览
-         "vram_unacct": ("overview_vram_unacct", "project_vram_unacct", "records", "project_events")}     # #1443 PR 3b：逐卡显存归属（unknown / external / unavailable）同框对照预览
+         "vram_unacct": ("overview_vram_unacct", "project_vram_unacct", "records", "project_events"),     # #1443 PR 3b：逐卡显存归属（unknown / external / unavailable）同框对照预览
+         "auth_scope": ("overview_auth_scope", "project_auth_scope_ro", "records", "project_events")}     # #1750 PR-2：管理员两层只读排障、他人项目抽屉与只读个人机/私有池预览
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来
@@ -647,6 +648,48 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
     fill(out / "index.html")
     (out / "manifest.webmanifest").write_bytes(C.pwa_manifest())
     (out / "apple-touch-icon.png").write_bytes(C.pwa_icon_png())
+    if kind == "auth_scope" and isinstance(snap.get("_auth_scope_all"), dict):
+        import copy as _cp
+        ext_all = _cp.deepcopy(snap.pop("_auth_scope_all"))
+        ov_all = _cp.deepcopy(snap)
+        ov_all["scope"] = "all"
+        ov_all.setdefault("hosts", []).extend(ext_all["hosts"])
+        ov_all.setdefault("pool", {"pools": []}).setdefault("pools", []).extend(ext_all["pools"])
+        ov_all.setdefault("colab_pools", []).extend(ext_all["colab_pools"])
+        active_other = [p for p in ext_all["projects"] if not p.get("archived")]
+        arch_other = [p for p in ext_all["projects"] if p.get("archived")]
+        ov_all.setdefault("projects", []).extend(active_other)
+        ov_all.setdefault("archived", []).extend(arch_other)
+        (out / "overview_all.json").write_text(json.dumps(ov_all, ensure_ascii=False), encoding="utf-8")
+        proj_rows = [
+            {"id": p["id"], "title": p.get("title") or p["id"], "owner": p.get("owner") or "boss",
+             "state": "运行中", "can_manage": True, "readonly": False, "archived": False}
+            for p in snap.get("projects") or []
+        ] + [
+            {"id": p["id"], "title": p["title"], "owner": p["owner"], "state": p["state"],
+             "can_manage": False, "readonly": True, "archived": bool(p.get("archived")),
+             **({"revision": p["revision"]} if p.get("revision") else {})}
+            for p in ext_all["projects"]
+        ]
+        (out / "api").mkdir(parents=True, exist_ok=True)
+        (out / "api" / "projects_all.json").write_text(json.dumps({"data": proj_rows}, ensure_ascii=False), encoding="utf-8")
+        (out / "api" / "hosts_all.json").write_text(json.dumps({"hosts": ov_all["hosts"], "pools": ov_all["pool"]["pools"], "colab_pools": ov_all["colab_pools"]}, ensure_ascii=False), encoding="utf-8")
+        cb_dir = out / "api" / "colab"
+        cb_dir.mkdir(parents=True, exist_ok=True)
+        (cb_dir / "pools_all.json").write_text(json.dumps({"pools": ov_all["colab_pools"], "invitations": []}, ensure_ascii=False), encoding="utf-8")
+        all_recs = list(rec()) + list(ext_all.get("records") or [])
+        from labmon.records import cat_of as _cat_of
+        rec_cats: dict = {}
+        for _r in all_recs:
+            rec_cats[_cat_of(_r.get("kind"))] = rec_cats.get(_cat_of(_r.get("kind")), 0) + 1
+        (out / "records_all.json").write_text(json.dumps({"rows": all_recs, "more": False, "cats": rec_cats}, ensure_ascii=False), encoding="utf-8")
+        pdir = out / "p" / "proj-amy"
+        pdir.mkdir(parents=True, exist_ok=True)
+        amy_ps = S.project_auth_scope_ro()
+        C.write_page("page.html", amy_ps, pdir / "index.html", title=amy_ps["title"])
+        fill(pdir / "index.html")
+        (pdir / "snapshot.json").write_text(json.dumps(amy_ps, ensure_ascii=False), encoding="utf-8")
+        (pdir / "events.json").write_text(json.dumps({**ev(), "owner": "amy", "can_manage": False, "readonly": True}, ensure_ascii=False), encoding="utf-8")
     (out / "overview.json").write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
     from labmon.records import cat_of
     rows = rec()                                    # 形状照 serve 的 /records.json：{rows, more, cats}（不按查询串筛，各分类的条数照实给）
@@ -1114,14 +1157,35 @@ class Handler(SimpleHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 return
+        qs_all = parse_qs(u.query)
+        want_all = (qs_all.get("scope") or [""])[0] == "all"
+        if u.path == self.prefix + "/overview.json" and want_all:
+            fp_all = Path(self.translate_path(self.prefix + "/overview_all.json"))
+            if fp_all.is_file():
+                return self._send_json(200, json.loads(fp_all.read_text(encoding="utf-8")), etag_prefix="ov-all")
+        if u.path == self.prefix + "/api/projects" and want_all:
+            fp_pa = Path(self.translate_path(self.prefix + "/api/projects_all.json"))
+            if fp_pa.is_file():
+                return self._send_json(200, json.loads(fp_pa.read_text(encoding="utf-8")))
+        if u.path == self.prefix + "/api/hosts" and want_all:
+            fp_ha = Path(self.translate_path(self.prefix + "/api/hosts_all.json"))
+            if fp_ha.is_file():
+                return self._send_json(200, json.loads(fp_ha.read_text(encoding="utf-8")))
+        if u.path == self.prefix + "/api/colab/pools" and want_all:
+            fp_ca = Path(self.translate_path(self.prefix + "/api/colab/pools_all.json"))
+            if fp_ca.is_file():
+                return self._send_json(200, json.loads(fp_ca.read_text(encoding="utf-8")))
         if u.path == self.prefix + "/records.json" and u.query:
-            rec_path = Path(self.translate_path(self.prefix + "/records.json"))
+            rec_all = Path(self.translate_path(self.prefix + "/records_all.json"))
+            q_rec = {k: v[0] for k, v in qs_all.items()}
+            use_all_rec = (q_rec.get("scope") == "all" or bool(q_rec.get("host")) or bool(q_rec.get("project"))) and rec_all.is_file()
+            rec_path = rec_all if use_all_rec else Path(self.translate_path(self.prefix + "/records.json"))
             if rec_path.is_file():
                 from labmon.records import cat_of, notify_category, notify_result
                 data = json.loads(rec_path.read_text(encoding="utf-8"))
-                q = {k: v[0] for k, v in parse_qs(u.query).items()}
+                q = q_rec
                 rows = data.get("rows") or []
-                cat_q, host_q, who_q = q.get("cat") or None, q.get("host") or None, q.get("who") or None
+                cat_q, host_q, proj_q, who_q = q.get("cat") or None, q.get("host") or None, q.get("project") or None, q.get("who") or None
                 to_q, ncat_q, nres_q = (q.get("to") or "").strip().lower() or None, q.get("ncat") or None, q.get("nres") or None
                 words = (q.get("q") or "").lower().split()
                 lim = min(int(q.get("limit") or 200), 1000) if str(q.get("limit") or "200").isdigit() else 200
@@ -1130,6 +1194,8 @@ class Handler(SimpleHTTPRequestHandler):
                     if cat_q and cat_of(e.get("kind")) != cat_q:
                         continue
                     if host_q and host_q not in {e.get("host"), *(e.get("hosts") or [])}:
+                        continue
+                    if proj_q and e.get("project") != proj_q:
                         continue
                     if who_q and e.get("who") != who_q and who_q not in (e.get("msg") or ""):
                         continue
@@ -1144,7 +1210,7 @@ class Handler(SimpleHTTPRequestHandler):
                         if not all(w in hay for w in words):
                             continue
                     out.append(e)
-                body = json.dumps({"rows": out[:lim], "more": len(out) > lim, "cats": data.get("cats") if "cats" in q else None},
+                body = json.dumps({"rows": out[:lim], "more": len(out) > lim, "cats": data.get("cats") if ("cats" in q or "cats_only" in q) else None},
                                   ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")

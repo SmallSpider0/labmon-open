@@ -1675,5 +1675,7 @@
   "rec_retry_btn": "重试",
   "grab_card_recovery_badge": "保底回迁",
   "grab_card_recovery_tip": "源故障机 {sid}（第 {tier} 档保底已就绪），等待更优档位（原池 {pool}）{live}",
-  "grab_card_recovery_live": "；原作业仍活跃，回迁前复核"
+  "grab_card_recovery_live": "；原作业仍活跃，回迁前复核",
+  "pool_private_ro_badge": "他人私有池 · 仅排障只读",
+  "pool_private_ro_note": "当前以排障只读视角查看他人自建池，所有控制、配置、成员与权重编辑已隐藏。"
 }

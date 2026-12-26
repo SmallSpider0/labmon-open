@@ -74,7 +74,7 @@ function ovrTable(rows, showHost) {
   const canGlobalUndo = o => {
     if (!LIVE || !ME) return false;
     if (o.kind === "focus") return canWrite(o.target);
-    if (o.kind === "pause") return canWrite(o.target) && (canWeight() || pauseMine(o));
+    if (o.kind === "pause") return canWrite(o.target) && (canWeight(o.target) || pauseMine(o));
     return false;
   };
   const undo = o => {
@@ -107,8 +107,8 @@ const pauseMine = f => !!f?.by && String(f.by).toLowerCase() === String(ME?.name
 function flagTip(k, p) {
   const f = p[k], what = t(k === "focus" ? "member.sh_ovr_focus" : "member.sh_ovr_pause");
   const blocked = !f.hosts ? []
-    : k === "focus" && canWrite(p.id) && !canWeight() ? f.hosts.filter(h => !canUseHost(h))
-    : k === "paused" && f.by && canWrite(p.id) && !canWeight() ? f.hosts.filter(h => h in f.by && !pauseMine({by: f.by[h]}))
+    : k === "focus" && canWrite(p.id) && !canWeight(p.id) ? f.hosts.filter(h => !canUseHost(h))
+    : k === "paused" && f.by && canWrite(p.id) && !canWeight(p.id) ? f.hosts.filter(h => h in f.by && !pauseMine({by: f.by[h]}))
     : [];
   if (f.hosts) {
     const untilPart = f.until ? t("member.sh_flag_until_comma", {ts: tsNear(f.until)}) : "";
@@ -122,8 +122,8 @@ function flagTip(k, p) {
     return t("member.sh_flag_host_base", {hosts: flagHosts(f), what, until: untilPart}) + (parts.length ? t("member.sh_sep_semi") + parts.join(t("member.sh_sep_semi")) : "");
   }
   const base = f.until ? t("member.sh_flag_until", {ts: tsNear(f.until)}) : t("member.sh_no_expiry");
-  const byPart = k !== "paused" ? "" : (f.by ? t("member.sh_flag_by", {by: f.by}) : canWeight() ? t("member.sh_flag_by_unknown") : "")
-    + (canWrite(p.id) && !canWeight() && !pauseMine(f) ? t("member.sh_flag_not_mine") : "");
+  const byPart = k !== "paused" ? "" : (f.by ? t("member.sh_flag_by", {by: f.by}) : canWeight(p.id) ? t("member.sh_flag_by_unknown") : "")
+    + (canWrite(p.id) && !canWeight(p.id) && !pauseMine(f) ? t("member.sh_flag_not_mine") : "");
   return t("member.sh_flag_global", {base}) + byPart;
 }
 const flagText = (k, p) => p[k].hosts ? t("member.sh_flag_only_hosts", {hosts: flagHosts(p[k])}) : p[k].until ? t("member.sh_flag_until_paren", {ts: tsNear(p[k].until)}) : "";
@@ -148,14 +148,15 @@ function swCur(p) {
 }
 const swVal = p => { const e = swCur(p); return e ? e.w : p.w; };
 function schedW(p, {compact = false} = {}) {
-  const w = swVal(p), ed = canWeight() && WED?.pid === p.id;
+  const allowW = canWeight(p?.id);
+  const w = swVal(p), ed = allowW && WED?.pid === p.id;
   const wTip = t("member.sh_weight_tip");
   const b = (act, d, ch, what) => { const to = wStep(w, d);
     return `<button type="button" class="btn wb" data-sch="${act}" data-p="${esc(p.id)}" aria-label="${esc(t("member.sh_weight_aria", {what}))}" ${to == null ? "disabled" : ""} ${tip(to == null ? t(d < 0 ? "member.sh_weight_min" : "member.sh_weight_max") : t("member.sh_weight_to", {what, to: wtxt(to)}))}>${ch}</button>`; };
-  const mid = !canWeight() ? `<b class="num">×${wtxt(w)}</b>`
+  const mid = !allowW ? `<b class="num">×${wtxt(w)}</b>`
     : ed ? `<input type="text" inputmode="decimal" class="num win" data-win="${esc(p.id)}" value="${esc(WED.val)}" aria-label="${esc(t("member.sh_weight_input_aria"))}" autocomplete="off">`
     : `<button type="button" class="num wval" data-sch="we" data-p="${esc(p.id)}" aria-label="${esc(t("member.sh_weight_edit_aria"))}" ${tip(t("member.sh_weight_edit_tip"))}>×${wtxt(w)}</button>`;
-  const body = (canWeight() ? b("wd", -1, "−", t("member.sh_weight_down")) : "") + mid + (canWeight() ? b("wu", 1, "+", t("member.sh_weight_up")) : "");
+  const body = (allowW ? b("wd", -1, "−", t("member.sh_weight_down")) : "") + mid + (allowW ? b("wu", 1, "+", t("member.sh_weight_up")) : "");
   return compact
     ? `<span class="flag wcap wcap-c" ${tip(wTip)}>${body}</span>`
     : `<span class="flag wcap"><span class="k" ${tip(wTip)}>${esc(t("member.sh_col_weight"))}</span>${body}</span>`;
@@ -165,7 +166,7 @@ function schedW(p, {compact = false} = {}) {
 function schedFlagSpec(p, k) {
   if (!p || !canWrite(p.id)) return null;
   const glob = !!(p[k] && !p[k].hosts);
-  if (k === "paused" && glob && !canWeight() && !pauseMine(p[k])) return null;
+  if (k === "paused" && glob && !canWeight(p.id) && !pauseMine(p[k])) return null;
   const isFocus = k === "focus";
   const act = isFocus ? (glob ? "uf" : "f") : (glob ? "ur" : "p");
   const goAct = isFocus ? (glob ? "ufgo" : "fgo") : (glob ? "urgo" : "pgo");
@@ -214,7 +215,7 @@ function schedRowControls(p) {
   const quickBtn = quickSpec
     ? popConfirm(quickSpec.btnHtml, quickSpec.open, quickSpec.open ? quickSpec.body() : "", quickSpec.open ? quickSpec.go() : "", quickSpec.keep)
     : "";
-  const wSub = canWeight() ? {
+  const wSub = canWeight(p.id) ? {
     open: popIs("sw", p.id),
     keep: true,
     body: () => `<div class="rn-note"><b>${esc(t("member.sh_pop_w_title", {proj: pname(p.id)}))}</b>${esc(t("member.sh_pop_w_note"))}</div>
@@ -223,7 +224,7 @@ function schedRowControls(p) {
   } : null;
   const items = [];
   const subPops = [];
-  if (canWeight()) {
+  if (canWeight(p.id)) {
     items.push({
       label: t("member.sh_act_adj_weight", {w: wtxt(swVal(p))}),
       ico: "sliders",
@@ -428,7 +429,7 @@ function myPersonShareStrip(ps) {
 }
 // 共有型算力池：独立页（poolPage，#/pool）与管理员新建/编辑抽屉（poolDrawer，#/pool/new、#/pool/edit/<id>）；总览页水位条并入「主机概况」（home.js 的 homePoolStrip）。
 // 池管理严格仅限内网管理员（canPoolManage），公网灰显提示不开放；非池成员普通用户 D.pool 为 null 且隐藏入口。
-const canPoolManage = () => LIVE && !!ME?.admin && ME.entry === "lan" && !!ME.scopes?.includes("admin");
+const canPoolManage = (p = null) => LIVE && !!ME?.admin && ME.entry === "lan" && !!ME.scopes?.includes("admin") && (!p || !isReadonlyPool(p));
 const poolLanTip = () => t("admin.pool_lan_tip");
 const demoteLanTip = () => t("admin.sched_dem_lan_tip");
 const POOL_ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
@@ -655,10 +656,11 @@ function canShareHost(h) {
   return !!ME?.admin && canOps() && h.can_share !== false && !h.pool_id && !h.returned && isLocalDiskHost(h)
     && hostCaps(h).tenancy === "public" && !hostCaps(h).pool && hostSupports(h, "shared_board").ok;
 }
-function poolEditBtn(pid, host = null) {
+function poolEditBtn(pid, host = null, pool = null) {
   if (!LIVE || !ME?.admin) return "";
-  if (host && !canShareHost(host)) return "";
-  if (host || canPoolManage()) return `<button class="btn mini-btn" type="button" data-drw="${esc(host ? DH.shared(host.id) : DH.pool(pid))}">${icon("pencil")}${esc(t("admin.pool_edit_btn"))}</button>`;
+  if (pool && isReadonlyPool(pool)) return "";
+  if (host && (!canShareHost(host) || isReadonlyHost(host))) return "";
+  if (host || canPoolManage(pool)) return `<button class="btn mini-btn" type="button" data-drw="${esc(host ? DH.shared(host.id) : DH.pool(pid))}">${icon("pencil")}${esc(t("admin.pool_edit_btn"))}</button>`;
   return `<button class="btn mini-btn" type="button" disabled ${tip(poolLanTip())}>${icon("pencil")}${esc(t("admin.pool_edit_btn"))}</button>`;
 }
 
@@ -703,7 +705,7 @@ const POOL_SER_RANGES = ["24h", "7d", "30d"];
 const POOL_SER_BUCKET_S = {"24h": 600, "7d": 3600, "30d": 21600};
 const poolSerRangeOk = range => POOL_SER_RANGES.includes(range);
 const poolSerGapS = range => (range === "30d" ? 900 : range === "7d" ? 300 : 60);
-const poolSerViewerKey = (adminView = poolViewAdmin()) => (LIVE ? `${adminView ? "admin" : "user"}:${String(ME?.name || "").toLowerCase()}` : "static");
+const poolSerViewerKey = (adminView = poolViewAdmin()) => (LIVE ? `${adminView ? "admin" : "user"}:${String(ME?.name || "").toLowerCase()}:${viewScope()}` : "static");
 const poolSerCacheKey = (pid, range, adminView = poolViewAdmin()) => `${poolSerViewerKey(adminView)}:${pid}:${range}`;
 function poolHistRangeMeta(range) {
   if (range === "30d") return {label: t("member.sh_rng_30d"), near: t("member.sh_rng_near_30d"), step: t("member.sh_ph_step_6h"), bucketS: POOL_SER_BUCKET_S["30d"]};
@@ -950,7 +952,7 @@ async function loadPoolSeries(pid, range, opts = {}) {
   let changed = false, wasOk = false, wasNotModified = false, dataGen = gen;
   try {
     const target = pid.startsWith("host:") ? "host/" + encodeURIComponent(pid.slice(5)) : "pool/" + encodeURIComponent(pid);
-    const res = await etagFetch(`api/${target}/series.json?range=${encodeURIComponent(range)}`, etagKey, {retry: true});
+    const res = await etagFetch(withScope(`api/${target}/series.json?range=${encodeURIComponent(range)}`), etagKey, {retry: true});
     if (PSER[k]?.seq !== seq) return;
     const nowMs = Date.now();
     wasOk = true;
@@ -2810,15 +2812,19 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   const kind = host ? `${copyIdCode(host.id, "sm")}<span class="badge b-mute">${esc(t("admin.pool_kind_shared"))}</span>${hostMaintBadge(host, now, {compact: true})}`
     : `${copyIdCode(p.host_id, "sm")}${modeTag}`;
   const hostMaintHtml = host ? hostMaintBanner(host, now) : "";
+  const roPool = !host && isReadonlyPool(p);
+  const roPoolBadge = roPool ? `<span class="badge b-mute tag-sm" data-pool-ro="1">${esc(t("admin.pool_private_ro_badge"))}</span>` : "";
+  const roPoolNote = roPool ? `<div class="lanbar ro-notice" style="margin:8px 14px 0" data-pool-ro-note="1">${esc(t("admin.pool_private_ro_note"))}</div>` : "";
   const action = host
-    ? `<span class="pool-host-actions">${poolEditBtn(p.id, host)}<a class="pool-host-link sm" href="${esc(DH.host(host.id))}" data-drw="${esc(DH.host(host.id))}">${esc(t("member.home_kpi_host_detail_btn"))}</a></span>`
-    : `<span class="pool-host-actions">${poolEditBtn(p.id)}</span>`;
+    ? `<span class="pool-host-actions">${poolEditBtn(p.id, host, p)}<a class="pool-host-link sm" href="${esc(DH.host(host.id))}" data-drw="${esc(DH.host(host.id))}">${esc(t("member.home_kpi_host_detail_btn"))}</a></span>`
+    : roPool ? "" : `<span class="pool-host-actions">${poolEditBtn(p.id, null, p)}</span>`;
   return `<div class="card pool-card${adminView ? " pool-adm" : " pool-usr"}" id="board-${esc(p.id)}">
     <div class="pool-top">
       <div class="chd wrap pool-top-hd">
-        <span class="pool-top-l"><b>${esc(p.label)}</b>${poolLoadBadge(p, now)}${kind}${modelChip}${specChips}${maxFreeMemChip}</span>
+        <span class="pool-top-l"><b>${esc(p.label)}</b>${poolLoadBadge(p, now)}${kind}${roPoolBadge}${modelChip}${specChips}${maxFreeMemChip}</span>
         <span class="pool-top-r"><span class="sm mut num nw">${esc(topRightStat)}</span>${u24Html}${action}</span>
       </div>
+      ${roPoolNote}
       ${memTag ? `<div class="pool-top-sub">${memTag}</div>` : ""}
       ${hostMaintHtml}
       ${slimBarHtml}
@@ -3085,8 +3091,14 @@ function poolDrawer(id) {
     poolFillForm(PM, snapP);
     if (canPoolManage()) poolLoadOpts(PM);
   }
-  const st = PM, f = st.form, can = canPoolManage(), dis = !can || st.busy || st.loading ? " disabled" : "";
+  const st = PM, f = st.form;
   const curPool = !isNew ? ((st.opts?.pools || []).find(x => x.id === id) || (D.pool?.pools || []).find(x => x.id === id)) : null;
+  if (!isNew && curPool && isReadonlyPool(curPool)) {
+    return dHead(`<span class="fav">${icon("zap")}</span>`, esc(curPool.label || id), esc(t("admin.pool_private_ro_badge")))
+      + `<div class="db"><div class="lanbar ro-notice">${esc(t("admin.pool_private_ro_note"))}</div></div>`
+      + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
+  }
+  const can = canPoolManage(curPool), dis = !can || st.busy || st.loading ? " disabled" : "";
   if (!isNew && !curPool && !st.loading) {
     return dHead(`<span class="fav">${icon("zap")}</span>`, esc(t("admin.pool_drw_edit_hd", {id})), esc(t("admin.pool_drw_not_found_sub")))
       + `<div class="db"><div class="card empty">${t("admin.pool_drw_not_found_body", {code: `<code>${esc(id)}</code>`})}</div></div>`
@@ -3277,7 +3289,9 @@ function poolDrawer(id) {
     + `<footer class="dft">${foot}</footer>`;
 }
 function poolInput(t, how) {
-  if (!PM || !canPoolManage()) return;
+  if (!PM) return;
+  const curPool = !PM.isNew ? (D.pool?.pools || []).find(x => x.id === PM.id) : null;
+  if (!canPoolManage(curPool)) return;
   const k = t.dataset.plf, f = PM.form;
   PM.err = null;
   if (k === "id" || k === "label" || k === "user_root_prefix") {
@@ -3314,7 +3328,9 @@ function poolInput(t, how) {
   render(false);
 }
 async function poolAct(act, d) {
-  if (!PM || !canPoolManage() || PM.busy) return;
+  if (!PM || PM.busy) return;
+  const curPool = !PM.isNew ? (D.pool?.pools || []).find(x => x.id === PM.id) : null;
+  if (!canPoolManage(curPool)) return;
   const st = PM, f = st.form, visit = st.visit;
   if (act === "mode") {
     f.exclusive = d.v === "1"; st.dirty = true; st.err = null;
