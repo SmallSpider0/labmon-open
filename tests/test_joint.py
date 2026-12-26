@@ -117,6 +117,8 @@ class JointCommitTest(JointBase, LargeTest):
         self.assertFalse(JT.projections())
         reg = self.register()
         self.assertEqual(reg, pending["reg"])
+        item = JT._index()[str(self.home)]["lists"][reg["joint"]["id"]]
+        self.assertEqual(item["state"], WO.joint_dirs(str(self.root), "general.txt", [])[0])
         self.assertEqual(len(list(self.directory.glob("*.json"))), 1)
         self.assertFalse(JT._index()[str(self.home)]["registering"])
         self.assertIn(reg["joint"]["id"], self.auth()["grants"])
@@ -328,6 +330,61 @@ class JointCommitTest(JointBase, LargeTest):
         self.assertFalse(list(JT.project_regs("demo")))
         self.assertNotIn(rid, self.auth()["grants"])
 
+    def test_remove_external_state_after_env_and_project_deleted(self):
+        st = self.root.parent / "external"
+        env = self.root / "general.env"
+        env.write_text(f'QUEUE_STATE="{st}"\n')
+        rid = self.register()["joint"]["id"]
+        path = self.directory / (rid + ".json")
+        marker = st / WP.JOINT_STATE
+        index = JT._index()
+        item = index[str(self.home)]["lists"][rid]
+        (st / WQ.ATTEMPTS).write_text('{"r1":1}')
+        (st / "current").write_text("r1 123 - - nodeB a1 t1700000000 B 1\n")
+
+        def remove():
+            return JT.remove_locked("demo", str(self.root), "general.txt", str(self.home), None)
+
+        env.unlink()
+        for deleted in (False, True):
+            if deleted:
+                shutil.rmtree(self.root)
+            with self.assertRaisesRegex(CF.ConfigError, "运行"):
+                remove()
+            self.assertEqual(JT._index(), index)
+            self.assertEqual(json.loads(path.read_text()), item["reg"])
+            self.assertEqual(marker.read_text(), rid)
+            self.assertIn(rid, self.auth()["grants"])
+        self.assertEqual(item["state"], str(st))
+        (st / "current").write_text("\n")
+        self.assertTrue(remove())
+        self.assertFalse(self.root.exists())
+        self.assertFalse(path.exists())
+        self.assertFalse(marker.exists())
+        self.assertNotIn(rid, JT._index()[str(self.home)]["lists"])
+        self.assertNotIn(rid, self.auth()["grants"])
+
+    def test_remove_checks_both_states_after_env_change(self):
+        rid = self.register()["joint"]["id"]
+        item = JT._index()[str(self.home)]["lists"][rid]
+        old = Path(WO.joint_dirs(str(self.root), "general.txt", [])[0])
+        new = self.root.parent / "new"
+        new.mkdir()
+        (self.root / "general.env").write_text(f'QUEUE_STATE="{new}"\n')
+        req = dict(op="remove", reg=item["reg"], fences=item["fences"], state=item.get("state"))
+        with mock.patch.object(WC, "HOME", str(self.home)):
+            def remove():
+                return WQ.joint_update(req, LS.ident(), util.now() + 60, util.now)
+
+            for st in (old, new):
+                pending = st / "r1.verify"
+                pending.touch()
+                self.assertEqual(remove(), {"refused": "busy"})
+                self.assertEqual((old / WP.JOINT_STATE).read_text(), rid)
+                pending.unlink()
+            self.assertEqual(remove(), {"registered": rid})
+            self.assertFalse((old / WP.JOINT_STATE).exists())
+
     def test_remove_missing_state(self):
         rid = self.register()["joint"]["id"]
         st = Path(WO.joint_dirs(str(self.root), "general.txt", [])[0])
@@ -366,6 +423,14 @@ class JointCommitTest(JointBase, LargeTest):
             self.assertFalse(marker.exists())
             self.assertFalse(path.exists())
 
+    def test_remove_legacy_index_without_state(self):
+        rid = self.register()["joint"]["id"]
+        index = JT._index()
+        st = Path(index[str(self.home)]["lists"][rid].pop("state"))
+        JT._save(index)
+        self.assertTrue(JT.remove_locked("demo", str(self.root), "general.txt", str(self.home), None))
+        self.assertFalse((st / WP.JOINT_STATE).exists())
+
     def test_remove_missing_marker(self):
         rid = self.register()["joint"]["id"]
         st = Path(WO.joint_dirs(str(self.root), "general.txt", [])[0])
@@ -388,6 +453,8 @@ class JointCommitTest(JointBase, LargeTest):
             self.assertEqual(remove(reg=dict(item["reg"], project="other")), {"refused": "changed"})
             with self.assertRaises(WO._OpError):
                 remove(fences=[str(self.tmp / "other")])
+            with self.assertRaises(WO._OpError):
+                remove(state=str(self.tmp / "outside"))
             marker.write_text("other")
             self.assertEqual(remove(), {"refused": "changed"})
             self.assertEqual(marker.read_text(), "other")

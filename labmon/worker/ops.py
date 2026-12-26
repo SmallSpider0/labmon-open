@@ -134,7 +134,7 @@ def _safe_join(root, rel):
     return res[0] if res else None
 
 
-def _queue_dirs(root, jobs):
+def _queue_dirs(root, jobs, *, missing_state=None):
     """一次解析清单环境，返回状态目录与日志目录。"""
     envf = _safe_join(root, re.sub(r"\.txt$", ".env", jobs))
     if not envf:
@@ -143,13 +143,15 @@ def _queue_dirs(root, jobs):
         with open(envf, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
     except FileNotFoundError:
+        if missing_state:
+            return _OS.queue_dirs(root, "", state=missing_state)
         text = ""
     except OSError as e:
         raise _OpError(503, "清单环境文件不可读") from e
     return _OS.queue_dirs(root, text)
 
 
-def joint_dirs(root, jobs, fences, env_from=None, *, remove=False):
+def joint_dirs(root, jobs, fences, env_from=None, *, remove=False, saved_state=None):
     """先核 .env 再读它。清单、环境、状态、日志均须同时满足所有围栏。"""
     jp = _safe_join(root, jobs)
     ep = _safe_join(root, re.sub(r"\.txt$", ".env", jobs))
@@ -158,9 +160,10 @@ def joint_dirs(root, jobs, fences, env_from=None, *, remove=False):
     for prefix in fences:
         if any(path and not _P.user_fence_inside(path, prefix, True) for path in (root, jp, ep, env_from)):
             raise _OpError(403, "清单或环境文件越界")
-    dirs = _queue_dirs(root, jobs)
+    dirs = _queue_dirs(root, jobs, missing_state=saved_state)
+    paths = dirs + (saved_state,) if saved_state else dirs
     for prefix in fences:
-        if any(not _P.path_under(d, prefix) or not _P.user_fence_inside(d, prefix, True) for d in dirs):
+        if any(not _P.path_under(d, prefix) or not _P.user_fence_inside(d, prefix, True) for d in paths):
             raise _OpError(403, "状态或日志目录越界")
     return dirs
 

@@ -182,10 +182,10 @@ def reg_lock(*, required=False, home=None, timeout: "float | None" = None):
     return _C.flock(os.path.join(hosts, "registry"), required=required, timeout=timeout)
 
 
-def joint_check(reg, fences, env_from=None, *, remove=False):
+def joint_check(reg, fences, env_from=None, *, remove=False, saved_state=None):
     """登记和发布都在登记锁内逐一复核实盘目录。"""
     root, jobs = reg["root"], reg["jobs"]
-    state, logs = _OP.joint_dirs(root, jobs, fences, env_from, remove=remove)
+    state, logs = _OP.joint_dirs(root, jobs, fences, env_from, remove=remove, saved_state=saved_state)
     return dict(root=root, jobs=jobs, jobs_path=os.path.join(root, jobs), state=state, logs=logs)
 
 
@@ -211,30 +211,46 @@ def _joint_unsettled(q, entries=None):
     return bool(_OP._list_removable_marks(q["state"], pending, shared=True, keep_names=names, entries=entries))
 
 
-def _joint_remove(path, reg, fences, meta):
-    """登记锁内复核原围栏。状态目录还在就用认领同一把清单锁，清单本身可以已删。"""
-    q = joint_check(reg, fences, remove=True)
+def _joint_remove_states(q, saved_state, locks):
+    """清单锁覆盖新旧目录。旧登记全部移除后可删缺少 saved_state 的兼容。"""
+    try:
+        locks.enter_context(list_lock(q, required=True))
+        orphan = False
+    except FileNotFoundError:
+        # 项目目录已删，不能重建清单旁的锁，改在仍存在的状态目录内加锁。
+        orphan = True
+    for st in sorted({os.path.realpath(path) for path in (saved_state, q["state"]) if path}):
+        try:
+            os.stat(st)
+        except FileNotFoundError:
+            continue
+        if orphan:
+            locks.enter_context(_C.flock(os.path.join(st, "current"), required=True))
+        yield st
+
+
+def _joint_remove(path, reg, fences, meta, saved_state):
+    """登记锁内核对原目录和当前目录，全部空闲才撤登记和标记。"""
+    q = joint_check(reg, fences, remove=True, saved_state=saved_state)
     if reg.get("gpus"):
         return {"refused": "changed"}
-    st = q["state"]
-    try:
-        os.stat(st)
-    except FileNotFoundError:
+    markers = []
+    with contextlib.ExitStack() as locks:
+        for st in _joint_remove_states(q, saved_state, locks):
+            marker = os.path.join(st, _P.JOINT_STATE)
+            if _C.read(marker, strict=True) not in (None, meta["id"]):
+                return {"refused": "changed"}
+            state_q = dict(q, state=st, joint=meta)
+            entries = set(os.listdir(st))
+            # 认领文件已被部分清理时，仍按 current 的每一条非空行拦截。
+            current = joint_current(state_q) if {"current", ATTEMPTS} <= entries else _cur_lines(st)
+            if current or _joint_unsettled(state_q, entries):
+                return {"refused": "busy"}
+            markers.append(marker)
         os.unlink(path)
-        return {"registered": meta["id"]}
-    with list_lock(q, required=True):
-        marker = os.path.join(st, _P.JOINT_STATE)
-        if _C.read(marker, strict=True) not in (None, meta["id"]):
-            return {"refused": "changed"}
-        q["joint"] = meta
-        entries = set(os.listdir(st))
-        # 认领文件已被部分清理时，仍按 current 的每一条非空行拦截。
-        current = joint_current(q) if {"current", ATTEMPTS} <= entries else _cur_lines(st)
-        if current or _joint_unsettled(q, entries):
-            return {"refused": "busy"}
-        os.unlink(path)
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(marker)
+        for marker in markers:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(marker)
     return {"registered": meta["id"]}
 
 
@@ -248,11 +264,11 @@ def _joint_edit(directory, req):
         if _read_reg(path) != reg:
             return {"refused": "changed"}
         if remove:
-            return _joint_remove(path, reg, fences, meta)
+            return _joint_remove(path, reg, fences, meta, req.get("state"))
         q = _joint_load(reg, fences)
         with list_lock(q, required=True):
             joint_check(reg, fences, req.get("env_from"))
-        return {"registered": meta["id"]}
+        return {"registered": meta["id"], "state": os.path.realpath(q["state"])}
     if remove:
         return {"registered": meta["id"]}
     root, jobs = reg["root"], reg["jobs"]
@@ -296,7 +312,7 @@ def _joint_install(q, path, reg, old, par):
     """登记锁和清单锁内先核并发，再安装登记。失败时恢复原清单。"""
     st, rid = q["state"], reg["joint"]["id"]
     jp = os.path.realpath(q["jobs_path"])
-    reply = {"registered": rid}
+    reply = {"registered": rid, "state": os.path.realpath(st)}
     edit = None
     if par is not None:
         try:
