@@ -116,7 +116,7 @@
 | 104 | 等待任务排位与解释 | worker `admit`、`forecast`、`cli.format_status` | [→](concepts/worker.md#c104) |
 | 105 | 任务放行前等待时长 | worker `tick`、`launch` | [→](concepts/worker.md#c105) |
 | 106 | 调度卡、权重调节与竞争期配额条 | `overview.sched_view`、`users._clean_sched` | [→](concepts/pool.md#c106) |
-| 107 | 公平份额 | `worker.pure.merge_spans` / `host_cards` / `card_share` / `allocated_cards` / `solo_gpu` / `job_util` / `gpu_shares` / `pick_share(strict_scope)` / `merge_pool_shares` / `person_use` / `fair_ranks` | [→](concepts/pool.md#c107) |
+| 107 | 公平份额 | `worker.sched.same_pool` / `Worker.hist_share`、`worker.pure.merge_spans` / `host_cards` / `card_share` / `allocated_cards` / `solo_gpu` / `job_util` / `gpu_shares` / `pick_share(strict_scope)` / `merge_pool_shares` / `person_use` / `fair_ranks` | [→](concepts/pool.md#c107) |
 | 108 | 调度设置下发与权重写回 | `config.sched` / `set_pool_member_weight` | [→](concepts/pool.md#c108) |
 | 109 | 目标暂停、项目级暂停/优先 | `config.set_target_pause` / `worker.pure.target_pause_hit` | [→](concepts/worker.md#c109) |
 | 110 | 看板写给 worker 的文件下发通道 | `overview._to_worker`，经 `overview.fetch`或 `link.link_for(h).put`下发 | [→](concepts/worker.md#c110) |
@@ -136,7 +136,7 @@
 | 124 | 编辑态防刷与点击空白失焦 | `editing`与捕获阶段 click 监听 | [→](concepts/ui.md#c124) |
 | 125 | 拖拽排序 | `sortBind`（`SORT`、`sortMove`、`sortEnd`，common.js） | [→](concepts/ui.md#c125) |
 | 126 | 前端本地存储封装 | `mkStore(前缀, 存储)`（common.js） | [→](concepts/ui.md#c126) |
-| 127 | worker 增量读用量历史与记录写入 | worker `load_hist` | [→](concepts/worker.md#c127) |
+| 127 | worker 增量读用量历史与记录写入 | worker `load_hist` / `Worker._job_pool` / `Worker.usage_rec` | [→](concepts/worker.md#c127) |
 | 128 | 进程树归集、CPU/IO 与挂起测量 | `worker.pure.proc_tree`、worker `scan_procs` | [→](concepts/worker.md#c128) |
 | 129 | 主机 CPU/读写压力与共享盘慢基线 | worker `Worker.press`、`io_base`、`nfs_slow` | [→](concepts/worker.md#c129) |
 | 130 | 容器 CPU 限流与超核检测 | worker `thr_step`、`cpu_over`、`Worker.throttle` | [→](concepts/worker.md#c130) |
@@ -262,6 +262,8 @@
 | 250 | 项目人工介入待办、定级、消警和补推 | `escalate.change` / `rows` / `_deliver` | [→](concepts/core.md#c250) |
 
 ## 现有的兼容代码
+
+- 旧 `usage.jsonl` 缺 `pool`，无法还原开跑时归属。`Worker.hist_share` 在池内仅接纳当前成员主机近 7 天的缺键行，按任务结束时刻到期。最后一个旧写端退出满 7 天后可删池内缺键回退。池外继续接纳缺键和空值。旧同伴快照缺 `share.pool` 时按主机范围判定，全部升级且旧快照过期后可删该回退。
 
 - 旧供给端在开卡成功后先记 `origin_op_id`，再查端点。`ProviderLocalState._load` 将仍在途的同一操作的无端点记录还原为 `cli_succeeded`，等完整列表确权。旧申请全部结清且备份过期后可删此分支。
 

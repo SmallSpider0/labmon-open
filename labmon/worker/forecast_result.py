@@ -238,7 +238,7 @@ class ForecastMixin:
         extra = fc.fair_share["extra"] if fc is not None else _backlog_share(self, now, pol, speers)
         if extra:
             bl_pol, bl_use = extra["pol"], extra["use"]
-            bl_pr = list(extra["runs"]) + list(extra["fallback"]) + _live_runs(base, now)
+            bl_pr = list(extra["runs"]) + list(extra["fallback"]) + _live_runs(base, now, bl_pol)
             if cuse is not None:
                 bl_cuse = _S.usage_cuse(bl_pr, now, bl_pol["hl"], extra["cuse"], contended=False)
             if peer_wait is not None:
@@ -871,7 +871,7 @@ class _ForecastRun(ForecastMixin):
                 shq[k]["more"] = n
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
         use = _S.usage(peer_runs, now, pol["hl"], hist_use, default_min=_C.DEFAULT_CHARGE_MIN)
-        own_past = _live_runs(sim_base, now)
+        own_past = _live_runs(sim_base, now, pol)
         cuse = _S.usage_cuse(list(peer_runs) + own_past, now, pol["hl"], hist_cuse, contended=False)
         waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(x, q["project"]) for q in list(qs) + [x for k, x in shl.items() if shq[k]["fc"]] for x in q["jobs"]}
         waits.update(fc.dependencies["running"])
@@ -910,7 +910,7 @@ class _ForecastRun(ForecastMixin):
             if shl:
                 ends_in.update(((y["project"], y["name"]), y["t1"]) for y in sim_run["jobs"] if y.get("t1") is not None)
                 ends_in.update(((e["project"], e["name"]), e["t1"]) for e in out)
-                own_r = _live_runs(sim_run, now)
+                own_r = _live_runs(sim_run, now, pol)
                 bl_runs_r = list(peer_runs) + own_r
                 bl_adj, bl_priv = {}, {}
                 bo, bstuck = self.shared_backlog(now, shl, shq, speers, sim_run, book, g_gpus, ends_in, on_dep, waits,

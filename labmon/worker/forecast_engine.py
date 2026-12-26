@@ -158,7 +158,10 @@ class _SimRunner:
     def _init_live_jobs(self):
         S, now, live_out, _ext_adj = self.S, self.now, self.live_out, self._ext_adj
         for y in S["jobs"]:
-            if not y["hold"] and y.get("project") and "gpu_s" in (y.get("use") or {}) and now > y["t0"]:
+            if not _S.same_pool(y, self.pol.get("pool")):
+                # 仅清推演副本的份额，绑卡与资源占用保留到任务结束。
+                y["cards"] = 0.0
+            elif not y["hold"] and y.get("project") and "gpu_s" in (y.get("use") or {}) and now > y["t0"]:
                 # 已跑段只结一次，后续推演按当前份额从 now 起算，不改用于估时的原开跑时刻。
                 past = next(_S.run_parts(_S.run_row(y, y["cards"], now, now)))
                 self.sim_uacc.add(*past, now)

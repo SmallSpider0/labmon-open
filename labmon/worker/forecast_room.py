@@ -15,8 +15,9 @@ from .forecast_rate import (
 )
 
 
-def _live_runs(snap, now):
-    return [_S.run_row(y, y["cards"], _rel_t1(y), now) for y in snap["jobs"] if not y["hold"]]
+def _live_runs(snap, now, pol):
+    return [_S.run_row(y, y["cards"], _rel_t1(y), now) for y in snap["jobs"]
+            if not y["hold"] and _S.same_pool(y, pol.get("pool"))]
 
 
 def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None, *, keep_owner=False):

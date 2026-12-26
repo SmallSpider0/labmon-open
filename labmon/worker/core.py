@@ -1078,8 +1078,19 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if wj is not None:
                 wj.detach()
 
+    def _job_pool(self, j):
+        """显式空值表明池外开跑，只有缺归属时才取本轮执行机策略。"""
+        if "pool" in j:
+            return j["pool"]
+        if not hasattr(self, "_sched_pool"):
+            if not hasattr(self, "p"):
+                return None
+            self.policy()
+        return self._sched_pool
+
     def _add_running(self, j, new=False):
         """放行和接管都按原集合结清到起跑时刻。接管保留上次积分游标。"""
+        j["pool"] = self._job_pool(j)
         cards = set(j["gpus"])
         host = j.get("excl") == "host"
         if host or cards:
@@ -1108,9 +1119,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         # 旧申请方仍读 gpus，新增卡信息让 slot_main 与清单共用 accel_env。
         cards = [{"uuid": c["uuid"], "i": c.get("i"), "backend": c.get("backend")} for c in gpus] if ng_run else []
         hw = _M.hw_env_info(gpus if ng_run > 0 else (), self.info, mem_quota_gb=mq)
+        pool = self._job_pool(r)
         with _C.flock(self.p.scratch_lock):
             self._note_scratch(r.get("project"), r.get("name"), r.get("pid"))
-            _C.write(base + ".ok", json.dumps({"gpus": [c["uuid"] for c in cards], "gpu_cards": cards,
+            _C.write(base + ".ok", json.dumps({"pool": pool, "gpus": [c["uuid"] for c in cards], "gpu_cards": cards,
                                             "accel": _M.accel_kind(cards), "t": _C.time.time(), "cpus": self.cpus_for(r),
                                             "ngpu": ng_run, "excl": r.get("excl"), "shared": self.shared_root(), "public": self.public_root(), "hw": hw,
                                             **({"master_port": mport} if mport else {}),
@@ -1118,7 +1130,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                                             **({"nice": nice_inc} if nice_inc else {})}))
         if os.path.exists(base + ".why"):
             os.remove(base + ".why")
-        self._add_running(dict(r, t0=_C.time.time(), mono_t0=_C.time.monotonic(), mono_base=0.0, gpus=[c["uuid"] for c in gpus], use={}, pstart=_C.pstart(r["pid"]), oom0=_M.oom_kills(),
+        self._add_running(dict(r, pool=pool, t0=_C.time.time(), mono_t0=_C.time.monotonic(), mono_base=0.0, gpus=[c["uuid"] for c in gpus], use={}, pstart=_C.pstart(r["pid"]), oom0=_M.oom_kills(),
                                       **({"master_port": mport} if mport else {})), new=True)
         shm_warn = _P.shm_small_warn((self.info or {}).get("rootfs"), ngpu=ng_run)
         if shm_warn:
@@ -1490,7 +1502,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return {**({"public_refs": refs} if refs else {}), "t0": t0, "t1": t1, "min": round(wall / 60, 1), "sus": sus, "kind": j.get("kind", "queue"),   # min 已扣 SIGSTOP 挂起，sus 另记挂起秒数（#149）
                "root": j["q"]["root"] if j.get("q") else None, "queue": j["q"]["jobs"] if j.get("q") else None,
                **({"attempt_id": j["attempt_id"]} if j.get("attempt_id") else {}),
-               "project": j.get("project"), "name": j["name"], "tag": j.get("tag"), "rc": rc, "gpus": j["gpus"],
+               "project": j.get("project"), "pool": self._job_pool(j), "name": j["name"], "tag": j.get("tag"), "rc": rc, "gpus": j["gpus"],
                "vram": j.get("vram"), "est": j.get("est"), "excl": j.get("excl"),
                # 失败是不是 OOM（oom_of："vram" / "ram"，不是为 None；被挤掉的不算）：estimate 不把它的峰值当历史，按 est 与峰值抬高同类的估计（#62）
                "oom": oom,
@@ -1685,7 +1697,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if isinstance(old_ki, dict) and not same_boot and old_ki.get("mono_term") is not None:
             old_ki["mono_term"] = mn_ad
         job = dict(jh, name=name, cmd=cmd, kind="queue", pid=pid, t0=t0, mono_t0=mn_ad, mono_base=mono_base,
-                   q=q, project=q["project"], stop=q["stop"],
+                   q=q, project=q["project"], stop=q["stop"], pool=self._job_pool(old),
                    gpus=gpus, use=use, vrel=old.get("vrel"), oom0=old.get("oom0"), fc0=old.get("fc0"), owner_gpu=old.get("owner_gpu"), io_sus=old.get("io_sus"),
                    cpu_fit=old.get("cpu_fit"), ram_fit=old.get("ram_fit"), gang_with=old.get("gang_with"), gang_stop=old.get("gang_stop"),
                    killing=old_ki, since=old.get("since", t0), had_excl=old.get("had_excl", False),
@@ -1858,7 +1870,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 share_eff = bool(req.get("share_gpu") or (excl_eff is None and req["ngpu"] >= 2))
                 t0 = os.path.getmtime(base + ".ok")
                 mport = ok_d.get("master_port") or old.get("master_port")
-                job = dict(req, excl=excl_eff, share_gpu=share_eff, t0=t0, gpus=gpus, use=_M.resume_use(old, t0, self._prev_status_t), vrel=old.get("vrel"),
+                job = dict(req, excl=excl_eff, share_gpu=share_eff, pool=self._job_pool(old if "pool" in old else ok_d),
+                           t0=t0, gpus=gpus, use=_M.resume_use(old, t0, self._prev_status_t), vrel=old.get("vrel"),
                            est=old.get("est") or _S.estimate(self.hist, req, resets=getattr(self, "hist_resets", None)),
                            pstart=old.get("pstart") if old.get("pstart") is not None else _C.pstart(pid),
                            io_sus=old.get("io_sus"), oom0=old.get("oom0"), cpu_fit=old.get("cpu_fit"), ram_fit=old.get("ram_fit"),
@@ -3345,9 +3358,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                       "cuse": {k: round(v, 3) for k, v in (use if cuse is None else cuse).items()},
                       "contended": bool(contended),
                       "wait": wait_gpu,
-                      "run": self.own_runs(now),
-                      **({"pool": pol["pool"]} if pol.get("pool_hosts") else {})},   # use 只算这个池的成员主机（#683）；池外主机不带
-            "running": [dict(self.job_view(j, now=now), t0=j["t0"], vram=j.get("vram"), excl=j.get("excl"), est_min=j.get("est_min"),
+                      "run": self.own_runs(now, pol), "pool": pol.get("pool")},
+            "running": [dict(self.job_view(j, now=now), pool=j.get("pool", pol.get("pool")), t0=j["t0"], vram=j.get("vram"), excl=j.get("excl"), est_min=j.get("est_min"),
                              cards=shares[id(j)], gpu_s=_M.gpu_seconds(j, now, shares[id(j)]),
                              **({"cpu_s": round((j.get("use") or {})["cpu_s"], 1)} if (j.get("use") or {}).get("cpu_s") is not None else {}),
                              oom0=j.get("oom0"), fc0=j.get("fc0"), owner_gpu=j.get("owner_gpu"), wait=j.get("wait"), cpus=j.get("cpus"), io=j.get("io"),

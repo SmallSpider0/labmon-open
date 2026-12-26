@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from fixtures import isolated
+from fixtures import isolated, usage_row
 from tests.sizes import SmallTest, MediumTest
 from worker.helpers import UnitBase, gpu_info, running_entry
 from labmon import store, collect, overview
@@ -305,6 +305,131 @@ class GpuSeconds(UnitBase, SmallTest):
         self.assertEqual((self.w.prev_since, self.w.pool_holds, self.w.excl_hold), ({}, [], {}))
 
 
+class PoolLedger(UnitBase, SmallTest):
+    def setUp(self):
+        super().setUp()
+        self.hosts.freeze(round(self.hosts.now()))
+        self.cards(40960, total=40960)
+        Path(self.m.SLOTS).mkdir(parents=True, exist_ok=True)
+
+    def policy(self, w, pool, *hosts):
+        self.hosts.sched(w.host, {"pool": pool, "pool_hosts": list(hosts)} if pool else {})
+        return w.policy()
+
+    def grant(self, pool):
+        self.policy(self.w, pool)
+        self.w._contended = True
+        self.w.grant(self.req(ngpu=1, vram=40), self.w.info["gpus"])
+        return self.hosts.advance(10)
+
+    def test_finished_before_move(self):
+        now = self.grant("A")
+        self.w.finish("r")
+        self.w.reload_hist()
+        a = self.hosts.worker("a")
+        pol_a = self.policy(a, "A")
+        for ledger in a.share_parts(now, pol_a)[1:]:
+            self.assertAlmostEqual(ledger["p"] * 3600, 10, delta=0.01)
+        for ledger in a.share_parts(now + pol_a["hl"], pol_a)[1:]:
+            self.assertAlmostEqual(ledger["p"] * 3600, 5, delta=0.01)
+        self.assertEqual(self.m.load_jsonl(self.w.p.usage)[0]["pool"], "A")
+        for pool in ("B", None):
+            self.assertEqual(self.w.share_pair(now, self.policy(self.w, pool)), ({}, {}))
+
+    def test_outside_then_join(self):
+        now = self.grant(None)
+        pol = self.policy(self.w, "B")
+        self.assertEqual(self.w.share_pair(now, pol, True), ({}, {}))
+        self.w.finish("r")
+        self.w.reload_hist()
+        self.assertIsNone(self.w.hist[0]["pool"])
+        self.assertEqual(self.w.share_pair(now, pol), ({}, {}))
+        for ledger in self.w.share_pair(now, self.policy(self.w, None)):
+            self.assertGreater(ledger["p"], 0)
+
+    def test_old_and_explicit_rows_expire_separately(self):
+        now = self.hosts.now()
+        old = usage_row("j", "old", now - 60, now, cards=1)
+        self.hosts.usage("t", [old, dict(old, project="empty", pool=""), dict(old, project="a", pool="A")])
+        self.hosts.usage("other", [dict(old, project="far"), dict(old, project="b", pool="B")])
+        self.w.reload_hist()
+        for pool, expected in (("A", {"a", "old"}), ("B", {"b", "old"}), (None, {"empty", "old", "far"})):
+            for ledger in self.w.share_pair(now, self.policy(self.w, pool)):
+                self.assertEqual(set(ledger), expected)
+        pol = self.policy(self.w, "A")
+        self.w.share_parts(now, pol)
+        acc = self.w.hacc
+        self.hosts.usage("other", [dict(old, project="added", pool="A")])
+        self.w.reload_hist()
+        for ledger in self.w.share_parts(now + 7 * 86400, pol)[1:]:
+            self.assertEqual(set(ledger), {"a", "added"})
+        self.assertIs(self.w.hacc, acc)
+        self.assertEqual(self.w.share_parts(now + 30 * 86400, pol)[1:], ({}, {}))
+
+    def test_running_across_move_and_restart(self):
+        now = self.grant("A")
+        w = self.w
+        w.update_cspans(now, True)
+        pol = self.policy(w, "B", "other")
+        self.assertFalse(w.is_contended(now, dict(pol, own={"p": "u", "q": "v"}), [{"project": "q", "ngpu": 1, "name": "next"}]))
+        w.write_status([], [], {}, pol, {}, now)
+        peer = self.hosts.worker("other")
+        self.assertEqual(peer.share_pair(now, self.policy(peer, "B", "t"), True), ({}, {}))
+        sim = self.m.forecast._SimRunner(now, w.snapshot({}, now=now), [], set(), pol=pol, cuse={})
+        self.assertEqual((sim._used(), sim._cused(True)), ({}, {}))
+        self.assertEqual(sim.S["jobs"][0]["gpus"], ["GPU-a"])
+        Path(self.m.SLOTS, "1.req").write_text(json.dumps({"pid": 1, "name": "u", "project": "p"}))
+        restarted = self.hosts.worker("t")
+        restarted.info = w.info
+        restarted.policy()
+        with patch.object(self.m, "cmdline", return_value="job"):
+            restarted.slot_reqs()
+        restarted.update_cspans(self.hosts.advance(10), True)
+        restarted.finish("slot:1")
+        row = self.m.load_jsonl(w.p.usage)[0]
+        self.assertEqual(row["pool"], "A")
+        self.assertEqual(row["c_gpu_s"], 10)
+
+    def test_peer_snapshot_from_previous_pool(self):
+        now = self.hosts.now()
+        self.hosts.status("other", share={"pool": "A", "wait": ["q"], "run": [["p", 1, now - 10, now + 10]]})
+        for pool in ("B", None):
+            pol = self.policy(self.w, pool, "other")
+            self.assertEqual(self.w.share_pair(now, pol, True), ({}, {}))
+            self.assertEqual(self.w.peer_wait_projs(pol), set())
+
+    def test_queue_completion_on_adopt(self):
+        pol = self.policy(self.w, "A")
+        q, = self.hosts.queues({"q": ["job|true"]}, project="p")
+        now = self.hosts.now()
+        j = running_entry("job", "p", ["GPU-a"], t0=now - 10, vram=40, key=q["key"])
+        j["q"] = q
+        self.w._contended = True
+        self.w._add_running(j, new=True)
+        self.w.write_status([q], [], {}, pol, {}, now)
+        Path(q["state"]).mkdir(parents=True, exist_ok=True)
+        Path(q["state"], "job.rc").write_text("0")
+        restarted = self.hosts.worker("t")
+        restarted.info = self.w.info
+        pol = self.policy(restarted, "B")
+        with patch.object(self.m, "alive", return_value=False):
+            restarted.adopt(q, ("job", j["pid"], j["t0"], "t"))
+        restarted.reload_hist()
+        self.assertEqual(restarted.hist[0]["pool"], "A")
+        self.assertGreater(restarted.hist[0]["c_gpu_s"], 0)
+        self.assertEqual(restarted.share_pair(now, pol), ({}, {}))
+
+    def test_standalone_skips_foreign_and_forwarded_rows(self):
+        now = self.hosts.now()
+        row = usage_row("j", "p", now - 60, now, cards=1, pool=None)
+        self.hosts.usage("other", [row])
+        Path(self.w.p.hist_shared).write_text(json.dumps({"rows": [dict(row, host="other")]}))
+        self.w.standalone = True
+        self.w.reload_hist()
+        self.assertEqual([r.get("shared_hist") for r in self.w.hist], [True])
+        self.assertEqual(self.w.share_pair(now, self.w.policy()), ({}, {}))
+
+
 class BoardSeconds(UnitBase, MediumTest):
     def test_board_roundtrip(self):
         state = isolated(self)
@@ -312,10 +437,12 @@ class BoardSeconds(UnitBase, MediumTest):
         self.cards(40960, total=40960)
         j = running_entry("task", "p", ["GPU-a"], t0=now - 3600, vram=10)
         j["use"]["util_mean"] = 40
+        j["pool"] = "A"
         self.w.running = {"task": j}
         self.w.gpu_sample(now)
         self.assertEqual(store.running_job_totals(dict(j, cards=0), self.w.info, now)[0][2], 0.4)
         rec = self.w.usage_rec(j, "0", None, False)
+        self.assertEqual(rec["pool"], "A")
         rec["cards"] = 1
         overview._keep_usage(state, "h", [rec], now, {"GPU-a": 0})
         row = store.query_usage(host="h")[0][1]

@@ -344,11 +344,11 @@ def _backlog_share(worker, now, pol, speers) -> Optional[dict]:
         return None
     expanded = dict(pol, pool_hosts=sorted(orig.union(extra)))
     pool = copy(worker)
-    pool.hacc, pool.hcacc, pool.hacc_at, pool.hacc_hosts = getattr(worker, "_bl_hacc", None) or (None,) * 4
+    pool.hacc, pool.hcacc, pool.hacc_at, pool.hacc_hosts, pool.hacc_pool = getattr(worker, "_bl_hacc", None) or (None,) * 5
     _isolate_share(pool)
     runs, use, cuse = pool.share_parts(now, expanded)
-    worker._bl_hacc = (pool.hacc, pool.hcacc, pool.hacc_at, pool.hacc_hosts)
-    fallback = [row for h in extra if h not in worker.peer_by
+    worker._bl_hacc = (pool.hacc, pool.hcacc, pool.hacc_at, pool.hacc_hosts, pool.hacc_pool)
+    fallback = [row for h in worker.share_peers(extra, expanded) if h not in worker.peer_by
                 for row in ((worker.peer_st[h].get("share") or {}).get("run") or ())]
     return dict(hosts=tuple(sorted(extra)), pol=expanded, runs=runs, fallback=fallback, use=use, cuse=cuse,
                 wait=worker.peer_wait_projs(expanded), hist=_share_signatures(pool))
