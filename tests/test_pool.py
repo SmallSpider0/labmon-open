@@ -1967,6 +1967,9 @@ member_weights = { testmember = 4 }
         self.assertEqual(next(r for r in rows if r["user"] == "testmember")["projects"], {"pending": {"running": 0, "queued": 1}})
         filtered = P.summary(snap, admin, exclude_projs={"pending"})
         self.assertTrue(all(r["projects"] == {} for r in filtered["pools"][0]["user_stats"]))
+        CF.save_pool("pa", hosts=["h1", "h2"], members=["testpeer"])
+        retired = next(r for r in P.summary(snap, admin)["pools"][0]["user_stats"] if r["user"] == "testmember")
+        self.assertEqual((retired["queued"], retired["weight"]), (1, 0))
 
     def test_failed_sync_keeps_saved_weight(self):
         self.send.side_effect = [(False, "失败"), (True, "")]
@@ -1974,6 +1977,25 @@ member_weights = { testmember = 4 }
         self.assertEqual(code, 200)
         self.assertIn("1 台主机待同步", json.loads(raw)["msg"])
         self.assertEqual(CF.pools()["pa"]["member_weights"]["testmember"], 2.5)
+
+    def test_removed_member_keeps_live_jobs_without_weight(self):
+        PJ.put_config("busy", 'id = "busy"\n', owner="testpeer")
+        host = make_host_entry("h1", busy_gpus=1, running=[{"project": "busy", "name": "job", "gpus": ["GPU-h1-0"]}])
+        old = P.tick([host], [], 1700000000)
+        CF.save_pool("pa", hosts=["h1", "h2"], members=["testmember"])
+        self.assertEqual(memory_request(self.path, self.admin, body={**self.body, "user": "testpeer"})[0], 400)
+        admin = who("testadmin", "admin")
+        for snap in (old, P.tick([host], [], 1700000000)):
+            pool = P.summary(snap, admin)["pools"][0]
+            row = next(r for r in pool["user_stats"] if r["user"] == "testpeer")
+            self.assertEqual((row["running"], row["gpus"], row["weight"], row["deserved"]), (1, 1, 0, 0))
+            self.assertEqual(row["projects"], {"busy": {"running": 1, "queued": 0}})
+            self.assertEqual((pool["active_w"], pool["total_w"]), (0, 1))
+            self.assertNotIn("testpeer", pool["members"])
+            self.assertEqual(pool["member_weights"], {})
+        self.assertEqual(old["pools"][0]["total_w"], 3)
+        idle = P.summary(P.tick([], [], 1700000000), admin)["pools"][0]
+        self.assertEqual([r["user"] for r in idle["user_stats"]], ["testmember"])
 
     def test_remove_member_reports_weight_cleanup(self):
         snap = P.tick([], [], 1700000000)

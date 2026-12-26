@@ -6048,6 +6048,22 @@ function registerRecoverPolicy(ctx) {
     const A = accCtx(mkSnap(), admMe, "#/pool/public/pool-a");
     const tblOf = h => (h.split('<table class="schtbl">')[1] || "").split("</table>")[0];
 
+    // 退池后仍能查看占用和展开任务，调其他成员的权重也不能给退池成员分配份额。
+    const retired = mkSnap(), retiredPool = retired.pool.pools[0];
+    retiredPool.members = [];
+    retiredPool.member_weights = {};
+    retiredPool.shares = retiredPool.shares.slice(0, 1);
+    Object.assign(retiredPool.user_stats[1], {weight: 0, deserved: 0, deserved_pct: 0});
+    const R = accCtx(retired, admMe, "#/pool/public/pool-a");
+    const retiredTable = tblOf(page(R, "#/pool/public/pool-a"));
+    has(retiredTable, "Alice"); has(retiredTable, "人员 ×0"); has(retiredTable, "占 2 卡 · 运行 1");
+    has(retiredTable, 'data-pmw="pwu" data-v="boss"');
+    ok(!retiredTable.includes('data-v="alice"'), "退池成员不得显示调权按钮");
+    run(R, 'schedGrpToggle("pool-a:alice")');
+    has(tblOf(el(R, "view").innerHTML), 'href="#/p/proj-ext"');
+    run(R, 'poolApplyMemberWeight(D.pool.pools[0], "boss", 3, {boss: 3})');
+    ok(run(R, 'D.pool.pools[0].total_w === 3 && D.pool.pools[0].user_stats[1].deserved === 0'), "退池成员不参与份额分配");
+
     // 1. 切换池 A / 池 B：严格隔离成员、权重与份额，绝不混入无权外池成员或全站 D.sched 行
     const htmlA = page(A, "#/pool/public/pool-a");
     const schA = tblOf(htmlA);

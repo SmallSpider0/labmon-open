@@ -105,6 +105,8 @@ const schedBtns = p => { const bs = [schedFlag(p, "focus"), schedFlag(p, "paused
 // 共有型算力池：独立页（poolPage，#/pool）与管理员新建/编辑抽屉（poolDrawer，#/pool/new、#/pool/edit/<id>）；总览页水位条并入「主机概况」（home.js 的 homePoolStrip）。
 // 池管理严格仅限内网管理员（canPoolManage），公网灰显提示不开放；非池成员普通用户 D.pool 为 null 且隐藏入口。
 const canPoolManage = (p = null) => LIVE && !!ME?.admin && ME.entry === "lan" && !!ME.scopes?.includes("admin") && (!p || !isReadonlyPool(p));
+// 退池后仍有任务的行权重为 0，缺权重才按默认值展示。
+const poolStatWeight = r => r?.weight === 0 ? 0 : (Number(r?.weight) > 0 ? Number(r.weight) : 1);
 const canPoolMemberWeight = p => !!(p && !p.sharedHost && canPoolManage(p) && !LANOFF() && D.server?.role !== "standby");
 const poolLanTip = () => t("admin.pool_lan_tip");
 const demoteLanTip = () => t("admin.sched_dem_lan_tip");
@@ -1859,7 +1861,7 @@ function poolAdminViewData(p) {
       gpus,
       running,
       queued,
-      weight: Number(r.weight) > 0 ? Number(r.weight) : 1,
+      weight: poolStatWeight(r),
       deserved: Math.max(0, Number(r.deserved || 0)),
       active: typeof r.active === "boolean" ? r.active : gpus > 0,
       admin: !!r.admin,
@@ -3060,7 +3062,7 @@ function poolApplyMemberWeight(pool, userLow, effW, memberWeights) {
     for (const r of pool.user_stats) {
       if (!r || typeof r !== "object") continue;
       if (String(r.user || "").toLowerCase() === userLow) r.weight = effW;
-      const rw = Number(r.weight) > 0 ? Number(r.weight) : 1;
+      const rw = poolStatWeight(r);
       totW += rw;
       if (r.active) actW += rw;
       if (r.deserved_pct != null) {
@@ -3073,7 +3075,7 @@ function poolApplyMemberWeight(pool, userLow, effW, memberWeights) {
     const cTotW = [...compByKey.values()].reduce((a, v) => a + v, 0);
     for (const r of pool.user_stats) {
       if (!r || typeof r !== "object") continue;
-      const rw = Number(r.weight) > 0 ? Number(r.weight) : 1;
+      const rw = poolStatWeight(r);
       r.deserved = poolGpus > 0 && totW > 0 ? +(poolGpus * rw / totW).toFixed(1) : 0;
       if (r.deserved_pct != null && cTotW > 0) r.deserved_pct = +(100 * rw / cTotW).toFixed(2);
     }
@@ -3097,6 +3099,7 @@ async function poolMemWSet(pid, user, w) {
   const norm = +(Number(w).toFixed(3));
   if (!Number.isFinite(norm) || norm <= 0 || norm > 1000) return;
   const curRow = (pool.user_stats || []).find(r => String(r.user || "").toLowerCase() === low);
+  if (!poolStatWeight(curRow)) return;
   const curW = Number(curRow?.weight) > 0 ? Number(curRow.weight) : (Number(pool.member_weights?.[low]) > 0 ? Number(pool.member_weights[low]) : 1);
   if (Math.abs(norm - curW) < 1e-9) return;
   PMW_BUSY.add(key);
@@ -3143,6 +3146,7 @@ function poolMemWAct(act, d) {
   const pool = (D.pool?.pools || []).find(x => x && x.id === pid);
   if (!pool || !canPoolMemberWeight(pool)) return;
   const row = (pool.user_stats || []).find(r => String(r.user || "").toLowerCase() === low);
+  if (!poolStatWeight(row)) return;
   const curW = Number(row?.weight) > 0 ? Number(row.weight) : (Number(pool.member_weights?.[low]) > 0 ? Number(pool.member_weights[low]) : 1);
   if (act === "pwe") {
     PMW_EDIT = {pid, user: low, val: wtxt(curW)};
@@ -3215,9 +3219,9 @@ function memberSchedCard(pool) {
       + `<td class="r sm mut nw" data-label="${colTot}">—</td>${actHtml}</tr>`;
   };
   const body = rows.map(r => {
-    const w = Number(r.weight) > 0 ? Number(r.weight) : 1;
+    const w = poolStatWeight(r);
     const userLow = String(r.user || "").toLowerCase();
-    const pwCellHtml = canEditMemW && userLow
+    const pwCellHtml = canEditMemW && w > 0 && userLow
       ? memberWeightCapHtml({user: userLow, name: r.name, weight: w}, {
         editW: PMW_EDIT, can: true, busy: PMW_BUSY.has(poolMemWKey(pool.id, userLow)),
         dataAttr: "data-pmw", winAttr: "data-pmwin", compact: true, pid: pool.id,

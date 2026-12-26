@@ -3104,12 +3104,21 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
                     us_obj = p.get("user_stats")
                     if isinstance(us_obj, list):
                         allowed = CF.weight_users(cfg, users_map=accounts)
-                        np["user_stats"] = [
-                            {**r, "projects": {k: v for k, v in (r.get("projects") or {}).items()
-                                               if not exclude_projs or k not in exclude_projs}}
-                            for r in us_obj if isinstance(r, dict) and r.get("user") in allowed
-                        ]
-                        if len(np["user_stats"]) != len(us_obj):
+                        rows = []
+                        revoked = False
+                        for r in us_obj:
+                            if not isinstance(r, dict):
+                                continue
+                            if r.get("user") not in allowed:
+                                revoked = True
+                                # 退池前的快照仍有旧权重，只保留实际任务与占用。
+                                if not any((r.get(k) or 0) > 0 for k in ("running", "gpus", "queued")):
+                                    continue
+                                r = {**r, "weight": 0}
+                            rows.append({**r, "projects": {k: v for k, v in (r.get("projects") or {}).items()
+                                                           if not exclude_projs or k not in exclude_projs}})
+                        np["user_stats"] = rows
+                        if revoked:
                             np["active_w"], np["total_w"] = _member_entitlements(np["user_stats"], p.get("gpus") or 0)
                             np["shares"] = pool_shares(cfg, users_map=accounts)
                             np["member_weights"] = CF.effective_weights(cfg, cfg.get("member_weights") or {}, users_map=accounts)
