@@ -460,6 +460,14 @@ class KeepaliveMixin:
         return {int(g["i"]): g["uuid"] for g in (self.info.get("gpus") or []) if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None}
 
     def _ka_pidf(self, on):
+        try:
+            self._sync_ka_pid(on)
+            return True
+        except OSError as e:
+            self.ka_why = self._tmp_failed() if _P.path_under(self.ka_reg, "/tmp") else "保活登记失败：%s" % e.strerror
+            return False
+
+    def _sync_ka_pid(self, on):
         pidf = os.path.join(self.ka_reg, "pid")
         if on:
             if _C.read(pidf) != str(os.getpid()):
@@ -579,13 +587,19 @@ class KeepaliveMixin:
         cmd = ["bash", _C.KA_SH, action] + ([str(int(i)) for i in sorted({int(x) for x in gpus})] if gpus is not None else [])
         if action == "start":
             # 旧脚本的后台进程可能同时继承标准输出和错误，避免等管道关闭。
-            with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-                result = subprocess.run(cmd, env=env, stdout=out, stderr=err, text=True)
-                out.seek(0)
-                err.seek(0)
-                result.stdout = out.read().decode("utf-8", "replace")
-                result.stderr = err.read().decode("utf-8", "replace")
-                return result
+            try:
+                with tempfile.TemporaryFile(dir="/tmp") as out, tempfile.TemporaryFile(dir="/tmp") as err:
+                    try:
+                        result = subprocess.run(cmd, env=env, stdout=out, stderr=err, text=True)
+                    except OSError as e:
+                        return subprocess.CompletedProcess(cmd, 1, "", "保活脚本执行失败：%s" % e)
+                    out.seek(0)
+                    err.seek(0)
+                    result.stdout = out.read().decode("utf-8", "replace")
+                    result.stderr = err.read().decode("utf-8", "replace")
+                    return result
+            except OSError as e:
+                return subprocess.CompletedProcess(cmd, 1, "", "%s（%s）" % (self._tmp_failed(), e.strerror or type(e).__name__))
         return subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE if action == "stop" else subprocess.DEVNULL, text=True)
 
     def ka_stop(self, gpus=None):
@@ -789,7 +803,8 @@ class KeepaliveMixin:
         u2i = self._ka_uuid_map()
         if target <= set(self.ka_stop_by) and not any(g.get("owner") == "keepalive" and (len(all_set) <= 1 or u2i.get(g.get("uuid")) in target) for g in self.gp):
             return None
-        self._ka_pidf(True)
+        if not self._ka_pidf(True):
+            return self.ka_why, False
         ks_before, tried = self.ka_stuck(), self._ka_tried()
         by = self.ka_groups_by_gpu()
         rehomed = dict(getattr(self, "_ka_rehomed", None) or {})
@@ -859,7 +874,8 @@ class KeepaliveMixin:
         need_set = ({int(i) for i in need_gpu} & all_set) if isinstance(need_gpu, (set, list, tuple)) else (set(all_set) if need_gpu else set())
         idle_set, single = all_set - need_set, len(all_cards) <= 1
         u2i, i2u, now = self._ka_uuid_map(), self._ka_idx_to_uuid(), _C.time.time()
-        self._ka_pidf(bool(need_set))
+        if not self._ka_pidf(bool(need_set)):
+            return
         for c in idle_set:
             self.ka_stop_by.pop(c, None)
         if not self.ka_stop_by:

@@ -627,7 +627,7 @@ function hostCard(h, opts = {}) {
       else if (st.kind === "phase") notes.push(it("hourglass", `<span style="color:var(--warn);font-weight:600">${esc(t("member.home_eph_phase_note", {detail: st.detail}))}</span>`, st.tip));
     } else {
       const wda = workDiskAlertState(h);
-      if (wda?.kind === "gate") notes.push(it("db", `<b style="color:var(--bad)">${esc(t("member.home_disk_gate_hit"))}</b> <span class="mut">${esc(wda.dg.why || t("member.home_disk_gate_default"))}</span>`));
+      if (wda?.kind === "gate") notes.push(it("db", `<b style="color:var(--bad)">${esc(t("member.home_disk_gate_hit"))}</b> <span class="mut">${esc(diskGateWhy(wda.dg, t("member.home_disk_gate_default")))}</span>`));
       if (h.pool_id) notes.push(it("zap", t("member.home_pool_link_line", {
         link: `<a href="#/pool/public/${encodeURIComponent(h.pool_id)}">${esc(h.pool_label || h.pool_id)}</a>`,
         mode: `<span class="mut">${esc(h.pool_exclusive ? t("member.home_pool_mode_excl_desc") : t("member.home_pool_mode_open_desc"))}</span>`,

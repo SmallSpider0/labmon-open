@@ -192,7 +192,7 @@
 | 180 | 临时主机 | `ephemeral.py`、`users._ended_view` | [→](concepts/colab.md#c180) |
 | 181 | GPU 主机的保底 CPU 核 | worker `job_ngpu`、`snap_ngpus`、`gpu_cpu_reserve` | [→](concepts/worker.md#c181) |
 | 182 | 独立主机跨机历史转送与隔离 | `overview._keep_usage` + `overview._hist_payload` 经 `overview.fetch` `put` 下发 `hist_shared.json` | [→](concepts/worker.md#c182) |
-| 183 | 独立主机本地工作盘准入闸门（含滞回） | `worker/measure.py` `MeasureMixin.disk_events` | [→](concepts/worker.md#c183) |
+| 183 | 临时盘与工作盘准入闸门（含滞回） | `worker/measure.py` `MeasureMixin.disk_events` | [→](concepts/worker.md#c183) |
 | 184 | 独立主机本地工作盘扫描、成员分组 | worker `worker/disk.py` `WorkDisk` | [→](concepts/access.md#c184) |
 | 185 | 自管本地缓存/临时目录清理 | `Worker.expire_scratch` | [→](concepts/worker.md#c185) |
 | 186 | 外部主机双入口配置 | `exthost.py`、`account.js` | [→](concepts/fleet.md#c186) |

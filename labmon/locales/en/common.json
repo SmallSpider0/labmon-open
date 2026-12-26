@@ -595,6 +595,7 @@
   "hst_borrow_ret": "Returning borrow; new jobs paused",
   "hst_drain_why": "Draining; new jobs paused",
   "hst_mem_gate": "Memory gate active; new jobs paused",
+  "hst_disk_tmp": "Local temporary storage is low on inodes or unwritable. New jobs paused.",
   "hst_disk_gate": "Local work disk low; new jobs paused",
   "hst_ho_tip": "{txt}\nHandoff ends: {ts}",
   "hst_eph_age": ", reported {s}s ago",

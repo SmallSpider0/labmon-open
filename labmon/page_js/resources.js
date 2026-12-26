@@ -130,7 +130,7 @@ function storageChip(sg, sh, loc, lb, wd) {
     const lines = [t("member.page_st_wd_hdr", {root: wd.root}),
       t("member.page_st_wd_used", {b: GB(wd.b), d24: dGB(wd.d24)}),
       t("member.page_st_wd_free", {free: GB(wd.free), tot: GB(wd.total), warn: wd.warn_gb, stop: wd.stop_gb})];
-    if (gOn) lines.push(t("member.page_st_wd_gate", {why: wd.disk_gate.why || t("member.page_st_wd_gate_def")}));
+    if (gOn) lines.push(t("member.page_st_wd_gate", {why: diskGateWhy(wd.disk_gate, t("member.page_st_wd_gate_def"))}));
     if (wd.reclaimable?.length) lines.push(t("member.page_st_wd_recl", {list: wd.reclaimable.map(x => `${x.u || x.path} ${GB(x.b)} GiB`).join(t("member.page_list_sep"))}));
     if (loc) lines.push(t("member.page_st_wd_loc", {cache: f1((loc.cache || 0) / GIB, 2), scratch: f1((loc.scratch || 0) / GIB, 2)}));
     const label = t("member.page_st_wd_chip", {b: GB(wd.b), free: Math.round((wd.free || 0) / GIB)}) + (gOn ? t("member.page_st_wd_gate_sfx") : "");

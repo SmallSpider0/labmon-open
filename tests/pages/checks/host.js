@@ -589,6 +589,10 @@ module.exports = function register(ctx) {
     const CE = ovCtx(SE, RR);
     CE.RTAB = "lw";
     clean(page(CE, "#/host/ext-4090"), "恶意 work_disk 转义");
+    const tmp = SE.hosts.find(x => x.id === ext.id);
+    tmp.status.disk_gate = {on: true, tmp: true};
+    tmp.work_disk = null;
+    has(page(ovCtx(SE, RR), "#/host/" + ext.id), "本地临时盘 inode 不足或不可写");
     // 项目页 storageChip 独立主机分支
     const PS = JSON.parse(JSON.stringify(PJ));
     PS.storage = {...(PS.storage || {}), standalone: {"srv-a": {root: "/home/u/work", b: 12 * 2 ** 30, d24: 2 ** 30, free: 8 * 2 ** 30, total: 500 * 2 ** 30, warn_gb: 20, stop_gb: 10, low: true, disk_gate: wd.disk_gate, reclaimable: wd.reclaimable}}};

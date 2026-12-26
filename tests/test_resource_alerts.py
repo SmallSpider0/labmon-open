@@ -36,6 +36,13 @@ class ResourceAlertTest(MediumTest):
                     msg.sent(["admin"])
         return msgs
 
+    def test_tmp_gate(self):
+        fields = dict(waiting=self.wait, disk_gate={"on": True, "tmp": True, "why": self.secret})
+        self.assertFalse(self.sample(0, **fields))
+        msg = str(self.sample(600, **fields))
+        self.assertIn("本地临时盘", msg)
+        self.assertNotIn("工作盘", msg)
+
     def test_gates_and_gpu(self):
         bad = dict(waiting=self.wait, gate={"on": True}, disk_gate={"on": True, "why": self.secret},
                    info={"gpus_stale": True, "gpus": self.gpu})

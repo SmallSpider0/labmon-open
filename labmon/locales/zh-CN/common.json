@@ -595,6 +595,7 @@
   "hst_borrow_ret": "借用归还中，不再放新任务",
   "hst_drain_why": "drain 中，不再放新任务",
   "hst_mem_gate": "内存闸门已触发，暂停放行新任务",
+  "hst_disk_tmp": "本地临时盘 inode 不足或不可写，已暂停接新任务",
   "hst_disk_gate": "本地工作盘空间不足，已暂停放行新任务",
   "hst_ho_tip": "{txt}\n交棒截止：{ts}",
   "hst_eph_age": "，{s} 秒前上报",

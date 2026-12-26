@@ -412,7 +412,7 @@ function projCell(j, {title = false} = {}) {
 // 独立主机本地工作盘告警状态唯一判定（#114、#775）：alertsOf、hostsCustomTab 摘要条与 hostCard 共用
 function workDiskAlertState(h) {
   const dg = h?.status?.disk_gate?.on ? h.status.disk_gate : h?.work_disk?.disk_gate, wd = h?.work_disk;
-  if (dg?.on) return {kind: "gate", level: "bad", dg, msg: t("common.core_wd_gate", {host: h.label, why: dg.why || t("common.core_wd_gate_def")})};
+  if (dg?.on) return {kind: "gate", level: "bad", dg, msg: t("common.core_wd_gate", {host: h.label, why: diskGateWhy(dg, t("common.core_wd_gate_def"))})};
   if (wd?.low) return {kind: "low", level: "bad", wd, msg: t("common.core_wd_low", {host: h.label, root: wd.root, free: GB(wd.free), warn: wd.warn_gb})};
   if (wd?.quota_warn) return {kind: "quota", level: "warn", wd, msg: t("common.core_wd_quota", {host: h.label, root: wd.root, used: GB(wd.work_b), quota: wd.quota_gb})};
   return null;

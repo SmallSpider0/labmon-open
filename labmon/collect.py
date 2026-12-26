@@ -1506,8 +1506,13 @@ def _attach_worker_summary(h: dict, hd: dict, w_hosts: dict) -> None:
                 hd["draining"] = True
             if (wst_s.get("gate") or {}).get("on"):
                 hd["mem_gate"] = True
-            if (wst_s.get("disk_gate") or {}).get("on") or ((we_state.get("work_disk") or {}).get("disk_gate") or {}).get("on"):
-                hd["disk_gate"] = True
+            for src in (wst_s, we_state.get("work_disk") or {}):
+                dg = src.get("disk_gate") or {}
+                if dg.get("on"):
+                    hd["disk_gate"] = True
+                    if dg.get("tmp"):
+                        hd["disk_tmp"] = True
+                    break
 
 
 HISTORY_WINDOW_S = 24 * 3600
@@ -4284,7 +4289,10 @@ def _storage(cfg: dict, snap: dict, glob_snap: dict, t: float) -> None:
         low = bool(dg.get("on")) or (free is not None and warn_gb and free < warn_gb * GIB) or (quota_gb and wb is not None and wb >= 0.85 * quota_gb * GIB)
         if not low:
             continue
-        if dg.get("on"):
+        if dg.get("tmp"):
+            short = i18n.notice("disk_tmp", host=sw.get("label") or hid)
+            full = f"{short}；请检查本地临时盘的 inode 余量和写权限"
+        elif dg.get("on"):
             short = i18n.notice("disk_gate", host=sw.get("label") or hid)
             full = f"{sw.get('label') or hid}：{dg.get('why') or short}；可用 labmon worker clean {hid} --project {cfg['id']} 预览清理自管缓存，删 projects/ 旧产物前先问用户"
         elif quota_gb and wb is not None and wb >= 0.85 * quota_gb * GIB:

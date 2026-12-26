@@ -669,6 +669,13 @@ def tell_removed(old_pool: dict, *, old_pools: dict[str, dict] | None = None) ->
             tell(proj_id, "pool", msg)
 
 
+def _disk_gated(st: dict | None) -> bool:
+    return bool(((st or {}).get("disk_gate") or {}).get("on"))
+
+
+_DISK_WAIT = ("disk_gate", "匹配主机的磁盘闸门已触发，等待恢复")
+
+
 def _sched_gpus(st: dict | None) -> list[dict]:
     if not st:
         return []
@@ -689,7 +696,7 @@ def _host_gpu_card_flags(st: dict) -> dict:
            for pos, g in enumerate(gs) if isinstance(g, dict) and g.get("uuid") is not None}
     held_u: set[str] = set()
     held_idx: set[str] = set()
-    hold_all = False
+    hold_all = _disk_gated(st)
     # 留卡排空（原始 holds/gholds 含 excl=="host" 与脱敏 hold_summary）统一复用唯一实现 users.room_hold_summary，
     # 同时合并 room.hold_summary 以覆盖管理员 exclude_projs 视图中已从原始 holds/gholds 剥离的隐藏项，保证三视角 1:1 等价
     hold_items: list = list(room.get("hold_summary") or ())
@@ -1251,7 +1258,7 @@ def pool_gpu_stats(hviews: list[dict]) -> dict:
         online = bool(h.get("online"))
         drain = bool(h.get("drain"))
         fg = int(h.get("free_gpus") or 0) if online else 0
-        if online and not drain:
+        if online and not drain and not h.get("disk_gate"):
             sched_free += fg
             max_free = max(max_free, fg)
         ng = int(h.get("gpus") or 0)
@@ -1266,7 +1273,7 @@ def pool_gpu_stats(hviews: list[dict]) -> dict:
             row["online"] += 1
             if drain:
                 row["drain"] += 1
-            else:
+            elif not h.get("disk_gate"):
                 row["sched"] += 1
                 if fg > 0:
                     row["free_hosts"] += 1
@@ -1463,7 +1470,7 @@ def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | Non
         return "model", WP.JOINT_ERRORS["model"]
     if not gpu_n or gpu_n <= 0 or not consumers:
         return None, None
-    unknown = offline = drain = missing = False
+    unknown = offline = drain = missing = gated = False
     for h in consumers:
         e = by_host.get(h) or {}
         st = e.get("status") or {}
@@ -1478,6 +1485,9 @@ def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | Non
             unknown = True
         if sum(1 for v in totals if v and (not floor or v >= need_mb(floor))) < gpu_n:
             continue
+        if _disk_gated(st):
+            gated = True
+            continue
         if check:
             profile = _profile_status(st, check, gpu_n)
             if profile != "history":
@@ -1487,6 +1497,8 @@ def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | Non
         if not _has_override(st, "drain", now):
             return None, None
         drain = True
+    if gated:
+        return _DISK_WAIT
     if drain:
         return "drain", "匹配规格的主机正在排空"
     if offline:
@@ -1548,19 +1560,16 @@ def _pool_gpu_classifier(index: _PoolQueueIndex, by_host: _Hosts, hviews: list[d
         if not isinstance(gpu_n, int) or isinstance(gpu_n, bool) or gpu_n <= 0:
             return None, None
         proj = str(project) if project else None
-        if any(on and not dr and ng >= gpu_n and _member_allows(st, proj) for _, ng, on, dr, st in member_caps):
-            return None, None
         proj_aids = [(hid, ng, dr, st) for hid, ng, dr, st in aid_caps if _aid_allows(st, proj)]
-        if any((not dr) and ng >= gpu_n for _, ng, dr, _ in proj_aids):
+        matches = [(dr, st) for _, ng, on, dr, st in member_caps if on and ng >= gpu_n and _member_allows(st, proj)]
+        matches.extend((dr, st) for _, ng, dr, st in proj_aids if ng >= gpu_n)
+        if any(not dr and not _disk_gated(st) for dr, st in matches):
             return None, None
-        fit_members = [
-            (hid, ng, on, dr)
-            for hid, ng, on, dr, st in member_caps
-            if ng >= gpu_n and (not on or _member_allows(st, proj))
-        ]
-        if any(on and dr for _, _, on, dr in fit_members) or any(dr and ng >= gpu_n for _, ng, dr, _ in proj_aids):
+        if any(_disk_gated(st) for _, st in matches):
+            return _DISK_WAIT
+        if matches:
             return "drain", f"匹配规格（需 {gpu_n} 卡）的主机当前处于维护/排空（drain），恢复放行后自动认领"
-        if any(not on for _, _, on, _ in fit_members):
+        if any(not on and ng >= gpu_n for _, ng, on, _, _ in member_caps):
             return "offline", f"匹配规格（需 {gpu_n} 卡）的主机当前离线，恢复上线后自动认领"
         if any((not on) and ng <= 0 for _, ng, on, _, _ in member_caps):
             return "offline", f"池内有主机离线（规格待恢复探测，需 {gpu_n} 卡），恢复上线后自动认领"
@@ -1603,6 +1612,8 @@ def _pool_queue_plan(index: _PoolQueueIndex, by_host: _Hosts) -> tuple[_Rows, _P
                 dk = (p, pk, n)
                 if dk in plan_shared:
                     continue
+                if j.get("host") and _disk_gated((by_host.get(j["host"]) or {}).get("status")):
+                    j = dict(j, host=None, t0=None, t1=None, gpus=None)
                 plan_seq += 1
                 plan_shared[dk] = {
                     "plan_version": PV.version(st),
@@ -1713,7 +1724,7 @@ def _has_active_pool_member(index: _PoolQueueIndex, hviews: list[dict] | None, n
         if isinstance(hv, dict) and (hv.get("drain") or hv.get("returned"))
     }
     return any(
-        hid in index.pool_host_set and hid not in inactive and not _has_override(st, "drain", now_ts)
+        hid in index.pool_host_set and hid not in inactive and not _disk_gated(st) and not _has_override(st, "drain", now_ts)
         for hid, st in index.consumers
     )
 
@@ -1787,7 +1798,7 @@ def _shared_wait_item(index: _PoolQueueIndex, dk: _JobKey, cands: _Rows, plan_sh
         nr, nr_why = _classify_gpu_nofit(gpu_n, p or rep.get("project"))
         if nr is not None:
             nofit_reason = nr
-            st_code = "nofit"
+            st_code = "paused" if nr == "disk_gate" else "nofit"
             why_txt = nr_why or why_txt
             is_bl = False
             pos_v = None
@@ -1848,7 +1859,7 @@ def _append_planned_jobs(index: _PoolQueueIndex, items: list[dict], seen_shared:
                 nr, nr_why = _classify_gpu_nofit(pinfo.get("gpu_n"), p)
                 if nr is not None:
                     nofit_reason = nr
-                    st_code = "nofit"
+                    st_code = "paused" if nr == "disk_gate" else "nofit"
                     why_txt = nr_why or why_txt
                     is_bl = False
         items.append({
@@ -2055,7 +2066,7 @@ def _joint_items(rows: PV.QueueRows, regs: list[dict], now: float | None) -> dic
         check = joint_spec_key(req or [item.get("gpu_n"), floor], rid, n) if req or not item.get("est_host") else ()
         reason, why = capacity(rid, None, hosts, item.get("gpu_n"), floor, check)
         if reason and not item.get("dep") and not item.get("held"):
-            state = "nofit" if reason in JOINT_NOFIT else "paused" if reason == "drain" else "other"
+            state = "nofit" if reason in JOINT_NOFIT else "paused" if reason in ("drain", "disk_gate") else "other"
             item.update(state=state, backlog=False, nofit_reason=reason, why=why, start=None, pos=None, est_host=None)
         elif not reason and item.get("state") == "nofit":
             # 单台放不下不能覆盖同登记的其他可用主机。
@@ -2143,6 +2154,7 @@ def _host_view(hid: str, hmap: dict[str, dict], by_host: dict[str, dict], t: flo
     util = round(sum(vals) / len(vals), 1) if vals else None
     return {
         "id": hid, "label": label, "returned": returned, "online": online, "down": down,
+        **({"disk_gate": True} if _disk_gated(st) else {}),
         "drain": drain, "deadline": deadline, "lease_end": lease_end,
         "gpus": n_gpu, "free_gpus": free_g, "running": ld["running"], "queued": ld["queued"],
         "until": ld["until"], "util": util,

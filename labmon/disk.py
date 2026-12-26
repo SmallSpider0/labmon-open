@@ -1750,6 +1750,11 @@ def _work_projects(work: dict, local: dict) -> Iterable[tuple[str, dict, dict, i
         yield pid, wp, lp, int(wp.get("b") or 0), int(lp.get("cache") or 0), int(lp.get("scratch") or 0)
 
 
+def public_disk_gate(gate: dict) -> dict:
+    """项目和受限主机只投影准入状态、原因类别与整盘阈值。"""
+    return {k: v for k, v in gate.items() if k not in ("work_gb", "why")}
+
+
 def host_work_disk(e: DB.JsonRow, hcfg: DB.JsonRow | None = None, t: float | None = None) -> WorkDisk | None:
     """独立主机本地工作盘汇总（唯一实现，overview._annotate、disk.project_storage、页面与 labmon disk 共用，#114）：
     区分共享盘与独立机本地工作盘；计算各项目占用、公共目录占用、磁盘闸门与 14 天闲置可回收候选（>= 1 GiB 且无活跃队列），绝不自动删 projects/ 产物。"""
@@ -1966,12 +1971,13 @@ def _project_storage(pid: str, snap: DB.JsonRow | None = None, *,
         if not has_pid:
             continue
         pe = (wd.get("projects") or {}).get(pid) or {}
+        dg = wd["disk_gate"]
         standalone[h["id"]] = {
             "host": h["id"], "label": wd["label"], "root": wd["root"],
             "free": wd["free"], "total": wd["total"], "work_b": wd["work_b"],
             "warn_gb": wd["warn_gb"], "stop_gb": wd["stop_gb"], "quota_gb": wd["quota_gb"],
             "low": wd.get("low", False), "quota_warn": wd.get("quota_warn", False),
-            "disk_gate": wd["disk_gate"], "t": wd["t"], "pending": wd["pending"],
+            "disk_gate": public_disk_gate(dg) if dg else None, "t": wd["t"], "pending": wd["pending"],
             "b": pe.get("b", 0), "m": pe.get("m"), "d24": pe.get("d24", 0), "top": pe.get("top") or [],
             "cache": pe.get("cache", 0), "scratch": pe.get("scratch", 0),
             "reclaimable": [r for r in wd.get("reclaimable") or [] if r.get("project") == pid],

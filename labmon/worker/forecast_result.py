@@ -213,7 +213,7 @@ class ForecastMixin:
                          or not joint_host_pool(st, q, h)):
                 continue
             if s is not None and not s.get("drain") and bool(s.get("joint")) == bool(meta):
-                out[h] = s
+                out[h] = dict(s, take=False, next=None) if (st.get("disk_gate") or {}).get("on") else s
         if not q.get("_proxy"):
             out[self.host] = (getattr(self, "shq", None) or {}).get(q["key"]) or {}
         return out

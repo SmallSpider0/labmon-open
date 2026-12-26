@@ -2817,6 +2817,8 @@ def _clean_overrides(ovrs: list, own: set, vis_pools=None) -> list:
 def _clean_work_disk(wd: dict, own: set) -> dict:
     """裁剪独立主机本地工作盘：保留总盘/阈值汇总，projects/dirs/reclaimable 仅留本人项目与公共目录。"""
     out = {k: wd[k] for k in _WORK_DISK_SUMMARY_KEYS if k in wd}
+    if gate := out.get("disk_gate"):
+        out["disk_gate"] = DK.public_disk_gate(gate)
     if isinstance(wd.get("projects"), dict):
         out["projects"] = {k: v for k, v in wd["projects"].items() if k in own}
     if isinstance(wd.get("dirs"), list):
@@ -2838,9 +2840,6 @@ def _hide_local_totals(host: dict, status: dict) -> None:
     wd.pop("work_b", None)
     if "dirs" in wd:
         wd["dirs"] = [d for d in wd["dirs"] if d.get("p") or d.get("name") in DK.PUBLIC_RES_DIRS]
-    for src in (wd, status):
-        if gate := src.get("disk_gate"):
-            src["disk_gate"] = {k: v for k, v in gate.items() if k not in ("work_gb", "why")}
 
 
 def _clean_host_borrow(b: dict, own: set, *, admin: bool = False) -> dict:
@@ -3697,6 +3696,8 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     work = (st.get("storage") or {}).get("work")
     if (work or nh.get("work_disk")) and DK.local_by_person(h, work or {}):
         _hide_local_totals(nh, nst)
+    if gate := nst.get("disk_gate"):
+        nst["disk_gate"] = DK.public_disk_gate(gate)
     if isinstance(st.get("gpu_procs"), list):
         other_jobs_all = [j for j in raw_run + raw_ext if j.get("project") not in own_set]
         other_by_pid = {j["pid"]: j for j in other_jobs_all if j.get("pid") is not None}
