@@ -194,7 +194,8 @@ class TargetPauseTest(SmallTest):
             w.prep(req, self.now, {})
         self.assertEqual(reqs[0]["held"][0], "pool_pause")
         self.assertEqual(w.todo[0]["held"], "pool_pause")
-        w.forecast(queues, reqs, {}, self.now, w.policy())
+        with mock.patch.object(self.m.forecast, "backlog_sched", wraps=self.m.backlog_sched) as solve:
+            w.forecast(queues, reqs, {}, self.now, w.policy())
         self.assertEqual(w.plan["lanes"][0]["jobs"][0]["t0"], end + 100)
         reqs[0]["why"] = reqs[0]["held"][1]
         w.write_status(queues, reqs, {}, w.policy(), {}, self.now)
@@ -206,7 +207,7 @@ class TargetPauseTest(SmallTest):
         for item in items:
             self.assertIn("主机已由管理员暂停放行至 ", item["why"])
             self.assertGreaterEqual(item["start"], end + 100)
-        lists, views, _, _ = w.blin
+        lists, views = solve.call_args.kwargs["lists"], solve.call_args.kwargs["views"]
         peer = self.worker("h2")
         views["h2"] = self.m.shared_room(peer.snapshot({}), [], self.now)
         lists[0]["hosts"].append("h2")

@@ -3219,11 +3219,12 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
         w1.peer_st = {"h3": {"t": now, "caps": list(self.m.CAPS), "shared_room": view((0, 48)), "share": {"run": h3_run}}}
         speers = {"q_prx": {"h1": shq["q_prx"], "h3": {"take": True, "fc": False}}}
         pol = dict(hs.m.POLICY, pool="pool", pool_hosts=["h1", "h2"], own={"pa": "ua", "pb": "ub"})
-        w1.shared_backlog(now, shl, shq, speers, w1.snapshot({}, now=now), [], set(), {}, {}, {}, pol=pol, focus=set(), use={}, cuse={}, peer_runs=[], priv_qs=p_qs)
+        with mock.patch.object(hs.m.forecast, "backlog_sched", wraps=hs.m.backlog_sched) as solve:
+            w1.shared_backlog(now, shl, shq, speers, w1.snapshot({}, now=now), [], set(), {}, {}, {}, pol=pol, focus=set(), use={}, cuse={}, peer_runs=[], priv_qs=p_qs)
         priv_rows = w1.shv["priv"][0]["j"]
         self.assertEqual([r[0] for r in priv_rows], [1, 1, 1])
         self.assertEqual(priv_rows[1][-1].get("nm"), "p_1")
-        bl_kw = w1.blin[3]
+        bl_kw = solve.call_args.kwargs
         self.assertIn("h3", bl_kw["pol"]["pool_hosts"])
         self.assertEqual(bl_kw["peer_runs"], h3_run)
 
@@ -3620,13 +3621,14 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
         speers = {"qa": {"t": shq["qa"], "h2": {"take": True, "fc": False}},
                   "qb": {"t": shq["qb"], "h2": {"take": True, "fc": False}, "h3": {"take": False, "fc": False}}}
         base = wt.snapshot({}, now=now)
-        o_bl, _ = wt.shared_backlog(now, shl, shq, speers, base, [], set(), {}, {}, {},
-                                    pol=pol, focus=set(), use=hu0, cuse=hc0, peer_runs=pr0, peer_wait=set())
+        with mock.patch.object(hs.m.forecast, "backlog_sched", wraps=hs.m.backlog_sched) as solve:
+            o_bl, _ = wt.shared_backlog(now, shl, shq, speers, base, [], set(), {}, {}, {},
+                                        pol=pol, focus=set(), use=hu0, cuse=hc0, peer_runs=pr0, peer_wait=set())
         by_nm = {e["name"]: round((e["t0"] - now) / 60, 1) for e in o_bl}
         self.assertEqual((by_nm["a1"], by_nm["b1"]), (0.0, 30.0))
-        self.assertEqual(wt.blin[3]["pol"]["pool_hosts"], ["h2", "h3", "t"])
-        self.assertGreater(wt.blin[3]["use"].get("pb", 0.0), 7.0)
-        self.assertGreater(wt.blin[3]["cuse"].get("pb", 0.0), 7.0)
+        self.assertEqual(solve.call_args.kwargs["pol"]["pool_hosts"], ["h2", "h3", "t"])
+        self.assertGreater(solve.call_args.kwargs["use"].get("pb", 0.0), 7.0)
+        self.assertGreater(solve.call_args.kwargs["cuse"].get("pb", 0.0), 7.0)
         self.assertEqual(getattr(wt, "hacc_hosts", None), ("t", "h2"))
 
     def test_p2b_review_4871261967_par_hints_priv_unified_heap_rerun(self):

@@ -120,7 +120,7 @@
 | 108 | 调度设置下发与权重写回 | `config.priority_admins` / `config.sched` / `set_pool_member_weight` | [→](concepts/pool.md#c108) |
 | 109 | 目标暂停、项目级暂停/优先 | `config.set_target_pause` / `worker.pure.target_pause_hit` | [→](concepts/worker.md#c109) |
 | 110 | 看板写给 worker 的文件下发通道 | `worker.queue.joint_update` / `joint_queues`、`worker.pure.joint_authorized`、`overview._to_worker`，经 `overview.fetch`或 `link.link_for(h).put`下发 | [→](concepts/worker.md#c110) |
-| 111 | 分量推演与分池记账 | `worker.plan_view.topology`、`worker.pure.shared_components`、`worker.forecast_pool.backlog_sched` / `_PoolLedger`、`fit` | [→](concepts/worker.md#c111) |
+| 111 | 分量推演与分池记账 | `worker.plan_view.topology`、`worker.pure.shared_components`、`worker.forecast_input.ForecastInput` / `_SimInputs` / `_BacklogInputs`、`worker.forecast_pool.backlog_sched` / `_PoolLedger`、`fit` | [→](concepts/worker.md#c111) |
 | 112 | 依赖链空等唤醒 | `depchain.dep_chain_wakes` | [→](concepts/worker.md#c112) |
 | 113 | 工作台在跑任务预计结束 | `etaOf`（overview_js/home.js） | [→](concepts/ui.md#c113) |
 | 114 | 超时任务剩余时长兜底估计 | `worker.pure.overrun_left` | [→](concepts/worker.md#c114) |

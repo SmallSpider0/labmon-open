@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from unittest import mock
 from pathlib import Path
 
@@ -51,7 +52,7 @@ class ForecastDeadlineTest(UnitBase, MediumTest):
         self.assertTrue(w.plan["lanes"])
         for runner in (fc._SimRunner, fc._BacklogRunner):
             previous = w.plan
-            state = (w.plan_key, w.ends, w.starts, w.shv, w.shq, w.gang_eta, w.blin)
+            state = (w.plan_key, w.ends, w.starts, w.shv, w.shq, w.gang_eta)
             now = self.hosts.advance(self.m.FORECAST_EVERY + 1)
             tick = runner._tick
             clock = mock.Mock()
@@ -70,7 +71,7 @@ class ForecastDeadlineTest(UnitBase, MediumTest):
                 self.assertEqual((diag["elapsed_ms"], diag["eta_hi_ms"], diag["par_hints_ms"]), (diag["main_ms"], 0, 0))
                 self.assertEqual((diag["passes"], diag["first_diverge"]), (1, None))
                 self.assertIs(w.plan, previous)
-                self.assertEqual((w.plan_key, w.ends, w.starts, w.shv, w.shq, w.gang_eta, w.blin), state)
+                self.assertEqual((w.plan_key, w.ends, w.starts, w.shv, w.shq, w.gang_eta), state)
                 w.write_status([q], [], {}, pol, {}, now)
                 self.assertEqual(json.loads(Path(w.p.status).read_text())["plan"],
                                  dict(previous, over=self.m.FORECAST_BUDGET_S + 1, reuse="budget"))
@@ -91,6 +92,112 @@ class ForecastInputTest(UnitBase, SmallTest):
         Path(self.q["state"]).mkdir(parents=True, exist_ok=True)
         self.w.queue_durs([self.q])
         self.fc = self.m.forecast
+
+    def test_backlog_inputs_end_with_each_solve(self):
+        for offset, queues in ((0, [self.q]), (1, [self.q]), (self.m.FORECAST_EVERY, [])):
+            self.w.forecast(queues, [], {}, self.now + offset, self.pol)
+            self.assertNotIn("blin", vars(self.w))
+            self.assertFalse(any(isinstance(v, self.m.forecast_input._BacklogInputs) for v in vars(self.w).values()))
+        self.assertFalse(self.w.plan["lanes"])
+
+    def _mixed_input(self):
+        w, q, now = self.w, self.q, self.now
+        private, = self.hosts.queues({"private": ["local|true # vram=8 est_min=12"]}, "proj-b")
+        Path(private["state"]).mkdir(parents=True, exist_ok=True)
+        w.queue_durs([private, q])
+        reqs = []
+        for lane in (private, q):
+            name, command = self.m.list_jobs(lane)[0]
+            reqs.append(w.prep(self.m.queue_req(lane, self.m.job_of(name, command)), now, {}))
+        room = self.m.shared_room(w.snapshot({}, now=now), [], now, nrun=0,
+                                  ext_reg=[int(now + 1800), [], 0.0, 0.0, 1])
+        w.peer_st = {"zz": dict(t=now, caps=list(self.m.CAPS), shared_pools=["pool"], shared_scope={"pool": None},
+                                shared_lists=[dict(root=q["root"], jobs=q["jobs"], pool="pool", take=True)],
+                                shared_room=room, share=dict(pool="other"))}
+        w.pool_holds = [(q["key"], "job-a")]
+        return self.fc.build_forecast_input(w, [private, q], reqs, {}, now, self.pol)
+
+    def test_solver_inputs_across_main_upper_and_parallel(self):
+        data = self._mixed_input()
+        run = self.fc._ForecastRun(data)
+        marks = {}
+        with mock.patch.object(self.m.forecast_result, "simulate", wraps=self.m.simulate) as single, \
+                mock.patch.object(self.m.forecast_result, "backlog_sched", wraps=self.m.backlog_sched) as multi, \
+                mock.patch.object(run, "_calc_eta_hi", wraps=run._calc_eta_hi) as upper:
+            result = run.forecast(data, marks)
+            sim, bl = upper.call_args.args[:2]
+            n = marks["passes"]
+            self.assertGreater(n, 1)
+            self.assertIn(single.call_count - n, (2, 3))
+            self.assertEqual(single.call_count, multi.call_count)
+            self.assertEqual(sim.peer_wait, {"proj-a"})
+            self.assertEqual(bl.peer_wait, {"proj-b"})
+            self.assertIs(bl.use, data.fair_share["use"])
+            self.assertIsNot(sim.use, bl.use)
+            self.assertEqual(bl.host_pool, {data.host: "pool", "zz": "other"})
+            self.assertIn("other", bl.pools)
+            self.assertTrue(bl.init_holds)
+            self.assertEqual(multi.call_args_list[n].kwargs["views"]["zz"]["ext_reg"][0], self.now + 3600)
+            self.assertEqual(bl.views["zz"]["ext_reg"][0], self.now + 1800)
+            self.assertIs(single.call_args_list[n].kwargs["gangs"], data.hosts[data.host]["gangs"])
+            self.assertIn(("proj-a", "job-a"), single.call_args_list[n + 1].kwargs["ends"])
+            self._check_parallel(run, sim, bl, single, multi)
+            common = "pol focus use cuse peer_runs peer_wait dead dead_deps live_ram".split()
+            for calls, fields in ((single.call_args_list, common + "cut card_cap card_cap_until owner_extra".split()),
+                                   (multi.call_args_list, common + "host_pool pools init_holds".split())):
+                main = calls[n - 1].kwargs
+                self.assertIs(main["prev_place"], data.prev_place)
+                for call in calls[n:]:
+                    self.assertNotIn("prev_place", call.kwargs)
+                    for field in fields:
+                        self.assertIs(call.kwargs[field], main[field], field)
+        self.assertEqual(result, self.fc._ForecastRun(data).forecast(data, {}))
+        self.assertIs(bl.pools, data.fair_share["extra"]["pools"])
+
+    def _check_parallel(self, run, sim, bl, single, multi):
+        dynamic = dict(wpar=1, gpar_until=self.now + 60, gpar_empty=True, par_lvl=1)
+        sim = replace(sim, queues=[dict(sim.queues[0], **dynamic)])
+        bl = replace(bl, lists=[dict(bl.lists[0], **dynamic)])
+        local, shared = sim.queues[0]["key"], bl.lists[0]["key"]
+        for keys in ((local,), (shared,), (local, shared)):
+            before = single.call_count, multi.call_count
+            rows = run.rerun(sim, bl, (), {}, dict.fromkeys(keys, 2))
+            self.assertEqual({r.get("lane") or r["key"] for r in rows}, set(keys))
+            self.assertEqual((single.call_count, multi.call_count), (before[0] + (local in keys), before[1] + 1))
+            args = multi.call_args.kwargs
+            if local in keys:
+                q, = single.call_args.kwargs["queues"]
+                self.assertEqual(q["par"], 2)
+                self.assertFalse(dynamic.keys() & q.keys())
+                self.assertIsNot(args["views"][run.host], bl.views[run.host])
+                self.assertIs(single.call_args.kwargs["ends"], sim.ends)
+            else:
+                self.assertIs(args["views"], bl.views)
+                self.assertIsNone(args["priv_out"])
+            if shared in keys:
+                lane, = args["lists"]
+                self.assertEqual((lane["par"], lane["wpar"]), (2, 1))
+                self.assertNotIn("par_lvl", lane)
+            else:
+                self.assertIs(args["lists"], bl.lists)
+            self.assertEqual((sim.queues[0]["par_lvl"], bl.lists[0]["par_lvl"]), (1, 1))
+
+    def test_upper_budget_skips_work_at_both_thresholds(self):
+        data = self._mixed_input()
+        run = self.fc._ForecastRun(data)
+        with mock.patch.object(run, "_calc_eta_hi", wraps=run._calc_eta_hi) as upper:
+            run.forecast(data, {})
+        sim, bl, _, over, *rest = upper.call_args.args
+        budget = self.m.FORECAST_BUDGET_S
+        with mock.patch.object(self.m.forecast_result, "simulate", wraps=self.m.simulate) as single, \
+                mock.patch.object(self.m.forecast_result, "backlog_sched", wraps=self.m.backlog_sched) as multi:
+            self.assertEqual(run._calc_eta_hi(sim, bl, time.monotonic() - budget, over, *rest), {})
+            single.assert_not_called()
+            with mock.patch.object(self.m.forecast_result, "_time") as clock:
+                clock.monotonic.side_effect = [budget * 0.5, budget * 0.75, budget * 0.75]
+                run._calc_eta_hi(sim, bl, 0, over, *rest)
+            single.assert_called_once()
+            multi.assert_not_called()
 
     def test_key_and_solve_only_use_captured_state(self):
         w, fc, q = self.w, self.fc, self.q
@@ -1796,8 +1903,9 @@ class PoolContentionForecastTest(UnitBase, MediumTest):
             }}
             self.w.peer_ends = {"z2": {("pa", "eval_s1"): now + 3600}}
             self.w.plan_key = None
-            self.w.forecast([q_heavy, q_light], [], {}, now, pol)
-            lists_in = {L["key"]: L for L in self.w.blin[0]}
+            with mock.patch.object(self.m.forecast, "backlog_sched", wraps=self.m.backlog_sched) as solve:
+                self.w.forecast([q_heavy, q_light], [], {}, now, pol)
+            lists_in = {L["key"]: L for L in solve.call_args.kwargs["lists"]}
             return lists_in[q_light["key"]]["run"]
 
         # 1) 同名任务：heavy4 排在前面（4 卡整机独占）、light1 在后（缺 est 但有顶层 vram=4.0 → 0.1 卡）
@@ -2533,15 +2641,15 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase, SmallTest):
         bl_l = [{"key": "q_sh", "project": "pa", "par": 2, "since": now, "run": [("h_peer", "r_peer", now + 7200, 1.0)],
                  "hosts": ["h_peer"], "jobs": [self._job("j1", 30.0, vram=10.0)]}]
         v_peer = self.m.shared_room(sb, [], now, nrun=0, ext_reg=[int(now + 1800), [[0, 48000.0, 10000.0, 0]], 0.0, 0.0, 0])
-        w.blin = (bl_l, {"h_peer": v_peer}, {}, {})
+        bl = self.m.forecast_input._BacklogInputs(bl_l, {"h_peer": v_peer})
         out_sh = [{"key": "q_sh", "lane": "q_sh", "project": "pa", "name": "j1", "t0": now, "t1": now + 1800, "gpus": ["G0"]}]
-        sim_kw = {"share": {}, "pol": self.m.POLICY, "owner_extra": None}
+        sim = self.m.forecast_input._SimInputs(now, sb, [], set(), pol=self.m.POLICY)
         t_go = self.m.forecast._time.monotonic()
-        self.assertEqual(w._calc_eta_hi(now, t_go, False, [], set(), {}, {}, {}, sim_kw, sb, sb, out_sh, {}, None, set()), {})
+        self.assertEqual(w._calc_eta_hi(sim, bl, t_go, False, {}, {}, sb, out_sh, {}, set()), {})
         # 同伴无估时 t1=None 也不误落 bt + dw 兜底
         bl_unk = [dict(bl_l[0], run=[("h_peer", "r_unk", None, 1.0)])]
-        w.blin = (bl_unk, {"h_peer": v_peer}, {}, {})
-        self.assertEqual(w._calc_eta_hi(now, t_go, False, [], set(), {}, {}, {}, sim_kw, sb, sb, out_sh, {}, None, set()), {})
+        bl = self.m.forecast_input._BacklogInputs(bl_unk, {"h_peer": v_peer})
+        self.assertEqual(w._calc_eta_hi(sim, bl, t_go, False, {}, {}, sb, out_sh, {}, set()), {})
 
     def test_p2a_ext_reg_soft_quotas_ram_cpu_vram_and_dep_hi_recalc(self):
         # P2a 首轮审查回归（4868236401 + 4868236412）：三维软配额上限守卫 + 保守重推剥离待排旧 ends 正确传播跨车道/多跳依赖
@@ -2610,11 +2718,12 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase, SmallTest):
         bo, _ = self.m.backlog_sched(now, bl_l, {"h_peer": peer_v})
         base_end = max(e["t1"] for e in bo)
         sb_loc = self.m.sim_snapshot(w.snapshot({}, now=now), None)
-        w.blin = (bl_l, {"h_peer": peer_v}, {}, {})
-        sim_kw = {"pol": self.m.POLICY, "use": {}, "dead": set(), "card_cap": None, "owner_extra": None, "cuse": None,
-                  "peer_runs": (), "peer_wait": set(), "dead_deps": set(), "live_ram": None, "card_cap_until": None}
+        inputs = self.m.forecast_input
+        bl = inputs._BacklogInputs(bl_l, {"h_peer": peer_v})
+        sim = inputs._SimInputs(now, sb_loc, [], set(), pol=self.m.POLICY, use={}, dead=set(),
+                                peer_runs=(), peer_wait=set(), dead_deps=set(), gangs={})
         t_go = self.m.forecast._time.monotonic()
-        eh_peer = w._calc_eta_hi(now, t_go, False, [], set(), {}, {}, {}, sim_kw, sb_loc, sb_loc, bo, {}, None, set())
+        eh_peer = w._calc_eta_hi(sim, bl, t_go, False, {}, {}, sb_loc, bo, {}, set())
         self.assertIn("q_sh", eh_peer)
         self.assertGreaterEqual(eh_peer["q_sh"] - base_end, 3500)
         self.assertEqual(peer_v["ps_d0"]["0"], 3600)                      # 不原地修改共享快照
@@ -2622,8 +2731,8 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase, SmallTest):
         sb_hi_in = dict(s_peer, jobs=[dict(live_p[0])])
         qs_loc = [{"key": "q_loc", "kind": "queue", "project": "pa", "allowed": None, "par": 2, "since": now, "jobs": [j_sh, j_big]}]
         o_loc, _ = self.m.simulate(now, sb_hi_in, qs_loc, set())
-        w.blin = ([], {}, {}, {})
-        eh_loc = w._calc_eta_hi(now, t_go, False, qs_loc, set(), {}, {}, {}, sim_kw, sb_hi_in, sb_hi_in, o_loc, {}, None, set())
+        sim = replace(sim, snap=sb_hi_in, queues=qs_loc)
+        eh_loc = w._calc_eta_hi(sim, inputs._BacklogInputs(), t_go, False, {}, {}, sb_hi_in, o_loc, {}, set())
         self.assertIn("q_loc", eh_loc)
         self.assertGreaterEqual(eh_loc["q_loc"] - max(e["t1"] for e in o_loc), 3500)
 

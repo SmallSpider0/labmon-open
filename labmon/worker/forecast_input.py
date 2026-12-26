@@ -2,7 +2,7 @@
 from collections import Counter
 from copy import copy
 from dataclasses import InitVar, dataclass, field as dc_field
-from typing import Any, Callable, Optional
+from typing import AbstractSet, Any, Callable, Collection, Optional, Sequence
 import json
 import math
 import time as _time
@@ -707,6 +707,51 @@ def _capture_curves(jobs, models, curves):
                 rows[model] = tuple(values)
             curves[key] = _DurationCurve(_FrozenDict(rows), sig, has_model)
         job["durk"] = curves[key]
+
+
+@dataclass(frozen=True)
+class _SimInputs:
+    """单机求解参数。只替换当遍变化的字段，输出容器由调用方提供。"""
+    now: float
+    snap: dict
+    queues: list
+    focus: Optional[AbstractSet]
+    cut: Optional[tuple] = None
+    pol: Optional[dict] = None
+    use: Optional[dict] = None
+    ends: dict = dc_field(default_factory=dict)
+    dead: Collection = ()
+    gangs: Optional[dict] = None
+    card_cap: Optional[dict] = None
+    owner_extra: Optional[AbstractSet] = None
+    cuse: Optional[dict] = None
+    peer_runs: Optional[Sequence] = None
+    peer_wait: Optional[AbstractSet] = None
+    dead_deps: Optional[Collection] = None
+    live_ram: Optional[dict] = None
+    card_cap_until: Optional[dict] = None
+    ext_reg: Optional[list] = None
+
+
+@dataclass(frozen=True)
+class _BacklogInputs:
+    """单遍积压输入。wait 与 priv_refs 仅用于重建本机视图。"""
+    lists: list = dc_field(default_factory=list)
+    views: dict = dc_field(default_factory=dict)
+    ends: dict = dc_field(default_factory=dict)
+    wait: dict = dc_field(default_factory=dict)
+    priv_refs: set = dc_field(default_factory=set)
+    pol: Optional[dict] = None
+    focus: Optional[AbstractSet] = None
+    use: Optional[dict] = None
+    cuse: Optional[dict] = None
+    peer_runs: Optional[Sequence] = None
+    peer_wait: Optional[AbstractSet] = None
+    dead_deps: Optional[Collection] = None
+    live_ram: Optional[dict] = None
+    init_holds: Optional[dict] = None
+    host_pool: Optional[dict] = None
+    pools: Optional[dict] = None
 
 
 @dataclass(frozen=True)

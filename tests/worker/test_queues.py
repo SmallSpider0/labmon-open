@@ -1561,7 +1561,10 @@ class SharedScaleTest(UnitBase, LargeTest):
         real = self.m.forecast.simulate
 
         def sim(*a, **kw):
-            who.append(sys._getframe(1).f_code.co_name)
+            f = sys._getframe(1)
+            if f.f_code.co_name == "_simulate" and f.f_back is not None:
+                f = f.f_back
+            who.append(f.f_code.co_name)
             return real(*a, **kw)
         with mock.patch.object(self.m.common, "FORECAST_BUDGET_S", -1), mock.patch.object(self.m.forecast, "simulate", sim):
             st = self.tick(w)

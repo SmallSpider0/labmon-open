@@ -1,5 +1,7 @@
 """推演：求解编排、完成上界、并行提示与整版发布。"""
-from typing import Optional
+from dataclasses import replace
+from functools import partial
+from typing import TYPE_CHECKING, Optional, Set, Tuple
 import time as _time
 from . import common as _C
 from . import crash as _CR
@@ -27,7 +29,7 @@ from .forecast_pool import (
     _apply_priv_out, _pack_priv, backlog_next, backlog_sched, comp_fc, lane_end, spec_key,
 )
 from .forecast_input import (
-    _FrozenDict, _backlog_share, _forecast_diag, _pool_reservations, build_forecast_input,
+    _BacklogInputs, _SimInputs, _FrozenDict, _backlog_share, _forecast_diag, _pool_reservations, build_forecast_input,
 )
 
 
@@ -40,7 +42,124 @@ def status_plan(worker):
     return worker.plan
 
 
+def _with_par(queues, pars, drop):
+    return [dict({k: v for k, v in q.items() if k not in drop}, par=pars[q["key"]])
+            if q["key"] in pars else q for q in queues]
+
+
+def _backlog_base(sim: _SimInputs, hist_use, peer_wait):
+    # 单机已预记同伴在跑用量，积压按事件推进，起点只取历史。
+    return _BacklogInputs(pol=sim.pol, focus=sim.focus, use=hist_use, cuse=sim.cuse,
+                          peer_wait=peer_wait, dead_deps=sim.dead_deps, live_ram=sim.live_ram)
+
+
+def _simulate(sim: _SimInputs, **outputs):
+    return simulate(**vars(sim), **outputs)
+
+
+def _add_ends(ends, jobs, out):
+    ends.update(((y["project"], y["name"]), y["t1"]) for y in jobs if y.get("t1") is not None)
+    ends.update(((e["project"], e["name"]), e["t1"]) for e in out)
+
+
+def _uncertain_job(y, now):
+    return not y.get("hold") and y.get("est_end") and _fin(y.get("est_t1")) and y["est_t1"] > now
+
+
+def _uncertain_run(x, now):
+    return len(x) >= 5 and x[4] and _fin(x[2]) and x[2] > now
+
+
+def _hi_time(now, end):
+    return min(now + _C.FORECAST_S, now + max(0.0, float(end) - now) * _C.EXT_UNK_HI_MULT)
+
+
+def _shift_reclaim(now, rows, delay, rounded=False):
+    shifted = []
+    for row in rows:
+        e = list(row)
+        if len(e) >= 3 and e[1] == "vram":
+            t = max(now, float(e[0]) + delay)
+            e[0] = int(round(t)) if rounded else t
+        shifted.append(e)
+    return shifted
+
+
+def _hi_jobs(now, jobs):
+    result = []
+    for y in jobs:
+        if _uncertain_job(y, now):
+            e0, e1 = float(y["est_t1"]), _hi_time(now, y["est_t1"])
+            yj = dict(y, est_t1=e1)
+            if _fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0:
+                yj["_ps_d0"] = float(y["_ps_d0"]) * (e1 - now) / (e0 - now)
+            if y.get("reclaim") and e1 > e0:
+                yj["reclaim"] = _shift_reclaim(now, y["reclaim"], e1 - e0)
+            result.append(yj)
+        else:
+            result.append(y)
+    return result
+
+
+def _hi_view(now, v):
+    v2 = dict(v)
+    if isinstance(v2.get("est_t1"), dict):
+        em = {}
+        pm = dict(v2["ps_d0"]) if isinstance(v2.get("ps_d0"), dict) else None
+        rm = dict(v2["reclaim"]) if isinstance(v2.get("reclaim"), dict) else None
+        for k, val in v2["est_t1"].items():
+            if not _fin(val):
+                continue
+            v0, v1 = float(val), _hi_time(now, val)
+            em[k] = int(round(v1))
+            if v0 <= now:
+                continue
+            if pm and k in pm and _fin(pm[k]) and float(pm[k]) > 0:
+                pm[k] = int(round(float(pm[k]) * (v1 - now) / (v0 - now)))
+            if rm and k in rm and v1 > v0 and isinstance(rm[k], list):
+                rm[k] = _shift_reclaim(now, rm[k], v1 - v0, True)
+        v2["est_t1"] = em
+        if pm is not None:
+            v2["ps_d0"] = pm
+        if rm is not None:
+            v2["reclaim"] = rm
+    if v2.get("ext_reg"):
+        ep = _hi_ext_reg(v2, _norm_ext_reg(v2["ext_reg"]), now, tuple(v2["cut"]) if v2.get("cut") else None, is_view=True)
+        v2["ext_reg"] = ep
+        if not ep:
+            v2.pop("ext_reg", None)
+    return v2
+
+
+def _lane_times(rjs, ojs, mp=None):
+    mp = {} if mp is None else mp
+    for y in rjs:
+        mp.setdefault(y.get("lane") or y["key"], []).append(_rel_t1(y))
+    for e in ojs:
+        mp.setdefault(e.get("lane") or e["key"], []).append(e.get("t1"))
+    return mp
+
+
+def _eta_bounds(now, ext_reg, bl_v, base_end, hi_by, stuck_hi):
+    ers = ([ext_reg] if ext_reg else []) + [v.get("ext_reg") for v in bl_v.values() if isinstance(v, dict)]
+    dw = max((float(e[0]) - now for e in ers if isinstance(e, list) and e and _fin(e[0]) and float(e[0]) > now), default=0.0)
+    res = {}
+    for k, bt in base_end.items():
+        ts = hi_by.get(k) or []
+        ht = max(float(x) for x in ts) if (k not in stuck_hi and ts and all(_fin(x) for x in ts)) else (min(now + _C.FORECAST_S, bt + dw) if dw > 0 else None)
+        if ht is not None and ht - bt >= max(_C.ETA_HI_MIN_DIFF_S, _C.ETA_HI_MIN_FRAC * max(0.0, bt - now)) - 1e-6:
+            eh = _P.clean_eta_hi(ht, bt)
+            if eh is not None:
+                res[k] = eh
+    return res
+
+
 class ForecastMixin:
+    if TYPE_CHECKING:
+        dead: Set[Tuple[str, str]]
+        hist: list
+        info: dict
+
     pool_holds: list
     excl_hold: dict
     host: str
@@ -185,7 +304,17 @@ class ForecastMixin:
     def shared_backlog(self, now, shl, shq, speers, base, book, owner_extra, ends, on_dep, waits,
                        pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None, reasons=None, live_out=None, ext_reg=None, reg_lanes=(), priv_qs=None, priv_out=None, card_cap=None, card_cap_until=None, prev_place=None, fc=None):
         """算力池共享清单积压快照与推演（#671/#920）。"""
-        cut = self.cutoff()
+        sim = _SimInputs(now, base, priv_qs or [], focus, cut=self.cutoff(), pol=pol, owner_extra=owner_extra,
+                         cuse=cuse, dead_deps=dead_deps, live_ram=live_ram, card_cap=card_cap,
+                         card_cap_until=card_cap_until, ext_reg=ext_reg, ends=dict(ends))
+        bl = _backlog_base(sim, use, peer_wait)
+        _, result = self._main_backlog(sim, bl, shl, shq, speers, book, waits, reg_lanes, peer_runs,
+                                       live_out, fc, on_dep=on_dep, reasons=reasons,
+                                       priv_out=priv_out, prev_place=prev_place)
+        return result
+
+    @staticmethod
+    def _shared_wait(shl, book, waits):
         blog = {(q["project"], x["name"]) for q in shl.values() for x in q["jobs"]}
         up = {(q["project"], x["name"]): {(p, n) for p, n, _ in _DP.dep_keys(x, q["project"])} for q in shl.values() for x in q["jobs"]}
         up.update({(e["project"], e["name"]): {(p, n) for p, n, _ in waits.get((e["key"], e["name"])) or ()} for e in book})
@@ -200,36 +329,48 @@ class ForecastMixin:
                 if more:
                     wait[k] |= more
                     grow = True
-        wait = {k: sorted([p, n] for p, n in v) for k, v in wait.items() if v and k not in blog}
-        priv_refs = set()
-        if priv_qs:
-            if dead_deps:
-                priv_refs.update(dead_deps)
-            for q in list(shl.values()) + list(priv_qs):
-                for x in q.get("jobs") or ():
-                    for dp, dn, _ in _DP.dep_keys(x, q.get("project")):
-                        priv_refs.add((dp, dn))
-            dls = [ln for _, _, _, ln in (getattr(self, "dep_lanes", None) or ())] or [
-                x[3] for x in (getattr(self, "peer_todo", None) or ())]
-            for ln in dls:
-                for dk_f in ("deps", "deps_any"):
-                    for ds in (ln.get(dk_f) or {}).values():
-                        for d in ds or ():
-                            if len(d) >= 2:
-                                priv_refs.add((d[0], d[1]))
-        own_map = []
-        self.shv = view = self._make_room(base, book, now, cut, owner_extra, wait, _norm_ext_reg(ext_reg, bool(reg_lanes)), own_map, priv_qs=priv_qs, priv_refs=priv_refs, card_cap=card_cap, card_cap_until=card_cap_until, live_ram=live_ram)
+        return {k: sorted([p, n] for p, n in v) for k, v in wait.items() if v and k not in blog}
+
+    def _private_refs(self, shl, priv_qs, dead_deps):
+        if not priv_qs:
+            return set()
+        refs: Set[Tuple[str, str]] = set(dead_deps or ())
+        for q in list(shl.values()) + list(priv_qs):
+            for x in q.get("jobs") or ():
+                refs.update((p, n) for p, n, _ in _DP.dep_keys(x, q.get("project")))
+        lanes = [ln for _, _, _, ln in (getattr(self, "dep_lanes", None) or ())] or [
+            x[3] for x in (getattr(self, "peer_todo", None) or ())]
+        for lane in lanes:
+            for key in ("deps", "deps_any"):
+                for deps in (lane.get(key) or {}).values():
+                    refs.update((d[0], d[1]) for d in deps or () if len(d) >= 2)
+        return refs
+
+    def _local_room(self, sim, book, reg_lanes, wait, priv_refs, own_map=None):
+        return self._make_room(sim.snap, book, sim.now, sim.cut, sim.owner_extra, wait,
+                               _norm_ext_reg(sim.ext_reg, bool(reg_lanes)), own_map, priv_qs=sim.queues,
+                               priv_refs=priv_refs, card_cap=sim.card_cap, card_cap_until=sim.card_cap_until,
+                               live_ram=sim.live_ram)
+
+    def _backlog_views(self, view, shq, speers, now, pol, fc):
         if view and pol and pol.get("own"):
             view["owners"] = pol["own"]
         for k, v in shq.items():
             if view and v.get("forward"):
                 view.setdefault("joint_lanes", {})[k] = v["forward"]
-        peers = dict.fromkeys(h for ps in speers.values() for h in ps if h != self.host)
-        views = dict(fc.views) if fc is not None else {h: self._peer_room_fallback(h, peer_room(self.peer_st[h]), now, pol) for h in peers}
+        if fc is not None:
+            views = dict(fc.views)
+        else:
+            peers = dict.fromkeys(h for ps in speers.values() for h in ps if h != self.host)
+            views = {h: self._peer_room_fallback(h, peer_room(self.peer_st[h]), now, pol) for h in peers}
         views[self.host] = view
         init_holds = {}
         for h_k, item in _pool_reservations(self.host, self.pool_holds, self.peer_st, views):
             init_holds.setdefault(item, []).append(h_k)
+        return views, init_holds or None
+
+    def _backlog_lists(self, now, shl, shq, speers, base, views, reg_lanes):
+        view = views[self.host]
         lists = []
         for k, x in shl.items():
             v = shq[k]
@@ -244,31 +385,46 @@ class ForecastMixin:
                    for y in own_run] + list(x["ext"] or ())
             run_hosts = [self.host] * len(own_run) + list(x.get("ext_hosts") or ())
             lists.append(dict(x, hosts=hosts, run=run, run_hosts=run_hosts, pk=v["pk"]))
-        bl_pol, bl_use, bl_cuse, bl_pr, bl_pw = pol, use, cuse, peer_runs, peer_wait
-        extra = fc.fair_share["extra"] if fc is not None else _backlog_share(self, now, pol, speers)
-        if extra and "pools" not in extra:
-            bl_pol, bl_use = extra["pol"], extra["use"]
-            bl_pr = list(extra["runs"]) + list(extra["fallback"]) + _live_runs(base, now, bl_pol)
-            if cuse is not None:
-                bl_cuse = _S.usage_cuse(bl_pr, now, bl_pol["hl"], extra["cuse"], contended=False)
-            if peer_wait is not None:
-                bl_pw = set(peer_wait) | extra["wait"]
-        bl_kw: dict = {"pol": bl_pol, "focus": focus, "use": bl_use, "cuse": bl_cuse, "peer_runs": bl_pr, "peer_wait": bl_pw, "dead_deps": dead_deps, "live_ram": live_ram, "init_holds": init_holds or None}
-        if extra and "pools" in extra:
-            bl_kw.update(extra)
-        self.blin = (lists, views, dict(ends), bl_kw)   # 这一遍积压推演的输入：调 par 提示照原样换掉 par 再推一次（par_hints）
-        self._bl_wait = wait
-        self._bl_priv_refs = priv_refs
+        return lists
+
+    def _pool_inputs(self, sim, bl, speers, fc):
+        extra = fc.fair_share["extra"] if fc is not None else _backlog_share(self, sim.now, sim.pol, speers)
+        if not extra:
+            return bl
+        if "pools" in extra:
+            return replace(bl, host_pool=extra["host_pool"], pools=extra["pools"])
+        pol = extra["pol"]
+        runs = list(extra["runs"]) + list(extra["fallback"]) + _live_runs(sim.snap, sim.now, pol)
+        cuse = _S.usage_cuse(runs, sim.now, pol["hl"], extra["cuse"], contended=False) if bl.cuse is not None else None
+        wait = set(bl.peer_wait) | extra["wait"] if bl.peer_wait is not None else None
+        return replace(bl, pol=pol, use=extra["use"], cuse=cuse, peer_runs=runs, peer_wait=wait)
+
+    def _solve_backlog(self, now, bl: _BacklogInputs, **outputs):
+        return backlog_sched(now=now, lists=bl.lists, views=bl.views, ends=bl.ends, dead=self.dead,
+                             pol=bl.pol, focus=bl.focus, use=bl.use, cuse=bl.cuse, peer_runs=bl.peer_runs,
+                             peer_wait=bl.peer_wait, dead_deps=bl.dead_deps, live_ram=bl.live_ram,
+                             init_holds=bl.init_holds, host_pool=bl.host_pool, pools=bl.pools, **outputs)
+
+    def _main_backlog(self, sim, bl, shl, shq, speers, book, waits, reg_lanes, peer_runs, live_out, fc, **outputs):
+        wait = self._shared_wait(shl, book, waits)
+        refs = self._private_refs(shl, sim.queues, sim.dead_deps)
+        own_map = []
+        self.shv = self._local_room(sim, book, reg_lanes, wait, refs, own_map)
+        views, holds = self._backlog_views(self.shv, shq, speers, sim.now, sim.pol, fc)
+        lists = self._backlog_lists(sim.now, shl, shq, speers, sim.snap, views, reg_lanes)
+        bl = replace(bl, lists=lists, views=views, ends=sim.ends, wait=wait, priv_refs=refs,
+                     init_holds=holds, peer_runs=peer_runs)
+        bl = self._pool_inputs(sim, bl, speers, fc)
         self.peer_out = {}
         if not lists:
-            return [], {}
+            return bl, ([], {})
         bl_live = {} if live_out is not None else None
-        res = backlog_sched(now, lists, views, ends, self.dead, on_dep=on_dep, reasons=reasons, live_out=bl_live, priv_out=priv_out, priv_host=self.host, prev_place=prev_place, peer_out=self.peer_out, **bl_kw)
-        if bl_live:
+        res = self._solve_backlog(sim.now, bl, live_out=bl_live, priv_host=self.host, peer_out=self.peer_out, **outputs)
+        if bl_live and live_out is not None:
             for kk, adj in bl_live.items():
                 if len(kk) == 2 and kk[0] == self.host and 0 <= kk[1] < len(own_map):
                     live_out[own_map[kk[1]]] = adj
-        return res
+        return bl, res
 
     def spare_cards(self, cards, now):
         """此刻还能再放一行的卡（调 par 提示，#671 PR3：排除近 UTIL_WIN_S 内有新开跑任务的卡）。"""
@@ -453,67 +609,78 @@ class ForecastMixin:
                                    now, recent_end=recent_gpu_ends.get(u))
         )
 
+    @staticmethod
+    def _claim_job(q, c, pst):
+        return next((j for j in pst.get("running") or ()
+                   if isinstance(j, dict) and j.get("kind", "queue") == "queue"
+                   and j.get("name") == c[0] and j.get("project") == q["project"]
+                   and (not q.get("joint") or (j.get("joint") == q["key"] and j.get("attempt") == c[4]))
+                   and (not j.get("queue") or _P.same_list(q, j.get("root"), j.get("queue")))), None)
+
+    @staticmethod
+    def _claim_cards(pj, peer_info):
+        if pj.get("vrel") or (pj.get("use") or {}).get("sus_on"):
+            return 0.0
+        if _fin(pj.get("cards")):
+            return pj["cards"]
+        # 旧同伴缺估值时由车道默认卡数预记。
+        ng = len(pj.get("gpus") or ())
+        vr = (pj.get("est") or {}).get("vram")
+        if vr is None:
+            vr = pj.get("vram")
+        if _fin(vr) or pj.get("excl") or not ng:
+            return _P.host_cards(peer_info, ng, vr if _fin(vr) else 0.0, pj.get("excl"), _P.job_util(pj))
+        return None
+
+    def _claim_end(self, q, c, pst, pj, now, pol):
+        pr_rm = pst.get("shared_room") or {}
+        pr_et = pr_rm.get("est_t1")
+        pr_proj = pr_rm.get("proj")
+        pr_et = pr_et if isinstance(pr_et, dict) else {}
+        pr_proj = pr_proj if isinstance(pr_proj, dict) else {}
+        pr_nrun = _room_count(pr_rm, "nrun")
+        cand_et = []
+        pj_t0 = pj.get("t0") if _fin(pj.get("t0")) else None
+        for jidx, rj in _P.decode_room_jobs(pr_rm.get("jobs") if pr_et else None, pr_nrun):
+            if rj["name"] == c[0] and rj["t1"] is None and str(jidx) in pr_et:
+                if str(jidx) in pr_proj and pr_proj[str(jidx)] != q["project"]:
+                    continue
+                ev_raw = pr_et[str(jidx)]
+                if not _fin(ev_raw):
+                    continue
+                if pj_t0 is not None and rj["t0"] is not None and abs(rj["t0"] - pj_t0) > 2.0:
+                    continue
+                cand_et.append(float(ev_raw))
+        if len(cand_et) == 1:
+            return cand_et[0]
+        pm = pr_rm.get("model") or _P.gpu_model(pst.get("info") or {})
+        return _S.fallback_run_end(pj, now, self.hist, host=c[3], model=pm, pol=pol,
+                                   resets=getattr(self, "hist_resets", None))
+
     def _forecast_ext_claims(self, q, cl, now, pol):
-        """汇总共享清单 q 在其他主机上的活跃认领，返回 (ext, ext_hosts)。"""
+        """汇总其他主机的活跃认领。联合认领必须匹配本次尝试。"""
         ext, ext_hosts = [], []
         for c in cl:
-            if c[3] == self.host and not q.get("joint"):
+            host = c[3]
+            if host == self.host and not q.get("joint"):
                 continue
-            pend_c = None if c[3] not in self.peer_st else (self.peer_ends.get(c[3]) or {}).get((q["project"], c[0]))
-            ec = pj = None
-            est_c = False
-            if c[3] in self.peer_st:
-                pst = self.peer_st[c[3]]
-                pj = next((j for j in pst.get("running") or ()
-                           if isinstance(j, dict) and j.get("kind", "queue") == "queue"
-                           and j.get("name") == c[0] and j.get("project") == q["project"]
-                           and (not q.get("joint") or (j.get("joint") == q["key"] and j.get("attempt") == c[4]))
-                           and (not j.get("queue") or _P.same_list(q, j.get("root"), j.get("queue")))), None)
-                if pj is not None:
-                    if _C.is_hold(c[0]):
-                        ec = 0.0
-                    else:
-                        peer_info = pst.get("info") or {}
-                        if pj.get("vrel") or (pj.get("use") or {}).get("sus_on"):
-                            ec = 0.0
-                        elif _fin(pj.get("cards")):
-                            ec = pj["cards"]
-                        else:
-                            # 旧同伴无 cards，沿用清单提示，缺估值时由车道的默认卡数预记。
-                            ng = len(pj.get("gpus") or ())
-                            vr = (pj.get("est") or {}).get("vram")
-                            if vr is None:
-                                vr = pj.get("vram")
-                            if _fin(vr) or pj.get("excl") or not ng:
-                                ec = _P.host_cards(peer_info, ng, vr if _fin(vr) else 0.0, pj.get("excl"), _P.job_util(pj))
-                        if pend_c is None:
-                            pr_rm = pst.get("shared_room") or {}
-                            pr_et = pr_rm.get("est_t1") if isinstance(pr_rm.get("est_t1"), dict) else {}
-                            pr_proj = pr_rm.get("proj") if isinstance(pr_rm.get("proj"), dict) else {}
-                            pr_nrun = _room_count(pr_rm, "nrun")
-                            cand_et = []
-                            pj_t0 = pj.get("t0") if _fin(pj.get("t0")) else None
-                            for jidx, rj in _P.decode_room_jobs(pr_rm.get("jobs") if pr_et else None, pr_nrun):
-                                if rj["name"] == c[0] and rj["t1"] is None and str(jidx) in pr_et:
-                                    if str(jidx) in pr_proj and pr_proj[str(jidx)] != q["project"]:
-                                        continue
-                                    ev_raw = pr_et[str(jidx)]
-                                    if not _fin(ev_raw):
-                                        continue
-                                    if pj_t0 is not None and rj["t0"] is not None and abs(rj["t0"] - pj_t0) > 2.0:
-                                        continue
-                                    cand_et.append(float(ev_raw))
-                            if len(cand_et) == 1:
-                                pend_c = cand_et[0]
-                            if pend_c is None:
-                                pm = pr_rm.get("model") or _P.gpu_model(peer_info)
-                                pend_c = _S.fallback_run_end(pj, now, self.hist, host=c[3], model=pm, pol=pol, resets=getattr(self, "hist_resets", None))
-                            if pend_c is not None:
-                                est_c = True
-            if q.get("joint") and (c[3] not in self.peer_st or pj is None):
-                pend_c = None
-            ext.append((q["project"], c[0], pend_c, ec, est_c) if est_c else ((q["project"], c[0], pend_c) if ec is None else (q["project"], c[0], pend_c, ec)))
-            ext_hosts.append(c[3])
+            pst = self.peer_st.get(host)
+            pj = self._claim_job(q, c, pst) if pst is not None else None
+            end = cards = None
+            estimated = False
+            if pst is not None and (pj is not None or not q.get("joint")):
+                end = (self.peer_ends.get(host) or {}).get((q["project"], c[0]))
+            if pst is not None and pj is not None:
+                if _C.is_hold(c[0]):
+                    cards = 0.0
+                else:
+                    cards = self._claim_cards(pj, pst.get("info") or {})
+                    if end is None:
+                        end = self._claim_end(q, c, pst, pj, now, pol)
+                        estimated = end is not None
+            row = (q["project"], c[0], end)
+            ext.append(row + (cards, True) if estimated else row if cards is None else row + (cards,))
+            ext_hosts.append(host)
         return ext, ext_hosts
 
     def _forecast_collect_queues(self, queues, wait, now, pol, held, ctx, g_whole_reg):
@@ -714,113 +881,81 @@ class ForecastMixin:
                 self.wlog("推演用了 %.1f 秒，超过预算 %g 秒，%s" % (marks["end"] - marks["start"], _C.FORECAST_BUDGET_S, action))
         vars(self).update(samples, **result, forecast_diag=diag)
 
-    def _calc_eta_hi(self, now, t_go, over, qs, focus, base_ends, waits, gangs, sim_kw, sim_base, sim_run, out, stuck, ext_reg, reg_lanes):
+    def _rebuild_backlog(self, bl, sim, book, reg_lanes, out, rebuild=True):
+        views = bl.views
+        if rebuild:
+            views = dict(views)
+            views[self.host] = self._local_room(sim, book, reg_lanes, bl.wait, bl.priv_refs)
+        ends = dict(bl.ends)
+        _add_ends(ends, sim.snap["jobs"], out)
+        return replace(bl, views=views, ends=ends)
+
+    def _private_rows(self, out, stuck, qs, priv):
+        if not priv:
+            return out
+        return _apply_priv_out(out, stuck, qs, priv, {g["i"]: g["uuid"] for g in self.info.get("gpus") or ()})
+
+    def _hi_inputs(self, sim, bl, base_ends):
+        now = sim.now
+        jobs = _hi_jobs(now, sim.snap["jobs"])
+        reg = _hi_ext_reg(sim.snap, sim.ext_reg, now, sim.cut) if sim.ext_reg else None
+        ends = dict(base_ends)
+        ends.update(((y["project"], y["name"]), y["t1"]) for y in jobs)
+        views = {h: _hi_view(now, v) for h, v in bl.views.items()
+                 if bl.lists and h != self.host and isinstance(v, dict)}
+        lists = [dict(q, run=[(x[0], x[1], _hi_time(now, x[2]), x[3], x[4]) if _uncertain_run(x, now) else x
+                              for x in q.get("run") or ()]) for q in bl.lists]
+        return (replace(sim, snap=dict(sim.snap, jobs=jobs), ext_reg=reg, ends=ends),
+                replace(bl, lists=lists, views=views))
+
+    def _hi_passes(self, sim, bl, reg_lanes, run_local, rebuild, count, t_go):
+        local, times, stuck = {}, {}, {}
+        for i in range(count):
+            step = replace(sim, ends={**sim.ends, **local})
+            out, stuck, book, live, shared = [], {}, [], [], []
+            if run_local:
+                out, stuck = _simulate(step, book=book, live_out=live)
+            jobs = live or sim.snap["jobs"]
+            times = _lane_times(jobs, out)
+            if bl.lists and _time.monotonic() - t_go < _C.FORECAST_BUDGET_S * 0.75:
+                step = replace(step, snap=dict(sim.snap, jobs=jobs))
+                inputs = self._rebuild_backlog(replace(bl, ends=step.ends), step, book, reg_lanes, out, rebuild)
+                priv = {}
+                shared, blocked = self._solve_backlog(sim.now, inputs, priv_out=priv, priv_host=self.host)
+                if priv:
+                    out = self._private_rows(out, stuck, sim.queues, priv)
+                    times = _lane_times(jobs, out)
+                for q in bl.lists:
+                    times.setdefault(q["key"], []).extend(x[2] for x in q["run"])
+                _lane_times((), shared, times)
+                stuck.update(blocked)
+            if i + 1 >= count or _time.monotonic() - t_go >= _C.FORECAST_BUDGET_S * 0.75:
+                break
+            nxt = {(e["project"], e["name"]): e["t1"] for e in out + shared}
+            if nxt == local:
+                break
+            local = nxt
+        return times, stuck
+
+    def _calc_eta_hi(self, sim, bl, t_go, over, base_ends, waits, sim_run, out, stuck, reg_lanes):
         if over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S * 0.5:
             return {}
-        bl_l, bl_v, _, bl_kw = self.blin
-        has_lu = any(not y.get("hold") and y.get("est_end") and _fin(y.get("est_t1")) and y["est_t1"] > now for y in sim_base["jobs"])
-        if not (ext_reg or has_lu or any(isinstance(v, dict) and (v.get("ext_reg") or v.get("est_t1")) for v in bl_v.values())
-                or any(any(len(x) >= 5 and x[4] and _fin(x[2]) and x[2] > now for x in L.get("run") or ()) for L in bl_l)):
+        now = sim.now
+        uncertain = bool(sim.ext_reg or any(_uncertain_job(y, now) for y in sim.snap["jobs"]))
+        if not (uncertain or any(isinstance(v, dict) and (v.get("ext_reg") or v.get("est_t1")) for v in bl.views.values())
+                or any(_uncertain_run(x, now) for q in bl.lists for x in q.get("run") or ())):
             return {}
-        def _col(rjs, ojs, mp=None):
-            mp = {} if mp is None else mp
-            for y in rjs:
-                mp.setdefault(y.get("lane") or y["key"], []).append(_rel_t1(y))
-            for e in ojs:
-                mp.setdefault(e.get("lane") or e["key"], []).append(e.get("t1"))
-            return mp
-        bm = _col(sim_run["jobs"], out)
-        for L in bl_l:
-            bm.setdefault(L["key"], []).extend(x[2] for x in L.get("run") or ())
-        base_end = {k: max(float(x) for x in ts) for k, ts in bm.items() if k not in stuck and ts and all(_fin(x) for x in ts)}
+        times = _lane_times(sim_run["jobs"], out)
+        for q in bl.lists:
+            times.setdefault(q["key"], []).extend(x[2] for x in q.get("run") or ())
+        base_end = {k: max(float(x) for x in ts) for k, ts in times.items() if k not in stuck and ts and all(_fin(x) for x in ts)}
         if not base_end:
             return {}
-        sc, cut = (lambda et: min(now + _C.FORECAST_S, now + max(0.0, float(et) - now) * _C.EXT_UNK_HI_MULT)), self.cutoff()
-        sh = lambda rcs, d, ri=0: [[(int(round(max(now, float(e[0]) + d))) if ri else max(now, float(e[0]) + d))] + list(e[1:]) if len(e) >= 3 and e[1] == "vram" else list(e) for e in rcs]
-        sb_j = []
-        for y in sim_base["jobs"]:
-            if not y.get("hold") and y.get("est_end") and _fin(y.get("est_t1")) and y["est_t1"] > now:
-                e0, e1 = float(y["est_t1"]), sc(y["est_t1"])
-                yj = dict(y, est_t1=e1)
-                if _fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0:
-                    yj["_ps_d0"] = float(y["_ps_d0"]) * (e1 - now) / (e0 - now)
-                if y.get("reclaim") and e1 > e0:
-                    yj["reclaim"] = sh(y["reclaim"], e1 - e0)
-                sb_j.append(yj)
-            else:
-                sb_j.append(y)
-        sb_hi, er_hi = dict(sim_base, jobs=sb_j), (_hi_ext_reg(sim_base, ext_reg, now, cut) if ext_reg else None)
-        hi_base = dict(base_ends)
-        hi_base.update(((y["project"], y["name"]), y["t1"]) for y in sb_j)
-        vh_p = {}
-        for h, v in (bl_v.items() if bl_l else ()):
-            if h == self.host or not isinstance(v, dict):
-                continue
-            v2 = dict(v)
-            if isinstance(v2.get("est_t1"), dict):
-                em, pm, rm = {}, dict(v2["ps_d0"]) if isinstance(v2.get("ps_d0"), dict) else None, dict(v2["reclaim"]) if isinstance(v2.get("reclaim"), dict) else None
-                for k, val in v2["est_t1"].items():
-                    if _fin(val):
-                        v0, v1 = float(val), sc(val)
-                        em[k] = int(round(v1))
-                        if v0 > now:
-                            if pm and k in pm and _fin(pm[k]) and float(pm[k]) > 0:
-                                pm[k] = int(round(float(pm[k]) * (v1 - now) / (v0 - now)))
-                            if rm and k in rm and v1 > v0 and isinstance(rm[k], list):
-                                rm[k] = sh(rm[k], v1 - v0, 1)
-                v2["est_t1"] = em
-                if pm is not None:
-                    v2["ps_d0"] = pm
-                if rm is not None:
-                    v2["reclaim"] = rm
-            if v2.get("ext_reg"):
-                ep = _hi_ext_reg(v2, _norm_ext_reg(v2["ext_reg"]), now, tuple(v2["cut"]) if v2.get("cut") else None, is_view=True)
-                v2["ext_reg"] = ep
-                if not ep:
-                    v2.pop("ext_reg", None)
-            vh_p[h] = v2
-        lhi = [dict(L, run=[(x[0], x[1], sc(x[2]), x[3], x[4]) if (len(x) >= 5 and x[4] and _fin(x[2]) and x[2] > now) else x for x in L.get("run") or ()]) for L in bl_l]
-        hi_loc, hi_n, hi_by, stuck_hi = {}, (3 if waits else 1), {}, {}
-        for pi in range(hi_n):
-            hi_e = dict(hi_base)
-            hi_e.update(hi_loc)
-            out_hi, stuck_hi, book_hi, live_hi, bo_hi = [], {}, [], [], []
-            if qs or (bl_l and (ext_reg or has_lu)):
-                out_hi, stuck_hi = simulate(now, sb_hi, qs, focus, cut, ends=hi_e, gangs=gangs, book=book_hi, live_out=live_hi, ext_reg=er_hi, **sim_kw)
-            hi_by = _col(live_hi or sb_j, out_hi)
-            if bl_l and _time.monotonic() - t_go < _C.FORECAST_BUDGET_S * 0.75:
-                vh = dict(vh_p)
-                if self.host in bl_v and isinstance(bl_v[self.host], dict):
-                    vh[self.host] = self._make_room(dict(sb_hi, jobs=live_hi or sb_j), book_hi, now, cut, sim_kw["owner_extra"], getattr(self, "_bl_wait", None), _norm_ext_reg(er_hi, bool(reg_lanes)), priv_qs=qs, priv_refs=getattr(self, "_bl_priv_refs", None), card_cap=sim_kw.get("card_cap"), card_cap_until=sim_kw.get("card_cap_until"), live_ram=sim_kw.get("live_ram"))
-                hi_be = dict(hi_e)
-                hi_be.update(((y["project"], y["name"]), y["t1"]) for y in (live_hi or sb_j) if y.get("t1") is not None)
-                hi_be.update(((e["project"], e["name"]), e["t1"]) for e in out_hi)
-                po_hi = {}
-                bo_hi, bs_hi = backlog_sched(now, lhi, vh, hi_be, self.dead, priv_out=po_hi, priv_host=self.host, **bl_kw)
-                if po_hi:
-                    out_hi = _apply_priv_out(out_hi, stuck_hi, qs, po_hi, {g["i"]: g["uuid"] for g in self.info.get("gpus") or ()})
-                    hi_by = _col(live_hi or sb_j, out_hi)
-                for L in lhi:
-                    hi_by.setdefault(L["key"], []).extend(x[2] for x in L["run"])
-                _col((), bo_hi, hi_by)
-                stuck_hi.update(bs_hi)
-            if pi + 1 >= hi_n or _time.monotonic() - t_go >= _C.FORECAST_BUDGET_S * 0.75:
-                break
-            nxt = {(e["project"], e["name"]): e["t1"] for e in out_hi + bo_hi}
-            if nxt == hi_loc:
-                break
-            hi_loc = nxt
-        ers = ([ext_reg] if ext_reg else []) + [v.get("ext_reg") for v in bl_v.values() if isinstance(v, dict)]
-        dw = max((float(e[0]) - now for e in ers if isinstance(e, list) and e and _fin(e[0]) and float(e[0]) > now), default=0.0)
-        res = {}
-        for k, bt in base_end.items():
-            ts = hi_by.get(k) or []
-            ht = max(float(x) for x in ts) if (k not in stuck_hi and ts and all(_fin(x) for x in ts)) else (min(now + _C.FORECAST_S, bt + dw) if dw > 0 else None)
-            if ht is not None and ht - bt >= max(_C.ETA_HI_MIN_DIFF_S, _C.ETA_HI_MIN_FRAC * max(0.0, bt - now)) - 1e-6:
-                eh = _P.clean_eta_hi(ht, bt)
-                if eh is not None:
-                    res[k] = eh
-        return res
+        hi, backlog = self._hi_inputs(sim, bl, base_ends)
+        hi_by, stuck_hi = self._hi_passes(
+            hi, backlog, reg_lanes, run_local=bool(sim.queues or (bl.lists and uncertain)),
+            rebuild=isinstance(bl.views.get(self.host), dict), count=3 if waits else 1, t_go=t_go)
+        return _eta_bounds(now, sim.ext_reg, bl.views, base_end, hi_by, stuck_hi)
 
     def plan_lanes(self, run, out, stuck, info, waits, on_dep=None, more=None, reasons=None, eta_hi=None):
         """推演结果（simulate 的排上的与排不上的，加开始时在跑的 run）→ 状态里 plan 的车道 [{root, queue, project, kind, jobs, stuck, stuck_dep, more, eta_reasons, eta_hi}]。"""
@@ -943,15 +1078,16 @@ class _ForecastRun(ForecastMixin):
         t_go = _forecast_start.get()
         over = False
         self.shv = None
-        self.blin = ([], {}, {}, {})
         local_wait = [r for r in wait if not r.get("held") and not r.get("dep")]
         sim_peer_wait = peer_wait | _S.wait_gpu_projs([r for r in local_wait if r["lane"] in shl])
         bl_peer_wait = peer_wait | _S.wait_gpu_projs([r for r in local_wait if r["lane"] not in shl])
         reasons = {}
         sim_run = sim_base
-        sim_kw: dict = dict(pol=pol, use=use, dead=self.dead, card_cap=card_cap, owner_extra=g_gpus, cuse=cuse,
-                      peer_runs=peer_runs, peer_wait=sim_peer_wait, dead_deps=dd,
-                      live_ram=live_ram, card_cap_until=card_cap_until)
+        sim = _SimInputs(now, sim_base, qs, focus, cut=self.cutoff(), pol=pol, use=use, dead=self.dead,
+                         card_cap=card_cap, owner_extra=g_gpus, cuse=cuse, peer_runs=peer_runs,
+                         peer_wait=sim_peer_wait, dead_deps=dd, live_ram=live_ram,
+                         card_cap_until=card_cap_until, ext_reg=ext_reg)
+        bl = bl_base = _backlog_base(sim, hist_use, bl_peer_wait)
         prev_place = fc.prev_place
         for i in range(max_pass):
             _check_budget()
@@ -962,23 +1098,24 @@ class _ForecastRun(ForecastMixin):
             if run_ends:
                 ends_in.update(run_ends)
             on_dep, reasons, first, book, live_sim = {}, {}, {}, [], []
-            out, stuck = simulate(now, sim_base, qs, focus, self.cutoff(), ends=ends_in, on_dep=on_dep,
-                                  gangs=gangs, first=first, book=book, live_out=live_sim,
-                                  reasons=reasons, _ext_adj=bl_ext or None, ext_reg=ext_reg, prev_place=prev_place, **sim_kw)
+            sim = replace(sim, snap=sim_base, gangs=gangs, ends=ends_in)
+            out, stuck = _simulate(sim, on_dep=on_dep, first=first, book=book, live_out=live_sim,
+                                   reasons=reasons, _ext_adj=bl_ext or None, prev_place=prev_place)
             sim_run = dict(sim_base, jobs=live_sim) if live_sim else sim_base
             next_bl_ext = {}
             if shl:
-                ends_in.update(((y["project"], y["name"]), y["t1"]) for y in sim_run["jobs"] if y.get("t1") is not None)
-                ends_in.update(((e["project"], e["name"]), e["t1"]) for e in out)
-                own_r = _live_runs(sim_run, now, pol)
-                bl_runs_r = list(peer_runs) + own_r
+                combined = dict(ends_in)
+                _add_ends(combined, sim_run["jobs"], out)
+                sim = replace(sim, ends=combined)
+                bl_runs = list(peer_runs) + _live_runs(sim_run, now, pol)
                 bl_adj, bl_priv = {}, {}
-                bo, bstuck = self.shared_backlog(now, shl, shq, speers, sim_run, book, g_gpus, ends_in, on_dep, waits,
-                                                 pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs_r, peer_wait=bl_peer_wait, dead_deps=dd, live_ram=live_ram, reasons=reasons, live_out=bl_adj, ext_reg=ext_reg, reg_lanes=reg_lanes, priv_qs=qs, priv_out=bl_priv, card_cap=card_cap, card_cap_until=card_cap_until, prev_place=prev_place, fc=fc)
+                bl, (bo, bstuck) = self._main_backlog(
+                    replace(sim, snap=sim_run), bl_base, shl, shq, speers, book, waits, reg_lanes,
+                    bl_runs, bl_adj, fc, on_dep=on_dep, reasons=reasons,
+                    priv_out=bl_priv, prev_place=prev_place)
                 if bl_adj:
                     sim_run, next_bl_ext = self._forecast_apply_bl_adj(sim_run, out, bl_adj)
-                if bl_priv:
-                    out = _apply_priv_out(out, stuck, qs, bl_priv, {g["i"]: g["uuid"] for g in self.info.get("gpus") or ()})
+                out = self._private_rows(out, stuck, qs, bl_priv)
                 out = out + bo
                 stuck.update(bstuck)
             new_local = {(e["project"], e["name"]): e["t1"] for e in out}
@@ -999,35 +1136,11 @@ class _ForecastRun(ForecastMixin):
             stuck.setdefault(k, why)
         over = over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
 
-        def rerun(pars):
-            """调 par 提示：把这几条清单的 par 换掉、别的输入照最后一遍原样再推一次（私有+共享同入统一堆），返回排上的。"""
-            o2, s2, b2, l2 = [], {}, [], []
-            priv_chg = any(q["key"] in pars for q in qs)
-            q2 = [dict({x: v for x, v in q.items() if x not in ("wpar", "gpar_until", "gpar_empty", "par_lvl")}, par=pars[q["key"]]) if q["key"] in pars else q for q in qs]
-            if priv_chg:
-                o2, s2 = simulate(now, sim_base, q2, focus, self.cutoff(), ends=ends_in, gangs=gangs, book=b2, live_out=l2, _ext_adj=bl_ext or None, ext_reg=ext_reg, **sim_kw)
-            lists, views, ends, bl_kw = self.blin
-            sh_chg = any(L["key"] in pars for L in lists)
-            if lists and (sh_chg or (priv_chg and self.host in views)):
-                l2_sh = [dict({k: v for k, v in L.items() if k != "par_lvl"}, par=pars[L["key"]]) if L["key"] in pars else L for L in lists] if sh_chg else lists
-                v2, e2 = views, ends
-                if priv_chg and self.host in views:
-                    sb2 = dict(sim_base, jobs=l2) if l2 else sim_base
-                    v2 = dict(views)
-                    v2[self.host] = self._make_room(sb2, b2, now, self.cutoff(), g_gpus, getattr(self, "_bl_wait", None), _norm_ext_reg(ext_reg, bool(reg_lanes)), priv_qs=q2, priv_refs=getattr(self, "_bl_priv_refs", None), card_cap=card_cap, card_cap_until=card_cap_until, live_ram=live_ram)
-                    e2 = dict(ends)
-                    e2.update(((y["project"], y["name"]), y["t1"]) for y in sb2["jobs"] if y.get("t1") is not None)
-                    e2.update(((e["project"], e["name"]), e["t1"]) for e in o2)
-                po2 = {}
-                bo2, _ = backlog_sched(now, l2_sh, v2, e2, self.dead, priv_out=po2 if priv_chg else None, priv_host=self.host if priv_chg else None, **bl_kw)
-                if priv_chg and po2:
-                    o2 = _apply_priv_out(o2, s2, q2, po2, {g["i"]: g["uuid"] for g in self.info.get("gpus") or ()})
-                if sh_chg:
-                    o2 = o2 + bo2
-            return o2
         marks["eta_hi"] = _time.monotonic()
-        eta_hi = self._calc_eta_hi(now, t_go, over, qs, focus, base_ends, waits, base["gangs"], sim_kw, sim_base, sim_run, out, stuck, ext_reg, reg_lanes)
+        eta_hi = self._calc_eta_hi(replace(sim, gangs=base["gangs"]), bl, t_go, over, base_ends, waits,
+                                   sim_run, out, stuck, reg_lanes)
         marks["par_hints"] = _time.monotonic()
+        rerun = partial(self.rerun, sim, bl, reg_lanes, bl_ext)
         hints = {} if over or not full else self.par_hints(now, full, more, shq, speers, out, rerun)
         finished = _time.monotonic()
         marks["done"] = marks["par_hints"] if over or not full else finished
@@ -1037,12 +1150,35 @@ class _ForecastRun(ForecastMixin):
         plan = {"t": now, "lanes": lanes}
         if over:
             plan["over"] = round(_time.monotonic() - t_go)
-        publication = self._publication(fc, qs, info, over)
-        return dict(plan=plan, ends=ends_out, shv=self.shv, blin=self.blin, gang_eta=first, **publication,
+        publication = self._publication(fc, qs, info, over, bl)
+        return dict(plan=plan, ends=ends_out, shv=self.shv, gang_eta=first, **publication,
                     starts={(e["key"], e["name"]): round(e["t0"]) for e in out},
                     shq={k: v for k, v in shq.items() if not v.get("_proxy")})
 
-    def _publication(self, fc, qs, info, over):
+    def rerun(self, sim, bl, reg_lanes, bl_ext, pars):
+        """调并行只改选中清单，私有队列改变时重建本机视图。"""
+        private = any(q["key"] in pars for q in sim.queues)
+        shared = any(q["key"] in pars for q in bl.lists)
+        out, stuck, book, live = [], {}, [], []
+        if private:
+            queues = _with_par(sim.queues, pars, ("wpar", "gpar_until", "gpar_empty", "par_lvl"))
+            sim = replace(sim, queues=queues)
+            out, stuck = _simulate(sim, book=book, live_out=live, _ext_adj=bl_ext or None)
+        rebuild = private and self.host in bl.views
+        if not bl.lists or not (shared or rebuild):
+            return out
+        if shared:
+            bl = replace(bl, lists=_with_par(bl.lists, pars, ("par_lvl",)))
+        if rebuild:
+            if live:
+                sim = replace(sim, snap=dict(sim.snap, jobs=live))
+            bl = self._rebuild_backlog(bl, sim, book, reg_lanes, out)
+        priv = {} if private else None
+        rows, _ = self._solve_backlog(sim.now, bl, priv_out=priv, priv_host=self.host if private else None)
+        out = self._private_rows(out, stuck, sim.queues, priv)
+        return out + rows if shared else out
+
+    def _publication(self, fc, qs, info, over, bl):
         """只发布最后一次联合求解。索引独立于匿名压缩行，不改变旧版容量协议。"""
         planner, members = fc.events["component"]
         inputs = {h: fc.as_of if h == fc.host else fc.hosts[h].get("t") or 0
@@ -1058,7 +1194,7 @@ class _ForecastRun(ForecastMixin):
             for h in inputs:
                 if h == fc.host:
                     continue
-                if not self.blin[0]:
+                if not bl.lists:
                     kind = "fixed"
                 elif (fc.views.get(h) or {}).get("nkeep"):
                     kind = "gang"
