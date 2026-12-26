@@ -364,9 +364,10 @@ def joint_eligibility(project: str, requested: str | list[str], *, home: str | N
 
 
 def domain_reg_homes(project: str, snap: dict | None = None, root: str | None = None, jobs: str | None = None) -> dict[tuple, str]:
-    """全局快照的登记视图里，项目 project 的域登记（hosts/domain/shared）在哪几块盘上：{home_key: worker_home}。
+    """联合索引和全局快照里，项目 project 的域登记（hosts/domain/shared）在哪几块盘上：{home_key: worker_home}。
     给了 jobs 只看这条清单（root 给了按 same_list 比，没给按清单相对路径比）。"""
     snap = snapshot() if snap is None else snap
+    from . import joint
     nj = norm_path(jobs.strip()) if jobs and not root else None
 
     def hit(q: dict) -> bool:
@@ -375,7 +376,7 @@ def domain_reg_homes(project: str, snap: dict | None = None, root: str | None = 
         if root and jobs:
             return same_list(q, root, jobs)
         return nj is None or norm_path(str(q.get("jobs") or "")) == nj
-    return {_dom_key(x["home"]): x["home"] for x in (snap or {}).get("regs") or []
+    return {_dom_key(x["home"]): x["home"] for x in joint.reg_rows(snap, project)
             if x.get("host") == DOMAIN and x.get("home") and any(hit(q) for q in x.get("queues") or [])}
 
 

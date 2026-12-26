@@ -2011,7 +2011,9 @@ def reg_projects(snap: dict, root: str, jobs: str, host: str | None = None, *, h
     # 共享入口（如 domain）可在不同盘上同名，只有实机能凭主机名认定本机登记。
     physical = host is not None and not is_entry(host)
     projects = set()
-    for reg in snap.get("regs") or []:
+    from . import joint
+    rows = joint.reg_rows(snap) if shared or host in (None, DOMAIN) else snap.get("regs") or []
+    for reg in rows:
         same_host = reg.get("host") == host
         if shared:
             same_disk = not reg.get("standalone") and CP.norm_shared_home_path(reg.get("home")) in (None, shared)

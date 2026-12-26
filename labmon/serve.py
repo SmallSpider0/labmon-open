@@ -2577,7 +2577,8 @@ class Handler(BaseHTTPRequestHandler):
         elif sub == "rm":                              # 共有池（#24、#212）：按清单此刻登记在哪核（池的共享队列或池入口；api.worker 同经 pool.locate）
             if not rm_checked:
                 target_h = PO.locate(*cast(tuple[str, str], args), pid=p["id"] if p else None) if (is_pool_id(hid) and len(args) == 2) else hid
-                body["project"] = U.need_reg(who, target_h, *cast(tuple[str, str], args))
+                pid_rm = _str_field(body, "project").strip() if hid == DOMAIN else None
+                body["project"] = U.need_reg(who, target_h, *cast(tuple[str, str], args), pid=pid_rm)
         elif sub == "clean":
             pid_c = _str_field(body, "project").strip()
             if not pid_c and who.role == "admin":

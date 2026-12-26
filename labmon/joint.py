@@ -289,15 +289,30 @@ def remove_locked(project: str, root: str, jobs: str, home: str, who: U.Ident | 
     return False
 
 
+def _committed(disk: dict, project: str | None) -> Iterator[dict]:
+    for item in disk["lists"].values():
+        reg = item["reg"]
+        if project is None or reg["project"] == project:
+            yield reg
+
+
 def project_regs(project: str) -> Iterator[dict]:
     for home, disk in _index().items():
         for item in disk.get("registering", {}).values():
             if item["reg"]["project"] == project:
                 raise CF.ConfigError("登记结果待确认，请按原项目和池范围重试")
-        for item in disk["lists"].values():
-            reg = item["reg"]
-            if reg["project"] == project:
-                yield dict(host=WP.DOMAIN, home=home, root=reg["root"], jobs=reg["jobs"], joint=reg["joint"])
+        for reg in _committed(disk, project):
+            yield dict(host=WP.DOMAIN, home=home, root=reg["root"], jobs=reg["jobs"], joint=reg["joint"])
+
+
+def reg_rows(snap: dict | None, project: str | None = None) -> Iterator[dict]:
+    """先查已提交的联合登记，再查快照。沿用调用方的清单去重和归属冲突检查，不改写缓存。"""
+    if index_file().exists():
+        for home, disk in _index().items():
+            queues = [dict(reg, shared=WP.DOMAIN) for reg in _committed(disk, project)]
+            if queues:
+                yield dict(host=WP.DOMAIN, home=home, queues=queues)
+    yield from (snap or {}).get("regs") or []
 
 
 def read_fences(row: dict) -> list[str]:
