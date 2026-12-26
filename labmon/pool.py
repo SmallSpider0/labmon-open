@@ -374,6 +374,8 @@ def submission_target(project: str, hid: str, pools: str | list[str] | None, who
         if automatic and len(groups) > 1:
             raise CF.ConfigError("可用算力池跨共享盘，请用 pool:<id> 指定单池，或用 domain --pools A,B 选择同盘池")
         pid = WP.pool_id_of(hid)
+        if not automatic and (who is None or who.role == "admin") and pid not in pm:
+            raise U.Denied(400, f"找不到算力池 {hid}（hosts.toml 尚未配置 [pools.<id>]）")
         if not groups or (not automatic and not any(pid in group for group in groups)):
             raise U.Denied(403, "没有可用的算力池或不在项目可用算力范围内")
         if not automatic or len(groups[0]) == 1:
