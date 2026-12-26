@@ -492,7 +492,7 @@ _BUNDLE_CACHE: dict = {}
 
 
 def bundle() -> dict:
-    """复用 workerctl.worker_bundle() 与 committed('probe.py') 打包 main 上已提交代码，带 SHA-256 摘要。"""
+    """复用 workerctl.worker_bundle() 与 committed_probe() 打包 main 上已提交代码，带 SHA-256 摘要。"""
     from . import workerctl as W
     head = ""
     try:
@@ -505,7 +505,7 @@ def bundle() -> dict:
         if head and _BUNDLE_CACHE.get("head") == head:
             return dict(_BUNDLE_CACHE["data"])
     b64, pkg_names = W.worker_bundle()
-    probe_src = W.committed("probe.py")
+    probe_src = W.committed_probe()
     h = hashlib.sha256()
     h.update(b64.encode("ascii"))
     h.update(b"\n--probe--\n")

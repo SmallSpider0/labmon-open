@@ -19,7 +19,7 @@ from .forecast_base import (
     VRAM_PLAN_STEP_MB, _call_durk, _check_budget, _deadband_item, _future_jobs, _plan_sample, _prev_place,
 )
 from .forecast_room import (
-    _RoomHost, _UNSET, _build_ext_reg, room_key,
+    _RoomHost, _UNSET, _build_ext_reg, peer_room, room_key,
 )
 from .forecast_pool import (
     SPEC_ID, spec_key,
@@ -366,7 +366,8 @@ def _forecast_samples(worker, queues, wait, now, pol):
     cards, shut = worker.local_cards(now)
     th_info = worker.throttle(now)
     throttled = bool(th_info)
-    all_g_fc = [g for g in (worker.info.get("gpus") or ()) if isinstance(g, dict) and g.get("backend") != "mps"]
+    live_info = _P.admission_info(worker.info)
+    all_g_fc = [g for g in (live_info.get("gpus") or ()) if isinstance(g, dict) and g.get("backend") != "mps"]
     gpar_empty_lanes = frozenset()
     if shut and throttled and len(all_g_fc) >= 2:
         run_by_lane = {}
@@ -413,6 +414,7 @@ def _forecast_samples(worker, queues, wait, now, pol):
         "gpar_empty_cards": gpar_empty_cards,
         "gpar_ext_busy": gpar_ext_busy,
         "cards": tuple(cards or ()),
+        "gpu_state": (bool(live_info.get("gpu_blocked")), tuple((g.get("uuid"), g.get("backend")) for g in all_g_fc)),
         "par_level": tuple(sorted(lvl.items())),
         "guest_whole": bool(g_whole),
         "guest_gpus": frozenset(g_gpus),
@@ -545,6 +547,7 @@ def _forecast_plan_key(fc):
         "gpar_empty_cards": fc.events["gpar_empty_cards"],
         "gpar_ext_busy": fc.events["gpar_ext_busy"],
         "cards": fc.events["cards"],
+        "gpu_state": fc.events["gpu_state"],
         "pool_holds": tuple(sorted(_pool_reservations(fc.host, base["pool_holds"], fc.hosts, fc.hosts))),
         "par_level": fc.events["par_level"],
         "guest_whole": fc.events["guest_whole"],
@@ -759,8 +762,8 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
     resume = _P.renew_resume(w.ovr, pol.get("renew_window"))
     reg = _build_ext_reg(base, now, ctx["ext_prof"], g_whole=bool(ctx["g_whole"]), cut=w.cutoff(),
                          keep=w.keep(), other=w.other, owner_extra=ctx["g_gpus"])
-    peers = {h: {k: st[k] for k in ("shared_room", "pool_holds", "disk_gate", "gate", "overrides", "t") if k in st}
-             for h, st in w.peer_st.items()}
+    peers = {h: dict({k: st[k] for k in ("pool_holds", "disk_gate", "gate", "overrides", "t") if k in st},
+                     shared_room=peer_room(st)) for h, st in w.peer_st.items()}
     epoch = (getattr(w, "plan_meta", None) or {}).get("planner_epoch", getattr(w, "_prev_plan_epoch", 0))
     for h in set(ctx["members"]).union(*ctx["speers"].values()):
         if h != w.host:

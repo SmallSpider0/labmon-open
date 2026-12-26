@@ -119,7 +119,7 @@ class AdmissionTest(WorkerBase, LargeTest):
         self.until(x_rows)
         row = x_rows()[-1]
         self.assertEqual((row["oom"], row["est"]["vram"], row["est"]["src"]), ("vram", 12.0, "提示值"))
-        self.assertIn("CUDA 显存不够（OOM），同类下次估计抬高", (qb / "state" / "queue.log").read_text())
+        self.assertIn("显存不够（OOM），同类下次估计抬高", (qb / "state" / "queue.log").read_text())
         (qb / "state" / "x_s0.failed").unlink()
         self.until(lambda: any(w["name"] == "x_s0" for w in self.status().get("waiting") or []))
         w = next(w for w in self.status()["waiting"] if w["name"] == "x_s0")
@@ -243,6 +243,22 @@ class AdmissionUnitTest(UnitBase, MediumTest):
     def block(self, r):
         """挡住这个请求的临时指令的原因（override_hit 的第二项），没有为 None。"""
         return (self.w.override_hit(r) or (None, None))[1]
+
+    def test_wait_per_queue_and_reason(self):
+        now = self.hosts.now()
+        a = dict(key="a", name="sample_a", kind="queue", q=dict(root="/r", jobs="q"), why="余量 1.2 GiB")
+        b = dict(a, key="b", name="sample_b", why="余量 2.05 GiB")
+        c = dict(b, key="c", code="cpu_other")
+        d = dict(c, key="d", q=dict(root="/r", jobs="other"))
+        self.w.note_waits([a, b, c, d], [], now)
+        self.w.note_waits([b, dict(c, code="cpu_est", why="核不足")], [], now + 1)
+        self.w.note_waits([], [], now + 2)
+        self.w.note_waits([b], [], now + 3)
+        rows = self.m.load_jsonl(self.w.p.events)
+        self.assertEqual([(e["queue"], e["sample_name"], e["reason_code"]) for e in rows],
+                         [("q", "sample_a", ""), ("q", "sample_b", "cpu"),
+                          ("other", "sample_b", "cpu"), ("q", "sample_b", "")])
+        self.assertEqual(b["since"], now)
 
     def test_crash_logged(self):
         # 输出接的是 /dev/null：崩之前把出错位置记进 worker.log，主机页看得到
@@ -1427,6 +1443,7 @@ class AdmissionUnitTest(UnitBase, MediumTest):
         self.hosts.register("t", "q1", "p")
         self.hosts.register("t", "q_huge", "p")
         w = self.w
+        w.gp_ok = True  # 直接构造采样成功的状态，供 write_status 发布。
         # 主机 t 有 2 张 24 GiB 卡（卡 0 已在跑 1 个 1 GiB 轻任务，卡 1 空着），64 GiB 内存，16 核
         w.info = {"gpus": [{"i": 0, "uuid": "GPU-0", "name": "RTX4090", "total": 24576.0, "free": 23500.0},
                            {"i": 1, "uuid": "GPU-1", "name": "RTX4090", "total": 24576.0, "free": 24500.0}],
@@ -2116,7 +2133,8 @@ class AdmissionProcessTest(UnitBase, LargeTest):
         self.w.running.clear()
         ex, ok = self.req(key="ex", project="pa", name="ex", ngpu=1, excl="gpu", est_min=60), self.req(key="ok", project="pb", name="ok", ngpu=1, vram=5.0, est_min=600)
         self.assertEqual(ex["held"][0], "pause")
-        self.w.gpu_state([ex, ok])
+        with mock.patch.dict(os.environ, LABMON_GPUS="GPU-a:30000:40000"):
+            self.w.gpu_state([ex, ok])
         self.assertEqual(self.w.excl_hold, {})
         self.assertIsNone(self.place(ok, gpus))
 
@@ -2291,14 +2309,14 @@ class AdmissionProcessTest(UnitBase, LargeTest):
             self.kill_running()
 
     def test_no_gpu_is_not_barrier(self):
-        # 看不到 GPU（nvidia-smi 无输出）不算卡在资源上：等再久也不成屏障，不用卡的任务照常放
+        # 看不到可用 GPU不算卡在资源上：等再久也不成屏障，不用卡的任务照常放
         qs = self.hosts.queues({"a": ["g|true   # vram=1"], "b": ["c|sleep 5   # gpus=0"]})
         os.environ["LABMON_GPUS"] = ""
         try:
             self.w.wsince = {"a": ("g", self.hosts.now() - 31 * 60, False)}
             self.w.tick(qs, True)
             st = json.loads(Path(self.w.p.status).read_text())
-            self.assertEqual([(x["name"], x["why"]) for x in st["waiting"]], [("g", "看不到 GPU（nvidia-smi 无输出）")])
+            self.assertEqual([(x["name"], x["why"]) for x in st["waiting"]], [("g", "看不到可用 GPU")])
             self.assertFalse(st["waiting"][0]["pos"].get("barrier"))
             self.assertEqual([j["name"] for j in st["running"]], ["c"])
         finally:
@@ -2605,8 +2623,8 @@ class VramReleaseTest(UnitBase, SmallTest):
         self.w.vram_release(time.time())
         self.assertIsNone(s["vrel"])
         self.assertNotIn("vback", b["use"])
-        self.assertEqual(self.w.squeezed_by(n, "vram"), "同卡让出显存的任务 train_s2 回到卡上，显存不够（CUDA out of memory）")
-        self.assertEqual(self.w.squeezed_by(o, "vram"), "同卡让出显存的别的项目的任务回到卡上，显存不够（CUDA out of memory）")
+        self.assertEqual(self.w.squeezed_by(n, "vram"), "同卡让出显存的任务 train_s2 回到卡上，显存不够（OOM）")
+        self.assertEqual(self.w.squeezed_by(o, "vram"), "同卡让出显存的别的项目的任务回到卡上，显存不够（OOM）")
         self.assertIsNone(self.w.squeezed_by(n, "ram"))                              # 内存 OOM 与让出无关
         self.assertIsNone(self.w.squeezed_by(dict(n, use={}), "vram"))                # 没有回卡的：是它自己要得多
 
@@ -3038,16 +3056,15 @@ class LiveRamShrinkTest(UnitBase, SmallTest):
             "mem": {"limit": 48.0, "anon": 4.0, "oom_kill": 1, "failcnt": 1},
             "cpu_quota": 16.0,
         }
+        self.w.gp_ok = True
         self.w.ram_oom_until = 0.0
         self.w.ram_shrink_hi = False
         j_oom = self._job(now, ram=24.0, pk=2.0, oom0=0, warm_dt=2000.0, stab_dt=700.0)
         self.w.running = {j_oom["key"]: j_oom}
-
         # 1) ram_acct 永久禁缩
         a = self.w.acct(j_oom, detail=True, now=now)
         self.assertEqual(a["ram"], 24.0)
         self.assertIsNone(a["ram_shrunk"])
-
         # 2) Worker.snapshot() -> place() / ram_held()：排除永久禁缩任务，等待 18 GiB 报 "ram" 而非假 "ram_est"
         S = self.w.snapshot({}, now=now)
         self.assertTrue(S["jobs"][0].get("ram_no_shrink"))
@@ -3059,7 +3076,6 @@ class LiveRamShrinkTest(UnitBase, SmallTest):
         self.assertTrue(is_res)
         self.assertEqual(S["code"], "ram")
         self.assertNotIn("稳定满", why)
-
         # 3) write_status -> fit_snapshot -> FitHost：status.json 复用 oom0 + info.mem.oom_kill，零新字段但与 snapshot 100% 同口径
         self.w.write_status([], [], {}, self.m.POLICY, {}, now)
         st = json.loads(Path(self.w.p.status).read_text())
@@ -3068,7 +3084,6 @@ class LiveRamShrinkTest(UnitBase, SmallTest):
         self.assertTrue(S_fit["jobs"][0].get("ram_no_shrink"))
         self.m.place(x_req, S_fit, now)
         self.assertEqual(S_fit["code"], "ram")
-
         # 4) live_ram_peaks 排除永久禁缩任务；整机处于 OOM 冷却时亦排除 ram_fit 与本机 live_ram_peaks（含借用机不被"借来的主机禁缩"遮蔽）
         self.assertEqual(self.w.live_ram_peaks(self.m.POLICY, now=now), {})
         j_clean = self._job(now, name="clean_s1", ram=24.0, pk=2.0, oom0=1, warm_dt=2000.0, stab_dt=700.0)

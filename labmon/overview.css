@@ -1442,6 +1442,13 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .pool-racks-fold > summary::before { content: "▸"; font-size: 11px; color: var(--faint); transition: transform .15s; }
 .pool-racks-fold[open] > summary::before { transform: rotate(90deg); }
 .pool-racks-body { margin-top: 9px; padding-top: 9px; border-top: 1px solid var(--line); }
+.pool-gf-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-bottom: 9px; min-width: 0; }
+.pool-gf-lbl { flex: none; }
+.pool-gpu-seg { flex-wrap: wrap; max-width: 100%; }
+.pool-gpu-seg > button { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
+.pool-gf-n { font-size: 10.5px; opacity: .78; }
+.pool-gf-sub { white-space: nowrap; }
+.hc-gpu-diag { margin-top: 4px; line-height: 1.35; overflow-wrap: anywhere; }
 .pool-cand.pool-cand-inline { border: 1px solid var(--line); border-radius: 9px; background: color-mix(in srgb, var(--soft) 24%, var(--card)); padding: 7px 11px; margin: 0; min-width: 0; }
 .pracks { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr)); gap: 10px; }
 .prc { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 10px 11px; border: 1px solid var(--line); border-radius: 9px;
@@ -1487,6 +1494,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .ps-mg { flex: none; font-size: 9.5px; font-weight: 650; line-height: 14px; padding: 0 4px; border-radius: 4px; color: var(--sc, var(--accent)); background: color-mix(in srgb, var(--sc, var(--accent)) 14%, var(--card)); border: 1px solid color-mix(in srgb, var(--sc, var(--accent)) 32%, transparent); white-space: nowrap; }
 .pslot[data-jgrp] { box-shadow: inset 0 2px 0 color-mix(in srgb, var(--sc, var(--accent)) 45%, transparent); }
 .pslot.grp-hi { border-color: var(--sc, var(--accent)); box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--sc, var(--accent)) 55%, transparent); }
+.pslot.match { border-color: var(--accent); box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 42%, transparent); }
+.pslot.dim { opacity: .45; }
 .ps-top { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 11.5px; line-height: 1.3; }
 .ps-id { flex: none; font-size: 10.5px; font-weight: 600; color: var(--muted); }
 .ps-nm { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

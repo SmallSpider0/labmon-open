@@ -623,7 +623,7 @@ def _series(h: Mapping[str, Any], st: dict, t: float) -> list[dict]:
            "thr": pr.get("thr"), "nfs": (pr.get("nfs") or {}).get("ms"), "busy": (pr.get("disk") or {}).get("busy"),
            # 各卡 [已用, 总量, 此刻利用率, 吃满程度近 10 分钟平均（worker 的 gpu_busy.m10，只有保活时按 0，#51）, 近 10 分钟占卡率]
            "gpu": [[round(g.get("used") or 0), round(g.get("total") or 0), g.get("util"), (b := busy.get(g.get("uuid")) or {}).get("m10"), b.get("alloc10")]
-                   for g in info.get("gpus", [])]}
+                   for g in info.get("gpus", []) if not info.get("gpus_stale")]}
     append_row(f, row, SERIES_KEEP_S, t, 3600)                      # 一小时修剪一次
     return read_rows_since(f, t - SHOW_S, ts_key="t")
 
@@ -647,6 +647,8 @@ def gpu_busy(st: dict, rows: list[dict]) -> list[dict]:
     近 24 小时平均 d1 与它覆盖的秒数 d1cov（series 各行的 m10 求平均：每轮的 10 分钟窗口首尾相接，相当于全部 10 秒样本的平均）。
     页面上 utilText 出字；项目快照的主机项照搬（collect._hosts）。"""
     busy, out = st.get("gpu_busy") or {}, []
+    if (st.get("info") or {}).get("gpus_stale"):
+        busy = {}
     for k, g in enumerate((st.get("info") or {}).get("gpus") or []):
         d1, cov = _card_day(rows, k, 3)
         alloc, alloc_cov = _card_day(rows, k, 4)

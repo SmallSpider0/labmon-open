@@ -209,7 +209,7 @@ def _resource_hits(w: dict, e: dict, t: float) -> tuple[dict[str, bool], str]:
         "ka_stuck": affected,
         "gate": bool(waiting) and bool((st.get("gate") or {}).get("on")),
         "disk_gate": bool(waiting) and bool((st.get("disk_gate") or {}).get("on")),
-        "gpus_stale": bool((info.get("gpus") or w.get("has_gpu")) and info.get("gpus_stale")),
+        "gpus_stale": bool((info.get("gpus") or w.get("has_gpu") or info.get("gpu_backend")) and info.get("gpus_stale")),
         "oom": kills >= 2 or w.get("oom_tasks_until", -1) >= t,
     }, detail
 

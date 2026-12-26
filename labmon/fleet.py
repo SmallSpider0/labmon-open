@@ -80,6 +80,7 @@ from .health import down_notice, lease_notice, lease_severity, up_notice, contai
 from .health import lease_end as _lease_end
 from .records import log_events
 from .state import append_row, load_json, load_json_strict, save_json, snapshot, state_dir as _state_dir
+from .worker.amd import has_rocm
 from .worker.measure import UNACCT_FIELDS, unacct_vram
 from .worker.pure import UNSPLIT_VRAM, _fin, admission_info, fair_ranks, is_hold, list_path, mem_unevictable, path_key, person_use, proc_tree, script_arg, wait_state, waiting_gpu_n
 from .worker.sched import contended_from
@@ -1123,9 +1124,12 @@ def from_worker(st: dict, cfg: dict | None, holder: str | None = None, *, job_ow
     gs = info.get("gpus") or []
     vt = sum(g.get("total") or 0 for g in gs) or None
     vr = sum(p.get("mb") or 0 for p in gp if not is_ka(p))
-    util = round(sum(g.get("util") or 0 for g in gs) / len(gs), 1) if gs else None
+    readings = [g["util"] for g in gs if g.get("util") is not None]
+    util = round(sum(readings) / len(readings), 1) if readings else None
     state, vr, ur = _gpu_usage(admission_info(info).get("gpus") or [], kinds, vr, util)
-    verified = not info.get("gpus_stale") and not any(g.get("unacct_kind") == "unavailable" for g in gs)
+    rocm = has_rocm(info)
+    verified = not rocm and not admission_info(info, st.get("gpu_procs_ok")).get("gpu_blocked") and not any(
+        g.get("unacct_kind") == "unavailable" for g in gs)
     m = info.get("mem") or {}
     cr, mr = info.get("cpu_used"), m.get("used")
     mu = m.get("anon") if m.get("anon") is not None else mr      # 可共享按不算页缓存的（同 analyze，11-10 急修）
@@ -1142,14 +1146,14 @@ def from_worker(st: dict, cfg: dict | None, holder: str | None = None, *, job_ow
         g["mb"] += p.get("mb") or 0
         g["n"] += 1
     work = sorted(({**g, "mb": round(g["mb"])} for g in groups.values()), key=lambda w: (STATES.index(w["kind"]), -w["mb"]))
-    return {"state": state, "work": work, "util": util, "util_real": ur, "vram": sum(g.get("used") or 0 for g in gs),
+    return {**({"gpu_backend": "rocm"} if rocm else {}), "state": state, "work": work, "util": util, "util_real": ur, "vram": sum(g.get("used") or 0 for g in gs),
             "vram_total": vt, "vram_real": vr, "vram_ka": sum(p.get("mb") or 0 for p in gp if is_ka(p)),
             "cpu": cr, "cpu_real": cr, "cpu_quota": info.get("cpu_quota"), "nproc": info.get("nproc"), "mem": m or None, "mem_real": mr, "mem_ka": None,
             "share": bool(cfg) and verified and shareable(vr, vt, ur, cr, info.get("cpu_quota"), mu, m.get("limit"), cfg),
             # 各卡带上 worker 的吃满程度（gpu_busy：只有保活时按 0 的近 10 分钟、1 小时平均，#51）：组内页卡片与抽屉上的利用率按它（页面 fUtil、fCardU）；
             # 同步标注逐卡仅保活标志 ka，使多卡混合保活（如 1 忙 3 保活）与探针样本保持同一口径（#889）
             "gpus": [{**{k: g.get(k) for k in ("i", "uuid", "name", "used", "total", "util")},
-                      **{k: g[k] for k in UNACCT_FIELDS if k in g},
+                      **{k: g[k] for k in ("backend", *UNACCT_FIELDS) if k in g},
                       "busy": (st.get("gpu_busy") or {}).get(g.get("uuid")),
                       **({"ka": True} if (
                           ((st.get("gpu_busy") or {}).get(g.get("uuid")) or {}).get("ka") is not None

@@ -1,4 +1,4 @@
-"""worker 主机与进程测量：/proc、cgroup、nvidia-smi、macOS POSIX 回退与 Apple Silicon MPS、压力与限流、用量采样。"""
+"""worker 主机与进程测量：/proc、cgroup、nvidia-smi、AMD SMI、macOS POSIX 回退与 Apple Silicon MPS、压力与限流、用量采样。"""
 import math
 import os
 import re
@@ -7,10 +7,11 @@ import socket
 import subprocess
 import sys
 
+from . import amd
 from . import common as _C
 from . import osutil as _OS
 from . import queue as _Q
-from .pure import UNVERIFIED_VRAM, allocated_cards, file_sig, mem_unevictable, proc_tree
+from .pure import ACCEL_ENV_KEYS, UNVERIFIED_VRAM, allocated_cards, file_sig, mem_unevictable, proc_tree
 
 _PROC_RSS = {}   # 无 /proc 时 scan_procs 顺带缓存的 {pid: rss_bytes}，供 mem_of 回退读取（不二次起 ps）
 _RANK_OOM_RE = re.compile(
@@ -24,7 +25,7 @@ def oom_of(j, rc):
     """一次失败的清单任务是不是 OOM（#62/#889）：finish 记进用量行的 oom（estimate 据此抬高同类的估计），squeezed_by 据此判借来的主机上是不是被对方挤掉。
     - "ram"：运行期间容器撞内存上限、内核杀过进程（oom_kill 计数涨了；3.10 内核的 cgroup v1 没有这个计数，退回到 memory.failcnt 涨了），
       且任务被 SIGKILL（退出码 137 / 无退出码），或主进程非零退出（如 torchrun rc="1"）且本轮日志含明确的 rank 被强杀证据（SIGKILL/Signal 9/exitcode -9 或 137/oom-killer/shell Killed；不凭裸 ChildFailedError 误判）；
-    - "vram"：这一次（START_RE 之后）末尾 300 行 / 128 KiB 原文日志命中 CUDA OOM（不被多 rank 并发 stderr 挤出末尾 40 行）；
+    - "vram"：这一次（START_RE 之后）末尾 300 行 / 128 KiB 原文日志命中显存 OOM（不被多 rank 并发 stderr 挤出末尾 40 行）；
     - 都不是为 None。单元申请没有日志、不知道退出码，不认。"""
     if j.get("kind") == "slot":
         return None
@@ -34,17 +35,17 @@ def oom_of(j, rc):
     if killed and rc in ("137", None):
         return "ram"
     tail = "\n".join(_C.log_tail(os.path.join(j["q"]["logs"], j["name"] + ".log"), 300, fold=False, nbytes=131072))
-    if _C.CUDA_OOM.search(tail):
+    if _C.VRAM_OOM.search(tail):
         return "vram"
     if killed and rc not in ("0", 0) and _RANK_OOM_RE.search(tail):
         return "ram"
     return None
 
 
-def smi(query, fields, *, strict=False, with_ok=False):
+def smi(query, fields, *, strict=False, with_ok=False, timeout=None):
     try:
         cmd = [_OS.find_nvidia_smi(), "--query-%s=%s" % (query, fields), "--format=csv,noheader,nounits"]
-        r = _OS.run_bounded(cmd, 8 if strict else 30, smi=True, proc_dir=_C.PROC,
+        r = _OS.run_bounded(cmd, timeout or (8 if strict else 30), smi=True, proc_dir=_C.PROC,
                             stderr=subprocess.PIPE, **_OS.no_window_kwargs())
         if strict:
             r.check_returncode()
@@ -230,25 +231,45 @@ def mps_gpu(mem=None, limit_gb=None, chip=None):
 
 
 def accel_kind(gpus):
-    """根据放行的卡列表（卡字典或 UUID 字符串）判定加速后端（唯一实现，#114）："mps" | "cuda" | "cpu"。"""
-    if not gpus:
-        return "cpu"
+    """物理卡与 MIG 共用 CUDA。裸 UUID 仅用于兼容旧单元。"""
+    kinds = set()
     for g in gpus:
-        if isinstance(g, dict):
-            if g.get("backend") == "mps" or str(g.get("uuid") or "").startswith("mps-"):
-                return "mps"
-        elif str(g).startswith("mps-"):
-            return "mps"
-    return "cuda"
+        uid = str(g.get("uuid") if isinstance(g, dict) else g)
+        tag = g.get("backend") if isinstance(g, dict) else None
+        kinds.add("rocm" if tag == "rocm" or uid.startswith("rocm-") else
+                  "mps" if tag == "mps" or uid.startswith("mps-") else "cuda")
+    if len(kinds) > 1:
+        raise ValueError("不支持同机混合 GPU 后端")
+    return next(iter(kinds), "cpu")
 
 
 def accel_env(env, gpus, accel=None):
-    """开跑时导出加速卡环境变量（清单 Worker.start 与单元 slot_main 共用，唯一实现，#114）：
-    - Apple Silicon MPS：CUDA_VISIBLE_DEVICES="" + LABMON_ACCEL=mps；
-    - CUDA：CUDA_VISIBLE_DEVICES="<uuids>" + LABMON_ACCEL=cuda；
-    - 纯 CPU：CUDA_VISIBLE_DEVICES="" + LABMON_ACCEL=cpu。"""
-    kind = accel or accel_kind(gpus)
+    """清单与单元共用。Linux 先由 ROCr 筛选，HIP 只看重映射后的序号。"""
+    if _OS.is_windows():
+        for key in list(env):
+            if key.upper() in ACCEL_ENV_KEYS and key != key.upper():
+                env.pop(key)
+    detected = accel_kind(gpus)
+    kind = accel or detected
     env["LABMON_GPU_INDICES"] = ""
+    env["ROCR_VISIBLE_DEVICES"] = ""
+    env["HIP_VISIBLE_DEVICES"] = "-1"
+    if kind == "rocm" or detected == "rocm":
+        if kind != detected or not gpus or not all(isinstance(g, dict) and g.get("backend") == "rocm"
+                                                   and type(g.get("i")) is int and g["i"] >= 0 for g in gpus):
+            raise ValueError("缺少 AMD 物理卡映射")
+        indices = sorted({g["i"] for g in gpus})
+        if len(indices) != len(gpus):
+            raise ValueError("AMD 卡号重复")
+        physical = ",".join(map(str, indices))
+        env.update(LABMON_ACCEL=kind, LABMON_GPU_INDICES=physical, CUDA_VISIBLE_DEVICES="")
+        if _OS.is_windows():
+            env.pop("ROCR_VISIBLE_DEVICES", None)
+            env["HIP_VISIBLE_DEVICES"] = physical
+        else:
+            env["ROCR_VISIBLE_DEVICES"] = physical
+            env["HIP_VISIBLE_DEVICES"] = ",".join(map(str, range(len(indices))))
+        return env
     if kind == "cuda" and gpus:
         uuids = [g["uuid"] if isinstance(g, dict) else str(g) for g in gpus]
         env["CUDA_VISIBLE_DEVICES"] = ",".join(uuids)
@@ -270,26 +291,90 @@ def darwin_no_nvidia():
     return _C.posix_fallback_ok() and is_darwin() and not shutil.which("nvidia-smi")
 
 
+_amd_sampler = None
+_gpu_error = None
+
+
+def _amd_run(cmd, timeout):
+    return _OS.run_bounded(cmd, timeout, smi=True, proc_dir=_C.PROC, stderr=subprocess.PIPE, **_OS.no_window_kwargs())
+
+
+def _amd_table(path, *, recheck=False):
+    global _amd_sampler, _gpu_error
+    if _amd_sampler is None or _amd_sampler.path != path:
+        if recheck:
+            _gpu_error = "identity_unverified" if path else "cli_missing"
+            _amd_sampler = None
+            return None
+        _amd_sampler = amd.Sampler(path, _amd_run)
+        if path and shutil.which("nvidia-smi") and smi("gpu", "uuid", timeout=2):
+            _gpu_error = "mixed_backend"
+            _amd_sampler = None
+            return None
+    try:
+        cards = _amd_sampler.cards(recheck=recheck)
+        _gpu_error = None
+        return cards
+    except amd.SampleError as exc:
+        _gpu_error = str(exc)
+        return None
+
+
+def gpu_cli_missing():
+    """没有工具的 Windows 与 WSL 无法据此确认纯 CPU。"""
+    return (_OS.is_windows() or os.path.exists("/dev/dxg")) and not shutil.which("nvidia-smi") and not amd.cli()
+
+
+def gpu_error():
+    return _gpu_error
+
+
+def recover_binding(pid, cards, ngpu):
+    """仅按已核实的当前卡表恢复绑定，不能用部分映射代替整组。"""
+    if not ngpu:
+        return []
+    if accel_kind(cards) == "rocm":
+        if _C.proc_env(pid, "LABMON_ACCEL") != "rocm":
+            return []
+        ids = (_C.proc_env(pid, "LABMON_GPU_INDICES") or "").split(",")
+        known = {str(c["i"]): c["uuid"] for c in cards}
+        if len(ids) == len(set(ids)) == ngpu and all(i in known for i in ids):
+            return [known[i] for i in ids]
+        return []
+    if len(cards) == 1 and cards[0].get("backend") == "mps":
+        return [cards[0]["uuid"]]
+    known = {g["uuid"] for g in cards}
+    return [u for u in (_C.proc_env(pid, "CUDA_VISIBLE_DEVICES") or "").split(",") if u in known]
+
+
 def gpu_table(mps_vram_gb=None, mem=None, *, distinguish_error=False):
     """各卡：序号、UUID、型号、总/已用/空闲显存（MB）、利用率（%）、可选 backend（如 "mps"）。
     测试时用 LABMON_GPUS="uuid:free_mb[:total_mb[:util[:backend]]],…" 代替 nvidia-smi。
     distinguish_error 开启时查询失败返回 None，成功无卡返回空表。
     无 nvidia-smi 且处于 Apple Silicon macOS POSIX 回退模式时，暴露单逻辑 MPS 卡（#114）。"""
+    global _gpu_error, _amd_sampler
+    _gpu_error = None
     fake = os.environ.get("LABMON_GPUS")
     if fake is not None:
+        _amd_sampler = None
         out = []
         for i, x in enumerate(x for x in fake.split(",") if x):
             p = x.split(":") + [None, None, None]
             free, total = float(p[1]), num(p[2], float(p[1]))
             backend = p[4] or ("mps" if p[0].startswith("mps-") else None)
             u_raw = p[3]
-            util = None if (backend == "mps" and (u_raw is None or u_raw == "")) else num(u_raw, 0.0)
+            util = num(u_raw) if backend in ("mps", "rocm") else num(u_raw, 0.0)
             row = {"i": i, "uuid": p[0], "name": "Apple Silicon (MPS)" if backend == "mps" else "fake",
                    "total": total, "used": max(0.0, total - free), "free": free, "util": util}
             if backend:
                 row["backend"] = backend
             out.append(row)
         return out
+    path = amd.cli()
+    if path or os.path.exists("/dev/kfd"):
+        cards = _amd_table(path)
+        return cards if distinguish_error else cards or []
+    _amd_sampler = None
     raw, ok = smi("gpu", "index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu,mig.mode.current", with_ok=True)
     rows = [{"i": int(r[0]), "uuid": r[1], "name": r[2], "total": num(r[3], 0.0), "used": num(r[4], 0.0),
              "free": num(r[5], 0.0), "util": num(r[6]),
@@ -305,20 +390,22 @@ def gpu_table(mps_vram_gb=None, mem=None, *, distinguish_error=False):
     return None if distinguish_error and (not ok or raw) else []
 
 
-def linux_no_nvidia():
-    """仅当 Linux 缺少查询工具且能确认没有 NVIDIA 或 WSL GPU 设备时，卡表和进程表才可同时视为空。"""
+def linux_no_gpu():
+    """仅当 Linux 缺少查询工具且能确认没有 GPU 设备时，卡表和进程表才可同时视为空。"""
     if (os.environ.get("LABMON_OS") or sys.platform).lower() != "linux":
         return False
-    if "LABMON_GPUS" in os.environ or "LABMON_GPU_APPS" in os.environ or shutil.which("nvidia-smi"):
+    if "LABMON_GPUS" in os.environ or "LABMON_GPU_APPS" in os.environ or shutil.which("nvidia-smi") or amd.cli():
         return False
     try:
-        return not any(name.startswith("nvidia") or name == "dxg" for name in os.listdir("/dev"))
+        return not any(name.startswith("nvidia") or name in ("dxg", "kfd") for name in os.listdir("/dev"))
     except OSError:
         return False
 
 
-def sample_gpu_table(mps_vram_gb):
+def sample_gpu_table(mps_vram_gb, *, known_rocm=False):
     """采样失败返回 None。旧版采样函数只返回列表，空表也视为成功。"""
+    if known_rocm and "LABMON_GPUS" not in os.environ:
+        return _amd_table(amd.cli())
     try:
         return gpu_table(distinguish_error=True, mps_vram_gb=mps_vram_gb)
     except TypeError as exc:
@@ -327,21 +414,41 @@ def sample_gpu_table(mps_vram_gb):
         return gpu_table() if mps_vram_gb is None else gpu_table(mps_vram_gb=mps_vram_gb)
 
 
-def query_gpus(mps_vram_gb=None):
+def query_gpus(mps_vram_gb=None, *, known_rocm=False):
     """[(序号, UUID, 空闲 MB)]。"""
-    return [(g["i"], g["uuid"], g["free"]) for g in sample_gpu_table(mps_vram_gb) or ()]
+    if known_rocm and "LABMON_GPUS" not in os.environ:
+        cards = _amd_table(amd.cli(), recheck=True)
+    else:
+        cards = sample_gpu_table(mps_vram_gb)
+    return [(g["i"], g["uuid"], g["free"]) for g in cards or ()]
 
 
 def gpu_procs(*, strict=False, with_ok=False):
     """GPU 上的计算进程（任何人的）：[(宿主机 PID, 显存 MB, UUID)]。
-    with_ok=True 时返回 (列表, 查询是否成功)，供 unacct_vram 区分“确实无进程”与“nvidia-smi 超时/失败”。
+    with_ok=True 时返回 (列表, 查询是否成功)，供 unacct_vram 区分“确实无进程”与“GPU 查询超时或失败”。
     测试时用 LABMON_GPU_APPS="pid[:mb[:uuid]],…" 代替 nvidia-smi。"""
+    global _gpu_error
     fake = None if strict else os.environ.get("LABMON_GPU_APPS")
     if fake is not None:
         rows = [(int(p[0]), num(p[1], 0.0), p[2]) for p in (x.split(":") + [None, None] for x in fake.split(",") if x)]
         return (rows, True) if with_ok else rows
     if not strict and os.environ.get("LABMON_GPUS") is not None:
         return ([], True) if with_ok else []
+    if _amd_sampler is not None or _gpu_error or amd.detected({}):
+        try:
+            if strict or (_amd_sampler is None and not _gpu_error):
+                _amd_table(amd.cli())
+            if _amd_sampler is None or not _amd_sampler.static:
+                raise amd.SampleError(_gpu_error or "invalid")
+            apps = _amd_sampler.processes()
+            if strict and any(mb is None for _, mb, _ in apps):
+                raise amd.SampleError("process_unavailable")
+            return (apps, True) if with_ok else apps
+        except amd.SampleError as exc:
+            _gpu_error = str(exc)
+            if strict:
+                raise
+            return ([], False) if with_ok else []
     if not strict and darwin_no_nvidia():
         return ([], True) if with_ok else []
     if with_ok:
@@ -1294,6 +1401,7 @@ class MeasureMixin:
             if g.get("util") is not None:
                 if g["uuid"] not in ka_on:
                     w.append((t, g["util"]))
+            if g.get("util") is not None or g.get("backend") == "rocm":
                 alloc = 100 if g["uuid"] in allocated else (0 if apps_ok else None)
                 b.append((t, 0 if g["uuid"] in only_ka else g["util"], alloc))
                 if g["uuid"] in only_ka:
@@ -1358,7 +1466,7 @@ class MeasureMixin:
             or any(not _gpu_mb(g) and "estimate" not in obs.get(g["uuid"], {}) for g in vr)
             or bool(missing and (vr or u.get("v_last") is None or missing.intersection(obs))))
         if any(ovram.get(x) for x in on):
-            j["owner_gpu"] = True             # 运行期间所用的卡上有过 labmon 之外的进程（借来的主机上据此判断 CUDA OOM 是不是被挤的）
+            j["owner_gpu"] = True             # 运行期间所用的卡上有过 labmon 之外的进程（借来的主机上据此判断显存 OOM 是不是被挤的）
         if vram_unmeasured:
             # 已经让出的旧时间仅在尚无本轮卡表时留给回卡检测，不能启动新的离卡计时。
             if gp_ok or unverified or not j.get("vrel"):
@@ -1612,9 +1720,10 @@ class MeasureMixin:
         apps, ok = gpu_procs(with_ok=True)
         if not ok:
             # 只在本轮已确认空表且仍无设备时保留纯 CPU 主机的采样结果。
-            if not apps and self.gpu_sample_ok() and not self.info.get("gpus") and not self.gp and linux_no_nvidia():
+            if not apps and self.gpu_sample_ok() and not self.info.get("gpus") and not self.gp and linux_no_gpu():
                 return []
             self.gp_ok = False
+            self.info["gpu_error"] = gpu_error() or "process_unavailable"
             return []
         if not apps:
             return []

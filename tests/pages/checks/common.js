@@ -775,11 +775,17 @@ module.exports = function register(ctx) {
     ok(n7.replaces.length === 1, "写请求完成后空闲应自动执行绕缓存刷新");
   });
 
-  t("common", "hostCaps(h) 为唯一前端能力读取入口且 12 类全档案快照契约完整可渲染（#690 U2 + S5 + C4 + #1169）", () => {
+  t("common", "hostCaps(h) 为唯一前端能力读取入口且全档案快照契约完整可渲染（#690 U2 + S5 + C4 + #1169）", () => {
     once("DEFAULT_HOST_CAPS");
     once("hostCaps");
     const OVP = J("overview_profiles.json");
-    ok(Array.isArray(OVP.hosts) && OVP.hosts.length === 12, `全档案快照应含 12 台主机，实际 ${OVP.hosts?.length}`);
+    ok(Array.isArray(OVP.hosts) && OVP.hosts.length === 15, `全档案快照应含 15 台主机，实际 ${OVP.hosts?.length}`);
+    for (const id of ["rocm-linux", "rocm-windows", "rocm-partial"]) {
+      const st = OVP.hosts.find(h => h.id === id)?.status;
+      const card = st?.info.gpus[0];
+      ok(card?.backend === "rocm" && card.util === null, `${id} 应保留未知利用率`);
+      ok(st.gpu_procs_ok === (id !== "rocm-partial"), `${id} 进程采样状态不符`);
+    }
     const KEYS = ["source", "link", "ops", "runner", "home", "disk_scan", "claim", "lifetime", "deadline", "billing", "platform_ops", "tenancy", "keepalive", "pool"];
     const C = ovCtx(OVP, RR, "#/");
     // 缺省/空值安全回退到冻结默认能力对象
@@ -793,7 +799,7 @@ module.exports = function register(ctx) {
       ok(run(C, `(() => { const h = D.hosts.find(x => x.id === ${JSON.stringify(h.id)}); return hostCaps(h) === h.caps; })()`),
         `hostCaps(${h.id}) 应直接返回 h.caps`);
     }
-    // 离线渲染首页与全部 10 台主机详情页零报错
+    // 离线渲染首页与全部主机详情页零报错
     run(C, 'location.hash = "#/"; render(true)');
     ok(el(C, "view").innerHTML.length > 0, "全档案快照首页渲染为空");
     for (const h of OVP.hosts) {
@@ -2641,5 +2647,86 @@ function registerSvgAndFilterMenu(ctx) {
     ok(runIntroSys(["en_HK"], "en_HK") === "en", "intro sysLang 应支持 en_HK 下划线归一化");
     ok(runIntroSys(["zh_HK"], "zh_HK") === "zh-CN", "intro sysLang 应支持 zh_HK 下划线归一化");
     ok(runIntroSys(["fr-FR"], "de-DE") === "zh-CN", "intro sysLang 无命中时应回退中文");
+  });
+
+  t("common", "#1749 PR-2 AMD 卡型简写、异常短码与 hostGpuCards/utilText 后端无关口径", () => {
+    for (const n of ["gpuModelShortGb", "GPU_ERROR_CODES", "gpuErrorText", "hostGpuDiag"]) once(n);
+    const C = ovCtx(OV, RR);
+    const cases = [
+      ["AMD Instinct MI300X", "MI300X"],
+      ["AMD Instinct MI300A", "MI300A"],
+      ["AMD Instinct MI250X", "MI250X"],
+      ["AMD Radeon RX 7900 XTX", "RX 7900 XTX"],
+      ["AMD Radeon RX 7900 XT", "RX 7900 XT"],
+      ["AMD Radeon PRO W7900", "Radeon PRO W7900"],
+      ["NVIDIA A100-SXM4-80GB", "A100"],
+      ["Apple Silicon (MPS)", "Apple Silicon (MPS)"],
+    ];
+    for (const [raw, want] of cases) {
+      ok(run(C, `gpuShortName(${JSON.stringify(raw)})`) === want, `gpuShortName(${raw}) 应为 ${want}`);
+    }
+    ok(run(C, `gpuModelSummary([{name: "AMD Instinct MI300X"}, {name: "AMD Instinct MI300X"}, {name: "AMD Instinct MI300X"}, {name: "AMD Instinct MI300X"}])`) === "MI300X ×4");
+    ok(run(C, `gpuModelSummary([{name: "NVIDIA A100-SXM4-80GB"}, {name: "NVIDIA A100-SXM4-80GB"}, {name: "AMD Instinct MI300X"}, {name: "AMD Instinct MI300X"}])`) === "2×A100 + 2×MI300X");
+    ok(run(C, `gpuModelSummary([{name: "AMD Instinct MI300A"}, {name: "AMD Instinct MI300X"}])`) === "1×MI300A + 1×MI300X");
+    ok(run(C, `gpuModelSummary([{name: "AMD Radeon RX 7900 XT"}, {name: "AMD Radeon RX 7900 XTX"}])`) === "1×RX 7900 XT + 1×RX 7900 XTX");
+    ok(run(C, `gpuModelShortGb("AMD Instinct MI300X", 196608, "rocm")`) === "MI300X 192G · ROCm");
+
+    const errCodes = ["cli_missing", "timeout", "invalid", "process_unavailable", "identity_unverified", "mixed_backend", "borrow_unsupported"];
+    for (const code of errCodes) {
+      const txt = run(C, `gpuErrorText(${JSON.stringify(code)})`);
+      ok(txt && !txt.includes("gpu_err_") && !txt.includes(code), `短码 ${code} 应映射为可读中文提示：${txt}`);
+    }
+    has(run(C, 'gpuErrorText("cli_missing", "rocm")'), "amd-smi");
+    has(run(C, 'gpuErrorText("cli_missing", "cuda")'), "nvidia-smi");
+    const cliNeutral = run(C, 'gpuErrorText("cli_missing", null)');
+    has(cliNeutral, "GPU 监控工具");
+    ok(!cliNeutral.includes("amd-smi") && !cliNeutral.includes("nvidia-smi"), `未知后端 cli_missing 应为中性提示：${cliNeutral}`);
+    ok(run(C, 'gpuErrorText("cli_missing")') === cliNeutral, "缺省后端 cli_missing 应回退中性提示");
+    ok(run(C, 'gpuErrorText("cli_missing", "mps")') === cliNeutral, "mps 后端 cli_missing 应回退中性提示");
+    has(run(C, 'hostGpuDiag({status: {info: {gpu_backend: "rocm", gpu_error: "cli_missing", gpus_stale: true}}}).errorText'), "amd-smi");
+    has(run(C, 'hostGpuDiag({status: {info: {gpu_backend: "cuda", gpu_error: "cli_missing", gpus_stale: true}}}).errorText'), "nvidia-smi");
+    has(run(C, 'hostGpuDiag({status: {info: {gpu_error: "cli_missing", gpus: [{backend: "cuda"}]}}}).errorText'), "nvidia-smi");
+    ok(run(C, 'hostGpuDiag({status: {info: {gpu_error: "cli_missing", gpus_stale: true}}}).errorText') === cliNeutral, "未确定后端 hostGpuDiag 应显示中性提示");
+    const enCli = run(C, `(() => {
+      setLangPref("en");
+      try {
+        return {
+          rocm: gpuErrorText("cli_missing", "rocm"),
+          cuda: gpuErrorText("cli_missing", "cuda"),
+          none: gpuErrorText("cli_missing", null),
+        };
+      } finally {
+        setLangPref("zh-CN");
+      }
+    })()`);
+    has(enCli.rocm, "amd-smi");
+    has(enCli.cuda, "nvidia-smi");
+    has(enCli.none, "GPU CLI");
+    ok(!enCli.none.includes("amd-smi") && !enCli.none.includes("nvidia-smi"), `英文未知后端 cli_missing 应为中性提示：${enCli.none}`);
+    ok(run(C, 'gpuErrorText("unexpected_code")') === "GPU 采样异常，暂停放行");
+
+    const rocmOk = run(C, `hostGpuCards({status: {gpu_procs_ok: true, info: {gpu_backend: "rocm", gpus: [{i: 1, uuid: "rocm-1", name: "AMD Instinct MI300X", backend: "rocm", total: 196608, used: 8192, util: null}]}}})`);
+    ok(rocmOk.summary.avail === 1 && rocmOk.cards[0].util === "—", "util=null 时仍可展示且不得显示假 0%");
+    has(rocmOk.cards[0].tip, "AMD Instinct MI300X · ROCm");
+
+    const rocmNoProc = run(C, `hostGpuCards({status: {gpu_procs_ok: false, info: {gpu_backend: "rocm", gpus: [{i: 0, uuid: "rocm-0", name: "AMD Instinct MI300X", backend: "rocm", total: 196608, used: 0, util: 10}]}}})`);
+    ok(rocmNoProc.summary.avail === 0 && rocmNoProc.cards[0].state === "ext", "gpu_procs_ok=false 时不得计入空闲");
+    has(rocmNoProc.cards[0].tip, "无法读取 GPU 进程");
+
+    const rocmStale = run(C, `hostGpuCards({status: {info: {gpu_backend: "rocm", gpus_stale: true, gpu_error: "timeout", gpus: [{i: 0, uuid: "rocm-0", name: "AMD Instinct MI300X", backend: "rocm", total: 196608, used: 0, util: null}]}}})`);
+    ok(rocmStale.summary.avail === 0 && rocmStale.cards[0].label === "上次采样", "旧卡表应标上次采样且不计入空闲");
+    has(rocmStale.cards[0].tip, "超时");
+
+    const rocmNoMem = run(C, `hostGpuCards({status: {info: {gpu_backend: "rocm", gpus: [{i: 0, uuid: "rocm-0", name: "AMD Instinct MI300X", backend: "rocm", total: null, used: null, util: null}]}}})`);
+    has(rocmNoMem.cards[0].tip, "— / — GiB");
+    ok(!rocmNoMem.cards[0].tip.includes("0.0 / 0.0 GiB") && !rocmNoMem.cards[0].tip.includes("0%"), "显存或利用率未知不得补零");
+
+    const zhUtilHow = run(C, 't("common.util_how")');
+    const zhUtilNone = run(C, 't("common.util_none")');
+    const enUtilHow = run(C, 't("common.util_how", {}, {lang: "en"})');
+    const enUtilNone = run(C, 't("common.util_none", {}, {lang: "en"})');
+    ok(!zhUtilHow.includes("nvidia-smi") && zhUtilHow.includes("GFX") && zhUtilNone === "利用率暂不可用", "中文利用率文案不得写死 nvidia-smi");
+    ok(!enUtilHow.includes("nvidia-smi") && enUtilHow.includes("GFX") && enUtilNone === "Util unavailable", "英文利用率文案不得写死 nvidia-smi");
+    ok(!run(C, 't("cli.gpus")').includes("nvidia-smi") && !run(C, 't("cli.gpus", {}, {lang: "en"})').includes("nvidia-smi"), "cli.gpus 中英均不得写死 nvidia-smi");
   });
 }

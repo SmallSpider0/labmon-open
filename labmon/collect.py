@@ -53,6 +53,7 @@ from .caps import HostCaps, caps_of_entry, host_caps, supports
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_PAD_S, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, host_quiet_offline, hosts_file, is_shared_host, parse_time, pick_color, pools, reg_key, sched, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import state_file as fleet_state_file, worker_fresh
 from .health import LEASE_WARN_H, job_needs_gpu, lease_end, link_step
+from .probe_source import standalone as standalone_source
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, cached_json, file_sig, last_probe_path as _last_probe_path, load_json, probe_cleared_map as _cleared_map, project_state_lock as _project_state_lock, save_json, snapshot, state_dir, valid_probe_ts as _valid_probe_ts, write_atomic
 from .worker.measure import UNACCT_FIELDS
@@ -346,7 +347,7 @@ def _run_probe(host: dict, spec: dict) -> tuple[dict | None, str | None]:
         cmd = [host.get("python_local") or sys.executable, "-", arg]
     try:
         r = (L.ssh_run if host["ssh"] else subprocess.run)(
-            cmd, input=(HERE / "probe.py").read_text(encoding="utf-8"), capture_output=True,
+            cmd, input=standalone_source("probe.py"), capture_output=True,
             text=True, encoding="utf-8", errors="replace", timeout=120)
     except subprocess.TimeoutExpired:
         return None, "探针超时"
@@ -1359,17 +1360,27 @@ def _probe_resources(h: dict, p: dict, hd: dict, rec: dict, w_hosts: dict, busy:
     gp = [dict(g) for g in (p.get("gpu") or [])]
     we = w_hosts.get(h["id"])
     wst = we["status"] if worker_fresh(we) else None
-    bi = {b["i"]: b for b in busy.get(h["id"]) or []}
+    info = (wst or {}).get("info") or {}
+    stale = bool(info.get("gpus_stale") or p.get("gpus_stale"))
+    if stale:
+        gp = []
+        hd["gpus_stale"] = True
+    for key in ("gpu_error", "gpu_backend"):
+        if info.get(key) or p.get(key):
+            hd[key] = info.get(key) or p[key]
+    if (wst or {}).get("gpu_procs_ok", p.get("gpu_procs_ok")) is False:
+        hd["gpu_procs_ok"] = False
+    bi = {b["i"]: b for b in busy.get(h["id"]) or [] if not stale}
     if wst:
         wg_list = (wst.get("info") or {}).get("gpus") or []
         ru = set((wst.get("room") or {}).get("unacct") or ())
         if not gp and wg_list:
-            # 无 nvidia-smi 的主机（如 Apple Silicon MPS）：直接由 worker 状态补出逻辑 GPU 列表
+            # 复用 worker 的卡表，过期数据只供展示。
             gp = [{
                 "index": wg.get("i", idx),
                 "uuid": wg.get("uuid"),
                 "name": wg.get("name") or "",
-                "util": wg.get("util"),
+                "util": None if stale else wg.get("util"),
                 "mem_used": wg.get("used"),
                 "mem_total": wg.get("total"),
                 "temp": None,
@@ -1404,7 +1415,7 @@ def _probe_resources(h: dict, p: dict, hd: dict, rec: dict, w_hosts: dict, busy:
     if hd["ok"]:
         if any(b.get("m10") is not None for b in bi.values()):   # 各卡近 10 分钟的吃满程度（worker 刚起、样本不够时没有）：时间线主机行的浅底、利用率小图、每小时平均与 gpu_idle 都按它
             rec["busy"] = [bi.get(g.get("index"), {}).get("m10") for g in gp]
-        rec.update(util=[g.get("util") for g in gp], mem=[g.get("mem_used") for g in gp],
+        rec.update(util=[] if stale else [g.get("util") for g in gp], mem=[] if stale else [g.get("mem_used") for g in gp],
                    cpu_ns=cg.get("cpu_usage_ns"), cpu_quota=cg.get("cpu_quota"), ram=cg.get("mem_rss"))
         prev = next((x for x in reversed(hist) if x.get("host") == h["id"] and x.get("cpu_ns")), None)
         cpu = _host_cpu(cg, prev, t, w_hosts.get(h["id"]))
@@ -3309,12 +3320,14 @@ def _gpu_idle_alerts(cfg: dict, snap: dict, glob_snap: dict, hist: list[dict], h
     proj_run_gpu: list[dict] = all_proj_run_gpu if (not tight_idle and len(hd_gpus) > 1) else []
     # 多卡常驻主机有本项目在跑 GPU 任务时：按每个任务的绑定卡集合整体判活（任 1 张卡活跃即整任务活跃，PP 气泡不误报；
     # 仅当该任务全部绑定卡持续低载满 gpu_idle_min 且任务已运行满 win 才报警；不同任务彼此独立，#889）
-    if proj_run_gpu:
+    missing = (hd.get("gpus_stale") or hd.get("gpu_procs_ok") is False or
+               any(g.get("backend") == "rocm" and g.get("util") is None for g in hd_gpus))
+    if proj_run_gpu and not missing:
         _multi_gpu_idle_alerts(hd, hs, cast(dict, st), hd_gpus, hd_busy, proj_run_gpu, snap, lane_host_map,
                                in_prep_phase, recent, win, t, al_cfg, alerts, segments, skew)
     else:
         hs.pop("gpu_idle_jobs", None)
-        idle_gpu = bool(unfinished and not in_prep_phase and hd.get("gpus") and not all_unacct and not all_mps and not now_active and work_long and idle_hist_ok)
+        idle_gpu = bool(unfinished and not in_prep_phase and hd.get("gpus") and not all_unacct and not all_mps and not missing and not now_active and work_long and idle_hist_ok)
         used = bool(recent) and _hist_gpu_active(recent[-1], al_cfg["gpu_idle_util"], raw_util=tight_idle)
         # 整机只有一个告警键，并发时不能让一个任务的步进掩盖另一个任务停滞。计费机只补提示。
         advancing = bool(running_gpu_jobs) and (any if tight_idle else all)(

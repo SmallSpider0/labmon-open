@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from labmon import collect, labmon_agent, probe
+from labmon import collect, labmon_agent, probe, probe_source
 from labmon.worker import ops, osutil
 from tests.sizes import SmallTest
 
@@ -23,7 +23,7 @@ class ProbeIOTest(SmallTest):
     def test_probe_stdin_is_utf8_for_local_and_ssh(self):
         def run(cmd, *, input, **kwargs):
             source = input.encode(kwargs.get("encoding", "ascii"))
-            self.assertEqual(source, Path(probe.__file__).read_text(encoding="utf-8").encode("utf-8"))
+            self.assertEqual(source, probe_source.standalone("probe.py").encode("utf-8"))
             compile(source, "probe.py", "exec")
             return SimpleNamespace(returncode=0, stdout='{"ok":true}')
 

@@ -2,67 +2,9 @@
 const GAP_S = 600;
 const EPH_NEW_INST_RE = /(?:新实例上线|已注册)/;
 const EV_WAIT_SHORT_SPAN = 3600;
-const IV_SHORT_SPAN = 6 * 3600;
-let EV = {events: {}, occ: {}, colors: {}, person_colors: {}};   // 经 serve 打开时取 events.json：主机时间线事件（可选顶层 global_events 放项目级全局指令）、同机别的项目的占用、项目色与脱敏无碰撞人员色（本项目的存储在快照的 storage）
-// 升序数组二分定位：lbNum 取第一个 >= x 的下标，ubNum 取第一个 > x 的下标
-function lbNum(arr, x) {
-  let lo = 0, hi = arr.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (arr[mid] < x) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-function ubNum(arr, x) {
-  let lo = 0, hi = arr.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (arr[mid] <= x) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-// 常规短区间按 t0 升序 + maxSpan 二分裁剪；超长区间独立存放，避免单条长停机拖垮局部扫描
-function buildIvIndex(items, maxShortSpan = IV_SHORT_SPAN) {
-  const shortItems = [], longItems = [];
-  let maxSpan = 0;
-  for (let i = 0; i < (items?.length || 0); i++) {
-    const x = items[i];
-    if (!x) continue;
-    const t0 = Number(x.t0), t1 = Number(x.t1);
-    if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 <= t0) continue;
-    const span = t1 - t0;
-    if (span <= maxShortSpan) {
-      shortItems.push(x);
-      if (span > maxSpan) maxSpan = span;
-    } else {
-      longItems.push(x);
-    }
-  }
-  shortItems.sort((a, b) => a.t0 - b.t0);
-  const t0s = shortItems.map(x => x.t0);
-  return {shortItems, t0s, maxSpan, longItems};
-}
-function queryIvIndex(idx, a, b, onVisit = null) {
-  const out = [];
-  if (!idx) return out;
-  const lo = lbNum(idx.t0s, a - idx.maxSpan);
-  const hi = lbNum(idx.t0s, b);
-  for (let i = lo; i < hi; i++) {
-    if (onVisit) onVisit();
-    const x = idx.shortItems[i];
-    if (x.t1 > a) out.push(x);
-  }
-  for (let i = 0; i < idx.longItems.length; i++) {
-    if (onVisit) onVisit();
-    const x = idx.longItems[i];
-    if (x.t0 < b && x.t1 > a) out.push(x);
-  }
-  return out;
-}
+let EV = {events: {}, occ: {}, colors: {}, person_colors: {}};   // 经 serve 打开时取 events.json：主机时间线事件（可选顶层 global_events 放项目级全局指令）、同机别的项目的占用、项目色与脱敏无碰撞人员色（本项目的存储在快照的 storage）；二分与区间索引原语复用 common.js 的 IV_SHORT_SPAN / lbNum / ubNum / buildIvIndex / queryIvIndex
 function evMaxWaitDt(e) {
-  if (!Array.isArray(e.dt) || !e.dt.length) return 0;
+  if (!Array.isArray(e.dt) || !e.dt.length) return Number.isFinite(e.first_t) ? Math.max(0, e.t - e.first_t) : 0;
   let mx = 0;
   for (let i = 0; i < e.dt.length; i++) {
     const d = e.dt[i];
@@ -168,14 +110,14 @@ const AUTO_RET_S = 900;      // 到了约定时间，borrow.check 在之后那�
 function ovrOf(e) {
   return e.act ? {act: e.act, okind: e.okind, target: e.target || null, until: e.until, at: e.at, glob: !!e.glob} : null;
 }
-// 项目页两层缓存与跨刷新分道记忆（#1625）：
+// 项目页两层缓存与跨刷新分道记忆（#1625、#1744）：两层缓存内核复用 common.js 的 createTlCache / tlEnsureDataCache / tlEnsureVpCache
 // 1) PG_DATA_CACHE（数据变化层）：仅在快照/事件/语言/视图模式变化时重建，平移与缩放直接命中；
 // 2) PG_VP_CACHE（视口变化层）：缓存像素坐标、tlBuildRowLayout 聚合簇与裁剪结果，仅随 dataRev 或视口几何重算；
 // 3) PG_TRACK_MEM：跨快照刷新记忆稳定任务键对应的视觉分道，供 tlPack 粘性复用。
 const PG_TRACK_MEM = new Map();
-const PG_CACHE_STATS = {dataRev: 0, vpRev: 0, dataHits: 0, vpHits: 0, sigChecks: 0};
+const PG_TL_CACHE = createTlCache();
 let PG_DATA_CACHE = null;
-let PG_VP_CACHE = {key: "", rows: new Map()};
+let PG_VP_CACHE = PG_TL_CACHE.vp;
 function pgEvSig(ev) {
   if (!ev || typeof ev !== "object") return [];
   const snap = [];
@@ -211,8 +153,27 @@ function pgLaneSig(d) {
   }
   return s;
 }
+function pgReuseDataCacheNow(dc, spTail) {
+  if (dc.now === NOW && dc.dRef === D) return;
+  const nowChanged = dc.now !== NOW;
+  dc.dRef = D;
+  dc.now = NOW;
+  dc.spTail = spTail;
+  if (!nowChanged) return;
+  const dirtyHosts = new Set();
+  for (const [hid, hb] of dc.hostBands) {
+    if (hb.hasOpenEnd) { dc.hostBands.delete(hid); dirtyHosts.add(hid); }
+  }
+  for (const [cKey, entry] of dc.gapsMetaByLane) {
+    const hitDirty = dirtyHosts.size > 0 && entry.hosts.some(id => dirtyHosts.has(id));
+    const hitNextGap = entry.nextGapAt != null && NOW >= entry.nextGapAt;
+    if (entry.hasNowOrFuture || hitNextGap || hitDirty) {
+      dc.gapsByLane.delete(cKey);
+      dc.gapsMetaByLane.delete(cKey);
+    }
+  }
+}
 function ensurePgDataCache() {
-  PG_CACHE_STATS.sigChecks++;
   const mode = typeof tlMode === "function" ? tlMode() : "lane";
   const lang = typeof langResolved === "function" ? langResolved() : "zh-CN";
   const evSig = pgEvSig(EV);
@@ -221,90 +182,73 @@ function ensurePgDataCache() {
   const jLen = tlJobsOf(D).length, lLen = D?.lanes?.length || 0, aLen = D?.attempts?.length || 0;
   const tlHistVer = TL_FULL_HIST.ver;
   const spLen = D?.spans?.length || 0, spTail = spLen ? (D.spans[spLen - 1]?.[1] ?? 0) : 0;
-  const evSame = !!PG_DATA_CACHE && PG_DATA_CACHE.evRef === EV && pgEvSigSame(PG_DATA_CACHE.evSig, evSig);
-  const fullSame = !!PG_DATA_CACHE && evSame && PG_DATA_CACHE.mode === mode && PG_DATA_CACHE.lang === lang
-    && PG_DATA_CACHE.tlHistVer === tlHistVer && PG_DATA_CACHE.laneSig === laneSig
-    && PG_DATA_CACHE.jLen === jLen && PG_DATA_CACHE.lLen === lLen && PG_DATA_CACHE.aLen === aLen && PG_DATA_CACHE.spLen === spLen;
-  // 带有 content_rev 且结构键未变时，仅心跳 generated / spans[-1][1] 推进直接复用数据层（依赖拓扑/事件索引/轨道打包全 0 重建）
-  const heartbeatHit = fullSame && !!structKey && PG_DATA_CACHE.structKey === structKey;
-  if (fullSame && (heartbeatHit || (PG_DATA_CACHE.dRef === D && PG_DATA_CACHE.now === NOW && PG_DATA_CACHE.spTail === spTail))) {
-    PG_CACHE_STATS.dataHits++;
-    if (PG_DATA_CACHE.now !== NOW || PG_DATA_CACHE.dRef !== D) {
-      const nowChanged = PG_DATA_CACHE.now !== NOW;
-      PG_DATA_CACHE.dRef = D;
-      PG_DATA_CACHE.now = NOW;
-      PG_DATA_CACHE.spTail = spTail;
-      if (nowChanged) {
-        const dirtyHosts = new Set();
-        for (const [hid, hb] of PG_DATA_CACHE.hostBands) {
-          if (hb.hasOpenEnd) {
-            PG_DATA_CACHE.hostBands.delete(hid);
-            dirtyHosts.add(hid);
-          }
-        }
-        for (const [cKey, entry] of PG_DATA_CACHE.gapsMetaByLane) {
-          const hitDirty = dirtyHosts.size > 0 && entry.hosts.some(id => dirtyHosts.has(id));
-          const hitNextGap = entry.nextGapAt != null && NOW >= entry.nextGapAt;
-          if (entry.hasNowOrFuture || hitNextGap || hitDirty) {
-            PG_DATA_CACHE.gapsByLane.delete(cKey);
-            PG_DATA_CACHE.gapsMetaByLane.delete(cKey);
-          }
-        }
+  let evSame = false;
+  const dc = tlEnsureDataCache(
+    PG_TL_CACHE,
+    cur => {
+      evSame = cur.evRef === EV && pgEvSigSame(cur.evSig, evSig);
+      const fullSame = evSame && cur.mode === mode && cur.lang === lang
+        && cur.tlHistVer === tlHistVer && cur.laneSig === laneSig
+        && cur.jLen === jLen && cur.lLen === lLen && cur.aLen === aLen && cur.spLen === spLen;
+      const heartbeatHit = fullSame && !!structKey && cur.structKey === structKey;
+      return fullSame && (heartbeatHit || (cur.dRef === D && cur.now === NOW && cur.spTail === spTail));
+    },
+    (rev, prev) => {
+      PG_PERF_STATS.depEdgeBuilds++;
+      const hostById = new Map((D?.hosts || []).map(h => [h.id, h]));
+      const lanesByHost = new Map();
+      for (const l of D?.lanes || []) {
+        let arr = lanesByHost.get(l.host);
+        if (!arr) lanesByHost.set(l.host, arr = []);
+        arr.push(l);
       }
-    }
-    return PG_DATA_CACHE;
-  }
-  PG_CACHE_STATS.dataRev++;
-  PG_PERF_STATS.depEdgeBuilds++;
-  const hostById = new Map((D?.hosts || []).map(h => [h.id, h]));
-  const lanesByHost = new Map();
-  for (const l of D?.lanes || []) {
-    let arr = lanesByHost.get(l.host);
-    if (!arr) lanesByHost.set(l.host, arr = []);
-    arr.push(l);
-  }
-  const jobIds = new Set(), failedJobIds = new Set(), jobsById = new Map();
-  for (const j of D?.jobs || []) {
-    if (!j || !j.id) continue;
-    jobIds.add(j.id);
-    if (!jobsById.has(j.id)) jobsById.set(j.id, j);
-    if (j.status === "failed") failedJobIds.add(j.id);
-  }
-  const edges = depEdges(D);
-  const depFwd = depNext(edges);
-  const depRev = depNext(edges.map(([a, b]) => [b, a]));
-  const runEtaIdx = buildRunEtaIndex();
-  PG_DATA_CACHE = {
-    rev: PG_CACHE_STATS.dataRev,
-    dRef: D, evRef: EV, now: NOW, mode, lang, structKey, dataVer: PG_DATA_VER,
-    evSig, laneSig, tlHistVer, jLen, lLen, aLen, spLen, spTail,
-    hostById, lanesByHost, awayLanesByHost: null, extraHosts: null,
-    rowSplit: new Map(),
-    jobIds, failedJobIds, jobsById,
-    edges, depFwd, depRev,
-    runEtaIdx,
-    evIdxByHost: evSame && PG_DATA_CACHE?.evIdxByHost ? PG_DATA_CACHE.evIdxByHost : new Map(),
-    hostBands: new Map(),
-    tasksByLaneHost: new Map(),
-    packsByLaneHost: new Map(),
-    gapsByLane: new Map(),
-    gapsMetaByLane: new Map(),
-    gapPlans: new WeakMap(),
-  };
-  PG_VP_CACHE = {key: "", rows: new Map()};
-  return PG_DATA_CACHE;
+      const jobIds = new Set(), failedJobIds = new Set(), jobsById = new Map();
+      for (const j of D?.jobs || []) {
+        if (!j || !j.id) continue;
+        jobIds.add(j.id);
+        if (!jobsById.has(j.id)) jobsById.set(j.id, j);
+        if (j.status === "failed") failedJobIds.add(j.id);
+      }
+      const edges = depEdges(D);
+      const depFwd = depNext(edges);
+      const depRev = depNext(edges.map(([a, b]) => [b, a]));
+      const runEtaIdx = buildRunEtaIndex();
+      return {
+        rev,
+        dRef: D, evRef: EV, now: NOW, mode, lang, structKey, dataVer: PG_DATA_VER,
+        evSig, laneSig, tlHistVer, jLen, lLen, aLen, spLen, spTail,
+        hostById, lanesByHost, awayLanesByHost: null, extraHosts: null,
+        rowSplit: new Map(),
+        jobIds, failedJobIds, jobsById,
+        edges, depFwd, depRev,
+        runEtaIdx,
+        evIdxByHost: evSame && prev?.evIdxByHost ? prev.evIdxByHost : new Map(),
+        hostBands: new Map(),
+        tasksByLaneHost: new Map(),
+        packsByLaneHost: new Map(),
+        gapsByLane: new Map(),
+        gapsMetaByLane: new Map(),
+        gapPlans: new WeakMap(),
+      };
+    },
+    cur => pgReuseDataCacheNow(cur, spTail),
+  );
+  PG_DATA_CACHE = dc;
+  PG_VP_CACHE = PG_TL_CACHE.vp;
+  return dc;
 }
 function ensurePgVpCache(c, dataRev) {
-  const key = `${dataRev}|${c.t0}|${c.t1}|${c.vt0}|${c.vt1}|${c.L}|${c.PW}`;
-  if (PG_VP_CACHE.key === key) {
-    PG_CACHE_STATS.vpHits++;
-    return PG_VP_CACHE;
-  }
-  PG_CACHE_STATS.vpRev++;
-  PG_VP_CACHE = {key, rows: new Map()};
-  return PG_VP_CACHE;
+  const vp = tlEnsureVpCache(PG_TL_CACHE, dataRev, c);
+  PG_VP_CACHE = vp;
+  return vp;
 }
-const tlGetCacheStats = () => ({...PG_CACHE_STATS});
+const tlGetCacheStats = () => ({
+  dataRev: PG_TL_CACHE.dataRev,
+  vpRev: PG_TL_CACHE.vpRev,
+  dataHits: PG_TL_CACHE.dataHits,
+  vpHits: PG_TL_CACHE.vpHits,
+  sigChecks: PG_TL_CACHE.sigChecks,
+});
 
 // ① 主机事件区间纯数据函数（无 DOM/SVG、无全局 D/EV/NOW 耦合，#1625）：
 // 还原掉线、临时主机空窗、暂停/恢复、drain、软/硬截止、借用归还合并与未采集区间，严格分离 deadline_soft 与硬停摆。
@@ -689,11 +633,15 @@ function explainHistoricalGap({lane, a, b, hostBands: hb, histOutages = [], soft
     const hit = waitHitsIn(e, lo, b);
     if (!hit) return;
     const [cnt, latest, earliest] = hit;
-    const why = clipWaitWhy(e.why), key = (e.name || "") + "\0" + why, prev = waits.get(key);
+    const why = clipWaitWhy(e.why || e.msg), key = e.reason_code || why, prev = waits.get(key);
+    const name = e.sample_name || e.name || "";
+    const approx = Number.isFinite(e.first_t) && (earliest > e.first_t || latest < e.t);
     if (prev) {
+      if (latest >= prev.t) { prev.name = name; prev.why = why; }
+      prev.approx ||= approx;
       prev.t = Math.max(prev.t, latest); prev.first = Math.min(prev.first, earliest); prev.n += cnt;
       if (hid) prev.hosts.add(hid);
-    } else waits.set(key, {t: latest, first: earliest, name: e.name || "", why, n: cnt, ...(hid ? {hosts: new Set([hid])} : {})});
+    } else waits.set(key, {t: latest, first: earliest, name, why, approx, n: cnt, ...(hid ? {hosts: new Set([hid])} : {})});
   };
   const scanWaitLane = (idx, hid) => {
     const w = idx.waitByLane.get(laneKey);
@@ -730,7 +678,7 @@ function explainHistoricalGap({lane, a, b, hostBands: hb, histOutages = [], soft
     }
     for (const w of waits.values()) {
       const hs = [...w.hosts].map(id => hostShort(getH(id)));
-      const meta = [clipNames(hs, 3, t("member.page_unit_host")), w.n > 1 ? t("member.page_gap_wait_cnt", {n: w.n}) : ""].filter(Boolean).join(" · ");
+      const meta = [clipNames(hs, 3, t("member.page_unit_host")), w.n > 1 ? t("member.page_gap_wait_cnt", {n: w.approx ? "≈" + w.n : w.n}) : ""].filter(Boolean).join(" · ");
       out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (meta ? t("member.page_paren", {text: meta}) : "")});
     }
   } else {
@@ -747,11 +695,15 @@ function explainHistoricalGap({lane, a, b, hostBands: hb, histOutages = [], soft
       scanWaitLane(idx, "");
     }
     for (const w of waits.values()) {
-      out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (w.n > 1 ? t("member.page_paren", {text: t("member.page_gap_wait_cnt", {n: w.n})}) : "")});
+      out.push({p: 5, t: w.t, first: w.first, short: t("member.page_gap_wait_short", {why: w.why}), text: t("member.page_gap_wait_text", {at: ts(w.t), name: w.name ? " " + w.name : "", why: w.why}) + (w.n > 1 ? t("member.page_paren", {text: t("member.page_gap_wait_cnt", {n: w.approx ? "≈" + w.n : w.n})}) : "")});
     }
   }
   const fa = faIdx ? queryIvIndex(faIdx, a, b, visit) : (failedAttempts || []).filter(x => { visit(); return x.t1 > a && x.t0 < b; });
-  if (fa.length) out.push({p: 5.5, t: Math.max(...fa.map(x => x.t1 || 0)), short: t("member.page_gap_fail_short", {n: fa.length}), text: t("member.page_gap_fail_text", {n: fa.length, list: [...new Set(fa.map(x => x.name))].slice(0, 4).join(t("member.page_list_sep")) + (fa.length > 4 ? t("member.page_etc") : "")})});
+  if (fa.length) {
+    let maxFaT = -Infinity;
+    for (let i = 0; i < fa.length; i++) { const t1 = fa[i].t1 || 0; if (t1 > maxFaT) maxFaT = t1; }
+    out.push({p: 5.5, t: maxFaT, short: t("member.page_gap_fail_short", {n: fa.length}), text: t("member.page_gap_fail_text", {n: fa.length, list: [...new Set(fa.map(x => x.name))].slice(0, 4).join(t("member.page_list_sep")) + (fa.length > 4 ? t("member.page_etc") : "")})});
+  }
   const seen = new Set();
   return out.sort((x, y) => (x.p - y.p) || ((y.t ?? y.t1 ?? 0) - (x.t ?? x.t1 ?? 0))).filter(x => !seen.has(x.text) && seen.add(x.text));
 }
@@ -827,7 +779,7 @@ function segNonIvEvents(g, s0, s1, maxP) {
     return e0 <= s1 && e1 >= s0;
   });
 }
-// 还原服务端 wait 桶聚合的紧凑秒偏移 dt（向后兼容旧 n 字段），精确计算落入 [lo, hi] 的 (次数, 最新时刻, 最早时刻)
+// 闭区间返回次数、末时刻与首时刻。旧 dt 数据和备份滚出 30 天窗口后可删逐点分支。
 function waitHitsIn(e, lo, hi) {
   if (Array.isArray(e.dt) && e.dt.length) {
     let n = 0, latest = -Infinity, earliest = Infinity;
@@ -838,8 +790,13 @@ function waitHitsIn(e, lo, hi) {
     }
     return n ? [n, latest, earliest] : null;
   }
-  if (e.t < lo || e.t > hi) return null;
-  return [Number.isFinite(e.n) && e.n > 1 ? e.n : 1, e.t, e.t];
+  const start = Number.isFinite(e.first_t) ? Math.min(e.t, e.first_t) : e.t;
+  const a = Math.max(start, lo), b = Math.min(e.t, hi);
+  if (a > b) return null;
+  const n = Number.isFinite(e.n) && e.n > 1 ? e.n : 1;
+  if (a === start && b === e.t) return [n, b, a];
+  // 压缩后只知道首末命中点，局部窗口按重叠时长估算。
+  return [Math.round((n - 1) * (b - a) / (e.t - start)) + 1, b, a];
 }
 // 车道上相邻两次运行之间超过 10 分钟的空档，找能解释它的事件；委托三层纯数据管线（#1613/#1625）
 function gapWhy(l, a, b, hb, hbCache, opts, dcArg = null) {

@@ -5,7 +5,6 @@ import glob
 import json
 import math
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -99,6 +98,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.par_t = {}       # 队列 key → 这条清单上次往上加行的时刻（并行清单两次加行至少隔 PAR_STEP_S，par_gate；补位不算，#176）
         self.par_hi = {}      # 队列 key → (近来同时跑到过的行数, 最后一次跑着这么多行的时刻)：补到它以内是补位（par_level、par_note，#176）
         self.active = set()   # 本次已写 lock、记过“队列启动”的队列
+        self.wait_noted = set()  # 上轮仍在等待的队列与原因
         self.noted = {}       # 请求 key → 上次写进 worker.log 的等待原因（只在变化时记）
         self.ext = {}         # 旧 gpu_queue.sh 正在跑的任务（只统计用量，不管）
         self.excl_hold = {}   # 请求 key → {cards: 为等腾空的独占任务留着的卡（UUID 列表；整机独占为 ["*"]），until: 预计腾空的时刻（hold_until）}
@@ -183,7 +183,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.watch_t, self.watch_seen = 0.0, set()   # 借来的主机上次找看门狗的时刻、记过事件的可能的看门狗
         self._contended = False               # 当前轮全池竞争态缓存，供 start/grant 放行新任务即刻初始化 c_spans 起点（#797）
         # 保活由 worker 管的前提：未禁用保活（LABMON_NO_KA!=1 且非原生 Windows，#224、#403）、有 ka.env（这台的保活配置）与随 worker 发来的 ka.sh（#105）；缺一样就当这台没配保活（keepalive.ctl 为假）
-        self.no_ka = os.environ.get("LABMON_NO_KA") == "1" or _OS.is_windows()
+        self.no_ka = os.environ.get("LABMON_NO_KA") == "1" or _OS.is_windows() or _M.amd.detected(self.info)
         self.restrict_projects = os.environ.get("LABMON_RESTRICT_PROJECTS") == "1"
         self.foreign_reg = set()              # 已记过事件的不属于当前持有人允许范围的登记文件（#224）
         env = subprocess.run(["bash", "-c", '. "$1" 2>/dev/null; echo "${AGRI_ROOT:-}"; echo "${AGRI_KA_SCRIPT:+${AGRI_KA_DIR:-}/$AGRI_KA_SCRIPT}"', "_", _C.KA_ENV],
@@ -679,7 +679,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         保持 launch(r, gpus) 两参调用兼容：未显式传缓冲时自动取 tick() 的 _tick_ka_buf。"""
         if r.get("ngpu", 1) > 0 or r.get("excl"):
             if self._tick_ka_buf and not self.gpu_sample_ok():
-                return "GPU 采样不可用，等待下轮复查", False
+                return _S.WHY["gpu_blocked"][0], False
             if gpus_buf is None and apps_buf is None and self._tick_ka_buf:
                 gpus_buf, apps_buf = self._tick_ka_buf
             ka_err = self.ka_stop_for_launch(gpus, excl=r.get("excl"), gpus_buf=gpus_buf, apps_buf=apps_buf)
@@ -1097,7 +1097,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                                             gpu_s=0.0, gpu_t=j["t0"], c_base=0.0)
 
     def grant(self, r, gpus):
-        """放行一次单元申请：写 .ok（含选中的卡），申请方据此设 CUDA_VISIBLE_DEVICES 后 exec 原命令。"""
+        """放行一次单元申请：写 .ok（含选中的卡），申请方据此绑定设备后 exec 原命令。"""
         base = os.path.join(_C.SLOTS, r["id"])
         nice_inc = _S.cpu_only_nice(r["ngpu"], self.info.get("gpus") or (), _C.is_hold(r["name"]))
         ng_run = len(gpus) if r.get("ngpu", 1) > 0 else 0
@@ -1157,7 +1157,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         unacct = (self.other or {}).get("unacct") or {}
         unacct_busy = {u: v for u, v in unacct.items() if (v.get("busy") if isinstance(v, dict) else bool(v))}
         S = {
-            "cards": self.info.get("gpus") or (),
+            "cards": _P.admission_info(self.info).get("gpus") or (),
             "jobs": list(self.running.values()),
             "holds": self.excl_hold,
             "gholds": self.gang_hold,
@@ -1534,6 +1534,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             with open(self.p.status, encoding="utf-8") as f:
                 old = json.load(f)
             og = old.get
+            prior = _d(og("info"))
+            if _M.amd.has_rocm(prior):
+                self.info.update(gpu_backend="rocm", gpus_stale=True)
+                self._status_gpus = [dict(c, util=None) for c in prior.get("gpus") or () if isinstance(c, dict)]
             epoch = _d(og("plan_meta")).get("planner_epoch")
             if type(epoch) is int:
                 self._prev_plan_epoch = epoch
@@ -1655,12 +1659,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 if old.get(fk) is not None and not jh.get(fk):
                     jh[fk] = old[fk]
         gpus = old.get("gpus")
-        if gpus is None:                          # 上一份状态里没有它（旧 worker 没写过状态）：从进程的 CUDA_VISIBLE_DEVICES 找回，只认此刻看得到的卡
+        if gpus is None:
             gtab = _M.gpu_table(mps_vram_gb=self._mps_vram_gb)
-            known = {g["uuid"] for g in gtab}
-            gpus = [u for u in (_C.proc_env(pid, "CUDA_VISIBLE_DEVICES") or "").split(",") if u in known] if local else []
-            if not gpus and local and jh.get("ngpu", 1) > 0 and len(gtab) == 1 and gtab[0].get("backend") == "mps":
-                gpus = [gtab[0]["uuid"]]          # macOS 无 /proc/<pid>/environ 且 MPS 下 CUDA_VISIBLE_DEVICES=""，单逻辑 MPS 卡按 ngpu>0 找回
+            gpus = _M.recover_binding(pid, gtab, jh.get("ngpu", 1)) if local else []
         use = _M.resume_use(old, t0, self._prev_status_t)
         gone = bool(state_gone or not os.path.isdir(q["state"]))
         now_ad = _C.time.time() if now is None else float(now)
@@ -1880,7 +1881,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return _K.gpu_owners(apps, procs, owner, self.ka_full if self.guest() else None, no_ka=self.no_ka), procs, jobs, mine
 
     def gpu_sample_ok(self):
-        return self.gp_ok and not self.info.get("gpus_stale")
+        return self.gp_ok and not _P.admission_info(self.info).get("gpu_blocked")
 
     def _stale_cards(self):
         if not self.info.get("gpus_stale"):
@@ -1889,11 +1890,66 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def refresh_gpus(self):
         """放行前复查失败时立即撤下本轮卡表，后续请求和心跳都不能沿用。"""
-        cards = _M.query_gpus(mps_vram_gb=self._mps_vram_gb)
+        rocm = _M.amd.has_rocm(self.info)
+        cards = _M.query_gpus(mps_vram_gb=self._mps_vram_gb, known_rocm=rocm)
+        if rocm:
+            if {(i, uid) for i, uid, _ in cards} != {(g["i"], g["uuid"]) for g in self.info.get("gpus") or ()}:
+                self.info["gpu_error"] = _M.gpu_error() or "identity_unverified"
+                cards = []
         if not cards and self.info.get("gpus"):
             self.gp_ok = False
             self._stale_cards()
         return cards
+
+    def _sample_gpus(self):
+        """先定采样可信度和后端，再做进程归属与任务测量。"""
+        # 连续查询失败时，展示用的上次成功卡表仍是有卡证据。
+        previous = self._status_gpus if self.info.get("gpus_stale") else self.info.get("gpus")
+        known_rocm = _M.amd.has_rocm(self.info)
+        gpus = _M.sample_gpu_table(self._mps_vram_gb, known_rocm=known_rocm)
+        apps, apps_ok = _M.gpu_procs(with_ok=True)
+        error = _M.gpu_error()
+        rocm = known_rocm or bool(error) or _M.amd.has_rocm({"gpus": gpus})
+        if rocm and gpus and any(c.get("backend") != "rocm" for c in gpus):
+            gpus, error = None, "mixed_backend"
+        if rocm:
+            self.no_ka, self.ka_reg, self.ka_why = True, None, "AMD GPU 不支持保活"
+            if not gpus:
+                gpus, apps, apps_ok = None, [], False
+                error = error or "cli_missing"
+            elif self.guest():
+                apps_ok, error = False, "borrow_unsupported"
+            elif self._unbound_gpu_job(gpus):
+                apps_ok, error = False, "identity_unverified"
+            elif not apps_ok:
+                error = error or "process_unavailable"
+        # 两项查询都失败且确认无卡时才按纯 CPU 处理，单项失败保留未知状态。
+        if gpus is None and not apps_ok and not apps and not previous and not rocm and _M.linux_no_gpu():
+            gpus, apps, apps_ok = [], [], True
+        # 仅采样失败时保留展示卡，连续失败沿用上一次成功结果。
+        stale = gpus is None
+        if stale:
+            self._stale_cards()
+        gpus = gpus or []
+        meta = {}
+        if stale:
+            meta["gpus_stale"] = True
+            if not error and _M.gpu_cli_missing():
+                error = "cli_missing"
+        if rocm:
+            meta["gpu_backend"] = "rocm"
+        if error or (not apps_ok and not stale):
+            meta["gpu_error"] = error or "process_unavailable"
+        return gpus, apps, apps_ok, meta
+
+    def _unbound_gpu_job(self, cards):
+        known = {g["uuid"] for g in cards}
+        for j in self.running.values():
+            if _C.is_hold(j["name"]) or not j.get("ngpu"):
+                continue
+            if len(known.intersection(j.get("gpus") or ())) < j["ngpu"]:
+                return True
+        return False
 
     def sample(self, queues):
         """主机现状与各任务用量：内存（任务进程 PSS 之和）、核数、读写、显存（按卡），以及运行期间同卡、同机还有谁。
@@ -1901,23 +1957,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         → 各卡利用率窗口（util_window）→ 逐任务量用量（measure）→ labmon 之外的用量、作废、借来主机的几项判定、压力历史 → 内存闸门事件（mem_events）。"""
         t = _C.time.time()
         self.gp_ok = False                        # 这一轮的 GPU 进程量全了没有（量完各任务才置）：显存让出只信量全了的轮（vram_release，#582）
-        # 连续查询失败时，展示用的上次成功卡表仍是有卡证据。
-        previous = self._status_gpus if self.info.get("gpus_stale") else self.info.get("gpus")
-        gpus = _M.sample_gpu_table(self._mps_vram_gb)
-        apps, apps_ok = _M.gpu_procs(with_ok=True)
-        # 两项查询都失败且确认无卡时才按纯 CPU 处理，单项失败保留未知状态。
-        if gpus is None and not apps_ok and not apps and not previous and _M.linux_no_nvidia():
-            gpus, apps, apps_ok = [], [], True
-        # 仅采样失败时保留展示卡，连续失败沿用上一次成功结果。
-        stale = gpus is None
-        if stale:
-            self._stale_cards()
-        gpus = gpus or []
+        gpus, apps, apps_ok, gpu_meta = self._sample_gpus()
+        stale = bool(gpu_meta.get("gpus_stale"))
         self.ext = self.ext_jobs(queues)
         gp, procs, jobs, mine = self._classify_gp(apps)
         h = _M.host_info(gpus, _C.DATA_ROOT)
-        if stale:
-            h["gpus_stale"] = True
+        h.update(gpu_meta)
         if h["cpu_ns"] is not None:
             if self.cpu_prev and t > self.cpu_prev[0]:
                 h["cpu_used"] = round(max(0.0, (h["cpu_ns"] - self.cpu_prev[1]) / 1e9 / (t - self.cpu_prev[0])), 2)
@@ -2528,6 +2573,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.watch(_C.time.time())               # 借来的主机：找看门狗（在停保活之前，看得到是谁拉起的）
         except Exception as e:  # noqa: BLE001 — 统计出错不能拖垮调度
             if not self.gp_ok:
+                self._stale_cards()
+                self.info.setdefault("gpu_error", "invalid")
                 self.vram_release(_C.time.time())  # 采样失败仍按原有规则收回让卡。
             if self.noted.get("_sample") != str(e):
                 self.wlog("用量统计出错：%r" % e)
@@ -2552,10 +2599,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self._contended = contended
         self.update_cspans(now, contended)        # 按本轮全池竞争态推进在跑 GPU 任务的动态切片 c_spans（#797）
         # 采样不完整时冻结保活，旧卡表只供展示。纯 CPU 请求照常准入。
-        if self.gpu_sample_ok():
-            gpus, apps = self.gpu_state(reqs, now)
-        else:
-            gpus, apps = [], []
+        gpus, apps = self.gpu_state(reqs, now) if self.gpu_sample_ok() else ([], [])
+        if not self.gpu_sample_ok():
+            self.excl_hold = {k: v for k, v in self.excl_hold.items() if v.get("crash")}
             self.gang_hold.clear()
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
         use, cuse = self.share_pair(now, pol, contended=contended)
@@ -2565,7 +2611,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
         def place_tick(r):
             if (r["ngpu"] or r["excl"]) and not self.gpu_sample_ok():
-                return "GPU 采样不可用，等待下轮复查", False
+                return _S.WHY["gpu_blocked"][0], False
             S = self.snapshot(limits, gpus, apps, reclaim_ka=True)
             if _S.job_ngpu(r) == 0:
                 S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], now, lambda q, sp: self._gpu_probe_spec(q, sp, now))
@@ -3036,10 +3082,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 elif self.ka_fails:
                     # 上轮放行前试停失败的卡，存在未限卡活跃要卡请求时每轮继续重试停保活直至停净或触发 ka_stuck（#889）
                     need_cards |= (set(self.ka_fails) & all_set)
-        if self.info.get("gpus"):
+        if self.info.get("gpus") and self.info.get("gpu_backend") != "rocm":
             self.keepalive(bool(need_cards) if len(all_cards) <= 1 else need_cards)
-        gpus = self.refresh_gpus() if self.info.get("gpus") and any(r["ngpu"] > 0 for r in reqs) else []
-        apps = self.gpu_now() if any(r["excl"] for r in reqs) else []
+        gpus = self.refresh_gpus() if self.info.get("gpus") and any(r["ngpu"] > 0 or r["excl"] for r in reqs) else []
+        apps = self.gpu_now() if self.gpu_sample_ok() and any(r["excl"] for r in reqs) else []
         live = [r for r in reqs if not r["held"] and not r.get("dep")]
         excl = {r["key"] for r in live if r["excl"] and not r.get("no_hold")}
         self.excl_hold = {k: v for k, v in self.excl_hold.items() if k in excl or (v.get("crash") and v["until"] > now)}
@@ -3052,22 +3098,35 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         一直因 CPU 被挡、而且该告警（place 的原因代码 CPU_ALERT_CODES：核真被我们自己的任务用着的 cpu 是正常排队，不算）从何时起记在 cpu_block：
         满 CPU_ALERT_S 才在等待项写 cpu_wait（秒），看板据此告警；
         中间换了原因、换了任务就重新计时。"""
-        for w in waiting:                         # 原因里的数字（已等几分钟、剩几 GiB）每轮都变，按去掉数字后的类别去重
-            # 因 CPU 被挡的算一类：可放核数随 labmon 之外的占用抖动，原因会在“按记账只剩”“labmon 之外占着”、带不带“封顶为”之间来回换
-            cat = ("cpu" if w.get("code") in _C.CPU_CODES
-                   else "ram" if w.get("code") in _C.RAM_CODES
-                   else ("pool_hold:" + str((w.get("pos") or {}).get("hold_host") or "")) if w.get("code") == "pool_hold_other"
-                   else re.sub(r"[\d.]+", "#", w["why"]))
-            if self.noted.get(w["key"]) != cat:
-                q = w.get("q") or {}
-                bad = (w.get("dep") or [None])[0] in _P.DEAD_DEPS               # 依赖等不来（失败、找不到、成环）：另记一类，记录页标红
-                self.event("dep" if bad else "wait", "等待 %s%s：%s" % (q.get("jobs") or "单元", " 的 " + w["name"] if w["name"] else "", w["why"]),
-                           name=w["name"], project=w.get("project") or q.get("project"), root=w.get("root") or q.get("root"),
-                           queue=q.get("jobs"), why=w["why"])
+        active, keys = set(), set()
+        for w in waiting:
+            q = w.get("q") or {}
+            root, queue = w.get("root") or q.get("root"), q.get("jobs")
+            bad = (w.get("dep") or [None])[0] in _P.DEAD_DEPS
+            code = _P.wait_reason_code(w.get("code"), w["why"])
+            reason_code = code if w.get("code") else ""
+            if code == "pool_hold_other":
+                code += ":" + str((w.get("pos") or {}).get("hold_host") or "")
+            # 死依赖和单元仍逐请求记录，单元申请方各有自己的 .why。
+            if bad or not queue:
+                keys.add(w["key"])
+                cat = ("dep" if bad else "wait", code, w["name"] if bad else None)
+                if self.noted.get(w["key"]) == cat:
+                    continue
                 self.noted[w["key"]] = cat
                 if w.get("kind") == "slot":
                     _C.write(os.path.join(_C.SLOTS, w["id"] + ".why"), w["why"])
-        keys = {w["key"] for w in waiting}
+            else:
+                key = (root, queue, code)
+                seen = key in active or key in self.wait_noted
+                active.add(key)
+                if seen:
+                    continue
+            why = w["why"] if bad or "/" in w["why"] else w["why"][:160]
+            extra = {} if bad else {"reason_code": reason_code, "sample_name": w["name"]}
+            self.event("dep" if bad else "wait", "等待 %s%s：%s" % (queue or "单元", " 的 " + w["name"] if w["name"] else "", why),
+                       name=w["name"], project=w.get("project") or q.get("project"), root=root, queue=queue, why=why, **extra)
+        self.wait_noted = active
         self.noted = {k: v for k, v in self.noted.items() if k in keys or k.startswith("_")}
         for w in waiting:                         # 同一个任务一直在等就沿用开始等的时刻
             old = self.wsince.get(w["key"])

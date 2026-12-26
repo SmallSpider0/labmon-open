@@ -47,7 +47,7 @@
   "actions": "Action for service, host, worker, project or fleet",
   "target": "Host ID, GPU Pool, project ID or notification text",
   "rest": "ROOT JOBS, job name, project name or fleet JSON file",
-  "gpus": "GPU indices from nvidia-smi, separated by commas",
+  "gpus": "Physical GPU indices, separated by commas",
   "project": "Project ID in monitor.toml (required for worker add and reset-hist)",
   "tag": "Reset resource peaks and OOM limits by tag",
   "job_name": "Reset resource peaks and OOM limits by job name or prefix",

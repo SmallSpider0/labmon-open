@@ -39,6 +39,7 @@ from .config import (
     host_allows_user, host_users, host_weight_fields, host_weight_pool, is_personal_host, is_public_standalone, parse_time, pools,
     remove_host, server as server_conf, shell_path, user_hosts,
 )
+from .probe_source import standalone as standalone_source
 from .state import snapshot
 from .worker.pure import WIN_DRIVE_RE, is_wsl_mnt, norm_path, path_parts, wsl_mnt_warn
 
@@ -56,7 +57,8 @@ EXT_PLATFORM_KINDS = tuple(k for k in PLATFORM_KINDS if k != "scm")
 TEST_TIMEOUT_S = 15
 
 # 只读连通性探测脚本：返回一行 JSON（os、is_wsl、py、gpus、data_root、free_gb、writable）
-_TEST_PY = (
+_TEST_SCRIPT = (
+    "_amd = None  # 单文件注入点\n"
     "import json,os,platform,shutil,subprocess,sys;"
     "dr=os.path.expanduser(sys.argv[1]);"
     "os.makedirs(dr,exist_ok=True);"
@@ -68,7 +70,9 @@ _TEST_PY = (
     "gpus=[];"
     "nvs=shutil.which('nvidia-smi');"
     "\ntry:\n"
-    " if nvs:\n"
+    " if _amd.detected({}):\n"
+    "  gpus=_amd.describe(_amd.cli(),lambda cmd,t:subprocess.run(cmd,text=True,capture_output=True,timeout=t))\n"
+    " elif nvs:\n"
     "  out=subprocess.check_output([nvs,'--query-gpu=name,memory.total','--format=csv,noheader'],text=True,timeout=6)\n"
     "  gpus=[x.strip() for x in out.splitlines() if x.strip()]\n"
     " elif sys.platform=='darwin' and platform.machine()=='arm64':\n"
@@ -77,6 +81,10 @@ _TEST_PY = (
     "print(json.dumps({'os':platform.system(),'release':platform.release(),'arch':platform.machine(),"
     "'is_wsl':is_wsl,'py':'.'.join(map(str,sys.version_info[:3])),'gpus':gpus,'data_root':dr,'free_gb':free_gb,'writable':wr}))"
 )
+
+
+def _test_py() -> str:
+    return standalone_source("接入自检", script=_TEST_SCRIPT)
 
 
 def _reject_private_key_upload(data: dict[str, object]) -> None:
@@ -1179,11 +1187,12 @@ def test_external(hid: str, who: U.Ident) -> dict:
     validate_target(h.get("ssh") or "", h.get("port", 22), is_admin=who.role == "admin", exclude_id=hid)
     py = h.get("python") or "python3"
     try:
+        script = _test_py()
         if not h.get("ssh"):
-            r = subprocess.run([py, "-c", _TEST_PY, dr], capture_output=True, text=True, timeout=TEST_TIMEOUT_S)
+            r = subprocess.run([py, "-c", script, dr], capture_output=True, text=True, timeout=TEST_TIMEOUT_S)
         else:
             argv = lan.host_ssh_argv(h, "-o", f"ConnectTimeout={TEST_TIMEOUT_S}")
-            remote_cmd = f"{shell_path(py)} -c {shlex.quote(_TEST_PY)} {shell_path(dr)}"
+            remote_cmd = f"{shell_path(py)} -c {shlex.quote(script)} {shell_path(dr)}"
             r = lan.ssh_run(argv + [remote_cmd], capture_output=True, text=True, timeout=TEST_TIMEOUT_S + 5)
     except ConfigError as e:
         return {"ok": False, "id": hid, "error": str(e), "hint": "请先生成专用公钥并授权到目标机"}

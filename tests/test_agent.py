@@ -1550,6 +1550,7 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
                 "cpus": 16,
                 "cpu_quota": 16.0,
             }
+            w.gp_ok = True  # 跳过 sample，模拟查询成功且无 GPU 进程。
             w._vram_quota_gb = 8.0
 
             now = time.time()
@@ -1559,7 +1560,7 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
 
             S_real = w.snapshot({"tags": {}})
             S_fit = fit_snapshot(st)
-            self.assertEqual(S_fit["cards"][0].get("vram_cap"), 8192.0)
+            self.assertEqual([c.get("vram_cap") for c in S_fit["cards"]], [8192.0])
 
             # 1. 历史估计 12 GiB：在 8 GiB 配额下应按有效上限封顶为整卡放行，真实 place 与 fit_snapshot 一致放行
             req_hist = {
@@ -2381,7 +2382,7 @@ class AgentWindowsNoWindowTest(MediumTest):
             ag._host_cfg["python"] = str(windowless)
             with mock.patch.object(LA.os, "name", "nt"), \
                  mock.patch.object(LA.subprocess, "Popen") as spawn, \
-                 mock.patch.object(LA.shutil, "which", return_value=r"C:\Windows\System32\nvidia-smi.exe"), \
+                 mock.patch.object(LA.shutil, "which", side_effect=lambda name: r"C:\Windows\System32\nvidia-smi.exe" if name == "nvidia-smi" else None), \
                  mock.patch.object(LA.time, "sleep", return_value=None):
                 proc = spawn.return_value.__enter__.return_value
                 proc.returncode = 0

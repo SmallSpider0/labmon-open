@@ -265,6 +265,21 @@ class SchemaUpgradeTest(MediumTest):
             self.assertEqual(db.execute("SELECT invite_id FROM colab_pool_invites").fetchall(), [("i",)])
             self.assertEqual(db.execute("SELECT user FROM account_google").fetchall(), [])
 
+    def test_v11_wait_rollup_on_primary_only(self):
+        rows = [dict(kind="wait", t=100 + i, name=f"j{i}", root="/r", queue="q", why="等卡") for i in range(3)]
+        with mock.patch.object(DB, "SCHEMA_VERSION", 11):
+            DB.keep_hostlog("h1", rows, t=103)
+        DB.close_all()
+        with mock.patch("labmon.lease.primary", return_value=False):
+            self.assertEqual(len(RC.records(host="h1")), 3)
+            self.assertEqual(_schema_state(self.path)[0], "11")
+        DB.keep_hostlog("h1", [], t=2 * 86400, keep_s=30 * 86400)
+        self.assertEqual(_schema_state(self.path)[0], str(DB.SCHEMA_VERSION))
+        row, = RC.records(host="h1")
+        self.assertEqual((row["first_t"], row["t"], row["n"], row["sample_name"]), (100, 102, 3, "j2"))
+        DB.close_all()
+        self.assertEqual(DB.keep_hostlog("h1", rows, t=2 * 86400, keep_s=30 * 86400), 0)
+
     def test_v10_account_google_upgrades_drive_auth_at(self):
         with mock.patch.object(DB, "SCHEMA_VERSION", 10):
             with DB.colab_write_tx("构造 v10 账号邮箱表") as db:
@@ -366,7 +381,11 @@ class SchemaUpgradeTest(MediumTest):
         self.assertEqual(_schema_state(self.path), (str(DB.SCHEMA_VERSION), True))
         # 模拟切回旧程序，只按原表和倒排索引查，既不恢复快照也不清游标表。
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as c:
-            self.assertEqual(c.execute(schema).fetchall(), before)
+            added = {"wait_seen": "table", "idx_hostlog_wait_raw": "index", "skip_compacted_wait": "trigger"}
+            after = c.execute(schema).fetchall()
+            self.assertEqual([r for r in after if r[0] not in added], before)
+            self.assertEqual({name: kind for name, kind in c.execute("SELECT name,type FROM sqlite_master")
+                              if name in added}, added)
             for table, expected in (("events", [{"t": 1, "host": "h1", "msg": "原记录"}, *events]),
                                     ("hostlog", [{"t": 2, "msg": "原日志"}, *logs])):
                 self.assertEqual([json.loads(r[0]) for r in c.execute(f"SELECT payload FROM {table} ORDER BY id")], expected)
@@ -376,7 +395,7 @@ class SchemaUpgradeTest(MediumTest):
 
     def test_readonly_v1_and_future_version_never_initialize(self):
         _create_v1(self.path)
-        for version in ("1", "12"):
+        for version in ("1", str(DB.SCHEMA_VERSION + 1)):
             with closing(sqlite3.connect(self.path)) as c, c:
                 c.execute("UPDATE store_meta SET val=? WHERE key='schema_version'", (version,))
             with mock.patch.object(DB, "_ensure_db", side_effect=AssertionError("只读不能初始化")):
@@ -394,7 +413,7 @@ class SchemaUpgradeTest(MediumTest):
             DB.close_all()
             self.assertEqual(_schema_state(self.path), (version, False))
         DB._ensure_db(self.path)
-        self.assertEqual(_schema_state(self.path), ("12", False))
+        self.assertEqual(_schema_state(self.path), (str(DB.SCHEMA_VERSION + 1), False))
 
     def test_readonly_database_with_pending_legacy_file(self):
         _create_v1(self.path)
@@ -1467,8 +1486,56 @@ class StorePoolPerf639Test(_IsolatedStoreCase, MediumTest):
         self.assertEqual(DB.stats()["rows"]["hostlog"], 8 * 25)
 
 
+class WaitHistoryTest(_IsolatedStoreCase, LargeTest):
+    def test_month_query_and_payload(self):
+        now, keep = 1800000000, 30 * 86400
+        rows = [dict(t=t, kind="wait", project="p1", root="/r", queue="q", name=f"job{i}",
+                     why=f"剩余 {i % 41 / 10:.1f} GiB", msg="等待资源")
+                for i, t in enumerate(range(now - keep, now, 30))]
+        DB.keep_hostlog("h1", rows, t=now)
+
+        def query():
+            start = time.process_time()
+            result = RC.project_timeline_events("p1", ["h1"], now - keep)[0]["h1"]
+            return time.process_time() - start, result
+
+        raw_time, before = query()
+        DB.keep_hostlog("h1", [], t=now, keep_s=keep)
+        compact_time, after = query()
+        self.assertEqual(before, after)
+        self.assertEqual(len(after), 1)
+        self.assertEqual((after[0]["n"], after[0]["first_t"], after[0]["t"]), (len(rows), now - keep, now - 30))
+        self.assertEqual(after[0]["sample_name"], rows[-1]["name"])
+        self.assertLess(DB.stats()["rows"]["hostlog"], len(rows) // 20)
+        self.assertLess(len(json.dumps(after)) * 1000, len(json.dumps(rows)))
+        self.assertLess(compact_time * 3, raw_time)
+
+
 class StoreRecentBatch639Test(_IsolatedStoreCase, MediumTest):
     """#639：worker 每轮带回的事件、用量绝大多数上一轮写过，跳过不再编码与插入，结果与每次都插一遍（INSERT OR IGNORE）相同。"""
+
+    def test_wait_ttl_replay_and_late_arrival(self):
+        now = 1800000000
+        rows = [dict(kind="wait", t=now + i, project="p1", name=str(i), why="余量 1.2", detail="明细") for i in range(3)]
+        dep = dict(rows[0], kind="dep")
+        keep = 30 * 86400
+        DB.keep_hostlog("h1", rows + [dep], t=now + 3, keep_s=keep)
+        self.assertEqual(DB.stats()["rows"]["hostlog"], 4)
+        later = now + 2 * 86400
+        DB.keep_hostlog("h1", [], t=later, keep_s=keep)
+        self.assertEqual(DB.stats()["rows"]["hostlog"], 2)
+        self.assertEqual(DB.keep_hostlog("h1", rows, t=later, keep_s=keep), 0)
+        self.assertEqual(DB.keep_hostlog("h1", [dict(rows[0], t=now + 10)], t=later, keep_s=keep), 1)
+        with DB._read_conn(DB.db_path()) as conn:
+            events = [json.loads(r[0]) for r in conn.execute("SELECT payload FROM hostlog")]
+        self.assertIn(dep, events)
+        self.assertFalse(any("detail" in e for e in events if e["kind"] == "wait"))
+        interval, = RC.project_timeline_events("p1", ["h1"], now)[0]["h1"]
+        self.assertEqual((interval["first_t"], interval["t"], interval["n"]), (now, now + 10, 4))
+        DB.keep_hostlog("h1", [], t=now + keep + 11, keep_s=keep)
+        self.assertEqual(DB.stats()["rows"]["hostlog"], 0)
+        with DB._read_conn(DB.db_path()) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM wait_seen").fetchone()[0], 0)
 
     def test_repeat_hostlog_batch_encodes_only_new_events(self):
         now = time.time()

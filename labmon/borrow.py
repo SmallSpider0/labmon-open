@@ -46,6 +46,7 @@ from .renew import eta_of
 from .service import log
 from .state import load_json, read_rows_since, save_json, snapshot, state_dir
 from .users import admins, people_of, person_account, person_of
+from .worker.amd import has_rocm
 from .worker.pure import unacct_busy_cards
 from .workerctl import _clear_queues_cmd, clear_overrides, host_conf, override_each, run_out
 
@@ -199,7 +200,9 @@ def begin(sid: str, until: float | None = None, projects: str | Iterable[str] | 
     a = F.analyze(F.parse(raw), cfg)
     use = using(a)
     if not can_borrow(a):
-        if unacct_busy_cards({"info": a}):
+        if has_rocm(a):
+            raise ConfigError(f"{label(s)} 的 AMD GPU 不支持借用")
+        if _unverified_gpu(a):
             raise ConfigError(f"{label(s)} 有无法核实的 GPU 占用，暂不能借")
         raise ConfigError(f"{label(s)} 上 {s['holder']} 在用（{use}），不是轻用，不能借")
     if use and not light:
@@ -298,9 +301,14 @@ def using(a: dict) -> str:
     return "、".join(x for x in [F._brief_work(a), "VS Code" if a.get("vscode") else "", f"{a['terms']} 个终端" if a.get("terms") else ""] if x)
 
 
+def _unverified_gpu(a: dict) -> bool:
+    """组内探针不支持 AMD，未读到卡表且查询失败时不能据此判空闲。"""
+    return (not a.get("gpus") and a.get("gpu_procs_ok") is False) or bool(unacct_busy_cards({"info": a}))
+
+
 def can_borrow(a: dict) -> bool:
     """借前须能核实 GPU 占用，且对方空着或只在轻用。"""
-    return not unacct_busy_cards({"info": a}) and (not using(a) or bool(a.get("share")))
+    return not has_rocm(a) and not _unverified_gpu(a) and (not using(a) or bool(a.get("share")))
 
 
 def keep_text(k: dict) -> str:

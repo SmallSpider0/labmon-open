@@ -65,8 +65,9 @@
 <a id="c85"></a>
 ### 85. 项目车道来源、非配置车道收起与跑空登记自动休眠
 
-- **唯一实现（全量）**：`collect.reg_queues` / `reg_sig` / `lanes_cfg` / `_prune_out_of_scope_hosts` / `_quiet` / `_is_done_lane` / `_sync_returned_done` / `_prune_dead_reg_lanes`、`config.with_queues`、`serve.Overview.wake_moved`；休眠 `worker.pure.IDLE_REG_S`、`Worker.registry` / `requests` / `_idle_start`、`probe.queue_gpu_queue`
+- **唯一实现（全量）**：`collect.reg_queues` / `reg_sig` / `lanes_cfg` / `_prune_out_of_scope_hosts` / `_quiet` / `_is_done_lane` / `_sync_returned_done` / `_prune_dead_reg_lanes`、`config.with_queues`、`serve.Overview.wake_moved`；休眠 `worker.pure.IDLE_REG_S`、`Worker.registry` / `requests` / `_idle_start`、`probe.queue_gpu_queue` / `_terminal_state` / `_retry_versions`
 - **口径**：**项目车道来源、非配置车道收起与跑空登记自动休眠**：合并 worker 登记与 `monitor.toml` 的 `[[queues]]`（同清单以登记主机为准），并经 `projects.compute_scope` 收口、裁剪范围外僵尸主机。非 `monitor.toml` 写明且 24h 内全成功的车道不占「车道 N」编号，满 `hide_done_hours` 进 `quiet`；已摘登记无在跑任务经探针确认后提前淘汰记忆；跑空满 `IDLE_REG_S`（2 天）由 worker 自动休眠（仅用 `file_sig` 守变动，改动或重加自动唤醒）。
+- **终态缓存**。探针把标记原始时间、失败身份、最近标记时间与重跑代次原子写入用户独占的临时目录。目录或重跑文件签名变化时重建，重跑预留期间复核逐行放行凭据。原地覆写不改变父目录时间，命中前还要校验标记名与元数据。macOS 用 `getattrlistbulk` 批量核验，其他平台或批量读取不可用时用 `scandir` 逐项核验。缓存不可用或损坏时直接扫描。日志、锁、当前任务和时钟偏差每轮现取，收起清单跳过标记表展开。
 
 <a id="c86"></a>
 ### 86. 车道名与车道所属计划项
@@ -125,8 +126,8 @@
 <a id="c102"></a>
 ### 102. 放不下原因代码、CPU/RAM 记账占用与阻塞告警
 
-- **唯一实现（全量）**：worker `WHY` / `why_text` / `why_of`、`cpu_held`、`ram_held`、`nofit`、`tag_full`、`Worker.note_waits`（`CPU_ALERT_S`、`CPU_CODES`、`RAM_CODES`）；看板 `collect._lane`；页面 `alertsOf`
-- **口径**：**放不下原因代码、CPU/RAM 记账占用与阻塞告警**：短句、整句与结构化原因代码收口于 `WHY`；区分实测不足与记账估高（`cpu_est`/`ram_est`）；因 CPU 阻塞满 10 分钟且非自身任务用满时发 `cpu:` 告警。
+- **唯一实现（全量）**：worker `WHY` / `why_text` / `why_of`、`cpu_held`、`ram_held`、`nofit`、`tag_full`、`pure.wait_reason_code` / `Worker.note_waits`（`CPU_ALERT_S`、`CPU_CODES`、`RAM_CODES`）；看板 `collect._lane`；页面 `alertsOf`
+- **口径**：**放不下原因代码、CPU/RAM 记账占用与阻塞告警**：队列按根目录、清单和原因去重，任务换名不重记。CPU、内存各自合并同类代码，缺码时忽略原因中的数字变化。死依赖和单元仍按请求记录。短句、整句与结构化原因代码收口于 `WHY`；区分实测不足与记账估高（`cpu_est`/`ram_est`）；因 CPU 阻塞满 10 分钟且非自身任务用满时发 `cpu:` 告警。
 
 <a id="c103"></a>
 ### 103. 调度决策、单点预约与屏障回填
@@ -221,7 +222,7 @@
 <a id="c131"></a>
 ### 131. GPU 利用率双口径、24h 均值与项目均值
 
-- **唯一实现（全量）**：无 NVIDIA 设备确认 `measure.linux_no_nvidia` / `measure.darwin_no_nvidia`，卡表采样 `measure.gpu_table` / `measure.sample_gpu_table` / `Worker.sample` / `Worker.write_status`，准入经 `pure.admission_info` 排除展示用旧卡、推模式 `collect_gpus` / `EphemeralTracker._sample_once`（失败沿用卡槽，实时利用率未知）；worker `win_mean` / `Worker.util_window` / `busy_view`；看板 `overview._card_day` / `overview.gpu_busy`、`collect._hosts` / `gpu_mine`、`fleet.from_worker`；页面 `utilText` / `utilAvg` / `utilMine` / `gpuBusy`（common.js）、`fUtil` / `fCardU`（overview_js/fleet.js）
+- **唯一实现（全量）**：AMD CLI 解析 `worker.amd.Sampler`，单文件分发 `probe_source.standalone`，无 GPU 设备确认 `measure.linux_no_gpu` / `measure.darwin_no_nvidia`，卡表采样 `measure.gpu_table` / `measure.sample_gpu_table` / `Worker.sample` / `Worker.write_status`，准入经 `pure.admission_info` 排除旧卡与进程未核实的卡、推模式 `collect_gpus` / `EphemeralTracker._sample_once`（失败沿用卡槽，实时利用率未知）；worker `win_mean` / `Worker.util_window` / `busy_view`；看板 `overview._card_day` / `overview.gpu_busy`、`collect._hosts` / `gpu_mine`、`fleet.from_worker`；页面 `utilText` / `utilAvg` / `utilMine` / `gpuBusy`（common.js）、`fUtil` / `fCardU`（overview_js/fleet.js）
 - **口径**：**GPU 利用率双口径、24h 均值与项目均值**：每 10 秒采样区分两口径——「在用时多高」（10m 窗剔除保活，供 `fit`）与「吃满程度」（10m/1h 窗纯保活记 0，供页面大字、24h 均值与常驻机 `gpu_idle` 告警）。`_progress_samples` 在同次运行同段内步数增长时标记 `advanced`，用 `collect.host_skew` 将执行机的 `last_ts` 换算到看板时间后判断窗口内推进（首采、换段首行不算）。计费机按实时利用率判空转，推进只补提示。项目均值按任务累计卡秒加权，跨窗按重叠时长比例折算。
 
 <a id="c132"></a>
@@ -317,8 +318,8 @@
 <a id="c187"></a>
 ### 187. 逐卡显存估算、归属与外部占卡
 
-- **唯一实现（全量）**：worker `measure.unacct_vram`（空闲基线、独用估算与拼卡判定）/ `MeasureMixin.measure`（峰值与让出保护）/ `pure.UNSPLIT_VRAM` / `UNVERIFIED_VRAM` / `gpu_bindings` / `_gpu_mb` / `reserved_vram` / `UNACCT_FIELDS` / `unacct_note` / `unacct_lines`、`common.external_busy` / `intruders`、`pure.unacct_busy_cards`、`sched._merge_unseen_vram` / `_vram_release_blocked` / `_retained_pause` / `place` / `snapshot` / `policy` / `local_cards`、`forecast.sim_snapshot` / `shared_room`、`fit.fit_snapshot`、`keepalive.keepalive`；看板 `fleet.analyze` / `from_worker` / `_gpu_usage`、`fleetboot._active_gpu_people`、`borrow.can_borrow`、`caps.host_env`、`overview._to_worker`、`collect._probe_resources` / `_gpu_positions` / `_host_alerts`；页面 `UNACCT_VRAM_MIN_MB` / `unacctPaused` / `gpuUnacctInfo` / `gpuUnsplitBadges` / `gpuProcName`（common.js）、`hostGpuBlock` / `gpuSegs` / `resCard`（overview_js/home.js）、`hostNowSec`（overview_js/fleet.js）、`poolVramState` / `poolVramSegs`（overview_js/sched.js）、`kpiMemCard` / `resourcesCardInner` / `resourcesCard`（page_js/kpi.js、page_js/resources.js）
-- **口径**：**未归因显存、归属与外部占卡**。`gpu_bindings` 与 `unacct_vram` 逐卡核对存活任务和计算进程。只有 PID 可见且全部匹配、显存列全部缺失时，独用按空闲基线估算，拼卡标 `card_only`（仅整卡显存）。只有 `external` 的活跃差额算外部干扰。项目与总览透传逐卡归属，暂停只看 `room.unacct`；前端统一经 `gpuUnacctInfo` 渲染：`external` 保留警示色与外部占卡提示，`unknown` 以中性柔灰标注「未归属 / 进程不可见」，`unavailable` 以淡灰标注「查询失败」（维持暂停时如实说明）。组内使用记录把 `UNSPLIT_VRAM` 两种状态算作实验，命令行共用 `unacct_note`。自用卡不可拆分的用量（`unknown`、`card_only`）和刚启动未测的显存由 `snapshot` 调 `_merge_unseen_vram` 合账，准入与推演共用 `card_free`，不再分别回补。`_vram_release_blocked` 统一拦下显存未核实或差额超底噪时的提前让出。借用机保留物理预留。借前核验和维护排空均拦下归属不明或查询失败（`unavailable`）的卡。`measure` 保留已测峰值，`press` 在本轮 `other` 更新后采样。阈值、显存让出与暂停规则见 [worker 准入](../worker.md#准入)。
+- **唯一实现（全量）**：worker `amd.process_rows` / `keepalive.gpu_owners` / `measure.unacct_vram`（空闲基线、独用估算与拼卡判定）/ `MeasureMixin.measure`（峰值与让出保护）/ `pure.UNSPLIT_VRAM` / `UNVERIFIED_VRAM` / `gpu_bindings` / `_gpu_mb` / `reserved_vram` / `UNACCT_FIELDS` / `unacct_note` / `unacct_lines`、`common.external_busy` / `intruders`、`pure.unacct_busy_cards`、`sched._merge_unseen_vram` / `_vram_release_blocked` / `_retained_pause` / `place` / `snapshot` / `policy` / `local_cards`、`forecast.sim_snapshot` / `shared_room`、`fit.fit_snapshot`、`keepalive.keepalive`；看板 `fleet.analyze` / `from_worker` / `_gpu_usage`、`fleetboot._active_gpu_people`、`borrow.can_borrow`、`caps.host_env`、`overview._to_worker`、`collect._probe_resources` / `_gpu_positions` / `_host_alerts`；页面 `UNACCT_VRAM_MIN_MB` / `unacctPaused` / `gpuUnacctInfo` / `gpuUnsplitBadges` / `gpuProcName`（common.js）、`hostGpuBlock` / `gpuSegs` / `resCard`（overview_js/home.js）、`hostNowSec`（overview_js/fleet.js）、`poolVramState` / `poolVramSegs`（overview_js/sched.js）、`kpiMemCard` / `resourcesCardInner` / `resourcesCard`（page_js/kpi.js、page_js/resources.js）
+- **口径**：**未归因显存、归属与外部占卡**。`gpu_bindings` 与 `unacct_vram` 逐卡核对存活任务和计算进程。只有 PID 可见且全部匹配、显存列全部缺失时，独用按空闲基线估算，拼卡标 `card_only`（仅整卡显存）。只有 `external` 的活跃差额算外部干扰。项目与总览透传逐卡归属，逐卡暂停看 `room.unacct`，整机采样失败由 `pure.admission_info` 阻断 GPU 和独占准入；前端统一经 `gpuUnacctInfo` 渲染：`external` 保留警示色与外部占卡提示，`unknown` 以中性柔灰标注「未归属 / 进程不可见」，`unavailable` 以淡灰标注「查询失败」（维持暂停时如实说明）。组内使用记录把 `UNSPLIT_VRAM` 两种状态算作实验，命令行共用 `unacct_note`。自用卡不可拆分的用量（`unknown`、`card_only`）和刚启动未测的显存由 `snapshot` 调 `_merge_unseen_vram` 合账，准入与推演共用 `card_free`，不再分别回补。`_vram_release_blocked` 统一拦下显存未核实或差额超底噪时的提前让出。借用机保留物理预留。借前核验和维护排空均拦下归属不明或查询失败（`unavailable`）的卡。`measure` 保留已测峰值，`press` 在本轮 `other` 更新后采样。阈值、显存让出与暂停规则见 [worker 准入](../worker.md#准入)。
 
 <a id="c188"></a>
 ### 188. WSL2 环境检测与 `/mnt/[a-z]/` 9p 路径预警
@@ -333,10 +334,10 @@
 - **口径**：**macOS 轻量 POSIX 采集回退、桌面留核与无 `setsid` 启动**：macOS 无 `/proc` 与 cgroup 时，worker 经 `sysctl`、`vm_stat` 与 `ps`（仅按 `ppid+pgid` 归集，不依赖 `setsid`）回退采集内存、CPU 配额与进程树，桌面默认留核 `MACOS_RESERVE_CPUS=2`（允许 `cpu_quota` 覆盖）；后台守护用 `start_new_session=True` 与便携 `base64 -d/-D` 启动。
 
 <a id="c191"></a>
-### 191. 任务绑卡环境变量与 Apple Silicon MPS 单逻辑卡互斥
+### 191. 任务绑卡环境变量、ROCm 物理卡与 MPS 单逻辑卡互斥
 
-- **唯一实现（全量）**：`worker/measure.py` `gpu_table` / `mps_gpu` / `accel_kind` / `accel_env`（`Worker.start`、`Worker.grant` → `slot_main`）、`worker/sched.py` `_place` / `policy` / `local_cards`、`worker/fit.py` `fit_snapshot` / `card_lines`、`worker/core.py` `adopt`；看板 `caps.host_env`、`overview._to_worker`、`collect._hosts` / `_host_alerts`、`api._card`；前端 `overview_js/home.js`、`page_js/`
-- **口径**：**任务绑卡环境变量与 Apple Silicon MPS 单逻辑卡互斥**：Apple Silicon 经 `mps_gpu` 按统一内存 `MPS_MEM_FRAC=0.65`（保底留白 `MPS_MEM_RESERVE_GIB=4.0`，可用 `mps_vram_gb` 免重启覆盖）抽象为单逻辑卡，放行执行单卡互斥（`WHY["mps_busy"]`，无 GPU Mac 报 `no_gpu_darwin`），看板豁免 MPS 主机 `gpu_idle` 告警。清单与单元共用 `accel_env` 导出 `LABMON_ACCEL=mps|cuda|cpu` 和 `CUDA_VISIBLE_DEVICES`。CUDA 默认按 UUID 绑定以避开 `FASTEST_FIRST` 枚举差异，仅整组普通 NVIDIA 卡按同序导出 `gpu_table` 采样的 `i` 到 `LABMON_GPU_INDICES`，其余置空。拆子进程保留 UUID，逻辑号与整数框架用法见[绑卡指南](../worker.md#gpu-绑卡与整数卡号)。
+- **唯一实现（全量）**：`worker/measure.py` `gpu_table` / `mps_gpu` / `accel_kind` / `recover_binding` / `accel_env`（`Worker.start`、`Worker.grant` → `slot_main`）、`worker/sched.py` `_place` / `policy` / `local_cards`、`worker/fit.py` `fit_snapshot` / `card_lines`、`worker/core.py` `adopt`；看板 `caps.host_env`、`overview._to_worker`、`collect._hosts` / `_host_alerts`、`api._card`；前端 `overview_js/home.js`、`page_js/`
+- **口径**：**任务绑卡环境变量、ROCm 物理卡与 MPS 单逻辑卡互斥**：Apple Silicon 经 `mps_gpu` 按统一内存 `MPS_MEM_FRAC=0.65`（保底留白 `MPS_MEM_RESERVE_GIB=4.0`，可用 `mps_vram_gb` 免重启覆盖）抽象为单逻辑卡，放行执行单卡互斥（`WHY["mps_busy"]`，无 GPU Mac 报 `no_gpu_darwin`），看板豁免 MPS 主机 `gpu_idle` 告警。清单与单元共用 `accel_env` 导出 `LABMON_ACCEL=mps|cuda|rocm|cpu` 和 `CUDA_VISIBLE_DEVICES`。CUDA 默认按 UUID 绑定以避开 `FASTEST_FIRST` 枚举差异，ROCm 在 Linux 先筛 ROCr 再按逻辑号设 HIP，Windows 只设 HIP 物理号。整组普通 NVIDIA 卡或 AMD 卡按同序导出 `gpu_table` 采样的 `i` 到 `LABMON_GPU_INDICES`，其余置空。拆子进程保留 UUID，逻辑号与整数框架用法见[绑卡指南](../worker.md#gpu-绑卡与整数卡号)。
 
 <a id="c193"></a>
 ### 193. 受控队列读写 API、路径围栏、跨项目互斥、编辑/终止/重跑与受限日志

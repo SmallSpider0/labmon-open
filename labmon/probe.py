@@ -1,6 +1,6 @@
 """labmon 探针：在被监控的主机上运行（经 ssh 送入标准输入，或本机直接运行），向标准输出打印一行 JSON。
 
-只读：不改队列、不碰任何进程。只用标准库，兼容 Python 3.8（服务器镜像常只有系统自带的 python3）。
+只读队列，不碰任何进程，终态缓存只写本机临时目录。只用标准库，兼容 Python 3.8（服务器镜像常只有系统自带的 python3）。
 参数是一个 base64 编码的 JSON 规格（由 collect.py 按配置生成）：
 
     {"mounts": ["/data", "/tmp"],
@@ -14,15 +14,28 @@ import base64
 import datetime
 import functools
 import glob
+import hashlib
 import json
 import os
 import re
 import shutil
 import socket
+import stat
+import struct
+import tempfile
 import subprocess
 import sys
 import threading
 import time
+
+
+_amd = None  # 单文件注入点
+if _amd is None and os.path.isfile(os.path.join(os.path.dirname(__file__), "worker", "amd.py")):
+    import importlib.util
+    _spec = importlib.util.spec_from_file_location("amd", os.path.join(os.path.dirname(__file__), "worker", "amd.py"))
+    if _spec and _spec.loader:
+        _amd = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_amd)
 
 
 def _hostname():
@@ -136,8 +149,43 @@ def num(x):
 
 
 # ---------------- 硬件 ----------------
-def gpus(proc=None):
+def _amd_run(cmd, timeout):
+    return run_bounded(cmd, timeout, smi=True, stderr=subprocess.PIPE, **_no_window_kwargs())
+
+
+def _amd_gpus(proc, status):
+    """新鲜 worker 已核实身份时复用卡表和进程，避免每个项目重复启动 CLI。"""
+    info = status.get("info") or {}
+    cards = info.get("gpus") or []
+    apps = []
+    if cards and all(c.get("backend") == "rocm" for c in cards):
+        if status.get("gpu_procs_ok") is True:
+            apps = [(g["hpid"], g.get("mb"), g["uuid"]) for g in status.get("gpu_procs") or ()]
+        else:
+            OUT["gpu_error"] = info.get("gpu_error") or "process_unavailable"
+    else:
+        cards = []
+        sampler = _amd.Sampler(_amd.cli(), _amd_run)
+        try:
+            cards = sampler.cards()
+            apps = sampler.processes()
+        except _amd.SampleError as exc:
+            OUT["gpu_error"] = str(exc)
+            OUT["errors"].append("AMD GPU 采样失败：" + str(exc))
+    OUT["gpu_backend"] = "rocm"
+    OUT["gpu_procs_ok"] = "gpu_error" not in OUT
+    gpu = [dict(index=c["i"], uuid=c["uuid"], name=c["name"], backend="rocm", util=c.get("util"),
+                mem_used=c.get("used"), mem_total=c.get("total"), temp=None, power=None, power_limit=None) for c in cards]
+    procs = [dict(pid=pid, mem=mb, gpu_uuid=uid, cmd=(proc.cmdline(pid) or "").replace("\0", " ")[:200])
+             for pid, mb, uid in apps]
+    return gpu, procs
+
+
+def gpus(proc=None, status=None):
     proc = proc or _ProcSnapshot()
+    info = (status or {}).get("info") or {}
+    if _amd and _amd.detected(info):
+        return _amd_gpus(proc, status or {})
     fields = "index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,uuid"
     _, txt = sh(["nvidia-smi", "--query-gpu=" + fields, "--format=csv,noheader,nounits"])
     out = []
@@ -510,6 +558,17 @@ _smi_lock = threading.Lock()
 _smi_pending = None
 
 
+def _amd_launcher(name, proc_dir, pid):
+    """仅对 D 态 Python 进程检查启动脚本，避免每轮读取所有命令行。"""
+    if name in (b"amd-smi", b"rocm-smi"):
+        return True
+    if not name.startswith(b"python"):
+        return False
+    with open(os.path.join(proc_dir, pid, "cmdline"), "rb") as f:
+        args = f.read(4096).split(b"\0")
+    return any(os.path.basename(a) in (b"amd-smi", b"rocm-smi") for a in args[:3])
+
+
 def smi_in_d_state(proc_dir="/proc"):
     """只看可见 PID 的进程名与状态。进程随时会消失，非 Linux 通常没有 /proc。"""
     try:
@@ -523,7 +582,10 @@ def smi_in_d_state(proc_dir="/proc"):
             with open(os.path.join(proc_dir, pid, "stat"), "rb") as f:
                 stat = f.read()
             end = stat.rfind(b")")
-            if stat[stat.find(b"("):end + 1] == b"(nvidia-smi)" and stat[end + 1:end + 3] == b" D":
+            if stat[end + 1:end + 3] != b" D":
+                continue
+            name = stat[stat.find(b"(") + 1:end]
+            if name == b"nvidia-smi" or _amd_launcher(name, proc_dir, pid):
                 return True
         except OSError:
             continue
@@ -534,15 +596,15 @@ def run_bounded(cmd, timeout, *, smi=False, proc_dir="/proc", **kwargs):
     """限时读取并回收。不能用 Popen 上下文管理器，退出时它还会无限等。"""
     global _smi_pending
     if smi and not _smi_lock.acquire(False):
-        raise OSError("已有 nvidia-smi 查询在执行")
+        raise OSError("已有 GPU 查询在执行")
     try:
         if smi:
             if _smi_pending is not None:
                 if _smi_pending.poll() is None:
-                    raise OSError("上次 nvidia-smi 超时后仍未退出，跳过 GPU 采样")
+                    raise OSError("上次 GPU 查询超时后仍未退出，跳过 GPU 采样")
                 _smi_pending = None
             if smi_in_d_state(proc_dir):
-                raise OSError("已有 nvidia-smi 处于 D 态，跳过 GPU 采样")
+                raise OSError("已有 GPU 查询处于 D 态，跳过 GPU 采样")
         # Windows 的 communicate 用读线程，避免关闭管道时等缓冲读锁。
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0, **kwargs)
         try:
@@ -791,7 +853,204 @@ def failure_seq(versions, job, st):
     return versions["jobs"].get(job, 0)
 # 探针共享段结束
 
-_retry_versions = retry_versions
+_MARK_SUFFIXES = (".done", ".failed", ".verify")
+
+
+def _cache_path(state):
+    """只使用当前用户独占的本机临时目录。共享队列内不写缓存。"""
+    try:
+        uid = os.geteuid()
+        root = tempfile.gettempdir()
+        parent = os.stat(root)
+        if parent.st_uid not in (0, uid) or (parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX):
+            return None
+        directory = os.path.join(root, "labmon-probe-%d" % uid)
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
+        st = os.lstat(directory)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mode & 0o077:
+            return None
+        key = hashlib.sha256(os.fsencode(os.path.realpath(state))).hexdigest()
+        return os.path.join(directory, key)
+    except (AttributeError, OSError):
+        return None
+
+
+def _load_marks(path):
+    if path:
+        try:
+            with open(path, "rb") as fh:
+                checksum, body = fh.read().split(b"\n", 1)
+            if hashlib.sha256(body).hexdigest().encode() == checksum:
+                header, marks = body.split(b"\n", 1)
+                data = json.loads(header)
+                if (isinstance(data, dict) and data.get("format") == 1
+                        and isinstance(data.get("versions"), dict) and isinstance(data.get("rows"), dict)
+                        and {"failures", "retry_seq", "activity", "state_id"} <= data["rows"].keys()
+                        and isinstance(data.get("directory"), list) and len(data["directory"]) == 6
+                        and isinstance(data.get("digest"), str) and "retry" in data):
+                    data["rows"]["marks"] = marks  # 收起的清单不必展开整张标记表。
+                    return data
+        except (OSError, ValueError, RecursionError):
+            pass
+    return {}
+
+
+def _save_marks(path, data):
+    tmp = None
+    try:
+        rows = data["rows"].copy()
+        marks = rows.pop("marks")
+        header = json.dumps(dict(data, rows=rows), separators=(",", ":"))
+        body = (header + "\n" + json.dumps(marks, separators=(",", ":"))).encode()
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as fh:
+            tmp = fh.name
+            fh.write(hashlib.sha256(body).hexdigest().encode() + b"\n" + body)
+        os.replace(tmp, path)
+        tmp = None
+    except (OSError, ValueError, RecursionError):
+        pass
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _signature(path):
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return [st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns, getattr(st, "st_birthtime", None)]
+
+
+def _retry_versions(state, cache):
+    sig = _signature(os.path.join(state, RETRY_FILE))
+    # 粗粒度时间无法区分等长覆写。预留期间还要现场检查逐行放行凭据。
+    if (cache.get("retry") == sig and "versions" in cache and "pending" not in cache["versions"]
+            and (sig is None or (sig[4] and sig[4] % 1000000))):
+        return cache["versions"]
+    versions = retry_versions(state)
+    cache.update(retry=sig, versions=versions)
+    return versions
+
+
+def _mark_key(name, ino, mtime, ctime, size):
+    raw = os.fsencode(name)
+    return struct.pack("=QqqQI", ino, mtime, ctime, size, len(raw)) + raw
+
+
+def _mark_digest(keys):
+    return hashlib.sha256(b"\0".join(sorted(keys))).hexdigest()
+
+
+def _bulk_digest(state):
+    """Darwin 通过 getattrlistbulk 一次取一批元数据。原地覆写不会改变父目录时间。"""
+    if sys.platform != "darwin":
+        return None
+    # sys/attr.h：返回字段、文件名、类型、修改时间、状态变更时间、文件号、数据长度。
+    common = 0x80000000 | 0x01 | 0x08 | 0x400 | 0x800 | 0x02000000
+    attrs = struct.pack("=HH5I", 5, 0, common, 0, 0, 0x200, 0)
+    record = struct.Struct("=6IiII4qQq")
+    keys = []
+    try:
+        import ctypes
+        buf = ctypes.create_string_buffer(65536)
+        bulk = ctypes.CDLL(None).getattrlistbulk
+        fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            while True:
+                count = bulk(fd, attrs, buf, len(buf), ctypes.c_uint64(0))
+                if count <= 0:
+                    return _mark_digest(keys) if count == 0 else None
+                pos = 0
+                for _ in range(count):
+                    length, mask, _, _, files, _, offset, n, kind, ms, mn, cs, cn, ino, size = record.unpack_from(buf, pos)
+                    start = pos + 24 + offset
+                    if not mask & 1 or not n or start + n > pos + length:
+                        return None
+                    name = os.fsdecode(buf[start:start + n - 1])
+                    if name.endswith(_MARK_SUFFIXES):
+                        if mask != common or files != 0x200 or kind != 1:
+                            return None
+                        keys.append(_mark_key(name, ino, ms * 10**9 + mn, cs * 10**9 + cn, size))
+                    pos += length
+        finally:
+            os.close(fd)
+    except (ImportError, AttributeError, OSError, struct.error):
+        return None
+
+
+def _scan_marks(state):
+    entries = []
+    keys = []
+    try:
+        scan = os.scandir(state)
+    except FileNotFoundError:
+        return entries, None
+    with scan:
+        for entry in scan:
+            name = entry.name
+            if not name.endswith(_MARK_SUFFIXES):
+                continue
+            marker = os.stat(entry.path) if name.endswith(".failed") else entry.stat()
+            entries.append((name, marker))
+            if keys is not None:
+                try:
+                    keys.append(_mark_key(name, marker.st_ino, marker.st_mtime_ns, marker.st_ctime_ns, marker.st_size))
+                except (AttributeError, struct.error):
+                    keys = None
+    return entries, _mark_digest(keys) if keys is not None else None
+
+
+def _terminal_rows(entries, versions):
+    out = {"marks": {}, "failures": {}, "retry_seq": versions["seq"], "state_id": versions.get("state_id")}
+    if versions.get("marker_identity"):
+        out["marker_identity"] = True
+    for name, marker in entries:
+        raw = marker.st_mtime
+        out["marks"][name] = raw
+        if name.endswith(".failed"):
+            job = name[:-len(".failed")]
+            seq = failure_seq(versions, job, marker)
+            out["failures"][job] = {"mtime": raw, "seq": seq}
+            if versions.get("marker_identity"):
+                initial = versions.get("initial_ids", {}).get(job) if seq else initial_failure_id(versions, marker)
+                if initial:
+                    out.setdefault("initial_ids", {})[job] = initial
+    out["activity"] = max(out["marks"].values(), default=None)
+    return out
+
+
+def _terminal_state(state):
+    """缓存盘上原始时间。前后核对重跑代次，避免拼接两轮标记。"""
+    directory = _signature(state)
+    path = _cache_path(state) if directory else None
+    cache = _load_marks(path)
+    old = cache.get("directory")
+    if not old or not directory or old[:2] != directory[:2] or old[-1] != directory[-1]:
+        cache = {}
+    previous = cache.get("versions")
+    old_retry = cache.get("retry")
+    versions = _retry_versions(state, cache)
+    retry = cache.get("retry")
+    hit = old == directory and old_retry == retry and previous == versions and "rows" in cache
+    digest = _bulk_digest(state) if hit else None
+    if digest is None or digest != cache.get("digest"):
+        entries, digest = _scan_marks(state)
+        hit = hit and digest is not None and digest == cache.get("digest")
+        if not hit:
+            cache["rows"] = _terminal_rows(entries, versions)
+    if versions != _retry_versions(state, cache) or retry != cache.get("retry") or directory != _signature(state):
+        raise OSError("读取失败标记时清单发生重跑或目录变动")
+    if not hit and path and digest is not None:
+        cache.update(format=1, directory=directory, digest=digest)
+        _save_marks(path, cache)
+    return cache["rows"]
 
 
 def queue_gpu_queue(q, proc=None):
@@ -851,45 +1110,26 @@ def queue_gpu_queue(q, proc=None):
         [q["lock_match"]] if q.get("lock_match") else ["gpu_queue", "labmon_worker"]))
     pf = os.path.join(state, "paused")
     out["paused"] = (read(pf, "") or "有意暂停")[:200] if os.path.exists(pf) else None
-    # .verify：算力池共享队列里退出结果未知、等项目方重试的行（#581，worker.pure.VERIFY_EXT；探针不 import 本包，另写一份）
-    # 代次与标记必须来自同一轮观测。读到一半发生重跑就舍弃本车道，下一轮重采。
-    versions = _retry_versions(state)
-    out["retry_seq"] = versions["seq"]
-    out["state_id"] = versions.get("state_id")
-    out["failures"] = {}
-    if versions.get("marker_identity"):
-        out["marker_identity"] = True
-    # glob 在目录不可读时会静默返回空，不能据此确认失败已消失。
-    try:
-        names = os.listdir(state)
-    except FileNotFoundError:
-        names = []
-    for name in names:
-        if not name.endswith((".done", ".failed", ".verify")):
-            continue
-        marker = os.stat(os.path.join(state, name))
-        raw = marker.st_mtime
-        out["marks"][name] = raw - skew
-        if name.endswith(".failed"):
-            job = name[:-len(".failed")]
-            seq = failure_seq(versions, job, marker)
-            out["failures"][job] = {"mtime": raw, "seq": seq}
-            if versions.get("marker_identity"):
-                initial = versions.get("initial_ids", {}).get(job) if seq else initial_failure_id(versions, marker)
-                if initial:
-                    out.setdefault("initial_ids", {})[job] = initial
-    if versions != _retry_versions(state):
-        raise OSError("读取失败标记时清单发生重跑")
-    # 最近一次活动（队列日志、锁、当前任务、完成标记的最晚修改时间）；从没启动过为 None
-    ts = [mtime(os.path.join(state, f)) for f in ("queue.log", "lock", "current")
-          if os.path.exists(os.path.join(state, f))] + list(out["marks"].values())
-    out["activity"] = max(ts) if ts else None
-    recent_list = "discovered" in q and q.get("check_idle") and jsig and time.time() - jsig[1] / 1e9 <= q.get("hide_done_hours", 24) * 3600
-    if "discovered" in q and not recent_list and not out["lock_alive"] and not out["worker"] and (
-            out["activity"] is None or time.time() - out["activity"] > q.get("hide_done_hours", 24) * 3600):
-        out["marks"] = {}
-        out["skipped"] = True                    # 自动发现的清单久无活动：只报活动时间，省掉清单与日志
+    horizon = q.get("hide_done_hours", 24) * 3600
+    recent_list = q.get("check_idle") and jsig and time.time() - jsig[1] / 1e9 <= horizon
+    can_skip = "discovered" in q and not recent_list and not out["lock_alive"] and not out["worker"]
+    terminal = _terminal_state(state)
+    marks = terminal.pop("marks")
+    out.update(terminal)
+    # 日志、锁和当前任务可原地更新，始终在本轮校时。
+    ts = [out["activity"]] if out["activity"] is not None else []
+    for name in ("queue.log", "lock", "current"):
+        try:
+            ts.append(os.path.getmtime(os.path.join(state, name)))
+        except FileNotFoundError:
+            pass
+    out["activity"] = max(ts) - skew if ts else None
+    if can_skip and (out["activity"] is None or time.time() - out["activity"] > horizon):
+        out["skipped"] = True
         return out
+    if isinstance(marks, bytes):
+        marks = json.loads(marks)
+    out["marks"] = {name: t - skew for name, t in marks.items()} if skew else marks
     out["current"] = []
     for cl in (read(os.path.join(state, "current"), "") or "").splitlines():   # 一行一个在跑的任务（并行清单有几行，#147）
         p = cl.split()
@@ -1212,14 +1452,23 @@ def main():
     proc = _ProcSnapshot()
     path, stale = spec.get("worker_status"), spec.get("worker_stale", 180)
     status = _fresh_status(path, stale)
-    degraded = (status.get("info") or {}).get("gpus_stale") or status.get("gpu_procs_ok") is False
+    info = status.get("info") or {}
+    degraded = info.get("gpus_stale") or status.get("gpu_procs_ok") is False
     if degraded:
-        OUT["errors"].append("worker 报告 GPU 采样不可用，跳过 nvidia-smi")
+        OUT["errors"].append("worker 报告 GPU 采样不可用，跳过 GPU 查询")
+        OUT.update({k: status["info"][k] for k in ("gpu_backend", "gpu_error", "gpus_stale") if k in info})
+        OUT["gpu_procs_ok"] = False
     if not degraded and spec.get("reuse_host") and spec["reuse_host"] == OUT["host"]:
         # 仅复用公共仪表读数。进程、清单与检查仍取本次现场结果。
-        OUT["gpu_procs"] = _gpu_procs(proc)
+        if _amd and _amd.detected(info):
+            OUT["gpu_procs"] = _amd_gpus(proc, status)[1]
+        else:
+            OUT["gpu_procs"] = _gpu_procs(proc)
     else:
-        OUT["gpu"], OUT["gpu_procs"] = ([], []) if degraded else gpus(proc)
+        # 进程查询失败时仍可复用本轮整卡读数，不重试 CLI 或把旧卡当作现场数据。
+        reuse_cards = (_amd and not info.get("gpus_stale") and info.get("gpus")
+                       and all(c.get("backend") == "rocm" for c in info["gpus"]))
+        OUT["gpu"], OUT["gpu_procs"] = ([], []) if degraded and not reuse_cards else gpus(proc, status)
         OUT["cgroup"] = cgroup()
         la = read("/proc/loadavg", "")
         if la:

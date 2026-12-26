@@ -38,7 +38,7 @@
 | 26 | 跨平台文件锁 | `worker.osutil.lock_file` / `unlock_file` / `file_lock`、`worker.common.flock`、`worker.queue.reg_lock` | [→](concepts/core.md#c26) |
 | 27 | 告警受众、规范告警键、wait 唤醒 | `collect.alert` / `session_first`、`serve.Project.push_owner`、`failures.alert_key`、`waits.wait_check` | [→](concepts/core.md#c27) |
 | 28 | 问题报告、处置回执自动推进 | `records.report` / `triage_report`、`tools/issue_watch.py` | [→](concepts/core.md#c28) |
-| 29 | 事件记录、种类/主视图降噪 | `records.log_events` / `records`、`store.iter_records_merged` | [→](concepts/core.md#c29) |
+| 29 | 事件记录、种类/主视图降噪 | `records.log_events` / `records`、`store.iter_records_merged` / `aggregate_wait_events`、`waitHitsIn` | [→](concepts/core.md#c29) |
 | 30 | 主机缺省值、worker 过期门槛 | `config.host_defaults`、`config.PORT` | [→](concepts/core.md#c30) |
 | 31 | 用户级主机清单（在用与全部） | `config.user_hosts`、`config.active_hosts` | [→](concepts/core.md#c31) |
 | 32 | 项目 ID 口径与核对 | `config.load`、`projects.project_ids` | [→](concepts/core.md#c32) |
@@ -94,7 +94,7 @@
 | 82 | 弹窗选将来时刻控件 | `whenPick` | [→](concepts/ui.md#c82) |
 | 83 | 主机名三种写法 | `hostShort`、`h.label`、`fName` | [→](concepts/ui.md#c83) |
 | 84 | 工作台项目名与主机操作波及项目 | `projName`、`affects` | [→](concepts/ui.md#c84) |
-| 85 | 项目车道来源 | `collect.reg_queues` / `reg_sig` / `lanes_cfg` / `_prune_out_of_scope_hosts` / `_quiet` / `_is_done_lane` / `_sync_returned_done` / `_prune_dead_reg_lanes` | [→](concepts/worker.md#c85) |
+| 85 | 项目车道来源、收起与终态缓存 | `probe._terminal_state`、`collect.reg_queues` / `reg_sig` / `lanes_cfg` / `_prune_out_of_scope_hosts` / `_quiet` / `_is_done_lane` / `_sync_returned_done` / `_prune_dead_reg_lanes` | [→](concepts/worker.md#c85) |
 | 86 | 车道名与车道所属计划项 | `collect._lane_specs` | [→](concepts/worker.md#c86) |
 | 87 | 运行格/池车道实际落机归属 | `probe.py` | [→](concepts/pool.md#c87) |
 | 88 | 给 `labmon wait` 的全局唤醒消息与非阻塞通知分类 | 全局快照 `wake` | [→](concepts/core.md#c88) |
@@ -111,7 +111,7 @@
 | 99 | 准入判断 `place` | `worker.pure.job_spec`、`worker.sched.place` | [→](concepts/worker.md#c99) |
 | 100 | 容器不可回收内存与页面内存五段拆分 | `worker.pure.mem_unevictable`、页面 `memParts` | [→](concepts/worker.md#c100) |
 | 101 | GPU 吃不满与核数适配建议 | worker `gpu_slack`、`cpu_fit`、`cpu_from_peak` | [→](concepts/worker.md#c101) |
-| 102 | 放不下原因代码 | worker `WHY` / `why_text` / `why_of`、`cpu_held` | [→](concepts/worker.md#c102) |
+| 102 | 放不下原因代码 | worker `WHY` / `why_text` / `why_of`、`cpu_held`、`pure.wait_reason_code` / `Worker.note_waits` | [→](concepts/worker.md#c102) |
 | 103 | 调度决策、单点预约与屏障回填 | `worker.sched` 的 `candidate_order`、`eligible_hosts` | [→](concepts/worker.md#c103) |
 | 104 | 等待任务排位与解释 | worker `admit`、`forecast`、`cli.format_status` | [→](concepts/worker.md#c104) |
 | 105 | 任务放行前等待时长 | worker `tick`、`launch` | [→](concepts/worker.md#c105) |
@@ -140,7 +140,7 @@
 | 128 | 进程树归集、CPU/IO 与挂起测量 | `worker.pure.proc_tree`、worker `scan_procs` | [→](concepts/worker.md#c128) |
 | 129 | 主机 CPU/读写压力与共享盘慢基线 | worker `Worker.press`、`io_base`、`nfs_slow` | [→](concepts/worker.md#c129) |
 | 130 | 容器 CPU 限流与超核检测 | worker `thr_step`、`cpu_over`、`Worker.throttle` | [→](concepts/worker.md#c130) |
-| 131 | GPU 利用率双口径 | 无 NVIDIA 设备确认 `measure.linux_no_nvidia` / `measure.darwin_no_nvidia`，卡表采样 `measure.gpu_table` / `measure.sample_gpu_table` / `Worker.sample` / `Worker.write_status`，准入经 `pure.admission_info` 排除展示用旧卡 | [→](concepts/worker.md#c131) |
+| 131 | GPU 利用率双口径 | AMD CLI 解析 `worker.amd.Sampler`，单文件分发 `probe_source.standalone`，无 GPU 设备确认 `measure.linux_no_gpu` / `measure.darwin_no_nvidia`，卡表采样 `measure.gpu_table` / `measure.sample_gpu_table` / `Worker.sample` / `Worker.write_status`，准入经 `pure.admission_info` 排除旧卡与进程未核实的卡 | [→](concepts/worker.md#c131) |
 | 132 | 共享盘慢时推迟盘扫与后台任务 | worker `Worker.io_yield`、页面 `diskProg` | [→](concepts/worker.md#c132) |
 | 133 | 读写拥塞嫌疑判定 | worker `Worker.io_suspect`（事件种类 `io_suspect`） | [→](concepts/worker.md#c133) |
 | 134 | `cpus=`/`io=` 提示 | worker `hints`、`job_cpus`、`cpu_cap`、`cpu_env` | [→](concepts/worker.md#c134) |
@@ -196,11 +196,11 @@
 | 184 | 独立主机本地工作盘扫描、成员分组 | worker `worker/disk.py` `WorkDisk` | [→](concepts/access.md#c184) |
 | 185 | 自管本地缓存/临时目录清理 | `Worker.expire_scratch` | [→](concepts/worker.md#c185) |
 | 186 | 外部主机双入口配置 | `exthost.py`、`account.js` | [→](concepts/fleet.md#c186) |
-| 187 | 逐卡显存估算、归属与外部占卡 | `worker.measure.unacct_vram` | [→](concepts/worker.md#c187) |
+| 187 | 逐卡显存估算、归属与外部占卡 | `worker.amd.process_rows` / `worker.keepalive.gpu_owners` / `worker.measure.unacct_vram` | [→](concepts/worker.md#c187) |
 | 188 | WSL2 环境检测与 `/mnt/[a-z]/` 9p 路径预警 | `worker/pure.py` `is_wsl_mnt` / `wsl_mnt_warn` | [→](concepts/worker.md#c188) |
 | 189 | 组员服务器自动接入、他人私有机隔离 | `config.check_fleet_manage` / `member_manage_state` / `member_host` / `member_owner` / `host_owner` / `is_personal_host` / `host_shared_users` / `host_kind` / `is_other_member_auto` / `is_other_private_host` / `own_hosts` / `project_host_for_owner` / `stopped_blocks_relaunch` / `relaunch_state` / `set_fleet_holder` | [→](concepts/fleet.md#c189) |
 | 190 | macOS 轻量 POSIX 采集回退 | `worker/common.py` `posix_fallback_ok` / `parse_lstart` / `parse_boottime` / `MACOS_RESERVE_CPUS` | [→](concepts/worker.md#c190) |
-| 191 | 任务绑卡环境变量与 Apple Silicon MPS 单逻辑卡互斥 | `worker/measure.py` `gpu_table` / `mps_gpu` / `accel_kind` / `accel_env` | [→](concepts/worker.md#c191) |
+| 191 | 任务绑卡环境变量、ROCm 物理卡与 MPS 单逻辑卡互斥 | `worker/measure.py` `gpu_table` / `mps_gpu` / `accel_kind` / `recover_binding` / `accel_env` | [→](concepts/worker.md#c191) |
 | 192 | 项目页多主机/多卡调色板 | `CC`、`HIST_MAP`、`summaryChart`、`clipTipLines` | [→](concepts/ui.md#c192) |
 | 193 | 受控队列读写 API、路径围栏 | `storage.project_dirs` / `project_fence`、`queuectl.py` | [→](concepts/worker.md#c193) |
 | 194 | 项目级「可用算力范围」动态求值与管理入口 | `projects.compute` / `compute_scope` / `compute_view` / `check_compute_target` / `set_compute` / `replace_compute_host` | [→](concepts/pool.md#c194) |
@@ -220,7 +220,7 @@
 | 208 | 工作台滚动容器 | `pageScroller`、`scrollDrawerTo`、`frameFit` | [→](concepts/ui.md#c208) |
 | 209 | 调 `par` 提示 | worker `forecast.par_hints` | [→](concepts/worker.md#c209) |
 | 210 | 同盘域 `domain` 共享清单入口 | `worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of` | [→](concepts/pool.md#c210) |
-| 211 | 主机能力模型、功能需求声明 | `labmon/caps.py`（`host_caps`、`caps_of_entry`、`FEATURE_NEEDS`、`supports`、`host_tags`、`CAP_PROFILES`、`host_unsupported`、`render_caps_matrix_md`） | [→](concepts/fleet.md#c211) |
+| 211 | 主机能力模型、功能需求声明 | `labmon/caps.py`（`host_caps`、`caps_of_entry`、`host_runtime`、`FEATURE_NEEDS`（含 `rocm_gpu`）、`supports`、`host_tags`、`CAP_PROFILES`、`host_unsupported`、`render_caps_matrix_md`） | [→](concepts/fleet.md#c211) |
 | 212 | 任务统一只读环境变量 | `worker.pure.TASK_ENV_KEYS` / `COLAB_TASK_ENV_KEYS` / `task_env` / `apply_task_env` | [→](concepts/worker.md#c212) |
 | 213 | 统一主机传输适配层与唯一远端队列操作模块 | `labmon/link.py`、`lan.targets` | [→](concepts/worker.md#c213) |
 | 214 | 前端主机展示原语 | `common.js`、`hostCard` / `hostGpuBlock`、`hostDrawer` | [→](concepts/ui.md#c214) |
@@ -262,6 +262,8 @@
 | 250 | 项目人工介入待办、定级、消警和补推 | `escalate.change` / `rows` / `_deliver` | [→](concepts/core.md#c250) |
 
 ## 现有的兼容代码
+
+- 旧 `wait.dt` 是相对末时刻的秒偏移。`store._wait_parts` 还原旧点，`page_js/timeline_model.js` 的 `evMaxWaitDt` / `waitHitsIn` 按偏移索引和精确裁剪。旧写端退出、存量数据滚过 30 天且备份恢复窗口关闭后可删这三处偏移分支。
 
 - `waits.blocked_versions` 将旧版 `escalated_blocked` 列表视为配置版本未知。存量项目及可恢复备份均已写回新版回执后可删列表转换。
 

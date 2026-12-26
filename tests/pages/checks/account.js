@@ -2385,4 +2385,26 @@ function registerAccountActions(ctx) {
     has(run(EOff, 'hostState(D.hosts.find(x => x.id === "mac-bob"), D.generated).tip'), "Intermittent host · offline alerts muted");
     has(run(EOff, 'hostCard(D.hosts.find(x => x.id === "mac-bob"), {mode: "custom", where: "custom"})'), ">Intermittent<");
   });
+
+  t("auth", "#1749 PR-2 主机 AI 接入提示词包含 AMD CLI 安装验证且不污染其他场景", () => {
+    const A = accCtx(OV, ADMIN_ME);
+    for (const sc of ["auto", "personal", "server_temp", "server_fixed"]) {
+      const zh = run(A, `aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: ${JSON.stringify(sc)}})`);
+      for (const kw of ["AMD GPU", "amd-smi", "amd-smi static --json", "amd-smi metric --json", "amd-smi process --json", "HIP", "WSL2", "Windows", "纯 CPU"]) {
+        ok(zh.includes(kw), `中文 ${sc} 缺少 ${kw}`);
+      }
+      for (const bad of ["Bearer ", "BEGIN PRIVATE KEY", "password=", "token="]) ok(!zh.includes(bad), `中文 ${sc} 不得含敏感词 ${bad}`);
+      const en = run(A, `aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: ${JSON.stringify(sc)}, lang: "en"})`);
+      for (const kw of ["AMD GPU", "amd-smi", "amd-smi static --json", "amd-smi metric --json", "amd-smi process --json", "HIP", "WSL2", "Windows", "CPU-only"]) {
+        ok(en.includes(kw), `英文 ${sc} 缺少 ${kw}`);
+      }
+    }
+    for (const kind of ["setup", "project", "colab", "colab_member", "colab_drive_setup"]) {
+      const txt = run(A, `aiOnboardPrompt("https://board.example/", "public", {kind: ${JSON.stringify(kind)}, poolId: "colab:alice"})`);
+      ok(!txt.includes("amd-smi"), `${kind} 提示词不应被 amd-smi 污染`);
+    }
+    const extNew = drw(A, "#/ext/new");
+    const preMatch = extNew.match(/<pre class="account-ai-pre">([\s\S]*?)<\/pre>/);
+    ok(!!preMatch && preMatch[1].includes("amd-smi static --json"), "接入主机抽屉预览应与提示词一致");
+  });
 }

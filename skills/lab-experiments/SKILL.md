@@ -67,6 +67,7 @@ Check `labmon host list` and `labmon status` before submission:
 | `Agent link` | Client connects outbound to the dashboard (no inbound SSH port needed). View logs with `labmon queue log`, rotate tokens with `labmon host token --rotate`, and transfer files through the existing sync path. |
 | `Push link` | Fallback push-monitoring mode (Notebook `track()` / `attach` / `relay`), no worker. New Colab jobs use managed pool `colab:<owner>` (`labmon queue` + pool owner's `labmon colab host`). Handle legacy instances per [colab.md](colab.md). |
 | `Windows` | Run natively in PowerShell via `labmon queue` (do not switch to WSL2). In Python `subprocess`, call `shutil.which("labmon")` first. Avoid `&&` in PowerShell 5.1 ([lists.md](lists.md#queue-lines)). |
+| `AMD ROCm` | 接入时用 worker 账户验证 `amd-smi` 的静态信息、显存、进程和 HIP 卡号映射。按 `LABMON_ACCEL=rocm` 选环境，沿用 worker 绑定，勿覆盖可见设备。WSL2 或 Windows 查不到进程时先修采样或提报，不绕过准入。混合池提交前核对所有候选机的框架兼容性。 |
 | `Mac MPS` / `macOS` | Reserves 2 cores for the desktop by default; Apple Silicon is exclusive per job and exports `LABMON_ACCEL=mps`. Use `git worktree add --detach` or `cp -cR` for isolated copies. |
 | `TPU` / `CPU only` | `CPU only` runs `gpus=0` only; `TPU` selects its device per framework. Both obey `$LABMON_CPUS`. |
 

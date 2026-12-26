@@ -1680,7 +1680,7 @@ class FailureEventTest(MediumTest):
             self.assertTrue(project.wake.is_set())
             self.assertIn(key, load_json(self.sf, {})["reported"])
         self.disk_queue()
-        with mock.patch.object(PR.os, "listdir", side_effect=PermissionError), self.assertRaises(PermissionError):
+        with mock.patch.object(PR.os, "scandir", side_effect=PermissionError), self.assertRaises(PermissionError):
             PR.queue_gpu_queue(self.q)
 
     def test_reused_inode_without_birthtime_after_retry(self):

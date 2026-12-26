@@ -2229,7 +2229,7 @@ def event_view(who: Ident):
 
 
 # visible 给出的筛选只读记录的这几个字段（records 的分类计数按它们的投影分组、每个投影只筛一次，#639）；筛选要读新字段时一并加进来
-SEE_FIELDS = ("kind", "host", "hosts", "project", "projects", "okind", "target", "reporter", "who", "to", "pool_id", "colab_pool")
+SEE_FIELDS = DB.SEE_FIELDS
 
 
 def _event_pool_allowed(e: dict, colab_pools: set[str] | None, pools: dict | None = None) -> bool:
@@ -2859,7 +2859,7 @@ class HostView(CP.HostDisplayFields, total=False):
 _HOST_KEYS = frozenset(CP.HostDisplayFields.__annotations__)
 # worker 内部协调数据（如 shared_scope 的项目名单、跨机预约与依赖）不进视图。
 _STATUS_KEYS = frozenset({
-    "t", "pid", "host", "standalone", "ephemeral", "info", "gpu_procs", "gate", "disk_gate", "limits",
+    "t", "pid", "host", "standalone", "ephemeral", "info", "gpu_procs", "gpu_procs_ok", "gate", "disk_gate", "limits",
     "overrides", "local", "storage", "voided", "kafight", "ka_stop", "ka_stop_gpus", "keepalive", "watchdogs",
     "guest", "util10", "gpu_busy", "disk", "room", "queues", "shared_lists", "caps", "plan", "todo", "share",
     "running", "external", "waiting", "throttle",

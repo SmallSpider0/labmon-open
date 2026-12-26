@@ -707,6 +707,7 @@ class SimAdmitMultiHostParityTest(MediumTest):
         self.m = self.hosts.m
 
     def _fit_status(self, w, limits):
+        w.gp_ok = True  # 夹具直接填充可信卡表，未运行 sample。
         w.write_status([], [], limits, w.policy(), {}, NOW)
         st, why = self.m.fit_status(w.p, w.host, NOW)
         self.assertIsNone(why)

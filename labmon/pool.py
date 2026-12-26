@@ -493,9 +493,15 @@ def tell_removed(old_pool: dict, *, old_pools: dict[str, dict] | None = None) ->
             tell(proj_id, "pool", msg)
 
 
+def _sched_gpus(st: dict | None) -> list[dict]:
+    if not st:
+        return []
+    return admission_info(st.get("info") or {}, st.get("gpu_procs_ok")).get("gpus") or []
+
+
 def _host_gpu_card_flags(st: dict) -> dict:
     """提取一台在线主机每张物理卡的阻塞/留卡/独占/外部占用集合（_free_gpu_count、_card_sched_free_mb 与 _pool_next_free_ts 共用唯一实现，#1151）。"""
-    gs = admission_info(st.get("info") or {}).get("gpus") or []
+    gs = _sched_gpus(st)
     room = cast(dict, st.get("room")) if isinstance(st.get("room"), dict) else {}
     owner_raw = room.get("owner")
     owner_vals = owner_raw.keys() if isinstance(owner_raw, dict) else (owner_raw or ())
@@ -1268,20 +1274,23 @@ def _pool_gpu_classifier(index: _PoolQueueIndex, by_host: _Hosts, hviews: list[d
             hid = str(hv.get("id") or "")
             e = by_host.get(hid) or {}
             st = e.get("status") if isinstance(e.get("status"), dict) else None
-            member_caps.append((hid, int(hv.get("gpus") or 0), bool(hv.get("online")), bool(hv.get("drain")), st))
+            ng = int(hv.get("gpus") or 0)
+            if st and admission_info(st.get("info") or {}, st.get("gpu_procs_ok")).get("gpu_blocked"):
+                ng = 0
+            member_caps.append((hid, ng, bool(hv.get("online")), bool(hv.get("drain")), st))
     else:
         for hid in index.pool_hosts:
             e = by_host.get(hid) or {}
             st = e.get("status") if isinstance(e.get("status"), dict) else None
             online = bool(e and not e.get("error") and e.get("worker_up"))
             drain = bool(online and st is not None and _has_override(st, "drain", now_ts))
-            ng = len((((st or {}).get("info") or {}).get("gpus") or []))
+            ng = len(_sched_gpus(st))
             member_caps.append((hid, ng, online, drain, st))
     aid_caps: list[tuple[str, int, bool, dict]] = []
     for hid, st in index.consumers:
         if hid in index.pool_host_set:
             continue
-        ng = len(((st.get("info") or {}).get("gpus") or []))
+        ng = len(_sched_gpus(st))
         if ng > 0:
             aid_caps.append((hid, ng, _has_override(st, "drain", now_ts), st))
 
@@ -1795,7 +1804,7 @@ def _host_view(hid: str, hmap: dict[str, dict], by_host: dict[str, dict], t: flo
     drain = bool(online and _has_override(st, "drain", t))
     deadline = bool(online and _has_override(st, "deadline", t, skip_target=("borrow", "lease")))
     lease_end = (e or {}).get("lease_end")
-    gs = (st.get("info") or {}).get("gpus") or []
+    gs = _sched_gpus(st)
     n_gpu = len(gs)
     vram_used_mb = int(round(sum(_num_or_none(g.get("used")) or 0.0 for g in gs if isinstance(g, dict)))) if (online and gs) else 0
     vram_total_mb = int(round(sum(_num_or_none(g.get("total")) or 0.0 for g in gs if isinstance(g, dict)))) if (online and gs) else 0

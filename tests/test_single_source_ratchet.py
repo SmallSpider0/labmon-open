@@ -50,7 +50,7 @@ RULES = (
         (JS + "fleet.js", "hostMaintAct"), (JS + "home.js", "svcCard"))),
     Rule("DRIVE_SETUP", "Drive 接入状态", 233, COLAB, "colabDriveSetupMeta", ((COLAB, "colabPoolIsUsable"),)),
     Rule("DRIVE_SHARE", "Drive 共享摘要", 233, COLAB, "colabDriveShareMeta"),
-    Rule("GPU", "GPU 型号汇总", 219, COMMON, "gpuModelSummary", ((JS + "sched.js", "poolGpuModelText"),)),
+    Rule("GPU", "GPU 型号汇总", 219, COMMON, "gpuModelSummary"),
     Rule("LEASE", "主备租约门控", 20, LEASE, "primary", (
         (LEASE, "recent_primary"), (LEASE, "flag"), (LEASE, "text"), (USERS, "view")), "need"),
     Rule("OPS", "平台操作权限", 146, USERS, "can_ops", ((USERS, "listing"),)),

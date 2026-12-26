@@ -251,7 +251,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
         and not (ex["hold"] if "hold" in ex else _C.is_hold(ex.get("name") or ""))
         and not _C.idle_job(ex)
     ]
-    flag = lambda c: (("m" if c.get("backend") == "mps" else "") + ("o" if c["uuid"] in owner else "") + ("k" if c["uuid"] in owner and c.get("ka") else "")
+    flag = lambda c: (("m" if c.get("backend") == "mps" else "r" if c.get("backend") == "rocm" else "") + ("o" if c["uuid"] in owner else "") + ("k" if c["uuid"] in owner and c.get("ka") else "")
                       + ("u" if c["uuid"] in unacct else "") + ("x" if c["uuid"] in busy else "") + ("f" if c["uuid"] in ufull else "")
                       + ("v" if _S._vram_release_blocked(c.get("unacct_kind"), c.get("unacct_mb")) else "") + ("e" if c["uuid"] in ext_b else "")
                       + ("t" if c["uuid"] in ext_th else ""))
@@ -334,6 +334,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
     repairs = {k: dict(_CR.room_entry(h), cards=["*" if u == "*" else "c%d" % idx[u] for u in h["cards"] if u == "*" or u in idx])
                for k, h in _CR.active(S.get("holds"), now).items()}
     return {**({"repairs": repairs} if repairs else {}), "cards": [[c["i"], _S._card_cap(c), c["free"], flag(c)] for c in S["cards"]], "ng": _S.snap_ngpus(S),
+            **({"gpu_blocked": True} if S.get("gpu_blocked") else {}),
             **({"hw_vram": hw_vram} if hw_vram else {}),
             **({"steps": steps} if steps else {}),
             **({"model": model} if model else {}),
@@ -471,7 +472,7 @@ class _RoomHost:
                 "keep": float(km[str(i)]) if (_fin(km.get(str(i))) and float(km[str(i)]) > 0) else 0.0,
                 **({"vram_cap": tot_f} if has_vq else {}),
                 "other": 0.0, "ka": "k" in f,
-                "backend": "mps" if "m" in f else None, "unacct_busy": "x" in f,
+                "backend": "mps" if "m" in f else "rocm" if "r" in f else None, "unacct_busy": "x" in f,
                 "unacct_mb": _C.UNACCT_VRAM_MB if "v" in f else 0.0,
             })
         ext_ours = [
@@ -482,7 +483,7 @@ class _RoomHost:
         self.reserved = {}
         self.steps = v["steps"] if isinstance(v.get("steps"), dict) else {}
         self.repairs = dict(v.get("repairs") or {})  # 已发布的预约。at 每次探测只复制届时仍有效的部分
-        self.S: dict = {"cards": card_rows,
+        self.S: dict = {"cards": card_rows, "gpu_blocked": bool(v.get("gpu_blocked")),
                   "ngpus": v.get("ng"), "os": v.get("os"), "room": mem and mem[0], "margin": mem[1] if mem else 0.0, "limit": mem and mem[2],
                   "mem_anon": v.get("mem_anon"), "ram_shrink_off": v.get("ram_shrink_off"),
                   "cpu_cap": v.get("cap"), "cpu_room": v.get("cpu"), "jobs": [], "ext": ext_ours, "gp": [], "cpu": ocpu_v, "tags": dict(v.get("tags") or {}),
@@ -821,11 +822,19 @@ def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_mi
     return True
 
 
+def peer_room(st):
+    """旧版同行可能同时发布旧房间和查询失败标志，不能据旧房间准入。"""
+    view = st.get("shared_room")
+    if view and _P.admission_info(st.get("info") or {}, st.get("gpu_procs_ok")).get("gpu_blocked"):
+        return dict(view, gpu_blocked=True)
+    return view
+
+
 def room_run_snap(st, t_ref):
     """将 peer 状态 st 还原为仅含此刻在跑任务与外部实况的 place 快照（#798）：
     复用 _RoomHost(shared_room)，按 nrun（旧版 worker 缺 nrun 时按 t0 <= t_ref + 1）剔除私有队列未来 plan 行，
     并补入 st.gpu_procs（外部进程与停不了的保活）、st.room.other_cpu 与 st.external，使 intruders 判定与真放行 100% 等价。"""
-    view = st.get("shared_room")
+    view = peer_room(st)
     if not isinstance(view, dict):
         return None
     H = _RoomHost(view)
@@ -836,7 +845,7 @@ def room_run_snap(st, t_ref):
     jobs = [y for y in raw_jobs if y["t1"] is None or y["t1"] > t_ref]
     uid_to_c = {}
     uid_to_i = {}
-    for g in _P.admission_info(st.get("info") or {}).get("gpus") or ():
+    for g in _P.admission_info(st.get("info") or {}, st.get("gpu_procs_ok")).get("gpus") or ():
         if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None:
             uid_to_c[g["uuid"]] = "c%d" % g["i"]
             uid_to_i[g["uuid"]] = g["i"]

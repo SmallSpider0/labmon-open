@@ -1040,6 +1040,8 @@ document.addEventListener("click", e => {
   if (phFoc) return poolHistAct("focus", phFoc.dataset.pid, phFoc.dataset.phFocus);
   const phRetry = e.target.closest?.("[data-ph-retry]");
   if (phRetry) return poolHistAct("retry", phRetry.dataset.pid, "1");
+  const pgf = e.target.closest?.("[data-pool-gf]");
+  if (pgf) return poolSetGpuFilter(pgf.dataset.pid, pgf.dataset.poolGf || "");
   const chTab = e.target.closest?.("[data-ch-tab]");
   if (chTab) return colabHistAct("tab", chTab.dataset.cpid, chTab.dataset.chTab);
   const chRng = e.target.closest?.("[data-ch-range]");
@@ -1182,6 +1184,10 @@ document.addEventListener("click", e => {
     if (key.startsWith("dkown:")) {
       FFOCUS = trig;
       return diskSet({dir: key.slice(6), owner: val || null});
+    }
+    if (key.startsWith("poolgf:")) {
+      FFOCUS = trig;
+      return poolSetGpuFilter(key.slice(7), val);
     }
     FFOCUS = trig;
     return render("keep");

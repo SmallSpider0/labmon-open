@@ -97,7 +97,7 @@
   "ai_host_goal": "Please connect a compute host to the labmon dashboard{urlPart}:",
   "ai_host_step1": "1. Check environment: run `labmon --version` and `labmon skill status` (if missing or not signed in, install first{caPart} and pause so I can run `labmon login` myself). Read `SKILL.md` in the `lab-experiments` skill.",
   "ai_host_step2": "2. Confirm details interactively: {sceneQuestions} {qaHint}",
-  "ai_host_step3": "3. Finish setup and self-check: once confirmed, add the host, verify connectivity, start the worker per the skill and `labmon host`, and confirm it looks healthy in `labmon host list`.",
+  "ai_host_step3": "3. Finish setup and self-check. First confirm the OS and GPU on the target host. If an AMD GPU is present, check whether `amd-smi` works under the worker account; if missing, install the official CLI for the supported platform (verify actual CLI capabilities on WSL2 and native Windows without assuming unsupported installers), validate VRAM and process output from `amd-smi static --json`, `amd-smi metric --json`, and `amd-smi process --json`, and check model names, card indices, and HIP visible devices. If unsupported, denied, or failing, report why instead of registering it as a verified CPU-only host. Once verified, finish onboarding, test connectivity, start the worker, and confirm health in `labmon host list`.",
   "ai_host_step4": "4. Security boundary: never ask me for dashboard passwords, setup codes, tokens, or any SSH private key (I keep my own key and authorize access in a terminal).",
   "ai_setup_goal": "Please install labmon on this computer and connect my current research topic{urlPart}:",
   "ai_setup_extra_pools": "GPU Pools: {items}",

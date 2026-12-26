@@ -364,7 +364,7 @@ class GuestTest(UnitBase, SmallTest):
         self.assertIsNone(sq(j(), "1"))
         (root / "logs" / "x1.log").write_text("step 3\ntorch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2 GiB\n")
         self.assertIsNone(sq(j(), "1"))                                   # 对方没在这张卡上用过：是任务自己要的太多
-        self.assertEqual(sq(j(owner_gpu=True), "1"), "对方在同一张卡上，显存不够（CUDA out of memory）")
+        self.assertEqual(sq(j(owner_gpu=True), "1"), "对方在同一张卡上，显存不够（OOM）")
         self.oom(3)                                                                         # 计数没涨：退出码 137 也不算被挤
         self.assertIsNone(sq(j(), "137"))
 
@@ -388,8 +388,8 @@ class GuestTest(UnitBase, SmallTest):
         self.oom(3)
         self.assertIsNone(finish("1")["oom"])                                              # 别的失败
         self.assertEqual(finish("1", cuda)["oom"], "vram")
-        self.assertIn("失败 x1（退出码 1，见 logs/x1.log；CUDA 显存不够（OOM），同类下次估计抬高）", self.events("failed")[-1]["msg"])
-        self.assertIn("CUDA 显存不够（OOM），同类下次估计抬高", (root / "st" / "queue.log").read_text())
+        self.assertIn("失败 x1（退出码 1，见 logs/x1.log；显存不够（OOM），同类下次估计抬高）", self.events("failed")[-1]["msg"])
+        self.assertIn("显存不够（OOM），同类下次估计抬高", (root / "st" / "queue.log").read_text())
         self.assertIsNone(finish("1", cuda, stopping=True)["oom"])                          # 暂停停下的：不认
         self.assertIsNone(finish("0", cuda)["oom"])
         self.oom(5)
