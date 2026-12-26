@@ -1799,6 +1799,7 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         from unittest.mock import Mock
         daemon = Mock(colab_config=None, colab_auth=None)
         daemon.state.managed_sessions.return_value = {self.hid: dict(endpoint="demo", guard_version=1)}
+        daemon._session_cards.return_value = daemon.state.managed_sessions.return_value
         daemon._vm_status.return_value = dict(attempt_id=aid, lease_gen=gen, lease_id=self.lid, release_claimed=True)
         live = [dict(name=self.hid, endpoint="demo")]
         with patch.object(colab_host.CC, "session_guard"), patch.object(colab_host, "list_colab_sessions", return_value=(live, None, None)), \

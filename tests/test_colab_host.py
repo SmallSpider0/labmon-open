@@ -3685,6 +3685,110 @@ class UnnamedSessionsTest(MediumTest):
             if i:
                 self.assertFalse(view["warm_cards"][0].get("missing_count"))
 
+    def _managed_probe(self):
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        self.live = [("?", "personal-a")]
+        card = dict(managed=True, adopted=False, endpoint="personal-a", origin_op_id="new",
+                    instance_id="vm", launch_op_id="launch", remote_pid=42)
+        self.daemon.state.note_managed_session(self.name, card)
+        return card
+
+    def test_reclaimed_keepalive_recovers_endpoint_and_stops(self):
+        self._managed_probe()
+        state = self.daemon.state
+        with mock.patch.object(CH, "list_colab_sessions", wraps=CH.list_colab_sessions) as query, \
+                mock.patch.object(CR, "exec_remote", side_effect=CR.ProbeError("丢名", "reclaimed")), \
+                mock.patch.object(state, "drop_managed_session") as drop:
+            ack, = self.daemon.keepalive_due_sessions()
+            self.assertEqual((ack["status"], ack["error_kind"], ack["alive"]), ("probe_error", "probe_error", None))
+            query.assert_called_once()
+            drop.assert_not_called()
+        card = state.managed_sessions()[self.name]
+        self.assertTrue(card["managed"])
+        self.assertFalse(card["adopted"])
+        self.assertNotEqual(card.get("attach_by"), "endpoint")
+        self.setup_web_runner(dict(alive=True))
+        self.now += self.daemon.keepalive_s + 1
+        self.assertEqual(self.daemon.keepalive_due_sessions()[0]["status"], "alive")
+        self.live.append(("?", "other"))
+        stopped = self.daemon.handle_command(dict(op="stop", op_id="stop", payload=dict(session_name=self.name)))
+        self.assertTrue(stopped["confirmed"])
+        self.assertEqual(self.web_calls, ["exec", "stop"])
+        self.assertEqual(self.live, [("?", "other")])
+        self.assertNotIn(self.name, state.managed_sessions())
+
+    def test_reclaimed_keepalive_requires_complete_list(self):
+        self._managed_probe()
+        duplicate = [dict(name="?", endpoint="other")] * 2
+        for result in (([], "瞬断", "transient"), (duplicate, None, ""), ([], None, "")):
+            with self.subTest(result=result), mock.patch.object(CH, "list_colab_sessions", return_value=result) as query, \
+                    mock.patch.object(CR, "exec_remote", side_effect=CR.ProbeError("丢名", "reclaimed")):
+                self.now += self.daemon.keepalive_s + 1
+                ack, = self.daemon.keepalive_due_sessions()
+                query.assert_called_once()
+                missing = result == ([], None, "")
+                self.assertEqual(ack["status"], "reclaimed" if missing else "probe_error")
+                self.assertEqual(self.name in self.daemon.state.managed_sessions(), not missing)
+
+    def test_keepalive_no_extra_query(self):
+        self._managed_probe()
+        with mock.patch.object(CH, "list_colab_sessions") as query, mock.patch.object(CR, "exec_remote", side_effect=[
+                CR.ProbeError("HTTP 503", "transient"), CR.ProbeError("瞬断", "probe_error"), dict(alive=True)]):
+            for status in ("probe_error", "probe_error", "alive"):
+                self.now += self.daemon.keepalive_s + 1
+                self.assertEqual(self.daemon.keepalive_due_sessions()[0]["status"], status)
+            query.assert_not_called()
+
+    def test_reclaimed_inflight_and_restart_recover_endpoint(self):
+        rec = dict(self._managed_probe(), op="launch_worker", session_name=self.name)
+        self.daemon.state.mark_inflight("launch", rec)
+        with mock.patch.object(CR, "exec_remote", side_effect=CR.ProbeError("丢名", "reclaimed")), \
+                mock.patch.object(CH, "list_colab_sessions", wraps=CH.list_colab_sessions) as query:
+            ack, done, keep = self.daemon._probe_inflight_launch_worker("launch", rec)
+            self.assertEqual((ack["error_kind"], done, keep), ("probe_error", False, True))
+            query.assert_called_once()
+        self.daemon._recovered_endpoints.clear()
+        self.setup_web_runner(dict(alive=True))
+        with mock.patch.object(CH, "list_colab_sessions", wraps=CH.list_colab_sessions) as query:
+            reply, = self.daemon.reconcile_on_startup()["reconciled_ops"]
+            self.assertTrue(reply["ok"])
+            query.assert_called_once()
+        self.assertEqual(self.web_calls, ["exec"])
+
+    def test_managed_endpoint_key_requires_unique_identity(self):
+        from labmon.colab_pool.model import session_key
+        card = self._managed_probe()
+        item = dict(name="?", endpoint=card["endpoint"])
+        cards = {self.name: card}
+        self.assertEqual(session_key(item, cards), self.name)
+        self.assertEqual(CLP._sessions_snapshot_trustworthy(True, [item], grab=dict(warm_cards=cards), inflight=True), (True, None))
+        self.assertEqual(session_key(dict(item, name="different"), cards), "different")
+        self.assertEqual(session_key(dict(item, endpoint="other"), cards), "?")
+        cards[self.name + "-other"] = dict(card)
+        self.assertEqual(session_key(item, cards), "?")
+        self.assertFalse(CLP._sessions_snapshot_trustworthy(True, [item], grab=dict(warm_cards=cards))[0])
+
+    def test_launch_reclaimed_conflicts_with_live_snapshot(self):
+        cmd = self._cold_launch()
+        self.live = [("?", "managed")]
+        self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
+        oid = cmd["op_id"]
+        body = dict(op="launch_worker", op_id=oid, ok=False, session_name=self.name,
+                    instance_id=cmd["payload"]["instance_id"], error_kind="reclaimed")
+        ack = CLP.handle_provider_ack(self.pid, body, provider_id="p1", t=self.now)
+        self.assertEqual(ack["detail"]["action"], "probe_retry")
+        self.assertEqual(ack["detail"]["status"], "probe_error")
+        self.assertIn(oid, json.loads(AG._provider_outbox_file(self.pid).read_text())["items"])
+        AG._PROV_HUBS.clear()
+        probe = self._poll_launch()
+        self.assertEqual(probe["op_id"], oid)
+        self.assertTrue(probe["payload"]["probe_only"])
+        self.assertEqual(probe["payload"]["launch_retry"], 0)
+        self.assertNotIn("agent_token", probe["payload"])
+        card = CLP.get_pool(self.pid)["provider_state"]["grab"]["warm_cards"][self.name]
+        self.assertEqual((card["state"], card["last_probe_error"]), ("launching", "probe_error"))
+        self.assertIsNotNone(AG.token_info(card["host_id"]))
+
     def test_local_renamed_or_replaced_card(self):
         self.live.append(("?", "managed"))
         self.daemon.state.note_managed_session(self.name, dict(endpoint="managed", origin_op_id="new"))
@@ -3989,13 +4093,33 @@ class ColabReleaseOfflineSyncTest(MediumTest):
             EP.sync_agent_state(hid, status={"running": []}, instance_id=iid, t=t_chk + 1)
         self.assertEqual(cm.exception.code, 409)
 
+    def test_keepalive_reclaimed_does_not_retire_live_endpoint(self):
+        from labmon.colab_pool import grab
+        name = "labmon-pool-alice-demo"
+        pid, _, hid, iid, aid = self._spawn_online_card(name)
+        card = CLP.get_pool(pid)["provider_state"]["grab"]["warm_cards"][name]
+        body = dict(status="reclaimed", session_name=name, instance_id=iid, attempt_id=aid,
+                    launch_op_id=card.get("vm_launch_op_id") or card["launch_op_id"])
+        with DB.colab_read_conn() as conn:
+            before = tuple(conn.execute("SELECT * FROM colab_attempts WHERE attempt_id=?", (aid,)).fetchone())
+        ack = grab._handle_keepalive_ack(pid, "lost", body, T0 + 9)
+        with DB.colab_read_conn() as conn:
+            self.assertEqual(tuple(conn.execute("SELECT * FROM colab_attempts WHERE attempt_id=?", (aid,)).fetchone()), before)
+        self.assertEqual((ack["status"], ack["alive"]), ("probe_error", None))
+        kept = CLP.get_pool(pid)["provider_state"]["grab"]["warm_cards"][name]
+        self.assertEqual((kept["state"], kept["attempt_id"], kept["last_probe_error"]), (card["state"], aid, "probe_error"))
+        self.assertFalse(json.loads(EP._file(hid).read_text()).get("released"))
+        self.assertIsNotNone(AG.token_info(hid))
+
     def test_reclaimed_and_missing_session_retire_online_agent_immediately(self) -> None:
         pid, _alice, hid, iid, _aid = self._spawn_online_card("labmon-pool-alice-rel2")
         with DB.colab_write_tx("读取卡身份") as conn:
             ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()[0])
             card = ps["grab"]["warm_cards"]["labmon-pool-alice-rel2"]
             lop, cur_aid = card.get("vm_launch_op_id") or card.get("launch_op_id"), card.get("attempt_id")
-        # 保活确认 reclaimed 立刻退役仍在线的临时 Agent
+        # 单次空快照尚不足以退役，保活再确认 reclaimed 后立即退役。
+        AG.provider_record_heartbeat(pid, dict(_sample(T0 + 8), reconciled=True, sessions=[]), provider_id="p1", t=T0 + 8)
+        self.assertTrue(EP.online_for_project("proj-a", T0 + 8))
         CLP.handle_provider_ack(
             pid, {"op_id": "ka-rec-1", "op": "keepalive", "status": "reclaimed",
                   "session_name": "labmon-pool-alice-rel2", "instance_id": iid,

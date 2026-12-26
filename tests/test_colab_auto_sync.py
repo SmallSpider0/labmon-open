@@ -2354,6 +2354,20 @@ class ManagedSession(MediumTest):
         with ag._lease_cv:
             ag._lease_cv.notify_all()
 
+    def test_auto_sync_recovers_managed_endpoint(self):
+        from labmon import colab_cli as cli
+        name = "labmon-pool-alpha-demo"
+        job = dict(self.job, session_name=name, adopted=False, endpoint="synthetic", deadline=time.monotonic() + 120)
+        self.host.state.note_managed_session(name, dict(endpoint="synthetic", origin_op_id="new", adopted=False))
+        self.host.reconciled = True
+        self.engine.current[name] = job
+        live = [dict(name="?", endpoint="synthetic")]
+        self.assertFalse(self.host._verify_reclaimed_via_sessions(name, "synthetic", sessions=live))
+        with patch.object(cli, "endpoint_runner") as route, patch.object(CD, "run_remote_drive_action", return_value={}) as run:
+            self.engine._transfer(job, "prepare")
+        route.assert_called_once_with(self.host.runner, "synthetic")
+        self.assertIs(run.call_args.kwargs["runner"], route.return_value)
+
     def test_auto_sync_transfer_passthrough_colab_auth(self):
         from labmon.colab_auto_sync import AutoSync
         host = SimpleNamespace(
