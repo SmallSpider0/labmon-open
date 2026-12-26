@@ -1517,7 +1517,7 @@ def proj_events(proj: Project, days: int | float = 30, *, who: U.Ident | None = 
             for h in vis_hosts
         }
     else:
-        occ = O.occupancy(vis_hosts, ov.get("projects", []), since, skip=proj.id, cpu=True)
+        occ = O.occupancy(vis_hosts, ov.get("projects", []), since, skip=proj.id, cpu=True, now=now)
     ev_by_host, glob_evs = project_timeline_events(proj.id, ev_hosts, since, carry_since=carry_since)
     ev: dict[str, Any] = {"events": ev_by_host, "occ": occ, "colors": ov.get("colors") or {}}
     if glob_evs:

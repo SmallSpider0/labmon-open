@@ -2998,7 +2998,6 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
     返回 {主机: [{p 项目, n 任务, lane 车道名, t0, t1, g [卡序号，纯 CPU 为空列表], st done/failed/stop/run/plan, after}]}；
     总览另含 pool_plan 预计块，未定位的按池伪主机分组。车道名取项目看板登记的标签，单元申请没有。"""
     # 单项目只取历史和在跑，附清单定位字段，不扩大常驻快照。
-    now = time.time() if now is None else now
     hosts = PV.hosts(hosts)
     pools = set()
     include_cpu = (skip is None) if cpu is None else cpu
@@ -3030,8 +3029,10 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
         live_running = st.get("running") or []
         skew = PV.clock_skew(h)
         seen_run: set[tuple] = set()
-        worker_now = now + skew
         stamp = st.get("t")
+        # 未指定采集时刻时按各主机的状态时间回放，避免把历史快照误判为停滞。
+        host_now = now if now is not None else (stamp - skew if stamp else time.time())
+        worker_now = host_now + skew
         stale = {"stale_at": stamp - skew} if stamp and (h.get("worker_slow") or worker_now - stamp >= STALE_S) else {}
         for j in live_running:
             key = (j.get("project"), j.get("root"), j.get("queue"), j.get("name"))
@@ -3075,7 +3076,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                 offset = plan_skew(j, skew)
                 marks = _occ_est(j)
                 if j.get("run"):
-                    end, marks = _occ_run_end(j, j, j["t0"], now + offset)
+                    end, marks = _occ_run_end(j, j, j["t0"], host_now + offset)
                     marks.update(stale)
                 elif not isinstance(end, (int, float)):
                     continue
