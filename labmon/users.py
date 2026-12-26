@@ -341,7 +341,7 @@ def notify_langs(names: Iterable[str]) -> dict[str, str]:
 
 
 def account_uid(name: str) -> str:
-    """仅在管理员确认目录时为旧账号补代次。调用方持有 HOSTS_LOCK，直到绑定写回。"""
+    """确认成员目录或联合登记身份时为旧账号补代次。调用方持有 HOSTS_LOCK，直到绑定写回。"""
     users = _read()["users"]
     key = _key(users, name)
     if not key:
@@ -349,7 +349,8 @@ def account_uid(name: str) -> str:
     if uid := users[key].get("uid"):
         return uid
     with _edit() as data:
-        return data["users"][key].setdefault("uid", secrets.token_hex(16))
+        data["users"][key]["uid"] = uid = secrets.token_hex(16)
+        return uid
 
 
 # 常见 Gmail 域名拼写错误集合（仅拦截新写入/修改保存，不阻断合法 gmail.com 或学校/企业 Workspace 域名）

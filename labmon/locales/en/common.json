@@ -1239,6 +1239,8 @@
   "feat_gang_local_desc": "Reserve resources for multiple same-host jobs and launch together",
   "feat_gang_cross_host_label": "Cross-host gang start (gang=)",
   "feat_gang_cross_host_desc": "Launch together and stop together across Shared Drive hosts",
+  "feat_joint_claim_label": "Joint queue grants",
+  "feat_joint_claim_desc": "Shared pool hosts can receive per-list grants once the worker declares joint protocol support",
   "feat_pool_claim_label": "Shared queue claiming",
   "feat_pool_claim_desc": "Claim tasks line by line from a GPU Pool or same-disk domain queue",
   "feat_quiet_offline_label": "Quiet offline mode",

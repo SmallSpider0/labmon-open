@@ -164,7 +164,7 @@
 `worker.pure.joint_dir(home)` 返回 `<home>/hosts/domain/shared/joint-v1/`。`joint_meta` 校验版本 1、登记代次 `id` 与池上界 `pools`。文件名为 `<id>.json`。旧域扫描不递归。共享盘登记程序必须先升级，旧控制端调用同一程序时也会在 `reg_lock` 内检查重复、路径别名与状态目录冲突。
 
 - `joint.projections` 按盘和主机裁剪已确认的授权。`pool.claim_sources` 与 `overview._to_worker` 只给报告 `JOINT_CAP`（`joint1`）的合格主机写 `sched.json.joint[]`。每项含 `joint`、`generation`、`holder`、`project`、`path`、`pool`。旧 `claim` 不含联合授权。
-- `worker.queue.joint_update` 在租约锁和强制登记锁内原子替换同目录的 `authority`。代次 `generation` 随撤权或资格变动递增，发布须匹配上一回执的 `revision`。每份 `grants[id]` 含登记原文、主机到执行池的映射和目录围栏。授权最晚在 `until` 随主租约失效。
+- `worker.queue.joint_update` 在租约锁和强制登记锁内原子替换同目录的 `authority`。代次 `generation` 随撤权或资格变动递增，写入须匹配盘上 `revision`。发布变更保留上一版本，撤权清除它。回执丢失时，只有同一主节点持紧邻的上一版本和代次才能取回当前版本，再按最新资格重新发布。每份 `grants[id]` 含登记原文、主机到执行池的映射和目录围栏。授权最晚在 `until` 随主租约失效。
 - 当前 worker 不认领联合行。接入时须在强制登记锁内重读登记与授权，核实当前有效租约，调用 `worker.pure.joint_authorized` 和 `worker.queue.joint_check`，持锁到认领提交。状态查询 `consumes(..., joint=...)` 只认 `joint_scope[id]`，缺项不回退至普通域。
 
 <a id="c111"></a>

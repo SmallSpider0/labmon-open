@@ -5,10 +5,10 @@ import sys
 from pathlib import Path
 from unittest import mock
 
-from labmon import config as CF, joint as JT, lease as LS, overview as OV, pool as PO
-from labmon import projects as PJ, queuectl as QC, state as ST, util, workerctl as W
+from labmon import config as CF, disk as DK, joint as JT, lease as LS, overview as OV, pool as PO
+from labmon import projects as PJ, queuectl as QC, state as ST, users as U, util, workerctl as W
 from labmon.worker import common as WC, ops as WO, pure as WP, queue as WQ
-from tests.fixtures import add_account, isolated
+from tests.fixtures import add_account, isolated, make_token
 from tests.sizes import LargeTest, SmallTest
 
 
@@ -97,6 +97,170 @@ class JointCommitTest(JointBase, LargeTest):
     def sched(self, snap=None):
         _, put = OV._to_worker([], util.now(), {}, snap or ST.snapshot())
         return {h["id"]: put(h)["sched.json"] for h in CF.active_hosts()}
+
+    def test_lost_publish_receipt(self):
+        rid = self.register()["joint"]["id"]
+        prior = self.auth()
+        self.snap["hosts"][0]["status"]["caps"] = [WC.DOMAIN_CAP]
+        ssh = W.ssh
+
+        def lose_reply(*args, **kwargs):
+            rc, _ = ssh(*args, **kwargs)
+            self.assertEqual(rc, 0)
+            raise subprocess.TimeoutExpired("publish", LS.TIMEOUT)
+
+        with mock.patch.object(W, "ssh", side_effect=lose_reply):
+            JT.refresh(self.snap)
+        committed = self.auth()
+        self.assertNotIn("nodeA", committed["grants"][rid]["hosts"])
+        self.assertEqual(JT._index()[str(self.home)]["revision"], prior["revision"])
+        lease = ST.load_json_strict(self.home / LS.FILE, {})
+        ST.save_json(self.home / LS.FILE, dict(lease, ttl=LS.TTL + 30))
+        JT.refresh(self.snap)
+        renewed = self.auth()
+        self.assertEqual(renewed, dict(committed, until=committed["until"] + 30))
+        self.assertEqual(JT._index()[str(self.home)]["revision"], renewed["revision"])
+        self.assertNotIn("joint", self.sched()["nodeA"])
+
+    def test_lost_publish_then_caps_change_and_deny(self):
+        self.register()
+        prior = self.auth()
+        self.snap["hosts"][0]["status"]["caps"] = []
+        with self.lose_publish():
+            JT.refresh(self.snap)
+        self.assertNotEqual(self.auth()["grants"], prior["grants"])
+        self.assertFalse(JT.projections())
+        JT.refresh(ST.snapshot())
+        self.assertEqual(self.auth()["grants"], prior["grants"])
+        self.assertEqual(self.auth()["generation"], prior["generation"] + 2)
+        JT._exchange(str(self.home), dict(op="deny"))
+        denied = self.auth()
+        JT.refresh(self.snap)
+        self.assertEqual(self.auth(), denied)
+        self.assertFalse(denied["grants"])
+
+    def test_env_source_respects_selected_root(self):
+        self.register()
+        snap = ST.snapshot()
+        other = self.root / "ordinary"
+        other.mkdir()
+        (other / "general.txt").write_text("")
+        (other / "general.env").write_text("DEMO_ENV=ordinary\n")
+        QC.record_reg(snap, host="pool:A", root=str(other), jobs="general.txt", project="demo",
+                      home=str(self.home), is_pool=True, pool_id="A")
+        for _ in range(2):
+            src = QC._resolve_env_source(None, "demo", "general.txt", root=str(other), snap=snap)
+            self.assertEqual(src["root"], str(other))
+            with self.assertRaisesRegex(QC.QueueError, "暂未开放"):
+                QC._resolve_env_source(None, "demo", "general.txt", root=str(self.root), snap=snap)
+            snap["regs"].reverse()
+
+        def local(_h, _cmd, stdin=""):
+            req = json.loads(stdin)
+            return 0, json.dumps(WO.run_op(req["op"], req["spec"]))
+
+        QC.new_queue(None, "demo", "pool:A", "copy.txt", root=str(other), env_from="general.txt",
+                     snap=snap, worker_fn=mock.Mock(return_value={"rc": 0}), ssh_fn=local)
+        self.assertIn("DEMO_ENV=ordinary", (other / "copy.env").read_text())
+
+    def test_owner_uid_backfill_and_recreation(self):
+        with U._edit() as data:
+            del data["users"]["u1"]["uid"]
+        reg = self.register()
+        row = dict(reg, home=str(self.home))
+        rid = reg["joint"]["id"]
+        fences = JT.read_fences(row)
+        uid = U._read()["users"]["u1"]["uid"]
+        self.assertTrue(uid)
+        with CF.hosts_file().open("a") as f:
+            f.write(f'[storage.shared01]\nroot="{self.tmp}/shared"\n')
+        admin = U.check({"Authorization": "Bearer " + make_token("u0")}, "read")
+        DK.set_member_dirs("u1", "shared01", "Demo", who=admin)
+        self.assertEqual(U.account_uid("u1"), uid)
+        DK.set_member_dirs("u1", "shared01", None, who=admin)
+        JT.refresh(ST.snapshot())
+        self.assertIn(rid, self.auth()["grants"])
+        self.assertEqual(JT.read_fences(row), fences)
+        self.assertEqual(JT._index()[str(self.home)]["lists"][rid]["owner"], ["u1", uid])
+        created = U._read()["users"]["u1"]["t"]
+        U.remove("u1", "u0")
+        add_account("u1", "user", t=created)
+        self.assertNotEqual(U._read()["users"]["u1"]["uid"], uid)
+        # 恢复同名归属和池资格，模拟外置配置，不能靠缺少资格挡住旧登记。
+        self.configure()
+        ST.save_json(PJ.root() / "demo/meta.json", {"owner": "u1"})
+        JT.refresh(ST.snapshot())
+        self.assertNotIn(rid, self.auth()["grants"])
+        with self.assertRaises(QC.QueueError):
+            JT.read_fences(row)
+
+    def lose_publish(self):
+        exchange = JT._exchange
+
+        def lose_publish(home, req):
+            reply = exchange(home, req)
+            if req["op"] == "publish":
+                raise subprocess.TimeoutExpired("publish", LS.TIMEOUT)
+            return reply
+
+        return mock.patch.object(JT, "_exchange", side_effect=lose_publish)
+
+    def test_first_publish_and_holder_boundary(self):
+        with self.lose_publish():
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.register()
+        committed = self.auth()
+        ST.save_json(self.directory / "authority", dict(committed, holder="other"))
+        JT.refresh(self.snap)
+        self.assertEqual(self.auth(), dict(committed, holder="other"))
+        self.assertFalse(JT.projections())
+        ST.save_json(self.directory / "authority", committed)
+        JT.refresh(self.snap)
+        self.assertEqual(JT._index()[str(self.home)]["revision"], committed["revision"])
+        self.assertTrue(JT.projections())
+
+    def test_transfer_lost_receipt_checks_new_uid(self):
+        self.prefix = ""
+        self.configure()
+        add_account("u2", "user")
+        with U._edit() as data:
+            del data["users"]["u2"]["uid"]
+        CF.save_pool("B", hosts=["nodeB"], members=["u1", "u2"])
+        reg = self.register()
+        row = dict(reg, home=str(self.home))
+        with self.lose_publish(), self.assertRaisesRegex(CF.ConfigError, "尚未同步"):
+            PJ.set_owner("demo", "u2", "u0")
+        with self.assertRaises(QC.QueueError):
+            JT.read_fences(row)
+        JT.refresh(ST.snapshot())
+        self.assertEqual(JT.read_fences(row), [])
+        self.assertEqual(self.auth()["grants"][reg["joint"]["id"]]["hosts"], {"nodeB": "B"})
+
+    def test_empty_grants_cannot_bridge_deny(self):
+        self.register()
+        old = self.auth()
+        JT._exchange(str(self.home), dict(op="deny"))
+        denied = self.auth()
+        with self.assertRaises(CF.ConfigError):
+            JT._exchange(str(self.home), dict(op="publish", revision=old["revision"],
+                                              generation=old["generation"], grants={}))
+        self.assertEqual(self.auth(), denied)
+
+    def test_legacy_owner_without_proof(self):
+        reg = self.register()
+        rid = reg["joint"]["id"]
+        index = JT._index()
+        index[str(self.home)]["lists"][rid]["owner"] = ["u1", None]
+        JT._save(index)
+        with U._edit() as data:
+            data["users"]["u1"]["uid"] = None
+        for _ in range(2):
+            JT.refresh(self.snap)
+            self.assertNotIn(rid, self.auth()["grants"])
+            with self.assertRaises(QC.QueueError):
+                JT.read_fences(dict(reg, home=str(self.home)))
+            with CF.HOSTS_LOCK:
+                self.assertTrue(U.account_uid("u1"))
 
     def test_lists(self):
         reg = self.register(["A", "B"])

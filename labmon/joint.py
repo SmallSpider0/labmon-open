@@ -66,10 +66,14 @@ def worker_caps(snap: dict) -> dict:
     return {str(e.get("id")): (e.get("status") or {}).get("caps") or () for e in snap.get("hosts") or []}
 
 
-def _owner_key(project: str) -> list[str | None]:
+def _owner_key(project: str, *, bind: bool = False) -> list[str | None] | None:
     users = U._read()["users"]
     name = U.owner_of(project, users)
-    return [name, users[name].get("uid") if name else None]
+    if not name:
+        return [None, None]
+    uid = U.account_uid(name) if bind else users[name].get("uid")
+    # 旧登记没有账号代次时，不能凭同名或秒级创建时间认领。
+    return [name, uid] if uid else None
 
 
 def last_consumer(pid: str) -> Iterator[dict]:
@@ -79,7 +83,7 @@ def last_consumer(pid: str) -> Iterator[dict]:
                 yield g["reg"]
 
 
-def _grants(home: str, disk: dict, snap: dict, transfer: str | None) -> dict:
+def _grants(home: str, disk: dict, snap: dict) -> dict:
     from . import queuectl as QC
     pm, hs, caps = CF.pools(), CF.active_hosts(), worker_caps(snap)
     scopes: dict = {}
@@ -93,7 +97,7 @@ def _grants(home: str, disk: dict, snap: dict, transfer: str | None) -> dict:
     for rid, item in disk["lists"].items():
         reg = item["reg"]
         owner = _owner_key(reg["project"])
-        if item["owner"] != owner and not (reg["project"] == transfer and owner[0]):
+        if owner is None or item.get("next_owner", item["owner"]) != owner:
             continue
         try:
             elig = PO.joint_eligibility(reg["project"], reg["joint"]["pools"], home=home, retired=item["retired"],
@@ -107,16 +111,34 @@ def _grants(home: str, disk: dict, snap: dict, transfer: str | None) -> dict:
 
 def _publish(index: dict, home: str, snap: dict, *, transfer: str | None = None) -> None:
     disk = index[home]
-    grants = _grants(home, disk, snap, transfer)
-    if (grants == disk.get("grants") and disk.get("holder") == LS.ident()
+    if transfer:
+        # 换主发布也可能丢回执。先记待核实的账号代次，读权限仍以确认的身份为准。
+        owner = _owner_key(transfer, bind=True)
+        for item in disk["lists"].values():
+            if item["reg"]["project"] == transfer:
+                item.pop("next_owner", None)
+                if owner and owner[0]:
+                    item["next_owner"] = owner
+    grants = _grants(home, disk, snap)
+    if (not transfer and grants == disk.get("grants") and disk.get("holder") == LS.ident()
             and disk.get("until", 0) > util.now() + LS.TTL / 2):
         return
-    reply = _exchange(home, {"op": "publish", "revision": disk.get("revision"), "grants": grants})
+    # 变更一旦发出，旧回执就可能失效。即使下一轮资格恢复原样，也要核实盘上版本。
+    if transfer or (disk.get("until") and grants != disk.get("grants")):
+        disk["until"] = 0
+        _save(index)
+    reply = _exchange(home, dict(op="publish", revision=disk.get("revision"), generation=disk.get("generation", 0),
+                                 grants=grants))
+    if reply.get("conflict"):
+        # 只对齐版本。资格可能再次变化，重新通过盘上校验前不投影。
+        disk.update(revision=reply["revision"], generation=reply["generation"], grants={}, until=0)
+        _save(index)
+        reply = _exchange(home, dict(op="publish", revision=disk["revision"], grants=grants))
     # 只有显式换主且新主人通过盘上围栏校验，才更换登记的读取身份。
-    if transfer:
-        for rid, grant in grants.items():
-            if grant["reg"]["project"] == transfer:
-                disk["lists"][rid].update(owner=_owner_key(transfer), fences=grant["fences"])
+    for rid, item in disk["lists"].items():
+        owner = item.pop("next_owner", None)
+        if owner and rid in grants:
+            item.update(owner=owner, fences=grants[rid]["fences"])
     disk.update(reply, grants=grants)
     _save(index)
 
@@ -139,8 +161,9 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
             raise CF.ConfigError("该盘撤权尚未同步")
         meta = WP.joint_meta({"version": 1, "id": rid, "pools": elig["pools"]})
         reg = dict(root=root, jobs=jobs, project=project, added_t=int(util.now()), joint=meta)
+        owner = _owner_key(project, bind=True)
         _exchange(home, dict(op="register", reg=reg, fences=fences, env_from=env_from))
-        disk["lists"][rid] = {"reg": reg, "retired": [], "fences": fences, "owner": _owner_key(project)}
+        disk["lists"][rid] = {"reg": reg, "retired": [], "fences": fences, "owner": owner}
         _save(index)
         QC.record_reg(snap, host=WP.DOMAIN, root=root, jobs=jobs, project=project, home=home,
                       is_pool=True, pool_id=WP.DOMAIN, joint=meta, now=reg["added_t"])
@@ -153,7 +176,8 @@ def read_fences(row: dict) -> list[str]:
     from . import queuectl as QC
     disk = _index().get(row["home"].rstrip("/"), {})
     item = disk.get("lists", {}).get(row["joint"]["id"])
-    if (not item or item["reg"]["project"] != row["project"] or item["owner"] != _owner_key(row["project"])
+    owner = _owner_key(row["project"])
+    if (not item or item["reg"]["project"] != row["project"] or owner is None or item["owner"] != owner
             or not WP.same_list(item["reg"], row["root"], row["jobs"])):
         raise QC.QueueError(409, "无法核实联合登记")
     return item["fences"]

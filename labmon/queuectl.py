@@ -2446,7 +2446,6 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
             if WP.norm_path(str(qj)) != norm_j:
                 continue
             if qp == project:
-                _ordinary_registration(q)
                 if who is not None:
                     if who.role != "admin":
                         if not U.may_host(who, xh):
@@ -2457,6 +2456,7 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
                         if not U.may_host(who, xh) or not U.can_host_project(who, _host_cfg_for(xh), project):
                             continue
                 matches.append((x_stale, {
+                    **({"joint": q["joint"]} if "joint" in q else {}),
                     "host": xh, "root": WP.norm_path(str(qr)), "jobs": WP.norm_path(str(qj)),
                     "project": project, "pool": _reg_pool_id(xh, q), "home": xhome,
                     "standalone": bool(x.get("standalone")),
@@ -2495,6 +2495,7 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
         dirs = "、".join(sorted({m["root"] for _, m in uniq.values()}))
         raise QueueError(400, f"匹配到多条源清单 {raw}（目录：{dirs}），请用 --root 或 <主机>:<清单> 明确指定")
     chosen = next(iter(uniq.values()))[1]
+    _ordinary_registration(chosen)
     _check_registered(who, chosen, snap)
     return chosen
 

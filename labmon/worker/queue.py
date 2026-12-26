@@ -217,6 +217,11 @@ def joint_update(req, holder, until, clock):
         grants = {}
         if op == "publish":
             if req["revision"] != prev.get("revision"):
+                # 仅向同一主节点回报紧邻的发布版本。旧请求不能写盘，撤权清除上一版本。
+                if (prev.get("holder") == holder and "parent" in prev and prev["parent"] == req["revision"]
+                        and req.get("generation") == prev["generation"] - 1):
+                    return dict(conflict=True, revision=prev["revision"], generation=prev["generation"],
+                                holder=holder, until=prev["until"])
                 raise ValueError("授权已变，请重新同步")
             for rid, grant in req["grants"].items():
                 reg = grant["reg"]
@@ -234,10 +239,12 @@ def joint_update(req, holder, until, clock):
         generation = max(prev["generation"], req.get("floor", 0)) + int(changed)
         auth = dict(generation=generation, revision=os.urandom(16).hex() if changed else prev["revision"],
                     grants=grants, holder=holder, until=until)
+        if op == "publish" and (changed or "parent" in prev):
+            auth["parent"] = req["revision"] if changed else prev["parent"]
         if clock() >= until:
             raise ValueError("主租约过期")
         _C.write(path, json.dumps(auth))
-        return {k: v for k, v in auth.items() if k != "grants"}
+        return {k: v for k, v in auth.items() if k not in ("grants", "parent")}
 
 
 def env_path(root, jobs):
