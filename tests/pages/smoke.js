@@ -18,24 +18,46 @@ function t(w, fn) {
     R.push(l ? {w, ok: false, d: "文字里有 " + JSON.stringify(l)} : {w, ok: true});
   } catch (e) { R.push({w, ok: false, d: String(e && e.stack || e).split("\n").slice(0, 3).join(" | ").slice(0, 400)}); }
 }
-function script(f) {               // 兼容离线单文件内联（1 个 <script>）与 HTTP 外链静态资源（<head> defer + application/json DATA，#460、#519）
+function script(f) {               // 兼容离线单文件内联（1 个 <script>）与 HTTP 外链/懒加载静态资源（<head> defer + __LABMON_LAZY_MODULES__ + application/json DATA，#460、#519、#1796）
   const html = rd(f), dir = path.dirname(path.resolve(W, f)), root = path.resolve(W);
-  const syncParts = [], deferParts = [];
+  const syncParts = [], deferParts = [], deferSrcs = [], seen = new Set();
+  const readAsset = rel => {
+    const p = path.resolve(dir, rel);
+    if (p !== root && !p.startsWith(root + path.sep)) throw new Error(`${f} 的外链脚本越界：${rel}`);
+    if (!fs.existsSync(p)) throw new Error(`${f} 缺少外链脚本：${rel}`);
+    seen.add(p);
+    return fs.readFileSync(p, "utf8");
+  };
   for (const m of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)) {
     const attrs = m[1] || "";
     if (/\btype="application\/json"/.test(attrs)) continue;
     const sm = /\bsrc="([^"]+)"/.exec(attrs);
     if (sm) {
-      const p = path.resolve(dir, sm[1]);
-      if (p !== root && !p.startsWith(root + path.sep)) throw new Error(`${f} 的外链脚本越界：${sm[1]}`);
-      if (!fs.existsSync(p)) throw new Error(`${f} 缺少外链脚本：${sm[1]}`);
-      const code = fs.readFileSync(p, "utf8");
-      (/\bdefer\b/.test(attrs) ? deferParts : syncParts).push(code);
+      const code = readAsset(sm[1]);
+      if (/\bdefer\b/.test(attrs)) { deferParts.push(code); deferSrcs.push(sm[1]); }
+      else syncParts.push(code);
     } else {
       syncParts.push(m[2]);
     }
   }
-  const parts = [...syncParts, ...deferParts];
+  const lazyParts = [];
+  let hasLazyManifest = false;
+  for (const part of syncParts) {
+    const lm = /window\.__LABMON_LAZY_MODULES__\s*=\s*(\{[^;]*\});/.exec(part);
+    if (!lm) continue;
+    hasLazyManifest = true;
+    const map = JSON.parse(lm[1]);
+    for (const rel of Object.values(map)) {
+      const p = path.resolve(dir, rel);
+      if (!seen.has(p)) lazyParts.push(readAsset(rel));
+    }
+  }
+  const clearLazy = hasLazyManifest ? ["delete window.__LABMON_LAZY_MODULES__;"] : [];
+  const appIdx = deferParts.findIndex((_, i) => /\bov-app\./.test(deferSrcs[i] || ""));
+  const ordered = appIdx >= 0
+    ? [...deferParts.slice(0, appIdx), ...lazyParts, ...clearLazy, ...deferParts.slice(appIdx)]
+    : [...deferParts, ...lazyParts, ...clearLazy];
+  const parts = [...syncParts, ...ordered];
   if (!parts.length) throw new Error(`${f} 有 0 个 <script>，至少应有 1 个`);
   return parts.join("\n");
 }
@@ -65,8 +87,19 @@ if (O) {
   for (const r of routes) t("工作台 " + r, () => {
     O.location.hash = r;
     run(O, "render(true)");
+    const miss = run(O, "overviewMissingModules(overviewModulesForRoute(route())).length");
+    if (miss) throw new Error(`${r} 仍有 ${miss} 个懒加载模块未就位`);
     const g = id => O.document.getElementById(id).innerHTML;
-    return [g("top"), g("view"), run(O, 'DKEY ? document.getElementById("drwp").innerHTML : ""')].join("\n");
+    const top = g("top"), view = g("view"), drw = run(O, 'DKEY ? document.getElementById("drwp").innerHTML : ""');
+    if (r !== "#/") {
+      if (/<div class="card empty">加载中[….]*(?:\s*<button[^>]*data-ov-retry=|<\/div>)/.test(view) || top.includes('<span class="sm mut">加载中…</span>')) {
+        throw new Error(`${r} 仍渲染懒加载占位符`);
+      }
+      if (/<div class="card empty">加载中[….]*(?:\s*<button[^>]*data-ov-retry=|<\/div>)/.test(drw)) {
+        throw new Error(`${r} 抽屉仍渲染懒加载占位符`);
+      }
+    }
+    return [top, view, drw].join("\n");
   });
 }
 

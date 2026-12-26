@@ -415,10 +415,10 @@ class PagesTest(LargeTest):
         js_sources = {p.name: p.read_text(encoding="utf-8") for p in sorted((pkg / "overview_js").glob("*.js"))}
         js_sources["common.js"] = (pkg / "common.js").read_text(encoding="utf-8")
 
-        # 1. aiOnboardPrompt 与 aiPromptBox 全仓唯一定义（不出现第二份实现）
-        for fn in ("aiOnboardPrompt", "aiPromptBox"):
+        # 1. aiOnboardPrompt 与 aiPromptBox 全仓唯一定义（不出现第二份实现；#1796 PR-2 起首屏共用的 aiOnboardPrompt 置于 core.js）
+        for fn, owner in (("aiOnboardPrompt", "core.js"), ("aiPromptBox", "account.js")):
             defs = [name for name, src in js_sources.items() if re.search(rf"\bfunction\s+{fn}\s*\(", src)]
-            self.assertEqual(defs, ["account.js"], f"{fn} 应仅在 overview_js/account.js 定义一次，实际：{defs}")
+            self.assertEqual(defs, [owner], f"{fn} 应仅在 overview_js/{owner} 定义一次，实际：{defs}")
 
         # 1b. activeCliTokens 与 hasActiveCliToken 全仓仅在 common.js 定义，且 home.js/colab.js 不重复手写过期过滤
         for fn in ("activeCliTokens", "hasActiveCliToken"):
@@ -2240,10 +2240,11 @@ class BarAlignCssTest(SmallTest):
             m_val = re.search(r"width:\s*([\d.]+)em\s*;", m_w.group(1))
             self.assertIsNotNone(m_val, cls)
             self.assertGreaterEqual(float(m_val.group(1)), min_em, cls)
+        core_js = (C.HERE / "overview_js" / "core.js").read_text(encoding="utf-8")
         sched_js = (C.HERE / "overview_js" / "sched.js").read_text(encoding="utf-8")
         storage_js = (C.HERE / "overview_js" / "storage.js").read_text(encoding="utf-8")
         home_js = (C.HERE / "overview_js" / "home.js").read_text(encoding="utf-8")
-        self.assertGreaterEqual(len(re.findall(r'\bbar-val w-share(?=["\s])', sched_js)), 2)
+        self.assertGreaterEqual(len(re.findall(r'\bbar-val w-share(?=["\s])', core_js + sched_js)), 2)
         self.assertRegex(storage_js, r'\bbar-val w-dkg(?=["\s])')
         self.assertRegex(storage_js, r'\bbar-val w-dk(?=["\s])')
         self.assertGreaterEqual(len(re.findall(r'\bbar-val w-prog(?=["\s])', home_js)), 2)

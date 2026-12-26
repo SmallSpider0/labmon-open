@@ -1,12 +1,11 @@
 /* ---------- 组内服务器的平台操作：与平台核对、开机参数（见 fleetops.py） ---------- */
-let OPS = null, OPOLL = null, FERR = null, RCONN_BUSY = false;   // OPS：每 2 秒取的操作进度；RCONN_BUSY：一键无验证码重连进行中
-let FSCROLL = null;        // 打开操作面板后，重画完把它滚到眼前（元素 id）
-let FFOCUS = null;         // 重画完把光标放进这个元素
-let FWIZ = null;           // 换人、换节点、开机向导：{kind: swap | move | open, sid, pool, person, spec, gpus, ack, newp, adv: 展开镜像与参数, pv: 预览, err, busy}
+   // OPS：每 2 秒取的操作进度；RCONN_BUSY：一键无验证码重连进行中
+        // 打开操作面板后，重画完把它滚到眼前（元素 id）
+         // 重画完把光标放进这个元素
+           // 换人、换节点、开机向导：{kind: swap | move | open, sid, pool, person, spec, gpus, ack, newp, adv: 展开镜像与参数, pv: 预览, err, busy}
 let FPED = null;           // 添加组内人员的独立抽屉草稿
 let ADOPT_ST = null;       // 一键登记为组内服务器或纳管为自用主机后的最近回执 {id, kind, msg}
 const NAME_RE = /^[0-9A-Za-z_~-]{1,32}$/;      // 与 platform.py 一致
-const fopsListSep = () => (langResolved() === "en" ? ", " : "、");
 function fleetNoteText(note) {
   if (!note || langResolved() !== "en") return note || "";
   for (const key of ["admin.grab_recover_priority", "admin.fleet_off_absent", "admin.fleet_off_returned", "admin.fleet_off_removed", "admin.fleet_off_conflict"]) {
@@ -26,11 +25,6 @@ async function startOp(act, body, pop = false) {          // 直接发起平台�
   pollOps();
 }
 async function dismissDone() { if (fops().op?.steps && !fops().op.active) OPS = await fleetPost("dismiss"); }   // 上一次已结束的操作结果先收起
-function fops(includeSelf = true) {
-  const ops = OPS && (!D.fleet?.ops || OPS.t >= D.fleet.ops.t) ? OPS : D.fleet?.ops || {};
-  const me = ME?.fleet_person, people = ops.people || {};
-  return includeSelf && me && !people[me] ? {...ops, people: {...people, [me]: {slots: []}}} : ops;
-}
 async function fleetPost(act, body) {
   const r = await postJSON(`fleet/op/${act}`, body || {});
   const j = await r.json().catch(() => ({}));
@@ -316,65 +310,6 @@ async function fopAct(act, body) {
   render(false);
 }
 const fopBtn = (act, text, cls = "", hint = "", type = "button") => `<button type="${type}" class="btn ${cls}" data-fop="${act}" ${hint ? tip(hint) : ""}>${text}</button>`;
-// 单台按期「本期不续」豁免（#319/#908）与窗口内暂未自动续租原因提示（#326）：卡片、详情抽屉、主机页、renewChip 唯一实现
-const skipInfo = x => { const r = x?.lease_end ? ownProp(fops().auto_renew?.skip, x.id) : null; return r && Math.abs(r.lease_end - x.lease_end) < 600 ? r : null; };
-const skipBadge = x => {
-  const r = skipInfo(x);
-  if (!r) return "";
-  const endTxt = safeTs(r.lease_end);
-  const tail = endTxt
-    ? (r.by ? t("admin.scm_skip_end_by", {ts: endTxt, by: actorDisplayName(r.by)}) : t("admin.scm_skip_end_only", {ts: endTxt}))
-    : (r.by ? t("admin.scm_skip_by_paren", {by: actorDisplayName(r.by)}) : "");
-  return `<span class="badge b-warn" ${tip(t("admin.scm_skip_badge_tip", {tail}))}>${esc(t("common.core_rb_skip"))}</span>`;
-};
-// 单算力池优雅自动续租生效判定（唯一实现，#908）：池级显式 bool 覆盖优先，否则跟随全局 auto_renew.pool_enabled === true
-function poolAutoRenewOn(pid) {
-  if (!pid) return false;
-  const p = (D.pool?.pools || []).find(item => item.id === pid);
-  if (typeof p?.auto_renew === "boolean") return p.auto_renew;
-  return fops().auto_renew?.pool_enabled === true;
-}
-// 单台主机/槽位自动续租实际生效判定（唯一实现，#908）：
-// 优先读取后端唯一实现 fleetops.slot_auto_renew_enabled 下发的权威 auto_renew.enabled_by_id（覆盖全局/池级/单机三层），
-// 仅在历史旧快照缺少 enabled_by_id 时回退全局 + 池级判定。
-function slotAutoRenewOn(x) {
-  if (!x || typeof x !== "object") return false;
-  const ar = fops().auto_renew || {}, map = ar.enabled_by_id;
-  const h = x.mine || isPromotedSrv(x) ? hostForSrv(x) : (D.hosts || []).find(item => item.id === x.id);
-  if (x.platform_kind === "other" || h?.platform_kind === "other") return false;
-  if (map && typeof map === "object") {
-    const mv = ownProp(map, x.id);
-    if (mv !== undefined) return mv === true;
-    const hv = h?.id ? ownProp(map, h.id) : undefined;
-    if (hv !== undefined) return hv === true;
-    return false;
-  }
-  const isScm = !!(x.mine || isPromotedSrv(x) || srvById(x.id) || (h?.platform && h.platform_kind !== "other") || (x.platform && x.platform_kind !== "other"));
-  if (!isScm) return false;
-  // 与后端 fleetops.slot_auto_renew_enabled 严格同序：池主机独立看池级/pool_enabled，绝不被非池全局 ar.enabled 覆盖
-  if (h?.pool_id) return poolAutoRenewOn(h.pool_id);
-  return ar.enabled === true;
-}
-const autoRenewBlockReason = x => x && !skipInfo(x) ? (ownProp(fops().auto_renew?.blocked, x.id) || "") : "";
-function autoRenewBlockText(x) {
-  const why = autoRenewBlockReason(x);
-  if (!why) return "";
-  const fm = Number(fops().auto_renew?.force_renew_min ?? 30);
-  return t("admin.scm_auto_renew_blocked", {why, tail: fm > 0 ? t("admin.scm_auto_renew_force_tail", {min: fm}) : ""});
-}
-function skipRenewItem(x) {
-  if (!canOps() || !x || !x.lease_end) return null;
-  const sk = skipInfo(x);
-  if (!slotAutoRenewOn(x) && !sk) return null;
-  return {
-    label: sk ? t("admin.scm_resume_renew") : t("admin.scm_skip_renew"),
-    sub: sk ? t("admin.scm_resume_renew_sub") : t("admin.scm_skip_renew_sub"),
-    checked: !!sk,
-    disabled: !!fops().op?.active,
-    attrs: `data-fop="skiprenew" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}"`,
-    tip: sk ? t("admin.scm_resume_renew_tip") : t("admin.scm_skip_renew_tip"),
-  };
-}
 // 单台故障待修菜单项与二级确认浮窗（#321/#1109）：收进 srvDrawer「更多 ▾」菜单
 function platformFaultItem(x) {
   if (!canOps() || !ME?.admin || ME.entry !== "lan" || !(x.down || x.error || x.platform_fault)) return null;
@@ -431,25 +366,12 @@ function removeStoppedItem(x, where = "drw") {
     tip: rmStoppedTip(),
   };
 }
-const skipRecoverInfo = x => x ? (fops().auto_recover?.skip?.[x.id] || null) : null;
 const skipRecoverBadge = x => {
   const r = skipRecoverInfo(x);
   if (!r) return "";
   const tail = r.by ? t("admin.scm_skip_rec_by_tail", {by: actorDisplayName(r.by)}) : "";
   return `<span class="badge b-warn" ${tip(t("admin.scm_skip_rec_badge_tip", {tail}))}>${esc(t("admin.scm_skip_rec_badge"))}</span>`;
 };
-// 与后端 fleetops._is_submit_hard_tripped 同源的硬熔断判定（唯一实现，#1102）：
-// 优先使用后端下发的 hard_tripped；离线或旧快照缺该字段时按同一保守口径判定（含缺 submit_sent 的旧格式 ok=false）。
-const RECOVER_HARD_PHASES = new Set(["submitting", "submitted", "uncertain", "restoring", "succeeded"]);
-function isRecoverHardTripped(tr) {
-  if (!tr || typeof tr !== "object") return false;
-  if (typeof tr.hard_tripped === "boolean") return tr.hard_tripped;
-  if (tr.submit_sent === true) return true;
-  if (RECOVER_HARD_PHASES.has(tr.phase)) return true;
-  if (tr.ok == null && tr.submit_sent !== false) return true;
-  if (!Object.prototype.hasOwnProperty.call(tr, "submit_sent") && tr.ok === false) return true;
-  return false;
-}
 function autoRecoverStatusText(x) {
   if (!x) return "";
   const prog = recoverProgressOf(x.id);
@@ -482,20 +404,6 @@ function autoRecoverStatusText(x) {
   }
   return "";
 }
-function skipRecoverItem(x) {
-  if (!canOps() || !x) return null;
-  const sk = skipRecoverInfo(x), rec = fops().auto_recover;
-  if (!rec?.enabled && !sk) return null;
-  return {
-    label: sk ? t("admin.scm_skip_rec_resume") : t("admin.scm_skip_rec_badge"),
-    sub: sk ? t("admin.scm_skip_rec_sub_on") : t("admin.scm_skip_rec_sub_off"),
-    checked: !!sk,
-    disabled: !!fops().op?.active,
-    attrs: `data-fop="skiprecover" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}"`,
-    tip: sk ? t("admin.scm_skip_rec_tip_on") : t("admin.scm_skip_rec_tip_off"),
-  };
-}
-const skipExemptionItems = x => [skipRenewItem(x), skipRecoverItem(x)].filter(Boolean);
 // 操作面板：操作进度与换人、开机向导，同一时间只有一个；x 给了就只看这一台的（详情页）。
 // 续租一台、关机的确认在按钮旁的弹窗里，批量续租在它的抽屉里，都不在面板里。
 // sid：组内服务器页把面板放进这一台的卡里；没有 sid 而有 pool：放在这个池「+ 开新的」那一台；都没有就另起一张卡
@@ -718,7 +626,6 @@ function renewWarn(x, {local = true, risk = true} = {}) {
 // 勾上了又有风险的（FRISKY）在本行勾「已说好」。勾选记在 RPICK（按抽屉地址建、关抽屉清掉）；提交中勾选锁住（lock），开始后进度在顶上
 let RPICK = null;          // {key: 抽屉地址, sel: 勾了要续的, ack: 勾了「已说好」的, busy}
 const rpList = () => [...D.fleet.servers, ...D.fleet.mine];
-const rpBorrowed = x => !x.mine && borrowOf(x);
 const rpBody = R => { const ids = rpList().filter(x => !needsKa(x) && R.sel.has(x.id)).map(x => x.id); return {ids, ack: ids.filter(i => R.ack.has(i))}; };
 function renewDrawer(id) {
   const key = DH.renew(id), op = fops().op, sv = rpList(), ops = canOps();

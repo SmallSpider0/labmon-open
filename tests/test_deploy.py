@@ -1408,6 +1408,68 @@ class SmokeTest(LargeTest):
         self.assertTrue(any(p.startswith("/assets/common.") for p in seen), seen)
         self.assertTrue(any(p.startswith("/assets/overview.") for p in seen), seen)
         self.assertTrue(any(p.startswith("/assets/page.") for p in seen), seen)
+        for mod in C._LAZY_OVERVIEW_MODULES:
+            self.assertTrue(any(p.startswith(f"/assets/{mod}.") for p in seen), (mod, seen))
+
+    def test_smoke_http_external_assets_renders_lazy_routes(self):
+        """#1796：HTTP 外链模式下 smoke.js 真正渲染懒加载路由，页面函数抛错时会失败。"""
+        from labmon import collect as C
+        ov = json.loads((self.site / "overview.json").read_text())
+        assets = C.static_assets()
+        http_site = Path(self.tmp.name) / "http_site"
+        if http_site.exists():
+            shutil.rmtree(http_site)
+        http_site.mkdir(parents=True)
+        (http_site / "assets").mkdir()
+        for name, (raw, _, _) in assets.items():
+            (http_site / "assets" / name).write_bytes(raw)
+        (http_site / "index.html").write_text(C.render_page("overview.html", ov, asset_prefix="assets/"))
+        (http_site / "overview.json").write_text(json.dumps(ov, ensure_ascii=False))
+        (http_site / "records.json").write_bytes((self.site / "records.json").read_bytes())
+        for pid in self.ids:
+            pdir = http_site / "p" / pid
+            pdir.mkdir(parents=True)
+            ps = json.loads((self.site / "p" / pid / "snapshot.json").read_text())
+            (pdir / "index.html").write_text(C.render_page("page.html", ps, title=ps.get("title"), asset_prefix="../../assets/"))
+            (pdir / "snapshot.json").write_text(json.dumps(ps, ensure_ascii=False))
+            (pdir / "events.json").write_bytes((self.site / "p" / pid / "events.json").read_bytes())
+        res = DP.smoke(http_site)
+        self.assertTrue(res and all(x["ok"] for x in res), [x for x in res or [] if not x["ok"]])
+        # 将 ov-fleet 的 hostsPage 临时改为抛错，确认 smoke.js 真正执行了该懒模块路由
+        fleet_js = next((http_site / "assets").glob("ov-fleet.*.js"))
+        fleet_js.write_text(fleet_js.read_text().replace("function hostsPage() {", 'function hostsPage() { throw new Error("lazy-boom"); ', 1))
+        bad_res = DP.smoke(http_site)
+        bad_fails = {x["w"]: x["d"] for x in bad_res if not x["ok"]}
+        self.assertIn("工作台 #/hosts", bad_fails)
+        self.assertIn("lazy-boom", bad_fails["工作台 #/hosts"])
+
+    def test_html_assets_lazy_modules_and_inline_html(self):
+        """#1796：html_assets 仅解析可执行脚本中的 __LABMON_LAZY_MODULES__，忽略 JSON DATA，拦截非法路径，离线页返回空集。"""
+        from labmon import collect as C
+        ov = json.loads((self.site / "overview.json").read_text())
+        self.assertEqual(DP.html_assets(C.render_page("overview.html", ov)), set())
+        self.assertEqual(
+            DP.html_assets(
+                '<link rel="stylesheet" href="assets/overview.aaa111.css">'
+                '<script type="application/json">window.__LABMON_LAZY_MODULES__ = {"bad": "assets/bad.js"};</script>'
+                '<script>window.__LABMON_LAZY_MODULES__ = {"ov-help": "assets/ov-help.bbb222.js"};</script>'
+            ),
+            {"overview.aaa111.css", "ov-help.bbb222.js"},
+        )
+        with self.assertRaises(ValueError):
+            DP.html_assets('<script>window.__LABMON_LAZY_MODULES__ = {"x": "assets/../serve.py"};</script>')
+        with self.assertRaises(ValueError):
+            DP.html_assets('<script>window.__LABMON_LAZY_MODULES__ = {"x": "assets/ok.js";</script>')
+        # 懒加载脚本 404 时 page_check 直接失败
+        pages = {
+            "/": b'<script>window.__LABMON_LAZY_MODULES__ = {"ov-help": "assets/ov-help.deadbeef0000.js"};</script>',
+            "/overview.json": b"{}",
+            "/records.json?cats": b"{}",
+        }
+        with mock.patch.object(DP, "http", side_effect=lambda m, p, **kw: (200, pages[p]) if p in pages else (404, b"")):
+            ok, msg = DP.page_check({"projects": []})
+        self.assertFalse(ok)
+        self.assertIn("取不到 /assets/ov-help.deadbeef0000.js（404）", msg)
 
     def test_http_requests_gzip_and_decompresses_responses(self):
         import gzip

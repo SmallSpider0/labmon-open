@@ -417,6 +417,15 @@ declare global {
   function colabInvitationCount(): number;
   function colabInvitationsList(): any[];
   function colabProviderEverConnected(p: any): boolean;
+  const COLAB_LIVE: {user: string | null; scope: string; invitations: any[] | null; myDriveByPool: Record<string, any>; loading: boolean; loaded: boolean; err: string | null; at: number; reqId: number; busyKey: string | null; snapCount: number | null};
+  const COLAB_POOL_DEFAULTS: {pack_policy: string; max_concurrent: number; default_timeout_min: number; idle_release_s: number};
+  function colabFriendlyErr(raw: unknown, fallback?: string): string;
+  function colabPoolsList(): any[];
+  function colabIsShared(p: any): boolean;
+  function colabPoolLiveEntries(p: any, hostsById?: Record<string, any> | Map<string, any> | null): Array<{host: any; wc: any; id: string}>;
+  function colabManualSessions(src: any): any[];
+  function colabPageModel(): {hostsById: Map<string, any>; realPools: any[]; shellPool: any | null; mine: any[]; sharedByOthers: any[]};
+  function colabHasFallback(pool: any): boolean;
   function colabPoolIsUsable(p: any): boolean;
   function colabIsUnactivatedShell(p: any, liveEntries?: any[]): boolean;
   function colabClearSensitive(): void;

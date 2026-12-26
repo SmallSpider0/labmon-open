@@ -37,18 +37,18 @@ class Rule:
 
 
 RULES = (
-    Rule("SUPPLY", "Colab 供给告警", 232, COLAB, "colabSupplyMeta", (
-        (COLAB, "colabGrabProgressOf"), (COLAB, "colabNavAlerts"), (COLAB, "colabPoolIsUsable"),
+    Rule("SUPPLY", "Colab 供给告警", 232, JS + "core.js", "colabSupplyMeta", (
+        (COLAB, "colabGrabProgressOf"), (JS + "core.js", "colabNavAlerts"), (JS + "core.js", "colabPoolIsUsable"),
         (COLAB, "colabGrabProgressSec"), (COLAB, "colabMultiSwitcher"), (COLAB, "colabGrabDrawer"),
         (JS + "home.js", "homePoolStrip"))),
-    Rule("ENDED", "已结束实例徽标与原因", 227, JS + "storage.js", "ephEndedMeta", (
-        (COMMON, "hostState"), (JS + "storage.js", "endedAlerts"),
+    Rule("ENDED", "已结束实例徽标与原因", 227, JS + "core.js", "ephEndedMeta", (
+        (COMMON, "hostState"), (JS + "core.js", "endedAlerts"),
         (JS + "storage.js", "ephEndedCard"), (JS + "home.js", "home.renderRec"))),
-    Rule("LOAD", "算力池负载灯", 53, JS + "sched.js", "poolLoadSignal"),
+    Rule("LOAD", "算力池负载灯", 53, JS + "core.js", "poolLoadSignal"),
     Rule("MAINT", "主机维护状态", 240, COMMON, "hostMaintState", (
         (JS + "fleet.js", "hostMaintNeed"), (JS + "fleet.js", "hostMaintPopBtns"),
         (JS + "fleet.js", "hostMaintAct"), (JS + "home.js", "svcCard"))),
-    Rule("DRIVE_SETUP", "Drive 接入状态", 233, COLAB, "colabDriveSetupMeta", ((COLAB, "colabPoolIsUsable"),)),
+    Rule("DRIVE_SETUP", "Drive 接入状态", 233, COLAB, "colabDriveSetupMeta", ((JS + "core.js", "colabPoolIsUsable"),)),
     Rule("DRIVE_SHARE", "Drive 共享摘要", 233, COLAB, "colabDriveShareMeta"),
     Rule("GPU", "GPU 型号汇总", 219, COMMON, "gpuModelSummary"),
     Rule("LEASE", "主备租约门控", 20, LEASE, "primary", (

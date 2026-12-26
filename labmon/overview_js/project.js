@@ -58,10 +58,6 @@ const regItem = (x, q) => ({host: x.host, root: q.root, jobs: q.jobs, project: q
 const regMine = (hid, pid) => { const x = regOf(hid, pid); return x ? {x, qs: (x.queues || []).filter(q => q.project === pid)} : null; };
 // 一台主机此刻空着几张卡（复用 common.js 唯一 hostGpuCards.summary.avail 口径，同步排除整机独占、留卡排空与暂停放行卡）：「换到」与可用算力里给人挑主机用
 const freeCards = h => { const hc = hostGpuCards(h, {isOtherJob, visibleProject, projLabel: p => pname(p), projColor: p => color(p), etaOf, admin: !LIVE}); return hc?.cards?.length ? t("member.proj_free_cards", {avail: hc.summary.avail, total: hc.cards.length}) : ""; };
-// 能换去的主机：worker 目录相同（同一块共享盘，换过去时才删得掉原来那份）的别的在用主机；借来的只给别的项目用的置灰（worker 也会拒），drain、worker 没在跑的写在后面；
-// info 是给人挑的：空着几张卡、租期
-// 他人自动接入的组员服务器（#236）：前端双保险，不出现在 regTo / adoptCard / 可用算力勾选
-const isOtherMemberAuto = h => !!(isMemberHost(h) && (h.member_account ? h.member_account.toLowerCase() !== String(ME?.name || "").toLowerCase() : (!LIVE || !!ME?.admin)));
 // 项目级可用算力范围检查（#357）：未限制或缺字段时放行；指定范围时按后端三层求值的 hosts 判断
 const projAllowsHost = (pid, hid) => {
   const c = D.projects.find(e => e.id === pid)?.compute;
