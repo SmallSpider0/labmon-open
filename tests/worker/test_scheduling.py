@@ -1933,6 +1933,21 @@ class ContendedCspansTest(UnitBase, MediumTest):
             "est": {"ram": 1.0, "vram": vram, "cpus": 1}, "use": {} if use is None else dict(use), "excl": excl,
         }
 
+    def test_exempt_and_fixed_competition(self):
+        from labmon.worker import sched
+        pol = dict(pool="a", own={"p": "x", "q": "y"}, fair_exempt_projects=["p"], fair_legacy_projects=["q"])
+        run = ("p", 1, 10, 60, [[10, 20]], 10, 20, 10, False, "x", "a")
+        self.assertFalse(sched.contended_from(pol, [run], ["p", "q"]))
+        self.assertFalse(sched.usage_cuse([run], 20, 3600, contended=True))
+        self.assertFalse(sched.usage([run], 20, 3600))
+        self.assertTrue(sched.contended_from(pol, [run[:8] + (True, "x", "a")], ["q"]))
+        self.assertFalse(sched.contended_from(pol, [run[:8] + (True, "x", "b")], ["q"]))
+        use, cuse = {}, {}
+        for p in ("p", "q"):
+            sched.apply_charge(dict(project=p, charge=2), use, cuse, pol=pol)
+        self.assertEqual(use, {"q": 2})
+        self.assertEqual(use, cuse)
+
     def test_merge_spans_edges(self):
         ms = self.m.merge_spans
         self.assertEqual(ms([], 100, 100), [])
@@ -2298,6 +2313,11 @@ class ContendedCspansTest(UnitBase, MediumTest):
         x_cpu = {"key": "fit:b_cpu", "project": "pb", "name": "b_cpu", "ngpu": 0, "excl": None, "dur": 180.0, "cards": 0.0}
         why_cpu = fh.queue_block(r_b, x_cpu, now)
         self.assertIsNotNone(why_cpu)
+        # 旧任务豁免，新增请求不能替它预记未来竞争量。
+        st["share"]["run"][0].extend([600, now, 0, False, "pk-a", None])
+        self.assertIsNotNone(fh.queue_block(r_b, x_b, now))
+        st["share"]["fair_scope"] = {"revision": "old"}
+        self.assertIn("同步", fh.queue_block(r_b, x_b, now))
 
 
 class ContendedShortJobTest(UnitBase, LargeTest):

@@ -2155,9 +2155,9 @@ def _sched_set(sec: str, project: str, val: object, why: str, ev: dict | None = 
     return main
 
 
-def _norm_weight_val(w: object, what: str = "权重") -> int | float | None:
+def _norm_weight_val(w: object, what: str = "权重", *, keep_one: bool = False) -> int | float | None:
     """校验并规整调度权重（set_weight 与 check_member_weights 共用唯一实现，#455）：
-    允许 (0, 1000] 的有限正数；等于 1 返回 None（默认均分，省略落盘），其余整数去小数点、小数保留 3 位。"""
+    允许 (0, 1000] 的有限正数；等于 1 默认返回 None，keep_one 保留显式值，其余整数去小数点、小数保留 3 位。"""
     if w is None:
         return None
     if not (isinstance(w, (int, float)) and not isinstance(w, bool) and 0 < w <= 1000 and math.isfinite(w)):
@@ -2165,20 +2165,21 @@ def _norm_weight_val(w: object, what: str = "权重") -> int | float | None:
     fw = round(float(w), 3)
     if fw == 0:
         raise ConfigError(f"{what}保留三位小数后须大于 0")
-    if fw == 1:
+    if fw == 1 and not keep_one:
         return None
     return int(fw) if fw.is_integer() else fw
 
 
-def check_member_weights(raw: object, where: str) -> dict[str, int | float]:
+def check_member_weights(raw: object, where: str, *, preserve_ones: bool = False, pool: dict | None = None, users_map: dict | None = None) -> dict[str, int | float]:
     """校验并归一化共有算力池的 member_weights = { user = weight }（pools 与 save_pool 共用唯一实现，#455）：
     - None 返回 {}；否则须为映射，键为非空、非 "*" 的账号名（转小写，拒绝大小写重名）；
-    - 值经 _norm_weight_val 校验（0 < w <= 1000），等于 1 的默认项自动省略。"""
+    - 值经 _norm_weight_val 校验（0 < w <= 1000），仅共有池管理员保留显式 1。"""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
         raise ConfigError(f"{where} 的 member_weights 要写成 {{ 账号名 = 正数权重 }} 映射")
     out: dict[str, int | float] = {}
+    admins = _pool_admins(pool, users_map)
     seen: dict[str, str] = {}
     for k, v in raw.items():
         if not isinstance(k, str) or not k.strip():
@@ -2190,9 +2191,14 @@ def check_member_weights(raw: object, where: str) -> dict[str, int | float]:
         if low in seen:
             raise ConfigError(f"{where} 的 member_weights 账号名重复：{seen[low]} 与 {raw_k}")
         seen[low] = raw_k
-        nv = _norm_weight_val(v, f"{where} 中 {raw_k} 的权重")
+        nv = _norm_weight_val(v, f"{where} 中 {raw_k} 的权重", keep_one=low in admins)
         if nv is not None:
             out[low] = nv
+    if preserve_ones and pool:
+        # 旧编辑器省略所有 ×1。升级后可删，显式 null 仍表示移除。
+        for user, value in (pool.get("member_weights") or {}).items():
+            if user.lower() in admins and user.lower() not in seen and value == 1:
+                out[user.lower()] = 1
     return out
 
 
@@ -2298,9 +2304,32 @@ def _guest_tpl(hosts: list[dict]) -> dict:
     return next((h for h in cand if not h.get("returned") and not h.get("borrow")), cand[0] if cand else {})
 
 
-POOL_KEYS = ("owner", "label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "auto_renew", "admin_priority")
+POOL_KEYS = ("share_group", "fair_epoch", "owner", "label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "auto_renew", "admin_priority")
 POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove", DOMAIN})   # DOMAIN：域的认领来源 id 与池 id 同一个命名空间（#671 B4）
-_UNSET = object()
+
+
+def _pool_admins(pool: dict | None, users_map: dict | None) -> set[str]:
+    from .users import _admins, _read
+    if pool is None or pool.get("owner"):
+        return set()
+    return {u.lower() for u in _admins(_read() if users_map is None else {"users": users_map})}
+
+
+def normalize_share_group(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ConfigError("share_group 要写字符串或留空")
+    group = value.strip().lower()
+    if group and not POOL_ID_RE.fullmatch(group):
+        raise ConfigError("互通组名须字母开头，仅含字母、数字、_ 或 -，最多 32 位")
+    return group or None
+
+
+def pool_share_scope(pid: str, pool_map: Mapping) -> list[str]:
+    """只从已校验的同盘共有池配置派生记账范围，不参与清单授权。"""
+    group = pool_map[pid].get("share_group")
+    return sorted(p for p, cfg in pool_map.items() if cfg.get("share_group") == group) if group else [pid]
 
 
 def _check_pools_toml(text: str) -> dict:
@@ -2350,7 +2379,7 @@ def effective_weights(members: list[str] | dict, weights: dict, *, users_map: di
 @_hosts_edit
 def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: list[str] | None = None,
               exclusive: bool = True, user_root_prefix: object = _UNSET, member_weights: object = _UNSET, auto_renew: object = _UNSET,
-              admin_priority: object = _UNSET, create: bool = False, by: str = "看板", snap: dict | None = None) -> dict:
+              admin_priority: object = _UNSET, share_group: object = _UNSET, create: bool = False, by: str = "看板", snap: dict | None = None) -> dict:
     """管理员新建或编辑共有型算力池 [pools.<id>]（#240/#330/#455，唯一落盘入口）：
     走 HOSTS_LOCK 原子改写 hosts.toml，复用 pools() 同套强校验（合法 id、非保留名、同 worker_home、
     单机单池互斥、禁独立机/借用机/本机入池、可选 user_root_prefix 路径校验、可选 member_weights 校验与归一化）并校验显式成员账号存在；
@@ -2411,12 +2440,13 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
         pool_cfg["admin_priority"] = admin_priority
     norm_mw = _UNSET
     if member_weights is not _UNSET:
-        checked_mw = check_member_weights(member_weights, f"算力池 {pid}")
+        checked_mw = check_member_weights(member_weights, f"算力池 {pid}", pool=pool_cfg, users_map=accounts,
+                                          preserve_ones=share_group is _UNSET)
         norm_mw = effective_weights(pool_cfg, checked_mw, users_map=accounts) or None
     elif not create:
         prev_mw_raw = (existing.get(pid) or {}).get("member_weights")
         if isinstance(prev_mw_raw, dict) and prev_mw_raw:
-            prev_checked = check_member_weights(prev_mw_raw, f"算力池 {pid}")
+            prev_checked = check_member_weights(prev_mw_raw, f"算力池 {pid}", pool=pool_cfg, users_map=accounts)
             pruned = effective_weights(pool_cfg, prev_checked, users_map=accounts, keep_unknown=True)
             if pruned != prev_checked:
                 norm_mw = pruned or None
@@ -2431,6 +2461,10 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
     kv: dict = {"label": label, "hosts": norm_hosts, "members": norm_members, "exclusive": exclusive}
+    if create:
+        kv["fair_epoch"] = str(time.time_ns())
+    if share_group is not _UNSET:
+        kv["share_group"] = normalize_share_group(share_group)
     if admin_priority is not _UNSET or pool_cfg.get("admin_priority") is False:
         kv["admin_priority"] = pool_cfg.get("admin_priority") or None
     if norm_urp is not _UNSET:
@@ -2509,7 +2543,7 @@ def set_pool_member_weight(pid: str, user: str, weight: object, *, by: str = "�
         raise ConfigError("该池已开启管理员非抢占优先，无需为管理员设置公平权重")
     if user not in weight_users(cfg, users_map=accounts):
         raise ConfigError("该账号无权使用本池")
-    value = _norm_weight_val(weight)
+    value = _norm_weight_val(weight, keep_one=user in _pool_admins(cfg, accounts))
     weights = {k: v for k, v in cfg["member_weights"].items() if k not in priority}
     if value is None:
         weights.pop(user, None)
@@ -2537,8 +2571,7 @@ def _write_host(p: Path, lines: list[str], hid: str | None, why: str, pool_updat
         lines[start + 1:end] = _set_keys(body, {"member_weights": weights or None}, p)
         if hid is not None:
             why += f"，同步更新共有算力池 {pid} 成员权重"
-    check = _check_pools_toml if pool_update is not None else _check_hosts_toml
-    return _write_checked(p, "".join(lines), why, {"host": hid, "hosts": None}, check=check)
+    return _write_checked(p, "".join(lines), why, {"host": hid, "hosts": None}, check=_check_pools_toml)
 
 
 @_hosts_edit
@@ -2618,7 +2651,8 @@ def pools(data: dict | None = None) -> dict[str, dict]:
     cache_key: str | None = None
     cache_sig: tuple[int, int, int] | None = None
     if data is None:
-        cache_key = str(hf)
+        from .users import _read_entry
+        cache_key = str(hf) + ":" + _read_entry()[1]
         cache_sig = file_sig(hf)
         if cache_sig is None:
             with _POOLS_CACHE_LOCK:
@@ -2656,6 +2690,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
     taken_ids = set(host_by) | fleet_ids
     seen_host: dict[str, str] = {}
     out: dict[str, dict] = {}
+    group_homes: dict[str, tuple] = {}
     for pid, sec in raw_pools.items():
         pid = str(pid)
         if not POOL_ID_RE.fullmatch(pid):
@@ -2703,6 +2738,16 @@ def pools(data: dict | None = None) -> dict[str, dict]:
                 "如需合并入同一算力池，请将相关主机在 hosts.toml 中的 worker_home 统一设为多用户公共路径"
                 "（如 /root/data1/labmon）并重启对应 worker（各成员项目代码与数据目录由 user_root_prefix 各自隔离）"
             )
+        group = normalize_share_group(sec.get("share_group"))
+        if group:
+            home = homes[hids[0]]
+            if sec.get("owner"):
+                raise ConfigError("个人池不能设置互通组")
+            if home[0] != "shared" or group_homes.setdefault(group, home) != home:
+                raise ConfigError(f"互通组 {group} 的共有池必须使用同一共享盘")
+        epoch = sec.get("fair_epoch")
+        if epoch is not None and (not isinstance(epoch, str) or not epoch.isdigit()):
+            raise ConfigError("fair_epoch 要写池创建代次字符串")
         wh = host_by[hids[0]]["worker_home"]
         raw_m = sec.get("members", [])
         if not isinstance(raw_m, list) or not all(isinstance(x, str) and x.strip() for x in raw_m):
@@ -2716,7 +2761,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
             raise ConfigError(f"{hf} 的 [pools.{pid}] label 要写非空字符串")
         label = lbl.strip() if isinstance(lbl, str) else (POOL_LABEL if pid == POOL else pid)
         urp = check_user_root_prefix(sec.get("user_root_prefix"), f"{hf} 的 [pools.{pid}]", allow_tilde=False)
-        mw = check_member_weights(sec.get("member_weights"), f"{hf} 的 [pools.{pid}]")
+        mw = check_member_weights(sec.get("member_weights"), f"{hf} 的 [pools.{pid}]", pool=sec)
         priority = sec.get("admin_priority", False)
         if not isinstance(priority, bool):
             raise ConfigError(f"[pools.{pid}] admin_priority 要写 true 或 false")
@@ -2728,6 +2773,8 @@ def pools(data: dict | None = None) -> dict[str, dict]:
         out[pid] = {
             "id": pid,
             "host_id": pool_host_id(pid),
+            "share_group": group,
+            **({"fair_epoch": epoch} if epoch else {}),
             **({"owner": sec["owner"].strip()} if sec.get("owner") else {}),
             "label": label,
             "hosts": hids,

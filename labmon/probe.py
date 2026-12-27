@@ -1156,6 +1156,7 @@ def queue_gpu_queue(q, proc=None):
         if who:
             c["host"] = who                      # 在哪台跑：清单搬走后原主机接着跑完手上那一格，项目页画到那台（#100）
         am = re.match(r"^a(\d{1,9})$", p[5]) if len(p) > 5 else None
+        # 公平资格尾列只供 worker 接管，探针不转发人员键。
         if am and len(p) >= 9 and p[8].isdigit():
             c.update(pool=p[7], generation=int(p[8]))
         if am:

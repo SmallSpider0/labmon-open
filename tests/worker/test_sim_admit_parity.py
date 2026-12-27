@@ -197,6 +197,24 @@ class SimAdmitParityMatrixTest(FirstDispatchMixin, SmallTest):
         self.assertTrue(res)
         self.assertEqual(snap, before)
 
+    def test_fair_scope_landing_uses_target_weight(self):
+        scope = dict(pools=["a", "b"], hosts={"a": ["h"], "b": ["k"]}, revision="v")
+        lanes = [dict(key=p, project=p, since=NOW, hosts=["h"], par=1, run=[],
+                      jobs=[_spec(p, project=p, vram=20, excl="gpu")]) for p in ("p", "q")]
+        for pw, first in (({"u": 2}, "p"), ({}, "q")):
+            pol = dict(self.m.POLICY, pool="a", own={"p": "u", "q": "v"}, pw=pw, fair_scope=scope,
+                       fair_exempt_projects=[])
+            kw = dict(use={"p": 6, "q": 4}, cuse={"p": 6, "q": 4})
+            ran, _ = self._admit(lanes, _snap([_card()]), pol, **kw)
+            other = dict(pol=dict(pol, pool="b"), use={"p": 1, "q": 3}, cuse={"p": 1, "q": 3},
+                         peer_runs=[], peer_wait=[])
+            runner = self._dispatch(lanes, {"h": _snap([_card()])}, pol, use={"p": 5, "q": 1},
+                                    cuse={"p": 5, "q": 1}, host_pool={"h": "a"}, pools={"b": other})
+            self.assertEqual(ran, [first])
+            self.assertEqual(runner.out[0]["name"], first)
+            self.assertEqual(len(runner.books["a"].active_sim), 1)
+            self.assertFalse(runner.books["b"].active_sim)
+
     def test_first_dispatch_stable_fair_order(self):
         pol = dict(self.m.POLICY, own={"p": "u", "q": "u", "r": "v"}, pw={"u": 2}, w={"p": 3})
         for age, focus, debt, first in [(90, set(), 2, "early"), (10, set(), 2, "early"), (0, set(), 2, "late"),

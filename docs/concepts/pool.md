@@ -23,6 +23,8 @@
 <a id="c107"></a>
 ### 107. 公平份额（全量项目层与竞争期人层）
 
+- `config.normalize_share_group` 规整组名，`pool_share_scope` 从完整校验的配置派生来源。`pool.fair_policies` 按主人账号、有效权重和能力生成资格与版本，`_share_state` 核对回报。`worker.pure.fair_chargeable` 统一开跑与旧记录判定。`fleet.fair_rank_state` 用目标池有效竞争者计算用量、权重分母和排名。`merge_pool_shares` 每池只加一次本池来源。
+
 - **唯一实现（全量）**：`worker.pure.merge_spans` / `host_cards` / `card_share` / `allocated_cards` / `solo_gpu` / `job_util` / `gpu_shares` / `pick_share(strict_scope)` / `merge_pool_shares` / `person_use` / `fair_ranks` / `pool._fair_capacity`；`fleet.is_gpu_wait_item` / `scope_gpu_active_projects` / `fair_rank_state`；worker `Worker.refresh_ufull` / `live_cards` / `job_cards`、`run_row` / `run_parts` / `_competition` / `Worker.charge_competition`、`contended_from` / `Worker.is_contended`、`usage`、`usage_cuse`、`worker.sched.same_pool` / `Worker.share_peers` / `peer_runs` / `DecayAcc` / `Worker.hist_share`、`peer_runs_plan_key`（`PEER_SHARE_PLAN_STEP`）、`charge_hours`、`Worker.update_cspans` / `share_pair` / `share` / `own_runs` / `peers` / `share_parts` / `share_base`；看板 `overview._to_worker` / `sched_view`、`pool._pool_user_stats` / `_attach_pool_fair_ranks`、`users._ScopedDict`
 - **口径**：**公平份额（全量项目层与竞争期人层）**：拼卡按显存和算力中占比较大的一项计量（DRF）；`worker.pure.job_util` 统一取单跑利用率，无外部占卡时满载卡合计记 `1.0`，放行与推演共用 `card_share` 预记。算力池与共享主机的成员实时占卡（`pool._pool_user_stats`）优先汇总 `status.running[].cards`（缺 `cards` 老快照过滤失效 UUID 后回退 `worker.pure.gpu_shares`），经 `_alloc_rounded_gpus` 按真实合计保留两位小数（不放大未满卡）。项目层 `use` 统计全量衰减卡·时保住同人多项目权重；人层 `cuse` 仅对存在 ≥2 个不同人竞争非占位 GPU 的动态切片 `c_spans` 积分（1 人独用不记人层债，无估时按 30m 保守预记）。两层历史按同盘任务开跑时的 `pool` 分账，迁出不丢账，池外只计空值与缺键行。`pool_hosts` 限定同伴与[过渡旧账](../concepts.md#现有的兼容代码)。池内同伴每 15 秒同步，池外每 60 秒同步。多池聚合与按人合计由 `worker.pure` 统一计算。详见[调度器文档](../scheduler.md#资源模型)。
 
@@ -31,7 +33,7 @@
 
 - **唯一实现（全量）**：`config.sched`、`config._sched_set` / `_norm_weight_val` / `set_weight` / `save_pool` / `set_pool_member_weight` / `weight_users` / `priority_admins` / `effective_weights` / `_write_host` / `default_weight_pool` / `_sharing_update` / `host_weight_fields` / `host_weight_pool` / `host_member_weights`、`overview._projects_for_accounts` / `_host_owner_projects` / `anchored_standalone_hosts` / `sync_sched_now` / `collect`（写 `sched.json`）、worker `policy`；前端 `memberModel(excludeAdmins)`（overview_js/core.js，共享主机 `extMemberModel` 与共有池 `poolMemberModel` 共用的成员身份与权重行）、`memberWeightCapHtml` / `memberRowHtml` / `memberAdminRowHtml` / `memberAvHtml` / `poolStatWeight` / `canPoolMemberWeight(p, row)` / `poolApplyMemberWeight` / `poolMemWSet` / `poolMemWAct` / `poolMemWCommit` / `poolMemWCancel`（overview_js/sched.js）、`hostWeightSummary` / `hostSharingSummary`（overview_js/fleet.js）
 - **管理员非抢占优先**。共有池可在 `[pools.<id>]` 写 `admin_priority = true`，关闭时省略。有 `owner` 的池禁止开启。`config.priority_admins` 按当前账号角色取优先名单，保存时清理管理员权重，下发时再过滤。`overview._to_worker` 将管理员名下及历史无主项目并入本池主机的 `owner_projects`，沿用 `worker.sched.fair_key` 第一排序位。共有池另下发有效模式 `admin_prio`。联合任务通过 `host_fit_rank` 选池，个人机机主优先不参与。前端抽屉用 `.seg` 切换，开启时经 `memberModel({excludeAdmins: true})` 隐藏管理员权重并清理表单旧权重；池卡展示「管理员优先」徽章，单池调度表与成员排行置顶并标「最高优先（非抢占）」，`poolStatWeight` 与 `canPoolMemberWeight(p, row)` 统一拦下优先行的 `0` 权重与调权入口。
-- **份额与实耗**。`pool._fair_capacity` 从在线卡数扣除优先行的实际占卡，供全员与本人应得卡数共用。优先行不参与公平权重、顺位或应得占比，竞争用量与累计用量照实保留。
+- **份额与实耗**。`pool._fair_capacity` 从在线卡数扣除优先行的实际占卡，供全员与本人应得卡数共用。豁免管理员不参与公平权重、顺位或占比，实际占卡和累计用量照实保留。
 - **口径**：**调度设置下发与权重写回**：`hosts.toml` 的 `[sched]` 与池 `member_weights`、个人机主项目由 `overview.collect` 汇总下发至各机 `sched.json`，缺省值仅定义于 worker `POLICY`。公共独立机首次开放由 `config._sharing_update` 统一选择权重来源，`weight_local` 在未共享且无权重条目时记住本机均分。有效成员由 `users.effective_members` 按账号库展开，权重按资源的有效成员与管理员过滤，锚定池只提供权重值。独立机按单机调用 `pool._pool_user_stats`，严格取无池标记的本机竞争账。页面编辑共享主机与共有池成员时一律经 `memberModel` 按小写账号去重：显式成员中的管理员只进管理员行，候选正常读到时查无此人的成员才标「账号不存在」且不计权重；「移除」管理员权重只删权重、保留显式授权。
 
 <a id="c194"></a>
@@ -62,7 +64,7 @@
 - `auto` 在登记时展开，显式列表不得夹带未授权池。新登记至少两个不同池，跨盘要指定同盘子集。每份清单独立保存上界，增池不扩大，撤权后可剩一个池或暂时没有消费机。删除池时在 `overview/joint.json` 按登记永久移除其资格，同名重建不继承。最后一个消费池沿用默认删除阻拦。
 - `pool.config_change` 识别配置变动。`joint.change` 在主节点持配置锁时先停止续发，对相关盘全部提交空授权，再写配置并重算剩余授权。盘不可达时不提交配置，报告尚未同步。配置已写但恢复失败时明确报告，旧授权已作废。索引记录确认回执，认领复核以[共享盘授权](worker.md#c110)为准。
 - [联合认领](worker.md#c110)的逻辑来源为 `domain`。消费资格按登记 ID 与授权代次核对。`shared_lists[]` 带 `joint` 和 `generation`，排空项不进 `joint_scope`。等待项的 `wait_pool` 只决定谁计竞争，其他授权池有空卡仍能直接认领。
-- 各池独立使用本池的 `owner_projects` 和公平份额。运行及用量行保留 `joint`、`pool`、`generation` 与 `attempt`。主机换池和代收不改变执行池，历史按记录中的池归集。
+- 各池按本池的 `owner_projects` 和权重排序，互通只合并公平用量。运行及用量行保留 `joint`、`pool`、`generation` 与 `attempt`。主机换池和代收不改变执行池，历史按记录中的池归集。
 
 <a id="c216"></a>
 ### 216. 统一排队任务视图、池级去重列表、按需分页与 6 列排队表

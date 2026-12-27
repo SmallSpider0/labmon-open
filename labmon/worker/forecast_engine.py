@@ -118,7 +118,7 @@ class _SimRunner:
         self.on_dep, self.gangs, self.first = on_dep, gangs or {}, first
         self.card_cap, self.owner_extra, self.keep_owner, self.book = card_cap, owner_extra, keep_owner, book
         self.cuse0 = None if cuse is None else dict(cuse)
-        self.pruns, self.pwait = list(peer_runs or ()), set(peer_wait or ())
+        self.pruns, self.pwait = [r for raw in peer_runs or () if (r := _S.fair_run(raw, self.pol)) is not None], set(peer_wait or ())
         self.reasons, self.live_out, self._ext_adj = reasons, live_out, _ext_adj
         S = self.S = sim_snapshot(snap, cut, self.gangs, first, owner_extra=owner_extra, keep_owner=keep_owner)
         if ext_reg is not None:
@@ -158,13 +158,14 @@ class _SimRunner:
     def _init_live_jobs(self):
         S, now, live_out, _ext_adj = self.S, self.now, self.live_out, self._ext_adj
         for y in S["jobs"]:
-            if not _S.same_pool(y, self.pol.get("pool")):
+            y["_fair_key"] = _P.fair_project(self.pol, y.get("project"), y.get("fair_owner"))
+            if not _S.same_source(y, self.pol) or not _P.fair_chargeable(self.pol, y.get("project"), y, legacy=True):
                 # 仅清推演副本的份额，绑卡与资源占用保留到任务结束。
                 y["cards"] = 0.0
             elif not y["hold"] and y.get("project") and "gpu_s" in (y.get("use") or {}) and now > y["t0"]:
                 # 已跑段只结一次，后续推演按当前份额从 now 起算，不改用于估时的原开跑时刻。
                 past = next(_S.run_parts(_S.run_row(y, y["cards"], now, now)))
-                self.sim_uacc.add(*past, now)
+                self.sim_uacc.add(y["_fair_key"], *past[1:], now)
                 y["_charge_t"] = now
             if "reclaim" not in y:
                 rc = _S.job_reclaim_events(y, now, S, vrel_ok=bool(y.get("vrel_ok")), tail_min=y.get("v_tail"), end_t=_rel_t1(y))
@@ -205,7 +206,8 @@ class _SimRunner:
                 y.pop("_ps", None)
 
     def _cur_active_runs(self):
-        return [(y["project"], y["cards"]) for y in self.S["jobs"] if not y["hold"] and y["project"] and y["cards"] > 0] + self.pruns
+        return [_S.run_row(y, y["cards"], _rel_t1(y), self.t) for y in self.S["jobs"]
+                if not y["hold"] and y["project"] and y["cards"] > 0] + self.pruns
 
     def _is_contended_at(self, cur_t, cur_reqs):
         wp = _S.wait_gpu_projs(cur_reqs)
@@ -219,8 +221,10 @@ class _SimRunner:
         u = {p: v * d for p, v in self.use0.items()}
         for p, v in self.sim_uacc.value(t).items():
             u[p] = u.get(p, 0.0) + v
-        live_rows = [[y["project"], y["cards"], y.get("_charge_t", y["t0"]), _rel_t1(y)]
+        live_rows: list = [[y.get("_fair_key", y["project"]), y["cards"], y.get("_charge_t", y["t0"]), _rel_t1(y)]
                      for y in self.S["jobs"] if not y["hold"] and y["project"] and y["cards"] > 0]
+        if pol.get("fair_scope"):
+            live_rows.extend(self.pruns)
         if live_rows:
             for p, v in _S.usage(live_rows, t, pol["hl"], default_min=_C.DEFAULT_CHARGE_MIN).items():
                 u[p] = u.get(p, 0.0) + v
@@ -232,13 +236,14 @@ class _SimRunner:
         cu = {p: v * d for p, v in self.cuse0.items()}
         for p, v in self.sim_cacc.value(t).items():
             cu[p] = cu.get(p, 0.0) + v
-        if cur_contended:
-            fut = [(y["project"], y["cards"], max(y["t0"], t), _rel_t1(y), [])
-                   for y in self.S["jobs"] if not y["hold"] and y["project"] and y["cards"] > 0 and (_rel_t1(y) is None or _rel_t1(y) > t)]
-            fut += [(row[0], row[1], max(row[2], t), row[3], [])
-                    for row in self.pruns if len(row) >= 4 and row[0] and row[1] > 0 and (row[3] is None or row[3] > t)]
-            if fut:
-                cu = _S.usage_cuse(fut, t, pol["hl"], base=cu, contended=True, default_min=_C.DEFAULT_CHARGE_MIN)
+        fut = [(y.get("_fair_key", y["project"]), y["cards"], max(y["t0"], t), _rel_t1(y), [])
+               for y in self.S["jobs"] if cur_contended and not y["hold"] and y["project"] and y["cards"] > 0
+               and (_rel_t1(y) is None or _rel_t1(y) > t)]
+        fut += [(row[0], row[1], max(row[2], t), row[3], [])
+                for row in self.pruns if _S.run_contended(row, cur_contended) and len(row) >= 4
+                and row[0] and row[1] > 0 and (row[3] is None or row[3] > t)]
+        if fut:
+            cu = _S.usage_cuse(fut, t, pol["hl"], base=cu, contended=True, default_min=_C.DEFAULT_CHARGE_MIN)
         return cu
 
     def _shadow(self, r):
@@ -270,7 +275,11 @@ class _SimRunner:
              "t1": _DP.dep_end(_DP.dep_keys(r), t, ends, dead) if r["hold"] and _DP.dep_keys(r) else t + d * 60 if d is not None else None,
              "after": [f for f in self.freed][:3] if t > r["since"] else [], **({"gang": r["gang"]} if r.get("gang") else {})}
         ends[(r["project"], r["name"])] = e["t1"]
-        yj = _S.apply_charge(r, S=S, cs=cs, t=t, end=e["t1"])
+        yj = _S.apply_charge(r, pol=self.pol, S=S, cs=cs, t=t, end=e["t1"])
+        if yj.get("fair_charge") is False:
+            yj["cards"] = 0.0
+        elif "fair_exempt_projects" in self.pol:
+            yj.update(fair_charge=True, pool=self.pol.get("pool"), fair_owner=self.pol["own"].get(r["project"]))
         yj.update(e, **_ps_job_meta(r))
         rc = _S.job_reclaim_events(yj, t, S, live_ram=self.sim_live_ram, tail_min=r.get("v_tail"), end_t=e["t1"], is_new=True)
         if rc:
@@ -405,7 +414,7 @@ class _SimRunner:
         if vrel_u:
             for y in S["jobs"]:
                 if y.get("vrel") and y["cards"] and y["project"]:
-                    self.sim_uacc.add(y["project"], y["cards"], y.get("_charge_t", y["t0"]), y["vrel"], cur_t)
+                    self.sim_uacc.add(y.get("_fair_key", y["project"]), y["cards"], y.get("_charge_t", y["t0"]), y["vrel"], cur_t)
                     y["cards"] = 0.0
         dirty = set(vrel_u)
         while True:
@@ -416,7 +425,7 @@ class _SimRunner:
                 for y in done:
                     rt1 = _rel_t1(y)
                     if not y["hold"] and y["project"] and y["cards"] > 0 and rt1 is not None and rt1 > y["t0"]:
-                        self.sim_uacc.add(y["project"], y["cards"], y.get("_charge_t", y["t0"]), rt1, cur_t)
+                        self.sim_uacc.add(y.get("_fair_key", y["project"]), y["cards"], y.get("_charge_t", y["t0"]), rt1, cur_t)
                 S["jobs"] = [y for y in S["jobs"] if not (_rel_t1(y) is not None and _rel_t1(y) <= cur_t)]
                 self.freed.extend([y["project"], y["name"]] for y in done if not y["hold"])
                 dirty |= {u for y in done if not y["hold"] for u in y["gpus"]}
@@ -430,18 +439,18 @@ class _SimRunner:
         if self.first_tick:
             self.first_tick = False
         else:
-            if self.cuse0 is not None and self.prev_contended and cur_t > self.prev_t:
+            if self.cuse0 is not None and cur_t > self.prev_t:
                 pt = self.prev_t
                 for y in self.S["jobs"]:
-                    if y["hold"] or not y["project"] or y["cards"] <= 0:
+                    if not self.prev_contended or y["hold"] or not y["project"] or y["cards"] <= 0:
                         continue
                     rt1 = _rel_t1(y)
                     e = cur_t if rt1 is None else min(cur_t, rt1)
                     if e > pt:
-                        self.sim_cacc.add(y["project"], y["cards"], pt, e, cur_t)
+                        self.sim_cacc.add(y.get("_fair_key", y["project"]), y["cards"], pt, e, cur_t)
                 for row in self.pruns:
                     p, n, a, b = row[:4]
-                    if not p or n <= 0:
+                    if not _S.run_contended(row, self.prev_contended) or not p or n <= 0:
                         continue
                     s0 = max(pt, a)
                     e = cur_t if b is None else min(cur_t, b)
@@ -691,14 +700,14 @@ class _SimRunner:
                     rt1 = _rel_t1(y)
                     e_c = t_jump if rt1 is None else min(t_jump, rt1)
                     if e_c > t:
-                        self.sim_cacc.add(y["project"], y["cards"], t, e_c, t_jump)
+                        self.sim_cacc.add(y.get("_fair_key", y["project"]), y["cards"], t, e_c, t_jump)
             _fluid_cacc_rows(self.sim_cacc, self.pruns, t, t_jump)
         keep_jobs = []
         for y in S["jobs"]:
             rt1 = _rel_t1(y)
             if rt1 is not None and rt1 <= t_jump:
                 if not y["hold"] and y["project"] and y["cards"] > 0 and rt1 > y["t0"]:
-                    self.sim_uacc.add(y["project"], y["cards"], y.get("_charge_t", y["t0"]), rt1, t_jump)
+                    self.sim_uacc.add(y.get("_fair_key", y["project"]), y["cards"], y.get("_charge_t", y["t0"]), rt1, t_jump)
             else:
                 keep_jobs.append(y)
         S["jobs"] = keep_jobs
@@ -764,6 +773,8 @@ class _SimRunner:
         return t_jump
 
     def _try_fluid_sim(self, rej_list, push):
+        if self.pol.get("fair_scope") or self.pol.get("fair_exempt_projects"):
+            return None
         got = self._fluid_collect_sim(rej_list)
         if got is None:
             return None

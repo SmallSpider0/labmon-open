@@ -645,6 +645,17 @@ class SimulateTest(MediumTest):
         self.assertNotIn("b1", out)
         self.assertEqual(stuck, {"a": "前面的 a1 不知道要跑多久（没估时也没有同类历史）", "b": "等 a1 腾出资源，它不知道要跑多久"})
 
+    def test_external_future_charge_only_if_source_contends(self):
+        pol = dict(self.m.POLICY, pool="a", own={"p": "x", "q": "y"}, fair_exempt_projects=[],
+                   fair_scope=dict(pools=["a", "b"], hosts={"a": ["t"], "b": ["u"]}, revision="v1"))
+        for contended, first in ((False, "p"), (True, "q")):
+            jobs = [self.q(p, [self.job(p, 28, 60)], project=p) for p in ("p", "q")]
+            peer = ("p", 1, self.now, self.now + 7200, [], 0, self.now, 0, True, "x", "b", None, "id", contended)
+            out, stuck = self.run_([(0, "g", 40000.0)], [], jobs, pol=pol, use={}, cuse={"q": 1}, peer_runs=[peer])
+            self.assertFalse(stuck)
+            self.assertEqual(out[first][0], 0)
+            self.assertEqual(sorted(x[0] for x in out.values()), [0, 60])
+
     def test_fair_share_and_weight(self):
         # 一张卡一次只放得下一个：a 近期用得多（5 卡·时），先排 b 的两个；a 权重 10 时按 用量÷权重 比，两边交替
         jobs = lambda p: [self.job(p + "1", 28.0, 60), self.job(p + "2", 28.0, 60)]

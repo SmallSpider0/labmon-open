@@ -232,10 +232,11 @@ def spec_key(r):
 
 
 class _PoolLedger:
-    """一个执行池的历史、在跑与模拟增量。只在这个池内比较公平份额。"""
+    """一个执行池的历史、在跑与模拟增量。竞争按本池判断，比较时合并同组来源。"""
 
     def __init__(self, now, pol, use, cuse, peer_runs, peer_wait):
-        self.now, self.pol = now, pol
+        self.now = now
+        self.pol: dict = pol
         if pol.get("owner_projects"):
             self.pol = dict(pol, owner_projects=frozenset(pol["owner_projects"]))
         self.use0, self.cuse0 = use or {}, cuse
@@ -247,8 +248,15 @@ class _PoolLedger:
         for row in peer_runs or ():
             self.add_run(row)
 
-    def add_run(self, row):
+    def add_run(self, row, *, future=False):
         if not (isinstance(row, (list, tuple)) and len(row) >= 4 and row[0]):
+            return
+        if future:
+            if not _P.fair_chargeable(self.pol, row[0]):
+                return
+        else:
+            row = _S.fair_run(row, self.pol)
+        if not row:
             return
         for part in _S.run_parts(row):
             if part[1] <= 0:
@@ -259,6 +267,8 @@ class _PoolLedger:
                 self.active_peer.append(part)
 
     def add_sim(self, job, project, cards, start, end):
+        if not _P.fair_chargeable(self.pol, project, job):
+            return
         # PS 调速时通过任务引用原地修正结束时间。
         job["_asim"] = [project, cards, start, end]
         self.active_sim.append(job["_asim"])
@@ -282,12 +292,14 @@ class _PoolLedger:
                 + [(row[0], row[1]) for row in self.active_peer if row[2] <= cur_t and (row[3] is None or row[3] > cur_t)])
 
     def _is_contended_at(self, cur_t, cur_cands):
+        if "external_contended" in self.pol:
+            return self.pol["external_contended"]
         pool = self.pol.get("pool")
         wp = _S.wait_gpu_projs(c for c in cur_cands if not c["s"]["L"].get("joint")
                               or (pool and c["s"]["L"].get("wait_pools", {}).get(c["name"]) == pool))
         if cur_t <= self.now + 1e-6 and self.pwait:
             wp |= self.pwait
-        return _S.contended_from(self.pol, self._cur_active_runs(cur_t), wp, now=cur_t)
+        return _S.contended_from(self.pol, self._cur_active_runs(cur_t), wp, now=cur_t, charged_runs=True)
 
     def _charge_contended(self, t, cu):
         fut = [(p, n, t, end, []) for p, n, start, end in self.active_sim if start <= t and (end is None or end > t)]
@@ -331,6 +343,11 @@ class _BacklogRunner:
             self.books[pid] = _PoolLedger(now, b["pol"], b["use"], b["cuse"], b["peer_runs"], b["peer_wait"])
         self.by_host = {h: self.books[host_pool[h]] if host_pool else self.local for h in views}
         self.exact = len(self.books) > 1 or any(L.get("joint") for L in lists)
+        self.fair_groups = {}
+        for book in self.books.values():
+            scope = book.pol.get("fair_scope")
+            if scope:
+                self.fair_groups.setdefault((tuple(scope["pools"]), scope["revision"]), []).append(book)
         self.live_ram, self.reasons, self.live_out = live_ram, reasons, live_out
         self.use_priv, self.priv_host = use_priv, priv_host
         self.private = {priv_host: priv_out} if priv_out is not None and priv_host else {}
@@ -452,7 +469,7 @@ class _BacklogRunner:
                 continue
             for row in v.get("plan_runs") or ():
                 if isinstance(row, (list, tuple)) and len(row) >= 4 and row[0] and row[1] and row[1] > 0:
-                    book.add_run(row)
+                    book.add_run(row, future=True)
         self.H = {h: _RoomHost(v, drop_book=h in has_priv) for h, v in views.items() if v}
         all_lists, priv_lists = list(self.lists), []
         for h in sorted(has_priv):
@@ -468,7 +485,7 @@ class _BacklogRunner:
                     if y.get("hold") or not y.get("project") or not _S._is_gpu_req(y) or (t1_y is not None and t1_y <= now):
                         continue
                     rc = y["cards"]
-                    if rc > 0:
+                    if rc > 0 and _P.fair_chargeable(book.pol, y["project"], y):
                         book.active_peer.append((y["project"], rc, now if y.get("t0") is None else y["t0"], t1_y, []))
         if self.exact:
             # 上一轮迭代的预测结束不能提前解锁本轮依赖。在跑任务按实测窗口推进。
@@ -1063,7 +1080,7 @@ class _BacklogRunner:
                     self.H[hid].memo.clear()
         self.prev_hold.pop((best["lkey"], i), None)
         cards_on = 0.0 if r["hold"] else _S.card_share(r["ngpu"], r["vram"], r["excl"], V.hw_vram, _S.snap_ngpus(S), r.get("util"))
-        yj = _S.apply_charge(x, u, cu if cur_contended else None, S=S, cs=cs, t=t, end=t1, cards=cards_on)
+        yj = _S.apply_charge(x, u, cu if cur_contended else None, pol=self.by_host[h_id].pol, S=S, cs=cs, t=t, end=t1, cards=cards_on)
         yj.update(_ps_job_meta(r, c_ref=x.get("c_ref") if x.get("c_ref") is not None else r.get("c_ref")))
         yj_rc = dict(yj, name=r["_bn"]) if r.get("_bn") else yj
         rc = _S.job_reclaim_events(yj_rc, t, S, live_ram=self.live_ram, tail_min=r.get("v_tail"), end_t=t1, is_new=True)
@@ -1293,7 +1310,9 @@ class _BacklogRunner:
             for b, rows in groups.items():
                 u, cu, cont = shares[b]
                 if not cont and rows and (b is book or not self.exact) and b._is_contended_at(t, rows):
-                    shares[b] = (u, b._charge_contended(t, cu) if cu is not None else None, True)
+                    if cu is not None:
+                        cu.update(b._charge_contended(t, cu))
+                    shares[b] = (u, cu, True)
             ranked = self._orders(t, groups, shares, tried)
         self._schedule_ramp(t, cands, push)
         if reasons is not None and (placed_owners or bar_fair) and tried:
@@ -1308,6 +1327,19 @@ class _BacklogRunner:
                         c["s"]["r_fair"] += 1
                         bumped.add(lk)
         return cands, groups, barriers
+
+    def _shares(self, t, groups):
+        """同组比较共用一对临时映射。轮内放行只向落机池追加运行，映射原地预记一次。"""
+        shares = {b: b._compute_share(t, rows) for b, rows in groups.items()}
+        for books in self.fair_groups.values():
+            u, cu = {}, {}
+            for book in books:
+                for dst, src in zip((u, cu), shares[book][:2]):
+                    for p, value in (src or {}).items():
+                        dst[p] = dst.get(p, 0.0) + value
+            for book in books:
+                shares[book] = (u, cu if book.cuse0 is not None else None, shares[book][2])
+        return shares
 
     def _tick(self, t, push):
         _check_budget()
@@ -1331,7 +1363,7 @@ class _BacklogRunner:
         cands = self._heads(t, push) if self.prune else self._collect_cands(t, push)
         groups = self._partition(cands)
         self.deferred = False
-        shares = {b: b._compute_share(t, rows) for b, rows in groups.items()}
+        shares = self._shares(t, groups)
         barriers = {}
         dispatched = bool(cands)
         if dispatched:
@@ -1350,7 +1382,7 @@ class _BacklogRunner:
             return bool(cands or self.wake)
         if not self._keep_going(t):
             return False
-        if self.exact or self.deferred or not dispatched:
+        if self.exact or self.local.pol.get("fair_exempt_projects") or self.deferred or not dispatched:
             return True
         u, cu, _ = shares[self.local]
         tj = self._try_fluid_bl(t, barriers, cands, u, cu, push)

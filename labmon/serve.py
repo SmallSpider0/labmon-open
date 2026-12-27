@@ -4453,6 +4453,8 @@ class Handler(BaseHTTPRequestHandler):
             if urp is not None and not isinstance(urp, str):
                 raise U.Denied(400, "user_root_prefix 要是字符串")
             extra_kw["user_root_prefix"] = urp
+        if "share_group" in body:
+            extra_kw["share_group"] = body["share_group"]
         if "admin_priority" in body:
             if not isinstance(body["admin_priority"], bool):
                 raise U.Denied(400, "admin_priority 要是布尔值")
@@ -4472,7 +4474,12 @@ class Handler(BaseHTTPRequestHandler):
         U.need_pool_manage(who, old_pm.get(pid, {}))
         out = save_pool(pid, label=label, hosts=hosts_in, members=members_in, exclusive=exclusive,
                         create=create, by=who.name, snap=snap, **extra_kw)
+        pm = list_pools()
+        previous = ((snap or {}).get("pool") or {}).get("pools") or ()
+        out["share_state"] = next((p.get("share_state", "pending") for p in previous if p.get("id") == pid), "pending")
         if out.get("changed"):
+            _invalidate_pool_scope(pid, old_pm, pm)
+            out["share_state"] = "pending"
             PO.tell_saved(out["pool"], create=create, old_pool=old_pm.get(pid), old_pools=old_pm, snap=snap)
             old_mw = (old_pm.get(pid) or {}).get("member_weights") or {}
             new_mw = (out.get("pool") or {}).get("member_weights") or {}
@@ -4505,11 +4512,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise U.Denied(400, str(exc)) from exc
             targets = [h for h in active_hosts() if h["id"] in cfg["active_hosts"]]
         if out["changed"]:
+            if cfg.get("share_group"):
+                _invalidate_pool_scope(pid, list_pools())
+                out["share_state"] = "pending"
             self.board.overview.wake_dirty()
-            results = O.sync_sched_now(targets)
-            failed = sum(not ok for ok, _ in results.values())
-            if failed:
-                out["msg"] += f"；配置已保存，{failed} 台主机待同步"
+            if not cfg.get("share_group"):
+                results = O.sync_sched_now(targets)
+                failed = sum(not ok for ok, _ in results.values())
+                if failed:
+                    out["msg"] += f"；配置已保存，{failed} 台主机待同步"
         log(f"算力池：{out['msg']}（{who.name}）")
         return self._json(200, out)
 
@@ -4526,6 +4537,7 @@ class Handler(BaseHTTPRequestHandler):
         U.need_pool_manage(who, old_pool or {})
         anchored_before = O.anchored_standalone_hosts(pid)
         msg = remove_pool(pid, force=force, by=who.name, snap=snap)
+        _invalidate_pool_scope(pid, old_pm, list_pools())
         for ah in anchored_before:
             O.clear_sent(str(ah["id"]))
         if old_pool:
@@ -6084,6 +6096,13 @@ COLAB_POOL_MANUAL_STOP_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/manual
 COLAB_POOL_RELEASE_CARD_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/cards/release")          # Colab 池池主一键释放空闲热卡（#1190）：POST
 COLAB_POOL_SYNC_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/sync")                           # Colab 池池主一键同步余额与会话（#1190）：POST
 AVATAR_PATH = re.compile(r"/api/avatar/([^/]+)")                                # 自定义头像读取（#458）：GET，必须已登录
+
+
+def _invalidate_pool_scope(pid, *maps):
+    """换组时旧组和新组都由下一轮批量采集同步，保存不串行等待远端。"""
+    from .config import pool_share_scope
+    for h in {h for pm in maps if pid in pm for p in pool_share_scope(pid, pm) for h in pm[p]["active_hosts"]}:
+        O.clear_sent(h)
 
 
 def _str_field(body: dict, key: str) -> str:

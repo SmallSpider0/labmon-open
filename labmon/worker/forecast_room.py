@@ -16,8 +16,8 @@ from .forecast_rate import (
 
 
 def _live_runs(snap, now, pol):
-    return [_S.run_row(y, y["cards"], _rel_t1(y), now) for y in snap["jobs"]
-            if not y["hold"] and _S.same_pool(y, pol.get("pool"))]
+    return [row for y in snap["jobs"] if not y["hold"] and _S.same_source(y, pol)
+            if (row := _S.fair_run(_S.run_row(y, y["cards"], _rel_t1(y), now), pol)) is not None]
 
 
 def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None, *, keep_owner=False):
@@ -263,6 +263,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
         kset |= {y.get("lane") or y.get("key") for y in done[nrun:] if y.get("gang")}
         if kset:
             items = items[:nrun] + [p for p in items[nrun:] if (p[1].get("lane") or p[1].get("key")) in kset] + [p for p in items[nrun:] if (p[1].get("lane") or p[1].get("key")) not in kset]
+    fair_jobs = {}
     jobs, kept_run, kept_b, ram_hint, est_t1, job_util, rec_map, vrel_idx, ps_d0_map, ps_k_map, ps_cr_map, proj_map, dk_cache = [], 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, {}
     live_cards, steps = {}, {}
     for pos_i, y in items:
@@ -306,6 +307,8 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
                 ps_cr_map[str(jidx)] = cr_w
         if isinstance(y.get("project"), str) and y["project"]:
             proj_map[str(jidx)] = y["project"]
+            if "fair_charge" in y:
+                fair_jobs[str(jidx)] = dict(_P.fair_fields(y), pool=y.get("pool"))
         if _live_map is not None:
             _live_map.append(pos_i)
         if nrun is None or pos_i < nrun:
@@ -320,7 +323,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
     hw_vram = (min((c.get("hw_total") or c.get("total") or 0.0) for c in S["cards"]) / 1024.0) if S["cards"] else None
     plan_runs = ([[y["project"], float(y["cards"]), y.get("t0"), y.get("t1")]
                   for y in done[nrun:]
-                  if not y.get("hold") and y.get("project") and _S._is_gpu_req(y)
+                  if y.get("fair_charge", True) and not y.get("hold") and y.get("project") and _S._is_gpu_req(y)
                   and (y.get("t1") is None or y["t1"] > now)]
                  if nrun is not None else [])
     er_pub = _norm_ext_reg(ext_reg)
@@ -362,6 +365,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
             **({"ps_d0": ps_d0_map} if ps_d0_map else {}),
             **({"ps_k": ps_k_map} if ps_k_map else {}),
             **({"ps_cr": ps_cr_map} if ps_cr_map else {}),
+            **({"fair_jobs": fair_jobs} if fair_jobs else {}),
             **({"proj": proj_map} if proj_map else {}),
             "tags": dict(S.get("tags") or {}), "os": S.get("os"), "jobs": jobs, "nrun": kept_run,
             **({"nkeep": kept_run + kept_b} if kept_b else {}),
@@ -562,6 +566,9 @@ class _RoomHost:
             if cr_n is not None:
                 extra_y["_ps_cr"] = cr_n
             pr_y = pr_map.get(str(n))
+            fair = (v.get("fair_jobs") or {}).get(str(n))
+            if fair:
+                extra_y.update(_P.fair_fields(fair), pool=fair.get("pool"))
             n_cards = live_cards.get(str(n))
             if y["hold"] or n in vr_set:
                 n_cards = 0.0

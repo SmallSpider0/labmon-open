@@ -1250,6 +1250,8 @@
   "feat_joint_claim_desc": "Shared pool hosts can receive per-list grants once the worker declares joint protocol support",
   "feat_pool_host_pref_label": "Joint queue placement",
   "feat_pool_host_pref_desc": "Choose a pool by project when all workers serving the queue support it",
+  "feat_pool_fair_scope_label": "Fair-share accounting across pools on the same disk",
+  "feat_pool_fair_scope_desc": "Shared pools can share usage data for fair-share scheduling when all active workers in the group declare protocol support",
   "feat_pool_claim_label": "Shared queue claiming",
   "feat_pool_claim_desc": "Claim tasks line by line from a GPU Pool or same-disk domain queue",
   "feat_quiet_offline_label": "Quiet offline mode",

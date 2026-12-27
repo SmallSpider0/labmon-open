@@ -403,6 +403,10 @@ class ForecastMixin:
         if not extra:
             return bl
         if "pools" in extra:
+            if "local_base" in extra:
+                use, cuse = extra["local_base"]
+                runs = [row for row in bl.peer_runs or () if len(row) <= 13]
+                bl = replace(bl, use=use, cuse=_S.usage_cuse(runs, sim.now, sim.pol["hl"], cuse), peer_runs=runs)
             return replace(bl, host_pool=extra["host_pool"], pools=extra["pools"])
         pol = extra["pol"]
         runs = list(extra["runs"]) + list(extra["fallback"]) + _live_runs(sim.snap, sim.now, pol)
@@ -1076,9 +1080,10 @@ class _ForecastRun(ForecastMixin):
             if k in shq and n:
                 shq[k]["more"] = n
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
-        use = _S.usage(peer_runs, now, pol["hl"], hist_use, default_min=_C.DEFAULT_CHARGE_MIN)
+        # 互通组在每个事件按同行实际时段重新衰减，不能提前衰减尚未发生的未来预记。
+        use = hist_use if pol.get("fair_scope") else _S.usage(peer_runs, now, pol["hl"], hist_use, default_min=_C.DEFAULT_CHARGE_MIN)
         own_past = _live_runs(sim_base, now, pol)
-        cuse = _S.usage_cuse(list(peer_runs) + own_past, now, pol["hl"], hist_cuse, contended=False)
+        cuse = _S.usage_cuse(list(peer_runs) + own_past, now, pol["hl"], hist_cuse, contended=None)
         waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(x, q["project"]) for q in list(qs) + [x for k, x in shl.items() if shq[k]["fc"]] for x in q["jobs"]}
         waits.update(fc.dependencies["running"])
         waits = {k: v for k, v in waits.items() if v}

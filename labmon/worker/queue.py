@@ -878,6 +878,21 @@ def launch_intent(root):
     return os.path.join(root, ".labmon-launching")
 
 
+def recover_fair(q, cur):
+    """首次状态写出前重启，按认领次数核对联合定位或按原五元组重读普通握手。"""
+    if q.get("joint"):
+        try:
+            item = _read_reg(_drain_path(cur[3], q["key"]))
+            attempt, meta = item["fair"][cur[0]]
+            return _P.fair_fields(meta) if attempt == cur[4] else {}
+        except _JOINT_ERRORS:
+            return {}
+    for line in _cur_lines(q["state"], strict=False):
+        if _parse_cur_line(line) == cur:
+            return _P.current_fair(line.split())
+    return {}
+
+
 def read_current(state, strict=False):
     """状态目录的 current：一行一个在跑的任务（`名称 PID 开始日期 开始时刻 [放行的主机 [a<attempt>]]`；并行清单有几行，#147；看板探针 probe.py 另读，放行的主机它也认，#95），
     返回 [(名称, PID, 开始的 epoch 秒, 放行的主机, attempt)]，没有为 []。旧读法（整个文件 split）读到的正是第一行。
@@ -1114,21 +1129,21 @@ def joint_binding(q, cur):
     raise OSError("联合认领已变化")
 
 
-def claim_try(q, name, host, t0, *, stack=None, cmd=None):
+def claim_try(q, name, host, t0, *, stack=None, cmd=None, fair=None):
     """启动方传入外层栈，租约锁与登记锁持续到握手结束。直接调用同样强制加锁。"""
     if not q.get("joint"):
-        return _claim_locked(q, name, host, t0, cmd)
+        return _claim_locked(q, name, host, t0, cmd, fair)
     try:
         with contextlib.ExitStack() as local:
             locks = stack if stack is not None else local
             locks.enter_context(_C.flock(os.path.join(_C.HOME, _P.LEASE_FILE), required=True, timeout=10))
             locks.enter_context(reg_lock(required=True, timeout=10))
-            return _claim_locked(q, name, host, t0, cmd)
+            return _claim_locked(q, name, host, t0, cmd, fair)
     except _JOINT_ERRORS:
         return None, "联合授权、锁或认领状态不可核实，这轮不放行", False
 
 
-def _claim_locked(q, name, host, t0, cmd):
+def _claim_locked(q, name, host, t0, cmd, fair):
     """共享清单认领一行（清单锁内，锁不上抛 OSError，唯一实现；claim 委托它）：
     锁内重读清单正文、current 与标记（这一轮开头读的都可能已过时：`labmon queue` 改清单、改 par 与别的主机认领都在同一把锁里），
     核对这一行还在清单里、没被领走、没标完（.done / .failed / .verify），全池已认领行数（current 的行数，含原地转来的旧行）小于清单此刻声明的 par；
@@ -1188,9 +1203,19 @@ def _claim_locked(q, name, host, t0, cmd):
         if joint:
             path = _drain_path(host, q["key"])
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            _C.write(path, json.dumps(dict(reg=q["_reg"], fences=q["_fences"])))
+            # 联合 current 固定九列，资格随已有本机定位保存，只保留仍在跑的认领。
+            item = dict(reg=q["_reg"], fences=q["_fences"])
+            if fair:
+                live = {c[0]: c[4] for c in parsed if c[3] == host}
+                previous = _read_reg(path).get("fair", {}) if live and os.path.exists(path) else {}
+                saved = {k: v for k, v in previous.items() if live.get(k) == v[0]}
+                saved[name] = [att, fair]
+                item["fair"] = saved
+            _C.write(path, json.dumps(item))
             line += " %s %d" % (q["_grant"]["pool"], q["generation"])
             _drop_joint_wait(q, name)
+        elif fair:
+            line += _P.fair_token(fair)
         _put_cur(st, lines + [line])
         return att, None, False
 

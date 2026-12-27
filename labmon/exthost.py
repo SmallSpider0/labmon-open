@@ -481,7 +481,7 @@ def _norm_weight_policy(
             U.need_pool_manage(who, pm[wp])
         if "member_weights" in data and data.get("member_weights") is not None:
             try:
-                checked_mw = check_member_weights(data.get("member_weights"), f"算力池 {wp}")
+                checked_mw = check_member_weights(data.get("member_weights"), f"算力池 {wp}", pool=pm[wp], preserve_ones=True)
             except ConfigError as e:
                 raise U.Denied(400, str(e)) from e
             current = pm[wp]["member_weights"]

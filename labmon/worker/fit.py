@@ -239,13 +239,15 @@ class FitHost:
                          "_until": float(u) if isinstance(u, (int, float)) and not isinstance(u, bool) else None})
         w, pol = self.view, self.pol
         sh = self.st.get("share") or {}
-        if not _S.same_pool(sh, pol.get("pool")):
+        if not _S.same_scope(sh, pol):
+            if sh.get("fair_scope") or pol.get("fair_scope"):
+                return "公平份额策略同步中"
             sh = {}
         use = {k: float(v) for k, v in (sh.get("use") or {}).items() if isinstance(v, (int, float))}
         cuse = {k: float(v) for k, v in sh["cuse"].items() if isinstance(v, (int, float))} if isinstance(sh.get("cuse"), dict) else None
         contended = sh.get("contended") if "contended" in sh else None
         w.peers(t, every=0)
-        all_runs = [row for row in (sh.get("run") or ()) if isinstance(row, (list, tuple)) and len(row) >= 4] + w.peer_runs(pol)
+        all_runs = [row for row in (sh.get("run") or ()) if isinstance(row, (list, tuple)) and len(row) >= 4] + w.peer_runs(pol, local=True)
         if cuse is not None:
             # 加入新请求 me 后用唯一 contended_from 重算竞争态：若因此从独用跃迁为竞争，经唯一 usage_cuse 补记同口径在跑任务的未来段
             wait_projs = (set(sh["wait"]) if isinstance(sh.get("wait"), list)
@@ -254,7 +256,7 @@ class FitHost:
             new_contended = bool(contended) or _S.contended_from(pol, all_runs, wait_projs, now=t)
             if not contended and new_contended:
                 fut_runs = [(row[0], row[1], max(row[2], t), row[3], [])
-                            for row in all_runs if row[0] and row[1] > 0 and (row[3] is None or row[3] > t)]
+                            for raw in all_runs if (row := _S.fair_run(raw, pol)) and row[0] and row[1] > 0 and (row[3] is None or row[3] > t)]
                 if fut_runs:
                     cuse = _S.usage_cuse(fut_runs, t, pol["hl"], base=cuse, contended=True, default_min=_C.DEFAULT_CHARGE_MIN)
             contended = new_contended

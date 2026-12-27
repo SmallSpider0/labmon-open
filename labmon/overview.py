@@ -72,7 +72,7 @@ from .store import USAGE_KEEP_S
 from .service import log
 from .worker_history import load_board_hist_resets, resource_history
 from .worker.pure import _rel_t1
-from .worker.pure import JOINT_KEY, joint_meta, CRASH_PREFIX, DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, consumes, crash_views, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, same_list, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
+from .worker.pure import FAIR_FIELDS, JOINT_KEY, joint_meta, CRASH_PREFIX, DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, consumes, crash_views, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, same_list, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
 from .workerctl import run_out, ssh
 
 if TYPE_CHECKING:
@@ -1023,6 +1023,14 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     pw_by_pool = {pid: F.pool_person_weights(p.get("member_weights"), fcfg, members=p, users_map=accounts)
                   for pid, p in (pool_map or {}).items() if p.get("member_weights")}
     caps = JT.worker_caps(snap or {})
+    fair = PO.fair_policies(pool_map, accounts, sw.get("owner") or {}, caps, fcfg)
+    # 先让所有有效成员回显期望版本，下一轮才一起切换记账范围。
+    shares = {h["id"]: (h.get("status") or {}).get("share") or {} for h in (snap or {}).get("hosts") or () if h.get("id")}
+    for doc in fair.values():
+        scope = doc.get("fair_scope")
+        if scope and any(shares.get(h, {}).get("fair_ready") != scope["revision"] or shares[h].get("pool") != pid
+                         for pid, members in scope["hosts"].items() for h in members):
+            del doc["fair_scope"]
     windows = {e.get("id"): (e.get("renew") or {}).get("forecast_window") for e in (snap or {}).get("hosts") or []}
     regs = (snap or {}).get("regs") or []
     borrow_st: list = []                  # 借用的要还状态（borrow.json）与项目可用范围：有借来的主机时才读，一轮一次
@@ -1034,7 +1042,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             borrow_st.append(B.state())
         return B.is_returning(hid, sts=borrow_st[0])
 
-    def scope(p: str) -> dict:
+    def project_scope(p: str) -> dict:
         if p not in scopes:
             scopes[p] = PJ.compute_scope(p, pool_map=pool_map)
         return scopes[p]
@@ -1078,6 +1086,9 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             h_jobs, h_prog = jobs, by_prog
             if standalone or is_member:
                 sh["allowed_projects"] = None
+        if hp:
+            for key, val in fair.get(hp["id"], {}).items():
+                sh[key] = [p for p in val if p in allowed] if allowed is not None and key in ("fair_exempt_projects", "fair_legacy_projects") else val
         owner_projs = _host_owner_projects(h)
         if hp and hp["id"] in priority_pools and admin_projs:
             owner_projs = sorted((admin_projs if allowed is None else admin_projs & allowed).union(owner_projs or ()))
@@ -1089,7 +1100,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             sh["standalone"] = True
         is_borrow = PJ._is_direct_borrow(h)
         claim = PO.claim_sources(h, pool_map or {}, regs, caps=caps.get(str(h["id"])) or (),
-                                 returning=is_borrow and returning(str(h["id"])), scope=scope, joint=joint)
+                                 returning=is_borrow and returning(str(h["id"])), scope=project_scope, joint=joint)
         sh.pop("joint", None)
         grants = [g for g in claim if "joint" in g and (allowed is None or g["project"] in allowed)]
         if grants:
@@ -1909,6 +1920,19 @@ def _recent_waits(hosts: list[dict], t: float) -> list[tuple[str, str, float]]:
     return [(hid, pid, w) for hid, pid, w in samples if pid and w is not None and _fin(w)]
 
 
+def _sched_competitors(pm, fcfg):
+    """总览只比较至少在一个来源有公平份额的人员，沿用现有跨池容量加权。"""
+    accounts = U._read()["users"]
+    names = U.people_of(accounts)
+    eligible = set()
+    for cfg in pm.values():
+        for row in PO.pool_shares(cfg, users_map=accounts, links=names):
+            person = F.account_person(row["user"], fcfg, users_map=accounts, names=names)
+            eligible.add(F.share_key(person))
+        eligible.update(F.pool_person_weights(cfg.get("member_weights"), fcfg, members=cfg, users_map=accounts, names=names))
+    return eligible
+
+
 def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | None = None, people: dict | None = None,
                pool_map: dict[str, dict] | None = None, fcfg: dict | None = None,
                totals_map: Mapping[str, Any] | None = None,
@@ -1995,8 +2019,15 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
     gpu_active_projs = gpu_run_projs | gpu_wait_projs
     by_pool_pw = {pid: s.get("person_weight") for pid, s in sh_by_pool.items()} if sh_by_pool else None
     eff_pw = _sched_person_weights(scope_hosts, eff_pool_map, fcfg, sh.get("person_weight"), by_pool_pw=by_pool_pw)
+    eligible = None
+    if eff_pool_map and any("fair_exempt_projects" in ps for ps in sh_by_pool.values()):
+        eligible = _sched_competitors(eff_pool_map, fcfg)
+        gpu_active_projs = {p for p in gpu_active_projs if keys.get(p) in eligible}
     active_pks = {keys[pid] for pid in gpu_active_projs if pid in keys}
-    fr = F.fair_rank_state(sh, keys, eff_pw, active_pks, gpu_run=gpu_run_projs, gpu_wait=gpu_wait_projs)
+    # 两个各自独用的池不会因全局汇总产生竞争。
+    local = len(pool_ids) <= 1
+    fr = F.fair_rank_state(sh, keys, eff_pw, active_pks, gpu_run=gpu_run_projs if local else None,
+                           gpu_wait=gpu_wait_projs if local else None, eligible_pks=eligible)
     contended = bool(fr["contended"])
     puse = fr["puse"]
     ranks = fr["ranks"]
@@ -2928,7 +2959,7 @@ def _keep_usage(
         # 追加独立主机历史转送（_hist_payload → hist_shared.json）所需估时与资源峰值字段（#114，旧行缺字段安全跳过）、累计用量口径字段（#1128），以及临时主机 accel/cu_rate（#395）、规格内存档位 mem_gb（#677）与临时 Agent 标记 eph（#739）
         if "pool" in r:
             row["pool"] = r["pool"]
-        for k in ("attempt", "shared", "joint", "generation", "c_spans", "c_gpu_s", "attempt_id", "min", "sus", "cards", "gpu_s", "cores_mean", "cpu_s", "est_min", "tag", "gpu", "gpu_models", "conc", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "mem_gb", "eph", "v_back", "v_tail"):
+        for k in ("attempt", "shared", "joint", "generation", *FAIR_FIELDS, "c_spans", "c_gpu_s", "attempt_id", "min", "sus", "cards", "gpu_s", "cores_mean", "cpu_s", "est_min", "tag", "gpu", "gpu_models", "conc", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "mem_gb", "eph", "v_back", "v_tail"):
             if r.get(k) is not None:
                 row[k] = r[k]
         row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)
