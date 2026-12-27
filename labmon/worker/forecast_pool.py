@@ -832,18 +832,18 @@ class _BacklogRunner:
                     self.rmemo[rk] = (V.ver, len(V.ends_at), abs_u, rt, V.until(t), t)
             if rt is not None:
                 cands_h[h] = rt
-        # 已确认资源受阻，但视界内推不出腾空时刻。照 admit 的未知 shadow 收紧回填，仍只留一台。
-        if not cands_h:
-            cands_h = dict.fromkeys(res_hosts, (1, 0))
         if key:
             self.ready[key] = cands_h
         return cands_h
 
     def _pick_barrier(self, x, t, sk_i, res_hosts, bk, barriers, best):
         """每台主机至多承接最高优先级屏障。"""
-        if best["s"]["host_pref"]:
-            res_hosts = _S.reservation_hosts(res_hosts, x["project"], self._host_policy)
         cands_h = self._reservation_times(x, t, sk_i, res_hosts)
+        if best["s"]["host_pref"]:
+            cands_h = _S.reservation_hosts(cands_h, x["project"], self._host_policy)
+        elif not cands_h and not best["s"]["L"].get("joint"):
+            # 非联合任务沿用未知时刻屏障。联合任务无候选时与真放行一样跳过预约。
+            cands_h = dict.fromkeys(res_hosts, (1, 0))
         h, wait = _S.pool_reservation(cands_h, self.prev_hold.get(bk) or ())
         if h is None:
             return

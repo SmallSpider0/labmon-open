@@ -320,9 +320,9 @@ class JointScaleTest(LargeTest):
 
 class SpilloverTest(SmallTest):
     @staticmethod
-    def runner(lanes, a, b, **kw):
+    def runner(lanes, a, b, *, cut_a=None, **kw):
         return forecast_pool._BacklogRunner(
-            T, lanes, {"a": view(*a), "b": view(*b)}, pol=policy("A", admin_prio=False),
+            T, lanes, {"a": view(*a, cut=cut_a), "b": view(*b)}, pol=policy("A", admin_prio=False),
             pools={"B": ledger(policy("B", admin_prio=True, owner_projects=["q"]))},
             host_pool={"a": "A", "b": "B"}, **kw)
 
@@ -360,6 +360,23 @@ class SpilloverTest(SmallTest):
                 self.assertEqual([h for h, v in runner.H.items() if v.reserved], [want])
             else:
                 self.assertEqual([(j["host"], j["t0"]) for j in runner.out], [("b", T)])
+
+    def test_reserve_priority_pool_when_regular_misses_cut(self):
+        lanes = [lane("k", "p", [task("pair", ngpu=2)]),
+                 lane("z", "p", [task("fill", dur=30, cut=36)], hosts=("b",))]
+        free = (0, 40)
+        runner = self.runner(lanes, [(15, 40), free], [(1, 40), free], cut_a=(20, False))
+        out, _ = runner.run()
+        jobs = {j["name"]: j for j in out}
+        self.assertEqual((jobs["pair"]["host"], jobs["pair"]["t0"]), ("b", T + 60))
+        self.assertEqual(jobs["fill"]["t0"], jobs["pair"]["t1"])
+
+    def test_no_joint_reservation_when_only_candidate_misses_cut(self):
+        lanes = [lane("k", "p", [task("pair", ngpu=2)])]
+        runner = self.runner(lanes, [(15, 40), (0, 40)], [(0, 40)], cut_a=(20, False))
+        runner._tick(T, [].append)
+        self.assertNotIn(("k", 0), runner.prev_hold)
+        self.assertFalse(runner.H["a"].reserved)
 
     def test_joint_tail_exact_and_non_joint_unchanged(self):
         for joint, want in (("k", "a"), (None, "b")):
