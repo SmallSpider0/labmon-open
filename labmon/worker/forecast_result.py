@@ -790,7 +790,7 @@ class ForecastMixin:
                 if is_prx and minutes is None:
                     ix = _S.hist_index(self.hist, getattr(self, "hist_resets", None), dur=True)
                     minutes = _P.admit_minutes(ix.admit, dict(h, project=q["project"], name=n))
-                hints = dict(h, admit_min=max(minutes or 0, h.get("admit_min") or 0, h.get("est_min") or 0) or None)
+                hints = dict(h, q=q, admit_min=max(minutes or 0, h.get("admit_min") or 0, h.get("est_min") or 0) or None)
                 jobs.append(self.job_spec(n, hints, est_r, dur_r, dk_r, cut_r, v_tail=_vtail_for(n, h), c_ref=cr_r))
             par, wpar, allowed, gpar, gpar_until, gpar_empty, par_lvl = q.get("par") or 1, None, q["gpus"], None, None, False, 0
             if par > 1 and not is_prx:

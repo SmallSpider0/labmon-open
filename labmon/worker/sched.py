@@ -2018,14 +2018,11 @@ def check_limits(ctx, lines):
     except (ImportError, AttributeError, OSError, TypeError, ValueError, KeyError) as exc:
         raise _OP._OpError(409, "请升级 worker 并等待时长策略和历史同步") from exc
     bad = []
-    observed = ctx.get("observed") or {}
     for name, cmd in lines:
         if _P.is_hold(name):
             continue
         hints = _P.job_hints(cmd)
         minutes = _P.admit_minutes(groups, dict(hints, project=ctx["project"], name=name))
-        if name in observed and minutes != observed[name]:
-            raise _OP._OpError(409, "时长依据已变化，请刷新后重试")
         if not accepts_job(ctx, hints, minutes):
             bad.append(name)
     if bad:

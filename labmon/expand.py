@@ -134,11 +134,13 @@ class _Scan:
         elig = PO.joint_eligibility(project, ids, hosts=self.hs, pool_map=self.pm, snap=self.snap, scope=lambda _: sc)
         if any(h["id"] in sc.get("borrowed_hosts", ()) and CF.home_key(h) == PO._dom_key(home) for h in self.hs):
             raise CF.ConfigError("可能失去借用主机代领")
+        limits = {p: self.pm[p].get("max_job_min") for p in ids if self.pm[p].get("max_job_min")}
         unready = None
         for hid in elig["hosts"]:
             e = self.hosts.get(hid, {})
             caps = self.caps.get(hid, ())
-            if e.get("stale") or e.get("lan_off") or e.get("error") or not e.get("worker_up"):
+            # 限长清单由 limit_context 选择在线候选，登记协议仍须整池支持。
+            if not limits and (not e.get("worker_up") or not CF.host_online(e)):
                 unready = "池内 worker 未就绪"
             elif not WP.joint_capable(caps) or WC.EXPAND_CAP not in caps:
                 unready = "请先升级池内所有 worker，再扩池"
@@ -147,7 +149,6 @@ class _Scan:
                            for o in (e.get("status") or {}).get("overrides") or [])):
                 raise CF.ConfigError(_REASONS["paused"])
         epoch = [self.data["epochs"].get(k) for k in [*ids, "project:" + project]]
-        limits = {p: self.pm[p].get("max_job_min") for p in ids if self.pm[p].get("max_job_min")}
         ctx = {}
         if limits and not unready:
             try:

@@ -90,6 +90,21 @@ class ExpandTest(JointWorkers, LargeTest):
         row, = self.preview()
         self.assertEqual(self.apply([row])[0]["status"], "expanded")
 
+    def test_offline_limit_target(self):
+        self.add("mixed")
+        self.refresh()
+        path = CF.hosts_file()
+        path.write_text(path.read_text().replace("[pools.B]", "[pools.B]\nmax_job_min=30"))
+        self.push()
+        snap = state.snapshot()
+        for e in snap["hosts"]:
+            if e["id"] == self.b.host:
+                e["worker_up"] = False
+        state.save_json(self.snapshot, snap)
+        row, = self.preview()
+        self.assertEqual(row["status"], "ready", row)
+        self.assertEqual(self.apply([row])[0]["status"], "expanded")
+
     def test_limit_reset_invalidates_preview(self):
         self.add("pending", "vram=2 est_min=25")
         self.refresh()

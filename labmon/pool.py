@@ -1516,10 +1516,14 @@ def limit_context(project: str, hosts: dict, pm: dict, entries: dict) -> dict:
         st = e.get("status") or {}
         limit = pm.get(pid, {}).get("max_job_min")
         rule = WP.job_policy(st, {"shared": pid})
-        if limit and (not limit_capable(e) or not st.get("job_limit_revision") or st.get("job_limit_error")
-                      or rule.get("max_job_min") != limit or (project in rule.get("job_limit_exempt_projects", ())) != exempt):
-            raise CF.ConfigError("请升级 worker 并等待单格时长策略同步")
+        if not e.get("worker_up") or not CF.host_online(e) or st.get("job_limit_error") or rule.get("max_job_min") != limit:
+            continue
+        if limit and (not limit_capable(e) or not st.get("job_limit_revision")
+                      or (project in rule.get("job_limit_exempt_projects", ())) != exempt):
+            continue
         targets[hid] = dict(pool=pid, limit=limit, revision=st.get("job_limit_revision"), cards=_card_limits(st))
+    if not targets:
+        raise CF.ConfigError("没有就绪的执行主机，请检查 worker 在线状态、版本和单格时长策略同步")
     return dict(job_limit=dict(project=project, exempt=exempt, targets=targets))
 
 
@@ -1536,7 +1540,7 @@ def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | Non
     for h in consumers:
         e = by_host.get(h) or {}
         st = e.get("status") or {}
-        if e.get("error") or e.get("stale") or not e.get("worker_up"):
+        if not e.get("worker_up") or not CF.host_online(e) or (context and h not in context["targets"]):
             offline = True
             continue
         totals = _card_limits(st) if gpu_n else []

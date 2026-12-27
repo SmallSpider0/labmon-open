@@ -1672,9 +1672,13 @@ def job_limits(project: str, target: dict, snap: dict, items: list[dict] | None 
     try:
         spec = PO.limit_context(project, hosts, pm, entries)
         if spec and items:
-            from .worker_history import precheck_jobs
-            ctx = spec["job_limit"]
-            ctx["observed"] = precheck_jobs(ctx, items, now())
+            from .worker import sched
+            # 看板用量缺少采集时的共享盘标识。这里只核声明下限，实测由写入端在锁内读取同盘全部来源。
+            for item in items:
+                job = item["job"]
+                minutes = job.get("est_min")
+                if minutes and not WP.is_hold(item["name"]) and not sched.accepts_job(spec["job_limit"], job, minutes):
+                    raise CF.ConfigError("任务没有同时满足硬件与单格时长上限的主机，请核实 est_min 或改投其他池")
         return spec
     except CF.ConfigError as exc:
         raise QueueError(409, str(exc)) from exc
