@@ -1172,6 +1172,72 @@ module.exports = function register(ctx) {
     clean(el(CE, "side").innerHTML, "#257 恶意池名侧栏");
     clean(el(CE, "tlctl").innerHTML, "#257 恶意池名时间线筛选");
   });
+  t("overview", "#1855 总览时间线与 groupHostsByPool 按算力池优先排序，未入池主机排在最后", () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    const base = JSON.parse(JSON.stringify(OV.hosts[0]));
+    const mkHost = (id, label, poolId, poolLabel) => {
+      const h = JSON.parse(JSON.stringify(base));
+      h.id = id; h.label = label; h.pool_id = poolId || null; h.pool_label = poolLabel || null;
+      h.worker_up = true; h.error = null;
+      h.status.info.gpus = [{i: 0, uuid: `GPU-${id}-0`, name: "GPU-X", used: 4000, total: 24576, util: 40}];
+      h.busy = [{i: 0, now: 40, m10: 40, h1: 40, cov: 3600}];
+      h.status.running = []; h.status.waiting = []; h.status.external = [];
+      return h;
+    };
+    // 交错配置：池 A 主机1 -> 未入池主机 -> 池 B 主机 -> 池 A 主机2
+    S.hosts = [
+      mkHost("srv-a1", "节点 A1", "alpha", "Alpha 池"),
+      mkHost("srv-u1", "独立 U1", null, null),
+      mkHost("srv-b1", "节点 B1", "beta", "Beta 池"),
+      mkHost("srv-a2", "节点 A2", "alpha", "Alpha 池"),
+    ];
+    S.pool = {
+      pools: [
+        {id: "alpha", label: "Alpha 池", host_id: "pool:alpha", total: 2, hosts: ["srv-a1", "srv-a2"], queue: {lists: 0, items: []}},
+        {id: "beta", label: "Beta 池", host_id: "pool:beta", total: 1, hosts: ["srv-b1"], queue: {lists: 0, items: []}},
+      ],
+    };
+    S.occ = {
+      "srv-a1": [{p: "proj-a", n: "run_a1", st: "run", g: [0], t0: NOW - 600, t1: NOW + 1800}],
+      "srv-a2": [{p: "proj-a", n: "run_a2", st: "run", g: [0], t0: NOW - 600, t1: NOW + 1800}],
+      "srv-b1": [{p: "proj-b", n: "run_b1", st: "run", g: [0], t0: NOW - 600, t1: NOW + 1800}],
+      "srv-u1": [{p: "proj-a", n: "run_u1", st: "run", g: [0], t0: NOW - 600, t1: NOW + 1800}],
+      "pool:alpha": [{p: "proj-a", n: "wait_alpha", st: "plan", g: [], pool_plan: true, gpu_n: 1, t0: NOW + 600, t1: NOW + 2400}],
+      "pool:beta": [{p: "proj-b", n: "wait_beta", st: "plan", g: [], pool_plan: true, gpu_n: 1, t0: NOW + 600, t1: NOW + 2400}],
+    };
+    const C = mkCtx(ovSrc, S, {hash: "#/", filename: "overview.js"});
+    // 1. groupHostsByPool 顺序：[池 A, 池 B, 其他主机]，且各池内部保持首次出现顺序
+    const grps = run(C, `groupHostsByPool(D.hosts).map(g => ({key: g.key, label: g.label, pool: g.pool, ids: g.hosts.map(h => h.id)}))`);
+    ok(JSON.stringify(grps) === JSON.stringify([
+      {key: "p:alpha", label: "Alpha 池", pool: true, ids: ["srv-a1", "srv-a2"]},
+      {key: "p:beta", label: "Beta 池", pool: true, ids: ["srv-b1"]},
+      {key: "", label: "其他主机", pool: false, ids: ["srv-u1"]},
+    ]), `groupHostsByPool 输出顺序错误：${JSON.stringify(grps)}`);
+    // 2. 总览时间线「全部」视图行顺序：池 A 主机 → Alpha 池待领 → 池 B 主机 → Beta 池待领 → 未入池主机
+    const tl = el(C, "tlbox").innerHTML;
+    const markers = ["srv-a1 卡 0", "srv-a2 卡 0", "Alpha 池 池待领", "srv-b1 卡 0", "Beta 池 池待领", "srv-u1 卡 0"];
+    const pos = markers.map(m => tl.indexOf(m));
+    ok(pos.every(i => i >= 0) && pos.every((i, idx) => idx === 0 || i > pos[idx - 1]),
+      `总览时间线「全部」视图渲染顺序错误：${JSON.stringify(markers.map((m, idx) => [m, pos[idx]]))}`);
+    // 3. 池筛选按钮顺序与总览/主机页分组头顺序一致
+    const ctl = el(C, "tlctl").innerHTML;
+    const btnPos = ['data-tlpool=""', 'data-tlpool="alpha"', 'data-tlpool="beta"', 'data-tlpool="__other__"'].map(m => ctl.indexOf(m));
+    ok(btnPos.every(i => i >= 0) && btnPos.every((i, idx) => idx === 0 || i > btnPos[idx - 1]),
+      `池筛选按钮顺序错误：${JSON.stringify(btnPos)}`);
+    const homeHtml = el(C, "view").innerHTML;
+    const hPos = ['data-pfold="tbl:alpha"', 'data-pfold="tbl:beta"', 'data-pfold="tbl:__other__"'].map(m => homeHtml.indexOf(m));
+    ok(hPos.every(i => i >= 0) && hPos.every((i, idx) => idx === 0 || i > hPos[idx - 1]),
+      `总览主机分组头顺序错误：${JSON.stringify(hPos)}`);
+    const hostsHtml = page(C, "#/hosts");
+    const hpPos = ['data-pfold="tbl:alpha"', 'data-pfold="tbl:beta"', 'data-pfold="tbl:__other__"'].map(m => hostsHtml.indexOf(m));
+    ok(hpPos.every(i => i >= 0) && hpPos.every((i, idx) => idx === 0 || i > hpPos[idx - 1]),
+      `主机页分组头顺序错误：${JSON.stringify(hpPos)}`);
+    // 4. 抽屉切台顺序与单主机页 showHost=false 不受影响
+    const hOrder = run(C, "hostOrder()");
+    ok(JSON.stringify(hOrder) === JSON.stringify(["srv-a1", "srv-a2", "srv-b1", "srv-u1"]), `hostOrder 顺序错误：${JSON.stringify(hOrder)}`);
+    const singleIds = run(C, "tlVisibleState(D.hosts, false).visHs.map(h => h.id)");
+    ok(JSON.stringify(singleIds) === JSON.stringify(["srv-a1", "srv-u1", "srv-b1", "srv-a2"]), `单主机模式应保持原序：${JSON.stringify(singleIds)}`);
+  });
   t("overview", "#367 全站分段条定宽 .bar-fill（无 gap/无 0% 细线/多段无溢出）与主机页实测条/记账竖标分离", () => {
     // 1. 唯一实现与 CSS 规范：segBar 在 common.js 只定义一次；.bar 与 .meter 去掉 gap: 2px，使用 .bar-fill 定宽 + inset 1px 分隔
     const ovDefs = defs(ovSrc, "segBar"), pgDefs = defs(pgSrc, "segBar");

@@ -2578,7 +2578,9 @@ function tlVisibleState(hs, showHost) {
   const showPoolFilter = !!(showHost && pGroups.some(g => g.pool) && pGroups.length > 1);
   const grpKey = g => g.pool ? g.id : "__other__";
   const pool = showPoolFilter && TL_POOL && pGroups.some(g => grpKey(g) === TL_POOL) ? TL_POOL : "";
-  const visHs = !showPoolFilter || !pool ? list : (pGroups.find(g => grpKey(g) === pool)?.hosts || list);
+  const visHs = !showPoolFilter || !pool
+    ? (showHost && pGroups.some(g => g.pool) ? pGroups.flatMap(g => g.hosts) : list)
+    : (pGroups.find(g => grpKey(g) === pool)?.hosts || list);
   const hostRows = visHs.map(h => {
     const oc = occRows(occOf(h.id), h.id), gs = h.status?.info?.gpus || [];
     return {h, oc, gs, cpu: oc.cpu, n: gs.length + (oc.cpu.length ? 1 : 0)};     // 纯 CPU 任务（#207）：有才动态追加 CPU 行，无则不画
