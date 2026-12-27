@@ -412,6 +412,8 @@ class DepsMixin(_C.WorkerHomeMixin):
                    or _P.override_hit(ovr, q["project"], None, kinds=("drain",)))
             ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {},
                   **({"joint": q["key"], "generation": q.get("generation"), "claimed": [x[0] for x in cl]} if q.get("joint") else {}),
+                  **({"admission": {n: h.get("admit_min", h.get("est_min")) for n, h in left}}
+                     if q.get("shared") or getattr(self, "_job_pol", {}).get("max_job_min") else {}),
                   **({"requirements": {n: _P.joint_spec(h, self.qest.get(q["key"], {}).get(n)) for n, h in left}}
                      if q.get("joint") or (q.get("_reg") or {}).get("auto_expand") else {}),
                   **({"shared": q["shared"]} if q.get("shared") else {}), **({"frozen": frozen} if frozen else {}), **({"verify": verify} if verify else {}),

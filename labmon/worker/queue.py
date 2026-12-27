@@ -13,6 +13,7 @@ from . import common as _C
 from . import osutil as _OS
 from . import ops as _OP
 from . import pure as _P
+from . import sched as _S
 
 def qslug(root, jobs):
     """登记文件名：目录末级名 + 清单路径 + 完整目录的短哈希（两个项目的子目录同名、清单路径也相同时不撞）。"""
@@ -286,24 +287,40 @@ def _resume(req):
         os.unlink(path)
 
 
-def _expand_specs(q, entries, active):
-    specs = set()
+def check_pending_limits(q, ctx):
+    if not ctx:
+        return
+    cur, done, failed, _, verify = _OP._locked_state(q["state"])
+    skip = cur | done | failed | verify
+    _S.check_limits(ctx, [(n, cmd) for n, cmd in parse_jobs(_C.read(q["jobs_path"], strict=True)) if n not in skip])
+
+
+def _expand_specs(q, entries, active, ctx=None, cache=None, sig=None):
+    groups = _S.limit_history(ctx, cache) if ctx else None
+    specs, deps = set(), set()
     for name, cmd in parse_jobs(_C.read(q["jobs_path"], strict=True)):
         if marked(entries, name) or name in active:
             continue
         spec = [0, 0] if _P.is_hold(name) else _P.joint_spec(hints(cmd))
         if len(spec) > 2:
             return spec[2], None
+        if ctx:
+            r = dict(hints(cmd), name=name, project=ctx["project"])
+            spec.extend([_P.admit_minutes(groups, r, deps) or 0, name])
         specs.add(tuple(spec))
+    if ctx and sig is not None:
+        rules = [r for r in (cache or {}).get("rules", ()) if r.get("dur") and r.get("project") == ctx["project"]]
+        sig.extend([list(_P.file_sig(q["jobs_path"], strict=True)),
+                    _P.sync_content_hash([rules, [(k, groups.get(k)) for k in sorted(deps)]])])
     return None, specs
 
 
-def _expand_check(req, q, old):
+def _expand_check(req, q, old, cache):
     _, path, prev = old[0]
     st = q["state"]
     sig = list(_P.file_sig(path, strict=True)) + [os.path.realpath(st), os.path.realpath(q["logs"])]
     if (prev.get("pool_locked") or prev.get("lease") or prev.get("stop") != req["reg"].get("stop")
-            or req["auto"] != (prev.get("auto_expand") is True) or req.get("sig", sig) != sig):
+            or req["auto"] != (prev.get("auto_expand") is True) or req.get("sig", sig)[:5] != sig):
         return {"refused": "changed"}
     try:
         entries = set(os.listdir(st))
@@ -321,14 +338,17 @@ def _expand_check(req, q, old):
     if ATTEMPTS in entries and any(type(n) is not int or n < 1 for n in _read_reg(os.path.join(st, ATTEMPTS)).values()):
         return {"refused": "busy"}
     active = {c[0] for c in cur}
-    refused, specs = _expand_specs(q, entries, active)
+    refused, specs = _expand_specs(q, entries, active, req.get("job_limit"), cache, sig)
     if refused:
         return {"refused": refused}
     if not specs:
         return {"refused": "empty"}
+    if req.get("sig", sig) != sig:
+        return {"refused": "changed"}
     if req["op"] == "preview":
         return dict(sig=sig, running=bool(cur), specs=sorted(specs))
-    if not specs.issubset(map(tuple, req["specs"])):
+    expected = set(map(tuple, req["specs"]))
+    if (specs != expected if req.get("job_limit") else not specs.issubset(expected)):
         return {"refused": "changed"}
     if req["op"] == "drain":
         if not cur:
@@ -343,7 +363,7 @@ def _expand_check(req, q, old):
 
 def _joint_batch(directory, req, until, clock):
     rows = []
-    index = None
+    index, cache = None, {}
     for item in req["items"]:
         try:
             if clock() >= until:
@@ -355,7 +375,7 @@ def _joint_batch(directory, req, until, clock):
                 row = {"cancelled": True}
             else:
                 index = index or _joint_index()
-                row = _joint_edit(directory, item, index, lambda: clock() < until)
+                row = _joint_edit(directory, item, index, lambda: clock() < until, cache)
         except _JOINT_ERRORS:
             row = {"refused": "error"}
         rows.append(row)
@@ -392,7 +412,7 @@ def _recover_expansion(req, path, index):
         return {"registered": rid, "state": os.path.realpath(q["state"])}
 
 
-def _joint_edit(directory, req, index=None, valid=None):
+def _joint_edit(directory, req, index=None, valid=None, cache=None):
     """持登记锁，空闲转换只接受看板已核实的原登记。重试逐字段确认，绝不重新初始化已有状态。"""
     reg, fences = req["reg"], req["fences"]
     meta = _P.joint_meta(reg["joint"])
@@ -446,7 +466,7 @@ def _joint_edit(directory, req, index=None, valid=None):
             if index:
                 if not valid() or joint_check(reg, fences) != q:
                     return {"refused": "changed"}
-                result = _expand_check(req, q, old)
+                result = _expand_check(req, q, old, cache)
                 if result:
                     return result
             os.makedirs(st, exist_ok=True)
@@ -463,6 +483,11 @@ def _joint_edit(directory, req, index=None, valid=None):
                 return {"refused": "changed"}
             if valid and not valid():
                 raise ValueError()
+            if not index and req.get("job_limit"):
+                try:
+                    check_pending_limits(q, req["job_limit"])
+                except _OP._OpError:
+                    return {"refused": "job_limit"}
             reply = _joint_install(q, path, reg, old, req.get("par"))
             if reply.get("registered") and req.get("pause"):
                 _resume(req)
@@ -737,7 +762,7 @@ def job_of(name, cmd):
     return dict(row_hints(name, cmd), name=name, cmd=cmd.strip())
 
 
-def next_jobs(q, busy=(), rows=None, skip_dead=None, return_dead=False):
+def next_jobs(q, busy=(), rows=None, skip_dead=None, return_dead=False, blocked=None):
     """清单的窗口（#147、#870）：按清单顺序取没有 .done / .failed / .verify、也不在跑（busy：这条清单此刻在跑的任务名）的前 par − 在跑数 行，[任务（job_of）]。
     同名的只认第一条（first_rows 同一口径：同名的后一条不会和它同时跑）。par=1 时就是以前的队首（不在跑时一行，在跑时没有，遇死依赖也照样占格挡住整条清单）。
     par > 1（含算力池/域共享并行清单）且给定固有不可自愈死依赖集合 skip_dead（{(项目, 任务), ...}，由 deps.dead_dep_closure 唯一计算）时：
@@ -760,7 +785,7 @@ def next_jobs(q, busy=(), rows=None, skip_dead=None, return_dead=False):
     need = max(0, par - len(busy_set))
     dead_set = skip_dead if (par > 1 and skip_dead) else None
     out, dead_out, seen = [], [], set()
-    if dead_set is None:
+    if dead_set is None and not (par > 1 and blocked):
         seen.update(busy_set)
         for name, cmd in rows:
             if len(out) >= need:
@@ -776,6 +801,7 @@ def next_jobs(q, busy=(), rows=None, skip_dead=None, return_dead=False):
     proj = q.get("project")
     busy_in_rows = sum(1 for name in first_rows(rows) if name in busy_set and not marked(ms, name))
     seen_busy = 0
+    reported = set()
     for name, cmd in rows:
         if len(out) >= need and (seen_busy + len(out) >= par or seen_busy >= busy_in_rows):
             break
@@ -786,15 +812,23 @@ def next_jobs(q, busy=(), rows=None, skip_dead=None, return_dead=False):
         if name in busy_set:
             seen_busy += 1
             continue
-        if (proj, name) in dead_set:
-            dead_out.append(job_of(name, cmd))
+        job = job_of(name, cmd)
+        if dead_set and (proj, name) in dead_set:
+            dead_out.append(job)
+            continue
+        code = blocked and blocked(job)
+        if code:
+            # 完整逐行证据留在 todo，等待表每种原因保留一行，避免全清单进入资源估计。
+            if code not in reported:
+                reported.add(code)
+                dead_out.append(job)
             continue
         if len(out) < need:
-            out.append(job_of(name, cmd))
+            out.append(job)
     return (out, dead_out) if return_dead else out
 
 
-def pick_window_indices(indices, jobs, project, par, cap, dead_deps=None):
+def pick_window_indices(indices, jobs, project, par, cap, dead_deps=None, blocked=None):
     """推演（simulate 与 backlog_sched 共用）按清单顺序挑并行窗口下标（唯一实现，#147、#870，与 next_jobs 同口径）：
     - par <= 1（串行清单）：不跳过死依赖，取前 cap 项；
     - par > 1（并行清单，含共享并行清单）：若给定不可自愈死依赖集合 dead_deps，
@@ -802,11 +836,13 @@ def pick_window_indices(indices, jobs, project, par, cap, dead_deps=None):
       正常 wait 行（含上游时长不明但未死的行）仍占格。
     返回 (win_indices, first_dead_idx)。"""
     n = max(0, int(cap))
-    if (par or 1) <= 1 or not dead_deps:
+    if (par or 1) <= 1 or not (dead_deps or blocked):
         return list(indices[:n]), None
     win, first_dead = [], None
     for i in indices:
-        if (project, jobs[i]["name"]) in dead_deps:
+        if blocked and blocked(jobs[i]):
+            continue
+        if dead_deps and (project, jobs[i]["name"]) in dead_deps:
             if first_dead is None:
                 first_dead = i
             continue
@@ -1129,21 +1165,39 @@ def joint_binding(q, cur):
     raise OSError("联合认领已变化")
 
 
-def claim_try(q, name, host, t0, *, stack=None, cmd=None, fair=None):
+def claim_try(q, name, host, t0, *, stack=None, cmd=None, fair=None, recheck=None):
     """启动方传入外层栈，租约锁与登记锁持续到握手结束。直接调用同样强制加锁。"""
     if not q.get("joint"):
-        return _claim_locked(q, name, host, t0, cmd, fair)
+        return _claim_locked(q, name, host, t0, cmd, fair, recheck)
     try:
         with contextlib.ExitStack() as local:
             locks = stack if stack is not None else local
             locks.enter_context(_C.flock(os.path.join(_C.HOME, _P.LEASE_FILE), required=True, timeout=10))
             locks.enter_context(reg_lock(required=True, timeout=10))
-            return _claim_locked(q, name, host, t0, cmd, fair)
+            return _claim_locked(q, name, host, t0, cmd, fair, recheck)
     except _JOINT_ERRORS:
         return None, "联合授权、锁或认领状态不可核实，这轮不放行", False
 
 
-def _claim_locked(q, name, host, t0, cmd, fair):
+def _claim_limit(q, host, name, cmd):
+    """没有启动回调的直接认领也只接受当前有效策略。"""
+    path = _C.Paths(host).sched
+    try:
+        doc = json.loads(_C.read(path, "{}") or "{}")
+        if not isinstance(doc, dict) or _S.limit_policy(path, doc, persist=False).get("job_limit_error"):
+            return False
+        rule = _P.job_policy(doc, q)
+        if not rule.get("max_job_min"):
+            return True
+        r = dict(hints(cmd), project=q["project"], name=name)
+        ix = _S.hist_index(_C.load_hist({}) or [], _C.load_hist_resets({}), dur=True)
+        r["admit_min"] = _P.admit_minutes(ix.admit, r)
+        return not _P.job_block(doc, r, q=q)
+    except (ValueError, TypeError, OSError, AttributeError):
+        return False
+
+
+def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
     """共享清单认领一行（清单锁内，锁不上抛 OSError，唯一实现；claim 委托它）：
     锁内重读清单正文、current 与标记（这一轮开头读的都可能已过时：`labmon queue` 改清单、改 par 与别的主机认领都在同一把锁里），
     核对这一行还在清单里、没被领走、没标完（.done / .failed / .verify），全池已认领行数（current 的行数，含原地转来的旧行）小于清单此刻声明的 par；
@@ -1165,9 +1219,11 @@ def _claim_locked(q, name, host, t0, cmd, fair):
             return None, "%s 已不在清单里" % name, True
         par = list_par(text)
         seen = {}
+        if cmd is not None and cmd != rmap[name].strip():
+            return None, "清单行已变化", True
+        if not (recheck() if recheck else _claim_limit(q, host, name, rmap[name])):
+            return None, "调度策略或时长依据已变化", True
         if joint:
-            if cmd is not None and cmd != rmap[name].strip():
-                return None, "清单行已变化", True
             lines, bindings, seen = _joint_state(q)
             parsed = list(bindings)
             if "paused" in os.listdir(st) or hints(rmap[name]).get("gang"):
@@ -1181,8 +1237,11 @@ def _claim_locked(q, name, host, t0, cmd, fair):
         hit = next((c for c in parsed if c[0] == name), None)
         if hit is not None:
             return None, "%s 刚被主机 %s 领走" % (name, hit[3] or "?"), True
-        if marked(set(os.listdir(st)), name):
+        markers = set(os.listdir(st))
+        if marked(markers, name):
             return None, "%s 刚标完" % name, True
+        if recheck and par == 1 and name != next((n for n in rmap if not marked(markers, n)), None):
+            return None, "串行队首已变化", True
         if len(lines) >= par:
             return None, "全池已有 %d 行在跑（par=%d），等有行收尾" % (len(lines), par), True
         af = os.path.join(st, ATTEMPTS)

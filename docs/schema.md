@@ -233,6 +233,12 @@
 | `users.json`（权限 `600`） | 看板账号与令牌哈希（令牌可带 `client_commit` / `client_seen`）。 |
 | `~/.config/labmon/notify.d/<账号>.toml`（权限 `600`） | 看板手机推送个人配置（唯一配置源，不进冷备）。 |
 
+### 共有池单格时长
+
+`[pools.<id>].max_job_min` 为可选正整数分钟。worker 在 `caps` 声明 `joblimit1`。`sched.json` 下发 `max_job_min`、`job_limit_exempt_projects`、`job_limit_revision` 和有效截止秒 `job_limit_until`。借用单池来源在 `claim[]` 携带对应上限和豁免集合。`sched.json.limit` 在重启后保留保护标记。
+
+内部状态用 `job_limit_error` 表达策略不可用，`todo[].admission` 按任务存准入分钟，`plan_meta.job_limits` 用于校验参与推演的策略版本。对外只展示可见池上限、同步状态和等待短码，详见 [API](api.md)。
+
 ### 主机清单扩展字段（`hosts.toml`）
 
 `[[hosts]]` 除基础 SSH 字段外，支持以下可选字段：

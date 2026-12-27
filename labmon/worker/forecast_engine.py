@@ -121,6 +121,7 @@ class _SimRunner:
         self.pruns, self.pwait = [r for raw in peer_runs or () if (r := _S.fair_run(raw, self.pol)) is not None], set(peer_wait or ())
         self.reasons, self.live_out, self._ext_adj = reasons, live_out, _ext_adj
         S = self.S = sim_snapshot(snap, cut, self.gangs, first, owner_extra=owner_extra, keep_owner=keep_owner)
+        S["pol"] = self.pol
         if ext_reg is not None:
             nr = _norm_ext_reg(ext_reg)
             if nr:
@@ -493,7 +494,11 @@ class _SimRunner:
                         push(e)
             rem = [i for i in range(len(q["jobs"])) if i not in self.put[k]]
             win_par = par_q if (eff_gpar_empty and eff_wpar is not None) else (eff_wpar or par_q)
-            win, first_dead = _Q.pick_window_indices(rem, q["jobs"], q["project"], par_q, win_par - busy.get(k, 0) - xb, self.dset)
+            def blocked(job):
+                return _P.job_block(self.pol, job, q["project"], q)
+            limited = _P.job_policy(self.pol, q).get("max_job_min") or self.pol.get("job_limit_error")
+            win, first_dead = _Q.pick_window_indices(rem, q["jobs"], q["project"], par_q, win_par - busy.get(k, 0) - xb,
+                                                      self.dset, blocked if limited else None)
             if first_dead is not None and k not in self.dead_blocked:
                 self.dead_blocked[k] = dict(q["jobs"][first_dead], project=q["project"])
             if win:
@@ -509,7 +514,7 @@ class _SimRunner:
                     else:
                         rs = q["since"] if not self.init_done else t
                     self.row_since[k][i] = rs
-                r = dict(r_job, key=_Q.run_key(q, r_job["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"],
+                r = dict(r_job, shared=q.get("shared"), key=_Q.run_key(q, r_job["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"],
                          since=rs, allowed=eff_allowed, par=q.get("par") or 1, par_lvl=q.get("par_lvl") or 0, gpar=eff_gpar,
                          wpar_lim=eff_wpar if (eff_gpar_empty and eff_wpar is not None) else None,
                          gpar_empty=bool(eff_gpar_empty and eff_wpar is not None),
@@ -639,6 +644,8 @@ class _SimRunner:
             if eff_par <= 0:
                 continue
             r0 = q["jobs"][rem[0]]
+            if _P.job_block(pol, r0, q["project"], q):
+                return None
             dk0 = _DP.dep_keys(r0, q["project"])
             if dk0:
                 d0 = _DP.dep_end(dk0, self.row_since[k].get(rem[0], q["since"]), self.ends, self.dead)

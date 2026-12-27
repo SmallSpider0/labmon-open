@@ -114,6 +114,9 @@ def shared_key(phid):
     return "%s/%s" % (phid, SHARED_SUB)
 
 
+JOB_LIMIT_CAP = "joblimit1"
+HIST_N = 5
+JOB_LIMIT_CODES = ("job_time_unknown", "job_too_long")
 JOINT_CAP = "joint1"
 HOST_PREF_CAP = "hpref1"
 FAIR_SCOPE_CAP = "fair_scope1"
@@ -1729,6 +1732,122 @@ JOINT_ERRORS = {
 }
 
 
+def ran_ok(h):
+    return h.get("rc") == "0" or (h.get("rc") is None and h.get("kind") == "slot")
+
+
+def hist_keys(h, kinds, proj):
+    bn = base_name(h.get("name") or "") if "name" in kinds or "tag_name" in kinds else None
+    out = []
+    for kind in kinds:
+        if kind == "tag_name":
+            out.append(("tag_name", proj, h.get("tag"), bn))
+        elif kind == "tag":
+            out.append(("tag", proj, h.get("tag")))
+        elif kind == "name":
+            out.append(("name", proj, bn))
+        else:
+            out.append(("queue", h.get("root"), h.get("queue")))
+    return out
+
+def admit_keys(r):
+    if r.get("project"):
+        for k in hist_keys(r, ("name", "tag"), r["project"]):
+            if k[2]:
+                yield k
+
+
+def add_admit_sample(groups, h):
+    """只收明确归属的成功实测，乱序追加仍按结束时刻保留最近窗口。"""
+    m = h.get("min")
+    if not (_fin(m) and m > 0 and ran_ok(h) and h.get("name") and h.get("project")) or any(
+            h.get(k) for k in ("requeued", "fenced", "void", "oom")) or is_hold(h["name"]):
+        return
+    for k in admit_keys(h):
+        rows = groups.setdefault(k, [])
+        t = h.get("t1") or h.get("e") or 0
+        if not _fin(t):
+            continue
+        i = len(rows)
+        while i and rows[i-1][0] > t:
+            i -= 1
+        rows.insert(i, (t, m))
+        if len(rows) > HIST_N:
+            rows.pop(0)
+
+
+def admit_minutes(groups, r, deps=None):
+    m = r.get("est_min")
+    value = m if _fin(m) and m > 0 else 0
+    for k in admit_keys(r):
+        if deps is not None:
+            deps.add(k)
+        for _, minutes in groups.get(k, ()):
+            value = max(value, minutes)
+    return value or None
+
+
+def job_limit_hit(limit, exempt, hold, admit_min):
+    if limit is None or exempt or hold:
+        return None
+    if not _fin(admit_min) or admit_min <= 0:
+        return "job_time_unknown"
+    if admit_min > limit:
+        return "job_too_long"
+    return None
+
+
+def limit_revision(d):
+    """主机和代领来源的有效规则摘要，不含续期时间。"""
+    def rule(c):
+        return (c.get("pool"), c.get("max_job_min"), c.get("job_limit_exempt_projects"))
+    return sync_content_hash([rule(d), [rule(c) for c in d.get("claim") or () if c.get("max_job_min")]])[:24]
+
+
+def valid_limit(d, now):
+    if not isinstance(d, dict) or not isinstance(d.get("claim", []), list) or not all(
+            isinstance(c, dict) for c in d.get("claim", [])):
+        return False
+    exp = d.get("job_limit_until")
+    if not _fin(exp) or exp <= now or d.get("job_limit_revision") != limit_revision(d):
+        return False
+    for c in [d] + list(d.get("claim") or ()):
+        if "max_job_min" not in c:
+            continue
+        m, ps = c["max_job_min"], c.get("job_limit_exempt_projects")
+        if not (type(m) is int and 0 < m < 2**53 and isinstance(ps, list) and all(isinstance(p, str) for p in ps)):
+            return False
+    return True
+
+
+def limit_view(pol, status=False):
+    """只转发推演所需的规则。"""
+    view = {k: pol[k] for k in ("max_job_min", "job_limit_exempt_projects", "job_limit_revision", "job_limit_error") if k in pol}
+    sources = [{k: c[k] for k in ("pool", "max_job_min", "job_limit_exempt_projects")}
+               for c in pol.get("claim") or pol.get("job_limit_sources") or () if c.get("max_job_min")]
+    if sources:
+        view["job_limit_sources" if status else "claim"] = sources
+    return view
+
+
+def job_policy(pol, q):
+    """借用代领指定单池时继承来源，域任务按执行机。"""
+    source = (q or {}).get("shared")
+    if source and source != DOMAIN and source != pol.get("pool"):
+        for c in pol.get("claim") or pol.get("job_limit_sources") or ():
+            if c.get("pool") == source and c.get("max_job_min"):
+                return c
+    return pol
+
+
+def job_block(pol, r, project=None, q=None):
+    rule = job_policy(pol, q or r.get("q") or r)
+    if pol.get("job_limit_error"):
+        return "job_policy"
+    return job_limit_hit(rule.get("max_job_min"), (project or r.get("project")) in rule.get("job_limit_exempt_projects", ()),
+                         r.get("hold") or is_hold(r.get("name")), r.get("admit_min", r.get("est_min")))
+
+
 def joint_spec(h, est=None):
     """联合规格。前两项保留卡数和声明下限，只有限制型号或需要画像时附加判定。"""
     count, floor = h["ngpu"], h.get("vram") or 0
@@ -1759,7 +1878,7 @@ def job_spec(info, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
             extra["joint_error"] = JOINT_ERRORS[spec[2]]
     u_val = _positive_util(est.get("util")) if isinstance(ngpu, int) and ngpu > 0 else None
     cr_val = _norm_cr_spec(c_ref) if isinstance(ngpu, int) and ngpu > 0 else None
-    return {**extra, "name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,
+    return {**extra, "admit_min": h.get("admit_min", h.get("est_min")), "name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,
             "share_gpu": share_gpu, "cpus": 0 if hold else est["cpus"], "cpu_src": est["cpu_src"],
             "tag": h["tag"], "dur": dur, "durk": durk, "cut": dur and dur * DUR_MARGIN if cut is None else cut, "hold": hold, "deps": h["deps"], "deps_any": h["deps_any"], "gang": h.get("gang"),
             **({"util": u_val} if u_val is not None else {}),
@@ -2007,7 +2126,7 @@ def shared_wait_tier(cw):
     使异构混池中可认领主机（如 4 卡机）严格优先于少卡机 nofit / 单机 miss / held，防等待原因污染。"""
     if not isinstance(cw, dict):
         return 3
-    if cw.get("held") or cw.get("miss") or str(cw.get("why") or "").startswith("缺本地文件"):
+    if cw.get("code") in JOB_LIMIT_CODES or cw.get("held") or cw.get("miss") or str(cw.get("why") or "").startswith("缺本地文件"):
         return 3
     dep = cw.get("dep")
     if dep in DEAD_DEPS:
@@ -2035,7 +2154,9 @@ def job_hints(cmd):
     tail = s[len(job_body(s)):]
     resources = tail or s
     f = lambda k: re.search(r"(?<![\w-])%s=(\d+(?:\.\d+)?)" % k, resources)
-    v, r, e, c = f("vram"), f("ram"), f("est_min"), f("cpus")
+    v, r, c = f("vram"), f("ram"), f("cpus")
+    e = re.search(r"(?<![\w-])est_min=(\d+(?:\.\d+)?)(?=$|[\s,;])", resources)
+    minutes = float(e.group(1)) if e else None
     t, x = re.search(r"(?<![\w-])tag=([\w.-]+)", resources), re.search(r"(?<![\w-])excl(?:usive)?=(gpu|host|none)\b", resources)
     io = re.search(r"(?<![\w-])io=(heavy|light)\b", resources)
     gg = re.search(r"(?<![\w-])gang=([\w.-]+)(?::(\d+))?", tail)
@@ -2059,7 +2180,7 @@ def job_hints(cmd):
     hm_val = (hm_m.group(1).lower() in ("1", "true", "yes")) if hm_m else None
     return {"ngpu": ngpu, "vram": vram, "ram": float(r.group(1)) if r else 0.0,
             "tag": t.group(1) if t else None, "excl": effective_excl(ngpu, raw_excl, share_gpu),
-            "share_gpu": share_gpu, "est_min": float(e.group(1)) if e else None,
+            "share_gpu": share_gpu, "est_min": minutes if minutes is not None and _fin(minutes) and minutes > 0 else None,
             "cpus": float(c.group(1)) if c else None, "io": io.group(1) if io else None,
             "gpu": gpu_v, "high_mem": hm_val,
             **({"gpu_conflict": True} if gpu_bad or len(gpu_values) > 1 else {}),
@@ -3646,6 +3767,8 @@ def parse_iso_time(s, tz_offset=None):
 # ---------- 等待状态唯一短码/短标签与所需卡数提取（#859，看板/脱敏/前端共用，Python 3.8 纯标准库） ----------
 # 每项：(状态短码, 短标签, 色调 bad|warn|info|mute, 普通用户匿名占位安全短文案——绝不含项目名/任务名/路径/主机名)
 WAIT_STATES = (
+    ("job_time_unknown", "缺少时长", "bad", "请填写 est_min 或选择不限时长的算力池"),
+    ("job_too_long", "超过时长上限", "bad", "预计运行时长超过当前池允许值"),
     ("dep_fail", "依赖失败", "bad", "前置依赖失败或成环"),
     ("miss", "缺文件", "bad", "缺少依赖文件"),
     ("lease", "超租期", "bad", "截止前跑不完"),
@@ -3718,6 +3841,8 @@ def wait_state(w):
         return "paused"
     if dep == "wait" or w.get("wait") or "等依赖" in why or (why.startswith("等 ") and ("跑完" in why or "跑成功" in why or ("/" in why and not why.startswith("等 /")))):
         return "dep"
+    if code in JOB_LIMIT_CODES:
+        return code
     if w.get("backlog"):
         return "backlog"
     if code in _NOFIT_CODES or why.startswith("放不下") or "没有放得下的卡" in why or "看不到 GPU" in why or "本机无可用 GPU" in why:

@@ -1,0 +1,117 @@
+"""共有池限长配置、真实路由与采集。"""
+import json
+import time
+from types import SimpleNamespace
+from unittest import mock
+
+from labmon import collect, config as CF, overview, pool, projects, state, users
+from labmon.worker import common, pure
+from tests.fixtures import fake_status, memory_request, make_token
+from tests.sizes import MediumTest, SmallTest
+from tests.test_joint import JointBase
+
+
+class SettingsTest(JointBase, SmallTest):
+    def save(self, **kw):
+        return CF.save_pool("A", hosts=["nodeA"], members=["u1"], **kw)["pool"]
+
+    def test_three_states(self):
+        self.assertNotIn("max_job_min", self.save())
+        self.assertEqual(self.save(max_job_min=45)["max_job_min"], 45)
+        self.assertEqual(self.save()["max_job_min"], 45)
+        self.assertEqual(pool.manage_data({})["pools"][0]["max_job_min"], 45)
+        for bad in (False, True, 0, -1, 1.0, "60", 2**53, float("inf")):
+            with self.assertRaises(CF.ConfigError):
+                self.save(max_job_min=bad)
+            self.assertEqual(CF.pools()["A"]["max_job_min"], 45)
+        self.assertNotIn("max_job_min", self.save(max_job_min=None))
+        path = CF.hosts_file()
+        path.write_text(path.read_text().replace("[pools.A]", '[pools.A]\nowner="u1"'))
+        with self.assertRaisesRegex(CF.ConfigError, "个人"):
+            self.save(max_job_min=1)
+
+    def test_worker_and_scope(self):
+        self.save(max_job_min=20, admin_priority=False)
+        for pid, owner in (("alpha", "u0"), ("beta", "u0"), ("legacy", None)):
+            projects.put_config(pid, f'id = "{pid}"\n', owner=owner)
+        projects.set_compute("beta", ["pool:B"], "u0")
+        h = CF.active_hosts()[0]
+        snap = dict(hosts=[dict(id=h["id"], status=dict(caps=list(common.CAPS)))])
+        doc = overview._to_worker([], time.time(), {}, snap)[1](h)["sched.json"]
+        self.assertEqual(doc["job_limit_exempt_projects"], ["alpha"])
+        self.assertNotIn("owner_projects", doc)
+        self.assertTrue(pure.valid_limit(doc, time.time()))
+        old = overview._to_worker([], time.time(), {}, {})[1](h)["sched.json"]
+        self.assertEqual((old["allowed_projects"], old["claim"]), ([], []))
+        self.assertNotIn("joint", old)
+
+    def test_capacity_intersection(self):
+        def entry(n, limit):
+            return dict(worker_up=True, status=dict(max_job_min=limit, info=dict(gpus=[dict(total=48000)] * n)))
+        entries = {"a": entry(2, 30), "b": entry(1, None)}
+        def code(m, n):
+            return pool.joint_capacity(entries, entries, n, 2, 1, project="p", name="j", admit_min=m)[0]
+        self.assertIsNone(code(30, 2))
+        self.assertEqual(code(30.001, 2), "job_too_long")
+        self.assertIsNone(code(120, 1))
+        entries.pop("b")
+        self.assertEqual(code(None, 0), "job_time_unknown")
+        self.assertEqual(code(50, 0), "job_too_long")
+
+    def test_two_distinct_rounds(self):
+        q = dict(id="lane", project="p", host="a", jobs="q")
+        st = dict(max_job_min=30)
+        work = dict(wst={"a": dict(status=st, worker_up=True)}, joint_nofit={})
+        def cycle(t):
+            alerts = []
+            work.update(worker_board_t=t, previous_nofit=work["joint_nofit"], joint_nofit={})
+            jobs = [dict(id="j", status="queued", ngpu=0, plan=dict(t0=1))]
+            collect._joint_limits(q, {}, jobs, dict(jobs=[dict(name="j", cmd="run # est_min=45")]), work, alerts, t)
+            return jobs[0], alerts
+        initial, notices = cycle(1)
+        self.assertIsNone(initial["plan"])
+        self.assertNotIn("blocked_why", initial)
+        self.assertFalse(notices)
+        self.assertFalse(cycle(1)[1])
+        job, notices = cycle(2)
+        self.assertTrue(job["blocked_why"])
+        self.assertEqual(notices[0]["key"], "job_limit:lane")
+        st["max_job_min"] = 45
+        self.assertFalse(cycle(3)[1])
+        self.assertFalse(work["joint_nofit"])
+
+    def test_view_order(self):
+        st = dict(max_job_min=1, job_limit_exempt_projects=["private"], job_limit_revision="version",
+                  todo=[dict(project="p", jobs=["j"], admission={"j": 88})])
+        h = dict(id="a", status=st)
+        for admin in (True, False, False, True):
+            view = users._clean_host(h, {"p"}, admin=admin)
+            self.assertNotIn("private", json.dumps(view))
+            self.assertNotIn("admission", json.dumps(view))
+        self.assertEqual(st["todo"][0]["admission"], {"j": 88})
+
+
+class SaveRouteTest(JointBase, MediumTest):
+    def test_save_route(self):
+        admin = make_token("u0")
+        body = dict(id="A", hosts=["nodeA"], members=["u1"], max_job_min=True)
+        board = SimpleNamespace(overview=mock.Mock(), shutdown_ev=mock.Mock(is_set=lambda: False),
+                                min_client_commit=None, ephemeral_urls=[], secure=False, projects={})
+        def send():
+            status, _, raw = memory_request("/api/pools/save", admin, body=body, board=board)
+            return status, json.loads(raw)
+        self.assertEqual(send()[0], 400)
+        body.update(max_job_min=20)
+        self.assertEqual(send()[0], 409)
+        h = CF.active_hosts()[0]
+        now = time.time()
+        doc = fake_status(t=now, host=h["id"], caps=list(common.CAPS))
+        raw = ("\n" + overview.SEP + "\n").join([json.dumps(doc), "", "", str(int(now)), "", "", "", "", ""])
+        entry = overview._host_entry(h, raw, None, False, None, state.state_dir(), now)
+        overview._annotate(entry, h, [], {}, {}, now)
+        state.save_json(state.state_dir() / "snapshot.json", dict(hosts=[entry]))
+        code, saved = send()
+        self.assertEqual(code, 200, saved)
+        self.assertEqual(saved["job_limit_status"], "pending")
+        body.update(max_job_min=None)
+        self.assertIsNone(send()[1]["max_job_min"])

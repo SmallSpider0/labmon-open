@@ -473,6 +473,8 @@ def compute_view(pid: str, *, who: Actor | None = None, hosts: list[dict] | None
         "configured": cfg,
         "static_hosts": sc["static_hosts"],
         "pools": sc["pools"],
+        **({"pool_job_limits": limits} if (limits := {i: pool_map[i]["max_job_min"] for i in sc["pools"]
+                                                     if pool_map[i].get("max_job_min")}) else {}),
         **PO.submission_options(groups, ready),
         "colab_pools": sc["colab_pools"],
         "pool_hosts": sc["pool_hosts"],

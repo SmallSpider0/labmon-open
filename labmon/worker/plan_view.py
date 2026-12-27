@@ -7,7 +7,7 @@ def digest(value):
     return P.sync_content_hash(value)[:24]
 
 
-def metadata(host, planner, inputs, now, previous, reason=None):
+def metadata(host, planner, inputs, now, previous, reason=None) -> dict:
     """时间戳给轮次定下界，同一时刻重新求解也要递增。"""
     epoch = max(int(now * 1000000), previous + 1)
     component = digest(sorted(inputs))
@@ -159,7 +159,9 @@ def _candidate(h, st, members, now, offline):
     at = P._num(meta.get("computed_at")) or 0
     inputs = meta.get("input_versions") or {}
     peers = st.get("plan_peers") or {}
-    if (any(k not in members or k in offline or (versioned and P._fin(t) and at - t > C.STATUS_STALE_S)
+    if (any(v != members.get(k, {}).get("job_limit_revision") or members.get(k, {}).get("job_limit_error")
+            for k, v in (meta.get("job_limits") or {}).items()) or
+            any(k not in members or k in offline or (versioned and P._fin(t) and at - t > C.STATUS_STALE_S)
             for k, t in inputs.items()) or
             any(k not in members or k in offline or not _matches(members[k], row) for k, row in peers.items())):
         meta = dict(meta, complete=False, stale_reason="peer_stale")
@@ -325,6 +327,10 @@ def _project_component(members, winner, meta, offline, skews):
         live.update(key for key in unavailable_rows(st) if key[1])
     projected = {h: _project_member(st, leader, h == winner, meta, live, versions, private.get(h))
                  for h, st in members.items()}
+    expected = meta.get("job_limits") or {}
+    if any(st.get("job_limit_error") or expected.get(h) != st.get("job_limit_revision") for h, st in members.items()):
+        meta = dict(meta, complete=False, stale_reason="job_policy")
+        return {h: _project_member(st, leader, False, meta, live, versions) for h, st in members.items()}
     if (len(members) > 1 or leader.get("plan_meta")) and _conflict(projected, skews):
         # 拒绝整份冲突排期，保留真实占用和待办，不从落选版本找替代行。
         meta = dict(meta, complete=False, stale_reason="conflict")

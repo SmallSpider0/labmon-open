@@ -989,6 +989,8 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
     if queue.get("error"):
         return usage(queue["error"])
     by_host = {h["id"]: h for h in snap.get("hosts") or []}
+    from .worker_history import lane_admission
+    evidence = lane_admission(by_host, {h for group in groups.values() for h in group}, project, target["root"], target["jobs"])
     lines = [f"{rest[1]} · {' / '.join(sorted(groups))} · par={queue['par']}"]
     rows = []
     t = util.now()
@@ -1015,11 +1017,12 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
 
         ranked = []
         for pid, hosts in sorted(groups.items()):
-            key = pid, n, floor, check, hold
+            minutes = max(hints.get("est_min") or 0, evidence.get(row["name"]) or 0) or None
+            key = pid, n, floor, check, minutes, hold
             if key not in checks:
                 ordered = sorted(hosts, key=rank)
-                matched = [] if n else [h for h in ordered if h in live]
-                reason, _ = P.joint_capacity(by_host, ordered, n, floor, t, check, matched=matched)
+                matched = []
+                reason, _ = P.joint_capacity(by_host, ordered, n, floor, t, check, matched=matched, project=project, name=row["name"], admit_min=minutes)
                 if reason == "nofit" and floor and not P.joint_capacity(by_host, hosts, n, 0, t)[0]:
                     reason = "vram"
                 order = (0, rank(matched[0])) if matched and not reason else (1,)
@@ -1028,7 +1031,7 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
             ranked.append((order, pid, status))
         fit = {pid: status for _, pid, status in sorted(ranked)}
         for pid, status in fit.items():
-            lines.append(f"  {pid}  " + i18n.t("cli.joint_fit_" + status, lang))
+            lines.append(f"  {pid}  " + (WP.wait_state_info(status)["label"] if status in WP.JOB_LIMIT_CODES else i18n.t("cli.joint_fit_" + status, lang)))
         rows.append(dict(name=row["name"], gpu_n=n, vram=floor, fit=fit))
     return dict(rc=0, out="\n".join(lines) + "\n", err="", rows=rows)
 
@@ -1160,6 +1163,10 @@ def _worker_queue_fence(sub: str, hid: str, rest: list[str], project: str | None
         )
         if uf:
             add_fence = {"user_fence": uf, "user_fence_child": uf_child}
+        if sub == "add" and project and snap is not None:
+            limit = QCTL.job_limits(project, dict(host=hid, home=rm_home), snap)
+            if limit:
+                add_fence["job_limit"] = json.dumps(limit["job_limit"], separators=(",", ":"))
     return add_fence, add_pool, add_host_cfg
 
 

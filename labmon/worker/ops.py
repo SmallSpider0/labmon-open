@@ -411,6 +411,13 @@ def op_queue_ls(cfg, **_ctx):
     return {"ok": True, "items": out}
 
 
+def _check_limits(cfg, lines, ctx):
+    check = ctx.get("limit_check")
+    if not check:
+        raise _OpError(409, "请先升级远端时长准入模块")
+    check(cfg["job_limit"], lines)
+
+
 def op_queue_add(cfg, *, allow_shared=True, **_ctx):
     root, jobs, project = cfg["root"], cfg["jobs"], cfg["project"]
     new_items = list(cfg.get("items") or ())
@@ -471,7 +478,11 @@ def op_queue_add(cfg, *, allow_shared=True, **_ctx):
         cyc = new_items and check_cycle(merged_txt, project, done, failed, cur)
         if cyc:
             return _err(400, "写入后依赖成环，已拒绝落盘：%s" % cyc)
-        if new_items:
+        if new_items and cfg.get("job_limit"):
+            _check_limits(cfg, [(n, cmd) for _, n, cmd, _ in _P.parse_job_lines("\n".join(ins_lines))], _ctx)
+            if cfg.get("preview"):
+                return {"ok": True}
+        if new_items and not cfg.get("preview"):
             _write_atomic(jp, merged_txt)
     return {
         "ok": True,
@@ -846,6 +857,9 @@ def op_queue_retry(cfg, **_ctx):
             if not_failed:
                 return _err(409, "任务不在失败或待核验状态（缺少 .failed / .verify）：%s" % "、".join(not_failed))
             targets = names
+        if cfg.get("job_limit"):
+            wanted = set(targets)
+            _check_limits(cfg, [(n, cmd) for _, n, cmd, _ in parsed if n in wanted], _ctx)
         new_failed = failed - set(targets)
         cur_after = cur - {f["name"] for f in forced}
         cyc = check_cycle(txt, project, done, new_failed, cur_after)
@@ -1260,7 +1274,7 @@ OPS = {
 OPS_NAMES = frozenset(OPS.keys())
 
 
-def run_op(op, cfg, *, allow_shared=True, default_host=None, default_worker_home=None, default_data_root=None):
+def run_op(op, cfg, *, limit_check=None, allow_shared=True, default_host=None, default_worker_home=None, default_data_root=None):
     """唯一远端队列操作统一分发入口（SSH 通道与 Agent 通道共用）。"""
     fn = OPS.get(op)
     if fn is None:
@@ -1277,6 +1291,7 @@ def run_op(op, cfg, *, allow_shared=True, default_host=None, default_worker_home
         return fn(
             cfg,
             allow_shared=allow_shared,
+            limit_check=limit_check,
             default_host=default_host,
             default_worker_home=default_worker_home,
             default_data_root=default_data_root,

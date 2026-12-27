@@ -337,7 +337,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
     ocpu = float(S["cpu"]) if (_fin(S.get("cpu")) and float(S["cpu"]) > _C.VOID_CPU) else None
     repairs = {k: dict(_CR.room_entry(h), cards=["*" if u == "*" else "c%d" % idx[u] for u in h["cards"] if u == "*" or u in idx])
                for k, h in _CR.active(S.get("holds"), now).items()}
-    return {**({"repairs": repairs} if repairs else {}), "cards": [[c["i"], _S._card_cap(c), c["free"], flag(c)] for c in S["cards"]], "ng": _S.snap_ngpus(S),
+    return {**_P.limit_view(S.get("pol") or S), **({"repairs": repairs} if repairs else {}), "cards": [[c["i"], _S._card_cap(c), c["free"], flag(c)] for c in S["cards"]], "ng": _S.snap_ngpus(S),
             **({"gpu_blocked": True} if S.get("gpu_blocked") else {}),
             **({"hw_vram": hw_vram} if hw_vram else {}),
             **({"steps": steps} if steps else {}),
@@ -488,7 +488,7 @@ class _RoomHost:
         self.reserved = {}
         self.steps = v["steps"] if isinstance(v.get("steps"), dict) else {}
         self.repairs = dict(v.get("repairs") or {})  # 已发布的预约。at 每次探测只复制届时仍有效的部分
-        self.S: dict = {"cards": card_rows, "gpu_blocked": bool(v.get("gpu_blocked")),
+        self.S: dict = {"pol": _P.limit_view(v), "cards": card_rows, "gpu_blocked": bool(v.get("gpu_blocked")),
                   "ngpus": v.get("ng"), "os": v.get("os"), "room": mem and mem[0], "margin": mem[1] if mem else 0.0, "limit": mem and mem[2],
                   "mem_anon": v.get("mem_anon"), "ram_shrink_off": v.get("ram_shrink_off"),
                   "cpu_cap": v.get("cap"), "cpu_room": v.get("cpu"), "jobs": [], "ext": ext_ours, "gp": [], "cpu": ocpu_v, "tags": dict(v.get("tags") or {}),
@@ -802,12 +802,15 @@ def consumer_list(st, q, host):
     return row
 
 
-def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_min=_UNSET, joint_q=None):
+def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_min=_UNSET, joint_q=None, admit_min=None):
     """共有算力池/域单点预约排空（#798/#908）的候选主机资格唯一判定：
     主机状态 st 健康且正在消费来源 pid 下项目 project 的共享清单、已报 shared_room，无满盘闸门（disk_gate）、
     内存闸门（gate）、借用整机退让（guest.block）或挡住该项目的持久临时指令（drain / pause / guest target / 已过或不足以跑完的 deadline），
     且该清单与该行在 st 上未被整条阻塞或行级前置条件挡住（shared_lists.drain / !take、waiting 的 miss / held / dep / elsewhere）时返回 True。"""
     if not isinstance(st, dict) or not st.get("shared_room"):
+        return False
+    view = peer_room(st)
+    if not view or _P.job_block(view, dict(name=name, admit_min=admit_min), project, joint_q or {"shared": pid}):
         return False
     pool = pid
     meta = joint_q.get("joint") if isinstance(joint_q, dict) else None
@@ -865,6 +868,8 @@ def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_mi
 def peer_room(st):
     """旧版同行可能同时发布旧房间和查询失败标志，不能据旧房间准入。"""
     view = st.get("shared_room")
+    if st.get("job_limit_error") or (view and st.get("job_limit_revision") != view.get("job_limit_revision")):
+        return None
     if view and _P.admission_info(st.get("info") or {}, st.get("gpu_procs_ok")).get("gpu_blocked"):
         return dict(view, gpu_blocked=True)
     return view

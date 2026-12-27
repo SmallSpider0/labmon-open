@@ -679,6 +679,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         保持 launch(r, gpus) 两参调用兼容：未显式传缓冲时自动取 tick() 的 _tick_ka_buf。"""
         if self.disk_gate.get("on"):
             return self.disk_wait(), False
+        if not self._job_recheck(r):
+            return _S.SKIP
         if self._tmp_pressure(False, launch=True):
             return self._tmp_failed(), False
         if r.get("ngpu", 1) > 0 or r.get("excl"):
@@ -827,6 +829,26 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         used = {j.get("master_port") for j in self.running.values() if j.get("master_port")}
         return _M.alloc_master_port(used=used)
 
+    def _job_recheck(self, r):
+        pol = getattr(self, "_job_pol", {})
+        fresh = self.policy()
+        if fresh.get("job_limit_error") or fresh.get("job_limit_revision") != r.get("_limit_rev", pol.get("job_limit_revision")):
+            return False
+        if fresh.get("job_limit_revision") or fresh.get("allowed_projects") == []:
+            allowed = self.allowed_projects(fresh)
+            if allowed is not None and r.get("project") not in allowed:
+                return False
+            q = r.get("q") or {}
+            if q.get("shared") and not q.get("joint"):
+                projects = self.shared_scope(fresh).get(q["shared"], ())
+                if projects is not None and r.get("project") not in projects:
+                    return False
+        if not _P.job_policy(fresh, r.get("q")).get("max_job_min"):
+            return True
+        self.reload_hist()
+        r["admit_min"] = _P.admit_minutes(_S.hist_index(self.hist, self.hist_resets, dur=True).admit, r)
+        return not _P.job_block(fresh, r)
+
     def _claim_for_start(self, q, job, st, stack):
         """登记锁内认领或复核，返回 (认领次数, 拒绝时 start 的返回值)。普通清单锁由调用方持有到写完 current。"""
         if q.get("file") and not os.path.exists(q["file"]):
@@ -837,7 +859,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 if q.get("joint") and (self.guest() or self.local_home()):
                     return None, ("此主机不能认领联合清单", False)
                 fair = dict(_P.fair_fields(job), pool=job["pool"]) if "fair_charge" in job else None
-                att, why, raced = _Q.claim_try(q, job["name"], self.host, _C.time.time(), stack=stack, cmd=job["cmd"], fair=fair)
+                att, why, raced = _Q.claim_try(q, job["name"], self.host, _C.time.time(), stack=stack, cmd=job["cmd"], fair=fair,
+                                               recheck=lambda: self._job_recheck(job))
             except OSError as e:
                 return None, ("清单锁不上或状态读不了（%s），这次不放" % e, False)
             if raced:                            # 多机并发认领撞车：静默跳过继续看下一行，不写 waiting 或发瞬态事件
@@ -854,8 +877,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 return None, ("这条清单的状态目录里已有别的主机放行的 current，这次不放", False)
             if q.get("jobs_path"):
                 text = _C.read(q["jobs_path"], None)
-                if text is not None and job["name"] not in {n for n, _ in _Q.parse_jobs(text)}:
+                rows = _Q.first_rows(_Q.parse_jobs(text or ""))
+                if (text is not None and job["name"] not in rows) or (job.get("_limit_rev") and
+                        (rows.get(job["name"], "").strip() != job["cmd"].strip()
+                         or _Q.list_par(text or "") != (q.get("par") or 1))):
                     return None, ("%s 已不在清单里，这次不放" % job["name"], False)
+            if not self._job_recheck(job):
+                return None, _S.SKIP
             try:
                 ms = set(os.listdir(st))
             except OSError:
@@ -2424,7 +2452,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         （否则 pause 半小时一 resume，队首立刻满 wait_cap 成屏障，别的项目全让位）；单元从申请时刻起算。"""
         old = self.wsince.get(r["key"])
         r["est"] = _S.estimate(self.hist, r, live=self.live_cpu(), resets=getattr(self, "hist_resets", None))
-        r["held"] = self.override_hit(r)
+        pol = getattr(self, "_job_pol", None)
+        r["held"] = self.override_hit(r, pol=pol)
+        pol = pol or getattr(self, "_job_pol", {})
+        r["_limit_rev"] = pol.get("job_limit_revision")
+        r["admit_min"] = _P.admit_minutes(_S.hist_index(self.hist, getattr(self, "hist_resets", None), dur=True).admit, r)
+        code = _P.job_block(pol, r)
+        if code and not r["held"]:
+            r["code"] = code
+            r["held"] = (code, _S.WHY[code][1])
+            self.excl_hold.pop(r["key"], None)
+            self.gang_hold.pop(r["key"], None)
         # 依赖没满足（dep_block）、成组的还不能排队（gang_block）：同被临时指令挡住。被临时指令挡着的也看依赖：
         # 等不来的（DEAD_DEPS）不让截止、drain、pause 等单机暂缓遮住，按依赖报（进车道 bad，并行窗口停摆与任务 blocked 才判得准，#870）
         if r["held"]:
@@ -2521,7 +2559,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if rank[1][0] or rank >= local or (whole and rank[0] == local[0]):
                 continue
             if not _FC.host_can_hold(st, q["shared"], project, list_pk, r.get("name"),
-                                     now=now, dur_min=r.get("cut"), joint_q=q):
+                                     now=now, dur_min=r.get("cut"), joint_q=q, admit_min=r.get("admit_min")):
                 continue
             pt = st["t"]
             if h not in peer_snaps:
@@ -2644,7 +2682,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             list_pk = pk_pair[0] if pk_pair else None
             r_dur = r["cut"] if "cut" in r else self.req_dur(r, cut=True)
             peers_ok = [h for h, st in sorted((self.peer_st or {}).items())
-                        if h not in self.gone and _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur, joint_q=q)]
+                        if h not in self.gone and _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur, joint_q=q, admit_min=r.get("admit_min"))]
             if not peers_ok and not q.get("joint"):
                 continue                          # 单机池或无其他健康候选：本机直接承接，零模拟开销
             x = self.as_job(r)
@@ -2739,13 +2777,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.prep(r, now, limits, snap=prep_snap)
         lap("依赖与预处理")
         admit_reqs = [r for r in reqs if not r["held"] and not r["dep"]]
-        peer_snaps = self.assign_pool_holds(reqs, limits, now, pol)
+        eligible = [r for r in reqs if r.get("code") not in _P.JOB_LIMIT_CODES and r.get("code") != "job_policy"]
+        peer_snaps = self.assign_pool_holds(eligible, limits, now, pol)
         contended, self._joint_since = self.competition(now, pol, admit_reqs)
         self._contended = contended
         self._fair_policy = pol
         self.update_cspans(now, contended)        # 按本轮全池竞争态推进在跑 GPU 任务的动态切片 c_spans（#797）
         # 采样不完整时冻结保活，旧卡表只供展示。纯 CPU 请求照常准入。
-        gpus, apps = self.gpu_state(reqs, now) if self.gpu_sample_ok() else ([], [])
+        gpus, apps = self.gpu_state(eligible, now) if self.gpu_sample_ok() else ([], [])
         if not self.gpu_sample_ok():
             self.excl_hold = {k: v for k, v in self.excl_hold.items() if v.get("crash")}
             self.gang_hold.clear()
@@ -2783,7 +2822,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         pool_holds.append(pk_pair)
             self.pool_holds = sorted(pool_holds)
             self.gang_recheck(limits, gpus, apps, now)   # 成组：放掉这一轮没重新留的；这一轮回填的可能用了留着的资源，留着的成员按放行后的快照再看一遍
-            self.gang_commit(reqs, waiting, now)      # 成组：本机成员都留好、别的主机的都此刻就能，一起放行
+            self.gang_commit(eligible, waiting, now)      # 成组：本机成员都留好、别的主机的都此刻就能，一起放行
         finally:
             self._tick_ka_buf = None
         lap("准入")
@@ -2924,6 +2963,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         别的主机放行的（run_elsewhere）不动、进等待表，其余接管（adopt：第一轮是上一个 worker 留下的；之后是那台被看板标成已归还以后留下的）。返回 (等待表, 请求)。"""
         waiting, reqs = [], []
         self._par_ctx = {}
+        self._job_pol = self.policy() if pol is None else pol
         now = _C.time.time()
         self.peers(now, every=self.peer_every(pol))  # 第一轮也要知道看板说哪些主机已归还（gone）；池内按 15s 刷新
         elsewhere = {}
@@ -2989,7 +3029,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 continue
             busy_names = {j["name"] for j in run}
             dd = getattr(self, "dead_deps", None) or None
-            jobs, dead_jobs = _Q.next_jobs(q, busy_names, rows, skip_dead=dd, return_dead=True)   # 窗口：串行清单在跑时为空，并行清单跳过固有死依赖不占格（#870）
+            jobs, dead_jobs = self._window(q, busy_names, rows, dd)   # 窗口：串行清单在跑时为空，并行清单跳过固有死依赖不占格（#870）
             all_jobs = dead_jobs + jobs
             if (q.get("par") or 1) > 1 and (all_jobs or run):
                 self._par_ctx[q["key"]] = (q, rows, busy_names)
@@ -3024,6 +3064,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.elsewhere = elsewhere
         return waiting, reqs + self.slot_reqs()
 
+    def _window(self, q, busy, rows, dead):
+        pol = getattr(self, "_job_pol", {})
+        if (q.get("par") or 1) <= 1 or not _P.job_policy(pol, q).get("max_job_min"):
+            return _Q.next_jobs(q, busy, rows, skip_dead=dead, return_dead=True)
+        groups = _S.hist_index(self.hist, getattr(self, "hist_resets", None), dur=True).admit
+
+        def blocked(job):
+            job["admit_min"] = _P.admit_minutes(groups, dict(job, project=q["project"]))
+            return _P.job_block(pol, job, q["project"], q)
+        return _Q.next_jobs(q, busy, rows, skip_dead=dead, return_dead=True, blocked=blocked)
+
     def _refresh_par_reqs(self, reqs, dead_set):
         """dep_state 算出本轮最新 dead_deps 后，当轮同步刷新活跃并行清单的窗口请求（消除 1-tick 滞后，#870）。"""
         par_ctx = getattr(self, "_par_ctx", None) or {}
@@ -3031,7 +3082,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return reqs
         rebuilt = {}
         for k, (q, rows, busy_names) in par_ctx.items():
-            jobs, dead_jobs = _Q.next_jobs(q, busy_names, rows, skip_dead=dead_set or None, return_dead=True)
+            jobs, dead_jobs = self._window(q, busy_names, rows, dead_set or None)
             rebuilt[k] = [_Q.queue_req(q, job) for job in (dead_jobs + jobs)]
         out, placed = [], set()
         for r in reqs:
@@ -3107,7 +3158,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return (None if run else {"key": q["key"], "q": q, "name": None, "why": "已暂停（状态目录有 paused）"}), []
         busy_names = {j["name"] for j in run} | {c[0] for c in others}
         dd = getattr(self, "dead_deps", None) or None
-        jobs, dead_jobs = _Q.next_jobs(q, busy_names, rows, skip_dead=dd, return_dead=True)
+        jobs, dead_jobs = self._window(q, busy_names, rows, dd)
         all_jobs = dead_jobs + jobs
         if (q.get("par") or 1) > 1 and (all_jobs or run or others):
             self._par_ctx[q["key"]] = (q, rows, busy_names)
@@ -3518,6 +3569,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             # 积压推演机拼回快照交给准入核心 place 判（forecast.backlog_sched）。这一轮没有要领的共享清单为 null
             "shared_room": self.shv,
             **({"pool_holds": self.pool_holds} if getattr(self, "pool_holds", None) else {}),   # 本机当前承接预约排空的共享任务规范键 [[list_pk, name]]（#798，视图层 VIEW_INTERNAL 剥离）
+            **_P.limit_view(pol, status=True),
             "caps": list(_C.CAPS),                # 这版 worker 认得的协议（登记进共享清单入口前核对在跑行所在的主机都有 SHARED_CAP，#581）
             "shared_pools": self.shared_pools(pol),  # 这台逐行认领哪几个池的共享清单（池内成员、同共享盘借来的主机，#671）：pure.consumes 认它，登记进池与迁移同样核对
             "shared_scope": self.shared_scope(pol),  # 各池会读哪些项目的共享登记（None 不限）：pure.consumes 按清单的项目问
@@ -3568,7 +3620,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                          "excl": w.get("excl"), "est": w.get("est"), "why": w["why"], "since": w["since"], "cpus": w.get("cpus"), "io": w.get("io"),
                          "cpu_wait": w.get("cpu_wait"),          # 一直因 CPU 被挡满 CPU_ALERT_S 后写已挡了多少秒（note_waits），看板据此告警；没满为 None
                          "miss": bool(w.get("miss")),            # 缺依赖文件又补不了（Worker.place 定的）：看板的提醒与主机页按它认
-                         "held": (w.get("held") or [None])[0],   # 挡住它的临时指令种类（drain、pause、pool_pause、deadline、guest）：看板据此标暂停
+                         "held": None if w.get("code") in _P.JOB_LIMIT_CODES else (w.get("held") or [None])[0],   # 挡住它的临时指令种类（drain、pause、pool_pause、deadline、guest）：看板据此标暂停
                          **({"held_at": w["held"][2]} if w.get("held") and len(w["held"]) > 2 else {}),
                          "dep": (w.get("dep") or [None])[0],     # 依赖没满足（dep_block）：wait 在等；failed 等的跑失败了、missing 找不到、cycle 成环，这三种看板出告警
                          **({"win_deadlock": True} if w.get("win_deadlock") else {}),   # 并行窗口死锁（#334 / #870）：明确区分固有环与整窗口卡死

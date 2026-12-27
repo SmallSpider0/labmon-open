@@ -57,7 +57,7 @@ from .probe_source import standalone as standalone_source
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, cached_json, file_sig, last_probe_path as _last_probe_path, load_json, probe_cleared_map as _cleared_map, project_state_lock as _project_state_lock, save_json, snapshot, state_dir, valid_probe_ts as _valid_probe_ts, write_atomic
 from .worker.measure import UNACCT_FIELDS
-from .worker.pure import clean_dep_pairs, list_key, norm_path, override_hit, path_key, plan_skew, probe_hashes
+from .worker.pure import JOB_LIMIT_CODES, job_policy, clean_dep_pairs, list_key, norm_path, override_hit, path_key, plan_skew, probe_hashes
 from .worker.sched import dur_tier
 from .worker.pure import JOINT_ERRORS, joint_spec, DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, crash_views, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
@@ -2264,9 +2264,6 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                       pool_map=work.get("pool_map"), all_hosts=work.get("all_hosts")) if q.get("reg_shared") else None
     if sv is not None:                               # 算力池共享队列（#581）：池内各台逐行认领，一条逻辑车道；预计时刻按各台 plan 合（在跑的取所在那台，积压只有推演机推）
         _apply_shared_view(q, lane, jobs, sv, cfg, work)
-        if q.get("joint"):
-            if not lane.get("stale") and not lane.get("paused") and not lane.get("sync_cached") and not raw.get("jobs_err"):
-                _joint_limits(q, lane, jobs, raw, work, alerts, t)
     else:
         from . import overview as OV
         entry = work["wst"].get(q["host"]) or {}
@@ -2275,6 +2272,8 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         wk_bd = (raw_in.get("worker") or {}).get("bad_deps")
         if not lane.get("paused") and wk_bd:
             work.setdefault("bad_deps", {})[q["id"]] = wk_bd
+    if not lane.get("stale") and not lane.get("paused") and not lane.get("sync_cached") and not raw.get("jobs_err"):
+        _joint_limits(dict(q, project=cfg["id"]), lane, jobs, raw, work, alerts, t)
     if lane.get("held") and not lane.get("paused") and not any(j["status"] == "running" for j in jobs):
         lane["paused"] = lane["waiting"]          # 被临时指令挡住（drain、本项目暂停、续租截止、约定归还）：按暂停算，不报空转（约定归还/外租截止挡住的另报 host_cut）
     if not lane.get("paused") and not returned:
@@ -2469,11 +2468,21 @@ def _private_plan(lane: dict, jobs: list[dict], entry: dict, project: str) -> No
 def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, alerts: list[dict], t: float) -> None:
     """连续两次完整采集都证明规格不足才唤醒。未决认领与待核验行不参加。"""
     from . import joint
-    rid = q["joint"]["id"]
-    consumers = lane["consumers"]
-    if not consumers and "joint_views" not in work:
+    from .worker_history import lane_admission
+    rid = (q.get("joint") or {}).get("id")
+    consumers = lane.get("consumers", [q.get("host")])
+    if rid and not consumers and "joint_views" not in work:
         work["joint_views"] = joint.views()
-    blocked = not consumers and work["joint_views"].get(rid, {}).get("joint_state") == "blocked"
+    blocked = rid and not consumers and work["joint_views"].get(rid, {}).get("joint_state") == "blocked"
+    entries = work.get("wst", {})
+    source_id = q.get("reg_shared")
+    if not rid and not any(job_policy((entries.get(h) or {}).get("status") or {}, {"shared": source_id}).get("max_job_min")
+                           for h in consumers):
+        return
+    evidence = {}
+    if q.get("project") and q.get("root") and q.get("jobs"):
+        evidence = lane_admission(entries, consumers, q["project"], q["root"], q["jobs"])
+    affected = []
     notified = False
     pending = {r["name"] for r in raw.get("current") or ()}
     source = {j["name"]: j for j in raw.get("jobs") or ()}
@@ -2490,9 +2499,17 @@ def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, 
         hints = job_hints(source.get(name, {}).get("cmd") or "")
         floor = hints.get("vram") or 0
         gpu_n = job.get("ngpu")
-        check = PO.joint_spec_key(joint_spec(hints), rid, name)
-        reason, why = PO.joint_capacity(work["wst"], consumers, gpu_n, floor, t, check)
-        if not reason:
+        check = PO.joint_spec_key(joint_spec(hints), rid, name) if rid else ()
+        minutes = max(evidence.get(name) or 0, hints.get("est_min") or 0) or None
+        reason, why = PO.joint_capacity(entries, consumers, gpu_n, floor, t, check,
+                                        project=q.get("project"), name=name, admit_min=minutes, source=source_id)
+        if reason in JOB_LIMIT_CODES:
+            affected.append((job, why))
+            job.update(plan=None, nofit_reason=reason, code=reason)
+            for field in ("pos", "est_host", "start", "end"):
+                job.pop(field, None)
+            continue
+        if not reason or not rid:
             continue
         job.update(nofit_reason=reason, plan=None, vram_floor=floor)
         if reason not in PO.JOINT_NOFIT:
@@ -2508,6 +2525,24 @@ def _joint_limits(q: dict, lane: dict, jobs: list[dict], raw: dict, work: dict, 
             notice = (i18n.notice("joint_" + reason, job=name) if reason in JOINT_ERRORS else
                       i18n.notice("joint_spec", job=name, count=gpu_n, vram=f"{floor:g}"))
             alerts.append(alert(f"nofit:{key}", "both", notice))
+
+    if affected:
+        key = "job_limit:" + str(rid or q["id"])
+        at = work["worker_board_t"]
+        old = work["previous_nofit"].get(key, {})
+        previous = old.get("since", {})
+        since = {j["id"]: previous.get(j["id"], at) for j, _ in affected}
+        work["joint_nofit"][key] = dict(since=since)
+        confirmed = 0
+        for job, why in affected:
+            if at > since[job["id"]]:
+                job["blocked_why"] = why
+                confirmed += 1
+        if confirmed:
+            alerts.append(alert(key, "both", f"{q['jobs']} 有 {confirmed} 条任务暂无符合时长要求的执行池，请核实 est_min 或调整目标池"))
+        if len(affected) == sum(j["status"] == "queued" for j in jobs):
+            lane.update(stuck="暂无符合时长要求的执行池", waiting=affected[0][1])
+            lane.pop("eta_hi", None)
 
 
 def _apply_shared_view(q: dict, lane: dict, jobs: list[dict], sv: dict, cfg: dict, work: dict) -> None:
@@ -3041,6 +3076,7 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
                     continue
                 if j.get("run") or j["name"] not in plans:
                     plans[j["name"]] = j
+    wait_items = [w for w in wait_items if w.get("code") not in JOB_LIMIT_CODES]
     agg = aggregate_lane_waiting(wait_items, shared=True)
     out.update(waiting=agg["wait"], dep=agg["dep"], head=agg["head"], bad=agg["bad"], cycles=agg["cycles"],
                bad_deps=agg["bad_deps"], win_deadlock=agg["win_deadlock"], active_wait=agg["active_wait"], cpu_wait=agg["cpu"])

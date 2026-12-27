@@ -106,10 +106,20 @@ else:
         sys.exit(0)
     pkg.__path__=[path]
     import worker.ops
+options={}
+if req.get('spec',{}).get('job_limit'):
+    os.environ["LABMON_HOME"]=wh
+    pkg.__path__=[os.path.join(wh,'worker'),os.path.join(wh,'labmon_worker.py','worker')]
+    try:
+        from worker.sched import check_limits
+    except (ImportError,AttributeError):
+        print(json.dumps({'ok':False,'code':409,'error':'请先升级远端时长准入模块'}))
+        sys.exit(2)
+    options['limit_check']=check_limits
 if req.get('spec',{}).get('maintenance') and getattr(pkg.ops,'MAINTENANCE_VERSION',None)!=1:
     print(json.dumps({'ok':False,'code':409,'error':'请先升级远端队列模块'}))
     sys.exit(2)
-res=pkg.ops.run_op(req['op'],req.get('spec') or {},allow_shared=req.get('allow_shared',True))
+res=pkg.ops.run_op(req['op'],req.get('spec') or {},allow_shared=req.get('allow_shared',True),**options)
 print(json.dumps(res,ensure_ascii=False))
 sys.exit(0 if res.get('ok') else 2)
 """

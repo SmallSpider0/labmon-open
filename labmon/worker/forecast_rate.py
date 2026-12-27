@@ -90,7 +90,7 @@ def _fluid_spec_id(r, allowed=None, par_gate=False, models=(), cache=None, sig_m
         round(float(r.get("ram") or 0.0), 3), r.get("ram_src"),
         round(float(r.get("cpus") or 0.0), 3), r.get("cpu_src"),
         r.get("excl"), bool(r.get("share_gpu")), r.get("tag"),
-        round(float(r.get("dur") or 0.0), 4),
+        r.get("admit_min"), round(float(r.get("dur") or 0.0), 4),
         None if r.get("cut") is None else round(float(r["cut"]), 4),
         None if r.get("util") is None else round(float(r["util"]), 2), cr_r,
         _fluid_dk_sig(r, models=models, cache=cache, sig_memo=sig_memo), al, bool(par_gate),

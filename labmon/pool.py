@@ -36,7 +36,7 @@ from . import util
 from .records import tell
 from .state import file_sig, iter_rows, load_json, read_rows_since, save_json, snapshot, state_dir
 from .worker import pure as WP
-from .worker.sched import _card_cap, need_mb
+from .worker.sched import _card_cap, card_fit
 from .worker.common import CLAIM_CAP, DOMAIN_CAP, ovr_text
 from .worker.keepalive import ka_card_stuck, ka_reclaim_vram
 from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, admission_info, consumes, gpu_shares, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, renew_resume, same_list, shared_wait_tier, target_pause_hit, wait_state, waiting_gpu_n  # noqa: F401
@@ -304,7 +304,8 @@ def config_change(old: str, new: str) -> Iterator[None]:
     with joint.change(pools=affected, deleted=prev.keys() - curr.keys()):
         yield
         from . import expand
-        expand.invalidate(affected | (curr.keys() - prev.keys()))
+        limits = {p for p in curr if prev.get(p, {}).get("max_job_min") != curr[p].get("max_job_min")}
+        expand.invalidate(affected | limits | (curr.keys() - prev.keys()))
 
 
 def submission_groups(sc: dict, pm: dict, who: CF.Actor | None = None) -> list[list[str]]:
@@ -392,6 +393,37 @@ def submission_target(project: str, hid: str, pools: str | list[str] | None, who
     return Submission(automatic, elig["configs"], actor, owner_key, elig)
 
 
+def limit_capable(entry: dict) -> bool:
+    return bool(entry.get("worker_up") and CF.host_online(entry)
+                and WP.JOB_LIMIT_CAP in ((entry.get("status") or {}).get("caps") or ())
+                and CP.supports(CP.caps_of_entry(entry), "pool_job_limit")[0])
+
+
+def _limit_status(cfg: dict, entries: Mapping) -> dict:
+    limit = cfg.get("max_job_min")
+    if not limit:
+        return {}
+    result = dict(max_job_min=limit, job_limit_status="pending")
+    active = cfg.get("active_hosts") or []
+    states = []
+    borrowed = [h for h, e in entries.items() if h not in active
+                and cfg["id"] in ((e.get("status") or {}).get("shared_pools") or ())]
+    for h in [*active, *borrowed]:
+        e = entries.get(h) or {}
+        st = e.get("status") or {}
+        if st.get("job_limit_error"):
+            result["job_limit_status"] = "error"
+            return result
+        if e.get("worker_up") and not limit_capable(e):
+            result["job_limit_status"] = "upgrade"
+            return result
+        rule = WP.job_policy(st, {"shared": cfg["id"]})
+        states.append(limit_capable(e) and rule.get("max_job_min") == limit and st.get("job_limit_revision"))
+    if active and all(states) and len(set(states[:len(active)])) == 1:
+        result["job_limit_status"] = "active"
+    return result
+
+
 def joint_ready(sc: dict, chosen: dict, hs: list[dict], pm: dict, caps: Mapping[str, Collection[str]] | None) -> dict:
     """登记与同盘候选共用整池检查，不能只凭一台可用主机开放整个池。"""
     active = {str(h["id"]): h for h in hs if not h.get("returned")}
@@ -401,7 +433,8 @@ def joint_ready(sc: dict, chosen: dict, hs: list[dict], pm: dict, caps: Mapping[
         members = pc["active_hosts"]
         if members and all(hid in permitted and hid in active and CF.home_key(active[hid]) == _dom_key(pc["worker_home"])
                            and CP.supports(CP.host_caps(active[hid], pool_map=pm), "joint_claim")[0]
-                           and (caps is None or WP.joint_capable(caps.get(hid))) for hid in members):
+                           and (caps is None or (WP.joint_capable(caps.get(hid))
+                                                and (not pc.get("max_job_min") or WP.JOB_LIMIT_CAP in caps[hid]))) for hid in members):
             ready[pid] = pc
     return ready
 
@@ -1465,13 +1498,40 @@ def _profile_status(st: dict, check: tuple, count: int) -> str:
     return "unknown"
 
 
+def _card_limits(st: dict) -> list:
+    caps = (st.get("room") or {}).get("vram_cap") or {}
+    return [_card_cap(dict(total=v, vram_cap=_num_or_none(caps.get(c.get("uuid")))))
+            if (v := _num_or_none(c.get("total"))) else 0 for c in _sched_gpus(st)]
+
+
+def limit_context(project: str, hosts: dict, pm: dict, entries: dict) -> dict:
+    """已授权候选的紧凑规格。角色按原主人，远端还须复核生效版本。"""
+    if not any(pm.get(pid, {}).get("max_job_min") for pid in hosts.values()):
+        return {}
+    from .overview import job_limit_projects
+    exempt = project in job_limit_projects(U._read()["users"], [project])
+    targets = {}
+    for hid, pid in hosts.items():
+        e = entries.get(hid, {})
+        st = e.get("status") or {}
+        limit = pm.get(pid, {}).get("max_job_min")
+        rule = WP.job_policy(st, {"shared": pid})
+        if limit and (not limit_capable(e) or not st.get("job_limit_revision") or st.get("job_limit_error")
+                      or rule.get("max_job_min") != limit or (project in rule.get("job_limit_exempt_projects", ())) != exempt):
+            raise CF.ConfigError("请升级 worker 并等待单格时长策略同步")
+        targets[hid] = dict(pool=pid, limit=limit, revision=st.get("job_limit_revision"), cards=_card_limits(st))
+    return dict(job_limit=dict(project=project, exempt=exempt, targets=targets))
+
+
 def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | None, floor: float,
-                   now: float, check: tuple = (), *, matched: list[str] | None = None) -> tuple[str | None, str | None]:
+                   now: float, check: tuple = (), *, matched: list[str] | None = None, project: str | None = None, name: str | None = None,
+                   admit_min: float | None = None, context: dict | None = None, source: str | None = None) -> tuple[str | None, str | None]:
     """按单机有效容量判定，可记录首台匹配的主机。临时占用和失联不能证明永久不足。"""
     if check == ("model",):
         return "model", WP.JOINT_ERRORS["model"]
-    if not gpu_n or gpu_n <= 0 or not consumers:
+    if not consumers or (not project and (gpu_n or 0) <= 0):
         return None, None
+    time_block = None
     unknown = offline = drain = missing = gated = False
     for h in consumers:
         e = by_host.get(h) or {}
@@ -1479,14 +1539,21 @@ def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | Non
         if e.get("error") or e.get("stale") or not e.get("worker_up"):
             offline = True
             continue
-        cards = _sched_gpus(st)
-        caps = (st.get("room") or {}).get("vram_cap") or {}
-        totals = [_card_cap(dict(total=v, vram_cap=_num_or_none(caps.get(c.get("uuid")))))
-                  if (v := _num_or_none(c.get("total"))) else 0 for c in cards]
-        if not cards or (len(cards) >= gpu_n and not all(totals)):
+        totals = _card_limits(st) if gpu_n else []
+        if gpu_n and (not totals or (len(totals) >= gpu_n and not all(totals))):
             unknown = True
-        if sum(1 for v in totals if v and (not floor or v >= need_mb(floor))) < gpu_n:
+        if gpu_n and not card_fit(totals, gpu_n, floor):
             continue
+        if project:
+            code = (WP.job_limit_hit(context["targets"][h]["limit"], context["exempt"], is_hold(name), admit_min)
+                    if context else WP.job_block(st, dict(name=name, project=project, admit_min=admit_min, shared=source)))
+            if code:
+                time_block = code
+                continue
+        if not gpu_n:
+            if matched is not None:
+                matched.append(h)
+            return None, None
         if _disk_gated(st):
             gated = True
             continue
@@ -1511,6 +1578,8 @@ def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | Non
         return "unknown", "显存画像尚未确认，请填写每卡 vram 或等待采集" if check else "部分主机规格尚未确认"
     if missing:
         return "profile", WP.JOINT_ERRORS["profile"]
+    if time_block:
+        return time_block, WP.wait_state_info(time_block)["why"] if time_block in WP.JOB_LIMIT_CODES else "等待调度策略同步"
     spec = f"同机 {gpu_n} 张卡" + (f"，每卡至少 {floor:g} GiB，另留 1 GiB" if floor else "")
     return "nofit", f"所有允许池均无匹配主机，需要{spec}"
 
@@ -2037,9 +2106,9 @@ def _joint_items(rows: PV.QueueRows, regs: list[dict], now: float | None) -> dic
     # 同一份快照中相同登记、同池、同规格只判定一次。
     checks: dict = {}
     def capacity(rid, pid, members, count, floor, check):
-        key = rid, pid, count, floor, check
+        key = rid, pid, count, floor, check, minutes, is_hold(n)
         if key not in checks:
-            checks[key] = joint_capacity(by_host, members, count, floor, t, check)
+            checks[key] = joint_capacity(by_host, members, count, floor, t, check, project=p, name=n, admit_min=minutes)
         return checks[key]
 
     for (_, p, pk, n), row in rows.pending.items():
@@ -2063,6 +2132,7 @@ def _joint_items(rows: PV.QueueRows, regs: list[dict], now: float | None) -> dic
             item = items[0]
         owner = {w["wait_pool"] for _, w in cands if w.get("wait_pool") in dests}
         item.update(joint=rid, generation=rows.generation[rid], wait_pool=next(iter(owner)) if len(owner) == 1 else None)
+        minutes = ((row.get("todo") or {}).get("admission") or {}).get(n)
         req = ((row.get("todo") or {}).get("requirements") or {}).get(n)
         floor = req[1] if req else max((w.get("vram_floor", w.get("vram")) or 0 for _, w in cands), default=0)
         if req:
@@ -2070,17 +2140,21 @@ def _joint_items(rows: PV.QueueRows, regs: list[dict], now: float | None) -> dic
         check = joint_spec_key(req or [item.get("gpu_n"), floor], rid, n) if req or not item.get("est_host") else ()
         reason, why = capacity(rid, None, hosts, item.get("gpu_n"), floor, check)
         if reason and not item.get("dep") and not item.get("held"):
-            state = "nofit" if reason in JOINT_NOFIT else "paused" if reason in ("drain", "disk_gate") else "other"
+            state = reason if reason in WP.JOB_LIMIT_CODES else "nofit" if reason in JOINT_NOFIT else "paused" if reason in ("drain", "disk_gate") else "other"
             item.update(state=state, backlog=False, nofit_reason=reason, why=why, start=None, pos=None, est_host=None)
-        elif not reason and item.get("state") == "nofit":
+        elif not reason and (item.get("state") == "nofit" or item.get("state") in WP.JOB_LIMIT_CODES):
             # 单台放不下不能覆盖同登记的其他可用主机。
             item.update(state="backlog", backlog=True, why="等待允许池认领")
         for pid in dests:
             if pid:
                 local = [h for h in hosts if hosts[h] == pid]
-                local_reason, _ = capacity(rid, pid, local, item.get("gpu_n"), floor, check)
+                local_reason, local_why = capacity(rid, pid, local, item.get("gpu_n"), floor, check)
                 state = ("nofit" if local_reason in JOINT_NOFIT else "expected" if item.get("est_host") in local
                          else "shared" if len(dests) > 1 else "eligible")
+                if local_reason in WP.JOB_LIMIT_CODES:
+                    out.setdefault(pid, []).append(dict(item, joint_status="skipped", state=local_reason,
+                                                        why=local_why, start=None, pos=None, est_host=None))
+                    continue
                 out.setdefault(pid, []).append(dict(item, joint_status=state))
     return out
 
@@ -3083,6 +3157,7 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
             "label": pcfg["label"],
             "exclusive": pcfg["exclusive"],
             "auto_renew": pcfg.get("auto_renew"),
+            **_limit_status(pcfg, by_host),
             "admin_priority": bool(pcfg.get("admin_priority")),
             "members": list(pcfg["members"]),
             "member_weights": dict(pcfg.get("member_weights") or {}),
@@ -3507,6 +3582,7 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
             "member_weights": CF.effective_weights(pcfg, pcfg.get("member_weights") or {}, users_map=users_map, keep_unknown=True),
             "exclusive": bool(pcfg["exclusive"]),
             "auto_renew": pcfg.get("auto_renew"),
+            **_limit_status(pcfg, snap_by_id),
             "admin_priority": bool(pcfg.get("admin_priority")),
             "worker_home": pcfg["worker_home"],
             "user_root_prefix": pcfg.get("user_root_prefix"),
@@ -3566,6 +3642,7 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
 
 # ---------- 权限裁剪与命令行状态排版 ----------
 _USER_POOL_KEYS: tuple[str, ...] = (
+    "max_job_min", "job_limit_status",
     "id", "host_id", "label", "exclusive", "auto_renew",
     "hosts", "online", "total", "gpus", "free_gpus", "sched_free_gpus",
     "max_free_gpus", "gpu_specs", "gpu_models", "max_card_free_mb",

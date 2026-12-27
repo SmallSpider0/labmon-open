@@ -1029,6 +1029,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "共有池成员可互通公平用量，另需组内在用 worker 均声明互通协议",
         lambda c, rt: _check_pool_join(c, rt) if c.pool else (False, _cap_notice("unsup_pool_fair_scope")),
     ),
+    "pool_job_limit": FeatureSpec(
+        "单格任务时长上限",
+        "共有池成员和代领主机按执行池限制新任务时长",
+        _check_pool_claim,
+    ),
     "pool_claim": FeatureSpec(
         "共享清单逐行认领",
         "从算力池或同盘域（domain）共享队列自动逐行认领任务",

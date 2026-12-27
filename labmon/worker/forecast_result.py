@@ -157,6 +157,7 @@ def _eta_bounds(now, ext_reg, bl_v, base_end, hi_by, stuck_hi):
 class ForecastMixin:
     if TYPE_CHECKING:
         dead: Set[Tuple[str, str]]
+        durs: dict
         hist: list
         info: dict
         gone: set
@@ -182,7 +183,7 @@ class ForecastMixin:
                 lk = (r.get("q") or {}).get("key") or r.get("key")
                 d_j = (getattr(self, "durs", None) or {}).get(lk, {}).get(r["name"])
             else:
-                d_j = _S.duration(getattr(self, "hist", ()), r, self.model(), 1, resets=getattr(self, "hist_resets", None))
+                d_j = _S.duration(getattr(self, "hist", ()), r, self.model(), 1, require_eta=True, resets=getattr(self, "hist_resets", None))
             cr = _S.dur_c_ref(d_j)
         return dict(self.job_spec(r["name"], r, r["est"], r["dur"], cut=r.get("cut"), c_ref=cr if cr is not None else 1.0), key=r["key"], project=r["project"],
                     **({"shared": r["q"]["shared"]} if (r.get("q") or {}).get("shared") else {}),
@@ -258,7 +259,7 @@ class ForecastMixin:
                     if jraw.get("kind", "queue") == "queue":
                         yj["durk"] = self.dur_k(jraw)
                     else:
-                        cr_sl = _ps_cr_of(lambda kk: _S.duration(self.hist, jraw, mod, kk, resets=getattr(self, "hist_resets", None)), None, mod, {})
+                        cr_sl = _ps_cr_of(lambda kk: _S.duration(self.hist, jraw, mod, kk, require_eta=True, resets=getattr(self, "hist_resets", None)), None, mod, {})
                         if cr_sl is not None:
                             yj["_ps_cr"] = cr_sl
             sjobs.append(yj)
@@ -479,7 +480,7 @@ class ForecastMixin:
                 sk = (spec_key(x), q["project"], None if al is None else tuple(al))
                 if sk in bad:
                     continue
-                y = dict(x, key=_Q.run_key(q, x["name"]), lane=k, project=q["project"], allowed=al)
+                y = dict(x, key=_Q.run_key(q, x["name"]), lane=k, project=q["project"], shared=q.get("shared"), allowed=al)
                 cs, _, _ = _S.place(y, S, cur_t)
                 if cs is None:
                     bad.add(sk)
@@ -742,7 +743,8 @@ class ForecastMixin:
                     # 不转发命令、环境和文件依赖。认领包含本机行，代理据此扣全局窗口。
                     shq[k]["forward"] = dict(_hosts=q["_hosts"], generation=q["generation"],
                                              claims=ctx["claims"][k],
-                                             rows=[(n, dict(h, needs=[])) for n, h in pend])
+                                             rows=[(n, dict(h, needs=[]))
+                                                   for n, h in pend])
                 if not (cur or pend):
                     continue
             host_gated = ctx["disk_gate"] or ctx["gate"]
@@ -777,13 +779,19 @@ class ForecastMixin:
                 x_r = {"key": k, "name": n, "project": q["project"], "gang": None if _C.is_hold(n) else h["gang"]}
                 dk_r = self.dur_k(dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"]))
                 if is_prx:
-                    d0_p = None if _C.is_hold(n) else dk_r(1)
-                    dur_r, cut_r, cr_r = (d0_p["min"], d0_p["cut"], _S.dur_c_ref(d0_p)) if d0_p else (None, None, 1.0)
+                    evidence = None if _C.is_hold(n) else dk_r(1)
+                    dur_r, cut_r, cr_r = (evidence["min"], evidence["cut"], _S.dur_c_ref(evidence)) if evidence else (None, None, 1.0)
                 else:
                     dur_r, cut_r = self.req_dur(x_r, now=now), self.req_dur(x_r, cut=True, now=now)
-                    cr_r = 1.0 if _C.is_hold(n) else _S.dur_c_ref(self.durs.get(k, {}).get(n))
+                    evidence = self.durs.get(k, {}).get(n)
+                    cr_r = 1.0 if _C.is_hold(n) else _S.dur_c_ref(evidence)
                 est_r = self.qest.get(k, {}).get(n) or _S.estimate(self.hist, dict(h, name=n, project=q["project"]), live=self.live_cpu(), resets=getattr(self, "hist_resets", None))
-                jobs.append(self.job_spec(n, dict(h, q=q) if q.get("joint") else h, est_r, dur_r, dk_r, cut_r, v_tail=_vtail_for(n, h), c_ref=cr_r))
+                minutes = (evidence or {}).get("admit_min")
+                if is_prx and minutes is None:
+                    ix = _S.hist_index(self.hist, getattr(self, "hist_resets", None), dur=True)
+                    minutes = _P.admit_minutes(ix.admit, dict(h, project=q["project"], name=n))
+                hints = dict(h, admit_min=max(minutes or 0, h.get("admit_min") or 0, h.get("est_min") or 0) or None)
+                jobs.append(self.job_spec(n, hints, est_r, dur_r, dk_r, cut_r, v_tail=_vtail_for(n, h), c_ref=cr_r))
             par, wpar, allowed, gpar, gpar_until, gpar_empty, par_lvl = q.get("par") or 1, None, q["gpus"], None, None, False, 0
             if par > 1 and not is_prx:
                 if cur and shut and throttled:
@@ -1226,5 +1234,9 @@ class _ForecastRun(ForecastMixin):
         if not reason and any(not v or fc.as_of - v > _C.STATUS_STALE_S for v in inputs.values()):
             reason = "peer_stale"
         meta = _PV.metadata(fc.host, planner, inputs, fc.as_of, fc.hosts[fc.host]["epoch"], reason)
+        revisions = {h: (fc.policy if h == fc.host else fc.hosts[h]).get("job_limit_revision") for h in inputs if h in fc.hosts}
+        if any(revisions.values()):
+            meta["job_limits"] = revisions
+            meta["plan_version"] = _PV.digest([meta["plan_version"], revisions])
         return dict(plan_meta=meta, plan_index=index, plan_peers=peers,
                     plan_key=_FrozenDict(fc.key, plan_refs=tuple(refs)))

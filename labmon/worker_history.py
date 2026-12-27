@@ -27,6 +27,46 @@ def load_board_hist_resets(now: float | None = None) -> list[dict]:
 
 
 HIST_ROW_KEYS = ("min", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "oom")    # 用量行带了其中之一才转送（估时与资源峰值要用，#889 补 vram_card_peak）
+
+
+def lane_admission(entries: dict, consumers, project: str, root: str, jobs: str) -> dict:
+    """使用同一清单已采集的准入证据，避免为读接口查远端。"""
+    from .worker.pure import same_list
+    result: dict = {}
+    for hid in consumers:
+        st = (entries.get(hid) or {}).get("status") or {}
+        for ln in st.get("todo") or ():
+            if (ln.get("project") == project and ln.get("root") and ln.get("queue")
+                    and same_list({"root": ln["root"], "jobs": ln["queue"]}, root, jobs)):
+                for name, minutes in (ln.get("admission") or {}).items():
+                    result[name] = max(result.get(name) or 0, minutes or 0) or None
+    return result
+
+
+def precheck_jobs(ctx: dict, items: list[dict], now: float) -> dict:
+    """本盘已采到的成功记录用于提交预检。缺少实测时留给共享盘锁内确认。"""
+    from . import config as CF
+    from .worker import pure, sched
+    project = ctx["project"]
+    hosts = CF.active_hosts()
+    homes = {CF.home_key(h) for h in hosts if h["id"] in ctx["targets"]}
+    sources = {h["id"] for h in hosts if CF.home_key(h) in homes}
+    rows, resets = resource_history("", {project}, now, sources=sources)
+    groups = sched.hist_index(rows, resets, dur=True).admit
+    observed = {}
+    for item in items:
+        name = item["name"]
+        if pure.is_hold(name):
+            continue
+        job = dict(item["job"], project=project, name=name)
+        minutes = pure.admit_minutes(groups, job)
+        if minutes and not sched.accepts_job(ctx, job, minutes):
+            raise CF.ConfigError("任务没有同时满足硬件与单格时长上限的主机，请核实 est_min 或改投其他池")
+        if minutes and minutes > (job.get("est_min") or 0):
+            observed[name] = minutes
+    return observed
+
+
 def _hist_key(r: dict) -> _HistKey:
     """独立机历史转送里的“同类”：(project, tag, base_name, gpu)，每类留最近 RATIO_N 条（#282）。"""
     return (r.get("p"), r.get("tag"), base_name(r.get("n") or ""), r.get("gpu"))
@@ -89,7 +129,7 @@ def _hist_stream(flat: _HistFlat, src: str) -> Iterator[tuple[float, str, int, _
         yield nt, src, rid, key
 
 
-def _hist_pick(hid: str, target_pids: set[str], t: float) -> list[tuple[str, dict]]:
+def _hist_pick(hid: str, target_pids: set[str], t: float, sources: set[str] | None = None) -> list[tuple[str, dict]]:
     """独立机 hid 要转送的历史行 [(来源主机, 用量行)]，从新到旧：别的主机上 target_pids 的、30 天内的，每类最近 RATIO_N 条，合计最多 HIST_SHARED_MAX 条。
     各来源的 flat 按（结束时刻从新到旧、主机名、行 id）归并着走，挑够就停，只取回被选中的那几行（store.usage_rows_by_id）；
     挑法与逐行全扫一致（一行能进某类的最近 RATIO_N 条，必在它那台的该类最近 RATIO_N 条里）。取回时行已被删（替换、修剪）就重建索引再挑一次。"""
@@ -101,7 +141,8 @@ def _hist_pick(hid: str, target_pids: set[str], t: float) -> list[tuple[str, dic
                 return []
             _hist_prune(idx, cut, t)
             flat = idx[1]
-            streams = [_hist_stream(flat[(src, p)], src) for src, p in sorted(flat, key=lambda k: (k[0], k[1] or "")) if src != hid and p in target_pids and flat[(src, p)]]
+            streams = [_hist_stream(flat[(src, p)], src) for src, p in sorted(flat, key=lambda k: (k[0], k[1] or ""))
+                       if src != hid and p in target_pids and (sources is None or src in sources) and flat[(src, p)]]
             counts: dict[tuple, int] = {}
             chosen = []
             for nt, src, rid, key in heapq.merge(*streams):
@@ -122,10 +163,10 @@ def _hist_pick(hid: str, target_pids: set[str], t: float) -> list[tuple[str, dic
     return []
 
 
-def resource_history(hid: str, target_pids: set[str], t: float) -> tuple[list[dict], list[dict]]:
+def resource_history(hid: str, target_pids: set[str], t: float, *, sources: set[str] | None = None) -> tuple[list[dict], list[dict]]:
     """跨机历史与重置水印，供 worker 下发与 Colab 拼卡估算共用。"""
     resets = [r for r in load_board_hist_resets(now=t) if r.get("project") in target_pids]
-    picked = _hist_pick(hid, target_pids, t)
+    picked = _hist_pick(hid, target_pids, t, sources)
     rows = []
     for src_hid, r in picked:
         row = {
