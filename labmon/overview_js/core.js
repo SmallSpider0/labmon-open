@@ -1157,19 +1157,21 @@ function poolFold(scope, toggleKey = "") {
   }
   return folds;
 }
-// 按算力池把主机分组（总览主机表、侧边栏主机区与总览时间线池筛选共用）：保持首次出现顺序；未入池主机归入「其他主机」
+// 按算力池把主机分组（总览主机区、主机页、抽屉切台顺序与总览时间线共用）：算力池组在前（保持各池首次出现顺序），未入池「其他主机」固定放最后
 function groupHostsByPool(hosts) {
-  const by = new Map(), out = [];
+  const by = new Map(), pools = [];
+  let other = null;
   for (const h of hosts) {
     const k = h.pool_id ? "p:" + h.pool_id : "";
     let g = by.get(k);
     if (!g) {
       g = {key: k, id: h.pool_id || "", label: h.pool_id ? (h.pool_label || h.pool_id) : t("common.core_other_hosts"), pool: !!h.pool_id, hosts: []};
-      by.set(k, g); out.push(g);
+      by.set(k, g);
+      if (g.pool) pools.push(g); else other = g;
     }
     g.hosts.push(h);
   }
-  return out;
+  return other ? [...pools, other] : pools;
 }
 function side(r, nm = navModel(r)) {
   const {top, secs, me} = nm, fold = ST.get("fold", {});
