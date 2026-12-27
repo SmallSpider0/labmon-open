@@ -160,6 +160,11 @@ class _SizedTest(unittest.TestCase):
     TEST_DEADLINE_S: float = 0.0
     REQUIRES: frozenset[str] = frozenset()
 
+    @staticmethod
+    def perf_limit(seconds: float) -> float:
+        """仅缩放性能基准的绝对耗时上限，业务超时和相对耗时断言保持原值。"""
+        return seconds * max(1.0, _deadline_scale())
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         # 若子类自行覆写 setUpClass 且漏调 super().setUpClass()，仍先强制校验 REQUIRES

@@ -158,12 +158,12 @@ class TestZipappBundle(LargeTest):
         raw = W.worker_zipapp_bytes()
         cpu_dt = time.process_time() - t0
         self.assertLessEqual(len(raw), W.WORKER_ZIPAPP_MAX_BYTES, f"zipapp 超过安全上限：{len(raw)} 字节")
-        self.assertLess(cpu_dt, 10.0, f"zipapp 打包 CPU 耗时过慢：{cpu_dt:.2f}s")
+        self.assertLess(cpu_dt, self.perf_limit(10.0), f"zipapp 打包 CPU 耗时过慢：{cpu_dt:.2f}s")
         # 进程内缓存二次命中极快
         t1 = time.process_time()
         raw2 = W.worker_zipapp_bytes()
         self.assertEqual(raw, raw2)
-        self.assertLess(time.process_time() - t1, 2.0)
+        self.assertLess(time.process_time() - t1, self.perf_limit(2.0))
 
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
             names = set(zf.namelist())

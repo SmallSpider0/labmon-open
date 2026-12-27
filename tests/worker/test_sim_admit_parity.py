@@ -1005,7 +1005,7 @@ class SimAdmitMultiHostParityTest(MediumTest):
         bo, _ = self.m.backlog_sched(NOW, sh_ls, {f"h{k}": v4 for k in range(4)}, {}, set(), pol=self.m.POLICY)
         dt = _real_time.process_time() - t0
         self.assertEqual(len(bo), 512)
-        self.assertLess(dt, 5.0)
+        self.assertLess(dt, self.perf_limit(5.0))
 
     def test_forecast_plan_key_refreshes_on_ext_gp_ext_legacy_and_ext_cpu(self):
         # 空闲主机先做一遍 forecast，再依次注入外部 CPU、200MB 外部 GPU 进程、旧队列 ext：plan_key 均当轮失效且刷新 shared_room

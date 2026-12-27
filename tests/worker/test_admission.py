@@ -1504,7 +1504,7 @@ class AdmissionUnitTest(UnitBase, MediumTest):
                     self.m.estimate(hist, r)
             hot_dt = time.process_time() - t0
             self.assertEqual(calls[0], cold_calls)     # 热缓存 100% 命中，零重复扫描
-            self.assertLess(hot_dt, 2.0)               # 1000 次热调用充足余量上限（实测约 4ms）
+            self.assertLess(hot_dt, self.perf_limit(2.0))               # 1000 次热调用充足余量上限（实测约 4ms）
 
     def test_estimate_outlier_drop_and_boundaries(self):
         # #294：内存/显存连续 3 次跑成功且非 OOM 峰值均严格低于窗口最大值 50%（且期间及之后无同资源 OOM）时淘汰旧离群高点；

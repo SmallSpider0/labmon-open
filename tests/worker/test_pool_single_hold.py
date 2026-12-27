@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import sys
 import time
 import types
@@ -341,8 +340,7 @@ class PoolSingleHoldTest(MediumTest):
         with mock.patch.object(self.m.sched, "place", side_effect=lambda *a, **kw: (calls.__setitem__(0, calls[0] + 1), real_place(*a, **kw))[1]):
             w.assign_pool_holds(reqs, {"tags": {}}, now, pol)
         self.assertLessEqual(calls[0], 350)
-        scale = max(1.0, float(os.environ.get("LABMON_DEADLINE_SCALE") or "1.0"))
-        self.assertLess(time.process_time() - t0, 3.0 * scale)
+        self.assertLess(time.process_time() - t0, self.perf_limit(3.0))
 
     def test_full_tick_writes_pool_holds_and_load_prev_restores(self):
         now = self.hosts.now()

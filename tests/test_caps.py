@@ -617,7 +617,7 @@ class HostCapsTest(_CapsFixture, SmallTest):
                 total_checks += 1
         elapsed = time.process_time() - t0
         self.assertEqual(total_checks, 50 * len(CP.FEATURE_NEEDS))
-        self.assertLess(elapsed, 2.0, f"50 台全量能力评估过慢：{elapsed:.3f}s")
+        self.assertLess(elapsed, self.perf_limit(2.0), f"50 台全量能力评估过慢：{elapsed:.3f}s")
 
     def test_host_env_profiles_equivalence_and_agent_pipeline(self):
         """U5a 真实上游集成断言：CAP_PROFILES 全部档案的 host_env / host_env_sh / _host_cfg_payload / labmon_agent._build_worker_env 严格等价。"""

@@ -427,7 +427,7 @@ class PerGpuKeepaliveTest(LargeTest):
             elapsed = time.monotonic() - t0
             self.assertEqual(self._calls(), ["stop 3"])
             self.assertEqual(set(self._ka_map().keys()), {0, 1, 2, 4, 5, 6, 7})
-            self.assertLess(elapsed, 2.0)
+            self.assertLess(elapsed, self.perf_limit(2.0))
 
     def test_gpu_procs_failure_with_and_without_known_gpus(self):
         """回归（CI 无 nvidia-smi 复现）：未采到卡（info.gpus 空）且 gpu_procs 返回 False 时沿用旧口径正常拉起；

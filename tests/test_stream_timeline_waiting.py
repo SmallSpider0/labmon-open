@@ -217,7 +217,7 @@ class StreamTimelineAndWaitingUnitTest(SmallTest):
         self.assertEqual(q_adm["total"], 1503)
         self.assertEqual(q_usr["total"], 1503)
         self.assertTrue(any(occ_seg["occ"].values()))
-        self.assertLess(dt, 1.5, f"1500 条积压流式投影 + 双视角分页耗时过高：{dt:.3f}s")
+        self.assertLess(dt, self.perf_limit(1.5), f"1500 条积压流式投影 + 双视角分页耗时过高：{dt:.3f}s")
 
 
 class StreamTimelineAndWaitingHttpTest(MediumTest):

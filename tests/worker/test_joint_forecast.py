@@ -268,7 +268,7 @@ class JointScaleTest(LargeTest):
             lists, views, kw = self.stagger(n, m, k)
             start = time.process_time()
             out, stuck = forecast_pool.backlog_sched(T, lists, views, reasons={}, **kw)
-            self.assertLessEqual(time.process_time() - start, limit)
+            self.assertLessEqual(time.process_time() - start, self.perf_limit(limit))
             self.assertFalse(stuck)
             self.assertEqual(len(out), n * m)
             self.assertEqual({r["name"] for r in out}, {j["name"] for q in lists for j in q["jobs"]})
@@ -297,7 +297,7 @@ class JointScaleTest(LargeTest):
         elapsed = time.process_time() - start
         self.assertEqual(len(rows.pending), 8192)
         self.assertEqual(sum(len(r["hosts"]) for r in rows.pending.values()), 262144)
-        self.assertLess(elapsed, 3)
+        self.assertLess(elapsed, self.perf_limit(3))
 
     def test_scale(self):
         hosts = {f"h{i:02}": str(i % 4) for i in range(32)}

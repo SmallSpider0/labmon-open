@@ -2648,7 +2648,7 @@ exclusive = false
         self.assertEqual(len(qb["items"]), P.POOL_QUEUE_ITEMS_MAX)
         self.assertEqual(qb["items_total"], 3000)
         self.assertTrue(qb["items_truncated"])
-        self.assertLess(dt, 3.0, f"3000 行池去重耗时过长：{dt:.3f}s")
+        self.assertLess(dt, self.perf_limit(3.0), f"3000 行池去重耗时过长：{dt:.3f}s")
 
     def _write_open_pool(self):
         hosts_toml = """
@@ -5301,7 +5301,7 @@ class PoolSeriesPerformanceTest(MediumTest):
         self.assertEqual(first["covered_buckets"], 168)
         self.assertEqual(first["metrics"]["gpu"], [40] * 168)
         self.assertGreater(first["usage"]["members"][0]["gpu_h"], 0)
-        self.assertLess(cold, 5)
+        self.assertLess(cold, self.perf_limit(5))
         self.assertLess(warm, cold * 0.8)
         cache = P._read_pool_host_series
         self.addCleanup(cache.cache_clear)

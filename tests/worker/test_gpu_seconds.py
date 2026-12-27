@@ -285,7 +285,7 @@ class GpuSeconds(UnitBase, SmallTest):
         start = time.process_time()
         for step in range(1, 101):
             self.w.gpu_sample(self.t + step * 10)
-        self.assertLess(time.process_time() - start, 1)
+        self.assertLess(time.process_time() - start, self.perf_limit(1))
         runs = self.w.own_runs(self.t + 1000)
         self.assertEqual(sum(r[1] for r in runs), 8)
         self.assertEqual(sum(r[5] for r in runs), 8000)

@@ -1472,7 +1472,7 @@ class SharedScaleTest(UnitBase, LargeTest):
                 # 在等的都是真请求（有排位或依赖）：别处认领着行、本机领不到的清单不再算一条等待（#635），以前它们凑出了 10 条以上
                 self.assertGreaterEqual(len(wt), 3)
             self.assertTrue(all(x["name"] for x in wt), wt)
-            self.assertLess(took, 5.0, (w.host, took))          # 本机约 0.1 秒；改前同规模要好几秒（生产上近 5 分钟）
+            self.assertLess(took, self.perf_limit(5.0), (w.host, took))          # 本机约 0.1 秒；改前同规模要好几秒（生产上近 5 分钟）
             self.assertLess(sims, 1500, w.host)                # 推演次数（含屏障的预约）有上限
             if r >= len(self.ws):                       # 第二轮：索引已建好，同类名只为这一轮的请求与清单行算，不再按整份历史逐行算（改前每轮几十万次）
                 # 积压推演机另给每条积压行按开跑时的同卡任务数取一次时长（dur_on → dur_k，同 simulate，#671 PR2）：每行常数次，不随历史长
@@ -1586,7 +1586,7 @@ class SharedScaleBorrowTest(SharedScaleTest):
         self.check_hints(res)
         rows = self.LISTS * self.ROWS
         for w, st, took, sims, names, heap, _ in res:
-            self.assertLess(took, 5.0, (w.host, took))
+            self.assertLess(took, self.perf_limit(5.0), (w.host, took))
             # 卡多、积压按 par 排：改前（同机同输入）每台每轮 simulate 平均约 3 次（非积压推演机另推一遍 probes），改后约 2 次
             self.assertLess(sims, 10, (w.host, sims))
             # 事件堆：每行进出堆常数次，加上各台本机行跑完的时刻（R + 行数）× 常数，远小于每行一遍 simulate
