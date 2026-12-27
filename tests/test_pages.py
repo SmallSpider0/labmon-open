@@ -311,6 +311,10 @@ class PagesTest(LargeTest):
         """同共享盘多算力池联合认领（Issue #1819 PR-4）：去重计数、分段筛选、状态标签、匿名零泄密、单车道撤权提示、纯池创建与英文零汉字。"""
         self._group("joint")
 
+    def test_pool_limit_ui(self):
+        """共有池单格任务时长上限（Issue #1847 PR-2）：抽屉 5 档与自定义校验回显、个人池隐藏、池卡四态徽标、排队跳过与阻塞原因、扩池徽标及双语。"""
+        self._group("pool_limit")
+
     def test_maintenance_ui(self):
         """运维代操作前端闭环（Issue #1843 PR-2）：入口门禁、三步抽屉、联合缩减提示、不确定态禁重试、时间线单点、记录页与双语。"""
         self._group("maintenance")

@@ -80,6 +80,7 @@ export interface JointList {
 export interface JointCompute {
   pools?: readonly string[];
   pool_groups?: readonly (readonly string[])[];
+  pool_job_limits?: Readonly<Record<string, number>>;
   joint_groups?: readonly (readonly string[])[];
   pool_auto?: "none" | "single" | "joint" | "choose" | "upgrade";
 }
@@ -102,6 +103,7 @@ export interface ExpandPreviewItem extends ExpandIdentity {
   auto_expand: boolean;
   status: ExpandStatus;
   reason: string;
+  limits?: Readonly<Record<string, number>>;
 }
 export interface ExpandPreviewResp {
   limit: number;
@@ -145,7 +147,7 @@ interface WorkerJob {
   pool?: string | boolean;
   plan_version?: string;
   nofit_reason?: string;
-  joint_status?: "expected" | "shared" | "eligible" | "nofit";
+  joint_status?: "expected" | "shared" | "eligible" | "nofit" | "skipped";
   other?: boolean;
   person?: string | null;
   t1?: number;
@@ -335,6 +337,8 @@ export interface PoolItem {
   share_state?: PoolShareState;
   share_pools?: readonly string[];
   share_pool_count?: number;
+  max_job_min?: number;
+  job_limit_status?: "pending" | "active" | "error" | "upgrade";
   auto_renew?: boolean | null;
   members?: readonly string[];
   member_weights?: Readonly<Record<string, number>>;

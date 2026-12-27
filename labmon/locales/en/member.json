@@ -3428,5 +3428,6 @@
   "page_exec_pool_host_run": "Running on {pool} ({host})",
   "page_exec_pool_done": "{pool}",
   "page_exec_pool_host_done": "{pool} · {host}",
-  "page_joint_lane_tip": "Joint queue: {pools} (single lane view; actual placement reflects execution results)"
+  "page_joint_lane_tip": "Joint queue: {pools} (single lane view; actual placement reflects execution results)",
+  "pool_limit_sfx": " (≤ {dur})"
 }

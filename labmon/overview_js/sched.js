@@ -536,10 +536,16 @@ function pexItemRowHtml(it, st) {
     ? `<span class="sm mut">${esc(it.pool || "")} → ${esc(pools)}</span>`
     : `<span class="sm mut">${esc(it.pool || "")} · ${esc(t("admin.pool_exp_scope_empty"))}</span>`;
   const autoTag = it.auto_expand ? `<span class="badge b-acc tag-sm">${esc(t("admin.pool_exp_auto_tag"))}</span>` : "";
+  const limitEntries = it.limits && typeof it.limits === "object"
+    ? Object.entries(it.limits).filter(([pid, m]) => pid && typeof m === "number" && Number.isSafeInteger(m) && m > 0)
+    : [];
+  const limitTag = limitEntries.length
+    ? `<span class="badge b-info tag-sm num" data-pex-limit="1" ${tip(t("admin.pool_exp_limit_tip"))}>${esc(t("admin.pool_exp_limit_badge", {list: limitEntries.map(([pid, m]) => `${jointPoolLabel(pid, D.pool?.pools)} ≤ ${poolJobLimitText(m)}`).join(langResolved() === "en" ? ", " : "、")}))}</span>`
+    : "";
   return `<div class="pex-row${checked ? " is-sel" : ""}" data-pex-status="${esc(it.status || "")}">
     ${checkHtml}
     <div class="pex-main">
-      <div class="pex-hd"><b>${esc(it.project || "")}</b><span class="badge ${sm.cls}">${esc(sm.label)}</span>${autoTag}${scopeHtml}</div>
+      <div class="pex-hd"><b>${esc(it.project || "")}</b><span class="badge ${sm.cls}">${esc(sm.label)}</span>${autoTag}${limitTag}${scopeHtml}</div>
       <div class="pex-path sm mut"><code>${esc(it.root || "")}/${esc(it.jobs || "")}</code></div>
       ${it.reason ? `<div class="pex-reason sm">${esc(it.reason)}</div>` : ""}
     </div>
@@ -2814,6 +2820,7 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   const priTag = !host && !p.owner && p.admin_priority
     ? `<span class="badge b-info tag-sm" data-pool-pri="1" ${tip(t("member.pool_pri_badge_tip"))}>${esc(t("member.pool_pri_badge"))}</span>` : "";
   const shareTag = !host && !p.owner ? poolShareMeta(p, adminView).badgeHtml : "";
+  const limitTag = !host && !p.owner ? poolJobLimitBadge(p) : "";
   const hostMaintHtml = host ? hostMaintBanner(host, now) : "";
   const roPool = !host && isReadonlyPool(p);
   const admRoPool = !host && isAdminRoPool(p);
@@ -2825,7 +2832,7 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   return `<div class="card pool-card${adminView ? " pool-adm" : " pool-usr"}" id="board-${esc(p.id)}">
     <div class="pool-top">
       <div class="chd wrap pool-top-hd">
-        <span class="pool-top-l"><b>${esc(p.label)}</b>${poolLoadBadge(p, now)}${kind}${priTag}${shareTag}${roPoolBadge}${modelChip}${specChips}${maxFreeMemChip}</span>
+        <span class="pool-top-l"><b>${esc(p.label)}</b>${poolLoadBadge(p, now)}${kind}${priTag}${shareTag}${limitTag}${roPoolBadge}${modelChip}${specChips}${maxFreeMemChip}</span>
         <span class="pool-top-r"><span class="sm mut num nw">${esc(topRightStat)}</span>${u24Html}${action}</span>
       </div>
       ${roPoolNote}
@@ -2922,6 +2929,62 @@ function poolLeave() {
   PM = null;
   if (POP?.k === "pl-del" || POP?.k === "pl-prom" || POP?.k === "dem-pool") popClose();
 }
+function poolLimitModeFromValue(v) {
+  if (v == null) return "none";
+  if (v === 60 || v === 120 || v === 240) return String(v);
+  return "custom";
+}
+function poolLimitNorm(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return {ok: false, err: t("admin.pool_err_limit_req")};
+  if (!/^\d+$/.test(s)) return {ok: false, err: t("admin.pool_err_limit_int")};
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n <= 0) return {ok: false, err: t("admin.pool_err_limit_int")};
+  return {ok: true, value: n};
+}
+function poolLimitValue(f) {
+  if (f.limitMode === "none") return {ok: true, value: null};
+  if (f.limitMode === "60" || f.limitMode === "120" || f.limitMode === "240") return {ok: true, value: Number(f.limitMode)};
+  return poolLimitNorm(f.limitCustom);
+}
+function poolLimitEqText(raw) {
+  const res = poolLimitNorm(raw);
+  if (!res.ok || res.value < 60 || res.value % 30 !== 0) return "";
+  return t("admin.pool_drw_limit_eq_h", {h: String(res.value / 60)});
+}
+function poolLimitSectionHtml(f, isPrivate, dis, curPool) {
+  if (isPrivate) return "";
+  const opts = [
+    ["none", "admin.pool_drw_limit_none"],
+    ["60", "admin.pool_drw_limit_1h"],
+    ["120", "admin.pool_drw_limit_2h"],
+    ["240", "admin.pool_drw_limit_4h"],
+    ["custom", "admin.pool_drw_limit_custom"],
+  ];
+  const seg = `<div class="seg form-seg pl-limit-seg" role="radiogroup" aria-label="${esc(t("admin.pool_drw_limit_lbl"))}">`
+    + opts.map(([v, lk]) => `<button type="button" role="radio" aria-checked="${f.limitMode === v}" class="${f.limitMode === v ? "on" : ""}" data-pl="max_job_min" data-v="${v}"${dis}>${esc(t(lk))}</button>`).join("")
+    + `</div>`;
+  const customRes = f.limitMode === "custom" ? poolLimitNorm(f.limitCustom) : null;
+  const customErr = customRes && !customRes.ok && String(f.limitCustom ?? "").trim() !== "" ? customRes.err : "";
+  const eqTxt = f.limitMode === "custom" ? poolLimitEqText(f.limitCustom) : "";
+  const customRow = f.limitMode === "custom"
+    ? `<div class="pl-limit-custom">
+        <input type="text" inputmode="numeric" class="ain num pl-limit-in" data-plf="limitCustom" value="${esc(f.limitCustom)}" placeholder="${esc(t("admin.pool_drw_limit_ph"))}" aria-label="${esc(t("admin.pool_drw_limit_lbl"))}" autocomplete="off"${dis}>
+        <span class="sm mut">${esc(t("admin.pool_drw_limit_unit"))}</span>
+        <span class="sm mut num" id="pllimithint">${esc(eqTxt)}</span>
+      </div>
+      <div class="rn-err pl-limit-err" id="pllimiterr" style="${customErr ? "" : "display:none"}">${esc(customErr)}</div>`
+    : "";
+  const limMeta = curPool ? poolJobLimitMeta(curPool) : null;
+  const stLine = limMeta && limMeta.status && limMeta.status !== "active"
+    ? `<div class="sm mut pl-limit-st" data-pool-limit-st="${esc(limMeta.status)}">${esc(t("admin.pool_drw_limit_cur_st", {st: limMeta.stLabel}))}</div>` : "";
+  return `<div class="pl-limit">
+    <div class="sm mut" style="margin-bottom:5px">${esc(t("admin.pool_drw_limit_lbl"))}</div>
+    ${seg}${customRow}
+    <div class="sm mut" style="margin-top:5px">${esc(t("admin.pool_drw_limit_hint"))}</div>
+    ${stLine}
+  </div>`;
+}
 function poolFillForm(st, p) {
   const mems = Array.isArray(p?.members) ? p.members.map(x => String(x).toLowerCase()) : [];
   const all = mems.includes("*");
@@ -2943,6 +3006,8 @@ function poolFillForm(st, p) {
       }
     }
   }
+  const rawLimit = !isPrivate && typeof p?.max_job_min === "number" && Number.isSafeInteger(p.max_job_min) && p.max_job_min > 0 ? p.max_job_min : null;
+  const limitMode = poolLimitModeFromValue(rawLimit);
   if (adminPriority) for (const k of admSet) delete weights[k];
   const weightAdmins = new Set(adminPriority ? [] : Object.keys(weights).filter(k => admSet.has(k)));
   const shareGroup = isPrivate ? "" : String(p?.share_group || "").trim().toLowerCase();
@@ -2953,6 +3018,8 @@ function poolFillForm(st, p) {
     admin_priority: adminPriority,
     share_mode: shareGroup ? "shared" : "independent",
     share_group: shareGroup,
+    limitMode,
+    limitCustom: limitMode === "custom" ? String(rawLimit) : "",
     auto_renew: p && typeof p.auto_renew === "boolean" ? p.auto_renew : null,
     user_root_prefix: p ? (p.user_root_prefix || "") : "",
     hosts: new Set(hs),
@@ -3104,6 +3171,11 @@ function poolValidation(st, curPool = poolCurCfg(st)) {
   if (f.label.trim().length > 40) return t("admin.pool_err_label_len");
   const urpErr = poolUrpError(f.user_root_prefix);
   if (urpErr) return urpErr;
+  const isPrivate = !st.isNew && !!((st.opts?.pools || D.pool?.pools || []).find(x => x.id === st.id)?.owner);
+  if (!isPrivate) {
+    const lim = poolLimitValue(f);
+    if (!lim.ok) return lim.err;
+  }
   if (!f.hosts.size) return t("admin.pool_err_hosts_req");
   const sgErr = poolShareGroupError(st, curPool);
   if (sgErr) return sgErr;
@@ -3178,6 +3250,7 @@ function poolDrawer(id) {
       + `<div class="db"><div class="card empty">${t("admin.pool_drw_not_found_body", {code: `<code>${esc(id)}</code>`})}</div></div>`
       + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
   }
+  const isPrivate = !isNew && !!curPool?.owner;
   const pidTrim = f.id.trim();
   const entryPreview = pidTrim ? (pidTrim === "pool" ? "pool" : `pool:${pidTrim}`) : "pool:<id>";
   const urpVal = (f.user_root_prefix || "").trim();
@@ -3199,6 +3272,7 @@ function poolDrawer(id) {
         ? t("admin.pool_drw_mode_excl_hint", {cmd: "<code>worker add</code>"})
         : esc(t("admin.pool_drw_mode_open_hint"))}</div>
     </div>
+    ${poolLimitSectionHtml(f, isPrivate, dis, curPool)}
     <details class="dfold pl-adv" data-plfold="adv"${advOpen ? " open" : ""}>
       <summary><b>${esc(t("admin.pool_drw_adv_title"))}</b><span class="sm mut" id="pladvsum">${esc(poolAdvSummary(f))}</span></summary>
       <div class="pl-adv-body">
@@ -3307,7 +3381,6 @@ function poolDrawer(id) {
 
   // 池成员与调度权重合并为单一成员列表（#1110）：成员身份统一由 memberModel 解析，显式管理员只在管理员行出现一次；
   // 共有池上方提供「公平份额 / 管理员非抢占优先」切换（私有池隐藏）。
-  const isPrivate = !isNew && !!curPool?.owner;
   const priOn = !isPrivate && !!f.admin_priority;
   const priSwitch = !isPrivate
     ? `<div class="pl-apri">
@@ -3430,7 +3503,7 @@ function poolInput(t, how) {
   if (!canPoolManage(curPool)) return;
   const k = t.dataset.plf, f = PM.form;
   PM.err = null;
-  if (k === "id" || k === "label" || k === "user_root_prefix" || k === "share_group") {
+  if (k === "id" || k === "label" || k === "user_root_prefix" || k === "share_group" || k === "limitCustom") {
     if (k === "user_root_prefix") PM.prefixEdited = true;
     f[k] = t.value; PM.dirty = true;
     if (how === "input") {
@@ -3451,6 +3524,13 @@ function poolInput(t, how) {
           btn.classList?.toggle("on", on);
           btn.setAttribute?.("aria-pressed", String(on));
         }
+      }
+      if (k === "limitCustom") {
+        const le = document.getElementById("pllimiterr"), lh = document.getElementById("pllimithint");
+        const lres = poolLimitNorm(f.limitCustom);
+        const showErr = !lres.ok && String(f.limitCustom ?? "").trim() !== "";
+        if (le) { le.textContent = showErr ? lres.err : ""; le.style.display = showErr ? "" : "none"; }
+        if (lh) lh.textContent = poolLimitEqText(f.limitCustom);
       }
       return;
     }
@@ -3481,6 +3561,15 @@ async function poolAct(act, d) {
   if (act === "mode") {
     f.exclusive = d.v === "1"; st.dirty = true; st.err = null;
     return render(false);
+  }
+  if (act === "max_job_min") {
+    if (!st.isNew && curPool?.owner) return;
+    const v = ["none", "60", "120", "240", "custom"].includes(d.v) ? d.v : "none";
+    f.limitMode = v;
+    st.dirty = true; st.err = null;
+    render(false);
+    if (v === "custom") document.querySelector?.('input[data-plf="limitCustom"]')?.focus?.();
+    return;
   }
   if (act === "admin_priority") {
     if (!st.isNew && curPool?.owner) return;
@@ -3623,6 +3712,9 @@ async function poolAct(act, d) {
       if (!isPrivate) {
         payload.admin_priority = !!f.admin_priority;
         payload.share_group = f.share_mode === "shared" ? f.share_group.trim().toLowerCase() : null;
+        const lim = poolLimitValue(f);
+        if (!lim.ok) { st.busy = false; st.err = lim.err; return render(false); }
+        payload.max_job_min = lim.value;
       }
       const r = await postJSON("api/pools/save", payload);
       const j = await r.json().catch(() => ({}));

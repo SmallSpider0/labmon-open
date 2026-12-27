@@ -3428,5 +3428,6 @@
   "page_exec_pool_host_run": "当前跑在 {pool}（{host}）",
   "page_exec_pool_done": "{pool}",
   "page_exec_pool_host_done": "{pool} · {host}",
-  "page_joint_lane_tip": "联合清单：{pools}（单一车道汇总，任务实际落点以运行结果为准）"
+  "page_joint_lane_tip": "联合清单：{pools}（单一车道汇总，任务实际落点以运行结果为准）",
+  "pool_limit_sfx": "（≤ {dur}）"
 }

@@ -512,13 +512,17 @@ function qnPayload(p) {
   }
   return {err: qnNeedModeErr(meta.poolAuto)};
 }
+function qnPoolLabel(p, id) {
+  const txt = poolJobLimitText(p?.compute?.pool_job_limits?.[id]);
+  return jointPoolLabel(id, D.pool?.pools) + (txt ? t("member.pool_limit_sfx", {dur: txt}) : "");
+}
 function qnGroupPillsHtml(p, st, curGroup, da, dis) {
   const pickedN = [...st.sel].filter(id => curGroup.includes(id)).length;
   const ok = pickedN >= 2;
   return {
     canSubmit: ok,
     html: `<div class="qn-pills" role="group" aria-label="${esc(t("member.proj_qn_pick_aria"))}">`
-      + curGroup.map(id => `<label class="qn-pill${st.sel.has(id) ? " on" : ""}"><input type="checkbox" data-qn-sel="${esc(id)}" ${da}${st.sel.has(id) ? " checked" : ""}${dis}><span>${esc(jointPoolLabel(id, D.pool?.pools))}</span></label>`).join("") + `</div>`
+      + curGroup.map(id => `<label class="qn-pill${st.sel.has(id) ? " on" : ""}"><input type="checkbox" data-qn-sel="${esc(id)}" ${da}${st.sel.has(id) ? " checked" : ""}${dis}><span>${esc(qnPoolLabel(p, id))}</span></label>`).join("") + `</div>`
       + `<div class="sm ${ok ? "mut" : "qn-warn"} qn-note">${esc(t(ok ? "member.proj_qn_pick_hint" : "member.proj_qn_pick_need2"))}</div>`,
   };
 }
@@ -528,10 +532,10 @@ function qnTargetHtml(p, st, meta, singles, da, dis) {
   if (st.mode === "auto") {
     if (poolAuto === "joint") {
       const ids = poolGroups[0]?.length ? poolGroups[0] : (jointGroups[0] || singles);
-      const names = jointPoolNames(ids, D.pool?.pools).join(t("common.joint_pools_sep"));
+      const names = ids.map(id => qnPoolLabel(p, id)).join(t("common.joint_pools_sep"));
       return {canSubmit: true, html: `<div class="sm mut qn-note">${esc(t("member.proj_qn_auto_joint_desc", {pools: names}))}</div>`};
     }
-    const nm = jointPoolLabel(poolGroups[0]?.[0] || singles[0] || "", D.pool?.pools);
+    const nm = qnPoolLabel(p, poolGroups[0]?.[0] || singles[0] || "");
     return {canSubmit: true, html: `<div class="sm mut qn-note">${esc(t("member.proj_qn_auto_single_desc", {pool: nm}))}</div>`};
   }
   if (st.mode === "joint") {
@@ -565,14 +569,14 @@ function qnTargetHtml(p, st, meta, singles, da, dis) {
     return {canSubmit: res.canSubmit, html: `<div class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_group_lbl"))}</span>${grpCtl}</div>${res.html}${upgradeNote}`};
   }
   if (st.mode === "single") {
-    const sOpts = singles.map(id => ({value: id, label: jointPoolLabel(id, D.pool?.pools)}));
+    const sOpts = singles.map(id => ({value: id, label: qnPoolLabel(p, id)}));
     const sCtl = sOpts.length <= 4
       ? `<div class="qn-pills" role="radiogroup" aria-label="${esc(t("member.proj_qn_single_lbl"))}">`
         + sOpts.map(o => `<label class="qn-pill${st.singlePool === o.value ? " on" : ""}"><input type="radio" name="qnpool-${esc(p.id)}" value="${esc(o.value)}" data-qn-single ${da}${st.singlePool === o.value ? " checked" : ""}${dis}><span>${esc(o.label)}</span></label>`).join("") + `</div>`
       : filterMenu({
           key: `qn:pool:${p.id}`,
           prefix: t("member.proj_qn_single_prefix"),
-          allLabel: st.singlePool ? jointPoolLabel(st.singlePool, D.pool?.pools) : t("member.proj_qn_single_ph"),
+          allLabel: st.singlePool ? qnPoolLabel(p, st.singlePool) : t("member.proj_qn_single_ph"),
           value: st.singlePool,
           active: false,
           options: sOpts.map(o => ({value: o.value, label: o.label, search: `${o.label} ${o.value}`})),

@@ -861,11 +861,12 @@ function jobExecText(j, l = null) {
 }
 function jobBlockedHtml(j) {
   if (!j) return "";
+  const sm = j.nofit_reason ? waitStateMeta({nofit_reason: j.nofit_reason}) : null;
   const why = typeof j.blocked_why === "string" ? j.blocked_why.trim() : "";
-  const fallback = !why && j.nofit_reason ? waitStateMeta({nofit_reason: j.nofit_reason}).why : "";
-  const msg = why || fallback;
+  const msg = why ? waitRawWhyText({why, nofit_reason: j.nofit_reason}, sm) : (sm?.why || "");
   if (!msg) return "";
-  return `<div class="sm j-blk" data-nofit="${esc(j.nofit_reason || "")}">${esc(msg)}</div>`;
+  const limAttr = isJobLimitCode(j.nofit_reason) ? ' data-limit-block="1"' : "";
+  return `<div class="sm j-blk" data-nofit="${esc(j.nofit_reason || "")}"${limAttr}>${esc(msg)}</div>`;
 }
 const awayText = j => jobExecText(j);
 const jobLane = (j, l) => {
