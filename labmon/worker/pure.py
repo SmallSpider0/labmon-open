@@ -116,6 +116,7 @@ def shared_key(phid):
 
 JOINT_CAP = "joint1"
 HOST_PREF_CAP = "hpref1"
+FAIR_SCOPE_CAP = "fair_scope1"
 JOINT_STATE = ".joint-id"
 LEASE_FILE = "labmon_server.json"
 JOINT_KEY = shared_key(DOMAIN) + "/joint-v1"
@@ -186,9 +187,27 @@ def shared_host_of(key):
     return base if is_shared_host(base) else None
 
 
+def fair_token(job):
+    """普通清单启动握手复用 current 尾列，联合清单沿用原九列。"""
+    if "fair_charge" not in job:
+        return ""
+    return " f:%s:%d:%s:%s:%s" % (job.get("pool") or "", job["fair_charge"], job.get("fair_owner") or "",
+                                  job.get("fair_epoch") or "", job.get("fair_id") or "")
+
+
+def current_fair(fields):
+    for tok in fields[6:]:
+        if tok.startswith("f:"):
+            parts = tok.split(":")
+            if len(parts) == 6 and parts[2] in ("0", "1"):
+                return dict(pool=parts[1] or None, fair_charge=parts[2] == "1", fair_owner=parts[3] or None,
+                            fair_epoch=parts[4] or None, **({"fair_id": parts[5]} if parts[5] else {}))
+    return {}
+
+
 def pending_start(fields):
     """只有接管方标过的联合 PID 0 行才可人工收回。"""
-    return len(fields) == 10 and fields[1] == "0" and fields[9] == "pending"
+    return len(fields) == 10 and fields[1] == "0" and fields[-1] == "pending"
 
 
 def valid_exit(rc):
@@ -2681,12 +2700,40 @@ def merge_spans(spans, a, b):
     return merged
 
 
+FAIR_FIELDS = ("fair_charge", "fair_owner", "fair_epoch", "fair_id")
+
+
+def fair_fields(job):
+    return {k: job[k] for k in FAIR_FIELDS if k in job}
+
+
+def fair_chargeable(pol, project, record=None, *, legacy=False):
+    """开跑看源池策略，已开跑只认当时资格。旧管理员和未知项目不补账。"""
+    if record is not None and "fair_charge" in record:
+        return record["fair_charge"] is True
+    if legacy and "fair_legacy_projects" in pol:
+        return project in pol["fair_legacy_projects"]
+    if "fair_exempt_projects" in pol:
+        return project in pol.get("own", {}) and project not in pol["fair_exempt_projects"]
+    return not pol.get("admin_priority") or project not in (pol.get("owner_projects") or ())
+
+
+def fair_project(pol, project, owner):
+    """项目转让后，原用量仅归开跑人员，不能抬高新主人的项目用量。"""
+    return "@" + owner if owner and owner != (pol.get("own") or {}).get(project) else project
+
+
+def fair_person(own, project):
+    return project[1:] if isinstance(project, str) and project.startswith("@") else own.get(project)
+
+
 def person_use(pol, use):
     """各人员键（pol["own"]）名下几个项目的用量之和 {人员键: 卡·时}；没写人员键的项目合在键 None 下。
     worker 放行顺序（fair_key）、算力池（pool.py）与看板调度卡（overview.sched_view）共用。"""
     own, out = pol.get("own") or {}, {}
     for q, v in use.items():
-        out[own.get(q)] = out.get(own.get(q), 0.0) + v
+        pk = fair_person(own, q)
+        out[pk] = out.get(pk, 0.0) + v
     return out
 
 
@@ -2741,7 +2788,7 @@ def pick_share(sts, scope=None, *, strict_scope=False):
 def merge_pool_shares(sts):
     """合并多算力池的公平份额 share（#800，复用 pick_share）：
     - 若 sts 中存在带非空 share.pool 的主机，按池 id 去重取每个池最新一份 share，
-      各池份额独立记账，share.use 按项目累加得到全池聚合 use，
+      每池只取本池来源分量，旧独立池回退 share.use，
       wait_cap_min / half_life_h / weight 取这些池最新一份 share，返回 (merged_share, sorted_pool_ids, by_pool)；
     - 若没有任何带 share.pool 的主机，退回 pick_share(sts, None)，返回 (share, [], {})。"""
     sts = [s for s in sts if isinstance(s, dict) and isinstance(s.get("share"), dict)]
@@ -2751,21 +2798,36 @@ def merge_pool_shares(sts):
     if not pids:
         return pick_share(sts, None), [], {}
     by_pool = {pid: pick_share(sts, pid) for pid in pids}
+    for st in sts:
+        ps = st["share"]
+        pid = ps.get("pool")
+        if not pid:
+            continue
+        scope = ps.get("fair_scope") or {}
+        if (ps.get("fair_ready") and ps["fair_ready"] != scope.get("revision")) or scope != (by_pool[str(pid)].get("fair_scope") or {}):
+            return {}, pids, by_pool
+        sources = scope.get("pools") or ()
+        if len(sources) > 1 and (not isinstance(ps.get("local_use"), dict) or not isinstance(ps.get("local_cuse"), dict) or any(
+                q in by_pool and by_pool[q].get("fair_scope") != scope for q in sources)):
+            return {}, pids, by_pool
     if len(pids) == 1:
-        return dict(by_pool[pids[0]]), pids, by_pool
+        ps = dict(by_pool[pids[0]])
+        if "local_use" in ps:
+            ps.update(use=ps["local_use"], cuse=ps["local_cuse"])
+        return ps, pids, by_pool
     pool_sts = [s for s in sts if str(s["share"].get("pool") or "") in by_pool]
     latest = max(pool_sts, key=lambda s: s.get("t") or 0)["share"]
     use, cuse = {}, {}
     any_cuse = False
     for pid in pids:
         ps = by_pool[pid]
-        for proj, v in (ps.get("use") or {}).items():
+        for proj, v in (ps.get("local_use", ps.get("use")) or {}).items():
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 use[proj] = use.get(proj, 0.0) + float(v)
         has_c = isinstance(ps.get("cuse"), dict)
         if has_c:
             any_cuse = True
-        src_c = ps["cuse"] if has_c else (ps.get("use") or {})
+        src_c = ps.get("local_cuse", ps["cuse"] if has_c else (ps.get("use") or {}))
         for proj, v in src_c.items():
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 cuse[proj] = cuse.get(proj, 0.0) + float(v)

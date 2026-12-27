@@ -7,6 +7,7 @@ import math
 import os
 import re
 import statistics
+from typing import Optional, Union
 
 from . import common as _C
 from . import crash as _CR
@@ -43,30 +44,27 @@ def wait_gpu_projs(reqs):
     return out
 
 
-def contended_from(pol, runs=(), wait_projs=(), now=None):
+def contended_from(pol, runs=(), wait_projs=(), now=None, *, charged_runs=False):
     """竞争态唯一判定（#797；真放行 Worker.is_contended、推演 forecast.simulate、FitHost.queue_block 与 admit 共用）：
     口径内存在 >= 2 个不同人员键（pol["own"]，未写归 None）在跑非占位 GPU 任务或排队要非占位 GPU 卡时返回 True；
     真正 1 人独用（含单人多项目或未配置 owner）时为 False。
     - runs：在跑非占位 GPU 任务列表，元素为 (proj, cards[, t0, end, ...])（cards > 0 生效；传入 now 时跳过 end <= now 的已结束同行）；
     - wait_projs：排队要非占位 GPU 卡的项目集合（经 wait_gpu_projs 或 share.wait 提取）。"""
     own = pol.get("own") or {}
-    if not own:
-        return False
-    projs = set()
+    people = {_P.fair_person(own, p) for p in wait_projs or () if p and _P.fair_chargeable(pol, p)}
     for row in runs or ():
         if isinstance(row, str):
-            if row:
-                projs.add(row)
+            if row and _P.fair_chargeable(pol, row):
+                people.add(_P.fair_person(own, row))
         elif isinstance(row, (list, tuple)) and len(row) >= 2 and row[0] and row[1] > 0:
             if now is not None and len(row) >= 4 and row[3] is not None and row[3] <= now:
                 continue
-            projs.add(row[0])
-    for p in wait_projs or ():
-        if p:
-            projs.add(p)
-    if len(projs) < 2:
-        return False
-    return len({own.get(p) for p in projs}) >= 2
+            if len(row) >= 11:
+                if row[8] is True and row[10] == pol.get("pool"):
+                    people.add(row[9] or _P.fair_person(own, row[0]))
+            elif charged_runs or _P.fair_chargeable(pol, row[0], legacy=True):
+                people.add(_P.fair_person(own, row[0]))
+    return len(people) >= 2
 
 
 def charge_hours(cards, dur_min):
@@ -85,11 +83,47 @@ def run_row(j, cards, end, now):
     u = j.get("use") or {}
     cs = u.get("c_spans", j.get("c_spans")) or []
     row = (j.get("project"), cards, j["t0"] if "gpu_s" in u else round(j["t0"]), end, cs)
-    return row + (_M.gpu_seconds(j, now, cards), now, u.get("c_gpu_s")) if "gpu_s" in u else row
+    if "gpu_s" in u or "fair_charge" in j:
+        row += (_M.gpu_seconds(j, now, cards), now, u.get("c_gpu_s"))
+    if "fair_charge" in j:
+        row += (j["fair_charge"], j.get("fair_owner"), j.get("pool"), j.get("fair_epoch"), j.get("attempt_id") or j.get("fair_id"))
+    return row
+
+
+def fair_run(row, pol):
+    """在积分入口完成旧行过滤与转让归属，物理快照保留原项目。"""
+    if len(row) >= 11:
+        if row[8] is not True:
+            return None
+        p = _P.fair_project(pol, row[0], row[9])
+        return row if p == row[0] else (p,) + tuple(row[1:])
+    return row if _P.fair_chargeable(pol, row[0], legacy=True) else None
+
+
+def run_contended(row, local):
+    """外池在跑行末尾附该源池的竞争态，本池使用调用方正在推演的状态。"""
+    if isinstance(local, dict):
+        return local.get(row[10] if len(row) >= 11 else None, False)
+    return row[13] if len(row) > 13 and local is not None else local
+
+
+def same_source(job, pol):
+    """迁池或同名重建后旧运行仍占资源，只能在原代次参与竞争。"""
+    return same_pool(job, pol.get("pool")) and job.get("fair_epoch") == pol.get("fair_epoch")
+
+
+def same_scope(sh, pol):
+    scope = pol.get("fair_scope") or {}
+    epoch = (scope.get("epochs") or {}).get(pol.get("pool"), pol.get("fair_epoch"))
+    return (same_pool(sh, pol.get("pool")) and (not scope or sh.get("pool") == pol.get("pool"))
+            and sh.get("fair_scope") == pol.get("fair_scope")
+            and sh.get("fair_epoch") == epoch)
 
 
 def run_parts(row):
     """新在跑行拆成已计量段与预计段，后者才按瞬时卡数预记。旧四、五元组保持原义。"""
+    if len(row) >= 9 and not row[8]:
+        return
     p, n, a, b = row[:4]
     if len(row) >= 7:
         seconds, end = row[5:7]
@@ -123,7 +157,7 @@ def usage(rows, t, hl, base=None, default_min=0.0):
     return out
 
 
-def usage_cuse(runs, t, hl, base=None, contended=False, default_min=0.0):
+def usage_cuse(runs, t, hl, base=None, contended: Optional[Union[bool, dict]] = False, default_min=0.0):
     """在跑任务的人层竞争期衰减 GPU 用量（卡·时，与 usage 共用唯一指数衰减公式，#797）：
     - runs 每条为 (项目, 卡数, 开始, 预计结束[, c_spans])：
       - 过去段（<= t）：带 c_spans 列表（新 worker，含 []）时逐段截断至 min(e, t) 积分；无 c_spans（旧 worker 4 元组）时兼容按 [a, min(t, b)] 自然衰减过渡；
@@ -131,7 +165,7 @@ def usage_cuse(runs, t, hl, base=None, contended=False, default_min=0.0):
     crows = []
     for row in runs:
         p, n, a, b = row[:4]
-        if not p:
+        if not p or (len(row) >= 9 and not row[8]):
             continue
         cs = row[4] if len(row) > 4 else None
         if isinstance(cs, list):
@@ -143,7 +177,7 @@ def usage_cuse(runs, t, hl, base=None, contended=False, default_min=0.0):
             e = t if b is None else min(b, t)
             if e > a:
                 crows.append((p, n, a, e))
-        if contended and n:
+        if run_contended(row, contended) and n:
             b_eff = t + default_min * 60.0 if b is None else b
             s_fut = max(a, t)
             if b_eff > s_fut:
@@ -1448,8 +1482,8 @@ PEER_SHARE_PLAN_STEP = 0.05  # 推演瞬时卡份额的独立死区，单位为�
 def peer_runs_plan_key(peer_runs, prev=()):
     """按项目、起跑时刻和同组顺序对齐正份额。沿用已发布份额作锚，零份额直接退出竞争。"""
     anchors = {}
-    for project, share, start in prev:
-        anchors.setdefault((project, start), []).append(share)
+    for project, share, start, *meta in prev:
+        anchors.setdefault((project, start, tuple(meta)), []).append(share)
     items = []
     for row in peer_runs or ():
         if not (isinstance(row, (list, tuple)) and len(row) >= 3):
@@ -1458,15 +1492,16 @@ def peer_runs_plan_key(peer_runs, prev=()):
         if not p or not isinstance(cards, (int, float)) or isinstance(cards, bool) or cards <= 0:
             continue
         start = round(float(t0)) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None
-        items.append((str(p), float(cards), start))
+        meta = tuple(str(v) for v in row[8:]) if len(row) >= 9 else ()
+        items.append((str(p), float(cards), start, meta))
     out = []
-    for p, cards, start in sorted(items, reverse=True):
-        group = anchors.get((p, start))
+    for p, cards, start, meta in sorted(items, reverse=True):
+        group = anchors.get((p, start, meta))
         if group:
             old = group.pop()
             if abs(cards - old) < PEER_SHARE_PLAN_STEP - 1e-9:
                 cards = old
-        out.append((p, cards, start))
+        out.append((p, cards, start) + meta)
     return tuple(sorted(out))
 
 
@@ -1576,9 +1611,10 @@ def ramp_wait(n, level, last, now):
     return max(0, last + _C.PAR_STEP_S - now)
 
 
-def apply_charge(x, use=None, cuse=None, *, S=None, cs=None, t=None, end=None, cards=None):
+def apply_charge(x, use=None, cuse=None, *, pol=None, S=None, cs=None, t=None, end=None, cards=None):
     """提交一次资源或份额记账。admit 在回调确认后才扣份额，推演按落机记资源。"""
-    if use is not None and x.get("project"):
+    charge = _P.fair_chargeable(pol or {}, x.get("project"), x)
+    if charge and use is not None and x.get("project"):
         p = x["project"]
         ch = x.get("charge") or 0.0
         if cards is not None:
@@ -1589,6 +1625,8 @@ def apply_charge(x, use=None, cuse=None, *, S=None, cs=None, t=None, end=None, c
     if S is None:
         return x
     job = acct_job(x, cs, t, end, S["cpu_cap"], snap_ngpus(S))
+    if not charge:
+        job["fair_charge"] = False
     if cards is not None:
         job["cards"] = cards
     if x.get("cap_new"):
@@ -1676,7 +1714,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
         if res is SKIP:
             continue
         if res is None or r.get("code") == "gang_hold":
-            apply_charge(r, use, cuse_map if charge_c else None)
+            apply_charge(r, use, cuse_map if charge_c else None, pol=pol)
             ranked = None
         if res is None:
             if repairs:  # 启动阶段失败也会返回 None，只有确认启动才会从 holds 取走预约
@@ -2995,7 +3033,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             j_util = _P.job_util(j)
             marks = {}
             jobs.append({"key": j["key"], "lane": _C.lane_key(j), "project": j.get("project"), "name": j["name"], "t0": j["t0"], "t1": self.run_end(j, now, marks=marks), **marks,
-                         **({"pool": j["pool"]} if "pool" in j else {}),
+                         **({"pool": j["pool"]} if "pool" in j else {}), **_P.fair_fields(j),
                          "gpus": j["gpus"], "vram": a["vram"], "ram": a["ram"], "cpu": a["cpu"], "excl": j.get("excl"), "tag": j.get("tag"),
                          "ram_src": (j.get("est") or {}).get("ram_src"), "ram_shrunk": a["ram_shrunk"],
                          **({"ram_no_shrink": True} if ram_job_oom_locked(j, m) else {}),
@@ -3323,7 +3361,7 @@ class SchedMixin(_C.WorkerHomeMixin):
         for k, v in pw_raw.items():
             if k and _num_ok(v) and 0 < v <= 1000:
                 fv = float(v)
-                if abs(fv - 1.0) >= 1e-9:
+                if abs(fv - 1.0) >= 1e-9 or (d.get("pool") and not st):
                     pw[str(k)] = fv
         def _opt_num(k, default=None):
             v = d.get(k)
@@ -3349,6 +3387,11 @@ class SchedMixin(_C.WorkerHomeMixin):
             if isinstance(ph, list):
                 out["pool_hosts"] = sorted({str(x) for x in ph if x} | {self.host})   # 列表：pol 要能进推演的 json 键
         self._sched_pool = out.get("pool")
+        if self._sched_pool and not st:
+            for key in ("fair_scope", "fair_ready", "fair_exempt_projects", "fair_legacy_projects", "fair_epoch"):
+                if key in d:
+                    out[key] = d[key]
+        self._fair_policy = out
         if self._sched_pool and not st and isinstance(d.get("joint"), list):
             out["joint"] = d["joint"]
         if isinstance(d.get("claim"), list):    # 从哪几个池的共享清单逐行认领（#671，看板 pool.claim_sources 写；逐条在 core.shared_sources 里核）
@@ -3441,16 +3484,44 @@ class SchedMixin(_C.WorkerHomeMixin):
         sc = pol.get("pool_hosts")
         members = set(sc) if sc is not None else None
         for h in hosts:
-            if members is not None and h not in members:
+            if h in getattr(self, "gone", ()) or (members is not None and h not in members):
                 continue
             sh = (self.peer_st.get(h) or {}).get("share") or {}
-            if same_pool(sh, pol.get("pool")):
+            if same_scope(sh, pol):
                 yield h
 
-    def peer_runs(self, pol):
-        if not self.peer_by and pol.get("pool_hosts") is None:
-            return self.peer
-        return [row for h in self.share_peers(self.peer_by, pol) for row in self.peer_by[h]]
+    def peer_runs(self, pol, local=False):
+        scope = pol.get("fair_scope")
+        if not scope:
+            rows = self.peer if not self.peer_by and pol.get("pool_hosts") is None else (
+                row for h in self.share_peers(self.peer_by, pol) for row in self.peer_by[h])
+            finished = getattr(self, "_fair_finished", ())
+            return [r for row in rows if (len(row) < 11 or row[10] == pol.get("pool"))
+                    and (len(row) < 12 or row[11] == pol.get("fair_epoch"))
+                    and (len(row) < 13 or row[12] not in finished) and (r := fair_run(row, pol)) is not None]
+        out = []
+        for pid, hosts in scope["hosts"].items():
+            if local and pid != pol["pool"]:
+                continue
+            for h in hosts:
+                st = self.peer_st.get(h) or {}
+                sh = st.get("share") or {}
+                if h in getattr(self, "gone", ()) or sh.get("pool") != pid or sh.get("fair_scope") != scope:
+                    continue
+                for row in self.peer_by.get(h, sh.get("run") or ()):
+                    epoch = (scope.get("epochs") or {}).get(pid)
+                    if len(row) < 11 or row[10] != pid or row[8] is not True or (row[11] if len(row) > 11 else None) != epoch:
+                        continue
+                    if len(row) > 12 and row[12] and row[12] in getattr(self, "_fair_finished", ()):
+                        continue
+                    charged = fair_run(row, pol)
+                    if charged is None:
+                        continue
+                    r = tuple(charged)
+                    if pid != pol["pool"]:
+                        r = (r + (None, None))[:13] + (bool(sh.get("contended")),)
+                    out.append(r)
+        return out
 
     def peer_wait_projs(self, pol):
         """份额考察范围内别的主机上正在排队要卡（非占位、未被临时指令或依赖挡住）的项目集合（#797）：
@@ -3475,10 +3546,10 @@ class SchedMixin(_C.WorkerHomeMixin):
     def competition(self, now, pol, reqs, finishing=()):
         """联合等待单独从盘上取，普通竞争保持旧口径。返回竞争态及仅靠联合等待触发的起点。"""
         shares = self.live_cards()
-        runs = [(j["project"], shares[id(j)]) for j in getattr(self, "running").values()
-                if j.get("project") and not _C.is_hold(j["name"]) and same_pool(j, pol.get("pool"))]
+        runs = [run_row(j, shares[id(j)], None, now) if "fair_charge" in j else (j["project"], shares[id(j)]) for j in getattr(self, "running").values()
+                if j.get("project") and not _C.is_hold(j["name"]) and same_source(j, pol)]
         runs.extend(finishing)
-        runs.extend(self.peer_runs(pol))
+        runs.extend(self.peer_runs(pol, local=True))
         waits = wait_gpu_projs(reqs) | self.peer_wait_projs(pol)
         if contended_from(pol, runs, waits):
             return True, None
@@ -3497,9 +3568,10 @@ class SchedMixin(_C.WorkerHomeMixin):
         """按本轮竞争态推进本机所有在跑非占位 GPU 任务的动态竞争切片 use["c_spans"]（#797）：
         连续竞争轮次经 pure.merge_spans 自动合并，非竞争轮次暂停追加；重启停机超过 STATUS_STALE_S 的空白期不补记。"""
         shares = getattr(self, "gpu_sample")(now)
+        policy = getattr(self, "_fair_policy", {"pool": getattr(self, "_sched_pool", None)})
         for j in getattr(self, "running", {}).values():
             u = j["use"]
-            active = contended and same_pool(j, getattr(self, "_sched_pool", None))
+            active = contended and j.get("fair_charge", True) and same_source(j, policy)
             since = getattr(self, "_joint_since", None) if active else None
             self.charge_competition(u, j["t0"], now, shares[id(j)], active, u["gpu_s"], since)
 
@@ -3527,9 +3599,16 @@ class SchedMixin(_C.WorkerHomeMixin):
         - cuse：人层仅按竞争期切片 c_spans 积分（兼容无 c_spans 的旧记录按 [t0, t1] 自然衰减过渡），且在跑未来段仅当 contended=True 时预记。"""
         self.peers(now, every=self.peer_every(pol))
         runs, h_use, h_cuse = self.share_parts(now, pol)
-        all_runs = runs + self.own_runs(now, pol)
+        all_runs = runs + [r for row in self.own_runs(now, pol) if (r := fair_run(row, pol)) is not None]
         use = usage(all_runs, now, pol["hl"], h_use, default_min=_C.DEFAULT_CHARGE_MIN)
         cuse = usage_cuse(all_runs, now, pol["hl"], h_cuse, contended=contended, default_min=_C.DEFAULT_CHARGE_MIN)
+        # 放行还会修改两份总量，发布时扣除外池分量即可保留本轮预记。
+        self._fair_external = ({}, {})
+        if pol.get("fair_scope"):
+            external = [r for r in runs if len(r) > 13]
+            base_u, base_c = self._fair_other
+            self._fair_external = (usage(external, now, pol["hl"], base_u, _C.DEFAULT_CHARGE_MIN),
+                                   usage_cuse(external, now, pol["hl"], base_c, default_min=_C.DEFAULT_CHARGE_MIN))
         return use, cuse
 
     def share(self, now, pol):
@@ -3540,7 +3619,7 @@ class SchedMixin(_C.WorkerHomeMixin):
         """份额里别的主机的那部分：(别的主机在跑的 [(项目, 卡数, 开始, 预计结束[, c_spans])], 跑完的全量用量 hist_use, 跑完的竞争期用量 hist_cuse)。
         放行与推演共用，历史按开跑池归属，同伴按当前成员与快照归属筛选。"""
         sc = pol.get("pool_hosts")
-        h_use, h_cuse = self.hist_share(now, pol["hl"], tuple(sc) if sc is not None else None, pol.get("pool"))
+        h_use, h_cuse = self.hist_share(now, pol["hl"], tuple(sc) if sc is not None else None, pol.get("pool"), pol)
         return self.peer_runs(pol), h_use, h_cuse
 
     def share_base(self, now, pol):
@@ -3548,28 +3627,47 @@ class SchedMixin(_C.WorkerHomeMixin):
         runs, h_use, _ = self.share_parts(now, pol)
         return runs, h_use
 
-    def hist_share(self, now, hl, hosts=None, pool=None):
+    def hist_share(self, now, hl, hosts=None, pool=None, pol=None):
         """各主机跑完的（usage.jsonl）两份衰减用量 (项目层全量 hist_use, 人层竞争期 hist_cuse)（卡·时，#612/#797）：
         同一次 hist_since 遍历同步增量维护 self.hacc（全量 [t0, t1]）与 self.hcacc（有 c_spans 列表的按各竞争段，无 c_spans 旧行兼容按 [t0, t1]）；
         历史整份重建过、半衰期、池、成员或历史对象换了才从头加。"""
+        pol = pol or {}
+        scope = pol.get("fair_scope") or {}
+        sources = scope.get("pools") or [pool]
+        epochs = scope.get("epochs") or {pool: pol.get("fair_epoch")}
+        legacy = pol.get("fair_legacy_projects")
+        identity = (pool, bool(pol), tuple(sources), tuple(epochs.items()), tuple(legacy or ()), legacy is None)
         acc = getattr(self, "hacc", None)
         cacc = getattr(self, "hcacc", None)
         same = (acc is not None and cacc is not None and acc.hl == hl
-                and self.hacc_hosts == hosts and self.hacc_pool == pool)
+                and self.hacc_hosts == hosts and self.hacc_pool == identity)
         new, self.hacc_at = self.hist_since(getattr(self, "hacc_at", None) if same else None)
         if new is None:
             acc = self.hacc = DecayAcc(hl, now, 30 * 86400)
             cacc = self.hcacc = DecayAcc(hl, now, 30 * 86400)
-            self.hacc_hosts, self.hacc_pool = hosts, pool
+            self.hacc_hosts, self.hacc_pool = hosts, identity
+            self._fair_finished = {}
             new = self.hist
+        assert acc is not None and cacc is not None
         hs = None if hosts is None else set(hosts)
+        source_ids = set(sources)
+        if legacy is not None:
+            pol = dict(pol, fair_legacy_projects=set(legacy))
         for x in new:
-            if x.get("shared_hist") or not same_pool(x, pool):
+            src = x.get("pool", pool) or None
+            if x.get("shared_hist") or src not in source_ids or x.get("fair_epoch") != epochs.get(src):
                 continue
             # 只认记了 project 的行（看板的项目 id）：没记的旧行按目录名猜出来的与项目 id 对不上，不计入份额
             p, start, end = x.get("project"), x.get("t0"), x.get("t1")
             if not p or start is None or not end:
                 continue
+            if not _P.fair_chargeable(pol, p, x, legacy=True):
+                continue
+            run_id = x.get("attempt_id") or x.get("fair_id")
+            if run_id and end + _C.STATUS_STALE_S > now:
+                self._fair_finished[run_id] = end
+            if pol and pool:
+                p = (src or "", p, x.get("fair_owner") or "")
             expires = None
             if "pool" not in x:
                 # 旧写端全部退出 7 天后可删池内按成员兼容，池外仍读原有历史。
@@ -3589,7 +3687,22 @@ class SchedMixin(_C.WorkerHomeMixin):
                         cacc.add(p, rate, a, b, now, expires)
                 else:
                     cacc.add(p, n, start, end, now, expires)
-        return acc.value(now), cacc.value(now)
+        if not pol or not pool:
+            return acc.value(now), cacc.value(now)
+        self._fair_finished = {a: t for a, t in self._fair_finished.items() if t + _C.STATUS_STALE_S > now}
+        self._fair_sources = {src: ({}, {}) for src in sources}
+        self._fair_other = ({}, {})
+        total = ({}, {})
+        for i, book in enumerate((acc, cacc)):
+            for (src, project, owner), value in book.value(now).items():
+                key = _P.fair_project(pol, project, owner)
+                local = self._fair_sources[src or None][i]
+                local[key] = local.get(key, 0.0) + value
+                total[i][key] = total[i].get(key, 0.0) + value
+                if src != (pool or ""):
+                    other = self._fair_other[i]
+                    other[key] = other.get(key, 0.0) + value
+        return total
 
     def hist_use(self, now, hl, hosts=None, pool=None):
         """各主机跑完的全量衰减用量（兼容既有调用方；委托 hist_share）。"""
@@ -3607,9 +3720,10 @@ class SchedMixin(_C.WorkerHomeMixin):
         """本机在跑的任务 [(项目, 瞬时卡数, 开始, 预计结束, c_spans[, gpu_s, 截止, c_gpu_s])]：算用量，也写进状态的 share.run 给别的主机（#797）。
         无估时且用卡（cards > 0）的在跑任务预计结束按 now + DEFAULT_CHARGE_MIN × 60 保守预记，不改 run_end() 的 None 契约。"""
         out, shares = [], self.live_cards()
-        pool = pol.get("pool") if pol is not None else getattr(self, "_sched_pool", None)
+        if pol is None:
+            pol = getattr(self, "_fair_policy", {"pool": getattr(self, "_sched_pool", None)})
         for j in self.running.values():
-            if _C.is_hold(j["name"]) or not same_pool(j, pool):
+            if _C.is_hold(j["name"]) or not same_source(j, pol):
                 continue
             cards = shares[id(j)]
             end = self.run_end(j, now, for_share=True)

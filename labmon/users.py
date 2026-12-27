@@ -49,7 +49,7 @@ from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hos
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import _rel_t1, is_abs_path, is_win_relative, norm_path
-from .worker.pure import CRASH_PREFIX, DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, target_pause_view, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import FAIR_FIELDS, CRASH_PREFIX, DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, target_pause_view, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import qslug  # noqa: F401 — 与 worker 共用队列 slug 唯一实现
 
 CLIENT_RECENT_S = 30 * 86400
@@ -3512,7 +3512,7 @@ def _clean_restricted_resources(nst: dict, st: dict, own_set: set, vis_pools) ->
         if isinstance(sh.get("wait"), list):
             nsh["wait"] = [p for p in sh["wait"] if p in own_set]
         if isinstance(sh.get("run"), list):
-            nsh["run"] = [r for r in sh["run"] if isinstance(r, (list, tuple)) and r and r[0] in own_set]
+            nsh["run"] = [r[:8] for r in sh["run"] if isinstance(r, (list, tuple)) and r and r[0] in own_set]
         elif isinstance(sh.get("run"), dict):
             nsh["run"] = {k: v for k, v in sh["run"].items() if k in own_set}
         nst["share"] = nsh
@@ -3570,10 +3570,10 @@ def _clean_admin_status(nst: dict, st: dict, own_set: set, raw_run: list, raw_ex
     if exclude_projs and isinstance(st.get("share"), dict):
         sh = st["share"]
         nsh = dict(sh)
-        for dk in ("weight", "use", "cuse", "owner"):
+        for dk in ("weight", "use", "cuse", "local_use", "local_cuse", "owner"):
             if isinstance(sh.get(dk), dict):
                 nsh[dk] = {k: v for k, v in sh[dk].items() if str(k) not in exclude_projs}
-        for key in ("wait", "owner_projects"):
+        for key in ("wait", "owner_projects", "fair_exempt_projects", "fair_legacy_projects"):
             if isinstance(sh.get(key), list):
                 nsh[key] = [p for p in sh[key] if str(p) not in exclude_projs]
         if isinstance(sh.get("run"), list):
@@ -3708,6 +3708,9 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     _clean_restricted_jobs(nst, st, own_set, own_run_names, own_all_names, raw_run, raw_ext, vis_hosts, vis_pools,
                            people_res, h.get("id"), times or _RunTimes(st))
     _clean_restricted_resources(nst, st, own_set, vis_pools)
+    for obj, key in ((nst, "running"), (nh, "done")):
+        if obj.get(key):
+            obj[key] = [{k: v for k, v in j.items() if k not in FAIR_FIELDS} for j in obj[key]]
     work = (st.get("storage") or {}).get("work")
     if (work or nh.get("work_disk")) and DK.local_by_person(h, work or {}):
         _hide_local_totals(nh, nst)
@@ -4378,7 +4381,7 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
             if pid in priv_waiting and isinstance(np.get("waiting"), int):
                 np["waiting"] = max(0, np["waiting"] - priv_waiting[pid])
             if "gpu_active" in np:
-                new_ga = pid in vis_gpu_active
+                new_ga = bool(np["gpu_active"]) and pid in vis_gpu_active
                 if bool(np["gpu_active"]) != new_ga:
                     gpu_active_changed = True
                 np["gpu_active"] = new_ga
@@ -5169,12 +5172,17 @@ def view_pool_series(
     return _attach_series_person_colors(snap, res)
 
 
-def _visible_pools(who: Ident) -> dict:
-    from . import pool as PO
+def _pool_configs() -> dict:
+    from . import config
     try:
-        return PO.user_pools(who)
+        return config.pools()
     except ConfigError:
         return {}
+
+
+def _visible_pools(who: Ident) -> dict:
+    from . import pool as PO
+    return PO.user_pools(who, _pool_configs())
 
 
 def _admin_pool_filter(who: Ident, pool_map: dict) -> dict | None:
@@ -5978,12 +5986,13 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
     assert acc is not None
     person, _ = person_of(who.name)
-    u_pools = _visible_pools(who)
+    pm = _pool_configs()
+    u_pools = PO.user_pools(who, pm)
     my_pool_ids = set(u_pools)
     joint_views = _joint_views(my_pool_ids, who.lang)
     my_pools = _pool_entries(u_pools)
     people = _ProjectPeople(snap, u_pools)
-    pool_view = PO.summary(snap.get("pool"), who, acc, pool_map=u_pools, people=people)
+    pool_view = PO.summary(snap.get("pool"), who, acc, pool_map=pm, people=people)
     shared_views = _member_boards(who, raw_hosts, acc.allowed, people)
     times = {h["id"]: _RunTimes(h.get("status") or {}) for h in snap.get("hosts") or [] if h.get("id") in vis_hosts}
     out = {k: snap[k] for k in VIEW_KEYS if k in snap}

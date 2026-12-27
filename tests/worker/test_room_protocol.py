@@ -28,6 +28,16 @@ class RoomProtocolTest(UnitBase, SmallTest):
         self.view = self.m.shared_room(self.snap, self.snap["jobs"], self.now, nrun=1)
         self.raw = self.view["jobs"][0]
 
+    def test_fair_metadata_keeps_fixed_room_columns(self):
+        job = self.snap["jobs"][0]
+        job.update(pool="a", fair_charge=False, fair_owner="x", fair_epoch="1")
+        view = self.m.shared_room(self.snap, [job], self.now, nrun=1)
+        self.assertEqual(view["jobs"][0], self.raw)
+        restored = self.m._RoomHost(view).own[0]
+        for k in ("pool", "fair_charge", "fair_owner", "fair_epoch"):
+            self.assertEqual(restored[k], job[k])
+        self.assertEqual(restored["gpus"], self.m._RoomHost(self.view).own[0]["gpus"])
+
     def test_old_reader_consumes_real_forecast(self):
         w = self.peer
         (self.d / "demo.txt").write_text("next|true # vram=10 est_min=2\n", encoding="utf-8")

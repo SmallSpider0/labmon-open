@@ -398,6 +398,25 @@ class PoolLedger(UnitBase, SmallTest):
             self.assertEqual(self.w.share_pair(now, pol, True), ({}, {}))
             self.assertEqual(self.w.peer_wait_projs(pol), set())
 
+    def test_adopt_before_first_status_uses_current(self):
+        from labmon.worker import pure
+        q, = self.hosts.queues({"q": ["job|true"]}, project="p")
+        now = self.hosts.now()
+        state = Path(q["state"])
+        state.mkdir(parents=True, exist_ok=True)
+        old = dict(pool="A", fair_epoch="1", fair_owner="x", fair_charge=False, fair_id="r")
+        line = self.m.cur_line("job", 1, now - 10, self.w.host) + pure.fair_token(old)
+        (state / "current").write_text(line + "\n")
+        (state / "job.rc").write_text("0")
+        self.hosts.sched(self.w.host, dict(pool="B", owner={"p": "y"}, fair_exempt_projects=[]))
+        self.w.policy()
+        cur, = self.m.read_current(q["state"])
+        with patch.object(self.m, "alive", return_value=False), patch.object(self.m.measure, "gpu_table", return_value=[]):
+            self.w.adopt(q, cur)
+        self.w.reload_hist()
+        self.assertEqual({k: self.w.hist[0][k] for k in old}, old)
+        self.assertEqual(self.w.hist[0]["c_spans"], [])
+
     def test_queue_completion_on_adopt(self):
         pol = self.policy(self.w, "A")
         q, = self.hosts.queues({"q": ["job|true"]}, project="p")

@@ -83,7 +83,7 @@ from .state import append_row, load_json, load_json_strict, save_json, snapshot,
 from .worker.amd import has_rocm
 from .worker.measure import UNACCT_FIELDS, unacct_vram
 from .worker.plan_view import row_key
-from .worker.pure import UNSPLIT_VRAM, _fin, admission_info, fair_ranks, is_hold, mem_unevictable, person_use, proc_tree, script_arg, wait_state, waiting_gpu_n
+from .worker.pure import UNSPLIT_VRAM, _fin, admission_info, fair_person, fair_ranks, is_hold, mem_unevictable, person_use, proc_tree, script_arg, wait_state, waiting_gpu_n
 from .worker.sched import contended_from
 
 if TYPE_CHECKING:
@@ -323,7 +323,7 @@ def pool_person_weights(member_weights: dict | None, cfg: dict | None = None, *,
                         members: list[str] | dict | None = None) -> dict[str, int | float]:
     """算力池 member_weights（{账号名: 权重}）→ sched.json/fair_key 的 person_weight（{share_key: 权重}）唯一实现（#455）：
     - 复用 account_person + share_key，确保键与 sched.json 的 owner 100% 一致；
-    - 忽略无效或等于 1 的默认项；
+    - 忽略无效项，仅管理员保留显式 1；
     - 单管理员账号未绑定 fleet_person 且显式配置了权重时，若无其他账号占用管理员默认归属（legacy_person / ADMIN_PERSON），
       一并映射该默认归属的 share_key，使无 meta.owner 的历史管理员项目同样生效。"""
     if not isinstance(member_weights, dict) or not member_weights:
@@ -342,7 +342,7 @@ def pool_person_weights(member_weights: dict | None, cfg: dict | None = None, *,
         if not isinstance(w, (int, float)) or isinstance(w, bool) or not math.isfinite(w) or w <= 0 or w > 1000:
             continue
         fw = float(w)
-        if abs(fw - 1.0) < 1e-9:
+        if abs(fw - 1.0) < 1e-9 and _key(um, str(acct)) not in admins:
             continue
         nv = int(round(fw)) if abs(fw - round(fw)) < 1e-9 else round(fw, 3)
         k = _key(um, str(acct))
@@ -391,10 +391,12 @@ def scope_gpu_active_projects(
         gs = [g for g in (info.get("gpus") or ()) if isinstance(g, dict)] if isinstance(info, dict) else []
         all_uuids = [str(g["uuid"]) for g in gs if g.get("uuid") is not None]
         valid_uuids = set(all_uuids)
+        sh = st.get("share")
+        exempt = set(sh.get("fair_exempt_projects") or ()) if isinstance(sh, dict) else set()
         for j in st.get("running") or ():
             if not isinstance(j, dict) or not j.get("project") or j.get("hold") or (j.get("name") and is_hold(str(j["name"]))):
                 continue
-            if pool_id and j.get("joint") and j.get("pool") != pool_id:
+            if j.get("fair_charge") is False or (pool_id and (j.get("joint") or "pool" in j) and j.get("pool") != pool_id):
                 continue
             if j.get("excl") == "host" and (all_uuids or not gs):
                 gpu_run.add(str(j["project"]))
@@ -402,11 +404,11 @@ def scope_gpu_active_projects(
             jg = j.get("gpus")
             if isinstance(jg, list) and any(u is not None and (not valid_uuids or str(u) in valid_uuids) for u in jg):
                 gpu_run.add(str(j["project"]))
-        sh = st.get("share")
         if isinstance(sh, dict) and (pool_id is None or sh.get("pool") == pool_id):
             for r_item in sh.get("run") or ():
                 if isinstance(r_item, (list, tuple)) and len(r_item) >= 2 and r_item[0] and _fin(r_item[1]) and float(r_item[1]) > 0:
-                    gpu_run.add(str(r_item[0]))
+                    if len(r_item) < 9 or r_item[8]:
+                        gpu_run.add(str(r_item[0]))
         seen_wait: set[tuple[Any, str, Any]] = set()
         for w in st.get("waiting") or ():
             if not isinstance(w, dict) or not w.get("project"):
@@ -419,7 +421,7 @@ def scope_gpu_active_projects(
             wp = str(w["project"])
             if w.get("name"):
                 seen_wait.add(row_key(w, w))
-            if is_gpu_wait_item(w):
+            if wp not in exempt and is_gpu_wait_item(w):
                 gpu_wait.add(wp)
         plan = st.get("plan")
         lanes = plan.get("lanes") if isinstance(plan, dict) else None
@@ -436,7 +438,7 @@ def scope_gpu_active_projects(
                     continue
                 if j.get("name") and row_key(ln, j) in seen_wait:
                     continue
-                if is_gpu_wait_item(j):
+                if lp not in exempt and is_gpu_wait_item(j):
                     gpu_wait.add(lp)
     return gpu_run, gpu_wait
 
@@ -451,15 +453,20 @@ def fair_rank_state(
     gpu_run: Iterable[str] | None = None,
     gpu_wait: Iterable[str] | None = None,
     priority_pks: Iterable[str] = (),
+    eligible_pks: set | None = None,
 ) -> dict[str, Any]:
     """基于 worker 公平份额 share 计算竞争期用量 puse、有效总账面 cuse_sum、竞争人数/总权重 cpeople_n/cpeople_w、顺位 ranks 与半衰期 hl_h（pool.tick 与 overview.sched_view 共用唯一实现，#1151）。
     - 当 sh 为空（本作用域尚无有效 share）时明确返回 has_share=False（不伪造 0 用量与虚假并列 #1），同时仍按实时 gpu_run/gpu_wait 返回 contended；
     - 对 cuse/use 中非有限或负数值严格清洗，并将受污染人员标记至 corrupt_pks（禁止其以默认 0 用量获得虚假第 1 名），同时保证 cuse_sum 恒为合法有限值；
     - 参与者集合 = 全部有效竞争期用量 puse > 0.005 的人员（含仅剩已归档项目历史账面的成员）∪（竞争态下此刻有 GPU 活跃且账面未损坏的人员）；
     - 权重优先取 eff_pw（来自 pool_person_weights 显式配置），缺失时回退 share.person_weight，再回退 1.0。"""
+    excluded = set(priority_pks)
+    def eligible(pk):
+        return pk not in excluded and (eligible_pks is None or pk in eligible_pks)
+
     live_contended = bool(contended)
     if gpu_run is not None or gpu_wait is not None:
-        live_contended = live_contended or bool(contended_from({"own": dict(own_map)}, runs=set(gpu_run or ()), wait_projs=set(gpu_wait or ())))
+        live_contended = live_contended or bool(contended_from({"own": dict(own_map)}, runs={p for p in set(gpu_run or ()) | set(gpu_wait or ()) if eligible(own_map.get(p))}))
     if not isinstance(sh, dict) or not sh:
         return {
             "has_share": False, "puse": {}, "ranks": {}, "crank_n": 0,
@@ -477,7 +484,7 @@ def fair_rank_state(
             if _fin(v) and float(cast(float, v)) >= 0:
                 cuse_valid[ks] = float(cast(float, v))
             else:
-                corrupt_pks.add(own_map.get(ks))
+                corrupt_pks.add(fair_person(own_map, ks))
     puse_raw = person_use({"own": dict(own_map)}, cuse_valid) if cuse_valid else {}
     puse: dict[Any, float] = {k: (round(max(0.0, float(v)), 3) if _fin(v) else 0.0) for k, v in puse_raw.items()}
     for k, v in puse_raw.items():
@@ -512,12 +519,11 @@ def fair_rank_state(
             if pk in corrupt_pks or pk in comp_entries:
                 continue
             comp_entries[pk] = (puse.get(pk, 0.0), _w_of(pk))
-    # 非抢占优先者保留真实用量，不参与公平顺位与应得比例。
-    for pk in priority_pks:
-        comp_entries.pop(pk, None)
+    comp_entries = {pk: pair for pk, pair in comp_entries.items() if eligible(pk)}
+    puse = {pk: pair[0] for pk, pair in comp_entries.items()}
     ranks = fair_ranks(comp_entries)
     crank_n = len(comp_entries) if len(comp_entries) >= 2 else 0
-    raw_cuse_sum = sum(cuse_valid.values())
+    raw_cuse_sum = sum(puse.values())
     cuse_sum = round(raw_cuse_sum, 3) if math.isfinite(raw_cuse_sum) else 0.0
     raw_cw = sum(w for _, w in comp_entries.values())
     cpeople_w = round(raw_cw, 3) if math.isfinite(raw_cw) else 0.0

@@ -150,6 +150,22 @@ class JointForecastTest(SmallTest):
         b = b or ledger(policy("B"))
         return worker.backlog_sched(T, lanes, views, host_pool={"a": "A", "b": "B"}, pools={"B": b}, **a, **kw)
 
+    def test_group_weights_and_single_charge(self):
+        scope = dict(pools=["A", "B"], hosts={"A": ["a"], "B": ["b"]}, revision="v1")
+        a = ledger(policy("A", pw={"u": 2}, fair_scope=scope), {"p": 5, "q": 1})
+        b = ledger(policy("B", fair_scope=scope), {"p": 1, "q": 3})
+        jobs = [lane(p, p, [task(p + str(i)) for i in range(3)], par=2) for p in ("p", "q")]
+        out, stuck = self.solve(jobs, a=a, b=b)
+        self.assertFalse(stuck)
+        self.assertEqual([(j["host"], j["project"]) for j in out[:2]], [("a", "p"), ("b", "q")])
+        runner = forecast_pool._BacklogRunner(T, jobs, {h: view((0, 40)) for h in "ab"},
+                                              host_pool={"a": "A", "b": "B"}, pools={"B": b}, **a)
+        runner._tick(T, [].append)
+        shares = runner._shares(T, runner._partition([]))
+        self.assertIs(shares[runner.local][0], shares[runner.books["B"]][0])
+        self.assertEqual(sum(len(book.active_sim) for book in runner.books.values()), 2)
+        self.assertAlmostEqual(sum(shares[runner.local][0].values()), 10 + 2 / 6)
+
     def test_window_and_external_claim(self):
         jobs = [task(str(i)) for i in range(10)]
         for par, periods in ((1, 10), (2, 5)):

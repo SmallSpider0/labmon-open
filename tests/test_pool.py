@@ -1914,6 +1914,42 @@ member_weights = { testmember = 4 }
     def _priority_config(self, **kwargs):
         return CF.save_pool("pa", hosts=["h1", "h2"], members=["testmember", "testpeer"], **kwargs)["pool"]
 
+    def test_share_group_config_and_domain(self):
+        self.assertEqual(self._priority_config(share_group=" Group-1 ")["share_group"], "group-1")
+        self.assertEqual(self._priority_config()["share_group"], "group-1")
+        for invalid in (True, 2, ["a"], "a b", "a" * 33):
+            with self.assertRaises(CF.ConfigError):
+                self._priority_config(share_group=invalid)
+        CF.save_pool("pb", hosts=["h3"], members=["testmember"], share_group="GROUP-1")
+        self.assertEqual(CF.pool_share_scope("pa", CF.pools()), ["pa", "pb"])
+        path = CF.hosts_file()
+        before = path.read_bytes()
+        with self.assertRaisesRegex(CF.ConfigError, "同一共享盘"):
+            CF.edit_host("h3", {"worker_home": "/other"}, "改盘")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertIsNone(self._priority_config(share_group=None)["share_group"])
+        self.assertEqual(CF.pool_share_scope("pa", CF.pools()), ["pa"])
+        path.write_text(path.read_text().replace("[pools.pa]", '[pools.pa]\nowner = "testmember"'))
+        with self.assertRaisesRegex(CF.ConfigError, "个人池"):
+            self._priority_config(share_group="g")
+
+    def test_group_save_and_explicit_one(self):
+        body = dict(id="pa", hosts=["h1", "h2"], members=["testmember"], share_group="G",
+                    member_weights={"TESTADMIN": 1, "testmember": 1})
+        code, _, raw = memory_request("/api/pools/save", self.admin, body=body)
+        self.assertEqual(code, 200, raw)
+        reply = json.loads(raw)
+        self.assertEqual(reply["share_state"], "pending")
+        self.assertEqual(reply["pool"]["share_group"], "g")
+        self.assertEqual(reply["pool"]["member_weights"], {"testadmin": 1})
+        self.assertEqual(self._priority_config(member_weights={})["member_weights"], {"testadmin": 1})
+        self.assertFalse(CF.set_pool_member_weight("pa", "testadmin", None)["member_weights"])
+        self.assertEqual(CF.set_pool_member_weight("pa", "testadmin", 1)["member_weights"], {"testadmin": 1})
+        self.assertFalse(self._priority_config(admin_priority=True)["member_weights"])
+        self.assertFalse(self._priority_config(share_group="  ")["share_group"])
+        self.assertEqual(memory_request("/api/pools/save", self.member, body=body)[0], 403)
+        self.send.assert_not_called()
+
     def test_priority_toggle_and_private_pool(self):
         self.assertIs(CF.pools()["pa"]["admin_priority"], False)
         CF.set_pool_member_weight("pa", "testadmin", 9)
@@ -2047,8 +2083,10 @@ member_weights = { testmember = 4 }
         self.assertEqual((first["weight"], first["deserved"], first["deserved_pct"], first["crank"]), (0, 0, 0, None))
         self.assertEqual((first["running"], first["queued"], first["gpus"], first["gpu_h"], first["cpu_h"]), (1, 1, 1, 5, 7))
         self.assertEqual(first["projects"], {"high": {"running": 1, "queued": 1}})
-        self.assertEqual(first["puse"], 98)
-        self.assertAlmostEqual(first["used_pct"], 9800 / 101)
+        self.assertIsNone(first["puse"])
+        self.assertIsNone(first.get("used_pct"))
+        self.assertEqual([r["cuse_sum"] for r in others], [3, 3])
+        self.assertAlmostEqual(sum(r["used_pct"] for r in others), 100)
         self.assertEqual([(r["deserved"], r["deserved_pct"]) for r in others], [(2, 50), (2, 50)])
         acc = U.Access({"low"}, {"h1"}, {"h1"})
         with mock.patch.object(U, "people_of", return_value={"testadmin": ("示例甲", None)}):
@@ -2061,8 +2099,8 @@ member_weights = { testmember = 4 }
         self._priority_config(admin_priority=False)
         off = P.summary(P.tick([host], [], 1700000000), admin)["pools"][0]
         self.assertFalse(off["admin_priority"])
-        self.assertEqual((off["total_w"], off["active_w"]), (3, 3))
-        self.assertEqual([r["deserved"] for r in off["user_stats"]], [1.7] * 3)
+        self.assertEqual((off["total_w"], off["active_w"]), (2, 2))
+        self.assertEqual(sorted(r["deserved"] for r in off["user_stats"]), [0, 2, 2])
         self.assertFalse(any(r.get("admin_priority") for r in off["user_stats"]))
 
     def test_only_target_pool_sync_and_reset(self):

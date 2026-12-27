@@ -244,6 +244,8 @@ users = ["*", "alice"]
         self.assertEqual(kept["member_weights"], {"alice": 2, "unknown": 7, "boss": 2})
         cfg = C.save_pool("p1", hosts=["srv-pool"], members=["BOSS", "alice"], member_weights={})["pool"]
         self.assertEqual(cfg["members"], ["boss", "alice"])
+        self.assertEqual({s["user"] for s in pool.pool_shares(cfg)}, {"alice"})
+        cfg = C.save_pool("p1", hosts=["srv-pool"], members=["BOSS", "alice"], member_weights={"boss": 1})["pool"]
         self.assertEqual({s["user"] for s in pool.pool_shares(cfg)}, {"boss", "alice"})
 
     def test_revoked_running_job_counts_usage_without_share(self):

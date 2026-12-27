@@ -293,6 +293,21 @@ class PublicStandaloneWeightsIntegrationTest(MediumTest):
         self.assertEqual(pol["pw"][pol["own"]["p-alice"]], 2.0)
         self.assertEqual(pol["pw"][pol["own"]["p-bob"]], 0.5)
 
+    def test_anchor_preserves_explicit_admin_one_without_group(self):
+        admin, member, _ = _seed_env(self.root, pub_extra='users = ["*"]\n')
+        pid, = CF.pools()
+        cfg = CF.pools()[pid]
+        CF.save_pool(pid, hosts=cfg["hosts"], members=["*"], member_weights={admin.name: 1}, share_group="g")
+        host = next(h for h in CF.all_hosts() if h.get("standalone"))
+        with mock.patch.object(OV, "sync_sched_now"):
+            EH.edit_external(host["id"], dict(weight_pool=pid, member_weights={member.name: 3}), admin, entry_kind="lan")
+        self.assertEqual(CF.pools()[pid]["member_weights"], {admin.name: 1, member.name: 3})
+        sw, pm, fcfg, _ = OV._build_sched_ctx([], 1700000000.0)
+        _, put = OV._to_worker([], 1700000000.0, sw, {}, pool_map=pm, fcfg=fcfg)
+        policy = put(next(h for h in CF.all_hosts() if h["id"] == host["id"]))["sched.json"]
+        self.assertEqual(list(policy["person_weight"].values()), [3])
+        self.assertFalse({"pool", "fair_scope", "fair_exempt_projects"}.intersection(policy))
+
     def test_weight_pool_anchor_bidirectional_sync_and_safe_remove_pool(self):
         boss, _, _ = _seed_env(self.root, with_pool=True, pub_extra='users = ["*"]\nweight_pool = "p1"\n')
         pushed: list[tuple[str, dict]] = []

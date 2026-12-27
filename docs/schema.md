@@ -203,7 +203,8 @@
   - `wake`：给 `labmon wait` 的全局唤醒事件 `[{key, msg, projects, host, job?}]`。
   - `sched`：调度卡汇总（`use_sum`、`cuse_sum`、`contended`、`pool_only`、`projects[]` 含 `person`/`pk`/`puse`/`pw`/`focus`/`paused`；普通用户仅保留本人项目及匿名活跃人数/总权重）。
   - `occ`：各卡与非占位纯 CPU 任务占用表。
-  - `pool`：算力池汇总（`pools[]` 含 `id`/`host_id`/`label`/`exclusive`/`member_weights`/`shares`/`hosts`/`max_free_gpus`/`gpu_specs`/`queue`，`queue.items[]` 排不上时带 `nofit_reason`）；运行时失联状态存在 `overview/pool.json`。
+  - 共有池的 `sched.json` 下发 `fair_exempt_projects`、可认旧账的 `fair_legacy_projects` 和代次 `fair_epoch`。先回显 `fair_ready`，再启用 `fair_scope = {pools, hosts, epochs, revision}`。`status.share` 回报生效范围与 `local_use`、`local_cuse`。运行和结束行带 `pool`、`fair_charge`、`fair_owner`、`fair_epoch` 和运行标识。沿用原 `usage.jsonl`。
+  - `pool`：算力池汇总（`pools[]` 含 `share_group`/`share_pools`/`share_pool_count`/`share_state`/`id`/`host_id`/`label`/`exclusive`/`member_weights`/`shares`/`hosts`/`max_free_gpus`/`gpu_specs`/`queue`，`queue.items[]` 排不上时带 `nofit_reason`）；运行时失联状态存在 `overview/pool.json`。
   - `fleet`：组内服务器与按人 30 天统计（`holders[]`、`mine[]`、`servers[]`、`quota`、`ops`）。
   - `disk`：共享盘扫描汇总（`public_dirs`、`ours` 等，项目快照 `storage` 由此派生）。
   - `regs`：各主机登记清单全局视图（按在用、算力池、已归还、未列顺序排列）。

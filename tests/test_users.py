@@ -1054,6 +1054,32 @@ class ViewTest(UsersBase, SmallTest):
             },
         }
 
+    def test_share_group_views_in_both_orders(self):
+        from labmon import config as CF
+        member = U.Ident("member", "user", frozenset({"read"}), "session", "k")
+        admin = U.Ident("manager", "admin", U.ROLE_SCOPES["admin"], "session", "k")
+        pm = {p: dict(id=p, host_id="pool:" + p, hosts=[h], active_hosts=[h], members=members, share_group="group_private")
+              for p, h, members in (("pa", "h1", ["member"]), ("pb", "h2", ["another"]))}
+        share = dict(pool="pa", fair_scope=dict(pools=list(pm), hosts={"pb": ["h2"]}), local_use={"q": 2},
+                     run=[["p", 1, 1, 2, [], 0, 1, 0, True, "private_key", "pa"]])
+        snap = dict(generated=T0, hosts=[dict(id="h1", status=dict(share=share, running=[]))],
+                    pool=dict(pools=[dict(pm["pa"], share_pools=list(pm), share_pool_count=2,
+                                         share_state="active", hosts=[dict(id="h1")])]))
+        original = copy.deepcopy(snap)
+        with mock.patch.object(CF, "pools", return_value=pm):
+            for order in ((admin, member), (member, admin)):
+                for who in order:
+                    view = U.view(who, snap, U.Access({"p"}, {"h1"}, {"h1"}))
+                    row = view["pool"]["pools"][0]
+                    if who is admin:
+                        self.assertEqual(row["share_pools"], ["pa", "pb"])
+                    else:
+                        self.assertEqual(row["share_pools"], ["pa"])
+                        self.assertEqual(row["share_pool_count"], 2)
+                        for key in ("group_private", "private_key", "fair_scope", "local_use", '"pb"', '"h2"'):
+                            self.assertNotIn(key, json.dumps(view))
+                    self.assertEqual(snap, original)
+
     def test_user_view_weighted_sched_and_pool_shares_readonly(self):
         """#455：普通用户调度卡带匿名总权重分母 people_w 且不泄露他人；本池成员只读可见本池权重分布 shares/member_weights，非成员不可见。"""
         from labmon import config as CF

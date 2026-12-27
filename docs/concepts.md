@@ -116,7 +116,7 @@
 | 104 | 等待任务排位与解释 | worker `admit`、`forecast`、`cli.format_status` | [→](concepts/worker.md#c104) |
 | 105 | 任务放行前等待时长 | worker `tick`、`launch` | [→](concepts/worker.md#c105) |
 | 106 | 调度卡、权重调节与竞争期配额条 | `overview.sched_view`、`users._clean_sched` | [→](concepts/pool.md#c106) |
-| 107 | 公平份额 | `worker.sched.same_pool` / `Worker.hist_share`、`worker.pure.merge_spans` / `host_cards` / `card_share` / `allocated_cards` / `solo_gpu` / `job_util` / `gpu_shares` / `pick_share(strict_scope)` / `merge_pool_shares` / `person_use` / `fair_ranks` / `pool._fair_capacity` | [→](concepts/pool.md#c107) |
+| 107 | 公平份额 | `config.pool_share_scope` / `pool.fair_policies` / `worker.pure.fair_chargeable` / `worker.sched.same_pool` / `Worker.hist_share`、`worker.pure.merge_spans` / `host_cards` / `card_share` / `allocated_cards` / `solo_gpu` / `job_util` / `gpu_shares` / `pick_share(strict_scope)` / `merge_pool_shares` / `person_use` / `fair_ranks` / `pool._fair_capacity` | [→](concepts/pool.md#c107) |
 | 108 | 调度设置下发与权重写回 | `config.priority_admins` / `config.sched` / `set_pool_member_weight` | [→](concepts/pool.md#c108) |
 | 109 | 目标暂停、项目级暂停/优先 | `config.set_target_pause` / `worker.pure.target_pause_hit` | [→](concepts/worker.md#c109) |
 | 110 | 看板写给 worker 的文件下发通道 | `worker.queue.joint_update` / `joint_queues`、`worker.pure.joint_authorized`、`overview._to_worker`，经 `overview.fetch`或 `link.link_for(h).put`下发 | [→](concepts/worker.md#c110) |
@@ -265,6 +265,8 @@
 ## 现有的兼容代码
 
 - 联合清单的旧消费者缺 `hpref1` 或 `share.admin_prio` 时，`worker.pure.host_pref_ready` 让该登记退回卡数排序。`joint_capable` 仍只核联合协议。主备看板与全部 worker 升级、调度文件和旧快照刷新后可删混跑判断。
+- 旧 worker 无 `fair_scope1` 时不启用互通。旧 `current`、单元回执和四、五、八项 `share.run` 缺资格时，只认能确认的普通项目。旧池未写代次只匹配无代次历史。全部写端升级、旧任务结束且历史退出 30 天窗口后可删资格回退。存量池补齐代次并度过历史窗口后可删无代次匹配。
+- 旧池编辑器和锚定主机省略默认权重，写回保留管理员已设的 1。两处编辑器均能显式区分 1 和移除后可删 `preserve_ones`。
 
 - 旧 `usage.jsonl` 缺 `pool`，无法还原开跑时归属。`Worker.hist_share` 在池内仅接纳当前成员主机近 7 天的缺键行，按任务结束时刻到期。最后一个旧写端退出满 7 天后可删池内缺键回退。池外继续接纳缺键和空值。旧同伴快照缺 `share.pool` 时按主机范围判定，全部升级且旧快照过期后可删该回退。
 

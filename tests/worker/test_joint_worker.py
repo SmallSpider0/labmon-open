@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from labmon import config, joint, lease, overview, projects, state, store
-from tests.fixtures import Hosts, usage_row
+from tests.fixtures import Hosts, add_account, usage_row
 from tests.sizes import LargeTest
 from tests.test_joint import JointBase
 from tests.worker.helpers import gpu_info, running_entry, wait_job_done
@@ -70,6 +70,19 @@ class JointWorkers(JointBase):
 
 
 class JointWorkerTest(JointWorkers, LargeTest):
+    def test_joint_recovery_preserves_parallel_fair_fields(self):
+        self.register("one|true", "two|true", par=2)
+        for i, name in enumerate(("one", "two")):
+            fair = dict(pool="A", fair_owner="x", fair_charge=bool(i), fair_epoch="1")
+            result = self.m.claim_try(self.q, name, self.a.host, self.now, fair=fair)
+            self.assertEqual(result[0], 1)
+        self.assertTrue(all(len(line.split()) == 9 for line in (self.st / "current").read_text().splitlines()))
+        for cur in self.m.read_current(self.q["state"]):
+            meta = self.m.queue.recover_fair(self.q, cur)
+            self.assertEqual(meta["fair_charge"], cur[0] == "two")
+            self.assertEqual(meta["fair_owner"], "x")
+            self.assertFalse(self.m.queue.recover_fair(self.q, (*cur[:4], 2)))
+
     def test_single_attempt(self):
         self.register("one|true # gpus=0", pools=["A", "B"])
         self.assertFalse(self.c.registry())
@@ -457,6 +470,8 @@ class JointWorkerTest(JointWorkers, LargeTest):
         self.assertFalse(healthy.get("no_hold"))
 
     def test_unique_wait_and_non_owner_launch(self):
+        add_account("u2", "user")
+        projects.put_config("other", 'id = "other"\n', owner="u2")
         self.register("one|true # vram=6 exclusive=gpu")
         rows = []
         for w in (self.a, self.b):
@@ -483,6 +498,8 @@ class JointWorkerTest(JointWorkers, LargeTest):
         self.assertEqual(json.loads(Path(self.b.p.usage).read_text())["pool"], "B")
 
     def test_joint_wait_short_job_finishes_before_next_tick(self):
+        add_account("u2", "user")
+        projects.put_config("other", 'id = "other"\n', owner="u2")
         self.register("one|true # vram=6 exclusive=gpu")
         w = self.a
         r = self.prep(w)
