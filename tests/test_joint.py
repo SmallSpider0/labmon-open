@@ -147,8 +147,8 @@ class JointCommitTest(JointBase, LargeTest):
                 CF.save_pool("B", hosts=["nodeB"], members=[])
             before = JT.index_file().read_bytes(), self.auth()
             item = JT._index()[str(self.home)]["lists"][rid]
-            self.assertEqual(len(item["fences"]), len(expected))
-            self.assertTrue(all("u1" in f and "u0" not in f for f in item["fences"]))
+            fences = [Path(f).relative_to(self.tmp) for f in item["fences"]]
+            self.assertCountEqual(fences, [Path("u1"), Path("u1/projects")] if n == 0 else [Path("u1")])
             preview = self.request("maintenance/preview", self.target)
             self.assertEqual(preview["joint_state"], "reduced" if n else "active")
             self.assertEqual(preview["active_pools"], expected)
