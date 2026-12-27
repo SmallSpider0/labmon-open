@@ -2304,7 +2304,7 @@ def _guest_tpl(hosts: list[dict]) -> dict:
     return next((h for h in cand if not h.get("returned") and not h.get("borrow")), cand[0] if cand else {})
 
 
-POOL_KEYS = ("share_group", "fair_epoch", "owner", "label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "auto_renew", "admin_priority")
+POOL_KEYS = ("share_group", "fair_epoch", "owner", "label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "auto_renew", "admin_priority", "max_job_min")
 POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove", DOMAIN})   # DOMAIN：域的认领来源 id 与池 id 同一个命名空间（#671 B4）
 
 
@@ -2357,6 +2357,16 @@ def weight_users(members: list[str] | dict, *, users_map: dict | None = None) ->
     return set(effective_members(members, accounts)) | {k.lower() for k, u in accounts.items() if u.get("role") == "admin"}
 
 
+def normalize_max_job_min(value: object, owner: object = None) -> int | None:
+    if value is None:
+        return None
+    if owner:
+        raise ConfigError("个人池不支持单格任务时长上限")
+    if type(value) is not int or not 0 < value < 2**53:
+        raise ConfigError("max_job_min 要填安全范围内的正整数分钟")
+    return value
+
+
 def priority_admins(cfg: dict, accounts: dict) -> set[str]:
     """共有池中享有非抢占优先的账号，沿用账号库原名。"""
     from .users import _admins
@@ -2379,7 +2389,7 @@ def effective_weights(members: list[str] | dict, weights: dict, *, users_map: di
 @_hosts_edit
 def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: list[str] | None = None,
               exclusive: bool = True, user_root_prefix: object = _UNSET, member_weights: object = _UNSET, auto_renew: object = _UNSET,
-              admin_priority: object = _UNSET, share_group: object = _UNSET, create: bool = False, by: str = "看板", snap: dict | None = None) -> dict:
+              admin_priority: object = _UNSET, share_group: object = _UNSET, max_job_min: object = _UNSET, create: bool = False, by: str = "看板", snap: dict | None = None) -> dict:
     """管理员新建或编辑共有型算力池 [pools.<id>]（#240/#330/#455，唯一落盘入口）：
     走 HOSTS_LOCK 原子改写 hosts.toml，复用 pools() 同套强校验（合法 id、非保留名、同 worker_home、
     单机单池互斥、禁独立机/借用机/本机入池、可选 user_root_prefix 路径校验、可选 member_weights 校验与归一化）并校验显式成员账号存在；
@@ -2465,6 +2475,8 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
         kv["fair_epoch"] = str(time.time_ns())
     if share_group is not _UNSET:
         kv["share_group"] = normalize_share_group(share_group)
+    if max_job_min is not _UNSET:
+        kv["max_job_min"] = normalize_max_job_min(max_job_min, pool_cfg.get("owner"))
     if admin_priority is not _UNSET or pool_cfg.get("admin_priority") is False:
         kv["admin_priority"] = pool_cfg.get("admin_priority") or None
     if norm_urp is not _UNSET:
@@ -2762,6 +2774,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
         label = lbl.strip() if isinstance(lbl, str) else (POOL_LABEL if pid == POOL else pid)
         urp = check_user_root_prefix(sec.get("user_root_prefix"), f"{hf} 的 [pools.{pid}]", allow_tilde=False)
         mw = check_member_weights(sec.get("member_weights"), f"{hf} 的 [pools.{pid}]", pool=sec)
+        limit = normalize_max_job_min(sec.get("max_job_min"), sec.get("owner"))
         priority = sec.get("admin_priority", False)
         if not isinstance(priority, bool):
             raise ConfigError(f"[pools.{pid}] admin_priority 要写 true 或 false")
@@ -2783,6 +2796,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
             "member_weights": mw,
             "exclusive": excl,
             "admin_priority": priority,
+            **({"max_job_min": limit} if limit else {}),
             "worker_home": wh,
             "user_root_prefix": urp,
             "auto_renew": ar,

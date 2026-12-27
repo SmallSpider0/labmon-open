@@ -27,6 +27,22 @@ def load_board_hist_resets(now: float | None = None) -> list[dict]:
 
 
 HIST_ROW_KEYS = ("min", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "oom")    # 用量行带了其中之一才转送（估时与资源峰值要用，#889 补 vram_card_peak）
+
+
+def lane_admission(entries: dict, consumers, project: str, root: str, jobs: str) -> dict:
+    """使用同一清单已采集的准入证据，避免为读接口查远端。"""
+    from .worker.pure import same_list
+    result: dict = {}
+    for hid in consumers:
+        st = (entries.get(hid) or {}).get("status") or {}
+        for ln in st.get("todo") or ():
+            if (ln.get("project") == project and ln.get("root") and ln.get("queue")
+                    and same_list({"root": ln["root"], "jobs": ln["queue"]}, root, jobs)):
+                for name, minutes in (ln.get("admission") or {}).items():
+                    result[name] = max(result.get(name) or 0, minutes or 0) or None
+    return result
+
+
 def _hist_key(r: dict) -> _HistKey:
     """独立机历史转送里的“同类”：(project, tag, base_name, gpu)，每类留最近 RATIO_N 条（#282）。"""
     return (r.get("p"), r.get("tag"), base_name(r.get("n") or ""), r.get("gpu"))
@@ -101,7 +117,8 @@ def _hist_pick(hid: str, target_pids: set[str], t: float) -> list[tuple[str, dic
                 return []
             _hist_prune(idx, cut, t)
             flat = idx[1]
-            streams = [_hist_stream(flat[(src, p)], src) for src, p in sorted(flat, key=lambda k: (k[0], k[1] or "")) if src != hid and p in target_pids and flat[(src, p)]]
+            streams = [_hist_stream(flat[(src, p)], src) for src, p in sorted(flat, key=lambda k: (k[0], k[1] or ""))
+                       if src != hid and p in target_pids and flat[(src, p)]]
             counts: dict[tuple, int] = {}
             chosen = []
             for nt, src, rid, key in heapq.merge(*streams):

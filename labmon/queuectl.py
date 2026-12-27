@@ -1648,6 +1648,42 @@ def _task_lease_warnings(target: dict, items: list[dict], snap: dict, t: float) 
             for kind, rows in groups.items()]
 
 
+def job_limits(project: str, target: dict, snap: dict, items: list[dict] | None = None) -> dict:
+    pm = CF.pools()
+    if not any(pc.get("max_job_min") for pc in pm.values()):
+        return {}
+    hid = target["host"]
+    src = target.get("shared") or WP.source_of(hid)
+    entries = {e["id"]: e for e in snap.get("hosts") or ()}
+    if src == WP.DOMAIN:
+        if target.get("joint"):
+            hosts = {h: g["pool"] for (_, h), grants in JT.projections().items() for g in grants
+                     if g["joint"] == target["joint"]["id"] and g["project"] == project}
+        else:
+            hosts = {h["id"]: (CF.host_pool(h["id"], pm) or {}).get("id")
+                     for h in PO.domain_hosts(project, home=target.get("home"))}
+    elif src:
+        hosts = {h: src for h in pm.get(src, {}).get("active_hosts", ())}
+        hosts.update({h: src for h in PO.shared_consumers(src, project, entries, pool_map=pm, regs=snap.get("regs"))})
+    else:
+        hosts = {hid: (CF.host_pool(hid, pm) or {}).get("id")}
+    if not hosts and src:
+        raise QueueError(409, "当前没有获授权的执行主机")
+    try:
+        spec = PO.limit_context(project, hosts, pm, entries)
+        if spec and items:
+            from .worker import sched
+            # 看板用量缺少采集时的共享盘标识。这里只核声明下限，实测由写入端在锁内读取同盘全部来源。
+            for item in items:
+                job = item["job"]
+                minutes = job.get("est_min")
+                if minutes and not WP.is_hold(item["name"]) and not sched.accepts_job(spec["job_limit"], job, minutes):
+                    raise CF.ConfigError("任务没有同时满足硬件与单格时长上限的主机，请核实 est_min 或改投其他池")
+        return spec
+    except CF.ConfigError as exc:
+        raise QueueError(409, str(exc)) from exc
+
+
 def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: list[str], *,
              root: str | None = None, before: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """向已登记队列原子追加（或 --before 插前）任务行：语法/重名/成环全校验 + flock 原子替换 + 审计日志。"""
@@ -1684,6 +1720,7 @@ def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: lis
 
     warnings = _task_lease_warnings(target, parsed_items, snap, now())
     res = _run_remote(target["host"], target["home"], "queue_add", {
+        **job_limits(project, target, snap, parsed_items),
         **_queue_path_spec(target), "project": project,
         "items": [{"name": it["name"], "line": it["line"]} for it in parsed_items],
         "before": before_name,
@@ -1819,6 +1856,7 @@ def retry_registered(who: U.Ident | None, project: str, target: dict, clean_name
             raise QueueError(409, f"任务正在运行中，禁止重跑：{'、'.join(busy)}")
 
     return _run_remote(target["host"], target["home"], "queue_retry", {
+        **job_limits(project, target, snap),
         **_queue_path_spec(target), "project": project,
         "names": clean_names, "all_failed": bool(all_failed),
         **({"shared": True} if target.get("shared") else {}),
@@ -2112,7 +2150,7 @@ class _QueueMove:
         # 步骤 2：写入目标清单（整份原子替换；按内容幂等，回包丢了原样再发、按内容核）。明确没写进去：共享清单源写回，别的源本来没动；
         # 确定不了：不写回也不删源，报错带原行并记录，免得同一行两边都能放行
         st, e, _ = self._apply(self.dst, "queue_add", {
-            **_queue_path_spec(self.dst), "project": self.project, "same_ok": True,
+            **_queue_path_spec(self.dst), **self.limit_spec, "project": self.project, "same_ok": True,
             "items": [{"name": it["name"], "line": it["line"]} for it in parsed_items],
             "before": self.before_name,
         }, "add")
@@ -2139,6 +2177,12 @@ class _QueueMove:
 
     def _run(self, snap: dict | None) -> dict:
         parsed_items = self._preflight(snap)
+        self.limit_spec = job_limits(self.project, self.dst, snap or {}, parsed_items)
+        if self.limit_spec:
+            _run_remote(self.dst["host"], self.dst["home"], "queue_add", {
+                **_queue_path_spec(self.dst), **self.limit_spec, "project": self.project, "preview": True,
+                "same_ok": True, "before": self.before_name, "items": [{"name": it["name"], "line": it["line"]} for it in parsed_items],
+            }, ssh_fn=self.ssh_fn, who=self.who)
         self._transfer(parsed_items)
         # 步骤 4：审计日志
         pos = f"（插在 {self.before_name} 前）" if self.before_name else ""
@@ -2747,8 +2791,11 @@ def registration_receipt(target: PO.Submission, who: U.Ident | None, reg: dict |
     lang = who.lang if who else "zh-CN"
     if reg:
         view = JT.views(set(PO.user_pools(who)) if who else None, lang=lang)[reg["joint"]["id"]]
-        return dict(host=WP.DOMAIN, entry=target.entry, **view)
-    return dict(host=target.configs[0]["host_id"], entry=target.entry, auto_expand=target.auto_expand)
+        limits = {p["id"]: p["max_job_min"] for p in target.configs if p.get("max_job_min")}
+        return dict(host=WP.DOMAIN, entry=target.entry, **view, **({"limits": limits} if limits else {}))
+    pc = target.configs[0]
+    return dict(host=pc["host_id"], entry=target.entry, auto_expand=target.auto_expand,
+                **({"max_job_min": pc["max_job_min"]} if pc.get("max_job_min") else {}))
 
 
 def registration_note(target: PO.Submission, who: U.Ident | None) -> str:

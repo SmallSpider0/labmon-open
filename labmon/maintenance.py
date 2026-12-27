@@ -156,7 +156,7 @@ def _prepare(ctx: MaintenanceContext, who: users.Ident) -> tuple[dict, dict, dic
             if pure.same_list(reg, ctx.root, ctx.jobs) and (
                     group["host"] != ctx.host or reg.get("project") != ctx.project or reg.get("joint") != target.get("joint")):
                 raise users.Denied(409, "清单登记有歧义")
-    binding = _digest(target, spec, pure.file_sig(CF.hosts_file()), pure.file_sig(projects.root() / ctx.project / "meta.json"),
+    binding = _digest(target, spec, QC.job_limits(ctx.project, target, snap), pure.file_sig(CF.hosts_file()), pure.file_sig(projects.root() / ctx.project / "meta.json"),
                       pure.file_sig(projects.cfg_file(ctx.project)))
     return snap, target, spec, binding
 

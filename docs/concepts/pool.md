@@ -31,6 +31,7 @@
 <a id="c108"></a>
 ### 108. 调度设置下发与权重写回
 
+- **限长策略**。`config.normalize_max_job_min` 统一配置校验。`overview.job_limit_projects` 按 `users._admins` 和 `users.owner_of` 找真实管理员项目，`_job_limits` 再取主机与池授权交集。管理员优先、机主优先和无主项目均不产生豁免。策略与代领来源共用 `pure.limit_revision`，`SchedMixin.policy` 只接受有效版本。
 - **唯一实现（全量）**：`config.sched`、`config._sched_set` / `_norm_weight_val` / `set_weight` / `save_pool` / `set_pool_member_weight` / `weight_users` / `priority_admins` / `effective_weights` / `_write_host` / `default_weight_pool` / `_sharing_update` / `host_weight_fields` / `host_weight_pool` / `host_member_weights`、`overview._projects_for_accounts` / `_host_owner_projects` / `anchored_standalone_hosts` / `sync_sched_now` / `collect`（写 `sched.json`）、worker `policy`；前端 `memberModel(excludeAdmins)`（overview_js/core.js，共享主机 `extMemberModel` 与共有池 `poolMemberModel` 共用的成员身份与权重行）、`memberWeightCapHtml` / `memberRowHtml` / `memberAdminRowHtml` / `memberAvHtml` / `poolStatWeight` / `canPoolMemberWeight(p, row)` / `poolApplyMemberWeight` / `poolMemWSet` / `poolMemWAct` / `poolMemWCommit` / `poolMemWCancel`（overview_js/sched.js）、`hostWeightSummary` / `hostSharingSummary`（overview_js/fleet.js）
 - **管理员非抢占优先**。共有池可在 `[pools.<id>]` 写 `admin_priority = true`，关闭时省略。有 `owner` 的池禁止开启。`config.priority_admins` 按当前账号角色取优先名单，保存时清理管理员权重，下发时再过滤。`overview._to_worker` 将管理员名下及历史无主项目并入本池主机的 `owner_projects`，沿用 `worker.sched.fair_key` 第一排序位。共有池另下发有效模式 `admin_prio`。联合任务通过 `host_fit_rank` 选池，个人机机主优先不参与。前端抽屉用 `.seg` 切换，开启时经 `memberModel({excludeAdmins: true})` 隐藏管理员权重并清理表单旧权重；池卡展示「管理员优先」徽章，单池调度表与成员排行置顶并标「最高优先（非抢占）」，`poolStatWeight` 与 `canPoolMemberWeight(p, row)` 统一拦下优先行的 `0` 权重与调权入口。
 - **份额与实耗**。`pool._fair_capacity` 从在线卡数扣除优先行的实际占卡，供全员与本人应得卡数共用。豁免管理员不参与公平权重、顺位或占比，实际占卡和累计用量照实保留。
@@ -69,6 +70,7 @@
 <a id="c216"></a>
 ### 216. 统一排队任务视图、池级去重列表、按需分页与 6 列排队表
 
+- **按行找落点**。`pool.limit_context` 从已授权候选中筛出在线且策略就绪的主机，`joint_capacity` 在同一台上同时检查卡数、显存和时长。扩池按待跑行保留准入依据。单池跳过不覆盖其他池的可行计划，`collect._joint_limits` 按清单合并持续阻塞，恢复后清除。
 - `plan_view._handoff` 在选版前按同盘、项目和规范清单路径排除已转换清单的旧普通计划。`worker.plan_view.row_key` 用项目、规范清单路径、任务名标识一行。共享清单缺路径时用联合登记或共享来源区分。`plan_view.queue_key` 按主机和请求标识区分独立请求，缺标识的等待项按本轮序号区分。`joint_versions` 与 `current_row` 排除旧代或已退出最新待办的行。`plan_view.QueueRows` 在同盘选版后归并等待、待办和预测，真实运行、未决认领、冻结与待核验优先。调度卡的普通任务按未开跑的推演行计排队，按有排位的等待行计等待。联合清单的排队和等待按该索引跨机去重，`pool._joint_items` 按已确认授权投影，分页前完成去重。内部 `_queue_counts` 按池组合和项目汇总，`_visible_count` 按本次可见池与本人项目计算 `pool.my_unique_queued`，不下发内部明细。等待归属只取 `wait_pool`，预测主机不参与竞争记账。
 - `pool.joint_spec_key` 按 `worker.pure.joint_spec` 区分型号限制与待核实画像。`pool.joint_capacity` 按允许主机核单机卡数，复用 `worker.sched._card_cap` 取物理容量与配额的小值。没有声明时按登记、任务、卡数和标签核对各机画像。`collect._joint_limits` 按采集轮次确认，`waits._job_state_core` 读取 `blocked_why`。详见[调度规则](../scheduler.md#联合推演与排队计数)。
 

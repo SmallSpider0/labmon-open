@@ -235,7 +235,8 @@ DEPS_BOARD_CAP = "deps1" # 认得看板中转跨主机依赖快照 deps_board.js
 DEPS_ANY_CAP = "deps2"   # 在 todo 中区分 after= 与 afterany=（存在纯 afterany= 时附 deps_any，#870）
 GRACE_STOP_CAP = "gstop1"  # 认得 kills.json 中 mode="grace_stop" 按队列声明的停法（term/file:）调用 stop_job（#908）
 EXPAND_CAP = "expand1"   # 原池认领在清单锁内复查暂停和转换标记
-CAPS = (SHARED_CAP, CLAIM_CAP, DOMAIN_CAP, JOINT_CAP, HOST_PREF_CAP, DEPS_BOARD_CAP, DEPS_ANY_CAP, GRACE_STOP_CAP, EXPAND_CAP, FAIR_SCOPE_CAP)
+JOB_LIMIT_CAP = _P.JOB_LIMIT_CAP
+CAPS = (SHARED_CAP, CLAIM_CAP, DOMAIN_CAP, JOINT_CAP, HOST_PREF_CAP, DEPS_BOARD_CAP, DEPS_ANY_CAP, GRACE_STOP_CAP, EXPAND_CAP, FAIR_SCOPE_CAP, JOB_LIMIT_CAP)
 SHQ_FC_HYST_S = 600      # 共享清单的积压推演机（#581，按池选一台）：现任在本池各条里最早能接一行的时刻（shared_lists[].next）比最早的那台晚不过这么多就不换，免得每轮来回换（pure.backlog_host）
 POOL_HOLD_BUCKET_S = 60  # 共有算力池多机单点预约排空（#798）：跨机预计等待秒数按 60 秒向上分桶（0 保持 0），消除 15s 同步差引起的微差乒乓
 POOL_HOLD_HYST_S = 120   # 共有算力池多机单点预约排空滞回缓冲（秒，#798）：现任仍在候选中且预计等待不比最快候补晚超 2 分钟（且最快候补未立即可用）时不换机
@@ -263,7 +264,7 @@ KILL_GRACE_S = 10        # 受控人工终止（#340）：SIGTERM 后宽限秒�
 KILL_EXPIRE_S = 300      # 受控人工终止请求文件（kills.json）未消费条目的过期清理秒数
 
 
-HIST_N = 5               # 估计值看同类任务最近几次
+HIST_N = _P.HIST_N               # 估计值看同类任务最近几次
 
 
 OUTLIER_DROP_N = 3       # 内存/显存连续至少这么多次跑成功（ran_ok）且峰值均低于窗口最大值的 OUTLIER_DROP_FRAC 时，淘汰旧离群高点（peak_rows，#294）
@@ -1127,18 +1128,7 @@ def hist_keys(h, kinds=HIST_KINDS):
     """同类记录的键（estimate、duration、历史索引 HistIndex 与水印过滤用，唯一构造处）：按 kinds 的顺序给出元组，项目与同类名每行只算一次。
     没记 project 的旧行按目录名猜，只供估时；份额（share）不认它们。"""
     proj = h.get("project") or (project_of(h["root"]) if h.get("root") else None)
-    bn = base_name(h.get("name") or "") if "name" in kinds or "tag_name" in kinds else None
-    out = []
-    for kind in kinds:
-        if kind == "tag_name":
-            out.append(("tag_name", proj, h.get("tag"), bn))
-        elif kind == "tag":
-            out.append(("tag", proj, h.get("tag")))
-        elif kind == "name":
-            out.append(("name", proj, bn))
-        else:
-            out.append(("queue", h.get("root"), h.get("queue")))
-    return out
+    return _P.hist_keys(h, kinds, proj)
 
 
 def hist_key(h, kind):

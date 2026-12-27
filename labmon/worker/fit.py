@@ -112,9 +112,10 @@ class FitHost:
         self.host, self.st, self.hist, self.eta, self.resets = host, st, hist, eta, resets
         self.info, self.ovr = _P.admission_info(st.get("info") or {}, st.get("gpu_procs_ok")), st.get("overrides") or []
         self.view = _FitView(_C.Paths(host), self.info, bool(st.get("standalone")))
-        self.pol = self.view.policy()
+        self.pol = self.view.policy(persist=False)
         self.allowed = _P.allowed_projects(self.pol, os.environ.get("LABMON_RESTRICT_PROJECTS") == "1")
         self.S = fit_snapshot(st)
+        self.S["pol"] = self.pol
         u10 = st.get("util10") or {}
         self.cards = [dict(c, util=u10.get(c["uuid"])) for c in self.S["cards"]]
         self.slack = _S.gpu_slack(self.cards, st.get("running") or [], st.get("throttle"), self.S["cpu_cap"], hist=self.hist, resets=self.resets)
@@ -170,8 +171,10 @@ class FitHost:
         return r, e, self.spec(r, e, d, q["gpus"] if q.get("_host") == self.host else None)
 
     def spec(self, r, e, d, allowed):
+        r["admit_min"] = (d or {}).get("admit_min", r.get("est_min"))
+        d = d if d and d["min"] is not None else None
         x = _P.job_spec(self.info, r["name"], r, e, d and d["min"], cut=d and d["cut"], c_ref=_S.dur_c_ref(d))
-        return dict(x, key="fit:%s" % r["name"], project=r["project"], allowed=allowed, cut_src=_S.cut_source(d))
+        return dict(x, **({"shared": r["q"]["shared"]} if (r.get("q") or {}).get("shared") else {}), key="fit:%s" % r["name"], project=r["project"], allowed=allowed, cut_src=_S.cut_source(d))
 
     def model(self):
         return _P.gpu_model(self.info)
@@ -213,6 +216,9 @@ class FitHost:
         这一行当新来的加进去：开始等的时刻为此刻（搬来的清单在那台 worker 上从头计时）；这台本来就在等的同一行（同清单同名）沿用它的 since、不重复算。
         调度设置读这台的 sched.json（Worker.policy，同真放行），用量取状态的 share.use，优先取它的 focus 临时指令。
         原因里别的项目只说“他项任务”，不写项目与任务名。"""
+        code = _P.job_block(self.pol, x)
+        if code:
+            return _S.WHY[code][1]
         if _P.barrier_of(self.st, t) is None:
             return None                                   # 没有屏障：在等的上一轮都没放行，资源放得下的新来的照放
         me = {"kind": "queue", "key": x["key"], "project": x["project"], "name": x["name"], "since": t, "dur": x["dur"],
@@ -261,7 +267,9 @@ class FitHost:
                     cuse = _S.usage_cuse(fut_runs, t, pol["hl"], base=cuse, contended=True, default_min=_C.DEFAULT_CHARGE_MIN)
             contended = new_contended
         focus = {o.get("target") for o in self.ovr if o.get("kind") == "focus"}
-        out = _S.admit(reqs + [me], focus, pol, use, t,
+        # 状态里有排位的行已经过时长准入，此处只复算公平顺位。
+        ranks = {k: v for k, v in pol.items() if k not in ("claim", "max_job_min")}
+        out = _S.admit(reqs + [me], focus, ranks, use, t,
                        lambda q: None if q is me else (q["_why"], q["_bar"]), lambda b: b.get("_until"),
                        cuse=cuse, contended=contended, holds=dict(self.S["holds"]))
         hit = next(((why, pos) for q, why, pos in out if q is me), None)
@@ -284,6 +292,10 @@ class FitHost:
         利用率低的卡上在跑的任务被 CPU 卡住时不在那张卡上开（gpu_slack）。"""
         self.last_nofit = False
         why = self.blocked(x["project"])
+        code = _P.job_block(self.pol, x)
+        if code:
+            self.last_nofit = True
+            return None, _S.WHY[code][1]
         hit = None if why else _S.override_reason(self.ovr, x, t, ("deadline",), (x.get("cut"), x.get("cut_src")))    # 续租、约定归还的截止前跑不完的不放（同真放行，按这一行的预计时长）
         if why or hit:
             return None, why or hit[1]
@@ -343,7 +355,7 @@ class FitHost:
         if gpu:
             c = cs[0]
             k = _P.k_now([c], S["jobs"])     # 与 worker 同口径：这台的型号、在跑同类按进度估的（eta.json）
-            d = _S.duration(self.hist, r, self.model(), k, self.runs(r), resets=self.resets)
+            d = _S.duration(self.hist, r, self.model(), k, self.runs(r), resets=self.resets, require_eta=True)
             util = next(y["util"] for y in self.cards if y["uuid"] == c["uuid"])
             need_mb = _S.card_need(x, c) if x.get("vram_floor") else _S.need_mb(x["vram"])
             say = "卡 %s 可用 %.1f GiB，要 %.1f GiB（%s，含另留的 1 GiB）；近 10 分钟利用率 %s%s%s" % (
@@ -364,7 +376,7 @@ class _FitDeps(_DP.DepsMixin, _FitView):
 
     def __init__(self, p, q, rows, hist, dep_miss):
         super().__init__(copy(p), {})
-        self.p.status = None
+        self.p.status = ""  # 不排除本机的 status.json
         self.ovr, self.running, self.hist, self.qest = [], {}, hist, {}
         self.qlists = {q["key"]: (None, [(n, _Q.row_hints(n, c)) for n, c in rows])}
         self.dep_miss, self.dead_deps, self._dead_deps_now, self._slot_deps = dep_miss, {}, None, {}

@@ -38,6 +38,8 @@ def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None, dead_
         p, rsm, rows, s0, is_par = q.get("project"), q.get("row_since") or {}, [], float(q.get("since") or 0), (q.get("par") or 1) > 1
         for x in js:
             hd, opt = bool(x.get("hold")), {}
+            if x.get("admit_min") is not None:
+                opt["am"] = x["admit_min"]
             fl = (("h" if hd else "") + ("s" if x.get("share_gpu") else "") + ("V" if _S.is_hint_src(x.get("src")) else "")
                   + ("G" if _S.is_ram_hint_guard(x.get("ram_src")) else "R" if _S.is_hint_src(x.get("ram_src")) else "")
                   + ("C" if _S.is_hint_src(x.get("cpu_src")) else ""))
@@ -134,7 +136,7 @@ def _unpack_priv(h_id, priv, V, now):
             cu_f = float(cu) if _fin(cu) else (du_f * _C.DUR_MARGIN if du_f is not None else None)
             fd = lambda ds: [("%s/%s" % (x[0], x[1]) if x[0] != proj else str(x[1])) for x in (ds or ()) if isinstance(x, (list, tuple)) and len(x) >= 2]
             cr_f = _norm_cr_spec(opt.get("cr")) if (not hd and ng > 0) else None
-            base = {"ngpu": 0 if hd else ng, "vram": vr, "src": "提示值" if "V" in fl else "历史",
+            base = {"admit_min": opt.get("am"), "ngpu": 0 if hd else ng, "vram": vr, "src": "提示值" if "V" in fl else "历史",
                     "ram": rm, "ram_src": "提示值（保守）" if "G" in fl else ("提示值" if "R" in fl else "历史"),
                     "excl": None if hd else ex, "share_gpu": "s" in fl, "cpus": 0.0 if hd else cp,
                     "cpu_src": "提示值" if "C" in fl else "历史", "tag": tg, "dur": du_f,
@@ -379,7 +381,7 @@ class _BacklogRunner:
                     self.ev.extend(times.values())
 
         self.failed, self.ready = {}, {}
-        self.indexed = self._indexable()
+        self.indexed = not self.has_limits and self._indexable()
         if self.indexed:
             self.windows, self.wake, self.fair = {}, {now: self.st}, {}
             for n, s in enumerate(self.st):
@@ -471,6 +473,10 @@ class _BacklogRunner:
                 if isinstance(row, (list, tuple)) and len(row) >= 4 and row[0] and row[1] and row[1] > 0:
                     book.add_run(row, future=True)
         self.H = {h: _RoomHost(v, drop_book=h in has_priv) for h, v in views.items() if v}
+        for h, room in self.H.items():
+            if not room.S["pol"]:
+                room.S["pol"] = _P.limit_view(self.by_host[h].pol)
+        self.has_limits = any(v.S["pol"].keys() - {"job_limit_revision"} for v in self.H.values())
         all_lists, priv_lists = list(self.lists), []
         for h in sorted(has_priv):
             if h not in self.H:
@@ -627,7 +633,7 @@ class _BacklogRunner:
     def _cand_job(self, s_c, r_c, cur_t):
         L_c = s_c["L"]
         _, ew_c, eg_c, ege_c = self._pgate(L_c, cur_t)
-        return dict(r_c, key=_Q.run_key(L_c, r_c["name"]), lane=L_c["key"], project=L_c["project"],
+        return dict(r_c, shared=L_c.get("shared"), key=_Q.run_key(L_c, r_c["name"]), lane=L_c["key"], project=L_c["project"],
                     allowed=L_c.get("allowed"), par=L_c.get("par") or 1, par_lvl=L_c.get("par_lvl") or 0,
                     **({"cap_new": True} if L_c.get("cap_new") else {}),
                     **({"gpar": eg_c} if eg_c else {}),
@@ -688,6 +694,10 @@ class _BacklogRunner:
         # 同轮池成员与物理卡数不变。恢复消费会改变候选集合，修复窗还须逐行匹配。
         need = 0 if x.get("hold") else ng_need
         scope = s["hosts"] if scope is None else scope
+        if self.has_limits:
+            scope = [h for h in scope if not _P.job_block(H[h].S["pol"], x)]
+            if not scope:
+                return None
         joint = s["host_pref"] and not x.get("hold")
         host_key = (tuple(scope), need, x["project"] if joint else None, joint)
         hosts = None if self.has_repairs else self.host_order.get(host_key)
@@ -920,6 +930,30 @@ class _BacklogRunner:
             return True
         return any(_ps_needs_clock(V.jobs, cur_t, V.own) or _ps_needs_clock(V.own, cur_t, V.jobs) for V in self.H.values())
 
+    def _windows(self, s, par, cap):
+        """每种执行策略独立取窗，最终仍共用清单并发。"""
+        lane = s["L"]
+        args = s["left"], lane["jobs"], lane["project"], par, cap, self.dset
+        if not self.has_limits:
+            win, dead = _Q.pick_window_indices(*args)
+            return win, dead, None
+        choices, first, groups = {}, None, {}
+        for h in s["hosts"]:
+            pol = _P.job_policy(self.H[h].S["pol"], lane)
+            key = (pol.get("max_job_min"), lane["project"] in pol.get("job_limit_exempt_projects", ()), pol.get("job_limit_error"))
+            groups.setdefault(key, []).append(h)
+        for hosts in groups.values():
+            rule = self.H[hosts[0]].S["pol"]
+            def blocked(j):
+                return _P.job_block(rule, j, lane["project"], lane)
+            win, dead = _Q.pick_window_indices(*args, blocked=blocked)
+            if first is None:
+                first = dead
+            for i in win:
+                if par > 1 or not blocked(lane["jobs"][i]):
+                    choices.setdefault(i, []).extend(hosts)
+        return sorted(choices), first, choices
+
     def _collect_cands(self, t, push, lanes=None):
         cands = []
         for s in self.st if lanes is None else lanes:
@@ -934,7 +968,7 @@ class _BacklogRunner:
                 push(gu)
             win_par = par_l if (ege and ew is not None) else (ew or par_l)
             nrun = sum(1 for x in s["run"] if x[2] is None or x[2] > t)
-            win, first_dead = _Q.pick_window_indices(s["left"], L["jobs"], L["project"], par_l, win_par - nrun, self.dset)
+            win, first_dead, choices = self._windows(s, par_l, win_par - nrun)
             if first_dead is not None and s["dead_blocked"] is None:
                 s["dead_blocked"] = first_dead
             if win:
@@ -963,7 +997,7 @@ class _BacklogRunner:
                     continue
                 eff_since = max(rs, d) if d is not None else rs
                 s["row_since"][i] = eff_since
-                cands.append({"s": s, "i": i, "r": r, "d": d, "dk": dk, "project": L["project"], "name": r["name"],
+                cands.append({"s": s, "eligible": choices[i] if choices is not None else None, "i": i, "r": r, "d": d, "dk": dk, "project": L["project"], "name": r["name"],
                               "hold": r["hold"], "no_hold": r.get("no_hold"), "ngpu": r["ngpu"], "excl": r["excl"], "share_gpu": r.get("share_gpu"), "since": eff_since, "lkey": L["key"]})
         self.init_done = True
         return cands
@@ -1149,7 +1183,8 @@ class _BacklogRunner:
         for c in cands:
             s = c["s"]
             for book in s["scopes"]:
-                groups[book].append(c)
+                if not c.get("eligible") or any(self.by_host[h] is book for h in c["eligible"]):
+                    groups[book].append(c)
         return groups
 
     def _rank(self, t, book, avail, share):
@@ -1224,6 +1259,8 @@ class _BacklogRunner:
                 scope = [h for b in group for h in self.open_hosts[b]]
             elif len(self.books) > 1:
                 scope = [h for b in group for h in best["s"]["scopes"][b]]
+            if best.get("eligible"):
+                scope = [h for h in best["eligible"] if scope is None or h in scope]
             s, i, r, d, dk = best["s"], best["i"], best["r"], best["d"], best["dk"]
             L = s["L"]
             x = self._cand_job(s, r, t)
@@ -1248,7 +1285,7 @@ class _BacklogRunner:
                 if y_box and y_box[0]:
                     cpu_yielded.update((b, best["lkey"], i) for b in group)
                 continue
-            if pref and not barriers:
+            if pref and not barriers and (not best.get("eligible") or pref[0] in best["eligible"]):
                 can_wait = not tried and len(self.st) == 1 and all(s["sk"][c["i"]] == s["sk"][i] for c in avail)
                 got = self._prefer_place(x, t, got, pref, can_wait, joint=s["host_pref"] and not r["hold"])
                 if got is None:
@@ -1294,7 +1331,7 @@ class _BacklogRunner:
                             if any(owners - {_S.reason_owner(b.pol, p)} for b, owners in placed_owners.items()):
                                 self.fair[p] += 1
                     break
-            elif self.exact and (t1 is None or t1 > t):
+            elif self.exact and not self.has_limits and (t1 is None or t1 > t):
                 # 非瞬时任务正好占回一个窗口位置，其余候选保持原序。
                 cands.remove(best)
                 for b in s["scopes"]:
@@ -1770,7 +1807,9 @@ class _BacklogRunner:
         return t_jump
 
     def _try_fluid_bl(self, t, barriers, cands, cur_u, cur_cu, push):
-        if self.has_repairs:
+        if self.has_repairs or (self.has_limits and any(
+                s["left"] and any(_P.job_block(self.H[h].S["pol"], s["L"]["jobs"][s["left"][0]],
+                                               s["L"]["project"], s["L"]) for h in s["hosts"]) for s in self.st)):
             return None
         got = self._fluid_collect_bl(t, barriers, cands)
         if got is None:

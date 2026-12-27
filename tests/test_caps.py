@@ -66,6 +66,11 @@ EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
     "pool_host_pref": {name: name == "pool_member" for name in CP.CAP_PROFILES},
     "pool_fair_scope": {name: name == "pool_member" for name in CP.CAP_PROFILES},
     "joint_claim": {name: name == "pool_member" for name in CP.CAP_PROFILES},
+    "pool_job_limit": {
+        "scm_self": True, "member_auto": False, "guest_borrow": True, "swap_borrow": True,
+        "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
+        "leased_other": False, "pool_member": True, "colab_ephemeral": False, "colab_agent": False, "colab_pool": False,
+    },
     "pool_claim": {
         "scm_self": True, "member_auto": False, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,

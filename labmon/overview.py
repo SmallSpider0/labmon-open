@@ -58,6 +58,7 @@ from . import waits as WA
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
+from .worker import pure as WP
 from .worker.pure import normalize_hist_resets, plan_skew, renew_resume, target_pause_hit, target_pause_view
 from . import storage
 from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_quiet_offline, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, priority_admins, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts, worker_slow
@@ -687,7 +688,7 @@ def _expire(t: float) -> None:
             log(f"到期的暂停、优先没删掉（不影响生效）：{e}")
 
 
-def _projects_for_accounts(accts: set[str]) -> set[str]:
+def _projects_for_accounts(accts: set[str], *, accounts: dict | None = None, unowned: bool = True, projects=None) -> set[str]:
     """解析给定账号集合名下全部已登记项目（唯一口径，#481）：
     普通账号取其名下项目；管理员账号含其名下项目与历史无主项目，绝不含未授权他人的私人项目。"""
     if not accts:
@@ -695,23 +696,53 @@ def _projects_for_accounts(accts: set[str]) -> set[str]:
     want_names: set[str] = set()
     allow_unowned = False
     for u in accts:
-        acc = U.account(u)
+        acc = U.account(u) if accounts is None else accounts.get(u)
         if acc:
-            want_names.add(acc["name"])
+            want_names.add(acc.get("name", u))
             if acc.get("role") == "admin":
                 allow_unowned = True
         else:
             want_names.add(u)
     want_low = {x.lower() for x in want_names}
     out: set[str] = set()
-    for pid in registered():
-        po = U.owner_of(pid)
+    for pid in registered() if projects is None else projects:
+        po = U.owner_of(pid) if accounts is None else U.owner_of(pid, accounts)
         if po is None:
-            if allow_unowned:
+            if unowned and allow_unowned:
                 out.add(pid)
         elif po in want_names or po.lower() in want_low:
             out.add(pid)
     return out
+
+
+def job_limit_projects(accounts: dict, projects=None) -> set[str]:
+    return _projects_for_accounts(set(U._admins({"users": accounts})), accounts=accounts, unowned=False, projects=projects)
+
+
+def _job_limits(sh, hp, pm, hid, caps, admins, scope, allowed, now, previous):
+    def apply(row, cfg, projects=None):
+        limit = cfg.get("max_job_min")
+        if limit:
+            row["max_job_min"] = limit
+            row["job_limit_exempt_projects"] = sorted(
+                p for p in admins if (allowed is None or p in allowed) and (projects is None or p in projects)
+                and hid in scope(p)["hosts"] and cfg["id"] in scope(p)["pools"])
+
+    if hp and hp.get("max_job_min") and WP.JOB_LIMIT_CAP not in caps:
+        sh.update(claim=[], allowed_projects=[])
+        sh.pop("joint", None)
+        return
+    if hp:
+        apply(sh, hp)
+    elif sh.get("claim"):
+        sh["claim"] = [c for c in sh["claim"] if WP.JOB_LIMIT_CAP in caps or not pm.get(c["pool"], {}).get("max_job_min")]
+        for c in sh["claim"]:
+            apply(c, pm.get(c["pool"], {}), c.get("projects"))
+    protected = sh.get("max_job_min") or any(c.get("max_job_min") for c in sh.get("claim", ()))
+    release = any(previous.get(k) for k in ("max_job_min", "job_limit_sources", "job_limit_error"))
+    if WP.JOB_LIMIT_CAP in caps and (protected or release):
+        sh["job_limit_until"] = int(now // 60) * 60 + 360
+        sh["job_limit_revision"] = WP.limit_revision(sh)
 
 
 def _member_allowed_projects(acct: str | None) -> set[str]:
@@ -1014,6 +1045,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     accounts = U._read()["users"]
     # 同一轮采集共用账号库，只解析一次管理员名下项目。
     admin_projs: set[str] | None = None
+    exempt = job_limit_projects(accounts) if any(p.get("max_job_min") for p in pool_map.values()) else set()
     priority_pools: set[str] = set()
     for pid, cfg in pool_map.items():
         if admins := priority_admins(cfg, accounts):
@@ -1031,6 +1063,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
         if scope and any(shares.get(h, {}).get("fair_ready") != scope["revision"] or shares[h].get("pool") != pid
                          for pid, members in scope["hosts"].items() for h in members):
             del doc["fair_scope"]
+    previous = {e["id"]: e.get("status") or {} for e in (snap or {}).get("hosts") or []}
     windows = {e.get("id"): (e.get("renew") or {}).get("forecast_window") for e in (snap or {}).get("hosts") or []}
     regs = (snap or {}).get("regs") or []
     borrow_st: list = []                  # 借用的要还状态（borrow.json）与项目可用范围：有借来的主机时才读，一轮一次
@@ -1120,6 +1153,9 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
                     pw_eff = {k: round(v, 3) for k, v in eff.items() if abs(v - 1.0) >= 1e-9}
                     if pw_eff:
                         sh["person_weight"] = pw_eff
+        if hp or is_borrow or (not standalone and not is_member):
+            hid = str(h["id"])
+            _job_limits(sh, hp, pool_map, hid, caps.get(hid) or (), exempt, project_scope, allowed, t + _CLOCK.get(hid, 0), previous.get(hid, {}))
         if windows.get(h["id"]):
             sh["renew_window"] = windows[h["id"]]
         _worker_pauses(sh, h["id"], claim, allowed)

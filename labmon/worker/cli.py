@@ -472,7 +472,7 @@ def _change_registration(a, p, root):
     # 核对项目、查状态目录、登记与搬走，整段经同一把登记锁。
     shared = _P.is_shared_host(a.host)       # 登记到共享清单入口（算力池或域 domain，#671 B4）：写进 hosts/<入口>/shared，几台逐行认领
     required = bool(a.expect_project) or shared or os.path.isdir(_P.joint_dir(_C.HOME))
-    with _Q.reg_lock(required=required, timeout=15.0):
+    with _Q.reg_lock(required=required, timeout=15.0), contextlib.ExitStack() as locks:
         dirs = _Q.reg_dirs()
         # 旧看板同样调用共享盘上的登记程序，不能把联合登记当成可搬走的普通清单。
         joint = dirs.get(_P.JOINT_KEY)
@@ -574,6 +574,13 @@ def _change_registration(a, p, root):
             if bad:
                 print("这条清单还有行在跑，跑它的主机不能按共享规矩收尾（%s）：等这几行跑完，或先 labmon queue kill，再登记成共享清单"
                       % "；".join("主机 %s %s" % hw for hw in bad), file=sys.stderr)
+                return 2
+        if getattr(a, "job_limit", None):
+            try:
+                locks.enter_context(_Q.list_lock(q_new, required=True))
+                _Q.check_pending_limits(q_new, a.job_limit)
+            except (_OPS._OpError, OSError) as exc:
+                print(str(exc), file=sys.stderr)
                 return 2
         for x in old:
             if x != f:
@@ -689,6 +696,7 @@ def main(argv=None):
     ap.add_argument("--gpus", help="add：只用这些卡（物理卡序号，逗号分隔）")
     ap.add_argument("--project", help="add：看板的项目 id（必写）；fit：按这个项目的历史估（缺省取同名任务最近一次的项目）；clean：仅清理该项目")
     ap.add_argument("--auto-expand", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--job-limit", type=json.loads, help=argparse.SUPPRESS)
     ap.add_argument("--expect-project", help="add / rm：在登记锁内核对这条清单所属的项目")
     ap.add_argument("--stop", help="add：暂停时怎么停：boundary（缺省，等当前任务跑完）/ term / file:<相对 ROOT 的路径>")
     ap.add_argument("--par", type=int, help="add：登记后通过唯一 op_queue_par 写入清单头 # labmon: par=N（1..%d 正整数，不读 .env）" % _P.PAR_MAX)

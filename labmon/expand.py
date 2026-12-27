@@ -58,7 +58,7 @@ def _key(row: dict) -> tuple:
 
 
 def _result(row: dict, status: str, reason: str) -> dict:
-    return {**{k: row.get(k) for k in _FIELDS}, "auto_expand": row.get("auto_expand") is True, "status": status, "reason": reason}
+    return {**{k: row.get(k) for k in _FIELDS}, **({"limits": row["limits"]} if row.get("limits") else {}), "auto_expand": row.get("auto_expand") is True, "status": status, "reason": reason}
 
 
 def _refused(row: dict, why: str) -> dict:
@@ -97,7 +97,7 @@ class _Scan:
                     if lane.get("root") and lane.get("queue"):
                         key = (e.get("worker_home") or e.get("home") or "").rstrip("/"), lane.get("project"), WP.list_key(lane["root"], lane["queue"])
                         self.signals[key].append((kind, lane.get("name"),
-                                                  (lane.get("jobs"), lane.get("held"), lane.get("requirements"), lane.get("par")),
+                                                  (lane.get("jobs"), lane.get("held"), lane.get("requirements"), lane.get("admission"), lane.get("par")),
                                                   lane.get("frozen"), lane.get("verify")))
         for x in snap.get("regs") or []:
             if x.get("standalone"):
@@ -134,11 +134,13 @@ class _Scan:
         elig = PO.joint_eligibility(project, ids, hosts=self.hs, pool_map=self.pm, snap=self.snap, scope=lambda _: sc)
         if any(h["id"] in sc.get("borrowed_hosts", ()) and CF.home_key(h) == PO._dom_key(home) for h in self.hs):
             raise CF.ConfigError("可能失去借用主机代领")
+        limits = {p: self.pm[p].get("max_job_min") for p in ids if self.pm[p].get("max_job_min")}
         unready = None
         for hid in elig["hosts"]:
             e = self.hosts.get(hid, {})
             caps = self.caps.get(hid, ())
-            if e.get("stale") or e.get("lan_off") or e.get("error") or not e.get("worker_up"):
+            # 限长清单由 limit_context 选择在线候选，登记协议仍须整池支持。
+            if not limits and (not e.get("worker_up") or not CF.host_online(e)):
                 unready = "池内 worker 未就绪"
             elif not WP.joint_capable(caps) or WC.EXPAND_CAP not in caps:
                 unready = "请先升级池内所有 worker，再扩池"
@@ -147,7 +149,13 @@ class _Scan:
                            for o in (e.get("status") or {}).get("overrides") or [])):
                 raise CF.ConfigError(_REASONS["paused"])
         epoch = [self.data["epochs"].get(k) for k in [*ids, "project:" + project]]
-        return dict(elig=elig, owner=owner, epoch=epoch, target_pools=ids, unready=unready)
+        ctx = {}
+        if limits and not unready:
+            try:
+                ctx = PO.limit_context(project, elig["hosts"], self.pm, self.hosts)
+            except CF.ConfigError as exc:
+                unready = str(exc)
+        return dict(elig=elig, owner=owner, epoch=epoch, limits=limits, context=ctx, target_pools=ids, unready=unready)
 
     def prepare(self, row: dict) -> dict | None:
         p, path, home = row["project"], row["path"], row["home"]
@@ -173,7 +181,7 @@ class _Scan:
             fences = QC.joint_fences(elig, row["root"], row["jobs"])
             row["elig"] = dict(elig, fences=fences)
             row["stamp"] = _digest(_key(row), row["owner"], row["epoch"], home, elig["hosts"], fences,
-                                   row["auto_expand"], row.get("stop"))
+                                   row["auto_expand"], row.get("stop"), row["limits"], row["context"])
         except (CF.ConfigError, QC.QueueError, U.Denied) as exc:
             return _result(row, "skipped", str(exc))
         if any(frozen or verify for _, _, _, frozen, verify in self.signals[home, p, path]):
@@ -187,7 +195,7 @@ class _Scan:
         for row in rows:
             reg = {k: row[k] for k in ("project", "root", "jobs")}
             reg.update(stop=row.get("stop"), joint=dict(id=uuid.uuid4().hex, version=1, pools=row["target_pools"]))
-            checks = dict(auto=row["auto_expand"], live=self.pm[row["pool"]]["active_hosts"])
+            checks = dict(**row["context"], auto=row["auto_expand"], live=self.pm[row["pool"]]["active_hosts"])
             if row.get("intent"):
                 checks["pause"] = row["intent"]["pause"]
             row["checks"] = checks
@@ -198,10 +206,16 @@ class _Scan:
                 row["retry"] = reply["refused"] == "error"
                 row["result"] = _refused(row, reply["refused"])
                 continue
-            row["revision"] = _digest(row["stamp"], reply["sig"])
+            row["revision"] = _digest(row["stamp"], reply["sig"], reply["specs"])
             row["checks"].update(sig=reply["sig"], specs=reply["specs"], state=reply["sig"][3])
-            for count, floor in reply["specs"]:
-                code, reason = PO.joint_capacity(self.hosts, row["elig"]["hosts"], count, floor, util.now())
+            for count, floor, *detail in reply["specs"]:
+                if row["limits"] and len(detail) != 2:
+                    row["result"] = _refused(row, "error")
+                    break
+                minutes, name = detail or (None, None)
+                code, reason = PO.joint_capacity(self.hosts, row["elig"]["hosts"], count, floor, util.now(),
+                                                 project=row["project"], name=name, admit_min=minutes,
+                                                 context=row["context"].get("job_limit"))
                 if code:
                     row["result"] = _result(row, "skipped", reason or "任务规格不匹配")
                     break
@@ -449,7 +463,7 @@ def _waiting(scan: _Scan) -> list[dict]:
             continue
         reason = scan.prepare(row)
         if reason:
-            if reason["status"] == "skipped" or row.get("stamp", intent["stamp"]) != intent["stamp"]:
+            if reason["status"] == "skipped" or (not row.get("unready") and row.get("stamp", intent["stamp"]) != intent["stamp"]):
                 cancelled.append(intent)
             continue
         if row["stamp"] != intent["stamp"]:

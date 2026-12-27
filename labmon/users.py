@@ -2717,7 +2717,7 @@ def _anon_waiting(w: dict, *, person=None, vis_hosts: set[str] | frozenset[str] 
         out["nofit_reason"] = nofit_reason
     if w.get("joint"):
         out["joint"] = True
-        if w.get("joint_status") in ("expected", "shared", "eligible", "nofit"):
+        if w.get("joint_status") in ("expected", "shared", "eligible", "nofit", "skipped"):
             out["joint_status"] = w["joint_status"]
     raw_sh = w.get("shared")
     if raw_sh:
@@ -3458,7 +3458,7 @@ def _clean_restricted_jobs(nst: dict, st: dict, own_set: set, own_run_names: set
                 own_qs.append(q)
         nst["queues"] = own_qs
     if isinstance(st.get("todo"), list):
-        nst["todo"] = [_clean_pool_refs(_clean_dependencies(t, own_set), vis_pools) for t in st["todo"]
+        nst["todo"] = [_clean_pool_refs(_clean_dependencies({k: v for k, v in t.items() if k != "admission"}, own_set), vis_pools) for t in st["todo"]
                        if isinstance(t, dict) and t.get("project") in own_set]
     if isinstance(st.get("plan"), dict):
         lanes = []
@@ -3553,12 +3553,13 @@ def _clean_admin_status(nst: dict, st: dict, own_set: set, raw_run: list, raw_ex
             if not isinstance(q, dict):
                 continue
             if isinstance(q.get("dur"), dict):
-                all_qs.append({**q, "dur": {k: v for k, v in q["dur"].items() if k in all_run_names}})
+                all_qs.append({**q, "dur": {k: {f: x for f, x in v.items() if f != "admit_min"}
+                                             for k, v in q["dur"].items() if k in all_run_names and isinstance(v, dict)}})
             else:
                 all_qs.append(q)
         nst["queues"] = all_qs
     if isinstance(st.get("todo"), list):
-        nst["todo"] = [t for t in st["todo"] if isinstance(t, dict)]
+        nst["todo"] = [{k: v for k, v in t.items() if k != "admission"} for t in st["todo"] if isinstance(t, dict)]
     if isinstance(st.get("plan"), dict):
         nst["plan"] = dict(st["plan"])
     if isinstance(st.get("voided"), list):
@@ -4005,6 +4006,9 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
         return p
     if my_pools is not None and acc is None and "pools" in c:
         c = dict(c, pools=[x for x in c["pools"] if x in my_pools])
+    if my_pools is not None and "pool_job_limits" in c:
+        limits = c["pool_job_limits"]
+        c = dict(c, pool_job_limits={i: n for i, n in limits.items() if i in my_pools} if isinstance(limits, dict) else {})
     if my_pools is not None and "joint_groups" in c:
         from . import pool as PO
         if "pool_groups" in c:

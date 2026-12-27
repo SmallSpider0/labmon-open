@@ -134,6 +134,31 @@ class SshAgentOpsParityTest(LargeTest):
         self.assertIsInstance(a_res, dict)
         return s_res, a_res
 
+    def test_job_limit_deployed_archive(self):
+        from labmon import state, util
+        from labmon.worker import pure
+
+        (link, home, _, root, _), _ = self._pair()
+        (home / "labmon_worker.py").write_bytes(W.worker_zipapp_bytes())
+        policy = dict(pool="p", max_job_min=30, job_limit_exempt_projects=[], job_limit_until=util.now() + 300)
+        policy["job_limit_revision"] = pure.limit_revision(policy)
+        directory = home / "hosts" / "a"
+        directory.mkdir(parents=True)
+        state.save_json(directory / "sched.json", policy)
+        target = dict(pool="p", limit=30, cards=[], revision=policy["job_limit_revision"])
+        spec = dict(root=str(root), jobs="q.txt", project="p",
+                    job_limit=dict(project="p", exempt=False, targets={"a": target}))
+        def add(m):
+            spec.update(items=[dict(name="item", line=f"item|true # gpus=0 est_min={m}")])
+            return link.op("queue_add", spec, ssh_fn=_local_ssh_exec)
+        with self.assertRaises(LK.LinkError) as err:
+            add(31)
+        self.assertEqual(err.exception.code, 409)
+        self.assertIn("时长", err.exception.msg)
+        self.assertNotIn("item|", (root / "q.txt").read_text())
+        accepted = add(30)
+        self.assertTrue(accepted["ok"], accepted)
+
     def test_all_12_ops_parity_between_ssh_and_agent(self):
         (ssh_lk, s_wh, s_dr, s_root, s_st), (ag, a_wh, a_dr, a_root, a_st) = self._pair(deploy_ssh=False)
         self._assert_list_and_add(ssh_lk, ag, s_root, a_root)

@@ -105,7 +105,7 @@
 | 93 | wait 活跃追踪 | `failures.retried` / `advance` / `obsolete` / `reconcile` / `_complete_lanes` / `_reject_cache` / `_compact` / `receipts` | [→](concepts/core.md#c93) |
 | 94 | 页面改动与管理员定向通知实验会话 | `records.tell`、`records.told`、`POST /api/admin/tell` | [→](concepts/core.md#c94) |
 | 95 | 资源估计 | worker `estimate`、`hist_index`、`peak_rows` | [→](concepts/worker.md#c95) |
-| 96 | 预计时长、同卡并发 `k` | worker `duration` | [→](concepts/worker.md#c96) |
+| 96 | 预计时长、同卡并发 `k` 与单格准入 | worker `duration` / `HistIndex` / `pure.admit_minutes` / `pure.job_limit_hit` | [→](concepts/worker.md#c96) |
 | 97 | 任务依赖 | `worker.pure.job_hints` / `dep_keys` / `clean_dep_pairs` / `clean_dep_lane` / `filter_todo_lanes` / `peer_dep_view` / `terminal_supersedes` / `pick_newer_pending` / `after_closure` / `par_window_blocks` / `PAR_WIN_DEADLOCK_MARK` / `DEAD_DEPS` / `lane_file_key` / `lane_authority_rank` / `dedup_lane_replicas` / `on_shared_disk` / `encode_deps_board` / `parse_deps_board` / `merge_dep_state` | [→](concepts/worker.md#c97) |
 | 98 | 成组起跑 | worker `hints` | [→](concepts/worker.md#c98) |
 | 99 | 准入判断与每卡显存下限 | `worker.pure.job_spec`、`worker.sched.card_need` / `place` | [→](concepts/worker.md#c99) |
@@ -117,7 +117,7 @@
 | 105 | 任务放行前等待时长 | worker `tick`、`launch` | [→](concepts/worker.md#c105) |
 | 106 | 调度卡、权重调节与竞争期配额条 | `overview.sched_view`、`users._clean_sched` | [→](concepts/pool.md#c106) |
 | 107 | 公平份额 | `config.pool_share_scope` / `pool.fair_policies` / `worker.pure.fair_chargeable` / `worker.sched.same_pool` / `Worker.hist_share`、`worker.pure.merge_spans` / `host_cards` / `card_share` / `allocated_cards` / `solo_gpu` / `job_util` / `gpu_shares` / `pick_share(strict_scope)` / `merge_pool_shares` / `person_use` / `fair_ranks` / `pool._fair_capacity` | [→](concepts/pool.md#c107) |
-| 108 | 调度设置下发与权重写回 | `config.priority_admins` / `config.sched` / `set_pool_member_weight` | [→](concepts/pool.md#c108) |
+| 108 | 调度设置下发、限长与权重写回 | `config.normalize_max_job_min` / `overview.job_limit_projects` / `config.priority_admins` / `config.sched` / `set_pool_member_weight` | [→](concepts/pool.md#c108) |
 | 109 | 目标暂停、项目级暂停/优先 | `config.set_target_pause` / `worker.pure.target_pause_hit` | [→](concepts/worker.md#c109) |
 | 110 | 看板写给 worker 的文件下发通道 | `worker.queue.joint_update` / `joint_queues`、`worker.pure.joint_authorized`、`overview._to_worker`，经 `overview.fetch`或 `link.link_for(h).put`下发 | [→](concepts/worker.md#c110) |
 | 111 | 分量推演与分池记账 | `worker.plan_view.topology`、`worker.pure.shared_components`、`worker.forecast_input.ForecastInput` / `_SimInputs` / `_BacklogInputs`、`worker.forecast_pool.backlog_sched` / `_BacklogRunner` / `_PoolLedger`、`fit` | [→](concepts/worker.md#c111) |
@@ -225,7 +225,7 @@
 | 213 | 统一主机传输适配层与唯一远端队列操作模块 | `labmon/link.py`、`lan.targets` | [→](concepts/worker.md#c213) |
 | 214 | 前端主机展示原语 | `common.js`、`hostCard` / `hostGpuBlock`、`hostDrawer` | [→](concepts/ui.md#c214) |
 | 215 | 全站统一存储展示组件 | `storage.js`（`storageBar`、`storageTrendSvg`、`storageOverviewCard`、`driveOwnerCard`、`driveTab`、`colabDriveResRow`、`colabDriveDrawer`） | [→](concepts/ui.md#c215) |
-| 216 | 排队去重、单池投影与规格阻塞 | `worker.plan_view.row_key`、`plan_view._handoff` / `QueueRows`、`pool.pool_queue_all` / `_visible_count` / `joint_capacity`、`worker.pure.joint_spec` / `wait_state` | [→](concepts/pool.md#c216) |
+| 216 | 排队去重、单池投影、时长与硬件阻塞 | `pool.limit_context` / `collect._joint_limits` / `worker.plan_view.row_key`、`plan_view._handoff` / `QueueRows`、`pool.pool_queue_all` / `_visible_count` / `joint_capacity`、`worker.pure.joint_spec` / `wait_state` | [→](concepts/pool.md#c216) |
 | 217 | Linux 看板进程 glibc 内存回收与 64 MiB arena 自诊 | `service.DEFAULT_MALLOC_ARENA_MAX` / `unit_text` / `_unit_has_arena_limit` | [→](concepts/core.md#c217) |
 | 218 | 单容器多卡模型并行运行时与异构混池调度收口 | `worker.pure.effective_excl` / `card_fit_rank` / `host_fit_rank` / `host_pref_ready` / `ANTI_FRAG_WAIT_S` / `shared_wait_tier` / `ext_other_vram_mb` / `ext_busy_cards` / `idle_gpu_cards` / `cfs_exempt_lane` / `SHM_MIN_GIB` / `shm_small_warn` | [→](concepts/pool.md#c218) |
 | 219 | 多卡主机与模型并行 GUI 展示 | `collect._enrich_job_gpu`、`common.js:gpuModelSummary` | [→](concepts/pool.md#c219) |

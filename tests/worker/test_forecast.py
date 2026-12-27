@@ -961,7 +961,7 @@ class DurationTest(SmallTest):
         self.assertEqual(self.m.duration(hist, {"name": "p1_sst2_bert_clean_s44", "project": "a1", "est_min": 30})["src"], "清单估时")   # 别的项目的记录不看
         self.assertIsNone(self.dur(hist, "p1_new"))                            # 没估时、没同类
         hist.append(self.rec("p1_hold_s42", 30.0, 900))
-        self.assertEqual(self.dur(hist, "p1_hold_s43", 900), {"min": 900, "src": "清单估时", "k": None, "cls": "p1_hold", "same": False,
+        self.assertEqual(self.dur(hist, "p1_hold_s43", 900), {"min": 900, "admit_min": 900, "src": "清单估时", "k": None, "cls": "p1_hold", "same": False,
                                                               "cut": 1080.0, "cut_src": "900 × 余量 1.2"})   # 占位任务：不看同类、不折算
         self.assertIsNone(self.dur(hist, "p1_hold_s43"))
         self.assertEqual(self.dur(hist, "p1_cifar_vit_clean_s44")["min"], 244.0)   # 没写估时：同类实际用时中位数
@@ -984,7 +984,7 @@ class DurationTest(SmallTest):
         self.assertEqual((round(d["min"], 6), d["src"]), (26.25, "同一清单近 4 个 实际/估时 ×1.05"))
         d = dur("y_k1", tag="solo", root=R, queue="q9")                     # 同 tag 只有 1 条不够，前缀、清单都没有：本项目的中位数，不按时长加权（加权是 ×2.0）
         self.assertEqual((round(d["min"], 6), d["src"]), (25 * 1.05, "本项目近 10 个 实际/估时 ×1.05"))
-        self.assertIsNone(dur("exp_m4_s1", tag="proj-b", root=R, queue="q1", est_min=None))   # 没写估时：借来的比例不给时长
+        self.assertEqual(dur("exp_m4_s1", tag="proj-b", root=R, queue="q1", est_min=None), dict(min=None, cut=None, admit_min=15))
         self.assertEqual(self.m.duration(hist, {"name": "exp_m4_s1", "project": "a1", "est_min": 25, "tag": "proj-b"})["src"], "清单估时")   # 别的项目的不借
         # #139：实际/估时 不在 [1/3, 3] 的，几个不同的同类都这么偏（一贯偏差）时照借；只有一个同类偏（#134 一次写错）不借
         lo = [self.rec("p_%d" % i, 1.0, 30, tag="probe") for i in range(3)]   # 三个不同的探针都 ×1/30
@@ -1223,7 +1223,7 @@ class DurationTest(SmallTest):
         d = self.dur(hist, "b_s9", 60, model="B")
         self.assertEqual((round(d["min"], 6), d["src"], d["same"]), (200.0, "别的型号 A 上同类近 5 次 实际/估时 ×3.33", False))
         self.assertEqual((round(d["cut"], 6), d["cut_src"]), (300.0, "200 × 余量 1.5"))
-        self.assertIsNone(self.dur(hist, "b_s9", model="B"))                    # 没写估时：别的型号的实际用时不直接用
+        self.assertEqual(self.dur(hist, "b_s9", model="B"), dict(min=None, cut=None, admit_min=200))  # 跨卡型只保留准入依据
         self.assertEqual(self.dur(hist, "z_1", 60, model="B")["src"], "本项目近 3 个 实际/估时 ×1.00")   # 别的名字：同型号的比值优先
         two = hist[:5] + [self.rec("c_s%d" % i, 200.0, 60, gpu="A") for i in range(3)]   # 别的名字、同型号没有：借别的型号的（偏 3 倍以上，要两个同类都这么偏）
         d = self.dur(two, "z_1", 60, model="B")
@@ -1346,7 +1346,7 @@ class DurationTest(SmallTest):
         (root / "jobs" / "q.txt").write_text("x_s3|true   # est_min=100\nnoest|true\n")
         q = self.m.load_queue({"_slug": "k", "root": str(root), "jobs": "jobs/q.txt", "project": "bp"})
         w.queue_durs([q])
-        self.assertEqual(w.durs["k"], {"x_s3": {"min": 60.0, "src": "同类近 2 次 实际/估时 ×0.60", "k": 0.6, "cls": "x", "same": True,
+        self.assertEqual(w.durs["k"], {"x_s3": {"min": 60.0, "admit_min": 100.0, "src": "同类近 2 次 实际/估时 ×0.60", "k": 0.6, "cls": "x", "same": True,
                                                 "cut": 72.0, "cut_src": "60 × 余量 1.2"}})
         r = {"key": "k", "kind": "queue", "name": "x_s3"}
         self.assertEqual(w.req_dur(r, cut=True), 72.0)                       # 截止前的准入看的：清单算好的 cut = 60 × DUR_MARGIN

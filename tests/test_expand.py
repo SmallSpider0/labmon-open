@@ -68,6 +68,83 @@ class ExpandTest(JointWorkers, LargeTest):
         self.assertTrue(self.m.confirm_claim(q, "first", self.a.host, 1, 123))
         return q, st
 
+    def test_limits_per_line(self):
+        self.add("mix", "vram=2 est_min=90")
+        self.refresh()
+        path = CF.hosts_file()
+        original = path.read_text()
+        def limit(value):
+            path.write_text(original.replace("[pools.B]", f"[pools.B]\nmax_job_min={value}"))
+            self.push()
+            snap = state.snapshot()
+            for e in snap["hosts"]:
+                if e["id"] in self.hosts.ws:
+                    e["status"].update(pure.limit_view(self.hosts.ws[e["id"]].policy()))
+            state.save_json(self.snapshot, snap)
+        limit(30)
+        item, = self.preview()
+        self.assertEqual(item["status"], "ready", item)
+        self.assertEqual(item["limits"], {"B": 30})
+        limit(60)
+        self.assertNotEqual(self.apply([item])[0]["status"], "expanded")
+        row, = self.preview()
+        self.assertEqual(self.apply([row])[0]["status"], "expanded")
+
+    def test_offline_limit_target(self):
+        self.add("mixed")
+        self.refresh()
+        path = CF.hosts_file()
+        path.write_text(path.read_text().replace("[pools.B]", "[pools.B]\nmax_job_min=30"))
+        self.push()
+        snap = state.snapshot()
+        for e in snap["hosts"]:
+            if e["id"] == self.b.host:
+                e["worker_up"] = False
+        state.save_json(self.snapshot, snap)
+        row, = self.preview()
+        self.assertEqual(row["status"], "ready", row)
+        self.assertEqual(self.apply([row])[0]["status"], "expanded")
+
+    def test_limit_reset_invalidates_preview(self):
+        self.add("pending", "vram=2 est_min=25")
+        self.refresh()
+        path = CF.hosts_file()
+        path.write_text(path.read_text().replace("[pools.B]", "[pools.B]\nmax_job_min=30"))
+        self.push()
+        snap = state.snapshot()
+        for e in snap["hosts"]:
+            if e["id"] == self.b.host:
+                e["status"].update(pure.limit_view(self.b.policy()))
+        state.save_json(self.snapshot, snap)
+        before, = self.preview()
+        self.assertEqual(before["status"], "ready")
+        rule = dict(project="demo", all_tags=True, dur=True, t=self.now-1)
+        state.save_json(self.home / "hist_reset.json", dict(rules=[rule]))
+        after, = self.preview()
+        self.assertNotEqual(before["revision"], after["revision"])
+        self.assertEqual(self.apply([before])[0]["status"], "skipped")
+
+    def test_preflight_move_and_add(self):
+        self.add("src", "vram=2 est_min=90")
+        self.add("dst")
+        src, dst = self.root / "src.txt", self.root / "dst.txt"
+        dst.write_text("other|true # vram=2 est_min=25\n")
+        self.refresh()
+        path = CF.hosts_file()
+        path.write_text(path.read_text().replace("[pools.A]", "[pools.A]\nmax_job_min=30"))
+        self.push()
+        snap = state.snapshot()
+        for e in snap["hosts"]:
+            if e["id"] == self.a.host:
+                e["status"].update(pure.limit_view(self.a.policy()))
+        state.save_json(self.snapshot, snap)
+        previous = src.read_text(), dst.read_text()
+        with self.assertRaisesRegex(queuectl.QueueError, "时长"):
+            queuectl.move_jobs(None, "demo", "pool:A", "src.txt", "pool:A", "dst.txt", ["second"])
+        with self.assertRaisesRegex(queuectl.QueueError, "时长"):
+            queuectl.add_jobs(None, "demo", "pool:A", "dst.txt", ["new|true # gpus=0 est_min=31"])
+        self.assertEqual((src.read_text(), dst.read_text()), previous)
+
     def test_classify_and_recheck(self):
         self.add("ready")
         self.add("model", "gpu=L4 vram=2")

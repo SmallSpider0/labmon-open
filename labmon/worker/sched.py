@@ -16,6 +16,7 @@ from . import measure as _M
 from . import keepalive as _K
 from . import deps as _DP
 from . import osutil as _OS
+from . import ops as _OP
 from . import pure as _P
 from .pure import _fin as _num_ok, fits_before, person_use
 from .pure import card_share  # noqa: F401 — 供推演和包入口复用
@@ -37,7 +38,7 @@ def wait_gpu_projs(reqs):
         n = r.get("name")
         if r.get("joint") or (isinstance(r.get("q"), dict) and r["q"].get("joint")):
             continue
-        if not p or not n or r.get("held") or r.get("dep") or r.get("hold") or _C.is_hold(n):
+        if r.get("code") in _P.JOB_LIMIT_CODES or not p or not n or r.get("held") or r.get("dep") or r.get("hold") or _C.is_hold(n):
             continue
         if r.get("ngpu", 1) > 0 or r.get("excl") == "host":
             out.add(p)
@@ -413,6 +414,10 @@ def reclaimed_job(y, t):
 def need_mb(vram_gib):
     """一张卡上要有这么多空闲显存（MB）才放：估计值另留 1 GiB。准入、推演、放不下的判断与 fit 共用这一处。"""
     return (vram_gib + 1) * 1024
+
+
+def card_fit(totals, count, floor):
+    return sum(1 for v in totals if v and (not floor or v >= need_mb(floor))) >= count
 
 
 def _card_cap(c):
@@ -965,6 +970,8 @@ def hold_until(S, cards, t, *, request=None):
 
 # 放不了的原因：同一个判定两种说法。真放行写全（给看板的等待表与事件），推演只要一句短的（plan 里 stuck 的“一直排不上，…”）。
 WHY = {
+    **{code: (info["label"], info["why"]) for code in _P.JOB_LIMIT_CODES for info in [_P.wait_state_info(code)]},
+    "job_policy": ("等待调度策略同步", "等待调度策略同步"),
     "pool_pause": ("%(note)s", "%(note)s"),
     "nofit_ram": ("放不下（要的比容器内存还大）",
                   "放不下：要内存 %(ram).0f GiB（%(src)s，另留 %(margin).0f），这台容器上限 %(limit).0f GiB%(taken)s，labmon 的任务全停也不够；换内存大的主机或拆小"),
@@ -1087,6 +1094,11 @@ def place(x, S, t, pre=None):
       推演里 S["gfirst"] 记下它最早何时放得下（Worker.gang_eta，写进 gang.json 给同伴）。组里有成员说不出何时能放行（until 为 None）的不留；放不下的放掉。
       一起开跑由 Worker.gang_commit（真放行）与 simulate（推演）在一轮 admit 之后看；
     - 两组在两台主机上互相留着对方要的资源时（各自先留了一个成员），按 (项目, 组名) 的先后，排在后面的组留的让给前面的组，两台判法一样，不会互相卡死。"""
+    code = _P.job_block(S.get("pol") or S, x)
+    if code:
+        S["code"] = code
+        S.get("gholds", {}).pop(x.get("key"), None)
+        return None, WHY[code][1], False
     gh, gk = S.setdefault("gholds", {}), (x["project"], x["gang"]) if x.get("gang") else None
     mine = gh.get(x["key"])
     held = [h for k, h in gh.items() if k != x["key"] and (h["gang"] == gk or not fits_before(t, x["dur"], h["until"]))]
@@ -1644,6 +1656,17 @@ def apply_charge(x, use=None, cuse=None, *, pol=None, S=None, cs=None, t=None, e
 def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None, cuse=None, contended=None, holds=None):
     """一轮放行的规则（tick 真放行、simulate 推演与 FitHost.queue_block 共用，规则只在这一处）。"""
     use, left, barrier, until, out = dict(use), list(reqs), None, False, []
+    rejected = []
+    if pol.get("max_job_min") or pol.get("claim") or pol.get("job_limit_error"):
+        left = []
+        for r in reqs:
+            code = _P.job_block(pol, r)
+            if code:
+                r["code"] = code
+                rejected.append((r, WHY[code][1], {}))
+            else:
+                left.append(r)
+        reqs = left[:]
     if holds is None:
         holds = {}
     pending = {k: h for k, h in holds.items() if not h.get("crash")}
@@ -1736,7 +1759,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             pending.clear()
             barrier, pos["barrier"], bpos = r, True, pos
         out.append((r, why, pos))
-    return out
+    return out + rejected
 
 
 def live_cpu_rows(running, cap, cards=()):
@@ -1772,17 +1795,19 @@ class HistIndex:
     - kv：各组最后一次有新行时的版本（四种键，加 ("ok", 项目)、("cls", 项目, 同类名)），推演的缓存键按本机排队行用到的组取（ver）。"""
 
     def __init__(self, rows, v=0, base=None):
+        self.admit = {}
         self.by, self.ok, self.ok_cls, self.ok_all, self.ok_host = {}, {}, {}, [], {}
         self._split, self._tiers, self._sr = {}, {}, {}
         self.est, self.est_dep, self.kv = {}, {}, {}
         self.v, self.base = v, base            # 跟到的 HistRows 版本（整份历史的 v、base；普通列表为 None）
         self.uid = next(_IXN)
         for h in rows:
+            _P.add_admit_sample(self.admit, h)
             ks = _C.hist_keys(h)
             for k in ks:
                 self.by.setdefault(k, []).append(h)
             _, proj, bn = ks[2]                    # name 键：(name, 项目, 同类名)
-            if h.get("min") and ran_ok(h) and not h.get("requeued"):
+            if _P._fin(h.get("min")) and h["min"] > 0 and ran_ok(h) and not h.get("requeued"):
                 self.ok.setdefault(proj, []).append(h)
                 self.ok_cls.setdefault((proj, bn), []).append(h)
                 if not _C.is_hold(h.get("name")):
@@ -1794,12 +1819,13 @@ class HistIndex:
         """新行归并进各组（按结束时刻，同一时刻排在已有的后面，与 HistRows.add 一致）；碰到的组记版本 v，用到它们的估计与分档缓存失效。"""
         touched, projs = set(), set()
         for h in rows:
+            _P.add_admit_sample(self.admit, h)
             ks = _C.hist_keys(h)
             for k in ks:
                 _ins(self.by.setdefault(k, []), h)
             touched.update(ks)
             _, proj, bn = ks[2]
-            if h.get("min") and ran_ok(h) and not h.get("requeued"):
+            if _P._fin(h.get("min")) and h["min"] > 0 and ran_ok(h) and not h.get("requeued"):
                 _ins(self.ok.setdefault(proj, []), h)
                 _ins(self.ok_cls.setdefault((proj, bn), []), h)
                 if not _C.is_hold(h.get("name")):
@@ -1926,6 +1952,82 @@ def hist_index(hist, resets=None, *, dur=False):
     ix = HistIndex(hist_after_reset(hist, resets, dur=dur) if resets else hist, *((hist.v, hist.base) if rows_v else (0, None)))
     _HIDX[k] = (sig, hist, resets or None, ix)
     return ix
+
+
+def limit_policy(sched, d, persist=True):
+    """保护标记跨重启保留，只有新版看板下发有效策略才能解除。"""
+    path = str(sched) + ".limit"
+    previous = _C.read(path, "")
+    guarded = "max_job_min" in d or any("max_job_min" in c for c in d.get("claim", ()))
+    if not (previous or "job_limit_revision" in d or guarded):
+        return {}
+    last = int(previous) if previous.isdecimal() and len(previous) <= 16 else 0
+    if not _P.valid_limit(d, _C.time.time()) or d["job_limit_until"] < last:
+        if persist and not previous:
+            _C.write(path, "0")
+        return dict(job_limit_error=True, allowed_projects=[], claim=[], joint=[])
+    if persist and guarded:
+        stamp = str(int(d["job_limit_until"]))
+        if previous != stamp:
+            _C.write(path, stamp)
+    elif persist and previous:
+        os.unlink(path)
+    return {k: v for k, v in _P.limit_view(d).items() if k != "claim"}
+
+
+def limit_history(ctx, cache=None):
+    """限长操作按需读取已部署的共享历史。轻量代办不另实现水印和索引。"""
+    if _P.JOB_LIMIT_CAP not in _C.CAPS:
+        raise ValueError()
+    project = ctx["project"]
+    for host, target in ctx["targets"].items():
+        if not target["limit"] and not target["revision"]:
+            continue
+        raw = _C.read(_C.Paths(host).sched, strict=True)
+        if raw is None:
+            raise ValueError()
+        d = json.loads(raw)
+        if not _P.valid_limit(d, _C.time.time()) or d["job_limit_revision"] != target["revision"]:
+            raise ValueError()
+        rule = _P.job_policy(d, {"shared": target["pool"]})
+        if (_P.project_hit(_P.allowed_projects(d, False), project)
+                or rule.get("max_job_min") != target["limit"] or (target["limit"] and
+                (project in rule.get("job_limit_exempt_projects", ())) != ctx["exempt"])):
+            raise ValueError()
+    # 同批复用增量读取，锁内仍检查历史文件和水印变化。
+    cache = {} if cache is None else cache
+    rows = _C.load_hist(cache.setdefault("history", {}))
+    if rows is not None:
+        cache["rows"] = rows
+    resets = _C.load_hist_resets(cache.setdefault("resets", {}))
+    if resets is not None:
+        cache["rules"] = resets
+    return hist_index(cache.get("rows", []), cache.get("rules"), dur=True).admit
+
+
+def accepts_job(ctx, hints, minutes):
+    return any(_P.job_limit_hit(target["limit"], ctx["exempt"], False, minutes) is None
+               and card_fit(target["cards"], hints["ngpu"], hints["vram"]) for target in ctx["targets"].values())
+
+
+def check_limits(ctx, lines):
+    if not ctx:
+        return
+    try:
+        groups = limit_history(ctx)
+    except (ImportError, AttributeError, OSError, TypeError, ValueError, KeyError) as exc:
+        raise _OP._OpError(409, "请升级 worker 并等待时长策略和历史同步") from exc
+    bad = []
+    for name, cmd in lines:
+        if _P.is_hold(name):
+            continue
+        hints = _P.job_hints(cmd)
+        minutes = _P.admit_minutes(groups, dict(hints, project=ctx["project"], name=name))
+        if not accepts_job(ctx, hints, minutes):
+            bad.append(name)
+    if bad:
+        raise _OP._OpError(409, "%d 条任务没有同时满足硬件与单格时长上限的主机，请核实 est_min 或改投其他池（%s）" %
+                       (len(bad), "、".join(bad[:5])))
 
 
 def hist_after_reset(rows, resets, *, dur=False):
@@ -2119,9 +2221,7 @@ def cpu_shrink(n, rows):
     return m if n - m >= _C.CPU_SPARE_MIN else None
 
 
-def ran_ok(h):
-    """一条用量记录是不是跑成功的：退出码 0，或拿不到退出码的单元（kind slot、rc 为空）。duration 只认它；estimate 的近 HIST_N 次窗口按它数（peak_rows）。"""
-    return h.get("rc") == "0" or (h.get("rc") is None and h.get("kind") == "slot")
+ran_ok = _P.ran_ok
 
 
 def trusted(q):
@@ -2492,7 +2592,22 @@ def fallback_run_end(j, now, hist, host=None, model=None, pol=None, sus=0.0, res
     return now + _C.overrun_left(max(0.0, now - float(t0) - sus_v))
 
 
-def duration(hist, r, model=None, k=1, run=None, deps=None, host=None, resets=None):
+def duration(hist, r, model=None, k=1, run=None, deps=None, host=None, resets=None, *, require_eta=False):
+    """保留未按申报或卡型换算的准入依据，截止和 ETA 沿用原估时。"""
+    ix = hist_index(hist, resets, dur=True)
+    evidence = _P.admit_minutes(ix.admit, r, deps)
+    e = r.get("est_min")
+    if e is not None and not (_P._fin(e) and e > 0):
+        r = dict(r, est_min=None)
+    d = _duration(ix, r, model, k, run, deps, host)
+    if d is None:
+        # 跨型号或只有标签实测时可能仍无可信 ETA，绝不能把准入上界记作计费、截止或预测。
+        return None if require_eta or not evidence else dict(min=None, cut=None, admit_min=evidence)
+    d["admit_min"] = evidence
+    return d
+
+
+def _duration(ix, r, model, k, run, deps, host):
     """任务要跑多久（分钟，中间值）：看板的预计时间与截止前的准入共用这一处。r 是请求（项目、名字、est_min，有的再带 tag、清单 root + queue）。依次看：
     - 同型号的同类（项目 + 去掉种子编号的名字）跑成功过的（same_dur）；
     - 同型号（含全池汇聚）同类在跑按日志进度估的总时长（run）；
@@ -2503,7 +2618,6 @@ def duration(hist, r, model=None, k=1, run=None, deps=None, host=None, resets=No
     cls, proj, e = _C.base_name(r["name"]), r["project"], r.get("est_min")
     if _C.is_hold(r["name"]):
         return _est_dur(cls, e, _C.DUR_MARGIN) if e else None
-    ix = hist_index(hist, resets, dur=True)
     if deps is not None:
         deps.add(("cls", proj, cls))
     d = same_dur(ix.cls(proj, cls, model), r, e, k, model=model, host=host)
@@ -2810,6 +2924,7 @@ def override_reason(overrides, r, now, kinds, dur=(None, None), block=None, fore
 
 
 class SchedMixin(_C.WorkerHomeMixin):
+    p: _C.Paths
     host: str
     ovr: list
 
@@ -3112,7 +3227,7 @@ class SchedMixin(_C.WorkerHomeMixin):
         mq = getattr(self, "_mem_quota_gb", None)
         mem_cap = float(mq) if (mq is not None and mq > 0 and m.get("limit") and float(mq) < float(m["limit"])) else None
         snap_gp = [g for g in gp if not (can_reclaim and g.get("owner") == "keepalive" and self.ka_card_reclaimable(u2i.get(g.get("uuid")), ks))]
-        return {"cards": cards, "gpu_blocked": bool(live.get("gpu_blocked")), "ngpus": max(len(info), len(cards)), "os": host_info.get("os"), "limit": m.get("limit"), "mem_anon": m.get("anon"),
+        return {"pol": _P.limit_view(getattr(self, "_job_pol", {})), "cards": cards, "gpu_blocked": bool(live.get("gpu_blocked")), "ngpus": max(len(info), len(cards)), "os": host_info.get("os"), "limit": m.get("limit"), "mem_anon": m.get("anon"),
                 **({"mem_cap": mem_cap} if mem_cap is not None else {}),
                 "oom_kill": m.get("oom_kill"), "ram_oom_cool": (getattr(self, "ram_oom_until", 0.0) or 0.0) > now,
                 "ram_shrink_off": self.ram_shrink_off_reason(now), "room": mem_room, "margin": mem_margin,
@@ -3135,7 +3250,7 @@ class SchedMixin(_C.WorkerHomeMixin):
         """在跑与单元估时。公平份额对在跑任务的预记始终取完整历史。"""
         if r.get("kind", "queue") == "queue":
             return (self.dur_k(r, for_share=True) if for_share else self.dur_k(r))(k)
-        return duration(self.hist, r, self.model(), k, host=self.host,
+        return duration(self.hist, r, self.model(), k, host=self.host, require_eta=True,
                         resets=None if for_share else getattr(self, "hist_resets", None))
 
     def req_dur(self, r, k=None, src=False, cut=False, *, now=None):
@@ -3218,6 +3333,7 @@ class SchedMixin(_C.WorkerHomeMixin):
                 d = self.dur_k(mine[n][0], dd)(mine[n][1]) if n in mine else self.dur_k(dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"]), dd)(kn)
                 if d:
                     out[n] = dict(d, min=round(d["min"], 1))
+                h["admit_min"] = d.get("admit_min") if d else _P.admit_minutes(ixd.admit, dict(h, project=q["project"], name=n))
                 k = (q["key"], h["tag"], _C.base_name(n), h["ram"], h["vram"], h["cpus"])      # 同类任务的估计一样，清单长时省得每个都扫一遍历史
                 if k not in memo:
                     memo[k] = estimate(self.hist, dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"]),
@@ -3282,7 +3398,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             c = self.durk.get(ck + (k, m_eff, h_eff))
             if c is None or c[0] != ix.uid or ix.ver(c[1]) != c[2]:   # 用到的组有了新行才重算（#612）
                 dp = set()
-                d = duration(self.hist, x, m_eff, k, run, deps=dp, host=h_eff, resets=rs)
+                d = duration(self.hist, x, m_eff, k, run, deps=dp, host=h_eff, resets=rs, require_eta=True)
                 c = self.durk[ck + (k, m_eff, h_eff)] = (ix.uid, dp, ix.ver(dp), d)
             if deps is not None:
                 deps.update(c[1])
@@ -3333,7 +3449,7 @@ class SchedMixin(_C.WorkerHomeMixin):
                         e = now + cr
             end = e
         else:
-            end = j["t0"] + sus + d * 60 if d is not None else None
+            end = j["t0"] + sus + d * 60 if isinstance(d, (int, float)) else None
         if end is None or end > now:
             return end
         if marks is not None and not hold:
@@ -3341,7 +3457,7 @@ class SchedMixin(_C.WorkerHomeMixin):
         return now if hold and _DP.dep_keys(j) else now + _C.overrun_left(max(0.0, now - j["t0"] - sus))
 
     # ---- 调度设置与公平份额 ----
-    def policy(self):
+    def policy(self, *, persist=True):
         """调度设置：看板写来的 sched.json（用户级主机清单的 [sched]），没写的用缺省（POLICY）。返回 {cap 秒, hl 秒, w {项目: 权重}, own {项目: 人员键},
         pw {人员键: 权重}, pool, pool_hosts, claim, standalone, disk_warn_gb, disk_stop_gb, disk_quota_gb}。
         pool_hosts 限定同伴与缺池标记的旧账，已标记的用量跟随任务开跑时的池。
@@ -3351,14 +3467,19 @@ class SchedMixin(_C.WorkerHomeMixin):
             d = json.loads(_C.read(self.p.sched, "{}") or "{}")
         except ValueError:
             d = {}
+        if not isinstance(d, dict) or not isinstance(d.get("claim", []), list) or not all(
+                isinstance(c, dict) for c in d.get("claim", [])):
+            d = {"job_limit_revision": "invalid"}
         # 独立模式只决定跨机共享能力。公共资源根由 WorkerHomeMixin 按启动环境读取。
         if "standalone" in d:
             self._sched_standalone = bool(d.get("standalone"))
         st = self.local_home()
-        own = d.get("owner") if isinstance(d.get("owner"), dict) else {}
-        pw_raw = d.get("person_weight") if isinstance(d.get("person_weight"), dict) else {}
+        def _mapping(key):
+            value = d.get(key)
+            return value if isinstance(value, dict) else {}
+
         pw = {}
-        for k, v in pw_raw.items():
+        for k, v in _mapping("person_weight").items():
             if k and _num_ok(v) and 0 < v <= 1000:
                 fv = float(v)
                 if abs(fv - 1.0) >= 1e-9 or (d.get("pool") and not st):
@@ -3373,8 +3494,8 @@ class SchedMixin(_C.WorkerHomeMixin):
                 return default
         out = {"cap": float(d["wait_cap_min"]) * 60 if d.get("wait_cap_min") else _C.POLICY["cap"],
                "hl": float(d["half_life_h"]) * 3600 if d.get("half_life_h") else _C.POLICY["hl"],
-               "w": {str(k): float(v) for k, v in (d.get("weight") or {}).items()},
-               "own": {str(k): str(v) for k, v in own.items() if v},
+               "w": {str(k): float(v) for k, v in _mapping("weight").items()},
+               "own": {str(k): str(v) for k, v in _mapping("owner").items() if v},
                "pw": pw}
         if d.get("renew_window"):
             out["renew_window"] = d["renew_window"]
@@ -3453,6 +3574,8 @@ class SchedMixin(_C.WorkerHomeMixin):
                 cq = None
             if cq is not None and cq > 0:
                 out["cpu_quota"] = cq
+        out.update(limit_policy(self.p.sched, d, persist))
+        self._job_pol = out
         return out
 
     def cards(self, ngpu, vram_gib, excl, util=None):
@@ -3890,7 +4013,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             if j.get("io_sus") or _C.is_hold(j["name"]):
                 continue
             d = duration(self.hist, {"name": j["name"], "project": j.get("project"), "est_min": j.get("est_min"), "kind": j.get("kind", "queue")}, self.model(),
-                         self.k_of(j), resets=getattr(self, "hist_resets", None))  # 按它自己的同卡并行数比：挤着跑的不和单跑的记录比（#86）
+                         self.k_of(j), resets=getattr(self, "hist_resets", None), require_eta=True)  # 按它自己的同卡并行数比：挤着跑的不和单跑的记录比（#86）
             if not d or not d["same"] or now - j["t0"] < _C.SLOW_RATIO * d["min"] * 60:
                 continue
             j["io_sus"] = round(now)

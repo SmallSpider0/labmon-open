@@ -48,7 +48,8 @@ if bad or not d or d['holder'] != me or not 0 <= now - d['renew'] < d['ttl']:
     sys.exit(3)
 from worker import queue
 req = json.load(sys.stdin)
-if (req["op"] == "batch" and not hasattr(queue, "_joint_batch") or
+if (any(i.get("job_limit") for i in req.get("items", [req])) and not hasattr(queue, "check_pending_limits") or
+        req["op"] == "batch" and not hasattr(queue, "_joint_batch") or
         req["op"] in ("register", "remove") and not hasattr(queue, "_joint_remove_states")):
     print(json.dumps({"refused": "upgrade"}))
 else:
@@ -65,6 +66,7 @@ else:
     if reply.get("refused"):
         raise _Rejected({
             "upgrade": "请先让管理员升级共享盘上的 worker，再重试登记或移除",
+            "job_limit": "暂无同时满足硬件与时长的执行池，请核实 est_min 和策略同步状态",
             "model": WP.JOINT_ERRORS["model"],
             "unknown": "未完成任务缺少每卡显存声明，请填写 vram",
             "paused": "请先核实并解除原清单暂停",
@@ -229,6 +231,7 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
         key = WP.list_key(root, jobs)
         pending = disk.setdefault("registering", {})
         action = "new" if create else "add"
+        limits = {} if batch else PO.limit_context(project, elig["hosts"], CF.pools(), {e["id"]: e for e in snap.get("hosts") or ()})
         requested_par = WP.list_par(create["jobs_text"]) if create else par
         item = pending.get(key)
         if item:
@@ -256,7 +259,7 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
             _save(index)
         try:
             reply = _exchange(home, dict(op="register", reg=reg, fences=fences, env_from=env_from,
-                                         create=create, source=item["source"], par=par))
+                                         create=create, source=item["source"], par=par, **limits))
         except _Rejected:
             del pending[key]
             _save(index)

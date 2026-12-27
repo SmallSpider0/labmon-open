@@ -7,7 +7,7 @@ description: Unified workflow for running formal research experiments on labmon-
 
 # Unified Lab Compute Experiment Guide
 
-The CLI tool is `labmon` (configured via `~/.config/labmon/client.toml`). A project's own `AGENTS.md` takes precedence over this guide.
+Use `labmon` (`~/.config/labmon/client.toml`). Project `AGENTS.md` takes precedence.
 
 Skip snapshot hashing and step-by-step confirmations.
 
@@ -33,16 +33,16 @@ Skip snapshot hashing and step-by-step confirmations.
 - Leave platform operations, leases, borrowing, weights and priority to users. Never edit `[sched]`. After reboot the dashboard restarts `worker = "auto"`; otherwise run `labmon worker start <host>`.
 
 ## First-time setup and project onboarding
-For installation, sign-in, registration, smoke tests, cleanup or an existing project audit, read [onboarding.md](onboarding.md).
-Reuse one project per topic across runs, ablations and sweeps. Check for it first; never duplicate it or copy `monitor.toml`.
+For setup, login, registration, smoke tests, cleanup or audits see [onboarding.md](onboarding.md).
+Check first. Reuse one project per topic across runs, ablations and sweeps. Never clone it or copy `monitor.toml`.
 
 ## Unified experiment workflow
 
 1. Run `labmon host list [--project <id>]` (alias `labmon hosts`). Respect project scope, recheck after `page:compute:` and apply tags below. SCM “Lease until” means periodic renewal (default 7 days). Container and local disk reset; Shared Drive persists. Restore with `needs=`.
 2. Read [lists.md](lists.md) before writing scripts. Check roots and `$LABMON_SHARED`. Shared lists require `needs=` or rebuild guards for local dependencies. Pin unique files to one host.
-   - `gpus=N` stays on one host. For multiple Shared Drive hosts use `pool[:<id>]` or `domain`. Scale via `labmon worker fit … --list` then `labmon queue par` without splitting lists. Keep CPU summaries with training.
-   - 优先复用已有清单。新建用 `pool` 自动选池，跨盘指定 `pool:<id>` 或 `domain --pools A,B`。联合清单自动选池，普通项目先用常规池，管理员项目先用管理员优先池，忙时可在其他池运行。后续沿用回执入口。核对 `gpus`/`vram`，并发只调 `par`，不轮询搬任务。
+   - 复用清单和回执入口。共享盘用 `pool` 自动选池，跨盘用 `pool:<id>` 或 `domain --pools A,B`。联合清单中，普通项目先用常规池，管理员项目先用管理员优先池，忙时可在其他池运行。核对 `gpus`/`vram`，`gpus=N` 限单机。先跑 `labmon worker fit … --list`，再用 `labmon queue par` 调并发，不拆清单、不轮询搬任务。CPU 汇总与训练同清单。
    - Order across workers via `after=`/`afterany=` (push instances may be upstream); use `gang=group:count` for multi-host DDP.
+   - 共有池设 `max_job_min` 时逐行如实填 `est_min`（分钟），同项目同标签或同族近期成功实测也计入。`job_time_unknown` 补时长，`job_too_long` 拆短或换可接收的授权池。联合清单逐行核硬件和时长，扩池先跑 `labmon pool expand --preview`。
 3. Tar-sync code, then `labmon queue new / add / rm / par / retry`. See [queue move and worker add](lists.md#advanced-and-appendix).
 4. Background `labmon wait -c monitor.toml [--job <name>]`. Exit 1: **reattach first, resolve every [alert](alerts.md) this turn**. 0/4 finishes; 5: `labmon update` (source install exits 3: git pull).
 5. Use `labmon status [project]` for simulated ETA, never extrapolate `est_min`. Inspect with `labmon worker status`, `labmon disk [--me]` and `labmon records [--full]`. Yield with `labmon pause/resume`. Clean via `labmon worker clean`.
@@ -59,7 +59,7 @@ Check `labmon host list` and `labmon status` before submission:
 
 | Tag in `labmon host list` | Extra step / difference |
 |---|---|
-| (none) | Default persistent Shared Drive lab host; **GPU idle keepalive** is managed by the worker — do not touch it. |
+| (none) | Persistent Shared Drive host. Leave **GPU idle keepalive** to the worker. |
 | `Pool · <name>` (exclusive / open) | Register via `pool` and operate via the returned `pool:<id>` or `domain` (exclusive pools disallow direct single-host submission). `par=N` covers the whole pool; `--gpus` and `gang=` are disallowed. Sync code via the entry SSH host. |
 | `From <who>` / `Borrowed` | Borrowing/returning is controlled on the dashboard. When on the same Shared Drive with no special hardware or multi-GPU needs, **submit to `pool[:<id>]` and raise `par` instead of adding a direct borrowed-host list** (the borrowed host claims jobs automatically and returns cleanly). Use a direct list only for different storage, unique hardware, or `gang=`/`--gpus`. The worker handles the owner's **GPU idle keepalive**. |
 | `Personal` / `Personal · Shared` | Available to the owner and invited members; owner has non-preemptive priority. Optional `--cpu-quota`/`--mem-quota`/`--vram-quota` prevent desktop lag. Running in place on a private local machine requires `--allow-outside-root`. |

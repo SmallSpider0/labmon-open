@@ -134,6 +134,8 @@ def _init_ufull(S, jobs, uf_cards, limit=None):
 
 def _dyn_wpar_allowed(cand, S_probe, cur_n=None):
     """CFS 限流空卡豁免核验（#889/#920）。"""
+    if _P.job_block(S_probe.get("pol") or {}, cand):
+        return None, False
     wl = cand.get("wpar_lim")
     if wl is None:
         return cand["allowed"], True

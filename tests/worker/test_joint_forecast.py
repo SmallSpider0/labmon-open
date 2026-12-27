@@ -342,6 +342,21 @@ class SpilloverTest(SmallTest):
             pools={"B": ledger(policy("B", admin_prio=True, owner_projects=["q"]))},
             host_pool={"a": "A", "b": "B"}, **kw)
 
+    def test_limit_with_shared_usage_and_preference(self):
+        scope = dict(pools=["A", "B"], hosts={"A": ["a"], "B": ["b"]}, revision="v1")
+        for project, minutes, want in (("p", 10, "a"), ("p", 11, "b"), ("q", 10, "b")):
+            jobs = [lane("k", project, [task("x", admit_min=minutes)])]
+            a = policy("A", admin_prio=False, fair_scope=scope, max_job_min=10)
+            b = policy("B", admin_prio=True, owner_projects=["q"], fair_scope=scope, max_job_min=20)
+            runner = forecast_pool._BacklogRunner(
+                T, jobs, {h: view((0, 40)) for h in "ab"}, pol=a,
+                pools={"B": ledger(b)}, host_pool={"a": "A", "b": "B"})
+            runner._tick(T, [].append)
+            self.assertEqual([(j["host"], j["t0"]) for j in runner.out], [(want, T)])
+            shares = runner._shares(T, runner._partition([]))
+            self.assertIs(shares[runner.local][0], shares[runner.books["B"]][0])
+            self.assertEqual(sum(len(book.active_sim) for book in runner.books.values()), 1)
+
     def test_both_orders_and_sticky_position(self):
         for projects in ("pqp", "qpq"):
             lanes = [lane(str(i), p, [task(str(i))]) for i, p in enumerate(projects)]

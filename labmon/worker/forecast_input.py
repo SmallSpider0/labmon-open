@@ -164,7 +164,7 @@ def _room_events(raw):
         for job in lane[-1]:
             job[2:5] = [None] * 3
             job[7:9] = [None] * 2
-            job[10] = {k: val for k, val in (job[10] or {}).items() if k in ("g", "d", "da", "nm")}
+            job[10] = {k: val for k, val in (job[10] or {}).items() if k in ("g", "d", "da", "nm", "am")}
     if v.get("ext_reg"):
         v["ext_reg"] = v["ext_reg"][4:]
     return v
@@ -345,6 +345,7 @@ def _source_policy(worker, pid, members, pol, hosts) -> dict:
                   own=(st.get("shared_room") or {}).get("owners", pol.get("own", {})),
                   w=sh.get("weight", pol["w"]), pw=sh.get("person_weight") or {},
                   admin_prio=sh.get("admin_prio"), owner_projects=sh.get("owner_projects") or [])
+    policy.update(_P.limit_view(st))
     for k in ("fair_scope", "fair_epoch", "fair_exempt_projects", "fair_legacy_projects"):
         if k in sh:
             policy[k] = sh[k]
@@ -645,6 +646,9 @@ def _forecast_plan_key(fc):
 
     key.update({
         "todo": fc.events["todo"],
+        "job_limits": (base.get("pol"), tuple(sorted((h, st.get("job_limit_revision"), st.get("job_limit_error"))
+                                                    for h, st in fc.hosts.items()
+                                                    if st.get("job_limit_revision") or st.get("job_limit_error")))),
         "ka": fc.events["ka"],
         "unacct": fc.events["unacct"],
         "allow_shared_gpu": fc.events["allow_shared_gpu"],
@@ -915,13 +919,14 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
     wait = [r for r in reqs if r["key"] not in w.running]
     events, ctx, shared, share = _forecast_samples(w, queues, wait, now, pol)
     base = w.snapshot(limits, gp=w.gp, now=now)
+    base["pol"] = _P.limit_view(pol)
     base["par_t"] = {k: w.par_t[k] for k in ctx["lvl"] if k in w.par_t and w.par_t[k] + _C.PAR_STEP_S > now}
     events["par_step"] = tuple(sorted(base["par_t"].items()))
     requests = tuple(w.as_job(r, now) for r in sorted(wait, key=lambda x: x["key"]) if r.get("est"))
     resume = _P.renew_resume(w.ovr, pol.get("renew_window"))
     reg = _build_ext_reg(base, now, ctx["ext_prof"], g_whole=bool(ctx["g_whole"]), cut=w.cutoff(),
                          keep=w.keep(), other=w.other, owner_extra=ctx["g_gpus"])
-    peers = {h: dict({k: st[k] for k in ("pool_holds", "disk_gate", "gate", "overrides", "t") if k in st},
+    peers = {h: dict({k: st[k] for k in ("pool_holds", "disk_gate", "gate", "overrides", "t", "job_limit_revision", "job_limit_error") if k in st},
                      shared_room=peer_room(st)) for h, st in w.peer_st.items()}
     epoch = (getattr(w, "plan_meta", None) or {}).get("planner_epoch", getattr(w, "_prev_plan_epoch", 0))
     for h in set(ctx["members"]).union(*ctx["speers"].values()):

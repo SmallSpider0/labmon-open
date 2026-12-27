@@ -1252,6 +1252,8 @@
   "feat_pool_host_pref_desc": "同一登记的消费者均支持时，按项目优先选择执行池",
   "feat_pool_fair_scope_label": "同盘公平份额互通",
   "feat_pool_fair_scope_desc": "共有池成员可互通公平用量，另需组内在用 worker 均声明互通协议",
+  "feat_pool_job_limit_label": "单格任务时长上限",
+  "feat_pool_job_limit_desc": "共有池成员和代领主机按执行池限制新任务时长",
   "feat_pool_claim_label": "共享清单逐行认领",
   "feat_pool_claim_desc": "从算力池或同盘域（domain）共享队列自动逐行认领任务",
   "feat_quiet_offline_label": "离线静默",

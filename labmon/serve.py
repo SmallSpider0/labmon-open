@@ -161,7 +161,7 @@ from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, UI_VERSI
 from . import dist as DI
 from . import service as S
 from . import escalate as ES, push as PS
-from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, set_pool_member_weight, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
+from .config import STALE_S, normalize_max_job_min, ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, set_pool_member_weight, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       events_sig, log_events, project_events_sig, project_timeline_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
@@ -4470,10 +4470,28 @@ class Handler(BaseHTTPRequestHandler):
                 raise U.Denied(400, "auto_renew 要是布尔值或留空")
             extra_kw["auto_renew"] = ar
         snap = snapshot()
-        old_pm = list_pools()
-        U.need_pool_manage(who, old_pm.get(pid, {}))
-        out = save_pool(pid, label=label, hosts=hosts_in, members=members_in, exclusive=exclusive,
-                        create=create, by=who.name, snap=snap, **extra_kw)
+        with HOSTS_LOCK:
+            old_pm = list_pools()
+            old = old_pm.get(pid, {})
+            U.need_pool_manage(who, old)
+            if "max_job_min" in body:
+                try:
+                    extra_kw["max_job_min"] = normalize_max_job_min(body["max_job_min"], old.get("owner"))
+                except ConfigError as exc:
+                    raise U.Denied(400, str(exc)) from exc
+            prev = old.get("max_job_min")
+            limit = extra_kw.get("max_job_min", prev)
+            if limit and (not prev or limit < prev or set(hosts_in) - set(old.get("hosts", ()))):
+                entries = {e["id"]: e for e in (snap or {}).get("hosts", ())}
+                affected = set(hosts_in) | {h for h, e in entries.items()
+                                            if pid in ((e.get("status") or {}).get("shared_pools") or ())}
+                if (any(not PO.limit_capable(entries.get(h, {})) for h in affected)
+                        or (affected and snap.get("t") and _now() - snap["t"] >= STALE_S)):
+                    raise U.Denied(409, "请先升级相关 worker 并等待在线确认")
+            out = save_pool(pid, label=label, hosts=hosts_in, members=members_in, exclusive=exclusive,
+                            create=create, by=who.name, snap=snap, **extra_kw)
+            if limit or prev:
+                out.update(max_job_min=limit, job_limit_status="pending" if out.get("changed") else "unchanged")
         pm = list_pools()
         previous = ((snap or {}).get("pool") or {}).get("pools") or ()
         out["share_state"] = next((p.get("share_state", "pending") for p in previous if p.get("id") == pid), "pending")
