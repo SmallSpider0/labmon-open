@@ -436,3 +436,41 @@ class HostProjectionTest(MediumTest):
         self.assertIs(get_type_hints(EP._agent_host_cfg)["return"], CP.HostConfig)
         self.assertIs(get_type_hints(U._clean_host)["return"], U.HostView)
         self.assertFalse({"users", "ssh_key_fp", "local_dir", "worker_home", "dep_last", "clock_skew"} & get_type_hints(U.HostView).keys())
+
+    def test_host_short_config_and_projection(self):
+        """#1856 主机短名配置归一化、写回保留、monitor.toml 覆写与真实上游快照透传。"""
+        from labmon import collect as CL, pool as PO, queuectl as QC
+        toml_text = HOSTS + '\n[[hosts]]\nid = "node-long"\nssh = "u@192.0.2.9"\nlabel = "节点八（A6000）"\nshort = "  n08  "\n[[hosts]]\nid = "node-blank"\nssh = "u@192.0.2.10"\nshort = "   "\n'
+        state.write_atomic(CF.hosts_file(), toml_text)
+        with self.assertRaises(CF.ConfigError):
+            CF.host_defaults({"id": "bad", "short": 123})
+        CF.edit_host("node-long", {"lease_until": "2027-01-01 00:00"}, "测试保留 short")
+        by_id = {h["id"]: CF.host_defaults(h) for h in CF.user_hosts()}
+        self.assertEqual(by_id["node-long"]["short"], "n08")
+        self.assertIsNone(by_id["node-blank"]["short"])
+        self.assertIsNone(by_id["cluster"]["short"])
+        proj_cfg = CF._norm_host(CF._merge_host(by_id["node-long"], {"label": "覆写全名"}))
+        self.assertEqual(proj_cfg["short"], "n08")
+        self.assertEqual(CF._norm_host(CF._merge_host(by_id["node-long"], {"short": " m8 "}))["short"], "m8")
+        self.assertIsNone(CF._norm_host(CF._merge_host(by_id["node-long"], {"short": "  "}))["short"])
+        e_long = OV._host_entry(by_id["node-long"], {"status": fixtures.fake_status(host="node-long")}, None, False, None, state.state_dir(), T)
+        e_blank = OV._host_entry(by_id["node-blank"], None, None, False, None, state.state_dir(), T)
+        self.assertEqual(e_long.get("short"), "n08")
+        self.assertNotIn("short", e_blank)
+        self.assertEqual(U._clean_host(e_long, {"mine"}, lite=True).get("short"), "n08")
+        self.assertNotIn("short", U._clean_host(e_blank, {"mine"}, lite=True))
+        regs = OV._regs([e_long, e_blank], {"node-long": by_id["node-long"], "node-blank": by_id["node-blank"]},
+                        {"node-long": (None, None), "node-blank": (None, None)}, {}, T)
+        reg_by = {r["host"]: r for r in regs}
+        self.assertEqual(reg_by["node-long"].get("short"), "n08")
+        self.assertNotIn("short", reg_by["node-blank"])
+        pv = PO._host_view("node-long", by_id, {"node-long": e_long}, T)
+        self.assertEqual(pv.get("short"), "n08")
+        self.assertNotIn("short", PO._host_view("node-blank", by_id, {"node-blank": e_blank}, T))
+        hd, _ = CL._probe_host_card(by_id["node-long"], CP.host_caps(by_id["node-long"]), None, None, {}, None, True, {}, {}, {"id": "mine"})
+        hd_b, _ = CL._probe_host_card(by_id["node-blank"], CP.host_caps(by_id["node-blank"]), None, None, {}, None, True, {}, {}, {"id": "mine"})
+        self.assertEqual(hd.get("short"), "n08")
+        self.assertNotIn("short", hd_b)
+        snap_reg = {"regs": []}
+        QC.record_reg(snap_reg, host="node-long", root="/r", jobs="j.txt", project="mine", short=" n08 ", persist=False)
+        self.assertEqual(snap_reg["regs"][0].get("short"), "n08")

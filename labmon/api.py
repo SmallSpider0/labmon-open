@@ -530,6 +530,7 @@ def _configured_host_rows(who: U.Ident | None, act: list[dict], full: dict, pm: 
         se_gpus = se_info.get("gpus") if isinstance(se_info, dict) else None
         row = {
             **{k: raw.get(k) for k in keys},
+            **({"short": h["short"]} if h.get("short") else {}),
             **_directory_fields(who, h, hp, full),
             "transport": tr,
             "lease_end": le,
@@ -1192,6 +1193,7 @@ def _worker_record_reg(hid: str, rest: list[str], project: str, stop: str | None
         home=(rm_home if dom else add_pool.get("worker_home") if add_pool else (add_host_cfg.get("worker_home") if add_host_cfg else None)),
         standalone=False if want_pool else bool(add_host_cfg and host_caps(add_host_cfg).home[0] != "shared"),
         label=(DOMAIN_LABEL if dom else add_pool["label"] if add_pool else ((add_host_cfg.get("label") if add_host_cfg else None) or hid)),
+        short=(None if want_pool else (add_host_cfg.get("short") if add_host_cfg else None)),
         is_pool=want_pool,
         pool_id=(DOMAIN if dom else add_pool["id"] if add_pool else None),
         platform_pool=(None if want_pool else (add_host_cfg.get("platform_pool") if add_host_cfg else None)),

@@ -243,6 +243,7 @@
 
 `[[hosts]]` 除基础 SSH 字段外，支持以下可选字段：
 
+- `short`：可选短名（去首尾空白，非空时供 `hostShort` 优先展示，不改主键 `id` 与全名 `label`）。
 - `users = ["账号名"]`：普通用户的主机授权列表。
 - `platform_kind`：`scm` / `other`（外平台租机，只提醒租期不做平台操作）/ `none`（自有机器）。
 - `share`：`pool` / `borrow` / `private`（独立机与非 SCM 机强制缺省 `private`）。

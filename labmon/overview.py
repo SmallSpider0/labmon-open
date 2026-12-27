@@ -61,7 +61,7 @@ from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
 from .worker import pure as WP
 from .worker.pure import normalize_hist_resets, plan_skew, renew_resume, target_pause_hit, target_pause_view
 from . import storage
-from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_quiet_offline, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, priority_admins, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts, worker_slow
+from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_quiet_offline, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, norm_host_short, parse_time, pause_by, pick_color, pool_id_of, pools, priority_admins, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts, worker_slow
 from . import i18n
 from .i18n import Notice
 from .health import lease_notice, status_active_projects, up_notice
@@ -92,6 +92,7 @@ if TYPE_CHECKING:
 
     class _Tag(TypedDict):
         label: str
+        short: NotRequired[str]
         state: Literal["pool", "returned", "unlisted"]
         pool_id: NotRequired[str | None]
         standalone: bool
@@ -401,7 +402,7 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
         # pool、prev：自用主机的资源池与同池最近归还的那台（fleetboot.last_mine）：换了 id 的新主机页上「接上原来的项目」把 prev 的登记排第一
         pool = h.get("platform_pool")
         prev_host = FB.last_mine(pool, skip=e["id"], cfg=fleet_cfg, holder=F.host_holder(h, fleet_cfg)) if pool and not standalone else None
-        x = {"host": e["id"], "label": e["label"], "state": "active", "returned": None, "home": h["worker_home"], "standalone": standalone,
+        x = {"host": e["id"], "label": e["label"], **({"short": e["short"]} if e.get("short") else {}), "state": "active", "returned": None, "home": h["worker_home"], "standalone": standalone,
              "stale": False, "pool": h.get("platform_pool"), "prev": (prev_host or {}).get("id")}
         if "queues" in st:                            # 不在内网时 status 是沿用上一次采到的
             x.update(t=st.get("t"), queues=[{**_reg_fields(q), "empty": bool(q.get("empty")),
@@ -430,9 +431,16 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
             p = p_by_hid.get(hid)
             return {"label": p["label"] if p else (POOL_LABEL if hid == POOL else hid), "state": "pool",
                     "pool_id": p["id"] if p else pool_id_of(hid), "returned": None, "standalone": False}
-        return {"label": known[hid]["label"] if hid in known else hid, "state": "returned" if hid in known else "unlisted",
-                "standalone": host_caps(known[hid]).home[0] == "local" if hid in known else False,
-                "returned": parse_time(str(known[hid]["returned"])) if hid in known and known[hid].get("returned") else None}
+        short = norm_host_short(known[hid].get("short"), hid) if hid in known else None
+        out: _Tag = {
+            "label": known[hid]["label"] if hid in known else hid,
+            "state": "returned" if hid in known else "unlisted",
+            "standalone": host_caps(known[hid]).home[0] == "local" if hid in known else False,
+            "returned": parse_time(str(known[hid]["returned"])) if hid in known and known[hid].get("returned") else None,
+        }
+        if short:
+            out["short"] = short
+        return out
     rest = [{"host": hid, **tag(hid), "home": home, "stale": False, "t": t, "queues": qs}
             for k, (home, qs) in files.items() for hid in [k.partition("\t")[0]] if hid not in act]
     seen = {reg_key(x["host"], x["home"]) for x in rest}
@@ -1227,6 +1235,7 @@ def _host_entry(h: Mapping[str, Any], raw: str | dict | None, err: str | None, l
         else None
     )
     borrow = h.get("borrow")
+    short = norm_host_short(h.get("short"), str(h["id"]))
     e: CP.HostEntry = {"id": h["id"], "label": h.get("label", h["id"]), "transport": host_transport(h), "error": err, "status_error": None, "status": None, "log": [], "done": [],
          "lan_off": lan_off, "worker_alive": None, "auto": h.get("worker") == "auto",
          "member_account": member_owner(h), "member_holder": h.get("member_holder"),
@@ -1238,6 +1247,8 @@ def _host_entry(h: Mapping[str, Any], raw: str | dict | None, err: str | None, l
          "allow_outside_root": bool(h.get("allow_outside_root")),
          "disk_warn_gb": h.get("disk_warn_gb"), "disk_stop_gb": h.get("disk_stop_gb"), "disk_quota_gb": h.get("disk_quota_gb"),
          "platform": plat_meta}
+    if short:
+        e["short"] = short
     if hc.home[0] == "shared":
         e = {**e, **storage.host_storage(h)}
     if h.get("data_root_defaulted"):

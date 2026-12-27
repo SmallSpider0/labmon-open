@@ -47,6 +47,7 @@ interface HostDisplay {
   quiet_offline?: boolean;
   id: string;
   label: string;
+  short?: string | null;
   pool_id?: string | null;
   pool_label?: string | null;
   all_users?: boolean;
@@ -354,6 +355,7 @@ export interface PoolItem {
   hosts: readonly {
     id: string;
     label: string;
+    short?: string | null;
     returned?: boolean;
     online: boolean;
     down?: boolean;
@@ -986,7 +988,7 @@ export interface OverviewSnap {
   colors: Readonly<Record<string, string>>;
   person_colors?: Readonly<Record<string, string>>;
   notices: readonly string[];
-  regs: readonly {host: string; queues: readonly (JointList & {project?: string | null; root?: string; jobs?: string})[] | null}[];
+  regs: readonly {host: string; short?: string | null; queues: readonly (JointList & {project?: string | null; root?: string; jobs?: string})[] | null}[];
   lan: {ok: boolean; since: number | null};
   fleet: FleetView | null;
   pool?: PoolSnap | null;

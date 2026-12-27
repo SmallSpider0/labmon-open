@@ -540,6 +540,7 @@ def _merge_reg_into_regs(regs: list, entry: dict) -> None:
     new_row: dict = {
         "host": hid,
         "label": entry.get("label") or hid,
+        **({"short": entry["short"]} if entry.get("short") else {}),
         "state": "pool" if entry.get("is_pool") else "active",
         "returned": None,
         "home": entry.get("home"),
@@ -557,6 +558,7 @@ def _merge_reg_into_regs(regs: list, entry: dict) -> None:
 
 def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: str,
                home: str | None = None, standalone: bool = False, label: str | None = None,
+               short: str | None = None,
                is_pool: bool = False, pool_id: str | None = None,
                platform_pool: str | None = None, stop: str | None = None, joint: dict | None = None,
                now: float | None = None, auto_expand: bool = False, persist: bool = True) -> None:
@@ -581,10 +583,12 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
             q_entry["auto_expand" if auto_expand else "pool_locked"] = True
         q_entry["shared"] = pool_id                 # 池里的清单只登记在共享队列（#671 PR4a），与采集到的共享登记同一个样子
     sd_key = str(ST.state_dir())
+    norm_short = CF.norm_host_short(short, str(host)) if not is_pool else None
     entry = {
         "t": t,
         "host": str(host),
         "label": label or str(host),
+        **({"short": norm_short} if norm_short else {}),
         "home": home,
         "standalone": bool(standalone),
         "is_pool": bool(is_pool),
@@ -2923,6 +2927,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
                 home=target.home,
                 standalone=target.standalone,
                 label=(CF.DOMAIN_LABEL if hid == WP.DOMAIN else target.eff_pool["label"] if target.want_pool else (target.hc.get("label") or target.hid)),
+                short=(None if target.want_pool else (target.hc.get("short") if target.hc else None)),
                 is_pool=target.want_pool,
                 pool_id=(WP.DOMAIN if hid == WP.DOMAIN else target.eff_pool["id"] if target.want_pool and target.eff_pool else None),
                 platform_pool=(None if target.want_pool else (target.hc.get("platform_pool") if target.hc else None)),

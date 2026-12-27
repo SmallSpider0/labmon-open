@@ -45,7 +45,7 @@ from . import lease as LS
 from . import projects as PJ
 from . import store as DB
 from . import util
-from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_shared_users, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
+from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_shared_users, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, norm_host_short, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import _rel_t1, is_abs_path, is_win_relative, norm_path
@@ -1038,9 +1038,11 @@ def accessible_ssh_hosts(who: Ident, *, hosts: list[dict] | None = None, pool_ma
             port = 22
         if not (1 <= port <= 65535):
             port = 22
+        short = norm_host_short(h.get("short"), hid)
         out.append({
             "id": hid,
             "label": str(h.get("label") or hid),
+            **({"short": short} if short else {}),
             "ssh": ssh_str,
             "port": port,
             "pool": visible_pool,
@@ -1602,7 +1604,9 @@ def listing(t: float | None = None, *, directory=False) -> dict:
                     "root_prefixes": root_prefixes,
                     "projects": sorted(p for p, o in owners.items() if o == k),
                     "archived": sorted(arch_by_owner.get(k, []), key=lambda x: x["id"])})
-    pick = [{"id": str(h["id"]), "label": h.get("label") or str(h["id"]), "returned": bool(h.get("returned")),
+    pick = [{"id": str(h["id"]), "label": h.get("label") or str(h["id"]),
+             **({"short": s} if (s := norm_host_short(h.get("short"), str(h["id"]))) else {}),
+             "returned": bool(h.get("returned")),
              **({"standalone": True, "all_users": "*" in host_users(h)} if is_public_standalone(h) else {})}
             for h in hs if "id" in h and share_host(h) and not h.get("borrow") and not is_personal_host(h)]
     active_ids = {str(h["id"]) for h in hs if h.get("id") and not h.get("returned")}
