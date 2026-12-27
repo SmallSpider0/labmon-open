@@ -655,7 +655,7 @@ borrow_by = "ME"
         for _ in range(1000):
             FC.host_can_hold(st_dl, "shared_pool", "p1", now=now, dur_min=30)
         elapsed = time.process_time() - t0
-        self.assertLess(elapsed, 2.0, f"32 台池机 R.check + 1000 次 host_can_hold 耗时过长: {elapsed:.3f}s")
+        self.assertLess(elapsed, self.perf_limit(2.0), f"32 台池机 R.check + 1000 次 host_can_hold 耗时过长: {elapsed:.3f}s")
 
     # ---------- 预审清盘回归：人工 ready=True 保留、fail-closed、异 ID 错峰、解挂与配置/推演边界 ----------
     def test_manual_ready_when_pool_auto_renew_disabled(self):

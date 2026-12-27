@@ -2285,7 +2285,7 @@ class DiagTest(MediumTest):
             elapsed = time.process_time() - t0
             self.assertEqual(big["arena_count"], 32)
             self.assertEqual(big["arena_mb"], 320.0)
-            self.assertLess(elapsed, 2.0, f"500 VMA smaps 扫描过慢：{elapsed:.3f}s")
+            self.assertLess(elapsed, self.perf_limit(2.0), f"500 VMA smaps 扫描过慢：{elapsed:.3f}s")
 
     def _assert_smaps_arenas(self, d):
         from labmon import deploy as LD

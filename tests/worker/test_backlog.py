@@ -1702,7 +1702,7 @@ class BacklogFairPerfTest(UnitBase, MediumTest):
         took = time.process_time() - t0
         self.assertEqual(len(out), 400)
         self.assertEqual(stuck, {})
-        self.assertLess(took, 5.0, "400 行最坏规模单轮耗时 %.3fs 超过 5.0s 预算" % took)
+        self.assertLess(took, self.perf_limit(5.0), "400 行最坏规模单轮耗时过长：%.3fs" % took)
 
     def test_multi_user_worst_case_perf_and_fair_order(self):
         # 6 台 × 8 卡、20 条清单 × 20 行（400 行）：高欠账低权重 u4 虽等满 5h，首刻 8 空卡仍全归高权重零占用用户，且全量推演耗时充裕
@@ -1722,7 +1722,7 @@ class BacklogFairPerfTest(UnitBase, MediumTest):
         self.assertEqual(stuck, {})
         at0_u4 = [e for e in out if e["t0"] == T and own[e["project"]] == "u4"]
         self.assertEqual(len(at0_u4), 0, at0_u4)
-        self.assertLess(took, 5.0, "400 行最坏规模单轮耗时 %.3fs 超过 5.0s 预算" % took)
+        self.assertLess(took, self.perf_limit(5.0), "400 行最坏规模单轮耗时过长：%.3fs" % took)
 
     def test_backlog_zero_vram_plan_runs_keeps_fair_order(self):
         # shared_room 对未来 ngpu>0、vram=0 GPU 计划行上报 cards=0.0 的 plan_runs，不污染公平份额记账
@@ -1970,7 +1970,7 @@ class EtaP0HeteroAndFallbackTest(UnitBase, MediumTest):
         dt = time.process_time() - t0
         self.assertEqual((len(out), stuck), (1600, {}))
         self.assertTrue(any(r["k"] == "fair_share" for r in rs.get("q1") or ()))
-        self.assertLess(dt, 10.0, "1600 任务异构池推演耗时过高：%.2fs" % dt)
+        self.assertLess(dt, self.perf_limit(10.0), "1600 任务异构池推演耗时过高：%.2fs" % dt)
         # 放不下缓存生效：durk 查表次数与任务数同阶（无 O(N^2) 重推）
         self.assertLess(calls[0], 1600 * 12)
 
@@ -2298,7 +2298,7 @@ class Issue921BarrierAndEffFreeTest(UnitBase, MediumTest):
         bad_h0 = [e for e in out if e["project"] == "pb" and e["host"] == "h0" and e["t0"] < big_e["t0"]]
         self.assertEqual(bad_h0, [])
         self.assertTrue(any(r["k"] == "fair_share" for r in rs.get("q_small") or ()))
-        self.assertLess(dt, 5.0, "1600 任务带屏障积压推演耗时过高：%.2fs" % dt)
+        self.assertLess(dt, self.perf_limit(5.0), "1600 任务带屏障积压推演耗时过高：%.2fs" % dt)
 
     def test_barrier_allows_legal_backfill_blocks_slow_conc_and_no_all_pool_lockout(self):
         # 1) 合法回填与并发变慢二次守卫：h0 卡 0 有两个任务在 +10m/+30m 结束（big1 要 30G 需等 +30m）；
@@ -2723,7 +2723,7 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase, MediumTest):
         out_p, st_p = self.m.backlog_sched(now, lists, views, pol=dict(self.m.POLICY, own={"p0": "u1", "p1": "u2", "p2": "u3"}, pw={}), use={}, cuse={})
         dt = time.process_time() - t0
         self.assertEqual((len(out_p), st_p), (1600, {}))
-        self.assertLess(dt, 5.0, "1600 任务含 PS 异构池耗时 %.3fs 超 5s" % dt)
+        self.assertLess(dt, self.perf_limit(5.0), "1600 任务含 PS 异构池耗时过长：%.3fs" % dt)
         self.assertLess(calls[0], 1600 * 6, "PS 缓存未生效：calls=%d" % calls[0])
 
     def test_rmemo_ver_ea_split_and_own_reclaim_ps_persistence(self):
@@ -2970,7 +2970,7 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase, MediumTest):
         dt = time.process_time() - t0
         self.assertEqual((len(o_base), len(o_hi), st_base, st_hi), (1600, 1600, {}, {}))
         self.assertGreater(max(e["t1"] for e in o_hi), max(e["t1"] for e in o_base))
-        self.assertLess(dt, 10.0, f"1600 任务双遍基准+保守推演耗时过慢：{dt:.2f}s")
+        self.assertLess(dt, self.perf_limit(10.0), f"1600 任务双遍基准+保守推演耗时过慢：{dt:.2f}s")
 
 
 class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
@@ -3335,7 +3335,7 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, MediumTest):
                                               "jobs": [row("down", 10.0, vram=10.0, deps=["pa/after_z"])]}],
                                        {"h0": dict(view((0, 48)), nrun=0, priv=pv_z)})
         self.assertEqual((stz, round((oz[0]["t0"] - now) / 60, 1)), ({}, 30.0))
-        self.assertLess(time.process_time() - t0, 3.0)
+        self.assertLess(time.process_time() - t0, self.perf_limit(3.0))
 
     def test_p2b_review_4869640865_priv_wpar_gpar_until_and_row_since_parity(self):
         # 私有并行清单 CFS 限流 wpar=1 / gpar_until=now+60 精准延至 +1m，
@@ -3714,7 +3714,7 @@ class EtaP2bPerfTest(UnitBase, MediumTest):
         out, st = self.m.backlog_sched(now, lists, views, pol=pol)
         dt = time.process_time() - t0
         self.assertEqual((len(out), st), (800, {}))
-        self.assertLess(dt, 5.0, f"P2b 1600 任务混合私有+跨池推演耗时过慢：{dt:.2f}s")
+        self.assertLess(dt, self.perf_limit(5.0), f"P2b 1600 任务混合私有+跨池推演耗时过慢：{dt:.2f}s")
 
 
 class EtaP2cHybridFluidTest(UnitBase, MediumTest):
@@ -3985,7 +3985,7 @@ class EtaP2cFluidPerfTest(UnitBase, MediumTest):
             dt = time.process_time() - t0
             tot_n = 8 * per_l
             self.assertEqual((len(out), st), (tot_n, {}))
-            self.assertLess(dt, max_s, f"P2c {tot_n} 任务耗时超标：{dt:.2f}s")
+            self.assertLess(dt, self.perf_limit(max_s), f"P2c {tot_n} 任务耗时超标：{dt:.2f}s")
             # 纯 DES 至少需 tot_n / 96 波次（1600 约 17 波，5000 约 53 波），混合流体应压至 <= 12 步
             if tot_n >= 5000:
                 self.assertLessEqual(ticks[0], 12, f"5000 任务事件步数未显著缩减：{ticks[0]}")
@@ -3997,7 +3997,7 @@ class EtaP2cFluidPerfTest(UnitBase, MediumTest):
         out, st = self.m.backlog_sched(T, lists, views, pol=pol, cuse={})
         dt = time.process_time() - t0
         self.assertEqual((len(out), st), (10000, {}))
-        self.assertLess(dt, 5.0, f"P2c 10000 任务耗时过慢：{dt:.2f}s")
+        self.assertLess(dt, self.perf_limit(5.0), f"P2c 10000 任务耗时过慢：{dt:.2f}s")
         # 48 卡 × 2 并发/卡 = 96 槽位，10000 任务 × 10m / 96 ≈ 1041.7m ≈ 17.36h..17.50h
         span_min = (max(e["t1"] for e in out) - T) / 60.0
         self.assertTrue(1030.0 <= span_min <= 1080.0, span_min)

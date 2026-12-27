@@ -2231,7 +2231,7 @@ class ContendedCspansTest(UnitBase, MediumTest):
         out, stuck = self.m.simulate(now, snap, qs, set(), pol=pol16, use={}, cuse={})
         dt = time.process_time() - t0
         self.assertEqual((len(out), len(stuck)), (320, 0))
-        self.assertLess(dt, 2.0)
+        self.assertLess(dt, self.perf_limit(2.0))
 
     def test_contended_from_shared_rules(self):
         """#797 P1 回归：contended_from 与 wait_gpu_projs 唯一判定覆盖单人多项目、多人、占位、纯 CPU、held/dep 与同行过期。"""
@@ -2447,7 +2447,7 @@ class RamEstAndAdmitPerfTest(UnitBase, MediumTest):
         out = self.m.admit(reqs, set(), pol, use, self.NOW, lambda r: ("显存不够", True), cuse=use, contended=True)
         dt = time.process_time() - t0
         self.assertEqual(len(out), 64)
-        self.assertLess(dt, 2.0, f"R=64 最坏规模 admit 耗时过长：{dt:.3f}s")
+        self.assertLess(dt, self.perf_limit(2.0), f"R=64 最坏规模 admit 耗时过长：{dt:.3f}s")
 
 
 class ExclHoldBarrierTest(SmallTest):
@@ -2704,7 +2704,7 @@ class ExclHoldBarrierTest(SmallTest):
         dt = time.process_time() - t0
         self.assertGreaterEqual(len(ran), 8)
         self.assertTrue(all(v <= 1 for v in calls.values()), "不得因修复对同一候选重复执行 place")
-        self.assertLess(dt, 1.0, f"64 重叠旧预约退化规模耗时过长：{dt:.3f}s")
+        self.assertLess(dt, self.perf_limit(1.0), f"64 重叠旧预约退化规模耗时过长：{dt:.3f}s")
 
 
 if __name__ == "__main__":

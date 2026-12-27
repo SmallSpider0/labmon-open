@@ -10,6 +10,8 @@ function checkHostRowCss(ok) {
 
 module.exports = function register(ctx) {
   const {R, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, OVUP, PJ, RR, RRE, EVN, NOW, H, ROUTES, TABS, mkCtx, run, fire, leak, ADMIN_ME, USER_ME, OWNER_ME, ovCtx, pjCtx, el, app, side, drw, clickOn, page, defs, USERS, accCtx} = ctx;
+  // 同日聚合与禁止合并的用例共用本地正午，避免午夜把相邻记录拆到两天。
+  const noon = new Date(NOW * 1000).setHours(12, 0, 0, 0) / 1000;
   let O = null;
 
   t("overview", "正常快照装得起来，打开就是总览", () => { O = ctx.O = ovCtx(OV, RR); has(el(O, "view").innerHTML, "运行 / 排队", "总览"); });
@@ -402,8 +404,6 @@ module.exports = function register(ctx) {
   // #604：翻得深时每轮刷新不重拼整张表。DOM 桩里没有真 DOM：给 #lglist 一个只认按天块的假容器，morphHtml、template 换成计数的，看 logSync 动了哪些块
   t("overview", "记录页：来了新的一轮只动最前那天，加载更早只接末尾，别的刷新不动列表（#604）", () => {
     const L = ovCtx(clone(OV), RR, "#/log");
-    // 首条与新增的三条须在同一天，避免午夜运行时跨天。
-    const noon = new Date(NOW * 1000).setHours(12, 0, 0, 0) / 1000;
     const row = (k, msg) => ({t: noon - 120 - k * 400, kind: "queue", msg: msg || `第 ${k} 条`, host: k % 3 ? "srv-a" : "srv-b"});
     const rows = Array.from({length: 1000}, (_, k) => row(k)), days = rs => new Set(rs.map(e => new Date(e.t * 1000).toDateString())).size;
     const W = {morph: [], mk: 0, rm: 0, ins: 0, inner: 0}, reset = () => Object.assign(W, {morph: [], mk: 0, rm: 0, ins: 0, inner: 0});
@@ -451,19 +451,19 @@ module.exports = function register(ctx) {
     const evidence = "<img src=x>\n第二行";
     const rows = [
       {kind: "report", report_id: "R-a", reporter: "amy", report_kind: "bug", host: "srv-a", project: "proj-a",
-       t: NOW, occurred: NOW - H, msg: "R-a · reporter：<script>", detail: evidence,
-       triage: {status: "accepted", issue: 379, note: "已采纳 <b>ok</b>", by: "boss", t: NOW - 30}},
+       t: noon, occurred: noon - H, msg: "R-a · reporter：<script>", detail: evidence,
+       triage: {status: "accepted", issue: 379, note: "已采纳 <b>ok</b>", by: "boss", t: noon - 30}},
       {kind: "report", report_id: "R-b", reporter: "amy", host: "srv-a", project: "proj-a",
-       t: NOW - 1, occurred: NOW - H, msg: "R-b · reporter：<script>", detail: evidence},
+       t: noon - 1, occurred: noon - H, msg: "R-b · reporter：<script>", detail: evidence},
       {kind: "report", report_id: "R-c", reporter: "amy", report_kind: "idea", project: "proj-a",
-       t: NOW - 2, msg: "R-c · reporter：改进建议", detail: "建议内容",
-       triage: {status: "need_info", note: "请补充日志", by: "boss", t: NOW - 10}},
-      {kind: "report", report_id: "R-d", reporter: "amy", project: "proj-a", t: NOW - 3, msg: "R-d · reporter：已上线的修复",
-       triage: {status: "deployed", issue: 380, note: "修复已随部署上线", by: "boss", t: NOW - 5}},
-      {kind: "report", report_id: "R-e", reporter: "amy", project: "proj-a", t: NOW - 4, msg: "R-e · reporter：合并待上线",
-       triage: {status: "fixed", issue: 381, by: "boss", t: NOW - 6}},
-      {kind: "report", report_id: "R-f", reporter: "amy", project: "proj-a", t: NOW - 5, msg: "R-f · reporter：上线前的旧报告",
-       triage: {status: "closed", by: "boss", t: NOW - 7}},
+       t: noon - 2, msg: "R-c · reporter：改进建议", detail: "建议内容",
+       triage: {status: "need_info", note: "请补充日志", by: "boss", t: noon - 10}},
+      {kind: "report", report_id: "R-d", reporter: "amy", project: "proj-a", t: noon - 3, msg: "R-d · reporter：已上线的修复",
+       triage: {status: "deployed", issue: 380, note: "修复已随部署上线", by: "boss", t: noon - 5}},
+      {kind: "report", report_id: "R-e", reporter: "amy", project: "proj-a", t: noon - 4, msg: "R-e · reporter：合并待上线",
+       triage: {status: "fixed", issue: 381, by: "boss", t: noon - 6}},
+      {kind: "report", report_id: "R-f", reporter: "amy", project: "proj-a", t: noon - 5, msg: "R-f · reporter：上线前的旧报告",
+       triage: {status: "closed", by: "boss", t: noon - 7}},
     ];
     // 管理员视角：可见分类徽标、回执状态、单号、转义后说明、待处理，以及「处置 / 改处置」按钮与弹窗
     const adm = ovCtx(OV, rows);
@@ -503,7 +503,7 @@ module.exports = function register(ctx) {
     // 全部记录中 report_triage 审计行与同 report_id 的原报告相邻时，不得合并为同一行导致分类/回执/改处置按钮丢失
     const mixed = [
       {kind: "report_triage", report_id: "R-a", reporter: "amy", status: "accepted", issue: 379, by: "boss",
-       t: NOW + 10, msg: "R-a · boss 标为已采纳（#379）"},
+       t: noon + 10, msg: "R-a · boss 标为已采纳（#379）"},
       rows[0],
     ];
     const admAll = ovCtx(OV, mixed);
@@ -552,10 +552,10 @@ module.exports = function register(ctx) {
     const allOut = run(ctx, 'LOG.key = "view=all"; LOG.view = "all"; logPage({view: "all"})');
     has(allOut, 'data-lg="view" data-v="key"', "全部原始视图可一键回到关键动态");
     const grp = run(ctx, `recGroup([
-      {t: ${NOW - 10}, kind: "wait", host: "srv-a", project: "proj-a", msg: "等卡1"},
-      {t: ${NOW - 20}, kind: "wait", host: "srv-b", project: "proj-a", msg: "等卡2"},
-      {t: ${NOW - 30}, kind: "wait", host: "srv-a", project: "proj-a", msg: "等卡3"},
-      {t: ${NOW - 40}, kind: "dep", host: "srv-a", project: "proj-a", msg: "依赖死锁"},
+      {t: ${noon - 10}, kind: "wait", host: "srv-a", project: "proj-a", msg: "等卡1"},
+      {t: ${noon - 20}, kind: "wait", host: "srv-b", project: "proj-a", msg: "等卡2"},
+      {t: ${noon - 30}, kind: "wait", host: "srv-a", project: "proj-a", msg: "等卡3"},
+      {t: ${noon - 40}, kind: "dep", host: "srv-a", project: "proj-a", msg: "依赖死锁"},
     ])`);
     ok(grp.length === 3 && grp[0].rows.length === 2 && grp[1].rows.length === 1 && grp[2].rows[0].kind === "dep",
       "同日同主机同项目 wait 跨多机交错聚合且不打乱高价值事件：" + JSON.stringify(grp.map(g => g.rows.length)));
@@ -749,15 +749,15 @@ module.exports = function register(ctx) {
   });
   t("overview", "#812 记录页独立「推送」分类色标、中文类别 tag 徽标、筛选栏与角色可见性", () => {
     const nRows = [
-      {t: NOW - 10, kind: "notify", category: "host_lease", channel: "bark", result: "sent", sent: true, suppressed: false, code: "ok",
+      {t: noon - 10, kind: "notify", category: "host_lease", channel: "bark", result: "sent", sent: true, suppressed: false, code: "ok",
        to: "boss", title: "srv-a 掉线", msg: "主机掉线与租期推送已发送（boss）", detail: "10:12 起连不上"},
-      {t: NOW - 20, kind: "notify", category: "host_lease", channel: "ntfy", result: "suppressed", sent: false, suppressed: true, code: "muted",
+      {t: noon - 20, kind: "notify", category: "host_lease", channel: "ntfy", result: "suppressed", sent: false, suppressed: true, code: "muted",
        reason: "已关闭「主机掉线与租期」推送类别", to: "amy", title: "srv-a 掉线", msg: "静音跳过", detail: "10:12 起连不上"},
-      {t: NOW - 30, kind: "session_notify", category: "session_action", channel: "ntfy", result: "suppressed", sent: false, suppressed: true, code: "cooldown",
+      {t: noon - 30, kind: "session_notify", category: "session_action", channel: "ntfy", result: "suppressed", sent: false, suppressed: true, code: "cooldown",
        reason: "每项目 10 分钟最多 1 条", project: "proj-a", by: "amy", to: "amy", title: "需人工确认", msg: "限流拦截", detail: "等待拍板"},
-      {t: NOW - 40, kind: "notify", category: "project_alert", channel: "bark", result: "failed", sent: false, suppressed: false, code: "send_failed",
+      {t: noon - 40, kind: "notify", category: "project_alert", channel: "bark", result: "failed", sent: false, suppressed: false, code: "send_failed",
        error: "HTTP 502", to: "bob", title: "磁盘不足", msg: "发送失败", detail: "剩余 8 GiB"},
-      {t: NOW - 50, kind: "notify", category: "test", channel: "ntfy", result: "sent", sent: true, suppressed: false, code: "ok",
+      {t: noon - 50, kind: "notify", category: "test", channel: "ntfy", result: "sent", sent: true, suppressed: false, code: "ok",
        to: "amy", title: "labmon 试推", msg: "试推已发送", detail: "手机推送已连通"},
     ];
     const admSnap = {...clone(OV), accounts: [{name: "boss", person: "boss"}, {name: "amy", person: "OWNER"}, {name: "bob", person: "PERSON3"}]};
