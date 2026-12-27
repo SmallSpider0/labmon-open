@@ -2215,6 +2215,7 @@ def _host_view(hid: str, hmap: dict[str, dict], by_host: dict[str, dict], t: flo
     e = by_host.get(hid)
     hc = hmap.get(hid) or {}
     label = (e or {}).get("label") or hc.get("label") or hid
+    short = CF.norm_host_short((e or {}).get("short") or hc.get("short"), hid)
     returned = bool(hc.get("returned"))
     st = (e or {}).get("status") or {}
     online = bool(e and not returned and not e.get("error") and e.get("worker_up"))
@@ -2235,7 +2236,7 @@ def _host_view(hid: str, hmap: dict[str, dict], by_host: dict[str, dict], t: flo
     vals = [v for v in vals if v is not None]
     util = round(sum(vals) / len(vals), 1) if vals else None
     return {
-        "id": hid, "label": label, "returned": returned, "online": online, "down": down,
+        "id": hid, "label": label, **({"short": short} if short else {}), "returned": returned, "online": online, "down": down,
         **({"disk_gate": True} if _disk_gated(st) else {}),
         "drain": drain, "deadline": deadline, "lease_end": lease_end,
         "gpus": n_gpu, "free_gpus": free_g, "running": ld["running"], "queued": ld["queued"],
@@ -3528,6 +3529,7 @@ def _manage_hosts(raw_hosts: list[dict], who: U.Ident | None, host_to_pool: _Hos
         hosts_out.append({
             "id": hid,
             "label": hd.get("label") or hid,
+            **({"short": hd["short"]} if hd.get("short") else {}),
             "shared_root": DK.shared_root_for(hd),
             "worker_home": hd["worker_home"],
             "gpus": ngpus,

@@ -50,7 +50,7 @@ from . import store as DB
 from . import users as U
 from . import util
 from .caps import HostCaps, caps_of_entry, host_caps, supports
-from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_PAD_S, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, host_quiet_offline, hosts_file, is_shared_host, parse_time, pick_color, pools, reg_key, sched, stale_limit, user_hosts, with_queues, worker_on
+from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_PAD_S, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, host_quiet_offline, hosts_file, is_shared_host, norm_host_short, parse_time, pick_color, pools, reg_key, sched, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import state_file as fleet_state_file, worker_fresh
 from .health import LEASE_WARN_H, job_needs_gpu, lease_end, link_step
 from .probe_source import standalone as standalone_source
@@ -1158,7 +1158,8 @@ def _hosts(
                     last_path, h["id"], sd=sd, w_entry=w_entry, disk=disk,
                     boot_rec=_boot_rec(h["id"]) if last_path.exists() else None, now=t, max_age_s=None,
                 )
-            rhd: dict = {"id": h["id"], "label": h["label"], "ok": False, "returned": h["returned"], "error": "已归还"}
+            short = norm_host_short(h.get("short"), str(h["id"]))
+            rhd: dict = {"id": h["id"], "label": h["label"], **({"short": short} if short else {}), "ok": False, "returned": h["returned"], "error": "已归还"}
             if h.get("out_of_scope"):
                 rhd["out_of_scope"] = True
             CP.attach_caps(rhd, h, pool_map={})
@@ -1257,7 +1258,8 @@ def _push_host_sample(h: dict, hcaps: HostCaps, p: dict | None, err: str | None,
     release_reason = cast(dict, p).get("release_reason") if released else None
     grace_until = p.get("grace_until") if (p and online) else None
     cp_id = h.get("colab_pool") or (p.get("colab_pool") if p else None)
-    hd = {"id": h["id"], "label": h["label"], "ephemeral": True,
+    short = norm_host_short(h.get("short"), str(h["id"]))
+    hd = {"id": h["id"], "label": h["label"], **({"short": short} if short else {}), "ephemeral": True,
           **({"colab_pool": str(cp_id)} if cp_id else {}),
           "project": p.get("project") if p else None,
           "ok": online,
@@ -1323,7 +1325,8 @@ def _push_host_sample(h: dict, hcaps: HostCaps, p: dict | None, err: str | None,
 def _probe_host_card(h: dict, hcaps: HostCaps, p: dict | None, err: str | None, lent: dict, bop: dict | None,
                      owner_admin: bool, w_hosts: dict, pm: dict, cfg: dict) -> tuple[dict, float | None]:
     """先按本轮探针结果标注连通状态、借用、平台操作、租期与可见的池信息，再由调用方回退到上次采样。"""
-    hd: dict = {"id": h["id"], "label": h["label"], "ok": p is not None, "error": err, "quiet_offline": host_quiet_offline(h), "borrow": lent.get(h["id"]) or h.get("borrow")}
+    short = norm_host_short(h.get("short"), str(h["id"]))
+    hd: dict = {"id": h["id"], "label": h["label"], **({"short": short} if short else {}), "ok": p is not None, "error": err, "quiet_offline": host_quiet_offline(h), "borrow": lent.get(h["id"]) or h.get("borrow")}
     if hcaps.source == "ephemeral":
         hd.update({
             "ephemeral": True,

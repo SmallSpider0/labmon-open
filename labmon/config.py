@@ -862,6 +862,16 @@ def _check_maintenance(h: dict) -> None:
             raise ConfigError("只有公共常驻受管主机可开启自动维护或出票")
 
 
+def norm_host_short(raw: object, hid: str = "") -> str | None:
+    """归一化主机可选短名（配置与快照共用唯一口径）：去首尾空白，非空保留，空白或未配返回 None。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        who = f"主机 {hid} 的 " if hid else ""
+        raise ConfigError(f"{who}short 要写字符串，写的是 {raw!r}")
+    return raw.strip() or None
+
+
 def host_defaults(h: dict) -> dict:
     """一台主机的缺省值（项目配置的 [[hosts]] 与用户级主机清单共用）：端口、Python、分类、传输通道与共享域、
     工作根目录（data_root：集群主机缺省 /data/labmon，独立主机缺省 ~/.local/share/labmon/work）、
@@ -923,7 +933,9 @@ def host_defaults(h: dict) -> dict:
         h["member_weights"] = mw
     else:
         h.pop("member_weights", None)
+    short = norm_host_short(h.get("short"), hid)
     h["id"] = hid
+    h["short"] = short
     h["transport"] = tr
     h["platform_kind"] = pk
     h["standalone"] = standalone
@@ -1401,7 +1413,7 @@ def project_host_for_owner(h: dict, owner: str | None = None) -> dict:
         "returned": h.get("returned") or h.get("borrow_returned") or "1970-01-02 00:00",
         "other_member_auto": True,
     }
-    for k in ("data_root", "worker_home", "shared", "standalone", "platform_kind"):
+    for k in ("short", "data_root", "worker_home", "shared", "standalone", "platform_kind"):
         if k in h:
             out[k] = h[k]
     return out

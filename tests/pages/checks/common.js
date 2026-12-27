@@ -279,6 +279,58 @@ module.exports = function register(ctx) {
     ok(run(P, "D.lanes.map(l => laneName(l, D.hosts) === (D.hosts.length > 1 ? hostShort(D.hosts.find(h => h.id === l.host) || {id: l.host}) + ' ' : '') + laneLabel(l)).every(Boolean)"));
     has(app(P), run(P, "esc(laneName(D.lanes[0], D.hosts))"), "项目页车道名");
   });
+  t("common", "普通主机配置 short 后 hostShort 与总览/项目页统一优先显示 short，借用机/算力池/临时机与未配 short 不变", () => {
+    ok(run(O, 'hostShort({id: "node-long-id", label: "长名（A6000）", short: " n08 "})') === "n08", "普通短名去空白");
+    ok(run(O, 'hostShort({id: "node-long-id", label: "长名（A6000）", short: "n08"}, {top: true})') === "n08", "top:true 同样优先 short");
+    ok(run(O, 'hostShort({id: "node-long-id", label: "长名（A6000）", short: "   "})') === "node-long-id", "空白 short 回退 id");
+    ok(run(O, 'hostShort({id: "node-long-id", label: "长名（A6000）", short: "   "}, {top: true})') === "长名", "空白 short top 回退去括号 label");
+    ok(run(O, 'hostShort({id: "srv-b", label: "节点（借 OWNER）", short: "n08", borrow: {holder: "OWNER"}})') === "借 OWNER", "借用机忽略 short");
+    ok(run(O, 'hostShort({id: "pool:a", label: "A 池", short: "n08", pool: true})') === "A 池", "算力池忽略 short");
+    ok(run(O, 'hostShort({id: "colab-t4-01", label: "Colab T4（临时）", short: "n08", caps: {source: "ephemeral", link: "push"}})') === "临时 colab-t4-01", "临时机忽略 short");
+    ok(run(O, 'hostShort({id: "ret-2", label: "旧节点（A6000）", short: "   "}, {fallbackLabel: true})') === "旧节点（A6000）", "fallbackLabel 空白 short 回退 label");
+    ok(run(O, 'hostShort({id: "ret-2", label: "旧节点（A6000）", short: " r02 "}, {fallbackLabel: true})') === "r02", "fallbackLabel 优先 short");
+    ok(run(O, 'hostShort({id: "pool:x", label: "共享池X", short: "ignored", pool: true}, {fallbackLabel: true})') === "共享池X", "fallbackLabel 池项忽略 short");
+    const OS = ovCtx(OV, RR);
+    const r = run(OS, `(() => {
+      const a = {...D.hosts[0], short: "n08"};
+      const origA = D.hosts[0];
+      const origRegs = D.regs;
+      D.hosts[0] = a;
+      D.regs = [
+        {host: "ret-1", label: "旧节点（A6000）", short: "r01", state: "returned", queues: []},
+        {host: "ret-2", label: "旧节点二", state: "returned", queues: []},
+        {host: "pool:x", label: "共享池X", short: "ignored", state: "pool", queues: []},
+        ...(D.regs || []),
+      ];
+      const out = [
+        jobsTable([{...a.status.running[0], h: a}], true),
+        waitingTable([{...a.status.waiting[0], h: a}], true),
+        cardLab(a, a.status.info.gpus[0], 0, 20, {L: 120}, true),
+        regHost("ret-1"),
+        regHost("ret-2"),
+        regHost("pool:x"),
+        laneName({host: a.id, label: "车道 1"}, D.hosts),
+      ];
+      D.hosts[0] = origA;
+      D.regs = origRegs;
+      return out;
+    })()`);
+    has(r[0], ">n08</a>", "jobsTable 优先 short");
+    has(r[1], ">n08</td>", "waitingTable 优先 short");
+    has(r[2], ">n08<", "总览时间线左栏 cardLab 优先 short");
+    ok(r[3] === "r01", "regHost 回退 regs[].short");
+    ok(r[4] === "旧节点二", "regHost 无 short 时回退 label");
+    ok(r[5] === "共享池X", "regHost 池项忽略 short");
+    ok(r[6] === "n08 车道 1", "laneName 优先 short");
+    const top = run(P, `(() => {
+      const orig = D.hosts[0];
+      D.hosts[0] = {...orig, short: "n08"};
+      const html = topline();
+      D.hosts[0] = orig;
+      return html;
+    })()`);
+    has(top, "n08", "项目页顶栏优先 short");
+  });
   t("common", "本机存的设置只有 common.js 的 mkStore；工作台键名不变（labmon:…），项目页按稳定 ID + 查看者隔离，sessionStorage 与 localStorage 分开", () => {
     once("mkStore");
     for (const [src, what] of [[ovSrc, "工作台"], [pgSrc, "项目页"]]) ok(!/(localStorage|sessionStorage)\.(getItem|setItem)\(/.test(src), what + " 还直接读写 Storage");

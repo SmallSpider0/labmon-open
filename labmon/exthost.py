@@ -611,6 +611,7 @@ def _host_view(h: dict, key_info: dict | None = None) -> dict:
     out = {
         "id": d["id"],
         "label": d.get("label") or d["id"],
+        **({"short": d["short"]} if d.get("short") else {}),
         "transport": tr,
         "ssh": "" if tr == "agent" else (d.get("ssh") or ""),
         "port": d.get("port", 22),

@@ -89,6 +89,7 @@ class _HostId(TypedDict):
 class _HostTraits(_HostId, storage.HostStorage, total=False):
     """允许展示的静态字段。连接参数只能放在 HostConfig，内部字段只能放在 HostEntry。"""
     label: str
+    short: str | None
     transport: str
     platform_kind: str
     standalone: bool

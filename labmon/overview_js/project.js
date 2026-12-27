@@ -56,7 +56,7 @@ const regQuiet = (p, x, q) => (p?.quiet || []).some(l => l.host === x.host && sa
    服务端按项目给实验会话一条消息（records.tell）。页面上的悬停与确认不写“登记”“整台”这类内部词 */
 let RMSG = null;                                          // 上一次换、不用的结果（一分钟后收起）
 const regId = (x, q) => `${x.host}\n${nrm(q.root)}\n${q.jobs}`;
-const regHost = id => { const h = D.hosts.find(e => e.id === id); return h ? hostShort(h) : (D.regs || []).find(x => x.host === id)?.label || id; };
+const regHost = id => { const h = D.hosts.find(e => e.id === id); if (h) return hostShort(h); const r = (D.regs || []).find(x => x.host === id); return r ? hostShort({id, label: r.label || id, short: r.short, pool: r.state === "pool"}, {fallbackLabel: true}) : id; };
 const regItem = (x, q) => ({host: x.host, root: q.root, jobs: q.jobs, project: q.project, stop: q.stop || null});
 const regMine = (hid, pid) => { const x = regOf(hid, pid); return x ? {x, qs: (x.queues || []).filter(q => q.project === pid)} : null; };
 // 一台主机此刻空着几张卡（复用 common.js 唯一 hostGpuCards.summary.avail 口径，同步排除整机独占、留卡排空与暂停放行卡）：「换到」与可用算力里给人挑主机用
@@ -77,7 +77,7 @@ function regTo(x, pid) {
     const no = b?.for?.length && !b.for.includes(pid) ? t("member.proj_borrow_only", {list: b.for.join(t("member.proj_list_sep"))})
       : !projAllowsHost(pid, y.host) ? t("member.proj_reg_out_of_scope") : "";
     const note = no || [ov.some(o => o.kind === "drain") ? t("member.proj_reg_draining") : "", h?.worker_slow ? t("member.proj_reg_worker_slow") : !h?.worker_up ? t("member.proj_reg_worker_down") : ""].filter(Boolean).join(t("member.proj_comma_sep"));
-    return {id: y.host, name: h ? hostShort(h) : y.label || y.host, no: !!no, note, info: [freeCards(h), h ? leaseText(h) : ""].filter(Boolean).join(" · ")};
+    return {id: y.host, name: h ? hostShort(h) : hostShort({id: y.host, label: y.label || y.host, short: y.short}, {fallbackLabel: true}), no: !!no, note, info: [freeCards(h), h ? leaseText(h) : ""].filter(Boolean).join(" · ")};
   });
 }
 // 一台主机那一行的两个按钮（项目抽屉「主机与队列」）：「换到其他主机」（只有一台能去时直接写它的名字；一台都不能去时置灰、悬停说原因）、「不用这台」（这项目在这台有任务在跑时置灰，服务端再查一次）
@@ -747,12 +747,11 @@ function projRegSec(p) {
   const grp = R.map(x => ({x, qs: (x.queues || []).filter(q => q.project === p.id)})).filter(g => g.qs.length);
   const known = l => R.some(x => x.host === l.host && x.queues), reg = l => R.some(x => x.host === l.host && (x.queues || []).some(q => sameQ(l, q.root, q.jobs)));
   const only = (p.lanes || []).filter(l => known(l) && !reg(l)), unk = (p.lanes || []).filter(l => !known(l));
-  const hn = id => { const h = D.hosts.find(e => e.id === id); return h ? hostShort(h) : R.find(x => x.host === id)?.label || id; };
   let s = grp.map(({x, qs}) => {
     const pool = x.state === "pool", off = x.state !== "active" && !pool, h = !off && D.hosts.find(e => e.id === x.host), n = regTally(x, qs, p);
     const name = h ? `<a href="${esc(DH.host(x.host))}" data-drw="${esc(DH.host(x.host))}" ${tip(h.label)}>${esc(hostShort(h))}</a>`
       : pool ? `<a href="${isPoolId(x.host) ? `#/pool/public/${encodeURIComponent(x.host.startsWith("pool:") ? x.host.slice(5) : x.host)}` : "#/pool"}" ${tip(x.host)}>${esc(x.label || x.host)}</a>`
-      : `<span ${tip(x.host)}>${esc(x.label || x.host)}</span>`;
+      : `<span ${tip(x.host)}>${esc(hostShort({id: x.host, label: x.label || x.host, short: x.short}, {fallbackLabel: true}))}</span>`;
     const tags = [pool ? `<span class="badge b-acc" ${tip(x.host === DOMAIN_ID ? t("member.proj_reg_shared_dom_tip", {name: sharedWhat(DOMAIN_ID).name, who: sharedWhat(DOMAIN_ID).who})
       : t("member.proj_reg_shared_pool_tip"))}>${esc(t("member.proj_reg_shared_q"))}</span>` : x.state === "unlisted" ? `<span class="badge b-mute" ${tip(t("member.proj_reg_unlisted_tip"))}>${esc(t("member.proj_reg_unlisted"))}</span>`
       : off ? `<span class="badge b-mute">${esc(t("member.proj_reg_returned", {at: x.returned ? " " + ts(x.returned) : ""}))}</span>` : "",
@@ -776,9 +775,9 @@ function projRegSec(p) {
       + `${regHostBtns(x, qs, p)}${jHintStrip ? `<div class="rg-x">${jHintStrip}</div>` : ""}${body ? `<div class="rg-x">${body}</div>` : ""}</div>`;
   }).join("") || `<div class="empty">${esc(t("member.proj_reg_empty"))}</div>`;
   const legend = grp.length ? `<div class="rg-lg">${REG_ST.slice(0, 3).map(([, lk, c]) => `<span><i style="background:${c}"></i>${esc(t(lk))}</span>`).join("")}</div>` : "";
-  const lrow = l => `<div class="rg-row"><span class="ln">${esc(l.label)}</span><span class="rq"><code>${esc(nrm(l.root))}/<b>${esc(l.queue)}</b></code></span><span class="sm mut">${esc(hn(l.host))}</span></div>`;
+  const lrow = l => `<div class="rg-row"><span class="ln">${esc(l.label)}</span><span class="rq"><code>${esc(nrm(l.root))}/<b>${esc(l.queue)}</b></code></span><span class="sm mut">${esc(regHost(l.host))}</span></div>`;
   if (only.length) s += `<details class="dfold rg-more"><summary class="sm" ${tip(t("member.proj_reg_only_tip"))}>${esc(t("member.proj_reg_only", {n: only.length}))}</summary>${only.map(lrow).join("")}</details>`;
-  if (unk.length) s += `<div class="sm mut" style="margin-top:6px" ${tip(unk.map(l => `${hn(l.host)} ${l.label}`).join("\n"))}>${esc(t("member.proj_reg_unk_lanes", {n: unk.length}))}</div>`;
+  if (unk.length) s += `<div class="sm mut" style="margin-top:6px" ${tip(unk.map(l => `${regHost(l.host)} ${l.label}`).join("\n"))}>${esc(t("member.proj_reg_unk_lanes", {n: unk.length}))}</div>`;
   s += `<div class="sm mut" style="margin-top:8px">${esc(t("member.proj_reg_foot"))}</div>`;
   return dSec(t("member.proj_queues_title"), top + `<div class="cs-subh"><b>${esc(t("member.proj_reg_list_title"))}</b><span class="sm mut">${esc(t("member.proj_reg_list_sub"))}</span></div>` + regMsg() + legend + s, note);
 }
