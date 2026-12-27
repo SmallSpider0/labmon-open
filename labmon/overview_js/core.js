@@ -3205,6 +3205,7 @@ function poolUserViewData(p, hostsById = null) {
     : (ms && Number.isInteger(ms.crank_n) && ms.crank_n >= 2 ? ms.crank_n : 0);
   const myCrank = ms && Number.isInteger(ms.crank) && ms.crank >= 1 && poolCrankN >= 2 ? ms.crank : null;
   const myPuse = ms && typeof ms.puse === "number" && Number.isFinite(ms.puse) ? Math.max(0, ms.puse) : null;
+  const myLocalPuse = ms && typeof ms.local_puse === "number" && Number.isFinite(ms.local_puse) ? Math.max(0, ms.local_puse) : null;
   const hasStats = Array.isArray(p.user_stats);
   const stats = hasStats ? p.user_stats.map(r => {
     const gpus = Math.max(0, Number(r?.gpus || 0));
@@ -3222,16 +3223,19 @@ function poolUserViewData(p, hostsById = null) {
     const isSelf = !!r?.self;
     const isOther = !isSelf && !!r?.other;
     const isPri = !!r?.admin_priority;
+    const isExempt = !isPri && !!r?.fair_exempt;
     // 他人缺失 crank / puse 时严禁回退到本人数据（#1187）：缺项保持 null 显示「—」
-    const rCrank = isPri ? null : (Number.isInteger(r?.crank) && r.crank >= 1 && poolCrankN >= 2 ? r.crank : (isSelf ? myCrank : null));
-    const rPuse = typeof r?.puse === "number" && Number.isFinite(r.puse) ? Math.max(0, r.puse) : (isSelf ? myPuse : null);
-    const rWeight = isPri ? 0 : (typeof r?.weight === "number" && Number.isFinite(r.weight) && r.weight > 0 ? r.weight : null);
-    const rDeserved = isPri ? 0 : (typeof r?.deserved === "number" && Number.isFinite(r.deserved) ? Math.max(0, r.deserved) : null);
+    const rCrank = isPri || isExempt ? null : (Number.isInteger(r?.crank) && r.crank >= 1 && poolCrankN >= 2 ? r.crank : (isSelf ? myCrank : null));
+    const rPuse = isPri || isExempt ? null : (typeof r?.puse === "number" && Number.isFinite(r.puse) ? Math.max(0, r.puse) : (isSelf ? myPuse : null));
+    const rLocalPuse = isPri || isExempt ? null : (typeof r?.local_puse === "number" && Number.isFinite(r.local_puse) ? Math.max(0, r.local_puse) : (isSelf ? myLocalPuse : null));
+    const rWeight = isPri || isExempt ? 0 : (typeof r?.weight === "number" && Number.isFinite(r.weight) && r.weight > 0 ? r.weight : null);
+    const rDeserved = isPri || isExempt ? 0 : (typeof r?.deserved === "number" && Number.isFinite(r.deserved) ? Math.max(0, r.deserved) : null);
     return {
       anon: false,
       other: isOther,
       self: isSelf,
       admin_priority: isPri,
+      fair_exempt: isExempt,
       user: isSelf ? String(r?.user || "") : "",
       name: String(r?.name || (isSelf ? (r?.user || t("member.sh_me")) : t("member.sh_other_member"))),
       gpus,
@@ -3241,6 +3245,7 @@ function poolUserViewData(p, hostsById = null) {
       deserved: rDeserved,
       active: typeof r?.active === "boolean" ? r.active : gpus > 0,
       puse: rPuse,
+      local_puse: rLocalPuse,
       crank: rCrank,
     };
   }) : [];
@@ -3263,6 +3268,7 @@ function poolUserViewData(p, hostsById = null) {
     crankN: poolCrankN,
     myCrank,
     myPuse,
+    myLocalPuse,
     hlH,
     rankScope: t(p.sharedHost ? "member.sh_scope_host" : "member.sh_scope_pool"),
     nextFreeTs,

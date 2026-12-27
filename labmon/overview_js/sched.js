@@ -105,10 +105,10 @@ const schedBtns = p => { const bs = [schedFlag(p, "focus"), schedFlag(p, "paused
 // 共有型算力池：独立页（poolPage，#/pool）与管理员新建/编辑抽屉（poolDrawer，#/pool/new、#/pool/edit/<id>）；总览页水位条并入「主机概况」（home.js 的 homePoolStrip）。
 // 池管理严格仅限内网管理员（canPoolManage），公网灰显提示不开放；非池成员普通用户 D.pool 为 null 且隐藏入口。
 const canPoolManage = (p = null) => LIVE && !!ME?.admin && ME.entry === "lan" && !!ME.scopes?.includes("admin") && (!p || !isReadonlyPool(p));
-// 管理员优先行与退池后仍有任务的行权重为 0，缺权重才按默认值展示。
-const poolStatWeight = r => (r?.admin_priority || r?.weight === 0) ? 0 : (Number(r?.weight) > 0 ? Number(r.weight) : 1);
+// 管理员优先行、未设权豁免管理员与退池后仍有任务的行权重为 0，缺权重才按默认值展示。
+const poolStatWeight = r => (r?.admin_priority || r?.fair_exempt || r?.weight === 0) ? 0 : (Number(r?.weight) > 0 ? Number(r.weight) : 1);
 const canPoolMemberWeight = (p, row = null) => !!(p && !p.sharedHost && canPoolManage(p) && !LANOFF() && D.server?.role !== "standby"
-  && !(row && (row.admin_priority || poolStatWeight(row) <= 0)));
+  && !(row && (row.admin_priority || row.fair_exempt || poolStatWeight(row) <= 0)));
 const poolLanTip = () => t("admin.pool_lan_tip");
 const demoteLanTip = () => t("admin.sched_dem_lan_tip");
 const POOL_ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
@@ -2167,6 +2167,53 @@ function poolCandBar(admin, {inline = false} = {}) {
 }
 
 const poolOccScopeTip = p => t(p?.sharedHost ? "admin.pool_occ_scope_host" : "admin.pool_occ_scope_pool");
+function poolShareMeta(p, adminView = poolViewAdmin()) {
+  const raw = !p || p.sharedHost || p.owner ? "independent" : String(p.share_state || "independent");
+  const state = ["independent", "single", "active", "pending", "unsupported", "unavailable"].includes(raw) ? raw : "independent";
+  const group = adminView && p?.share_group ? String(p.share_group) : "";
+  const ids = Array.isArray(p?.share_pools) ? p.share_pools.map(x => String(x)).filter(Boolean) : [];
+  const totalCount = Number.isInteger(p?.share_pool_count) && p.share_pool_count >= ids.length ? p.share_pool_count : ids.length;
+  const labelOf = id => {
+    const hit = (D.pool?.pools || []).find(x => x && x.id === id);
+    return hit?.label || id;
+  };
+  const pendingLike = state === "pending" || state === "unsupported" || state === "unavailable";
+  if (state === "independent") return {state, group: "", pendingLike: false, scopeLabel: t(p?.sharedHost ? "member.sh_scope_host" : "member.sh_scope_pool"), badgeHtml: "", noteHtml: "", summary: ""};
+  if (state === "active") {
+    const badgeText = group
+      ? t("member.pool_share_badge_active_grp", {group})
+      : (totalCount >= 2 ? t("member.pool_share_badge_active_n", {n: totalCount}) : t("member.pool_share_badge_active"));
+    const hiddenN = Math.max(0, totalCount - ids.length);
+    const listTxt = ids.length ? ids.map(labelOf).join(t("member.sh_sep_comma")) : String(p?.label || p?.id || "");
+    const hiddenTxt = hiddenN > 0 ? t("member.pool_share_tip_hidden", {n: hiddenN}) : "";
+    const tipTxt = t("member.pool_share_tip_active", {list: listTxt, hidden: hiddenTxt});
+    return {
+      state, group, pendingLike: false, scopeLabel: t("member.sh_scope_share_group"),
+      badgeHtml: `<span class="badge b-ok tag-sm" data-pool-share="active" ${tip(tipTxt)}>${esc(badgeText)}</span>`,
+      noteHtml: "",
+      summary: badgeText,
+    };
+  }
+  if (state === "single") {
+    const badgeText = group ? t("member.pool_share_badge_single_grp", {group}) : t("member.pool_share_badge_single");
+    return {
+      state, group, pendingLike: false, scopeLabel: t("member.sh_scope_pool"),
+      badgeHtml: `<span class="badge b-mute tag-sm" data-pool-share="single" ${tip(t("member.pool_share_tip_single"))}>${esc(badgeText)}</span>`,
+      noteHtml: "",
+      summary: badgeText,
+    };
+  }
+  const tone = state === "unavailable" ? "b-mute" : "b-warn";
+  const badgeText = t(`member.pool_share_badge_${state}`);
+  const tipTxt = t(`member.pool_share_tip_${state}`);
+  const noteTxt = t(`member.pool_share_note_${state}`);
+  return {
+    state, group, pendingLike, scopeLabel: t("member.sh_scope_pool"),
+    badgeHtml: `<span class="badge ${tone} tag-sm" data-pool-share="${esc(state)}" ${tip(tipTxt)}>${esc(badgeText)}</span>`,
+    noteHtml: `<div class="rn-state pool-share-note" data-pool-share-note="${esc(state)}">${esc(noteTxt)}</div>`,
+    summary: badgeText,
+  };
+}
 function poolAdminViewData(p) {
   const totalGpus = Math.max(0, Number(p.gpus || 0));
   const freeGpus = Math.max(0, Math.min(totalGpus, Number(p.free_gpus || 0)));
@@ -2177,12 +2224,16 @@ function poolAdminViewData(p) {
   const hasCrank = typeof p.crank_n === "number";
   let crankN = hasCrank && Number.isInteger(p.crank_n) && p.crank_n >= 2 ? p.crank_n : 0;
   const hlH = Number(p.hl_h) > 0 ? Number(p.hl_h) : (D.sched?.hl_h ?? 24);
+  const shareMeta = poolShareMeta(p, true);
   const stats = hasStats ? p.user_stats.map(r => {
     const gpus = Math.max(0, Number(r.gpus || 0));
     const running = Math.max(0, Number(r.running || 0));
     const queued = Math.max(0, Number(r.queued || 0));
-    const puse = typeof r.puse === "number" && Number.isFinite(r.puse) ? Math.max(0, r.puse) : null;
-    const crank = Number.isInteger(r.crank) && r.crank >= 1 ? r.crank : null;
+    const isPri = !!r.admin_priority;
+    const isExempt = !isPri && !!r.fair_exempt;
+    const puse = isPri || isExempt ? null : (typeof r.puse === "number" && Number.isFinite(r.puse) ? Math.max(0, r.puse) : null);
+    const localPuse = isPri || isExempt ? null : (typeof r.local_puse === "number" && Number.isFinite(r.local_puse) ? Math.max(0, r.local_puse) : null);
+    const crank = isPri || isExempt ? null : (Number.isInteger(r.crank) && r.crank >= 1 ? r.crank : null);
     return {
       user: String(r.user || ""),
       name: String(r.name || r.user || "?"),
@@ -2191,15 +2242,17 @@ function poolAdminViewData(p) {
       running,
       queued,
       weight: poolStatWeight(r),
-      deserved: r.admin_priority ? 0 : Math.max(0, Number(r.deserved || 0)),
+      deserved: isPri || isExempt ? 0 : Math.max(0, Number(r.deserved || 0)),
       active: typeof r.active === "boolean" ? r.active : gpus > 0,
       admin: !!r.admin,
-      admin_priority: !!r.admin_priority,
+      admin_priority: isPri,
+      fair_exempt: isExempt,
       puse,
-      crank: r.admin_priority ? null : crank,
+      local_puse: localPuse,
+      crank,
     };
   }) : [];
-  let rankScope = t(p.sharedHost ? "member.sh_scope_host" : "member.sh_scope_pool");
+  let rankScope = shareMeta.scopeLabel;
   // 兼容未下发 pool.crank_n 的旧快照：仅在唯一单池且全局 sched 明确为 pool_only 且 pk 精确命中时回填，始终标注「全局」不冒充本池口径
   if (!hasCrank && !p.sharedHost && (D.pool?.pools || []).length === 1 && D.sched?.pool_only === true && stats.length) {
     const sf = schedFairRanks();
@@ -2210,7 +2263,7 @@ function poolAdminViewData(p) {
         if (rk != null && pk != null) byPk.set(String(pk), {rk, puse: Number(sp.puse || 0)});
       }
       for (const r of stats) {
-        if (r.admin_priority) continue;
+        if (r.admin_priority || r.fair_exempt) continue;
         const hit = r.pk != null ? byPk.get(String(r.pk)) : null;
         if (hit) { r.crank = hit.rk; if (r.puse == null) r.puse = hit.puse; }
       }
@@ -2280,24 +2333,27 @@ function poolMemberRankings(p, info, opts) {
   }
   const makeNamedRow = (r, bg, isSelf) => {
     const isPri = !!r.admin_priority;
-    const rkBadge = isPri ? ""
+    const isExempt = !isPri && !!r.fair_exempt;
+    const rkBadge = isPri || isExempt ? ""
       : r.crank != null && crankN >= 2
       ? fairRankBadge(r.crank, crankN, r.puse, r.weight ?? 1, hlH, {cls: "pm-rk", scopeLabel: rkScope})
       : (memberView && r.other && crankN >= 2 ? `<span class="badge b-mute num fair-rk pm-rk" ${tip(t("admin.pool_rk_none_tip", {scope: rkScope}))}>—</span>` : "");
     const meBadge = isSelf ? `<span class="badge b-ok pm-me">${esc(t("member.sh_you"))}</span>` : "";
-    const hasW = !isPri && r.weight != null && Number.isFinite(r.weight);
-    const hasDes = !isPri && r.deserved != null && Number.isFinite(r.deserved);
+    const hasW = !isPri && !isExempt && r.weight != null && Number.isFinite(r.weight);
+    const hasDes = !isPri && !isExempt && r.deserved != null && Number.isFinite(r.deserved);
     const des = hasDes ? r.deserved : 0;
     const customW = hasW && Math.abs(r.weight - 1) > 1e-6;
     const wBadge = isPri
       ? `<span class="badge b-info pm-w" ${tip(t("member.pool_pri_member_tip"))}>${esc(t("member.pool_pri_badge"))}</span>`
+      : isExempt
+      ? `<span class="badge b-mute pm-w" ${tip(t("member.pool_exempt_tip"))}>${esc(t("member.pool_exempt_badge"))}</span>`
       : hasW
       ? `<span class="badge ${customW ? "b-ok" : "b-mute"} pm-w num" ${tip(t("admin.pool_w_badge_tip", {scope: rkScope, w: wtxt(r.weight), des: hasDes ? t("admin.pool_w_des_sfx", {des: gpuNum(des)}) : ""}))}>×${wtxt(r.weight)}</span>`
       : `<span class="badge b-mute pm-w num" ${tip(t("admin.pool_w_none_tip"))}>—</span>`;
     const pctInt = totalGpus > 0 ? Math.round(100 * r.gpus / totalGpus) : 0;
     const inQ = hasDes ? Math.min(r.gpus, des) : r.gpus;
     const overQ = hasDes ? Math.max(0, r.gpus - des) : 0;
-    const duePct = !isPri && totalGpus > 0 && hasDes && des > 0 ? Math.min(100, 100 * des / totalGpus) : 0;
+    const duePct = !isPri && !isExempt && totalGpus > 0 && hasDes && des > 0 ? Math.min(100, 100 * des / totalGpus) : 0;
     const barSegs = [];
     if (totalGpus > 0 && inQ > 0) barSegs.push({w: 100 * inQ / totalGpus, bg});
     if (totalGpus > 0 && overQ > 0) barSegs.push({w: 100 * overQ / totalGpus, bg, cls: "pm-over"});
@@ -2306,6 +2362,8 @@ function poolMemberRankings(p, info, opts) {
         name: r.name, used: gpuNum(r.gpus), tot: totalGpus,
         queued: r.queued > 0 ? t("admin.pool_row_tip_queued", {n: r.queued}) : "",
       })
+      : isExempt
+      ? `${r.name} · ${t("member.pool_exempt_badge")} (${gpuNum(r.gpus)} / ${totalGpus})`
       : t("admin.pool_row_bar_tip", {
         name: r.name, used: gpuNum(r.gpus), tot: totalGpus, pct: pctInt,
         w: hasW ? t("admin.pool_row_tip_w", {w: wtxt(r.weight)}) : "",
@@ -2315,7 +2373,7 @@ function poolMemberRankings(p, info, opts) {
         line: hasDes ? t("admin.pool_row_tip_line") : "",
       });
     let devBadge = "";
-    if (!isPri) {
+    if (!isPri && !isExempt) {
       if (contended && hasDes && des > 0) {
         if (r.gpus > des + 0.25) {
           devBadge = `<span class="badge b-warn pm-dev" ${tip(t("admin.pool_dev_over_tip", {scope: rkScope}))}>${esc(t("admin.pool_dev_over"))}</span>`;
@@ -2422,8 +2480,8 @@ function poolMemberRankings(p, info, opts) {
         const bg = r.self ? poolSelfColor(p, r.name || r.user) : poolMemColor(r.name || r.user, i);
         const rkHtml = r.crank != null && crankN >= 2 ? ` <span class="badge ${r.crank === 1 ? "b-ok" : "b-mute"} num fair-rk">#${r.crank}</span>` : "";
         const rkNote = r.crank != null && crankN >= 2 ? ` · ${fairRankTip(r.crank, crankN, r.puse, r.weight ?? 1, hlH, rkScope)}` : "";
-        const desNote = r.deserved != null ? t("admin.pool_idle_des_sfx", {des: gpuNum(r.deserved)}) : "";
-        const wNote = r.weight != null ? t("admin.pool_idle_w_lbl", {w: wtxt(r.weight)}) : t("admin.pool_w_none_tip");
+        const desNote = !r.fair_exempt && r.deserved != null ? t("admin.pool_idle_des_sfx", {des: gpuNum(r.deserved)}) : "";
+        const wNote = r.fair_exempt ? t("member.pool_exempt_badge") : (r.weight != null ? t("admin.pool_idle_w_lbl", {w: wtxt(r.weight)}) : t("admin.pool_w_none_tip"));
         const meTag = r.self ? ` <span class="badge b-ok pm-me">${esc(t("member.sh_you"))}</span>` : "";
         return {name: r.name, bg, tipText: `${r.name}${t("member.sh_colon")}${wNote}${desNote}${rkNote}`, extraHtml: meTag + rkHtml};
       }),
@@ -2485,10 +2543,11 @@ function poolUserGpuBar(p, u) {
 }
 function poolUserSummaryGrid(p, u, now = D.generated) {
   const {totalGpus, freeGpus, schedFreeGpus, poolQueued, maxFree, hasStat, myGpus, myQueued, myWeight,
-    deservedAll, deservedActive, activeW, contended, crankN, myCrank, myPuse, hlH, nextFreeTs, maxCardFreeMb} = u;
+    deservedAll, deservedActive, activeW, contended, crankN, myCrank, myPuse, myLocalPuse, hlH, nextFreeTs, maxCardFreeMb} = u;
   // 格 1 顺位与衰减账面明细：新格式快照以本池 crank_n/my_stat 为唯一权威（严禁被权限裁剪后的 pools.length===1 误导回填全局顺位/进度）；
   // 仅旧快照缺少 pool.crank_n 时回退全局 sched，并始终显式标注「全局」绝不标成「本池」。
-  const unitScope = t(p.sharedHost ? "member.sh_scope_host" : "member.sh_scope_pool");
+  const shareMeta = poolShareMeta(p, false);
+  const unitScope = shareMeta.state === "active" ? shareMeta.scopeLabel : t(p.sharedHost ? "member.sh_scope_host" : "member.sh_scope_pool");
   const S = D.sched;
   const hasPoolScope = p != null && ("crank_n" in p);
   const gMy = S ? mySchedGroup(S.projects || []) : [];
@@ -2496,13 +2555,22 @@ function poolUserSummaryGrid(p, u, now = D.generated) {
   const gHl = S?.hl_h ?? 24;
   let rkBadge = "";
   let cuseTxt = "";
+  let cuseTip = "";
   let fairSub = t(contended ? "admin.pool_sum_fair_con" : "admin.pool_sum_fair_solo", {scope: unitScope});
-  if (hasPoolScope) {
+  if (shareMeta.pendingLike) {
+    fairSub = t(`admin.pool_sum_share_${shareMeta.state}`);
+  } else if (hasPoolScope) {
     if (myCrank != null && crankN >= 2) {
       rkBadge = ` ${fairRankBadge(myCrank, crankN, myPuse ?? 0, myWeight, hlH, {prefix: t("admin.pool_sum_rk_pfx"), scopeLabel: unitScope})}`;
     }
     if (myPuse != null) {
-      cuseTxt = t("admin.pool_sum_cuse", {u: g1(myPuse), hl: wtxt(hlH)});
+      if (shareMeta.state === "active" && myLocalPuse != null) {
+        cuseTxt = t("admin.pool_sum_cuse_share", {local: g1(myLocalPuse), total: g1(myPuse)});
+        cuseTip = t("admin.pool_sum_cuse_share_tip", {local: g1(myLocalPuse), total: g1(myPuse), hl: wtxt(hlH)});
+      } else {
+        cuseTxt = t("admin.pool_sum_cuse", {u: g1(myPuse), hl: wtxt(hlH)});
+        cuseTip = t("admin.pool_sum_cuse_tip");
+      }
     }
     if (contended) {
       fairSub = t(myCrank === 1 ? "admin.pool_sum_fair_con_first" : "admin.pool_sum_fair_con", {scope: unitScope});
@@ -2563,7 +2631,7 @@ function poolUserSummaryGrid(p, u, now = D.generated) {
   const occVal = hasStat ? esc(t("admin.pool_sum_occ_val", {used: gpuNum(myGpus), q: myQueued})) : esc(t("admin.pool_sum_occ_pending"));
   const desVal = hasStat ? esc(t("admin.pool_sum_des_val", {des: gpuNum(deservedAll)})) : "—";
   return `<div class="pool-my-grid" aria-label="${esc(t("admin.pool_sum_aria"))}">
-    <div class="pmy-card"><div class="pmy-k"><span ${tip(poolOccScopeTip(p))}>${esc(t("admin.pool_sum_k_occ"))}</span>${wNote}${rkBadge}</div><div class="pmy-v num">${occVal}</div><div class="pmy-s" ${cuseTxt ? tip(t("admin.pool_sum_cuse_tip")) : ""}>${esc(occSub)}</div></div>
+    <div class="pmy-card"><div class="pmy-k"><span ${tip(poolOccScopeTip(p))}>${esc(t("admin.pool_sum_k_occ"))}</span>${wNote}${rkBadge}</div><div class="pmy-v num">${occVal}</div><div class="pmy-s" ${cuseTxt ? tip(cuseTip || t("admin.pool_sum_cuse_tip")) : ""}>${esc(occSub)}</div></div>
     <div class="pmy-card"><div class="pmy-k">${esc(t("admin.pool_sum_k_run"))}</div><div class="pmy-v num">${runVal} ${runBadge}</div><div class="pmy-s num">${esc(runSubParts.join(" · "))}</div></div>
     <div class="pmy-card"><div class="pmy-k">${esc(t("admin.pool_sum_k_des"))}</div><div class="pmy-v num">${desVal}</div><div class="pmy-s">${esc(burstSub)}</div></div>
   </div>`;
@@ -2745,6 +2813,7 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
     : `${copyIdCode(p.host_id, "sm")}${modeTag}`;
   const priTag = !host && !p.owner && p.admin_priority
     ? `<span class="badge b-info tag-sm" data-pool-pri="1" ${tip(t("member.pool_pri_badge_tip"))}>${esc(t("member.pool_pri_badge"))}</span>` : "";
+  const shareTag = !host && !p.owner ? poolShareMeta(p, adminView).badgeHtml : "";
   const hostMaintHtml = host ? hostMaintBanner(host, now) : "";
   const roPool = !host && isReadonlyPool(p);
   const admRoPool = !host && isAdminRoPool(p);
@@ -2756,7 +2825,7 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   return `<div class="card pool-card${adminView ? " pool-adm" : " pool-usr"}" id="board-${esc(p.id)}">
     <div class="pool-top">
       <div class="chd wrap pool-top-hd">
-        <span class="pool-top-l"><b>${esc(p.label)}</b>${poolLoadBadge(p, now)}${kind}${priTag}${roPoolBadge}${modelChip}${specChips}${maxFreeMemChip}</span>
+        <span class="pool-top-l"><b>${esc(p.label)}</b>${poolLoadBadge(p, now)}${kind}${priTag}${shareTag}${roPoolBadge}${modelChip}${specChips}${maxFreeMemChip}</span>
         <span class="pool-top-r"><span class="sm mut num nw">${esc(topRightStat)}</span>${u24Html}${action}</span>
       </div>
       ${roPoolNote}
@@ -2857,23 +2926,33 @@ function poolFillForm(st, p) {
   const mems = Array.isArray(p?.members) ? p.members.map(x => String(x).toLowerCase()) : [];
   const all = mems.includes("*");
   const hs = (p?.hosts || []).map(h => typeof h === "string" ? h : h.id).filter(Boolean);
+  const isPrivate = !!p?.owner;
+  const adminPriority = !isPrivate && !!p?.admin_priority;
+  const admSet = new Set((st.opts?.admins || []).map(a => String(a?.name || "").trim().toLowerCase()).filter(Boolean));
+  for (const r of p?.user_stats || []) {
+    if (r?.admin && r?.user) admSet.add(String(r.user).trim().toLowerCase());
+  }
   const weights = {};
   if (p?.member_weights && typeof p.member_weights === "object") {
     for (const [k, v] of Object.entries(p.member_weights)) {
+      const low = String(k || "").trim().toLowerCase();
       const n = Number(v);
-      if (k && Number.isFinite(n) && n > 0 && n <= 1000 && Math.abs(n - 1) >= 1e-9) weights[String(k).toLowerCase()] = +(n.toFixed(3));
+      const keepOne = !isPrivate && !adminPriority && admSet.has(low);
+      if (low && Number.isFinite(n) && n > 0 && n <= 1000 && (Math.abs(n - 1) >= 1e-9 || keepOne)) {
+        weights[low] = +(n.toFixed(3));
+      }
     }
   }
-  const isPrivate = !!p?.owner;
-  const adminPriority = !isPrivate && !!p?.admin_priority;
-  const admSet = new Set((st.opts?.admins || []).map(a => a.name.toLowerCase()));
   if (adminPriority) for (const k of admSet) delete weights[k];
   const weightAdmins = new Set(adminPriority ? [] : Object.keys(weights).filter(k => admSet.has(k)));
+  const shareGroup = isPrivate ? "" : String(p?.share_group || "").trim().toLowerCase();
   st.form = {
     id: p ? p.id : "",
     label: p ? (p.label || "") : "",
     exclusive: p ? p.exclusive !== false : true,
     admin_priority: adminPriority,
+    share_mode: shareGroup ? "shared" : "independent",
+    share_group: shareGroup,
     auto_renew: p && typeof p.auto_renew === "boolean" ? p.auto_renew : null,
     user_root_prefix: p ? (p.user_root_prefix || "") : "",
     hosts: new Set(hs),
@@ -2887,6 +2966,44 @@ function poolFillForm(st, p) {
   };
   st.origHosts = new Set(hs);
   st.origAdv = {auto_renew: st.form.auto_renew, user_root_prefix: st.form.user_root_prefix};
+}
+function poolCurCfg(st) {
+  return !st.isNew ? ((st.opts?.pools || []).find(x => x.id === st.id) || (D.pool?.pools || []).find(x => x.id === st.id)) : null;
+}
+function poolTargetHome(st, curPool = poolCurCfg(st)) {
+  const listsN = curPool?.lists ?? (curPool?.queue?.lists || 0);
+  if (!st.isNew && listsN > 0 && curPool?.worker_home) return curPool.worker_home;
+  for (const h of st.opts?.hosts || []) {
+    if (st.form.hosts.has(h.id) && h.worker_home) return h.worker_home;
+  }
+  return null;
+}
+function poolShareGroupsInfo(st, curPool = poolCurCfg(st)) {
+  const targetHome = poolTargetHome(st, curPool);
+  const sameMap = new Map();
+  const other = new Set();
+  for (const p of st.opts?.pools || []) {
+    if (!p || p.owner || (!st.isNew && p.id === st.id)) continue;
+    const g = String(p.share_group || "").trim().toLowerCase();
+    if (!g) continue;
+    if (targetHome && p.worker_home === targetHome) {
+      if (!sameMap.has(g)) sameMap.set(g, {name: g, labels: []});
+      sameMap.get(g).labels.push(p.label || p.id);
+    } else if (targetHome && p.worker_home && p.worker_home !== targetHome) {
+      other.add(g);
+    }
+  }
+  const same = [...sameMap.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return {targetHome, same, other};
+}
+function poolShareGroupError(st, curPool = poolCurCfg(st)) {
+  const f = st.form;
+  if ((!st.isNew && curPool?.owner) || f.share_mode !== "shared") return "";
+  const g = String(f.share_group || "").trim().toLowerCase();
+  if (!g) return t("admin.pool_err_share_req");
+  if (!POOL_ID_RE.test(g)) return t("admin.pool_err_share_fmt");
+  if (poolShareGroupsInfo(st, curPool).other.has(g)) return t("admin.pool_err_share_cross_home", {group: g});
+  return "";
 }
 function poolSuggestPrefix(st) {
   if (!st.isNew || st.prefixEdited) return;
@@ -2920,8 +3037,15 @@ function poolWeightSet(user, w) {
   if (!PM) return;
   const low = String(user || "").toLowerCase(), n = +(Number(w).toFixed(3));
   if (!low || !Number.isFinite(n) || n <= 0 || n > 1000) return;
-  if (Math.abs(n - 1) < 1e-9) delete PM.form.weights[low];
-  else PM.form.weights[low] = n;
+  const curPool = poolCurCfg(PM);
+  const isPrivate = !PM.isNew && !!curPool?.owner;
+  const admSet = new Set((PM.opts?.admins || []).map(a => String(a?.name || "").trim().toLowerCase()).filter(Boolean));
+  const isAdm = !isPrivate && (PM.form.weightAdmins.has(low) || admSet.has(low));
+  if (Math.abs(n - 1) < 1e-9 && !isAdm) delete PM.form.weights[low];
+  else {
+    PM.form.weights[low] = n;
+    if (isAdm) PM.form.weightAdmins.add(low);
+  }
   PM.dirty = true;
   PM.err = null;
   render(false);
@@ -2968,7 +3092,7 @@ function poolUrpError(raw) {
   return urp && (!urp.startsWith("/") || urp.split("/").includes("..") || /[\r\n\0]/.test(urp))
     ? t("admin.pool_err_urp") : "";
 }
-function poolValidation(st) {
+function poolValidation(st, curPool = poolCurCfg(st)) {
   const f = st.form, pid = f.id.trim();
   if (st.isNew) {
     if (!pid) return t("admin.pool_err_id_req");
@@ -2981,6 +3105,8 @@ function poolValidation(st) {
   const urpErr = poolUrpError(f.user_root_prefix);
   if (urpErr) return urpErr;
   if (!f.hosts.size) return t("admin.pool_err_hosts_req");
+  const sgErr = poolShareGroupError(st, curPool);
+  if (sgErr) return sgErr;
   return "";
 }
 function poolAdvSummary(f) {
@@ -3017,11 +3143,11 @@ function memberRowHtml(u, wr, {allMembers = false, lock = false, memAttr = "", m
       ${av}<span class="pl-m"><span class="pl-t"><b>${esc(u.person || u.name)}</b>${sub}${u.unknown ? `<span class="badge b-warn">${esc(t("member.acct_upick_missing"))}</span>` : ""}</span></span></label>
       ${wr && cap ? cap(wr) : ""}</div>`;
 }
-function memberAdminRowHtml(r, {memAttr = "", memVal = r.raw, lock = false, cap = "", actAttr = "", canRm = false, busy = false} = {}) {
+function memberAdminRowHtml(r, {memAttr = "", memVal = r.raw, lock = false, cap = "", actAttr = "", canRm = false, busy = false, rmTip = ""} = {}) {
   const av = memberAvHtml(r.raw || r.user, r.name, poolMemColor(r.name, r.idx));
   const tag = r.explicit ? "label" : "span";
   const ck = r.explicit ? `<input type="checkbox" ${memAttr} data-v="${esc(memVal)}" checked${lock ? " disabled" : ""}>` : "";
-  const rm = canRm && r.wAdmin ? `<button type="button" class="btn mini-btn" ${actAttr}="pwrmadm" data-v="${esc(r.user)}"${busy ? " disabled" : ""} ${tip(t("admin.pool_w_rm_adm_tip"))}>${esc(t("admin.pool_w_rm_adm"))}</button>` : "";
+  const rm = canRm && r.wAdmin ? `<button type="button" class="btn mini-btn" ${actAttr}="pwrmadm" data-v="${esc(r.user)}"${busy ? " disabled" : ""} ${tip(rmTip || t("admin.pool_w_rm_adm_tip"))}>${esc(t("admin.pool_w_rm_adm"))}</button>` : "";
   return `<div class="pl-row pl-mem-row">
       <${tag} class="pl-lbl">${ck}${av}<span class="pl-m"><span class="pl-t"><b>${esc(r.name)}</b>${r.raw && r.name !== r.raw ? `<span class="sm mut">${esc(r.raw)}</span>` : ""}<span class="badge b-mute">${esc(t("common.role_admin"))}</span></span></span></${tag}>
       <span class="pw-inline">${cap}${rm}</span></div>`;
@@ -3106,8 +3232,7 @@ function poolDrawer(id) {
   const lockedHome = !isNew && hasAct && curPool?.worker_home ? curPool.worker_home : null;
   const allHosts = st.opts?.hosts || [];
   const fleetSrvs = st.opts?.fleet_servers || [];
-  let targetHome = lockedHome;
-  if (!targetHome) for (const h of allHosts) if (f.hosts.has(h.id) && h.worker_home) { targetHome = h.worker_home; break; }
+  const targetHome = poolTargetHome(st, curPool);
   const poolHostOpt = h => {
     const checked = f.hosts.has(h.id);
     if (h.pool_id && h.pool_id !== (isNew ? "" : id)) return {checked, disabled: true, why: t("admin.pool_host_in_other", {pool: h.pool_label || h.pool_id}), ord: 2};
@@ -3194,26 +3319,75 @@ function poolDrawer(id) {
         <div class="sm mut" style="margin-top:5px">${esc(t("admin.pool_drw_pri_hint"))}</div>
       </div>`
     : "";
+  const shareOn = !isPrivate && f.share_mode === "shared";
+  const shareInfo = !isPrivate ? poolShareGroupsInfo(st, curPool) : {targetHome: null, same: [], other: new Set()};
+  const curSg = String(f.share_group || "").trim().toLowerCase();
+  const shareErr = !isPrivate ? poolShareGroupError(st, curPool) : "";
+  const sharePicksHtml = !shareInfo.targetHome
+    ? `<div class="sm mut">${esc(t("admin.pool_drw_share_need_host"))}</div>`
+    : shareInfo.same.length >= 6
+    ? `<div class="pl-share-picks"><span class="sm mut">${esc(t("admin.pool_drw_share_picks_lbl"))}</span>${filterMenu({
+        key: "pool:share_group",
+        value: curSg,
+        active: shareInfo.same.some(g => g.name === curSg),
+        allLabel: t("admin.pool_drw_share_pick_menu_all"),
+        options: shareInfo.same.map(g => ({
+          value: g.name,
+          label: `${g.name} (${g.labels.join(t("member.sh_sep_comma"))})`,
+          search: `${g.name} ${g.labels.join(" ")}`,
+        })),
+        open: popIs("menu:fm:pool:share_group", ""),
+        ariaLabel: t("admin.pool_drw_share_picks_aria"),
+        cls: "fm-form fm-sm",
+        attrs: dis.trim(),
+      })}</div>`
+    : shareInfo.same.length
+    ? `<div class="pl-share-picks" role="group" aria-label="${esc(t("admin.pool_drw_share_picks_aria"))}"><span class="sm mut">${esc(t("admin.pool_drw_share_picks_lbl"))}</span>${shareInfo.same.map(g => {
+        const on = g.name === curSg;
+        return `<button type="button" class="wq${on ? " on" : ""}" aria-pressed="${on}" data-pl="share_pick" data-v="${esc(g.name)}"${dis}>${esc(g.name)} <span class="mut">(${esc(g.labels.join(t("member.sh_sep_comma")))})</span></button>`;
+      }).join("")}</div>`
+    : "";
+  const shareSec = !isPrivate
+    ? `<div class="pl-share">
+        <div class="sm mut" style="margin-bottom:5px">${esc(t("admin.pool_drw_share_lbl"))}</div>
+        <div class="seg form-seg" role="radiogroup" aria-label="${esc(t("admin.pool_drw_share_lbl"))}">
+          <button type="button" role="radio" aria-checked="${!shareOn}" class="${!shareOn ? "on" : ""}" data-pl="share_mode" data-v="independent"${dis}>${esc(t("admin.pool_drw_share_ind"))}</button>
+          <button type="button" role="radio" aria-checked="${shareOn}" class="${shareOn ? "on" : ""}" data-pl="share_mode" data-v="shared"${dis}>${esc(t("admin.pool_drw_share_on"))}</button>
+        </div>
+        ${shareOn ? `<div class="pl-share-body">
+          <label>${esc(t("admin.pool_drw_share_group_lbl"))}
+            <input class="ain" data-plf="share_group" value="${esc(f.share_group)}" placeholder="${esc(t("admin.pool_drw_share_group_ph"))}" maxlength="32" autocomplete="off"${dis}>
+          </label>
+          ${sharePicksHtml}
+          <div class="sm mut">${esc(t("admin.pool_drw_share_hint"))}</div>
+          <div class="rn-err" id="plshareerr" style="${shareErr ? "" : "display:none"}">${esc(shareErr)}</div>
+        </div>` : ""}
+      </div>`
+    : "";
   const ready = poolOptsReady(st);
   const mm = can && ready ? poolMemberModel(st) : {rows: [], wRows: [], totW: 0, adminsLeft: []};
   const wRows = mm.wRows, totW = mm.totW;
   const wByUser = new Map(wRows.map(r => [r.user, r]));
   const selGpus = poolSelectedGpus(st);
-  const anyCustomW = wRows.some(r => Math.abs(r.weight - 1) >= 1e-9);
+  const hasExplicitAdmW = r => !isPrivate && r.wAdmin && Object.prototype.hasOwnProperty.call(f.weights, r.user);
+  const anyCustomW = wRows.some(r => Math.abs(r.weight - 1) >= 1e-9 || hasExplicitAdmW(r));
   const admAddHtml = can && ready && mm.adminsLeft.length
-    ? `<div class="pw-adms">${mm.adminsLeft.map(a => `<button type="button" class="btn mini-btn" data-pl="pwaddadm" data-v="${esc(a.low)}"${dis}>${esc(t("member.acct_ext_adm_add", {name: a.person || a.name}))}</button>`).join("")}</div>` : "";
+    ? `<div class="pw-adms">${mm.adminsLeft.map(a => `<button type="button" class="btn mini-btn" data-pl="pwaddadm" data-v="${esc(a.low)}"${dis}>${esc(t("member.acct_ext_adm_add", {name: a.person || a.name}))}</button>`).join("")}</div>`
+      + (!isPrivate && !priOn ? `<div class="sm mut" style="margin-top:4px">${esc(t("admin.pool_w_adm_unweighted_hint"))}</div>` : "")
+    : "";
   const wCapHtml = r => memberWeightCapHtml(r, {totW, gpus: selGpus, editW: f.editW, can, busy: st.busy, dataAttr: "data-pl", winAttr: "data-plwin"});
   const memLock = !can || st.busy;
   const memRows = mm.rows.map(u => memberRowHtml(u, u.checked ? wByUser.get(u.low) : null,
     {allMembers: f.allMembers, lock: memLock || f.allMembers, memAttr: 'data-plf="member"', memVal: u.low, cap: wCapHtml})).join("");
   const admWeightRows = priOn ? "" : wRows.filter(r => r.admin).map(r => memberAdminRowHtml(r,
-    {memAttr: 'data-plf="member"', memVal: r.user, lock: memLock, cap: wCapHtml(r), actAttr: "data-pl", canRm: true, busy: memLock})).join("");
+    {memAttr: 'data-plf="member"', memVal: r.user, lock: memLock, cap: wCapHtml(r), actAttr: "data-pl", canRm: true, busy: memLock,
+      rmTip: isPrivate ? "" : t("admin.pool_w_rm_adm_fair_tip")})).join("");
   const weightResetBtn = can && ready && wRows.length
     ? `<button type="button" class="btn mini-btn" data-pl="pwreset"${st.busy || !anyCustomW ? " disabled" : ""} ${tip(t(anyCustomW ? "admin.pool_w_reset_tip_on" : "admin.pool_w_reset_tip_off"))}>${esc(t("member.acct_ext_w_reset"))}</button>` : "";
   const memWeightBody = st.loading ? `<div class="empty">${esc(t("admin.pool_loading_accounts"))}</div>`
     : !can ? `<div class="empty">${esc(poolLanTip())}</div>`
     : !ready ? optsErrHtml
-    : priSwitch
+    : priSwitch + shareSec
       + `<div class="sm mut" style="margin-bottom:6px">${esc(t(priOn ? "admin.pool_drw_pri_mem_intro" : "admin.pool_mem_weight_intro"))}</div>`
       + (wRows.length ? poolWeightBar(wRows, selGpus, {id: "plwbar"}) : "")
       + `<div class="pl-list">
@@ -3225,7 +3399,7 @@ function poolDrawer(id) {
       + admAddHtml;
 
   // 固定底栏 + 编辑态 popConfirm 删除确认
-  const vErr = can && !st.loading ? (poolOptsReady(st) ? poolValidation(st) : t("admin.pool_verr_opts_missing")) : "";
+  const vErr = can && !st.loading ? (poolOptsReady(st) ? poolValidation(st, curPool) : t("admin.pool_verr_opts_missing")) : "";
   const delOpen = !isNew && popIs("pl-del", id);
   const delWarn = hasAct ? `<div class="rk-need"><div>${esc(t("admin.pool_del_warn_lists", {n: listsN}))}</div>
     <label class="sm pop-ck"><input type="checkbox" data-plf="forceDel"${f.forceDel ? " checked" : ""}${st.busy ? " disabled" : ""}> ${esc(t("admin.pool_del_force_ack"))}</label></div>` : "";
@@ -3256,18 +3430,28 @@ function poolInput(t, how) {
   if (!canPoolManage(curPool)) return;
   const k = t.dataset.plf, f = PM.form;
   PM.err = null;
-  if (k === "id" || k === "label" || k === "user_root_prefix") {
+  if (k === "id" || k === "label" || k === "user_root_prefix" || k === "share_group") {
     if (k === "user_root_prefix") PM.prefixEdited = true;
     f[k] = t.value; PM.dirty = true;
     if (how === "input") {
       PENDING = true;
-      const err = poolValidation(PM), sb = document.querySelector('[data-pl="save"]'), ve = document.getElementById("plverr"), en = document.getElementById("plentry"), uw = document.getElementById("plurpwarn");
+      const err = poolValidation(PM, curPool), sb = document.querySelector('[data-pl="save"]'), ve = document.getElementById("plverr"), en = document.getElementById("plentry"), uw = document.getElementById("plurpwarn");
       if (sb) sb.disabled = PM.busy || PM.loading || !!err || !poolOptsReady(PM);
       if (ve) ve.textContent = err;
       if (en && k === "id") { const p = f.id.trim(); en.textContent = p ? (p === "pool" ? "pool" : `pool:${p}`) : "pool:<id>"; }
       if (uw && k === "user_root_prefix") uw.style.display = (f.allMembers || f.members.size > 0) && !f.user_root_prefix.trim() ? "" : "none";
       const advSum = document.getElementById("pladvsum");
       if (advSum && k === "user_root_prefix") advSum.textContent = poolAdvSummary(f);
+      if (k === "share_group") {
+        const sErr = poolShareGroupError(PM, curPool), se = document.getElementById("plshareerr");
+        if (se) { se.textContent = sErr; se.style.display = sErr ? "" : "none"; }
+        const curG = f.share_group.trim().toLowerCase();
+        for (const btn of document.querySelectorAll?.('[data-pl="share_pick"]') || []) {
+          const on = btn.dataset?.v === curG;
+          btn.classList?.toggle("on", on);
+          btn.setAttribute?.("aria-pressed", String(on));
+        }
+      }
       return;
     }
   } else if (k === "host") {
@@ -3316,6 +3500,20 @@ async function poolAct(act, d) {
     st.dirty = true; st.err = null;
     return render(false);
   }
+  if (act === "share_mode") {
+    if (!st.isNew && curPool?.owner) return;
+    f.share_mode = d.v === "shared" ? "shared" : "independent";
+    st.dirty = true; st.err = null;
+    return render(false);
+  }
+  if (act === "share_pick") {
+    if (!st.isNew && curPool?.owner) return;
+    const g = String(d.v || "").trim().toLowerCase();
+    f.share_mode = g ? "shared" : "independent";
+    f.share_group = g;
+    st.dirty = true; st.err = null;
+    return render(false);
+  }
   if (act === "autorenew") {
     f.auto_renew = d.v === "1" ? true : d.v === "0" ? false : null; st.dirty = true; st.err = null;
     return render(false);
@@ -3339,12 +3537,15 @@ async function poolAct(act, d) {
   if (act === "pwreset") {
     f.editW = null;
     f.weights = {};
+    f.weightAdmins.clear();
     st.dirty = true; st.err = null;
     return render(false);
   }
   if (act === "pwaddadm" && d.v) {
     if (f.admin_priority) return;
-    f.weightAdmins.add(String(d.v).toLowerCase());
+    const low = String(d.v).toLowerCase();
+    f.weightAdmins.add(low);
+    if (!(low in f.weights)) f.weights[low] = 1;
     st.dirty = true;
     return render(false);
   }
@@ -3397,15 +3598,17 @@ async function poolAct(act, d) {
   }
   if (act === "save") {
     if (!poolOptsReady(st)) return;
-    const verr = poolValidation(st);
+    const verr = poolValidation(st, curPool);
     if (verr) { st.err = verr; return render(false); }
     st.busy = true; st.err = null; render(false);
     try {
+      const isPrivate = !st.isNew && !!curPool?.owner;
       const mw = {};
       for (const r of poolMemberModel(st).wRows) {
-        if (Math.abs(r.weight - 1) >= 1e-9) mw[r.user] = r.weight;
+        if (Math.abs(r.weight - 1) >= 1e-9 || (!isPrivate && r.wAdmin && Object.prototype.hasOwnProperty.call(f.weights, r.user))) {
+          mw[r.user] = r.weight;
+        }
       }
-      const isPrivate = !st.isNew && !!curPool?.owner;
       const payload = {
         id: st.isNew ? f.id.trim() : st.id,
         label: f.label.trim() || null,
@@ -3417,12 +3620,17 @@ async function poolAct(act, d) {
         user_root_prefix: f.user_root_prefix.trim() || null,
         create: st.isNew,
       };
-      if (!isPrivate) payload.admin_priority = !!f.admin_priority;
+      if (!isPrivate) {
+        payload.admin_priority = !!f.admin_priority;
+        payload.share_group = f.share_mode === "shared" ? f.share_group.trim().toLowerCase() : null;
+      }
       const r = await postJSON("api/pools/save", payload);
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
       if (PM === st && st.visit === visit) {
         if (PMW_EDIT?.pid === payload.id) PMW_EDIT = null;
+        const localP = Array.isArray(D.pool?.pools) ? D.pool.pools.find(x => x && x.id === payload.id) : null;
+        if (localP && j.share_state) poolApplyMemberWeight(localP, "", 1, mw, {shareState: j.share_state});
         if (typeof extSyncPoolWeights === "function") extSyncPoolWeights(payload.id, mw);
         if (typeof standaloneMetaInvalidate === "function") standaloneMetaInvalidate();
         poolLeave();
@@ -3478,27 +3686,61 @@ function schedNowText(cards, queued, waiting = 0, running = 0) {
   ].filter(Boolean).join(" · ");
 }
 
-function poolApplyMemberWeight(pool, userLow, effW, memberWeights) {
+function poolApplyMemberWeight(pool, userLow, effW, memberWeights, {exempt = null, shareState = null} = {}) {
   if (!pool) return;
+  const hitRow = userLow && Array.isArray(pool.user_stats)
+    ? pool.user_stats.find(r => r && String(r.user || "").toLowerCase() === userLow) : null;
   if (memberWeights && typeof memberWeights === "object") {
     pool.member_weights = {...memberWeights};
-  } else {
+  } else if (userLow) {
     const mw = {...(pool.member_weights || {})};
-    if (Math.abs(effW - 1) < 1e-9) delete mw[userLow];
+    const keepAdmOne = !pool.owner && !pool.admin_priority && !!hitRow?.admin && exempt !== true;
+    if (exempt === true || (Math.abs(effW - 1) < 1e-9 && !keepAdmOne)) delete mw[userLow];
     else mw[userLow] = effW;
     pool.member_weights = mw;
   }
+  if (shareState === "pending") {
+    pool.share_state = "pending";
+    pool.contended = false;
+    pool.crank_n = 0;
+  }
   const isPri = r => !!r?.admin_priority;
+  const isEx = r => !isPri(r) && !!r?.fair_exempt;
   if (Array.isArray(pool.user_stats)) {
+    if (hitRow && !isPri(hitRow)) {
+      if (exempt === true) {
+        hitRow.fair_exempt = true;
+        hitRow.weight = 0;
+        hitRow.deserved = 0;
+        hitRow.crank = null;
+        hitRow.puse = null;
+        hitRow.local_puse = null;
+        delete hitRow.used_pct;
+        delete hitRow.deserved_pct;
+        delete hitRow.cuse_sum;
+      } else if (exempt === false) {
+        hitRow.fair_exempt = false;
+        hitRow.weight = effW;
+      } else {
+        hitRow.weight = effW;
+      }
+    }
     const rawGpus = Number(pool.gpus || 0);
-    const priGpus = pool.user_stats.reduce((a, r) => a + (isPri(r) ? Math.max(0, Number(r.gpus || 0)) : 0), 0);
-    const poolGpus = Math.max(0, rawGpus - priGpus);
+    const exclGpus = pool.user_stats.reduce((a, r) => a + ((isPri(r) || isEx(r)) ? Math.max(0, Number(r.gpus || 0)) : 0), 0);
+    const poolGpus = Math.max(0, rawGpus - exclGpus);
     let totW = 0, actW = 0;
     const compByKey = new Map();
     for (const r of pool.user_stats) {
       if (!r || typeof r !== "object") continue;
-      if (isPri(r)) continue;
-      if (String(r.user || "").toLowerCase() === userLow) r.weight = effW;
+      if (shareState === "pending") {
+        r.crank = null;
+        r.puse = null;
+        r.local_puse = null;
+        delete r.used_pct;
+        delete r.deserved_pct;
+        delete r.cuse_sum;
+      }
+      if (isPri(r) || isEx(r)) continue;
       const rw = poolStatWeight(r);
       totW += rw;
       if (r.active) actW += rw;
@@ -3512,10 +3754,10 @@ function poolApplyMemberWeight(pool, userLow, effW, memberWeights) {
     const cTotW = [...compByKey.values()].reduce((a, v) => a + v, 0);
     for (const r of pool.user_stats) {
       if (!r || typeof r !== "object") continue;
-      if (isPri(r)) {
+      if (isPri(r) || isEx(r)) {
         r.weight = 0;
         r.deserved = 0;
-        r.deserved_pct = 0;
+        if (isPri(r)) r.deserved_pct = 0;
         continue;
       }
       const rw = poolStatWeight(r);
@@ -3545,27 +3787,35 @@ function poolApplyMemberWeight(pool, userLow, effW, memberWeights) {
     }
   }
 }
-async function poolMemWSet(pid, user, w) {
+async function poolMemWSet(pid, user, w, {allowExempt = false, remove = false} = {}) {
   const low = String(user || "").toLowerCase();
   const key = poolMemWKey(pid, low);
   const pool = (D.pool?.pools || []).find(x => x && x.id === pid);
   const curRow = (pool?.user_stats || []).find(r => String(r.user || "").toLowerCase() === low);
-  if (!low || !pool || !canPoolMemberWeight(pool, curRow) || PMW_BUSY.has(key)) return;
-  const norm = +(Number(w).toFixed(3));
-  if (!Number.isFinite(norm) || norm <= 0 || norm > 1000) return;
-  const curW = Number(curRow?.weight) > 0 ? Number(curRow.weight) : (Number(pool.member_weights?.[low]) > 0 ? Number(pool.member_weights[low]) : 1);
-  if (Math.abs(norm - curW) < 1e-9) return;
+  const okGate = allowExempt ? (canPoolMemberWeight(pool) && !curRow?.admin_priority) : canPoolMemberWeight(pool, curRow);
+  if (!low || !pool || !okGate || PMW_BUSY.has(key)) return;
+  if (remove) {
+    if (!curRow?.admin || curRow?.admin_priority) return;
+  } else {
+    const norm = +(Number(w).toFixed(3));
+    if (!Number.isFinite(norm) || norm <= 0 || norm > 1000) return;
+    const curW = curRow?.fair_exempt ? 0 : (Number(curRow?.weight) > 0 ? Number(curRow.weight) : (Number(pool.member_weights?.[low]) > 0 ? Number(pool.member_weights[low]) : 1));
+    if (Math.abs(norm - curW) < 1e-9) return;
+    w = norm;
+  }
   PMW_BUSY.add(key);
   render(false);
   try {
-    const r = await postJSON("api/pools/weight", {id: pid, user: low, weight: norm});
+    const r = await postJSON("api/pools/weight", {id: pid, user: low, weight: remove ? null : w});
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
-    const effW = Number(j.weight) > 0 ? +(Number(j.weight).toFixed(3)) : norm;
+    const effW = remove ? 0 : (Number(j.weight) > 0 ? +(Number(j.weight).toFixed(3)) : Number(w));
     const nextPool = (D.pool?.pools || []).find(x => x && x.id === pid);
-    if (nextPool) poolApplyMemberWeight(nextPool, low, effW, j.member_weights);
+    const exempt = remove ? true : (allowExempt ? false : null);
+    if (nextPool) poolApplyMemberWeight(nextPool, low, effW, j.member_weights, {exempt, shareState: j.share_state || null});
     if (typeof extSyncPoolWeights === "function") extSyncPoolWeights(pid, (nextPool || pool).member_weights || {});
-    smsg(j.msg || t("admin.pool_w_saved_msg", {pool: (nextPool || pool).label || pid, user: low, w: wtxt(effW)}));
+    const pLbl = (nextPool || pool).label || pid;
+    smsg(j.msg || (remove ? t("admin.pool_w_saved_rm_msg", {pool: pLbl, user: low}) : t("admin.pool_w_saved_msg", {pool: pLbl, user: low, w: wtxt(effW)})));
     if (j.changed && typeof collectNow === "function") collectNow(false);
   } catch (e) {
     smsg(t("member.sh_weight_save_err", {err: e.message || e}));
@@ -3598,7 +3848,18 @@ function poolMemWAct(act, d) {
   if (!pid || !low || PMW_BUSY.has(poolMemWKey(pid, low))) return;
   const pool = (D.pool?.pools || []).find(x => x && x.id === pid);
   const row = (pool?.user_stats || []).find(r => String(r.user || "").toLowerCase() === low);
-  if (!pool || !canPoolMemberWeight(pool, row)) return;
+  if (!pool) return;
+  if (act === "pwone") {
+    PMW_EDIT = null;
+    if (row?.fair_exempt && canPoolMemberWeight(pool)) return poolMemWSet(pid, low, 1, {allowExempt: true});
+    return;
+  }
+  if (act === "pwrmadm") {
+    PMW_EDIT = null;
+    if (row?.admin && !row.admin_priority && !row.fair_exempt && canPoolMemberWeight(pool, row)) return poolMemWSet(pid, low, null, {remove: true});
+    return;
+  }
+  if (!canPoolMemberWeight(pool, row)) return;
   const curW = Number(row?.weight) > 0 ? Number(row.weight) : (Number(pool.member_weights?.[low]) > 0 ? Number(pool.member_weights[low]) : 1);
   if (act === "pwe") {
     PMW_EDIT = {pid, user: low, val: wtxt(curW)};
@@ -3615,14 +3876,17 @@ function poolMemWAct(act, d) {
   }
 }
 
-function schedPersonRow({whoName, pw, use, rk, fairRankTot, hlH, gk = "", open = false, flagBadges = "", togBtn = "",
-                         bar, nowTxt, waitTipAttr, waitSeconds, grpTotHtml, edit = false, pwCellHtml = "", adminPriority = false}) {
+function schedPersonRow({whoName, pw, use, localUse = null, rk, fairRankTot, hlH, gk = "", open = false, flagBadges = "", togBtn = "",
+                         bar, nowTxt, waitTipAttr, waitSeconds, grpTotHtml, edit = false, pwCellHtml = "", adminPriority = false, fairExempt = false}) {
   const bg = poolMemColor(whoName);
   const avIn = avatarInner(whoName);
   const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(bg)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(whoName))}</span>`;
-  const rkBadge = adminPriority ? "" : fairRankBadge(rk, fairRankTot, use, pw, hlH, {cls: "sch-rk"});
+  const rkBadge = adminPriority || fairExempt ? "" : fairRankBadge(rk, fairRankTot, use, pw, hlH, {cls: "sch-rk"});
   const pwCell = pwCellHtml || `<span class="badge ${Math.abs(pw - 1) > 1e-6 ? "b-ok" : "b-mute"} num" ${tip(t("member.sh_pw_member_tip", {w: wtxt(pw)}))}>${esc(t("member.sh_pw_member_lbl", {w: wtxt(pw)}))}</span>`;
-  const cuseSub = adminPriority || use == null ? "" : `<div class="sch-cuse-sub sm mut num" ${tip(t("member.sh_cuse_sub_tip", {u: g1(use), hl: wtxt(hlH)}))}>${esc(t("member.sh_my_cuse_txt", {u: g1(use), hl: wtxt(hlH)}))}</div>`;
+  const cuseSub = adminPriority || fairExempt || use == null ? ""
+    : localUse != null
+    ? `<div class="sch-cuse-sub sm mut num" ${tip(t("member.sh_cuse_share_tip", {local: g1(localUse), total: g1(use), hl: wtxt(hlH)}))}>${esc(t("member.sh_cuse_share_txt", {local: g1(localUse), total: g1(use)}))}</div>`
+    : `<div class="sch-cuse-sub sm mut num" ${tip(t("member.sh_cuse_sub_tip", {u: g1(use), hl: wtxt(hlH)}))}>${esc(t("member.sh_my_cuse_txt", {u: g1(use), hl: wtxt(hlH)}))}</div>`;
   return `<tr class="sch-pp${open ? " open" : ""}"${gk ? ` data-sch-grp="${esc(gk)}"` : ""}>
     <td><div class="sch-pp-who">${av}${rkBadge}<b class="sch-pp-nm ell" ${tip(whoName)}>${esc(whoName)}</b>${flagBadges}${togBtn}</div></td>
     <td class="nw" data-label="${esc(t("member.sh_col_weight"))}">${pwCell}</td>
@@ -3637,6 +3901,7 @@ function memberSchedCard(pool) {
   const host = pool.sharedHost, admin = poolViewAdmin(), scope = t(host ? "member.sh_scope_host" : "member.sh_scope_pool");
   const rows = (pool.user_stats || []).filter(r => r.name && (admin || r.self || r.other));
   if (!rows.length && (!host || !pool.user_stats)) return "";
+  const shareMeta = host ? {state: "independent", pendingLike: false, summary: "", noteHtml: ""} : poolShareMeta(pool, admin);
   const canEditMemW = !host && admin && canPoolMemberWeight(pool);
   const schedById = admin ? new Map((D.sched?.projects || []).map(p => [p.id, p])) : null;
   const hasProj = admin && rows.some(r => Object.keys(r.projects || {}).length > 0);
@@ -3672,18 +3937,31 @@ function memberSchedCard(pool) {
   };
   const body = rows.map(r => {
     const isPri = !!r.admin_priority;
-    const w = isPri ? 0 : poolStatWeight(r);
+    const isExempt = !isPri && !!r.fair_exempt;
+    const w = isPri || isExempt ? 0 : poolStatWeight(r);
     const userLow = String(r.user || "").toLowerCase();
-    const pwCellHtml = isPri
-      ? `<span class="badge b-info sch-pri-badge" ${tip(t("member.pool_pri_row_w_tip"))}>${esc(t("member.pool_pri_row_w"))}</span>`
-      : canPoolMemberWeight(pool, r) && userLow
-      ? memberWeightCapHtml({user: userLow, name: r.name, weight: w}, {
-        editW: PMW_EDIT, can: true, busy: PMW_BUSY.has(poolMemWKey(pool.id, userLow)),
-        dataAttr: "data-pmw", winAttr: "data-pmwin", compact: true, pid: pool.id,
-      })
-      : "";
+    const busy = PMW_BUSY.has(poolMemWKey(pool.id, userLow));
+    let pwCellHtml = "";
+    if (isPri) {
+      pwCellHtml = `<span class="badge b-info sch-pri-badge" ${tip(t("member.pool_pri_row_w_tip"))}>${esc(t("member.pool_pri_row_w"))}</span>`;
+    } else if (isExempt) {
+      const setBtn = canEditMemW && userLow
+        ? `<button type="button" class="btn mini-btn" data-pmw="pwone" data-v="${esc(userLow)}" data-pid="${esc(pool.id)}"${busy ? " disabled" : ""} ${tip(t("admin.pool_w_set_one_tip"))}>${esc(t("admin.pool_w_set_one"))}</button>` : "";
+      pwCellHtml = `<span class="pmw-cell"><span class="badge b-mute" ${tip(t("member.pool_exempt_tip"))}>${esc(t("member.pool_exempt_row_w"))}</span>${setBtn}</span>`;
+    } else if (canPoolMemberWeight(pool, r) && userLow) {
+      const cap = memberWeightCapHtml({user: userLow, name: r.name, weight: w}, {
+        editW: PMW_EDIT, can: true, busy, dataAttr: "data-pmw", winAttr: "data-pmwin", compact: true, pid: pool.id,
+      });
+      const rmBtn = !pool.owner && r.admin
+        ? `<button type="button" class="btn mini-btn" data-pmw="pwrmadm" data-v="${esc(userLow)}" data-pid="${esc(pool.id)}"${busy ? " disabled" : ""} ${tip(t("admin.pool_w_rm_adm_fair_tip"))}>${esc(t("admin.pool_w_rm_adm"))}</button>` : "";
+      pwCellHtml = rmBtn ? `<span class="pmw-cell">${cap}${rmBtn}</span>` : cap;
+    }
     const bar = isPri
       ? `<span class="sm sch-pri-note">${esc(t("member.pool_pri_row_bar"))}</span>`
+      : isExempt
+      ? `<span class="sm mut" ${tip(t("member.pool_exempt_tip"))}>${esc(t("member.pool_exempt_row_bar"))}</span>`
+      : shareMeta.pendingLike
+      ? `<span class="sm mut">${esc(t(`member.sh_share_${shareMeta.state}_bar`))}</span>`
       : r.puse == null ? "—" : r.deserved_pct == null ? esc(t("member.sh_no_comp"))
       : r.cuse_sum < CUSE_MIN_BASE ? esc(t("member.sh_comp_just_started"))
       : personShareBar(r.name, r.puse, r.cuse_sum, r.used_pct, r.deserved_pct, t("member.sh_pw_short", {w: wtxt(w)}));
@@ -3693,16 +3971,17 @@ function memberSchedCard(pool) {
     const gk = projects.length ? pool.id + ":" + (r.user || userLow) : "", open = isGrpOpen(gk, projects);
     const togBtn = gk ? schedGroupButton(gk, open, projects.length) : "";
     const children = open ? projects.map(childRow).join("") : "";
-    return schedPersonRow({gk, open, togBtn, whoName: r.name, pw: w, use: isPri ? null : r.puse, rk: isPri ? null : r.crank,
+    const localUse = shareMeta.state === "active" && typeof r.local_puse === "number" && Number.isFinite(r.local_puse) ? Math.max(0, r.local_puse) : null;
+    return schedPersonRow({gk, open, togBtn, whoName: r.name, pw: w, use: isPri || isExempt || shareMeta.pendingLike ? null : r.puse, localUse, rk: isPri || isExempt ? null : r.crank,
       fairRankTot: pool.crank_n, hlH: pool.hl_h ?? 24, flagBadges: r.self ? `<span class="badge b-ok">${esc(t("member.sh_you"))}</span>` : "", bar,
       nowTxt: schedNowText(r.gpus, r.queued, 0, r.running), waitSeconds: r.avg_wait_s, waitTipAttr: tip(t("member.sh_avg_wait_scope_tip", {scope})),
-      grpTotHtml: totals, edit, pwCellHtml, adminPriority: isPri}) + children;
+      grpTotHtml: totals, edit, pwCellHtml, adminPriority: isPri, fairExempt: isExempt}) + children;
   }).join("") || `<tr><td class="mut" colspan="${edit ? 7 : 6}">${esc(t("member.sh_no_members"))}</td></tr>`;
-  const summary = host ? hostWeightSummary(pool) + " · " + t("member.sh_comp_host_only") : pool.label;
+  const summary = host ? hostWeightSummary(pool) + " · " + t("member.sh_comp_host_only") : [pool.label, shareMeta.summary].filter(Boolean).join(" · ");
   const wTip = canEditMemW
     ? t(hasProj ? "admin.pool_w_col_tip_edit_proj" : "admin.pool_w_col_tip_edit", {scope})
     : t("member.sh_col_w_tip_member", {scope});
-  return schedTable(body, {member: true, scope, showGrouped: hasProj, edit, showMsg: admin, wTip, flagSummary: esc(summary)});
+  return schedTable(body, {member: true, scope, showGrouped: hasProj, edit, showMsg: admin, wTip, flagSummary: esc(summary), topNoteHtml: shareMeta.noteHtml});
 }
 
 function schedGroupButton(gk, open, count) {
@@ -3771,11 +4050,12 @@ function schedCard(pool = null) {
   return schedTable(body, {showGrouped, edit, flagSummary, strip: showGrouped ? "" : myPersonShareStrip(ps)});
 }
 
-function schedTable(body, {member = false, scope = t("member.sh_scope_pool"), showGrouped = true, edit = false, showMsg = false, wTip = "", flagSummary = "", strip = ""}) {
+function schedTable(body, {member = false, scope = t("member.sh_scope_pool"), showGrouped = true, edit = false, showMsg = false, wTip = "", flagSummary = "", strip = "", topNoteHtml = ""}) {
   const colgroup = `<colgroup><col class="sch-c-who"><col class="sch-c-w"><col class="sch-c-bar"><col class="sch-c-now"><col class="sch-c-wait"><col class="sch-c-tot">${edit ? '<col class="sch-c-act">' : ""}</colgroup>`;
   const whoHd = esc(t(member && !showGrouped ? "member.sh_col_member" : (!member && !showGrouped) ? "member.sh_col_proj" : "member.sh_col_member_proj"));
   const wHdTip = wTip || (member ? t("member.sh_col_w_tip_member", {scope}) : t(showGrouped ? "member.sh_col_w_tip_grp" : "member.sh_col_w_tip_proj"));
   return `<div class="card"><div class="chd wrap"><b>${esc(t("member.sh_schtbl_title"))}</b>${helpTip("sched")}${flagSummary ? `<span class="sm mut">${flagSummary}</span>` : ""}</div>
+    ${topNoteHtml}
     ${(!member || showMsg) && SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
     ${strip}
     <div class="scroll sch-scroll"><table class="schtbl">${colgroup}<tr class="m-hd"><th>${whoHd}</th><th ${tip(wHdTip)}>${esc(t("member.sh_col_weight"))}</th><th ${tip(member ? t("member.sh_col_bar_tip_member", {scope}) : t("member.sh_col_bar_tip_grp"))}>${esc(t("member.sh_col_used_deserved"))}</th><th>${esc(t("member.sh_col_now"))}</th><th>${esc(t("member.sh_col_avg_wait"))}</th><th class="r" ${tip(member ? t("member.sh_col_tot_tip_member", {scope}) : t("member.sh_col_tot_tip_proj"))}>${esc(member ? t("member.sh_col_tot_scope", {scope}) : t("member.sh_col_tot_usage"))}</th>${edit ? `<th class="r">${esc(t("member.sh_col_action"))}</th>` : ""}</tr>

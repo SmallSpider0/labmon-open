@@ -1289,6 +1289,10 @@ document.addEventListener("click", e => {
       FFOCUS = trig;
       return extSegAct("shared_host", val);
     }
+    if (key === "pool:share_group") {
+      FFOCUS = trig;
+      return poolAct("share_pick", {v: val});
+    }
     if (key === "stg:domain") {
       FFOCUS = trig;
       diskSelectDomain(val);
