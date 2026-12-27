@@ -256,9 +256,11 @@ export interface HostEntry extends HostDisplay {
 
 interface PoolMemberUsage {
   admin_priority?: boolean;
+  fair_exempt?: boolean;
   gpu_h?: number;
   cpu_h?: number;
   avg_wait_s?: number | null;
+  local_puse?: number | null;
   cuse_sum?: number;
   used_pct?: number;
   deserved_pct?: number;
@@ -303,6 +305,10 @@ export interface PoolMyStat {
   deserved_all: number;
   deserved_active: number;
   puse?: number;
+  local_puse?: number;
+  used_pct?: number;
+  deserved_pct?: number;
+  cuse_sum?: number;
   crank?: number;
   crank_n?: number;
 }
@@ -313,8 +319,11 @@ export interface PoolWeightResp {
   weight: number;
   member_weights: Readonly<Record<string, number>>;
   changed: boolean;
+  share_state?: PoolShareState;
   msg: string;
 }
+
+export type PoolShareState = "independent" | "single" | "active" | "pending" | "unsupported" | "unavailable";
 
 export interface PoolItem {
   id: string;
@@ -322,6 +331,10 @@ export interface PoolItem {
   label: string;
   exclusive: boolean;
   admin_priority: boolean;
+  share_group?: string | null;
+  share_state?: PoolShareState;
+  share_pools?: readonly string[];
+  share_pool_count?: number;
   auto_renew?: boolean | null;
   members?: readonly string[];
   member_weights?: Readonly<Record<string, number>>;

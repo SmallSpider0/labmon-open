@@ -979,7 +979,7 @@ module.exports = function register(ctx) {
     has(drwNew, 'role="radiogroup"'); has(drwNew, "独占模式"); has(drwNew, "开放模式");
     has(drwNew, '<footer class="dft">');
     has(drwNew, "已归属「另一个池」"); has(drwNew, "独立主机不共享集群 worker_home");
-    has(drwNew, "管理员默认有权使用所有算力池"); has(drwNew, "全部普通用户");
+    has(drwNew, "管理员默认可用本池，显式设权（含 ×1）才计入公平份额"); has(drwNew, "全部普通用户");
     // #330 / #434 / #1234：通俗区分共享调度目录与成员项目目录范围，不向用户裸露 hosts.toml / worker_home / user_root_prefix 内部键名
     ok(!drwNew.includes("已锁定共享目录"), "不应再出现易混淆的「已锁定共享目录」文案");
     ok(!drwNew.includes("请先在 hosts.toml 登记为常驻") && !drwNew.includes("hosts.toml"), "算力池抽屉不应暴露 hosts.toml 文件名");

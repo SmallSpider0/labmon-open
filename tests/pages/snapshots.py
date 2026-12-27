@@ -4985,6 +4985,107 @@ def pool_expand_preview(p0: str = "pool-east", p1: str = "pool-west") -> dict:
     }
 
 
+def overview_share_group() -> dict:
+    """共有池公平份额互通与管理员显式权重合成快照（#1848 PR-2）。"""
+    d = overview()
+    d["lan"] = {"ok": True}
+    d["server"] = {"role": "primary"}
+    d["accounts"] = [
+        {"name": "admin_a", "person": "AdminA", "role": "admin"},
+        {"name": "admin_b", "person": "AdminB", "role": "admin"},
+        {"name": "member_a", "person": "MemberA", "role": "user"},
+        {"name": "member_b", "person": "MemberB", "role": "user"},
+    ]
+    d["proj_meta"] = {
+        "proj-adm": {"title": "AdminProj", "person": "AdminA"},
+        "proj-a": {"title": "ProjA", "person": "MemberA"},
+    }
+    base_host = lambda hid, lbl, gpus=4, free=2: {
+        "id": hid, "label": lbl, "online": True, "gpus": gpus, "free_gpus": free, "running": gpus - free, "queued": 0,
+    }
+    d["pool"] = {"pools": [
+        {
+            "id": "pool-alpha", "host_id": "pool:pool-alpha", "label": "Alpha Pool", "exclusive": True,
+            "admin_priority": False, "share_group": "grp-main", "share_state": "active",
+            "share_pools": ["pool-alpha", "pool-beta"], "share_pool_count": 2,
+            "online": 1, "total": 1, "gpus": 4, "free_gpus": 1, "sched_free_gpus": 1, "running": 3, "queued": 1,
+            "hl_h": 24, "contended": True, "crank_n": 3, "total_w": 4, "active_w": 4,
+            "members": ["member_a", "member_b"], "member_weights": {"admin_a": 1, "member_a": 2},
+            "hosts": [base_host("srv-a", "SRV-A", 4, 1)],
+            "shares": [
+                {"user": "member_a", "name": "MemberA", "weight": 2, "pct": 50.0},
+                {"user": "member_b", "name": "MemberB", "weight": 1, "pct": 25.0},
+                {"user": "admin_a", "name": "AdminA", "weight": 1, "pct": 25.0, "admin": True},
+            ],
+            "user_stats": [
+                {"user": "admin_a", "name": "AdminA", "pk": "k-adma", "admin": True, "weight": 1, "gpus": 1, "running": 1, "queued": 0,
+                 "deserved": 0.75, "active": True, "puse": 5.0, "local_puse": 2.0, "cuse_sum": 20.0, "used_pct": 25.0, "deserved_pct": 25.0, "crank": 3, "gpu_h": 6, "cpu_h": 12, "avg_wait_s": 60,
+                 "projects": {"proj-adm": {"running": 1, "queued": 0}}},
+                {"user": "admin_b", "name": "AdminB", "pk": "k-admb", "admin": True, "fair_exempt": True, "weight": 0, "gpus": 1, "running": 1, "queued": 0,
+                 "deserved": 0.0, "active": True, "puse": None, "local_puse": None, "crank": None, "gpu_h": 4, "cpu_h": 8, "avg_wait_s": 30},
+                {"user": "member_a", "name": "MemberA", "pk": "k-mema", "admin": False, "weight": 2, "gpus": 1, "running": 1, "queued": 1,
+                 "deserved": 1.5, "active": True, "puse": 6.5, "local_puse": 1.5, "cuse_sum": 20.0, "used_pct": 32.5, "deserved_pct": 50.0, "crank": 1, "gpu_h": 9, "cpu_h": 18, "avg_wait_s": 120,
+                 "projects": {"proj-a": {"running": 1, "queued": 1}}},
+                {"user": "member_b", "name": "MemberB", "pk": "k-memb", "admin": False, "weight": 1, "gpus": 0, "running": 0, "queued": 0,
+                 "deserved": 0.75, "active": False, "puse": 4.0, "local_puse": 3.0, "cuse_sum": 20.0, "used_pct": 20.0, "deserved_pct": 25.0, "crank": 2, "gpu_h": 3, "cpu_h": 6, "avg_wait_s": 90},
+            ],
+            "queue": {"lists": 0, "claims": {}, "backlog": 0, "items": []},
+        },
+        {
+            "id": "pool-beta", "host_id": "pool:pool-beta", "label": "Beta Pool", "exclusive": True,
+            "admin_priority": False, "share_group": "grp-main", "share_state": "pending",
+            "share_pools": ["pool-alpha", "pool-beta"], "share_pool_count": 2,
+            "online": 1, "total": 1, "gpus": 2, "free_gpus": 1, "sched_free_gpus": 1, "running": 1, "queued": 0,
+            "hl_h": 24, "contended": False, "crank_n": 0, "total_w": 3, "active_w": 2,
+            "members": ["member_a", "member_b"], "member_weights": {},
+            "hosts": [base_host("srv-b", "SRV-B", 2, 1)],
+            "user_stats": [
+                {"user": "member_a", "name": "MemberA", "pk": "k-mema", "admin": False, "weight": 2, "gpus": 1, "running": 1, "queued": 0,
+                 "deserved": 1.3, "active": True, "puse": None, "local_puse": None, "crank": None, "gpu_h": 5, "cpu_h": 10},
+            ],
+            "queue": {"lists": 0, "claims": {}, "backlog": 0, "items": []},
+        },
+        {
+            "id": "pool-unsup", "host_id": "pool:pool-unsup", "label": "Unsup Pool", "exclusive": True,
+            "admin_priority": False, "share_group": "grp-old", "share_state": "unsupported",
+            "share_pools": ["pool-unsup", "pool-beta"], "share_pool_count": 2,
+            "online": 1, "total": 1, "gpus": 2, "free_gpus": 2, "sched_free_gpus": 2, "running": 0, "queued": 0,
+            "hl_h": 24, "contended": False, "crank_n": 0, "members": ["member_a"], "member_weights": {},
+            "hosts": [base_host("srv-c", "SRV-C", 2, 2)],
+            "user_stats": [{"user": "member_a", "name": "MemberA", "pk": "k-mema", "weight": 1, "gpus": 0, "running": 0, "queued": 0, "deserved": 2, "active": False}],
+            "queue": {"lists": 0, "claims": {}, "backlog": 0, "items": []},
+        },
+        {
+            "id": "pool-unavail", "host_id": "pool:pool-unavail", "label": "Unavail Pool", "exclusive": True,
+            "admin_priority": False, "share_group": "grp-down", "share_state": "unavailable",
+            "share_pools": ["pool-unavail"], "share_pool_count": 2,
+            "online": 0, "total": 1, "gpus": 0, "free_gpus": 0, "sched_free_gpus": 0, "running": 0, "queued": 0,
+            "hl_h": 24, "contended": False, "crank_n": 0, "members": ["member_a"], "member_weights": {},
+            "hosts": [{"id": "srv-d", "label": "SRV-D", "online": False, "gpus": 2, "free_gpus": 0, "running": 0, "queued": 0}],
+            "user_stats": [{"user": "member_a", "name": "MemberA", "pk": "k-mema", "weight": 1, "gpus": 0, "running": 0, "queued": 0, "deserved": 0, "active": False}],
+            "queue": {"lists": 0, "claims": {}, "backlog": 0, "items": []},
+        },
+        {
+            "id": "pool-single", "host_id": "pool:pool-single", "label": "Single Pool", "exclusive": True,
+            "admin_priority": False, "share_group": "grp-solo", "share_state": "single",
+            "share_pools": ["pool-single"], "share_pool_count": 1,
+            "online": 1, "total": 1, "gpus": 2, "free_gpus": 1, "sched_free_gpus": 1, "running": 1, "queued": 0,
+            "hl_h": 24, "contended": False, "crank_n": 0, "members": ["member_a"], "member_weights": {},
+            "hosts": [base_host("srv-e", "SRV-E", 2, 1)],
+            "user_stats": [{"user": "member_a", "name": "MemberA", "pk": "k-mema", "weight": 1, "gpus": 1, "running": 1, "queued": 0, "deserved": 2, "active": True, "puse": 1.2, "local_puse": 1.2}],
+            "queue": {"lists": 0, "claims": {}, "backlog": 0, "items": []},
+        },
+        {
+            "id": "pool-priv", "host_id": "pool:pool-priv", "label": "Private Pool", "owner": "admin_a", "can_manage": True,
+            "exclusive": True, "admin_priority": False, "share_state": "independent",
+            "online": 1, "total": 1, "gpus": 2, "free_gpus": 1, "sched_free_gpus": 1, "running": 1, "queued": 0,
+            "members": ["admin_a"], "member_weights": {}, "hosts": [base_host("srv-p", "SRV-P", 2, 1)],
+            "user_stats": [], "queue": {"lists": 0, "claims": {}, "backlog": 0, "items": []},
+        },
+    ]}
+    return d
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
@@ -5007,4 +5108,5 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "project_maintenance_ro": project_maintenance_ro, "events_maintenance": events_maintenance,
          "records_maintenance": records_maintenance,
          "overview_joint": overview_joint, "project_joint": project_joint,
+         "overview_share_group": overview_share_group,
          "overview_vram_unacct": overview_vram_unacct, "project_vram_unacct": project_vram_unacct}
