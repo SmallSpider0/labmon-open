@@ -474,3 +474,20 @@ class HostProjectionTest(MediumTest):
         snap_reg = {"regs": []}
         QC.record_reg(snap_reg, host="node-long", root="/r", jobs="j.txt", project="mine", short=" n08 ", persist=False)
         self.assertEqual(snap_reg["regs"][0].get("short"), "n08")
+
+    def test_stale_reg_clears_removed_short(self):
+        """#1856 归还主机沿用旧登记时，配置清空或删除 short 后不得残留旧短名。"""
+        ret_toml = HOSTS + '\n[[hosts]]\nid = "ret-old"\nssh = "u@192.0.2.11"\nlabel = "旧节点"\nreturned = "2026-12-01 10:00"\nshort = ""\n'
+        old = {"regs": [{"host": "ret-old", "label": "旧节点", "short": "old-s", "state": "returned",
+                         "home": "/shared/custom", "standalone": False, "stale": False, "t": T - 60, "queues": []}]}
+        state.write_atomic(CF.hosts_file(), ret_toml)
+        regs = OV._regs([], {}, {}, old, T)
+        self.assertEqual(len(regs), 1)
+        self.assertTrue(regs[0]["stale"])
+        self.assertNotIn("short", regs[0])
+        state.write_atomic(CF.hosts_file(), ret_toml.replace('short = ""\n', ""))
+        regs_del = OV._regs([], {}, {}, old, T)
+        self.assertNotIn("short", regs_del[0])
+        state.write_atomic(CF.hosts_file(), ret_toml.replace('short = ""', 'short = "new-s"'))
+        regs_upd = OV._regs([], {}, {}, old, T)
+        self.assertEqual(regs_upd[0].get("short"), "new-s")

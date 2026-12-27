@@ -448,7 +448,8 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
         wh = str(x.get("home") or "").rstrip("/")
         st_flag = x.get("standalone") if "standalone" in x else (host_caps(known[hid]).home[0] == "local" if hid in known else False)
         return ("host", hid, wh) if st_flag else ("shared", wh)
-    rest += [{**x, **tag(x["host"]), "stale": True} for k, x in prev.items()
+    # 清空/删除 short 时 tag() 会省略该键，沿用旧登记前先去掉旧 short 防残留
+    rest += [{**{fk: fv for fk, fv in x.items() if fk != "short"}, **tag(x["host"]), "stale": True} for k, x in prev.items()
              if x["host"] not in act and k not in seen and _prev_key(x["host"], x) not in read and x.get("queues") is not None]
     rest.sort(key=lambda x: (x["state"] != "pool", x["state"] != "returned", -(x.get("returned") or 0), x["host"]))
     rest = _shared_empty(rest, hosts)

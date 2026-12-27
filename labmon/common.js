@@ -1357,13 +1357,13 @@ function alertBox(al, open = false, opts = {}) {
       + `${g.map(a => `<div style="padding:2px 0 2px 14px">· ${esc(a.msg)}${tail(a)}</div>`).join("")}</details>` : "");
 }
 // 主机的名字只有三种写法：短名 hostShort（表格的主机列、小图与时间线的行名、车道名、KPI 的注、项目页顶栏；
-// 算力池/临时规格用 label，直接借来的叫「借 EVA」，临时实例非 top 带前缀，普通主机优先取配置的 h.short，未配时 top:true 去 h.label 末尾括号备注、其余用 id）；
+// 算力池/临时规格用 label，直接借来的叫「借 EVA」，临时实例非 top 带前缀，普通主机优先取配置的 h.short，未配时 top:true 去 h.label 末尾括号备注、fallbackLabel:true 退回 h.label、其余用 id）；
 // 全名 h.label（主机清单里写的，借来的是「节点（借 EVA）」：告警、标题、悬停里的整句话）；组内服务器 fName「使用人（id）」（overview.html）
-// pool：项目快照里的算力池；临时实例（source==="ephemeral"）；top:true 供项目页顶栏缩短单机宽度（#473）
-const hostShort = (h, {top = false} = {}) => h.pool || h.eph_spec ? h.label || t("common.hshort_pool")
+// pool：项目快照里的算力池；临时实例（source==="ephemeral"）；top:true 供项目页顶栏缩短单机宽度（#473）；fallbackLabel:true 供登记项无 short 时保持 label 回退
+const hostShort = (h, {top = false, fallbackLabel = false} = {}) => h.pool || h.eph_spec ? h.label || t("common.hshort_pool")
   : h.borrow && !h.borrow.swap ? t("common.hshort_borrow", {who: h.borrow.holder})
   : isEphemeralHost(h) ? (top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : t("common.hshort_eph", {id: h.id}))
-  : (String(h.short || "").trim() || (top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : h.id));
+  : (String(h.short || "").trim() || (top ? ((h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || h.id) : (fallbackLabel ? h.label : "") || h.id));
 // 临时实例的规格（唯一入口，#677、#674）：抢卡随机分配、关掉的开不回来，分组与历史按规格不按实例名。
 // 规格名只在后端 ephemeral.spec_of / rec_spec 生成（主机条目、刚结束记录与项目快照都带 spec），这里只读；没带 spec 的旧快照退回 accel
 const ephemeralSpec = h => String(h?.spec || h?.accel || t("common.eph_spec_unknown"));

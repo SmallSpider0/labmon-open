@@ -287,18 +287,28 @@ module.exports = function register(ctx) {
     ok(run(O, 'hostShort({id: "srv-b", label: "节点（借 OWNER）", short: "n08", borrow: {holder: "OWNER"}})') === "借 OWNER", "借用机忽略 short");
     ok(run(O, 'hostShort({id: "pool:a", label: "A 池", short: "n08", pool: true})') === "A 池", "算力池忽略 short");
     ok(run(O, 'hostShort({id: "colab-t4-01", label: "Colab T4（临时）", short: "n08", caps: {source: "ephemeral", link: "push"}})') === "临时 colab-t4-01", "临时机忽略 short");
+    ok(run(O, 'hostShort({id: "ret-2", label: "旧节点（A6000）", short: "   "}, {fallbackLabel: true})') === "旧节点（A6000）", "fallbackLabel 空白 short 回退 label");
+    ok(run(O, 'hostShort({id: "ret-2", label: "旧节点（A6000）", short: " r02 "}, {fallbackLabel: true})') === "r02", "fallbackLabel 优先 short");
+    ok(run(O, 'hostShort({id: "pool:x", label: "共享池X", short: "ignored", pool: true}, {fallbackLabel: true})') === "共享池X", "fallbackLabel 池项忽略 short");
     const OS = ovCtx(OV, RR);
     const r = run(OS, `(() => {
       const a = {...D.hosts[0], short: "n08"};
       const origA = D.hosts[0];
       const origRegs = D.regs;
       D.hosts[0] = a;
-      D.regs = [{host: "ret-1", label: "旧节点（A6000）", short: "r01", state: "returned", queues: []}, ...(D.regs || [])];
+      D.regs = [
+        {host: "ret-1", label: "旧节点（A6000）", short: "r01", state: "returned", queues: []},
+        {host: "ret-2", label: "旧节点二", state: "returned", queues: []},
+        {host: "pool:x", label: "共享池X", short: "ignored", state: "pool", queues: []},
+        ...(D.regs || []),
+      ];
       const out = [
         jobsTable([{...a.status.running[0], h: a}], true),
         waitingTable([{...a.status.waiting[0], h: a}], true),
         cardLab(a, a.status.info.gpus[0], 0, 20, {L: 120}, true),
         regHost("ret-1"),
+        regHost("ret-2"),
+        regHost("pool:x"),
         laneName({host: a.id, label: "车道 1"}, D.hosts),
       ];
       D.hosts[0] = origA;
@@ -309,7 +319,9 @@ module.exports = function register(ctx) {
     has(r[1], ">n08</td>", "waitingTable 优先 short");
     has(r[2], ">n08<", "总览时间线左栏 cardLab 优先 short");
     ok(r[3] === "r01", "regHost 回退 regs[].short");
-    ok(r[4] === "n08 车道 1", "laneName 优先 short");
+    ok(r[4] === "旧节点二", "regHost 无 short 时回退 label");
+    ok(r[5] === "共享池X", "regHost 池项忽略 short");
+    ok(r[6] === "n08 车道 1", "laneName 优先 short");
     const top = run(P, `(() => {
       const orig = D.hosts[0];
       D.hosts[0] = {...orig, short: "n08"};
