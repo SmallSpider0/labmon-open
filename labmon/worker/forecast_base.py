@@ -17,7 +17,7 @@ SIM_ADMIT_SIMPLIFICATIONS = (
     ("mem_gate_transient", "容器匿名页瞬时内存闸门（gate）对私有长时排期的阻塞（共享 take 已同步置 False）"),
     ("disk_gate_local_plan", "本地盘闸门（disk_gate）对私有长时排期的阻塞（共享 take 已同步置 False）"),
     ("guest_short_jitter", "借用机未满 GUEST_STUCK_S 的瞬态超出预留抖动（sim_snapshot 与长时 forecast 默认仅留 ka 与 owner_extra=g_gpus 防误标 stuck；shadow 与 assign_pool_holds 经 keep_owner=True 在 t=now 严格拦截 S['owner']）"),
-    ("anti_frag_grace", "异构混池多机异步认领的 30 秒反碎片宽限（ANTI_FRAG_WAIT_S）；推演在全局同步视角直接按 card_fit_rank 优先分配少卡机"),
+    ("anti_frag_grace", "真机对更优执行池或同档少卡机最多让步 30 秒（ANTI_FRAG_WAIT_S）。推演按 host_fit_rank 直接选当前可行主机"),
     ("fallback_run_end_isolation", "无估时在跑任务的统计释放时刻 est_t1 仅用于推演释放层，真放行准入侧严格保持 t1=None 不乐观回填"),
     ("future_ext_regression", "基于历史分布的未来外部占用统计退潮外推（_ext_reg）与 eta_hi 上界估算"),
     ("fluid_far_horizon", "大积压远景在事件数超阈值后切入同质批量流体聚合近似（FLUID_ENABLED）以满足 30 秒预算"),

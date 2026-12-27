@@ -2467,49 +2467,48 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                    name=r["name"], project=r.get("project"))
         return None
 
-    def _anti_frag_yield(self, r, x, now):
-        """异构卡数混池反碎片让步（与 forecast.backlog_sched、fit.fit_list 三处同口径，#889）：
-        本机为多卡机且准备认领共享任务（1 <= ng_need < my_ng，非整机独占、非占位）时，若同池存在健康在线、
-        卡数满足 ng_need <= p_ng < my_ng 且此刻立即可放的少卡机，且该行等待未满 ANTI_FRAG_WAIT_S（防饿死兜底），
-        则让步由少卡机优先领走、减少打碎 4 卡整机。少卡机全忙或宽限到期即不再让步，绝不饿死任务。"""
+    def _host_pref_yield(self, r, x, now, pol, peer_snaps=None):
+        """仅为当前能接单的更优主机短暂让步。到期继续按本机资源放行。"""
         q = r.get("q") if r.get("kind") == "queue" else None
-        ng_need = int(x.get("ngpu") or 0)
-        if not (q and q.get("shared")) or ng_need < 1 or x.get("excl") == "host" or x.get("hold"):
+        if not q or not q.get("shared") or x.get("hold"):
             return None
-        my_ng = len(self.info.get("gpus") or ())
-        if my_ng <= ng_need:
+        if r.get("since") is not None and now - r["since"] >= _P.ANTI_FRAG_WAIT_S:
             return None
-        since = r.get("since")
-        if since is not None and now - float(since) >= _P.ANTI_FRAG_WAIT_S:
+        joint = r.get("_host_pref")
+        if joint is None:
+            joint = self.host_pref_enabled(q, pol, now)
+        need = int(x.get("ngpu") or 0)
+        whole = x.get("excl") == "host"
+        if not joint and (not need or whole):
             return None
-        pool_id = q["shared"]
+        project = q["project"]
+        local = _P.host_fit_rank(len(self.info.get("gpus") or ()), need, pol=pol, project=project, joint=joint)
         list_pk = _P.list_key(q.get("root"), q.get("jobs"))
-        cands = []
-        for h, pst in sorted((self.peer_st or {}).items()):
-            if h == self.host or not isinstance(pst, dict):
+        if peer_snaps is None:
+            peer_snaps = {}
+        for h, st in self.peer_st.items():
+            if h == self.host or h in self.gone or now - st.get("t", 0) > _C.STATUS_STALE_S:
                 continue
-            sr = pst.get("shared_room")
-            if not isinstance(sr, dict):
+            room = st.get("shared_room")
+            if not room:
                 continue
-            p_ng = int(sr.get("ng") if sr.get("ng") is not None else len(sr.get("cards") or ()))
-            if p_ng >= my_ng:
+            ng = room.get("ng") or len(room.get("cards") or ())
+            rank = _P.host_fit_rank(ng, need, pol=st.get("share"), project=project, joint=joint)
+            if rank[1][0] or rank >= local or (whole and rank[0] == local[0]):
                 continue
-            if not _FC.host_can_hold(pst, pool_id, q.get("project"), list_pk, r.get("name"),
-                                     now=now, dur_min=self.req_dur(r, cut=True), joint_q=q):
+            if not _FC.host_can_hold(st, q["shared"], project, list_pk, r.get("name"),
+                                     now=now, dur_min=r.get("cut"), joint_q=q):
                 continue
-            cands.append((p_ng, h, pst))
+            pt = st["t"]
+            if h not in peer_snaps:
+                peer_snaps[h] = (pt, _FC.room_run_snap(st, pt))
+            probe = dict(x, lane=q["key"]) if room.get("repairs") else x
+            if _FC.host_ready_wait(peer_snaps[h][1], probe, pt, immediate=True) == (0, 0.0):
+                target = "首选池" if rank[0] < local[0] else "池内少卡机"
+                return "%s此刻可接单，等待认领，满 %d 秒后本机接手" % (target, _P.ANTI_FRAG_WAIT_S)
+        return None
 
-        def probe(item):
-            _, h, pst = item
-            pt = pst.get("t") if isinstance(pst.get("t"), (int, float)) else now
-            if now - pt > _C.STATUS_STALE_S:
-                return None
-            s_peer = _FC.room_run_snap(pst, pt)
-            if _FC.host_ready_wait(s_peer, x, pt) == (0, 0.0):
-                return "池内少卡机 %s 此刻有空卡可接，优先由少卡机认领（%d 秒内未领则本机兜底）" % (h, int(_P.ANTI_FRAG_WAIT_S))
-        return _S.select_placement(_S.eligible_hosts(cands, ng_need, lambda it: it[0]), probe)
-
-    def place(self, r, S, launch=None):
+    def place(self, r, S, launch=None, *, pol=None, peer_snaps=None):
         """真放行：按快照 S 调准入核心 place；能放就放（launch）并返回 None，否则返回 (等待原因, 是否卡在资源上)。
         核心之外只有真放行要做的：缺本地文件（miss）、在看资源前拷本地依赖与内存闸门（pre），以及并行清单加行的门槛（par_gate，#147：只缩小能用的卡、不加就写原因）。原因代码（快照的 code）记进 r["code"]，
         note_waits 据此算一直因 CPU 被挡了多久。"""
@@ -2518,6 +2517,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                  **({"no_hold": r["no_hold"], "hold_eta": r.get("hold_eta") or ""} if r.get("no_hold") else {}))
         if r.get("skip_reservation"):
             x["skip_reservation"] = True
+        if r.get("no_hold") and (r.get("q") or {}).get("joint"):
+            x["joint"] = True
         r["miss"] = x["miss"] is not None            # 缺依赖文件又补不了：等待项带着它（状态里的 miss），看板按字段认，不按文字
         ok, gate = self.par_gate(r, now_t)           # 并行清单加行（已有行在跑）：只放在没吃满的卡上，限流、刚加过时不加（#147/#889）
         if ok is not None:
@@ -2539,13 +2540,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 return "内存闸门：收不回的内存 %.0f / %.0f GiB 超过 %d%%，暂停放行" % (m["anon"], m["limit"], _C.GATE * 100)
             return None
 
-        # 反碎片让步必须在触发 stage_bg 拷依赖与修改 S["holds"] 之前无副作用探测并裁决，防白拷本地盘或误删预约（#889）
-        af_why = self._anti_frag_yield(r, x, now_t)
-        if af_why:
+        # 选机让步必须在触发 stage_bg 拷依赖与修改 S["holds"] 之前无副作用探测并裁决，防白拷本地盘或误删预约（#889）
+        pref_why = self._host_pref_yield(r, x, now_t, pol, peer_snaps)
+        if pref_why:
             cards_probe, _, _ = _S.evaluate_candidate(x, S, now_t, lambda: pre(dry=True), probe=True)
             if cards_probe is not None:
                 r["code"] = None
-                return af_why, False
+                return pref_why, False
 
         cards, why, res = _S.evaluate_candidate(x, S, now_t, pre)
         r["code"] = S["code"]
@@ -2576,16 +2577,19 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def assign_pool_holds(self, admit_reqs, limits, now, pol):
         """共有算力池/域多机单点预约排空（#798，参考 Slurm 单节点排空预约 + 回填）：
         对可能触发 excl_hold 或 barrier 的共享清单请求，基于本机实时在跑快照与全池健康 peer 的 shared_room
-        做确定性选举（pure.pool_hold_pick + host_ready_wait）：仅全池预计最早能满足它的 1 台主机承接预约排空，
+        普通联合任务优先在常规池内选预约点。由 pool_reservation 在候选中选一台承接排空，
         其余 M-1 台标记 r["no_hold"] = holder（不留卡、不成屏障、不闪停保活，但若此刻直接放得下仍照常抢跑）。
-        被选主机中途掉线、满盘（disk_gate）、开内存闸门、drain/pause 或遇外部进程时自动切到次快主机。"""
-        joint, cands_reqs = {}, []
+        被选主机失去资格时重选。返回同行容量快照，供本轮选机复用。"""
+        joint, cands_reqs, prefs = {}, [], {}
         self._joint_reqs = []
         for r in admit_reqs:
             q = r.get("q") or {}
             if r.get("kind") != "queue" or not q.get("shared"):
                 continue
             if q.get("joint"):
+                if q["key"] not in prefs:
+                    prefs[q["key"]] = self.host_pref_enabled(q, pol, now)
+                r["_host_pref"] = prefs[q["key"]]
                 if not _S._is_gpu_req(r):
                     continue
                 r.pop("no_hold", None)
@@ -2599,7 +2603,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 continue
             cands_reqs.append(r)
         if not cands_reqs and not joint:
-            return
+            return {}
         me_ok = not (self.disk_gate or {}).get("on") and not self.gate
         S_me = None
         if me_ok:
@@ -2614,9 +2618,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             pid, proj = q["shared"], q["project"]
             pk_pair = _P.pool_hold_key(q, r["name"])
             list_pk = pk_pair[0] if pk_pair else None
-            r_dur = self.req_dur(r, cut=True)
+            r_dur = r["cut"] if "cut" in r else self.req_dur(r, cut=True)
             peers_ok = [h for h, st in sorted((self.peer_st or {}).items())
-                        if _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur, joint_q=q)]
+                        if h not in self.gone and _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur, joint_q=q)]
             if not peers_ok and not q.get("joint"):
                 continue                          # 单机池或无其他健康候选：本机直接承接，零模拟开销
             x = self.as_job(r)
@@ -2651,6 +2655,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     cands[h] = w_h
                 if pk_pair and (pk_pair[0], pk_pair[1]) in peer_holds_map[h]:
                     cur_holders.append(h)
+            if r.get("_host_pref"):
+                cands = _S.reservation_hosts(cands, proj, lambda h: pol if h == self.host else self.peer_st[h]["share"])
             holder, wait = _S.pool_reservation(cands, cur_holders)
             if q.get("joint"):
                 joint[q["key"]][0][r["name"]] = (cands, holder)
@@ -2672,6 +2678,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         r["no_hold"] = row["host"]
                     else:
                         r["skip_reservation"] = True
+        return peer_snaps
 
     def tick(self, queues, first):
         """一轮：收尾跑完的、读指令与设置 → 收集各队列队首与单元申请 → 采样、补全请求 → 保活与 GPU 现状 → 按 admit 放行 → 推演 → 记等待 → 扫本地与共享盘 → 写状态。"""
@@ -2708,7 +2715,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.prep(r, now, limits, snap=prep_snap)
         lap("依赖与预处理")
         admit_reqs = [r for r in reqs if not r["held"] and not r["dep"]]
-        self.assign_pool_holds(reqs, limits, now, pol)
+        peer_snaps = self.assign_pool_holds(reqs, limits, now, pol)
         contended, self._joint_since = self.competition(now, pol, admit_reqs)
         self._contended = contended
         self.update_cspans(now, contended)        # 按本轮全池竞争态推进在跑 GPU 任务的动态切片 c_spans（#797）
@@ -2729,7 +2736,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             S = self.snapshot(limits, gpus, apps, reclaim_ka=True)
             if _S.job_ngpu(r) == 0:
                 S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], now, lambda q, sp: self._gpu_probe_spec(q, sp, now))
-            return self.place(r, S)
+            return self.place(r, S, pol=pol, peer_snaps=peer_snaps)
 
         self._tick_ka_buf = (gpus, apps)
         try:
@@ -3484,6 +3491,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             # 公平份额：生效的设置、这一轮开始时各项目全量与人层竞争期衰减 GPU 用量（卡·时）、此刻竞争态、本机在跑与在排 GPU 项目（别的主机读它算进用量与竞争态）
             "share": {"wait_cap_min": pol["cap"] / 60, "half_life_h": pol["hl"] / 3600, "weight": pol["w"],
                       **({"person_weight": pol["pw"]} if pol.get("pw") else {}),
+                      **({"admin_prio": pol["admin_prio"]} if "admin_prio" in pol else {}),
                       **({"owner_projects": pol["owner_projects"]} if pol.get("owner_projects") else {}),
                       "use": {k: round(v, 3) for k, v in use.items()},
                       "cuse": {k: round(v, 3) for k, v in (use if cuse is None else cuse).items()},

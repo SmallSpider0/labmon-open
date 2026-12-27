@@ -356,7 +356,7 @@ def _component_pools(worker, now, pol, speers):
                       cap=(sh.get("wait_cap_min") or pol["cap"] / 60) * 60,
                       own=(st.get("shared_room") or {}).get("owners", pol.get("own", {})),
                       w=sh.get("weight", pol["w"]), pw=sh.get("person_weight") or {},
-                      owner_projects=sh.get("owner_projects") or [])
+                      admin_prio=sh.get("admin_prio"), owner_projects=sh.get("owner_projects") or [])
         pool = copy(worker)
         pool.hacc, pool.hcacc, pool.hacc_at, pool.hacc_hosts, pool.hacc_pool = getattr(worker, "_pool_acc", {}).get(pid, (None,) * 5)
         _isolate_share(pool)
@@ -443,6 +443,8 @@ def _forecast_samples(worker, queues, wait, now, pol):
                     (_P.file_sig(q["jobs_path"]), _P.file_sig(q["state"])) if q.get("_proxy") else None)
                    for q in all_sh_qs)
     events = {
+        "host_pref": frozenset(q["key"] for q in all_sh_qs if q.get("joint")
+                               and worker.host_pref_enabled(q, pol, now, speers[q["key"]])),
         "joint_wait": tuple(sorted((h, w["joint"], w["name"], w["wait_pool"])
                                    for h in members if h != worker.host for w in worker.peer_st[h].get("waiting") or ()
                                    if w.get("joint") and w.get("wait_pool") and w.get("name"))) if planner == worker.host else (),
@@ -522,6 +524,7 @@ def _forecast_plan_key(fc):
 
     key: dict = {
         "pool_ledgers": (),
+        "host_pref": fc.events.get("host_pref", frozenset()),
         "missing_joint": fc.events.get("missing_joint", False),
         "joint_wait": fc.events.get("joint_wait", ()),
         "wait": tuple(sorted((r["key"], r["name"], bool(r["held"]), wait_dur(r),
@@ -831,6 +834,9 @@ def _expand_forecast(w, fc, queues, wait, ctx, resume):
     ctx = dict(ctx, claims=fc.claims, requests={r["key"]: r for r in fc.requests})
     lanes = w._forecast_collect_queues(queues, wait, now, pol, held, ctx, bool(ctx["g_whole"] and reg and reg[4]))
     qs, shl = lanes[:2]
+    for k, lane in shl.items():
+        if lane.get("joint"):
+            lane["host_pref"] = k in fc.events["host_pref"]
     sim = w._sim_base(base, now, pol, resume)
     views = {}
     if shl:

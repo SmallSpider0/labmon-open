@@ -13,6 +13,7 @@ from . import pure as _P
 from . import queue as _Q
 from . import sched as _S
 from . import deps as _DP
+from .forecast_room import consumer_list, host_can_hold
 
 
 def known_lists(p):
@@ -362,7 +363,7 @@ class _FitDeps(_DP.DepsMixin, _FitView):
     def __init__(self, p, q, rows, hist, dep_miss):
         super().__init__(copy(p), {})
         self.p.status = None
-        self.ovr, self.running, self.hist = [], {}, hist
+        self.ovr, self.running, self.hist, self.qest = [], {}, hist, {}
         self.qlists = {q["key"]: (None, [(n, _Q.row_hints(n, c)) for n, c in rows])}
         self.dep_miss, self.dead_deps, self._dead_deps_now, self._slot_deps = dep_miss, {}, None, {}
 
@@ -445,7 +446,7 @@ def fit_list(p, root, jobs, project, hosts):
     行取清单文件里没标完（.done、.failed）、不在哪台跑着的（rows_left）；单列、不分的：前置还没满足的（after= 没跑成功、afterany= 没跑完、等不来、成环，
     同真放行的 dep_block，fit_deps）、有别的行写了依赖等着它的（挪走后等它的何时开始会变，dep_waiters）、gang=、占位任务（#144）。
     主机是 hosts（看板按共用 worker 目录的在用主机给，config.home_peers；不给只看这台），在这台上读它们的 status.json（共享 HOME，不多连 ssh），
-    状态过期的写明没算。按清单顺序逐行，每行先在这次分到车道最少的那台上试（一样少的按 hosts 的顺序），判断同单行的 fit（FitHost.open）；
+    状态过期的写明没算。联合清单仅试放获授权的主机，按池偏好、卡数和已分车道数排序，判断同单行的 fit（FitHost.open）；
     哪台都放不下的到此为止，其余排在后面。只回答此刻放得下多少：怎么拆清单、开不开由实验会话定。"""
     now = _C.time.time()
     if not _P.is_abs_path(root):
@@ -459,7 +460,7 @@ def fit_list(p, root, jobs, project, hosts):
         if project and q["project"] != project:
             print("%s 登记在 %s 上，属于项目 %s，不是 %s" % (path, reg[0], q["project"], project))
             return 2
-        if q.get("shared"):                       # 算力池共享清单（#581）：池内各台逐行认领，不用拆清单开车道
+        if q.get("shared") and not q.get("joint"):  # 算力池共享清单（#581）：池内各台逐行认领，不用拆清单开车道
             print("%s 是算力池 %s 的共享清单：池内各台逐行认领，全池最多同时跑 par=%d 行，不用拆清单开车道；要多跑几行同时起，调 par（labmon queue par）"
                   % (path, q["shared"], _Q.list_par(_C.read(q["jobs_path"], ""))))
             return 0
@@ -478,16 +479,24 @@ def fit_list(p, root, jobs, project, hosts):
     hist, fhs, skip = _C.load_hist({}, host=p.host) or [], [], {}
     resets = _C.load_hist_resets({}, host=p.host, standalone=os.environ.get("LABMON_STANDALONE") == "1") or []
     running = set()
+    joint = bool(q.get("joint"))
+    pref = joint
     for h in hosts or [p.host]:
         hp = _C.Paths(h)
+        if joint and (h not in q["_hosts"] or os.path.exists(hp.stopped)):
+            continue
         st, why = fit_status(hp, h, now)
         if st is None:
             skip[h] = why
             continue
         running |= {j["name"] for j in st.get("running") or [] if _P.list_key(j.get("root"), j.get("queue")) == key}
         fh = FitHost(h, st, hist, fit_eta(hp), resets=resets)
+        if joint:
+            if fh.pol.get("pool") != q["_hosts"][h] or consumer_list(st, q, h) is None:
+                continue
+            pref = pref and _P.host_pref_ready(fh.pol, st.get("caps")) and _P.host_pref_ready(st.get("share"), st.get("caps"))
         hit = fh.project_hit(q["project"])
-        if hit or not fh.cards:
+        if hit or (not joint and not fh.cards):
             skip[h] = "%s：%s" % (h, hit[1] if hit else "看不到 GPU")
         else:
             fhs.append(fh)                        # 在限流的照样列出来（各行都写先减线程）
@@ -540,10 +549,13 @@ def fit_list(p, root, jobs, project, hosts):
         n, c, _ = left[0]
         ng_need = _Q.job_of(n, c)["ngpu"]
         ordered = _S.eligible_hosts(fhs, ng_need, lambda f: len(f.cards), explain=True,
+                                    joint=pref, policy=lambda f: f.pol, project=q["project"],
                                     tie=lambda f: (len(f.lanes), f.other["running"] + f.other["queued"], f.other["until"] or 0.0))
 
         def probe(fh):
             r, e, x = fh.req(q, n, c, None)
+            if joint and not host_can_hold(fh.st, q["shared"], q["project"], key, n, now=now, dur_min=x.get("cut"), joint_q=q):
+                return None
             say, why = fh.open(r, e, x, now)
             if say:
                 fh.say.append("  %s ← 卡 %s：%s" % (n, ",".join(map(str, fh.lanes[-1][1])), say) if x["ngpu"] else "  %s（不用 GPU）：%s" % (n, say))
@@ -564,7 +576,9 @@ def fit_list(p, root, jobs, project, hosts):
         if fh.why:
             print("  %s不再开：%s" % ("" if fh.lanes else "一条也", fh.why))
     got = sum(len(fh.lanes) for fh in fhs)
-    if got:
+    if joint:
+        print("联合清单由各池逐行认领，不用拆清单。当前资源试放可容纳 %d 行，实际并发受 par 限制。" % got)
+    elif got:
         tail = "余 %d 行（%s…）留原清单或均摊" % (len(left), left[0][0]) if left else "无剩余行"
         print("合计可再开 %d 条车道（本机调 par=N，跨机剪行并 worker add，见 lists.md）；%s" % (got, tail))
     else:

@@ -2520,6 +2520,22 @@ class ExclHoldBarrierTest(SmallTest):
             self.assertNotIn("barrier", out4[0][2])
             self.assertIn("e1", S4["holds"])
 
+    def test_admin_only_defers_ordinary_hold_and_restores_on_error(self):
+        pol = dict(self.m.POLICY, pool="A", admin_prio=True, owner_projects=["p", "q"])
+        attempts = [self._req("new", "p", 1), self._req("other", "q", 0), self._req("old", "r", 30)]
+        holds = {"old": dict(cards=["g0"], until=None), "other": dict(cards=["g1"], until=None),
+                 "repair": dict(crash=True, until=self.NOW + 60, cards=["g2"], project="r", lane="k", names=["x"])}
+        original = dict(holds)
+
+        def probe(r):
+            self.assertEqual(r["key"], "new")
+            self.assertEqual(set(holds), {"other", "repair"})
+            raise RuntimeError("试放中断")
+
+        with self.assertRaisesRegex(RuntimeError, "试放中断"):
+            self.m.admit(attempts, set(), pol, {}, self.NOW, probe, holds=holds)
+        self.assertEqual(holds, original)
+
     def test_owner_focus_and_skip_coordinate_old_excl_hold(self):
         """机主优先与同人 focus 反超独占旧预约（满 cap 即破环）；未满自定义大 cap 不破环；SKIP 静默跳过不充电。"""
         # 1) 机主优先反超客方独占旧预约（满 cap）

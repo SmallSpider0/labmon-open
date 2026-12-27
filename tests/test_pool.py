@@ -1961,6 +1961,19 @@ member_weights = { testmember = 4 }
             PJ.put_config(pid, f'id = "{pid}"\n', owner=user)
         return {pid: F.share_key(F.account_person(user)) for pid, user in owners.items()}
 
+    def test_joint_preference_uses_all_effective_admins(self):
+        make_token("u2", role="admin")
+        PJ.put_config("p2", 'id = "p2"\n', owner="u2")
+        owners = self._priority_projects()
+        self._priority_config(admin_priority=True)
+        pm = CF.pools()
+        pm["pa"]["member_weights"].update(testadmin=9, u2=3)
+        _, put = S.O._to_worker([], 1700000000, {"owner": owners}, pool_map=pm)
+        host = next(h for h in CF.all_hosts() if h["id"] == "h1")
+        pol = put(host)["sched.json"]
+        self.assertEqual(pol["owner_projects"], ["high", "p2"])
+        self.assertEqual(pol["person_weight"], {owners["peer"]: 2})
+
     def test_priority_worker_policy_is_per_pool(self):
         from fixtures import load_worker
         owners = self._priority_projects()
@@ -1981,6 +1994,7 @@ member_weights = { testmember = 4 }
             write_atomic(path, json.dumps(doc))
             policy = worker.policy()
             self.assertEqual(policy["pool"], pid)
+            self.assertIs(policy["admin_prio"], pid == "pa")
             self.assertEqual(policy["own"], owners)
             self.assertEqual(policy["pw"], {owners["peer"]: 2} if pid == "pa" else {owners["low"]: 4})
             self.assertEqual(policy.get("owner_projects", []), ["high"] if pid == "pa" else [])

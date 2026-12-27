@@ -781,6 +781,20 @@ def joint_host_pool(st, q, host):
     return pool if pool and (st.get("share") or {}).get("pool") == pool else None
 
 
+def consumer_list(st, q, host):
+    """推演和多机试放只采纳同一清单、同代授权、同执行池的消费者。"""
+    meta = q.get("joint")
+    if not _P.consumes(st, q["shared"], q["project"] if meta else None, joint=meta) or _C.SHARED_CAP not in (st.get("caps") or ()):
+        return None
+    row = next((x for x in st.get("shared_lists") or () if _P.same_list(q, x.get("root"), x.get("jobs"))), None)
+    if not row or row.get("drain") or bool(row.get("joint")) != bool(meta):
+        return None
+    if meta and (row.get("joint") != q["key"] or row.get("generation") != q["generation"]
+                 or not joint_host_pool(st, q, host)):
+        return None
+    return row
+
+
 def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_min=_UNSET, joint_q=None):
     """共有算力池/域单点预约排空（#798/#908）的候选主机资格唯一判定：
     主机状态 st 健康且正在消费来源 pid 下项目 project 的共享清单、已报 shared_room，无满盘闸门（disk_gate）、
@@ -888,9 +902,9 @@ def room_run_snap(st, t_ref):
     return dict(H.S, jobs=jobs, ext=ext, gp=gp, cpu=other_cpu, holds=dict(H.repairs), gholds={}, brief=True, sim_util_gate=False, ufull_init={})
 
 
-def host_ready_wait(S_run, x, t_ref):
+def host_ready_wait(S_run, x, t_ref, *, immediate=False):
     """计算一台主机在仅含此刻在跑任务的快照 S_run 下，自其自身时钟参考时刻 t_ref 起预计最早何时能满足任务 x（#798）：
-    完全复用唯一准入核心 sched._place，仅遍历当前在跑任务的已知结束事件点（至多 J+1 步）。
+    复用 sched.place。immediate 只查此刻，失败返回 None。其余情况继续遍历已知结束事件点。
     返回：
     - (0, wait_s)：已知预计等待秒数（wait_s >= 0.0，0.0 表示此刻立即可放行）；
     - (1, unk_n)：硬件、外部条件与已知任务截止约束（cut）均满足、仅被 unk_n 个未知时长（t1 is None）在跑任务挡住；
@@ -904,7 +918,7 @@ def host_ready_wait(S_run, x, t_ref):
     cs, _, res = _S.place(x_probe, S0, t_ref)
     if cs is not None:
         return (0, 0.0)
-    if not res and S0.get("code") not in ("tag", "crash_hold"):
+    if immediate or (not res and S0.get("code") not in ("tag", "crash_hold")):
         return None
     unk = [y for y in cur_jobs if y["t1"] is None and not y.get("hold") and not _C.idle_job(y)]
     unk_ext = [ex for ex in (S_run.get("ext") or ()) if isinstance(ex, dict) and not ex.get("hold") and not _C.idle_job(ex)]

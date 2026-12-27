@@ -1386,3 +1386,31 @@ class JointCommitTest(JointBase, LargeTest):
         ST.save_json(PJ.root() / "demo/meta.json", {"owner": "gone"})
         with self.assertRaisesRegex(CF.ConfigError, "主人账号"):
             PO.joint_eligibility("demo", "auto")
+
+    def test_joint_fit_order(self):
+        from labmon import api
+        path = self.root / "general.txt"
+        path.write_text("small|true # vram=4\n")
+        self.register(["A", "B"])
+        self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=self.local_op))
+        snap = ST.snapshot()
+        for h in snap["hosts"]:
+            p = h["id"][-1]
+            h.update(worker_up=True, error=None)
+            h["status"].update(share=dict(pool=p, admin_prio=p == "A"),
+                               info=dict(gpus=[dict(uuid="card", i=0, total=48*1024)]))
+
+        def order():
+            ST.save_json(ST.state_dir() / "snapshot.json", snap)
+            result = api.worker("fit", "domain", [str(self.root), path.name], project="demo", lst=True)
+            return list(result["rows"][0]["fit"])
+        self.assertEqual(order(), ["B", "A"])
+        first = snap["hosts"][0]["status"]
+        caps = first["caps"]
+        first["caps"] = [c for c in caps if c != WP.HOST_PREF_CAP]
+        self.assertEqual(order(), ["A", "B"])
+        first["caps"] = caps
+        first["share"]["owner_projects"] = ["demo"]
+        self.assertEqual(order(), ["A", "B"])
+        first["info"]["gpus"][0]["total"] = 1024
+        self.assertEqual(order(), ["B", "A"])

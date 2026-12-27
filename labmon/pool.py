@@ -1464,8 +1464,8 @@ def _profile_status(st: dict, check: tuple, count: int) -> str:
 
 
 def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | None, floor: float,
-                   now: float, check: tuple = ()) -> tuple[str | None, str | None]:
-    """按允许主机的单机有效容量判定。临时占用和失联不能证明永久不足。"""
+                   now: float, check: tuple = (), *, matched: list[str] | None = None) -> tuple[str | None, str | None]:
+    """按单机有效容量判定，可记录首台匹配的主机。临时占用和失联不能证明永久不足。"""
     if check == ("model",):
         return "model", WP.JOINT_ERRORS["model"]
     if not gpu_n or gpu_n <= 0 or not consumers:
@@ -1495,6 +1495,8 @@ def joint_capacity(by_host: _Hosts, consumers: Collection[str], gpu_n: int | Non
                 unknown |= profile != "profile"
                 continue
         if not _has_override(st, "drain", now):
+            if matched is not None:
+                matched.append(h)
             return None, None
         drain = True
     if gated:

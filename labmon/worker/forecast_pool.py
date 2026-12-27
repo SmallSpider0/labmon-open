@@ -236,6 +236,8 @@ class _PoolLedger:
 
     def __init__(self, now, pol, use, cuse, peer_runs, peer_wait):
         self.now, self.pol = now, pol
+        if pol.get("owner_projects"):
+            self.pol = dict(pol, owner_projects=frozenset(pol["owner_projects"]))
         self.use0, self.cuse0 = use or {}, cuse
         self.sim_uacc = _S.DecayAcc(pol["hl"], now)
         self.sim_cacc = _S.DecayAcc(pol["hl"], now) if cuse is not None else None
@@ -503,7 +505,10 @@ class _BacklogRunner:
                 ev.append(gu0)
             par_l = L.get("par") or 1
             dead_i = {i for i, x in enumerate(L["jobs"]) if par_l > 1 and (L["project"], x["name"]) in self.dset}
-            self.st.append({"L": L, "hosts": [h for h in sorted(L.get("hosts") or ()) if h in H], "run": run, "left": list(range(len(L["jobs"]))),
+            hosts = [h for h in sorted(L.get("hosts") or ()) if h in H]
+            pref = bool(L.get("joint") and L.get("host_pref", True)
+                        and all(_P.host_pref_ready(self.by_host[h].pol, _C.CAPS) for h in hosts))
+            self.st.append({"L": L, "hosts": hosts, "host_pref": pref, "run": run, "left": list(range(len(L["jobs"]))),
                             "chunks": L.get("_chunks"), "cpos": 0, "dead_i": dead_i, "dead_blocked": None,
                             "since": L["since"], "row_since": {},
                             "base_rs": dict(L["row_since"]) if isinstance(L.get("row_since"), dict) else None,
@@ -626,13 +631,20 @@ class _BacklogRunner:
                 return h, pref[1], pref[2]
         return None
 
-    def _prefer_place(self, x, t, got, pref, can_wait):
+    def _host_policy(self, h):
+        return self.by_host[h].pol
+
+    def _prefer_place(self, x, t, got, pref, can_wait, *, joint=False):
         """以本轮首次可行为基准，原机不能降低装箱优先级或增加拼卡耗时。只在无竞争时短等。"""
         h, V, _, cs, end = got
         target, indices, limit = pref
         dest = self.H[target]
+
+        def rank(host):
+            return _P.host_fit_rank(len(self.H[host].S["cards"]), x["ngpu"], pol=self._host_policy(host),
+                                    project=x["project"], joint=joint)
         if (self.has_repairs or x.get("wpar_lim") is not None
-                or _P.card_fit_rank(len(dest.S["cards"]), x["ngpu"]) != _P.card_fit_rank(len(V.S["cards"]), x["ngpu"])
+                or rank(target) != rank(h)
                 or (h == target and tuple(c["i"] for c in cs) == indices)):
             return got
         # 同档按主机 ID 递增试放，更靠前的原机已被 _fit 排除。
@@ -659,11 +671,13 @@ class _BacklogRunner:
         # 同轮池成员与物理卡数不变。恢复消费会改变候选集合，修复窗还须逐行匹配。
         need = 0 if x.get("hold") else ng_need
         scope = s["hosts"] if scope is None else scope
-        host_key = (tuple(scope), need)
+        joint = s["host_pref"] and not x.get("hold")
+        host_key = (tuple(scope), need, x["project"] if joint else None, joint)
         hosts = None if self.has_repairs else self.host_order.get(host_key)
         if hosts is None:
             repair = (lambda h: _CR.match(H[h].repairs, x, t)) if self.has_repairs else None
-            hosts = _S.eligible_hosts(scope, need, lambda h: len(H[h].S["cards"]), repair=repair)
+            hosts = _S.eligible_hosts(scope, need, lambda h: len(H[h].S["cards"]), repair=repair,
+                                      policy=self._host_policy, project=x["project"], joint=joint)
             if not hosts:
                 hosts = scope[:1]  # 全部卡数不足时仍让 place 给出 nofit 原因。
             if not repair and not self.indexed:
@@ -818,9 +832,6 @@ class _BacklogRunner:
                     self.rmemo[rk] = (V.ver, len(V.ends_at), abs_u, rt, V.until(t), t)
             if rt is not None:
                 cands_h[h] = rt
-        # 已确认资源受阻，但视界内推不出腾空时刻。照 admit 的未知 shadow 收紧回填，仍只留一台。
-        if not cands_h:
-            cands_h = dict.fromkeys(res_hosts, (1, 0))
         if key:
             self.ready[key] = cands_h
         return cands_h
@@ -828,6 +839,11 @@ class _BacklogRunner:
     def _pick_barrier(self, x, t, sk_i, res_hosts, bk, barriers, best):
         """每台主机至多承接最高优先级屏障。"""
         cands_h = self._reservation_times(x, t, sk_i, res_hosts)
+        if best["s"]["host_pref"]:
+            cands_h = _S.reservation_hosts(cands_h, x["project"], self._host_policy)
+        elif not cands_h and not best["s"]["L"].get("joint"):
+            # 非联合任务沿用未知时刻屏障。联合任务无候选时与真放行一样跳过预约。
+            cands_h = dict.fromkeys(res_hosts, (1, 0))
         h, wait = _S.pool_reservation(cands_h, self.prev_hold.get(bk) or ())
         if h is None:
             return
@@ -1137,7 +1153,7 @@ class _BacklogRunner:
         yield from _S.candidate_order(avail, self.focus, book.pol, u, cu, repair if self.has_repairs else None)
 
     def _orders(self, t, groups, shares, tried):
-        """各池只提议本池首选。多池同时选同一行时，合并可用主机交给原装箱规则。"""
+        """各池只提议本池首选。多池同时选同一行时，合并候选，再按池偏好和卡数试放。"""
         heads, orders = {}, {}
         books = sorted(groups, key=lambda b: b.pol.get("pool") or "")
         turn = self.launched_n % len(books)
@@ -1217,7 +1233,7 @@ class _BacklogRunner:
                 continue
             if pref and not barriers:
                 can_wait = not tried and len(self.st) == 1 and all(s["sk"][c["i"]] == s["sk"][i] for c in avail)
-                got = self._prefer_place(x, t, got, pref, can_wait)
+                got = self._prefer_place(x, t, got, pref, can_wait, joint=s["host_pref"] and not r["hold"])
                 if got is None:
                     self.deferred = True
                     break

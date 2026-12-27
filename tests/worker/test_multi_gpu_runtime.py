@@ -790,7 +790,7 @@ class HeterogeneousPoolEndToEndTest(UnitBase, MediumTest):
         out2, _ = self.m.backlog_sched(T, [lists[0]], views_busy, {}, self.m.POLICY)
         self.assertEqual((out2[0]["host"], round((out2[0]["t0"] - T) / 60)), ("a_4gpu", 0))
 
-    def test_4_2_1_real_worker_shared_anti_frag_yield_and_fallback(self):
+    def test_4_2_1_real_worker_shared_host_pref_yield_and_fallback(self):
         """真放行共享单卡反碎片：4 卡机见健康 1 卡机有立即可用空卡时让步一拍；宽限到期或 1 卡机忙时 4 卡机立刻放行不饿死。"""
         now = self.hosts.now()
         pol = {"pool": "mix", "pool_hosts": ["h4", "h1"], "claim": [{"pool": "mix"}]}
@@ -817,7 +817,8 @@ class HeterogeneousPoolEndToEndTest(UnitBase, MediumTest):
         S4 = w4.snapshot({})
         res_yield = w4.place(r, S4, launch=lambda req, cs: launched.append((req["name"], [c["i"] for c in cs])) or None)
         self.assertIsNotNone(res_yield)
-        self.assertIn("少卡机 h1", res_yield[0])
+        self.assertIn("少卡机", res_yield[0])
+        self.assertNotIn("h1", res_yield[0])
         self.assertFalse(res_yield[1])  # 不成屏障
         self.assertEqual(launched, [])
 
@@ -1165,7 +1166,7 @@ class PreReviewSweepRegressionTest(UnitBase, SmallTest):
             self.assertEqual(PR.aggregate_lane_waiting([bad_w, w_wait], shared=True)["wait"], w_wait["why"], bad_w)
             self.assertEqual(PR.aggregate_lane_waiting([bad_w, w_cpu], shared=True)["wait"], w_cpu["why"], bad_w)
 
-    def test_anti_frag_yield_for_gpus2_and_zero_side_effects_before_yield(self):
+    def test_host_pref_yield_for_gpus2_and_zero_side_effects_before_yield(self):
         """#107-7/#108-2：4+2 池中 gpus=2 同样让步 2 卡机；带 needs 共享任务让步时绝不提前触发 stage_bg 或修改 S['holds']。"""
         now = self.hosts.now()
         pol = {"pool": "mix", "pool_hosts": ["h4", "h2"], "claim": [{"pool": "mix"}]}
@@ -1198,7 +1199,8 @@ class PreReviewSweepRegressionTest(UnitBase, SmallTest):
                 mock.patch.object(w4, "stage_bg", lambda req, cp: stage_calls.append(cp) or "正在拷"):
             res = w4.place(r, S4, launch=lambda req, cs: self.fail("让步时绝不可放行"))
         self.assertIsNotNone(res)
-        self.assertIn("少卡机 h2", res[0])
+        self.assertIn("少卡机", res[0])
+        self.assertNotIn("h2", res[0])
         self.assertFalse(res[1])
         self.assertEqual(stage_calls, [], "让步前绝不可提前触发 stage_bg")
         self.assertIn(r["key"], S4["holds"], "让步前绝不可提前修改 S['holds']")
