@@ -224,6 +224,65 @@ module.exports = function register(ctx) {
     run(aStale, 'MAINT.reason = "检查过期清理逻辑"; MAINT.confirmed = true; maintAct("submit");');
     await flush(); await flush();
     ok(run(aStale, "MAINT.preview === null && MAINT.confirmed === false && MAINT.submitUncertain === false"), "stale_preview 必须清除预览并取消勾选");
+
+    // 5) 400 参数校验拒绝（无 operation_id）：不锁不确定态，保留表单与预览，可修正后生成新 operation_id 重提
+    let tryN = 0;
+    const fBad = makeFetch((u, m, b) => {
+      if (u.startsWith("api/me")) return {body: {entry: "lan", maintenance_retry: true}};
+      if (u.includes("snapshot.json")) return {body: PJ_M};
+      if (u === "api/maintenance/preview") return {body: {ok: true, eligible: true, preview_id: "pv-bad", expires_in: 120, actor: "boss", owner: "amy", project: "proj-amy", host: "srv-a", root: "/data/amy/proj-amy", queue: "jobs/q1.txt", job: "amy_failed_s1", status: "failed", effect: "重排队"}};
+      if (u === "api/maintenance/retry") {
+        tryN += 1;
+        if (tryN === 1) return {status: 400, body: {error: "原因须为 4–200 字的单行文字，请勿填写凭据"}};
+        return {status: 200, body: {operation_id: b.operation_id, result: "succeeded", ok: true, maybe: false, notification: "sent", wake: "sent", before: "failed", after: "queued"}};
+      }
+      return {status: 404, body: {}};
+    });
+    const aBad = makeAdm(); aBad.fetch = fBad.fn;
+    page(aBad, "#/p/proj-amy/maintenance");
+    await flush(); await flush(); await flush();
+    run(aBad, 'maintAct("preview");'); await flush(); await flush();
+    run(aBad, 'MAINT.reason = "误写 token 说明"; MAINT.confirmed = true; maintAct("submit");');
+    await flush(); await flush();
+    const badHtml = el(aBad, "drwp").innerHTML;
+    ok(run(aBad, 'MAINT.submitUncertain === false && MAINT.operationId === "" && MAINT.preview !== null && MAINT.receipt === null'), "400 参数拒绝不得锁进不确定态或残留操作编号");
+    has(badHtml, 'id="maint-reason"');
+    has(badHtml, 'data-maint="submit"');
+    has(badHtml, "请勿填写凭据");
+    ok(!badHtml.includes('data-maint-uncertain="1"'), "400 参数拒绝不得显示不确定态警示");
+    run(aBad, 'MAINT.reason = "已核对节点日志并重启"; maintAct("submit");');
+    await flush(); await flush();
+    const retryCalls = fBad.calls.filter(c => c.url === "api/maintenance/retry");
+    ok(retryCalls.length === 2 && retryCalls[0].body.operation_id !== retryCalls[1].body.operation_id, "修正后重新提交必须生成全新 operation_id");
+    has(el(aBad, "drwp").innerHTML, "已重排队");
+
+    // 6) 409 in_progress 与网络抛出 TypeError 仍严格锁进不确定态且禁重试
+    for (const mode of ["in_progress", "net_throw", "audit_503"]) {
+      const fMode = makeFetch((u, m, b) => {
+        if (u.startsWith("api/me")) return {body: {entry: "lan", maintenance_retry: true}};
+        if (u.includes("snapshot.json")) return {body: PJ_M};
+        if (u === "api/maintenance/preview") return {body: {ok: true, eligible: true, preview_id: "pv-" + mode, expires_in: 120, actor: "boss", owner: "amy", project: "proj-amy", host: "srv-a", root: "/data/amy/proj-amy", queue: "jobs/q1.txt", job: "amy_failed_s1", status: "failed", effect: "重排队"}};
+        if (u === "api/maintenance/retry") {
+          if (mode === "in_progress") return {status: 409, body: {operation_id: b.operation_id, result: "in_progress", ok: false, maybe: true, error_code: "in_progress", error: "操作正在执行，请稍后查单"}};
+          if (mode === "audit_503") return {status: 503, body: {operation_id: b.operation_id, result: "rejected", ok: false, maybe: false, error_code: "audit_unavailable", error: "运维审计不可用，未执行"}};
+          return {throwErr: new TypeError("network down")};
+        }
+        return {status: 404, body: {}};
+      });
+      const am = makeAdm(); am.fetch = fMode.fn;
+      page(am, "#/p/proj-amy/maintenance");
+      await flush(); await flush(); await flush();
+      run(am, 'maintAct("preview");'); await flush(); await flush();
+      run(am, 'MAINT.reason = "边界状态验证"; MAINT.confirmed = true; maintAct("submit");');
+      await flush(); await flush();
+      if (mode === "audit_503") {
+        ok(run(am, "MAINT.submitUncertain === false"), "503 audit_unavailable 明确未执行，不应误锁不确定态");
+        has(el(am, "drwp").innerHTML, "运维审计不可用");
+      } else {
+        ok(run(am, "MAINT.submitUncertain === true && !!MAINT.operationId"), `${mode} 必须锁进不确定态并保留操作编号`);
+        ok(!el(am, "drwp").innerHTML.includes('data-maint="submit"'), `${mode} 严禁展示重试按钮`);
+      }
+    }
   });
 
   t("maintenance", "切目标、切项目、关抽屉清空预览与表单状态", () => {

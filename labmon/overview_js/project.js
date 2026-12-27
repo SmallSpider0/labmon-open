@@ -1804,7 +1804,19 @@ async function maintSubmit() {
     const body = await r.json().catch(() => null);
     if (!alive()) return;
     const complete = maintIsCompleteReceipt(body, oid);
-    if (!complete || r.status === 502 || body.result === "unknown" || body.maybe === true || body.result === "in_progress" || body.error_code === "in_progress") {
+    const hasOpMeta = !!(body && typeof body === "object" && (
+      "operation_id" in body || "result" in body || body.maybe === true || body.error_code === "in_progress"
+    ));
+    // 执行前就被服务端拒绝且未登记操作：不锁不确定态，保留表单与预览以便直接修正重提
+    const preExecReject = !!(body && typeof body === "object" && !hasOpMeta && (
+      r.status === 400 || r.status === 403 || r.status === 404 || r.status === 413
+      || (r.status === 409 && body.standby === true)
+    ));
+    if (preExecReject) {
+      st.submitUncertain = false; st.receipt = null; st.operationId = "";
+      st.submitErr = (typeof body.error === "string" && body.error)
+        || (body.standby === true ? t("admin.maint_drw_standby") : t("admin.maint_drw_err_http", {status: r.status}));
+    } else if (!complete || r.status === 502 || body.result === "unknown" || body.maybe === true || body.result === "in_progress" || body.error_code === "in_progress") {
       st.submitUncertain = true; st.preview = null; st.confirmed = false;
       st.receipt = complete ? body : null;
       st.submitErr = (body && typeof body.error === "string" && body.error) || t("admin.maint_drw_err_network");
