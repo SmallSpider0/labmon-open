@@ -1,4 +1,7 @@
 {
+  "maintenance_succeeded": "Administrator {actor} requeued {job} in {project} because {reason}. Check the status and avoid duplicate submissions.",
+  "maintenance_unknown": "Administrator {actor} requested a retry of {job} in {project} because {reason}. The outcome is unknown. Check the job and outputs before any further action.",
+  "maintenance_rejected": "The retry of {job} in {project} requested by administrator {actor} was rejected. Submitted reason was {reason}.",
   "joint_model": "{job} Joint queues do not support GPU model restrictions. Choose pools instead.",
   "joint_profile": "{job} No memory profile is available. Set vram per GPU.",
   "joint_spec": "No allowed pool fits {job}. Check the requirement for {count} GPUs on one host, {vram} GiB per GPU and reserved memory, or change the available pools.",

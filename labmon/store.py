@@ -94,7 +94,7 @@ class StoreStats(TypedDict):
     event_kinds_total: int
 
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 _ACTIVE_VM_INDEX = "CREATE INDEX IF NOT EXISTS idx_colab_attempts_vm_active ON colab_attempts(host_id, instance_id) WHERE status IN ('running', 'stopping')"
 UNKNOWN_GPU_LABEL = "未知型号"
 _TOTALS_EPS = 1e-12              # 微量副卡型与归零判定阈值，防吞掉微量混卡贡献（#1131）
@@ -724,6 +724,14 @@ _SCHEMA_STEPS = {
            WHEN NEW.kind='wait' AND EXISTS (
                SELECT 1 FROM wait_seen WHERE host=NEW.host AND t=NEW.t AND dedup=NEW.dedup
            ) BEGIN SELECT RAISE(IGNORE); END""",
+    ),
+    13: (
+        """CREATE TABLE IF NOT EXISTS maintenance_ops (
+            operation_id TEXT PRIMARY KEY, updated REAL NOT NULL, pending INTEGER NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1, payload TEXT NOT NULL
+        ) WITHOUT ROWID""",
+        "CREATE INDEX IF NOT EXISTS idx_maintenance_pending ON maintenance_ops(pending,updated)",
+        "CREATE INDEX IF NOT EXISTS idx_events_maintenance ON events(project,t) WHERE kind='project_maintenance'",
     ),
 }
 
@@ -2352,6 +2360,45 @@ def append_events(rows: list[JsonRow], *, keep_s: float | None = None, t: float 
     return len(rows)
 
 
+def maintenance_rows(*, operation_id: str | None = None, before: float = 0) -> list[dict]:
+    """旧备机只读时不建表。未完成记录只用于恢复回执和通知。"""
+    path = db_path()
+    if not _readable_db(path):
+        return []
+    with _read_conn(path) as conn:
+        if not _has_table(conn, "maintenance_ops"):
+            return []
+        if operation_id is not None:
+            rows = conn.execute("SELECT payload FROM maintenance_ops WHERE operation_id=?", (operation_id,))
+        else:
+            rows = conn.execute("SELECT payload FROM maintenance_ops WHERE pending=1 AND updated<? ORDER BY updated LIMIT 1", (before,))
+        return [json.loads(r[0]) for r in rows]
+
+
+def save_maintenance(row: dict, *, reserve: bool = False, events: list[dict] | None = None) -> bool:
+    """意图单独提交。终态与项目事件同一事务，版本条件防止恢复线程覆盖已确认结果。"""
+    from . import util
+    with write_transaction() as conn:
+        oid = row["operation_id"]
+        version = row.get("version", 0)
+        new = dict(row, version=version + 1)
+        pending = row["result"] == "in_progress" or (row["notification"] in ("pending", "failed") or row["wake"] == "failed") and row.get("attempts", 0) < 3
+        args = (util.now(), int(pending), json.dumps(new), oid)
+        if reserve:
+            conn.execute("DELETE FROM maintenance_ops WHERE pending=0 AND updated<?", (util.now() - 365 * 86400,))
+            cur = conn.execute("INSERT INTO maintenance_ops(updated,pending,payload,operation_id) VALUES(?,?,?,?) "
+                               "ON CONFLICT(operation_id) DO NOTHING", args)
+        else:
+            cur = conn.execute("UPDATE maintenance_ops SET updated=?,pending=?,payload=?,version=version+1 "
+                               "WHERE operation_id=? AND version=?", (*args, version))
+        if not cur.rowcount:
+            return False
+        if events:
+            append_events(events, conn=conn)
+    row.update(new)
+    return True
+
+
 def find_report(report_id: str) -> JsonRow | None:
     """按 report_id 索引定位最新一条 kind='report' 记录（triage_report 专用）。"""
     migrate_events()
@@ -2675,6 +2722,9 @@ def query_project_events(
                     continue
                 if isinstance(e, dict) and h in hl_by_host:
                     hl_by_host[h].append(e)
+        if allow_ks is None or "project_maintenance" in allow_ks:
+            glob_rows.extend(json.loads(raw) for (raw,) in conn.execute(
+                "SELECT payload FROM events WHERE kind='project_maintenance' AND project=? AND t>=? ORDER BY id", (pid, since)))
         if allow_ks is None or "override" in allow_ks:
             for (raw,) in conn.execute(
                 "SELECT payload FROM events "
@@ -2718,7 +2768,7 @@ def _recent_save(pool: _Pool, table: str, hid: str, memo: _Recent, cutoff: float
 
 WAIT_RAW_S = 86400
 # 等待聚合与用户可见性筛选共用同一组记录字段。
-SEE_FIELDS = ("kind", "host", "hosts", "project", "projects", "okind", "target", "reporter", "who", "to", "pool_id", "colab_pool")
+SEE_FIELDS = ("owner", "owner_uid", "kind", "host", "hosts", "project", "projects", "okind", "target", "reporter", "who", "to", "pool_id", "colab_pool")
 WAIT_GAP_S = 600  # 与项目页 GAP_S 一致，超过空档门槛就另起一段。
 
 

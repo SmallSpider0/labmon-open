@@ -78,8 +78,9 @@ EVENT_CATS = [("link", "连接"), ("op", "平台操作"), ("config", "配置改�
 RECORD_VIEWS = ("key", "alerts", "ops", "report", "all")
 NOISE_KINDS = frozenset({"wait"})
 _OPS_CATS = frozenset({"op", "config", "lease", "borrow", "board"})
-_OPS_EXTRA_KINDS = frozenset({"override", "queue_edit", "kill", "relaunch", "pool"})
+_OPS_EXTRA_KINDS = frozenset({"override", "project_maintenance", "queue_edit", "kill", "relaunch", "pool"})
 EVENT_KINDS = {
+    "project_maintenance": ("运维代操作", "warn", "queue"),
     "report": ("问题报告", "mute", "report"),
     "host_down": ("掉线", "bad", "link"), "host_up": ("恢复", "ok", "link"), "container_new": ("新容器", "warn", "link"),
     "platform_fault": ("平台故障待修", "mute", "link"),
@@ -463,7 +464,7 @@ def project_rows(pid: str, hosts: Iterable[str], host: str | set[str] | list[str
     def keep(e: _Event) -> bool:
         on = {e.get("host"), *(e.get("hosts") or [])} - {None}
         if not on:
-            return not host and (schedule_project(e) == pid or (e.get("kind") == "session_notify" and e.get("project") == pid))
+            return not host and (schedule_project(e) == pid or (e.get("kind") in ("session_notify", "project_maintenance") and e.get("project") == pid))
         return bool(on & hs) and project_mine(e, pid)
     out = [e for e in records(cat=cat, q=q, see=see) if keep(e)]
     return out[:limit] if limit else out
@@ -502,24 +503,39 @@ def view_matches(kind: str | None, view: str | None) -> bool:
 _CARRY_KINDS = frozenset({"host_down", "host_up", "ephemeral_closed", "override", "borrow_return", "borrow"})
 # 项目页时间线（page.js hostBands / gapWhy）实际消费的事件类型白名单（唯一实现，#1589）
 PROJECT_TIMELINE_KINDS = frozenset({
+    "project_maintenance",
     "host_down", "ephemeral_closed", "host_up", "container_new",
     "renew", "relaunch", "interrupt", "void", "squeeze",
     "override", "borrow_return", "borrow", "qend", "wait",
 })
 # 时间线与权限过滤（users.SEE_FIELDS / project_mine）共用字段白名单；剥离 detail 等无关大字段
-PROJECT_TIMELINE_FIELDS = frozenset({
+MAINTENANCE_FIELDS = ("actor", "owner", "owner_uid", "operation_id", "action", "project", "queue", "job",
+                      "reason", "result", "before", "after")
+
+
+def maintenance_event(row: dict) -> dict:
+    from . import i18n
+    event = {k: row[k] for k in MAINTENANCE_FIELDS}
+    msg = i18n.notice("maintenance_" + row["result"], **{k: row[k] for k in ("project", "job", "actor", "reason")})
+    return dict(event, t=row["t"], kind="project_maintenance", msg=msg)
+
+
+_BASE_TIMELINE_FIELDS = frozenset({
     "t", "kind", "msg",
     "host", "hosts", "project", "projects", "okind", "target", "reporter", "who", "to", "pool_id", "colab_pool",
     "ephemeral", "same_inst", "instance_id", "started",
     "act", "until", "at", "glob", "now",
     "root", "queue", "name", "why", "dt",
 })
-_WAIT_TIMELINE_FIELDS = PROJECT_TIMELINE_FIELDS | {"first_t", "n", "sample_name", "reason_code", "code"}
+PROJECT_TIMELINE_FIELDS = _BASE_TIMELINE_FIELDS.union(MAINTENANCE_FIELDS)
+_WAIT_TIMELINE_FIELDS = _BASE_TIMELINE_FIELDS | {"first_t", "n", "sample_name", "reason_code", "code"}
 
 
 def _slim_timeline_event(e: _Event) -> _Event:
     """按 PROJECT_TIMELINE_FIELDS 白名单裁剪事件字段（剥离 detail 等大字段与 wait 重复 msg）。"""
-    fields = _WAIT_TIMELINE_FIELDS if e.get("kind") == "wait" else PROJECT_TIMELINE_FIELDS
+    fields = _WAIT_TIMELINE_FIELDS if e.get("kind") == "wait" else _BASE_TIMELINE_FIELDS
+    if e.get("kind") == "project_maintenance":
+        fields = PROJECT_TIMELINE_FIELDS
     out = {k: v for k, v in e.items() if k in fields}
     if out.get("kind") == "wait" and out.get("why"):
         out.pop("msg", None)
@@ -609,7 +625,8 @@ def project_timeline_events(
         is_pre = do_carry and et < since
         if is_pre and e.get("kind") not in _CARRY_KINDS:
             continue
-        if cat_of(e.get("kind")) == "queue" and schedule_project(e) == pid:
+        if (e.get("kind") == "project_maintenance" and e.get("project") == pid
+                or cat_of(e.get("kind")) == "queue" and schedule_project(e) == pid):
             g = _slim_timeline_event(e)
             g["glob"] = True
             (pre_glob if is_pre else glob).append(g)
@@ -977,7 +994,8 @@ def _next_tell_t(path: Path) -> float:
     return ms / 1000.0
 
 
-def tell(project: str, what: str, text: str, t: float | None = None, src: str = "看板页面上", *, quiet: bool | None = None) -> str:
+def tell(project: str, what: str, text: str, t: float | None = None, src: str = "看板页面上", *, quiet: bool | None = None,
+         key: str | None = None, owner_uid: str | None = None) -> str:
     """页面上的改动告诉这个项目的实验会话（#121）：记一行到状态目录的 tell.jsonl（保留 TELL_KEEP_S），told 每轮并进全局快照的 wake，
     labmon wait 报一次、labmon check 也列出。what 是改动的种类（move、rm、restore、pause、resume、config…，进 wake 的 key）；
     text 写做了什么、要接着用怎么办；quiet 为布尔值时透传给 wake（True 为纯信息通知、不打断 labmon wait，#1563）。
@@ -989,7 +1007,13 @@ def tell(project: str, what: str, text: str, t: float | None = None, src: str = 
     row: _Event = {"t": round(t, 3), "what": what, "project": project, "msg": msg}
     if quiet is not None:
         row["quiet"] = bool(quiet)
-    append_row(path, row, TELL_KEEP_S, t)
+    if key:
+        row["key"] = key
+    if owner_uid:
+        row["owner_uid"] = owner_uid
+    with _TELL_LOCK:
+        if not key or not any(old.get("key") == key for old in _cached_rows(path)):
+            append_row(path, row, TELL_KEEP_S, t)
     return msg
 
 
@@ -1001,6 +1025,10 @@ def told(t: float | None = None) -> list[_Event]:
     for r in _cached_rows(_tell_file()):
         if r.get("t") and t - r["t"] <= TELL_KEEP_S and r.get("project") and r.get("what"):
             ev: _Event = {"key": f"page:{r['what']}:{r['project']}:{int(round(r['t'] * 1000))}", "projects": [r["project"]], "msg": r["msg"]}
+            if r.get("key"):
+                ev["key"] = r["key"]
+            if r.get("what") == "maintenance":
+                ev.update(what="maintenance", owner_uid=r.get("owner_uid"))
             if isinstance(r.get("quiet"), bool):
                 ev["quiet"] = r["quiet"]
             out.append(ev)

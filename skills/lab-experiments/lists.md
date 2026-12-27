@@ -26,6 +26,8 @@ labmon worker clean <host> [--project <id>] [--cache|--scratch] [--yes]    # Def
 labmon worker rm <pool[:<id>]|host> <dir> <list>                           # Remove stale registration
 ```
 
+管理员代重跑后，继续用原入口和原清单核对任务。联合清单提示「当前仅在剩余有效池运行」时，只核对这些池的进度。不要改归属、重新登记或向其他池另投一份。
+
 ### 同盘多池
 
 先用 `labmon host list --project P` 核对项目可用池，`labmon queue ls --project P` 找同类清单。已有联合清单只用 `domain` 和原清单名。没有自用机也能用。以下示例假设 `pool` 自动联合了同盘多池。若只选到单池，把后续命令的 `domain` 换成回执中的 `pool:<id>`。

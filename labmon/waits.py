@@ -568,6 +568,10 @@ def _wake_entries(pid: str, hosts: set[str] | None, overview: Path | None = None
     out: dict[str, tuple[str, bool | None]] = {}
     for w in ((load_json(overview, None) if overview else snapshot()) or {}).get("wake") or []:
         if (w.get("projects") is None or pid in w["projects"]) and (not w.get("host") or w["host"] in (hosts or ())) and _wake_live(w):
+            if w.get("what") == "maintenance":
+                from . import users
+                if not w.get("owner_uid") or users.current_uid(users.owner_of(pid)) != w["owner_uid"]:
+                    continue
             q = w.get("quiet")
             out[w["key"]] = (w["msg"], q if isinstance(q, bool) else None)
     return out

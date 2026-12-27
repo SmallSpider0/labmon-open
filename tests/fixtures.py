@@ -592,7 +592,7 @@ def memory_request(path, token, *, body=None, etag=None, headers=None, entry="la
     if body is None:
         req.do_GET()
     else:
-        data = json.dumps(body).encode()
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
         req.rfile = io.BytesIO(data)
         req.headers["Content-Type"] = "application/json"
         req.headers["Content-Length"] = str(len(data))

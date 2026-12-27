@@ -144,6 +144,21 @@ class QueueRmForceTest(SmallTest):
             event, = audit.call_args.args[0]
             self.assertEqual((event["kind"], event["action"], event["forced"]), ("queue_edit", "rm_force", forced))
 
+    def test_queue_query_without_request_path(self):
+        handler = object.__new__(serve.Handler)
+        path = "/api/queue/ls"
+        route = serve.route_of("GET", path)
+        who = users.Ident("demo-user", "user", frozenset({"read"}), "token", "demo-key")
+        with mock.patch.object(users, "need_project_read") as check:
+            self.assertTrue(handler._own_queue(route, path + "?project=demo-a", who))
+            check.assert_called_once_with(who, "demo-a")
+        reserved = path + "?project=demo-a&as_maintainer="
+        with self.assertRaisesRegex(users.Denied, "运维代操作字段"):
+            handler._own_queue(route, reserved, who)
+        handler.path = reserved
+        with self.assertRaisesRegex(users.Denied, "运维代操作字段"):
+            handler._own_queue(route, path, who)
+
     def test_orphan_pool_api_removes_returned_claim(self):
         hosts_path = self.root / "hosts.toml"
         self.jobs.write_text("job_1 | true\njob_2 | true\n")

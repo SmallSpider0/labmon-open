@@ -6,7 +6,9 @@ SSH 通道（经 link.SSHLink）与出站 Agent 通道（经 labmon_agent._load_
 - 跨平台文件锁（POSIX flock / Windows LockFileEx）、原子替换与 .env 解析全部复用同包 worker.osutil；
 - 不 import labmon 其余模块，自动随 worker_bundle 打包下发至远端 worker_home/worker/ops.py。
 """
+import hashlib
 import json
+from contextlib import ExitStack
 import os
 import re
 import threading
@@ -58,9 +60,10 @@ class _ListLock:
     strict=True 时锁不上（如共享盘没起 lockd）立即抛 503 拒绝落盘，绝不吞异常绕过锁。
     """
 
-    def __init__(self, path, strict=True):
+    def __init__(self, path, strict=True, timeout=None):
         self._path = path
         self._strict = bool(strict)
+        self._timeout = timeout
         self._fh = None
         self._tok = None
 
@@ -70,7 +73,7 @@ class _ListLock:
             os.makedirs(parent, exist_ok=True)
         try:
             self._fh = open(self._path, "a+", encoding="utf-8")
-            self._tok = _OS.lock_file(self._fh)
+            self._tok = _OS.lock_file(self._fh, timeout=self._timeout)
         except OSError as e:
             if self._fh is not None:
                 try:
@@ -727,6 +730,49 @@ def _retry_locked(jp, st_dir, targets, present, cur, cur_after, shared):
     return seq, versions["state_id"], {n: initial[n] for n in targets if n in initial}, previous_mtimes
 
 
+MAINTENANCE_VERSION = 1
+
+
+def _maintenance_version(cfg, jp, txt, state, name):
+    """在租约、登记、清单三把锁内复核，不回传命令、环境或登记原文。"""
+    m = cfg["maintenance"]
+    home = _expand(m["home"])
+    root, jobs = cfg["root"], cfg["jobs"]
+    paths = _safe_list_paths(root, jobs)
+    if not cfg["joint_fences"] or not paths or paths[0] != jp or not os.path.samefile(paths[2], jp):
+        raise ValueError
+    if cfg.get("joint_id"):
+        path = os.path.join(_P.joint_dir(home), cfg["joint_id"] + ".json")
+    else:
+        if os.path.lexists(os.path.join(state, _P.JOINT_STATE)):
+            raise ValueError
+        path = os.path.join(home, "hosts", m["host"], _P.SHARED_SUB if cfg.get("shared") else "queues", m["file"])
+    reg = _P.read_reg(path)
+    if (reg["project"], reg["root"], reg["jobs"]) != (cfg["project"], root, jobs):
+        raise ValueError
+    if cfg.get("joint_id"):
+        auth, holder, now = _P.joint_snapshot(home)
+        g = m["grant"]
+        if (auth["revision"] != m["revision"] or auth["grants"][g["joint"]] != m["entry"]
+                or not _P.joint_authorized(auth, g, reg, m["via"], g["pool"], holder, now)
+                or cfg["joint_fences"] != m["entry"]["fences"] or state != m["state"]):
+            raise ValueError
+    elif "joint" in reg or _P.lease_snapshot(home)[0] != m["holder"]:
+        raise ValueError
+    marker = os.path.join(state, name + ".failed")
+    if not os.path.isfile(marker) or any(os.path.islink(os.path.join(state, f))
+            for f in (name + ".failed", "current", _OS.RETRY_FILE, _P.JOINT_STATE)):
+        raise ValueError
+    versions = _OS.retry_versions(state)
+    st = os.stat(marker)
+    env = _safe_join(root, re.sub(r"\.txt$", ".env", jobs))
+    identity = (reg, _P.file_sig(path, strict=True), jp, _P.file_sig(jp, strict=True), txt,
+                env, _P.file_sig(env), os.path.realpath(state), versions["state_id"], versions["seq"],
+                _OS.failure_seq(versions, name, st), _OS.failure_signature(st), st.st_ctime_ns,
+                _OS.initial_failure_id(versions, st))
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
 def op_queue_retry(cfg, **_ctx):
     root, jobs, project = cfg["root"], cfg["jobs"], cfg["project"]
     names = list(cfg.get("names") or ())
@@ -736,9 +782,25 @@ def op_queue_retry(cfg, **_ctx):
     alive = set(cfg.get("alive") or ())
     paths = _safe_list_paths(root, jobs)
     jp = paths[0] if paths else None
-    if not jp or not os.path.isfile(jp):
+    if not paths or not jp or not os.path.isfile(jp):
         return _err(404, "清单文件不存在：%s" % (jp or jobs))
-    with _ListLock(paths[1]):
+    m = cfg.get("maintenance")
+    with ExitStack() as locks:
+        if m is not None:
+            if (not isinstance(m, dict) or m.get("version") != MAINTENANCE_VERSION or len(names) != 1
+                    or all_failed or force or not cfg.get("joint_fences") or not m.get("home")
+                    or m.get("phase") not in ("preview", "retry")):
+                return _err(400, "仅允许代为重跑一个失败任务")
+            home = _expand(m["home"])
+            try:
+                for path in (_P.LEASE_FILE, "hosts/registry"):
+                    locks.enter_context(_OS.file_lock(os.path.join(home, path + ".lock"), nonblocking=True))
+                _checked_dirs(cfg)
+                if os.path.islink(paths[1]) or os.path.realpath(paths[2]) != paths[2]:
+                    return _err(403, "请使用清单的真实登记路径")
+            except OSError:
+                return _err(409, "租约或登记正忙")
+        locks.enter_context(_ListLock(paths[1], timeout=2 if m else None))
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
         st_dir = _checked_dirs(cfg)[0]
@@ -749,6 +811,12 @@ def op_queue_retry(cfg, **_ctx):
         present_order = list(dict.fromkeys(nm for _, nm, _, _ in parsed))
         present = set(present_order)
         forced = []
+        if m is not None:
+            name = names[0]
+            commands = [cmd for _, n, cmd, _ in parsed if n == name]
+            if (name not in failed or name in verify | done | cur | pending or len(commands) != 1
+                    or _P.is_hold(name) or _P.job_hints(commands[0]).get("gang")):
+                return _err(409, "只能重跑单条明确失败的任务")
         if all_failed:
             targets = [nm for nm in present_order if nm in failed and nm not in cur and nm not in done]
             if not targets:
@@ -783,11 +851,20 @@ def op_queue_retry(cfg, **_ctx):
         cyc = check_cycle(txt, project, done, new_failed, cur_after)
         if cyc:
             return _err(400, "恢复待跑后依赖成环，已拒绝重跑：%s" % cyc)
+        if m is not None:
+            try:
+                version = _maintenance_version(cfg, jp, txt, st_dir, names[0])
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return _err(409, "租约、登记、目录或失败标记已变化")
+            if m["phase"] == "preview":
+                return {"ok": True, "failure_version": version}
+            if not m.get("operation_id") or version != m.get("failure_version"):
+                return _err(409, "预览已失效，请重新核对")
         try:
             seq, state_id, initial, previous_mtimes = _retry_locked(jp, st_dir, targets, present, cur, cur_after, shared)
         except (OSError, ValueError, TypeError, KeyError) as e:
             raise _OpError(503, "重跑未全部完成，请核对清单后重试") from e
-    return {"ok": True, "retried": targets, "retry_seq": seq, "state_id": state_id, "initial_ids": initial,
+    return {"ok": True, **({"operation_id": m["operation_id"]} if m else {}), "retried": targets, "retry_seq": seq, "state_id": state_id, "initial_ids": initial,
             "state_dir": st_dir, "previous_mtimes": previous_mtimes,
             "all_failed": all_failed, "forced": forced}
 

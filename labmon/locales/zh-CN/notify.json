@@ -1,4 +1,7 @@
 {
+  "maintenance_succeeded": "管理员 {actor} 已代为重跑 {project} 的 {job}。原因为{reason}。任务已重新排队，请核对状态，勿重复提交。",
+  "maintenance_unknown": "管理员 {actor} 尝试重跑 {project} 的 {job}。原因为{reason}。结果不明，请先核对任务和输出，勿重复提交。",
+  "maintenance_rejected": "管理员 {actor} 代为重跑 {project} 的 {job} 被拒绝。原因说明为{reason}。",
   "joint_model": "{job} 联合清单不支持 gpu 型号限制，请按池限定",
   "joint_profile": "{job} 缺少显存画像，请填写每卡 vram",
   "joint_spec": "{job} 在所有允许池都放不下。请核对同机 {count} 张卡、每卡 {vram} GiB 和预留空间，或调整可用池。",

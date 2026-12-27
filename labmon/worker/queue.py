@@ -20,12 +20,7 @@ def qslug(root, jobs):
     return _C.NAME_RE.sub("_", tail + "__" + str(jobs).replace("\\", "/"))[:110] + "__" + hashlib.sha1(root.encode()).hexdigest()[:6]
 
 
-def _read_reg(path):
-    with open(path, encoding="utf-8") as fh:
-        reg = json.load(fh)
-    if not isinstance(reg, dict):
-        raise TypeError("登记文件不是 JSON 对象")
-    return reg
+_read_reg = _P.read_reg
 
 
 def regs(qdir, *, cache=None, with_meta=False):
@@ -562,16 +557,7 @@ _JOINT_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, Overf
 
 
 def _joint_snapshot():
-    """一次扫描只读一份授权。与发布端同用租约锁文件的共享盘时钟。"""
-    path = os.path.join(_C.HOME, _P.LEASE_FILE)
-    lease = _read_reg(path)
-    auth = _read_reg(os.path.join(_P.joint_dir(_C.HOME), "authority"))
-    os.utime(path + ".lock", None)
-    now = int(os.stat(path + ".lock").st_mtime)
-    if not (isinstance(lease["holder"], str) and all(_P._fin(v) for v in (lease["renew"], lease["ttl"], auth["until"]))
-            and 0 <= now - lease["renew"] < lease["ttl"] and auth["revision"]):
-        raise ValueError("主租约无效")
-    return auth, lease["holder"], now
+    return _P.joint_snapshot(_C.HOME)
 
 
 def _joint_queue(snapshot, host, pol, grant):

@@ -174,10 +174,11 @@ def _directory_hosts(pool_cfg: dict | None, hc: dict | None, host_map: dict | No
     return [by_id[k] for k in ids if k in by_id] or ([hc] if hc else [])
 
 
-def _foreign_root(who: U.Ident, path: str, hosts: list[dict]) -> str | None:
+def _foreign_root(who: U.Ident, path: str, hosts: list[dict], *, account: str | None = None) -> str | None:
     """路径所属的一级目录归他人时返回其共享盘根。"""
+    account = account or who.name
     for root in dict.fromkeys(DK.shared_root_for(h, path) for h in hosts if not storage.storage_domain_id(h)):
-        if root and DK.disk_dir_relation(path, root, who.name, U.person_of(who.name)[0]) == "other":
+        if root and DK.disk_dir_relation(path, root, account, U.person_of(account)[0]) == "other":
             return root
     return None
 
@@ -214,7 +215,7 @@ def _directory_targets(pool_cfg: dict | None, hc: dict | None, hid: str | None,
 
 
 def _target_dirs(who: U.Ident, pool_cfg: dict | None, hosts: list[dict], enforce: bool, *,
-                 target: str | None = None, account: str | None = None) -> storage.ProjectDirs:
+                 target: str | None = None, account: str | None = None, strict: bool = False) -> storage.ProjectDirs:
     """按实际主机装配目录证据，默认引导和授权共用同一份投影。"""
     account = account or who.name
     hc = hosts[0] if hosts and not pool_cfg else None
@@ -237,7 +238,7 @@ def _target_dirs(who: U.Ident, pool_cfg: dict | None, hosts: list[dict], enforce
             if rep and WP.is_abs_path(rep):
                 dr = rep
         return storage.project_dirs(account, f"{label}「{hc.get('label') or hc.get('id')}」", work=dr,
-                                    outside=account == who.name and allow_outside_root(who, hc), template=template, person=person,
+                                    outside=not strict and account == who.name and allow_outside_root(who, hc), template=template, person=person,
                                     member=_legacy_member(who, None, account=account) if "{disk_dir}" in template else None)
 
     # 可删：旧共享盘全部迁入命名域并核实原工作子目录后，移除旧模板和子目录兼容。
@@ -246,7 +247,7 @@ def _target_dirs(who: U.Ident, pool_cfg: dict | None, hosts: list[dict], enforce
         for h, root in mounts:
             if WP.path_key(h.get("data_root")) == WP.path_key(root):
                 return storage.project_dirs(account, "共享盘", shared=root, member=_legacy_member(who, root, target, account=account))
-    if enforce and who.role == "admin":
+    if enforce and not strict and who.role == "admin":
         return storage.ProjectDirs()
     if template:
         label = f"共有算力池「{pool_cfg.get('label') or pool_cfg.get('id')}」" if pool_cfg else "共享盘主机"
@@ -266,7 +267,7 @@ def _target_dirs(who: U.Ident, pool_cfg: dict | None, hosts: list[dict], enforce
     return storage.ProjectDirs()
 
 
-def joint_fences(eligibility: dict, root: str, jobs: str, *, env_from: str | None = None) -> list[str]:
+def joint_fences(eligibility: dict, root: str, jobs: str, *, env_from: str | None = None, require_all: bool = False) -> list[str]:
     """只按项目主人的身份展开每个池的实际目录。保留全部前缀，供登记锁内逐一复核实盘。"""
     nr, nj = check_queue_path(root, jobs)
     who = eligibility["actor"]
@@ -274,10 +275,12 @@ def joint_fences(eligibility: dict, root: str, jobs: str, *, env_from: str | Non
     for pool in eligibility["configs"]:
         hosts = _directory_hosts(pool, None)
         if not who:
-            if pool.get("user_root_prefix") or any(h.get("user_root_prefix") or storage.storage_domain_id(h) for h in hosts):
+            if require_all or pool.get("user_root_prefix") or any(h.get("user_root_prefix") or storage.storage_domain_id(h) for h in hosts):
                 raise QueueError(403, "请先为项目指定目录所属账号")
             continue
         dirs = _target_dirs(who, pool, hosts, enforce=False, target=nr)
+        if require_all and not dirs.prefix:
+            raise QueueError(403, "联合清单缺少目录围栏")
         if dirs.prefix and dirs.prefix not in fences:
             if any(not (WP.path_under(dirs.prefix, f) or WP.path_under(f, dirs.prefix)) for f in fences):
                 raise QueueError(403, "所选算力池没有共同可用的项目目录")
@@ -356,7 +359,8 @@ def check_user_root_fence(who: U.Ident | None, root: str, pool_cfg: dict | None 
                           host_cfg: dict | None = None, hid: str | None = None, project: str | None = None,
                           jobs: str | None = None, home: str | None = None, require_child: bool = False, automatic: bool = False,
                           snap: dict | None = None, init_base: bool = False,
-                          existing: bool = False, registered_source: str | None = None) -> tuple[str | None, bool]:
+                          existing: bool = False, registered_source: str | None = None,
+                          directory_account: str | None = None, fences: list[str] | None = None) -> tuple[str | None, bool]:
     """对实际目标逐个核归属与目录围栏，越界抛 403。返回已核前缀及子目录要求，供远端实盘复核。
     新建与新登记要有子目录。清单根在挂载点上时也核相对路径，防止通过 jobs 写入别人目录。"""
     fence: tuple[str | None, bool] = (None, False)
@@ -365,23 +369,30 @@ def check_user_root_fence(who: U.Ident | None, root: str, pool_cfg: dict | None 
     if WP.is_win_relative(root) or WP.is_win_relative(jobs):
         raise QueueError(400, "清单路径不能依赖当前盘符或盘内当前目录")
     nr = WP.norm_path(root)
-    account = _directory_account(who, project, nr, jobs, existing=existing, source=registered_source)
+    account = directory_account or _directory_account(who, project, nr, jobs, existing=existing, source=registered_source)
     # 仅全景只读排障按项目主人核验旧根登记，不继承机主的根外访问权。
     registered_account = account if existing and U.full_view(who) else who.name
     path = WP.list_path(nr, jobs) if jobs else nr
     hc = host_cfg if host_cfg is not None else _host_cfg_for(hid)
     for pcfg, hosts in _directory_targets(pool_cfg, hc, hid, project, home=home):
-        if (automatic or who.role != "admin") and (shared := _foreign_root(who, path, hosts)):
+        if directory_account:
+            if not hosts or _foreign_root(who, path, hosts, account=directory_account):
+                raise QueueError(403, "无法确认原主人目录")
+        elif (automatic or who.role != "admin") and (shared := _foreign_root(who, path, hosts)):
             own = WP.list_path(shared, _legacy_member(who, shared).primary)
             if who.role == "admin" or WP.path_under(path, own):
                 raise _DiskDirConflict(who)
             raise QueueError(403, f"该共享盘目录属于其他成员，请使用本人目录 {projects_dir(own)}/<项目>/")
-        dirs = _target_dirs(who, pcfg, hosts, enforce=True, target=nr, account=account)
+        dirs = _target_dirs(who, pcfg, hosts, enforce=True, target=nr, account=account, strict=bool(directory_account))
         try:
             pref, child = storage.project_fence(dirs, nr, create=require_child, init_base=init_base,
-                                                registered=lambda: _registered_work_root(registered_account, hosts[0], project, nr, snap))
+                                                registered=None if directory_account else lambda: _registered_work_root(registered_account, hosts[0], project, nr, snap))
         except ValueError as e:
             raise QueueError(403, str(e)) from e
+        if directory_account and not pref:
+            raise QueueError(403, "缺少原主人目录围栏")
+        if pref and fences is not None and pref not in fences:
+            fences.append(pref)
         if pref and (not fence[0] or len(pref) > len(fence[0])):
             fence = pref, child
     return fence
@@ -1080,17 +1091,17 @@ if TYPE_CHECKING:
     @overload
     def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
                      root: str | None = None, snap: dict | None = None,
-                     allow_missing: Literal[False] = False, allow_orphan: bool = False, fence_viewer: U.Ident | None = None) -> dict: ...
+                     allow_missing: Literal[False] = False, allow_orphan: bool = False, fence_viewer: U.Ident | None = None, directory_account: str | None = None) -> dict: ...
 
     @overload
     def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
                      root: str | None = None, snap: dict | None = None,
-                     allow_missing: bool, allow_orphan: bool = False, fence_viewer: U.Ident | None = None) -> dict | None: ...
+                     allow_missing: bool, allow_orphan: bool = False, fence_viewer: U.Ident | None = None, directory_account: str | None = None) -> dict | None: ...
 
 
 def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
                  root: str | None = None, snap: dict | None = None,
-                 allow_missing: bool = False, allow_orphan: bool = False, fence_viewer: U.Ident | None = None) -> dict | None:
+                 allow_missing: bool = False, allow_orphan: bool = False, fence_viewer: U.Ident | None = None, directory_account: str | None = None) -> dict | None:
     """定位已登记队列并核对项目归属、路径围栏与用户目录围栏。
     allow_missing=True 时仅当入口校验通过且快照 regs 中既无同项目也无他项目匹配时返回 None（供 --env-from 受控回退读盘复用）。
     allow_orphan=True 时允许对已移除算力池/非成员的本项目残留登记执行只读/收尾操作（queue log/rm/move --from）。"""
@@ -1191,11 +1202,13 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
             hc = next((h for h in CF.user_hosts() if str(h.get("id")) == str(chosen["host"])), None)
             if CF.is_other_private_host(hc, who):
                 raise QueueError(403, f"主机 {chosen['host']} 是他人的个人私有主机，仅归机主本人独占使用")
-    _check_registered(fence_viewer or who, chosen, snap, pcfg)
+    if directory_account and (foreign or chosen["host"] != hid or any(stale or row != chosen for stale, row in matches)):
+        raise QueueError(409, "清单登记不唯一或已过期")
+    _check_registered(fence_viewer or who, chosen, snap, pcfg, directory_account=directory_account)
     return chosen
 
 
-def _check_registered(who: U.Ident | None, chosen: dict, snap: dict | None, pcfg: dict | None = None) -> None:
+def _check_registered(who: U.Ident | None, chosen: dict, snap: dict | None, pcfg: dict | None = None, *, directory_account: str | None = None) -> None:
     """已登记的读写、列表及环境来源共用同一检查，并把命中前缀交给实际操作的 worker。"""
     project = chosen["project"]
     nr, nj = check_queue_path(chosen["root"], chosen["jobs"])
@@ -1215,8 +1228,14 @@ def _check_registered(who: U.Ident | None, chosen: dict, snap: dict | None, pcfg
         check_cross_project(nr, nj, project, snap, home=chosen["home"], host=chosen["host"], standalone=chosen.get("standalone", False))
     hid = WP.pool_host_id(chosen["pool"]) if chosen["pool"] else chosen["host"]
     eff_pool = pcfg or pool_for_target(hid, who=None if U.full_view(who) else who)
+    fences: list[str] = []
     prefix, child = check_user_root_fence(who, nr, eff_pool, hid=chosen["host"], project=project, jobs=nj,
-                                          home=chosen["home"], snap=snap, existing=True)
+                                          home=chosen["home"], snap=snap, existing=True, directory_account=directory_account,
+                                          require_child=bool(directory_account), fences=fences)
+    if directory_account:
+        if not fences:
+            raise QueueError(403, "无法核实原主人目录")
+        chosen["joint_fences"] = fences
     if prefix:
         chosen.update(user_fence=prefix, user_fence_child=child)
 
@@ -1379,10 +1398,14 @@ def _run_remote(hid: str, home: str | None, op: str, spec: dict, *, ssh_fn: CF.S
         if not last_err or deadline is not None:
             return QueueError(code, msg)
         return QueueError(code, f"{msg}（先前经 {last_err.split('：')[0]} 的那次连接中途断开，可能已经做成，请先核对清单）", maybe=True)
+    if spec.get("maintenance"):
+        cands = [h for h in cands if h["id"] == spec["maintenance"]["via"] and CP.supports(CP.host_caps(h), "maintenance_retry")[0]]
+        if len(cands) != 1:
+            raise QueueError(403, "代办机资格已变化")
     for cand in cands:
         lk = LK.SSHLink(cand, CP.host_caps(cand)) if ssh_fn is not None else LK.link_for(cand)
         try:
-            timeout = None
+            timeout = 8.0 if spec.get("maintenance") else None
             if deadline is not None:
                 timeout = min(12.0, deadline - clock())
                 if timeout <= 0:
@@ -1781,6 +1804,28 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
     }
 
 
+def retry_registered(who: U.Ident | None, project: str, target: dict, clean_names: list[str], snap: dict, *,
+                     force: bool = False, all_failed: bool = False, ssh_fn: CF.SshRunner | None = None,
+                     maintenance: dict | None = None) -> dict:
+    """普通重跑和已确认的代操作共用在跑检查、路径和远端写入。"""
+    force_args = _force_queue_args(target, force)
+    if clean_names and not force:              # --force 收回的行在失联主机的旧状态里还显示在跑：只按远端锁内的 current 与 live_hosts 判
+        snap_run = _snap_running_names(
+            snap, target["root"], target["jobs"],
+            host=target["host"], home=target["home"], standalone=target.get("standalone", False),
+        )
+        busy = [n for n in clean_names if n in snap_run]
+        if busy:
+            raise QueueError(409, f"任务正在运行中，禁止重跑：{'、'.join(busy)}")
+
+    return _run_remote(target["host"], target["home"], "queue_retry", {
+        **_queue_path_spec(target), "project": project,
+        "names": clean_names, "all_failed": bool(all_failed),
+        **({"shared": True} if target.get("shared") else {}),
+        **force_args, **({"maintenance": maintenance} if maintenance else {}),
+    }, ssh_fn=ssh_fn, who=who)
+
+
 def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
                job_names: list[str] | None = None, *, all_failed: bool = False, force: bool = False,
                root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
@@ -1818,23 +1863,7 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
 
     snap = snapshot() if snap is None else snap
     target = _resolve_reg(who, project, host, jobs, root=root, snap=snap)
-    force_args = _force_queue_args(target, force)
-    if clean_names and not force:              # --force 收回的行在失联主机的旧状态里还显示在跑：只按远端锁内的 current 与 live_hosts 判
-        snap_run = _snap_running_names(
-            snap, target["root"], target["jobs"],
-            host=target["host"], home=target["home"], standalone=target.get("standalone", False),
-        )
-        busy = [n for n in clean_names if n in snap_run]
-        if busy:
-            raise QueueError(409, f"任务正在运行中，禁止重跑：{'、'.join(busy)}")
-
-    res = _run_remote(target["host"], target["home"], "queue_retry", {
-        **_queue_path_spec(target), "project": project,
-        "names": clean_names, "all_failed": bool(all_failed),
-        **({"shared": True} if target.get("shared") else {}),
-        **force_args,
-    }, ssh_fn=ssh_fn, who=who)
-
+    res = retry_registered(who, project, target, clean_names, snap, force=force, all_failed=all_failed, ssh_fn=ssh_fn)
     retried = res["retried"]
     forced = res.get("forced", [])
     actor = who.name if who else "system"

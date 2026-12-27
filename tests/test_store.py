@@ -265,6 +265,19 @@ class SchemaUpgradeTest(MediumTest):
             self.assertEqual(db.execute("SELECT invite_id FROM colab_pool_invites").fetchall(), [("i",)])
             self.assertEqual(db.execute("SELECT user FROM account_google").fetchall(), [])
 
+    def test_v12_maintenance_on_primary_only(self):
+        with mock.patch.object(DB, "SCHEMA_VERSION", 12):
+            DB.append_events([dict(t=1, kind="config", msg="原记录")])
+        DB.close_all()
+        with mock.patch("labmon.lease.primary", return_value=False):
+            self.assertEqual(DB.maintenance_rows(operation_id="operation-a"), [])
+            self.assertEqual(_schema_state(self.path)[0], "12")
+        item = dict(operation_id="operation-a", result="in_progress", notification="pending", wake="pending")
+        self.assertTrue(DB.save_maintenance(item, reserve=True))
+        self.assertFalse(DB.save_maintenance(item, reserve=True))
+        self.assertEqual(_schema_state(self.path)[0], str(DB.SCHEMA_VERSION))
+        self.assertEqual(DB.maintenance_rows(operation_id="operation-a"), [item])
+
     def test_v11_wait_rollup_on_primary_only(self):
         rows = [dict(kind="wait", t=100 + i, name=f"j{i}", root="/r", queue="q", why="等卡") for i in range(3)]
         with mock.patch.object(DB, "SCHEMA_VERSION", 11):
@@ -381,7 +394,8 @@ class SchemaUpgradeTest(MediumTest):
         self.assertEqual(_schema_state(self.path), (str(DB.SCHEMA_VERSION), True))
         # 模拟切回旧程序，只按原表和倒排索引查，既不恢复快照也不清游标表。
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as c:
-            added = {"wait_seen": "table", "idx_hostlog_wait_raw": "index", "skip_compacted_wait": "trigger"}
+            added = {"maintenance_ops": "table", "idx_maintenance_pending": "index", "idx_events_maintenance": "index",
+                     "wait_seen": "table", "idx_hostlog_wait_raw": "index", "skip_compacted_wait": "trigger"}
             after = c.execute(schema).fetchall()
             self.assertEqual([r for r in after if r[0] not in added], before)
             self.assertEqual({name: kind for name, kind in c.execute("SELECT name,type FROM sqlite_master")

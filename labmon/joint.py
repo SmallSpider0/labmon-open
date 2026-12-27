@@ -370,6 +370,35 @@ def _valid(disk: dict) -> bool:
     return not disk.get("pending") and disk.get("holder") == LS.ident() and disk.get("until", 0) > util.now()
 
 
+def _grant_state(reg: dict, pools: set[str]) -> str:
+    return "blocked" if not pools else "reduced" if len(pools) < len(reg["joint"]["pools"]) else "active"
+
+
+def maintenance_grant(row: dict, snap: dict, owner_uid: str) -> dict:
+    """只核已提交的授权。按原主人重算剩余池及其全部围栏，不补写身份或续租。"""
+    from . import queuectl as QC
+    fences = read_fences(row)
+    home = row["home"].rstrip("/")
+    disk = _index()[home]
+    rid = row["joint"]["id"]
+    item = disk["lists"][rid]
+    reg = item["reg"]
+    entry = disk.get("grants", {}).get(rid)
+    if (not _valid(disk) or not entry or not entry.get("hosts") or "next_owner" in item
+            or item["owner"][1] != owner_uid or not item.get("state") or not fences or not all(fences)
+            or not disk.get("revision") or type(disk.get("generation")) is not int or disk["generation"] < 1):
+        raise QC.QueueError(409, "联合授权失效或正在变更")
+    elig = PO.joint_eligibility(reg["project"], reg["joint"]["pools"], home=home, retired=item["retired"],
+                                caps=worker_caps(snap))
+    elig["fences"] = QC.joint_fences(elig, row["root"], row["jobs"], require_all=True)
+    if (not elig["pools"] or entry != dict(reg=reg, hosts=elig["hosts"], fences=elig["fences"]) or fences != elig["fences"]
+            or any(pc.get("owner") for pc in elig["configs"])):
+        raise QC.QueueError(403, "联合清单的公共池资格或目录已变化")
+    active = set(elig["pools"])
+    return dict(entry=entry, revision=disk["revision"], generation=disk["generation"], state=item["state"],
+                joint_state=_grant_state(reg, active), active_pools=sorted(active))
+
+
 def cache_sig() -> tuple:
     """授权到期不一定伴随文件改写，过期时也要使旧响应失效。"""
     path = index_file()
@@ -392,7 +421,7 @@ def views(visible: set[str] | None = None, *, lang: str = "zh-CN") -> dict:
             pools = set(grant["hosts"].values()) if grant else set()
             if visible is not None:
                 pools.intersection_update(visible)
-            state = "blocked" if not pools else "reduced" if len(pools) < len(reg["joint"]["pools"]) else "active"
+            state = _grant_state(reg, pools)
             result[rid] = dict(joint=rid, pools=sorted(pools), joint_state=state,
                                joint_hint=i18n.t("cli.joint_" + state, lang) if state != "active" else "")
     return result

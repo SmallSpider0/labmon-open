@@ -37,6 +37,8 @@ labmon escalate resolve --project demo --key eval:scope
 
 ## Changes made on the dashboard
 
+收到 `maintenance` 唤醒，先重新挂起 `labmon wait`，再核对操作者、时间、原因、任务与输出。已经重新排队的任务继续跟踪。结果不明时核对清单、日志和产物，请管理员按原操作编号查单，不要再发一次重跑。
+
 - `page:…`: a maintainer updated project state on the dashboard.
   - `deploy` without `skills/` changes and `report` receipts print as non-blocking notes without exiting `wait`; `deploy` with `skills/` changes still exits 1 so you re-read the updated skill files;
   - `compute`: rerun `labmon host list --project <id>` to re-check allowed compute;

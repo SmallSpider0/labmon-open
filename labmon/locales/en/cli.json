@@ -1,4 +1,11 @@
 {
+  "maintenance_reduced": "Only the remaining authorized pools can run this job.",
+  "maintenance_effect": "Requeue without changing the command. The original owner and experiment session will be notified.",
+  "maintenance_lan": "No primary board is available on the LAN.",
+  "maintenance_args": "Provide a project, root, one job, --as-maintainer and --admin-reason. Batch and forced retries are unavailable.",
+  "maintenance_confirm": "Have you checked the job and outputs and want to retry? [y/N] ",
+  "maintenance_noninteractive": "Non-interactive maintenance requires --confirm-maintenance.",
+  "maintenance_status": "Operation {operation}, result {result}, notification {notification}",
   "joint_label": "joint",
   "joint_pending_start": "Unconfirmed start. Use retry --force only after verifying exit",
   "joint_counts": "{total} total, {pending} pending / {running} running / {done} done / {failed} failed / {verify} to verify",

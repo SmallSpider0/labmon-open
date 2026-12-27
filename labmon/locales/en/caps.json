@@ -1,4 +1,5 @@
 {
+  "unsup_maintenance_retry": "Maintenance retries require a managed public lab host.",
   "tag_sys_rocm": "AMD ROCm",
   "tag_sys_rocm_tip": "HIP devices are bound by physical index",
   "unsup_ka_rocm": "Keepalive is unavailable on AMD GPUs",

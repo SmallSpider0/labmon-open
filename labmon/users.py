@@ -340,6 +340,11 @@ def notify_langs(names: Iterable[str]) -> dict[str, str]:
     return result
 
 
+def current_uid(name: str | None) -> str | None:
+    """只认已有的账号代次，不触发旧账号补写。"""
+    return (_read()["users"].get(name) or {}).get("uid") if name else None
+
+
 def account_uid(name: str) -> str:
     """确认成员目录或联合登记身份时为旧账号补代次。调用方持有 HOSTS_LOCK，直到绑定写回。"""
     users = _read()["users"]
@@ -1073,6 +1078,7 @@ def me(who: Ident, entry: str, accept_language: str = "") -> dict:
     ssh_setup = u.get("ssh_setup") is True
     out = {"name": who.name, "role": who.role, "role_name": ROLES[who.role], "scopes": sorted(who.scopes - {ACCOUNT}), "via": who.via,
            "entry": entry, "entry_name": ENTRIES.get(entry, entry), "admin": who.role == "admin",
+           "maintenance_retry": entry == "lan" and can_ops(who, entry),
            "ops": can_ops(who, entry), "write": "project" in who.scopes, "account": ACCOUNT in who.scopes,
            "avatar_v": u.get("avatar_v"), "ssh_setup": ssh_setup,
            "drive_auth_at": get_drive_auth_at(who.name),
@@ -2225,8 +2231,13 @@ def observation(value: _T) -> _T:
 
 def event_view(who: Ident):
     """先用 visible 筛选，再对普通用户隐藏原始详情、推送审计内容和跨项目等待文案。"""
+    def public_event(e):
+        if e.get("kind") == "project_maintenance":
+            e = {k: v for k, v in e.items() if k != "owner_uid"}
+        return observation(e)
+
     if who is None or who.role == "admin":
-        return observation
+        return public_event
 
     def project(e):
         if e.get("kind") in ("notify", "session_notify"):
@@ -2240,7 +2251,7 @@ def event_view(who: Ident):
             if why:
                 return {**{k: v for k, v in e.items() if k != "detail"}, "msg": why, "why": why}
         return {k: v for k, v in e.items() if k != "detail"} if e.get("kind") in RAW_DETAIL_KINDS else e
-    return lambda e: observation(project(e))
+    return lambda e: public_event(project(e))
 
 
 # visible 给出的筛选只读记录的这几个字段（records 的分类计数按它们的投影分组、每个投影只筛一次，#639）；筛选要读新字段时一并加进来
@@ -2309,8 +2320,12 @@ def visible(who: Ident, acc: Access | None = None, *, project_id: str | None = N
     me_low = who.name.lower()
     pools = _visible_pools(who)
 
+    uid = current_uid(who.name)
+
     def _see(e: dict) -> bool:
         k = e.get("kind")
+        if k == "project_maintenance":
+            return bool(uid and e.get("owner_uid") == uid and e.get("owner") == who.name and e.get("project") in acc.projects)
         if any(h in acc.hidden or not _target_visible(h, pools, mcp) for h in _event_hosts(e)):
             return False
         if not _event_pool_allowed(e, mcp, pools):
@@ -4411,7 +4426,7 @@ def _clean_admin_wake(wake: list | None, adm_projs: set[str], hidden: set[str], 
     """管理员快照 wake 裁剪：仅保留系统级及命中 admin_projects 且不在隐藏主机或未授权 Colab 池上的唤醒消息。"""
     out: list = []
     for w in wake or []:
-        if not isinstance(w, dict):
+        if not isinstance(w, dict) or w.get("what") == "maintenance":
             continue
         if w.get("host"):
             from . import colabpool as CLP
