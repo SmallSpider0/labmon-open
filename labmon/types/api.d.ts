@@ -1264,6 +1264,7 @@ export interface MeResp extends MeLangResp {
   entry_name: string;
   scopes: readonly TokenScope[];
   admin: boolean;
+  maintenance_retry?: boolean;
   ops: boolean;
   write: boolean;
   account: boolean;

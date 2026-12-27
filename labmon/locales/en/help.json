@@ -91,7 +91,7 @@
   "sec_people_b1_2": "For members without server SSH, enable “Server SSH” under Account & access and share the fixed private key privately. Setup guides never include keys or setup codes.",
   "sec_people_b1_3": "30-day usage excludes personal computers and Colab. Fair share only compares contested usage.",
   "sec_people_b2_h": "Public ops & site notices",
-  "sec_people_b2_1": "Use the LAN URL in the lab; the public URL is for mobile progress checks outside the lab (add to Home Screen as a web app). Public platform actions require LAN approval; pools, notices, deploys, and accounts stay LAN-only.",
+  "sec_people_b2_1": "Use the LAN URL in the lab; the public URL is for mobile progress checks outside the lab (add to Home Screen as a web app). Public platform actions require LAN approval; pools, notices, deploys, and accounts stay LAN-only. On LAN, admins can open Admin retry from More ▾ on another active project to requeue one failed job on shared resources while keeping the project view read-only.",
   "sec_people_b2_2": "Open Notices on LAN and post text to notify everyone (active for 24h by default). Expand Advanced options for templates, pool/host scope, timing, and push.",
   "link_overview": "Overview",
   "link_me": "My account",

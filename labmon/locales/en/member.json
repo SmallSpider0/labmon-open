@@ -1799,6 +1799,7 @@
   "page_tl_leg_nospan_tip": "labmon was not polling",
   "page_tl_leg_restart": "Restart/requeue",
   "page_tl_leg_restart_tip": "Container restart, renew, or requeue",
+  "page_tl_leg_maint_tip": "Audit mark for an admin retry of one failed job",
   "page_tl_hid_done": "{n} finished",
   "page_tl_hid_idle": "{n} idle in window",
   "page_tl_hf_empty": "No hosts match filter; {link}",

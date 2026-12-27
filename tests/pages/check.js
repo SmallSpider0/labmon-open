@@ -34,6 +34,7 @@ const MODULES = [
   "./checks/storage.js",
   "./checks/auth_scope.js",
   "./checks/joint.js",
+  "./checks/maintenance.js",
 ];
 
 for (const mod of MODULES) {

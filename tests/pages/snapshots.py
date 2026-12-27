@@ -4787,6 +4787,44 @@ def project_auth_scope_ro() -> dict:
     return p
 
 
+def project_maintenance_ro() -> dict:
+    """运维代操作合成快照（#1843 PR-2）：含他人活跃项目与单条可代重跑失败任务（含联合缩减清单）。"""
+    p = project_auth_scope_ro()
+    la = p["lanes"][0]
+    la.update(host="srv-a", root="/data/amy/proj-amy", queue="jobs/q1.txt", label="车道 1 · q1.txt",
+              joint="jreg-amy", pools=["pool-east"], joint_state="reduced",
+              joint_hint="当前仅在剩余有效池运行")
+    p["jobs"].insert(0, {
+        "id": "amy_failed_s1", "lane": la["id"], "host": "srv-a", "group": p["groups"][0]["id"] if p.get("groups") else None,
+        "hold": False, "status": "failed", "rc": 1, "start_ts": NOW - 2 * H, "end_ts": NOW - 1.5 * H,
+        "fail_reason": "合成训练退出码 1", "last_line": "synthetic error line",
+    })
+    return p
+
+
+def events_maintenance() -> dict:
+    """运维代操作项目时间线合成事件：含 2 条不同操作的 global_events project_maintenance。"""
+    ev = project_events()
+    ev["global_events"] = [
+        {"t": NOW - 3 * H, "kind": "project_maintenance",
+         "msg": "管理员 boss 已代为重跑 proj-amy 的 amy_failed_s1。原因为节点重启后已复核输出。任务已重新排队，请核对状态，勿重复提交。",
+         "actor": "boss", "owner": "amy", "project": "proj-amy", "operation_id": "op-maint-demo-0001",
+         "action": "retry", "queue": "jobs/q1.txt", "job": "amy_failed_s1",
+         "reason": "节点重启后已复核输出", "result": "succeeded", "before": "failed", "after": "queued"},
+        {"t": NOW - 1 * H, "kind": "project_maintenance",
+         "msg": "管理员 boss 尝试重跑 proj-amy 的 alpha_probe_s9。原因为核对显存异常。结果不明，请先核对任务和输出，勿重复提交。",
+         "actor": "boss", "owner": "amy", "project": "proj-amy", "operation_id": "op-maint-demo-0002",
+         "action": "retry", "queue": "jobs/q1.txt", "job": "alpha_probe_s9",
+         "reason": "核对显存异常", "result": "unknown", "before": "failed", "after": "unknown"},
+    ]
+    return ev
+
+
+def records_maintenance() -> list[dict]:
+    """运维代操作记录页合成数据：两条不同 operation_id 不应合并。"""
+    return list(events_maintenance()["global_events"]) + list(records())
+
+
 def overview_joint() -> dict:
     """同共享盘多算力池联合认领合成快照（#1819 PR-4 离线预览与回归测试）。"""
     d = overview()
@@ -4966,5 +5004,7 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "timeline_history_occ": timeline_history_occ,
          "overview_merge": overview_merge,
          "overview_auth_scope": overview_auth_scope, "project_auth_scope_ro": project_auth_scope_ro,
+         "project_maintenance_ro": project_maintenance_ro, "events_maintenance": events_maintenance,
+         "records_maintenance": records_maintenance,
          "overview_joint": overview_joint, "project_joint": project_joint,
          "overview_vram_unacct": overview_vram_unacct, "project_vram_unacct": project_vram_unacct}

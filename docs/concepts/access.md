@@ -121,5 +121,5 @@
 <a id="c251"></a>
 ### 251. 运维代操作授权、确认与结果追踪
 
-- **唯一实现（全量）**：`maintenance.MaintenanceContext` / `preview` / `execute` / `status` / `recover`、`joint.maintenance_grant`、`queuectl.retry_registered`、`store.save_maintenance` / `maintenance_rows`、`records.maintenance_event`
+- **唯一实现（全量）**：`maintenance.MaintenanceContext` / `preview` / `execute` / `status` / `recover`、`joint.maintenance_grant`、`queuectl.retry_registered`、`store.save_maintenance` / `maintenance_rows`、`records.maintenance_event`；前端 `canMaintenanceRetry` / `maintenanceResultMeta` / `maintenanceStateLabel` / `maintenanceDeliveryLabel` / `maintenanceEventText` / `maintenanceEventDetail`（common.js）、`isOtherActiveProject` / `canOpenMaintenance`（overview_js/core.js）、`maintDrawer`（overview_js/project.js）、`projectMaintenanceMarks`（page_js/timeline_model.js）
 - **口径**：内网管理员只可经[独立接口](../api.md#运维代操作)重跑他人项目的一条失败任务。`actor` 负责鉴权和审计，`owner` 与 `owner_uid` 确定项目身份，目录按 `directory_account` 展开。复用算力范围、认领来源和代办机筛选。联合登记仅复核已提交授权与全部有效围栏。沿用 `worker.ops.op_queue_retry` 的锁内重跑。SQLite 先落意图再发一次请求，终态与项目事件同写。恢复只补回执、唤醒和个人推送。

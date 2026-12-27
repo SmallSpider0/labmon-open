@@ -38,6 +38,20 @@ function setViewScope(next) {
   if (typeof poll === "function") void poll();
 }
 const ownProjects = () => (D.projects || []).filter(p => !isReadonlyProject(p));
+function isOtherActiveProject(id) {
+  if (!id || typeof D !== "object" || !D) return false;
+  if ((D.archived || []).some(e => e?.id === id)) return false;
+  const p = (D.projects || []).find(x => x?.id === id);
+  const meta = !p ? D.proj_meta?.[id] : null;
+  const op = typeof otherProjOf === "function" ? otherProjOf(id) : null;
+  if (p?.archived || op?.archived) return false;
+  const isOther = (!p && !!(meta || op)) || isReadonlyProject(p);
+  if (!isOther) return false;
+  const ownerLbl = String(p?.owner || op?.owner || meta?.person || "").trim();
+  if (!ownerLbl || (ME?.name && _sameUser(ownerLbl, ME.name))) return false;
+  return true;
+}
+const canOpenMaintenance = id => canMaintenanceRetry() && isOtherActiveProject(id);
 const OTHER_PROJS = {items: [], loaded: false, busy: false, err: null, at: 0, gen: null, reqId: 0};
 const otherProjOf = id => id ? OTHER_PROJS.items.find(x => x?.id === id) || null : null;
 function otherProjsNeed(force = false) {
@@ -125,6 +139,7 @@ function parseDrw(h) {
   const dec = safeDec;
   let d = h.match(/^#\/p\/([^/]+)\/manage$/);
   if (d) return {drw: {k: "proj", id: dec(d[1])}, fallback: {kind: "p", id: dec(d[1])}, pin: true};
+  if ((d = h.match(/^#\/p\/([^/]+)\/maintenance$/))) return {drw: {k: "maint", id: dec(d[1])}, fallback: {kind: "p", id: dec(d[1])}, pin: true};
   if (h === "#/archived") return {drw: {k: "arch", id: ""}, fallback: {kind: "home"}};
   if (h === "#/other-projects") return {drw: {k: "otherproj", id: ""}, fallback: {kind: "home"}};
   if (h === "#/announcements") return {drw: {k: "announce", id: ""}, fallback: {kind: "home"}};
@@ -1464,10 +1479,18 @@ function topbar(r, colab = null) {
     const otherBadge = isOtherProjRo
       ? `<span class="badge b-mute proj-other-tag" ${tip(t("common.core_other_proj_tip"))}>${esc(ownerLbl ? t("common.core_other_proj_ro_banner", {name: ownerLbl}) : t("common.core_other_proj_ro_unnamed"))}</span>`
       : "";
+    const manageAct = LIVE && (!isOtherProj || !!ME?.admin)
+      ? (canOpenMaintenance(r.id)
+        ? popMenu("proj-more", r.id, {label: t("common.nav_more"), cls: "btn", ariaLabel: t("common.nav_more")}, [
+            {label: t("common.evk_project_maintenance"), ico: "renew", drw: DH.maint(r.id), attrs: 'data-maint-entry="1"'},
+            {label: t("common.core_manage"), ico: "gear", drw: DH.proj(r.id)},
+          ])
+        : `<button class="btn" data-drw="${esc(DH.proj(r.id))}" aria-label="${esc(t("common.core_manage"))}" ${tip(t("common.core_manage_tip"))}>${icon("gear")}<span class="dsk">${esc(t("common.core_manage"))}</span></button>`)
+      : "";
     return annHtml + `<div class="project-title">${crumbHtml(pCrumbs)}${projectColorDot(D.colors?.[r.id] || color(r.id))}<h1 ${tip(title)}>${esc(title)}</h1>${otherBadge}</div>
       ${upd}
       <div class="project-actions">${writable ? `<button class="btn" data-now ${busy ? "disabled" : ""} ${tip(t("common.core_collect_tip"))} aria-label="${esc(t("common.core_collect_now"))}">${icon("renew")}<span class="dsk">${esc(t("common.core_collect_now"))}</span></button>` : ""}
-        ${LIVE && (!isOtherProj || !!ME?.admin) ? `<button class="btn" data-drw="${esc(DH.proj(r.id))}" aria-label="${esc(t("common.core_manage"))}" ${tip(t("common.core_manage_tip"))}>${icon("gear")}<span class="dsk">${esc(t("common.core_manage"))}</span></button>` : ""}</div>
+        ${manageAct}</div>
       <div class="project-feedback" role="status">${offBadge(off) || (busy ? `<span class="sm mut">${esc(t("common.core_collect_ing"))}</span>` : "")}</div>`;
   }
   return annHtml + `${crumbHtml(crumbs)}<h1>${esc(title)}</h1>${extra}<span class="sp"></span>
@@ -1561,7 +1584,7 @@ function overviewModulesForDrawer(drw) {
   if (!k || k === "homecust" || k === "kpi") return [];
   if (k === "help") return ["ov-help"];
   if (k === "announce") return ["ov-announce"];
-  if (k === "proj" || k === "arch" || k === "otherproj") return ["ov-project", "ov-fleet", "ov-sched", "ov-storage", "ov-account"];
+  if (k === "proj" || k === "maint" || k === "arch" || k === "otherproj") return ["ov-project", "ov-fleet", "ov-sched", "ov-storage", "ov-account"];
   if (k === "newproj" || k === "ext" || k === "shared") return ["ov-account", "ov-fleet", "ov-fleetops", "ov-sched"];
   if (k === "srv" || k === "new" || k === "renew" || k === "merge" || k === "auto" || k === "recover" || k === "grab") {
     return ["ov-fleet", "ov-fleetops", "ov-fleetgrab", "ov-sched", "ov-storage", "ov-account"];
@@ -2489,7 +2512,7 @@ const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n =>
   grab: (sub = "") => "#/hosts/scm/grab" + (sub ? "/" + encodeURIComponent(sub) : ""),
   renew: (id = "") => "#/hosts/scm/renew" + (id ? "/" + encodeURIComponent(id) : ""),
   merge: (sub = "") => "#/hosts/scm/merge" + (sub ? "/" + encodeURIComponent(sub) : ""),
-            proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", otherProjs: () => "#/other-projects", newproj: () => "#/project/new", homeCustom: () => "#/home/custom",
+            proj: id => `#/p/${encodeURIComponent(id)}/manage`, maint: id => `#/p/${encodeURIComponent(id)}/maintenance`, arch: () => "#/archived", otherProjs: () => "#/other-projects", newproj: () => "#/project/new", homeCustom: () => "#/home/custom",
             kpi: id => "#/kpi/" + encodeURIComponent(id),
             colabEdit: (id, section = "") => "#/colab/edit/" + encodeURIComponent(id) + (section ? "/" + encodeURIComponent(section) : ""),
             colaboauth: () => "#/colab/drive-oauth",
@@ -2520,6 +2543,7 @@ function dBackLabel(hash) {
   if (d.k === "ext") return !d.id ? t("member.sh_db_ext_new") : d.mode === "share" ? t("member.sh_db_ext_share") : d.id;
   if (d.k === "newproj") return t("common.nav_new_project");
   if (d.k === "proj") return D.projects.find(x => x.id === d.id)?.title || D.proj_meta?.[d.id]?.title || t("member.sh_db_proj");
+  if (d.k === "maint") return t("common.evk_project_maintenance");
   if (d.k === "pool") return d.id ? t("member.sh_db_pool_edit", {id: d.id}) : t("member.sh_db_pool_new");
   if (d.k === "host") return D.hosts.find(x => x.id === d.id)?.label || d.id;
   if (d.k === "srv") return srvById(d.id)?.holder || d.id;
