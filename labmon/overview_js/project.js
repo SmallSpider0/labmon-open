@@ -1622,3 +1622,392 @@ bindAxisSlider("proj-markers", {
     render(false);
   },
 });
+
+/* ---------- 独立单一职责抽屉：「运维代操作」（#/p/<id>/maintenance，#1843 PR-2） ----------
+   仅内网主看板管理员在他人活跃项目上可打开；预检→确认→回执三步走，不确定态严禁一键重试，原因与确认不落本地存储或 URL。 */
+let MAINT = null;
+function maintLeave() { MAINT = null; }
+function maintNewOpId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  const buf = typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function" ? crypto.getRandomValues(new Uint8Array(24)) : null;
+  let out = "op_";
+  for (let i = 0; i < 24; i++) out += chars[(buf ? buf[i] : Math.floor(Math.random() * 256)) % chars.length];
+  return out;
+}
+function maintFresh(pid) {
+  return {
+    project: pid, seq: 1, opSeq: 0,
+    meChecked: false, meOk: false, meErr: "",
+    loading: false, loadErr: "", queues: [], queueKey: "", jobId: "",
+    previewBusy: false, preview: null, previewAt: 0, previewErr: "",
+    reason: "", confirmed: false,
+    submitBusy: false, submitErr: "", submitUncertain: false, operationId: "", receipt: null,
+    statusBusy: false, statusErr: "",
+  };
+}
+function maintResetForm(st) {
+  st.opSeq += 1;
+  st.previewBusy = false; st.preview = null; st.previewAt = 0; st.previewErr = "";
+  st.reason = ""; st.confirmed = false;
+  st.submitBusy = false; st.submitErr = ""; st.submitUncertain = false; st.operationId = ""; st.receipt = null;
+  st.statusBusy = false; st.statusErr = "";
+}
+function maintExtractQueues(snap) {
+  const lanes = Array.isArray(snap?.lanes) ? snap.lanes : [];
+  const jobs = Array.isArray(snap?.jobs) ? snap.jobs : [];
+  const laneById = new Map();
+  for (const l of lanes) if (l && l.id) laneById.set(l.id, l);
+  const byKey = new Map();
+  for (const j of jobs) {
+    if (!j || j.status !== "failed" || !j.id || !j.lane) continue;
+    const l = laneById.get(j.lane);
+    const host = String(l?.host || "").trim(), root = nrm(l?.root || "").trim(), queue = String(l?.queue || "").trim();
+    if (!host || !root || !queue) continue;
+    const key = `${host}\n${root}\n${queue}`;
+    let grp = byKey.get(key);
+    if (!grp) {
+      grp = {key, host, root, queue, label: String(l?.label || `${host} · ${queue}`), joint: !!l?.joint, pools: Array.isArray(l?.pools) ? [...l.pools] : [], failed: [], seen: new Set()};
+      byKey.set(key, grp);
+    }
+    const jid = String(j.id);
+    if (!grp.seen.has(jid)) {
+      grp.seen.add(jid);
+      grp.failed.push({id: jid, fail_reason: String(j.fail_reason || ""), last_line: String(j.last_line || "")});
+    }
+  }
+  return [...byKey.values()].map(({seen: _s, ...rest}) => rest);
+}
+const maintReasonValid = s => {
+  const raw = String(s ?? ""), trimmed = raw.trim();
+  return trimmed.length >= 4 && trimmed.length <= 200 && !/[\u0000-\u001f\u007f\u2028\u2029]/.test(raw);
+};
+const maintPreviewExpired = st => !!st?.preview && Date.now() >= st.previewAt + (Number(st.preview.expires_in) || 120) * 1000;
+const maintIsCompleteReceipt = (body, oid) => !!(body && typeof body === "object" && body.operation_id === oid && ["succeeded", "rejected", "in_progress", "unknown"].includes(body.result));
+const maintCurQueue = st => st?.queues.find(q => q.key === st.queueKey) || null;
+const maintHintText = (raw, fallbackKey) => {
+  const s = String(raw || "").trim();
+  if (!s) return t(fallbackKey);
+  return langResolved() === "en" && /[\u4e00-\u9fff]/.test(s) ? t(fallbackKey) : s;
+};
+async function maintLoad(st) {
+  const seq = st.seq;
+  st.loading = true; st.loadErr = ""; st.meErr = "";
+  const alive = () => MAINT === st && st.seq === seq;
+  try {
+    const r = await api("api/me?primary=1", {cache: "no-store"}, {retry: false, timeoutMs: 10000});
+    const j = await r.json().catch(() => null);
+    if (!alive()) return;
+    st.meChecked = true;
+    if (r.ok && j?.entry === "lan" && j?.maintenance_retry === true) {
+      st.meOk = true;
+    } else {
+      st.meOk = false;
+      st.meErr = r.status === 409 ? t("admin.maint_drw_standby") : (j?.error || t("admin.maint_drw_denied"));
+      st.loading = false;
+      return render(false);
+    }
+  } catch (e) {
+    if (!alive()) return;
+    st.meChecked = true; st.meOk = false; st.loading = false;
+    st.meErr = e?.message || t("admin.maint_drw_denied");
+    return render(false);
+  }
+  try {
+    const r = await api(`p/${encodeURIComponent(st.project)}/snapshot.json`, {cache: "no-store"}, {retry: false, timeoutMs: 15000});
+    const j = await r.json().catch(() => null);
+    if (!alive()) return;
+    if (!r.ok || !j) throw new Error(j?.error || t("admin.maint_drw_err_http", {status: r.status}));
+    st.queues = maintExtractQueues(j);
+    const keepQ = st.queues.find(q => q.key === st.queueKey) || st.queues[0] || null;
+    st.queueKey = keepQ ? keepQ.key : "";
+    const keepJ = keepQ?.failed.find(x => x.id === st.jobId) || keepQ?.failed[0] || null;
+    st.jobId = keepJ ? keepJ.id : "";
+  } catch (e) {
+    if (!alive()) return;
+    st.loadErr = t("admin.maint_drw_load_err", {err: e?.message || String(e)});
+  } finally {
+    if (alive()) { st.loading = false; render(false); }
+  }
+}
+function maintSelectQueue(key) {
+  const st = MAINT;
+  if (!st || st.previewBusy || st.submitBusy || st.submitUncertain) return;
+  const q = st.queues.find(x => x.key === key);
+  if (!q || q.key === st.queueKey) return render("keep");
+  st.queueKey = q.key;
+  st.jobId = q.failed[0]?.id || "";
+  maintResetForm(st);
+  render("keep");
+}
+function maintSelectJob(jobId) {
+  const st = MAINT;
+  if (!st || st.previewBusy || st.submitBusy || st.submitUncertain) return;
+  const q = maintCurQueue(st);
+  if (!q || !q.failed.some(x => x.id === jobId) || jobId === st.jobId) return render("keep");
+  st.jobId = jobId;
+  maintResetForm(st);
+  render("keep");
+}
+function maintInput(el) {
+  const st = MAINT;
+  if (!st || st.submitBusy || st.submitUncertain) return;
+  if (el?.dataset?.maintf === "reason") {
+    st.reason = String(el.value ?? "");
+    const btn = /** @type {HTMLButtonElement | null} */ (document.querySelector?.('#drwp [data-maint="submit"]') || null);
+    const hint = document.querySelector?.("#drwp #maint-submit-why");
+    const ready = !!st.preview && !maintPreviewExpired(st) && maintReasonValid(st.reason) && st.confirmed === true;
+    if (btn) btn.disabled = !ready;
+    if (hint) hint.textContent = ready ? "" : maintDisabledWhy(st);
+  } else if (el?.dataset?.maintf === "confirmed") {
+    st.confirmed = !!el.checked;
+    render("keep");
+  }
+}
+async function maintPreview() {
+  const st = MAINT, q = maintCurQueue(st);
+  if (!st || !st.meOk || !q || !st.jobId || st.previewBusy || st.submitBusy || st.submitUncertain) return;
+  const opSeq = ++st.opSeq;
+  const alive = () => MAINT === st && st.opSeq === opSeq;
+  st.previewBusy = true; st.previewErr = ""; st.preview = null; st.receipt = null; st.submitErr = ""; st.operationId = "";
+  st.reason = ""; st.confirmed = false;
+  render("keep");
+  const payload = {action: "retry", project: st.project, host: q.host, root: q.root, jobs: q.queue, job: st.jobId};
+  try {
+    const r = await postJSON("api/maintenance/preview", payload, {retry: false, timeoutMs: 20000});
+    const body = await r.json().catch(() => null);
+    if (!alive()) return;
+    if (!r.ok || !body?.ok || !body?.eligible || typeof body?.preview_id !== "string" || !body.preview_id) {
+      st.previewErr = body?.error || t("admin.maint_drw_err_http", {status: r.status});
+    } else {
+      st.preview = body;
+      st.previewAt = Date.now();
+    }
+  } catch (e) {
+    if (!alive()) return;
+    st.previewErr = e?.message || t("admin.maint_drw_err_network");
+  } finally {
+    if (alive()) { st.previewBusy = false; render("keep"); }
+  }
+}
+async function maintSubmit() {
+  const st = MAINT;
+  if (!st || !st.meOk || !st.preview || maintPreviewExpired(st) || st.confirmed !== true || !maintReasonValid(st.reason) || st.previewBusy || st.submitBusy || st.submitUncertain) return;
+  const oid = maintNewOpId();
+  const opSeq = ++st.opSeq;
+  const alive = () => MAINT === st && st.opSeq === opSeq;
+  const payload = {preview_id: st.preview.preview_id, operation_id: oid, confirmed: true, reason: st.reason.trim()};
+  st.operationId = oid; st.submitBusy = true; st.submitErr = ""; st.receipt = null; st.statusErr = "";
+  render("keep");
+  try {
+    const r = await postJSON("api/maintenance/retry", payload, {retry: false, timeoutMs: 25000});
+    const body = await r.json().catch(() => null);
+    if (!alive()) return;
+    const complete = maintIsCompleteReceipt(body, oid);
+    const hasOpMeta = !!(body && typeof body === "object" && (
+      "operation_id" in body || "result" in body || body.maybe === true || body.error_code === "in_progress"
+    ));
+    // 执行前就被服务端拒绝且未登记操作：不锁不确定态，保留表单与预览以便直接修正重提
+    const preExecReject = !!(body && typeof body === "object" && !hasOpMeta && (
+      r.status === 400 || r.status === 403 || r.status === 404 || r.status === 413
+      || (r.status === 409 && body.standby === true)
+    ));
+    if (preExecReject) {
+      st.submitUncertain = false; st.receipt = null; st.operationId = "";
+      st.submitErr = (typeof body.error === "string" && body.error)
+        || (body.standby === true ? t("admin.maint_drw_standby") : t("admin.maint_drw_err_http", {status: r.status}));
+    } else if (!complete || r.status === 502 || body.result === "unknown" || body.maybe === true || body.result === "in_progress" || body.error_code === "in_progress") {
+      st.submitUncertain = true; st.preview = null; st.confirmed = false;
+      st.receipt = complete ? body : null;
+      st.submitErr = (body && typeof body.error === "string" && body.error) || t("admin.maint_drw_err_network");
+    } else if (r.ok && body.result === "succeeded") {
+      st.submitUncertain = false; st.receipt = body; st.preview = null; st.reason = ""; st.confirmed = false;
+    } else {
+      st.submitUncertain = false; st.receipt = body;
+      st.submitErr = body.error || t("admin.maint_drw_err_http", {status: r.status});
+      if (body.error_code === "stale_preview") { st.preview = null; st.confirmed = false; }
+    }
+  } catch (e) {
+    if (!alive()) return;
+    st.submitUncertain = true; st.preview = null; st.confirmed = false; st.receipt = null;
+    st.submitErr = e?.message || t("admin.maint_drw_err_network");
+  } finally {
+    if (alive()) { st.submitBusy = false; render("keep"); }
+  }
+}
+async function maintQueryStatus() {
+  const st = MAINT;
+  if (!st || !st.operationId || st.statusBusy) return;
+  const opSeq = st.opSeq, oid = st.operationId;
+  const alive = () => MAINT === st && st.opSeq === opSeq && st.operationId === oid;
+  st.statusBusy = true; st.statusErr = "";
+  render("keep");
+  try {
+    const r = await api(`api/maintenance/operations/${encodeURIComponent(oid)}`, {cache: "no-store"}, {retry: false, timeoutMs: 15000});
+    const body = await r.json().catch(() => null);
+    if (!alive()) return;
+    if (r.status === 404) {
+      st.submitUncertain = true; st.statusErr = t("admin.maint_drw_status_missing");
+    } else if (!r.ok || !maintIsCompleteReceipt(body, oid)) {
+      st.submitUncertain = true; st.statusErr = (body && typeof body.error === "string" && body.error) || t("admin.maint_drw_err_network");
+    } else {
+      st.receipt = body;
+      if (body.result === "succeeded" || body.result === "rejected") st.submitUncertain = false;
+      else st.submitUncertain = true;
+    }
+  } catch (e) {
+    if (!alive()) return;
+    st.submitUncertain = true; st.statusErr = e?.message || t("admin.maint_drw_err_network");
+  } finally {
+    if (alive()) { st.statusBusy = false; render("keep"); }
+  }
+}
+function maintAct(act) {
+  const st = MAINT;
+  if (!st) return;
+  if (act === "reload") { st.seq += 1; maintResetForm(st); maintLoad(st); return render("keep"); }
+  if (act === "preview") return maintPreview();
+  if (act === "submit") return maintSubmit();
+  if (act === "status") return maintQueryStatus();
+}
+function maintDisabledWhy(st) {
+  if (!st.preview) return t("admin.maint_drw_submit_need_preview");
+  if (maintPreviewExpired(st)) return t("admin.maint_drw_preview_expired");
+  if (!maintReasonValid(st.reason)) return t("admin.maint_drw_submit_need_reason");
+  if (st.confirmed !== true) return t("admin.maint_drw_submit_need_confirm");
+  return "";
+}
+function maintPreviewCard(st) {
+  const pv = st.preview;
+  if (!pv) return "";
+  const expired = maintPreviewExpired(st);
+  const pools = Array.isArray(pv.active_pools) ? pv.active_pools.filter(Boolean) : [];
+  const reduced = pv.joint_state === "reduced";
+  const reducedHtml = reduced
+    ? `<div class="maint-reduced" role="alert" data-maint-reduced="1"><b>${esc(maintHintText(pv.joint_hint, "admin.maint_drw_reduced_title"))}</b>${pools.length ? `<div>${esc(t("admin.maint_drw_reduced_pools", {pools: pools.join(t("common.joint_pools_sep"))}))}</div>` : ""}</div>`
+    : "";
+  const poolsRow = !reduced && pools.length
+    ? `<dt>${esc(t("admin.maint_drw_k_pools"))}</dt><dd>${esc(pools.join(t("common.joint_pools_sep")))}</dd>`
+    : "";
+  return `${reducedHtml}<dl class="maint-kv" data-maint-preview="1">`
+    + `<dt>${esc(t("admin.maint_drw_k_owner"))}</dt><dd>${esc(pv.owner || "—")}</dd>`
+    + `<dt>${esc(t("admin.maint_drw_k_actor"))}</dt><dd>${esc(pv.actor || "—")}</dd>`
+    + `<dt>${esc(t("admin.maint_drw_target_host"))}</dt><dd><code>${esc(pv.host || "")}</code></dd>`
+    + `<dt>${esc(t("admin.maint_drw_target_root"))}</dt><dd><code>${esc(pv.root || "")}</code></dd>`
+    + `<dt>${esc(t("admin.maint_drw_target_queue"))}</dt><dd><code>${esc(pv.queue || "")}</code></dd>`
+    + `<dt>${esc(t("admin.maint_drw_target_job"))}</dt><dd><code>${esc(pv.job || "")}</code></dd>`
+    + `<dt>${esc(t("admin.maint_drw_k_status"))}</dt><dd><span class="badge b-bad tag-sm">${esc(maintenanceStateLabel(pv.status || "failed"))}</span></dd>`
+    + poolsRow
+    + `<dt>${esc(t("admin.maint_drw_k_effect"))}</dt><dd>${esc(pv.effect || "")}</dd>`
+    + `</dl><div class="sm ${expired ? "rn-err" : "mut"}">${esc(expired ? t("admin.maint_drw_preview_expired") : t("admin.maint_drw_preview_ttl", {s: Number(pv.expires_in) || 120}))}</div>`;
+}
+function maintReceiptCard(st) {
+  if (!st.receipt && !st.submitUncertain) return "";
+  const rc = st.receipt;
+  const oid = rc?.operation_id || st.operationId;
+  const meta = rc ? maintenanceResultMeta(rc.result) : maintenanceResultMeta("unknown");
+  const rows = [];
+  if (oid) rows.push([t("admin.maint_drw_k_opid"), `<code data-maint-opid="1">${esc(oid)}</code>`]);
+  if (rc?.result) rows.push([t("admin.maint_drw_k_result"), `<span class="badge b-${meta.tone} tag-sm">${esc(meta.label)}</span>`]);
+  if (rc?.t) rows.push([t("admin.maint_drw_k_time"), esc(ts(rc.t))]);
+  if (rc?.owner) rows.push([t("admin.maint_drw_k_owner"), esc(rc.owner)]);
+  if (rc?.actor) rows.push([t("admin.maint_drw_k_actor"), esc(rc.actor)]);
+  if (rc?.queue) rows.push([t("admin.maint_drw_target_queue"), `<code>${esc(rc.queue)}</code>`]);
+  if (rc?.job) rows.push([t("admin.maint_drw_target_job"), `<code>${esc(rc.job)}</code>`]);
+  if (rc?.before || rc?.after) rows.push([t("admin.maint_drw_k_state"), esc(`${maintenanceStateLabel(rc.before)} → ${maintenanceStateLabel(rc.after)}`)]);
+  if (rc?.reason) rows.push([t("admin.maint_drw_k_reason"), esc(rc.reason)]);
+  if (rc?.retried != null) rows.push([t("admin.maint_drw_k_retried"), esc(Array.isArray(rc.retried) ? rc.retried.join(", ") : String(rc.retried))]);
+  if (rc?.retry_seq != null) rows.push([t("admin.maint_drw_k_seq"), esc(String(rc.retry_seq))]);
+  if (rc?.state_id != null) rows.push([t("admin.maint_drw_k_stateid"), `<code>${esc(String(rc.state_id))}</code>`]);
+  if (rc?.notification) rows.push([t("admin.maint_drw_k_notify"), esc(maintenanceDeliveryLabel(rc.notification))]);
+  if (rc?.wake) rows.push([t("admin.maint_drw_k_wake"), esc(maintenanceDeliveryLabel(rc.wake))]);
+  const warns = [
+    st.submitErr ? `<div class="rn-err">${esc(st.submitErr)}</div>` : "",
+    rc?.error && rc.error !== st.submitErr ? `<div class="rn-err">${esc(rc.error)}</div>` : "",
+    rc?.audit_warning ? `<div class="maint-warn">${esc(t("admin.maint_drw_warn_audit", {msg: rc.audit_warning}))}</div>` : "",
+    rc?.state_warning ? `<div class="maint-warn">${esc(t("admin.maint_drw_warn_state", {msg: rc.state_warning}))}</div>` : "",
+    st.statusErr ? `<div class="rn-err">${esc(st.statusErr)}</div>` : "",
+  ].filter(Boolean).join("");
+  const uncHtml = st.submitUncertain
+    ? `<div class="maint-uncertain" role="alert" data-maint-uncertain="1">${esc(t("admin.maint_drw_uncertain_warn"))}</div>`
+      + `<div class="maint-acts"><button type="button" class="btn pri" data-maint="status"${st.statusBusy ? " disabled" : ""}>${esc(t(st.statusBusy ? "admin.maint_drw_status_busy" : "admin.maint_drw_status_btn"))}</button></div>`
+    : "";
+  return dSec(esc(t("admin.maint_drw_step3_title")), `${uncHtml}${warns}${rows.length ? `<dl class="maint-kv">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("")}</dl>` : ""}`);
+}
+function maintDrawer(id) {
+  const p = D.projects.find(x => x.id === id), meta = !p ? D.proj_meta?.[id] : null, op = typeof otherProjOf === "function" ? otherProjOf(id) : null;
+  const title = p?.title || meta?.title || op?.title || id;
+  const head = dHead(`<span class="fav">${icon("shield")}</span>`, esc(t("admin.maint_drw_title")), esc(t("admin.maint_drw_sub", {title, id})));
+  if (!canOpenMaintenance(id)) {
+    return `${head}<div class="db"><div class="card empty">${esc(t("admin.maint_drw_denied"))}</div></div>`;
+  }
+  if (!MAINT || MAINT.project !== id) {
+    maintLeave();
+    MAINT = maintFresh(id);
+    maintLoad(MAINT);
+  }
+  const st = MAINT;
+  const scope = `<div class="maint-scope">${esc(t("admin.maint_drw_scope"))}</div>`;
+  if (!st.meChecked) return `${head}<div class="db"><div class="maint-body">${scope}<div class="card empty">${esc(t("admin.maint_drw_checking"))}</div></div></div>`;
+  if (!st.meOk) return `${head}<div class="db"><div class="maint-body">${scope}<div class="card empty"><div class="rn-err">${esc(st.meErr || t("admin.maint_drw_denied"))}</div></div></div></div>`;
+  if (st.loading && !st.queues.length) return `${head}<div class="db"><div class="maint-body">${scope}<div class="card empty">${esc(t("admin.maint_drw_loading"))}</div></div></div>`;
+  if (st.loadErr) {
+    return `${head}<div class="db"><div class="maint-body">${scope}<div class="card empty"><div class="rn-err">${esc(st.loadErr)}</div><button type="button" class="btn mini-btn" data-maint="reload">${esc(t("admin.maint_drw_retry_load"))}</button></div></div></div>`;
+  }
+  if (!st.queues.length) return `${head}<div class="db"><div class="maint-body">${scope}<div class="card empty">${esc(t("admin.maint_drw_empty"))}</div></div></div>`;
+  const q = maintCurQueue(st) || st.queues[0];
+  const lockPick = st.previewBusy || st.submitBusy || st.submitUncertain;
+  const qMenu = filterMenu({
+    key: "maint:queue",
+    cls: "fm-form",
+    prefix: t("admin.maint_drw_queue_pfx"),
+    value: q.key,
+    active: true,
+    disabled: lockPick,
+    open: popIs("menu:fm:maint:queue", ""),
+    ariaLabel: t("admin.maint_drw_queue_lbl"),
+    searchPlaceholder: t("admin.maint_drw_queue_search"),
+    options: st.queues.map(x => ({value: x.key, label: t("admin.maint_drw_queue_opt", {label: `${x.host} · ${x.queue}`, n: x.failed.length}), search: `${x.host} ${x.root} ${x.queue} ${x.label}`})),
+  });
+  const jMenu = filterMenu({
+    key: "maint:job",
+    cls: "fm-form",
+    prefix: t("admin.maint_drw_job_pfx"),
+    value: st.jobId,
+    active: true,
+    disabled: lockPick,
+    open: popIs("menu:fm:maint:job", ""),
+    ariaLabel: t("admin.maint_drw_job_lbl"),
+    searchPlaceholder: t("admin.maint_drw_job_search"),
+    options: q.failed.map(x => ({value: x.id, label: x.id, search: `${x.id} ${x.fail_reason} ${x.last_line}`})),
+  });
+  const pickSec = dSec(esc(t("admin.maint_drw_target_title")),
+    `<div class="maint-pick-row"><div class="maint-pick-item"><span class="maint-pick-k">${esc(t("admin.maint_drw_queue_lbl"))}</span>${qMenu}</div>`
+    + `<div class="maint-pick-item"><span class="maint-pick-k">${esc(t("admin.maint_drw_job_lbl"))}</span>${jMenu}</div></div>`
+    + `<dl class="maint-kv" style="margin-top:8px"><dt>${esc(t("admin.maint_drw_target_host"))}</dt><dd><code>${esc(q.host)}</code></dd>`
+    + `<dt>${esc(t("admin.maint_drw_target_root"))}</dt><dd><code>${esc(q.root)}</code></dd>`
+    + `<dt>${esc(t("admin.maint_drw_target_queue"))}</dt><dd><code>${esc(q.queue)}</code></dd>`
+    + `<dt>${esc(t("admin.maint_drw_target_job"))}</dt><dd><code>${esc(st.jobId)}</code></dd></dl>`);
+  const receiptSec = maintReceiptCard(st);
+  if (st.submitUncertain) {
+    return `${head}<div class="db"><div class="maint-body">${scope}${pickSec}${receiptSec}</div></div>`;
+  }
+  const pvDis = st.previewBusy || st.submitBusy || !st.jobId;
+  const step1 = dSec(esc(t("admin.maint_drw_step1_title")),
+    `<div class="maint-acts"><button type="button" class="btn${st.preview ? "" : " pri"}" data-maint="preview"${pvDis ? " disabled" : ""}>${esc(t(st.previewBusy ? "admin.maint_drw_preview_busy" : st.preview ? "admin.maint_drw_preview_rebtn" : "admin.maint_drw_preview_btn"))}</button></div>`
+    + (st.previewErr ? `<div class="rn-err">${esc(st.previewErr)}</div>` : "")
+    + maintPreviewCard(st));
+  const submitReady = !!st.preview && !maintPreviewExpired(st) && maintReasonValid(st.reason) && st.confirmed === true && !st.submitBusy;
+  const step2 = st.preview
+    ? dSec(esc(t("admin.maint_drw_step2_title")),
+      `<div class="maint-form">`
+      + `<label class="maint-field"><span>${esc(t("admin.maint_drw_reason_lbl"))}</span>`
+      + `<input type="text" class="ain" id="maint-reason" maxlength="200" autocomplete="off" data-maintf="reason" placeholder="${esc(t("admin.maint_drw_reason_ph"))}" value="${esc(st.reason)}"${st.submitBusy ? " disabled" : ""}>`
+      + `<span class="sm mut">${esc(t("admin.maint_drw_reason_hint"))}</span></label>`
+      + `<label class="maint-check${st.confirmed ? " is-on" : ""}"><input type="checkbox" id="maint-confirmed" data-maintf="confirmed"${st.confirmed ? " checked" : ""}${st.submitBusy ? " disabled" : ""}><span>${esc(t("admin.maint_drw_confirm_lbl"))}</span></label>`
+      + (st.submitErr && !st.receipt ? `<div class="rn-err">${esc(st.submitErr)}</div>` : "")
+      + `<div class="maint-acts"><button type="button" class="btn pri" data-maint="submit"${submitReady ? "" : " disabled"}>${esc(t(st.submitBusy ? "admin.maint_drw_submit_busy" : "admin.maint_drw_submit_btn"))}</button>`
+      + `<span id="maint-submit-why" class="sm mut">${submitReady ? "" : esc(maintDisabledWhy(st))}</span></div></div>`)
+    : "";
+  return `${head}<div class="db"><div class="maint-body">${scope}${pickSec}${step1}${step2}${receiptSec}</div></div>`;
+}

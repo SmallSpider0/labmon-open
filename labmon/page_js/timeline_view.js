@@ -32,6 +32,7 @@ function tlItems(c, occCol = "var(--faint)") {
     ["ret", t("member.page_ev_ret_drain"), sw(bandRect("ret", 0, 2, 22, 8)), t("member.page_tl_leg_ret_tip")],
     ["nospan", t("member.page_ev_nospan"), sw(bandRect("nospan", 0, 2, 22, 8)), t("member.page_tl_leg_nospan_tip")],
     ["restart", t("member.page_tl_leg_restart"), sw(tickLine(6, 0, 12), 12), t("member.page_tl_leg_restart_tip")],
+    ["maint", t("common.evk_project_maintenance"), sw(`<polygon points="6,1 11,6 6,11 1,6" fill="var(--warn)" stroke="var(--card)" stroke-width="1.2"/>`, 12), t("member.page_tl_leg_maint_tip")],
     expiryLegend()];
 }
 function timelineCard() {
@@ -226,7 +227,7 @@ function drawTimeline() {
   const firstOccCol = !firstOccKey ? "var(--faint)"
     : firstOccKey.startsWith("__person__:") ? personColor(firstOccKey.slice("__person__:".length))
     : (EV.colors?.[firstOccKey] || "var(--faint)");
-  tlShow(box, rows, {markers: D.markers, more, emptyText, under: (c, band) => depLines(c, band, edges), lw, pre, items: () => tlItems(gcolor([...used][0]), firstOccCol)});
+  tlShow(box, rows, {markers: D.markers, pointMarks: projectMaintenanceMarks(EV), more, emptyText, under: (c, band) => depLines(c, band, edges), lw, pre, items: () => tlItems(gcolor([...used][0]), firstOccCol)});
   if (FMENU === "tlhost") placeOpenFilterMenu();
   const lg = document.getElementById("tllegend");
   if (lg) {

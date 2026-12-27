@@ -694,7 +694,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         cb_dir = out / "api" / "colab"
         cb_dir.mkdir(parents=True, exist_ok=True)
         (cb_dir / "pools_all.json").write_text(json.dumps({"pools": ov_all["colab_pools"], "invitations": []}, ensure_ascii=False), encoding="utf-8")
-        all_recs = list(rec()) + list(ext_all.get("records") or [])
+        all_recs = list(S.events_maintenance()["global_events"]) + list(rec()) + list(ext_all.get("records") or [])
         from labmon.records import cat_of as _cat_of
         rec_cats: dict = {}
         for _r in all_recs:
@@ -702,11 +702,12 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         (out / "records_all.json").write_text(json.dumps({"rows": all_recs, "more": False, "cats": rec_cats}, ensure_ascii=False), encoding="utf-8")
         pdir = out / "p" / "proj-amy"
         pdir.mkdir(parents=True, exist_ok=True)
-        amy_ps = S.project_auth_scope_ro()
+        amy_ps = S.project_maintenance_ro()
         C.write_page("page.html", amy_ps, pdir / "index.html", title=amy_ps["title"])
         fill(pdir / "index.html")
         (pdir / "snapshot.json").write_text(json.dumps(amy_ps, ensure_ascii=False), encoding="utf-8")
-        (pdir / "events.json").write_text(json.dumps({**ev(), "owner": "amy", "can_manage": False, "readonly": True}, ensure_ascii=False), encoding="utf-8")
+        amy_ev = S.events_maintenance()
+        (pdir / "events.json").write_text(json.dumps({**amy_ev, "owner": "amy", "can_manage": False, "readonly": True}, ensure_ascii=False), encoding="utf-8")
     (out / "overview.json").write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
     from labmon.records import cat_of
     rows = rec()                                    # 形状照 serve 的 /records.json：{rows, more, cats}（不按查询串筛，各分类的条数照实给）
@@ -1183,6 +1184,11 @@ class Handler(SimpleHTTPRequestHandler):
             fp_pa = Path(self.translate_path(self.prefix + "/api/projects_all.json"))
             if fp_pa.is_file():
                 return self._send_json(200, json.loads(fp_pa.read_text(encoding="utf-8")))
+        maint_pfx = self.prefix + "/api/maintenance/operations/"
+        if u.path.startswith(maint_pfx):
+            oid = u.path[len(maint_pfx):]
+            if oid and "/" not in oid:
+                return self._get_maint_op(oid)
         if u.path == self.prefix + "/api/hosts" and want_all:
             fp_ha = Path(self.translate_path(self.prefix + "/api/hosts_all.json"))
             if fp_ha.is_file():
@@ -1433,8 +1439,57 @@ class Handler(SimpleHTTPRequestHandler):
         fp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         return self._send_json(200, {"items": results})
 
+    def _maint_preview_store(self) -> Path:
+        return Path(self.translate_path(self.prefix + "/api/maintenance_ops.json"))
+
+    def _get_maint_op(self, oid: str) -> None:
+        fp = self._maint_preview_store()
+        ops = json.loads(fp.read_text(encoding="utf-8")) if fp.is_file() else {}
+        if oid not in ops:
+            return self._send_json(404, {"error": "没有这条操作记录"})
+        return self._send_json(200, ops[oid])
+
+    def _post_maint_preview(self, req: dict) -> None:
+        if req.get("action") != "retry":
+            return self._send_json(400, {"error": "请明确指定一个项目、入口、目录、清单和失败任务"})
+        return self._send_json(200, {
+            "ok": True, "eligible": True, "preview_id": "pv-preview-0001", "expires_in": 120,
+            "actor": "boss", "owner": "amy", "action": "retry",
+            "project": str(req.get("project") or ""), "host": str(req.get("host") or ""),
+            "root": str(req.get("root") or ""), "queue": str(req.get("jobs") or ""),
+            "job": str(req.get("job") or ""), "status": "failed",
+            "effect": "重新排队，不修改实验命令。将通知原主人与实验会话。",
+            "joint_state": "reduced", "active_pools": ["pool-east"],
+            "joint_hint": "当前仅在剩余有效池运行",
+        })
+
+    def _post_maint_retry(self, req: dict) -> None:
+        from pages import snapshots as S
+        oid = str(req.get("operation_id") or "")
+        reason = str(req.get("reason") or "").strip()
+        if not oid or len(reason) < 4 or req.get("confirmed") is not True:
+            return self._send_json(400, {"error": "请提供预览编号、操作编号、原因并明确确认"})
+        receipt = {
+            "operation_id": oid, "t": S.NOW, "actor": "boss", "owner": "amy",
+            "project": "proj-amy", "host": "srv-a", "action": "retry",
+            "queue": "jobs/q1.txt", "job": "amy_failed_s1", "reason": reason,
+            "before": "failed", "after": "queued", "result": "succeeded",
+            "ok": True, "maybe": False, "notification": "sent", "wake": "sent",
+            "retried": ["amy_failed_s1"], "retry_seq": 2, "state_id": "st-preview-2",
+        }
+        fp = self._maint_preview_store()
+        ops = json.loads(fp.read_text(encoding="utf-8")) if fp.is_file() else {}
+        ops[oid] = receipt
+        fp.write_text(json.dumps(ops, ensure_ascii=False), encoding="utf-8")
+        return self._send_json(200, receipt)
+
     def do_POST(self):
         u = urlsplit(self.path)
+        if u.path in (self.prefix + "/api/maintenance/preview", self.prefix + "/api/maintenance/retry"):
+            req = self._read_json_body()
+            if req is None:
+                return self._send_json(400, {"error": "无效 JSON"})
+            return self._post_maint_preview(req) if u.path.endswith("/preview") else self._post_maint_retry(req)
         if u.path in (self.prefix + "/api/pools/expand/apply", self.prefix + "/api/pools/expand/cancel"):
             req = self._read_json_body()
             if req is None:

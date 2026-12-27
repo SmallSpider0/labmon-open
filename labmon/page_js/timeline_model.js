@@ -900,3 +900,27 @@ function laneGaps(l, js, hb, dcArg = null, vp = null) {
   }
   return out;
 }
+// 项目级运维代操作单点标记（直接读 EV.global_events，按操作编号去重，避免按主机重复绘制）
+function projectMaintenanceMarks(ev = EV) {
+  const glob = Array.isArray(ev?.global_events) ? ev.global_events : [];
+  const seen = new Set(), out = [];
+  for (const e of glob) {
+    if (!e || e.kind !== "project_maintenance" || !Number.isFinite(e.t)) continue;
+    const key = e.operation_id ? String(e.operation_id) : `${e.t}|${e.queue || ""}|${e.job || ""}|${e.result || ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const meta = maintenanceResultMeta(e.result);
+    const title = t("common.evk_project_maintenance");
+    const head = `${title} · ${meta.label}${e.job ? ` · ${e.job}` : ""}`;
+    const det = maintenanceEventDetail(e);
+    out.push({
+      ts: e.t,
+      key,
+      tone: meta.tone,
+      label: head,
+      tip: [ts(e.t) + " · " + head, maintenanceEventText(e), det].filter(Boolean).join("\n"),
+    });
+  }
+  out.sort((a, b) => a.ts - b.ts);
+  return out;
+}

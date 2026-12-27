@@ -516,6 +516,7 @@ const personalOwnerTagHtml = h => h?.owner
   ? `<span class="badge b-mute tag-sm" data-personal-owner-tag="1">${esc(t("common.hst_personal_owner_tag", {name: h.owner}))}</span>`
   : "";
 const canOps = () => LIVE && !!ME?.ops;
+const canMaintenanceRetry = () => LIVE && !!ME && ME.entry === "lan" && ME.maintenance_retry === true && !(typeof D === "object" && D?.server?.role === "standby");
 const canChangeProjectOwner = () => LIVE && !!ME?.admin && !!ME?.account;
 const canWrite = pid => {
   if (!LIVE || !ME?.write) return false;
@@ -2857,6 +2858,17 @@ function tlSvg(box, rows, o = {}) {
   if (ms.some(m => m.ts >= t0 && m.ts <= t1)) seen.add("marker");
   for (const m of ms) if (m.ts >= bt0 && m.ts <= bt1) mk += `<line x1="${X(m.ts)}" x2="${X(m.ts)}" y1="2" y2="${H - 16}" stroke="var(--fg)" stroke-dasharray="4 3" stroke-opacity=".6"/>
       <text x="${X(m.ts) + 3}" y="9" style="fill:var(--fg)">${esc(m.label)}</text>`;
+  const pms = o.pointMarks || [];
+  if (pms.some(m => m.ts >= t0 && m.ts <= t1)) seen.add("maint");
+  for (const m of pms) {
+    if (m.ts < bt0 || m.ts > bt1) continue;
+    const mx = X(m.ts), col = m.tone === "ok" ? "var(--ok)" : m.tone === "bad" ? "var(--bad)" : "var(--warn)";
+    mk += `<g class="tl-pmk" data-maint-mark="${esc(m.key || "")}" role="img" aria-label="${esc(m.label || "")}">`
+      + `<line x1="${mx}" x2="${mx}" y1="10" y2="${H - 16}" stroke="${col}" stroke-width="1.2" stroke-dasharray="2 3" stroke-opacity=".75"/>`
+      + `<polygon points="${mx},3 ${mx + 5},8 ${mx},13 ${mx - 5},8" fill="${col}" stroke="var(--card)" stroke-width="1.2"/>`
+      + `<rect x="${mx - 6}" y="2" width="12" height="${Math.max(12, H - 18)}" fill="transparent" ${tip(m.tip || m.label || "")}/>`
+      + `</g>`;
+  }
   if (off.length) mo += `<text x="${W}" y="9" text-anchor="end" style="fill:var(--fg)" ${tip(off.map(m => `${m.label}  ${ts(m.ts)}`).join("\n"))}>${esc(off[0].label)} ${tsMD(off[0].ts)} ›</text>`;
   if (now >= bt0 && now <= bt1) mk += `<line x1="${X(now)}" x2="${X(now)}" y1="2" y2="${H - 16}" stroke="var(--bad)" stroke-width="1.5"/>`;
   if (now >= t0 && now <= t1) seen.add("now");
@@ -2900,7 +2912,7 @@ function tlShow(box, rows, o = {}) {
   const more = o.more || "", out = {}, B = tlBuf(), range = {t0: B.t0, t1: B.t1}, span = B.t1 - B.t0, ov = B.k;
   TL.virt = !!o.virtual;
   TL.lastBand = band;
-  const html = tlSvg(box, rows, {markers: o.markers, seen, under: o.under, lw: o.lw, sepGap: o.sepGap, grpBar: o.grpBar, range, ov,
+  const html = tlSvg(box, rows, {markers: o.markers, pointMarks: o.pointMarks, seen, under: o.under, lw: o.lw, sepGap: o.sepGap, grpBar: o.grpBar, range, ov,
     emptyText: o.emptyText, emptyH: o.emptyH, band, prev: null, out});
   const emptyHtml = !rows.length && o.emptyText ? tlEmptyOverlayHtml(o.emptyText, out.L, out.R, out.W, {attrs: 'data-tl-empty="1"'}) : "";
   const tail = emptyHtml + more;
@@ -4259,6 +4271,50 @@ function eventKindMeta(k) {
   const base = (typeof D !== "undefined" && D?.event_kinds?.[k]) || [k, "mute", "queue"];
   const dk = "common.evk_" + k;
   return hasI18nKey(dk) ? [t(dk), base[1], base[2]] : base;
+}
+// 运维代操作回执与事件唯一格式化入口（项目时间线、记录页与代操作抽屉共用，双语零残留）
+/** @param {string | null | undefined} result @returns {{label: string, tone: string}} */
+function maintenanceResultMeta(result) {
+  const map = {
+    succeeded: ["common.maint_res_succeeded", "ok"],
+    rejected: ["common.maint_res_rejected", "bad"],
+    in_progress: ["common.maint_res_in_progress", "warn"],
+    unknown: ["common.maint_res_unknown", "warn"],
+  };
+  const hit = result && Object.prototype.hasOwnProperty.call(map, result) ? map[result] : null;
+  return hit ? {label: t(hit[0]), tone: hit[1]} : {label: String(result || "—"), tone: "mute"};
+}
+/** @param {string | null | undefined} st @returns {string} */
+function maintenanceStateLabel(st) {
+  const k = st ? "common.maint_jst_" + st : "";
+  return k && hasI18nKey(k) ? t(k) : String(st || "—");
+}
+/** @param {string | null | undefined} status @returns {string} */
+function maintenanceDeliveryLabel(status) {
+  const k = status ? "common.maint_deliv_" + status : "";
+  return k && hasI18nKey(k) ? t(k) : String(status || "—");
+}
+/** @param {Record<string, any> | null | undefined} e @returns {string} */
+function maintenanceEventText(e) {
+  if (!e) return "";
+  if (langResolved() !== "en" && e.msg) return String(e.msg);
+  const res = String(e.result || "");
+  const key = res === "succeeded" ? "common.maint_ev_msg_succeeded"
+    : res === "unknown" ? "common.maint_ev_msg_unknown"
+    : res === "rejected" ? "common.maint_ev_msg_rejected"
+    : "common.maint_ev_msg_generic";
+  return t(key, {actor: e.actor || "—", project: e.project || "—", job: e.job || "—", reason: e.reason || "—"});
+}
+/** @param {Record<string, any> | null | undefined} e @returns {string} */
+function maintenanceEventDetail(e) {
+  if (!e) return "";
+  const parts = [];
+  if (e.queue) parts.push(t("common.maint_ev_queue", {queue: e.queue}));
+  if (e.before && e.after) parts.push(t("common.maint_ev_state", {before: maintenanceStateLabel(e.before), after: maintenanceStateLabel(e.after)}));
+  if (e.result) parts.push(t("common.maint_ev_result", {result: maintenanceResultMeta(e.result).label}));
+  if (e.reason) parts.push(t("common.maint_ev_reason", {reason: e.reason}));
+  if (e.operation_id) parts.push(t("common.maint_ev_opid", {id: e.operation_id}));
+  return parts.join(" · ");
 }
 /** @param {string} k @param {string} [fallback] @returns {string} */
 function eventCatLabel(k, fallback = "") {

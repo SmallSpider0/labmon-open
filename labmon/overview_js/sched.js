@@ -3972,7 +3972,7 @@ function recGroup(rows) {
       out.push(item);
       continue;
     }
-    const p = out.at(-1), k = isNotify ? `notify|${out.length}|${rowKey(e)}` : e.report_id ? `${e.kind}|${e.report_id}` : e.kind + "|" + hostsOf(e).join(",");
+    const p = out.at(-1), k = isNotify ? `notify|${out.length}|${rowKey(e)}` : e.kind === "project_maintenance" && e.operation_id ? `pmaint|${e.operation_id}` : e.report_id ? `${e.kind}|${e.report_id}` : e.kind + "|" + hostsOf(e).join(",");
     if (!isNotify && p?.k === k && new Date(p.rows[0].t * 1000).toDateString() === dayStr) p.rows.push(e);
     else out.push({k, rows: [e]});
   }
@@ -4166,6 +4166,13 @@ function recList(rows, o = {}) {
                   time: tm(e.t), key: nKey, target: recTarget(e)});
     }
     const isRep = e.kind === "report";
+    if (e.kind === "project_maintenance") {
+      const mMeta = maintenanceResultMeta(e.result);
+      return row({tone: mMeta.tone, cat, label: lab, chips: chips(e),
+                  text: proj(e) + (e.project ? " " : "") + esc(maintenanceEventText(e)),
+                  badge: `<span class="badge b-${mMeta.tone} tag-sm">${esc(mMeta.label)}</span>`,
+                  detail: maintenanceEventDetail(e), time: tm(e.t), key: e.operation_id || rowKey(e), target: recTarget(e)});
+    }
     const repBadge = isRep ? `${reportKindBadge(e.report_kind)}${reportTriagePop(e)}` : "";
     const repExtra = isRep ? `<div class="rr-tr">${reportTriageHtml(e.triage, {showPending: true})}</div>` : "";
     return row({tone, cat, cls: isRep ? "rr-report" : "", label: text.startsWith(lab) ? "" : lab, chips: chips(e), text: proj(e) + (e.project ? " " : "") + esc(text), badge: repBadge, extra: repExtra,
