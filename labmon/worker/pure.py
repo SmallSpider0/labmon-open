@@ -115,6 +115,7 @@ def shared_key(phid):
 
 
 JOINT_CAP = "joint1"
+HOST_PREF_CAP = "hpref1"
 JOINT_STATE = ".joint-id"
 LEASE_FILE = "labmon_server.json"
 JOINT_KEY = shared_key(DOMAIN) + "/joint-v1"
@@ -1866,6 +1867,20 @@ def card_fit_rank(host_ngpus, need_ngpu):
         return (0, 0)
     n = int(host_ngpus or 0)
     return (0, n) if n >= need else (1, n)
+
+
+def host_pref_ready(pol, caps):
+    """旧 worker 全部升级且策略刷新后可删混跑降级。缺省模式不能当作常规池。"""
+    return bool(pol and pol.get("pool") and isinstance(pol.get("admin_prio"), bool)
+                and HOST_PREF_CAP in (caps or ()))
+
+
+def host_fit_rank(host_ngpus, need_ngpu, *, pol=None, project=None, joint=False):
+    """联合清单按项目选执行池，同档再按单机卡数装箱。"""
+    pref = 0
+    if joint and project and pol and pol.get("pool") and pol.get("admin_prio") is True:
+        pref = -1 if project in (pol.get("owner_projects") or ()) else 1
+    return pref, card_fit_rank(host_ngpus, need_ngpu)
 
 
 def shm_small_warn(rootfs, ngpu=None, running=None):

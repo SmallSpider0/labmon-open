@@ -112,7 +112,7 @@
 | 100 | 容器不可回收内存与页面内存五段拆分 | `worker.pure.mem_unevictable`、页面 `memParts` | [→](concepts/worker.md#c100) |
 | 101 | GPU 吃不满与核数适配建议 | worker `gpu_slack`、`cpu_fit`、`cpu_from_peak` | [→](concepts/worker.md#c101) |
 | 102 | 放不下原因代码 | worker `WHY` / `why_text` / `why_of`、`cpu_held`、`pure.wait_reason_code` / `Worker.note_waits` | [→](concepts/worker.md#c102) |
-| 103 | 调度决策、单点预约与屏障回填 | `worker.sched` 的 `candidate_order`、`eligible_hosts`、`worker.queue.joint_wait` | [→](concepts/worker.md#c103) |
+| 103 | 调度决策、单点预约与屏障回填 | `worker.sched` 的 `candidate_order`、`eligible_hosts`、`reservation_hosts`、`worker.queue.joint_wait` | [→](concepts/worker.md#c103) |
 | 104 | 等待任务排位与解释 | worker `admit`、`forecast`、`cli.format_status` | [→](concepts/worker.md#c104) |
 | 105 | 任务放行前等待时长 | worker `tick`、`launch` | [→](concepts/worker.md#c105) |
 | 106 | 调度卡、权重调节与竞争期配额条 | `overview.sched_view`、`users._clean_sched` | [→](concepts/pool.md#c106) |
@@ -220,14 +220,14 @@
 | 208 | 工作台滚动容器 | `pageScroller`、`scrollDrawerTo`、`frameFit` | [→](concepts/ui.md#c208) |
 | 209 | 调 `par` 提示 | worker `forecast.par_hints` | [→](concepts/worker.md#c209) |
 | 210 | 同盘域与联合清单资格、撤权 | `worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of` / `joint_meta`、`pool.submission_target` / `Submission.verify` / `joint_ready` / `joint_eligibility`、`expand.preview` / `apply` / `tick`、`joint.register` / `reg_rows` / `remove_locked` / `change`、`worker.queue.joint_left` | [→](concepts/pool.md#c210) |
-| 211 | 主机能力模型、功能需求声明 | `labmon/caps.py`（`host_caps`、`caps_of_entry`、`host_runtime`、`FEATURE_NEEDS`（含 `rocm_gpu`）、`supports`、`host_tags`、`CAP_PROFILES`、`host_unsupported`、`render_caps_matrix_md`） | [→](concepts/fleet.md#c211) |
+| 211 | 主机能力模型、功能需求声明 | `labmon/caps.py`（`host_caps`、`caps_of_entry`、`host_runtime`、`FEATURE_NEEDS`（含 `rocm_gpu`、`pool_host_pref`）、`supports`、`host_tags`、`CAP_PROFILES`、`host_unsupported`、`render_caps_matrix_md`） | [→](concepts/fleet.md#c211) |
 | 212 | 任务统一只读环境变量 | `worker.pure.TASK_ENV_KEYS` / `COLAB_TASK_ENV_KEYS` / `task_env` / `apply_task_env` | [→](concepts/worker.md#c212) |
 | 213 | 统一主机传输适配层与唯一远端队列操作模块 | `labmon/link.py`、`lan.targets` | [→](concepts/worker.md#c213) |
 | 214 | 前端主机展示原语 | `common.js`、`hostCard` / `hostGpuBlock`、`hostDrawer` | [→](concepts/ui.md#c214) |
 | 215 | 全站统一存储展示组件 | `storage.js`（`storageBar`、`storageTrendSvg`、`storageOverviewCard`、`driveOwnerCard`、`driveTab`、`colabDriveResRow`、`colabDriveDrawer`） | [→](concepts/ui.md#c215) |
 | 216 | 排队去重、单池投影与规格阻塞 | `worker.plan_view.row_key`、`plan_view._handoff` / `QueueRows`、`pool.pool_queue_all` / `_visible_count` / `joint_capacity`、`worker.pure.joint_spec` / `wait_state` | [→](concepts/pool.md#c216) |
 | 217 | Linux 看板进程 glibc 内存回收与 64 MiB arena 自诊 | `service.DEFAULT_MALLOC_ARENA_MAX` / `unit_text` / `_unit_has_arena_limit` | [→](concepts/core.md#c217) |
-| 218 | 单容器多卡模型并行运行时与异构混池调度收口 | `worker.pure.effective_excl` / `card_fit_rank` / `ANTI_FRAG_WAIT_S` / `shared_wait_tier` / `ext_other_vram_mb` / `ext_busy_cards` / `idle_gpu_cards` / `cfs_exempt_lane` / `SHM_MIN_GIB` / `shm_small_warn` | [→](concepts/pool.md#c218) |
+| 218 | 单容器多卡模型并行运行时与异构混池调度收口 | `worker.pure.effective_excl` / `card_fit_rank` / `host_fit_rank` / `host_pref_ready` / `ANTI_FRAG_WAIT_S` / `shared_wait_tier` / `ext_other_vram_mb` / `ext_busy_cards` / `idle_gpu_cards` / `cfs_exempt_lane` / `SHM_MIN_GIB` / `shm_small_warn` | [→](concepts/pool.md#c218) |
 | 219 | 多卡主机与模型并行 GUI 展示 | `collect._enrich_job_gpu`、`common.js:gpuModelSummary` | [→](concepts/pool.md#c219) |
 | 220 | 升格入池组内 SCM 常驻主机识别与续租/worker 善后链路 | `config._host_fleet_match_kind` / `host_for_fleet_server` / `fleet_server_for_host` / `promoted_fleet_host` / `is_promoted_fleet` / `fleet_host_id` / `is_scm_slot` / `is_fleet_worker_managed` / `is_scm_managed_host` / `host_platform` | [→](concepts/fleet.md#c220) |
 | 221 | 看板侧唯一取时刻接缝与测试冻结时钟 | `labmon/util.py` | [→](concepts/core.md#c221) |
@@ -263,6 +263,8 @@
 | 251 | 运维代操作授权、确认与结果追踪 | `maintenance.MaintenanceContext` / `preview` / `execute` / `status` / `recover`、`joint.maintenance_grant`、`queuectl.retry_registered`、`store.save_maintenance` / `maintenance_rows`、`records.maintenance_event` | [→](concepts/access.md#c251) |
 
 ## 现有的兼容代码
+
+- 联合清单的旧消费者缺 `hpref1` 或 `share.admin_prio` 时，`worker.pure.host_pref_ready` 让该登记退回卡数排序。`joint_capable` 仍只核联合协议。主备看板与全部 worker 升级、调度文件和旧快照刷新后可删混跑判断。
 
 - 旧 `usage.jsonl` 缺 `pool`，无法还原开跑时归属。`Worker.hist_share` 在池内仅接纳当前成员主机近 7 天的缺键行，按任务结束时刻到期。最后一个旧写端退出满 7 天后可删池内缺键回退。池外继续接纳缺键和空值。旧同伴快照缺 `share.pool` 时按主机范围判定，全部升级且旧快照过期后可删该回退。
 

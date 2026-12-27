@@ -1044,6 +1044,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
         sh.pop("person_weight", None)
         sh.pop("pool", None)
         sh.pop("owner_projects", None)
+        sh.pop("admin_prio", None)
         hc = host_caps(h, pool_map=pool_map)
         standalone = hc.home[0] != "shared"
         is_member = hc.source == "member"
@@ -1053,6 +1054,8 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             hp = host_pool(h["id"], pool_map)
             if hp:
                 sh["pool"] = hp["id"]
+                if not hp.get("owner"):
+                    sh["admin_prio"] = hp["id"] in priority_pools
                 sh["pool_hosts"] = sorted(str(x) for x in hp["hosts"])
                 if pw_by_pool.get(hp["id"]):
                     sh["person_weight"] = dict(pw_by_pool[hp["id"]])

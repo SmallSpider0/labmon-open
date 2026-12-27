@@ -20,7 +20,7 @@ from .forecast_rate import (
     _ps_cr_of,
 )
 from .forecast_room import (
-    _hi_ext_reg, _live_runs, _norm_ext_reg, _room_count, joint_host_pool, peer_room, shared_room, sim_snapshot,
+    _hi_ext_reg, _live_runs, _norm_ext_reg, _room_count, consumer_list, joint_host_pool, peer_room, shared_room, sim_snapshot,
 )
 from .forecast_engine import (
     simulate,
@@ -159,6 +159,7 @@ class ForecastMixin:
         dead: Set[Tuple[str, str]]
         hist: list
         info: dict
+        gone: set
 
     pool_holds: list
     excl_hold: dict
@@ -205,18 +206,28 @@ class ForecastMixin:
         """共享清单 q 的健康消费者上一轮 shared_lists 条目 {主机: 条目}（跳过 drain，本机取 self.shq，#581/#671）。"""
         out = {}
         for h, st in self.peer_st.items():
-            meta = q.get("joint")
-            if not _P.consumes(st, q["shared"], q["project"] if meta else None, joint=meta) or _C.SHARED_CAP not in (st.get("caps") or []):
+            if q.get("joint") and h in self.gone:
                 continue
-            s = next((x for x in st.get("shared_lists") or [] if _P.same_list(q, x.get("root"), x.get("jobs"))), None)
-            if meta and (not s or s.get("joint") != q["key"] or s.get("generation") != q["generation"]
-                         or not joint_host_pool(st, q, h)):
-                continue
-            if s is not None and not s.get("drain") and bool(s.get("joint")) == bool(meta):
+            s = consumer_list(st, q, h)
+            if s is not None:
                 out[h] = dict(s, take=False, next=None) if (st.get("disk_gate") or {}).get("on") else s
         if not q.get("_proxy"):
             out[self.host] = (getattr(self, "shq", None) or {}).get(q["key"]) or {}
         return out
+
+    def host_pref_enabled(self, q, pol, now, peers=None):
+        """按同代登记核对全体有效消费者。临时忙碌不会缩小混跑降级范围。"""
+        if not q.get("joint"):
+            return False
+        for h in self.shared_peers(q) if peers is None else peers:
+            if h == self.host:
+                if not _P.host_pref_ready(pol, _C.CAPS):
+                    return False
+            else:
+                st = self.peer_st[h]
+                if now - st.get("t", 0) <= _C.STATUS_STALE_S and not _P.host_pref_ready(st.get("share"), st.get("caps")):
+                    return False
+        return True
 
     def _vtail_info(self, r):
         if self.guest() or str((getattr(self, "info", None) or {}).get("os") or "").lower() == "windows":

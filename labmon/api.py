@@ -993,23 +993,42 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
     rows = []
     t = util.now()
     checks = {}
+    allowed = {h for hosts in groups.values() for h in hosts}
+    live = {h: e.get("status") or {} for h, e in by_host.items()
+            if h in allowed and e.get("worker_up") and not (e.get("error") or e.get("stale") or e.get("returned"))}
+    pref = bool(rid) and all((live[h].get("share") or {}).get("pool") == pid
+                             and WP.host_pref_ready(live[h]["share"], live[h].get("caps"))
+                             for pid, hosts in groups.items() for h in hosts if h in live)
+    counts = {h: len(P._sched_gpus(st)) for h, st in live.items()}
     for row in queue["rows"]:
         if row["status"] != "pending":
             continue
         hints = WP.job_hints(row["line"])
         n, floor = hints["ngpu"], hints.get("vram") or 0
-        check = P.joint_spec_key(WP.joint_spec(hints), rid, row["name"]) if rid and not WP.is_hold(row["name"]) else ()
+        hold = WP.is_hold(row["name"])
+        check = P.joint_spec_key(WP.joint_spec(hints), rid, row["name"]) if rid and not hold else ()
         lines.append(f"{row['name']}  gpus={n}  vram={floor:g} GiB")
-        fit = {}
+
+        def rank(h):
+            return WP.host_fit_rank(counts.get(h, 0), n, pol=live.get(h, {}).get("share"), project=project,
+                                    joint=pref and not hold)
+
+        ranked = []
         for pid, hosts in sorted(groups.items()):
-            key = pid, n, floor, check
+            key = pid, n, floor, check, hold
             if key not in checks:
-                reason, _ = P.joint_capacity(by_host, hosts, n, floor, t, check)
+                ordered = sorted(hosts, key=rank)
+                matched = [] if n else [h for h in ordered if h in live]
+                reason, _ = P.joint_capacity(by_host, ordered, n, floor, t, check, matched=matched)
                 if reason == "nofit" and floor and not P.joint_capacity(by_host, hosts, n, 0, t)[0]:
                     reason = "vram"
-                checks[key] = reason or "ok"
-            fit[pid] = checks[key]
-            lines.append(f"  {pid}  " + i18n.t("cli.joint_fit_" + fit[pid], lang))
+                order = (0, rank(matched[0])) if matched and not reason else (1,)
+                checks[key] = order, reason or "ok"
+            order, status = checks[key]
+            ranked.append((order, pid, status))
+        fit = {pid: status for _, pid, status in sorted(ranked)}
+        for pid, status in fit.items():
+            lines.append(f"  {pid}  " + i18n.t("cli.joint_fit_" + status, lang))
         rows.append(dict(name=row["name"], gpu_n=n, vram=floor, fit=fit))
     return dict(rc=0, out="\n".join(lines) + "\n", err="", rows=rows)
 

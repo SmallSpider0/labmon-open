@@ -543,3 +543,222 @@ class JointWorkerTest(JointWorkers, LargeTest):
         overview._keep_usage(state.state_dir(), self.b.host, [rec], self.now, {})
         (_, row), = store.query_usage(project="demo")
         self.assertEqual((row["pool"], row["generation"], row["attempt"], row["c_gpu_s"]), ("A", q["generation"], 3, 60))
+
+    def priority(self, pool="B"):
+        pm = config.pools()
+        pm[pool]["admin_priority"] = True
+        self.push(pm)
+
+    def test_preference_wait_and_scope(self):
+        self.register("one|true # vram=6")
+        self.priority()
+        a, b = self.a, self.b
+        r = self.prep(b)
+        pol = b.policy()
+        peer = self.peer(a, 48)
+        b.peer_st = {a.host: peer}
+        r["since"] = self.now - 29.99
+        def attempt():
+            return b.place(r, b.snapshot({}), launch=lambda *_: None, pol=pol)
+        why, blocked = attempt()
+        self.assertFalse(blocked)
+        self.assertNotIn(a.host, why)
+        b.peer_st = {self.c.host: self.peer(self.c, 48)}
+        self.assertEqual(attempt(), (why, False))
+        self.assertEqual(r["since"], self.now - 29.99)
+        r["since"] = self.now - 30
+        self.assertIsNone(attempt())
+        r["since"] = self.now
+        b.peer_st[a.host] = peer
+        for key, value in (("caps", [c for c in peer["caps"] if c != "hpref1"]),
+                           ("share", {"pool": "A"})):
+            b.peer_st[a.host] = dict(peer, **{key: value})
+            self.assertIsNone(attempt())
+            self.assertTrue(self.m.consumes(b.peer_st[a.host], "domain", "demo", joint=self.q["joint"]))
+        for st in (dict(peer, t=self.now - 999), dict(peer, joint_scope={}), self.peer(a, 3),
+                   dict(peer, shared_lists=[dict(peer["shared_lists"][0], drain=True)]),
+                   dict(peer, overrides=[{"kind": "drain"}]), dict(peer, gate={"on": True})):
+            b.peer_st = {a.host: st}
+            self.assertIsNone(attempt())
+        normal = self.prep(a, 4)
+        a.peer_st = {b.host: self.peer(b, 48)}
+        self.assertIsNone(a.place(normal, a.snapshot({}), launch=lambda *_: None, pol=a.policy()))
+
+    def test_ordinary_reservation_and_spill(self):
+        self.register("pair|true # vram=6 gpus=2", pools=["A", "B"])
+        self.priority()
+        a, b = self.a, self.b
+        r = self.prep(b, 2)
+        def busy(w, dur):
+            w._add_running(running_entry("busy", "other", [w.info["gpus"][0]["uuid"]],
+                                         t0=self.now, est_min=dur), new=True)
+        busy(b, 1)
+        pol = b.policy()
+        b.assign_pool_holds([r], {}, self.now, pol)
+        self.assertEqual(r["wait_pool"], "B")
+        for dur in (None, 50):
+            a.running.clear()
+            a.excl_hold.clear()
+            ar = self.prep(a, 2)
+            busy(a, dur)
+            b.peer_st = {a.host: self.peer(a, 48)}
+            b.assign_pool_holds([r], {}, self.now, pol)
+            self.assertEqual((r["wait_pool"], r["no_hold"]), ("A", a.host))
+            blocked = b.place(r, b.snapshot({}), pol=pol)
+            self.assertTrue(blocked)
+            self.assertNotIn(a.host, blocked[0])
+            self.assertFalse(b.excl_hold)
+            a.peer_st = {b.host: self.peer(b, 48)}
+            a.assign_pool_holds([ar], {}, self.now, a.policy())
+            self.assertEqual(ar["wait_pool"], "A")
+            self.assertIsNotNone(a.place(ar, a.snapshot({}), pol=a.policy()))
+            self.assertIn(ar["key"], a.excl_hold)
+        b.running.clear()
+        b.assign_pool_holds([r], {}, self.now, pol)
+        self.assertEqual(r["no_hold"], a.host)
+        self.assertIsNone(b.place(r, b.snapshot({}), pol=pol))
+        self.assertEqual(wait_job_done(b, self.q, "pair"), "0")
+        b.finish(r["key"])
+        self.assertEqual(json.loads(Path(b.p.usage).read_text())["pool"], "B")
+
+    def test_priority_through_ordinary_hold(self):
+        self.register("pair|true # vram=6 gpus=2", pools=["A", "B"])
+        projects.put_config("other", 'id = "other"\n', owner="u0")
+        self.priority()
+        b = self.b
+        r = self.prep(b, 2)
+        pol = b.policy()
+        b._add_running(running_entry("busy", "demo", [b.info["gpus"][0]["uuid"]], t0=self.now), new=True)
+        self.assertIsNotNone(b.place(r, b.snapshot({})))
+        hold = b.excl_hold[r["key"]]
+        admin = dict(r, project="other", name="new", key="new", ngpu=1, since=self.now)
+        launched = []
+        def place(x):
+            if x is r:
+                self.assertIs(b.excl_hold[r["key"]], hold)
+                return ("等卡", False)
+            return b.place(x, b.snapshot({}), launch=lambda req, cs: launched.append(len(cs)))
+        self.m.admit([r, admin], set(), pol, {}, self.now, place, holds=b.excl_hold)
+        self.assertEqual(launched, [1])
+
+    def test_policy_status_peers_leader_and_hot_update(self):
+        self.register("one|true # vram=6 est_min=5", pools=["A", "B"])
+        self.priority("A")
+        a, b = self.a, self.b
+        for w in (a, b):
+            st = self.forecast_status(w, {})
+            self.assertIs(st["share"]["admin_prio"], w is a)
+            self.assertIn("hpref1", st["caps"])
+            self.assertNotIn("owner_projects", st["share"])
+
+        def solve(w, peer):
+            w.peers(self.now, every=0)
+            self.assertIn(peer.host, w.peer_st)
+            with mock.patch.object(self.m.pure, "backlog_host", return_value=w.host):
+                st = self.forecast_status(w, w.peer_st)
+            ln, = st["plan"]["lanes"]
+            return ln["jobs"][0]["host"]
+
+        self.assertEqual(solve(a, b), b.host)
+        self.assertEqual(solve(b, a), b.host)
+        key = a.plan_key
+        path = Path(b.p.status)
+        current = json.loads(path.read_text())
+        state.save_json(path, dict(current, caps=[c for c in current["caps"] if c != "hpref1"]))
+        self.assertEqual(solve(a, b), a.host)
+        self.assertNotEqual(a.plan_key, key)
+        state.save_json(path, current)
+        self.assertEqual(solve(a, b), b.host)
+        self.push()
+        self.forecast_status(a, {})
+        self.assertEqual(solve(b, a), a.host)
+
+    def test_joint_fit_list_follows_policy(self):
+        import io
+        from contextlib import redirect_stdout
+        self.register("one|true # vram=6 est_min=5", pools=["A", "B"])
+        for pool, target in (("A", self.b), ("B", self.a)):
+            self.priority(pool)
+            for w in (self.a, self.b):
+                self.peer(w, 48)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = self.m.fit_list(self.a.p, str(self.root), self.path.name, "demo", [self.a.host, self.b.host])
+            self.assertEqual(rc, 0, out.getvalue())
+            groups = out.getvalue().split("== ")
+            self.assertIn("one ←", next(g for g in groups if g.startswith(target.host)))
+            self.assertIn("不用拆清单", out.getvalue())
+
+    def test_only_priority_fits_and_admin_yields_in_reverse(self):
+        self.register("pair|true # gpus=2 vram=6", pools=["A", "B"])
+        self.priority()
+        a, b = self.a, self.b
+        req = self.prep(b, 2)
+        self.prep(a)
+        a.gp_ok = True
+        a.shv = a._make_room(a.snapshot({}), [], self.now, None, set(), {}, None)
+        a.shq = {self.rid: {"take": True}}
+        a.write_status(a.registry(), [], {}, a.policy(), {}, self.now)
+        b.peers(self.now, every=0)
+        b._add_running(running_entry("busy", "other", [b.info["gpus"][0]["uuid"]], t0=self.now), new=True)
+        b.assign_pool_holds([req], {}, self.now, b.policy())
+        self.assertEqual(req["wait_pool"], "B")
+        self.assertIsNotNone(b.place(req, b.snapshot({}), pol=b.policy()))
+        self.assertIn(req["key"], b.excl_hold)
+        b.running.clear()
+        b.excl_hold.clear()
+        ar = self.prep(a, 2)
+        st = self.peer(b, 48)
+        st["share"]["owner_projects"] = ["demo"]
+        a.peer_st = {b.host: st}
+        self.assertIsNotNone(a.place(ar, a.snapshot({}), pol=a.policy(), launch=lambda *_: self.fail()))
+        a.gate = True
+        self.assertIn("内存", a.place(ar, a.snapshot({}), pol=a.policy())[0])
+
+    def test_cpu_yield_and_unique_claim_after_wait(self):
+        self.register("one|true # gpus=0", pools=["A", "B"])
+        self.priority()
+        b = self.b
+        req = self.prep(b)
+        b.peer_st = {self.a.host: self.peer(self.a, 48)}
+        self.assertIsNone(b._host_pref_yield(req, dict(b.as_job(req), hold=True), self.now, b.policy()))
+        self.assertIsNotNone(b.place(req, b.snapshot({}), pol=b.policy(), launch=lambda *_: self.fail()))
+        self.assertFalse(self.m.read_current(self.q["state"]))
+        hits = self.race("one", "one")
+        self.assertEqual(sum(bool(att) for att, _, _ in hits), 1)
+        self.assertEqual(len(self.m.read_current(self.q["state"])), 1)
+
+    def test_tick_grace_expires(self):
+        self.register("cpu|true # gpus=0", pools=["A", "B"])
+        self.priority()
+        self.peer(self.a, 48)
+        b = self.b
+        b.tick(b.registry(), True)
+        self.assertFalse(b.running)
+        self.hosts.advance(30)
+        b.tick(b.registry(), False)
+        self.assertEqual(wait_job_done(b, self.q, "cpu"), "0")
+        b.finish(self.q["key"])
+        rec = json.loads(Path(b.p.usage).read_text())
+        self.assertEqual((rec["pool"], rec["attempt"]), ("B", 1))
+
+    def test_tick_grace_until_stopped(self):
+        self.register("cpu|true # gpus=0", pools=["A", "B"])
+        self.priority()
+        a, b = self.a, self.b
+        self.peer(a, 48)
+        b.tick(b.registry(), True)
+        self.assertFalse(b.running)
+        row, = json.loads(Path(b.p.status).read_text())["waiting"]
+        self.assertIn("首选池", row["why"])
+        self.assertNotIn(a.host, row["why"])
+        self.hosts.advance(20)
+        b.tick(b.registry(), False)
+        again, = json.loads(Path(b.p.status).read_text())["waiting"]
+        self.assertEqual(row["since"], again["since"])
+        Path(a.p.stopped).touch()
+        b.peers(self.hosts.now(), every=0)
+        b.tick(b.registry(), False)
+        self.assertEqual(wait_job_done(b, self.q, "cpu"), "0")
+        b.finish(self.q["key"])
+        self.assertEqual(len(Path(b.p.usage).read_text().splitlines()), 1)

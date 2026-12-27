@@ -64,7 +64,7 @@ ln -s /path/to/labmon/skills/lab-experiments ~/.claude/skills/lab-experiments
 
 ## 用法
 
-主机配置 `~/.config/labmon/hosts.toml` 可用 `LABMON_HOSTS` 覆盖（[示例](examples/hosts.toml)）。`labmon queue new pool <list> --project P` 自动选同盘池，跨盘用 `pool:<id>` 或 `domain --pools A,B`（[联合清单](docs/worker.md#同盘联合清单)）。
+主机配置 `~/.config/labmon/hosts.toml` 可用 `LABMON_HOSTS` 覆盖（[示例](examples/hosts.toml)）。`labmon queue new pool <list> --project P` 自动选同盘池。联合任务优先在常规池运行，管理员项目优先用管理员优先池，忙时可互补。跨盘用 `pool:<id>` 或 `domain --pools A,B`（[联合清单](docs/worker.md#同盘联合清单)）。
 
 一篇论文 / 课题建一个项目，根目录放 `monitor.toml`（见 [examples/monitor.toml](examples/monitor.toml)）；车道由 `labmon worker add --project <id>`（或 `queue new`）动态登记；项目覆盖项写在 `[[hosts]] id = "…"` 下合并。
 

@@ -982,6 +982,8 @@ SKIP = object()         # 共享清单多机并发撞车静默跳过哨兵：不
 
 
 def why_text(code, brief, **kw):
+    if code == "pool_hold_other" and kw.get("joint"):
+        return "已在其他主机预约排空"
     if code == "ext_gpu" and kw.get("retained"):
         return "卡 %(idx)s：%(retained)s" % kw
     return WHY[code][0] % kw if brief else WHY[code][1] % kw
@@ -1140,7 +1142,7 @@ def _other_reservation(x, S, w):
     S["holds"].pop(x["key"], None)
     if x.get("skip_reservation"):
         return None, w("pool_hold_pending"), False
-    return None, w("pool_hold_other", host=x["no_hold"], eta=x.get("hold_eta") or ""), False
+    return None, w("pool_hold_other", host=x["no_hold"], eta=x.get("hold_eta") or "", joint=x.get("joint")), False
 
 
 def _place_check_host_excl(x, S, t, all_jobs, unacct_info, w):
@@ -1373,7 +1375,7 @@ def _person_weight(pol, pk):
 def fair_key(r, focus, pol, use, tot=None):
     """放行的先后（admit 逐个比；真放行、推演、算力池挑机与全局均衡共用这一份，#23/#455/#481）：
     (机主非抢占优先位, 这人的用量 ÷ 人员权重, 项目不在 focus 里, 项目的用量 ÷ 项目权重, 开始等的时刻)，小的先。
-    - 机主非抢占优先位（个人共享独立机，#481）：pol["owner_projects"] 非空时，属于机主本人项目为 0、其余被共享成员项目为 1；
+    - 非抢占优先位：共有池的优先管理员项目或个人共享机的机主项目列入 owner_projects，命中为 0，其余为 1；
       仅影响有空资源时的放行顺序，绝不抢占已在跑任务；未配置 owner_projects 时全为 0，退化为完全公平份额；
     - 这人的用量：pol["own"] 里同一个人员键的各项目的 use（衰减后的卡·时）之和。先比人：
       未配人员权重（pol["pw"] 缺省 1.0）时一人一份均分；算力池配了 member_weights 时按 mine / pw 竞争；
@@ -1476,7 +1478,7 @@ def candidate_order(reqs, focus, pol, use, cuse=None, repair=None):
     return ranked
 
 
-def eligible_hosts(hosts, need, count, *, tie=None, repair=None, explain=False):
+def eligible_hosts(hosts, need, count, *, tie=None, repair=None, explain=False, policy=None, project=None, joint=False):
     """在可用主机中筛卡数、按装箱顺序试放。fit 还需逐机解释卡数不足。"""
     if need and not explain:
         hosts = [h for h in hosts if not _P.card_fit_rank(count(h), need)[0]]
@@ -1484,7 +1486,9 @@ def eligible_hosts(hosts, need, count, *, tie=None, repair=None, explain=False):
         return hosts
 
     def rank(h):
-        return (not repair(h) if repair else False, _P.card_fit_rank(count(h), need), tie(h) if tie else 0)
+        pref, cards = _P.host_fit_rank(count(h), need, pol=policy(h) if joint and policy else None,
+                                       project=project, joint=joint)
+        return (pref, not repair(h) if repair else False, cards, tie(h) if tie else 0)
     return sorted(hosts, key=rank)
 
 
@@ -1536,6 +1540,13 @@ def needs_reservation(r, now, pol):
     """独占请求可以提前留卡，只有等满上限才能拦住其他卡上的回填。"""
     return _barrier_due(r, now, pol) or (not r.get("no_hold") and not r.get("skip_reservation") and not _is_hold_req(r) and
             _P.effective_excl(r.get("ngpu"), r.get("excl"), r.get("share_gpu")) in ("gpu", "host"))
+
+
+def reservation_hosts(cands, project, policy):
+    """普通联合任务只在没有常规候选时才到管理员优先池排空。即时试放不受限。"""
+    regular = {h: v for h, v in cands.items()
+               if _P.host_fit_rank(0, 0, pol=policy(h), project=project, joint=True)[0] <= 0}
+    return regular or cands
 
 
 def pool_reservation(waits, holders):
@@ -1609,7 +1620,9 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
         else:
             charge_c = bool(contended)
     bpos = None                                    # 屏障的排位：推出 until 后记进去
-    has_owner_prio = bool(pol.get("owner_projects"))
+    owners = set(pol.get("owner_projects") or ())
+    has_owner_prio = bool(owners)
+    ordinary = {r["key"] for r in left if r["project"] not in owners} if pending and pol.get("admin_prio") else set()
     ranked = None
     while left:
         if ranked is None:
@@ -1643,6 +1656,9 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             cards = set(mine["cards"])
             defer = {hk: hv for hk, hv in pending.items()
                      if "*" in cards or "*" in hv["cards"] or not cards.isdisjoint(hv["cards"])}
+        if ordinary and has_owner_prio and not_owner == 0 and not can_bar:
+            # 只在本次试放绕过普通项目上轮的独占预约。修复窗不在 pending 里。
+            defer.update((k, h) for k, h in pending.items() if k in ordinary)
         if before is not None:
             before(r, left)
         try:
@@ -1672,7 +1688,10 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
         if r.get("no_hold"):
             pos["hold_host"] = r["no_hold"]
             if is_res and r.get("code") != "pool_hold_other":
-                why = "%s；已由主机 %s 预约排空%s，本机不陪等" % (why, r["no_hold"], r.get("hold_eta") or "")
+                if (r.get("q") or {}).get("joint"):
+                    why += "，" + why_text("pool_hold_other", True, joint=True)
+                else:
+                    why = "%s；已由主机 %s 预约排空%s，本机不陪等" % (why, r["no_hold"], r.get("hold_eta") or "")
         if reserve_barrier(r, now, pol, is_res, barrier):
             for hk in pending:
                 holds.pop(hk, None)
@@ -3324,6 +3343,8 @@ class SchedMixin(_C.WorkerHomeMixin):
         pool_raw = d.get("pool")
         if isinstance(pool_raw, str) and pool_raw.strip():
             out["pool"] = pool_raw.strip()
+            if isinstance(d.get("admin_prio"), bool):
+                out["admin_prio"] = d["admin_prio"]
             ph = d.get("pool_hosts")
             if isinstance(ph, list):
                 out["pool_hosts"] = sorted({str(x) for x in ph if x} | {self.host})   # 列表：pol 要能进推演的 json 键
