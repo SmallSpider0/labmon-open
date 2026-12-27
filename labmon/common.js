@@ -4149,7 +4149,49 @@ const NOFIT_REASON_KEYS = {
   model: {code: "nofit", lk: "common.ws_joint_model", tone: "bad", wk: "common.ws_joint_model_why"},
   profile: {code: "nofit", lk: "common.ws_joint_profile", tone: "bad", wk: "common.ws_joint_profile_why"},
   unknown: {code: "nofit", lk: "common.ws_joint_unknown", tone: "warn", wk: "common.ws_joint_unknown_why"},
+  job_time_unknown: {code: "job_time_unknown", lk: "common.ws_lbl_job_time_unknown", tone: "bad", wk: "common.ws_why_job_time_unknown"},
+  job_too_long: {code: "job_too_long", lk: "common.ws_lbl_job_too_long", tone: "bad", wk: "common.ws_why_job_too_long"},
 };
+const JOB_LIMIT_CODES = new Set(["job_time_unknown", "job_too_long"]);
+function isJobLimitCode(code) {
+  return JOB_LIMIT_CODES.has(code);
+}
+function waitRawWhyText(w, sm) {
+  const raw = typeof w?.why === "string" ? w.why.trim() : "";
+  if (!raw) return sm?.why || "";
+  const code = w?.nofit_reason || w?.state || "";
+  if (langResolved() === "en" && isJobLimitCode(code) && raw === WAIT_STATE_MAP[code]?.why) return sm?.why || raw;
+  return raw;
+}
+function poolJobLimitText(min) {
+  if (typeof min !== "number" || !Number.isSafeInteger(min) || min <= 0) return "";
+  if (min % 60 === 0) return t("common.pool_limit_h", {n: min / 60});
+  return t("common.pool_limit_m", {n: min});
+}
+const POOL_LIMIT_STATUS_META = {
+  active: {tone: "info", lk: "common.pool_limit_st_active", tk: "common.pool_limit_tip_active"},
+  pending: {tone: "warn", lk: "common.pool_limit_st_pending", tk: "common.pool_limit_tip_pending"},
+  upgrade: {tone: "warn", lk: "common.pool_limit_st_upgrade", tk: "common.pool_limit_tip_upgrade"},
+  error: {tone: "bad", lk: "common.pool_limit_st_error", tk: "common.pool_limit_tip_error"},
+};
+function poolJobLimitMeta(p) {
+  const min = p?.max_job_min;
+  const durTxt = poolJobLimitText(min);
+  if (!durTxt) return null;
+  const st = typeof p?.job_limit_status === "string" && Object.prototype.hasOwnProperty.call(POOL_LIMIT_STATUS_META, p.job_limit_status)
+    ? p.job_limit_status : "";
+  const m = st ? POOL_LIMIT_STATUS_META[st] : null;
+  const stLabel = m ? t(m.lk) : "";
+  const label = m && st !== "active" ? t("common.pool_limit_badge_st", {dur: durTxt, st: stLabel}) : t("common.pool_limit_badge", {dur: durTxt});
+  const tipParts = [m ? t(m.tk) : "", t("common.pool_limit_tip_base")].filter(Boolean);
+  return {min, dur: durTxt, status: st, tone: m ? m.tone : "mute", label, stLabel, tip: tipParts.join(" ")};
+}
+function poolJobLimitBadge(p) {
+  const m = poolJobLimitMeta(p);
+  if (!m) return "";
+  const stAttr = m.status ? ` data-pool-limit-st="${esc(m.status)}"` : "";
+  return `<span class="badge b-${m.tone} tag-sm num" data-pool-limit="${m.min}"${stAttr} ${tip(m.tip)}>${esc(m.label)}</span>`;
+}
 function waitStateMeta(w) {
   if (w && typeof w === "object" && w.nofit_reason && Object.prototype.hasOwnProperty.call(NOFIT_REASON_KEYS, w.nofit_reason)) {
     const m = NOFIT_REASON_KEYS[w.nofit_reason];
@@ -4181,6 +4223,7 @@ const JOINT_STATUS_KEYS = {
   shared: {tone: "info", lk: "common.joint_st_shared", tk: "common.joint_st_shared_tip"},
   eligible: {tone: "info", lk: "common.joint_st_eligible", tk: "common.joint_st_eligible_tip"},
   nofit: {tone: "warn", lk: "common.joint_st_nofit", tk: "common.joint_st_nofit_tip"},
+  skipped: {tone: "warn", lk: "common.joint_st_skipped", tk: "common.joint_st_skipped_tip"},
 };
 function jointStatusMeta(status, {anon = false} = {}) {
   if (anon) return {code: "anon", label: t("common.joint_badge"), tone: "mute", tip: t("common.joint_badge_anon_tip")};

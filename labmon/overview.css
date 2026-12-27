@@ -717,6 +717,13 @@ tr.sch-pp[data-sch-grp] { cursor: pointer; -webkit-tap-highlight-color: transpar
 .pl-share-body label { display: grid; gap: 4px; font-size: 12.5px; color: var(--muted); }
 .pl-share-picks { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .pool-share-note { margin: 0 14px 8px; }
+.pl-limit { margin-top: 10px; }
+.pl-limit-seg { flex-wrap: wrap; }
+.pl-limit-seg button { flex: 1 1 auto; min-width: 56px; padding: 4px 8px; white-space: nowrap; }
+.pl-limit-custom { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-top: 8px; }
+.pl-limit-in { width: 120px; max-width: 100%; flex: 0 0 auto; }
+.pl-limit-err, .pl-limit-st { margin-top: 4px; }
+@media (max-width: 480px) { .pl-limit-seg button { font-size: 12px; padding: 5px 6px; } }
 .badge.fair-rk { flex: none; font-size: 10.5px; padding: 0 5px; line-height: 16px; }
 .sch-tog { margin-left: 2px; flex: none; display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--line); background: var(--card); color: var(--muted); font: inherit; font-size: 11px; line-height: 18px; padding: 1px 7px; border-radius: 999px; cursor: pointer; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .sch-tog-ic { display: inline-block; width: 1em; text-align: center; transition: transform .14s ease; }

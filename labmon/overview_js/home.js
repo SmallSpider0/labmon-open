@@ -4641,7 +4641,10 @@ function homeWaitingData(hs) {
           const jk = [item.joint, item.project || "", normListKey(item.root, item.queue), item.name || ""].join("\0");
           const prevI = jointIdx.get(jk);
           if (prevI != null) {
-            if (item.joint_status === "expected" && out[prevI].joint_status !== "expected") out[prevI] = row;
+            const prevSt = out[prevI].joint_status;
+            const prevBad = prevSt === "skipped" || prevSt === "nofit";
+            const curGood = item.joint_status === "expected" || item.joint_status === "shared" || item.joint_status === "eligible";
+            if ((item.joint_status === "expected" && prevSt !== "expected") || (prevBad && curGood)) out[prevI] = row;
             continue;
           }
           jointIdx.set(jk, out.length);
@@ -4768,7 +4771,7 @@ function waitWhereCell(x) {
       const h = x.h || waitHostById(x.host);
       return `<td class="nw" data-label="${lbl}">${h ? esc(hostShort(h)) : `<span class="mut">—</span>`}</td>`;
     }
-    if (x.joint_status === "nofit") {
+    if (x.joint_status === "nofit" || x.joint_status === "skipped") {
       return `<td class="nw sm mut" data-label="${lbl}">${esc(t("common.joint_dest_other_pool"))}</td>`;
     }
     if (x.est_host) {
@@ -4890,10 +4893,12 @@ function waitingTable(w, showHost, foldOrOpts = false) {
     const dbm = !anon && isColab && typeof colabDriveBlockMeta === "function" ? colabDriveBlockMeta(x.drive_block_reason) : null;
     const bdLine = bd ? t("member.home_wait_behind", {desc: bd}) : (dbm ? dbm.text : "");
     const bdTip = bd ? t("member.home_wait_behind_tip", {desc: bd, note: x.pos?.behind_until != null ? t("member.home_wait_behind_note") : ""}) : (dbm ? t("member.home_wait_sync_block", {text: dbm.text}) : "");
+    const stTone = x.joint_status === "skipped" && isJobLimitCode(sm.code) ? "warn" : sm.tone;
+    const whyTxt = waitRawWhyText(x, sm);
     const stWhy = anon
       ? [sm.why, staleNote].filter(Boolean).join("\n")
-      : [bdTip, (x.why && (!bdLine || !x.why.includes("让位："))) ? x.why : (!bdTip ? sm.why : ""), stuck ? t("member.home_wait_plan_prefix", {stuck}) : "", staleNote].filter(Boolean).join("\n");
-    const stCell = `<td${bdLine ? "" : ' class="nw"'} ${stWhy ? tip(stWhy) : ""}><span class="nw"><span class="badge b-${sm.tone}">${esc(sm.label)}</span>${x.stale ? ` <span class="badge b-mute">${esc(t("member.home_wait_stale_badge"))}</span>` : ""}</span>${bdLine ? `<div class="sm mut w-behind">${esc(bdLine)}</div>` : ""}</td>`;
+      : [bdTip, (whyTxt && (!bdLine || !whyTxt.includes("让位："))) ? whyTxt : (!bdTip ? sm.why : ""), stuck ? t("member.home_wait_plan_prefix", {stuck}) : "", staleNote].filter(Boolean).join("\n");
+    const stCell = `<td${bdLine ? "" : ' class="nw"'} ${stWhy ? tip(stWhy) : ""}><span class="nw"><span class="badge b-${stTone}">${esc(sm.label)}</span>${x.stale ? ` <span class="badge b-mute">${esc(t("member.home_wait_stale_badge"))}</span>` : ""}</span>${bdLine ? `<div class="sm mut w-behind">${esc(bdLine)}</div>` : ""}</td>`;
     const etaTip = x.start ? "" : anon ? tip(t("member.home_wait_no_eta_anon")) : tip(x.held ? t("member.home_wait_blocked_ovr_tip") : stuck && isHorizonStuckReason(stuck, null) ? t("member.home_wait_horizon_tip", {stuck}) : t("member.home_wait_unsched_tip", {stuck: stuck ? "：" + stuck : ""}));
     const rawEtaCell = isColab && typeof colabWaitingEtaCell === "function"
       ? colabWaitingEtaCell(x, D.generated || Date.now() / 1000)

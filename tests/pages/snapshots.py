@@ -5086,6 +5086,120 @@ def overview_share_group() -> dict:
     return d
 
 
+def overview_pool_limit() -> dict:
+    """共有池单格时长上限合成快照（覆盖 4h/自定义 90m/同步异常/需升级/不限长与个人池，全脱敏占位名）。"""
+    d = overview()
+    def _mk_host(hid, lbl, pid, plbl, *, up=True, caps=("joblimit1",)):
+        return _with_caps({
+            "id": hid, "label": lbl, "pool_id": pid, "pool_label": plbl,
+            "worker_up": up, "pool_exclusive": True, "lease_end": None, "done": [], "log": [],
+            "status": {"t": NOW, "caps": list(caps),
+                       "info": {"gpus": [{"i": 0, "name": "RTX 4090", "used": 4000, "total": 24564, "util": 20}]},
+                       "running": [], "waiting": [], "overrides": [], "todo": []},
+        }, pool_label=plbl)
+    d["hosts"] = [
+        _mk_host("srv-l1", "限长节点 1", "pool-limit-4h", "限长 4h 池"),
+        _mk_host("srv-l2", "限长节点 2", "pool-limit-custom", "限长自定义池"),
+        _mk_host("srv-l3", "限长节点 3", "pool-limit-upg", "待升级池", caps=()),
+        _mk_host("srv-l4", "限长节点 4", "pool-limit-err", "异常池"),
+        _mk_host("srv-l5", "常规节点 1", "pool-open", "常规不限池"),
+        _mk_host("srv-pv", "私人节点", "pool-priv-nolimit", "本人私有池"),
+    ]
+    skip_item = {
+        "name": "j_skip", "project": "proj-a", "root": "/shared/proj-a", "queue": "jobs/lim.txt",
+        "pool_rank": 1, "state": "job_too_long", "joint": "jreg-lim", "joint_status": "skipped",
+        "shared": "domain", "why": "预计运行时长超过当前池允许值", "gpu_n": 1, "since": NOW - 120,
+    }
+    open_item = {
+        "name": "j_skip", "project": "proj-a", "root": "/shared/proj-a", "queue": "jobs/lim.txt",
+        "pool_rank": 1, "state": "backlog", "joint": "jreg-lim", "joint_status": "expected",
+        "shared": "domain", "est_host": "srv-l5", "gpu_n": 1, "since": NOW - 120,
+    }
+    unk_item = {
+        "name": "j_unk", "project": "proj-a", "root": "/shared/proj-a", "queue": "jobs/lim.txt",
+        "pool_rank": 2, "state": "job_time_unknown", "nofit_reason": "job_time_unknown",
+        "why": "请填写 est_min 或选择不限时长的算力池", "gpu_n": 1, "since": NOW - 180,
+    }
+    def _mk_pool(pid, lbl, hid, hlbl, *, limit=None, st=None, owner=None, items=()):
+        row = {
+            "id": pid, "host_id": f"pool:{pid}", "label": lbl, "exclusive": True, "admin_priority": False,
+            "online": 1, "total": 1, "gpus": 1, "free_gpus": 1, "sched_free_gpus": 1, "max_free_gpus": 1,
+            "running": 0, "queued": len(items), "members": ["boss"] if owner else ["alice", "bob"],
+            "member_weights": {}, "hosts": [{"id": hid, "label": hlbl, "online": True, "gpus": 1, "free_gpus": 1, "running": 0, "queued": len(items)}],
+            "queue": {"lists": 1 if items else 0, "claims": {}, "backlog": len(items), "queued_total": len(items), "items": list(items), "items_total": len(items)},
+        }
+        if owner:
+            row.update(owner=owner, can_manage=True)
+        if limit:
+            row["max_job_min"] = limit
+        if st:
+            row["job_limit_status"] = st
+        return row
+    d["pool"] = {
+        "unique_queued": 2,
+        "pools": [
+            _mk_pool("pool-limit-4h", "限长 4h 池", "srv-l1", "限长节点 1", limit=240, st="active"),
+            _mk_pool("pool-limit-custom", "限长自定义池", "srv-l2", "限长节点 2", limit=90, st="pending", items=[skip_item, unk_item]),
+            _mk_pool("pool-limit-upg", "待升级池", "srv-l3", "限长节点 3", limit=120, st="upgrade"),
+            _mk_pool("pool-limit-err", "异常池", "srv-l4", "限长节点 4", limit=60, st="error"),
+            _mk_pool("pool-open", "常规不限池", "srv-l5", "常规节点 1", items=[open_item]),
+            _mk_pool("pool-priv-nolimit", "本人私有池", "srv-pv", "私人节点", owner="boss"),
+        ],
+    }
+    d["projects"] = [
+        {
+            **d["projects"][0], "id": "proj-a", "title": "项目 A", "owner": "alice",
+            "compute": {
+                "pools": ["pool-limit-4h", "pool-limit-custom", "pool-open"],
+                "pool_job_limits": {"pool-limit-4h": 240, "pool-limit-custom": 90},
+                "pool_groups": [["pool-limit-4h", "pool-open"]],
+                "joint_groups": [["pool-limit-4h", "pool-open"]],
+                "pool_auto": "joint",
+            },
+        },
+    ]
+    return d
+
+
+def project_pool_limit() -> dict:
+    """共有池单格时长上限项目页合成快照（含超限与缺依据阻塞任务）。"""
+    p = project()
+    base_host = next(h for h in p["hosts"] if h.get("id") == "srv-h")
+    p["hosts"] = [
+        {"id": "domain", "label": "同共享盘", "ok": True, "pool": True},
+        {**base_host, "id": "srv-l1", "label": "限长节点 1", "pool_id": "pool-limit-4h", "pool_label": "限长 4h 池"},
+    ]
+    p["lanes"] = [
+        {"id": "lane-lim", "host": "domain", "label": "限长队列", "type": "gpu_queue", "root": "/shared/proj-a", "queue": "jobs/lim.txt",
+         "shared": "domain", "joint": "jreg-lim", "pools": ["pool-limit-4h"], "stale": False, "alive": True, "total": 2, "done": 0, "unfinished": 2, "running_n": 0, "par": 1},
+    ]
+    p["jobs"] = [
+        {"id": "j_too_long", "lane": "lane-lim", "group": None, "hold": False, "status": "queued", "gpu_n": 1,
+         "nofit_reason": "job_too_long", "blocked_why": "预计运行 180 分钟，超过本池单格上限 60 分钟",
+         "dur_min": 180, "est_min": 180, "dur_src": "清单估时"},
+        {"id": "j_time_unknown", "lane": "lane-lim", "group": None, "hold": False, "status": "queued", "gpu_n": 1,
+         "nofit_reason": "job_time_unknown", "dur_min": None, "est_min": None, "dur_src": None},
+    ]
+    p["groups"] = []
+    p["alerts"] = []
+    return p
+
+
+def pool_limit_expand_preview() -> dict:
+    """含受限池的存量扩池预览合成数据。"""
+    return {
+        "limit": 20,
+        "items": [
+            {"project": "proj-a", "pool": "pool-open", "root": "/example/proj-a", "jobs": "exp_lim.txt",
+             "target_pools": ["pool-open", "pool-limit-4h"], "limits": {"pool-limit-4h": 240},
+             "auto_expand": False, "revision": "rev-lim-1", "status": "ready", "reason": "所有待跑任务均存在合规池"},
+            {"project": "proj-a", "pool": "pool-limit-4h", "root": "/example/proj-a", "jobs": "exp_skip.txt",
+             "target_pools": ["pool-limit-4h"], "limits": {"pool-limit-4h": 240},
+             "auto_expand": False, "revision": None, "status": "skipped", "reason": "请填写 est_min 或选择不限时长的算力池"},
+        ],
+    }
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
@@ -5109,4 +5223,6 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "records_maintenance": records_maintenance,
          "overview_joint": overview_joint, "project_joint": project_joint,
          "overview_share_group": overview_share_group,
+         "overview_pool_limit": overview_pool_limit, "project_pool_limit": project_pool_limit,
+         "pool_limit_expand_preview": pool_limit_expand_preview,
          "overview_vram_unacct": overview_vram_unacct, "project_vram_unacct": project_vram_unacct}
