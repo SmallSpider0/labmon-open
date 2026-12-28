@@ -313,11 +313,17 @@ class _FleetFixture:
 
 class FleetLogicTest(_FleetFixture, SmallTest):
     def _renew_wait_view(self, *, jobs=1, left=36000, eta=None, res=None, proc=None, lw=False,
-                         fatal=False, expired=False, failed=False, stagger=False, expected_key=None):
+                         fatal=False, expired=False, failed=False, stagger=False, expected_key=None,
+                         pooled=True, mine=True, ignore_mine_lw=False):
         from labmon import users as U
         now = 1_800_000_000
         end = now + left
         c = dict(cfg(LOCAL_URL), auto_renew=True, auto_renew_h=24, force_warn_min=60)
+        c["auto_renew_ignore_mine_lw"] = ignore_mine_lw
+        slot = {**c["servers"][0], "id": "a", "mine": mine}
+        if not mine:
+            slot["borrow_since"] = now - 3600
+        pools = {"p": {"hosts": ["a", "b"]}} if pooled else {}
         running = [{"name": f"j{i}", "prog": {"eta_ts": end + eta} if eta is not None else {}} for i in range(jobs)]
         status = {"t": now, "running": running, "gpu_procs": [proc] if proc else []}
         host = {"id": "a", "worker_up": True, "lease_end": end, "status": status, "lw": {"risk": lw}}
@@ -329,8 +335,8 @@ class FleetLogicTest(_FleetFixture, SmallTest):
             rst["res"]["b"] = {"mode": "drain", "state": "waiting"}
         if failed:
             FO._finish_auto_try("a", end, "gentle", ok=False, err="拒绝", t=now)
-        with unittest.mock.patch.object(FB, "slots", return_value=[{**c["servers"][0], "id": "a", "mine": True}]), \
-             unittest.mock.patch.object(FO, "_pools_safe", return_value={"p": {"hosts": ["a", "b"]}}), \
+        with unittest.mock.patch.object(FB, "slots", return_value=[slot]), \
+             unittest.mock.patch.object(FO, "_pools_safe", return_value=pools), \
              unittest.mock.patch.object(FO, "session", return_value={"logged_in": True, "state": "expired" if expired else "ok"}), \
              unittest.mock.patch.object(R, "state", return_value=rst):
             ops = FO.view(c, hosts=[host], t=now, keep_i18n=True)
@@ -365,6 +371,21 @@ class FleetLogicTest(_FleetFixture, SmallTest):
                 _, actual = self._renew_wait_view(eta=(hours - 10) * 3600, res=res, expected_key=key)
                 self.assertEqual(actual, quiet)
 
+    def test_renew_wait_local_writes(self):
+        """正常等待沿用温和续租的本地盘策略，不可自愈的依赖始终告警。"""
+        for args, expected in (
+            ({}, ["a"]),
+            ({"fatal": True}, []),
+            ({"pooled": False, "ignore_mine_lw": True}, ["a"]),
+            ({"pooled": False, "ignore_mine_lw": True, "fatal": True}, []),
+            ({"pooled": False, "ignore_mine_lw": False}, []),
+            ({"pooled": False, "mine": False, "ignore_mine_lw": True}, []),
+        ):
+            with self.subTest(args=args):
+                why, quiet = self._renew_wait_view(lw=True, **args)
+                self.assertIn("在跑任务", why)
+                self.assertEqual(quiet, expected)
+
     def test_renew_wait_alert(self):
         for jobs in (1, 2, 4):
             why, quiet = self._renew_wait_view(jobs=jobs, eta=1)
@@ -373,7 +394,7 @@ class FleetLogicTest(_FleetFixture, SmallTest):
         for args in ({"res": {"interrupt": ["j0"]}}, {"res": {"state": "held"}},
                      {"res": {"late": [{"name": "j0", "eta": 1_800_036_001}]}},
                      {"proc": {"owner": "other"}}, {"proc": {"owner": "unknown"}},
-                     {"left": 3600, "res": {}, "eta": -600}, {"lw": True}, {"fatal": True},
+                     {"left": 3600, "res": {}, "eta": -600}, {"fatal": True},
                      {"expired": True}, {"failed": True}):
             with self.subTest(args=args):
                 why, quiet = self._renew_wait_view(**args)
