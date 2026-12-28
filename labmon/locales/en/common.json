@@ -1543,5 +1543,19 @@
   "maint_ev_state": "State {before} -> {after}",
   "maint_ev_result": "Result: {result}",
   "maint_ev_reason": "Reason: {reason}",
-  "maint_ev_opid": "Operation ID: {id}"
+  "maint_ev_opid": "Operation ID: {id}",
+  "per_host_limit": "≤{n}/host",
+  "per_host_par_compact": "{run}/{par} · ≤{n}/h",
+  "per_host_tip": "At most {n} concurrent rows per host",
+  "per_host_total_badge": "Total≤{n}",
+  "per_host_total_tip": "At most {n} concurrent rows across the queue",
+  "per_host_lbl": "Per-host cap (optional)",
+  "per_host_ph": "Unlimited",
+  "per_host_hint": "Leave blank to keep, 0 to clear, range 1–{max}",
+  "per_host_hint_new": "Blank or 0 for unlimited, range 1–{max}",
+  "per_host_bad": "Per-host cap must be 0 or an integer in 1–{max}",
+  "per_host_par_bad": "Concurrency must be an integer in 1–{max}",
+  "per_host_cap_warn": "Some workers lack per_host1. Upgrade workers before setting a limit (0 to clear is always allowed).",
+  "per_host_cap_unsup": "This queue type does not support per-host limits.",
+  "per_host_clear_sum": "Clear per-host cap"
 }

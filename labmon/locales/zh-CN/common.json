@@ -1543,5 +1543,19 @@
   "maint_ev_state": "状态 {before} → {after}",
   "maint_ev_result": "结果：{result}",
   "maint_ev_reason": "原因：{reason}",
-  "maint_ev_opid": "操作编号：{id}"
+  "maint_ev_opid": "操作编号：{id}",
+  "per_host_limit": "每机≤{n}",
+  "per_host_par_compact": "{run}/{par} · 机≤{n}",
+  "per_host_tip": "每台主机同时最多认领 {n} 行",
+  "per_host_total_badge": "总≤{n}",
+  "per_host_total_tip": "全清单同时最多运行 {n} 行",
+  "per_host_lbl": "每机上限（可选）",
+  "per_host_ph": "不限",
+  "per_host_hint": "留空保持不变，填 0 清除上限，范围 1–{max}",
+  "per_host_hint_new": "留空或 0 不限，范围 1–{max}",
+  "per_host_bad": "每机上限需为 0 或 1–{max} 的整数",
+  "per_host_par_bad": "并行数需为 1–{max} 的整数",
+  "per_host_cap_warn": "部分执行端未声明 per_host1，设置上限前请先升级 worker（填 0 清除不受限）。",
+  "per_host_cap_unsup": "该队列类型不支持每机上限。",
+  "per_host_clear_sum": "清除每机上限"
 }

@@ -613,14 +613,33 @@ function sharedRunHosts(l) {
 }
 const parTag = l => {
   if (isSharedWait(l)) { const n = rowJobs(l, l.host).length; return n ? t("member.page_par_wait_n", {n}) : t("member.page_par_wait"); }
-  if (l.par > 1 && !l.away) {
-    const sh = l.shared ? sharedRunHosts(l) : [];
-    return t("member.page_par_n", {run: l.running_n || 0, par: l.par}) + (sh.length >= 2 ? t("member.page_par_hosts", {n: sh.length}) : "");
+  if (!l.away) {
+    const ph = queuePerHostValue(l.per_host), phPart = queuePerHostPart(ph);
+    if (l.par > 1) {
+      const sh = l.shared ? sharedRunHosts(l) : [];
+      return t("member.page_par_n", {run: l.running_n || 0, par: l.par}) + (sh.length >= 2 ? t("member.page_par_hosts", {n: sh.length}) : "") + phPart;
+    }
+    if (ph != null) return queuePerHostText(ph);
   }
   return isEphLane(l) && l.running_n > 1 ? t("member.page_par_eph", {n: l.running_n}) : "";
 };
 const laneTail = (l, two) => l.shared && l.away ? ""
   : (parTag(l) && !two ? t("member.page_paren", {text: parTag(l)}) : "") + (l.away ? t("member.page_lane_away_tail") : l.returned ? t("member.page_lane_ret_tail") : "");
+// 副行并发标签字号 10px（约为正文 11.5px 的 0.87 倍），按左栏可用宽逐级退让（省「· N 台」→ 紧凑数字格式 → 中间截断），保住并发与每机数字且绝不侵入右侧任务条
+function parTagFit(l, px) {
+  const full = parTag(l);
+  const maxTextW = px * 1.15;
+  if (!full || textW(full) <= maxTextW) return full;
+  const ph = queuePerHostValue(l.per_host);
+  if (!isSharedWait(l) && !l.away && l.par > 1 && ph != null) {
+    const noHosts = t("member.page_par_n", {run: l.running_n || 0, par: l.par}) + queuePerHostPart(ph);
+    if (textW(noHosts) <= maxTextW) return noHosts;
+    const short = t("common.per_host_par_compact", {run: l.running_n || 0, par: l.par, n: ph});
+    if (textW(short) <= maxTextW) return short;
+    return fit(short, maxTextW);
+  }
+  return fit(full, maxTextW);
+}
 // 并发车道与并行清单（#147、#178、#143、#1614）：统一按真实时间区间走 tlPack 稳定分道（上限 10 道），
 // par 仅用于车道标签与调度提示，不再决定是否跳过分道（即使 par=1 出现多条并发任务也诚实分道展示）。
 // 4–5 道 66px，超 4 道步长 12px（条高 9px、几何间距 3px，扣 1.3px 运行描边净空 1.7px）且条上不写字；
@@ -703,18 +722,20 @@ function laneLab(l, gs, y, h, c, pk, dcArg = null) {
   const runHosts = l.shared && !l.away && !isSharedWait(l) ? sharedRunHosts(l) : [];
   const laneWhy = !l.done_lane && Array.isArray(l.eta_reasons) && l.eta_reasons.length ? l.eta_reasons.map(etaReasonText).filter(Boolean).join(t("member.page_semi_sep")) : "";
   const lc = laneCounts(l);
+  const phTip = queuePerHostValue(l.per_host) != null ? "\n" + t("common.per_host_tip", {n: queuePerHostValue(l.per_host)}) : "";
   const lt = l._hist ? t("member.page_tl_hist_lane_tip", {lane: laneName(l, D.hosts)})
     : l.eph_spec ? t("member.page_lane_eph_tip", {host: hostOf(l.host).label || l.host, inst: [...new Set(l.inst.values())].join(t("member.page_list_sep")), done: lc.done, total: lc.total}) + (l.failed ? t("member.page_tl_cl_fail_sfx", {n: l.failed}) : "")
     : l.shared && l.away ? (() => {
         const rn = js.filter(j => j.status === "running").length, dn = js.filter(j => j.status === "done").length, fn = js.filter(j => j.status === "failed").length;
         const W = sharedWhat(l.shared);
-        return t("member.page_lane_sh_away_tip", {lane: laneName(l, D.hosts), name: W.name, host: hostOf(l.away).label || l.away, groups: laneGroups(js).map(g => GROUPS[g]?.label || g).join(t("member.page_list_sep")) || "—", rn, dn, fn: fn ? t("member.page_tl_cl_fail_sfx", {n: fn}) : "", done: lc.done, total: lc.total, all: W.all, par: l.par || 1});
+        return t("member.page_lane_sh_away_tip", {lane: laneName(l, D.hosts), name: W.name, host: hostOf(l.away).label || l.away, groups: laneGroups(js).map(g => GROUPS[g]?.label || g).join(t("member.page_list_sep")) || "—", rn, dn, fn: fn ? t("member.page_tl_cl_fail_sfx", {n: fn}) : "", done: lc.done, total: lc.total, all: W.all, par: l.par || 1}) + phTip;
       })()
     : isSharedWait(l) ? t("member.page_lane_sh_wait_tip", {lane: laneName(l, D.hosts), n: js.length, state: laneState(l)}) + (l.eta_ts ? "\n" + t("member.page_lane_sh_eta", {eta: etaRangeText(l.eta_ts, laneEtaHi(l))}) : "") + (laneWhy ? "\n" + t("member.page_done_reasons_note", {list: laneWhy}) : "")
     : l.away ? t("member.page_lane_away_tip", {lane: laneName(l, D.hosts), id: l.id, q: l.queue ? " · " + l.queue : "", to: hostOf(l.host).label || l.host, from: hostOf(l.away).label || l.away})
     : t("member.page_lane_tip_hdr", {lane: laneName(l, D.hosts), id: l.id, q: l.queue ? " · " + l.queue : "", groups: laneGroups(js).map(g => GROUPS[g]?.label || g).join(t("member.page_list_sep")) || "—", done: lc.done, total: lc.total, queued: js.filter(j => j.status === "queued").length}) + (l.failed ? t("member.page_tl_cl_fail_sfx", {n: l.failed}) : "") + "\n"
-      + (l.shared ? t("member.page_lane_sh_desc", {name: sharedWhat(l.shared).name, who: sharedWhat(l.shared).who, all: sharedWhat(l.shared).all, par: l.par || 1, run: l.running_n || 0}) + (runHosts.length ? "\n" + t("member.page_lane_sh_dist", {list: runHosts.map(([hid, cnt]) => `${hostShort(hostOf(hid))} ${cnt}`).join(t("member.page_list_sep"))}) : "") + t("member.page_lane_sh_order") + "\n"
-        : l.par > 1 ? t("member.page_lane_par_desc", {par: l.par, run: l.running_n || 0}) + "\n" : "")
+      + (l.shared ? t("member.page_lane_sh_desc", {name: sharedWhat(l.shared).name, who: sharedWhat(l.shared).who, all: sharedWhat(l.shared).all, par: l.par || 1, run: l.running_n || 0}) + (runHosts.length ? "\n" + t("member.page_lane_sh_dist", {list: runHosts.map(([hid, cnt]) => `${hostShort(hostOf(hid))} ${cnt}`).join(t("member.page_list_sep"))}) : "") + t("member.page_lane_sh_order") + (phTip ? phTip + "\n" : "\n")
+        : l.par > 1 ? t("member.page_lane_par_desc", {par: l.par, run: l.running_n || 0}) + (phTip ? phTip + "\n" : "\n")
+        : phTip ? t("common.per_host_tip", {n: queuePerHostValue(l.per_host)}) + "\n" : "")
       + laneState(l)
       + (l.eta_ts ? "\n" + t("member.page_lane_eta", {eta: etaRangeText(l.eta_ts, laneEtaHi(l))}) + (l.has_hold ? t(holdGuess(js) ? "member.page_lane_hold_guess" : "member.page_lane_hold_dep") : "") + (l.overrun ? t("member.page_lane_over_sfx") : "") : "")
       + (laneWhy ? "\n" + t("member.page_done_reasons_note", {list: laneWhy}) : "")
@@ -725,11 +746,18 @@ function laneLab(l, gs, y, h, c, pk, dcArg = null) {
   const dc = l._hist ? "var(--faint)" : l.shared && l.away ? (js.some(j => j.status === "running") ? "var(--ok)" : "var(--faint)") : l.away ? "var(--ok)" : l.eph_spec || l.returned ? "var(--faint)" : l.paused || l.holding ? "var(--warn)" : hasRun ? "var(--ok)" : l.waiting ? "var(--warn)" : l.alive || l.managed && l.unfinished ? "var(--ok)" : l.unfinished && l.started !== false ? "var(--bad)" : "var(--faint)";
   // 车道名缩进挂在主机表头下面，一行；跑的计划项是标签栏右端的小圆点（各车道对齐，最多 4 个），名字见悬停。
   // 车道名放不下时圆点收成一个点加个数，车道名按 laneFit 截（留住「车道 N · 」与清单名的头尾，#108）
-  const two = pk.n > 1 && !!parTag(l), ly = y + 12 + 4, tail = laneTail(l, two), full = laneLabel(l) + tail;
-  const fold = gs.length > 1 && textW(full) > c.L - 24 - 7 * Math.min(4, gs.length), ds = fold ? gs.slice(0, 1) : gs.slice(0, 4);
+  const two = pk.n > 1 && !!parTag(l), ly = y + 12 + 4;
+  let tail = laneTail(l, two);
+  const full0 = laneLabel(l) + tail;
+  const fold = gs.length > 1 && textW(full0) > c.L - 24 - 7 * Math.min(4, gs.length), ds = fold ? gs.slice(0, 1) : gs.slice(0, 4);
   const room = c.L - 24 - (fold ? 7 + 6.6 * String(gs.length).length : 7 * ds.length);
+  // 单行窄屏空间放不下车道名 + 新增「(每机≤M)」时，优先保住车道名（悬停保留完整每机上限）
+  if (!two && !isSharedWait(l) && !l.away && !(l.par > 1) && queuePerHostValue(l.per_host) != null && textW(full0) > room) {
+    tail = l.returned ? t("member.page_lane_ret_tail") : "";
+  }
+  const subTag = two ? parTagFit(l, Math.max(24, c.L - 24)) : "";
   s += `<g ${tip(lt)}><circle cx="10" cy="${ly - 4}" r="3.5" fill="${dc}"/>
-    <text class="lab" x="18" y="${ly}">${esc(laneFit(l, room, tail))}</text>${two ? `<text x="18" y="${ly + 14}" style="font-size:10px;fill:var(--muted)">${esc(parTag(l))}</text>` : ""}
+    <text class="lab" x="18" y="${ly}">${esc(laneFit(l, room, tail))}</text>${subTag ? `<text x="18" y="${ly + 14}" style="font-size:10px;fill:var(--muted)">${esc(subTag)}</text>` : ""}
     ${fold ? `<circle cx="${room + 25}" cy="${ly - 4}" r="2.5" fill="${gcolor(gs[0])}"/><text x="${room + 29}" y="${ly}" style="font-size:9.5px;fill:var(--muted)">${gs.length}</text>`
       : ds.map((g, k) => `<circle cx="${c.L - 8 - 7 * (ds.length - 1 - k)}" cy="${ly - 4}" r="2.5" fill="${gcolor(g)}"/>`).join("")}</g>`;
   if ((l.away && !l.shared) || c.R <= 20) return s;

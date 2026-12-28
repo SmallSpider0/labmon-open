@@ -507,3 +507,4 @@ a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 .joint-hint { margin: 6px 0; padding: 6px 10px; border-radius: 7px; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line)); background: color-mix(in srgb, var(--warn) 10%, var(--card)); color: var(--fg); }
 .joint-hint.is-blocked { border-color: color-mix(in srgb, var(--bad) 42%, var(--line)); background: color-mix(in srgb, var(--bad) 9%, var(--card)); }
 .j-blk { margin-top: 2px; color: var(--warn); overflow-wrap: anywhere; white-space: normal; line-height: 1.4; }
+.j-blk.is-info { color: var(--muted); }

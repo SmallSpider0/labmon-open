@@ -3426,5 +3426,19 @@
   "page_exec_pool_done": "{pool}",
   "page_exec_pool_host_done": "{pool} · {host}",
   "page_joint_lane_tip": "Joint queue: {pools} (single lane view; actual placement reflects execution results)",
-  "pool_limit_sfx": " (≤ {dur})"
+  "pool_limit_sfx": " (≤ {dur})",
+  "proj_reg_par_btn": "Limits",
+  "proj_reg_par_tip": "Edit total concurrency and per-host cap for this queue",
+  "proj_reg_par_title": "Concurrency limits: {jobs}",
+  "proj_reg_par_fld": "Total concurrency (par)",
+  "proj_reg_par_ph": "Leave blank to keep",
+  "proj_reg_par_noop": "No concurrency changes to save",
+  "proj_reg_par_ok": "Updated {jobs}: {summary}.",
+  "proj_reg_par_chg_par": "par {old}→{val}",
+  "proj_reg_par_set_par": "par={val}",
+  "proj_reg_par_chg_ph": "per-host {old}→{val}",
+  "proj_reg_par_none": "unlimited",
+  "proj_qn_ok_per_host": " Per-host cap: {val}.",
+  "proj_qn_more_add": "Optional ({summary})",
+  "proj_qn_more_add_def": "Per-host cap"
 }

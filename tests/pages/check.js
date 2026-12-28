@@ -36,6 +36,7 @@ const MODULES = [
   "./checks/joint.js",
   "./checks/share_group.js",
   "./checks/pool_limit.js",
+  "./checks/per_host.js",
   "./checks/maintenance.js",
 ];
 

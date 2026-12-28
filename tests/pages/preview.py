@@ -64,7 +64,8 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "host_maint": ("overview_host_maint", "project", "records", "project_events"),     # #1369：主机优雅维护全状态（待重启风险、预约、排空、熔断与管理抽屉）双视角预览
          "vram_unacct": ("overview_vram_unacct", "project_vram_unacct", "records", "project_events"),     # #1443 PR 3b：逐卡显存归属（unknown / external / unavailable）同框对照预览
          "auth_scope": ("overview_auth_scope", "project_auth_scope_ro", "records", "project_events"),     # #1750 PR-2：管理员两层只读排障、他人项目抽屉与只读个人机/私有池预览
-         "joint": ("overview_joint", "project_joint", "records", "project_events")}     # #1819 PR-4：同共享盘多算力池联合认领预览
+         "joint": ("overview_joint", "project_joint", "records", "project_events"),     # #1819 PR-4：同共享盘多算力池联合认领预览
+         "per_host": ("overview_per_host", "project_per_host", "records", "project_events")}     # #1861 PR-2：清单单机并发上限预览
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来
@@ -257,7 +258,15 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
              "worker_home": "/root/data1/labmon", **({"users": ["amy"]} if h["id"] != "brw2-a" else {})}
             for idx, h in enumerate(snap.get("hosts") or []) if isinstance(h, dict) and h.get("id")
         ]
+    elif kind == "per_host":
+        # per_host 预览给普通用户 amy 开放东/西两节点与同盘两池，方便完整验收调并发、缺能力提示与新建清单折栏
+        hosts = [
+            {"id": h["id"], "label": h.get("label") or h["id"], "ssh": f"root@192.0.2.{20 + idx}", "port": 15300 + idx,
+             "worker_home": "/shared", "users": ["amy"]}
+            for idx, h in enumerate(snap.get("hosts") or []) if isinstance(h, dict) and h.get("id")
+        ]
     snap_pools = (snap.get("pool") or {}).get("pools") or []
+    pm_home = "/shared" if kind == "per_host" else "/root/data1/labmon"
     pm_mock = {
         p["id"]: {
             "id": p["id"], "host_id": p["host_id"], "label": p["label"],
@@ -266,11 +275,11 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
             "members": list(p.get("members") or []),
             "member_weights": dict(p.get("member_weights") or {}),
             "exclusive": bool(p.get("exclusive")),
-            "worker_home": "/root/data1/labmon",
+            "worker_home": pm_home,
         }
         for p in snap_pools if isinstance(p, dict) and p.get("id")
     }
-    if kind == "joint":
+    if kind in ("joint", "per_host"):
         # 联合预览普通用户 amy 具备同盘两池成员资格（pool-east/pool-west），他人项目 proj-b 与未授权池继续隔离。
         for _pid in ("pool-east", "pool-west"):
             if _pid in pm_mock and "amy" not in pm_mock[_pid]["members"]:
@@ -302,7 +311,17 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
                     preview_active_hosts.append({"id": hid, "label": hid, "ssh": f"root@192.0.2.{100 + len(known_ids)}",
                                                  "storage_id": dom_id, "shared": f"/data/{dom_id}"})
                     known_ids.add(hid)
-    with patch.object(U, "user_hosts", return_value=hosts), patch.object(U, "active_hosts", return_value=preview_active_hosts), patch.object(CF, "pools", return_value=pm_mock):
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(U, "user_hosts", return_value=hosts))
+        stack.enter_context(patch.object(U, "active_hosts", return_value=preview_active_hosts))
+        stack.enter_context(patch.object(CF, "pools", return_value=pm_mock))
+        if kind == "per_host":
+            # U.me 使用 users 模块顶部导入的 pools，离线预览无 joint.json 索引，补齐两处桩使普通用户 amy 可完整验收
+            stack.enter_context(patch.object(U, "pools", return_value=pm_mock))
+            stack.enter_context(patch.object(U, "_joint_views", return_value={
+                "jreg-a": {"joint": "jreg-a", "pools": ["pool-east", "pool-west"], "joint_state": "active"},
+            }))
         acc = U.access(ident, snap) if ident.role != "admin" else None
         snap, me = U.view(ident, snap, acc, lite=use_lite), U.me(ident, entry)
         if use_lite:

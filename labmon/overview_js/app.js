@@ -914,6 +914,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.classList?.contains("when-in")) whenInput(e.target);
   if (e.target.dataset?.cf && e.target.type !== "checkbox") cfgInput(e.target, "input");
   if (e.target.dataset?.qnf) return qnInput(e.target);
+  if (e.target.dataset?.regpar && POP?.k === "rpar") { POP[e.target.dataset.regpar] = e.target.value; POP.err = null; return; }
   if (e.target.dataset?.extf && e.target.type !== "checkbox") extInput(e.target, "input");
   if (e.target.dataset?.upickQ) userPickerSearch(e.target);
   if (e.target.dataset?.plf && e.target.type !== "checkbox") poolInput(e.target, "input");
@@ -1000,6 +1001,11 @@ document.addEventListener("toggle", e => {
   if (e.target.matches?.("details[data-qn-fold]")) {
     const pid = e.target.dataset.qnFold;
     if (pid && typeof QN !== "undefined" && QN[pid]) QN[pid].open = e.target.open;
+    return;
+  }
+  if (e.target.matches?.("details[data-rgfold]") && typeof RG_OPEN !== "undefined") {
+    const k = e.target.dataset.rgfold;
+    if (k) { if (e.target.open) RG_OPEN.add(k); else RG_OPEN.delete(k); }
     return;
   }
   if (e.target.matches?.("details[data-pfold]")) {

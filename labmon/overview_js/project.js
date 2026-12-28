@@ -24,15 +24,56 @@ function regState(L) {
     : `<span class="sm mut" ${tip(t("member.proj_reg_unk_tip"))}>—</span>`;
 }
 const regGpus = q => q.gpus == null || q.gpus === "" ? "" : [].concat(q.gpus).join(",");
-// 一条登记的一行（项目抽屉「展开」里，只读）：车道名、清单、状态，停法、限定卡、登记时刻
+// 一条登记此刻的候选执行端主机（能力提示用，只读；纯池/无状态时返回空数组交后端权威校验）
+function regPerHostTargets(x, q) {
+  const hosts = Array.isArray(D?.hosts) ? D.hosts : [];
+  if (x.state === "active") return hosts.filter(h => h.id === x.host && !h.returned);
+  if (x.state === "pool") {
+    if (x.host === DOMAIN_ID) {
+      const pools = Array.isArray(q?.pools) ? q.pools : [];
+      if (q?.joint && pools.length) return hosts.filter(h => !h.returned && pools.includes(h.pool_id));
+      return hosts.filter(h => !h.returned && !h.standalone && !isAgentHost(h) && !isMemberHost(h) && (!x.home || nrm(h.home || h.worker_home) === nrm(x.home)));
+    }
+    const pid = x.host.startsWith("pool:") ? x.host.slice(5) : x.host;
+    return hosts.filter(h => !h.returned && h.pool_id === pid);
+  }
+  return [];
+}
+function regParPopHtml(x, q, p, lim) {
+  if (!LIVE || !canWrite(p.id) || !canUseHost(x.host) || x.state === "returned" || x.state === "unlisted") return "";
+  const hostObj = x.state === "active" ? D.hosts.find(e => e.id === x.host) : null;
+  if (hostObj && isEphemeralHost(hostObj)) return "";
+  const id = regId(x, q), open = popIs("rpar", id);
+  const da = `data-h="${esc(x.host)}" data-p="${esc(p.id)}" data-root="${esc(q.root || "")}" data-jobs="${esc(q.jobs || "")}"`;
+  const btn = `<button type="button" class="btn mini-btn rg-par-btn" data-reg="par" ${da} ${tip(t("member.proj_reg_par_tip"))}>${esc(t("member.proj_reg_par_btn"))}</button>`;
+  if (!open) return popConfirm(btn, false, "", "");
+  const cap = queuePerHostCapCheck(regPerHostTargets(x, q));
+  const phVal = String(POP.perHost ?? "").trim();
+  const showCapWarn = !cap.ready && phVal !== "0";
+  const body = `<div class="rg-par-pop">`
+    + `<div class="sm"><b>${esc(t("member.proj_reg_par_title", {jobs: q.jobs}))}</b></div>`
+    + `<label class="qn-fld"><span class="sm mut">${esc(t("member.proj_reg_par_fld"))}</span>`
+    + `<input type="number" min="1" max="${QUEUE_PAR_MAX}" step="1" class="ain" data-regpar="par" value="${esc(POP.par ?? "")}" placeholder="${esc(t("member.proj_reg_par_ph"))}"${POP.busy ? " disabled" : ""}></label>`
+    + `<label class="qn-fld"><span class="sm mut">${esc(t("common.per_host_lbl"))}</span>`
+    + `<input type="number" min="0" max="${QUEUE_PAR_MAX}" step="1" class="ain" data-regpar="perHost" value="${esc(POP.perHost ?? "")}" placeholder="${esc(t("common.per_host_ph"))}"${POP.busy ? " disabled" : ""}></label>`
+    + `<div class="sm mut qn-note">${esc(t("common.per_host_hint", {max: QUEUE_PAR_MAX}))}</div>`
+    + (showCapWarn ? `<div class="sm qn-warn qn-note" data-per-host-warn="1">${esc(cap.warn)}</div>` : "")
+    + (POP.err ? `<div class="rn-err" role="alert">${esc(POP.err)}</div>` : "")
+    + `</div>`;
+  const go = `<button type="button" class="btn pri" data-reg="pargo" ${da}${POP.busy ? " disabled" : ""}>${esc(POP.busy ? t("member.proj_working") : t("common.save"))}</button>`;
+  return popConfirm(btn, true, body, go, true);
+}
+// 一条登记的一行（项目抽屉「展开」里）：车道名、清单、并发上限与每机上限、状态，停法、限定卡、登记时刻与调并发入口
 function regRow(x, q, p) {
-  const L = regLeft(x, q, p), so = stopText(q.stop), gp = regGpus(q);
+  const L = regLeft(x, q, p), lim = queueLimitsOf(x, q, L.ln), limHtml = queueLimitBadgesHtml(lim.par, lim.perHost);
+  const so = stopText(q.stop), gp = regGpus(q);
   const name = L.ln ? `<b>${esc(L.ln.label)}</b>` : `<span class="mut" ${tip(t("member.proj_reg_next_poll_tip"))}>${esc(t("member.proj_reg_next_poll"))}</span>`;
   const jPools = Array.isArray(q.pools) && q.pools.length ? q.pools : (Array.isArray(L.ln?.pools) ? L.ln.pools : []);
   const jBadge = (q.joint || L.ln?.joint) ? ` <span class="badge b-acc tag-sm joint-lane-badge" data-joint-lane="1">${esc(jointLaneLabel(jPools, D.pool?.pools))}</span>` : "";
   const jHint = jointHintHtml(q.joint_hint || L.ln?.joint_hint, q.joint_state || L.ln?.joint_state);
   const ex = [so ? esc(so) : "", gp ? esc(t("member.proj_reg_gpus", {gpus: gp})) : "", q.added ? esc(t("member.proj_reg_added", {at: q.added})) : ""].filter(Boolean);
-  return `<div class="rg-row"><span class="ln">${name}${jBadge}</span><span class="rq"><code>${esc(nrm(q.root))}/<b>${esc(q.jobs)}</b></code></span><span class="rs">${regState(L)}</span>`
+  const parPop = regParPopHtml(x, q, p, lim);
+  return `<div class="rg-row"><span class="ln">${name}${jBadge}</span><span class="rq"><code>${esc(nrm(q.root))}/<b>${esc(q.jobs)}</b></code></span>${limHtml ? `<span class="rg-lim">${limHtml}</span>` : ""}<span class="rs">${regState(L)}</span>${parPop}`
     + (ex.length ? `<span class="sm mut rx">${ex.join(" · ")}</span>` : "") + (jHint ? `<div class="rg-jhint">${jHint}</div>` : "") + `</div>`;
 }
 // 一台主机上这个项目的清单按状态数（每条按 regLeft 归一类）：在跑、在等（还有没跑的）、跑完（空着）、说不出
@@ -119,12 +160,94 @@ async function regPost(act, body) {
   if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
   RMSG = j.msg; setTimeout(() => { RMSG = null; render(false); }, 60000);
 }
+function formatParReceipt(j, jobs) {
+  const parts = [];
+  if (j.old_par != null && j.par != null && j.old_par !== j.par) {
+    parts.push(t("member.proj_reg_par_chg_par", {old: j.old_par, val: j.par}));
+  } else if (j.par != null) {
+    parts.push(t("member.proj_reg_par_set_par", {val: j.par}));
+  }
+  const hadPh = j.old_per_host != null, hasPh = j.per_host != null;
+  if (hadPh || hasPh) {
+    parts.push(t("member.proj_reg_par_chg_ph", {
+      old: hadPh ? j.old_per_host : t("member.proj_reg_par_none"),
+      val: hasPh ? j.per_host : t("member.proj_reg_par_none"),
+    }));
+  }
+  return t("member.proj_reg_par_ok", {jobs, summary: parts.join(" · ")});
+}
+const RG_OPEN = new Set();                                // 用户或弹窗展开的「展开 N 条」清单分组，重绘时不自动闭合
+function regActOpenKey(x, pid) { return `${x.host}|${pid}`; }
 async function regAct(act, d) {
   if (act === "adopt") return adoptGo(d.h);
   const m = regMine(d.h, d.p);
   if (!m?.qs.length || !canWrite(d.p)) return;
-  if ((act === "rm" || act === "rmgo") && !canUseHost(d.h)) return;
-  const {x, qs} = m, id = `${x.host}\n${d.p}`, P = POP;
+  if ((act === "rm" || act === "rmgo" || act === "par" || act === "pargo") && !canUseHost(d.h)) return;
+  const {x, qs} = m, P = POP;
+  if (act === "par" || act === "pargo") {
+    const p = D.projects.find(item => item.id === d.p);
+    const q = qs.find(item => _sameQueueEntry(item, d.root, d.jobs));
+    if (!p || !q) return;
+    const id = regId(x, q), L = regLeft(x, q, p), lim = queueLimitsOf(x, q, L.ln);
+    if (act === "par") {
+      RG_OPEN.add(regActOpenKey(x, d.p));
+      popToggle("rpar", id, {
+        par: lim.par != null ? String(lim.par) : "",
+        perHost: lim.perHost != null ? String(lim.perHost) : "",
+        origPar: lim.par,
+        origPerHost: lim.perHost,
+        busy: false,
+        err: null,
+      });
+      return render(false);
+    }
+    if (!P || P.k !== "rpar" || P.id !== id || P.busy) return;
+    const body = {project: d.p, host: x.host, jobs: q.jobs};
+    if (q.root) body.root = q.root;
+    const rawPar = String(P.par ?? "").trim(), origParStr = P.origPar != null ? String(P.origPar) : "";
+    if (rawPar !== origParStr && rawPar !== "") {
+      const ckPar = parseQueueParInput(rawPar, {allowZero: false, allowEmpty: false});
+      if (!ckPar.ok) { P.err = ckPar.err; return render(false); }
+      body.par = ckPar.value;
+    }
+    const rawPh = String(P.perHost ?? "").trim(), origPhStr = P.origPerHost != null ? String(P.origPerHost) : "";
+    if (rawPh !== origPhStr) {
+      if (rawPh === "") {
+        body.per_host = 0;
+      } else {
+        const ckPh = parseQueueParInput(rawPh, {allowZero: true, allowEmpty: false});
+        if (!ckPh.ok) { P.err = ckPh.err; return render(false); }
+        body.per_host = ckPh.value;
+      }
+    }
+    if (!("par" in body) && !("per_host" in body)) {
+      P.err = t("member.proj_reg_par_noop"); return render(false);
+    }
+    P.busy = true; P.err = null; render(false);
+    try {
+      const r = await postJSON("api/queue/par", body);
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || j.error || j.ok !== true) throw new Error(j.error || (j.out || "").trim() || ("HTTP " + r.status));
+      if (Object.prototype.hasOwnProperty.call(j, "per_host")) {
+        q.per_host = j.per_host ?? null;
+        if (lim.sq) lim.sq.per_host = j.per_host ?? null;
+        if (L.ln) L.ln.per_host = j.per_host ?? null;
+      }
+      if (Object.prototype.hasOwnProperty.call(j, "par") && j.par != null) {
+        if (lim.sq) lim.sq.par = j.par;
+        if (L.ln) L.ln.par = j.par;
+      }
+      RMSG = formatParReceipt(j, q.jobs);
+      setTimeout(() => { RMSG = null; render(false); }, 60000);
+      POP = null;
+      render(false);
+      return collectNow(true, d.p);
+    } catch (e) {
+      if (POP && POP.k === "rpar" && POP.id === id) { POP.busy = false; POP.err = e.message || String(e); }
+      return render(false);
+    }
+  }
+  const id = `${x.host}\n${d.p}`;
   if (act === "mv") popToggle("rmv", id, {to: regTo(x, d.p).find(t => !t.no)?.id});
   else if (act === "rm") popToggle("rrm", id);
   else {
@@ -444,7 +567,7 @@ function qnEnsure(p) {
     st = QN[pid] = {
       open: false, poolAuto, mode: canAuto ? "auto" : "", act: "new",
       groupIdx: -1, sel: new Set(), singlePool: "",
-      jobs: "", root: "", par: "1", envFrom: "", stop: "boundary",
+      jobs: "", root: "", par: "1", perHost: "", envFrom: "", stop: "boundary",
       busy: false, err: null, msg: null, msgOut: "", msgHint: "", msgState: "",
       lastEntry: "", lastJoint: "", lastAutoExpand: null, lastPools: [],
     };
@@ -469,9 +592,35 @@ function qnEnsure(p) {
   if (st.singlePool && !singles.includes(st.singlePool)) st.singlePool = "";
   return {st, meta, groups: jointGroups, singles};
 }
-function qnCommonNewBody(p, st, parNum, extra = {}) {
+function qnSelectedPools(st, meta, groups) {
+  if (st.mode === "auto") return meta.poolGroups[0] || groups[0] || [];
+  if (st.mode === "joint" && st.groupIdx >= 0 && st.groupIdx < groups.length) {
+    const g = groups[st.groupIdx] || [];
+    return [...st.sel].filter(id => g.includes(id));
+  }
+  if (st.mode === "single" && st.singlePool) return [st.singlePool];
+  return [];
+}
+function qnPerHostCap(st, meta, groups) {
+  const pids = qnSelectedPools(st, meta, groups);
+  if (!pids.length) return {ready: true, unsupported: false, unknown: true, missing: [], warn: ""};
+  const cands = (D.hosts || []).filter(h => !h.returned && pids.includes(h.pool_id));
+  return queuePerHostCapCheck(cands);
+}
+function qnPerHostFieldHtml(st, cap, da, dis, isAdd) {
+  const phCk = parseQueueParInput(st.perHost, {allowZero: true, allowEmpty: true});
+  const phBad = !phCk.ok;
+  const showWarn = !cap.ready && String(st.perHost ?? "").trim() !== "0";
+  return `<label class="qn-fld"><span class="sm mut">${esc(t("common.per_host_lbl"))}</span>`
+    + `<input type="number" min="0" max="${QUEUE_PAR_MAX}" step="1" class="ain" data-qnf="perHost" ${da} value="${esc(st.perHost)}" placeholder="${esc(t("common.per_host_ph"))}"${dis}></label>`
+    + `<div class="sm mut qn-note">${esc(t(isAdd ? "common.per_host_hint" : "common.per_host_hint_new", {max: QUEUE_PAR_MAX}))}</div>`
+    + (phBad ? `<div class="sm qn-warn qn-note">${esc(phCk.err)}</div>` : "")
+    + (showWarn ? `<div class="sm qn-warn qn-note" data-per-host-warn="1">${esc(cap.warn)}</div>` : "");
+}
+function qnCommonNewBody(p, st, parNum, perHostVal, extra = {}) {
   const root = String(st.root || "").trim(), envFrom = String(st.envFrom || "").trim();
   const body = {project: p.id, jobs: String(st.jobs || "").trim(), par: parNum, ...extra};
+  if (perHostVal !== null) body.per_host = perHostVal;
   if (root) body.root = root;
   if (envFrom) body.env_from = envFrom;
   if (st.stop === "term") body.stop = "term";
@@ -480,16 +629,21 @@ function qnCommonNewBody(p, st, parNum, extra = {}) {
 function qnPayload(p) {
   const {st, meta, groups, singles} = qnEnsure(p);
   const jobs = String(st.jobs || "").trim(), root = String(st.root || "").trim();
-  const parNum = Number(String(st.par || "1").trim());
   if (!jobs) return {err: t("member.proj_qn_jobs_need")};
   if (st.act === "add" && !root) return {err: t("member.proj_qn_root_need")};
-  if (st.act === "new" && (!Number.isInteger(parNum) || parNum < 1)) return {err: t("member.proj_qn_par_bad")};
+  const phCk = parseQueueParInput(st.perHost, {allowZero: true, allowEmpty: true});
+  if (!phCk.ok) return {err: phCk.err};
+  const perHostVal = phCk.empty ? null : phCk.value;
+  const parCk = st.act === "new" ? parseQueueParInput(st.par, {allowZero: false, allowEmpty: false}) : {ok: true, value: 1};
+  if (!parCk.ok) return {err: parCk.err};
+  const parNum = parCk.value;
+  const addExtra = perHostVal !== null ? {per_host: perHostVal} : {};
   if (st.mode === "auto") {
     if (!meta.canAuto) return {err: qnNeedModeErr(meta.poolAuto)};
     if (st.act === "add") {
-      return {url: "api/worker/add", body: {host: "pool", project: p.id, args: [root, jobs]}, jobs, act: "add"};
+      return {url: "api/worker/add", body: {host: "pool", project: p.id, args: [root, jobs], ...addExtra}, jobs, act: "add"};
     }
-    return {url: "api/queue/new", body: qnCommonNewBody(p, st, parNum, {host: "pool"}), jobs, act: "new"};
+    return {url: "api/queue/new", body: qnCommonNewBody(p, st, parNum, perHostVal, {host: "pool"}), jobs, act: "new"};
   }
   if (st.mode === "joint") {
     if (st.groupIdx < 0 || st.groupIdx >= groups.length) return {err: t("member.proj_qn_group_need")};
@@ -497,18 +651,18 @@ function qnPayload(p) {
     const picked = [...st.sel].filter(id => g.includes(id));
     if (picked.length < 2) return {err: t("member.proj_qn_pick_need2")};
     if (st.act === "add") {
-      return {url: "api/worker/add", body: {host: DOMAIN_ID, project: p.id, args: [root, jobs], pools: picked.join(",")}, jobs, act: "add"};
+      return {url: "api/worker/add", body: {host: DOMAIN_ID, project: p.id, args: [root, jobs], pools: picked.join(","), ...addExtra}, jobs, act: "add"};
     }
-    return {url: "api/queue/new", body: qnCommonNewBody(p, st, parNum, {host: DOMAIN_ID, pools: picked}), jobs, act: "new"};
+    return {url: "api/queue/new", body: qnCommonNewBody(p, st, parNum, perHostVal, {host: DOMAIN_ID, pools: picked}), jobs, act: "new"};
   }
   if (st.mode === "single") {
     const sp = String(st.singlePool || "").trim();
     if (!sp || !singles.includes(sp)) return {err: t("member.proj_qn_single_need")};
     const host = sp.startsWith("pool:") ? sp : `pool:${sp}`;
     if (st.act === "add") {
-      return {url: "api/worker/add", body: {host, project: p.id, args: [root, jobs]}, jobs, act: "add"};
+      return {url: "api/worker/add", body: {host, project: p.id, args: [root, jobs], ...addExtra}, jobs, act: "add"};
     }
-    return {url: "api/queue/new", body: qnCommonNewBody(p, st, parNum, {host}), jobs, act: "new"};
+    return {url: "api/queue/new", body: qnCommonNewBody(p, st, parNum, perHostVal, {host}), jobs, act: "new"};
   }
   return {err: qnNeedModeErr(meta.poolAuto)};
 }
@@ -610,6 +764,8 @@ function qnBuildReceiptMsg(j, jobs, act) {
     else if (j.auto_expand === false) notes.push(t("member.proj_qn_ok_entry_fixed", {entry}));
     else notes.push(t("member.proj_qn_ok_entry", {entry}));
   }
+  if (j.per_host != null) notes.push(t("member.proj_qn_ok_per_host", {val: j.per_host}));
+  else if (j.old_per_host != null) notes.push(t("member.proj_qn_ok_per_host", {val: t("member.proj_reg_par_none")}));
   return {
     entry, jointId, pools,
     autoExpand: jointId ? null : (typeof j.auto_expand === "boolean" ? j.auto_expand : null),
@@ -638,7 +794,11 @@ function projQueueNewSec(p) {
     + `<button type="button" data-qn-act="act:new" ${da} class="${st.act === "new" ? "on" : ""}" aria-pressed="${st.act === "new" ? "true" : "false"}"${dis}>${esc(t("member.proj_qn_act_new"))}</button>`
     + `<button type="button" data-qn-act="act:add" ${da} class="${st.act === "add" ? "on" : ""}" aria-pressed="${st.act === "add" ? "true" : "false"}"${dis}>${esc(t("member.proj_qn_act_add"))}</button></div>`;
   const tgt = qnTargetHtml(p, st, meta, singles, da, dis);
+  const phRaw = String(st.perHost || "").trim();
+  const phCap = qnPerHostCap(st, meta, groups);
+  const phSum = phRaw === "0" ? t("common.per_host_clear_sum") : queuePerHostText(Number(phRaw)) || (phRaw ? phRaw : "");
   const moreParts = [];
+  if (phSum) moreParts.push(phSum);
   if (st.root) moreParts.push(nrm(st.root));
   if (st.envFrom) moreParts.push(st.envFrom);
   if (st.stop === "term") moreParts.push(t("member.proj_qn_stop_term"));
@@ -646,15 +806,19 @@ function projQueueNewSec(p) {
   const rootRow = st.act === "add"
     ? `<label class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_root_lbl"))}</span><input type="text" class="ain" data-qnf="root" ${da} value="${esc(st.root)}" placeholder="${esc(t("member.proj_qn_root_ph"))}"${dis}></label>` : "";
   const parRow = st.act === "new"
-    ? `<label class="qn-fld qn-par"><span class="sm mut">${esc(t("member.proj_qn_par_lbl"))}</span><input type="number" min="1" step="1" class="ain" data-qnf="par" ${da} value="${esc(st.par)}"${dis}></label>` : "";
+    ? `<label class="qn-fld qn-par"><span class="sm mut">${esc(t("member.proj_qn_par_lbl"))}</span><input type="number" min="1" max="${QUEUE_PAR_MAX}" step="1" class="ain" data-qnf="par" ${da} value="${esc(st.par)}"${dis}></label>` : "";
+  const phField = qnPerHostFieldHtml(st, phCap, da, dis, st.act === "add");
   const optFold = st.act === "new"
-    ? `<details class="dfold qn-opt"${moreParts.length ? " open" : ""}><summary class="sm mut">${esc(t("member.proj_qn_more_lbl", {summary: moreSum}))}</summary>`
+    ? `<details class="dfold qn-opt"${moreParts.length || !phCap.ready ? " open" : ""}><summary class="sm mut">${esc(t("member.proj_qn_more_lbl", {summary: moreSum}))}</summary>`
       + `<div class="qn-opt-body">`
+      + phField
       + `<label class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_root_lbl"))}</span><input type="text" class="ain" data-qnf="root" ${da} value="${esc(st.root)}" placeholder="${esc(t("member.proj_qn_root_ph"))}"${dis}></label>`
       + `<label class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_env_lbl"))}</span><input type="text" class="ain" data-qnf="envFrom" ${da} value="${esc(st.envFrom)}" placeholder="${esc(t("member.proj_qn_env_ph"))}"${dis}></label>`
       + `<div class="qn-fld"><span class="sm mut">${esc(t("member.proj_qn_stop_lbl"))}</span><div class="seg form-seg qn-seg" role="group">`
       + `<button type="button" data-qn-act="stop:boundary" ${da} class="${st.stop !== "term" ? "on" : ""}"${dis}>${esc(t("member.proj_qn_stop_boundary"))}</button>`
-      + `<button type="button" data-qn-act="stop:term" ${da} class="${st.stop === "term" ? "on" : ""}"${dis}>${esc(t("member.proj_qn_stop_term"))}</button></div></div></div></details>` : "";
+      + `<button type="button" data-qn-act="stop:term" ${da} class="${st.stop === "term" ? "on" : ""}"${dis}>${esc(t("member.proj_qn_stop_term"))}</button></div></div></div></details>`
+    : `<details class="dfold qn-opt"${phRaw || !phCap.ready ? " open" : ""}><summary class="sm mut">${esc(t("member.proj_qn_more_add", {summary: phSum || t("member.proj_qn_more_add_def")}))}</summary>`
+      + `<div class="qn-opt-body">${phField}</div></details>`;
   const btnLbl = st.busy ? t("member.proj_qn_submitting") : t(st.act === "add" ? "member.proj_qn_submit_add" : "member.proj_qn_submit_new");
   const canSub = !st.busy && tgt.canSubmit;
   return `<details class="dfold qn-fold" data-qn-fold="${esc(p.id)}"${isOpen ? " open" : ""}><summary class="sm"><b>${esc(t("member.proj_qn_fold"))}</b></summary>`
@@ -726,7 +890,7 @@ async function qnAct(act, pid) {
           || (r.ok ? t("member.proj_qn_fail_fallback") : `HTTP ${r.status}`));
       }
       const rcpt = qnBuildReceiptMsg(j, pl.jobs, pl.act);
-      st.busy = false; st.jobs = ""; st.envFrom = "";
+      st.busy = false; st.jobs = ""; st.envFrom = ""; st.perHost = "";
       st.lastEntry = rcpt.entry; st.lastJoint = rcpt.jointId;
       st.lastAutoExpand = rcpt.autoExpand; st.lastPools = rcpt.pools;
       st.msg = rcpt.msg; st.msgOut = rcpt.msgOut; st.msgHint = rcpt.msgHint; st.msgState = rcpt.msgState;
@@ -770,7 +934,9 @@ function projRegSec(p) {
     const jGroupBadge = qs.some(q => q.joint)
       ? ` <span class="badge b-acc tag-sm joint-lane-badge" data-joint-lane="1">${esc(jointLaneLabel(qs.flatMap(q => Array.isArray(q.pools) ? q.pools : []), D.pool?.pools))}</span>` : "";
     const jHintStrip = jHints.map(h => jointHintHtml(h.msg, h.state)).join("");
-    const body = shown.length ? `<details class="dfold rg-q"><summary class="sm">${esc(t("member.proj_reg_expand", {n: shown.length}))}</summary>${shown.map(q => regRow(x, q, p)).join("")}${hidNote}</details>` : hidNote;
+    const rgKey = regActOpenKey(x, p.id);
+    const rgOpen = RG_OPEN.has(rgKey) || shown.some(q => popIs("rpar", regId(x, q)));
+    const body = shown.length ? `<details class="dfold rg-q" data-rgfold="${esc(rgKey)}"${rgOpen ? " open" : ""}><summary class="sm">${esc(t("member.proj_reg_expand", {n: shown.length}))}</summary>${shown.map(q => regRow(x, q, p)).join("")}${hidNote}</details>` : hidNote;
     return `<div class="rg${off ? " rg-off" : ""}"><div class="rg-i"><div class="rg-nm">${name} ${tags.join(" ")}${jGroupBadge}</div><div class="rg-tl">${tallyBar(n, qs.length)}${tallyHtml(n, qs.length)}</div></div>`
       + `${regHostBtns(x, qs, p)}${jHintStrip ? `<div class="rg-x">${jHintStrip}</div>` : ""}${body ? `<div class="rg-x">${body}</div>` : ""}</div>`;
   }).join("") || `<div class="empty">${esc(t("member.proj_reg_empty"))}</div>`;

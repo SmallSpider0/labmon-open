@@ -4148,6 +4148,125 @@ const isBlockedQueue = w => !!(w && !w.name && !w.other);
 // 等待/排队状态短码与所需卡数统一由后端唯一实现 worker.pure.wait_state / waiting_gpu_n 写入快照（#859），
 // 前端仅读取已规范化字段并查表渲染短标签/色调/安全短文案，绝不保留第二套平行分类或正则推断。
 const waitStateCode = w => (w && typeof w === "object" && w.state && WAIT_STATE_MAP[w.state]) ? w.state : "other";
+// 清单单机并发上限（#1861）：与后端 worker.pure.PAR_MAX / PER_HOST_CAP 同口径，双页共用唯一实现。
+const QUEUE_PAR_MAX = 32;
+const PER_HOST_CAP = "per_host1";
+const _normQueueRoot = s => String(s ?? "").replace(/\/+$/, "");
+const _sameQueueEntry = (a, root, jobs) => !!a && _normQueueRoot(a.root) === _normQueueRoot(root) && (a.jobs || a.queue) === jobs;
+/** @param {unknown} v @returns {number | null} */
+function queuePerHostValue(v) {
+  return (typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= QUEUE_PAR_MAX) ? v : null;
+}
+/** @param {unknown} v @returns {number | null} */
+function queueParValue(v) {
+  return (typeof v === "number" && Number.isInteger(v) && v >= 1) ? v : null;
+}
+/** @param {unknown} v @returns {string} */
+function queuePerHostText(v) {
+  const n = queuePerHostValue(v);
+  return n != null ? t("common.per_host_limit", {n}) : "";
+}
+/** @param {unknown} v @returns {string} */
+function queuePerHostPart(v) {
+  const txt = queuePerHostText(v);
+  return txt ? ` · ${txt}` : "";
+}
+/** @param {unknown} v @returns {string} */
+function queueParBadge(v) {
+  const n = queueParValue(v);
+  if (n == null) return "";
+  return `<span class="badge b-mute tag-sm num" data-par="${n}" ${tip(t("common.per_host_total_tip", {n}))}>${esc(t("common.per_host_total_badge", {n}))}</span>`;
+}
+/** @param {unknown} v @returns {string} */
+function queuePerHostBadge(v) {
+  const n = queuePerHostValue(v);
+  if (n == null) return "";
+  return `<span class="badge b-info tag-sm num" data-per-host="${n}" ${tip(t("common.per_host_tip", {n}))}>${esc(t("common.per_host_limit", {n}))}</span>`;
+}
+/** @param {unknown} par @param {unknown} perHost @returns {string} */
+function queueLimitBadgesHtml(par, perHost) {
+  const p = queueParValue(par), ph = queuePerHostValue(perHost);
+  if (ph == null && (p == null || p <= 1)) return "";
+  return [p != null ? queueParBadge(p) : "", ph != null ? queuePerHostBadge(ph) : ""].filter(Boolean).join(" ");
+}
+/**
+ * 解析一条清单的并发上限与每机上限（双页/抽屉共用，明确区分“字段存在为 null”与“缺字段”）。
+ * @param {any} x 登记组对象或 {host, state}
+ * @param {any} q 登记条目或 status.queues 条目
+ * @param {any} ln 对应的项目车道
+ * @returns {{par: number | null, perHost: number | null, sq: any}}
+ */
+function queueLimitsOf(x, q, ln = null) {
+  const hosts = /** @type {any[]} */ ((typeof D !== "undefined" && Array.isArray(D?.hosts)) ? D.hosts : []);
+  let sq = null;
+  const root = q?.root ?? ln?.root, jobs = q?.jobs ?? q?.queue ?? ln?.queue;
+  const hid = x?.host || ln?.host || "";
+  if (x?.state === "pool" || q?.shared || ln?.shared) {
+    const sharedId = q?.shared || ln?.shared || (String(hid).startsWith("pool:") ? String(hid).slice(5) : "");
+    const matches = [];
+    for (const h of hosts) {
+      for (const sl of (h?.status?.shared_lists || [])) {
+        if (!_sameQueueEntry(sl, root, jobs)) continue;
+        if (q?.project && sl.project && sl.project !== q.project) continue;
+        if (sharedId && sharedId !== DOMAIN_ID && sl.pool && sl.pool !== sharedId) continue;
+        matches.push(sl);
+      }
+    }
+    sq = matches.find(m => queuePerHostValue(m.per_host) != null) || matches.find(m => queueParValue(m.par) != null) || matches[0] || null;
+  } else if (hid) {
+    const h = hosts.find(e => e.id === hid);
+    sq = (h?.status?.queues || []).find(item => _sameQueueEntry(item, root, jobs)) || null;
+  }
+  const par = queueParValue(sq?.par) ?? queueParValue(ln?.par) ?? queueParValue(q?.par);
+  /** @type {number | null} */
+  let perHost = null;
+  if (q && Object.prototype.hasOwnProperty.call(q, "per_host") && q.per_host !== undefined) {
+    perHost = queuePerHostValue(q.per_host);
+  } else if (sq && Object.prototype.hasOwnProperty.call(sq, "per_host") && sq.per_host !== undefined) {
+    perHost = queuePerHostValue(sq.per_host);
+  } else if (ln && Object.prototype.hasOwnProperty.call(ln, "per_host") && ln.per_host !== undefined) {
+    perHost = queuePerHostValue(ln.per_host);
+  }
+  return {par, perHost, sq};
+}
+/**
+ * 严格校验并发/每机上限输入（拒绝小数、负数、超上限与非数字）。
+ * @param {unknown} raw
+ * @param {{allowZero?: boolean, allowEmpty?: boolean}} [opts]
+ * @returns {{ok: boolean, empty?: boolean, value?: number | null, err?: string}}
+ */
+function parseQueueParInput(raw, {allowZero = false, allowEmpty = false} = {}) {
+  const s = String(raw ?? "").trim();
+  const bad = () => ({ok: false, err: t(allowZero ? "common.per_host_bad" : "common.per_host_par_bad", {max: QUEUE_PAR_MAX})});
+  if (!s) return allowEmpty ? {ok: true, empty: true, value: null} : bad();
+  if (!/^\d+$/.test(s)) return bad();
+  const n = Number(s);
+  if (!Number.isSafeInteger(n)) return bad();
+  if (n === 0) return allowZero ? {ok: true, empty: false, value: 0} : bad();
+  if (n < 1 || n > QUEUE_PAR_MAX) return bad();
+  return {ok: true, empty: false, value: n};
+}
+/**
+ * 检查候选执行端主机是否具备 per_host1 能力（缺失 caps 视为未知不误阻断，由后端回执权威裁决）。
+ * @param {any[]} hosts
+ * @returns {{ready: boolean, unsupported: boolean, unknown: boolean, missing: string[], warn: string}}
+ */
+function queuePerHostCapCheck(hosts) {
+  const list = Array.isArray(hosts) ? hosts.filter(Boolean) : [];
+  if (!list.length) return {ready: true, unsupported: false, unknown: true, missing: [], warn: ""};
+  const missing = /** @type {string[]} */ ([]);
+  let known = 0, unsupported = false;
+  for (const h of list) {
+    if (!hostSupports(h, PER_HOST_CAP).ok) { unsupported = true; missing.push(h.label || h.id || ""); continue; }
+    const caps = /** @type {any} */ (h?.status)?.caps;
+    if (!Array.isArray(caps)) continue;
+    known++;
+    if (!caps.includes(PER_HOST_CAP)) missing.push(h.label || h.id || "");
+  }
+  if (unsupported) return {ready: false, unsupported: true, unknown: false, missing, warn: t("common.per_host_cap_unsup")};
+  if (missing.length) return {ready: false, unsupported: false, unknown: false, missing, warn: t("common.per_host_cap_warn")};
+  return {ready: true, unsupported: false, unknown: known === 0, missing: [], warn: ""};
+}
 const NOFIT_REASON_KEYS = {
   no_host: {code: "nofit", lk: "common.ws_no_host", tone: "bad", wk: "common.ws_no_host_why"},
   drain: {code: "nofit", lk: "common.ws_drain", tone: "warn", wk: "common.ws_drain_why"},
@@ -4259,7 +4378,7 @@ function jointPoolLabel(pid, sources = null) {
       if (x.label) return String(x.label);
     }
   }
-  const hosts = (typeof D !== "undefined" && Array.isArray(D?.hosts)) ? D.hosts : [];
+  const hosts = /** @type {any[]} */ ((typeof D !== "undefined" && Array.isArray(D?.hosts)) ? D.hosts : []);
   for (const h of hosts) {
     if (!h || typeof h !== "object") continue;
     if (h.pool_id === norm && h.pool_label) return String(h.pool_label);
