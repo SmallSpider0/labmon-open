@@ -54,7 +54,7 @@ class ScratchBudgetTest(MediumTest):
 
     def running(self, used=0):
         job = running_entry("first", "p", t0=self.now, root=str(self.root))
-        job.update(scratch=90, _scratch_used=used)
+        job.update(scratch=90, _scratch_used=used, _scratch_free=176 - used)
         self.w._add_running(job, new=True)
         return job
 
@@ -64,7 +64,7 @@ class ScratchBudgetTest(MediumTest):
         self.assertIsNotNone(self.m.place(self.x, w.snapshot({}), self.now)[0])
         live = self.running()
         for used in (0, 50, 100):
-            live["_scratch_used"] = used
+            live.update(_scratch_used=used, _scratch_free=176 - used)
             w.info["rootfs"]["tmp_effective_free_gb"] = 176 - used
             s = w.snapshot({})
             self.assertEqual((s["scratch_room"], s["jobs"][0]["scratch"]), (176, max(90, used)))
@@ -79,6 +79,28 @@ class ScratchBudgetTest(MediumTest):
                     self.assertTrue(r["skip_reservation"])
                 else:
                     self.assertIsNone(result)
+
+    def test_free_rebounds_before_next_scan(self):
+        w = self.w
+        live = self.running()
+        root = w.info["rootfs"]
+        root["tmp_effective_free_gb"] = 86
+        with mock.patch.object(self.m.disk, "scratch_used", return_value=90):
+            w.sample_scratch(self.now)
+            w._scratch_scan.join(5)
+        # 扫完后、接收结果前删光文件，下一次目录采样尚未开始。
+        root["tmp_effective_free_gb"] = 176
+        w.sample_scratch(self.now + 1)
+        self.assertEqual(live["_scratch_used"], 90)
+        for free, room in ((176, 176), (86, 176), (56, 146), (210, 210)):
+            root["tmp_effective_free_gb"] = free
+            s = w.snapshot({})
+            self.assertEqual((s["scratch_room"], s["scratch_margin"]), (room, 20))
+            cards, _, res = self.m.place(self.x, s, self.now)
+            self.assertEqual((cards is not None, res), (free == 210, False))
+        del w.running[live["key"]]
+        root["tmp_effective_free_gb"] = 86
+        self.assertEqual(w.snapshot({})["scratch_room"], 86)
 
     def test_admit_bypasses_aged_waiter(self):
         self.running()

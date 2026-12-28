@@ -110,7 +110,7 @@
 ### 99. 准入判断 `place`、资源快照与可分配余量
 
 - **唯一实现（全量）**：`worker.pure.job_spec`、`worker.sched.place`（`_place`、`scratch_block`、`scratch_fields`、`_card_avail_cap`、`gpu_cpu_flex`、`busy_cards`、`card_free`、`ram_free`、`cpu_free`、`cpu_room_for`、`cpu_free_for`）、`fit_snapshot`、`Worker.snapshot` / `mem_room` / `cpu_room`、`sim_snapshot`、`common.intruders`
-- **口径**：**准入判断 `place`、资源快照与可分配余量**：真放行、`fit`、单机推演与共享积压推演共用唯一 `place(x, S, t, pre)`。`Worker.sample_scratch` 后台调用 `disk.scratch_used`，仅加回本次在跑任务的同卷实测。`scratch_fields` 按发布行号写旁表，`scratch_block` 统一判暂存预算与等待码。`sim_snapshot` 保持 `total` 只反映持久上限不因瞬态 `other` 缩水、`free` 对齐真放行 `eff_free` 消除幽灵显存且嵌套幂等；当前退让由 `keep_owner=True` 严格拦截 `S["owner"]`；`_card_avail_cap` 防 `vram_cap + keep` 双扣。
+- **口径**：**准入判断 `place`、资源快照与可分配余量**：真放行、`fit`、单机推演与共享积压推演共用唯一 `place(x, S, t, pre)`。`Worker.sample_scratch` 后台调用 `disk.scratch_used`，同时记录扫描当轮的有效余量。`scratch_room` 按扫描时与当前余量的较小值加回仍在跑的同卷实测，结果不低于当前余量。`scratch_fields` 按发布行号写旁表，`scratch_block` 统一判暂存预算与等待码。`sim_snapshot` 保持 `total` 只反映持久上限不因瞬态 `other` 缩水、`free` 对齐真放行 `eff_free` 消除幽灵显存且嵌套幂等；当前退让由 `keep_owner=True` 严格拦截 `S["owner"]`；`_card_avail_cap` 防 `vram_cap + keep` 双扣。
 
 <a id="c100"></a>
 ### 100. 容器不可回收内存与页面内存五段拆分

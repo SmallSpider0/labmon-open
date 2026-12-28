@@ -1050,6 +1050,19 @@ def scratch_fields(S, jobs):
             **({"scratch": table} if table else {})}
 
 
+def scratch_room(free, running):
+    """余量回升可能来自已删除的暂存文件，加回占用时以扫描当轮的余量为上限。"""
+    if not _P._fin(free) or free < 0:
+        return None
+    base, used = free, 0.0
+    for j in running:
+        snap = j.get("_scratch_free")
+        if j.get("scratch") and j.get("_scratch_used") and _P._fin(snap) and snap >= 0:
+            base = min(base, snap)
+            used += j["_scratch_used"]
+    return max(free, base + used)
+
+
 def scratch_block(x, S):
     """实余已扣实际占用。只把本机在跑占用加回一次，再按声明与实测较大值扣账。"""
     need = x.get("scratch")
@@ -1167,16 +1180,22 @@ def place(x, S, t, pre=None):
     held = [h for k, h in gh.items() if k != x["key"] and (h["gang"] == gk or not fits_before(t, x["dur"], h["until"]))]
     until = _DP.gang_until(S, x, t) if gk else None
 
-    def try_(hs):
+    def try_(hs, scratch_retry=False):
         S2 = dict(S, jobs=S["jobs"] + [h["job"] for h in hs]) if hs else S
+        if scratch_retry:
+            S2 = dict(S2, holds=dict(S["holds"]))
         got = _place(x, S2, t, pre)
+        if scratch_retry and got[0] is None:
+            return got
         S["code"] = S2["code"]
         S["flex"] = S2.get("flex")
         return got
     cs, why, res = try_(held)
     low = [h for h in held if gk and until is not None and h["gang"] != gk and h["gang"] > gk]
-    if cs is None and res and low:
-        got = try_([h for h in held if h not in low])
+    # 暂存等待不设屏障。只在排序靠后的组预约了暂存时试让位，试放失败保留原等待码和留卡状态。
+    scratch_retry = S["code"] == "scratch" and any(h["job"].get("scratch") for h in low)
+    if cs is None and low and (res or scratch_retry):
+        got = try_([h for h in held if h not in low], scratch_retry)
         if got[0] is not None:
             for h in low:
                 gh.pop(h["key"], None)
@@ -3292,7 +3311,6 @@ class SchedMixin(_C.WorkerHomeMixin):
                           "unacct_why": uv.get("why") or ""})
         root = host_info.get("rootfs") or {}
         free = root.get("tmp_effective_free_gb") if _C.SCRATCH_CAP in _C.CAPS else None
-        used = sum(j.get("_scratch_used", 0.0) for j in self.running.values() if j.get("scratch"))
         stop = getattr(self, "scratch_margin", None)
         if stop is None:
             stop, _ = _M.tmp_limits(root, getattr(self, "_job_pol", {}))
@@ -3304,7 +3322,7 @@ class SchedMixin(_C.WorkerHomeMixin):
                 **({"mem_cap": mem_cap} if mem_cap is not None else {}),
                 "oom_kill": m.get("oom_kill"), "ram_oom_cool": (getattr(self, "ram_oom_until", 0.0) or 0.0) > now,
                 "ram_shrink_off": self.ram_shrink_off_reason(now), "room": mem_room, "margin": mem_margin,
-                "scratch_room": free + used if free is not None and _P._fin(free) and free >= 0 else None,
+                "scratch_room": scratch_room(free, self.running.values()),
                 "scratch_margin": stop,
                 "cpu_cap": _M.cpu_cap(host_info.get("cpu_quota"), host_info.get("cpu_quota_src")), "cpu_room": self.cpu_room(),
                 "jobs": jobs, "ext": list(self.ext.values()), "gp": snap_gp, "ext_busy": self._ext_busy_uuids(gp),

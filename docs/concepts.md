@@ -108,7 +108,7 @@
 | 96 | 预计时长、同卡并发 `k` 与单格准入 | worker `duration` / `HistIndex` / `pure.admit_minutes` / `pure.job_limit_hit` | [→](concepts/worker.md#c96) |
 | 97 | 任务依赖 | `worker.pure.job_hints` / `dep_keys` / `clean_dep_pairs` / `clean_dep_lane` / `filter_todo_lanes` / `peer_dep_view` / `terminal_supersedes` / `pick_newer_pending` / `after_closure` / `par_window_blocks` / `PAR_WIN_DEADLOCK_MARK` / `DEAD_DEPS` / `lane_file_key` / `lane_authority_rank` / `dedup_lane_replicas` / `on_shared_disk` / `encode_deps_board` / `parse_deps_board` / `merge_dep_state` | [→](concepts/worker.md#c97) |
 | 98 | 成组起跑 | worker `hints` | [→](concepts/worker.md#c98) |
-| 99 | 准入判断与每卡显存下限 | `worker.pure.job_spec`、`worker.sched.card_need` / `place` / `scratch_block` / `scratch_fields` | [→](concepts/worker.md#c99) |
+| 99 | 准入判断与每卡显存下限 | `worker.pure.job_spec`、`worker.sched.card_need` / `place` / `scratch_room` / `scratch_block` / `scratch_fields` | [→](concepts/worker.md#c99) |
 | 100 | 容器不可回收内存与页面内存五段拆分 | `worker.pure.mem_unevictable`、页面 `memParts` | [→](concepts/worker.md#c100) |
 | 101 | GPU 吃不满与核数适配建议 | worker `gpu_slack`、`cpu_fit`、`cpu_from_peak` | [→](concepts/worker.md#c101) |
 | 102 | 放不下原因代码 | worker `WHY` / `why_text` / `why_of`、`cpu_held`、`pure.wait_reason_code` / `Worker.note_waits` | [→](concepts/worker.md#c102) |

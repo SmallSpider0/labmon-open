@@ -84,6 +84,25 @@ class GangPureTest(SmallTest):
         self.assertIsNone(self.m.place(self.job("y", gang="g2", vram=30.0), S, self.NOW)[0])             # g2 再来抢不走
         self.assertEqual(set(S["gholds"]), {"x"})
 
+    def test_scratch_yields_only_when_group_fits(self):
+        gangs = {("p", g): {"at": self.NOW + 600, "local": {}} for g in ("g1", "g2")}
+        S = dict(self.snap([self.card(0)], gangs=gangs), scratch_room=176, scratch_margin=20)
+        low = self.job("y", gang="g2", scratch=90)
+        high = self.job("x", gang="g1", scratch=90)
+        self.m.place(low, S, self.NOW)
+        self.assertEqual(set(S["gholds"]), {"y"})
+        S["jobs"].append(dict(self.ran("r", [], 0, None), scratch=70))
+        self.assertFalse(self.m.place(high, S, self.NOW)[2])
+        self.assertEqual((S["code"], set(S["gholds"])), ("scratch", {"y"}))
+        S["jobs"].clear()
+        for x, code, holder in ((dict(high, gang=None), "scratch", "y"),
+                                (dict(high, scratch=157), "nofit_scratch", "y"),
+                                (dict(high, ram=100), "scratch", "y"),
+                                (high, "gang_hold", "x"), (low, "scratch", "x")):
+            cards, _, res = self.m.place(x, S, self.NOW)
+            self.assertEqual((cards, res, S["holds"]), (None, False, {}))
+            self.assertEqual((S["code"], set(S["gholds"])), (code, {holder}))
+
     # ---- 推演：同组的一起开跑 ----
     def q(self, key, jobs, project="p"):
         return {"key": key, "kind": "queue", "project": project, "allowed": None, "since": self.NOW, "jobs": jobs}

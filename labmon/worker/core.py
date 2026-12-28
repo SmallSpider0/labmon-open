@@ -3462,9 +3462,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if thread and thread.is_alive():
             return
         if thread:
-            for job, used in self._scratch_samples:
+            for job, used, free in self._scratch_samples:
                 if self.running.get(job["key"]) is job:
                     job["_scratch_used"] = used
+                    job["_scratch_free"] = free
             self._scratch_scan = None
             self._scratch_samples.clear()
         if now < getattr(self, "_scratch_next", 0):
@@ -3473,13 +3474,15 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if not jobs:
             return
         self._scratch_next = now + 120
+        # 取发起扫描这一轮的余量，接收结果时目录里的文件可能已删除。
+        free = (self.info.get("rootfs") or {}).get("tmp_effective_free_gb")
         samples = self._scratch_samples = []
 
         def scan():
             pace = _D.Pace(_D.LOCAL_IOPS, limit=120)
             for j in jobs:
                 path = _Q.task_dirs(j["q"], j["name"], "").scratch_dir
-                samples.append((j, _D.scratch_used(path, now, pace, j["t0"])))
+                samples.append((j, _D.scratch_used(path, now, pace, j["t0"]), free))
 
         self._scratch_scan = threading.Thread(target=self.disk_do, args=("任务暂存", scan), daemon=True)
         self._scratch_scan.start()
