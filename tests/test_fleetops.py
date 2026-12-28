@@ -313,7 +313,7 @@ class _FleetFixture:
 
 class FleetLogicTest(_FleetFixture, SmallTest):
     def _renew_wait_view(self, *, jobs=1, left=36000, eta=None, res=None, proc=None, lw=False,
-                         fatal=False, expired=False, failed=False, stagger=False):
+                         fatal=False, expired=False, failed=False, stagger=False, expected_key=None):
         from labmon import users as U
         now = 1_800_000_000
         end = now + left
@@ -335,6 +335,8 @@ class FleetLogicTest(_FleetFixture, SmallTest):
              unittest.mock.patch.object(R, "state", return_value=rst):
             ops = FO.view(c, hosts=[host], t=now, keep_i18n=True)
         ar = ops["auto_renew"]
+        if expected_key:
+            self.assertEqual(ar["blocked_i18n"]["a"]["k"], expected_key)
         for lang in ("zh-CN", "en"):
             view = U._localize_view({"fleet": {"ops": ops}}, lang)["fleet"]["ops"]["auto_renew"]
             self.assertNotIn("blocked_i18n", view)
@@ -350,6 +352,18 @@ class FleetLogicTest(_FleetFixture, SmallTest):
                 why, quiet = self._renew_wait_view(**args)
                 self.assertIn(text, why)
                 self.assertEqual(quiet, ["a"])
+
+    def test_renew_wait_after_deadline(self):
+        # 排空截止在 8 小时后，租期在 10 小时后结束。三种情况都记入 late。
+        for hours, interrupt, key, quiet in (
+            (9, [], "fleet.renew_blk_jobs_fit", ["a"]),
+            (11, [], "fleet.renew_blk_jobs_late_one", []),
+            (9, ["j0"], "fleet.renew_blk_jobs_late_one", []),
+        ):
+            with self.subTest(hours=hours, interrupt=interrupt):
+                res = {"late": [{"name": "j0", "eta": 1_800_000_000 + hours * 3600}], "interrupt": interrupt}
+                _, actual = self._renew_wait_view(eta=(hours - 10) * 3600, res=res, expected_key=key)
+                self.assertEqual(actual, quiet)
 
     def test_renew_wait_alert(self):
         for jobs in (1, 2, 4):

@@ -10819,10 +10819,10 @@ def _auto_renew_blocked_with_i18n(cfg: dict | None, ar: dict, sess: dict, now: f
             e = hosts_by_id.get(hid) or {}
             status = e.get("status") or {}
             res = _renew_res_entry(rst, e, hid, end, cfg) or {}
-            # 在跑任务的文案优先于本地盘阻断，静默前仍须核对并存风险。
+            # late 按排空截止统计，是否超过租期已由 _running_jobs_block_why 判定。静默前仍须核对并存风险。
             lw = _renew_lw(s, e, fleet_sts.get(sid) or {})
             if not (res.get("state") == "held" or res.get("stage") == "held"
-                    or res.get("late") or res.get("interrupt") or _external_gpu_proc(status)
+                    or res.get("interrupt") or _external_gpu_proc(status)
                     or (lw or {}).get("risk") or _renew_fatal(status, rst, hid)):
                 quiet.append(sid)
     return out, out_i18n, quiet
