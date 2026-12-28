@@ -3433,5 +3433,19 @@
   "page_exec_pool_done": "{pool}",
   "page_exec_pool_host_done": "{pool} · {host}",
   "page_joint_lane_tip": "联合清单：{pools}（单一车道汇总，任务实际落点以运行结果为准）",
-  "pool_limit_sfx": "（≤ {dur}）"
+  "pool_limit_sfx": "（≤ {dur}）",
+  "proj_reg_par_btn": "调并发",
+  "proj_reg_par_tip": "调整这条清单的总并发与每机上限",
+  "proj_reg_par_title": "调整并发：{jobs}",
+  "proj_reg_par_fld": "总并发（par）",
+  "proj_reg_par_ph": "留空保持不变",
+  "proj_reg_par_noop": "未修改任何并发设置",
+  "proj_reg_par_ok": "已调整 {jobs}：{summary}。",
+  "proj_reg_par_chg_par": "par {old}→{val}",
+  "proj_reg_par_set_par": "par={val}",
+  "proj_reg_par_chg_ph": "每机 {old}→{val}",
+  "proj_reg_par_none": "不限",
+  "proj_qn_ok_per_host": "每机上限：{val}。",
+  "proj_qn_more_add": "可选设置（{summary}）",
+  "proj_qn_more_add_def": "每机上限"
 }

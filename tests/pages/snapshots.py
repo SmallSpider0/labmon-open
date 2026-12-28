@@ -5200,6 +5200,109 @@ def pool_limit_expand_preview() -> dict:
     }
 
 
+def overview_per_host() -> dict:
+    """清单单机并发上限 per_host 合成快照（含 per_host1 能力对照、per_host 等待态与已设/未设对照）。"""
+    d = overview_joint()
+    d["hosts"] = [
+        {
+            **d["hosts"][0],
+            "status": {
+                **d["hosts"][0]["status"],
+                "caps": ["shared_list1", "per_host1"],
+                "shared_lists": [
+                    {"root": "/shared/proj-a", "jobs": "jobs/batch.txt", "project": "proj-a", "pool": "pool-east", "par": 4, "per_host": 2, "empty": False},
+                ],
+                "queues": [
+                    {"root": "/shared/proj-a", "jobs": "jobs/solo.txt", "project": "proj-a", "par": 3, "per_host": 1, "empty": False},
+                    {"root": "/shared/proj-a", "jobs": "jobs/plain.txt", "project": "proj-a", "par": 1, "empty": False},
+                ],
+                "waiting": [
+                    {"name": "j-ph-wait", "project": "proj-a", "root": "/shared/proj-a", "queue": "jobs/batch.txt",
+                     "state": "per_host", "why": "本机已跑满这条清单的并发上限 2/2", "gpu_n": 1, "since": NOW - 120},
+                ],
+            },
+        },
+        {
+            **d["hosts"][1],
+            "status": {
+                **d["hosts"][1]["status"],
+                "caps": ["shared_list1"],
+                "shared_lists": [
+                    {"root": "/shared/proj-a", "jobs": "jobs/batch.txt", "project": "proj-a", "pool": "pool-west", "par": 4, "per_host": 2, "empty": False},
+                ],
+                "queues": [
+                    {"root": "/shared/proj-a", "jobs": "jobs/legacy.txt", "project": "proj-a", "par": 2, "empty": False},
+                ],
+            },
+        },
+    ]
+    d["pool"]["pools"][0]["members"] = ["amy"]
+    d["pool"]["pools"][1]["members"] = ["amy"]
+    d["pool"]["pools"][0]["queue"]["items"].append(
+        {"name": "j-ph-pool", "project": "proj-a", "root": "/shared/proj-a", "queue": "jobs/batch.txt",
+         "pool_rank": 6, "state": "per_host", "why": "本机已跑满这条清单的并发上限 2/2",
+         "shared": "domain", "joint": "jreg-a", "joint_status": "eligible", "gpu_n": 1, "since": NOW - 180}
+    )
+    d["pool"]["pools"][0]["queue"]["items_total"] = len(d["pool"]["pools"][0]["queue"]["items"])
+    d["projects"][0]["lanes"] = [
+        {"id": "lane-j", "host": "domain", "label": "联合批", "root": "/shared/proj-a", "queue": "jobs/batch.txt",
+         "shared": "domain", "joint": "jreg-a", "pools": ["pool-east", "pool-west"], "joint_state": "active",
+         "par": 4, "per_host": 2, "run": 2, "unfinished": 4, "total": 6, "done": 2},
+        {"id": "lane-solo", "host": "srv-east-1", "label": "单机限额", "root": "/shared/proj-a", "queue": "jobs/solo.txt",
+         "par": 3, "per_host": 1, "run": 1, "unfinished": 2, "total": 3, "done": 1},
+        {"id": "lane-plain", "host": "srv-east-1", "label": "默认清单", "root": "/shared/proj-a", "queue": "jobs/plain.txt",
+         "par": 1, "run": 0, "unfinished": 1, "total": 1, "done": 0},
+    ]
+    d["regs"] = [
+        {"host": "domain", "label": "同盘联合", "state": "pool", "home": "/shared", "queues": [
+            {"project": "proj-a", "root": "/shared/proj-a", "jobs": "jobs/batch.txt", "joint": "jreg-a",
+             "pools": ["pool-east", "pool-west"], "joint_state": "active", "per_host": 2},
+        ]},
+        {"host": "srv-east-1", "label": "东区节点 1", "state": "active", "home": "/shared", "queues": [
+            {"project": "proj-a", "root": "/shared/proj-a", "jobs": "jobs/solo.txt", "per_host": 1},
+            {"project": "proj-a", "root": "/shared/proj-a", "jobs": "jobs/plain.txt"},
+        ]},
+        {"host": "srv-west-1", "label": "西区节点 1", "state": "active", "home": "/shared", "queues": [
+            {"project": "proj-a", "root": "/shared/proj-a", "jobs": "jobs/legacy.txt"},
+        ]},
+    ]
+    return d
+
+
+def project_per_host() -> dict:
+    """清单单机并发上限项目页合成快照（par/per_host 对照与 info 级等待原因）。"""
+    p = project_joint()
+    base_host = next(h for h in project()["hosts"] if h.get("id") == "srv-h")
+    p["hosts"] = [
+        {"id": "domain", "label": "同共享盘", "ok": True, "pool": True},
+        {**base_host, "id": "srv-east-1", "label": "东区节点 1", "pool_id": "pool-east", "pool_label": "东区 A 池"},
+        {**base_host, "id": "srv-west-1", "label": "西区节点 1", "pool_id": "pool-west", "pool_label": "西区 B 池"},
+    ]
+    p["lanes"] = [
+        {"id": "lane-j", "host": "domain", "label": "联合批", "type": "gpu_queue", "root": "/shared/proj-a", "queue": "jobs/batch.txt",
+         "shared": "domain", "joint": "jreg-a", "pools": ["pool-east", "pool-west"], "joint_state": "active",
+         "consumers": ["srv-east-1", "srv-west-1"], "stale": False, "alive": True,
+         "total": 4, "done": 0, "unfinished": 4, "running_n": 2, "par": 4, "per_host": 2},
+        {"id": "lane-solo", "host": "srv-east-1", "label": "单机一槽", "type": "gpu_queue", "root": "/shared/proj-a", "queue": "jobs/solo.txt",
+         "stale": False, "alive": True, "total": 2, "done": 0, "unfinished": 2, "running_n": 1, "par": 1, "per_host": 1},
+        {"id": "lane-plain", "host": "srv-west-1", "label": "普通并发", "type": "gpu_queue", "root": "/shared/proj-a", "queue": "jobs/plain.txt",
+         "stale": False, "alive": True, "total": 2, "done": 0, "unfinished": 2, "running_n": 1, "par": 2},
+    ]
+    p["jobs"] = [
+        {"id": "j_run_1", "lane": "lane-j", "host": "srv-east-1", "exec_pool": "pool-east", "group": None, "hold": False,
+         "status": "running", "gpu_n": 1, "start_ts": NOW - 600, "elapsed_min": 10, "remaining_min": 20, "dur_min": 30, "eta_ts": NOW + 1200, "eta_source": "估时"},
+        {"id": "j_run_2", "lane": "lane-j", "host": "srv-west-1", "exec_pool": "pool-west", "group": None, "hold": False,
+         "status": "running", "gpu_n": 1, "start_ts": NOW - 500, "elapsed_min": 8, "remaining_min": 22, "dur_min": 30, "eta_ts": NOW + 1320, "eta_source": "估时"},
+        {"id": "j_wait_ph", "lane": "lane-j", "group": None, "hold": False, "status": "queued", "gpu_n": 1,
+         "nofit_reason": "per_host", "blocked_why": "本机已跑满这条清单的并发上限 2/2", "dur_min": 15, "est_min": 15, "dur_src": "清单估时"},
+        {"id": "j_solo_run", "lane": "lane-solo", "host": "srv-east-1", "group": None, "hold": False,
+         "status": "running", "gpu_n": 1, "start_ts": NOW - 200, "elapsed_min": 3, "remaining_min": 12, "dur_min": 15, "eta_ts": NOW + 720, "eta_source": "估时"},
+        {"id": "j_plain_run", "lane": "lane-plain", "host": "srv-west-1", "group": None, "hold": False,
+         "status": "running", "gpu_n": 1, "start_ts": NOW - 150, "elapsed_min": 2, "remaining_min": 13, "dur_min": 15, "eta_ts": NOW + 780, "eta_source": "估时"},
+    ]
+    return p
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
@@ -5225,4 +5328,5 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_share_group": overview_share_group,
          "overview_pool_limit": overview_pool_limit, "project_pool_limit": project_pool_limit,
          "pool_limit_expand_preview": pool_limit_expand_preview,
+         "overview_per_host": overview_per_host, "project_per_host": project_per_host,
          "overview_vram_unacct": overview_vram_unacct, "project_vram_unacct": project_vram_unacct}

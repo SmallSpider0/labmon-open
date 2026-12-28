@@ -2161,6 +2161,9 @@ body.sorting, body.sorting * { cursor: grabbing !important; user-select: none; -
 .rg-row .rq { flex: 1 1 220px; min-width: 0; }
 .rg-row .rq code { font: 11.5px/1.5 ui-monospace, "SF Mono", Menlo, monospace; word-break: break-all; }
 .rg-row .rx { flex-basis: 100%; }
+.rg-lim { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.rg-par-pop { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.rg-par-pop .ain { width: 100%; max-width: 100%; box-sizing: border-box; }
 .ad-p { margin-top: 6px; }                                            /* 接上卡：按项目分组的勾选行 */
 .ad-row { cursor: pointer; align-items: center; }
 .ad-row input { margin: 0; }
@@ -4229,9 +4232,10 @@ body.mini .sfoot .account-acts { flex-direction: column; gap: 2px; }
 .qn-body { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; min-width: 0; }
 .qn-seg { flex-wrap: wrap; max-width: 100%; }
 .qn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
-.qn-fld { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 140px; }
+.qn-fld { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 0 0 auto; }
 .qn-fld .ain { width: 100%; max-width: 100%; box-sizing: border-box; }
-.qn-par { flex: 0 1 92px; }
+.qn-row > .qn-fld { flex: 1 1 140px; }
+.qn-row > .qn-par { flex: 0 1 92px; }
 .qn-pills { display: flex; flex-wrap: wrap; gap: 6px; }
 .qn-pill { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); font-size: 12.5px; cursor: pointer; user-select: none; max-width: 100%; overflow-wrap: anywhere; }
 .qn-pill input { margin: 0; flex: none; }
@@ -4243,7 +4247,7 @@ body.mini .sfoot .account-acts { flex-direction: column; gap: 2px; }
 .qn-opt-body { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
 .qn-acts { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 @media (max-width: 640px) {
-  .qn-par { flex: 1 1 100%; }
+  .qn-row > .qn-par { flex: 1 1 100%; }
   .qn-acts .btn { flex: 1 1 100%; justify-content: center; }
   .pq-seg button { padding: 4px 8px; font-size: 12px; }
 }

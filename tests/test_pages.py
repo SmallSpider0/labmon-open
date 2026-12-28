@@ -315,6 +315,10 @@ class PagesTest(LargeTest):
         """共有池单格任务时长上限（Issue #1847 PR-2）：抽屉 5 档与自定义校验回显、个人池隐藏、池卡四态徽标、排队跳过与阻塞原因、扩池徽标及双语。"""
         self._group("pool_limit")
 
+    def test_per_host_ui(self):
+        """清单单机并发上限（Issue #1861 PR-2）：公共 helper、分离展示、调并发浮窗契约、能力提示、窄屏标签裁剪、info 等待态及双语。"""
+        self._group("per_host")
+
     def test_maintenance_ui(self):
         """运维代操作前端闭环（Issue #1843 PR-2）：入口门禁、三步抽屉、联合缩减提示、不确定态禁重试、时间线单点、记录页与双语。"""
         self._group("maintenance")

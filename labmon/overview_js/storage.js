@@ -3241,10 +3241,12 @@ function depsTable(h) {
       <td data-label="${esc(t("disk.dep_col_after_renew"))}">${j.heal ? `<span class="badge b-mute" ${tip(j.how === "redo" ? t("disk.dep_heal_redo_tip") : t("disk.dep_heal_copy_tip", {extra: j.how === "copy" ? "" : t("disk.dep_heal_copy_extra")}))}>${esc(healText([j]))}</span>`
         : `<span class="badge b-bad" ${tip(t("disk.dep_fail_tip"))}>${esc(t("disk.dep_fail_badge"))}</span>`}</td></tr>`; }).join("")}</table></div>`;
 }
-// 主机页「队列」的一行（只读）：项目、清单（限定卡）、状态；按项目换到别的主机、不用这台在项目的「管理」抽屉里（#121、#133）
+// 主机页「队列」的一行（只读）：项目、清单（限定卡与并发上限）、状态；按项目换到别的主机、不用这台在项目的「管理」抽屉里（#121、#133）
 function queueRow(h, q) {
   const x = regOf(h.id), L = x ? regLeft(x, q, D.projects.find(p => p.id === q.project)) : null, gp = regGpus(q);
-  return `<tr><td>${projCell(q)}</td><td class="sm">${esc(q.root)}/<b>${esc(q.jobs)}</b>${gp ? ` <span class="chip">${esc(t("disk.q_gpu_chip", {gpus: gp}))}</span>` : ""}</td>
+  const lim = queueLimitsOf(x || {host: h.id, state: "active"}, q, L?.ln);
+  const limHtml = queueLimitBadgesHtml(lim.par, lim.perHost);
+  return `<tr><td>${projCell(q)}</td><td class="sm">${esc(q.root)}/<b>${esc(q.jobs)}</b>${gp ? ` <span class="chip">${esc(t("disk.q_gpu_chip", {gpus: gp}))}</span>` : ""}${limHtml ? ` ${limHtml}` : ""}</td>
     <td class="sm nw">${L ? regState(L) : q.empty ? regState({idle: true}) : ""}</td></tr>`;
 }
 // 单机「记录」折叠选项卡唯一实现（#780）：hostPage 与 hostDrawer 共用，默认折叠按需懒渲染

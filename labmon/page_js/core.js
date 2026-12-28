@@ -865,8 +865,10 @@ function jobBlockedHtml(j) {
   const why = typeof j.blocked_why === "string" ? j.blocked_why.trim() : "";
   const msg = why ? waitRawWhyText({why, nofit_reason: j.nofit_reason}, sm) : (sm?.why || "");
   if (!msg) return "";
+  const isInfo = j.nofit_reason === "per_host" || sm?.tone === "info";
   const limAttr = isJobLimitCode(j.nofit_reason) ? ' data-limit-block="1"' : "";
-  return `<div class="sm j-blk" data-nofit="${esc(j.nofit_reason || "")}"${limAttr}>${esc(msg)}</div>`;
+  const toneAttr = isInfo ? ' data-wait-tone="info"' : "";
+  return `<div class="sm j-blk${isInfo ? " is-info" : ""}" data-nofit="${esc(j.nofit_reason || "")}"${limAttr}${toneAttr}>${esc(msg)}</div>`;
 }
 const awayText = j => jobExecText(j);
 const jobLane = (j, l) => {
