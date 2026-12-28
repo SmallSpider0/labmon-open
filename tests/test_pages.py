@@ -1734,10 +1734,11 @@ const hintInflight=C.document.getElementById('tlctl').innerHTML;
         r = self._run_node(js, {"ovJs": str(self.render_dir / "overview.js"), "ov": SN.overview()})
         self.assertEqual(r.returncode, 0, r.stderr)
         res = json.loads(r.stdout.strip())
-        self.assertIn("加载更多未来排队中", res["hintNoCache"])
+        self.assertNotIn("加载更多未来排队中", res["hintNoCache"])
         self.assertNotIn("加载更多未来排队中", res["hintWithCache"])
-        self.assertIn("加载更多未来排队中", res["hintInflight"])
+        self.assertNotIn("加载更多未来排队中", res["hintInflight"])
         self.assertNotIn("加载更多未来排队中", res["hintAfter304"])
+        self.assertIn("未来排队取不到", res["hintAfter304"])
         self.assertEqual((res["dup"], res["early"], res["lanes"]), (1, 1, 1))
         self.assertTrue(res["etaCellHasNum"])
 

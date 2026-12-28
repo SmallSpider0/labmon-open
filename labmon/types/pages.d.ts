@@ -66,7 +66,7 @@ declare global {
     planMeta: Record<string, any> | null;
     metaOwner: string;
     coverage: {baseDays: number; fullDays: number; basePlanH: number; untilH: number; until: number; more: boolean; end: any; planComplete: boolean};
-    inFlight: {fullDays: number; fullReq: number; fullReqGen: any; fullProm: any; planH: number; planReq: number; planReqGen: any; planProm: any; syncingGen: any};
+    inFlight: {fullDays: number; fullReq: number; fullReqGen: any; fullProm: any; planH: number; planReq: number; planReqGen: any; planProm: any};
     error: {full: any; fullGen: any; fullDays: number; plan: any; planGen: any};
     person_colors: Readonly<Record<string, string>> | null;
     rowCache: Map<string, any>;

@@ -3545,7 +3545,10 @@ module.exports = function register(ctx) {
     const mid1 = countJobX(C1);
     ok(mid1.a === 1 && mid1.b === 0, "重拉未完成前须保留旧视窗 1000 且绝不出现两份 job_x：" + JSON.stringify(mid1));
     ok(mid1.cov === 12, "重拉未完成前覆盖范围不得提前推进：" + JSON.stringify(mid1));
-    has(mid1.hint, "同步新快照中，暂显旧计划…", "代次切换中须展示克制的同步提示：" + mid1.hint);
+    ok(mid1.hint === "", "代次切换同步中 #tlctl 不应渲染闪现提示：" + JSON.stringify(mid1.hint));
+    run(C1, `drawTimeline();`);
+    ok(!el(C1, "tlctl").innerHTML.includes("同步新快照") && !el(C1, "tlctl").innerHTML.includes("加载"),
+      "同步新快照期间控制栏 #tlctl 不应闪现同步/加载文字：" + el(C1, "tlctl").innerHTML);
     ok(run(C1, `globalThis.__CALLS.some(u => u.includes("api/overview/occ.json?days=2"))`),
       "首次分段检测到代次变化后须整视窗重拉同代次全量快照：" + JSON.stringify(run(C1, "globalThis.__CALLS")));
     run(C1, `globalThis.__RESOLVE_FULL({
@@ -3609,6 +3612,9 @@ module.exports = function register(ctx) {
     await run(C3, `TIMELINE_STORE.inFlight.planProm || loadOverviewOccPlan(36, {force: true})`);
     run(C3, `occSource()`);
     run(C3, `globalThis.__FAIL = true; D = ${JSON.stringify(mkSnap(1060, "host-b"))};`);
+    const trans3 = run(C3, `({hint: occStatusHint(), ctl: (() => { drawTimeline(); return document.getElementById("tlctl").innerHTML; })()})`);
+    ok(trans3.hint === "" && !trans3.ctl.includes("沿用"),
+      "新快照尚在过渡未报错时控制栏 #tlctl 不应闪现沿用旧计划文字：" + JSON.stringify(trans3));
     await run(C3, `loadOverviewOccPlan(36, {force: true})`);
     const stale3 = run(C3, `({
       a: occOf("host-a").map(x => x.n),
@@ -3622,6 +3628,22 @@ module.exports = function register(ctx) {
     ok(stale3.cov === 12, "新代次未就绪前覆盖范围应维持 12h：" + JSON.stringify(stale3));
     has(stale3.hint, "1 分钟前", "中文失败提示须标明旧计划年龄 1 分钟前：" + stale3.hint);
     has(stale3.enHint, "1m ago", "英文失败提示须标明旧计划年龄 1m ago：" + stale3.enHint);
+
+    // 3b) 历史加载中与未来计划无缓存加载中均不在 #tlctl 闪现加载文案；历史失败时仍稳定显示错误提示
+    const C3b = accCtx(mkSnap(1000, "host-a"), ADMIN_ME, "#/");
+    resetOccMock(C3b);
+    run(C3b, `
+      etagFetch = () => new Promise(() => {});
+      TL.cfg.set("tl", "week"); TL.v = null; render(true);
+      TIMELINE_STORE.inFlight.fullDays = 7; TIMELINE_STORE.inFlight.planH = 0; drawTimeline();
+    `);
+    ok(run(C3b, `occStatusHint()`) === "" && !el(C3b, "tlctl").innerHTML.includes("加载"),
+      "异步加载历史期间 #tlctl 不应渲染闪现文字：" + el(C3b, "tlctl").innerHTML);
+    run(C3b, `TIMELINE_STORE.inFlight.fullDays = 0; TIMELINE_STORE.inFlight.planH = 36; TIMELINE_STORE.forecast.chunks = []; drawTimeline();`);
+    ok(run(C3b, `occStatusHint()`) === "" && !el(C3b, "tlctl").innerHTML.includes("加载"),
+      "异步加载未来计划期间 #tlctl 不应渲染闪现文字：" + el(C3b, "tlctl").innerHTML);
+    run(C3b, `TIMELINE_STORE.inFlight.planH = 0; TIMELINE_STORE.error.full = "boom"; TIMELINE_STORE.error.fullDays = 7; drawTimeline();`);
+    has(el(C3b, "tlctl").innerHTML, "7 天历史取不到", "历史加载失败时 #tlctl 应稳定显示错误提示：" + el(C3b, "tlctl").innerHTML);
 
     // 4) 续拉 appendMode 遇代次漂移（1000 -> 1015）、缺口 (>1s)、空 generated 与异常空 304 均不得跨代拼接或推进 untilH
     const C4 = accCtx(mkSnap(1000, "host-a"), ADMIN_ME, "#/");

@@ -2685,7 +2685,7 @@ function createTimelineStore() {
     planMeta: null,
     metaOwner: "",
     coverage: {baseDays: 0, fullDays: 0, basePlanH: Infinity, untilH: 0, until: 0, more: false, end: null, planComplete: false},
-    inFlight: {fullDays: 0, fullReq: 0, fullReqGen: null, fullProm: null, planH: 0, planReq: 0, planReqGen: null, planProm: null, syncingGen: null},
+    inFlight: {fullDays: 0, fullReq: 0, fullReqGen: null, fullProm: null, planH: 0, planReq: 0, planReqGen: null, planProm: null},
     error: {full: null, fullGen: null, fullDays: 0, plan: null, planGen: null},
     person_colors: null,
     rowCache: new Map(),
@@ -2792,7 +2792,6 @@ function tlStoreResetPlan({keepLastView = false, bumpReq = true} = {}) {
   st.coverage.more = false;
   st.coverage.end = null;
   st.coverage.planComplete = false;
-  st.inFlight.syncingGen = null;
   st.inFlight.planH = 0;
   st.inFlight.planReqGen = null;
   st.inFlight.planProm = null;
@@ -3163,22 +3162,6 @@ function occStatusHint() {
   const needDays = occNeedDays();
   const needHist = needDays > baseDays;
   const needFar = occNeedPlanH() > occBasePlanHours();
-  const fullPending = st.inFlight.fullDays > 0;
-  const planPending = st.inFlight.planH > 0;
-  const dispGen = occDisplayedGen();
-  const showingStale = dispGen != null && D.generated != null && dispGen !== D.generated;
-  if (fullPending && needHist && (!st.fullOcc || st.history.days < needDays)) {
-    return `<span class="sm mut">${esc(t("member.home_tl_loading_days", {n: st.inFlight.fullDays || needDays}))}</span>`;
-  }
-  const syncingNew = (planPending && st.inFlight.syncingGen != null)
-    || (planPending && showingStale)
-    || (fullPending && st.forecast.planComplete && needFar && showingStale);
-  if (syncingNew) {
-    return `<span class="sm mut">${esc(t("member.home_tl_syncing_plan"))}</span>`;
-  }
-  if (planPending && !st.forecast.chunks.length && !st.forecast.lastView && !(st.fullOcc && st.forecast.planComplete)) {
-    return `<span class="sm mut">${esc(t("member.home_tl_loading_plan"))}</span>`;
-  }
   if (st.error.full && needHist && (!st.fullOcc || st.history.days < needDays) && (st.error.fullDays || 0) >= needDays) {
     return `<span class="sm mut">${esc(t("member.home_tl_err_days", {n: needDays}))}</span>`;
   }
@@ -3187,13 +3170,9 @@ function occStatusHint() {
     || (st.error.full && st.forecast.planComplete && !occFullMatchesGen(D.generated))
   );
   if (planFailed) {
-    const staleTxt = occStaleAgeText(dispGen);
+    const staleTxt = occStaleAgeText(occDisplayedGen());
     const msg = staleTxt ? t("member.home_tl_err_plan_stale", {stale: staleTxt}) : t("member.home_tl_err_plan");
     return `<span class="sm mut">${esc(msg)}</span>`;
-  }
-  if (showingStale && (needFar || needHist)) {
-    const staleTxt = occStaleAgeText(dispGen);
-    if (staleTxt) return `<span class="sm mut">${esc(staleTxt)}</span>`;
   }
   return "";
 }
@@ -3312,10 +3291,7 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
   const needDays = Math.max(1, Math.min(OCC_MAX_DAYS, Math.ceil(occNeedDays() || D.occ_days || 2)));
   st.inFlight.planH = reqH;
   st.inFlight.planReqGen = gen;
-  st.inFlight.syncingGen = null;
-  const syncWholeSnapshot = async driftGen => {
-    TIMELINE_STORE.inFlight.syncingGen = driftGen ?? null;
-    if (TLH) drawTimeline();
+  const syncWholeSnapshot = async () => {
     const cur = TIMELINE_STORE;
     const fullDays = Math.max(needDays, cur.fullOcc && cur.forecast.planComplete ? cur.history.days : 0);
     const fullOk = await loadOverviewOcc(fullDays, {force: true});
@@ -3355,10 +3331,10 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
         return false;
       }
       if (expectedGen != null && respGen !== expectedGen) {
-        return await syncWholeSnapshot(respGen);
+        return await syncWholeSnapshot();
       }
       if (sameGen && expectedPlanVer != null && respExpVer != null && respExpVer !== expectedPlanVer) {
-        return await syncWholeSnapshot(respGen);
+        return await syncWholeSnapshot();
       }
       const effGen = respGen ?? expectedGen;
       const effGenNum = finiteNum(effGen);
@@ -3367,7 +3343,7 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
       // 缺口防护：若返回分段起点与已有上界之间存在 >1s 缺口，不拼接也不推进覆盖范围，改为整视窗重拉
       if ((sameGen && Number.isFinite(cur.forecast.until) && chunkFrom > cur.forecast.until + 1)
           || (!sameGen && baseUntil != null && chunkFrom > baseUntil + 1)) {
-        return await syncWholeSnapshot(respGen);
+        return await syncWholeSnapshot();
       }
       const hasMore = !!body.plan_more;
       const chunkUntil = finiteNum(body.plan_until) ?? (hasMore ? NaN : Infinity);
@@ -3405,7 +3381,6 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
       cur.coverage.end = cur.forecast.end;
       cur.planMeta = respMeta;
       cur.metaOwner = who;
-      cur.inFlight.syncingGen = null;
       cur.error.plan = null;
       cur.error.planGen = null;
       cur._view = null;
@@ -3422,7 +3397,6 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
       if (seq === TIMELINE_STORE.inFlight.planReq) {
         TIMELINE_STORE.inFlight.planH = 0;
         TIMELINE_STORE.inFlight.planProm = null;
-        TIMELINE_STORE.inFlight.syncingGen = null;
       }
     }
   })();
