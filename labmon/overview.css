@@ -4116,8 +4116,9 @@ body.mini .sfoot .account-acts { flex-direction: column; gap: 2px; }
 .otherp-grp + .otherp-grp { margin-top: 12px; }
 .otherp-grp-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; background: color-mix(in srgb, var(--soft) 58%, var(--card)); border-bottom: 1px solid var(--line); min-width: 0; }
 .otherp-owner-wrap { display: inline-flex; align-items: center; gap: 7px; min-width: 0; flex: 1 1 auto; }
-.otherp-av { width: 20px; height: 20px; border-radius: 50%; flex: none; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 650; background: color-mix(in srgb, var(--muted) 14%, var(--card)); color: var(--muted); }
-.otherp-grp-hd.is-active .otherp-av { background: color-mix(in srgb, var(--accent) 14%, var(--card)); color: var(--accent); }
+.otherp-av { width: 22px; height: 22px; border-radius: 50%; flex: none; display: inline-flex; align-items: center; justify-content: center; overflow: hidden; font-size: 10px; line-height: 1; font-weight: 700; letter-spacing: -.01em; }
+.fav.otherp-av:not(.has-av) { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pc, var(--accent)) 18%, transparent); }
+.otherp-av.is-unowned { background: color-mix(in srgb, var(--muted) 14%, var(--card)); color: var(--muted); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--muted) 20%, transparent); }
 .otherp-owner { font-size: 12.5px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .otherp-grp-meta { flex: none; white-space: nowrap; font-size: 11.5px; }
 .otherp-rows { display: flex; flex-direction: column; }

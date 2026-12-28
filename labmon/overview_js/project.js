@@ -1550,8 +1550,21 @@ function otherProjsListHtml(items, view) {
       + `<button type="button" class="btn mini-btn" data-otherp="reset">${esc(t("member.otherp_reset_filt"))}</button></div>`;
   }
   return view.groups.map(g => {
-    const grpLabel = g.ownerKey === "__unowned__" ? t("member.otherp_group_unowned") : g.ownerKey;
-    const avatar = (Array.from(grpLabel.trim())[0] || "?").toUpperCase();
+    const isUnowned = g.ownerKey === "__unowned__";
+    const grpLabel = isUnowned ? t("member.otherp_group_unowned") : g.ownerKey;
+    let avHtml = "";
+    if (isUnowned) {
+      const ph = (Array.from(grpLabel.trim())[0] || "?").toUpperCase();
+      avHtml = `<span class="otherp-av is-unowned" aria-hidden="true">${esc(ph)}</span>`;
+    } else {
+      // api.project_list() 返回的 owner 为账号名（D.avatars.users）；仅在非已登记账号时回退人员名（D.avatars.people），防无头像账号误撞同名人员
+      const low = g.ownerKey.toLowerCase();
+      const isMe = !!(ME?.name && ME.name.toLowerCase() === low && "avatar_v" in ME);
+      const isKnownAcct = isMe || (Array.isArray(D.accounts) && D.accounts.some(a => String(a?.name || "").toLowerCase() === low));
+      const avKind = avatarInfo(g.ownerKey, "user") ? "user"
+        : (!isKnownAcct && avatarInfo(g.ownerKey, "person") ? "person" : "user");
+      avHtml = pfav(g.ownerKey, "", "fav otherp-av", avKind);
+    }
     const grpMeta = otherProjsGroupMeta(g);
     const body = g.rows.map(({e, m}) => {
       const title = e.title || e.id;
@@ -1568,7 +1581,7 @@ function otherProjsListHtml(items, view) {
     }).join("");
     const hdCls = g.activeTier < 2 ? "otherp-grp-hd is-active" : "otherp-grp-hd";
     return `<div class="card otherp-grp" data-otherp-owner="${esc(g.ownerKey)}"><div class="${hdCls}">`
-      + `<span class="otherp-owner-wrap"><span class="otherp-av" aria-hidden="true">${esc(avatar)}</span><b class="otherp-owner">${esc(grpLabel)}</b></span>`
+      + `<span class="otherp-owner-wrap">${avHtml}<b class="otherp-owner">${esc(grpLabel)}</b></span>`
       + `<span class="otherp-grp-meta sm mut num">${esc(grpMeta)}</span></div><div class="otherp-rows">${body}</div></div>`;
   }).join("");
 }
