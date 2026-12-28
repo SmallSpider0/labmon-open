@@ -208,6 +208,67 @@ module.exports = function register(ctx) {
     ok(!aDrw.includes('data-pj="r" data-p="proj-other-arch"'), "已归档他人项目不得显示恢复按钮");
   });
 
+  t("auth_scope", "他人项目抽屉成员头像复用全站唯一组件，覆盖自定义头像、无头像配色兜底、防碰撞与未认领占位", () => {
+    const {all} = makeAllSnap();
+    const avAll = JSON.parse(JSON.stringify(all));
+    avAll.avatars = {
+      users: {amy: "aa11bb22"},
+      people: {Carol: ["carol_u", "cc3344"], Alice: ["bob", "bb9988"]},
+    };
+    avAll.person_colors = {...(avAll.person_colors || {}), amy: "#378ADD", bob: "#1D9E75", alice: "#D85A30", Carol: "#7F77DD"};
+    avAll.accounts = [
+      {name: "amy", person: "Amy", role: "user"},
+      {name: "bob", person: null, role: "user"},
+      {name: "alice", person: null, role: "user"},
+      {name: "boss", person: null, role: "admin"},
+    ];
+    const items = [
+      {id: "proj-amy", title: "Amy 项目", owner: "amy", state: "在跑", alerts: 0, running: 1, readonly: true, archived: false},
+      {id: "proj-bob", title: "Bob 项目", owner: "bob", state: "空闲", alerts: 0, running: 0, readonly: true, archived: false},
+      {id: "proj-alice", title: "Alice 项目", owner: "alice", state: "等待", alerts: 0, running: 0, readonly: true, archived: false},
+      {id: "proj-carol", title: "Carol 项目", owner: "Carol", state: "空闲", alerts: 0, running: 0, readonly: true, archived: false},
+      {id: "proj-unowned", title: "无主项目", owner: null, state: "空闲", alerts: 0, running: 0, readonly: true, archived: false},
+    ];
+    const ADM = accCtx(avAll, {...ADMIN_ME, name: "boss", account: true, write: true, ops: true});
+    run(ADM, `OTHER_PROJS.items = ${JSON.stringify(items)}; OTHER_PROJS.loaded = true;`);
+    const drw = page(ADM, "#/other-projects");
+    const grpOf = key => {
+      const i = drw.indexOf(`data-otherp-owner="${key}"`);
+      ok(i >= 0, `应渲染分组 ${key}`);
+      const j = drw.indexOf('data-otherp-owner="', i + 1);
+      return j >= 0 ? drw.slice(i, j) : drw.slice(i);
+    };
+
+    const gAmy = grpOf("amy");
+    has(gAmy, 'class="fav otherp-av has-av"');
+    has(gAmy, 'style="--pc:#378ADD"');
+    has(gAmy, '<img class="av-img" src="api/avatar/amy?v=aa11bb22"');
+    has(gAmy, 'data-avfb="AM"');
+
+    const gBob = grpOf("bob");
+    has(gBob, 'class="fav otherp-av"');
+    has(gBob, 'style="--pc:#1D9E75"');
+    ok(!gBob.includes("has-av") && !gBob.includes("<img"), "无自定义头像成员不应渲染图片");
+    has(gBob, ">BO</span>");
+
+    const gAlice = grpOf("alice");
+    has(gAlice, 'class="fav otherp-av"');
+    has(gAlice, 'style="--pc:#D85A30"');
+    ok(!gAlice.includes("has-av") && !gAlice.includes("api/avatar/bob"), "已登记的无头像账号 alice 不得误撞同名人员 Alice->bob");
+    has(gAlice, ">AL</span>");
+
+    const gCarol = grpOf("Carol");
+    has(gCarol, 'class="fav otherp-av has-av"');
+    has(gCarol, 'style="--pc:#7F77DD"');
+    has(gCarol, '<img class="av-img" src="api/avatar/carol_u?v=cc3344"');
+    has(gCarol, 'data-avfb="CA"');
+
+    const gUnowned = grpOf("__unowned__");
+    has(gUnowned, 'class="otherp-av is-unowned"');
+    ok(!gUnowned.includes("has-av") && !gUnowned.includes("api/avatar/") && !gUnowned.includes("--pc:") && !gUnowned.includes('class="fav'), "未认领分组不得误套成员头像或人员配色");
+    clean(drw, "他人项目抽屉头像视图");
+  });
+
   t("auth_scope", "独立项目页 /p/<id>/ 只读提示与隐藏写按钮，以及接入个人机透明告知文案", () => {
     const PG = pjCtx(PJ_RO, ctx.EVN, {...ADMIN_ME, name: "boss", account: true, write: true, ops: true});
     const pHtml = app(PG);
