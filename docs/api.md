@@ -648,7 +648,7 @@ GET 的 `scope` 只选数据范围。省略、未知值和普通成员传入的 
 | 入口 | 默认 | 管理员 `?scope=all` |
 |---|---|---|
 | `/`、`/overview.json`、`/api/overview/occ.json`、`/api/hosts`、主机曲线 | 本人项目、无主项目、公共资源及已共享的使用视图 | 增加个人机、临时机、关联任务与占用。总览顶层 `scope` 为实际范围 |
-| `/api/projects` | 本人项目，管理员另含无主项目 | `data[]` 列出全部登记项目，包括尚未采集的项目。每项含 `id,title,state,owner,readonly,can_manage,archived`，已归档项另有 `revision` |
+| `/api/projects` | 本人项目，管理员另含无主项目，全景可见他人项目 | `data[]` 列出可见的登记项目，包括尚未采集的项目。每项含 `id,title,state,owner,alerts`。管理员全景另含 `readonly,can_manage,archived`，已归档项另有 `revision` |
 | `/api/pool/<id>/{series,queue}.json`、`/api/pools/options` | 按归属、成员资格和入口限制 | 可查看其他团队池，管理候选接口仍限内网管理员 |
 | `/api/colab/pools`、单池详情及 `host,ledger,series,queue,timeline` | 本人或已加入的池 | 可查看其他已登记池的运行、排队、历史与供给状态，未加入的池详情标记 `role="observer"`，不授予成员身份、邮箱管理或 Drive 授权 |
 | `/records.json` | 隐藏其他项目和私人资源的事件 | 全部排障事件。单传 `host` 或 `project` 时仅扩展到指定对象，分类计数与行共用过滤条件 |
@@ -919,7 +919,7 @@ labmon url [项目 id] [--json] # 看板入口链接（每个入口一行）；�
 | `GET /api/disk/tree` | 查询当前节点和一页直接子项，可展开至三层 |
 | `POST /api/disk/cleanup` | 主节点管理员标记待清理或撤销，只写标记 |
 | `GET /api/disk` | `{"rc", "out", "err", "data"}`：`out` 是排好的总盘概况与本人共享盘用量，`data` 是 `disk.person_storage` 的脱敏结果（`api.my_disk`） |
-| `GET /api/projects` | `{"rc", "out", "err", "data"}`，`data` 为按 ID 排序的 `{id, title, owner, state}` 数组，无项目时为 `[]`。普通用户仅见本人项目，管理员另见无主项目（`owner: null`）。按登记列出，状态取归档标记或最近一次总览摘要（在跑、等待、空闲、待采集）。备用返回 409 供客户端切换。 |
+| `GET /api/projects` | `{"rc", "out", "err", "data"}`，`data` 为按 ID 排序的 `{id, title, owner, state, alerts}` 数组，无项目时为 `[]`。`alerts` 为总览快照中的项目告警数（整数，无告警或无摘要时为 0）。普通用户仅见本人项目，管理员另见无主项目（`owner: null`），加 `?scope=all` 可见他人项目。按登记列出，状态取归档标记或最近一次总览摘要（在跑、等待、空闲、待采集）。备用返回 409 供客户端切换。 |
 | `GET /api/project/<id>/status` | `{"rc", "out", "err", "data"}`：`out` 是排好的项目现状（失败任务的日志尾行压成一行，最多 160 字。共享池与跨机收尾在跑行同时标注实际物理宿主机 id 与实时 `CPU x.x 核`，已移除孤儿池伪主机明确标注仅余在跑/残留队列收尾，不改动快照契约），`data` 是项目快照原样（[schema.md](schema.md)；还没采集过为 null）（`api.status`） |
 | `GET /api/project/<id>/disk` | 同上，`data` 是项目快照的 `storage`（`disk.project_storage`，`api.disk`；字段见 [schema.md](schema.md)） |
 | `GET /api/project/<id>/records?host=&cat=&q=&limit=&full=` | `out` 每条详情最多显示前 3 行、200 字，`full=1` 显示全文。`data` 是完整记录行，新的在前（`api.records`；`limit` 缺省 30、最多 1000；允许主机集合并入 `projects.compute_scope` 的共有池入口，支持 `--host pool` / `pool:<id>`，`host` 不在项目所用主机与池内时 `rc` 3） |

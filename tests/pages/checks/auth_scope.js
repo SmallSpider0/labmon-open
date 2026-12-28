@@ -167,6 +167,14 @@ module.exports = function register(ctx) {
     has(rankDrw, "otherp-st is-idle");
     clean(rankDrw, "他人项目抽屉排序视图");
 
+    // 他人项目只从列表取得告警数，空闲但有告警的项目也属于活跃项目。
+    run(ADM2, 'otherProjsAct("filter", {v: "active"});');
+    const activeRows = el(ADM2, "drwp").innerHTML;
+    has(activeRows, 'data-otherp-id="proj-m-alert"');
+    has(activeRows, 'data-otherp-id="proj-a-run"');
+    has(activeRows, "匹配 2 / 6");
+    run(ADM2, 'otherProjsAct("filter", {v: "all"});');
+
     // 关键词搜索与清空/重置
     run(ADM, 'otherProjsInput({value: "语音"});');
     const filtered = el(ADM, "drwp").innerHTML;

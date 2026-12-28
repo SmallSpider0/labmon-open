@@ -1327,11 +1327,10 @@ let OTHERP_UI = {q: "", filter: "all"};
 function otherProjsLeave() { OTHERP_UI = {q: "", filter: "all"}; }
 function otherProjMeta(e) {
   const liveP = (D.projects || []).find(x => x.id === e.id);
-  const meta = D.proj_meta?.[e.id];
   const st = String(e.state || "");
   const isRun = !!liveP?.running || st === t("member.otherp_running") || st === t("member.otherp_running", undefined, {lang: "zh-CN"}) || /run/i.test(st);
   const isIdle = !isRun && (st === t("member.home_tag_idle") || st === t("member.home_tag_idle", undefined, {lang: "zh-CN"}) || /idle/i.test(st));
-  const alerts = Number(liveP?.alerts ?? meta?.alerts ?? e.alerts ?? 0) || 0;
+  const alerts = e.alerts;
   const isActive = isRun || alerts > 0;
   const rank = alerts > 0 ? 0 : isRun ? 1 : isIdle ? 3 : 2;
   return {isRun, isIdle, isActive, alerts, state: st, rank};
