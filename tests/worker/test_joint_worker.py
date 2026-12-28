@@ -8,7 +8,7 @@ from unittest import mock
 
 from labmon import config, joint, lease, overview, projects, state, store
 from tests.fixtures import Hosts, add_account, usage_row
-from tests.sizes import LargeTest
+from tests.sizes import LargeTest, MediumTest
 from tests.test_joint import JointBase
 from tests.worker.helpers import gpu_info, running_entry, wait_job_done
 
@@ -67,6 +67,83 @@ class JointWorkers(JointBase):
             return self.m.claim_try(q, name, w.host, self.now)
         with ThreadPoolExecutor(max_workers=len(names)) as workers:
             return list(workers.map(run, zip((self.a, self.b, self.c), names)))
+
+
+class JointDependencyTest(JointWorkers, MediumTest):
+    def check_claim_order(self, par, *, claim_last=False):
+        rows = ["b|true # after=a", "c|true # after=a"]
+        rows.insert(2 if claim_last else 0, "a|true # after=prev")
+        self.register(*rows, par=par)
+        self.assertEqual(self.m.claim(self.q, "a", self.a.host, self.now)[0], 1)
+        self.a.queue_durs([self.q])
+        self.a.running["a"] = dict(running_entry("a", "demo", t0=self.now), q=self.q)
+        self.a.list_state([self.q])
+        q, = self.b.registry()
+        self.b.queue_durs([q])
+        self.b.peer_t = self.now
+        self.b.peer_st = {self.a.host: {"t": self.now}}
+        for peers in ([], [(self.a.host, 0, self.now, self.a.todo[0])]):
+            with self.subTest(peer=bool(peers)):
+                self.b.peer_todo = peers
+                self.b.dep_state([q], self.now)
+                self.assertEqual(len(self.b.dep_lanes), 1)
+                lane, = self.b.todo
+                for name, hints in self.b.qlists[q["key"]][1]:
+                    if name == "a":
+                        continue
+                    req = dict(hints, project=q["project"], name=name)
+                    self.assertEqual(self.b.dep_block(req, self.now)[0], "wait")
+                    self.assertFalse(req.get("win_deadlock"))
+                self.assertEqual(lane["jobs"], ["a", "b", "c"])
+                self.assertEqual(lane["jobs"], self.a.todo[0]["jobs"])
+                self.assertEqual(lane["claimed"], ["a"])
+                self.assertNotIn("a", lane["deps"])
+                self.assertIn("a", lane["requirements"])
+                self.assertIn("a", lane["admission"])
+
+    def test_parallel_claim_order(self):
+        self.check_claim_order(2)
+
+    def test_claim_beyond_parallel_window(self):
+        self.check_claim_order(2, claim_last=True)
+
+    def test_serial_claim_order(self):
+        self.check_claim_order(1)
+
+    def test_claim_overrides_terminal_until_release(self):
+        self.register("a|true", "b|true # after=a")
+        self.assertEqual(self.m.claim(self.q, "a", self.a.host, self.now)[0], 1)
+        for worker, ext in ((self.a, "done"), (self.b, "failed")):
+            with self.subTest(ext=ext):
+                q, = worker.registry()
+                worker.queue_durs([q])
+                mark = self.st / ("a." + ext)
+                mark.touch()
+                worker.dep_state([q], self.now)
+                mark.unlink()
+                lane, = worker.todo
+                self.assertEqual(lane["jobs"], ["a", "b"])
+                self.assertEqual(lane.get("frozen", []), [] if worker is self.a else ["a"])
+                self.assertEqual(worker.dep_idx[("demo", "a")], "pending")
+                self.assertNotIn(("demo", "a"), worker.marks)
+
+    def test_verify_overrides_terminal_in_place(self):
+        self.register("a|true", "b|true # after=a", "c|true # after=b")
+        self.st.mkdir(exist_ok=True, parents=True)
+        (self.st / "b.verify").touch()
+        self.a.queue_durs([self.q])
+        for ext in ("done", "failed"):
+            with self.subTest(ext=ext):
+                mark = self.st / ("b." + ext)
+                mark.touch()
+                self.a.dep_state([self.q], self.now)
+                mark.unlink()
+                lane, = self.a.todo
+                self.assertEqual(lane["jobs"], ["a", "b", "c"])
+                self.assertEqual(lane["verify"], ["b"])
+                self.assertIn("b", lane["deps"])
+                self.assertEqual(self.a.dep_idx[("demo", "b")], "pending")
+                self.assertNotIn(("demo", "b"), self.a.marks)
 
 
 class JointWorkerTest(JointWorkers, LargeTest):
