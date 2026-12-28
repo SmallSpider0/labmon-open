@@ -1322,32 +1322,60 @@ function archDrawer() {
   return dHead(`<span class="fav">${icon("archive")}</span>`, t("member.proj_arch_drw_title"), t("member.proj_arch_drw_sub"))
     + `<div class="db">${typeof PJMSG === "string" ? `<div class="rn-state">${esc(PJMSG)}</div>` : ""}${bar}<div id="arch-list">${archListHtml(A, list)}</div></div>`;
 }
-// 独立单一职责抽屉：「他人项目」（#/other-projects，仅管理员，只读排障；按成员分组 + 实时关键词搜索 + 状态/告警徽标）
-let OTHERP_UI = {q: ""};
-function otherProjsLeave() { OTHERP_UI = {q: ""}; }
-function otherProjsView(items) {
-  const q = OTHERP_UI.q.trim().toLowerCase();
-  const list = (items || []).filter(e => !q
-    || String(e.title || "").toLowerCase().includes(q)
-    || String(e.id || "").toLowerCase().includes(q)
-    || String(e.owner || "").toLowerCase().includes(q)
-    || String(e.state || "").toLowerCase().includes(q));
-  const groups = new Map();
-  for (const e of list) {
-    const k = String(e.owner || "").trim() || "__unowned__";
-    if (!groups.has(k)) groups.set(k, []);
-    groups.get(k).push(e);
-  }
-  const ordered = [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0], langResolved(), {numeric: true, sensitivity: "base"}));
-  return {q, list, groups: ordered};
-}
+// 独立单一职责抽屉：「他人项目」（#/other-projects，仅管理员，只读排障；按成员分组 + 实时关键词搜索 + 活跃筛选 + 排障优先排序）
+let OTHERP_UI = {q: "", filter: "all"};
+function otherProjsLeave() { OTHERP_UI = {q: "", filter: "all"}; }
 function otherProjMeta(e) {
   const liveP = (D.projects || []).find(x => x.id === e.id);
   const meta = D.proj_meta?.[e.id];
   const st = String(e.state || "");
   const isRun = !!liveP?.running || st === t("member.otherp_running") || st === t("member.otherp_running", undefined, {lang: "zh-CN"}) || /run/i.test(st);
-  const alerts = Number(liveP?.alerts ?? meta?.alerts ?? 0) || 0;
-  return {isRun, alerts, state: st};
+  const isIdle = !isRun && (st === t("member.home_tag_idle") || st === t("member.home_tag_idle", undefined, {lang: "zh-CN"}) || /idle/i.test(st));
+  const alerts = Number(liveP?.alerts ?? meta?.alerts ?? e.alerts ?? 0) || 0;
+  const isActive = isRun || alerts > 0;
+  const rank = alerts > 0 ? 0 : isRun ? 1 : isIdle ? 3 : 2;
+  return {isRun, isIdle, isActive, alerts, state: st, rank};
+}
+function otherProjsView(items) {
+  const lang = langResolved();
+  const cmp = (a, b) => String(a).localeCompare(String(b), lang, {numeric: true, sensitivity: "base"});
+  const q = OTHERP_UI.q.trim().toLowerCase();
+  const filter = OTHERP_UI.filter === "active" ? "active" : "all";
+  const all = (items || []).map(e => ({e, m: otherProjMeta(e)}));
+  const list = all.filter(({e, m}) => {
+    if (filter === "active" && !m.isActive) return false;
+    if (!q) return true;
+    return String(e.title || "").toLowerCase().includes(q)
+      || String(e.id || "").toLowerCase().includes(q)
+      || String(e.owner || "").toLowerCase().includes(q)
+      || String(e.state || "").toLowerCase().includes(q);
+  });
+  const groups = new Map();
+  for (const row of list) {
+    const k = String(row.e.owner || "").trim() || "__unowned__";
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(row);
+  }
+  const ordered = [...groups.entries()].map(([ownerKey, rows]) => {
+    rows.sort((a, b) => (a.m.rank - b.m.rank)
+      || (b.m.alerts - a.m.alerts)
+      || cmp(a.e.title || a.e.id || "", b.e.title || b.e.id || "")
+      || cmp(a.e.id || "", b.e.id || ""));
+    const runN = rows.filter(x => x.m.isRun).length;
+    const alertN = rows.filter(x => x.m.alerts > 0).length;
+    const activeTier = alertN > 0 ? 0 : runN > 0 ? 1 : 2;
+    return {ownerKey, rows, runN, alertN, activeTier};
+  }).sort((a, b) => (a.activeTier - b.activeTier)
+    || ((a.ownerKey === "__unowned__" ? 1 : 0) - (b.ownerKey === "__unowned__" ? 1 : 0))
+    || cmp(a.ownerKey, b.ownerKey));
+  return {q, filter, list, groups: ordered};
+}
+function otherProjsGroupMeta(g) {
+  const parts = [];
+  if (g.alertN > 0) parts.push(t("member.otherp_grp_alerts", {n: g.alertN}));
+  if (g.runN > 0) parts.push(t("member.otherp_grp_run", {n: g.runN}));
+  parts.push(t("member.otherp_grp_total", {n: g.rows.length}));
+  return parts.join(" · ");
 }
 function otherProjsListHtml(items, view) {
   if (OTHER_PROJS.err && !items.length) {
@@ -1356,26 +1384,35 @@ function otherProjsListHtml(items, view) {
   if (!OTHER_PROJS.loaded && OTHER_PROJS.busy) return `<div class="card empty">${esc(t("member.otherp_loading"))}</div>`;
   if (!items.length) return `<div class="card empty">${esc(t("member.otherp_empty"))}</div>`;
   if (!view.list.length) {
-    return `<div class="card empty arch-empty"><div>${esc(t("member.otherp_no_match", {q: OTHERP_UI.q.trim()}))}</div>`
-      + `<button type="button" class="btn mini-btn" data-otherp="clear">${esc(t("member.proj_arch_clear_filt"))}</button></div>`;
+    const msg = view.q ? t("member.otherp_no_match", {q: OTHERP_UI.q.trim()}) : t("member.otherp_no_active");
+    return `<div class="card empty otherp-empty"><div>${esc(msg)}</div>`
+      + `<button type="button" class="btn mini-btn" data-otherp="reset">${esc(t("member.otherp_reset_filt"))}</button></div>`;
   }
-  return view.groups.map(([ownerKey, rows]) => {
-    const grpLabel = ownerKey === "__unowned__" ? t("member.otherp_group_unowned") : ownerKey;
-    const body = rows.map(e => {
-      const m = otherProjMeta(e), title = e.title || e.id;
-      const badges = [
-        m.isRun ? `<span class="badge b-ok tag-sm">${esc(t("member.otherp_running"))}</span>` : (m.state ? `<span class="badge b-mute tag-sm">${esc(m.state)}</span>` : ""),
-        m.alerts > 0 ? `<span class="badge b-bad tag-sm">${esc(t("member.otherp_alerts", {n: m.alerts}))}</span>` : "",
-      ].filter(Boolean).join("");
-      return `<div class="arch-row otherp-row" data-otherp-id="${esc(e.id)}">`
-        + `<div class="arch-top"><div class="arch-ident"><span class="dot" style="background:${color(e.id)}"></span><b class="arch-title" ${tip(title)}>${esc(title)}</b><code class="arch-id">${esc(e.id)}</code>${badges}</div>`
-        + `<div class="arch-acts"><a class="btn mini-btn" href="#/p/${encodeURIComponent(e.id)}">${esc(t("member.otherp_open_btn"))}</a></div></div></div>`;
+  return view.groups.map(g => {
+    const grpLabel = g.ownerKey === "__unowned__" ? t("member.otherp_group_unowned") : g.ownerKey;
+    const avatar = (Array.from(grpLabel.trim())[0] || "?").toUpperCase();
+    const grpMeta = otherProjsGroupMeta(g);
+    const body = g.rows.map(({e, m}) => {
+      const title = e.title || e.id;
+      const alertHtml = m.alerts > 0 ? `<span class="badge b-bad otherp-badge">${esc(t("member.otherp_alerts", {n: m.alerts}))}</span>` : "";
+      const stateHtml = m.isRun
+        ? `<span class="otherp-st is-run"><span class="otherp-st-dot" aria-hidden="true"></span>${esc(t("member.otherp_running"))}</span>`
+        : m.state
+          ? `<span class="otherp-st ${m.isIdle ? "is-idle" : "is-wait"}">${esc(m.state)}</span>`
+          : "";
+      return `<a class="otherp-row" href="#/p/${encodeURIComponent(e.id)}" data-otherp-id="${esc(e.id)}">`
+        + `<span class="otherp-main"><span class="dot otherp-dot" style="background:${color(e.id)}"></span>`
+        + `<span class="otherp-ident"><b class="otherp-title" ${tip(title)}>${esc(title)}</b><code class="otherp-id">${esc(e.id)}</code></span></span>`
+        + `<span class="otherp-side">${alertHtml}${stateHtml}<span class="otherp-chev" aria-hidden="true">›</span></span></a>`;
     }).join("");
-    return `<div class="card arch-list otherp-grp" data-otherp-owner="${esc(ownerKey)}"><div class="chd wrap"><b>${esc(grpLabel)}</b><span class="sm mut num">${rows.length}</span></div>${body}</div>`;
+    const hdCls = g.activeTier < 2 ? "otherp-grp-hd is-active" : "otherp-grp-hd";
+    return `<div class="card otherp-grp" data-otherp-owner="${esc(g.ownerKey)}"><div class="${hdCls}">`
+      + `<span class="otherp-owner-wrap"><span class="otherp-av" aria-hidden="true">${esc(avatar)}</span><b class="otherp-owner">${esc(grpLabel)}</b></span>`
+      + `<span class="otherp-grp-meta sm mut num">${esc(grpMeta)}</span></div><div class="otherp-rows">${body}</div></div>`;
   }).join("");
 }
-function otherProjsCountText(shown, total, q) {
-  return q ? t("member.otherp_match", {shown, total}) : t("member.otherp_count", {n: total});
+function otherProjsCountText(shown, total, q, filter) {
+  return (q || filter === "active") ? t("member.otherp_match", {shown, total}) : t("member.otherp_count", {n: total});
 }
 function otherProjsPatch() {
   const pane = document.getElementById("drwp");
@@ -1384,20 +1421,37 @@ function otherProjsPatch() {
   const items = OTHER_PROJS.items, view = otherProjsView(items);
   box.innerHTML = otherProjsListHtml(items, view);
   const cnt = pane.querySelector("#otherp-cnt");
-  if (cnt) cnt.textContent = otherProjsCountText(view.list.length, items.length, view.q);
+  if (cnt) cnt.textContent = otherProjsCountText(view.list.length, items.length, view.q, view.filter);
   const clr = /** @type {HTMLElement | null} */ (pane.querySelector("#otherp-clr"));
   if (clr) clr.hidden = !OTHERP_UI.q;
+  pane.querySelectorAll?.('[data-otherp="filter"]').forEach(btn => {
+    const on = btn.getAttribute("data-v") === view.filter;
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+  });
   return true;
 }
 function otherProjsInput(el) {
   OTHERP_UI.q = String(el?.value ?? "");
   if (!otherProjsPatch()) render("keep");
 }
-function otherProjsAct(act) {
-  if (act === "clear") {
+function otherProjsAct(act, d = {}) {
+  const pane = document.getElementById("drwp");
+  const inp = /** @type {HTMLInputElement | null} */ (pane?.querySelector?.("#otherp-q") || null);
+  if (act === "filter") {
+    const v = d.v;
+    if (v !== "all" && v !== "active") return;
+    if (OTHERP_UI.filter === v) return;
+    OTHERP_UI.filter = v;
+    if (!otherProjsPatch()) render("keep");
+  } else if (act === "clear") {
     OTHERP_UI.q = "";
-    const pane = document.getElementById("drwp");
-    const inp = /** @type {HTMLInputElement | null} */ (pane?.querySelector?.("#otherp-q") || null);
+    if (inp) inp.value = "";
+    if (!otherProjsPatch()) { FFOCUS = "otherp-q"; render("keep"); }
+    else inp?.focus?.({preventScroll: true});
+  } else if (act === "reset") {
+    OTHERP_UI.q = "";
+    OTHERP_UI.filter = "all";
     if (inp) inp.value = "";
     if (!otherProjsPatch()) { FFOCUS = "otherp-q"; render("keep"); }
     else inp?.focus?.({preventScroll: true});
@@ -1408,10 +1462,13 @@ function otherProjsAct(act) {
 function otherProjsDrawer() {
   if (canUseFullScope()) otherProjsNeed();
   const items = OTHER_PROJS.items, view = otherProjsView(items);
-  const bar = `<div class="arch-bar">`
-    + `<label class="lgq arch-qbox">${icon("search")}<input id="otherp-q" type="search" data-otherpq placeholder="${esc(t("member.otherp_search_ph"))}" value="${esc(OTHERP_UI.q)}" aria-label="${esc(t("member.otherp_search_aria"))}" autocomplete="off">`
-    + `<button type="button" id="otherp-clr" class="arch-clr" data-otherp="clear" aria-label="${esc(t("member.otherp_clear_aria"))}"${OTHERP_UI.q ? "" : " hidden"}>×</button></label>`
-    + `<span id="otherp-cnt" class="arch-cnt sm mut num">${esc(otherProjsCountText(view.list.length, items.length, view.q))}</span></div>`;
+  const filters = [["all", t("member.otherp_filter_all")], ["active", t("member.otherp_filter_active")]];
+  const bar = `<div class="otherp-bar">`
+    + `<label class="lgq otherp-qbox">${icon("search")}<input id="otherp-q" type="search" data-otherpq placeholder="${esc(t("member.otherp_search_ph"))}" value="${esc(OTHERP_UI.q)}" aria-label="${esc(t("member.otherp_search_aria"))}" autocomplete="off">`
+    + `<button type="button" id="otherp-clr" class="otherp-clr" data-otherp="clear" aria-label="${esc(t("member.otherp_clear_aria"))}"${OTHERP_UI.q ? "" : " hidden"}>×</button></label>`
+    + `<div class="otherp-bar-r"><div class="seg otherp-seg" role="group" aria-label="${esc(t("member.otherp_filter_aria"))}">${filters.map(([v, l]) =>
+      `<button type="button" data-otherp="filter" data-v="${v}" class="${view.filter === v ? "on" : ""}" aria-pressed="${view.filter === v}">${esc(l)}</button>`).join("")}</div>`
+    + `<span id="otherp-cnt" class="otherp-cnt sm mut num">${esc(otherProjsCountText(view.list.length, items.length, view.q, view.filter))}</span></div></div>`;
   return dHead(`<span class="fav">${icon("users")}</span>`, esc(t("member.otherp_drw_title")), esc(t("member.otherp_drw_sub")))
     + `<div class="db">${bar}<div id="otherp-list">${otherProjsListHtml(items, view)}</div></div>`;
 }

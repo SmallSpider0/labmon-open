@@ -124,10 +124,65 @@ module.exports = function register(ctx) {
     has(drw, 'data-otherp-owner="bob"');
     has(drw, "Amy 视觉微调");
     has(drw, "Bob 语音基线");
+    has(drw, '<a class="otherp-row" href="#/p/proj-amy" data-otherp-id="proj-amy">');
+    has(drw, '<a class="otherp-row" href="#/p/proj-bob" data-otherp-id="proj-bob">');
+    has(drw, 'class="otherp-chev"');
+    ok(!drw.includes("otherp_open_btn") && !drw.includes('>查看</a>'), "整行可点后不得保留重复的查看按钮");
+    ok(!drw.includes("<select"), "他人项目筛选不得使用原生 <select>");
+    has(drw, 'class="seg otherp-seg"');
+    has(drw, 'data-otherp="filter" data-v="active"');
+    has(drw, "1 告警 · 1 在跑 · 共 1");
+    clean(drw, "他人项目抽屉默认视图");
+
+    // 活跃筛选（含在跑或告警）应过滤仅等待/空闲的分组
+    run(ADM, 'otherProjsAct("filter", {v: "active"});');
+    const actHtml = el(ADM, "drwp").innerHTML;
+    has(actHtml, "Amy 视觉微调");
+    ok(!actHtml.includes("Bob 语音基线"), "活跃筛选应隐藏无在跑且无告警的项目");
+    has(actHtml, "匹配 1 / 2");
+    run(ADM, 'otherProjsAct("filter", {v: "all"});');
+    has(el(ADM, "drwp").innerHTML, "Bob 语音基线");
+
+    // 排障优先排序：存在告警/在跑项目的成员分组靠前，组内告警 > 在跑 > 等待 > 空闲
+    const rankItems = [
+      {id: "proj-z-idle", title: "Z 空闲项目", owner: "zoe", state: "空闲", alerts: 0, running: 0, readonly: true, archived: false},
+      {id: "proj-a-idle", title: "A 空闲", owner: "alan", state: "空闲", alerts: 0, running: 0, readonly: true, archived: false},
+      {id: "proj-a-run", title: "A 在跑", owner: "alan", state: "在跑", alerts: 0, running: 1, readonly: true, archived: false},
+      {id: "proj-m-wait", title: "M 等待", owner: "mia", state: "等待", alerts: 0, running: 0, readonly: true, archived: false},
+      {id: "proj-m-alert", title: "M 告警", owner: "mia", state: "空闲", alerts: 2, running: 0, readonly: true, archived: false},
+      {id: "proj-a-wait", title: "A 等待", owner: "alan", state: "等待", alerts: 0, running: 0, readonly: true, archived: false},
+    ];
+    const ADM2 = accCtx(all, {...ADMIN_ME, name: "boss", account: true, write: true, ops: true});
+    run(ADM2, `OTHER_PROJS.items = ${JSON.stringify(rankItems)}; OTHER_PROJS.loaded = true;`);
+    const rankDrw = page(ADM2, "#/other-projects");
+    const ownerPos = ["mia", "alan", "zoe"].map(k => rankDrw.indexOf(`data-otherp-owner="${k}"`));
+    ok(ownerPos[0] >= 0 && ownerPos[0] < ownerPos[1] && ownerPos[1] < ownerPos[2], "告警与在跑成员分组必须排在空闲分组前");
+    const miaOrder = ["proj-m-alert", "proj-m-wait"].map(k => rankDrw.indexOf(`data-otherp-id="${k}"`));
+    ok(miaOrder[0] >= 0 && miaOrder[0] < miaOrder[1], "组内有告警项目应排在等待前");
+    const alanOrder = ["proj-a-run", "proj-a-wait", "proj-a-idle"].map(k => rankDrw.indexOf(`data-otherp-id="${k}"`));
+    ok(alanOrder[0] >= 0 && alanOrder[0] < alanOrder[1] && alanOrder[1] < alanOrder[2], "组内应按在跑 > 等待 > 空闲排序");
+    has(rankDrw, "1 告警 · 共 2");
+    has(rankDrw, "1 在跑 · 共 3");
+    has(rankDrw, "共 1");
+    has(rankDrw, "otherp-st is-idle");
+    clean(rankDrw, "他人项目抽屉排序视图");
+
+    // 关键词搜索与清空/重置
     run(ADM, 'otherProjsInput({value: "语音"});');
     const filtered = el(ADM, "drwp").innerHTML;
     has(filtered, "Bob 语音基线");
     ok(!filtered.includes("Amy 视觉微调"), "关键词搜索应实时过滤他人项目抽屉");
+    run(ADM, 'otherProjsAct("clear");');
+    has(el(ADM, "drwp").innerHTML, "Amy 视觉微调");
+    run(ADM, 'otherProjsInput({value: "不存在的项目"});');
+    has(el(ADM, "drwp").innerHTML, 'data-otherp="reset"');
+    run(ADM, 'otherProjsAct("reset");');
+    has(el(ADM, "drwp").innerHTML, "Amy 视觉微调");
+    has(el(ADM, "drwp").innerHTML, "2 个项目");
+    run(ADM2, 'otherProjsInput({value: "不存在"}); otherProjsAct("filter", {v: "active"});');
+    has(el(ADM2, "drwp").innerHTML, 'data-otherp="reset"');
+    run(ADM2, 'otherProjsAct("reset");');
+    has(el(ADM2, "drwp").innerHTML, "Z 空闲项目");
 
     // 他人项目管理抽屉：保留更改归属，隐藏归档与常规写操作
     const mDrw = page(ADM, "#/p/proj-amy/manage");
