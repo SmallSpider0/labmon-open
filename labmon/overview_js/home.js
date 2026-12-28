@@ -3012,7 +3012,36 @@ function occCoveredPlanH() {
   }
   return baseH;
 }
-// 纯标量计算当前视图所需的未来推演小时数（严禁调用 tlRange()/tlOccItems()/occSource()，杜绝数据源选择重入递归，#1253）
+// 仅在近景且未手动拖动时，为缺少窗内正常预测、但带首个远期分段内 pinned 保底块的物理机触发有界预取（只读 D.occ，严禁调 occSource() 防递归）
+function occNearPinPrefetchH(now, baseH) {
+  if (TL.v || !D.occ_plan_more) return baseH;
+  const mode = TL.cfg ? TL.cfg.get("tl", "near") : ST.get("ovtl", "near");
+  if (mode !== "near") return baseH;
+  const stepH = OCC_PLAN_STEPS_H.find(h => h > baseH);
+  if (!stepH) return baseH;
+  const rawOcc = D.occ;
+  if (!rawOcc || typeof rawOcc !== "object") return baseH;
+  const baseUntil = finiteNum(D.occ_plan_until) ?? (now + baseH * 3600);
+  const stepLimit = now + stepH * 3600;
+  const hostFilter = TLH && Array.isArray(TLH.hs) ? new Set(TLH.hs.map(h => h?.id).filter(Boolean)) : null;
+  for (const hid of Object.keys(rawOcc)) {
+    if (isPoolId(hid) || (hostFilter && !hostFilter.has(hid))) continue;
+    const rows = rawOcc[hid];
+    if (!Array.isArray(rows) || !rows.length) continue;
+    let hasNearPlan = false, earliestPin = Infinity;
+    for (let i = 0; i < rows.length; i++) {
+      const x = rows[i];
+      if (!occIsPlan(x)) continue;
+      const t0 = finiteNum(x.t0), t1 = finiteNum(x.t1);
+      if (t0 == null || t1 == null || t1 <= t0 || t1 <= now) continue;
+      if (!x.pinned && t0 < baseUntil) { hasNearPlan = true; break; }
+      if (x.pinned && t0 >= baseUntil && t0 < earliestPin) earliestPin = t0;
+    }
+    if (!hasNearPlan && earliestPin < stepLimit) return stepH;
+  }
+  return baseH;
+}
+// 纯标量计算当前视图所需的未来推演小时数（严禁调用 tlRange()/tlOccItems()/occSource()/occCurrentBase()，杜绝数据源选择重入递归，#1253/#1876）
 function occNeedPlanH(range = null) {
   const baseH = occBasePlanHours();
   if (!Number.isFinite(baseH)) return baseH;
@@ -3020,6 +3049,7 @@ function occNeedPlanH(range = null) {
   if (now == null) return baseH;
   const mode = TL.cfg ? TL.cfg.get("tl", "near") : ST.get("ovtl", "near");
   if (!TL.v && mode === "all") return Infinity;
+  const pinH = occNearPinPrefetchH(now, baseH);
   let t0 = now, t1 = now;
   if (range && typeof range.t0 === "number" && typeof range.t1 === "number") {
     t0 = range.t0;
@@ -3035,11 +3065,11 @@ function occNeedPlanH(range = null) {
     t0 = now - TL_FIT.now * TL.fw;
     t1 = now + (1 - TL_FIT.now) * TL.fw;
   } else {
-    return baseH;
+    return pinH;
   }
   const margin = Math.max(3600, (t1 - t0) * 0.25);
   const aheadH = Math.ceil((t1 + margin - now) / 3600);
-  if (aheadH <= baseH) return baseH;
+  if (aheadH <= baseH) return pinH;
   const planEnd = finiteNum(TIMELINE_STORE.forecast.end) ?? finiteNum(D.occ_plan_end);
   const step = OCC_PLAN_STEPS_H.find(h => h >= aheadH);
   if (!step || (planEnd != null && now + step * 3600 >= planEnd)) return Infinity;

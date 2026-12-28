@@ -1959,4 +1959,166 @@ module.exports = function register(ctx) {
     const sUsr = run(USR, "globalThis.__OCC_URLS.splice(0)");
     ok(sUsr.length === 1 && !sUsr[0].url.includes("scope=all"), `普通用户请求绝不应带 scope=all：${JSON.stringify(sUsr)}`);
   });
+
+  t("timeline", "#1876 近景物理机远期 pinned 保底有界补拉、严格去重与等待表截断分离", async () => {
+    const mkSnap = (occ, extra = {}) => {
+      const s = clone(OV);
+      s.occ_days = 2;
+      s.occ_plan_until = NOW + 12 * H;
+      s.occ_plan_more = true;
+      s.occ_plan_end = NOW + 72 * H;
+      s.occ = occ;
+      return {...s, ...extra};
+    };
+    const S = mkSnap({
+      "srv-a": [
+        {p: "proj-a", n: "pin_13h", t0: NOW + 13 * H, t1: NOW + 15 * H, g: [0], st: "plan", pinned: true},
+        {p: "proj-a", n: "pin_50h", t0: NOW + 50 * H, t1: NOW + 52 * H, g: [1], st: "plan", pinned: true},
+      ],
+      "srv-b": [{p: "proj-b", n: "near_ok", t0: NOW + 2 * H, t1: NOW + 3 * H, g: [0], st: "plan"}],
+      "pool:shared": [{p: "proj-b", n: "pool_pin", t0: NOW + 14 * H, t1: NOW + 16 * H, g: [], st: "plan", pool_plan: true, pinned: true}],
+    });
+    const waitItems = Array.from({length: 120}, (_, i) => ({
+      kind: "queue", project: "proj-a", name: `w_job_${i}`, root: "/data/p", queue: "jobs/s.txt",
+      host: null, est_host: "srv-a", shared: "shared", backlog: true, gpu_n: 1,
+      state: "backlog", why: "排队中", start: NOW + 600 + i * 300, pool_rank: i + 1,
+    }));
+    S.pool = {pools: [{
+      id: "shared", host_id: "pool:shared", label: "共有池", exclusive: false,
+      gpus: 4, free_gpus: 0, sched_free_gpus: 0, max_free_gpus: 0, online: 1, total: 1, running: 4, queued: 200,
+      hosts: [{id: "srv-a", label: "srv-a", online: true, gpus: 4, free_gpus: 0}],
+      queue: {lists: 1, claims: {"srv-a": 1}, backlog: 200, items: waitItems, items_total: 200, items_truncated: true},
+    }]};
+    const C = accCtx(S, ADMIN_ME, "#/");
+    run(C, `
+      globalThis.__OCC_URLS = [];
+      globalThis.etagFetch = async (url) => {
+        globalThis.__OCC_URLS.push(url);
+        const isSecond = url.includes("plan_from_h=36");
+        return {
+          notModified: false,
+          body: isSecond ? {
+            occ: {"srv-a": [{p: "proj-a", n: "pin_50h", t0: D.generated + 50 * 3600, t1: D.generated + 52 * 3600, g: [1], st: "plan"}]},
+            generated: D.generated, plan_only: true, plan_from: D.generated + 36 * 3600, plan_until: D.generated + 84 * 3600,
+            plan_more: false, plan_end: D.generated + 72 * 3600,
+          } : {
+            occ: {"srv-a": [
+              {p: "proj-a", n: "pin_13h", t0: D.generated + 13 * 3600, t1: D.generated + 15 * 3600, g: [0], st: "plan"},
+              {p: "proj-a", n: "mid_20h", t0: D.generated + 20 * 3600, t1: D.generated + 22 * 3600, g: [0], st: "plan"},
+            ]},
+            generated: D.generated, plan_only: true, plan_from: D.generated + 12 * 3600, plan_until: D.generated + 36 * 3600,
+            plan_more: true, plan_end: D.generated + 72 * 3600,
+          },
+        };
+      };
+      TL.v = null; TL.cfg.set("tl", "near"); TL.fw = 4 * 3600;
+      TLH = {hs: D.hosts, showHost: true};
+    `);
+    const need1 = run(C, `occNeedPlanH({t0: D.generated - 3600, t1: D.generated + 3 * 3600})`);
+    ok(need1 === 36, `13h pinned 保底应有界预取首段 36h，实际 ${need1}`);
+    run(C, `ensureOverviewOcc({t0: D.generated - 3600, t1: D.generated + 3 * 3600})`);
+    await run(C, `TIMELINE_STORE.inFlight.planProm || Promise.resolve()`);
+    const after1 = run(C, `({
+      urls: globalThis.__OCC_URLS.slice(),
+      pin13: occOf("srv-a").filter(x => x.n === "pin_13h"),
+      pin50: occOf("srv-a").filter(x => x.n === "pin_50h"),
+      mid20: occOf("srv-a").filter(x => x.n === "mid_20h").length,
+      covered: occCoveredPlanH(),
+    })`);
+    ok(after1.urls.length === 1 && after1.urls[0].includes("plan_only=1") && after1.urls[0].includes("plan_from_h=12") && after1.urls[0].includes("plan_until_h=36"),
+      `近景应仅发起一次 [12, 36) 有界补拉：${JSON.stringify(after1.urls)}`);
+    ok(after1.pin13.length === 1 && !after1.pin13[0].pinned, `首屏 pin_13h 与分段合并后须严格去重只显示 1 次：${JSON.stringify(after1.pin13)}`);
+    ok(after1.mid20 === 1 && after1.pin50.length === 1 && after1.covered === 36, `应合并 mid_20h 并保留未覆盖的 pin_50h：${JSON.stringify(after1)}`);
+    run(C, `ensureOverviewOcc({t0: D.generated - 3600, t1: D.generated + 3 * 3600})`);
+    ok(run(C, `globalThis.__OCC_URLS.length`) === 1, "已覆盖首段后再次 draw 不得重复请求");
+    await run(C, `loadOverviewOccPlan(84)`);
+    const after2 = run(C, `({pin50: occOf("srv-a").filter(x => x.n === "pin_50h")})`);
+    ok(after2.pin50.length === 1 && !after2.pin50[0].pinned, "后续拉取 [36, 84) 后 pin_50h 也应严格去重只显示 1 次");
+    const html = page(C, "#/");
+    has(html, "加载更多（已显示 120 / 共 200 条，再加载 80 条）");
+    clean(el(C, "tlbox").innerHTML, "#1876 近景补拉后时间线");
+
+    // 边界不触发：超远期 48h/72h、右边界恰好 36h、仅 12h 内正常块、仅池待领虚拟行、手动拖动窗口、occ_plan_more=false
+    const noTrigger = [
+      ["48h 超远期", mkSnap({"srv-a": [{p: "proj-a", n: "p48", t0: NOW + 48 * H, t1: NOW + 50 * H, g: [0], st: "plan", pinned: true}]})],
+      ["72h 超远期", mkSnap({"srv-a": [{p: "proj-a", n: "p72", t0: NOW + 72 * H, t1: NOW + 74 * H, g: [0], st: "plan", pinned: true}]})],
+      ["恰好 36h 右边界", mkSnap({"srv-a": [{p: "proj-a", n: "p36", t0: NOW + 36 * H, t1: NOW + 38 * H, g: [0], st: "plan", pinned: true}]})],
+      ["已有窗内正常块", mkSnap({"srv-a": [
+        {p: "proj-a", n: "n2", t0: NOW + 2 * H, t1: NOW + 3 * H, g: [0], st: "plan"},
+        {p: "proj-a", n: "p13", t0: NOW + 13 * H, t1: NOW + 15 * H, g: [1], st: "plan", pinned: true},
+      ]})],
+      ["仅池待领虚拟行", mkSnap({"pool:shared": [{p: "proj-a", n: "pp", t0: NOW + 13 * H, t1: NOW + 15 * H, g: [], st: "plan", pool_plan: true, pinned: true}]})],
+      ["occ_plan_more=false", mkSnap({"srv-a": [{p: "proj-a", n: "p13", t0: NOW + 13 * H, t1: NOW + 15 * H, g: [0], st: "plan", pinned: true}]}, {occ_plan_more: false})],
+    ];
+    for (const [label, snap] of noTrigger) {
+      const X = accCtx(snap, ADMIN_ME, "#/");
+      run(X, `TL.v = null; TL.cfg.set("tl", "near"); TL.fw = 4 * 3600; TLH = {hs: D.hosts, showHost: true};`);
+      const want = run(X, `occNeedPlanH({t0: D.generated - 3600, t1: D.generated + 3 * 3600})`);
+      const expected = snap.occ_plan_more ? 12 : Infinity;
+      ok(want === expected, `${label} 不应触发补拉，预期 ${expected} 实际 ${want}`);
+    }
+    const Xdrag = accCtx(S, ADMIN_ME, "#/");
+    run(Xdrag, `TL.v = {a: -3600, b: 3 * 3600}; TL.cfg.set("tl", "near"); TLH = {hs: D.hosts, showHost: true};`);
+    ok(run(Xdrag, `occNeedPlanH({t0: D.generated - 3600, t1: D.generated + 3 * 3600})`) === 12, "手动拖动窗口时不得触发近景保底预取");
+  });
+
+  t("timeline", "#1876 近景保底补拉：乱序旧请求失效、账号切换不污染与跨代次无递归", async () => {
+    const S = clone(OV);
+    S.occ_days = 2;
+    S.occ_plan_until = NOW + 12 * H;
+    S.occ_plan_more = true;
+    S.occ_plan_end = NOW + 72 * H;
+    S.occ = {"srv-a": [{p: "proj-a", n: "pin_14h", t0: NOW + 14 * H, t1: NOW + 16 * H, g: [0], st: "plan", pinned: true}]};
+    const C = accCtx(S, {...ADMIN_ME, name: "boss", account: true, write: true, ops: true});
+    run(C, `
+      globalThis.__DEFER = [];
+      globalThis.etagFetch = (url) => new Promise(resolve => { globalThis.__DEFER.push({url, resolve}); });
+      TL.v = null; TL.cfg.set("tl", "near"); TL.fw = 4 * 3600;
+      TLH = {hs: D.hosts, showHost: true};
+    `);
+    // 1) 发起旧账号请求，切换到普通用户后旧响应迟到不得污染新视图
+    const pOld = run(C, `loadOverviewOccPlan(36, {force: true})`);
+    ok(run(C, `globalThis.__DEFER.length`) === 1, "应挂起首个近景补拉请求");
+    run(C, `ME = {name: "amy", admin: false, account: true, write: true}; D.occ = {}; D.occ_plan_more = false; tlStoreSyncOwner();`);
+    run(C, `globalThis.__DEFER[0].resolve({
+      notModified: false,
+      body: {occ: {"srv-a": [{p: "proj-a", n: "leaked_old", t0: D.generated + 14 * 3600, t1: D.generated + 16 * 3600, g: [0], st: "plan"}]},
+        generated: D.generated, plan_only: true, plan_from: D.generated + 12 * 3600, plan_until: D.generated + 36 * 3600, plan_more: false}
+    })`);
+    const oldOk = await pOld;
+    ok(oldOk === false && run(C, `occOf("srv-a").length === 0 && TIMELINE_STORE.forecast.chunks.length === 0`),
+      "切换账号后迟到的旧补拉响应必须丢弃且不得污染新视图");
+
+    // 2) 跨代次推进（D.generated 前进）时，未拖动近景模式调用 occSource()/tlRange()/drawTimeline() 零递归并保留旧视图
+    const C2 = accCtx(S, {...ADMIN_ME, name: "boss", account: true, write: true, ops: true});
+    run(C2, `
+      globalThis.__G = D.generated;
+      globalThis.etagFetch = async () => ({
+        notModified: false,
+        body: {
+          occ: {"srv-a": [{p: "proj-a", n: "fresh_" + globalThis.__G, t0: globalThis.__G + 14 * 3600, t1: globalThis.__G + 16 * 3600, g: [0], st: "plan"}]},
+          generated: globalThis.__G, plan_only: true, plan_from: globalThis.__G + 12 * 3600, plan_until: globalThis.__G + 36 * 3600,
+          plan_more: true, plan_end: globalThis.__G + 72 * 3600,
+        },
+      });
+      TL.v = null; TL.cfg.set("tl", "near"); TL.fw = 4 * 3600;
+      TLH = {hs: D.hosts, showHost: true};
+    `);
+    await run(C2, `loadOverviewOccPlan(36, {force: true})`);
+    run(C2, `occSource();`);
+    const genRes = run(C2, `(() => {
+      D.generated += 60;
+      D.occ_plan_until = D.generated + 12 * 3600;
+      D.occ = {"srv-a": [{p: "proj-a", n: "pin_14h", t0: D.generated + 14 * 3600, t1: D.generated + 16 * 3600, g: [0], st: "plan", pinned: true}]};
+      globalThis.__G = D.generated;
+      const src = occSource();
+      const rng = tlRange();
+      drawTimeline();
+      return {ok: !!src && rng.t1 > rng.t0, keptOld: occOf("srv-a").some(x => x.n === "fresh_" + (D.generated - 60))};
+    })()`);
+    ok(genRes.ok && genRes.keptOld, `跨代次近景保底不得递归且切换期间须保留旧视图：${JSON.stringify(genRes)}`);
+    await run(C2, `TIMELINE_STORE.inFlight.planProm || Promise.resolve()`);
+    ok(run(C2, `occOf("srv-a").filter(x => x.n === "fresh_" + D.generated).length === 1 && occOf("srv-a").filter(x => x.n === "pin_14h").length === 0`),
+      "新代次补拉完成后应原子替换并去重旧 pinned 保底块");
+  });
 };
