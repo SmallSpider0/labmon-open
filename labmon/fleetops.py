@@ -6358,6 +6358,22 @@ def _renew_res_entry(renew_st: dict | None, e: dict | None, hid: str, end: float
     return raw
 
 
+def _external_gpu_proc(status: dict) -> bool:
+    return any(p.get("owner") not in ("job", "keepalive") and not p.get("ka")
+               for p in status.get("gpu_procs") or () if isinstance(p, dict))
+
+
+def _renew_lw(s: dict, e: dict | None, fst: dict) -> dict | None:
+    return (e or {}).get("lw") or (F.server_lw(fst) if not s.get("mine") else None)
+
+
+def _renew_fatal(status: dict, renew_st: dict | None, hid: str) -> list[str]:
+    loss = R.loss_of(status)
+    if loss is None:
+        loss = ((renew_st or {}).get("loss") or {}).get(hid)
+    return (loss or {}).get("fatal") or []
+
+
 def _running_jobs_block_why(work: list[dict], e: dict | None, *, hid: str, end: float | None,
                             cfg: dict | None, renew_st: dict | None) -> i18n.Notice:
     """复用 renew_st 的 late / interrupt 生成自动续租暂缓阻断原因（唯一实现，#1535）。"""
@@ -6366,15 +6382,11 @@ def _running_jobs_block_why(work: list[dict], e: dict | None, *, hid: str, end: 
     if total == 0:
         return _fleet_notice("renew_blk_jobs")
     res_entry = _renew_res_entry(renew_st, e, hid, end, cfg)
-    has_ext_proc = any(
-        p.get("owner") == "other" and not p.get("ka")
-        for p in ((e or {}).get("status") or {}).get("gpu_procs") or ()
-        if isinstance(p, dict)
-    )
-    if isinstance(res_entry, dict):
-        status = (e or {}).get("status") or {}
-        running = status.get("running") or []
-        etas = {j.get("name"): _opt_ts(R.eta_of(j)) for j in running}
+    status = (e or {}).get("status") or {}
+    running = status.get("running") or []
+    etas = {j.get("name"): _opt_ts(R.eta_of(j)) for j in running}
+    if res_entry is not None or etas:
+        res_entry = res_entry or {}
         # late 按排空截止统计，且估时已取整。优先用当前任务的原始估时核对租期。
         estimates = {str(item.get("name") or "").strip(): _opt_ts(item.get("eta"))
                      for item in res_entry.get("late") or () if isinstance(item, dict)}
@@ -6398,7 +6410,7 @@ def _running_jobs_block_why(work: list[dict], e: dict | None, *, hid: str, end: 
                 return _fleet_notice("renew_blk_jobs_late_more", total=total, late_n=late_n,
                                      head=_job_names_head(active_late))
         elif (
-            not has_ext_proc
+            not _external_gpu_proc(status)
             and end and len(etas) == len(running) == total
             and all(eta and (status.get("t") or 0) < eta < end for eta in etas.values())
             and res_entry.get("stage") in ("deadline", "draining", "grace_stop")
@@ -6455,7 +6467,7 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
         if not live:
             return end, False, i18n.Notice("worker 状态不可用", "notify.state_unavailable"), True, "worker 状态不可用"
         st, work = FB.worker_probe_state(e, borrowed=F.borrowed(s))
-        lw = (e or {}).get("lw") or (F.server_lw(fst) if not s.get("mine") else None)
+        lw = _renew_lw(s, e, fst)
         what = "、".join(w["label"] for w in work if w.get("label"))
         summary = what or _state_notice(st, str(st or "状态未知"))
         if st not in ("idle", "keepalive"):
@@ -6467,11 +6479,9 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
                 why = F.NAMES.get(st, str(st or "状态未知"))
             return end, False, summary, True, why
         if pid is not None:
-            loss = R.loss_of((e or {}).get("status"))
-            if loss is None and isinstance(renew_st, dict):
-                loss = (renew_st.get("loss") or {}).get(hid)
-            if loss and loss.get("fatal"):
-                return end, False, summary, True, f"存在不可自愈本地文件依赖（{R._names(loss['fatal'])}），需人工处理"
+            fatal = _renew_fatal((e or {}).get("status") or {}, renew_st, hid)
+            if fatal:
+                return end, False, summary, True, f"存在不可自愈本地文件依赖（{R._names(fatal)}），需人工处理"
             ignore_lw = True
         else:
             ignore_lw = bool(cfg.get("auto_renew_ignore_mine_lw") and s.get("mine"))
@@ -10715,15 +10725,15 @@ def auto_tick(snap: dict | None = None, *, cfg: dict | None = None, t: float | N
 
 def _auto_renew_blocked_with_i18n(cfg: dict | None, ar: dict, sess: dict, now: float,
                                   *, hosts: list[dict] | None = None,
-                                  cur_op: dict | None = None) -> tuple[dict[str, str], dict[str, dict[str, object]]]:
+                                  cur_op: dict | None = None) -> tuple[dict[str, str], dict[str, dict[str, object]], list[str]]:
     """按主机汇总进入 auto_renew_h 温和窗口但暂未触发自动续租的阻断原因（唯一实现，#326/#908/#1535）。
     对所有经 slot_auto_renew_enabled 开启自动续租、未设「本期不续」、本期未完成续租、当前未在做平台操作且已进入温和窗口的在用主机计算；
-    优先级：平台未登录/已失效 > 温和段已熔断 > 现场状态/本地依赖阻断 > 同池滚动错峰等待。"""
+    返回中文说明、翻译元数据和仅需展示说明的槽位 ID。只有无并存风险的任务等待与同池错峰可以静默。"""
     if not cfg:
-        return {}, {}
+        return {}, {}, []
     win_s = float(cfg.get("auto_renew_h", 24)) * 3600
     if win_s <= 0:
-        return {}, {}
+        return {}, {}, []
     drain_s = R.drain_margin_s(cfg)
     warn_s = float(cfg.get("force_warn_min", 60)) * 60
     logged_in = bool(sess.get("logged_in") and sess.get("state") != "expired")
@@ -10737,6 +10747,7 @@ def _auto_renew_blocked_with_i18n(cfg: dict | None, ar: dict, sess: dict, now: f
     ar_rec = auto_recover_state()
     out: dict[str, str] = {}
     out_i18n: dict[str, dict[str, object]] = {}
+    quiet: list[str] = []
     for s in slots:
         sid = s["id"]
         if sid in busy_ids:
@@ -10760,6 +10771,7 @@ def _auto_renew_blocked_with_i18n(cfg: dict | None, ar: dict, sess: dict, now: f
             continue
         if (gentle_rec and gentle_rec.get("ok") is None) or (force_rec and force_rec.get("ok") is None):
             continue
+        waiting = False
         if _pending_service(s, boots.get(sid, {})):
             out[sid] = "请先完成远端恢复"
         elif _is_unresolved_submit((ar_rec.get("tried") or {}).get(sid)) or (
@@ -10781,6 +10793,10 @@ def _auto_renew_blocked_with_i18n(cfg: dict | None, ar: dict, sess: dict, now: f
             out[sid] = f"温和续租已暂停（{err}）" if err else "温和续租已暂停"
         elif not is_idle:
             if isinstance(why, i18n.Notice):
+                waiting = why.key in {
+                    "fleet.renew_blk_jobs", "fleet.renew_blk_jobs_fit",
+                    "fleet.renew_blk_jobs_list", "fleet.renew_blk_jobs_list_more",
+                }
                 meta = why.to_meta()
                 if meta is not None:
                     out_i18n[sid] = meta
@@ -10798,7 +10814,18 @@ def _auto_renew_blocked_with_i18n(cfg: dict | None, ar: dict, sess: dict, now: f
                 ]
                 if other_dr:
                     out[sid] = f"同池 {'、'.join(other_dr)} 正在排空/续租，错峰等待中"
-    return out, out_i18n
+                    waiting = True
+        if waiting and end - now > warn_s:
+            e = hosts_by_id.get(hid) or {}
+            status = e.get("status") or {}
+            res = _renew_res_entry(rst, e, hid, end, cfg) or {}
+            # late 按排空截止统计，是否超过租期已由 _running_jobs_block_why 判定。静默前仍须核对并存风险。
+            lw = _renew_lw(s, e, fleet_sts.get(sid) or {})
+            if not (res.get("state") == "held" or res.get("stage") == "held"
+                    or res.get("interrupt") or _external_gpu_proc(status)
+                    or (lw or {}).get("risk") or _renew_fatal(status, rst, hid)):
+                quiet.append(sid)
+    return out, out_i18n, quiet
 
 
 def _auto_renew_blocked(cfg: dict | None, ar: dict, sess: dict, now: float,
@@ -10977,7 +11004,7 @@ def view(cfg: dict | None = None, *, hosts: list[dict] | None = None, t: float |
     ar = auto_renew_state()
     sess = session(now, cfg)
     cur_op = op() or None
-    blocked, blocked_i18n = _auto_renew_blocked_with_i18n(cfg, ar, sess, now, hosts=hosts, cur_op=cur_op)
+    blocked, blocked_i18n, blocked_quiet = _auto_renew_blocked_with_i18n(cfg, ar, sess, now, hosts=hosts, cur_op=cur_op)
     en_map, any_en = _auto_renew_enabled_map(cfg)
     auto_relogin = {
         "enabled": bool((cfg or {}).get("auto_relogin", True)),
@@ -10995,7 +11022,8 @@ def view(cfg: dict | None = None, *, hosts: list[dict] | None = None, t: float |
                   "grace_stop_min": (cfg or {}).get("grace_stop_min", 40),
                   "force_renew_min": (cfg or {}).get("force_renew_min", 30),
                   "ignore_mine_lw": bool((cfg or {}).get("auto_renew_ignore_mine_lw")),
-                  "skip": ar["skip"], "tried": ar["tried"], "grace_stop": ar["grace_stop"], "blocked": blocked}
+                  "skip": ar["skip"], "tried": ar["tried"], "grace_stop": ar["grace_stop"], "blocked": blocked,
+                  "blocked_quiet": blocked_quiet}
     if blocked_i18n:
         auto_renew["blocked_i18n"] = blocked_i18n
     rec = auto_recover_state()
