@@ -2150,7 +2150,7 @@ module.exports = function register(ctx) {
     run(C, `
       globalThis.__PLAN_CALLS = 0;
       globalThis.etagFetch = async () => { globalThis.__PLAN_CALLS++; return {notModified: false, body: ${JSON.stringify(farBody("a".repeat(24)))}}; };
-      TL.cfg.set("tl", "day"); TL.v = null; TLH = {hs: D.hosts, showHost: true};
+      TL.cfg.set("tl", "day"); TL.v = null; TLH = {hs: [D.hosts.find(h => h.id === "srv-a")], showHost: true};
     `);
     await run(C, `loadOverviewOccPlan(36, {force: true})`);
     const readyRes = run(C, `({
@@ -2225,7 +2225,7 @@ module.exports = function register(ctx) {
           ? ${JSON.stringify(farBody("a".repeat(24), "far_ok"))}
           : {occ: {}, occ_meta: {plan_version: "${"e".repeat(24)}", "srv-a": {plan_state: "invalid", reason: "conflict"}}, generated: D.generated, plan_only: true, plan_from: D.generated + 12 * 3600, plan_until: D.generated + 36 * 3600, plan_more: false},
       });
-      TL.cfg.set("tl", "day"); TL.v = null; TLH = {hs: D.hosts, showHost: true};
+      TL.cfg.set("tl", "day"); TL.v = null; TLH = {hs: [D.hosts.find(h => h.id === "srv-a")], showHost: true};
     `);
     await run(CP, `loadOverviewOccPlan(36, {force: true})`);
     ok(run(CP, `occOf("srv-a").some(x => x.n === "far_ok") && !!TIMELINE_STORE.forecast.lastView`), "首个分段应正常缓存");
@@ -2257,7 +2257,7 @@ module.exports = function register(ctx) {
     ok(run(CE, `occOf("srv-a").some(x => x.n === "far_before_empty") && !!TIMELINE_STORE.forecast.lastView`),
       "切到 empty 前应先缓存有效 lastView");
     run(CE, `
-      D = {...D, generated: D.generated + 60, occ_meta: {plan_version: "${"2".repeat(24)}", "srv-a": {plan_state: "empty"}},
+      D = {...D, generated: D.generated + 60, occ_plan_more: false, occ_meta: {plan_version: "${"2".repeat(24)}", "srv-a": {plan_state: "empty"}},
         occ: {"srv-a": [${JSON.stringify(runRow())}]}};
       TIMELINE_STORE.error.plan = "offline";
       TIMELINE_STORE.error.planGen = D.generated;
@@ -2321,5 +2321,150 @@ module.exports = function register(ctx) {
     })`);
     ok(netRes.proj.state === "unknown" && netRes.hasLv && netRes.names.includes("legacy_far") && netRes.hint.includes("未来排队取不到"),
       `无 plan_state/plan_t 旧快照应兼容且网络失败保留同范围 lastView：${JSON.stringify(netRes)}`);
+  });
+
+  t("timeline", "#1877 R1 局部 invalid 不误清健康分量，池待领虚拟行/待加载分段不误判 allEmpty", async () => {
+    const mkTwoSnap = (meta, occ, extra = {}) => ({
+      ...clone(OV),
+      generated: NOW,
+      occ_days: 2,
+      occ_plan_until: NOW + 12 * H,
+      occ_plan_more: true,
+      occ_plan_end: NOW + 72 * H,
+      hosts: [
+        {...clone(OV.hosts[0]), id: "host-a", label: "host-a", pool_id: "pool-a", status: {info: {gpus: [{i: 0}]}, running: [], waiting: []}},
+        {...clone(OV.hosts[0]), id: "host-b", label: "host-b", pool_id: "", status: {info: {gpus: [{i: 0}]}, running: [], waiting: []}},
+      ],
+      pool: {pools: [{id: "pool-a", host_id: "pool:pool-a", label: "Pool A"}]},
+      occ_meta: meta,
+      occ,
+      ...extra,
+    });
+    const runA = {p: "proj-a", n: "run_a", t0: NOW - 1800, t1: NOW + 1800, g: [0], st: "run"};
+    const planA = {p: "proj-a", n: "plan_a_bad", t0: NOW + 3600, t1: NOW + 7200, g: [0], st: "plan"};
+    const farA = {p: "proj-a", n: "far_a_old", t0: NOW + 14 * H, t1: NOW + 16 * H, g: [0], st: "plan"};
+    const planB = {p: "proj-a", n: "plan_b_ok", t0: NOW + 3600, t1: NOW + 7200, g: [0], st: "plan"};
+    const farB1 = {p: "proj-a", n: "far_b_v1", t0: NOW + 14 * H, t1: NOW + 16 * H, g: [0], st: "plan"};
+    const farB2 = {p: "proj-a", n: "far_b_v2", t0: NOW + 14 * H, t1: NOW + 16 * H, g: [0], st: "plan"};
+    const poolPlanA = {p: "proj-a", n: "pool_a_bad", t0: NOW + 4000, t1: NOW + 7600, g: [], st: "plan", pool_plan: true};
+
+    // 1) host-a(pool-a) 为 invalid/conflict、host-b(独立机) 为 ready：
+    //    先缓存两机 lastView，再让 host-a 失效：只剥离 host-a 与 pool:pool-a 的 plan（保留 run_a），
+    //    过渡期保留 host-b 旧远期预测、且允许继续补拉 host-b 新远期分段，#tlctl 仍提示校验未通过
+    const CP = accCtx(mkTwoSnap(
+      {plan_version: "1".repeat(24), "host-a": {plan_state: "ready"}, "host-b": {plan_state: "ready"}},
+      {"host-a": [runA, planA], "host-b": [planB], "pool:pool-a": [poolPlanA]},
+    ), ADMIN_ME, "#/");
+    run(CP, `
+      globalThis.__ROUND = 1;
+      globalThis.__CALLS = 0;
+      globalThis.__DEFER = null;
+      globalThis.etagFetch = () => {
+        globalThis.__CALLS++;
+        if (globalThis.__ROUND === 1) {
+          return Promise.resolve({
+            notModified: false,
+            body: {
+              occ: {"host-a": [${JSON.stringify(farA)}], "host-b": [${JSON.stringify(farB1)}]},
+              occ_meta: {plan_version: "${"1".repeat(24)}", "host-a": {plan_state: "ready"}, "host-b": {plan_state: "ready"}},
+              generated: D.generated, plan_only: true, plan_from: D.generated + 12 * 3600, plan_until: D.generated + 36 * 3600, plan_more: true, plan_end: D.generated + 72 * 3600,
+            },
+          });
+        }
+        return new Promise(resolve => { globalThis.__DEFER = resolve; });
+      };
+      TL.cfg.set("tl", "day"); TL.v = null; TLH = {hs: D.hosts, showHost: true};
+    `);
+    await run(CP, `loadOverviewOccPlan(36, {force: true})`);
+    ok(run(CP, `occOf("host-a").some(x => x.n === "far_a_old") && occOf("host-b").some(x => x.n === "far_b_v1") && !!TIMELINE_STORE.forecast.lastView`),
+      "初始有效态应同时缓存两台主机远期预测");
+
+    run(CP, `
+      globalThis.__ROUND = 2;
+      globalThis.__CALLS = 0;
+      const nextGen = D.generated + 60;
+      D = {...D, generated: nextGen, occ_plan_until: nextGen + 12 * 3600, occ_plan_end: nextGen + 72 * 3600,
+        occ_meta: {plan_version: "${"2".repeat(24)}", "host-a": {plan_state: "invalid", reason: "conflict"}, "host-b": {plan_state: "ready"}},
+        occ: {"host-a": [${JSON.stringify(runA)}, ${JSON.stringify(planA)}], "host-b": [${JSON.stringify(planB)}], "pool:pool-a": [${JSON.stringify(poolPlanA)}]}};
+      ensureOverviewOcc();
+    `);
+    const mid = run(CP, `({
+      a: occOf("host-a").map(x => x.n),
+      pA: occOf("pool:pool-a").map(x => x.n),
+      b: occOf("host-b").map(x => x.n),
+      proj: occProjectionState(),
+      hint: occStatusHint(),
+      calls: globalThis.__CALLS,
+    })`);
+    ok(mid.proj.hasInvalid && !mid.proj.allInvalid && mid.proj.hasHealthy, `应识别为局部 invalid 且存在健康分量：${JSON.stringify(mid.proj)}`);
+    ok(mid.a.includes("run_a") && !mid.a.includes("plan_a_bad") && !mid.a.includes("far_a_old") && mid.pA.length === 0,
+      `过渡期必须立即剥离失效主机 host-a 与其所属池 pool:pool-a 的旧 plan 并保留 run_a：${JSON.stringify(mid)}`);
+    ok(mid.b.includes("far_b_v1") && mid.calls === 1,
+      `局部失效期间须保留健康主机 host-b 预测并允许补拉：${JSON.stringify(mid)}`);
+    has(mid.hint, "排期校验未通过，等待重算", "局部 invalid 仍应显示克制静态提示");
+
+    run(CP, `globalThis.__DEFER({
+      notModified: false,
+      body: {
+        occ: {"host-a": [${JSON.stringify(farA)}], "host-b": [${JSON.stringify(farB2)}], "pool:pool-a": [${JSON.stringify(poolPlanA)}]},
+        occ_meta: {plan_version: "${"2".repeat(24)}", "host-a": {plan_state: "invalid", reason: "conflict"}, "host-b": {plan_state: "ready"}},
+        generated: D.generated, plan_only: true, plan_from: D.generated + 12 * 3600, plan_until: D.generated + 36 * 3600, plan_more: false, plan_end: D.generated + 72 * 3600,
+      },
+    });`);
+    await run(CP, `TIMELINE_STORE.inFlight.planProm || Promise.resolve()`);
+    const end = run(CP, `({a: occOf("host-a").map(x => x.n), pA: occOf("pool:pool-a").map(x => x.n), b: occOf("host-b").map(x => x.n), hint: occStatusHint()})`);
+    ok(end.a.includes("run_a") && !end.a.includes("far_a_old") && end.pA.length === 0 && end.b.includes("plan_b_ok") && end.b.includes("far_b_v2"),
+      `新分段落盘后必须继续过滤失效主机及所属池，同时完整呈现健康主机 far_b_v2：${JSON.stringify(end)}`);
+    has(end.hint, "排期校验未通过，等待重算", "失效主机未恢复前提示应保持");
+
+    // 2) 物理机 occ_meta 全为 empty，但可见池待领虚拟行含有效 plan（及 occ_plan_more=true 场景）：均不得误判 allEmpty
+    const poolWait = {p: "proj-a", n: "pool_wait_1", t0: NOW + 3600, t1: NOW + 7200, g: [], st: "plan", pool_plan: true};
+    const CPW = accCtx(mkTwoSnap(
+      {plan_version: "3".repeat(24), "host-a": {plan_state: "empty"}, "host-b": {plan_state: "empty"}},
+      {"host-a": [runA], "host-b": [], "pool:pool-a": [poolWait]},
+      {occ_plan_more: false},
+    ), ADMIN_ME, "#/");
+    run(CPW, `TLH = {hs: D.hosts, showHost: true};`);
+    const pw = run(CPW, `({allEmpty: occProjectionState().allEmpty, poolRows: occOf("pool:pool-a").map(x => x.n), hint: occStatusHint()})`);
+    ok(!pw.allEmpty && pw.poolRows.includes("pool_wait_1") && pw.hint === "",
+      `存在可见池待领预测时不得判 allEmpty 或清空池预测：${JSON.stringify(pw)}`);
+
+    const CPM = accCtx(mkTwoSnap(
+      {plan_version: "4".repeat(24), "host-a": {plan_state: "empty"}, "host-b": {plan_state: "empty"}},
+      {"host-a": [runA], "host-b": []},
+      {occ_plan_more: true},
+    ), ADMIN_ME, "#/");
+    run(CPM, `
+      globalThis.__MORE_CALLS = 0;
+      globalThis.etagFetch = async () => { globalThis.__MORE_CALLS++; return {notModified: false, body: {occ: {"pool:pool-a": [{p: "proj-a", n: "pool_far", t0: D.generated + 14 * 3600, t1: D.generated + 16 * 3600, g: [], st: "plan", pool_plan: true}]}, occ_meta: {plan_version: "${"4".repeat(24)}", "host-a": {plan_state: "empty"}, "host-b": {plan_state: "empty"}}, generated: D.generated, plan_only: true, plan_from: D.generated + 12 * 3600, plan_until: D.generated + 36 * 3600, plan_more: false}}; };
+      TL.cfg.set("tl", "day"); TL.v = null; TLH = {hs: D.hosts, showHost: true};
+      ensureOverviewOcc();
+    `);
+    await run(CPM, `TIMELINE_STORE.inFlight.planProm || Promise.resolve()`);
+    const pm = run(CPM, `({allEmpty: occProjectionState().allEmpty, calls: globalThis.__MORE_CALLS, poolRows: occOf("pool:pool-a").map(x => x.n)})`);
+    ok(!pm.allEmpty && pm.calls === 1 && pm.poolRows.includes("pool_far"),
+      `可见池存在且 occ_plan_more=true 时不得判 allEmpty 或阻断远期池待领补拉：${JSON.stringify(pm)}`);
+
+    // 3) 首段（sameGen=false）返回过期 plan_version 时须走整窗重拉且设置 error.plan，不得引发无限重拉风暴
+    const CSB = accCtx(mkTwoSnap(
+      {plan_version: "5".repeat(24), "host-a": {plan_state: "ready"}, "host-b": {plan_state: "ready"}},
+      {"host-a": [runA], "host-b": [planB]},
+    ), ADMIN_ME, "#/");
+    run(CSB, `
+      globalThis.__STORM_CALLS = 0;
+      globalThis.etagFetch = async url => {
+        globalThis.__STORM_CALLS++;
+        if (url.includes("plan_only=1")) {
+          return {notModified: false, body: {occ: {}, occ_meta: {plan_version: "${"0".repeat(24)}"}, generated: D.generated, plan_only: true, plan_from: D.generated + 12 * 3600, plan_until: D.generated + 36 * 3600, plan_more: true}};
+        }
+        throw new Error("boom");
+      };
+      TL.cfg.set("tl", "day"); TL.v = null; TLH = {hs: D.hosts, showHost: true};
+    `);
+    await run(CSB, `loadOverviewOccPlan(36, {force: true})`);
+    run(CSB, `ensureOverviewOcc();`);
+    const sb = run(CSB, `({calls: globalThis.__STORM_CALLS, errPlan: TIMELINE_STORE.error.plan, errGen: TIMELINE_STORE.error.planGen, gen: D.generated})`);
+    ok(sb.calls === 2 && !!sb.errPlan && sb.errGen === sb.gen,
+      `首段返回过期 plan_version 须重拉全量并止损，绝不得无限重拉：${JSON.stringify(sb)}`);
   });
 };
