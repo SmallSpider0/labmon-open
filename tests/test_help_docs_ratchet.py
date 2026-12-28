@@ -279,3 +279,14 @@ class BilingualGuideTest(SmallTest):
         self.assertEqual(set(re.findall(r"\]\(([^#)]+\.md)(?:#[^)]+)?\)", body)), attachments)
         self.assertNotIn("```toml", body)
         self.assertEqual((base / "colab.md").read_text(encoding="utf-8").count("(unsafe) → Continue"), 1)
+
+    def test_external_skill_anchors(self):
+        skill = (ROOT / "skills/lab-experiments/SKILL.md").read_text(encoding="utf-8")
+        heads = re.findall(r"^#{1,6} +(.+)$", skill, re.M)
+        anchors = {re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in heads}
+        for rel in ("docs/interactions.md", "docs/workflow.html"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            refs = re.findall(r'SKILL\.md#([^\s)"\'>]+)', text)
+            self.assertTrue(refs, rel)
+            for ref in refs:
+                self.assertIn(unquote(ref), anchors, f"{rel} 中的 SKILL.md#{ref} 未命中标题")

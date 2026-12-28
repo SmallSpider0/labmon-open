@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import re
 import time
 from contextlib import redirect_stdout, redirect_stderr
 from http.client import HTTPMessage
@@ -209,6 +210,21 @@ class CliLanguageTest(SmallTest):
         self.assertEqual(i18n.cli_response(result, "en"), {**result, "usage": "--par is only valid for worker add.",
                                                            "out": "[labmon] Done\n", "err": "[labmon] Host h not found.\n"})
         self.assertIs(i18n.cli_response(result, "zh-CN"), result)
+
+    def test_help_lists_report_and_subcommands(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        for lang in ("zh-CN", "en"):
+            with self.subTest(lang=lang):
+                with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as done:
+                    cli.main(["--lang", lang, "--help"])
+                self.assertEqual(done.exception.code, 0)
+                text = out.getvalue()
+                self.assertIn("labmon report", text)
+                catalog = json.loads((root / f"labmon/locales/{lang}/cli.json").read_text(encoding="utf-8"))
+                listed = set(re.findall(r"[a-z]+", catalog["commands"]))
+                for sub in ("host", "queue", "report", "escalate"):
+                    self.assertIn(sub, listed)
 
 
 class BackendNoticeBilingualTest(SmallTest):
