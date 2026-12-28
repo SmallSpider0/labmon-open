@@ -117,6 +117,9 @@ def shared_key(phid):
 
 PER_HOST_CAP = "per_host1"
 PER_HOST_UPGRADE = "请先升级全部候选执行端的 worker，确认均支持 per_host1"
+SCRATCH_CAP = "scratch1"
+SCRATCH_INVALID = "scratch= 只能写一次，值须为非负整数或小数（GiB）"
+SCRATCH_UPGRADE = "请先将所有执行主机的 worker 升级到支持 scratch= 的版本并等待状态同步"
 JOB_LIMIT_CAP = "joblimit1"
 HIST_N = 5
 JOB_LIMIT_CODES = ("job_time_unknown", "job_too_long")
@@ -1361,7 +1364,7 @@ def normalize_hold(name, h):
     """占位只等条件。接管时旧状态和单元回执里的卡与独占也不能带回来。"""
     if not is_hold(name):
         return h
-    return dict(h, ngpu=0, excl=None, share_gpu=False, gang=None, gn=None, **({"gpus": []} if "gpus" in h else {}))
+    return dict(h, ngpu=0, scratch=0.0, excl=None, share_gpu=False, gang=None, gn=None, **({"gpus": []} if "gpus" in h else {}))
 
 
 def usage_result(row):
@@ -1911,7 +1914,9 @@ def job_spec(info, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
             extra["joint_error"] = JOINT_ERRORS[spec[2]]
     u_val = _positive_util(est.get("util")) if isinstance(ngpu, int) and ngpu > 0 else None
     cr_val = _norm_cr_spec(c_ref) if isinstance(ngpu, int) and ngpu > 0 else None
-    return {**extra, "admit_min": h.get("admit_min", h.get("est_min")), "name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,
+    if h.get("scratch_error"):
+        extra["scratch_error"] = h["scratch_error"]
+    return {**extra, "scratch": h.get("scratch", 0.0), "admit_min": h.get("admit_min", h.get("est_min")), "name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,
             "share_gpu": share_gpu, "cpus": 0 if hold else est["cpus"], "cpu_src": est["cpu_src"],
             "tag": h["tag"], "dur": dur, "durk": durk, "cut": dur and dur * DUR_MARGIN if cut is None else cut, "hold": hold, "deps": h["deps"], "deps_any": h["deps_any"], "gang": h.get("gang"),
             **({"util": u_val} if u_val is not None else {}),
@@ -2166,7 +2171,7 @@ def shared_wait_tier(cw):
         return 3
     if dep == "wait":
         return 2
-    if wait_state(cw) == "nofit":
+    if wait_state(cw) in ("nofit", "nofit_scratch"):
         return 3
     pos = cw.get("pos") if isinstance(cw.get("pos"), dict) else None
     return 0 if pos is not None else 1
@@ -2177,9 +2182,21 @@ def gpu_count_hint(tail, inline=""):
     return re.search(r"(?<![\w-])gpus=(\d+(?:\.\d+)?)", tail or inline) or re.search(r"(?<![\w-])ngpu=(\d+)\b", tail)
 
 
+def _scratch_hint(tail):
+    """只认尾注。保留错误供提交端拒绝、手改清单逐行报错，避免拖停其他车道。"""
+    values = re.findall(r"(?<![\w-])scratch=([^\s,;]*)", tail)
+    if not values:
+        return {"scratch": 0.0}
+    if len(values) == 1 and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", values[0]):
+        n = float(values[0])
+        if _fin(n):
+            return {"scratch": n}
+    return {"scratch": 0.0, "scratch_error": SCRATCH_INVALID}
+
+
 def job_hints(cmd):
     """清单资源提示（#706/#889，尾注释优先，无注释兼容旧行内写法）：gpus=（缺省 1；未写 gpus= 且显式写 vram=0 时按 0 不用卡处理）
-    vram=（每张卡 GiB）ram=（GiB）tag= exclusive=gpu|host|none（可简写 excl=）（ngpu>=2 默认 gpu，exclusive=none 显式放开拼卡）est_min=，
+    vram=（每张卡 GiB）ram=（GiB）scratch=（仅尾注，GiB）tag= exclusive=gpu|host|none（可简写 excl=）（ngpu>=2 默认 gpu，exclusive=none 显式放开拼卡）est_min=，
     以及 needs=、after=/afterany=（记在 deps/deps_any）、cpus=、io=heavy|light、gang=组名:人数（记在 gang/gn）。
     提示键前面不能是 - 或单词字符：命令自己的参数 --gpus=0、--ram=64 不算；needs=、after=、gang= 只认 # 之后。
     worker 与队列工具共用唯一实现。"""
@@ -2211,7 +2228,7 @@ def job_hints(cmd):
     raw_excl = x.group(1) if x else None
     share_gpu = raw_excl == "none"
     hm_val = (hm_m.group(1).lower() in ("1", "true", "yes")) if hm_m else None
-    return {"ngpu": ngpu, "vram": vram, "ram": float(r.group(1)) if r else 0.0,
+    return {**_scratch_hint(tail), "ngpu": ngpu, "vram": vram, "ram": float(r.group(1)) if r else 0.0,
             "tag": t.group(1) if t else None, "excl": effective_excl(ngpu, raw_excl, share_gpu),
             "share_gpu": share_gpu, "est_min": minutes if minutes is not None and _fin(minutes) and minutes > 0 else None,
             "cpus": float(c.group(1)) if c else None, "io": io.group(1) if io else None,
@@ -3814,6 +3831,8 @@ WAIT_STATES = (
     ("tag", "等并发上限", "info", "等待同类任务并发配额"),
     ("vram", "等显存", "info", "等待可用显存"),
     ("cpu", "等 CPU", "info", "等待可用 CPU"),
+    ("scratch", "等暂存空间", "info", "等待在跑任务释放暂存空间"),
+    ("nofit_scratch", "暂存空间不足", "bad", "本机暂存空间不足或余量未知"),
     ("ram", "等内存", "info", "等待可用内存"),
     ("fair", "公平排位", "info", "按公平份额排队等待"),
     ("backlog", "待认领", "mute", "共享队列待认领排队"),
@@ -3875,7 +3894,7 @@ def wait_state(w):
         return "paused"
     if dep == "wait" or w.get("wait") or "等依赖" in why or (why.startswith("等 ") and ("跑完" in why or "跑成功" in why or ("/" in why and not why.startswith("等 /")))):
         return "dep"
-    if code in JOB_LIMIT_CODES or code == "per_host":
+    if code in JOB_LIMIT_CODES or code in ("per_host", "scratch", "nofit_scratch"):
         return code
     if w.get("backlog"):
         return "backlog"
@@ -3933,7 +3952,7 @@ def waiting_gpu_n(w):
 
 
 ETA_REASON_KEYS = ("ext_busy", "unknown_run", "host_cut", "fair_share", "static_cap")
-ETA_REASON_SUBS = ("ram", "cpu", "vram", "card_cap", "tag")
+ETA_REASON_SUBS = ("ram", "cpu", "vram", "card_cap", "tag", "scratch")
 _ETA_REASON_RANK = {k: i for i, k in enumerate(ETA_REASON_KEYS)}
 
 

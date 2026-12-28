@@ -69,7 +69,7 @@ class ExpandTest(JointWorkers, LargeTest):
         return q, st
 
     def test_per_host_requires_all_candidates(self):
-        q, _ = self.add("quota")
+        q, _ = self.add("quota", "vram=2 scratch=1")
         path = Path(q["jobs_path"])
         path.write_text(path.read_text().replace("par=2", "par=2 per_host=1"))
         self.refresh()
@@ -81,6 +81,12 @@ class ExpandTest(JointWorkers, LargeTest):
         self.assertEqual(item["status"], "skipped")
         self.assertIn("per_host1", str(item))
         caps.append("per_host1")
+        caps.remove("scratch1")
+        state.save_json(self.snapshot, snap)
+        item, = self.preview()
+        self.assertEqual(item["status"], "skipped")
+        self.assertIn("scratch", str(item))
+        caps.append("scratch1")
         state.save_json(self.snapshot, snap)
         item, = self.preview()
         self.assertEqual(item["status"], "ready")

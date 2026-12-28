@@ -264,6 +264,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
         if kset:
             items = items[:nrun] + [p for p in items[nrun:] if (p[1].get("lane") or p[1].get("key")) in kset] + [p for p in items[nrun:] if (p[1].get("lane") or p[1].get("key")) not in kset]
     fair_jobs = {}
+    published = []
     jobs, kept_run, kept_b, ram_hint, est_t1, job_util, rec_map, vrel_idx, ps_d0_map, ps_k_map, ps_cr_map, proj_map, dk_cache = [], 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, {}
     live_cards, steps, lanes = {}, {}, {}
     for pos_i, y in items:
@@ -273,6 +274,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
         if (rt1 is not None and rt1 <= now) or (y.get("hold") and not any(vr) and not y.get("ram") and not y.get("cpu")):
             continue
         jidx = len(jobs)
+        published.append(y)
         jobs.append(_P.encode_room_job(dict(
             t0=y.get("t0"), t1=y.get("t1"), name=y["name"], gpus=[idx[u] for u in g], vram=vr,
             ram=y.get("ram") or 0.0, cpu=y.get("cpu") or 0.0, ngpu=_S.job_ngpu(y), excl=y.get("excl"), tag=y.get("tag"),
@@ -338,7 +340,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
     ocpu = float(S["cpu"]) if (_fin(S.get("cpu")) and float(S["cpu"]) > _C.VOID_CPU) else None
     repairs = {k: dict(_CR.room_entry(h), cards=["*" if u == "*" else "c%d" % idx[u] for u in h["cards"] if u == "*" or u in idx])
                for k, h in _CR.active(S.get("holds"), now).items()}
-    return {**_P.limit_view(S.get("pol") or S), **({"repairs": repairs} if repairs else {}), "cards": [[c["i"], _S._card_cap(c), c["free"], flag(c)] for c in S["cards"]], "ng": _S.snap_ngpus(S),
+    return {**_S.scratch_fields(S, published), **_P.limit_view(S.get("pol") or S), **({"repairs": repairs} if repairs else {}), "cards": [[c["i"], _S._card_cap(c), c["free"], flag(c)] for c in S["cards"]], "ng": _S.snap_ngpus(S),
             **({"gpu_blocked": True} if S.get("gpu_blocked") else {}),
             **({"hw_vram": hw_vram} if hw_vram else {}),
             "run_lanes": lanes,
@@ -398,6 +400,8 @@ def room_key(v, prev=None, anchors=None):
     cards = [[c[0], c[1], stable(("free", c[0]), c[2], VRAM_PLAN_STEP_MB), c[3]] for c in v.get("cards") or ()]
     base = {k: val for k, val in v.items() if k not in ("mem_anon", "est_t1", "cards", "job_util", "reclaim", "ps_d0", "ps_cr", "ext_reg", "priv", "cu", "keep", "hw", "ocpu")}
     extra = {}
+    if "scratch_room" in v:
+        base["scratch_room"] = stable("scratch", v["scratch_room"], RAM_PLAN_STEP_GB)
     if v.get("mem"):
         base["mem"] = [stable("mem", v["mem"][0], RAM_PLAN_STEP_GB)] + list(v["mem"][1:])
     if "cpu" in v:
@@ -490,7 +494,8 @@ class _RoomHost:
         self.reserved = {}
         self.steps = v["steps"] if isinstance(v.get("steps"), dict) else {}
         self.repairs = dict(v.get("repairs") or {})  # 已发布的预约。at 每次探测只复制届时仍有效的部分
-        self.S: dict = {"pol": _P.limit_view(v), "cards": card_rows, "gpu_blocked": bool(v.get("gpu_blocked")),
+        self.S: dict = {"scratch_room": v.get("scratch_room"), "scratch_margin": v.get("scratch_margin"),
+                  "pol": _P.limit_view(v), "cards": card_rows, "gpu_blocked": bool(v.get("gpu_blocked")),
                   "ngpus": v.get("ng"), "os": v.get("os"), "room": mem and mem[0], "margin": mem[1] if mem else 0.0, "limit": mem and mem[2],
                   "mem_anon": v.get("mem_anon"), "ram_shrink_off": v.get("ram_shrink_off"),
                   "cpu_cap": v.get("cap"), "cpu_room": v.get("cpu"), "jobs": [], "ext": ext_ours, "gp": [], "cpu": ocpu_v, "tags": dict(v.get("tags") or {}),
@@ -536,7 +541,7 @@ class _RoomHost:
                 u_y = dict(u_y, ram_peak=float(rh[1]))
                 y["ram_src"] = rh[0]
             et = et_map.get(str(n))
-            extra_y = {}
+            extra_y = {"scratch": (v.get("scratch") or {}).get(str(n), 0.0)}
             if y["t1"] is None and _fin(et):
                 extra_y["est_t1"], extra_y["est_end"] = float(et), True
                 if not y["hold"]:
@@ -805,7 +810,7 @@ def consumer_list(st, q, host):
     return row
 
 
-def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_min=_UNSET, joint_q=None, admit_min=None):
+def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_min=_UNSET, joint_q=None, admit_min=None, scratch=0.0):
     """共有算力池/域单点预约排空（#798/#908）的候选主机资格唯一判定：
     主机状态 st 健康且正在消费来源 pid 下项目 project 的共享清单、已报 shared_room，无满盘闸门（disk_gate）、
     内存闸门（gate）、借用整机退让（guest.block）或挡住该项目的持久临时指令（drain / pause / guest target / 已过或不足以跑完的 deadline），
@@ -815,6 +820,8 @@ def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_mi
     if (joint_q or {}).get("per_host") and _P.PER_HOST_CAP not in (st.get("caps") or ()):
         return False
     view = peer_room(st)
+    if scratch and _S.scratch_block({"scratch": scratch}, dict(view or {}, jobs=[], brief=True)):
+        return False
     if not view or _P.job_block(view, dict(name=name, admit_min=admit_min), project, joint_q or {"shared": pid}):
         return False
     pool = pid
@@ -875,6 +882,8 @@ def peer_room(st):
     view = st.get("shared_room")
     if st.get("job_limit_error") or (view and st.get("job_limit_revision") != view.get("job_limit_revision")):
         return None
+    if view and "scratch_room" in view and _C.SCRATCH_CAP not in (st.get("caps") or ()):
+        view = dict(view, scratch_room=None)
     if view and _P.admission_info(st.get("info") or {}, st.get("gpu_procs_ok")).get("gpu_blocked"):
         return dict(view, gpu_blocked=True)
     return view

@@ -102,6 +102,7 @@
   "unsup_scan_work_shared": "Shared-drive hosts monitor the shared drive and root writes instead of a standalone work-drive gate.",
   "unsup_scan_work_eph": "Ephemeral instances do not enable standalone work-drive scanning.",
   "unsup_scratch_eph": "Ephemeral instances are destroyed when stopped and do not run periodic .tmp/jobs cleanup.",
+  "unsup_scratch_budget": "This host has no worker to enforce per-job scratch budgets.",
   "unsup_scratch_worker": "This host has no worker and does not run periodic .tmp/jobs cleanup.",
   "unsup_scratch_shared": "Shared-drive hosts do not run local .tmp/jobs periodic cleanup.",
   "unsup_worker_ctrl": "Ephemeral instances without a persistent worker do not support remote worker start, stop, or throttling.",

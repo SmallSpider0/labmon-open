@@ -1149,6 +1149,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "扫描独立主机工作目录并在余量过低时暂停放行",
         _check_disk_scan_work,
     ),
+    "scratch1": FeatureSpec(
+        "任务暂存预算",
+        "按 scratch= 声明和临时盘有效余量放行，需新版 worker 和可用的临时盘采样",
+        lambda c, rt: _need_worker(c, "unsup_scratch_budget"),
+    ),
     "scratch_expire": FeatureSpec(
         "过期单格临时目录自动回收",
         "持久独立机每小时后台检查 .tmp/jobs，仅回收目录与内容均超过 7 天未改且无活跃引用的单格残留（临时实例与共享盘主机不启用）",

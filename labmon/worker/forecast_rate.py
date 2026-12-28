@@ -88,7 +88,7 @@ def _fluid_spec_id(r, allowed=None, par_gate=False, models=(), cache=None, sig_m
     return (
         int(r.get("ngpu") or 0), round(float(r.get("vram") or 0.0), 3), r.get("src"),
         round(float(r.get("ram") or 0.0), 3), r.get("ram_src"),
-        round(float(r.get("cpus") or 0.0), 3), r.get("cpu_src"),
+        round(float(r.get("cpus") or 0.0), 3), r.get("cpu_src"), r.get("scratch", 0.0), r.get("scratch_error"),
         r.get("excl"), bool(r.get("share_gpu")), r.get("tag"),
         r.get("admit_min"), round(float(r.get("dur") or 0.0), 4),
         None if r.get("cut") is None else round(float(r["cut"]), 4),
@@ -197,6 +197,7 @@ def _fluid_slot_ready(probe, retiring_jobs, t, sample_x):
             gs = y.get("gpus") or ()
             if (y.get("hold") or y.get("excl") or len(gs) != 1 or _rel_t1(y) is None
                     or float((y.get("vram") or {}).get(gs[0], 0.0)) > float(sample_x.get("vram") or 0.0) * 1024.0 + 1e-3
+                    or y.get("scratch", 0.0) > sample_x.get("scratch", 0.0)
                     or float(y.get("ram") or 0.0) > float(sample_x.get("ram") or 0.0) + 1e-3
                     or float(y.get("cpu") or 0.0) > float(sample_x.get("cpus") or 0.0) + 1e-3):
                 can_match = False

@@ -287,15 +287,21 @@ def _resume(req):
         os.unlink(path)
 
 
-def check_pending_limits(q, ctx):
-    if not ctx:
+check_scratch = _OP.check_scratch
+
+
+def check_pending_limits(q, ctx, unsupported=False):
+    text = _C.read(q["jobs_path"], strict=True)
+    if not ctx and "scratch=" not in text:
         return
     cur, done, failed, _, verify = _OP._locked_state(q["state"])
     skip = cur | done | failed | verify
-    _S.check_limits(ctx, [(n, cmd) for n, cmd in parse_jobs(_C.read(q["jobs_path"], strict=True)) if n not in skip])
+    lines = [(n, cmd) for n, cmd in parse_jobs(text) if n not in skip]
+    check_scratch(lines, unsupported)
+    _S.check_limits(ctx, lines)
 
 
-def _expand_specs(q, entries, active, ctx=None, cache=None, sig=None, ready=False):
+def _expand_specs(q, entries, active, ctx=None, cache=None, sig=None, ready=False, unsupported=False):
     groups = _S.limit_history(ctx, cache) if ctx else None
     specs, deps = set(), set()
     text = _C.read(q["jobs_path"], strict=True)
@@ -307,11 +313,16 @@ def _expand_specs(q, entries, active, ctx=None, cache=None, sig=None, ready=Fals
     for name, cmd in parse_jobs(text):
         if marked(entries, name) or name in active:
             continue
-        spec = [0, 0] if _P.is_hold(name) else _P.joint_spec(hints(cmd))
+        h = row_hints(name, cmd)
+        if h.get("scratch_error"):
+            return "scratch_invalid", None
+        if unsupported and h.get("scratch"):
+            return "scratch", None
+        spec = [0, 0] if _P.is_hold(name) else _P.joint_spec(h)
         if len(spec) > 2:
             return spec[2], None
         if ctx:
-            r = dict(hints(cmd), name=name, project=ctx["project"])
+            r = dict(h, name=name, project=ctx["project"])
             spec.extend([_P.admit_minutes(groups, r, deps) or 0, name])
         specs.add(tuple(spec))
     if ctx and sig is not None:
@@ -344,7 +355,8 @@ def _expand_check(req, q, old, cache):
     if ATTEMPTS in entries and any(type(n) is not int or n < 1 for n in _read_reg(os.path.join(st, ATTEMPTS)).values()):
         return {"refused": "busy"}
     active = {c[0] for c in cur}
-    refused, specs = _expand_specs(q, entries, active, req.get("job_limit"), cache, sig, req.get("per_host_ready"))
+    refused, specs = _expand_specs(q, entries, active, req.get("job_limit"), cache, sig,
+                                   ready=req.get("per_host_ready"), unsupported=req.get("scratch_unsupported"))
     if refused:
         return {"refused": refused}
     if not specs:
@@ -492,16 +504,19 @@ def _joint_edit(directory, req, index=None, valid=None, cache=None):
                 entries = set(os.listdir(st))
                 if "paused" in entries:
                     return {"refused": "paused"}
-                refused, _ = _expand_specs(q, entries, ())
+                refused, _ = _expand_specs(q, entries, (), ready=req.get("per_host_ready"),
+                                          unsupported=req.get("scratch_unsupported"))
                 if refused:
                     return {"refused": refused}
             if os.path.lexists(os.path.join(st, _P.JOINT_STATE)):
                 return {"refused": "changed"}
             if valid and not valid():
                 raise ValueError()
-            if not index and req.get("job_limit"):
+            if not index:
                 try:
-                    check_pending_limits(q, req["job_limit"])
+                    check_pending_limits(q, req.get("job_limit"), req.get("scratch_unsupported"))
+                except _OP.ScratchError as exc:
+                    return {"refused": "scratch_invalid" if exc.code == 400 else "scratch"}
                 except _OP._OpError:
                     return {"refused": "job_limit"}
             reply = _joint_install(q, path, reg, old, req)
@@ -887,10 +902,10 @@ def pick_window_indices(indices, jobs, project, par, cap, dead_deps=None, blocke
 
 def new_req(kind, key, project, name, **kw):
     """一个等待放行的请求（清单队首 kind=queue，或一次单元申请 kind=slot）：tick、slot_reqs 与测试都从这里拼，字段只在这一处列全。
-    资源提示（ngpu、vram、ram、tag、excl、share_gpu、est_min、cpus、io、needs、deps、deps_any、gang、gn）的缺省同 hints；清单任务另带 q、root、queue，单元另带 id、pid、t（申请时刻）。
+    资源提示（ngpu、vram、ram、tag、excl、share_gpu、est_min、cpus、scratch、io、needs、deps、deps_any、gang、gn）的缺省同 hints；清单任务另带 q、root、queue，单元另带 id、pid、t（申请时刻）。
     est、held、stall、since、dur、charge 按主机现状算，由 Worker.prep 补。单元申请不成组（slot_reqs 不带 gang）。"""
     r = {"key": key, "kind": kind, "project": project, "name": name, "ngpu": 1, "vram": 0.0, "ram": 0.0, "tag": None, "excl": None, "share_gpu": False,
-         "est_min": None, "cpus": None, "io": None, "needs": [], "deps": [], "deps_any": [], "gang": None, "gn": None, "cmd": "", "q": None, "root": None, "queue": None}
+         "est_min": None, "cpus": None, "scratch": 0.0, "io": None, "needs": [], "deps": [], "deps_any": [], "gang": None, "gn": None, "cmd": "", "q": None, "root": None, "queue": None}
     r.update(kw)
     if r.get("excl") == "none":
         r["share_gpu"] = True
@@ -1213,6 +1228,9 @@ def claim_try(q, name, host, t0, *, stack=None, cmd=None, fair=None, recheck=Non
 
 def _claim_limit(q, host, name, cmd):
     """没有启动回调的直接认领也只接受当前有效策略。"""
+    h = row_hints(name, cmd)
+    if h.get("scratch") or h.get("scratch_error"):  # 直接认领没有本机容量快照
+        return False
     path = _C.Paths(host).sched
     try:
         doc = json.loads(_C.read(path, "{}") or "{}")
@@ -1221,7 +1239,7 @@ def _claim_limit(q, host, name, cmd):
         rule = _P.job_policy(doc, q)
         if not rule.get("max_job_min"):
             return True
-        r = dict(hints(cmd), project=q["project"], name=name)
+        r = dict(h, project=q["project"], name=name)
         ix = _S.hist_index(_C.load_hist({}) or [], _C.load_hist_resets({}), dur=True)
         r["admit_min"] = _P.admit_minutes(ix.admit, r)
         return not _P.job_block(doc, r, q=q)

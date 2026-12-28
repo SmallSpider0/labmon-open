@@ -1124,6 +1124,18 @@ def host_info(gpus, data_root):
     return h
 
 
+def tmp_limits(root, pol):
+    """临时盘闸门和任务预算共用停止线。显式零值关闭字节限制。"""
+    stop, hyst = pol.get("tmp_stop_gb"), _C.DISK_HYST_GB
+    if stop is None:
+        stop = TMP_STOP_GB
+        total = root.get("tmp_total_gb")
+        if total:
+            stop = min(stop, total / 4)
+            hyst = min(hyst, total / 16)
+    return stop, hyst
+
+
 def tmp_space_why(space):
     """完整状态和去掉 why 的受限状态共用，仅显示整盘余量和阈值。"""
     free, stop = space["free"], space["stop"]
@@ -1792,14 +1804,8 @@ class MeasureMixin:
         was = prev.get("work") if prev.get("tmp") else prev.get("on")
         root = (info or {}).get("rootfs") or {}
         free = root.get("tmp_effective_free_gb")
-        stop = pol.get("tmp_stop_gb")
-        hyst = _C.DISK_HYST_GB
-        if stop is None:
-            stop = TMP_STOP_GB
-            total = root.get("tmp_total_gb")
-            if total:
-                stop = min(stop, total / 4)
-                hyst = min(hyst, total / 16)
+        stop, hyst = tmp_limits(root, pol)
+        self.scratch_margin = stop
         # 采样缺失不视为余量恢复，显式关闭停止线则立即撤销字节限制。
         space = prev.get("tmp_space") if stop and free is None else None
         if stop and free is not None and free < stop + (hyst if prev.get("tmp_space") else 0):

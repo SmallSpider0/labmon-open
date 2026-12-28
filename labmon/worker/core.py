@@ -900,6 +900,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 if limit != q.get("per_host") or _P.per_host_full(limit, len(mine)) or len(mine) >= _Q.list_par(text):
                     return None, _S.SKIP
                 rows = _Q.first_rows(_Q.parse_jobs(text))
+                current_cmd = rows.get(job["name"], "").strip()
+                if current_cmd != job.get("cmd", "").strip():
+                    hints = _Q.row_hints(job["name"], current_cmd)
+                    if hints.get("scratch_error") or hints["scratch"] != job.get("scratch", 0.0):
+                        return None, _S.SKIP
                 if job["name"] not in rows or (job.get("_limit_rev") and
                         (rows.get(job["name"], "").strip() != job["cmd"].strip()
                          or _Q.list_par(text or "") != (q.get("par") or 1))):
@@ -1808,6 +1813,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             old = {**old, **_Q.recover_fair(q, cur)}
         cmd = _Q.job_cmd(q, name) or old.get("cmd") or ""
         jh = _Q.hints(cmd)
+        if ("scratch" in old and old.get("attempt") == att and old.get("t0") is not None
+                and _P.epoch_tok(old["t0"]) == _P.epoch_tok(t0)):
+            jh["scratch"] = old["scratch"]
         if not cmd:                               # 清单与 old["cmd"] 都缺失时从上一份状态兜底资源提示，避免记账与绑核恢复丢字段
             if isinstance(old.get("gpus"), list):
                 jh["ngpu"] = len(old["gpus"])
@@ -2481,7 +2489,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """与此刻 GPU 占用无关、等也等不来的原因：缺依赖文件又补不了、labmon 的任务全停也放不下（nofit）、tag 到上限（tag_full）；没有为 None。
         prep 算一遍记在 r["stall"]，tick 据此不为这类请求停保活（否则卡空着、保活也不开）；place 里按放行时的快照再算。"""
         x = self.as_job(r)
-        return self.missing(r) or _S.nofit(x, S) or _S.tag_full(x, S)
+        return self.missing(r) or _S.scratch_block(x, S) or _S.nofit(x, S) or _S.tag_full(x, S)
 
     def prep(self, r, now, limits, snap=None):
         """把一个请求（new_req）按主机现状补全，admit、place 与推演才认：资源估计 est、挡住它的临时指令 held、没满足的依赖 dep、预计时长 dur（分钟）、
@@ -2599,7 +2607,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if _P.per_host_full(q.get("per_host"), q.get("_claimed_by", {}).get(h, 0)):
                 continue
             if not _FC.host_can_hold(st, q["shared"], project, list_pk, r.get("name"),
-                                     now=now, dur_min=r.get("cut"), joint_q=q, admit_min=r.get("admit_min")):
+                                     now=now, dur_min=r.get("cut"), joint_q=q, admit_min=r.get("admit_min"), scratch=x.get("scratch")):
                 continue
             pt = st["t"]
             if h not in peer_snaps:
@@ -2666,7 +2674,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
         cards, why, res = _S.evaluate_candidate(x, S, now_t, pre)
         r["code"] = S["code"]
-        if r["code"] == "per_host":
+        if r["code"] in ("per_host", "scratch", "nofit_scratch"):
             r["skip_reservation"] = True
         r["flex"] = S.get("flex")
         if cards is None:
@@ -2741,7 +2749,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             r_dur = r["cut"] if "cut" in r else self.req_dur(r, cut=True)
             peers_ok = [h for h, st in sorted((self.peer_st or {}).items())
                         if h not in self.gone and not _P.per_host_full(q.get("per_host"), q.get("_claimed_by", {}).get(h, 0))
-                        and _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur, joint_q=q, admit_min=r.get("admit_min"))]
+                        and _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur, joint_q=q, admit_min=r.get("admit_min"), scratch=r.get("scratch"))]
             if not peers_ok and not q.get("joint"):
                 continue                          # 单机池或无其他健康候选：本机直接承接，零模拟开销
             x = self.as_job(r)
@@ -2824,6 +2832,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if self.noted.get("_sample") != str(e):
                 self.wlog("用量统计出错：%r" % e)
                 self.noted["_sample"] = str(e)
+        self.sample_scratch(_C.time.time())
         self.disk_events(self.info, pol)      # 临时盘与工作盘共用闸门，只拦新任务
         lap("采样")
         self.queue_durs(queues)                   # 截止前的准入（req_dur）也要用各清单的估时
@@ -3447,6 +3456,34 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.stagers = {k: v for k, v in self.stagers.items() if v["th"].is_alive() or k in live}
         self.defer = {k: v for k, v in self.defer.items() if k in ("scan", "lscan") or k in live}
 
+    def sample_scratch(self, now):
+        """后台串行限速，下一轮才接收结果。用在跑对象核对尝试，重跑和接管均从声明量起算。"""
+        thread = getattr(self, "_scratch_scan", None)
+        if thread and thread.is_alive():
+            return
+        if thread:
+            for job, used in self._scratch_samples:
+                if self.running.get(job["key"]) is job:
+                    job["_scratch_used"] = used
+            self._scratch_scan = None
+            self._scratch_samples.clear()
+        if now < getattr(self, "_scratch_next", 0):
+            return
+        jobs = [j for j in self.running.values() if j.get("scratch") and j.get("q")]
+        if not jobs:
+            return
+        self._scratch_next = now + 120
+        samples = self._scratch_samples = []
+
+        def scan():
+            pace = _D.Pace(_D.LOCAL_IOPS, limit=120)
+            for j in jobs:
+                path = _Q.task_dirs(j["q"], j["name"], "").scratch_dir
+                samples.append((j, _D.scratch_used(path, now, pace, j["t0"])))
+
+        self._scratch_scan = threading.Thread(target=self.disk_do, args=("任务暂存", scan), daemon=True)
+        self._scratch_scan.start()
+
     def expire_scratch(self, now):
         """独立机每小时在后台查一次，沿用手动清理的锁和原子移出。"""
         if not self.local_home() or os.environ.get("LABMON_INSTANCE_ID") or now < self.scratch_due or (self.scratch_thread and self.scratch_thread.is_alive()):
@@ -3609,7 +3646,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             "gpu_busy": self.busy_view(now),      # 「吃满程度」（只有保活时按 0；页面上的利用率，#51）
             "disk": self.disk.brief() if self.disk else None,
             # 按记账还能放多少：内存 GiB、各卡 MB（整卡任务记账超过卡时写 0）、CPU 核（cpu_cap 是记账上限：配额向下取整；读不到配额都为 None）
-            "room": {"ram": _S.ram_free(S), "margin": S["margin"], "gpus": {u: max(0.0, v) for u, v in _S.card_free(S).items()},
+            "room": {**_S.scratch_fields(S, S["jobs"]), "ram": _S.ram_free(S), "margin": S["margin"], "gpus": {u: max(0.0, v) for u, v in _S.card_free(S).items()},
                      "cpu": _S.cpu_free(S), "cpu_cap": S["cpu_cap"], "other_cpu": S["cpu"],   # other_cpu：认得准的 labmon 之外的核数（fit 判整机独占，同 intruders）
                      "keep": {c["uuid"]: round(c["keep"]) for c in S["cards"] if c["keep"]},   # 各卡给对方留着的 MB（keep_left）：fit 的整卡封顶 card_need 照它
                      **({"vram_cap": {c["uuid"]: round(c["vram_cap"]) for c in S["cards"] if c.get("vram_cap")}}
@@ -3663,7 +3700,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             # 公平份额：生效的设置、这一轮开始时各项目全量与人层竞争期衰减 GPU 用量（卡·时）、此刻竞争态、本机在跑与在排 GPU 项目（别的主机读它算进用量与竞争态）
             "share": self._status_share(pol, use, cuse, contended, wait_gpu, now),
             "running": [dict(self.job_view(j, now=now), **_P.fair_fields(j), pool=j.get("pool", pol.get("pool")), t0=j["t0"], vram=j.get("vram"), excl=j.get("excl"), est_min=j.get("est_min"),
-                             cards=shares[id(j)], gpu_s=_M.gpu_seconds(j, now, shares[id(j)]),
+                             cards=shares[id(j)], gpu_s=_M.gpu_seconds(j, now, shares[id(j)]), scratch=j.get("scratch", 0.0),
                              **({"cpu_s": round((j.get("use") or {})["cpu_s"], 1)} if (j.get("use") or {}).get("cpu_s") is not None else {}),
                              oom0=j.get("oom0"), fc0=j.get("fc0"), owner_gpu=j.get("owner_gpu"), wait=j.get("wait"), cpus=j.get("cpus"), io=j.get("io"),
                              io_sus=j.get("io_sus"),   # 记过读写拥塞嫌疑的时刻（io_suspect；接管时找回，同一任务不重复记）
@@ -3693,7 +3730,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                          "gpu_n": (0 if _C.is_hold(w["name"]) else w.get("ngpu")) if w.get("name") else None,
                          "vram": w.get("vram"), "code": w.get("code"), **({"had_excl": True} if w.get("had_excl") else {}),
                          **({"tag": w["tag"]} if w.get("tag") else {}),
-                         "excl": w.get("excl"), "est": w.get("est"), "why": w["why"], "since": w["since"], "cpus": w.get("cpus"), "io": w.get("io"),
+                         "excl": w.get("excl"), "est": w.get("est"), "why": w["why"], "since": w["since"], "cpus": w.get("cpus"), "io": w.get("io"), "scratch": w.get("scratch", 0.0),
                          "cpu_wait": w.get("cpu_wait"),          # 一直因 CPU 被挡满 CPU_ALERT_S 后写已挡了多少秒（note_waits），看板据此告警；没满为 None
                          "miss": bool(w.get("miss")),            # 缺依赖文件又补不了（Worker.place 定的）：看板的提醒与主机页按它认
                          "held": None if w.get("code") in _P.JOB_LIMIT_CODES else (w.get("held") or [None])[0],   # 挡住它的临时指令种类（drain、pause、pool_pause、deadline、guest）：看板据此标暂停

@@ -1187,7 +1187,9 @@ def _worker_queue_fence(sub: str, hid: str, rest: list[str], project: str | None
             add_fence = {"user_fence": uf, "user_fence_child": uf_child}
         if sub == "add" and project and snap is not None:
             limit = QCTL.job_limits(project, dict(host=hid, home=rm_home), snap)
-            if limit:
+            if limit.get("scratch_unsupported"):
+                add_fence["scratch_unsupported"] = "1"
+            if limit.get("job_limit"):
                 add_fence["job_limit"] = json.dumps(limit["job_limit"], separators=(",", ":"))
     return add_fence, add_pool, add_host_cfg
 

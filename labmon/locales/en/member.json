@@ -806,7 +806,7 @@
   "home_io_cpu_peak": "Peak CPU {n} cores",
   "home_io_rw": "Read {rd}{rdp}, write {wr}{wrp}",
   "home_io_peak_mib": " (peak {v} MiB/s)",
-  "home_hint_note": "cpus= affects CPU accounting; io= is informational",
+  "home_hint_note": "cpus= requests cores, scratch= requests GiB of temporary space, and io= is informational",
   "home_est_same_src": "RAM {ram} GiB, VRAM {vram} GiB/GPU ({src})",
   "home_est_diff_src": "RAM {ram} GiB ({rsrc}), VRAM {vram} GiB/GPU ({src})",
   "home_est_cpu": ", CPU {cpus} cores ({csrc})",

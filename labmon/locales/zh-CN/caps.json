@@ -102,6 +102,7 @@
   "unsup_scan_work_shared": "共享盘主机走集群共享盘与根盘新写入监控，不启用独立工作盘闸门",
   "unsup_scan_work_eph": "临时实例不启用独立工作盘扫描",
   "unsup_scratch_eph": "临时实例生命周期结束后自动销毁，不启用过期单格临时目录定时回收",
+  "unsup_scratch_budget": "当前主机未运行 worker，无法按任务分配暂存空间",
   "unsup_scratch_worker": "当前主机未运行 worker，不启用过期单格临时目录定时回收",
   "unsup_scratch_shared": "共享盘主机不启用本机 .tmp/jobs 定时自动回收",
   "unsup_worker_ctrl": "临时实例未运行常驻 worker，不支持远程启停与限流 worker",

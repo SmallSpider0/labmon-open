@@ -23,6 +23,7 @@
   "sec_overview_b1_3": "To run a project first, open Projects & scheduling → Schedule ▾ → Priority. Pause only blocks new jobs.",
   "sec_overview_b2_h": "Why a job is waiting",
   "sec_overview_b2_1": "Open Queued to see the wait reason and ETA. Fix upstream first if files are missing or a dependency failed.",
+  "sec_overview_scratch": "End a job line with # scratch=90 to request 90 GiB of scratch space. Choose a larger disk if needed.",
   "sec_overview_b2_2": "Click “All done” on a project page for the completion range. External GPU use or unknown durations can push it later.",
   "sec_overview_b3_h": "Host status & alerts",
   "sec_overview_b3_1": "The top banner shows site notices, planned maintenance, and pauses. Expand multiple items; dismissing a normal notice hides it only for this account on this browser.",

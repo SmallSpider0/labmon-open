@@ -67,6 +67,7 @@ const HELP_SECTIONS = [
           h: t("help.sec_overview_b2_h"),
           items: [
             t("help.sec_overview_b2_1"),
+            t("help.sec_overview_scratch"),
             t("help.sec_overview_b2_2"),
           ],
         },
