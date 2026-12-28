@@ -4,10 +4,12 @@
 连哪个看板写在 ~/.config/labmon/client.toml（没有时连本机的内网入口），见 docs/api.md。输出与退出码与以前在本机做的一样；
 连不上看板服务退出码 2，看板拒绝（没登录、令牌没这个权限、配置不对）退出码 3。
 
+常用客户端命令：
+
     labmon login [--name 名字] [--admin] [--never-expire]  输口令换一个令牌存进 client.token（--admin：默认 1 小时的 admin 令牌，存 admin.token；内网配 --never-expire 可长期有效）
-    labmon url [项目 id] [--json]                           看板链接（每个入口一行；服务端配置了推模式边缘入口时自动输出 Colab LABMON_URL）
-    labmon escalate open|resolve|list [--project ID]       登记、处理或查看人工介入待办
     labmon report "现象" --evidence "证据" [--kind bug|friction|idea] [--project ID] [--host ID] [--at 时刻]  把 labmon 问题报给看板；管理员可用 triage 标定处置回执
+    labmon escalate open|resolve|list [--project ID]       登记、处理或查看人工介入待办
+    labmon url [项目 id] [--json]                           看板链接（每个入口一行；服务端配置了推模式边缘入口时自动输出 Colab LABMON_URL）
     labmon tell <项目 id> <消息...>                         管理员向指定项目的实验会话发送定向提醒（目标会话的 labmon wait / check 下一轮即可收到；要 admin 令牌）
     labmon update                                           换成看板在跑的同一版本（看板发的客户端装的才用；#167）
     labmon collect -c monitor.toml                          让看板立即采集这个项目一次，打出结果与链接

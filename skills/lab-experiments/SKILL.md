@@ -1,6 +1,6 @@
 ---
 name: lab-experiments
-description: Unified workflow for running formal research experiments on labmon-managed compute (shared-drive lab hosts, GPU Pools, standalone SSH or outbound agent hosts, personal machines, and Colab ephemeral instances). Covers onboarding projects, auditing existing projects, writing queue lists, pausing and reordering, watching alerts with labmon wait, waiting for completion, and fetching results. Read this before launching, resuming, pausing, or stopping long training, evaluation, or batch jobs, inspecting hosts, GPUs, queues, or disk usage, estimating finish times, or handling labmon alerts. Short local commands (unit tests, lint, quick checks) can run directly.
+description: Unified workflow for formal research experiments on labmon-managed compute (shared-drive hosts, GPU Pools, standalone/agent hosts, personal machines, Colab). Covers onboarding, audits, queues, pausing, watching alerts with labmon wait, fetching results, and reporting labmon bugs, friction, or feature suggestions via labmon report. Read before launching, pausing, or stopping long jobs, inspecting hosts, GPUs, queues, or disk, estimating finish times, handling alerts, or reporting labmon issues.
 ---
 
 > **Always reply in the language the user is using in the conversation. Follow any explicit language preference from the user.**
@@ -20,7 +20,7 @@ Skip snapshot hashing and step-by-step confirmations.
 
 实验会话只用项目权限。遇到 403 先核对项目和算力授权，禁止自动切换管理员令牌或使用 `--as-maintainer`。收到运维代操作提醒时按[告警处理](alerts.md#changes-made-on-the-dashboard)核对，避免重复提交。
 
-- Queue all formal training, evaluation and batches via `labmon queue` and watch with `labmon wait`, including personal, non-SSH and Colab compute. Only seconds-long checks may run directly. Never bypass errors silently. If a tool defect forces a workaround, report it in the same turn [here](#reporting-labmon-issues-and-suggestions).
+- Queue formal training, eval and batches via `labmon queue` and watch with `labmon wait` (incl. personal, non-SSH, Colab). Only seconds-long checks run directly. Never bypass errors silently. Report labmon defects, friction or suggestions via `labmon report` [here](#reporting-labmon-issues-and-suggestions); never use `gh issue create`.
 - Respect `$LABMON_CPUS` for threads and workers. Reserve `cpus=0` for near-idle watchers.
 - Stop jobs only via `labmon queue kill`, never SSH. Manage lists, `.env` and frozen shared claims (`--force`) via [queue commands](lists.md#commands). Never edit `.txt`/`.env` or delete `.failed` manually.
 - Never rename jobs, change tags or split lists to evade estimates, OOM, stale peaks or alerts. Follow [alerts.md](alerts.md). After slimming jobs run `labmon worker reset-hist`; add `--dur` only for stale durations.
@@ -77,15 +77,15 @@ Check `labmon host list` and `labmon status` before submission:
 **Metered jobs**: check `drive_sync_ready`, invites and `my_drive` (never copy folder IDs). Members use Drive login → lightweight code/config push → queue → wait for delivery → fetch. No member Provider or `google-colab-cli`.
 Follow [Colab setup](colab.md) and [GPU, environment and release rules](colab.md#other-trailing-hints). Owners run `labmon colab drive-login` and `labmon colab drive-setup`. Never send broad Colab tokens to VMs or stop legacy instances before delivery.
 
-*Add external hosts with `labmon host add <id> --ssh user@host` (zero private-key upload; authorizes the dashboard public key only) or `--transport agent`. For personal machines not kept on 24/7, add `--quiet-offline` to mute offline/recovery push alerts (toggle later with `labmon host edit <id> --quiet-offline|--no-quiet-offline`). Never read or upload a user's private key.*
+*External hosts: `labmon host add <id> --ssh user@host` (dashboard pubkey only) or `--transport agent`. Add `--quiet-offline` for non-24/7 personal hosts (toggle via `labmon host edit <id> --quiet-offline|--no-quiet-offline`). Never read/upload private keys.*
 
 ## Reporting labmon issues and suggestions
 
-Report scheduler, ETA, alert, or CLI bugs (`--kind bug`) and friction or doc gaps (`--kind friction` / `--kind idea`) **as soon as you encounter them, without asking first** — especially after working around an issue manually:
+Report bugs (`--kind bug`), friction or doc gaps (`--kind friction` / `--kind idea`) **immediately without asking** — especially after manual workarounds:
 ```bash
 labmon report "One-line symptom or suggestion" --kind bug --host "<host-id>" --at "11-13 14:30" --evidence "Actual vs expected, impact, sanitized log snippet"
 ```
-Sanitize all submissions (no passwords or tokens), mark hypotheses as hypotheses, and do not edit the labmon repo.
+Always route reports through `labmon report` for dashboard triage; never bypass it with `gh issue create` (even if `gh` or repo access is available). Sanitize submissions (no passwords or tokens), mark hypotheses as hypotheses, and do not edit the labmon repo.
 
 ## Archiving a project
 
