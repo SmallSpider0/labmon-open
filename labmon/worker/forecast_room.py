@@ -7,7 +7,7 @@ from . import pure as _P
 from .pure import _fin, _norm_cr_spec, _rel_t1
 from . import sched as _S
 from .forecast_base import (
-    CPU_PLAN_STEP, RAM_PLAN_STEP_GB, VRAM_PLAN_STEP_MB, _SIM_EPHEMERAL_KEYS, _apply_sim_gates, _check_budget,
+    CPU_PLAN_STEP, RAM_PLAN_STEP_GB, SCRATCH_PLAN_STEP_GB, VRAM_PLAN_STEP_MB, _SIM_EPHEMERAL_KEYS, _apply_sim_gates, _check_budget,
     _iint, _init_card_cap, _init_ufull, _plan_sample, _util_gate_mode,
 )
 from .forecast_rate import (
@@ -382,7 +382,7 @@ def _room_count(v, key):
     return n if _iint(n) and n >= 0 else None
 
 
-def room_key(v, prev=None, anchors=None):
+def room_key(v, prev=None, anchors=None, *, scratch=True):
     """容量和时间相对上次发布的锚点防抖。截止和门控保留原值。"""
     if not v:
         return None
@@ -398,10 +398,10 @@ def room_key(v, prev=None, anchors=None):
         rows.append((n, _P.encode_room_job(y)))
     pr = [(r[0], round(r[1], 3), m(r[2]), m(r[3])) for r in v.get("plan_runs") or ()]
     cards = [[c[0], c[1], stable(("free", c[0]), c[2], VRAM_PLAN_STEP_MB), c[3]] for c in v.get("cards") or ()]
-    base = {k: val for k, val in v.items() if k not in ("mem_anon", "est_t1", "cards", "job_util", "reclaim", "ps_d0", "ps_cr", "ext_reg", "priv", "cu", "keep", "hw", "ocpu")}
+    base = {k: val for k, val in v.items() if k not in ("scratch_room", "mem_anon", "est_t1", "cards", "job_util", "reclaim", "ps_d0", "ps_cr", "ext_reg", "priv", "cu", "keep", "hw", "ocpu")}
     extra = {}
-    if "scratch_room" in v:
-        base["scratch_room"] = stable("scratch", v["scratch_room"], RAM_PLAN_STEP_GB)
+    if scratch and "scratch_room" in v:
+        base["scratch_room"] = stable("scratch", v["scratch_room"], SCRATCH_PLAN_STEP_GB)
     if v.get("mem"):
         base["mem"] = [stable("mem", v["mem"][0], RAM_PLAN_STEP_GB)] + list(v["mem"][1:])
     if "cpu" in v:

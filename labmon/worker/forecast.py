@@ -24,7 +24,7 @@ from . import sched as _S  # noqa: F401
 from .forecast_base import (  # noqa: F401
     RESERVE_REUSE, FLUID_ENABLED, SIM_ADMIT_SIMPLIFICATIONS, _SIM_EPHEMERAL_KEYS, _forecast_start,
     _ForecastTimeout, _check_budget, STICKY_NEAR_S, STICKY_FAR_S, ETA_PLAN_STEP_S, RUN_TOT_PLAN_STEP_M,
-    RAM_PLAN_STEP_GB, CPU_PLAN_STEP, VRAM_PLAN_STEP_MB, HIST_SHARE_PLAN_STEP_H, _deadband_item, _plan_sample,
+    RAM_PLAN_STEP_GB, SCRATCH_PLAN_STEP_GB, CPU_PLAN_STEP, VRAM_PLAN_STEP_MB, HIST_SHARE_PLAN_STEP_H, _deadband_item, _plan_sample,
     _future_jobs, _prev_place, _near_place, _sticky_release, _init_ufull, _dyn_wpar_allowed, _util_gate_mode,
     _iint, _call_durk, _cap_sub, uwin_stale_card_cap, _init_card_cap, _eff_card_cap, card_cap_allowed,
     _refresh_parallel, _apply_sim_gates, _priv_lanes,
