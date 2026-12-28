@@ -450,6 +450,7 @@ def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None
             "managed": raw.get("worker") is not None, "waiting": wk.get("wait"), "held": wk.get("held"), "held_t": wk.get("held_t"), "dep": wk.get("dep"), "head": wk.get("head"), "bad": wk.get("bad") or {}, "stuck": wk.get("stuck"),
             **({"win_deadlock": True} if wk.get("win_deadlock") else {}),
             "cpu_wait": wk.get("cpu"),      # 队首一直因 CPU 被挡满 10 分钟（worker 定）后已挡的秒数
+            **({"per_host": wk["per_host"]} if "per_host" in wk else {}),
             "par": wk.get("par") or 1, "running_n": sum(j["status"] == "running" for j in jobs)}   # 清单声明的并行数与此刻在跑几行（#147）
     if wk.get("cycles"):
         lane["cycles"] = wk["cycles"]
@@ -2555,7 +2556,7 @@ def _apply_shared_view(q: dict, lane: dict, jobs: list[dict], sv: dict, cfg: dic
     from . import overview as OV
     paused = bool(lane.get("paused"))
     stuck_val = None if (paused and OV.is_paused_stuck_reason(sv["stuck"])) else sv["stuck"]
-    lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, par=sv["par"] or lane.get("par") or 1,
+    lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, per_host=sv.get("per_host"), par=sv["par"] or lane.get("par") or 1,
                 waiting=None if paused else sv["waiting"], dep=None if paused else sv["dep"],
                 head=None if paused else sv["head"], bad={} if paused else sv["bad"],
                 cpu_wait=None if paused else sv["cpu_wait"], stuck=stuck_val, consumers=sv["consumers"])
@@ -3050,6 +3051,8 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
         if sl is None or not e.get("worker_up"):
             continue
         out["par"] = out["par"] or sl.get("par")
+        if "per_host" in sl:
+            out["per_host"] = sl["per_host"]
         for w in st.get("waiting") or []:
             if w.get("root") and same_list({"root": w["root"], "jobs": w.get("queue")}, q.get("root"), q.get("jobs")):
                 wait_items.append(w)

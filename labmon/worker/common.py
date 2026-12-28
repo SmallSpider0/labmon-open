@@ -227,6 +227,7 @@ TIGHT_MEM = 0.95         # 借来的主机：对方超出预留、容器里收�
 
 SHARED_CAP = "shq1"      # 认得算力池共享队列逐行认领协议（清单锁内认领、attempt 隔离、待核验，#581）的 worker 在状态 caps 里报它
 CLAIM_CAP = "shq2"       # 认得 sched.json 的 claim（从哪几个池的共享清单、只领哪些项目的行，#671）：看板只给报了它的借来主机下发借用来源
+PER_HOST_CAP = _P.PER_HOST_CAP
 JOINT_CAP = _P.JOINT_CAP
 HOST_PREF_CAP = _P.HOST_PREF_CAP
 FAIR_SCOPE_CAP = _P.FAIR_SCOPE_CAP
@@ -236,7 +237,7 @@ DEPS_ANY_CAP = "deps2"   # 在 todo 中区分 after= 与 afterany=（存在纯 a
 GRACE_STOP_CAP = "gstop1"  # 认得 kills.json 中 mode="grace_stop" 按队列声明的停法（term/file:）调用 stop_job（#908）
 EXPAND_CAP = "expand1"   # 原池认领在清单锁内复查暂停和转换标记
 JOB_LIMIT_CAP = _P.JOB_LIMIT_CAP
-CAPS = (SHARED_CAP, CLAIM_CAP, DOMAIN_CAP, JOINT_CAP, HOST_PREF_CAP, DEPS_BOARD_CAP, DEPS_ANY_CAP, GRACE_STOP_CAP, EXPAND_CAP, FAIR_SCOPE_CAP, JOB_LIMIT_CAP)
+CAPS = (SHARED_CAP, CLAIM_CAP, DOMAIN_CAP, JOINT_CAP, HOST_PREF_CAP, DEPS_BOARD_CAP, DEPS_ANY_CAP, GRACE_STOP_CAP, EXPAND_CAP, FAIR_SCOPE_CAP, JOB_LIMIT_CAP, PER_HOST_CAP)
 SHQ_FC_HYST_S = 600      # 共享清单的积压推演机（#581，按池选一台）：现任在本池各条里最早能接一行的时刻（shared_lists[].next）比最早的那台晚不过这么多就不换，免得每轮来回换（pure.backlog_host）
 POOL_HOLD_BUCKET_S = 60  # 共有算力池多机单点预约排空（#798）：跨机预计等待秒数按 60 秒向上分桶（0 保持 0），消除 15s 同步差引起的微差乒乓
 POOL_HOLD_HYST_S = 120   # 共有算力池多机单点预约排空滞回缓冲（秒，#798）：现任仍在候选中且预计等待不比最快候补晚超 2 分钟（且最快候补未立即可用）时不换机

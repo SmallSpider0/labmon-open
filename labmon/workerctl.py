@@ -1305,6 +1305,15 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
     user_fence_child = bool(opts.pop("user_fence_child", False))
     h_caps = CP.host_caps(h)
     if h_caps.link == "agent":
+        # 旧 Agent 会丢掉不认识的 opts。把经校验的并发选项直接交给目标 worker 解析。
+        if sub == "add":
+            args = list(args)
+            for key in ("par", "per_host"):
+                value = opts.pop(key, None)
+                if value is not None:
+                    args.extend(["--" + key.replace("_", "-"), str(value)])
+            if opts.pop("per_host_ready", False):
+                args.append("--per-host-ready")
         rc, out = AG.worker_run_out(h, sub, args, gpus=gpus, user_fence=user_fence, user_fence_child=user_fence_child, **opts)
         if sub == "rm" and rc == 0 and len(args) == 2:
             from . import queuectl as QCTL
@@ -1398,6 +1407,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         return rc, (f"（工作区的 labmon_worker.py、worker/ 或 ka.sh 与 {DEPLOY_REF} 上的不同，部署的是 {DEPLOY_REF} 上已提交的版本）\n" if dirty and deploy != "if_missing" else "") + out
     extra = " ".join(shlex.quote(a) for a in args) + (f" --gpus {shlex.quote(gpus)}" if gpus else "")
     extra += " --idle" if opts.pop("idle", False) else ""
+    extra += " --per-host-ready" if opts.pop("per_host_ready", False) else ""
     extra += " --auto-expand" if opts.pop("auto_expand", False) else ""
     extra += " --list" if opts.pop("list", False) else ""    # fit --list（#35 B）：位置参数是 ROOT JOBS，hosts 是看哪几台
     extra += " --cache" if opts.pop("cache", False) else ""

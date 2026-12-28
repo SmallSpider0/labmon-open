@@ -19,6 +19,7 @@ from typing import Any, Callable, Mapping, TypedDict
 from . import config as CF, i18n, storage
 from .worker.amd import has_rocm
 from .worker.pure import FAIR_SCOPE_CAP as FAIR_SCOPE_CAP  # noqa: F401
+from .worker.pure import PER_HOST_CAP as PER_HOST_CAP  # noqa: F401
 from .worker.pure import HOST_PREF_CAP as HOST_PREF_CAP  # noqa: F401
 from .worker.pure import JOINT_CAP as JOINT_CAP  # noqa: F401
 
@@ -990,6 +991,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "清单排队与多车道",
         "通过 worker 登记清单文件并按 par 并行调度",
         lambda c, _rt: _need_worker(c, "unsup_queue"),
+    ),
+    "per_host1": FeatureSpec(
+        "清单单机并发上限",
+        "按清单限制每台主机同时认领的行数，执行端须声明 per_host1",
+        lambda c, _rt: _need_worker(c, "unsup_queue") if c.tenancy != "colab_pool" else (False, _cap_notice("unsup_per_host1")),
     ),
     "deps_local": FeatureSpec(
         "同机任务依赖（after=）",

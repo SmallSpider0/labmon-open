@@ -470,6 +470,36 @@ def unready(h, pid, project):
     return None
 
 
+def _install_limits(a, q, locks, shared):
+    """登记锁内先校验并写回，清单短锁持有到登记发布。"""
+    par, limit = a.par, getattr(a, "per_host", None)
+    path = os.path.realpath(q["jobs_path"])
+    if par is not None or limit is not None:
+        paths = _OPS._safe_list_paths(q["root"], q["jobs"])
+        if not paths:
+            raise ValueError("清单或锁文件超出项目目录")
+        path = paths[0]
+    locks.enter_context(_Q.list_lock(q, required=True))
+    if getattr(a, "job_limit", None):
+        _Q.check_pending_limits(q, a.job_limit)
+    if par is not None or limit is not None:
+        before, after = _OPS.checked_par_edit(path, q["state"], a.project, par, limit)
+    else:
+        before = after = _C.read(path, "", strict=True)
+    result = _OPS.par_receipt(before, after)
+    if result["per_host"] and not getattr(a, "per_host_ready", False):
+        # 直接运行的单机 CLI 与执行端共用本地包。共享入口须由看板核实全部消费者。
+        if shared or a.expect_project:
+            raise ValueError(_P.PER_HOST_UPGRADE)
+        if os.path.exists(_C.Paths(a.host).status):
+            status = json.loads(_C.read(_C.Paths(a.host).status, "{}", strict=True))
+            if _P.PER_HOST_CAP not in status.get("caps", ()):
+                raise ValueError(_P.PER_HOST_UPGRADE)
+    if after != before:
+        _OPS._write_atomic(path, after)
+    return result if par is not None or limit is not None or result["per_host"] else None
+
+
 def _change_registration(a, p, root):
     # 核对项目、查状态目录、登记与搬走，整段经同一把登记锁。
     shared = _P.is_shared_host(a.host)       # 登记到共享清单入口（算力池或域 domain，#671 B4）：写进 hosts/<入口>/shared，几台逐行认领
@@ -577,13 +607,11 @@ def _change_registration(a, p, root):
                 print("这条清单还有行在跑，跑它的主机不能按共享规矩收尾（%s）：等这几行跑完，或先 labmon queue kill，再登记成共享清单"
                       % "；".join("主机 %s %s" % hw for hw in bad), file=sys.stderr)
                 return 2
-        if getattr(a, "job_limit", None):
-            try:
-                locks.enter_context(_Q.list_lock(q_new, required=True))
-                _Q.check_pending_limits(q_new, a.job_limit)
-            except (_OPS._OpError, OSError) as exc:
-                print(str(exc), file=sys.stderr)
-                return 2
+        try:
+            receipt = _install_limits(a, q_new, locks, shared)
+        except (_OPS._OpError, OSError, ValueError) as exc:
+            print("登记失败，原清单未修改：%s" % exc, file=sys.stderr)
+            return 2
         for x in old:
             if x != f:
                 os.remove(x)
@@ -628,12 +656,9 @@ def _change_registration(a, p, root):
                                         "project": a.project, "root": root, "queue": a.args[1]})
     print("已登记 %s/%s → 主机 %s" % (root, a.args[1], a.host)
           + ("（从主机 %s 搬过来，那边不再跑它%s）" % ("、".join(moved), "；主机 %s 上正在跑的 %s 跑完后这台接着跑" % (busy, "、".join(n for n, _ in away)) if busy else "") if moved else ""))
-    if a.par is not None:
-        res = _OPS.run_op("queue_par", {"root": root, "jobs": a.args[1], "project": a.project, "par": a.par})
-        if not res.get("ok"):
-            print("清单已登记，但设置 --par %d 失败（原清单未修改）：%s" % (a.par, res.get("error") or "未知错误"), file=sys.stderr)
-            return 2
-        print("已将清单 %s 并行数调整为 par=%d（原 par=%d）" % (a.args[1], int(res.get("par") or a.par), int(res.get("old_par") or 1)))
+    if receipt:
+        print("并行数 par={par}（原 par={old_par}）".format(**receipt) + ("，每机最多 %d 行" % receipt["per_host"] if receipt["per_host"] else ""))
+        print("LABMON_PAR " + json.dumps(receipt))
     return 0
 
 
@@ -701,7 +726,9 @@ def main(argv=None):
     ap.add_argument("--job-limit", type=json.loads, help=argparse.SUPPRESS)
     ap.add_argument("--expect-project", help="add / rm：在登记锁内核对这条清单所属的项目")
     ap.add_argument("--stop", help="add：暂停时怎么停：boundary（缺省，等当前任务跑完）/ term / file:<相对 ROOT 的路径>")
-    ap.add_argument("--par", type=int, help="add：登记后通过唯一 op_queue_par 写入清单头 # labmon: par=N（1..%d 正整数，不读 .env）" % _P.PAR_MAX)
+    ap.add_argument("--per-host", type=int, help="add：每台主机的清单并发上限，0 清除")
+    ap.add_argument("--per-host-ready", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--par", type=int, help="add：登记前写入清单头 # labmon: par=N（1..%d 正整数，不读 .env）" % _P.PAR_MAX)
     ap.add_argument("--until", type=float, help="override add：到期时刻（epoch 秒）")
     ap.add_argument("--now", action="store_true", help="override add pause：立即按停法停下正在跑的")
     ap.add_argument("--once", action="store_true", help="override add pause --now：停完就删掉这条（暂停由看板写来的全局那条挡，不在这台另留）")
@@ -725,6 +752,8 @@ def main(argv=None):
     if a.cmd in ("add", "rm") or (a.cmd == "fit" and a.list):
         if any(_P.is_win_relative(arg) for arg in a.args):
             ap.error("清单路径不能依赖当前盘符或盘内当前目录")
+    if a.per_host is not None and (a.cmd != "add" or not 0 <= a.per_host <= _P.PAR_MAX):
+        ap.error("--per-host 只用于 add，取值 0..%d" % _P.PAR_MAX)
     if a.par is not None:
         if a.cmd != "add":
             ap.error("--par 只用于 add")

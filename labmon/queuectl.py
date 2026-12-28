@@ -455,9 +455,16 @@ def validate_par(par: str | float) -> int:
     return val
 
 
-def rewrite_par_header(text: str, par: int) -> str:
+def validate_per_host(value: object) -> int:
+    try:
+        return WP.check_per_host(value)
+    except ValueError as exc:
+        raise QueueError(400, str(exc)) from exc
+
+
+def rewrite_par_header(text: str, par: int | None = None, per_host: int | None = None) -> str:
     """原子更新清单头部 `# labmon: par=N`（直接复用 worker.ops.rewrite_par_header 唯一实现）。"""
-    return WOPS.rewrite_par_header(text, par)
+    return WOPS.rewrite_par_header(text, par, per_host)
 
 
 def validate_new_queue_name(jobs: str) -> str:
@@ -561,7 +568,7 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
                short: str | None = None,
                is_pool: bool = False, pool_id: str | None = None,
                platform_pool: str | None = None, stop: str | None = None, joint: dict | None = None,
-               now: float | None = None, auto_expand: bool = False, persist: bool = True) -> None:
+               now: float | None = None, auto_expand: bool = False, persist: bool = True, per_host: int | None = None) -> None:
     """worker add / queue new 登记成功后立即同步写入内存快照、磁盘 snapshot.json 与短期保护窗口（#471、#560），
     确保紧随其后的 queue add / par / rm / ls / move / log 零延迟命中，且不被远端未刷新前的旧采集覆盖。"""
     t = time.time() if now is None else float(now)
@@ -576,6 +583,8 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
         "sleeping": False,
         "added_t": int(t),
     }
+    if per_host:
+        q_entry["per_host"] = per_host
     if joint is not None:
         q_entry["joint"] = WP.joint_meta(joint)
     if is_pool and pool_id:
@@ -1478,7 +1487,7 @@ def _read_queue_groups(who: U.Ident | None, project: str, found: list[dict], sna
             queues_out.append({
                 **joint_views.get(it.get("joint_id"), {}),
                 "host": it["host"], "root": it["root"], "jobs": it["jobs"],
-                "project": project, "pool": it["pool"], "par": raw.get("par", 1),
+                "project": project, "pool": it["pool"], "par": raw.get("par", 1), "per_host": raw.get("per_host"),
                 "error": raw.get("error"), "rows": rows, "counts": counts,
             })
     return queues_out
@@ -1505,6 +1514,8 @@ def _format_ls_queues(project: str, queues_out: list[dict], *, show_all: bool = 
                 tag = " " + i18n.t("cli.joint_label", lang) + " " + ",".join(q["pools"]) + f" par={q['par']}"
                 if q.get("joint_hint"):
                     lines_out.append(q["joint_hint"])
+            if q.get("per_host"):
+                tag += ("" if q.get("joint") else f" par={q['par']}") + f" per_host={q['per_host']}"
             c = q["counts"]
             vtxt = f" / 待核验 {c['verify']}" if c.get("verify") else ""
             done = f"完成 {c['done']}" if show_all or not c["done"] else f"已完成 {c['done']} 条（加 --all 查看全部）"
@@ -1652,10 +1663,7 @@ def _task_lease_warnings(target: dict, items: list[dict], snap: dict, t: float) 
             for kind, rows in groups.items()]
 
 
-def job_limits(project: str, target: dict, snap: dict, items: list[dict] | None = None) -> dict:
-    pm = CF.pools()
-    if not any(pc.get("max_job_min") for pc in pm.values()):
-        return {}
+def execution_hosts(project: str, target: dict, snap: dict, pm: dict) -> dict:
     hid = target["host"]
     src = target.get("shared") or WP.source_of(hid)
     entries = {e["id"]: e for e in snap.get("hosts") or ()}
@@ -1671,10 +1679,34 @@ def job_limits(project: str, target: dict, snap: dict, items: list[dict] | None 
         hosts.update({h: src for h in PO.shared_consumers(src, project, entries, pool_map=pm, regs=snap.get("regs"))})
     else:
         hosts = {hid: (CF.host_pool(hid, pm) or {}).get("id")}
-    if not hosts and src:
+    return hosts
+
+
+def per_host_ready(project: str, target: dict, snap: dict) -> bool:
+    pm = CF.pools()
+    src = target.get("shared") or WP.source_of(target["host"])
+    if src in pm:
+        # 首次登记时也要核对能代领该项目的借用机。
+        reg = dict(host=pm[src]["host_id"], queues=[dict(shared=src, project=project)])
+        snap = dict(snap, regs=[reg])
+    hosts = execution_hosts(project, target, snap, pm)
+    if target.get("joint"):
+        elig = PO.joint_eligibility(project, target["joint"]["pools"], home=target["home"], snap=snap)
+        hosts.update(elig["hosts"])
+    return bool(hosts) and set(hosts) <= JT.per_host_workers(snap)
+
+
+def job_limits(project: str, target: dict, snap: dict, items: list[dict] | None = None) -> dict:
+    pm = CF.pools()
+    if not any(pc.get("max_job_min") for pc in pm.values()):
+        return {}
+    hosts = execution_hosts(project, target, snap, pm)
+    entries = {e["id"]: e for e in snap.get("hosts") or ()}
+    if not hosts:
         raise QueueError(409, "当前没有获授权的执行主机")
     try:
         spec = PO.limit_context(project, hosts, pm, entries)
+
         if spec and items:
             from .worker import sched
             # 看板用量缺少采集时的共享盘标识。这里只核声明下限，实测由写入端在锁内读取同盘全部来源。
@@ -2289,41 +2321,80 @@ def parse_queue_target(spec: str) -> tuple[str, str]:
     return host.strip(), jobs.strip()
 
 
-def set_par(who: U.Ident | None, project: str, host: str, jobs: str, par: str | float, *,
+def set_par(who: U.Ident | None, project: str, host: str, jobs: str, par: str | float | None = None, *, per_host: int | None = None,
             root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """原子更新已登记清单头部 `# labmon: par=N`（走同一套死锁/并行窗口校验 + flock 原子替换 + 审计）。"""
     from . import colabpool as CLP
     if host and CLP.is_colab_pool_entry(host):
+        if per_host is not None:
+            raise QueueError(400, "原生队列不支持 --per-host")
         return _call_colab_pool(CLP.queue_par, who, project, host, jobs, par)
     try:
         LS.need("修改队列清单")
     except CF.ConfigError as e:
         raise QueueError(409, str(e)) from e
-    par_val = validate_par(par)
+    if who and per_host is not None:
+        U.need_project(who, project)
+    changes = {}
+    if par is not None:
+        changes["par"] = validate_par(par)
+    if per_host is not None:
+        changes["per_host"] = validate_per_host(per_host)
+    if not changes:
+        raise QueueError(400, "请指定 par 或 per_host")
+    snap = snapshot() if snap is None else snap
     target = _resolve_reg(who, project, host, jobs, root=root, snap=snap)
-
-    res = _run_remote(target["host"], target["home"], "queue_par", {
-        **_queue_path_spec(target), "project": project, "par": par_val,
-    }, ssh_fn=ssh_fn, who=who)
+    with CF.HOSTS_LOCK if per_host is not None else nullcontext():
+        if per_host and not per_host_ready(project, target, snap):
+            raise QueueError(409, WP.PER_HOST_UPGRADE)
+        res = _run_remote(target["host"], target["home"], "queue_par", {
+            **_queue_path_spec(target), "project": project, **changes,
+        }, ssh_fn=ssh_fn, who=who)
+        if per_host is not None:
+            if "per_host" not in res or res["per_host"] != (per_host or None):
+                raise QueueError(409, WP.PER_HOST_UPGRADE)
+            if target.get("joint"):
+                JT.update_limit(target["home"], target["joint"]["id"], bool(per_host))
+            else:
+                _record_limit(target, res["per_host"])
 
     old_par = int(res.get("old_par") or 1)
-    return record_par(who, project, target, old_par, par_val)
+    return record_par(who, project, target, old_par, res["par"], res.get("old_per_host"), res.get("per_host"))
 
 
-def record_par(who: U.Ident | None, project: str, target: dict, old_par: int | None, par_val: int) -> dict:
+def _record_limit(target: dict, limit: int | None) -> None:
+    """热改后同步登记视图，避免下一轮资格下发仍按旧上限授权。"""
+    path = ST.state_dir() / "snapshot.json"
+    key = CF.reg_key(target["host"], target["home"])
+    with ST._lock(path):
+        disk = ST.load_json(path, {}) or {}
+        for r in disk.get("regs") or ():
+            if CF.reg_key(r["host"], r.get("home")) != key:
+                continue
+            for q in r.get("queues") or ():
+                if q.get("project") == target["project"] and WP.same_list(q, target["root"], target["jobs"]):
+                    q["per_host"] = limit
+                    ST.save_json(path, disk)
+                    return
+
+
+def record_par(who: U.Ident | None, project: str, target: dict, old_par: int | None, par_val: int,
+               old_per_host: int | None = None, per_host: int | None = None) -> dict:
     """登记回执丢失后无法还原旧并发数，审计只写已知值。"""
     actor = who.name if who else "system"
     msg = f"{actor} 将 {target['host']} 的 {target['jobs']} 并行数调整为 par={par_val}"
+    if per_host or old_per_host:
+        msg += f"，per_host={per_host or 0}"
     if old_par is not None:
         msg += f"（原 par={old_par}）"
     log_events([{
         "kind": "queue_edit", "host": target["host"], "project": project,
         "action": "par", "actor": actor, "queue": f"{target['root']}/{target['jobs']}",
-        "old_par": old_par, "par": par_val, "msg": msg,
+        "old_par": old_par, "par": par_val, "old_per_host": old_per_host, "per_host": per_host, "msg": msg,
     }])
     return {
         "ok": True, "host": target["host"], "root": target["root"], "jobs": target["jobs"],
-        "project": project, "old_par": old_par, "par": par_val,
+        "project": project, "old_par": old_par, "par": par_val, "old_per_host": old_per_host, "per_host": per_host,
         "out": f"[labmon] {msg}\n",
     }
 
@@ -2808,7 +2879,7 @@ def registration_note(target: PO.Submission, who: U.Ident | None) -> str:
 
 
 def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
-              root: str | None = None, par: int = 1, env_from: str | None = None, gpu: str | None = None,
+              root: str | None = None, par: int = 1, per_host: int | None = None, env_from: str | None = None, gpu: str | None = None,
               stop: str | None = None, snap: dict | None = None, pools: str | list[str] | None = None,
               ssh_fn: CF.SshRunner | None = None, worker_fn: _Worker | None = None) -> dict:
     """受控新建清单与配套 .env 并自动完成 worker add 登记（防覆盖、路径围栏、跨项目互斥与失败回滚）。"""
@@ -2817,6 +2888,8 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     if pools is not None and host != WP.DOMAIN:
         raise QueueError(400, "--pools 仅用于 queue new domain 或 worker add domain")
     if host and isinstance(host, str) and CLP.is_colab_pool_entry(host.strip()):
+        if per_host is not None:
+            raise QueueError(400, "原生队列不支持 --per-host")
         return _call_colab_pool(
             CLP.queue_new, who, project, host.strip(), jobs,
             root=root, par=par, env_from=env_from, stop=stop, snap=snap, gpu=gpu,
@@ -2835,6 +2908,10 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         raise QueueError(400, "缺少目标主机或算力池标识")
     hid = host.strip()
     par_val = validate_par(par)
+    if per_host is not None:
+        if who:
+            U.need_project(who, project)
+        per_host = validate_per_host(per_host) or None
     if stop is not None and stop not in ("boundary", "term"):
         raise QueueError(400, f"非法的停止策略 stop：{stop}（仅支持 boundary 或 term）")
     nj_raw = validate_new_queue_name(jobs)
@@ -2872,7 +2949,9 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
 
     base_env = _read_new_queue_env(who, src_reg, ssh_fn)
     env_text, state_rel, logs_rel, external_runs = _build_new_queue_env(project, nr, nj, base_env, target)
-    jobs_text = f"# labmon: par={par_val}\n" if par_val > 1 else ""
+    if per_host and not eligibility and not per_host_ready(project, dict(host=target.hid, home=target.home), snap):
+        raise QueueError(409, WP.PER_HOST_UPGRADE)
+    jobs_text = rewrite_par_header("", par_val, per_host) if par_val > 1 or per_host else ""
     env_rel = re.sub(r"\.txt$", ".env", nj)
 
     new_spec: dict = {
@@ -2931,7 +3010,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
                 is_pool=target.want_pool,
                 pool_id=(WP.DOMAIN if hid == WP.DOMAIN else target.eff_pool["id"] if target.want_pool and target.eff_pool else None),
                 platform_pool=(None if target.want_pool else (target.hc.get("platform_pool") if target.hc else None)),
-                stop=stop, auto_expand=bool(submission and submission.auto_expand),
+                stop=stop, auto_expand=bool(submission and submission.auto_expand), per_host=per_host,
             )
 
     actor = who.name if who else "system"
@@ -2941,11 +3020,11 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     log_events([{
         "kind": "queue_edit", "host": target.hid, "project": project,
         "action": "new", "actor": actor, "queue": f"{nr}/{nj}",
-        "par": par_val, "env_from": src_desc, "msg": msg,
+        "par": par_val, "old_per_host": None, "per_host": per_host, "env_from": src_desc, "msg": msg,
     }])
     return {
         "ok": True, "host": target.hid, "root": nr, "jobs": nj, "env": env_rel,
-        "project": project, "par": par_val, "queue_state": state_rel, "queue_logs": logs_rel,
+        "project": project, "par": par_val, "old_per_host": None, "per_host": per_host, "queue_state": state_rel, "queue_logs": logs_rel,
         "env_from": src_desc, **receipt,
         "out": (i18n.t("cli.joint_created", who.lang if who else "zh-CN", jobs=nj, par=par_val) + "\n" if eligibility else f"[labmon] {msg}\n")
                + (registration_note(submission, who) if submission else ""),

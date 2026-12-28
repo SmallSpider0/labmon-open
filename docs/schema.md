@@ -64,7 +64,7 @@
     "held": null, "held_t": null,                // 临时指令拦截类型（drain/pause/deadline/guest）及最新下发时刻
     "dep": null, "head": null,                   // 队首依赖状态（wait/failed/missing/cycle）及任务名
     "stuck": null, "cpu_wait": null,             // 推演排不上原因；因 CPU 被挡满 10 分钟的累计秒数
-    "par": 1, "running_n": 1,                    // 声明并行数与当前在跑数
+    "par": 1, "per_host": null, "running_n": 1,  // 总并发、每机上限和当前在跑行数
     "bad": {}, "cycles": [],                     // 不可自愈死依赖 {任务: 原因}；可选死锁成员排序列表
     "win_deadlock": true, "active_wait": true,   // 可选：并行窗口死锁标记；跳过死依赖后仍有活跃等待标记
     "holding": false, "has_hold": false, "prep": false,   // 占位运行中 / 含占位 / 临时主机非 running 阶段
@@ -186,8 +186,8 @@
     - `info.rootfs` 中的余量均为 GiB。`tmp_free_gb` 是临时盘可用量，`host_total`、`host_free` 是与 overlay 写入层共用存储目录的绑定卷容量与余量。`tmp_total_gb`、`tmp_effective_free_gb` 是临时盘有效容量与余量。共用根卷且能识别宿主卷时，两项分别取临时盘与宿主卷的较小值，否则只用临时盘读数。未测得的字段省略，旧版可能缺失。
     - `caps[]`：协议能力（如 `shq1`、`shq2`、`dom1`、`deps1`、`deps2`、`gstop1`）。
     - `running[]` / `waiting[]` / `done[]`：`running[]` 带 `t0`、`est`（`vram`/`ram`/`cpus` 及来源）、`acct`（含 `ram_shrunk`、`vrel` 显存让出、`cpu_fit`、`ram_fit`、`io_sus`）、`use`（`vram_card_peak`、`rd`/`wr`、`cores_peak`、`conc`、`sus_s`、`c_spans` 等）、可选 `prog_min`、`attempt`、`shared`、`gang`/`gn`/`gang_with`/`gang_stop`；`waiting[]` 带 `start`、`est`、`code`（含 `ram_est`）、`pos`（含屏障 `until`、`owner_prio`、`hold_host`）、`miss`、`dep`、`win_deadlock`、`cpu_wait`、`elsewhere`；`done[]` 为最近 60 条用量，含 `t0`/`t1`/`min`/`sus`/`oom`/`vram_card_peak`/`v_back`/`v_tail`/`c_spans`/`gang`。
-    - `queues[]` / `todo` / `dep_miss` / `reg_idle`：`queues[]` 含 `par`、`sleeping`、`empty_since`、`more`（调 `par` 提示）；`todo` 供跨机依赖与成组感知；`dep_miss` 记录缺失起算时刻。
-    - `shared_lists[]` / `shared_room` / `pool_holds` / `shared_pools` / `shared_scope`：共享队列与积压推演协议字段（`shared_room` 与 `pool_holds` 不下发给普通用户视图）。`shared_room` 包含各卡容量与标记、CPU/内存余量、外部占用回归 `ext_reg`、运行中稳态回收 `reclaim`、PS 拼卡工作量与参考并发度 `ps_d0`/`ps_k`/`ps_cr`、在跑与计划行 `jobs`/`nrun`/`nkeep`/`plan_runs` 以及私有队列压缩摘要 `priv`。
+    - `queues[]` / `todo` / `dep_miss` / `reg_idle`：`queues[]` 与 `shared_lists[]` 均含 `par` 和 `per_host`（整数或 `null`，旧版可缺省）。等待码 `per_host` 级别为 `info`，不产生资源屏障。`queues[]` 另含 `sleeping`、`empty_since`、`more`（调 `par` 提示）；`todo` 供跨机依赖与成组感知；`dep_miss` 记录缺失起算时刻。
+    - `shared_lists[]` / `shared_room` / `pool_holds` / `shared_pools` / `shared_scope`：共享队列与积压推演协议字段（`shared_room` 与 `pool_holds` 不下发给普通用户视图）。`shared_room.run_lanes` 按运行行序号记录清单身份，同项目和同盘内匹配，结束时间沿用原任务列。旧快照缺少身份时不为受限清单让步。`shared_room` 包含各卡容量与标记、CPU/内存余量、外部占用回归 `ext_reg`、运行中稳态回收 `reclaim`、PS 拼卡工作量与参考并发度 `ps_d0`/`ps_k`/`ps_cr`、在跑与计划行 `jobs`/`nrun`/`nkeep`/`plan_runs` 以及私有队列压缩摘要 `priv`。
     - `info.gpus[]` 中 `used`、`free` 是物理读数，`unacct_mb` 是过滤底噪后的未归因差额（MiB），可能包含自管任务占用。`unacct_kind` 取 `external`（确认外部活跃）、`unknown`（任务进程或归属不完整）、`card_only`（拼卡任务均可见，驱动不报逐进程显存）、`unavailable`（进程查询失败）或 `""`（无上述标记）。独用估算时标记为空，`vram_est_mb` 为整卡增量，`use.vram_estimated` 表示本次运行用过估算。旧快照可缺省。`unacct_why` 给出原因。仅 `external` 的 `unacct_busy` 可新增干扰证据，查询失败可沿用上轮暂停。`room.unacct` 只列因外部占卡暂停或沿用原暂停的卡 UUID。借用退让另见 `room.owner`。
     - 项目快照的 `hosts[].gpus[]` 按 UUID 对齐，探针缺 UUID 时按卡号匹配。透传 `unacct_kind`、`unacct_mb`、`unacct_busy`、`unacct_why`，卡在 `room.unacct` 中才带 `unacct_paused: true`。共享放行时可有外占而无暂停。普通成员项目中，无法核实属于本项目的 `gpu_procs[]` 只保留显存和卡标识，`pid` 为 `null`，`cmd` 为空串。
     - `room.gpus[uuid]` 是已扣在跑任务、借用预留并受显存配额限制的可分配余量（MiB）。自用卡的 `unknown` 差额已与任务记账合并，消费方不再扣 `unacct_mb` 或任务声明。`shared_room` 沿用原卡容量与任务记账行，卡标记 `v` 表示禁止提前让出显存。

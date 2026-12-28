@@ -115,6 +115,8 @@ def shared_key(phid):
     return "%s/%s" % (phid, SHARED_SUB)
 
 
+PER_HOST_CAP = "per_host1"
+PER_HOST_UPGRADE = "请先升级全部候选执行端的 worker，确认均支持 per_host1"
 JOB_LIMIT_CAP = "joblimit1"
 HIST_N = 5
 JOB_LIMIT_CODES = ("job_time_unknown", "job_too_long")
@@ -1466,7 +1468,10 @@ def filter_todo_lanes(todo):
 
 
 # 清单声明的并行数 `# labmon: par=N`（list_par，#147）与 worker 单条清单并行上限
-PAR_RE = re.compile(r"^[ \t]*#[ \t]*labmon:.*?(?<![\w-])par=(\d+)", re.M)
+_LIST_PREFIX = r"^[ \t]*#[ \t]*labmon:"
+LIST_HEADER = re.compile(_LIST_PREFIX + r".*", re.M)
+PAR_RE = re.compile(_LIST_PREFIX + r".*?(?<![\w-])par=(\d+)", re.M)
+PER_HOST_RE = re.compile(r"(?<![\w-])per_host\b(?:=([^\s]*))?")
 PAR_MAX = 32
 NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
@@ -1476,6 +1481,33 @@ def list_par(text, max_par=PAR_MAX):
     限制在 1..max_par；没写或写错返回 1。worker 与队列工具共用唯一实现。"""
     m = PAR_RE.search(text or "")
     return min(int(max_par), max(1, int(m.group(1)))) if m else 1
+
+
+def check_per_host(value):
+    """写入值允许 0 清除，清单中只保存正整数。"""
+    if type(value) is not int or not 0 <= value <= PAR_MAX:
+        raise ValueError("per_host 必须是 0..%d 的整数" % PAR_MAX)
+    return value
+
+
+def list_per_host(text):
+    """只识别清单注释。错误声明不能按无限制放行。"""
+    if not text or "per_host" not in text:
+        return None
+    found = [m.group(1) for h in LIST_HEADER.finditer(text) for m in PER_HOST_RE.finditer(h.group())]
+    if not found:
+        return None
+    if len(found) != 1 or not re.fullmatch(r"[0-9]+", found[0] or "") or not 1 <= int(found[0]) <= PAR_MAX:
+        raise ValueError("清单 per_host 只能声明一次，值为 1..%d 的整数" % PAR_MAX)
+    return int(found[0])
+
+
+def per_host_full(limit, running_n):
+    return limit is not None and running_n >= limit
+
+
+def per_host_wait(limit, running_n):
+    return "本机这条清单已跑满 %d/%d 行，等本机任务收尾。其他主机仍可接单。" % (running_n, limit)
 
 
 def parse_job_lines(text):
@@ -3768,6 +3800,7 @@ def parse_iso_time(s, tz_offset=None):
 # ---------- 等待状态唯一短码/短标签与所需卡数提取（#859，看板/脱敏/前端共用，Python 3.8 纯标准库） ----------
 # 每项：(状态短码, 短标签, 色调 bad|warn|info|mute, 普通用户匿名占位安全短文案——绝不含项目名/任务名/路径/主机名)
 WAIT_STATES = (
+    ("per_host", "本机并发已满", "info", "等本机这条清单的任务收尾，其他主机仍可接单"),
     ("job_time_unknown", "缺少时长", "bad", "请填写 est_min 或选择不限时长的算力池"),
     ("job_too_long", "超过时长上限", "bad", "预计运行时长超过当前池允许值"),
     ("dep_fail", "依赖失败", "bad", "前置依赖失败或成环"),
@@ -3842,7 +3875,7 @@ def wait_state(w):
         return "paused"
     if dep == "wait" or w.get("wait") or "等依赖" in why or (why.startswith("等 ") and ("跑完" in why or "跑成功" in why or ("/" in why and not why.startswith("等 /")))):
         return "dep"
-    if code in JOB_LIMIT_CODES:
+    if code in JOB_LIMIT_CODES or code == "per_host":
         return code
     if w.get("backlog"):
         return "backlog"

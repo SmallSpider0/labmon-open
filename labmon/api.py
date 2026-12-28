@@ -993,6 +993,16 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
     from .worker_history import lane_admission
     evidence = lane_admission(by_host, {h for group in groups.values() for h in group}, project, target["root"], target["jobs"])
     lines = [f"{rest[1]} · {' / '.join(sorted(groups))} · par={queue['par']}"]
+    limit = queue.get("per_host")
+    used = {}
+    free = queue["par"]
+    if limit:
+        lines.append(f"每机最多 {limit} 行")
+        for row in queue["rows"]:
+            if row["status"] == "running":
+                free -= 1
+                h = row.get("host")
+                used[h] = used.get(h, 0) + 1
     rows = []
     t = util.now()
     checks = {}
@@ -1018,8 +1028,14 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
 
         ranked = []
         for pid, hosts in sorted(groups.items()):
+            if limit:
+                hosts = [h for h in hosts if WP.PER_HOST_CAP in (live.get(h, {}).get("caps") or ())
+                         and not WP.per_host_full(limit, used.get(h, 0))]
+                if free <= 0 or not hosts or None in used:
+                    ranked.append(((1,), pid, "par" if free <= 0 else "per_host", None))
+                    continue
             minutes = max(hints.get("est_min") or 0, evidence.get(row["name"]) or 0) or None
-            key = pid, n, floor, check, minutes, hold
+            key = pid, n, floor, check, minutes, hold, tuple(hosts)
             if key not in checks:
                 ordered = sorted(hosts, key=rank)
                 matched = []
@@ -1027,12 +1043,17 @@ def _domain_fit(rest: list[str], project: str, who: U.Ident | None) -> dict:
                 if reason == "nofit" and floor and not P.joint_capacity(by_host, hosts, n, 0, t)[0]:
                     reason = "vram"
                 order = (0, rank(matched[0])) if matched and not reason else (1,)
-                checks[key] = order, reason or "ok"
-            order, status = checks[key]
-            ranked.append((order, pid, status))
-        fit = {pid: status for _, pid, status in sorted(ranked)}
+                checks[key] = order, reason or "ok", matched[0] if matched and not reason else None
+            order, status, selected = checks[key]
+            ranked.append((order, pid, status, selected))
+        ranked.sort()
+        if limit and ranked and ranked[0][3]:
+            h = ranked[0][3]
+            used[h] = used.get(h, 0) + 1
+            free -= 1
+        fit = {pid: status for _, pid, status, _ in ranked}
         for pid, status in fit.items():
-            lines.append(f"  {pid}  " + (WP.wait_state_info(status)["label"] if status in WP.JOB_LIMIT_CODES else i18n.t("cli.joint_fit_" + status, lang)))
+            lines.append(f"  {pid}  " + ("总并发已满" if status == "par" else WP.wait_state_info(status)["label"] if status in (*WP.JOB_LIMIT_CODES, "per_host") else i18n.t("cli.joint_fit_" + status, lang)))
         rows.append(dict(name=row["name"], gpu_n=n, vram=floor, fit=fit))
     return dict(rc=0, out="\n".join(lines) + "\n", err="", rows=rows)
 
@@ -1172,20 +1193,12 @@ def _worker_queue_fence(sub: str, hid: str, rest: list[str], project: str | None
 
 
 def _worker_record_reg(hid: str, rest: list[str], project: str, stop: str | None, rm_home: str | None,
-                       add_pool: dict | None, add_host_cfg: dict | None, par_val: int | None, auto_expand: bool) -> dict | None:
-    """在登记锁内记录清单，按需返回锁外设置并行度用的快照。"""
-    par_snap = None
+                       add_pool: dict | None, add_host_cfg: dict | None, auto_expand: bool, per_host: int | None) -> None:
+    """在登记锁内记录已生效的清单。"""
     dom = hid == DOMAIN
     want_pool = add_pool is not None or dom
-    if par_val is not None:
-        sn0 = snapshot()
-        par_snap = {
-            **(sn0 if isinstance(sn0, dict) else {}),
-            "regs": [{**x, "queues": list(x.get("queues") or [])} if isinstance(x, dict) else x
-                     for x in (sn0 or {}).get("regs") or []],
-        }
     QCTL.record_reg(
-        par_snap,
+        None,
         host=hid,
         root=rest[0],
         jobs=rest[1],
@@ -1197,15 +1210,25 @@ def _worker_record_reg(hid: str, rest: list[str], project: str, stop: str | None
         is_pool=want_pool,
         pool_id=(DOMAIN if dom else add_pool["id"] if add_pool else None),
         platform_pool=(None if want_pool else (add_host_cfg.get("platform_pool") if add_host_cfg else None)),
-        stop=stop, auto_expand=auto_expand,
+        stop=stop, auto_expand=auto_expand, per_host=per_host,
     )
-    return par_snap
+
+
+
+def _add_receipt(out: str, who: U.Ident | None, project: str, hid: str, rest: list[str]) -> tuple[str, dict]:
+    prefix, marker, raw = out.rstrip().rpartition("\nLABMON_PAR ")
+    if not marker:
+        return out, {}
+    fields = json.loads(raw)
+    QCTL.record_par(who, project, dict(host=hid, root=rest[0], jobs=rest[1]),
+                    fields["old_par"], fields["par"], fields["old_per_host"], fields["per_host"])
+    return prefix + "\n", fields
 
 
 def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project: str | None = None, stop: str | None = None, own: bool = False,
            lst: bool = False, may: _May | None = None, who: U.Ident | None = None, *,
            _locked_submission: P.Submission | None = None,
-           par: str | float | None = None, pools: str | list[str] | None = None, cache: bool = False, scratch: bool = False, dry_run: bool = False, yes: bool = False) -> dict:
+           par: str | float | None = None, per_host: int | None = None, pools: str | list[str] | None = None, cache: bool = False, scratch: bool = False, dry_run: bool = False, yes: bool = False) -> dict:
     """labmon worker start|stop|status|add|rm|limit|fit|clean：经 workerctl.run_out 一次 ssh；输出是 worker 打印的原文。
     status 成功时末尾补一行与这台共用 worker 目录的在用主机（home_text，#35 A）；may：普通用户能用哪台（None 不限），只列他能用的。
     hid 是共有池入口（pool 或 pool:<id>，#212）时支持 add、rm、status、fit --list、clean（单池时 pool 自动指向该池）；
@@ -1217,6 +1240,16 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
     if sub not in WORKER_ACTS or not hid:
         return usage(f"不认识的 worker 动作 {sub}")
     par_val: int | None = None
+    receipt = {}
+    if per_host is not None:
+        if sub != "add":
+            return usage("--per-host 只用于 worker add")
+        if who and project:
+            U.need_project(who, project)
+        try:
+            per_host = QCTL.validate_per_host(per_host)
+        except QCTL.QueueError as e:
+            return usage(e.msg)
     if par is not None:
         if sub != "add":
             return usage("--par 只用于 worker add")
@@ -1244,10 +1277,10 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                 if gpus or stop not in (None, "boundary", "term"):
                     return usage("联合清单不能指定卡号，停止策略只支持 boundary 或 term")
                 reg = JT.register(project, rest[0], rest[1], submission.eligibility["pools"], who=who,
-                                  convert=not submission.automatic, stop=stop, par=par_val, submission=submission)
+                                  convert=not submission.automatic, stop=stop, par=par_val, per_host=per_host, receipt=receipt, submission=submission)
                 note = i18n.t("cli.joint_added", who.lang if who else "zh-CN") + "\n"
                 return dict(rc=0, out=note + QCTL.registration_note(submission, who), err="",
-                            **QCTL.registration_receipt(submission, who, reg))
+                            **QCTL.registration_receipt(submission, who, reg), **receipt)
             hid = submission.configs[0]["host_id"]
             rm_home = submission.configs[0]["worker_home"]
         elif hid == DOMAIN:
@@ -1311,7 +1344,6 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
         if sub == "add" and project and not submission:
             if err := PJ.check_compute_target(project, hid, who=who):
                 return {"rc": 2, "out": "", "err": f"[labmon] {err}\n"}
-        par_snap: dict | None = None
         auto_expand = bool(submission and submission.auto_expand)
         with HOSTS_LOCK if submission and not _locked_submission else nullcontext(), \
                 PJ._reg_locked() if sub in ("add", "rm") and not _locked_submission else nullcontext():
@@ -1320,6 +1352,15 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             add_fence, add_pool, add_host_cfg = _worker_queue_fence(sub, hid, rest, project, who, lst, rm_home, submission)
             if project and sub not in ("rm", "clean") and (reason := unknown_project(project, require=sub == "add")):
                 return usage(reason)
+            if sub == "add" and project:
+                if per_host != 0 and QCTL.per_host_ready(project, dict(host=hid, home=rm_home), snapshot() or {}):
+                    add_fence["per_host_ready"] = True
+                elif per_host:
+                    return dict(rc=3, out="", err=WP.PER_HOST_UPGRADE + "\n")
+                if par_val is not None:
+                    add_fence["par"] = str(par_val)
+                if per_host is not None:
+                    add_fence["per_host"] = str(per_host)
             peer_pool = [h for h in active_hosts() if str(h["id"]) == str(hid) or not is_other_private_host(h, who)] if (who is None or who.role == "admin") else None
             fl = {"list": True, "hosts": ",".join(h for h in home_peers(hid, peer_pool) if h == hid or may is None or may(h))} if lst and sub == "fit" else {}
             cl = {"cache": cache, "scratch": scratch, "dry_run": dry_run, "yes": yes} if sub == "clean" else {}
@@ -1331,28 +1372,21 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                                 **fl, **cl, **add_fence)
             if sub == "add" and rc != 0:
                 QCTL.raise_add_conflict(out)
-            if sub == "add" and rc == 0 and len(rest) == 2 and project and not _locked_submission:
-                par_snap = _worker_record_reg(hid, rest, project, stop, rm_home, add_pool, add_host_cfg, par_val, auto_expand)
-        if sub == "add" and rc == 0 and len(rest) == 2 and project and par_val is not None:
-            try:
-                par_res = QCTL.set_par(who, project, hid, rest[1], par_val, root=rest[0], snap=par_snap)
-            except QCTL.QueueError as e:
-                return {
-                    "rc": 2 if e.code == 400 else 3,
-                    "out": out,
-                    "err": f"[labmon] 清单已登记，但设置 --par {par_val} 失败（原清单未修改）：{e.msg}\n",
-                }
-            if par_res.get("out"):
-                out = out.rstrip("\n") + "\n" + par_res["out"]
+            if sub == "add" and rc == 0 and len(rest) == 2 and project:
+                out, receipt = _add_receipt(out, who, project, hid, rest)
+                if not _locked_submission:
+                    _worker_record_reg(hid, rest, project, stop, rm_home, add_pool, add_host_cfg, auto_expand, receipt.get("per_host"))
+            if sub == "add" and rc and "原清单未修改" in out:
+                return dict(rc=rc, out="", err=out)
     except ConfigError as e:
         return {"rc": 3, "out": "", "err": f"[labmon] {e}\n"}
     if submission and rc == 0:
         return dict(rc=rc, out=out.rstrip() + "\n" + QCTL.registration_note(submission, who), err="",
-                    **QCTL.registration_receipt(submission, who))
+                    **QCTL.registration_receipt(submission, who), **receipt)
     extra = home_text(hid, may, who=who) if sub == "status" and rc == 0 else ""
     if extra:
         out = out.rstrip("\n") + "\n" + extra
-    return {"rc": rc, "out": out, "err": ""}
+    return {"rc": rc, "out": out, "err": "", **receipt}
 
 
 def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str | None = None, *,

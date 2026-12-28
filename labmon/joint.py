@@ -48,7 +48,8 @@ if bad or not d or d['holder'] != me or not 0 <= now - d['renew'] < d['ttl']:
     sys.exit(3)
 from worker import queue
 req = json.load(sys.stdin)
-if (any(i.get("job_limit") for i in req.get("items", [req])) and not hasattr(queue, "check_pending_limits") or
+if (any(i.get("per_host") is not None for i in req.get("items", [req])) and not hasattr(queue, "_joint_limits") or
+        any(i.get("job_limit") for i in req.get("items", [req])) and not hasattr(queue, "check_pending_limits") or
         req["op"] == "batch" and not hasattr(queue, "_joint_batch") or
         req["op"] in ("register", "remove") and not hasattr(queue, "_joint_remove_states")):
     print(json.dumps({"refused": "upgrade"}))
@@ -65,6 +66,8 @@ else:
         raise CF.ConfigError("联合授权回执无效")
     if reply.get("refused"):
         raise _Rejected({
+            "per_host": WP.PER_HOST_UPGRADE,
+            "header": "清单 per_host 声明非法或重复",
             "upgrade": "请先让管理员升级共享盘上的 worker，再重试登记或移除",
             "job_limit": "暂无同时满足硬件与时长的执行池，请核实 est_min 和策略同步状态",
             "model": WP.JOINT_ERRORS["model"],
@@ -89,6 +92,12 @@ else:
 
 def worker_caps(snap: dict) -> dict:
     return {str(e.get("id")): (e.get("status") or {}).get("caps") or () for e in snap.get("hosts") or []}
+
+
+def per_host_workers(snap: dict) -> set[str]:
+    """缺少能力回执或只能读到过期状态的主机不能接收受限清单。"""
+    return {e["id"] for e in snap.get("hosts") or () if e.get("id") and not (e.get("stale") or e.get("error"))
+            and WP.PER_HOST_CAP in ((e.get("status") or {}).get("caps") or ())}
 
 
 def _owner_key(project: str, *, bind: bool = False) -> list[str | None] | None:
@@ -119,6 +128,7 @@ def _grants(home: str, disk: dict, snap: dict) -> dict:
         return scopes[project]
 
     grants = {}
+    capable = per_host_workers(snap)
     for rid, item in disk["lists"].items():
         reg = item["reg"]
         owner = _owner_key(reg["project"])
@@ -127,6 +137,8 @@ def _grants(home: str, disk: dict, snap: dict) -> dict:
         try:
             elig = PO.joint_eligibility(reg["project"], reg["joint"]["pools"], home=home, retired=item["retired"],
                                         hosts=hs, pool_map=pm, caps=caps, scope=scope, root=reg["root"], jobs=reg["jobs"])
+            if item.get("requires_per_host"):
+                elig["hosts"] = {h: p for h, p in elig["hosts"].items() if h in capable}
             if elig["hosts"]:
                 grants[rid] = {"reg": reg, "hosts": elig["hosts"], "fences": elig["fences"]}
         except (CF.ConfigError, QC.QueueError):
@@ -201,7 +213,7 @@ def _source(snap: dict, home: str, reg: dict, who: U.Ident | None, *, candidate:
 def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_from: str | None = None,
              who: U.Ident | None = None, create: dict | None = None, convert: bool = False,
              stop: str | None = None, par: int | None = None, submission: PO.Submission | None = None,
-             batch: dict | None = None) -> dict:
+             batch: dict | None = None, per_host: int | None = None, receipt: dict | None = None) -> dict:
     """只把待确认身份写入索引，环境内容仅在本次请求中发送。"""
     from . import queuectl as QC
     LS.need("登记联合清单")
@@ -233,6 +245,10 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
         action = "new" if create else "add"
         limits = {} if batch else PO.limit_context(project, elig["hosts"], CF.pools(), {e["id"]: e for e in snap.get("hosts") or ()})
         requested_par = WP.list_par(create["jobs_text"]) if create else par
+        requested_limit = WP.list_per_host(create["jobs_text"]) if create else per_host
+        ready = bool(elig["hosts"]) and set(elig["hosts"]) <= per_host_workers(snap)
+        if requested_limit and not ready:
+            raise CF.ConfigError(WP.PER_HOST_UPGRADE)
         item = pending.get(key)
         if item:
             reg = item["reg"]
@@ -240,8 +256,8 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
                 raise CF.ConfigError("原登记正在确认，请等下一轮采集")
             if item.get("source") and not convert:
                 raise CF.ConfigError("原登记正在转换，请按原操作重试")
-            if item.get("action") != action or item.get("par") != requested_par:
-                raise CF.ConfigError("登记结果待确认，请按原操作和原并发数 par 重试")
+            if item.get("action") != action or item.get("par") != requested_par or item.get("per_host") != requested_limit:
+                raise CF.ConfigError("登记结果待确认，请按原操作和原并发数 par、per_host 重试")
             if (item["owner"] != owner or reg["project"] != project or reg["joint"]["pools"] != elig["pools"]
                     or (root, jobs) != (reg["root"], reg["jobs"]) or reg.get("stop") != stop):
                 raise CF.ConfigError("登记结果待确认，请按原项目和池范围重试")
@@ -251,21 +267,23 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
             if stop:
                 reg["stop"] = stop
             source = _source(snap, home, reg, who, candidate=batch) if convert else None
-            pending[key] = item = dict(reg=reg, owner=owner, source=source, retired=[], action=action, par=requested_par)
+            pending[key] = item = dict(reg=reg, owner=owner, source=source, retired=[], action=action, par=requested_par, per_host=requested_limit)
             if batch:
                 item.update(expansion=batch["revision"], fences=fences,
                             recovery={k: batch["checks"][k] for k in ("sig", "state", "pause") if k in batch["checks"]})
-                return dict(op="register", reg=reg, fences=fences, source=source, **batch["checks"])
+                return dict(op="register", reg=reg, fences=fences, source=source, **dict(batch["checks"], per_host_ready=ready))
             _save(index)
         try:
             reply = _exchange(home, dict(op="register", reg=reg, fences=fences, env_from=env_from,
-                                         create=create, source=item["source"], par=par, **limits))
+                                         create=create, source=item["source"], par=par, per_host=requested_limit, per_host_ready=ready, **limits))
         except _Rejected:
             del pending[key]
             _save(index)
             raise
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
             raise CF.ConfigError("登记结果待确认，请按原项目和池范围重试") from exc
+        if receipt is not None:
+            receipt.update({k: reply.get(k) for k in ("par", "old_par", "per_host", "old_per_host")})
         _finish(index, home, snap, key, fences, reply, who=who)
         try:
             _publish(index, home, snap)
@@ -287,17 +305,29 @@ def _finish(index: dict, home: str, snap: dict, key: str, fences: list, reply: d
     item.pop("action")
     item.pop("recovery", None)
     item.pop("par")
+    limit = item.pop("per_host", None)
+    item["requires_per_host"] = bool(reply.get("per_host", limit))
     disk["lists"][rid] = dict(item, fences=fences, state=reply["state"])
     if not bulk:
         _save(index)
-    if par is not None:
-        QC.record_par(who, project, dict(host=WP.DOMAIN, root=root, jobs=jobs), reply.get("old_par"), par)
+    if par is not None or limit is not None:
+        QC.record_par(who, project, dict(host=WP.DOMAIN, root=root, jobs=jobs), reply.get("old_par"), reply.get("par", par),
+                      reply.get("old_per_host"), reply.get("per_host", limit or None))
     if item["source"]:
         old_host = WP.shared_host_of(item["source"]) or item["source"]
         if old_host != WP.DOMAIN:
             QC.forget_reg(old_host, root, jobs, home=home, remember_removal=True, prune_snapshot=not bulk)
     QC.record_reg(snap, host=WP.DOMAIN, root=root, jobs=jobs, project=project, home=home,
                   is_pool=True, pool_id=WP.DOMAIN, joint=reg["joint"], now=reg["added_t"], stop=reg.get("stop"), persist=not bulk)
+
+
+def update_limit(home: str, rid: str, enabled: bool) -> None:
+    """持有主机锁时更新下次发放授权所需的能力。数值只取清单头。"""
+    index = _index()
+    item = index.get(home.rstrip("/"), {}).get("lists", {}).get(rid)
+    if item and bool(item.get("requires_per_host")) != enabled:
+        item["requires_per_host"] = enabled
+        _save(index)
 
 
 def remove_locked(project: str, root: str, jobs: str, home: str, who: U.Ident | None) -> bool:

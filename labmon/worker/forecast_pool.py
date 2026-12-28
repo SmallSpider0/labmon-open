@@ -1,4 +1,5 @@
 """推演：共享积压、同伴私有行编解码、联合调度与分量选主。"""
+from collections import Counter
 import bisect
 import heapq
 import re
@@ -91,7 +92,7 @@ def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None, dead_
             else:
                 rows.append([1] + core + ([opt] if opt else []))
         item = {"p": p, "s": s0, "j": rows}
-        for fk, qk in (("par", "par"), ("wp", "wpar"), ("gp", "gpar"), ("pl", "par_lvl")):
+        for fk, qk in (("par", "par"), ("ph", "per_host"), ("wp", "wpar"), ("gp", "gpar"), ("pl", "par_lvl")):
             v_i = q.get(qk)
             if _iint(v_i) and v_i > (1 if fk == "par" else 0):
                 item[fk] = v_i
@@ -167,7 +168,7 @@ def _unpack_priv(h_id, priv, V, now):
             rip.append((jidx, len(run)))
             run.append((proj, y["name"], _rel_t1(y), y["cards"], bool(y.get("est_end")), h_id))
         out.append({"key": "_priv:%s:%d" % (h_id, pi), "project": proj, "par": par, "since": since, "hosts": [h_id],
-                    "allowed": al, "wpar": pi_ok(pl.get("wp")), "gpar": pi_ok(pl.get("gp")), "par_lvl": pi_ok(pl.get("pl")) or 0,
+                    "allowed": al, "per_host": pi_ok(pl.get("ph")), "wpar": pi_ok(pl.get("wp")), "gpar": pi_ok(pl.get("gp")), "par_lvl": pi_ok(pl.get("pl")) or 0,
                     "gpar_until": float(pl["gu"]) if _fin(pl.get("gu")) else None, "gpar_empty": bool(pl.get("ge")), "cap_new": bool(pl.get("cn")),
                     "jobs": [], "_chunks": chunks, "_priv_nms": p_nms, "_priv_dep_rows": p_deps,
                     "run": run, "run_hosts": [h_id] * len(run), "_priv": True, "_priv_pi": pi, "_priv_ri": rip})
@@ -344,7 +345,7 @@ class _BacklogRunner:
         for pid, b in (pools or {}).items():
             self.books[pid] = _PoolLedger(now, b["pol"], b["use"], b["cuse"], b["peer_runs"], b["peer_wait"])
         self.by_host = {h: self.books[host_pool[h]] if host_pool else self.local for h in views}
-        self.exact = len(self.books) > 1 or any(L.get("joint") for L in lists)
+        self.exact = len(self.books) > 1 or any(L.get("joint") or L.get("per_host") for L in lists)
         self.fair_groups = {}
         for book in self.books.values():
             scope = book.pol.get("fair_scope")
@@ -493,6 +494,7 @@ class _BacklogRunner:
                     rc = y["cards"]
                     if rc > 0 and _P.fair_chargeable(book.pol, y["project"], y):
                         book.active_peer.append((y["project"], rc, now if y.get("t0") is None else y["t0"], t1_y, []))
+        self.exact = self.exact or any(q.get("per_host") for q in priv_lists)
         if self.exact:
             # 上一轮迭代的预测结束不能提前解锁本轮依赖。在跑任务按实测窗口推进。
             for lane in all_lists:
@@ -634,7 +636,7 @@ class _BacklogRunner:
         L_c = s_c["L"]
         _, ew_c, eg_c, ege_c = self._pgate(L_c, cur_t)
         return dict(r_c, shared=L_c.get("shared"), key=_Q.run_key(L_c, r_c["name"]), lane=L_c["key"], project=L_c["project"],
-                    allowed=L_c.get("allowed"), par=L_c.get("par") or 1, par_lvl=L_c.get("par_lvl") or 0,
+                    allowed=L_c.get("allowed"), per_host=L_c.get("per_host"), par=L_c.get("par") or 1, par_lvl=L_c.get("par_lvl") or 0,
                     **({"cap_new": True} if L_c.get("cap_new") else {}),
                     **({"gpar": eg_c} if eg_c else {}),
                     **({"wpar_lim": ew_c, "gpar_empty": True} if (ege_c and ew_c is not None) else {}))
@@ -687,13 +689,30 @@ class _BacklogRunner:
             return None
         return got
 
+    @staticmethod
+    def _quota_hosts(s, t, hosts):
+        """同一时刻放行多行，逐次按实际落点重算，未知归属暂不补位。"""
+        limit = s["L"].get("per_host")
+        if not limit:
+            return hosts
+        used = Counter(row[3] for row in s["run"] if row[2] is None or row[2] > t)
+        if used[None]:
+            s["why"] = "无法确认在跑行归属"
+            return []
+        available = [h for h in hosts if not _P.per_host_full(limit, used[h])]
+        if hosts and not available:
+            s["why"] = _P.per_host_wait(limit, min(used[h] for h in hosts))
+        return available
+
     def _fit(self, s, x, t, k, end=None, barriers=None, res_hosts=None, bar_hits=None, bar_own=None, dyn_cands=None, yielded=None, pref=None, scope=None):
         """x 此刻在哪台、哪几张卡放得下（经 _RoomHost.place 问准入核心 place，带单点屏障回填与纯 CPU 动态让核校验，#921）。"""
         H, reasons, ps_cache = self.H, self.reasons, self.ps_cache
         ng_need = int(x.get("ngpu") or 0)
         # 同轮池成员与物理卡数不变。恢复消费会改变候选集合，修复窗还须逐行匹配。
         need = 0 if x.get("hold") else ng_need
-        scope = s["hosts"] if scope is None else scope
+        scope = self._quota_hosts(s, t, s["hosts"] if scope is None else scope)
+        if not scope:
+            return None
         if self.has_limits:
             scope = [h for h in scope if not _P.job_block(H[h].S["pol"], x)]
             if not scope:
@@ -715,7 +734,7 @@ class _BacklogRunner:
         if (self.exact and not self.has_repairs and not dyn_cands and (x.get("par") or 1) == 1 and not x.get("cap_new")
                 and not x.get("gpar") and x.get("wpar_lim") is None
                 and not x.get("durk") and not x.get("hold") and not pref):
-            cache_key = (host_key, k, al_k)
+            cache_key = (host_key, k, al_k, x.get("per_host"), x["lane"] if x.get("per_host") else None)
             cached = self.failed.get(cache_key)
             if cached is not None:
                 if res_hosts is not None:
@@ -723,7 +742,7 @@ class _BacklogRunner:
                 return None
         try_cut, try_caps = set(), {}
         has_md = bool(x.get("durk") and getattr(x["durk"], "_has_model", False))
-        ug_k = x.get("lane") if (x.get("par") or 1) > 1 or x.get("cap_new") else None
+        ug_k = x.get("lane") if (x.get("par") or 1) > 1 or x.get("cap_new") or x.get("per_host") else None
         nrun_l = sum(1 for rx in s["run"] if rx[2] is None or rx[2] > t) if (x.get("gpar") or x.get("wpar_lim") is not None) else 0
         if x.get("gpar") and ng_need > 0 and nrun_l >= x["gpar"]:
             s["why"] = "并行清单的门槛此刻不给加要卡的行（卡吃满）"
@@ -745,7 +764,8 @@ class _BacklogRunner:
                     xh, al_h = dict(xh, allowed=w_al), tuple(w_al) if w_al is not None else None
             dyn = 0.0
             if dyn_cands:
-                h_reqs = [c_d for c_d in dyn_cands if h in c_d["s"]["hosts"]]
+                h_reqs = [c_d for c_d in dyn_cands if h in (c_d.get("eligible") or c_d["s"]["hosts"])
+                          and h in self._quota_hosts(c_d["s"], t, [h])]
                 if h_reqs:
                     if V.card_cap and not V._cc_ready:
                         V.init_cc(t)
@@ -969,6 +989,10 @@ class _BacklogRunner:
             win_par = par_l if (ege and ew is not None) else (ew or par_l)
             nrun = sum(1 for x in s["run"] if x[2] is None or x[2] > t)
             win, first_dead, choices = self._windows(s, par_l, win_par - nrun)
+            if win and L.get("per_host"):
+                hosts = self._quota_hosts(s, t, s["hosts"])
+                choices = {i: [h for h in hosts if choices is None or h in choices[i]] for i in win}
+                win = [i for i in win if choices[i]]
             if first_dead is not None and s["dead_blocked"] is None:
                 s["dead_blocked"] = first_dead
             if win:
@@ -1811,6 +1835,8 @@ class _BacklogRunner:
                 s["left"] and any(_P.job_block(self.H[h].S["pol"], s["L"]["jobs"][s["left"][0]],
                                                s["L"]["project"], s["L"]) for h in s["hosts"]) for s in self.st)):
             return None
+        if any(s["L"].get("per_host") for s in self.st):
+            return None
         got = self._fluid_collect_bl(t, barriers, cands)
         if got is None:
             return None
@@ -1933,17 +1959,20 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                           live_out=live_out, use_priv=use_priv, priv_out=priv_out, priv_host=priv_host, prev_place=prev_place, peer_out=peer_out, host_pool=host_pool, pools=pools).run()
 
 
-def backlog_next(now, q, view):
+def backlog_next(now, q, view, running=()):
     """这台最早何时能接共享清单 q 的一行（spec_key 去重，供 pool_cands 挑积压推演机；详述见 docs/worker.md）。"""
     if not view:
         return None
     best, seen = None, set()
+    limit = q.get("per_host")
+    run = [(y["project"], y["name"], _rel_t1(y)) for y in running] if limit else []
     for r in q["jobs"]:
         k = spec_key(r)
         if r["hold"] or r.get("gang") or k in seen:
             continue
         seen.add(k)
-        o, _ = backlog_sched(now, [{"key": q["key"], "project": q["project"], "shared": q.get("shared"), "par": 1, "since": now, "run": [], "hosts": ["_"],
+        o, _ = backlog_sched(now, [{"key": q["key"], "project": q["project"], "shared": q.get("shared"), "par": len(run) + 1, "since": now,
+                                    "per_host": limit, "run": run, "run_hosts": ["_"] * len(run), "hosts": ["_"],
                                     "jobs": [dict(r, deps=[], deps_any=[])]}], {"_": view}, use_priv=False)
         if o and (best is None or o[0]["t0"] < best):
             best = o[0]["t0"]

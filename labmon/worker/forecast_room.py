@@ -265,7 +265,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
             items = items[:nrun] + [p for p in items[nrun:] if (p[1].get("lane") or p[1].get("key")) in kset] + [p for p in items[nrun:] if (p[1].get("lane") or p[1].get("key")) not in kset]
     fair_jobs = {}
     jobs, kept_run, kept_b, ram_hint, est_t1, job_util, rec_map, vrel_idx, ps_d0_map, ps_k_map, ps_cr_map, proj_map, dk_cache = [], 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, {}
-    live_cards, steps = {}, {}
+    live_cards, steps, lanes = {}, {}, {}
     for pos_i, y in items:
         g = [u for u in y.get("gpus") or () if u in idx]
         vr = [(y.get("vram") or {}).get(u, 0.0) for u in g]
@@ -313,6 +313,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
             _live_map.append(pos_i)
         if nrun is None or pos_i < nrun:
             kept_run += 1
+            lanes[str(jidx)] = y.get("list_id") or y.get("lane") or y.get("key")
             last = (S.get("par_t") or {}).get(y.get("lane") or y.get("key"))
             if last is not None and now < last + _C.PAR_STEP_S:
                 steps[str(jidx)] = last
@@ -340,6 +341,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
     return {**_P.limit_view(S.get("pol") or S), **({"repairs": repairs} if repairs else {}), "cards": [[c["i"], _S._card_cap(c), c["free"], flag(c)] for c in S["cards"]], "ng": _S.snap_ngpus(S),
             **({"gpu_blocked": True} if S.get("gpu_blocked") else {}),
             **({"hw_vram": hw_vram} if hw_vram else {}),
+            "run_lanes": lanes,
             **({"steps": steps} if steps else {}),
             **({"model": model} if model else {}),
             **({"ext_n": ext_n} if ext_n else {}),
@@ -419,7 +421,7 @@ def room_key(v, prev=None, anchors=None):
         live = {n for n, _ in rows if limit is None or n < limit}
         extra["priv"] = [
             [pl.get("p"), pl.get("par") or 1, m(pl.get("s")), pl.get("al"), _priv_ri(pl.get("ri"), live),
-             pl.get("wp"), m(pl.get("gu")), bool(pl.get("ge")), pl.get("gp"), pl.get("pl") or 0, bool(pl.get("cn")),
+             pl.get("wp"), m(pl.get("gu")), bool(pl.get("ge")), pl.get("gp"), pl.get("pl") or 0, bool(pl.get("cn")), pl.get("ph"),
              [[r[0], r[1], round(r[2]), round(r[3]), round(r[4]), r[5], r[6], None if r[7] is None else round(r[7]),
                None if r[8] is None else round(r[8]), r[9],
                ({ok: (round(ov / 5) if ok == "u" and _fin(ov) else _cr_coarse(ov) if ok == "cr" else m(ov) if ok == "rs" and _fin(ov) else ov)
@@ -576,7 +578,8 @@ class _RoomHost:
                 vr_l = y["vram"]
                 vr = sum(vr_l) / (1024.0 * len(gs)) if gs and isinstance(vr_l, list) else 0.0
                 n_cards = _S.card_share(y["ngpu"], vr, y.get("excl"), self.hw_vram, _S.snap_ngpus(self.S), jv)
-            self.own.append(dict(y, key="_room%d" % n, lane=None, project=pr_y if isinstance(pr_y, str) and pr_y else None,
+            identity = (v.get("run_lanes") or {}).get(str(n))
+            self.own.append(dict(y, key="_room%d" % n, lane=identity, list_id=identity, project=pr_y if isinstance(pr_y, str) and pr_y else None,
                                  gpus=gs, vram=dict(zip(gs, y["vram"])), hold=bool(y["hold"]),
                                  use=u_y, cards=n_cards, **extra_y))
             for p, w in y.get("wait") or ():
@@ -678,10 +681,10 @@ class _RoomHost:
         while True:
             _check_budget()
             S = self.at(t, e, xh)
-            xh_c, _, why_g = _apply_sim_gates(xh, S, t, card_cap=self.card_cap,
+            xh_c, gate_code, why_g = _apply_sim_gates(xh, S, t, card_cap=self.card_cap,
                                               cap_until=self.cap_until, cap_init_lanes=self.cap_init_lanes)
             if xh_c is None:
-                self.why, self.code, self.res = why_g, "card_cap", False
+                self.why, self.code, self.res = why_g, gate_code or "card_cap", False
                 return None
             if indices:
                 xh_c = _prefer_cards(xh_c, indices, S, cache, self.model)
@@ -809,6 +812,8 @@ def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_mi
     且该清单与该行在 st 上未被整条阻塞或行级前置条件挡住（shared_lists.drain / !take、waiting 的 miss / held / dep / elsewhere）时返回 True。"""
     if not isinstance(st, dict) or not st.get("shared_room"):
         return False
+    if (joint_q or {}).get("per_host") and _P.PER_HOST_CAP not in (st.get("caps") or ()):
+        return False
     view = peer_room(st)
     if not view or _P.job_block(view, dict(name=name, admit_min=admit_min), project, joint_q or {"shared": pid}):
         return False
@@ -911,7 +916,8 @@ def room_run_snap(st, t_ref):
     else:
         ext = list(H.S.get("ext") or ())
     other_cpu = (st.get("room") or {}).get("other_cpu")
-    return dict(H.S, jobs=jobs, ext=ext, gp=gp, cpu=other_cpu, holds=dict(H.repairs), gholds={}, brief=True, sim_util_gate=False, ufull_init={})
+    unknown = "run_lanes" not in view or any(not y.get("list_id") for y in jobs)
+    return dict(H.S, jobs=jobs, unknown_lanes=unknown, ext=ext, gp=gp, cpu=other_cpu, holds=dict(H.repairs), gholds={}, brief=True, sim_util_gate=False, ufull_init={})
 
 
 def host_ready_wait(S_run, x, t_ref, *, immediate=False):
@@ -921,7 +927,7 @@ def host_ready_wait(S_run, x, t_ref, *, immediate=False):
     - (0, wait_s)：已知预计等待秒数（wait_s >= 0.0，0.0 表示此刻立即可放行）；
     - (1, unk_n)：硬件、外部条件与已知任务截止约束（cut）均满足、仅被 unk_n 个未知时长（t1 is None）在跑任务挡住；
     - None：本机硬件放不下（nofit_*）、外部进程占着（*_theirs / ext_gpu）、无卡、超推演视界或腾空前已过截止（cut）。"""
-    if not S_run:
+    if not S_run or (x.get("per_host") and S_run.get("unknown_lanes")):
         return None
     x_probe = dict(x, allowed=None, no_hold=None, hold_eta=None)
     cur_jobs = [y for y in (S_run.get("jobs") or ()) if y["t1"] is None or y["t1"] > t_ref]
@@ -930,7 +936,7 @@ def host_ready_wait(S_run, x, t_ref, *, immediate=False):
     cs, _, res = _S.place(x_probe, S0, t_ref)
     if cs is not None:
         return (0, 0.0)
-    if immediate or (not res and S0.get("code") not in ("tag", "crash_hold")):
+    if immediate or (not res and S0.get("code") not in ("tag", "crash_hold", "per_host")):
         return None
     unk = [y for y in cur_jobs if y["t1"] is None and not y.get("hold") and not _C.idle_job(y)]
     unk_ext = [ex for ex in (S_run.get("ext") or ()) if isinstance(ex, dict) and not ex.get("hold") and not _C.idle_job(ex)]

@@ -29,7 +29,7 @@
     labmon host edit|test|rm|key <id> [...]                 外部主机双入口：增删改查、连通测试与专用公钥查看/轮换（零私钥上传）
     labmon borrow [<组内服务器> [--until "明天 18:30"] [--for a1,b] [--away]]   借来给自己的项目跑（见 borrow.py；--away 对方说好约定前不用；要 admin 令牌）；不给参数列出在借的
     labmon borrow <自用主机> --until … [--from 名字]             换给自己借来的：记下约定还的时间（--until none 去掉）
-    labmon worker start|stop|status <id|pool[:<池id>]> | add|rm <id|pool[:<池id>]> ROOT JOBS [--gpus 0] [--project P] [--stop term] [--par N] | limit <id> tag=N
+    labmon worker start|stop|status <id|pool[:<池id>]> | add|rm <id|pool[:<池id>]> ROOT JOBS [--gpus 0] [--project P] [--stop term] [--par N] [--per-host M] | limit <id> tag=N
     labmon worker clean <主机|pool[:<池id>]> [--project P] [--cache] [--scratch] [--dry-run] [--yes]   仅清理本地自管缓存与已结束临时目录（默认预览，绝不动 projects/ 产物）
     labmon worker fit <id> 任务名… [--project P]               开并行车道前：放不放得下（与真放行同一份准入）、卡吃不满是不是 CPU 受限
     labmon worker fit <id|pool[:<池id>]|domain> ROOT JOBS --list --project P  一条清单还会跑的行此刻能在共用 worker 目录（或该共有池）的几台上再开几条车道
@@ -38,8 +38,8 @@
     labmon queue add <host|pool> <jobs> --project P (--line "..." ... | --stdin) [--root R] [--before job] [--json]  受控原子追加任务行（强语法/重名/成环校验）
     labmon queue rm <host|pool> <jobs> --project P --job name [--job name2 ...] [--cascade-after] [--dry-run] [--root R]  受控原子移除未跑/失败任务行并清理残留状态标记（禁删运行中）
     labmon queue move --project P --from <host|pool>:<jobs> --to <host|pool>:<jobs> --job name [...] [--from-root R] [--to-root R] [--before job]  同项目跨清单安全挪行或同清单内原子重排（省 --before 置尾）
-    labmon queue par <host|pool> <jobs> <N> [--project P] [--root R] [--json]  原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
-    labmon queue new <host|pool|pool:<id>|domain|colab:池主> <jobs> [--pools auto|A,B] [--gpu L4,A100] [--env-from <existing_queue>] [--par N] [--root R] [--project P] [--stop boundary|term] [--json]  受控新建清单与配套 .env 并自动完成 worker add 登记
+    labmon queue par <host|pool> <jobs> [N] [--per-host M] [--project P] [--root R] [--json]  原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
+    labmon queue new <host|pool|pool:<id>|domain|colab:池主> <jobs> [--pools auto|A,B] [--gpu L4,A100] [--env-from <existing_queue>] [--par N] [--per-host M] [--root R] [--project P] [--stop boundary|term] [--json]  受控新建清单与配套 .env 并自动完成 worker add 登记
     labmon queue kill <host|pool> <job> [--project P] [--requeue] [--root R] [--json]  受控终止单个运行中任务（进程组优雅 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排）
     labmon queue retry <host|pool> <jobs> --project P (--job name [...] [--force] | --all-failed) [--root R] [--json]  受控重跑失败或待核验任务（锁内校验无环、删 .failed/.verify/.rc 并唤醒休眠清单；确认旧进程退出后用 --force 收回普通共享清单的失联行或联合清单的未决启动）
     labmon crash-hold extend|release <项目> --host id --id 预约标识  延长或释放修复缓冲期
@@ -1606,7 +1606,8 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_par = sub.add_parser("par", help=i18n.cli("queue_par"))
     p_par.add_argument("host", help="目标主机 id 或共有池入口（如 29、pool、pool:gpu）")
     p_par.add_argument("jobs", help="清单文件名（相对 root，如 jobs.txt）")
-    p_par.add_argument("par", type=int, help="目标并行数（1..32 的正整数）")
+    p_par.add_argument("--per-host", type=int, help=i18n.cli("per_host"))
+    p_par.add_argument("par", nargs="?", type=int, help="目标并行数（1..32 的正整数）")
     p_par.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
     p_par.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
     p_par.add_argument("--root", help="清单所在目录（同主机多条同名清单时必写）")
@@ -1623,6 +1624,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     )
     p_new.add_argument("--pools", help=i18n.cli("joint_option"))
     p_new.add_argument("--gpu", help="Colab 队列默认机型顺位，如 L4,A100。行尾 gpu= 优先")
+    p_new.add_argument("--per-host", type=int, help=i18n.cli("per_host"))
     p_new.add_argument("--par", type=int, default=1, help="初始并行数（1..32，默认 1）")
     p_new.add_argument("--root", help="新清单所在项目根目录（未指定时优先继承 --env-from、项目唯一目录或规范项目目录）")
     p_new.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
@@ -1818,7 +1820,11 @@ def cmd_queue(argv: list[str]) -> int:
         return _queue_output(a, r)
 
     if a.sub == "par":
-        body = {"project": pid, "host": a.host, "jobs": a.jobs, "par": a.par,
+        if a.par is None and a.per_host is None:
+            ap.error("请指定 N 或 --per-host M")
+        body = {"project": pid, "host": a.host, "jobs": a.jobs,
+                **({"par": a.par} if a.par is not None else {}),
+                **({"per_host": a.per_host} if a.per_host is not None else {}),
                 **({"root": a.root} if a.root else {})}
         r = _call("POST", "/api/queue/par", body)
         return _queue_output(a, r)
@@ -1829,6 +1835,7 @@ def cmd_queue(argv: list[str]) -> int:
         body = {
             **({"pools": a.pools} if a.pools is not None else {}),
             "project": pid, "host": a.host, "jobs": a.jobs, "par": a.par,
+            **({"per_host": a.per_host} if a.per_host is not None else {}),
             **({"gpu": a.gpu} if a.gpu is not None else {}),
             **({"env_from": a.env_from} if a.env_from else {}),
             **({"root": a.root} if a.root else {}),
@@ -1955,6 +1962,7 @@ def _main_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dur", action="store_true", help=i18n.cli("reset_dur"))
     ap.add_argument("--stop", help=i18n.cli("stop"))
     ap.add_argument("--pools", help=i18n.cli("joint_option"))
+    ap.add_argument("--per-host", type=int, help=i18n.cli("per_host"))
     ap.add_argument("--par", type=int, help=i18n.cli("par", limit=PAR_MAX))
     ap.add_argument("--list", action="store_true", help=i18n.cli("list"))
     ap.add_argument("--cache", action="store_true", help=i18n.cli("cache"))
@@ -2030,6 +2038,8 @@ def _cmd_worker(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
         ap.error(i18n.cli("worker_clean"))
     if (a.tag or a.name or a.all_tags) and a.sub != "reset-hist":
         ap.error(i18n.cli("worker_hist"))
+    if a.per_host is not None and (a.sub != "add" or not 0 <= a.per_host <= PAR_MAX):
+        ap.error(f"--per-host 只用于 worker add，取值 0..{PAR_MAX}")
     if a.par is not None:
         if a.sub != "add":
             ap.error(i18n.cli("reply_par"))
@@ -2060,6 +2070,7 @@ def _cmd_worker(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
     use_admin = a.admin or (a.sub in ("start", "stop", "limit") and client.has_valid_admin_token())
     return client.run("POST", f"/api/worker/{a.sub}", {"host": a.target, "args": a.rest, "gpus": a.gpus, "project": a.project, "stop": a.stop,
                                                        **({"pools": a.pools} if a.pools is not None else {}),
+                                                       **({"per_host": a.per_host} if a.per_host is not None else {}),
                                                        **({"par": a.par} if a.par is not None else {}),
                                                        **({"list": True} if a.list else {}),
                                                        **({"cache": a.cache, "scratch": a.scratch, "dry_run": a.dry_run, "yes": a.yes} if a.sub == "clean" else {})},

@@ -205,6 +205,12 @@ class QueueValidationTest(LargeTest):
         _, state, logs = QCTL.build_env_text("demo.txt", base)
         self.assertEqual((state, logs), ("results/_queue_demo_new", "results/_logs_demo_new"))
 
+    def test_native_rejects_per_host_including_clear(self):
+        for op in (QCTL.new_queue, QCTL.set_par):
+            for value in (0, 1):
+                with self.assertRaisesRegex(QCTL.QueueError, "不支持"):
+                    op(None, "pa", "colab:u1", "q.txt", per_host=value)
+
     def test_validate_par_new_name_and_env_builder(self):
         """#336：par 范围校验、头部重写、新清单名校验与 .env 隔离生成。"""
         self.assertEqual(QCTL.validate_par(1), 1)
@@ -796,6 +802,24 @@ class QueueOpsAndServerTest(LargeTest):
         self.assertTrue(r_big["changed"])
         lines_big = [ln.split("|", 1)[0].strip() for ln in (self.pa_root / "q1.txt").read_text().splitlines() if "|" in ln]
         self.assertEqual(lines_big, ["a3", "a1", "a2"])
+
+    def test_per_host_project_scope(self):
+        target = dict(host="h1", project="pa", jobs="q1.txt", per_host=2)
+        def send(token, expected):
+            code, _, raw = fixtures.memory_request("/api/queue/par", token, body=target)
+            self.assertEqual(code, expected, raw[:120])
+            return json.loads(raw)
+        send(self.amy_tok, 409)
+        self.snap["hosts"][0]["status"]["caps"] = ["per_host1"]
+        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+        send(self.bob_tok, 403)
+        self.assertEqual(send(self.amy_tok, 200)["per_host"], 2)
+        self.snap["hosts"][0]["status"]["caps"] = []
+        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+        target["per_host"] = 0
+        send(self.bob_tok, 403)
+        cleared = send(self.amy_tok, 200)
+        self.assertEqual((cleared["old_per_host"], cleared["per_host"]), (2, None))
 
     def test_set_par_update_and_window_deadlock_reject(self):
         """#336：set_par 正常插入/更新头部、缩窄触发窗口死锁 400 拒绝不落盘、写审计日志。"""

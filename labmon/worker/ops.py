@@ -6,6 +6,7 @@ SSH 通道（经 link.SSHLink）与出站 Agent 通道（经 labmon_agent._load_
 - 跨平台文件锁（POSIX flock / Windows LockFileEx）、原子替换与 .env 解析全部复用同包 worker.osutil；
 - 不 import labmon 其余模块，自动随 worker_bundle 打包下发至远端 worker_home/worker/ops.py。
 """
+from collections import Counter
 import hashlib
 import json
 from contextlib import ExitStack
@@ -17,7 +18,6 @@ import time
 from . import osutil as _OS
 from . import pure as _P
 
-PAR_ASSIGN_RE = re.compile(r"(?<![\w-])par=\d+")
 _ATTEMPT_RC_RE = re.compile(r"(.+)\.a\d+\.rc$")
 JOB_LOG_MAX_BYTES = 64 * 1024
 
@@ -215,7 +215,7 @@ def _read_state(st_dir, strict=False):
     return cur, done, failed
 
 
-def _read_claims(st_dir, strict=False, bindings=None):
+def _read_claims(st_dir, strict=False, bindings=None, require_host=False):
     """读取 current 里每行的放行主机与 attempt 段（{任务: (主机, attempt)}）以及待核验 .verify 集合。"""
     claims, verify = {}, set()
     cf = os.path.join(st_dir, "current")
@@ -225,6 +225,8 @@ def _read_claims(st_dir, strict=False, bindings=None):
                 for line in fh.read().splitlines():
                     p = line.split()
                     if p:
+                        if require_host and (len(p) < 5 or p[0] in claims):
+                            raise _OpError(409, "无法确认在跑行归属，暂不能设置 per_host")
                         att_tok = p[5] if (len(p) > 5 and _P.parse_attempt(p[5]) is not None) else ""
                         claims[p[0]] = (p[4] if len(p) > 4 else "", att_tok)
                         if bindings is not None and (len(p) == 9 or _P.pending_start(p)) and p[8].isdigit():
@@ -240,11 +242,11 @@ def _read_claims(st_dir, strict=False, bindings=None):
     return claims, verify
 
 
-def _locked_state(st_dir, bindings=None):
+def _locked_state(st_dir, bindings=None, *, require_host=False):
     """清单锁内改清单前严格读取状态：只有不存在才算空，其余 I/O 错误返回 503 拒绝改动。"""
     try:
         cur, done, failed = _read_state(st_dir, strict=True)
-        claims, verify = _read_claims(st_dir, strict=True, bindings=bindings)
+        claims, verify = _read_claims(st_dir, strict=True, bindings=bindings, require_host=require_host)
         return cur, done, failed, claims, verify
     except OSError as e:
         raise _OpError(503, "读不了清单的状态目录（%s），这次不改" % e)
@@ -276,16 +278,42 @@ def _collect_disk_deps(project, root, jobs, parsed, cur, done, failed, peer_queu
     return d_done, d_failed, d_pending
 
 
-def rewrite_par_header(text, par):
-    """原子更新清单头部 `# labmon: par=N`（无头部则插入首行，已有则就地替换第一处匹配，唯一实现）。"""
-    val = int(par)
-    lines = (text or "").splitlines()
-    for i, line in enumerate(lines):
-        if _P.PAR_RE.match(line):
-            lines[i] = PAR_ASSIGN_RE.sub("par=%d" % val, line, count=1)
-            return "\n".join(lines) + "\n"
-    lines.insert(0, "# labmon: par=%d" % val)
-    return "\n".join(lines) + "\n"
+def rewrite_par_header(text, par=None, per_host=None):
+    """保留未改字段、其他注释和正文。0 只用于删除单机上限。"""
+    old = _P.list_per_host(text)
+    if per_host is not None:
+        _P.check_per_host(per_host)
+    if par is not None and (type(par) is not int or not 1 <= par <= _P.PAR_MAX):
+        raise ValueError("par 必须是 1..%d 的整数" % _P.PAR_MAX)
+    if par is None and per_host is None:
+        raise ValueError("请指定 par 或 per_host")
+    if par is not None:
+        m = _P.PAR_RE.search(text)
+        if m:
+            text = text[:m.start(1)] + str(par) + text[m.end(1):]
+        elif old:
+            header = next(h for h in _P.LIST_HEADER.finditer(text) if _P.PER_HOST_RE.search(h.group()))
+            text = text[:header.end()] + " par=%d" % par + text[header.end():]
+        else:
+            text = "# labmon: par=%d\n" % par + text
+    if per_host is None or not (old or per_host):
+        return text
+    field = "per_host=%d" % per_host
+    if old:
+        for h in _P.LIST_HEADER.finditer(text):
+            m = _P.PER_HOST_RE.search(h.group())
+            if m:
+                p, end = h.start() + m.start(), h.start() + m.end()
+                if per_host:
+                    return text[:p] + field + text[end:]
+                line = (text[h.start():p].rstrip() + text[end:h.end()]).rstrip()
+                if re.fullmatch(r"#[ \t]*labmon:", line.strip()):
+                    return text[:h.start()] + text[h.end() + int(text[h.end():].startswith("\n")):]
+                return text[:h.start()] + line + text[h.end():]
+    header = _P.PAR_RE.search(text)
+    if header:
+        return text[:header.end()] + " " + field + text[header.end():]
+    return "# labmon: " + field + "\n" + text
 
 
 def check_cycle(text, project, done=(), failed=(), running=()):
@@ -390,6 +418,11 @@ def op_queue_ls(cfg, **_ctx):
         bindings = {} if item.get("joint_id") else None
         claims, verify = _read_claims(st_dir, bindings=bindings)
         par = _P.list_par(txt)
+        try:
+            per_host = _P.list_per_host(txt)
+        except ValueError as exc:
+            out.append(dict(root=root, jobs=jobs, par=par, rows=[], error=str(exc)))
+            continue
         rows = []
         for _, nm, _, raw in _P.parse_job_lines(txt):
             st = (
@@ -405,7 +438,7 @@ def op_queue_ls(cfg, **_ctx):
                     row.update(bindings.get(nm, {}))
             rows.append(row)
         out.append({
-            "root": root, "jobs": jobs, "par": par, "rows": rows,
+            "root": root, "jobs": jobs, "par": par, "per_host": per_host, "rows": rows,
             "done": sorted(done), "failed": sorted(failed), "running": sorted(cur),
         })
     return {"ok": True, "items": out}
@@ -1026,12 +1059,27 @@ def op_queue_reorder(cfg, **_ctx):
     }
 
 
-def checked_par_edit(jp, st_dir, project, par):
+def par_receipt(txt, new_txt):
+    return dict(old_par=_P.list_par(txt), par=_P.list_par(new_txt),
+                old_per_host=_P.list_per_host(txt), per_host=_P.list_per_host(new_txt))
+
+
+def checked_par_edit(jp, st_dir, project, par=None, per_host=None):
     """清单锁内生成并发变更，单独调并发和联合登记共用依赖检查。"""
     with open(jp, "r", encoding="utf-8", errors="replace") as fh:
         txt = fh.read()
-    new_txt = rewrite_par_header(txt, par)
-    cur, done, failed, _cl, _vf = _locked_state(st_dir)
+    try:
+        new_txt = rewrite_par_header(txt, par, per_host)
+    except ValueError as exc:
+        raise _OpError(400, str(exc)) from exc
+    if per_host == 0 and par is None:
+        return txt, new_txt
+    cur, done, failed, claims, _vf = _locked_state(st_dir, require_host=bool(per_host))
+    if per_host:
+        used = Counter(h for h, _ in claims.values())
+        peak = max(used.values(), default=0)
+        if peak > per_host:
+            raise _OpError(409, "单机当前已认领 %d 行，无法设置 per_host=%d" % (peak, per_host))
     cyc = check_cycle(new_txt, project, done, failed, cur)
     if cyc:
         raise _OpError(400, "调整并行数后依赖成环或窗口死锁，已拒绝落盘：%s" % cyc)
@@ -1039,16 +1087,17 @@ def checked_par_edit(jp, st_dir, project, par):
 
 
 def op_queue_par(cfg, **_ctx):
-    root, jobs, project, par = cfg["root"], cfg["jobs"], cfg["project"], int(cfg["par"])
+    root, jobs, project = cfg["root"], cfg["jobs"], cfg["project"]
+    if any(k in cfg and cfg[k] is None for k in ("par", "per_host")):
+        return _err(400, "并发参数不能为 null")
     paths = _safe_list_paths(root, jobs)
     jp = paths[0] if paths else None
     if not jp or not os.path.isfile(jp):
         return _err(404, "清单文件不存在：%s" % (jp or jobs))
     with _ListLock(paths[1]):
-        txt, new_txt = checked_par_edit(jp, _checked_dirs(cfg)[0], project, par)
-        old_par = _P.list_par(txt)
+        txt, new_txt = checked_par_edit(jp, _checked_dirs(cfg)[0], project, cfg.get("par"), cfg.get("per_host"))
         _write_atomic(jp, new_txt)
-    return {"ok": True, "old_par": old_par, "par": par}
+    return dict(ok=True, **par_receipt(txt, new_txt))
 
 
 def op_queue_read_env(cfg, **_ctx):

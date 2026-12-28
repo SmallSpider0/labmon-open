@@ -25,7 +25,9 @@ def known_lists(p):
     for d in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", _P.SHARED_SUB))):
         ph = os.path.basename(os.path.dirname(d))
         if _P.is_shared_host(ph):
-            out += [(ph, dict(q, shared=_P.source_of(ph)), _Q.list_jobs(q)) for q in _Q.registry(d)[0]]
+            for q in _Q.registry(d)[0]:
+                q["shared"] = _P.source_of(ph)
+                out.append((ph, q, _Q.list_jobs(q)))
     view = _FitView(p, {})
     pol = view.policy()
     allowed = _P.allowed_projects(pol, os.environ.get("LABMON_RESTRICT_PROJECTS") == "1")
@@ -56,6 +58,7 @@ def fit_snapshot(st):
     acct = lambda j, k: (j.get("acct") or {}).get(k) or 0.0
     mem_info = info.get("mem") if isinstance(info.get("mem"), dict) else {}
     jobs = [{"key": "run:%d" % i, "project": j.get("project"), "name": j["name"], "t0": j.get("t0"), "t1": None, "gpus": j.get("gpus") or [],
+             "list_id": _P.list_key(j.get("root"), j.get("queue")),
              "vram": {}, "ram": acct(j, "ram"), "cpu": acct(j, "cpu"), "excl": j.get("excl"), "tag": j.get("tag"), "hold": bool(j.get("hold")),
              "ram_src": (j.get("est") or {}).get("ram_src"), "ram_shrunk": j.get("ram_shrunk"),
              **({"ram_no_shrink": True} if _S.ram_job_oom_locked(j, mem_info) else {}),
@@ -174,7 +177,7 @@ class FitHost:
         r["admit_min"] = (d or {}).get("admit_min", r.get("est_min"))
         d = d if d and d["min"] is not None else None
         x = _P.job_spec(self.info, r["name"], r, e, d and d["min"], cut=d and d["cut"], c_ref=_S.dur_c_ref(d))
-        return dict(x, **({"shared": r["q"]["shared"]} if (r.get("q") or {}).get("shared") else {}), key="fit:%s" % r["name"], project=r["project"], allowed=allowed, cut_src=_S.cut_source(d))
+        return dict(x, **_S.quota_fields(r.get("q")), **({"shared": r["q"]["shared"]} if (r.get("q") or {}).get("shared") else {}), key="fit:%s" % r["name"], project=r["project"], allowed=allowed, cut_src=_S.cut_source(d))
 
     def model(self):
         return _P.gpu_model(self.info)
@@ -291,6 +294,8 @@ class FitHost:
         这次 fit 先分了它，后面的行也不与它同卡、同台：solo）；
         利用率低的卡上在跑的任务被 CPU 卡住时不在那张卡上开（gpu_slack）。"""
         self.last_nofit = False
+        if (reason := _S.quota_wait(x, self.S)):
+            return None, reason
         why = self.blocked(x["project"])
         code = _P.job_block(self.pol, x)
         if code:
@@ -378,6 +383,7 @@ class _FitDeps(_DP.DepsMixin, _FitView):
         super().__init__(copy(p), {})
         self.p.status = ""  # 不排除本机的 status.json
         self.ovr, self.running, self.hist, self.qest = [], {}, hist, {}
+        self.peer_st, self.gone = {}, set()
         self.qlists = {q["key"]: (None, [(n, _Q.row_hints(n, c)) for n, c in rows])}
         self.dep_miss, self.dead_deps, self._dead_deps_now, self._slot_deps = dep_miss, {}, None, {}
 
@@ -468,49 +474,61 @@ def fit_list(p, root, jobs, project, hosts):
     path = _P.list_path(root, jobs)
     key = _P.path_key(path)
     lists = known_lists(p)
-    reg = next(((h, q) for h, q, _ in lists if _P.same_list(q, root, jobs)), None)
+    reg = next(((h, q, rows) for h, q, rows in lists if _P.same_list(q, root, jobs)), None)
     if reg:
         q = dict(reg[1], _host=reg[0])
         if project and q["project"] != project:
             print("%s 登记在 %s 上，属于项目 %s，不是 %s" % (path, reg[0], q["project"], project))
             return 2
-        if q.get("shared") and not q.get("joint"):  # 算力池共享清单（#581）：池内各台逐行认领，不用拆清单开车道
+        rows = reg[2]
+        if q.get("shared") and not q.get("joint") and not q.get("per_host") and not q.get("_limit_error"):  # 算力池共享清单（#581）：池内各台逐行认领，不用拆清单开车道
             print("%s 是算力池 %s 的共享清单：池内各台逐行认领，全池最多同时跑 par=%d 行，不用拆清单开车道；要多跑几行同时起，调 par（labmon queue par）"
-                  % (path, q["shared"], _Q.list_par(_C.read(q["jobs_path"], ""))))
+                  % (path, q["shared"], q["par"]))
             return 0
     else:
         if not project:
             print("这条清单还没登记：写 --project <看板项目 id>")
             return 2
         q = _Q.load_queue({"_slug": _Q.qslug(root, jobs), "root": root, "jobs": jobs, "project": project})
+        rows = _Q.list_jobs(q)
     if not q.get("_env_ok", True):
         print("读不到环境文件 %s" % _Q.env_path(q["root"], q["jobs"]))
         return 2
-    rows = _Q.list_jobs(q)
+    if q.get("_limit_error"):
+        print(q["_limit_error"])
+        return 2
     if not q.get("_jobs_ok", True) or (not rows and not os.path.exists(q["jobs_path"])):
         print("读不到清单 %s" % path)
         return 2
     hist, fhs, skip = _C.load_hist({}, host=p.host) or [], [], {}
     resets = _C.load_hist_resets({}, host=p.host, standalone=os.environ.get("LABMON_STANDALONE") == "1") or []
-    running = set()
+    running, by_host = set(), {}
+    limit = q.get("per_host")
     joint = bool(q.get("joint"))
     pref = joint
-    for h in hosts or [p.host]:
+    for h in dict.fromkeys(hosts or [p.host]):
         hp = _C.Paths(h)
+        if limit and reg and not q.get("shared") and h != reg[0]:
+            continue
         if joint and (h not in q["_hosts"] or os.path.exists(hp.stopped)):
             continue
         st, why = fit_status(hp, h, now)
         if st is None:
             skip[h] = why
             continue
-        running |= {j["name"] for j in st.get("running") or [] if _P.list_key(j.get("root"), j.get("queue")) == key}
+        by_host[h] = {j["name"] for j in st.get("running") or [] if _P.list_key(j.get("root"), j.get("queue")) == key}
+        running.update(by_host[h])
+        if limit and (_P.PER_HOST_CAP not in (st.get("caps") or ()) or
+                      (q.get("shared") and not joint and not _P.consumes(st, q["shared"], q["project"]))):
+            skip[h] = "未确认认领资格或单机上限能力"
+            continue
         fh = FitHost(h, st, hist, fit_eta(hp), resets=resets)
         if joint:
             if fh.pol.get("pool") != q["_hosts"][h] or consumer_list(st, q, h) is None:
                 continue
             pref = pref and _P.host_pref_ready(fh.pol, st.get("caps")) and _P.host_pref_ready(st.get("share"), st.get("caps"))
         hit = fh.project_hit(q["project"])
-        if hit or (not joint and not fh.cards):
+        if hit or (not joint and not limit and not fh.cards):
             skip[h] = "%s：%s" % (h, hit[1] if hit else "看不到 GPU")
         else:
             fhs.append(fh)                        # 在限流的照样列出来（各行都写先减线程）
@@ -520,9 +538,15 @@ def fit_list(p, root, jobs, project, hosts):
             gone |= set(json.loads(_C.read(_C.Paths(h).returned, "{}") or "{}").get("hosts") or [])
         except (ValueError, AttributeError, TypeError):
             pass
-    for cur in _Q.read_current(q["state"]):          # 状态目录里在跑的（并行清单有几行，#147）：放它的主机状态过期了（worker 停了、崩了）任务照样可能在跑，不能再分
+    try:
+        current = _Q.read_current(q["state"], strict=bool(limit), require_host=bool(limit))
+    except OSError:
+        print("无法确认在跑行归属，暂不试放")
+        return 2
+    for cur in current:          # 状态目录里在跑的（并行清单有几行，#147）：放它的主机状态过期了（worker 停了、崩了）任务照样可能在跑，不能再分
         if not (cur[3] and cur[3] in gone):       # 放它的主机已归还的不算（算力池借的主机换了容器、清单回池里，#25；同 run_elsewhere）
             running.add(cur[0])
+            by_host.setdefault(cur[3], set()).add(cur[0])
     ms, pend = _Q.rows_left(q["state"], rows, None)
     if ms is None and os.path.exists(q["state"]):
         print("读不到状态目录 %s" % q["state"])
@@ -542,7 +566,9 @@ def fit_list(p, root, jobs, project, hosts):
         (apart if what else todo).append((n, c, what))
     print("清单 %s（%s，项目 %s）：还会跑 %d 行%s" % (path, "登记在 %s 上" % reg[0] if reg else "还没登记", q["project"], len(pend),
                                              "，在跑 %s" % "、".join(sorted(running)) if running else ""))
-    if (q.get("par") or 1) > 1:
+    if limit:
+        print("总并发 %d · 每机最多 %d" % (q["par"], limit))
+    elif (q.get("par") or 1) > 1:
         print("这条清单写了 par=%d：登记的那台上同时最多跑 %d 行，卡有余量时 worker 自己补，不用为这台拆清单（下面算的是还能再开几条车道）" % (q["par"], q["par"]))
     if apart:
         if len(apart) > 3:
@@ -558,8 +584,11 @@ def fit_list(p, root, jobs, project, hosts):
     for fh in fhs:
         fh.other = _P.other_load(fh.st, q["project"])
         fh.pre = fh.card_lines(q["project"])      # 卡的样子是开车道之前的（非本项目任务脱敏）
+        used = len(by_host[fh.host])
+        if _P.per_host_full(limit, used):
+            fh.why = _P.per_host_wait(limit, used)
     left = list(todo)
-    while left:
+    while left and (not limit or len(running) + len(todo) - len(left) < q["par"]):
         n, c, _ = left[0]
         ng_need = _Q.job_of(n, c)["ngpu"]
         ordered = _S.eligible_hosts(fhs, ng_need, lambda f: len(f.cards), explain=True,
@@ -567,6 +596,10 @@ def fit_list(p, root, jobs, project, hosts):
                                     tie=lambda f: (len(f.lanes), f.other["running"] + f.other["queued"], f.other["until"] or 0.0))
 
         def probe(fh):
+            used = len(by_host[fh.host]) + len(fh.lanes)
+            if _P.per_host_full(limit, used):
+                fh.why = _P.per_host_wait(limit, used)
+                return None
             r, e, x = fh.req(q, n, c, None)
             if joint and not host_can_hold(fh.st, q["shared"], q["project"], key, n, now=now, dur_min=x.get("cut"), joint_q=q):
                 return None
@@ -590,7 +623,9 @@ def fit_list(p, root, jobs, project, hosts):
         if fh.why:
             print("  %s不再开：%s" % ("" if fh.lanes else "一条也", fh.why))
     got = sum(len(fh.lanes) for fh in fhs)
-    if joint:
+    if limit:
+        print("合计可再开 %d 行" % got)
+    elif joint:
         print("联合清单由各池逐行认领，不用拆清单。当前资源试放可容纳 %d 行，实际并发受 par 限制。" % got)
     elif got:
         tail = "余 %d 行（%s…）留原清单或均摊" % (len(left), left[0][0]) if left else "无剩余行"

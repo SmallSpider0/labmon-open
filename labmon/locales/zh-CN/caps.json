@@ -117,6 +117,7 @@
   "unsup_shared_board": "仅适用于公共或已共享的独立主机",
   "unsup_platform_fault": "仅支持 SCM SSH 主机",
   "unsup_queue": "临时实例未运行 worker，请通过客户端任务命令提交运行",
+  "unsup_per_host1": "原生队列不支持单机上限",
   "unsup_deps_local": "当前仅支持客户端顺序执行，不支持 worker 依赖图（after=）",
   "unsup_needs_local": "临时实例无常驻本地缓存目录，不支持本地依赖（needs=）",
   "unsup_gang_local_eph": "临时实例不支持成组起跑（gang=）",

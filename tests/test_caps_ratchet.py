@@ -164,6 +164,13 @@ if (h.ephemeral && isColabHost(h) && !cur.member_auto) {
         self.assertTrue(check_ratchet({"labmon/new_file.py": {"is_agent(": 1}}, base))
         self.assertEqual(check_ratchet({"labmon/caps.py": {"is_standalone(": 99}}, base), [])
 
+    def test_per_host_capability(self):
+        from labmon import caps
+        from labmon.worker import common
+        self.assertEqual(caps.PER_HOST_CAP, "per_host1")
+        self.assertIn(caps.PER_HOST_CAP, common.CAPS)
+        self.assertIn(caps.PER_HOST_CAP, caps.FEATURE_NEEDS)
+
     def test_workflow_and_concepts_contract(self):
         """校验 Q8 工作流红线与 docs/concepts.md 唯一实现表登记同步。"""
         concepts = (ROOT / "docs" / "concepts.md").read_text(encoding="utf-8")

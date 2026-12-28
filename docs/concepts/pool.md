@@ -57,6 +57,8 @@
 
 #### 联合登记与撤权
 
+`queuectl.execution_hosts` 和 `joint_eligibility` 给出候选执行机。设置单机上限前由 `queuectl.per_host_ready` 或 `joint.register` 核对全体的 `per_host1`。扩池在预览和安装时复查。能力回退后，`joint._grants` 按清单撤销资格，旧共享协议的 `claim_sources` 按来源和项目暂停认领，普通登记用 `allowed_projects` 收紧。已在跑的行正常收尾。
+
 新建与登记共用 `pool.submission_target`。以项目主人 `compute_scope` 为上限，`submission_groups` 按操作人权限和共享盘分组，`submission_options` 汇总界面选项。裸 `pool` 先判跨盘，再判整池能力。同盘单池登记写 `auto_expand=true`，显式 `pool:<id>` 写 `pool_locked=true`，旧登记缺失时不推断意图。多池与 `domain --pools auto|A,B` 共用 `joint_eligibility` 和 `joint.register`，提交锁内 `Submission.verify` 复核原范围并校验实际目录。纯池成员无需自用机。普通 `domain` 保持原有范围。
 
 - `expand.preview`、`apply` 和采集中的 `tick` 共用 `_Scan`，按盘核对登记、项目主人及代次、权限、暂停与未完成行规格。显式锁定、可能失去借用代领、指定型号、缺可靠显存或原暂停范围不明时跳过。`invalidate` 只记本地代次。自动扩池只处理正向标记。软排空按预览版本绑定，换主、撤权、归档或原登记失效时撤销。见[接口](../api.md#存量单池扩池)。

@@ -41,8 +41,8 @@
 <a id="c46"></a>
 ### 46. 并行清单与并发窗口
 
-- **唯一实现（全量）**：`worker.pure.PAR_RE` / `PAR_MAX` / `list_par`；worker `list_jobs` / `next_jobs` / `pick_window_indices` / `run_key` / `lane_key` / `Worker.lane` / `free_key` / `par_gate` / `simulate`（`gpar_until`、`card_cap_allowed`、`uwin_stale_card_cap`）；看板 `collect.parse_gpu_queue` / `_queued_times`；页面 `parPack` / `laneTail`（page_js/timeline_view.js）
-- **口径**：**并行清单与并发窗口**：`# labmon: par=N`（默认 1，上限 `PAR_MAX`）按清单顺序取前 `N - 在跑数` 条未完成行入窗口；正常等依赖与 `par=1` 占格，并行清单遇不可自愈死依赖由 `next_jobs(skip_dead=True)` 跳过占格且保留前缘死依赖上报。真放行和两种精确推演共用 `sched.note_parallel`、`par_level` 与 `ramp_wait`。已有行在跑时再加行过 `par_gate`（卡吃满滞回 `UTIL_FULL`/`UTIL_FULL_CLEAR`、爬坡间隔 `PAR_STEP_S`，近 `PAR_REFILL_S` 补位免间隔，限流时不补）；推演同步建模 `GPAR_TRANSIENT_S` 与 `card_cap` 恢复。详见[worker 文档](../worker.md#准入)。
+- **唯一实现（全量）**：`worker.pure.PAR_RE` / `PAR_MAX` / `list_par` / `list_per_host` / `per_host_full`、`worker.ops.checked_par_edit` / `rewrite_par_header`、`worker.sched.quota_wait`；worker `list_jobs` / `next_jobs` / `pick_window_indices` / `run_key` / `lane_key` / `Worker.lane` / `free_key` / `par_gate` / `simulate`（`gpar_until`、`card_cap_allowed`、`uwin_stale_card_cap`）；看板 `collect.parse_gpu_queue` / `_queued_times`；页面 `parPack` / `laneTail`（page_js/timeline_view.js）
+- **口径**：**并行清单与并发窗口**：可选 `per_host` 按项目和清单逐机数已认领行，跨 tag 共用。满额只跳过该机，不建预约或屏障。`# labmon: par=N`（默认 1，上限 `PAR_MAX`）按清单顺序取前 `N - 在跑数` 条未完成行入窗口；正常等依赖与 `par=1` 占格，并行清单遇不可自愈死依赖由 `next_jobs(skip_dead=True)` 跳过占格且保留前缘死依赖上报。真放行和两种精确推演共用 `sched.note_parallel`、`par_level` 与 `ramp_wait`。已有行在跑时再加行过 `par_gate`（卡吃满滞回 `UTIL_FULL`/`UTIL_FULL_CLEAR`、爬坡间隔 `PAR_STEP_S`，近 `PAR_REFILL_S` 补位免间隔，限流时不补）；推演同步建模 `GPAR_TRANSIENT_S` 与 `card_cap` 恢复。详见[worker 文档](../worker.md#准入)。
 
 <a id="c47"></a>
 ### 47. 临时指令阻挡与截止检查
@@ -165,7 +165,7 @@
 `worker.pure.joint_dir(home)` 返回 `<home>/hosts/domain/shared/joint-v1/`。`joint_meta` 校验版本 1、登记代次 `id` 与池上界 `pools`。文件名为 `<id>.json`。旧域扫描不递归。共享盘登记程序必须先升级，旧控制端调用同一程序时也会在 `reg_lock` 内检查重复、路径别名与状态目录冲突。
 
 - `worker.queue._joint_batch` 在租约和登记锁内共用 `_joint_index` 的登记及目录冲突索引。每份仍经 `_joint_edit` 在清单锁内复查，空闲后由 `_joint_install` 原地转换。丢回执时只核对原代次是否已安装。取消仅移除本次排空写入的暂停。
-- `joint.register` 发出写请求前按清单路径保存待确认 ID、操作类型和规范化的 `par`，不保存环境正文。回执丢失须按原操作、并发数与完整登记重试，确认前不下发。`worker.queue._joint_edit` 在登记锁和清单锁内处理空闲转换与移除。带 `--par` 时先用 `worker.ops.checked_par_edit` 校验依赖和窗口，写好清单才安装登记。`joint.remove_locked` 同步撤下快照，归档共用。换主时保留 `next_owner`，直到新主人至少有一个合格池且通过盘上目录核验才提交读取身份。
+- `joint.register` 发出写请求前按清单路径保存待确认 ID、操作类型和规范化的 `par`、`per_host`，不保存环境正文。回执丢失须按原操作、并发数与完整登记重试，确认前不下发。`worker.queue._joint_edit` 在登记锁和清单锁内处理空闲转换与移除。指定任一并发参数时先用 `worker.ops.checked_par_edit` 校验依赖和窗口，写好清单才安装登记。`joint.remove_locked` 同步撤下快照，归档共用。换主时保留 `next_owner`，直到新主人至少有一个合格池且通过盘上目录核验才提交读取身份。
 - `joint.projections` 按盘和主机裁剪已确认的授权。`pool.claim_sources` 与 `overview._to_worker` 只给报告 `JOINT_CAP`（`joint1`）的合格主机写 `sched.json.joint[]`。每项含 `joint`、`generation`、`holder`、`project`、`path`、`pool`。旧 `claim` 不含联合授权。
 - `worker.queue.joint_update` 在租约锁和强制登记锁内原子替换同目录的 `authority`。代次 `generation` 随撤权或资格变动递增，写入须匹配盘上 `revision`。发布变更保留上一版本，撤权清除它。回执丢失时，只有同一主节点持紧邻的上一版本和代次才能取回当前版本，再按最新资格重新发布。每份 `grants[id]` 含登记原文、主机到执行池的映射和目录围栏。授权最晚在 `until` 随主租约失效。
 - `worker.queue.joint_queues` 仅按本机下发项点读登记。`Worker.shared_regs` 合并清单，`consumes(..., joint=...)` 只认 `joint_scope[id]`。登记时初始化状态目录的 `.joint-id`、`attempts.json` 和 `current`。空窗口写一个换行，认领期间丢失或截断均拒绝放行。

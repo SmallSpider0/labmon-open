@@ -319,6 +319,8 @@ def _apply_sim_gates(x, S, t, *, lane_n=None, card_cap=None, cap_until=None, cap
     供 _SimRunner._check_dyn、_SimRunner._place、_RoomHost.place、_BacklogRunner._fit._chk_dyn、_fluid_probe_host 共用。
     通过返回 (已收窄 allowed 与标注 _util_gate 的请求, None, None)；被拦返回 (None, sub_code, why_text)。"""
     xr: dict = x
+    if x.get("per_host") and (why := _S.quota_wait(x, S)):
+        return None, "per_host", why
     if check_gpar and xr.get("gpar") and (xr.get("ngpu") or 0) > 0:
         ln = sum(1 for y in S["jobs"] if (y.get("lane") or y["key"]) == (xr.get("lane") or xr["key"])) if lane_n is None else lane_n
         if ln >= xr["gpar"]:

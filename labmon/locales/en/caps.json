@@ -117,6 +117,7 @@
   "unsup_shared_board": "Available only for public or shared standalone hosts.",
   "unsup_platform_fault": "Supported only on SCM SSH hosts.",
   "unsup_queue": "Ephemeral instances without a worker must submit jobs through client task commands.",
+  "unsup_per_host1": "Native queues do not support per-host limits.",
   "unsup_deps_local": "Only sequential client execution is supported without a worker dependency graph (after=).",
   "unsup_needs_local": "Ephemeral instances have no persistent local cache for local dependencies (needs=).",
   "unsup_gang_local_eph": "Ephemeral instances do not support gang starts (gang=).",

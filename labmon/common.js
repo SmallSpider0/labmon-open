@@ -4155,6 +4155,7 @@ const NOFIT_REASON_KEYS = {
   model: {code: "nofit", lk: "common.ws_joint_model", tone: "bad", wk: "common.ws_joint_model_why"},
   profile: {code: "nofit", lk: "common.ws_joint_profile", tone: "bad", wk: "common.ws_joint_profile_why"},
   unknown: {code: "nofit", lk: "common.ws_joint_unknown", tone: "warn", wk: "common.ws_joint_unknown_why"},
+  per_host: {code: "per_host", lk: "common.ws_lbl_per_host", tone: "info", wk: "common.ws_why_per_host"},
   job_time_unknown: {code: "job_time_unknown", lk: "common.ws_lbl_job_time_unknown", tone: "bad", wk: "common.ws_why_job_time_unknown"},
   job_too_long: {code: "job_too_long", lk: "common.ws_lbl_job_too_long", tone: "bad", wk: "common.ws_why_job_too_long"},
 };
@@ -4166,6 +4167,7 @@ function waitRawWhyText(w, sm) {
   const raw = typeof w?.why === "string" ? w.why.trim() : "";
   if (!raw) return sm?.why || "";
   const code = w?.nofit_reason || w?.state || "";
+  if (langResolved() === "en" && code === "per_host") return sm?.why || t("common.ws_why_per_host");
   if (langResolved() === "en" && isJobLimitCode(code) && raw === WAIT_STATE_MAP[code]?.why) return sm?.why || raw;
   return raw;
 }
