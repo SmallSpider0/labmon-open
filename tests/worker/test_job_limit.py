@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from unittest import mock
 
-from labmon import config, overview, queuectl, state
+from labmon import config, overview, plan_view, queuectl, state
 from tests.worker import test_joint_worker as joint
 from labmon.worker import pure as P, sched as S
 from tests.sizes import LargeTest, SmallTest
@@ -135,11 +135,18 @@ class JointLimitTest(joint.JointWorkers, LargeTest):
         self.register("long|true # vram=2 est_min=90", "ok|true # vram=2 est_min=20", par=2, pools=["A", "B"])
         self.limit()
         peer = self.forecast_status(self.b, {})
+        self.assertIsNone(peer.get("job_limit_revision"))
         with mock.patch.object(self.m.pure, "backlog_host", return_value=self.a.host):
-            st = self.forecast_status(self.a, {self.b.host: peer})
-        rows = {r["name"]: r for r in st["plan"]["lanes"][0]["jobs"]}
-        self.assertEqual(rows["long"]["host"], self.b.host)
-        self.assertEqual(rows["ok"]["host"], self.a.host)
+            for _ in range(3):
+                st = self.forecast_status(self.a, {self.b.host: peer})
+                self.assertTrue(st["job_limit_revision"])
+                rows = {r["name"]: r for r in st["plan"]["lanes"][0]["jobs"]}
+                self.assertEqual(rows["long"]["host"], self.b.host)
+                self.assertEqual(rows["ok"]["host"], self.a.host)
+                view = plan_view.protocol.project({self.a.host: st, self.b.host: peer})
+                selected = view[self.a.host]
+                self.assertTrue(selected["plan_meta"]["complete"])
+                self.assertEqual(selected["plan"]["lanes"], st["plan"]["lanes"])
 
     def test_joint_forecast_constraints(self):
         self.register("bad|true # gpu=A100 vram=2 est_min=20", "ok|true # vram=2 est_min=20",

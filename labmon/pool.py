@@ -1691,6 +1691,7 @@ def _pool_queue_plan(index: _PoolQueueIndex, by_host: _Hosts) -> tuple[_Rows, _P
             ordered_consumers.append((hid, st))
     plan_seq = 0
     for hid, st in ordered_consumers:
+        offset = PV.clock_skew(by_host[hid])
         for ln in (st.get("plan") or {}).get("lanes") or []:
             if not isinstance(ln, dict) or ln.get("shared") != index.pid:
                 continue
@@ -1707,6 +1708,7 @@ def _pool_queue_plan(index: _PoolQueueIndex, by_host: _Hosts) -> tuple[_Rows, _P
                     continue
                 if j.get("host") and _disk_gated((by_host.get(j["host"]) or {}).get("status")):
                     j = dict(j, host=None, t0=None, t1=None, gpus=None)
+                j = PV.queued_times(j, offset)
                 plan_seq += 1
                 plan_shared[dk] = {
                     "plan_version": PV.version(st),

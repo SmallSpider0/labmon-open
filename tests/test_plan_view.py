@@ -68,6 +68,84 @@ class PlanViewTest(SmallTest):
         self.b["worker_up"] = False
         self.check_pages([self.a, self.b], self.a)
 
+    def timeline_meta(self):
+        hosts = [self.a, self.b]
+        snap = dict(occ=overview.occupancy(hosts, [], T), hosts=hosts)
+        meta = {}
+        users._overview_occ(snap, {"proj"}, set(snap["occ"]), T, meta=meta, detail=set(), plan_only=True,
+                            plan_until=T + 1)
+        return meta["occ_meta"]
+
+    def test_missing_policy_yields_whole_plan_to_matching_publisher(self):
+        self.a["status"]["job_limit_revision"] = "current"
+        self.a["status"]["plan_meta"]["job_limits"] = {"node-a": "current"}
+        for limits in ({"node-b": None}, {"node-a": "old"}):
+            self.b["status"]["plan_meta"]["job_limits"] = limits
+            self.check_pages([self.a, self.b], self.a)
+
+    def test_policy_failure_keeps_running_and_pending(self):
+        st = self.b["status"]
+        st["running"] = [dict(project="local", name="live", t0=T - 60, t1=T + 30, gpus=[0])]
+        st["waiting"] = [dict(st["todo"][0], name="first", start=T + 120)]
+        version = self.timeline_meta()["plan_version"]
+        self.a["status"]["job_limit_revision"] = "current"
+        for broken in (False, True):
+            if broken:
+                self.a["status"]["job_limit_error"] = True
+                for h in (self.a, self.b):
+                    h["status"]["plan_meta"]["job_limits"] = {"node-a": "current"}
+            selected = plan_view.hosts([self.a, self.b])
+            meta = self.timeline_meta()
+            self.assertNotEqual(meta["plan_version"], version)
+            for h in selected:
+                view = h["status"]
+                self.assertFalse(view["plan_meta"]["complete"])
+                self.assertEqual(view["plan_meta"]["stale_reason"], "job_policy")
+                self.assertEqual(view["todo"], st["todo"])
+                self.assertEqual(meta[h["id"]], dict(plan_t=T, plan_state="invalid", reason="job_policy"))
+            self.assertEqual(selected[1]["status"]["waiting"], [dict(st["waiting"][0], start=None)])
+            occ = overview.occupancy(selected, [], T)
+            self.assertEqual([(j["n"], j["st"]) for rows in occ.values() for j in rows], [("live", "run")])
+
+    def test_plan_state_before_window_and_reason_whitelist(self):
+        raw = self.b["status"]["plan_meta"]
+        meta = self.timeline_meta()
+        self.assertEqual(meta["node-a"], dict(plan_t=T, plan_state="empty"))
+        self.assertEqual(meta["node-b"], dict(plan_t=T, plan_state="ready"))
+        for reason in ("hit", "soft_throttled"):
+            raw["stale_reason"] = reason
+            current = self.timeline_meta()
+            self.assertEqual(current["node-b"], dict(plan_t=T, plan_state="reused", reason=reason))
+            self.assertEqual(current["plan_version"], meta["plan_version"])
+            self.check_pages([self.a, self.b], self.b)
+        self.a["worker_up"] = False
+        del raw["input_versions"]["node-a"]
+        for reason in ("peer_stale", "budget", "no_fc", "stale", "private-text"):
+            raw.update(stale_reason=reason, complete=False)
+            summary = self.timeline_meta()["node-b"]
+            self.assertEqual(summary["plan_state"], "incomplete")
+            self.assertEqual(summary.get("reason"), None if reason == "private-text" else reason)
+
+    def test_plan_state_without_timestamp_and_local_waiting(self):
+        st = self.b["status"]
+        st["plan"].pop("t")
+        st["waiting"] = [dict(name="local", start=T + 30)]
+        self.assertEqual(overview.occ_meta(self.b, []), {"plan_state": "ready"})
+        st["waiting"][0]["start"] = None
+        self.assertEqual(overview.occ_meta(self.b, []), {"plan_state": "empty"})
+        st["job_limit_error"] = True
+        self.assertEqual(self.timeline_meta()["node-b"], dict(plan_state="invalid", reason="job_policy"))
+
+    def test_conflict_changes_visible_version_without_reviving_old_plan(self):
+        version = self.timeline_meta()["plan_version"]
+        self.b["status"]["plan"]["lanes"][0]["jobs"][0]["t0"] -= 1
+        meta = self.timeline_meta()
+        self.assertNotEqual(meta["plan_version"], version)
+        for h in plan_view.hosts([self.a, self.b]):
+            self.assertEqual(meta[h["id"]], dict(plan_t=T, plan_state="invalid", reason="conflict"))
+            self.assertFalse(h["status"]["plan"]["lanes"])
+            self.assertEqual(h["status"]["plan_meta"]["plan_version"], "version-2")
+
     def test_mixed_and_no_planner(self):
         self.a["status"].pop("plan_meta")
         self.check_pages([self.a, self.b], self.b)
@@ -136,6 +214,34 @@ class PlanViewTest(SmallTest):
         self.assertEqual(selected[1]["status"]["plan_meta"]["stale_reason"], "conflict")
         self.assertEqual([j["st"] for j in overview.occupancy(selected, [], T)["node-b"]], ["run"])
 
+    def test_rerun_does_not_inherit_release_time(self):
+        st = self.b["status"]
+        live = dict(project="local", name="again", gpus=[0], t0=T - 10)
+        st["running"] = [live]
+        cached = dict(name="again", run=True, gpus=[0], t0=T - 100, t1=None, est_t1=T + 90)
+        st["plan"]["lanes"].append(dict(project="local", jobs=[cached]))
+        hosts = [self.a, self.b]
+        rows = overview.occupancy(hosts, [], T, now=T)["node-b"]
+        self.assertEqual({r["n"]: r["t1"] for r in rows}, {"again": T + 50, "first": T + 180, "second": T + 120})
+        live["t1"] = T + 61
+        self.assertEqual(self.timeline_meta()["node-b"]["reason"], "conflict")
+        del live["t1"]
+        cached["t0"] = live["t0"] + 0.4
+        self.assertEqual(self.timeline_meta()["node-b"]["reason"], "conflict")
+
+    def test_conflict_sources(self):
+        for first, second, expected in (("plan", "plan", "plan-plan"), ("plan", "run", "run-plan"),
+                                        ("live", "plan", "live-plan"), ("run", "live", "run-run")):
+            jobs, running = [], []
+            for i, kind in enumerate((first, second)):
+                row = dict(name=str(i), gpus=[0], t0=T + i, t1=T + 2, excl="gpu")
+                if kind != "live":
+                    jobs.append(dict(row, run=kind == "run"))
+                if kind != "plan":
+                    running.append(row)
+            st = dict(plan=dict(lanes=[dict(jobs=jobs)]), running=running)
+            self.assertEqual(plan_view.protocol._conflict({"node": st}, {}), expected)
+
     def test_visible_version_does_not_include_hidden_components(self):
         self.a = entry("node-a", 3, [], home="/hidden")
         self.a["status"]["plan_meta"].update(component_id="private", plan_version="private-project")
@@ -156,6 +262,8 @@ class PlanViewTest(SmallTest):
         users._overview_occ(snap, set(), {"node-a", "node-b"}, 0, meta=meta, detail=set())
         self.assertEqual(both, meta["occ_meta"]["plan_version"])
         self.a["status"]["plan_meta"]["plan_version"] = "changed"
+        self.assertEqual(visible(), before)
+        self.a["status"]["job_limit_error"] = True
         self.assertEqual(visible(), before)
 
 
@@ -283,6 +391,24 @@ class PlanPublicationTest(UnitBase, SmallTest):
 
 
 class PlanClockTest(SmallTest):
+    def test_shared_plan_uses_publisher_clock_once(self):
+        a, b = entry("node-a", 2, [("first", 120)]), entry("node-b", 1, [], fc=False)
+        a["clock_skew"], b["clock_skew"] = 60, -30
+        live = dict(name="live", project="local", gpus=[0], t0=T - 90, t1=T + 30)
+        b["status"]["running"] = [live]
+        by = {h["id"]: h for h in (a, b)}
+        for hosts in (by, plan_view.by_host(by)):
+            entries = list(hosts.values())
+            occ = overview.occupancy(entries, [], T, now=T)["node-b"]
+            self.assertEqual({r["n"]: (r["t0"], r["t1"]) for r in occ},
+                             {"live": (T - 60, T + 60), "first": (T + 60, T + 120)})
+            sv = collect._shared_view(QUEUE, hosts, T, pool_map={}, all_hosts=[])
+            self.assertEqual(sv["plans"]["first"]["t0"], T + 60)
+            current, _ = waits._live_worker_todos(entries, {}, {}, {"node-a": 60, "node-b": -30}, set(), t=T)
+            self.assertEqual(current["node-b"]["plan_ends"][("proj", "first")], T + 120)
+        live["t1"] += 1
+        self.assertEqual(plan_view.by_host(by)["node-b"]["status"]["plan_meta"]["stale_reason"], "conflict")
+
     def test_joint_and_native_clocks(self):
         for target_skew in (0, -30, 30):
             with self.subTest(target_skew=target_skew):

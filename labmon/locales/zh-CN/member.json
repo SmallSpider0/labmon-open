@@ -725,6 +725,8 @@
   "home_tl_plan_budget_tip": "上次推演：{ts}（{age}前）· 本轮推演超预算中止，暂沿用上次完整计划",
   "home_tl_plan_old": "{host} 计划已过 {age}",
   "home_tl_plan_old_tip": "上次推演：{ts}（距快照 {age}）",
+  "home_tl_plan_invalid": "排期校验未通过，等待重算",
+  "home_tl_plan_invalid_policy": "排期规则已变，等待重算",
   "home_tl_gap_par": "{host} 空卡受限（par={par}，至少 1 张，{t0} → {t1}）",
   "home_tl_gap_par_tip": "{host} · {t0} → {t1}（{dur}）\n某条受限清单已满并行上限（par={par}），至少有 1 张卡暂无其他可并行任务。主机共 {cards} 张卡，原计划空 {idle} 张；par 仅限该清单，不代表全机上限，也不能据此认定其余空卡都可用。",
   "home_tl_leg_gap_par": "par 受限空卡",

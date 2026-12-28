@@ -279,6 +279,8 @@ class StreamTimelineAndWaitingUnitTest(SmallTest):
         carol = U.Ident(name="carol", role="user", scopes=frozenset({"read"}), via="token", key="k-carol")
         cv = U.view(carol, snap, lite=True)
         self.assertFalse(cv["occ"])
+        self.assertNotIn("occ_meta", cv)
+        self.assertNotIn("occ_meta", U.view_occ(carol, snap, plan_only=True))
         self.assertFalse(cv["occ_plan_more"])
         self.assertNotIn("occ_plan_end", cv)
         self.assertIsNone(U.view_pool_queue(carol, snap, "a100"))
@@ -324,6 +326,8 @@ class StreamTimelineAndWaitingHttpTest(MediumTest):
         self.assertEqual(st2, 200)
         seg2 = json.loads(b2)
         self.assertFalse(seg2["plan_more"])
+        self.assertEqual(seg1["occ_meta"], ov["occ_meta"])
+        self.assertEqual(seg2["occ_meta"], ov["occ_meta"])
 
         # 按与前端完全相同的互斥分区合并规则：剔除被覆盖区间的 pinned，合并全部片段应恰好还原 264 条且零重复
         merged: list[str] = []

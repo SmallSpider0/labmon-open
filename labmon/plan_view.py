@@ -3,9 +3,19 @@ from . import caps
 from .worker import plan_view as protocol, pure as WP
 from .worker.pure import _num
 
+INVALID_REASONS = ("conflict", "job_policy")
+
 
 def clock_skew(entry: dict) -> float:
     return _num(entry.get("clock_skew")) or 0
+
+
+def queued_times(row: dict, offset: float) -> dict:
+    """把排队行换算到看板时钟。共享排期取发布机偏差，联合私有行已在投影时换算。"""
+    skew = WP.plan_skew(row, offset)
+    if not skew:
+        return row
+    return dict(row, **{k: row[k] - skew for k in ("t0", "t1") if WP._fin(row.get(k))})
 
 
 def _handoff(entries: dict) -> tuple[dict, set]:
@@ -85,7 +95,10 @@ def version(st: dict) -> str | None:
     """页面只用不透明版本，旧状态和未知格式均不透传原始标识。"""
     meta = st.get("plan_meta") or {}
     if meta.get("plan_version"):
-        return protocol.digest([meta.get("component_id"), meta["plan_version"]])
+        parts = [meta.get("component_id"), meta["plan_version"]]
+        if meta.get("stale_reason") in INVALID_REASONS:
+            parts.append(meta["stale_reason"])
+        return protocol.digest(parts)
     return None
 
 

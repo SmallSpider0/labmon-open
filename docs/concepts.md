@@ -120,11 +120,11 @@
 | 108 | 调度设置下发、限长与权重写回 | `config.normalize_max_job_min` / `overview.job_limit_projects` / `config.priority_admins` / `config.sched` / `set_pool_member_weight` | [→](concepts/pool.md#c108) |
 | 109 | 目标暂停、项目级暂停/优先 | `config.set_target_pause` / `worker.pure.target_pause_hit` | [→](concepts/worker.md#c109) |
 | 110 | 看板写给 worker 的文件下发通道 | `worker.queue.joint_update` / `joint_queues`、`worker.pure.joint_authorized`、`overview._to_worker`，经 `overview.fetch`或 `link.link_for(h).put`下发 | [→](concepts/worker.md#c110) |
-| 111 | 分量推演与分池记账 | `worker.plan_view.topology`、`worker.pure.shared_components`、`worker.forecast_input.ForecastInput` / `_SimInputs` / `_BacklogInputs`、`worker.forecast_pool.backlog_sched` / `_BacklogRunner` / `_PoolLedger`、`fit` | [→](concepts/worker.md#c111) |
+| 111 | 分量推演与分池记账 | `worker.plan_view.topology` / `_policy_matches` / `project` / `_conflict` / `same_run`、`plan_view.queued_times` / `version`、`worker.pure.shared_components`、`worker.forecast_input.ForecastInput` / `_SimInputs` / `_BacklogInputs`、`worker.forecast_pool.backlog_sched` / `_BacklogRunner` / `_PoolLedger`、`fit` | [→](concepts/worker.md#c111) |
 | 112 | 依赖链空等唤醒 | `depchain.dep_chain_wakes` | [→](concepts/worker.md#c112) |
 | 113 | 工作台在跑任务预计结束 | `etaOf`（overview_js/home.js） | [→](concepts/ui.md#c113) |
 | 114 | 超时任务剩余时长兜底估计 | `worker.pure.overrun_left` | [→](concepts/worker.md#c114) |
-| 115 | 各卡与纯 CPU 占用时间线归并及视窗流式加载 | `overview.occupancy`、`users.view_occ` / `clean_occ` | [→](concepts/worker.md#c115) |
+| 115 | 各卡与纯 CPU 占用时间线归并及视窗流式加载 | `overview.occupancy` / `occ_meta`、`users.view_occ` / `_overview_occ` / `clean_occ` | [→](concepts/worker.md#c115) |
 | 116 | 工作台用量记录查询与独立机历史转送索引 | `store.keep_usage` / `query_usage` / `has_usage` / `drop_usage_rows` / `usage_index` / `usage_index_drop` / `usage_rows_by_id` | [→](concepts/access.md#c116) |
 | 117 | 等待原因结构化字段 | `worker.queue.check_needs` / `need_mounts` / `local_need` / `local_deps` | [→](concepts/worker.md#c117) |
 | 118 | 容量单位常量 | `worker.pure.GIB`、页面 `GIB` | [→](concepts/core.md#c118) |
