@@ -732,7 +732,7 @@ def load_queue(reg, *, read_env=True):
 hints = _P.job_hints
 
 
-def rows_left(state, rows, cur=(), skip_verify=False):
+def rows_left(state, rows, cur=(), skip_verify=False, *, joint_claims=None):
     """清单里还会跑的行（list_state 写 todo、forecast 推演共用）：返回 (状态目录里的标记，读不了为 None,
     [(任务, 资源提示)] 去掉标了 .done、.failed 的与在跑的 cur（任务名的集合：并行清单几行在跑，#147）)。还没跑过的清单没有状态目录：标记为 None，行都算还会跑。
     待核验（.verify，#581）的行算还会跑（todo 与依赖按待跑认）；推演（skip_verify）不排它：项目方重试之前不会开跑。"""
@@ -740,6 +740,10 @@ def rows_left(state, rows, cur=(), skip_verify=False):
         ms = set(os.listdir(state))
     except OSError:
         ms = None
+    # 联合待办按清单原位保留认领和待核验行。锁内可能已写终态但尚未删 current。
+    if joint_claims is not None and ms:
+        pending = joint_claims | {n for n, _ in rows if n + _P.VERIFY_EXT in ms}
+        ms -= {n + ext for n in pending for ext in (".done", ".failed")}
     m, cur = ms or (), set(cur or ())
     return ms, [(n, h) for n, h in rows if n not in cur and n + ".done" not in m and n + ".failed" not in m
                 and not (skip_verify and n + _P.VERIFY_EXT in m)]
