@@ -6367,6 +6367,11 @@ def _renew_lw(s: dict, e: dict | None, fst: dict) -> dict | None:
     return (e or {}).get("lw") or (F.server_lw(fst) if not s.get("mine") else None)
 
 
+def _ignore_renew_lw(s: dict, cfg: dict | None, pid: str | None) -> bool:
+    """温和续租是否忽略常规本地盘写入，不涉及不可自愈的文件依赖。"""
+    return pid is not None or bool(s.get("mine") and (cfg or {}).get("auto_renew_ignore_mine_lw"))
+
+
 def _renew_fatal(status: dict, renew_st: dict | None, hid: str) -> list[str]:
     loss = R.loss_of(status)
     if loss is None:
@@ -6482,10 +6487,7 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
             fatal = _renew_fatal((e or {}).get("status") or {}, renew_st, hid)
             if fatal:
                 return end, False, summary, True, f"存在不可自愈本地文件依赖（{R._names(fatal)}），需人工处理"
-            ignore_lw = True
-        else:
-            ignore_lw = bool(cfg.get("auto_renew_ignore_mine_lw") and s.get("mine"))
-        if lw and lw.get("risk") and not ignore_lw:
+        if lw and lw.get("risk") and not _ignore_renew_lw(s, cfg, pid):
             gb = (lw.get("user") or 0) + (lw.get("shm") or 0)
             return end, False, summary, True, f"本地盘写入 {gb:.1f} GiB"
         return end, True, summary, True, None
@@ -7133,7 +7135,7 @@ def _gentle_renew(cfg: dict, candidate: _Candidate, sid: str, hid: str, label: s
             locked_now_idle = dr_reason == "idle_fast"
     _mark_auto_try(sid, round(end), "gentle", now)
     msg = f"空闲自动续租：{label} 剩 {left / 3600:.1f} 小时到期（{fmt_time(end)}），当前空闲（{summary}）"
-    ignore_lw = True if pid is not None else bool(cfg.get("auto_renew_ignore_mine_lw") and s.get("mine"))
+    ignore_lw = _ignore_renew_lw(s, cfg, pid)
     try:
         (start_fn or start)("renew", cfg, ids=[sid], ack=[],
                             auto_mode="gentle", auto_end=round(end), auto_summary=summary,
@@ -10823,7 +10825,8 @@ def _auto_renew_blocked_with_i18n(cfg: dict | None, ar: dict, sess: dict, now: f
             lw = _renew_lw(s, e, fleet_sts.get(sid) or {})
             if not (res.get("state") == "held" or res.get("stage") == "held"
                     or res.get("interrupt") or _external_gpu_proc(status)
-                    or (lw or {}).get("risk") or _renew_fatal(status, rst, hid)):
+                    or (not _ignore_renew_lw(s, cfg, pid) and (lw or {}).get("risk"))
+                    or _renew_fatal(status, rst, hid)):
                 quiet.append(sid)
     return out, out_i18n, quiet
 

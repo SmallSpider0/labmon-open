@@ -67,7 +67,7 @@
 | 55 | 服务器持有人鉴权 | `users.need_holder` | [→](concepts/fleet.md#c55) |
 | 56 | 租期到期、组内有效启动时间同步 | `health.lease_end`、`health.lease_deadline` | [→](concepts/fleet.md#c56) |
 | 57 | 持续异常推送、掉线/恢复判定 | 共用状态机 `health.alert_step` / `link_step`，组内机 `fleet.notify_tick` / `_link_accounts`，缺文件 `overview._missing_file_notices`，主机判定 `health.worker_alerts` / `_resource_hits` / `_oom_window`，采集巡检 `serve.collection_tick` / `overview.collection_notices`，摘要与回执 `health.alert_summary` / `overview._alert_notice` / `_alert_sent` | [→](concepts/fleet.md#c57) |
-| 58 | 平台操作、登录态续登、自动续租 | `fleetops.run_*`、`fleetops.auto_renew_tick` / `auto_recover_tick`、`_auto_renew_blocked_with_i18n`（`blocked_quiet`）→ `renewAlertMeta` | [→](concepts/fleet.md#c58) |
+| 58 | 平台操作、登录态续登、自动续租 | `fleetops.run_*`、`fleetops.auto_renew_tick` / `auto_recover_tick`、`_ignore_renew_lw` / `_auto_renew_blocked_with_i18n`（`blocked_quiet`）→ `renewAlertMeta` | [→](concepts/fleet.md#c58) |
 | 59 | 组内服务器操作风险与二次确认 | `fleetops._risk`、`fleetops._need_ack` | [→](concepts/fleet.md#c59) |
 | 60 | 换人/换节点/开机参数校验 | `fleetboot.taken_jobs` / `job_name` / `back_port` / `pick_port` / `used_ports` / `parse_gpus` / `gpus_of_clone` / `server_gpus` / `pool_avail_gpus` / `quota_usage` / `pool_specs` / `spec_of` / `spec_name` / `specs_from_pools` / `merge_pool_rows` / `strict_spec_complete` / `check_spec` | [→](concepts/fleet.md#c60) |
 | 61 | worker 停启保活 | worker `keepalive`、`ka`、`ka_stop_for_launch` | [→](concepts/fleet.md#c61) |
