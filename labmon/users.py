@@ -22,6 +22,7 @@ import base64
 from . import plan_view as PV
 from .worker.osutil import file_lock
 import hashlib
+import heapq
 import hmac
 import json
 import math
@@ -3777,10 +3778,33 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     return cast(HostView, nh)
 
 
+def _occ_host_plan_pins(rows, plan_until, *, now=None, pin_plans=None, max_pins=8) -> set[int]:
+    """首屏没有未来预测时，按卡选最早行。多卡共用行号，纯 CPU 独占一个槽位。"""
+    first: dict[int | None, tuple[float, int]] = {}
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or row.get("st") != "plan":
+            continue
+        raw_t0, raw_t1 = row.get("t0"), row.get("t1")
+        if not (isinstance(raw_t0, (int, float)) and not isinstance(raw_t0, bool) and math.isfinite(raw_t0)):
+            continue
+        if not (isinstance(raw_t1, (int, float)) and not isinstance(raw_t1, bool) and math.isfinite(raw_t1)):
+            continue
+        t0, t1 = float(raw_t0), float(raw_t1)
+        if t1 <= t0 or (now is not None and t1 <= now):
+            continue
+        if t0 < plan_until or (pin_plans and (row.get("p"), row.get("n")) in pin_plans):
+            return set()
+        candidate = (t0, index)
+        for slot in row.get("g") or (None,):
+            if slot not in first or candidate < first[slot]:
+                first[slot] = candidate
+    return {index for _, index in heapq.nsmallest(max_pins, set(first.values()))}
+
+
 def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since: float | None = None, people=None, times=None,
               keep_others: bool | set[str] | frozenset[str] = False, exclude_projs: set[str] | None = None,
               plan_from: float | None = None, plan_until: float | None = None, plan_only: bool = False,
-              pin_plans: set[tuple[str | None, str | None]] | None = None, meta: dict | None = None,
+              pin_plans: set[tuple[str | None, str | None]] | None = None, pin_hosts: bool = False, meta: dict | None = None,
               vis_pools: set[str] | None = None) -> dict:
     """时间线占卡/纯 CPU 占用投影的唯一实现（#442/#528/#550/#1187/#1235/#1253，/overview.json、/api/overview/occ.json 与 /p/<id>/events.json 共用）：
     - keep_others=False（普通用户缺省）：本人项目条目原样保留；非本人项目条目保留时间区间、卡位、状态与协作可见成员名 person（无法解析时为 None），
@@ -3788,7 +3812,8 @@ def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since
     - keep_others=True 或集合（仅命中的公共/算力池主机）：保留各人各项目的真实色块、项目名与任务名；未命中的他人个人共享机继续脱敏。
     - since 非空时裁剪掉已结束且 t1 < since 的历史条目，始终保留在跑（run）、推演（plan）与无 t1 的条目；
     - plan_from / plan_until / plan_only 控制未来推演（st == "plan"）按严格左闭右开时间窗 [plan_from, plan_until) 流式投影，
-      pin_plans 保底保留等待表首屏有预计时刻的任务（标 pinned=True），meta 精确汇总当前可见范围内的 plan_more 与 plan_end。"""
+      pin_plans 保留等待表首屏有预计时刻的任务，pin_hosts 为没有未来预测的物理机补首块，均标 pinned=True。
+      meta 精确汇总当前可见范围内的 plan_more 与 plan_end。"""
     if not isinstance(occ, dict):
         if meta is not None:
             meta["plan_more"] = False
@@ -3799,12 +3824,16 @@ def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since
     out: dict = {}
     plan_more = False
     plan_end: float | None = None
+    first_page = not plan_only and plan_from is None
     for hid, rows in occ.items():
         if not isinstance(rows, list):
             continue
         keep_this = (str(hid) in keep_set) if keep_set is not None else bool(keep_others)
+        host_pins: set[int] = set()
+        if first_page and pin_hosts and plan_until is not None and not is_pool_id(hid):
+            host_pins = _occ_host_plan_pins(rows, plan_until, now=now, pin_plans=pin_plans)
         cleaned = []
-        for r in rows:
+        for index, r in enumerate(rows):
             if not isinstance(r, dict):
                 continue
             st = r.get("st")
@@ -3825,7 +3854,7 @@ def clean_occ(occ: dict | None, own_projects, *, now: float | None = None, since
                 if plan_from is not None and t0_val is not None and t0_val < plan_from:
                     continue
                 if plan_until is not None and t0_val is not None and t0_val >= plan_until:
-                    if not plan_only and plan_from is None and pin_plans and (r.get("p"), r.get("n")) in pin_plans:
+                    if index in host_pins or (first_page and pin_plans and (r.get("p"), r.get("n")) in pin_plans):
                         is_pinned = True
                     else:
                         plan_more = True
@@ -5203,7 +5232,7 @@ def _admin_pool_filter(who: Ident, pool_map: dict) -> dict | None:
 
 def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=None, people=None, times=None,
                   plan_from: float | None = None, plan_until: float | None = None, plan_only: bool = False,
-                  pin_plans: set[tuple[str | None, str | None]] | None = None, meta: dict | None = None):
+                  pin_plans: set[tuple[str | None, str | None]] | None = None, pin_hosts: bool = False, meta: dict | None = None):
     """内联与按需共用。池待领虚拟行按池成员资格授权，不从某台可见主机反推。"""
     raw = snap.get("occ")
     if not isinstance(raw, dict):
@@ -5234,7 +5263,7 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
         visible, own, now=snap.get("generated"), since=since, people=people, times=times,
         keep_others=detail | slots if detail is not None else False,
         exclude_projs=exclude, plan_from=plan_from, plan_until=plan_until,
-        plan_only=plan_only, pin_plans=pin_plans, meta=meta, vis_pools=set(pools) if pools is not None else None,
+        plan_only=plan_only, pin_plans=pin_plans, pin_hosts=pin_hosts, meta=meta, vis_pools=set(pools) if pools is not None else None,
     )
 
 
@@ -5744,7 +5773,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
         occ_meta: dict = {}
         out["occ"] = _overview_occ(
             snap, adm_projs, vis_hosts, occ_since, pools=visible_map, detail=detail_hosts, exclude=exclude_projs,
-            plan_until=occ_plan_until, pin_plans=pin_plans, meta=occ_meta,
+            plan_until=occ_plan_until, pin_plans=pin_plans, pin_hosts=lite, meta=occ_meta,
         )
         if "occ_meta" in occ_meta:
             out["occ_meta"] = occ_meta["occ_meta"]
@@ -6031,7 +6060,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         occ_meta: dict = {}
         out["occ"] = _overview_occ(
             snap, acc.projects, acc.hosts, occ_since, pools=u_pools, people=people, times=times,
-            plan_until=occ_plan_until, pin_plans=pin_plans, meta=occ_meta,
+            plan_until=occ_plan_until, pin_plans=pin_plans, pin_hosts=lite, meta=occ_meta,
         )
         if "occ_meta" in occ_meta:
             out["occ_meta"] = occ_meta["occ_meta"]

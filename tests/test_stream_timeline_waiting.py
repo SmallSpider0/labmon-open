@@ -45,8 +45,8 @@ def _http_get(base: str, path: str, *, tok: str | None = None, etag: str | None 
         return e.code, dict(e.headers.items()), e.read()
 
 
-def _setup_backlog_cluster(case, *, n_short: int = 260) -> tuple[Path, dict, dict[str, str]]:
-    """通过真实上游 overview._host_entry / overview.occupancy / pool.tick 构建 250+ 短任务 + 2 条高排位 4 卡独占任务合成环境。"""
+def _setup_backlog_cluster(case, *, n_short: int = 260, late_host: bool = False) -> tuple[Path, dict, dict[str, str]]:
+    """通过真实上游 overview._host_entry / overview.occupancy / pool.tick 构建短任务 + 2 条高排位 4 卡独占任务合成环境。"""
     tmp = fixtures.isolated(case, reset_overview=True)
     hf = tmp / "hosts.toml"
     fixtures.add_account("boss", "admin", person="Boss")
@@ -83,7 +83,19 @@ def _setup_backlog_cluster(case, *, n_short: int = 260) -> tuple[Path, dict, dic
         {"name": "vip_4gpu_late", "t0": NOW + 15 * H, "t1": NOW + 18 * H,
          "host": "srv-a", "gpus": [0, 1, 2, 3], "gpu_n": 4, "excl": "host"},
     ]
-    fixtures.avoid_pool_host_overlap(short_jobs, vip_jobs)
+    if late_host:
+        # 两条独占都在第一台，第二台仅分到末尾两轮四卡任务。
+        vip_jobs[0]["host"] = "srv-a"
+        for i, job in enumerate(short_jobs):
+            if i >= n_short - 8:
+                start = NOW + 19 * H + (i - n_short + 8) * 380
+                job["host"] = "srv-b"
+            else:
+                start = NOW + 600 + i * 150 + (3.5 * H if i >= 50 else 0)
+                job["host"] = "srv-a"
+            job.update(t0=start, t1=start + 500)
+    else:
+        fixtures.avoid_pool_host_overlap(short_jobs, vip_jobs)
     far_pool = [{"name": "pool_far_2gpu", "t0": NOW + 26 * H, "t1": NOW + 29 * H, "host": None, "gpus": [], "gpu_n": 2}]
     sl = [
         {"pool": "a100", "fc": True, "project": "p-alice", "root": "/data/alice/p", "jobs": "jobs/vip.txt", "empty": False},
@@ -194,10 +206,79 @@ class StreamTimelineAndWaitingUnitTest(SmallTest):
         self.assertEqual(len(full_names), 264)
         self.assertNotIn("occ_plan_more", full_v)
 
+    def test_late_host_first_plan_per_card_after_queue_cut(self):
+        """209 条等待中，第二台的八条预测均在等待表首屏和时间窗外。"""
+        _, snap, _ = _setup_backlog_cluster(self, n_short=206, late_host=True)
+        adm = U.Ident(name="boss", role="admin", scopes=frozenset({"read"}), via="token", key="k-adm")
+        queue = U.view_pool_queue(adm, snap, "a100", offset=0, limit=120)
+        assert queue is not None
+        self.assertEqual(queue["total"], 209)
+        self.assertEqual(len(queue["items"]), PO.POOL_QUEUE_ITEMS_MAX)
+        rows = snap["occ"]["srv-b"]
+        self.assertEqual(len(rows), 8)
+        self.assertTrue(all(r["t0"] > NOW + 12 * H for r in rows))
+        self.assertTrue({r["n"] for r in rows}.isdisjoint(w["name"] for w in queue["items"]))
+        expected = {i: min(r["t0"] for r in rows if i in r["g"]) for i in range(4)}
+        lite = U.view(adm, snap, lite=True)
+        kept = lite["occ"]["srv-b"]
+        self.assertEqual(len(kept), 4)
+        self.assertEqual({r["g"][0]: r["t0"] for r in kept}, expected)
+        self.assertTrue(all(r["pinned"] for r in kept))
+        self.assertTrue(lite["occ_plan_more"])
+        self.assertEqual(lite["occ_plan_end"], NOW + 44 * H)
+        self.assertEqual(lite["occ_plan_until"], NOW + 12 * H)
+        self.assertTrue(snap["occ"]["pool:a100"])
+        self.assertFalse(lite["occ"].get("pool:a100"))
+        window = U.view_occ(adm, snap, plan_only=True, plan_from=NOW, plan_until=NOW + 12 * H)
+        self.assertNotIn("srv-b", window["occ"])
+
+        member = U.Ident(name="alice", role="user", scopes=frozenset({"read"}), via="token", key="k-user")
+        view = U.view(member, snap, lite=True)
+        masked = view["occ"]["srv-b"]
+        self.assertEqual(len(masked), 4)
+        self.assertTrue(all(r["pinned"] and r["other"] and r["p"] is None and r["n"] == "他人占用" for r in masked))
+        self.assertNotIn("p-bob", json.dumps(view["occ"]))
+        self.assertNotIn("priv-boss", view["occ"])
+        self.assertEqual(view["occ_plan_end"], NOW + 29 * H)
+
+    def test_host_pins_boundary_and_stream_window(self):
+        """右边界只能作为首屏保底，分窗按起点左闭右开。"""
+        until = NOW + 12 * H
+        row = dict(st="plan", p="p", n="edge", t0=until, t1=until + H, g=[0, 1])
+        occ = {"a": [row], "b": [row, dict(row, n="near", t0=NOW + H)],
+               "c": [row, dict(row, n="queued", t0=until + 1)]}
+        meta = {}
+        first = U.clean_occ(occ, {"p"}, now=NOW, plan_until=until, pin_hosts=True,
+                            pin_plans={("p", "queued")}, meta=meta)
+        self.assertEqual(first["a"], [dict(row, pinned=True)])
+        self.assertEqual([r["n"] for r in first["b"]], ["near"])
+        self.assertEqual([r["n"] for r in first["c"]], ["queued"])
+        self.assertTrue(meta["plan_more"])
+        single = {"a": [row]}
+        self.assertEqual(U.clean_occ(single, {"p"}, plan_until=until), {"a": []})
+        self.assertEqual(U.clean_occ(single, {"p"}, plan_until=until, pin_hosts=True, plan_only=True), {})
+        self.assertEqual(U.clean_occ(single, {"p"}, plan_from=until, plan_until=until + H,
+                                     pin_hosts=True, plan_only=True), single)
+
+    def test_host_pins_multicard_cpu_and_cap(self):
+        """乱序多卡只留一行，纯 CPU 单列，全部保底时没有待补拉行。"""
+        until = NOW + 12 * H
+        row = dict(st="plan", p="p", n="pair", t0=until, t1=until + H, g=[0, 1])
+        cpu = dict(row, n="cpu", g=[])
+        meta = {}
+        first = U.clean_occ({"a": [row, cpu]}, {"p"}, plan_until=until, pin_hosts=True, meta=meta)
+        self.assertEqual(first["a"], [dict(row, pinned=True), dict(cpu, pinned=True)])
+        self.assertEqual(meta, {"plan_end": until + H, "plan_more": False})
+        rows = [dict(row, n=str(i), g=[i], t0=until + i + 1) for i in reversed(range(12))]
+        first = U.clean_occ({"a": rows + [row]}, {"p"}, plan_until=until, pin_hosts=True, meta=meta)
+        self.assertEqual([r["n"] for r in first["a"]], ["8", "7", "6", "5", "4", "3", "2", "pair"])
+        self.assertTrue(meta["plan_more"])
+
     def test_non_member_plan_meta_never_leaks_hidden_pool_or_private_host(self):
         _, snap, _ = _setup_backlog_cluster(self, n_short=260)
         carol = U.Ident(name="carol", role="user", scopes=frozenset({"read"}), via="token", key="k-carol")
         cv = U.view(carol, snap, lite=True)
+        self.assertFalse(cv["occ"])
         self.assertFalse(cv["occ_plan_more"])
         self.assertNotIn("occ_plan_end", cv)
         self.assertIsNone(U.view_pool_queue(carol, snap, "a100"))
@@ -207,17 +288,19 @@ class StreamTimelineAndWaitingUnitTest(SmallTest):
         adm = U.Ident(name="boss", role="admin", scopes=frozenset({"read"}), via="token", key="k-adm")
         alice = U.Ident(name="alice", role="user", scopes=frozenset({"read"}), via="token", key="k-alice")
         t0 = time.monotonic()
+        lite = U.view(adm, snap, lite=True)
         occ_seg = U.view_occ(adm, snap, plan_only=True, plan_from=NOW + 12 * H, plan_until=NOW + 36 * H)
         q_adm = U.view_pool_queue(adm, snap, "a100", offset=120, limit=120)
         q_usr = U.view_pool_queue(alice, snap, "a100", offset=120, limit=120)
         dt = time.monotonic() - t0
+        self.assertTrue(lite["occ_plan_more"])
         self.assertIsNotNone(q_adm)
         self.assertIsNotNone(q_usr)
         assert q_adm is not None and q_usr is not None
         self.assertEqual(q_adm["total"], 1503)
         self.assertEqual(q_usr["total"], 1503)
         self.assertTrue(any(occ_seg["occ"].values()))
-        self.assertLess(dt, self.perf_limit(1.5), f"1500 条积压流式投影 + 双视角分页耗时过高：{dt:.3f}s")
+        self.assertLess(dt, self.perf_limit(1.5), f"1500 条积压首屏、流式投影与双视角分页耗时过高：{dt:.3f}s")
 
 
 class StreamTimelineAndWaitingHttpTest(MediumTest):
