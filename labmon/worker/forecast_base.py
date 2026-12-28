@@ -47,6 +47,7 @@ STICKY_NEAR_S = 30               # 近景与远景沿用原位置的开跑时间
 STICKY_FAR_S = 90
 ETA_PLAN_STEP_S = 300.0          # 在跑任务/同伴任务预计结束入 plan_key 的死区步长（秒，5 分钟，#1595）
 RUN_TOT_PLAN_STEP_M = 5.0        # run_tot 按进度估总时长入 plan_key 的死区步长（分钟，#1595）
+SCRATCH_PLAN_STEP_GB = 16.0     # 有暂存需求时，本机与同伴机的暂存容量死区（GiB）
 RAM_PLAN_STEP_GB = 2.0           # live_ram 与在跑 acct.ram 入 plan_key 的死区步长（GiB，#1595）
 CPU_PLAN_STEP = 0.5              # 可用核数
 VRAM_PLAN_STEP_MB = 64           # 卡上空闲显存

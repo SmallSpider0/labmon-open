@@ -214,6 +214,24 @@ class ScratchBudgetTest(MediumTest):
         w.write_status([self.q], [], {}, w.policy(), {}, self.now)
         return json.loads(Path(w.p.status).read_text())
 
+    def test_scratch_cache_sources(self):
+        fc = self.m.forecast
+        lane = dict(key="q", kind="queue", project="p", allowed=None, since=self.now, jobs=[self.x])
+        private = self.m.shared_room(self.w.snapshot({}), [], self.now, priv=fc._pack_priv([lane]))
+        peer = self.status()
+        local = fc.build_forecast_input(self.w, [], [], {}, self.now, self.w.policy())
+        self.assertIn("scratch", local.next_anchors["capacity"])
+        w = self.hs.worker("h1")
+        w.info = dict(gpu_info(w.host, 2), rootfs=dict(tmp_effective_free_gb=200))
+        w.shared_peers = lambda q: {self.w.host: {"take": True}}
+        pol = dict(self.m.POLICY, pool="x", claim=[dict(pool="x", projects=None)])
+        q = dict(self.q, shared="x")
+        for view in (private, peer["shared_room"]):
+            w.peer_st = {self.w.host: dict(peer, shared_room=view)}
+            data = fc.build_forecast_input(w, [q], [], {}, self.now, pol)
+            self.assertIn("scratch", data.next_anchors["capacity"])
+            self.assertIn("scratch", data.next_anchors["rooms"][self.w.host])
+
     def test_room_fit_and_capability(self):
         st = self.status()
         v = st["shared_room"]
@@ -295,6 +313,47 @@ class JointScratchTest(joint.JointWorkers, LargeTest):
         w.forecast(queues, [], {}, self.now, pol)
         w.write_status(queues, [], {}, pol, {}, self.now)
         return json.loads(Path(w.p.status).read_text())
+
+    def test_joint_scratch_cache(self):
+        self.register("t0|true # vram=4 est_min=10", pools=["A", "B"])
+        peer = self.forecast_status(self.b, {})
+        w = self.a
+        self.enterContext(mock.patch.object(self.m.pure, "backlog_host", return_value=w.host))
+        self.forecast_status(w, {self.b.host: peer})
+        queues = w.registry()
+
+        def probe(dt, local, remote):
+            w.info["rootfs"]["tmp_effective_free_gb"] = local
+            peer["shared_room"]["scratch_room"] = remote
+            w.forecast(queues, [], {}, self.now + dt, w.policy())
+            self.assertFalse(w.forecast_diag["aborted"])
+            return w.forecast_diag["reason"], w.forecast_diag["changed"]
+
+        probe(1, 176, 2200)
+        self.assertEqual(probe(61, 276, 2300), ("hit", []))
+        # 首个暂存声明位于联合清单后排，不在请求头中。
+        original = self.path.read_text()
+
+        def reload_jobs(text):
+            self.path.write_text(text)
+            w.queue_durs(queues)
+            w.list_state(queues)
+
+        reload_jobs(original + "t1|true # vram=4 est_min=10 scratch=90\n")
+        self.assertIn("todo", probe(62, 287, 2303)[1])
+        self.assertEqual(w._plan_anchors["capacity"]["scratch"][0], 287)
+        self.assertEqual(w._plan_anchors["rooms"][self.b.host]["scratch"][0], 2303)
+        self.assertEqual(probe(123, 291, 2307), ("hit", []))
+        self.assertEqual(probe(124, 319, 2307), ("changed", ["capacity"]))
+        self.assertEqual(probe(185, 319, 2335), ("changed", ["peer_room"]))
+        reload_jobs(original)
+        self.assertEqual(probe(186, 319, 2335)[0], "changed")
+        self.assertNotIn("scratch", w._plan_anchors["capacity"])
+        self.assertNotIn("scratch", w._plan_anchors["rooms"][self.b.host])
+        self.assertEqual(probe(247, 219, 2235), ("hit", []))
+        w.info["rootfs"]["tmp_effective_free_gb"] = 10
+        w.disk_events(w.info, dict(tmp_stop_gb=20))
+        self.assertIn("disk_gate", probe(248, 10, 2235)[1])
 
     def test_joint_forecast_and_old_peer(self):
         self.register(*[f"t{i}|true # vram=4 est_min=10 scratch=90 excl=gpu" for i in range(10)], par=6, pools=["A", "B"])

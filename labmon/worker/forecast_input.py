@@ -15,7 +15,7 @@ from . import queue as _Q
 from . import deps as _DP
 from . import sched as _S
 from .forecast_base import (
-    CPU_PLAN_STEP, ETA_PLAN_STEP_S, HIST_SHARE_PLAN_STEP_H, RAM_PLAN_STEP_GB, RUN_TOT_PLAN_STEP_M,
+    CPU_PLAN_STEP, ETA_PLAN_STEP_S, HIST_SHARE_PLAN_STEP_H, RAM_PLAN_STEP_GB, RUN_TOT_PLAN_STEP_M, SCRATCH_PLAN_STEP_GB,
     VRAM_PLAN_STEP_MB, _call_durk, _check_budget, _deadband_item, _future_jobs, _plan_sample, _prev_place,
 )
 from .forecast_room import (
@@ -29,8 +29,23 @@ from .forecast_pool import (
 FORECAST_SOFT_MIN_S = 60         # 连续估计变化距上次发布至少等一分钟
 
 
-def _capacity_key(base, prev, anchors):
-    return (_plan_sample(prev, anchors, "scratch", base.get("scratch_room"), RAM_PLAN_STEP_GB),
+def _needs_scratch(fc, pending):
+    """本机请求、在跑与展开的清单共用规格。同伴另有在跑旁表和压缩的私有待办。"""
+    if any((j.get("scratch") or 0) > 0 for rows in (fc.reqs, fc.hosts[fc.host]["jobs"], pending) for j in rows):
+        return True
+    peers = {h for k, _, planner, _ in fc.shared if planner == fc.host for h in fc.speers[k] if h != fc.host}
+    for h in peers:
+        view = fc.hosts[h].get("shared_room") or {}
+        if any(n > 0 for n in (view.get("scratch") or {}).values()):
+            return True
+        if any(len(r) > 10 and isinstance(r[10], dict) and r[10].get("sc", 0) > 0
+               for lane in view.get("priv") or () if isinstance(lane, dict) for r in lane.get("j") or () if isinstance(r, (list, tuple))):
+            return True
+    return False
+
+
+def _capacity_key(base, prev, anchors, scratch):
+    return (_plan_sample(prev, anchors, "scratch", base.get("scratch_room") if scratch else None, SCRATCH_PLAN_STEP_GB),
             _plan_sample(prev, anchors, "mem", base["room"], RAM_PLAN_STEP_GB),
             _plan_sample(prev, anchors, "cpu", base["cpu_room"], CPU_PLAN_STEP),
             tuple((c["uuid"], _plan_sample(prev, anchors, ("free", c["uuid"]), c["free"], VRAM_PLAN_STEP_MB))
@@ -214,10 +229,13 @@ def _hard_part(name, value):
     return value
 
 
-def _pending_specs(lanes):
+def _pending_specs(fc):
     """沿用已展开的待排清单，按资源规格去重。命中路径不重读清单、不保留估时闭包。"""
+    if not fc.queues:
+        return (fc.anchors or {}).get("pending", ())
+    qs, shl = fc.queues[:2]
     specs = {}
-    for lane in lanes:
+    for lane in list(qs) + list(shl.values()):
         if lane["kind"] != "queue":
             continue
         for job in lane["jobs"]:
@@ -540,8 +558,10 @@ def _forecast_samples(worker, queues, wait, now, pol):
     return events, ctx, shared, share
 
 
-def _forecast_plan_key(fc):
+def _forecast_plan_key(fc, pending=None):
     """只从本轮输入和上次成功发布的锚点生成比较键，探测不移动锚点。"""
+    pending = _pending_specs(fc) if pending is None else pending
+    scratch = _needs_scratch(fc, pending)
     now, pol, wait = fc.as_of, fc.policy, fc.reqs
     base, dep, share = fc.hosts[fc.host], fc.dependencies, fc.fair_share
     base_ends, live_ram = dep["ends"], fc.live_ram
@@ -637,7 +657,7 @@ def _forecast_plan_key(fc):
     def peer_key_for(h):
         if h not in room_keys:
             room_next[h] = {}
-            room_keys[h] = room_key(peer_st[h].get("shared_room"), (pa or {}).get("rooms", {}).get(h), room_next[h])
+            room_keys[h] = room_key(peer_st[h].get("shared_room"), (pa or {}).get("rooms", {}).get(h), room_next[h], scratch=scratch)
         return room_keys[h]
 
     def claim_end_tok(qk, project, c):
@@ -695,18 +715,18 @@ def _forecast_plan_key(fc):
     anchors = {"peer_ends": peer_ends_prev, "acct_ram": acct_next, "live_ram": live_ram_next,
                "eta": eta_next, "run_tot": durs_next, "h0": h0_next, "h1": h1_next,
                "bh0": bh0_next, "bh1": bh1_next, "claims": claim_next, "rooms": room_next, "wait": wait_next}
-    key["capacity"] = _capacity_key(base, (pa or {}).get("capacity"), anchors.setdefault("capacity", {}))
+    key["capacity"] = _capacity_key(base, (pa or {}).get("capacity"), anchors.setdefault("capacity", {}), scratch)
     key["limits"] = (base.get("scratch_margin"), base["cpu_cap"], base["limit"], tuple(sorted(base["tags"].items())))
+    anchors["needs_scratch"] = scratch
     if fc.queues:
-        _pending_fit(fc, key, anchors)
+        _pending_fit(fc, key, anchors, pending)
     else:
-        key["fit"] = (fc.previous or {}).get("fit", ()) if fresh else _fit_key(fc, list(fc.requests) + fc.anchors["pending"])
+        key["fit"] = (fc.previous or {}).get("fit", ()) if fresh else _fit_key(fc, list(fc.requests) + pending)
     return key, anchors
 
 
-def _pending_fit(fc, key, anchors):
-    qs, shl = fc.queues[:2]
-    specs = anchors["pending"] = _pending_specs(list(qs) + list(shl.values()))
+def _pending_fit(fc, key, anchors, specs):
+    anchors["pending"] = specs
     key["fit"] = _fit_key(fc, list(fc.requests) + specs)
 
 
@@ -864,7 +884,13 @@ class ForecastInput:
             object.__setattr__(self, "sim_base", sim)
             object.__setattr__(self, "views", views)
             object.__setattr__(self, "prev_place", prev)
-            _pending_fit(self, key, anchors)
+            pending = _pending_specs(self)
+            # 清单变动已触发重算，首个声明加入或最后一个移除时同步切换容量锚点。
+            if _needs_scratch(self, pending) != anchors["needs_scratch"]:
+                updated, anchors = _forecast_plan_key(self, pending)
+                key.update(updated)
+            else:
+                _pending_fit(self, key, anchors, pending)
         object.__setattr__(self, "key", _FrozenDict(key))
         object.__setattr__(self, "next_anchors", _freeze(anchors, {}))
         object.__setattr__(self, "reuse", reuse)
