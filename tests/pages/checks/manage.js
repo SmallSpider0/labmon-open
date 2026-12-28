@@ -31,7 +31,7 @@ module.exports = function register(ctx) {
     has(a, 'href="#/host-drw/srv-a"'); has(a, 'data-drw="#/host-drw/srv-a"'); has(a, "2 条清单"); has(a, "1 在跑"); has(a, "1 跑完"); has(a, "展开 1 条"); has(a, "<b>车道 2</b>"); has(a, "限定卡 0");
     has(a, "另有 1 条已收起，不列（含 1 条已休眠）"); ok(!a.includes("jobs/bd.txt"), "项目页收起的清单不该列出");
     has(tips(a), "其中 1 条空满 2 天已自动休眠：worker 只检查清单文件是否变动，不读状态目录", "休眠登记提示（quiet 的 sleeping，#164）");
-    ok(/<details class="dfold rg-q"><summary/.test(a), "逐条清单该折起来");
+    ok(/<details class="dfold rg-q"(?:(?!\bopen\b)[^>])*><summary/.test(a), "逐条清单该折起来");
     // srv-b（借来的，短名“借 OWNER”）：jobs/b2.txt 在跑、jobs/b4.txt 刚登记（下一轮采集后显示）；停法 file:STOP
     const bb = grp("srv-b");
     has(bb, ">借 OWNER</a>"); has(bb, "下一轮采集后显示"); has(bb, "暂停时写停止文件 STOP"); has(bb, "1 在跑");
