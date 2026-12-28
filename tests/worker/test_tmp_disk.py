@@ -155,3 +155,124 @@ class TmpDiskTest(MediumTest):
             self.assertEqual(pool.joint_capacity(entries, list(entries), 1, 1, now)[0], expected)
             self.assertEqual(pool._pool_gpu_classifier(index, entries, views, now)(1)[0], expected, views)
             self.assertEqual(pool.pool_gpu_stats(views)["sched_free_gpus"], int(not gated))
+
+    def _root(self, free, fs="overlay", separate=False, fallback=False):
+        proc = self.root / "proc" / "self"
+        proc.mkdir(parents=True, exist_ok=True)
+        lines = [f"1 0 0:1 / / rw - {fs} root rw", "2 1 8:1 /hosts /etc/hosts rw - xfs disk rw",
+                 "3 1 8:1 /resolv.conf /etc/resolv.conf rw - xfs disk rw"]
+        if separate:
+            lines.append("4 1 0:2 / /tmp rw - tmpfs tmpfs rw")
+        (proc / "mountinfo").write_text("\n".join(lines))
+        m = self.hosts.m
+        m.PROC = str(proc.parent)
+
+        def usage(path):
+            if fallback and str(path).endswith("/etc/hosts"):
+                raise OSError
+            total, left = (4096, free) if "/etc/" in str(path) else (1500, 1300)
+            return SimpleNamespace(total=total << 30, free=left << 30, used=(total - left) << 30)
+
+        with mock.patch.object(m.measure.shutil, "disk_usage", usage):
+            return m.rootfs_info()
+
+    def test_host_free_status_and_recovery(self):
+        from labmon import health
+        w = self.w
+        w.info = {"rootfs": self._root(15)}
+        with mock.patch.object(w, "sample"):
+            w.tick([], True)
+        st = json.loads(Path(w.p.status).read_text())
+        root = st["info"]["rootfs"]
+        self.assertTrue(root["ok"])
+        self.assertEqual((root["host_total"], root["host_free"]), (4096, 15))
+        self.assertEqual((root["tmp_free_gb"], root["tmp_effective_free_gb"]), (1300, 15))
+        self.assertTrue(st["disk_gate"]["on"] and st["disk_gate"]["tmp"])
+        detail = health._worker_detail("disk_gate", health.AlertEvent("first", 0), {"status": st}, {}, 600)
+        for msg in (self.hosts.m.cli.format_status(st), str(detail)):
+            self.assertIn("容器配额余 1300.0 GiB / 宿主机实余 15.0 GiB", msg)
+        self.assertIn("actual host", detail.render("en"))
+        w.disk_events({}, {})
+        self.assertTrue(w.disk_gate["on"])
+        for free, gated in ((20, True), (21, True), (22, False), (20, False)):
+            w.disk_events({"rootfs": self._root(free)}, {})
+            self.assertEqual(w.disk_gate["on"], gated)
+
+    def test_mount_boundaries(self):
+        for fs, separate, expected in (("overlay", False, 15), ("overlay", True, 1300), ("ext4", False, 1300)):
+            root = self._root(15, fs, separate, fallback=True)
+            self.assertEqual(root["tmp_effective_free_gb"], expected)
+            self.assertEqual("host_free" in root, fs == "overlay")
+            self.w.disk_events({"rootfs": root}, {})
+            self.assertEqual(self.w.disk_gate["on"], expected == 15)
+
+    def test_tmp_policy(self):
+        from labmon import config
+        w = self.w
+        self.assertEqual(w.policy()["tmp_stop_gb"], 20)
+        _, put = overview._to_worker([], self.hosts.now(), {}, pool_map={})
+        for value in (25, 0):
+            h = config.host_defaults({"id": w.host, "tmp_stop_gb": value})
+            Path(w.p.sched).write_text(json.dumps(put(h)["sched.json"]))
+            pol = w.policy()
+            self.assertEqual(pol["tmp_stop_gb"], value)
+            w.disk_events({"rootfs": {"tmp_effective_free_gb": 23}}, pol)
+            self.assertEqual(w.disk_gate["on"], bool(value))
+        with self.assertRaises(config.ConfigError):
+            config.host_defaults({"id": w.host, "tmp_stop_gb": -1})
+
+    def test_failure_only_clears_current_enospc(self):
+        w, m = self.w, self.hosts.m
+        q, = self.hosts.queues({"demo": ["unit|echo ok"]})
+        for k in ("logs", "state"):
+            Path(q[k]).mkdir(parents=True, exist_ok=True)
+        log = Path(q["logs"], "unit.log")
+        scratch = Path(m.queue.task_dirs(q, "unit", "").scratch_dir)
+        for error, full in (("Errno 280", False), ("ENOSPC\n" + "已恢复\n" * 12 + "普通失败", False), ("[Errno 28]", True), ("No space left on device", True), ("ENOSPC", True)):
+            scratch.mkdir(parents=True, exist_ok=True)
+            (scratch / "sample").touch()
+            text = "ENOSPC\n===== 本轮 开始（任务）=====\n" + error
+            log.write_text(text)
+            Path(q["state"], "unit.rc").write_text("1")
+            w.running["k"] = dict(key="k", kind="queue", q=q, project=q["project"], name="unit",
+                                  pid=5, gpus=[], t0=self.hosts.now(), est={}, use={})
+            w._tmp_checked = m.common.time.monotonic()
+            with mock.patch("tempfile.NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "空间不足")) as probe:
+                w.finish("k")
+            self.assertEqual(probe.call_count, int(full))
+            self.assertEqual(w.disk_gate["on"], full)
+            self.assertEqual(scratch.exists(), not full)
+            self.assertEqual(log.read_text(), text)
+        self.assertIn("已回收", Path(w.p.log).read_text())
+
+    def test_bytes_recovery_keeps_failed_probe(self):
+        w = self.w
+        with mock.patch("tempfile.NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "空间不足")):
+            w.disk_events({"rootfs": self._root(15)}, {})
+        self.assertTrue(w.disk_gate["tmp_space"])
+        w.disk_events({"rootfs": self._root(22)}, {})
+        self.assertIn("inode", w.disk_gate["why"])
+        w._tmp_checked -= 31
+        w.disk_events({"rootfs": self._root(22)}, {})
+        self.assertFalse(w.disk_gate["on"])
+
+    def test_project_space_alert(self):
+        w = self.w
+        w.info = {"rootfs": self._root(15)}
+        with mock.patch.object(w, "sample"):
+            w.tick([], True)
+        st = json.loads(Path(w.p.status).read_text())
+        h = {"id": w.host, "worker": "auto", "standalone": True}
+        st["info"]["disk"] = [dict(free=100, total=200)]
+        st["queues"] = [{"project": "demo"}]
+        e = fixtures.host_entry(h, st, now=st["t"], pool_map={})
+        overview._annotate(e, h, [], {}, {}, st["t"])
+        hd = {"ok": True}
+        collect._attach_worker_summary(h, hd, {w.host: e})
+        public = users._clean_host(e, set())["status"]
+        self.assertNotIn("why", public["disk_gate"])
+        self.assertIn("宿主机实余 15.0 GiB", self.hosts.m.cli.format_status(public, projects=set()))
+        self.assertEqual(hd["tmp_space"], {"free": 15, "quota": 1300, "stop": 20})
+        snap = {"alerts": []}
+        collect._storage({"id": "demo"}, snap, {"hosts": [e]}, st["t"])
+        self.assertIn("宿主机实余 15.0 GiB", str(snap["alerts"]))

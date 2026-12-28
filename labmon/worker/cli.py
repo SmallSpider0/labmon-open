@@ -328,8 +328,10 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
     ]
     if (st.get("gate") or {}).get("on"):
         lines.append("  内存闸门关闭中：停止放行")
-    if (st.get("disk_gate") or {}).get("on"):
-        lines.append("  " + (st["disk_gate"].get("why") or "磁盘闸门关闭中：暂停放新任务"))
+    dg = st.get("disk_gate") or {}
+    if dg.get("on"):
+        why = _M.tmp_space_why(dg["tmp_space"]) if dg.get("tmp_space") else dg.get("why")
+        lines.append("  " + (why or "磁盘闸门关闭中：暂停放新任务"))
     if wsl_warn and not scoped:
         lines.append("  警告：" + wsl_warn)
     for ln in _M.unacct_lines(st):

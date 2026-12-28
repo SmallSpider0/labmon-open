@@ -989,7 +989,7 @@ def _host_cfg_payload(h: dict) -> dict:
         "vram_quota_gb": h.get("vram_quota_gb"),
         "mps_vram_gb": h.get("mps_vram_gb"),
         "disk_warn_gb": h.get("disk_warn_gb"),
-        "disk_stop_gb": h.get("disk_stop_gb"),
+        "disk_stop_gb": h.get("disk_stop_gb"), "tmp_stop_gb": h.get("tmp_stop_gb"),
         "disk_quota_gb": h.get("disk_quota_gb"),
         "ka_bin": h.get("ka_bin"),
         "member_restrict": restrict_projects,

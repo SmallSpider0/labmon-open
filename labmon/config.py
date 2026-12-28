@@ -28,7 +28,7 @@ from . import storage
 from .records import log_events
 from .storage import mount_roots, public_root as public_resource_root, shared_mount_for, shared_mounts  # noqa: F401 — 共享挂载查询沿用原入口
 from .state import file_sig, state_root, write_atomic
-from .worker.pure import DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, has_path_anchor, is_abs_path, is_win_relative, is_pool_id, is_shared_host, norm_path, parse_iso_time, parse_tz_offset, path_parts, path_under, pool_host_id, pool_id_of, tz_from_offset  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import TMP_STOP_GB, DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, has_path_anchor, is_abs_path, is_win_relative, is_pool_id, is_shared_host, norm_path, parse_iso_time, parse_tz_offset, path_parts, path_under, pool_host_id, pool_id_of, tz_from_offset  # noqa: F401 — 与 worker 共用唯一实现
 
 if TYPE_CHECKING:
     _P = ParamSpec("_P")
@@ -891,7 +891,7 @@ def host_defaults(h: dict) -> dict:
     if raw_until is not None and raw_until != "":
         if parse_time(str(raw_until)) is None:
             raise ConfigError(f"主机 {hid} 的 lease_until「{raw_until}」认不出：写成 2026-12-01 18:00 这样")
-    for k, pos in (("disk_warn_gb", False), ("disk_stop_gb", False), ("disk_quota_gb", True),
+    for k, pos in (("disk_warn_gb", False), ("disk_stop_gb", False), ("tmp_stop_gb", False), ("disk_quota_gb", True),
                    ("cpu_quota", True), ("mem_quota_gb", True), ("vram_quota_gb", True), ("mps_vram_gb", True)):
         _check_num(hid, k, h.get(k), positive=pos)
     for k in ("allow_outside_root", "allow_shared_gpu", "quiet_offline"):
@@ -939,6 +939,7 @@ def host_defaults(h: dict) -> dict:
     h["transport"] = tr
     h["platform_kind"] = pk
     h["standalone"] = standalone
+    h.setdefault("tmp_stop_gb", TMP_STOP_GB)
     h["quiet_offline"] = host_quiet_offline(h)
     h["share"] = sh
     h["ssh_key"] = sk

@@ -12,7 +12,7 @@ from . import amd
 from . import common as _C
 from . import osutil as _OS
 from . import queue as _Q
-from .pure import ACCEL_ENV_KEYS, UNVERIFIED_VRAM, allocated_cards, file_sig, mem_unevictable, proc_tree
+from .pure import TMP_STOP_GB, ACCEL_ENV_KEYS, UNVERIFIED_VRAM, allocated_cards, file_sig, mem_unevictable, proc_tree
 
 _PROC_RSS = {}   # 无 /proc 时 scan_procs 顺带缓存的 {pid: rss_bytes}，供 mem_of 回退读取（不二次起 ps）
 _RANK_OOM_RE = re.compile(
@@ -22,7 +22,17 @@ _RANK_OOM_RE = re.compile(
 )
 
 
-def oom_of(j, rc):
+def failure_tail(j):
+    return "\n".join(_C.log_tail(os.path.join(j["q"]["logs"], j["name"] + ".log"), 300, fold=False, nbytes=131072))
+
+
+def enospc_tail(tail):
+    # 只认本次退出附近的错误，避免早先已处理的写入异常导致误删。
+    tail = "\n".join(tail.splitlines()[-12:])
+    return bool(re.search(r"\b(?:ENOSPC|No space left on device|errno\s*[:=]?\s*28)\b", tail, re.I))
+
+
+def oom_of(j, rc, tail=None):
     """一次失败的清单任务是不是 OOM（#62/#889）：finish 记进用量行的 oom（estimate 据此抬高同类的估计），squeezed_by 据此判借来的主机上是不是被对方挤掉。
     - "ram"：运行期间容器撞内存上限、内核杀过进程（oom_kill 计数涨了；3.10 内核的 cgroup v1 没有这个计数，退回到 memory.failcnt 涨了），
       且任务被 SIGKILL（退出码 137 / 无退出码），或主进程非零退出（如 torchrun rc="1"）且本轮日志含明确的 rank 被强杀证据（SIGKILL/Signal 9/exitcode -9 或 137/oom-killer/shell Killed；不凭裸 ChildFailedError 误判）；
@@ -35,7 +45,8 @@ def oom_of(j, rc):
               fc is not None and j.get("fc0") is not None and fc > j["fc0"])
     if killed and rc in ("137", None):
         return "ram"
-    tail = "\n".join(_C.log_tail(os.path.join(j["q"]["logs"], j["name"] + ".log"), 300, fold=False, nbytes=131072))
+    if tail is None:
+        tail = failure_tail(j)
     if _C.VRAM_OOM.search(tail):
         return "vram"
     if killed and rc not in ("0", 0) and _RANK_OOM_RE.search(tail):
@@ -1113,6 +1124,26 @@ def host_info(gpus, data_root):
     return h
 
 
+def tmp_space_why(space):
+    """完整状态和去掉 why 的受限状态共用，仅显示整盘余量和阈值。"""
+    free, stop = space["free"], space["stop"]
+    detail = "剩 %.1f GiB" % free
+    if "quota" in space:
+        detail = "容器配额余 %.1f GiB / 宿主机实余 %.1f GiB" % (space["quota"], free)
+    return "本地临时盘%s，停止线 %g GiB，暂停接新至余量回升到 %g GiB" % (detail, stop, stop + _C.DISK_HYST_GB)
+
+
+def _root_mounts():
+    """只取根盘、临时盘和容器绑定文件，挂载点按容器内路径判断。"""
+    kinds = {}
+    for line in (_C.read(os.path.join(_C.PROC, "self", "mountinfo"), "") or "").splitlines():
+        left, _, right = line.partition(" - ")
+        fields = left.split()
+        if len(fields) >= 5 and right and fields[4] in ("/", "/tmp", "/etc/hosts", "/etc/resolv.conf"):
+            kinds[fields[4]] = right.split()[0]
+    return kinds
+
+
 def rootfs_info():
     """容器根盘（ROOTFS）开机以来的新写入，续租、关机、换人会清空（#149）。单位 GiB：used 已用、total 总量（容器的配额）、fs 文件系统类型。
     ok：根盘是 overlay、总量比宿主机的盘（/etc/hosts 由宿主机绑定挂进来，disk_usage 它得到的是宿主盘）小一成以上，即有项目配额：这时已用只算这个容器
@@ -1130,13 +1161,28 @@ def rootfs_info():
     except OSError:
         return None
     total, used = s.total, s.used
+    kinds = _root_mounts()
+    fs = kinds.get("/", mounts.get("/", (None, None))[1])
+    out = {"used": round(used / _C.GIB, 3), "total": round(total / _C.GIB, 3), "fs": fs, "ok": False}
+    if fs == "overlay":
+        for path in ("/etc/hosts", "/etc/resolv.conf"):
+            if kinds and kinds.get(path) in (None, "tmpfs", "overlay"):
+                continue
+            try:
+                e = shutil.disk_usage(os.path.join(_C.ROOTFS, path[1:]))
+            except OSError:
+                continue
+            out["ok"] = total < 0.9 * e.total
+            if path in kinds:
+                out.update(host_total=round(e.total / _C.GIB, 3), host_free=round(e.free / _C.GIB, 3))
+            break
     try:
-        e = shutil.disk_usage(os.path.join(_C.ROOTFS, "etc/hosts"))
-        host = e.total
+        tmp = shutil.disk_usage(os.path.join(_C.ROOTFS, "tmp"))
+        free = round(tmp.free / _C.GIB, 3)
+        same = kinds.get("/") == "overlay" and "/tmp" not in kinds
+        out.update(tmp_free_gb=free, tmp_effective_free_gb=min(free, out.get("host_free", free)) if same else free)
     except OSError:
-        host = None
-    fs = mounts.get("/", (None, None))[1]
-    out = {"used": round(used / _C.GIB, 3), "total": round(total / _C.GIB, 3), "fs": fs, "ok": fs == "overlay" and bool(host) and total < 0.9 * host}
+        pass
     shm_path = os.path.join(_C.ROOTFS, "dev/shm")
     try:
         d = shutil.disk_usage(shm_path)
@@ -1665,13 +1711,13 @@ class MeasureMixin:
     def disk_wait(self):
         """等待行可见，临时盘原因不带路径。"""
         dg = self.disk_gate
-        if dg.get("tmp"):
+        if dg.get("tmp") and not dg.get("tmp_space"):
             return self._TMP_WHY % ""
         return dg.get("why") or "磁盘闸门：本地盘空间不足，暂停放新任务"
 
     _TMP_WHY = "本地临时盘%s inode 不足或不可写，暂停放新任务"
 
-    def _tmp_pressure(self, gated, launch=False):
+    def _tmp_pressure(self, gated, launch=False, force=False):
         """每轮只读余量。命名文件能检出 overlay 有余量却建不了目录项的情况。"""
         if _OS.is_windows():
             return False
@@ -1683,7 +1729,7 @@ class MeasureMixin:
                 if v.f_favail < stop * (2 if gated else 1):
                     return True
             age = now - getattr(self, "_tmp_checked", -100)
-            if age < (30 if gated else 5 if launch else 60):
+            if not force and age < (30 if gated else 5 if launch else 60):
                 return gated
             self._tmp_checked = now
             with tempfile.NamedTemporaryFile(dir="/tmp") as f:
@@ -1698,17 +1744,21 @@ class MeasureMixin:
             self._set_disk_gate(self.disk_gate, True)
         return self.disk_wait()
 
-    def _set_disk_gate(self, gate, tmp):
+    def _set_disk_gate(self, gate, tmp, space=None):
         prev = self.disk_gate or {}
-        if tmp:
+        if tmp or space:
             gate = dict(gate, tmp=True, work=gate["on"], on=True,
                         why=self._TMP_WHY % "（/tmp）")
+        if space:
+            gate["tmp_io"] = tmp  # 字节恢复时，仍要等 inode 和写入探针各自恢复
+            gate.update(tmp_space=space, why=tmp_space_why(space))
         self.disk_gate = gate
-        if bool(prev.get("on")) != gate["on"] or bool(prev.get("tmp")) != tmp:
+        if bool(prev.get("on")) != gate["on"] or bool(prev.get("tmp")) != bool(gate.get("tmp")):
             self.event("disk_gate", gate["why"] or "磁盘闸门解除，恢复放行")
 
-    def disk_events(self, info, pol):
+    def disk_events(self, info, pol, force=False):
         """本地盘低水位/软配额准入闸门（#114，复用内存闸门模式）：
+        - 临时盘：有效余量低于 tmp_stop_gb 时拦截，恢复带与工作盘共用。
         - 触发：data_root 所在卷 free < disk_stop_gb，或配置了 disk_quota_gb 且已扫描 <data_root> 总占用 > disk_quota_gb；
         - 滞回恢复：剩余空间回升至 disk_stop_gb + DISK_HYST_GB 且占用降至 disk_quota_gb - DISK_HYST_GB 以下自动解除；
         - 不杀在跑任务，仅在 Worker.place() 的 pre() 拦截新任务放行并记 disk_gate 事件。"""
@@ -1720,7 +1770,17 @@ class MeasureMixin:
         work_gb = (wb / _C.GIB) if wb is not None else None
         prev = self.disk_gate or {}
         was = prev.get("work") if prev.get("tmp") else prev.get("on")
-        tmp = self._tmp_pressure(bool(prev.get("tmp")))
+        root = (info or {}).get("rootfs") or {}
+        free = root.get("tmp_effective_free_gb")
+        stop = pol.get("tmp_stop_gb", TMP_STOP_GB)
+        # 采样缺失不视为余量恢复，显式关闭停止线则立即撤销字节限制。
+        space = prev.get("tmp_space") if stop and free is None else None
+        if stop and free is not None and free < stop + (_C.DISK_HYST_GB if prev.get("tmp_space") else 0):
+            space = {"free": free, "stop": stop}
+            if root.get("tmp_free_gb", free) > free:
+                space["quota"] = root["tmp_free_gb"]
+        io_gated = prev.get("tmp_io") if prev.get("tmp_space") else prev.get("tmp")
+        tmp = self._tmp_pressure(bool(io_gated), force=force)
         has_stop = stop_gb is not None and stop_gb > 0
         has_quota = quota_gb is not None and quota_gb > 0
         # 软配额滞回：默认 2 GiB，小配额时按配额的 20% 封顶，保证恢复水位始终 > 0 且可达（避免 <= 2 GiB 时归零无法恢复）
@@ -1756,7 +1816,7 @@ class MeasureMixin:
             "quota_gb": quota_gb,
             "quota_recover_gb": quota_recover,
             "work_gb": round(work_gb, 2) if work_gb is not None else None,
-        }, tmp)
+        }, tmp, space)
 
     def gpu_now(self):
         """独占准入前复查。归属跟进程走，卡号与显存逐行取实测值；有新进程才重扫一次。"""

@@ -1391,7 +1391,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 notes.append((qmsg if state_ok else None, kind, emsg, dict(kw, name=name, project=j["project"])))
             if shared and state_ok and not _Q.holds(q, name, j["pid"], self.host, att):
                 j["fenced"] = True                # 这一格已被显式重试隔离（queue retry --force）：结果作废，不写标记、不动 current
-            oom = _M.oom_of(j, rc) if rc != "0" and not j.get("stopping") and not ki and not is_timeout else None   # 停下的、作废的、人工/超时终止的不认 OOM
+            tail = _M.failure_tail(j) if rc != "0" and not j.get("stopping") and not ki and not is_timeout else None
+            oom = _M.oom_of(j, rc, tail) if tail is not None else None   # 停下的、作废的、人工/超时终止的不认 OOM
             sq = self.squeezed_by(j, oom) if not ki and not is_timeout else None
             if sq:
                 self.squeezed[name] = self.squeezed.get(name, 0) + 1
@@ -1458,6 +1459,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 else:
                     why = "退出码 %s，%s" % (rc or "未知：进程被终止", log) \
                         + ("；%s，已重排 %d 次，不再重排" % (sq, _C.SQUEEZE_MAX) if sq else "；%s，同类下次估计抬高" % _C.OOM_SAY[oom] if oom else "")
+                    if not oom and not sq and tail and _M.enospc_tail(tail):
+                        j["_enospc"] = True
+                        self.info["rootfs"] = _M.rootfs_info()
+                        self.disk_events(self.info, self.policy(persist=False), force=True)
                 say("失败 %s（%s）" % (name, why), "failed", "失败 %s（%s）" % (name, why))
             if state_ok and not requeue and not sq and (done_ok or failed):
                 j["_result"] = (rc, now, max(0.0, now - j["t0"] - _M.job_sus(j, now)))
@@ -1495,6 +1500,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         成组同伴看到的结果（被隔离的按停下算）；跑成功、提交了的记“完成”事件，再写主副本、清本地临时（done_after）。"""
         q, name = j["q"], j["name"]
         if not j.get("fenced"):
+            if j.get("_enospc"):
+                result = "已回收" if self._clear_scratch(j) else "未能完全清理"
+                self.event("scratch", "%s 因 ENOSPC 失败，%s该任务的 LABMON_SCRATCH，共享日志保留" %
+                           (name, result), name=name, project=j["project"])
             if j.get("_result"):
                 try:
                     _CR.settled(self, j, *j["_result"])
@@ -1555,8 +1564,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def _clear_scratch(self, j):
         sd = _Q.task_dirs(j["q"], j["name"], "").scratch_dir
-        shutil.rmtree(sd, ignore_errors=True)   # 失败的留着查
+        shutil.rmtree(sd, ignore_errors=True)   # 普通失败保留现场
         (self.wdisk if self.local_home() and self.wdisk else self.ldisk).hint(os.path.dirname(sd))      # 本地盘上这个项目的单格临时少了一份
+        return not os.path.lexists(sd)
 
     def usage_rec(self, j, rc, oom, requeue, *, now=None, live=None):
         """一个结束了的任务的用量行（usage.jsonl 的一行，finish 与没开跑就跟着记失败的成组成员 gang_fail_unstarted 共用）：
@@ -1708,7 +1718,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.back_since = {str(k): float(v) for k, v in bs_old.items() if _f(v)}
             dg = og("disk_gate")
             if fresh and isinstance(dg, dict):
-                self.disk_gate = {k: dg.get(k) for k in ("on", "why", "free_gb", "stop_gb", "quota_gb", "work_gb", "tmp", "work")}
+                self.disk_gate = {k: dg.get(k) for k in ("on", "why", "free_gb", "stop_gb", "quota_gb", "work_gb", "tmp", "work", "tmp_space", "tmp_io")}
                 self.disk_gate["on"] = bool(self.disk_gate.get("on"))
             old_oom = _d(old_info.get("mem")).get("oom_kill")
             # 独立于短期 fresh 恢复上次 oom_kill 计数基线：重启首轮即可检出停机期间或导致 worker 被杀的容器 OOM（#873）

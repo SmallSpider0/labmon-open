@@ -3549,6 +3549,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             self._mps_vram_gb = mv if mv is not None and mv > 0 else None
         else:
             self._mps_vram_gb = env_mv if env_mv is not None and env_mv > 0 else None
+        out["tmp_stop_gb"] = _opt_num("tmp_stop_gb", _P.TMP_STOP_GB)
         if st or any(k in d for k in ("standalone", "disk_warn_gb", "disk_stop_gb", "disk_quota_gb", "cpu_quota", "mem_quota_gb", "vram_quota_gb", "allow_shared_gpu", "mps_vram_gb")) or env_cq or env_mq or env_vq or env_sg or env_mv:
             out["standalone"] = st
             out["disk_warn_gb"] = _opt_num("disk_warn_gb", _C.DISK_WARN_GB if st else None)

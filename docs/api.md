@@ -957,7 +957,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--full] [--jso
 
 `/overview.json` 与 `/api/disk/detail.json` 的 `disk` 沿用默认共享盘字段，`disk.domains[]` 列出可见盘的 `domain_id`、`kind`、`df`、`at` 和 `pending`。命名域以配置 ID 标识，旧共享盘为 `@shared`，采样过的独立机工作盘为 `local:<主机>`。同一域只算一份，不跨盘相加。详情可用 `?domain=bay` 选共享盘。管理员通过原 `POST /fleet/op/disk` 设置归属或提醒线时，可在请求体中指定 `domain`。
 
-主机 `status.disk_gate.on` 表示暂停接新。`tmp: true` 指临时盘 inode 不足或不可写，此时 `work` 表示工作盘是否也受限。受限视图去掉 `why` 和 `work_gb`。项目主机摘要用 `disk_gate` 和 `disk_tmp` 两个布尔值表示暂停及临时盘原因。
+主机 `status.disk_gate.on` 表示暂停接新。`tmp: true` 指临时盘空间、inode 不足或不可写，此时 `work` 表示工作盘是否也受限。字节受限时闸门和项目主机摘要带 `tmp_space`，含有效余量 `free` 和停止线 `stop`，宿主机余量更低时另带容器余量 `quota`（均为 GiB）。实时余量读 [`status.info.rootfs.tmp_effective_free_gb`](schema.md)。受限视图去掉 `why` 和 `work_gb`。项目主机摘要用 `disk_gate` 和 `disk_tmp` 两个布尔值表示暂停及临时盘原因。
 
 独立机工作盘按以下口径计量。
 
