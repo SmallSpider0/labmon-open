@@ -1309,6 +1309,7 @@ class PressProcessTest(_PressBase, LargeTest):
             r = self.w.prep(self.m.new_req("queue", "c", "p", q=q, root=q["root"], queue=q["jobs"], **dict(self.m.hints(cmd), name=name, cmd=cmd.strip())), time.time(), {})
             self.assertIsNone(self.w.start(q, r, []))
             self.assertEqual(wait_job_done(self.w, q, name), "0")
+            self.w.running.pop(r["key"])
             Path(q["state"], "current").unlink()                         # 同 finish 收尾：start 见 current 还在就不放（#88）
         self.assertEqual([Path(q["root"], n + ".out").read_text().strip() for n in "abz"], ["1", "3", "1"])
         os.makedirs(self.m.SLOTS)
@@ -1334,6 +1335,7 @@ class PressProcessTest(_PressBase, LargeTest):
                 r = self.w.prep(self.m.new_req("queue", "t", "p", q=q, root=q["root"], queue=q["jobs"], **dict(self.m.hints(cmd), name=name, cmd=cmd.strip())), time.time(), {})
                 self.assertIsNone(self.w.start(q, r, []))
                 self.assertEqual(wait_job_done(self.w, q, name), "0")
+                self.w.running.pop(r["key"])
                 Path(q["state"], "current").unlink()
         self.assertEqual([Path(q["root"], n + ".out").read_text().strip() for n in "ab"], ["3 3 4 6", "1 8 4 6"])
 

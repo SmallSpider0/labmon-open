@@ -68,6 +68,25 @@ class ExpandTest(JointWorkers, LargeTest):
         self.assertTrue(self.m.confirm_claim(q, "first", self.a.host, 1, 123))
         return q, st
 
+    def test_per_host_requires_all_candidates(self):
+        q, _ = self.add("quota")
+        path = Path(q["jobs_path"])
+        path.write_text(path.read_text().replace("par=2", "par=2 per_host=1"))
+        self.refresh()
+        snap = state.snapshot()
+        caps = next(h["status"]["caps"] for h in snap["hosts"] if h["id"] == self.b.host)
+        caps.remove("per_host1")
+        state.save_json(self.snapshot, snap)
+        item, = self.preview()
+        self.assertEqual(item["status"], "skipped")
+        self.assertIn("per_host1", str(item))
+        caps.append("per_host1")
+        state.save_json(self.snapshot, snap)
+        item, = self.preview()
+        self.assertEqual(item["status"], "ready")
+        self.apply([item])
+        self.assertTrue(self.m.list_per_host(path.read_text()))
+
     def test_limits_per_line(self):
         self.add("mix", "vram=2 est_min=90")
         self.refresh()

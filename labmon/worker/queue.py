@@ -295,10 +295,16 @@ def check_pending_limits(q, ctx):
     _S.check_limits(ctx, [(n, cmd) for n, cmd in parse_jobs(_C.read(q["jobs_path"], strict=True)) if n not in skip])
 
 
-def _expand_specs(q, entries, active, ctx=None, cache=None, sig=None):
+def _expand_specs(q, entries, active, ctx=None, cache=None, sig=None, ready=False):
     groups = _S.limit_history(ctx, cache) if ctx else None
     specs, deps = set(), set()
-    for name, cmd in parse_jobs(_C.read(q["jobs_path"], strict=True)):
+    text = _C.read(q["jobs_path"], strict=True)
+    try:
+        if _P.list_per_host(text) and not ready:
+            return "per_host", None
+    except ValueError:
+        return "header", None
+    for name, cmd in parse_jobs(text):
         if marked(entries, name) or name in active:
             continue
         spec = [0, 0] if _P.is_hold(name) else _P.joint_spec(hints(cmd))
@@ -338,7 +344,7 @@ def _expand_check(req, q, old, cache):
     if ATTEMPTS in entries and any(type(n) is not int or n < 1 for n in _read_reg(os.path.join(st, ATTEMPTS)).values()):
         return {"refused": "busy"}
     active = {c[0] for c in cur}
-    refused, specs = _expand_specs(q, entries, active, req.get("job_limit"), cache, sig)
+    refused, specs = _expand_specs(q, entries, active, req.get("job_limit"), cache, sig, req.get("per_host_ready"))
     if refused:
         return {"refused": refused}
     if not specs:
@@ -409,7 +415,8 @@ def _recover_expansion(req, path, index):
                 os.unlink(old)
         if req.get("pause"):
             _resume(req)
-        return {"registered": rid, "state": os.path.realpath(q["state"])}
+        text = _C.read(q["jobs_path"], strict=True)
+        return dict(registered=rid, state=os.path.realpath(q["state"]), **_OP.par_receipt(text, text))
 
 
 def _joint_edit(directory, req, index=None, valid=None, cache=None):
@@ -428,7 +435,16 @@ def _joint_edit(directory, req, index=None, valid=None, cache=None):
         q = _joint_load(reg, fences)
         with list_lock(q, required=True):
             joint_check(reg, fences, req.get("env_from"))
-        return {"registered": meta["id"], "state": os.path.realpath(q["state"])}
+            text = _C.read(q["jobs_path"], "", strict=True)
+            try:
+                limit = _P.list_per_host(text)
+            except ValueError:
+                return {"refused": "header"}
+            if ((req.get("par") is not None and _P.list_par(text) != req["par"]) or
+                    (req.get("per_host") is not None and limit != (req["per_host"] or None))):
+                return {"refused": "changed"}
+            return dict(registered=meta["id"], state=os.path.realpath(q["state"]),
+                        par=_P.list_par(text), per_host=limit)
     if remove:
         return {"registered": meta["id"]}
     root, jobs = reg["root"], reg["jobs"]
@@ -488,7 +504,7 @@ def _joint_edit(directory, req, index=None, valid=None, cache=None):
                     check_pending_limits(q, req["job_limit"])
                 except _OP._OpError:
                     return {"refused": "job_limit"}
-            reply = _joint_install(q, path, reg, old, req.get("par"))
+            reply = _joint_install(q, path, reg, old, req)
             if reply.get("registered") and req.get("pause"):
                 _resume(req)
             return reply
@@ -499,20 +515,28 @@ def _joint_edit(directory, req, index=None, valid=None, cache=None):
             _OP.op_queue_rollback_new(create)
 
 
-def _joint_install(q, path, reg, old, par):
+def _joint_limits(q, req, jp):
+    par, limit = req.get("par"), req.get("per_host")
+    if par is not None or limit is not None:
+        return _OP.checked_par_edit(jp, q["state"], req["reg"]["project"], par, limit)
+    text = _C.read(jp, "", strict=True)
+    return text, text
+
+
+def _joint_install(q, path, reg, old, req):
     """登记锁和清单锁内先核并发，再安装登记。失败时恢复原清单。"""
     st, rid = q["state"], reg["joint"]["id"]
     jp = os.path.realpath(q["jobs_path"])
     reply = {"registered": rid, "state": os.path.realpath(st)}
-    edit = None
-    if par is not None:
-        try:
-            edit = _OP.checked_par_edit(jp, st, reg["project"], par)
-        except _OP._OpError as exc:
-            if exc.code == 400:
-                return {"refused": "cycle"}
-            raise
-        reply["old_par"] = _P.list_par(edit[0])
+    try:
+        edit = _joint_limits(q, req, jp)
+        reply.update(_OP.par_receipt(*edit))
+    except ValueError:
+        return {"refused": "header"}
+    except _OP._OpError as exc:
+        return {"refused": "header" if "per_host" in exc.error else "cycle"}
+    if reply["per_host"] and not req.get("per_host_ready"):
+        return {"refused": "per_host"}
     af = os.path.join(st, ATTEMPTS)
     if not os.path.exists(af):
         _C.write(af, "{}")
@@ -521,7 +545,7 @@ def _joint_install(q, path, reg, old, par):
     _C.write(marker, rid)
     with contextlib.ExitStack() as rollback:
         rollback.callback(os.unlink, marker)
-        if edit:
+        if edit[0] != edit[1]:
             _OP._write_atomic(jp, edit[1])
             rollback.callback(_OP._write_atomic, jp, edit[0])
         _C.write(path, json.dumps(reg))
@@ -736,6 +760,12 @@ def list_jobs(q):
     text = _C.read(q["jobs_path"], None)
     q["_jobs_ok"] = text is not None
     q["par"] = list_par(text or "")
+    q.pop("_limit_error", None)
+    try:
+        q["per_host"] = _P.list_per_host(text)
+    except ValueError as exc:
+        q.update(_jobs_ok=False, _limit_error=str(exc), per_host=None)
+        return []
     return parse_jobs(text or "")
 
 
@@ -929,7 +959,7 @@ def recover_fair(q, cur):
     return {}
 
 
-def read_current(state, strict=False):
+def read_current(state, strict=False, *, require_host=False):
     """状态目录的 current：一行一个在跑的任务（`名称 PID 开始日期 开始时刻 [放行的主机 [a<attempt>]]`；并行清单有几行，#147；看板探针 probe.py 另读，放行的主机它也认，#95），
     返回 [(名称, PID, 开始的 epoch 秒, 放行的主机, attempt)]，没有为 []。旧读法（整个文件 split）读到的正是第一行。
     放行的主机 11-10 起 worker 写（#88），旧 gpu_queue.sh 与之前的 worker 不写，为 None。PID 写坏了为 0；没写时刻的（很旧的文件）算现在。
@@ -939,6 +969,8 @@ def read_current(state, strict=False):
     out = []
     for line in (_C.read(os.path.join(state, "current"), "", strict) or "").splitlines():
         row = _parse_cur_line(line)
+        if require_host and line.strip() and (not row or not row[3]):
+            raise OSError("无法确认在跑行归属")
         if row is not None:
             out.append(row)
     return out
@@ -1060,7 +1092,7 @@ def _wait_choice(q, choices, old, host, now, peers):
                                               for sl in peers[owner].get("shared_lists") or ())
         if (prev.get("revision") == q["_revision"] and prev.get("generation") == q["generation"]
                 and owner in q["_hosts"] and prev.get("pool") == q["_hosts"][owner]
-                and (owner in cands or (owner != host and not gated and (not pick or (unseen and now - prev["since"] < _C.STATUS_STALE_S))))):
+                and (owner in cands or (not q.get("per_host") and owner != host and not gated and (not pick or (unseen and now - prev["since"] < _C.STATUS_STALE_S))))):
             rows[name] = prev
         elif pick:
             rows[name] = dict(host=pick, pool=q["_hosts"][pick], revision=q["_revision"],
@@ -1218,6 +1250,10 @@ def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
         if name not in rmap:
             return None, "%s 已不在清单里" % name, True
         par = list_par(text)
+        try:
+            limit = _P.list_per_host(text)
+        except ValueError as exc:
+            return None, str(exc), False
         seen = {}
         if cmd is not None and cmd != rmap[name].strip():
             return None, "清单行已变化", True
@@ -1242,6 +1278,12 @@ def _claim_locked(q, name, host, t0, cmd, fair, recheck=None):
             return None, "%s 刚标完" % name, True
         if recheck and par == 1 and name != next((n for n in rmap if not marked(markers, n)), None):
             return None, "串行队首已变化", True
+        if limit:
+            if len(parsed) != len(lines) or any(not c[3] for c in parsed):
+                return None, "无法确认在跑行归属，暂不认领", False
+            used = sum(c[3] == host for c in parsed)
+            if _P.per_host_full(limit, used):
+                return None, _P.per_host_wait(limit, used), True
         if len(lines) >= par:
             return None, "全池已有 %d 行在跑（par=%d），等有行收尾" % (len(lines), par), True
         af = os.path.join(st, ATTEMPTS)

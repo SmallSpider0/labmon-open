@@ -711,12 +711,26 @@ class SharedClaimTest(UnitBase, LargeTest):
         self.assertTrue(Path(q["state"], "j1.done").exists())
         self.assertEqual([(x["name"], x["attempt"]) for x in self.w.running.values()], [("j2", 1)])   # 下一行按共享的规矩认领
 
+    def test_per_host_does_not_shrink_shared_window(self):
+        q = self.shared(["# labmon: per_host=1", "a|sleep 30 # gpus=0 tag=one",
+                         "b|sleep 30 # gpus=0 tag=two", "c|sleep 30 # gpus=0 tag=three"], par=3)
+        for w in (self.w, self.o):
+            status = self.tick(w)
+            self.assertEqual(len(status["running"]), 1)
+            self.assertEqual(status["shared_lists"][0]["per_host"], 1)
+            self.assertFalse(status.get("pool_holds"))
+            self.assertTrue(status["waiting"])
+            self.assertTrue(all(self.m.pure.wait_state(r) == "per_host" for r in status["waiting"]))
+        cur = self.m.read_current(q["state"])
+        self.assertEqual({c[3] for c in cur}, {self.w.host, self.o.host})
+        self.assertEqual({c[0] for c in cur}, {"a", "b"})
+
     def test_pool_wide_par_across_hosts(self):
         q = self.shared(["j1|true   # gpus=0", "j2|sleep 30   # gpus=0", "j3|sleep 30   # gpus=0"], par=2)
         st = self.tick(self.w)
         self.assertEqual(sorted((j["name"], j["attempt"]) for j in self.w.running.values()), [("j1", 1), ("j2", 1)])
         self.assertEqual(sorted(l.split()[0] + " " + " ".join(l.split()[2:]) for l in self.cur(q)), ["j1 t a1", "j2 t a1"])
-        self.assertEqual(st["caps"], ["shq1", "shq2", "dom1", "joint1", "hpref1", "deps1", "deps2", "gstop1", "expand1", "fair_scope1", "joblimit1"])
+        self.assertEqual(st["caps"], ["shq1", "shq2", "dom1", "joint1", "hpref1", "deps1", "deps2", "gstop1", "expand1", "fair_scope1", "joblimit1", "per_host1"])
         self.assertEqual(st["queues"], [])                                           # 不进 queues：共享清单另列在 shared_lists
         self.assertEqual([(x["jobs"], x["pool"], x["par"]) for x in st["shared_lists"]], [("jobs/q.txt", "a100", 2)])
         so = self.tick(self.o)

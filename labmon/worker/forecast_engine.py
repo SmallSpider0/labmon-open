@@ -361,6 +361,10 @@ class _SimRunner:
                                             cap_until=self.cap_until, cap_init_lanes=self.cap_init_lanes,
                                             check_gpar=True, check_wpar=True)
         if rx is None:
+            if sub_g == "per_host":
+                r.update(code=sub_g, skip_reservation=True)
+                _S.release_quota_holds(r, S)
+                return why_g, False
             if reasons is not None:
                 self.r_wait.add(lk)
                 if sub_g:
@@ -515,7 +519,7 @@ class _SimRunner:
                         rs = q["since"] if not self.init_done else t
                     self.row_since[k][i] = rs
                 r = dict(r_job, shared=q.get("shared"), key=_Q.run_key(q, r_job["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"],
-                         since=rs, allowed=eff_allowed, par=q.get("par") or 1, par_lvl=q.get("par_lvl") or 0, gpar=eff_gpar,
+                         since=rs, allowed=eff_allowed, per_host=q.get("per_host"), par=q.get("par") or 1, par_lvl=q.get("par_lvl") or 0, gpar=eff_gpar,
                          wpar_lim=eff_wpar if (eff_gpar_empty and eff_wpar is not None) else None,
                          gpar_empty=bool(eff_gpar_empty and eff_wpar is not None),
                          **({"cap_new": True} if q.get("cap_new") else {}))
@@ -781,6 +785,8 @@ class _SimRunner:
 
     def _try_fluid_sim(self, rej_list, push):
         if self.pol.get("fair_scope") or self.pol.get("fair_exempt_projects"):
+            return None
+        if any(q.get("per_host") for q in self.queues):
             return None
         got = self._fluid_collect_sim(rej_list)
         if got is None:

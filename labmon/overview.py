@@ -453,7 +453,35 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
              if x["host"] not in act and k not in seen and _prev_key(x["host"], x) not in read and x.get("queues") is not None]
     rest.sort(key=lambda x: (x["state"] != "pool", x["state"] != "returned", -(x.get("returned") or 0), x["host"]))
     rest = _shared_empty(rest, hosts)
+    _queue_limits(out + rest, hosts, prev)
     return out + rest
+
+
+def _queue_limits(regs: list[dict], hosts: list[dict], prev: dict) -> None:
+    """没有新版状态时保留上次的执行资格要求，只有明确清除才恢复旧版认领。"""
+    limits: dict = {}
+    homes = {r["host"]: r.get("home") for r in regs if r.get("state") == "active"}
+
+    def key(q):
+        return q.get("project"), WP.list_key(q["root"], q["jobs"])
+    for e in hosts:
+        st = e.get("status") or {}
+        for q in [*(st.get("queues") or ()), *(st.get("shared_lists") or ())]:
+            if "per_host" in q and q.get("root") and q.get("jobs"):
+                k = reg_key(q.get("pool") or e["id"], homes.get(e["id"]) or e.get("home")), key(q)
+                limits[k] = q["per_host"] or limits.get(k)
+    for r in regs:
+        old = prev.get(reg_key(r["host"], r.get("home"))) or {}
+        previous = {key(q): q["per_host"] for q in old.get("queues") or () if q.get("per_host")}
+        for q in r.get("queues") or ():
+            if q.get("root") and q.get("jobs"):
+                k = key(q)
+                scope = reg_key(q.get("shared") or r["host"], r.get("home"))
+                limit = limits.get((scope, k), previous.get(k))
+                if limit:
+                    q["per_host"] = limit
+                else:
+                    q.pop("per_host", None)
 
 
 def _shared_empty(rest: list[dict], hosts: list[dict]) -> list[dict]:
@@ -1116,6 +1144,11 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
                 if sa_pw:
                     sh["person_weight"] = sa_pw
         allowed = slot_scope if slot_scope is not None else _host_allowed_projects(h)
+        if WP.PER_HOST_CAP not in caps.get(str(h["id"]), ()):
+            denied = {q["project"] for r in regs if r.get("host") == h["id"] for q in r.get("queues") or ()
+                      if q.get("per_host") and not q.get("shared")}
+            if denied:
+                allowed = (set(allowed) if allowed is not None else set(sw.get("owner") or {})) - denied
         if allowed is not None:
             # 受项目限制的主机：eta.json 与 sched.json 仅保留获准项目，并随 sched.json 下发 allowed_projects 硬隔离
             for k in ("weight", "pause", "focus", "owner"):

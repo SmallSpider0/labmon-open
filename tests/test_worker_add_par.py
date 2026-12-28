@@ -2,7 +2,7 @@
 
 覆盖：
 1. 未传 --par 保持清单原样、绝不读取 .env 中的 PAR、绝不把并发度写入登记 JSON；
-2. 传 --par N 经唯一 queuectl.set_par -> worker/ops.py::op_queue_par 写入清单头 # labmon: par=N，并记 queue_edit 审计；
+2. 传 --par N 登记前经 worker.ops.checked_par_edit 写入清单头 # labmon: par=N，并记 queue_edit 审计；
 3. 非法 --par（0、负数、>PAR_MAX、布尔、非整数、非 add 子命令）在登记前即拦截；
 4. 缩窄并行度触发窗口死锁（par_window_blocks）时拒绝落盘并返回非 0，原清单无损；
 5. 多类主机链路：本机无 SSH（含首次无 snapshot.json 场景）、共有算力池（pool:gpu）、出站 Agent 主机（AgentLink.op）、本机直跑 worker/cli.py。
@@ -30,7 +30,6 @@ from labmon import lan as L  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import records as RC  # noqa: E402
 from labmon import workerctl as W  # noqa: E402
-from labmon.worker import ops as WOPS  # noqa: E402
 from labmon.worker import pure as WP  # noqa: E402
 
 
@@ -95,7 +94,12 @@ class _BoardFixture:
         self.env.start()
         self.addCleanup(self.env.stop)
 
-        self.srv = FX.board(self, scopes=("project", "admin"), name="boss", role="admin")
+        token = FX.make_token("boss", "admin", ("project", "admin"))
+        def request(method, path, body, **kw):
+            code, _, raw = FX.memory_request(path, token, method=method, body=body)
+            self.assertEqual(code, 200, raw[:200])
+            return json.loads(raw)
+        self.enterContext(mock.patch.object(CLI.client, "call", request))
         _register_project("pa", self.proj_dir)
 
     def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
@@ -133,14 +137,39 @@ class WorkerAddParBoardTest(_BoardFixture, LargeTest):
         self.assertEqual(len(regs), 1)
         self.assertNotIn("par", regs[0])
 
-    def test_with_par_writes_header_via_op_queue_par_and_not_in_reg_json(self):
+    def test_existing_limit_rejected_without_capability(self):
+        path = self.proj_dir / "quota.txt"
+        for header in ("per_host=2", "per_host=2 per_host=3"):
+            original = "# labmon: par=3 " + header + "\nj1|true\n"
+            path.write_text(original)
+            rc, out, err = self._run_cli(["worker", "add", "h1", str(self.proj_dir), path.name, "--project", "pa", "--par", "6"])
+            self.assertNotEqual(rc, 0, out + err)
+            self.assertEqual(path.read_text(), original)
+            self.assertFalse(self._reg_jsons("h1/queues"))
+
+    def test_per_host_cli_add_edit_and_clear(self):
+        from labmon import state
+        path = self.proj_dir / "quota.txt"
+        path.write_text("j1|true\n")
+        (self.proj_dir / "quota.env").write_text("QUEUE_STATE=results/q\n")
+        state.save_json(state.state_dir() / "snapshot.json", {"hosts": [{"id": "h1", "status": {"caps": [WP.PER_HOST_CAP]}}], "regs": []})
+        for cmd, expected in [
+            (["worker", "add", "h1", str(self.proj_dir), path.name, "--par", "5", "--per-host", "2"], 2),
+            (["queue", "par", "h1", path.name, "--per-host", "3"], 3),
+            (["queue", "par", "h1", path.name, "--per-host", "0"], None),
+        ]:
+            rc, out, err = self._run_cli(cmd + ["--project", "pa"])
+            self.assertEqual(rc, 0, out + err)
+            self.assertEqual((WP.list_par(path.read_text()), WP.list_per_host(path.read_text())), (5, expected))
+
+    def test_with_par_writes_header_before_registration(self):
         """传 --par N 时（含首次无 snapshot.json 场景）写入清单头 # labmon: par=N，不落登记 JSON，并记审计。"""
         jobs = self.proj_dir / "q_par.txt"
         envf = self.proj_dir / "q_par.env"
         jobs.write_text("j1|echo 1\nj2|echo 2\n", encoding="utf-8")
         envf.write_text("PAR=9\nQUEUE_STATE=results/_q_par\n", encoding="utf-8")
 
-        # 确认此时 snapshot.json 尚不存在（验证首次登记后零延迟命中 set_par）
+        # 确认此时 snapshot.json 尚不存在（首次登记在清单锁内完成修改）
         self.assertFalse((self.state_dir / "overview" / "snapshot.json").exists())
 
         rc, out, err = self._run_cli([
@@ -183,7 +212,7 @@ class WorkerAddParBoardTest(_BoardFixture, LargeTest):
             "worker", "add", "h1", str(self.proj_dir), "q_deadlock.txt", "--project", "pa", "--par", "1",
         ])
         self.assertEqual(rc, 2, msg=f"out={out!r} err={err!r}")
-        self.assertIn("已登记", out)
+        self.assertFalse(self._reg_jsons("h1/queues"))
         self.assertIn("原清单未修改", err)
         self.assertIn("死锁", err)
         # 清单原文保持未修改
@@ -252,8 +281,8 @@ class WorkerPoolParTest(_BoardFixture, LargeTest):
 class WorkerAgentParTest(_BoardFixture, LargeTest):
     REQUIRES = frozenset({"python"})
 
-    def test_agent_host_worker_add_with_par_uses_op_queue_par(self):
-        """出站 Agent 主机：worker_cmd 不传 --par，登记后经 AgentLink.op('queue_par') 调用唯一 op_queue_par。"""
+    def test_agent_host_worker_add_with_par_in_one_request(self):
+        """出站 Agent 主机：worker_cmd 一次完成登记与并发修改。"""
         ag_wh = self.td / "agent_wh"
         _install_local_worker(ag_wh)
         ag_data = self.td / "agent_data"
@@ -279,8 +308,8 @@ class WorkerAgentParTest(_BoardFixture, LargeTest):
         def fake_dispatch(hid, op, payload, **_kw):
             dispatched.append((op, dict(payload)))
             if op == "worker_cmd":
-                # 确认看板侧没有向 worker_cmd 传递 par（保持旧 worker 兼容且不重复执行）
-                self.assertNotIn("par", payload.get("opts") or {})
+                self.assertIn("--par", payload["args"])
+                self.assertIn("--per-host", payload["args"])
                 # 真实落盘登记（调用本地 worker_home/labmon_worker.py）
                 import subprocess
                 argv = [sys.executable, str(ag_wh / "labmon_worker.py"), payload["sub"], *payload["args"]]
@@ -290,20 +319,19 @@ class WorkerAgentParTest(_BoardFixture, LargeTest):
                 argv.extend(["--host", hid])
                 r = subprocess.run(argv, capture_output=True, text=True, env={**os.environ, **(payload.get("env") or {})})
                 return {"ok": r.returncode == 0, "rc": r.returncode, "out": r.stdout + r.stderr}
-            if op == "queue_par":
-                res = WOPS.run_op("queue_par", payload, allow_shared=False)
-                return {"ok": bool(res.get("ok")), "data": res, "error": res.get("error", "")}
             raise AssertionError(f"unexpected op: {op}")
 
+        from labmon import state
+        state.save_json(state.state_dir() / "snapshot.json", {"hosts": [{"id": "ag1", "status": {"caps": [WP.PER_HOST_CAP]}}]})
         with mock.patch.object(AG, "dispatch", side_effect=fake_dispatch):
             rc, out, err = self._run_cli([
-                "worker", "add", "ag1", str(ag_proj), "q_ag.txt", "--project", "pa", "--par", "2",
+                "worker", "add", "ag1", str(ag_proj), "q_ag.txt", "--project", "pa", "--par", "2", "--per-host", "1",
             ])
 
         self.assertEqual(rc, 0, msg=f"out={out!r} err={err!r}")
-        self.assertEqual([op for op, _ in dispatched], ["worker_cmd", "queue_par"])
-        self.assertEqual(dispatched[1][1]["par"], 2)
+        self.assertEqual([op for op, _ in dispatched], ["worker_cmd"])
         self.assertEqual(WP.list_par(jobs.read_text(encoding="utf-8")), 2)
+        self.assertEqual(WP.list_per_host(jobs.read_text()), 1)
         reg_files = list((ag_wh / "hosts" / "ag1" / "queues").glob("*.json"))
         self.assertEqual(len(reg_files), 1)
         self.assertNotIn("par", json.loads(reg_files[0].read_text(encoding="utf-8")))
@@ -335,6 +363,17 @@ class WorkerCliDirectParTest(LargeTest):
         )
         return r.returncode, r.stdout, r.stderr
 
+    def test_direct_worker_per_host(self):
+        path = self.proj / "list.txt"
+        path.write_text("one|true\n")
+        args = ["add", str(self.proj), path.name, "--host", "h1", "--project", "pa"]
+        for extra, expected in ((["--par", "4", "--per-host", "2"], 2), (["--par", "6"], 2), (["--per-host", "0"], None)):
+            rc, out, err = self._run_worker_cli(args + extra)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(WP.list_per_host(path.read_text()), expected)
+            self.assertIn("old_per_host", out)
+        self.assertEqual(WP.list_par(path.read_text()), 6)
+
     def test_direct_worker_add_par_and_deadlock(self):
         jobs = self.proj / "direct.txt"
         envf = self.proj / "direct.env"
@@ -362,6 +401,7 @@ class WorkerCliDirectParTest(LargeTest):
         self.assertEqual(rc2, 2, msg=f"out={out2!r} err={err2!r}")
         self.assertIn("原清单未修改", err2)
         self.assertEqual(dl.read_text(encoding="utf-8"), orig)
+        self.assertEqual(len(list((self.wh / "hosts" / "h1" / "queues").glob("*.json"))), 1)
 
         # 非法值与非 add 子命令拦截
         rc3, _, _ = self._run_worker_cli(["add", str(self.proj), "direct.txt", "--host", "h1", "--project", "pa", "--par", "0"])

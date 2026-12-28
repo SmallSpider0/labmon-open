@@ -1142,7 +1142,7 @@ class Overview(_Collector):
                         # 项目「管理」抽屉按 主机 + root + 清单 对上登记（全局快照的 regs），另取未完成几个（unfinished）、在跑几个（run）、主机已归还（returned）；
                         # 探针没读到时两个数写空值；失联缓存保留 stale，供移除登记时区分实时运行状态。
                         "lanes": [{**{k: ln.get(k) for k in ("host", "root", "queue", "label", "returned")},
-                                   **({k: ln[k] for k in ("joint", "par", "shared", "plan_version") if k in ln} if ln.get("joint") else {}),
+                                   **({k: ln[k] for k in ("joint", "par", "per_host", "shared", "plan_version") if k in ln} if ln.get("joint") else {}),
                                    **({"stale": True} if ln.get("stale") else {}),
                                    **({"unfinished": None, "run": None} if ln.get("missing") else
                                       {"unfinished": ln.get("unfinished"),
@@ -2443,6 +2443,8 @@ class Handler(BaseHTTPRequestHandler):
         if not pid:
             raise U.Denied(400, "缺少 project 参数")
         U.need_project(who, pid)
+        if "per_host" in body and path not in ("/api/queue/new", "/api/queue/par"):
+            raise U.Denied(400, "--per-host 只用于 queue new 或 queue par")
         if "auto_expand" in body:
             raise U.Denied(400, "auto_expand 由登记入口决定")
         if "pools" in body and (path != "/api/queue/new" or body["pools"] is None):
@@ -4998,7 +5000,7 @@ class Handler(BaseHTTPRequestHandler):
         proj, host, jobs = _str_field(body, "project"), _str_field(body, "host"), _str_field(body, "jobs")
         res = QCTL.set_par(
             who, proj.strip(), host.strip(), jobs.strip(),
-            body.get("par"), root=_str_field(body, "root").strip() or None, snap=snapshot(),  # pyright: ignore[reportGeneralTypeIssues]  缺少 par 时由 validate_par 校验
+            body.get("par"), per_host=_queue_per_host(body), root=_str_field(body, "root").strip() or None, snap=snapshot(),
         )
         self.board.overview.wake.set()
         log(f"队列 API（{who.name}）：par {proj} {host}:{jobs} {res.get('old_par')}->{res.get('par')}")
@@ -5011,7 +5013,7 @@ class Handler(BaseHTTPRequestHandler):
         res = QCTL.new_queue(
             who, proj.strip(), _str_field(body, "host").strip(), _str_field(body, "jobs").strip(),
             root=_str_field(body, "root").strip() or None,
-            par=1 if raw_par is None else raw_par, pools=body.get("pools"),
+            par=1 if raw_par is None else raw_par, per_host=_queue_per_host(body), pools=body.get("pools"),
             env_from=(env_from if env_from.strip() else None), gpu=body.get("gpu"),
             stop=_str_field(body, "stop").strip() or None,
             snap=snapshot(),
@@ -5256,7 +5258,7 @@ class Handler(BaseHTTPRequestHandler):
             with op_ctx:
                 r = A.worker(sub, host, args, body.get("gpus") or None, project=body.get("project") or None,
                              stop=body.get("stop") or None, own=who.role != "admin" or sub in ("add", "rm"), lst=bool(body.get("list")),
-                             may=may, who=who, par=body.get("par"), pools=body.get("pools"),
+                             may=may, who=who, par=body.get("par"), per_host=_queue_per_host(body), pools=body.get("pools"),
                              cache=bool(body.get("cache")), scratch=bool(body.get("scratch")),
                              dry_run=bool(body.get("dry_run")), yes=bool(body.get("yes")))
             what = f"worker {sub} {host} {' '.join(args)}"
@@ -5789,6 +5791,8 @@ def _number(body: dict, key: str) -> float | None:
 def _worker_args(sub: str, body: dict) -> list[str]:
     """授权与 worker 必须对同一组位置参数达成一致；命令行选项单独从 JSON 字段取。"""
     args = _strings(body, "args")
+    if "per_host" in body and sub != "add":
+        raise U.Denied(400, "--per-host 只用于 worker add")
     if "auto_expand" in body:
         raise U.Denied(400, "auto_expand 由登记入口决定")
     if "pools" in body and (sub != "add" or body.get("host") != DOMAIN or body["pools"] is None):
@@ -6125,6 +6129,12 @@ def _invalidate_pool_scope(pid, *maps):
 
 def _str_field(body: dict, key: str) -> str:
     return str(body.get(key) or "")
+
+
+def _queue_per_host(body: dict) -> int | None:
+    if "par" in body and body["par"] is None:
+        raise U.Denied(400, "par 不能为 null")
+    return QCTL.validate_per_host(body["per_host"]) if "per_host" in body else None
 
 
 def _queue_bool(body: dict, key: str) -> bool:

@@ -10,7 +10,7 @@
 
 ```bash
 labmon worker start <主机>                                   # 部署 main 已提交版本并拉起；已在跑则等待本轮 tick 结束后无缝替换（最多 60 秒）
-labmon worker add <主机> <ROOT> <JOBS> --project <id> [--gpus 0,1] [--stop term] [--par 2]
+labmon worker add <主机> <ROOT> <JOBS> --project <id> [--gpus 0,1] [--stop term] [--par 8] [--per-host 2]
                                                              # 登记队列：ROOT 为服务器绝对路径，JOBS 相对 ROOT，--project 必写
 labmon worker add pool[:<id>] <ROOT> <JOBS> --project <id>   # 登记到共有算力池共享队列（拒绝 --gpus 与 gang=），见 fleet.md「算力池」
 labmon worker limit <主机> heavy=2                           # 设置同 tag 整机并发上限（heavy= 清除），各项目同名 tag 合并计数
@@ -131,8 +131,10 @@ test "$LABMON_ACCEL" = cuda && test -n "$LABMON_GPU_INDICES" && CUDA_DEVICE_ORDE
 
 ### 并行清单
 
-互不依赖、需多条同时跑的清单在文件中写一行 `# labmon: par=N`（位置不限，取首处，范围 `1..32`，缺省 1；不读 `.env` 的 `PAR`，建议用 `labmon queue new --par` / `worker add --par` / `queue par` 修改）。
+清单可写 `# labmon: par=8 per_host=2`。总并发 `par` 默认 1，每机上限 `per_host` 默认不限。两者范围均为 1 到 32，允许每机上限大于总并发。只读清单头，忽略环境文件中的 `PAR`。重复或非法的 `per_host` 会暂停放行并报错。
 
+- **修改**　项目成员可在 `queue new` 或 `worker add` 时传 `--par N --per-host M`。已登记清单用 `labmon queue par <入口> <清单> [N] [--per-host M]`，省略的项保持原值，`--per-host 0` 删除上限。启用前全部候选执行端须支持 `per_host1`。锁内拒绝低于任一主机当前认领数的上限。
+- **逐机计数**　每条清单在每台主机单独计数。已认领待启动和运行中的每行各占一格，跨 tag 共用，CPU、多卡和独占任务均相同。单机实际最多运行两项中的较小值。满额时等本机任务结束，不留卡、让核或阻挡他机。试放和推演按同一规则扣减，受限清单使用精确推演。
 - **窗口与死依赖跳过**：按清单顺序取未完成且未在跑的前 `N − 在跑数` 行作为普通请求进入[准入](#准入)。上游仍在跑/排队的正常 `wait` 行继续占格防插队；而当 `N > 1`（含共享并行清单）遇到固有不可自愈死依赖（直接或传递的 `failed` / 满时限 `missing` / 固有显式环 `cycle`，且严格区分 `afterany=`）时，跳过窗口占格、允许后续健康行滑入执行，被跳过的死依赖行持续保留在 `waiting` 中确保告警不闪烁，修好上游重跑后自动恢复占格。
 - **加行门槛与补位**：清单已有行在跑时，新增要卡行须满足：容器未 CFS 限流、目标卡未吃满（近 10 分钟利用率 `≥ 90%` `UTIL_FULL` 判满，降至 `< 85%` `UTIL_FULL_CLEAR` 才解除滞回）且无被 CPU 卡住的任务、距上次同清单加行满 60 秒（`PAR_STEP_S`，纯空卡免 60 秒爬坡）。近 10 分钟内曾同时跑到 `k` 行的清单在跑数低于 `k` 时允许立即**补位**（容器限流时不补）。单机和共享推演按主机、清单记录上次加行时间，在跑行只等观察窗的剩余秒数。补位不重启观察窗。推演区分瞬态 CFS 限流（10 分钟恢复窗 `GPAR_TRANSIENT_S`）与卡级满载并发基线 `card_cap`（绑定初始在跑任务生命期，前任滑窗残影按 10 分钟定时解除）。
 - **身份与接管**：车道仍为清单本身，单行 key 为 `队列 key|任务名`，各行等待、独占与接管互不干扰；运行中调小 `par` 不停已在跑行，跑完不再补。

@@ -221,6 +221,8 @@ def _pending_specs(lanes):
         for job in lane["jobs"]:
             _check_budget()
             x = dict(job, key=lane["key"], project=lane["project"], allowed=lane["allowed"], shared=lane.get("shared"))
+            if lane.get("per_host"):
+                x.update(per_host=lane["per_host"], lane=lane["key"])
             for field in SPEC_ID[1:]:
                 x.pop(field, None)
             specs.setdefault(spec_key(x), x)
@@ -500,7 +502,9 @@ def _forecast_samples(worker, queues, wait, now, pol):
                                    if w.get("joint") and w.get("wait_pool") and w.get("name"))) if planner == worker.host else (),
         "missing_joint": missing_scope or planner == worker.host and any(len(all_grp[g]) == 3 and all_grp[g][2] not in speers for g in groups),
         "component": (planner, tuple(members)),
-        "queues": tuple((q["key"], q.get("drain"), q.get("sleeping"), q.get("generation"), q.get("par"), tuple(q.get("gpus") or ())) for q in queues),
+        "queues": tuple((q["key"], q.get("drain"), q.get("sleeping"), q.get("generation"), q.get("par"), q.get("per_host"), tuple(q.get("gpus") or ()))
+                        for q in queues),
+        "proxy_limits": tuple((q["key"], q["per_host"]) for q in proxy_qs if q.get("per_host")),
         "todo": json.dumps(worker.todo),
         "ka": frozenset(worker.other["ka"]),
         "unacct": tuple(sorted((u, round((v.get("deduct") or 0.0) / 128), v.get("kind"), bool(v.get("busy"))) for u, v in (worker.other.get("unacct") or {}).items())),
@@ -584,6 +588,7 @@ def _forecast_plan_key(fc):
         "live_ram": live_ram_key,
         "ram_off": ram_off,
         "queues": fc.events["queues"],
+        "proxy_limits": fc.events["proxy_limits"],
         "component": fc.events["component"],
         # 只复核上次实际引用的版本。被引用方不订阅发布机的每轮更新。
         "plan_refs": tuple((h, fc.hosts.get(h, {}).get("version"))

@@ -95,6 +95,14 @@ class JointWorkerTest(JointWorkers, LargeTest):
         self.assertTrue(self.m.confirm_claim(self.q, "one", cur[3], 1, 123))
         self.assertFalse(self.m.confirm_claim(self.q, "one", self.c.host, 1, 456))
 
+    def test_pending_claim_uses_host_quota(self):
+        self.register("# labmon: per_host=1", "one|true", "two|true", par=3)
+        self.assertEqual(self.m.claim_try(self.q, "one", self.a.host, self.now)[0], 1)
+        self.assertTrue(self.m.claim_try(self.q, "two", self.a.host, self.now)[2])
+        other, = self.b.registry()
+        self.assertEqual(self.m.claim_try(other, "two", self.b.host, self.now)[0], 1)
+        self.assertEqual({c[3] for c in self.m.read_current(self.q["state"])}, {self.a.host, self.b.host})
+
     def test_parallel_start_and_lower_limit(self):
         self.register("one|true", "two|true", "three|true", par=2)
         results = self.race("one", "two", "three")

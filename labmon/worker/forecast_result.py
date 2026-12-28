@@ -1,4 +1,5 @@
 """推演：求解编排、完成上界、并行提示与整版发布。"""
+from collections import Counter
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Optional, Set, Tuple
@@ -187,7 +188,7 @@ class ForecastMixin:
             cr = _S.dur_c_ref(d_j)
         return dict(self.job_spec(r["name"], r, r["est"], r["dur"], cut=r.get("cut"), c_ref=cr if cr is not None else 1.0), key=r["key"], project=r["project"],
                     **({"shared": r["q"]["shared"]} if (r.get("q") or {}).get("shared") else {}),
-                    **({"lane": _C.lane_key(r)} if _CR.match(self.excl_hold, r, _C.time.time() if now is None else now) else {}), allowed=r["q"]["gpus"] if r["kind"] == "queue" else None)
+                    **(_S.quota_fields(r.get("q")) or ({"lane": _C.lane_key(r)} if _CR.match(self.excl_hold, r, _C.time.time() if now is None else now) else {})), allowed=r["q"]["gpus"] if r["kind"] == "queue" else None)
 
     def cutoff(self):
         """推演里的截止：最早的 deadline 指令时刻与是否允许无估时任务 (时刻, 没估时的放不放)；没有为 None。
@@ -207,6 +208,8 @@ class ForecastMixin:
         """共享清单 q 的健康消费者上一轮 shared_lists 条目 {主机: 条目}（跳过 drain，本机取 self.shq，#581/#671）。"""
         out = {}
         for h, st in self.peer_st.items():
+            if q.get("per_host") and _P.PER_HOST_CAP not in (st.get("caps") or ()):
+                continue
             if q.get("joint") and h in self.gone:
                 continue
             s = consumer_list(st, q, h)
@@ -243,7 +246,7 @@ class ForecastMixin:
         for y in base["jobs"]:
             yj, jraw = dict(y), self.running.get(y["key"]) or y
             if not yj.get("hold") and not _C.is_hold(yj.get("name")):
-                if yj.get("t1") is None:
+                if yj.get("t1") is None and not yj.get("per_host"):
                     et = _S.fallback_run_end(yj, now, self.hist, host=self.host, model=mod, pol=pol, sus=_M.job_sus(jraw, now), resets=getattr(self, "hist_resets", None), marks=yj)
                     if et is not None:
                         yj["est_t1"], yj["est_end"] = et, True
@@ -386,13 +389,13 @@ class ForecastMixin:
         lists = []
         for k, x in shl.items():
             v = shq[k]
-            v["next"] = backlog_next(now, x, view) if v["take"] else None
+            own_run = [y for y in base["jobs"] if (y.get("lane") or y["key"]) == k]
+            v["next"] = backlog_next(now, x, view, own_run) if v["take"] else None
             if not (v["fc"] and x["jobs"]):
                 continue
             hosts = [h for h, p in speers[k].items() if h != self.host and (
                 p.get("take") or (((views.get(h) or {}).get("ext_reg") or [0, (), 0, 0, 0])[4] and self._peer_reg_ok(h, x["project"], v["pool"]))
             )] + ([self.host] if (v["take"] or k in reg_lanes) else [])
-            own_run = [y for y in base["jobs"] if (y.get("lane") or y["key"]) == k]
             run = [(y["project"], y["name"], _rel_t1(y), 0.0 if y.get("hold") else float(y.get("cards") or 0.0), bool(y.get("est_end")))
                    for y in own_run] + list(x["ext"] or ())
             run_hosts = [self.host] * len(own_run) + list(x.get("ext_hosts") or ())
@@ -477,10 +480,10 @@ class ForecastMixin:
                 al = _S.solo_cards(S, x, hint, q["allowed"] if x["ngpu"] <= 0 else [i for i in spare if q["allowed"] is None or i in q["allowed"]], solo)
                 if (x["ngpu"] <= 0 and hot) or al == []:
                     continue
-                sk = (spec_key(x), q["project"], None if al is None else tuple(al))
+                sk = (spec_key(x), k if q.get("per_host") else None, q["project"], None if al is None else tuple(al))
                 if sk in bad:
                     continue
-                y = dict(x, key=_Q.run_key(q, x["name"]), lane=k, project=q["project"], shared=q.get("shared"), allowed=al)
+                y = dict(x, key=_Q.run_key(q, x["name"]), lane=k, project=q["project"], shared=q.get("shared"), per_host=q.get("per_host"), allowed=al)
                 cs, _, _ = _S.place(y, S, cur_t)
                 if cs is None:
                     bad.add(sk)
@@ -507,6 +510,10 @@ class ForecastMixin:
                 hs = {}
             if more.get(k):
                 hs[self.host] = more[k]
+            if q.get("per_host"):
+                limit, used = q["per_host"], q.get("claimed", {})
+                hs = {h: min(n, limit - used.get(h, 0)) for h, n in hs.items()
+                      if None not in used and not _P.per_host_full(limit, used.get(h, 0))}
             if hs:
                 n = min(_C.PAR_MAX, q["par"] + min(sum(hs.values()), len(self.par_rows(q))))
                 if n > q["par"]:
@@ -566,7 +573,7 @@ class ForecastMixin:
             if at > stamp:
                 stamp = at
                 latest = dict(key=rid, project=project, shared=pid, joint={"id": rid},
-                              root=sl["root"], jobs=sl["jobs"], par=sl["par"], gpus=None,
+                              root=sl["root"], jobs=sl["jobs"], par=sl["par"], per_host=sl.get("per_host"), gpus=None,
                               generation=at[0], _hosts=data["_hosts"], _proxy=True, _forward=data)
         return latest
 
@@ -678,7 +685,7 @@ class ForecastMixin:
         ext, ext_hosts = [], []
         for c in cl:
             host = c[3]
-            if host == self.host and not q.get("joint"):
+            if host == self.host and not (q.get("joint") or q.get("per_host")):
                 continue
             pst = self.peer_st.get(host)
             pj = self._claim_job(q, c, pst) if pst is not None else None
@@ -691,7 +698,7 @@ class ForecastMixin:
                     cards = 0.0
                 else:
                     cards = self._claim_cards(pj, pst.get("info") or {})
-                    if end is None:
+                    if end is None and not q.get("per_host"):
                         end = self._claim_end(q, c, pst, pj, now, pol)
                         estimated = end is not None
             row = (q["project"], c[0], end)
@@ -763,7 +770,7 @@ class ForecastMixin:
                     take = False
                     if not fck:
                         guest_stuck_lanes[k] = g_whole
-                        info[k] = {"root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue"}
+                        info[k] = {"par": q.get("par") or 1, "per_host": q.get("per_host"), "root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue"}
                         continue
             vt_memo = {}
             def _vtail_for(n, h):
@@ -800,7 +807,7 @@ class ForecastMixin:
                     gpar_empty = k in gpar_empty_lanes
                 elif lvl.get(k, 0) > 0:
                     par_lvl = lvl[k]
-            qe = {"key": k, "kind": "queue", "project": q["project"], "allowed": allowed, "par": par, "gpar": gpar,
+            qe = {"key": k, "kind": "queue", "project": q["project"], "allowed": allowed, "par": par, "per_host": q.get("per_host"), "gpar": gpar,
                   "shared": q.get("shared"),
                   **({"wpar": wpar} if wpar is not None else {}),
                   **({"gpar_until": gpar_until} if gpar_until is not None else {}),
@@ -808,7 +815,7 @@ class ForecastMixin:
                   **({"par_lvl": par_lvl} if par_lvl else {}),
                   **({"row_since": row_since_by[k]} if k in row_since_by else {}),
                   "since": heads[k]["since"] if k in heads else now, "jobs": jobs}
-            info[k] = {"root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue",
+            info[k] = {"par": par, "per_host": q.get("per_host"), "root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue",
                        **({"shared": q["shared"]} if q.get("shared") else {}),
                        **({"fc": True, "proxy": True} if is_prx else {})}
             if q.get("joint") and k in shq:
@@ -820,7 +827,10 @@ class ForecastMixin:
                           and r.get("generation") == q["generation"] and r.get("wait_pool") == q["_hosts"][h]}
                 owners.update({r["name"]: r["wait_pool"] for r in wait if _C.lane_key(r) == k and r.get("wait_pool")})
                 qe.update(binding, wait_pools=owners)
+            if q.get("per_host") and cl:
+                qe["claimed"] = dict(Counter(ext_hosts or ()))
             if k in shq:
+                shq[k]["per_host"] = q.get("per_host")
                 shq[k]["take"] = take and bool(pend)
                 shl[k] = dict(qe, ext=ext, ext_hosts=ext_hosts)
             else:

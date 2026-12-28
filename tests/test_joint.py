@@ -434,6 +434,76 @@ class JointCommitTest(JointBase, LargeTest):
         self.assertIn("Insufficient", reply["out"])
         self.assertEqual(read.call_count, 1)
 
+    def test_per_host_retry_requires_both_limits(self):
+        exchange = JT._exchange
+        def lose(home, req):
+            exchange(home, req)
+            raise subprocess.TimeoutExpired("register", 1)
+        args = ("demo", str(self.root), "general.txt", "auto")
+        with mock.patch.object(JT, "_exchange", side_effect=lose), self.assertRaisesRegex(CF.ConfigError, "待确认"):
+            JT.register(*args, par=5, per_host=2)
+        for par, limit in ((6, 2), (5, 1), (5, None)):
+            with self.assertRaisesRegex(CF.ConfigError, "per_host"):
+                JT.register(*args, par=par, per_host=limit)
+        receipt = {}
+        JT.register(*args, par=5, per_host=2, receipt=receipt)
+        self.assertEqual((receipt["par"], receipt["per_host"]), (5, 2))
+        self.assertEqual(len(self.auth()["grants"]), 1)
+
+    def test_per_host_downgrade_and_restore(self):
+        self.token = make_token("u1", "user", ("read", "project"))
+        self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=self.local_op))
+        target = dict(project="demo", host="domain", jobs="batch.txt")
+        self.request("queue/new", dict(target, pools="auto", par=5))
+        self.request("queue/par", dict(target, per_host=1))
+        snap = ST.snapshot()
+        entry = snap["hosts"][0]
+        entry["status"]["caps"].remove(WP.PER_HOST_CAP)
+        JT.refresh(snap)
+        self.assertNotIn(entry["id"], [h for _, h in JT.projections()])
+        self.assertTrue(JT.projections())
+        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+        self.request("queue/par", dict(target, per_host=2), 409)
+        self.request("queue/par", dict(target, per_host=0))
+        JT.refresh(snap)
+        self.assertIn(entry["id"], [h for _, h in JT.projections()])
+
+    def test_per_host_shared_scope(self):
+        pm = CF.pools()
+        host = next(h for h in CF.active_hosts() if h["id"] == pm["A"]["active_hosts"][0])
+        reg = dict(project="demo", shared="A", root=str(self.root), jobs="general.txt")
+        regs = [dict(host=pm["A"]["host_id"], queues=[reg])]
+        OV._queue_limits(regs, [dict(id=host["id"], status=dict(shared_lists=[dict(reg, pool="A", per_host=2)]))], {})
+        self.assertEqual(PO.claim_sources(host, pm, regs)[0]["projects"], [])
+        self.assertIsNone(PO.claim_sources(host, pm, regs, caps=WC.CAPS)[0]["projects"])
+        OV._queue_limits(regs, [dict(id=host["id"], status=dict(shared_lists=[dict(reg, pool="A", per_host=None)]))], {})
+        self.assertIsNone(PO.claim_sources(host, pm, regs)[0]["projects"])
+
+    def test_per_host_permissions_and_caps(self):
+        self.token = make_token("u1", "user", ("read", "project"))
+        self.enterContext(mock.patch.object(QC.LK.SSHLink, "op", side_effect=self.local_op))
+        target = dict(project="demo", host="domain", jobs="batch.txt")
+        self.snap["hosts"][0]["status"]["caps"].remove(WP.PER_HOST_CAP)
+        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+        self.request("queue/new", dict(target, pools="auto", par=5, per_host=2), 409)
+        self.assertFalse((self.root / "batch.txt").exists())
+        self.snap["hosts"][0]["status"]["caps"].append(WP.PER_HOST_CAP)
+        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+        res = self.request("queue/new", dict(target, pools="auto", par=5, per_host=2))
+        self.assertEqual(res["per_host"], 2)
+        for bad in (None, False, True, 1.0, -1, 33, "1"):
+            self.request("queue/par", dict(target, per_host=bad), 400)
+        self.request("queue/par", target, 400)
+        result = self.request("queue/par", dict(target, per_host=3))
+        self.assertEqual((result["old_per_host"], result["per_host"], result["par"]), (2, 3, 5))
+        self.request("queue/par", dict(target, par=7))
+        queue, = self.request("queue/ls?project=demo&host=domain")["queues"]
+        self.assertEqual((queue["per_host"], queue["par"]), (3, 7))
+        self.token = make_token("u1", "user", ("read",))
+        self.request("queue/par", dict(target, per_host=0), 403)
+        self.token = make_token("u1", "user", ("read", "project"))
+        self.assertIsNone(self.request("queue/par", dict(target, per_host=0))["per_host"])
+
     def test_register_par_cycle_is_atomic(self):
         from labmon import api
         path = self.root / "general.txt"

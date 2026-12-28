@@ -15,6 +15,8 @@ LIMIT = 20
 _FIELDS = ("project", "pool", "root", "jobs", "target_pools", "revision")
 _ERRORS = (ValueError, OSError, subprocess.TimeoutExpired, QC.QueueError, U.Denied)
 _REASONS = {
+    "per_host": WP.PER_HOST_UPGRADE,
+    "header": "清单 per_host 声明非法或重复",
     "busy": "有认领、未决启动、冻结或未核验结果",
     "changed": "登记或资格已变化，请重新预览",
     "path": "清单、环境或状态目录冲突或越界",
@@ -81,6 +83,7 @@ class _Scan:
         self.pm, self.hs = CF.pools(), CF.active_hosts()
         self.hosts = {e["id"]: e for e in snap.get("hosts") or []}
         self.caps = JT.worker_caps(snap)
+        self.per_host_workers = JT.per_host_workers(snap)
         self.rules = CF.sched().get("target_pause", {})
         self.domains: dict = defaultdict(set)
         for home, disk in index.items():
@@ -195,7 +198,8 @@ class _Scan:
         for row in rows:
             reg = {k: row[k] for k in ("project", "root", "jobs")}
             reg.update(stop=row.get("stop"), joint=dict(id=uuid.uuid4().hex, version=1, pools=row["target_pools"]))
-            checks = dict(**row["context"], auto=row["auto_expand"], live=self.pm[row["pool"]]["active_hosts"])
+            ready = set(row["elig"]["hosts"]) <= self.per_host_workers
+            checks = dict(**row["context"], per_host_ready=ready, auto=row["auto_expand"], live=self.pm[row["pool"]]["active_hosts"])
             if row.get("intent"):
                 checks["pause"] = row["intent"]["pause"]
             row["checks"] = checks

@@ -127,6 +127,15 @@ def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = 
                     or (borrow and (bfor is None or p in bfor) and hid in (scope(p).get("borrowed_hosts") or ())))
         if ps:
             out.append({"pool": DOMAIN, "projects": ps})
+    if out and WP.PER_HOST_CAP not in (caps or ()):
+        # 旧协议只能按项目撤销。保留显式空名单，避免旧执行端回退到整池认领。
+        for src in out:
+            qs = [q for reg in regs or () if src["pool"] != DOMAIN or (reg.get("home") and _dom_key(reg["home"]) == CF.home_key(h))
+                  for q in reg.get("queues") or () if q.get("shared") == src["pool"] and not q.get("joint") and q.get("project")]
+            blocked = {q["project"] for q in qs if q.get("per_host")}
+            if blocked:
+                projects = src["projects"]
+                src["projects"] = sorted(({q["project"] for q in qs} if projects is None else set(projects)) - blocked)
     # 联合授权必须由调用方分流，不能混进项目级 claim。
     if hp and joint and WP.joint_capable(caps) and CP.supports(CP.host_caps(h, pool_map=pool_map), "joint_claim")[0]:
         out.extend(g for g in joint.get((CF.home_key(h), hid), ()) if g["pool"] == hp["id"])

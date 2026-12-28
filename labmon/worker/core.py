@@ -834,7 +834,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         fresh = self.policy()
         if fresh.get("job_limit_error") or fresh.get("job_limit_revision") != r.get("_limit_rev", pol.get("job_limit_revision")):
             return False
-        if fresh.get("job_limit_revision") or fresh.get("allowed_projects") == []:
+        if fresh.get("job_limit_revision") or fresh.get("allowed_projects") == [] or (r.get("q") or {}).get("per_host"):
             allowed = self.allowed_projects(fresh)
             if allowed is not None and r.get("project") not in allowed:
                 return False
@@ -871,14 +871,36 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         else:
             # 普通队列在同一把清单短锁（cur_lock）内完成：复核行仍在且未标完 → 起进程 → 写 current，
             # 既与 queue rm 删行清 .failed 原子互斥（#871），也保证开跑写 current 只进一次清单短锁
-            stack.enter_context(_Q.cur_lock(q))
+            limited = bool(q.get("per_host"))
+            path = q.get("jobs_path")
+            # 直接启动可没有清单。登记、读过正文或带放行限制的请求必须在锁内复核。
+            required = q.get("file") or q.get("_jobs_ok") or q.get("_limit_error") or limited or job.get("_limit_rev")
+            unreadable = ("清单读不到，这次不放", False)
+            if required and not path:
+                return None, unreadable
+            try:
+                stack.enter_context(_Q.list_lock(q, required=True) if limited else _Q.cur_lock(q))
+                current = _Q.read_current(st, strict=True, require_host=True) if limited else _Q.read_current(st)
+            except OSError:
+                return None, ("清单锁或运行归属无法确认，这次不放", False)
             mine = {(j["name"], j.get("pid")) for j in self.lane(q["key"])}
-            if any(c[:2] not in mine for c in _Q.read_current(st)):   # 收请求之后别的主机已放了这条清单（两台都登记着，#88）：这次不放
+            if any(c[:2] not in mine or (limited and c[3] != self.host) for c in current):   # 收请求之后别的主机已放了这条清单（两台都登记着，#88）：这次不放
                 return None, ("这条清单的状态目录里已有别的主机放行的 current，这次不放", False)
-            if q.get("jobs_path"):
-                text = _C.read(q["jobs_path"], None)
-                rows = _Q.first_rows(_Q.parse_jobs(text or ""))
-                if (text is not None and job["name"] not in rows) or (job.get("_limit_rev") and
+            try:
+                text = _C.read(path, strict=True) if path else None
+            except OSError:
+                return None, unreadable
+            if text is None and required:
+                return None, unreadable
+            if text is not None:
+                try:
+                    limit = _P.list_per_host(text)
+                except ValueError as exc:
+                    return None, (str(exc), False)
+                if limit != q.get("per_host") or _P.per_host_full(limit, len(mine)) or len(mine) >= _Q.list_par(text):
+                    return None, _S.SKIP
+                rows = _Q.first_rows(_Q.parse_jobs(text))
+                if job["name"] not in rows or (job.get("_limit_rev") and
                         (rows.get(job["name"], "").strip() != job["cmd"].strip()
                          or _Q.list_par(text or "") != (q.get("par") or 1))):
                     return None, ("%s 已不在清单里，这次不放" % job["name"], False)
@@ -1262,6 +1284,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         k = r["q"]["key"] if r["kind"] == "queue" else None
         actual_n = len(self.lane(k)) if k else 0
         n = actual_n if running_n is None else running_n
+        q = r.get("q") or {}
+        limit = q.get("per_host")
+        if limit:
+            n += q.get("_claimed_by", {}).get(self.host, 0)
+        if _P.per_host_full(limit, n):
+            return None, _P.per_host_wait(limit, n)
         if not n:
             return None, None
         allowed = r["q"].get("gpus") if r["kind"] == "queue" else None
@@ -2568,23 +2596,39 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             rank = _P.host_fit_rank(ng, need, pol=st.get("share"), project=project, joint=joint)
             if rank[1][0] or rank >= local or (whole and rank[0] == local[0]):
                 continue
+            if _P.per_host_full(q.get("per_host"), q.get("_claimed_by", {}).get(h, 0)):
+                continue
             if not _FC.host_can_hold(st, q["shared"], project, list_pk, r.get("name"),
                                      now=now, dur_min=r.get("cut"), joint_q=q, admit_min=r.get("admit_min")):
                 continue
             pt = st["t"]
             if h not in peer_snaps:
                 peer_snaps[h] = (pt, _FC.room_run_snap(st, pt))
-            probe = dict(x, lane=q["key"]) if room.get("repairs") else x
+            probe = dict(x, lane=q["key"], per_host=q.get("per_host"), list_id=list_pk)
             if _FC.host_ready_wait(peer_snaps[h][1], probe, pt, immediate=True) == (0, 0.0):
                 target = "首选池" if rank[0] < local[0] else "池内少卡机"
                 return "%s此刻可接单，等待认领，满 %d 秒后本机接手" % (target, _P.ANTI_FRAG_WAIT_S)
         return None
+
+    def _quota_wait(self, r):
+        q = r.get("q") or {}
+        if not q.get("per_host"):
+            return None
+        n = len(self.lane(q["key"])) + q.get("_claimed_by", {}).get(self.host, 0)
+        if not _P.per_host_full(q["per_host"], n):
+            return None
+        r.update(code="per_host", skip_reservation=True)
+        _S.release_quota_holds(r, dict(holds=self.excl_hold, gholds=self.gang_hold))
+        return _P.per_host_wait(q["per_host"], n)
 
     def place(self, r, S, launch=None, *, pol=None, peer_snaps=None):
         """真放行：按快照 S 调准入核心 place；能放就放（launch）并返回 None，否则返回 (等待原因, 是否卡在资源上)。
         核心之外只有真放行要做的：缺本地文件（miss）、在看资源前拷本地依赖与内存闸门（pre），以及并行清单加行的门槛（par_gate，#147：只缩小能用的卡、不加就写原因）。原因代码（快照的 code）记进 r["code"]，
         note_waits 据此算一直因 CPU 被挡了多久。"""
         now_t = _C.time.time()
+        if (why := self._quota_wait(r)):
+            S["code"] = "per_host"
+            return why, False
         x = dict(self.as_job(r), miss=self.missing(r),
                  **({"no_hold": r["no_hold"], "hold_eta": r.get("hold_eta") or ""} if r.get("no_hold") else {}))
         if r.get("skip_reservation"):
@@ -2622,6 +2666,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
         cards, why, res = _S.evaluate_candidate(x, S, now_t, pre)
         r["code"] = S["code"]
+        if r["code"] == "per_host":
+            r["skip_reservation"] = True
         r["flex"] = S.get("flex")
         if cards is None:
             return why, res
@@ -2656,7 +2702,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self._joint_reqs = []
         for r in admit_reqs:
             q = r.get("q") or {}
-            if r.get("kind") != "queue" or not q.get("shared"):
+            quota = self._quota_wait(r)
+            if r.get("kind") != "queue" or not q.get("shared") or (quota and not q.get("joint")):
                 continue
             if q.get("joint"):
                 if q["key"] not in prefs:
@@ -2665,7 +2712,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 if not _S._is_gpu_req(r):
                     continue
                 r.pop("no_hold", None)
-                r.pop("skip_reservation", None)
+                if not quota:
+                    r.pop("skip_reservation", None)
                 joint.setdefault(q["key"], ({}, []))[1].append(r)
                 if r.get("stall") or r.get("dep") or r.get("held"):
                     joint[q["key"]][0][r["name"]] = ({}, None)
@@ -2692,17 +2740,20 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             list_pk = pk_pair[0] if pk_pair else None
             r_dur = r["cut"] if "cut" in r else self.req_dur(r, cut=True)
             peers_ok = [h for h, st in sorted((self.peer_st or {}).items())
-                        if h not in self.gone and _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur, joint_q=q, admit_min=r.get("admit_min"))]
+                        if h not in self.gone and not _P.per_host_full(q.get("per_host"), q.get("_claimed_by", {}).get(h, 0))
+                        and _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur, joint_q=q, admit_min=r.get("admit_min"))]
             if not peers_ok and not q.get("joint"):
                 continue                          # 单机池或无其他健康候选：本机直接承接，零模拟开销
             x = self.as_job(r)
             sk = _FC.spec_key({k: v for k, v in x.items() if k not in ("key", "project", "allowed")})
+            if q.get("per_host"):
+                sk = (sk, proj, list_pk, q["per_host"])
             # 资源规格相同的任务只有在修复窗内才需要按归属分开缓存。
             if (S_me and S_me.get("holds")) or any((self.peer_st[h].get("shared_room") or {}).get("repairs") for h in peers_ok):
                 sk = (sk, q["key"], proj, r["name"])
                 x["lane"] = q["key"]
             cands = {}
-            if me_ok and S_me is not None:
+            if me_ok and S_me is not None and r.get("code") != "per_host" and not _S.quota_wait(x, S_me):
                 ck = (self.host, sk)
                 if ck not in wait_cache:
                     wait_cache[ck] = _FC.host_ready_wait(S_me, x, now)
@@ -2719,6 +2770,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     peer_snaps[h] = (t_h, _FC.room_run_snap(st, t_h))
                     peer_holds_map[h] = {(p[0], p[1]) for p in (st.get("pool_holds") or ()) if isinstance(p, (list, tuple)) and len(p) == 2}
                 t_h, S_h = peer_snaps[h]
+                if x.get("per_host") and (not S_h or _S.quota_wait(x, S_h)):
+                    continue
                 ck = (h, sk)
                 if ck not in wait_cache:
                     wait_cache[ck] = _FC.host_ready_wait(S_h, x, t_h)
@@ -2797,7 +2850,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         gpus, apps = self.gpu_state(eligible, now) if self.gpu_sample_ok() else ([], [])
         if not self.gpu_sample_ok():
             self.excl_hold = {k: v for k, v in self.excl_hold.items() if v.get("crash")}
-            self.gang_hold.clear()
+            # 纯 CPU 成员仍参与准入，保留其预留直到屏障判定结束。
+            self._prune_gang_holds(r for r in admit_reqs if not (r["ngpu"] or r["excl"]))
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
         use, cuse = self.share_pair(now, pol, contended=contended)
         self.io_suspect(now)                      # 只记录：已跑过同类历史 1.5 倍、共享盘又慢的任务记一条事件（用 share 里 peers 读的同机任务）
@@ -2992,6 +3046,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             os.makedirs(q["logs"], exist_ok=True)
             jsig0 = _P.file_sig(q["jobs_path"])      # 读清单前的签名：进休眠前复核一致，避免读后追加的新行被旧判定吞掉（#164）
             rows = _Q.list_jobs(q)                   # 清单（每轮重读）与并行数 q["par"]：换名、接管来的任务 key 照它定（run_key）
+            if q.get("_limit_error"):
+                waiting.append(dict(key=q["key"], q=q, name=None, why=q["_limit_error"]))
+                continue
             rows = _CR.order(self.excl_hold, q, rows, now)
             self.rekey(q)
             if q.get("shared"):                      # 算力池共享清单：逐行认领，不按整条归属等（#581）
@@ -3117,11 +3174,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         仅当全池无待办且无任何主机认领、且清单/状态目录/current 均读成功时，与普通队列共用 _emit_qend 发出结束边沿（#943）；
         共享清单几台逐行认领、刻意不走单机 reg_idle 休眠（见 shared_regs 注释）。"""
         try:
-            cur = list(_Q.joint_current(q)) if q.get("joint") else _Q.read_current(q["state"], strict=True)
+            cur = list(_Q.joint_current(q)) if q.get("joint") else _Q.read_current(q["state"], strict=True, require_host=bool(q.get("per_host")))
             cur_ok = True
         except OSError:
-            if q.get("joint"):
-                return {"key": q["key"], "q": q, "name": None, "why": "联合认领状态不可核实"}, []
+            if q.get("joint") or q.get("per_host"):
+                why = "联合认领状态不可核实" if q.get("joint") else "无法确认在跑行归属，暂不认领"
+                return {"key": q["key"], "q": q, "name": None, "why": why}, []
             cur, cur_ok = [], False
         lane = self.lane(q["key"])
         for j in lane:                            # 车道里的清单换成这一轮的共享这份（原地转来的行 settle 开头的 shared_bind 已换过）
@@ -3166,6 +3224,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return None, []
         if os.path.exists(os.path.join(q["state"], "paused")):
             return (None if run else {"key": q["key"], "q": q, "name": None, "why": "已暂停（状态目录有 paused）"}), []
+        if q.get("per_host"):
+            # 启动认领可能尚未出现在同伴快照中，复用本轮已读的 current。
+            counts = q["_claimed_by"] = {}
+            for c in others:
+                counts[c[3]] = counts.get(c[3], 0) + 1
         busy_names = {j["name"] for j in run} | {c[0] for c in others}
         dd = getattr(self, "dead_deps", None) or None
         jobs, dead_jobs = self._window(q, busy_names, rows, dd)
@@ -3320,9 +3383,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         live = [r for r in reqs if not r["held"] and not r.get("dep")]
         excl = {r["key"] for r in live if r["excl"] and not r.get("no_hold") and not r.get("skip_reservation")}
         self.excl_hold = {k: v for k, v in self.excl_hold.items() if k in excl or (v.get("crash") and v["until"] > now)}
-        names = {r["key"]: r["name"] for r in live if r.get("gang")}
-        self.gang_hold = {k: h for k, h in self.gang_hold.items() if names.get(k) == h["name"]}
+        self._prune_gang_holds(live)
         return gpus, apps
+
+    def _prune_gang_holds(self, reqs):
+        names = {r["key"]: r["name"] for r in reqs if r.get("gang") and not r.get("skip_reservation")}
+        self.gang_hold = {k: h for k, h in self.gang_hold.items() if names.get(k) == h["name"]}
 
     def note_waits(self, waiting, reqs, now):
         """等待的记录：原因变了记事件（依赖等不来的记 dep，其余 wait；单元另写 .why 给申请方；因 CPU 被挡的几种原因算一类，来回换不再记），沿用开始等的时刻（wsince），收掉没人等的拷贝线程与推迟记录。
@@ -3561,7 +3627,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             "queues": [{"root": q["root"], "jobs": q["jobs"], "gpus": q["gpus"], "project": q["project"], "stop": q["stop"],
                         "empty": q.get("empty", False), "sleeping": bool(q.get("sleeping")), "empty_since": q.get("empty_since"),
                         "added_t": q.get("added_t"), "dur": self.durs.get(q["key"], {}),
-                        "par": q.get("par") or 1} for q in queues if not q.get("shared")],   # 清单声明的并行数（list_par，#147）：看板车道写“并行 k/N”
+                        "per_host": q.get("per_host"), "par": q.get("par") or 1} for q in queues if not q.get("shared")],   # 清单声明的并行数（list_par，#147）：看板车道写“并行 k/N”
             # 这台在消费的本池共享清单（#581）：不是这台的登记（登记在池的 shared/），不进 queues，免得看板当成落到这台的池清单去搬
             # take：这台领不领这条（有要领的行、没被持久的临时指令挡住）：积压推演机只派给领的台，逐行能不能放由 place 判（#671 PR2）；
             # next：这台最早何时能接这条清单的一行（forecast.backlog_next，各类行经 place 判取最早），只用来挑积压推演机；
@@ -3570,7 +3636,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             # more：全池并行窗口占满、这台此刻还能再放几行（forecast.par_more，有才带）：积压推演机合各台的出调 par 提示（#671 PR3）
             **({"joint_scope": {q["key"]: q["project"] for q in queues if q.get("joint") and not q.get("drain")}}
                if any(q.get("joint") for q in queues) else {}),
-            "shared_lists": [{"root": q["root"], "jobs": q["jobs"], "project": q["project"], "pool": q["shared"], "par": q.get("par") or 1,
+            "shared_lists": [{"root": q["root"], "jobs": q["jobs"], "project": q["project"], "pool": q["shared"], "par": q.get("par") or 1, "per_host": q.get("per_host"),
                               **({"joint": q["key"], "generation": q.get("generation")} if q.get("joint") else {}),
                               "empty": q.get("empty", False), "take": bool(sq.get("take") and not self.disk_gate.get("on")), "next": sq.get("next"),
                               "fc": bool(sq.get("fc")), **({"drain": True} if q.get("drain") else {}), **({"more": sq["more"]} if sq.get("more") else {})}

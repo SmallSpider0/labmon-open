@@ -57,7 +57,7 @@ class ContractTest(LargeTest):
         (self.d / "hosts.toml").write_text(f'[[hosts]]\nid = "t"\nworker_home = "{self.d / "home"}"\n')
         # 第一轮 a0（不用卡）与 b1 一起放行，a0 立刻跑完；第二轮 a1 要的显存 b1 占着：等。看板读的那几秒 worker 被 SIGSTOP 冻住、状态不变，
         # b1 停在闸门上一直跑着（不靠它睡得久：CI 慢时会在看板读完之前跑完）
-        self.roots = {"pa": self.queue("pa", ["a0|true   # gpus=0 est_min=1", "a1|sleep 0.5   # vram=30 est_min=1"]),
+        self.roots = {"pa": self.queue("pa", ["# labmon: per_host=1", "a0|true   # gpus=0 est_min=1", "a1|sleep 0.5   # vram=30 est_min=1"]),
                       "pb": self.queue("pb", [f"b1|{gate(self.d)}   # vram=30 est_min=1"])}
         self.cfgs = {pid: self.project(pid) for pid in self.roots}
         self.worker = subprocess.Popen([sys.executable, str(WORKER), "run", "--host", "t", "--replace"], env=self.env)
@@ -204,7 +204,8 @@ class ContractTest(LargeTest):
         # 队列与推演：lanes 带 root / queue / project，jobs 的 t0 / t1 是 epoch 秒、gpus 是卡序号；等着的写明等谁
         self.assertEqual({q["project"] for q in st["queues"]}, {"pa", "pb"})
         for q in st["queues"]:
-            self.assertEqual(set(q), {"root", "jobs", "gpus", "project", "stop", "empty", "sleeping", "empty_since", "added_t", "dur", "par"})
+            self.assertEqual(set(q), {"root", "jobs", "gpus", "project", "stop", "empty", "sleeping", "empty_since", "added_t", "dur", "par", "per_host"})
+            self.assertEqual(q["per_host"], 1 if q["project"] == "pa" else None)
             self.assertIsInstance(q["added_t"], int)                                                      # 登记时刻（epoch 秒）：看板在同一清单登记在两台时取晚的（#94）
         lanes = {ln["project"]: ln for ln in st["plan"]["lanes"]}
         self.assertEqual(set(lanes), {"pa", "pb"})
@@ -280,6 +281,7 @@ class ContractTest(LargeTest):
         self.assertEqual(jobs[wait["name"]]["after"], [[run["project"], run["name"]]])
         self.assertEqual((jobs[wait["name"]]["dur_min"], jobs[wait["name"]]["dur_src"]), (1.0, "清单估时"))
         lane = {s["id"]: s["lanes"][0] for s in snaps.values()}
+        self.assertEqual(lane["pa"]["per_host"], 1)
         self.assertEqual((lane[wait["project"]]["managed"], lane[wait["project"]]["waiting"], lane[wait["project"]]["label"]), (True, wait["why"], "车道 1"))
         self.assertTrue(lane[run["project"]]["alive"])
         self.assertEqual((lane["pa"]["root"], lane["pa"]["queue"]), (str(self.roots["pa"]), "jobs/q.txt"))   # 工作台按它给 worker 的任务标车道名
@@ -291,6 +293,7 @@ class ContractTest(LargeTest):
         # 登记的全局视图（#93）：在用主机取 worker 状态里的 queues，项目 id 是 worker add --project 写的
         self.assertEqual([(x["host"], x["state"], sorted((q["project"], q["jobs"]) for q in x["queues"])) for x in snap["regs"]],
                          [("t", "active", [("pa", "jobs/q.txt"), ("pb", "jobs/q.txt")])])
+        self.assertEqual({q["project"]: q.get("per_host") for q in snap["regs"][0]["queues"]}, {"pa": 1, "pb": None})
         self.assertEqual([r["id"] for r in pi[run["project"]]["running"]], [run["name"]])
         eta = json.loads((self.home / "eta.json").read_text())
         self.assertEqual(list(eta["jobs"]), [f"{run['project']}|{run['name']}"])

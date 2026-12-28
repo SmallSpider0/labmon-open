@@ -1402,7 +1402,7 @@ def worker_view(path, stale, *, status=None):
     def key(root, jobs):
         return os.path.normcase(os.path.normpath(os.path.join(root or "", jobs or "")))
     out = {key(q.get("root"), q.get("jobs")): {"wait": None, "held": None, "held_t": None, "dep": None, "head": None, "cpu": None,
-                                               "dur": q.get("dur") or {}, "plan": {}, "stuck": None, "par": q.get("par") or 1,
+                                               "dur": q.get("dur") or {}, "plan": {}, "stuck": None, "par": q.get("par") or 1, "per_host": q.get("per_host"),
                                                "win_deadlock": False,
                                                "sleeping": bool(q.get("sleeping")), "empty_since": q.get("empty_since")}
            for q in st.get("queues", [])}

@@ -260,6 +260,8 @@ def acct_job(x, cs, t, t1, cap, cards=()):
     d = {"key": x["key"], "lane": x.get("lane") or x["key"], "name": x["name"], "project": x["project"], "t0": t, "t1": t1, "gpus": [c["uuid"] for c in cs],
          "vram": {c["uuid"]: x["vram"] * 1024 for c in cs}, "ram": x["ram"], "cpu": float(cpu_give(x["cpus"], cap, x["ngpu"], cards)),
          "excl": excl, "tag": x["tag"], "hold": x["hold"], "ngpu": x["ngpu"], "use": {}, "cards": x.get("cards", x["ngpu"])}
+    if x.get("list_id"):
+        d["list_id"] = x["list_id"]
     u = x.get("util")
     if not x["hold"] and x["ngpu"] > 0 and _num_ok(u) and u > 0:
         d["util"] = float(u)
@@ -1086,6 +1088,34 @@ def tag_full(x, S):
     return None
 
 
+def quota_fields(q):
+    """本机按车道，跨机在同一共享盘内按项目与清单路径匹配。"""
+    if not q or not q.get("per_host"):
+        return {}
+    pk = _P.list_key(q["root"], q["jobs"]) if q.get("root") and q.get("jobs") else q["key"]
+    return dict(per_host=q["per_host"], lane=q["key"], list_id=pk)
+
+
+def quota_wait(x, S):
+    limit = x.get("per_host")
+    if not limit:
+        return None
+    if S.get("unknown_lanes"):
+        return "缺少运行清单身份，请等待新版 worker 更新快照"
+    lane = x.get("lane") or x["key"]
+    n = sum(1 for y in S["jobs"] if (y.get("project") in (None, x.get("project"))) and
+            (y.get("list_id") == x["list_id"] if y.get("list_id") and x.get("list_id")
+             else (y.get("lane") or y.get("key")) == lane))
+    return _P.per_host_wait(limit, n) if _P.per_host_full(limit, n) else None
+
+
+def release_quota_holds(x, S):
+    key = x["key"]
+    if not (S.get("holds", {}).get(key) or {}).get("crash"):
+        S.get("holds", {}).pop(key, None)
+    S.get("gholds", {}).pop(key, None)
+
+
 def place(x, S, t, pre=None):
     """放不放一个请求 x：真放行（Worker.place）与推演（simulate）都调这一个，返回同 _place。在准入核心 _place 外面只多成组（#180）这一层：
     - 成组成员（x 的 gang，S["gangs"] 里有它的组）留着的资源（S["gholds"]：真放行就是 Worker.gang_hold，跨轮留着）当在跑的任务扣（acct_job 的记账），
@@ -1094,6 +1124,10 @@ def place(x, S, t, pre=None):
       推演里 S["gfirst"] 记下它最早何时放得下（Worker.gang_eta，写进 gang.json 给同伴）。组里有成员说不出何时能放行（until 为 None）的不留；放不下的放掉。
       一起开跑由 Worker.gang_commit（真放行）与 simulate（推演）在一轮 admit 之后看；
     - 两组在两台主机上互相留着对方要的资源时（各自先留了一个成员），按 (项目, 组名) 的先后，排在后面的组留的让给前面的组，两台判法一样，不会互相卡死。"""
+    if x.get("per_host") and (why := quota_wait(x, S)):
+        S["code"] = "per_host"
+        release_quota_holds(x, S)
+        return None, why, False
     code = _P.job_block(S.get("pol") or S, x)
     if code:
         S["code"] = code
@@ -3147,7 +3181,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             ju = j.get("use") or {}
             j_util = _P.job_util(j)
             marks = {}
-            jobs.append({"key": j["key"], "lane": _C.lane_key(j), "project": j.get("project"), "name": j["name"], "t0": j["t0"], "t1": self.run_end(j, now, marks=marks), **marks,
+            jobs.append({"key": j["key"], "lane": _C.lane_key(j), **quota_fields(j.get("q")), "project": j.get("project"), "name": j["name"], "t0": j["t0"], "t1": self.run_end(j, now, marks=marks), **marks,
                          **({"pool": j["pool"]} if "pool" in j else {}), **_P.fair_fields(j),
                          "gpus": j["gpus"], "vram": a["vram"], "ram": a["ram"], "cpu": a["cpu"], "excl": j.get("excl"), "tag": j.get("tag"),
                          "ram_src": (j.get("est") or {}).get("ram_src"), "ram_shrunk": a["ram_shrunk"],
