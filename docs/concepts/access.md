@@ -80,7 +80,7 @@
 ### 154. 本地盘开机以来新写入扫描
 
 - **唯一实现（全量）**：worker `rootfs_info`、`LocalDisk`（`scan_units`、`scan_unit`、`prune`、`since`、`storage`）；组内探针 `fleet_probe.sh`、`fleet._scan` / `scan_due` / `_wrote`
-- **口径**：**本地盘开机以来新写入扫描**：`rootfs_info` 从挂载表识别 overlay 根卷和宿主机绑定文件。仅当 `/tmp` 共用根卷时，用宿主机余量限制其有效余量。worker `LocalDisk` 与组内探针 `fleet_probe.sh` 仅扫开机后变动过的目录并按前三级汇总，同一次区分 labmon 缓存/临时与外部写入。
+- **口径**：**本地盘开机以来新写入扫描**：`rootfs_info` 比较挂载表中 overlay 的 `upperdir` 与本地盘绑定文件的根路径。隐藏写入层或无法识别共同存储目录时忽略绑定卷。仅当 `/tmp` 共用根卷时，才用宿主卷限制其有效容量和余量。worker `LocalDisk` 与组内探针 `fleet_probe.sh` 仅扫开机后变动过的目录并按前三级汇总，同一次区分 labmon 缓存/临时与外部写入。
 
 <a id="c155"></a>
 ### 155. 本地盘新写入汇总与提示文案

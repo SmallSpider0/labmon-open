@@ -183,7 +183,7 @@
   - **本地盘与工作盘**：共享集群主机带看板计算的 `lw`（`{used, total, own, user, shm, ok, risk, scan}`，GiB）；独立主机带 `owner`、`data_root`、`disk_warn_gb`/`disk_stop_gb`/`disk_quota_gb` 与 `work_disk`（字节级扫描与可回收目录建议）。
   - **GPU 利用率 `busy`**：按 `info.gpus` 顺序汇总 `{i, now, m10, h1, cov, ka, d1, d1cov}`，占卡率对应 `alloc10, alloc_d1, alloc_d1cov`（纯保活时段记 0）。
   - **`status`（worker `status.json` 原样）**：
-    - `info.rootfs` 中的余量均为 GiB。`tmp_free_gb` 是临时盘可用量，`host_total`、`host_free` 是容器绑定文件所在宿主卷的容量与余量。`tmp_effective_free_gb` 在临时盘与 overlay 根盘同卷且宿主余量可测时取两者余量较小值，其余取临时盘可用量。未测得的字段省略，旧版可能缺失。
+    - `info.rootfs` 中的余量均为 GiB。`tmp_free_gb` 是临时盘可用量，`host_total`、`host_free` 是与 overlay 写入层共用存储目录的绑定卷容量与余量。`tmp_total_gb`、`tmp_effective_free_gb` 是临时盘有效容量与余量。共用根卷且能识别宿主卷时，两项分别取临时盘与宿主卷的较小值，否则只用临时盘读数。未测得的字段省略，旧版可能缺失。
     - `caps[]`：协议能力（如 `shq1`、`shq2`、`dom1`、`deps1`、`deps2`、`gstop1`）。
     - `running[]` / `waiting[]` / `done[]`：`running[]` 带 `t0`、`est`（`vram`/`ram`/`cpus` 及来源）、`acct`（含 `ram_shrunk`、`vrel` 显存让出、`cpu_fit`、`ram_fit`、`io_sus`）、`use`（`vram_card_peak`、`rd`/`wr`、`cores_peak`、`conc`、`sus_s`、`c_spans` 等）、可选 `prog_min`、`attempt`、`shared`、`gang`/`gn`/`gang_with`/`gang_stop`；`waiting[]` 带 `start`、`est`、`code`（含 `ram_est`）、`pos`（含屏障 `until`、`owner_prio`、`hold_host`）、`miss`、`dep`、`win_deadlock`、`cpu_wait`、`elsewhere`；`done[]` 为最近 60 条用量，含 `t0`/`t1`/`min`/`sus`/`oom`/`vram_card_peak`/`v_back`/`v_tail`/`c_spans`/`gang`。
     - `queues[]` / `todo` / `dep_miss` / `reg_idle`：`queues[]` 含 `par`、`sleeping`、`empty_since`、`more`（调 `par` 提示）；`todo` 供跨机依赖与成组感知；`dep_miss` 记录缺失起算时刻。
@@ -248,7 +248,7 @@
 - `users = ["账号名"]`：普通用户的主机授权列表。
 - `platform_kind`：`scm` / `other`（外平台租机，只提醒租期不做平台操作）/ `none`（自有机器）。
 - `share`：`pool` / `borrow` / `private`（独立机与非 SCM 机强制缺省 `private`）。
-- `tmp_stop_gb`：POSIX 主机临时盘停止线，默认 20 GiB，随 `sched.json` 下发。设 0 仅关闭字节检查，仍检查 inode 和写入。
+- `tmp_stop_gb`：POSIX 主机临时盘停止线，仅显式配置时随 `sched.json` 下发。默认停止线为 20 GiB，恢复增量为 2 GiB，两项分别以有效容量的 1/4 和 1/16 为上限。显式正值不封顶，恢复线高 2 GiB。设 0 仅关闭字节检查，仍检查 inode 和写入。
 - `standalone`：独立主机开关（按 `("host", id, worker_home)` 隔离）；配套字段含 `data_root`（默认 `~/.local/share/labmon/work`）、`local_dir`、`disk_warn_gb`（20）、`disk_stop_gb`（10，0 关闭）、`disk_quota_gb`、`allow_outside_root`（默认 `false`，外部目录建清单时状态/日志外置至 `<data_root>/runs/`）与 `allow_shared_gpu`（默认 `false`）。
 - `lease_until`：外平台租机绝对到期时刻。
 - `auto_renew`：单机或 `[pools.<id>]` 级自动续租开关覆盖。

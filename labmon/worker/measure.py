@@ -1130,23 +1130,41 @@ def tmp_space_why(space):
     detail = "剩 %.1f GiB" % free
     if "quota" in space:
         detail = "容器配额余 %.1f GiB / 宿主机实余 %.1f GiB" % (space["quota"], free)
-    return "本地临时盘%s，停止线 %g GiB，暂停接新至余量回升到 %g GiB" % (detail, stop, stop + _C.DISK_HYST_GB)
+    return "本地临时盘%s，停止线 %g GiB，暂停接新至余量回升到 %g GiB" % (detail, stop, space.get("recover", stop + _C.DISK_HYST_GB))
 
 
 def _root_mounts():
     """只取根盘、临时盘和容器绑定文件，挂载点按容器内路径判断。"""
-    kinds = {}
+    mounts = {}
     for line in (_C.read(os.path.join(_C.PROC, "self", "mountinfo"), "") or "").splitlines():
         left, _, right = line.partition(" - ")
-        fields = left.split()
-        if len(fields) >= 5 and right and fields[4] in ("/", "/tmp", "/etc/hosts", "/etc/resolv.conf"):
-            kinds[fields[4]] = right.split()[0]
-    return kinds
+        fields, fs = left.split(), right.split()
+        if len(fields) >= 5 and len(fs) >= 3 and fields[4] in ("/", "/tmp", "/etc/hosts", "/etc/resolv.conf"):
+            mounts[fields[4]] = (fs[0], fields[3], fs[2])
+    return mounts
+
+
+def _overlay_binds(mounts):
+    """只采信与写入层共用存储目录的本地盘绑定文件。路径仅在本机比较。"""
+    opts = mounts.get("/", ("", "", ""))[2]
+    upper = next((o[9:] for o in opts.split(",") if o.startswith("upperdir=")), "")
+    if not upper.startswith("/"):
+        return  # 隔离容器可能隐藏写入层，无法确认同卷时只用容器读数。
+    for path in ("/etc/hosts", "/etc/resolv.conf"):
+        fs, root, _ = mounts.get(path, ("", "", ""))
+        if fs not in ("xfs", "ext4", "ext3", "btrfs", "zfs", "f2fs") or not root.startswith("/"):
+            continue
+        # 按完整目录比较，排除不同存储根仅共享的上级目录。
+        common = os.path.commonpath((upper, os.path.dirname(root)))
+        # Docker 数据目录独立挂载时，root 从分区根算起，upperdir 仍是宿主机全路径。
+        docker_partition = "/overlay2/" in upper and root.startswith("/containers/")
+        if docker_partition or common not in ("/", "/var", "/var/lib", "/mnt", "/media", "/run", "/srv"):
+            yield path
 
 
 def rootfs_info():
     """容器根盘（ROOTFS）开机以来的新写入，续租、关机、换人会清空（#149）。单位 GiB：used 已用、total 总量（容器的配额）、fs 文件系统类型。
-    ok：根盘是 overlay、总量比宿主机的盘（/etc/hosts 由宿主机绑定挂进来，disk_usage 它得到的是宿主盘）小一成以上，即有项目配额：这时已用只算这个容器
+    ok：根盘是 overlay、总量比同存储目录的宿主绑定卷小一成以上，即有项目配额：这时已用只算这个容器
     上层写的东西，就是续租会清掉的量；否则（不是 overlay、看不出宿主盘、没配额）测不准，LocalDisk 也不扫整个根盘。
     shm：/dev/shm 是容器私有的（挂载来源是 shm）时它的已用（续租同样清掉）；与宿主共用的 tmpfs不算这台的。Windows 非容器直接为 None。"""
     if _OS.is_windows():
@@ -1161,26 +1179,28 @@ def rootfs_info():
     except OSError:
         return None
     total, used = s.total, s.used
-    kinds = _root_mounts()
-    fs = kinds.get("/", mounts.get("/", (None, None))[1])
+    records = _root_mounts()
+    fs = records["/"][0] if "/" in records else mounts.get("/", (None, None))[1]
     out = {"used": round(used / _C.GIB, 3), "total": round(total / _C.GIB, 3), "fs": fs, "ok": False}
     if fs == "overlay":
-        for path in ("/etc/hosts", "/etc/resolv.conf"):
-            if kinds and kinds.get(path) in (None, "tmpfs", "overlay"):
-                continue
+        for path in _overlay_binds(records):
             try:
                 e = shutil.disk_usage(os.path.join(_C.ROOTFS, path[1:]))
             except OSError:
                 continue
             out["ok"] = total < 0.9 * e.total
-            if path in kinds:
-                out.update(host_total=round(e.total / _C.GIB, 3), host_free=round(e.free / _C.GIB, 3))
+            out.update(host_total=e.total / _C.GIB, host_free=e.free / _C.GIB)
             break
     try:
         tmp = shutil.disk_usage(os.path.join(_C.ROOTFS, "tmp"))
-        free = round(tmp.free / _C.GIB, 3)
-        same = kinds.get("/") == "overlay" and "/tmp" not in kinds
-        out.update(tmp_free_gb=free, tmp_effective_free_gb=min(free, out.get("host_free", free)) if same else free)
+        # 准入比较保留原始精度，避免小卷余量舍入为零。
+        free = tmp.free / _C.GIB
+        capacity = tmp.total / _C.GIB
+        effective = free
+        if "host_free" in out and "/tmp" not in records:
+            capacity = min(capacity, out["host_total"])
+            effective = min(free, out["host_free"])
+        out.update(tmp_total_gb=capacity, tmp_free_gb=free, tmp_effective_free_gb=effective)
     except OSError:
         pass
     shm_path = os.path.join(_C.ROOTFS, "dev/shm")
@@ -1758,7 +1778,7 @@ class MeasureMixin:
 
     def disk_events(self, info, pol, force=False):
         """本地盘低水位/软配额准入闸门（#114，复用内存闸门模式）：
-        - 临时盘：有效余量低于 tmp_stop_gb 时拦截，恢复带与工作盘共用。
+        - 临时盘：有效余量低于 tmp_stop_gb 时拦截，默认停止线与恢复带按卷容量封顶。
         - 触发：data_root 所在卷 free < disk_stop_gb，或配置了 disk_quota_gb 且已扫描 <data_root> 总占用 > disk_quota_gb；
         - 滞回恢复：剩余空间回升至 disk_stop_gb + DISK_HYST_GB 且占用降至 disk_quota_gb - DISK_HYST_GB 以下自动解除；
         - 不杀在跑任务，仅在 Worker.place() 的 pre() 拦截新任务放行并记 disk_gate 事件。"""
@@ -1772,11 +1792,20 @@ class MeasureMixin:
         was = prev.get("work") if prev.get("tmp") else prev.get("on")
         root = (info or {}).get("rootfs") or {}
         free = root.get("tmp_effective_free_gb")
-        stop = pol.get("tmp_stop_gb", TMP_STOP_GB)
+        stop = pol.get("tmp_stop_gb")
+        hyst = _C.DISK_HYST_GB
+        if stop is None:
+            stop = TMP_STOP_GB
+            total = root.get("tmp_total_gb")
+            if total:
+                stop = min(stop, total / 4)
+                hyst = min(hyst, total / 16)
         # 采样缺失不视为余量恢复，显式关闭停止线则立即撤销字节限制。
         space = prev.get("tmp_space") if stop and free is None else None
-        if stop and free is not None and free < stop + (_C.DISK_HYST_GB if prev.get("tmp_space") else 0):
+        if stop and free is not None and free < stop + (hyst if prev.get("tmp_space") else 0):
             space = {"free": free, "stop": stop}
+            if hyst != _C.DISK_HYST_GB:
+                space["recover"] = stop + hyst
             if root.get("tmp_free_gb", free) > free:
                 space["quota"] = root["tmp_free_gb"]
         io_gated = prev.get("tmp_io") if prev.get("tmp_space") else prev.get("tmp")

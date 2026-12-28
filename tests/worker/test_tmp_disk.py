@@ -156,11 +156,15 @@ class TmpDiskTest(MediumTest):
             self.assertEqual(pool._pool_gpu_classifier(index, entries, views, now)(1)[0], expected, views)
             self.assertEqual(pool.pool_gpu_stats(views)["sched_free_gpus"], int(not gated))
 
-    def _root(self, free, fs="overlay", separate=False, fallback=False):
+    def _root(self, free, fs="overlay", separate=False, fallback=False, *,
+              upper="/var/lib/docker/overlay2/unit/diff", base="/var/lib/docker/containers/unit",
+              bind_fs="xfs", tmp=(1500, 1300), host_total=4096):
         proc = self.root / "proc" / "self"
         proc.mkdir(parents=True, exist_ok=True)
-        lines = [f"1 0 0:1 / / rw - {fs} root rw", "2 1 8:1 /hosts /etc/hosts rw - xfs disk rw",
-                 "3 1 8:1 /resolv.conf /etc/resolv.conf rw - xfs disk rw"]
+        opts = f"rw,upperdir={upper},workdir=/work" if upper else "rw"
+        bind_opts = "rw,prjquota" if bind_fs == "xfs" else "rw"
+        lines = [f"1 0 0:1 / / rw - {fs} root {opts}", f"2 1 8:1 {base}/hosts /etc/hosts rw - {bind_fs} disk {bind_opts}",
+                 f"3 1 8:1 {base}/resolv.conf /etc/resolv.conf rw - {bind_fs} disk {bind_opts}"]
         if separate:
             lines.append("4 1 0:2 / /tmp rw - tmpfs tmpfs rw")
         (proc / "mountinfo").write_text("\n".join(lines))
@@ -170,8 +174,10 @@ class TmpDiskTest(MediumTest):
         def usage(path):
             if fallback and str(path).endswith("/etc/hosts"):
                 raise OSError
-            total, left = (4096, free) if "/etc/" in str(path) else (1500, 1300)
-            return SimpleNamespace(total=total << 30, free=left << 30, used=(total - left) << 30)
+            total, left = (host_total, free) if "/etc/" in str(path) else (1500, 1300)
+            if str(path).endswith("/tmp"):
+                total, left = tmp
+            return SimpleNamespace(total=int(total * m.GIB), free=int(left * m.GIB), used=int((total - left) * m.GIB))
 
         with mock.patch.object(m.measure.shutil, "disk_usage", usage):
             return m.rootfs_info()
@@ -206,18 +212,60 @@ class TmpDiskTest(MediumTest):
             self.w.disk_events({"rootfs": root}, {})
             self.assertEqual(self.w.disk_gate["on"], expected == 15)
 
+    def test_docker_data_root_partition(self):
+        root = self._root(15, base="/containers/unit")
+        self.assertTrue(root["ok"])
+        self.assertEqual(root["host_free"], 15)
+        self.assertEqual(root["tmp_effective_free_gb"], 15)
+        self.w.disk_events({"rootfs": root}, {})
+        self.assertTrue(self.w.disk_gate["on"] and self.w.disk_gate["tmp_space"])
+
+    def test_unrelated_bind_mounts(self):
+        # 隐藏 upperdir 时无法判断同卷，不能拿绑定文件的余量限流。
+        for opts in ({"upper": ""}, {"base": "/etc"}, {"base": "/other"}, {"base": "/mnt/other"}, {"base": "/var/lib/containerd/unit"},
+                     {"upper": "/data/layers/unit", "base": "/containers/unit"}, {"bind_fs": "tmpfs", "base": "/containers/unit"},
+                     {"upper": "/mnt/a/diff", "base": "/mnt/b/unit"}, {"bind_fs": "tmpfs"}, {"bind_fs": "ramfs"}):
+            with self.subTest(opts=opts):
+                root = self._root(1, **opts)
+                self.assertNotIn("host_free", root)
+                self.assertNotIn("host_total", root)
+                self.assertFalse(root["ok"])
+                self.assertEqual(root["tmp_effective_free_gb"], 1300)
+        root = self._root(1, upper="/data/store/layers/unit", base="/data/store/files")
+        self.assertEqual(root["host_free"], 1)
+        self.assertEqual(root["tmp_total_gb"], 1500)
+        self.assertEqual(self._root(1, host_total=8)["tmp_total_gb"], 8)
+
+    def test_small_tmp_volume(self):
+        w = self.w
+        pol = w.policy()
+        for free, gated in ((8, False), (1, True), (2, True), (2.5, False)):
+            root = self._root(1, separate=True, tmp=(8, free))
+            self.assertEqual(root["tmp_total_gb"], 8)
+            w.disk_events({"rootfs": root}, pol)
+            self.assertEqual(w.disk_gate["on"], gated)
+            if gated:
+                self.assertIn("回升到 2.5 GiB", w.disk_gate["why"])
+        w.disk_events({"rootfs": root}, {"tmp_stop_gb": 20})
+        self.assertTrue(w.disk_gate["on"])
+        w.disk_events({"rootfs": root}, {"tmp_stop_gb": 0})
+        self.assertFalse(w.disk_gate["on"])
+
     def test_tmp_policy(self):
         from labmon import config
         w = self.w
-        self.assertEqual(w.policy()["tmp_stop_gb"], 20)
         _, put = overview._to_worker([], self.hosts.now(), {}, pool_map={})
-        for value in (25, 0):
+        default = put(config.host_defaults({"id": w.host}))["sched.json"]
+        self.assertNotIn("tmp_stop_gb", default)
+        for value in (25, 20, 0):
             h = config.host_defaults({"id": w.host, "tmp_stop_gb": value})
             Path(w.p.sched).write_text(json.dumps(put(h)["sched.json"]))
             pol = w.policy()
             self.assertEqual(pol["tmp_stop_gb"], value)
-            w.disk_events({"rootfs": {"tmp_effective_free_gb": 23}}, pol)
+            w.disk_events({"rootfs": {"tmp_effective_free_gb": 8, "tmp_total_gb": 8}}, pol)
             self.assertEqual(w.disk_gate["on"], bool(value))
+        Path(w.p.sched).write_text(json.dumps(default))
+        self.assertNotIn("tmp_stop_gb", w.policy())
         with self.assertRaises(config.ConfigError):
             config.host_defaults({"id": w.host, "tmp_stop_gb": -1})
 

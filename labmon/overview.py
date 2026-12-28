@@ -1027,7 +1027,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     仅开启管理员优先的池内主机将管理员项目并入 owner_projects，沿用 worker 的非抢占优先位。
     直接借用机外援共有算力池共享清单（claim 含池来源）时同步下发外援池的 person_weight（外援多池按池 GPU/主机数加权），但不下发 pool 与 pool_hosts，保留借用机用量不计入池内份额的既有设计（#683、#800）；其余池外主机维持均分且不下发 pool；
     要领共享清单的另带 claim：从哪几个池的共享清单逐行认领（pool.claim_sources，#671：池内成员领自己池的，同共享盘借来的主机领借用项目的，归还阶段起去掉）；
-    主机随 sched.json 下发 tmp_stop_gb，独立主机（或配了磁盘水位/配额的主机）另随 sched.json 下发 standalone、disk_warn_gb、disk_stop_gb、disk_quota_gb（改配置免重启 worker 即时生效）。"""
+    仅显式配置时随 sched.json 下发 tmp_stop_gb，独立主机（或配了磁盘水位/配额的主机）另随 sched.json 下发 standalone、disk_warn_gb、disk_stop_gb、disk_quota_gb（改配置免重启 worker 即时生效）。"""
     prog = {(p["id"], j["id"]): j for p in projects for j in p.get("running") or []}
     jobs = {f"{p}|{j}": round(x["eta_ts"] / 60) * 60 for (p, j), x in prog.items() if x.get("eta_ts")}
     by_prog = sorted(f"{p}|{j}" for (p, j), x in prog.items() if x.get("eta_ts") and eta_by_progress(x.get("eta_source")))

@@ -1734,13 +1734,21 @@ class LocalDiskTest(UnitBase, MediumTest):
         self.used = 3 * 2 ** 30
         with mock.patch.object(os, "statvfs", self.df()):
             mounts.write_text(ov + "tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n")                       # 与宿主共用的 /dev/shm（29 就是）：不算这台的
+            self.assertFalse(self.m.rootfs_info()["ok"])  # 只有 mounts，无法确认宿主卷
+            (proc / "self").mkdir()
+            records = proc / "self" / "mountinfo"
+            overlay = ("21 1 0:45 / / rw - overlay overlay rw,upperdir=/data/layers/unit\n"
+                       "30 21 8:1 /data/files/hosts /etc/hosts rw - ext4 disk rw\n")
+            records.write_text(overlay)
             r = self.m.rootfs_info()
             self.assertEqual((r["fs"], r["ok"], r["used"], r["total"], "shm" in r), ("overlay", True, 3.0, 750.0, False))
             mounts.write_text(ov + "shm /dev/shm tmpfs rw,nosuid,nodev,noexec,relatime,size=65536k 0 0\n")   # 容器私有的：续租同样清掉
             self.assertEqual(self.m.rootfs_info()["shm"], 3.0)
+            records.unlink()
             mounts.write_text("/dev/sda1 / ext4 rw 0 0\n")
             self.assertEqual(self.m.rootfs_info()["ok"], False)                                      # 不是 overlay：测不准
         mounts.write_text(ov)
+        records.write_text(overlay)
         with mock.patch.object(os, "statvfs", self.df(host=750)):
             self.assertEqual(self.m.rootfs_info()["ok"], False)                                      # 根盘与宿主盘一样大：没配额，已用不只是这个容器的
         with mock.patch.object(os, "statvfs", self.df(host=None)):

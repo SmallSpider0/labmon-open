@@ -323,7 +323,7 @@
 ### 183. 临时盘与工作盘准入闸门（含滞回）
 
 - **唯一实现（全量）**：`worker/measure.py` `MeasureMixin.disk_events`（`DISK_WARN_GB`、`DISK_STOP_GB`、`DISK_HYST_GB`）、`worker/core.py` `place`；看板 `collect._storage`；脱敏 `disk.public_disk_gate`；页面 `diskGateWhy`（common.js）、`workDiskAlertState` / `alertsOf`（overview_js/core.js）
-- **口径**：**临时盘与工作盘准入闸门（含滞回）**：POSIX 主机检查 `/tmp` 有效余量、inode 和可写性。低于 `tmp_stop_gb` 暂停接新，回升到停止线加 `DISK_HYST_GB` 才解除字节限制。独立机另查工作盘配额与剩余空间（`DISK_WARN_GB=20`、`DISK_STOP_GB=10`、滞回 `DISK_HYST_GB=2`）并记 `disk_gate` 事件。任一触发即暂停本机接新，共享和联合队列仍由健康主机认领。看板 `collect._storage` 生成 `disk_low:<hid>:<root>` 告警，前端由 `workDiskAlertState`/`alertsOf` 统一展示。
+- **口径**：**临时盘与工作盘准入闸门（含滞回）**：POSIX 主机检查 `/tmp` 有效余量、inode 和可写性。低于 `tmp_stop_gb` 暂停接新，回升到恢复线才解除字节限制。未配置时 worker 按[临时盘容量](../schema.md)限制停止线与恢复增量。独立机另查工作盘配额与剩余空间（`DISK_WARN_GB=20`、`DISK_STOP_GB=10`、滞回 `DISK_HYST_GB=2`）并记 `disk_gate` 事件。任一触发即暂停本机接新，共享和联合队列仍由健康主机认领。看板 `collect._storage` 生成 `disk_low:<hid>:<root>` 告警，前端由 `workDiskAlertState`/`alertsOf` 统一展示。
 
 <a id="c185"></a>
 ### 185. 自管本地缓存/临时目录清理
