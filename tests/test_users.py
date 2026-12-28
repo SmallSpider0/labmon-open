@@ -3744,7 +3744,7 @@ class CollaborationViewTest(UsersBase, SmallTest):
                               "info": {"gpus": [{"i": 0, "uuid": "gpu-a"}, {"i": 1, "uuid": "gpu-b"}]}})
         snap["hosts"].append({**snap["hosts"][0], "id": "host-hidden"})
         snap["occ"]["host-hidden"] = snap["occ"]["node"]
-        expected = {"node": {"plan_t": T0 - 120, "reuse": "budget",
+        expected = {"node": {"plan_t": T0 - 120, "reuse": "budget", "plan_state": "incomplete",
                             "gap": {"kind": "par_limited", "par": 1, "cards": 2, "idle": 1,
                                     "t0": T0 - 120, "t1": T0 + 480}}}
         for v in (U.view(self.who, snap, self.acc, lite=True), U.view_occ(self.who, snap, acc=self.acc),

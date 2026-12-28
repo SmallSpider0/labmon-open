@@ -2121,4 +2121,205 @@ module.exports = function register(ctx) {
     ok(run(C2, `occOf("srv-a").filter(x => x.n === "fresh_" + D.generated).length === 1 && occOf("srv-a").filter(x => x.n === "pin_14h").length === 0`),
       "新代次补拉完成后应原子替换并去重旧 pinned 保底块");
   });
+
+  t("timeline", "#1877 plan_state 失效与合法空态清除旧预测不回填、reused 静默、旧快照兼容与网络失败保底", async () => {
+    const mkSnap = (meta, occ, extra = {}) => ({
+      ...clone(OV),
+      generated: NOW,
+      occ_days: 2,
+      occ_plan_until: NOW + 12 * H,
+      occ_plan_more: true,
+      occ_plan_end: NOW + 72 * H,
+      occ_meta: meta,
+      occ,
+      ...extra,
+    });
+    const runRow = (n = "run_keep") => ({p: "proj-a", n, t0: NOW - 1800, t1: NOW + 1800, g: [0], st: "run"});
+    const farBody = (ver, n = "far_v1", metaExtra = {}) => ({
+      occ: {"srv-a": [{p: "proj-a", n, t0: NOW + 14 * H, t1: NOW + 16 * H, g: [0], st: "plan"}]},
+      occ_meta: {plan_version: ver, "srv-a": {plan_t: NOW - 60, plan_state: "ready", ...metaExtra}},
+      generated: NOW, plan_only: true, plan_from: NOW + 12 * H, plan_until: NOW + 36 * H,
+      plan_more: true, plan_end: NOW + 72 * H,
+    });
+
+    // a) + d) 同代次有效 -> plan_version 变化 + invalid（conflict / job_policy）：立刻清除旧预测与 lastView，保留运行行
+    const C = accCtx(mkSnap(
+      {plan_version: "a".repeat(24), "srv-a": {plan_t: NOW - 60, plan_state: "ready", gap: {kind: "par_limited", t0: NOW + 1800, t1: NOW + 5400, par: 1, cards: 2, idle: 1}}},
+      {"srv-a": [runRow(), {p: "proj-a", n: "near_v1", t0: NOW + 3600, t1: NOW + 7200, g: [0], st: "plan"}]},
+    ), ADMIN_ME, "#/");
+    run(C, `
+      globalThis.__PLAN_CALLS = 0;
+      globalThis.etagFetch = async () => { globalThis.__PLAN_CALLS++; return {notModified: false, body: ${JSON.stringify(farBody("a".repeat(24)))}}; };
+      TL.cfg.set("tl", "day"); TL.v = null; TLH = {hs: D.hosts, showHost: true};
+    `);
+    await run(C, `loadOverviewOccPlan(36, {force: true})`);
+    const readyRes = run(C, `({
+      names: occOf("srv-a").map(x => x.n),
+      hasLv: !!TIMELINE_STORE.forecast.lastView,
+      hint: occStatusHint(),
+    })`);
+    ok(readyRes.hasLv && readyRes.names.includes("far_v1") && readyRes.hint === "",
+      `有效态应缓存 lastView 并保持 #tlctl 静默：${JSON.stringify(readyRes)}`);
+
+    // 同一原始版本因 conflict 被拒（plan_version 变化 + invalid，即使仍带旧 plan 块与 gap）
+    run(C, `
+      globalThis.__PLAN_CALLS = 0;
+      D = {...D, occ_meta: {plan_version: "${"b".repeat(24)}", "srv-a": {plan_t: D.generated - 60, plan_state: "invalid", reason: "conflict", gap: {kind: "par_limited", t0: D.generated + 1800, t1: D.generated + 5400, par: 1, cards: 2, idle: 1}}},
+        occ: {"srv-a": [D.occ["srv-a"][0], D.occ["srv-a"][1]]}};
+      ensureOverviewOcc();
+      drawTimeline();
+    `);
+    const invRes = run(C, `({
+      names: occOf("srv-a").map(x => x.n),
+      hasLv: !!TIMELINE_STORE.forecast.lastView,
+      chunks: TIMELINE_STORE.forecast.chunks.length,
+      gen: occDisplayedGen(),
+      hint: occStatusHint(),
+      enHint: (() => { setLangPref("en"); const h = occStatusHint(); setLangPref("zh-CN"); return h; })(),
+      meta: document.getElementById("tlmeta")?.innerHTML || "",
+      calls: globalThis.__PLAN_CALLS,
+    })`);
+    ok(invRes.names.includes("run_keep") && !invRes.names.includes("near_v1") && !invRes.names.includes("far_v1"),
+      `invalid 须保留运行行并清除旧预测：${JSON.stringify(invRes)}`);
+    ok(!invRes.hasLv && invRes.chunks === 0 && invRes.gen === NOW && invRes.calls === 0,
+      `invalid 须立即清空 lastView/chunks 且不再盲目补拉：${JSON.stringify(invRes)}`);
+    has(invRes.hint, "排期校验未通过，等待重算", "conflict 提示应简洁克制：" + invRes.hint);
+    has(invRes.enHint, "Forecast validation failed", "英文 conflict 提示应同步配齐：" + invRes.enHint);
+    ok(!invRes.meta.includes("par_limited") && !invRes.meta.includes("空卡受限"), "invalid 不得展示旧 gap 摘要：" + invRes.meta);
+
+    // 紧接网络失败仍不得回填被 invalid 清掉的旧 lastView
+    run(C, `TIMELINE_STORE.error.plan = "offline"; TIMELINE_STORE.error.planGen = D.generated;`);
+    ok(!run(C, `occOf("srv-a").some(x => x.n === "far_v1")`), "invalid 后即便网络失败也绝不回填旧 lastView");
+
+    // reason = job_policy 文案区分
+    run(C, `D = {...D, occ_meta: {plan_version: "${"c".repeat(24)}", "srv-a": {plan_state: "invalid", reason: "job_policy"}}};`);
+    has(run(C, `occStatusHint()`), "排期规则已变，等待重算", "job_policy 应显示规则已变提示");
+    has(run(C, `(() => { setLangPref("en"); const h = occStatusHint(); setLangPref("zh-CN"); return h; })()`),
+      "Forecast policy changed", "英文 job_policy 提示应同步配齐");
+
+    // 恢复为有效新版本时恢复预测且提示清空；随后模拟 fullOcc(planComplete) 遇到 invalid 亦不得回填旧预测
+    run(C, `D = {...D, occ_meta: {plan_version: "${"d".repeat(24)}", "srv-a": {plan_state: "ready"}}, occ: {"srv-a": [${JSON.stringify(runRow())}, {p: "proj-a", n: "near_recovered", t0: D.generated + 3600, t1: D.generated + 7200, g: [0], st: "plan"}]}}; TIMELINE_STORE.error.plan = null;`);
+    ok(run(C, `occOf("srv-a").some(x => x.n === "near_recovered") && occStatusHint() === ""`),
+      "从 invalid 恢复为 ready 后应正常展示新预测且清空提示");
+    run(C, `
+      TIMELINE_STORE.fullOcc = {"srv-a": [${JSON.stringify(runRow())}, {p: "proj-a", n: "full_old_plan", t0: D.generated + 18 * 3600, t1: D.generated + 20 * 3600, g: [0], st: "plan"}]};
+      TIMELINE_STORE.fullMeta = {plan_version: "${"d".repeat(24)}", "srv-a": {plan_state: "ready"}};
+      TIMELINE_STORE.history.days = 7;
+      TIMELINE_STORE.history.dataGen = D.generated;
+      TIMELINE_STORE.forecast.planComplete = true;
+      D = {...D, generated: D.generated + 60, occ_meta: {plan_version: "${"9".repeat(24)}", "srv-a": {plan_state: "invalid", reason: "conflict"}}, occ: {"srv-a": [${JSON.stringify(runRow())}]}};
+    `);
+    ok(run(C, `occOf("srv-a").some(x => x.n === "run_keep") && !occOf("srv-a").some(x => x.n === "full_old_plan") && !TIMELINE_STORE.forecast.planComplete`),
+      "已缓存 fullOcc(planComplete) 遇 invalid 亦不得回填旧预测");
+
+    // plan_only 响应返回同代次 invalid（即使 D.occ_meta 仍为 ready）也立即清除旧预测与 lastView
+    const CP = accCtx(mkSnap(
+      {plan_version: "a".repeat(24), "srv-a": {plan_state: "ready"}},
+      {"srv-a": [runRow()]},
+    ), ADMIN_ME, "#/");
+    run(CP, `
+      globalThis.__STEP = 1;
+      globalThis.etagFetch = async () => ({
+        notModified: false,
+        body: globalThis.__STEP === 1
+          ? ${JSON.stringify(farBody("a".repeat(24), "far_ok"))}
+          : {occ: {}, occ_meta: {plan_version: "${"e".repeat(24)}", "srv-a": {plan_state: "invalid", reason: "conflict"}}, generated: D.generated, plan_only: true, plan_from: D.generated + 12 * 3600, plan_until: D.generated + 36 * 3600, plan_more: false},
+      });
+      TL.cfg.set("tl", "day"); TL.v = null; TLH = {hs: D.hosts, showHost: true};
+    `);
+    await run(CP, `loadOverviewOccPlan(36, {force: true})`);
+    ok(run(CP, `occOf("srv-a").some(x => x.n === "far_ok") && !!TIMELINE_STORE.forecast.lastView`), "首个分段应正常缓存");
+    run(CP, `globalThis.__STEP = 2;`);
+    await run(CP, `loadOverviewOccPlan(84, {force: true})`);
+    const rejRes = run(CP, `({names: occOf("srv-a").map(x => x.n), hasLv: !!TIMELINE_STORE.forecast.lastView, hint: occStatusHint()})`);
+    ok(rejRes.names.includes("run_keep") && !rejRes.names.includes("far_ok") && !rejRes.hasLv && rejRes.hint.includes("排期校验未通过"),
+      `plan_only 返回 invalid 须立即清旧预测/lastView 并提示：${JSON.stringify(rejRes)}`);
+
+    // 另一台不可见主机的 invalid 不得污染当前单机可见范围，且排除 plan_version 元字段
+    const CS = accCtx(mkSnap(
+      {plan_version: "f".repeat(24), "srv-a": {plan_state: "ready"}, "srv-hidden": {plan_state: "invalid", reason: "conflict"}},
+      {"srv-a": [runRow(), {p: "proj-a", n: "near_vis", t0: NOW + 3600, t1: NOW + 7200, g: [0], st: "plan"}]},
+    ), ADMIN_ME, "#/");
+    run(CS, `TLH = {hs: [D.hosts.find(h => h.id === "srv-a")], showHost: true};`);
+    ok(run(CS, `occOf("srv-a").some(x => x.n === "near_vis") && occStatusHint() === "" && occProjectionState().hasInvalid === false`),
+      "不可见主机的 invalid 不应影响当前可见主机");
+
+    // b) 全量可见主机合法 empty：立刻清除旧预测不回填 lastView，且无错误提示；多机部分 empty 不误清
+    const CE = accCtx(mkSnap(
+      {plan_version: "1".repeat(24), "srv-a": {plan_state: "ready"}},
+      {"srv-a": [runRow()]},
+    ), ADMIN_ME, "#/");
+    run(CE, `
+      globalThis.etagFetch = async () => ({notModified: false, body: ${JSON.stringify(farBody("1".repeat(24), "far_before_empty"))}});
+      TL.cfg.set("tl", "day"); TL.v = null; TLH = {hs: [D.hosts.find(h => h.id === "srv-a")], showHost: true};
+    `);
+    await run(CE, `loadOverviewOccPlan(36, {force: true})`);
+    ok(run(CE, `occOf("srv-a").some(x => x.n === "far_before_empty") && !!TIMELINE_STORE.forecast.lastView`),
+      "切到 empty 前应先缓存有效 lastView");
+    run(CE, `
+      D = {...D, generated: D.generated + 60, occ_meta: {plan_version: "${"2".repeat(24)}", "srv-a": {plan_state: "empty"}},
+        occ: {"srv-a": [${JSON.stringify(runRow())}]}};
+      TIMELINE_STORE.error.plan = "offline";
+      TIMELINE_STORE.error.planGen = D.generated;
+    `);
+    const empRes = run(CE, `({
+      names: occOf("srv-a").map(x => x.n),
+      hasLv: !!TIMELINE_STORE.forecast.lastView,
+      hint: occStatusHint(),
+      allEmpty: occProjectionState().allEmpty,
+    })`);
+    ok(empRes.allEmpty && empRes.names.includes("run_keep") && !empRes.names.includes("far_before_empty") && !empRes.hasLv && empRes.hint === "",
+      `合法 empty 须清除旧预测/lastView 且不弹错误提示：${JSON.stringify(empRes)}`);
+
+    // 多机：srv-a empty + srv-b 缺 occ_meta 但带 plan 行，不应误判 allEmpty
+    const CM = accCtx(mkSnap(
+      {"srv-a": {plan_state: "empty"}},
+      {"srv-a": [runRow()], "srv-b": [{p: "proj-a", n: "other_plan", t0: NOW + 3600, t1: NOW + 7200, g: [0], st: "plan"}]},
+    ), ADMIN_ME, "#/");
+    run(CM, `TLH = {hs: [{id: "srv-a"}, {id: "srv-b"}], showHost: true};`);
+    ok(run(CM, `occProjectionState().allEmpty === false && occOf("srv-b").some(x => x.n === "other_plan")`),
+      "部分主机 empty 且另一可见主机有未带元数据 plan 时不得误判 allEmpty");
+
+    // c) reused（hit / soft_throttled）：正常保留预测且 occStatusHint() 为空（严守 #1867）
+    for (const reason of ["hit", "soft_throttled"]) {
+      const CR = accCtx(mkSnap(
+        {plan_version: "3".repeat(24), "srv-a": {plan_state: "reused", reason}},
+        {"srv-a": [runRow(), {p: "proj-a", n: `plan_${reason}`, t0: NOW + 3600, t1: NOW + 7200, g: [0], st: "plan"}]},
+      ), ADMIN_ME, "#/");
+      run(CR, `TLH = {hs: [D.hosts.find(h => h.id === "srv-a")], showHost: true}; drawTimeline();`);
+      const rr = run(CR, `({
+        hasPlan: occOf("srv-a").some(x => x.n === "plan_${reason}"),
+        hint: occStatusHint(),
+        enHint: (() => { setLangPref("en"); const h = occStatusHint(); setLangPref("zh-CN"); return h; })(),
+        ctl: document.getElementById("tlctl")?.innerHTML || "",
+      })`);
+      ok(rr.hasPlan && rr.hint === "" && rr.enHint === "" && !rr.ctl.includes("重算") && !rr.ctl.includes("校验"),
+        `reused (${reason}) 须保留预测且不闪现故障提示：${JSON.stringify(rr)}`);
+    }
+
+    // e) 兼容无 plan_state、无 plan_t 旧快照不报错；网络失败且无 invalid/empty 时保留同范围 lastView
+    const CL = accCtx(mkSnap(
+      {"srv-a": {}},
+      {"srv-a": [runRow(), {p: "proj-a", n: "legacy_plan", t0: NOW + 3600, t1: NOW + 7200, g: [0], st: "plan"}]},
+    ), ADMIN_ME, "#/");
+    run(CL, `
+      globalThis.__FAIL_NET = false;
+      globalThis.etagFetch = async () => {
+        if (globalThis.__FAIL_NET) throw new Error("net");
+        return {notModified: false, body: {occ: {"srv-a": [{p: "proj-a", n: "legacy_far", t0: D.generated + 14 * 3600, t1: D.generated + 16 * 3600, g: [0], st: "plan"}]}, occ_meta: {"srv-a": {}}, generated: D.generated, plan_only: true, plan_from: D.generated + 12 * 3600, plan_until: D.generated + 36 * 3600, plan_more: true}};
+      };
+      TL.cfg.set("tl", "day"); TL.v = null; TLH = {hs: [D.hosts.find(h => h.id === "srv-a")], showHost: true};
+    `);
+    await run(CL, `loadOverviewOccPlan(36, {force: true})`);
+    run(CL, `occSource(); globalThis.__FAIL_NET = true; D = {...D, generated: D.generated + 60, occ_meta: {"srv-a": {}}, occ: {"srv-a": [${JSON.stringify(runRow())}]}};`);
+    await run(CL, `loadOverviewOccPlan(36, {force: true})`);
+    const netRes = run(CL, `({
+      names: occOf("srv-a").map(x => x.n),
+      hasLv: !!TIMELINE_STORE.forecast.lastView,
+      hint: occStatusHint(),
+      proj: occProjectionState(),
+    })`);
+    ok(netRes.proj.state === "unknown" && netRes.hasLv && netRes.names.includes("legacy_far") && netRes.hint.includes("未来排队取不到"),
+      `无 plan_state/plan_t 旧快照应兼容且网络失败保留同范围 lastView：${JSON.stringify(netRes)}`);
+  });
 };

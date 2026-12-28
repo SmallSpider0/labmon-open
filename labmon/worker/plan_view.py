@@ -143,6 +143,13 @@ def _components(states, homes):
     return P.shared_components(edges)
 
 
+def _policy_matches(meta, members):
+    """逐台核对策略。无策略允许双方都缺版本，读取出错则一律拒绝。"""
+    expected = meta.get("job_limits") or {}
+    return all(not st.get("job_limit_error") and expected.get(h) == st.get("job_limit_revision")
+               for h, st in members.items())
+
+
 def _candidate(h, st, members, now, offline):
     plan = st.get("plan") or {}
     meta = st.get("plan_meta") or {}
@@ -159,20 +166,21 @@ def _candidate(h, st, members, now, offline):
     at = P._num(meta.get("computed_at")) or 0
     inputs = meta.get("input_versions") or {}
     peers = st.get("plan_peers") or {}
-    if (any(v != members.get(k, {}).get("job_limit_revision") or members.get(k, {}).get("job_limit_error")
-            for k, v in (meta.get("job_limits") or {}).items()) or
-            any(k not in members or k in offline or (versioned and P._fin(t) and at - t > C.STATUS_STALE_S)
-            for k, t in inputs.items()) or
-            any(k not in members or k in offline or not _matches(members[k], row) for k, row in peers.items())):
+    if not _policy_matches(meta, members):
+        meta = dict(meta, complete=False, stale_reason="job_policy")
+    elif (any(k not in members or k in offline or (versioned and P._fin(t) and at - t > C.STATUS_STALE_S)
+              for k, t in inputs.items()) or
+          any(k not in members or k in offline or not _matches(members[k], row) for k, row in peers.items())):
         meta = dict(meta, complete=False, stale_reason="peer_stale")
-    fresh = (not at or now - at <= 2 * C.FORECAST_EVERY) and meta.get("stale_reason") != "peer_stale"
+    valid = meta.get("stale_reason") not in ("peer_stale", "job_policy")
+    fresh = valid and (not at or now - at <= 2 * C.FORECAST_EVERY)
     if P._fin(meta.get("horizon_end")) and meta["horizon_end"] < now:
         fresh = False
     authority = meta.get("planner_host") == h if versioned else claims
     waiting = not versioned and any(P._fin(w.get("start")) for w in st.get("waiting") or ())
     rank = (authority, fresh, bool(meta.get("complete")), versioned, shared and not versioned, waiting,
             P._num(meta.get("planner_epoch")) or 0, at, h)
-    if not fresh and meta.get("stale_reason") != "peer_stale":
+    if not fresh and valid:
         meta = dict(meta, stale_reason="stale")
     elif fresh and not authority and (versioned or len(members) > 1):
         meta = dict(meta, complete=False, stale_reason="no_fc")
@@ -272,15 +280,21 @@ def _project_member(st, leader, own, meta, live, versions, private=None):
     return out
 
 
+def same_run(planned, t0):
+    """推演起点按秒取整。只在核对同名运行时允许舍入差，区间相交仍精确判断。"""
+    start = planned.get("t0")
+    return not (P._fin(start) and P._fin(t0) and abs(start - t0) > 1)
+
+
 def _conflict(projected, skews):
-    """检查同机半开区间。允许普通拼卡，整机或整卡独占不能与另一行相交。"""
+    """返回首个独占冲突的来源。run 有缓存运行行，live 只有实时占用。"""
     intervals = []
-    def add(job, target, idx, skew):
+    def add(job, target, idx, skew, source):
         start, end = job.get("t0"), P._rel_t1(job)
         if not P._fin(start) or not P._fin(end) or end <= start or job.get("hold") or P.is_hold(job.get("name")):
             return
         cards = [i if type(i) is int else idx[i] for i in job.get("gpus") or () if type(i) is int or i in idx]
-        intervals.append((start - skew, end - skew, target, cards, job.get("excl")))
+        intervals.append((start - skew, end - skew, target, cards, source, job.get("excl")))
 
     for h, st in projected.items():
         idx = {g["uuid"]: g["i"] for g in (st.get("info") or {}).get("gpus") or () if "uuid" in g and "i" in g}
@@ -288,25 +302,34 @@ def _conflict(projected, skews):
         for ln in _lanes(st):
             for job in ln.get("jobs") or ():
                 if job.get("run"):
-                    actual = live.pop(row_key(ln, job), None)
+                    key = row_key(ln, job)
+                    actual = live.get(key)
                     if actual:
-                        job = dict(job, **actual)
-                add(job, job.get("host") or h, idx, P.plan_skew(job, skews.get(h, 0)))
+                        if not same_run(job, actual.get("t0")):
+                            continue
+                        job = dict(job, **live.pop(key))
+                    add(job, h, idx, skews.get(h, 0), "run")
+                else:
+                    add(job, job.get("host") or h, idx, P.plan_skew(job, skews.get(h, 0)), "plan")
         for job in live.values():
-            add(job, h, idx, skews.get(h, 0))
+            add(job, h, idx, skews.get(h, 0), "live")
     if not any(x[-1] for x in intervals):
-        return False
+        return None
     occupied, exclusive = {}, {}
-    for start, end, h, cards, mode in sorted(intervals, key=lambda x: x[0]):
+    for start, end, h, cards, source, mode in sorted(intervals, key=lambda x: x[0]):
         for i in [None] + cards:
             slot = h, i
             locked = mode == "host" if i is None else mode in ("gpu", "host")
-            if (occupied if locked else exclusive).get(slot, 0) > start:
-                return True
-            occupied[slot] = max(occupied.get(slot, 0), end)
+            prev = (occupied if locked else exclusive).get(slot)
+            if prev and prev[0] > start:
+                if "plan" not in (source, prev[1]):
+                    return "run-run"
+                return (prev[1] if source == "plan" else source) + "-plan"
+            if slot not in occupied or occupied[slot][0] < end:
+                occupied[slot] = end, source
             if locked:
-                exclusive[slot] = end
-    return False
+                exclusive[slot] = end, source
+    return None
 
 
 def _project_component(members, winner, meta, offline, skews):
@@ -325,17 +348,17 @@ def _project_component(members, winner, meta, offline, skews):
             if key[1]:
                 live.add(key)
         live.update(key for key in unavailable_rows(st) if key[1])
-    projected = {h: _project_member(st, leader, h == winner, meta, live, versions, private.get(h))
-                 for h, st in members.items()}
-    expected = meta.get("job_limits") or {}
-    if any(st.get("job_limit_error") or expected.get(h) != st.get("job_limit_revision") for h, st in members.items()):
-        meta = dict(meta, complete=False, stale_reason="job_policy")
-        return {h: _project_member(st, leader, False, meta, live, versions) for h, st in members.items()}
-    if (len(members) > 1 or leader.get("plan_meta")) and _conflict(projected, skews):
-        # 拒绝整份冲突排期，保留真实占用和待办，不从落选版本找替代行。
-        meta = dict(meta, complete=False, stale_reason="conflict")
-        projected = {h: _project_member(st, leader, False, meta, live, versions) for h, st in members.items()}
-    return projected
+    if _policy_matches(meta, members):
+        projected = {h: _project_member(st, leader, h == winner, meta, live, versions, private.get(h))
+                     for h, st in members.items()}
+        if not (len(members) > 1 or leader.get("plan_meta")) or not _conflict(projected, skews):
+            return projected
+        reason = "conflict"
+    else:
+        reason = "job_policy"
+    # 整版拒绝，保留真实占用和待办，不从落选版本找替代行。
+    meta = dict(meta, complete=False, stale_reason=reason)
+    return {h: _project_member(st, leader, False, meta, live, versions) for h, st in members.items()}
 
 
 def project(states, homes=None, offline=(), skews=None, *, superseded=()):

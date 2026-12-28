@@ -725,6 +725,8 @@
   "home_tl_plan_budget_tip": "Last forecast: {ts} ({age} ago) · Hit time budget; reusing the last complete plan",
   "home_tl_plan_old": "{host}: plan is {age} old",
   "home_tl_plan_old_tip": "Last forecast: {ts} ({age} before snapshot)",
+  "home_tl_plan_invalid": "Forecast validation failed; awaiting recalculation",
+  "home_tl_plan_invalid_policy": "Forecast policy changed; awaiting recalculation",
   "home_tl_gap_par": "{host}: par={par} limits ≥1 idle GPU ({t0} → {t1})",
   "home_tl_gap_par_tip": "{host} · {t0} → {t1} ({dur})\nOne limited queue hit par={par}, keeping at least 1 GPU idle with no other runnable job ({cards} GPUs total, {idle} idle in plan). par applies only to that queue, not the whole host or all idle GPUs.",
   "home_tl_leg_gap_par": "par-limited idle",

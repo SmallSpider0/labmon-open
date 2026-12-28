@@ -5245,12 +5245,17 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
     visible = {k: v for k, v in raw.items() if (k in slots if is_pool_id(k) else str(k) in hosts)}
     if meta is not None:
         from . import overview as OV
-        entries = PV.hosts(snap.get("hosts") or [])
-        summaries: dict = {h["id"]: summary for h in entries
-                           if h.get("id") in visible and not is_pool_id(h["id"])
-                           and (summary := OV.occ_meta(h, visible[h["id"]]))}
-        versions = {v for h in entries if h.get("id") in summaries
-                    and (v := PV.version(h.get("status") or {}))}
+        # 先按完整分量选版，再只汇总可见物理机。分窗裁剪不改变计划状态。
+        summaries: dict = {}
+        versions = set()
+        for h in PV.hosts(snap.get("hosts") or []):
+            hid = h.get("id")
+            if hid not in hosts or is_entry(hid):
+                continue
+            if summary := OV.occ_meta(h, visible.get(hid, [])):
+                summaries[hid] = summary
+                if version := PV.version(h.get("status") or {}):
+                    versions.add(version)
         if versions:
             summaries["plan_version"] = next(iter(versions)) if len(versions) == 1 else PV.protocol.digest(sorted(versions))
         if summaries:

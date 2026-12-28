@@ -57,7 +57,7 @@ from .probe_source import standalone as standalone_source
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, cached_json, file_sig, last_probe_path as _last_probe_path, load_json, probe_cleared_map as _cleared_map, project_state_lock as _project_state_lock, save_json, snapshot, state_dir, valid_probe_ts as _valid_probe_ts, write_atomic
 from .worker.measure import UNACCT_FIELDS
-from .worker.pure import JOB_LIMIT_CODES, job_policy, clean_dep_pairs, list_key, norm_path, override_hit, path_key, plan_skew, probe_hashes
+from .worker.pure import JOB_LIMIT_CODES, job_policy, clean_dep_pairs, list_key, norm_path, override_hit, path_key, probe_hashes
 from .worker.sched import dur_tier
 from .worker.pure import JOINT_ERRORS, joint_spec, DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, crash_views, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
@@ -2466,8 +2466,8 @@ def _private_plan(lane: dict, jobs: list[dict], entry: dict, project: str) -> No
     for job in jobs:
         if job["status"] in ("running", "queued"):
             row = plans.get(job["id"])
-            if row and job["status"] == "queued" and (skew := plan_skew(row, offset)):
-                row = dict(row, **{k: row[k] - skew for k in ("t0", "t1") if row.get(k) is not None})
+            if row and job["status"] == "queued":
+                row = PV.queued_times(row, offset)
             job["plan"] = row
 
 
@@ -3082,8 +3082,10 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
             for j in ln.get("jobs") or ():
                 if q.get("joint") and not j.get("run") and j.get("host") not in consumers:
                     continue
-                if j.get("run") or j["name"] not in plans:
+                if j.get("run"):
                     plans[j["name"]] = j
+                elif j["name"] not in plans:
+                    plans[j["name"]] = PV.queued_times(j, PV.clock_skew(e))
     wait_items = [w for w in wait_items if w.get("code") not in JOB_LIMIT_CODES]
     agg = aggregate_lane_waiting(wait_items, shared=True)
     out.update(waiting=agg["wait"], dep=agg["dep"], head=agg["head"], bad=agg["bad"], cycles=agg["cycles"],

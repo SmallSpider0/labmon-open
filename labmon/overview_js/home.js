@@ -2676,7 +2676,7 @@ function createTimelineStore() {
     running: {byHost: {}, gen: null, lastAt: 0},
     forecast: {
       chunks: [], untilH: 0, until: 0, more: false, end: null,
-      gen: null, dataGen: null, planVersion: null, planComplete: false,
+      gen: null, dataGen: null, planVersion: null, basePlanVer: null, planComplete: false,
       lastAt: 0, lastView: null, person_colors: null,
     },
     fullOcc: null,
@@ -2783,7 +2783,7 @@ function tlStoreResetPlan({keepLastView = false, bumpReq = true} = {}) {
   const prevLv = keepLastView ? st.forecast.lastView : null;
   st.forecast = {
     chunks: [], untilH: 0, until: 0, more: false, end: null,
-    gen: null, dataGen: null, planVersion: null, planComplete: false,
+    gen: null, dataGen: null, planVersion: null, basePlanVer: null, planComplete: false,
     lastAt: st.forecast.lastAt, lastView: prevLv, person_colors: null,
   };
   st.planMeta = null;
@@ -2866,13 +2866,102 @@ function tlStoreIngestRunning(rawOcc, {gen, lastAt = 0} = {}) {
   if (changed) st.revision++;
   return changed;
 }
+// 当前时间线可见物理机 ID 集合（无递归纯读取，不调 occOf/tlVisibleState/groupHostsByPool）
+function occVisibleHostIds() {
+  const raw = TLH && Array.isArray(TLH.hs) ? TLH.hs : (Array.isArray(D?.hosts) ? D.hosts : null);
+  if (!raw) return null;
+  const pFilter = TLH?.showHost && TL_POOL ? TL_POOL : "";
+  const allIds = new Set(), filtered = pFilter ? new Set() : null;
+  for (const h of raw) {
+    if (!h?.id || isPoolId(h.id)) continue;
+    allIds.add(h.id);
+    if (!filtered) continue;
+    if (pFilter === "__other__" ? !h.pool_id : h.pool_id === pFilter) filtered.add(h.id);
+  }
+  return filtered && filtered.size > 0 ? filtered : allIds;
+}
+// 汇总当前可见主机在 occ_meta 中的整体投影状态（排除 plan_version，兼容缺 plan_state/plan_t 旧快照）
+function occProjectionState(meta = D?.occ_meta, fallbackOcc = D?.occ) {
+  const src = meta && typeof meta === "object" ? meta : null;
+  if (!src) return {state: "unknown", reason: null, invalidReason: null, hasInvalid: false, allEmpty: false, count: 0, stated: 0};
+  const hostFilter = occVisibleHostIds();
+  const rawOcc = fallbackOcc && typeof fallbackOcc === "object" ? fallbackOcc : null;
+  let count = 0, stated = 0, emptyCount = 0, invalidReason = null, hasUnmetaPlan = false;
+  const check = hid => {
+    if (!hid || hid === "plan_version" || isPoolId(hid)) return;
+    const entry = src[hid];
+    if (!entry || typeof entry !== "object") {
+      const rows = rawOcc?.[hid];
+      if (Array.isArray(rows) && rows.some(occIsPlan)) hasUnmetaPlan = true;
+      return;
+    }
+    count++;
+    const ps = entry.plan_state;
+    if (ps == null || ps === "") return;
+    stated++;
+    if (ps === "invalid") {
+      if (!invalidReason || (invalidReason === "job_policy" && entry.reason === "conflict")) {
+        invalidReason = entry.reason || "conflict";
+      }
+    } else if (ps === "empty") {
+      emptyCount++;
+    }
+  };
+  if (hostFilter) {
+    for (const hid of hostFilter) check(hid);
+  } else {
+    for (const hid of Object.keys(src)) check(hid);
+  }
+  if (invalidReason) {
+    return {state: "invalid", reason: invalidReason, invalidReason, hasInvalid: true, allEmpty: false, count, stated};
+  }
+  if (emptyCount > 0 && stated === count && emptyCount === count && !hasUnmetaPlan) {
+    return {state: "empty", reason: null, invalidReason: null, hasInvalid: false, allEmpty: true, count, stated};
+  }
+  return {state: stated ? "ok" : "unknown", reason: null, invalidReason: null, hasInvalid: false, allEmpty: false, count, stated};
+}
+function occEffectiveMeta(base = null) {
+  const st = TIMELINE_STORE;
+  const dMeta = D?.occ_meta && typeof D.occ_meta === "object" ? D.occ_meta : null;
+  const dGen = finiteNum(D?.generated), dExp = occExplicitPlanVersion(dMeta);
+  if (base?.meta && typeof base.meta === "object" && base.meta !== dMeta) {
+    const bGen = finiteNum(base.gen);
+    if (bGen != null && dGen != null && bGen > dGen) return base.meta;
+  }
+  if (dMeta) {
+    const dProj = occProjectionState(dMeta);
+    if (dProj.hasInvalid || dProj.allEmpty) return dMeta;
+  }
+  if (st.planMeta && typeof st.planMeta === "object" && st.metaOwner === currentOccOwner()) {
+    const pGen = st.forecast.dataGen ?? st.forecast.gen;
+    const pExp = occExplicitPlanVersion(st.planMeta);
+    const verMatch = dExp == null || pExp === dExp || (st.forecast.basePlanVer !== undefined && dExp === st.forecast.basePlanVer);
+    if (pGen === D?.generated && verMatch) {
+      const pProj = occProjectionState(st.planMeta);
+      if (pProj.hasInvalid || pProj.allEmpty) return st.planMeta;
+    }
+  }
+  return dMeta || (base?.meta && typeof base.meta === "object" ? base.meta : {});
+}
 function occMetaSource() {
   const gen = D.generated, who = tlStoreSyncOwner(), st = TIMELINE_STORE;
+  const dMeta = (D.occ_meta && typeof D.occ_meta === "object") ? D.occ_meta : null;
+  const dExp = occExplicitPlanVersion(dMeta);
+  if (dMeta) {
+    const dProj = occProjectionState(dMeta);
+    if (dProj.hasInvalid || dProj.allEmpty) return dMeta;
+  }
   const fullGen = st.history.dataGen ?? st.history.gen;
-  if (st.fullOcc && st.metaOwner === who && fullGen === gen && st.fullMeta) return st.fullMeta;
+  if (st.fullOcc && st.metaOwner === who && fullGen === gen && st.fullMeta
+      && (dExp == null || occExplicitPlanVersion(st.fullMeta) === dExp)) {
+    return st.fullMeta;
+  }
   const planGen = st.forecast.dataGen ?? st.forecast.gen;
-  if (st.forecast.chunks.length && st.metaOwner === who && planGen === gen && st.planMeta) return st.planMeta;
-  return (D.occ_meta && typeof D.occ_meta === "object") ? D.occ_meta : {};
+  if (st.forecast.chunks.length && st.metaOwner === who && planGen === gen && st.planMeta
+      && (dExp == null || occExplicitPlanVersion(st.planMeta) === dExp)) {
+    return st.planMeta;
+  }
+  return dMeta || {};
 }
 const occMetaOf = hid => {
   const m = occMetaSource()[hid];
@@ -2906,7 +2995,7 @@ function occMetaItems(hs, range, now) {
   const out = [];
   for (const h of hs || []) {
     const m = occMetaOf(h.id);
-    if (!m) continue;
+    if (!m || m.plan_state === "invalid") continue;
     const host = hostShort(h);
     if (typeof m.plan_t === "number" && Number.isFinite(m.plan_t) && m.plan_t > 0) {
       const age = Math.max(0, (Number.isFinite(now) ? now : m.plan_t) - m.plan_t);
@@ -2965,12 +3054,14 @@ function occFullMatchesGen(gen = D.generated) {
 function occPlanAligned(srcGen, srcMeta = null) {
   const fc = TIMELINE_STORE.forecast;
   if (!fc.chunks.length) return false;
+  const proj = occProjectionState(srcMeta);
+  if (proj.hasInvalid || proj.allEmpty) return false;
   const genOk = (fc.dataGen != null && srcGen != null)
     ? fc.dataGen === srcGen
     : (fc.dataGen == null && fc.gen === srcGen);
   if (!genOk) return false;
   const srcExp = occExplicitPlanVersion(srcMeta);
-  if (fc.planVersion != null && srcExp != null && fc.planVersion !== srcExp && fc.planVersion !== String(fc.dataGen ?? fc.gen)) {
+  if (fc.planVersion != null && srcExp != null && fc.planVersion !== srcExp) {
     return false;
   }
   return true;
@@ -2981,7 +3072,10 @@ function occUsingFull() {
   if (!(st.history.days > base || st.forecast.planComplete)) return false;
   if (occFullMatchesGen(D.generated)) return true;
   if (occNeedDays() > base && st.history.days > base) return true;
-  if (st.forecast.planComplete && occNeedPlanH() > occBasePlanHours()) return true;
+  const dProj = occProjectionState(D.occ_meta);
+  const dg = finiteNum(st.history.dataGen), tg = finiteNum(D.generated);
+  const dRejected = (dProj.hasInvalid || dProj.allEmpty) && (dg == null || tg == null || tg >= dg);
+  if (!dRejected && st.forecast.planComplete && occNeedPlanH() > occBasePlanHours()) return true;
   return false;
 }
 function occCurrentBase() {
@@ -3006,6 +3100,8 @@ function occCurrentBase() {
 function occCoveredPlanH() {
   const baseH = occBasePlanHours(), st = TIMELINE_STORE;
   if (!Number.isFinite(baseH)) return Infinity;
+  const proj = occProjectionState(occEffectiveMeta());
+  if (proj.hasInvalid || proj.allEmpty) return baseH;
   if (st.fullOcc && st.forecast.planComplete && occFullMatchesGen(D.generated)) return Infinity;
   if (occPlanAligned(D.generated, D.occ_meta) && st.forecast.untilH > baseH) {
     return st.forecast.more ? st.forecast.untilH : Infinity;
@@ -3092,12 +3188,13 @@ function occBaseSnapSame(a, b) {
   return true;
 }
 function tlStoreMaterialize(baseOcc, baseGen = null, opts = {}) {
-  const st = TIMELINE_STORE, fc = st.forecast, useChunks = !!opts.useChunks;
+  const st = TIMELINE_STORE, fc = st.forecast, stripPlans = !!opts.stripPlans;
+  const useChunks = !stripPlans && !!opts.useChunks;
   const effBaseGen = baseGen ?? D.generated ?? null;
   // 兜底防御：严禁把不同 generated 代次的 baseOcc 与未来分段拼接（#1618）
   const chunks = useChunks && fc.chunks.length && !(fc.dataGen != null && effBaseGen != null && fc.dataGen !== effBaseGen)
     ? fc.chunks : [];
-  const viewKey = `${st.visibilityVersion}|${effBaseGen}|${opts.planVersion || ""}|${chunks.length}|${chunks.length ? fc.until : ""}|${opts.fromFull ? 1 : 0}`;
+  const viewKey = `${st.visibilityVersion}|${effBaseGen}|${opts.planVersion || ""}|${chunks.length}|${chunks.length ? fc.until : ""}|${opts.fromFull ? 1 : 0}|${stripPlans ? 1 : 0}`;
   const baseSnap = occBaseSnapOf(baseOcc);
   const prev = st._view;
   if (prev && prev.key === viewKey && prev.baseOcc === baseOcc && occBaseSnapSame(prev.baseSnap, baseSnap)) return prev.occ;
@@ -3115,11 +3212,13 @@ function tlStoreMaterialize(baseOcc, baseGen = null, opts = {}) {
     const hHist = st.history.byHost[hid] || [];
     const hRun = st.running.byHost[hid] || [];
     const kept = occDedupeRows(hid, [...hHist, ...hRun]).slice();
-    for (const x of baseOcc?.[hid] || []) {
-      if (!occIsPlan(x)) continue;
-      // 同代次下 baseOcc 中落入已有分段 [minFrom, maxUntil) 的 plan 条（含首屏 pinned 保底）跳过，避免双份
-      if (chunks.length && typeof x.t0 === "number" && x.t0 >= minFrom && x.t0 < maxUntil) continue;
-      kept.push(x);
+    if (!stripPlans) {
+      for (const x of baseOcc?.[hid] || []) {
+        if (!occIsPlan(x)) continue;
+        // 同代次下 baseOcc 中落入已有分段 [minFrom, maxUntil) 的 plan 条（含首屏 pinned 保底）跳过，避免双份
+        if (chunks.length && typeof x.t0 === "number" && x.t0 >= minFrom && x.t0 < maxUntil) continue;
+        kept.push(x);
+      }
     }
     for (const ch of chunks) {
       const add = ch.occ?.[hid];
@@ -3138,6 +3237,30 @@ function tlStoreMaterialize(baseOcc, baseGen = null, opts = {}) {
 function occSource() {
   tlStoreSyncOwner();
   const st = TIMELINE_STORE, base = occCurrentBase();
+  const effMeta = occEffectiveMeta(base);
+  const proj = occProjectionState(effMeta, base.occ);
+  if (proj.hasInvalid || proj.allEmpty) {
+    if (st.forecast.chunks.length || st.forecast.lastView || st.forecast.planComplete
+        || st.coverage.untilH > 0 || st.coverage.planComplete) {
+      const keepMeta = st.planMeta && st.planMeta === effMeta ? {
+        meta: st.planMeta, gen: st.forecast.gen, dataGen: st.forecast.dataGen,
+        planVersion: st.forecast.planVersion, basePlanVer: st.forecast.basePlanVer,
+      } : null;
+      tlStoreResetPlan({keepLastView: false, bumpReq: true});
+      if (keepMeta) {
+        st.planMeta = keepMeta.meta;
+        st.forecast.gen = keepMeta.gen;
+        st.forecast.dataGen = keepMeta.dataGen;
+        st.forecast.planVersion = keepMeta.planVersion;
+        st.forecast.basePlanVer = keepMeta.basePlanVer;
+      }
+    }
+    return tlStoreMaterialize(base.occ, base.gen, {
+      useChunks: false, stripPlans: true, fromFull: base.fromFull,
+      days: base.fromFull ? st.history.days : (D.occ_days || 0),
+      planVersion: occPlanVersion(effMeta, base.gen),
+    });
+  }
   if (base.fromFull && base.planComplete) {
     return tlStoreMaterialize(base.occ, base.gen, {
       useChunks: false, fromFull: true, days: st.history.days, planVersion: st.forecast.planVersion,
@@ -3170,6 +3293,8 @@ function occSource() {
 }
 function occDisplayedGen() {
   const st = TIMELINE_STORE, base = occCurrentBase();
+  const proj = occProjectionState(occEffectiveMeta(base), base.occ);
+  if (proj.hasInvalid || proj.allEmpty) return base.gen;
   if (base.fromFull && base.planComplete) return base.gen;
   if (occPlanAligned(base.gen, base.meta)) return st.forecast.dataGen ?? st.forecast.gen ?? base.gen;
   if (occNeedPlanH() > occBasePlanHours() && st.forecast.lastView?.occ && !base.fromFull) {
@@ -3188,6 +3313,11 @@ function occStaleAgeText(oldGen) {
 }
 function occStatusHint() {
   const st = TIMELINE_STORE;
+  const proj = occProjectionState(occEffectiveMeta());
+  if (proj.hasInvalid) {
+    const key = proj.invalidReason === "job_policy" ? "member.home_tl_plan_invalid_policy" : "member.home_tl_plan_invalid";
+    return `<span class="sm mut">${esc(t(key))}</span>`;
+  }
   const baseDays = D.occ_days || OCC_MAX_DAYS;
   const needDays = occNeedDays();
   const needHist = needDays > baseDays;
@@ -3195,7 +3325,7 @@ function occStatusHint() {
   if (st.error.full && needHist && (!st.fullOcc || st.history.days < needDays) && (st.error.fullDays || 0) >= needDays) {
     return `<span class="sm mut">${esc(t("member.home_tl_err_days", {n: needDays}))}</span>`;
   }
-  const planFailed = needFar && (
+  const planFailed = needFar && !proj.allEmpty && (
     (st.error.plan && occNeedPlanH() > occCoveredPlanH())
     || (st.error.full && st.forecast.planComplete && !occFullMatchesGen(D.generated))
   );
@@ -3267,7 +3397,17 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
       cur.error.full = null;
       cur.error.fullGen = null;
       cur.error.fullDays = 0;
-      if (complete) {
+      const bodyProj = occProjectionState(bodyMeta, bodyOcc);
+      if (bodyProj.hasInvalid || bodyProj.allEmpty) {
+        const prevDExp = occExplicitPlanVersion(D.occ_meta);
+        tlStoreResetPlan({keepLastView: false, bumpReq: true});
+        cur.planMeta = bodyMeta;
+        cur.forecast.gen = hasRespGen ? respGen : gen;
+        cur.forecast.dataGen = respGen;
+        cur.forecast.planVersion = pVer;
+        cur.forecast.basePlanVer = prevDExp;
+        cur._view = null;
+      } else if (complete) {
         // 完整快照已覆盖全量未来推演：原子替换 forecast 并递增 req，作废在途 plan_only 避免回写污染
         tlStoreResetPlan({keepLastView: false, bumpReq: true});
         cur.forecast.planComplete = true;
@@ -3279,6 +3419,7 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
         cur.coverage.planComplete = true;
         cur.coverage.end = cur.forecast.end;
       } else {
+        if (cur.planMeta && !cur.forecast.chunks.length) cur.planMeta = null;
         cur._view = null;
       }
       tlStoreSyncColors();
@@ -3363,6 +3504,21 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
       if (expectedGen != null && respGen !== expectedGen) {
         return await syncWholeSnapshot();
       }
+      const respProj = occProjectionState(respMeta, body.occ || {});
+      if (respProj.hasInvalid || respProj.allEmpty) {
+        const prevDExp = occExplicitPlanVersion(D.occ_meta);
+        const effGen = respGen ?? expectedGen;
+        tlStoreResetPlan({keepLastView: false, bumpReq: false});
+        cur.planMeta = respMeta;
+        cur.forecast.gen = effGen;
+        cur.forecast.dataGen = effGen;
+        cur.forecast.planVersion = occPlanVersion(respMeta, effGen, body);
+        cur.forecast.basePlanVer = prevDExp;
+        cur.metaOwner = who;
+        cur._view = null;
+        cur.revision++;
+        return true;
+      }
       if (sameGen && expectedPlanVer != null && respExpVer != null && respExpVer !== expectedPlanVer) {
         return await syncWholeSnapshot();
       }
@@ -3441,9 +3597,11 @@ function ensureOverviewOcc(range = null) {
   const baseH = occBasePlanHours();
   const needH = Number.isFinite(baseH) ? occNeedPlanH(range) : baseH;
   const needFar = Number.isFinite(baseH) && needH > baseH;
+  const proj = occProjectionState(occEffectiveMeta());
+  const planBlocked = proj.hasInvalid || proj.allEmpty;
   if (base != null && base < OCC_MAX_DAYS) {
     const need = occNeedDays();
-    const refreshFullComplete = !!(st.fullOcc && st.forecast.planComplete && (needFar || need > base) && !occFullMatchesGen(gen));
+    const refreshFullComplete = !planBlocked && !!(st.fullOcc && st.forecast.planComplete && (needFar || need > base) && !occFullMatchesGen(gen));
     const wantDays = refreshFullComplete ? Math.max(need, st.history.days) : need;
     if ((need > base || refreshFullComplete)
         && !(st.fullOcc && st.history.days >= wantDays && occFullMatchesGen(gen))
@@ -3454,7 +3612,7 @@ function ensureOverviewOcc(range = null) {
       });
     }
   }
-  if (Number.isFinite(baseH) && !(st.fullOcc && st.forecast.planComplete)) {
+  if (!planBlocked && Number.isFinite(baseH) && !(st.fullOcc && st.forecast.planComplete)) {
     if (needH > occCoveredPlanH()
         && !(st.error.plan && st.error.planGen === gen)
         && !(st.inFlight.planProm && st.inFlight.planH >= needH && st.inFlight.planReqGen === gen)) {
@@ -4222,7 +4380,8 @@ function cardRow(h, g, view, y, hh, c, farLine = "", vpDataRev = "", entryRev = 
   let s = `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
   s += tlFarLineSvg(farLine, y, hh, c);
   if (g) {
-    const gap = occGapClip(occMetaOf(h.id)?.gap, D.generated);
+    const m = occMetaOf(h.id);
+    const gap = m?.plan_state === "invalid" ? null : occGapClip(m?.gap, D.generated);
     if (gap && c.win(gap.t0, gap.t1)) {
       if (c.vwin(gap.t0, gap.t1)) c.seen.add("occ_gap_par");
       const gx = c.cl(gap.t0), gw = Math.max(2, c.cl(gap.t1) - gx);

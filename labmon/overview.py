@@ -3066,7 +3066,7 @@ def _occ_run_end(j: dict, planned: dict, t0: float, now: float) -> tuple[float, 
     if not EP.is_running_phase(j.get("phase")):
         return minimum, {"ph": j["phase"]}
     # 沿用旧计划时同名任务可能已经重跑。
-    if _fin(planned.get("t0")) and abs(planned["t0"] - t0) > 1:
+    if not PV.protocol.same_run(planned, t0):
         planned = {}
     pt1 = _rel_t1(planned)
     prog = j.get("prog") or {}
@@ -3139,13 +3139,32 @@ def occ_meta(host: dict, rows: list) -> dict:
     st = host.get("status") or {}
     plan = st.get("plan") or {}
     t = plan.get("t")
-    if t is None or not _fin(t) or t <= 0:
+    meta: dict = {}
+    if isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and t > 0:
+        meta["plan_t"] = t
+        if plan.get("reuse") == "budget":
+            meta["reuse"] = "budget"
+        if gap := _par_gap(st, rows, t):
+            meta["gap"] = gap
+    projection = st.get("plan_meta")
+    if not projection:
+        return meta
+    reason = projection.get("stale_reason")
+    if reason in PV.INVALID_REASONS:
+        meta.update(plan_state="invalid", reason=reason)
+    elif reason in ("hit", "soft_throttled"):
+        meta.update(plan_state="reused", reason=reason)
+    elif reason in ("peer_stale", "budget", "no_fc", "stale"):
+        meta.update(plan_state="incomplete", reason=reason)
+    elif reason == "legacy" and not meta:
         return {}
-    meta = {"plan_t": t}
-    if plan.get("reuse") == "budget":
-        meta["reuse"] = "budget"
-    if gap := _par_gap(st, rows, t):
-        meta["gap"] = gap
+    elif projection.get("complete") is False:
+        meta["plan_state"] = "incomplete"
+    else:
+        # 按落机后的完整时间线判定。共享车道在发布机上，实际排期可能全部落在别处。
+        future = any(r.get("st") == "plan" for r in rows) or any(
+            not w.get("shared") and _fin(w.get("start")) for w in st.get("waiting") or ())
+        meta["plan_state"] = "ready" if future else "empty"
     return meta
 
 
