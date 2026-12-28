@@ -1868,7 +1868,7 @@ def project_list(who: U.Ident) -> dict:
             except (ConfigError, OSError):
                 title = pid
         state = "已归档" if pid in archived else _project_state(p)
-        rows.append({"id": pid, "title": title, "owner": owner, "state": state})
+        rows.append({"id": pid, "title": title, "owner": owner, "state": state, "alerts": int(p.get("alerts") or 0)})
         if U.full_view(who):
             rows[-1].update(U.project_permissions(who, pid), archived=pid in archived)
             if pid in archived:

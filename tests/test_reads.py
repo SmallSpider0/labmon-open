@@ -21,6 +21,7 @@ from fixtures import NO_HOSTS, board, host_entry, host_table_rows, make_token, r
 from tests.sizes import MediumTest, SmallTest  # noqa: E402
 
 from labmon import __main__ as M  # noqa: E402
+from labmon import api  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import serve as SV  # noqa: E402
@@ -260,6 +261,23 @@ class ReadsTest(MediumTest):
         for fmt in paths:
             self.assertEqual(self._request(who, fmt.format("p1"))[0], 200, fmt)
 
+    def test_project_list_alerts(self):
+        for name in ("amy", "bob"):
+            make_token(name, role="user", scopes=("read",))
+        PJ.set_owner("p1", "bob", "测试")
+        PJ.put_config("mine", 'id = "mine"\n', owner="amy")
+        # 保留夹具中分别发给用户和代理的告警，仅用户告警计入总览。
+        self.snap(jobs=[], lanes=[], groups=[])
+        self.glob(projects=SV.Overview([SV.Project("p1"), SV.Project("mine")]).proj_info())
+        member = U.Ident("amy", "user", frozenset({"read"}), "token", "test")
+        admin = U.Ident("boss", "admin", member.scopes, "token", "test")
+        rows = api.project_list(U.read_viewer(admin, "all"))["data"]
+        other = next(row for row in rows if row["id"] == "p1")
+        self.assertEqual((other["state"], other["alerts"], other["readonly"]), ("空闲", 1, True))
+        self.assertEqual(api.project_list(admin)["data"], [])
+        mine = api.project_list(U.read_viewer(member, "all"))["data"]
+        self.assertEqual([(row["id"], row["alerts"]) for row in mine], [("mine", 0)])
+
     def test_project_list(self):
         make_token("amy", role="user", scopes=("read",))
         who = U.Ident("amy", "user", frozenset({"read"}), "token", "test")
@@ -289,7 +307,7 @@ class ReadsTest(MediumTest):
         self.assertNotIn("私人标题", out)
         self.assertNotIn("不可见", out)
         self.assertEqual(json.loads(run(cmd + ["--json"])[1]),
-                         [{"id": "p1", "title": "示例", "owner": "amy", "state": "在跑"}])
+                         [{"id": "p1", "title": "示例", "owner": "amy", "state": "在跑", "alerts": 1}])
         self.assertEqual([p["id"] for p in self._request(admin, "/api/projects")[1]["data"]], ["other"])
         self.glob(projects=[{"id": "p1", "lanes": [{"unfinished": 1, "run": 0}]}])
         self.assertIn("等待", run(cmd)[1])

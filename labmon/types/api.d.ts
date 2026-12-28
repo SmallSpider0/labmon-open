@@ -493,6 +493,19 @@ export interface ProjectTotals {
   by_gpu?: readonly {gpu: string; gpu_h: number}[];
 }
 
+// GET /api/projects 的 data 项。管理员全景另含权限和归档信息。
+export interface ProjectListItem {
+  id: string;
+  title: string;
+  owner: string | null;
+  state: string;
+  alerts: number;
+  readonly?: boolean;
+  can_manage?: boolean;
+  archived?: boolean;
+  revision?: string;
+}
+
 export interface ProjectAlertItem {
   key: string;
   msg: string;
