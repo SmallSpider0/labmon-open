@@ -280,12 +280,22 @@ def worker_alerts(w: dict, e: dict, t: float, rec: dict, *, paused: bool) -> lis
     return out
 
 
+def tmp_space_notice(space: dict) -> Notice:
+    free = f"{space['free']:.1f}"
+    if "quota" in space:
+        return notice("tmp_host_free", quota=f"{space['quota']:.1f}", free=free)
+    return notice("tmp_free", free=free)
+
+
 def _worker_detail(kind: str, ev: AlertEvent, e: dict, w: dict, t: float) -> Notice:
     elapsed = dur_notice(t - ev.since)
     if ev.phase == "recover":
         return notice("alert_dur", elapsed=elapsed)
     if kind == "disk_gate":
-        return notice("alert_tmp_detail" if e["status"]["disk_gate"].get("tmp") else "alert_work_detail", elapsed=elapsed)
+        gate = e["status"]["disk_gate"]
+        if gate.get("tmp_space"):
+            return notice("alert_tmp_space", detail=tmp_space_notice(gate["tmp_space"]), elapsed=elapsed)
+        return notice("alert_tmp_detail" if gate.get("tmp") else "alert_work_detail", elapsed=elapsed)
     if kind == "slow":
         age = dur_notice(e.get("age", t - ev.since))
         return notice("alert_slow_age", age=age)

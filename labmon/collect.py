@@ -52,7 +52,7 @@ from . import util
 from .caps import HostCaps, caps_of_entry, host_caps, supports
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_PAD_S, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, host_quiet_offline, hosts_file, is_shared_host, norm_host_short, parse_time, pick_color, pools, reg_key, sched, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import state_file as fleet_state_file, worker_fresh
-from .health import LEASE_WARN_H, job_needs_gpu, lease_end, link_step
+from .health import LEASE_WARN_H, job_needs_gpu, lease_end, link_step, tmp_space_notice
 from .probe_source import standalone as standalone_source
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, cached_json, file_sig, last_probe_path as _last_probe_path, load_json, probe_cleared_map as _cleared_map, project_state_lock as _project_state_lock, save_json, snapshot, state_dir, valid_probe_ts as _valid_probe_ts, write_atomic
@@ -1515,6 +1515,8 @@ def _attach_worker_summary(h: dict, hd: dict, w_hosts: dict) -> None:
                     hd["disk_gate"] = True
                     if dg.get("tmp"):
                         hd["disk_tmp"] = True
+                        if dg.get("tmp_space"):
+                            hd["tmp_space"] = dg["tmp_space"]
                     break
 
 
@@ -4328,7 +4330,10 @@ def _storage(cfg: dict, snap: dict, glob_snap: dict, t: float) -> None:
         low = bool(dg.get("on")) or (free is not None and warn_gb and free < warn_gb * GIB) or (quota_gb and wb is not None and wb >= 0.85 * quota_gb * GIB)
         if not low:
             continue
-        if dg.get("tmp"):
+        if dg.get("tmp_space"):
+            short = i18n.notice("disk_tmp_space", host=sw.get("label") or hid, detail=tmp_space_notice(dg["tmp_space"]))
+            full = str(short)
+        elif dg.get("tmp"):
             short = i18n.notice("disk_tmp", host=sw.get("label") or hid)
             full = f"{short}；请检查本地临时盘的 inode 余量和写权限"
         elif dg.get("on"):

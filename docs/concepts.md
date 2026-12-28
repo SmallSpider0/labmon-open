@@ -163,7 +163,7 @@
 | 151 | 客户端分发、自动更新 | `dist.wheel` / `install_sh` / `skill_sync` | [→](concepts/access.md#c151) |
 | 152 | 页面身份裁剪 | `users.me` | [→](concepts/access.md#c152) |
 | 153 | 共享盘用量扫描、默认公共目录 | `worker.pure.project_root`、worker `Disk`、`disk.low_limit` / `_alerts` | [→](concepts/access.md#c153) |
-| 154 | 本地盘开机以来新写入扫描 | worker `rootfs_info`、`LocalDisk` | [→](concepts/access.md#c154) |
+| 154 | 本地盘开机以来新写入扫描与临时盘有效余量 | worker `rootfs_info`、`LocalDisk` | [→](concepts/access.md#c154) |
 | 155 | 本地盘新写入汇总与提示文案 | `fleet.local_writes`、`fleet.lw_text` | [→](concepts/access.md#c155) |
 | 156 | 本地盘可视化画法 | `lwBar`、`lwSegs`、`lwVal`、`lwBlock`、`lwHeat` | [→](concepts/ui.md#c156) |
 | 157 | 共享盘增长关注档 | `diskHeat`、`heatTag`、`heatNum` | [→](concepts/ui.md#c157) |
@@ -194,7 +194,7 @@
 | 182 | 独立主机跨机历史转送与隔离 | `overview._keep_usage` + `overview._hist_payload` 经 `overview.fetch` `put` 下发 `hist_shared.json` | [→](concepts/worker.md#c182) |
 | 183 | 临时盘与工作盘准入闸门（含滞回） | `worker/measure.py` `MeasureMixin.disk_events` | [→](concepts/worker.md#c183) |
 | 184 | 独立主机本地工作盘扫描、成员分组 | worker `worker/disk.py` `WorkDisk` | [→](concepts/access.md#c184) |
-| 185 | 自管本地缓存/临时目录清理 | `Worker.expire_scratch` | [→](concepts/worker.md#c185) |
+| 185 | 自管本地缓存/临时目录清理 | `Worker.expire_scratch`、`Worker._clear_scratch` | [→](concepts/worker.md#c185) |
 | 186 | 外部主机双入口配置 | `exthost.py`、`account.js` | [→](concepts/fleet.md#c186) |
 | 187 | 逐卡显存估算、归属与外部占卡 | `worker.amd.process_rows` / `worker.keepalive.gpu_owners` / `worker.measure.unacct_vram` | [→](concepts/worker.md#c187) |
 | 188 | WSL2 环境检测与 `/mnt/[a-z]/` 9p 路径预警 | `worker/pure.py` `is_wsl_mnt` / `wsl_mnt_warn` | [→](concepts/worker.md#c188) |

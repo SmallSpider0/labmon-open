@@ -891,7 +891,7 @@ def host_defaults(h: dict) -> dict:
     if raw_until is not None and raw_until != "":
         if parse_time(str(raw_until)) is None:
             raise ConfigError(f"主机 {hid} 的 lease_until「{raw_until}」认不出：写成 2026-12-01 18:00 这样")
-    for k, pos in (("disk_warn_gb", False), ("disk_stop_gb", False), ("disk_quota_gb", True),
+    for k, pos in (("disk_warn_gb", False), ("disk_stop_gb", False), ("tmp_stop_gb", False), ("disk_quota_gb", True),
                    ("cpu_quota", True), ("mem_quota_gb", True), ("vram_quota_gb", True), ("mps_vram_gb", True)):
         _check_num(hid, k, h.get(k), positive=pos)
     for k in ("allow_outside_root", "allow_shared_gpu", "quiet_offline"):

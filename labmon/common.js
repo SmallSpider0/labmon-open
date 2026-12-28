@@ -1562,6 +1562,11 @@ function platformFaultNotes(hosts) {
     `<div>${esc(h.label || h.id)}${sep}${esc(t("common.plat_fault_lbl"))} (${esc(platformFaultText(h))})</div>`).join("")}</div>` : "";
 }
 function diskGateWhy(gate, fallback) {
+  const space = gate?.tmp_space;
+  if (space) {
+    const free = space.free.toFixed(1);
+    return space.quota != null ? t("common.hst_tmp_host_free", {free, quota: space.quota.toFixed(1)}) : t("common.hst_tmp_free", {free});
+  }
   return gate?.tmp ? t("common.hst_disk_tmp") : gate?.why || fallback;
 }
 function hostState(h, now) {
@@ -1641,7 +1646,7 @@ function hostState(h, now) {
   if ((st?.overrides || []).some(o => o.kind === "drain") || h?.draining) drainWhys.push(t("common.hst_drain_why"));
   if (st?.gate?.on || h?.mem_gate) drainWhys.push(t("common.hst_mem_gate"));
   const dg = st?.disk_gate?.on ? st.disk_gate : h?.work_disk?.disk_gate;
-  if (dg?.on || h?.disk_gate) drainWhys.push(diskGateWhy(dg?.on ? dg : {tmp: h?.disk_tmp}, t("common.hst_disk_gate")));
+  if (dg?.on || h?.disk_gate) drainWhys.push(diskGateWhy(dg?.on ? dg : {tmp: h?.disk_tmp, tmp_space: h?.tmp_space}, t("common.hst_disk_gate")));
   if (drainWhys.length) {
     return {code: "draining", label: t("common.hst_drain"), cls: "b-warn", dot: "var(--warn)", detail: drainWhys[0], tip: drainWhys.join("\n")};
   }

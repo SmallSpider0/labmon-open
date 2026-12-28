@@ -106,6 +106,7 @@ class _HostTraits(_HostId, storage.HostStorage, total=False):
     allow_outside_root: bool
     disk_warn_gb: float | None
     disk_stop_gb: float | None
+    tmp_stop_gb: float | None
     disk_quota_gb: float | None
     cpu_quota: float | None
     mem_quota_gb: float | None

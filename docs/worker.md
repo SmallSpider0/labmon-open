@@ -187,7 +187,7 @@ plot_all|python plot.py                    # gpus=0 est_min=5 after=eval_s42,eva
 
 ### 本地目录与本地依赖
 
-- 任务与单元启动时导出 `LABMON_SCRATCH`（`/tmp/labmon/jobs/<项目>/<任务>`，成功后删、失败保留）与 `LABMON_CACHE`（`/tmp/labmon/cache/<项目>`）；续租与容器重启会清空它们。
+- 任务与单元启动时导出 `LABMON_SCRATCH`（`/tmp/labmon/jobs/<项目>/<任务>`，成功后删除，普通失败保留。清单任务因 ENOSPC 失败时立即复测临时盘，提交失败结果后回收本任务临时目录，保留共享日志）与 `LABMON_CACHE`（`/tmp/labmon/cache/<项目>`）；续租与容器重启会清空它们。
 - 行尾 `needs=a,b`（支持变量与通配符）声明文件依赖。缺失且命令不会自补（无 `[ -f … ] ||`）时暂停放行，分别提示缺少的共享盘文件和本地文件。写成 `needs=本地<共享盘主副本` 时，缺失则后台拷贝（写 `.part` 原子改名，记 `stage` 事件），主副本尚无则成功后回拷（`publish` 事件，不删主副本）。
 - 每 5 分钟将待跑任务现有的本地文件写入 `status.json` 的 `local.jobs`。本地临时目录和共享挂载点嵌套时，按真实路径匹配最深的目录，同根按共享盘处理。共享数据和本地缓存一起声明时，只按本地文件判断能否恢复。`needs=$LABMON_PUBLIC/datasets/demo` 在独立机按本地依赖处理，在共享挂载点内按共享依赖处理。
 - **本地盘开机以来新写入**：容器根盘为带配额 overlay 时按根盘已用准确度量，否则仅扫 `/tmp/labmon`。后台限速（1000 IOPS）只扫描开机后变动目录，归并至前三级路径记入 `storage.wrote`（借用机从借入时刻起算）；同步采集容器私有 `/dev/shm` 已用与总量（`shm_total < 2 GiB` 且跑多卡任务时提示防 NCCL SHM `SIGBUS`）。看板汇总为 `lw`，超 1 GiB 时续租/关机/换人前须勾选确认（详见 [fleet.md「本地盘」](fleet.md#本地盘)）。
