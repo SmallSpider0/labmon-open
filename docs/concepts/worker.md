@@ -36,7 +36,7 @@
 ### 45. 等待放行请求：清单解析、行尾提示与任务构造
 
 - **唯一实现（全量）**：`worker.pure.parse_job_lines` / `parse_jobs` / `job_body` / `job_hints` / `NAME_RE` / `normalize_hold`；worker `queue.row_hints` / `job_of` / `queue_req` / `job_cmd` / `first_rows` / `env_path`、`Worker.prep`
-- **口径**：**等待放行请求：清单解析、行尾提示与任务构造**：清单行解析统一在 `worker.pure`（未写 `gpus=` 且 `vram=0` 自动视作 `ngpu=0`；`normalize_hold` 按名称清除占位任务的用卡、独占、拼卡与成组要求），真放行、`fit` 与 `worker.ops` 共用。
+- **口径**：**等待放行请求：清单解析、行尾提示与任务构造**：`job_hints` 只从尾注读取一次 `scratch=`，缺省 0 GiB。清单行解析统一在 `worker.pure`（未写 `gpus=` 且 `vram=0` 自动视作 `ngpu=0`；`normalize_hold` 按名称清除占位任务的用卡、独占、拼卡与成组要求），真放行、`fit` 与 `worker.ops` 共用。
 
 <a id="c46"></a>
 ### 46. 并行清单与并发窗口
@@ -109,8 +109,8 @@
 <a id="c99"></a>
 ### 99. 准入判断 `place`、资源快照与可分配余量
 
-- **唯一实现（全量）**：`worker.pure.job_spec`、`worker.sched.place`（`_place`、`_card_avail_cap`、`gpu_cpu_flex`、`busy_cards`、`card_free`、`ram_free`、`cpu_free`、`cpu_room_for`、`cpu_free_for`）、`fit_snapshot`、`Worker.snapshot` / `mem_room` / `cpu_room`、`sim_snapshot`、`common.intruders`
-- **口径**：**准入判断 `place`、资源快照与可分配余量**：真放行、`fit`、单机推演与共享积压推演共用唯一 `place(x, S, t, pre)`。`sim_snapshot` 保持 `total` 只反映持久上限不因瞬态 `other` 缩水、`free` 对齐真放行 `eff_free` 消除幽灵显存且嵌套幂等；当前退让由 `keep_owner=True` 严格拦截 `S["owner"]`；`_card_avail_cap` 防 `vram_cap + keep` 双扣。
+- **唯一实现（全量）**：`worker.pure.job_spec`、`worker.sched.place`（`_place`、`scratch_block`、`scratch_fields`、`_card_avail_cap`、`gpu_cpu_flex`、`busy_cards`、`card_free`、`ram_free`、`cpu_free`、`cpu_room_for`、`cpu_free_for`）、`fit_snapshot`、`Worker.snapshot` / `mem_room` / `cpu_room`、`sim_snapshot`、`common.intruders`
+- **口径**：**准入判断 `place`、资源快照与可分配余量**：真放行、`fit`、单机推演与共享积压推演共用唯一 `place(x, S, t, pre)`。`Worker.sample_scratch` 后台调用 `disk.scratch_used`，同时记录扫描当轮的有效余量。`scratch_room` 按扫描时与当前余量的较小值加回仍在跑的同卷实测，结果不低于当前余量。`scratch_fields` 按发布行号写旁表，`scratch_block` 统一判暂存预算与等待码。`sim_snapshot` 保持 `total` 只反映持久上限不因瞬态 `other` 缩水、`free` 对齐真放行 `eff_free` 消除幽灵显存且嵌套幂等；当前退让由 `keep_owner=True` 严格拦截 `S["owner"]`；`_card_avail_cap` 防 `vram_cap + keep` 双扣。
 
 <a id="c100"></a>
 ### 100. 容器不可回收内存与页面内存五段拆分
@@ -254,7 +254,7 @@
 - **口径**：**读写拥塞嫌疑判定**：在跑任务已超同类历史 `SLOW_RATIO` 倍且共享盘慢时仅记一次 `io_suspect` 事件，同共享盘物理机归并不重复累加。
 
 <a id="c134"></a>
-### 134. `cpus=`/`io=` 提示、线程环境变量与纯 CPU 绑核
+### 134. `cpus=`/`io=`/`scratch=` 提示、线程环境变量与纯 CPU 绑核
 
 - **唯一实现（全量）**：worker `hints`、`job_cpus`、`cpu_cap`、`cpu_env`（`THREAD_VARS`）、`alloc_master_port`、`Worker._cpu_affinity_pool` / `_pick_cpu_affinity`；页面 `hintText` / `estText`（overview_js/home.js）
 - **口径**：**`cpus=`/`io=` 提示、线程环境变量与纯 CPU 绑核**：开跑导出 `LABMON_CPUS` 与线程变量（多卡按 `max(1, n // ngpu)` 分摊，含 `NUMEXPR_NUM_THREADS`，并预分 `LABMON_MASTER_PORT`）；真实 Linux CFS 配额另扣安全留白，未绑 `cpuset` 的纯 CPU 任务错峰 `sched_setaffinity`（触发 `cpu_shrink` 时同步收窄绑核上限）。
@@ -323,7 +323,7 @@
 ### 183. 临时盘与工作盘准入闸门（含滞回）
 
 - **唯一实现（全量）**：`worker/measure.py` `MeasureMixin.disk_events`（`DISK_WARN_GB`、`DISK_STOP_GB`、`DISK_HYST_GB`）、`worker/core.py` `place`；看板 `collect._storage`；脱敏 `disk.public_disk_gate`；页面 `diskGateWhy`（common.js）、`workDiskAlertState` / `alertsOf`（overview_js/core.js）
-- **口径**：**临时盘与工作盘准入闸门（含滞回）**：POSIX 主机检查 `/tmp` 有效余量、inode 和可写性。低于 `tmp_stop_gb` 暂停接新，回升到恢复线才解除字节限制。未配置时 worker 按[临时盘容量](../schema.md)限制停止线与恢复增量。独立机另查工作盘配额与剩余空间（`DISK_WARN_GB=20`、`DISK_STOP_GB=10`、滞回 `DISK_HYST_GB=2`）并记 `disk_gate` 事件。任一触发即暂停本机接新，共享和联合队列仍由健康主机认领。看板 `collect._storage` 生成 `disk_low:<hid>:<root>` 告警，前端由 `workDiskAlertState`/`alertsOf` 统一展示。
+- **口径**：**临时盘与工作盘准入闸门（含滞回）**：`measure.tmp_limits` 为闸门和暂存预算提供同一条停止线。POSIX 主机检查 `/tmp` 有效余量、inode 和可写性。低于 `tmp_stop_gb` 暂停接新，回升到恢复线才解除字节限制。未配置时 worker 按[临时盘容量](../schema.md)限制停止线与恢复增量。独立机另查工作盘配额与剩余空间（`DISK_WARN_GB=20`、`DISK_STOP_GB=10`、滞回 `DISK_HYST_GB=2`）并记 `disk_gate` 事件。任一触发即暂停本机接新，共享和联合队列仍由健康主机认领。看板 `collect._storage` 生成 `disk_low:<hid>:<root>` 告警，前端由 `workDiskAlertState`/`alertsOf` 统一展示。
 
 <a id="c185"></a>
 ### 185. 自管本地缓存/临时目录清理

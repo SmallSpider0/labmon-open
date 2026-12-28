@@ -84,6 +84,25 @@ class GangPureTest(SmallTest):
         self.assertIsNone(self.m.place(self.job("y", gang="g2", vram=30.0), S, self.NOW)[0])             # g2 再来抢不走
         self.assertEqual(set(S["gholds"]), {"x"})
 
+    def test_scratch_yields_only_when_group_fits(self):
+        gangs = {("p", g): {"at": self.NOW + 600, "local": {}} for g in ("g1", "g2")}
+        S = dict(self.snap([self.card(0)], gangs=gangs), scratch_room=176, scratch_margin=20)
+        low = self.job("y", gang="g2", scratch=90)
+        high = self.job("x", gang="g1", scratch=90)
+        self.m.place(low, S, self.NOW)
+        self.assertEqual(set(S["gholds"]), {"y"})
+        S["jobs"].append(dict(self.ran("r", [], 0, None), scratch=70))
+        self.assertFalse(self.m.place(high, S, self.NOW)[2])
+        self.assertEqual((S["code"], set(S["gholds"])), ("scratch", {"y"}))
+        S["jobs"].clear()
+        for x, code, holder in ((dict(high, gang=None), "scratch", "y"),
+                                (dict(high, scratch=157), "nofit_scratch", "y"),
+                                (dict(high, ram=100), "scratch", "y"),
+                                (high, "gang_hold", "x"), (low, "scratch", "x")):
+            cards, _, res = self.m.place(x, S, self.NOW)
+            self.assertEqual((cards, res, S["holds"]), (None, False, {}))
+            self.assertEqual((S["code"], set(S["gholds"])), (code, {holder}))
+
     # ---- 推演：同组的一起开跑 ----
     def q(self, key, jobs, project="p"):
         return {"key": key, "kind": "queue", "project": project, "allowed": None, "since": self.NOW, "jobs": jobs}
@@ -328,7 +347,14 @@ class GangHostsTest(LargeTest):
         self.assertEqual(self.o.running, {})
         self.assertTrue(self.waiting(self.o)["B"][1].startswith("成组 ddp：资源已留好"))
 
+    def test_barrier_drops_old_hold_without_gpu_sample(self):
+        with mock.patch.object(self.t, "gpu_sample_ok", return_value=False):
+            self._check_barrier_drops_old_hold()
+
     def test_barrier_drops_old_hold(self):
+        self._check_barrier_drops_old_hold()
+
+    def _check_barrier_drops_old_hold(self):
         # A 在 t 上为 B 留着 60 GiB 内存（B 等 o 上的 X 跑完，tag heavy=1）；排在前面（优先）的 C 也要 60 GiB，被这份预留挡住（主机 100 GiB），
         # 等满上限成了屏障，A 回填不下、让位：这一轮没重新留，旧预留就该放掉（gang.json 不再写 ready），下一轮 C 开得了跑。
         # gang_recheck 不能把让位的旧预留又刷成这一轮的，否则 C 一直被挡、B 就绪后 A 还先开跑（Codex 审查）

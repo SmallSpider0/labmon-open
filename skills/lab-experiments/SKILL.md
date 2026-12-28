@@ -21,6 +21,7 @@ Skip snapshot hashing and step-by-step confirmations.
 实验会话只用项目权限。遇到 403 先核对项目和算力授权，禁止自动切换管理员令牌或使用 `--as-maintainer`。收到运维代操作提醒时按[告警处理](alerts.md#changes-made-on-the-dashboard)核对，避免重复提交。
 
 - Queue formal training, eval and batches via `labmon queue` and watch with `labmon wait` (incl. personal, non-SSH, Colab). Only seconds-long checks run directly. Never bypass errors silently. Report labmon defects, friction or suggestions via `labmon report` [here](#reporting-labmon-issues-and-suggestions); never use `gh issue create`.
+- 临时文件写入 `$LABMON_SCRATCH`。需要大空间时在行尾写一次 `# scratch=90`（单任务峰值 GiB，非负，默认 0）。共享清单先确认消费者支持 `scratch1`。
 - Respect `$LABMON_CPUS` for threads and workers. Reserve `cpus=0` for near-idle watchers.
 - Stop jobs only via `labmon queue kill`, never SSH. Manage lists, `.env` and frozen shared claims (`--force`) via [queue commands](lists.md#commands). Never edit `.txt`/`.env` or delete `.failed` manually.
 - Never rename jobs, change tags or split lists to evade estimates, OOM, stale peaks or alerts. Follow [alerts.md](alerts.md). After slimming jobs run `labmon worker reset-hist`; add `--dur` only for stale durations.

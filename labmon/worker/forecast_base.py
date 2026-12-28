@@ -176,6 +176,8 @@ def _call_durk(fn, k, model=None):
 
 def _cap_sub(code):
     """将 place 受阻 code 映射为静态容量归因子类（#920）。"""
+    if code in ("scratch", "nofit_scratch"):
+        return "scratch"
     if code in ("ram", "ram_est", "nofit_ram"):
         return "ram"
     if code in ("cpu", "cpu_est", "nofit_cpu"):

@@ -1274,8 +1274,8 @@ def _shared_stats(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dic
     return out
 
 
-_WAIT_BLOCKED_STATES = frozenset(("dep_fail", "miss", "lease", "nofit", "dep", "paused"))
-_WAIT_BLOCKED_PRIO = {"dep_fail": 0, "miss": 1, "lease": 2, "nofit": 3, "dep": 4, "paused": 5}
+_WAIT_BLOCKED_STATES = frozenset(("dep_fail", "miss", "lease", "nofit", "nofit_scratch", "dep", "paused"))
+_WAIT_BLOCKED_PRIO = {"dep_fail": 0, "miss": 1, "lease": 2, "nofit": 3, "nofit_scratch": 3, "dep": 4, "paused": 5}
 
 
 def _list_pk(root: str | None, queue: str | None) -> str:
@@ -1511,6 +1511,13 @@ def _card_limits(st: dict) -> list:
     caps = (st.get("room") or {}).get("vram_cap") or {}
     return [_card_cap(dict(total=v, vram_cap=_num_or_none(caps.get(c.get("uuid")))))
             if (v := _num_or_none(c.get("total"))) else 0 for c in _sched_gpus(st)]
+
+
+def scratch_guard(hosts: Collection[str], entries: dict) -> dict:
+    """旧消费者会忽略尾注。清单正文只在远端可见时，由写入端在锁内逐行检查。"""
+    if not hosts or any(WP.SCRATCH_CAP not in ((entries.get(h, {}).get("status") or {}).get("caps") or ()) for h in hosts):
+        return {"scratch_unsupported": True}
+    return {}
 
 
 def limit_context(project: str, hosts: dict, pm: dict, entries: dict) -> dict:

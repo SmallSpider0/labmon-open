@@ -435,6 +435,8 @@ def validate_line(line: str, *, is_pool: bool = False) -> dict:
     if len(parsed) != 1 or parsed[0][0] != name:
         raise QueueError(400, f"任务行语法无法被 worker 解析：{clean[:60]}")
     job = WQ.job_of(*parsed[0])
+    if job.get("scratch_error"):
+        raise QueueError(400, str(job["scratch_error"]))
     if is_pool and job.get("gang"):
         raise QueueError(400, f"共有算力池清单不支持成组任务（gang=）：{name}")
     return {"name": name, "cmd": cmd, "line": clean, "job": job}
@@ -1698,12 +1700,20 @@ def per_host_ready(project: str, target: dict, snap: dict) -> bool:
 
 def job_limits(project: str, target: dict, snap: dict, items: list[dict] | None = None) -> dict:
     pm = CF.pools()
-    if not any(pc.get("max_job_min") for pc in pm.values()):
+    scratch = any(it["job"].get("scratch") for it in items or ())
+    limited = any(pc.get("max_job_min") for pc in pm.values())
+    if items is not None and not (limited or scratch):
         return {}
+    src = target.get("shared") or WP.source_of(target["host"])
     hosts = execution_hosts(project, target, snap, pm)
     entries = {e["id"]: e for e in snap.get("hosts") or ()}
-    if not hosts:
+    if not hosts and src and (limited or scratch):
         raise QueueError(409, "当前没有获授权的执行主机")
+    guard = PO.scratch_guard(hosts, entries) if scratch or items is None else {}
+    if scratch and guard:
+        raise QueueError(409, WP.SCRATCH_UPGRADE)
+    if not limited:
+        return guard
     try:
         spec = PO.limit_context(project, hosts, pm, entries)
 
@@ -1715,7 +1725,7 @@ def job_limits(project: str, target: dict, snap: dict, items: list[dict] | None 
                 minutes = job.get("est_min")
                 if minutes and not WP.is_hold(item["name"]) and not sched.accepts_job(spec["job_limit"], job, minutes):
                     raise CF.ConfigError("任务没有同时满足硬件与单格时长上限的主机，请核实 est_min 或改投其他池")
-        return spec
+        return {**spec, **guard}
     except CF.ConfigError as exc:
         raise QueueError(409, str(exc)) from exc
 

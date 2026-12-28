@@ -149,6 +149,8 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 
 AMD 主机按 `rocm_gpu` 判断调度能力。整卡显存可读但进程查询失败时，GPU 和整机独占任务继续等待。常规 CPU 任务可照常放行。页面展示 `ROCm` 标识与 `amd-smi` 异常短码（`cli_missing`、`timeout`、`invalid`、`process_unavailable`、`identity_unverified`、`mixed_backend`、`borrow_unsupported`），缺利用率显示「利用率暂不可用」，旧卡表标「上次采样」且不作当前可用容量。详见[采样条件](worker.md#gpu-绑卡与整数卡号)。
 
+清单行尾写 `# scratch=90` 可为单个任务申请 90 GiB 暂存空间。「等暂存空间」会随在跑任务结束重试。「暂存空间不足」请检查临时盘余量或改用容量更大的主机。两种等待都允许小任务继续放行。详见[任务预算](worker.md#资源提示)。
+
 <!-- BEGIN:HOST_CAPS_MATRIX -->
 | 功能（`FEATURE_NEEDS`） | 自用集群机 | 组员自动机 | 同盘借来机 | 换人借用机 | 公共独立 SSH | 个人 Agent Mac | 个人共享 Win | 外租独立机 | 算力池成员 | Colab 临时机 | Colab(Agent) | Colab 池实例 | AMD Linux | AMD Win | AMD 缺进程 |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -188,6 +190,7 @@ AMD 主机按 `rocm_gpu` 判断调度能力。整卡显存可读但进程查询�
 | `keepalive` worker 自动 GPU 保活 | ✓ | — | ✓ | ✓ | — | — | — | — | ✓ | — | — | — | — | — | — |
 | `disk_scan_shared` 共享盘用量扫描 | ✓ | — | — | ✓ | — | — | — | — | ✓ | — | — | — | — | — | — |
 | `disk_scan_work` 本机工作盘扫描与闸门 | — | — | — | — | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | ✓ | ✓ |
+| `scratch1` 任务暂存预算 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `scratch_expire` 过期单格临时目录自动回收 | — | — | — | — | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | ✓ | ✓ |
 | `worker_ctrl` 远程启停 / 限流 worker | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `worker_alert` worker 持续异常推送 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — | ✓ | ✓ | ✓ |

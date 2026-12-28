@@ -17,6 +17,8 @@ _ERRORS = (ValueError, OSError, subprocess.TimeoutExpired, QC.QueueError, U.Deni
 _REASONS = {
     "per_host": WP.PER_HOST_UPGRADE,
     "header": "清单 per_host 声明非法或重复",
+    "scratch": WP.SCRATCH_UPGRADE,
+    "scratch_invalid": WP.SCRATCH_INVALID,
     "busy": "有认领、未决启动、冻结或未核验结果",
     "changed": "登记或资格已变化，请重新预览",
     "path": "清单、环境或状态目录冲突或越界",
@@ -158,6 +160,7 @@ class _Scan:
                 ctx = PO.limit_context(project, elig["hosts"], self.pm, self.hosts)
             except CF.ConfigError as exc:
                 unready = str(exc)
+        ctx.update(PO.scratch_guard(elig["hosts"], self.hosts))
         return dict(elig=elig, owner=owner, epoch=epoch, limits=limits, context=ctx, target_pools=ids, unready=unready)
 
     def prepare(self, row: dict) -> dict | None:

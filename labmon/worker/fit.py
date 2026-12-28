@@ -63,6 +63,8 @@ def fit_snapshot(st):
              "ram_src": (j.get("est") or {}).get("ram_src"), "ram_shrunk": j.get("ram_shrunk"),
              **({"ram_no_shrink": True} if _S.ram_job_oom_locked(j, mem_info) else {}),
              "ngpu": len(j.get("gpus") or []), "use": j.get("use") or {}, "cards": 0.0} for i, j in enumerate(st.get("running") or [])]
+    for i, j in enumerate(jobs):
+        j["scratch"] = (room.get("scratch") or {}).get(str(i), 0.0)
     by = {j["name"]: j for j in jobs}
     ka = _K.ka_reclaim_vram(st)
     gp = [dict(g, _j=by.get(g.get("job")) if g.get("owner") == "job" else None)
@@ -85,7 +87,8 @@ def fit_snapshot(st):
               **({"hw_free": max(0.0, min(g["free"] - rkeep.get(g["uuid"], 0.0) + ka.get(g["uuid"], 0.0), vram_caps[g["uuid"]] if vram_caps.get(g["uuid"]) else 1e18))}
                  if g.get("free") is not None else {}),
               "free": (room.get("gpus") or {}).get(g["uuid"], g.get("free") or 0.0) + ka.get(g["uuid"], 0.0)} for g in info.get("gpus") or []]
-    return {"cards": cards, "gpu_blocked": bool(info.get("gpu_blocked")), "ngpus": len(cards), "os": info.get("os"), "limit": mem_info.get("limit"),
+    return {"scratch_room": room.get("scratch_room") if _C.SCRATCH_CAP in (st.get("caps") or ()) else None,
+            "scratch_margin": room.get("scratch_margin"), "cards": cards, "gpu_blocked": bool(info.get("gpu_blocked")), "ngpus": len(cards), "os": info.get("os"), "limit": mem_info.get("limit"),
             "gpu_pause": (",".join(str(c["i"]) for c in paused), pause_note) if pause_note else None,
             "mem_anon": mem_info.get("anon"), "oom_kill": mem_info.get("oom_kill"),
             "ram_oom_cool": _S.ram_in_oom_cool(room, st.get("t")), "ram_shrink_off": room.get("ram_shrink_off"),
@@ -601,7 +604,7 @@ def fit_list(p, root, jobs, project, hosts):
                 fh.why = _P.per_host_wait(limit, used)
                 return None
             r, e, x = fh.req(q, n, c, None)
-            if joint and not host_can_hold(fh.st, q["shared"], q["project"], key, n, now=now, dur_min=x.get("cut"), joint_q=q):
+            if joint and not host_can_hold(fh.st, q["shared"], q["project"], key, n, now=now, dur_min=x.get("cut"), joint_q=q, scratch=x.get("scratch")):
                 return None
             say, why = fh.open(r, e, x, now)
             if say:

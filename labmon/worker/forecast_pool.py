@@ -39,6 +39,10 @@ def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None, dead_
         p, rsm, rows, s0, is_par = q.get("project"), q.get("row_since") or {}, [], float(q.get("since") or 0), (q.get("par") or 1) > 1
         for x in js:
             hd, opt = bool(x.get("hold")), {}
+            if x.get("scratch"):
+                opt["sc"] = x["scratch"]
+            if x.get("scratch_error"):
+                opt["se"] = x["scratch_error"]
             if x.get("admit_min") is not None:
                 opt["am"] = x["admit_min"]
             fl = (("h" if hd else "") + ("s" if x.get("share_gpu") else "") + ("V" if _S.is_hint_src(x.get("src")) else "")
@@ -137,7 +141,8 @@ def _unpack_priv(h_id, priv, V, now):
             cu_f = float(cu) if _fin(cu) else (du_f * _C.DUR_MARGIN if du_f is not None else None)
             fd = lambda ds: [("%s/%s" % (x[0], x[1]) if x[0] != proj else str(x[1])) for x in (ds or ()) if isinstance(x, (list, tuple)) and len(x) >= 2]
             cr_f = _norm_cr_spec(opt.get("cr")) if (not hd and ng > 0) else None
-            base = {"admit_min": opt.get("am"), "ngpu": 0 if hd else ng, "vram": vr, "src": "提示值" if "V" in fl else "历史",
+            base = {"scratch": opt.get("sc", 0.0), **({"scratch_error": opt["se"]} if "se" in opt else {}),
+                    "admit_min": opt.get("am"), "ngpu": 0 if hd else ng, "vram": vr, "src": "提示值" if "V" in fl else "历史",
                     "ram": rm, "ram_src": "提示值（保守）" if "G" in fl else ("提示值" if "R" in fl else "历史"),
                     "excl": None if hd else ex, "share_gpu": "s" in fl, "cpus": 0.0 if hd else cp,
                     "cpu_src": "提示值" if "C" in fl else "历史", "tag": tg, "dur": du_f,
@@ -409,7 +414,7 @@ class _BacklogRunner:
             for r in L["jobs"]:
                 if (r["hold"] or _C.is_hold(r["name"]) or r["ngpu"] != 1 or r["excl"] != "gpu"
                         or _P.effective_excl(1, r["excl"], r.get("share_gpu")) != "gpu" or r.get("gang") or r.get("miss")
-                        or r.get("joint_error") or r.get("durk") or not _fin(r["dur"]) or r["dur"] < 1e-6):
+                        or r.get("scratch") or r.get("scratch_error") or r.get("joint_error") or r.get("durk") or not _fin(r["dur"]) or r["dur"] < 1e-6):
                     return False
                 length += r["dur"] * 60
                 cpu, ram = max(cpu, r["cpus"]), max(ram, r["ram"])

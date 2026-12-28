@@ -741,7 +741,7 @@ class PlaceTest(SmallTest):
         self.assertEqual(self.both(self.job(), self.snap([]))[1:], ("看不到可用 GPU", False))
         self.assertEqual(self.both(self.job(ngpu=0), self.snap([], room=None, margin=None, limit=None))[0], [])
         for code in self.m.WHY:                                                                    # 两种说法都能拼出来
-            kw = {k: 1 for k in ("ram", "margin", "limit", "vram", "ngpu", "max", "n", "lim", "left", "cpus", "cap", "busy", "warm", "count")}
+            kw = {k: 1 for k in ("ram", "margin", "limit", "vram", "ngpu", "max", "n", "lim", "need", "left", "cpus", "cap", "busy", "warm", "count")}
             kw.update({k: "x" for k in ("src", "taken", "tag", "name", "note", "who", "names", "kept", "idx", "held", "owner", "ka", "ka_s", "gang", "at", "available", "advice", "host", "eta")})
             self.assertTrue(self.m.why_text(code, True, **kw) and self.m.why_text(code, False, **kw), code)
 

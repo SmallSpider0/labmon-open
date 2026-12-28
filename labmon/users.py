@@ -3322,8 +3322,8 @@ def _clean_room(st: dict, own_set: set[str], *, show_others: bool,
     nroom = {k: v for k, v in room.items() if k not in ("ram_oom_until", "ram_shrink_hi", "hold_summary")}
     summary = room_hold_summary(st, own_set, show_others=show_others, exclude_projs=exclude_projs)
     if not show_others:
-        nroom.pop("holds", None)
-        nroom.pop("gholds", None)
+        for key in ("holds", "gholds", "scratch", "scratch_room", "scratch_margin"):
+            nroom.pop(key, None)
     else:
         if isinstance(room.get("holds"), dict):
             if exclude_projs:

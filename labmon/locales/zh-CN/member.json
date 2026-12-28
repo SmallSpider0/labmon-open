@@ -803,7 +803,7 @@
   "home_io_cpu_peak": "CPU 峰值 {n} 核",
   "home_io_rw": "读 {rd}{rdp}、写 {wr}{wrp}",
   "home_io_peak_mib": "（峰值 {v} MiB/s）",
-  "home_hint_note": "cpus= 进 CPU 记账，io= 只记录",
+  "home_hint_note": "cpus= 计核数，scratch= 计暂存空间（GiB），io= 只记录",
   "home_est_same_src": "内存 {ram} GiB、每卡显存 {vram} GiB（{src}）",
   "home_est_diff_src": "内存 {ram} GiB（{rsrc}）、每卡显存 {vram} GiB（{src}）",
   "home_est_cpu": "、CPU {cpus} 核（{csrc}）",

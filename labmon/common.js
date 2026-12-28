@@ -4168,6 +4168,7 @@ function waitRawWhyText(w, sm) {
   if (!raw) return sm?.why || "";
   const code = w?.nofit_reason || w?.state || "";
   if (langResolved() === "en" && code === "per_host") return sm?.why || t("common.ws_why_per_host");
+  if (langResolved() === "en" && (code === "scratch" || code === "nofit_scratch")) return sm?.why || raw;
   if (langResolved() === "en" && isJobLimitCode(code) && raw === WAIT_STATE_MAP[code]?.why) return sm?.why || raw;
   return raw;
 }
@@ -5275,10 +5276,10 @@ function vramDistHtml(jobOrUse, hostGpus = null, {compact = false} = {}) {
 
 // 推演 ETA 瓶颈归因唯一文案映射（#920，与 worker/pure.py ETA_REASON_KEYS 同口径；仅消费结构化枚举与数字，不含人称代词）
 const _ETA_CAP_KEYS = Object.assign(Object.create(null), {
-  ram: "common.eta_cap_ram", cpu: "common.eta_cap_cpu", vram: "common.eta_cap_vram", card_cap: "common.eta_cap_card", tag: "common.eta_cap_tag",
+  scratch: "common.eta_cap_scratch", ram: "common.eta_cap_ram", cpu: "common.eta_cap_cpu", vram: "common.eta_cap_vram", card_cap: "common.eta_cap_card", tag: "common.eta_cap_tag",
 });
 const _ETA_CAP_SHORT_KEYS = Object.assign(Object.create(null), {
-  ram: "common.eta_cs_ram", cpu: "common.eta_cs_cpu", vram: "common.eta_cs_vram", card_cap: "common.eta_cs_card", tag: "common.eta_cs_tag",
+  scratch: "common.eta_cs_scratch", ram: "common.eta_cs_ram", cpu: "common.eta_cs_cpu", vram: "common.eta_cs_vram", card_cap: "common.eta_cs_card", tag: "common.eta_cs_tag",
 });
 function etaReasonText(r) {
   if (!r || typeof r !== "object") return "";

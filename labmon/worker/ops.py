@@ -444,7 +444,23 @@ def op_queue_ls(cfg, **_ctx):
     return {"ok": True, "items": out}
 
 
+class ScratchError(_OpError):
+    """区分语法错误和消费者能力不足，供联合登记返回具体原因。"""
+
+
+def check_scratch(lines, unsupported):
+    for name, cmd in lines:
+        hints = _P.normalize_hold(name, _P.job_hints(cmd))
+        if hints.get("scratch_error"):
+            raise ScratchError(400, hints["scratch_error"])
+        if unsupported and hints.get("scratch"):
+            raise ScratchError(409, _P.SCRATCH_UPGRADE)
+
+
 def _check_limits(cfg, lines, ctx):
+    check_scratch(lines, cfg.get("scratch_unsupported"))
+    if not cfg.get("job_limit"):
+        return
     check = ctx.get("limit_check")
     if not check:
         raise _OpError(409, "请先升级远端时长准入模块")
@@ -511,9 +527,9 @@ def op_queue_add(cfg, *, allow_shared=True, **_ctx):
         cyc = new_items and check_cycle(merged_txt, project, done, failed, cur)
         if cyc:
             return _err(400, "写入后依赖成环，已拒绝落盘：%s" % cyc)
-        if new_items and cfg.get("job_limit"):
+        if new_items:
             _check_limits(cfg, [(n, cmd) for _, n, cmd, _ in _P.parse_job_lines("\n".join(ins_lines))], _ctx)
-            if cfg.get("preview"):
+            if cfg.get("preview") and cfg.get("job_limit"):
                 return {"ok": True}
         if new_items and not cfg.get("preview"):
             _write_atomic(jp, merged_txt)
@@ -890,7 +906,7 @@ def op_queue_retry(cfg, **_ctx):
             if not_failed:
                 return _err(409, "任务不在失败或待核验状态（缺少 .failed / .verify）：%s" % "、".join(not_failed))
             targets = names
-        if cfg.get("job_limit"):
+        if cfg.get("job_limit") or cfg.get("scratch_unsupported"):
             wanted = set(targets)
             _check_limits(cfg, [(n, cmd) for _, n, cmd, _ in parsed if n in wanted], _ctx)
         new_failed = failed - set(targets)

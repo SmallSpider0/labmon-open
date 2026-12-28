@@ -265,7 +265,20 @@ def scan_unit(path, now, pace, prune=None, since=None, *, root=None, previous=No
     return _scan_unit(path, now, pace, prune, since, root=root, previous=previous, run_links=run_links, expire_before=expire_before)
 
 
-def _scan_unit(path, now, pace, prune, since, *, root=None, previous=None, run_links=None, external_tree=False, deadline=None, user_entries=None, expire_before=None):
+def scratch_used(path, now, pace, since):
+    """只加回本次启动后写入临时卷的独占块，跳过跨卷目录、链接和上次尝试的残留。"""
+    try:
+        dev = os.stat(os.path.join(_C.ROOTFS, "tmp")).st_dev
+        if os.lstat(path).st_dev == dev and not os.path.islink(path):
+            row = _scan_unit(path, now, pace, None, since, external_tree=True, scratch_dev=dev)
+            if not row.get("partial"):
+                return row["b"] / _C.GIB
+    except OSError:
+        pass
+    return 0.0
+
+
+def _scan_unit(path, now, pace, prune, since, *, root=None, previous=None, run_links=None, external_tree=False, deadline=None, user_entries=None, expire_before=None, scratch_dev=None):
     p_norm = _P.norm_path(path) if not str(path).endswith("/.") else (str(path)[:-2].replace("\\", "/") + "/.")
     flat = p_norm.endswith("/.")
     b = n = 0
@@ -316,6 +329,8 @@ def _scan_unit(path, now, pace, prune, since, *, root=None, previous=None, run_l
                 st = e.stat(follow_symlinks=False)
             except OSError:
                 flags["partial"] = True
+                continue
+            if scratch_dev is not None and (st.st_dev != scratch_dev or stat.S_ISLNK(st.st_mode) or (not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1)):
                 continue
             if expire_before is not None and (st.st_mtime >= expire_before or st.st_dev != dev):
                 return {"partial": True}

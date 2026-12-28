@@ -108,7 +108,7 @@
 | 96 | 预计时长、同卡并发 `k` 与单格准入 | worker `duration` / `HistIndex` / `pure.admit_minutes` / `pure.job_limit_hit` | [→](concepts/worker.md#c96) |
 | 97 | 任务依赖 | `worker.pure.job_hints` / `dep_keys` / `clean_dep_pairs` / `clean_dep_lane` / `filter_todo_lanes` / `peer_dep_view` / `terminal_supersedes` / `pick_newer_pending` / `after_closure` / `par_window_blocks` / `PAR_WIN_DEADLOCK_MARK` / `DEAD_DEPS` / `lane_file_key` / `lane_authority_rank` / `dedup_lane_replicas` / `on_shared_disk` / `encode_deps_board` / `parse_deps_board` / `merge_dep_state` | [→](concepts/worker.md#c97) |
 | 98 | 成组起跑 | worker `hints` | [→](concepts/worker.md#c98) |
-| 99 | 准入判断与每卡显存下限 | `worker.pure.job_spec`、`worker.sched.card_need` / `place` | [→](concepts/worker.md#c99) |
+| 99 | 准入判断与每卡显存下限 | `worker.pure.job_spec`、`worker.sched.card_need` / `place` / `scratch_room` / `scratch_block` / `scratch_fields` | [→](concepts/worker.md#c99) |
 | 100 | 容器不可回收内存与页面内存五段拆分 | `worker.pure.mem_unevictable`、页面 `memParts` | [→](concepts/worker.md#c100) |
 | 101 | GPU 吃不满与核数适配建议 | worker `gpu_slack`、`cpu_fit`、`cpu_from_peak` | [→](concepts/worker.md#c101) |
 | 102 | 放不下原因代码 | worker `WHY` / `why_text` / `why_of`、`cpu_held`、`pure.wait_reason_code` / `Worker.note_waits` | [→](concepts/worker.md#c102) |
@@ -143,7 +143,7 @@
 | 131 | GPU 利用率双口径 | AMD CLI 解析 `worker.amd.Sampler`，单文件分发 `probe_source.standalone`，无 GPU 设备确认 `measure.linux_no_gpu` / `measure.darwin_no_nvidia`，卡表采样 `measure.gpu_table` / `measure.sample_gpu_table` / `Worker.sample` / `Worker.write_status`，准入经 `pure.admission_info` 排除旧卡与进程未核实的卡 | [→](concepts/worker.md#c131) |
 | 132 | 共享盘慢时推迟盘扫与后台任务 | worker `Worker.io_yield`、页面 `diskProg` | [→](concepts/worker.md#c132) |
 | 133 | 读写拥塞嫌疑判定 | worker `Worker.io_suspect`（事件种类 `io_suspect`） | [→](concepts/worker.md#c133) |
-| 134 | `cpus=`/`io=` 提示 | worker `hints`、`job_cpus`、`cpu_cap`、`cpu_env` | [→](concepts/worker.md#c134) |
+| 134 | `cpus=`/`io=`/`scratch=` 提示 | worker `hints`、`job_cpus`、`cpu_cap`、`cpu_env` | [→](concepts/worker.md#c134) |
 | 135 | 任务日志当次输出切片与探针尾读 | worker `START_RE`、`log_tail` | [→](concepts/worker.md#c135) |
 | 136 | 外来 GPU 进程检测与独占任务作废 | worker `Worker._classify_gp`、`sample`、`gpu_now` | [→](concepts/worker.md#c136) |
 | 137 | 停下重排 | worker `note_stop`、`send_signal`、`send_stop` | [→](concepts/worker.md#c137) |
@@ -192,7 +192,7 @@
 | 180 | 临时主机 | `ephemeral.py`、`users._ended_view` | [→](concepts/colab.md#c180) |
 | 181 | GPU 主机的保底 CPU 核 | worker `job_ngpu`、`snap_ngpus`、`gpu_cpu_reserve` | [→](concepts/worker.md#c181) |
 | 182 | 独立主机跨机历史转送与隔离 | `overview._keep_usage` + `overview._hist_payload` 经 `overview.fetch` `put` 下发 `hist_shared.json` | [→](concepts/worker.md#c182) |
-| 183 | 临时盘与工作盘准入闸门（含滞回） | `worker/measure.py` `MeasureMixin.disk_events` | [→](concepts/worker.md#c183) |
+| 183 | 临时盘与工作盘准入闸门（含滞回） | `worker/measure.py` `tmp_limits` / `MeasureMixin.disk_events` | [→](concepts/worker.md#c183) |
 | 184 | 独立主机本地工作盘扫描、成员分组 | worker `worker/disk.py` `WorkDisk` | [→](concepts/access.md#c184) |
 | 185 | 自管本地缓存/临时目录清理 | `Worker.expire_scratch`、`Worker._clear_scratch` | [→](concepts/worker.md#c185) |
 | 186 | 外部主机双入口配置 | `exthost.py`、`account.js` | [→](concepts/fleet.md#c186) |
@@ -220,7 +220,7 @@
 | 208 | 工作台滚动容器 | `pageScroller`、`scrollDrawerTo`、`frameFit` | [→](concepts/ui.md#c208) |
 | 209 | 调 `par` 提示 | worker `forecast.par_hints` | [→](concepts/worker.md#c209) |
 | 210 | 同盘域与联合清单资格、撤权 | `queuectl.per_host_ready`、 `worker.pure.DOMAIN` / `is_shared_host` / `is_source` / `source_host` / `source_of` / `joint_meta`、`pool.submission_target` / `Submission.verify` / `joint_ready` / `joint_eligibility`、`expand.preview` / `apply` / `tick`、`joint.register` / `reg_rows` / `remove_locked` / `change`、`worker.queue.joint_left` | [→](concepts/pool.md#c210) |
-| 211 | 主机能力模型、功能需求声明 | `labmon/caps.py`（`host_caps`、`caps_of_entry`、`host_runtime`、`FEATURE_NEEDS`（含 `per_host1`、`rocm_gpu`、`pool_host_pref`）、`supports`、`host_tags`、`CAP_PROFILES`、`host_unsupported`、`render_caps_matrix_md`） | [→](concepts/fleet.md#c211) |
+| 211 | 主机能力模型、功能需求声明 | `labmon/caps.py`（`host_caps`、`caps_of_entry`、`host_runtime`、`FEATURE_NEEDS`（含 `per_host1`、`scratch1`、`rocm_gpu`、`pool_host_pref`）、`supports`、`host_tags`、`CAP_PROFILES`、`host_unsupported`、`render_caps_matrix_md`） | [→](concepts/fleet.md#c211) |
 | 212 | 任务统一只读环境变量 | `worker.pure.TASK_ENV_KEYS` / `COLAB_TASK_ENV_KEYS` / `task_env` / `apply_task_env` | [→](concepts/worker.md#c212) |
 | 213 | 统一主机传输适配层与唯一远端队列操作模块 | `labmon/link.py`、`lan.targets` | [→](concepts/worker.md#c213) |
 | 214 | 前端主机展示原语 | `common.js`、`hostCard` / `hostGpuBlock`、`hostDrawer` | [→](concepts/ui.md#c214) |

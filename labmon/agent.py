@@ -1819,6 +1819,9 @@ def worker_run_out(h: dict, sub: str, args: list[str], gpus: str | None = None, 
         return int(res.get("rc", 0 if res.get("ok") else 1)), (res.get("out") or res.get("error") or "")
     if sub not in ALLOWED_WORKER_SUBS:
         return 2, f"不支持经 Agent 执行 worker {sub}"
+    if sub == "add" and opts.pop("scratch_unsupported", False):
+        # 旧 Agent 会丢弃不认识的选项。走原样转交的参数，让登记端在锁内校验。
+        args = [*args, "--scratch-unsupported", "1"]
     clean_opts = {k: v for k, v in opts.items() if v is not None and v is not False}
     payload = {
         "host": hid,

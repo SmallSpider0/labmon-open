@@ -4329,8 +4329,8 @@ function ephemeralUseRows(j) {
 const ioText = x => [x.cores_peak != null ? t("member.home_io_cpu_peak", {n: g1(x.cores_peak)}) : null,
   x.rd_b != null ? t("member.home_io_rw", {rd: G(x.rd_b), rdp: x.rd_peak != null ? t("member.home_io_peak_mib", {v: g1(x.rd_peak)}) : "", wr: G(x.wr_b), wrp: x.wr_peak != null ? t("member.home_io_peak_mib", {v: g1(x.wr_peak)}) : ""}) : null]
   .filter(Boolean).join("；");
-// 清单的 cpus=、io= 提示（运行中、等待中的任务带着）
-const hintText = x => [x.cpus != null ? `cpus=${x.cpus}` : null, x.io ? `io=${x.io}` : null].filter(Boolean).join(" ");
+// 清单的 cpus=、scratch=、io= 提示（运行中、等待中的任务带着）
+const hintText = x => [x.cpus != null ? `cpus=${x.cpus}` : null, x.scratch ? `scratch=${x.scratch}` : null, x.io ? `io=${x.io}` : null].filter(Boolean).join(" ");
 const hintNote = () => t("member.home_hint_note");
 // 任务的资源估计一句（等待项与运行中任务的 est；旧 worker 没有 cpus）：内存（ram_src）与显存（src）来源相同时只写一次
 const estText = e => `${e.ram_src === e.src ? t("member.home_est_same_src", {ram: g1(e.ram), vram: g1(e.vram), src: e.src}) : t("member.home_est_diff_src", {ram: g1(e.ram), rsrc: e.ram_src || "", vram: g1(e.vram), src: e.src})}${e.cpus != null ? t("member.home_est_cpu", {cpus: e.cpus, csrc: e.cpu_src}) : ""}`;

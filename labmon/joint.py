@@ -49,6 +49,7 @@ if bad or not d or d['holder'] != me or not 0 <= now - d['renew'] < d['ttl']:
 from worker import queue
 req = json.load(sys.stdin)
 if (any(i.get("per_host") is not None for i in req.get("items", [req])) and not hasattr(queue, "_joint_limits") or
+        any(i.get("scratch_unsupported") for i in req.get("items", [req])) and not hasattr(queue, "check_scratch") or
         any(i.get("job_limit") for i in req.get("items", [req])) and not hasattr(queue, "check_pending_limits") or
         req["op"] == "batch" and not hasattr(queue, "_joint_batch") or
         req["op"] in ("register", "remove") and not hasattr(queue, "_joint_remove_states")):
@@ -69,6 +70,8 @@ else:
             "per_host": WP.PER_HOST_UPGRADE,
             "header": "清单 per_host 声明非法或重复",
             "upgrade": "请先让管理员升级共享盘上的 worker，再重试登记或移除",
+            "scratch": WP.SCRATCH_UPGRADE,
+            "scratch_invalid": WP.SCRATCH_INVALID,
             "job_limit": "暂无同时满足硬件与时长的执行池，请核实 est_min 和策略同步状态",
             "model": WP.JOINT_ERRORS["model"],
             "unknown": "未完成任务缺少每卡显存声明，请填写 vram",
@@ -243,7 +246,11 @@ def register(project: str, root: str, jobs: str, pools: str | list[str], *, env_
         key = WP.list_key(root, jobs)
         pending = disk.setdefault("registering", {})
         action = "new" if create else "add"
-        limits = {} if batch else PO.limit_context(project, elig["hosts"], CF.pools(), {e["id"]: e for e in snap.get("hosts") or ()})
+        limits = {}
+        if not batch:
+            entries = {e["id"]: e for e in snap.get("hosts") or ()}
+            limits = PO.limit_context(project, elig["hosts"], CF.pools(), entries)
+            limits.update(PO.scratch_guard(elig["hosts"], entries))
         requested_par = WP.list_par(create["jobs_text"]) if create else par
         requested_limit = WP.list_per_host(create["jobs_text"]) if create else per_host
         ready = bool(elig["hosts"]) and set(elig["hosts"]) <= per_host_workers(snap)

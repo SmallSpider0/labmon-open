@@ -102,6 +102,13 @@ def check_ratchet(actual: dict[str, dict[str, int]], baseline: dict[str, dict[st
 class CapsRatchetTest(SmallTest):
     """防回退棘轮与工作流静态契约校验。"""
 
+    def test_scratch_protocol(self):
+        from labmon import caps
+        from labmon.worker import common
+        self.assertEqual(common.SCRATCH_CAP, "scratch1")
+        self.assertIn(common.SCRATCH_CAP, common.CAPS)
+        self.assertIn(common.SCRATCH_CAP, caps.FEATURE_NEEDS)
+
     def test_baseline_schema_valid(self):
         raw = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
         self.assertIsInstance(raw, dict)

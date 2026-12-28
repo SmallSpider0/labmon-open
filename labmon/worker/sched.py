@@ -262,6 +262,8 @@ def acct_job(x, cs, t, t1, cap, cards=()):
          "excl": excl, "tag": x["tag"], "hold": x["hold"], "ngpu": x["ngpu"], "use": {}, "cards": x.get("cards", x["ngpu"])}
     if x.get("list_id"):
         d["list_id"] = x["list_id"]
+    if x.get("scratch"):
+        d["scratch"] = x["scratch"]
     u = x.get("util")
     if not x["hold"] and x["ngpu"] > 0 and _num_ok(u) and u > 0:
         d["util"] = float(u)
@@ -994,6 +996,8 @@ WHY = {
     "ram": ("内存不够", "内存不够：要 %(ram).0f GiB（%(src)s，另留 %(margin).0f），按记账只剩 %(left).0f GiB"),
     "ram_est": ("内存不够（在跑手写 ram= 记账虚高）",
                 "内存不够：要 %(ram).0f GiB（%(src)s，另留 %(margin).0f），按记账只剩 %(left).0f GiB%(held)s"),
+    "nofit_scratch": ("暂存空间不足或未知", "放不下：%(note)s"),
+    "scratch": ("等暂存空间", "等待在跑任务释放暂存空间，需要 %(need)g GiB，当前可申请 %(left)g GiB"),
     "nofit_cpu": ("放不下（要的核数比容器配额还多）",
                   "放不下：要 %(cpus)d 核（%(src)s），这台容器配额只有 %(cap)d 核；换配额大的主机或少开进程"),
     "cpu_other": ("CPU 不够（labmon 之外占着）",
@@ -1037,6 +1041,44 @@ def why_of(S, code, **kw):
     （Worker.place 据此认“因 CPU 被挡”，不按文字认；每次 place 开头清掉，缺文件、pre 这类不经它的为 None）。"""
     S["code"] = code
     return why_text(code, S["brief"], **kw)
+
+
+def scratch_fields(S, jobs):
+    """按发布顺序编码。释放时刻沿用同一行的 t1 / est_t1。"""
+    table = {str(i): j["scratch"] for i, j in enumerate(jobs) if j.get("scratch")}
+    return {"scratch_room": S.get("scratch_room"), "scratch_margin": S.get("scratch_margin"),
+            **({"scratch": table} if table else {})}
+
+
+def scratch_room(free, running):
+    """余量回升可能来自已删除的暂存文件，加回占用时以扫描当轮的余量为上限。"""
+    if not _P._fin(free) or free < 0:
+        return None
+    base, used = free, 0.0
+    for j in running:
+        snap = j.get("_scratch_free")
+        if j.get("scratch") and j.get("_scratch_used") and _P._fin(snap) and snap >= 0:
+            base = min(base, snap)
+            used += j["_scratch_used"]
+    return max(free, base + used)
+
+
+def scratch_block(x, S):
+    """实余已扣实际占用。只把本机在跑占用加回一次，再按声明与实测较大值扣账。"""
+    need = x.get("scratch")
+    if x.get("scratch_error"):
+        return why_of(S, "nofit_scratch", note=x["scratch_error"])
+    if not need:
+        return None
+    room, margin = S.get("scratch_room"), S.get("scratch_margin")
+    if not _P._fin(room) or not _P._fin(margin):
+        return why_of(S, "nofit_scratch", note="本机暂存余量未知，需支持 scratch= 的 worker 和有效临时盘采样")
+    if need + margin > room:
+        return why_of(S, "nofit_scratch", note="暂存需要 %g GiB，扣除停止线后本机最多可申请 %g GiB" % (need, max(0, room - margin)))
+    left = room - sum(j.get("scratch", 0.0) for j in S["jobs"])
+    if need + margin > left:
+        return why_of(S, "scratch", need=need, left=max(0, left - margin))
+    return None
 
 
 def nofit(x, S):
@@ -1138,16 +1180,22 @@ def place(x, S, t, pre=None):
     held = [h for k, h in gh.items() if k != x["key"] and (h["gang"] == gk or not fits_before(t, x["dur"], h["until"]))]
     until = _DP.gang_until(S, x, t) if gk else None
 
-    def try_(hs):
+    def try_(hs, scratch_retry=False):
         S2 = dict(S, jobs=S["jobs"] + [h["job"] for h in hs]) if hs else S
+        if scratch_retry:
+            S2 = dict(S2, holds=dict(S["holds"]))
         got = _place(x, S2, t, pre)
+        if scratch_retry and got[0] is None:
+            return got
         S["code"] = S2["code"]
         S["flex"] = S2.get("flex")
         return got
     cs, why, res = try_(held)
     low = [h for h in held if gk and until is not None and h["gang"] != gk and h["gang"] > gk]
-    if cs is None and res and low:
-        got = try_([h for h in held if h not in low])
+    # 暂存等待不设屏障。只在排序靠后的组预约了暂存时试让位，试放失败保留原等待码和留卡状态。
+    scratch_retry = S["code"] == "scratch" and any(h["job"].get("scratch") for h in low)
+    if cs is None and low and (res or scratch_retry):
+        got = try_([h for h in held if h not in low], scratch_retry)
         if got[0] is not None:
             for h in low:
                 gh.pop(h["key"], None)
@@ -1372,7 +1420,7 @@ def _place(x, S, t, pre=None):
     if x["ngpu"] and any(card_need(x, c) < need_mb(x["vram"]) for c in S["cards"]):
         x = dict(x, src=x["src"] + "，超过整卡按整卡算")          # 原因里写明
     cut = S["cut"]
-    why = (x.get("miss") or nofit(x, S)
+    why = (x.get("miss") or scratch_block(x, S) or nofit(x, S)
            or (w("cut") if cut and _P.cut_block(t, cut, cut_min(x)) else None)
            or tag_full(x, S) or (pre() if pre else None))
     if why:                                   # 缺文件、放不下、截止前跑不完、tag 到上限、在拷本地依赖、内存闸门：走不到留卡这一步，留着的也放掉
@@ -2961,6 +3009,7 @@ class SchedMixin(_C.WorkerHomeMixin):
     p: _C.Paths
     host: str
     ovr: list
+    running: dict
 
     def refresh_ufull(self, gpus, now):
         """采样结算与加行共用同一窗口和滞回状态，重复刷新不改变结论。"""
@@ -3043,6 +3092,8 @@ class SchedMixin(_C.WorkerHomeMixin):
         out = {"ram": ram_val,
                "vram": {g: vb.get(g, 0.0) if j.get("vrel") else max(e["vram"] * 1024, vb.get(g, 0.0)) for g in j["gpus"]},
                "cpu": 0.0 if _C.is_hold(j["name"]) else max(give, u.get("cores") or 0.0)}
+        if j.get("scratch"):
+            out["scratch"] = max(j["scratch"], j.get("_scratch_used", 0.0))
         if detail:
             out["ram_shrunk"] = ram_sh
         return out
@@ -3185,6 +3236,7 @@ class SchedMixin(_C.WorkerHomeMixin):
                          **({"pool": j["pool"]} if "pool" in j else {}), **_P.fair_fields(j),
                          "gpus": j["gpus"], "vram": a["vram"], "ram": a["ram"], "cpu": a["cpu"], "excl": j.get("excl"), "tag": j.get("tag"),
                          "ram_src": (j.get("est") or {}).get("ram_src"), "ram_shrunk": a["ram_shrunk"],
+                         **({"scratch": a["scratch"]} if "scratch" in a else {}),
                          **({"ram_no_shrink": True} if ram_job_oom_locked(j, m) else {}),
                          **({"util": j_util} if j_util is not None else {}),
                          **({"vrel": j["vrel"]} if j.get("vrel") else {}),
@@ -3257,6 +3309,11 @@ class SchedMixin(_C.WorkerHomeMixin):
                           "unacct_kind": uv.get("kind"), "unacct_mb": uv.get("deduct") or 0.0,
                           "unacct_busy": u in unacct_busy,
                           "unacct_why": uv.get("why") or ""})
+        root = host_info.get("rootfs") or {}
+        free = root.get("tmp_effective_free_gb") if _C.SCRATCH_CAP in _C.CAPS else None
+        stop = getattr(self, "scratch_margin", None)
+        if stop is None:
+            stop, _ = _M.tmp_limits(root, getattr(self, "_job_pol", {}))
         mem_room, mem_margin = self._mem_bounds()
         mq = getattr(self, "_mem_quota_gb", None)
         mem_cap = float(mq) if (mq is not None and mq > 0 and m.get("limit") and float(mq) < float(m["limit"])) else None
@@ -3265,6 +3322,8 @@ class SchedMixin(_C.WorkerHomeMixin):
                 **({"mem_cap": mem_cap} if mem_cap is not None else {}),
                 "oom_kill": m.get("oom_kill"), "ram_oom_cool": (getattr(self, "ram_oom_until", 0.0) or 0.0) > now,
                 "ram_shrink_off": self.ram_shrink_off_reason(now), "room": mem_room, "margin": mem_margin,
+                "scratch_room": scratch_room(free, self.running.values()),
+                "scratch_margin": stop,
                 "cpu_cap": _M.cpu_cap(host_info.get("cpu_quota"), host_info.get("cpu_quota_src")), "cpu_room": self.cpu_room(),
                 "jobs": jobs, "ext": list(self.ext.values()), "gp": snap_gp, "ext_busy": self._ext_busy_uuids(gp),
                 **({"_ka_stuck_u": set(stuck)} if stuck else {}),

@@ -30,7 +30,8 @@ FORECAST_SOFT_MIN_S = 60         # 连续估计变化距上次发布至少等一
 
 
 def _capacity_key(base, prev, anchors):
-    return (_plan_sample(prev, anchors, "mem", base["room"], RAM_PLAN_STEP_GB),
+    return (_plan_sample(prev, anchors, "scratch", base.get("scratch_room"), RAM_PLAN_STEP_GB),
+            _plan_sample(prev, anchors, "mem", base["room"], RAM_PLAN_STEP_GB),
             _plan_sample(prev, anchors, "cpu", base["cpu_room"], CPU_PLAN_STEP),
             tuple((c["uuid"], _plan_sample(prev, anchors, ("free", c["uuid"]), c["free"], VRAM_PLAN_STEP_MB))
                   for c in base["cards"]))
@@ -154,6 +155,7 @@ def _room_events(raw):
         v.pop(field, None)
     if v.get("mem"):
         v["mem"][0] = None
+    v["scratch_room"] = v.get("scratch_room") is not None
     v["cpu"] = v.get("cpu") is not None
     for card in v["cards"]:
         card[2] = None
@@ -164,7 +166,7 @@ def _room_events(raw):
         for job in lane[-1]:
             job[2:5] = [None] * 3
             job[7:9] = [None] * 2
-            job[10] = {k: val for k, val in (job[10] or {}).items() if k in ("g", "d", "da", "nm", "am")}
+            job[10] = {k: val for k, val in (job[10] or {}).items() if k in ("g", "d", "da", "nm", "am", "sc", "se")}
     if v.get("ext_reg"):
         v["ext_reg"] = v["ext_reg"][4:]
     return v
@@ -558,7 +560,7 @@ def _forecast_plan_key(fc):
         acct_next[k] = ranch
         run_rows.append((k, j["name"], rtok, bool(j.get("ram_no_shrink")),
                          bool(j.get("vrel")), (j.get("use") or {}).get("v_off") is not None,
-                         j["t0"], tuple(j["gpus"]), j.get("excl"), j.get("pool"), j.get("fair_charge"), j.get("fair_owner"), j.get("fair_epoch")))
+                         j["t0"], tuple(j["gpus"]), j.get("scratch"), j.get("excl"), j.get("pool"), j.get("fair_charge"), j.get("fair_owner"), j.get("fair_epoch")))
     live_ram_key, live_ram_next = _deadband_map(
         None if pa is None else pa.get("live_ram"),
         sorted((k, float(v)) for k, v in live_ram.items()),
@@ -583,7 +585,7 @@ def _forecast_plan_key(fc):
         "joint_wait": fc.events.get("joint_wait", ()),
         "wait": tuple(sorted((r["key"], r["name"], bool(r["held"]), wait_dur(r),
                               tuple((r.get("est") or {}).get(x) for x in ("vram", "ram", "cpus", "util")), bool(r.get("dep")),
-                              (r.get("ngpu"), r.get("excl"), r.get("share_gpu"), r.get("tag"), r.get("wait_pool"))) for r in wait)),
+                              (r.get("ngpu"), r.get("scratch"), r.get("scratch_error"), r.get("excl"), r.get("share_gpu"), r.get("tag"), r.get("wait_pool"))) for r in wait)),
         "running": tuple(run_rows),
         "live_ram": live_ram_key,
         "ram_off": ram_off,
@@ -694,7 +696,7 @@ def _forecast_plan_key(fc):
                "eta": eta_next, "run_tot": durs_next, "h0": h0_next, "h1": h1_next,
                "bh0": bh0_next, "bh1": bh1_next, "claims": claim_next, "rooms": room_next, "wait": wait_next}
     key["capacity"] = _capacity_key(base, (pa or {}).get("capacity"), anchors.setdefault("capacity", {}))
-    key["limits"] = (base["cpu_cap"], base["limit"], tuple(sorted(base["tags"].items())))
+    key["limits"] = (base.get("scratch_margin"), base["cpu_cap"], base["limit"], tuple(sorted(base["tags"].items())))
     if fc.queues:
         _pending_fit(fc, key, anchors)
     else:
@@ -949,7 +951,7 @@ def build_forecast_input(worker, queues, reqs, limits, now, pol, *, samples=None
                 running={(k, j["name"]): _DP.dep_keys(j) for k, j in w.running.items()},
                 lanes=getattr(w, "dep_lanes", None) or w.peer_todo)
     models = dict(key=w.durs_key, eta=(w.eta, w.eta_prog, w.eta_verified, w.eta_t))
-    rows = tuple(dict({k: r[k] for k in ("key", "name", "project", "held", "wait_pool", "dur", "est", "dep", "ngpu", "excl", "share_gpu", "tag")
+    rows = tuple(dict({k: r[k] for k in ("key", "name", "project", "held", "wait_pool", "dur", "est", "dep", "ngpu", "scratch", "scratch_error", "excl", "share_gpu", "tag")
                        if k in r}, lane=_C.lane_key(r), joint=bool((r.get("q") or {}).get("joint"))) for r in wait)
     data = dict(as_of=now, host=w.host, hosts=peers, reqs=rows, requests=requests,
                 shared=shared, claims=ctx["claims"], speers=ctx["speers"], dependencies=deps,

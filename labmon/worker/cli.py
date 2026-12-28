@@ -480,8 +480,7 @@ def _install_limits(a, q, locks, shared):
             raise ValueError("清单或锁文件超出项目目录")
         path = paths[0]
     locks.enter_context(_Q.list_lock(q, required=True))
-    if getattr(a, "job_limit", None):
-        _Q.check_pending_limits(q, a.job_limit)
+    _Q.check_pending_limits(q, getattr(a, "job_limit", None), getattr(a, "scratch_unsupported", False))
     if par is not None or limit is not None:
         before, after = _OPS.checked_par_edit(path, q["state"], a.project, par, limit)
     else:
@@ -723,6 +722,7 @@ def main(argv=None):
     ap.add_argument("--gpus", help="add：只用这些卡（物理卡序号，逗号分隔）")
     ap.add_argument("--project", help="add：看板的项目 id（必写）；fit：按这个项目的历史估（缺省取同名任务最近一次的项目）；clean：仅清理该项目")
     ap.add_argument("--auto-expand", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--scratch-unsupported", choices=["1"], help=argparse.SUPPRESS)
     ap.add_argument("--job-limit", type=json.loads, help=argparse.SUPPRESS)
     ap.add_argument("--expect-project", help="add / rm：在登记锁内核对这条清单所属的项目")
     ap.add_argument("--stop", help="add：暂停时怎么停：boundary（缺省，等当前任务跑完）/ term / file:<相对 ROOT 的路径>")

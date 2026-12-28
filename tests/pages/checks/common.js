@@ -4,6 +4,17 @@
 module.exports = function register(ctx) {
   const {vm, W, J, R, ok, t, ta, has, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVU, PJ, RR, NOW, clone, mkCtx, pjCtx, run, fire, ADMIN_ME, USER_ME, ovCtx, accCtx, el, app, drw, focusText, clickOn, page, once, O, P} = ctx;
 
+  t("common", "暂存预算区分两类等待，未声明时不显示", () => {
+    const C = ovCtx(OV, RR);
+    ok(run(C, 'hintText({scratch: 0}) === "" && hintText({scratch: 1.5}) === "scratch=1.5"'));
+    for (const [lang, retry, nofit] of [["zh-CN", "等暂存空间", "暂存空间不足"], ["en", "Waiting for scratch", "Insufficient scratch"]]) {
+      run(C, `ME.lang = "${lang}"`);
+      ok(run(C, 'waitStateMeta({state:"scratch"}).label') === retry);
+      ok(run(C, 'waitStateMeta({state:"nofit_scratch"}).label') === nofit);
+      if (lang === "en") has(run(C, 'waitRawWhyText({state:"scratch", why:"等暂存空间"}, waitStateMeta({state:"scratch"}))'), "scratch");
+    }
+  });
+
   /* ---------- 语法：与 node --check 同一件事（vm.Script 只编译不执行） ---------- */
   t("syntax", "overview.html 的脚本能编译", () => new vm.Script(ovSrc, {filename: "overview.js"}));
   t("syntax", "page.html 的脚本能编译", () => new vm.Script(pgSrc, {filename: "page.js"}));

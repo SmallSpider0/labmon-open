@@ -957,6 +957,8 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--full] [--jso
 
 `/overview.json` 与 `/api/disk/detail.json` 的 `disk` 沿用默认共享盘字段，`disk.domains[]` 列出可见盘的 `domain_id`、`kind`、`df`、`at` 和 `pending`。命名域以配置 ID 标识，旧共享盘为 `@shared`，采样过的独立机工作盘为 `local:<主机>`。同一域只算一份，不跨盘相加。详情可用 `?domain=bay` 选共享盘。管理员通过原 `POST /fleet/op/disk` 设置归属或提醒线时，可在请求体中指定 `domain`。
 
+清单尾注 `scratch=<GiB>` 可声明单任务暂存峰值。负数、非法值或重复声明返回 400。正需求加行或移动时，执行主机未报 `caps` 中的 `scratch1` 返回 409。等待码和短状态 `scratch` 表示等本机释放，`nofit_scratch` 表示空间不足或余量未知。原始 `room` 与 `shared_room` 的 `scratch_room`、`scratch_margin` 及按行号索引的 `scratch` 记账表仅供内部准入。共享行仍为 13 列，按同一行的 `t1` 或推演的 `est_t1` 释放。普通视图不返回旁表。
+
 主机 `status.disk_gate.on` 表示暂停接新。`tmp: true` 指临时盘空间、inode 不足或不可写，此时 `work` 表示工作盘是否也受限。字节受限时闸门和项目主机摘要带 `tmp_space`，含有效余量 `free` 和停止线 `stop`，恢复增量小于 2 GiB 时另带恢复线 `recover`，宿主机余量更低时另带容器余量 `quota`（均为 GiB）。实时余量读 [`status.info.rootfs.tmp_effective_free_gb`](schema.md)。受限视图去掉 `why` 和 `work_gb`。项目主机摘要用 `disk_gate` 和 `disk_tmp` 两个布尔值表示暂停及临时盘原因。
 
 独立机工作盘按以下口径计量。
