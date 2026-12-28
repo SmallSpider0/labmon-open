@@ -377,7 +377,7 @@ function fleetCard(x) {
     shownTags.push(`<span class="badge b-mute fc-more-tag" ${tip(t("admin.fleet_more_tags_tip", {more: moreTxt, all: allTxt}))}>+${hidden.length}</span>`);
   }
   const lease = !x.lease_end ? "" : `<span ${tip(t("admin.fleet_lease_exp_tip", {ts: ts(x.lease_end)}))}>${leaseHtml(x.lease_end, t("common.exp_lease_pre"))}</span>`;
-  const arBlk = !(selfView || (LIVE && ME && !ME.admin)) ? renewAlertMeta(hostForSrv(x), x).note : "";
+  const arBlk = !(selfView || (LIVE && ME && !ME.admin)) ? renewAlertMeta(hostForSrv(x), x) : null;
   const rcNote = !selfView ? autoRecoverStatusText(x) : "";
   const rcProg = !selfView ? recoverProgressBar(x, {compact: true}) : "";
   const U = fUtil(x), nh = holdCount(x.holder), h = DH.srv(x.id), mixKa = fleetMixedKaNote(gs, x.state);
@@ -390,7 +390,7 @@ function fleetCard(x) {
       <div class="fc-t"><span class="fc-n"><b>${esc(x.holder)}</b>${gdIcon(x)}</span><span class="sm mut fc-sub"><span class="fc-ad" ${tip(addr)}>${esc(addr)}</span><span class="fc-more"${x.job && x.job !== x.holder ? ` ${tip(t("admin.fleet_job_label", {job: x.job}))}` : ""}>${x.job && x.job !== x.holder ? ` · ${esc(t("admin.fleet_job_label", {job: x.job}))}` : ""}${nh > 1 ? ` · <span ${tip(t("admin.fleet_hold_count_tip", {holder: x.holder, n: nh}))}>${esc(t("admin.fleet_hold_count", {n: nh}))}</span>` : ""}</span></span></div>
       <div class="fc-st">${fBusy(x) || fBadge(x)}</div>${icon("chev")}</div>
     ${num}<div class="fc-what sm">${fWhat(x)}</div>
-    ${arBlk ? `<div class="fc-ar sm" ${tip(arBlk)}>${esc(arBlk)}</div>` : ""}
+    ${arBlk?.note ? `<div class="fc-ar sm" ${tip(arBlk.note)}>${renewNoteHtml(arBlk)}</div>` : ""}
     ${rcProg || (rcNote ? `<div class="fc-ar sm" ${tip(rcNote)}>${esc(rcNote)}</div>` : "")}
     <div class="fc-hs">${hourStrip(x, false)}</div>
     <div class="fc-ft sm">${lease}${shownTags.join("")}</div></div>`;
@@ -1715,12 +1715,12 @@ function srvDrawer(id) {
   const kv = [[esc(t("admin.fleet_drw_k_holder")), `${holderVal}${nh > 1 ? ` <span class="mut">${esc(t("admin.fleet_hold_count", {n: nh}))}</span>` : ""}${x.job && x.job !== x.holder ? ` <span class="mut">· ${esc(t("admin.fleet_job_label", {job: x.job}))}</span>` : ""}`],
     [esc(t("admin.fleet_drw_k_conn")), `<code>${esc(cmd)}</code> <button class="lnk" data-copy="${esc(cmd)}">${esc(t("common.copy"))}</button>`], [esc(t("admin.fleet_drw_k_pool")), esc(x.pool || "—")]];
   const e = selfView ? {} : fops().boot?.[id] || {}, wk = x.guard?.status === "worker";
-  const arBlk = !selfView ? renewAlertMeta(hostForSrv(x), x).note : "";
+  const arBlk = !selfView ? renewAlertMeta(hostForSrv(x), x) : null;
   const rcNote = !selfView ? autoRecoverStatusText(x) : "";
   const rcProg = !selfView ? recoverProgressBar(x) : "";
   const srvSk = [skipBadge(x), skipRecoverBadge(x)].filter(Boolean).join(" ");
   kv.push([esc(t("common.exp_lease_pre")), (x.lease_end ? `${leaseHtml(x.lease_end)} <span class="mut">${esc(t("admin.fleet_lease_exp_tip", {ts: ts(x.lease_end)}))}</span>` : "—") + (srvSk ? " " + srvSk : "")]);
-  if (arBlk) kv.push([esc(t("admin.fleet_drw_k_auto_renew")), `<span style="color:var(--warn)">${esc(arBlk)}</span>`]);
+  if (arBlk?.note) kv.push([esc(t("admin.fleet_drw_k_auto_renew")), renewNoteHtml(arBlk)]);
   if (rcProg) kv.push([esc(t("admin.fleet_drw_k_auto_recover")), rcProg]);
   else if (rcNote) kv.push([esc(t("admin.fleet_drw_k_auto_recover")), `<span style="color:var(--warn)">${esc(rcNote)}</span>`]);
   if (!selfView) {

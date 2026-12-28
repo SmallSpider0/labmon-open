@@ -637,8 +637,8 @@ function hostCard(h, opts = {}) {
       if (h.borrow) notes.push(it("users", `${esc(borrowText(h.borrow, now, (h.status?.info?.gpus || []).length || 1))}${!h.borrow.swap && LIVE && srvById(h.id) ? ` <a href="${DH.srv(h.id)}">${esc(t("member.home_borrow_detail"))}</a>` : ""}`
         + (typeof BMSG !== "undefined" && BMSG?.id === h.id ? `<span class="mut">${esc(t("member.home_paren_msg", {msg: BMSG.msg}))}</span>` : ""),
         h.borrow.swap ? t("member.home_borrow_swap_tip") : ""));
-      const arBlk = !(LIVE && ME && !ME.admin) ? renewAlertMeta(h).note : "";
-      if (arBlk) notes.push(it("clock", `<span style="color:var(--warn)">${esc(arBlk)}</span>`));
+      const arBlk = !(LIVE && ME && !ME.admin) ? renewNoteHtml(renewAlertMeta(h)) : "";
+      if (arBlk) notes.push(it("clock", arBlk));
       if (info?.started) notes.push(it("clock", `${esc(t("member.home_uptime_line", {kind: info.os === "darwin" ? t("member.home_kind_host") : t("member.home_kind_container"), dur: dur(now - info.started)}))}<span class="mut">${esc(t("member.home_started_at", {ts: ts(info.started)}))}</span>`));
       const L = h.lw;
       if (L?.risk && !h.borrow) notes.push(it("db", t("member.home_lw_renew_wipe", {heat: heatNum(lwHeat(L), t("member.home_lw_outside_write", {gb: g1(lwOut(L))}))}), lwText(L) + "\n" + t("member.home_lw_tip_tail")));
@@ -1666,9 +1666,9 @@ const kpiSumGrid = (items, cls = "") => `<div class="kpi-sum${cls ? ` ${cls}` : 
 
 function kpiLeaseListHtml(rows) {
   if (!rows.length) return `<div class="empty">${esc(t("member.home_kpi_no_leased_hosts"))}</div>`;
-  return `<div class="kdrw-list">` + rows.map(({h, badge, blk}) => `<div class="kdrw-row link" tabindex="0" role="button" data-drw="${esc(DH.host(h.id))}">`
+  return `<div class="kdrw-list">` + rows.map(({h, badge, blk, autoOn}) => `<div class="kdrw-row link" tabindex="0" role="button" data-drw="${esc(DH.host(h.id))}">`
     + `<div class="kdrw-top"><span class="kdrw-nm"><span class="cdot" style="background:${hostDot(h)}"></span><b>${esc(h.label || hostShort(h))}</b><span class="badge ${badge.cls} tag-sm">${esc(badge.label)}</span></span><span class="kdrw-val num">${leaseHtml(h.lease_end)}</span></div>`
-    + `<div class="kdrw-sub sm mut"><span>${esc(t("member.home_kpi_expires_at", {ts: ts(h.lease_end)}))}</span>${blk ? ` · <span style="color:var(--warn)">${esc(blk)}</span>` : ""}</div></div>`).join("") + `</div>`;
+    + `<div class="kdrw-sub sm mut"><span>${esc(t("member.home_kpi_expires_at", {ts: ts(h.lease_end)}))}</span>${blk ? ` · ${renewNoteHtml({note: blk, autoQuiet: autoOn})}` : ""}</div></div>`).join("") + `</div>`;
 }
 
 function kpiComputeDrawer(kd) {

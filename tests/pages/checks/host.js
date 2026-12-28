@@ -1614,6 +1614,25 @@ function registerRenewAlertTier(ctx) {
     has(dLease, "待自动续租", "租期 KPI 抽屉应以温和徽章展示待自动续租");
     has(dLease, "软截止控流", "租期 KPI 抽屉应以温和徽章展示软截止控流");
     has(dLease, "待恢复放行", "租期 KPI 抽屉应展示 held 待恢复放行");
+    // 正常等待保留卡片说明，旧快照和截断风险继续进入两个页面的告警栏。
+    const waitingView = (why, quiet) => {
+      const snap = structuredClone(S), ar = snap.fleet.ops.auto_renew;
+      ar.blocked["h-auto-dl"] = why;
+      if (quiet !== undefined) ar.blocked_quiet = quiet ? ["h-auto-dl"] : [];
+      const C = accCtx(snap, ADMIN_ME, "#/");
+      const meta = run(C, 'renewAlertMeta(D.hosts.find(h => h.id === "h-auto-dl"))');
+      const card = run(C, 'fleetCard(srvById("h-auto-dl"))');
+      const count = run(C, 'homeKpiAlertData(false).items.filter(x => x.html.includes("池控流正常")).length');
+      const banners = ["#/", "#/hosts"].map(route => page(C, route).includes("暂未自动续租：" + why));
+      return {meta, card, count, banners};
+    };
+    const wait = waitingView("空出后自动续租", true);
+    ok(wait.meta.autoQuiet && !wait.meta.kind && wait.meta.badge.cls === "b-ok", "等待空闲应保持正常徽章");
+    ok(!wait.count && !wait.banners.some(Boolean), "正常等待不计入告警或显示顶部横幅");
+    has(wait.card, 'var(--muted)">空出后自动续租', "卡片保留中性说明");
+    for (const risk of [waitingView("预计超过到期", false), waitingView("在跑任务")]) {
+      ok(risk.meta.kind === "blk" && risk.count === 1 && risk.banners.every(Boolean), "截断风险与旧快照保留横幅和告警计数");
+    }
     // 2. 真需人工介入场景全部保留进红警并写清原因
     const alManual = run(CA, 'alertsOf(D.hosts.find(x => x.id === "h-manual")).map(a => a.msg)').join("\n");
     has(alManual, "到主机页点「预备续租」", "未开自动续租临期应进红警");

@@ -192,6 +192,10 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 不过时：没登录或凭据失效 401（页面拿到它就回登录页），没权限 403（改口令时原口令不对也是 403：会话还有效），锁着 429，回 `{"error": "一句人话"}`。
 
+### 自动续租等待状态
+
+管理员的 `/overview.json` 在 `fleet.ops.auto_renew` 中返回 `blocked`（槽位 ID 到本地化说明的映射）和 `blocked_quiet`（其中仅需展示说明的槽位 ID 数组）。旧快照缺少数组时，所有阻断仍告警。普通用户看不到运维字段。
+
 ### 故障恢复策略
 
 `POST /fleet/recover/settings` 按登记 ID 整项替换。请求示例为合成数据。

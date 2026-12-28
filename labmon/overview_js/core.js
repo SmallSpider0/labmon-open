@@ -542,7 +542,10 @@ function renewAlertMeta(h, srv = null) {
       return tr && typeof tr === "object" && tr.ok !== true && isRecoverHardTripped(tr);
     }));
   const grabBlock = autoOn ? autoRenewGrabBlock(ids) : null;
-  const blk = autoOn ? (autoRenewBlockText(target) || (alt && alt.id !== target.id ? autoRenewBlockText(alt) : "")) : "";
+  // 说明与静默标记必须取同一槽位，旧快照缺少标记时仍告警。
+  const block = autoOn ? [target, alt].find(x => autoRenewBlockReason(x)) : null;
+  const waiting = block && Array.isArray(ar.blocked_quiet) && ar.blocked_quiet.includes(block.id);
+  const blk = block && !waiting ? autoRenewBlockText(block) : "";
   const tryFail = autoOn ? autoRenewTryFail(ids, leaseEnd, {forceOff: forceM != null && forceM <= 0, renewRunning}) : null;
   const sess = fops().session;
   const sessUnavail = !!(sess && typeof sess === "object" && (sess.logged_in === false || sess.state === "expired"));
@@ -588,6 +591,7 @@ function renewAlertMeta(h, srv = null) {
     : grabBlock ? {cls: grabBlock.attention ? "b-bad" : "b-warn", label: t("common.core_rb_grab", {label: grabBlock.label})}
     : expired ? {cls: "b-bad", label: t("common.core_rb_expired")}
     : sessFail ? {cls: "b-warn", label: t("common.core_rb_sess")}
+    : waiting && autoQuiet ? {cls: "b-ok", label: t("common.core_rb_auto")}
     : stage === "renewing" ? {cls: "b-warn", label: t("common.core_rb_auto_ing")}
     : stage === "grace_stop" ? {cls: "b-warn", label: t("common.core_rb_grace")}
     : stage === "draining" ? {cls: "b-warn", label: t("common.core_rb_drain")}
@@ -604,13 +608,16 @@ function renewAlertMeta(h, srv = null) {
     : grabBlock ? grabBlock.msg
     : needKa ? t(isBorrowed ? "common.core_rn_need_ka_borrow" : "common.core_rn_need_ka")
     : sessFail ? t("common.core_rn_sess_fail", {why: sessFail})
-    : (blk || tryFail?.msg || "");
+    : (blk || tryFail?.msg || (waiting ? autoRenewBlockReason(block) : ""));
 
   return {
     srv: s, host, target, leaseEnd, soon, expired, sk, autoOn, autoQuiet,
     needKa, isBorrowed, grabBlock, blk, tryFail, sessFail, op, opErr,
     kind, badge, note,
   };
+}
+function renewNoteHtml(meta) {
+  return meta?.note ? `<span style="color:var(--${meta.autoQuiet ? "muted" : "warn"})">${esc(meta.note)}</span>` : "";
 }
 // 唯一管理员告警文案渲染（leaseAlertForHost 与 fleetLeaseAlert 共用同一份 meta 与优先级，零重复判断）
 function formatRenewAlert(meta, {prefix, mode = "host"}) {

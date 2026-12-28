@@ -312,6 +312,60 @@ class _FleetFixture:
 
 
 class FleetLogicTest(_FleetFixture, SmallTest):
+    def _renew_wait_view(self, *, jobs=1, left=36000, eta=None, res=None, proc=None, lw=False,
+                         fatal=False, expired=False, failed=False, stagger=False):
+        from labmon import users as U
+        now = 1_800_000_000
+        end = now + left
+        c = dict(cfg(LOCAL_URL), auto_renew=True, auto_renew_h=24, force_warn_min=60)
+        running = [{"name": f"j{i}", "prog": {"eta_ts": end + eta} if eta is not None else {}} for i in range(jobs)]
+        status = {"t": now, "running": running, "gpu_procs": [proc] if proc else []}
+        host = {"id": "a", "worker_up": True, "lease_end": end, "status": status, "lw": {"risk": lw}}
+        rst = {"res": {}, "loss": {"a": {"fatal": ["j0"]}} if fatal else {}}
+        if res is not None:
+            rst["res"]["a"] = {"end": end, "deadline": end - 7200, "state": "waiting",
+                               "stage": "deadline", "late": [], "interrupt": [], **res}
+        if stagger:
+            rst["res"]["b"] = {"mode": "drain", "state": "waiting"}
+        if failed:
+            FO._finish_auto_try("a", end, "gentle", ok=False, err="拒绝", t=now)
+        with unittest.mock.patch.object(FB, "slots", return_value=[{**c["servers"][0], "id": "a", "mine": True}]), \
+             unittest.mock.patch.object(FO, "_pools_safe", return_value={"p": {"hosts": ["a", "b"]}}), \
+             unittest.mock.patch.object(FO, "session", return_value={"logged_in": True, "state": "expired" if expired else "ok"}), \
+             unittest.mock.patch.object(R, "state", return_value=rst):
+            ops = FO.view(c, hosts=[host], t=now, keep_i18n=True)
+        ar = ops["auto_renew"]
+        for lang in ("zh-CN", "en"):
+            view = U._localize_view({"fleet": {"ops": ops}}, lang)["fleet"]["ops"]["auto_renew"]
+            self.assertNotIn("blocked_i18n", view)
+            self.assertEqual(view["blocked_quiet"], ar["blocked_quiet"])
+        return ar["blocked"]["a"], ar["blocked_quiet"]
+
+    def test_renew_wait_quiet(self):
+        for args, text in [({"res": {}, "eta": -9000}, "空出后自动续租"),
+                           ({"left": 3601}, "在跑任务"), ({"jobs": 0, "proc": {"owner": "job"}}, "在跑任务"),
+                           ({"jobs": 4}, "等 4 个"),
+                           ({"jobs": 0, "stagger": True}, "错峰等待中")]:
+            with self.subTest(args=args):
+                why, quiet = self._renew_wait_view(**args)
+                self.assertIn(text, why)
+                self.assertEqual(quiet, ["a"])
+
+    def test_renew_wait_alert(self):
+        for jobs in (1, 2, 4):
+            why, quiet = self._renew_wait_view(jobs=jobs, eta=1)
+            self.assertIn("预计超过到期", why)
+            self.assertEqual(quiet, [])
+        for args in ({"res": {"interrupt": ["j0"]}}, {"res": {"state": "held"}},
+                     {"res": {"late": [{"name": "j0", "eta": 1_800_036_001}]}},
+                     {"proc": {"owner": "other"}}, {"proc": {"owner": "unknown"}},
+                     {"left": 3600, "res": {}, "eta": -600}, {"lw": True}, {"fatal": True},
+                     {"expired": True}, {"failed": True}):
+            with self.subTest(args=args):
+                why, quiet = self._renew_wait_view(**args)
+                self.assertTrue(why)
+                self.assertEqual(quiet, [])
+
     def test_parse_jobjson(self):
         d = FO.from_detail(FO.parse_jobjson(JSONTEXT))
         self.assertEqual((d["image"], d["ports"], d["cpu"], d["pool"], d["gpu_uuids"]), ("reg/ubuntu:aa", {"22": "15001"}, 17, PRIV, ["GPU-x"]))
