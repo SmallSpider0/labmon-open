@@ -55,7 +55,7 @@ function regParPopHtml(x, q, p, lim) {
     + `<label class="qn-fld"><span class="sm mut">${esc(t("member.proj_reg_par_fld"))}</span>`
     + `<input type="number" min="1" max="${QUEUE_PAR_MAX}" step="1" class="ain" data-regpar="par" value="${esc(POP.par ?? "")}" placeholder="${esc(t("member.proj_reg_par_ph"))}"${POP.busy ? " disabled" : ""}></label>`
     + `<label class="qn-fld"><span class="sm mut">${esc(t("common.per_host_lbl"))}</span>`
-    + `<input type="number" min="0" max="${QUEUE_PAR_MAX}" step="1" class="ain" data-regpar="perHost" value="${esc(POP.perHost ?? "")}" placeholder="${esc(t("common.per_host_ph"))}"${POP.busy ? " disabled" : ""}></label>`
+    + `<input type="number" min="0" max="${QUEUE_PAR_MAX}" step="1" class="ain" data-regpar="perHost" value="${esc(POP.perHost ?? "")}" placeholder="${esc(t("member.proj_reg_par_ph"))}"${POP.busy ? " disabled" : ""}></label>`
     + `<div class="sm mut qn-note">${esc(t("common.per_host_hint", {max: QUEUE_PAR_MAX}))}</div>`
     + (showCapWarn ? `<div class="sm qn-warn qn-note" data-per-host-warn="1">${esc(cap.warn)}</div>` : "")
     + (POP.err ? `<div class="rn-err" role="alert">${esc(POP.err)}</div>` : "")
@@ -211,14 +211,10 @@ async function regAct(act, d) {
       body.par = ckPar.value;
     }
     const rawPh = String(P.perHost ?? "").trim(), origPhStr = P.origPerHost != null ? String(P.origPerHost) : "";
-    if (rawPh !== origPhStr) {
-      if (rawPh === "") {
-        body.per_host = 0;
-      } else {
-        const ckPh = parseQueueParInput(rawPh, {allowZero: true, allowEmpty: false});
-        if (!ckPh.ok) { P.err = ckPh.err; return render(false); }
-        body.per_host = ckPh.value;
-      }
+    if (rawPh !== origPhStr && rawPh !== "") {
+      const ckPh = parseQueueParInput(rawPh, {allowZero: true, allowEmpty: false});
+      if (!ckPh.ok) { P.err = ckPh.err; return render(false); }
+      body.per_host = ckPh.value;
     }
     if (!("par" in body) && !("per_host" in body)) {
       P.err = t("member.proj_reg_par_noop"); return render(false);
@@ -612,7 +608,7 @@ function qnPerHostFieldHtml(st, cap, da, dis, isAdd) {
   const phBad = !phCk.ok;
   const showWarn = !cap.ready && String(st.perHost ?? "").trim() !== "0";
   return `<label class="qn-fld"><span class="sm mut">${esc(t("common.per_host_lbl"))}</span>`
-    + `<input type="number" min="0" max="${QUEUE_PAR_MAX}" step="1" class="ain" data-qnf="perHost" ${da} value="${esc(st.perHost)}" placeholder="${esc(t("common.per_host_ph"))}"${dis}></label>`
+    + `<input type="number" min="0" max="${QUEUE_PAR_MAX}" step="1" class="ain" data-qnf="perHost" ${da} value="${esc(st.perHost)}" placeholder="${esc(t(isAdd ? "member.proj_reg_par_ph" : "common.per_host_ph"))}"${dis}></label>`
     + `<div class="sm mut qn-note">${esc(t(isAdd ? "common.per_host_hint" : "common.per_host_hint_new", {max: QUEUE_PAR_MAX}))}</div>`
     + (phBad ? `<div class="sm qn-warn qn-note">${esc(phCk.err)}</div>` : "")
     + (showWarn ? `<div class="sm qn-warn qn-note" data-per-host-warn="1">${esc(cap.warn)}</div>` : "");

@@ -57,7 +57,21 @@ module.exports = function register(ctx) {
         const body = opt?.body ? JSON.parse(opt.body) : null;
         calls.push({url, body});
         if (url.includes("overview.json")) return {ok: true, status: 200, json: async () => snap};
-        if (url === "api/queue/par") return {ok: true, status: 200, json: async () => parReply};
+        if (url === "api/queue/par") {
+          const rq = snap.regs.find(r => r.host === body?.host)?.queues?.find(q => q.jobs === body?.jobs && q.project === body?.project);
+          const sq = snap.hosts.find(h => h.id === body?.host)?.status?.queues?.find(q => q.jobs === body?.jobs && q.project === body?.project);
+          const ln = snap.projects.find(p => p.id === body?.project)?.lanes?.find(l => l.queue === body?.jobs && l.host === body?.host);
+          if (Object.prototype.hasOwnProperty.call(parReply, "per_host")) {
+            if (rq) rq.per_host = parReply.per_host ?? null;
+            if (sq) sq.per_host = parReply.per_host ?? null;
+            if (ln) ln.per_host = parReply.per_host ?? null;
+          }
+          if (parReply.par != null) {
+            if (sq) sq.par = parReply.par;
+            if (ln) ln.par = parReply.par;
+          }
+          return {ok: true, status: 200, json: async () => parReply};
+        }
         return {ok: true, status: 200, json: async () => ({ok: true, host: "domain", entry: "domain", pools: ["pool-east", "pool-west"], per_host: body?.per_host ?? null})};
       },
     });
@@ -84,6 +98,7 @@ module.exports = function register(ctx) {
     clean(pop1, "调并发浮窗");
     has(el(C, "drwp").innerHTML, 'class="dfold rg-q" data-rgfold="srv-east-1|proj-a" open', "打开调并发浮窗时所属 details 必须保持展开");
     has(pop1, "每机上限（可选）");
+    has(pop1, 'data-regpar="perHost" value="1" placeholder="留空保持不变"');
     ok(!pop1.includes('data-per-host-warn="1"'), "具备 per_host1 的主机不应显示升级提示");
     // 新建清单表单默认选中同盘两池（含缺能力的 srv-west-1），应给出升级提示
     has(el(C, "drwp").innerHTML, 'data-per-host-warn="1"');
@@ -93,23 +108,40 @@ module.exports = function register(ctx) {
     ok(p1 && p1.body.per_host === 2 && !("par" in p1.body), `仅改 per_host 时应省略 par，实际 ${JSON.stringify(p1?.body)}`);
     has(el(C, "drwp").innerHTML, "每机 1→2");
 
-    // 清空 per_host 应传 0 清除，同时只改 par 时省略 per_host
+    // 未改动任何值（par 相同且 per_host 留空或与原值相同）：不发请求且不误发清除
     calls.length = 0;
-    parReply = {ok: true, old_par: 3, par: 3, old_per_host: 2, per_host: null};
     run(C, 'regAct("par", {h: "srv-east-1", p: "proj-a", root: "/shared/proj-a", jobs: "jobs/solo.txt"})');
     run(C, 'POP.perHost = "";');
     await run(C, 'regAct("pargo", {h: "srv-east-1", p: "proj-a", root: "/shared/proj-a", jobs: "jobs/solo.txt"})');
-    ok(calls[0]?.url === "api/queue/par" && calls[0].body.per_host === 0 && !("par" in calls[0].body),
-      `清空 per_host 应传 0 且省略 par，实际 ${JSON.stringify(calls[0]?.body)}`);
-    has(el(C, "drwp").innerHTML, "每机 2→不限");
+    ok(calls.length === 0, `par 未变且 per_host 留空不应发请求，实际 ${JSON.stringify(calls)}`);
+    has(popChunk(), "未修改任何并发设置");
+    run(C, 'POP.perHost = "2";');
+    await run(C, 'regAct("pargo", {h: "srv-east-1", p: "proj-a", root: "/shared/proj-a", jobs: "jobs/solo.txt"})');
+    ok(calls.length === 0, `par 与 per_host 均未变不应发请求，实际 ${JSON.stringify(calls)}`);
+    has(popChunk(), "未修改任何并发设置");
+    run(C, 'POP = null; render(false);');
 
+    // 已有 per_host=2 时仅改 par=5 且留空 per_host：省略 per_host 并本地保留 2
     calls.length = 0;
-    parReply = {ok: true, old_par: 3, par: 5, old_per_host: null, per_host: null};
+    parReply = {ok: true, old_par: 3, par: 5, old_per_host: 2, per_host: 2};
     run(C, 'regAct("par", {h: "srv-east-1", p: "proj-a", root: "/shared/proj-a", jobs: "jobs/solo.txt"})');
-    run(C, 'POP.par = "5";');
+    run(C, 'POP.par = "5"; POP.perHost = "";');
     await run(C, 'regAct("pargo", {h: "srv-east-1", p: "proj-a", root: "/shared/proj-a", jobs: "jobs/solo.txt"})');
     ok(calls[0]?.url === "api/queue/par" && calls[0].body.par === 5 && !("per_host" in calls[0].body),
-      `仅改 par 时应省略 per_host，实际 ${JSON.stringify(calls[0]?.body)}`);
+      `仅改 par 且 per_host 留空时应省略 per_host，实际 ${JSON.stringify(calls[0]?.body)}`);
+    ok(run(C, 'D.regs.find(r => r.host === "srv-east-1").queues.find(q => q.jobs === "jobs/solo.txt").per_host === 2'),
+      "留空 per_host 仅改 par 后本地应保留 per_host: 2");
+    has(el(C, "drwp").innerHTML, "每机 2→2");
+
+    // 显式输入 0 才发送 per_host: 0 清除上限（且省略 par）
+    calls.length = 0;
+    parReply = {ok: true, old_par: 5, par: 5, old_per_host: 2, per_host: null};
+    run(C, 'regAct("par", {h: "srv-east-1", p: "proj-a", root: "/shared/proj-a", jobs: "jobs/solo.txt"})');
+    run(C, 'POP.perHost = "0";');
+    await run(C, 'regAct("pargo", {h: "srv-east-1", p: "proj-a", root: "/shared/proj-a", jobs: "jobs/solo.txt"})');
+    ok(calls[0]?.url === "api/queue/par" && calls[0].body.per_host === 0 && !("par" in calls[0].body),
+      `显式输入 0 应传 per_host: 0 且省略 par，实际 ${JSON.stringify(calls[0]?.body)}`);
+    has(el(C, "drwp").innerHTML, "每机 2→不限");
 
     // 缺少 per_host1 的主机：展示升级提示，允许 per_host >= par，清除 0 始终放行
     run(C, 'regAct("par", {h: "srv-west-1", p: "proj-a", root: "/shared/proj-a", jobs: "jobs/legacy.txt"})');
@@ -222,6 +254,7 @@ module.exports = function register(ctx) {
     const enPop = enPopIdx >= 0 ? enPopAll.slice(enPopIdx, enPopIdx + 900) : "";
     clean(enPop, "英文调并发浮窗");
     has(enPop, "Per-host cap (optional)"); has(enPop, "per_host1");
+    has(enPop, 'placeholder="Leave blank to keep"');
     ok(!HAN.test(enPop), `英文调并发浮窗不得含汉字：${enPop}`);
     const enPool = page(E, "#/pool/public/pool-east");
     clean(enPool, "英文池等待表");
