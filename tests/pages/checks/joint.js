@@ -657,4 +657,60 @@ module.exports = function register(ctx) {
     has(html, "已扩池 1"); has(html, "暂时阻止 1"); has(html, "等待确认 1"); has(html, "已跳过 1");
     has(html, "有认领"); has(html, "授权待确认"); has(html, "资格变化");
   });
+
+  ta("joint", "存量扩池仅 running 时显隐 selTools、全选运行中不自动开软排空及保存池快捷链接", async () => {
+    const onlyRunning = {
+      limit: 20,
+      items: [
+        {project: "proj-b", pool: "pool-east", root: "/example/proj-b", jobs: "run1.txt", target_pools: ["pool-east", "pool-west"], auto_expand: false, revision: "rev-run1", status: "running", reason: "在跑任务结束后可扩池"},
+        {project: "proj-b", pool: "pool-west", root: "/example/proj-b", jobs: "run2.txt", target_pools: ["pool-east", "pool-west"], auto_expand: false, revision: "rev-run2", status: "running", reason: "在跑任务结束后可扩池"},
+        {project: "proj-b", pool: "pool-east", root: "/example/proj-b", jobs: "no-rev.txt", target_pools: ["pool-east", "pool-west"], auto_expand: false, revision: null, status: "running", reason: "在跑任务结束后可扩池"},
+      ],
+    };
+    const poolOpts = {
+      pools: [
+        {id: "pool-east", label: "东区 A 池", hosts: ["srv-east-1"], members: ["*"], member_weights: {}, exclusive: false, worker_home: "/data/labmon", lists: 0},
+        {id: "pool-west", label: "西区 B 池", hosts: ["srv-west-1"], members: ["*"], member_weights: {}, exclusive: false, worker_home: "/data/labmon", lists: 0},
+      ],
+      hosts: [
+        {id: "srv-east-1", label: "东区节点 1", worker_home: "/data/labmon", shared_root: "/data", gpus: 1, eligible: true, pool_id: "pool-east"},
+        {id: "srv-west-1", label: "西区节点 1", worker_home: "/data/labmon", shared_root: "/data", gpus: 1, eligible: true, pool_id: "pool-west"},
+      ],
+      fleet_servers: [],
+      users: [{name: "amy", fleet_person: "Amy"}],
+      admins: [{name: "boss", fleet_person: "Boss"}],
+    };
+    const fetch = async (url) => {
+      if (url === "api/pools/expand/preview") return {ok: true, status: 200, json: async () => structuredClone(onlyRunning)};
+      if (url.startsWith("api/pools/options")) return {ok: true, status: 200, json: async () => structuredClone(poolOpts)};
+      if (url === "api/pools/save") return {ok: true, status: 200, json: async () => ({msg: "已保存"})};
+      return {ok: true, status: 200, json: async () => structuredClone(OV)};
+    };
+    const C = mkCtx(ovSrc, OV, {filename: "overview.js", me: {...ADMIN_ME, name: "boss", entry: "lan", scopes: ["admin"], account: true, write: true, ops: true}, live: true, fetch});
+    page(C, "#/pool/expand");
+    await new Promise(r => setTimeout(r, 15));
+    const initHtml = el(C, "drwp").innerHTML;
+    has(initHtml, "pex-sel-tools");
+    has(initHtml, 'data-pex="selrunning"');
+    ok(!initHtml.includes('data-pex="selready"'), "无 ready 项时不应显示全选可扩池按钮");
+    has(initHtml, "已选 0 份");
+    await run(C, 'poolExpandAct("selrunning")');
+    ok(run(C, "PEX.sel.size === 2"), "应仅勾选 2 份具备完整身份的可选 running 项");
+    ok(run(C, "PEX.drainRunning === false"), "点击全选运行中不得自动开启软排空开关");
+    has(el(C, "drwp").innerHTML, "已选 2 份");
+    has(el(C, "drwp").innerHTML, "未启用软排空时");
+
+    // 验证 api/pools/save 成功后管理员横幅带 #/pool/expand 快捷链接，公网视图不渲染该链接
+    page(C, "#/pool/edit/pool-east");
+    await new Promise(r => setTimeout(r, 15));
+    await run(C, 'poolAct("save")');
+    const savedHtml = page(C, "#/pool/public/pool-east");
+    has(savedHtml, "已保存");
+    has(savedHtml, 'href="#/pool/expand"');
+    has(savedHtml, 'data-drw="#/pool/expand"');
+    has(savedHtml, "去存量扩池");
+    run(C, 'ME = {...ME, entry: "public", ops: false};');
+    const pubHtml = page(C, "#/pool/public/pool-east");
+    ok(!pubHtml.includes("#/pool/expand"), "公网视图横幅不得显示存量扩池快捷链接");
+  });
 };

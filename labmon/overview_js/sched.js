@@ -323,8 +323,8 @@ async function fleetDemoteAct(act, d = {}) {
   }
 }
 
-function poolMsg(m) {
-  PMSG = m;
+function poolMsg(m, act = null) {
+  PMSG = act && act.href && act.label ? {text: m, act: {href: act.href, label: act.label}} : m;
   clearTimeout(PM_TMR);
   PM_TMR = setTimeout(() => { PMSG = null; render(false); }, 60000);
 }
@@ -578,9 +578,11 @@ function poolExpandDrawer() {
     + [["all", "admin.pool_exp_f_all"], ["ready", "admin.pool_exp_f_ready"], ["running", "admin.pool_exp_f_running"], ["draining", "admin.pool_exp_f_draining"], ["other", "admin.pool_exp_f_other"]]
       .map(([k, lk]) => `<button type="button" data-pex="filter" data-v="${k}" class="${st.filter === k ? "on" : ""}" aria-pressed="${st.filter === k ? "true" : "false"}">${esc(t(lk))} <span class="num">${counts[k]}</span></button>`)
       .join("") + `</div>`;
-  const selTools = counts.ready || selected.length
+  const hasSelRunning = st.items.some(it => it.status === "running" && pexCanSelect(it));
+  const selTools = counts.ready || counts.running || selected.length
     ? `<div class="pex-sel-tools"><span class="sm mut num">${esc(t("admin.pool_exp_sel_count", {n: selected.length, limit: st.limit}))}</span><span class="sp"></span>`
       + (counts.ready ? `<button type="button" class="lnk sm" data-pex="selready"${dis}>${esc(t("admin.pool_exp_sel_ready"))}</button>` : "")
+      + (hasSelRunning ? `<button type="button" class="lnk sm" data-pex="selrunning"${dis}>${esc(t("admin.pool_exp_sel_running"))}</button>` : "")
       + (selected.length ? `<button type="button" class="lnk sm" data-pex="selclear"${dis}>${esc(t("admin.pool_exp_sel_clear"))}</button>` : "")
       + `</div>`
     : "";
@@ -646,6 +648,10 @@ async function poolExpandAct(act, d = {}) {
   }
   if (act === "selready") {
     st.sel = pexDefaultSel(st.items);
+    return render(false);
+  }
+  if (act === "selrunning") {
+    st.sel = new Set(st.items.filter(it => it.status === "running" && pexCanSelect(it)).map(pexKey));
     return render(false);
   }
   if (act === "selclear") {
@@ -2891,7 +2897,12 @@ function poolMultiSwitcher(ps, activeId, shared, now) {
 function poolPage() {
   poolHistClear();
   const P = D.pool, admin = LIVE && !!ME?.admin, adminView = poolViewAdmin();
-  const msg = PMSG ? `<div class="rn-state" style="margin-bottom:12px">${esc(PMSG)}</div>` : "";
+  const pmsgText = typeof PMSG === "string" ? PMSG : (PMSG?.text || "");
+  const pmsgAct = typeof PMSG === "object" && PMSG?.act?.href && PMSG?.act?.label
+    && (PMSG.act.href !== DH.poolExpand() || canPoolExpand())
+    ? ` <a class="lnk nw" href="${esc(PMSG.act.href)}" data-drw="${esc(PMSG.act.href)}">${esc(PMSG.act.label)}</a>`
+    : "";
+  const msg = pmsgText ? `<div class="rn-state" style="margin-bottom:12px">${esc(pmsgText)}${pmsgAct}</div>` : "";
   const r = route();
   const {shared, tab} = poolPageState(r);
   const hostsById = new Map((D.hosts || []).map(h => [h.id, h]));
@@ -3726,7 +3737,10 @@ async function poolAct(act, d) {
         if (typeof extSyncPoolWeights === "function") extSyncPoolWeights(payload.id, mw);
         if (typeof standaloneMetaInvalidate === "function") standaloneMetaInvalidate();
         poolLeave();
-        poolMsg(j.msg || t("admin.pool_save_done_msg"));
+        poolMsg(
+          j.msg || t("admin.pool_save_done_msg"),
+          canPoolExpand() ? {href: DH.poolExpand(), label: t("admin.pool_save_expand_link")} : null
+        );
         closeDrw();
         return collectNow(false);                      // 后端已 wake_dirty() 唤醒新配置采集，复用该轮避免双轮叠加等待（#554）
       }
