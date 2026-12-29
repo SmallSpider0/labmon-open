@@ -17,8 +17,28 @@ First check `command -v labmon` (Windows PowerShell: `Get-Command labmon`) and `
 *Choose VRAM, RAM, runtime estimates, dependencies, progress lines, `cpus`, and `tag` yourself — do not ask the user.*
 
 **Onboarding steps:**
-1. Run `labmon project init <host|pool[:<id>]> <topic>` and upload code to the returned project directory (never construct paths from a host's `data_root`). When uploading only, use one SSH command to create the directory and extract (replacing `<project-dir>` with the returned path):
-   `tar -czf - src | ssh gpu01 'mkdir -p "<project-dir>" && tar -xzf - -C "<project-dir>"'`.
+1. Run `labmon project init <host|pool[:<id>]> <topic>` and upload code to the returned project directory (never construct paths from a host's `data_root`). Pack files into a single SSH connection (`mkdir -p` and `tar -xzf` together, replacing `<project-dir>` with the returned path), and pick the command by the actual `ssh` binary invoked (Git Bash or WSL may accidentally invoke Windows `ssh.exe`). Downloads follow the same single-connection rule into a new directory without overwriting.
+   - **macOS / Linux / WSL Linux `/usr/bin/ssh`**: may reuse connections with `-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/ssh-%C` (skip extra flags if `~/.ssh/config` already enables multiplexing):
+     `set -o pipefail && tar -czf - src | ssh -T gpu01 'mkdir -p "<project-dir>" && tar -xzf - -C "<project-dir>"'`
+   - **Git Bash / MSYS2 SSH**: do **not** enable `ControlMaster` (socket fd passing can fail with `Failed to connect to new control master`). Run the Bash `tar -czf - src | ssh -T ...` command without multiplexing flags; if `~/.ssh/config` inherits multiplexing options, disable them for that call (only on clients that accept these options):
+     `set -o pipefail && tar -czf - src | ssh -T -o ControlMaster=no -o ControlPath=none -o ControlPersist=no gpu01 'mkdir -p "<project-dir>" && tar -xzf - -C "<project-dir>"'`
+   - **Windows native OpenSSH (`C:\Windows\System32\OpenSSH\ssh.exe`)**: never pass `ControlMaster`, `ControlPath`, or `ControlPersist`. In **PowerShell 5.1** (and < 7.4), native pipes corrupt binary streams (`gzip: stdin: not in gzip format`); route the pipe through `cmd.exe` (PowerShell 7.4+ preserves binary pipes natively, still never merging `stderr` into `stdout`):
+     ```powershell
+     cmd.exe /d /c 'tar.exe -czf - src | C:\Windows\System32\OpenSSH\ssh.exe -T gpu01 "mkdir -p <project-dir> && tar -xzf - -C <project-dir>"'
+     ```
+   - **Strict exit-code checking (cross-platform Python `subprocess`)**: avoids PowerShell pipe corruption and verifies both `tar` and `ssh` exit codes without creating a temp archive:
+     ```python
+     import shlex, subprocess
+     proj = shlex.quote("<project-dir>")
+     with subprocess.Popen(["tar", "-czf", "-", "src"], stdout=subprocess.PIPE) as arc:
+         try:
+             up = subprocess.run(["ssh", "-T", "gpu01", f"mkdir -p {proj} && tar -xzf - -C {proj}"], stdin=arc.stdout)
+         finally:
+             arc.stdout.close()
+         rc_tar = arc.wait()
+     if rc_tar or up.returncode:
+         raise RuntimeError(f"upload failed: tar={rc_tar}, ssh={up.returncode}")
+     ```
    All worker jobs reference `$LABMON_PUBLIC/{datasets,weights,envs}`. Confirm the root is non-empty before joining subpaths.
 2. Create `monitor.toml` at the project root (see `examples/monitor.toml`; minimal regular-user template below — omit `out_dir`, `[[hosts]]`, and `[[queues]]`; lanes are registered automatically by `queue new`):
    ```toml

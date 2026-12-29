@@ -104,9 +104,10 @@ labmon escalate resolve --project demo --key eval:scope
 
 ### SSH port timeout
 
-1. When `ping` works but SSH TCP connects time out or drop packets, assume rate limiting from too many recent connections first. Lab and platform port mappings commonly throttle by source IP and recover after ~10 minutes. **Stop all SSH retries to that endpoint for 10–15 minutes**, then test once with the [persistent connection rule](SKILL.md#non-negotiable-rules). Do not jump straight to blaming firewall allowlists or requesting a jump host.
-2. When only one entry host of a GPU Pool is throttled, check `labmon host list` for another authorized online SSH entry in the same pool. After confirming the Shared Drive path matches, upload to the original project directory via that peer over one persistent connection instead of waiting.
-3. Ask an admin to inspect ACLs or port mappings only if a single check after 15 quiet minutes still times out, or if a fresh network/terminal that never burst-connected also fails.
+1. On Windows or Git Bash, `getsockname ... Not a socket` or `Failed to connect to new control master` is a **local ControlMaster incompatibility**, not remote rate limiting. Check local `~/.ssh/config` and command flags, drop multiplexing, and switch to single-connection `tar` per [onboarding.md](onboarding.md). Apply the cooldown below only when real TCP connects time out or drop packets.
+2. When `ping` works but SSH TCP connects time out or drop packets, assume rate limiting from too many recent connections first. Lab and platform port mappings commonly throttle by source IP and recover after ~10 minutes. **Stop all SSH retries to that endpoint for 10–15 minutes**, then test once per the [SSH transfer rule](SKILL.md#non-negotiable-rules). Do not jump straight to blaming firewall allowlists or requesting a jump host.
+3. When only one entry host of a GPU Pool is throttled, check `labmon host list` for another authorized online SSH entry in the same pool. After confirming the Shared Drive path matches, upload to the original project directory via that peer with one SSH `tar` transfer instead of waiting.
+4. Ask an admin to inspect ACLs or port mappings only if a single check after 15 quiet minutes still times out, or if a fresh network/terminal that never burst-connected also fails.
 
 ## Borrowed and ephemeral instance alerts
 
